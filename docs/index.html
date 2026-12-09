@@ -36,6 +36,7 @@
           <a href="#highlights" class="nav-link hud-label" data-section="highlights" data-i18n="nav.highlights">HIGHLIGHTS</a>
           <a href="#benchmarks" class="nav-link hud-label" data-section="benchmarks" data-i18n="nav.benchmarks">BENCHMARKS</a>
           <a href="#code" class="nav-link hud-label" data-section="code" data-i18n="nav.code">CODE</a>
+          <a href="tutorials.html" class="nav-link hud-label" data-i18n="nav.tutorials">TUTORIALS</a>
           <a href="#domains" class="nav-link hud-label" data-section="domains" data-i18n="nav.domains">DOMAINS</a>
           <a href="#get-it" class="nav-link hud-label" data-section="get-it" data-i18n="nav.getit">GET IT</a>
         </nav>
@@ -93,7 +94,7 @@
     </section>
 
     <!-- 02 / HIGHLIGHTS -->
-    <section id="highlights" class="section-band" data-anchor-label="HIGHLIGHTS">
+    <section id="highlights" class="section-band" data-anchor-label="HIGHLIGHTS" data-anchor-label-zh="核心特性" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -105,38 +106,38 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="hl.title">Model physics, <span class="accent">zero C glue.</span></h2>
             <p class="section-lead" data-i18n="hl.lead">Five pure-Rust crates engineered to replace gfortran/ecTrans/FIAT chains with deterministic speed.</p>
           </div>
 
           <div class="hairline-grid">
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">01</span>
               <h3 class="cell-title" data-i18n="hl.c1Title">Standalone Binary Wheel</h3>
               <p class="cell-desc" data-i18n="hl.c1Desc">Single ~4.6–6.5 MiB extension (fullpos._fullpos_rs) across 30 wheels (Linux x86_64/aarch64, macOS arm64/x86_64, Windows) with zero Fortran, C, OpenBLAS, or MPI runtime dependencies.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">02</span>
               <h3 class="cell-title" data-i18n="hl.c2Title">Spectral T<sub>L</sub> &amp; HEALPix SH</h3>
               <p class="cell-desc" data-i18n="hl.c2Desc">faer DGEMM Legendre quadrature + realfft transforms up to explicit ntrunc (T639 on F480), Helmholtz decomposition, Cesaro/KE spectra, HEALPix SH, LAM Boyd E-zone, and Schmidt stretched transforms.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">03</span>
               <h3 class="cell-title" data-i18n="hl.c3Title">MIR Horizontal &amp; Conservative</h3>
               <p class="cell-desc" data-i18n="hl.c3Desc">SUHOW/FPINT/WENO/LSM surface masking, 1st/2nd-order &amp; FCT/CAAS positive-definite conservative remapping, SphereKdTree KNN/Voronoi, FiniteElement, NablaFilter FVM, Arakawa-C, Cubed-Sphere, and .fpw mmap weights.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">04</span>
               <h3 class="cell-title" data-i18n="hl.c4Title">APACHE / LESCALE &amp; Calculus</h3>
               <p class="cell-desc" data-i18n="hl.c4Desc">Exact OpenIFS CY49R1 moist GPRCP vertical interpolation (P, θ, H, PV), OpenIFS 927 PORO1!=PORO2, PPM conservative vertical remap, SL3D trajectories, CAPE/CIN/SRH/MSLP/tropopause, prefix-free column_cumsum, native 7-grid mass_streamfunction, and vertical_velocity.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">05</span>
               <h3 class="cell-title" data-i18n="hl.c5Title">v0.4.1 Open Governance</h3>
               <p class="cell-desc" data-i18n="hl.c5Desc">Tune PlannerPolicy headroom (0.70), low-RAM clamping, RSS governor hysteresis, RuntimeConfig LRU/tile caps, ThermodynamicConstants.top_pressure, TropopauseConfig, CapeBounds, and FE Newton tolerances without recompiling wheels.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">06</span>
               <h3 class="cell-title" data-i18n="hl.c6Title">O(1) Streaming &amp; gribx I/O</h3>
               <p class="cell-desc" data-i18n="hl.c6Desc">Zarr v3 / Icechunk chunk-aligned stream_regrid (~395 MiB flat RSS), cross-chunk StreamingBudgetAccumulator (17 moments), co-sized ProcessPoolExecutor plans, PEP 561 .pyi + .fp xarray accessor, and seamless gribx>=0.5.0 GRIB I/O.</p>
@@ -147,7 +148,7 @@
     </section>
 
     <!-- 03 / BENCHMARKS -->
-    <section id="benchmarks" class="section-band" data-anchor-label="BENCHMARKS">
+    <section id="benchmarks" class="section-band" data-anchor-label="BENCHMARKS" data-anchor-label-zh="性能基准" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -159,20 +160,20 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="bench.title">Up to 95.7× faster. <span class="accent">−94.8% RSS.</span></h2>
             <p class="section-lead" data-i18n="bench.lead">Measured on real 1979-01 ERA5 137-level data (T639 / N320 542,080 cols → F480 / 37P) on a 40-core Linux HPC compute node.</p>
           </div>
 
-          <div class="kpi-strip">
+          <div class="kpi-strip" data-reveal>
             <div class="kpi-cell">
-              <span class="hud-label" data-i18n="kpi.k1Label">HORIZ MONO WARM</span>
-              <div class="kpi-val">69.9×</div>
-              <div class="kpi-sub" data-i18n="kpi.k1Sub">N320→F480 137L (27.09s → 0.388s)</div>
+              <span class="hud-label" data-i18n="kpi.k1Label">HORIZ MONO F64</span>
+              <div class="kpi-val">95.7×</div>
+              <div class="kpi-sub" data-i18n="kpi.k1Sub">N320→F480 137L (27.1s → 0.28s)</div>
             </div>
             <div class="kpi-cell">
               <span class="hud-label" data-i18n="kpi.k2Label">VERT APACHE F64</span>
-              <div class="kpi-val">62.3×</div>
+              <div class="kpi-val">68.0×</div>
               <div class="kpi-sub" data-i18n="kpi.k2Sub">u,v,q 0.0 bit-exact vs Fortran</div>
             </div>
             <div class="kpi-cell">
@@ -187,77 +188,94 @@
             </div>
           </div>
 
-          <figure class="plate-frame">
-            <img id="bench-plate" src="assets/benchmarks.svg" alt="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time, peak memory, and parity" />
-          </figure>
+          <div class="bench-studio" data-reveal>
+            <div class="bench-studio__bar">
+              <div class="bench-studio__tabs" role="tablist" aria-label="Benchmark view">
+                <button type="button" class="bench-tab hud-label is-active" role="tab" aria-selected="true" data-bench-view="bars" data-i18n="bench.viewBars">VISUAL BARS</button>
+                <button type="button" class="bench-tab hud-label" role="tab" aria-selected="false" data-bench-view="table" data-i18n="bench.viewTable">EXACT TABLE</button>
+              </div>
+              <div class="bench-studio__controls">
+                <div class="bench-legend" id="bench-legend">
+                  <span class="bench-legend__item"><span class="bench-swatch bench-swatch--rust"></span><span>fullpos</span></span>
+                  <span class="bench-legend__item"><span class="bench-swatch bench-swatch--base"></span><span>Fortran</span></span>
+                </div>
+                <div class="bench-prec-group" id="bench-prec-group" role="group" aria-label="Precision selector">
+                  <button type="button" class="bench-prec-btn hud-label is-active" data-bench-prec="f64" data-i18n="bench.precF64">FLOAT64</button>
+                  <button type="button" class="bench-prec-btn hud-label" data-bench-prec="f32" data-i18n="bench.precF32">FLOAT32</button>
+                </div>
+              </div>
+            </div>
 
-          <figure class="plate-frame" style="margin-top: 20px;">
-            <img id="pipeline-plate" src="assets/pipeline-and-kernels.svg" alt="FullPos end-to-end ERA5 137L pipeline throughput, Phase 5 zero-loss kernels, and verification gates" />
-          </figure>
+            <div id="bench-panel-bars" class="bench-bars-grid"></div>
 
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th class="hud-label" data-i18n="btab.workload">Workload (Real 1979-01 ERA5 137L)</th>
-                  <th class="num hud-label" data-i18n="btab.fortran">Fortran / Base</th>
-                  <th class="num hud-label" data-i18n="btab.rust">Pure-Rust FullPos</th>
-                  <th class="num hud-label" data-i18n="btab.speedup">Speedup / RSS</th>
-                  <th class="hud-label" data-i18n="btab.parity">Parity</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><code>horiz_q_mono_f64</code> (N320→F480, 137L)</td>
-                  <td class="num">27.09 s warm / 6,953.5 MiB</td>
-                  <td class="num val-strong">0.388 s / 2,631.0 MiB</td>
-                  <td class="num val-teal">69.9× (−62.2%)</td>
-                  <td><code>max_abs = 7.04e-16</code></td>
-                </tr>
-                <tr>
-                  <td><code>spec_vordiv_f64</code> (T639→F480, 137L u,v)</td>
-                  <td class="num">24.42 s / 14,128.8 MiB</td>
-                  <td class="num val-strong">1.660 s / 5,645.1 MiB</td>
-                  <td class="num val-teal">14.7× (−60.0%)</td>
-                  <td><code>norm_rel &lt;= 5.47e-12</code></td>
-                </tr>
-                <tr>
-                  <td><code>vert_apache_f64</code> (542,080×137L→37P)</td>
-                  <td class="num">49.53 s / 30,827.0 MiB</td>
-                  <td class="num val-strong">0.795 s / 3,116.7 MiB</td>
-                  <td class="num val-teal">62.3× (−89.9%)</td>
-                  <td><code>u,v,q: 0.0 bit-exact</code></td>
-                </tr>
-                <tr>
-                  <td><code>vert_apache_f32</code> (native f32, 137L→37P)</td>
-                  <td class="num">50.70 s / 32,113.2 MiB</td>
-                  <td class="num val-strong">0.835 s / 1,677.6 MiB</td>
-                  <td class="num val-teal">60.7× (−94.8%)</td>
-                  <td><code>norm_rel &lt;= 4.84e-8</code></td>
-                </tr>
-                <tr>
-                  <td><code>vert_targets_f64</code> (P / θ / H / PV, 137L)</td>
-                  <td class="num">85.53 s / 13,879.3 MiB</td>
-                  <td class="num val-strong">1.609 s / 3,682.0 MiB</td>
-                  <td class="num val-teal">53.2× (PV 293×)</td>
-                  <td><code>p_q,u,v,H,PV: 0.0</code></td>
-                </tr>
-                <tr>
-                  <td><code>stream_regrid</code> (Zarr v3 O320→F480)</td>
-                  <td class="num">—</td>
-                  <td class="num val-strong">2.05 s / 395.2–395.6 MiB</td>
-                  <td class="num val-teal">O(1) 32→128 frames</td>
-                  <td><code>−75.8% vs unthrottled</code></td>
-                </tr>
-              </tbody>
-            </table>
+            <div id="bench-panel-table" class="table-wrap" hidden>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="hud-label" data-i18n="btab.workload">Workload (Real 1979-01 ERA5 137L)</th>
+                    <th class="num hud-label" data-i18n="btab.fortran">Fortran / Base</th>
+                    <th class="num hud-label" data-i18n="btab.rust">Pure-Rust FullPos</th>
+                    <th class="num hud-label" data-i18n="btab.speedup">Speedup / RSS</th>
+                    <th class="hud-label" data-i18n="btab.parity">Parity</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>horiz_q_mono_f64</code> (N320→F480, 137L)</td>
+                    <td class="num">27.1 s / 6.8 GiB</td>
+                    <td class="num val-strong">0.28 s / 2.6 GiB</td>
+                    <td class="num val-teal">95.7× (−62%)</td>
+                    <td><code>max_abs = 7.0e-16</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>vert_apache_f64</code> (542k×137L→37P)</td>
+                    <td class="num">49.5 s / 30.1 GiB</td>
+                    <td class="num val-strong">0.73 s / 3.0 GiB</td>
+                    <td class="num val-teal">68.0× (−90%)</td>
+                    <td><code>u,v,q: 0.0 bit-exact</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>vert_apache_f32</code> (native f32, 137L→37P)</td>
+                    <td class="num">50.7 s / 32.1 GiB</td>
+                    <td class="num val-strong">0.69 s / 1.68 GiB</td>
+                    <td class="num val-teal">74.0× (−94.8%)</td>
+                    <td><code>rel &lt;= 4.8e-8</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>vert_targets_f64</code> (P / θ / H / PV, 137L)</td>
+                    <td class="num">85.5 s / 13.6 GiB</td>
+                    <td class="num val-strong">1.61 s / 3.6 GiB</td>
+                    <td class="num val-teal">53.2× (PV 293×)</td>
+                    <td><code>H,PV: 0.0 bit-exact</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>spec_vordiv_f64</code> (T639→F480, 137L u,v)</td>
+                    <td class="num">17.8 s / 13.8 GiB</td>
+                    <td class="num val-strong">1.01 s / 5.8 GiB</td>
+                    <td class="num val-teal">17.7× (−58%)</td>
+                    <td><code>rel &lt;= 5.5e-12</code></td>
+                  </tr>
+                  <tr>
+                    <td><code>stream_regrid</code> (Zarr v3 O320→F480)</td>
+                    <td class="num">—</td>
+                    <td class="num val-strong">2.05 s / 395 MiB</td>
+                    <td class="num val-teal">O(1) 32→128 frames</td>
+                    <td><code>−75.8% vs unthrottled</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div id="bench-studio-foot" class="bench-studio__foot" data-i18n="bench.studioFoot">
+              Real 1979-01 ERA5 137L (542,080 cols) · Fresh Linux HPC subprocesses · Kernel VmHWM · 28 threads · Lower memory &amp; higher speedup are better.
+            </div>
           </div>
         </div>
       </div>
     </section>
 
     <!-- 04 / CODE -->
-    <section id="code" class="section-band" data-anchor-label="CODE">
+    <section id="code" class="section-band" data-anchor-label="CODE" data-anchor-label-zh="代码示例" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -269,12 +287,12 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="code.title">Clean Python <span class="accent">workflows.</span></h2>
             <p class="section-lead" data-i18n="code.lead">High-level xarray accessors, zero-copy NumPy kernels, and adaptive Zarr v3 streaming.</p>
           </div>
 
-          <div class="code-shell">
+          <div class="code-shell" data-reveal>
             <div class="code-tabs-bar">
               <div class="code-tabs" role="tablist" aria-label="Code examples">
                 <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="spectral" data-i18n="tab.spectral">Spectral &amp; HEALPix</button>
@@ -295,7 +313,7 @@
     </section>
 
     <!-- 05 / DOMAINS & ATLAS -->
-    <section id="domains" class="section-band" data-anchor-label="DOMAINS">
+    <section id="domains" class="section-band" data-anchor-label="DOMAINS" data-anchor-label-zh="领域架构" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -307,17 +325,17 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="dom.title">Five crates, <span class="accent">one wheel.</span></h2>
             <p class="section-lead" data-i18n="dom.lead">Modular pure-Rust architecture spanning OpenIFS CY49R1, ECMWF MIR 1.30.2, HEALPix, and coupled ocean coordinates.</p>
           </div>
 
-          <figure class="plate-frame">
+          <figure class="plate-frame" data-reveal>
             <img id="cap-plate" src="assets/capabilities.svg" alt="FullPos CY49R1 capabilities across horizontal, spectral, vertical, and grid domains" />
           </figure>
 
           <div class="split-grid" style="margin-top: 24px;">
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="dom.crateHead">RUST WORKSPACE &amp; PYTHON LAYER</h3>
               <div class="spec-list">
                 <div class="spec-row">
@@ -343,9 +361,13 @@
               </div>
             </div>
 
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="dom.guideHead">DOMAIN GUIDES &amp; REPORTS</h3>
               <div class="spec-list">
+                <div class="spec-row">
+                  <span class="spec-row__key" data-i18n="dom.tutKey">Tutorials Gallery</span>
+                  <span class="spec-row__val"><a href="tutorials.html" data-i18n="dom.tutLink">docs/tutorials.html — 14 Executed ERA5 &amp; ORAS5 Notebooks →</a></span>
+                </div>
                 <div class="spec-row">
                   <span class="spec-row__key">Interactive Atlas</span>
                   <span class="spec-row__val"><a href="atlas.html">docs/atlas.html — God's-Eye Architecture &amp; Feature Map ↗</a></span>
@@ -370,20 +392,23 @@
             </div>
           </div>
 
-          <div class="atlas-banner">
+          <div class="atlas-banner" data-reveal>
             <div>
-              <span class="hud-label" data-i18n="dom.atlasEyebrow">INTERACTIVE ARCHITECTURE ATLAS</span>
+              <span class="hud-label" data-i18n="dom.atlasEyebrow">INTERACTIVE ARCHITECTURE ATLAS &amp; TUTORIALS</span>
               <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="dom.atlasTitle">Explore every FullPos kernel vs OpenIFS CY49R1 &amp; MIR 1.30.2</h3>
-              <p class="cell-desc" data-i18n="dom.atlasDesc">Inspect all implemented algorithms, cross-crate dependencies, and module coverage inside the interactive Architecture Atlas.</p>
+              <p class="cell-desc" data-i18n="dom.atlasDesc">Inspect all implemented algorithms, cross-crate dependencies, and 14 end-to-end executed Jupyter notebook tutorials.</p>
             </div>
-            <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="dom.atlasBtn">OPEN ARCHITECTURE ATLAS ↗</a>
+            <div style="display: flex; flex-wrap: wrap; gap: 10px; flex-shrink: 0;">
+              <a href="tutorials.html" class="invert-block invert-block--primary hud-label" data-i18n="dom.tutBtn">TUTORIALS GALLERY →</a>
+              <a href="atlas.html" class="invert-block hud-label" data-i18n="dom.atlasBtn">OPEN ARCHITECTURE ATLAS ↗</a>
+            </div>
           </div>
         </div>
       </div>
     </section>
 
     <!-- 06 / GET FULLPOS -->
-    <section id="get-it" class="section-band" data-anchor-label="GET IT">
+    <section id="get-it" class="section-band" data-anchor-label="GET IT" data-anchor-label-zh="快速安装" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -395,13 +420,13 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="get.title">Install <span class="accent">in seconds.</span></h2>
             <p class="section-lead" data-i18n="get.lead">Zero compilers or C libraries required. 30 prebuilt wheels for Linux, macOS, and Windows.</p>
           </div>
 
           <div class="split-grid">
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="get.pkgHead">PYTHON PACKAGE</h3>
               <div class="install-box">
                 <code id="install-cmd" class="install-cmd">pip install fullpos</code>
@@ -412,13 +437,14 @@
               </p>
             </div>
 
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="get.resHead">RESOURCES</h3>
               <p class="cell-desc" data-i18n="get.resDesc">
-                Browse the interactive Architecture Atlas, changelog, benchmark audit reports, and release wheels on GitHub &amp; PyPI.
+                Browse the interactive Architecture Atlas, 14 executed ERA5 &amp; ORAS5 notebook tutorials, changelog, and release wheels on GitHub &amp; PyPI.
               </p>
               <div class="get-links">
-                <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="get.atlasBtn">ARCHITECTURE ATLAS ↗</a>
+                <a href="tutorials.html" class="invert-block invert-block--primary hud-label" data-i18n="get.tutBtn">TUTORIALS GALLERY →</a>
+                <a href="atlas.html" class="invert-block hud-label" data-i18n="get.atlasBtn">ARCHITECTURE ATLAS ↗</a>
                 <a href="https://github.com/QianyeSu/FullPos" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
                 <a href="https://pypi.org/project/fullpos/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">PYPI V0.4.1 ↗</a>
                 <a href="https://github.com/QianyeSu/FullPos/blob/main/CHANGELOG.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">CHANGELOG ↗</a>
@@ -440,6 +466,7 @@
       <div class="footer-inner">
         <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
         <div class="footer-links hud-label">
+          <a href="tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
           <a href="atlas.html" data-i18n="foot.atlas">ATLAS</a>
           <a href="https://github.com/QianyeSu/FullPos/blob/main/VALIDATION.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.val">VALIDATION</a>
           <a href="https://github.com/QianyeSu/FullPos" target="_blank" rel="noopener noreferrer">GITHUB</a>
@@ -450,6 +477,7 @@
   </footer>
 
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
+  <div class="ruler-frost" aria-hidden="true"></div>
   <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
   <div
     id="scroll-ruler"

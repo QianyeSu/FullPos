@@ -1,51 +1,39 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="356" viewBox="0 0 900 356" role="img" aria-label="FullPos OpenIFS CY49R1 capabilities matrix across horizontal, spectral, vertical, and grid domains (dark)">
-  <title>FullPos CY49R1 Capabilities Matrix (Dark)</title>
-
-  <!-- Outer architectural paper plate (Dark) -->
-  <rect x="0.5" y="0.5" width="899" height="355" fill="#101014" stroke="#f2f1ee" stroke-opacity="0.15" stroke-width="1"/>
-
-  <!-- Card 1: Horizontal & Surface -->
-  <rect x="28" y="22" width="414" height="140" rx="6" fill="#181b24" stroke="#f2f1ee" stroke-opacity="0.12" stroke-width="1"/>
-  <rect x="28" y="22" width="414" height="4" rx="2" fill="#38bdf8"/>
-  <text x="44" y="46" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">01 · HORIZONTAL &amp; SURFACE</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="352" viewBox="0 0 900 352" role="img" aria-label="FullPos OpenIFS CY49R1 capabilities matrix">
+  <title>FullPos CY49R1 &amp; MIR Capabilities Matrix (v0.4.1)</title>
+  <rect x="0.5" y="0.5" width="899" height="351" fill="#101014" stroke="#f2f1ee" stroke-opacity="0.16" stroke-width="1"/>
+  <rect x="28" y="22" width="414" height="136" fill="#16181e" stroke="#f2f1ee" stroke-opacity="0.14" stroke-width="1"/>
+  <rect x="28" y="22" width="414" height="3" fill="#38bdf8"/>
+  <text x="44" y="46" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="700" fill="#38bdf8">01 · SPECTRAL &amp; HEALPIX SH</text>
   <line x1="44" y1="55" x2="426" y2="55" stroke="#f2f1ee" stroke-opacity="0.10" stroke-width="1"/>
-  <text x="44" y="74" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.80">FPINT4 / FPINT12 · LDMONO · LAITRI_QM · LAITRI_WENO</text>
-  <text x="44" y="91" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.80">FPINT4X coastal masks · SLEXTPOL · FPCORPHY · FPACHMT</text>
-  <text x="44" y="120" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#7dd3fc">horizontal_interpolate · masked_surface_interpolate</text>
-  <text x="44" y="138" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#7dd3fc">correct_surface_orography · rotate_winds_to_grid</text>
-
-  <!-- Card 2: Spectral & Filtering -->
-  <rect x="458" y="22" width="414" height="140" rx="6" fill="#181b24" stroke="#f2f1ee" stroke-opacity="0.12" stroke-width="1"/>
-  <rect x="458" y="22" width="414" height="4" rx="2" fill="#2dd4bf"/>
-  <text x="474" y="46" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#2dd4bf">02 · SPECTRAL &amp; FILTERING</text>
+  <text x="44" y="74" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">ecTrans SUGAW/SULEG · faer DGEMM · realfft</text>
+  <text x="44" y="91" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">HEALPix SH · LAM Boyd E-zone · Schmidt stretched · explicit ntrunc</text>
+  <text x="44" y="120" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#38bdf8">regrid · Regridder · helmholtz_decomposition</text>
+  <text x="44" y="137" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#38bdf8">spectral_wind_synthesis · spectral_filter_fused</text>
+  <rect x="458" y="22" width="414" height="136" fill="#16181e" stroke="#f2f1ee" stroke-opacity="0.14" stroke-width="1"/>
+  <rect x="458" y="22" width="414" height="3" fill="#2dd4bf"/>
+  <text x="474" y="46" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="700" fill="#2dd4bf">02 · HORIZONTAL &amp; MIR CONSERVATIVE</text>
   <line x1="474" y1="55" x2="856" y2="55" stroke="#f2f1ee" stroke-opacity="0.10" stroke-width="1"/>
-  <text x="474" y="74" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.80">ecTrans SUGAW/SULEG/SUPOL · faer DGEMM · realfft</text>
-  <text x="474" y="91" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.80">FPFILTER · Schmidt DILAT_CALC · FPUV2KP · SPECNORM</text>
-  <text x="474" y="120" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#5eead4">regrid · Regridder · spectral_wind_synthesis</text>
-  <text x="474" y="138" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#5eead4">helmholtz_decomposition · spectral_filter_fused</text>
-
-  <!-- Card 3: Vertical & Severe Weather -->
-  <rect x="28" y="174" width="414" height="140" rx="6" fill="#181b24" stroke="#f2f1ee" stroke-opacity="0.12" stroke-width="1"/>
-  <rect x="28" y="174" width="414" height="4" rx="2" fill="#60a5fa"/>
-  <text x="44" y="198" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#60a5fa">03 · VERTICAL &amp; SEVERE WEATHER</text>
-  <line x1="44" y1="207" x2="426" y2="207" stroke="#f2f1ee" stroke-opacity="0.10" stroke-width="1"/>
-  <text x="44" y="226" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.80">APACHE/LESCALE · CDCONF='M' · PPGEOP · PPPMER · GPRH</text>
-  <text x="44" y="243" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.80">SEAPRE · TROPLEV · PPVVEL · PPTHPW · FPCINCAPE · FPSRH</text>
-  <text x="44" y="272" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#93c5fd">vertical_interpolate · diagnose_msl · diagnose_tropopause</text>
-  <text x="44" y="290" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#93c5fd">diagnose_geopotential · diagnose_cape_cin · diagnose_srh</text>
-
-  <!-- Card 4: Grids & I/O -->
-  <rect x="458" y="174" width="414" height="140" rx="6" fill="#181b24" stroke="#f2f1ee" stroke-opacity="0.12" stroke-width="1"/>
-  <rect x="458" y="174" width="414" height="4" rx="2" fill="#94a3b8"/>
-  <text x="474" y="198" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="700" fill="#cbd5e1">04 · GRIDS &amp; INTEROP</text>
-  <line x1="474" y1="207" x2="856" y2="207" stroke="#f2f1ee" stroke-opacity="0.10" stroke-width="1"/>
-  <text x="474" y="226" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.80">Gaussian F/O/N · Regular LL · Lambert · Mercator · Polar</text>
-  <text x="474" y="243" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.80">Rotated LL · Zero-copy xarray/NumPy · 70 PyO3 bindings</text>
-  <text x="474" y="272" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#cbd5e1">regular_latlon_grid · lambert_conformal_grid · healpix_grid</text>
-  <text x="474" y="290" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="9" font-weight="600" fill="#cbd5e1">land_sea_mask_to_grid · backend_info · doctor</text>
-
-  <!-- Quiet footer divider & text -->
-  <line x1="28" y1="328" x2="872" y2="328" stroke="#f2f1ee" stroke-opacity="0.12" stroke-width="1"/>
-  <text x="450" y="345" text-anchor="middle" font-family="Menlo, 'SFMono-Regular', ui-monospace, Consolas, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.50">Authentic ECMWF OpenIFS CY49R1 numerics · 70 top-level Python APIs · Native float32 &amp; float64</text>
+  <text x="474" y="74" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">SUHOW/FPINT/WENO/LSM · 1st/2nd/FCT/CAAS conservative</text>
+  <text x="474" y="91" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">SphereKdTree KNN/Voronoi · FiniteElement · Nabla FVM · .fpw mmap</text>
+  <text x="474" y="120" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#2dd4bf">horizontal_interpolate · masked_surface_interpolate</text>
+  <text x="474" y="137" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#2dd4bf">conservative_interpolate · nabla_gradient · regrid_vector</text>
+  <rect x="28" y="172" width="414" height="136" fill="#16181e" stroke="#f2f1ee" stroke-opacity="0.14" stroke-width="1"/>
+  <rect x="28" y="172" width="414" height="3" fill="#60a5fa"/>
+  <text x="44" y="196" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="700" fill="#60a5fa">03 · VERTICAL, CALCULUS &amp; OCEAN</text>
+  <line x1="44" y1="205" x2="426" y2="205" stroke="#f2f1ee" stroke-opacity="0.10" stroke-width="1"/>
+  <text x="44" y="224" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">APACHE/LESCALE (927 PORO1!=PORO2) · PPM · SL3D trajectories</text>
+  <text x="44" y="241" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">CAPE/CIN · SRH · MSLP · 7-grid MSF · vvel · ocean z/σ/isopycnal</text>
+  <text x="44" y="270" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#60a5fa">vertical_interpolate · column_cumsum · mass_streamfunction</text>
+  <text x="44" y="287" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#60a5fa">vertical_velocity · ocean_vertical_interpolate</text>
+  <rect x="458" y="172" width="414" height="136" fill="#16181e" stroke="#f2f1ee" stroke-opacity="0.14" stroke-width="1"/>
+  <rect x="458" y="172" width="414" height="3" fill="#94a3b8"/>
+  <text x="474" y="196" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="700" fill="#94a3b8">04 · STREAMING, GOVERNANCE &amp; I/O</text>
+  <line x1="474" y1="205" x2="856" y2="205" stroke="#f2f1ee" stroke-opacity="0.10" stroke-width="1"/>
+  <text x="474" y="224" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">Zarr v3 / Icechunk O(1) · StreamingBudgetAccumulator (17 moments)</text>
+  <text x="474" y="241" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">PlannerPolicy · RuntimeConfig · ThermodynamicConstants · .fp + gribx>=0.5</text>
+  <text x="474" y="270" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#94a3b8">plan_stream_regrid · plan_worker_pool · runtime_config</text>
+  <text x="474" y="287" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#94a3b8">stream_regrid · backend_info · doctor</text>
+  <line x1="28" y1="322" x2="872" y2="322" stroke="#f2f1ee" stroke-opacity="0.12" stroke-width="1"/>
+  <text x="450" y="339" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.52">Pure-Rust OpenIFS CY49R1 + ECMWF MIR · 222 PyO3 symbols · Native float32 &amp; float64 · v0.4.1</text>
 </svg>

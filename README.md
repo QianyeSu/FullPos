@@ -25,6 +25,7 @@
 
 <p align="center">
   <a href="https://fullpos.readthedocs.io/en/latest/">Documentation</a> ·
+  <a href="https://fullpos.readthedocs.io/en/latest/tutorials.html">Tutorials Gallery</a> ·
   <a href="https://fullpos.readthedocs.io/en/latest/atlas.html">Architecture Atlas</a> ·
   <a href="#why-fullpos">Why FullPos</a> ·
   <a href="#whats-new-in-v041">v0.4.1 Highlights</a> ·
@@ -76,26 +77,18 @@ Measured on real **1979-01 ERA5 137-level** model data (`sh T639`, `reduced_gg N
 
 | Benchmark Workload (Real 1979-01 ERA5 137L) | Fortran / Baseline | Pure-Rust `fullpos` | Speedup / Memory | Parity vs Fortran |
 | :--- | ---: | ---: | ---: | :--- |
-| `horiz_q_mono_f64` (`N320 → F480`, 137L) | `27.09 s` warm / `6,953.5 MiB` | **`0.388 s`** / **`2,631.0 MiB`** | **`69.9×`** (`−62.2%` RSS) | `max_abs = 7.04e-16` |
-| `vert_apache_f64` (`542,080 × 137L → 37P`) | `49.53 s` / `30,827.0 MiB` | **`0.795 s`** / **`3,116.7 MiB`** | **`62.3×`** (`−89.9%` RSS) | `u,v,q`: **`0.0` bit-exact** |
-| `vert_apache_f32` (`542,080 × 137L → 37P`) | `50.70 s` / `32,113.2 MiB` | **`0.835 s`** / **`1,677.6 MiB`** | **`60.7×`** (**`−94.8%`** RSS) | `norm_rel <= 4.84e-8` |
-| `vert_targets_f64` (`P / θ / H / PV`, 137L) | `85.53 s` / `13,879.3 MiB` | **`1.609 s`** / **`3,682.0 MiB`** | **`53.2×`** (`H` **`96×`**, `PV` **`293×`**) | `p_q,u,v,hao,has,pv`: **`0.0`** |
-| Zarr v3 Out-of-Core Streaming (`O320 → F480`) | `—` | **`2.05 s`** / **`395.2–395.6 MiB`** | `O(1)` across 32→128 frames | `−75.8%` vs unthrottled |
-| Golden &amp; `gfortran` Differential Suite | `—` | **375 / 375 PASS** | **`0`** unexpected `f64` outliers | `0.0` to `<= 2.7e-13` rel |
+| `horiz_q_mono_f64` (`N320 → F480`, 137L) | `27.1 s` / `6.8 GiB` | **`0.28 s`** / **`2.6 GiB`** | **`95.7×`** (`−62%` RSS) | `max_abs = 7.0e-16` |
+| `vert_apache_f64` (`542k × 137L → 37P`) | `49.5 s` / `30.1 GiB` | **`0.73 s`** / **`3.0 GiB`** | **`68.0×`** (`−90%` RSS) | `u,v,q`: **`0.0` bit-exact** |
+| `vert_apache_f32` (`542k × 137L → 37P`, `f32`) | `50.7 s` / `32.1 GiB` | **`0.69 s`** / **`1.68 GiB`** | **`74.0×`** (**`−94.8%`** RSS) | `rel <= 4.8e-8` |
+| `vert_targets_f64` (`P / θ / H / PV`, 137L) | `85.5 s` / `13.6 GiB` | **`1.61 s`** / **`3.6 GiB`** | **`53.2×`** (`PV` **`293×`**) | `H,PV`: **`0.0` bit-exact** |
+| `spec_vordiv_f64` (`T639 → F480 u,v`, 137L) | `17.8 s` / `13.8 GiB` | **`1.01 s`** / **`5.8 GiB`** | **`17.7×`** (`−58%` RSS) | `rel <= 5.5e-12` |
+| Zarr v3 Out-of-Core Streaming (`O320 → F480`) | `—` | **`2.05 s`** / **`395 MiB`** | `O(1)` 32→128 frames | `−75.8%` vs unthrottled |
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/benchmarks.svg" />
-    <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/benchmarks.svg" alt="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time, peak memory, and parity" width="100%" />
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/pipeline-and-kernels-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/pipeline-and-kernels.svg" />
-    <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/pipeline-and-kernels.svg" alt="FullPos end-to-end ERA5 137L pipeline throughput, Phase 5 zero-loss kernels, and verification gates" width="100%" />
+    <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/benchmarks.svg" alt="FullPos benchmarks: pure-Rust CY49R1 vs legacy Fortran wall-clock time and peak memory" width="100%" />
   </picture>
 </p>
 
@@ -365,7 +358,7 @@ PYTHONDONTWRITEBYTECODE=1 python -B -m pytest --noconftest -p no:cacheprovider -
 
 ### Documentation &amp; Validation Reports
 
-- **Web Portal &amp; Architecture Atlas**: [Read the Docs](https://fullpos.readthedocs.io/en/latest/) · [Interactive Atlas](https://fullpos.readthedocs.io/en/latest/atlas.html) · [`CHANGELOG.md`](CHANGELOG.md) · [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt)
+- **Web Portal &amp; Architecture Atlas**: [Read the Docs](https://fullpos.readthedocs.io/en/latest/) · [Tutorials Gallery](https://fullpos.readthedocs.io/en/latest/tutorials.html) · [Interactive Atlas](https://fullpos.readthedocs.io/en/latest/atlas.html) · [`CHANGELOG.md`](CHANGELOG.md) · [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt)
 - **Validation &amp; Parity Audit**: [`VALIDATION.md`](VALIDATION.md)
 - **Domain Guides**: [`docs/horizontal.rst`](docs/horizontal.rst) · [`docs/spectral.rst`](docs/spectral.rst) · [`docs/filtering.rst`](docs/filtering.rst) · [`docs/vertical.rst`](docs/vertical.rst) · [`docs/xarray.rst`](docs/xarray.rst) · [`docs/grib.rst`](docs/grib.rst) · [`docs/implementation_status.rst`](docs/implementation_status.rst)
 

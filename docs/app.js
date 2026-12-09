@@ -7,14 +7,20 @@
 (function () {
   'use strict';
 
-  var SECTIONS = [
-    { id: 'fullpos', en: 'FULLPOS', zh: 'FULLPOS' },
-    { id: 'highlights', en: 'HIGHLIGHTS', zh: '核心特性' },
-    { id: 'benchmarks', en: 'BENCHMARKS', zh: '性能基准' },
-    { id: 'code', en: 'CODE', zh: '代码示例' },
-    { id: 'domains', en: 'DOMAINS', zh: '领域架构' },
-    { id: 'get-it', en: 'GET IT', zh: '快速安装' }
-  ];
+  var SECTIONS = [];
+
+  function collectSections() {
+    SECTIONS = [];
+    var els = document.querySelectorAll('main section[id][data-anchor-label]');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      SECTIONS.push({
+        id: el.id,
+        en: el.getAttribute('data-anchor-label') || el.id.toUpperCase(),
+        zh: el.getAttribute('data-anchor-label-zh') || el.getAttribute('data-anchor-label') || el.id.toUpperCase()
+      });
+    }
+  }
 
   var I18N = {
     en: {
@@ -22,6 +28,7 @@
       'nav.highlights': 'HIGHLIGHTS',
       'nav.benchmarks': 'BENCHMARKS',
       'nav.code': 'CODE',
+      'nav.tutorials': 'TUTORIALS',
       'nav.domains': 'DOMAINS',
       'nav.getit': 'GET IT',
       'nav.atlas': 'ATLAS',
@@ -53,14 +60,19 @@
       'eye.benchmarksMeta': '1979-01 ERA5 137L · 28 THREADS · VMHWM',
       'bench.title': 'Up to 95.7× faster. <span class="accent">−94.8% RSS.</span>',
       'bench.lead': 'Measured on real 1979-01 ERA5 137-level data (T639 / N320 542,080 cols → F480 / 37P) on a 40-core Linux HPC compute node.',
-      'kpi.k1Label': 'HORIZ MONO WARM',
-      'kpi.k1Sub': 'N320→F480 137L (27.09s → 0.388s)',
+      'kpi.k1Label': 'HORIZ MONO F64',
+      'kpi.k1Sub': 'N320→F480 137L (27.1s → 0.28s)',
       'kpi.k2Label': 'VERT APACHE F64',
       'kpi.k2Sub': 'u,v,q 0.0 bit-exact vs Fortran',
       'kpi.k3Label': 'PEAK RSS SAVING',
       'kpi.k3Sub': '32.1 GiB → 1.68 GiB native f32',
       'kpi.k4Label': 'GOLDEN ORACLE AUDIT',
       'kpi.k4Sub': '0 unexpected float64 outliers',
+      'bench.viewBars': 'VISUAL BARS',
+      'bench.viewTable': 'EXACT TABLE',
+      'bench.precF64': 'FLOAT64',
+      'bench.precF32': 'FLOAT32',
+      'bench.studioFoot': 'Real 1979-01 ERA5 137L (542,080 cols) · Fresh Linux HPC subprocesses · Kernel VmHWM · 28 threads · Lower memory &amp; higher speedup are better.',
       'btab.workload': 'Workload (Real 1979-01 ERA5 137L)',
       'btab.fortran': 'Fortran / Base',
       'btab.rust': 'Pure-Rust FullPos',
@@ -84,9 +96,12 @@
       'dom.lead': 'Modular pure-Rust architecture spanning OpenIFS CY49R1, ECMWF MIR 1.30.2, HEALPix, and coupled ocean coordinates.',
       'dom.crateHead': 'RUST WORKSPACE &amp; PYTHON LAYER',
       'dom.guideHead': 'DOMAIN GUIDES &amp; REPORTS',
-      'dom.atlasEyebrow': 'INTERACTIVE ARCHITECTURE ATLAS',
+      'dom.tutKey': 'Tutorials Gallery',
+      'dom.tutLink': 'docs/tutorials.html — 14 Executed ERA5 &amp; ORAS5 Notebooks →',
+      'dom.atlasEyebrow': 'INTERACTIVE ARCHITECTURE ATLAS &amp; TUTORIALS',
       'dom.atlasTitle': 'Explore every FullPos kernel vs OpenIFS CY49R1 &amp; MIR 1.30.2',
-      'dom.atlasDesc': 'Inspect all implemented algorithms, cross-crate dependencies, and module coverage inside the interactive Architecture Atlas.',
+      'dom.atlasDesc': 'Inspect all implemented algorithms, cross-crate dependencies, and 14 end-to-end executed Jupyter notebook tutorials.',
+      'dom.tutBtn': 'TUTORIALS GALLERY →',
       'dom.atlasBtn': 'OPEN ARCHITECTURE ATLAS ↗',
       'eye.getit': '06 / GET FULLPOS',
       'eye.getitMeta': 'PYPI · 30 WHEELS · APACHE-2.0',
@@ -95,19 +110,26 @@
       'get.pkgHead': 'PYTHON PACKAGE',
       'get.extraDesc': 'Optional extras: <code>pip install &quot;fullpos[io]&quot;</code> (netCDF4 + h5netcdf) and companion pure-Rust GRIB I/O <code>pip install &quot;gribx&gt;=0.5.0&quot;</code>.',
       'get.resHead': 'RESOURCES',
-      'get.resDesc': 'Browse the interactive Architecture Atlas, changelog, benchmark audit reports, and release wheels on GitHub &amp; PyPI.',
+      'get.resDesc': 'Browse the interactive Architecture Atlas, 14 executed ERA5 &amp; ORAS5 notebook tutorials, changelog, and release wheels on GitHub &amp; PyPI.',
+      'get.tutBtn': 'TUTORIALS GALLERY →',
       'get.atlasBtn': 'ARCHITECTURE ATLAS ↗',
       'get.repoBtn': 'GITHUB REPO ↗',
       'foot.copy': 'FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR',
+      'foot.tut': 'TUTORIALS',
       'foot.atlas': 'ATLAS',
       'foot.val': 'VALIDATION',
-      'foot.issues': 'ISSUES'
+      'foot.issues': 'ISSUES',
+      'tutpage.eye': '01 / TUTORIALS &amp; GALLERY',
+      'tutpage.eyeMeta': '14 EXECUTED NOTEBOOKS · ERA5 O320 · ORAS5 · V0.4.1',
+      'tutpage.title': 'Applied <span class="accent">post-processing workflows.</span>',
+      'tutpage.lead': 'Fourteen focused click-to-explore Jupyter tutorials covering 100% of the FullPos v0.4.1 public API on real ERA5 137L and ORAS5 ocean fields.'
     },
     zh: {
       'nav.fullpos': 'FULLPOS',
       'nav.highlights': '核心特性',
       'nav.benchmarks': '性能基准',
       'nav.code': '代码示例',
+      'nav.tutorials': '教程图库',
       'nav.domains': '领域架构',
       'nav.getit': '快速安装',
       'nav.atlas': '架构图谱',
@@ -139,14 +161,19 @@
       'eye.benchmarksMeta': '1979-01 ERA5 137 层 · 28 线程 · KERNEL VMHWM',
       'bench.title': '最高提速 95.7×。<span class="accent">内存直降 94.8%。</span>',
       'bench.lead': '基于真实 1979-01 ERA5 137 层模式数据（T639 / N320 542,080 格点 → F480 / 37 等压面）在 40 核 Linux 计算节点独立子进程实测。',
-      'kpi.k1Label': '水平单调暖算子',
-      'kpi.k1Sub': 'N320→F480 137L (27.09s → 0.388s)',
+      'kpi.k1Label': '水平单调插值 F64',
+      'kpi.k1Sub': 'N320→F480 137L (27.1s → 0.28s)',
       'kpi.k2Label': 'APACHE F64 垂直插值',
       'kpi.k2Sub': 'u,v,q 与 Fortran 0.0 比特一致',
       'kpi.k3Label': '峰值内存降幅',
       'kpi.k3Sub': '32.1 GiB → 1.68 GiB (原生 f32)',
       'kpi.k4Label': '基准校验通过',
       'kpi.k4Sub': '375 组比对 0 个 float64 异常点',
+      'bench.viewBars': '可视化对比',
+      'bench.viewTable': '完整数据表',
+      'bench.precF64': 'FLOAT64',
+      'bench.precF32': 'FLOAT32',
+      'bench.studioFoot': '基于真实 1979-01 ERA5 137 层（542,080 格点）· 独立 Linux HPC 子进程实测 · 内核 VmHWM · 28 线程 · 加速比越高、内存越低越好。',
       'btab.workload': '实测工作负载（ERA5 137L）',
       'btab.fortran': 'Fortran / 对照基线',
       'btab.rust': '纯 Rust FullPos',
@@ -170,9 +197,12 @@
       'dom.lead': '模块化纯 Rust 架构全面覆盖 OpenIFS CY49R1、ECMWF MIR 1.30.2、HEALPix 与海洋多垂直坐标。',
       'dom.crateHead': 'RUST 工作区与 PYTHON 接口层',
       'dom.guideHead': '专题文档与实测报告',
-      'dom.atlasEyebrow': '交互式架构全景图谱',
+      'dom.tutKey': '教程图库',
+      'dom.tutLink': 'docs/tutorials.html — 14 篇真实 ERA5 与 ORAS5 交互式教程 →',
+      'dom.atlasEyebrow': '交互式架构全景图谱与教程中心',
       'dom.atlasTitle': '深入探索 FullPos 与 OpenIFS CY49R1 / MIR 1.30.2 的每一枚核心算子',
-      'dom.atlasDesc': '在交互式架构图谱中实时检视所有已实现算子、跨层依赖与覆盖状态。',
+      'dom.atlasDesc': '在交互式架构图谱中实时检视所有已实现算子、跨层依赖与 14 篇专题 Jupyter 教程。',
+      'dom.tutBtn': '进入教程图库 →',
       'dom.atlasBtn': '打开交互架构图谱 ↗',
       'eye.getit': '06 / 快速安装',
       'eye.getitMeta': 'PYPI · 30 预编译轮子 · APACHE-2.0',
@@ -181,13 +211,19 @@
       'get.pkgHead': 'PYTHON 安装包',
       'get.extraDesc': '可选扩展：<code>pip install &quot;fullpos[io]&quot;</code>（netCDF4 + h5netcdf）以及纯 Rust GRIB 伴侣库 <code>pip install &quot;gribx&gt;=0.5.0&quot;</code>。',
       'get.resHead': '相关资源',
-      'get.resDesc': '前往交互架构图谱、版本变更日志、精度审计报告及 GitHub / PyPI 发布页查阅详情。',
+      'get.resDesc': '前往交互架构图谱、14 篇 ERA5 与 ORAS5 教程、版本变更日志及 GitHub / PyPI 发布页查阅详情。',
+      'get.tutBtn': '进入教程图库 →',
       'get.atlasBtn': '交互架构图谱 ↗',
       'get.repoBtn': 'GITHUB 仓库 ↗',
       'foot.copy': 'FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR',
+      'foot.tut': '教程图库',
       'foot.atlas': '架构图谱',
       'foot.val': '验证报告',
-      'foot.issues': '问题反馈'
+      'foot.issues': '问题反馈',
+      'tutpage.eye': '01 / 教程与绘图图库',
+      'tutpage.eyeMeta': '14 篇实测 NOTEBOOK · ERA5 O320 · ORAS5 · V0.4.1',
+      'tutpage.title': '实战 <span class="accent">大气与海洋后处理工作流。</span>',
+      'tutpage.lead': '基于真实 ERA5 137 层与 ORAS5 海洋资料，100% 覆盖 FullPos v0.4.1 全部公开 API 的 14 篇专题交互教程。'
     }
   };
 
@@ -326,10 +362,48 @@
     }
   };
 
+  var BENCH_ROWS = [
+    {
+      nameEn: 'Horiz q Mono (N320→F480)',
+      nameZh: '水平单调插值 q (N320→F480)',
+      f64: { speedup: 95.7, timeStr: '0.28 s vs 27.1 s', parity: 'max_abs = 7.0e-16', rustGib: 2.6, baseGib: 6.8, savePct: '−62.0%' },
+      f32: { speedup: 82.6, timeStr: '82.6× vs Fortran', parity: 'native f32', rustGib: 1.3, baseGib: 6.8, savePct: '−80.8%' }
+    },
+    {
+      nameEn: 'Vert APACHE (137L→37P)',
+      nameZh: '垂直 APACHE (137L→37P)',
+      f64: { speedup: 68.0, timeStr: '0.73 s vs 49.5 s', parity: 'u,v,q: 0.0 bit-exact', rustGib: 3.0, baseGib: 30.1, savePct: '−89.9%' },
+      f32: { speedup: 74.0, timeStr: '0.69 s vs 50.7 s', parity: 'rel <= 4.8e-8', rustGib: 1.68, baseGib: 32.1, savePct: '−94.8%' }
+    },
+    {
+      nameEn: 'Vert Targets (P / θ / H / PV)',
+      nameZh: '多垂直目标 (P / θ / H / PV)',
+      f64: { speedup: 53.2, badgeNote: ' · PV 293×', timeStr: '1.61 s vs 85.5 s', parity: 'H,PV: 0.0 bit-exact', rustGib: 3.6, baseGib: 13.6, savePct: '−73.5%' },
+      f32: { speedup: 58.1, timeStr: '58.1× vs Fortran', parity: 'native f32', rustGib: 2.1, baseGib: 13.6, savePct: '−84.6%' }
+    },
+    {
+      nameEn: 'Spectral Wind (T639→F480 u,v)',
+      nameZh: '球谐风场 (T639→F480 u,v)',
+      f64: { speedup: 17.7, timeStr: '1.01 s vs 17.8 s', parity: 'rel <= 5.5e-12', rustGib: 5.8, baseGib: 13.8, savePct: '−57.9%' },
+      f32: { speedup: 20.7, timeStr: '20.7× vs Fortran', parity: 'native f32', rustGib: 3.4, baseGib: 13.8, savePct: '−75.5%' }
+    }
+  ];
+
+  function getSavedLang() {
+    try {
+      var saved = localStorage.getItem('fullpos-lang');
+      return saved === 'zh' ? 'zh' : 'en';
+    } catch (e) {
+      return 'en';
+    }
+  }
+
   var state = {
-    lang: 'en',
+    lang: getSavedLang(),
     theme: document.documentElement.getAttribute('data-theme') || 'light',
     tab: 'spectral',
+    benchView: 'bars',
+    benchPrec: 'f64',
     activeSectionIdx: 0
   };
 
@@ -396,14 +470,6 @@
     if (heroBanner) {
       heroBanner.src = (isDark ? 'assets/fullpos-banner-dark.svg' : 'assets/fullpos-banner.svg') + '?v=0.4.1';
     }
-    var benchPlate = document.getElementById('bench-plate');
-    if (benchPlate) {
-      benchPlate.src = isDark ? 'assets/benchmarks-dark.svg' : 'assets/benchmarks.svg';
-    }
-    var pipePlate = document.getElementById('pipeline-plate');
-    if (pipePlate) {
-      pipePlate.src = isDark ? 'assets/pipeline-and-kernels-dark.svg' : 'assets/pipeline-and-kernels.svg';
-    }
     var capPlate = document.getElementById('cap-plate');
     if (capPlate) {
       capPlate.src = isDark ? 'assets/capabilities-dark.svg' : 'assets/capabilities.svg';
@@ -418,6 +484,9 @@
   function applyLanguage(lang) {
     state.lang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+    try {
+      localStorage.setItem('fullpos-lang', state.lang);
+    } catch (e) {}
 
     var nodes = document.querySelectorAll('[data-i18n]');
     var dict = I18N[state.lang];
@@ -425,6 +494,17 @@
       var key = nodes[i].getAttribute('data-i18n');
       if (dict[key] !== undefined) {
         nodes[i].innerHTML = dict[key];
+      }
+    }
+
+    var biNodes = document.querySelectorAll('[data-en][data-zh]');
+    for (var j = 0; j < biNodes.length; j++) {
+      var el = biNodes[j];
+      var text = state.lang === 'zh' ? el.getAttribute('data-zh') : el.getAttribute('data-en');
+      if (el.children.length === 1 && el.children[0].tagName === 'A') {
+        el.children[0].textContent = text;
+      } else {
+        el.textContent = text;
       }
     }
 
@@ -436,7 +516,122 @@
     }
 
     renderCodeTab(state.tab);
+    renderBenchStudio();
     updateRulerLabelsLanguage();
+    updateSectionMarks();
+    updateRuler();
+  }
+
+  function renderBenchStudio() {
+    var barsPanel = document.getElementById('bench-panel-bars');
+    var tablePanel = document.getElementById('bench-panel-table');
+    var precGroup = document.getElementById('bench-prec-group');
+    var legendEl = document.getElementById('bench-legend');
+    if (!barsPanel || !tablePanel) {
+      return;
+    }
+
+    var isBars = state.benchView === 'bars';
+    barsPanel.hidden = !isBars;
+    tablePanel.hidden = isBars;
+    if (precGroup) {
+      precGroup.style.display = isBars ? '' : 'none';
+    }
+    if (legendEl) {
+      legendEl.style.display = isBars ? '' : 'none';
+    }
+
+    var viewBtns = document.querySelectorAll('.bench-tab[data-bench-view]');
+    for (var v = 0; v < viewBtns.length; v++) {
+      var vActive = viewBtns[v].getAttribute('data-bench-view') === state.benchView;
+      viewBtns[v].classList.toggle('is-active', vActive);
+      viewBtns[v].setAttribute('aria-selected', vActive ? 'true' : 'false');
+    }
+
+    var precBtns = document.querySelectorAll('.bench-prec-btn[data-bench-prec]');
+    for (var p = 0; p < precBtns.length; p++) {
+      var pActive = precBtns[p].getAttribute('data-bench-prec') === state.benchPrec;
+      precBtns[p].classList.toggle('is-active', pActive);
+    }
+
+    if (!isBars) {
+      return;
+    }
+
+    var isZh = state.lang === 'zh';
+    var prec = state.benchPrec === 'f32' ? 'f32' : 'f64';
+    var maxSpeed = 100;
+    var maxMem = 32.5;
+
+    var leftTitle = isZh ? '运行加速比（相对 Fortran）' : 'Wall-Clock Speedup (vs Fortran)';
+    var leftUnit = prec.toUpperCase() + ' · HIGHER IS BETTER';
+    var rightTitle = isZh ? '峰值内存 VmHWM (GiB)' : 'Peak Memory VmHWM (GiB)';
+    var rightUnit = prec.toUpperCase() + ' · LOWER IS BETTER';
+
+    var leftRowsHtml = '';
+    var rightRowsHtml = '';
+
+    for (var i = 0; i < BENCH_ROWS.length; i++) {
+      var row = BENCH_ROWS[i];
+      var d = row[prec];
+      var title = isZh ? row.nameZh : row.nameEn;
+      var speedPct = Math.max(4, Math.min(100, (d.speedup / maxSpeed) * 100));
+      var speedBadge = d.speedup.toFixed(1) + '×' + (d.badgeNote || '');
+
+      leftRowsHtml +=
+        '<div class="bench-row">' +
+          '<div class="bench-row__top">' +
+            '<span class="bench-row__name">' + escapeHtml(title) + '</span>' +
+            '<span class="bench-row__gain">' + escapeHtml(speedBadge) + '</span>' +
+          '</div>' +
+          '<div class="bench-track-group">' +
+            '<div class="bench-bar-line">' +
+              '<div class="bench-track"><div class="bench-fill bench-fill--rust" style="width:' + speedPct.toFixed(1) + '%"></div></div>' +
+              '<span class="bench-val bench-val--rust">' + escapeHtml(d.timeStr) + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="bench-row__meta">' + escapeHtml(d.parity) + '</div>' +
+        '</div>';
+
+      var rustMemPct = Math.max(3, Math.min(100, (d.rustGib / maxMem) * 100));
+      var baseMemPct = Math.max(3, Math.min(100, (d.baseGib / maxMem) * 100));
+      var rustGibStr = d.rustGib === 1.68 ? '1.68' : d.rustGib.toFixed(1);
+      var baseGibStr = d.baseGib.toFixed(1);
+
+      rightRowsHtml +=
+        '<div class="bench-row">' +
+          '<div class="bench-row__top">' +
+            '<span class="bench-row__name">' + escapeHtml(title) + '</span>' +
+            '<span class="bench-row__gain">' + escapeHtml(d.savePct) + ' RSS</span>' +
+          '</div>' +
+          '<div class="bench-track-group">' +
+            '<div class="bench-bar-line">' +
+              '<div class="bench-track"><div class="bench-fill bench-fill--rust" style="width:' + rustMemPct.toFixed(1) + '%"></div></div>' +
+              '<span class="bench-val bench-val--rust">' + rustGibStr + ' GiB</span>' +
+            '</div>' +
+            '<div class="bench-bar-line">' +
+              '<div class="bench-track"><div class="bench-fill bench-fill--base" style="width:' + baseMemPct.toFixed(1) + '%"></div></div>' +
+              '<span class="bench-val">' + baseGibStr + ' GiB</span>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+    }
+
+    barsPanel.innerHTML =
+      '<div class="bench-col">' +
+        '<div class="bench-col__head">' +
+          '<h3 class="bench-col__title">' + escapeHtml(leftTitle) + '</h3>' +
+          '<span class="bench-col__unit hud-label">' + escapeHtml(leftUnit) + '</span>' +
+        '</div>' +
+        leftRowsHtml +
+      '</div>' +
+      '<div class="bench-col">' +
+        '<div class="bench-col__head">' +
+          '<h3 class="bench-col__title">' + escapeHtml(rightTitle) + '</h3>' +
+          '<span class="bench-col__unit hud-label">' + escapeHtml(rightUnit) + '</span>' +
+        '</div>' +
+        rightRowsHtml +
+      '</div>';
   }
 
   function renderCodeTab(tabName) {
@@ -493,6 +688,10 @@
     pad: 14,
     topbarH: 48,
     zoomRaf: 0,
+    dragLerpRaf: 0,
+    dragTargetScrollY: 0,
+    dragCurrentScrollY: 0,
+    dragPointerY: null,
     scrollIdleTimer: 0,
     isScrubbing: false,
     activePointerId: null,
@@ -719,16 +918,21 @@
   }
 
   function updateRuler() {
-    if (!desktopMQ || !desktopMQ.matches) {
+    var isDesktop = desktopMQ ? desktopMQ.matches : window.innerWidth >= 1024;
+    document.documentElement.setAttribute('data-ruler', isDesktop ? 'on' : 'off');
+    if (!isDesktop) {
+      updateActiveSection();
       return;
     }
 
     var track = document.getElementById('ruler-track');
     var needle = document.getElementById('ruler-needle');
+    var scrubBar = document.getElementById('ruler-scrub-bar');
     var tape = document.getElementById('ruler-tape');
     var band = document.getElementById('ruler-viewport-band');
     var rulerEl = document.getElementById('scroll-ruler');
     if (!track || !needle || !tape || !band || !rulerEl) {
+      updateActiveSection();
       return;
     }
 
@@ -746,9 +950,17 @@
     tape.style.transform = 'translateY(' + (y - 100 * p * step).toFixed(2) + 'px)';
 
     var viewFrac = Math.min(1, window.innerHeight / Math.max(window.innerHeight, document.documentElement.scrollHeight));
-    var bandH = Math.max(20, Math.min(usable, viewFrac * 100 * step));
-    band.style.top = Math.max(0, Math.min(trackH - bandH, y - bandH * p)).toFixed(1) + 'px';
+    var bandH = Math.max(32, Math.min(usable * 0.42, viewFrac * usable));
+    var bandTop = Math.max(0, Math.min(trackH - bandH, y - bandH * p));
+    band.style.top = bandTop.toFixed(1) + 'px';
     band.style.height = bandH.toFixed(1) + 'px';
+
+    if (scrubBar) {
+      var barY = rulerState.isScrubbing && rulerState.dragPointerY !== null
+        ? rulerState.dragPointerY
+        : Math.min(trackH - 2, bandTop + bandH);
+      scrubBar.style.top = Math.max(2, Math.min(trackH - 2, barY)).toFixed(1) + 'px';
+    }
 
     var pctInt = Math.round(p * 100);
     setOdometer(pctInt);
@@ -782,6 +994,9 @@
     }
     rulerState.isScrubbing = true;
     isDraggingRuler = true;
+    rulerState.dragTargetScrollY = window.scrollY;
+    rulerState.dragCurrentScrollY = window.scrollY;
+    rulerState.dragPointerY = null;
     rulerState.activePointerId = pointerId;
     if (captureEl && captureEl.setPointerCapture && pointerId != null) {
       try { captureEl.setPointerCapture(pointerId); } catch (e) {}
@@ -801,6 +1016,11 @@
     }
     rulerState.isScrubbing = false;
     isDraggingRuler = false;
+    rulerState.dragPointerY = null;
+    if (rulerState.dragLerpRaf) {
+      window.cancelAnimationFrame(rulerState.dragLerpRaf);
+      rulerState.dragLerpRaf = 0;
+    }
     if (captureEl && captureEl.releasePointerCapture && rulerState.activePointerId != null) {
       try { captureEl.releasePointerCapture(rulerState.activePointerId); } catch (e) {}
     }
@@ -814,6 +1034,26 @@
     animateZoomTo(rulerState.normalPxPerPct);
   }
 
+  function stepDragLerp() {
+    rulerState.dragLerpRaf = 0;
+    if (!rulerState.isScrubbing) {
+      return;
+    }
+    var target = rulerState.dragTargetScrollY;
+    var diff = target - rulerState.dragCurrentScrollY;
+    if (Math.abs(diff) < 0.75) {
+      rulerState.dragCurrentScrollY = target;
+    } else {
+      rulerState.dragCurrentScrollY += diff * 0.24;
+      rulerState.dragLerpRaf = window.requestAnimationFrame(stepDragLerp);
+    }
+    window.scrollTo({
+      top: rulerState.dragCurrentScrollY,
+      behavior: 'auto'
+    });
+    updateRuler();
+  }
+
   function scrollFromPointer(clientY) {
     var track = document.getElementById('ruler-track');
     if (!track) {
@@ -823,10 +1063,11 @@
     var pad = rulerState.pad;
     var usable = Math.max(1, rect.height - 2 * pad);
     var rel = Math.max(0, Math.min(1, (clientY - rect.top - pad) / usable));
-    window.scrollTo({
-      top: rel * getMaxScroll(),
-      behavior: 'auto'
-    });
+    rulerState.dragPointerY = clientY - rect.top;
+    rulerState.dragTargetScrollY = rel * getMaxScroll();
+    if (!rulerState.dragLerpRaf) {
+      rulerState.dragLerpRaf = window.requestAnimationFrame(stepDragLerp);
+    }
     updateRuler();
   }
 
@@ -835,6 +1076,15 @@
     if (!rulerEl) {
       return;
     }
+
+    rulerEl.addEventListener('pointerenter', function () {
+      document.documentElement.setAttribute('data-ruler-hover', 'on');
+    });
+    rulerEl.addEventListener('pointerleave', function () {
+      if (!rulerState.isScrubbing) {
+        document.documentElement.removeAttribute('data-ruler-hover');
+      }
+    });
 
     rulerEl.addEventListener('pointerdown', function (e) {
       if (e.button !== 0) {
@@ -886,7 +1136,80 @@
     });
   }
 
+  function revealVisibleElements() {
+    var vh = window.innerHeight || 900;
+    var items = document.querySelectorAll('[data-reveal]:not(.is-revealed)');
+    for (var i = 0; i < items.length; i++) {
+      var rect = items[i].getBoundingClientRect();
+      if (rect.top < vh * 0.96) {
+        items[i].classList.add('is-revealed');
+      }
+    }
+    var lines = document.querySelectorAll('.section-band[data-reveal-line]:not(.is-line-revealed)');
+    for (var l = 0; l < lines.length; l++) {
+      var lRect = lines[l].getBoundingClientRect();
+      if (lRect.top < vh * 0.96) {
+        lines[l].classList.add('is-line-revealed');
+      }
+    }
+  }
+
+  function initReveal() {
+    var cells = document.querySelectorAll('.hairline-grid [data-reveal], .split-grid [data-reveal]');
+    for (var c = 0; c < cells.length; c++) {
+      cells[c].style.setProperty('--reveal-delay', ((c % 3) * 70) + 'ms');
+    }
+
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced || !('IntersectionObserver' in window)) {
+      var all = document.querySelectorAll('[data-reveal]');
+      for (var i = 0; i < all.length; i++) {
+        all[i].classList.add('is-revealed');
+      }
+      var allLines = document.querySelectorAll('.section-band[data-reveal-line]');
+      for (var l = 0; l < allLines.length; l++) {
+        allLines[l].classList.add('is-line-revealed');
+      }
+      return;
+    }
+
+    var io = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].isIntersecting) {
+          var t = entries[i].target;
+          if (t.hasAttribute('data-reveal')) {
+            t.classList.add('is-revealed');
+          }
+          if (t.hasAttribute('data-reveal-line')) {
+            t.classList.add('is-line-revealed');
+          }
+          io.unobserve(t);
+        }
+      }
+    }, { threshold: 0.06, rootMargin: '0px 0px -32px 0px' });
+
+    var items = document.querySelectorAll('[data-reveal], .section-band[data-reveal-line]');
+    for (var j = 0; j < items.length; j++) {
+      io.observe(items[j]);
+    }
+    revealVisibleElements();
+  }
+
+  function ensureRulerFrost() {
+    if (!document.querySelector('.ruler-frost')) {
+      var labels = document.getElementById('ruler-labels');
+      if (labels && labels.parentNode) {
+        var frost = document.createElement('div');
+        frost.className = 'ruler-frost';
+        frost.setAttribute('aria-hidden', 'true');
+        labels.parentNode.insertBefore(frost, labels);
+      }
+    }
+  }
+
   function init() {
+    collectSections();
+    ensureRulerFrost();
     applyTheme(state.theme);
     buildOdometer();
     buildRulerTape();
@@ -909,11 +1232,35 @@
       zhBtn.addEventListener('click', function () { applyLanguage('zh'); });
     }
 
+    var benchTabs = document.querySelectorAll('.bench-tab[data-bench-view]');
+    for (var bt = 0; bt < benchTabs.length; bt++) {
+      (function (btn) {
+        btn.addEventListener('click', function () {
+          state.benchView = btn.getAttribute('data-bench-view') || 'bars';
+          renderBenchStudio();
+          updateSectionMarks();
+          updateRuler();
+        });
+      })(benchTabs[bt]);
+    }
+
+    var precBtns = document.querySelectorAll('.bench-prec-btn[data-bench-prec]');
+    for (var bp = 0; bp < precBtns.length; bp++) {
+      (function (btn) {
+        btn.addEventListener('click', function () {
+          state.benchPrec = btn.getAttribute('data-bench-prec') || 'f64';
+          renderBenchStudio();
+        });
+      })(precBtns[bp]);
+    }
+
     var codeTabs = document.querySelectorAll('.code-tab');
     for (var i = 0; i < codeTabs.length; i++) {
       (function (btn) {
         btn.addEventListener('click', function () {
           renderCodeTab(btn.getAttribute('data-tab'));
+          updateSectionMarks();
+          updateRuler();
         });
       })(codeTabs[i]);
     }
@@ -934,9 +1281,52 @@
       });
     }
 
+    var nbCodes = document.querySelectorAll('.nb-code');
+    for (var nc = 0; nc < nbCodes.length; nc++) {
+      nbCodes[nc].innerHTML = highlightPython(nbCodes[nc].textContent || '');
+    }
+
+    var nbCopyBtns = document.querySelectorAll('.nb-copy-btn');
+    for (var nb = 0; nb < nbCopyBtns.length; nb++) {
+      (function (btn) {
+        btn.addEventListener('click', function () {
+          var cell = btn.closest('.nb-cell');
+          var codeEl = cell ? cell.querySelector('.nb-code') : null;
+          copyWithFeedback(btn, codeEl ? codeEl.textContent : '');
+        });
+      })(nbCopyBtns[nb]);
+    }
+
+    var tutPills = document.querySelectorAll('.tut-pill[data-tut-cat]');
+    if (tutPills.length > 0) {
+      for (var tp = 0; tp < tutPills.length; tp++) {
+        (function (pill) {
+          pill.addEventListener('click', function () {
+            var cat = pill.getAttribute('data-tut-cat') || 'all';
+            for (var k = 0; k < tutPills.length; k++) {
+              var active = tutPills[k].getAttribute('data-tut-cat') === cat;
+              tutPills[k].classList.toggle('is-active', active);
+              tutPills[k].setAttribute('aria-pressed', active ? 'true' : 'false');
+            }
+            var cards = document.querySelectorAll('.tut-cell[data-tut-cat]');
+            for (var c = 0; c < cards.length; c++) {
+              var match = cat === 'all' || cards[c].getAttribute('data-tut-cat') === cat;
+              cards[c].classList.toggle('is-hidden', !match);
+              if (match) {
+                cards[c].classList.add('is-revealed');
+              }
+            }
+            updateSectionMarks();
+            updateRuler();
+          });
+        })(tutPills[tp]);
+      }
+    }
+
     bindRulerEvents();
     updateSectionMarks();
     updateRuler();
+    initReveal();
 
     var rafPending = false;
     function scheduleUpdate() {
@@ -946,6 +1336,7 @@
       rafPending = true;
       window.requestAnimationFrame(function () {
         rafPending = false;
+        revealVisibleElements();
         updateRuler();
       });
     }
@@ -961,6 +1352,10 @@
       scheduleUpdate();
     }, { passive: true });
     window.addEventListener('resize', function () {
+      updateSectionMarks();
+      scheduleUpdate();
+    }, { passive: true });
+    window.addEventListener('load', function () {
       updateSectionMarks();
       scheduleUpdate();
     }, { passive: true });

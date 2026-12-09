@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tutorials &amp; Gallery — FullPOS v0.4.1</title>
+  <meta name="description" content="Fourteen focused FullPOS v0.4.1 Jupyter tutorials on real ERA5 137L and ORAS5 ocean fields: grids, horizontal/conservative remapping, spectral harmonics, filters, vertical coordinates, SL3D, severe weather, ocean FVM, and O(1) Zarr streaming." />
+  <link rel="icon" type="image/svg+xml" href="assets/fullpos-logo.svg?v=0.4.1" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="styles.css?v=0.4.1" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('fullpos-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="index.html" class="brand-cell" aria-label="FullPOS home">
+          <img src="assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="index.html" class="nav-link hud-label" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="tutorials.html" class="nav-link hud-label is-active" data-en="TUTORIALS" data-zh="教程图库">TUTORIALS</a>
+          <a href="atlas.html" class="nav-link hud-label" data-en="ATLAS" data-zh="架构图谱">ATLAS</a>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/QianyeSu/FullPos/tree/main/docs/notebooks" target="_blank" rel="noopener noreferrer">
+          <span>NOTEBOOKS</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="tut-top" class="section-band section-band--hero" data-anchor-label="TUTORIALS" data-anchor-label-zh="教程概览">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="tutpage.eye">01 / TUTORIALS &amp; GALLERY</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="tutpage.eyeMeta">14 EXECUTED NOTEBOOKS · ERA5 O320 · ORAS5 · V0.4.1</span>
+        </div>
+
+        <div class="section-body section-body--subpage">
+          <div class="section-head">
+            <h1 class="display-title" data-i18n="tutpage.title">Applied <span class="accent">post-processing workflows.</span></h1>
+            <p class="section-lead" data-i18n="tutpage.lead">Fourteen focused click-to-explore Jupyter tutorials covering 100% of the FullPos v0.4.1 public API on real ERA5 137L and ORAS5 ocean fields.</p>
+          </div>
+
+          <div class="tut-toolbar" role="region" aria-label="Tutorial category filter">
+            <div class="tut-pills">
+              <button type="button" class="tut-pill is-active" data-tut-cat="all" aria-pressed="true" data-en="All (14)" data-zh="全部 (14)">All (14)</button>
+              <button type="button" class="tut-pill" data-tut-cat="horiz" aria-pressed="false" data-en="Grids &amp; Horizontal" data-zh="网格与水平插值">Grids &amp; Horizontal</button>
+              <button type="button" class="tut-pill" data-tut-cat="spectral" aria-pressed="false" data-en="Spectral &amp; Filters" data-zh="球谐谱与滤波">Spectral &amp; Filters</button>
+              <button type="button" class="tut-pill" data-tut-cat="vertical" aria-pressed="false" data-en="Vertical &amp; SL3D" data-zh="垂直坐标与轨迹">Vertical &amp; SL3D</button>
+              <button type="button" class="tut-pill" data-tut-cat="weather" aria-pressed="false" data-en="Weather &amp; Ocean" data-zh="强天气与海洋">Weather &amp; Ocean</button>
+              <button type="button" class="tut-pill" data-tut-cat="streaming" aria-pressed="false" data-en="Streaming" data-zh="流式计算">Streaming</button>
+            </div>
+            <span class="hud-label" style="color: var(--faint);" data-en="100% PUBLIC API COVERAGE" data-zh="100% 公开 API 覆盖">100% PUBLIC API COVERAGE</span>
+          </div>
+
+          <div class="hairline-grid hairline-grid--two">
+            <article id="tut-01" class="hairline-cell tut-cell" data-tut-cat="horiz" data-reveal>
+              <a class="tut-card-media" href="tutorials/01_grid_gallery.html">
+                <img src="assets/figures/tut01_hero.png" alt="FullPos grid geometry atlas: O32, N32, F32, H8, C16, Lambert, Polar, SpaceView" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E01 %C2%B7 GRID GEOMETRY ATLAS%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3EO32 / N32 / F32 / H8 / C16 / LAMBERT / POLAR / SPACEVIEW%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">01 · GRIDS</span>
+                  <span class="cell-num hud-label">GAUSSIAN · HEALPIX · PROJ</span>
+                </div>
+                <h2 class="cell-title" data-en="Spherical, Gaussian &amp; Projected Grid Geometry Atlas" data-zh="球面、高斯与多投影网格几何全景"><a class="tut-title-link" href="tutorials/01_grid_gallery.html">Spherical, Gaussian &amp; Projected Grid Geometry Atlas</a></h2>
+                <p class="cell-desc" data-en="Multi-panel grid geometry atlas spanning O32, N32, F32, nested HEALPix H8, Cubed-Sphere C16, Lambert, Polar Stereographic, and SpaceView; plus grid_* constructors, predicates, cell areas, crop_area, and shift_longitude." data-zh="多面板网格几何图谱：涵盖 O32/N32/F32 高斯网格、HEALPix H8、Cubed-Sphere C16、Lambert、极射赤面及静止卫星投影，演示 grid_* 构造器、网格面积、crop_area 与经度移位。">Multi-panel grid geometry atlas spanning O32, N32, F32, nested HEALPix H8, Cubed-Sphere C16, Lambert, Polar Stereographic, and SpaceView; plus grid_* constructors, predicates, cell areas, crop_area, and shift_longitude.</p>
+                <a class="cell-link" href="tutorials/01_grid_gallery.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-02" class="hairline-cell tut-cell" data-tut-cat="horiz" data-reveal>
+              <a class="tut-card-media" href="tutorials/02_horizontal_and_coastal_lsm.html">
+                <img src="assets/figures/tut02_hero.png" alt="ERA5 O320 to F480 horizontal interpolation and coastal land-sea mask post-processing" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E02 %C2%B7 HORIZONTAL %26amp; COASTAL LSM%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3EERA5 O320%E2%86%92F480 %C2%B7 WENO %C2%B7 FE %C2%B7 SUHOW/LSM%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">02 · HORIZONTAL</span>
+                  <span class="cell-num hud-label">SUHOW · WENO · LSM</span>
+                </div>
+                <h2 class="cell-title" data-en="Horizontal Interpolation &amp; Coastal Land–Sea Masking" data-zh="水平网格插值与海岸线海陆掩膜处理"><a class="tut-title-link" href="tutorials/02_horizontal_and_coastal_lsm.html">Horizontal Interpolation &amp; Coastal Land–Sea Masking</a></h2>
+                <p class="cell-desc" data-en="Real ERA5 O320→F480 bilinear, monotonic q12, WENO, nearest, average, SphereKdTree KNN/Voronoi, FiniteElement, HEALPix, and gridbox_statistics; paired with coastal masked_surface_interpolate &amp; land_sea_mask_to_grid." data-zh="基于真实 ERA5 O320→F480 演示双线性、单调 12 点二次、WENO、KNN/Voronoi、有限元、HEALPix 及网格盒统计，并展示海岸线掩膜插值与海陆掩膜重采样。">Real ERA5 O320→F480 bilinear, monotonic q12, WENO, nearest, average, SphereKdTree KNN/Voronoi, FiniteElement, HEALPix, and gridbox_statistics; paired with coastal masked_surface_interpolate &amp; land_sea_mask_to_grid.</p>
+                <a class="cell-link" href="tutorials/02_horizontal_and_coastal_lsm.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-03" class="hairline-cell tut-cell" data-tut-cat="horiz" data-reveal>
+              <a class="tut-card-media" href="tutorials/03_conservative_vectors_and_weights.html">
+                <img src="assets/figures/tut03_hero.png" alt="Conservative remapping with CAAS positivity filter and vector wind regridding" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E03 %C2%B7 CONSERVATIVE %26amp; WEIGHTS%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3ECAAS %C2%B7 VECTOR WINDS %C2%B7 .FPW / ESMF / SCRIP%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">03 · CONSERVATIVE</span>
+                  <span class="cell-num hud-label">CAAS · VECTORS · .FPW</span>
+                </div>
+                <h2 class="cell-title" data-en="Conservative Remapping, Vector Winds &amp; Persistent Weights" data-zh="守恒重网格、矢量风场与持久化权重缓存"><a class="tut-title-link" href="tutorials/03_conservative_vectors_and_weights.html">Conservative Remapping, Vector Winds &amp; Persistent Weights</a></h2>
+                <p class="cell-desc" data-en="Mass-conserving conservative_interpolate with caas_filter positivity preservation, mass_weighted averages, vector/tensor wind transformations, reusable Regridder plans, and zero-copy .fpw / ESMF / SCRIP weight persistence." data-zh="演示二阶守恒重网格与 CAAS 保正限幅滤波、质量加权统计、三维矢量与张量风场重网格、Regridder 计划复用以及 .fpw / ESMF / SCRIP 权重存取。">Mass-conserving conservative_interpolate with caas_filter positivity preservation, mass_weighted averages, vector/tensor wind transformations, reusable Regridder plans, and zero-copy .fpw / ESMF / SCRIP weight persistence.</p>
+                <a class="cell-link" href="tutorials/03_conservative_vectors_and_weights.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-04" class="hairline-cell tut-cell" data-tut-cat="spectral" data-reveal>
+              <a class="tut-card-media" href="tutorials/04_spectral_harmonics_and_helmholtz.html">
+                <img src="assets/figures/tut04_hero.png" alt="200 hPa Helmholtz rotational/divergent wind decomposition and kinetic energy spectrum" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E04 %C2%B7 SPECTRAL %26amp; HELMHOLTZ%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3E200 HPA CURLY VECTOR %C2%B7 KE SPECTRUM %C2%B7 HEALPIX SH%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">04 · SPECTRAL</span>
+                  <span class="cell-num hud-label">HELMHOLTZ · KE · HEALPIX</span>
+                </div>
+                <h2 class="cell-title" data-en="Spectral Harmonics, Helmholtz Decomposition &amp; HEALPix SH" data-zh="球谐谱变换、Helmholtz 分解与 HEALPix 谱分析"><a class="tut-title-link" href="tutorials/04_spectral_harmonics_and_helmholtz.html">Spectral Harmonics, Helmholtz Decomposition &amp; HEALPix SH</a></h2>
+                <p class="cell-desc" data-en="200 hPa Helmholtz Vψ/Vχ decomposition rendered with skyborn.plot.curly_vector, log–log kinetic_energy_spectrum across T42/T159/T639, native HEALPix SH forward/inverse/vordiv, and spectral_fit / norms." data-zh="基于 ERA5 200 hPa 风场演示 Helmholtz 旋度/散度分解与 skyborn.plot.curly_vector 制图、T42/T159/T639 动能功率谱及原生 HEALPix 球谐变换。">200 hPa Helmholtz Vψ/Vχ decomposition rendered with skyborn.plot.curly_vector, log–log kinetic_energy_spectrum across T42/T159/T639, native HEALPix SH forward/inverse/vordiv, and spectral_fit / norms.</p>
+                <a class="cell-link" href="tutorials/04_spectral_harmonics_and_helmholtz.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-05" class="hairline-cell tut-cell" data-tut-cat="spectral" data-reveal>
+              <a class="tut-card-media" href="tutorials/05_spectral_filters_lam_and_schmidt.html">
+                <img src="assets/figures/tut05_hero.png" alt="Spectral filters, LAM Boyd E-zone, and Schmidt stretched sphere over East Asia" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E05 %C2%B7 FILTERS, LAM %26amp; SCHMIDT%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3EFPFILTER %C2%B7 CESARO %C2%B7 BOYD E-ZONE %C2%B7 STRETCHED SPHERE%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">05 · FILTERS</span>
+                  <span class="cell-num hud-label">FPFILTER · LAM · SCHMIDT</span>
+                </div>
+                <h2 class="cell-title" data-en="Spectral Filters, LAM Boyd E-Zone &amp; Schmidt Stretched Grids" data-zh="球谐滤波、LAM Boyd 扩展区与 Schmidt 拉伸变换"><a class="tut-title-link" href="tutorials/05_spectral_filters_lam_and_schmidt.html">Spectral Filters, LAM Boyd E-Zone &amp; Schmidt Stretched Grids</a></h2>
+                <p class="cell-desc" data-en="SpectralFilter, fpfilter, Gaussian, Cesaro, bandpass, and fused frame filters; regional LamSpectralTransform with Boyd E-zone bi-periodicization; and Schmidt stretched-sphere transforms focused over East Asia." data-zh="全面展示 FPFILTER、高斯、Cesaro 与带通滤波，有限区域 LAM Boyd E 区双周期延拓变换，以及聚焦东亚的 Schmidt 变分辨率拉伸球面谱变换。">SpectralFilter, fpfilter, Gaussian, Cesaro, bandpass, and fused frame filters; regional LamSpectralTransform with Boyd E-zone bi-periodicization; and Schmidt stretched-sphere transforms focused over East Asia.</p>
+                <a class="cell-link" href="tutorials/05_spectral_filters_lam_and_schmidt.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-06" class="hairline-cell tut-cell" data-tut-cat="vertical" data-reveal>
+              <a class="tut-card-media" href="tutorials/06_vertical_coordinates_credit_style.html">
+                <img src="assets/figures/tut06_hero.png" alt="Tibetan Plateau 30N constant pressure vs 137L hybrid eta terrain-following comparison" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E06 %C2%B7 VERTICAL COORDINATES%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3E30N TIBETAN PLATEAU %C2%B7 ETA VS PRESSURE / THETA / PV%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">06 · VERTICAL</span>
+                  <span class="cell-num hud-label">APACHE · P / θ / H / PV</span>
+                </div>
+                <h2 class="cell-title" data-en="Vertical Coordinates: Hybrid Eta to Pressure, Theta &amp; PV" data-zh="垂直坐标转换：137 层 η 地形追随至等压面/位温/位涡"><a class="tut-title-link" href="tutorials/06_vertical_coordinates_credit_style.html">Vertical Coordinates: Hybrid Eta to Pressure, Theta &amp; PV</a></h2>
+                <p class="cell-desc" data-en="Tibetan Plateau 30°N cross-section contrasting constant pressure vs 137L hybrid eta terrain-following levels, plus OpenIFS CY49R1 APACHE/pressure_pp2dint targets (P, θ, H, PV) and ThermodynamicConstants." data-zh="青藏高原 30°N 纬向剖面对比等压面与 137 层混合 η 地形追随坐标，以及 OpenIFS CY49R1 APACHE 四大目标面（气压、位温、位势高度、位涡）垂直插值。">Tibetan Plateau 30°N cross-section contrasting constant pressure vs 137L hybrid eta terrain-following levels, plus OpenIFS CY49R1 APACHE/pressure_pp2dint targets (P, θ, H, PV) and ThermodynamicConstants.</p>
+                <a class="cell-link" href="tutorials/06_vertical_coordinates_credit_style.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-07" class="hairline-cell tut-cell" data-tut-cat="vertical" data-reveal>
+              <a class="tut-card-media" href="tutorials/07_orography_927_and_ppm_surface.html">
+                <img src="assets/figures/tut07_hero.png" alt="OpenIFS 927 changed-orography remap_model_levels_3d and PPM vertical conservative remapping" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E07 %C2%B7 OROGRAPHY 927 %26amp; PPM%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3EPORO1!=PORO2 %C2%B7 PPM CONSERVATIVE %C2%B7 ACHMT SURFACE%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">07 · 927 &amp; PPM</span>
+                  <span class="cell-num hud-label">PORO1!=PORO2 · SURFACE</span>
+                </div>
+                <h2 class="cell-title" data-en="OpenIFS 927 Orography Remapping &amp; Conservative PPM" data-zh="OpenIFS 927 地形重构、PPM 守恒重映射与近地面物理"><a class="tut-title-link" href="tutorials/07_orography_927_and_ppm_surface.html">OpenIFS 927 Orography Remapping &amp; Conservative PPM</a></h2>
+                <p class="cell-desc" data-en="Changed-orography remap_model_levels_3d (PORO1!=PORO2), vertical_conservative_remap PPM, ctvtot, gpept, gpiet, saturation humidity capping, surface orography correction, and diagnose_surface_achmt." data-zh="演示 OpenIFS 927 跨地形高度层重映射（PORO1!=PORO2）、PPM 守恒垂直重映射、虚温/总能量积分、饱和比湿限幅及近地面 ACHMT 诊断。">Changed-orography remap_model_levels_3d (PORO1!=PORO2), vertical_conservative_remap PPM, ctvtot, gpept, gpiet, saturation humidity capping, surface orography correction, and diagnose_surface_achmt.</p>
+                <a class="cell-link" href="tutorials/07_orography_927_and_ppm_surface.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-08" class="hairline-cell tut-cell" data-tut-cat="vertical" data-reveal>
+              <a class="tut-card-media" href="tutorials/08_aircraft_and_radiosonde_3d.html">
+                <img src="assets/figures/tut08_hero.png" alt="3D arbitrary-point interpolation along trans-Eurasian aircraft flight track and radiosonde sounding" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E08 %C2%B7 AIRCRAFT %26amp; RADIOSONDE 3D%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3EINTERPOLATE_3D_POINTS %C2%B7 FLIGHT CURTAIN %C2%B7 SOUNDING%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">08 · 3D POINTS</span>
+                  <span class="cell-num hud-label">FLIGHT · RADIOSONDE</span>
+                </div>
+                <h2 class="cell-title" data-en="Aircraft Flight Profiles &amp; Virtual Radiosonde 3D Interpolation" data-zh="三维任意点插值：航空航线剖面与虚拟探空廓线"><a class="tut-title-link" href="tutorials/08_aircraft_and_radiosonde_3d.html">Aircraft Flight Profiles &amp; Virtual Radiosonde 3D Interpolation</a></h2>
+                <p class="cell-desc" data-en="interpolate_3d_points along a commercial East Asia–Siberia–Europe flight track paired with 250 hPa curly_vector jet context, vertical T/u/PV flight curtains, and virtual radiosonde profiles." data-zh="使用 interpolate_3d_points 提取东亚至欧洲跨洲际航线与高空急流三维剖面（温度/纬向风/位涡）及虚拟探空廓线。">interpolate_3d_points along a commercial East Asia–Siberia–Europe flight track paired with 250 hPa curly_vector jet context, vertical T/u/PV flight curtains, and virtual radiosonde profiles.</p>
+                <a class="cell-link" href="tutorials/08_aircraft_and_radiosonde_3d.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-09" class="hairline-cell tut-cell" data-tut-cat="vertical" data-reveal>
+              <a class="tut-card-media" href="tutorials/09_semi_lagrangian_3d_trajectories.html">
+                <img src="assets/figures/tut09_hero.png" alt="3D Semi-Lagrangian air-parcel trajectory ensemble across 850 hPa inflow and 300 hPa jet" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E09 %C2%B7 SL3D TRAJECTORIES%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3ESAMPLE_TRAJECTORIES %C2%B7 SETTLS %C2%B7 WENO32%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">09 · SL3D</span>
+                  <span class="cell-num hud-label">SETTLS · CUBIC32 · WENO</span>
+                </div>
+                <h2 class="cell-title" data-en="3D Semi-Lagrangian Trajectories &amp; Parcel Evolution" data-zh="三维半拉格朗日轨迹追踪与气块拉格朗日演变"><a class="tut-title-link" href="tutorials/09_semi_lagrangian_3d_trajectories.html">3D Semi-Lagrangian Trajectories &amp; Parcel Evolution</a></h2>
+                <p class="cell-desc" data-en="sample_trajectories forward/backward air-parcel ensembles across 850 hPa moist inflow and 300 hPa jet cores, Lagrangian p/θ/q evolution, and cubic32 / quasi-monotone / WENO scheme comparisons." data-zh="基于 sample_trajectories 追踪 850 hPa 暖湿输送带与 300 hPa 急流核的前/后向三维气块轨迹及气压/位温/比湿沿迹演变对比。">sample_trajectories forward/backward air-parcel ensembles across 850 hPa moist inflow and 300 hPa jet cores, Lagrangian p/θ/q evolution, and cubic32 / quasi-monotone / WENO scheme comparisons.</p>
+                <a class="cell-link" href="tutorials/09_semi_lagrangian_3d_trajectories.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-10" class="hairline-cell tut-cell" data-tut-cat="weather" data-reveal>
+              <a class="tut-card-media" href="tutorials/10_overturning_msf_and_ivt.html">
+                <img src="assets/figures/tut10_hero.png" alt="Hadley meridional mass streamfunction with arrow_contour and global IVT with curly_vector" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E10 %C2%B7 OVERTURNING MSF %26amp; IVT%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3EMASS_STREAMFUNCTION %C2%B7 OMEGA %C2%B7 IVT / TCWV%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">10 · OVERTURNING</span>
+                  <span class="cell-num hud-label">MSF · OMEGA · IVT · CUMSUM</span>
+                </div>
+                <h2 class="cell-title" data-en="Overturning Mass Streamfunction, Vertical Velocity &amp; IVT" data-zh="经向质量流函数、连续方程垂直速度与水汽输送 IVT"><a class="tut-title-link" href="tutorials/10_overturning_msf_and_ivt.html">Overturning Mass Streamfunction, Vertical Velocity &amp; IVT</a></h2>
+                <p class="cell-desc" data-en="Hadley &amp; Walker mass_streamfunction with skyborn.plot.arrow_contour, global diagnose_ivt / diagnose_tcwv atmospheric rivers via curly_vector, column_integral, column_cumsum, column energy, and continuity omega." data-zh="利用原生 7 网格 mass_streamfunction 与 arrow_contour 绘制 Hadley/Walker 翻转环流，结合 curly_vector 呈现全球水汽通量 IVT/TCWV、垂直积分与连续方程垂直速度。">Hadley &amp; Walker mass_streamfunction with skyborn.plot.arrow_contour, global diagnose_ivt / diagnose_tcwv atmospheric rivers via curly_vector, column_integral, column_cumsum, column energy, and continuity omega.</p>
+                <a class="cell-link" href="tutorials/10_overturning_msf_and_ivt.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-11" class="hairline-cell tut-cell" data-tut-cat="weather" data-reveal>
+              <a class="tut-card-media" href="tutorials/11_severe_weather_diagnostics.html">
+                <img src="assets/figures/tut11_hero.png" alt="4-panel ERA5 137L synoptic severe weather diagnostics: MSLP, CAPE, tropopause, freezing level" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E11 %C2%B7 SEVERE WEATHER DIAGNOSTICS%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3ECAPE/CIN %C2%B7 SRH %C2%B7 TROPOPAUSE %C2%B7 PTYPE %C2%B7 GUST%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">11 · WEATHER</span>
+                  <span class="cell-num hud-label">CAPE · SRH · PV · PTYPE</span>
+                </div>
+                <h2 class="cell-title" data-en="Synoptic &amp; Severe Convection Diagnostics on ERA5 137L" data-zh="ERA5 137 层强天气与热力学诊断全集"><a class="tut-title-link" href="tutorials/11_severe_weather_diagnostics.html">Synoptic &amp; Severe Convection Diagnostics on ERA5 137L</a></h2>
+                <p class="cell-desc" data-en="Complete OpenIFS PP-chain diagnostics: diagnose_msl, seapre, geopotential, RH, θw, CAPE/CIN (CapeBounds), SRH, tropopause (TropopauseConfig), PV, cloud base, freezing level, precipitation type (PtypeThresholds), and wind gust." data-zh="完整涵盖海平面气压、位势高度、相对湿度、湿球位温、CAPE/CIN、风暴相对螺旋度 SRH、对流层顶、位涡、云底/零度层、降水相态与阵风诊断。">Complete OpenIFS PP-chain diagnostics: diagnose_msl, seapre, geopotential, RH, θw, CAPE/CIN (CapeBounds), SRH, tropopause (TropopauseConfig), PV, cloud base, freezing level, precipitation type (PtypeThresholds), and wind gust.</p>
+                <a class="cell-link" href="tutorials/11_severe_weather_diagnostics.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-12" class="hairline-cell tut-cell" data-tut-cat="weather" data-reveal>
+              <a class="tut-card-media" href="tutorials/12_ocean_coordinates_and_cgrid.html">
+                <img src="assets/figures/tut12_hero.png" alt="Real ORAS5 ocean z, sigma, and potential density sigma0 cross-section and Arakawa C-grid" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E12 %C2%B7 OCEAN %26amp; ARAKAWA C-GRID%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3EORAS5 Z / SIGMA / SIGMA0 %C2%B7 C-GRID VORTICITY%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">12 · OCEAN</span>
+                  <span class="cell-num hud-label">ORAS5 · C-GRID · σ₀</span>
+                </div>
+                <h2 class="cell-title" data-en="ORAS5 Ocean Coordinates &amp; Arakawa C-Grid Operators" data-zh="ORAS5 海洋垂直坐标转换与 Arakawa-C 交错网格算子"><a class="tut-title-link" href="tutorials/12_ocean_coordinates_and_cgrid.html">ORAS5 Ocean Coordinates &amp; Arakawa C-Grid Operators</a></h2>
+                <p class="cell-desc" data-en="Real ORAS5 ocean temperature/salinity cross-sections across z, terrain-following sigma, and potential density σ₀ via ocean_potential_density &amp; ocean_vertical_interpolate, plus ArakawaCGrid divergence, vorticity, and staggered vectors." data-zh="基于真实 ORAS5 海洋再分析演示深度 z、地形追随 σ 与等位密 σ₀ 坐标转换，以及 Arakawa-C 交错网格 A↔C 转换、涡度散度与矢量重网格。">Real ORAS5 ocean temperature/salinity cross-sections across z, terrain-following sigma, and potential density σ₀ via ocean_potential_density &amp; ocean_vertical_interpolate, plus ArakawaCGrid divergence, vorticity, and staggered vectors.</p>
+                <a class="cell-link" href="tutorials/12_ocean_coordinates_and_cgrid.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-13" class="hairline-cell tut-cell" data-tut-cat="weather" data-reveal>
+              <a class="tut-card-media" href="tutorials/13_spherical_fvm_nabla_operators.html">
+                <img src="assets/figures/tut13_hero.png" alt="Spherical Finite-Volume Nabla operators gradient, divergence, curl, and Laplacian" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E13 %C2%B7 SPHERICAL FVM NABLA%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3ENABLA GRADIENT / DIVERGENCE / CURL / LAPLACIAN%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">13 · FVM NABLA</span>
+                  <span class="cell-num hud-label">GRAD · DIV · CURL · LAP</span>
+                </div>
+                <h2 class="cell-title" data-en="Spherical Finite-Volume Nabla Operators &amp; Benchmarks" data-zh="球面有限体积 Nabla 算子与解析基准检验"><a class="tut-title-link" href="tutorials/13_spherical_fvm_nabla_operators.html">Spherical Finite-Volume Nabla Operators &amp; Benchmarks</a></h2>
+                <p class="cell-desc" data-en="ECMWF MIR NablaFilter spherical finite-volume nabla_gradient, nabla_divergence, nabla_curl, and nabla_laplacian verified against exact analytical spherical harmonic vector calculus benchmarks." data-zh="展示 ECMWF MIR 有限体积球面算子 nabla_gradient、nabla_divergence、nabla_curl 与 nabla_laplacian，并与解析球谐矢量微积分基准严格比对。">ECMWF MIR NablaFilter spherical finite-volume nabla_gradient, nabla_divergence, nabla_curl, and nabla_laplacian verified against exact analytical spherical harmonic vector calculus benchmarks.</p>
+                <a class="cell-link" href="tutorials/13_spherical_fvm_nabla_operators.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+
+            <article id="tut-14" class="hairline-cell tut-cell" data-tut-cat="streaming" data-reveal>
+              <a class="tut-card-media" href="tutorials/14_zarr_streaming_and_v041_governance.html">
+                <img src="assets/figures/tut14_hero.png" alt="O(1) Zarr streaming RSS stability and StreamingAccumulator bit-exact parity" loading="lazy" onerror="this.onerror=null;this.src='data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 640 400%22%3E%3Crect width=%22640%22 height=%22400%22 fill=%22%23faf9f7%22/%3E%3Crect x=%2224%22 y=%2224%22 width=%22592%22 height=%22352%22 fill=%22none%22 stroke=%22%23101014%22 stroke-opacity=%220.16%22/%3E%3Ctext x=%22320%22 y=%22192%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2215%22 fill=%22%230d4f8b%22%3E14 %C2%B7 ZARR STREAMING %26amp; V0.4.1%3C/text%3E%3Ctext x=%22320%22 y=%22218%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-size=%2212%22 fill=%22%23101014%22 fill-opacity=%220.48%22%3EO(1) RSS %C2%B7 15 ACCUMULATORS %C2%B7 PLANNERPOLICY %C2%B7 GRIBX%3C/text%3E%3C/svg%3E';" />
+              </a>
+              <div class="tut-cell__body">
+                <div class="cell-top">
+                  <span class="cell-badge">14 · STREAMING</span>
+                  <span class="cell-num hud-label">ZARR V3 · V0.4.1 · GRIBX</span>
+                </div>
+                <h2 class="cell-title" data-en="O(1) Zarr v3 Streaming, Accumulators &amp; v0.4.1 Governance" data-zh="O(1) 内存 Zarr v3 流式计算、累加器与 v0.4.1 参数治理"><a class="tut-title-link" href="tutorials/14_zarr_streaming_and_v041_governance.html">O(1) Zarr v3 Streaming, Accumulators &amp; v0.4.1 Governance</a></h2>
+                <p class="cell-desc" data-en="Flat O(1) RSS stream_regrid &amp; regrid_zarr, PlannerPolicy, RuntimeConfig, ResourceBudget, AdaptiveVerticalChunker, all 15 bit-exact Streaming*Accumulators, CooperativeHostLease, .fp xarray accessors, and gribx interop." data-zh="实测 O(1) 恒定内存的 Zarr v3 流式重网格、PlannerPolicy 与 RuntimeConfig 内存治理、全系列 15 类比特级一致流式累加器、xarray .fp 访问器及 gribx 读写联动。">Flat O(1) RSS stream_regrid &amp; regrid_zarr, PlannerPolicy, RuntimeConfig, ResourceBudget, AdaptiveVerticalChunker, all 15 bit-exact Streaming*Accumulators, CooperativeHostLease, .fp xarray accessors, and gribx interop.</p>
+                <a class="cell-link" href="tutorials/14_zarr_streaming_and_v041_governance.html" data-en="READ TUTORIAL →" data-zh="阅读教程 →">READ TUTORIAL →</a>
+              </div>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true">
+        <span class="tick tick--left"></span>
+        <span class="tick tick--right"></span>
+      </div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <div class="footer-links hud-label">
+          <a href="index.html" data-en="HOME" data-zh="首页">HOME</a>
+          <a href="atlas.html" data-i18n="foot.atlas">ATLAS</a>
+          <a href="https://github.com/QianyeSu/FullPos/blob/main/VALIDATION.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.val">VALIDATION</a>
+          <a href="https://github.com/QianyeSu/FullPos" target="_blank" rel="noopener noreferrer">GITHUB</a>
+          <a href="#tut-top" data-en="TOP ↑" data-zh="顶部 ↑">TOP ↑</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div class="ruler-frost" aria-hidden="true"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div
+    id="scroll-ruler"
+    class="scroll-ruler"
+    role="scrollbar"
+    aria-label="Page scroll ruler"
+    aria-orientation="vertical"
+    aria-valuemin="0"
+    aria-valuemax="100"
+    aria-valuenow="0"
+    tabindex="0"
+  >
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle">
+        <div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js?v=0.4.1"></script>
+</body>
+</html>
