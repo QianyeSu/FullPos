@@ -91,7 +91,7 @@ import cmaps
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
-from skyborn.plot import add_equal_axes, curly_vector, curly_vector_key
+from skyborn.plot import add_equal_axes, createFigure, curly_vector, curly_vector_key
 
 from fullpos import interpolate_3d_points, vertical_interpolate
 
@@ -106,20 +106,25 @@ def style_map_axes(ax, *, land_color=&quot;#f0efe9&quot;, coast_color=&quot;#3b3
     for spine in ax.spines.values():
         spine.set_linewidth(0.65)
         spine.set_edgecolor(&quot;#444444&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
     gl = ax.gridlines(draw_labels=False, linewidth=0.35, color=&quot;#999999&quot;, alpha=0.45, linestyle=&quot;--&quot;)
     gl.top_labels = False
     gl.right_labels = False
 
 
-def despine_axes(ax):
+def despine_axes(ax, *, keep_right=False):
     ax.spines[&quot;top&quot;].set_visible(False)
-    ax.spines[&quot;right&quot;].set_visible(False)
-    ax.spines[&quot;left&quot;].set_linewidth(0.75)
-    ax.spines[&quot;bottom&quot;].set_linewidth(0.75)
-    ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+    ax.spines[&quot;right&quot;].set_visible(keep_right)
+    sides = (&quot;left&quot;, &quot;bottom&quot;, &quot;right&quot;) if keep_right else (&quot;left&quot;, &quot;bottom&quot;)
+    for side in sides:
+        ax.spines[side].set_linewidth(0.75)
+        ax.spines[side].set_edgecolor(&quot;#222222&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
+    ax.xaxis.label.set_fontsize(9.5)
+    ax.yaxis.label.set_fontsize(9.5)
 
 
-def save_figure(fig, filename: str, dpi: int = 150):
+def save_figure(fig, filename: str, dpi: int = 300):
     out = FIG_DIR / filename
     fig.savefig(out, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
     return out
@@ -260,7 +265,7 @@ curtain_ds = interpolate_3d_points(
     bounds=&quot;nan&quot;,
 )
 
-# 250 hPa background jet map on F96 for Cartopy panel (a)
+# 250 hPa background jet map on F96 for Cartopy panel a
 ds96_uv = xr.Dataset(
     {&quot;t&quot;: ((&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), t96), &quot;u&quot;: ((&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), u96), &quot;v&quot;: ((&quot;hybrid&quot;, &quot;latitude&quot;, &quot;longitude&quot;), v96)},
     coords={&quot;hybrid&quot;: np.arange(1, 138), &quot;latitude&quot;: lats96, &quot;longitude&quot;: lons96},
@@ -270,7 +275,7 @@ jet250 = vertical_interpolate(
     ds96_uv, target=&quot;pressure&quot;, levels=[25000.0], variables=[&quot;t&quot;, &quot;u&quot;, &quot;v&quot;],
     surface_pressure=sp96_da, hybrid_coefficients=(ak, bk),
 ).isel(pressure=0)</code></pre>
-  <pre class="nb-out"><code>Flight track interpolated (240 waypoints, total 8859 km): T=[205.6, 280.9] K, max wind=78.4 m/s</code></pre>
+  <pre class="nb-out"><code>Flight track interpolated (240 waypoints, total 8859 km): T=[205.6, 281.3] K, max wind=78.4 m/s</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>2. Virtual Radiosonde Soundings &amp; Multi-Scheme Comparison</h2>
@@ -331,30 +336,32 @@ print(
     f&quot;max |vspcqm - linear| = {float(np.nanmax(np.abs(lhasa_t_schemes[&#x27;vspcqm&#x27;] - lhasa_t_schemes[&#x27;linear&#x27;]))):.3f} K | &quot;
     f&quot;max |full64 - compact32| = {float(np.max(np.abs(lhasa_t_schemes[&#x27;cubic_qm&#x27;][valid] - lhasa_compact[valid]))):.3f} K&quot;
 )</code></pre>
-  <pre class="nb-out"><code>Lhasa sounding valid levels: 37/75 | max |vspcqm - linear| = 0.487 K | max |full64 - compact32| = 0.053 K</code></pre>
+  <pre class="nb-out"><code>Lhasa sounding valid levels: 43/75 | max |vspcqm - linear| = 0.882 K | max |full64 - compact32| = 0.050 K</code></pre>
 </div>
 <div class="nb-cell" data-reveal>
   <div class="nb-cell__bar">
     <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code"># Build 3-panel tut08_hero.png in Skyborn style
-fig = plt.figure(figsize=(13.8, 9.0))
-gs = fig.add_gridspec(2, 2, height_ratios=[1.15, 1.0], width_ratios=[1.48, 1.0], hspace=0.33, wspace=0.42)
+  <pre class="code-pre"><code class="nb-code"># Build 3-panel tut08_hero.png
+fig = createFigure(
+    figsize=(13.4, 8.2),
+    dpi=300,
+    subplotAdj={&quot;left&quot;: 0.06, &quot;right&quot;: 0.92, &quot;top&quot;: 0.94, &quot;bottom&quot;: 0.08},
+)
+gs = fig.add_gridspec(2, 2, height_ratios=[1.15, 1.0], width_ratios=[1.36, 1.0], hspace=0.28, wspace=0.44)
 
-# (a) Cartopy map of 250 hPa jet + curly_vector + commercial flight track
+# a: Cartopy map of 250 hPa jet + curly_vector + commercial flight track
 ax_map = fig.add_subplot(gs[0, :], projection=ccrs.PlateCarree())
 ax_map.set_extent([-5, 148, 12, 68], crs=ccrs.PlateCarree())
 style_map_axes(ax_map)
 
-# Prepare ascending-latitude F96 subset for curly_vector
 jet_sub = jet250.sortby(&quot;latitude&quot;).sel(latitude=slice(10, 72))
 u_bg = jet_sub[&quot;u&quot;].values
 v_bg = jet_sub[&quot;v&quot;].values
 spd_bg = np.hypot(u_bg, v_bg)
 lon_bg = jet_sub[&quot;longitude&quot;].values
 lat_bg = jet_sub[&quot;latitude&quot;].values
-# Shift 0..360 -&gt; -180..180 for clean Euro-Asian extent
 lon_wrapped = ((lon_bg + 180.0) % 360.0) - 180.0
 order = np.argsort(lon_wrapped)
 lon_w = lon_wrapped[order]
@@ -365,67 +372,88 @@ m_lon = (lon_w &gt;= -10) &amp; (lon_w &lt;= 155)
 
 cf_map = ax_map.contourf(
     lon_w[m_lon], lat_bg, spd_w[:, m_lon],
-    levels=np.linspace(15, 95, 17), cmap=cmaps.WhiteBlueGreenYellowRed, extend=&quot;max&quot;,
-    transform=ccrs.PlateCarree(), alpha=0.84, zorder=2,
+    levels=np.linspace(15, 95, 17), cmap=cmaps.MPL_YlGnBu, extend=&quot;max&quot;,
+    transform=ccrs.PlateCarree(), alpha=0.86, zorder=2,
 )
 cv = curly_vector(
     ax_map, lon_w[m_lon], lat_bg, u_w[:, m_lon], v_w[:, m_lon],
-    transform=ccrs.PlateCarree(), density=0.82, linewidth=0.85, color=&quot;#111827&quot;,
-    arrowstyle=&quot;-&gt;&quot;, arrowsize=1.1, integration_direction=&quot;both&quot;, zorder=3,
+    transform=ccrs.PlateCarree(), density=0.80, linewidth=0.82, color=&quot;#1e293b&quot;,
+    arrowstyle=&quot;-&gt;&quot;, arrowsize=1.08, integration_direction=&quot;both&quot;, zorder=3,
 )
-curly_vector_key(ax_map, cv, U=50.0, units=&quot;m/s&quot;, loc=&quot;lower left&quot;, width=0.14, height=0.075)
+curly_vector_key(
+    ax_map,
+    cv,
+    U=50.0,
+    units=&quot;m s$^{-1}$&quot;,
+    loc=&quot;lower left&quot;,
+    width=0.135,
+    height=0.068,
+    show_description=False,
+    text_props={&quot;fontsize&quot;: 8.5},
+    patch_props={&quot;linewidth&quot;: 0.65, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;facecolor&quot;: &quot;white&quot;, &quot;alpha&quot;: 0.94},
+)
 
-# Flight track colored by air temperature
+# Flight track colored with perceptually uniform MPL_YlOrRd_r
 flt_lon_w = ((flt_lon + 180.0) % 360.0) - 180.0
+ax_map.plot(flt_lon_w, flt_lat, color=&quot;white&quot;, lw=2.8, alpha=0.88, clip_on=True, transform=ccrs.PlateCarree(), zorder=5)
 sc_flt = ax_map.scatter(
-    flt_lon_w, flt_lat, c=flt_ds[&quot;t&quot;].values, cmap=cmaps.NCV_jet,
-    s=18, edgecolors=&quot;white&quot;, linewidths=0.25, transform=ccrs.PlateCarree(), zorder=6,
+    flt_lon_w, flt_lat, c=flt_ds[&quot;t&quot;].values, cmap=cmaps.MPL_YlOrRd_r,
+    s=16, edgecolors=&quot;#333333&quot;, linewidths=0.22, clip_on=True, transform=ccrs.PlateCarree(), zorder=6,
 )
 for lbl, la, lo in [(&quot;Shanghai (PVG)&quot;, 31.14, 121.81), (&quot;Frankfurt (FRA)&quot;, 50.03, 8.57), (&quot;Lhasa&quot;, 29.65, 91.10)]:
-    ax_map.plot(lo, la, marker=&quot;o&quot;, markersize=5.5, color=&quot;#111111&quot;, markerfacecolor=&quot;#ffdd00&quot;, transform=ccrs.PlateCarree(), zorder=7)
-    ax_map.text(lo + 1.8, la + 1.4, lbl, fontsize=8.5, fontweight=&quot;bold&quot;, color=&quot;#111111&quot;, transform=ccrs.PlateCarree(), zorder=8,
-                bbox=dict(boxstyle=&quot;square,pad=0.15&quot;, facecolor=&quot;white&quot;, edgecolor=&quot;none&quot;, alpha=0.75))
+    ax_map.plot(
+        lo, la, marker=&quot;o&quot;, markersize=5.2, color=&quot;#111827&quot;, markerfacecolor=&quot;#f59e0b&quot;,
+        clip_on=True, transform=ccrs.PlateCarree(), zorder=7,
+    )
+    ax_map.text(
+        lo + 1.8, la + 1.4, lbl, fontsize=8.4, fontweight=&quot;normal&quot;, color=&quot;#111827&quot;,
+        clip_on=True, transform=ccrs.PlateCarree(), zorder=8,
+        bbox=dict(boxstyle=&quot;square,pad=0.12&quot;, facecolor=&quot;white&quot;, edgecolor=&quot;none&quot;, alpha=0.78),
+    )
 
-ax_map.set_title(&quot;(a) 250 hPa Jet Stream (curly_vector) &amp; 3D Commercial Flight Track (PVG → FRA)&quot;, loc=&quot;left&quot;, fontsize=10.5, fontweight=&quot;bold&quot;, pad=8)
-cb_map = fig.colorbar(cf_map, cax=add_equal_axes(ax_map, loc=&quot;right&quot;, pad=0.015, width=0.016))
-cb_map.set_label(&quot;250 hPa Wind Speed (m s$^{-1}$)&quot;, fontsize=9.0)
+ax_map.set_title(&quot;a   250 hPa jet stream &amp; commercial flight track (PVG → FRA)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+cb_map = fig.colorbar(cf_map, cax=add_equal_axes(ax_map, loc=&quot;right&quot;, pad=0.02, width=0.018))
+cb_map.set_label(&quot;250 hPa wind speed (m s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb_map.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (b) Vertical flight curtain
+# b: Vertical flight curtain
 ax_cur = fig.add_subplot(gs[1, 0])
 u_cur = curtain_ds[&quot;u&quot;].values
 t_cur = curtain_ds[&quot;t&quot;].values
 cf_cur = ax_cur.contourf(flt_dist, curtain_p_pa / 100.0, u_cur, levels=np.linspace(-20, 80, 21), cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
 cs_cur = ax_cur.contour(flt_dist, curtain_p_pa / 100.0, t_cur, levels=np.arange(200, 290, 10), colors=&quot;#222222&quot;, linewidths=0.7)
 ax_cur.clabel(cs_cur, fmt=&quot;%d K&quot;, fontsize=7.5)
-ax_cur.plot(flt_dist, flt_p_pa / 100.0, color=&quot;white&quot;, linewidth=3.4, zorder=5)
-ax_cur.plot(flt_dist, flt_p_pa / 100.0, color=&quot;#111111&quot;, linewidth=1.8, zorder=6, label=&quot;Flight Cruise Profile&quot;)
-# Mask underground terrain silhouette from NaN boundary in curtain
+ax_cur.plot(flt_dist, flt_p_pa / 100.0, color=&quot;white&quot;, linewidth=3.2, clip_on=True, zorder=5)
+ax_cur.plot(flt_dist, flt_p_pa / 100.0, color=&quot;#111827&quot;, linewidth=1.8, clip_on=True, zorder=6, label=&quot;Flight cruise profile&quot;)
 first_valid = np.argmax(np.isfinite(u_cur), axis=0)
 p_surf_track = np.where(np.isnan(u_cur[0]), curtain_p_pa[first_valid] / 100.0, 1000.0)
-ax_cur.fill_between(flt_dist, p_surf_track, 1020.0, facecolor=&quot;0.78&quot;, edgecolor=&quot;#222222&quot;, hatch=&quot;///&quot;, linewidth=0.7, zorder=4)
+ax_cur.fill_between(flt_dist, p_surf_track, 1020.0, facecolor=&quot;#dcdad2&quot;, edgecolor=&quot;#333333&quot;, hatch=&quot;//&quot;, linewidth=0.7, zorder=4)
+ax_cur.plot(flt_dist, p_surf_track, color=&quot;white&quot;, linewidth=2.0, clip_on=True, zorder=5)
+ax_cur.plot(flt_dist, p_surf_track, color=&quot;#1a1a1a&quot;, linewidth=0.8, clip_on=True, zorder=6)
 ax_cur.set_ylim(1000, 50)
-ax_cur.set_title(&quot;(b) Vertical Flight Curtain: Zonal Wind $u$, $T$ &amp; Terrain&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
-ax_cur.set_xlabel(&quot;Great-Circle Distance from Shanghai (km)&quot;, fontsize=9.0)
-ax_cur.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.0)
-ax_cur.legend(loc=&quot;lower right&quot;, frameon=True, fontsize=8.0)
+ax_cur.set_title(&quot;b   Vertical flight curtain: zonal wind $u$, $T$ &amp; terrain&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax_cur.set_xlabel(&quot;Great-circle distance from Shanghai (km)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_cur.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_cur.legend(loc=&quot;lower right&quot;, bbox_to_anchor=(0.99, 0.09), frameon=False, fontsize=8.2)
 despine_axes(ax_cur)
-cb_cur = fig.colorbar(cf_cur, cax=add_equal_axes(ax_cur, loc=&quot;right&quot;, pad=0.02, width=0.022))
-cb_cur.set_label(&quot;$u$ (m s$^{-1}$)&quot;, fontsize=8.5)
+cb_cur = fig.colorbar(cf_cur, cax=add_equal_axes(ax_cur, loc=&quot;right&quot;, pad=0.014, width=0.018))
+cb_cur.set_label(&quot;$u$ (m s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb_cur.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (c) Virtual radiosonde soundings (Lhasa vs Tokyo + scheme check)
+# c: Virtual radiosonde soundings (Lhasa vs Tokyo)
 ax_snd = fig.add_subplot(gs[1, 1])
-ax_snd.plot(lhasa_t_schemes[&quot;linear&quot;], snd_p_pa / 100.0, color=&quot;#999999&quot;, lw=1.4, ls=&quot;:&quot;, label=&quot;Lhasa (linear / LAITLI)&quot;)
-ax_snd.plot(lhasa_t_schemes[&quot;vspcqm&quot;], snd_p_pa / 100.0, color=&quot;#1659c4&quot;, lw=1.9, label=&quot;Lhasa (vspcqm / LAITVSPCQM)&quot;)
-ax_snd.plot(lhasa_t_schemes[&quot;weno&quot;], snd_p_pa / 100.0, color=&quot;#0d9488&quot;, lw=1.4, ls=&quot;--&quot;, label=&quot;Lhasa (weno / LAITRI_WENO)&quot;)
-ax_snd.plot(tokyo_t, snd_p_pa / 100.0, color=&quot;#d9480f&quot;, lw=1.8, label=&quot;Tokyo (vspcqm)&quot;)
+ax_snd.plot(lhasa_t_schemes[&quot;linear&quot;], snd_p_pa / 100.0, color=&quot;#64748b&quot;, lw=1.4, ls=&quot;:&quot;, clip_on=True, label=&quot;Lhasa (linear / LAITLI)&quot;)
+ax_snd.plot(lhasa_t_schemes[&quot;vspcqm&quot;], snd_p_pa / 100.0, color=&quot;#0d4f8b&quot;, lw=1.9, clip_on=True, label=&quot;Lhasa (vspcqm / LAITVSPCQM)&quot;)
+ax_snd.plot(lhasa_t_schemes[&quot;weno&quot;], snd_p_pa / 100.0, color=&quot;#0d9488&quot;, lw=1.4, ls=&quot;--&quot;, clip_on=True, label=&quot;Lhasa (weno / LAITRI_WENO)&quot;)
+ax_snd.plot(tokyo_t, snd_p_pa / 100.0, color=&quot;#b91c1c&quot;, lw=1.8, clip_on=True, label=&quot;Tokyo (vspcqm)&quot;)
 ax_snd.set_ylim(1000, 50)
-ax_snd.set_title(&quot;(c) Virtual Radiosonde Soundings (O320 137L)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
-ax_snd.set_xlabel(&quot;Temperature $T$ (K)&quot;, fontsize=9.0)
-ax_snd.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.0)
-ax_snd.legend(loc=&quot;upper right&quot;, frameon=True, fontsize=7.6)
+ax_snd.set_title(&quot;c   Virtual radiosonde soundings (Lhasa &amp; Tokyo)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax_snd.set_xlabel(&quot;Temperature $T$ (K)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_snd.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_snd.legend(loc=&quot;upper right&quot;, frameon=False, fontsize=8.2)
 despine_axes(ax_snd)
 
-save_figure(fig, &quot;tut08_hero.png&quot;, dpi=150)
+save_figure(fig, &quot;tut08_hero.png&quot;, dpi=300)
 plt.show()</code></pre>
   <figure class="nb-fig"><img src="../assets/figures/tut08_hero.png" alt="tut08_hero.png" loading="lazy" /></figure>
 </div>

@@ -85,6 +85,7 @@ import matplotlib.pyplot as plt
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import cmaps
+import skyborn.plot as splot
 
 import fullpos as fp
 from fullpos import (
@@ -282,13 +283,38 @@ crop_area East Asia: shape (320, 640) -&gt; (80, 142), T range [235.1, 302.5] K<
     <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code">plt.rcParams.update({
-    &quot;font.family&quot;: &quot;sans-serif&quot;,
-    &quot;font.sans-serif&quot;: [&quot;DejaVu Sans&quot;, &quot;Arial&quot;, &quot;Helvetica&quot;],
-    &quot;font.size&quot;: 8.5,
-    &quot;axes.titlesize&quot;: 9.5,
-    &quot;axes.linewidth&quot;: 0.65,
-})
+  <pre class="code-pre"><code class="nb-code">def style_map_axes(ax, title, *, land_color=&quot;#f0efe9&quot;, add_land=True, coast_scale=&quot;110m&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial styling to a Cartopy map axis.&quot;&quot;&quot;
+    if add_land:
+        ax.add_feature(cfeature.LAND.with_scale(coast_scale), facecolor=land_color, edgecolor=&quot;none&quot;, zorder=0)
+    ax.coastlines(coast_scale, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+    if &quot;geo&quot; in ax.spines:
+        ax.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+        ax.spines[&quot;geo&quot;].set_linewidth(0.65)
+    ax.set_title(title, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+    return ax
+
+
+def despine_axes(ax, *, grid_axis=&quot;both&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial despining, hairline spines, and tick marks.&quot;&quot;&quot;
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.65)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.65)
+    ax.spines[&quot;left&quot;].set_color(&quot;#333333&quot;)
+    ax.spines[&quot;bottom&quot;].set_color(&quot;#333333&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
+    if grid_axis is not None:
+        ax.grid(axis=grid_axis, linestyle=&quot;:&quot;, linewidth=0.45, color=&quot;#cbd5e1&quot;, alpha=0.8)
+    return ax
+
+
+def save_figure(fig, path, *, dpi=300):
+    &quot;&quot;&quot;Save figure at publication DPI on a crisp white canvas and close.&quot;&quot;&quot;
+    fig.savefig(path, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    plt.close(fig)
+
+from matplotlib.colors import ListedColormap
 
 def _expand_reduced_xy(grid_spec):
     &quot;&quot;&quot;Return 1D (lons, lats) arrays for all nodes of any Gaussian or unstructured grid.&quot;&quot;&quot;
@@ -305,30 +331,23 @@ def _expand_reduced_xy(grid_spec):
     lon2, lat2 = np.meshgrid(lons_1d, lats_1d)
     return lon2.ravel(), lat2.ravel()
 
-def _style_globe(ax, title):
-    ax.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
-    ax.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=2)
-    ax.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
-    ax.spines[&quot;geo&quot;].set_linewidth(0.65)
-    ax.set_title(title, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=6)
 
-fig = plt.figure(figsize=(13.5, 7.8), facecolor=&quot;white&quot;)
-gs = fig.add_gridspec(2, 3, wspace=0.14, hspace=0.22)
+fig = splot.createFigure(figsize=(13.6, 8.0), dpi=300, facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 3, hspace=0.24, wspace=0.06, left=0.02, right=0.98, top=0.93, bottom=0.07)
 pc = ccrs.PlateCarree()
 ortho_asia = ccrs.Orthographic(central_longitude=105.0, central_latitude=42.0)
 
-# (a) O32 Octahedral Gaussian
+# a: O32 Octahedral Gaussian
 ax0 = fig.add_subplot(gs[0, 0], projection=ortho_asia)
 lon_o32, lat_o32 = _expand_reduced_xy(&quot;O32&quot;)
-_style_globe(ax0, f&quot;(a) Octahedral Gaussian O32 ({lon_o32.size:,} nodes)&quot;)
-ax0.scatter(lon_o32, lat_o32, c=lat_o32, cmap=cmaps.cmocean_balance, s=2.2, alpha=0.85,
-            linewidths=0, transform=pc, zorder=3)
-ax0.text(0.03, 0.04, f&quot;Max |lat| = {np.max(np.abs(lat_o32)):.2f}°&quot;, transform=ax0.transAxes,
-         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+style_map_axes(ax0, f&quot;a   Octahedral Gaussian O32 ({lon_o32.size:,} nodes)&quot;)
+ax0.scatter(lon_o32, lat_o32, c=np.abs(lat_o32), cmap=cmaps.MPL_YlGnBu, vmin=-25, vmax=95,
+            s=2.2, alpha=0.88, linewidths=0, clip_on=True, transform=pc, zorder=3)
+ax0.text(0.5, -0.05, f&quot;Max |lat| = {np.max(np.abs(lat_o32)):.2f}°&quot;,
+         ha=&quot;center&quot;, va=&quot;top&quot;, transform=ax0.transAxes, fontsize=8.3, color=&quot;#475569&quot;)
 
-# (b) N32 Classic Reduced / Gaussian
+# b: N32 Classic Reduced Gaussian
 ax1 = fig.add_subplot(gs[0, 1], projection=ortho_asia)
-# Use authentic ECMWF classic N32 reduced Gaussian pl (from north to south)
 n32_pl_nh = np.array([
     18, 25, 36, 40, 45, 50, 60, 64, 72, 72, 80, 90, 90, 96, 100, 108,
     120, 120, 120, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
@@ -337,66 +356,66 @@ n32_pl = np.concatenate([n32_pl_nh, n32_pl_nh[::-1]])
 n32_lats_ring = grid_latitudes(&quot;F32&quot;)
 lon_n32 = np.concatenate([np.linspace(0.0, 360.0, int(n), endpoint=False) for n in n32_pl])
 lat_n32 = np.repeat(n32_lats_ring, n32_pl)
-_style_globe(ax1, f&quot;(b) Classic Reduced N32 ({lon_n32.size:,} nodes)&quot;)
-ax1.scatter(lon_n32, lat_n32, c=lat_n32, cmap=cmaps.cmocean_balance, s=2.2, alpha=0.85,
-            linewidths=0, transform=pc, zorder=3)
-ax1.text(0.03, 0.04, f&quot;Polar ring = {n32_pl[0]} pts&quot;, transform=ax1.transAxes,
-         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+style_map_axes(ax1, f&quot;b   Classic reduced N32 ({lon_n32.size:,} nodes)&quot;)
+ax1.scatter(lon_n32, lat_n32, c=np.abs(lat_n32), cmap=cmaps.MPL_YlGnBu, vmin=-25, vmax=95,
+            s=2.2, alpha=0.88, linewidths=0, clip_on=True, transform=pc, zorder=3)
+ax1.text(0.5, -0.05, f&quot;Polar ring = {n32_pl[0]} pts&quot;,
+         ha=&quot;center&quot;, va=&quot;top&quot;, transform=ax1.transAxes, fontsize=8.3, color=&quot;#475569&quot;)
 
-# (c) F32 Regular Full Gaussian
+# c: F32 Regular Full Gaussian
 ax2 = fig.add_subplot(gs[0, 2], projection=ortho_asia)
 lon_f32, lat_f32 = _expand_reduced_xy(&quot;F32&quot;)
-_style_globe(ax2, f&quot;(c) Regular Gaussian F32 ({lon_f32.size:,} nodes)&quot;)
-ax2.scatter(lon_f32, lat_f32, c=lat_f32, cmap=cmaps.cmocean_balance, s=1.8, alpha=0.82,
-            linewidths=0, transform=pc, zorder=3)
-ax2.text(0.03, 0.04, &quot;128 pts/ring (polar crowding)&quot;, transform=ax2.transAxes,
-         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+style_map_axes(ax2, f&quot;c   Regular Gaussian F32 ({lon_f32.size:,} nodes)&quot;)
+ax2.scatter(lon_f32, lat_f32, c=np.abs(lat_f32), cmap=cmaps.MPL_YlGnBu, vmin=-25, vmax=95,
+            s=1.8, alpha=0.85, linewidths=0, clip_on=True, transform=pc, zorder=3)
+ax2.text(0.5, -0.05, &quot;128 pts/ring (polar crowding)&quot;,
+         ha=&quot;center&quot;, va=&quot;top&quot;, transform=ax2.transAxes, fontsize=8.3, color=&quot;#475569&quot;)
 
-# (d) Nested HEALPix H8 (12 equal-area base diamonds)
-ax3 = fig.add_subplot(gs[1, 0], projection=ccrs.Robinson(central_longitude=105.0))
+# d: Nested HEALPix H8 on Robinson(180)
+ax3 = fig.add_subplot(gs[1, 0], projection=ccrs.Robinson(central_longitude=180.0))
 ax3.set_global()
 lon_h8 = grid_longitudes(g_hp_nested)
 lat_h8 = grid_latitudes(g_hp_nested)
 face_h8 = np.arange(lon_h8.size) // (8 * 8)
-_style_globe(ax3, f&quot;(d) Nested HEALPix H8 ({lon_h8.size:,} equal-area)&quot;)
-ax3.scatter(lon_h8, lat_h8, c=face_h8, cmap=&quot;tab20&quot;, s=6.5, alpha=0.92,
-            linewidths=0, transform=pc, zorder=3)
-ax3.text(0.03, 0.05, &quot;12 base faces × 64 px&quot;, transform=ax3.transAxes,
-         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+hp_cmap = ListedColormap([
+    &quot;#1b4965&quot;, &quot;#2d6a4f&quot;, &quot;#457b9d&quot;, &quot;#52796f&quot;, &quot;#6b705c&quot;, &quot;#9c6644&quot;,
+    &quot;#3d5a80&quot;, &quot;#4a7c59&quot;, &quot;#7f5539&quot;, &quot;#5c677d&quot;, &quot;#3a5a40&quot;, &quot;#8d5b4c&quot;,
+])
+style_map_axes(ax3, f&quot;d   Nested HEALPix H8 ({lon_h8.size:,} equal-area)&quot;)
+ax3.scatter(lon_h8, lat_h8, c=face_h8, cmap=hp_cmap, s=6.5, alpha=0.90,
+            linewidths=0, clip_on=True, transform=pc, zorder=3)
+ax3.text(0.5, -0.05, &quot;12 base faces × 64 px&quot;,
+         ha=&quot;center&quot;, va=&quot;top&quot;, transform=ax3.transAxes, fontsize=8.3, color=&quot;#475569&quot;)
 
-# (e) Cubed-Sphere C16 (6 gnomonic faces)
+# e: Cubed-Sphere C16
 ax4 = fig.add_subplot(gs[1, 1], projection=ccrs.Orthographic(central_longitude=110.0, central_latitude=25.0))
 lon_c16 = np.asarray(grid_longitudes(g_cs), dtype=np.float64).ravel()
 lat_c16 = np.asarray(grid_latitudes(g_cs), dtype=np.float64).ravel()
 face_c16 = np.repeat(np.arange(6), 16 * 16)
-_style_globe(ax4, f&quot;(e) Cubed-Sphere C16 ({lon_c16.size:,} nodes)&quot;)
-ax4.scatter(lon_c16, lat_c16, c=face_c16, cmap=&quot;Set2&quot;, s=4.5, alpha=0.92,
-            edgecolors=&quot;#333333&quot;, linewidths=0.15, transform=pc, zorder=3)
-ax4.text(0.03, 0.04, &quot;6 equiangular faces&quot;, transform=ax4.transAxes,
-         fontsize=7.5, bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;white&quot;, ec=&quot;#cccccc&quot;, alpha=0.9))
+cs_cmap = ListedColormap([&quot;#1b4965&quot;, &quot;#2a9d8f&quot;, &quot;#457b9d&quot;, &quot;#6d597a&quot;, &quot;#b56576&quot;, &quot;#8c564b&quot;])
+style_map_axes(ax4, f&quot;e   Cubed-Sphere C16 ({lon_c16.size:,} nodes)&quot;)
+ax4.scatter(lon_c16, lat_c16, c=face_c16, cmap=cs_cmap, s=4.8, alpha=0.90,
+            linewidths=0, clip_on=True, transform=pc, zorder=3)
+ax4.text(0.5, -0.05, &quot;6 equiangular faces&quot;,
+         ha=&quot;center&quot;, va=&quot;top&quot;, transform=ax4.transAxes, fontsize=8.3, color=&quot;#475569&quot;)
 
-# (f) Projected Regional Grids (Lambert Conformal, Polar Stereo, Space View)
+# f: Projected Regional Grids
 ax5 = fig.add_subplot(gs[1, 2], projection=ccrs.Orthographic(central_longitude=105.0, central_latitude=35.0))
 ax5.set_global()
-_style_globe(ax5, &quot;(f) Projected Grids (LCC / Polar / SpaceView)&quot;)
+style_map_axes(ax5, &quot;f   Projected grids (LCC / Polar / SpaceView)&quot;)
 for grid_obj, col, lbl, step in [
-    (g_sv, &quot;#94a3b8&quot;, f&quot;Space View ({g_sv.size:,})&quot;, 2),
-    (g_ps, &quot;#2563eb&quot;, f&quot;Polar Stereo ({g_ps.size:,})&quot;, 2),
-    (g_lcc, &quot;#dc2626&quot;, f&quot;Lambert Conformal ({g_lcc.size:,})&quot;, 2),
+    (g_sv, &quot;#64748b&quot;, f&quot;Space View ({g_sv.size:,})&quot;, 2),
+    (g_ps, &quot;#0d4f8b&quot;, f&quot;Polar Stereo ({g_ps.size:,})&quot;, 2),
+    (g_lcc, &quot;#b91c1c&quot;, f&quot;Lambert Conformal ({g_lcc.size:,})&quot;, 2),
 ]:
     glat = np.asarray(grid_latitudes(grid_obj))[::step, ::step]
     glon = np.asarray(grid_longitudes(grid_obj))[::step, ::step]
     valid = np.isfinite(glat) &amp; np.isfinite(glon)
-    ax5.scatter(glon[valid], glat[valid], s=4.0, color=col, alpha=0.85,
-                linewidths=0, label=lbl, transform=pc, zorder=3)
-ax5.legend(loc=&quot;lower left&quot;, fontsize=6.8, frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;,
-           markerscale=1.8, handletextpad=0.3, borderpad=0.3)
+    ax5.scatter(glon[valid], glat[valid], s=4.2, color=col, alpha=0.86,
+                linewidths=0, label=lbl, clip_on=True, transform=pc, zorder=3)
+ax5.legend(loc=&quot;upper center&quot;, bbox_to_anchor=(0.5, -0.02), ncol=2, fontsize=8.0, frameon=False, markerscale=1.8, handletextpad=0.35, columnspacing=0.9)
 
-fig.suptitle(&quot;FullPos v0.4.1 — Unified Atmospheric &amp; Earth-System Grid Geometry Atlas&quot;,
-             fontsize=12.0, fontweight=&quot;bold&quot;, y=0.97)
-out_fig = FIG_DIR / &quot;tut01_hero.png&quot;
-fig.savefig(out_fig, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
-plt.close(fig)
+save_figure(fig, FIG_DIR / &quot;tut01_hero.png&quot;, dpi=300)
 print(&quot;Saved figure: tut01_hero.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved figure: tut01_hero.png</code></pre>
   <figure class="nb-fig"><img src="../assets/figures/tut01_hero.png" alt="tut01_hero.png" loading="lazy" /></figure>

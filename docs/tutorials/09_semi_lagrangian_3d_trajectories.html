@@ -91,7 +91,7 @@ import cmaps
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
-from skyborn.plot import add_equal_axes, curly_vector, curly_vector_key
+from skyborn.plot import add_equal_axes, createFigure, curly_vector, curly_vector_key
 
 from fullpos import sample_trajectories, vertical_interpolate
 
@@ -106,20 +106,25 @@ def style_map_axes(ax, *, land_color=&quot;#f0efe9&quot;, coast_color=&quot;#3b3
     for spine in ax.spines.values():
         spine.set_linewidth(0.65)
         spine.set_edgecolor(&quot;#444444&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
     gl = ax.gridlines(draw_labels=False, linewidth=0.35, color=&quot;#999999&quot;, alpha=0.45, linestyle=&quot;--&quot;)
     gl.top_labels = False
     gl.right_labels = False
 
 
-def despine_axes(ax):
+def despine_axes(ax, *, keep_right=False):
     ax.spines[&quot;top&quot;].set_visible(False)
-    ax.spines[&quot;right&quot;].set_visible(False)
-    ax.spines[&quot;left&quot;].set_linewidth(0.75)
-    ax.spines[&quot;bottom&quot;].set_linewidth(0.75)
-    ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+    ax.spines[&quot;right&quot;].set_visible(keep_right)
+    sides = (&quot;left&quot;, &quot;bottom&quot;, &quot;right&quot;) if keep_right else (&quot;left&quot;, &quot;bottom&quot;)
+    for side in sides:
+        ax.spines[side].set_linewidth(0.75)
+        ax.spines[side].set_edgecolor(&quot;#222222&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
+    ax.xaxis.label.set_fontsize(9.5)
+    ax.yaxis.label.set_fontsize(9.5)
 
 
-def save_figure(fig, filename: str, dpi: int = 150):
+def save_figure(fig, filename: str, dpi: int = 300):
     out = FIG_DIR / filename
     fig.savefig(out, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
     return out
@@ -282,7 +287,7 @@ print(
     f&quot;4D trajectory sampling complete — forward mean dtheta: {float((fwd_theta[:, -1] - fwd_theta[:, 0]).mean()):+.2f} K | &quot;
     f&quot;backward jet mean dtheta: {float((bwd_theta[:, -1] - bwd_theta[:, 0]).mean()):+.2f} K&quot;
 )</code></pre>
-  <pre class="nb-out"><code>4D trajectory sampling complete — forward mean dtheta: +1.28 K | backward jet mean dtheta: +5.19 K</code></pre>
+  <pre class="nb-out"><code>4D trajectory sampling complete — forward mean dtheta: -0.77 K | backward jet mean dtheta: +0.87 K</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>2. SL3D Scheme Monotonicity &amp; Quasi-Monotone Check</h2>
@@ -319,96 +324,124 @@ w500 = vertical_interpolate(
     surface_pressure=sp_4d_da.isel(time=2),
     hybrid_coefficients=(ak, bk),
 ).isel(pressure=0)</code></pre>
-  <pre class="nb-out"><code>  scheme=linear  : min(q)=0.9506 g/kg, max(q)=12.8446 g/kg
-  scheme=cubic   : min(q)=0.6848 g/kg, max(q)=12.8677 g/kg
-  scheme=cubic_qm: min(q)=0.6848 g/kg, max(q)=12.8677 g/kg
-  scheme=vspcqm  : min(q)=0.6787 g/kg, max(q)=12.8691 g/kg
-  scheme=weno    : min(q)=0.6815 g/kg, max(q)=12.8687 g/kg</code></pre>
+  <pre class="nb-out"><code>  scheme=linear  : min(q)=0.7046 g/kg, max(q)=12.7059 g/kg
+  scheme=cubic   : min(q)=0.4103 g/kg, max(q)=12.8031 g/kg
+  scheme=cubic_qm: min(q)=0.4103 g/kg, max(q)=12.8031 g/kg
+  scheme=vspcqm  : min(q)=0.4125 g/kg, max(q)=12.8010 g/kg
+  scheme=weno    : min(q)=0.4031 g/kg, max(q)=12.8034 g/kg</code></pre>
 </div>
 <div class="nb-cell" data-reveal>
   <div class="nb-cell__bar">
     <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code"># Build 3-panel tut09_hero.png in Skyborn style
-fig = plt.figure(figsize=(13.2, 9.0))
-gs = fig.add_gridspec(2, 2, height_ratios=[1.25, 1.0], hspace=0.33, wspace=0.28)
+  <pre class="code-pre"><code class="nb-code"># Build 3-panel tut09_hero.png
+fig = createFigure(
+    figsize=(13.4, 8.2),
+    dpi=300,
+    subplotAdj={&quot;left&quot;: 0.06, &quot;right&quot;: 0.92, &quot;top&quot;: 0.94, &quot;bottom&quot;: 0.08},
+)
+gs = fig.add_gridspec(2, 2, height_ratios=[1.15, 1.0], hspace=0.28, wspace=0.24)
 
-# (a) Cartopy map with 500 hPa wind + curly_vector + 3D trajectories colored by pressure
+# a: Cartopy map with soft 500 hPa wind shading + curly_vector + 3D trajectories colored by pressure
 ax_map = fig.add_subplot(gs[0, :], projection=ccrs.PlateCarree())
 ax_map.set_extent([82, 178, 12, 52], crs=ccrs.PlateCarree())
 style_map_axes(ax_map)
 
 w500_sub = w500.sortby(&quot;latitude&quot;).sel(latitude=slice(10, 56), longitude=slice(80, 182))
 spd500 = np.hypot(w500_sub[&quot;u&quot;].values, w500_sub[&quot;v&quot;].values)
-cf_m = ax_map.contourf(
+ax_map.contourf(
     w500_sub[&quot;longitude&quot;].values, w500_sub[&quot;latitude&quot;].values, spd500,
     levels=np.linspace(5, 65, 13), cmap=cmaps.MPL_YlGnBu, extend=&quot;max&quot;,
-    transform=ccrs.PlateCarree(), alpha=0.72, zorder=2,
+    transform=ccrs.PlateCarree(), alpha=0.40, zorder=2,
 )
 cv = curly_vector(
     ax_map, w500_sub[&quot;longitude&quot;].values, w500_sub[&quot;latitude&quot;].values,
     w500_sub[&quot;u&quot;].values, w500_sub[&quot;v&quot;].values,
-    transform=ccrs.PlateCarree(), density=0.80, linewidth=0.82, color=&quot;#222222&quot;,
-    arrowstyle=&quot;-&gt;&quot;, arrowsize=1.08, integration_direction=&quot;both&quot;, zorder=3,
+    transform=ccrs.PlateCarree(), density=0.80, linewidth=0.78, color=&quot;#334155&quot;,
+    arrowstyle=&quot;-&gt;&quot;, arrowsize=1.05, integration_direction=&quot;both&quot;, zorder=3,
 )
-curly_vector_key(ax_map, cv, U=35.0, units=&quot;m/s&quot;, loc=&quot;lower right&quot;, width=0.14, height=0.075)
+curly_vector_key(
+    ax_map,
+    cv,
+    U=35.0,
+    units=&quot;m s$^{-1}$&quot;,
+    loc=&quot;lower right&quot;,
+    width=0.135,
+    height=0.068,
+    show_description=False,
+    text_props={&quot;fontsize&quot;: 8.5},
+    patch_props={&quot;linewidth&quot;: 0.65, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;facecolor&quot;: &quot;white&quot;, &quot;alpha&quot;: 0.94},
+)
 
 p_norm = plt.Normalize(vmin=200.0, vmax=950.0)
-traj_cmap = cmaps.NCV_jet
+traj_cmap = cmaps.MPL_YlOrRd_r
 for i in range(fwd_lat.shape[0]):
-    ax_map.plot(fwd_lon[i], fwd_lat[i], color=&quot;#111111&quot;, lw=1.8, alpha=0.55, transform=ccrs.PlateCarree(), zorder=5)
-    sc_t = ax_map.scatter(fwd_lon[i], fwd_lat[i], c=fwd_p[i] / 100.0, cmap=traj_cmap, norm=p_norm, s=16, transform=ccrs.PlateCarree(), zorder=6)
-    ax_map.plot(fwd_lon[i, 0], fwd_lat[i, 0], marker=&quot;o&quot;, ms=4.5, color=&quot;#1659c4&quot;, markeredgecolor=&quot;white&quot;, transform=ccrs.PlateCarree(), zorder=7)
+    ax_map.plot(fwd_lon[i], fwd_lat[i], color=&quot;#1e293b&quot;, lw=1.7, alpha=0.55, clip_on=True, transform=ccrs.PlateCarree(), zorder=5)
+    sc_t = ax_map.scatter(
+        fwd_lon[i], fwd_lat[i], c=fwd_p[i] / 100.0, cmap=traj_cmap, norm=p_norm,
+        s=16, edgecolors=&quot;#333333&quot;, linewidths=0.22, clip_on=True, transform=ccrs.PlateCarree(), zorder=6,
+    )
+    ax_map.plot(
+        fwd_lon[i, 0], fwd_lat[i, 0], marker=&quot;o&quot;, ms=4.5, color=&quot;#0d4f8b&quot;, markeredgecolor=&quot;white&quot;,
+        clip_on=True, transform=ccrs.PlateCarree(), zorder=7,
+    )
 for i in range(bwd_lat.shape[0]):
-    ax_map.plot(bwd_lon[i], bwd_lat[i], color=&quot;#111111&quot;, lw=1.8, ls=&quot;--&quot;, alpha=0.55, transform=ccrs.PlateCarree(), zorder=5)
-    ax_map.scatter(bwd_lon[i], bwd_lat[i], c=bwd_p[i] / 100.0, cmap=traj_cmap, norm=p_norm, s=16, transform=ccrs.PlateCarree(), zorder=6)
-    ax_map.plot(bwd_lon[i, -1], bwd_lat[i, -1], marker=&quot;^&quot;, ms=5.0, color=&quot;#d9480f&quot;, markeredgecolor=&quot;white&quot;, transform=ccrs.PlateCarree(), zorder=7)
+    ax_map.plot(bwd_lon[i], bwd_lat[i], color=&quot;#1e293b&quot;, lw=1.7, ls=&quot;--&quot;, alpha=0.55, clip_on=True, transform=ccrs.PlateCarree(), zorder=5)
+    ax_map.scatter(
+        bwd_lon[i], bwd_lat[i], c=bwd_p[i] / 100.0, cmap=traj_cmap, norm=p_norm,
+        s=16, edgecolors=&quot;#333333&quot;, linewidths=0.22, clip_on=True, transform=ccrs.PlateCarree(), zorder=6,
+    )
+    ax_map.plot(
+        bwd_lon[i, -1], bwd_lat[i, -1], marker=&quot;^&quot;, ms=5.0, color=&quot;#b91c1c&quot;, markeredgecolor=&quot;white&quot;,
+        clip_on=True, transform=ccrs.PlateCarree(), zorder=7,
+    )
 
-ax_map.set_title(&quot;(a) 3D Semi-Lagrangian Ensembles (Forward 850 hPa Circles · Backward 300 hPa Triangles)&quot;, loc=&quot;left&quot;, fontsize=10.5, fontweight=&quot;bold&quot;, pad=8)
-cb_p = fig.colorbar(sc_t, cax=add_equal_axes(ax_map, loc=&quot;right&quot;, pad=0.015, width=0.018))
-cb_p.set_label(&quot;Parcel Pressure Altitude (hPa)&quot;, fontsize=9.0)
+ax_map.set_title(&quot;a   3D semi-Lagrangian parcel ensembles (850 hPa forward, 300 hPa backward)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+cb_p = fig.colorbar(sc_t, cax=add_equal_axes(ax_map, loc=&quot;right&quot;, pad=0.02, width=0.018))
+cb_p.set_label(&quot;Parcel pressure altitude (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 cb_p.ax.invert_yaxis()
+cb_p.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (b) Lagrangian time evolution of p(t) &amp; theta(t)
+# b: Lagrangian time evolution of p(t)
 hours = np.array([0, 6, 12, 18])
 ax_ev = fig.add_subplot(gs[1, 0])
 for i in range(fwd_p.shape[0]):
-    ax_ev.plot(hours, fwd_p[i, syn_idx] / 100.0, color=&quot;#1659c4&quot;, alpha=0.45, lw=1.1)
-    ax_ev.plot(hours, bwd_p[i, syn_idx] / 100.0, color=&quot;#d9480f&quot;, alpha=0.45, lw=1.1, ls=&quot;--&quot;)
-ax_ev.plot(hours, fwd_p[:, syn_idx].mean(axis=0) / 100.0, color=&quot;#1659c4&quot;, lw=2.4, marker=&quot;o&quot;, label=&quot;850 hPa Inflow Mean $p$&quot;)
-ax_ev.plot(hours, bwd_p[:, syn_idx].mean(axis=0) / 100.0, color=&quot;#d9480f&quot;, lw=2.4, ls=&quot;--&quot;, marker=&quot;^&quot;, label=&quot;300 hPa Jet Mean $p$&quot;)
+    ax_ev.plot(hours, fwd_p[i, syn_idx] / 100.0, color=&quot;#0d4f8b&quot;, alpha=0.38, lw=1.05, clip_on=True)
+    ax_ev.plot(hours, bwd_p[i, syn_idx] / 100.0, color=&quot;#b91c1c&quot;, alpha=0.38, lw=1.05, ls=&quot;--&quot;, clip_on=True)
+ax_ev.plot(hours, fwd_p[:, syn_idx].mean(axis=0) / 100.0, color=&quot;#0d4f8b&quot;, lw=2.3, marker=&quot;o&quot;, clip_on=True, label=&quot;850 hPa inflow mean $p$&quot;)
+ax_ev.plot(hours, bwd_p[:, syn_idx].mean(axis=0) / 100.0, color=&quot;#b91c1c&quot;, lw=2.3, ls=&quot;--&quot;, marker=&quot;^&quot;, clip_on=True, label=&quot;300 hPa jet mean $p$&quot;)
 ax_ev.set_ylim(950, 200)
 ax_ev.set_xticks(hours)
 ax_ev.set_xticklabels([&quot;00Z&quot;, &quot;06Z&quot;, &quot;12Z&quot;, &quot;18Z&quot;])
-ax_ev.set_title(&quot;(b) Lagrangian Pressure Evolution $p(t)$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
-ax_ev.set_xlabel(&quot;UTC Time (2025-01-02)&quot;, fontsize=9.0)
-ax_ev.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.0)
-ax_ev.legend(loc=&quot;center right&quot;, frameon=True, fontsize=8.0)
+ax_ev.set_title(&quot;b   Lagrangian pressure evolution $p(t)$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax_ev.set_xlabel(&quot;UTC time (2025-01-02)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_ev.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_ev.legend(loc=&quot;center right&quot;, frameon=False, fontsize=8.2)
 despine_axes(ax_ev)
 
-# (c) Moisture difference vs linear (SL3D scheme comparison)
+# c: Moisture difference vs linear (SL3D scheme comparison)
 ax_sc = fig.add_subplot(gs[1, 1])
 styles = {
-    &quot;cubic&quot;: (&quot;#d9480f&quot;, &quot;--&quot;, 1.7),
-    &quot;cubic_qm&quot;: (&quot;#1659c4&quot;, &quot;-&quot;, 2.1),
-    &quot;vspcqm&quot;: (&quot;#0d9488&quot;, &quot;-.&quot;, 2.0),
-    &quot;weno&quot;: (&quot;#111111&quot;, &quot;:&quot;, 1.6),
+    &quot;cubic&quot;: (&quot;#b91c1c&quot;, &quot;--&quot;, 1.7),
+    &quot;cubic_qm&quot;: (&quot;#0d4f8b&quot;, &quot;-&quot;, 2.0),
+    &quot;vspcqm&quot;: (&quot;#0d9488&quot;, &quot;-.&quot;, 1.9),
+    &quot;weno&quot;: (&quot;#334155&quot;, &quot;:&quot;, 1.6),
 }
 ref_lin = scheme_q[&quot;linear&quot;].mean(axis=0)
 for m, (col, ls, lw) in styles.items():
     dq_mg = (scheme_q[m].mean(axis=0) - ref_lin) * 1000.0
-    ax_sc.plot(hours, dq_mg, color=col, ls=ls, lw=lw, marker=&quot;o&quot;, ms=4.0, label=m)
-ax_sc.axhline(0.0, color=&quot;#888888&quot;, lw=0.8, ls=&quot;--&quot;)
+    ax_sc.plot(hours, dq_mg, color=col, ls=ls, lw=lw, marker=&quot;o&quot;, ms=4.0, clip_on=True, label=m)
+ax_sc.axhline(0.0, color=&quot;#94a3b8&quot;, lw=0.8, ls=&quot;--&quot;)
 ax_sc.set_xticks(hours)
 ax_sc.set_xticklabels([&quot;00Z&quot;, &quot;06Z&quot;, &quot;12Z&quot;, &quot;18Z&quot;])
-ax_sc.set_title(&quot;(c) Higher-Order SL3D vs. Linear $\\Delta q(t)$ (sample_trajectories)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
-ax_sc.set_xlabel(&quot;UTC Time (2025-01-02)&quot;, fontsize=9.0)
-ax_sc.set_ylabel(&quot;$\\Delta q = q_{\\mathrm{scheme}} - q_{\\mathrm{linear}}$ (mg kg$^{-1}$)&quot;, fontsize=9.0)
-ax_sc.legend(loc=&quot;best&quot;, frameon=True, ncol=2, fontsize=8.0)
+ax_sc.set_title(&quot;c   Higher-order SL3D moisture difference $\\Delta q(t)$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax_sc.set_xlabel(&quot;UTC time (2025-01-02)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_sc.set_ylabel(&quot;$\\Delta q = q_{\\mathrm{scheme}} - q_{\\mathrm{linear}}$ (mg kg$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_sc.legend(loc=&quot;best&quot;, frameon=False, ncol=2, fontsize=8.2)
 despine_axes(ax_sc)
 
-save_figure(fig, &quot;tut09_hero.png&quot;, dpi=150)
+save_figure(fig, &quot;tut09_hero.png&quot;, dpi=300)
 plt.show()</code></pre>
   <figure class="nb-fig"><img src="../assets/figures/tut09_hero.png" alt="tut09_hero.png" loading="lazy" /></figure>
 </div>

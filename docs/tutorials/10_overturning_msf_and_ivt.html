@@ -78,14 +78,16 @@
   </div>
   <pre class="code-pre"><code class="nb-code">import os
 import sys
+import warnings
 from pathlib import Path
 
+warnings.filterwarnings(&quot;ignore&quot;)
 sys.dont_write_bytecode = True
+os.environ.setdefault(&quot;PYTHONDONTWRITEBYTECODE&quot;, &quot;1&quot;)
 
 import numpy as np
 import xarray as xr
 import matplotlib.pyplot as plt
-import matplotlib.ticker as mticker
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import cmaps
@@ -107,19 +109,29 @@ DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data
 FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 
-plt.rcParams.update({
-    &quot;font.family&quot;: &quot;sans-serif&quot;,
-    &quot;font.sans-serif&quot;: [&quot;Arial&quot;, &quot;Helvetica&quot;, &quot;DejaVu Sans&quot;],
-    &quot;font.size&quot;: 8.5,
-    &quot;axes.labelsize&quot;: 8.5,
-    &quot;axes.titlesize&quot;: 9.5,
-    &quot;xtick.labelsize&quot;: 7.5,
-    &quot;ytick.labelsize&quot;: 7.5,
-    &quot;axes.linewidth&quot;: 0.65,
-    &quot;xtick.direction&quot;: &quot;out&quot;,
-    &quot;ytick.direction&quot;: &quot;out&quot;,
-    &quot;axes.unicode_minus&quot;: True,
-})
+
+def style_map_axes(ax, *, land_color=&quot;#f0efe9&quot;, coast_color=&quot;#3b3b3b&quot;, coast_lw=0.55, land_zorder=0):
+    ax.set_global()
+    ax.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=land_color, edgecolor=&quot;none&quot;, zorder=land_zorder)
+    ax.coastlines(resolution=&quot;110m&quot;, color=coast_color, linewidth=coast_lw, zorder=4)
+    for spine in ax.spines.values():
+        spine.set_linewidth(0.65)
+        spine.set_edgecolor(&quot;#444444&quot;)
+
+
+def despine_axes(ax):
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.75)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.75)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+
+def save_figure(fig, filename: str, dpi: int = 300):
+    out = FIG_DIR / filename
+    fig.savefig(out, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    return out
+
 
 print(f&quot;FullPos v{fp.__version__} ready&quot;)</code></pre>
   <pre class="nb-out"><code>FullPos v0.4.1 ready</code></pre>
@@ -232,8 +244,8 @@ psi_h_1e10 = psi_hadley / 1.0e10
 psi_w_1e10 = psi_walker / 1.0e10
 print(f&quot;Hadley MSF shape: {psi_hadley.shape}, range: [{np.nanmin(psi_h_1e10):.2f}, {np.nanmax(psi_h_1e10):.2f}] x 1e10 kg s-1&quot;)
 print(f&quot;Walker MSF shape: {psi_walker.shape}, range: [{np.nanmin(psi_w_1e10):.2f}, {np.nanmax(psi_w_1e10):.2f}] x 1e10 kg s-1&quot;)</code></pre>
-  <pre class="nb-out"><code>Hadley MSF shape: (23, 192), range: [-24.57, 35.11] x 1e10 kg s-1
-Walker MSF shape: (23, 384), range: [-13.48, 17.87] x 1e10 kg s-1</code></pre>
+  <pre class="nb-out"><code>Hadley MSF shape: (23, 192), range: [-23.93, 35.34] x 1e10 kg s-1
+Walker MSF shape: (23, 384), range: [-13.39, 17.87] x 1e10 kg s-1</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>3. Moisture Transport (<code>diagnose_tcwv</code>, <code>diagnose_ivt</code>), Column Energy &amp; Cumulative Integrals</h2>
@@ -279,7 +291,7 @@ max_err_cs = float(np.max(np.abs(tcwv_cs[-1] - tcwv)))
 print(f&quot;TCWV max: {np.nanmax(tcwv):.2f} kg m-2 | IVT max: {np.nanmax(ivt):.1f} kg m-1 s-1&quot;)
 print(f&quot;Column Energy means: DSE={np.nanmean(dse)/1e9:.3f} GJ m-2, MSE={np.nanmean(mse)/1e9:.3f} GJ m-2, KE={np.nanmean(ke)/1e6:.3f} MJ m-2&quot;)
 print(f&quot;Parity check: |column_integral - tcwv|={max_err_ci:.2e}, |column_cumsum[-1] - tcwv|={max_err_cs:.2e}&quot;)</code></pre>
-  <pre class="nb-out"><code>TCWV max: 71.07 kg m-2 | IVT max: 1654.0 kg m-1 s-1
+  <pre class="nb-out"><code>TCWV max: 71.69 kg m-2 | IVT max: 1666.8 kg m-1 s-1
 Column Energy means: DSE=3.188 GJ m-2, MSE=3.232 GJ m-2, KE=1.708 MJ m-2
 Parity check: |column_integral - tcwv|=0.00e+00, |column_cumsum[-1] - tcwv|=0.00e+00</code></pre>
 </div>
@@ -345,13 +357,13 @@ w_500 = diagnose_vertical_velocity(
 print(f&quot;Continuity omega RMS: {np.sqrt(np.nanmean(omega_cont**2)):.4f} Pa s-1 | w RMS: {np.sqrt(np.nanmean(w_cont**2)):.4f} m s-1&quot;)
 print(f&quot;PPVVEL 500 hPa omega range: [{float(om_500.sel(pressure=50000.0).min()):.3f}, {float(om_500.sel(pressure=50000.0).max()):.3f}] Pa s-1&quot;)
 print(f&quot;PPVVEL 500 hPa w range:     [{float(w_500.sel(pressure=50000.0).min()):.3f}, {float(w_500.sel(pressure=50000.0).max()):.3f}] m s-1&quot;)</code></pre>
-  <pre class="nb-out"><code>Continuity omega RMS: 0.0870 Pa s-1 | w RMS: 0.0258 m s-1
-PPVVEL 500 hPa omega range: [-2.284, 1.106] Pa s-1
-PPVVEL 500 hPa w range:     [-0.165, 0.352] m s-1</code></pre>
+  <pre class="nb-out"><code>Continuity omega RMS: 0.1385 Pa s-1 | w RMS: 0.0383 m s-1
+PPVVEL 500 hPa omega range: [-2.320, 1.160] Pa s-1
+PPVVEL 500 hPa w range:     [-0.174, 0.357] m s-1</code></pre>
 </div>
 <div class="nb-md" data-reveal>
-<h2>5. Publication Figure: Hadley Overturning (<code>arrow_contour</code>) &amp; Global Atmospheric Rivers (<code>curly_vector</code>)</h2>
-<p>Using <code>skyborn.plot.arrow_contour</code> to render overturning circulation sense directly on the <code>(lat, p)</code> Hadley cross-section and <code>skyborn.plot.curly_vector</code> + <code>curly_vector_key</code> + <code>add_equal_axes</code> for the global TCWV/IVT atmospheric-river map.</p>
+<h2>5. Publication Figure: Global Atmospheric Rivers (<code>curly_vector</code>) &amp; Hadley Overturning (<code>arrow_contour</code>)</h2>
+<p>Using <code>skyborn.plot.curly_vector</code> + <code>curly_vector_key</code> + <code>add_equal_axes</code> for the global TCWV/IVT atmospheric-river map (<code>ccrs.Robinson(central_longitude=180)</code>) and <code>skyborn.plot.arrow_contour</code> to render true-clockwise overturning circulation sense directly on the <code>(lat, p)</code> Hadley cross-section.</p>
 </div>
 <div class="nb-cell" data-reveal>
   <div class="nb-cell__bar">
@@ -360,96 +372,21 @@ PPVVEL 500 hPa w range:     [-0.165, 0.352] m s-1</code></pre>
   </div>
   <pre class="code-pre"><code class="nb-code">from scipy.ndimage import gaussian_filter
 
-fig = plt.figure(figsize=(13.6, 4.9), facecolor=&quot;white&quot;)
-gs = fig.add_gridspec(1, 2, width_ratios=[1.0, 1.48], wspace=0.22)
+fig = sp_plot.createFigure(figsize=(13.8, 4.9), dpi=300)
+gs = fig.add_gridspec(1, 2, width_ratios=[1.25, 1.0], wspace=0.20, left=0.03, right=0.91, top=0.88, bottom=0.18)
 
-# --- Panel (a): Hadley Meridional Mass Streamfunction ---
-ax1 = fig.add_subplot(gs[0, 0])
-lat_mask = (lat_axis &gt;= -60.0) &amp; (lat_axis &lt;= 60.0)
-lat_sub = lat_axis[lat_mask]
-psi_sub = psi_h_1e10[:, lat_mask]
-# Ensure monotonic increasing latitude for clean contouring
-if lat_sub[0] &gt; lat_sub[-1]:
-    lat_sub = lat_sub[::-1]
-    psi_sub = psi_sub[:, ::-1]
-
-vmax_psi = 18.0
-clevs = np.linspace(-vmax_psi, vmax_psi, 19)
-cf1 = ax1.contourf(
-    lat_sub,
-    target_p_hpa,
-    psi_sub,
-    levels=clevs,
-    cmap=cmaps.BlueWhiteOrangeRed,
-    extend=&quot;both&quot;,
-)
-psi_smooth = gaussian_filter(np.nan_to_num(psi_sub, nan=0.0), sigma=(0.9, 1.2))
-psi_smooth = np.where(np.isfinite(psi_sub), psi_smooth, np.nan)
-sp_plot.arrow_contour(
-    ax1,
-    lat_sub,
-    target_p_hpa,
-    psi_smooth,
-    levels=[-14, -10, -6, -3],
-    colors=&quot;#1d3557&quot;,
-    linewidths=0.85,
-    linestyles=&quot;--&quot;,
-    positive_direction=&quot;clockwise&quot;,
-    arrow_style=&quot;swept&quot;,
-    arrow_size=0.65,
-    arrow_count=1,
-)
-sp_plot.arrow_contour(
-    ax1,
-    lat_sub,
-    target_p_hpa,
-    psi_smooth,
-    levels=[3, 6, 10, 14],
-    colors=&quot;#7f1d1d&quot;,
-    linewidths=0.85,
-    linestyles=&quot;-&quot;,
-    positive_direction=&quot;clockwise&quot;,
-    arrow_style=&quot;swept&quot;,
-    arrow_size=0.65,
-    arrow_count=1,
-)
-ax1.axhline(0.0, color=&quot;none&quot;)
-ax1.axvline(0.0, color=&quot;#555555&quot;, lw=0.6, ls=&quot;:&quot;, alpha=0.8)
-ax1.set_ylim(1000.0, 50.0)
-ax1.set_xlim(-60.0, 60.0)
-ax1.set_yticks([1000.0, 800.0, 600.0, 400.0, 200.0, 50.0])
-ax1.set_yticklabels([&quot;1000&quot;, &quot;800&quot;, &quot;600&quot;, &quot;400&quot;, &quot;200&quot;, &quot;50&quot;])
-ax1.yaxis.set_minor_locator(mticker.FixedLocator([900.0, 700.0, 500.0, 300.0, 100.0]))
-ax1.set_xticks([-60, -30, 0, 30, 60])
-ax1.set_xticklabels([&quot;60°S&quot;, &quot;30°S&quot;, &quot;EQ&quot;, &quot;30°N&quot;, &quot;60°N&quot;])
-ax1.set_ylabel(&quot;Pressure (hPa)&quot;)
-ax1.set_xlabel(&quot;Latitude&quot;)
-ax1.spines[&quot;top&quot;].set_visible(False)
-ax1.spines[&quot;right&quot;].set_visible(False)
-ax1.set_title(&quot;(a) ERA5 137L Hadley Mass Streamfunction&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=8)
-
-cax1 = sp_plot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.14, width=0.042)
-cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
-cb1.set_ticks([-18, -12, -6, 0, 6, 12, 18])
-cb1.set_label(r&quot;$\Psi$ ($10^{10}$ kg s$^{-1}$)&quot;, fontsize=8)
-cb1.outline.set_linewidth(0.55)
-
-# --- Panel (b): Global TCWV &amp; IVT Atmospheric Rivers ---
-proj = ccrs.PlateCarree(central_longitude=180.0)
+# --- Panel a: Global TCWV &amp; IVT Atmospheric Rivers ---
+proj = ccrs.Robinson(central_longitude=180.0)
 data_crs = ccrs.PlateCarree()
-ax2 = fig.add_subplot(gs[0, 1], projection=proj)
-ax2.set_xlim(-180.0, 180.0)
-ax2.set_ylim(-70.0, 75.0)
-ax2.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+ax1 = fig.add_subplot(gs[0, 0], projection=proj)
+style_map_axes(ax1)
 
-# Wrap cyclic longitude cleanly for PlateCarree(central_longitude=180)
 lons_cyc = np.append(lons, 360.0)
 tcwv_cyc = np.concatenate([tcwv, tcwv[:, :1]], axis=1)
 uq_cyc = np.concatenate([uq, uq[:, :1]], axis=1)
 vq_cyc = np.concatenate([vq, vq[:, :1]], axis=1)
 ivt_cyc = np.concatenate([ivt, ivt[:, :1]], axis=1)
 
-# Sort latitude ascending for curly_vector
 if lats[0] &gt; lats[-1]:
     lats_asc = lats[::-1]
     tcwv_cyc = tcwv_cyc[::-1, :]
@@ -459,66 +396,113 @@ if lats[0] &gt; lats[-1]:
 else:
     lats_asc = lats
 
-cf2 = ax2.contourf(
+cf1 = ax1.contourf(
     lons_cyc,
     lats_asc,
     tcwv_cyc,
     levels=np.linspace(5.0, 65.0, 13),
-    cmap=cmaps.WhiteBlueGreenYellowRed,
+    cmap=cmaps.MPL_YlGnBu,
     extend=&quot;max&quot;,
     transform=data_crs,
     zorder=1,
 )
-# Highlight atmospheric-river cores (IVT &gt;= 250 kg m-1 s-1) with curly vectors
-mask_ar = ivt_cyc &gt;= 180.0
-uq_plot = np.where(mask_ar, uq_cyc, np.nan)
-vq_plot = np.where(mask_ar, vq_cyc, np.nan)
-cv = sp_plot.curly_vector(
-    ax2,
+cv1 = sp_plot.curly_vector(
+    ax1,
     lons_cyc,
     lats_asc,
-    uq_plot,
-    vq_plot,
+    np.where(ivt_cyc &gt;= 45.0, uq_cyc, np.nan),
+    np.where(ivt_cyc &gt;= 45.0, vq_cyc, np.nan),
     transform=data_crs,
-    density=1.6,
+    density=1.25,
     ref_magnitude=500.0,
     ref_length=0.055,
     linewidth=0.72,
     arrowsize=0.75,
-    color=&quot;#1e293b&quot;,
+    color=&quot;#111827&quot;,
     allow_non_uniform_grid=True,
     zorder=3,
 )
 sp_plot.curly_vector_key(
-    ax2,
-    cv,
+    ax1,
+    cv1,
     U=500.0,
     units=&quot;kg m$^{-1}$ s$^{-1}$&quot;,
     label=&quot;500 kg m$^{-1}$ s$^{-1}$&quot;,
-    loc=&quot;upper right&quot;,
+    loc=&quot;lower left&quot;,
     frameon=True,
     show_description=False,
     patch_props={&quot;facecolor&quot;: &quot;white&quot;, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;linewidth&quot;: 0.6},
-    text_props={&quot;fontsize&quot;: 7.0},
+    text_props={&quot;fontsize&quot;: 8.0},
 )
-ax2.coastlines(resolution=&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
-gl = ax2.gridlines(draw_labels=True, linewidth=0.35, color=&quot;#888888&quot;, alpha=0.45, linestyle=&quot;--&quot;)
-gl.top_labels = False
-gl.right_labels = False
-gl.xlabel_style = {&quot;size&quot;: 7.2}
-gl.ylabel_style = {&quot;size&quot;: 7.2}
-for sp_edge in ax2.spines.values():
-    sp_edge.set_edgecolor(&quot;#444444&quot;)
-    sp_edge.set_linewidth(0.65)
-ax2.set_title(&quot;(b) Global TCWV &amp; IVT Atmospheric Rivers (IVT ≥ 180)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=8)
+ax1.set_title(&quot;a   Global TCWV &amp; IVT atmospheric rivers&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
 
-cax2 = sp_plot.add_equal_axes(ax2, loc=&quot;bottom&quot;, pad=0.14, width=0.042)
-cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;horizontal&quot;)
-cb2.set_ticks([5, 15, 25, 35, 45, 55, 65])
-cb2.set_label(r&quot;TCWV (kg m$^{-2}$)&quot;, fontsize=8)
+cax1 = sp_plot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
+cb1.set_ticks([5, 15, 25, 35, 45, 55, 65])
+cb1.set_label(r&quot;Total column water vapor (kg m$^{-2}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+cb1.outline.set_linewidth(0.55)
+
+# --- Panel b: ERA5 137L Hadley &amp; Ferrel Overturning ---
+ax2 = fig.add_subplot(gs[0, 1])
+lat_mask = (lat_axis &gt;= -60.0) &amp; (lat_axis &lt;= 60.0)
+lat_sub = lat_axis[lat_mask]
+psi_sub = psi_h_1e10[:, lat_mask]
+if lat_sub[0] &gt; lat_sub[-1]:
+    lat_sub = lat_sub[::-1]
+    psi_sub = psi_sub[:, ::-1]
+
+vmax_psi = 20.0
+clevs = np.linspace(-vmax_psi, vmax_psi, 17)
+cf2 = ax2.contourf(
+    lat_sub,
+    target_p_hpa,
+    psi_sub,
+    levels=clevs,
+    cmap=cmaps.BlueWhiteOrangeRed,
+    extend=&quot;both&quot;,
+)
+psi_smooth = gaussian_filter(np.nan_to_num(psi_sub, nan=0.0), sigma=(0.9, 1.2))
+psi_smooth = np.where(np.isfinite(psi_sub), psi_smooth, np.nan)
+
+# Set final limits and invert y-axis BEFORE arrow_contour so display-space tangents orient clockwise for psi &gt; 0
+ax2.set_xlim(-60.0, 60.0)
+ax2.set_ylim(1000.0, 50.0)
+
+cs2 = sp_plot.arrow_contour(
+    ax2,
+    lat_sub,
+    target_p_hpa,
+    psi_smooth,
+    levels=[-16, -12, -8, -4, 4, 8, 12, 16],
+    colors=&quot;#1f2937&quot;,
+    linewidths=0.95,
+    arrow_count=2,
+    arrow_style=&quot;swept&quot;,
+    arrow_length_points=12.0,
+    arrow_size=0.62,
+    arrow_linewidth=1.35,
+    arrow_min_spacing=26.0,
+    positive_direction=&quot;clockwise&quot;,
+)
+sp_plot.arrow_contour_clabel(cs2, fontsize=8.5, inline=True, inline_spacing=5, fmt=&quot;%d&quot;)
+
+ax2.set_yticks([1000.0, 800.0, 600.0, 400.0, 200.0])
+ax2.set_yticklabels([&quot;1000&quot;, &quot;800&quot;, &quot;600&quot;, &quot;400&quot;, &quot;200&quot;])
+ax2.set_xticks([-60, -40, -20, 0, 20, 40, 60])
+ax2.set_xlabel(&quot;Latitude (°)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax2.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+despine_axes(ax2)
+ax2.set_title(&quot;b   ERA5 137L Hadley &amp; Ferrel overturning&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+
+cax2 = sp_plot.add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.03, width=0.025)
+cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;vertical&quot;)
+cb2.set_ticks([-20, -15, -10, -5, 0, 5, 10, 15, 20])
+cb2.set_label(r&quot;Mass streamfunction ($10^{10}$ kg s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb2.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 cb2.outline.set_linewidth(0.55)
 
-fig.savefig(FIG_DIR / &quot;tut10_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+save_figure(fig, &quot;tut10_hero.png&quot;, dpi=300)
 plt.show()
 print(&quot;Saved tut10_hero.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved tut10_hero.png</code></pre>

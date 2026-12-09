@@ -233,16 +233,39 @@ F480 T639 KE spectrum | rotational share: 98.17% | divergent share: 1.83%</code>
     <span class="nb-cell__tag hud-label">IN [4] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code">plt.rcParams.update({
-    &quot;font.family&quot;: &quot;sans-serif&quot;,
-    &quot;font.sans-serif&quot;: [&quot;DejaVu Sans&quot;, &quot;Arial&quot;, &quot;Helvetica&quot;],
-    &quot;font.size&quot;: 8.5,
-    &quot;axes.linewidth&quot;: 0.65,
-})
+  <pre class="code-pre"><code class="nb-code">def style_map_axes(ax, title, *, land_color=&quot;#f0efe9&quot;, add_land=True, coast_scale=&quot;110m&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial styling to a Cartopy map axis.&quot;&quot;&quot;
+    if add_land:
+        ax.add_feature(cfeature.LAND.with_scale(coast_scale), facecolor=land_color, edgecolor=&quot;none&quot;, zorder=0)
+    ax.coastlines(coast_scale, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+    if &quot;geo&quot; in ax.spines:
+        ax.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+        ax.spines[&quot;geo&quot;].set_linewidth(0.65)
+    ax.set_title(title, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+    return ax
+
+
+def despine_axes(ax, *, grid_axis=&quot;both&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial despining, hairline spines, and tick marks.&quot;&quot;&quot;
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.65)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.65)
+    ax.spines[&quot;left&quot;].set_color(&quot;#333333&quot;)
+    ax.spines[&quot;bottom&quot;].set_color(&quot;#333333&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
+    if grid_axis is not None:
+        ax.grid(axis=grid_axis, linestyle=&quot;:&quot;, linewidth=0.45, color=&quot;#cbd5e1&quot;, alpha=0.8)
+    return ax
+
+
+def save_figure(fig, path, *, dpi=300):
+    &quot;&quot;&quot;Save figure at publication DPI on a crisp white canvas and close.&quot;&quot;&quot;
+    fig.savefig(path, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    plt.close(fig)
 
 f160_lats = grid_latitudes(&quot;F160&quot;)
 f160_lons = grid_longitudes(&quot;F160&quot;)
-# Sort latitudes south-to-north for skyborn.plot.curly_vector
 lat_order = np.argsort(f160_lats)
 lats_s2n = f160_lats[lat_order]
 psi_plot = helm[&quot;psi&quot;][lat_order, :] / 1e7
@@ -252,102 +275,96 @@ vrot_plot = helm[&quot;v_rot&quot;][lat_order, :]
 udiv_plot = helm[&quot;u_div&quot;][lat_order, :]
 vdiv_plot = helm[&quot;v_div&quot;][lat_order, :]
 
-fig = plt.figure(figsize=(14.0, 8.8), facecolor=&quot;white&quot;)
-gs = fig.add_gridspec(2, 2, height_ratios=[1.12, 0.95], wspace=0.16, hspace=0.34, top=0.90)
+fig = splot.createFigure(figsize=(13.6, 8.6), dpi=300, facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 4, height_ratios=[0.95, 1.05], hspace=0.28, wspace=0.14, left=0.04, right=0.96, top=0.92, bottom=0.10)
 pc = ccrs.PlateCarree()
-proj_pac = ccrs.PlateCarree(central_longitude=180.0)
+rob = ccrs.Robinson(central_longitude=180.0)
 
-# (a) Rotational flow V_psi + Streamfunction psi (with skyborn.plot.curly_vector)
-ax0 = fig.add_subplot(gs[0, 0], projection=proj_pac)
-ax0.set_xlim(-180.0, 180.0)
-ax0.set_ylim(-75.0, 75.0)
-ax0.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
-# Reorder longitudes to [0..360] with cyclic wrap around central_longitude=180
-cf0 = ax0.contourf(f160_lons, lats_s2n, psi_plot, levels=np.linspace(-12, 12, 17),
-                   cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=pc, zorder=1)
-ax0.contour(f160_lons, lats_s2n, psi_plot, levels=np.linspace(-12, 12, 13),
-            colors=&quot;#475569&quot;, linewidths=0.35, alpha=0.55, transform=pc, zorder=2)
-cv0 = splot.curly_vector(
-    ax0, f160_lons[::2], lats_s2n[::2], urot_plot[::2, ::2], vrot_plot[::2, ::2],
-    density=1.15, ref_magnitude=40.0, ref_length=0.048, arrowstyle=&quot;-&gt;&quot;,
-    color=&quot;#111827&quot;, linewidth=0.62, arrowsize=0.80,
-    transform=pc, zorder=3,
-)
-splot.curly_vector_key(ax0, cv0, U=40.0, units=&quot;m/s&quot;, description=&quot;&quot;, loc=&quot;lower right&quot;, width=0.16, height=0.09)
-ax0.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
-ax0.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
-ax0.spines[&quot;geo&quot;].set_linewidth(0.65)
-ax0.set_title(&quot;(a) 200 hPa Rotational Wind V_ψ &amp; Streamfunction ψ&quot;, loc=&quot;left&quot;, fontsize=9.6, fontweight=&quot;bold&quot;, pad=6)
-cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.06, width=0.04)
-cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
-cb0.set_label(&quot;Streamfunction ψ (10⁷ m² s⁻¹)&quot;, fontsize=7.8)
-cb0.ax.tick_params(labelsize=7.2)
-
-# (b) Divergent flow V_chi + Velocity Potential chi (standard quiver per atmospheric-circulation standards)
-ax1 = fig.add_subplot(gs[0, 1], projection=proj_pac)
-ax1.set_xlim(-180.0, 180.0)
-ax1.set_ylim(-75.0, 75.0)
-ax1.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
-chi_lim = float(np.percentile(np.abs(chi_plot), 99))
-chi_lim = max(4.0, round(chi_lim, 0))
-cf1 = ax1.contourf(f160_lons, lats_s2n, chi_plot, levels=np.linspace(-chi_lim, chi_lim, 17),
-                   cmap=cmaps.cmocean_balance, extend=&quot;both&quot;, transform=pc, zorder=1)
-ax1.contour(f160_lons, lats_s2n, chi_plot, levels=[0.0], colors=&quot;#1e293b&quot;, linewidths=0.7, transform=pc, zorder=2)
-st_y, st_x = 14, 18
-qv1 = ax1.quiver(f160_lons[::st_x], lats_s2n[::st_y],
-                 udiv_plot[::st_y, ::st_x], vdiv_plot[::st_y, ::st_x],
-                 color=&quot;#0f172a&quot;, scale=155.0, width=0.0020, headwidth=3.6, transform=pc, zorder=3)
-ax1.quiverkey(qv1, 0.90, 1.04, 6.0, &quot;6 m s⁻¹&quot;, labelpos=&quot;E&quot;, coordinates=&quot;axes&quot;, fontproperties={&quot;size&quot;: 7.8})
-ax1.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
-ax1.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
-ax1.spines[&quot;geo&quot;].set_linewidth(0.65)
-ax1.set_title(&quot;(b) 200 hPa Divergent Wind V_χ &amp; Velocity Potential χ&quot;, loc=&quot;left&quot;, fontsize=9.6, fontweight=&quot;bold&quot;, pad=6)
-cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.06, width=0.04)
-cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
-cb1.set_label(&quot;Velocity Potential χ (10⁶ m² s⁻¹)&quot;, fontsize=7.8)
-cb1.ax.tick_params(labelsize=7.2)
-
-# (c) Log-Log Kinetic Energy Spectrum across T42 / T159 / T639 on F480
-ax2 = fig.add_subplot(gs[1, :])
+# a: Top centered Global kinetic energy spectrum (natural ~1.6:1 proportion)
+ax_spec = fig.add_subplot(gs[0, 1:3])
 k639 = ke_t639[&quot;wavenumber&quot;][1:]
 k159 = ke_t159[&quot;wavenumber&quot;][1:]
 k42 = ke_t42[&quot;wavenumber&quot;][1:]
 
-ax2.loglog(k639, ke_t639[&quot;total&quot;][1:], color=&quot;#0f172a&quot;, lw=1.9, label=f&quot;F480 T{ntrunc_sh} Total KE&quot;, zorder=5)
-ax2.loglog(k639, ke_t639[&quot;rotational&quot;][1:], color=&quot;#2563eb&quot;, lw=1.25, ls=&quot;-&quot;, alpha=0.9, label=f&quot;T{ntrunc_sh} Rotational KE (V_ψ)&quot;, zorder=4)
-ax2.loglog(k639, ke_t639[&quot;divergent&quot;][1:], color=&quot;#dc2626&quot;, lw=1.25, ls=&quot;--&quot;, alpha=0.9, label=f&quot;T{ntrunc_sh} Divergent KE (V_χ)&quot;, zorder=4)
-ax2.loglog(k159, ke_t159[&quot;total&quot;][1:], color=&quot;#0d9488&quot;, lw=1.45, ls=&quot;-.&quot;, alpha=0.90, label=&quot;F480 T159 Total KE&quot;, zorder=6)
-ax2.loglog(k42, ke_t42[&quot;total&quot;][1:], color=&quot;#d97706&quot;, lw=1.8, ls=&quot;:&quot;, alpha=0.98, label=&quot;F480 T42 Total KE&quot;, zorder=7)
-ax2.axvline(42, color=&quot;#d97706&quot;, lw=0.75, ls=&quot;:&quot;, alpha=0.65)
-ax2.axvline(159, color=&quot;#0d9488&quot;, lw=0.75, ls=&quot;-.&quot;, alpha=0.65)
-ax2.text(44, 2.5e-6, &quot;T42&quot;, fontsize=7.6, color=&quot;#b45309&quot;, fontweight=&quot;bold&quot;)
-ax2.text(166, 2.5e-6, &quot;T159&quot;, fontsize=7.6, color=&quot;#0f766e&quot;, fontweight=&quot;bold&quot;)
+ax_spec.loglog(k639, ke_t639[&quot;total&quot;][1:], color=&quot;#0f172a&quot;, lw=1.8, label=f&quot;F480 T{ntrunc_sh} total KE&quot;, clip_on=True, zorder=5)
+ax_spec.loglog(k639, ke_t639[&quot;rotational&quot;][1:], color=&quot;#0d4f8b&quot;, lw=1.3, ls=&quot;-&quot;, alpha=0.9, label=rf&quot;T{ntrunc_sh} rotational KE ($\mathbf{{V}}_\psi$)&quot;, clip_on=True, zorder=4)
+ax_spec.loglog(k639, ke_t639[&quot;divergent&quot;][1:], color=&quot;#b91c1c&quot;, lw=1.25, ls=&quot;--&quot;, alpha=0.9, label=rf&quot;T{ntrunc_sh} divergent KE ($\mathbf{{V}}_\chi$)&quot;, clip_on=True, zorder=4)
+ax_spec.loglog(k159, ke_t159[&quot;total&quot;][1:], color=&quot;#0d9488&quot;, lw=1.45, ls=&quot;-.&quot;, alpha=0.9, label=&quot;F480 T159 total KE&quot;, clip_on=True, zorder=6)
+ax_spec.loglog(k42, ke_t42[&quot;total&quot;][1:], color=&quot;#b45309&quot;, lw=1.7, ls=&quot;:&quot;, alpha=0.95, label=&quot;F480 T42 total KE&quot;, clip_on=True, zorder=7)
+ax_spec.axvline(42, color=&quot;#b45309&quot;, lw=0.75, ls=&quot;:&quot;, alpha=0.65, clip_on=True)
+ax_spec.axvline(159, color=&quot;#0d9488&quot;, lw=0.75, ls=&quot;-.&quot;, alpha=0.65, clip_on=True)
+ax_spec.text(45, 2.2e-5, &quot;T42&quot;, fontsize=8.2, color=&quot;#b45309&quot;, fontweight=&quot;normal&quot;)
+ax_spec.text(168, 2.2e-5, &quot;T159&quot;, fontsize=8.2, color=&quot;#0f766e&quot;, fontweight=&quot;normal&quot;)
 
-# Nastrom-Gage theoretical reference slopes k^-3 (synoptic) and k^-5/3 (mesoscale)
 k_syn = np.array([10.0, 70.0])
 anchor_syn = float(ke_t639[&quot;total&quot;][20]) * (20.0 ** 3) * 1.9
-ax2.loglog(k_syn, anchor_syn * (k_syn ** -3), color=&quot;#475569&quot;, lw=1.0, ls=&quot;--&quot;)
-ax2.text(24.0, anchor_syn * (24.0 ** -3) * 1.45, &quot;k⁻³ (synoptic enstrophy)&quot;, fontsize=8.0, color=&quot;#334155&quot;, fontweight=&quot;bold&quot;)
+ax_spec.loglog(k_syn, anchor_syn * (k_syn ** -3), color=&quot;#475569&quot;, lw=1.0, ls=&quot;--&quot;, clip_on=True)
+ax_spec.text(22.0, anchor_syn * (22.0 ** -3) * 1.45, r&quot;$n^{-3}$ (enstrophy)&quot;, fontsize=8.4, color=&quot;#334155&quot;, fontweight=&quot;normal&quot;)
 
 k_meso = np.array([80.0, min(420.0, float(ntrunc_sh))])
 idx_m = min(150, ntrunc_sh - 1)
 anchor_meso = float(ke_t639[&quot;total&quot;][idx_m]) * (float(idx_m) ** (5.0 / 3.0)) * 2.4
-ax2.loglog(k_meso, anchor_meso * (k_meso ** (-5.0 / 3.0)), color=&quot;#7c3aed&quot;, lw=1.0, ls=&quot;--&quot;)
-ax2.text(155.0, anchor_meso * (155.0 ** (-5.0 / 3.0)) * 1.65, &quot;k⁻⁵/³ (mesoscale)&quot;, fontsize=8.0, color=&quot;#6d28d9&quot;, fontweight=&quot;bold&quot;)
+ax_spec.loglog(k_meso, anchor_meso * (k_meso ** (-5.0 / 3.0)), color=&quot;#6d28d9&quot;, lw=1.0, ls=&quot;--&quot;, clip_on=True)
+ax_spec.text(140.0, anchor_meso * (140.0 ** (-5.0 / 3.0)) * 1.75, r&quot;$n^{-5/3}$ (mesoscale)&quot;, fontsize=8.4, color=&quot;#6d28d9&quot;, fontweight=&quot;normal&quot;)
 
-ax2.set_xlim(1, max(700, ntrunc_sh + 60))
-ax2.set_xlabel(&quot;Total Spherical Wavenumber n&quot;, fontsize=8.8)
-ax2.set_ylabel(&quot;Kinetic Energy Density E(n) (m² s⁻²)&quot;, fontsize=8.8)
-ax2.set_title(&quot;(c) Global Kinetic Energy Spectrum across T42 / T159 / T639 on F480 (Nastrom–Gage Cascade)&quot;, loc=&quot;left&quot;, fontsize=9.6, fontweight=&quot;bold&quot;, pad=6)
-ax2.spines[&quot;top&quot;].set_visible(False)
-ax2.spines[&quot;right&quot;].set_visible(False)
-ax2.grid(True, which=&quot;major&quot;, linestyle=&quot;--&quot;, linewidth=0.45, alpha=0.55)
-ax2.legend(loc=&quot;lower left&quot;, ncol=3, fontsize=7.8, frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;)
+ax_spec.set_xlim(1, max(700, ntrunc_sh + 60))
+ax_spec.set_ylim(2e-7, 3e2)
+ax_spec.set_xlabel(r&quot;Total spherical wavenumber $n$&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_spec.set_ylabel(r&quot;Kinetic energy density $E(n)$ (m$^2$ s$^{-2}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_spec.set_title(&quot;a   Global kinetic energy spectrum (T42, T159 &amp; T639 on F480)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+despine_axes(ax_spec, grid_axis=&quot;both&quot;)
+ax_spec.legend(loc=&quot;lower left&quot;, ncol=2, fontsize=8.2, frameon=False)
 
-fig.suptitle(&quot;FullPos v0.4.1 — Real ERA5 Upper-Tropospheric Helmholtz Decomposition &amp; Kinetic Energy Cascade&quot;,
-             fontsize=12.0, fontweight=&quot;bold&quot;, y=0.97)
-fig.savefig(FIG_DIR / &quot;tut04_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
-plt.close(fig)
+# b: Bottom left 200 hPa rotational wind V_psi &amp; streamfunction psi
+ax0 = fig.add_subplot(gs[1, 0:2], projection=rob)
+ax0.set_global()
+style_map_axes(ax0, r&quot;b   200 hPa rotational wind $\mathbf{V}_\psi$ &amp; streamfunction $\psi$&quot;)
+cf0 = ax0.contourf(f160_lons, lats_s2n, psi_plot, levels=np.linspace(-12, 12, 17),
+                   cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=pc, zorder=1)
+ax0.contour(f160_lons, lats_s2n, psi_plot, levels=np.linspace(-12, 12, 13),
+            colors=&quot;#475569&quot;, linewidths=0.35, alpha=0.50, transform=pc, zorder=2)
+cv0 = splot.curly_vector(
+    ax0, f160_lons[::2], lats_s2n[::2], urot_plot[::2, ::2], vrot_plot[::2, ::2],
+    density=1.1, ref_magnitude=40.0, ref_length=0.048, arrowstyle=&quot;-&gt;&quot;,
+    color=&quot;#111827&quot;, linewidth=0.62, arrowsize=0.80,
+    transform=pc, zorder=3,
+)
+splot.curly_vector_key(
+    ax0, cv0, U=40.0, units=&quot;m s$^{-1}$&quot;, show_description=False,
+    loc=&quot;lower left&quot;, width=0.20, height=0.09,
+    patch_props={&quot;linewidth&quot;: 0.6, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;facecolor&quot;: &quot;white&quot;},
+)
+cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.045, width=0.028)
+cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
+cb0.set_label(r&quot;Streamfunction $\psi$ ($10^7$ m$^2$ s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+# c: Bottom right 200 hPa divergent wind V_chi &amp; velocity potential chi
+ax1 = fig.add_subplot(gs[1, 2:4], projection=rob)
+ax1.set_global()
+style_map_axes(ax1, r&quot;c   200 hPa divergent wind $\mathbf{V}_\chi$ &amp; velocity potential $\chi$&quot;)
+chi_lim = float(np.percentile(np.abs(chi_plot), 99))
+chi_lim = max(4.0, round(chi_lim, 0))
+cf1 = ax1.contourf(f160_lons, lats_s2n, chi_plot, levels=np.linspace(-chi_lim, chi_lim, 17),
+                   cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=pc, zorder=1)
+ax1.contour(f160_lons, lats_s2n, chi_plot, levels=[0.0], colors=&quot;#1e293b&quot;, linewidths=0.65, transform=pc, zorder=2)
+cv1 = splot.curly_vector(
+    ax1, f160_lons[::2], lats_s2n[::2], udiv_plot[::2, ::2], vdiv_plot[::2, ::2],
+    density=1.05, ref_magnitude=6.0, ref_length=0.048, arrowstyle=&quot;-&gt;&quot;,
+    color=&quot;#111827&quot;, linewidth=0.65, arrowsize=0.82,
+    transform=pc, zorder=3,
+)
+splot.curly_vector_key(
+    ax1, cv1, U=6.0, units=&quot;m s$^{-1}$&quot;, show_description=False,
+    loc=&quot;lower left&quot;, width=0.20, height=0.09,
+    patch_props={&quot;linewidth&quot;: 0.6, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;facecolor&quot;: &quot;white&quot;},
+)
+cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.045, width=0.028)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
+cb1.set_label(r&quot;Velocity potential $\chi$ ($10^6$ m$^2$ s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+save_figure(fig, FIG_DIR / &quot;tut04_hero.png&quot;, dpi=300)
 print(&quot;Saved figure: tut04_hero.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved figure: tut04_hero.png</code></pre>
   <figure class="nb-fig"><img src="../assets/figures/tut04_hero.png" alt="tut04_hero.png" loading="lazy" /></figure>
@@ -361,7 +378,9 @@ print(&quot;Saved figure: tut04_hero.png&quot;)</code></pre>
     <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code">hp64 = healpix_grid(64, order=&quot;nested&quot;)
+  <pre class="code-pre"><code class="nb-code">from matplotlib.tri import Triangulation
+
+hp64 = healpix_grid(64, order=&quot;nested&quot;)
 # Fit T127 spherical harmonics and synthesize directly onto Nested H64
 t_coeffs_127 = spectral_fit(t_o320_200, grid=&quot;O320&quot;, ntrunc=127)
 vo_127, div_127 = spectral_vordiv(u_o320_200, v_o320_200, grid=&quot;O320&quot;, ntrunc=127)
@@ -376,41 +395,41 @@ u_hp64, v_hp64 = healpix_vordiv_synthesis(vo_127, div_127, hp64, ntrunc=127)
 spd_hp64 = np.hypot(u_hp64, v_hp64)
 print(f&quot;Nested H64 ({hp64.size:,} px) | healpix_fit/synthesis roundtrip RMS: {hp_sh_rms:.2e} K | max |V|: {spd_hp64.max():.1f} m/s&quot;)
 
-# Compact 2-panel Robinson plot of HEALPix SH scalar &amp; vector wind synthesis
-fig = plt.figure(figsize=(13.4, 4.6), facecolor=&quot;white&quot;)
-gs = fig.add_gridspec(1, 2, wspace=0.14)
+# Smooth 2-panel Robinson plot via projected triangulation (no dot moire or seam artifacts)
+fig = splot.createFigure(figsize=(13.2, 4.8), dpi=300, facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(1, 2, wspace=0.08, left=0.03, right=0.97, top=0.88, bottom=0.18)
 pc = ccrs.PlateCarree()
+rob = ccrs.Robinson(central_longitude=180.0)
 lon_hp = grid_longitudes(hp64)
 lat_hp = grid_latitudes(hp64)
+xyz_rob = rob.transform_points(pc, lon_hp, lat_hp)
+xr_hp, yr_hp = xyz_rob[:, 0], xyz_rob[:, 1]
+tri_rob = Triangulation(xr_hp, yr_hp)
+t_pts = tri_rob.triangles
+e01 = np.hypot(xr_hp[t_pts[:, 0]] - xr_hp[t_pts[:, 1]], yr_hp[t_pts[:, 0]] - yr_hp[t_pts[:, 1]])
+e12 = np.hypot(xr_hp[t_pts[:, 1]] - xr_hp[t_pts[:, 2]], yr_hp[t_pts[:, 1]] - yr_hp[t_pts[:, 2]])
+e20 = np.hypot(xr_hp[t_pts[:, 2]] - xr_hp[t_pts[:, 0]], yr_hp[t_pts[:, 2]] - yr_hp[t_pts[:, 0]])
+tri_rob.set_mask(np.maximum(e01, np.maximum(e12, e20)) &gt; 1.2e6)
 
-ax0 = fig.add_subplot(gs[0, 0], projection=ccrs.Robinson(central_longitude=180.0))
+ax0 = fig.add_subplot(gs[0, 0], projection=rob)
 ax0.set_global()
-sc0 = ax0.scatter(lon_hp, lat_hp, c=t_hp64 - 273.15, cmap=cmaps.cmocean_thermal, s=3.2,
-                  vmin=-68, vmax=-42, linewidths=0, transform=pc, zorder=1)
-ax0.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.5, zorder=3)
-ax0.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
-ax0.spines[&quot;geo&quot;].set_linewidth(0.65)
-ax0.set_title(&quot;(a) Nested HEALPix H64 T (~207 hPa, healpix_synthesis)&quot;, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=5)
-cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.05, width=0.045)
-cb0 = fig.colorbar(sc0, cax=cax0, orientation=&quot;horizontal&quot;)
-cb0.set_label(&quot;Temperature (°C)&quot;, fontsize=7.6)
-cb0.ax.tick_params(labelsize=7.0)
+style_map_axes(ax0, &quot;a   Nested HEALPix H64 temperature (~207 hPa)&quot;, add_land=False)
+cf0 = ax0.tripcolor(tri_rob, t_hp64 - 273.15, shading=&quot;gouraud&quot;, cmap=cmaps.MPL_YlOrRd, vmin=-68, vmax=-42, zorder=1)
+cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
+cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
+cb0.set_label(&quot;Temperature (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-ax1 = fig.add_subplot(gs[0, 1], projection=ccrs.Robinson(central_longitude=180.0))
+ax1 = fig.add_subplot(gs[0, 1], projection=rob)
 ax1.set_global()
-sc1 = ax1.scatter(lon_hp, lat_hp, c=spd_hp64, cmap=cmaps.WhiteBlueGreenYellowRed, s=3.2,
-                  vmin=0, vmax=80, linewidths=0, transform=pc, zorder=1)
-ax1.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.5, zorder=3)
-ax1.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
-ax1.spines[&quot;geo&quot;].set_linewidth(0.65)
-ax1.set_title(&quot;(b) Nested HEALPix H64 |V| (healpix_vordiv_synthesis)&quot;, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=5)
-cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.05, width=0.045)
-cb1 = fig.colorbar(sc1, cax=cax1, orientation=&quot;horizontal&quot;)
-cb1.set_label(&quot;Wind Speed (m s⁻¹)&quot;, fontsize=7.6)
-cb1.ax.tick_params(labelsize=7.0)
+style_map_axes(ax1, &quot;b   Nested HEALPix H64 wind speed |V|&quot;, add_land=False)
+cf1 = ax1.tripcolor(tri_rob, spd_hp64, shading=&quot;gouraud&quot;, cmap=cmaps.MPL_YlGnBu, vmin=0, vmax=80, zorder=1)
+cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
+cb1.set_label(&quot;Wind speed (m s⁻¹)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-fig.savefig(FIG_DIR / &quot;tut04_healpix_sh.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
-plt.close(fig)
+save_figure(fig, FIG_DIR / &quot;tut04_healpix_sh.png&quot;, dpi=300)
 print(&quot;Saved figure: tut04_healpix_sh.png&quot;)</code></pre>
   <pre class="nb-out"><code>Nested H64 (49,152 px) | healpix_fit/synthesis roundtrip RMS: 4.44e-04 K | max |V|: 93.1 m/s
 Saved figure: tut04_healpix_sh.png</code></pre>

@@ -78,9 +78,12 @@
   </div>
   <pre class="code-pre"><code class="nb-code">import os
 import sys
+import warnings
 from pathlib import Path
 
+warnings.filterwarnings(&quot;ignore&quot;)
 sys.dont_write_bytecode = True
+os.environ.setdefault(&quot;PYTHONDONTWRITEBYTECODE&quot;, &quot;1&quot;)
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -105,19 +108,29 @@ DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data
 FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 
-plt.rcParams.update({
-    &quot;font.family&quot;: &quot;sans-serif&quot;,
-    &quot;font.sans-serif&quot;: [&quot;Arial&quot;, &quot;Helvetica&quot;, &quot;DejaVu Sans&quot;],
-    &quot;font.size&quot;: 8.2,
-    &quot;axes.labelsize&quot;: 8.2,
-    &quot;axes.titlesize&quot;: 9.2,
-    &quot;xtick.labelsize&quot;: 7.2,
-    &quot;ytick.labelsize&quot;: 7.2,
-    &quot;axes.linewidth&quot;: 0.65,
-    &quot;xtick.direction&quot;: &quot;out&quot;,
-    &quot;ytick.direction&quot;: &quot;out&quot;,
-    &quot;axes.unicode_minus&quot;: True,
-})
+
+def style_map_axes(ax, *, land_color=&quot;#f0efe9&quot;, coast_color=&quot;#3b3b3b&quot;, coast_lw=0.55, land_zorder=0):
+    ax.set_global()
+    ax.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=land_color, edgecolor=&quot;none&quot;, zorder=land_zorder)
+    ax.coastlines(resolution=&quot;110m&quot;, color=coast_color, linewidth=coast_lw, zorder=4)
+    for spine in ax.spines.values():
+        spine.set_linewidth(0.65)
+        spine.set_edgecolor(&quot;#444444&quot;)
+
+
+def despine_axes(ax):
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.75)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.75)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+
+def save_figure(fig, filename: str, dpi: int = 300):
+    out = FIG_DIR / filename
+    fig.savefig(out, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    return out
+
 
 print(f&quot;FullPos v{fp.__version__} ocean &amp; C-grid operators ready&quot;)</code></pre>
   <pre class="nb-out"><code>FullPos v0.4.1 ocean &amp; C-grid operators ready</code></pre>
@@ -236,8 +249,8 @@ temp_iso = ocean_vertical_interpolate(
 print(f&quot;TEOS-10 sigma0 range: [{np.nanmin(sigma0):.2f}, {np.nanmax(sigma0):.2f}] kg m-3 | sigma2 max: {np.nanmax(sigma2):.2f}&quot;)
 print(f&quot;Surface TEOS-10 vs EOS-80 RMS diff: {np.sqrt(np.nanmean((sigma0[0] - sigma0_eos80)**2)):.4f} kg m-3&quot;)
 print(f&quot;Pacific transect near {pac_lon:.1f}E -&gt; depth {temp_z.shape}, sigma {temp_sigma.shape}, isopycnal {temp_iso.shape}&quot;)</code></pre>
-  <pre class="nb-out"><code>TEOS-10 sigma0 range: [22.23, 27.63] kg m-3 | sigma2 max: 37.03
-Surface TEOS-10 vs EOS-80 RMS diff: 0.1335 kg m-3
+  <pre class="nb-out"><code>TEOS-10 sigma0 range: [21.09, 27.96] kg m-3 | sigma2 max: 37.35
+Surface TEOS-10 vs EOS-80 RMS diff: 0.1267 kg m-3
 Pacific transect near -171.8E -&gt; depth (60, 93), sigma (30, 93), isopycnal (45, 93)</code></pre>
 </div>
 <div class="nb-md" data-reveal>
@@ -316,8 +329,8 @@ Regridded LL2.0 ocean vector shape: (90, 180), max speed: 0.63 m s-1</code></pre
     <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code">fig = plt.figure(figsize=(14.4, 8.0), facecolor=&quot;white&quot;)
-gs = fig.add_gridspec(2, 2, wspace=0.40, hspace=0.34)
+  <pre class="code-pre"><code class="nb-code">fig = sp_plot.createFigure(figsize=(13.6, 8.4), dpi=300)
+gs = fig.add_gridspec(2, 2, hspace=0.30, wspace=0.36, left=0.06, right=0.93, top=0.92, bottom=0.11)
 
 # Clean monotonic latitude ordering for transect plots
 order = np.argsort(pac_lat)
@@ -331,77 +344,74 @@ sig0_tr = ocean_vertical_interpolate(
     bathymetry=bathy_tr, method=&quot;linear&quot;, axis=0
 )
 
-# (a) Native z depth cross-section + TEOS-10 sigma_0 contours
+# a: Native z depth cross-section + TEOS-10 sigma_0 contours
 ax1 = fig.add_subplot(gs[0, 0])
 cf1 = ax1.contourf(
     lat_tr, z_fine, tz_tr, levels=np.linspace(-1.0, 29.0, 16),
-    cmap=cmaps.cmocean_thermal, extend=&quot;both&quot;
+    cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;
 )
 cs1 = ax1.contour(
     lat_tr, z_fine, sig0_tr, levels=[23.0, 24.5, 26.0, 26.8, 27.4],
-    colors=&quot;white&quot;, linewidths=0.75, alpha=0.9
+    colors=&quot;#1f2937&quot;, linewidths=0.75, alpha=0.85
 )
-ax1.clabel(cs1, fmt=&quot;%.1f&quot;, fontsize=6.5, inline=True)
+ax1.clabel(cs1, fmt=&quot;%.1f&quot;, fontsize=7.5, inline=True)
 ax1.fill_between(lat_tr, np.minimum(bathy_tr, 2000.0), 2000.0, color=&quot;#d6d3cb&quot;, zorder=3)
 ax1.set_ylim(2000.0, 0.0)
 ax1.set_xlim(-65.0, 60.0)
-ax1.set_ylabel(&quot;Depth $z$ (m)&quot;)
-ax1.set_xlabel(&quot;Latitude (°)&quot;)
-ax1.spines[&quot;top&quot;].set_visible(False)
-ax1.spines[&quot;right&quot;].set_visible(False)
-ax1.set_title(r&quot;(a) ORAS5 Pacific Transect: Native $z$ &amp; $\sigma_0$ Contours&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+ax1.set_ylabel(&quot;Depth $z$ (m)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax1.set_xlabel(&quot;Latitude (°)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+despine_axes(ax1)
+ax1.set_title(r&quot;a   ORAS5 Pacific transect: native $z$ &amp; $\sigma_0$ contours&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
 cax1 = sp_plot.add_equal_axes(ax1, loc=&quot;right&quot;, pad=0.015, width=0.016)
 cb1 = fig.colorbar(cf1, cax=cax1)
-cb1.set_label(&quot;°C&quot;, fontsize=7.5)
+cb1.set_label(&quot;°C&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
 cb1.outline.set_linewidth(0.55)
 
-# (b) Remapped onto isopycnal sigma_0 surfaces
+# b: Remapped onto isopycnal sigma_0 surfaces
 ax2 = fig.add_subplot(gs[0, 1])
 cf2 = ax2.contourf(
     lat_tr, sig_targets, tiso_tr, levels=np.linspace(-1.0, 29.0, 16),
-    cmap=cmaps.cmocean_thermal, extend=&quot;both&quot;
+    cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;
 )
 ax2.set_facecolor(&quot;#e8e6e1&quot;)
 ax2.set_ylim(27.8, 22.0)
 ax2.set_xlim(-65.0, 60.0)
-ax2.set_ylabel(r&quot;Potential Density $\sigma_0$ (kg m$^{-3}$)&quot;)
-ax2.set_xlabel(&quot;Latitude (°)&quot;)
-ax2.spines[&quot;top&quot;].set_visible(False)
-ax2.spines[&quot;right&quot;].set_visible(False)
-ax2.set_title(r&quot;(b) Remapped to Isopycnal $\sigma_0$ (Outcrop Masked)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+ax2.set_ylabel(r&quot;Potential density $\sigma_0$ (kg m$^{-3}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax2.set_xlabel(&quot;Latitude (°)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+despine_axes(ax2)
+ax2.set_title(r&quot;b   Remapped to isopycnal $\sigma_0$ (outcrop masked)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
 cax2 = sp_plot.add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.015, width=0.016)
 cb2 = fig.colorbar(cf2, cax=cax2)
-cb2.set_label(&quot;°C&quot;, fontsize=7.5)
+cb2.set_label(&quot;°C&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
+cb2.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
 cb2.outline.set_linewidth(0.55)
 
-# (c) Remapped onto terrain-following sigma coordinates (Vtransform=2)
+# c: Remapped onto terrain-following sigma coordinates (Vtransform=2)
 ax3 = fig.add_subplot(gs[1, 0])
 cf3 = ax3.contourf(
     lat_tr, s_levels, tsig_tr, levels=np.linspace(-1.0, 29.0, 16),
-    cmap=cmaps.cmocean_thermal, extend=&quot;both&quot;
+    cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;
 )
 ax3.set_facecolor(&quot;#e8e6e1&quot;)
 ax3.set_ylim(-1.0, 0.0)
 ax3.set_xlim(-65.0, 60.0)
-ax3.set_ylabel(r&quot;Terrain-Following $\sigma$ ($s$)&quot;)
-ax3.set_xlabel(&quot;Latitude (°)&quot;)
-ax3.spines[&quot;top&quot;].set_visible(False)
-ax3.spines[&quot;right&quot;].set_visible(False)
-ax3.set_title(r&quot;(c) Remapped to Terrain-Following $\sigma$ (Vtransform=2)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
+ax3.set_ylabel(r&quot;Terrain-following $\sigma$ ($s$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax3.set_xlabel(&quot;Latitude (°)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+despine_axes(ax3)
+ax3.set_title(r&quot;c   Remapped to terrain-following $\sigma$ (Vtransform=2)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
 cax3 = sp_plot.add_equal_axes(ax3, loc=&quot;right&quot;, pad=0.015, width=0.016)
 cb3 = fig.colorbar(cf3, cax=cax3)
-cb3.set_label(&quot;°C&quot;, fontsize=7.5)
+cb3.set_label(&quot;°C&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
+cb3.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
 cb3.outline.set_linewidth(0.55)
 
-# (d) Global Arakawa C-Grid Vorticity &amp; Regridded Staggered Currents
-proj = ccrs.PlateCarree(central_longitude=180.0)
+# d: Global Arakawa C-Grid Vorticity &amp; Regridded Staggered Currents
+proj = ccrs.Robinson(central_longitude=180.0)
 data_crs = ccrs.PlateCarree()
 ax4 = fig.add_subplot(gs[1, 1], projection=proj)
-ax4.set_xlim(-180.0, 180.0)
-ax4.set_ylim(-70.0, 75.0)
-ax4.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=3)
+style_map_axes(ax4, land_zorder=3)
 
-# Regrid C-grid vorticity onto LL2.0 for clean global Cartopy shading without curvilinear seam artifacts
 vort_ll = fp.regrid_values(
     np.nan_to_num(vort_free, nan=0.0),
     source_grid=fp.curvilinear_grid(cgrid.f_lat, cgrid.f_lon % 360.0, periodic_x=True),
@@ -426,35 +436,27 @@ v_c_ll = np.concatenate([v_ll_p, v_ll_p[:, :1]], axis=1)
 
 cf4 = ax4.contourf(
     ll_lons_c, ll_lats, vort_c, levels=np.linspace(-1.5, 1.5, 13),
-    cmap=cmaps.cmocean_balance, extend=&quot;both&quot;, transform=data_crs, zorder=1
+    cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=data_crs, zorder=1
 )
 cv4 = sp_plot.curly_vector(
     ax4, ll_lons_c, ll_lats, u_c_ll, v_c_ll,
-    transform=data_crs, density=1.35, ref_magnitude=0.4, ref_length=0.055,
-    linewidth=0.62, arrowsize=0.68, color=&quot;#1e293b&quot;, allow_non_uniform_grid=True, zorder=2
+    transform=data_crs, density=1.25, ref_magnitude=0.4, ref_length=0.055,
+    linewidth=0.65, arrowsize=0.70, color=&quot;#1e293b&quot;, allow_non_uniform_grid=True, zorder=2
 )
 sp_plot.curly_vector_key(
     ax4, cv4, U=0.4, units=&quot;m s$^{-1}$&quot;, label=&quot;0.4 m s$^{-1}$&quot;,
-    loc=&quot;upper right&quot;, frameon=True, show_description=False,
+    loc=&quot;lower left&quot;, frameon=True, show_description=False,
     patch_props={&quot;facecolor&quot;: &quot;white&quot;, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;linewidth&quot;: 0.6},
-    text_props={&quot;fontsize&quot;: 6.8},
+    text_props={&quot;fontsize&quot;: 7.8},
 )
-ax4.coastlines(resolution=&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
-gl = ax4.gridlines(draw_labels=True, linewidth=0.32, color=&quot;#888888&quot;, alpha=0.4, linestyle=&quot;--&quot;)
-gl.top_labels = False
-gl.right_labels = False
-gl.xlabel_style = {&quot;size&quot;: 6.8}
-gl.ylabel_style = {&quot;size&quot;: 6.8}
-for sp_edge in ax4.spines.values():
-    sp_edge.set_edgecolor(&quot;#444444&quot;)
-    sp_edge.set_linewidth(0.65)
-ax4.set_title(&quot;(d) Arakawa C-Grid Vorticity &amp; Regridded Currents&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
-cax4 = sp_plot.add_equal_axes(ax4, loc=&quot;right&quot;, pad=0.015, width=0.016)
-cb4 = fig.colorbar(cf4, cax=cax4)
-cb4.set_label(r&quot;$10^{-6}$ s$^{-1}$&quot;, fontsize=7.5)
+ax4.set_title(&quot;d   Arakawa C-grid vorticity &amp; currents&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+cax4 = sp_plot.add_equal_axes(ax4, loc=&quot;bottom&quot;, pad=0.04, width=0.026)
+cb4 = fig.colorbar(cf4, cax=cax4, orientation=&quot;horizontal&quot;)
+cb4.set_label(r&quot;Relative vorticity ($10^{-6}$ s$^{-1}$)&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
+cb4.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
 cb4.outline.set_linewidth(0.55)
 
-fig.savefig(FIG_DIR / &quot;tut12_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+save_figure(fig, &quot;tut12_hero.png&quot;, dpi=300)
 plt.show()
 print(&quot;Saved tut12_hero.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved tut12_hero.png</code></pre>

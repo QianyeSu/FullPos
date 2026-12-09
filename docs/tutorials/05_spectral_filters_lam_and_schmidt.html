@@ -347,120 +347,134 @@ StretchedSpectralFilter anomaly std:     0.991 K</code></pre>
     <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code">plt.rcParams.update({
-    &quot;font.family&quot;: &quot;sans-serif&quot;,
-    &quot;font.sans-serif&quot;: [&quot;DejaVu Sans&quot;, &quot;Arial&quot;, &quot;Helvetica&quot;],
-    &quot;font.size&quot;: 8.5,
-    &quot;axes.linewidth&quot;: 0.65,
-})
+  <pre class="code-pre"><code class="nb-code">def style_map_axes(ax, title, *, land_color=&quot;#f0efe9&quot;, add_land=True, coast_scale=&quot;110m&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial styling to a Cartopy map axis.&quot;&quot;&quot;
+    if add_land:
+        ax.add_feature(cfeature.LAND.with_scale(coast_scale), facecolor=land_color, edgecolor=&quot;none&quot;, zorder=0)
+    ax.coastlines(coast_scale, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+    if &quot;geo&quot; in ax.spines:
+        ax.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+        ax.spines[&quot;geo&quot;].set_linewidth(0.65)
+    ax.set_title(title, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+    return ax
 
-fig = plt.figure(figsize=(14.0, 9.2), facecolor=&quot;white&quot;)
-gs = fig.add_gridspec(2, 2, wspace=0.22, hspace=0.30)
+
+def despine_axes(ax, *, grid_axis=&quot;both&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial despining, hairline spines, and tick marks.&quot;&quot;&quot;
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.65)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.65)
+    ax.spines[&quot;left&quot;].set_color(&quot;#333333&quot;)
+    ax.spines[&quot;bottom&quot;].set_color(&quot;#333333&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
+    if grid_axis is not None:
+        ax.grid(axis=grid_axis, linestyle=&quot;:&quot;, linewidth=0.45, color=&quot;#cbd5e1&quot;, alpha=0.8)
+    return ax
+
+
+def save_figure(fig, path, *, dpi=300):
+    &quot;&quot;&quot;Save figure at publication DPI on a crisp white canvas and close.&quot;&quot;&quot;
+    fig.savefig(path, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    plt.close(fig)
+
+from matplotlib.tri import Triangulation
+
+fig = splot.createFigure(figsize=(13.4, 8.4), dpi=300, facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(2, 2, hspace=0.30, wspace=0.22, left=0.06, right=0.94, top=0.93, bottom=0.08)
 pc = ccrs.PlateCarree()
 
-# (a) Global Spectral Filter Transfer Functions (despined)
+# a: OpenIFS FPFILTER &amp; MIR transfer profiles
 ax0 = fig.add_subplot(gs[0, 0])
 n_arr = np.arange(NTRUNC + 1)
-ax0.axvspan(4, 20, color=&quot;#fef3c7&quot;, alpha=0.85, label=&quot;Synoptic Bandpass (n=4–20)&quot;)
-ax0.plot(n_arr, w_gauss, color=&quot;#2563eb&quot;, lw=1.8, label=&quot;FPFILTER Gaussian (cutoff=80)&quot;)
-ax0.plot(n_arr, w_low, color=&quot;#0f766e&quot;, lw=1.8, ls=&quot;-.&quot;, label=&quot;FPFILTER Low-Pass THX (c=90, s=2)&quot;)
-ax0.plot(n_arr, w_ces, color=&quot;#dc2626&quot;, lw=1.8, ls=&quot;--&quot;, label=&quot;MIR Cesàro Summation (k=2)&quot;)
-ax0.plot(n_arr, w_fp, color=&quot;#64748b&quot;, lw=0.9, ls=&quot;:&quot;, label=&quot;fpfilter_profile check&quot;)
+ax0.axvspan(4, 20, color=&quot;#fef3c7&quot;, alpha=0.75, label=&quot;Synoptic bandpass (n = 4–20)&quot;)
+ax0.plot(n_arr, w_gauss, color=&quot;#0d4f8b&quot;, lw=1.8, label=&quot;FPFILTER Gaussian (c = 80)&quot;, clip_on=True)
+ax0.plot(n_arr, w_low, color=&quot;#0f766e&quot;, lw=1.8, ls=&quot;-.&quot;, label=&quot;FPFILTER low-pass THX (c = 90, s = 2)&quot;, clip_on=True)
+ax0.plot(n_arr, w_ces, color=&quot;#b91c1c&quot;, lw=1.8, ls=&quot;--&quot;, label=&quot;MIR Cesàro summation (k = 2)&quot;, clip_on=True)
+ax0.plot(n_arr, w_fp, color=&quot;#64748b&quot;, lw=1.0, ls=&quot;:&quot;, label=&quot;fpfilter_profile check&quot;, clip_on=True)
 ax0.set_xlim(0, NTRUNC)
 ax0.set_ylim(-0.04, 1.08)
-ax0.set_xlabel(&quot;Total Spherical Wavenumber n&quot;, fontsize=8.5)
-ax0.set_ylabel(&quot;Spectral Weight w(n)&quot;, fontsize=8.5)
-ax0.set_title(&quot;(a) OpenIFS FPFILTER &amp; MIR Spectral Transfer Profiles&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
-ax0.spines[&quot;top&quot;].set_visible(False)
-ax0.spines[&quot;right&quot;].set_visible(False)
-ax0.grid(True, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
-ax0.legend(loc=&quot;lower left&quot;, fontsize=7.5, frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;)
+ax0.set_xlabel(&quot;Total spherical wavenumber n&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax0.set_ylabel(&quot;Spectral weight w(n)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax0.set_title(&quot;a   OpenIFS FPFILTER &amp; MIR transfer profiles&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+despine_axes(ax0, grid_axis=&quot;both&quot;)
+ax0.legend(loc=&quot;lower left&quot;, fontsize=8.2, frameon=False)
 
-# (b) Level-Specific Filtering High-Frequency Residual vs Cutoff &amp; Frame Boundary Rim
+# b: Level-specific spectral damping profile (no floating empty box; show frame_filter via curve)
 ax1 = fig.add_subplot(gs[0, 1])
 p_lvls = np.array([80, 260, 570, 910, 1012])
-# Compare damped small-scale eddy amplitude (RMS of T_raw - T_filtered) vs uniform c=150 reference
 resid_lvl = [float(np.sqrt(np.mean((t5l_da.isel(level=i).values - t_lvl_filt.isel(level=i).values)**2))) for i in range(5)]
 t_unif_90 = level_specific_spectral_filter(t5l_da, grid=&quot;F160&quot;, ntrunc=NTRUNC, cutoffs=[90]*5, filter_kind=&quot;gaussian&quot;, level_axis=&quot;level&quot;)
 resid_unif = [float(np.sqrt(np.mean((t5l_da.isel(level=i).values - t_unif_90.isel(level=i).values)**2))) for i in range(5)]
+frame_mask = np.isfinite(t_frame_expanded.values)
+resid_frame = [float(np.sqrt(np.mean((t5l_da.isel(level=i).values[frame_mask] - t_lvl_filt.isel(level=i).values[frame_mask])**2))) for i in range(5)]
 cut_lbls = [45, 65, 90, 120, 150]
-ax1.plot(resid_unif, p_lvls, &quot;o--&quot;, color=&quot;#64748b&quot;, lw=1.45, ms=5.2, label=&quot;Uniform cutoff (c=90)&quot;)
-ax1.plot(resid_lvl, p_lvls, &quot;s-&quot;, color=&quot;#2563eb&quot;, lw=1.9, ms=5.8, label=&quot;level_specific_spectral_filter&quot;)
+ax1.plot(resid_unif, p_lvls, &quot;o--&quot;, color=&quot;#64748b&quot;, lw=1.4, ms=4.8, label=&quot;Uniform cutoff (c = 90)&quot;, clip_on=True)
+ax1.plot(resid_lvl, p_lvls, &quot;s-&quot;, color=&quot;#0d4f8b&quot;, lw=1.8, ms=5.2, label=&quot;level_specific_spectral_filter&quot;, clip_on=True)
+ax1.plot(resid_frame, p_lvls, &quot;^:&quot;, color=&quot;#0d9488&quot;, lw=1.5, ms=5.0, label=&quot;frame_filter rim (w = 18)&quot;, clip_on=True)
 for i in range(5):
-    ax1.annotate(f&quot;c={cut_lbls[i]}&quot;, (resid_lvl[i], p_lvls[i]), xytext=(7, -3),
-                 textcoords=&quot;offset points&quot;, fontsize=7.5, color=&quot;#1d4ed8&quot;, fontweight=&quot;bold&quot;)
+    ax1.annotate(f&quot;c = {cut_lbls[i]}&quot;, (resid_lvl[i], p_lvls[i]), xytext=(7, -3),
+                 textcoords=&quot;offset points&quot;, fontsize=8.0, color=&quot;#0d4f8b&quot;, fontweight=&quot;normal&quot;)
 ax1.invert_yaxis()
-ax1.set_xlim(0.0, max(max(resid_lvl), max(resid_unif)) * 1.38)
+ax1.set_xlim(0.0, max(max(resid_lvl), max(resid_unif), max(resid_frame)) * 1.38)
 ax1.set_ylim(1080, 20)
-ax1.set_xlabel(&quot;Filtered Small-Scale RMS |T − T_filt| (K)&quot;, fontsize=8.5)
-ax1.set_ylabel(&quot;Approximate Pressure (hPa)&quot;, fontsize=8.5)
-ax1.set_title(&quot;(b) Level-Specific Fused Spectral Filter (5 Levels)&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
-ax1.spines[&quot;top&quot;].set_visible(False)
-ax1.spines[&quot;right&quot;].set_visible(False)
-ax1.grid(True, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
-ax1.legend(loc=&quot;lower right&quot;, fontsize=7.5, frameon=True, facecolor=&quot;white&quot;, edgecolor=&quot;#cccccc&quot;)
+ax1.set_xlabel(r&quot;Filtered small-scale RMS $|T - T_{\mathrm{filt}}|$ (K)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax1.set_ylabel(&quot;Approximate pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax1.set_title(&quot;b   Level-specific spectral damping profile&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+despine_axes(ax1, grid_axis=&quot;both&quot;)
+ax1.legend(loc=&quot;upper right&quot;, fontsize=8.2, frameon=False)
 
-# Inset showing spatial frame_filter/frame_expand boundary rim
-ax_in = ax1.inset_axes([0.55, 0.56, 0.40, 0.36])
-frame_vis = np.isfinite(t_frame_expanded.values).astype(float)
-ax_in.imshow(frame_vis, cmap=&quot;Blues&quot;, origin=&quot;upper&quot;, aspect=&quot;auto&quot;, vmin=0, vmax=1.2)
-ax_in.set_title(&quot;frame_filter (w=18)&quot;, fontsize=7.0, pad=2)
-ax_in.set_xticks([])
-ax_in.set_yticks([])
-
-# (c) LAM Bi-Periodic Boyd E-Zone Extension + Spectral Vorticity Contours
+# c: LAM Boyd E-zone &amp; vorticity
 ax2 = fig.add_subplot(gs[1, 0])
-im2 = ax2.imshow(t_ext.values - 273.15, origin=&quot;upper&quot;, cmap=cmaps.cmocean_thermal,
-                 vmin=-62, vmax=-34, aspect=&quot;auto&quot;)
-# Draw C+I physical subdomain boundary (top-left ny_ci x nx_ci)
-rect = plt.Rectangle((-0.5, -0.5), nx_ci, ny_ci, fill=False, edgecolor=&quot;#ffffff&quot;,
-                     linewidth=1.5, linestyle=&quot;--&quot;, zorder=4)
+im2 = ax2.imshow(t_ext.values - 273.15, origin=&quot;upper&quot;, cmap=cmaps.MPL_YlGnBu,
+                 vmin=-62, vmax=-34, aspect=&quot;auto&quot;, clip_on=True)
+rect = plt.Rectangle((-0.5, -0.5), nx_ci, ny_ci, fill=False, edgecolor=&quot;#0f172a&quot;,
+                     linewidth=1.5, linestyle=&quot;--&quot;, clip_on=True, zorder=4)
 ax2.add_patch(rect)
 ax2.contour(vor_grid * 1e5, levels=[-6, -3, 3, 6], colors=&quot;#111827&quot;, linewidths=0.55, alpha=0.65)
-ax2.text(nx_ci * 0.04, ny_ci * 0.12, &quot;Physical C+I Domain\n(East Asia ~260 hPa)&quot;,
-         color=&quot;white&quot;, fontsize=7.8, fontweight=&quot;bold&quot;,
-         bbox=dict(boxstyle=&quot;round,pad=0.25&quot;, fc=&quot;#0f172a&quot;, ec=&quot;none&quot;, alpha=0.65))
-ax2.text(nx_ci + 1.5, ny_fft * 0.52, &quot;Boyd\nE-zone&quot;, color=&quot;white&quot;, fontsize=7.6, fontweight=&quot;bold&quot;, rotation=90, va=&quot;center&quot;)
-ax2.set_xlabel(&quot;Extended Grid Index i (C+I+E)&quot;, fontsize=8.5)
-ax2.set_ylabel(&quot;Extended Grid Index j (C+I+E)&quot;, fontsize=8.5)
-ax2.set_title(f&quot;(c) LAM Boyd E-Zone ({ny_ci}×{nx_ci} → {ny_fft}×{nx_fft}) &amp; Bi-Fourier ζ&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
-ax2.spines[&quot;top&quot;].set_visible(False)
-ax2.spines[&quot;right&quot;].set_visible(False)
-cax2 = splot.add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.02, width=0.03)
+ax2.text(nx_ci * 0.04, ny_ci * 0.10, &quot;Physical C+I domain (East Asia ~260 hPa)&quot;,
+         color=&quot;#0f172a&quot;, fontsize=8.4, fontweight=&quot;normal&quot;)
+ax2.text(nx_ci + 3.0, ny_fft * 0.45, &quot;Boyd E-zone&quot;, color=&quot;#0f172a&quot;, fontsize=8.4, fontweight=&quot;normal&quot;, rotation=90, va=&quot;center&quot;)
+ax2.set_xlabel(&quot;Extended grid index i (C+I+E)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax2.set_ylabel(&quot;Extended grid index j (C+I+E)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax2.set_title(f&quot;c   LAM Boyd E-zone &amp; vorticity ({ny_ci}×{nx_ci} → {ny_fft}×{nx_fft})&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+despine_axes(ax2, grid_axis=None)
+cax2 = splot.add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.02, width=0.025)
 cb2 = fig.colorbar(im2, cax=cax2)
-cb2.set_label(&quot;T (°C)&quot;, fontsize=7.6)
-cb2.ax.tick_params(labelsize=7.0)
+cb2.set_label(&quot;T (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb2.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (d) Schmidt Conformal Stretched Sphere focused over East Asia (115°E, 32°N, c=2.5)
-ax3 = fig.add_subplot(gs[1, 1], projection=ccrs.Orthographic(central_longitude=LON_P, central_latitude=LAT_P))
-ax3.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
-lon_geo = sch_coords[&quot;lon_geo&quot;]
-lat_geo = sch_coords[&quot;lat_geo&quot;]
-sc3 = ax3.scatter(lon_geo.ravel(), lat_geo.ravel(), c=t_str_filtered.ravel() - 273.15,
-                  cmap=cmaps.cmocean_thermal, vmin=-36, vmax=0, s=16.0, linewidths=0,
-                  transform=pc, zorder=1)
-# Overlay analytic map factor rings around stretching pole (115E, 32N)
+# d: Schmidt stretched F48 (c = 2.5, East Asia)
+ortho_sch = ccrs.Orthographic(central_longitude=LON_P, central_latitude=LAT_P)
+ax3 = fig.add_subplot(gs[1, 1], projection=ortho_sch)
+style_map_axes(ax3, &quot;d   Schmidt stretched F48 (c = 2.5, East Asia)&quot;, add_land=False)
+lon_geo = sch_coords[&quot;lon_geo&quot;].ravel()
+lat_geo = sch_coords[&quot;lat_geo&quot;].ravel()
+xyz_sch = ortho_sch.transform_points(pc, lon_geo, lat_geo)
+vis = np.isfinite(xyz_sch[:, 0]) &amp; np.isfinite(xyz_sch[:, 1])
+tri_sch = Triangulation(xyz_sch[vis, 0], xyz_sch[vis, 1])
+t_s = tri_sch.triangles
+x_v, y_v = xyz_sch[vis, 0], xyz_sch[vis, 1]
+e01 = np.hypot(x_v[t_s[:, 0]] - x_v[t_s[:, 1]], y_v[t_s[:, 0]] - y_v[t_s[:, 1]])
+e12 = np.hypot(x_v[t_s[:, 1]] - x_v[t_s[:, 2]], y_v[t_s[:, 1]] - y_v[t_s[:, 2]])
+e20 = np.hypot(x_v[t_s[:, 2]] - x_v[t_s[:, 0]], y_v[t_s[:, 2]] - y_v[t_s[:, 0]])
+tri_sch.set_mask(np.maximum(e01, np.maximum(e12, e20)) &gt; 1.8e6)
+sc3 = ax3.tripcolor(tri_sch, t_str_filtered.ravel()[vis] - 273.15, shading=&quot;gouraud&quot;,
+                    cmap=cmaps.MPL_YlGnBu, vmin=-36, vmax=0, zorder=1)
 glon_m = np.linspace(0, 359, 180)
 glat_m = np.linspace(-88, 88, 90)
 mlon2, mlat2 = np.meshgrid(glon_m, glat_m)
 mf_geo = schmidt_map_factor(lon=mlon2, lat=mlat2, rstret=RSTRET, lon_p=LON_P, lat_p=LAT_P, coord_type=&quot;geographic&quot;)
-cs3 = ax3.contour(mlon2, mlat2, mf_geo, levels=[0.8, 1.2, 1.6, 2.0, 2.3],
-                  colors=&quot;#ffffff&quot;, linewidths=0.85, linestyles=&quot;--&quot;, transform=pc, zorder=3)
-ax3.clabel(cs3, fmt=&quot;M=%.1f&quot;, fontsize=6.8, inline=True)
-ax3.plot(LON_P, LAT_P, marker=&quot;*&quot;, color=&quot;#facc15&quot;, markeredgecolor=&quot;#111827&quot;, markersize=9.5, transform=pc, zorder=5)
-ax3.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
-ax3.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
-ax3.spines[&quot;geo&quot;].set_linewidth(0.65)
-ax3.set_title(&quot;(d) Schmidt Stretched F48 (c=2.5, East Asia) + Map Factor M&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
-cax3 = splot.add_equal_axes(ax3, loc=&quot;right&quot;, pad=0.02, width=0.03)
+cs3 = ax3.contour(mlon2, mlat2, mf_geo, levels=[1.2, 1.6, 2.0, 2.3],
+                  colors=&quot;#1e293b&quot;, linewidths=0.85, linestyles=&quot;--&quot;, transform=pc, zorder=3)
+ax3.clabel(cs3, fmt=&quot;M = %.1f&quot;, fontsize=7.5, inline=True)
+ax3.plot(LON_P, LAT_P, marker=&quot;*&quot;, color=&quot;#facc15&quot;, markeredgecolor=&quot;#111827&quot;, markersize=9.5, clip_on=True, transform=pc, zorder=5)
+cax3 = splot.add_equal_axes(ax3, loc=&quot;right&quot;, pad=0.02, width=0.025)
 cb3 = fig.colorbar(sc3, cax=cax3)
-cb3.set_label(&quot;Filtered T (°C)&quot;, fontsize=7.6)
-cb3.ax.tick_params(labelsize=7.0)
+cb3.set_label(&quot;Filtered T (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb3.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-fig.suptitle(&quot;FullPos v0.4.1 — Global Spectral Filters, Bi-Fourier LAM E-Zone &amp; Schmidt Stretched Sphere&quot;,
-             fontsize=11.8, fontweight=&quot;bold&quot;, y=0.98)
-fig.savefig(FIG_DIR / &quot;tut05_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
-plt.close(fig)
+save_figure(fig, FIG_DIR / &quot;tut05_hero.png&quot;, dpi=300)
 print(&quot;Saved figure: tut05_hero.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved figure: tut05_hero.png</code></pre>
   <figure class="nb-fig"><img src="../assets/figures/tut05_hero.png" alt="tut05_hero.png" loading="lazy" /></figure>

@@ -89,7 +89,7 @@ import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
-from skyborn.plot import add_equal_axes
+from skyborn.plot import add_equal_axes, createFigure
 
 from fullpos import (
     ThermodynamicConstants,
@@ -104,15 +104,26 @@ FIG_DIR = Path(&quot;../assets/figures&quot;)
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def despine_axes(ax):
+def style_map_axes(ax, *, land_color=&quot;#f0efe9&quot;, coast_color=&quot;#3b3b3b&quot;, coast_lw=0.55):
+    for spine in ax.spines.values():
+        spine.set_linewidth(0.65)
+        spine.set_edgecolor(&quot;#444444&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
+
+
+def despine_axes(ax, *, keep_right=False):
     ax.spines[&quot;top&quot;].set_visible(False)
-    ax.spines[&quot;right&quot;].set_visible(False)
-    ax.spines[&quot;left&quot;].set_linewidth(0.75)
-    ax.spines[&quot;bottom&quot;].set_linewidth(0.75)
-    ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+    ax.spines[&quot;right&quot;].set_visible(keep_right)
+    sides = (&quot;left&quot;, &quot;bottom&quot;, &quot;right&quot;) if keep_right else (&quot;left&quot;, &quot;bottom&quot;)
+    for side in sides:
+        ax.spines[side].set_linewidth(0.75)
+        ax.spines[side].set_edgecolor(&quot;#222222&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
+    ax.xaxis.label.set_fontsize(9.5)
+    ax.yaxis.label.set_fontsize(9.5)
 
 
-def save_figure(fig, filename: str, dpi: int = 150):
+def save_figure(fig, filename: str, dpi: int = 300):
     out = FIG_DIR / filename
     fig.savefig(out, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
     return out
@@ -201,7 +212,7 @@ print(
     f&quot;min ps={tp_sp_hpa.min():.1f} hPa, max elevation={tp_elev_m.max():.0f} m&quot;
 )</code></pre>
   <pre class="nb-out"><code>Loaded ERA5 O320 &amp; F96 137L sample (2025-01-02T00Z)
-O320 30N transect (29.93N, 145 pts): min ps=511.1 hPa, max elevation=5466 m</code></pre>
+O320 30N transect (29.93N, 145 pts): min ps=542.6 hPa, max elevation=5178 m</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>2. NCAR CREDIT-Style Vertical Coordinate Transect (<code>tut06_hero.png</code>)</h2>
@@ -212,89 +223,93 @@ O320 30N transect (29.93N, 145 pts): min ps=511.1 hPa, max elevation=5466 m</cod
     <span class="nb-cell__tag hud-label">IN [3] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code"># Standard 37 ERA5 pressure levels (hPa) for panel (a)
+  <pre class="code-pre"><code class="nb-code"># Standard 37 ERA5 pressure levels (hPa) for panel a
 std_plevs_hpa = np.array(
     [
-        50, 70, 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500,
-        550, 600, 650, 700, 750, 775, 800, 825, 850, 875, 900, 925, 950, 975, 1000,
+        1, 2, 3, 5, 7, 10, 20, 30, 50, 70, 100, 125, 150, 175, 200, 225, 250, 300,
+        350, 400, 450, 500, 550, 600, 650, 700, 750, 775, 800, 825, 850, 875, 900,
+        925, 950, 975, 1000,
     ],
     dtype=np.float64,
 )
 
 # Representative subset of ERA5 137 half-levels (every 4th level + top/surface) for legibility
-sel_idx = np.unique(np.append(np.arange(15, 138, 4), 137))
+sel_idx = np.unique(np.concatenate([[0, 5, 10], np.arange(15, 138, 4), [137]]))
 p_half_hpa = (ak[sel_idx, None] + bk[sel_idx, None] * (tp_sp_hpa[None, :] * 100.0)) / 100.0
 
-fig, axes = plt.subplots(1, 2, figsize=(13.2, 5.2), sharey=True, gridspec_kw={&quot;wspace&quot;: 0.08})
+fig = createFigure(
+    figsize=(13.4, 4.8),
+    dpi=300,
+    subplotAdj={&quot;wspace&quot;: 0.14, &quot;left&quot;: 0.06, &quot;right&quot;: 0.90, &quot;top&quot;: 0.88, &quot;bottom&quot;: 0.14},
+)
+ax1 = fig.add_subplot(1, 2, 1)
+ax2 = fig.add_subplot(1, 2, 2, sharey=ax1)
 cmap_levels = cmaps.MPL_YlGnBu
-norm = mpl.colors.Normalize(vmin=50.0, vmax=1000.0)
+norm = mpl.colors.Normalize(vmin=1.0, vmax=1000.0)
 
-# Panel (a): Constant isobaric pressure coordinates
-ax = axes[0]
+# Panel a: Constant isobaric pressure coordinates
 for p_lvl in std_plevs_hpa:
     col = cmap_levels(norm(p_lvl))
-    ax.plot(tp_lons, np.full_like(tp_lons, p_lvl), color=col, linewidth=1.25, alpha=0.92, zorder=2)
+    ax1.plot(tp_lons, np.full_like(tp_lons, p_lvl), color=col, linewidth=1.15, alpha=0.92, clip_on=True, zorder=2)
 
-ax.fill_between(
-    tp_lons, tp_sp_hpa, 1035.0, facecolor=&quot;0.78&quot;, edgecolor=&quot;#222222&quot;, hatch=&quot;///&quot;, linewidth=0.8, zorder=5
+ax1.fill_between(
+    tp_lons, tp_sp_hpa, 1035.0, facecolor=&quot;#dcdad2&quot;, edgecolor=&quot;#333333&quot;, hatch=&quot;//&quot;, linewidth=0.75, zorder=5
 )
-ax.plot(tp_lons, tp_sp_hpa, color=&quot;white&quot;, linewidth=2.4, zorder=6)
-ax.plot(tp_lons, tp_sp_hpa, color=&quot;#1a1a1a&quot;, linewidth=0.9, zorder=7)
-ax.annotate(
-    &quot;Tibetan Plateau\n($p_s \\approx 500$ hPa)\nClips isobaric levels&quot;,
-    xy=(89.0, 530.0),
-    xytext=(73.0, 835.0),
-    fontsize=8.5,
+ax1.plot(tp_lons, tp_sp_hpa, color=&quot;white&quot;, linewidth=2.5, clip_on=True, zorder=6)
+ax1.plot(tp_lons, tp_sp_hpa, color=&quot;#1a1a1a&quot;, linewidth=0.9, clip_on=True, zorder=7)
+ax1.annotate(
+    &quot;Tibetan Plateau ($p_s \\approx 500$ hPa)\nclips isobaric levels&quot;,
+    xy=(88.5, 515.0),
+    xytext=(67.5, 345.0),
+    fontsize=8.3,
     color=&quot;#111111&quot;,
-    bbox=dict(boxstyle=&quot;square,pad=0.28&quot;, facecolor=&quot;white&quot;, edgecolor=&quot;#444444&quot;, linewidth=0.7, alpha=0.92),
-    arrowprops=dict(arrowstyle=&quot;-&gt;&quot;, color=&quot;#222222&quot;, lw=0.9),
+    arrowprops=dict(arrowstyle=&quot;-&gt;&quot;, color=&quot;#222222&quot;, lw=0.85, shrinkA=2, shrinkB=3),
     zorder=8,
 )
-ax.set_title(&quot;(a) Constant Isobaric Pressure Coordinates (Standard Levels)&quot;, loc=&quot;left&quot;, fontsize=10.5, fontweight=&quot;bold&quot;, pad=8)
-ax.set_xlabel(&quot;Longitude (°E)&quot;, fontsize=9.5)
-ax.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5)
-ax.set_xlim(65, 125)
-ax.set_ylim(1030, 45)
-despine_axes(ax)
+ax1.set_title(&quot;a   Constant isobaric pressure coordinates (37 levels)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax1.set_xlabel(&quot;Longitude (°E)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax1.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax1.set_xlim(65, 125)
+ax1.set_ylim(1030, 0)
+ax1.set_yticks([100, 200, 400, 600, 800, 1000])
+despine_axes(ax1)
 
-# Panel (b): Terrain-following hybrid sigma-pressure (eta) coordinates
-ax = axes[1]
+# Panel b: Terrain-following hybrid sigma-pressure (eta) coordinates
 for row_i, p_row in enumerate(p_half_hpa):
     p_ref = float(ak[sel_idx[row_i]] / 100.0 + bk[sel_idx[row_i]] * 1013.25)
-    col = cmap_levels(norm(np.clip(p_ref, 50.0, 1000.0)))
-    ax.plot(tp_lons, p_row, color=col, linewidth=1.15, alpha=0.92, zorder=2)
+    col = cmap_levels(norm(np.clip(p_ref, 1.0, 1000.0)))
+    ax2.plot(tp_lons, p_row, color=col, linewidth=1.1, alpha=0.92, clip_on=True, zorder=2)
 
-ax.fill_between(
-    tp_lons, tp_sp_hpa, 1035.0, facecolor=&quot;0.78&quot;, edgecolor=&quot;#222222&quot;, hatch=&quot;///&quot;, linewidth=0.8, zorder=5
+ax2.fill_between(
+    tp_lons, tp_sp_hpa, 1035.0, facecolor=&quot;#dcdad2&quot;, edgecolor=&quot;#333333&quot;, hatch=&quot;//&quot;, linewidth=0.75, zorder=5
 )
-ax.plot(tp_lons, tp_sp_hpa, color=&quot;white&quot;, linewidth=2.4, zorder=6)
-ax.plot(tp_lons, tp_sp_hpa, color=&quot;#1a1a1a&quot;, linewidth=0.9, zorder=7)
-ax.axhline(70.0, color=&quot;#666666&quot;, linestyle=&quot;--&quot;, linewidth=0.8, alpha=0.7, zorder=4)
-ax.text(66.5, 62.0, &quot;Pure isobaric stratosphere ($b_k = 0$)&quot;, fontsize=8.0, color=&quot;#333333&quot;)
-ax.annotate(
+ax2.plot(tp_lons, tp_sp_hpa, color=&quot;white&quot;, linewidth=2.5, clip_on=True, zorder=6)
+ax2.plot(tp_lons, tp_sp_hpa, color=&quot;#1a1a1a&quot;, linewidth=0.9, clip_on=True, zorder=7)
+ax2.axhline(70.0, color=&quot;#64748b&quot;, linestyle=&quot;--&quot;, linewidth=0.8, alpha=0.75, zorder=4)
+ax2.text(97.5, 118.0, &quot;Pure isobaric stratosphere ($b_k = 0$)&quot;, fontsize=8.2, color=&quot;#334155&quot;)
+ax2.annotate(
     &quot;Hybrid $\\eta$ surfaces\ndrape smoothly over terrain&quot;,
-    xy=(90.0, 560.0),
-    xytext=(72.0, 835.0),
-    fontsize=8.5,
+    xy=(90.0, 545.0),
+    xytext=(67.5, 345.0),
+    fontsize=8.3,
     color=&quot;#111111&quot;,
-    bbox=dict(boxstyle=&quot;square,pad=0.28&quot;, facecolor=&quot;white&quot;, edgecolor=&quot;#444444&quot;, linewidth=0.7, alpha=0.92),
-    arrowprops=dict(arrowstyle=&quot;-&gt;&quot;, color=&quot;#222222&quot;, lw=0.9),
+    arrowprops=dict(arrowstyle=&quot;-&gt;&quot;, color=&quot;#222222&quot;, lw=0.85, shrinkA=2, shrinkB=3),
     zorder=8,
 )
-ax.set_title(&quot;(b) Terrain-Following Hybrid $\\eta$ Coordinates (ERA5 137L)&quot;, loc=&quot;left&quot;, fontsize=10.5, fontweight=&quot;bold&quot;, pad=8)
-ax.set_xlabel(&quot;Longitude (°E)&quot;, fontsize=9.5)
-ax.set_xlim(65, 125)
-despine_axes(ax)
+ax2.set_title(&quot;b   Terrain-following hybrid $\\eta$ coordinates (ERA5 137L)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax2.set_xlabel(&quot;Longitude (°E)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax2.set_xlim(65, 125)
+despine_axes(ax2)
+ax2.tick_params(labelleft=False)
 
-cax = add_equal_axes(axes[1], loc=&quot;right&quot;, pad=0.02, width=0.022)
+cax = add_equal_axes(ax2, loc=&quot;right&quot;, pad=0.025, width=0.022)
 sm = mpl.cm.ScalarMappable(norm=norm, cmap=cmap_levels)
 cb = fig.colorbar(sm, cax=cax)
-cb.set_label(&quot;Reference Pressure Level (hPa)&quot;, fontsize=9.0)
+cb.set_label(&quot;Reference pressure level (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 cb.ax.invert_yaxis()
-cb.ax.tick_params(labelsize=8.0)
+cb.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-fig.suptitle(&quot;ERA5 O320 Transect Across the Tibetan Plateau (30°N, 65°E–125°E)&quot;, fontsize=12.0, fontweight=&quot;bold&quot;, y=1.02)
-save_figure(fig, &quot;tut06_hero.png&quot;, dpi=150)
+save_figure(fig, &quot;tut06_hero.png&quot;, dpi=300)
 plt.show()</code></pre>
   <figure class="nb-fig"><img src="../assets/figures/tut06_hero.png" alt="tut06_hero.png" loading="lazy" /></figure>
 </div>
@@ -349,7 +364,7 @@ out_th = vertical_interpolate(
 )
 
 # 3. Geometric height above sea level target (GPHPRE + GPGEO + FPPS)
-height_levels = np.array([1000.0, 2500.0, 5000.0, 7500.0, 10000.0, 12500.0, 15000.0, 18000.0])
+height_levels = np.array([1000.0, 2000.0, 3000.0, 4000.0, 5000.0, 6000.0, 7500.0, 10000.0, 12500.0, 15000.0, 18000.0])
 out_h = vertical_interpolate(
     ds96, target=&quot;height_above_sea&quot;, levels=height_levels, variables=[&quot;t&quot;, &quot;u&quot;, &quot;v&quot;, &quot;q&quot;],
     surface_pressure=sp96_da, hybrid_coefficients=(ak, bk), orography_geopotential=z96_da,
@@ -379,7 +394,6 @@ elev_sub_km = z96[lat_idx96, lon_mask96] / (9.80665 * 1000.0)
 
 u_p_sl = out_p[&quot;u&quot;].isel(latitude=lat_idx96).values[:, lon_mask96]
 t_p_sl = out_p[&quot;t&quot;].isel(latitude=lat_idx96).values[:, lon_mask96]
-# Mask subterranean pressure levels cleanly
 for j in range(lons_sub.size):
     below = plevs_pa / 100.0 &gt; sp_sub_hpa[j]
     u_p_sl[below, j] = np.nan
@@ -390,66 +404,78 @@ t_h_sl = out_h[&quot;t&quot;].isel(latitude=lat_idx96).values[:, lon_mask96]
 for j in range(lons_sub.size):
     t_h_sl[(height_levels / 1000.0) &lt; elev_sub_km[j], j] = np.nan
 
-# 2 PVU wind speed &amp; temperature across 30N
 u_pv2 = out_pv[&quot;u&quot;].isel(potential_vorticity=0, latitude=lat_idx96).values[lon_mask96]
 v_pv2 = out_pv[&quot;v&quot;].isel(potential_vorticity=0, latitude=lat_idx96).values[lon_mask96]
 t_pv2 = out_pv[&quot;t&quot;].isel(potential_vorticity=0, latitude=lat_idx96).values[lon_mask96]
 wspd_pv2 = np.hypot(u_pv2, v_pv2)
 
-fig, axes = plt.subplots(2, 2, figsize=(13.8, 8.8), gridspec_kw={&quot;hspace&quot;: 0.34, &quot;wspace&quot;: 0.45})
+fig = createFigure(
+    figsize=(13.4, 7.6),
+    dpi=300,
+    subplotAdj={&quot;hspace&quot;: 0.28, &quot;wspace&quot;: 0.42, &quot;left&quot;: 0.06, &quot;right&quot;: 0.93, &quot;top&quot;: 0.93, &quot;bottom&quot;: 0.08},
+)
 
-# (a) Pressure target
-ax = axes[0, 0]
+# a: Pressure target
+ax = fig.add_subplot(2, 2, 1)
 cf0 = ax.contourf(lons_sub, plevs_pa / 100.0, u_p_sl, levels=np.linspace(-10, 75, 18), cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;)
-cs0 = ax.contour(lons_sub, plevs_pa / 100.0, t_p_sl, levels=np.arange(200, 300, 10), colors=&quot;#222222&quot;, linewidths=0.7)
+cs0 = ax.contour(lons_sub, plevs_pa / 100.0, t_p_sl, levels=np.arange(210, 290, 10), colors=&quot;#222222&quot;, linewidths=0.7)
 ax.clabel(cs0, fmt=&quot;%d K&quot;, fontsize=7.5)
-ax.fill_between(lons_sub, sp_sub_hpa, 1020.0, facecolor=&quot;0.78&quot;, edgecolor=&quot;#222222&quot;, hatch=&quot;///&quot;, linewidth=0.7)
+ax.fill_between(lons_sub, sp_sub_hpa, 1020.0, facecolor=&quot;#dcdad2&quot;, edgecolor=&quot;#333333&quot;, hatch=&quot;//&quot;, linewidth=0.7)
+ax.plot(lons_sub, sp_sub_hpa, color=&quot;white&quot;, linewidth=2.0, clip_on=True, zorder=6)
+ax.plot(lons_sub, sp_sub_hpa, color=&quot;#1a1a1a&quot;, linewidth=0.8, clip_on=True, zorder=7)
 ax.set_ylim(1000, 50)
-ax.set_title(&quot;(a) Isobaric Pressure (APACHE): Zonal Wind $u$ &amp; $T$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
-ax.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.0)
+ax.set_title(&quot;a   Isobaric pressure (APACHE): zonal wind $u$ &amp; $T$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax.set_ylabel(&quot;Pressure (hPa)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 despine_axes(ax)
-cb0 = fig.colorbar(cf0, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.02, width=0.022))
-cb0.set_label(&quot;$u$ (m s$^{-1}$)&quot;, fontsize=8.5)
+cb0 = fig.colorbar(cf0, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.018))
+cb0.set_label(&quot;$u$ (m s$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (b) Isentropic target
-ax = axes[0, 1]
-ax.set_facecolor(&quot;#f0efe9&quot;)
+# b: Isentropic target
+ax = fig.add_subplot(2, 2, 2)
+ax.set_facecolor(&quot;#f7f7f5&quot;)
 cf1 = ax.contourf(lons_sub, theta_levels, q_th_sl, levels=np.linspace(0, 6, 13), cmap=cmaps.MPL_YlGnBu, extend=&quot;max&quot;)
-ax.set_title(&quot;(b) Isentropic $\\theta$ (PPLTETA): Specific Humidity $q$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
-ax.set_ylabel(&quot;Potential Temperature $\\theta$ (K)&quot;, fontsize=9.0)
+ax.set_title(&quot;b   Isentropic $\\theta$ (PPLTETA): specific humidity $q$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax.set_ylabel(&quot;Potential temperature $\\theta$ (K)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 despine_axes(ax)
-cb1 = fig.colorbar(cf1, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.02, width=0.022))
-cb1.set_label(&quot;$q$ (g kg$^{-1}$)&quot;, fontsize=8.5)
+cb1 = fig.colorbar(cf1, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.018))
+cb1.set_label(&quot;$q$ (g kg$^{-1}$)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (c) Height above sea level target
-ax = axes[1, 0]
-cf2 = ax.contourf(lons_sub, height_levels / 1000.0, t_h_sl, levels=np.linspace(205, 295, 19), cmap=cmaps.WhiteBlueGreenYellowRed, extend=&quot;both&quot;)
-ax.fill_between(lons_sub, 0.0, elev_sub_km, facecolor=&quot;0.78&quot;, edgecolor=&quot;#222222&quot;, hatch=&quot;///&quot;, linewidth=0.7)
+# c: Height above sea level target
+ax = fig.add_subplot(2, 2, 3)
+cf2 = ax.contourf(lons_sub, height_levels / 1000.0, t_h_sl, levels=np.linspace(205, 295, 19), cmap=cmaps.MPL_YlOrRd, extend=&quot;both&quot;)
+ax.fill_between(lons_sub, 0.0, elev_sub_km, facecolor=&quot;#dcdad2&quot;, edgecolor=&quot;#333333&quot;, hatch=&quot;//&quot;, linewidth=0.7)
+ax.plot(lons_sub, elev_sub_km, color=&quot;white&quot;, linewidth=2.0, clip_on=True, zorder=6)
+ax.plot(lons_sub, elev_sub_km, color=&quot;#1a1a1a&quot;, linewidth=0.8, clip_on=True, zorder=7)
 ax.set_ylim(0, 18)
-ax.set_title(&quot;(c) Geometric Height (GPGEO/FPPS): Temperature $T$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
-ax.set_xlabel(&quot;Longitude (°E)&quot;, fontsize=9.0)
-ax.set_ylabel(&quot;Altitude MSL (km)&quot;, fontsize=9.0)
+ax.set_title(&quot;c   Geometric height (GPGEO/FPPS): temperature $T$&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax.set_xlabel(&quot;Longitude (°E)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax.set_ylabel(&quot;Altitude MSL (km)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
 despine_axes(ax)
-cb2 = fig.colorbar(cf2, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.02, width=0.022))
-cb2.set_label(&quot;$T$ (K)&quot;, fontsize=8.5)
+cb2 = fig.colorbar(cf2, cax=add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.018))
+cb2.set_label(&quot;$T$ (K)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb2.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (d) Dynamical Tropopause (2 PVU)
-ax = axes[1, 1]
-l1 = ax.plot(lons_sub, wspd_pv2, color=&quot;#1659c4&quot;, linewidth=2.0, label=&quot;2 PVU Wind Speed&quot;)
+# d: Dynamical tropopause (2 PVU)
+ax = fig.add_subplot(2, 2, 4)
+l1 = ax.plot(lons_sub, wspd_pv2, color=&quot;#0d4f8b&quot;, linewidth=1.9, clip_on=True, label=&quot;2 PVU wind speed&quot;)
 ax2 = ax.twinx()
-l2 = ax2.plot(lons_sub, t_pv2, color=&quot;#d9480f&quot;, linewidth=1.8, linestyle=&quot;--&quot;, label=&quot;2 PVU Temperature&quot;)
-ax.set_title(&quot;(d) Dynamical Tropopause ($\\mathrm{PV}=2\\,\\mathrm{PVU}$, GPPVO/PPLTP)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;bold&quot;)
-ax.set_xlabel(&quot;Longitude (°E)&quot;, fontsize=9.0)
-ax.set_ylabel(&quot;Wind Speed (m s$^{-1}$)&quot;, color=&quot;#1659c4&quot;, fontsize=9.0)
-ax2.set_ylabel(&quot;Temperature (K)&quot;, color=&quot;#d9480f&quot;, fontsize=9.0)
-ax.spines[&quot;top&quot;].set_visible(False)
+l2 = ax2.plot(lons_sub, t_pv2, color=&quot;#b91c1c&quot;, linewidth=1.7, linestyle=&quot;--&quot;, clip_on=True, label=&quot;2 PVU temperature&quot;)
+ax.set_title(&quot;d   Dynamical tropopause (PV = 2 PVU, GPPVO/PPLTP)&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+ax.set_xlabel(&quot;Longitude (°E)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax.set_ylabel(&quot;Wind speed (m s$^{-1}$)&quot;, color=&quot;#0d4f8b&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax2.set_ylabel(&quot;Temperature (K)&quot;, color=&quot;#b91c1c&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+despine_axes(ax, keep_right=True)
 ax2.spines[&quot;top&quot;].set_visible(False)
-ax.tick_params(labelsize=8.5)
-ax2.tick_params(labelsize=8.5)
+ax2.spines[&quot;left&quot;].set_visible(False)
+ax2.spines[&quot;right&quot;].set_linewidth(0.75)
+ax2.spines[&quot;right&quot;].set_edgecolor(&quot;#222222&quot;)
+ax2.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
 lines = l1 + l2
-ax.legend(lines, [ln.get_label() for ln in lines], loc=&quot;upper right&quot;, frameon=True, framealpha=0.9, fontsize=8.0)
+ax.legend(lines, [ln.get_label() for ln in lines], loc=&quot;upper right&quot;, frameon=False, fontsize=8.2)
 
-save_figure(fig, &quot;tut06_apache_targets.png&quot;, dpi=150)
+save_figure(fig, &quot;tut06_apache_targets.png&quot;, dpi=300)
 plt.show()</code></pre>
   <figure class="nb-fig"><img src="../assets/figures/tut06_apache_targets.png" alt="tut06_apache_targets.png" loading="lazy" /></figure>
 </div>
@@ -479,7 +505,7 @@ out_custom = apache_pressure_interpolate(
 print(&quot;CF history provenance:&quot;, out_custom.attrs.get(&quot;history&quot;, &quot;&quot;).splitlines()[0])</code></pre>
   <pre class="nb-out"><code>Default constants: is_default=True, rkappa=0.2857142857
 Custom constants : is_default=False, overrides={&#x27;g&#x27;: 9.81, &#x27;lv&#x27;: 2500000.0}
-CF history provenance: Wed Dec 09 18:10:33 2026: fullpos vertical_interpolate target=pressure levels=85000,50000,25000 constants(g=9.81, lv=2500000)</code></pre>
+CF history provenance: Wed Dec 09 19:08:06 2026: fullpos vertical_interpolate target=pressure levels=85000,50000,25000 constants(g=9.81, lv=2500000)</code></pre>
 </div>
           </div>
         </div>

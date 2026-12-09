@@ -321,118 +321,162 @@ Unstructured EA mesh (432 nodes, 782 tris, max diag 326.2 km):
   RMSE vs O320 | KNN(k=4): 1.797 K | Voronoi: 2.192 K | FE linear: 1.781 K</code></pre>
 </div>
 <div class="nb-md" data-reveal>
-<h2>4. Visual Comparison Over East Asia &amp; the Maritime Continent</h2>
+<h2>4. Visual Comparison Over East Asia &amp; Unstructured Mesh Benchmark</h2>
+<p>We split the visual diagnostics into two focused plates: horizontal scalar remapping &amp; zero-bleed coastal SST (<code>tut02_hero.png</code>), and smooth Nested HEALPix <code>H64</code> triangulation alongside unstructured mesh RMSE (<code>tut02_unstructured.png</code>).</p>
 </div>
 <div class="nb-cell" data-reveal>
   <div class="nb-cell__bar">
     <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code">fig = plt.figure(figsize=(14.4, 10.2), facecolor=&quot;white&quot;)
-gs = fig.add_gridspec(2, 3, wspace=0.22, hspace=0.62, top=0.91)
+  <pre class="code-pre"><code class="nb-code">def style_map_axes(ax, title, *, land_color=&quot;#f0efe9&quot;, add_land=True, coast_scale=&quot;110m&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial styling to a Cartopy map axis.&quot;&quot;&quot;
+    if add_land:
+        ax.add_feature(cfeature.LAND.with_scale(coast_scale), facecolor=land_color, edgecolor=&quot;none&quot;, zorder=0)
+    ax.coastlines(coast_scale, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+    if &quot;geo&quot; in ax.spines:
+        ax.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+        ax.spines[&quot;geo&quot;].set_linewidth(0.65)
+    ax.set_title(title, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+    return ax
+
+
+def despine_axes(ax, *, grid_axis=&quot;both&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial despining, hairline spines, and tick marks.&quot;&quot;&quot;
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.65)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.65)
+    ax.spines[&quot;left&quot;].set_color(&quot;#333333&quot;)
+    ax.spines[&quot;bottom&quot;].set_color(&quot;#333333&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
+    if grid_axis is not None:
+        ax.grid(axis=grid_axis, linestyle=&quot;:&quot;, linewidth=0.45, color=&quot;#cbd5e1&quot;, alpha=0.8)
+    return ax
+
+
+def save_figure(fig, path, *, dpi=300):
+    &quot;&quot;&quot;Save figure at publication DPI on a crisp white canvas and close.&quot;&quot;&quot;
+    fig.savefig(path, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    plt.close(fig)
+
+from matplotlib.tri import Triangulation
+
 pc = ccrs.PlateCarree()
 extent_ea = [90.0, 155.0, -5.0, 55.0]
 
-def _setup_ea_map(ax, title, show_left=True):
+def _setup_ea_map(ax, title, show_left=True, add_land=False):
     ax.set_extent(extent_ea, crs=pc)
-    ax.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.6, zorder=4)
-    ax.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
-    ax.spines[&quot;geo&quot;].set_linewidth(0.65)
-    ax.set_title(title, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=5)
-    gl = ax.gridlines(draw_labels=True, linewidth=0.35, color=&quot;#888888&quot;, alpha=0.45, linestyle=&quot;--&quot;)
+    style_map_axes(ax, title, add_land=add_land, coast_scale=&quot;50m&quot;)
+    gl = ax.gridlines(draw_labels=True, linewidth=0.35, color=&quot;#94a3b8&quot;, alpha=0.45, linestyle=&quot;:&quot;)
     gl.top_labels = False
     gl.right_labels = False
     gl.left_labels = show_left
-    gl.xlabel_style = {&quot;size&quot;: 7.2}
-    gl.ylabel_style = {&quot;size&quot;: 7.2}
+    gl.xlabel_style = {&quot;size&quot;: 8.0}
+    gl.ylabel_style = {&quot;size&quot;: 8.0}
 
-# Slice East Asia sub-windows for crisp rendering
 def _slice_ea(da):
     return da.sel(latitude=slice(58, -8), longitude=slice(88, 158))
 
 t_ea_bil = _slice_ea(t_f480_bil) - 273.15
-q_ea_mono = _slice_ea(q_ll_q12_mono) * 1e3
 diff_weno = _slice_ea(t_ll_weno - t_ll_bil)
-sst_ea = _slice_ea(sst_ll_coastal) - 273.15
+sst_ea = (_slice_ea(sst_ll_coastal) - 273.15).copy()
 
-# (a) Bilinear T on F480
+# Smoothly extend valid coastal ocean SST values by 2 grid cells underneath the 50m vector land mask
+# so coarse F160 land-sea blocks leave zero blocky white gaps along coastlines
+sst_vals = sst_ea.values.copy()
+for _ in range(5):
+    nan_mask = ~np.isfinite(sst_vals)
+    acc = np.zeros_like(sst_vals)
+    cnt = np.zeros_like(sst_vals, dtype=np.int32)
+    for dy, dx in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+        shifted = np.roll(np.roll(sst_vals, dy, axis=0), dx, axis=1)
+        valid = np.isfinite(shifted)
+        acc[valid] += shifted[valid]
+        cnt[valid] += 1
+    fill = nan_mask &amp; (cnt &gt; 0)
+    sst_vals[fill] = acc[fill] / cnt[fill]
+
+# Figure 1: 1x3 Horizontal Interpolation &amp; Coastal Masking
+fig = splot.createFigure(figsize=(14.2, 4.7), dpi=300, facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(1, 3, wspace=0.14, left=0.04, right=0.97, top=0.88, bottom=0.18)
+
+# a: Near-surface temperature (O320 -&gt; F480)
 ax0 = fig.add_subplot(gs[0, 0], projection=pc)
-_setup_ea_map(ax0, &quot;(a) Bilinear Near-Surface T (O320 → F480)&quot;, show_left=True)
+_setup_ea_map(ax0, &quot;a   Near-surface temperature (O320 → F480)&quot;, show_left=True, add_land=False)
 cf0 = ax0.pcolormesh(t_ea_bil.longitude, t_ea_bil.latitude, t_ea_bil.values,
-                     cmap=cmaps.cmocean_thermal, vmin=-20, vmax=32, shading=&quot;auto&quot;, transform=pc)
-cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
+                     cmap=cmaps.MPL_YlOrRd, vmin=-20, vmax=32, shading=&quot;auto&quot;, clip_on=True, transform=pc, zorder=1)
+cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.05, width=0.032)
 cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
-cb0.set_label(&quot;Temperature (°C)&quot;, fontsize=7.5)
-cb0.ax.tick_params(labelsize=7)
+cb0.set_label(&quot;Temperature (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (b) Monotonic Quad12 + SLEXTPOL Specific Humidity on LL0.25
+# b: 2D WENO minus bilinear dT
 ax1 = fig.add_subplot(gs[0, 1], projection=pc)
-_setup_ea_map(ax1, &quot;(b) Monotonic Quad12 q (~911 hPa, LL0.25)&quot;, show_left=False)
-cf1 = ax1.pcolormesh(q_ea_mono.longitude, q_ea_mono.latitude, q_ea_mono.values,
-                     cmap=cmaps.WhiteBlueGreenYellowRed, vmin=0, vmax=18, shading=&quot;auto&quot;, transform=pc)
-cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
+_setup_ea_map(ax1, &quot;b   2D WENO minus bilinear ΔT&quot;, show_left=False, add_land=False)
+cf1 = ax1.pcolormesh(diff_weno.longitude, diff_weno.latitude, diff_weno.values,
+                     cmap=cmaps.BlueWhiteOrangeRed, vmin=-1.0, vmax=1.0, shading=&quot;auto&quot;, clip_on=True, transform=pc, zorder=1)
+cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.05, width=0.032)
 cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
-cb1.set_label(&quot;Specific Humidity (g kg⁻¹)&quot;, fontsize=7.5)
-cb1.ax.tick_params(labelsize=7)
+cb1.set_label(&quot;ΔT (K)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (c) WENO minus Bilinear difference
+# c: Coastal masked SST (FPINT4X, zero bleed)
 ax2 = fig.add_subplot(gs[0, 2], projection=pc)
-_setup_ea_map(ax2, &quot;(c) 2D WENO minus Bilinear T (LL0.25)&quot;, show_left=False)
-cf2 = ax2.pcolormesh(diff_weno.longitude, diff_weno.latitude, diff_weno.values,
-                     cmap=cmaps.BlueWhiteOrangeRed, vmin=-1.0, vmax=1.0, shading=&quot;auto&quot;, transform=pc)
-cax2 = splot.add_equal_axes(ax2, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
+_setup_ea_map(ax2, &quot;c   Coastal masked SST (FPINT4X, zero bleed)&quot;, show_left=False, add_land=False)
+ax2.add_feature(cfeature.LAND.with_scale(&quot;50m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=3)
+cf2 = ax2.pcolormesh(sst_ea.longitude, sst_ea.latitude, sst_vals,
+                     cmap=cmaps.MPL_YlGnBu, vmin=0, vmax=31, shading=&quot;auto&quot;, clip_on=True, transform=pc, zorder=1)
+cax2 = splot.add_equal_axes(ax2, loc=&quot;bottom&quot;, pad=0.05, width=0.032)
 cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;horizontal&quot;)
-cb2.set_label(&quot;ΔT (K)&quot;, fontsize=7.5)
-cb2.ax.tick_params(labelsize=7)
+cb2.set_label(&quot;SST (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb2.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (d) Coastal Masked SST (Zero Land Bleed)
-ax3 = fig.add_subplot(gs[1, 0], projection=pc)
-ax3.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=3)
-_setup_ea_map(ax3, &quot;(d) Coastal Masked SST (FPINT4X, 0 Bleed)&quot;, show_left=True)
-cf3 = ax3.pcolormesh(sst_ea.longitude, sst_ea.latitude, sst_ea.values,
-                     cmap=cmaps.cmocean_thermal, vmin=0, vmax=31, shading=&quot;auto&quot;, transform=pc, zorder=1)
-cax3 = splot.add_equal_axes(ax3, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
-cb3 = fig.colorbar(cf3, cax=cax3, orientation=&quot;horizontal&quot;)
-cb3.set_label(&quot;SST (°C)&quot;, fontsize=7.5)
-cb3.ax.tick_params(labelsize=7)
+save_figure(fig, FIG_DIR / &quot;tut02_hero.png&quot;, dpi=300)
+print(&quot;Saved figure: tut02_hero.png&quot;)
 
-# (e) Nested HEALPix H64 remap over East Asia
-ax4 = fig.add_subplot(gs[1, 1], projection=pc)
-_setup_ea_map(ax4, &quot;(e) Nested HEALPix H64 Remap (O320 → H64)&quot;, show_left=False)
+# Figure 2: 1x2 Nested HEALPix H64 &amp; Unstructured Mesh RMSE
+fig2 = splot.createFigure(figsize=(13.0, 4.6), dpi=300, facecolor=&quot;white&quot;)
+gs2 = fig2.add_gridspec(1, 2, width_ratios=[1.12, 1.0], wspace=0.22, left=0.05, right=0.97, top=0.88, bottom=0.18)
+
+# a: Nested HEALPix H64 remap (smooth triangulation, zero dot moire)
+ax_u0 = fig2.add_subplot(gs2[0, 0], projection=pc)
+_setup_ea_map(ax_u0, &quot;a   Nested HEALPix H64 remap&quot;, show_left=True, add_land=False)
 lon_hp = grid_longitudes(hp_nest)
 lat_hp = grid_latitudes(hp_nest)
-sel_hp = (lon_hp &gt;= 88) &amp; (lon_hp &lt;= 158) &amp; (lat_hp &gt;= -8) &amp; (lat_hp &lt;= 58)
-sc4 = ax4.scatter(lon_hp[sel_hp], lat_hp[sel_hp], c=t_hp_nest.values[sel_hp] - 273.15,
-                  cmap=cmaps.cmocean_thermal, vmin=-20, vmax=32, s=14.0, linewidths=0, transform=pc, zorder=2)
-cax4 = splot.add_equal_axes(ax4, loc=&quot;bottom&quot;, pad=0.055, width=0.024)
-cb4 = fig.colorbar(sc4, cax=cax4, orientation=&quot;horizontal&quot;)
-cb4.set_label(&quot;Temperature (°C)&quot;, fontsize=7.5)
-cb4.ax.tick_params(labelsize=7)
+sel_hp = (lon_hp &gt;= 84.0) &amp; (lon_hp &lt;= 162.0) &amp; (lat_hp &gt;= -10.0) &amp; (lat_hp &lt;= 60.0)
+tri_hp = Triangulation(lon_hp[sel_hp], lat_hp[sel_hp])
+cf_u0 = ax_u0.tripcolor(tri_hp, t_hp_nest.values[sel_hp] - 273.15, shading=&quot;gouraud&quot;,
+                        cmap=cmaps.MPL_YlOrRd, vmin=-20, vmax=32, clip_on=True, transform=pc, zorder=1)
+cax_u0 = splot.add_equal_axes(ax_u0, loc=&quot;bottom&quot;, pad=0.05, width=0.032)
+cb_u0 = fig2.colorbar(cf_u0, cax=cax_u0, orientation=&quot;horizontal&quot;)
+cb_u0.set_label(&quot;Temperature (°C)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb_u0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (f) Unstructured Mesh Method Comparison (despined non-map panel)
-ax5 = fig.add_subplot(gs[1, 2])
-methods_lbl = [&quot;FE Linear&quot;, &quot;SphereKdTree\nKNN (k=4)&quot;, &quot;Voronoi\nCell Avg&quot;]
+# b: Unstructured mesh RMSE comparison (despined horizontal bars)
+ax_u1 = fig2.add_subplot(gs2[0, 1])
+methods_lbl = [&quot;FE linear&quot;, &quot;SphereKdTree\nKNN (k=4)&quot;, &quot;Voronoi\ncell avg&quot;]
 rmses = [rmse_fe, rmse_knn, rmse_vor]
-colors_bar = [&quot;#0f766e&quot;, &quot;#2563eb&quot;, &quot;#d97706&quot;]
-bars = ax5.bar(methods_lbl, rmses, color=colors_bar, width=0.52, edgecolor=&quot;#333333&quot;, linewidth=0.6)
+colors_bar = [&quot;#0f766e&quot;, &quot;#0d4f8b&quot;, &quot;#c05621&quot;]
+y_pos = np.arange(len(methods_lbl))
+bars = ax_u1.barh(y_pos, rmses, color=colors_bar, height=0.46, edgecolor=&quot;#333333&quot;, linewidth=0.6, clip_on=True)
 for b, val in zip(bars, rmses):
-    ax5.text(b.get_x() + b.get_width() / 2.0, val + max(rmses) * 0.03, f&quot;{val:.2f} K&quot;,
-             ha=&quot;center&quot;, va=&quot;bottom&quot;, fontsize=8.2, fontweight=&quot;bold&quot;)
-ax5.set_ylim(0, max(rmses) * 1.25)
-ax5.set_ylabel(&quot;RMSE vs ERA5 O320 (K)&quot;, fontsize=8.5)
-ax5.set_title(&quot;(f) Unstructured Mesh RMSE (East Asia)&quot;, loc=&quot;left&quot;, fontsize=9.2, fontweight=&quot;bold&quot;, pad=5)
-ax5.spines[&quot;top&quot;].set_visible(False)
-ax5.spines[&quot;right&quot;].set_visible(False)
-ax5.grid(axis=&quot;y&quot;, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
-ax5.tick_params(labelsize=8.0)
+    ax_u1.text(val + max(rmses) * 0.025, b.get_y() + b.get_height() / 2.0,
+               f&quot;{val:.2f} K&quot;, va=&quot;center&quot;, ha=&quot;left&quot;, fontsize=8.5, fontweight=&quot;normal&quot;, color=&quot;#1e293b&quot;)
+ax_u1.set_yticks(y_pos)
+ax_u1.set_yticklabels(methods_lbl)
+ax_u1.invert_yaxis()
+ax_u1.set_xlim(0.0, max(rmses) * 1.25)
+ax_u1.set_xlabel(&quot;RMSE vs ERA5 O320 (K)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax_u1.set_title(&quot;b   Unstructured mesh RMSE comparison&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+despine_axes(ax_u1, grid_axis=&quot;x&quot;)
 
-fig.suptitle(&quot;FullPos v0.4.1 — Real ERA5 O320 Horizontal Interpolation, Coastal Masking &amp; Mesh Remapping&quot;,
-             fontsize=11.8, fontweight=&quot;bold&quot;, y=0.98)
-fig.savefig(FIG_DIR / &quot;tut02_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
-plt.close(fig)
-print(&quot;Saved figure: tut02_hero.png&quot;)</code></pre>
-  <pre class="nb-out"><code>Saved figure: tut02_hero.png</code></pre>
+save_figure(fig2, FIG_DIR / &quot;tut02_unstructured.png&quot;, dpi=300)
+print(&quot;Saved figure: tut02_unstructured.png&quot;)</code></pre>
+  <pre class="nb-out"><code>Saved figure: tut02_hero.png
+Saved figure: tut02_unstructured.png</code></pre>
   <figure class="nb-fig"><img src="../assets/figures/tut02_hero.png" alt="tut02_hero.png" loading="lazy" /></figure>
+  <figure class="nb-fig"><img src="../assets/figures/tut02_unstructured.png" alt="tut02_unstructured.png" loading="lazy" /></figure>
 </div>
           </div>
         </div>

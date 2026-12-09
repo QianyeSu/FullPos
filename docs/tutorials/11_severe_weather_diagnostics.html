@@ -78,9 +78,12 @@
   </div>
   <pre class="code-pre"><code class="nb-code">import os
 import sys
+import warnings
 from pathlib import Path
 
+warnings.filterwarnings(&quot;ignore&quot;)
 sys.dont_write_bytecode = True
+os.environ.setdefault(&quot;PYTHONDONTWRITEBYTECODE&quot;, &quot;1&quot;)
 
 import numpy as np
 import xarray as xr
@@ -114,17 +117,29 @@ DATA_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_DATA_DIR&quot;, &quot;data
 FIG_DIR = Path(os.environ.get(&quot;FULLPOS_TUTORIAL_FIG_DIR&quot;, &quot;../assets/figures&quot;))
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 
-plt.rcParams.update({
-    &quot;font.family&quot;: &quot;sans-serif&quot;,
-    &quot;font.sans-serif&quot;: [&quot;Arial&quot;, &quot;Helvetica&quot;, &quot;DejaVu Sans&quot;],
-    &quot;font.size&quot;: 8.2,
-    &quot;axes.labelsize&quot;: 8.2,
-    &quot;axes.titlesize&quot;: 9.2,
-    &quot;xtick.labelsize&quot;: 7.2,
-    &quot;ytick.labelsize&quot;: 7.2,
-    &quot;axes.linewidth&quot;: 0.65,
-    &quot;axes.unicode_minus&quot;: True,
-})
+
+def style_map_axes(ax, *, land_color=&quot;#f0efe9&quot;, coast_color=&quot;#3b3b3b&quot;, coast_lw=0.55, land_zorder=0):
+    ax.set_global()
+    ax.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=land_color, edgecolor=&quot;none&quot;, zorder=land_zorder)
+    ax.coastlines(resolution=&quot;110m&quot;, color=coast_color, linewidth=coast_lw, zorder=4)
+    for spine in ax.spines.values():
+        spine.set_linewidth(0.65)
+        spine.set_edgecolor(&quot;#444444&quot;)
+
+
+def despine_axes(ax):
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.75)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.75)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
+
+
+def save_figure(fig, filename: str, dpi: int = 300):
+    out = FIG_DIR / filename
+    fig.savefig(out, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    return out
+
 
 print(f&quot;FullPos v{fp.__version__} severe-weather diagnostics ready&quot;)</code></pre>
   <pre class="nb-out"><code>FullPos v0.4.1 severe-weather diagnostics ready</code></pre>
@@ -242,8 +257,8 @@ print(f&quot;MSLP range: [{float(msl_da.min())/100:.1f}, {float(msl_da.max())/10
 print(f&quot;500 hPa height range: [{float(z_pl.sel(pressure=50000.0).min()):.0f}, {float(z_pl.sel(pressure=50000.0).max()):.0f}] m&quot;)
 print(f&quot;RH range: [{float(rh_da.min()):.1f}%, {float(rh_da.max()):.1f}%] | theta_w sfc mean: {float(thw_da.isel(hybrid=-1).mean()):.2f} K&quot;)
 print(f&quot;Ertel PV shape: {pv_out.potential_vorticity.shape}, max |PV|: {float(np.nanmax(np.abs(pv_out.potential_vorticity.values)))*1e6:.1f} PVU&quot;)</code></pre>
-  <pre class="nb-out"><code>MSLP range: [854.3, 1277.9] hPa
-500 hPa height range: [4079, 7828] m
+  <pre class="nb-out"><code>MSLP range: [872.8, 1221.4] hPa
+500 hPa height range: [4461, 7400] m
 RH range: [0.0%, 100.0%] | theta_w sfc mean: 278.05 K
 Ertel PV shape: (137, 192, 384), max |PV|: 3047506.6 PVU</code></pre>
 </div>
@@ -340,10 +355,10 @@ print(f&quot;MUCAPE max: {float(cape_ds[&#x27;cape&#x27;].max()):.0f} J kg-1 | 0
 print(f&quot;WMO Tropopause P range: [{float(trop_ds[&#x27;pressure&#x27;].min())/100:.0f}, {float(trop_ds[&#x27;pressure&#x27;].max())/100:.0f}] hPa&quot;)
 print(f&quot;Freezing level max: {float(np.nanmax(fz_out[&#x27;height&#x27;]))/1000:.2f} km | Cloud base median: {float(np.nanmedian(cb_out[&#x27;cloud_base&#x27;])):.0f} m&quot;)
 print(f&quot;Wind gust max: {float(np.nanmax(gust_arr)):.1f} m s-1 | WMO Ptype codes: {dict(zip(vals.tolist(), cnts.tolist()))}&quot;)</code></pre>
-  <pre class="nb-out"><code>MUCAPE max: 5840 J kg-1 | 0-3 km SRH 99th pct: 375 m2 s-2
-WMO Tropopause P range: [54, 487] hPa
-Freezing level max: 56.05 km | Cloud base median: 160 m
-Wind gust max: 36.7 m s-1 | WMO Ptype codes: {1: 41346, 3: 206, 5: 28391, 6: 2385, 7: 1385, 8: 15}</code></pre>
+  <pre class="nb-out"><code>MUCAPE max: 5816 J kg-1 | 0-3 km SRH 99th pct: 375 m2 s-2
+WMO Tropopause P range: [54, 485] hPa
+Freezing level max: 56.21 km | Cloud base median: 153 m
+Wind gust max: 36.7 m s-1 | WMO Ptype codes: {1: 41343, 3: 216, 5: 28400, 6: 2406, 7: 1350, 8: 13}</code></pre>
 </div>
 <div class="nb-md" data-reveal>
 <h2>4. Four-Panel Synoptic &amp; Severe Weather Atlas (<code>tut11_hero.png</code>)</h2>
@@ -355,106 +370,102 @@ Wind gust max: 36.7 m s-1 | WMO Ptype codes: {1: 41346, 3: 206, 5: 28391, 6: 238
   </div>
   <pre class="code-pre"><code class="nb-code">from scipy.ndimage import gaussian_filter
 
-proj = ccrs.PlateCarree(central_longitude=180.0)
+proj = ccrs.Robinson(central_longitude=180.0)
 data_crs = ccrs.PlateCarree()
 lons_cyc = np.append(lons, 360.0)
+lat_order = np.argsort(lats)
+lats_asc = lats[lat_order]
 
 
 def _wrap(arr2d: np.ndarray) -&gt; np.ndarray:
-    return np.concatenate([arr2d, arr2d[:, :1]], axis=1)
+    a = arr2d[lat_order, :]
+    return np.concatenate([a, a[:, :1]], axis=1)
 
 
-fig, axes = plt.subplots(
-    2, 2, figsize=(14.4, 8.2), subplot_kw={&quot;projection&quot;: proj}, facecolor=&quot;white&quot;
-)
-fig.subplots_adjust(wspace=0.24, hspace=0.26)
+fig = sp_plot.createFigure(figsize=(13.6, 9.4), dpi=300)
+gs = fig.add_gridspec(2, 2, hspace=0.38, wspace=0.06, left=0.03, right=0.97, top=0.94, bottom=0.09)
 
-for ax in axes.ravel():
-    ax.set_xlim(-180.0, 180.0)
-    ax.set_ylim(-75.0, 75.0)
-    ax.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+axes = [
+    fig.add_subplot(gs[0, 0], projection=proj),
+    fig.add_subplot(gs[0, 1], projection=proj),
+    fig.add_subplot(gs[1, 0], projection=proj),
+    fig.add_subplot(gs[1, 1], projection=proj),
+]
+for ax in axes:
+    style_map_axes(ax)
 
-# (a) 500 hPa Geopotential Height + synoptic MSLP contours
-ax = axes[0, 0]
+# a: 500 hPa Geopotential Height + synoptic MSLP contours
+ax = axes[0]
 z500_dam = _wrap(z_pl.sel(pressure=50000.0).values / 10.0)
 msl_hpa = _wrap(gaussian_filter(msl_da.values / 100.0, sigma=1.1))
 cf_a = ax.contourf(
-    lons_cyc, lats, z500_dam, levels=np.arange(496, 596, 6),
-    cmap=cmaps.cmocean_thermal, extend=&quot;both&quot;, transform=data_crs, zorder=1
+    lons_cyc, lats_asc, z500_dam, levels=np.arange(496, 596, 6),
+    cmap=cmaps.BlueWhiteOrangeRed, extend=&quot;both&quot;, transform=data_crs, zorder=1
 )
 ax.contour(
-    lons_cyc, lats, msl_hpa, levels=np.arange(964, 1044, 8),
-    colors=&quot;#1f2937&quot;, linewidths=0.50, alpha=0.82, transform=data_crs, zorder=2
+    lons_cyc, lats_asc, msl_hpa, levels=np.arange(964, 1044, 8),
+    colors=&quot;#1f2937&quot;, linewidths=0.48, alpha=0.80, transform=data_crs, zorder=2
 )
-ax.set_title(&quot;(a) 500 hPa Height (dam) &amp; MSLP (hPa)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
-cax = sp_plot.add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.016)
-cb = fig.colorbar(cf_a, cax=cax)
-cb.set_label(&quot;dam&quot;, fontsize=7.5)
+ax.set_title(&quot;a   500 hPa geopotential height &amp; MSLP&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+cax = sp_plot.add_equal_axes(ax, loc=&quot;bottom&quot;, pad=0.025, width=0.022)
+cb = fig.colorbar(cf_a, cax=cax, orientation=&quot;horizontal&quot;)
+cb.set_label(&quot;500 hPa geopotential height (dam)&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
+cb.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
 cb.outline.set_linewidth(0.55)
 
-# (b) MUCAPE + SRH contours
-ax = axes[0, 1]
+# b: MUCAPE + SRH contours
+ax = axes[1]
 cape_w = _wrap(cape_ds[&quot;cape&quot;].values)
 srh_w = _wrap(srh_ds[&quot;srh&quot;].values)
 cf_b = ax.contourf(
-    lons_cyc, lats, cape_w, levels=[50, 200, 500, 1000, 1500, 2000, 2500, 3000],
-    cmap=cmaps.WhiteBlueGreenYellowRed, extend=&quot;max&quot;, transform=data_crs, zorder=1
+    lons_cyc, lats_asc, cape_w, levels=[50, 200, 500, 1000, 1500, 2000, 2500, 3000],
+    cmap=cmaps.MPL_YlOrRd, extend=&quot;max&quot;, transform=data_crs, zorder=1
 )
 ax.contour(
-    lons_cyc, lats, np.abs(srh_w), levels=[150, 300],
-    colors=&quot;#0f172a&quot;, linewidths=0.52, alpha=0.72, transform=data_crs, zorder=2
+    lons_cyc, lats_asc, np.abs(srh_w), levels=[150, 300],
+    colors=&quot;#1f2937&quot;, linewidths=0.52, alpha=0.72, transform=data_crs, zorder=2
 )
-ax.set_title(&quot;(b) MUCAPE (J kg$^{-1}$) &amp; |0–3 km SRH| Contours&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
-cax = sp_plot.add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.016)
-cb = fig.colorbar(cf_b, cax=cax)
-cb.set_label(r&quot;J kg$^{-1}$&quot;, fontsize=7.5)
+ax.set_title(r&quot;b   MUCAPE &amp; |0–3 km SRH| contours&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+cax = sp_plot.add_equal_axes(ax, loc=&quot;bottom&quot;, pad=0.025, width=0.022)
+cb = fig.colorbar(cf_b, cax=cax, orientation=&quot;horizontal&quot;)
+cb.set_label(r&quot;MUCAPE (J kg$^{-1}$)&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
+cb.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
 cb.outline.set_linewidth(0.55)
 
-# (c) WMO Thermal Tropopause Pressure
-ax = axes[1, 0]
+# c: WMO Thermal Tropopause Pressure
+ax = axes[2]
 trop_hpa = _wrap(trop_ds[&quot;pressure&quot;].values / 100.0)
 cf_c = ax.contourf(
-    lons_cyc, lats, trop_hpa, levels=np.arange(80, 380, 25),
-    cmap=cmaps.cmocean_deep, extend=&quot;both&quot;, transform=data_crs, zorder=1
+    lons_cyc, lats_asc, trop_hpa, levels=np.arange(80, 380, 25),
+    cmap=cmaps.MPL_YlGnBu, extend=&quot;both&quot;, transform=data_crs, zorder=1
 )
-ax.set_title(&quot;(c) WMO Thermal Tropopause Pressure (hPa)&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
-cax = sp_plot.add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.016)
-cb = fig.colorbar(cf_c, cax=cax)
-cb.set_label(&quot;hPa&quot;, fontsize=7.5)
+ax.set_title(&quot;c   WMO thermal tropopause pressure&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+cax = sp_plot.add_equal_axes(ax, loc=&quot;bottom&quot;, pad=0.025, width=0.022)
+cb = fig.colorbar(cf_c, cax=cax, orientation=&quot;horizontal&quot;)
+cb.set_label(&quot;Tropopause pressure (hPa)&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
+cb.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
 cb.outline.set_linewidth(0.55)
 
-# (d) 0 C Freezing Level Height AGL + Snow / Freezing-Rain Boundary (Ptype &gt;= 3)
-ax = axes[1, 1]
+# d: 0 C Freezing Level Height AGL + Snow / Freezing-Rain Boundary (Ptype &gt;= 3)
+ax = axes[3]
 fz_km = _wrap(fz_out[&quot;height_above_orography&quot;] / 1000.0)
 pt_w = _wrap(ptype_arr.astype(np.float64))
 cf_d = ax.contourf(
-    lons_cyc, lats, fz_km, levels=np.linspace(0.0, 5.5, 12),
-    cmap=cmaps.cmocean_haline, extend=&quot;max&quot;, transform=data_crs, zorder=1
+    lons_cyc, lats_asc, fz_km, levels=np.linspace(0.0, 5.5, 12),
+    cmap=cmaps.WhiteBlueGreenYellowRed, extend=&quot;max&quot;, transform=data_crs, zorder=1
 )
 ax.contour(
-    lons_cyc, lats, (pt_w &gt;= 3.0).astype(np.float64), levels=[0.5],
-    colors=&quot;#dc2626&quot;, linewidths=0.95, transform=data_crs, zorder=3
+    lons_cyc, lats_asc, (pt_w &gt;= 3.0).astype(np.float64), levels=[0.5],
+    colors=&quot;#b91c1c&quot;, linewidths=0.95, transform=data_crs, zorder=3
 )
-ax.set_title(&quot;(d) 0 °C Freezing Level (km AGL) &amp; Frozen Ptype Line&quot;, loc=&quot;left&quot;, fontweight=&quot;bold&quot;, pad=6)
-cax = sp_plot.add_equal_axes(ax, loc=&quot;right&quot;, pad=0.014, width=0.016)
-cb = fig.colorbar(cf_d, cax=cax)
-cb.set_label(&quot;km AGL&quot;, fontsize=7.5)
+ax.set_title(&quot;d   0 °C freezing level &amp; frozen ptype line&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+cax = sp_plot.add_equal_axes(ax, loc=&quot;bottom&quot;, pad=0.025, width=0.022)
+cb = fig.colorbar(cf_d, cax=cax, orientation=&quot;horizontal&quot;)
+cb.set_label(&quot;Freezing level height (km AGL)&quot;, fontsize=9.0, fontweight=&quot;normal&quot;)
+cb.ax.tick_params(labelsize=8.2, width=0.65, length=3.0)
 cb.outline.set_linewidth(0.55)
 
-for idx_ax, ax in enumerate(axes.ravel()):
-    ax.coastlines(resolution=&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
-    gl = ax.gridlines(draw_labels=True, linewidth=0.32, color=&quot;#888888&quot;, alpha=0.4, linestyle=&quot;--&quot;)
-    gl.top_labels = False
-    gl.right_labels = False
-    gl.bottom_labels = idx_ax &gt;= 2
-    gl.left_labels = (idx_ax % 2) == 0
-    gl.xlabel_style = {&quot;size&quot;: 6.8}
-    gl.ylabel_style = {&quot;size&quot;: 6.8}
-    for sp_edge in ax.spines.values():
-        sp_edge.set_edgecolor(&quot;#444444&quot;)
-        sp_edge.set_linewidth(0.65)
-
-fig.savefig(FIG_DIR / &quot;tut11_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+save_figure(fig, &quot;tut11_hero.png&quot;, dpi=300)
 plt.show()
 print(&quot;Saved tut11_hero.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved tut11_hero.png</code></pre>

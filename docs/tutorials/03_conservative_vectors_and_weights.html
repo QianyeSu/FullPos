@@ -203,8 +203,8 @@ dp_ll2 = conservative_interpolate(da_dp5, source_grid=&quot;F160&quot;, target_g
 src_mass_q = float(np.sum(q_f160 * dp_5 * areas_f160[None, :, :]))
 tgt_mass_q = float(np.sum(q_mw_ll2.values * dp_ll2.values * areas_ll2[None, :, :]))
 print(f&quot;Mass-weighted 5-level q conservation rel error: {abs(tgt_mass_q - src_mass_q) / src_mass_q:.2e}&quot;)</code></pre>
-  <pre class="nb-out"><code>Global area-weighted TCWV mean (O320): 23.6824 kg m^-2
-  Rel budget error | Bilinear: 1.50e-05 | Con1: 1.50e-16 | Con2: 1.50e-16 | Con2+CAAS: 1.50e-16
+  <pre class="nb-out"><code>Global area-weighted TCWV mean (O320): 23.6818 kg m^-2
+  Rel budget error | Bilinear: 6.26e-05 | Con1: 0.00e+00 | Con2: 0.00e+00 | Con2+CAAS: 0.00e+00
 Mass-weighted 5-level q conservation rel error: 0.00e+00</code></pre>
 </div>
 <div class="nb-md" data-reveal>
@@ -306,111 +306,138 @@ ESMF NetCDF          | size = 16278.9 KiB | roundtrip max_abs = 4.26e-14 kg m^-2
 SCRIP NetCDF         | size = 16281.2 KiB | roundtrip max_abs = 4.26e-14 kg m^-2</code></pre>
 </div>
 <div class="nb-md" data-reveal>
-<h2>4. Conservation, 200 hPa Jet Curly Vectors &amp; Projected Rotation Plate</h2>
+<h2>4. 200 hPa Jet, Lambert Conformal Winds &amp; Conservation Footprint</h2>
 </div>
 <div class="nb-cell" data-reveal>
   <div class="nb-cell__bar">
     <span class="nb-cell__tag hud-label">IN [5] · PYTHON</span>
     <button type="button" class="copy-btn nb-copy-btn hud-label" data-i18n="btn.copy">COPY</button>
   </div>
-  <pre class="code-pre"><code class="nb-code">fig = plt.figure(figsize=(14.0, 9.2), facecolor=&quot;white&quot;)
-gs = fig.add_gridspec(2, 2, wspace=0.34, hspace=0.36)
+  <pre class="code-pre"><code class="nb-code">def style_map_axes(ax, title, *, land_color=&quot;#f0efe9&quot;, add_land=True, coast_scale=&quot;110m&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial styling to a Cartopy map axis.&quot;&quot;&quot;
+    if add_land:
+        ax.add_feature(cfeature.LAND.with_scale(coast_scale), facecolor=land_color, edgecolor=&quot;none&quot;, zorder=0)
+    ax.coastlines(coast_scale, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
+    if &quot;geo&quot; in ax.spines:
+        ax.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
+        ax.spines[&quot;geo&quot;].set_linewidth(0.65)
+    ax.set_title(title, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+    return ax
+
+
+def despine_axes(ax, *, grid_axis=&quot;both&quot;):
+    &quot;&quot;&quot;Apply Skyborn editorial despining, hairline spines, and tick marks.&quot;&quot;&quot;
+    ax.spines[&quot;top&quot;].set_visible(False)
+    ax.spines[&quot;right&quot;].set_visible(False)
+    ax.spines[&quot;left&quot;].set_linewidth(0.65)
+    ax.spines[&quot;bottom&quot;].set_linewidth(0.65)
+    ax.spines[&quot;left&quot;].set_color(&quot;#333333&quot;)
+    ax.spines[&quot;bottom&quot;].set_color(&quot;#333333&quot;)
+    ax.tick_params(labelsize=8.5, width=0.65, length=3.5, colors=&quot;#222222&quot;)
+    if grid_axis is not None:
+        ax.grid(axis=grid_axis, linestyle=&quot;:&quot;, linewidth=0.45, color=&quot;#cbd5e1&quot;, alpha=0.8)
+    return ax
+
+
+def save_figure(fig, path, *, dpi=300):
+    &quot;&quot;&quot;Save figure at publication DPI on a crisp white canvas and close.&quot;&quot;&quot;
+    fig.savefig(path, dpi=dpi, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
+    plt.close(fig)
+
+fig = splot.createFigure(figsize=(14.2, 4.7), dpi=300, facecolor=&quot;white&quot;)
+gs = fig.add_gridspec(1, 3, width_ratios=[1.25, 1.15, 0.95], wspace=0.25, left=0.04, right=0.97, top=0.88, bottom=0.18)
 pc = ccrs.PlateCarree()
 
-# (a) Global TCWV Budget Conservation Error (log scale, despined)
-ax0 = fig.add_subplot(gs[0, 0])
-lbls_c = [&quot;Bilinear&quot;, &quot;Conservative\n(1st-order)&quot;, &quot;Conservative\n(2nd-order)&quot;, &quot;Con2 +\nCAAS Filter&quot;]
-vals_c = [max(err_bil, 1e-16), max(err_con1, 1e-16), max(err_con2, 1e-16), max(err_caas, 1e-16)]
-cols_c = [&quot;#94a3b8&quot;, &quot;#0284c7&quot;, &quot;#0f766e&quot;, &quot;#15803d&quot;]
-bars_c = ax0.bar(lbls_c, vals_c, color=cols_c, width=0.52, edgecolor=&quot;#333333&quot;, linewidth=0.6)
-ax0.set_yscale(&quot;log&quot;)
-ax0.set_ylim(1e-17, 1e-1)
-ax0.axhline(1e-14, color=&quot;#dc2626&quot;, linestyle=&quot;--&quot;, linewidth=0.8, alpha=0.75)
-ax0.text(3.38, 2.2e-14, &quot;Machine precision (~10⁻¹⁴)&quot;, ha=&quot;right&quot;, va=&quot;bottom&quot;, fontsize=7.5, color=&quot;#dc2626&quot;)
-for b, val in zip(bars_c, vals_c):
-    ax0.text(b.get_x() + b.get_width() / 2.0, val * 1.9, f&quot;{val:.1e}&quot;,
-             ha=&quot;center&quot;, va=&quot;bottom&quot;, fontsize=7.6, fontweight=&quot;bold&quot;)
-ax0.set_ylabel(&quot;Relative Global Integral Error&quot;, fontsize=8.5)
-ax0.set_title(&quot;(a) ERA5 O320 → LL1.0 TCWV Budget Conservation&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
-ax0.spines[&quot;top&quot;].set_visible(False)
-ax0.spines[&quot;right&quot;].set_visible(False)
-ax0.grid(axis=&quot;y&quot;, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
-
-# (b) 200 hPa Jet Stream Regridded via 3D Cartesian Transport + skyborn.plot.curly_vector
-ax1 = fig.add_subplot(gs[0, 1], projection=ccrs.PlateCarree(central_longitude=180.0))
-ax1.set_extent([60.0, 220.0, 0.0, 72.0], crs=pc)
-ax1.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+# a: 200 hPa jet (3D Cartesian regrid_vector) on Robinson(180)
+ax0 = fig.add_subplot(gs[0, 0], projection=ccrs.Robinson(central_longitude=180.0))
+ax0.set_global()
+style_map_axes(ax0, &quot;a   200 hPa jet (3D Cartesian regrid_vector)&quot;)
 u_plot = ds_uv_ll[&quot;u&quot;].sortby(&quot;latitude&quot;)
 v_plot = ds_uv_ll[&quot;v&quot;].sortby(&quot;latitude&quot;)
 spd_ll = np.hypot(u_plot.values, v_plot.values)
-cf1 = ax1.contourf(u_plot.longitude.values, u_plot.latitude.values, spd_ll,
-                   levels=np.arange(15, 95, 10), cmap=cmaps.WhiteBlueGreenYellowRed, extend=&quot;max&quot;,
+cf0 = ax0.contourf(u_plot.longitude.values, u_plot.latitude.values, spd_ll,
+                   levels=np.arange(15, 95, 10), cmap=cmaps.MPL_YlGnBu, extend=&quot;max&quot;,
                    transform=pc, zorder=1)
-cv1 = splot.curly_vector(
-    ax1, u_plot.longitude.values, u_plot.latitude.values, u_plot.values, v_plot.values,
-    density=1.15, ref_magnitude=50.0, ref_length=0.06, arrowstyle=&quot;-&gt;&quot;,
-    color=&quot;#111827&quot;, linewidth=0.80, arrowsize=0.95,
+cv0 = splot.curly_vector(
+    ax0, u_plot.longitude.values, u_plot.latitude.values, u_plot.values, v_plot.values,
+    density=1.15, ref_magnitude=50.0, ref_length=0.055, arrowstyle=&quot;-&gt;&quot;,
+    color=&quot;#111827&quot;, linewidth=0.72, arrowsize=0.88,
     transform=pc, zorder=3,
 )
-splot.curly_vector_key(ax1, cv1, U=50.0, units=&quot;m/s&quot;, description=&quot;&quot;, loc=&quot;lower right&quot;, width=0.17, height=0.09)
-ax1.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
-ax1.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
-ax1.spines[&quot;geo&quot;].set_linewidth(0.65)
-ax1.set_title(&quot;(b) 200 hPa Jet via 3D Cartesian regrid_vector (O320 → LL1.5)&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
-cax1 = splot.add_equal_axes(ax1, loc=&quot;right&quot;, pad=0.02, width=0.025)
-cb1 = fig.colorbar(cf1, cax=cax1)
-cb1.set_label(&quot;|V| (m s⁻¹)&quot;, fontsize=7.8)
-cb1.ax.tick_params(labelsize=7.2)
+splot.curly_vector_key(
+    ax0, cv0, U=50.0, units=&quot;m s$^{-1}$&quot;, show_description=False,
+    loc=&quot;lower left&quot;, width=0.22, height=0.095,
+    patch_props={&quot;linewidth&quot;: 0.6, &quot;edgecolor&quot;: &quot;#444444&quot;, &quot;facecolor&quot;: &quot;white&quot;},
+)
+cax0 = splot.add_equal_axes(ax0, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
+cb0 = fig.colorbar(cf0, cax=cax0, orientation=&quot;horizontal&quot;)
+cb0.set_label(&quot;|V| (m s⁻¹)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb0.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (c) Lambert Conformal Grid-Relative Wind &amp; Compass Rotation Angle
-ax2 = fig.add_subplot(gs[1, 0], projection=ccrs.LambertConformal(central_longitude=115.0, central_latitude=34.0, standard_parallels=(22.0, 46.0)))
-ax2.set_extent([82.0, 148.0, 14.0, 56.0], crs=pc)
-ax2.add_feature(cfeature.LAND.with_scale(&quot;110m&quot;), facecolor=&quot;#f0efe9&quot;, edgecolor=&quot;none&quot;, zorder=0)
+# b: Lambert Conformal winds &amp; rotation alpha (strictly clipped inside axes)
+ax1 = fig.add_subplot(gs[0, 1], projection=ccrs.LambertConformal(central_longitude=115.0, central_latitude=34.0, standard_parallels=(22.0, 46.0)))
+ax1.set_extent([90.0, 140.0, 17.0, 50.0], crs=pc)
+style_map_axes(ax1, &quot;b   Lambert Conformal winds &amp; rotation α&quot;)
 glon_lcc = np.asarray(grid_longitudes(g_lcc))
 glat_lcc = np.asarray(grid_latitudes(g_lcc))
 spd_lcc = np.hypot(u_lcc_rot.values, v_lcc_rot.values)
 alpha_deg = np.rad2deg(np.arctan2(sin_a, cos_a))
-cf2 = ax2.pcolormesh(glon_lcc, glat_lcc, spd_lcc, cmap=cmaps.cmocean_haline, vmin=5, vmax=85,
-                     shading=&quot;auto&quot;, transform=pc, zorder=1)
-cs2 = ax2.contour(glon_lcc, glat_lcc, alpha_deg, levels=np.arange(-24, 28, 6),
-                  colors=&quot;#ffffff&quot;, linewidths=0.7, linestyles=&quot;--&quot;, transform=pc, zorder=2)
-ax2.clabel(cs2, fmt=&quot;%+.0f°&quot;, fontsize=6.8, inline=True)
+cf1 = ax1.pcolormesh(glon_lcc, glat_lcc, spd_lcc, cmap=cmaps.MPL_YlGnBu, vmin=5, vmax=85,
+                     shading=&quot;auto&quot;, clip_on=True, transform=pc, zorder=1)
+cs1 = ax1.contour(glon_lcc, glat_lcc, alpha_deg, levels=[-12, -6, 0, 6, 12],
+                  colors=&quot;#ffffff&quot;, linewidths=0.75, linestyles=&quot;--&quot;, transform=pc, zorder=2)
+cs1.set_clip_path(ax1.patch)
+ax1.clabel(cs1, fmt=&quot;%+.0f°&quot;, fontsize=7.5, inline=True)
 step = 4
-ax2.quiver(glon_lcc[::step, ::step], glat_lcc[::step, ::step],
-           u_lcc_geo.values[::step, ::step], v_lcc_geo.values[::step, ::step],
-           color=&quot;#111827&quot;, scale=850, width=0.0032, transform=pc, zorder=3)
-ax2.coastlines(&quot;110m&quot;, color=&quot;#3b3b3b&quot;, linewidth=0.55, zorder=4)
-ax2.spines[&quot;geo&quot;].set_edgecolor(&quot;#444444&quot;)
-ax2.spines[&quot;geo&quot;].set_linewidth(0.65)
-ax2.set_title(&quot;(c) Lambert Conformal Winds &amp; Rotation Angle α (dashed)&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
-cax2 = splot.add_equal_axes(ax2, loc=&quot;bottom&quot;, pad=0.06, width=0.035)
-cb2 = fig.colorbar(cf2, cax=cax2, orientation=&quot;horizontal&quot;)
-cb2.set_label(&quot;Wind Speed |V| (m s⁻¹)&quot;, fontsize=7.8)
-cb2.ax.tick_params(labelsize=7.2)
+qv1 = ax1.quiver(glon_lcc[::step, ::step], glat_lcc[::step, ::step],
+                 u_lcc_geo.values[::step, ::step], v_lcc_geo.values[::step, ::step],
+                 color=&quot;#111827&quot;, scale=850, width=0.0032, clip_on=True, transform=pc, zorder=3)
+qv1.set_clip_path(ax1.patch)
+cax1 = splot.add_equal_axes(ax1, loc=&quot;bottom&quot;, pad=0.045, width=0.032)
+cb1 = fig.colorbar(cf1, cax=cax1, orientation=&quot;horizontal&quot;)
+cb1.set_label(&quot;Wind speed |V| (m s⁻¹)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+cb1.ax.tick_params(labelsize=8.5, width=0.65, length=3.5)
 
-# (d) Sparse Weight I/O Size &amp; Exact Parity Comparison (despined)
-ax3 = fig.add_subplot(gs[1, 1])
-fmt_names = list(sizes_kb.keys())
-fmt_sizes = [sizes_kb[k] for k in fmt_names]
-fmt_cols = [&quot;#0f766e&quot;, &quot;#2563eb&quot;, &quot;#7c3aed&quot;]
-y_pos = np.arange(len(fmt_names))
-bars_io = ax3.barh(y_pos, fmt_sizes, color=fmt_cols, height=0.48, edgecolor=&quot;#333333&quot;, linewidth=0.6)
-for b, name, sz in zip(bars_io, fmt_names, fmt_sizes):
-    ax3.text(sz + max(fmt_sizes) * 0.02, b.get_y() + b.get_height() / 2.0,
-             f&quot;{sz:.0f} KiB  (err {errs_io[name]:.1e})&quot;, va=&quot;center&quot;, ha=&quot;left&quot;, fontsize=8.0, fontweight=&quot;bold&quot;)
-ax3.set_yticks(y_pos)
-ax3.set_yticklabels(fmt_names, fontsize=8.4)
-ax3.set_xlim(0, max(fmt_sizes) * 1.48)
-ax3.set_xlabel(&quot;On-Disk Weight File Size (KiB, O320 → LL2.0 Conservative)&quot;, fontsize=8.3)
-ax3.set_title(&quot;(d) Reusable Regridder Weight Persistence &amp; Roundtrip Parity&quot;, loc=&quot;left&quot;, fontsize=9.5, fontweight=&quot;bold&quot;, pad=6)
-ax3.spines[&quot;top&quot;].set_visible(False)
-ax3.spines[&quot;right&quot;].set_visible(False)
-ax3.grid(axis=&quot;x&quot;, linestyle=&quot;--&quot;, linewidth=0.4, alpha=0.5)
+# c: Global TCWV conservation &amp; .fpw footprint (two clean stacked despined sub-axes)
+gs_c = gs[0, 2].subgridspec(2, 1, hspace=0.58)
+ax2_top = fig.add_subplot(gs_c[0, 0])
+lbls_c = [&quot;Bilinear&quot;, &quot;Con1&quot;, &quot;Con2&quot;, &quot;Con2+CAAS&quot;]
+vals_c = [max(err_bil, 1e-16), max(err_con1, 1e-16), max(err_con2, 1e-16), max(err_caas, 1e-16)]
+cols_c = [&quot;#64748b&quot;, &quot;#0d4f8b&quot;, &quot;#0f766e&quot;, &quot;#15803d&quot;]
+y_c = np.arange(len(lbls_c))
+bars_c = ax2_top.barh(y_c, vals_c, color=cols_c, height=0.52, edgecolor=&quot;#333333&quot;, linewidth=0.55, clip_on=True)
+ax2_top.set_xscale(&quot;log&quot;)
+ax2_top.set_xlim(1e-17, 2e-2)
+ax2_top.axvline(1e-14, color=&quot;#b91c1c&quot;, linestyle=&quot;--&quot;, linewidth=0.75, alpha=0.8, label=&quot;Machine precision (~10⁻¹⁴)&quot;, clip_on=True)
+for b, val in zip(bars_c, vals_c):
+    ax2_top.text(val * 1.8, b.get_y() + b.get_height() / 2.0, f&quot;{val:.1e}&quot;,
+                 va=&quot;center&quot;, ha=&quot;left&quot;, fontsize=7.8, fontweight=&quot;normal&quot;, color=&quot;#1e293b&quot;)
+ax2_top.set_yticks(y_c)
+ax2_top.set_yticklabels(lbls_c)
+ax2_top.invert_yaxis()
+ax2_top.set_xlabel(&quot;Relative TCWV budget error&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+ax2_top.set_title(&quot;c   Global TCWV conservation &amp; .fpw footprint&quot;, loc=&quot;left&quot;, fontsize=10.0, fontweight=&quot;normal&quot;, pad=7)
+despine_axes(ax2_top, grid_axis=&quot;x&quot;)
+ax2_top.legend(loc=&quot;lower right&quot;, fontsize=8.2, frameon=False)
 
-fig.suptitle(&quot;FullPos v0.4.1 — Conservative Budgets, 3D Vector Transport &amp; Sparse Weight Interoperability&quot;,
-             fontsize=11.8, fontweight=&quot;bold&quot;, y=0.98)
-fig.savefig(FIG_DIR / &quot;tut03_hero.png&quot;, dpi=150, bbox_inches=&quot;tight&quot;, facecolor=&quot;white&quot;)
-plt.close(fig)
+ax2_bot = fig.add_subplot(gs_c[1, 0])
+fmt_names = [&quot;.fpw (mmap)&quot;, &quot;ESMF NetCDF&quot;, &quot;SCRIP NetCDF&quot;]
+fmt_keys = [&quot;.fpw (native mmap)&quot;, &quot;ESMF NetCDF&quot;, &quot;SCRIP NetCDF&quot;]
+fmt_sizes = [sizes_kb[k] for k in fmt_keys]
+fmt_cols = [&quot;#0f766e&quot;, &quot;#0d4f8b&quot;, &quot;#6d597a&quot;]
+y_io = np.arange(len(fmt_names))
+bars_io = ax2_bot.barh(y_io, fmt_sizes, color=fmt_cols, height=0.50, edgecolor=&quot;#333333&quot;, linewidth=0.55, clip_on=True)
+for b, name, sz in zip(bars_io, fmt_keys, fmt_sizes):
+    ax2_bot.text(sz + max(fmt_sizes) * 0.025, b.get_y() + b.get_height() / 2.0,
+                 f&quot;{sz:.0f} KiB ({errs_io[name]:.1e})&quot;, va=&quot;center&quot;, ha=&quot;left&quot;, fontsize=7.8, fontweight=&quot;normal&quot;, color=&quot;#1e293b&quot;)
+ax2_bot.set_yticks(y_io)
+ax2_bot.set_yticklabels(fmt_names)
+ax2_bot.invert_yaxis()
+ax2_bot.set_xlim(0.0, max(fmt_sizes) * 1.52)
+ax2_bot.set_xlabel(&quot;Weight file size (KiB, O320 → LL2.0)&quot;, fontsize=9.5, fontweight=&quot;normal&quot;)
+despine_axes(ax2_bot, grid_axis=&quot;x&quot;)
+
+save_figure(fig, FIG_DIR / &quot;tut03_hero.png&quot;, dpi=300)
 print(&quot;Saved figure: tut03_hero.png&quot;)</code></pre>
   <pre class="nb-out"><code>Saved figure: tut03_hero.png</code></pre>
   <figure class="nb-fig"><img src="../assets/figures/tut03_hero.png" alt="tut03_hero.png" loading="lazy" /></figure>
