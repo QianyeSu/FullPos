@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any, Literal
 
 import numpy as np
 
-from ..interpolation import DEFAULT_CHUNK_SIZE
-from ..spectral import spectral_fit, spectral_synthesis
+from .._grid_utils import _chunk_slices
+from .._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from .._xarray_compat import is_dask_array
 from .profiles import expand_profile_to_coefficients, fpfilter_profile, infer_ntrunc_from_nspec2
 
 
@@ -117,13 +119,22 @@ class SpectralFilter:
         """Return a writable copy of weights expanded to length ``nspec2`` in ECTRANS order."""
         return self._coefficient_weights_ro().copy()
 
-    def apply_coefficients(self, coefficients, *, axis: int = -1) -> np.ndarray:
+    def apply_coefficients(
+        self,
+        coefficients,
+        *,
+        axis: int = -1,
+        chunk_size: int | Literal["auto"] | None = "auto",
+        num_threads: int | None = None,
+    ) -> Any:
         """Multiply spectral coefficients along ``axis`` by this diagonal filter.
 
         Validates that ``coefficients.shape[axis] == self.nspec2`` and broadcasts
         the cached read-only weight vector without mutating the input array.
+        Supports NumPy and Dask arrays with budget-aware slabbing.
         """
-        arr = np.asarray(coefficients)
+        is_dask = is_dask_array(coefficients)
+        arr = coefficients if is_dask else np.asarray(coefficients)
         if arr.ndim == 0:
             raise ValueError("coefficients must have at least one dimension")
         coeff_axis = int(axis)
@@ -134,9 +145,60 @@ class SpectralFilter:
         if arr.shape[coeff_axis] != self.nspec2:
             actual = infer_ntrunc_from_nspec2(arr.shape[coeff_axis])
             raise ValueError(f"filter is T{self.ntrunc}, but coefficients are T{actual}")
+
+        lead_dims = tuple(s for i, s in enumerate(arr.shape) if i != coeff_axis)
+        nfields = 1 if not lead_dims else int(np.prod(lead_dims))
+        op_profile = OperatorCostProfile(
+            name="SpectralFilter.apply_coefficients",
+            fixed_table_bytes=self.nspec2 * 8,
+            scratch_bytes_per_unit=self.nspec2 * 8,
+            optimal_min_batch=16,
+            optimal_max_batch=64,
+            batch_axis_kind="field",
+        )
+        eff_chunk_size = resolve_slab_chunk_size(
+            max(1, nfields),
+            self.nspec2,
+            np.dtype(arr.dtype).itemsize,
+            n_active_fields=2,
+            chunk_size=chunk_size,
+            operator=op_profile,
+        )
+
         shape = [1] * arr.ndim
         shape[coeff_axis] = self.nspec2
-        return arr * self._coefficient_weights_ro().reshape(shape)
+        weights_ro = self._coefficient_weights_ro()
+        weights_bc = weights_ro.reshape(shape)
+
+        if is_dask:
+            return arr * weights_bc
+
+        with scoped_threads(num_threads):
+            if nfields <= 1 or eff_chunk_size >= nfields or arr.ndim == 1:
+                return arr * weights_bc
+            out_dtype = np.result_type(arr.dtype, weights_ro.dtype)
+            if coeff_axis == arr.ndim - 1 and arr.ndim == 2:
+                out = np.empty(arr.shape, dtype=out_dtype)
+                for start, stop in _chunk_slices(arr.shape[0], eff_chunk_size):
+                    np.multiply(arr[start:stop], weights_bc, out=out[start:stop])
+                return out
+            moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
+            moved_lead = moved.shape[:-1]
+            out_moved = np.empty(moved.shape, dtype=out_dtype)
+            out_flat = out_moved.reshape((nfields, self.nspec2))
+            w_row = weights_ro.reshape((1, self.nspec2))
+            if len(moved_lead) == 1:
+                for start, stop in _chunk_slices(nfields, eff_chunk_size):
+                    np.multiply(moved[start:stop], w_row, out=out_flat[start:stop])
+            else:
+                for start, stop in _chunk_slices(nfields, eff_chunk_size):
+                    for idx_i, flat_idx in enumerate(range(start, stop)):
+                        np.multiply(
+                            moved[np.unravel_index(flat_idx, moved_lead)],
+                            weights_ro,
+                            out=out_flat[start + idx_i],
+                        )
+            return out_moved if coeff_axis == arr.ndim - 1 else np.moveaxis(out_moved, -1, coeff_axis)
 
     def apply(
         self,
@@ -144,29 +206,26 @@ class SpectralFilter:
         *,
         grid,
         axis=-1,
-        chunk_size=DEFAULT_CHUNK_SIZE,
+        chunk_size: int | Literal["auto"] | None = "auto",
         missing_policy="error",
+        num_threads: int | None = None,
     ) -> np.ndarray:
-        """Filter a grid-point field via ``spectral_fit -> apply_coefficients -> spectral_synthesis``.
+        """Filter a grid-point field via single-pass fused ``spectral_filter_fused``.
 
         Truncates at ``self.ntrunc`` and preserves leading non-horizontal
-        dimensions; see :func:`fullpos.spectral.spectral_fit` for ``axis``,
-        ``chunk_size``, and ``missing_policy`` semantics.
+        dimensions without materializing an intermediate full-3D spectral array.
         """
-        coeffs = spectral_fit(
+        from .spectral import spectral_filter_fused
+
+        return spectral_filter_fused(
             values,
             grid=grid,
             ntrunc=self.ntrunc,
+            filter_kind=self,
             axis=axis,
             chunk_size=chunk_size,
             missing_policy=missing_policy,
-        )
-        return spectral_synthesis(
-            self.apply_coefficients(coeffs),
-            grid=grid,
-            ntrunc=self.ntrunc,
-            axis=-1,
-            chunk_size=chunk_size,
+            num_threads=num_threads,
         )
 
     def to_metadata(self) -> dict:
