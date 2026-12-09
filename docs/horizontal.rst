@@ -588,3 +588,22 @@ caps are coordinated against live host/container memory:
    with pool_plan.env_guard():
        with ProcessPoolExecutor(**pool_plan.executor_kwargs()) as pool:
            results = list(pool.map(worker_fn, tasks))
+
+Dynamic Hardware × Operator × Data Batching & Row-Tiled CSR Streaming (``#96``, ``#98``, ``#101``, ``#106``)
+-------------------------------------------------------------------------------------------------------------
+
+Horizontal pipelines (``regrid``, ``horizontal_interpolate``, ``conservative_regrid`` /
+``conservative_interpolate``, ``gridbox_statistics``, ``regrid_vector``, unstructured
+interpolation, ``area`` / ``surface`` / ``masks``, and ``Regridder``) default to
+``chunk_size="auto"`` governed by :func:`~fullpos.plan_dynamic_batch_size` and
+:class:`~fullpos.OperatorCostProfile` under active :class:`~fullpos.ResourceBudget`
+and :func:`~fullpos.scoped_threads` contexts:
+
+* **Zero-overhead fast path**: unconstrained contiguous single-pass NumPy inputs run on
+  the native Rust path with zero extra Python slab copies; tight budgets, explicit
+  integer ``chunk_size``/``chunks``, or lazy Dask inputs automatically stream across
+  slabs and Dask blocks.
+* **Row-tiled CSR & streaming weights I/O**: conservative and cubed-sphere CSR builders
+  use two-pass / row-tiled assembly (``build_row_tiled_csr``, ``chunks_to_csr``,
+  ``apply_csr_slabs``) bounded by :class:`~fullpos.RuntimeConfig` cache limits, while
+  ``.fpw`` / ESMF / SCRIP weight loaders stream chunks without full-payload copies.

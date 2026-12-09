@@ -14,17 +14,17 @@
 - [docs/index.rst](docs/index.rst): Documentation table of contents and Sphinx build instructions.
 - [docs/installation.rst](docs/installation.rst): Binary wheel installation, optional extras (`io`, `dev`, `docs`), `gribx` companion, and source builds.
 - [docs/api.rst](docs/api.rst): Top-level `fullpos` exports and module autodoc reference.
-- [docs/xarray.rst](docs/xarray.rst): Lazy `.fp` `DataArray` and `Dataset` accessors (`register_xarray_accessor`, fluent chaining, `.fp.plan_worker_pool()`, `.fp.stream_regrid()`).
-- [docs/spectral.rst](docs/spectral.rst): Pure-Rust `ecTrans` spherical harmonics (`O`/`F`/`N`), explicit `ntrunc` up to Gaussian limit (e.g. `T639` on `F480`), Helmholtz/`FPUV2KP`, LAM bi-Fourier `etrans` + E-zone, HEALPix SH, and Schmidt tilted/stretched transforms.
+- [docs/xarray.rst](docs/xarray.rst): Lazy `.fp` `DataArray` and `Dataset` accessors (`register_xarray_accessor`, `chunk_size="auto"` / `ResourceBudget` forwarding, `ocean_*`, `cgrid_*`, `regrid_zarr`, 3D trajectories, `.fp.plan_worker_pool()`, `.fp.stream_regrid()`).
+- [docs/spectral.rst](docs/spectral.rst): Pure-Rust `ecTrans` spherical harmonics (`O`/`F`/`N`), explicit `ntrunc` up to Gaussian limit (e.g. `T639` on `F480`), Helmholtz/`FPUV2KP`, LAM bi-Fourier `etrans` + E-zone, HEALPix SH, Schmidt tilted/stretched transforms, and dynamic `chunk_size="auto"` / slab generators (`#100`).
 - [docs/filtering.rst](docs/filtering.rst): `FPFILTER`, fused spectral filtering, Cesaro summation, bandpass filtering, and kinetic energy spectra.
-- [docs/horizontal.rst](docs/horizontal.rst): OpenIFS `SUHOW`/`FPINT`/`WENO`/`LSM`, `MIR` conservative (`FCT`/`CAAS`), `GridBoxStatistics`, `NonLinear` missing-value policies, 3D Cartesian `regrid_vector`, `FrameFilter`, `crop_area`/`shift_longitude`, `ProjectedGrid` (`LAEA`, `space_view`), `CubedSphereGrid`, `UnstructuredGrid`/`CurvilinearGrid`, ESMF/SCRIP interop, Zarr v3 / Icechunk `stream_regrid`, and `plan_worker_pool`.
+- [docs/horizontal.rst](docs/horizontal.rst): OpenIFS `SUHOW`/`FPINT`/`WENO`/`LSM`, `MIR` conservative (`FCT`/`CAAS`), `GridBoxStatistics`, `NonLinear` missing-value policies, 3D Cartesian `regrid_vector`, `FrameFilter`, `crop_area`/`shift_longitude`, `ProjectedGrid` (`LAEA`, `space_view`), `CubedSphereGrid`, `UnstructuredGrid`/`CurvilinearGrid`, row-tiled CSR & streaming ESMF/SCRIP/FPW interop (`#101`), Zarr v3 / Icechunk `stream_regrid`, `OperatorCostProfile` dynamic batching (`#106`), and `plan_worker_pool`.
 - [docs/operators.rst](docs/operators.rst): Spherical finite-volume `nabla_gradient`, `nabla_divergence`, `nabla_curl`, and `nabla_laplacian` across all 7 grid families.
-- [docs/vertical.rst](docs/vertical.rst): OpenIFS `APACHE`/`LESCALE`, 927 terrain-following remapping, conservative vertical PPM, 3D Semi-Lagrangian trajectories, severe-weather/thermodynamic diagnostics, prefix-free `column_integral`/`column_cumsum`/`mass_streamfunction`/`vertical_velocity`, `Streaming*Accumulator` cross-chunk streaming, and open `ThermodynamicConstants`.
-- [docs/ocean.rst](docs/ocean.rst): Ocean `z`/`sigma`/`isopycnal` vertical interpolation, EOS-80/TEOS-10 density, and `ArakawaCGrid` staggered operators & vector regridding.
+- [docs/vertical.rst](docs/vertical.rst): OpenIFS `APACHE`/`LESCALE`, 927 terrain-following remapping, conservative vertical PPM, 3D Semi-Lagrangian trajectories, severe-weather/thermodynamic diagnostics, prefix-free `column_integral`/`column_cumsum`/`mass_streamfunction`/`vertical_velocity`, wired `Streaming*Accumulator` cross-chunk streaming (`#99`), and open `ThermodynamicConstants`.
+- [docs/ocean.rst](docs/ocean.rst): Ocean `z`/`sigma`/`isopycnal` vertical interpolation, `ocean_sigma_to_depth`, EOS-80/TEOS-10 density, `ArakawaCGrid` staggered operators & `.fp` streaming (`#99`, `#101`).
 - [docs/grib.rst](docs/grib.rst): `gribx>=0.5.0` GRIB1/GRIB2 interoperability and CF-1.8 `grid_mapping` hygiene.
 - [docs/metadata_history.rst](docs/metadata_history.rst): CF attribute, coordinate, and `history` provenance rules.
 - [docs/validation.rst](docs/validation.rst): Parity audit methodology against OpenIFS CY49R1 and ECMWF `MIR 1.30.2`.
-- [docs/implementation_status.rst](docs/implementation_status.rst): Crate-by-crate status and `#65–#69` implementation boundary.
+- [docs/implementation_status.rst](docs/implementation_status.rst): Crate-by-crate status through `#65–#106` (planner, streaming, wheel compression, and accessor parity).
 - [docs/atlas.html](docs/atlas.html): Self-contained interactive architecture atlas.
 
 ## Key Python Entrypoints

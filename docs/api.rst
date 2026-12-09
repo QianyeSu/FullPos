@@ -24,6 +24,8 @@ Common imports:
        spectral_regrid_values,
        spectral_fit,
        spectral_synthesis,
+       iter_spectral_synthesis_slabs,
+       iter_spectral_wind_synthesis_slabs,
        spectral_filter,
        generic_spectral_filter,
        cesaro_filter_profile,
@@ -74,6 +76,15 @@ Common imports:
        plan_worker_pool,
        WorkerPoolPlan,
        PlannerPolicy,
+       ResourceBudget,
+       resource_budget,
+       scoped_threads,
+       active_rayon_threads,
+       OperatorCostProfile,
+       HardwareSnapshot,
+       DataFootprint,
+       probe_hardware_snapshot,
+       plan_dynamic_batch_size,
        RuntimeConfig,
        get_runtime_config,
        set_runtime_config,
@@ -140,6 +151,7 @@ Common imports:
        diagnose_wet_bulb_potential_temperature,
        diagnose_wind_gust,
        ocean_potential_density,
+       ocean_sigma_to_depth,
        ocean_vertical_interpolate,
        ArakawaCGrid,
        cgrid_divergence,
@@ -184,12 +196,15 @@ preserves the default ``grid.n - 1`` (or ``min(source_grid.n - 1, target_grid.n 
 while explicit ``ntrunc`` is supported up to the Gaussian transform limit ``min(nlat - 1, max_nlon // 2 - 1)`` (e.g., ``T639``
 on ``F480``).
 
-For multi-process worker sizing, low-RAM (``<= 32 GiB``) swap protection, and
+For multi-process worker sizing, low-RAM (``<= 32 GiB``) swap protection,
+hardware × operator × data dynamic batching (``chunk_size="auto"``), and
 bounded-memory cross-chunk vertical streaming, see :func:`fullpos.plan_worker_pool`,
-:func:`fullpos.plan_vertical_chunk_levels`, :class:`fullpos.WorkerPoolPlan`,
-:class:`fullpos.PlannerPolicy`, :class:`fullpos.RuntimeConfig`,
-:class:`fullpos.ThermodynamicConstants`, and the ``Streaming*Accumulator``
-classes in :doc:`vertical` and :doc:`horizontal`.
+:func:`fullpos.plan_dynamic_batch_size`, :class:`fullpos.OperatorCostProfile`,
+:class:`fullpos.ResourceBudget`, :func:`fullpos.plan_vertical_chunk_levels`,
+:class:`fullpos.WorkerPoolPlan`, :class:`fullpos.PlannerPolicy`,
+:class:`fullpos.RuntimeConfig`, :class:`fullpos.ThermodynamicConstants`, and the
+``Streaming*Accumulator`` classes in :doc:`vertical`, :doc:`horizontal`, and
+:doc:`spectral`.
 
 Spectral Module
 ---------------

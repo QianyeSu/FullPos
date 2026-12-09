@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+### Added
+- **Hardware × operator × data dynamic planner & byte-bounded caches (`#98`, `#106`)**: exposed `OperatorCostProfile`, `HardwareSnapshot`, `DataFootprint`, `probe_hardware_snapshot()`, and `plan_dynamic_batch_size()`, wired end-to-end `PlannerPolicy` / `ResourceBudget` planning with byte-bounded internal Rust LRU caches and `repack_contiguous_tiles` / zero-allocation scratch reuse across vertical, spectral, and horizontal pipelines.
+- **High-level vertical, thermodynamic, weather & ocean streaming (`#99`)**: automatically wired `StreamingVerticalInterpAccumulator`, `StreamingHeightInterpAccumulator`, `StreamingConservativeRemapAccumulator`, `StreamingColumnIntegralAccumulator`, `StreamingColumnCumsumAccumulator`, `StreamingMassStreamfunctionAccumulator`, `StreamingVerticalVelocityAccumulator`, `StreamingOceanVerticalAccumulator`, and bottom-up early-exit weather/thermo accumulators into high-level APIs (`pressure`, `eta`, `height`, `model_level`, `potential_temperature`, `potential_vorticity`, `temperature`, `conservative`, `column_integral`, `thermodynamics`, `weather`, `remap_927`, `sl3d`, `ocean`, and `ocean_cgrid`) with `ResourceBudget` / `OperatorCostProfile` slabbing and OpenIFS parity guards.
+- **Spectral, Helmholtz, Schmidt, LAM/E-zone, Nabla & filter streaming (`#96`, `#100`)**: added `iter_spectral_synthesis_slabs()` and `iter_spectral_wind_synthesis_slabs()` and wired dynamic `chunk_size="auto"` + `ResourceBudget` / `OperatorCostProfile` slabbing across `spectral`, `schmidt`, `lam_ezone`, `operators`, and `filters` (`core`, `spectral`, `frame`), keeping unconstrained contiguous single-pass Rust calls on the zero-overhead monolithic fast path.
+- **Horizontal/CSR streaming, weights I/O, area/surface/masks & unified `.fp` / `api.py` parity (`#101`)**: added row-tiled and two-pass counting CSR assembly (`build_row_tiled_csr`, `chunks_to_csr`, `apply_csr_slabs`) in `fullpos-horizontal`, bounded-chunk streaming FPW/ESMF/SCRIP weights I/O, active `ResourceBudget` / `OperatorCostProfile` + Dask chunked execution across `horizontal`, `conservative`, `gridbox_stats`, `unstructured`, `vector`, `regridder`, `area`, `surface`, and `masks`, plus unified `_FullposAccessorBase` `.fp` accessors (including `ocean_*`, `ocean_sigma_to_depth`, `cgrid_*`, `regrid_zarr`, `plan_stream_regrid`, `stream_regrid`, `interpolate_3d_points`, and `sample_trajectories`) and synced PEP 562 lazy `fullpos.api` exports.
+
+### Performance
+- **Wheel binary footprint reduction & `f64`-kernel de-genericization (`#97`, `#103`)**: enabled `opt-level = "s"` for the PyO3 glue crate `fullpos-py` and consolidated `f32` / `f64` computational inner loops into `f64` core kernels with boundary conversion (shrinking release wheels to **`6.51 MiB`** Windows / **`6.42 MiB`** Linux after `#103`, and **`6.63 MiB`** Linux after `#101`, well below `< 8 MiB`).
+- **Zero-slowdown dynamic streaming & peak `VmHWM` savings (`#99`, `#100`, `#101`, `#106`)**: `W2 IVT f64` reached **1.21× speedup** with **−58.1%** `VmHWM` (`#106`); `F160` `diagnose_ivt` under `resource_budget(max_mem="256MiB")` cut peak `VmHWM` **−58.3%** (`566.7 → 236.3 MiB`, `max_abs=0.0`) (`#99`); `137L F320` `helmholtz_decomposition(chunk_size="auto")` matched/beat monolithic (`5.406 s` vs `5.584 s`, **1.03×**, `max_abs=0.0`) (`#100`); `O128→F128` bilinear CSR and `H32→F64` row-tiled conservative CSR stayed bounded within `256 MiB` at exact `0.0` parity (`#101`).
+
 ## [0.4.1] - 2026-12-09
 
 ### Added
@@ -77,7 +89,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial standalone pure-Rust OpenIFS CY49R1 `FULLPOS` & `ecTrans` release**: shipped zero-dependency binary wheels (`fullpos-core`, `fullpos-horizontal`, `fullpos-spectral`, `fullpos-vertical`, `fullpos-py`) eliminating `gfortran`, `libopenblas`, `libfftw`, `FIAT`, `ecTrans`, and MPI runtime linkage while delivering 10×–62× speedups and up to 94.8% peak `VmHWM` reduction against legacy Fortran baselines.
 
-[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/QianyeSu/FullPos/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/QianyeSu/FullPos/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/QianyeSu/FullPos/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/QianyeSu/FullPos/compare/v0.2.1...v0.3.0

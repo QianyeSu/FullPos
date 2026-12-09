@@ -80,10 +80,20 @@ Basic xarray Regridding
        },
    )
 
-   out = spectral_regrid(ds["t"].isel(time=0), target_grid="O480", chunk_size=64)
+   out = spectral_regrid(ds["t"].isel(time=0), target_grid="O480", chunk_size="auto")
 
-   regridder = Regridder("O320", "O480", chunk_size=64)
+   regridder = Regridder("O320", "O480", chunk_size="auto")
    out2 = regridder.regrid_data_array(ds["t"].isel(time=0))
+
+Explicit integer ``chunk_size`` (e.g. ``chunk_size=64``) and ``slab_dims``
+remain supported alongside the planner-driven ``chunk_size="auto"`` default;
+unconstrained contiguous transforms stay on the zero-overhead monolithic fast
+path, while generator slabbing helpers
+(:func:`~fullpos.iter_spectral_synthesis_slabs` and
+:func:`~fullpos.iter_spectral_wind_synthesis_slabs`) stream large multi-level
+spectral coefficients under tight :class:`~fullpos.ResourceBudget` limits
+across Helmholtz (``helmholtz_decomposition``, ``fpuv2kp``), Schmidt, LAM
+E-zone, Nabla operators, and spectral/frame filters.
 
 Spectral Fit, Synthesis & Wind Synthesis
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

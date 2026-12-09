@@ -2,8 +2,9 @@ Implementation Status
 =====================
 
 This page tracks the implementation and verification boundary of the standalone
-Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.4.1``,
-including vertical/planner/runtime upgrades ``#65–#94``).
+Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.5.0``,
+including vertical/planner/runtime upgrades ``#65–#94`` and dynamic streaming /
+wheel-size / accessor parity upgrades ``#96–#106``).
 
 Current Architecture
 --------------------
@@ -385,3 +386,32 @@ v0.4.1 Configurable Runtime Policy & Thresholds (``#94``)
   :class:`~fullpos.CapeBounds`, :class:`~fullpos.PtypeThresholds`,
   ``storm_deviation``, ``von_karman``, streaming threshold kwargs, and FE Newton
   tolerances (``epsilon``, ``max_epsilon_attempts``, ``quad_newton_max_iters``).
+
+v0.5.0 Dynamic Planner, End-to-End Streaming & Wheel Governance (``#96–#106``)
+-----------------------------------------------------------------------------------
+
+* **Dynamic planner & byte-bounded caches (``#98``, ``#106``)**: added
+  :class:`~fullpos.OperatorCostProfile`, :class:`~fullpos.HardwareSnapshot`,
+  :class:`~fullpos.DataFootprint`, :func:`~fullpos.probe_hardware_snapshot`,
+  and :func:`~fullpos.plan_dynamic_batch_size`, wired :class:`~fullpos.ResourceBudget`
+  and :class:`~fullpos.PlannerPolicy` across all domains with byte-bounded LRU
+  caches and zero-allocation buffer reuse (``1.21x`` speedup and ``-58.1%``
+  ``VmHWM`` on ``W2 IVT f64``).
+* **Wheel size & ``f64`` kernel unification (``#97``, ``#103``)**: applied
+  ``opt-level = "s"`` on ``fullpos-py`` and consolidated inner kernels into
+  ``f64`` while preserving ``f32``/``f64`` external inputs (keeping release
+  wheels compact at ``6.51 MiB`` Windows / ``6.42–6.63 MiB`` Linux ``< 8 MiB``).
+* **Vertical, thermo, weather & ocean streaming (``#99``)**: wired all 10+
+  ``Streaming*Accumulator`` kernels and slabbing across vertical, column,
+  thermodynamic, weather, 927/SL3D, ocean, and Arakawa C-grid APIs (``-58.3%``
+  ``VmHWM`` on ``F160 diagnose_ivt`` under ``max_mem="256MiB"``).
+* **Spectral, Helmholtz, Schmidt, LAM, Nabla & filters (``#96``, ``#100``)**:
+  added generator slabbing (:func:`~fullpos.iter_spectral_synthesis_slabs`,
+  :func:`~fullpos.iter_spectral_wind_synthesis_slabs`) and dynamic
+  ``chunk_size="auto"`` planning while preserving unconstrained monolithic speed
+  (``137L F320`` Helmholtz ``1.03x`` vs monolithic at ``max_abs=0.0``).
+* **Horizontal/CSR, weights I/O, area/surface/masks & ``.fp``/``api.py`` parity (``#101``)**:
+  added row-tiled/two-pass CSR assembly and ``apply_csr_slabs`` in
+  ``fullpos-horizontal``, streaming ``.fpw``/ESMF/SCRIP weights I/O, unified
+  ``.fp`` accessors (including ``ocean_*``, ``cgrid_*``, ``regrid_zarr``,
+  3D trajectories), and synced PEP 562 lazy ``fullpos.api`` exports.

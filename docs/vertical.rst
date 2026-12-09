@@ -605,6 +605,20 @@ per-point heap allocations, periodic longitude wrapping, and across-pole
 Validation Helpers
 ------------------
 
+High-Level Streaming Dispatch & Budget Slabbing (``#99``, ``#106``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+High-level vertical interpolation (``pressure``, ``eta``, ``height``, ``model_level``,
+``potential_temperature``, ``potential_vorticity``, ``temperature``,
+``vertical_conservative_remap``), column/circulation diagnostics (``column_integral``,
+``column_cumsum``, ``diagnose_tcwv``, ``diagnose_ivt``, ``diagnose_column_energy``,
+``mass_streamfunction``, ``vertical_velocity``), severe-weather/thermodynamic
+diagnostics, 927 terrain-following ``remap_model_levels_3d``, and 3D semi-Lagrangian
+``interpolate_3d_points`` / ``sample_trajectories`` automatically route lazy Dask or
+:class:`~fullpos.ResourceBudget`-constrained workloads through the native
+``Streaming*Accumulator`` engines and planner-sized slabbing via
+:class:`~fullpos.OperatorCostProfile` while preserving exact OpenIFS CY49R1 parity.
+
 .. code-block:: bash
 
    python tools/check_vertical_inputs.py model.grib2 surface.grib --levels 100000 85000 50000

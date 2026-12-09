@@ -84,15 +84,27 @@ Bounded-memory streaming, worker-pool planning, and out-of-core Zarr regridding:
    plan = ds.fp.plan_stream_regrid("O480", max_mem="auto")
    streamed = ds.fp.stream_regrid("O480")
 
-Accessor Methods Added for Streaming & Vertical Calculus
---------------------------------------------------------
+Accessor Methods Added for Streaming, Ocean/C-Grid & Parity
+----------------------------------------------------------------
+
+Both :class:`~fullpos.xarray_accessor.FullposDataArrayAccessor` and
+:class:`~fullpos.xarray_accessor.FullposDatasetAccessor` default to dynamic
+``chunk_size="auto"`` planning and forward ``chunks``, ``chunk_size``,
+``auto_stream``, ``max_mem``, and ``num_threads`` consistently without dropping
+``ResourceBudget`` or ``OperatorCostProfile`` constraints:
 
 * **Prefix-free vertical calculus & circulation**: ``column_cumsum``,
   ``mass_streamfunction``, and ``vertical_velocity`` (accepting
   ``constants=``).
-* **Bounded-memory streaming & planning**: ``streaming_column_integral``
-  (``DataArray``), ``streaming_budget`` (``Dataset``), and ``plan_worker_pool``
+* **Bounded-memory streaming, Zarr & planning**: ``streaming_column_integral``
+  (``DataArray``), ``streaming_budget`` (``Dataset``), ``regrid_zarr``,
+  ``plan_stream_regrid``, ``stream_regrid``, and ``plan_worker_pool``
   (auto-deriving ``total_levels`` and ``per_level_bytes`` from ``level_dim=``).
+* **Ocean, Arakawa C-grid & 3D trajectories**: ``ocean_vertical_interpolate``,
+  ``ocean_potential_density``, ``ocean_sigma_to_depth``, ``cgrid_divergence``,
+  ``cgrid_vorticity``, ``cgrid_to_agrid``, ``agrid_to_cgrid``,
+  ``regrid_staggered_vector``, ``interpolate_3d_points``, and
+  ``sample_trajectories``.
 
 Accessor Reference
 ------------------
