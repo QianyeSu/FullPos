@@ -213,9 +213,9 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
     assert tr_str["pressure"].shape == tr_ref["pressure"].shape
     assert np.all(np.isfinite(tr_str["pressure"].values))
 
-    # 2. CAPE/CIN streaming & tight budget (parcel="surface" + auto_stream=True hits StreamingCapeCinAccumulator)
+    # 2. CAPE/CIN streaming & tight budget (parcel="surface" matches OpenIFS FPCINCAPE across all 8 outputs)
     cc_ref = diagnose_cape_cin(
-        ds["t"], ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), parcel="surface"
+        ds["t"], ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), parcel="surface", auto_stream=False
     )
     cc_str = diagnose_cape_cin(
         ds_lazy["t"],
@@ -228,14 +228,20 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
     cc_mem = diagnose_cape_cin(
         ds["t"], ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), parcel="surface", max_mem=512
     )
-    np.testing.assert_allclose(cc_mem["cape"].values, cc_ref["cape"].values, rtol=1e-12)
+    for var_f in ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure"):
+        np.testing.assert_allclose(cc_mem[var_f].values, cc_ref[var_f].values, rtol=rtol, atol=1e-4, equal_nan=True, err_msg=var_f)
+        np.testing.assert_allclose(cc_str[var_f].values, cc_ref[var_f].values, rtol=rtol, atol=1e-4, equal_nan=True, err_msg=var_f)
+    for var_i in ("lcl_level", "lfc_level", "el_level"):
+        np.testing.assert_array_equal(cc_mem[var_i].values, cc_ref[var_i].values, err_msg=var_i)
+        np.testing.assert_array_equal(cc_str[var_i].values, cc_ref[var_i].values, err_msg=var_i)
+
     from fullpos import StreamingCapeCinAccumulator
 
     cape_acc = StreamingCapeCinAccumulator.hybrid(
         ak,
         bk,
         st["sp"].astype(np.float64).reshape(-1),
-        top_pressure_pa=10000.0,
+        top_pressure_pa=0.0,
         input_itemsize=np.dtype(dtype).itemsize,
     )
     t_flat = np.ascontiguousarray(st["t"].transpose(0, 2, 3, 1).reshape(-1, 16), dtype=dtype)
@@ -243,8 +249,13 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
     for ks, ke in ((12, 16), (8, 12), (4, 8), (0, 4)):
         if cape_acc.update(ks, ke, t_flat[:, ks:ke], q_flat[:, ks:ke]):
             break
-    cape_acc_res = np.asarray(cape_acc.finalize(consume=True)["cape"], dtype=dtype).reshape(st["sp"].shape)
-    np.testing.assert_allclose(cc_str["cape"].values, cape_acc_res, rtol=rtol, atol=1e-4)
+    cape_acc_res = cape_acc.finalize(consume=True)
+    for var_f in ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure"):
+        got_v = np.asarray(cape_acc_res[var_f], dtype=dtype).reshape(st["sp"].shape)
+        np.testing.assert_allclose(got_v, cc_ref[var_f].values, rtol=rtol, atol=1e-4, equal_nan=True, err_msg=var_f)
+    for var_i in ("lcl_level", "lfc_level", "el_level"):
+        got_i = np.asarray(cape_acc_res[var_i], dtype=np.int32).reshape(st["sp"].shape)
+        np.testing.assert_array_equal(got_i, cc_ref[var_i].values, err_msg=var_i)
 
     # 3. SRH exact early-exit streaming
     orog_da = xr.DataArray(st["orog"], dims=("y", "x"))

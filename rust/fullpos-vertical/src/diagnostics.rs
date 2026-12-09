@@ -395,7 +395,7 @@ fn foew_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
 
 /// Inlineable `<= 2 ULP` `FOEW(t, delta)` using [`fast_ln_f64`] and [`fast_exp_f64`] (zero `libm` calls).
 #[inline(always)]
-fn fast_foew_f64_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
+pub(crate) fn fast_foew_f64_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
     let t_safe = t.max(1.0);
     let ln_t = fast_ln_f64(t_safe);
     fast_exp_f64(ln_foew_from_lnt_with_tc(t_safe, ln_t, delta, thermo))
@@ -3411,25 +3411,25 @@ fn prepare_cape_col_env(
 
 /// Mutable state of an ascending parcel in `FPCINCAPE`.
 #[derive(Clone, Copy)]
-struct CapeParcelState {
-    zt: f64,
-    zqv: f64,
+pub(crate) struct CapeParcelState {
+    pub(crate) zt: f64,
+    pub(crate) zqv: f64,
     /// Exact saturation specific humidity `foqs(foew(zt) / prp[k])` carried from the previous
     /// level's converged ascent step (or `zqsenv[ilevst-1]` at launch), eliminating redundant
     /// `FOEW` evaluations with zero precision loss.
-    cached_zqs: Option<f64>,
-    pcape: f64,
-    pcin: f64,
-    klcl: i32,
-    kfcl: i32,
-    klnb: i32,
-    iprevious_null_zrt: i32,
-    zqscl: f64,
+    pub(crate) cached_zqs: Option<f64>,
+    pub(crate) pcape: f64,
+    pub(crate) pcin: f64,
+    pub(crate) klcl: i32,
+    pub(crate) kfcl: i32,
+    pub(crate) klnb: i32,
+    pub(crate) iprevious_null_zrt: i32,
+    pub(crate) zqscl: f64,
 }
 
 impl CapeParcelState {
     #[inline(always)]
-    fn new(zt: f64, zqv: f64, cached_zqs: Option<f64>, zqscl: f64) -> Self {
+    pub(crate) fn new(zt: f64, zqv: f64, cached_zqs: Option<f64>, zqscl: f64) -> Self {
         Self {
             zt,
             zqv,
@@ -3445,7 +3445,7 @@ impl CapeParcelState {
     }
 
     #[inline(always)]
-    fn finalize(self, cfg: &CapeConfig) -> (f64, f64, i32, i32, i32) {
+    pub(crate) fn finalize(self, cfg: &CapeConfig) -> (f64, f64, i32, i32, i32) {
         let zbincape = fortran_step(self.pcape - cfg.gcapemin);
         let pcin = zbincape * cfg.gcinmax.min(self.pcin) + (1.0 - zbincape) * cfg.gmiscinv;
         (self.pcape, pcin, self.klcl, self.kfcl, self.klnb)
@@ -3554,22 +3554,22 @@ fn fpcincape_supersat_newton_4(
     }
 }
 
-/// Scalar undiluted adiabatic ascent from level `k` (`jlev`) to `k - 1` (`jlev - 1`).
+/// Shared point-level undiluted parcel ascent step across monolithic `FPCINCAPE` and streaming `StreamingCapeCinAccumulator`.
 #[inline(always)]
-fn fpcincape_ascent_scalar_undiluted(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fpcincape_ascent_point_undiluted(
     st: &mut CapeParcelState,
     is_sat: bool,
-    k: usize,
+    inv_p_prev: f64,
+    zlog: f64,
+    foew_tmin: f64,
     ncapeiter: usize,
-    scratch: &CapeColScratch,
     bounds: &CapeBounds,
     thermo: &CustomThermo,
 ) {
     let zt1 = st.zt;
     let zqv1 = st.zqv;
     let mut zzt = zt1;
-    let zlog = scratch.zlog_up[k];
-    let inv_p_prev = scratch.inv_prp[k - 1];
 
     if is_sat {
         let zdelarg = fortran_step(thermo.t_ref() - zt1);
@@ -3577,7 +3577,7 @@ fn fpcincape_ascent_scalar_undiluted(
         let l_base = thermo.lv() + zdelarg * RLMLT;
         let l_slope = (thermo.cp_vapor() - thermo.c_liquid()) + zdelarg * (thermo.c_liquid() - RCS);
         if zlog < 0.0 && zt1 == bounds.t_min {
-            let qsat_tmin = foqs_with_tc(scratch.foew_tmin * inv_p_prev, *thermo);
+            let qsat_tmin = foqs_with_tc(foew_tmin * inv_p_prev, *thermo);
             let zrdlog_tmin = thermo.r_moist(qsat_tmin) * zlog;
             let zl_tmin = l_base + l_slope * (bounds.t_min - thermo.t_ref());
             if zl_tmin * (qsat_tmin - zqv1) - bounds.t_min * zrdlog_tmin >= 0.0 {
@@ -3614,7 +3614,7 @@ fn fpcincape_ascent_scalar_undiluted(
             }
             zzt = zzt_new;
             if zlog < 0.0 && zzt == bounds.t_min {
-                let qsat_tmin = foqs_with_tc(scratch.foew_tmin * inv_p_prev, *thermo);
+                let qsat_tmin = foqs_with_tc(foew_tmin * inv_p_prev, *thermo);
                 let zrdlog_tmin = thermo.r_moist(qsat_tmin) * zlog;
                 let zcp_tmin = thermo.cp_dry() * (1.0 - qsat_tmin) + thermo.cp_vapor() * qsat_tmin;
                 let zl_tmin = l_base + l_slope * (bounds.t_min - thermo.t_ref());
@@ -3639,7 +3639,7 @@ fn fpcincape_ascent_scalar_undiluted(
         st.cached_zqs = Some(qsat_next);
     } else {
         if zlog < 0.0 && zt1 == bounds.t_min {
-            let qsat_tmin = foqs_with_tc(scratch.foew_tmin * inv_p_prev, *thermo);
+            let qsat_tmin = foqs_with_tc(foew_tmin * inv_p_prev, *thermo);
             st.zt = bounds.t_min;
             st.cached_zqs = Some(qsat_tmin);
             return;
@@ -3661,7 +3661,7 @@ fn fpcincape_ascent_scalar_undiluted(
             }
             zzt = zzt_new;
             if zlog < 0.0 && zzt == bounds.t_min {
-                let qsat_tmin = foqs_with_tc(scratch.foew_tmin * inv_p_prev, *thermo);
+                let qsat_tmin = foqs_with_tc(foew_tmin * inv_p_prev, *thermo);
                 let zrdlog_tmin = thermo.r_moist(qsat_tmin) * zlog;
                 let zcp_tmin = thermo.cp_dry() * (1.0 - qsat_tmin) + thermo.cp_vapor() * qsat_tmin;
                 if zcp_tmin * (bounds.t_min - zt1) - bounds.t_min * zrdlog_tmin >= 0.0 {
@@ -3673,6 +3673,104 @@ fn fpcincape_ascent_scalar_undiluted(
         st.zt = zzt;
         // st.zqv unchanged for undiluted dry ascent
         st.cached_zqs = converged_qsat;
+    }
+}
+
+#[inline(always)]
+fn fpcincape_ascent_scalar_undiluted(
+    st: &mut CapeParcelState,
+    is_sat: bool,
+    k: usize,
+    ncapeiter: usize,
+    scratch: &CapeColScratch,
+    bounds: &CapeBounds,
+    thermo: &CustomThermo,
+) {
+    fpcincape_ascent_point_undiluted(
+        st,
+        is_sat,
+        scratch.inv_prp[k - 1],
+        scratch.zlog_up[k],
+        scratch.foew_tmin,
+        ncapeiter,
+        bounds,
+        thermo,
+    );
+}
+
+/// Shared single-level undiluted `FPCINCAPE` buoyancy + ascent update across monolithic and streaming paths.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fpcincape_step_point_undiluted(
+    st: &mut CapeParcelState,
+    jlev: usize,
+    is_launch: bool,
+    do_ascent: bool,
+    inv_p_k: f64,
+    ztv2_k: f64,
+    zrt_env_zdlog_k: f64,
+    zqsenv_k: f64,
+    inv_p_up: f64,
+    zlog_up: f64,
+    foew_tmin: f64,
+    gcapemin: f64,
+    ncapeiter: usize,
+    bounds: &CapeBounds,
+    thermo: &CustomThermo,
+) {
+    let zt_clamped = st.zt.clamp(bounds.t_min, bounds.t_max);
+    let zqs = match st.cached_zqs {
+        Some(qs) if zt_clamped == st.zt => qs,
+        _ => foqs_with_tc(
+            fast_foew_f64_with_tc(
+                zt_clamped,
+                fortran_step(thermo.t_ref() - zt_clamped),
+                thermo,
+            ) * inv_p_k,
+            *thermo,
+        ),
+    };
+    st.zt = zt_clamped;
+    st.zqv = st.zqv.clamp(bounds.q_min, bounds.q_max);
+    let is_sat = st.zqv >= zqs;
+
+    if is_sat && st.zqv > zqs {
+        fpcincape_supersat_newton_scalar(st, inv_p_k, ncapeiter, bounds, thermo);
+    }
+
+    let zrt = if !is_launch {
+        let ztv1 = st.zt * (1.0 + thermo.retv() * st.zqv);
+        (ztv1 / ztv2_k - 1.0) * zrt_env_zdlog_k
+    } else {
+        0.0
+    };
+
+    if is_sat && zrt > 0.0 {
+        st.pcape += zrt;
+    }
+    if st.pcape < gcapemin && zrt < 0.0 {
+        st.pcin += zrt;
+    }
+
+    let jlev_i = jlev as i32;
+    if is_sat && st.klcl == -1 {
+        st.klcl = jlev_i;
+        st.zqscl = zqsenv_k;
+    }
+    if st.pcape > 0.0 && st.kfcl == -1 {
+        st.kfcl = jlev_i;
+    }
+    if zrt <= 0.0 {
+        if jlev_i < st.kfcl && jlev_i < st.iprevious_null_zrt - 1 {
+            st.klnb = jlev_i;
+        }
+        st.iprevious_null_zrt = jlev_i;
+    }
+
+    if do_ascent {
+        fpcincape_ascent_point_undiluted(
+            st, is_sat, inv_p_up, zlog_up, foew_tmin, ncapeiter, bounds, thermo,
+        );
     }
 }
 
@@ -3690,59 +3788,28 @@ fn fpcincape_step_scalar_undiluted(
     thermo: &CustomThermo,
 ) {
     let k = jlev - 1;
-    let zt_clamped = st.zt.clamp(bounds.t_min, bounds.t_max);
-    let inv_p = scratch.inv_prp[k];
-    let zqs = match st.cached_zqs {
-        Some(qs) if zt_clamped == st.zt => qs,
-        _ => foqs_with_tc(
-            fast_foew_f64_with_tc(
-                zt_clamped,
-                fortran_step(thermo.t_ref() - zt_clamped),
-                thermo,
-            ) * inv_p,
-            *thermo,
-        ),
-    };
-    st.zt = zt_clamped;
-    st.zqv = st.zqv.clamp(bounds.q_min, bounds.q_max);
-    let is_sat = st.zqv >= zqs;
-
-    if is_sat && st.zqv > zqs {
-        fpcincape_supersat_newton_scalar(st, inv_p, cfg.ncapeiter, bounds, thermo);
-    }
-
-    let zrt = if !is_launch {
-        let ztv1 = st.zt * (1.0 + thermo.retv() * st.zqv);
-        (ztv1 / scratch.ztv2[k] - 1.0) * scratch.zrt_env_zdlog[k]
+    let (inv_p_up, zlog_up) = if do_ascent {
+        (scratch.inv_prp[k - 1], scratch.zlog_up[k])
     } else {
-        0.0
+        (0.0, 0.0)
     };
-
-    if is_sat && zrt > 0.0 {
-        st.pcape += zrt;
-    }
-    if st.pcape < cfg.gcapemin && zrt < 0.0 {
-        st.pcin += zrt;
-    }
-
-    let jlev_i = jlev as i32;
-    if is_sat && st.klcl == -1 {
-        st.klcl = jlev_i;
-        st.zqscl = scratch.zqsenv[k];
-    }
-    if st.pcape > 0.0 && st.kfcl == -1 {
-        st.kfcl = jlev_i;
-    }
-    if zrt <= 0.0 {
-        if jlev_i < st.kfcl && jlev_i < st.iprevious_null_zrt - 1 {
-            st.klnb = jlev_i;
-        }
-        st.iprevious_null_zrt = jlev_i;
-    }
-
-    if do_ascent {
-        fpcincape_ascent_scalar_undiluted(st, is_sat, k, cfg.ncapeiter, scratch, bounds, thermo);
-    }
+    fpcincape_step_point_undiluted(
+        st,
+        jlev,
+        is_launch,
+        do_ascent,
+        scratch.inv_prp[k],
+        scratch.ztv2[k],
+        scratch.zrt_env_zdlog[k],
+        scratch.zqsenv[k],
+        inv_p_up,
+        zlog_up,
+        scratch.foew_tmin,
+        cfg.gcapemin,
+        cfg.ncapeiter,
+        bounds,
+        thermo,
+    );
 }
 
 /// Compute mixed-layer initial `(zt, zqv)` for `klevst < 0` (`fpcincape.F90:203-227`).

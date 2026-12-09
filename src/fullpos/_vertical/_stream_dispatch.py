@@ -739,9 +739,6 @@ def dispatch_geopotential_interp(
     )
 
     has_q = specific_humidity is not None
-    # Upstream Rust StreamingVerticalInterpAccumulator("ppgeop") omits r_moist(q)
-    # and ctstar adjustment below surface; guard vertical streaming to dry
-    # above-surface calls while still honoring horizontal slabbing under budgets.
     plan = resolve_interp_streaming_plan(
         temperature,
         vdim=hybrid_dim,
@@ -753,7 +750,7 @@ def dispatch_geopotential_interp(
         extra_arrays=(specific_humidity,) if has_q else (),
         operator_name=operator_name,
         has_hydro=True,
-        allow_vertical_stream=not has_q,
+        allow_vertical_stream=True,
     )
     out_shape = tuple(nout if dim == hybrid_dim else temperature.sizes[dim] for dim in temperature.dims)
     selections = list(_leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=plan.lead_chunks))
@@ -770,28 +767,26 @@ def dispatch_geopotential_interp(
         )
         ps_block = _surface_block(surface_pressure, selection)
         orog_block = _surface_block(orography_geopotential, selection)
-        native: np.ndarray | None = None
-        if plan.should_stream and q_block is None:
+        if plan.should_stream:
             tgt_p = target_pressures_fn(selection, t_block, ps_block, q_block, orog_block)
             ps_flat = _flatten_surface_columns(ps_block)
-            if float(np.max(tgt_p)) <= float(np.min(ps_flat)):
-                native = _stream_interp_block(
-                    mode="ppgeop",
-                    ak=ak,
-                    bk=bk,
-                    ps_flat=ps_flat,
-                    target_pressures=tgt_p,
-                    f0_block=t_block,
-                    f1_block=None,
-                    hybrid_dim=hybrid_dim,
-                    work_dtype=out_dtype,
-                    plan=plan,
-                    orog_flat=_flatten_surface_columns(orog_block),
-                    constants=constants,
-                )
-                if height:
-                    native = (np.asarray(native, dtype=np.float64) / g_val).astype(out_dtype, copy=False)
-        if native is None:
+            native = _stream_interp_block(
+                mode="ppgeop",
+                ak=ak,
+                bk=bk,
+                ps_flat=ps_flat,
+                target_pressures=tgt_p,
+                f0_block=t_block,
+                f1_block=q_block,
+                hybrid_dim=hybrid_dim,
+                work_dtype=out_dtype,
+                plan=plan,
+                orog_flat=_flatten_surface_columns(orog_block),
+                constants=constants,
+            )
+            if height:
+                native = (np.asarray(native, dtype=np.float64) / g_val).astype(out_dtype, copy=False)
+        else:
             native = monolithic_fn(t_block, q_block, ps_block, orog_block, selection)
         unflat = _unflatten_output_columns(native, t_block, hybrid_dim, nout)
         if single_chunk:

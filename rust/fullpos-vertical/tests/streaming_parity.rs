@@ -7,20 +7,20 @@ use fullpos_vertical::{
     diagnose_ivt_strided_with_constants, diagnose_srh_hybrid, diagnose_tcwv_strided_with_constants,
     finalize_budget, folh_with_constants, ocean_conservative_remap_depth_strided,
     ocean_potential_density, ocean_vertical_interp_depth_strided,
-    ocean_vertical_interp_isopycnal_strided, ppflev, ppgeop, ppinit, ppq, ppt, ppuv,
-    vertical_velocity_strided, BoundSpec, BudgetConfig, BudgetFormulation, CapeConfig,
-    ColumnIntegralConfig, ConservativeRemapConfig, ConservativeRemapMethod, FreezingCrossingMode,
-    IsopycnalInversionMode, LevelLocation, MergeableAccumulator, OceanDepthMethod, OceanEos,
-    OceanExtrapolateMode, OceanStreamMode, OutOfBoundsPolicy, StormMotionMode,
-    StreamingAccumulator, StreamingBudgetAccumulator, StreamingCapeCinAccumulator,
-    StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
-    StreamingColumnIntegralOutput, StreamingConservativeRemapAccumulator,
-    StreamingFreezingLevelAccumulator, StreamingOceanVerticalAccumulator,
-    StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
-    StreamingVerticalInterpAccumulator, StreamingVerticalVelocityState,
-    StreamingWindGustAccumulator, StridedLayout, SubfreezingMode, SurfaceLayout,
-    ThermodynamicConstants, VerticalCoord, VerticalStreamInterpMode, VerticalVelocityConfig,
-    VerticalVelocityOutput,
+    ocean_vertical_interp_isopycnal_strided, ppflev, ppinit, ppq, ppt, ppuv,
+    pressure_ppgeop_with_constants, vertical_velocity_strided, BoundSpec, BudgetConfig,
+    BudgetFormulation, CapeConfig, ColumnIntegralConfig, ConservativeRemapConfig,
+    ConservativeRemapMethod, FreezingCrossingMode, IsopycnalInversionMode, LevelLocation,
+    MergeableAccumulator, OceanDepthMethod, OceanEos, OceanExtrapolateMode, OceanStreamMode,
+    OutOfBoundsPolicy, StormMotionMode, StreamingAccumulator, StreamingBudgetAccumulator,
+    StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator,
+    StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
+    StreamingConservativeRemapAccumulator, StreamingFreezingLevelAccumulator,
+    StreamingOceanVerticalAccumulator, StreamingPrecipitationTypeAccumulator,
+    StreamingSrhAccumulator, StreamingTropopauseAccumulator, StreamingVerticalInterpAccumulator,
+    StreamingVerticalVelocityState, StreamingWindGustAccumulator, StridedLayout, SubfreezingMode,
+    SurfaceLayout, ThermodynamicConstants, VerticalCoord, VerticalStreamInterpMode,
+    VerticalVelocityConfig, VerticalVelocityOutput,
 };
 
 fn build_l20_hybrid() -> (Vec<f64>, Vec<f64>) {
@@ -615,23 +615,10 @@ fn test_conservative_pp_and_ocean_streaming_parity() {
     let ref_ppt = ppt(&init, &brackets, &t, &tgt_p_2d).unwrap();
     let (ref_u, ref_v) = ppuv(&init, &brackets, &u, &v, &tgt_p_2d).unwrap();
 
-    let mut phi_full = vec![0.0_f64; ncol * nlev];
-    for j in 0..ncol {
-        let ph = &init.presh[j * (nlev + 1)..(j + 1) * (nlev + 1)];
-        let mut pb = orog[j];
-        for k in (0..nlev).rev() {
-            let (lnpr, alph) = if k == 0 && ph[k] <= 0.1 {
-                ((ph[k + 1] / 0.1).ln(), core::f64::consts::LN_2)
-            } else {
-                let lr = (ph[k + 1] / ph[k]).ln();
-                (lr, 1.0 - ph[k] * lr / (ph[k + 1] - ph[k]))
-            };
-            let rt = tc.rd * t[j * nlev + k];
-            phi_full[j * nlev + k] = pb + alph * rt;
-            pb += rt * lnpr;
-        }
-    }
-    let ref_geop = ppgeop(&init, &brackets, &phi_full, &t, &tgt_p_2d).unwrap();
+    let ref_geop = pressure_ppgeop_with_constants(
+        &t, None, ncol, nlev, &ak, &bk, &ps, &orog, &tgt_p, false, &tc,
+    )
+    .unwrap();
 
     for &cl in &[1usize, 4, 16, nlev] {
         let mut a_q = StreamingVerticalInterpAccumulator::new_hybrid(
@@ -1583,23 +1570,10 @@ fn build_pp_reference(
     let ref_ppt = ppt(&init, &brackets, t_flat, &tgt_p_2d).unwrap();
     let (ref_u, ref_v) = ppuv(&init, &brackets, u_flat, v_flat, &tgt_p_2d).unwrap();
 
-    let mut phi_full = vec![0.0_f64; ncol * nlev];
-    for j in 0..ncol {
-        let ph = &init.presh[j * (nlev + 1)..(j + 1) * (nlev + 1)];
-        let mut pb = orog[j];
-        for k in (0..nlev).rev() {
-            let (lnpr, alph) = if k == 0 && ph[k] <= 0.1 {
-                ((ph[k + 1] / 0.1).ln(), core::f64::consts::LN_2)
-            } else {
-                let lr = (ph[k + 1] / ph[k]).ln();
-                (lr, 1.0 - ph[k] * lr / (ph[k + 1] - ph[k]))
-            };
-            let rt = tc.rd * t_flat[j * nlev + k];
-            phi_full[j * nlev + k] = pb + alph * rt;
-            pb += rt * lnpr;
-        }
-    }
-    let ref_geop = ppgeop(&init, &brackets, &phi_full, t_flat, &tgt_p_2d).unwrap();
+    let ref_geop = pressure_ppgeop_with_constants(
+        t_flat, None, ncol, nlev, ak, bk, ps, orog, tgt_p, false, &tc,
+    )
+    .unwrap();
     (ref_ppq, ref_ppt, ref_u, ref_v, ref_geop)
 }
 

@@ -18,6 +18,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Wheel binary footprint reduction & `f64`-kernel de-genericization (`#97`, `#103`)**: enabled `opt-level = "s"` for the PyO3 glue crate `fullpos-py` and consolidated `f32` / `f64` computational inner loops into `f64` core kernels with boundary conversion (shrinking release wheels to **`6.51 MiB`** Windows / **`6.42 MiB`** Linux after `#103`, and **`6.63 MiB`** Linux after `#101`, well below `< 8 MiB`).
 - **Zero-slowdown dynamic streaming & peak `VmHWM` savings (`#99`, `#100`, `#101`, `#106`)**: `W2 IVT f64` reached **1.21× speedup** with **−58.1%** `VmHWM` (`#106`); `F160` `diagnose_ivt` under `resource_budget(max_mem="256MiB")` cut peak `VmHWM` **−58.3%** (`566.7 → 236.3 MiB`, `max_abs=0.0`) (`#99`); `137L F320` `helmholtz_decomposition(chunk_size="auto")` matched/beat monolithic (`5.406 s` vs `5.584 s`, **1.03×**, `max_abs=0.0`) (`#100`); `O128→F128` bilinear CSR and `H32→F64` row-tiled conservative CSR stayed bounded within `256 MiB` at exact `0.0` parity (`#101`).
 
+### Fixed
+- **Exact OpenIFS CY49R1 parity in `PPGEOP` & `FPCINCAPE` streaming (`#113`)**: upgraded `StreamingVerticalInterpAccumulator("ppgeop")` to match `pressure_ppgeop_with_constants` across moist virtual-temperature departures (`R(q) * T - Rd * T_ICAO`), below-surface `CTSTAR` extrapolation (`pt > ps`), and top-level `GPHPRE` handling (`max_rel = 4.21e-15` vs monolithic on `F160`, `−24.3%` `VmHWM` under `resource_budget(max_mem="256MiB")`), and replaced the dry-adiabatic `StreamingCapeCinAccumulator` proxy with shared moist-adiabatic Newton `fpcincape_step_point_undiluted` / `fpcincape_ascent_point_undiluted` ascent returning `lcl_level`, `lfc_level`, and `el_level` at exact `0.000e+00` bit-level parity across all 8 CAPE/CIN outputs.
+
 ## [0.4.1] - 2026-12-09
 
 ### Added

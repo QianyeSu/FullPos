@@ -10,9 +10,12 @@
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::constants::ThermodynamicConstants;
-use crate::diagnostics::{CapeCinResult, CapeConfig, SrhResult, StormMotionMode, TropopauseResult};
-use crate::fast_math::{fast_exp_f64, fast_ln_f64};
+use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::diagnostics::{
+    fast_foew_f64_with_tc, fortran_step, fpcincape_step_point_undiluted, CapeBounds, CapeCinResult,
+    CapeConfig, CapeParcelState, SrhResult, StormMotionMode, TropopauseResult,
+};
+use crate::fast_math::{fast_exp_f64, fast_ln_f64, foqs_with_tc};
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, take_or_clone_vec, ChunkSeamState,
@@ -2255,19 +2258,30 @@ impl StreamingPrecipitationTypeAccumulator {
     }
 }
 
-/// Bottom-up CAPE/CIN streaming accumulator with early exit above `top_pressure_pa`.
+/// Bottom-up CAPE/CIN streaming accumulator with exact OpenIFS `FPCINCAPE` parity
+/// and optional early exit above `top_pressure_pa`.
 #[derive(Debug, Clone)]
 pub struct StreamingCapeCinAccumulator {
     ncol: usize,
     nlev: usize,
     config: CapeConfig,
+    bounds: CapeBounds,
     top_pressure_pa: f64,
     hydro: HydrostaticStreamState,
     seam: ChunkSeamState,
-    parcel_theta_e: Vec<f64>,
+    zt: Vec<f64>,
+    zqv: Vec<f64>,
+    cached_zqs: Vec<f64>,
+    prev_zlog: Vec<f64>,
     cape: Vec<f64>,
     cin: Vec<f64>,
-    prev_z: Vec<f64>,
+    klcl: Vec<i32>,
+    kfcl: Vec<i32>,
+    klnb: Vec<i32>,
+    iprevious_null_zrt: Vec<i32>,
+    lcl_pressure: Vec<f64>,
+    lfc_pressure: Vec<f64>,
+    el_pressure: Vec<f64>,
     has_parcel: Vec<u8>,
     input_itemsize: usize,
     consumed: bool,
@@ -2285,6 +2299,8 @@ impl StreamingCapeCinAccumulator {
         constants: ThermodynamicConstants,
         input_itemsize: usize,
     ) -> Result<Self> {
+        let bounds = CapeBounds::from_runtime_config();
+        bounds.validate()?;
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, orog, constants)?;
         let ncol = hydro.ncol();
         let nlev = hydro.nlev();
@@ -2294,13 +2310,23 @@ impl StreamingCapeCinAccumulator {
             ncol,
             nlev,
             config,
+            bounds,
             top_pressure_pa,
             hydro,
             seam,
-            parcel_theta_e: vec![f64::NAN; ncol],
+            zt: vec![f64::NAN; ncol],
+            zqv: vec![f64::NAN; ncol],
+            cached_zqs: vec![f64::NAN; ncol],
+            prev_zlog: vec![0.0; ncol],
             cape: vec![0.0; ncol],
             cin: vec![0.0; ncol],
-            prev_z: vec![f64::NAN; ncol],
+            klcl: vec![-1; ncol],
+            kfcl: vec![-1; ncol],
+            klnb: vec![-1; ncol],
+            iprevious_null_zrt: vec![999_999; ncol],
+            lcl_pressure: vec![f64::NAN; ncol],
+            lfc_pressure: vec![f64::NAN; ncol],
+            el_pressure: vec![f64::NAN; ncol],
             has_parcel: vec![0; ncol],
             input_itemsize,
             consumed: false,
@@ -2309,7 +2335,7 @@ impl StreamingCapeCinAccumulator {
 
     /// Ingest bottom-up `(t_chunk, q_chunk)` for `[k_start, k_stop)` in `(n_outer, chunk_levels, n_inner)` order.
     ///
-    /// Returns `Ok(true)` once all columns ascend above `top_pressure_pa` (early exit).
+    /// Returns `Ok(true)` once all columns ascend above `top_pressure_pa` (or reach `ntcvim`).
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -2351,40 +2377,63 @@ impl StreamingCapeCinAccumulator {
         }
         let ncol = self.ncol;
         let top_pressure_pa = self.top_pressure_pa;
+        let ntcvim = self.config.ntcvim.clamp(1, self.nlev);
+        let ncapeiter = self.config.ncapeiter;
+        let gcapemin = self.config.gcapemin;
+        let bounds = self.bounds;
         let Self {
             hydro,
             seam,
-            parcel_theta_e,
+            zt,
+            zqv,
+            cached_zqs,
+            prev_zlog,
             cape,
             cin,
-            prev_z,
+            klcl,
+            kfcl,
+            klnb,
+            iprevious_null_zrt,
+            lcl_pressure,
+            lfc_pressure,
+            el_pressure,
             has_parcel,
             ..
         } = self;
 
         let hparts = hydro.update_parts_mut();
-        let constants = hparts.constants;
-        let top_pressure = constants.effective_top_pressure();
-        let inv_g = 1.0 / constants.g;
+        let thermo = hparts.constants.into_effective_custom()?;
+        let foew_tmin = fast_foew_f64_with_tc(bounds.t_min, 1.0, &thermo);
         let ak = hparts.ak;
         let bk = hparts.bk;
         let ps = hparts.ps;
-        let has_zero_top = hparts.has_zero_top;
         let sm = seam.split_mut();
         let ctx = CapeCinStepCtx {
             top_pressure_pa,
-            has_zero_top,
-            top_pressure,
-            inv_g,
-            constants,
+            ntcvim,
+            ncapeiter,
+            gcapemin,
+            foew_tmin,
+            bounds,
+            thermo,
+            ak,
+            bk,
         };
 
         let newly_done = CapeCinTile {
-            phi_half: hparts.phi_half,
-            parcel_theta_e,
+            zt,
+            zqv,
+            cached_zqs,
+            prev_zlog,
             cape,
             cin,
-            prev_z,
+            klcl,
+            kfcl,
+            klnb,
+            iprevious_null_zrt,
+            lcl_pressure,
+            lfc_pressure,
+            el_pressure,
             has_parcel,
             done: sm.done,
         }
@@ -2405,11 +2454,9 @@ impl StreamingCapeCinAccumulator {
                     let off = j * chunk_levels;
                     for lk in (0..chunk_levels).rev() {
                         let k_glob = k_start + lk;
-                        let p0 = ak[k_glob] + bk[k_glob] * ps_j;
-                        let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                         let tk = t_chunk.get_f64(off + lk);
-                        let qk = q_chunk.get_f64(off + lk).max(0.0);
-                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), tk, qk) {
+                        let qk = q_chunk.get_f64(off + lk);
+                        if tile.step_col(lj, &ctx, k_glob, ps_j, tk, qk) {
                             tile_done += 1;
                             break;
                         }
@@ -2433,10 +2480,6 @@ impl StreamingCapeCinAccumulator {
                         break;
                     }
                     let k_glob = k_start + lk;
-                    let a0 = ak[k_glob];
-                    let b0 = bk[k_glob];
-                    let a1 = ak[k_glob + 1];
-                    let b1 = bk[k_glob + 1];
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
                     let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
                     let q_row = read_tile_row_f64(q_chunk, row_off, tile_cols, &mut q_scratch);
@@ -2444,12 +2487,7 @@ impl StreamingCapeCinAccumulator {
                         if tile.done[lj] != 0 {
                             continue;
                         }
-                        let ps_j = ps_row[lj];
-                        let p0 = a0 + b0 * ps_j;
-                        let p1 = a1 + b1 * ps_j;
-                        let tk = t_row[lj];
-                        let qk = q_row[lj].max(0.0);
-                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), tk, qk) {
+                        if tile.step_col(lj, &ctx, k_glob, ps_row[lj], t_row[lj], q_row[lj]) {
                             tile_done += 1;
                             active_cols -= 1;
                         }
@@ -2466,21 +2504,33 @@ impl StreamingCapeCinAccumulator {
 }
 
 define_weather_tile!(CapeCinTile, {
-    phi_half: f64,
-    parcel_theta_e: f64,
+    zt: f64,
+    zqv: f64,
+    cached_zqs: f64,
+    prev_zlog: f64,
     cape: f64,
     cin: f64,
-    prev_z: f64,
+    klcl: i32,
+    kfcl: i32,
+    klnb: i32,
+    iprevious_null_zrt: i32,
+    lcl_pressure: f64,
+    lfc_pressure: f64,
+    el_pressure: f64,
     has_parcel: u8,
     done: u8,
 });
 
-struct CapeCinStepCtx {
+struct CapeCinStepCtx<'a> {
     top_pressure_pa: f64,
-    has_zero_top: bool,
-    top_pressure: f64,
-    inv_g: f64,
-    constants: ThermodynamicConstants,
+    ntcvim: usize,
+    ncapeiter: usize,
+    gcapemin: f64,
+    foew_tmin: f64,
+    bounds: CapeBounds,
+    thermo: CustomThermo,
+    ak: &'a [f64],
+    bk: &'a [f64],
 }
 
 impl CapeCinTile<'_> {
@@ -2488,40 +2538,107 @@ impl CapeCinTile<'_> {
     fn step_col(
         &mut self,
         lj: usize,
-        ctx: &CapeCinStepCtx,
+        ctx: &CapeCinStepCtx<'_>,
         k_glob: usize,
-        p_pair: (f64, f64),
+        ps_j: f64,
         tk: f64,
         qk: f64,
     ) -> bool {
-        let (p0, p1) = p_pair;
-        let pf = 0.5 * (p0 + p1);
-        let (lnpr, alph) =
-            weather_gphpre_layer(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
-        let rt = (ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * qk) * tk;
-        let z_k = (self.phi_half[lj] + alph * rt) * ctx.inv_g;
-        self.phi_half[lj] += rt * lnpr;
-
-        if self.has_parcel[lj] == 0 {
-            let theta_e = tk
-                * (100_000.0 / pf).powf(ctx.constants.rd / ctx.constants.cp_dry)
-                * (ctx.constants.lv * qk / (ctx.constants.cp_dry * tk.max(150.0))).exp();
-            self.parcel_theta_e[lj] = theta_e;
-            self.has_parcel[lj] = 1;
-        } else if self.prev_z[lj].is_finite() {
-            let dz = (z_k - self.prev_z[lj]).max(0.0);
-            let t_env_v = tk * (1.0 + ctx.constants.retv * qk);
-            let t_par_approx = self.parcel_theta_e[lj]
-                * (pf / 100_000.0).powf(ctx.constants.rd / ctx.constants.cp_dry);
-            let buoy = ctx.constants.g * (t_par_approx - t_env_v) / t_env_v.max(100.0);
-            if buoy > 0.0 {
-                self.cape[lj] += buoy * dz;
-            } else if self.cape[lj] == 0.0 {
-                self.cin[lj] += buoy * dz;
-            }
+        if k_glob < ctx.ntcvim {
+            self.done[lj] = 1;
+            return true;
         }
-        self.prev_z[lj] = z_k;
-        if pf < ctx.top_pressure_pa {
+        let p0 = ctx.ak[k_glob] + ctx.bk[k_glob] * ps_j;
+        let p1 = ctx.ak[k_glob + 1] + ctx.bk[k_glob + 1] * ps_j;
+        let pf = 0.5 * (p0 + p1);
+        let inv_p = 1.0 / pf;
+        let tk_cl = tk.clamp(ctx.bounds.t_min, ctx.bounds.t_max);
+        let qk_cl = qk.clamp(ctx.bounds.q_min, ctx.bounds.q_max);
+
+        let is_launch = self.has_parcel[lj] == 0;
+        let mut st = if is_launch {
+            let zqs0 = foqs_with_tc(
+                fast_foew_f64_with_tc(tk_cl, fortran_step(ctx.thermo.t_ref() - tk_cl), &ctx.thermo)
+                    * inv_p,
+                ctx.thermo,
+            );
+            self.has_parcel[lj] = 1;
+            CapeParcelState::new(tk_cl, qk_cl, Some(zqs0), zqs0)
+        } else {
+            let cached = if self.cached_zqs[lj].is_nan() {
+                None
+            } else {
+                Some(self.cached_zqs[lj])
+            };
+            CapeParcelState {
+                zt: self.zt[lj],
+                zqv: self.zqv[lj],
+                cached_zqs: cached,
+                pcape: self.cape[lj],
+                pcin: self.cin[lj],
+                klcl: self.klcl[lj],
+                kfcl: self.kfcl[lj],
+                klnb: self.klnb[lj],
+                iprevious_null_zrt: self.iprevious_null_zrt[lj],
+                zqscl: 0.0,
+            }
+        };
+
+        let ztv2_k = tk_cl * (1.0 + ctx.thermo.retv() * qk_cl);
+        let zrt_env_zdlog_k = if is_launch {
+            0.0
+        } else {
+            ctx.thermo.r_moist(qk_cl) * tk_cl * (-self.prev_zlog[lj])
+        };
+        let stop_here =
+            (k_glob == ctx.ntcvim) || (ctx.top_pressure_pa > 0.0 && pf < ctx.top_pressure_pa);
+        let (inv_p_up, zlog_up) = if !stop_here {
+            let pf_up = 0.5 * ((ctx.ak[k_glob - 1] + ctx.bk[k_glob - 1] * ps_j) + p0);
+            (1.0 / pf_up, fast_ln_f64(pf_up / pf))
+        } else {
+            (0.0, 0.0)
+        };
+
+        let prev_klcl = st.klcl;
+        let prev_kfcl = st.kfcl;
+        let prev_klnb = st.klnb;
+        fpcincape_step_point_undiluted(
+            &mut st,
+            k_glob + 1,
+            is_launch,
+            !stop_here,
+            inv_p,
+            ztv2_k,
+            zrt_env_zdlog_k,
+            0.0,
+            inv_p_up,
+            zlog_up,
+            ctx.foew_tmin,
+            ctx.gcapemin,
+            ctx.ncapeiter,
+            &ctx.bounds,
+            &ctx.thermo,
+        );
+        if st.klcl != prev_klcl && st.klcl >= 1 {
+            self.lcl_pressure[lj] = pf;
+        }
+        if st.kfcl != prev_kfcl && st.kfcl >= 1 {
+            self.lfc_pressure[lj] = pf;
+        }
+        if st.klnb != prev_klnb && st.klnb >= 1 {
+            self.el_pressure[lj] = pf;
+        }
+        self.zt[lj] = st.zt;
+        self.zqv[lj] = st.zqv;
+        self.cached_zqs[lj] = st.cached_zqs.unwrap_or(f64::NAN);
+        self.prev_zlog[lj] = zlog_up;
+        self.cape[lj] = st.pcape;
+        self.cin[lj] = st.pcin;
+        self.klcl[lj] = st.klcl;
+        self.kfcl[lj] = st.kfcl;
+        self.klnb[lj] = st.klnb;
+        self.iprevious_null_zrt[lj] = st.iprevious_null_zrt;
+        if stop_here {
             self.done[lj] = 1;
             return true;
         }
@@ -2530,18 +2647,70 @@ impl CapeCinTile<'_> {
 }
 
 impl StreamingCapeCinAccumulator {
-    fn build_cape_result(ncol: usize, cape: Vec<f64>, cin: Vec<f64>) -> CapeCinResult<f64> {
+    fn clamp_cin(&self, cape: &[f64], raw_cin: &[f64]) -> Vec<f64> {
+        let gcapemin = self.config.gcapemin;
+        let gcinmax = self.config.gcinmax;
+        let gmiscinv = self.config.gmiscinv;
+        raw_cin
+            .iter()
+            .zip(cape.iter())
+            .map(|(&ci, &ca)| {
+                let zbincape = fortran_step(ca - gcapemin);
+                zbincape * gcinmax.min(ci) + (1.0 - zbincape) * gmiscinv
+            })
+            .collect()
+    }
+
+    fn build_cape_result(&mut self, consume: bool) -> CapeCinResult<f64> {
+        let cape = take_or_clone_vec(&mut self.cape, consume);
+        let cin = if consume {
+            let raw = std::mem::take(&mut self.cin);
+            self.clamp_cin(&cape, &raw)
+        } else {
+            self.clamp_cin(&cape, &self.cin)
+        };
+        let mut lcl_level = take_or_clone_vec(&mut self.klcl, consume);
+        let mut lfc_level = take_or_clone_vec(&mut self.kfcl, consume);
+        let mut el_level = take_or_clone_vec(&mut self.klnb, consume);
+        let mut lcl_pressure = take_or_clone_vec(&mut self.lcl_pressure, consume);
+        let mut lfc_pressure = take_or_clone_vec(&mut self.lfc_pressure, consume);
+        let mut el_pressure = take_or_clone_vec(&mut self.el_pressure, consume);
+        if consume {
+            drop(std::mem::take(&mut self.zt));
+            drop(std::mem::take(&mut self.zqv));
+            drop(std::mem::take(&mut self.cached_zqs));
+            drop(std::mem::take(&mut self.prev_zlog));
+            drop(std::mem::take(&mut self.iprevious_null_zrt));
+            drop(std::mem::take(&mut self.has_parcel));
+            self.hydro.release_working_buffers();
+            self.consumed = true;
+        }
+        // Normalize invalid -1 levels cleanly if any
+        for idx in 0..self.ncol {
+            if lcl_level[idx] < 1 {
+                lcl_level[idx] = -1;
+                lcl_pressure[idx] = f64::NAN;
+            }
+            if lfc_level[idx] < 1 {
+                lfc_level[idx] = -1;
+                lfc_pressure[idx] = f64::NAN;
+            }
+            if el_level[idx] < 1 {
+                el_level[idx] = -1;
+                el_pressure[idx] = f64::NAN;
+            }
+        }
         CapeCinResult {
             cape,
             cin,
-            lcl_level: vec![-1; ncol],
-            lfc_level: vec![-1; ncol],
-            el_level: vec![-1; ncol],
-            lcl_pressure: vec![f64::NAN; ncol],
-            lfc_pressure: vec![f64::NAN; ncol],
-            el_pressure: vec![f64::NAN; ncol],
-            tcvs: vec![0.0; ncol],
-            mlcape: vec![0.0; ncol],
+            lcl_level,
+            lfc_level,
+            el_level,
+            lcl_pressure,
+            lfc_pressure,
+            el_pressure,
+            tcvs: vec![0.0; self.ncol],
+            mlcape: vec![0.0; self.ncol],
         }
     }
 }
@@ -2550,7 +2719,8 @@ impl StreamingAccumulator for StreamingCapeCinAccumulator {
     type Output = CapeCinResult<f64>;
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate> {
-        let state_bytes = ((self.ncol * 4) as u64) * 8
+        let state_bytes = ((self.ncol * 9) as u64) * 8
+            + ((self.ncol * 4) as u64) * 4
             + self.has_parcel.len() as u64
             + self.hydro.memory_bytes()
             + self.seam.memory_bytes();
@@ -2572,40 +2742,128 @@ impl StreamingAccumulator for StreamingCapeCinAccumulator {
     fn reset(&mut self) {
         self.hydro.reset();
         self.seam.reset();
-        reset_vec_with(&mut self.parcel_theta_e, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.zt, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.zqv, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.cached_zqs, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.prev_zlog, self.ncol, 0.0);
         reset_vec_with(&mut self.cape, self.ncol, 0.0);
         reset_vec_with(&mut self.cin, self.ncol, 0.0);
-        reset_vec_with(&mut self.prev_z, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.klcl, self.ncol, -1);
+        reset_vec_with(&mut self.kfcl, self.ncol, -1);
+        reset_vec_with(&mut self.klnb, self.ncol, -1);
+        reset_vec_with(&mut self.iprevious_null_zrt, self.ncol, 999_999);
+        reset_vec_with(&mut self.lcl_pressure, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.lfc_pressure, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.el_pressure, self.ncol, f64::NAN);
         reset_vec_with(&mut self.has_parcel, self.ncol, 0);
         self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
-        let _ = self.config;
-        Ok(Self::build_cape_result(
-            self.ncol,
-            self.cape.clone(),
-            self.cin.clone(),
-        ))
+        let mut cloned = self.clone();
+        Ok(cloned.build_cape_result(false))
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
-        let _ = self.config;
-        let out = Self::build_cape_result(
-            self.ncol,
-            take_or_clone_vec(&mut self.cape, consume),
-            take_or_clone_vec(&mut self.cin, consume),
-        );
-        if consume {
-            drop(std::mem::take(&mut self.parcel_theta_e));
-            drop(std::mem::take(&mut self.prev_z));
-            drop(std::mem::take(&mut self.has_parcel));
-            self.hydro.release_working_buffers();
-            self.consumed = true;
+        Ok(self.build_cape_result(consume))
+    }
+}
+
+#[cfg(test)]
+mod capecin_parity_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_capecin_matches_fpcincape_exact() {
+        let nlev = 16usize;
+        let ncol = 4usize;
+        let mut ak = vec![0.0_f64; nlev + 1];
+        let mut bk = vec![0.0_f64; nlev + 1];
+        for k in 0..=nlev {
+            let frac = k as f64 / nlev as f64;
+            ak[k] = 18_000.0 * frac * (1.0 - frac);
+            bk[k] = frac * frac;
         }
-        Ok(out)
+        let ps = vec![101_325.0, 100_500.0, 99_200.0, 96_000.0];
+        let mut t = vec![0.0_f64; ncol * nlev];
+        let mut q = vec![0.0_f64; ncol * nlev];
+        let mut p3d = vec![0.0_f64; ncol * nlev];
+        for j in 0..ncol {
+            for k in 0..nlev {
+                let frac = k as f64 / (nlev - 1) as f64;
+                let p0 = ak[k] + bk[k] * ps[j];
+                let p1 = ak[k + 1] + bk[k + 1] * ps[j];
+                p3d[j * nlev + k] = 0.5 * (p0 + p1);
+                // Unstable moist boundary layer below cooler aloft profile
+                t[j * nlev + k] = 205.0 + 96.0 * frac + (j as f64) * 0.7;
+                q[j * nlev + k] = if k >= nlev - 3 {
+                    0.017 - 0.001 * (j as f64)
+                } else {
+                    1.0e-4 + 0.008 * frac.powi(3)
+                };
+            }
+        }
+        let tc = ThermodynamicConstants::default();
+        let cfg = CapeConfig::default();
+        let mono = crate::diagnostics::fpcincape_with_config_and_bounds(
+            &t,
+            &q,
+            &p3d,
+            ncol,
+            nlev,
+            false,
+            nlev as i32,
+            &cfg,
+            Some(&tc),
+            &CapeBounds::default(),
+        )
+        .expect("fpcincape mono");
+
+        let mut acc = StreamingCapeCinAccumulator::new_hybrid(&ak, &bk, &ps, None, cfg, 0.0, tc, 8)
+            .expect("capecin acc");
+        for &(ks, ke) in &[(12usize, 16usize), (8, 12), (4, 8), (0, 4)] {
+            let cl = ke - ks;
+            let mut t_c = vec![0.0_f64; ncol * cl];
+            let mut q_c = vec![0.0_f64; ncol * cl];
+            for j in 0..ncol {
+                t_c[j * cl..(j + 1) * cl].copy_from_slice(&t[j * nlev + ks..j * nlev + ke]);
+                q_c[j * cl..(j + 1) * cl].copy_from_slice(&q[j * nlev + ks..j * nlev + ke]);
+            }
+            if acc
+                .update_chunk(ks, ke, &t_c, &q_c, ncol, 1)
+                .expect("update")
+            {
+                break;
+            }
+        }
+        let got_clone = acc.finalize().expect("idempotent finalize");
+        let got = acc.finalize_with_consume(true).expect("consume finalize");
+        assert_eq!(got_clone.lcl_level, got.lcl_level);
+        assert_eq!(got.lcl_level, mono.lcl_level);
+        assert_eq!(got.lfc_level, mono.lfc_level);
+        assert_eq!(got.el_level, mono.el_level);
+        for (a, b) in got.cape.iter().zip(mono.cape.iter()) {
+            assert!((a - b).abs() <= 1e-11, "cape diff {} vs {}", a, b);
+        }
+        for (a, b) in got.cin.iter().zip(mono.cin.iter()) {
+            assert!((a - b).abs() <= 1e-11, "cin diff {} vs {}", a, b);
+        }
+        for ((a, b), name) in got
+            .lcl_pressure
+            .iter()
+            .zip(mono.lcl_pressure.iter())
+            .chain(got.lfc_pressure.iter().zip(mono.lfc_pressure.iter()))
+            .chain(got.el_pressure.iter().zip(mono.el_pressure.iter()))
+            .zip(std::iter::repeat("pressure"))
+        {
+            if b.is_nan() {
+                assert!(a.is_nan(), "{name} expected NaN got {a}");
+            } else {
+                assert!((a - b).abs() <= 1e-11, "{name} diff {a} vs {b}");
+            }
+        }
     }
 }
 

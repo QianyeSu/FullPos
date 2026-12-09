@@ -6,7 +6,7 @@
 //! - [`StreamingOceanVerticalAccumulator`]: ocean conservative depth, linear/PCHIP depth, and
 //!   isopycnal cross-chunk streaming using `ChunkSeamState`.
 
-use fullpos_core::constants::RDTDZ1;
+use fullpos_core::constants::{RDTDZ1, RHYDR0};
 use fullpos_core::runtime_config::stream_tile_cols;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
@@ -25,8 +25,8 @@ use crate::pp_chain::{
     ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc, ppsta_point_with_tc, should_parallelize,
 };
 use crate::stream_state::{
-    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, ChunkSeamState,
-    HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    ensure_not_consumed, reset_vec_with, ChunkSeamState, HydrostaticStreamState, StreamDirection,
+    StreamingAccumulator, StreamingMemoryEstimate,
 };
 
 trait FloatReader: Sync {
@@ -2367,6 +2367,7 @@ fn eval_bottom_point(
     v1_k: f64,
     phi_k: f64,
     zfldf_k: f64,
+    pf_bot: f64,
     psurf: f64,
     ln_psurf: f64,
     ln_pbot: f64,
@@ -2398,15 +2399,17 @@ fn eval_bottom_point(
                 let (_, zstzp) = ppsta_icao_point_with_tc(pt, lnp, icao_zp, thermo);
                 orog_j - zstzh + zstzp + zxx * zfldf_k
             } else if extrapolate {
+                let (ptstar, _) =
+                    crate::pp_chain::ctstar_point_with_tc(v0_k, psurf, pf_bot, orog_j, thermo);
                 let ztx = 290.5;
                 let zty = 255.0;
                 let zdtdzsg = -RDTDZ1 / thermo.g();
-                let ztstar = if v0_k < zty {
-                    0.5 * (zty + v0_k)
-                } else if v0_k < ztx {
-                    v0_k
+                let ztstar = if ptstar < zty {
+                    0.5 * (zty + ptstar)
+                } else if ptstar < ztx {
+                    ptstar
                 } else {
-                    0.5 * (ztx + v0_k)
+                    0.5 * (ztx + ptstar)
                 };
                 let mut zt0 = ztstar + zdtdzsg * orog_j;
                 if ztx > ztstar && zt0 > ztx {
@@ -2482,8 +2485,8 @@ fn eval_interior_point(
                 (lnp_hi - lnp) / denom
             };
             let zval = (0.5 + zgam * (zxx - 1.5)) * zxx;
-            let sttf_hi = thermo.rd() * prev_v1;
-            let sttf_lo = thermo.rd() * dev_k;
+            let sttf_hi = prev_v1;
+            let sttf_lo = dev_k;
             let dep = prev_zfldf + (lnp_hi - lnp) * (sttf_hi + (sttf_lo - sttf_hi) * zval);
             let (_, zstzp) = ppsta_icao_point_with_tc(pt, lnp, icao_zp, thermo);
             (orog_j - st_hi + zstzp + dep, 0.0)
@@ -2517,7 +2520,7 @@ fn eval_top_point(
         }
         VerticalStreamInterpMode::Ppgeop { .. } => {
             let (_, zstzp) = ppsta_icao_point_with_tc(pt, lnp, icao_zp, thermo);
-            let dep = zfldf_k + (lnp0 - lnp) * thermo.rd() * dev_k;
+            let dep = zfldf_k + (lnp0 - lnp) * dev_k;
             (orog_j - zstzh + zstzp + dep, 0.0)
         }
     }
@@ -2629,19 +2632,19 @@ fn step_interp_level(
     let k_glob = ctx.k_start + lk;
     let p_t = ctx.ak[k_glob] + ctx.bk[k_glob] * ps_j;
     let p_b = ctx.ak[k_glob + 1] + ctx.bk[k_glob + 1] * ps_j;
+    let top_p = ctx.thermo.top_pressure();
     let pf_k = 0.5 * (p_t + p_b);
     let nout = ctx.nout;
     let out_base = lj * nout;
 
     let (phi_k, dev_k, zfldf_k) = if ctx.has_hydro {
-        let top_p = ctx.thermo.top_pressure();
-        let (lnpr, alph) = eval_gphpre_layer_fast(
-            p_t,
-            p_b,
-            k_glob == 0,
-            ctx.ak[0] + ctx.bk[0] * ps_j <= top_p,
-            top_p,
-        );
+        let (lnpr, alph) = if k_glob == 0 && p_t <= top_p {
+            ((p_b / top_p).ln(), RHYDR0)
+        } else {
+            let rdp = 1.0 / (p_b - p_t);
+            let ln_ratio = (p_b * (1.0 / p_t)).ln();
+            (ln_ratio, 1.0 - p_t * rdp * ln_ratio)
+        };
         let r_moist = if ctx.has_f1 {
             ctx.thermo.r_moist(v1_k)
         } else {
@@ -2650,13 +2653,13 @@ fn step_interp_level(
         let rt = r_moist * v0_k;
         let pk = tile.phi_half[lj] + alph * rt;
         tile.phi_half[lj] += rt * lnpr;
-        let lnp_k = pf_k.max(0.1).ln();
-        let (st_t_k, _) = ppsta_icao_point_with_tc(pf_k.max(0.1), lnp_k, ctx.icao_zp, ctx.thermo);
-        let dk = v0_k - st_t_k;
-        let rt_dep = ctx.thermo.rd() * dk;
-        let zfk = tile.zfldh[lj] + alph * rt_dep;
-        tile.zfldh[lj] += lnpr * rt_dep;
-        (pk, dk, zfk)
+        let pf_clamped = pf_k.max(0.1);
+        let lnp_k = pf_clamped.ln();
+        let (st_t_k, _) = ppsta_icao_point_with_tc(pf_clamped, lnp_k, ctx.icao_zp, ctx.thermo);
+        let sttf_k = (v0_k - st_t_k * ctx.thermo.rd() / r_moist) * r_moist;
+        let zfk = tile.zfldh[lj] + alph * sttf_k;
+        tile.zfldh[lj] += lnpr * sttf_k;
+        (pk, sttf_k, zfk)
     } else {
         (0.0, 0.0, 0.0)
     };
@@ -2707,6 +2710,7 @@ fn step_interp_level(
                         v1_k,
                         phi_k,
                         zfldf_k,
+                        pf_bot,
                         psurf,
                         ln_psurf,
                         ln_pbot,
@@ -2855,6 +2859,7 @@ fn step_interp_level(
                         v1_k,
                         phi_k,
                         zfldf_k,
+                        pf_bot,
                         psurf,
                         ln_psurf,
                         ln_pbot,
@@ -4466,5 +4471,88 @@ fn emit_hermite_segment(
             out[m] = eval_hermite(x0, x1, y0, y1, d0, d1, zq);
             assigned[m] = 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod ppgeop_parity_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_ppgeop_moist_and_below_surface_matches_pp_chain() {
+        let nlev = 12usize;
+        let ncol = 4usize;
+        let mut ak = vec![0.0_f64; nlev + 1];
+        let mut bk = vec![0.0_f64; nlev + 1];
+        for k in 0..=nlev {
+            let frac = k as f64 / nlev as f64;
+            ak[k] = 20_000.0 * frac * (1.0 - frac);
+            bk[k] = frac * frac;
+        }
+        let ps = vec![101_325.0, 99_500.0, 100_200.0, 97_800.0];
+        let orog = vec![0.0, 1200.0, 500.0, 3200.0];
+        let tgt_p = vec![500.0, 20_000.0, 50_000.0, 85_000.0, 102_500.0];
+        let mut t = vec![0.0_f64; ncol * nlev];
+        let mut q = vec![0.0_f64; ncol * nlev];
+        for j in 0..ncol {
+            for k in 0..nlev {
+                let frac = k as f64 / (nlev - 1) as f64;
+                t[j * nlev + k] = 215.0 + 78.0 * frac + (j as f64) * 1.5;
+                q[j * nlev + k] = 1.0e-5 + 0.016 * frac.powi(2) * (1.0 + 0.1 * j as f64);
+            }
+        }
+        let tc = ThermodynamicConstants::default();
+        let mono = crate::pp_chain::pressure_ppgeop_with_constants(
+            &t,
+            Some(&q),
+            ncol,
+            nlev,
+            &ak,
+            &bk,
+            &ps,
+            &orog,
+            &tgt_p,
+            false,
+            &tc,
+        )
+        .expect("ppgeop mono");
+
+        let mut acc = StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            &tgt_p,
+            true,
+            tgt_p.len(),
+            tc,
+            8,
+        )
+        .expect("ppgeop acc");
+
+        for &(ks, ke) in &[(9usize, 12usize), (6, 9), (3, 6), (0, 3)] {
+            let cl = ke - ks;
+            let mut t_c = vec![0.0_f64; ncol * cl];
+            let mut q_c = vec![0.0_f64; ncol * cl];
+            for j in 0..ncol {
+                t_c[j * cl..(j + 1) * cl].copy_from_slice(&t[j * nlev + ks..j * nlev + ke]);
+                q_c[j * cl..(j + 1) * cl].copy_from_slice(&q[j * nlev + ks..j * nlev + ke]);
+            }
+            acc.update_chunk(ks, ke, &t_c, Some(&q_c), ncol, 1)
+                .expect("update");
+        }
+        let (got, _) = acc.finalize_with_consume(true).expect("finalize");
+        let max_abs = got
+            .iter()
+            .zip(mono.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let mono_scale = mono.iter().map(|b| b.abs()).fold(0.0_f64, f64::max);
+        let max_rel = max_abs / mono_scale.max(1.0);
+        assert!(
+            max_abs <= 1e-9 && max_rel <= 1e-13,
+            "ppgeop moist+below max_abs={max_abs}, max_rel={max_rel}"
+        );
     }
 }
