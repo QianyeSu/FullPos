@@ -1298,6 +1298,7 @@ def _horizontal_interpolate_data_array(
             sub_lead: tuple[int, ...],
             lead_slice: tuple[slice, ...] | None,
         ) -> np.ndarray:
+            box_mask: np.ndarray | None = None
             if prepared_mask is None:
                 box_mask = None
             elif not sub_lead:
