@@ -147,3 +147,15 @@ materializing full-grid transposes or intermediate depth arrays:
   * Isopycnal ``pchip`` ``monotone_envelope`` (15% mixed-layer inversions, ``f64`` / ``f32``):
     ``56.7 ms`` / ``55.3 ms``; 1D ``deptht -> isopycnal`` ``f64``: ``58.7 ms`` (``+4.1 MiB`` scratch).
 
+Streaming, ``ResourceBudget`` & ``.fp`` Accessor Support (``#99``, ``#101``)
+-----------------------------------------------------------------------------
+
+:func:`~fullpos.ocean_vertical_interpolate`, :func:`~fullpos.ocean_sigma_to_depth`,
+:func:`~fullpos.ocean_potential_density`, and the Arakawa C-grid staggered operators
+(:func:`~fullpos.agrid_to_cgrid`, :func:`~fullpos.cgrid_to_agrid`,
+:func:`~fullpos.cgrid_vorticity`, :func:`~fullpos.cgrid_divergence`,
+:func:`~fullpos.regrid_staggered_vector`) integrate with
+:class:`~fullpos.StreamingOceanVerticalAccumulator`, active
+:class:`~fullpos.ResourceBudget` / :class:`~fullpos.OperatorCostProfile` slabbing,
+lazy Dask chunking, and the ``.fp`` xarray accessor.
+
