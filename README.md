@@ -36,6 +36,13 @@
   <a href="#license--attribution">License</a>
 </p>
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/fullpos-demo.gif" alt="FullPos v0.4.1 overview — pure-Rust ECMWF OpenIFS CY49R1 post-processor" width="100%" />
+</p>
+<p align="center">
+  <sub><i>30.00 s showcase film — <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/assets/fullpos-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
+</p>
+
 ---
 
 <a id="why-fullpos"></a>
