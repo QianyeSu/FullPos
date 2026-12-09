@@ -2,7 +2,7 @@ Implementation Status
 =====================
 
 This page tracks the implementation and verification boundary of the standalone
-Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.4.1``,
+Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.5.0``,
 including vertical/planner/runtime upgrades ``#65–#94`` and dynamic streaming /
 wheel-size / accessor parity upgrades ``#96–#106``).
 
@@ -387,7 +387,7 @@ v0.4.1 Configurable Runtime Policy & Thresholds (``#94``)
   ``storm_deviation``, ``von_karman``, streaming threshold kwargs, and FE Newton
   tolerances (``epsilon``, ``max_epsilon_attempts``, ``quad_newton_max_iters``).
 
-Unreleased Dynamic Planner, End-to-End Streaming & Wheel Governance (``#96–#106``)
+v0.5.0 Dynamic Planner, End-to-End Streaming & Wheel Governance (``#96–#106``)
 -----------------------------------------------------------------------------------
 
 * **Dynamic planner & byte-bounded caches (``#98``, ``#106``)**: added

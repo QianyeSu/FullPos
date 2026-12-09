@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
 ### Added
 - **Hardware × operator × data dynamic planner & byte-bounded caches (`#98`, `#106`)**: exposed `OperatorCostProfile`, `HardwareSnapshot`, `DataFootprint`, `probe_hardware_snapshot()`, and `plan_dynamic_batch_size()`, wired end-to-end `PlannerPolicy` / `ResourceBudget` planning with byte-bounded internal Rust LRU caches and `repack_contiguous_tiles` / zero-allocation scratch reuse across vertical, spectral, and horizontal pipelines.
 - **High-level vertical, thermodynamic, weather & ocean streaming (`#99`)**: automatically wired `StreamingVerticalInterpAccumulator`, `StreamingHeightInterpAccumulator`, `StreamingConservativeRemapAccumulator`, `StreamingColumnIntegralAccumulator`, `StreamingColumnCumsumAccumulator`, `StreamingMassStreamfunctionAccumulator`, `StreamingVerticalVelocityAccumulator`, `StreamingOceanVerticalAccumulator`, and bottom-up early-exit weather/thermo accumulators into high-level APIs (`pressure`, `eta`, `height`, `model_level`, `potential_temperature`, `potential_vorticity`, `temperature`, `conservative`, `column_integral`, `thermodynamics`, `weather`, `remap_927`, `sl3d`, `ocean`, and `ocean_cgrid`) with `ResourceBudget` / `OperatorCostProfile` slabbing and OpenIFS parity guards.
@@ -87,7 +89,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial standalone pure-Rust OpenIFS CY49R1 `FULLPOS` & `ecTrans` release**: shipped zero-dependency binary wheels (`fullpos-core`, `fullpos-horizontal`, `fullpos-spectral`, `fullpos-vertical`, `fullpos-py`) eliminating `gfortran`, `libopenblas`, `libfftw`, `FIAT`, `ecTrans`, and MPI runtime linkage while delivering 10×–62× speedups and up to 94.8% peak `VmHWM` reduction against legacy Fortran baselines.
 
-[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/QianyeSu/FullPos/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/QianyeSu/FullPos/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/QianyeSu/FullPos/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/QianyeSu/FullPos/compare/v0.2.1...v0.3.0
