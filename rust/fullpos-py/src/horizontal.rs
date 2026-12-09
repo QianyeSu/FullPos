@@ -8,11 +8,13 @@
 //! - GIL release (`py.detach`) + Rayon parallelism + compact cached plans.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fullpos_core::constants::{RA, RDTDZ1};
 use fullpos_core::{
-    healpix_reorder_batch as rs_healpix_reorder_batch, FullposError, HealpixGridSpec, HealpixOrder,
+    healpix_reorder_batch as rs_healpix_reorder_batch, FullposError, FullposFloat, HealpixGridSpec,
+    HealpixOrder, PAR_WORK_THRESHOLD,
 };
 use fullpos_horizontal::{
     apply_conservative_2nd_batch_with_mode as rs_apply_conservative_2nd_batch_with_mode,
@@ -61,8 +63,8 @@ use fullpos_horizontal::{
     DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 use numpy::{
-    Element, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
-    PyUntypedArrayMethods,
+    Element, PyArray1, PyArrayDyn, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -790,6 +792,110 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
         })
         .map_err(error_to_py)?;
         into_c_pyarray2(py, out, nfields, ntarget)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_regular_batch_field_major_into_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: SourceRowGrid,
+    src_lats: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    out: &Bound<'py, PyAny>,
+    parsed_method: InterpolationMethod,
+    mono: MonotonicMode,
+    parsed_polar: PolarMode,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_2d_c::<T>(py, values, dtype_name)?;
+    let (nfields, nsrc) = vals_b.shape();
+    if nfields == 0 {
+        return Err(PyValueError::new_err(
+            "values must contain at least one field",
+        ));
+    }
+    grid.validate_field_len(nsrc).map_err(error_to_py)?;
+    let ntarget = tgt_lats.len();
+    let expected_out_len = nfields
+        .checked_mul(ntarget)
+        .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
+    let mut out_rw = borrow_mut_c_array::<T>(out, dtype_name, "out", expected_out_len)?;
+    let out_slice = out_rw
+        .as_slice_mut()
+        .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
+    let vals = vals_b.as_slice();
+
+    detach_scoped(py, move || {
+        let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            parsed_polar,
+        )?;
+        plan.apply_batch_field_major_into(vals, nfields, out_slice)
+    })
+    .map_err(error_to_py)?;
+
+    Ok(out.clone())
+}
+
+/// Zero-allocation field-major batch regular/high-order horizontal interpolation writing directly
+/// into caller-provided C-contiguous `out` buffer (`(nfields, ntarget)` or `(nfields, nlat, nlon)`).
+#[pyfunction]
+#[pyo3(signature = (values, nloen, source_lats, target_lats, target_lons, out, method="bilinear", monotonic=None, polar_mode="legacy"))]
+#[allow(clippy::too_many_arguments)]
+fn horizontal_regular_kernel_batch_field_major_into<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    nloen: &Bound<'py, PyAny>,
+    source_lats: &Bound<'py, PyAny>,
+    target_lats: &Bound<'py, PyAny>,
+    target_lons: &Bound<'py, PyAny>,
+    out: &Bound<'py, PyAny>,
+    method: &str,
+    monotonic: Option<&Bound<'py, PyAny>>,
+    polar_mode: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (parsed_method, mono, parsed_polar) = parse_regular_options(method, monotonic, polar_mode)?;
+    let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
+        parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
+    let src_lats = src_lats_b.as_slice();
+    let tgt_lats = tgt_lats_b.as_slice();
+    let tgt_lons = tgt_lons_b.as_slice();
+
+    if is_f32_ndim(py, values, 2) {
+        run_regular_batch_field_major_into_typed::<f32>(
+            py,
+            values,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            out,
+            parsed_method,
+            mono,
+            parsed_polar,
+            "float32",
+        )
+    } else {
+        run_regular_batch_field_major_into_typed::<f64>(
+            py,
+            values,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            out,
+            parsed_method,
+            mono,
+            parsed_polar,
+            "float64",
+        )
     }
 }
 
@@ -5756,6 +5862,666 @@ fn csr_apply_batch<'py>(
     }
 }
 
+fn borrow_mut_c_array<'py, T: Element>(
+    out: &Bound<'py, PyAny>,
+    dtype_name: &str,
+    name: &str,
+    expected_len: usize,
+) -> PyResult<numpy::PyReadwriteArrayDyn<'py, T>> {
+    let arr = out.cast::<PyArrayDyn<T>>().map_err(|_| {
+        PyValueError::new_err(format!("{name} must be a {dtype_name} NumPy ndarray"))
+    })?;
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{name} buffer must be C-contiguous"
+        )));
+    }
+    let len = arr.len();
+    if len != expected_len {
+        return Err(PyValueError::new_err(format!(
+            "{name} has {len} elements, expected {expected_len}"
+        )));
+    }
+    arr.try_readwrite().map_err(|e| {
+        PyValueError::new_err(format!("{name} buffer must be writable and unaliased: {e}"))
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn eval_csr_missing_row<T: FullposFloat>(
+    src: &[T],
+    mask: Option<&[bool]>,
+    cols: &[u32],
+    ws: &[f64],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+) -> T {
+    if cols.is_empty() {
+        return nan;
+    }
+    if mode == MissingValueMode::Heaviest {
+        let mut best_idx = 0_usize;
+        let mut best_w = f64::NEG_INFINITY;
+        for (idx, &w) in ws.iter().enumerate() {
+            if best_w < w {
+                best_w = w;
+                best_idx = idx;
+            }
+        }
+        let c = cols[best_idx] as usize;
+        let Some(&v) = src.get(c) else {
+            oob.store(true, Ordering::Relaxed);
+            return nan;
+        };
+        if mask.is_some_and(|m| !m[c]) {
+            return nan;
+        }
+        return if v.is_finite() { v } else { nan };
+    }
+    if mode == MissingValueMode::MissingIfAny {
+        let mut acc = 0.0_f64;
+        for (&col_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = col_u32 as usize;
+            let Some(&raw_v) = src.get(c) else {
+                oob.store(true, Ordering::Relaxed);
+                return nan;
+            };
+            if w <= 0.0 {
+                continue;
+            }
+            if mask.is_some_and(|m| !m[c]) || !raw_v.is_finite() {
+                return nan;
+            }
+            acc = w.mul_add(raw_v.to_f64(), acc);
+        }
+        return T::from_f64(acc);
+    }
+
+    let check_heaviest = mode == MissingValueMode::MissingIfHeaviest;
+    let mut acc = 0.0_f64;
+    let mut wsum = 0.0_f64;
+    let mut n_missing = 0_usize;
+    let mut heaviest_w = f64::NEG_INFINITY;
+    let mut heaviest_missing = false;
+
+    for (&col_u32, &w) in cols.iter().zip(ws.iter()) {
+        let c = col_u32 as usize;
+        let Some(&raw_v) = src.get(c) else {
+            oob.store(true, Ordering::Relaxed);
+            return nan;
+        };
+        let v = raw_v.to_f64();
+        let miss = mask.is_some_and(|m| !m[c]) || !v.is_finite();
+        if miss {
+            n_missing += 1;
+        } else {
+            acc = w.mul_add(v, acc);
+            wsum += w;
+        }
+        if check_heaviest && heaviest_w < w {
+            heaviest_w = w;
+            heaviest_missing = miss;
+        }
+    }
+
+    if n_missing == 0 {
+        return T::from_f64(acc);
+    }
+    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || wsum.abs() <= 1.0e-15 {
+        nan
+    } else {
+        T::from_f64(acc / wsum)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_csr_single_field_range<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    src: &[T],
+    mask: Option<&[bool]>,
+    base: usize,
+    out_slice: &mut [T],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let n_src = src.len();
+    let force_slow = mode == MissingValueMode::Heaviest || mask.is_some();
+    for (k, dst) in out_slice.iter_mut().enumerate() {
+        let t = base + k;
+        let start_u64 = row_ptr[t];
+        let end_u64 = row_ptr[t + 1];
+        if start_u64 > end_u64 || end_u64 > nnz_u64 {
+            bad_rp.store(true, Ordering::Relaxed);
+            return;
+        }
+        let start = start_u64 as usize;
+        let end = end_u64 as usize;
+        let cols = &col_idx[start..end];
+        let ws = &weights[start..end];
+        if force_slow {
+            *dst = eval_csr_missing_row(src, mask, cols, ws, mode, nan, oob);
+            continue;
+        }
+        if start == end {
+            *dst = nan;
+            continue;
+        }
+        let mut acc = 0.0_f64;
+        let mut row_oob = false;
+        for (&col_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = col_u32 as usize;
+            if c >= n_src {
+                oob.store(true, Ordering::Relaxed);
+                row_oob = true;
+                break;
+            }
+            acc += w * src[c].to_f64();
+        }
+        *dst = if row_oob {
+            nan
+        } else if acc.is_finite() {
+            T::from_f64(acc)
+        } else {
+            eval_csr_missing_row(src, None, cols, ws, mode, nan, oob)
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_csr_into_slice<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    values: &[T],
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+    out_slice: &mut [T],
+) -> fullpos_core::Result<()> {
+    const CSR_TILE_SIZE: usize = 4_096;
+
+    if row_ptr.is_empty() || row_ptr[0] != 0 {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must be non-empty with row_ptr[0] == 0".to_string(),
+        ));
+    }
+    let n_tgt = row_ptr.len() - 1;
+    let nnz_u64 = row_ptr[n_tgt];
+    let nnz = usize::try_from(nnz_u64)
+        .map_err(|_| FullposError::InvalidArgument("CSR nnz exceeds platform usize".to_string()))?;
+    if col_idx.len() != nnz || weights.len() != nnz {
+        return Err(FullposError::dim_mismatch(
+            format!("col_idx and weights length {nnz}"),
+            format!("({}, {})", col_idx.len(), weights.len()),
+        ));
+    }
+    if nfields == 0 {
+        return Err(FullposError::InvalidArgument(
+            "CSR requires nfields >= 1".to_string(),
+        ));
+    }
+    let expected_in = n_src.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument("CSR input size overflows usize".to_string())
+    })?;
+    if values.len() != expected_in {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_in} elements ({nfields} fields x {n_src} src)"),
+            format!("{} elements", values.len()),
+        ));
+    }
+    let per_field_mask = match src_mask {
+        None => false,
+        Some(m) if m.len() == n_src => false,
+        Some(m) if m.len() == expected_in => true,
+        Some(m) => {
+            return Err(FullposError::dim_mismatch(
+                format!("{n_src} or {expected_in} mask entries"),
+                format!("{} mask entries", m.len()),
+            ));
+        }
+    };
+    let expected_out = n_tgt.checked_mul(nfields).ok_or_else(|| {
+        FullposError::InvalidArgument("CSR output size overflows usize".to_string())
+    })?;
+    if out_slice.len() != expected_out {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_out} output elements"),
+            format!("{} output elements", out_slice.len()),
+        ));
+    }
+    if n_tgt == 0 {
+        return Ok(());
+    }
+
+    let oob = AtomicBool::new(false);
+    let bad_rp = AtomicBool::new(false);
+    let nan = T::from_f64(f64::NAN);
+    let n_threads = rayon::current_num_threads();
+    let par_work = expected_out >= PAR_WORK_THRESHOLD && n_threads > 1;
+
+    if nfields >= 2 && src_mask.is_none() && missing_mode != MissingValueMode::Heaviest {
+        let n_tiles = n_tgt.div_ceil(CSR_TILE_SIZE);
+        let mut tiles: Vec<(usize, usize, Vec<&mut [T]>)> = Vec::with_capacity(n_tiles);
+        let mut rem_rows: Vec<&mut [T]> = out_slice.chunks_exact_mut(n_tgt).collect();
+        for t0 in (0..n_tgt).step_by(CSR_TILE_SIZE) {
+            let tile_len = (n_tgt - t0).min(CSR_TILE_SIZE);
+            let mut tile_outs = Vec::with_capacity(nfields);
+            for row in rem_rows.iter_mut() {
+                let slice = core::mem::take(row);
+                let (head, tail) = slice.split_at_mut(tile_len);
+                *row = tail;
+                tile_outs.push(head);
+            }
+            tiles.push((t0, tile_len, tile_outs));
+        }
+
+        let eval_tile = |(t0, tile_len, mut tile_outs): (usize, usize, Vec<&mut [T]>)| {
+            let mut f = 0_usize;
+            while f < nfields {
+                let k = (nfields - f).min(8);
+                for local_t in 0..tile_len {
+                    let t = t0 + local_t;
+                    let start_u64 = row_ptr[t];
+                    let end_u64 = row_ptr[t + 1];
+                    if start_u64 > end_u64 || end_u64 > nnz_u64 {
+                        bad_rp.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let start = start_u64 as usize;
+                    let end = end_u64 as usize;
+                    if start == end {
+                        for out_row in tile_outs[f..f + k].iter_mut() {
+                            out_row[local_t] = nan;
+                        }
+                        continue;
+                    }
+                    let cols = &col_idx[start..end];
+                    let ws = &weights[start..end];
+                    let mut acc = [0.0_f64; 8];
+                    let mut row_oob = false;
+                    for (&col_u32, &w) in cols.iter().zip(ws.iter()) {
+                        let c = col_u32 as usize;
+                        if c >= n_src {
+                            oob.store(true, Ordering::Relaxed);
+                            row_oob = true;
+                            break;
+                        }
+                        for (j, acc_slot) in acc[..k].iter_mut().enumerate() {
+                            *acc_slot += w * values[(f + j) * n_src + c].to_f64();
+                        }
+                    }
+                    if row_oob {
+                        for out_row in tile_outs[f..f + k].iter_mut() {
+                            out_row[local_t] = nan;
+                        }
+                        continue;
+                    }
+                    let acc_sum: f64 = acc[..k].iter().copied().sum();
+                    if acc_sum.is_finite() {
+                        for j in 0..k {
+                            tile_outs[f + j][local_t] = T::from_f64(acc[j]);
+                        }
+                    } else {
+                        for j in 0..k {
+                            let a = acc[j];
+                            tile_outs[f + j][local_t] = if a.is_finite() {
+                                T::from_f64(a)
+                            } else {
+                                let src_f = &values[(f + j) * n_src..(f + j + 1) * n_src];
+                                eval_csr_missing_row(src_f, None, cols, ws, missing_mode, nan, &oob)
+                            };
+                        }
+                    }
+                }
+                f += k;
+            }
+        };
+
+        if par_work {
+            tiles.into_par_iter().for_each(eval_tile);
+        } else {
+            tiles.into_iter().for_each(eval_tile);
+        }
+    } else {
+        let run_field = |(f, (out_f, src_f)): (usize, (&mut [T], &[T])), par_inner: bool| {
+            let mask_f = src_mask.map(|m| {
+                if per_field_mask {
+                    &m[f * n_src..(f + 1) * n_src]
+                } else {
+                    m
+                }
+            });
+            if par_inner && n_tgt >= PAR_WORK_THRESHOLD && n_threads > 1 {
+                out_f
+                    .par_chunks_mut(CSR_TILE_SIZE)
+                    .enumerate()
+                    .for_each(|(c_idx, chunk)| {
+                        eval_csr_single_field_range(
+                            row_ptr,
+                            col_idx,
+                            weights,
+                            nnz_u64,
+                            src_f,
+                            mask_f,
+                            c_idx * CSR_TILE_SIZE,
+                            chunk,
+                            missing_mode,
+                            nan,
+                            &oob,
+                            &bad_rp,
+                        );
+                    });
+            } else {
+                eval_csr_single_field_range(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    src_f,
+                    mask_f,
+                    0,
+                    out_f,
+                    missing_mode,
+                    nan,
+                    &oob,
+                    &bad_rp,
+                );
+            }
+        };
+
+        if n_src == 0 {
+            for (f, out_f) in out_slice.chunks_exact_mut(n_tgt).enumerate() {
+                run_field((f, (out_f, &[])), nfields == 1);
+            }
+        } else if nfields > 1 && par_work {
+            let par_inner = nfields < n_threads;
+            out_slice
+                .par_chunks_exact_mut(n_tgt)
+                .zip(values.par_chunks_exact(n_src))
+                .enumerate()
+                .for_each(|item| run_field(item, par_inner));
+        } else {
+            let par_inner = nfields == 1;
+            out_slice
+                .chunks_exact_mut(n_tgt)
+                .zip(values.chunks_exact(n_src))
+                .enumerate()
+                .for_each(|item| run_field(item, par_inner));
+        }
+    }
+
+    if bad_rp.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must be monotonically non-decreasing and bounded by nnz".to_string(),
+        ));
+    }
+    if oob.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(format!(
+            "CSR column index out of bounds for n_src={n_src}"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn csr_apply_into_typed<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    out: &Bound<'py, PyAny>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: MissingValueMode,
+    dtype_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let ndim: usize = values.getattr("ndim")?.extract()?;
+    let n_tgt = row_ptr.len().saturating_sub(1);
+    if ndim == 1 {
+        let vals_b = borrow_1d::<T>(py, values, dtype_name)?;
+        let vals = vals_b.as_slice();
+        if vals.len() != n_src {
+            return Err(PyValueError::new_err(format!(
+                "expected {n_src} elements, got {}",
+                vals.len()
+            )));
+        }
+        let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
+        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let mut out_rw = borrow_mut_c_array::<T>(out, dtype_name, "out", n_tgt)?;
+        let out_slice = out_rw
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
+        detach_scoped(py, || {
+            apply_csr_into_slice(
+                row_ptr,
+                col_idx,
+                weights,
+                n_src,
+                vals,
+                1,
+                mask_s,
+                missing_mode,
+                out_slice,
+            )
+        })
+        .map_err(error_to_py)?;
+        Ok(out.clone())
+    } else if ndim == 2 {
+        let vals_b = borrow_2d_c::<T>(py, values, dtype_name)?;
+        let (nfields, cols) = vals_b.shape();
+        if nfields == 0 {
+            return Err(PyValueError::new_err(
+                "values must contain at least one field",
+            ));
+        }
+        if cols != n_src {
+            return Err(PyValueError::new_err(format!(
+                "expected trailing source dimension {n_src}, got {cols}"
+            )));
+        }
+        let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src)?;
+        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let vals = vals_b.as_slice();
+        let expected_out = nfields
+            .checked_mul(n_tgt)
+            .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
+        let mut out_rw = borrow_mut_c_array::<T>(out, dtype_name, "out", expected_out)?;
+        let out_slice = out_rw
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
+        detach_scoped(py, || {
+            apply_csr_into_slice(
+                row_ptr,
+                col_idx,
+                weights,
+                n_src,
+                vals,
+                nfields,
+                mask_s,
+                missing_mode,
+                out_slice,
+            )
+        })
+        .map_err(error_to_py)?;
+        Ok(out.clone())
+    } else {
+        Err(PyValueError::new_err(format!(
+            "csr_apply_batch_into expects 1D or 2D array, got {ndim}D"
+        )))
+    }
+}
+
+/// Zero-allocation CSR weight matrix application directly into a caller-provided C-contiguous
+/// writable `out` buffer (`(n_tgt,)` or `(nfields, n_tgt)` / `(nfields, nlat, nlon)`).
+#[pyfunction]
+#[pyo3(signature = (values, row_ptr, col_idx, weights, n_src, out, src_mask=None, missing_mode="missing_if_heaviest"))]
+#[allow(clippy::too_many_arguments)]
+fn csr_apply_batch_into<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    row_ptr: &Bound<'py, PyAny>,
+    col_idx: &Bound<'py, PyAny>,
+    weights: &Bound<'py, PyAny>,
+    n_src: usize,
+    out: &Bound<'py, PyAny>,
+    src_mask: Option<&Bound<'py, PyAny>>,
+    missing_mode: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let rp_b = borrow_1d::<u64>(py, row_ptr, "uint64")?;
+    let ci_b = borrow_1d::<u32>(py, col_idx, "uint32")?;
+    let w_b = borrow_1d::<f64>(py, weights, "float64")?;
+    let miss_enum = parse_missing_value_mode(missing_mode)?;
+    if is_f32_ndarray(py, values) {
+        csr_apply_into_typed::<f32>(
+            py,
+            values,
+            rp_b.as_slice(),
+            ci_b.as_slice(),
+            w_b.as_slice(),
+            n_src,
+            out,
+            src_mask,
+            miss_enum,
+            "float32",
+        )
+    } else {
+        csr_apply_into_typed::<f64>(
+            py,
+            values,
+            rp_b.as_slice(),
+            ci_b.as_slice(),
+            w_b.as_slice(),
+            n_src,
+            out,
+            src_mask,
+            miss_enum,
+            "float64",
+        )
+    }
+}
+
+/// Analytically estimate the heap byte footprint of a horizontal interpolation plan
+/// without building or caching the plan.
+#[pyfunction]
+#[pyo3(signature = (n_src, n_tgt, method="bilinear", *, n_slat=None, n_unique_rings=None, n_tlat=None, n_tlon=None))]
+#[allow(clippy::too_many_arguments)]
+fn horizontal_plan_footprint_bytes(
+    n_src: usize,
+    n_tgt: usize,
+    method: &str,
+    n_slat: Option<usize>,
+    n_unique_rings: Option<usize>,
+    n_tlat: Option<usize>,
+    n_tlon: Option<usize>,
+) -> PyResult<usize> {
+    let norm = method.trim().to_ascii_lowercase().replace('-', "_");
+    let canonical = match norm.as_str() {
+        "4" | "fpint4" | "fpint4x" | "bilinear" => "bilinear",
+        "12"
+        | "fpint12"
+        | "fpint12_monotonic"
+        | "quadratic12"
+        | "quadratic12_monotonic"
+        | "monotonic"
+        | "monotonic12"
+        | "quadratic" => "quadratic12",
+        "cubic_qm" | "bicubic_qm" | "laqmlimiter" | "cubic" | "bicubic" => "cubic_qm",
+        "weno" | "laitri_weno" | "cubic_weno" => "weno",
+        "nearest" | "nearest_neighbour" | "nearest_neighbor" | "fpnear" | "nn" => "nearest",
+        "average" | "avg" | "fpavg" | "masked_average" => "average",
+        "masked" => "masked",
+        "conservative" | "gridbox" | "area_weighted" | "gridbox_statistics" | "gridbox_stats" => {
+            "conservative"
+        }
+        "conservative_2nd" | "conservative2" | "conservative2nd" | "gridbox_2nd"
+        | "area_weighted_2nd" => "conservative_2nd",
+        "knn" | "nearest_lsm" | "nearest_lsm_lowest_index" => "knn",
+        "voronoi" => "voronoi",
+        "fe" | "finite_element" => "fe",
+        "restructure" => "restructure",
+        "healpix" => "healpix",
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported horizontal method {other:?}"
+            )));
+        }
+    };
+
+    let separable_dims = match (n_tlat, n_tlon) {
+        (Some(ny), Some(nx)) if ny >= 2 && nx >= 2 && ny.saturating_mul(nx) == n_tgt => {
+            Some((ny, nx))
+        }
+        _ => None,
+    };
+
+    let plan_bytes = match canonical {
+        "bilinear" | "quadratic12" | "cubic_qm" | "weno" => {
+            if let Some((ny, nx)) = separable_dims {
+                let rings = n_unique_rings.unwrap_or_else(|| n_slat.unwrap_or(1).min(ny));
+                let ring_bytes = rings.saturating_mul(nx).saturating_mul(12);
+                let row_stride = if canonical == "weno" { 176 } else { 112 };
+                let row_bytes = ny.saturating_mul(row_stride);
+                let polar_bytes = 2_usize.saturating_mul(nx).saturating_mul(4);
+                ring_bytes
+                    .saturating_add(row_bytes)
+                    .saturating_add(polar_bytes)
+            } else {
+                let per_tgt = match canonical {
+                    "bilinear" => 48,
+                    "quadratic12" => 144,
+                    "cubic_qm" => 192,
+                    _ => 208,
+                };
+                n_tgt.saturating_mul(per_tgt)
+            }
+        }
+        "nearest" => n_tgt.saturating_mul(8),
+        "average" => n_tgt.saturating_mul(48),
+        "masked" => n_tgt.saturating_mul(48).saturating_add(n_src),
+        "conservative" => {
+            let nnz_est = n_tgt.saturating_mul(4).max(n_src);
+            n_tgt
+                .saturating_mul(8)
+                .saturating_add(nnz_est.saturating_mul(12))
+        }
+        "conservative_2nd" => {
+            let nnz_est = n_tgt.saturating_mul(4).max(n_src);
+            n_tgt
+                .saturating_mul(8)
+                .saturating_add(nnz_est.saturating_mul(12))
+                .saturating_add(n_src.saturating_mul(64))
+        }
+        "knn" | "fe" | "healpix" => n_tgt
+            .saturating_mul(48)
+            .saturating_add(if canonical == "fe" {
+                n_src.saturating_mul(32)
+            } else {
+                0
+            }),
+        "voronoi" => n_tgt
+            .saturating_mul(8)
+            .saturating_add(n_tgt.saturating_mul(72)),
+        "restructure" => n_tgt.saturating_mul(12),
+        _ => unreachable!(),
+    };
+
+    let grid_bytes = n_slat
+        .unwrap_or(0)
+        .saturating_mul(2)
+        .saturating_mul(std::mem::size_of::<usize>());
+    Ok(plan_bytes.saturating_add(grid_bytes))
+}
+
 #[pyfunction]
 #[pyo3(signature = (nloen, source_lats, target_lats, target_lons, method="bilinear", monotonic=None, polar_mode="legacy"))]
 #[allow(clippy::too_many_arguments)]
@@ -6359,6 +7125,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         horizontal_regular_kernel_batch_field_major,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        horizontal_regular_kernel_batch_field_major_into,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(horizontal_plan_footprint_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_halo_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_halo_kernel_batch, m)?)?;
     m.add_function(wrap_pyfunction!(horizontal_masked_regular_kernel, m)?)?;
@@ -6391,6 +7162,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fe_interpolate_batch, m)?)?;
     m.add_function(wrap_pyfunction!(fe_longest_diagonal, m)?)?;
     m.add_function(wrap_pyfunction!(csr_apply_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(csr_apply_batch_into, m)?)?;
     m.add_function(wrap_pyfunction!(csr_extract_regular, m)?)?;
     m.add_function(wrap_pyfunction!(csr_extract_halo, m)?)?;
     m.add_function(wrap_pyfunction!(csr_extract_conservative, m)?)?;

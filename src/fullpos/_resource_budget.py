@@ -706,9 +706,292 @@ class scoped_threads:
 
 
 def _probe_available_bytes() -> int:
-    from . import _fullpos_rs
+    try:
+        from . import _fullpos_rs
 
-    return int(_fullpos_rs.probe_system_memory()["available_bytes"])
+        return int(_fullpos_rs.probe_system_memory()["available_bytes"])
+    except ImportError:
+        if hasattr(os, "sysconf"):
+            try:
+                page_size = int(os.sysconf("SC_PAGE_SIZE"))
+                avail_pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+                if page_size > 0 and avail_pages > 0:
+                    return page_size * avail_pages
+            except (OSError, ValueError):
+                pass
+        raise
+
+
+def _validate_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral) or int(value) < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return int(value)
+
+
+def _floor_pow2(value: int) -> int:
+    return (1 << (value.bit_length() - 1)) if value >= 1 else 1
+
+
+def _align_batch_to_storage_chunk(
+    k_pow2: int,
+    storage_chunk: int | None,
+    k_min: int,
+    k_cap: int,
+) -> int:
+    k = max(1, min(k_cap, k_pow2))
+    if storage_chunk is None or storage_chunk <= 0:
+        return k
+    s = int(storage_chunk)
+    if s <= k:
+        aligned = (k // s) * s
+        return max(1, min(k_cap, aligned))
+    limit = min(s, k)
+    floor_req = min(k_min, k)
+    for d in range(limit, floor_req - 1, -1):
+        if s % d == 0:
+            return d
+    return k
+
+
+@dataclass(frozen=True, slots=True)
+class HardwareSnapshot:
+    """Host/container memory and worker concurrency snapshot for dynamic batch planning."""
+
+    total_bytes: int | None
+    available_bytes: int | None
+    process_rss_bytes: int | None
+    cpu_count: int
+    num_workers: int
+    per_worker_available_bytes: int | None
+    source: str
+
+    def __post_init__(self) -> None:
+        if self.total_bytes is not None:
+            object.__setattr__(
+                self,
+                "total_bytes",
+                _validate_non_negative_int(self.total_bytes, "HardwareSnapshot.total_bytes"),
+            )
+        if self.available_bytes is not None:
+            object.__setattr__(
+                self,
+                "available_bytes",
+                _validate_non_negative_int(
+                    self.available_bytes, "HardwareSnapshot.available_bytes"
+                ),
+            )
+        if self.process_rss_bytes is not None:
+            object.__setattr__(
+                self,
+                "process_rss_bytes",
+                _validate_non_negative_int(
+                    self.process_rss_bytes, "HardwareSnapshot.process_rss_bytes"
+                ),
+            )
+        object.__setattr__(
+            self,
+            "cpu_count",
+            _parse_positive_int(self.cpu_count, "HardwareSnapshot.cpu_count"),
+        )
+        object.__setattr__(
+            self,
+            "num_workers",
+            _parse_positive_int(self.num_workers, "HardwareSnapshot.num_workers"),
+        )
+        if self.per_worker_available_bytes is not None:
+            object.__setattr__(
+                self,
+                "per_worker_available_bytes",
+                _parse_positive_int(
+                    self.per_worker_available_bytes,
+                    "HardwareSnapshot.per_worker_available_bytes",
+                ),
+            )
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError(f"HardwareSnapshot.source must be a non-empty string, got {self.source!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorCostProfile:
+    """Memory and optimal batch-size profile for a numerical operator."""
+
+    name: str
+    fixed_table_bytes: int = 0
+    scratch_bytes_per_unit: int = 0
+    output_state_bytes: int = 0
+    optimal_min_batch: int = 16
+    optimal_max_batch: int = 64
+    batch_axis_kind: Literal["level", "time", "point", "field"] = "level"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError(f"OperatorCostProfile.name must be a non-empty string, got {self.name!r}")
+        object.__setattr__(
+            self,
+            "fixed_table_bytes",
+            _validate_non_negative_int(
+                self.fixed_table_bytes, "OperatorCostProfile.fixed_table_bytes"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "scratch_bytes_per_unit",
+            _validate_non_negative_int(
+                self.scratch_bytes_per_unit, "OperatorCostProfile.scratch_bytes_per_unit"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "output_state_bytes",
+            _validate_non_negative_int(
+                self.output_state_bytes, "OperatorCostProfile.output_state_bytes"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "optimal_min_batch",
+            _parse_positive_int(
+                self.optimal_min_batch, "OperatorCostProfile.optimal_min_batch"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "optimal_max_batch",
+            _parse_positive_int(
+                self.optimal_max_batch, "OperatorCostProfile.optimal_max_batch"
+            ),
+        )
+        if self.optimal_max_batch < self.optimal_min_batch:
+            raise ValueError(
+                f"OperatorCostProfile.optimal_max_batch ({self.optimal_max_batch}) must be >= "
+                f"optimal_min_batch ({self.optimal_min_batch})"
+            )
+        if self.batch_axis_kind not in ("level", "time", "point", "field"):
+            raise ValueError(
+                "OperatorCostProfile.batch_axis_kind must be one of "
+                f"'level', 'time', 'point', 'field'; got {self.batch_axis_kind!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class DataFootprint:
+    """Data geometry, active fields, contiguity, and storage chunk layout."""
+
+    n_units: int
+    cols_per_unit: int
+    itemsize: int
+    n_active_fields: int = 1
+    is_contiguous: bool = True
+    storage_chunk_units: int | None = None
+    shared_grid_fields: int = 1
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "n_units", _parse_positive_int(self.n_units, "DataFootprint.n_units")
+        )
+        object.__setattr__(
+            self,
+            "cols_per_unit",
+            _parse_positive_int(self.cols_per_unit, "DataFootprint.cols_per_unit"),
+        )
+        object.__setattr__(
+            self, "itemsize", _parse_positive_int(self.itemsize, "DataFootprint.itemsize")
+        )
+        object.__setattr__(
+            self,
+            "n_active_fields",
+            _parse_positive_int(self.n_active_fields, "DataFootprint.n_active_fields"),
+        )
+        object.__setattr__(self, "is_contiguous", bool(self.is_contiguous))
+        if self.storage_chunk_units is not None:
+            object.__setattr__(
+                self,
+                "storage_chunk_units",
+                _parse_positive_int(
+                    self.storage_chunk_units, "DataFootprint.storage_chunk_units"
+                ),
+            )
+        object.__setattr__(
+            self,
+            "shared_grid_fields",
+            _parse_positive_int(self.shared_grid_fields, "DataFootprint.shared_grid_fields"),
+        )
+
+
+def probe_hardware_snapshot(
+    budget: ResourceBudget | None = None,
+    *,
+    policy: PlannerPolicy | None = None,
+) -> HardwareSnapshot:
+    """Probe system memory/CPU topology and compute per-worker available headroom."""
+    eff_budget = budget if budget is not None else get_active_resource_budget()
+    explicit_policy = coerce_planner_policy(policy)
+    eff_policy = (
+        explicit_policy
+        or (eff_budget.policy if eff_budget is not None else None)
+        or _DEFAULT_PLANNER_POLICY
+    )
+    num_workers = (
+        max(1, int(eff_budget.num_workers))
+        if eff_budget is not None and eff_budget.num_workers is not None
+        else 1
+    )
+
+    total_bytes: int | None = None
+    available_bytes: int | None = None
+    process_rss_bytes: int | None = None
+    cpu_count = max(1, int(os.cpu_count() or 1))
+    source = "python_fallback"
+    info: Any = None
+    try:
+        from . import _fullpos_rs
+
+        info = _fullpos_rs.probe_system_memory()
+    except Exception:
+        info = None
+
+    if isinstance(info, Mapping):
+        raw_total = info.get("total_bytes")
+        raw_avail = info.get("available_bytes")
+        raw_rss = info.get("process_rss_bytes")
+        raw_cpus = info.get("logical_cpus")
+        total_bytes = int(raw_total) if raw_total is not None else None
+        available_bytes = int(raw_avail) if raw_avail is not None else None
+        process_rss_bytes = int(raw_rss) if raw_rss is not None else None
+        if raw_cpus is not None and int(raw_cpus) > 0:
+            cpu_count = int(raw_cpus)
+        raw_source = info.get("probe_source")
+        source = str(raw_source) if raw_source else "fullpos_rs"
+    else:
+        try:
+            available_bytes = int(_probe_available_bytes())
+            source = "python_probe_fallback"
+        except Exception:
+            available_bytes = None
+            source = "python_cpu_only"
+
+    host_per_worker: int | None = None
+    if available_bytes is not None:
+        host_headroom = max(1, int(available_bytes * float(eff_policy.node_headroom_ratio)))
+        host_per_worker = max(1, host_headroom // num_workers)
+
+    budget_per_worker = _resolve_per_worker_budget_bytes(eff_budget)
+    if host_per_worker is not None and budget_per_worker is not None:
+        per_worker_available_bytes: int | None = min(host_per_worker, budget_per_worker)
+    elif budget_per_worker is not None:
+        per_worker_available_bytes = budget_per_worker
+    else:
+        per_worker_available_bytes = host_per_worker
+
+    return HardwareSnapshot(
+        total_bytes=total_bytes,
+        available_bytes=available_bytes,
+        process_rss_bytes=process_rss_bytes,
+        cpu_count=cpu_count,
+        num_workers=num_workers,
+        per_worker_available_bytes=per_worker_available_bytes,
+        source=source,
+    )
 
 
 def _resolve_per_worker_budget_bytes(eff_budget: ResourceBudget | None) -> int | None:
@@ -775,25 +1058,9 @@ def _resolve_slab_knob(
     return getattr(_DEFAULT_PLANNER_POLICY, attr)
 
 
-def resolve_slab_chunk_size(
-    nlev: int,
-    ncol: int,
-    itemsize: int,
-    *,
-    n_active_fields: int = 1,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | None = None,
-) -> int:
-    """Resolve effective vertical slab chunk depth ``K`` from array footprint and active budget.
-
-    Precedence:
-    ``explicit int chunk_size > None (monolithic nlev) > active resource_budget / PlannerPolicy > env vars > runtime defaults``.
-    """
-    eff_nlev = max(1, int(nlev))
-
+def _validate_chunk_size_arg(chunk_size: int | Literal["auto"] | None, n_units: int) -> int | None:
     if chunk_size is None:
-        return eff_nlev
+        return n_units
     if isinstance(chunk_size, bool):
         raise ValueError(
             f"chunk_size must be a positive integer, 'auto', or None; got {chunk_size!r}"
@@ -808,6 +1075,221 @@ def resolve_slab_chunk_size(
     if not (isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"):
         raise ValueError(
             f"chunk_size must be a positive integer, 'auto', or None; got {chunk_size!r}"
+        )
+    return None
+
+
+def plan_dynamic_batch_size(
+    data: DataFootprint,
+    *,
+    operator: OperatorCostProfile | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    hardware: HardwareSnapshot | None = None,
+) -> int:
+    """Solve 3-pillar Hardware x Operator x Data dynamic batch size ``K``.
+
+    Precedence:
+    ``explicit int chunk_size > None (n_units) > explicit policy/budget/env slab_target_bytes > FULLPOS_SLAB_LEVELS > 3-pillar Pareto solver``.
+    """
+    eff_nlev = data.n_units
+    validated = _validate_chunk_size_arg(chunk_size, eff_nlev)
+    if validated is not None:
+        return validated
+
+    eff_budget = budget if budget is not None else get_active_resource_budget()
+    explicit_policy = coerce_planner_policy(policy)
+    budget_policy = eff_budget.policy if eff_budget is not None else None
+    eff_policy = explicit_policy or budget_policy or _DEFAULT_PLANNER_POLICY
+
+    eff_fields = max(data.n_active_fields, data.shared_grid_fields)
+    base_unit_bytes = max(1, data.cols_per_unit * data.itemsize * eff_fields)
+    copy_overhead = 0 if data.is_contiguous else base_unit_bytes
+    scratch_per_unit = max(0, operator.scratch_bytes_per_unit) if operator is not None else 0
+    per_unit_working_bytes = base_unit_bytes + scratch_per_unit + copy_overhead
+    total_bytes = eff_nlev * base_unit_bytes
+    total_working_bytes = eff_nlev * per_unit_working_bytes
+
+    eff_min_chunk_bytes = int(
+        _resolve_slab_knob(
+            "slab_min_chunk_bytes",
+            explicit_policy,
+            eff_budget,
+            _read_env_memory_bytes("FULLPOS_MIN_CHUNK_BYTES"),
+        )
+    )
+    eff_budget_fraction = float(
+        _resolve_slab_knob("slab_budget_fraction", explicit_policy, eff_budget, None)
+    )
+
+    per_worker_budget = _resolve_per_worker_budget_bytes(eff_budget)
+    hw_avail: int | None
+    if hardware is not None:
+        hw_avail = hardware.per_worker_available_bytes
+        if hw_avail is None and hardware.available_bytes is not None:
+            hw_headroom = max(1, int(hardware.available_bytes * float(eff_policy.node_headroom_ratio)))
+            hw_avail = max(1, hw_headroom // max(1, hardware.num_workers))
+    elif operator is not None:
+        hw_avail = probe_hardware_snapshot(eff_budget, policy=eff_policy).per_worker_available_bytes
+    else:
+        hw_avail = None
+
+    if hw_avail is not None and per_worker_budget is not None:
+        eff_avail: int | None = min(hw_avail, per_worker_budget)
+    elif per_worker_budget is not None:
+        eff_avail = per_worker_budget
+    else:
+        eff_avail = hw_avail
+
+    if total_bytes <= eff_min_chunk_bytes:
+        if operator is None or eff_avail is None:
+            return eff_nlev
+        monolithic_need = (
+            total_working_bytes
+            + max(0, operator.fixed_table_bytes)
+            + max(0, operator.output_state_bytes)
+        )
+        if monolithic_need <= int(eff_avail * eff_budget_fraction):
+            return eff_nlev
+
+    eff_min_levels = int(_resolve_slab_knob("slab_min_levels", explicit_policy, eff_budget, None))
+    eff_max_levels = int(_resolve_slab_knob("slab_max_levels", explicit_policy, eff_budget, None))
+    if eff_max_levels < eff_min_levels:
+        raise ValueError(
+            f"slab_max_levels ({eff_max_levels}) must be >= slab_min_levels ({eff_min_levels})"
+        )
+
+    headroom: int | None = None
+    if eff_avail is not None:
+        if operator is not None:
+            headroom = max(
+                per_unit_working_bytes,
+                int(eff_avail * eff_budget_fraction)
+                - max(0, operator.fixed_table_bytes // 4)
+                - max(0, operator.output_state_bytes),
+            )
+        else:
+            headroom = max(per_unit_working_bytes, int(eff_avail * eff_budget_fraction))
+        k_mem = max(1, headroom // per_unit_working_bytes)
+    else:
+        k_mem = eff_nlev
+
+    op_max = operator.optimal_max_batch if operator is not None else eff_max_levels
+    k_upper = max(1, min(eff_nlev, eff_max_levels, op_max, k_mem))
+    k_floor = min(eff_min_levels, k_upper)
+    eff_storage_chunk = (
+        data.storage_chunk_units
+        if data.storage_chunk_units is not None
+        else (eff_budget.storage_chunk_levels if eff_budget is not None else None)
+    )
+
+    env_target_bytes = _read_env_memory_bytes("FULLPOS_SLAB_TARGET_BYTES")
+    has_explicit_target = (
+        (
+            explicit_policy is not None
+            and explicit_policy.slab_target_bytes != _DEFAULT_PLANNER_POLICY.slab_target_bytes
+        )
+        or (eff_budget is not None and eff_budget.slab_target_bytes is not None)
+        or (
+            budget_policy is not None
+            and budget_policy.slab_target_bytes != _DEFAULT_PLANNER_POLICY.slab_target_bytes
+        )
+        or env_target_bytes is not None
+    )
+    eff_target_bytes = int(
+        _resolve_slab_knob(
+            "slab_target_bytes",
+            explicit_policy,
+            eff_budget,
+            env_target_bytes,
+        )
+    )
+    if has_explicit_target:
+        eff_target = eff_target_bytes
+        if per_worker_budget is not None:
+            eff_target = min(eff_target, int(per_worker_budget * eff_budget_fraction))
+        if headroom is not None:
+            eff_target = min(eff_target, headroom)
+        k_pow2 = _floor_pow2(eff_target // per_unit_working_bytes)
+        clamped = min(k_upper, max(k_floor, k_pow2))
+        return _align_batch_to_storage_chunk(clamped, eff_storage_chunk, k_floor, k_upper)
+
+    has_budget_levels = eff_budget is not None and (
+        eff_budget.slab_min_levels is not None or eff_budget.slab_max_levels is not None
+    )
+    if explicit_policy is None and not has_budget_levels and budget_policy is None:
+        fixed_env_levels = _read_env_positive_int("FULLPOS_SLAB_LEVELS")
+        if fixed_env_levels is not None:
+            return max(1, min(eff_nlev, fixed_env_levels))
+
+    if operator is not None:
+        fixed_table = max(0, operator.fixed_table_bytes)
+        if fixed_table > eff_target_bytes:
+            base_pareto = min(
+                4 * eff_target_bytes,
+                int(math.isqrt(fixed_table * 2 * eff_target_bytes)),
+            )
+        else:
+            base_pareto = eff_target_bytes
+        if eff_avail is not None and headroom is not None:
+            ram_scale = min(1.0, float(eff_avail) / float(12 * 1024**3))
+            pareto_bytes = min(
+                headroom,
+                max(per_unit_working_bytes, int(base_pareto * ram_scale)),
+            )
+            min_batch_bytes = operator.optimal_min_batch * per_unit_working_bytes
+            if eff_avail >= 16 * 1024**3 and min_batch_bytes <= headroom // 8:
+                pareto_bytes = min(headroom, max(pareto_bytes, min_batch_bytes))
+        else:
+            pareto_bytes = base_pareto
+        k_pow2 = _floor_pow2(pareto_bytes // per_unit_working_bytes)
+        clamped = min(k_upper, max(k_floor, k_pow2))
+        return _align_batch_to_storage_chunk(clamped, eff_storage_chunk, k_floor, k_upper)
+
+    eff_target = min(eff_target_bytes, headroom) if headroom is not None else eff_target_bytes
+    k_pow2 = _floor_pow2(eff_target // per_unit_working_bytes)
+    clamped = min(k_upper, max(k_floor, k_pow2))
+    return _align_batch_to_storage_chunk(clamped, eff_storage_chunk, k_floor, k_upper)
+
+
+def resolve_slab_chunk_size(
+    nlev: int,
+    ncol: int,
+    itemsize: int,
+    *,
+    n_active_fields: int = 1,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    operator: OperatorCostProfile | None = None,
+    storage_chunk_levels: int | None = None,
+    hardware: HardwareSnapshot | None = None,
+) -> int:
+    """Resolve effective vertical slab chunk depth ``K`` from array footprint and active budget.
+
+    Precedence:
+    ``explicit int chunk_size > None (monolithic nlev) > active resource_budget / PlannerPolicy > env vars > runtime defaults``.
+    """
+    eff_nlev = max(1, int(nlev))
+    validated = _validate_chunk_size_arg(chunk_size, eff_nlev)
+    if validated is not None:
+        return validated
+
+    if operator is not None or storage_chunk_levels is not None:
+        return plan_dynamic_batch_size(
+            DataFootprint(
+                n_units=eff_nlev,
+                cols_per_unit=max(1, int(ncol)),
+                itemsize=max(1, int(itemsize)),
+                n_active_fields=max(1, int(n_active_fields)),
+                storage_chunk_units=storage_chunk_levels,
+            ),
+            operator=operator,
+            chunk_size=chunk_size,
+            budget=budget,
+            policy=policy,
+            hardware=hardware,
         )
 
     eff_budget = budget if budget is not None else get_active_resource_budget()
@@ -861,18 +1343,23 @@ def resolve_slab_chunk_size(
         eff_target = eff_target_bytes
 
     raw_k = eff_target // bytes_per_level
-    k_pow2 = (1 << (raw_k.bit_length() - 1)) if raw_k >= 1 else 1
+    k_pow2 = _floor_pow2(raw_k)
     clamped = min(eff_max_levels, max(eff_min_levels, k_pow2))
     return max(1, min(eff_nlev, clamped))
 
 
 __all__ = [
+    "DataFootprint",
+    "HardwareSnapshot",
+    "OperatorCostProfile",
     "PlannerPolicy",
     "ResourceBudget",
     "active_num_threads",
     "active_rayon_threads",
     "coerce_planner_policy",
     "get_active_resource_budget",
+    "plan_dynamic_batch_size",
+    "probe_hardware_snapshot",
     "resolve_budget_value",
     "resolve_planner_policy_dict",
     "resolve_slab_chunk_size",

@@ -1453,15 +1453,7 @@ impl RegularHorizontalPlan {
         Ok(out)
     }
 
-    /// Interpolate a batch of `nfields` contiguous fields (`nfields * nsrc`) into `nfields * n_targets`.
-    ///
-    /// Both Fortran-ordered point-major `(nsrc, nfields)` and C-ordered field-major `(nfields, nsrc)`
-    /// share the exact same contiguous flat layout (`field f` at `f * nsrc .. (f + 1) * nsrc`)!
-    fn apply_contiguous_batch<T: FullposFloat>(
-        &self,
-        values: &[T],
-        nfields: usize,
-    ) -> Result<Vec<T>> {
+    fn validate_contiguous_batch_dims(&self, values_len: usize, nfields: usize) -> Result<usize> {
         if nfields == 0 {
             return Err(FullposError::InvalidArgument(
                 "values must contain at least one field".to_string(),
@@ -1471,23 +1463,42 @@ impl RegularHorizontalPlan {
         let expected_len = nsrc.checked_mul(nfields).ok_or_else(|| {
             FullposError::InvalidArgument("batch input size overflows usize".to_string())
         })?;
-        if values.len() != expected_len {
+        if values_len != expected_len {
             return Err(FullposError::dim_mismatch(
                 format!("{expected_len} elements ({nfields} fields x {nsrc} points)"),
-                format!("{} elements", values.len()),
+                format!("{values_len} elements"),
             ));
         }
-        let out_len = self.n_targets.checked_mul(nfields).ok_or_else(|| {
+        self.n_targets.checked_mul(nfields).ok_or_else(|| {
             FullposError::InvalidArgument("batch output size overflows usize".to_string())
-        })?;
-        let mut out = vec![T::ZERO; out_len];
+        })
+    }
+
+    /// Interpolate a C-contiguous field-major batch `(nfields, nsrc)` directly into a
+    /// caller-provided slice `(nfields, n_targets)` without allocating an output buffer.
+    pub fn apply_batch_field_major_into<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        out: &mut [T],
+    ) -> Result<()> {
+        let out_len = self.validate_contiguous_batch_dims(values.len(), nfields)?;
+        if out.len() != out_len {
+            return Err(FullposError::dim_mismatch(
+                format!(
+                    "{out_len} elements ({nfields} fields x {} targets)",
+                    self.n_targets
+                ),
+                format!("{} elements", out.len()),
+            ));
+        }
         if self.n_targets == 0 {
-            return Ok(out);
+            return Ok(());
         }
 
-        let total_work = out_len;
+        let nsrc = self.source_grid.npoints;
         let n_threads = rayon::current_num_threads();
-        if nfields > 1 && should_parallelize(total_work) {
+        if nfields > 1 && should_parallelize(out_len) {
             if nfields >= n_threads || self.n_targets < PAR_WORK_THRESHOLD {
                 // Parallelize across fields (optimal for 137 vertical levels: zero false sharing!)
                 out.par_chunks_mut(self.n_targets)
@@ -1509,6 +1520,21 @@ impl RegularHorizontalPlan {
             }
         }
 
+        Ok(())
+    }
+
+    /// Interpolate a batch of `nfields` contiguous fields (`nfields * nsrc`) into `nfields * n_targets`.
+    ///
+    /// Both Fortran-ordered point-major `(nsrc, nfields)` and C-ordered field-major `(nfields, nsrc)`
+    /// share the exact same contiguous flat layout (`field f` at `f * nsrc .. (f + 1) * nsrc`)!
+    fn apply_contiguous_batch<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+    ) -> Result<Vec<T>> {
+        let out_len = self.validate_contiguous_batch_dims(values.len(), nfields)?;
+        let mut out = vec![T::ZERO; out_len];
+        self.apply_batch_field_major_into(values, nfields, &mut out)?;
         Ok(out)
     }
 
