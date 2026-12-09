@@ -12,13 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{should_parallelize, validate_batch_and_mask};
-
-/// L2-resident target tile size for fused CSR vector SpMM and basis trig reuse.
-const VECTOR_TILE_SIZE: usize = 2_048;
 
 type TileSlices3<'a, T> = (
     usize,
@@ -151,6 +148,47 @@ fn fill_basis_slice(
 }
 
 /// Build full source basis array `[e_ux, e_uy, e_uz, e_vx, e_vy, e_vz]` once for all `n_src` points.
+fn run_tiles_with_scratch<Item: Send, B: Copy + Send + Sync>(
+    tiles: Vec<Item>,
+    tile_size: usize,
+    parallel: bool,
+    zero: B,
+    run: &(dyn Fn(Item, &mut [B]) + Sync),
+) {
+    let run_tile = |tile: Item, heap: &mut Vec<B>| {
+        if tile_size <= 2048 {
+            let mut stack = [zero; 2048];
+            run(tile, &mut stack);
+        } else {
+            if heap.len() < tile_size {
+                heap.resize(tile_size, zero);
+            }
+            run(tile, &mut heap[..tile_size]);
+        }
+    };
+    if parallel {
+        tiles.into_par_iter().for_each_init(
+            || {
+                if tile_size > 2048 {
+                    vec![zero; tile_size]
+                } else {
+                    Vec::new()
+                }
+            },
+            |heap, tile| run_tile(tile, heap),
+        );
+    } else {
+        let mut heap = if tile_size > 2048 {
+            vec![zero; tile_size]
+        } else {
+            Vec::new()
+        };
+        for tile in tiles {
+            run_tile(tile, &mut heap);
+        }
+    }
+}
+
 fn build_source_bases(
     lats_rad: &[f64],
     lons_rad: &[f64],
@@ -162,11 +200,12 @@ fn build_source_bases(
         return bases;
     }
     if should_parallelize(n) {
+        let tile_size = runtime_config::vector_tile_size();
         bases
-            .par_chunks_mut(VECTOR_TILE_SIZE)
+            .par_chunks_mut(tile_size)
             .enumerate()
             .for_each(|(c_idx, chunk)| {
-                let start = c_idx * VECTOR_TILE_SIZE;
+                let start = c_idx * tile_size;
                 let end = start + chunk.len();
                 let rot_slice = rot.map(|(ca, sa)| (&ca[start..end], &sa[start..end]));
                 fill_basis_slice(
@@ -226,16 +265,17 @@ pub fn uv_to_cartesian_3d<T: ZeroAllocFloat>(
     }
 
     let nan = T::from_f64(f64::NAN);
-    let n_tiles = npts.div_ceil(VECTOR_TILE_SIZE);
+    let tile_size = runtime_config::vector_tile_size();
+    let n_tiles = npts.div_ceil(tile_size);
 
     if nfields == 1 {
         if should_parallelize(npts) {
-            vx.par_chunks_mut(VECTOR_TILE_SIZE)
-                .zip(vy.par_chunks_mut(VECTOR_TILE_SIZE))
-                .zip(vz.par_chunks_mut(VECTOR_TILE_SIZE))
+            vx.par_chunks_mut(tile_size)
+                .zip(vy.par_chunks_mut(tile_size))
+                .zip(vz.par_chunks_mut(tile_size))
                 .enumerate()
                 .for_each(|(t_idx, ((ox, oy), oz))| {
-                    let p0 = t_idx * VECTOR_TILE_SIZE;
+                    let p0 = t_idx * tile_size;
                     let p1 = p0 + ox.len();
                     for j in 0..ox.len() {
                         let p = p0 + j;
@@ -283,8 +323,8 @@ pub fn uv_to_cartesian_3d<T: ZeroAllocFloat>(
     let mut rem_x: Vec<&mut [T]> = vx.chunks_exact_mut(npts).collect();
     let mut rem_y: Vec<&mut [T]> = vy.chunks_exact_mut(npts).collect();
     let mut rem_z: Vec<&mut [T]> = vz.chunks_exact_mut(npts).collect();
-    for p0 in (0..npts).step_by(VECTOR_TILE_SIZE) {
-        let tile_len = (npts - p0).min(VECTOR_TILE_SIZE);
+    for p0 in (0..npts).step_by(tile_size) {
+        let tile_len = (npts - p0).min(tile_size);
         let mut tx = Vec::with_capacity(nfields);
         let mut ty = Vec::with_capacity(nfields);
         let mut tz = Vec::with_capacity(nfields);
@@ -309,8 +349,8 @@ pub fn uv_to_cartesian_3d<T: ZeroAllocFloat>(
         tiles.push((p0, tile_len, tx, ty, tz));
     }
 
-    let process_tile = |(p0, tile_len, mut tx, mut ty, mut tz): TileSlices3<'_, T>| {
-        let mut trig = [[0.0_f64; 4]; VECTOR_TILE_SIZE];
+    let process_tile = |(p0, tile_len, mut tx, mut ty, mut tz): TileSlices3<'_, T>,
+                        trig: &mut [[f64; 4]]| {
         for (j, dst) in trig.iter_mut().take(tile_len).enumerate() {
             let p = p0 + j;
             let (slat, clat) = lats_rad[p].sin_cos();
@@ -342,13 +382,13 @@ pub fn uv_to_cartesian_3d<T: ZeroAllocFloat>(
         }
     };
 
-    if should_parallelize(total) {
-        tiles.into_par_iter().for_each(process_tile);
-    } else {
-        for tile in tiles {
-            process_tile(tile);
-        }
-    }
+    run_tiles_with_scratch(
+        tiles,
+        tile_size,
+        should_parallelize(total),
+        [0.0_f64; 4],
+        &process_tile,
+    );
 
     Ok((vx, vy, vz))
 }
@@ -395,14 +435,15 @@ pub fn cartesian_3d_to_uv<T: ZeroAllocFloat>(
     }
 
     let nan = T::from_f64(f64::NAN);
+    let tile_size = runtime_config::vector_tile_size();
 
     if nfields == 1 {
         if should_parallelize(npts) {
-            u.par_chunks_mut(VECTOR_TILE_SIZE)
-                .zip(v.par_chunks_mut(VECTOR_TILE_SIZE))
+            u.par_chunks_mut(tile_size)
+                .zip(v.par_chunks_mut(tile_size))
                 .enumerate()
                 .for_each(|(t_idx, (ou, ov))| {
-                    let p0 = t_idx * VECTOR_TILE_SIZE;
+                    let p0 = t_idx * tile_size;
                     for j in 0..ou.len() {
                         let p = p0 + j;
                         let vxf = vx[p].to_f64();
@@ -440,12 +481,12 @@ pub fn cartesian_3d_to_uv<T: ZeroAllocFloat>(
         return Ok((u, v));
     }
 
-    let n_tiles = npts.div_ceil(VECTOR_TILE_SIZE);
+    let n_tiles = npts.div_ceil(tile_size);
     let mut tiles: Vec<TileSlices2<'_, T>> = Vec::with_capacity(n_tiles);
     let mut rem_u: Vec<&mut [T]> = u.chunks_exact_mut(npts).collect();
     let mut rem_v: Vec<&mut [T]> = v.chunks_exact_mut(npts).collect();
-    for p0 in (0..npts).step_by(VECTOR_TILE_SIZE) {
-        let tile_len = (npts - p0).min(VECTOR_TILE_SIZE);
+    for p0 in (0..npts).step_by(tile_size) {
+        let tile_len = (npts - p0).min(tile_size);
         let mut tu = Vec::with_capacity(nfields);
         let mut tv = Vec::with_capacity(nfields);
         for row in rem_u.iter_mut() {
@@ -463,8 +504,8 @@ pub fn cartesian_3d_to_uv<T: ZeroAllocFloat>(
         tiles.push((p0, tile_len, tu, tv));
     }
 
-    let process_tile = |(p0, tile_len, mut tu, mut tv): TileSlices2<'_, T>| {
-        let mut trig = [[0.0_f64; 4]; VECTOR_TILE_SIZE];
+    let process_tile = |(p0, tile_len, mut tu, mut tv): TileSlices2<'_, T>,
+                        trig: &mut [[f64; 4]]| {
         for (j, dst) in trig.iter_mut().take(tile_len).enumerate() {
             let p = p0 + j;
             let (slat, clat) = lats_rad[p].sin_cos();
@@ -495,13 +536,13 @@ pub fn cartesian_3d_to_uv<T: ZeroAllocFloat>(
         }
     };
 
-    if should_parallelize(total) {
-        tiles.into_par_iter().for_each(process_tile);
-    } else {
-        for tile in tiles {
-            process_tile(tile);
-        }
-    }
+    run_tiles_with_scratch(
+        tiles,
+        tile_size,
+        should_parallelize(total),
+        [0.0_f64; 4],
+        &process_tile,
+    );
 
     Ok((u, v))
 }
@@ -536,10 +577,11 @@ pub fn curvilinear_rotation_angles(
 
     let mut pts = vec![[0.0_f64; 3]; n];
     if should_parallelize(n) {
-        pts.par_chunks_mut(VECTOR_TILE_SIZE)
+        let tile_size = runtime_config::vector_tile_size();
+        pts.par_chunks_mut(tile_size)
             .enumerate()
             .for_each(|(c_idx, chunk)| {
-                let start = c_idx * VECTOR_TILE_SIZE;
+                let start = c_idx * tile_size;
                 for (j, dst) in chunk.iter_mut().enumerate() {
                     let i = start + j;
                     let (slat, clat) = lats_rad[i].sin_cos();
@@ -1061,9 +1103,10 @@ fn build_single_field_vec3<T: FullposFloat>(
         }
     };
     if should_parallelize(n) {
-        vec3.par_chunks_mut(VECTOR_TILE_SIZE)
+        let tile_size = runtime_config::vector_tile_size();
+        vec3.par_chunks_mut(tile_size)
             .enumerate()
-            .for_each(|(c_idx, chunk)| fill_chunk(c_idx * VECTOR_TILE_SIZE, chunk));
+            .for_each(|(c_idx, chunk)| fill_chunk(c_idx * tile_size, chunk));
     } else {
         fill_chunk(0, &mut vec3);
     }
@@ -1373,10 +1416,11 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
             src_rot_cos_sin,
             src_mask,
         );
+        let tile_size = runtime_config::vector_tile_size();
         if should_parallelize(n_tgt) {
             u_out
-                .par_chunks_mut(VECTOR_TILE_SIZE)
-                .zip(v_out.par_chunks_mut(VECTOR_TILE_SIZE))
+                .par_chunks_mut(tile_size)
+                .zip(v_out.par_chunks_mut(tile_size))
                 .enumerate()
                 .for_each(|(c_idx, (ut, vt))| {
                     eval_vector_csr_tile_single_vec3(
@@ -1384,7 +1428,7 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
                         col_idx,
                         weights,
                         nnz_u64,
-                        c_idx * VECTOR_TILE_SIZE,
+                        c_idx * tile_size,
                         &src_vec3,
                         tgt_lats_rad,
                         tgt_lons_rad,
@@ -1431,12 +1475,13 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
 
     let s_basis = build_source_bases(src_lats_rad, src_lons_rad, src_rot_cos_sin);
 
-    let n_tiles = n_tgt.div_ceil(VECTOR_TILE_SIZE);
+    let tile_size = runtime_config::vector_tile_size();
+    let n_tiles = n_tgt.div_ceil(tile_size);
     let mut tiles: Vec<TileSlices2<'_, T>> = Vec::with_capacity(n_tiles);
     let mut rem_u: Vec<&mut [T]> = u_out.chunks_exact_mut(n_tgt).collect();
     let mut rem_v: Vec<&mut [T]> = v_out.chunks_exact_mut(n_tgt).collect();
-    for t0 in (0..n_tgt).step_by(VECTOR_TILE_SIZE) {
-        let tile_len = (n_tgt - t0).min(VECTOR_TILE_SIZE);
+    for t0 in (0..n_tgt).step_by(tile_size) {
+        let tile_len = (n_tgt - t0).min(tile_size);
         let mut tu = Vec::with_capacity(nfields);
         let mut tv = Vec::with_capacity(nfields);
         for row in rem_u.iter_mut() {
@@ -1456,9 +1501,9 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
 
     let use_fast = src_mask.is_none() && missing_mode != MissingValueMode::Heaviest;
 
-    let run_tile = |(t0, tile_len, mut tu, mut tv): TileSlices2<'_, T>| {
+    let run_tile = |(t0, tile_len, mut tu, mut tv): TileSlices2<'_, T>,
+                    t_basis_tile: &mut [[f64; 6]]| {
         let t1 = t0 + tile_len;
-        let mut t_basis_tile = [[0.0_f64; 6]; VECTOR_TILE_SIZE];
         let tgt_rot_slice = tgt_rot_cos_sin.map(|(ca, sa)| (&ca[t0..t1], &sa[t0..t1]));
         fill_basis_slice(
             &tgt_lats_rad[t0..t1],
@@ -1511,13 +1556,13 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
         }
     };
 
-    if should_parallelize(out_len) || should_parallelize(n_tgt * nfields.max(1)) {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        for tile in tiles {
-            run_tile(tile);
-        }
-    }
+    run_tiles_with_scratch(
+        tiles,
+        tile_size,
+        should_parallelize(out_len) || should_parallelize(n_tgt * nfields.max(1)),
+        [0.0_f64; 6],
+        &run_tile,
+    );
 
     if bad_rp.load(Ordering::Relaxed) {
         return Err(FullposError::InvalidArgument(

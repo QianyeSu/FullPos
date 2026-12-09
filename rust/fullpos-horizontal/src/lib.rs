@@ -79,7 +79,8 @@ pub use cubed_sphere::{
     CubedSphereLayout, CubedSphereOrConservative, CubedSphereSpec,
 };
 pub use fe::{
-    apply_fe_batch, apply_fe_single, calculate_cell_longest_diagonal, clear_fe_caches,
+    apply_fe_batch, apply_fe_batch_with_tolerances, apply_fe_single,
+    apply_fe_single_with_tolerances, calculate_cell_longest_diagonal, clear_fe_caches,
     global_fe_cache, FeConnectivity, FeMesh, FeMissingMode, FeOptions, FePlan, FePlanCache,
     FeProjectionFail, FeQuadMode, DEFAULT_FE_EPSILON, DEFAULT_MAX_CACHED_FE_PLANS,
     MAX_FE_EPSILON_ATTEMPTS,
@@ -142,8 +143,8 @@ pub use plan::{
     horizontal_regular_kernel_batch_for_grid,
     horizontal_regular_kernel_batch_for_grid_with_polar_mode, horizontal_regular_kernel_for_grid,
     horizontal_regular_kernel_for_grid_with_polar_mode, is_regular_stencil_safe_lat,
-    HaloHorizontalPlan, HaloPlanKey, HorizontalPlanCache, RegularHorizontalPlan, RegularPlanKey,
-    DEFAULT_PUNDEF, MAX_CACHED_PLANS,
+    sync_cache_limits, HaloHorizontalPlan, HaloPlanKey, HorizontalPlanCache, RegularHorizontalPlan,
+    RegularPlanKey, DEFAULT_PUNDEF, MAX_CACHED_PLANS,
 };
 pub use projection::{
     rotate_tensor_field, rotate_vector_field, scale_tensor_by_map_factor, ProjectedGridGeometry,

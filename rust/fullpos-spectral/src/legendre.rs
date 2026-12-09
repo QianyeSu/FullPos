@@ -27,9 +27,6 @@ use rayon::prelude::*;
 use crate::gauss::GaussianQuadrature;
 use crate::geometry::SpectralGeometry;
 
-/// Number of northern-hemisphere latitudes evaluated per parallel setup tile to bound peak RSS.
-const SETUP_LAT_TILE: usize = 32;
-
 /// Triangular lower-packed index for `(n, m)` with `0 <= m <= n`.
 #[inline]
 fn tri_idx(n: usize, m: usize) -> usize {
@@ -331,7 +328,7 @@ fn suleg_core(
 
     let use_par =
         ndgnh.saturating_mul(insmax) >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
-    let tile_size = SETUP_LAT_TILE.min(ndgnh.max(1));
+    let tile_size = fullpos_core::runtime_config::legendre_setup_lat_tile().min(ndgnh.max(1));
 
     // Reuse one small tile buffer across latitude tiles to keep peak RSS minimal.
     let mut tile_tris: Vec<Vec<f64>> = (0..tile_size).map(|_| vec![0.0_f64; tri_len]).collect();
@@ -468,7 +465,7 @@ pub(crate) fn eval_legendre_on_mus(mus: &[f64], max_m: usize, max_deg: usize) ->
         return blocks;
     }
 
-    let tile_cap = SETUP_LAT_TILE.min(nlat);
+    let tile_cap = fullpos_core::runtime_config::legendre_setup_lat_tile().min(nlat);
     let mut tile_tris: Vec<Vec<f64>> = (0..tile_cap).map(|_| vec![0.0_f64; tri_len]).collect();
     let use_par =
         nlat.saturating_mul(tri_len) >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
@@ -541,7 +538,7 @@ pub(crate) fn eval_legendre_split_nh(
         return (sym_blocks, asym_blocks);
     }
 
-    let tile_cap = SETUP_LAT_TILE.min(ndgnh);
+    let tile_cap = fullpos_core::runtime_config::legendre_setup_lat_tile().min(ndgnh);
     let mut tile_tris: Vec<Vec<f64>> = (0..tile_cap).map(|_| vec![0.0_f64; tri_len]).collect();
     let use_par =
         ndgnh.saturating_mul(tri_len) >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;

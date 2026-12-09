@@ -292,7 +292,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "fullpos-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "rayon",
  "thiserror 2.0.21",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-horizontal"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fullpos-core",
  "rayon",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-py"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fullpos-core",
  "fullpos-horizontal",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-spectral"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "faer",
  "fullpos-core",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-vertical"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fullpos-core",
  "rayon",

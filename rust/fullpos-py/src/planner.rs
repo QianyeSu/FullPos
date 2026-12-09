@@ -3,17 +3,17 @@
 //! and GIL-released parallel block tile repacker.
 
 use fullpos_core::planner::{
-    adjust_batch_window_with_shared_env as rs_adjust_batch_window_with_shared_env,
-    adjust_vertical_chunk_levels_with_env as rs_adjust_vertical_chunk_levels_with_env,
+    adjust_batch_window_with_policy_env as rs_adjust_batch_window_with_policy_env,
+    adjust_vertical_chunk_levels_with_policy_env as rs_adjust_vertical_chunk_levels_with_policy_env,
     consolidate_chunks as rs_consolidate_chunks,
     multistage_rechunking_plan as rs_multistage_rechunking_plan,
     parse_max_mem_env as rs_parse_max_mem_env,
-    plan_streaming_rechunk_with_topology_env as rs_plan_streaming_rechunk_with_topology_env,
-    plan_worker_pool_with_streaming_env as rs_plan_worker_pool_with_streaming_env,
+    plan_streaming_rechunk_with_policy_env as rs_plan_streaming_rechunk_with_policy_env,
+    plan_worker_pool_with_policy_env as rs_plan_worker_pool_with_policy_env,
     probe_allocation_parallelism as rs_probe_allocation_parallelism,
     probe_system_memory as rs_probe_system_memory,
-    repack_contiguous_tiles as rs_repack_contiguous_tiles, RechunkStage, StreamingSizing,
-    SystemMemoryInfo,
+    repack_contiguous_tiles as rs_repack_contiguous_tiles, PlannerPolicy, RechunkStage,
+    StreamingSizing, SystemMemoryInfo,
 };
 
 fn py_workers_env() -> Option<String> {
@@ -36,7 +36,107 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
+use crate::ffi::{
+    extract_mapping_items, extract_opt_f64, extract_opt_mem_bytes, is_auto_str, unknown_key_err,
+};
 use crate::{detach_scoped, error_to_py};
+
+const PLANNER_POLICY_FIELDS: [&str; 14] = [
+    "node_headroom_ratio",
+    "auto_budget_ratio",
+    "high_watermark_ratio",
+    "spike_multiplier",
+    "spike_budget_ratio",
+    "batch_coalesce_ratio",
+    "vertical_grow_ratio",
+    "low_ram_ceiling_bytes",
+    "ultra_low_ram_ceiling_bytes",
+    "worker_min_budget_bytes",
+    "knee_cap_bytes",
+    "knee_cap_per_cpu_bytes",
+    "knee_cap_min_bytes",
+    "knee_cap_max_bytes",
+];
+
+#[inline(never)]
+fn policy_from_opt_dict(policy: Option<&Bound<'_, PyAny>>) -> PyResult<PlannerPolicy> {
+    let def = PlannerPolicy::default();
+    let Some(obj) = policy else {
+        return Ok(def);
+    };
+    if obj.is_none() || is_auto_str(obj) {
+        return Ok(def);
+    }
+    let items = extract_mapping_items(obj.py(), obj, "PlannerPolicy")?;
+    let mut p = def;
+    for (k, v) in items {
+        match k.as_str() {
+            "node_headroom_ratio" => {
+                p.node_headroom_ratio = extract_opt_f64(Some(&v), "node_headroom_ratio")?
+                    .unwrap_or(def.node_headroom_ratio);
+            }
+            "auto_budget_ratio" => {
+                p.auto_budget_ratio = extract_opt_f64(Some(&v), "auto_budget_ratio")?
+                    .unwrap_or(def.auto_budget_ratio);
+            }
+            "high_watermark_ratio" => {
+                p.high_watermark_ratio = extract_opt_f64(Some(&v), "high_watermark_ratio")?
+                    .unwrap_or(def.high_watermark_ratio);
+            }
+            "spike_multiplier" => {
+                p.spike_multiplier =
+                    extract_opt_f64(Some(&v), "spike_multiplier")?.unwrap_or(def.spike_multiplier);
+            }
+            "spike_budget_ratio" => {
+                p.spike_budget_ratio = extract_opt_f64(Some(&v), "spike_budget_ratio")?
+                    .unwrap_or(def.spike_budget_ratio);
+            }
+            "batch_coalesce_ratio" => {
+                p.batch_coalesce_ratio = extract_opt_f64(Some(&v), "batch_coalesce_ratio")?
+                    .unwrap_or(def.batch_coalesce_ratio);
+            }
+            "vertical_grow_ratio" => {
+                p.vertical_grow_ratio = extract_opt_f64(Some(&v), "vertical_grow_ratio")?
+                    .unwrap_or(def.vertical_grow_ratio);
+            }
+            "low_ram_ceiling_bytes" => {
+                p.low_ram_ceiling_bytes = extract_opt_mem_bytes(Some(&v), "low_ram_ceiling_bytes")?
+                    .unwrap_or(def.low_ram_ceiling_bytes);
+            }
+            "ultra_low_ram_ceiling_bytes" => {
+                p.ultra_low_ram_ceiling_bytes =
+                    extract_opt_mem_bytes(Some(&v), "ultra_low_ram_ceiling_bytes")?
+                        .unwrap_or(def.ultra_low_ram_ceiling_bytes);
+            }
+            "worker_min_budget_bytes" => {
+                p.worker_min_budget_bytes =
+                    extract_opt_mem_bytes(Some(&v), "worker_min_budget_bytes")?
+                        .unwrap_or(def.worker_min_budget_bytes);
+            }
+            "knee_cap_bytes" => {
+                p.knee_cap_bytes = extract_opt_mem_bytes(Some(&v), "knee_cap_bytes")?;
+            }
+            "knee_cap_per_cpu_bytes" => {
+                p.knee_cap_per_cpu_bytes =
+                    extract_opt_mem_bytes(Some(&v), "knee_cap_per_cpu_bytes")?
+                        .unwrap_or(def.knee_cap_per_cpu_bytes);
+            }
+            "knee_cap_min_bytes" => {
+                p.knee_cap_min_bytes = extract_opt_mem_bytes(Some(&v), "knee_cap_min_bytes")?
+                    .unwrap_or(def.knee_cap_min_bytes);
+            }
+            "knee_cap_max_bytes" => {
+                p.knee_cap_max_bytes = extract_opt_mem_bytes(Some(&v), "knee_cap_max_bytes")?
+                    .unwrap_or(def.knee_cap_max_bytes);
+            }
+            _ => {
+                return Err(unknown_key_err("PlannerPolicy", &k, &PLANNER_POLICY_FIELDS));
+            }
+        }
+    }
+    p.validate().map_err(error_to_py)?;
+    Ok(p)
+}
 
 fn mem_info_to_dict<'py>(py: Python<'py>, info: &SystemMemoryInfo) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -218,6 +318,7 @@ fn resolve_mem_override(
     shared_mmap_bytes=0,
     storage_chunk_levels=None,
     prefetch_buffers=1,
+    policy=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn plan_streaming_rechunk<'py>(
@@ -243,13 +344,15 @@ fn plan_streaming_rechunk<'py>(
     shared_mmap_bytes: u64,
     storage_chunk_levels: Option<usize>,
     prefetch_buffers: usize,
+    policy: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let policy_cfg = policy_from_opt_dict(policy)?;
     let (mem_override, alloc_cpus_override) = resolve_mem_override(mem_info_override)?;
     let fullpos_workers_env = py_workers_env();
     let eff_max_mem = explicit_max_mem_bytes.or_else(py_max_mem_env);
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
     let run = || {
-        rs_plan_streaming_rechunk_with_topology_env(
+        rs_plan_streaming_rechunk_with_policy_env(
             &outer_shape,
             horiz_src_elements,
             &horiz_tgt_shape,
@@ -274,6 +377,7 @@ fn plan_streaming_rechunk<'py>(
             fullpos_workers_env.as_deref(),
             rayon_threads_env.as_deref(),
             alloc_cpus_override,
+            &policy_cfg,
         )
     };
     #[allow(clippy::disallowed_methods)] // Serial memory/chunk planner computation (no Rayon).
@@ -330,10 +434,11 @@ fn plan_streaming_rechunk<'py>(
     num_workers=None,
     extra_private_bytes=0,
     shared_mmap_bytes=0,
+    policy=None,
 ))]
 #[allow(clippy::too_many_arguments)]
-fn adjust_batch_window(
-    py: Python<'_>,
+fn adjust_batch_window<'py>(
+    py: Python<'py>,
     current_batch: Vec<u64>,
     align_chunks: Vec<u64>,
     outer_shape: Vec<u64>,
@@ -347,9 +452,11 @@ fn adjust_batch_window(
     num_workers: Option<usize>,
     extra_private_bytes: u64,
     shared_mmap_bytes: u64,
-) -> PyResult<Bound<'_, PyDict>> {
+    policy: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let policy_cfg = policy_from_opt_dict(policy)?;
     let fullpos_workers_env = py_workers_env();
-    let adj = rs_adjust_batch_window_with_shared_env(
+    let adj = rs_adjust_batch_window_with_policy_env(
         &current_batch,
         &align_chunks,
         &outer_shape,
@@ -364,6 +471,7 @@ fn adjust_batch_window(
         extra_private_bytes,
         shared_mmap_bytes,
         fullpos_workers_env.as_deref(),
+        &policy_cfg,
     )
     .map_err(error_to_py)?;
     let d = PyDict::new(py);
@@ -390,10 +498,11 @@ fn adjust_batch_window(
     num_workers=None,
     extra_private_bytes=0,
     shared_mmap_bytes=0,
+    policy=None,
 ))]
 #[allow(clippy::too_many_arguments)]
-fn adjust_vertical_chunk_levels(
-    py: Python<'_>,
+fn adjust_vertical_chunk_levels<'py>(
+    py: Python<'py>,
     current_chunk_levels: usize,
     total_levels: usize,
     storage_chunk_levels: Option<usize>,
@@ -407,9 +516,11 @@ fn adjust_vertical_chunk_levels(
     num_workers: Option<usize>,
     extra_private_bytes: u64,
     shared_mmap_bytes: u64,
-) -> PyResult<Bound<'_, PyDict>> {
+    policy: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let policy_cfg = policy_from_opt_dict(policy)?;
     let fullpos_workers_env = py_workers_env();
-    let adj = rs_adjust_vertical_chunk_levels_with_env(
+    let adj = rs_adjust_vertical_chunk_levels_with_policy_env(
         current_chunk_levels,
         total_levels,
         storage_chunk_levels,
@@ -424,6 +535,7 @@ fn adjust_vertical_chunk_levels(
         extra_private_bytes,
         shared_mmap_bytes,
         fullpos_workers_env.as_deref(),
+        &policy_cfg,
     )
     .map_err(error_to_py)?;
     let d = PyDict::new(py);
@@ -456,6 +568,7 @@ fn adjust_vertical_chunk_levels(
     state_bytes=None,
     per_level_input_bytes=None,
     tile_scratch_bytes=None,
+    policy=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn plan_worker_pool<'py>(
@@ -479,7 +592,9 @@ fn plan_worker_pool<'py>(
     state_bytes: Option<u64>,
     per_level_input_bytes: Option<u64>,
     tile_scratch_bytes: Option<u64>,
+    policy: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let policy_cfg = policy_from_opt_dict(policy)?;
     let (mem_override, alloc_cpus_override) = resolve_mem_override(mem_info_override)?;
     let fullpos_workers_env = py_workers_env();
     let eff_max_mem = explicit_max_mem_bytes.or_else(py_max_mem_env);
@@ -496,7 +611,7 @@ fn plan_worker_pool<'py>(
             None
         };
     let run = || {
-        rs_plan_worker_pool_with_streaming_env(
+        rs_plan_worker_pool_with_policy_env(
             task_count,
             per_worker_base_bytes,
             extra_private_bytes,
@@ -517,6 +632,7 @@ fn plan_worker_pool<'py>(
             rayon_threads_env.as_deref(),
             alloc_cpus_override,
             streaming_sizing,
+            &policy_cfg,
         )
     };
     #[allow(clippy::disallowed_methods)] // Serial worker-pool planner computation (no Rayon).

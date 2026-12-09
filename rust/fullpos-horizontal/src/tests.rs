@@ -16,11 +16,12 @@ use crate::{
     horizontal_regular_kernel_batch_field_major, horizontal_regular_kernel_for_grid,
     is_regular_stencil_safe_lat, modify_precipitation_field, modify_precipitation_field_batch,
     suhow1, suhow1_raw, suhow2, suhow2_raw, suhowlsm_bilinear_16_patterns,
-    suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights, suhox1, ConservativeGrid,
-    ConservativePlan, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloHorizontalPlan,
-    HaloKernelInputs, HealpixInterpMethod, HealpixPlan, HorizontalPlanCache, InterpolationMethod,
-    MaskedApplyOptions, MaskedPlanCache, MissingValueMode, MonotonicMode, PolarMode,
-    RegularHorizontalPlan, SourceRowGrid, DEFAULT_PUNDEF, MAX_CACHED_PLANS, MIR_351_TOL_RAD,
+    suhowlsm_bilinear_weights, suhowlsm_quadratic12_weights, suhox1, sync_cache_limits,
+    ConservativeGrid, ConservativePlan, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs,
+    HaloHorizontalPlan, HaloKernelInputs, HealpixInterpMethod, HealpixPlan, HorizontalPlanCache,
+    InterpolationMethod, MaskedApplyOptions, MaskedPlanCache, MissingValueMode, MonotonicMode,
+    PolarMode, RegularHorizontalPlan, SourceRowGrid, DEFAULT_PUNDEF, MAX_CACHED_PLANS,
+    MIR_351_TOL_RAD,
 };
 
 /// Coordinates process-wide plan-cache tests under high-thread-count `cargo test`:
@@ -734,6 +735,9 @@ fn suhow_raw_multilinear_and_suhow2_mask_renormalization() {
 
 #[test]
 fn plan_cache_reuse_separability_lru_eviction_and_clear() {
+    let _cfg_guard = crate::plan::RUNTIME_CONFIG_TEST_LOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let cache = HorizontalPlanCache::new();
     let spec = GaussianGridSpec::octahedral(8).unwrap();
     let src_lats = nonuniform_desc_lats_rad(8);
@@ -5072,4 +5076,168 @@ fn test_poly2d_overflow_cold_heap_fallback() {
         (area_diamond - area_diamond_stack).abs() < 1e-12 && area_diamond > 0.0,
         "mid-clip spill mismatch: heap={area_diamond}, stack={area_diamond_stack}"
     );
+}
+
+#[test]
+fn runtime_config_tile_invariance_and_sync_cache_limits() {
+    use crate::{apply_caas_filter_batch, cartesian_3d_to_uv, uv_to_cartesian_3d};
+    use fullpos_core::runtime_config;
+    use std::sync::Mutex;
+
+    static RUNTIME_CFG_MUTEX: Mutex<()> = Mutex::new(());
+    let _mtx_guard = RUNTIME_CFG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _rw_guard = crate::plan::RUNTIME_CONFIG_TEST_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let _cache_guard = lock_global_cache_exclusive();
+
+    struct RestoreGuard;
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            let _ = runtime_config::reset_runtime_config();
+            sync_cache_limits();
+            clear_caches();
+        }
+    }
+    let _restore = RestoreGuard;
+
+    // 1. Verify sync_cache_limits shrinks an already-initialized global cache immediately.
+    clear_caches();
+    let spec = GaussianGridSpec::octahedral(8).unwrap();
+    let src_lats = nonuniform_desc_lats_rad(8);
+    let tgt_lats_1d = synthetic_desc_lats_rad(10);
+    let tgt_lons_1d = regular_lons_rad(20);
+    let (tlats, tlons) = meshgrid(&tgt_lats_1d, &tgt_lons_1d);
+    for k in 0..4_usize {
+        let shifted: Vec<f64> = tlons.iter().map(|&l| l + (k as f64) * 0.002).collect();
+        let _ = global_horizontal_cache()
+            .get_or_build_regular(
+                spec.clone(),
+                &src_lats,
+                &tlats,
+                &shifted,
+                InterpolationMethod::Bilinear,
+                MonotonicMode::Off,
+            )
+            .unwrap();
+    }
+    assert_eq!(global_horizontal_cache().counts().0, 4);
+
+    let mut cfg = runtime_config::snapshot();
+    cfg.horizontal_plan_cache_size = 2;
+    runtime_config::set_runtime_config(cfg).unwrap();
+    sync_cache_limits();
+    assert_eq!(global_horizontal_cache().counts().0, 2);
+
+    // 2. Verify horizontal_target_tile_size invariance on unstructured target (> PAR_WORK_THRESHOLD).
+    let n_tgt = 17_000_usize;
+    let u_lats: Vec<f64> = (0..n_tgt)
+        .map(|i| -1.2 + 2.4 * ((i as f64) / ((n_tgt - 1) as f64)))
+        .collect();
+    let u_lons: Vec<f64> = (0..n_tgt)
+        .map(|i| 2.0 * PI * ((i % 180) as f64) / 180.0)
+        .collect();
+    let src_vals: Vec<f64> = (0..spec.npoints).map(|i| (i as f64) * 0.01).collect();
+
+    cfg.horizontal_target_tile_size = 64;
+    runtime_config::set_runtime_config(cfg).unwrap();
+    let out_small_tile = horizontal_regular_kernel(
+        &src_vals,
+        spec.clone(),
+        &src_lats,
+        &u_lats,
+        &u_lons,
+        InterpolationMethod::Bilinear,
+        MonotonicMode::Off,
+    )
+    .unwrap();
+    clear_caches();
+
+    cfg.horizontal_target_tile_size = 8_192;
+    runtime_config::set_runtime_config(cfg).unwrap();
+    let out_large_tile = horizontal_regular_kernel(
+        &src_vals,
+        spec,
+        &src_lats,
+        &u_lats,
+        &u_lons,
+        InterpolationMethod::Bilinear,
+        MonotonicMode::Off,
+    )
+    .unwrap();
+    assert_eq!(out_small_tile, out_large_tile);
+
+    // 3. Verify fct_l1_subtile invariance across <= 64 stack fast path and > 64 hoisted Vec path.
+    let n_pts = 17_000_usize;
+    let caas_in: Vec<f64> = (0..n_pts)
+        .map(|i| -0.05 + 1.1 * ((i % 97) as f64) / 96.0)
+        .collect();
+    cfg.fct_l1_subtile = 16;
+    runtime_config::set_runtime_config(cfg).unwrap();
+    let caas_16 = apply_caas_filter_batch(
+        &caas_in,
+        1,
+        n_pts,
+        None,
+        None,
+        None,
+        false,
+        Some(0.0),
+        Some(1.0),
+    )
+    .unwrap();
+
+    cfg.fct_l1_subtile = 128;
+    runtime_config::set_runtime_config(cfg).unwrap();
+    let caas_128 = apply_caas_filter_batch(
+        &caas_in,
+        1,
+        n_pts,
+        None,
+        None,
+        None,
+        false,
+        Some(0.0),
+        Some(1.0),
+    )
+    .unwrap();
+    for (a, b) in caas_16.iter().zip(&caas_128) {
+        assert!((a - b).abs() <= 1e-14, "CAAS subtile mismatch: {a} vs {b}");
+    }
+
+    // 4. Verify vector_tile_size invariance across <= 2048 stack path and > 2048 preallocated Vec path.
+    let nfields = 2_usize;
+    let v_pts = 9_000_usize;
+    let v_lats: Vec<f64> = (0..v_pts)
+        .map(|i| -1.1 + 2.2 * ((i as f64) / ((v_pts - 1) as f64)))
+        .collect();
+    let v_lons: Vec<f64> = (0..v_pts)
+        .map(|i| 2.0 * PI * ((i % 360) as f64) / 360.0)
+        .collect();
+    let u_in: Vec<f64> = (0..(nfields * v_pts))
+        .map(|i| ((i % 41) as f64) * 0.25 - 5.0)
+        .collect();
+    let v_in: Vec<f64> = (0..(nfields * v_pts))
+        .map(|i| ((i % 29) as f64) * 0.3 - 4.0)
+        .collect();
+
+    cfg.vector_tile_size = 128;
+    runtime_config::set_runtime_config(cfg).unwrap();
+    let (vx_128, vy_128, vz_128) =
+        uv_to_cartesian_3d(&u_in, &v_in, &v_lats, &v_lons, nfields).unwrap();
+    let (u_back_128, v_back_128) =
+        cartesian_3d_to_uv(&vx_128, &vy_128, &vz_128, &v_lats, &v_lons, nfields).unwrap();
+
+    cfg.vector_tile_size = 4_096;
+    runtime_config::set_runtime_config(cfg).unwrap();
+    let (vx_4096, vy_4096, vz_4096) =
+        uv_to_cartesian_3d(&u_in, &v_in, &v_lats, &v_lons, nfields).unwrap();
+    let (u_back_4096, v_back_4096) =
+        cartesian_3d_to_uv(&vx_4096, &vy_4096, &vz_4096, &v_lats, &v_lons, nfields).unwrap();
+
+    assert_eq!(vx_128, vx_4096);
+    assert_eq!(vy_128, vy_4096);
+    assert_eq!(vz_128, vz_4096);
+    assert_eq!(u_back_128, u_back_4096);
+    assert_eq!(v_back_128, v_back_4096);
 }

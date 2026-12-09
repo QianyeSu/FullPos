@@ -43,11 +43,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{
-    fij_corner_to_z_lon, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
+    fij_corner_to_z_lon, runtime_config, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder,
+    Result,
 };
 use rayon::prelude::*;
 
-use crate::conservative::MIR_351_TOL_RAD;
 use crate::fe::{FeConnectivity, FeMesh};
 use crate::grid_bounds::{
     infer_gaussian_lat_bounds_desc, infer_regular_lat_bounds_desc, infer_regular_lon_bounds_asc,
@@ -69,14 +69,8 @@ const TWO_PI: f64 = 2.0 * PI;
 /// Default maximum cached [`NablaPlan`] entries in [`NablaPlanCache`].
 pub const DEFAULT_MAX_CACHED_NABLA_PLANS: usize = 4;
 
-/// Tolerance for recognizing an exact North/South pole latitude (`|lat| >= pi/2 - POLE_TOL_RAD`).
-const POLE_TOL_RAD: f64 = 1.0e-7;
-
 /// Tolerance for recognizing coincident vertices on the unit sphere.
 const COINCIDENT_D2: f64 = 1.0e-22;
-
-/// Target point count per parallel tile for single-field CSR SpMV execution.
-const NABLA_TILE_SIZE: usize = 4_096;
 
 /// Target row strip size for single-field regular-grid parallel execution.
 const REGULAR_STRIP_ROWS: usize = 16;
@@ -84,7 +78,8 @@ const REGULAR_STRIP_ROWS: usize = 16;
 /// Adaptive tile size saturating Rayon cores without oversplitting.
 #[inline]
 fn adaptive_tile(n_items: usize) -> usize {
-    (n_items / (rayon::current_num_threads() * 4).max(1)).clamp(512, NABLA_TILE_SIZE)
+    let max_tile = runtime_config::nabla_tile_size();
+    (n_items / (rayon::current_num_threads() * 4).max(1)).clamp(512.min(max_tile), max_tile)
 }
 
 /// Shared 1-output parallel chunk driver (instantiated once per `T`, keeping binary size lean).
@@ -1522,12 +1517,14 @@ impl RegularPlan {
         };
 
         let total_dlon = lon_edges_asc[nlon] - lon_edges_asc[0];
-        let is_periodic_lon = (total_dlon - TWO_PI).abs() <= MIR_351_TOL_RAD && nlon >= 3;
+        let is_periodic_lon =
+            (total_dlon - TWO_PI).abs() <= runtime_config::mir_351_tol_rad() && nlon >= 3;
+        let pole_tol_rad = runtime_config::nabla_pole_tol_rad();
 
         let cos_lat: Vec<f64> = lats_desc
             .iter()
             .map(|&phi| {
-                if (HALF_PI - phi.abs()).abs() <= POLE_TOL_RAD {
+                if (HALF_PI - phi.abs()).abs() <= pole_tol_rad {
                     0.0
                 } else {
                     phi.cos()
@@ -1558,8 +1555,8 @@ impl RegularPlan {
             })
             .collect();
 
-        let has_north_pole_row = (HALF_PI - lats_desc[0]).abs() <= POLE_TOL_RAD;
-        let has_south_pole_row = (HALF_PI + lats_desc[nlat - 1]).abs() <= POLE_TOL_RAD;
+        let has_north_pole_row = (HALF_PI - lats_desc[0]).abs() <= pole_tol_rad;
+        let has_south_pole_row = (HALF_PI + lats_desc[nlat - 1]).abs() <= pole_tol_rad;
         let north_polar_boundary = (HALF_PI - lat_edges_desc[0]).abs() <= 1.0e-6;
         let south_polar_boundary = (HALF_PI + lat_edges_desc[nlat]).abs() <= 1.0e-6;
 
@@ -4710,8 +4707,9 @@ impl MeshCsrPlan {
         let mut cells: Vec<([u32; 4], usize)> = Vec::with_capacity(n_cells);
         let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(n_cells * 3);
         let mut polar_flags = vec![false; np];
+        let pole_tol_rad = runtime_config::nabla_pole_tol_rad();
         for i in 0..np {
-            if (HALF_PI - mesh.lats_rad[i].abs()).abs() <= POLE_TOL_RAD {
+            if (HALF_PI - mesh.lats_rad[i].abs()).abs() <= pole_tol_rad {
                 polar_flags[i] = true;
             }
         }
@@ -5280,10 +5278,11 @@ impl MeshCsrPlan {
             lap_rows.push(l);
         }
 
+        let pole_tol_rad = runtime_config::nabla_pole_tol_rad();
         let polar_nodes: Vec<u32> = lats_rad
             .iter()
             .enumerate()
-            .filter_map(|(i, &la)| ((HALF_PI - la.abs()).abs() <= POLE_TOL_RAD).then_some(i as u32))
+            .filter_map(|(i, &la)| ((HALF_PI - la.abs()).abs() <= pole_tol_rad).then_some(i as u32))
             .collect();
 
         Ok(Self {
@@ -6153,9 +6152,9 @@ pub struct NablaPlanCache {
 }
 
 impl NablaPlanCache {
-    /// Create a [`NablaPlanCache`] with default capacity ([`DEFAULT_MAX_CACHED_NABLA_PLANS`]).
+    /// Create a [`NablaPlanCache`] with default capacity (`runtime_config::nabla_plan_cache_size()`).
     pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_MAX_CACHED_NABLA_PLANS)
+        Self::default()
     }
 
     /// Create a [`NablaPlanCache`] retaining at most `capacity` plans.
@@ -6163,6 +6162,11 @@ impl NablaPlanCache {
         Self {
             cache: BoundedLruCache::new(capacity),
         }
+    }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
     }
 
     /// Retrieve a cached [`NablaPlan`] for `grid` or build and insert it cleanly.
@@ -6199,7 +6203,7 @@ impl NablaPlanCache {
 
 impl Default for NablaPlanCache {
     fn default() -> Self {
-        Self::new()
+        Self::with_capacity(runtime_config::nabla_plan_cache_size())
     }
 }
 
@@ -6214,6 +6218,12 @@ pub fn global_nabla_cache() -> &'static NablaPlanCache {
 pub fn clear_nabla_caches() {
     if let Some(cache) = GLOBAL_NABLA_CACHE.get() {
         cache.clear();
+    }
+}
+
+pub(crate) fn sync_nabla_cache_limit() {
+    if let Some(cache) = GLOBAL_NABLA_CACHE.get() {
+        cache.set_max_entries(runtime_config::nabla_plan_cache_size());
     }
 }
 

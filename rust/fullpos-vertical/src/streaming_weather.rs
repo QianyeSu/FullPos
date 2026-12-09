@@ -14,7 +14,6 @@ use crate::diagnostics::{CapeCinResult, CapeConfig, SrhResult, StormMotionMode, 
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, take_or_clone_vec, ChunkSeamState,
     HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
-    STREAM_TILE_COLS,
 };
 use crate::weather::{CloudBaseResult, FreezingCrossingMode, FreezingLevelResult, SubfreezingMode};
 
@@ -145,6 +144,7 @@ impl StreamingFreezingLevelAccumulator {
 
         let hparts = hydro.update_parts_mut();
         let constants = hparts.constants;
+        let top_pressure = constants.effective_top_pressure();
         let inv_g = 1.0 / constants.g;
         let ak = hparts.ak;
         let bk = hparts.bk;
@@ -184,7 +184,8 @@ impl StreamingFreezingLevelAccumulator {
                     let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                     let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                     let pf_k = 0.5 * (p0 + p1);
-                    let (lnpr, alph) = eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top);
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top, top_pressure);
                     let r_moist = if q_chunk.is_some() {
                         constants.rd + (constants.rv - constants.rd) * q_k
                     } else {
@@ -272,8 +273,9 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
             + self.hydro.memory_bytes()
             + self.seam.memory_bytes();
         let per_level_input_bytes = (self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 16;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 16;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -467,6 +469,7 @@ impl StreamingCloudBaseAccumulator {
 
         let hparts = hydro.update_parts_mut();
         let constants = hparts.constants;
+        let top_pressure = constants.effective_top_pressure();
         let inv_g = 1.0 / constants.g;
         let ak = hparts.ak;
         let bk = hparts.bk;
@@ -499,7 +502,8 @@ impl StreamingCloudBaseAccumulator {
                     let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                     let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                     let pf_k = 0.5 * (p0 + p1);
-                    let (lnpr, alph) = eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top);
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top, top_pressure);
                     let r_moist = if q_chunk.is_some() {
                         constants.rd + (constants.rv - constants.rd) * q_k
                     } else {
@@ -547,8 +551,9 @@ impl StreamingAccumulator for StreamingCloudBaseAccumulator {
             + self.seam.memory_bytes();
         let per_level_input_bytes =
             (2 * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 16;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 16;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -719,6 +724,7 @@ impl StreamingSrhAccumulator {
 
         let hparts = hydro.update_parts_mut();
         let constants = hparts.constants;
+        let top_pressure = constants.effective_top_pressure();
         let rg = constants.g;
         let ak = hparts.ak;
         let bk = hparts.bk;
@@ -758,7 +764,8 @@ impl StreamingSrhAccumulator {
                     let qk = q_chunk.map_or(0.0, |q| q[idx].to_f64().max(0.0));
                     let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                     let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                    let (lnpr, alph) = eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top);
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top, top_pressure);
                     let r_moist = if q_chunk.is_some() {
                         constants.rd + (constants.rv - constants.rd) * q_k_safe(qk)
                     } else {
@@ -815,8 +822,9 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
                 + self.seam.memory_bytes();
         let per_level_input_bytes =
             (3 * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 16;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 16;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -1050,8 +1058,9 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
             + self.seam.memory_bytes();
         let per_level_input_bytes =
             (2 * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 16;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 16;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -1108,6 +1117,8 @@ pub struct StreamingPrecipitationTypeAccumulator {
     ps: Vec<f64>,
     top_pressure_pa: f64,
     constants: ThermodynamicConstants,
+    t_melt_override: Option<f64>,
+    warm_nose_offset: f64,
     seam: ChunkSeamState,
     t_sfc: Vec<f64>,
     t_max_aloft: Vec<f64>,
@@ -1128,7 +1139,43 @@ impl StreamingPrecipitationTypeAccumulator {
         constants: ThermodynamicConstants,
         input_itemsize: usize,
     ) -> Result<Self> {
+        Self::new_hybrid_with_thresholds(
+            ak,
+            bk,
+            ps,
+            top_pressure_pa,
+            constants,
+            input_itemsize,
+            None,
+            2.0,
+        )
+    }
+
+    /// Initialize a bottom-up WMO 4.201 precipitation-type accumulator with custom melting thresholds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_hybrid_with_thresholds(
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        top_pressure_pa: f64,
+        constants: ThermodynamicConstants,
+        input_itemsize: usize,
+        t_melt: Option<f64>,
+        warm_nose_offset: f64,
+    ) -> Result<Self> {
         constants.validate()?;
+        if let Some(tm) = t_melt {
+            if !tm.is_finite() {
+                return Err(FullposError::InvalidArgument(
+                    "t_melt override must be finite".to_string(),
+                ));
+            }
+        }
+        if !warm_nose_offset.is_finite() {
+            return Err(FullposError::InvalidArgument(
+                "warm_nose_offset must be finite".to_string(),
+            ));
+        }
         let ncol = ps.len();
         let nlev = ak.len().saturating_sub(1);
         if nlev == 0 || ak.len() != bk.len() {
@@ -1146,6 +1193,8 @@ impl StreamingPrecipitationTypeAccumulator {
             ps: ps.to_vec(),
             top_pressure_pa,
             constants,
+            t_melt_override: t_melt,
+            warm_nose_offset,
             seam,
             t_sfc: vec![f64::NAN; ncol],
             t_max_aloft: vec![f64::NEG_INFINITY; ncol],
@@ -1179,7 +1228,8 @@ impl StreamingPrecipitationTypeAccumulator {
                 actual: t_chunk.len().to_string(),
             });
         }
-        let t_melt = self.constants.t_ref;
+        let t_melt = self.t_melt_override.unwrap_or(self.constants.t_ref);
+        let warm_nose_offset = self.warm_nose_offset;
         for o in 0..n_outer {
             for ci in 0..n_inner {
                 let j = o * n_inner + ci;
@@ -1218,7 +1268,7 @@ impl StreamingPrecipitationTypeAccumulator {
                             if self.has_warm_nose[j] == 0 {
                                 self.has_cold_below[j] = 1;
                             }
-                        } else if self.has_cold_below[j] != 0 && tk > t_melt + 2.0 {
+                        } else if self.has_cold_below[j] != 0 && tk > t_melt + warm_nose_offset {
                             self.has_warm_nose[j] = 1;
                         }
                     }
@@ -1240,8 +1290,9 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate> {
         let state_bytes = ((self.ncol * 4) as u64) * 8 + self.seam.memory_bytes();
         let per_level_input_bytes = (self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 8;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 8;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -1287,12 +1338,13 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
 
 impl StreamingPrecipitationTypeAccumulator {
     fn finalize_ptype_into(&self, out: &mut [f64]) {
-        let t_melt = self.constants.t_ref;
+        let t_melt = self.t_melt_override.unwrap_or(self.constants.t_ref);
+        let warm_nose_offset = self.warm_nose_offset;
         for (j, dst) in out.iter_mut().enumerate() {
             let ts = self.t_sfc[j];
             *dst = if !ts.is_finite() {
                 f64::NAN
-            } else if ts > t_melt + 2.0 {
+            } else if ts > t_melt + warm_nose_offset {
                 1.0
             } else if ts > t_melt {
                 6.0
@@ -1396,6 +1448,7 @@ impl StreamingCapeCinAccumulator {
 
         let hparts = hydro.update_parts_mut();
         let constants = hparts.constants;
+        let top_pressure = constants.effective_top_pressure();
         let inv_g = 1.0 / constants.g;
         let ak = hparts.ak;
         let bk = hparts.bk;
@@ -1426,7 +1479,8 @@ impl StreamingCapeCinAccumulator {
                     let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                     let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                     let pf = 0.5 * (p0 + p1);
-                    let (lnpr, alph) = eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top);
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top, top_pressure);
                     let rt = (constants.rd + (constants.rv - constants.rd) * qk) * tk;
                     let z_k = (phi_b + alph * rt) * inv_g;
                     phi_b += rt * lnpr;
@@ -1491,8 +1545,9 @@ impl StreamingAccumulator for StreamingCapeCinAccumulator {
             + self.seam.memory_bytes();
         let per_level_input_bytes =
             (2 * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 16;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 16;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -1553,6 +1608,7 @@ pub struct StreamingTropopauseAccumulator {
     ps: Vec<f64>,
     p_min_pa: f64,
     p_max_pa: f64,
+    lapse_rate: f64,
     constants: ThermodynamicConstants,
     seam: ChunkSeamState,
     trop_p: Vec<f64>,
@@ -1573,7 +1629,36 @@ impl StreamingTropopauseAccumulator {
         constants: ThermodynamicConstants,
         input_itemsize: usize,
     ) -> Result<Self> {
+        Self::new_hybrid_with_lapse_rate(
+            ak,
+            bk,
+            ps,
+            p_min_pa,
+            p_max_pa,
+            constants,
+            input_itemsize,
+            0.002,
+        )
+    }
+
+    /// Initialize a bottom-up WMO lapse-rate tropopause (`TROPLEV`) accumulator with a custom lapse-rate threshold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_hybrid_with_lapse_rate(
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        p_min_pa: f64,
+        p_max_pa: f64,
+        constants: ThermodynamicConstants,
+        input_itemsize: usize,
+        lapse_rate: f64,
+    ) -> Result<Self> {
         constants.validate()?;
+        if !lapse_rate.is_finite() {
+            return Err(FullposError::InvalidArgument(
+                "lapse_rate must be finite".to_string(),
+            ));
+        }
         let ncol = ps.len();
         let nlev = ak.len().saturating_sub(1);
         if nlev < 2 || ak.len() != bk.len() {
@@ -1591,6 +1676,7 @@ impl StreamingTropopauseAccumulator {
             ps: ps.to_vec(),
             p_min_pa,
             p_max_pa,
+            lapse_rate,
             constants,
             seam,
             trop_p: vec![f64::NAN; ncol],
@@ -1625,6 +1711,7 @@ impl StreamingTropopauseAccumulator {
         let ncol = self.ncol;
         let p_min_pa = self.p_min_pa;
         let p_max_pa = self.p_max_pa;
+        let lapse_rate = self.lapse_rate;
         let g_over_rd = self.constants.g / self.constants.rd;
         let Self {
             ak,
@@ -1672,7 +1759,7 @@ impl StreamingTropopauseAccumulator {
                             let dtdz = -g_over_rd
                                 * (0.5 * (prev_p[j] + pf) / (0.5 * (prev_t[j] + tk)))
                                 * ((prev_t[j] - tk) / dp);
-                            if dtdz <= 2.0e-3 && trop_level[j] == usize::MAX {
+                            if dtdz <= lapse_rate && trop_level[j] == usize::MAX {
                                 trop_p[j] = pf;
                                 trop_t[j] = tk;
                                 trop_level[j] = k_glob;
@@ -1722,8 +1809,9 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
             + (self.trop_level.len() * std::mem::size_of::<usize>()) as u64
             + self.seam.memory_bytes();
         let per_level_input_bytes = (self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 8;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 8;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,

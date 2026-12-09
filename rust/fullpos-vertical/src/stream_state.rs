@@ -11,11 +11,13 @@
 //!   optional per-column early-exit mask (`done`).
 //! - [`StreamingAccumulator`] / [`MergeableAccumulator`]: shared lifecycle traits.
 
-use fullpos_core::constants::{RHYDR0, TOPPRES};
+use fullpos_core::constants::RHYDR0;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::fast_math::fast_ln_f64;
 use crate::pp_chain::should_parallelize;
 
@@ -181,9 +183,10 @@ pub(crate) fn eval_gphpre_layer_fast(
     p_bot: f64,
     is_top_layer: bool,
     has_zero_top: bool,
+    top_pressure: f64,
 ) -> (f64, f64) {
-    if is_top_layer && has_zero_top && p_top <= TOPPRES {
-        let lnpr = fast_ln_f64(p_bot / TOPPRES);
+    if is_top_layer && has_zero_top && p_top <= top_pressure {
+        let lnpr = fast_ln_f64(p_bot / top_pressure);
         (lnpr, RHYDR0)
     } else {
         let dp = p_bot - p_top;
@@ -258,6 +261,7 @@ impl HydrostaticStreamState {
                 });
             }
         }
+        let top_pressure = constants.effective_top_pressure();
         if ncol == 0 {
             let phi_s = vec![0.0_f64; 0];
             return Ok(Self {
@@ -265,7 +269,7 @@ impl HydrostaticStreamState {
                 nlev,
                 cursor_k: nlev,
                 reversed: false,
-                has_zero_top: ak[0] <= TOPPRES,
+                has_zero_top: ak[0] <= top_pressure,
                 is_hybrid: true,
                 ak: ak.to_vec(),
                 bk: bk.to_vec(),
@@ -361,8 +365,8 @@ impl HydrostaticStreamState {
         }
 
         let top_idx = if !reversed { 0 } else { nlev };
-        let has_zero_top = ak[top_idx] + bk[top_idx] * ps_min <= TOPPRES
-            || ak[top_idx] + bk[top_idx] * ps_max <= TOPPRES;
+        let has_zero_top = ak[top_idx] + bk[top_idx] * ps_min <= top_pressure
+            || ak[top_idx] + bk[top_idx] * ps_max <= top_pressure;
 
         let mut n_pure_p = 0;
         let mut prefix_dp = Vec::new();
@@ -380,7 +384,8 @@ impl HydrostaticStreamState {
                     let p_t = ak[k];
                     let p_b = ak[k + 1];
                     prefix_dp.push(p_b - p_t);
-                    let (lnpr, alph) = eval_gphpre_layer_fast(p_t, p_b, k == 0, has_zero_top);
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(p_t, p_b, k == 0, has_zero_top, top_pressure);
                     prefix_lnpr.push(lnpr);
                     prefix_alph.push(alph);
                 }
@@ -706,7 +711,7 @@ impl HydrostaticStreamState {
             return Ok(());
         }
 
-        if self.constants.is_default() {
+        if use_default_thermo(Some(&self.constants)) {
             self.advance_hybrid_chunk_impl(
                 k_start,
                 k_stop,
@@ -718,7 +723,7 @@ impl HydrostaticStreamState {
                 DefaultThermo,
             );
         } else {
-            let custom = self.constants.into_custom()?;
+            let custom = self.constants.into_effective_custom()?;
             self.advance_hybrid_chunk_impl(
                 k_start,
                 k_stop,
@@ -757,6 +762,8 @@ impl HydrostaticStreamState {
         let prefix_lnpr = &self.prefix_lnpr;
         let prefix_alph = &self.prefix_alph;
         let has_q = q_chunk.is_some();
+        let top_pressure = thermo.top_pressure();
+        let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
         if n_inner == 1 {
             let run_tile = |col_start: usize,
@@ -785,7 +792,7 @@ impl HydrostaticStreamState {
                             } else {
                                 k_glob == nlev - 1
                             };
-                            eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top)
+                            eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure)
                         };
                         let tk = t_col[lk].to_f64();
                         let r_moist = match q_col {
@@ -813,24 +820,24 @@ impl HydrostaticStreamState {
                 }
             };
 
-            let out_chunk_elems = STREAM_TILE_COLS * chunk_levels;
+            let out_chunk_elems = stream_tile * chunk_levels;
             if should_parallelize(self.ncol * chunk_levels) {
                 match phi_full_out.as_deref_mut() {
                     Some(out_slice) => {
                         self.phi_half
-                            .par_chunks_mut(STREAM_TILE_COLS)
+                            .par_chunks_mut(stream_tile)
                             .zip(out_slice.par_chunks_mut(out_chunk_elems))
                             .enumerate()
                             .for_each(|(t_idx, (pt, ot))| {
-                                run_tile(t_idx * STREAM_TILE_COLS, pt, Some(ot));
+                                run_tile(t_idx * stream_tile, pt, Some(ot));
                             });
                     }
                     None => {
                         self.phi_half
-                            .par_chunks_mut(STREAM_TILE_COLS)
+                            .par_chunks_mut(stream_tile)
                             .enumerate()
                             .for_each(|(t_idx, pt)| {
-                                run_tile(t_idx * STREAM_TILE_COLS, pt, None);
+                                run_tile(t_idx * stream_tile, pt, None);
                             });
                     }
                 }
@@ -884,7 +891,8 @@ impl HydrostaticStreamState {
                             let p0 = a0 + b0 * ps_j;
                             let p1 = a1 + b1 * ps_j;
                             let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                            let (lnpr, alph) = eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top);
+                            let (lnpr, alph) =
+                                eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
                             let tk = t_row[lj].to_f64();
                             let r_moist = if has_q {
                                 thermo.r_moist(q_row.unwrap()[lj].to_f64())
@@ -931,10 +939,10 @@ impl HydrostaticStreamState {
             }
         } else if should_parallelize(self.ncol * chunk_levels) {
             let mut tiles: Vec<(usize, usize, &mut [f64])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(STREAM_TILE_COLS));
+                Vec::with_capacity(n_outer * n_inner.div_ceil(stream_tile));
             for (o, phi_o) in self.phi_half.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in phi_o.chunks_mut(STREAM_TILE_COLS).enumerate() {
-                    tiles.push((o, t_idx * STREAM_TILE_COLS, seg));
+                for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
+                    tiles.push((o, t_idx * stream_tile, seg));
                 }
             }
             tiles
@@ -942,8 +950,8 @@ impl HydrostaticStreamState {
                 .for_each(|(o, col_start, seg)| run_row_tile(o, col_start, seg, None));
         } else {
             for (o, phi_o) in self.phi_half.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in phi_o.chunks_mut(STREAM_TILE_COLS).enumerate() {
-                    run_row_tile(o, t_idx * STREAM_TILE_COLS, seg, None);
+                for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
+                    run_row_tile(o, t_idx * stream_tile, seg, None);
                 }
             }
         }
@@ -1019,7 +1027,7 @@ impl HydrostaticStreamState {
             return Ok(());
         }
 
-        if self.constants.is_default() {
+        if use_default_thermo(Some(&self.constants)) {
             self.advance_pressure_chunk_impl(
                 k_start,
                 k_stop,
@@ -1033,7 +1041,7 @@ impl HydrostaticStreamState {
                 DefaultThermo,
             );
         } else {
-            let custom = self.constants.into_custom()?;
+            let custom = self.constants.into_effective_custom()?;
             self.advance_pressure_chunk_impl(
                 k_start,
                 k_stop,
@@ -1069,80 +1077,87 @@ impl HydrostaticStreamState {
         let nlev = self.nlev;
         let reversed = self.reversed;
         let has_q = q_chunk.is_some();
+        let top_pressure = thermo.top_pressure();
+        let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
         if n_inner == 1 {
-            let run_tile = |col_start: usize,
-                            phi_tile: &mut [f64],
-                            mut out_tile: Option<&mut [f64]>| {
-                for (lj, phi_bot) in phi_tile.iter_mut().enumerate() {
-                    let j = col_start + lj;
-                    let off = j * chunk_levels;
-                    let p_off = j * (chunk_levels + 1);
-                    let t_col = &t_chunk[off..off + chunk_levels];
-                    let q_col = q_chunk.map(|s| &s[off..off + chunk_levels]);
-                    let mut phi_b = *phi_bot;
+            let run_tile =
+                |col_start: usize, phi_tile: &mut [f64], mut out_tile: Option<&mut [f64]>| {
+                    for (lj, phi_bot) in phi_tile.iter_mut().enumerate() {
+                        let j = col_start + lj;
+                        let off = j * chunk_levels;
+                        let p_off = j * (chunk_levels + 1);
+                        let t_col = &t_chunk[off..off + chunk_levels];
+                        let q_col = q_chunk.map(|s| &s[off..off + chunk_levels]);
+                        let mut phi_b = *phi_bot;
 
-                    let mut step_k = |lk: usize| {
-                        let (p0, p1) = if p_is_1d {
-                            (p_half_chunk[lk].to_f64(), p_half_chunk[lk + 1].to_f64())
-                        } else {
-                            (
-                                p_half_chunk[p_off + lk].to_f64(),
-                                p_half_chunk[p_off + lk + 1].to_f64(),
-                            )
+                        let mut step_k = |lk: usize| {
+                            let (p0, p1) = if p_is_1d {
+                                (p_half_chunk[lk].to_f64(), p_half_chunk[lk + 1].to_f64())
+                            } else {
+                                (
+                                    p_half_chunk[p_off + lk].to_f64(),
+                                    p_half_chunk[p_off + lk + 1].to_f64(),
+                                )
+                            };
+                            let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                            let k_glob = k_start + lk;
+                            let is_top = if !reversed {
+                                k_glob == 0
+                            } else {
+                                k_glob == nlev - 1
+                            };
+                            let (lnpr, alph) = eval_gphpre_layer_fast(
+                                pt,
+                                pb,
+                                is_top,
+                                pt <= top_pressure,
+                                top_pressure,
+                            );
+                            let tk = t_col[lk].to_f64();
+                            let r_moist = match q_col {
+                                Some(qc) => thermo.r_moist(qc[lk].to_f64()),
+                                None => thermo.rd(),
+                            };
+                            let rt = r_moist * tk;
+                            let phi_k = phi_b + alph * rt;
+                            phi_b += rt * lnpr;
+                            if let Some(ref mut o) = out_tile {
+                                o[lj * chunk_levels + lk] = phi_k;
+                            }
                         };
-                        let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                        let k_glob = k_start + lk;
-                        let is_top = if !reversed {
-                            k_glob == 0
-                        } else {
-                            k_glob == nlev - 1
-                        };
-                        let (lnpr, alph) = eval_gphpre_layer_fast(pt, pb, is_top, pt <= TOPPRES);
-                        let tk = t_col[lk].to_f64();
-                        let r_moist = match q_col {
-                            Some(qc) => thermo.r_moist(qc[lk].to_f64()),
-                            None => thermo.rd(),
-                        };
-                        let rt = r_moist * tk;
-                        let phi_k = phi_b + alph * rt;
-                        phi_b += rt * lnpr;
-                        if let Some(ref mut o) = out_tile {
-                            o[lj * chunk_levels + lk] = phi_k;
-                        }
-                    };
 
-                    if !reversed {
-                        for lk in (0..chunk_levels).rev() {
-                            step_k(lk);
+                        if !reversed {
+                            for lk in (0..chunk_levels).rev() {
+                                step_k(lk);
+                            }
+                        } else {
+                            for lk in 0..chunk_levels {
+                                step_k(lk);
+                            }
                         }
-                    } else {
-                        for lk in 0..chunk_levels {
-                            step_k(lk);
-                        }
+                        *phi_bot = phi_b;
                     }
-                    *phi_bot = phi_b;
-                }
-            };
+                };
 
-            let out_chunk_elems = STREAM_TILE_COLS * chunk_levels;
+            let out_chunk_elems = stream_tile * chunk_levels;
             if should_parallelize(self.ncol * chunk_levels) {
                 match phi_full_out.as_deref_mut() {
                     Some(out_slice) => {
                         self.phi_half
-                            .par_chunks_mut(STREAM_TILE_COLS)
+                            .par_chunks_mut(stream_tile)
                             .zip(out_slice.par_chunks_mut(out_chunk_elems))
                             .enumerate()
                             .for_each(|(t_idx, (pt, ot))| {
-                                run_tile(t_idx * STREAM_TILE_COLS, pt, Some(ot));
+                                run_tile(t_idx * stream_tile, pt, Some(ot));
                             });
                     }
                     None => {
                         self.phi_half
-                            .par_chunks_mut(STREAM_TILE_COLS)
+                            .par_chunks_mut(stream_tile)
                             .enumerate()
                             .for_each(|(t_idx, pt)| {
-                                run_tile(t_idx * STREAM_TILE_COLS, pt, None);
+                                run_tile(t_idx * stream_tile, pt, None);
                             });
                     }
                 }
@@ -1152,80 +1167,88 @@ impl HydrostaticStreamState {
             return;
         }
 
-        let run_row =
-            |o: usize, col_start: usize, phi_seg: &mut [f64], mut out_o: Option<&mut [f64]>| {
-                let tile_cols = phi_seg.len();
-                let base = o * chunk_levels * n_inner + col_start;
-                let p_base = o * (chunk_levels + 1) * n_inner + col_start;
+        let run_row = |o: usize,
+                       col_start: usize,
+                       phi_seg: &mut [f64],
+                       mut out_o: Option<&mut [f64]>| {
+            let tile_cols = phi_seg.len();
+            let base = o * chunk_levels * n_inner + col_start;
+            let p_base = o * (chunk_levels + 1) * n_inner + col_start;
 
-                let mut step_lk = |lk: usize| {
-                    let row_off = base + lk * n_inner;
-                    let t_row = &t_chunk[row_off..row_off + tile_cols];
-                    let q_row = q_chunk.map(|s| &s[row_off..row_off + tile_cols]);
-                    let out_row_off = lk * n_inner + col_start;
-                    let k_glob = k_start + lk;
-                    let is_top = if !reversed {
-                        k_glob == 0
-                    } else {
-                        k_glob == nlev - 1
-                    };
-
-                    if p_is_1d {
-                        let p0 = p_half_chunk[lk].to_f64();
-                        let p1 = p_half_chunk[lk + 1].to_f64();
-                        let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                        let (lnpr, alph) = eval_gphpre_layer_fast(pt, pb, is_top, pt <= TOPPRES);
-                        for lj in 0..tile_cols {
-                            let tk = t_row[lj].to_f64();
-                            let r_moist = if has_q {
-                                thermo.r_moist(q_row.unwrap()[lj].to_f64())
-                            } else {
-                                thermo.rd()
-                            };
-                            let rt = r_moist * tk;
-                            let phi_k = phi_seg[lj] + alph * rt;
-                            phi_seg[lj] += rt * lnpr;
-                            if let Some(ref mut o_buf) = out_o {
-                                o_buf[out_row_off + lj] = phi_k;
-                            }
-                        }
-                    } else {
-                        let p0_row =
-                            &p_half_chunk[p_base + lk * n_inner..p_base + lk * n_inner + tile_cols];
-                        let p1_row = &p_half_chunk
-                            [p_base + (lk + 1) * n_inner..p_base + (lk + 1) * n_inner + tile_cols];
-                        for lj in 0..tile_cols {
-                            let p0 = p0_row[lj].to_f64();
-                            let p1 = p1_row[lj].to_f64();
-                            let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                            let (lnpr, alph) =
-                                eval_gphpre_layer_fast(pt, pb, is_top, pt <= TOPPRES);
-                            let tk = t_row[lj].to_f64();
-                            let r_moist = if has_q {
-                                thermo.r_moist(q_row.unwrap()[lj].to_f64())
-                            } else {
-                                thermo.rd()
-                            };
-                            let rt = r_moist * tk;
-                            let phi_k = phi_seg[lj] + alph * rt;
-                            phi_seg[lj] += rt * lnpr;
-                            if let Some(ref mut o_buf) = out_o {
-                                o_buf[out_row_off + lj] = phi_k;
-                            }
-                        }
-                    }
+            let mut step_lk = |lk: usize| {
+                let row_off = base + lk * n_inner;
+                let t_row = &t_chunk[row_off..row_off + tile_cols];
+                let q_row = q_chunk.map(|s| &s[row_off..row_off + tile_cols]);
+                let out_row_off = lk * n_inner + col_start;
+                let k_glob = k_start + lk;
+                let is_top = if !reversed {
+                    k_glob == 0
+                } else {
+                    k_glob == nlev - 1
                 };
 
-                if !reversed {
-                    for lk in (0..chunk_levels).rev() {
-                        step_lk(lk);
+                if p_is_1d {
+                    let p0 = p_half_chunk[lk].to_f64();
+                    let p1 = p_half_chunk[lk + 1].to_f64();
+                    let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(pt, pb, is_top, pt <= top_pressure, top_pressure);
+                    for lj in 0..tile_cols {
+                        let tk = t_row[lj].to_f64();
+                        let r_moist = if has_q {
+                            thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                        } else {
+                            thermo.rd()
+                        };
+                        let rt = r_moist * tk;
+                        let phi_k = phi_seg[lj] + alph * rt;
+                        phi_seg[lj] += rt * lnpr;
+                        if let Some(ref mut o_buf) = out_o {
+                            o_buf[out_row_off + lj] = phi_k;
+                        }
                     }
                 } else {
-                    for lk in 0..chunk_levels {
-                        step_lk(lk);
+                    let p0_row =
+                        &p_half_chunk[p_base + lk * n_inner..p_base + lk * n_inner + tile_cols];
+                    let p1_row = &p_half_chunk
+                        [p_base + (lk + 1) * n_inner..p_base + (lk + 1) * n_inner + tile_cols];
+                    for lj in 0..tile_cols {
+                        let p0 = p0_row[lj].to_f64();
+                        let p1 = p1_row[lj].to_f64();
+                        let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                        let (lnpr, alph) = eval_gphpre_layer_fast(
+                            pt,
+                            pb,
+                            is_top,
+                            pt <= top_pressure,
+                            top_pressure,
+                        );
+                        let tk = t_row[lj].to_f64();
+                        let r_moist = if has_q {
+                            thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                        } else {
+                            thermo.rd()
+                        };
+                        let rt = r_moist * tk;
+                        let phi_k = phi_seg[lj] + alph * rt;
+                        phi_seg[lj] += rt * lnpr;
+                        if let Some(ref mut o_buf) = out_o {
+                            o_buf[out_row_off + lj] = phi_k;
+                        }
                     }
                 }
             };
+
+            if !reversed {
+                for lk in (0..chunk_levels).rev() {
+                    step_lk(lk);
+                }
+            } else {
+                for lk in 0..chunk_levels {
+                    step_lk(lk);
+                }
+            }
+        };
 
         if let Some(out_slice) = phi_full_out {
             let out_o_len = chunk_levels * n_inner;
@@ -1246,10 +1269,10 @@ impl HydrostaticStreamState {
             }
         } else if should_parallelize(self.ncol * chunk_levels) {
             let mut tiles: Vec<(usize, usize, &mut [f64])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(STREAM_TILE_COLS));
+                Vec::with_capacity(n_outer * n_inner.div_ceil(stream_tile));
             for (o, phi_o) in self.phi_half.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in phi_o.chunks_mut(STREAM_TILE_COLS).enumerate() {
-                    tiles.push((o, t_idx * STREAM_TILE_COLS, seg));
+                for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
+                    tiles.push((o, t_idx * stream_tile, seg));
                 }
             }
             tiles
@@ -1257,8 +1280,8 @@ impl HydrostaticStreamState {
                 .for_each(|(o, col_start, seg)| run_row(o, col_start, seg, None));
         } else {
             for (o, phi_o) in self.phi_half.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in phi_o.chunks_mut(STREAM_TILE_COLS).enumerate() {
-                    run_row(o, t_idx * STREAM_TILE_COLS, seg, None);
+                for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
+                    run_row(o, t_idx * stream_tile, seg, None);
                 }
             }
         }

@@ -16,21 +16,18 @@
 //! `try_for_each_init` (zero per-tile or full-grid scratch allocations), support
 //! native `f32`/`f64`, and handle arbitrary `(n_outer, nlev, n_inner)` strided layouts.
 
-use fullpos_core::constants::TOPPRES;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
+    ThermodynamicConstants,
+};
 use crate::fast_math::{fast_exp_f64, fast_foew_and_fodlew_f64_with_tc, fast_ln_f64, foqs_with_tc};
 use crate::hydrostatic::{gprcp_point_with, validate_hybrid_ab, HybridTopPrefix};
 use crate::ocean::{StridedLayout, SurfaceLayout};
 use crate::pp_chain::{ppsta_t_fast_with_tc, should_parallelize};
 use crate::stream_state::eval_gphpre_layer_fast;
-use crate::targets::VERTICAL_TILE_COLS;
-
-/// L2-resident horizontal sub-tile width inside each 256-column Rayon chunk.
-/// Keeps `SUB_TILE_COLS * 137 * 8 B ~= 70 KiB` cleanly inside 256 KiB L2 cache.
-const SUB_TILE_COLS: usize = 64;
 
 /// Multi-inversion crossing mode for OpenIFS `FPZ0` freezing-level diagnosis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +114,15 @@ fn detect_reversed_ascending_height(h_col: &[f64]) -> bool {
     matches!((first, last), (Some(a), Some(b)) if a < b)
 }
 
+#[inline]
+fn alloc_subtile_vec<T: Copy>(cap: usize, fill: T) -> Vec<T> {
+    if cap > 0 {
+        vec![fill; cap]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Reusable per-worker scratch buffers allocated once per Rayon thread via `try_for_each_init`.
 struct WeatherTileScratch {
     t_tile: Vec<f64>,
@@ -125,51 +131,75 @@ struct WeatherTileScratch {
     h_tile: Vec<f64>,
     cc_tile: Vec<f64>,
     z_buf: Vec<f64>,
+    wet_mask: Vec<bool>,
+    kb_arr: Vec<i32>,
+    k_base_arr: Vec<i32>,
+    k_ceil_arr: Vec<i32>,
+    cc_base_val: Vec<f64>,
+    cc_ceil_val: Vec<f64>,
 }
 
 impl WeatherTileScratch {
-    fn new_pressure_fz(nlev: usize, has_gh: bool, has_q: bool) -> Self {
+    fn new_pressure_fz(nlev: usize, has_gh: bool, has_q: bool, sub_tile: usize) -> Self {
         Self {
-            t_tile: vec![0.0; SUB_TILE_COLS * nlev],
-            p_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            t_tile: vec![0.0; sub_tile * nlev],
+            p_tile: vec![0.0; sub_tile * nlev],
             q_tile: if has_q {
-                vec![0.0; SUB_TILE_COLS * nlev]
+                vec![0.0; sub_tile * nlev]
             } else {
                 Vec::new()
             },
             h_tile: if has_gh {
-                vec![0.0; SUB_TILE_COLS * nlev]
+                vec![0.0; sub_tile * nlev]
             } else {
                 Vec::new()
             },
             cc_tile: Vec::new(),
             z_buf: vec![0.0; nlev],
+            wet_mask: Vec::new(),
+            kb_arr: Vec::new(),
+            k_base_arr: Vec::new(),
+            k_ceil_arr: Vec::new(),
+            cc_base_val: Vec::new(),
+            cc_ceil_val: Vec::new(),
         }
     }
 
-    fn new_hybrid_ptype(nlev: usize) -> Self {
+    fn new_hybrid_ptype(nlev: usize, sub_tile: usize) -> Self {
         Self {
-            t_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            t_tile: vec![0.0; sub_tile * nlev],
             p_tile: Vec::new(),
             q_tile: Vec::new(),
             h_tile: Vec::new(),
             cc_tile: Vec::new(),
             z_buf: Vec::new(),
+            wet_mask: alloc_subtile_vec(sub_tile, true),
+            kb_arr: Vec::new(),
+            k_base_arr: Vec::new(),
+            k_ceil_arr: Vec::new(),
+            cc_base_val: Vec::new(),
+            cc_ceil_val: Vec::new(),
         }
     }
 
-    fn new_pressure_ptype(nlev: usize) -> Self {
+    fn new_pressure_ptype(nlev: usize, sub_tile: usize) -> Self {
         Self {
-            t_tile: vec![0.0; SUB_TILE_COLS * nlev],
-            p_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            t_tile: vec![0.0; sub_tile * nlev],
+            p_tile: vec![0.0; sub_tile * nlev],
             q_tile: Vec::new(),
             h_tile: Vec::new(),
             cc_tile: Vec::new(),
             z_buf: Vec::new(),
+            wet_mask: alloc_subtile_vec(sub_tile, true),
+            kb_arr: Vec::new(),
+            k_base_arr: Vec::new(),
+            k_ceil_arr: Vec::new(),
+            cc_base_val: Vec::new(),
+            cc_ceil_val: Vec::new(),
         }
     }
 
-    fn new_hybrid_cloud() -> Self {
+    fn new_hybrid_cloud(sub_tile: usize) -> Self {
         Self {
             t_tile: Vec::new(),
             p_tile: Vec::new(),
@@ -177,44 +207,68 @@ impl WeatherTileScratch {
             h_tile: Vec::new(),
             cc_tile: Vec::new(),
             z_buf: Vec::new(),
+            wet_mask: Vec::new(),
+            kb_arr: alloc_subtile_vec(sub_tile, -1),
+            k_base_arr: alloc_subtile_vec(sub_tile, -1),
+            k_ceil_arr: alloc_subtile_vec(sub_tile, -1),
+            cc_base_val: alloc_subtile_vec(sub_tile, f64::NAN),
+            cc_ceil_val: alloc_subtile_vec(sub_tile, f64::NAN),
         }
     }
 
-    fn new_pressure_cloud(nlev: usize, has_p: bool, has_h: bool, has_t: bool, has_q: bool) -> Self {
+    fn new_pressure_cloud(
+        nlev: usize,
+        has_p: bool,
+        has_h: bool,
+        has_t: bool,
+        has_q: bool,
+        sub_tile: usize,
+    ) -> Self {
         Self {
             t_tile: if has_t {
-                vec![0.0; SUB_TILE_COLS * nlev]
+                vec![0.0; sub_tile * nlev]
             } else {
                 Vec::new()
             },
             p_tile: if has_p {
-                vec![0.0; SUB_TILE_COLS * nlev]
+                vec![0.0; sub_tile * nlev]
             } else {
                 Vec::new()
             },
             q_tile: if has_q {
-                vec![0.0; SUB_TILE_COLS * nlev]
+                vec![0.0; sub_tile * nlev]
             } else {
                 Vec::new()
             },
             h_tile: if has_h {
-                vec![0.0; SUB_TILE_COLS * nlev]
+                vec![0.0; sub_tile * nlev]
             } else {
                 Vec::new()
             },
-            cc_tile: vec![0.0; SUB_TILE_COLS * nlev],
+            cc_tile: vec![0.0; sub_tile * nlev],
             z_buf: vec![0.0; nlev],
+            wet_mask: Vec::new(),
+            kb_arr: Vec::new(),
+            k_base_arr: Vec::new(),
+            k_ceil_arr: Vec::new(),
+            cc_base_val: Vec::new(),
+            cc_ceil_val: Vec::new(),
         }
     }
 }
 
-/// Process column-tiled sub-chunks across `(n_outer, n_inner)` with `tile_len <= SUB_TILE_COLS`.
+/// Process column-tiled sub-chunks across `(n_outer, n_inner)` with `tile_len <= sub_tile`.
 #[inline]
-fn tile_bounds(global_start: usize, chunk_len: usize, n_inner: usize) -> (usize, usize, usize) {
+fn tile_bounds(
+    global_start: usize,
+    chunk_len: usize,
+    n_inner: usize,
+    sub_tile: usize,
+) -> (usize, usize, usize) {
     let outer = global_start / n_inner;
     let col_start = global_start % n_inner;
     let same_outer_rem = n_inner - col_start;
-    let tile_len = chunk_len.min(same_outer_rem).min(SUB_TILE_COLS);
+    let tile_len = chunk_len.min(same_outer_rem).min(sub_tile);
     (outer, col_start, tile_len)
 }
 
@@ -237,6 +291,7 @@ fn hybrid_layer_hydrostatic(
     ps: f64,
     p_bot: f64,
     has_zero_top: bool,
+    top_pressure: f64,
     prefix: &HybridTopPrefix,
 ) -> Result<(f64, f64, f64, f64)> {
     if k < prefix.n_pure_p {
@@ -265,7 +320,7 @@ fn hybrid_layer_hydrostatic(
             "gphpre: non-positive half-level pressure at level {k}: {p_top}"
         )));
     }
-    let (lnpr_k, alph_k) = eval_gphpre_layer_fast(p_top, p_bot, k == 0, has_zero_top);
+    let (lnpr_k, alph_k) = eval_gphpre_layer_fast(p_top, p_bot, k == 0, has_zero_top, top_pressure);
     let pf_k = if k + 1 == nlev {
         0.5 * (p_top + ps)
     } else {
@@ -379,7 +434,7 @@ pub fn diagnose_freezing_level_hybrid<T: FullposFloat>(
     crossing_mode: FreezingCrossingMode,
     subfreezing_mode: SubfreezingMode,
 ) -> Result<FreezingLevelResult<T>> {
-    diagnose_freezing_level_hybrid_impl(
+    diagnose_freezing_level_hybrid_with_constants(
         temperature,
         specific_humidity,
         ak,
@@ -392,7 +447,7 @@ pub fn diagnose_freezing_level_hybrid<T: FullposFloat>(
         target_temp,
         crossing_mode,
         subfreezing_mode,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -414,7 +469,7 @@ pub fn diagnose_freezing_level_hybrid_with_constants<T: FullposFloat>(
     subfreezing_mode: SubfreezingMode,
     constants: &ThermodynamicConstants,
 ) -> Result<FreezingLevelResult<T>> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         diagnose_freezing_level_hybrid_impl(
             temperature,
             specific_humidity,
@@ -444,7 +499,7 @@ pub fn diagnose_freezing_level_hybrid_with_constants<T: FullposFloat>(
             target_temp,
             crossing_mode,
             subfreezing_mode,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -497,12 +552,14 @@ fn diagnose_freezing_level_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
         vdelb[k] = bk[k + 1] - bk[k];
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
+    let top_pressure = thermo.top_pressure();
     let has_zero_top = match surface_pressure {
-        SurfaceLayout::Spatial1D(s) | SurfaceLayout::Full2D(s) => {
-            s.iter().any(|&v| ak[0] + bk[0] * v.to_f64() <= TOPPRES)
-        }
+        SurfaceLayout::Spatial1D(s) | SurfaceLayout::Full2D(s) => s
+            .iter()
+            .any(|&v| ak[0] + bk[0] * v.to_f64() <= top_pressure),
     };
-    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, true)?;
 
     let total_cols = n_outer * n_inner;
     let mut out_h = vec![T::ZERO; total_cols];
@@ -510,25 +567,61 @@ fn diagnose_freezing_level_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
     let mut out_p = vec![T::ZERO; total_cols];
     let rg = thermo.g();
     let inv_rg = 1.0 / rg;
+    let sub_tile = fullpos_core::runtime_config::weather_sub_tile_cols();
+
+    struct FreezingHybridScratch {
+        first_valid: Vec<i32>,
+        last_valid: Vec<i32>,
+        gap: Vec<bool>,
+        first_up: Vec<i32>,
+        first_any: Vec<i32>,
+        last_any: Vec<i32>,
+        prev_t: Vec<f64>,
+    }
+
+    impl FreezingHybridScratch {
+        fn new(sub_tile: usize) -> Self {
+            Self {
+                first_valid: vec![-1; sub_tile],
+                last_valid: vec![-1; sub_tile],
+                gap: vec![false; sub_tile],
+                first_up: vec![-1; sub_tile],
+                first_any: vec![-1; sub_tile],
+                last_any: vec![-1; sub_tile],
+                prev_t: vec![f64::NAN; sub_tile],
+            }
+        }
+    }
 
     let run_chunk = |global_start: usize,
                      h_chunk: &mut [T],
                      agl_chunk: &mut [T],
-                     p_chunk: &mut [T]|
+                     p_chunk: &mut [T],
+                     sc: &mut FreezingHybridScratch|
      -> Result<()> {
         let mut offset = 0;
         while offset < h_chunk.len() {
-            let (outer, col_start, tile_len) =
-                tile_bounds(global_start + offset, h_chunk.len() - offset, n_inner);
+            let (outer, col_start, tile_len) = tile_bounds(
+                global_start + offset,
+                h_chunk.len() - offset,
+                n_inner,
+                sub_tile,
+            );
 
-            // Scan temperature directly across 64-col L1/L2 strips without transposing t_tile.
-            let mut first_valid = [-1_i32; SUB_TILE_COLS];
-            let mut last_valid = [-1_i32; SUB_TILE_COLS];
-            let mut gap = [false; SUB_TILE_COLS];
-            let mut first_up = [-1_i32; SUB_TILE_COLS];
-            let mut first_any = [-1_i32; SUB_TILE_COLS];
-            let mut last_any = [-1_i32; SUB_TILE_COLS];
-            let mut prev_t = [f64::NAN; SUB_TILE_COLS];
+            let first_valid = &mut sc.first_valid[..tile_len];
+            let last_valid = &mut sc.last_valid[..tile_len];
+            let gap = &mut sc.gap[..tile_len];
+            let first_up = &mut sc.first_up[..tile_len];
+            let first_any = &mut sc.first_any[..tile_len];
+            let last_any = &mut sc.last_any[..tile_len];
+            let prev_t = &mut sc.prev_t[..tile_len];
+            first_valid.fill(-1);
+            last_valid.fill(-1);
+            gap.fill(false);
+            first_up.fill(-1);
+            first_any.fill(-1);
+            last_any.fill(-1);
+            prev_t.fill(f64::NAN);
 
             for k in 0..nlev {
                 let k_i = k as i32;
@@ -751,6 +844,7 @@ fn diagnose_freezing_level_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
                         ps_val,
                         p_bot,
                         has_zero_top,
+                        top_pressure,
                         &prefix,
                     )?;
                     let t_k = temperature.get_at(outer, k, col, nlev, n_inner);
@@ -797,16 +891,19 @@ fn diagnose_freezing_level_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
     };
 
     if should_parallelize(total_cols * nlev) {
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         out_h
-            .par_chunks_mut(VERTICAL_TILE_COLS)
-            .zip(out_h_agl.par_chunks_mut(VERTICAL_TILE_COLS))
-            .zip(out_p.par_chunks_mut(VERTICAL_TILE_COLS))
+            .par_chunks_mut(tile_cols)
+            .zip(out_h_agl.par_chunks_mut(tile_cols))
+            .zip(out_p.par_chunks_mut(tile_cols))
             .enumerate()
-            .try_for_each(|(tile_idx, ((hc, ac), pc))| {
-                run_chunk(tile_idx * VERTICAL_TILE_COLS, hc, ac, pc)
-            })?;
+            .try_for_each_init(
+                || FreezingHybridScratch::new(sub_tile),
+                |sc, (tile_idx, ((hc, ac), pc))| run_chunk(tile_idx * tile_cols, hc, ac, pc, sc),
+            )?;
     } else {
-        run_chunk(0, &mut out_h, &mut out_h_agl, &mut out_p)?;
+        let mut sc = FreezingHybridScratch::new(sub_tile);
+        run_chunk(0, &mut out_h, &mut out_h_agl, &mut out_p, &mut sc)?;
     }
 
     Ok(FreezingLevelResult {
@@ -941,6 +1038,7 @@ fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
     let has_gh = geopotential_height.is_some();
     let has_q = specific_humidity.is_some();
 
+    let sub_tile = fullpos_core::runtime_config::weather_sub_tile_cols();
     let run_chunk = |global_start: usize,
                      h_chunk: &mut [T],
                      agl_chunk: &mut [T],
@@ -949,8 +1047,12 @@ fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
      -> Result<()> {
         let mut offset = 0;
         while offset < h_chunk.len() {
-            let (outer, col_start, tile_len) =
-                tile_bounds(global_start + offset, h_chunk.len() - offset, n_inner);
+            let (outer, col_start, tile_len) = tile_bounds(
+                global_start + offset,
+                h_chunk.len() - offset,
+                n_inner,
+                sub_tile,
+            );
             temperature.gather_tile_broadcast(
                 outer,
                 col_start,
@@ -1138,19 +1240,18 @@ fn diagnose_freezing_level_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
     };
 
     if should_parallelize(total_cols * nlev) {
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         out_h
-            .par_chunks_mut(VERTICAL_TILE_COLS)
-            .zip(out_h_agl.par_chunks_mut(VERTICAL_TILE_COLS))
-            .zip(out_p.par_chunks_mut(VERTICAL_TILE_COLS))
+            .par_chunks_mut(tile_cols)
+            .zip(out_h_agl.par_chunks_mut(tile_cols))
+            .zip(out_p.par_chunks_mut(tile_cols))
             .enumerate()
             .try_for_each_init(
-                || WeatherTileScratch::new_pressure_fz(nlev, has_gh, has_q),
-                |sc, (tile_idx, ((hc, ac), pc))| {
-                    run_chunk(tile_idx * VERTICAL_TILE_COLS, hc, ac, pc, sc)
-                },
+                || WeatherTileScratch::new_pressure_fz(nlev, has_gh, has_q, sub_tile),
+                |sc, (tile_idx, ((hc, ac), pc))| run_chunk(tile_idx * tile_cols, hc, ac, pc, sc),
             )?;
     } else {
-        let mut sc = WeatherTileScratch::new_pressure_fz(nlev, has_gh, has_q);
+        let mut sc = WeatherTileScratch::new_pressure_fz(nlev, has_gh, has_q, sub_tile);
         run_chunk(0, &mut out_h, &mut out_h_agl, &mut out_p, &mut sc)?;
     }
 
@@ -1189,7 +1290,7 @@ pub fn diagnose_wind_gust<T: FullposFloat>(
     conv_precip_threshold: f64,
     conv_precip_scale: f64,
 ) -> Result<Vec<T>> {
-    diagnose_wind_gust_impl(
+    diagnose_wind_gust_with_options(
         u10,
         v10,
         u_star,
@@ -1208,7 +1309,8 @@ pub fn diagnose_wind_gust<T: FullposFloat>(
         default_roughness,
         conv_precip_threshold,
         conv_precip_scale,
-        DefaultThermo,
+        None,
+        0.4,
     )
 }
 
@@ -1235,8 +1337,57 @@ pub fn diagnose_wind_gust_with_constants<T: FullposFloat>(
     conv_precip_scale: f64,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
-        diagnose_wind_gust_impl(
+    diagnose_wind_gust_with_options(
+        u10,
+        v10,
+        u_star,
+        roughness_length,
+        obukhov_length,
+        t2m,
+        t_skin,
+        u850,
+        v850,
+        u950,
+        v950,
+        convective_precip,
+        c_ugn,
+        c_conv,
+        pbl_height,
+        default_roughness,
+        conv_precip_threshold,
+        conv_precip_scale,
+        Some(constants),
+        0.4,
+    )
+}
+
+/// Diagnose 10 m wind gust [m s-1] with optional custom [`ThermodynamicConstants`]
+/// and von Karman constant (`von_karman`, default `0.4`).
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_wind_gust_with_options<T: FullposFloat>(
+    u10: &[T],
+    v10: Option<&[T]>,
+    u_star: Option<&[T]>,
+    roughness_length: Option<&[T]>,
+    obukhov_length: Option<&[T]>,
+    t2m: Option<&[T]>,
+    t_skin: Option<&[T]>,
+    u850: Option<&[T]>,
+    v850: Option<&[T]>,
+    u950: Option<&[T]>,
+    v950: Option<&[T]>,
+    convective_precip: Option<&[T]>,
+    c_ugn: f64,
+    c_conv: f64,
+    pbl_height: f64,
+    default_roughness: f64,
+    conv_precip_threshold: f64,
+    conv_precip_scale: f64,
+    constants: Option<&ThermodynamicConstants>,
+    von_karman: f64,
+) -> Result<Vec<T>> {
+    match constants {
+        Some(c) if !c.is_default() => diagnose_wind_gust_impl(
             u10,
             v10,
             u_star,
@@ -1255,30 +1406,31 @@ pub fn diagnose_wind_gust_with_constants<T: FullposFloat>(
             default_roughness,
             conv_precip_threshold,
             conv_precip_scale,
+            von_karman,
+            c.into_custom()?,
+        ),
+        _ => diagnose_wind_gust_impl(
+            u10,
+            v10,
+            u_star,
+            roughness_length,
+            obukhov_length,
+            t2m,
+            t_skin,
+            u850,
+            v850,
+            u950,
+            v950,
+            convective_precip,
+            c_ugn,
+            c_conv,
+            pbl_height,
+            default_roughness,
+            conv_precip_threshold,
+            conv_precip_scale,
+            von_karman,
             DefaultThermo,
-        )
-    } else {
-        diagnose_wind_gust_impl(
-            u10,
-            v10,
-            u_star,
-            roughness_length,
-            obukhov_length,
-            t2m,
-            t_skin,
-            u850,
-            v850,
-            u950,
-            v950,
-            convective_precip,
-            c_ugn,
-            c_conv,
-            pbl_height,
-            default_roughness,
-            conv_precip_threshold,
-            conv_precip_scale,
-            constants.into_custom()?,
-        )
+        ),
     }
 }
 
@@ -1302,8 +1454,14 @@ fn diagnose_wind_gust_impl<T: FullposFloat, C: ThermoConstSource>(
     default_roughness: f64,
     conv_precip_threshold: f64,
     conv_precip_scale: f64,
+    von_karman: f64,
     thermo: C,
 ) -> Result<Vec<T>> {
+    if !von_karman.is_finite() || von_karman <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "von_karman must be positive and finite, got {von_karman}"
+        )));
+    }
     let n = u10.len();
     if n == 0 {
         return Err(FullposError::InvalidArgument(
@@ -1359,8 +1517,7 @@ fn diagnose_wind_gust_impl<T: FullposFloat, C: ThermoConstSource>(
         )));
     }
 
-    const VON_KARMAN: f64 = 0.4;
-    let default_ust_factor = VON_KARMAN / (10.0 / default_roughness.clamp(1.0e-5, 5.0) + 1.0).ln();
+    let default_ust_factor = von_karman / (10.0 / default_roughness.clamp(1.0e-5, 5.0) + 1.0).ln();
     let mut out = vec![T::ZERO; n];
 
     let process_chunk = |start: usize, dst: &mut [T]| {
@@ -1418,7 +1575,7 @@ fn diagnose_wind_gust_impl<T: FullposFloat, C: ThermoConstSource>(
                             continue;
                         }
                         let z0 = v.clamp(1.0e-5, 5.0);
-                        VON_KARMAN * spd10 / (10.0 / z0 + 1.0).ln()
+                        von_karman * spd10 / (10.0 / z0 + 1.0).ln()
                     }
                     None => default_ust_factor * spd10,
                 };
@@ -1473,11 +1630,11 @@ fn diagnose_wind_gust_impl<T: FullposFloat, C: ThermoConstSource>(
         }
     };
 
-    const GUST_CHUNK: usize = VERTICAL_TILE_COLS * 16;
+    let gust_chunk = fullpos_core::runtime_config::gust_chunk_size();
     if should_parallelize(n) {
-        out.par_chunks_mut(GUST_CHUNK)
+        out.par_chunks_mut(gust_chunk)
             .enumerate()
-            .for_each(|(idx, chunk)| process_chunk(idx * GUST_CHUNK, chunk));
+            .for_each(|(idx, chunk)| process_chunk(idx * gust_chunk, chunk));
     } else {
         process_chunk(0, &mut out);
     }
@@ -1592,9 +1749,177 @@ fn split_melting_refreezing_energy(
 
 /// Classify a single top-to-bottom column into WMO Code-Table 4.201 precipitation type,
 /// skipping `q`/`p`/`Tw` completely on `all_subfreezing` columns and evaluating pressures (`p_fn(k)`)
+/// Physical melting and refreezing thresholds for WMO 4.201 precipitation-type (`PTYPE`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PtypeThresholds {
+    pub t_melt: f64,
+    pub pa_complete_melt: f64,
+    pub t_warm_complete_offset: f64,
+    pub na_refreeze_base: f64,
+    pub na_refreeze_slope: f64,
+    pub pa_weak_nose_min: f64,
+    pub pa_weak_nose_frzr: f64,
+    pub na_weak_nose_pellets: f64,
+    pub t_sfc_rain_offset: f64,
+    pub t_sfc_sleet_offset: f64,
+}
+
+impl Default for PtypeThresholds {
+    fn default() -> Self {
+        Self {
+            t_melt: 273.15,
+            pa_complete_melt: 13.2,
+            t_warm_complete_offset: 1.0,
+            na_refreeze_base: 46.0,
+            na_refreeze_slope: 0.66,
+            pa_weak_nose_min: 2.0,
+            pa_weak_nose_frzr: 5.6,
+            na_weak_nose_pellets: 25.0,
+            t_sfc_rain_offset: 3.5,
+            t_sfc_sleet_offset: 1.5,
+        }
+    }
+}
+
+impl PtypeThresholds {
+    /// Validate WMO 4.201 precipitation-type classification thresholds.
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("t_melt", self.t_melt),
+            ("pa_complete_melt", self.pa_complete_melt),
+        ] {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "PtypeThresholds::{name} must be positive and finite, got {val}"
+                )));
+            }
+        }
+        for (name, val) in [
+            ("t_warm_complete_offset", self.t_warm_complete_offset),
+            ("na_refreeze_base", self.na_refreeze_base),
+            ("na_refreeze_slope", self.na_refreeze_slope),
+            ("pa_weak_nose_min", self.pa_weak_nose_min),
+            ("pa_weak_nose_frzr", self.pa_weak_nose_frzr),
+            ("na_weak_nose_pellets", self.na_weak_nose_pellets),
+            ("t_sfc_rain_offset", self.t_sfc_rain_offset),
+            ("t_sfc_sleet_offset", self.t_sfc_sleet_offset),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "PtypeThresholds::{name} must be non-negative and finite, got {val}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+trait PtypeThresholdsSource: Copy + Sync {
+    fn t_melt(self) -> f64;
+    fn pa_complete_melt(self) -> f64;
+    fn t_warm_complete_offset(self) -> f64;
+    fn na_refreeze_base(self) -> f64;
+    fn na_refreeze_slope(self) -> f64;
+    fn pa_weak_nose_min(self) -> f64;
+    fn pa_weak_nose_frzr(self) -> f64;
+    fn na_weak_nose_pellets(self) -> f64;
+    fn t_sfc_rain_offset(self) -> f64;
+    fn t_sfc_sleet_offset(self) -> f64;
+}
+
+#[derive(Clone, Copy)]
+struct DefaultPtypeThresholds;
+
+impl PtypeThresholdsSource for DefaultPtypeThresholds {
+    #[inline(always)]
+    fn t_melt(self) -> f64 {
+        273.15
+    }
+    #[inline(always)]
+    fn pa_complete_melt(self) -> f64 {
+        13.2
+    }
+    #[inline(always)]
+    fn t_warm_complete_offset(self) -> f64 {
+        1.0
+    }
+    #[inline(always)]
+    fn na_refreeze_base(self) -> f64 {
+        46.0
+    }
+    #[inline(always)]
+    fn na_refreeze_slope(self) -> f64 {
+        0.66
+    }
+    #[inline(always)]
+    fn pa_weak_nose_min(self) -> f64 {
+        2.0
+    }
+    #[inline(always)]
+    fn pa_weak_nose_frzr(self) -> f64 {
+        5.6
+    }
+    #[inline(always)]
+    fn na_weak_nose_pellets(self) -> f64 {
+        25.0
+    }
+    #[inline(always)]
+    fn t_sfc_rain_offset(self) -> f64 {
+        3.5
+    }
+    #[inline(always)]
+    fn t_sfc_sleet_offset(self) -> f64 {
+        1.5
+    }
+}
+
+impl PtypeThresholdsSource for PtypeThresholds {
+    #[inline(always)]
+    fn t_melt(self) -> f64 {
+        self.t_melt
+    }
+    #[inline(always)]
+    fn pa_complete_melt(self) -> f64 {
+        self.pa_complete_melt
+    }
+    #[inline(always)]
+    fn t_warm_complete_offset(self) -> f64 {
+        self.t_warm_complete_offset
+    }
+    #[inline(always)]
+    fn na_refreeze_base(self) -> f64 {
+        self.na_refreeze_base
+    }
+    #[inline(always)]
+    fn na_refreeze_slope(self) -> f64 {
+        self.na_refreeze_slope
+    }
+    #[inline(always)]
+    fn pa_weak_nose_min(self) -> f64 {
+        self.pa_weak_nose_min
+    }
+    #[inline(always)]
+    fn pa_weak_nose_frzr(self) -> f64 {
+        self.pa_weak_nose_frzr
+    }
+    #[inline(always)]
+    fn na_weak_nose_pellets(self) -> f64 {
+        self.na_weak_nose_pellets
+    }
+    #[inline(always)]
+    fn t_sfc_rain_offset(self) -> f64 {
+        self.t_sfc_rain_offset
+    }
+    #[inline(always)]
+    fn t_sfc_sleet_offset(self) -> f64 {
+        self.t_sfc_sleet_offset
+    }
+}
+
 /// and specific humidities (`q_fn(k)`) lazily from `kb` upward, stopping once the warm layer passes.
 #[inline]
-fn classify_ptype_col_lazy<P, Q, C: ThermoConstSource>(
+#[allow(clippy::too_many_arguments)]
+fn classify_ptype_col_lazy<P, Q, TSrc: PtypeThresholdsSource, C: ThermoConstSource>(
     t_raw: &[f64],
     q_fn: Q,
     p_fn: P,
@@ -1602,24 +1927,25 @@ fn classify_ptype_col_lazy<P, Q, C: ThermoConstSource>(
     kb: usize,
     t_sfc: Option<f64>,
     use_wet_bulb: bool,
+    thresholds: TSrc,
     thermo: C,
 ) -> i32
 where
     P: Fn(usize) -> f64,
     Q: Fn(usize) -> Option<f64>,
 {
-    const T_MELT: f64 = 273.15;
+    let t_melt = thresholds.t_melt();
     let mut all_subfreezing = true;
     for &tv in &t_raw[ka..=kb] {
         if !tv.is_finite() {
             return 0;
         }
-        if tv >= T_MELT {
+        if tv >= t_melt {
             all_subfreezing = false;
         }
     }
 
-    if all_subfreezing && t_sfc.is_none_or(|ts| !ts.is_finite() || ts < T_MELT) {
+    if all_subfreezing && t_sfc.is_none_or(|ts| !ts.is_finite() || ts < t_melt) {
         return 5;
     }
 
@@ -1648,19 +1974,19 @@ where
     let mut t_warm_max = f64::NEG_INFINITY;
     let mut pa_sfc_warm = 0.0_f64;
 
-    if te_k < T_MELT || t_ground < T_MELT {
+    if te_k < t_melt || t_ground < t_melt {
         let mut k = kb;
-        let mut in_cold = te_k < T_MELT;
+        let mut in_cold = te_k < t_melt;
         let mut entered_warm_nose = false;
         while k > ka {
             let k_up = k - 1;
             let (p_up, te_up) = eval_pk_teff(k_up);
             let dlnp = fast_ln_f64(p_k / p_up).max(0.0);
-            let (pa, na) = split_melting_refreezing_energy(te_up, te_k, dlnp, T_MELT, thermo.rd());
+            let (pa, na) = split_melting_refreezing_energy(te_up, te_k, dlnp, t_melt, thermo.rd());
             if !entered_warm_nose {
                 if in_cold {
                     na_sfc_cold += na;
-                    if te_up >= T_MELT {
+                    if te_up >= t_melt {
                         entered_warm_nose = true;
                         pa_warm_aloft += pa;
                         t_warm_max = t_warm_max.max(te_up);
@@ -1668,15 +1994,15 @@ where
                 } else {
                     pa_warm_aloft += pa;
                     t_warm_max = t_warm_max.max(te_k).max(te_up);
-                    if te_up < T_MELT {
+                    if te_up < t_melt {
                         in_cold = true;
                         entered_warm_nose = true;
                     }
                 }
-            } else if te_up >= T_MELT || te_k >= T_MELT {
+            } else if te_up >= t_melt || te_k >= t_melt {
                 pa_warm_aloft += pa;
                 t_warm_max = t_warm_max.max(te_k).max(te_up);
-                if te_up < T_MELT {
+                if te_up < t_melt {
                     break;
                 }
             } else {
@@ -1688,23 +2014,29 @@ where
         }
 
         if pa_warm_aloft > 0.0 {
-            let complete_melt = pa_warm_aloft >= 13.2 || t_warm_max >= T_MELT + 1.0;
+            let complete_melt = pa_warm_aloft >= thresholds.pa_complete_melt()
+                || t_warm_max >= t_melt + thresholds.t_warm_complete_offset();
             if complete_melt {
-                let na_crit = 46.0 + 0.66 * pa_warm_aloft;
+                let na_crit =
+                    thresholds.na_refreeze_base() + thresholds.na_refreeze_slope() * pa_warm_aloft;
                 if na_sfc_cold >= na_crit {
                     return 8;
                 }
-                if t_ground < T_MELT {
+                if t_ground < t_melt {
                     return 3;
                 }
                 return 1;
             }
-            if pa_warm_aloft >= 2.0 {
-                if na_sfc_cold >= 25.0 {
+            if pa_warm_aloft >= thresholds.pa_weak_nose_min() {
+                if na_sfc_cold >= thresholds.na_weak_nose_pellets() {
                     return 8;
                 }
-                if t_ground < T_MELT {
-                    return if pa_warm_aloft >= 5.6 { 3 } else { 5 };
+                if t_ground < t_melt {
+                    return if pa_warm_aloft >= thresholds.pa_weak_nose_frzr() {
+                        3
+                    } else {
+                        5
+                    };
                 }
                 return 7;
             }
@@ -1712,8 +2044,8 @@ where
         return 5;
     }
 
-    let t_sfc_c = t_ground - T_MELT;
-    if t_sfc_c > 3.5 {
+    let t_sfc_c = t_ground - t_melt;
+    if t_sfc_c > thresholds.t_sfc_rain_offset() {
         return 1;
     }
 
@@ -1723,12 +2055,12 @@ where
         let k_up = k - 1;
         let (p_up, te_up) = eval_pk_teff(k_up);
         let dlnp = fast_ln_f64(p_k / p_up).max(0.0);
-        let (pa, _na) = split_melting_refreezing_energy(te_up, te_k, dlnp, T_MELT, thermo.rd());
+        let (pa, _na) = split_melting_refreezing_energy(te_up, te_k, dlnp, t_melt, thermo.rd());
         pa_sfc_warm += pa;
-        if pa_sfc_warm >= 13.2 {
+        if pa_sfc_warm >= thresholds.pa_complete_melt() {
             return 1;
         }
-        if te_up < T_MELT {
+        if te_up < t_melt {
             has_subfreezing_aloft = true;
             break;
         }
@@ -1741,9 +2073,11 @@ where
         return 1;
     }
 
-    if pa_sfc_warm >= 13.2 || t_sfc_c > 3.5 {
+    if pa_sfc_warm >= thresholds.pa_complete_melt() || t_sfc_c > thresholds.t_sfc_rain_offset() {
         1
-    } else if pa_sfc_warm >= 5.6 || t_sfc_c > 1.5 {
+    } else if pa_sfc_warm >= thresholds.pa_weak_nose_frzr()
+        || t_sfc_c > thresholds.t_sfc_sleet_offset()
+    {
         7
     } else if t_sfc_c > 0.0 {
         6
@@ -1768,7 +2102,7 @@ pub fn diagnose_precipitation_type_hybrid<T: FullposFloat>(
     use_wet_bulb: bool,
     precip_threshold: f64,
 ) -> Result<Vec<i32>> {
-    diagnose_precipitation_type_hybrid_impl(
+    diagnose_precipitation_type_hybrid_with_thresholds(
         temperature,
         specific_humidity,
         ak,
@@ -1781,7 +2115,8 @@ pub fn diagnose_precipitation_type_hybrid<T: FullposFloat>(
         n_inner,
         use_wet_bulb,
         precip_threshold,
-        DefaultThermo,
+        None,
+        &PtypeThresholds::default(),
     )
 }
 
@@ -1802,43 +2137,28 @@ pub fn diagnose_precipitation_type_hybrid_with_constants<T: FullposFloat>(
     precip_threshold: f64,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<i32>> {
-    if constants.is_default() {
-        diagnose_precipitation_type_hybrid_impl(
-            temperature,
-            specific_humidity,
-            ak,
-            bk,
-            surface_pressure,
-            t_sfc,
-            precip,
-            n_outer,
-            nlev,
-            n_inner,
-            use_wet_bulb,
-            precip_threshold,
-            DefaultThermo,
-        )
-    } else {
-        diagnose_precipitation_type_hybrid_impl(
-            temperature,
-            specific_humidity,
-            ak,
-            bk,
-            surface_pressure,
-            t_sfc,
-            precip,
-            n_outer,
-            nlev,
-            n_inner,
-            use_wet_bulb,
-            precip_threshold,
-            constants.into_custom()?,
-        )
-    }
+    diagnose_precipitation_type_hybrid_with_thresholds(
+        temperature,
+        specific_humidity,
+        ak,
+        bk,
+        surface_pressure,
+        t_sfc,
+        precip,
+        n_outer,
+        nlev,
+        n_inner,
+        use_wet_bulb,
+        precip_threshold,
+        Some(constants),
+        &PtypeThresholds::default(),
+    )
 }
 
+/// Diagnose OpenIFS `PTYPE` on hybrid levels with optional custom [`ThermodynamicConstants`]
+/// and explicit [`PtypeThresholds`].
 #[allow(clippy::too_many_arguments)]
-fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
+pub fn diagnose_precipitation_type_hybrid_with_thresholds<T: FullposFloat>(
     temperature: StridedLayout<'_, T>,
     specific_humidity: Option<StridedLayout<'_, T>>,
     ak: &[f64],
@@ -1851,6 +2171,67 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
     n_inner: usize,
     use_wet_bulb: bool,
     precip_threshold: f64,
+    constants: Option<&ThermodynamicConstants>,
+    thresholds: &PtypeThresholds,
+) -> Result<Vec<i32>> {
+    thresholds.validate()?;
+    if constants.is_none_or(|c| c.is_default()) && *thresholds == PtypeThresholds::default() {
+        diagnose_precipitation_type_hybrid_impl(
+            temperature,
+            specific_humidity,
+            ak,
+            bk,
+            surface_pressure,
+            t_sfc,
+            precip,
+            n_outer,
+            nlev,
+            n_inner,
+            use_wet_bulb,
+            precip_threshold,
+            DefaultPtypeThresholds,
+            DefaultThermo,
+        )
+    } else {
+        let custom = resolve_custom_thermo(constants)?;
+        diagnose_precipitation_type_hybrid_impl(
+            temperature,
+            specific_humidity,
+            ak,
+            bk,
+            surface_pressure,
+            t_sfc,
+            precip,
+            n_outer,
+            nlev,
+            n_inner,
+            use_wet_bulb,
+            precip_threshold,
+            *thresholds,
+            custom,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_precipitation_type_hybrid_impl<
+    T: FullposFloat,
+    TSrc: PtypeThresholdsSource,
+    C: ThermoConstSource,
+>(
+    temperature: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    ak: &[f64],
+    bk: &[f64],
+    surface_pressure: SurfaceLayout<'_, T>,
+    t_sfc: Option<SurfaceLayout<'_, T>>,
+    precip: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    use_wet_bulb: bool,
+    precip_threshold: f64,
+    thresholds: TSrc,
     thermo: C,
 ) -> Result<Vec<i32>> {
     if n_outer == 0 || nlev < 2 || n_inner == 0 {
@@ -1879,19 +2260,24 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
 
     let total_cols = n_outer * n_inner;
     let mut out = vec![0_i32; total_cols];
+    let sub_tile = fullpos_core::runtime_config::weather_sub_tile_cols();
 
     let run_chunk =
         |global_start: usize, chunk: &mut [i32], sc: &mut WeatherTileScratch| -> Result<()> {
             let mut offset = 0;
             while offset < chunk.len() {
-                let (outer, col_start, tile_len) =
-                    tile_bounds(global_start + offset, chunk.len() - offset, n_inner);
+                let (outer, col_start, tile_len) = tile_bounds(
+                    global_start + offset,
+                    chunk.len() - offset,
+                    n_inner,
+                    sub_tile,
+                );
 
                 // Gate dry columns before gathering any 3D t/q data
-                let mut wet_mask = [true; SUB_TILE_COLS];
+                sc.wet_mask[..tile_len].fill(true);
                 if let Some(ref pr_l) = precip {
                     let mut any_wet = false;
-                    for (local_j, wm) in wet_mask[..tile_len].iter_mut().enumerate() {
+                    for (local_j, wm) in sc.wet_mask[..tile_len].iter_mut().enumerate() {
                         let col = col_start + local_j;
                         let pv = pr_l.get_f64(outer, col, n_inner);
                         if pv.is_finite() && pv > precip_threshold {
@@ -1917,7 +2303,7 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
                     &mut sc.t_tile,
                 );
 
-                for (local_j, &is_wet) in wet_mask[..tile_len].iter().enumerate() {
+                for (local_j, &is_wet) in sc.wet_mask[..tile_len].iter().enumerate() {
                     if !is_wet {
                         continue;
                     }
@@ -1952,6 +2338,7 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
                         nlev - 1,
                         ts_opt,
                         use_wet_bulb,
+                        thresholds,
                         thermo,
                     );
                 }
@@ -1961,14 +2348,15 @@ fn diagnose_precipitation_type_hybrid_impl<T: FullposFloat, C: ThermoConstSource
         };
 
     if should_parallelize(total_cols * nlev) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols)
             .enumerate()
             .try_for_each_init(
-                || WeatherTileScratch::new_hybrid_ptype(nlev),
-                |sc, (tile_idx, chunk)| run_chunk(tile_idx * VERTICAL_TILE_COLS, chunk, sc),
+                || WeatherTileScratch::new_hybrid_ptype(nlev, sub_tile),
+                |sc, (tile_idx, chunk)| run_chunk(tile_idx * tile_cols, chunk, sc),
             )?;
     } else {
-        let mut sc = WeatherTileScratch::new_hybrid_ptype(nlev);
+        let mut sc = WeatherTileScratch::new_hybrid_ptype(nlev, sub_tile);
         run_chunk(0, &mut out, &mut sc)?;
     }
 
@@ -1989,7 +2377,7 @@ pub fn diagnose_precipitation_type_pressure<T: FullposFloat>(
     use_wet_bulb: bool,
     precip_threshold: f64,
 ) -> Result<Vec<i32>> {
-    diagnose_precipitation_type_pressure_impl(
+    diagnose_precipitation_type_pressure_with_thresholds(
         temperature,
         pressure,
         specific_humidity,
@@ -2000,7 +2388,8 @@ pub fn diagnose_precipitation_type_pressure<T: FullposFloat>(
         n_inner,
         use_wet_bulb,
         precip_threshold,
-        DefaultThermo,
+        None,
+        &PtypeThresholds::default(),
     )
 }
 
@@ -2019,39 +2408,26 @@ pub fn diagnose_precipitation_type_pressure_with_constants<T: FullposFloat>(
     precip_threshold: f64,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<i32>> {
-    if constants.is_default() {
-        diagnose_precipitation_type_pressure_impl(
-            temperature,
-            pressure,
-            specific_humidity,
-            t_sfc,
-            precip,
-            n_outer,
-            nlev,
-            n_inner,
-            use_wet_bulb,
-            precip_threshold,
-            DefaultThermo,
-        )
-    } else {
-        diagnose_precipitation_type_pressure_impl(
-            temperature,
-            pressure,
-            specific_humidity,
-            t_sfc,
-            precip,
-            n_outer,
-            nlev,
-            n_inner,
-            use_wet_bulb,
-            precip_threshold,
-            constants.into_custom()?,
-        )
-    }
+    diagnose_precipitation_type_pressure_with_thresholds(
+        temperature,
+        pressure,
+        specific_humidity,
+        t_sfc,
+        precip,
+        n_outer,
+        nlev,
+        n_inner,
+        use_wet_bulb,
+        precip_threshold,
+        Some(constants),
+        &PtypeThresholds::default(),
+    )
 }
 
+/// Diagnose OpenIFS `PTYPE` on pressure levels with optional custom [`ThermodynamicConstants`]
+/// and explicit [`PtypeThresholds`].
 #[allow(clippy::too_many_arguments)]
-fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
+pub fn diagnose_precipitation_type_pressure_with_thresholds<T: FullposFloat>(
     temperature: StridedLayout<'_, T>,
     pressure: StridedLayout<'_, T>,
     specific_humidity: Option<StridedLayout<'_, T>>,
@@ -2062,6 +2438,61 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
     n_inner: usize,
     use_wet_bulb: bool,
     precip_threshold: f64,
+    constants: Option<&ThermodynamicConstants>,
+    thresholds: &PtypeThresholds,
+) -> Result<Vec<i32>> {
+    thresholds.validate()?;
+    if constants.is_none_or(|c| c.is_default()) && *thresholds == PtypeThresholds::default() {
+        diagnose_precipitation_type_pressure_impl(
+            temperature,
+            pressure,
+            specific_humidity,
+            t_sfc,
+            precip,
+            n_outer,
+            nlev,
+            n_inner,
+            use_wet_bulb,
+            precip_threshold,
+            DefaultPtypeThresholds,
+            DefaultThermo,
+        )
+    } else {
+        let custom = resolve_custom_thermo(constants)?;
+        diagnose_precipitation_type_pressure_impl(
+            temperature,
+            pressure,
+            specific_humidity,
+            t_sfc,
+            precip,
+            n_outer,
+            nlev,
+            n_inner,
+            use_wet_bulb,
+            precip_threshold,
+            *thresholds,
+            custom,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_precipitation_type_pressure_impl<
+    T: FullposFloat,
+    TSrc: PtypeThresholdsSource,
+    C: ThermoConstSource,
+>(
+    temperature: StridedLayout<'_, T>,
+    pressure: StridedLayout<'_, T>,
+    specific_humidity: Option<StridedLayout<'_, T>>,
+    t_sfc: Option<SurfaceLayout<'_, T>>,
+    precip: Option<SurfaceLayout<'_, T>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    use_wet_bulb: bool,
+    precip_threshold: f64,
+    thresholds: TSrc,
     thermo: C,
 ) -> Result<Vec<i32>> {
     if n_outer == 0 || nlev < 2 || n_inner == 0 {
@@ -2083,18 +2514,23 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
 
     let total_cols = n_outer * n_inner;
     let mut out = vec![0_i32; total_cols];
+    let sub_tile = fullpos_core::runtime_config::weather_sub_tile_cols();
 
     let run_chunk =
         |global_start: usize, chunk: &mut [i32], sc: &mut WeatherTileScratch| -> Result<()> {
             let mut offset = 0;
             while offset < chunk.len() {
-                let (outer, col_start, tile_len) =
-                    tile_bounds(global_start + offset, chunk.len() - offset, n_inner);
+                let (outer, col_start, tile_len) = tile_bounds(
+                    global_start + offset,
+                    chunk.len() - offset,
+                    n_inner,
+                    sub_tile,
+                );
 
-                let mut wet_mask = [true; SUB_TILE_COLS];
+                sc.wet_mask[..tile_len].fill(true);
                 if let Some(ref pr_l) = precip {
                     let mut any_wet = false;
-                    for (local_j, wm) in wet_mask[..tile_len].iter_mut().enumerate() {
+                    for (local_j, wm) in sc.wet_mask[..tile_len].iter_mut().enumerate() {
                         let col = col_start + local_j;
                         let pv = pr_l.get_f64(outer, col, n_inner);
                         if pv.is_finite() && pv > precip_threshold {
@@ -2128,7 +2564,7 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
                     &mut sc.p_tile,
                 );
 
-                for (local_j, &is_wet) in wet_mask[..tile_len].iter().enumerate() {
+                for (local_j, &is_wet) in sc.wet_mask[..tile_len].iter().enumerate() {
                     if !is_wet {
                         continue;
                     }
@@ -2185,6 +2621,7 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
                         kb,
                         ts_opt,
                         use_wet_bulb,
+                        thresholds,
                         thermo,
                     );
                 }
@@ -2194,14 +2631,15 @@ fn diagnose_precipitation_type_pressure_impl<T: FullposFloat, C: ThermoConstSour
         };
 
     if should_parallelize(total_cols * nlev) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols)
             .enumerate()
             .try_for_each_init(
-                || WeatherTileScratch::new_pressure_ptype(nlev),
-                |sc, (tile_idx, chunk)| run_chunk(tile_idx * VERTICAL_TILE_COLS, chunk, sc),
+                || WeatherTileScratch::new_pressure_ptype(nlev, sub_tile),
+                |sc, (tile_idx, chunk)| run_chunk(tile_idx * tile_cols, chunk, sc),
             )?;
     } else {
-        let mut sc = WeatherTileScratch::new_pressure_ptype(nlev);
+        let mut sc = WeatherTileScratch::new_pressure_ptype(nlev, sub_tile);
         run_chunk(0, &mut out, &mut sc)?;
     }
 
@@ -2300,7 +2738,7 @@ pub fn diagnose_cloud_base_hybrid<T: FullposFloat>(
     lcl_fallback: bool,
     interpolate: bool,
 ) -> Result<CloudBaseResult<T>> {
-    diagnose_cloud_base_hybrid_impl(
+    diagnose_cloud_base_hybrid_with_constants(
         cloud_cover,
         ak,
         bk,
@@ -2315,7 +2753,7 @@ pub fn diagnose_cloud_base_hybrid<T: FullposFloat>(
         ceiling_threshold,
         lcl_fallback,
         interpolate,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -2338,7 +2776,7 @@ pub fn diagnose_cloud_base_hybrid_with_constants<T: FullposFloat>(
     interpolate: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<CloudBaseResult<T>> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         diagnose_cloud_base_hybrid_impl(
             cloud_cover,
             ak,
@@ -2372,7 +2810,7 @@ pub fn diagnose_cloud_base_hybrid_with_constants<T: FullposFloat>(
             ceiling_threshold,
             lcl_fallback,
             interpolate,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -2440,12 +2878,14 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
         vdelb[k] = bk[k + 1] - bk[k];
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
+    let top_pressure = thermo.top_pressure();
     let has_zero_top = match surface_pressure {
-        SurfaceLayout::Spatial1D(s) | SurfaceLayout::Full2D(s) => {
-            s.iter().any(|&v| ak[0] + bk[0] * v.to_f64() <= TOPPRES)
-        }
+        SurfaceLayout::Spatial1D(s) | SurfaceLayout::Full2D(s) => s
+            .iter()
+            .any(|&v| ak[0] + bk[0] * v.to_f64() <= top_pressure),
     };
-    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, true)?;
 
     let total_cols = n_outer * n_inner;
     let mut out_base = vec![T::ZERO; total_cols];
@@ -2456,6 +2896,7 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
     let mut out_p_ceil = vec![T::ZERO; total_cols];
     let rg = thermo.g();
     let inv_rg = 1.0 / rg;
+    let sub_tile = fullpos_core::runtime_config::weather_sub_tile_cols();
 
     let run_chunk = |global_start: usize,
                      base_c: &mut [T],
@@ -2464,20 +2905,27 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
                      cagl_c: &mut [T],
                      pb_c: &mut [T],
                      pc_c: &mut [T],
-                     _sc: &mut WeatherTileScratch|
+                     sc: &mut WeatherTileScratch|
      -> Result<()> {
         let mut offset = 0;
         while offset < base_c.len() {
-            let (outer, col_start, tile_len) =
-                tile_bounds(global_start + offset, base_c.len() - offset, n_inner);
+            let (outer, col_start, tile_len) = tile_bounds(
+                global_start + offset,
+                base_c.len() - offset,
+                n_inner,
+                sub_tile,
+            );
 
-            // Scan cloud_cover bottom-up without transposing cc_tile, stopping as soon as all
-            // columns in the sub-tile have located both cloud base and ceiling.
-            let mut kb_arr = [-1_i32; SUB_TILE_COLS];
-            let mut k_base_arr = [-1_i32; SUB_TILE_COLS];
-            let mut k_ceil_arr = [-1_i32; SUB_TILE_COLS];
-            let mut cc_base_val = [f64::NAN; SUB_TILE_COLS];
-            let mut cc_ceil_val = [f64::NAN; SUB_TILE_COLS];
+            let kb_arr = &mut sc.kb_arr[..tile_len];
+            let k_base_arr = &mut sc.k_base_arr[..tile_len];
+            let k_ceil_arr = &mut sc.k_ceil_arr[..tile_len];
+            let cc_base_val = &mut sc.cc_base_val[..tile_len];
+            let cc_ceil_val = &mut sc.cc_ceil_val[..tile_len];
+            kb_arr.fill(-1);
+            k_base_arr.fill(-1);
+            k_ceil_arr.fill(-1);
+            cc_base_val.fill(f64::NAN);
+            cc_ceil_val.fill(f64::NAN);
             let mut remaining = tile_len;
 
             for k in (0..nlev).rev() {
@@ -2688,6 +3136,7 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
                         ps_val,
                         p_bot,
                         has_zero_top,
+                        top_pressure,
                         &prefix,
                     )?;
                     let t_k = match temperature {
@@ -2810,31 +3259,23 @@ fn diagnose_cloud_base_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
     };
 
     if should_parallelize(total_cols * nlev) {
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         out_base
-            .par_chunks_mut(VERTICAL_TILE_COLS)
-            .zip(out_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
-            .zip(out_base_agl.par_chunks_mut(VERTICAL_TILE_COLS))
-            .zip(out_ceil_agl.par_chunks_mut(VERTICAL_TILE_COLS))
-            .zip(out_p_base.par_chunks_mut(VERTICAL_TILE_COLS))
-            .zip(out_p_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
+            .par_chunks_mut(tile_cols)
+            .zip(out_ceil.par_chunks_mut(tile_cols))
+            .zip(out_base_agl.par_chunks_mut(tile_cols))
+            .zip(out_ceil_agl.par_chunks_mut(tile_cols))
+            .zip(out_p_base.par_chunks_mut(tile_cols))
+            .zip(out_p_ceil.par_chunks_mut(tile_cols))
             .enumerate()
             .try_for_each_init(
-                WeatherTileScratch::new_hybrid_cloud,
+                || WeatherTileScratch::new_hybrid_cloud(sub_tile),
                 |sc, (tile_idx, (((((bc, cc), bac), cac), pbc), pcc))| {
-                    run_chunk(
-                        tile_idx * VERTICAL_TILE_COLS,
-                        bc,
-                        cc,
-                        bac,
-                        cac,
-                        pbc,
-                        pcc,
-                        sc,
-                    )
+                    run_chunk(tile_idx * tile_cols, bc, cc, bac, cac, pbc, pcc, sc)
                 },
             )?;
     } else {
-        let mut sc = WeatherTileScratch::new_hybrid_cloud();
+        let mut sc = WeatherTileScratch::new_hybrid_cloud(sub_tile);
         run_chunk(
             0,
             &mut out_base,
@@ -3029,6 +3470,7 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
         Vec::new()
     };
 
+    let sub_tile = fullpos_core::runtime_config::weather_sub_tile_cols();
     let run_chunk = |global_start: usize,
                      base_c: &mut [T],
                      ceil_c: &mut [T],
@@ -3040,8 +3482,12 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
      -> Result<()> {
         let mut offset = 0;
         while offset < base_c.len() {
-            let (outer, col_start, tile_len) =
-                tile_bounds(global_start + offset, base_c.len() - offset, n_inner);
+            let (outer, col_start, tile_len) = tile_bounds(
+                global_start + offset,
+                base_c.len() - offset,
+                n_inner,
+                sub_tile,
+            );
             cloud_cover.gather_tile_broadcast(
                 outer,
                 col_start,
@@ -3288,20 +3734,25 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
     };
 
     if should_parallelize(total_cols * nlev) {
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         if has_pressure {
             out_base
-                .par_chunks_mut(VERTICAL_TILE_COLS)
-                .zip(out_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
-                .zip(out_base_agl.par_chunks_mut(VERTICAL_TILE_COLS))
-                .zip(out_ceil_agl.par_chunks_mut(VERTICAL_TILE_COLS))
-                .zip(out_p_base.par_chunks_mut(VERTICAL_TILE_COLS))
-                .zip(out_p_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
+                .par_chunks_mut(tile_cols)
+                .zip(out_ceil.par_chunks_mut(tile_cols))
+                .zip(out_base_agl.par_chunks_mut(tile_cols))
+                .zip(out_ceil_agl.par_chunks_mut(tile_cols))
+                .zip(out_p_base.par_chunks_mut(tile_cols))
+                .zip(out_p_ceil.par_chunks_mut(tile_cols))
                 .enumerate()
                 .try_for_each_init(
-                    || WeatherTileScratch::new_pressure_cloud(nlev, true, has_h, has_t, has_q),
+                    || {
+                        WeatherTileScratch::new_pressure_cloud(
+                            nlev, true, has_h, has_t, has_q, sub_tile,
+                        )
+                    },
                     |sc, (tile_idx, (((((bc, cc), bac), cac), pbc), pcc))| {
                         run_chunk(
-                            tile_idx * VERTICAL_TILE_COLS,
+                            tile_idx * tile_cols,
                             bc,
                             cc,
                             bac,
@@ -3314,29 +3765,25 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
                 )?;
         } else {
             out_base
-                .par_chunks_mut(VERTICAL_TILE_COLS)
-                .zip(out_ceil.par_chunks_mut(VERTICAL_TILE_COLS))
-                .zip(out_base_agl.par_chunks_mut(VERTICAL_TILE_COLS))
-                .zip(out_ceil_agl.par_chunks_mut(VERTICAL_TILE_COLS))
+                .par_chunks_mut(tile_cols)
+                .zip(out_ceil.par_chunks_mut(tile_cols))
+                .zip(out_base_agl.par_chunks_mut(tile_cols))
+                .zip(out_ceil_agl.par_chunks_mut(tile_cols))
                 .enumerate()
                 .try_for_each_init(
-                    || WeatherTileScratch::new_pressure_cloud(nlev, false, has_h, has_t, has_q),
-                    |sc, (tile_idx, (((bc, cc), bac), cac))| {
-                        run_chunk(
-                            tile_idx * VERTICAL_TILE_COLS,
-                            bc,
-                            cc,
-                            bac,
-                            cac,
-                            None,
-                            None,
-                            sc,
+                    || {
+                        WeatherTileScratch::new_pressure_cloud(
+                            nlev, false, has_h, has_t, has_q, sub_tile,
                         )
+                    },
+                    |sc, (tile_idx, (((bc, cc), bac), cac))| {
+                        run_chunk(tile_idx * tile_cols, bc, cc, bac, cac, None, None, sc)
                     },
                 )?;
         }
     } else if has_pressure {
-        let mut sc = WeatherTileScratch::new_pressure_cloud(nlev, true, has_h, has_t, has_q);
+        let mut sc =
+            WeatherTileScratch::new_pressure_cloud(nlev, true, has_h, has_t, has_q, sub_tile);
         run_chunk(
             0,
             &mut out_base,
@@ -3348,7 +3795,8 @@ fn diagnose_cloud_base_pressure_impl<T: FullposFloat, C: ThermoConstSource>(
             &mut sc,
         )?;
     } else {
-        let mut sc = WeatherTileScratch::new_pressure_cloud(nlev, false, has_h, has_t, has_q);
+        let mut sc =
+            WeatherTileScratch::new_pressure_cloud(nlev, false, has_h, has_t, has_q, sub_tile);
         run_chunk(
             0,
             &mut out_base,

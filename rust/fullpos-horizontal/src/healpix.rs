@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{
-    healpix_reorder_batch, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
-    PAR_WORK_THRESHOLD,
+    healpix_reorder_batch, runtime_config, FullposError, FullposFloat, HealpixGridSpec,
+    HealpixOrder, Result, PAR_WORK_THRESHOLD,
 };
 use rayon::prelude::*;
 
@@ -28,9 +28,7 @@ use crate::plan::{
 use crate::suhow::{InterpolationMethod, MonotonicMode, PolarMode, SourceRowGrid};
 
 const TWO_PI: f64 = 2.0 * core::f64::consts::PI;
-const TARGET_TILE_SIZE: usize = 4_096;
 const SEPARABLE_STRIP_ROWS: usize = 16;
-const MAX_COORD_CACHE: usize = 4;
 
 /// Horizontal interpolation method for HEALPix source/target grids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -300,11 +298,12 @@ impl HealpixPlan {
             HealpixInterpMethod::Nearest => {
                 let mut indices = vec![0_u32; n_targets];
                 if use_par {
+                    let target_tile = runtime_config::horizontal_target_tile_size();
                     indices
-                        .par_chunks_mut(TARGET_TILE_SIZE)
+                        .par_chunks_mut(target_tile)
                         .enumerate()
                         .for_each(|(c_idx, chunk)| {
-                            let base = c_idx * TARGET_TILE_SIZE;
+                            let base = c_idx * target_tile;
                             for (k, dst) in chunk.iter_mut().enumerate() {
                                 let i = base + k;
                                 *dst =
@@ -514,12 +513,13 @@ impl HealpixPlan {
         };
 
         if use_par {
+            let target_tile = runtime_config::horizontal_target_tile_size();
             indices
-                .par_chunks_mut(TARGET_TILE_SIZE)
-                .zip(weights.par_chunks_mut(TARGET_TILE_SIZE))
+                .par_chunks_mut(target_tile)
+                .zip(weights.par_chunks_mut(target_tile))
                 .enumerate()
                 .for_each(|(c_idx, (i_c, w_c))| {
-                    let base = c_idx * TARGET_TILE_SIZE;
+                    let base = c_idx * target_tile;
                     for k in 0..i_c.len() {
                         let (idx, w) = fill_pt(base + k);
                         i_c[k] = idx;
@@ -638,9 +638,10 @@ impl HealpixPlan {
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
-                        .zip(weights.par_chunks(TARGET_TILE_SIZE))
+                    let target_tile = runtime_config::horizontal_target_tile_size();
+                    out.par_chunks_mut(target_tile)
+                        .zip(indices.par_chunks(target_tile))
+                        .zip(weights.par_chunks(target_tile))
                         .for_each(|((o_c, i_c), w_c)| eval_chunk(o_c, i_c, w_c));
                 } else {
                     eval_chunk(out, indices, weights);
@@ -648,8 +649,9 @@ impl HealpixPlan {
             }
             HealpixPlanKernel::Nearest { indices } => {
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
+                    let target_tile = runtime_config::horizontal_target_tile_size();
+                    out.par_chunks_mut(target_tile)
+                        .zip(indices.par_chunks(target_tile))
                         .for_each(|(o_c, i_c)| {
                             for (o, &idx) in o_c.iter_mut().zip(i_c.iter()) {
                                 *o = src[idx as usize];
@@ -855,6 +857,11 @@ impl HealpixPlanCache {
     pub fn clear(&self) {
         self.cache.clear();
     }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
 }
 
 type CachedCoords = Arc<(Vec<f64>, Vec<f64>)>;
@@ -864,7 +871,8 @@ static GLOBAL_HEALPIX_COORD_CACHE: OnceLock<
 > = OnceLock::new();
 
 fn healpix_pixel_latlon_rad_cached(spec: HealpixGridSpec) -> CachedCoords {
-    let cache = GLOBAL_HEALPIX_COORD_CACHE.get_or_init(|| BoundedLruCache::new(MAX_COORD_CACHE));
+    let cache = GLOBAL_HEALPIX_COORD_CACHE
+        .get_or_init(|| BoundedLruCache::new(runtime_config::healpix_coord_cache_size()));
     cache
         .get_or_build_with(spec, || Ok(healpix_pixel_latlon_rad(spec)))
         .expect("healpix_pixel_latlon_rad cannot fail")
@@ -885,6 +893,15 @@ pub fn clear_healpix_caches() {
     }
     if let Some(coord_cache) = GLOBAL_HEALPIX_COORD_CACHE.get() {
         coord_cache.clear();
+    }
+}
+
+pub(crate) fn sync_healpix_cache_limit() {
+    if let Some(cache) = GLOBAL_HEALPIX_CACHE.get() {
+        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
+    }
+    if let Some(coord_cache) = GLOBAL_HEALPIX_COORD_CACHE.get() {
+        coord_cache.set_max_entries(runtime_config::healpix_coord_cache_size());
     }
 }
 
@@ -937,12 +954,13 @@ pub fn healpix_pixel_latlon_rad(spec: HealpixGridSpec) -> (Vec<f64>, Vec<f64>) {
             let mut nest_lats = vec![0.0_f64; np];
             let mut nest_lons = vec![0.0_f64; np];
             if should_parallelize(np) {
+                let target_tile = runtime_config::horizontal_target_tile_size();
                 nest_lats
-                    .par_chunks_mut(TARGET_TILE_SIZE)
-                    .zip(nest_lons.par_chunks_mut(TARGET_TILE_SIZE))
+                    .par_chunks_mut(target_tile)
+                    .zip(nest_lons.par_chunks_mut(target_tile))
                     .enumerate()
                     .for_each(|(c_idx, (la_c, lo_c))| {
-                        let base = c_idx * TARGET_TILE_SIZE;
+                        let base = c_idx * target_tile;
                         for k in 0..la_c.len() {
                             let r = spec.nest_to_ring(base + k);
                             la_c[k] = ring_lats[r];

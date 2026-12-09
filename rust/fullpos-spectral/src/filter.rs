@@ -9,6 +9,7 @@
 //!   conformal stretching latitude map `ZSTRETMU`)
 
 use core::mem::MaybeUninit;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use faer::linalg::matmul::matmul;
@@ -22,9 +23,6 @@ use crate::legendre::{eval_legendre_on_mus, eval_legendre_split_nh};
 
 /// Maximum number of [`StretchedFilterMatrix`] instances retained in the global LRU cache.
 pub const DEFAULT_MAX_CACHED_FILTERS: usize = 8;
-
-/// Threshold around `RSTRET = 1.0` matching `suleg_mod.F90:276` (`100 * epsilon`).
-const UNIT_STRETCH_TOL: f64 = 100.0_f64 * f64::EPSILON;
 
 /// Maximum fields processed per `faer` DGEMM chunk when applying stretched filter blocks.
 const APPLY_FIELD_CHUNK: usize = 32;
@@ -510,10 +508,10 @@ pub fn build_filter_profile(max_trunc: usize, kind: &FilterKind) -> Result<Vec<f
     }
 }
 
-/// Return `true` when `rstret` represents the unstretched sphere (`|rstret - 1| <= 100 * eps`).
+/// Return `true` when `rstret` represents the unstretched sphere (`|rstret - 1| <= unit_stretch_tol`).
 #[inline]
 pub fn is_unit_stretch(rstret: f64) -> bool {
-    (rstret - 1.0_f64).abs() <= UNIT_STRETCH_TOL
+    (rstret - 1.0_f64).abs() <= fullpos_core::runtime_config::unit_stretch_tol()
 }
 
 /// Validate `rstret >= 1.0` and finite.
@@ -1198,16 +1196,32 @@ impl StretchedFilterMatrix {
 /// Thread-safe bounded LRU cache of [`StretchedFilterMatrix`] instances.
 #[derive(Debug)]
 pub struct StretchedFilterCache {
-    max_entries: usize,
+    max_entries: AtomicUsize,
     entries: Mutex<Vec<(StretchedFilterKey, Arc<StretchedFilterMatrix>)>>,
+}
+
+impl Default for StretchedFilterCache {
+    fn default() -> Self {
+        Self::new(fullpos_core::runtime_config::stretched_filter_cache_size())
+    }
 }
 
 impl StretchedFilterCache {
     /// Create a bounded cache retaining at most `max_entries` stretched filter matrices.
     pub fn new(max_entries: usize) -> Self {
         Self {
-            max_entries: max_entries.max(1),
+            max_entries: AtomicUsize::new(max_entries.max(1)),
             entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Update the maximum number of cached filter matrices, evicting oldest entries immediately.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        let cap = max_entries.max(1);
+        self.max_entries.store(cap, Ordering::Relaxed);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() > cap {
+            guard.remove(0);
         }
     }
 
@@ -1288,7 +1302,8 @@ impl StretchedFilterCache {
             guard.push(entry);
             return Ok(mat);
         }
-        while guard.len() >= self.max_entries {
+        let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+        while guard.len() >= cap {
             guard.remove(0);
         }
         guard.push((key, Arc::clone(&built)));
@@ -1318,8 +1333,12 @@ static GLOBAL_STRETCHED_FILTER_CACHE: OnceLock<StretchedFilterCache> = OnceLock:
 
 /// Access the process-wide bounded [`StretchedFilterCache`].
 pub fn global_stretched_filter_cache() -> &'static StretchedFilterCache {
-    GLOBAL_STRETCHED_FILTER_CACHE
-        .get_or_init(|| StretchedFilterCache::new(DEFAULT_MAX_CACHED_FILTERS))
+    GLOBAL_STRETCHED_FILTER_CACHE.get_or_init(StretchedFilterCache::default)
+}
+
+#[inline]
+pub(crate) fn try_global_stretched_filter_cache() -> Option<&'static StretchedFilterCache> {
+    GLOBAL_STRETCHED_FILTER_CACHE.get()
 }
 
 #[cfg(test)]
@@ -1707,5 +1726,46 @@ mod tests {
         assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 0, trunc + 1, 0, trunc).is_err());
         assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 0, trunc, 6, 4).is_err());
         assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 0, trunc, 0, trunc + 1).is_err());
+    }
+
+    #[test]
+    fn stretched_filter_cache_set_max_entries_evicts_lru() {
+        let cache = StretchedFilterCache::new(4);
+        let kind = FilterKind::Gaussian {
+            cutoff: None,
+            exponent: 1.0,
+        };
+        let f1 = cache.get_or_build(4, 1.5, &kind, None, None).unwrap();
+        let f2 = cache.get_or_build(6, 1.5, &kind, None, None).unwrap();
+        let f3 = cache.get_or_build(8, 1.5, &kind, None, None).unwrap();
+        assert_eq!(cache.len(), 3);
+        // Touch f1 so order becomes [f2, f3, f1]; shrinking to 2 must evict f2.
+        let f1_hit = cache.get_or_build(4, 1.5, &kind, None, None).unwrap();
+        assert!(Arc::ptr_eq(&f1, &f1_hit));
+
+        cache.set_max_entries(2);
+        assert_eq!(cache.len(), 2);
+        let f3_hit = cache.get_or_build(8, 1.5, &kind, None, None).unwrap();
+        assert!(Arc::ptr_eq(&f3, &f3_hit));
+        let f2_rebuilt = cache.get_or_build(6, 1.5, &kind, None, None).unwrap();
+        assert!(!Arc::ptr_eq(&f2, &f2_rebuilt));
+    }
+
+    #[test]
+    fn unit_stretch_respects_runtime_config_tolerance() {
+        crate::with_runtime_config(
+            |cfg| cfg.unit_stretch_tol = 1.0e-8,
+            || {
+                assert!(is_unit_stretch(1.0 + 5.0e-9));
+                assert!(!is_unit_stretch(1.0 + 2.0e-8));
+            },
+        );
+        crate::with_runtime_config(
+            |cfg| cfg.unit_stretch_tol = 0.0,
+            || {
+                assert!(is_unit_stretch(1.0));
+                assert!(!is_unit_stretch(1.0 + 1.0e-15));
+            },
+        );
     }
 }

@@ -21,6 +21,7 @@
 use core::f64::consts::PI;
 use core::fmt;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use faer::linalg::matmul::matmul;
@@ -53,9 +54,6 @@ const TARGET_HEALPIX_FOURIER_BYTES: usize = 128 * 1024 * 1024;
 
 /// Upper bound on fields processed per Legendre DGEMM / FFT streaming chunk.
 const MAX_HEALPIX_FIELDS_PER_CHUNK: usize = 32;
-
-/// Exact-underflow threshold for polar Legendre row trimming (`0.0` precision impact).
-const POLAR_ZERO_TRIM_EPS: f64 = 1.0e-300;
 
 /// Cache key identifying a [`HealpixSpectralPlan`] by `(nside, order, trunc)`.
 ///
@@ -205,6 +203,7 @@ impl HealpixSpectralCore {
         let mut sym_blocks = Vec::with_capacity(trunc + 1);
         let mut asym_blocks = Vec::with_capacity(trunc + 1);
 
+        let polar_zero_trim_eps = fullpos_core::runtime_config::healpix_polar_zero_trim_eps();
         for (m, (sym_full, mut asym_full)) in full_sym.into_iter().zip(full_asym).enumerate() {
             let n_asym_ext = asym_full.ncols();
             for k in 0..n_asym_ext {
@@ -216,14 +215,14 @@ impl HealpixSpectralCore {
             while isl < j_eq {
                 let mut any_nz = false;
                 for k in 0..n_sym_ext {
-                    if sym_full[(isl, k)].abs() > POLAR_ZERO_TRIM_EPS {
+                    if sym_full[(isl, k)].abs() > polar_zero_trim_eps {
                         any_nz = true;
                         break;
                     }
                 }
                 if !any_nz {
                     for k in 0..n_asym_ext {
-                        if asym_full[(isl, k)].abs() > POLAR_ZERO_TRIM_EPS {
+                        if asym_full[(isl, k)].abs() > polar_zero_trim_eps {
                             any_nz = true;
                             break;
                         }
@@ -1947,27 +1946,39 @@ impl HealpixSpectralPlan {
 /// Bounded thread-safe LRU cache of [`HealpixSpectralPlan`] instances.
 #[derive(Debug)]
 pub struct HealpixSpectralPlanCache {
-    max_entries: usize,
+    max_entries: AtomicUsize,
     entries: Mutex<Vec<(HealpixSpectralPlanKey, Arc<HealpixSpectralPlan>)>>,
 }
 
 impl Default for HealpixSpectralPlanCache {
     fn default() -> Self {
-        Self::with_capacity(DEFAULT_MAX_CACHED_HEALPIX_PLANS)
+        Self::with_capacity(fullpos_core::runtime_config::healpix_spectral_cache_size())
     }
 }
 
 impl HealpixSpectralPlanCache {
-    /// Create an empty cache with default capacity ([`DEFAULT_MAX_CACHED_HEALPIX_PLANS`]).
+    /// Create an empty cache with default capacity from runtime configuration.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
     pub fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
         Self {
-            max_entries: max_entries.max(1),
-            entries: Mutex::new(Vec::with_capacity(max_entries.max(1))),
+            max_entries: AtomicUsize::new(cap),
+            entries: Mutex::new(Vec::with_capacity(cap)),
+        }
+    }
+
+    /// Update the maximum number of cached plans, evicting oldest entries immediately.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        let cap = max_entries.max(1);
+        self.max_entries.store(cap, Ordering::Relaxed);
+        if let Ok(mut guard) = self.entries.lock() {
+            while guard.len() > cap {
+                guard.remove(0);
+            }
         }
     }
 
@@ -2021,7 +2032,8 @@ impl HealpixSpectralPlanCache {
                 guard.push(entry);
                 return Ok(existing);
             }
-            if guard.len() >= self.max_entries {
+            let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+            while guard.len() >= cap {
                 guard.remove(0);
             }
             guard.push((key, Arc::clone(&plan)));
@@ -2042,6 +2054,11 @@ static GLOBAL_HEALPIX_CACHE: OnceLock<HealpixSpectralPlanCache> = OnceLock::new(
 /// Access the process-wide [`HealpixSpectralPlanCache`].
 pub fn global_healpix_spectral_cache() -> &'static HealpixSpectralPlanCache {
     GLOBAL_HEALPIX_CACHE.get_or_init(HealpixSpectralPlanCache::new)
+}
+
+#[inline]
+pub(crate) fn try_global_healpix_spectral_cache() -> Option<&'static HealpixSpectralPlanCache> {
+    GLOBAL_HEALPIX_CACHE.get()
 }
 
 /// Synthesize scalar coefficients via [`global_healpix_spectral_cache`] and
@@ -2476,5 +2493,26 @@ mod tests {
             .map(|(&a, &b)| ((a as f64) - b).abs())
             .fold(0.0_f64, f64::max);
         assert!(max_f32 < 1e-4, "f32 vordiv max err={max_f32:e}");
+    }
+
+    #[test]
+    fn healpix_cache_set_max_entries_evicts_lru() {
+        let cache = HealpixSpectralPlanCache::with_capacity(4);
+        let s1 = HealpixGridSpec::new(2, HealpixOrder::Ring).unwrap();
+        let s2 = HealpixGridSpec::new(4, HealpixOrder::Ring).unwrap();
+        let s3 = HealpixGridSpec::new(8, HealpixOrder::Ring).unwrap();
+        let p1 = cache.get_or_build(s1, 3).unwrap();
+        let p2 = cache.get_or_build(s2, 5).unwrap();
+        let p3 = cache.get_or_build(s3, 7).unwrap();
+        assert_eq!(cache.len(), 3);
+        let p1_hit = cache.get_or_build(s1, 3).unwrap();
+        assert!(Arc::ptr_eq(&p1, &p1_hit));
+
+        cache.set_max_entries(2);
+        assert_eq!(cache.len(), 2);
+        let p3_hit = cache.get_or_build(s3, 7).unwrap();
+        assert!(Arc::ptr_eq(&p3, &p3_hit));
+        let p2_rebuilt = cache.get_or_build(s2, 5).unwrap();
+        assert!(!Arc::ptr_eq(&p2, &p2_rebuilt));
     }
 }

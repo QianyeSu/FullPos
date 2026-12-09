@@ -2,8 +2,8 @@ Implementation Status
 =====================
 
 This page tracks the implementation and verification boundary of the standalone
-Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.4.0``,
-including vertical/planner/runtime upgrades ``#65–#89``).
+Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.4.1``,
+including vertical/planner/runtime upgrades ``#65–#94``).
 
 Current Architecture
 --------------------
@@ -364,3 +364,24 @@ v0.4.0 Vertical, Circulation, Planner & Runtime Upgrades (``#65–#89``)
   helpers, enforced ``clippy::disallowed_methods`` on bare ``Python::detach``,
   and enabled ``ruff``, AST lazy-import checks, PR-diff guards, and multiprocess
   rolling-hash token CPD (``<= 2%``).
+
+v0.4.1 Configurable Runtime Policy & Thresholds (``#94``)
+---------------------------------------------------------
+
+* **``PlannerPolicy``**: exposed configurable memory headroom fraction,
+  low-RAM threshold, worker min budget, RSS governor spike/backoff/growth ratios,
+  hysteresis, step bounds, and GPU/shared-storage sizing knobs across
+  :func:`~fullpos.plan_worker_pool`, :func:`~fullpos.plan_stream_regrid`,
+  :func:`~fullpos.plan_vertical_chunk_levels`, :func:`~fullpos.stream_regrid`,
+  :func:`~fullpos.regrid_zarr`, and ``.fp`` accessors (default ``None`` /
+  ``"auto"``).
+* **``RuntimeConfig`` & cache limits**: added :class:`~fullpos.RuntimeConfig`,
+  :func:`~fullpos.get_runtime_config`, :func:`~fullpos.set_runtime_config`,
+  :func:`~fullpos.reset_runtime_config`, :func:`~fullpos.runtime_config`,
+  ``FULLPOS_*`` env initialization for internal plan/thread-pool LRU limits,
+  CPU tile sizes, and tolerances, and ``clear_caches(include_thread_pools=...)``.
+* **Diagnostic, FE & ``top_pressure`` controls**: exposed
+  ``ThermodynamicConstants.top_pressure``, :class:`~fullpos.TropopauseConfig`,
+  :class:`~fullpos.CapeBounds`, :class:`~fullpos.PtypeThresholds`,
+  ``storm_deviation``, ``von_karman``, streaming threshold kwargs, and FE Newton
+  tolerances (``epsilon``, ``max_epsilon_attempts``, ``quad_newton_max_iters``).

@@ -21,6 +21,7 @@
 
 use core::f64::consts::PI;
 use core::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
@@ -35,10 +36,6 @@ const TWO_PI: f64 = 2.0 * PI;
 
 /// Default maximum number of cached [`LamSpectralPlan`] instances retained in the LRU cache.
 pub const DEFAULT_MAX_CACHED_LAM_PLANS: usize = 4;
-
-/// Number of consecutive Y-rows staged per cache-tiled X/Y transpose block
-/// (`4 * 16 B = 64 B` = one full CPU cache line per `col_buf[m * ny + j..j+4]` touch).
-const LAM_ROW_TILE: usize = 4;
 
 /// Check exact elliptic truncation `(m / nmsmax)^2 + (n / nsmax)^2 <= 1` in integer arithmetic
 /// (`u128`), handling edge cases `nmsmax == 0` or `nsmax == 0` without floating-point ambiguity.
@@ -503,8 +500,8 @@ struct LamFieldScratch {
     ring_x: Vec<f64>,
     /// Single-row X-spectrum workspace (`len == nx / 2 + 1`).
     spec_x: Vec<Complex64>,
-    /// 4-row staging tile (`4 * (nmsmax + 1)`) for cache-line-aligned X <-> Y transposes.
-    tile_x: [Vec<Complex64>; LAM_ROW_TILE],
+    /// Row staging tile (`row_tile * (nmsmax + 1)`) for cache-tiled X <-> Y transposes.
+    tile_x: Vec<Vec<Complex64>>,
     /// Scratch shared across `realfft` (X) and `rustfft` (Y) calls.
     fft_scratch: Vec<Complex64>,
     /// Optional per-level temporary spectral slice (`len == nspec2`) for fused grid derivatives.
@@ -528,7 +525,11 @@ impl LamFieldScratch {
             self.spec_x
                 .resize(spec_x_len, Complex64::new(0.0_f64, 0.0_f64));
         }
-        for row in &mut self.tile_x {
+        let row_tile = fullpos_core::runtime_config::lam_row_tile();
+        if self.tile_x.len() < row_tile {
+            self.tile_x.resize_with(row_tile, Vec::new);
+        }
+        for row in &mut self.tile_x[..row_tile] {
             if row.len() < nm1 {
                 row.resize(nm1, Complex64::new(0.0_f64, 0.0_f64));
             }
@@ -697,9 +698,12 @@ impl LamSpectralPlan {
         if let Some(plan_x) = &self.r2c_x {
             let x_scratch = &mut fft_scratch[..plan_x.get_scratch_len()];
             let nx_even = nx % 2 == 0;
+            let row_tile = fullpos_core::runtime_config::lam_row_tile()
+                .min(tile_x.len())
+                .max(1);
             let mut j0 = 0_usize;
             while j0 < ny {
-                let tile_rows = (ny - j0).min(LAM_ROW_TILE);
+                let tile_rows = (ny - j0).min(row_tile);
                 for (r, tile_row) in tile_x.iter_mut().enumerate().take(tile_rows) {
                     let j = j0 + r;
                     let row = &grid_field[j * nx..(j + 1) * nx];
@@ -717,11 +721,14 @@ impl LamSpectralPlan {
                     }
                     tile_row[..nm1].copy_from_slice(&spec_x[..nm1]);
                 }
-                if tile_rows == LAM_ROW_TILE {
-                    let t0 = &tile_x[0][..nm1];
-                    let t1 = &tile_x[1][..nm1];
-                    let t2 = &tile_x[2][..nm1];
-                    let t3 = &tile_x[3][..nm1];
+                if tile_rows == 4 {
+                    let [t0_buf, t1_buf, t2_buf, t3_buf, ..] = tile_x.as_slice() else {
+                        unreachable!();
+                    };
+                    let t0 = &t0_buf[..nm1];
+                    let t1 = &t1_buf[..nm1];
+                    let t2 = &t2_buf[..nm1];
+                    let t3 = &t3_buf[..nm1];
                     for m in 0..nm1 {
                         let dst = &mut col_buf[m * ny + j0..m * ny + j0 + 4];
                         dst[0] = t0[m];
@@ -913,19 +920,22 @@ impl LamSpectralPlan {
             let tile_x = &mut scratch.tile_x;
             let x_scratch = &mut fft_scratch[..plan_x.get_scratch_len()];
             let nx_even = nx % 2 == 0;
+            let row_tile = fullpos_core::runtime_config::lam_row_tile()
+                .min(tile_x.len())
+                .max(1);
 
             let mut j0 = 0_usize;
             while j0 < ny {
-                let tile_rows = (ny - j0).min(LAM_ROW_TILE);
-                if tile_rows == LAM_ROW_TILE {
-                    let (t0_rest, t23) = tile_x.split_at_mut(2);
-                    let (t0, t1) = t0_rest.split_at_mut(1);
-                    let (t2, t3) = t23.split_at_mut(1);
+                let tile_rows = (ny - j0).min(row_tile);
+                if tile_rows == 4 {
+                    let [t0_buf, t1_buf, t2_buf, t3_buf, ..] = tile_x.as_mut_slice() else {
+                        unreachable!();
+                    };
                     let (r0, r1, r2, r3) = (
-                        &mut t0[0][..nm1],
-                        &mut t1[0][..nm1],
-                        &mut t2[0][..nm1],
-                        &mut t3[0][..nm1],
+                        &mut t0_buf[..nm1],
+                        &mut t1_buf[..nm1],
+                        &mut t2_buf[..nm1],
+                        &mut t3_buf[..nm1],
                     );
                     for m in 0..nm1 {
                         let src = &col_buf[m * ny + j0..m * ny + j0 + 4];
@@ -1025,7 +1035,8 @@ impl LamSpectralPlan {
         // Step 2: 4-column cache-tiled parallel transpose + in-place Y-FFT across m = 0..nm1
         // (each row `j` reads 4 contiguous Complex64 = 64 B = 1 cache line from `row_modes`).
         let mut col_buf = vec![Complex64::new(0.0_f64, 0.0_f64); nm1 * ny];
-        let tile_col_stride = LAM_ROW_TILE * ny;
+        let row_tile = fullpos_core::runtime_config::lam_row_tile();
+        let tile_col_stride = row_tile * ny;
         col_buf
             .par_chunks_mut(tile_col_stride)
             .enumerate()
@@ -1039,9 +1050,9 @@ impl LamSpectralPlan {
                     ]
                 },
                 |y_scratch, (tile_idx, cols_tile)| {
-                    let m0 = tile_idx * LAM_ROW_TILE;
+                    let m0 = tile_idx * row_tile;
                     let tile_cols = cols_tile.len() / ny;
-                    if tile_cols == LAM_ROW_TILE {
+                    if tile_cols == 4 {
                         let (c01, c23) = cols_tile.split_at_mut(2 * ny);
                         let (c0, c1) = c01.split_at_mut(ny);
                         let (c2, c3) = c23.split_at_mut(ny);
@@ -1094,31 +1105,46 @@ impl LamSpectralPlan {
 
         if let Some(plan_x) = &self.c2r_x {
             let nx_even = nx % 2 == 0;
-            let tile_stride = LAM_ROW_TILE * nx;
+            let row_tile = fullpos_core::runtime_config::lam_row_tile();
+            let tile_stride = row_tile * nx;
             out_grid
                 .par_chunks_mut(tile_stride)
                 .enumerate()
                 .try_for_each_init(
                     || {
                         (
-                            [
-                                vec![Complex64::new(0.0_f64, 0.0_f64); nm1],
-                                vec![Complex64::new(0.0_f64, 0.0_f64); nm1],
-                                vec![Complex64::new(0.0_f64, 0.0_f64); nm1],
-                                vec![Complex64::new(0.0_f64, 0.0_f64); nm1],
-                            ],
+                            vec![vec![Complex64::new(0.0_f64, 0.0_f64); nm1]; row_tile],
                             vec![Complex64::new(0.0_f64, 0.0_f64); spec_x_len],
                             vec![0.0_f64; nx],
                             vec![Complex64::new(0.0_f64, 0.0_f64); plan_x.get_scratch_len()],
                         )
                     },
                     |(tile_x, spec_x, ring_x, x_scratch), (tile_idx, dst_tile)| -> Result<()> {
-                        let j0 = tile_idx * LAM_ROW_TILE;
+                        let j0 = tile_idx * row_tile;
                         let tile_rows = dst_tile.len() / nx;
-                        for m in 0..nm1 {
-                            let src = &col_buf[m * ny + j0..m * ny + j0 + tile_rows];
-                            for (r, &val) in src.iter().enumerate() {
-                                tile_x[r][m] = val;
+                        if tile_rows == 4 {
+                            let [t0_buf, t1_buf, t2_buf, t3_buf, ..] = tile_x.as_mut_slice() else {
+                                unreachable!();
+                            };
+                            let (r0, r1, r2, r3) = (
+                                &mut t0_buf[..nm1],
+                                &mut t1_buf[..nm1],
+                                &mut t2_buf[..nm1],
+                                &mut t3_buf[..nm1],
+                            );
+                            for m in 0..nm1 {
+                                let src = &col_buf[m * ny + j0..m * ny + j0 + 4];
+                                r0[m] = src[0];
+                                r1[m] = src[1];
+                                r2[m] = src[2];
+                                r3[m] = src[3];
+                            }
+                        } else {
+                            for m in 0..nm1 {
+                                let src = &col_buf[m * ny + j0..m * ny + j0 + tile_rows];
+                                for (r, &val) in src.iter().enumerate() {
+                                    tile_x[r][m] = val;
+                                }
                             }
                         }
                         for (r, dst_row) in dst_tile.chunks_exact_mut(nx).enumerate() {
@@ -1960,27 +1986,39 @@ impl LamSpectralPlan {
 /// Bounded thread-safe LRU cache of [`LamSpectralPlan`] instances.
 #[derive(Debug)]
 pub struct LamSpectralPlanCache {
-    max_entries: usize,
+    max_entries: AtomicUsize,
     entries: Mutex<Vec<(LamSpectralPlanKey, Arc<LamSpectralPlan>)>>,
 }
 
 impl Default for LamSpectralPlanCache {
     fn default() -> Self {
-        Self::with_capacity(DEFAULT_MAX_CACHED_LAM_PLANS)
+        Self::with_capacity(fullpos_core::runtime_config::lam_plan_cache_size())
     }
 }
 
 impl LamSpectralPlanCache {
-    /// Create an empty cache with default capacity ([`DEFAULT_MAX_CACHED_LAM_PLANS`]).
+    /// Create an empty cache with default capacity from runtime configuration.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
     pub fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
         Self {
-            max_entries: max_entries.max(1),
-            entries: Mutex::new(Vec::with_capacity(max_entries.max(1))),
+            max_entries: AtomicUsize::new(cap),
+            entries: Mutex::new(Vec::with_capacity(cap)),
+        }
+    }
+
+    /// Update the maximum number of cached plans, evicting oldest entries immediately.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        let cap = max_entries.max(1);
+        self.max_entries.store(cap, Ordering::Relaxed);
+        if let Ok(mut guard) = self.entries.lock() {
+            while guard.len() > cap {
+                guard.remove(0);
+            }
         }
     }
 
@@ -2022,7 +2060,8 @@ impl LamSpectralPlanCache {
                 guard.push(entry);
                 return Ok(existing);
             }
-            if guard.len() >= self.max_entries {
+            let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+            while guard.len() >= cap {
                 guard.remove(0);
             }
             guard.push((key, Arc::clone(&plan)));
@@ -2043,6 +2082,11 @@ static GLOBAL_LAM_CACHE: OnceLock<LamSpectralPlanCache> = OnceLock::new();
 /// Access the process-wide [`LamSpectralPlanCache`].
 pub fn global_lam_spectral_cache() -> &'static LamSpectralPlanCache {
     GLOBAL_LAM_CACHE.get_or_init(LamSpectralPlanCache::new)
+}
+
+#[inline]
+pub(crate) fn try_global_lam_spectral_cache() -> Option<&'static LamSpectralPlanCache> {
+    GLOBAL_LAM_CACHE.get()
 }
 
 /// Direct 2D LAM transform (`EDIR_TRANS`) via [`global_lam_spectral_cache`] and [`LamSpectralPlan::fit`].
@@ -2682,5 +2726,67 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn lam_cache_set_max_entries_evicts_lru() {
+        let cache = LamSpectralPlanCache::with_capacity(4);
+        let p1 = cache.get_or_build(16, 16, 1000.0, 1000.0, 5, 5).unwrap();
+        let p2 = cache.get_or_build(20, 20, 1000.0, 1000.0, 6, 6).unwrap();
+        let p3 = cache.get_or_build(24, 24, 1000.0, 1000.0, 7, 7).unwrap();
+        assert_eq!(cache.len(), 3);
+        let p1_hit = cache.get_or_build(16, 16, 1000.0, 1000.0, 5, 5).unwrap();
+        assert!(Arc::ptr_eq(&p1, &p1_hit));
+
+        cache.set_max_entries(2);
+        assert_eq!(cache.len(), 2);
+        let p3_hit = cache.get_or_build(24, 24, 1000.0, 1000.0, 7, 7).unwrap();
+        assert!(Arc::ptr_eq(&p3, &p3_hit));
+        let p2_rebuilt = cache.get_or_build(20, 20, 1000.0, 1000.0, 6, 6).unwrap();
+        assert!(!Arc::ptr_eq(&p2, &p2_rebuilt));
+    }
+
+    #[test]
+    fn lam_row_tile_invariance() {
+        let (nx, ny) = (18_usize, 15_usize);
+        let (nmsmax, nsmax) = (6_usize, 5_usize);
+        let plan = LamSpectralPlan::build(nx, ny, 2000.0, 2000.0, nmsmax, nsmax).unwrap();
+        let nspec2 = plan.geometry.nspec2;
+        let nfld = 3_usize;
+        let npts = nx * ny;
+        let mut grid_in = vec![0.0_f64; nfld * npts];
+        for (i, val) in grid_in.iter_mut().enumerate() {
+            *val = ((i as f64) * 0.13).sin() + 0.4 * ((i as f64) * 0.29).cos();
+        }
+
+        let (ref_spec_single, ref_gp_single, ref_spec_batch, ref_gp_batch) =
+            crate::with_runtime_config(
+                |cfg| cfg.lam_row_tile = 4,
+                || {
+                    let s1 = plan.fit(&grid_in[..npts], 1).unwrap();
+                    let g1 = plan.synthesis(&s1, 1).unwrap();
+                    let sb = plan.fit(&grid_in, nfld).unwrap();
+                    let gb = plan.synthesis(&sb, nfld).unwrap();
+                    (s1, g1, sb, gb)
+                },
+            );
+
+        for &tile in &[1_usize, 3, 7] {
+            let (s1, g1, sb, gb) = crate::with_runtime_config(
+                |cfg| cfg.lam_row_tile = tile,
+                || {
+                    let s1 = plan.fit(&grid_in[..npts], 1).unwrap();
+                    let g1 = plan.synthesis(&s1, 1).unwrap();
+                    let sb = plan.fit(&grid_in, nfld).unwrap();
+                    let gb = plan.synthesis(&sb, nfld).unwrap();
+                    (s1, g1, sb, gb)
+                },
+            );
+            assert_eq!(s1.len(), nspec2);
+            assert!(max_abs_diff(&s1, &ref_spec_single) < 1e-14, "tile={tile}");
+            assert!(max_abs_diff(&g1, &ref_gp_single) < 1e-14, "tile={tile}");
+            assert!(max_abs_diff(&sb, &ref_spec_batch) < 1e-14, "tile={tile}");
+            assert!(max_abs_diff(&gb, &ref_gp_batch) < 1e-14, "tile={tile}");
+        }
     }
 }

@@ -58,7 +58,7 @@ use fullpos_horizontal::{
     LsmWeightConfig, MaskedApplyOptions, MassWeightDpInput, MissingValueMode, MonotonicMode,
     OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SlopeLimiter,
     SourceRowGrid, SpaceViewSweep, VoronoiConfig, VoronoiStat, DEFAULT_CLIMATE_FILTER_DELTA_M,
-    DEFAULT_LSM_WEIGHT_ADJUSTMENT, DEFAULT_MAX_CACHED_FE_PLANS,
+    DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 use numpy::{
     Element, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
@@ -75,8 +75,9 @@ use crate::ffi::{
     borrow_nd_c as ffi_borrow_nd_c, borrow_opt_nd_c as ffi_borrow_opt_nd_c,
     borrow_optional_bool_mask_1d as ffi_borrow_optional_bool_mask_1d,
     borrow_optional_bool_mask_batch as ffi_borrow_optional_bool_mask_batch, coerce_contiguous_ndim,
-    into_c_pyarray2, into_fortran_pyarray2, into_pyarray1, into_pyarray_dyn as into_c_pyarray_nd,
-    is_f32_ndarray, is_f32_ndim, Buf1D, Buf2D, Buf3D, BufBoolMask, BufND,
+    extract_opt_f64, extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
+    into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim, value_err, Buf1D, Buf2D,
+    Buf3D, BufBoolMask, BufND,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -2440,6 +2441,17 @@ pub(crate) fn clear_local_caches() {
     if let Some(cache) = PY_FE_PLAN_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             guard.clear();
+        }
+    }
+}
+
+pub(crate) fn sync_py_fe_cache_limit() {
+    let limit = fullpos_core::runtime_config::fe_plan_cache_size().max(1);
+    if let Some(cache) = PY_FE_PLAN_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+        if guard.len() > limit {
+            let excess = guard.len() - limit;
+            guard.drain(0..excess);
         }
     }
 }
@@ -5184,12 +5196,39 @@ struct PyFeKey {
     projection_fail: FeProjectionFail,
     lsm_weight_adjustment_bits: u64,
     validate_mesh: bool,
+    epsilon_bits: u64,
+    max_epsilon_attempts: usize,
+    quad_newton_max_iters: usize,
 }
 
 static PY_FE_PLAN_CACHE: OnceLock<Mutex<Vec<(PyFeKey, Arc<FePlan>)>>> = OnceLock::new();
 
 fn py_fe_plan_cache() -> &'static Mutex<Vec<(PyFeKey, Arc<FePlan>)>> {
-    PY_FE_PLAN_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(DEFAULT_MAX_CACHED_FE_PLANS)))
+    PY_FE_PLAN_CACHE.get_or_init(|| {
+        Mutex::new(Vec::with_capacity(
+            fullpos_core::runtime_config::fe_plan_cache_size().max(1),
+        ))
+    })
+}
+
+#[inline(never)]
+fn resolve_fe_tolerances(
+    epsilon: Option<&Bound<'_, PyAny>>,
+    max_epsilon_attempts: Option<&Bound<'_, PyAny>>,
+    quad_newton_max_iters: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(f64, usize, usize)> {
+    let eps = extract_opt_f64(epsilon, "epsilon")?
+        .unwrap_or_else(fullpos_core::runtime_config::fe_epsilon);
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(value_err(format!(
+            "epsilon must be finite and > 0.0, got {eps}"
+        )));
+    }
+    let max_attempts = extract_opt_usize(max_epsilon_attempts, "max_epsilon_attempts")?
+        .unwrap_or_else(fullpos_core::runtime_config::fe_max_epsilon_attempts);
+    let quad_iters = extract_opt_usize(quad_newton_max_iters, "quad_newton_max_iters")?
+        .unwrap_or_else(fullpos_core::runtime_config::fe_quad_newton_max_iters);
+    Ok((eps, max_attempts, quad_iters))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5202,6 +5241,9 @@ fn compute_py_fe_key(
     src_lsm: Option<&[bool]>,
     tgt_lsm: Option<&[bool]>,
     options: FeOptions,
+    epsilon: f64,
+    max_epsilon_attempts: usize,
+    quad_newton_max_iters: usize,
 ) -> PyFeKey {
     let mut h = PyFeDigest256::new();
     h.mix_f64_slice(src_lats);
@@ -5228,10 +5270,13 @@ fn compute_py_fe_key(
         projection_fail: options.projection_fail,
         lsm_weight_adjustment_bits: lsm_adj_bits,
         validate_mesh: options.validate_mesh,
+        epsilon_bits: epsilon.to_bits(),
+        max_epsilon_attempts,
+        quad_newton_max_iters,
     }
 }
 
-/// Zero-copy-keyed 4-entry LRU `FePlan` lookup (avoids per-call `FeMesh` cloning and quad
+/// Zero-copy-keyed LRU `FePlan` lookup (avoids per-call `FeMesh` cloning and quad
 /// regeneration on repeated `fe_interpolate_batch` calls, including `missing_mode` switches).
 #[allow(clippy::too_many_arguments)]
 fn get_or_build_py_fe_plan(
@@ -5243,9 +5288,22 @@ fn get_or_build_py_fe_plan(
     src_lsm: Option<&[bool]>,
     tgt_lsm: Option<&[bool]>,
     options: FeOptions,
+    epsilon: f64,
+    max_epsilon_attempts: usize,
+    quad_newton_max_iters: usize,
 ) -> fullpos_core::Result<Arc<FePlan>> {
     let key = compute_py_fe_key(
-        src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm, options,
+        src_lats,
+        src_lons,
+        tgt_lats,
+        tgt_lons,
+        mesh_spec,
+        src_lsm,
+        tgt_lsm,
+        options,
+        epsilon,
+        max_epsilon_attempts,
+        quad_newton_max_iters,
     );
     {
         let mut guard = py_fe_plan_cache()
@@ -5259,8 +5317,16 @@ fn get_or_build_py_fe_plan(
         }
     }
     let mesh = build_fe_mesh_from_ref(src_lats, src_lons, mesh_spec)?;
-    let plan = Arc::new(FePlan::build(
-        &mesh, tgt_lats, tgt_lons, src_lsm, tgt_lsm, options,
+    let plan = Arc::new(FePlan::build_with_tolerances(
+        &mesh,
+        tgt_lats,
+        tgt_lons,
+        src_lsm,
+        tgt_lsm,
+        options,
+        epsilon,
+        max_epsilon_attempts,
+        quad_newton_max_iters,
     )?);
     drop(mesh);
     {
@@ -5273,7 +5339,8 @@ fn get_or_build_py_fe_plan(
             guard.push(entry);
             return Ok(existing);
         }
-        if guard.len() >= DEFAULT_MAX_CACHED_FE_PLANS {
+        let limit = fullpos_core::runtime_config::fe_plan_cache_size().max(1);
+        while guard.len() >= limit {
             guard.remove(0);
         }
         guard.push((key, Arc::clone(&plan)));
@@ -5294,6 +5361,9 @@ fn fe_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
     tgt_lsm: Option<&[bool]>,
     src_mask: Option<&Bound<'py, PyAny>>,
     options: FeOptions,
+    epsilon: f64,
+    max_epsilon_attempts: usize,
+    quad_newton_max_iters: usize,
     dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let n_src = src_lats.len();
@@ -5313,7 +5383,17 @@ fn fe_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
             let out = detach_scoped(py, || {
                 let plan = get_or_build_py_fe_plan(
-                    src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm, options,
+                    src_lats,
+                    src_lons,
+                    tgt_lats,
+                    tgt_lons,
+                    mesh_spec,
+                    src_lsm,
+                    tgt_lsm,
+                    options,
+                    epsilon,
+                    max_epsilon_attempts,
+                    quad_newton_max_iters,
                 )?;
                 let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
                 let input = masked.as_deref().unwrap_or(val_s);
@@ -5334,7 +5414,17 @@ fn fe_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
             let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
             let out = detach_scoped(py, || {
                 let plan = get_or_build_py_fe_plan(
-                    src_lats, src_lons, tgt_lats, tgt_lons, mesh_spec, src_lsm, tgt_lsm, options,
+                    src_lats,
+                    src_lons,
+                    tgt_lats,
+                    tgt_lons,
+                    mesh_spec,
+                    src_lsm,
+                    tgt_lsm,
+                    options,
+                    epsilon,
+                    max_epsilon_attempts,
+                    quad_newton_max_iters,
                 )?;
                 let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
                 let input = masked.as_deref().unwrap_or(val_s);
@@ -5379,7 +5469,10 @@ fn fe_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
     projection_fail="missing_value",
     missing_mode="missing_if_heaviest",
     lsm_weight_adjustment=0.0,
-    validate_mesh=false
+    validate_mesh=false,
+    epsilon=None,
+    max_epsilon_attempts=None,
+    quad_newton_max_iters=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn fe_interpolate_batch<'py>(
@@ -5405,7 +5498,12 @@ fn fe_interpolate_batch<'py>(
     missing_mode: &str,
     lsm_weight_adjustment: f64,
     validate_mesh: bool,
+    epsilon: Option<&Bound<'py, PyAny>>,
+    max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
+    quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let (eps, max_attempts, quad_iters) =
+        resolve_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
     let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
     let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
     let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
@@ -5450,6 +5548,9 @@ fn fe_interpolate_batch<'py>(
             t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
             src_mask,
             options,
+            eps,
+            max_attempts,
+            quad_iters,
             "float32",
         )
     } else {
@@ -5465,6 +5566,9 @@ fn fe_interpolate_batch<'py>(
             t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
             src_mask,
             options,
+            eps,
+            max_attempts,
+            quad_iters,
             "float64",
         )
     }
@@ -6001,7 +6105,10 @@ fn csr_extract_voronoi<'py>(
     projection_fail="missing_value",
     missing_mode="missing_if_heaviest",
     lsm_weight_adjustment=0.0,
-    validate_mesh=false
+    validate_mesh=false,
+    epsilon=None,
+    max_epsilon_attempts=None,
+    quad_newton_max_iters=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn csr_extract_fe<'py>(
@@ -6025,7 +6132,12 @@ fn csr_extract_fe<'py>(
     missing_mode: &str,
     lsm_weight_adjustment: f64,
     validate_mesh: bool,
+    epsilon: Option<&Bound<'py, PyAny>>,
+    max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
+    quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let (eps, max_attempts, quad_iters) =
+        resolve_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
     let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
     let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
     let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
@@ -6065,7 +6177,17 @@ fn csr_extract_fe<'py>(
     let tl_slice = t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice);
     let csr = detach_scoped(py, || {
         let plan = get_or_build_py_fe_plan(
-            s_lats, s_lons, t_lats, t_lons, mesh_spec, sl_slice, tl_slice, options,
+            s_lats,
+            s_lons,
+            t_lats,
+            t_lons,
+            mesh_spec,
+            sl_slice,
+            tl_slice,
+            options,
+            eps,
+            max_attempts,
+            quad_iters,
         )?;
         plan.to_csr()
     })

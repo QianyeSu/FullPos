@@ -23,6 +23,7 @@ mod ocean;
 mod ocean_cgrid;
 mod planner;
 mod remap_927;
+mod runtime_config;
 mod schmidt;
 mod sl3d;
 mod spectral;
@@ -102,12 +103,21 @@ fn backend_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     Ok(dict)
 }
 
-/// Clear all internal horizontal and spectral plan caches.
-#[pyfunction]
-fn clear_caches() {
+#[inline(never)]
+pub(crate) fn clear_caches_internal(include_thread_pools: bool) {
     fullpos_horizontal::clear_caches();
     fullpos_spectral::clear_caches();
     horizontal::clear_local_caches();
+    if include_thread_pools {
+        fullpos_core::clear_pool_cache();
+    }
+}
+
+/// Clear all internal horizontal and spectral plan caches (and optionally thread-pool caches).
+#[pyfunction]
+#[pyo3(signature = (include_thread_pools=false))]
+fn clear_caches(include_thread_pools: bool) {
+    clear_caches_internal(include_thread_pools);
 }
 
 /// Set or clear the calling thread's scoped Rayon thread count override.
@@ -165,6 +175,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ocean_cgrid::register(m)?;
     planner::register(m)?;
     remap_927::register(m)?;
+    runtime_config::register(m)?;
     schmidt::register(m)?;
     sl3d::register(m)?;
     spectral::register(m)?;

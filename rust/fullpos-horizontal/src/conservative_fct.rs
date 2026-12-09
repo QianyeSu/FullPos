@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use fullpos_core::{FullposError, HealpixOrder, Result};
+use fullpos_core::{runtime_config, FullposError, HealpixOrder, Result};
 use rayon::prelude::*;
 
 use crate::conservative::{
@@ -35,15 +35,61 @@ use crate::conservative_2nd::{
 };
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
-    should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache,
-    Fingerprint, MAX_CACHED_PLANS,
+    should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache, Fingerprint,
 };
 use crate::vector::ZeroAllocFloat;
 
 const CONSERVATIVE_STRIP_ROWS: usize = 16;
 const TARGET_TILE_SIZE: usize = 4_096;
-const L1_SUBTILE: usize = 64;
-const ONES_64: [f64; L1_SUBTILE] = [1.0; L1_SUBTILE];
+const ONES_64: [f64; 64] = [1.0; 64];
+
+struct SubtileScratch {
+    lo_stack: [f64; 64],
+    hi_stack: [f64; 64],
+    lo_heap: Vec<f64>,
+    hi_heap: Vec<f64>,
+    ones_heap: Vec<f64>,
+    subtile: usize,
+    uniform: bool,
+}
+
+impl SubtileScratch {
+    fn new(subtile: usize, uniform: bool) -> Self {
+        let (lo_heap, hi_heap) = if subtile > 64 {
+            (vec![0.0_f64; subtile], vec![0.0_f64; subtile])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let ones_heap = if subtile > 64 && uniform {
+            vec![1.0_f64; subtile]
+        } else {
+            Vec::new()
+        };
+        Self {
+            lo_stack: [0.0_f64; 64],
+            hi_stack: [0.0_f64; 64],
+            lo_heap,
+            hi_heap,
+            ones_heap,
+            subtile,
+            uniform,
+        }
+    }
+
+    #[inline]
+    fn buffers(&mut self) -> (&mut [f64], &mut [f64], &[f64]) {
+        if self.subtile <= 64 {
+            (
+                &mut self.lo_stack[..self.subtile],
+                &mut self.hi_stack[..self.subtile],
+                &ONES_64[..self.subtile],
+            )
+        } else {
+            let ones: &[f64] = if self.uniform { &self.ones_heap } else { &[] };
+            (&mut self.lo_heap, &mut self.hi_heap, ones)
+        }
+    }
+}
 
 /// Property-preservation filter mode applied to conservative remapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -188,9 +234,12 @@ impl<'a> WeightSlice<'a> {
     }
 
     #[inline]
-    fn subtile(&self, start: usize, len: usize) -> &[f64] {
+    fn subtile<'b>(&'a self, start: usize, len: usize, ones_buf: &'b [f64]) -> &'b [f64]
+    where
+        'a: 'b,
+    {
         match self {
-            Self::Uniform => &ONES_64[..len],
+            Self::Uniform => &ones_buf[..len],
             Self::Slice(w) => &w[start..start + len],
         }
     }
@@ -227,8 +276,8 @@ impl<'a> BoundSlice<'a> {
         sub_base: usize,
         sub_len: usize,
         require_finite: bool,
-        lo_buf: &'b mut [f64; L1_SUBTILE],
-        hi_buf: &'b mut [f64; L1_SUBTILE],
+        lo_buf: &'b mut [f64],
+        hi_buf: &'b mut [f64],
     ) -> Option<(&'b [f64], &'b [f64], bool, bool)>
     where
         'a: 'b,
@@ -339,13 +388,14 @@ fn caas_clip_and_measure(
     }
 
     let is_ref_mass = target_mass.is_some();
+    let subtile = runtime_config::fct_l1_subtile().max(1);
 
     let reduce_slice = |base: usize, vals: &mut [f64]| -> ClipStats {
         let mut st = ClipStats::default();
-        let mut lo_buf = [0.0_f64; L1_SUBTILE];
-        let mut hi_buf = [0.0_f64; L1_SUBTILE];
+        let mut scratch = SubtileScratch::new(subtile, matches!(weights, WeightSlice::Uniform));
+        let (lo_buf, hi_buf, ones_buf) = scratch.buffers();
         let mut off = 0_usize;
-        for sub in vals.chunks_mut(L1_SUBTILE) {
+        for sub in vals.chunks_mut(subtile) {
             let sub_len = sub.len();
             let sub_base = base + off;
             off += sub_len;
@@ -353,9 +403,9 @@ fn caas_clip_and_measure(
             let w_fin = weights.all_valid_subtile(sub_base, sub_len);
             if v_fin && w_fin {
                 if let Some((lo_sub, hi_sub, lo_fin, hi_fin)) =
-                    bounds.resolve_subtile(sub_base, sub_len, false, &mut lo_buf, &mut hi_buf)
+                    bounds.resolve_subtile(sub_base, sub_len, false, lo_buf, hi_buf)
                 {
-                    let ws = weights.subtile(sub_base, sub_len);
+                    let ws = weights.subtile(sub_base, sub_len, ones_buf);
                     let mut s_dm = 0.0_f64;
                     let mut s_scale = 0.0_f64;
                     let mut s_cp = 0.0_f64;
@@ -498,12 +548,13 @@ fn caas_apply_dir_pass(
     par: bool,
 ) -> PassStats {
     let n = values.len();
+    let subtile = runtime_config::fct_l1_subtile().max(1);
     let run_chunk = |base: usize, vals: &mut [f64]| -> PassStats {
         let mut st = PassStats::default();
-        let mut lo_buf = [0.0_f64; L1_SUBTILE];
-        let mut hi_buf = [0.0_f64; L1_SUBTILE];
+        let mut scratch = SubtileScratch::new(subtile, matches!(weights, WeightSlice::Uniform));
+        let (lo_buf, hi_buf, ones_buf) = scratch.buffers();
         let mut off = 0_usize;
-        for sub in vals.chunks_mut(L1_SUBTILE) {
+        for sub in vals.chunks_mut(subtile) {
             let sub_len = sub.len();
             let sub_base = base + off;
             off += sub_len;
@@ -512,9 +563,9 @@ fn caas_apply_dir_pass(
                 && weights.all_valid_subtile(sub_base, sub_len)
             {
                 if let Some((lo_sub, hi_sub, _, _)) =
-                    bounds.resolve_subtile(sub_base, sub_len, true, &mut lo_buf, &mut hi_buf)
+                    bounds.resolve_subtile(sub_base, sub_len, true, lo_buf, hi_buf)
                 {
-                    let ws = weights.subtile(sub_base, sub_len);
+                    let ws = weights.subtile(sub_base, sub_len, ones_buf);
                     let mut s_app = 0.0_f64;
                     let mut s_cp = 0.0_f64;
                     let mut s_cn = 0.0_f64;
@@ -819,12 +870,13 @@ fn fct_limit_in_place(
         }
     }
 
+    let subtile = runtime_config::fct_l1_subtile().max(1);
     let reduce_flux = |base: usize, lo_c: &[f64], hi_c: &[f64]| -> FctFluxSums {
         let mut s = FctFluxSums::default();
-        let mut lo_buf = [0.0_f64; L1_SUBTILE];
-        let mut hi_buf = [0.0_f64; L1_SUBTILE];
+        let mut scratch = SubtileScratch::new(subtile, matches!(weights, WeightSlice::Uniform));
+        let (lo_buf, hi_buf, ones_buf) = scratch.buffers();
         let mut off = 0_usize;
-        for (lo_sub, hi_sub) in lo_c.chunks(L1_SUBTILE).zip(hi_c.chunks(L1_SUBTILE)) {
+        for (lo_sub, hi_sub) in lo_c.chunks(subtile).zip(hi_c.chunks(subtile)) {
             let sub_len = lo_sub.len();
             let sub_base = base + off;
             off += sub_len;
@@ -833,9 +885,9 @@ fn fct_limit_in_place(
                 && weights.all_valid_subtile(sub_base, sub_len)
             {
                 if let Some((lb, hb, _, _)) =
-                    bounds.resolve_subtile(sub_base, sub_len, false, &mut lo_buf, &mut hi_buf)
+                    bounds.resolve_subtile(sub_base, sub_len, false, lo_buf, hi_buf)
                 {
-                    let ws = weights.subtile(sub_base, sub_len);
+                    let ws = weights.subtile(sub_base, sub_len, ones_buf);
                     let mut sp = 0.0_f64;
                     let mut sn = 0.0_f64;
                     let mut sc = 0.0_f64;
@@ -927,10 +979,10 @@ fn fct_limit_in_place(
 
     let apply_flux = |base: usize, lo_c: &[f64], hi_c: &mut [f64]| -> FctApplyStats {
         let mut st = FctApplyStats::default();
-        let mut lo_buf = [0.0_f64; L1_SUBTILE];
-        let mut hi_buf = [0.0_f64; L1_SUBTILE];
+        let mut scratch = SubtileScratch::new(subtile, matches!(weights, WeightSlice::Uniform));
+        let (lo_buf, hi_buf, ones_buf) = scratch.buffers();
         let mut off = 0_usize;
-        for (lo_sub, hi_sub) in lo_c.chunks(L1_SUBTILE).zip(hi_c.chunks_mut(L1_SUBTILE)) {
+        for (lo_sub, hi_sub) in lo_c.chunks(subtile).zip(hi_c.chunks_mut(subtile)) {
             let sub_len = lo_sub.len();
             let sub_base = base + off;
             off += sub_len;
@@ -939,9 +991,9 @@ fn fct_limit_in_place(
                 && weights.all_valid_subtile(sub_base, sub_len)
             {
                 if let Some((lb, hb, _, _)) =
-                    bounds.resolve_subtile(sub_base, sub_len, true, &mut lo_buf, &mut hi_buf)
+                    bounds.resolve_subtile(sub_base, sub_len, true, lo_buf, hi_buf)
                 {
-                    let ws = weights.subtile(sub_base, sub_len);
+                    let ws = weights.subtile(sub_base, sub_len, ones_buf);
                     let mut s_dm = 0.0_f64;
                     let mut s_cp = 0.0_f64;
                     let mut s_cn = 0.0_f64;
@@ -1787,12 +1839,13 @@ fn compute_global_extrema(
     max_val: Option<f64>,
     par: bool,
 ) -> (f64, f64) {
+    let subtile = runtime_config::fct_l1_subtile().max(1);
     let reduce_chunk = |s_c: &[f64], m_c: Option<&[bool]>| -> (f64, f64) {
         let mut mn = f64::INFINITY;
         let mut mx = f64::NEG_INFINITY;
         match m_c {
             Some(mask) => {
-                for (sub, m_sub) in s_c.chunks(L1_SUBTILE).zip(mask.chunks(L1_SUBTILE)) {
+                for (sub, m_sub) in s_c.chunks(subtile).zip(mask.chunks(subtile)) {
                     if m_sub.iter().all(|&ok| ok) && sub.iter().all(|v| v.is_finite()) {
                         for &v in sub {
                             mn = mn.min(v);
@@ -1809,7 +1862,7 @@ fn compute_global_extrema(
                 }
             }
             None => {
-                for sub in s_c.chunks(L1_SUBTILE) {
+                for sub in s_c.chunks(subtile) {
                     if sub.iter().all(|v| v.is_finite()) {
                         for &v in sub {
                             mn = mn.min(v);
@@ -1976,6 +2029,11 @@ impl ConservativeFctPlanCache {
     pub fn clear(&self) {
         self.cache.clear();
     }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
 }
 
 static GLOBAL_CONSERVATIVE_FCT_CACHE: OnceLock<ConservativeFctPlanCache> = OnceLock::new();
@@ -1989,6 +2047,26 @@ pub fn global_conservative_fct_cache() -> &'static ConservativeFctPlanCache {
 pub fn clear_conservative_fct_caches() {
     if let Some(cache) = GLOBAL_CONSERVATIVE_FCT_CACHE.get() {
         cache.clear();
+    }
+}
+
+pub(crate) fn sync_conservative_fct_cache_limit() {
+    let cap = runtime_config::horizontal_plan_cache_size();
+    if let Some(cache) = GLOBAL_CONSERVATIVE_FCT_CACHE.get() {
+        cache.set_max_entries(cap);
+    }
+    if let Some(area_cache) = GLOBAL_TGT_AREA_CACHE.get() {
+        if let Ok(mut guard) = area_cache.lock() {
+            while guard.len() > cap {
+                if let Some((evict_idx, _)) =
+                    guard.iter().enumerate().min_by_key(|(_, e)| e.last_used)
+                {
+                    guard.swap_remove(evict_idx);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2017,10 +2095,13 @@ fn cached_target_areas(tgt: &ConservativeGrid) -> Result<Arc<Vec<f64>>> {
     }
     let areas = Arc::new(grid_cell_areas(tgt)?);
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= MAX_CACHED_PLANS {
+        let cap = runtime_config::horizontal_plan_cache_size();
+        while guard.len() >= cap {
             if let Some((evict_idx, _)) = guard.iter().enumerate().min_by_key(|(_, e)| e.last_used)
             {
                 guard.swap_remove(evict_idx);
+            } else {
+                break;
             }
         }
         let tick = AREA_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1;

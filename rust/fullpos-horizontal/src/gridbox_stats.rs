@@ -23,7 +23,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use fullpos_core::{FullposError, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{runtime_config, FullposError, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
 use crate::conservative::{global_conservative_cache, ConservativeGrid, ConservativePlan};
@@ -35,9 +35,6 @@ use crate::stats_kernels::{
     eval_stats_range_with_mode, resolve_field_validity_for_stat, StatKind, StatScratch,
 };
 use crate::vector::ZeroAllocFloat;
-
-/// Target-cell tile size for single/few-field parallel execution.
-const GRIDBOX_TARGET_TILE: usize = 4_096;
 
 /// Statistical reduction supported by [`GridBoxStatsPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -524,8 +521,9 @@ fn apply_field_into<T: ZeroAllocFloat>(
     if par_tiles && n_tgt > 1 {
         let avg_deg = (col_idx.len() / n_tgt.max(1)).max(1);
         let min_tile = (256 / avg_deg).max(1);
+        let max_tile = runtime_config::gridbox_target_tile_size();
         let tile = (n_tgt / (rayon::current_num_threads() * 4).max(1))
-            .clamp(min_tile, GRIDBOX_TARGET_TILE);
+            .clamp(min_tile.min(max_tile), max_tile);
         if n_tgt > tile {
             out.par_chunks_mut(tile).enumerate().for_each_init(
                 || StatScratch::for_stat(stat, options.weighted_quantile),
@@ -643,6 +641,11 @@ impl GridBoxStatsPlanCache {
     pub fn clear(&self) {
         self.cache.clear();
     }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
 }
 
 static GLOBAL_GRIDBOX_STATS_CACHE: OnceLock<GridBoxStatsPlanCache> = OnceLock::new();
@@ -656,6 +659,12 @@ pub fn global_gridbox_stats_cache() -> &'static GridBoxStatsPlanCache {
 pub fn clear_gridbox_stats_caches() {
     if let Some(cache) = GLOBAL_GRIDBOX_STATS_CACHE.get() {
         cache.clear();
+    }
+}
+
+pub(crate) fn sync_gridbox_stats_cache_limit() {
+    if let Some(cache) = GLOBAL_GRIDBOX_STATS_CACHE.get() {
+        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
     }
 }
 

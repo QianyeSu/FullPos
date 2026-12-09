@@ -171,7 +171,7 @@ Every cross-chunk vertical accumulator runs in cache-resident Rust tiles, preser
 
 ## 4. Prefix-Free Vertical Calculus & Circulation Guide
 
-All v0.4.0 vertical calculus APIs are prefix-free and exported at `fullpos`, `fullpos.api`, `fullpos.vertical`, and on `.fp` accessors:
+All v0.4.0+ vertical calculus APIs are prefix-free and exported at `fullpos`, `fullpos.api`, `fullpos.vertical`, and on `.fp` accessors:
 
 - **`column_integral(values, ...)`**: Total pressure-weighted column integral `(1/g) * integral X dp` (or unscaled if `divide_by_g=False`), supporting partial-column `[p_top, p_bottom]` clipping and `skipna`.
 - **`column_cumsum(values, ..., direction="top_down" | "bottom_up", level_location="full" | "half")`**: Cumulative pressure-weighted vertical integral along the column (`level_location="full"` returns `nlev` inclusive levels; `level_location="half"` returns `nlev + 1` interface levels starting at `0.0`). Zero 3D pressure allocation on `(ak, bk, sp)`.
@@ -198,7 +198,8 @@ All v0.4.0 vertical calculus APIs are prefix-free and exported at `fullpos`, `fu
 
 Every vertical kernel and streaming accumulator accepts `constants=` (accepting a `ThermodynamicConstants` instance, any `Mapping[str, float]` of overrides, or `None`).
 
-- **Default**: Bit-for-bit OpenIFS CY49R1 `YOMCST` constants (`rd`, `rv`, `retv = rv/rd - 1`, `g = 9.80665`, `cp_dry`, `cp_vapor`, `c_liquid`, `lv`, `t_ref = 273.16`, derived `rkappa = rd / cp_dry`). Passing `None` or a default bundle stays on the zero-overhead fast path.
+- **Default**: Bit-for-bit OpenIFS CY49R1 `YOMCST` constants (`rd`, `rv`, `retv = rv/rd - 1`, `g = 9.80665`, `cp_dry`, `cp_vapor`, `c_liquid`, `lv`, `t_ref = 273.16`, `top_pressure = 0.1`, derived `rkappa = rd / cp_dry`). Passing `None` or a default bundle stays on the zero-overhead fast path.
+- **Runtime policies & thresholds (v0.4.1)**: `PlannerPolicy` (`policy=None | "auto" | ...` on `plan_worker_pool`, `plan_stream_regrid`, `plan_vertical_chunk_levels`, `stream_regrid`, `regrid_zarr`, `.fp`), `RuntimeConfig` (`get_runtime_config()`, `set_runtime_config()`, `reset_runtime_config()`, `runtime_config()`, `FULLPOS_*` env overrides, and `clear_caches(include_thread_pools=...)`), `TropopauseConfig`, `CapeBounds`, `PtypeThresholds`, `storm_deviation`, `von_karman`, and FE solver tolerances (`epsilon`, `max_epsilon_attempts`, `quad_newton_max_iters`).
 - **Custom overrides**:
   ```python
   from fullpos import ThermodynamicConstants, column_integral

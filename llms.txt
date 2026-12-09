@@ -4,7 +4,7 @@
 
 ## Agent & Architecture Guides
 
-- [AGENTS.md](AGENTS.md): Capability routing matrix, low-RAM zero-swap `WorkerPoolPlan` recipes, `Streaming*Accumulator` lifecycle & catalog, prefix-free vertical calculus & circulation guide, `ThermodynamicConstants`, explicit Gaussian `ntrunc` rules, and §7 cross-layer code topology map (paired with `tools/code_topology.py`).
+- [AGENTS.md](AGENTS.md): Capability routing matrix, low-RAM zero-swap `WorkerPoolPlan` / `PlannerPolicy` recipes, `RuntimeConfig` runtime tuning, `Streaming*Accumulator` lifecycle & catalog, prefix-free vertical calculus & circulation guide, `ThermodynamicConstants`, explicit Gaussian `ntrunc` rules, and §7 cross-layer code topology map (paired with `tools/code_topology.py`).
 - [README.md](README.md): Project overview, architecture, verified benchmarks, installation, and quick-start examples.
 - [CHANGELOG.md](CHANGELOG.md): Release history and performance/feature summaries.
 - [VALIDATION.md](VALIDATION.md): Differential parity and compute-node verification tables.

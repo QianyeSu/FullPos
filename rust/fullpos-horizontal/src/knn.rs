@@ -42,7 +42,7 @@
 use core::f64::consts::FRAC_PI_2;
 use std::sync::{Arc, OnceLock};
 
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::nonlinear::heaviest_weight_index;
@@ -61,9 +61,6 @@ use crate::weights::eval_csr_row_missing;
 
 /// Earth radius squared [m^2] for exact MIR `Point3::distance2` scaling.
 const EARTH_RADIUS_M2: f64 = EARTH_RADIUS_M * EARTH_RADIUS_M;
-
-/// Default `MIR` `distance-tolerance` [m] for `NClosestOrNearest` (`DefaultParametrisation`).
-const DEFAULT_DISTANCE_TOLERANCE_M: f64 = 1.0;
 
 /// Default `MIR` `lsm-weight-adjustment` (`DefaultParametrisation`).
 pub const DEFAULT_LSM_WEIGHT_ADJUSTMENT: f64 = 0.2;
@@ -612,7 +609,7 @@ fn pick_neighbours(
             if out.len() >= 2 {
                 let near_m2 = EARTH_RADIUS_M2 * out[0].1;
                 let far_m2 = EARTH_RADIUS_M2 * out[out.len() - 1].1;
-                let tol_m = DEFAULT_DISTANCE_TOLERANCE_M;
+                let tol_m = runtime_config::knn_distance_tolerance_m();
                 let tol_m2 = tol_m * tol_m;
                 if (far_m2 - near_m2).abs() <= tol_m2
                     || approx_eq_d2(out[0].1, out[out.len() - 1].1)
@@ -2406,6 +2403,11 @@ impl KnnPlanCache {
     pub fn clear(&self) {
         self.cache.clear();
     }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
 }
 
 static GLOBAL_KNN_CACHE: OnceLock<KnnPlanCache> = OnceLock::new();
@@ -2419,6 +2421,16 @@ pub fn global_knn_cache() -> &'static KnnPlanCache {
 pub fn clear_knn_caches() {
     if let Some(cache) = GLOBAL_KNN_CACHE.get() {
         cache.clear();
+    }
+}
+
+pub(crate) fn sync_knn_cache_limit() {
+    let cap = runtime_config::horizontal_plan_cache_size();
+    if let Some(cache) = GLOBAL_KNN_CACHE.get() {
+        cache.set_max_entries(cap);
+    }
+    if let Some(cache) = GLOBAL_RESTRUCTURE_CACHE.get() {
+        cache.set_max_entries(cap);
     }
 }
 
@@ -2492,6 +2504,11 @@ impl RestructurePlanCache {
     /// Evict all cached [`RestructurePlan`] entries.
     pub fn clear(&self) {
         self.cache.clear();
+    }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
     }
 }
 
@@ -3513,6 +3530,9 @@ mod tests {
 
     #[test]
     fn knn_and_restructure_caches_lru_eviction_and_clear() {
+        let _cfg_guard = crate::plan::RUNTIME_CONFIG_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let knn_cache = KnnPlanCache::new();
         let rest_cache = RestructurePlanCache::new();
         assert!(knn_cache.is_empty() && rest_cache.is_empty());

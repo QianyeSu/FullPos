@@ -18,12 +18,8 @@ use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants}
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     ensure_not_consumed, reset_vec_with, StreamDirection, StreamingAccumulator,
-    StreamingMemoryEstimate, STREAM_TILE_COLS,
+    StreamingMemoryEstimate,
 };
-use crate::targets::VERTICAL_TILE_COLS;
-
-/// Tile width along `n_inner` for L1-resident strided `(n_outer, nlev, n_inner)` processing.
-const STRIDED_TILE_COLS: usize = 128;
 
 const FLAG_POISONED: u8 = 1 << 0;
 const FLAG_ANY_POS: u8 = 1 << 1;
@@ -1127,15 +1123,15 @@ fn write_half_step_index(forward: bool, k: usize) -> usize {
 struct CumsumScratch<P: FullposFloat> {
     nd: NdPressureScratch,
     p_row: Vec<P>,
-    sum_tile: [f64; STRIDED_TILE_COLS],
-    flags_tile: [u8; STRIDED_TILE_COLS],
-    et_tile: [f64; STRIDED_TILE_COLS],
-    eb_tile: [f64; STRIDED_TILE_COLS],
+    sum_tile: Vec<f64>,
+    flags_tile: Vec<u8>,
+    et_tile: Vec<f64>,
+    eb_tile: Vec<f64>,
     w_buf: Vec<f64>,
 }
 
 impl<P: FullposFloat> CumsumScratch<P> {
-    fn new(nlev: usize, has_nd_p: bool, is_half_nd: bool) -> Self {
+    fn new(nlev: usize, has_nd_p: bool, is_half_nd: bool, strided_tile: usize) -> Self {
         let p_len = if has_nd_p {
             nlev + usize::from(is_half_nd)
         } else {
@@ -1143,11 +1139,11 @@ impl<P: FullposFloat> CumsumScratch<P> {
         };
         Self {
             nd: NdPressureScratch::new(nlev),
-            p_row: vec![P::from_f64(0.0); p_len * STRIDED_TILE_COLS],
-            sum_tile: [0.0_f64; STRIDED_TILE_COLS],
-            flags_tile: [0_u8; STRIDED_TILE_COLS],
-            et_tile: [0.0_f64; STRIDED_TILE_COLS],
-            eb_tile: [0.0_f64; STRIDED_TILE_COLS],
+            p_row: vec![P::from_f64(0.0); p_len * strided_tile],
+            sum_tile: vec![0.0_f64; strided_tile],
+            flags_tile: vec![0_u8; strided_tile],
+            et_tile: vec![0.0_f64; strided_tile],
+            eb_tile: vec![0.0_f64; strided_tile],
             w_buf: vec![0.0_f64; nlev],
         }
     }
@@ -1355,9 +1351,10 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                 };
 
                 if should_parallelize(ncol * nlev) {
-                    out.par_chunks_mut(VERTICAL_TILE_COLS * out_nlev)
+                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+                    out.par_chunks_mut(vertical_tile * out_nlev)
                         .enumerate()
-                        .for_each(|(t, chunk)| run_tile(t * VERTICAL_TILE_COLS, chunk));
+                        .for_each(|(t, chunk)| run_tile(t * vertical_tile, chunk));
                 } else {
                     run_tile(0, &mut out);
                 }
@@ -1365,23 +1362,14 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
             }
 
             // Strided n_inner > 1
-            let mut tiles: Vec<(usize, usize, &mut [T])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
-            // Process per (outer, tile_cols) via unsafe-free index slice wrapper:
-            // Out layout is (n_outer, out_nlev, n_inner); collect mutable slice per outer plane.
-            for (o, out_plane) in out.chunks_exact_mut(out_nlev * n_inner).enumerate() {
-                tiles.push((o, 0, out_plane));
-            }
-            // Wait: parallelize over sub-tiles within each outer plane when n_outer is small
-            drop(tiles);
-
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let plane_runner = |o: usize, out_plane: &mut [T]| {
-                let n_tiles = n_inner.div_ceil(STRIDED_TILE_COLS);
+                let n_tiles = n_inner.div_ceil(strided_tile);
                 let run_subtile = |scratch: &mut CumsumScratch<P>,
                                    t_idx: usize,
                                    out_p: &mut [T]| {
-                    let col_start = t_idx * STRIDED_TILE_COLS;
-                    let tile_cols = (n_inner - col_start).min(STRIDED_TILE_COLS);
+                    let col_start = t_idx * strided_tile;
+                    let tile_cols = (n_inner - col_start).min(strided_tile);
                     let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
                     scratch.sum_tile[..tile_cols].fill(0.0);
                     scratch.flags_tile[..tile_cols].fill(0);
@@ -1488,7 +1476,7 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                     }
                 };
 
-                let mut scratch = CumsumScratch::<P>::new(nlev, false, false);
+                let mut scratch = CumsumScratch::<P>::new(nlev, false, false, strided_tile);
                 for t_idx in 0..n_tiles {
                     run_subtile(&mut scratch, t_idx, out_plane);
                 }
@@ -1503,14 +1491,14 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                 // Since out_plane is `(out_nlev, n_inner)`, write into per-tile temporary or sequential-write!
                 // Even better: allocate per-tile results in parallel and scatter once, OR run sequentially if small.
                 // Wait: for n_inner large (e.g. F480 = 1.8M cols), parallelizing across tiles is huge!
-                let n_tiles = n_inner.div_ceil(STRIDED_TILE_COLS);
+                let n_tiles = n_inner.div_ceil(strided_tile);
                 let tile_results: Vec<Vec<T>> = (0..n_tiles)
                     .into_par_iter()
                     .map_init(
-                        || CumsumScratch::<P>::new(nlev, false, false),
+                        || CumsumScratch::<P>::new(nlev, false, false, strided_tile),
                         |scratch, t_idx| {
-                            let col_start = t_idx * STRIDED_TILE_COLS;
-                            let tile_cols = (n_inner - col_start).min(STRIDED_TILE_COLS);
+                            let col_start = t_idx * strided_tile;
+                            let tile_cols = (n_inner - col_start).min(strided_tile);
                             let mut tile_out = T::alloc_zeroed(out_nlev * tile_cols);
                             let ps_row = &ps[col_start..col_start + tile_cols];
                             scratch.sum_tile[..tile_cols].fill(0.0);
@@ -1598,8 +1586,8 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                     )
                     .collect();
                 for (t_idx, tile_out) in tile_results.iter().enumerate() {
-                    let col_start = t_idx * STRIDED_TILE_COLS;
-                    let tile_cols = (n_inner - col_start).min(STRIDED_TILE_COLS);
+                    let col_start = t_idx * strided_tile;
+                    let tile_cols = (n_inner - col_start).min(strided_tile);
                     for k in 0..out_nlev {
                         out[k * n_inner + col_start..k * n_inner + col_start + tile_cols]
                             .copy_from_slice(&tile_out[k * tile_cols..(k + 1) * tile_cols]);
@@ -1687,9 +1675,10 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                         }
                     };
                     if should_parallelize(ncol * nlev) {
-                        out.par_chunks_mut(VERTICAL_TILE_COLS * out_nlev)
+                        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+                        out.par_chunks_mut(vertical_tile * out_nlev)
                             .enumerate()
-                            .for_each(|(t, c)| run_tile(t * VERTICAL_TILE_COLS, c));
+                            .for_each(|(t, c)| run_tile(t * vertical_tile, c));
                     } else {
                         run_tile(0, &mut out);
                     }
@@ -1697,13 +1686,14 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                 }
 
                 // Strided n_inner > 1 with 1D weights
+                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
                 let run_plane = |o: usize, out_plane: &mut [T]| {
-                    let n_tiles = n_inner.div_ceil(STRIDED_TILE_COLS);
-                    let mut scratch = CumsumScratch::<P>::new(nlev, false, false);
+                    let n_tiles = n_inner.div_ceil(strided_tile);
+                    let mut scratch = CumsumScratch::<P>::new(nlev, false, false, strided_tile);
                     let v_base = o * nlev * n_inner;
                     for t_idx in 0..n_tiles {
-                        let col_start = t_idx * STRIDED_TILE_COLS;
-                        let tile_cols = (n_inner - col_start).min(STRIDED_TILE_COLS);
+                        let col_start = t_idx * strided_tile;
+                        let tile_cols = (n_inner - col_start).min(strided_tile);
                         scratch.sum_tile[..tile_cols].fill(0.0);
                         scratch.flags_tile[..tile_cols].fill(0);
                         if is_half_out {
@@ -1819,22 +1809,24 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                         }
                     };
                 if should_parallelize(ncol * nlev) {
-                    out.par_chunks_mut(VERTICAL_TILE_COLS * out_nlev)
+                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+                    out.par_chunks_mut(vertical_tile * out_nlev)
                         .enumerate()
                         .for_each_init(
-                            || CumsumScratch::<P>::new(nlev, false, false),
-                            |sc, (t, c)| run_tile(sc, t * VERTICAL_TILE_COLS, c),
+                            || CumsumScratch::<P>::new(nlev, false, false, 0),
+                            |sc, (t, c)| run_tile(sc, t * vertical_tile, c),
                         );
                 } else {
-                    let mut sc = CumsumScratch::<P>::new(nlev, false, false);
+                    let mut sc = CumsumScratch::<P>::new(nlev, false, false, 0);
                     run_tile(&mut sc, 0, &mut out);
                 }
                 return Ok(out);
             }
 
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let run_plane = |o: usize, out_plane: &mut [T]| {
-                let n_tiles = n_inner.div_ceil(STRIDED_TILE_COLS);
-                let mut scratch = CumsumScratch::<P>::new(nlev, false, false);
+                let n_tiles = n_inner.div_ceil(strided_tile);
+                let mut scratch = CumsumScratch::<P>::new(nlev, false, false, strided_tile);
                 let col_top = if !p1d.reversed {
                     p1d.p_lo[0]
                 } else {
@@ -1849,8 +1841,8 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                 let v_base = o * nlev * n_inner;
 
                 for t_idx in 0..n_tiles {
-                    let col_start = t_idx * STRIDED_TILE_COLS;
-                    let tile_cols = (n_inner - col_start).min(STRIDED_TILE_COLS);
+                    let col_start = t_idx * strided_tile;
+                    let tile_cols = (n_inner - col_start).min(strided_tile);
                     scratch.sum_tile[..tile_cols].fill(0.0);
                     scratch.flags_tile[..tile_cols].fill(0);
                     for lj in 0..tile_cols {
@@ -2050,27 +2042,29 @@ fn column_cumsum_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                     Ok(())
                 };
                 if should_parallelize(ncol * nlev) {
-                    out.par_chunks_mut(VERTICAL_TILE_COLS * out_nlev)
+                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+                    out.par_chunks_mut(vertical_tile * out_nlev)
                         .enumerate()
                         .try_for_each_init(
-                            || CumsumScratch::<P>::new(nlev, false, false),
-                            |sc, (t, c)| run_tile(sc, t * VERTICAL_TILE_COLS, c),
+                            || CumsumScratch::<P>::new(nlev, false, false, 0),
+                            |sc, (t, c)| run_tile(sc, t * vertical_tile, c),
                         )?;
                 } else {
-                    let mut sc = CumsumScratch::<P>::new(nlev, false, false);
+                    let mut sc = CumsumScratch::<P>::new(nlev, false, false, 0);
                     run_tile(&mut sc, 0, &mut out)?;
                 }
                 return Ok(out);
             }
 
             // Strided n_inner > 1 with N-D pressures
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let run_plane = |o: usize, out_plane: &mut [T]| -> Result<()> {
-                let n_tiles = n_inner.div_ceil(STRIDED_TILE_COLS);
-                let mut scratch = CumsumScratch::<P>::new(nlev, true, !is_full);
+                let n_tiles = n_inner.div_ceil(strided_tile);
+                let mut scratch = CumsumScratch::<P>::new(nlev, true, !is_full, strided_tile);
                 let v_base = o * nlev * n_inner;
                 for t_idx in 0..n_tiles {
-                    let col_start = t_idx * STRIDED_TILE_COLS;
-                    let tile_cols = (n_inner - col_start).min(STRIDED_TILE_COLS);
+                    let col_start = t_idx * strided_tile;
+                    let tile_cols = (n_inner - col_start).min(strided_tile);
                     let p_base = o * p_nlev * n_inner + col_start;
                     for k in 0..p_nlev {
                         let row = &p_half[p_base + k * n_inner..p_base + k * n_inner + tile_cols];
@@ -2437,7 +2431,8 @@ impl StreamingColumnCumsumState {
             + self.p_bottom.heap_bytes();
         let per_level_input_bytes = (self.ncol as u64) * elem_bytes;
         let threads = rayon::current_num_threads().max(1) as u64;
-        let tile_scratch_bytes = threads * (STREAM_TILE_COLS as u64) * 32;
+        let tile_scratch_bytes =
+            threads * (fullpos_core::runtime_config::stream_tile_cols() as u64) * 32;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -2695,12 +2690,13 @@ impl StreamingColumnCumsumState {
                 }
             };
             if should_parallelize(self.ncol * chunk_levels) {
+                let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
                 self.running_sum
-                    .par_chunks_mut(VERTICAL_TILE_COLS)
-                    .zip(self.flags.par_chunks_mut(VERTICAL_TILE_COLS))
-                    .zip(out.par_chunks_mut(VERTICAL_TILE_COLS * out_chunk_nlev))
+                    .par_chunks_mut(vertical_tile)
+                    .zip(self.flags.par_chunks_mut(vertical_tile))
+                    .zip(out.par_chunks_mut(vertical_tile * out_chunk_nlev))
                     .enumerate()
-                    .for_each(|(t, ((s, f), o))| run_tile(t * VERTICAL_TILE_COLS, s, f, o));
+                    .for_each(|(t, ((s, f), o))| run_tile(t * vertical_tile, s, f, o));
             } else {
                 run_tile(0, &mut self.running_sum, &mut self.flags, &mut out);
             }

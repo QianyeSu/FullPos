@@ -4,11 +4,13 @@
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::column_integral::{BoundSpec, ColumnEnergyResult, ColumnIntegralConfig};
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, ChunkSeamState,
     HydrostaticStreamState, MergeableAccumulator, StreamDirection, StreamingAccumulator,
-    StreamingMemoryEstimate, STREAM_TILE_COLS,
+    StreamingMemoryEstimate,
 };
 
 #[inline(always)]
@@ -803,7 +805,7 @@ impl StreamingColumnIntegralAccumulator {
         }
         let chunk_levels =
             self.validate_chunk_common(k_start, k_stop, &checks, n_outer, n_inner)?;
-        if self.constants.is_default() {
+        if use_default_thermo(Some(&self.constants)) {
             self.dispatch_energy_chunk(
                 k_start,
                 k_stop,
@@ -820,7 +822,7 @@ impl StreamingColumnIntegralAccumulator {
                 DefaultThermo,
             )
         } else {
-            let custom = self.constants.into_custom()?;
+            let custom = self.constants.into_effective_custom()?;
             self.dispatch_energy_chunk(
                 k_start,
                 k_stop,
@@ -1518,7 +1520,13 @@ impl StreamingColumnIntegralAccumulator {
                                 } else {
                                     k_glob == nlev - 1
                                 };
-                                eval_gphpre_layer_fast(lo, hi, is_top, has_zero_top)
+                                eval_gphpre_layer_fast(
+                                    lo,
+                                    hi,
+                                    is_top,
+                                    has_zero_top,
+                                    thermo.top_pressure(),
+                                )
                             };
                             (lo, hi, top, bot, lp, al)
                         }
@@ -1535,12 +1543,8 @@ impl StreamingColumnIntegralAccumulator {
                                 } else {
                                     k_glob == nlev - 1
                                 };
-                                eval_gphpre_layer_fast(
-                                    lo,
-                                    hi,
-                                    is_top,
-                                    lo <= fullpos_core::constants::TOPPRES,
-                                )
+                                let top_p = thermo.top_pressure();
+                                eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_p, top_p)
                             };
                             (lo, hi, top, bot, lp, al)
                         }
@@ -1563,12 +1567,8 @@ impl StreamingColumnIntegralAccumulator {
                                 } else {
                                     k_glob == nlev - 1
                                 };
-                                eval_gphpre_layer_fast(
-                                    lo,
-                                    hi,
-                                    is_top,
-                                    lo <= fullpos_core::constants::TOPPRES,
-                                )
+                                let top_p = thermo.top_pressure();
+                                eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_p, top_p)
                             };
                             (lo, hi, 0.0, f64::INFINITY, lp, al)
                         }
@@ -1828,7 +1828,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
             .saturating_mul(self.input_itemsize as u64);
         let threads = rayon::current_num_threads().max(1) as u64;
         let tile_scratch_bytes = threads
-            .saturating_mul(STREAM_TILE_COLS as u64)
+            .saturating_mul(fullpos_core::runtime_config::stream_tile_cols() as u64)
             .saturating_mul(64);
         StreamingMemoryEstimate::new(
             self.ncol,

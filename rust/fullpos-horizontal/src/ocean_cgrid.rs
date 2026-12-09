@@ -24,7 +24,9 @@ use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 
-use fullpos_core::{fij_corner_to_z_lon, FullposError, FullposFloat, HealpixOrder, Result};
+use fullpos_core::{
+    fij_corner_to_z_lon, runtime_config, FullposError, FullposFloat, HealpixOrder, Result,
+};
 
 use crate::conservative::{clip_halfplane, ConservativeGrid, Poly2D, RingGridDesc, RingLonSpec};
 use crate::fe::{FeMesh, FeMissingMode, FeOptions, FePlan, FeProjectionFail, FeQuadMode};
@@ -42,7 +44,6 @@ use crate::weights::CsrWeights;
 const PI: f64 = core::f64::consts::PI;
 const TWO_PI: f64 = 2.0 * PI;
 const CGRID_STRIP_FRAMES: usize = 4;
-const CGRID_TILE_PTS: usize = 2_048;
 
 // ---------------------------------------------------------------------------
 // Public configuration enums & grid geometry structs
@@ -384,10 +385,11 @@ fn points_to_unit_xyz_par(lats_rad: &[f64], lons_rad: &[f64]) -> Vec<[f64; 3]> {
     let n = lats_rad.len();
     let mut pts = vec![[0.0_f64; 3]; n];
     if should_parallelize(n) {
-        pts.par_chunks_mut(CGRID_TILE_PTS)
+        let tile_pts = runtime_config::cgrid_tile_pts();
+        pts.par_chunks_mut(tile_pts)
             .enumerate()
             .for_each(|(c_idx, chunk)| {
-                let start = c_idx * CGRID_TILE_PTS;
+                let start = c_idx * tile_pts;
                 for (j, dst) in chunk.iter_mut().enumerate() {
                     let idx = start + j;
                     *dst = latlon_to_unit_xyz(lats_rad[idx], lons_rad[idx]);
@@ -3178,6 +3180,12 @@ fn cgrid_cache() -> &'static BoundedLruCache<CGridCacheKey, CsrWeights> {
 pub fn clear_cgrid_caches() {
     if let Some(cache) = GLOBAL_CGRID_CACHE.get() {
         cache.clear();
+    }
+}
+
+pub(crate) fn sync_cgrid_cache_limit() {
+    if let Some(cache) = GLOBAL_CGRID_CACHE.get() {
+        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
     }
 }
 

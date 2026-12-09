@@ -16,7 +16,7 @@
 //! - Pure-pressure top levels (`bk[k] == bk[k + 1] == 0`, capped at `nlev - 1`) are factored
 //!   into `HybridTopPrefix` once per batch instead of recomputing per column.
 
-use fullpos_core::constants::{RATM, RHYDR0, RTT, TOPPRES};
+use fullpos_core::constants::{RATM, RHYDR0, RTT};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
@@ -31,7 +31,6 @@ const ES_TRIPLE_POINT: f64 = 611.21;
 const RTWAT: f64 = RTT;
 const RTICE: f64 = RTT - 23.0;
 const RTWAT_RTICE_R: f64 = 1.0 / (RTWAT - RTICE);
-const RH_TILE_COLS: usize = 256;
 
 /// Minimum half/full level pressure floor used by legacy PP-chain column wrappers [Pa].
 pub(crate) const PP_PRESSURE_FLOOR: f64 = 0.1;
@@ -159,6 +158,7 @@ impl HybridTopPrefix {
         vdelb: &[f64],
         vc: &[f64],
         has_zero_top: bool,
+        top_pressure: f64,
         laprxpk: bool,
     ) -> Result<Self> {
         let m = Self::count_pure_p(bk);
@@ -191,7 +191,7 @@ impl HybridTopPrefix {
             let rdp0 = 1.0 / dp0;
             delp[0] = dp0;
             rdelp[0] = rdp0;
-            lnpr[0] = (presh[1] / TOPPRES).ln();
+            lnpr[0] = (presh[1] / top_pressure).ln();
             alph[0] = RHYDR0;
             rtgr[0] = rdp0 * vdelb[0];
             1
@@ -441,6 +441,7 @@ pub(crate) fn gphpre_col_with_prefix(
     vc: &[f64],
     ps: f64,
     has_zero_top: bool,
+    top_pressure: f64,
     laprxpk: bool,
     prefix: &HybridTopPrefix,
     presh: &mut [f64],
@@ -460,6 +461,7 @@ pub(crate) fn gphpre_col_with_prefix(
             vc,
             ps,
             has_zero_top,
+            top_pressure,
             laprxpk,
             presh,
             presf,
@@ -633,6 +635,7 @@ pub(crate) fn gphpre_col(
     vc: &[f64],
     ps: f64,
     has_zero_top: bool,
+    top_pressure: f64,
     laprxpk: bool,
     presh: &mut [f64],
     presf: &mut [f64],
@@ -670,7 +673,7 @@ pub(crate) fn gphpre_col(
         let rdp0 = 1.0 / dp0;
         delp[0] = dp0;
         rdelp[0] = rdp0;
-        lnpr[0] = (presh[1] / TOPPRES).ln();
+        lnpr[0] = (presh[1] / top_pressure).ln();
         alph[0] = RHYDR0;
         rtgr[0] = rdp0 * vdelb[0];
         1
@@ -763,8 +766,10 @@ pub fn gphpre_with_laprxpk(
     }
 
     // Match gphpre.F90 lines 235-245 global IFIRST test over the column set.
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
-    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, laprxpk)?;
+    let top_pressure = fullpos_core::runtime_config::top_pressure_pa();
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, laprxpk)?;
 
     let nlev_h = nlev + 1;
     let total_f = ncol * nlev;
@@ -795,6 +800,7 @@ pub fn gphpre_with_laprxpk(
                         &vc,
                         p_s,
                         has_zero_top,
+                        top_pressure,
                         laprxpk,
                         &prefix,
                         ph,
@@ -818,6 +824,7 @@ pub fn gphpre_with_laprxpk(
                 &vc,
                 ps_j,
                 has_zero_top,
+                top_pressure,
                 laprxpk,
                 &prefix,
                 &mut presh[fh],
@@ -1971,9 +1978,10 @@ fn gprh_impl<T: FullposFloat, C: ThermoConstSource>(
     };
 
     if should_parallelize(total) {
-        out.par_chunks_mut(RH_TILE_COLS * nlev)
+        let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
+        out.par_chunks_mut(rh_tile * nlev)
             .enumerate()
-            .for_each(|(tile_idx, chunk)| run_tile(tile_idx * RH_TILE_COLS, chunk));
+            .for_each(|(tile_idx, chunk)| run_tile(tile_idx * rh_tile, chunk));
     } else {
         run_tile(0, &mut out);
     }
@@ -2152,9 +2160,10 @@ fn gprh_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
     };
 
     if should_parallelize(total) {
-        out.par_chunks_mut(RH_TILE_COLS * nlev)
+        let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
+        out.par_chunks_mut(rh_tile * nlev)
             .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * RH_TILE_COLS, chunk))?;
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * rh_tile, chunk))?;
     } else {
         run_tile(0, &mut out)?;
     }

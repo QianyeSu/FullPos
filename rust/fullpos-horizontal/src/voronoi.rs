@@ -27,7 +27,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{runtime_config, FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
 use crate::nonlinear::MissingValueMode;
@@ -37,9 +37,6 @@ use crate::spatial::{
     SphereKdTree, EARTH_RADIUS_M,
 };
 use crate::stats_kernels::{eval_stats_range_with_mode, StatKind, StatScratch};
-
-/// Target-cell tile size for single/few-field parallel execution.
-const VORONOI_TARGET_TILE: usize = 4_096;
 
 /// Source-point chunk size for parallel Pass 1 k-d tree queries.
 const VORONOI_BUILD_CHUNK: usize = 4_096;
@@ -1201,8 +1198,9 @@ impl VoronoiPlan {
             // still fan out cleanly across all Rayon threads with zero extra memory.
             let avg_deg = (self.src_idx.len() / self.n_tgt.max(1)).max(1);
             let min_tile = (256 / avg_deg).max(1);
+            let max_tile = runtime_config::voronoi_target_tile_size();
             let tile = (self.n_tgt / (rayon::current_num_threads() * 4).max(1))
-                .clamp(min_tile, VORONOI_TARGET_TILE);
+                .clamp(min_tile.min(max_tile), max_tile);
             if self.n_tgt > tile {
                 out.par_chunks_mut(tile).enumerate().for_each_init(
                     || StatScratch::for_stat(stat_kind, false),
@@ -1414,6 +1412,11 @@ impl VoronoiPlanCache {
     pub fn clear(&self) {
         self.cache.clear();
     }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
 }
 
 static GLOBAL_VORONOI_CACHE: OnceLock<VoronoiPlanCache> = OnceLock::new();
@@ -1427,6 +1430,12 @@ pub fn global_voronoi_cache() -> &'static VoronoiPlanCache {
 pub fn clear_voronoi_caches() {
     if let Some(cache) = GLOBAL_VORONOI_CACHE.get() {
         cache.clear();
+    }
+}
+
+pub(crate) fn sync_voronoi_cache_limit() {
+    if let Some(cache) = GLOBAL_VORONOI_CACHE.get() {
+        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
     }
 }
 

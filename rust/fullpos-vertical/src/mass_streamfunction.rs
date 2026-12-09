@@ -30,8 +30,32 @@ use crate::constants::ThermodynamicConstants;
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     ensure_not_consumed, reset_vec_with, ChunkSeamState, StreamDirection, StreamingAccumulator,
-    StreamingMemoryEstimate, STREAM_TILE_COLS,
+    StreamingMemoryEstimate,
 };
+
+enum PtCursorBuf {
+    Stack([usize; 256]),
+    Heap(Vec<usize>),
+}
+
+impl PtCursorBuf {
+    #[inline]
+    fn new(tile: usize) -> Self {
+        if tile <= 256 {
+            Self::Stack([0_usize; 256])
+        } else {
+            Self::Heap(vec![0_usize; tile])
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [usize] {
+        match self {
+            Self::Stack(arr) => arr.as_mut_slice(),
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
 
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
 
@@ -1138,7 +1162,8 @@ impl StreamingMassStreamfunctionState {
         let per_level_input_bytes = (total_cols as u64) * elem_bytes;
         let threads = rayon::current_num_threads().max(1) as u64;
         let per_thread_out = (self.targets.n_plev * self.hmap.n_axis()) as u64 * 16;
-        let tile_scratch_bytes = threads * per_thread_out.max(STREAM_TILE_COLS as u64 * 16);
+        let tile_scratch_bytes = threads
+            * per_thread_out.max(fullpos_core::runtime_config::stream_tile_cols() as u64 * 16);
         StreamingMemoryEstimate::new(
             total_cols,
             self.nlev,
@@ -1259,6 +1284,7 @@ impl StreamingMassStreamfunctionState {
         let pure_p_half = &self.pure_p_half;
         let pure_p_full = &self.pure_p_full;
         let pure_dp = &self.pure_dp;
+        let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
         for o in 0..self.n_outer {
             let v_plane = &wind_chunk[o * chunk_levels * ncol..(o + 1) * chunk_levels * ncol];
@@ -1282,7 +1308,7 @@ impl StreamingMassStreamfunctionState {
                                 local_psi: &mut [f64],
                                 local_cnt: &mut [u64],
                                 pt_cursor: &mut [usize]| {
-                let col_start = t_idx * STREAM_TILE_COLS;
+                let col_start = t_idx * stream_tile;
                 let tile_cols = p_prev_t.len();
                 pt_cursor[..tile_cols].fill(0);
 
@@ -1573,14 +1599,14 @@ impl StreamingMassStreamfunctionState {
                 let _ = is_first_chunk;
             };
 
-            let tile_count = ncol.div_ceil(STREAM_TILE_COLS);
+            let tile_count = ncol.div_ceil(stream_tile);
             if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
                 let min_tiles = (tile_count / (rayon::current_num_threads().max(1) * 2)).max(1);
                 if let Some((acc_psi, acc_cnt, _)) = p_prev_buf
-                    .par_chunks_mut(STREAM_TILE_COLS)
-                    .zip(s_acc_buf.par_chunks_mut(STREAM_TILE_COLS))
-                    .zip(s_prev_buf.par_chunks_mut(STREAM_TILE_COLS))
-                    .zip(poison_plane.par_chunks_mut(STREAM_TILE_COLS))
+                    .par_chunks_mut(stream_tile)
+                    .zip(s_acc_buf.par_chunks_mut(stream_tile))
+                    .zip(s_prev_buf.par_chunks_mut(stream_tile))
+                    .zip(poison_plane.par_chunks_mut(stream_tile))
                     .enumerate()
                     .with_min_len(min_tiles)
                     .fold(
@@ -1588,11 +1614,20 @@ impl StreamingMassStreamfunctionState {
                             (
                                 vec![0.0_f64; plane_out_len],
                                 vec![0_u64; plane_out_len],
-                                [0_usize; STREAM_TILE_COLS],
+                                PtCursorBuf::new(stream_tile),
                             )
                         },
                         |(mut acc_psi, mut acc_cnt, mut pt_cursor), (t, (((a, b), c), d))| {
-                            process_tile(t, a, b, c, d, &mut acc_psi, &mut acc_cnt, &mut pt_cursor);
+                            process_tile(
+                                t,
+                                a,
+                                b,
+                                c,
+                                d,
+                                &mut acc_psi,
+                                &mut acc_cnt,
+                                pt_cursor.as_mut_slice(),
+                            );
                             (acc_psi, acc_cnt, pt_cursor)
                         },
                     )
@@ -1614,15 +1649,24 @@ impl StreamingMassStreamfunctionState {
                     }
                 }
             } else {
-                let mut pt_cursor = [0_usize; STREAM_TILE_COLS];
+                let mut pt_cursor = PtCursorBuf::new(stream_tile);
                 for (t, (((a, b), c), d)) in p_prev_buf
-                    .chunks_mut(STREAM_TILE_COLS)
-                    .zip(s_acc_buf.chunks_mut(STREAM_TILE_COLS))
-                    .zip(s_prev_buf.chunks_mut(STREAM_TILE_COLS))
-                    .zip(poison_plane.chunks_mut(STREAM_TILE_COLS))
+                    .chunks_mut(stream_tile)
+                    .zip(s_acc_buf.chunks_mut(stream_tile))
+                    .zip(s_prev_buf.chunks_mut(stream_tile))
+                    .zip(poison_plane.chunks_mut(stream_tile))
                     .enumerate()
                 {
-                    process_tile(t, a, b, c, d, psi_plane, cnt_plane, &mut pt_cursor);
+                    process_tile(
+                        t,
+                        a,
+                        b,
+                        c,
+                        d,
+                        psi_plane,
+                        cnt_plane,
+                        pt_cursor.as_mut_slice(),
+                    );
                 }
             }
         }
@@ -1654,6 +1698,7 @@ impl StreamingMassStreamfunctionState {
         let hmap = &self.hmap;
         let targets = &self.targets;
         let ps_opt = self.ps.as_deref();
+        let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
         for o in 0..self.n_outer {
             let v_plane = &wind_chunk[o * chunk_levels * ncol..(o + 1) * chunk_levels * ncol];
@@ -1667,7 +1712,7 @@ impl StreamingMassStreamfunctionState {
             let (s_acc_buf, s_prev_buf) = seam.field_seams.split_at_mut(ncol);
             let s_prev_buf = &mut s_prev_buf[..ncol];
 
-            let tile_count = ncol.div_ceil(STREAM_TILE_COLS);
+            let tile_count = ncol.div_ceil(stream_tile);
             let process_tile = |t_idx: usize,
                                 p_prev_t: &mut [f64],
                                 s_acc_t: &mut [f64],
@@ -1675,7 +1720,7 @@ impl StreamingMassStreamfunctionState {
                                 poison_t: &mut [u8],
                                 local_psi: &mut [f64],
                                 local_cnt: &mut [u64]| {
-                let col_start = t_idx * STREAM_TILE_COLS;
+                let col_start = t_idx * stream_tile;
                 let tile_cols = p_prev_t.len();
 
                 if top_down {
@@ -1863,10 +1908,10 @@ impl StreamingMassStreamfunctionState {
             if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
                 let min_tiles = (tile_count / (rayon::current_num_threads().max(1) * 2)).max(1);
                 if let Some((acc_psi, acc_cnt)) = p_prev_buf
-                    .par_chunks_mut(STREAM_TILE_COLS)
-                    .zip(s_acc_buf.par_chunks_mut(STREAM_TILE_COLS))
-                    .zip(s_prev_buf.par_chunks_mut(STREAM_TILE_COLS))
-                    .zip(poison_plane.par_chunks_mut(STREAM_TILE_COLS))
+                    .par_chunks_mut(stream_tile)
+                    .zip(s_acc_buf.par_chunks_mut(stream_tile))
+                    .zip(s_prev_buf.par_chunks_mut(stream_tile))
+                    .zip(poison_plane.par_chunks_mut(stream_tile))
                     .enumerate()
                     .with_min_len(min_tiles)
                     .fold(
@@ -1895,10 +1940,10 @@ impl StreamingMassStreamfunctionState {
                 }
             } else {
                 for (t, (((a, b), c), d)) in p_prev_buf
-                    .chunks_mut(STREAM_TILE_COLS)
-                    .zip(s_acc_buf.chunks_mut(STREAM_TILE_COLS))
-                    .zip(s_prev_buf.chunks_mut(STREAM_TILE_COLS))
-                    .zip(poison_plane.chunks_mut(STREAM_TILE_COLS))
+                    .chunks_mut(stream_tile)
+                    .zip(s_acc_buf.chunks_mut(stream_tile))
+                    .zip(s_prev_buf.chunks_mut(stream_tile))
+                    .zip(poison_plane.chunks_mut(stream_tile))
                     .enumerate()
                 {
                     process_tile(t, a, b, c, d, psi_plane, cnt_plane);

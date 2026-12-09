@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use core::f64::consts::PI;
-use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result};
+use fullpos_core::{runtime_config, FullposError, FullposFloat, GaussianGridSpec, Result};
 use rayon::prelude::*;
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
@@ -2516,6 +2516,11 @@ impl MaskedPlanCache {
     pub fn clear(&self) {
         self.cache.clear();
     }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
 }
 
 static GLOBAL_MASKED_CACHE: OnceLock<MaskedPlanCache> = OnceLock::new();
@@ -2529,6 +2534,12 @@ pub fn global_masked_cache() -> &'static MaskedPlanCache {
 pub fn clear_masked_caches() {
     if let Some(cache) = GLOBAL_MASKED_CACHE.get() {
         cache.clear();
+    }
+}
+
+pub(crate) fn sync_masked_cache_limit() {
+    if let Some(cache) = GLOBAL_MASKED_CACHE.get() {
+        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
     }
 }
 

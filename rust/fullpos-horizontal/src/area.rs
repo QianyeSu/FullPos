@@ -21,37 +21,43 @@
 
 use rayon::prelude::*;
 
-use fullpos_core::{FullposError, HealpixGridSpec, HealpixOrder, Result};
+use fullpos_core::{runtime_config, FullposError, HealpixGridSpec, HealpixOrder, Result};
 
 use crate::plan::{should_parallelize, validate_batch_and_mask};
 pub use crate::vector::ZeroAllocFloat;
 
-const LAT_TOL: f64 = 1.0e-11;
-const LON_TOL: f64 = 1.0e-11;
-const SEAM_TOL: f64 = 1.0e-9;
-
-/// Normalize a longitude in degrees to `[0.0, 360.0)`.
 #[inline]
-pub fn wrap_lon_0_360(lon_deg: f64) -> f64 {
+fn wrap_lon_0_360_tol(lon_deg: f64, lon_tol: f64) -> f64 {
     let mut x = lon_deg.rem_euclid(360.0);
-    if x >= 360.0 - LON_TOL || x.abs() <= LON_TOL {
+    if x >= 360.0 - lon_tol || x.abs() <= lon_tol {
         x = 0.0;
     }
     x
 }
 
-/// Normalize a longitude in degrees into `[west, west + 360.0)`.
 #[inline]
-pub fn wrap_lon_from_west(lon_deg: f64, west: f64) -> f64 {
+fn wrap_lon_from_west_tol(lon_deg: f64, west: f64, lon_tol: f64) -> f64 {
     let mut d = (lon_deg - west).rem_euclid(360.0);
-    if d >= 360.0 - LON_TOL || d.abs() <= LON_TOL {
+    if d >= 360.0 - lon_tol || d.abs() <= lon_tol {
         d = 0.0;
     }
     let mut out = west + d;
-    if out.abs() <= LON_TOL {
+    if out.abs() <= lon_tol {
         out = 0.0;
     }
     out
+}
+
+/// Normalize a longitude in degrees to `[0.0, 360.0)`.
+#[inline]
+pub fn wrap_lon_0_360(lon_deg: f64) -> f64 {
+    wrap_lon_0_360_tol(lon_deg, runtime_config::area_lon_tol())
+}
+
+/// Normalize a longitude in degrees into `[west, west + 360.0)`.
+#[inline]
+pub fn wrap_lon_from_west(lon_deg: f64, west: f64) -> f64 {
+    wrap_lon_from_west_tol(lon_deg, west, runtime_config::area_lon_tol())
 }
 
 /// Vectorized longitude wrapping into `[west, west + 360.0)`.
@@ -66,12 +72,13 @@ pub fn wrap_longitudes_into(lons: &[f64], west: f64) -> Result<Vec<f64>> {
     if n == 0 {
         return Ok(out);
     }
+    let lon_tol = runtime_config::area_lon_tol();
     if should_parallelize(n) {
         out.par_iter_mut()
             .zip(lons.par_iter())
             .for_each(|(dst, &lon)| {
                 *dst = if lon.is_finite() {
-                    wrap_lon_from_west(lon, west)
+                    wrap_lon_from_west_tol(lon, west, lon_tol)
                 } else {
                     lon
                 };
@@ -79,7 +86,7 @@ pub fn wrap_longitudes_into(lons: &[f64], west: f64) -> Result<Vec<f64>> {
     } else {
         for (dst, &lon) in out.iter_mut().zip(lons.iter()) {
             *dst = if lon.is_finite() {
-                wrap_lon_from_west(lon, west)
+                wrap_lon_from_west_tol(lon, west, lon_tol)
             } else {
                 lon
             };
@@ -113,14 +120,17 @@ impl AreaBox {
                 "area bounds must be finite, got ({north}, {west}, {south}, {east})"
             )));
         }
-        if south < -90.0 - SEAM_TOL || north > 90.0 + SEAM_TOL {
+        let lat_tol = runtime_config::area_lat_tol();
+        let lon_tol = runtime_config::area_lon_tol();
+        let seam_tol = runtime_config::area_seam_tol();
+        if south < -90.0 - seam_tol || north > 90.0 + seam_tol {
             return Err(FullposError::InvalidArgument(format!(
                 "area latitudes must lie within [-90, 90], got south={south}, north={north}"
             )));
         }
         let north = north.clamp(-90.0, 90.0);
         let south = south.clamp(-90.0, 90.0);
-        if north < south - LAT_TOL {
+        if north < south - lat_tol {
             return Err(FullposError::InvalidArgument(format!(
                 "area north ({north}) must be >= south ({south})"
             )));
@@ -128,14 +138,14 @@ impl AreaBox {
         let north = north.max(south);
 
         let raw_diff = east - west;
-        let is_full_lon = raw_diff >= 360.0 - SEAM_TOL;
+        let is_full_lon = raw_diff >= 360.0 - seam_tol;
         let span_lon = if is_full_lon {
             360.0
         } else if raw_diff >= 0.0 {
             raw_diff
         } else {
             let mut rem = raw_diff.rem_euclid(360.0);
-            if rem >= 360.0 - LON_TOL {
+            if rem >= 360.0 - lon_tol {
                 rem = 0.0;
             }
             rem
@@ -151,32 +161,42 @@ impl AreaBox {
         })
     }
 
-    /// Return `true` when `lat` lies inside `[south, north]` (within floating-point tolerance).
     #[inline]
-    pub fn contains_lat(&self, lat: f64) -> bool {
-        lat.is_finite() && lat >= self.south - LAT_TOL && lat <= self.north + LAT_TOL
+    fn contains_lat_tol(&self, lat: f64, lat_tol: f64) -> bool {
+        lat.is_finite() && lat >= self.south - lat_tol && lat <= self.north + lat_tol
     }
 
-    /// Return `Some(lon_unwrapped)` in `[west, west + span_lon]` if `lon` lies inside
-    /// the eastward `[west, east]` span, or `None` otherwise.
     #[inline]
-    pub fn map_lon(&self, lon: f64) -> Option<f64> {
+    fn map_lon_tol(&self, lon: f64, lon_tol: f64) -> Option<f64> {
         if !lon.is_finite() {
             return None;
         }
         let mut d = (lon - self.west).rem_euclid(360.0);
-        if d >= 360.0 - LON_TOL || d.abs() <= LON_TOL {
+        if d >= 360.0 - lon_tol || d.abs() <= lon_tol {
             d = 0.0;
         }
-        if self.is_full_lon || d <= self.span_lon + LON_TOL {
+        if self.is_full_lon || d <= self.span_lon + lon_tol {
             let mut out = self.west + d;
-            if out.abs() <= LON_TOL {
+            if out.abs() <= lon_tol {
                 out = 0.0;
             }
             Some(out)
         } else {
             None
         }
+    }
+
+    /// Return `true` when `lat` lies inside `[south, north]` (within floating-point tolerance).
+    #[inline]
+    pub fn contains_lat(&self, lat: f64) -> bool {
+        self.contains_lat_tol(lat, runtime_config::area_lat_tol())
+    }
+
+    /// Return `Some(lon_unwrapped)` in `[west, west + span_lon]` if `lon` lies inside
+    /// the eastward `[west, east]` span, or `None` otherwise.
+    #[inline]
+    pub fn map_lon(&self, lon: f64) -> Option<f64> {
+        self.map_lon_tol(lon, runtime_config::area_lon_tol())
     }
 
     /// Return `true` if `(lat, lon)` falls inside this bounding box.
@@ -232,7 +252,7 @@ fn build_contiguous_runs(indices: &[usize]) -> Vec<(usize, usize)> {
 }
 
 #[inline]
-fn has_duplicate_cyclic_seam(lons: &[f64]) -> bool {
+fn has_duplicate_cyclic_seam(lons: &[f64], lon_tol: f64, seam_tol: f64) -> bool {
     let n = lons.len();
     if n < 2 {
         return false;
@@ -241,8 +261,8 @@ fn has_duplicate_cyclic_seam(lons: &[f64]) -> bool {
     let last = lons[n - 1];
     first.is_finite()
         && last.is_finite()
-        && (last - first).abs() > 360.0 - SEAM_TOL
-        && (wrap_lon_0_360(first) - wrap_lon_0_360(last)).abs() < SEAM_TOL
+        && (last - first).abs() > 360.0 - seam_tol
+        && (wrap_lon_0_360_tol(first, lon_tol) - wrap_lon_0_360_tol(last, lon_tol)).abs() < seam_tol
 }
 
 /// Resolve `O(nlat + nlon)` indices, contiguous runs, and output coordinates for a regular 2D crop.
@@ -257,10 +277,14 @@ pub fn plan_regular_2d_crop(
         ));
     }
 
+    let lat_tol = runtime_config::area_lat_tol();
+    let lon_tol = runtime_config::area_lon_tol();
+    let seam_tol = runtime_config::area_seam_tol();
+
     let mut lat_indices = Vec::new();
     let mut out_lats = Vec::new();
     for (i, &lat) in lats.iter().enumerate() {
-        if area.contains_lat(lat) {
+        if area.contains_lat_tol(lat, lat_tol) {
             lat_indices.push(i);
             out_lats.push(lat);
         }
@@ -273,15 +297,16 @@ pub fn plan_regular_2d_crop(
     }
 
     let nlon = lons.len();
-    let dup_seam = has_duplicate_cyclic_seam(lons);
+    let dup_seam = has_duplicate_cyclic_seam(lons, lon_tol, seam_tol);
     let preserve_dup_seam = dup_seam
         && area.is_full_lon
-        && (wrap_lon_0_360(lons[0]) - wrap_lon_0_360(area.west)).abs() < SEAM_TOL
+        && (wrap_lon_0_360_tol(lons[0], lon_tol) - wrap_lon_0_360_tol(area.west, lon_tol)).abs()
+            < seam_tol
         && lons[nlon - 1] > lons[0];
 
     let (lon_indices, out_lons) = if preserve_dup_seam {
         let idx: Vec<usize> = (0..nlon).collect();
-        let first_wrapped = wrap_lon_from_west(lons[0], area.west);
+        let first_wrapped = wrap_lon_from_west_tol(lons[0], area.west, lon_tol);
         let vals: Vec<f64> = lons
             .iter()
             .enumerate()
@@ -289,7 +314,7 @@ pub fn plan_regular_2d_crop(
                 if k + 1 == nlon {
                     first_wrapped + 360.0
                 } else {
-                    wrap_lon_from_west(lon, area.west)
+                    wrap_lon_from_west_tol(lon, area.west, lon_tol)
                 }
             })
             .collect();
@@ -298,7 +323,7 @@ pub fn plan_regular_2d_crop(
         let effective_nlon = if dup_seam { nlon - 1 } else { nlon };
         let mut pairs: Vec<(usize, f64)> = Vec::with_capacity(effective_nlon);
         for (j, &lon) in lons[..effective_nlon].iter().enumerate() {
-            if let Some(lon_out) = area.map_lon(lon) {
+            if let Some(lon_out) = area.map_lon_tol(lon, lon_tol) {
                 pairs.push((j, lon_out));
             }
         }
@@ -324,7 +349,7 @@ pub fn plan_regular_2d_crop(
             if min_pos > 0 {
                 pairs.rotate_left(min_pos);
             }
-            let is_monotonic = pairs.windows(2).all(|w| w[0].1 <= w[1].1 + LON_TOL);
+            let is_monotonic = pairs.windows(2).all(|w| w[0].1 <= w[1].1 + lon_tol);
             if !is_monotonic {
                 pairs.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             }
@@ -456,13 +481,15 @@ pub fn roll_regular_longitude_batch<T: ZeroAllocFloat>(
     }
     validate_outer_batch(values, n_outer, nlat * nlon, "roll_regular_longitude_batch")?;
 
-    let dup_seam = has_duplicate_cyclic_seam(lons);
+    let lon_tol = runtime_config::area_lon_tol();
+    let seam_tol = runtime_config::area_seam_tol();
+    let dup_seam = has_duplicate_cyclic_seam(lons, lon_tol, seam_tol);
     let n_eff = if dup_seam { nlon - 1 } else { nlon };
 
     let mut pairs: Vec<(usize, f64)> = lons[..n_eff]
         .iter()
         .enumerate()
-        .map(|(j, &lon)| (j, wrap_lon_from_west(lon, target_west)))
+        .map(|(j, &lon)| (j, wrap_lon_from_west_tol(lon, target_west, lon_tol)))
         .collect();
 
     let is_descending = n_eff >= 2 && lons[n_eff - 1] < lons[0];
@@ -479,7 +506,7 @@ pub fn roll_regular_longitude_batch<T: ZeroAllocFloat>(
         pairs.rotate_left(min_pos);
     }
 
-    let is_monotonic = pairs.windows(2).all(|w| w[0].1 <= w[1].1 + LON_TOL);
+    let is_monotonic = pairs.windows(2).all(|w| w[0].1 <= w[1].1 + lon_tol);
     if !is_monotonic {
         pairs.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     }
@@ -573,18 +600,18 @@ pub struct ReducedGaussianCropPlan {
 }
 
 #[inline]
-fn canonical_ring_k_start(n: usize, dlon: f64, west: f64) -> usize {
-    let w0 = wrap_lon_0_360(west);
-    let mut k = (((w0 - LON_TOL) / dlon).ceil().max(0.0) as usize) % n;
+fn canonical_ring_k_start(n: usize, dlon: f64, west: f64, lon_tol: f64) -> usize {
+    let w0 = wrap_lon_0_360_tol(west, lon_tol);
+    let mut k = (((w0 - lon_tol) / dlon).ceil().max(0.0) as usize) % n;
     let d_curr = ((k as f64) * dlon - west).rem_euclid(360.0);
-    let d_curr = if d_curr >= 360.0 - LON_TOL {
+    let d_curr = if d_curr >= 360.0 - lon_tol {
         0.0
     } else {
         d_curr
     };
     let k_prev = (k + n - 1) % n;
     let d_prev = ((k_prev as f64) * dlon - west).rem_euclid(360.0);
-    let d_prev = if d_prev >= 360.0 - LON_TOL {
+    let d_prev = if d_prev >= 360.0 - lon_tol {
         0.0
     } else {
         d_prev
@@ -594,7 +621,7 @@ fn canonical_ring_k_start(n: usize, dlon: f64, west: f64) -> usize {
     } else {
         let k_next = (k + 1) % n;
         let d_next = ((k_next as f64) * dlon - west).rem_euclid(360.0);
-        let d_next = if d_next >= 360.0 - LON_TOL {
+        let d_next = if d_next >= 360.0 - lon_tol {
             0.0
         } else {
             d_next
@@ -611,33 +638,34 @@ fn resolve_canonical_ring_run(
     n: usize,
     k0_shift: usize,
     area: &AreaBox,
+    lon_tol: f64,
 ) -> Option<(usize, usize, f64)> {
     let dlon = 360.0 / (n as f64);
-    let k_canon = canonical_ring_k_start(n, dlon, area.west);
+    let k_canon = canonical_ring_k_start(n, dlon, area.west, lon_tol);
     let first_lon = (k_canon as f64) * dlon;
-    let lon_first_out = area.map_lon(first_lon)?;
+    let lon_first_out = area.map_lon_tol(first_lon, lon_tol)?;
 
     let mut count = if area.is_full_lon {
         n
     } else {
         let mut d0 = (first_lon - area.west).rem_euclid(360.0);
-        if d0 >= 360.0 - LON_TOL || d0.abs() <= LON_TOL {
+        if d0 >= 360.0 - lon_tol || d0.abs() <= lon_tol {
             d0 = 0.0;
         }
-        let rem = (area.span_lon + LON_TOL - d0).max(0.0);
+        let rem = (area.span_lon + lon_tol - d0).max(0.0);
         (1 + (rem / dlon).floor() as usize).min(n)
     };
 
     while count > 0
         && area
-            .map_lon((((k_canon + count - 1) % n) as f64) * dlon)
+            .map_lon_tol((((k_canon + count - 1) % n) as f64) * dlon, lon_tol)
             .is_none()
     {
         count -= 1;
     }
     while count < n
         && area
-            .map_lon((((k_canon + count) % n) as f64) * dlon)
+            .map_lon_tol((((k_canon + count) % n) as f64) * dlon, lon_tol)
             .is_some()
     {
         count += 1;
@@ -673,6 +701,9 @@ pub fn plan_reduced_gaussian_crop(
         }
     }
 
+    let lat_tol = runtime_config::area_lat_tol();
+    let lon_tol = runtime_config::area_lon_tol();
+
     let mut rows = Vec::new();
     let mut pl_out = Vec::new();
     let mut src_offset = 0usize;
@@ -685,17 +716,17 @@ pub fn plan_reduced_gaussian_crop(
             )));
         }
         let lat = ring_lats[j];
-        if area.contains_lat(lat) {
+        if area.contains_lat_tol(lat, lat_tol) {
             let dlon = 360.0 / (n as f64);
             let k0_shift = match ring_first_lons {
                 Some(first_lons) => {
-                    let w = wrap_lon_0_360(first_lons[j]);
+                    let w = wrap_lon_0_360_tol(first_lons[j], lon_tol);
                     (w / dlon).round() as usize % n
                 }
                 None => 0,
             };
             if let Some((buf_start, count, lon_first_out)) =
-                resolve_canonical_ring_run(n, k0_shift, &area)
+                resolve_canonical_ring_run(n, k0_shift, &area, lon_tol)
             {
                 rows.push(ReducedGaussianCropRow {
                     src_ring_idx: j,
@@ -751,6 +782,9 @@ pub fn plan_reduced_subgrid_crop(
             ),
         ));
     }
+    let lat_tol = runtime_config::area_lat_tol();
+    let lon_tol = runtime_config::area_lon_tol();
+
     let mut rows = Vec::new();
     let mut pl_out = Vec::new();
     let mut src_offset = 0usize;
@@ -765,11 +799,11 @@ pub fn plan_reduced_subgrid_crop(
         let lat = ring_lats[j];
         let dlon = ring_dlons[j];
         let lon0 = ring_first_lons[j];
-        if area.contains_lat(lat) {
+        if area.contains_lat_tol(lat, lat_tol) {
             let mut matched: Vec<(usize, f64)> = Vec::new();
             for k in 0..n {
                 let lon = lon0 + (k as f64) * dlon;
-                if let Some(lon_out) = area.map_lon(lon) {
+                if let Some(lon_out) = area.map_lon_tol(lon, lon_tol) {
                     matched.push((k, lon_out));
                 }
             }
@@ -911,11 +945,12 @@ pub fn materialize_reduced_gaussian_crop_coords(
         return (out_lats, out_lons);
     }
 
+    let lon_tol = runtime_config::area_lon_tol();
     let fill_row = |r: &ReducedGaussianCropRow, dlat: &mut [f64], dlon: &mut [f64]| {
         dlat.fill(r.lat_deg);
         for (k, slot) in dlon.iter_mut().enumerate() {
             let mut val = r.out_lon_first + (k as f64) * r.dlon_deg;
-            if val.abs() <= LON_TOL {
+            if val.abs() <= lon_tol {
                 val = 0.0;
             }
             *slot = val;
@@ -986,6 +1021,7 @@ pub fn shift_reduced_gaussian_longitude_batch<T: ZeroAllocFloat>(
         out_first_lon: f64,
     }
 
+    let lon_tol = runtime_config::area_lon_tol();
     let mut rings = Vec::with_capacity(pl.len());
     let mut offset = 0usize;
     for (j, &n) in pl.iter().enumerate() {
@@ -996,12 +1032,14 @@ pub fn shift_reduced_gaussian_longitude_batch<T: ZeroAllocFloat>(
         }
         let dlon = 360.0 / (n as f64);
         let k0 = match ring_first_lons {
-            Some(first_lons) => (wrap_lon_0_360(first_lons[j]) / dlon).round() as usize % n,
+            Some(first_lons) => {
+                (wrap_lon_0_360_tol(first_lons[j], lon_tol) / dlon).round() as usize % n
+            }
             None => 0,
         };
-        let k1 = canonical_ring_k_start(n, dlon, target_west);
+        let k1 = canonical_ring_k_start(n, dlon, target_west, lon_tol);
         let shift = (k1 + n - k0) % n;
-        let out_first_lon = wrap_lon_from_west((k1 as f64) * dlon, target_west);
+        let out_first_lon = wrap_lon_from_west_tol((k1 as f64) * dlon, target_west, lon_tol);
         rings.push(ShiftRing {
             row_offset: offset,
             n,
@@ -1072,7 +1110,7 @@ pub fn shift_reduced_gaussian_longitude_batch<T: ZeroAllocFloat>(
         let fill_ring_lons = |r: &ShiftRing, dst: &mut [f64]| {
             for (k, slot) in dst.iter_mut().enumerate() {
                 let mut val = r.out_first_lon + (k as f64) * r.dlon;
-                if val.abs() <= LON_TOL {
+                if val.abs() <= lon_tol {
                     val = 0.0;
                 }
                 *slot = val;
@@ -1125,6 +1163,9 @@ pub fn plan_indexed_1d_crop(
         ));
     }
 
+    let lat_tol = runtime_config::area_lat_tol();
+    let lon_tol = runtime_config::area_lon_tol();
+
     let (indices, out_lats, out_lons) = if should_parallelize(n) {
         const CHUNK: usize = 4_096;
         let chunks: Vec<(Vec<usize>, Vec<f64>, Vec<f64>)> = lats
@@ -1137,8 +1178,8 @@ pub fn plan_indexed_1d_crop(
                 let mut lts = Vec::new();
                 let mut lns = Vec::new();
                 for (k, (&lat, &lon)) in lat_c.iter().zip(lon_c.iter()).enumerate() {
-                    if area.contains_lat(lat) {
-                        if let Some(lon_out) = area.map_lon(lon) {
+                    if area.contains_lat_tol(lat, lat_tol) {
+                        if let Some(lon_out) = area.map_lon_tol(lon, lon_tol) {
                             idxs.push(base + k);
                             lts.push(lat);
                             lns.push(lon_out);
@@ -1163,8 +1204,8 @@ pub fn plan_indexed_1d_crop(
         let mut lts = Vec::new();
         let mut lns = Vec::new();
         for (k, (&lat, &lon)) in lats.iter().zip(lons.iter()).enumerate() {
-            if area.contains_lat(lat) {
-                if let Some(lon_out) = area.map_lon(lon) {
+            if area.contains_lat_tol(lat, lat_tol) {
+                if let Some(lon_out) = area.map_lon_tol(lon, lon_tol) {
                     idxs.push(k);
                     lts.push(lat);
                     lns.push(lon_out);
@@ -1191,6 +1232,8 @@ pub fn plan_healpix_crop(
     area: AreaBox,
 ) -> Result<(Vec<usize>, Vec<f64>, Vec<f64>)> {
     let spec = HealpixGridSpec::new(nside, order)?;
+    let lat_tol = runtime_config::area_lat_tol();
+    let lon_tol = runtime_config::area_lon_tol();
 
     let (indices, out_lats, out_lons) = match order {
         HealpixOrder::Ring => {
@@ -1199,7 +1242,7 @@ pub fn plan_healpix_crop(
             let mut lns = Vec::new();
             for j in 0..spec.nrings {
                 let lat_deg = spec.ring_lat_rad(j).to_degrees();
-                if !area.contains_lat(lat_deg) {
+                if !area.contains_lat_tol(lat_deg, lat_tol) {
                     continue;
                 }
                 let nlon = spec.ring_nlon(j);
@@ -1208,7 +1251,7 @@ pub fn plan_healpix_crop(
                 let lon0_deg = spec.ring_lon0_rad(j).to_degrees();
                 for k in 0..nlon {
                     let lon_deg = lon0_deg + (k as f64) * step_deg;
-                    if let Some(lon_out) = area.map_lon(lon_deg) {
+                    if let Some(lon_out) = area.map_lon_tol(lon_deg, lon_tol) {
                         idxs.push(base + k);
                         lts.push(lat_deg);
                         lns.push(lon_out);
@@ -1234,8 +1277,10 @@ pub fn plan_healpix_crop(
                             let rpix = spec.nest_to_ring(ipix);
                             let (_, _, lat_rad, lon_rad) = spec.ring_pix_coords(rpix);
                             let lat_deg = lat_rad.to_degrees();
-                            if area.contains_lat(lat_deg) {
-                                if let Some(lon_out) = area.map_lon(lon_rad.to_degrees()) {
+                            if area.contains_lat_tol(lat_deg, lat_tol) {
+                                if let Some(lon_out) =
+                                    area.map_lon_tol(lon_rad.to_degrees(), lon_tol)
+                                {
                                     idxs.push(ipix);
                                     lts.push(lat_deg);
                                     lns.push(lon_out);
@@ -1263,8 +1308,8 @@ pub fn plan_healpix_crop(
                     let rpix = spec.nest_to_ring(ipix);
                     let (_, _, lat_rad, lon_rad) = spec.ring_pix_coords(rpix);
                     let lat_deg = lat_rad.to_degrees();
-                    if area.contains_lat(lat_deg) {
-                        if let Some(lon_out) = area.map_lon(lon_rad.to_degrees()) {
+                    if area.contains_lat_tol(lat_deg, lat_tol) {
+                        if let Some(lon_out) = area.map_lon_tol(lon_rad.to_degrees(), lon_tol) {
                             idxs.push(ipix);
                             lts.push(lat_deg);
                             lns.push(lon_out);
@@ -1425,6 +1470,9 @@ pub fn plan_2d_bbox_crop(
         ));
     }
 
+    let lat_tol = runtime_config::area_lat_tol();
+    let lon_tol = runtime_config::area_lon_tol();
+
     let mut row_any = vec![false; ny];
     let mut col_any = vec![false; nx];
     let mut full_inside = vec![false; npts];
@@ -1440,7 +1488,8 @@ pub fn plan_2d_bbox_crop(
                 let lon_row = &lons_2d[off..off + nx];
                 let mut any = false;
                 for i in 0..nx {
-                    let ok = area.contains(lat_row[i], lon_row[i]);
+                    let ok = area.contains_lat_tol(lat_row[i], lat_tol)
+                        && area.map_lon_tol(lon_row[i], lon_tol).is_some();
                     dst_row[i] = ok;
                     any |= ok;
                 }
@@ -1459,7 +1508,8 @@ pub fn plan_2d_bbox_crop(
             let off = j * nx;
             let mut any = false;
             for (i, c_flag) in col_any.iter_mut().enumerate() {
-                let ok = area.contains(lats_2d[off + i], lons_2d[off + i]);
+                let ok = area.contains_lat_tol(lats_2d[off + i], lat_tol)
+                    && area.map_lon_tol(lons_2d[off + i], lon_tol).is_some();
                 full_inside[off + i] = ok;
                 if ok {
                     any = true;

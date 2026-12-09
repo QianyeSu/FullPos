@@ -16,9 +16,12 @@
 //!   copies, and Rayon parallelization across fields/tiles when work >= `PAR_WORK_THRESHOLD`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{
+    runtime_config, FullposError, FullposFloat, GaussianGridSpec, Result, PAR_WORK_THRESHOLD,
+};
 use rayon::prelude::*;
 
 use crate::suhow::{
@@ -34,9 +37,6 @@ pub const DEFAULT_PUNDEF: f64 = 1.0e20;
 
 /// Maximum cached plans per kind (regular / halo) in [`HorizontalPlanCache`].
 pub const MAX_CACHED_PLANS: usize = 8;
-
-/// Chunk size for target-point parallel tiling on single/few-field workloads.
-const TARGET_TILE_SIZE: usize = 4_096;
 
 /// Target latitude rows per Rayon parallel strip for separable single/few-field execution.
 /// Keeps ~3x–6x rolling zonal ring reuse inside each strip while feeding all CPU cores
@@ -992,6 +992,7 @@ impl RegularHorizontalPlan {
     ) -> RegularPlanKernel {
         let n_targets = target_lats.len();
         let use_par = should_parallelize(n_targets);
+        let target_tile = runtime_config::horizontal_target_tile_size();
         match method {
             InterpolationMethod::Bilinear => {
                 let mut indices = vec![[0_u32; 4]; n_targets];
@@ -1017,11 +1018,11 @@ impl RegularHorizontalPlan {
                 };
                 if use_par {
                     indices
-                        .par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(weights.par_chunks_mut(TARGET_TILE_SIZE))
+                        .par_chunks_mut(target_tile)
+                        .zip(weights.par_chunks_mut(target_tile))
                         .enumerate()
                         .for_each(|(chunk_idx, (idx_c, w_c))| {
-                            let base = chunk_idx * TARGET_TILE_SIZE;
+                            let base = chunk_idx * target_tile;
                             for k in 0..idx_c.len() {
                                 let (idx, w) = fill_pt(base + k);
                                 idx_c[k] = idx;
@@ -1063,11 +1064,11 @@ impl RegularHorizontalPlan {
                 };
                 if use_par {
                     indices
-                        .par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(weights.par_chunks_mut(TARGET_TILE_SIZE))
+                        .par_chunks_mut(target_tile)
+                        .zip(weights.par_chunks_mut(target_tile))
                         .enumerate()
                         .for_each(|(chunk_idx, (idx_c, w_c))| {
-                            let base = chunk_idx * TARGET_TILE_SIZE;
+                            let base = chunk_idx * target_tile;
                             for k in 0..idx_c.len() {
                                 let (idx, w) = fill_pt(base + k);
                                 idx_c[k] = idx;
@@ -1091,11 +1092,11 @@ impl RegularHorizontalPlan {
                 };
                 if use_par {
                     indices
-                        .par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(weights.par_chunks_mut(TARGET_TILE_SIZE))
+                        .par_chunks_mut(target_tile)
+                        .zip(weights.par_chunks_mut(target_tile))
                         .enumerate()
                         .for_each(|(chunk_idx, (idx_c, w_c))| {
-                            let base = chunk_idx * TARGET_TILE_SIZE;
+                            let base = chunk_idx * target_tile;
                             for k in 0..idx_c.len() {
                                 let (idx, w) = fill_pt(base + k);
                                 idx_c[k] = idx;
@@ -1340,9 +1341,10 @@ impl RegularHorizontalPlan {
             }
             RegularPlanKernel::UnstructuredBilinear { indices, weights } => {
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
-                        .zip(weights.par_chunks(TARGET_TILE_SIZE))
+                    let target_tile = runtime_config::horizontal_target_tile_size();
+                    out.par_chunks_mut(target_tile)
+                        .zip(indices.par_chunks(target_tile))
+                        .zip(weights.par_chunks(target_tile))
                         .for_each(|((o_c, i_c), w_c)| {
                             for k in 0..o_c.len() {
                                 o_c[k] = eval_bilinear_stencil(src, &i_c[k], &w_c[k]);
@@ -1356,9 +1358,10 @@ impl RegularHorizontalPlan {
             }
             RegularPlanKernel::UnstructuredQuadratic12 { indices, weights } => {
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
-                        .zip(weights.par_chunks(TARGET_TILE_SIZE))
+                    let target_tile = runtime_config::horizontal_target_tile_size();
+                    out.par_chunks_mut(target_tile)
+                        .zip(indices.par_chunks(target_tile))
+                        .zip(weights.par_chunks(target_tile))
                         .for_each(|((o_c, i_c), w_c)| {
                             for k in 0..o_c.len() {
                                 o_c[k] = eval_quadratic12_stencil(src, &i_c[k], &w_c[k], mono);
@@ -1372,9 +1375,10 @@ impl RegularHorizontalPlan {
             }
             RegularPlanKernel::UnstructuredCubicQm { indices, weights } => {
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
-                        .zip(weights.par_chunks(TARGET_TILE_SIZE))
+                    let target_tile = runtime_config::horizontal_target_tile_size();
+                    out.par_chunks_mut(target_tile)
+                        .zip(indices.par_chunks(target_tile))
+                        .zip(weights.par_chunks(target_tile))
                         .for_each(|((o_c, i_c), w_c)| {
                             for k in 0..o_c.len() {
                                 o_c[k] = eval_cubic_qm_stencil(src, &i_c[k], &w_c[k]);
@@ -1388,8 +1392,9 @@ impl RegularHorizontalPlan {
             }
             RegularPlanKernel::UnstructuredWeno { points } => {
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(points.par_chunks(TARGET_TILE_SIZE))
+                    let target_tile = runtime_config::horizontal_target_tile_size();
+                    out.par_chunks_mut(target_tile)
+                        .zip(points.par_chunks(target_tile))
                         .for_each(|(o_c, p_c)| {
                             for k in 0..o_c.len() {
                                 o_c[k] = eval_unstructured_weno_point(src, &p_c[k]);
@@ -2584,11 +2589,12 @@ impl HaloHorizontalPlan {
             };
 
             if should_parallelize(n_targets) {
-                let chunk_elems = TARGET_TILE_SIZE * stencil_len;
+                let target_tile = runtime_config::horizontal_target_tile_size();
+                let chunk_elems = target_tile * stencil_len;
                 stencils
                     .par_chunks_mut(chunk_elems)
                     .enumerate()
-                    .for_each(|(c_idx, slice)| fill_chunk(c_idx * TARGET_TILE_SIZE, slice));
+                    .for_each(|(c_idx, slice)| fill_chunk(c_idx * target_tile, slice));
             } else {
                 fill_chunk(0, &mut stencils);
             }
@@ -2726,8 +2732,9 @@ impl HaloHorizontalPlan {
                     _ => unreachable!(),
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(stencils.par_chunks(TARGET_TILE_SIZE * slen))
+                    let target_tile = runtime_config::horizontal_target_tile_size();
+                    out.par_chunks_mut(target_tile)
+                        .zip(stencils.par_chunks(target_tile * slen))
                         .for_each(|(o_c, s_c)| eval_chunk(o_c, s_c));
                 } else {
                     eval_chunk(out, stencils);
@@ -2811,21 +2818,40 @@ impl<K, V> Default for LruInner<K, V> {
 /// Generic thread-safe bounded-LRU plan cache shared across horizontal engines.
 #[derive(Debug)]
 pub(crate) struct BoundedLruCache<K, V> {
-    max_entries: usize,
+    max_entries: AtomicUsize,
     inner: Mutex<LruInner<K, V>>,
 }
 
 impl<K, V> Default for BoundedLruCache<K, V> {
     fn default() -> Self {
-        Self::new(MAX_CACHED_PLANS)
+        Self::new(runtime_config::horizontal_plan_cache_size())
     }
 }
 
 impl<K, V> BoundedLruCache<K, V> {
     pub(crate) fn new(max_entries: usize) -> Self {
         Self {
-            max_entries: max_entries.max(1),
+            max_entries: AtomicUsize::new(max_entries.max(1)),
             inner: Mutex::new(LruInner::default()),
+        }
+    }
+
+    pub fn set_max_entries(&self, max_entries: usize) {
+        let cap = max_entries.max(1);
+        self.max_entries.store(cap, Ordering::Relaxed);
+        if let Ok(mut guard) = self.inner.lock() {
+            while guard.entries.len() > cap {
+                if let Some((evict_idx, _)) = guard
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used)
+                {
+                    guard.entries.swap_remove(evict_idx);
+                } else {
+                    break;
+                }
+            }
         }
     }
 
@@ -2869,7 +2895,8 @@ impl<K, V> BoundedLruCache<K, V> {
                 existing.last_used = tick;
                 return Arc::clone(&existing.value);
             }
-            if guard.entries.len() >= self.max_entries {
+            let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+            while guard.entries.len() >= cap {
                 if let Some((evict_idx, _)) = guard
                     .entries
                     .iter()
@@ -2877,6 +2904,8 @@ impl<K, V> BoundedLruCache<K, V> {
                     .min_by_key(|(_, e)| e.last_used)
                 {
                     guard.entries.swap_remove(evict_idx);
+                } else {
+                    break;
                 }
             }
             guard.entries.push(LruEntry {
@@ -2941,6 +2970,20 @@ impl HorizontalPlanCache {
     /// Create an empty bounded LRU plan cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an empty bounded LRU plan cache retaining at most `max_entries` per kind.
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            regular: BoundedLruCache::new(max_entries),
+            halo: BoundedLruCache::new(max_entries),
+        }
+    }
+
+    /// Update the maximum cached entries per kind and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.regular.set_max_entries(max_entries);
+        self.halo.set_max_entries(max_entries);
     }
 
     /// Return the current number of cached regular and halo plans `(regular_count, halo_count)`.
@@ -3185,6 +3228,28 @@ pub fn clear_caches() {
     crate::nabla::clear_nabla_caches();
     crate::ocean_cgrid::clear_cgrid_caches();
 }
+
+/// Synchronize all already-initialized horizontal cache capacity limits from [`runtime_config`].
+pub fn sync_cache_limits() {
+    if let Some(cache) = GLOBAL_HORIZONTAL_CACHE.get() {
+        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
+    }
+    crate::masked::sync_masked_cache_limit();
+    crate::conservative::sync_conservative_cache_limit();
+    crate::conservative_2nd::sync_conservative_2nd_cache_limit();
+    crate::conservative_fct::sync_conservative_fct_cache_limit();
+    crate::gridbox_stats::sync_gridbox_stats_cache_limit();
+    crate::cubed_sphere::sync_cubed_sphere_cache_limit();
+    crate::healpix::sync_healpix_cache_limit();
+    crate::knn::sync_knn_cache_limit();
+    crate::voronoi::sync_voronoi_cache_limit();
+    crate::fe::sync_fe_cache_limit();
+    crate::nabla::sync_nabla_cache_limit();
+    crate::ocean_cgrid::sync_cgrid_cache_limit();
+}
+
+#[cfg(test)]
+pub(crate) static RUNTIME_CONFIG_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// High-level single-field regular horizontal interpolation (`SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12`).
 pub fn horizontal_regular_kernel<T: FullposFloat>(
@@ -3488,4 +3553,38 @@ pub fn horizontal_halo_kernel_batch_for_grid<T: FullposFloat>(
         kslwide,
     )?;
     plan.apply_batch(values, nfields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_lru_cache_set_max_entries_evicts_oldest() {
+        let cache = BoundedLruCache::new(4);
+        for k in 1..=4_u32 {
+            let _ = cache.get_or_build_with(k, || Ok(k * 10)).unwrap();
+        }
+        assert_eq!(cache.len(), 4);
+
+        // Touch key 1 so key 2 becomes the least-recently-used entry.
+        let hit = cache.get_by(|&k| k == 1).unwrap();
+        assert_eq!(*hit, 10);
+
+        cache.set_max_entries(2);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_by(|&k| k == 1).is_some());
+        assert!(cache.get_by(|&k| k == 4).is_some());
+        assert!(cache.get_by(|&k| k == 2).is_none());
+        assert!(cache.get_by(|&k| k == 3).is_none());
+
+        // Growing the limit allows retaining more entries up to the new cap.
+        cache.set_max_entries(3);
+        let _ = cache.get_or_build_with(5, || Ok(50)).unwrap();
+        assert_eq!(cache.len(), 3);
+
+        // Zero clamps cleanly to 1.
+        cache.set_max_entries(0);
+        assert_eq!(cache.len(), 1);
+    }
 }

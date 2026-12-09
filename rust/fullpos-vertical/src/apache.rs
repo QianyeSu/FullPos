@@ -13,12 +13,14 @@
 //! `try_for_each_init` worker-reused scratch buffers, `ZeroAllocFloat` (`calloc`) outputs,
 //! zero full-grid intermediate pressure buffers, and zero `unsafe`.
 
-use fullpos_core::constants::{RATM, RDTDZ1, TOPPRES};
+use fullpos_core::constants::{RATM, RDTDZ1};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::column_integral::ZeroAllocFloat;
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::fast_math::{fast_exp_f64, fast_ln_f64};
 use crate::hydrostatic::{
     gpgeo_col, gphpre_col_with_prefix, gphpre_pressures_col_with_prefix, gprcp_point_with,
@@ -29,12 +31,7 @@ use crate::pp_chain::{
     ppt_col_blend_masked_with_tc, ppt_col_with_tc, ppuv_col, ppuv_col_blend_masked, PpBracketPoint,
     PpColTables,
 };
-use crate::targets::{
-    fpps_col_with_tc, fpview_col, fpview_weights, is_identity_hybrid_grid, VERTICAL_TILE_COLS,
-};
-
-/// Tile width along `n_inner` for strided `(n_outer, nlev, n_inner)` `APACHE` execution.
-const STRIDED_TILE_COLS: usize = 64;
+use crate::targets::{fpps_col_with_tc, fpview_col, fpview_weights, is_identity_hybrid_grid};
 
 /// Target vertical coordinate specification for OpenIFS CY49R1 `APACHE`.
 #[derive(Debug, Clone, Copy)]
@@ -129,7 +126,7 @@ pub fn fpps_terrain_ps_strided<T: FullposFloat>(
     source_orography: &[f64],
     target_orography: &[f64],
 ) -> Result<Vec<f64>> {
-    fpps_terrain_ps_strided_impl(
+    fpps_terrain_ps_strided_with_constants(
         t,
         q,
         n_outer,
@@ -140,7 +137,7 @@ pub fn fpps_terrain_ps_strided<T: FullposFloat>(
         ps,
         source_orography,
         target_orography,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -159,7 +156,7 @@ pub fn fpps_terrain_ps_strided_with_constants<T: FullposFloat>(
     target_orography: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         fpps_terrain_ps_strided_impl(
             t,
             q,
@@ -185,7 +182,7 @@ pub fn fpps_terrain_ps_strided_with_constants<T: FullposFloat>(
             ps,
             source_orography,
             target_orography,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -270,8 +267,12 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
         vdelb[k] = bk[k + 1] - bk[k];
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
-    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
+    let top_pressure = thermo.top_pressure();
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, true)?;
+    let strided_tile = fullpos_core::runtime_config::apache_strided_tile_cols();
+    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
 
     let mut out = vec![0.0_f64; ncol];
 
@@ -304,12 +305,12 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
         geoph: vec![0.0_f64; nlev + 1],
         geopf: vec![0.0_f64; nlev],
         tile_t: if n_inner > 1 {
-            vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+            vec![0.0_f64; strided_tile * nlev]
         } else {
             Vec::new()
         },
         tile_q: if n_inner > 1 && q.is_some() {
-            vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+            vec![0.0_f64; strided_tile * nlev]
         } else {
             Vec::new()
         },
@@ -329,6 +330,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             &vc,
             ps_j,
             has_zero_top,
+            top_pressure,
             true,
             &prefix,
             &mut s.presh,
@@ -393,14 +395,14 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
     if n_inner == 1 {
         let run_tile =
             |s: &mut FppsScratch, (tile_idx, chunk): (usize, &mut [f64])| -> Result<()> {
-                let col_start = tile_idx * VERTICAL_TILE_COLS;
+                let col_start = tile_idx * vertical_tile;
                 for (lj, dst) in chunk.iter_mut().enumerate() {
                     *dst = solve_col(s, col_start + lj, false, 0)?;
                 }
                 Ok(())
             };
         if should_parallelize(total_in) {
-            out.par_chunks_mut(VERTICAL_TILE_COLS)
+            out.par_chunks_mut(vertical_tile)
                 .enumerate()
                 .try_for_each_init(make_scratch, run_tile)?;
         } else {
@@ -412,12 +414,12 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
         return Ok(out);
     }
 
-    let tiles_per_outer = n_inner.div_ceil(STRIDED_TILE_COLS);
+    let tiles_per_outer = n_inner.div_ceil(strided_tile);
     let mut tile_jobs: Vec<(usize, usize, &mut [f64])> =
         Vec::with_capacity(n_outer * tiles_per_outer);
     for (o, out_outer) in out.chunks_exact_mut(n_inner).enumerate() {
-        for (t_idx, seg) in out_outer.chunks_mut(STRIDED_TILE_COLS).enumerate() {
-            tile_jobs.push((o, t_idx * STRIDED_TILE_COLS, seg));
+        for (t_idx, seg) in out_outer.chunks_mut(strided_tile).enumerate() {
+            tile_jobs.push((o, t_idx * strided_tile, seg));
         }
     }
 
@@ -521,6 +523,7 @@ impl ApacheScratch {
         enable_lescale: bool,
         is_strided: bool,
         per_col_targets: bool,
+        strided_tile: usize,
         thermo: C,
     ) -> Self {
         Self {
@@ -611,47 +614,47 @@ impl ApacheScratch {
                 Vec::new()
             },
             tile_t: if is_strided {
-                vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+                vec![0.0_f64; strided_tile * nlev]
             } else {
                 Vec::new()
             },
             tile_u: if is_strided && has_uv {
-                vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+                vec![0.0_f64; strided_tile * nlev]
             } else {
                 Vec::new()
             },
             tile_v: if is_strided && has_uv {
-                vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+                vec![0.0_f64; strided_tile * nlev]
             } else {
                 Vec::new()
             },
             tile_q: if is_strided && has_q {
-                vec![0.0_f64; STRIDED_TILE_COLS * nlev]
+                vec![0.0_f64; strided_tile * nlev]
             } else {
                 Vec::new()
             },
             tile_tgt: if is_strided && per_col_targets {
-                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+                vec![0.0_f64; strided_tile * nout]
             } else {
                 Vec::new()
             },
             tile_out_t: if is_strided {
-                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+                vec![0.0_f64; strided_tile * nout]
             } else {
                 Vec::new()
             },
             tile_out_u: if is_strided && has_uv {
-                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+                vec![0.0_f64; strided_tile * nout]
             } else {
                 Vec::new()
             },
             tile_out_v: if is_strided && has_uv {
-                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+                vec![0.0_f64; strided_tile * nout]
             } else {
                 Vec::new()
             },
             tile_out_q: if is_strided && has_q {
-                vec![0.0_f64; STRIDED_TILE_COLS * nout]
+                vec![0.0_f64; strided_tile * nout]
             } else {
                 Vec::new()
             },
@@ -864,8 +867,12 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
             nlev - 1
         };
 
-        s.tables_e
-            .fill_suffix_with_fast_ln(&s.zpesch, &s.zpescf, k_src_start);
+        s.tables_e.fill_suffix_with_fast_ln(
+            &s.zpesch,
+            &s.zpescf,
+            k_src_start,
+            thermo.top_pressure(),
+        );
 
         let ln_ratm = RATM.ln();
         let kap_bot = s.pkap1_col[nlev - 1];
@@ -974,8 +981,9 @@ fn split_strided_output_tiles<T>(
     n_outer: usize,
     nout: usize,
     n_inner: usize,
+    strided_tile: usize,
 ) -> Vec<(usize, usize, Vec<&mut [T]>)> {
-    let tiles_per_outer = n_inner.div_ceil(STRIDED_TILE_COLS);
+    let tiles_per_outer = n_inner.div_ceil(strided_tile);
     let mut all_tiles: Vec<(usize, usize, Vec<&mut [T]>)> =
         Vec::with_capacity(n_outer * tiles_per_outer);
     for (o, out_outer) in out.chunks_exact_mut(nout * n_inner).enumerate() {
@@ -983,12 +991,12 @@ fn split_strided_output_tiles<T>(
             .map(|_| Vec::with_capacity(nout))
             .collect();
         for row in out_outer.chunks_exact_mut(n_inner) {
-            for (t_idx, seg) in row.chunks_mut(STRIDED_TILE_COLS).enumerate() {
+            for (t_idx, seg) in row.chunks_mut(strided_tile).enumerate() {
                 tiles_for_o[t_idx].push(seg);
             }
         }
         for (t_idx, rows) in tiles_for_o.into_iter().enumerate() {
-            all_tiles.push((o, t_idx * STRIDED_TILE_COLS, rows));
+            all_tiles.push((o, t_idx * strided_tile, rows));
         }
     }
     all_tiles
@@ -1026,7 +1034,7 @@ pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
     pts2: Option<&[f64]>,
     config: ApacheConfig,
 ) -> Result<Apache927Result<T>> {
-    apache_remap_927_strided_impl(
+    apache_remap_927_strided_with_constants(
         n_outer,
         nlev,
         n_inner,
@@ -1046,7 +1054,7 @@ pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
         pts1,
         pts2,
         config,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -1075,7 +1083,7 @@ pub fn apache_remap_927_strided_with_constants<T: ZeroAllocFloat>(
     config: ApacheConfig,
     constants: &ThermodynamicConstants,
 ) -> Result<Apache927Result<T>> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         apache_remap_927_strided_impl(
             n_outer,
             nlev,
@@ -1119,7 +1127,7 @@ pub fn apache_remap_927_strided_with_constants<T: ZeroAllocFloat>(
             pts1,
             pts2,
             config,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -1363,12 +1371,14 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         vdelb[k] = bk[k + 1] - bk[k];
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
-    let has_zero_top_1 = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
-    let prefix_1 = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top_1, true)?;
+    let top_pressure = thermo.top_pressure();
+    let has_zero_top_1 = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
+    let prefix_1 =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top_1, top_pressure, true)?;
     let has_zero_top_e = if config.enable_lescale {
         eff_target_ps
             .iter()
-            .any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES)
+            .any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure)
     } else {
         false
     };
@@ -1379,6 +1389,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
             &vdelb,
             &vc,
             has_zero_top_e,
+            top_pressure,
             true,
         )?)
     } else {
@@ -1456,11 +1467,13 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                 config.enable_lescale,
                 false,
                 false,
+                0,
                 thermo,
             )
         };
 
-        let chunk_elems = VERTICAL_TILE_COLS * nout;
+        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+        let chunk_elems = vertical_tile * nout;
         let t_chunks: Vec<&mut [T]> = t_out.chunks_mut(chunk_elems).collect();
         let ntiles = t_chunks.len();
 
@@ -1513,7 +1526,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                 None
             };
             let trc = std::mem::take(&mut tr_tile_chunks[tile_idx]);
-            tile_jobs.push((tile_idx * VERTICAL_TILE_COLS, tc, uc, vc, qc, trc));
+            tile_jobs.push((tile_idx * vertical_tile, tc, uc, vc, qc, trc));
         }
 
         let run_2d_tile = |s: &mut ApacheScratch,
@@ -1607,6 +1620,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
     // -----------------------------------------------------------------------
     // Path B: Strided `(n_outer, nlev, n_inner)` (`n_inner > 1`)
     // -----------------------------------------------------------------------
+    let strided_tile = fullpos_core::runtime_config::apache_strided_tile_cols();
     let make_scratch = || {
         ApacheScratch::new(
             nlev,
@@ -1617,24 +1631,25 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
             config.enable_lescale,
             true,
             per_col_targets,
+            strided_tile,
             thermo,
         )
     };
 
-    let t_tiles = split_strided_output_tiles(&mut t_out, n_outer, nout, n_inner);
+    let t_tiles = split_strided_output_tiles(&mut t_out, n_outer, nout, n_inner, strided_tile);
     let ntiles = t_tiles.len();
     let mut u_tiles = if has_uv {
-        split_strided_output_tiles(&mut u_out, n_outer, nout, n_inner)
+        split_strided_output_tiles(&mut u_out, n_outer, nout, n_inner, strided_tile)
     } else {
         Vec::new()
     };
     let mut v_tiles = if has_uv {
-        split_strided_output_tiles(&mut v_out, n_outer, nout, n_inner)
+        split_strided_output_tiles(&mut v_out, n_outer, nout, n_inner, strided_tile)
     } else {
         Vec::new()
     };
     let mut q_tiles = if has_q {
-        split_strided_output_tiles(&mut q_out, n_outer, nout, n_inner)
+        split_strided_output_tiles(&mut q_out, n_outer, nout, n_inner, strided_tile)
     } else {
         Vec::new()
     };
@@ -1642,9 +1657,10 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         .map(|_| Vec::with_capacity(tracers.len()))
         .collect();
     for tr_vec in &mut tracers_out {
-        for (tile_idx, (_, _, rows)) in split_strided_output_tiles(tr_vec, n_outer, nout, n_inner)
-            .into_iter()
-            .enumerate()
+        for (tile_idx, (_, _, rows)) in
+            split_strided_output_tiles(tr_vec, n_outer, nout, n_inner, strided_tile)
+                .into_iter()
+                .enumerate()
         {
             tr_tiles_by_tile[tile_idx].push(rows);
         }

@@ -8,6 +8,7 @@ GIL release, and 256-column cache-resident Rayon parallelism.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -15,6 +16,7 @@ import numpy as np
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
+from .config import PtypeThresholds, coerce_ptype_thresholds
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -568,6 +570,7 @@ def diagnose_wind_gust(
     conv_precip_scale: float = 0.0,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    von_karman: float = 0.4,
 ) -> Any:
     """Diagnose 10 m wind gust [m s-1] via ECMWF IFS Cy49r1 / OpenIFS ``FPGUST`` (``FG10``).
 
@@ -650,6 +653,7 @@ def diagnose_wind_gust(
         conv_precip_threshold=float(conv_precip_threshold),
         conv_precip_scale=float(conv_precip_scale),
         constants=tc,
+        von_karman=float(von_karman),
     )
 
     if template is None:
@@ -699,6 +703,7 @@ def diagnose_precipitation_type(
     dim: str | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    thresholds: PtypeThresholds | Mapping[str, Any] | str | None = None,
 ) -> Any:
     """Diagnose precipitation type (OpenIFS ``PTYPE`` / WMO Code-Table 4.201).
 
@@ -712,6 +717,11 @@ def diagnose_precipitation_type(
     - ``8``: ice pellets
     """
     tc = coerce_constants(constants)
+    if thresholds is None:
+        thresh_dict = None
+    else:
+        thresh_obj = coerce_ptype_thresholds(thresholds)
+        thresh_dict = None if thresh_obj is None else thresh_obj.to_dict()
     fn = _native_fn("diagnose_precipitation_type")
 
     if is_dataset(temperature):
@@ -742,6 +752,7 @@ def diagnose_precipitation_type(
             fn=fn,
             xr=xr,
             constants=tc,
+            thresholds=thresh_dict,
         )
 
     if is_dataarray(temperature):
@@ -765,6 +776,7 @@ def diagnose_precipitation_type(
             fn=fn,
             xr=xr,
             constants=tc,
+            thresholds=thresh_dict,
         )
 
     t_arr = np.asarray(temperature)
@@ -794,6 +806,7 @@ def diagnose_precipitation_type(
         use_wet_bulb=bool(use_wet_bulb),
         precip_threshold=float(precip_threshold),
         constants=tc,
+        thresholds=thresh_dict,
     )
 
 
@@ -816,6 +829,7 @@ def _ptype_xarray(
     fn: Any,
     xr: Any,
     constants: Any = None,
+    thresholds: dict[str, float] | None = None,
 ) -> Any:
     t_dims = tuple(t_da.dims)
     ax = t_dims.index(vdim)
@@ -865,6 +879,7 @@ def _ptype_xarray(
         use_wet_bulb=bool(use_wet_bulb),
         precip_threshold=float(precip_threshold),
         constants=constants,
+        thresholds=thresholds,
     )
 
     surf_dims, coords, gm_attr = _collapse_surface_coords(t_da, vdim)

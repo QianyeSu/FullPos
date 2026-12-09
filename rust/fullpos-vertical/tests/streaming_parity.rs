@@ -158,6 +158,7 @@ fn test_column_integral_and_budget_parity_all_chunks() {
         c_liquid: 4218.0,
         lv: 2.501e6,
         t_ref: 273.15,
+        top_pressure: fullpos_core::constants::TOPPRES,
     };
 
     let coord = VerticalCoord::<'_, f64>::Hybrid {
@@ -1268,6 +1269,7 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
         c_liquid: 4218.0,
         lv: 2.501e6,
         t_ref: 273.15,
+        top_pressure: fullpos_core::constants::TOPPRES,
     };
     let t_ref_h = 273.15_f64;
 

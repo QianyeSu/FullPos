@@ -24,8 +24,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{
-    fij_corner_to_z_lon, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
-    PAR_WORK_THRESHOLD,
+    fij_corner_to_z_lon, runtime_config, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder,
+    Result, PAR_WORK_THRESHOLD,
 };
 use rayon::prelude::*;
 
@@ -422,7 +422,8 @@ impl RingGridDesc {
                     None => infer_regular_lon_bounds_asc(&asc_lons, false)?,
                 };
                 let total_dlon = edges_lon[nlon] - edges_lon[0];
-                let periodic_full_circle = (total_dlon - TWO_PI).abs() <= MIR_351_TOL_RAD;
+                let periodic_full_circle =
+                    (total_dlon - TWO_PI).abs() <= runtime_config::mir_351_tol_rad();
                 let total_dz: f64 = z_hi.iter().zip(z_lo.iter()).map(|(a, b)| a - b).sum();
                 let is_global = periodic_full_circle && (total_dz - 2.0).abs() <= 1.0e-7;
 
@@ -2049,9 +2050,9 @@ pub(crate) fn finalize_csr_weights(
                 col_buf[c as usize] += w;
             }
             if col_buf.iter().all(|&v| v > 0.0) {
-                const MAX_ITERS: usize = 4096;
+                let max_iters = runtime_config::conservative_max_iters();
                 let mut prev_max_rel_err = f64::INFINITY;
-                for iter in 0..MAX_ITERS {
+                for iter in 0..max_iters {
                     // Column scaling -> sum_t W[t, s] = A_src[s]
                     // Reuse initial `col_buf` sums on `iter == 0`; precompute `col_scale[c]`
                     // in-place in `O(n_src)` once per iteration instead of dividing in `O(nnz)`.
@@ -4395,6 +4396,11 @@ impl ConservativePlanCache {
     pub fn clear(&self) {
         self.cache.clear();
     }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
 }
 
 static GLOBAL_CONSERVATIVE_CACHE: OnceLock<ConservativePlanCache> = OnceLock::new();
@@ -4411,6 +4417,12 @@ pub fn clear_conservative_caches() {
     }
     crate::conservative_2nd::clear_conservative_2nd_caches();
     crate::conservative_fct::clear_conservative_fct_caches();
+}
+
+pub(crate) fn sync_conservative_cache_limit() {
+    if let Some(cache) = GLOBAL_CONSERVATIVE_CACHE.get() {
+        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
+    }
 }
 
 #[cold]

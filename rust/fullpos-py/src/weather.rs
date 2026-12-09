@@ -18,11 +18,10 @@ use fullpos_vertical::weather::{
     diagnose_cloud_base_pressure, diagnose_cloud_base_pressure_with_constants,
     diagnose_freezing_level_hybrid, diagnose_freezing_level_hybrid_with_constants,
     diagnose_freezing_level_pressure, diagnose_freezing_level_pressure_with_constants,
-    diagnose_precipitation_type_hybrid, diagnose_precipitation_type_hybrid_with_constants,
-    diagnose_precipitation_type_pressure, diagnose_precipitation_type_pressure_with_constants,
-    diagnose_wind_gust as rust_diagnose_wind_gust,
-    diagnose_wind_gust_with_constants as rust_diagnose_wind_gust_with_constants,
-    FreezingCrossingMode, SubfreezingMode,
+    diagnose_precipitation_type_hybrid_with_thresholds,
+    diagnose_precipitation_type_pressure_with_thresholds,
+    diagnose_wind_gust_with_options as rust_diagnose_wind_gust_with_options, FreezingCrossingMode,
+    PtypeThresholds, SubfreezingMode,
 };
 use fullpos_vertical::ThermodynamicConstants;
 use numpy::Element;
@@ -31,10 +30,90 @@ use pyo3::prelude::*;
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_1d, borrow_nd_c as ffi_borrow_nd_c, into_pyarray_dyn, is_f32_ndarray,
-    normalize_axis as ffi_normalize_axis, Buf1D, BufND,
+    borrow_1d, borrow_nd_c as ffi_borrow_nd_c, extract_mapping_items, extract_opt_f64,
+    into_pyarray_dyn, is_auto_str, is_f32_ndarray, normalize_axis as ffi_normalize_axis,
+    unknown_key_err, value_err, Buf1D, BufND,
 };
 use crate::{detach_scoped, error_to_py};
+
+const PTYPE_THRESHOLDS_FIELDS: [&str; 10] = [
+    "t_melt",
+    "pa_complete_melt",
+    "t_warm_complete_offset",
+    "na_refreeze_base",
+    "na_refreeze_slope",
+    "pa_weak_nose_min",
+    "pa_weak_nose_frzr",
+    "na_weak_nose_pellets",
+    "t_sfc_rain_offset",
+    "t_sfc_sleet_offset",
+];
+
+#[inline(never)]
+fn ptype_thresholds_from_opt(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PtypeThresholds> {
+    let def = PtypeThresholds::default();
+    let Some(val) = obj else {
+        return Ok(def);
+    };
+    if val.is_none() || is_auto_str(val) {
+        return Ok(def);
+    }
+    let items = extract_mapping_items(py, val, "PtypeThresholds")?;
+    let mut pt = def;
+    for (k, v) in items {
+        match k.as_str() {
+            "t_melt" => pt.t_melt = extract_opt_f64(Some(&v), "t_melt")?.unwrap_or(def.t_melt),
+            "pa_complete_melt" => {
+                pt.pa_complete_melt =
+                    extract_opt_f64(Some(&v), "pa_complete_melt")?.unwrap_or(def.pa_complete_melt);
+            }
+            "t_warm_complete_offset" => {
+                pt.t_warm_complete_offset = extract_opt_f64(Some(&v), "t_warm_complete_offset")?
+                    .unwrap_or(def.t_warm_complete_offset);
+            }
+            "na_refreeze_base" => {
+                pt.na_refreeze_base =
+                    extract_opt_f64(Some(&v), "na_refreeze_base")?.unwrap_or(def.na_refreeze_base);
+            }
+            "na_refreeze_slope" => {
+                pt.na_refreeze_slope = extract_opt_f64(Some(&v), "na_refreeze_slope")?
+                    .unwrap_or(def.na_refreeze_slope);
+            }
+            "pa_weak_nose_min" => {
+                pt.pa_weak_nose_min =
+                    extract_opt_f64(Some(&v), "pa_weak_nose_min")?.unwrap_or(def.pa_weak_nose_min);
+            }
+            "pa_weak_nose_frzr" => {
+                pt.pa_weak_nose_frzr = extract_opt_f64(Some(&v), "pa_weak_nose_frzr")?
+                    .unwrap_or(def.pa_weak_nose_frzr);
+            }
+            "na_weak_nose_pellets" => {
+                pt.na_weak_nose_pellets = extract_opt_f64(Some(&v), "na_weak_nose_pellets")?
+                    .unwrap_or(def.na_weak_nose_pellets);
+            }
+            "t_sfc_rain_offset" => {
+                pt.t_sfc_rain_offset = extract_opt_f64(Some(&v), "t_sfc_rain_offset")?
+                    .unwrap_or(def.t_sfc_rain_offset);
+            }
+            "t_sfc_sleet_offset" => {
+                pt.t_sfc_sleet_offset = extract_opt_f64(Some(&v), "t_sfc_sleet_offset")?
+                    .unwrap_or(def.t_sfc_sleet_offset);
+            }
+            _ => {
+                return Err(unknown_key_err(
+                    "PtypeThresholds",
+                    &k,
+                    &PTYPE_THRESHOLDS_FIELDS,
+                ));
+            }
+        }
+    }
+    pt.validate().map_err(error_to_py)?;
+    Ok(pt)
+}
 
 type BorrowedNdC<'py, T> = BufND<'py, T>;
 
@@ -389,7 +468,8 @@ fn diagnose_freezing_level<'py>(
     default_roughness=0.03,
     conv_precip_threshold=0.0,
     conv_precip_scale=0.0,
-    constants=None
+    constants=None,
+    von_karman=0.4
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_wind_gust<'py>(
@@ -413,7 +493,13 @@ fn diagnose_wind_gust<'py>(
     conv_precip_threshold: f64,
     conv_precip_scale: f64,
     constants: Option<&Bound<'py, PyAny>>,
+    von_karman: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    if !von_karman.is_finite() || von_karman <= 0.0 {
+        return Err(value_err(format!(
+            "von_karman must be finite and > 0.0, got {von_karman}"
+        )));
+    }
     let tc_opt = extract_constants(py, constants)?;
     let use_f32 = is_f32_ndarray(py, u10);
 
@@ -439,6 +525,7 @@ fn diagnose_wind_gust<'py>(
         conv_precip_threshold: f64,
         conv_precip_scale: f64,
         tc_opt: Option<ThermodynamicConstants>,
+        von_karman: f64,
         dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let u_b = borrow_nd_c::<T>(py, u10, dtype_name)?;
@@ -485,8 +572,8 @@ fn diagnose_wind_gust<'py>(
         let v9_s = v9_b.as_ref().map(|b| b.as_slice());
         let cp_s = cp_b.as_ref().map(|b| b.as_slice());
 
-        let out = detach_scoped(py, || match tc_opt.as_ref() {
-            Some(tc) => rust_diagnose_wind_gust_with_constants(
+        let out = detach_scoped(py, || {
+            rust_diagnose_wind_gust_with_options(
                 u_s,
                 v10_s,
                 ust_s,
@@ -505,28 +592,9 @@ fn diagnose_wind_gust<'py>(
                 default_roughness,
                 conv_precip_threshold,
                 conv_precip_scale,
-                tc,
-            ),
-            None => rust_diagnose_wind_gust(
-                u_s,
-                v10_s,
-                ust_s,
-                z0_s,
-                ob_s,
-                t2_s,
-                ts_s,
-                u8_s,
-                v8_s,
-                u9_s,
-                v9_s,
-                cp_s,
-                c_ugn,
-                c_conv,
-                pbl_height,
-                default_roughness,
-                conv_precip_threshold,
-                conv_precip_scale,
-            ),
+                tc_opt.as_ref(),
+                von_karman,
+            )
         })
         .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &shape)
@@ -554,6 +622,7 @@ fn diagnose_wind_gust<'py>(
             conv_precip_threshold,
             conv_precip_scale,
             tc_opt,
+            von_karman,
             "float32",
         )
     } else {
@@ -578,6 +647,7 @@ fn diagnose_wind_gust<'py>(
             conv_precip_threshold,
             conv_precip_scale,
             tc_opt,
+            von_karman,
             "float64",
         )
     }
@@ -598,7 +668,8 @@ fn diagnose_wind_gust<'py>(
     axis=-1,
     use_wet_bulb=true,
     precip_threshold=0.0,
-    constants=None
+    constants=None,
+    thresholds=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_precipitation_type<'py>(
@@ -615,8 +686,10 @@ fn diagnose_precipitation_type<'py>(
     use_wet_bulb: bool,
     precip_threshold: f64,
     constants: Option<&Bound<'py, PyAny>>,
+    thresholds: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let ptype_thresholds = ptype_thresholds_from_opt(py, thresholds)?;
     let use_f32 = is_f32_ndarray(py, temperature);
 
     #[allow(clippy::too_many_arguments)]
@@ -634,6 +707,7 @@ fn diagnose_precipitation_type<'py>(
         use_wet_bulb: bool,
         precip_threshold: f64,
         tc_opt: Option<ThermodynamicConstants>,
+        thresholds: &PtypeThresholds,
         dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let t_buf = borrow_nd_c::<T>(py, temperature, dtype_name)?;
@@ -680,8 +754,8 @@ fn diagnose_precipitation_type<'py>(
             let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
             let ak_s = ak_b.as_slice();
             let bk_s = bk_b.as_slice();
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => diagnose_precipitation_type_hybrid_with_constants(
+            detach_scoped(py, || {
+                diagnose_precipitation_type_hybrid_with_thresholds(
                     t_layout,
                     q_layout,
                     ak_s,
@@ -694,29 +768,16 @@ fn diagnose_precipitation_type<'py>(
                     n_inner,
                     use_wet_bulb,
                     precip_threshold,
-                    tc,
-                ),
-                None => diagnose_precipitation_type_hybrid(
-                    t_layout,
-                    q_layout,
-                    ak_s,
-                    bk_s,
-                    sp_layout,
-                    ts_layout,
-                    pr_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
-                    use_wet_bulb,
-                    precip_threshold,
-                ),
+                    tc_opt.as_ref(),
+                    thresholds,
+                )
             })
             .map_err(error_to_py)?
         } else if let Some(p_obj) = pressure {
             let p_b = borrow_nd_c::<T>(py, p_obj, dtype_name)?;
             let p_layout = classify_strided(&p_b, leading, nlev, trailing, "pressure")?;
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => diagnose_precipitation_type_pressure_with_constants(
+            detach_scoped(py, || {
+                diagnose_precipitation_type_pressure_with_thresholds(
                     t_layout,
                     p_layout,
                     q_layout,
@@ -727,20 +788,9 @@ fn diagnose_precipitation_type<'py>(
                     n_inner,
                     use_wet_bulb,
                     precip_threshold,
-                    tc,
-                ),
-                None => diagnose_precipitation_type_pressure(
-                    t_layout,
-                    p_layout,
-                    q_layout,
-                    ts_layout,
-                    pr_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
-                    use_wet_bulb,
-                    precip_threshold,
-                ),
+                    tc_opt.as_ref(),
+                    thresholds,
+                )
             })
             .map_err(error_to_py)?
         } else {
@@ -767,6 +817,7 @@ fn diagnose_precipitation_type<'py>(
             use_wet_bulb,
             precip_threshold,
             tc_opt,
+            &ptype_thresholds,
             "float32",
         )
     } else {
@@ -784,6 +835,7 @@ fn diagnose_precipitation_type<'py>(
             use_wet_bulb,
             precip_threshold,
             tc_opt,
+            &ptype_thresholds,
             "float64",
         )
     }

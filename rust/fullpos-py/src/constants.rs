@@ -3,80 +3,33 @@
 use std::collections::HashSet;
 
 use fullpos_vertical::ThermodynamicConstants as RustThermodynamicConstants;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyTuple};
+use pyo3::types::{PyDict, PyTuple};
 
 use crate::error_to_py;
+use crate::ffi::{extract_mapping_items, extract_opt_f64, unknown_key_err};
 
-const FIELD_NAMES: [&str; 9] = [
-    "rd", "rv", "retv", "g", "cp_dry", "cp_vapor", "c_liquid", "lv", "t_ref",
+const FIELD_NAMES: [&str; 10] = [
+    "rd",
+    "rv",
+    "retv",
+    "g",
+    "cp_dry",
+    "cp_vapor",
+    "c_liquid",
+    "lv",
+    "t_ref",
+    "top_pressure",
 ];
-
-fn extract_opt_float(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<f64>> {
-    let Some(val) = obj else {
-        return Ok(None);
-    };
-    if val.is_none() {
-        return Ok(None);
-    }
-    if val.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
-            "ThermodynamicConstants.{name} must be a real float, got bool"
-        )));
-    }
-    let f: f64 = val.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "ThermodynamicConstants.{name} must be a finite float, got {}",
-            val.get_type()
-                .name()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|_| "object".to_string())
-        ))
-    })?;
-    Ok(Some(f))
-}
 
 fn parse_mapping_to_rust(
     py: Python<'_>,
     mapping: &Bound<'_, PyAny>,
 ) -> PyResult<RustThermodynamicConstants> {
-    let items: Vec<(String, Bound<'_, PyAny>)> = if let Ok(d) = mapping.cast::<PyDict>() {
-        let mut out = Vec::with_capacity(d.len());
-        for (k, v) in d.iter() {
-            let ks: String = k.extract().map_err(|_| {
-                PyTypeError::new_err("ThermodynamicConstants mapping keys must be str")
-            })?;
-            out.push((ks, v));
-        }
-        out
-    } else {
-        let abc = py.import("collections.abc")?;
-        let mapping_cls = abc.getattr("Mapping")?;
-        if !mapping.is_instance(&mapping_cls)? {
-            return Err(PyTypeError::new_err(format!(
-                "constants must be a ThermodynamicConstants, Mapping[str, float], or None; got {}",
-                mapping
-                    .get_type()
-                    .name()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|_| "object".to_string())
-            )));
-        }
-        let items_obj = mapping.call_method0("items")?;
-        let mut out = Vec::new();
-        for pair in items_obj.try_iter()? {
-            let pair = pair?;
-            let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair.extract()?;
-            let ks: String = k.extract().map_err(|_| {
-                PyTypeError::new_err("ThermodynamicConstants mapping keys must be str")
-            })?;
-            out.push((ks, v));
-        }
-        out
-    };
+    let items = extract_mapping_items(py, mapping, "ThermodynamicConstants")?;
 
-    let mut seen: HashSet<&'static str> = HashSet::with_capacity(9);
+    let mut seen: HashSet<&'static str> = HashSet::with_capacity(10);
     let mut rd = None;
     let mut rv = None;
     let mut retv = None;
@@ -86,6 +39,7 @@ fn parse_mapping_to_rust(
     let mut c_liquid = None;
     let mut lv = None;
     let mut t_ref = None;
+    let mut top_pressure = None;
 
     for (k, v) in items {
         let slot: (&'static str, &mut Option<f64>) = match k.as_str() {
@@ -98,11 +52,9 @@ fn parse_mapping_to_rust(
             "c_liquid" => ("c_liquid", &mut c_liquid),
             "lv" => ("lv", &mut lv),
             "t_ref" => ("t_ref", &mut t_ref),
+            "top_pressure" => ("top_pressure", &mut top_pressure),
             _ => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown ThermodynamicConstants field {k:?}; expected one of {}",
-                    FIELD_NAMES.join(", ")
-                )));
+                return Err(unknown_key_err("ThermodynamicConstants", &k, &FIELD_NAMES));
             }
         };
         if !seen.insert(slot.0) {
@@ -110,11 +62,20 @@ fn parse_mapping_to_rust(
                 "duplicate ThermodynamicConstants field {k:?}"
             )));
         }
-        *slot.1 = extract_opt_float(Some(&v), slot.0)?;
+        *slot.1 = extract_opt_f64(Some(&v), slot.0)?;
     }
 
-    RustThermodynamicConstants::from_overrides(
-        rd, rv, retv, g, cp_dry, cp_vapor, c_liquid, lv, t_ref,
+    RustThermodynamicConstants::from_overrides_full(
+        rd,
+        rv,
+        retv,
+        g,
+        cp_dry,
+        cp_vapor,
+        c_liquid,
+        lv,
+        t_ref,
+        top_pressure,
     )
     .map_err(error_to_py)
 }
@@ -167,7 +128,8 @@ impl ThermodynamicConstants {
         cp_vapor=None,
         c_liquid=None,
         lv=None,
-        t_ref=None
+        t_ref=None,
+        top_pressure=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -180,17 +142,19 @@ impl ThermodynamicConstants {
         c_liquid: Option<&Bound<'_, PyAny>>,
         lv: Option<&Bound<'_, PyAny>>,
         t_ref: Option<&Bound<'_, PyAny>>,
+        top_pressure: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let inner = RustThermodynamicConstants::from_overrides(
-            extract_opt_float(rd, "rd")?,
-            extract_opt_float(rv, "rv")?,
-            extract_opt_float(retv, "retv")?,
-            extract_opt_float(g, "g")?,
-            extract_opt_float(cp_dry, "cp_dry")?,
-            extract_opt_float(cp_vapor, "cp_vapor")?,
-            extract_opt_float(c_liquid, "c_liquid")?,
-            extract_opt_float(lv, "lv")?,
-            extract_opt_float(t_ref, "t_ref")?,
+        let inner = RustThermodynamicConstants::from_overrides_full(
+            extract_opt_f64(rd, "rd")?,
+            extract_opt_f64(rv, "rv")?,
+            extract_opt_f64(retv, "retv")?,
+            extract_opt_f64(g, "g")?,
+            extract_opt_f64(cp_dry, "cp_dry")?,
+            extract_opt_f64(cp_vapor, "cp_vapor")?,
+            extract_opt_f64(c_liquid, "c_liquid")?,
+            extract_opt_f64(lv, "lv")?,
+            extract_opt_f64(t_ref, "t_ref")?,
+            extract_opt_f64(top_pressure, "top_pressure")?,
         )
         .map_err(error_to_py)?;
         Ok(Self { inner })
@@ -251,6 +215,11 @@ impl ThermodynamicConstants {
     }
 
     #[getter]
+    fn top_pressure(&self) -> f64 {
+        self.inner.top_pressure
+    }
+
+    #[getter]
     fn rkappa(&self) -> f64 {
         self.inner.rkappa()
     }
@@ -271,6 +240,7 @@ impl ThermodynamicConstants {
         d.set_item("c_liquid", self.inner.c_liquid)?;
         d.set_item("lv", self.inner.lv)?;
         d.set_item("t_ref", self.inner.t_ref)?;
+        d.set_item("top_pressure", self.inner.top_pressure)?;
         Ok(d)
     }
 
@@ -304,6 +274,9 @@ impl ThermodynamicConstants {
         if self.inner.t_ref != def.t_ref {
             d.set_item("t_ref", self.inner.t_ref)?;
         }
+        if self.inner.top_pressure != def.top_pressure {
+            d.set_item("top_pressure", self.inner.top_pressure)?;
+        }
         Ok(d)
     }
 
@@ -317,7 +290,8 @@ impl ThermodynamicConstants {
         cp_vapor=None,
         c_liquid=None,
         lv=None,
-        t_ref=None
+        t_ref=None,
+        top_pressure=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn replace(
@@ -331,10 +305,11 @@ impl ThermodynamicConstants {
         c_liquid: Option<&Bound<'_, PyAny>>,
         lv: Option<&Bound<'_, PyAny>>,
         t_ref: Option<&Bound<'_, PyAny>>,
+        top_pressure: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let new_rd = extract_opt_float(rd, "rd")?;
-        let new_rv = extract_opt_float(rv, "rv")?;
-        let new_retv = extract_opt_float(retv, "retv")?;
+        let new_rd = extract_opt_f64(rd, "rd")?;
+        let new_rv = extract_opt_f64(rv, "rv")?;
+        let new_retv = extract_opt_f64(retv, "retv")?;
         let final_rd = new_rd.unwrap_or(self.inner.rd);
         let final_rv = new_rv.unwrap_or(self.inner.rv);
         let was_derived_retv = self.inner.retv == (self.inner.rv / self.inner.rd - 1.0);
@@ -348,16 +323,17 @@ impl ThermodynamicConstants {
                 }
             }
         };
-        let inner = RustThermodynamicConstants::from_overrides(
+        let inner = RustThermodynamicConstants::from_overrides_full(
             Some(final_rd),
             Some(final_rv),
             effective_retv,
-            Some(extract_opt_float(g, "g")?.unwrap_or(self.inner.g)),
-            Some(extract_opt_float(cp_dry, "cp_dry")?.unwrap_or(self.inner.cp_dry)),
-            Some(extract_opt_float(cp_vapor, "cp_vapor")?.unwrap_or(self.inner.cp_vapor)),
-            Some(extract_opt_float(c_liquid, "c_liquid")?.unwrap_or(self.inner.c_liquid)),
-            Some(extract_opt_float(lv, "lv")?.unwrap_or(self.inner.lv)),
-            Some(extract_opt_float(t_ref, "t_ref")?.unwrap_or(self.inner.t_ref)),
+            Some(extract_opt_f64(g, "g")?.unwrap_or(self.inner.g)),
+            Some(extract_opt_f64(cp_dry, "cp_dry")?.unwrap_or(self.inner.cp_dry)),
+            Some(extract_opt_f64(cp_vapor, "cp_vapor")?.unwrap_or(self.inner.cp_vapor)),
+            Some(extract_opt_f64(c_liquid, "c_liquid")?.unwrap_or(self.inner.c_liquid)),
+            Some(extract_opt_f64(lv, "lv")?.unwrap_or(self.inner.lv)),
+            Some(extract_opt_f64(t_ref, "t_ref")?.unwrap_or(self.inner.t_ref)),
+            Some(extract_opt_f64(top_pressure, "top_pressure")?.unwrap_or(self.inner.top_pressure)),
         )
         .map_err(error_to_py)?;
         Ok(Self { inner })
@@ -395,6 +371,9 @@ impl ThermodynamicConstants {
         }
         if self.inner.t_ref != def.t_ref {
             parts.push(format!("t_ref={:?}", self.inner.t_ref));
+        }
+        if self.inner.top_pressure != def.top_pressure {
+            parts.push(format!("top_pressure={:?}", self.inner.top_pressure));
         }
         format!("ThermodynamicConstants({})", parts.join(", "))
     }

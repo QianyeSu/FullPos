@@ -6,8 +6,11 @@ import contextvars
 import numbers
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
+import math
 from typing import Any
+
+from ._runtime_config import parse_memory_size_bytes
 
 _ACTIVE_RESOURCE_BUDGET: contextvars.ContextVar[ResourceBudget | None] = (
     contextvars.ContextVar("fullpos_active_resource_budget", default=None)
@@ -40,6 +43,154 @@ def _read_env_num_threads() -> int | None:
     return None
 
 
+_PLANNER_RATIO_FIELDS: tuple[str, ...] = (
+    "node_headroom_ratio",
+    "auto_budget_ratio",
+    "high_watermark_ratio",
+    "spike_budget_ratio",
+    "batch_coalesce_ratio",
+    "vertical_grow_ratio",
+)
+_PLANNER_BYTES_FIELDS: frozenset[str] = frozenset(
+    {
+        "low_ram_ceiling_bytes",
+        "ultra_low_ram_ceiling_bytes",
+        "worker_min_budget_bytes",
+        "knee_cap_bytes",
+        "knee_cap_per_cpu_bytes",
+        "knee_cap_min_bytes",
+        "knee_cap_max_bytes",
+    }
+)
+_PLANNER_POLICY_ALIASES: dict[str, str] = {
+    "spike_ratio": "spike_budget_ratio",
+    "grow_ratio": "vertical_grow_ratio",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class PlannerPolicy:
+    """Tunable ratios and byte thresholds for streaming/worker planning and RSS governors."""
+
+    node_headroom_ratio: float = 0.70
+    auto_budget_ratio: float = 0.50
+    high_watermark_ratio: float = 0.80
+    spike_multiplier: float = 2.0
+    spike_budget_ratio: float = 0.45
+    batch_coalesce_ratio: float = 0.25
+    vertical_grow_ratio: float = 0.35
+    low_ram_ceiling_bytes: int = 32 * 1024**3
+    ultra_low_ram_ceiling_bytes: int = 4 * 1024**3
+    worker_min_budget_bytes: int = 64 * 1024**2
+    knee_cap_bytes: int | None = None
+    knee_cap_per_cpu_bytes: int = 8 * 1024**2
+    knee_cap_min_bytes: int = 64 * 1024**2
+    knee_cap_max_bytes: int = 256 * 1024**2
+
+    def __post_init__(self) -> None:
+        for name in _PLANNER_RATIO_FIELDS:
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, numbers.Real):
+                raise ValueError(f"PlannerPolicy.{name} must be a real number, got {val!r}")
+            r = float(val)
+            if not math.isfinite(r) or r <= 0.0 or r > 1.0:
+                raise ValueError(f"PlannerPolicy.{name} must lie in (0.0, 1.0], got {r}")
+        if isinstance(self.spike_multiplier, bool) or not isinstance(self.spike_multiplier, numbers.Real):
+            raise ValueError(
+                f"PlannerPolicy.spike_multiplier must be a real number, got {self.spike_multiplier!r}"
+            )
+        sm = float(self.spike_multiplier)
+        if not math.isfinite(sm) or sm <= 0.0:
+            raise ValueError(
+                f"PlannerPolicy.spike_multiplier must be finite and > 0.0, got {sm}"
+            )
+        for name in (
+            "low_ram_ceiling_bytes",
+            "ultra_low_ram_ceiling_bytes",
+            "worker_min_budget_bytes",
+            "knee_cap_per_cpu_bytes",
+            "knee_cap_min_bytes",
+            "knee_cap_max_bytes",
+        ):
+            bval = getattr(self, name)
+            if isinstance(bval, bool) or not isinstance(bval, numbers.Integral):
+                raise ValueError(f"PlannerPolicy.{name} must be an integer, got {bval!r}")
+        if self.low_ram_ceiling_bytes < 0:
+            raise ValueError(
+                f"PlannerPolicy.low_ram_ceiling_bytes must be >= 0, got {self.low_ram_ceiling_bytes}"
+            )
+        if self.ultra_low_ram_ceiling_bytes < 0:
+            raise ValueError(
+                f"PlannerPolicy.ultra_low_ram_ceiling_bytes must be >= 0, got {self.ultra_low_ram_ceiling_bytes}"
+            )
+        if self.worker_min_budget_bytes <= 0:
+            raise ValueError("PlannerPolicy.worker_min_budget_bytes must be >= 1")
+        if self.knee_cap_bytes is not None:
+            if isinstance(self.knee_cap_bytes, bool) or not isinstance(
+                self.knee_cap_bytes, numbers.Integral
+            ):
+                raise ValueError(
+                    f"PlannerPolicy.knee_cap_bytes must be an integer or None, got {self.knee_cap_bytes!r}"
+                )
+            if self.knee_cap_bytes <= 0:
+                raise ValueError("PlannerPolicy.knee_cap_bytes must be >= 1 when set")
+        if self.knee_cap_per_cpu_bytes <= 0:
+            raise ValueError("PlannerPolicy.knee_cap_per_cpu_bytes must be >= 1")
+        if self.knee_cap_min_bytes <= 0:
+            raise ValueError("PlannerPolicy.knee_cap_min_bytes must be >= 1")
+        if self.knee_cap_max_bytes < self.knee_cap_min_bytes:
+            raise ValueError(
+                f"PlannerPolicy.knee_cap_max_bytes ({self.knee_cap_max_bytes}) must be >= knee_cap_min_bytes ({self.knee_cap_min_bytes})"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a plain dictionary representation matching ``fullpos_core::planner::PlannerPolicy``."""
+        return asdict(self)
+
+
+_DEFAULT_PLANNER_POLICY = PlannerPolicy()
+_PLANNER_POLICY_FIELDS = frozenset(f.name for f in fields(PlannerPolicy))
+
+
+def coerce_planner_policy(
+    policy: PlannerPolicy | Mapping[str, Any] | str | None,
+) -> PlannerPolicy | None:
+    """Normalize ``policy`` (``None`` / ``'auto'`` / :class:`PlannerPolicy` / mapping) into :class:`PlannerPolicy`."""
+    if policy is None:
+        return None
+    if isinstance(policy, PlannerPolicy):
+        return policy
+    if isinstance(policy, str):
+        if policy.strip().lower() == "auto":
+            return _DEFAULT_PLANNER_POLICY
+        raise ValueError(f"policy string must be 'auto', got {policy!r}")
+    if isinstance(policy, Mapping):
+        resolved: dict[str, Any] = {}
+        for raw_key, raw_val in policy.items():
+            key = _PLANNER_POLICY_ALIASES.get(raw_key, raw_key)
+            if key not in _PLANNER_POLICY_FIELDS:
+                raise ValueError(f"Unknown PlannerPolicy field: {raw_key!r}")
+            if key in resolved:
+                raise ValueError(f"Duplicate PlannerPolicy field specified via alias: {raw_key!r}")
+            if raw_val is None or (isinstance(raw_val, str) and raw_val.strip().lower() == "auto"):
+                resolved[key] = getattr(_DEFAULT_PLANNER_POLICY, key)
+            elif key in _PLANNER_BYTES_FIELDS:
+                if isinstance(raw_val, str):
+                    resolved[key] = parse_memory_size_bytes(raw_val, name=f"PlannerPolicy.{key}")
+                elif isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Integral):
+                    raise ValueError(f"PlannerPolicy.{key} must be an integer or size string, got {raw_val!r}")
+                else:
+                    resolved[key] = int(raw_val)
+            else:
+                if isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Real):
+                    raise ValueError(f"PlannerPolicy.{key} must be a real number, got {raw_val!r}")
+                resolved[key] = float(raw_val)
+        return PlannerPolicy(**resolved)
+    raise TypeError(
+        f"policy must be a PlannerPolicy, Mapping, 'auto', or None; got {type(policy).__name__!r}"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ResourceBudget:
     """Resolved scoped overrides active inside ``with fullpos.resource_budget(...):``."""
@@ -55,6 +206,7 @@ class ResourceBudget:
     prefetch_buffers: int | None = None
     vertical_chunk_levels: int | None = None
     cooperative_ledger: bool | str | os.PathLike[str] | Any | None = None
+    policy: PlannerPolicy | None = None
 
     @property
     def max_threads(self) -> int | None:
@@ -86,6 +238,16 @@ def resolve_budget_value(
         if bval is not None:
             return bval
     return explicit if (is_default and explicit is not None) else default
+
+
+def resolve_planner_policy_dict(
+    explicit_policy: Any,
+    budget: ResourceBudget | None = None,
+) -> tuple[PlannerPolicy | None, dict[str, Any] | None]:
+    """Resolve ``policy`` with ``explicit > ResourceBudget`` precedence into ``(policy_obj, dict)``."""
+    eff = resolve_budget_value(explicit_policy, budget, "policy")
+    obj = coerce_planner_policy(eff)
+    return obj, (None if obj is None else obj.to_dict())
 
 
 def unwrap_memory_estimate(est: Any) -> dict[str, int]:
@@ -121,6 +283,7 @@ def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
             "prefetch_buffers": obj.prefetch_buffers,
             "vertical_chunk_levels": obj.vertical_chunk_levels,
             "cooperative_ledger": obj.cooperative_ledger,
+            "policy": obj.policy,
         }
     getter = obj.get if isinstance(obj, Mapping) else lambda k: getattr(obj, k, None)
     out: dict[str, Any] = {}
@@ -160,6 +323,8 @@ def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
         out["cooperative_ledger"] = getter("cooperative_ledger")
     elif getter("cooperative_ledger_dir") is not None:
         out["cooperative_ledger"] = getter("cooperative_ledger_dir")
+    if getter("policy") is not None:
+        out["policy"] = coerce_planner_policy(getter("policy"))
     return out
 
 
@@ -189,6 +354,7 @@ class resource_budget:
         prefetch_buffers: int | None = None,
         vertical_chunk_levels: int | None = None,
         cooperative_ledger: bool | str | os.PathLike[str] | Any | None = None,
+        policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> None:
         parent = get_active_resource_budget()
         base: dict[str, Any] = _extract_from_plan_or_mapping(parent)
@@ -214,6 +380,7 @@ class resource_budget:
             "prefetch_buffers": int(prefetch_buffers) if prefetch_buffers is not None else None,
             "vertical_chunk_levels": int(vertical_chunk_levels) if vertical_chunk_levels is not None else None,
             "cooperative_ledger": cooperative_ledger,
+            "policy": coerce_planner_policy(policy) if policy is not None else None,
         }
         for k, v in explicit.items():
             if v is not None:
@@ -235,6 +402,7 @@ class resource_budget:
             prefetch_buffers=base.get("prefetch_buffers"),
             vertical_chunk_levels=base.get("vertical_chunk_levels"),
             cooperative_ledger=base.get("cooperative_ledger"),
+            policy=base.get("policy"),
         )
         self._token: contextvars.Token[ResourceBudget | None] | None = None
         self._has_prev_rust_threads = False
@@ -347,11 +515,14 @@ class scoped_threads:
 
 
 __all__ = [
+    "PlannerPolicy",
     "ResourceBudget",
     "active_num_threads",
     "active_rayon_threads",
+    "coerce_planner_policy",
     "get_active_resource_budget",
     "resolve_budget_value",
+    "resolve_planner_policy_dict",
     "resource_budget",
     "scoped_threads",
     "unwrap_memory_estimate",

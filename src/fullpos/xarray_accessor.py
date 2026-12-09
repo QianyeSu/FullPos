@@ -1338,6 +1338,7 @@ class FullposDataArrayAccessor:
         num_threads: int | None = None,
         extra_private_bytes: int = 0,
         clamp_low_ram: bool | None = None,
+        policy: Any = None,
         **method_kwargs: Any,
     ) -> StreamRegridPlan:
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
@@ -1376,6 +1377,7 @@ class FullposDataArrayAccessor:
             num_threads=num_threads,
             extra_private_bytes=extra_private_bytes,
             clamp_low_ram=clamp_low_ram,
+            policy=policy,
             **method_kwargs,
         )
 
@@ -1399,6 +1401,7 @@ class FullposDataArrayAccessor:
         prefer_physical_cores: bool | None = None,
         clamp_low_ram: bool | None = None,
         cooperative_ledger: Any = None,
+        policy: Any = None,
     ) -> WorkerPoolPlan:
         """Plan a multi-worker pool for this ``DataArray`` via :func:`fullpos.plan_worker_pool`."""
         eff_levels = total_levels
@@ -1432,6 +1435,7 @@ class FullposDataArrayAccessor:
             prefer_physical_cores=prefer_physical_cores,
             clamp_low_ram=clamp_low_ram,
             cooperative_ledger=cooperative_ledger,
+            policy=policy,
         )
 
     def streaming_column_integral(
@@ -1547,6 +1551,7 @@ class FullposDataArrayAccessor:
         num_threads: int | None = None,
         extra_private_bytes: int = 0,
         clamp_low_ram: bool | None = None,
+        policy: Any = None,
         **method_kwargs: Any,
     ) -> xr.DataArray | xr.Dataset:
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
@@ -1585,6 +1590,7 @@ class FullposDataArrayAccessor:
             num_threads=num_threads,
             extra_private_bytes=extra_private_bytes,
             clamp_low_ram=clamp_low_ram,
+            policy=policy,
             **method_kwargs,
         )
 
@@ -2883,6 +2889,7 @@ class FullposDatasetAccessor:
         num_threads: int | None = None,
         extra_private_bytes: int = 0,
         clamp_low_ram: bool | None = None,
+        policy: Any = None,
         **method_kwargs: Any,
     ) -> StreamRegridPlan:
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
@@ -2924,6 +2931,7 @@ class FullposDatasetAccessor:
             num_threads=num_threads,
             extra_private_bytes=extra_private_bytes,
             clamp_low_ram=clamp_low_ram,
+            policy=policy,
             **method_kwargs,
         )
 
@@ -2947,6 +2955,7 @@ class FullposDatasetAccessor:
         prefer_physical_cores: bool | None = None,
         clamp_low_ram: bool | None = None,
         cooperative_ledger: Any = None,
+        policy: Any = None,
     ) -> WorkerPoolPlan:
         """Plan a multi-worker pool for this ``Dataset`` via :func:`fullpos.plan_worker_pool`."""
         eff_levels = total_levels
@@ -2985,6 +2994,7 @@ class FullposDatasetAccessor:
             prefer_physical_cores=prefer_physical_cores,
             clamp_low_ram=clamp_low_ram,
             cooperative_ledger=cooperative_ledger,
+            policy=policy,
         )
 
     def streaming_budget(
@@ -3348,6 +3358,7 @@ class FullposDatasetAccessor:
         num_threads: int | None = None,
         extra_private_bytes: int = 0,
         clamp_low_ram: bool | None = None,
+        policy: Any = None,
         **method_kwargs: Any,
     ) -> xr.Dataset:
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
@@ -3389,6 +3400,7 @@ class FullposDatasetAccessor:
             num_threads=num_threads,
             extra_private_bytes=extra_private_bytes,
             clamp_low_ram=clamp_low_ram,
+            policy=policy,
             **method_kwargs,
         )
 

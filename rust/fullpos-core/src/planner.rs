@@ -24,6 +24,154 @@ const LOW_RAM_SINGLE_WORKER_CEILING: u64 = 32 * GIB;
 const ULTRA_LOW_RAM_AVAILABLE_CEILING: u64 = 4 * GIB;
 const DEFAULT_WORKER_MIN_BUDGET: u128 = 64 * MIB_128;
 
+/// Tunable policy thresholds and hardware ceilings for the streaming/worker planner and
+/// closed-loop RSS governors.
+///
+/// Defaults preserve the calibrated safety margins (`0.70` node headroom, `0.50` auto budget,
+/// `0.80` shrink high watermark, `2.0x` & `0.45` spike guard, `0.25` / `0.35` regrow ratios,
+/// `32 GiB` / `4 GiB` low-RAM guards, `64 MiB` worker floor, and `auto` Pareto knee cap).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlannerPolicy {
+    pub node_headroom_ratio: f64,
+    pub auto_budget_ratio: f64,
+    pub high_watermark_ratio: f64,
+    pub spike_multiplier: f64,
+    pub spike_budget_ratio: f64,
+    pub batch_coalesce_ratio: f64,
+    pub vertical_grow_ratio: f64,
+    pub low_ram_ceiling_bytes: u64,
+    pub ultra_low_ram_ceiling_bytes: u64,
+    pub worker_min_budget_bytes: u64,
+    pub knee_cap_bytes: Option<u64>,
+    pub knee_cap_per_cpu_bytes: u64,
+    pub knee_cap_min_bytes: u64,
+    pub knee_cap_max_bytes: u64,
+}
+
+impl Default for PlannerPolicy {
+    fn default() -> Self {
+        Self {
+            node_headroom_ratio: 0.70,
+            auto_budget_ratio: 0.50,
+            high_watermark_ratio: 0.80,
+            spike_multiplier: 2.0,
+            spike_budget_ratio: 0.45,
+            batch_coalesce_ratio: 0.25,
+            vertical_grow_ratio: 0.35,
+            low_ram_ceiling_bytes: LOW_RAM_SINGLE_WORKER_CEILING,
+            ultra_low_ram_ceiling_bytes: ULTRA_LOW_RAM_AVAILABLE_CEILING,
+            worker_min_budget_bytes: DEFAULT_WORKER_MIN_BUDGET as u64,
+            knee_cap_bytes: None,
+            knee_cap_per_cpu_bytes: 8 * MIB,
+            knee_cap_min_bytes: 64 * MIB,
+            knee_cap_max_bytes: 256 * MIB,
+        }
+    }
+}
+
+impl PlannerPolicy {
+    /// Validate that all ratios, multipliers, and byte caps lie within safe bounds.
+    pub fn validate(&self) -> Result<()> {
+        for (name, r) in [
+            ("node_headroom_ratio", self.node_headroom_ratio),
+            ("auto_budget_ratio", self.auto_budget_ratio),
+            ("high_watermark_ratio", self.high_watermark_ratio),
+            ("spike_budget_ratio", self.spike_budget_ratio),
+            ("batch_coalesce_ratio", self.batch_coalesce_ratio),
+            ("vertical_grow_ratio", self.vertical_grow_ratio),
+        ] {
+            if !r.is_finite() || r <= 0.0 || r > 1.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "PlannerPolicy.{name} must lie in (0.0, 1.0], got {r}"
+                )));
+            }
+        }
+        if !self.spike_multiplier.is_finite() || self.spike_multiplier <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "PlannerPolicy.spike_multiplier must be finite and > 0.0, got {}",
+                self.spike_multiplier
+            )));
+        }
+        if self.worker_min_budget_bytes == 0 {
+            return Err(FullposError::InvalidArgument(
+                "PlannerPolicy.worker_min_budget_bytes must be >= 1".to_string(),
+            ));
+        }
+        if let Some(cap) = self.knee_cap_bytes {
+            if cap == 0 {
+                return Err(FullposError::InvalidArgument(
+                    "PlannerPolicy.knee_cap_bytes must be >= 1 when set".to_string(),
+                ));
+            }
+        }
+        if self.knee_cap_per_cpu_bytes == 0 {
+            return Err(FullposError::InvalidArgument(
+                "PlannerPolicy.knee_cap_per_cpu_bytes must be >= 1".to_string(),
+            ));
+        }
+        if self.knee_cap_min_bytes == 0 {
+            return Err(FullposError::InvalidArgument(
+                "PlannerPolicy.knee_cap_min_bytes must be >= 1".to_string(),
+            ));
+        }
+        if self.knee_cap_max_bytes < self.knee_cap_min_bytes {
+            return Err(FullposError::InvalidArgument(format!(
+                "PlannerPolicy.knee_cap_max_bytes ({}) must be >= knee_cap_min_bytes ({})",
+                self.knee_cap_max_bytes, self.knee_cap_min_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Overflow-safe `u128` ratio multiplication using exact basis-point integer arithmetic
+/// whenever `ratio` represents exact 1/10000 steps (reproducing integer `* p / 100`
+/// bit-for-bit up to `u128::MAX`), with high-range float fallback otherwise.
+#[inline]
+fn scale_u128_by_ratio(val: u128, ratio: f64) -> u128 {
+    if val == 0 || !ratio.is_finite() || ratio <= 0.0 {
+        return 0;
+    }
+    if (ratio - 1.0).abs() <= 1.0e-15 {
+        return val;
+    }
+    let bps_f = ratio * 10_000.0;
+    let bps_round = bps_f.round();
+    if (bps_f - bps_round).abs() <= 1.0e-9 && bps_round >= 0.0 && bps_round <= 10_000.0 {
+        let bps = bps_round as u128;
+        return (val / 10_000)
+            .saturating_mul(bps)
+            .saturating_add(((val % 10_000).saturating_mul(bps)) / 10_000);
+    }
+    let prod = (val as f64) * ratio;
+    if !prod.is_finite() || prod <= 0.0 {
+        0
+    } else if prod >= (u128::MAX as f64) {
+        u128::MAX
+    } else {
+        prod.floor() as u128
+    }
+}
+
+#[inline]
+fn scale_u128_by_multiplier(val: u128, mult: f64) -> u128 {
+    if val == 0 || !mult.is_finite() || mult <= 0.0 {
+        return 0;
+    }
+    let rounded = mult.round();
+    if (mult - rounded).abs() <= 1.0e-12 && rounded >= 1.0 && rounded <= 1_000_000.0 {
+        return val.saturating_mul(rounded as u128);
+    }
+    let prod = (val as f64) * mult;
+    if !prod.is_finite() || prod <= 0.0 {
+        0
+    } else if prod >= (u128::MAX as f64) {
+        u128::MAX
+    } else {
+        prod.floor() as u128
+    }
+}
+
 /// Optional streaming accumulator memory sizing passed to worker-pool planning.
 ///
 /// Mirrors the `estimate_memory_bytes(1)` tuple reported by vertical streaming
@@ -2031,11 +2179,22 @@ pub fn multistage_rechunking_plan(
     })
 }
 
-fn pareto_knee_cap(logical_cpus: usize, budget_bytes: u128) -> u128 {
-    let cpu_scaled = (logical_cpus.max(1) as u128).saturating_mul(8 * MIB_128);
-    cpu_scaled
-        .clamp(64 * MIB_128, 256 * MIB_128)
-        .min(budget_bytes.max(1))
+fn pareto_knee_cap_with_policy(
+    logical_cpus: usize,
+    budget_bytes: u128,
+    policy: &PlannerPolicy,
+) -> u128 {
+    let raw_cap = if let Some(explicit) = policy.knee_cap_bytes {
+        explicit.max(1) as u128
+    } else {
+        let cpu_scaled =
+            (logical_cpus.max(1) as u128).saturating_mul(policy.knee_cap_per_cpu_bytes as u128);
+        cpu_scaled.clamp(
+            policy.knee_cap_min_bytes as u128,
+            policy.knee_cap_max_bytes as u128,
+        )
+    };
+    raw_cap.min(budget_bytes.max(1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2584,6 +2743,65 @@ pub fn plan_streaming_rechunk_with_topology_env(
     rayon_threads_env: Option<&str>,
     alloc_cpus_override: Option<usize>,
 ) -> Result<StreamingRechunkPlan> {
+    plan_streaming_rechunk_with_policy_env(
+        outer_shape,
+        horiz_src_elements,
+        horiz_tgt_shape,
+        itemsize,
+        num_concurrent_vars,
+        source_outer_chunks,
+        target_outer_chunks,
+        target_horiz_chunks,
+        explicit_batch_size,
+        explicit_max_mem_bytes,
+        zarr_v3_sharding_available,
+        has_vertical_fn,
+        dim0_inherited_batch,
+        mem_info_override,
+        num_workers,
+        extra_private_bytes,
+        shared_mmap_bytes,
+        total_levels,
+        per_level_bytes,
+        storage_chunk_levels,
+        prefetch_buffers,
+        fullpos_workers_env,
+        rayon_threads_env,
+        alloc_cpus_override,
+        &PlannerPolicy::default(),
+    )
+}
+
+/// Policy-configurable streaming planner entry point.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_streaming_rechunk_with_policy_env(
+    outer_shape: &[u64],
+    horiz_src_elements: u64,
+    horiz_tgt_shape: &[u64],
+    itemsize: u64,
+    num_concurrent_vars: u64,
+    source_outer_chunks: Option<&[u64]>,
+    target_outer_chunks: Option<&[u64]>,
+    target_horiz_chunks: Option<&[u64]>,
+    explicit_batch_size: Option<u64>,
+    explicit_max_mem_bytes: Option<u128>,
+    zarr_v3_sharding_available: bool,
+    has_vertical_fn: bool,
+    dim0_inherited_batch: bool,
+    mem_info_override: Option<&SystemMemoryInfo>,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
+    fullpos_workers_env: Option<&str>,
+    rayon_threads_env: Option<&str>,
+    alloc_cpus_override: Option<usize>,
+    policy: &PlannerPolicy,
+) -> Result<StreamingRechunkPlan> {
+    policy.validate()?;
     if itemsize == 0 {
         return Err(FullposError::InvalidArgument(
             "itemsize must be positive".to_string(),
@@ -2642,7 +2860,7 @@ pub fn plan_streaming_rechunk_with_topology_env(
             .saturating_sub(extra_128)
             .max(1),
         None => {
-            let safe = (avail_after_shared.saturating_mul(50) / 100) / w_128;
+            let safe = scale_u128_by_ratio(avail_after_shared, policy.auto_budget_ratio) / w_128;
             let floor = per_worker_avail.min((16 * MIB_128) / w_128).max(1);
             safe.max(floor)
                 .saturating_sub(extra_128)
@@ -2688,11 +2906,12 @@ pub fn plan_streaming_rechunk_with_topology_env(
         .saturating_mul(num_concurrent_vars.max(1) as u128)
         .max(1);
 
-    let pareto_budget = pareto_knee_cap(rayon_threads_per_worker, budget_bytes);
+    let pareto_budget = pareto_knee_cap_with_policy(rayon_threads_per_worker, budget_bytes, policy);
     let max_planes_budget = (budget_bytes / per_plane_bytes).max(1);
     let eff_total = mem.total_bytes as u128;
-    let is_low_ram = eff_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
-    let is_ultra_low_ram = (mem.available_bytes as u128) <= ULTRA_LOW_RAM_AVAILABLE_CEILING as u128;
+    let is_low_ram = eff_total <= policy.low_ram_ceiling_bytes as u128;
+    let is_ultra_low_ram =
+        (mem.available_bytes as u128) <= policy.ultra_low_ram_ceiling_bytes as u128;
     let level_unit = per_level_bytes
         .map(|b| b as u128)
         .unwrap_or(per_plane_bytes)
@@ -3180,6 +3399,45 @@ pub fn adjust_batch_window_with_shared_env(
     shared_mmap_bytes: u64,
     fullpos_workers_env: Option<&str>,
 ) -> Result<AdjustedBatchWindow> {
+    adjust_batch_window_with_policy_env(
+        current_batch,
+        align_chunks,
+        outer_shape,
+        baseline_rss_bytes,
+        current_rss_bytes,
+        available_bytes,
+        budget_bytes,
+        estimated_working_set_bytes,
+        allow_coalesce,
+        pareto_cap_bytes,
+        num_workers,
+        extra_private_bytes,
+        shared_mmap_bytes,
+        fullpos_workers_env,
+        &PlannerPolicy::default(),
+    )
+}
+
+/// Policy-configurable multi-process closed-loop runtime RSS governor.
+#[allow(clippy::too_many_arguments)]
+pub fn adjust_batch_window_with_policy_env(
+    current_batch: &[u64],
+    align_chunks: &[u64],
+    outer_shape: &[u64],
+    baseline_rss_bytes: u64,
+    current_rss_bytes: u64,
+    available_bytes: u64,
+    budget_bytes: u128,
+    estimated_working_set_bytes: u128,
+    allow_coalesce: bool,
+    pareto_cap_bytes: Option<u128>,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    fullpos_workers_env: Option<&str>,
+    policy: &PlannerPolicy,
+) -> Result<AdjustedBatchWindow> {
+    policy.validate()?;
     let eff_workers = resolve_num_workers_from_env(num_workers, fullpos_workers_env)?;
     let n = current_batch.len();
     if align_chunks.len() != n || outer_shape.len() != n {
@@ -3199,7 +3457,7 @@ pub fn adjust_batch_window_with_shared_env(
 
     let rss_delta = current_rss_bytes.saturating_sub(baseline_rss_bytes);
     let rss_delta_128 = rss_delta as u128;
-    let raw_headroom = ((available_bytes as u128).saturating_mul(70) / 100)
+    let raw_headroom = scale_u128_by_ratio(available_bytes as u128, policy.node_headroom_ratio)
         .saturating_sub(shared_mmap_bytes as u128);
     let headroom =
         (raw_headroom / (eff_workers as u128)).saturating_sub(extra_private_bytes as u128);
@@ -3210,9 +3468,10 @@ pub fn adjust_batch_window_with_shared_env(
     let pareto_cap = pareto_cap_bytes.unwrap_or(budget_bytes).max(1);
     let coalesce_ceiling = effective_budget.min(pareto_cap);
 
-    let high_watermark = (budget_bytes.saturating_mul(80)) / 100;
-    let unexpected_growth = rss_delta_128 > estimated_working_set_bytes.saturating_mul(2)
-        && rss_delta_128 > (budget_bytes.saturating_mul(45)) / 100;
+    let high_watermark = scale_u128_by_ratio(budget_bytes, policy.high_watermark_ratio);
+    let unexpected_growth = rss_delta_128
+        > scale_u128_by_multiplier(estimated_working_set_bytes, policy.spike_multiplier)
+        && rss_delta_128 > scale_u128_by_ratio(budget_bytes, policy.spike_budget_ratio);
     let node_pressure = headroom < estimated_working_set_bytes
         && available_bytes > 0
         && estimated_working_set_bytes > 0;
@@ -3265,7 +3524,7 @@ pub fn adjust_batch_window_with_shared_env(
     // Coalesce only when candidate working set stays strictly within `min(effective_budget, pareto_cap)`
     // and incremental RSS headroom permits.
     if allow_coalesce
-        && rss_delta_128 <= (effective_budget / 4)
+        && rss_delta_128 <= scale_u128_by_ratio(effective_budget, policy.batch_coalesce_ratio)
         && estimated_working_set_bytes < coalesce_ceiling
     {
         for ax in 0..n {
@@ -3358,6 +3617,45 @@ pub fn adjust_vertical_chunk_levels_with_env(
     shared_mmap_bytes: u64,
     fullpos_workers_env: Option<&str>,
 ) -> Result<AdjustedVerticalChunkLevels> {
+    adjust_vertical_chunk_levels_with_policy_env(
+        current_chunk_levels,
+        total_levels,
+        storage_chunk_levels,
+        baseline_rss_bytes,
+        current_rss_bytes,
+        available_bytes,
+        budget_bytes,
+        per_level_bytes,
+        prefetch_buffers,
+        allow_grow,
+        num_workers,
+        extra_private_bytes,
+        shared_mmap_bytes,
+        fullpos_workers_env,
+        &PlannerPolicy::default(),
+    )
+}
+
+/// Policy-configurable closed-loop vertical chunk governor.
+#[allow(clippy::too_many_arguments)]
+pub fn adjust_vertical_chunk_levels_with_policy_env(
+    current_chunk_levels: usize,
+    total_levels: usize,
+    storage_chunk_levels: Option<usize>,
+    baseline_rss_bytes: u64,
+    current_rss_bytes: u64,
+    available_bytes: u64,
+    budget_bytes: u128,
+    per_level_bytes: u64,
+    prefetch_buffers: usize,
+    allow_grow: bool,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    fullpos_workers_env: Option<&str>,
+    policy: &PlannerPolicy,
+) -> Result<AdjustedVerticalChunkLevels> {
+    policy.validate()?;
     if current_chunk_levels == 0 {
         return Err(FullposError::InvalidArgument(
             "current_chunk_levels must be positive".to_string(),
@@ -3373,7 +3671,7 @@ pub fn adjust_vertical_chunk_levels_with_env(
     let cur = current_chunk_levels.min(total_levels);
     let rss_delta = current_rss_bytes.saturating_sub(baseline_rss_bytes);
     let rss_delta_128 = rss_delta as u128;
-    let raw_headroom = ((available_bytes as u128).saturating_mul(70) / 100)
+    let raw_headroom = scale_u128_by_ratio(available_bytes as u128, policy.node_headroom_ratio)
         .saturating_sub(shared_mmap_bytes as u128);
     let headroom =
         (raw_headroom / (eff_workers as u128)).saturating_sub(extra_private_bytes as u128);
@@ -3383,9 +3681,10 @@ pub fn adjust_vertical_chunk_levels_with_env(
         .saturating_mul(prefetch_buffers.max(1) as u128)
         .max(1);
     let cur_ws = (cur as u128).saturating_mul(unit_bytes);
-    let high_watermark = (budget_bytes.saturating_mul(80)) / 100;
-    let unexpected_growth = rss_delta_128 > cur_ws.saturating_mul(2)
-        && rss_delta_128 > (budget_bytes.saturating_mul(45)) / 100;
+    let high_watermark = scale_u128_by_ratio(budget_bytes, policy.high_watermark_ratio);
+    let unexpected_growth = rss_delta_128
+        > scale_u128_by_multiplier(cur_ws, policy.spike_multiplier)
+        && rss_delta_128 > scale_u128_by_ratio(budget_bytes, policy.spike_budget_ratio);
     let node_pressure = headroom < cur_ws && available_bytes > 0;
 
     if rss_delta_128 > high_watermark || unexpected_growth || node_pressure {
@@ -3407,7 +3706,7 @@ pub fn adjust_vertical_chunk_levels_with_env(
 
     if allow_grow
         && cur < total_levels
-        && rss_delta_128 < (effective_budget.saturating_mul(35)) / 100
+        && rss_delta_128 < scale_u128_by_ratio(effective_budget, policy.vertical_grow_ratio)
     {
         let raw_grow = cur.saturating_mul(2).min(total_levels);
         let cand = align_vertical_chunk_levels(raw_grow, total_levels, storage_chunk_levels);
@@ -3685,6 +3984,57 @@ pub fn plan_worker_pool_with_streaming_env(
     alloc_cpus_override: Option<usize>,
     streaming_sizing: Option<StreamingSizing>,
 ) -> Result<WorkerPoolPlan> {
+    plan_worker_pool_with_policy_env(
+        task_count,
+        per_worker_base_bytes,
+        extra_private_bytes,
+        shared_mmap_bytes,
+        per_task_bytes,
+        min_worker_budget_bytes,
+        max_workers,
+        threads_per_worker,
+        total_levels,
+        per_level_bytes,
+        storage_chunk_levels,
+        prefetch_buffers,
+        prefer_physical_cores,
+        clamp_low_ram,
+        explicit_max_mem_bytes,
+        mem_info_override,
+        fullpos_workers_env,
+        rayon_threads_env,
+        alloc_cpus_override,
+        streaming_sizing,
+        &PlannerPolicy::default(),
+    )
+}
+
+/// Policy-configurable worker-pool planner entry point.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_worker_pool_with_policy_env(
+    task_count: Option<usize>,
+    per_worker_base_bytes: u64,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    per_task_bytes: u64,
+    min_worker_budget_bytes: Option<u64>,
+    max_workers: Option<usize>,
+    threads_per_worker: Option<usize>,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
+    prefer_physical_cores: bool,
+    clamp_low_ram: bool,
+    explicit_max_mem_bytes: Option<u128>,
+    mem_info_override: Option<&SystemMemoryInfo>,
+    fullpos_workers_env: Option<&str>,
+    rayon_threads_env: Option<&str>,
+    alloc_cpus_override: Option<usize>,
+    streaming_sizing: Option<StreamingSizing>,
+    policy: &PlannerPolicy,
+) -> Result<WorkerPoolPlan> {
+    policy.validate()?;
     if task_count == Some(0) {
         return Err(FullposError::InvalidArgument(
             "task_count must be positive".to_string(),
@@ -3752,7 +4102,7 @@ pub fn plan_worker_pool_with_streaming_env(
             b1
         }
         None => {
-            let safe = (avail.saturating_mul(50)) / 100;
+            let safe = scale_u128_by_ratio(avail, policy.auto_budget_ratio);
             let floor = avail.min(16 * MIB_128);
             safe.max(floor).max(1)
         }
@@ -3782,6 +4132,7 @@ pub fn plan_worker_pool_with_streaming_env(
         .saturating_add(s_tile_128);
     let prefetch_mult = prefetch_buffers.max(1) as u128;
     let level_bytes_128 = (per_level_bytes.unwrap_or(0) as u128).max(s_per_level_128);
+    let default_worker_min_128 = (policy.worker_min_budget_bytes as u128).max(1);
     let min_budget_128: u128 = min_worker_budget_bytes
         .map(|v| (v as u128).max(1))
         .unwrap_or_else(|| {
@@ -3791,7 +4142,7 @@ pub fn plan_worker_pool_with_streaming_env(
             if derived > 0 {
                 derived
             } else {
-                DEFAULT_WORKER_MIN_BUDGET.min(eff_safe_pool)
+                default_worker_min_128.min(eff_safe_pool)
             }
         });
 
@@ -3806,9 +4157,9 @@ pub fn plan_worker_pool_with_streaming_env(
     };
 
     let effective_total = mem.total_bytes as u128;
-    let is_low_ram = clamp_low_ram && effective_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
-    let is_ultra_low_ram =
-        clamp_low_ram && (mem.available_bytes as u128) <= ULTRA_LOW_RAM_AVAILABLE_CEILING as u128;
+    let is_low_ram = clamp_low_ram && effective_total <= policy.low_ram_ceiling_bytes as u128;
+    let is_ultra_low_ram = clamp_low_ram
+        && (mem.available_bytes as u128) <= policy.ultra_low_ram_ceiling_bytes as u128;
     let mut low_ram_clamped = false;
 
     let cpu_cap = match threads_per_worker {
@@ -3833,8 +4184,9 @@ pub fn plan_worker_pool_with_streaming_env(
             || task_count.is_some_and(|tc| tc > 1)
         {
             warnings.push(format!(
-                "Low-RAM environment ({:.1} GiB <= 32 GiB): clamping num_workers=1 to avoid multi-process RSS duplication and swap; using Rayon intra-process parallelism.",
-                (effective_total as f64) / (GIB as f64)
+                "Low-RAM environment ({:.1} GiB <= {:.1} GiB): clamping num_workers=1 to avoid multi-process RSS duplication and swap; using Rayon intra-process parallelism.",
+                (effective_total as f64) / (GIB as f64),
+                (policy.low_ram_ceiling_bytes as f64) / (GIB as f64)
             ));
         }
         1usize
@@ -4931,5 +5283,130 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
         )
         .unwrap();
         assert_eq!(min_clamp.next_chunk_levels, 1);
+    }
+
+    #[test]
+    fn planner_policy_overrides_headroom_and_ceilings() {
+        let mut policy = PlannerPolicy::default();
+        assert!(policy.validate().is_ok());
+
+        // Headroom 0.70 triggers shrink at 800 MiB working set on 1000 MiB avail (raw=700 < 800),
+        // whereas headroom 0.90 permits it (raw=900 >= 800).
+        let shrunk = adjust_batch_window_with_policy_env(
+            &[4, 4],
+            &[2, 2],
+            &[16, 16],
+            100 * MIB,
+            150 * MIB,
+            1000 * MIB,
+            1000 * MIB_128,
+            800 * MIB_128,
+            false,
+            None,
+            Some(1),
+            0,
+            0,
+            None,
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(shrunk.action, "shrink");
+
+        policy.node_headroom_ratio = 0.90;
+        let held = adjust_batch_window_with_policy_env(
+            &[4, 4],
+            &[2, 2],
+            &[16, 16],
+            100 * MIB,
+            150 * MIB,
+            1000 * MIB,
+            1000 * MIB_128,
+            800 * MIB_128,
+            false,
+            None,
+            Some(1),
+            0,
+            0,
+            None,
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(held.action, "hold");
+
+        // Overflow-safe u128 ratio scaling test.
+        assert_eq!(
+            scale_u128_by_ratio(u128::MAX, 0.70),
+            (u128::MAX / 10_000) * 7_000 + ((u128::MAX % 10_000) * 7_000) / 10_000
+        );
+
+        // Low-RAM ceiling override unlocks multi-worker on 16 GiB node when lowered to 8 GiB.
+        let mem16 = SystemMemoryInfo {
+            total_bytes: 16 * GIB,
+            available_bytes: 14 * GIB,
+            process_rss_bytes: 128 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 16,
+            compressed_bytes: None,
+            physical_cpus: 8,
+            numa_nodes: 1,
+            probe_source: "test".to_string(),
+        };
+        let p_def = plan_worker_pool_with_policy_env(
+            Some(8),
+            256 * MIB,
+            0,
+            0,
+            0,
+            None,
+            Some(4),
+            None,
+            None,
+            None,
+            None,
+            1,
+            false,
+            true,
+            None,
+            Some(&mem16),
+            None,
+            None,
+            None,
+            None,
+            &PlannerPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p_def.num_workers, 1);
+
+        let custom_low = PlannerPolicy {
+            low_ram_ceiling_bytes: 8 * GIB,
+            ..PlannerPolicy::default()
+        };
+        let p_multi = plan_worker_pool_with_policy_env(
+            Some(8),
+            256 * MIB,
+            0,
+            0,
+            0,
+            None,
+            Some(4),
+            None,
+            None,
+            None,
+            None,
+            1,
+            false,
+            true,
+            None,
+            Some(&mem16),
+            None,
+            None,
+            None,
+            None,
+            &custom_low,
+        )
+        .unwrap();
+        assert!(p_multi.num_workers > 1);
     }
 }
