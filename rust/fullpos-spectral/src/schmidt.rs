@@ -18,6 +18,7 @@
 //!     3-term Legendre point evaluation (`m = 1` L'Hopital polar limit) fallback for extreme `T_geo`.
 
 use core::f64::consts::{PI, TAU};
+use std::sync::{Arc, OnceLock};
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
@@ -1587,7 +1588,7 @@ pub(crate) fn wigner_rotate_spectral_blocks(
 
 /// Precomputed per-wavenumber Legendre tables and quadrature weights for exact 1D Schmidt
 /// de-stretching from truncation `trunc` (stretching `rstret`) onto an unstretched sphere at `t_geo`.
-struct SchmidtDestretchPlan {
+pub(crate) struct SchmidtDestretchPlan {
     trunc: usize,
     t_geo: usize,
     ndgl: usize,
@@ -1652,6 +1653,25 @@ impl SchmidtDestretchPlan {
             p_sym,
             p_asym,
         })
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        use crate::{mat_bytes, vec_bytes};
+        let mats_bytes: usize = self
+            .p_src
+            .iter()
+            .chain(self.p_sym.iter())
+            .chain(self.p_asym.iter())
+            .map(mat_bytes)
+            .sum();
+        core::mem::size_of::<Self>()
+            + vec_bytes(&self.m_offsets_src)
+            + vec_bytes(&self.m_offsets_geo)
+            + vec_bytes(&self.row_scale)
+            + vec_bytes(&self.p_src)
+            + vec_bytes(&self.p_sym)
+            + vec_bytes(&self.p_asym)
+            + mats_bytes
     }
 
     /// Project `blocks` of `(nfld_chunk, nspec2_src)` coefficients onto unstretched spherical
@@ -1933,7 +1953,7 @@ fn build_vdtuv_specs(
 
 /// Reusable ring Legendre table exploiting N/S symmetry (`eval_legendre_split_nh`) when
 /// `mus_eval` is equatorially symmetric (halving both memory and setup/DGEMM FLOPs).
-enum RingLegendreCache {
+pub(crate) enum RingLegendreCache {
     Full(Vec<Mat<f64>>),
     SymmetricNh {
         ndgnh: usize,
@@ -1956,6 +1976,139 @@ impl RingLegendreCache {
             }
         }
         Self::Full(eval_legendre_on_mus(mus_eval, trunc, max_deg))
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        use crate::{mat_bytes, vec_bytes};
+        let inner = match self {
+            Self::Full(blocks) => vec_bytes(blocks) + blocks.iter().map(mat_bytes).sum::<usize>(),
+            Self::SymmetricNh { sym, asym, .. } => {
+                vec_bytes(sym)
+                    + vec_bytes(asym)
+                    + sym.iter().chain(asym.iter()).map(mat_bytes).sum::<usize>()
+            }
+        };
+        core::mem::size_of::<Self>() + inner
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum SchmidtCacheKey {
+    Destretch {
+        trunc: usize,
+        rstret_bits: u64,
+        t_geo: usize,
+        ndgl: usize,
+        scale_m1_sq: bool,
+    },
+    RingLeg {
+        trunc: usize,
+        max_deg: usize,
+        mus_hash: u64,
+        mus_bits: Vec<u64>,
+    },
+}
+
+pub(crate) enum SchmidtCacheValue {
+    Destretch(Arc<SchmidtDestretchPlan>),
+    RingLeg(Arc<RingLegendreCache>),
+}
+
+static GLOBAL_SCHMIDT_CACHE: OnceLock<crate::ByteLruCache<SchmidtCacheKey, SchmidtCacheValue>> =
+    OnceLock::new();
+
+#[inline]
+fn schmidt_cache() -> &'static crate::ByteLruCache<SchmidtCacheKey, SchmidtCacheValue> {
+    GLOBAL_SCHMIDT_CACHE.get_or_init(|| {
+        crate::ByteLruCache::new(
+            fullpos_core::runtime_config::spectral_plan_cache_size(),
+            fullpos_core::runtime_config::spectral_cache_max_bytes(),
+        )
+    })
+}
+
+#[inline]
+pub(crate) fn try_global_schmidt_cache(
+) -> Option<&'static crate::ByteLruCache<SchmidtCacheKey, SchmidtCacheValue>> {
+    GLOBAL_SCHMIDT_CACHE.get()
+}
+
+fn get_or_build_destretch(
+    trunc: usize,
+    rstret: f64,
+    t_geo: usize,
+    ndgl: usize,
+    scale_m1_sq: bool,
+) -> Result<Arc<SchmidtDestretchPlan>> {
+    let rstret_bits = if rstret == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        rstret.to_bits()
+    };
+    let key = SchmidtCacheKey::Destretch {
+        trunc,
+        rstret_bits,
+        t_geo,
+        ndgl,
+        scale_m1_sq,
+    };
+    let cache = schmidt_cache();
+    if let Some(val) = cache.get_by(|k| k == &key) {
+        if let SchmidtCacheValue::Destretch(plan) = &*val {
+            return Ok(Arc::clone(plan));
+        }
+    }
+    let plan = Arc::new(SchmidtDestretchPlan::build(
+        trunc,
+        rstret,
+        t_geo,
+        ndgl,
+        scale_m1_sq,
+    )?);
+    let bytes = plan.estimated_bytes();
+    let val = Arc::new(SchmidtCacheValue::Destretch(Arc::clone(&plan)));
+    let stored = cache.insert_or_get(key, val, bytes, |a, b| a == b);
+    match &*stored {
+        SchmidtCacheValue::Destretch(p) => Ok(Arc::clone(p)),
+        SchmidtCacheValue::RingLeg(_) => Ok(plan),
+    }
+}
+
+fn get_or_build_ring_legendre(
+    trunc: usize,
+    max_deg: usize,
+    mus_eval: &[f64],
+) -> Arc<RingLegendreCache> {
+    let mut mus_hash = 0x517c_c1b7_2722_0a95_u64 ^ ((mus_eval.len() as u64) << 16);
+    let mut mus_bits = Vec::with_capacity(mus_eval.len());
+    for &mu in mus_eval {
+        let b = if mu == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            mu.to_bits()
+        };
+        mus_hash = mus_hash.rotate_left(13).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b;
+        mus_bits.push(b);
+    }
+    let key = SchmidtCacheKey::RingLeg {
+        trunc,
+        max_deg,
+        mus_hash,
+        mus_bits,
+    };
+    let cache = schmidt_cache();
+    if let Some(val) = cache.get_by(|k| k == &key) {
+        if let SchmidtCacheValue::RingLeg(leg) = &*val {
+            return Arc::clone(leg);
+        }
+    }
+    let leg = Arc::new(RingLegendreCache::build(trunc, max_deg, mus_eval));
+    let bytes = leg.estimated_bytes();
+    let val = Arc::new(SchmidtCacheValue::RingLeg(Arc::clone(&leg)));
+    let stored = cache.insert_or_get(key, val, bytes, |a, b| a == b);
+    match &*stored {
+        SchmidtCacheValue::RingLeg(l) => Arc::clone(l),
+        SchmidtCacheValue::Destretch(_) => leg,
     }
 }
 
@@ -2314,7 +2467,7 @@ fn eval_spectral_at_rings_into<T: FullposFloat>(
     if nfld == 0 {
         return Ok(());
     }
-    let leg_cache = RingLegendreCache::build(trunc, max_deg, mus_eval);
+    let leg_cache = get_or_build_ring_legendre(trunc, max_deg, mus_eval);
     eval_spectral_at_rings_with_cache(
         coeffs, nfld, trunc, max_deg, tgt_grid, tgt_fft, &leg_cache, ring_scale, out,
     )
@@ -3235,7 +3388,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
         if nfld <= TIER3_FIELD_CHUNK {
             let spec_geo = {
                 let plan_ds =
-                    SchmidtDestretchPlan::build(trunc, src_params.rstret, t_geo, ndgl_geo, false)?;
+                    get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, false)?;
                 plan_ds.apply(&[&spec_src], nfld)
             };
             drop(spec_src);
@@ -3247,9 +3400,8 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
             );
         }
 
-        let leg_cache = RingLegendreCache::build(t_geo, t_geo, &mus_eval);
-        let plan_ds =
-            SchmidtDestretchPlan::build(trunc, src_params.rstret, t_geo, ndgl_geo, false)?;
+        let leg_cache = get_or_build_ring_legendre(t_geo, t_geo, &mus_eval);
+        let plan_ds = get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, false)?;
         let mut spec_rot = vec![0.0_f64; chunk_cap * nspec2_geo];
         let mut f0 = 0_usize;
         while f0 < nfld {
@@ -3561,7 +3713,7 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                 })
                 .collect();
             let tgt_fft = RingFftTable::build(tgt_grid)?;
-            let leg_cache = RingLegendreCache::build(trunc, trunc + 1, &mus_eval);
+            let leg_cache = get_or_build_ring_legendre(trunc, trunc + 1, &mus_eval);
             let tgt_rot = build_tgt_rot_opt(tgt_grid, &tgt_quad, tgt_params, tgt_frame)?;
             return synth_vordiv_at_rings_and_rotate(
                 &vor1,
@@ -3614,7 +3766,7 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
         drop(div1);
 
         let tgt_fft = RingFftTable::build(tgt_grid)?;
-        let leg_cache = RingLegendreCache::build(trunc, trunc + 1, &mus_t);
+        let leg_cache = get_or_build_ring_legendre(trunc, trunc + 1, &mus_t);
         let tgt_rot = build_tgt_rot_opt(tgt_grid, &tgt_quad, tgt_params, tgt_frame)?;
         return synth_vordiv_at_rings_and_rotate(
             &vor_rot,
@@ -3650,7 +3802,7 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
         if nfld <= TIER3_FIELD_CHUNK {
             let phys = {
                 let plan_ds =
-                    SchmidtDestretchPlan::build(trunc, src_params.rstret, t_geo, ndgl_geo, true)?;
+                    get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, true)?;
                 plan_ds.apply(&[&vor1, &div1], nfld)
             };
             drop(vor1);
@@ -3665,7 +3817,7 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                 &mut [&mut vor_rot, &mut div_rot],
             )?;
             drop(phys);
-            let leg_cache = RingLegendreCache::build(t_geo, t_geo + 1, &mus_t);
+            let leg_cache = get_or_build_ring_legendre(t_geo, t_geo + 1, &mus_t);
             return synth_vordiv_at_rings_and_rotate(
                 &vor_rot,
                 &div_rot,
@@ -3683,8 +3835,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
             );
         }
 
-        let plan_ds = SchmidtDestretchPlan::build(trunc, src_params.rstret, t_geo, ndgl_geo, true)?;
-        let leg_cache = RingLegendreCache::build(t_geo, t_geo + 1, &mus_t);
+        let plan_ds = get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, true)?;
+        let leg_cache = get_or_build_ring_legendre(t_geo, t_geo + 1, &mus_t);
         let chunk_cap = TIER3_FIELD_CHUNK.min(nfld);
         let mut vor_rot = vec![0.0_f64; chunk_cap * nspec2_geo];
         let mut div_rot = vec![0.0_f64; chunk_cap * nspec2_geo];

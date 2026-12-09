@@ -5780,6 +5780,58 @@ pub struct NablaPlan {
 }
 
 impl NablaPlan {
+    /// Estimate the heap and struct memory footprint of this spherical differential plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::plan::vec_bytes;
+        let csr_scalar_bytes =
+            |c: &CsrScalar| vec_bytes(&c.row_ptr) + vec_bytes(&c.col_idx) + vec_bytes(&c.w);
+        let csr_pair_bytes =
+            |c: &CsrPair| vec_bytes(&c.row_ptr) + vec_bytes(&c.col_idx) + vec_bytes(&c.w);
+        let kind_bytes = match &self.kind {
+            NablaPlanKind::Regular(r) => {
+                vec_bytes(&r.lats_desc)
+                    + vec_bytes(&r.cos_lat)
+                    + vec_bytes(&r.lons_asc)
+                    + vec_bytes(&r.lat_edges_desc)
+                    + vec_bytes(&r.dz)
+                    + vec_bytes(&r.dphi_band)
+                    + vec_bytes(&r.dlon_cell)
+                    + vec_bytes(&r.dlon_step)
+                    + vec_bytes(&r.ns_alpha)
+                    + vec_bytes(&r.opp_lon)
+                    + vec_bytes(&r.plus90_lon)
+                    + vec_bytes(&r.minus90_lon)
+                    + vec_bytes(&r.polar_nodes)
+            }
+            NablaPlanKind::ReducedRings(r) => {
+                vec_bytes(&r.lats_desc)
+                    + vec_bytes(&r.cos_lat)
+                    + vec_bytes(&r.nloen_desc)
+                    + vec_bytes(&r.user_offsets_desc)
+                    + vec_bytes(&r.lat_edges_desc)
+                    + vec_bytes(&r.dz)
+                    + vec_bytes(&r.dphi_band)
+                    + vec_bytes(&r.ns_alpha)
+                    + vec_bytes(&r.node_lats)
+                    + vec_bytes(&r.node_lons)
+                    + vec_bytes(&r.polar_nodes)
+                    + r.grad_y.get().map_or(0, csr_scalar_bytes)
+                    + r.div_v.get().map_or(0, csr_scalar_bytes)
+                    + r.lap_ns.get().map_or(0, csr_scalar_bytes)
+            }
+            NablaPlanKind::Mesh(m) => {
+                vec_bytes(&m.node_lats)
+                    + vec_bytes(&m.node_lons)
+                    + vec_bytes(&m.area_unit)
+                    + vec_bytes(&m.polar_nodes)
+                    + csr_pair_bytes(&m.grad)
+                    + csr_pair_bytes(&m.div)
+                    + m.lap.as_ref().map_or(0, csr_scalar_bytes)
+            }
+        };
+        core::mem::size_of::<Self>() + kind_bytes
+    }
+
     /// Build a reusable unit-sphere [`NablaPlan`] for any supported [`NablaGrid`].
     ///
     /// Automatically promotes uniform `ReducedGaussian` specs to the `O(nlat)`
@@ -6169,6 +6221,16 @@ impl NablaPlanCache {
         self.cache.set_max_entries(max_entries);
     }
 
+    /// Update the byte budget and evict oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
+    }
+
     /// Retrieve a cached [`NablaPlan`] for `grid` or build and insert it cleanly.
     pub fn get_or_build(&self, grid: &NablaGrid) -> Result<Arc<NablaPlan>> {
         let fp = grid.fingerprint();
@@ -6176,18 +6238,26 @@ impl NablaPlanCache {
             return Ok(hit);
         }
         let plan = Arc::new(NablaPlan::build(grid)?);
+        let bytes = plan.estimated_bytes();
         let key = NablaCacheKey {
             fp,
             grid: grid.clone(),
         };
         Ok(self
             .cache
-            .insert_or_get(key, plan, |a, b| a.fp == b.fp && a.grid.exact_eq(&b.grid)))
+            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
+                a.fp == b.fp && a.grid.exact_eq(&b.grid)
+            }))
     }
 
     /// Number of currently cached plans.
     pub fn len(&self) -> usize {
         self.cache.len()
+    }
+
+    /// Return the estimated total cached bytes.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
     }
 
     /// Return `true` when no plans are cached.
@@ -6214,6 +6284,13 @@ pub fn global_nabla_cache() -> &'static NablaPlanCache {
     GLOBAL_NABLA_CACHE.get_or_init(NablaPlanCache::new)
 }
 
+#[inline]
+pub(crate) fn cached_nabla_bytes() -> usize {
+    GLOBAL_NABLA_CACHE
+        .get()
+        .map_or(0, NablaPlanCache::total_bytes)
+}
+
 /// Clear all cached [`NablaPlan`] instances (also invoked by [`crate::clear_caches`]).
 pub fn clear_nabla_caches() {
     if let Some(cache) = GLOBAL_NABLA_CACHE.get() {
@@ -6223,7 +6300,10 @@ pub fn clear_nabla_caches() {
 
 pub(crate) fn sync_nabla_cache_limit() {
     if let Some(cache) = GLOBAL_NABLA_CACHE.get() {
-        cache.set_max_entries(runtime_config::nabla_plan_cache_size());
+        cache.set_limits(
+            runtime_config::nabla_plan_cache_size(),
+            runtime_config::horizontal_cache_max_bytes(),
+        );
     }
 }
 

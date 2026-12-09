@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._resource_budget import scoped_threads
+from .._resource_budget import (
+    _DEFAULT_PLANNER_POLICY,
+    _resolve_per_worker_budget_bytes,
+    get_active_resource_budget,
+    resolve_planner_policy_dict,
+    scoped_threads,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
@@ -303,7 +309,7 @@ def _normalize_xr_surface_field(
         return xr_mod.DataArray(arr, dims=other_dims)
 
     if allow_lnsp and _is_lnsp_dataarray(val):
-        val = xr_mod.apply_ufunc(np.exp, val)
+        val = xr_mod.apply_ufunc(np.exp, val, dask="allowed")
         val.name = "sp"
 
     if "time" in reference.dims and "time" not in val.dims and val.ndim > 0:
@@ -694,12 +700,128 @@ def _build_coord_kwargs_for_selection(
     return {key: p_in, "ps": ps_flat}
 
 
+def _exceeds_active_mem_budget(
+    *,
+    nlev: int,
+    per_level_bytes: int,
+    n_3d_fields: int = 1,
+    include_output_3d: bool = False,
+) -> bool:
+    """Return ``True`` when the full 3D working set exceeds active ``ResourceBudget.max_mem``."""
+    if nlev <= 1 or per_level_bytes <= 0:
+        return False
+    budget = get_active_resource_budget()
+    per_worker_budget = _resolve_per_worker_budget_bytes(budget)
+    if per_worker_budget is None:
+        return False
+    policy_obj, _ = resolve_planner_policy_dict(None, budget)
+    eff_policy = policy_obj if policy_obj is not None else _DEFAULT_PLANNER_POLICY
+    working_bytes = (nlev * per_level_bytes * max(1, int(n_3d_fields))) + (
+        nlev * per_level_bytes if include_output_3d else 0
+    )
+    threshold = max(1, int(per_worker_budget * float(eff_policy.high_watermark_ratio)))
+    return working_bytes > threshold
+
+
+def _auto_lead_chunks_for_budget(
+    da: Any,
+    *,
+    vdim: str,
+    n_3d_fields: int = 1,
+    include_output_3d: bool = False,
+) -> dict[str, int] | None:
+    """Choose leading-dimension chunks for N-D pressure coordinates under tight ``max_mem``."""
+    budget = get_active_resource_budget()
+    per_worker_budget = _resolve_per_worker_budget_bytes(budget)
+    if per_worker_budget is None:
+        return None
+    leading_dims = [str(d) for d in da.dims if str(d) != vdim]
+    if not leading_dims:
+        return None
+    nlev = max(1, int(da.sizes[vdim]))
+    ncol = max(1, int(da.size) // nlev) if da.size > 0 else 0
+    if ncol <= 1:
+        return None
+    policy_obj, _ = resolve_planner_policy_dict(None, budget)
+    eff_policy = policy_obj if policy_obj is not None else _DEFAULT_PLANNER_POLICY
+    itemsize = max(1, int(getattr(getattr(da, "dtype", None), "itemsize", 8)))
+    bytes_per_col = max(1, nlev * itemsize * (max(1, int(n_3d_fields)) + int(include_output_3d) + 1))
+    allowed = max(bytes_per_col, int(per_worker_budget * float(eff_policy.slab_budget_fraction)))
+    target_cols = max(1, allowed // bytes_per_col)
+    if target_cols >= ncol:
+        return None
+    auto: dict[str, int] = {}
+    remaining_inner = 1
+    for dim_str in reversed(leading_dims):
+        size = int(da.sizes[dim_str])
+        if size * remaining_inner <= target_cols:
+            remaining_inner *= size
+        else:
+            auto[dim_str] = max(1, target_cols // remaining_inner)
+            remaining_inner *= auto[dim_str]
+    return auto or None
+
+
+def _resolve_numpy_streaming_plan(
+    shape: tuple[int, ...],
+    *,
+    axis: int,
+    itemsize: int,
+    chunks: Any,
+    auto_stream: bool | None,
+    n_3d_fields: int = 1,
+    include_output_3d: bool = False,
+) -> tuple[bool, int | None]:
+    """Decide whether a pure-NumPy vertical call should stream across slabs."""
+    v_chunk_explicit: int | None = None
+    if isinstance(chunks, bool):
+        raise ValueError("chunks must be a positive integer or mapping, not bool")
+    if isinstance(chunks, int):
+        if int(chunks) <= 0:
+            raise ValueError("chunks must be positive")
+        v_chunk_explicit = int(chunks)
+    elif isinstance(chunks, Mapping):
+        for val in chunks.values():
+            if val not in (None, -1):
+                iv = int(val)
+                if iv <= 0:
+                    raise ValueError("chunks sizes must be positive")
+                v_chunk_explicit = iv
+                break
+
+    if auto_stream is False:
+        return False, None
+    ndim = len(shape)
+    if ndim == 0:
+        return False, v_chunk_explicit
+    norm_axis = axis + ndim if axis < 0 else axis
+    if norm_axis < 0 or norm_axis >= ndim:
+        return False, v_chunk_explicit
+    nlev = int(shape[norm_axis])
+    if nlev <= 1:
+        return False, v_chunk_explicit
+    if auto_stream is True:
+        return True, v_chunk_explicit
+    if v_chunk_explicit is not None and v_chunk_explicit < nlev:
+        return True, v_chunk_explicit
+    ncol = max(1, _prod(shape) // nlev)
+    should = _exceeds_active_mem_budget(
+        nlev=nlev,
+        per_level_bytes=ncol * max(1, int(itemsize)),
+        n_3d_fields=n_3d_fields,
+        include_output_3d=include_output_3d,
+    )
+    return should, v_chunk_explicit
+
+
 def _resolve_vertical_streaming_plan(
     da: Any,
     *,
     vdim: str,
     chunks: Any,
     auto_stream: bool | None,
+    n_3d_fields: int = 1,
+    include_output_3d: bool = False,
 ) -> tuple[bool, int | None, dict[str, int] | None, int | None]:
     """Decide whether to stream ``da`` level-by-level via a vertical accumulator."""
     da_chunks = getattr(da, "chunks", None)
@@ -710,7 +832,9 @@ def _resolve_vertical_streaming_plan(
 
     v_chunk_explicit: int | None = None
     lead_chunks: dict[str, int] | None = None
-    if isinstance(chunks, int) and not isinstance(chunks, bool):
+    if isinstance(chunks, bool):
+        raise ValueError("chunks must be a positive integer or mapping, not bool")
+    if isinstance(chunks, int):
         if int(chunks) <= 0:
             raise ValueError("chunks must be positive")
         v_chunk_explicit = int(chunks)
@@ -735,6 +859,15 @@ def _resolve_vertical_streaming_plan(
         return True, v_chunk_explicit, lead_chunks, storage_chunk_levels
     nlev = int(da.sizes[vdim]) if vdim in da.dims else 0
     should = bool(is_lazy or (v_chunk_explicit is not None and v_chunk_explicit < nlev))
+    if not should and nlev > 1:
+        itemsize = max(1, int(getattr(getattr(da, "dtype", None), "itemsize", 8)))
+        ncol = max(1, int(da.size) // nlev) if getattr(da, "size", 0) else 0
+        should = _exceeds_active_mem_budget(
+            nlev=nlev,
+            per_level_bytes=ncol * itemsize,
+            n_3d_fields=n_3d_fields,
+            include_output_3d=include_output_3d,
+        )
     return should, v_chunk_explicit, lead_chunks, storage_chunk_levels
 
 
@@ -756,7 +889,12 @@ def _iter_adaptive_vertical_ranges(
     )
     if explicit_chunk_levels is not None:
         chunker.chunk_levels = min(nlev, max(1, int(explicit_chunk_levels)))
-    yield from chunker
+    threads = getattr(chunker, "rayon_threads_per_worker", None)
+    if threads is not None:
+        with scoped_threads(threads):
+            yield from chunker
+    else:
+        yield from chunker
 
 
 def _run_column_integral_da_values(
@@ -1184,7 +1322,38 @@ def column_integral(
             return xr_mod.Dataset(data_vars, coords=shared_coords, attrs=ds_attrs)
 
         arr = np.asarray(values)
+        if arr.ndim == 0:
+            raise ValueError("input array must be at least 1D")
+        norm_axis = axis + arr.ndim if axis < 0 else axis
+        if norm_axis < 0 or norm_axis >= arr.ndim:
+            raise ValueError(f"axis {axis} is out of bounds for array of dimension {arr.ndim}")
         work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+            arr.shape,
+            axis=norm_axis,
+            itemsize=work_dtype.itemsize,
+            chunks=chunks,
+            auto_stream=auto_stream,
+            n_3d_fields=1,
+            include_output_3d=False,
+        )
+        if should_stream:
+            return _stream_numpy_column_integral(
+                arr,
+                norm_axis=norm_axis,
+                work_dtype=work_dtype,
+                pressure=pressure,
+                half_pressures=half_pressures,
+                hybrid_coefficients=hybrid_coefficients,
+                surface_pressure=surface_pressure,
+                p_top=p_top,
+                p_bottom=p_bottom,
+                divide_by_g=divide_by_g,
+                skipna=skipna,
+                v_chunk_explicit=v_chunk_explicit,
+                constants=tc,
+            )
+
         vals_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
         nlev = vals_3d.shape[1]
         coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
@@ -1209,6 +1378,120 @@ def column_integral(
             constants=tc,
         )
         return _reshape_collapsed(out, outer_shape, inner_shape)
+
+
+def _stream_numpy_column_integral(
+    arr: np.ndarray,
+    *,
+    norm_axis: int,
+    work_dtype: np.dtype,
+    pressure,
+    half_pressures,
+    hybrid_coefficients,
+    surface_pressure,
+    p_top,
+    p_bottom,
+    divide_by_g: bool,
+    skipna: bool,
+    v_chunk_explicit: int | None,
+    constants,
+) -> np.ndarray:
+    """Stream a NumPy column integral slab-by-slab without a full 3D copy."""
+    from .streaming import StreamingColumnIntegralAccumulator
+
+    outer_shape = arr.shape[:norm_axis]
+    nlev = int(arr.shape[norm_axis])
+    inner_shape = arr.shape[norm_axis + 1 :]
+    other_shape = outer_shape + inner_shape
+    ncol = _prod(other_shape)
+
+    mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
+    if mode_count != 1:
+        raise ValueError(
+            "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
+        )
+    pt_arg = _prepare_numpy_surface_field(p_top, other_shape, ncol, "p_top")
+    pb_arg = _prepare_numpy_surface_field(p_bottom, other_shape, ncol, "p_bottom")
+    ps_arg = _prepare_numpy_surface_field(surface_pressure, other_shape, ncol, "surface_pressure")
+    common_kw: dict[str, Any] = {
+        "p_top": pt_arg,
+        "p_bottom": pb_arg,
+        "constants": constants,
+        "input_itemsize": work_dtype.itemsize,
+        "divide_by_g": bool(divide_by_g),
+        "skipna": bool(skipna),
+    }
+
+    p_nd_arr: np.ndarray | None = None
+    p_dt: np.dtype[Any] = np.dtype(np.float64)
+    is_half = False
+    if hybrid_coefficients is not None:
+        if ps_arg is None:
+            raise ValueError(
+                "surface_pressure is required when hybrid_coefficients is provided"
+            )
+        ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
+        if ak.size != nlev + 1:
+            raise ValueError(
+                f"hybrid coefficients length {ak.size} must equal nlev + 1 ({nlev + 1})"
+            )
+        acc = StreamingColumnIntegralAccumulator.hybrid("generic", ak, bk, ps_arg, **common_kw)
+    else:
+        is_half = half_pressures is not None
+        pname = "half_pressures" if is_half else "pressure"
+        expected_n = nlev + 1 if is_half else nlev
+        p_raw = np.asarray(half_pressures if is_half else pressure)
+        if p_raw.ndim == 1:
+            if p_raw.size != expected_n:
+                raise ValueError(f"{pname} length {p_raw.size} must equal {expected_n}")
+            p_1d_arr = np.ascontiguousarray(p_raw, dtype=np.float64)
+            factory_1d = (
+                StreamingColumnIntegralAccumulator.half_pressure_1d
+                if is_half
+                else StreamingColumnIntegralAccumulator.full_pressure_1d
+            )
+            acc = factory_1d("generic", ncol, p_1d_arr, ps=ps_arg, **common_kw)
+        else:
+            if p_raw.ndim != len(other_shape) + 1:
+                raise ValueError(
+                    f"{pname} must be 1D or have the same ndim ({len(other_shape) + 1}) as values, got {p_raw.ndim}D"
+                )
+            p_other = tuple(s for i, s in enumerate(p_raw.shape) if i != norm_axis)
+            if p_other != other_shape:
+                raise ValueError(
+                    f"{pname} non-vertical shape {p_other} must match values non-vertical shape {other_shape}"
+                )
+            if p_raw.shape[norm_axis] != expected_n:
+                raise ValueError(
+                    f"{pname} axis {norm_axis} size {p_raw.shape[norm_axis]} must equal {expected_n}"
+                )
+            factory_nd = (
+                StreamingColumnIntegralAccumulator.half_pressure_chunked
+                if is_half
+                else StreamingColumnIntegralAccumulator.full_pressure_chunked
+            )
+            extra_kw: dict[str, Any] = {} if is_half else {"direction": "top_down"}
+            acc = factory_nd("generic", ncol, nlev, ps=ps_arg, **extra_kw, **common_kw)
+            p_nd_arr = p_raw
+            p_dt = np.dtype(np.float32) if p_nd_arr.dtype == np.float32 else np.dtype(np.float64)
+
+    for k_start, k_stop in _iter_adaptive_vertical_ranges(
+        acc,
+        nlev=nlev,
+        direction="top_down",
+        explicit_chunk_levels=v_chunk_explicit,
+    ):
+        v_sl = (slice(None),) * norm_axis + (slice(k_start, k_stop),)
+        slab_3d, _, _, _ = _view_nd_strided_3d(arr[v_sl], norm_axis, work_dtype)
+        p_chunk = None
+        if p_nd_arr is not None:
+            p_end = k_stop + (1 if is_half else 0)
+            p_sl = (slice(None),) * norm_axis + (slice(k_start, p_end),)
+            p_chunk, _, _, _ = _view_nd_strided_3d(p_nd_arr[p_sl], norm_axis, p_dt)
+        acc.update_scalar(k_start, k_stop, slab_3d, p_chunk=p_chunk)
+
+    native = acc.finalize(consume=True, as_xarray=False)
+    return _reshape_collapsed(native, outer_shape, inner_shape)
 
 
 def diagnose_tcwv(
@@ -1293,7 +1576,39 @@ def diagnose_tcwv(
             )
 
     arr = np.asarray(specific_humidity)
+    if arr.ndim == 0:
+        raise ValueError("input array must be at least 1D")
+    norm_axis = axis + arr.ndim if axis < 0 else axis
+    if norm_axis < 0 or norm_axis >= arr.ndim:
+        raise ValueError(f"axis {axis} is out of bounds for array of dimension {arr.ndim}")
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+        arr.shape,
+        axis=norm_axis,
+        itemsize=work_dtype.itemsize,
+        chunks=chunks,
+        auto_stream=None,
+        n_3d_fields=1,
+        include_output_3d=False,
+    )
+    if should_stream:
+        with scoped_threads(num_threads):
+            return _stream_numpy_column_integral(
+                arr,
+                norm_axis=norm_axis,
+                work_dtype=work_dtype,
+                pressure=pressure,
+                half_pressures=half_pressures,
+                hybrid_coefficients=hybrid_coefficients,
+                surface_pressure=surface_pressure,
+                p_top=p_top,
+                p_bottom=p_bottom,
+                divide_by_g=True,
+                skipna=skipna,
+                v_chunk_explicit=v_chunk_explicit,
+                constants=tc,
+            )
+
     q_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
     nlev = q_3d.shape[1]
     coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(

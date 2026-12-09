@@ -69,6 +69,167 @@ pub use lam_ezone::{
     LamEzonePlan, DEFAULT_BOYD_SCALE, DEFAULT_MIN_EZONE_WIDTH,
 };
 pub use legendre::{ledir, leinv, suleg, suleg_for_geometry, supol, LegendreTable};
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[inline]
+pub(crate) fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(core::mem::size_of::<T>())
+}
+
+#[inline]
+pub(crate) fn mat_bytes(m: &faer::Mat<f64>) -> usize {
+    m.nrows()
+        .saturating_mul(m.ncols())
+        .saturating_mul(core::mem::size_of::<f64>())
+}
+
+#[derive(Debug)]
+struct ByteLruEntry<K, V> {
+    key: K,
+    bytes: usize,
+    value: Arc<V>,
+}
+
+#[derive(Debug)]
+struct ByteLruInner<K, V> {
+    total_bytes: usize,
+    entries: Vec<ByteLruEntry<K, V>>,
+}
+
+/// Thread-safe entry- and byte-bounded LRU cache shared across spectral caches.
+#[derive(Debug)]
+pub(crate) struct ByteLruCache<K, V> {
+    max_entries: AtomicUsize,
+    max_bytes: AtomicUsize,
+    inner: Mutex<ByteLruInner<K, V>>,
+}
+
+impl<K, V> ByteLruCache<K, V> {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let cap = max_entries.max(1);
+        let byte_cap = max_bytes.max(1);
+        Self {
+            max_entries: AtomicUsize::new(cap),
+            max_bytes: AtomicUsize::new(byte_cap),
+            inner: Mutex::new(ByteLruInner {
+                total_bytes: 0,
+                entries: Vec::with_capacity(cap),
+            }),
+        }
+    }
+
+    fn evict_excess(guard: &mut ByteLruInner<K, V>, max_entries: usize, max_bytes: usize) {
+        while guard.entries.len() > max_entries {
+            let removed = guard.entries.remove(0);
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
+        }
+        while guard.entries.len() > 1 && guard.total_bytes > max_bytes {
+            let removed = guard.entries.remove(0);
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    pub(crate) fn set_max_entries(&self, max_entries: usize) {
+        let cap = max_entries.max(1);
+        self.max_entries.store(cap, Ordering::Relaxed);
+        let byte_cap = self.max_bytes.load(Ordering::Relaxed).max(1);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_excess(&mut guard, cap, byte_cap);
+    }
+
+    pub(crate) fn set_max_bytes(&self, max_bytes: usize) {
+        let byte_cap = max_bytes.max(1);
+        self.max_bytes.store(byte_cap, Ordering::Relaxed);
+        let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_excess(&mut guard, cap, byte_cap);
+    }
+
+    pub(crate) fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        let cap = max_entries.max(1);
+        let byte_cap = max_bytes.max(1);
+        self.max_entries.store(cap, Ordering::Relaxed);
+        self.max_bytes.store(byte_cap, Ordering::Relaxed);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_excess(&mut guard, cap, byte_cap);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+    }
+
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner.lock().map(|g| g.total_bytes).unwrap_or(0)
+    }
+
+    pub(crate) fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<Arc<V>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = guard.entries.iter().position(|e| pred(&e.key))?;
+        let entry = guard.entries.remove(pos);
+        let value = Arc::clone(&entry.value);
+        guard.entries.push(entry);
+        Some(value)
+    }
+
+    pub(crate) fn find_value(&self, mut pred: impl FnMut(&K) -> bool) -> Option<Arc<V>> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .iter()
+            .find(|e| pred(&e.key))
+            .map(|e| Arc::clone(&e.value))
+    }
+
+    pub(crate) fn insert_or_get(
+        &self,
+        key: K,
+        value: Arc<V>,
+        bytes: usize,
+        mut pred: impl FnMut(&K, &K) -> bool,
+    ) -> Arc<V> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.entries.iter().position(|e| pred(&e.key, &key)) {
+            let entry = guard.entries.remove(pos);
+            let existing = Arc::clone(&entry.value);
+            guard.entries.push(entry);
+            return existing;
+        }
+        let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+        let byte_cap = self.max_bytes.load(Ordering::Relaxed).max(1);
+        while guard.entries.len() >= cap {
+            let removed = guard.entries.remove(0);
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+        guard.entries.push(ByteLruEntry {
+            key,
+            bytes,
+            value: Arc::clone(&value),
+        });
+        while guard.entries.len() > 1 && guard.total_bytes > byte_cap {
+            let removed = guard.entries.remove(0);
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
+        }
+        value
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.clear();
+        guard.total_bytes = 0;
+    }
+}
+
+/// Return the total estimated memory footprint (in bytes) of all currently cached spectral plans.
+pub fn cached_bytes() -> usize {
+    engine::try_global_spectral_cache().map_or(0, |c| c.total_bytes())
+        + lam::try_global_lam_spectral_cache().map_or(0, |c| c.total_bytes())
+        + healpix::try_global_healpix_spectral_cache().map_or(0, |c| c.total_bytes())
+        + filter::try_global_stretched_filter_cache().map_or(0, |c| c.total_bytes())
+        + schmidt::try_global_schmidt_cache().map_or(0, |c| c.total_bytes())
+}
 pub use schmidt::{
     geographic_to_schmidt, geographic_to_schmidt_point, schmidt_grid_coordinates,
     schmidt_grid_coordinates_with_quad, schmidt_map_factor_at_geo_point,

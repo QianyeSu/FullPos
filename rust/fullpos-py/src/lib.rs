@@ -120,6 +120,19 @@ fn clear_caches(include_thread_pools: bool) {
     clear_caches_internal(include_thread_pools);
 }
 
+/// Return estimated cached memory footprints (in bytes) across spectral and horizontal plan caches.
+#[pyfunction]
+fn cached_memory_bytes(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let spectral_bytes = fullpos_spectral::cached_bytes();
+    let horizontal_bytes = fullpos_horizontal::cached_bytes();
+    let total_bytes = spectral_bytes.saturating_add(horizontal_bytes);
+    let dict = PyDict::new(py);
+    dict.set_item("spectral_bytes", spectral_bytes)?;
+    dict.set_item("horizontal_bytes", horizontal_bytes)?;
+    dict.set_item("total_bytes", total_bytes)?;
+    Ok(dict)
+}
+
 /// Set or clear the calling thread's scoped Rayon thread count override.
 #[pyfunction]
 #[pyo3(signature = (n=None))]
@@ -158,6 +171,7 @@ fn active_rayon_threads() -> usize {
 fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(active_rayon_threads, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
+    m.add_function(wrap_pyfunction!(cached_memory_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(clear_caches, m)?)?;
     m.add_function(wrap_pyfunction!(set_scoped_threads, m)?)?;
     area::register(m)?;

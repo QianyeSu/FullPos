@@ -2801,6 +2801,68 @@ pub fn plan_streaming_rechunk_with_policy_env(
     alloc_cpus_override: Option<usize>,
     policy: &PlannerPolicy,
 ) -> Result<StreamingRechunkPlan> {
+    plan_streaming_rechunk_with_streaming_policy_env(
+        outer_shape,
+        horiz_src_elements,
+        horiz_tgt_shape,
+        itemsize,
+        num_concurrent_vars,
+        source_outer_chunks,
+        target_outer_chunks,
+        target_horiz_chunks,
+        explicit_batch_size,
+        explicit_max_mem_bytes,
+        zarr_v3_sharding_available,
+        has_vertical_fn,
+        dim0_inherited_batch,
+        mem_info_override,
+        num_workers,
+        extra_private_bytes,
+        shared_mmap_bytes,
+        total_levels,
+        per_level_bytes,
+        storage_chunk_levels,
+        prefetch_buffers,
+        fullpos_workers_env,
+        rayon_threads_env,
+        alloc_cpus_override,
+        policy,
+        0,
+        0,
+    )
+}
+
+/// Policy- and streaming-accumulator-configurable streaming planner entry point.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_streaming_rechunk_with_streaming_policy_env(
+    outer_shape: &[u64],
+    horiz_src_elements: u64,
+    horiz_tgt_shape: &[u64],
+    itemsize: u64,
+    num_concurrent_vars: u64,
+    source_outer_chunks: Option<&[u64]>,
+    target_outer_chunks: Option<&[u64]>,
+    target_horiz_chunks: Option<&[u64]>,
+    explicit_batch_size: Option<u64>,
+    explicit_max_mem_bytes: Option<u128>,
+    zarr_v3_sharding_available: bool,
+    has_vertical_fn: bool,
+    dim0_inherited_batch: bool,
+    mem_info_override: Option<&SystemMemoryInfo>,
+    num_workers: Option<usize>,
+    extra_private_bytes: u64,
+    shared_mmap_bytes: u64,
+    total_levels: Option<usize>,
+    per_level_bytes: Option<u64>,
+    storage_chunk_levels: Option<usize>,
+    prefetch_buffers: usize,
+    fullpos_workers_env: Option<&str>,
+    rayon_threads_env: Option<&str>,
+    alloc_cpus_override: Option<usize>,
+    policy: &PlannerPolicy,
+    state_bytes: u64,
+    tile_scratch_bytes: u64,
+) -> Result<StreamingRechunkPlan> {
     policy.validate()?;
     if itemsize == 0 {
         return Err(FullposError::InvalidArgument(
@@ -2924,8 +2986,8 @@ pub fn plan_streaming_rechunk_with_policy_env(
         is_low_ram,
         is_ultra_low_ram,
         true,
-        0,
-        0,
+        state_bytes as u128,
+        tile_scratch_bytes as u128,
         storage_chunk_levels,
     );
 
@@ -5408,5 +5470,119 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
         )
         .unwrap();
         assert!(p_multi.num_workers > 1);
+    }
+
+    #[test]
+    fn streaming_rechunk_accounts_for_state_and_tile_scratch_headroom() {
+        let mid_8g = SystemMemoryInfo {
+            total_bytes: 16 * GIB,
+            available_bytes: 8 * GIB,
+            process_rss_bytes: 128 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 8,
+            compressed_bytes: None,
+            physical_cpus: 4,
+            numa_nodes: 1,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+        let p_zero = plan_streaming_rechunk_with_streaming_policy_env(
+            &[137, 8],
+            1024,
+            &[1024],
+            4,
+            1,
+            None,
+            None,
+            None,
+            None,
+            Some(3 * (GIB as u128)),
+            true,
+            true,
+            false,
+            Some(&mid_8g),
+            Some(1),
+            0,
+            0,
+            Some(137),
+            Some(320 * MIB),
+            None,
+            1,
+            None,
+            None,
+            None,
+            &PlannerPolicy::default(),
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(p_zero.vertical_chunk_levels, Some(4));
+
+        // state_bytes=1 GiB + finalization_headroom=1 GiB leaves 1 GiB -> 3 * 320 MiB <= 1 GiB
+        let p_state = plan_streaming_rechunk_with_streaming_policy_env(
+            &[137, 8],
+            1024,
+            &[1024],
+            4,
+            1,
+            None,
+            None,
+            None,
+            None,
+            Some(3 * (GIB as u128)),
+            true,
+            true,
+            false,
+            Some(&mid_8g),
+            Some(1),
+            0,
+            0,
+            Some(137),
+            Some(320 * MIB),
+            None,
+            1,
+            None,
+            None,
+            None,
+            &PlannerPolicy::default(),
+            GIB,
+            0,
+        )
+        .unwrap();
+        assert_eq!(p_state.vertical_chunk_levels, Some(3));
+
+        // Adding tile_scratch_bytes=128 MiB pushes 3 * 320 MiB + 128 MiB > 1 GiB -> shrinks to 2
+        let p_tile = plan_streaming_rechunk_with_streaming_policy_env(
+            &[137, 8],
+            1024,
+            &[1024],
+            4,
+            1,
+            None,
+            None,
+            None,
+            None,
+            Some(3 * (GIB as u128)),
+            true,
+            true,
+            false,
+            Some(&mid_8g),
+            Some(1),
+            0,
+            0,
+            Some(137),
+            Some(320 * MIB),
+            None,
+            1,
+            None,
+            None,
+            None,
+            &PlannerPolicy::default(),
+            GIB,
+            128 * MIB,
+        )
+        .unwrap();
+        assert_eq!(p_tile.vertical_chunk_levels, Some(2));
     }
 }

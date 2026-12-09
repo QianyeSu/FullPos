@@ -65,7 +65,7 @@ def parse_memory_size_bytes(raw: Any, *, name: str = "bytes") -> int:
 
 @dataclass(frozen=True, slots=True)
 class RuntimeConfig:
-    """Snapshot of all 54 runtime-tunable parameters in ``fullpos-core``."""
+    """Snapshot of all 56 runtime-tunable parameters in ``fullpos-core``."""
 
     # --- Plan & thread-pool LRU cache limits ---
     spectral_plan_cache_size: int = 4
@@ -77,6 +77,8 @@ class RuntimeConfig:
     nabla_plan_cache_size: int = 4
     healpix_coord_cache_size: int = 4
     thread_pool_cache_size: int = 8
+    spectral_cache_max_bytes: int = 2 * 1024 * 1024 * 1024
+    horizontal_cache_max_bytes: int = 1024 * 1024 * 1024
 
     # --- Spectral scratch & algorithm limits ---
     fourier_scratch_bytes: int = 384 * 1024 * 1024
@@ -146,6 +148,9 @@ _INT_FIELD_NAMES = frozenset(
     if isinstance(val, int) and not isinstance(val, bool)
 )
 _FLOAT_FIELD_NAMES = frozenset(_RUNTIME_FIELDS) - _INT_FIELD_NAMES
+_MEM_BYTE_FIELD_NAMES = frozenset(
+    {"fourier_scratch_bytes", "spectral_cache_max_bytes", "horizontal_cache_max_bytes"}
+)
 
 
 def _normalize_runtime_updates(
@@ -176,7 +181,7 @@ def _normalize_runtime_updates(
         if val is None or (isinstance(val, str) and val.strip().lower() == "auto"):
             out[key] = getattr(_DEFAULT_RUNTIME_CONFIG, key)
         elif key in _INT_FIELD_NAMES:
-            if key == "fourier_scratch_bytes" and isinstance(val, str):
+            if key in _MEM_BYTE_FIELD_NAMES and isinstance(val, str):
                 out[key] = parse_memory_size_bytes(val, name=key)
             elif isinstance(val, bool) or not isinstance(val, numbers.Integral):
                 raise ValueError(f"RuntimeConfig.{key} must be an integer, got {val!r}")
@@ -213,7 +218,8 @@ def set_runtime_config(
     Accepts a :class:`RuntimeConfig`, a mapping of field overrides, and/or
     keyword arguments. Passing ``"auto"`` or ``None`` for any field resets that
     field to its calibrated default. Memory size strings such as ``"512MB"``
-    are accepted for ``fourier_scratch_bytes``.
+    are accepted for ``fourier_scratch_bytes``, ``spectral_cache_max_bytes``,
+    and ``horizontal_cache_max_bytes``.
     """
     updates = _normalize_runtime_updates(config, kwargs)
     from . import _fullpos_rs
@@ -273,8 +279,19 @@ def clear_caches(*, include_thread_pools: bool = False) -> None:
     _fullpos_rs.clear_caches(include_thread_pools=bool(include_thread_pools))
 
 
+def cached_memory_bytes() -> dict[str, int]:
+    """Return estimated cached memory footprints (in bytes) across Rust plan caches."""
+    from . import _fullpos_rs
+
+    fn = getattr(_fullpos_rs, "cached_memory_bytes", None)
+    if fn is None:
+        return {"spectral_bytes": 0, "horizontal_bytes": 0, "total_bytes": 0}
+    return {str(k): int(v) for k, v in fn().items()}
+
+
 __all__ = [
     "RuntimeConfig",
+    "cached_memory_bytes",
     "clear_caches",
     "get_runtime_config",
     "parse_memory_size_bytes",

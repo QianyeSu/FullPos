@@ -162,6 +162,84 @@ pub struct MaskedHorizontalPlan {
 }
 
 impl MaskedHorizontalPlan {
+    /// Estimate the heap and struct memory footprint of this masked horizontal plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::plan::{ring_lon_table_bytes, source_row_grid_bytes, vec_bytes};
+        let kernel_bytes = match &self.kernel {
+            MaskedPlanKernel::RegularSeparable {
+                unique_lats,
+                unique_lons,
+                rows,
+                ring_tables,
+                ..
+            } => {
+                vec_bytes(unique_lats)
+                    + vec_bytes(unique_lons)
+                    + vec_bytes(rows)
+                    + vec_bytes(ring_tables)
+                    + ring_tables.iter().map(ring_lon_table_bytes).sum::<usize>()
+            }
+            MaskedPlanKernel::UnstructuredBilinear {
+                indices,
+                coords,
+                target_lats,
+                target_lons,
+            } => {
+                vec_bytes(indices)
+                    + vec_bytes(coords)
+                    + vec_bytes(target_lats)
+                    + vec_bytes(target_lons)
+            }
+            MaskedPlanKernel::UnstructuredQuadratic12 {
+                indices,
+                y_params,
+                x_params,
+                unmasked_w,
+                target_lats,
+                target_lons,
+            } => {
+                vec_bytes(indices)
+                    + vec_bytes(y_params)
+                    + vec_bytes(x_params)
+                    + vec_bytes(unmasked_w)
+                    + vec_bytes(target_lats)
+                    + vec_bytes(target_lons)
+            }
+            MaskedPlanKernel::HaloSeparable {
+                unique_lats,
+                unique_lons,
+                rows,
+                lon_tables,
+                offsets,
+                ..
+            } => {
+                let rows_inner: usize = rows
+                    .iter()
+                    .map(|r| {
+                        vec_bytes(&r.src_off) + vec_bytes(&r.src_n) + vec_bytes(&r.lon_table_idx)
+                    })
+                    .sum();
+                vec_bytes(unique_lats)
+                    + vec_bytes(unique_lons)
+                    + vec_bytes(rows)
+                    + rows_inner
+                    + vec_bytes(lon_tables)
+                    + lon_tables.iter().map(vec_bytes).sum::<usize>()
+                    + vec_bytes(offsets)
+            }
+            MaskedPlanKernel::HaloUnstructured {
+                stencils,
+                target_lats,
+                target_lons,
+                ..
+            } => vec_bytes(stencils) + vec_bytes(target_lats) + vec_bytes(target_lons),
+        };
+        core::mem::size_of::<Self>()
+            + source_row_grid_bytes(&self.source_grid)
+            + vec_bytes(&self.source_lats)
+            + kernel_bytes
+    }
+
     /// Build a [`MaskedHorizontalPlan`] from a [`GaussianGridSpec`] and target coordinates (radians).
     #[allow(clippy::too_many_arguments)]
     pub fn build(
@@ -2501,15 +2579,18 @@ impl MaskedPlanCache {
             monotonic,
             kslwide: eff_kslwide,
         };
-        Ok(self.cache.insert_or_get(key, plan, |a, b| {
-            a.fingerprint == b.fingerprint
-                && a.method == b.method
-                && a.monotonic == b.monotonic
-                && a.kslwide == b.kslwide
-                && a.nloen == b.nloen
-                && a.source_lats_bits == b.source_lats_bits
-                && a.target_key.matches(target_lats, target_lons)
-        }))
+        let bytes = plan.estimated_bytes();
+        Ok(self
+            .cache
+            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
+                a.fingerprint == b.fingerprint
+                    && a.method == b.method
+                    && a.monotonic == b.monotonic
+                    && a.kslwide == b.kslwide
+                    && a.nloen == b.nloen
+                    && a.source_lats_bits == b.source_lats_bits
+                    && a.target_key.matches(target_lats, target_lons)
+            }))
     }
 
     /// Evict all cached masked plans.
@@ -2521,6 +2602,21 @@ impl MaskedPlanCache {
     pub fn set_max_entries(&self, max_entries: usize) {
         self.cache.set_max_entries(max_entries);
     }
+
+    /// Update the byte budget and evict oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
+    }
+
+    /// Return the estimated total cached bytes.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
+    }
 }
 
 static GLOBAL_MASKED_CACHE: OnceLock<MaskedPlanCache> = OnceLock::new();
@@ -2528,6 +2624,13 @@ static GLOBAL_MASKED_CACHE: OnceLock<MaskedPlanCache> = OnceLock::new();
 /// Access the process-wide [`MaskedPlanCache`].
 pub fn global_masked_cache() -> &'static MaskedPlanCache {
     GLOBAL_MASKED_CACHE.get_or_init(MaskedPlanCache::new)
+}
+
+#[inline]
+pub(crate) fn cached_masked_bytes() -> usize {
+    GLOBAL_MASKED_CACHE
+        .get()
+        .map_or(0, MaskedPlanCache::total_bytes)
 }
 
 /// Clear all cached masked horizontal interpolation plans.
@@ -2539,7 +2642,10 @@ pub fn clear_masked_caches() {
 
 pub(crate) fn sync_masked_cache_limit() {
     if let Some(cache) = GLOBAL_MASKED_CACHE.get() {
-        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
+        cache.set_limits(
+            runtime_config::horizontal_plan_cache_size(),
+            runtime_config::horizontal_cache_max_bytes(),
+        );
     }
 }
 

@@ -3753,6 +3753,46 @@ pub struct ConservativePlan {
 }
 
 impl ConservativePlan {
+    /// Estimate the heap and struct memory footprint of this conservative plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::plan::vec_bytes;
+        let kernel_bytes = match &self.kernel {
+            ConservativeKernel::SeparableRings {
+                rows, lon_tables, ..
+            } => {
+                let rows_inner: usize = rows.iter().map(|r| vec_bytes(&r.overlaps)).sum();
+                let tables_inner: usize = lon_tables
+                    .iter()
+                    .map(|t| match &t.kind {
+                        LonTableKind::Identity => 0,
+                        LonTableKind::TwoTap { c0, c1, w0, w1 } => {
+                            vec_bytes(c0) + vec_bytes(c1) + vec_bytes(w0) + vec_bytes(w1)
+                        }
+                        LonTableKind::Csr {
+                            col_ptr,
+                            src_col,
+                            w_lon,
+                            tgt_cov_frac,
+                        } => {
+                            vec_bytes(col_ptr)
+                                + vec_bytes(src_col)
+                                + vec_bytes(w_lon)
+                                + vec_bytes(tgt_cov_frac)
+                        }
+                    })
+                    .sum();
+                vec_bytes(rows) + rows_inner + vec_bytes(lon_tables) + tables_inner
+            }
+            ConservativeKernel::HealpixQuadtree(_) => 0,
+            ConservativeKernel::SparseCsr {
+                row_ptr,
+                col_idx,
+                weights,
+            } => vec_bytes(row_ptr) + vec_bytes(col_idx) + vec_bytes(weights),
+        };
+        core::mem::size_of::<Self>() + kernel_bytes
+    }
+
     /// Build a [`ConservativePlan`] between any pair of [`ConservativeGrid`]s; see [`ConservativePlanCache`] for cached reuse.
     pub fn build(src: &ConservativeGrid, tgt: &ConservativeGrid) -> Result<Self> {
         let n_src = src.npoints();
@@ -4378,18 +4418,21 @@ impl ConservativePlanCache {
         }
 
         let plan = Arc::new(ConservativePlan::build(src, tgt)?);
+        let bytes = plan.estimated_bytes();
         let key = ConservativeCacheKey {
             src_fp,
             tgt_fp,
             src_grid: src.clone(),
             tgt_grid: tgt.clone(),
         };
-        Ok(self.cache.insert_or_get(key, plan, |a, b| {
-            a.src_fp == b.src_fp
-                && a.tgt_fp == b.tgt_fp
-                && a.src_grid.exact_eq(&b.src_grid)
-                && a.tgt_grid.exact_eq(&b.tgt_grid)
-        }))
+        Ok(self
+            .cache
+            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
+                a.src_fp == b.src_fp
+                    && a.tgt_fp == b.tgt_fp
+                    && a.src_grid.exact_eq(&b.src_grid)
+                    && a.tgt_grid.exact_eq(&b.tgt_grid)
+            }))
     }
 
     /// Evict all cached [`ConservativePlan`] entries.
@@ -4401,6 +4444,21 @@ impl ConservativePlanCache {
     pub fn set_max_entries(&self, max_entries: usize) {
         self.cache.set_max_entries(max_entries);
     }
+
+    /// Update the byte budget and evict oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
+    }
+
+    /// Return the estimated total cached bytes.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
+    }
 }
 
 static GLOBAL_CONSERVATIVE_CACHE: OnceLock<ConservativePlanCache> = OnceLock::new();
@@ -4408,6 +4466,13 @@ static GLOBAL_CONSERVATIVE_CACHE: OnceLock<ConservativePlanCache> = OnceLock::ne
 /// Access the process-wide [`ConservativePlanCache`].
 pub fn global_conservative_cache() -> &'static ConservativePlanCache {
     GLOBAL_CONSERVATIVE_CACHE.get_or_init(ConservativePlanCache::new)
+}
+
+#[inline]
+pub(crate) fn cached_conservative_bytes() -> usize {
+    GLOBAL_CONSERVATIVE_CACHE
+        .get()
+        .map_or(0, ConservativePlanCache::total_bytes)
 }
 
 /// Clear all cached conservative regridding plans (also invoked by [`crate::clear_caches`]).
@@ -4421,7 +4486,10 @@ pub fn clear_conservative_caches() {
 
 pub(crate) fn sync_conservative_cache_limit() {
     if let Some(cache) = GLOBAL_CONSERVATIVE_CACHE.get() {
-        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
+        cache.set_limits(
+            runtime_config::horizontal_plan_cache_size(),
+            runtime_config::horizontal_cache_max_bytes(),
+        );
     }
 }
 

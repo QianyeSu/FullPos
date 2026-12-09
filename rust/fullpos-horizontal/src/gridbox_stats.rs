@@ -239,6 +239,15 @@ impl GridBoxStatsPlan {
         &self.plan
     }
 
+    /// Estimate the heap and struct memory footprint of this gridbox statistics plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::plan::vec_bytes;
+        let csr_bytes = self.csr.get().and_then(|r| r.as_ref().ok()).map_or(0, |c| {
+            vec_bytes(&c.row_ptr) + vec_bytes(&c.col_idx) + vec_bytes(&c.weights)
+        });
+        core::mem::size_of::<Self>() + self.plan.estimated_bytes() + csr_bytes
+    }
+
     /// Borrow `(row_ptr, col_idx, weights)` CSR footprint, materializing once from `plan` only
     /// when `plan` is not already `SparseCsr`.
     fn csr_footprint(&self) -> Result<(&[usize], &[u32], &[f64])> {
@@ -623,18 +632,21 @@ impl GridBoxStatsPlanCache {
         }
 
         let plan = Arc::new(GridBoxStatsPlan::build(src, tgt)?);
+        let bytes = plan.estimated_bytes();
         let key = GridBoxCacheKey {
             src_fp,
             tgt_fp,
             src_grid: src.clone(),
             tgt_grid: tgt.clone(),
         };
-        Ok(self.cache.insert_or_get(key, plan, |a, b| {
-            a.src_fp == b.src_fp
-                && a.tgt_fp == b.tgt_fp
-                && a.src_grid.exact_eq(&b.src_grid)
-                && a.tgt_grid.exact_eq(&b.tgt_grid)
-        }))
+        Ok(self
+            .cache
+            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
+                a.src_fp == b.src_fp
+                    && a.tgt_fp == b.tgt_fp
+                    && a.src_grid.exact_eq(&b.src_grid)
+                    && a.tgt_grid.exact_eq(&b.tgt_grid)
+            }))
     }
 
     /// Evict all cached [`GridBoxStatsPlan`] entries.
@@ -646,6 +658,21 @@ impl GridBoxStatsPlanCache {
     pub fn set_max_entries(&self, max_entries: usize) {
         self.cache.set_max_entries(max_entries);
     }
+
+    /// Update the byte budget and evict oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
+    }
+
+    /// Return the estimated total cached bytes.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
+    }
 }
 
 static GLOBAL_GRIDBOX_STATS_CACHE: OnceLock<GridBoxStatsPlanCache> = OnceLock::new();
@@ -653,6 +680,13 @@ static GLOBAL_GRIDBOX_STATS_CACHE: OnceLock<GridBoxStatsPlanCache> = OnceLock::n
 /// Access the process-wide bounded LRU [`GridBoxStatsPlanCache`].
 pub fn global_gridbox_stats_cache() -> &'static GridBoxStatsPlanCache {
     GLOBAL_GRIDBOX_STATS_CACHE.get_or_init(GridBoxStatsPlanCache::new)
+}
+
+#[inline]
+pub(crate) fn cached_gridbox_stats_bytes() -> usize {
+    GLOBAL_GRIDBOX_STATS_CACHE
+        .get()
+        .map_or(0, GridBoxStatsPlanCache::total_bytes)
 }
 
 /// Clear all cached gridbox statistics plans (also invoked by [`crate::clear_caches`]).
@@ -664,7 +698,10 @@ pub fn clear_gridbox_stats_caches() {
 
 pub(crate) fn sync_gridbox_stats_cache_limit() {
     if let Some(cache) = GLOBAL_GRIDBOX_STATS_CACHE.get() {
-        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
+        cache.set_limits(
+            runtime_config::horizontal_plan_cache_size(),
+            runtime_config::horizontal_cache_max_bytes(),
+        );
     }
 }
 

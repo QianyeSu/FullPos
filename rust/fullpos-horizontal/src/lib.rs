@@ -175,3 +175,16 @@ pub use weights::{
     CsrWeights,
 };
 pub use weights_interop::{coo_1based_to_csr, csr_to_coo_1based, OneBasedIndex};
+
+/// Return the total estimated memory footprint (in bytes) of all currently cached horizontal plans.
+pub fn cached_bytes() -> usize {
+    plan::cached_horizontal_plan_bytes()
+        .saturating_add(masked::cached_masked_bytes())
+        .saturating_add(conservative::cached_conservative_bytes())
+        .saturating_add(conservative_fct::cached_conservative_fct_bytes())
+        .saturating_add(gridbox_stats::cached_gridbox_stats_bytes())
+        .saturating_add(healpix::cached_healpix_bytes())
+        .saturating_add(knn::cached_knn_bytes())
+        .saturating_add(voronoi::cached_voronoi_bytes())
+        .saturating_add(nabla::cached_nabla_bytes())
+}

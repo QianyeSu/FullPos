@@ -554,6 +554,23 @@ pub struct KnnPlan {
     pub(crate) kernel: KnnKernel,
 }
 
+impl KnnPlan {
+    /// Estimate the heap and struct memory footprint of this KNN plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::plan::vec_bytes;
+        let kernel_bytes = match &self.kernel {
+            KnnKernel::NearestMap(v) => vec_bytes(v),
+            KnnKernel::UniformCsr { row_ptr, col_idx } => vec_bytes(row_ptr) + vec_bytes(col_idx),
+            KnnKernel::SparseCsr {
+                row_ptr,
+                col_idx,
+                weights,
+            } => vec_bytes(row_ptr) + vec_bytes(col_idx) + vec_bytes(weights),
+        };
+        core::mem::size_of::<Self>() + kernel_bytes
+    }
+}
+
 /// Reusable per-thread scratch workspace for parallel `KnnPlan` assembly (zero per-point allocs).
 struct KnnBuildScratch {
     kd: KdScratch,
@@ -1906,6 +1923,11 @@ pub struct RestructurePlan {
 }
 
 impl RestructurePlan {
+    /// Estimate the heap and struct memory footprint of this Restructure plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        core::mem::size_of::<Self>() + crate::plan::vec_bytes(&self.pairs)
+    }
+
     /// Build a reusable [`RestructurePlan`] by indexing target points in a [`SphereKdTree`] and
     /// mapping each source point to its nearest target (`NearestLowestIndex`, optional `max_distance_m`).
     pub fn build(
@@ -2386,17 +2408,21 @@ impl KnnPlanCache {
             weighting,
             lsm_adj_bits,
         };
-        self.cache.get_or_build_with(key, || {
-            KnnPlan::build(
-                src_lats_rad,
-                src_lons_rad,
-                tgt_lats_rad,
-                tgt_lons_rad,
-                pick,
-                weighting,
-                lsm_weight,
-            )
-        })
+        self.cache.get_or_build_with_bytes(
+            key,
+            || {
+                KnnPlan::build(
+                    src_lats_rad,
+                    src_lons_rad,
+                    tgt_lats_rad,
+                    tgt_lons_rad,
+                    pick,
+                    weighting,
+                    lsm_weight,
+                )
+            },
+            KnnPlan::estimated_bytes,
+        )
     }
 
     /// Evict all cached [`KnnPlan`] entries.
@@ -2408,6 +2434,21 @@ impl KnnPlanCache {
     pub fn set_max_entries(&self, max_entries: usize) {
         self.cache.set_max_entries(max_entries);
     }
+
+    /// Update the byte budget and evict oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
+    }
+
+    /// Return the estimated total cached bytes.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
+    }
 }
 
 static GLOBAL_KNN_CACHE: OnceLock<KnnPlanCache> = OnceLock::new();
@@ -2415,6 +2456,18 @@ static GLOBAL_KNN_CACHE: OnceLock<KnnPlanCache> = OnceLock::new();
 /// Access the process-wide [`KnnPlanCache`].
 pub fn global_knn_cache() -> &'static KnnPlanCache {
     GLOBAL_KNN_CACHE.get_or_init(KnnPlanCache::new)
+}
+
+#[inline]
+pub(crate) fn cached_knn_bytes() -> usize {
+    GLOBAL_KNN_CACHE
+        .get()
+        .map_or(0, KnnPlanCache::total_bytes)
+        .saturating_add(
+            GLOBAL_RESTRUCTURE_CACHE
+                .get()
+                .map_or(0, RestructurePlanCache::total_bytes),
+        )
 }
 
 /// Clear all cached KNN plans (also invoked by [`crate::clear_caches`]).
@@ -2426,11 +2479,12 @@ pub fn clear_knn_caches() {
 
 pub(crate) fn sync_knn_cache_limit() {
     let cap = runtime_config::horizontal_plan_cache_size();
+    let max_bytes = runtime_config::horizontal_cache_max_bytes();
     if let Some(cache) = GLOBAL_KNN_CACHE.get() {
-        cache.set_max_entries(cap);
+        cache.set_limits(cap, max_bytes);
     }
     if let Some(cache) = GLOBAL_RESTRUCTURE_CACHE.get() {
-        cache.set_max_entries(cap);
+        cache.set_limits(cap, max_bytes);
     }
 }
 
@@ -2490,15 +2544,19 @@ impl RestructurePlanCache {
             n_tgt: tgt_lats_rad.len(),
             max_distance_bits,
         };
-        self.cache.get_or_build_with(key, || {
-            RestructurePlan::build(
-                src_lats_rad,
-                src_lons_rad,
-                tgt_lats_rad,
-                tgt_lons_rad,
-                max_distance_m,
-            )
-        })
+        self.cache.get_or_build_with_bytes(
+            key,
+            || {
+                RestructurePlan::build(
+                    src_lats_rad,
+                    src_lons_rad,
+                    tgt_lats_rad,
+                    tgt_lons_rad,
+                    max_distance_m,
+                )
+            },
+            RestructurePlan::estimated_bytes,
+        )
     }
 
     /// Evict all cached [`RestructurePlan`] entries.
@@ -2509,6 +2567,21 @@ impl RestructurePlanCache {
     /// Update the maximum cached entries and immediately evict oldest excess entries.
     pub fn set_max_entries(&self, max_entries: usize) {
         self.cache.set_max_entries(max_entries);
+    }
+
+    /// Update the byte budget and evict oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
+    }
+
+    /// Return the estimated total cached bytes.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
     }
 }
 

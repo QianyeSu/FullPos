@@ -8,7 +8,7 @@ use fullpos_core::planner::{
     consolidate_chunks as rs_consolidate_chunks,
     multistage_rechunking_plan as rs_multistage_rechunking_plan,
     parse_max_mem_env as rs_parse_max_mem_env,
-    plan_streaming_rechunk_with_policy_env as rs_plan_streaming_rechunk_with_policy_env,
+    plan_streaming_rechunk_with_streaming_policy_env as rs_plan_streaming_rechunk_with_streaming_policy_env,
     plan_worker_pool_with_policy_env as rs_plan_worker_pool_with_policy_env,
     probe_allocation_parallelism as rs_probe_allocation_parallelism,
     probe_system_memory as rs_probe_system_memory,
@@ -319,6 +319,8 @@ fn resolve_mem_override(
     storage_chunk_levels=None,
     prefetch_buffers=1,
     policy=None,
+    state_bytes=0,
+    tile_scratch_bytes=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn plan_streaming_rechunk<'py>(
@@ -345,6 +347,8 @@ fn plan_streaming_rechunk<'py>(
     storage_chunk_levels: Option<usize>,
     prefetch_buffers: usize,
     policy: Option<&Bound<'py, PyAny>>,
+    state_bytes: u64,
+    tile_scratch_bytes: u64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let policy_cfg = policy_from_opt_dict(policy)?;
     let (mem_override, alloc_cpus_override) = resolve_mem_override(mem_info_override)?;
@@ -352,7 +356,7 @@ fn plan_streaming_rechunk<'py>(
     let eff_max_mem = explicit_max_mem_bytes.or_else(py_max_mem_env);
     let rayon_threads_env = std::env::var("RAYON_NUM_THREADS").ok();
     let run = || {
-        rs_plan_streaming_rechunk_with_policy_env(
+        rs_plan_streaming_rechunk_with_streaming_policy_env(
             &outer_shape,
             horiz_src_elements,
             &horiz_tgt_shape,
@@ -378,6 +382,8 @@ fn plan_streaming_rechunk<'py>(
             rayon_threads_env.as_deref(),
             alloc_cpus_override,
             &policy_cfg,
+            state_bytes,
+            tile_scratch_bytes,
         )
     };
     #[allow(clippy::disallowed_methods)] // Serial memory/chunk planner computation (no Rayon).

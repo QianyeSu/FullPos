@@ -18,7 +18,7 @@
 //!   materializing full 2D CSR matrices on `SeparableRings` or `HealpixQuadtree` paths.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{runtime_config, FullposError, HealpixOrder, Result};
 use rayon::prelude::*;
@@ -1958,6 +1958,42 @@ impl ConservativeFctPlan {
         self.plan_1st.n_tgt
     }
 
+    /// Estimate the heap and struct memory footprint of this FCT/CAAS conservative plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::plan::vec_bytes;
+        let tgt_grid_bytes = match &self.tgt_grid {
+            ConservativeGrid::GaussianRings {
+                lats_rad,
+                nloen,
+                lat_bounds_rad,
+                ..
+            } => {
+                vec_bytes(lats_rad)
+                    + vec_bytes(nloen)
+                    + lat_bounds_rad.as_ref().map_or(0, vec_bytes)
+            }
+            ConservativeGrid::RegularLatLon {
+                lats_rad, lons_rad, ..
+            } => vec_bytes(lats_rad) + vec_bytes(lons_rad),
+            ConservativeGrid::Healpix(_) => 0,
+        };
+        let plan_2nd_bytes = if self.plan_2nd.is_some() {
+            core::mem::size_of::<crate::conservative_2nd::Conservative2ndPlan>()
+        } else {
+            0
+        };
+        let areas_bytes = self
+            .tgt_areas
+            .get()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(0, vec_bytes);
+        core::mem::size_of::<Self>()
+            + self.plan_1st.estimated_bytes()
+            + plan_2nd_bytes
+            + tgt_grid_bytes
+            + areas_bytes
+    }
+
     fn target_areas(&self) -> Result<&[f64]> {
         let cached = self
             .tgt_areas
@@ -2009,6 +2045,7 @@ impl ConservativeFctPlanCache {
             return Ok(hit);
         }
         let plan = Arc::new(ConservativeFctPlan::build(src, tgt, order)?);
+        let bytes = plan.estimated_bytes();
         let key = FctCacheKey {
             src_fp,
             tgt_fp,
@@ -2016,13 +2053,15 @@ impl ConservativeFctPlanCache {
             src_grid: src.clone(),
             tgt_grid: tgt.clone(),
         };
-        Ok(self.cache.insert_or_get(key, plan, |a, b| {
-            a.order == b.order
-                && a.src_fp == b.src_fp
-                && a.tgt_fp == b.tgt_fp
-                && a.src_grid.exact_eq(&b.src_grid)
-                && a.tgt_grid.exact_eq(&b.tgt_grid)
-        }))
+        Ok(self
+            .cache
+            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
+                a.order == b.order
+                    && a.src_fp == b.src_fp
+                    && a.tgt_fp == b.tgt_fp
+                    && a.src_grid.exact_eq(&b.src_grid)
+                    && a.tgt_grid.exact_eq(&b.tgt_grid)
+            }))
     }
 
     /// Evict all cached FCT/CAAS plans.
@@ -2034,6 +2073,21 @@ impl ConservativeFctPlanCache {
     pub fn set_max_entries(&self, max_entries: usize) {
         self.cache.set_max_entries(max_entries);
     }
+
+    /// Update the byte budget and evict oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
+    }
+
+    /// Return the estimated total cached bytes.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
+    }
 }
 
 static GLOBAL_CONSERVATIVE_FCT_CACHE: OnceLock<ConservativeFctPlanCache> = OnceLock::new();
@@ -2043,76 +2097,63 @@ pub fn global_conservative_fct_cache() -> &'static ConservativeFctPlanCache {
     GLOBAL_CONSERVATIVE_FCT_CACHE.get_or_init(ConservativeFctPlanCache::new)
 }
 
+#[inline]
+pub(crate) fn cached_conservative_fct_bytes() -> usize {
+    GLOBAL_CONSERVATIVE_FCT_CACHE
+        .get()
+        .map_or(0, ConservativeFctPlanCache::total_bytes)
+        .saturating_add(
+            GLOBAL_TGT_AREA_CACHE
+                .get()
+                .map_or(0, BoundedLruCache::total_bytes),
+        )
+}
+
 /// Clear all cached [`ConservativeFctPlan`] entries (also called by [`crate::clear_conservative_caches`]).
 pub fn clear_conservative_fct_caches() {
     if let Some(cache) = GLOBAL_CONSERVATIVE_FCT_CACHE.get() {
         cache.clear();
     }
+    if let Some(area_cache) = GLOBAL_TGT_AREA_CACHE.get() {
+        area_cache.clear();
+    }
 }
 
 pub(crate) fn sync_conservative_fct_cache_limit() {
     let cap = runtime_config::horizontal_plan_cache_size();
+    let max_bytes = runtime_config::horizontal_cache_max_bytes();
     if let Some(cache) = GLOBAL_CONSERVATIVE_FCT_CACHE.get() {
-        cache.set_max_entries(cap);
+        cache.set_limits(cap, max_bytes);
     }
     if let Some(area_cache) = GLOBAL_TGT_AREA_CACHE.get() {
-        if let Ok(mut guard) = area_cache.lock() {
-            while guard.len() > cap {
-                if let Some((evict_idx, _)) =
-                    guard.iter().enumerate().min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.swap_remove(evict_idx);
-                } else {
-                    break;
-                }
-            }
-        }
+        area_cache.set_limits(cap, max_bytes);
     }
 }
 
 #[derive(Debug)]
-struct CachedTgtAreaEntry {
+struct TgtAreaCacheKey {
     tgt_fp: Fingerprint,
     tgt_grid: ConservativeGrid,
-    last_used: u64,
-    areas: Arc<Vec<f64>>,
 }
 
-static GLOBAL_TGT_AREA_CACHE: OnceLock<Mutex<Vec<CachedTgtAreaEntry>>> = OnceLock::new();
-static AREA_CACHE_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GLOBAL_TGT_AREA_CACHE: OnceLock<BoundedLruCache<TgtAreaCacheKey, Vec<f64>>> =
+    OnceLock::new();
 
 fn cached_target_areas(tgt: &ConservativeGrid) -> Result<Arc<Vec<f64>>> {
-    let cache = GLOBAL_TGT_AREA_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let cache = GLOBAL_TGT_AREA_CACHE.get_or_init(BoundedLruCache::default);
     let fp = tgt.fingerprint();
-    if let Ok(mut guard) = cache.lock() {
-        if let Some(pos) = guard
-            .iter()
-            .position(|e| e.tgt_fp == fp && e.tgt_grid.exact_eq(tgt))
-        {
-            guard[pos].last_used = AREA_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1;
-            return Ok(Arc::clone(&guard[pos].areas));
-        }
+    if let Some(areas) = cache.get_by(|k| k.tgt_fp == fp && k.tgt_grid.exact_eq(tgt)) {
+        return Ok(areas);
     }
     let areas = Arc::new(grid_cell_areas(tgt)?);
-    if let Ok(mut guard) = cache.lock() {
-        let cap = runtime_config::horizontal_plan_cache_size();
-        while guard.len() >= cap {
-            if let Some((evict_idx, _)) = guard.iter().enumerate().min_by_key(|(_, e)| e.last_used)
-            {
-                guard.swap_remove(evict_idx);
-            } else {
-                break;
-            }
-        }
-        let tick = AREA_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1;
-        guard.push(CachedTgtAreaEntry {
-            tgt_fp: fp,
-            tgt_grid: tgt.clone(),
-            last_used: tick,
-            areas: Arc::clone(&areas),
-        });
-    }
-    Ok(areas)
+    let bytes = crate::plan::vec_bytes(&areas);
+    let key = TgtAreaCacheKey {
+        tgt_fp: fp,
+        tgt_grid: tgt.clone(),
+    };
+    Ok(cache.insert_or_get_with_bytes(key, areas, bytes, |a, b| {
+        a.tgt_fp == b.tgt_fp && a.tgt_grid.exact_eq(&b.tgt_grid)
+    }))
 }
 
 #[derive(Clone, Copy)]

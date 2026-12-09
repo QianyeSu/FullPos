@@ -262,6 +262,33 @@ pub struct HealpixPlan {
 }
 
 impl HealpixPlan {
+    /// Estimate the heap and struct memory footprint of this HEALPix horizontal plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::plan::vec_bytes;
+        let kernel_bytes = match &self.kernel {
+            HealpixPlanKernel::SeparableRingBilinear {
+                rows,
+                ring_tables,
+                ring_to_nest_lut,
+                ..
+            } => {
+                let tables_inner: usize = ring_tables
+                    .iter()
+                    .map(|t| vec_bytes(&t.col0) + vec_bytes(&t.col1) + vec_bytes(&t.frac))
+                    .sum();
+                vec_bytes(rows)
+                    + vec_bytes(ring_tables)
+                    + tables_inner
+                    + ring_to_nest_lut.as_ref().map_or(0, vec_bytes)
+            }
+            HealpixPlanKernel::UnstructuredBilinear { indices, weights } => {
+                vec_bytes(indices) + vec_bytes(weights)
+            }
+            HealpixPlanKernel::Nearest { indices } => vec_bytes(indices),
+        };
+        core::mem::size_of::<Self>() + kernel_bytes
+    }
+
     /// Build a reusable [`HealpixPlan`] from `source` to `(target_lats_rad, target_lons_rad)` [radians].
     pub fn build(
         source: HealpixGridSpec,
@@ -839,18 +866,21 @@ impl HealpixPlanCache {
             method,
             separable,
         )?);
+        let bytes = plan.estimated_bytes();
         let key = HealpixCacheKey {
             fingerprint: fp,
             source,
             target_key: CompactTargetKey::from_slices(target_lats_rad, target_lons_rad, separable),
             method,
         };
-        Ok(self.cache.insert_or_get(key, plan, |a, b| {
-            a.fingerprint == b.fingerprint
-                && a.source == b.source
-                && a.method == b.method
-                && a.target_key.matches(target_lats_rad, target_lons_rad)
-        }))
+        Ok(self
+            .cache
+            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
+                a.fingerprint == b.fingerprint
+                    && a.source == b.source
+                    && a.method == b.method
+                    && a.target_key.matches(target_lats_rad, target_lons_rad)
+            }))
     }
 
     /// Evict all cached [`HealpixPlan`] entries.
@@ -861,6 +891,21 @@ impl HealpixPlanCache {
     /// Update the maximum cached entries and immediately evict oldest excess entries.
     pub fn set_max_entries(&self, max_entries: usize) {
         self.cache.set_max_entries(max_entries);
+    }
+
+    /// Update the byte budget and evict oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
+    }
+
+    /// Return the estimated total cached bytes.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
     }
 }
 
@@ -874,7 +919,11 @@ fn healpix_pixel_latlon_rad_cached(spec: HealpixGridSpec) -> CachedCoords {
     let cache = GLOBAL_HEALPIX_COORD_CACHE
         .get_or_init(|| BoundedLruCache::new(runtime_config::healpix_coord_cache_size()));
     cache
-        .get_or_build_with(spec, || Ok(healpix_pixel_latlon_rad(spec)))
+        .get_or_build_with_bytes(
+            spec,
+            || Ok(healpix_pixel_latlon_rad(spec)),
+            |v| crate::plan::vec_bytes(&v.0) + crate::plan::vec_bytes(&v.1),
+        )
         .expect("healpix_pixel_latlon_rad cannot fail")
 }
 
@@ -883,6 +932,18 @@ static GLOBAL_HEALPIX_CACHE: OnceLock<HealpixPlanCache> = OnceLock::new();
 /// Access the process-wide [`HealpixPlanCache`].
 pub fn global_healpix_cache() -> &'static HealpixPlanCache {
     GLOBAL_HEALPIX_CACHE.get_or_init(HealpixPlanCache::new)
+}
+
+#[inline]
+pub(crate) fn cached_healpix_bytes() -> usize {
+    GLOBAL_HEALPIX_CACHE
+        .get()
+        .map_or(0, HealpixPlanCache::total_bytes)
+        .saturating_add(
+            GLOBAL_HEALPIX_COORD_CACHE
+                .get()
+                .map_or(0, BoundedLruCache::total_bytes),
+        )
 }
 
 /// Clear all cached HEALPix horizontal interpolation plans & target coordinates
@@ -897,11 +958,12 @@ pub fn clear_healpix_caches() {
 }
 
 pub(crate) fn sync_healpix_cache_limit() {
+    let max_bytes = runtime_config::horizontal_cache_max_bytes();
     if let Some(cache) = GLOBAL_HEALPIX_CACHE.get() {
-        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
+        cache.set_limits(runtime_config::horizontal_plan_cache_size(), max_bytes);
     }
     if let Some(coord_cache) = GLOBAL_HEALPIX_COORD_CACHE.get() {
-        coord_cache.set_max_entries(runtime_config::healpix_coord_cache_size());
+        coord_cache.set_limits(runtime_config::healpix_coord_cache_size(), max_bytes);
     }
 }
 

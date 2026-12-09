@@ -14,6 +14,8 @@ use crate::planner::parse_memory_size_string;
 use crate::{FullposError, Result};
 
 const DEFAULT_FOURIER_SCRATCH_BYTES: usize = 384 * 1024 * 1024;
+const DEFAULT_SPECTRAL_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const DEFAULT_HORIZONTAL_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 const DEFAULT_MIR_351_TOL_RAD: f64 = 2.0e-6 * (PI / 180.0);
 const DEFAULT_CAPE_Q_MIN: f64 = 1.0e-7;
 const DEFAULT_CAPE_Q_MAX: f64 = 1.0 - DEFAULT_CAPE_Q_MIN;
@@ -36,6 +38,8 @@ pub struct RuntimeConfig {
     pub nabla_plan_cache_size: usize,
     pub healpix_coord_cache_size: usize,
     pub thread_pool_cache_size: usize,
+    pub spectral_cache_max_bytes: usize,
+    pub horizontal_cache_max_bytes: usize,
 
     // --- Spectral scratch & algorithm limits ---
     pub fourier_scratch_bytes: usize,
@@ -110,6 +114,8 @@ impl Default for RuntimeConfig {
             nabla_plan_cache_size: 4,
             healpix_coord_cache_size: 4,
             thread_pool_cache_size: 8,
+            spectral_cache_max_bytes: DEFAULT_SPECTRAL_CACHE_MAX_BYTES,
+            horizontal_cache_max_bytes: DEFAULT_HORIZONTAL_CACHE_MAX_BYTES,
 
             fourier_scratch_bytes: DEFAULT_FOURIER_SCRATCH_BYTES,
             max_fields_per_chunk: 32,
@@ -211,6 +217,11 @@ impl RuntimeConfig {
             ("nabla_plan_cache_size", self.nabla_plan_cache_size),
             ("healpix_coord_cache_size", self.healpix_coord_cache_size),
             ("thread_pool_cache_size", self.thread_pool_cache_size),
+            ("spectral_cache_max_bytes", self.spectral_cache_max_bytes),
+            (
+                "horizontal_cache_max_bytes",
+                self.horizontal_cache_max_bytes,
+            ),
             ("fourier_scratch_bytes", self.fourier_scratch_bytes),
             ("max_fields_per_chunk", self.max_fields_per_chunk),
             ("vertical_tile_cols", self.vertical_tile_cols),
@@ -312,6 +323,8 @@ impl RuntimeConfig {
             || self.nabla_plan_cache_size != other.nabla_plan_cache_size
             || self.healpix_coord_cache_size != other.healpix_coord_cache_size
             || self.thread_pool_cache_size != other.thread_pool_cache_size
+            || self.spectral_cache_max_bytes != other.spectral_cache_max_bytes
+            || self.horizontal_cache_max_bytes != other.horizontal_cache_max_bytes
     }
 
     fn plan_tolerances_differ(&self, other: &Self) -> bool {
@@ -341,6 +354,8 @@ struct AtomicRuntimeStore {
     nabla_plan_cache_size: AtomicUsize,
     healpix_coord_cache_size: AtomicUsize,
     thread_pool_cache_size: AtomicUsize,
+    spectral_cache_max_bytes: AtomicUsize,
+    horizontal_cache_max_bytes: AtomicUsize,
 
     fourier_scratch_bytes: AtomicUsize,
     max_fields_per_chunk: AtomicUsize,
@@ -403,6 +418,8 @@ impl AtomicRuntimeStore {
             nabla_plan_cache_size: AtomicUsize::new(cfg.nabla_plan_cache_size),
             healpix_coord_cache_size: AtomicUsize::new(cfg.healpix_coord_cache_size),
             thread_pool_cache_size: AtomicUsize::new(cfg.thread_pool_cache_size),
+            spectral_cache_max_bytes: AtomicUsize::new(cfg.spectral_cache_max_bytes),
+            horizontal_cache_max_bytes: AtomicUsize::new(cfg.horizontal_cache_max_bytes),
 
             fourier_scratch_bytes: AtomicUsize::new(cfg.fourier_scratch_bytes),
             max_fields_per_chunk: AtomicUsize::new(cfg.max_fields_per_chunk),
@@ -468,6 +485,8 @@ impl AtomicRuntimeStore {
             nabla_plan_cache_size: self.nabla_plan_cache_size.load(r),
             healpix_coord_cache_size: self.healpix_coord_cache_size.load(r),
             thread_pool_cache_size: self.thread_pool_cache_size.load(r),
+            spectral_cache_max_bytes: self.spectral_cache_max_bytes.load(r),
+            horizontal_cache_max_bytes: self.horizontal_cache_max_bytes.load(r),
             fourier_scratch_bytes: self.fourier_scratch_bytes.load(r),
             max_fields_per_chunk: self.max_fields_per_chunk.load(r),
             schmidt_tier3_max_trunc: self.schmidt_tier3_max_trunc.load(r),
@@ -536,6 +555,10 @@ impl AtomicRuntimeStore {
             .store(cfg.healpix_coord_cache_size, w);
         self.thread_pool_cache_size
             .store(cfg.thread_pool_cache_size, w);
+        self.spectral_cache_max_bytes
+            .store(cfg.spectral_cache_max_bytes, w);
+        self.horizontal_cache_max_bytes
+            .store(cfg.horizontal_cache_max_bytes, w);
         self.fourier_scratch_bytes
             .store(cfg.fourier_scratch_bytes, w);
         self.max_fields_per_chunk.store(cfg.max_fields_per_chunk, w);
@@ -619,6 +642,16 @@ fn parse_env_config_with<F: Fn(&str) -> Option<String>>(lookup: F) -> RuntimeCon
         let t = raw.trim();
         (!t.is_empty()).then(|| t.parse::<f64>().ok()).flatten()
     };
+    let get_mem_bytes = |key: &str| -> Option<usize> {
+        let raw = lookup(key)?;
+        let t = raw.trim();
+        if t.is_empty() {
+            return None;
+        }
+        parse_memory_size_string(t, false)
+            .and_then(|n| usize::try_from(n).ok())
+            .or_else(|| t.parse::<usize>().ok())
+    };
 
     if let Some(v) = get_usize("FULLPOS_SPECTRAL_PLAN_CACHE_SIZE") {
         cfg.spectral_plan_cache_size = v;
@@ -647,16 +680,27 @@ fn parse_env_config_with<F: Fn(&str) -> Option<String>>(lookup: F) -> RuntimeCon
     if let Some(v) = get_usize("FULLPOS_THREAD_POOL_CACHE_SIZE") {
         cfg.thread_pool_cache_size = v;
     }
-    if let Some(raw) = lookup("FULLPOS_FOURIER_SCRATCH_BYTES") {
-        let t = raw.trim();
-        if !t.is_empty() {
-            if let Some(v) = parse_memory_size_string(t, false)
-                .and_then(|n| usize::try_from(n).ok())
-                .or_else(|| t.parse::<usize>().ok())
-            {
-                cfg.fourier_scratch_bytes = v;
+    let spec_cache_env = get_mem_bytes("FULLPOS_SPECTRAL_CACHE_MAX_BYTES");
+    let horiz_cache_env = get_mem_bytes("FULLPOS_HORIZONTAL_CACHE_MAX_BYTES");
+    if spec_cache_env.is_none() || horiz_cache_env.is_none() {
+        if let Some(total) = get_mem_bytes("FULLPOS_MAX_CACHE_BYTES") {
+            let half = (total / 2).max(1);
+            if spec_cache_env.is_none() {
+                cfg.spectral_cache_max_bytes = half;
+            }
+            if horiz_cache_env.is_none() {
+                cfg.horizontal_cache_max_bytes = half;
             }
         }
+    }
+    if let Some(v) = spec_cache_env {
+        cfg.spectral_cache_max_bytes = v;
+    }
+    if let Some(v) = horiz_cache_env {
+        cfg.horizontal_cache_max_bytes = v;
+    }
+    if let Some(v) = get_mem_bytes("FULLPOS_FOURIER_SCRATCH_BYTES") {
+        cfg.fourier_scratch_bytes = v;
     }
     if let Some(v) = get_usize("FULLPOS_MAX_FIELDS_PER_CHUNK") {
         cfg.max_fields_per_chunk = v;
@@ -878,6 +922,8 @@ usize_getter!(fe_plan_cache_size, fe_plan_cache_size);
 usize_getter!(nabla_plan_cache_size, nabla_plan_cache_size);
 usize_getter!(healpix_coord_cache_size, healpix_coord_cache_size);
 usize_getter!(thread_pool_cache_size, thread_pool_cache_size);
+usize_getter!(spectral_cache_max_bytes, spectral_cache_max_bytes);
+usize_getter!(horizontal_cache_max_bytes, horizontal_cache_max_bytes);
 
 usize_getter!(fourier_scratch_bytes, fourier_scratch_bytes);
 usize_getter!(max_fields_per_chunk, max_fields_per_chunk);
@@ -970,6 +1016,23 @@ mod tests {
         assert_eq!(parsed.fourier_scratch_bytes, 256 * 1024 * 1024);
         assert_eq!(parsed.schmidt_tier3_max_trunc, 0);
         assert_eq!(parsed.weno_eps, 1.0e-8);
+
+        let split_env: HashMap<&str, &str> = HashMap::from([("FULLPOS_MAX_CACHE_BYTES", "1GiB")]);
+        let parsed_split = parse_env_config_with(|k| split_env.get(k).map(|v| (*v).to_string()));
+        assert_eq!(parsed_split.spectral_cache_max_bytes, 512 * 1024 * 1024);
+        assert_eq!(parsed_split.horizontal_cache_max_bytes, 512 * 1024 * 1024);
+
+        let explicit_env: HashMap<&str, &str> = HashMap::from([
+            ("FULLPOS_MAX_CACHE_BYTES", "1GiB"),
+            ("FULLPOS_SPECTRAL_CACHE_MAX_BYTES", "256MiB"),
+        ]);
+        let parsed_explicit =
+            parse_env_config_with(|k| explicit_env.get(k).map(|v| (*v).to_string()));
+        assert_eq!(parsed_explicit.spectral_cache_max_bytes, 256 * 1024 * 1024);
+        assert_eq!(
+            parsed_explicit.horizontal_cache_max_bytes,
+            512 * 1024 * 1024
+        );
     }
 
     #[test]

@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._resource_budget import (
+    _DEFAULT_PLANNER_POLICY,
+    _resolve_per_worker_budget_bytes,
+    get_active_resource_budget,
+    resolve_budget_value,
+    resolve_planner_policy_dict,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 
@@ -810,6 +817,15 @@ _PRESSURE_AUTO_CHUNK_ELEMENTS = 4_000_000
 _PRESSURE_AUTO_CHUNK_TARGET_COLS = 65_536
 
 
+def _probe_system_memory_safe() -> dict[str, Any] | None:
+    try:
+        from .. import _fullpos_rs
+
+        return dict(_fullpos_rs.probe_system_memory())
+    except Exception:
+        return None
+
+
 def _auto_chunks_for_pressure(
     obj: xr.DataArray,
     *,
@@ -817,21 +833,101 @@ def _auto_chunks_for_pressure(
     chunks: dict[str, int] | None,
     bk0: float,
 ) -> dict[str, int] | None:
-    """Choose a memory-bounded leading chunk plan for very large unchunked grids."""
-    if chunks is not None or obj.size <= _PRESSURE_AUTO_CHUNK_ELEMENTS or bk0 != 0.0:
+    """Choose a memory-bounded leading chunk plan for large or budget-constrained grids."""
+    if chunks is not None:
         return chunks
     leading_dims = [dim for dim in obj.dims if dim != hybrid_dim]
     if not leading_dims:
         return None
+
+    budget = get_active_resource_budget()
+    policy_obj, _ = resolve_planner_policy_dict(None, budget)
+    eff_policy = policy_obj if policy_obj is not None else _DEFAULT_PLANNER_POLICY
+    per_worker_budget = _resolve_per_worker_budget_bytes(budget)
+
+    nlev = max(1, int(obj.sizes[hybrid_dim]))
+    ncol = max(1, int(obj.size) // nlev) if obj.size > 0 else 0
+    if ncol <= 1:
+        return None
+    itemsize = max(1, int(getattr(getattr(obj, "dtype", None), "itemsize", 8)))
+    # Working set per column: input slab + float64 copy + output + hydrostatic scratch.
+    bytes_per_col = max(1, nlev * max(itemsize, 8) * 3)
+    full_working_bytes = ncol * bytes_per_col
+
+    target_cols: int | None = None
+    if obj.size > _PRESSURE_AUTO_CHUNK_ELEMENTS and bk0 == 0.0:
+        target_cols = _PRESSURE_AUTO_CHUNK_TARGET_COLS
+
+    if per_worker_budget is not None:
+        allowed_bytes = max(
+            bytes_per_col,
+            int(per_worker_budget * float(eff_policy.slab_budget_fraction)),
+        )
+        if full_working_bytes > allowed_bytes:
+            budget_cols = max(1, allowed_bytes // bytes_per_col)
+            target_cols = budget_cols if target_cols is None else min(target_cols, budget_cols)
+
+    if budget is not None:
+        if budget.vertical_chunk_levels is not None:
+            v_levels = max(1, int(budget.vertical_chunk_levels))
+            if v_levels < nlev:
+                v_cols = max(1, (ncol * v_levels) // nlev)
+                target_cols = v_cols if target_cols is None else min(target_cols, v_cols)
+
+        eff_min_bytes = int(
+            resolve_budget_value(
+                None,
+                budget,
+                "slab_min_chunk_bytes",
+                eff_policy.slab_min_chunk_bytes,
+            )
+        )
+        eff_target_bytes = int(
+            resolve_budget_value(
+                None,
+                budget,
+                "slab_target_bytes",
+                eff_policy.slab_target_bytes,
+            )
+        )
+        if (
+            budget.policy is not None
+            or budget.slab_min_chunk_bytes is not None
+            or budget.slab_target_bytes is not None
+        ) and full_working_bytes > eff_min_bytes:
+            p_cols = max(1, eff_target_bytes // bytes_per_col)
+            target_cols = p_cols if target_cols is None else min(target_cols, p_cols)
+
+        clamp_low = True if budget.clamp_low_ram is None else bool(budget.clamp_low_ram)
+        if clamp_low and eff_policy.low_ram_ceiling_bytes > 0:
+            if budget.policy is not None:
+                low_cap = max(
+                    bytes_per_col,
+                    int(eff_policy.low_ram_ceiling_bytes * float(eff_policy.slab_budget_fraction)),
+                )
+                if full_working_bytes > low_cap:
+                    cap_cols = max(1, low_cap // bytes_per_col)
+                    target_cols = cap_cols if target_cols is None else min(target_cols, cap_cols)
+            if obj.size > _PRESSURE_AUTO_CHUNK_ELEMENTS:
+                probe = _probe_system_memory_safe()
+                if probe is not None and int(probe.get("total_bytes", 0)) <= eff_policy.low_ram_ceiling_bytes:
+                    low_cols = _PRESSURE_AUTO_CHUNK_TARGET_COLS
+                    if int(probe.get("available_bytes", 0)) <= eff_policy.ultra_low_ram_ceiling_bytes:
+                        low_cols = max(1, _PRESSURE_AUTO_CHUNK_TARGET_COLS // 2)
+                    target_cols = low_cols if target_cols is None else min(target_cols, low_cols)
+
+    if target_cols is None or target_cols >= ncol:
+        return None
+
     auto: dict[str, int] = {}
     remaining_inner = 1
     for dim in reversed(leading_dims):
         dim_str = str(dim)
         size = obj.sizes[dim]
-        if size * remaining_inner <= _PRESSURE_AUTO_CHUNK_TARGET_COLS:
+        if size * remaining_inner <= target_cols:
             remaining_inner *= size
         else:
-            auto[dim_str] = max(1, _PRESSURE_AUTO_CHUNK_TARGET_COLS // remaining_inner)
+            auto[dim_str] = max(1, target_cols // remaining_inner)
             remaining_inner *= auto[dim_str]
     return auto or None
 
