@@ -21,8 +21,7 @@
 
 use core::f64::consts::PI;
 use core::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use num_complex::Complex64;
@@ -603,6 +602,26 @@ pub struct LamSpectralPlan {
     fft_y_fwd: Option<Arc<dyn Fft<f64>>>,
     fft_y_inv: Option<Arc<dyn Fft<f64>>>,
     max_fft_scratch_len: usize,
+}
+
+impl LamSpectralPlan {
+    /// Estimate the heap and struct memory footprint of this LAM spectral plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::vec_bytes;
+        let g = &self.geometry;
+        let geom_bytes = vec_bytes(&g.max_n_by_m)
+            + vec_bytes(&g.m_offsets)
+            + vec_bytes(&g.m_counts)
+            + vec_bytes(&g.mode_m)
+            + vec_bytes(&g.mode_n)
+            + vec_bytes(&g.mode_y_bin)
+            + vec_bytes(&g.mode_kx)
+            + vec_bytes(&g.mode_ky)
+            + vec_bytes(&g.mode_weight);
+        let fft_bytes = (g.nx + g.ny + self.max_fft_scratch_len)
+            .saturating_mul(core::mem::size_of::<Complex64>());
+        core::mem::size_of::<Self>() + geom_bytes + fft_bytes
+    }
 }
 
 impl fmt::Debug for LamSpectralPlan {
@@ -1986,45 +2005,62 @@ impl LamSpectralPlan {
 /// Bounded thread-safe LRU cache of [`LamSpectralPlan`] instances.
 #[derive(Debug)]
 pub struct LamSpectralPlanCache {
-    max_entries: AtomicUsize,
-    entries: Mutex<Vec<(LamSpectralPlanKey, Arc<LamSpectralPlan>)>>,
+    cache: crate::ByteLruCache<LamSpectralPlanKey, LamSpectralPlan>,
 }
 
 impl Default for LamSpectralPlanCache {
     fn default() -> Self {
-        Self::with_capacity(fullpos_core::runtime_config::lam_plan_cache_size())
+        Self::new_with_limits(
+            fullpos_core::runtime_config::lam_plan_cache_size(),
+            fullpos_core::runtime_config::spectral_cache_max_bytes(),
+        )
     }
 }
 
 impl LamSpectralPlanCache {
-    /// Create an empty cache with default capacity from runtime configuration.
+    /// Create an empty cache with default capacity and byte budget from runtime configuration.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
     pub fn with_capacity(max_entries: usize) -> Self {
-        let cap = max_entries.max(1);
+        Self::new_with_limits(
+            max_entries,
+            fullpos_core::runtime_config::spectral_cache_max_bytes(),
+        )
+    }
+
+    /// Create an empty cache bounded by both `max_entries` and `max_bytes`.
+    pub fn new_with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            max_entries: AtomicUsize::new(cap),
-            entries: Mutex::new(Vec::with_capacity(cap)),
+            cache: crate::ByteLruCache::new(max_entries, max_bytes),
         }
     }
 
     /// Update the maximum number of cached plans, evicting oldest entries immediately.
     pub fn set_max_entries(&self, max_entries: usize) {
-        let cap = max_entries.max(1);
-        self.max_entries.store(cap, Ordering::Relaxed);
-        if let Ok(mut guard) = self.entries.lock() {
-            while guard.len() > cap {
-                guard.remove(0);
-            }
-        }
+        self.cache.set_max_entries(max_entries);
+    }
+
+    /// Update the byte budget for cached plans, evicting oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits atomically.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
     }
 
     /// Return the current number of cached plans.
     pub fn len(&self) -> usize {
-        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+        self.cache.len()
+    }
+
+    /// Return the estimated total bytes currently retained in this cache.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
     }
 
     /// Return `true` when the cache contains no plans.
@@ -2033,7 +2069,7 @@ impl LamSpectralPlanCache {
     }
 
     /// Retrieve a cached [`LamSpectralPlan`] (promoting it to MRU) or build it outside the
-    /// cache lock on miss, evicting the least-recently-used entry at `max_entries`.
+    /// cache lock on miss, evicting the least-recently-used entry at `max_entries` or `max_bytes`.
     pub fn get_or_build(
         &self,
         nx: usize,
@@ -2044,36 +2080,17 @@ impl LamSpectralPlanCache {
         nsmax: usize,
     ) -> Result<Arc<LamSpectralPlan>> {
         let key = LamSpectralPlanKey::from_params(nx, ny, dx, dy, nmsmax, nsmax);
-        if let Ok(mut guard) = self.entries.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                let entry = guard.remove(pos);
-                let plan = Arc::clone(&entry.1);
-                guard.push(entry);
-                return Ok(plan);
-            }
+        if let Some(plan) = self.cache.get_by(|k| *k == key) {
+            return Ok(plan);
         }
         let plan = Arc::new(LamSpectralPlan::build(nx, ny, dx, dy, nmsmax, nsmax)?);
-        if let Ok(mut guard) = self.entries.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                let entry = guard.remove(pos);
-                let existing = Arc::clone(&entry.1);
-                guard.push(entry);
-                return Ok(existing);
-            }
-            let cap = self.max_entries.load(Ordering::Relaxed).max(1);
-            while guard.len() >= cap {
-                guard.remove(0);
-            }
-            guard.push((key, Arc::clone(&plan)));
-        }
-        Ok(plan)
+        let bytes = plan.estimated_bytes();
+        Ok(self.cache.insert_or_get(key, plan, bytes, |a, b| a == b))
     }
 
     /// Remove all cached LAM spectral plans immediately.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.clear();
-        }
+        self.cache.clear();
     }
 }
 

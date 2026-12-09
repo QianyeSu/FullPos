@@ -20,16 +20,21 @@ Design invariants
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace as dc_replace
+import numbers
 from typing import Any, Generic, Literal, TypeVar
 
 import numpy as np
 
 from .._resource_budget import (
+    active_num_threads,
     coerce_planner_policy,
     get_active_resource_budget,
     resolve_budget_value,
     resolve_planner_policy_dict,
+    resource_budget,
+    scoped_threads,
     unwrap_memory_estimate,
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
@@ -1729,6 +1734,7 @@ class AdaptiveVerticalChunker:
     baseline_rss_bytes: int = 0
     probe_fn: Callable[[], Mapping[str, Any]] | None = None
     policy: Any = None
+    rayon_threads_per_worker: int | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
     chunk_levels: int = field(init=False)
 
@@ -1745,6 +1751,10 @@ class AdaptiveVerticalChunker:
             raise ValueError("storage_chunk_levels must be positive")
         if self.prefetch_buffers <= 0:
             raise ValueError("prefetch_buffers must be positive")
+        if self.rayon_threads_per_worker is not None and (
+            isinstance(self.rayon_threads_per_worker, bool) or int(self.rayon_threads_per_worker) <= 0
+        ):
+            raise ValueError("rayon_threads_per_worker must be positive")
         self.chunk_levels = min(int(self.initial_chunk_levels), int(self.total_levels))
 
     @classmethod
@@ -1791,9 +1801,19 @@ class AdaptiveVerticalChunker:
             else int(_native_sym("probe_system_memory")()["process_rss_bytes"])
         )
         init_levels = (
-            int(budget.vertical_chunk_levels)
-            if budget is not None and budget.vertical_chunk_levels is not None
-            else int(plan.vertical_chunk_levels or est["nlev"])
+            int(plan.vertical_chunk_levels)
+            if getattr(plan, "vertical_chunk_levels", None) is not None
+            else (
+                int(budget.vertical_chunk_levels)
+                if budget is not None and budget.vertical_chunk_levels is not None
+                else int(est["nlev"])
+            )
+        )
+        raw_threads = getattr(plan, "rayon_threads_per_worker", None)
+        eff_threads = (
+            int(raw_threads)
+            if raw_threads is not None and not isinstance(raw_threads, bool) and int(raw_threads) > 0
+            else None
         )
         return cls(
             total_levels=est["nlev"],
@@ -1810,6 +1830,7 @@ class AdaptiveVerticalChunker:
             baseline_rss_bytes=baseline_rss,
             probe_fn=probe_fn,
             policy=eff_policy,
+            rayon_threads_per_worker=eff_threads,
         )
 
     def _sample(self) -> Mapping[str, Any]:
@@ -1842,24 +1863,30 @@ class AdaptiveVerticalChunker:
         return adj
 
     def __iter__(self) -> Iterator[tuple[int, int]]:
-        if self.direction == "top_down":
-            pos = 0
-            while pos < self.total_levels:
-                step = min(self.chunk_levels, self.total_levels - pos)
-                k_start, k_stop = pos, pos + step
-                yield (k_start, k_stop)
-                pos = k_stop
-                if pos < self.total_levels:
-                    self.adapt()
-        else:
-            rem = self.total_levels
-            while rem > 0:
-                step = min(self.chunk_levels, rem)
-                k_start, k_stop = rem - step, rem
-                yield (k_start, k_stop)
-                rem = k_start
-                if rem > 0:
-                    self.adapt()
+        ctx = (
+            scoped_threads(self.rayon_threads_per_worker)
+            if self.rayon_threads_per_worker is not None
+            else nullcontext()
+        )
+        with ctx:
+            if self.direction == "top_down":
+                pos = 0
+                while pos < self.total_levels:
+                    step = min(self.chunk_levels, self.total_levels - pos)
+                    k_start, k_stop = pos, pos + step
+                    yield (k_start, k_stop)
+                    pos = k_stop
+                    if pos < self.total_levels:
+                        self.adapt()
+            else:
+                rem = self.total_levels
+                while rem > 0:
+                    step = min(self.chunk_levels, rem)
+                    k_start, k_stop = rem - step, rem
+                    yield (k_start, k_stop)
+                    rem = k_start
+                    if rem > 0:
+                        self.adapt()
 
 
 def plan_vertical_chunk_levels(
@@ -1879,40 +1906,67 @@ def plan_vertical_chunk_levels(
     clamp_low_ram: bool | None = None,
     cooperative_ledger: Any = None,
     policy: Any = None,
+    vertical_chunk_levels: int | None = None,
+    budget: Any = None,
     _memory_estimate: Mapping[str, int] | None = None,
 ) -> Any:
     """Co-size ``num_workers``, ``rayon_threads_per_worker``, and ``vertical_chunk_levels``
     directly from ``accumulator.estimate_memory_bytes(1)`` via :func:`fullpos.plan_worker_pool`."""
     from ..interpolation.zarr_io import plan_worker_pool
 
-    budget = get_active_resource_budget()
-    raw_extra = resolve_budget_value(extra_private_bytes, budget, "extra_private_bytes", 0)
+    active_budget = get_active_resource_budget()
+    eff_budget = budget if budget is not None else active_budget
+    raw_extra = resolve_budget_value(extra_private_bytes, eff_budget, "extra_private_bytes", 0)
+    raw_vcl = resolve_budget_value(vertical_chunk_levels, eff_budget, "vertical_chunk_levels")
+    if raw_vcl is not None:
+        if isinstance(raw_vcl, bool) or not isinstance(raw_vcl, numbers.Integral) or int(raw_vcl) <= 0:
+            raise ValueError(f"vertical_chunk_levels must be a positive integer, got {raw_vcl!r}")
+        raw_vcl = int(raw_vcl)
+    eff_threads = threads_per_worker
+    if eff_threads is None and (eff_budget is None or getattr(eff_budget, "threads_per_worker", None) is None):
+        eff_threads = active_num_threads()
     est = (
         unwrap_memory_estimate(_memory_estimate)
         if _memory_estimate is not None
         else unwrap_memory_estimate(accumulator.estimate_memory_bytes(1))
     )
-    return plan_worker_pool(
-        task_count=task_count,
-        per_worker_base_bytes=int(per_worker_base_bytes),
-        extra_private_bytes=int(raw_extra),
-        total_levels=est["nlev"],
-        per_level_bytes=max(1, est["per_level_input_bytes"]),
-        max_workers=max_workers,
-        threads_per_worker=threads_per_worker,
-        max_mem=max_mem,
-        mem_info_override=mem_info_override,
-        shared_mmap_bytes=shared_mmap_bytes,
-        storage_chunk_levels=storage_chunk_levels,
-        prefetch_buffers=prefetch_buffers,
-        prefer_physical_cores=prefer_physical_cores,
-        clamp_low_ram=clamp_low_ram,
-        cooperative_ledger=cooperative_ledger,
-        state_bytes=est["state_bytes"],
-        per_level_input_bytes=est["per_level_input_bytes"],
-        tile_scratch_bytes=est["tile_scratch_bytes"],
-        policy=policy,
-    )
+    budget_ctx = resource_budget(budget) if budget is not None else nullcontext()
+    with budget_ctx:
+        plan = plan_worker_pool(
+            task_count=task_count,
+            per_worker_base_bytes=int(per_worker_base_bytes),
+            extra_private_bytes=int(raw_extra),
+            total_levels=est["nlev"],
+            per_level_bytes=max(1, est["per_level_input_bytes"]),
+            max_workers=max_workers,
+            threads_per_worker=eff_threads,
+            max_mem=max_mem,
+            mem_info_override=mem_info_override,
+            shared_mmap_bytes=shared_mmap_bytes,
+            storage_chunk_levels=storage_chunk_levels,
+            prefetch_buffers=prefetch_buffers,
+            prefer_physical_cores=prefer_physical_cores,
+            clamp_low_ram=clamp_low_ram,
+            cooperative_ledger=cooperative_ledger,
+            state_bytes=est["state_bytes"],
+            per_level_input_bytes=est["per_level_input_bytes"],
+            tile_scratch_bytes=est["tile_scratch_bytes"],
+            policy=policy,
+        )
+    if raw_vcl is not None:
+        nlev = int(est["nlev"])
+        clamped_vcl = min(nlev, raw_vcl) if nlev > 0 else raw_vcl
+        old_vcl = int(plan.vertical_chunk_levels) if plan.vertical_chunk_levels is not None else 1
+        chunk_unit = max(1, int(est["per_level_input_bytes"]))
+        prefetch_mult = max(1, int(plan.prefetch_buffers))
+        rss_delta = int(plan.num_workers) * (clamped_vcl - old_vcl) * chunk_unit * prefetch_mult
+        new_rss = max(1, int(plan.estimated_total_rss_bytes) + rss_delta)
+        plan = dc_replace(
+            plan,
+            vertical_chunk_levels=clamped_vcl,
+            estimated_total_rss_bytes=new_rss,
+        )
+    return plan
 
 
 __all__ = [

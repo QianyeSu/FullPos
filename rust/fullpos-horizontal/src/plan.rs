@@ -1171,6 +1171,42 @@ impl RegularHorizontalPlan {
         )
     }
 
+    /// Estimate the heap and struct memory footprint of this horizontal plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        let kernel_bytes = match &self.kernel {
+            RegularPlanKernel::Separable {
+                rows,
+                ring_tables,
+                polar_lon_tables,
+                ..
+            } => {
+                vec_bytes(rows)
+                    + vec_bytes(ring_tables)
+                    + ring_tables.iter().map(ring_lon_table_bytes).sum::<usize>()
+                    + vec_bytes(polar_lon_tables)
+                    + polar_lon_tables.iter().map(vec_bytes).sum::<usize>()
+            }
+            RegularPlanKernel::SeparableWeno {
+                rows, ring_tables, ..
+            } => {
+                vec_bytes(rows)
+                    + vec_bytes(ring_tables)
+                    + ring_tables.iter().map(ring_lon_table_bytes).sum::<usize>()
+            }
+            RegularPlanKernel::UnstructuredBilinear { indices, weights } => {
+                vec_bytes(indices) + vec_bytes(weights)
+            }
+            RegularPlanKernel::UnstructuredQuadratic12 { indices, weights } => {
+                vec_bytes(indices) + vec_bytes(weights)
+            }
+            RegularPlanKernel::UnstructuredCubicQm { indices, weights } => {
+                vec_bytes(indices) + vec_bytes(weights)
+            }
+            RegularPlanKernel::UnstructuredWeno { points } => vec_bytes(points),
+        };
+        core::mem::size_of::<Self>() + source_row_grid_bytes(&self.source_grid) + kernel_bytes
+    }
+
     /// Apply this plan to a single contiguous source field (`len == source_grid.npoints`),
     /// writing directly into `out` (`len == n_targets`).
     fn apply_field_into<T: FullposFloat>(&self, src: &[T], out: &mut [T], parallelize_inner: bool) {
@@ -2387,6 +2423,32 @@ pub struct HaloHorizontalPlan {
 }
 
 impl HaloHorizontalPlan {
+    /// Estimate the heap and struct memory footprint of this halo plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        let kernel_bytes = match &self.kernel {
+            HaloPlanKernel::Separable {
+                rows,
+                lon_tables,
+                offsets,
+                ..
+            } => {
+                let rows_inner: usize = rows
+                    .iter()
+                    .map(|r| {
+                        vec_bytes(&r.src_off) + vec_bytes(&r.src_n) + vec_bytes(&r.lon_table_idx)
+                    })
+                    .sum();
+                vec_bytes(rows)
+                    + rows_inner
+                    + vec_bytes(lon_tables)
+                    + lon_tables.iter().map(vec_bytes).sum::<usize>()
+                    + vec_bytes(offsets)
+            }
+            HaloPlanKernel::Unstructured { stencils, .. } => vec_bytes(stencils),
+        };
+        core::mem::size_of::<Self>() + source_row_grid_bytes(&self.source_grid) + kernel_bytes
+    }
+
     /// Build a [`HaloHorizontalPlan`] from a [`GaussianGridSpec`] and target coordinates (radians).
     pub fn build(
         source_spec: GaussianGridSpec,
@@ -2793,9 +2855,25 @@ impl HaloHorizontalPlan {
     }
 }
 
+#[inline]
+pub(crate) fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(core::mem::size_of::<T>())
+}
+
+#[inline]
+pub(crate) fn source_row_grid_bytes(g: &SourceRowGrid) -> usize {
+    vec_bytes(&g.nloen) + vec_bytes(&g.row_offsets)
+}
+
+#[inline]
+pub(crate) fn ring_lon_table_bytes(t: &RingLonTable) -> usize {
+    vec_bytes(&t.col_base) + vec_bytes(&t.zdlo)
+}
+
 #[derive(Debug)]
 struct LruEntry<K, V> {
     key: K,
+    bytes: usize,
     last_used: u64,
     value: Arc<V>,
 }
@@ -2803,6 +2881,7 @@ struct LruEntry<K, V> {
 #[derive(Debug)]
 struct LruInner<K, V> {
     clock: u64,
+    total_bytes: usize,
     entries: Vec<LruEntry<K, V>>,
 }
 
@@ -2810,6 +2889,7 @@ impl<K, V> Default for LruInner<K, V> {
     fn default() -> Self {
         Self {
             clock: 0,
+            total_bytes: 0,
             entries: Vec::new(),
         }
     }
@@ -2819,6 +2899,7 @@ impl<K, V> Default for LruInner<K, V> {
 #[derive(Debug)]
 pub(crate) struct BoundedLruCache<K, V> {
     max_entries: AtomicUsize,
+    max_bytes: AtomicUsize,
     inner: Mutex<LruInner<K, V>>,
 }
 
@@ -2830,28 +2911,70 @@ impl<K, V> Default for BoundedLruCache<K, V> {
 
 impl<K, V> BoundedLruCache<K, V> {
     pub(crate) fn new(max_entries: usize) -> Self {
+        Self::new_with_limits(max_entries, runtime_config::horizontal_cache_max_bytes())
+    }
+
+    pub(crate) fn new_with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             max_entries: AtomicUsize::new(max_entries.max(1)),
+            max_bytes: AtomicUsize::new(max_bytes.max(1)),
             inner: Mutex::new(LruInner::default()),
+        }
+    }
+
+    fn evict_one_lru(guard: &mut LruInner<K, V>) -> bool {
+        if let Some((evict_idx, _)) = guard
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.last_used)
+        {
+            let removed = guard.entries.swap_remove(evict_idx);
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn evict_excess(guard: &mut LruInner<K, V>, max_entries: usize, max_bytes: usize) {
+        while guard.entries.len() > max_entries {
+            if !Self::evict_one_lru(guard) {
+                break;
+            }
+        }
+        while guard.entries.len() > 1 && guard.total_bytes > max_bytes {
+            if !Self::evict_one_lru(guard) {
+                break;
+            }
         }
     }
 
     pub fn set_max_entries(&self, max_entries: usize) {
         let cap = max_entries.max(1);
         self.max_entries.store(cap, Ordering::Relaxed);
+        let byte_cap = self.max_bytes.load(Ordering::Relaxed).max(1);
         if let Ok(mut guard) = self.inner.lock() {
-            while guard.entries.len() > cap {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                } else {
-                    break;
-                }
-            }
+            Self::evict_excess(&mut guard, cap, byte_cap);
+        }
+    }
+
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        let byte_cap = max_bytes.max(1);
+        self.max_bytes.store(byte_cap, Ordering::Relaxed);
+        let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::evict_excess(&mut guard, cap, byte_cap);
+        }
+    }
+
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        let cap = max_entries.max(1);
+        let byte_cap = max_bytes.max(1);
+        self.max_entries.store(cap, Ordering::Relaxed);
+        self.max_bytes.store(byte_cap, Ordering::Relaxed);
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::evict_excess(&mut guard, cap, byte_cap);
         }
     }
 
@@ -2859,9 +2982,14 @@ impl<K, V> BoundedLruCache<K, V> {
         self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
     }
 
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner.lock().map(|g| g.total_bytes).unwrap_or(0)
+    }
+
     pub(crate) fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.entries.clear();
+            guard.total_bytes = 0;
         }
     }
 
@@ -2886,6 +3014,16 @@ impl<K, V> BoundedLruCache<K, V> {
         &self,
         key: K,
         value: Arc<V>,
+        pred: impl FnMut(&K, &K) -> bool,
+    ) -> Arc<V> {
+        self.insert_or_get_with_bytes(key, value, 0, pred)
+    }
+
+    pub(crate) fn insert_or_get_with_bytes(
+        &self,
+        key: K,
+        value: Arc<V>,
+        bytes: usize,
         mut pred: impl FnMut(&K, &K) -> bool,
     ) -> Arc<V> {
         if let Ok(mut guard) = self.inner.lock() {
@@ -2896,23 +3034,24 @@ impl<K, V> BoundedLruCache<K, V> {
                 return Arc::clone(&existing.value);
             }
             let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+            let byte_cap = self.max_bytes.load(Ordering::Relaxed).max(1);
             while guard.entries.len() >= cap {
-                if let Some((evict_idx, _)) = guard
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
-                    guard.entries.swap_remove(evict_idx);
-                } else {
+                if !Self::evict_one_lru(&mut guard) {
                     break;
                 }
             }
+            guard.total_bytes = guard.total_bytes.saturating_add(bytes);
             guard.entries.push(LruEntry {
                 key,
+                bytes,
                 last_used: tick,
                 value: Arc::clone(&value),
             });
+            while guard.entries.len() > 1 && guard.total_bytes > byte_cap {
+                if !Self::evict_one_lru(&mut guard) {
+                    break;
+                }
+            }
         }
         value
     }
@@ -2930,6 +3069,23 @@ impl<K, V> BoundedLruCache<K, V> {
         }
         let val = Arc::new(build()?);
         Ok(self.insert_or_get(key, val, |a, b| a == b))
+    }
+
+    pub(crate) fn get_or_build_with_bytes(
+        &self,
+        key: K,
+        build: impl FnOnce() -> Result<V>,
+        estimate_bytes: impl FnOnce(&V) -> usize,
+    ) -> Result<Arc<V>>
+    where
+        K: PartialEq,
+    {
+        if let Some(hit) = self.get_by(|k| k == &key) {
+            return Ok(hit);
+        }
+        let val = Arc::new(build()?);
+        let bytes = estimate_bytes(&val);
+        Ok(self.insert_or_get_with_bytes(key, val, bytes, |a, b| a == b))
     }
 }
 
@@ -2986,9 +3142,28 @@ impl HorizontalPlanCache {
         self.halo.set_max_entries(max_entries);
     }
 
+    /// Update the byte budget per kind and immediately evict oldest excess entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.regular.set_max_bytes(max_bytes);
+        self.halo.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits per kind.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.regular.set_limits(max_entries, max_bytes);
+        self.halo.set_limits(max_entries, max_bytes);
+    }
+
     /// Return the current number of cached regular and halo plans `(regular_count, halo_count)`.
     pub fn counts(&self) -> (usize, usize) {
         (self.regular.len(), self.halo.len())
+    }
+
+    /// Return the estimated total cached bytes across regular and halo plans.
+    pub fn total_bytes(&self) -> usize {
+        self.regular
+            .total_bytes()
+            .saturating_add(self.halo.total_bytes())
     }
 
     /// Retrieve a cached [`RegularHorizontalPlan`] or build and insert a new one (`GaussianGridSpec`).
@@ -3100,15 +3275,18 @@ impl HorizontalPlanCache {
             monotonic,
             polar_mode: eff_polar_mode,
         };
-        Ok(self.regular.insert_or_get(key, plan, |a, b| {
-            a.fingerprint == b.fingerprint
-                && a.method == b.method
-                && a.monotonic == b.monotonic
-                && a.polar_mode == b.polar_mode
-                && a.nloen == b.nloen
-                && a.source_lats_bits == b.source_lats_bits
-                && a.target_key.matches(target_lats, target_lons)
-        }))
+        let bytes = plan.estimated_bytes();
+        Ok(self
+            .regular
+            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
+                a.fingerprint == b.fingerprint
+                    && a.method == b.method
+                    && a.monotonic == b.monotonic
+                    && a.polar_mode == b.polar_mode
+                    && a.nloen == b.nloen
+                    && a.source_lats_bits == b.source_lats_bits
+                    && a.target_key.matches(target_lats, target_lons)
+            }))
     }
 
     /// Retrieve a cached [`HaloHorizontalPlan`] or build and insert a new one (`GaussianGridSpec`).
@@ -3186,14 +3364,17 @@ impl HorizontalPlanCache {
             method,
             kslwide,
         };
-        Ok(self.halo.insert_or_get(key, plan, |a, b| {
-            a.fingerprint == b.fingerprint
-                && a.method == b.method
-                && a.kslwide == b.kslwide
-                && a.nloen == b.nloen
-                && a.source_lats_bits == b.source_lats_bits
-                && a.target_key.matches(target_lats, target_lons)
-        }))
+        let bytes = plan.estimated_bytes();
+        Ok(self
+            .halo
+            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
+                a.fingerprint == b.fingerprint
+                    && a.method == b.method
+                    && a.kslwide == b.kslwide
+                    && a.nloen == b.nloen
+                    && a.source_lats_bits == b.source_lats_bits
+                    && a.target_key.matches(target_lats, target_lons)
+            }))
     }
 
     /// Evict all cached horizontal plans.
@@ -3208,6 +3389,13 @@ static GLOBAL_HORIZONTAL_CACHE: OnceLock<HorizontalPlanCache> = OnceLock::new();
 /// Access the process-wide [`HorizontalPlanCache`].
 pub fn global_horizontal_cache() -> &'static HorizontalPlanCache {
     GLOBAL_HORIZONTAL_CACHE.get_or_init(HorizontalPlanCache::new)
+}
+
+#[inline]
+pub(crate) fn cached_horizontal_plan_bytes() -> usize {
+    GLOBAL_HORIZONTAL_CACHE
+        .get()
+        .map_or(0, HorizontalPlanCache::total_bytes)
 }
 
 /// Clear all cached horizontal interpolation plans (regular, halo, masked, conservative,
@@ -3229,10 +3417,11 @@ pub fn clear_caches() {
     crate::ocean_cgrid::clear_cgrid_caches();
 }
 
-/// Synchronize all already-initialized horizontal cache capacity limits from [`runtime_config`].
+/// Synchronize all already-initialized horizontal cache capacity limits and byte budgets from [`runtime_config`].
 pub fn sync_cache_limits() {
+    let max_bytes = runtime_config::horizontal_cache_max_bytes();
     if let Some(cache) = GLOBAL_HORIZONTAL_CACHE.get() {
-        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
+        cache.set_limits(runtime_config::horizontal_plan_cache_size(), max_bytes);
     }
     crate::masked::sync_masked_cache_limit();
     crate::conservative::sync_conservative_cache_limit();
@@ -3586,5 +3775,37 @@ mod tests {
         // Zero clamps cleanly to 1.
         cache.set_max_entries(0);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn bounded_lru_cache_byte_budget_evicts_lru_and_keeps_oversized() {
+        let cache = BoundedLruCache::new_with_limits(8, 100);
+        let _ = cache
+            .get_or_build_with_bytes(1_u32, || Ok(vec![0_u8; 60]), |_| 60)
+            .unwrap();
+        let _ = cache
+            .get_or_build_with_bytes(2_u32, || Ok(vec![0_u8; 40]), |_| 40)
+            .unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 100);
+
+        // Touch key 1 so key 2 is LRU.
+        assert!(cache.get_by(|&k| k == 1).is_some());
+
+        // Inserting 50B exceeds 100B -> evicts LRU key 2 (40B), leaving 60 + 50 = 110 > 100 -> evicts key 1 (60B), keeping key 3 (50B).
+        let _ = cache
+            .get_or_build_with_bytes(3_u32, || Ok(vec![0_u8; 50]), |_| 50)
+            .unwrap();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 50);
+        assert!(cache.get_by(|&k| k == 3).is_some());
+
+        // Oversized single entry (250B > 100B) is retained without evicting itself.
+        let v_big = cache
+            .get_or_build_with_bytes(4_u32, || Ok(vec![0_u8; 250]), |_| 250)
+            .unwrap();
+        assert_eq!(v_big.len(), 250);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 250);
     }
 }

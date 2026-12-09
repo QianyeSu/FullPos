@@ -14,7 +14,7 @@ use crate::ffi::{
     value_err,
 };
 
-const RUNTIME_CONFIG_FIELDS: [&str; 54] = [
+const RUNTIME_CONFIG_FIELDS: [&str; 56] = [
     "spectral_plan_cache_size",
     "lam_plan_cache_size",
     "healpix_spectral_cache_size",
@@ -24,6 +24,8 @@ const RUNTIME_CONFIG_FIELDS: [&str; 54] = [
     "nabla_plan_cache_size",
     "healpix_coord_cache_size",
     "thread_pool_cache_size",
+    "spectral_cache_max_bytes",
+    "horizontal_cache_max_bytes",
     "fourier_scratch_bytes",
     "max_fields_per_chunk",
     "schmidt_tier3_max_trunc",
@@ -102,6 +104,8 @@ fn config_to_dict<'py>(py: Python<'py>, cfg: &RuntimeConfig) -> PyResult<Bound<'
         nabla_plan_cache_size,
         healpix_coord_cache_size,
         thread_pool_cache_size,
+        spectral_cache_max_bytes,
+        horizontal_cache_max_bytes,
         fourier_scratch_bytes,
         max_fields_per_chunk,
         schmidt_tier3_max_trunc,
@@ -171,6 +175,28 @@ fn set_runtime_config<'py>(
             .extract()
             .map_err(|_| PyTypeError::new_err("RuntimeConfig keys must be str"))?;
         match key.as_str() {
+            "spectral_cache_max_bytes" => {
+                cfg.spectral_cache_max_bytes =
+                    match extract_opt_mem_bytes(Some(&v), "spectral_cache_max_bytes")? {
+                        Some(bytes) => usize::try_from(bytes).map_err(|_| {
+                            value_err(format!(
+                                "spectral_cache_max_bytes {bytes} exceeds usize::MAX"
+                            ))
+                        })?,
+                        None => def.spectral_cache_max_bytes,
+                    };
+            }
+            "horizontal_cache_max_bytes" => {
+                cfg.horizontal_cache_max_bytes =
+                    match extract_opt_mem_bytes(Some(&v), "horizontal_cache_max_bytes")? {
+                        Some(bytes) => usize::try_from(bytes).map_err(|_| {
+                            value_err(format!(
+                                "horizontal_cache_max_bytes {bytes} exceeds usize::MAX"
+                            ))
+                        })?,
+                        None => def.horizontal_cache_max_bytes,
+                    };
+            }
             "fourier_scratch_bytes" => {
                 cfg.fourier_scratch_bytes =
                     match extract_opt_mem_bytes(Some(&v), "fourier_scratch_bytes")? {

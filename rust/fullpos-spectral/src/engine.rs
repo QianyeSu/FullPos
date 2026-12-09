@@ -20,8 +20,7 @@
 //!   ~384 MiB (`MAX_FIELDS_PER_CHUNK = 32`) while balanced `(k, trunc - k)` scheduling
 //!   eliminates triangular Rayon load skew.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
@@ -413,6 +412,64 @@ impl SpectralPlan {
             legendre,
             fft,
         })
+    }
+
+    /// Estimate the heap and struct memory footprint of this spectral plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::{mat_bytes, vec_bytes};
+        let geom = &self.geometry;
+        let quad = &self.quadrature;
+        let leg = &self.legendre;
+        let fft = &self.fft;
+
+        let repsnm_len = (geom.trunc + 1).saturating_mul(geom.trunc + 6) / 2;
+        let geom_bytes = vec_bytes(&geom.grid.nloen)
+            + vec_bytes(&geom.grid.row_offsets)
+            + vec_bytes(&geom.m_offsets)
+            + vec_bytes(&geom.m_offsets_ext)
+            + vec_bytes(&geom.ring_max_m)
+            + vec_bytes(&geom.nmen)
+            + vec_bytes(&geom.ndglu)
+            + vec_bytes(&geom.lat_starts)
+            + vec_bytes(&geom.racthe)
+            + vec_bytes(&geom.rlapdi)
+            + vec_bytes(&geom.rlapin)
+            + repsnm_len.saturating_mul(core::mem::size_of::<f64>())
+            + (geom.trunc + 1).saturating_mul(core::mem::size_of::<usize>());
+
+        let quad_bytes = vec_bytes(&quad.mu)
+            + vec_bytes(&quad.weights)
+            + vec_bytes(&quad.colatitudes_rad)
+            + vec_bytes(&quad.latitudes_deg)
+            + vec_bytes(&quad.cos_lat)
+            + vec_bytes(&quad.inv_cos_lat)
+            + vec_bytes(&quad.r1mu2)
+            + vec_bytes(&quad.racthe);
+
+        let leg_blocks_bytes: usize = leg
+            .sym_blocks
+            .iter()
+            .chain(leg.asym_blocks.iter())
+            .map(mat_bytes)
+            .sum();
+        let leg_bytes = vec_bytes(&leg.weights_nh)
+            + vec_bytes(&leg.lat_starts)
+            + vec_bytes(&leg.sym_blocks)
+            + vec_bytes(&leg.asym_blocks)
+            + leg_blocks_bytes;
+
+        let fft_plan_bytes: usize = fft
+            .unique_lengths
+            .iter()
+            .copied()
+            .sum::<usize>()
+            .saturating_mul(core::mem::size_of::<Complex64>());
+        let fft_bytes = vec_bytes(&fft.unique_lengths)
+            + vec_bytes(&fft.r2c_by_lat)
+            + vec_bytes(&fft.c2r_by_lat)
+            + fft_plan_bytes;
+
+        core::mem::size_of::<Self>() + geom_bytes + quad_bytes + leg_bytes + fft_bytes
     }
 
     /// Approximate intermediate Fourier buffer bytes per field for this plan.
@@ -3319,49 +3376,67 @@ pub struct VectorScalarDiagnostics<T: FullposFloat> {
 
 /// Thread-safe bounded LRU cache of [`SpectralPlan`] instances keyed by `(nloen, trunc)`.
 ///
-/// Retaining at most `max_entries` plans (default [`DEFAULT_MAX_CACHED_PLANS`] = 4) bounds
-/// memory footprint across multi-resolution workflows while providing instant cache hits.
+/// Retaining at most `max_entries` plans (default [`DEFAULT_MAX_CACHED_PLANS`] = 4) and
+/// at most `max_bytes` estimated heap bytes (default `2 GiB`) bounds memory footprint across
+/// multi-resolution workflows while providing instant cache hits.
 #[derive(Debug)]
 pub struct SpectralPlanCache {
-    max_entries: AtomicUsize,
-    entries: Mutex<Vec<(SpectralPlanKey, Arc<SpectralPlan>)>>,
+    cache: crate::ByteLruCache<SpectralPlanKey, SpectralPlan>,
 }
 
 impl Default for SpectralPlanCache {
     fn default() -> Self {
-        Self::with_capacity(fullpos_core::runtime_config::spectral_plan_cache_size())
+        Self::new_with_limits(
+            fullpos_core::runtime_config::spectral_plan_cache_size(),
+            fullpos_core::runtime_config::spectral_cache_max_bytes(),
+        )
     }
 }
 
 impl SpectralPlanCache {
-    /// Create an empty cache with default capacity from runtime configuration.
+    /// Create an empty cache with default capacity and byte budget from runtime configuration.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
     pub fn with_capacity(max_entries: usize) -> Self {
-        let cap = max_entries.max(1);
+        Self::new_with_limits(
+            max_entries,
+            fullpos_core::runtime_config::spectral_cache_max_bytes(),
+        )
+    }
+
+    /// Create an empty cache bounded by both `max_entries` and `max_bytes`.
+    pub fn new_with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            max_entries: AtomicUsize::new(cap),
-            entries: Mutex::new(Vec::with_capacity(cap)),
+            cache: crate::ByteLruCache::new(max_entries, max_bytes),
         }
     }
 
     /// Update the maximum number of cached plans, evicting oldest entries immediately.
     pub fn set_max_entries(&self, max_entries: usize) {
-        let cap = max_entries.max(1);
-        self.max_entries.store(cap, Ordering::Relaxed);
-        if let Ok(mut guard) = self.entries.lock() {
-            while guard.len() > cap {
-                guard.remove(0);
-            }
-        }
+        self.cache.set_max_entries(max_entries);
+    }
+
+    /// Update the byte budget for cached plans, evicting oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits atomically.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
     }
 
     /// Return the current number of cached plans.
     pub fn len(&self) -> usize {
-        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+        self.cache.len()
+    }
+
+    /// Return the estimated total bytes currently retained in this cache.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
     }
 
     /// Return `true` when the cache contains no plans.
@@ -3371,45 +3446,25 @@ impl SpectralPlanCache {
 
     /// Retrieve a cached [`SpectralPlan`] (promoting it to MRU) or build one outside the
     /// cache lock on miss so concurrent callers never serialize on Legendre/FFT setup.
-    /// Evicts the least-recently-used entry once `max_entries` is reached.
+    /// Evicts the least-recently-used entry once `max_entries` or `max_bytes` is exceeded.
     pub fn get_or_build(&self, grid: GaussianGridSpec, trunc: usize) -> Result<Arc<SpectralPlan>> {
         let key = SpectralPlanKey {
             nloen: grid.nloen.clone(),
             trunc,
         };
-        if let Ok(mut guard) = self.entries.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                let entry = guard.remove(pos);
-                let plan = Arc::clone(&entry.1);
-                guard.push(entry);
-                return Ok(plan);
-            }
+        if let Some(plan) = self.cache.get_by(|k| *k == key) {
+            return Ok(plan);
         }
 
         // Build outside the mutex so parallel threads never serialize on heavy setup.
         let plan = Arc::new(SpectralPlan::build(grid, trunc)?);
-
-        if let Ok(mut guard) = self.entries.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                let entry = guard.remove(pos);
-                let existing = Arc::clone(&entry.1);
-                guard.push(entry);
-                return Ok(existing);
-            }
-            let cap = self.max_entries.load(Ordering::Relaxed).max(1);
-            while guard.len() >= cap {
-                guard.remove(0);
-            }
-            guard.push((key, Arc::clone(&plan)));
-        }
-        Ok(plan)
+        let bytes = plan.estimated_bytes();
+        Ok(self.cache.insert_or_get(key, plan, bytes, |a, b| a == b))
     }
 
     /// Remove all cached spectral plans immediately, releasing their Legendre tables.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.clear();
-        }
+        self.cache.clear();
     }
 }
 
@@ -3420,23 +3475,47 @@ pub fn global_spectral_cache() -> &'static SpectralPlanCache {
     GLOBAL_SPECTRAL_CACHE.get_or_init(SpectralPlanCache::new)
 }
 
+#[inline]
+pub(crate) fn try_global_spectral_cache() -> Option<&'static SpectralPlanCache> {
+    GLOBAL_SPECTRAL_CACHE.get()
+}
+
 /// Synchronize already-initialized global spectral LRU caches with `fullpos_core::runtime_config`.
 pub fn sync_cache_limits() {
+    let max_bytes = fullpos_core::runtime_config::spectral_cache_max_bytes();
     if let Some(cache) = GLOBAL_SPECTRAL_CACHE.get() {
-        cache.set_max_entries(fullpos_core::runtime_config::spectral_plan_cache_size());
+        cache.set_limits(
+            fullpos_core::runtime_config::spectral_plan_cache_size(),
+            max_bytes,
+        );
     }
     if let Some(cache) = crate::lam::try_global_lam_spectral_cache() {
-        cache.set_max_entries(fullpos_core::runtime_config::lam_plan_cache_size());
+        cache.set_limits(
+            fullpos_core::runtime_config::lam_plan_cache_size(),
+            max_bytes,
+        );
     }
     if let Some(cache) = crate::healpix::try_global_healpix_spectral_cache() {
-        cache.set_max_entries(fullpos_core::runtime_config::healpix_spectral_cache_size());
+        cache.set_limits(
+            fullpos_core::runtime_config::healpix_spectral_cache_size(),
+            max_bytes,
+        );
     }
     if let Some(cache) = crate::filter::try_global_stretched_filter_cache() {
-        cache.set_max_entries(fullpos_core::runtime_config::stretched_filter_cache_size());
+        cache.set_limits(
+            fullpos_core::runtime_config::stretched_filter_cache_size(),
+            max_bytes,
+        );
+    }
+    if let Some(cache) = crate::schmidt::try_global_schmidt_cache() {
+        cache.set_limits(
+            fullpos_core::runtime_config::spectral_plan_cache_size(),
+            max_bytes,
+        );
     }
 }
 
-/// Clear all cached spectral transform plans (Gaussian, LAM, and stretched filter matrices).
+/// Clear all cached spectral transform plans (Gaussian, LAM, Schmidt, and stretched filter matrices).
 pub fn clear_caches() {
     if let Some(cache) = GLOBAL_SPECTRAL_CACHE.get() {
         cache.clear();
@@ -3444,6 +3523,9 @@ pub fn clear_caches() {
     global_stretched_filter_cache().clear();
     global_lam_spectral_cache().clear();
     global_healpix_spectral_cache().clear();
+    if let Some(cache) = crate::schmidt::try_global_schmidt_cache() {
+        cache.clear();
+    }
 }
 
 /// Transform global Gaussian scalar field(s) `(nfld, npoints)` to ECTRANS spectral
@@ -4904,6 +4986,42 @@ mod tests {
             },
         );
         sync_cache_limits();
+    }
+
+    #[test]
+    fn spectral_cache_byte_budget_eviction_and_oversized_retention() {
+        let g1 = GaussianGridSpec::regular(8, 16).unwrap();
+        let g2 = GaussianGridSpec::regular(12, 24).unwrap();
+        let p1_raw = SpectralPlan::build(g1.clone(), 5).unwrap();
+        let p2_raw = SpectralPlan::build(g2.clone(), 7).unwrap();
+        let b1 = p1_raw.estimated_bytes();
+        let b2 = p2_raw.estimated_bytes();
+        assert!(b1 > 0 && b2 > b1);
+
+        // Allow 4 entries, but cap bytes so only 1 plan fits alongside b2.
+        let cache = SpectralPlanCache::new_with_limits(4, b2);
+        let p1 = cache.get_or_build(g1.clone(), 5).unwrap();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), b1);
+
+        // Inserting p2 exceeds b2 when combined with p1 -> stale p1 evicted, p2 retained.
+        let p2 = cache.get_or_build(g2.clone(), 7).unwrap();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), b2);
+        assert!(Arc::ptr_eq(
+            &p2,
+            &cache.get_or_build(g2.clone(), 7).unwrap()
+        ));
+
+        // Oversized single plan (budget = 1 byte) must NOT be evicted before returning.
+        let tiny = SpectralPlanCache::new_with_limits(4, 1);
+        let _ = tiny.get_or_build(g1.clone(), 5).unwrap();
+        assert_eq!(tiny.len(), 1);
+        assert_eq!(tiny.total_bytes(), b1);
+        let p2_over = tiny.get_or_build(g2, 7).unwrap();
+        assert_eq!(tiny.len(), 1);
+        assert_eq!(tiny.total_bytes(), b2);
+        assert!(!Arc::ptr_eq(&p1, &p2_over));
     }
 
     #[test]

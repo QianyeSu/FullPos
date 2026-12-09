@@ -9,8 +9,7 @@
 //!   conformal stretching latitude map `ZSTRETMU`)
 
 use core::mem::MaybeUninit;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
@@ -1191,44 +1190,68 @@ impl StretchedFilterMatrix {
         self.apply_spectral_into(coeffs, nfld, &mut out)?;
         Ok(out)
     }
+
+    /// Estimate the heap and struct memory footprint of this stretched filter matrix in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::{mat_bytes, vec_bytes};
+        let blocks_bytes: usize = self.blocks.iter().map(mat_bytes).sum();
+        core::mem::size_of::<Self>()
+            + vec_bytes(&self.profile)
+            + vec_bytes(&self.blocks)
+            + blocks_bytes
+    }
 }
 
 /// Thread-safe bounded LRU cache of [`StretchedFilterMatrix`] instances.
 #[derive(Debug)]
 pub struct StretchedFilterCache {
-    max_entries: AtomicUsize,
-    entries: Mutex<Vec<(StretchedFilterKey, Arc<StretchedFilterMatrix>)>>,
+    cache: crate::ByteLruCache<StretchedFilterKey, StretchedFilterMatrix>,
 }
 
 impl Default for StretchedFilterCache {
     fn default() -> Self {
-        Self::new(fullpos_core::runtime_config::stretched_filter_cache_size())
+        Self::new_with_limits(
+            fullpos_core::runtime_config::stretched_filter_cache_size(),
+            fullpos_core::runtime_config::spectral_cache_max_bytes(),
+        )
     }
 }
 
 impl StretchedFilterCache {
     /// Create a bounded cache retaining at most `max_entries` stretched filter matrices.
     pub fn new(max_entries: usize) -> Self {
+        Self::new_with_limits(
+            max_entries,
+            fullpos_core::runtime_config::spectral_cache_max_bytes(),
+        )
+    }
+
+    /// Create a bounded cache retaining at most `max_entries` and `max_bytes` stretched filter matrices.
+    pub fn new_with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            max_entries: AtomicUsize::new(max_entries.max(1)),
-            entries: Mutex::new(Vec::new()),
+            cache: crate::ByteLruCache::new(max_entries, max_bytes),
         }
     }
 
     /// Update the maximum number of cached filter matrices, evicting oldest entries immediately.
     pub fn set_max_entries(&self, max_entries: usize) {
-        let cap = max_entries.max(1);
-        self.max_entries.store(cap, Ordering::Relaxed);
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.len() > cap {
-            guard.remove(0);
-        }
+        self.cache.set_max_entries(max_entries);
+    }
+
+    /// Update the byte budget for cached filter matrices, evicting oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits atomically.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
     }
 
     /// Fetch a cached [`StretchedFilterMatrix`] (promoting it to MRU) or build it outside
     /// the mutex on cache miss so parallel callers never serialize on Legendre/DGEMM setup.
     ///
-    /// Evicts the least-recently-used entry once `max_entries` is reached and checks
+    /// Evicts the least-recently-used entry once `max_entries` or `max_bytes` is exceeded and checks
     /// `max_deviation_limit` on both cache hits and fresh builds.
     pub fn get_or_build(
         &self,
@@ -1267,22 +1290,16 @@ impl StretchedFilterCache {
         };
 
         let key = StretchedFilterKey::new(nsmax, icmax, rstret, &profile);
-        {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
-                let entry = guard.remove(pos);
-                let mat = Arc::clone(&entry.1);
-                guard.push(entry);
-                if let Some(limit) = max_deviation_limit {
-                    if mat.max_deviation > limit {
-                        return Err(FullposError::NumericalError(format!(
-                            "CPFPFILTER: dilatation/contraction deviation {:.3e} exceeds limit {:.3e}",
-                            mat.max_deviation, limit
-                        )));
-                    }
+        if let Some(mat) = self.cache.get_by(|k| k == &key) {
+            if let Some(limit) = max_deviation_limit {
+                if mat.max_deviation > limit {
+                    return Err(FullposError::NumericalError(format!(
+                        "CPFPFILTER: dilatation/contraction deviation {:.3e} exceeds limit {:.3e}",
+                        mat.max_deviation, limit
+                    )));
                 }
-                return Ok(mat);
             }
+            return Ok(mat);
         }
 
         // Build outside the mutex so parallel callers never serialize on Legendre/DGEMM setup.
@@ -1294,25 +1311,18 @@ impl StretchedFilterCache {
             profile,
             max_deviation_limit,
         )?);
-
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
-            let entry = guard.remove(pos);
-            let mat = Arc::clone(&entry.1);
-            guard.push(entry);
-            return Ok(mat);
-        }
-        let cap = self.max_entries.load(Ordering::Relaxed).max(1);
-        while guard.len() >= cap {
-            guard.remove(0);
-        }
-        guard.push((key, Arc::clone(&built)));
-        Ok(built)
+        let bytes = built.estimated_bytes();
+        Ok(self.cache.insert_or_get(key, built, bytes, |a, b| a == b))
     }
 
     /// Return the current number of cached filter matrices.
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.cache.len()
+    }
+
+    /// Return the estimated total bytes currently retained in this cache.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
     }
 
     /// Return `true` if the cache is empty.
@@ -1322,10 +1332,7 @@ impl StretchedFilterCache {
 
     /// Drop all cached stretched filter matrices.
     pub fn clear(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.cache.clear();
     }
 }
 

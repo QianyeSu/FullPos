@@ -253,6 +253,17 @@ pub struct VoronoiPlan {
     disambiguate_max: bool,
 }
 
+impl VoronoiPlan {
+    /// Estimate the heap and struct memory footprint of this Voronoi plan in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        use crate::plan::vec_bytes;
+        core::mem::size_of::<Self>()
+            + vec_bytes(&self.row_ptr)
+            + vec_bytes(&self.src_idx)
+            + vec_bytes(&self.weights)
+    }
+}
+
 /// Pick target index/indices for query `q` using either strict lowest-index `nearest` or
 /// authentic `MIR 1.30.2` `NClosestOrNearest(1, tol_m)`.
 #[inline]
@@ -1394,18 +1405,22 @@ impl VoronoiPlanCache {
             tgt_lsm,
             config,
         );
-        self.cache.get_or_build_with(key, || {
-            VoronoiPlan::build(
-                src_lats_rad,
-                src_lons_rad,
-                tgt_lats_rad,
-                tgt_lons_rad,
-                src_weights,
-                src_lsm,
-                tgt_lsm,
-                config,
-            )
-        })
+        self.cache.get_or_build_with_bytes(
+            key,
+            || {
+                VoronoiPlan::build(
+                    src_lats_rad,
+                    src_lons_rad,
+                    tgt_lats_rad,
+                    tgt_lons_rad,
+                    src_weights,
+                    src_lsm,
+                    tgt_lsm,
+                    config,
+                )
+            },
+            VoronoiPlan::estimated_bytes,
+        )
     }
 
     /// Evict all cached [`VoronoiPlan`] entries.
@@ -1417,6 +1432,21 @@ impl VoronoiPlanCache {
     pub fn set_max_entries(&self, max_entries: usize) {
         self.cache.set_max_entries(max_entries);
     }
+
+    /// Update the byte budget and evict oldest entries while `len > 1 && total_bytes > max_bytes`.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    /// Update both entry and byte limits.
+    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.cache.set_limits(max_entries, max_bytes);
+    }
+
+    /// Return the estimated total cached bytes.
+    pub fn total_bytes(&self) -> usize {
+        self.cache.total_bytes()
+    }
 }
 
 static GLOBAL_VORONOI_CACHE: OnceLock<VoronoiPlanCache> = OnceLock::new();
@@ -1424,6 +1454,13 @@ static GLOBAL_VORONOI_CACHE: OnceLock<VoronoiPlanCache> = OnceLock::new();
 /// Access the process-wide bounded LRU [`VoronoiPlanCache`].
 pub fn global_voronoi_cache() -> &'static VoronoiPlanCache {
     GLOBAL_VORONOI_CACHE.get_or_init(VoronoiPlanCache::new)
+}
+
+#[inline]
+pub(crate) fn cached_voronoi_bytes() -> usize {
+    GLOBAL_VORONOI_CACHE
+        .get()
+        .map_or(0, VoronoiPlanCache::total_bytes)
 }
 
 /// Clear all cached Voronoi plans (called by `crate::plan::clear_caches()`).
@@ -1435,7 +1472,10 @@ pub fn clear_voronoi_caches() {
 
 pub(crate) fn sync_voronoi_cache_limit() {
     if let Some(cache) = GLOBAL_VORONOI_CACHE.get() {
-        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
+        cache.set_limits(
+            runtime_config::horizontal_plan_cache_size(),
+            runtime_config::horizontal_cache_max_bytes(),
+        );
     }
 }
 
