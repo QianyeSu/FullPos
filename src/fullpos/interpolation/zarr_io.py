@@ -473,6 +473,7 @@ class StreamRegridPlan:
     rayon_threads_per_worker: int = 1
     extra_private_bytes: int = 0
     shared_mmap_bytes: int = 0
+    rust_cache_bytes: int = 0
     vertical_chunk_levels: int | None = None
     clamp_low_ram: bool = True
     oversubscribed: bool = False
@@ -2674,10 +2675,8 @@ def _compute_stream_plan(
     )
     eff_extra_private = _parse_nonneg_int(raw_extra_p, "extra_private_bytes")
     fpw = getattr(rg, "_fpw", None)
-    if fpw is not None and fpw.mmap_enabled:
-        default_mmap = int(fpw.mmap_nbytes)
-    else:
-        default_mmap = _probe_rust_cache_bytes()
+    default_mmap = int(fpw.mmap_nbytes) if (fpw is not None and fpw.mmap_enabled) else 0
+    eff_rust_cache_bytes = _probe_rust_cache_bytes()
     raw_shared = resolve_budget_value(shared_mmap_bytes, budget, "shared_mmap_bytes", default_mmap)
     eff_shared_mmap = _parse_nonneg_int(raw_shared, "shared_mmap_bytes")
     eff_total_levels = _parse_positive_int_opt(total_levels, "total_levels")
@@ -2797,6 +2796,7 @@ def _compute_stream_plan(
         rayon_threads_per_worker=int(raw_plan["rayon_threads_per_worker"]),
         extra_private_bytes=int(raw_plan["extra_private_bytes"]),
         shared_mmap_bytes=int(raw_plan.get("shared_mmap_bytes", eff_shared_mmap)),
+        rust_cache_bytes=eff_rust_cache_bytes,
         vertical_chunk_levels=vertical_chunk_levels,
         clamp_low_ram=eff_clamp_low_ram,
         oversubscribed=bool(raw_plan["oversubscribed"]),

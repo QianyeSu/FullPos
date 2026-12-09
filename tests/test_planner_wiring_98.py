@@ -367,10 +367,12 @@ def test_shared_mmap_bytes_counts_rust_cache_rss_without_fpw(
     rg = Regridder("F4", "LL30.0", method="bilinear")
     assert getattr(rg, "_fpw", None) is None
 
-    # Mocked cache RSS check (works even before native cached_memory_bytes is compiled)
+    # Mocked cache RSS check (records rust_cache_bytes without double-subtracting shared_mmap_bytes)
     monkeypatch.setattr(zarr_io, "_probe_rust_cache_bytes", lambda: 192 * MIB)
     plan_mock = plan_stream_regrid(ds, regridder=rg, max_mem="1GiB")
-    assert plan_mock.shared_mmap_bytes == 192 * MIB
+    assert plan_mock.rust_cache_bytes == 192 * MIB
+    assert plan_mock.shared_mmap_bytes == 0
+    assert plan_mock.budget_bytes >= 512 * MIB
     # Explicit shared_mmap_bytes=0 overrides default probe
     plan_zero = plan_stream_regrid(ds, regridder=rg, max_mem="1GiB", shared_mmap_bytes=0)
     assert plan_zero.shared_mmap_bytes == 0
@@ -386,7 +388,8 @@ def test_shared_mmap_bytes_counts_rust_cache_rss_without_fpw(
     assert live_cache["total_bytes"] > 0
     assert live_cache["total_bytes"] == live_cache["spectral_bytes"] + live_cache["horizontal_bytes"]
     plan_live = plan_stream_regrid(ds, regridder=rg, max_mem="1GiB")
-    assert plan_live.shared_mmap_bytes >= live_cache["total_bytes"]
+    assert plan_live.rust_cache_bytes >= live_cache["total_bytes"]
+    assert plan_live.shared_mmap_bytes == 0
 
 
 def test_stream_in_memory_rss_governor_runs_without_vertical_fn(
