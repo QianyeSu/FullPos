@@ -193,46 +193,6 @@ impl<'a, T: FullposFloat> StridedLayout<'a, T> {
             }
         }
     }
-
-    /// Gather a tile of `tile_len` columns into `dst[local_j * nlev + k]`, broadcasting `Uniform1D`.
-    #[inline]
-    pub(crate) fn gather_tile_broadcast(
-        &self,
-        outer: usize,
-        col_start: usize,
-        tile_len: usize,
-        nlev: usize,
-        n_inner: usize,
-        dst: &mut [f64],
-    ) {
-        if let Self::Uniform1D(s) = *self {
-            for local_j in 0..tile_len {
-                let row = &mut dst[local_j * nlev..(local_j + 1) * nlev];
-                for k in 0..nlev {
-                    row[k] = s[k].to_f64();
-                }
-            }
-        } else {
-            self.gather_tile(outer, col_start, tile_len, nlev, n_inner, dst);
-        }
-    }
-
-    /// Read a single scalar from `(n_outer, nlev, n_inner)` at `(outer, k, col)`.
-    #[inline]
-    pub(crate) fn get_at(
-        &self,
-        outer: usize,
-        k: usize,
-        col: usize,
-        nlev: usize,
-        n_inner: usize,
-    ) -> f64 {
-        match *self {
-            Self::Uniform1D(s) => s[k].to_f64(),
-            Self::Spatial2D(s) => s[k * n_inner + col].to_f64(),
-            Self::Full3D(s) => s[(outer * nlev + k) * n_inner + col].to_f64(),
-        }
-    }
 }
 
 /// Raw mutable pointer wrapper for strictly disjoint parallel tile writes into

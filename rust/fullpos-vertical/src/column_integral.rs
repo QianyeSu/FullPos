@@ -16,12 +16,12 @@
 //!   the fly inside each tile (`GPHPRE` + `GPGEO` using [`fast_ln_f64`]) when `geopotential`
 //!   is omitted.
 
+use std::any::{Any, TypeId};
+
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
-};
+use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::fast_math::fast_ln_f64x4;
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::eval_gphpre_layer_fast;
@@ -193,9 +193,397 @@ fn validate_strided_dims(
     Ok(ncol)
 }
 
-fn validate_coord_empty<P: FullposFloat>(coord: VerticalCoord<'_, P>, nlev: usize) -> Result<()> {
+#[derive(Clone, Copy)]
+enum ColSlice<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+impl<'a> ColSlice<'a> {
+    #[inline]
+    fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is `f64`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f64>(), slice.len()) };
+            Self::F64(s)
+        } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is `f32`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f32>(), slice.len()) };
+            Self::F32(s)
+        } else {
+            unreachable!("FullposFloat is only implemented for f32 and f64")
+        }
+    }
+
+    #[inline(always)]
+    fn len(self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn get_f64(self, idx: usize) -> f64 {
+        match self {
+            Self::F32(s) => f64::from(s[idx]),
+            Self::F64(s) => s[idx],
+        }
+    }
+
+    #[inline]
+    fn read_slice_f64<'b>(self, start: usize, len: usize, buf: &'b mut RowBuf) -> &'b [f64]
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::F64(s) => &s[start..start + len],
+            Self::F32(s) => {
+                let dst = buf.as_mut_slice(len);
+                for (d, &v) in dst.iter_mut().zip(&s[start..start + len]) {
+                    *d = f64::from(v);
+                }
+                dst
+            }
+        }
+    }
+
+    #[inline]
+    fn read_4cols_f64<'b>(
+        self,
+        off0: usize,
+        nlev: usize,
+        buf: &'b mut Row4Buf,
+    ) -> (&'b [f64], &'b [f64], &'b [f64], &'b [f64])
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::F64(s) => (
+                &s[off0..off0 + nlev],
+                &s[off0 + nlev..off0 + 2 * nlev],
+                &s[off0 + 2 * nlev..off0 + 3 * nlev],
+                &s[off0 + 3 * nlev..off0 + 4 * nlev],
+            ),
+            Self::F32(s) => {
+                let total = 4 * nlev;
+                let dst = buf.as_mut_slice(total);
+                for (d, &v) in dst.iter_mut().zip(&s[off0..off0 + total]) {
+                    *d = f64::from(v);
+                }
+                let (c0, rest) = dst.split_at(nlev);
+                let (c1, rest) = rest.split_at(nlev);
+                let (c2, c3) = rest.split_at(nlev);
+                (c0, c1, c2, c3)
+            }
+        }
+    }
+
+    #[inline]
+    fn gather_nd_tile(
+        self,
+        o: usize,
+        col_start: usize,
+        tile_cols: usize,
+        p_nlev: usize,
+        n_inner: usize,
+        dst: &mut [f64],
+    ) {
+        let p_base = o * p_nlev * n_inner + col_start;
+        match self {
+            Self::F64(s) => {
+                for k in 0..p_nlev {
+                    let row = &s[p_base + k * n_inner..p_base + k * n_inner + tile_cols];
+                    for (lj, &val) in row.iter().enumerate() {
+                        dst[lj * p_nlev + k] = val;
+                    }
+                }
+            }
+            Self::F32(s) => {
+                for k in 0..p_nlev {
+                    let row = &s[p_base + k * n_inner..p_base + k * n_inner + tile_cols];
+                    for (lj, &val) in row.iter().enumerate() {
+                        dst[lj * p_nlev + k] = f64::from(val);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct RowBuf {
+    stack: [f64; 256],
+    heap: Vec<f64>,
+}
+
+impl RowBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            stack: [0.0; 256],
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self, len: usize) -> &mut [f64] {
+        if len <= self.stack.len() {
+            &mut self.stack[..len]
+        } else {
+            if self.heap.len() < len {
+                self.heap.resize(len, 0.0);
+            }
+            &mut self.heap[..len]
+        }
+    }
+}
+
+struct Row4Buf {
+    stack: [f64; 1024],
+    heap: Vec<f64>,
+}
+
+impl Row4Buf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            stack: [0.0; 1024],
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self, len: usize) -> &mut [f64] {
+        if len <= self.stack.len() {
+            &mut self.stack[..len]
+        } else {
+            if self.heap.len() < len {
+                self.heap.resize(len, 0.0);
+            }
+            &mut self.heap[..len]
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ColVerticalCoord<'a> {
+    Hybrid {
+        ak: &'a [f64],
+        bk: &'a [f64],
+        ps: &'a [f64],
+    },
+    HalfPressures {
+        p_half: ColSlice<'a>,
+        is_1d: bool,
+        ps: Option<&'a [f64]>,
+    },
+    FullPressures {
+        p_full: ColSlice<'a>,
+        is_1d: bool,
+        ps: Option<&'a [f64]>,
+    },
+}
+
+impl<'a> ColVerticalCoord<'a> {
+    #[inline]
+    fn from_coord<P: FullposFloat>(coord: VerticalCoord<'a, P>) -> Self {
+        match coord {
+            VerticalCoord::Hybrid { ak, bk, ps } => Self::Hybrid { ak, bk, ps },
+            VerticalCoord::HalfPressures { p_half, is_1d, ps } => Self::HalfPressures {
+                p_half: ColSlice::from_slice(p_half),
+                is_1d,
+                ps,
+            },
+            VerticalCoord::FullPressures { p_full, is_1d, ps } => Self::FullPressures {
+                p_full: ColSlice::from_slice(p_full),
+                is_1d,
+                ps,
+            },
+        }
+    }
+}
+
+enum ColOutBuf {
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+}
+
+impl ColOutBuf {
+    #[inline]
+    fn zeroed<T: ZeroAllocFloat>(len: usize) -> Self {
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            Self::F64(vec![0.0_f64; len])
+        } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+            Self::F32(vec![0.0_f32; len])
+        } else {
+            unreachable!("ZeroAllocFloat is only implemented for f32 and f64")
+        }
+    }
+
+    #[inline]
+    fn into_vec<T: ZeroAllocFloat>(self) -> Vec<T> {
+        let mut out = Vec::<T>::new();
+        let out_any: &mut dyn Any = &mut out;
+        match self {
+            Self::F32(v) => {
+                *out_any
+                    .downcast_mut::<Vec<f32>>()
+                    .expect("ColOutBuf::F32 must match T = f32") = v;
+            }
+            Self::F64(v) => {
+                *out_any
+                    .downcast_mut::<Vec<f64>>()
+                    .expect("ColOutBuf::F64 must match T = f64") = v;
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn as_mut(&mut self) -> ColOutMut<'_> {
+        match self {
+            Self::F32(v) => ColOutMut::F32(v.as_mut_slice()),
+            Self::F64(v) => ColOutMut::F64(v.as_mut_slice()),
+        }
+    }
+
+    #[inline]
+    fn fill_nan(&mut self) {
+        self.as_mut().fill_nan();
+    }
+}
+
+enum ColOutMut<'a> {
+    F32(&'a mut [f32]),
+    F64(&'a mut [f64]),
+}
+
+impl<'a> ColOutMut<'a> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn set_f64(&mut self, idx: usize, val: f64) {
+        match self {
+            Self::F32(s) => s[idx] = val as f32,
+            Self::F64(s) => s[idx] = val,
+        }
+    }
+
+    #[inline]
+    fn fill_nan(&mut self) {
+        match self {
+            Self::F32(s) => s.fill(f32::NAN),
+            Self::F64(s) => s.fill(f64::NAN),
+        }
+    }
+
+    fn into_chunks(self, chunk_size: usize) -> Vec<ColOutMut<'a>> {
+        match self {
+            Self::F32(s) => s.chunks_mut(chunk_size).map(ColOutMut::F32).collect(),
+            Self::F64(s) => s.chunks_mut(chunk_size).map(ColOutMut::F64).collect(),
+        }
+    }
+
+    fn into_rows(self, n_inner: usize) -> Vec<ColOutMut<'a>> {
+        match self {
+            Self::F32(s) => s.chunks_exact_mut(n_inner).map(ColOutMut::F32).collect(),
+            Self::F64(s) => s.chunks_exact_mut(n_inner).map(ColOutMut::F64).collect(),
+        }
+    }
+}
+
+#[inline]
+fn write_scalar_tile(dst: &mut ColOutMut<'_>, acc: &[f64], divide_by_g: bool, rg: f64) {
+    match dst {
+        ColOutMut::F64(d) => {
+            for (o, &v) in d.iter_mut().zip(acc.iter()) {
+                *o = finalize_scalar(v, divide_by_g, rg);
+            }
+        }
+        ColOutMut::F32(d) => {
+            for (o, &v) in d.iter_mut().zip(acc.iter()) {
+                *o = finalize_scalar(v, divide_by_g, rg) as f32;
+            }
+        }
+    }
+}
+
+#[inline]
+fn write_ivt_col(
+    cu: &mut ColOutMut<'_>,
+    cv: &mut ColOutMut<'_>,
+    cm: &mut ColOutMut<'_>,
+    lj: usize,
+    su: f64,
+    sv: f64,
+    rg: f64,
+) {
+    let iu = su / rg;
+    let iv = sv / rg;
+    cu.set_f64(lj, iu);
+    cv.set_f64(lj, iv);
+    cm.set_f64(lj, iu.hypot(iv));
+}
+
+#[inline]
+fn write_ivt_nan(
+    cu: &mut ColOutMut<'_>,
+    cv: &mut ColOutMut<'_>,
+    cm: &mut ColOutMut<'_>,
+    lj: usize,
+) {
+    cu.set_f64(lj, f64::NAN);
+    cv.set_f64(lj, f64::NAN);
+    cm.set_f64(lj, f64::NAN);
+}
+
+#[inline]
+fn write_energy_nan(
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+    lj: usize,
+) {
+    sd.set_f64(lj, f64::NAN);
+    if let Some(ref mut m) = sm {
+        m.set_f64(lj, f64::NAN);
+    }
+    if let Some(ref mut k) = sk {
+        k.set_f64(lj, f64::NAN);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_energy_col(
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+    lj: usize,
+    dse_v: f64,
+    mse_v: f64,
+    ke_v: f64,
+) {
+    sd.set_f64(lj, dse_v);
+    if let Some(ref mut m) = sm {
+        m.set_f64(lj, mse_v);
+    }
+    if let Some(ref mut k) = sk {
+        k.set_f64(lj, ke_v);
+    }
+}
+
+fn validate_coord_empty(coord: ColVerticalCoord<'_>, nlev: usize) -> Result<()> {
     match coord {
-        VerticalCoord::Hybrid { ak, bk, ps } => {
+        ColVerticalCoord::Hybrid { ak, bk, ps } => {
             if ak.len() != nlev + 1 || bk.len() != nlev + 1 {
                 return Err(FullposError::DimensionMismatch {
                     expected: format!("ak/bk len {}", nlev + 1),
@@ -210,7 +598,7 @@ fn validate_coord_empty<P: FullposFloat>(coord: VerticalCoord<'_, P>, nlev: usiz
             }
             Ok(())
         }
-        VerticalCoord::HalfPressures { p_half, is_1d, ps } => {
+        ColVerticalCoord::HalfPressures { p_half, is_1d, ps } => {
             let expected = if is_1d { nlev + 1 } else { 0 };
             if p_half.len() != expected {
                 return Err(FullposError::DimensionMismatch {
@@ -228,7 +616,7 @@ fn validate_coord_empty<P: FullposFloat>(coord: VerticalCoord<'_, P>, nlev: usiz
             }
             Ok(())
         }
-        VerticalCoord::FullPressures { p_full, is_1d, ps } => {
+        ColVerticalCoord::FullPressures { p_full, is_1d, ps } => {
             let expected = if is_1d { nlev } else { 0 };
             if p_full.len() != expected {
                 return Err(FullposError::DimensionMismatch {
@@ -512,8 +900,8 @@ struct Pressure1D {
 }
 
 impl Pressure1D {
-    fn from_half<P: FullposFloat>(
-        p_half: &[P],
+    fn from_half(
+        p_half: ColSlice<'_>,
         nlev: usize,
         p_top: BoundSpec<'_>,
         p_bottom: BoundSpec<'_>,
@@ -525,8 +913,10 @@ impl Pressure1D {
                 actual: p_half.len().to_string(),
             });
         }
-        let first = p_half[0].to_f64();
-        let last = p_half[nlev].to_f64();
+        let mut buf = RowBuf::new();
+        let p_half = p_half.read_slice_f64(0, nlev + 1, &mut buf);
+        let first = p_half[0];
+        let last = p_half[nlev];
         if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
             return Err(FullposError::InvalidArgument(
                 "1D half-level pressures must be finite and non-negative".to_string(),
@@ -543,8 +933,7 @@ impl Pressure1D {
         };
 
         let mut prev = first;
-        for (k, p) in p_half.iter().enumerate().skip(1) {
-            let v = p.to_f64();
+        for (k, &v) in p_half.iter().enumerate().skip(1) {
             if !v.is_finite() || v < 0.0 || (!reversed && v <= prev) || (reversed && v >= prev) {
                 return Err(FullposError::InvalidArgument(format!(
                     "1D half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
@@ -557,8 +946,8 @@ impl Pressure1D {
         let mut p_hi = Vec::with_capacity(nlev);
         let mut dp = Vec::with_capacity(nlev);
         for k in 0..nlev {
-            let a = p_half[k].to_f64();
-            let b = p_half[k + 1].to_f64();
+            let a = p_half[k];
+            let b = p_half[k + 1];
             let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
             p_lo.push(lo);
             p_hi.push(hi);
@@ -568,8 +957,8 @@ impl Pressure1D {
         Self::finalize(p_lo, p_hi, dp, reversed, p_top, p_bottom, has_ps)
     }
 
-    fn from_full<P: FullposFloat>(
-        p_full: &[P],
+    fn from_full(
+        p_full: ColSlice<'_>,
         nlev: usize,
         p_top: BoundSpec<'_>,
         p_bottom: BoundSpec<'_>,
@@ -586,8 +975,10 @@ impl Pressure1D {
                 "1D full-level pressure grid requires at least 2 levels to infer midpoint interfaces; pass half_pressures explicitly for a single layer".to_string(),
             ));
         }
-        let first = p_full[0].to_f64();
-        let last = p_full[nlev - 1].to_f64();
+        let mut buf = RowBuf::new();
+        let p_full = p_full.read_slice_f64(0, nlev, &mut buf);
+        let first = p_full[0];
+        let last = p_full[nlev - 1];
         if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
             return Err(FullposError::InvalidArgument(
                 "1D full-level pressures must be finite and non-negative".to_string(),
@@ -607,8 +998,7 @@ impl Pressure1D {
         if !reversed {
             let mut prev = first;
             asc.push(first);
-            for (k, p) in p_full.iter().enumerate().skip(1) {
-                let v = p.to_f64();
+            for (k, &v) in p_full.iter().enumerate().skip(1) {
                 if !v.is_finite() || v <= prev {
                     return Err(FullposError::InvalidArgument(format!(
                         "1D full-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
@@ -621,7 +1011,7 @@ impl Pressure1D {
             let mut prev = last;
             asc.push(last);
             for k in 1..nlev {
-                let v = p_full[nlev - 1 - k].to_f64();
+                let v = p_full[nlev - 1 - k];
                 if !v.is_finite() || v <= prev {
                     return Err(FullposError::InvalidArgument(format!(
                         "1D full-level pressures must be strictly monotonic (index {}: {prev} -> {v})",
@@ -785,16 +1175,12 @@ impl NdPressureScratch {
 /// Detect orientation from first & last **finite** endpoints in `vals`, validate strict
 /// monotonicity of all finite elements, and return `(reversed, first_fin, last_fin, all_finite)`.
 #[inline]
-fn detect_nd_orientation<P: FullposFloat>(
-    vals: &[P],
-    label: &str,
-) -> Result<Option<(bool, usize, usize, bool)>> {
+fn detect_nd_orientation(vals: &[f64], label: &str) -> Result<Option<(bool, usize, usize, bool)>> {
     let n = vals.len();
     let mut first: Option<(usize, f64)> = None;
     let mut last: Option<(usize, f64)> = None;
     let mut fin_count = 0usize;
-    for (k, p) in vals.iter().enumerate() {
-        let v = p.to_f64();
+    for (k, &v) in vals.iter().enumerate() {
         if v.is_finite() {
             if v < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -824,9 +1210,8 @@ fn detect_nd_orientation<P: FullposFloat>(
         )));
     };
     let mut prev = v0;
-    for (offset, p) in vals[i0 + 1..=i1].iter().enumerate() {
+    for (offset, &v) in vals[i0 + 1..=i1].iter().enumerate() {
         let k = i0 + 1 + offset;
-        let v = p.to_f64();
         if v.is_finite() {
             if (!reversed && v <= prev) || (reversed && v >= prev) {
                 return Err(FullposError::InvalidArgument(format!(
@@ -839,22 +1224,21 @@ fn detect_nd_orientation<P: FullposFloat>(
     Ok(Some((reversed, i0, i1, fin_count == n)))
 }
 
-fn prepare_nd_half_col<P: FullposFloat>(
-    p_half_col: &[P],
+fn prepare_nd_half_col(
+    p_half_col: &[f64],
     nlev: usize,
     skipna: bool,
     scratch: &mut NdPressureScratch,
 ) -> Result<NdColStatus> {
     debug_assert_eq!(p_half_col.len(), nlev + 1);
     // Fast path when endpoints are finite and all interior values are finite.
-    let f0 = p_half_col[0].to_f64();
-    let fl = p_half_col[nlev].to_f64();
+    let f0 = p_half_col[0];
+    let fl = p_half_col[nlev];
     if f0.is_finite() && fl.is_finite() && f0 >= 0.0 && fl >= 0.0 && f0 != fl {
         let reversed = fl < f0;
         let mut prev = f0;
         let mut all_ok = true;
-        for k in 0..nlev {
-            let b = p_half_col[k + 1].to_f64();
+        for (k, &b) in p_half_col[1..=nlev].iter().enumerate() {
             if !b.is_finite() || b < 0.0 {
                 all_ok = false;
                 break;
@@ -888,8 +1272,8 @@ fn prepare_nd_half_col<P: FullposFloat>(
 
     let mut any_valid = false;
     for k in 0..nlev {
-        let a = p_half_col[k].to_f64();
-        let b = p_half_col[k + 1].to_f64();
+        let a = p_half_col[k];
+        let b = p_half_col[k + 1];
         if a.is_finite() && b.is_finite() {
             let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
             scratch.p_lo[k] = lo;
@@ -911,8 +1295,8 @@ fn prepare_nd_half_col<P: FullposFloat>(
     }
 }
 
-fn prepare_nd_full_col<P: FullposFloat>(
-    p_full_col: &[P],
+fn prepare_nd_full_col(
+    p_full_col: &[f64],
     nlev: usize,
     skipna: bool,
     scratch: &mut NdPressureScratch,
@@ -925,16 +1309,15 @@ fn prepare_nd_full_col<P: FullposFloat>(
     }
 
     // Fast path when endpoints are finite and all levels are finite.
-    let f0 = p_full_col[0].to_f64();
-    let fl = p_full_col[nlev - 1].to_f64();
+    let f0 = p_full_col[0];
+    let fl = p_full_col[nlev - 1];
     if f0.is_finite() && fl.is_finite() && f0 >= 0.0 && fl >= 0.0 && f0 != fl {
         let reversed = fl < f0;
         let mut prev = f0;
         let mut all_ok = true;
         scratch.fin_val.clear();
         scratch.fin_val.push(f0);
-        for (k, p) in p_full_col.iter().enumerate().skip(1) {
-            let v = p.to_f64();
+        for (k, &v) in p_full_col.iter().enumerate().skip(1) {
             if !v.is_finite() || v < 0.0 {
                 all_ok = false;
                 break;
@@ -1004,9 +1387,8 @@ fn prepare_nd_full_col<P: FullposFloat>(
     scratch.fin_idx.clear();
     scratch.fin_val.clear();
     if !reversed {
-        for (offset, p) in p_full_col[i0..=i1].iter().enumerate() {
+        for (offset, &v) in p_full_col[i0..=i1].iter().enumerate() {
             let k = i0 + offset;
-            let v = p.to_f64();
             if v.is_finite() {
                 scratch.fin_idx.push(k);
                 scratch.fin_val.push(v);
@@ -1014,7 +1396,7 @@ fn prepare_nd_full_col<P: FullposFloat>(
         }
     } else {
         for k in (i0..=i1).rev() {
-            let v = p_full_col[k].to_f64();
+            let v = p_full_col[k];
             if v.is_finite() {
                 scratch.fin_idx.push(k);
                 scratch.fin_val.push(v);
@@ -1111,9 +1493,9 @@ fn finalize_scalar(acc: f64, divide_by_g: bool, rg: f64) -> f64 {
 }
 
 /// Worker-reused scratch buffers for strided `(n_outer, nlev, n_inner)` and 2D tiles.
-struct IntegralScratch<P: FullposFloat> {
+struct IntegralScratch {
     nd: NdPressureScratch,
-    p_row: Vec<P>,
+    p_row: Vec<f64>,
     acc0: Vec<f64>,
     acc1: Vec<f64>,
     acc2: Vec<f64>,
@@ -1122,10 +1504,15 @@ struct IntegralScratch<P: FullposFloat> {
     eb_tile: Vec<f64>,
     col_valid: Vec<bool>,
     // Per-column gathered buffer only for N-D pressures in `n_inner > 1` or `skipna` fallback
-    p_col_tmp: Vec<P>,
+    p_col_tmp: Vec<f64>,
+    buf0: RowBuf,
+    buf1: RowBuf,
+    buf2: RowBuf,
+    buf3: RowBuf,
+    buf4: RowBuf,
 }
 
-impl<P: FullposFloat> IntegralScratch<P> {
+impl IntegralScratch {
     fn new(nlev: usize, has_nd_p: bool, is_half_nd: bool, strided_tile: usize) -> Self {
         let p_len = if has_nd_p {
             nlev + usize::from(is_half_nd)
@@ -1134,7 +1521,7 @@ impl<P: FullposFloat> IntegralScratch<P> {
         };
         Self {
             nd: NdPressureScratch::new(nlev),
-            p_row: vec![P::from_f64(0.0); p_len * strided_tile],
+            p_row: vec![0.0_f64; p_len * strided_tile],
             acc0: vec![0.0_f64; strided_tile],
             acc1: vec![0.0_f64; strided_tile],
             acc2: vec![0.0_f64; strided_tile],
@@ -1142,7 +1529,12 @@ impl<P: FullposFloat> IntegralScratch<P> {
             et_tile: vec![0.0_f64; strided_tile],
             eb_tile: vec![0.0_f64; strided_tile],
             col_valid: vec![true; strided_tile],
-            p_col_tmp: vec![P::from_f64(0.0); p_len],
+            p_col_tmp: vec![0.0_f64; p_len],
+            buf0: RowBuf::new(),
+            buf1: RowBuf::new(),
+            buf2: RowBuf::new(),
+            buf3: RowBuf::new(),
+            buf4: RowBuf::new(),
         }
     }
 }
@@ -1208,8 +1600,8 @@ fn compute_pressure_1d_or_nd_weights(
 
 /// Integrate one column `[0..nlev]` with `skipna` handling over explicit weights `w[0..nlev]`.
 #[inline]
-fn integrate_col_with_weights<T: ZeroAllocFloat>(
-    col: &[T],
+fn integrate_col_with_weights(
+    col: &[f64],
     w: &[f64],
     skipna: bool,
     divide_by_g: bool,
@@ -1229,7 +1621,7 @@ fn integrate_col_with_weights<T: ZeroAllocFloat>(
         }
         if wk > 0.0 {
             any_pos = true;
-            let v = col[k].to_f64();
+            let v = col[k];
             if v.is_finite() {
                 sum += v * wk;
                 any_finite = true;
@@ -1242,6 +1634,833 @@ fn integrate_col_with_weights<T: ZeroAllocFloat>(
         return f64::NAN;
     }
     finalize_scalar(sum, divide_by_g, rg)
+}
+
+#[allow(clippy::type_complexity)]
+fn run_scalar_1d_tiles<C: Sync>(
+    out: &mut ColOutBuf,
+    ncol: usize,
+    nlev: usize,
+    ctx: &C,
+    init_sc: impl Fn() -> IntegralScratch + Send + Sync,
+    run_tile: fn(&C, &mut IntegralScratch, usize, &mut ColOutMut<'_>) -> Result<()>,
+) -> Result<()> {
+    if should_parallelize(ncol * nlev) {
+        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+        let tiles: Vec<_> = out
+            .as_mut()
+            .into_chunks(vertical_tile)
+            .into_iter()
+            .enumerate()
+            .collect();
+        tiles
+            .into_par_iter()
+            .try_for_each_init(init_sc, |sc, (t, mut chunk)| {
+                run_tile(ctx, sc, t * vertical_tile, &mut chunk)
+            })
+    } else {
+        let mut sc = init_sc();
+        run_tile(ctx, &mut sc, 0, &mut out.as_mut())
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn run_scalar_strided_tiles<C: Sync>(
+    out: &mut ColOutBuf,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    ctx: &C,
+    init_sc: impl Fn() -> IntegralScratch + Send + Sync,
+    run_tile: fn(&C, &mut IntegralScratch, usize, usize, &mut ColOutMut<'_>) -> Result<()>,
+) -> Result<()> {
+    let ncol = n_outer * n_inner;
+    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+    if should_parallelize(ncol * nlev) {
+        let mut tiles: Vec<(usize, usize, ColOutMut<'_>)> =
+            Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
+        for (o, out_o) in out.as_mut().into_rows(n_inner).into_iter().enumerate() {
+            for (t_idx, seg) in out_o.into_chunks(strided_tile).into_iter().enumerate() {
+                tiles.push((o, t_idx * strided_tile, seg));
+            }
+        }
+        tiles
+            .into_par_iter()
+            .try_for_each_init(init_sc, |sc, (o, col_start, mut seg)| {
+                run_tile(ctx, sc, o, col_start, &mut seg)
+            })
+    } else {
+        let mut sc = init_sc();
+        for (o, out_o) in out.as_mut().into_rows(n_inner).into_iter().enumerate() {
+            for (t_idx, mut seg) in out_o.into_chunks(strided_tile).into_iter().enumerate() {
+                run_tile(ctx, &mut sc, o, t_idx * strided_tile, &mut seg)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn run_ivt_1d_tiles<C: Sync>(
+    out_u: &mut ColOutBuf,
+    out_v: &mut ColOutBuf,
+    out_mag: &mut ColOutBuf,
+    ncol: usize,
+    nlev: usize,
+    ctx: &C,
+    init_sc: impl Fn() -> IntegralScratch + Send + Sync,
+    run_tile: fn(
+        &C,
+        &mut IntegralScratch,
+        usize,
+        &mut ColOutMut<'_>,
+        &mut ColOutMut<'_>,
+        &mut ColOutMut<'_>,
+    ) -> Result<()>,
+) -> Result<()> {
+    if should_parallelize(ncol * nlev) {
+        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+        let tiles: Vec<_> = out_u
+            .as_mut()
+            .into_chunks(vertical_tile)
+            .into_iter()
+            .zip(out_v.as_mut().into_chunks(vertical_tile))
+            .zip(out_mag.as_mut().into_chunks(vertical_tile))
+            .enumerate()
+            .map(|(t, ((cu, cv), cm))| (t * vertical_tile, cu, cv, cm))
+            .collect();
+        tiles.into_par_iter().try_for_each_init(
+            init_sc,
+            |sc, (col_start, mut cu, mut cv, mut cm)| {
+                run_tile(ctx, sc, col_start, &mut cu, &mut cv, &mut cm)
+            },
+        )
+    } else {
+        let mut sc = init_sc();
+        run_tile(
+            ctx,
+            &mut sc,
+            0,
+            &mut out_u.as_mut(),
+            &mut out_v.as_mut(),
+            &mut out_mag.as_mut(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_ivt_strided_tiles<C: Sync>(
+    out_u: &mut ColOutBuf,
+    out_v: &mut ColOutBuf,
+    out_mag: &mut ColOutBuf,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    ctx: &C,
+    init_sc: impl Fn() -> IntegralScratch + Send + Sync,
+    run_tile: fn(
+        &C,
+        &mut IntegralScratch,
+        usize,
+        usize,
+        &mut ColOutMut<'_>,
+        &mut ColOutMut<'_>,
+        &mut ColOutMut<'_>,
+    ) -> Result<()>,
+) -> Result<()> {
+    let ncol = n_outer * n_inner;
+    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+    if should_parallelize(ncol * nlev) {
+        let mut tiles: Vec<(usize, usize, ColOutMut<'_>, ColOutMut<'_>, ColOutMut<'_>)> =
+            Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
+        for (o, ((ou, ov), om)) in out_u
+            .as_mut()
+            .into_rows(n_inner)
+            .into_iter()
+            .zip(out_v.as_mut().into_rows(n_inner))
+            .zip(out_mag.as_mut().into_rows(n_inner))
+            .enumerate()
+        {
+            for (t_idx, ((su, sv), sm)) in ou
+                .into_chunks(strided_tile)
+                .into_iter()
+                .zip(ov.into_chunks(strided_tile))
+                .zip(om.into_chunks(strided_tile))
+                .enumerate()
+            {
+                tiles.push((o, t_idx * strided_tile, su, sv, sm));
+            }
+        }
+        tiles.into_par_iter().try_for_each_init(
+            init_sc,
+            |sc, (o, col_start, mut su, mut sv, mut sm)| {
+                run_tile(ctx, sc, o, col_start, &mut su, &mut sv, &mut sm)
+            },
+        )
+    } else {
+        let mut sc = init_sc();
+        for (o, ((ou, ov), om)) in out_u
+            .as_mut()
+            .into_rows(n_inner)
+            .into_iter()
+            .zip(out_v.as_mut().into_rows(n_inner))
+            .zip(out_mag.as_mut().into_rows(n_inner))
+            .enumerate()
+        {
+            for (t_idx, ((mut su, mut sv), mut sm)) in ou
+                .into_chunks(strided_tile)
+                .into_iter()
+                .zip(ov.into_chunks(strided_tile))
+                .zip(om.into_chunks(strided_tile))
+                .enumerate()
+            {
+                run_tile(
+                    ctx,
+                    &mut sc,
+                    o,
+                    t_idx * strided_tile,
+                    &mut su,
+                    &mut sv,
+                    &mut sm,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn resolve_hyb_col_bounds(
+    hyb: &HybridPrecomp<'_>,
+    nlev: usize,
+    ps_j: f64,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    j: usize,
+) -> Option<(f64, f64, f64)> {
+    let col_top = if !hyb.reversed {
+        hyb.ak[0] + hyb.bk[0] * ps_j
+    } else {
+        hyb.ak[nlev] + hyb.bk[nlev] * ps_j
+    };
+    let col_bot = if !hyb.reversed {
+        hyb.ak[nlev] + hyb.bk[nlev] * ps_j
+    } else {
+        hyb.ak[0] + hyb.bk[0] * ps_j
+    };
+    resolve_col_bounds(col_top, col_bot, p_top, p_bottom, None, false, j)
+}
+
+struct ColHybCtx<'a> {
+    values: ColSlice<'a>,
+    hyb: &'a HybridPrecomp<'a>,
+    ps: &'a [f64],
+    p_top: BoundSpec<'a>,
+    p_bottom: BoundSpec<'a>,
+    nlev: usize,
+    n_inner: usize,
+    has_bounds: bool,
+    skipna: bool,
+    divide_by_g: bool,
+    rg: f64,
+}
+
+#[inline(never)]
+fn run_col_hyb_1d_tile(
+    ctx: &ColHybCtx<'_>,
+    sc: &mut IntegralScratch,
+    col_start: usize,
+    out_chunk: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let da = &ctx.hyb.da;
+    let db = &ctx.hyb.db;
+    for lj in 0..out_chunk.len() {
+        let j = col_start + lj;
+        let ps_j = ctx.ps[j];
+        let col = ctx.values.read_slice_f64(j * nlev, nlev, &mut sc.buf0);
+
+        if !ctx.has_bounds {
+            let mut sum = 0.0_f64;
+            for k in 0..nlev {
+                sum += col[k] * (da[k] + db[k] * ps_j);
+            }
+            if ctx.skipna && !sum.is_finite() {
+                let mut s2 = 0.0_f64;
+                let mut any = false;
+                for k in 0..nlev {
+                    let v = col[k];
+                    if v.is_finite() {
+                        s2 += v * (da[k] + db[k] * ps_j);
+                        any = true;
+                    }
+                }
+                sum = if any { s2 } else { f64::NAN };
+            }
+            out_chunk.set_f64(lj, finalize_scalar(sum, ctx.divide_by_g, ctx.rg));
+        } else {
+            let Some((et, eb, _)) =
+                resolve_hyb_col_bounds(ctx.hyb, nlev, ps_j, ctx.p_top, ctx.p_bottom, j)
+            else {
+                out_chunk.set_f64(lj, f64::NAN);
+                continue;
+            };
+            let mut sum = 0.0_f64;
+            let mut any = false;
+            let mut nan_hit = false;
+            for (k, &v) in col.iter().enumerate() {
+                let (lo, hi) = ctx.hyb.layer_bounds(k, ps_j);
+                let w = layer_overlap(lo, hi, et, eb);
+                if w > 0.0 {
+                    if v.is_finite() {
+                        sum += v * w;
+                        any = true;
+                    } else if !ctx.skipna {
+                        nan_hit = true;
+                        break;
+                    }
+                }
+            }
+            let res = if nan_hit || (ctx.skipna && !any && et < eb) {
+                f64::NAN
+            } else {
+                finalize_scalar(sum, ctx.divide_by_g, ctx.rg)
+            };
+            out_chunk.set_f64(lj, res);
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_col_hyb_strided_tile(
+    ctx: &ColHybCtx<'_>,
+    sc: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    out_seg: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let tile_cols = out_seg.len();
+    let ps_row = &ctx.ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
+    let da = &ctx.hyb.da;
+    let db = &ctx.hyb.db;
+    let ak = ctx.hyb.ak;
+    let bk = ctx.hyb.bk;
+    let v_base = o * nlev * n_inner + col_start;
+
+    if !ctx.has_bounds {
+        sc.acc0[..tile_cols].fill(0.0);
+        for k in 0..nlev {
+            let da_k = da[k];
+            let db_k = db[k];
+            let row = ctx
+                .values
+                .read_slice_f64(v_base + k * n_inner, tile_cols, &mut sc.buf0);
+            for lj in 0..tile_cols {
+                sc.acc0[lj] += row[lj] * (da_k + db_k * ps_row[lj]);
+            }
+        }
+        if ctx.skipna {
+            for lj in 0..tile_cols {
+                if !sc.acc0[lj].is_finite() {
+                    let ps_j = ps_row[lj];
+                    let mut s2 = 0.0_f64;
+                    let mut any = false;
+                    for k in 0..nlev {
+                        let v = ctx
+                            .values
+                            .get_f64((o * nlev + k) * n_inner + col_start + lj);
+                        if v.is_finite() {
+                            s2 += v * (da[k] + db[k] * ps_j);
+                            any = true;
+                        }
+                    }
+                    sc.acc0[lj] = if any { s2 } else { f64::NAN };
+                }
+            }
+        }
+        write_scalar_tile(out_seg, &sc.acc0[..tile_cols], ctx.divide_by_g, ctx.rg);
+    } else {
+        for lj in 0..tile_cols {
+            let j = o * n_inner + col_start + lj;
+            if let Some((et, eb, _)) =
+                resolve_hyb_col_bounds(ctx.hyb, nlev, ps_row[lj], ctx.p_top, ctx.p_bottom, j)
+            {
+                sc.et_tile[lj] = et;
+                sc.eb_tile[lj] = eb;
+                sc.col_valid[lj] = true;
+                sc.acc0[lj] = 0.0;
+                sc.acc1[lj] = 0.0;
+            } else {
+                sc.col_valid[lj] = false;
+                sc.acc0[lj] = f64::NAN;
+            }
+        }
+        for k in 0..nlev {
+            let a0 = ak[k];
+            let b0 = bk[k];
+            let a1 = ak[k + 1];
+            let b1 = bk[k + 1];
+            let row = ctx
+                .values
+                .read_slice_f64(v_base + k * n_inner, tile_cols, &mut sc.buf0);
+            for lj in 0..tile_cols {
+                if !sc.col_valid[lj] {
+                    continue;
+                }
+                let ps_j = ps_row[lj];
+                let p0 = a0 + b0 * ps_j;
+                let p1 = a1 + b1 * ps_j;
+                let (lo, hi) = if !ctx.hyb.reversed {
+                    (p0, p1)
+                } else {
+                    (p1, p0)
+                };
+                let w = layer_overlap(lo, hi, sc.et_tile[lj], sc.eb_tile[lj]);
+                if w > 0.0 {
+                    let v = row[lj];
+                    if v.is_finite() {
+                        sc.acc0[lj] += v * w;
+                        sc.acc1[lj] += 1.0;
+                    } else if !ctx.skipna {
+                        sc.acc0[lj] = f64::NAN;
+                        sc.col_valid[lj] = false;
+                    }
+                }
+            }
+        }
+        for lj in 0..tile_cols {
+            let val = if ctx.skipna
+                && sc.col_valid[lj]
+                && sc.acc1[lj] == 0.0
+                && sc.et_tile[lj] < sc.eb_tile[lj]
+            {
+                f64::NAN
+            } else {
+                finalize_scalar(sc.acc0[lj], ctx.divide_by_g, ctx.rg)
+            };
+            out_seg.set_f64(lj, val);
+        }
+    }
+    Ok(())
+}
+
+struct ColP1dFastCtx<'a> {
+    values: ColSlice<'a>,
+    weights: &'a [f64],
+    k_start: usize,
+    k_end: usize,
+    nlev: usize,
+    n_inner: usize,
+    skipna: bool,
+    divide_by_g: bool,
+    rg: f64,
+}
+
+#[inline(never)]
+fn run_col_p1d_fast_1d_tile(
+    ctx: &ColP1dFastCtx<'_>,
+    sc: &mut IntegralScratch,
+    col_start: usize,
+    out_chunk: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let weights = ctx.weights;
+    for lj in 0..out_chunk.len() {
+        let j = col_start + lj;
+        let col = ctx.values.read_slice_f64(j * nlev, nlev, &mut sc.buf0);
+        let mut sum = 0.0_f64;
+        for k in ctx.k_start..ctx.k_end {
+            sum += col[k] * weights[k];
+        }
+        if ctx.skipna && !sum.is_finite() {
+            let mut s2 = 0.0_f64;
+            let mut any = false;
+            for k in ctx.k_start..ctx.k_end {
+                if weights[k] > 0.0 {
+                    let v = col[k];
+                    if v.is_finite() {
+                        s2 += v * weights[k];
+                        any = true;
+                    }
+                }
+            }
+            sum = if any { s2 } else { f64::NAN };
+        }
+        out_chunk.set_f64(lj, finalize_scalar(sum, ctx.divide_by_g, ctx.rg));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_col_p1d_fast_strided_tile(
+    ctx: &ColP1dFastCtx<'_>,
+    sc: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    out_seg: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let weights = ctx.weights;
+    let tile_cols = out_seg.len();
+    sc.acc0[..tile_cols].fill(0.0);
+    let v_base = o * nlev * n_inner + col_start;
+    for k in ctx.k_start..ctx.k_end {
+        let wk = weights[k];
+        let row = ctx
+            .values
+            .read_slice_f64(v_base + k * n_inner, tile_cols, &mut sc.buf0);
+        for lj in 0..tile_cols {
+            sc.acc0[lj] += row[lj] * wk;
+        }
+    }
+    if ctx.skipna {
+        for lj in 0..tile_cols {
+            if !sc.acc0[lj].is_finite() {
+                let mut s2 = 0.0_f64;
+                let mut any = false;
+                for k in ctx.k_start..ctx.k_end {
+                    if weights[k] > 0.0 {
+                        let v = ctx
+                            .values
+                            .get_f64((o * nlev + k) * n_inner + col_start + lj);
+                        if v.is_finite() {
+                            s2 += v * weights[k];
+                            any = true;
+                        }
+                    }
+                }
+                sc.acc0[lj] = if any { s2 } else { f64::NAN };
+            }
+        }
+    }
+    write_scalar_tile(out_seg, &sc.acc0[..tile_cols], ctx.divide_by_g, ctx.rg);
+    Ok(())
+}
+
+struct ColP1dGenCtx<'a> {
+    values: ColSlice<'a>,
+    p1d: &'a Pressure1D,
+    is_full: bool,
+    ps: Option<&'a [f64]>,
+    p_top: BoundSpec<'a>,
+    p_bottom: BoundSpec<'a>,
+    nlev: usize,
+    n_inner: usize,
+    skipna: bool,
+    divide_by_g: bool,
+    rg: f64,
+}
+
+#[inline(never)]
+fn run_col_p1d_gen_1d_tile(
+    ctx: &ColP1dGenCtx<'_>,
+    sc: &mut IntegralScratch,
+    col_start: usize,
+    out_chunk: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    for lj in 0..out_chunk.len() {
+        let j = col_start + lj;
+        let ps_j = ctx.ps.map(|s| s[j]);
+        if compute_pressure_1d_or_nd_weights(
+            &ctx.p1d.p_lo,
+            &ctx.p1d.p_hi,
+            ctx.p1d.reversed,
+            ctx.is_full,
+            ctx.p_top,
+            ctx.p_bottom,
+            ps_j,
+            j,
+            &mut sc.nd.dp,
+        )
+        .is_none()
+        {
+            out_chunk.set_f64(lj, f64::NAN);
+            continue;
+        }
+        let col = ctx.values.read_slice_f64(j * nlev, nlev, &mut sc.buf0);
+        out_chunk.set_f64(
+            lj,
+            integrate_col_with_weights(col, &sc.nd.dp, ctx.skipna, ctx.divide_by_g, ctx.rg),
+        );
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_col_p1d_gen_strided_tile(
+    ctx: &ColP1dGenCtx<'_>,
+    sc: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    out_seg: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let tile_cols = out_seg.len();
+    let col_top = if !ctx.p1d.reversed {
+        ctx.p1d.p_lo[0]
+    } else {
+        ctx.p1d.p_lo[nlev - 1]
+    };
+    let col_bot = if !ctx.p1d.reversed {
+        ctx.p1d.p_hi[nlev - 1]
+    } else {
+        ctx.p1d.p_hi[0]
+    };
+    let bottom_k = if !ctx.p1d.reversed { nlev - 1 } else { 0 };
+
+    for lj in 0..tile_cols {
+        let j = o * n_inner + col_start + lj;
+        let ps_j = ctx.ps.map(|s| s[j]);
+        if let Some((et, eb, _)) = resolve_col_bounds(
+            col_top,
+            col_bot,
+            ctx.p_top,
+            ctx.p_bottom,
+            ps_j,
+            ctx.is_full,
+            j,
+        ) {
+            sc.et_tile[lj] = et;
+            sc.eb_tile[lj] = eb;
+            sc.col_valid[lj] = true;
+            sc.acc0[lj] = 0.0;
+            sc.acc1[lj] = 0.0;
+        } else {
+            sc.col_valid[lj] = false;
+            sc.acc0[lj] = f64::NAN;
+        }
+    }
+    let v_base = o * nlev * n_inner + col_start;
+    for k in 0..nlev {
+        let lo = ctx.p1d.p_lo[k];
+        let hi = ctx.p1d.p_hi[k];
+        let row = ctx
+            .values
+            .read_slice_f64(v_base + k * n_inner, tile_cols, &mut sc.buf0);
+        for lj in 0..tile_cols {
+            if !sc.col_valid[lj] {
+                continue;
+            }
+            let effective_hi = if ctx.is_full && k == bottom_k {
+                if let Some(ps_s) = ctx.ps {
+                    let p_s = ps_s[o * n_inner + col_start + lj];
+                    if p_s > hi {
+                        p_s
+                    } else {
+                        hi
+                    }
+                } else {
+                    hi
+                }
+            } else {
+                hi
+            };
+            let w = layer_overlap(lo, effective_hi, sc.et_tile[lj], sc.eb_tile[lj]);
+            if w > 0.0 {
+                let v = row[lj];
+                if v.is_finite() {
+                    sc.acc0[lj] += v * w;
+                    sc.acc1[lj] += 1.0;
+                } else if !ctx.skipna {
+                    sc.acc0[lj] = f64::NAN;
+                    sc.col_valid[lj] = false;
+                }
+            }
+        }
+    }
+    for lj in 0..tile_cols {
+        let val = if ctx.skipna
+            && sc.col_valid[lj]
+            && sc.acc1[lj] == 0.0
+            && sc.et_tile[lj] < sc.eb_tile[lj]
+        {
+            f64::NAN
+        } else {
+            finalize_scalar(sc.acc0[lj], ctx.divide_by_g, ctx.rg)
+        };
+        out_seg.set_f64(lj, val);
+    }
+    Ok(())
+}
+
+struct ColNdCtx<'a> {
+    values: ColSlice<'a>,
+    p_half: ColSlice<'a>,
+    is_full: bool,
+    p_nlev: usize,
+    ps: Option<&'a [f64]>,
+    p_top: BoundSpec<'a>,
+    p_bottom: BoundSpec<'a>,
+    nlev: usize,
+    n_inner: usize,
+    has_bounds: bool,
+    skipna: bool,
+    divide_by_g: bool,
+    rg: f64,
+}
+
+#[inline(never)]
+fn run_col_nd_1d_tile(
+    ctx: &ColNdCtx<'_>,
+    sc: &mut IntegralScratch,
+    col_start: usize,
+    out_chunk: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let p_nlev = ctx.p_nlev;
+    for lj in 0..out_chunk.len() {
+        let j = col_start + lj;
+        let p_col = ctx.p_half.read_slice_f64(j * p_nlev, p_nlev, &mut sc.buf1);
+        let status = if ctx.is_full {
+            prepare_nd_full_col(p_col, nlev, ctx.skipna, &mut sc.nd)?
+        } else {
+            prepare_nd_half_col(p_col, nlev, ctx.skipna, &mut sc.nd)?
+        };
+        let reversed = match status {
+            NdColStatus::AllMasked => {
+                out_chunk.set_f64(lj, f64::NAN);
+                continue;
+            }
+            NdColStatus::AllValid { reversed } | NdColStatus::HasMaskedLayers { reversed } => {
+                reversed
+            }
+        };
+        let ps_j = ctx.ps.map(|s| s[j]);
+        let col = ctx.values.read_slice_f64(j * nlev, nlev, &mut sc.buf0);
+
+        if matches!(status, NdColStatus::AllValid { .. }) && !ctx.has_bounds && ps_j.is_none() {
+            let mut sum = 0.0_f64;
+            for k in 0..nlev {
+                sum += col[k] * sc.nd.dp[k];
+            }
+            if ctx.skipna && !sum.is_finite() {
+                let mut s2 = 0.0_f64;
+                let mut any = false;
+                for k in 0..nlev {
+                    let v = col[k];
+                    if v.is_finite() {
+                        s2 += v * sc.nd.dp[k];
+                        any = true;
+                    }
+                }
+                sum = if any { s2 } else { f64::NAN };
+            }
+            out_chunk.set_f64(lj, finalize_scalar(sum, ctx.divide_by_g, ctx.rg));
+        } else {
+            if compute_pressure_1d_or_nd_weights_inplace(
+                &sc.nd.p_lo,
+                &sc.nd.p_hi,
+                reversed,
+                ctx.is_full,
+                ctx.p_top,
+                ctx.p_bottom,
+                ps_j,
+                j,
+                &mut sc.nd.dp,
+            )
+            .is_none()
+            {
+                out_chunk.set_f64(lj, f64::NAN);
+                continue;
+            }
+            out_chunk.set_f64(
+                lj,
+                integrate_col_with_weights(col, &sc.nd.dp, ctx.skipna, ctx.divide_by_g, ctx.rg),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_col_nd_strided_tile(
+    ctx: &ColNdCtx<'_>,
+    sc: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    out_seg: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let p_nlev = ctx.p_nlev;
+    let tile_cols = out_seg.len();
+    ctx.p_half
+        .gather_nd_tile(o, col_start, tile_cols, p_nlev, n_inner, &mut sc.p_row);
+    for lj in 0..tile_cols {
+        let j = o * n_inner + col_start + lj;
+        let p_col = &sc.p_row[lj * p_nlev..(lj + 1) * p_nlev];
+        let status = if ctx.is_full {
+            prepare_nd_full_col(p_col, nlev, ctx.skipna, &mut sc.nd)?
+        } else {
+            prepare_nd_half_col(p_col, nlev, ctx.skipna, &mut sc.nd)?
+        };
+        let reversed = match status {
+            NdColStatus::AllMasked => {
+                out_seg.set_f64(lj, f64::NAN);
+                continue;
+            }
+            NdColStatus::AllValid { reversed } | NdColStatus::HasMaskedLayers { reversed } => {
+                reversed
+            }
+        };
+        let ps_j = ctx.ps.map(|s| s[j]);
+        if (ctx.has_bounds || ps_j.is_some())
+            && compute_pressure_1d_or_nd_weights_inplace(
+                &sc.nd.p_lo,
+                &sc.nd.p_hi,
+                reversed,
+                ctx.is_full,
+                ctx.p_top,
+                ctx.p_bottom,
+                ps_j,
+                j,
+                &mut sc.nd.dp,
+            )
+            .is_none()
+        {
+            out_seg.set_f64(lj, f64::NAN);
+            continue;
+        }
+        let mut sum = 0.0_f64;
+        let mut any = false;
+        let mut any_pos = false;
+        let mut nan_hit = false;
+        for (k, &wk) in sc.nd.dp.iter().enumerate().take(nlev) {
+            if !wk.is_finite() {
+                if !ctx.skipna {
+                    nan_hit = true;
+                    break;
+                }
+                continue;
+            }
+            if wk > 0.0 {
+                any_pos = true;
+                let v = ctx
+                    .values
+                    .get_f64((o * nlev + k) * n_inner + col_start + lj);
+                if v.is_finite() {
+                    sum += v * wk;
+                    any = true;
+                } else if !ctx.skipna {
+                    nan_hit = true;
+                    break;
+                }
+            }
+        }
+        let res = if nan_hit || (ctx.skipna && any_pos && !any) {
+            f64::NAN
+        } else {
+            finalize_scalar(sum, ctx.divide_by_g, ctx.rg)
+        };
+        out_seg.set_f64(lj, res);
+    }
+    Ok(())
 }
 
 /// Core generic strided column integral `(1/g) * integral_{p_top}^{p_bottom} X dp`.
@@ -1283,304 +2502,100 @@ pub fn column_integral_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat
     config: ColumnIntegralConfig,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if use_default_thermo(Some(constants)) {
-        column_integral_strided_impl(
-            values,
-            n_outer,
-            nlev,
-            n_inner,
-            coord,
-            p_top,
-            p_bottom,
-            config,
-            DefaultThermo,
-        )
-    } else {
-        column_integral_strided_impl(
-            values,
-            n_outer,
-            nlev,
-            n_inner,
-            coord,
-            p_top,
-            p_bottom,
-            config,
-            constants.into_effective_custom()?,
-        )
-    }
+    let thermo = constants.into_effective_custom()?;
+    let out = column_integral_strided_core(
+        ColSlice::from_slice(values),
+        n_outer,
+        nlev,
+        n_inner,
+        ColVerticalCoord::from_coord(coord),
+        p_top,
+        p_bottom,
+        config,
+        thermo,
+        ColOutBuf::zeroed::<T>,
+    )?;
+    Ok(out.into_vec())
 }
 
-#[allow(clippy::too_many_arguments, private_bounds)]
-fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstSource>(
-    values: &[T],
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn column_integral_strided_core(
+    values: ColSlice<'_>,
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
-    coord: VerticalCoord<'_, P>,
+    coord: ColVerticalCoord<'_>,
     p_top: BoundSpec<'_>,
     p_bottom: BoundSpec<'_>,
     config: ColumnIntegralConfig,
-    thermo: C,
-) -> Result<Vec<T>> {
+    thermo: CustomThermo,
+    alloc_out: fn(usize) -> ColOutBuf,
+) -> Result<ColOutBuf> {
     let rg = thermo.g();
     let ncol = validate_strided_dims(n_outer, nlev, n_inner, values.len(), "column_integral")?;
     validate_bound_pair(p_top, p_bottom, ncol)?;
     if ncol == 0 {
         validate_coord_empty(coord, nlev)?;
-        return Ok(Vec::new());
+        return Ok(alloc_out(0));
     }
 
-    let mut out = T::alloc_zeroed(ncol);
+    let mut out = alloc_out(ncol);
     let divide_by_g = config.divide_by_g;
     let skipna = config.skipna;
     let has_bounds = !p_top.is_none() || !p_bottom.is_none();
 
     match coord {
-        VerticalCoord::Hybrid { ak, bk, ps } => {
+        ColVerticalCoord::Hybrid { ak, bk, ps } => {
             let hyb = HybridPrecomp::new(ak, bk, nlev, ps, ncol, thermo.top_pressure())?;
-            let da = &hyb.da;
-            let db = &hyb.db;
-
+            let ctx = ColHybCtx {
+                values,
+                hyb: &hyb,
+                ps,
+                p_top,
+                p_bottom,
+                nlev,
+                n_inner,
+                has_bounds,
+                skipna,
+                divide_by_g,
+                rg,
+            };
             if n_inner == 1 {
-                let run_tile = |col_start: usize, out_chunk: &mut [T]| {
-                    for (lj, dst) in out_chunk.iter_mut().enumerate() {
-                        let j = col_start + lj;
-                        let ps_j = ps[j];
-                        let col = &values[j * nlev..(j + 1) * nlev];
-
-                        if !has_bounds {
-                            let mut sum = 0.0_f64;
-                            if let Some(col_f64) = T::as_f64_slice(col) {
-                                for k in 0..nlev {
-                                    sum += col_f64[k] * (da[k] + db[k] * ps_j);
-                                }
-                            } else {
-                                for k in 0..nlev {
-                                    sum += col[k].to_f64() * (da[k] + db[k] * ps_j);
-                                }
-                            }
-                            if skipna && !sum.is_finite() {
-                                let mut s2 = 0.0_f64;
-                                let mut any = false;
-                                for k in 0..nlev {
-                                    let v = col[k].to_f64();
-                                    if v.is_finite() {
-                                        s2 += v * (da[k] + db[k] * ps_j);
-                                        any = true;
-                                    }
-                                }
-                                sum = if any { s2 } else { f64::NAN };
-                            }
-                            *dst = T::from_f64(finalize_scalar(sum, divide_by_g, rg));
-                        } else {
-                            let col_top = if !hyb.reversed {
-                                ak[0] + bk[0] * ps_j
-                            } else {
-                                ak[nlev] + bk[nlev] * ps_j
-                            };
-                            let col_bot = if !hyb.reversed {
-                                ak[nlev] + bk[nlev] * ps_j
-                            } else {
-                                ak[0] + bk[0] * ps_j
-                            };
-                            let Some((et, eb, _)) = resolve_col_bounds(
-                                col_top, col_bot, p_top, p_bottom, None, false, j,
-                            ) else {
-                                *dst = T::from_f64(f64::NAN);
-                                continue;
-                            };
-                            let mut sum = 0.0_f64;
-                            let mut any = false;
-                            let mut nan_hit = false;
-                            for (k, c_val) in col.iter().enumerate() {
-                                let (lo, hi) = hyb.layer_bounds(k, ps_j);
-                                let w = layer_overlap(lo, hi, et, eb);
-                                if w > 0.0 {
-                                    let v = c_val.to_f64();
-                                    if v.is_finite() {
-                                        sum += v * w;
-                                        any = true;
-                                    } else if !skipna {
-                                        nan_hit = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            let res = if nan_hit || (skipna && !any && et < eb) {
-                                f64::NAN
-                            } else {
-                                finalize_scalar(sum, divide_by_g, rg)
-                            };
-                            *dst = T::from_f64(res);
-                        }
-                    }
-                };
-
-                if should_parallelize(ncol * nlev) {
-                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-                    out.par_chunks_mut(vertical_tile)
-                        .enumerate()
-                        .for_each(|(t, chunk)| run_tile(t * vertical_tile, chunk));
-                } else {
-                    run_tile(0, &mut out);
-                }
-                return Ok(out);
-            }
-
-            // Strided n_inner > 1 (e.g. axis=0): zero-transpose L1-cached unit-stride accumulation.
-            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-            let mut tiles: Vec<(usize, usize, &mut [T])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
-            for (o, out_o) in out.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in out_o.chunks_mut(strided_tile).enumerate() {
-                    tiles.push((o, t_idx * strided_tile, seg));
-                }
-            }
-
-            let run_strided =
-                |scratch: &mut IntegralScratch<P>,
-                 (o, col_start, out_seg): (usize, usize, &mut [T])| {
-                    let tile_cols = out_seg.len();
-                    let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
-
-                    if !has_bounds {
-                        scratch.acc0[..tile_cols].fill(0.0);
-                        let v_base = o * nlev * n_inner + col_start;
-                        for k in 0..nlev {
-                            let da_k = da[k];
-                            let db_k = db[k];
-                            let row =
-                                &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
-                            if let Some(row_f64) = T::as_f64_slice(row) {
-                                for lj in 0..tile_cols {
-                                    scratch.acc0[lj] += row_f64[lj] * (da_k + db_k * ps_row[lj]);
-                                }
-                            } else {
-                                for lj in 0..tile_cols {
-                                    scratch.acc0[lj] +=
-                                        row[lj].to_f64() * (da_k + db_k * ps_row[lj]);
-                                }
-                            }
-                        }
-                        if skipna {
-                            for lj in 0..tile_cols {
-                                if !scratch.acc0[lj].is_finite() {
-                                    let ps_j = ps_row[lj];
-                                    let mut s2 = 0.0_f64;
-                                    let mut any = false;
-                                    for k in 0..nlev {
-                                        let v = values[(o * nlev + k) * n_inner + col_start + lj]
-                                            .to_f64();
-                                        if v.is_finite() {
-                                            s2 += v * (da[k] + db[k] * ps_j);
-                                            any = true;
-                                        }
-                                    }
-                                    scratch.acc0[lj] = if any { s2 } else { f64::NAN };
-                                }
-                            }
-                        }
-                        for lj in 0..tile_cols {
-                            out_seg[lj] =
-                                T::from_f64(finalize_scalar(scratch.acc0[lj], divide_by_g, rg));
-                        }
-                    } else {
-                        for lj in 0..tile_cols {
-                            let j = o * n_inner + col_start + lj;
-                            let ps_j = ps_row[lj];
-                            let col_top = if !hyb.reversed {
-                                ak[0] + bk[0] * ps_j
-                            } else {
-                                ak[nlev] + bk[nlev] * ps_j
-                            };
-                            let col_bot = if !hyb.reversed {
-                                ak[nlev] + bk[nlev] * ps_j
-                            } else {
-                                ak[0] + bk[0] * ps_j
-                            };
-                            if let Some((et, eb, _)) = resolve_col_bounds(
-                                col_top, col_bot, p_top, p_bottom, None, false, j,
-                            ) {
-                                scratch.et_tile[lj] = et;
-                                scratch.eb_tile[lj] = eb;
-                                scratch.col_valid[lj] = true;
-                                scratch.acc0[lj] = 0.0;
-                                scratch.acc1[lj] = 0.0; // finite count
-                            } else {
-                                scratch.col_valid[lj] = false;
-                                scratch.acc0[lj] = f64::NAN;
-                            }
-                        }
-                        let v_base = o * nlev * n_inner + col_start;
-                        for k in 0..nlev {
-                            let a0 = ak[k];
-                            let b0 = bk[k];
-                            let a1 = ak[k + 1];
-                            let b1 = bk[k + 1];
-                            let row =
-                                &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
-                            for lj in 0..tile_cols {
-                                if !scratch.col_valid[lj] {
-                                    continue;
-                                }
-                                let ps_j = ps_row[lj];
-                                let p0 = a0 + b0 * ps_j;
-                                let p1 = a1 + b1 * ps_j;
-                                let (lo, hi) = if !hyb.reversed { (p0, p1) } else { (p1, p0) };
-                                let w =
-                                    layer_overlap(lo, hi, scratch.et_tile[lj], scratch.eb_tile[lj]);
-                                if w > 0.0 {
-                                    let v = row[lj].to_f64();
-                                    if v.is_finite() {
-                                        scratch.acc0[lj] += v * w;
-                                        scratch.acc1[lj] += 1.0;
-                                    } else if !skipna {
-                                        scratch.acc0[lj] = f64::NAN;
-                                        scratch.col_valid[lj] = false;
-                                    }
-                                }
-                            }
-                        }
-                        for lj in 0..tile_cols {
-                            let val = if skipna
-                                && scratch.col_valid[lj]
-                                && scratch.acc1[lj] == 0.0
-                                && scratch.et_tile[lj] < scratch.eb_tile[lj]
-                            {
-                                f64::NAN
-                            } else {
-                                finalize_scalar(scratch.acc0[lj], divide_by_g, rg)
-                            };
-                            out_seg[lj] = T::from_f64(val);
-                        }
-                    }
-                };
-
-            if should_parallelize(ncol * nlev) {
-                tiles.into_par_iter().for_each_init(
-                    || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
-                    run_strided,
-                );
+                run_scalar_1d_tiles(
+                    &mut out,
+                    ncol,
+                    nlev,
+                    &ctx,
+                    || IntegralScratch::new(nlev, false, false, 0),
+                    run_col_hyb_1d_tile,
+                )?;
             } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
-                for tile in tiles {
-                    run_strided(&mut scratch, tile);
-                }
+                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                run_scalar_strided_tiles(
+                    &mut out,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    &ctx,
+                    || IntegralScratch::new(nlev, false, false, strided_tile),
+                    run_col_hyb_strided_tile,
+                )?;
             }
             Ok(out)
         }
 
-        VerticalCoord::HalfPressures {
+        ColVerticalCoord::HalfPressures {
             p_half,
             is_1d: true,
             ps,
         }
-        | VerticalCoord::FullPressures {
+        | ColVerticalCoord::FullPressures {
             p_full: p_half,
             is_1d: true,
             ps,
         } => {
-            let is_full = matches!(coord, VerticalCoord::FullPressures { .. });
+            let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
             if let Some(ps_slice) = ps {
                 validate_surface_pressures(ps_slice, ncol)?;
             }
@@ -1590,7 +2605,6 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
                 Pressure1D::from_half(p_half, nlev, p_top, p_bottom, ps.is_some())?
             };
 
-            // Fast 1D weights path when no ps and no per-column bounds!
             let fast_weights = if !has_bounds && ps.is_none() {
                 Some((&p1d.dp[..], (0, nlev)))
             } else if let Some(ref w) = p1d.eff_weights {
@@ -1600,288 +2614,93 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
             };
 
             if let Some((weights, (k_start, k_end))) = fast_weights {
-                // Check if scalar NaN bound was flagged
                 if !weights.is_empty() && k_start == 0 && k_end == 0 && weights[0].is_nan() {
-                    out.fill(T::from_f64(f64::NAN));
+                    out.fill_nan();
                     return Ok(out);
                 }
-
-                if n_inner == 1 {
-                    let run_tile = |col_start: usize, out_chunk: &mut [T]| {
-                        for (lj, dst) in out_chunk.iter_mut().enumerate() {
-                            let j = col_start + lj;
-                            let col = &values[j * nlev..(j + 1) * nlev];
-                            let mut sum = 0.0_f64;
-                            if let Some(col_f64) = T::as_f64_slice(col) {
-                                for k in k_start..k_end {
-                                    sum += col_f64[k] * weights[k];
-                                }
-                            } else {
-                                for k in k_start..k_end {
-                                    sum += col[k].to_f64() * weights[k];
-                                }
-                            }
-                            if skipna && !sum.is_finite() {
-                                let mut s2 = 0.0_f64;
-                                let mut any = false;
-                                for k in k_start..k_end {
-                                    if weights[k] > 0.0 {
-                                        let v = col[k].to_f64();
-                                        if v.is_finite() {
-                                            s2 += v * weights[k];
-                                            any = true;
-                                        }
-                                    }
-                                }
-                                sum = if any { s2 } else { f64::NAN };
-                            }
-                            *dst = T::from_f64(finalize_scalar(sum, divide_by_g, rg));
-                        }
-                    };
-                    if should_parallelize(ncol * nlev) {
-                        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-                        out.par_chunks_mut(vertical_tile)
-                            .enumerate()
-                            .for_each(|(t, c)| run_tile(t * vertical_tile, c));
-                    } else {
-                        run_tile(0, &mut out);
-                    }
-                    return Ok(out);
-                }
-
-                // Strided n_inner > 1 with 1D precomputed weights: maximally vectorizable!
-                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-                let mut tiles: Vec<(usize, usize, &mut [T])> =
-                    Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
-                for (o, out_o) in out.chunks_exact_mut(n_inner).enumerate() {
-                    for (t_idx, seg) in out_o.chunks_mut(strided_tile).enumerate() {
-                        tiles.push((o, t_idx * strided_tile, seg));
-                    }
-                }
-                let run_strided =
-                    |scratch: &mut IntegralScratch<P>,
-                     (o, col_start, out_seg): (usize, usize, &mut [T])| {
-                        let tile_cols = out_seg.len();
-                        scratch.acc0[..tile_cols].fill(0.0);
-                        let v_base = o * nlev * n_inner + col_start;
-                        for k in k_start..k_end {
-                            let wk = weights[k];
-                            let row =
-                                &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
-                            if let Some(row_f64) = T::as_f64_slice(row) {
-                                for lj in 0..tile_cols {
-                                    scratch.acc0[lj] += row_f64[lj] * wk;
-                                }
-                            } else {
-                                for lj in 0..tile_cols {
-                                    scratch.acc0[lj] += row[lj].to_f64() * wk;
-                                }
-                            }
-                        }
-                        if skipna {
-                            for lj in 0..tile_cols {
-                                if !scratch.acc0[lj].is_finite() {
-                                    let mut s2 = 0.0_f64;
-                                    let mut any = false;
-                                    for k in k_start..k_end {
-                                        if weights[k] > 0.0 {
-                                            let v = values
-                                                [(o * nlev + k) * n_inner + col_start + lj]
-                                                .to_f64();
-                                            if v.is_finite() {
-                                                s2 += v * weights[k];
-                                                any = true;
-                                            }
-                                        }
-                                    }
-                                    scratch.acc0[lj] = if any { s2 } else { f64::NAN };
-                                }
-                            }
-                        }
-                        for lj in 0..tile_cols {
-                            out_seg[lj] =
-                                T::from_f64(finalize_scalar(scratch.acc0[lj], divide_by_g, rg));
-                        }
-                    };
-                if should_parallelize(ncol * nlev) {
-                    tiles.into_par_iter().for_each_init(
-                        || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
-                        run_strided,
-                    );
-                } else {
-                    let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
-                    for tile in tiles {
-                        run_strided(&mut scratch, tile);
-                    }
-                }
-                return Ok(out);
-            }
-
-            // 1D pressures with per-column ps or per-column bounds
-            if n_inner == 1 {
-                let run_tile =
-                    |scratch: &mut IntegralScratch<P>, col_start: usize, out_chunk: &mut [T]| {
-                        for (lj, dst) in out_chunk.iter_mut().enumerate() {
-                            let j = col_start + lj;
-                            let ps_j = ps.map(|s| s[j]);
-                            if compute_pressure_1d_or_nd_weights(
-                                &p1d.p_lo,
-                                &p1d.p_hi,
-                                p1d.reversed,
-                                is_full,
-                                p_top,
-                                p_bottom,
-                                ps_j,
-                                j,
-                                &mut scratch.nd.dp,
-                            )
-                            .is_none()
-                            {
-                                *dst = T::from_f64(f64::NAN);
-                                continue;
-                            }
-                            let col = &values[j * nlev..(j + 1) * nlev];
-                            *dst = T::from_f64(integrate_col_with_weights(
-                                col,
-                                &scratch.nd.dp,
-                                skipna,
-                                divide_by_g,
-                                rg,
-                            ));
-                        }
-                    };
-                if should_parallelize(ncol * nlev) {
-                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-                    out.par_chunks_mut(vertical_tile).enumerate().for_each_init(
-                        || IntegralScratch::<P>::new(nlev, false, false, 0),
-                        |sc, (t, c)| run_tile(sc, t * vertical_tile, c),
-                    );
-                } else {
-                    let mut sc = IntegralScratch::<P>::new(nlev, false, false, 0);
-                    run_tile(&mut sc, 0, &mut out);
-                }
-                return Ok(out);
-            }
-
-            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-            let mut tiles: Vec<(usize, usize, &mut [T])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
-            for (o, out_o) in out.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in out_o.chunks_mut(strided_tile).enumerate() {
-                    tiles.push((o, t_idx * strided_tile, seg));
-                }
-            }
-            let run_strided =
-                |scratch: &mut IntegralScratch<P>,
-                 (o, col_start, out_seg): (usize, usize, &mut [T])| {
-                    let tile_cols = out_seg.len();
-                    let col_top = if !p1d.reversed {
-                        p1d.p_lo[0]
-                    } else {
-                        p1d.p_lo[nlev - 1]
-                    };
-                    let col_bot = if !p1d.reversed {
-                        p1d.p_hi[nlev - 1]
-                    } else {
-                        p1d.p_hi[0]
-                    };
-                    let bottom_k = if !p1d.reversed { nlev - 1 } else { 0 };
-
-                    for lj in 0..tile_cols {
-                        let j = o * n_inner + col_start + lj;
-                        let ps_j = ps.map(|s| s[j]);
-                        if let Some((et, eb, _)) =
-                            resolve_col_bounds(col_top, col_bot, p_top, p_bottom, ps_j, is_full, j)
-                        {
-                            scratch.et_tile[lj] = et;
-                            scratch.eb_tile[lj] = eb;
-                            scratch.col_valid[lj] = true;
-                            scratch.acc0[lj] = 0.0;
-                            scratch.acc1[lj] = 0.0;
-                        } else {
-                            scratch.col_valid[lj] = false;
-                            scratch.acc0[lj] = f64::NAN;
-                        }
-                    }
-                    let v_base = o * nlev * n_inner + col_start;
-                    for k in 0..nlev {
-                        let lo = p1d.p_lo[k];
-                        let hi = p1d.p_hi[k];
-                        let row = &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
-                        for lj in 0..tile_cols {
-                            if !scratch.col_valid[lj] {
-                                continue;
-                            }
-                            let effective_hi = if is_full && k == bottom_k {
-                                if let Some(ps_s) = ps {
-                                    let p_s = ps_s[o * n_inner + col_start + lj];
-                                    if p_s > hi {
-                                        p_s
-                                    } else {
-                                        hi
-                                    }
-                                } else {
-                                    hi
-                                }
-                            } else {
-                                hi
-                            };
-                            let w = layer_overlap(
-                                lo,
-                                effective_hi,
-                                scratch.et_tile[lj],
-                                scratch.eb_tile[lj],
-                            );
-                            if w > 0.0 {
-                                let v = row[lj].to_f64();
-                                if v.is_finite() {
-                                    scratch.acc0[lj] += v * w;
-                                    scratch.acc1[lj] += 1.0;
-                                } else if !skipna {
-                                    scratch.acc0[lj] = f64::NAN;
-                                    scratch.col_valid[lj] = false;
-                                }
-                            }
-                        }
-                    }
-                    for lj in 0..tile_cols {
-                        let val = if skipna
-                            && scratch.col_valid[lj]
-                            && scratch.acc1[lj] == 0.0
-                            && scratch.et_tile[lj] < scratch.eb_tile[lj]
-                        {
-                            f64::NAN
-                        } else {
-                            finalize_scalar(scratch.acc0[lj], divide_by_g, rg)
-                        };
-                        out_seg[lj] = T::from_f64(val);
-                    }
+                let ctx = ColP1dFastCtx {
+                    values,
+                    weights,
+                    k_start,
+                    k_end,
+                    nlev,
+                    n_inner,
+                    skipna,
+                    divide_by_g,
+                    rg,
                 };
-            if should_parallelize(ncol * nlev) {
-                tiles.into_par_iter().for_each_init(
-                    || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
-                    run_strided,
-                );
-            } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
-                for tile in tiles {
-                    run_strided(&mut scratch, tile);
+                if n_inner == 1 {
+                    run_scalar_1d_tiles(
+                        &mut out,
+                        ncol,
+                        nlev,
+                        &ctx,
+                        || IntegralScratch::new(nlev, false, false, 0),
+                        run_col_p1d_fast_1d_tile,
+                    )?;
+                } else {
+                    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                    run_scalar_strided_tiles(
+                        &mut out,
+                        n_outer,
+                        nlev,
+                        n_inner,
+                        &ctx,
+                        || IntegralScratch::new(nlev, false, false, strided_tile),
+                        run_col_p1d_fast_strided_tile,
+                    )?;
                 }
+                return Ok(out);
+            }
+
+            let ctx = ColP1dGenCtx {
+                values,
+                p1d: &p1d,
+                is_full,
+                ps,
+                p_top,
+                p_bottom,
+                nlev,
+                n_inner,
+                skipna,
+                divide_by_g,
+                rg,
+            };
+            if n_inner == 1 {
+                run_scalar_1d_tiles(
+                    &mut out,
+                    ncol,
+                    nlev,
+                    &ctx,
+                    || IntegralScratch::new(nlev, false, false, 0),
+                    run_col_p1d_gen_1d_tile,
+                )?;
+            } else {
+                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                run_scalar_strided_tiles(
+                    &mut out,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    &ctx,
+                    || IntegralScratch::new(nlev, false, false, strided_tile),
+                    run_col_p1d_gen_strided_tile,
+                )?;
             }
             Ok(out)
         }
 
-        VerticalCoord::HalfPressures {
+        ColVerticalCoord::HalfPressures {
             p_half,
             is_1d: false,
             ps,
         }
-        | VerticalCoord::FullPressures {
+        | ColVerticalCoord::FullPressures {
             p_full: p_half,
             is_1d: false,
             ps,
         } => {
-            let is_full = matches!(coord, VerticalCoord::FullPressures { .. });
+            let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
             let p_nlev = nlev + usize::from(!is_full);
             if p_half.len() != ncol * p_nlev {
                 return Err(FullposError::DimensionMismatch {
@@ -1893,195 +2712,41 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
                 validate_surface_pressures(ps_slice, ncol)?;
             }
 
-            if n_inner == 1 {
-                let run_tile = |scratch: &mut IntegralScratch<P>,
-                                col_start: usize,
-                                out_chunk: &mut [T]|
-                 -> Result<()> {
-                    for (lj, dst) in out_chunk.iter_mut().enumerate() {
-                        let j = col_start + lj;
-                        let p_col = &p_half[j * p_nlev..(j + 1) * p_nlev];
-                        let status = if is_full {
-                            prepare_nd_full_col(p_col, nlev, skipna, &mut scratch.nd)?
-                        } else {
-                            prepare_nd_half_col(p_col, nlev, skipna, &mut scratch.nd)?
-                        };
-                        let reversed = match status {
-                            NdColStatus::AllMasked => {
-                                *dst = T::from_f64(f64::NAN);
-                                continue;
-                            }
-                            NdColStatus::AllValid { reversed }
-                            | NdColStatus::HasMaskedLayers { reversed } => reversed,
-                        };
-                        let ps_j = ps.map(|s| s[j]);
-                        let col = &values[j * nlev..(j + 1) * nlev];
-
-                        if matches!(status, NdColStatus::AllValid { .. })
-                            && !has_bounds
-                            && ps_j.is_none()
-                        {
-                            let mut sum = 0.0_f64;
-                            for k in 0..nlev {
-                                sum += col[k].to_f64() * scratch.nd.dp[k];
-                            }
-                            if skipna && !sum.is_finite() {
-                                let mut s2 = 0.0_f64;
-                                let mut any = false;
-                                for k in 0..nlev {
-                                    let v = col[k].to_f64();
-                                    if v.is_finite() {
-                                        s2 += v * scratch.nd.dp[k];
-                                        any = true;
-                                    }
-                                }
-                                sum = if any { s2 } else { f64::NAN };
-                            }
-                            *dst = T::from_f64(finalize_scalar(sum, divide_by_g, rg));
-                        } else {
-                            let mut w_buf = [0.0_f64; 0];
-                            let _ = &mut w_buf;
-                            // Compute overlap weights into scratch.nd.dp in-place!
-                            if compute_pressure_1d_or_nd_weights_inplace(
-                                &scratch.nd.p_lo,
-                                &scratch.nd.p_hi,
-                                reversed,
-                                is_full,
-                                p_top,
-                                p_bottom,
-                                ps_j,
-                                j,
-                                &mut scratch.nd.dp,
-                            )
-                            .is_none()
-                            {
-                                *dst = T::from_f64(f64::NAN);
-                                continue;
-                            }
-                            *dst = T::from_f64(integrate_col_with_weights(
-                                col,
-                                &scratch.nd.dp,
-                                skipna,
-                                divide_by_g,
-                                rg,
-                            ));
-                        }
-                    }
-                    Ok(())
-                };
-
-                if should_parallelize(ncol * nlev) {
-                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-                    out.par_chunks_mut(vertical_tile)
-                        .enumerate()
-                        .try_for_each_init(
-                            || IntegralScratch::<P>::new(nlev, false, false, 0),
-                            |sc, (t, c)| run_tile(sc, t * vertical_tile, c),
-                        )?;
-                } else {
-                    let mut sc = IntegralScratch::<P>::new(nlev, false, false, 0);
-                    run_tile(&mut sc, 0, &mut out)?;
-                }
-                return Ok(out);
-            }
-
-            // Strided n_inner > 1 with N-D pressures: coalesce p_row gather + per-col resolve
-            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-            let mut tiles: Vec<(usize, usize, &mut [T])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
-            for (o, out_o) in out.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in out_o.chunks_mut(strided_tile).enumerate() {
-                    tiles.push((o, t_idx * strided_tile, seg));
-                }
-            }
-            let run_strided = |scratch: &mut IntegralScratch<P>,
-                               (o, col_start, out_seg): (usize, usize, &mut [T])|
-             -> Result<()> {
-                let tile_cols = out_seg.len();
-                let p_base = o * p_nlev * n_inner + col_start;
-                for k in 0..p_nlev {
-                    let row = &p_half[p_base + k * n_inner..p_base + k * n_inner + tile_cols];
-                    for lj in 0..tile_cols {
-                        scratch.p_row[lj * p_nlev + k] = row[lj];
-                    }
-                }
-                for lj in 0..tile_cols {
-                    let j = o * n_inner + col_start + lj;
-                    let p_col = &scratch.p_row[lj * p_nlev..(lj + 1) * p_nlev];
-                    let status = if is_full {
-                        prepare_nd_full_col(p_col, nlev, skipna, &mut scratch.nd)?
-                    } else {
-                        prepare_nd_half_col(p_col, nlev, skipna, &mut scratch.nd)?
-                    };
-                    let reversed = match status {
-                        NdColStatus::AllMasked => {
-                            out_seg[lj] = T::from_f64(f64::NAN);
-                            continue;
-                        }
-                        NdColStatus::AllValid { reversed }
-                        | NdColStatus::HasMaskedLayers { reversed } => reversed,
-                    };
-                    let ps_j = ps.map(|s| s[j]);
-                    if (has_bounds || ps_j.is_some())
-                        && compute_pressure_1d_or_nd_weights_inplace(
-                            &scratch.nd.p_lo,
-                            &scratch.nd.p_hi,
-                            reversed,
-                            is_full,
-                            p_top,
-                            p_bottom,
-                            ps_j,
-                            j,
-                            &mut scratch.nd.dp,
-                        )
-                        .is_none()
-                    {
-                        out_seg[lj] = T::from_f64(f64::NAN);
-                        continue;
-                    }
-                    let mut sum = 0.0_f64;
-                    let mut any = false;
-                    let mut any_pos = false;
-                    let mut nan_hit = false;
-                    for (k, &wk) in scratch.nd.dp.iter().enumerate().take(nlev) {
-                        if !wk.is_finite() {
-                            if !skipna {
-                                nan_hit = true;
-                                break;
-                            }
-                            continue;
-                        }
-                        if wk > 0.0 {
-                            any_pos = true;
-                            let v = values[(o * nlev + k) * n_inner + col_start + lj].to_f64();
-                            if v.is_finite() {
-                                sum += v * wk;
-                                any = true;
-                            } else if !skipna {
-                                nan_hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    let res = if nan_hit || (skipna && any_pos && !any) {
-                        f64::NAN
-                    } else {
-                        finalize_scalar(sum, divide_by_g, rg)
-                    };
-                    out_seg[lj] = T::from_f64(res);
-                }
-                Ok(())
+            let ctx = ColNdCtx {
+                values,
+                p_half,
+                is_full,
+                p_nlev,
+                ps,
+                p_top,
+                p_bottom,
+                nlev,
+                n_inner,
+                has_bounds,
+                skipna,
+                divide_by_g,
+                rg,
             };
-            if should_parallelize(ncol * nlev) {
-                tiles.into_par_iter().try_for_each_init(
-                    || IntegralScratch::<P>::new(nlev, true, !is_full, strided_tile),
-                    run_strided,
+            if n_inner == 1 {
+                run_scalar_1d_tiles(
+                    &mut out,
+                    ncol,
+                    nlev,
+                    &ctx,
+                    || IntegralScratch::new(nlev, false, false, 0),
+                    run_col_nd_1d_tile,
                 )?;
             } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, true, !is_full, strided_tile);
-                for tile in tiles {
-                    run_strided(&mut scratch, tile)?;
-                }
+                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                run_scalar_strided_tiles(
+                    &mut out,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    &ctx,
+                    || IntegralScratch::new(nlev, true, !is_full, strided_tile),
+                    run_col_nd_strided_tile,
+                )?;
             }
             Ok(out)
         }
@@ -2232,6 +2897,619 @@ pub fn diagnose_tcwv_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
     )
 }
 
+#[inline]
+fn write_ivt_tile(
+    su_seg: &mut ColOutMut<'_>,
+    sv_seg: &mut ColOutMut<'_>,
+    sm_seg: &mut ColOutMut<'_>,
+    acc0: &[f64],
+    acc1: &[f64],
+    rg: f64,
+) {
+    match (su_seg, sv_seg, sm_seg) {
+        (ColOutMut::F64(du), ColOutMut::F64(dv), ColOutMut::F64(dm)) => {
+            for lj in 0..acc0.len() {
+                let iu = acc0[lj] / rg;
+                let iv = acc1[lj] / rg;
+                du[lj] = iu;
+                dv[lj] = iv;
+                dm[lj] = iu.hypot(iv);
+            }
+        }
+        (ColOutMut::F32(du), ColOutMut::F32(dv), ColOutMut::F32(dm)) => {
+            for lj in 0..acc0.len() {
+                let iu = acc0[lj] / rg;
+                let iv = acc1[lj] / rg;
+                du[lj] = iu as f32;
+                dv[lj] = iv as f32;
+                dm[lj] = iu.hypot(iv) as f32;
+            }
+        }
+        _ => unreachable!("mismatched IVT output buffer types"),
+    }
+}
+
+struct IvtHybCtx<'a> {
+    q: ColSlice<'a>,
+    u: ColSlice<'a>,
+    v: ColSlice<'a>,
+    hyb: &'a HybridPrecomp<'a>,
+    ps: &'a [f64],
+    p_top: BoundSpec<'a>,
+    p_bottom: BoundSpec<'a>,
+    nlev: usize,
+    n_inner: usize,
+    has_bounds: bool,
+    skipna: bool,
+    rg: f64,
+}
+
+#[inline(never)]
+fn run_ivt_hyb_1d_tile(
+    ctx: &IvtHybCtx<'_>,
+    sc: &mut IntegralScratch,
+    col_start: usize,
+    cu: &mut ColOutMut<'_>,
+    cv: &mut ColOutMut<'_>,
+    cm: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let da = &ctx.hyb.da;
+    let db = &ctx.hyb.db;
+    let tile_cols = cu.len();
+    for lj in 0..tile_cols {
+        let j = col_start + lj;
+        let ps_j = ctx.ps[j];
+        let off = j * nlev;
+        let qf = ctx.q.read_slice_f64(off, nlev, &mut sc.buf0);
+        let uf = ctx.u.read_slice_f64(off, nlev, &mut sc.buf1);
+        let vf = ctx.v.read_slice_f64(off, nlev, &mut sc.buf2);
+
+        if !ctx.has_bounds {
+            let mut su = 0.0_f64;
+            let mut sv = 0.0_f64;
+            for k in 0..nlev {
+                let wq = qf[k] * (da[k] + db[k] * ps_j);
+                su += wq * uf[k];
+                sv += wq * vf[k];
+            }
+            if ctx.skipna && (!su.is_finite() || !sv.is_finite()) {
+                let mut s2u = 0.0_f64;
+                let mut s2v = 0.0_f64;
+                let mut any = false;
+                for k in 0..nlev {
+                    let qk = qf[k];
+                    let uk = uf[k];
+                    let vk = vf[k];
+                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
+                        let wq = qk * (da[k] + db[k] * ps_j);
+                        s2u += wq * uk;
+                        s2v += wq * vk;
+                        any = true;
+                    }
+                }
+                if any {
+                    su = s2u;
+                    sv = s2v;
+                } else {
+                    su = f64::NAN;
+                    sv = f64::NAN;
+                }
+            }
+            write_ivt_col(cu, cv, cm, lj, su, sv, ctx.rg);
+        } else {
+            let Some((et, eb, _)) =
+                resolve_hyb_col_bounds(ctx.hyb, nlev, ps_j, ctx.p_top, ctx.p_bottom, j)
+            else {
+                write_ivt_nan(cu, cv, cm, lj);
+                continue;
+            };
+            let mut su = 0.0_f64;
+            let mut sv = 0.0_f64;
+            let mut any = false;
+            let mut nan_hit = false;
+            for k in 0..nlev {
+                let (lo, hi) = ctx.hyb.layer_bounds(k, ps_j);
+                let w = layer_overlap(lo, hi, et, eb);
+                if w > 0.0 {
+                    let qk = qf[k];
+                    let uk = uf[k];
+                    let vk = vf[k];
+                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
+                        let wq = qk * w;
+                        su += wq * uk;
+                        sv += wq * vk;
+                        any = true;
+                    } else if !ctx.skipna {
+                        nan_hit = true;
+                        break;
+                    }
+                }
+            }
+            if nan_hit || (ctx.skipna && !any && et < eb) {
+                write_ivt_nan(cu, cv, cm, lj);
+            } else {
+                write_ivt_col(cu, cv, cm, lj, su, sv, ctx.rg);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_ivt_hyb_strided_tile(
+    ctx: &IvtHybCtx<'_>,
+    sc: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    su_seg: &mut ColOutMut<'_>,
+    sv_seg: &mut ColOutMut<'_>,
+    sm_seg: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let tile_cols = su_seg.len();
+    let ps_row = &ctx.ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
+    let da = &ctx.hyb.da;
+    let db = &ctx.hyb.db;
+    let ak = ctx.hyb.ak;
+    let bk = ctx.hyb.bk;
+    let base = o * nlev * n_inner + col_start;
+
+    if !ctx.has_bounds {
+        sc.acc0[..tile_cols].fill(0.0);
+        sc.acc1[..tile_cols].fill(0.0);
+        for k in 0..nlev {
+            let da_k = da[k];
+            let db_k = db[k];
+            let off = base + k * n_inner;
+            let qf = ctx.q.read_slice_f64(off, tile_cols, &mut sc.buf0);
+            let uf = ctx.u.read_slice_f64(off, tile_cols, &mut sc.buf1);
+            let vf = ctx.v.read_slice_f64(off, tile_cols, &mut sc.buf2);
+            for lj in 0..tile_cols {
+                let wq = qf[lj] * (da_k + db_k * ps_row[lj]);
+                sc.acc0[lj] += wq * uf[lj];
+                sc.acc1[lj] += wq * vf[lj];
+            }
+        }
+        if ctx.skipna {
+            for lj in 0..tile_cols {
+                if !sc.acc0[lj].is_finite() || !sc.acc1[lj].is_finite() {
+                    let ps_j = ps_row[lj];
+                    let mut s2u = 0.0_f64;
+                    let mut s2v = 0.0_f64;
+                    let mut any = false;
+                    for k in 0..nlev {
+                        let idx = (o * nlev + k) * n_inner + col_start + lj;
+                        let qk = ctx.q.get_f64(idx);
+                        let uk = ctx.u.get_f64(idx);
+                        let vk = ctx.v.get_f64(idx);
+                        if qk.is_finite() && uk.is_finite() && vk.is_finite() {
+                            let wq = qk * (da[k] + db[k] * ps_j);
+                            s2u += wq * uk;
+                            s2v += wq * vk;
+                            any = true;
+                        }
+                    }
+                    if any {
+                        sc.acc0[lj] = s2u;
+                        sc.acc1[lj] = s2v;
+                    } else {
+                        sc.acc0[lj] = f64::NAN;
+                        sc.acc1[lj] = f64::NAN;
+                    }
+                }
+            }
+        }
+        write_ivt_tile(
+            su_seg,
+            sv_seg,
+            sm_seg,
+            &sc.acc0[..tile_cols],
+            &sc.acc1[..tile_cols],
+            ctx.rg,
+        );
+    } else {
+        for lj in 0..tile_cols {
+            let j = o * n_inner + col_start + lj;
+            if let Some((et, eb, _)) =
+                resolve_hyb_col_bounds(ctx.hyb, nlev, ps_row[lj], ctx.p_top, ctx.p_bottom, j)
+            {
+                sc.et_tile[lj] = et;
+                sc.eb_tile[lj] = eb;
+                sc.col_valid[lj] = true;
+                sc.acc0[lj] = 0.0;
+                sc.acc1[lj] = 0.0;
+                sc.acc2[lj] = 0.0;
+            } else {
+                sc.col_valid[lj] = false;
+                sc.acc0[lj] = f64::NAN;
+                sc.acc1[lj] = f64::NAN;
+            }
+        }
+        for k in 0..nlev {
+            let a0 = ak[k];
+            let b0 = bk[k];
+            let a1 = ak[k + 1];
+            let b1 = bk[k + 1];
+            let off = base + k * n_inner;
+            let qf = ctx.q.read_slice_f64(off, tile_cols, &mut sc.buf0);
+            let uf = ctx.u.read_slice_f64(off, tile_cols, &mut sc.buf1);
+            let vf = ctx.v.read_slice_f64(off, tile_cols, &mut sc.buf2);
+            for lj in 0..tile_cols {
+                if !sc.col_valid[lj] {
+                    continue;
+                }
+                let ps_j = ps_row[lj];
+                let p0 = a0 + b0 * ps_j;
+                let p1 = a1 + b1 * ps_j;
+                let (lo, hi) = if !ctx.hyb.reversed {
+                    (p0, p1)
+                } else {
+                    (p1, p0)
+                };
+                let w = layer_overlap(lo, hi, sc.et_tile[lj], sc.eb_tile[lj]);
+                if w > 0.0 {
+                    let qk = qf[lj];
+                    let uk = uf[lj];
+                    let vk = vf[lj];
+                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
+                        let wq = qk * w;
+                        sc.acc0[lj] += wq * uk;
+                        sc.acc1[lj] += wq * vk;
+                        sc.acc2[lj] += 1.0;
+                    } else if !ctx.skipna {
+                        sc.acc0[lj] = f64::NAN;
+                        sc.acc1[lj] = f64::NAN;
+                        sc.col_valid[lj] = false;
+                    }
+                }
+            }
+        }
+        for lj in 0..tile_cols {
+            if ctx.skipna
+                && sc.col_valid[lj]
+                && sc.acc2[lj] == 0.0
+                && sc.et_tile[lj] < sc.eb_tile[lj]
+            {
+                write_ivt_nan(su_seg, sv_seg, sm_seg, lj);
+            } else {
+                write_ivt_col(su_seg, sv_seg, sm_seg, lj, sc.acc0[lj], sc.acc1[lj], ctx.rg);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct IvtP1dFastCtx<'a> {
+    q: ColSlice<'a>,
+    u: ColSlice<'a>,
+    v: ColSlice<'a>,
+    weights: &'a [f64],
+    k_start: usize,
+    k_end: usize,
+    nlev: usize,
+    n_inner: usize,
+    skipna: bool,
+    rg: f64,
+}
+
+#[inline(never)]
+fn run_ivt_p1d_fast_1d_tile(
+    ctx: &IvtP1dFastCtx<'_>,
+    sc: &mut IntegralScratch,
+    col_start: usize,
+    cu: &mut ColOutMut<'_>,
+    cv: &mut ColOutMut<'_>,
+    cm: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let weights = ctx.weights;
+    for lj in 0..cu.len() {
+        let j = col_start + lj;
+        let off = j * nlev;
+        let qf = ctx.q.read_slice_f64(off, nlev, &mut sc.buf0);
+        let uf = ctx.u.read_slice_f64(off, nlev, &mut sc.buf1);
+        let vf = ctx.v.read_slice_f64(off, nlev, &mut sc.buf2);
+        let mut su = 0.0_f64;
+        let mut sv = 0.0_f64;
+        for k in ctx.k_start..ctx.k_end {
+            let wq = qf[k] * weights[k];
+            su += wq * uf[k];
+            sv += wq * vf[k];
+        }
+        if ctx.skipna && (!su.is_finite() || !sv.is_finite()) {
+            let mut s2u = 0.0_f64;
+            let mut s2v = 0.0_f64;
+            let mut any = false;
+            for k in ctx.k_start..ctx.k_end {
+                if weights[k] > 0.0 {
+                    let qk = qf[k];
+                    let uk = uf[k];
+                    let vk = vf[k];
+                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
+                        let wq = qk * weights[k];
+                        s2u += wq * uk;
+                        s2v += wq * vk;
+                        any = true;
+                    }
+                }
+            }
+            if any {
+                su = s2u;
+                sv = s2v;
+            } else {
+                su = f64::NAN;
+                sv = f64::NAN;
+            }
+        }
+        write_ivt_col(cu, cv, cm, lj, su, sv, ctx.rg);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_ivt_p1d_fast_strided_tile(
+    ctx: &IvtP1dFastCtx<'_>,
+    sc: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    su_seg: &mut ColOutMut<'_>,
+    sv_seg: &mut ColOutMut<'_>,
+    sm_seg: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let weights = ctx.weights;
+    let tile_cols = su_seg.len();
+    sc.acc0[..tile_cols].fill(0.0);
+    sc.acc1[..tile_cols].fill(0.0);
+    let base = o * nlev * n_inner + col_start;
+    for (k, &wk) in weights.iter().enumerate().take(ctx.k_end).skip(ctx.k_start) {
+        let off = base + k * n_inner;
+        let qf = ctx.q.read_slice_f64(off, tile_cols, &mut sc.buf0);
+        let uf = ctx.u.read_slice_f64(off, tile_cols, &mut sc.buf1);
+        let vf = ctx.v.read_slice_f64(off, tile_cols, &mut sc.buf2);
+        for lj in 0..tile_cols {
+            let wq = qf[lj] * wk;
+            sc.acc0[lj] += wq * uf[lj];
+            sc.acc1[lj] += wq * vf[lj];
+        }
+    }
+    if ctx.skipna {
+        for lj in 0..tile_cols {
+            if !sc.acc0[lj].is_finite() || !sc.acc1[lj].is_finite() {
+                let mut s2u = 0.0_f64;
+                let mut s2v = 0.0_f64;
+                let mut any = false;
+                for (k, &wk) in weights.iter().enumerate().take(ctx.k_end).skip(ctx.k_start) {
+                    if wk > 0.0 {
+                        let idx = (o * nlev + k) * n_inner + col_start + lj;
+                        let qk = ctx.q.get_f64(idx);
+                        let uk = ctx.u.get_f64(idx);
+                        let vk = ctx.v.get_f64(idx);
+                        if qk.is_finite() && uk.is_finite() && vk.is_finite() {
+                            let wq = qk * wk;
+                            s2u += wq * uk;
+                            s2v += wq * vk;
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    sc.acc0[lj] = s2u;
+                    sc.acc1[lj] = s2v;
+                } else {
+                    sc.acc0[lj] = f64::NAN;
+                    sc.acc1[lj] = f64::NAN;
+                }
+            }
+        }
+    }
+    write_ivt_tile(
+        su_seg,
+        sv_seg,
+        sm_seg,
+        &sc.acc0[..tile_cols],
+        &sc.acc1[..tile_cols],
+        ctx.rg,
+    );
+    Ok(())
+}
+
+struct IvtP1dGenCtx<'a> {
+    q: ColSlice<'a>,
+    u: ColSlice<'a>,
+    v: ColSlice<'a>,
+    p1d: &'a Pressure1D,
+    is_full: bool,
+    ps: Option<&'a [f64]>,
+    p_top: BoundSpec<'a>,
+    p_bottom: BoundSpec<'a>,
+    nlev: usize,
+    n_inner: usize,
+    skipna: bool,
+    rg: f64,
+}
+
+#[inline(never)]
+fn run_ivt_p1d_gen_strided_tile(
+    ctx: &IvtP1dGenCtx<'_>,
+    sc: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    su_seg: &mut ColOutMut<'_>,
+    sv_seg: &mut ColOutMut<'_>,
+    sm_seg: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let tile_cols = su_seg.len();
+    for lj in 0..tile_cols {
+        let j = o * n_inner + col_start + lj;
+        let ps_j = ctx.ps.map(|s| s[j]);
+        if compute_pressure_1d_or_nd_weights(
+            &ctx.p1d.p_lo,
+            &ctx.p1d.p_hi,
+            ctx.p1d.reversed,
+            ctx.is_full,
+            ctx.p_top,
+            ctx.p_bottom,
+            ps_j,
+            j,
+            &mut sc.nd.dp,
+        )
+        .is_none()
+        {
+            write_ivt_nan(su_seg, sv_seg, sm_seg, lj);
+            continue;
+        }
+        let mut su = 0.0_f64;
+        let mut sv = 0.0_f64;
+        let mut any = false;
+        let mut any_pos = false;
+        let mut nan_hit = false;
+        for (k, &wk) in sc.nd.dp.iter().enumerate().take(nlev) {
+            if wk > 0.0 {
+                any_pos = true;
+                let idx = (o * nlev + k) * n_inner + col_start + lj;
+                let qk = ctx.q.get_f64(idx);
+                let uk = ctx.u.get_f64(idx);
+                let vk = ctx.v.get_f64(idx);
+                if qk.is_finite() && uk.is_finite() && vk.is_finite() {
+                    let wq = qk * wk;
+                    su += wq * uk;
+                    sv += wq * vk;
+                    any = true;
+                } else if !ctx.skipna {
+                    nan_hit = true;
+                    break;
+                }
+            }
+        }
+        if nan_hit || (ctx.skipna && any_pos && !any) {
+            write_ivt_nan(su_seg, sv_seg, sm_seg, lj);
+        } else {
+            write_ivt_col(su_seg, sv_seg, sm_seg, lj, su, sv, ctx.rg);
+        }
+    }
+    Ok(())
+}
+
+struct IvtNdCtx<'a> {
+    q: ColSlice<'a>,
+    u: ColSlice<'a>,
+    v: ColSlice<'a>,
+    p_half: ColSlice<'a>,
+    is_full: bool,
+    p_nlev: usize,
+    ps: Option<&'a [f64]>,
+    p_top: BoundSpec<'a>,
+    p_bottom: BoundSpec<'a>,
+    nlev: usize,
+    n_inner: usize,
+    has_bounds: bool,
+    skipna: bool,
+    rg: f64,
+}
+
+#[inline(never)]
+fn run_ivt_nd_strided_tile(
+    ctx: &IvtNdCtx<'_>,
+    sc: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    su_seg: &mut ColOutMut<'_>,
+    sv_seg: &mut ColOutMut<'_>,
+    sm_seg: &mut ColOutMut<'_>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let p_nlev = ctx.p_nlev;
+    let tile_cols = su_seg.len();
+    for lj in 0..tile_cols {
+        let j = o * n_inner + col_start + lj;
+        let p_col: &[f64] = if n_inner == 1 {
+            ctx.p_half.read_slice_f64(j * p_nlev, p_nlev, &mut sc.buf3)
+        } else {
+            for k in 0..p_nlev {
+                sc.p_col_tmp[k] = ctx
+                    .p_half
+                    .get_f64((o * p_nlev + k) * n_inner + col_start + lj);
+            }
+            &sc.p_col_tmp
+        };
+        let status = if ctx.is_full {
+            prepare_nd_full_col(p_col, nlev, ctx.skipna, &mut sc.nd)?
+        } else {
+            prepare_nd_half_col(p_col, nlev, ctx.skipna, &mut sc.nd)?
+        };
+        let reversed = match status {
+            NdColStatus::AllMasked => {
+                write_ivt_nan(su_seg, sv_seg, sm_seg, lj);
+                continue;
+            }
+            NdColStatus::AllValid { reversed } | NdColStatus::HasMaskedLayers { reversed } => {
+                reversed
+            }
+        };
+        let ps_j = ctx.ps.map(|s| s[j]);
+        if (ctx.has_bounds || ps_j.is_some())
+            && compute_pressure_1d_or_nd_weights_inplace(
+                &sc.nd.p_lo,
+                &sc.nd.p_hi,
+                reversed,
+                ctx.is_full,
+                ctx.p_top,
+                ctx.p_bottom,
+                ps_j,
+                j,
+                &mut sc.nd.dp,
+            )
+            .is_none()
+        {
+            write_ivt_nan(su_seg, sv_seg, sm_seg, lj);
+            continue;
+        }
+        let mut su = 0.0_f64;
+        let mut sv = 0.0_f64;
+        let mut any = false;
+        let mut any_pos = false;
+        let mut nan_hit = false;
+        for (k, &wk) in sc.nd.dp.iter().enumerate().take(nlev) {
+            if !wk.is_finite() {
+                if !ctx.skipna {
+                    nan_hit = true;
+                    break;
+                }
+                continue;
+            }
+            if wk > 0.0 {
+                any_pos = true;
+                let idx = (o * nlev + k) * n_inner + col_start + lj;
+                let qk = ctx.q.get_f64(idx);
+                let uk = ctx.u.get_f64(idx);
+                let vk = ctx.v.get_f64(idx);
+                if qk.is_finite() && uk.is_finite() && vk.is_finite() {
+                    let wq = qk * wk;
+                    su += wq * uk;
+                    sv += wq * vk;
+                    any = true;
+                } else if !ctx.skipna {
+                    nan_hit = true;
+                    break;
+                }
+            }
+        }
+        if nan_hit || (ctx.skipna && any_pos && !any) {
+            write_ivt_nan(su_seg, sv_seg, sm_seg, lj);
+        } else {
+            write_ivt_col(su_seg, sv_seg, sm_seg, lj, su, sv, ctx.rg);
+        }
+    }
+    Ok(())
+}
+
 /// Fused single-pass Integrated Vapor Transport `(ivt_u, ivt_v, ivt)` [`kg m-1 s-1`]
 /// in ONE pass over `(q, u, v)` with zero intermediate 3D `q*u` / `q*v` buffers.
 #[allow(clippy::too_many_arguments, private_bounds)]
@@ -2277,51 +3555,40 @@ pub fn diagnose_ivt_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
     skipna: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
-    if use_default_thermo(Some(constants)) {
-        diagnose_ivt_strided_impl(
-            q,
-            u,
-            v,
-            n_outer,
-            nlev,
-            n_inner,
-            coord,
-            p_top,
-            p_bottom,
-            skipna,
-            DefaultThermo,
-        )
-    } else {
-        diagnose_ivt_strided_impl(
-            q,
-            u,
-            v,
-            n_outer,
-            nlev,
-            n_inner,
-            coord,
-            p_top,
-            p_bottom,
-            skipna,
-            constants.into_effective_custom()?,
-        )
-    }
+    let thermo = constants.into_effective_custom()?;
+    let (out_u, out_v, out_mag) = diagnose_ivt_strided_core(
+        ColSlice::from_slice(q),
+        ColSlice::from_slice(u),
+        ColSlice::from_slice(v),
+        n_outer,
+        nlev,
+        n_inner,
+        ColVerticalCoord::from_coord(coord),
+        p_top,
+        p_bottom,
+        skipna,
+        thermo,
+        ColOutBuf::zeroed::<T>,
+    )?;
+    Ok((out_u.into_vec(), out_v.into_vec(), out_mag.into_vec()))
 }
 
-#[allow(clippy::too_many_arguments, private_bounds)]
-fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstSource>(
-    q: &[T],
-    u: &[T],
-    v: &[T],
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn diagnose_ivt_strided_core(
+    q: ColSlice<'_>,
+    u: ColSlice<'_>,
+    v: ColSlice<'_>,
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
-    coord: VerticalCoord<'_, P>,
+    coord: ColVerticalCoord<'_>,
     p_top: BoundSpec<'_>,
     p_bottom: BoundSpec<'_>,
     skipna: bool,
-    thermo: C,
-) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
+    thermo: CustomThermo,
+    alloc_out: fn(usize) -> ColOutBuf,
+) -> Result<(ColOutBuf, ColOutBuf, ColOutBuf)> {
     let rg = thermo.g();
     let ncol = validate_strided_dims(n_outer, nlev, n_inner, q.len(), "diagnose_ivt (q)")?;
     if u.len() != q.len() {
@@ -2339,359 +3606,70 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
     validate_bound_pair(p_top, p_bottom, ncol)?;
     if ncol == 0 {
         validate_coord_empty(coord, nlev)?;
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok((alloc_out(0), alloc_out(0), alloc_out(0)));
     }
 
-    let mut out_u = T::alloc_zeroed(ncol);
-    let mut out_v = T::alloc_zeroed(ncol);
-    let mut out_mag = T::alloc_zeroed(ncol);
+    let mut out_u = alloc_out(ncol);
+    let mut out_v = alloc_out(ncol);
+    let mut out_mag = alloc_out(ncol);
     let has_bounds = !p_top.is_none() || !p_bottom.is_none();
 
     match coord {
-        VerticalCoord::Hybrid { ak, bk, ps } => {
+        ColVerticalCoord::Hybrid { ak, bk, ps } => {
             let hyb = HybridPrecomp::new(ak, bk, nlev, ps, ncol, thermo.top_pressure())?;
-            let da = &hyb.da;
-            let db = &hyb.db;
-
-            if n_inner == 1 {
-                let run_tile = |col_start: usize, cu: &mut [T], cv: &mut [T], cm: &mut [T]| {
-                    let tile_cols = cu.len();
-                    for lj in 0..tile_cols {
-                        let j = col_start + lj;
-                        let ps_j = ps[j];
-                        let q_col = &q[j * nlev..(j + 1) * nlev];
-                        let u_col = &u[j * nlev..(j + 1) * nlev];
-                        let v_col = &v[j * nlev..(j + 1) * nlev];
-
-                        if !has_bounds {
-                            let mut su = 0.0_f64;
-                            let mut sv = 0.0_f64;
-                            if let (Some(qf), Some(uf), Some(vf)) = (
-                                T::as_f64_slice(q_col),
-                                T::as_f64_slice(u_col),
-                                T::as_f64_slice(v_col),
-                            ) {
-                                for k in 0..nlev {
-                                    let wq = qf[k] * (da[k] + db[k] * ps_j);
-                                    su += wq * uf[k];
-                                    sv += wq * vf[k];
-                                }
-                            } else {
-                                for k in 0..nlev {
-                                    let wq = q_col[k].to_f64() * (da[k] + db[k] * ps_j);
-                                    su += wq * u_col[k].to_f64();
-                                    sv += wq * v_col[k].to_f64();
-                                }
-                            }
-                            if skipna && (!su.is_finite() || !sv.is_finite()) {
-                                let mut s2u = 0.0_f64;
-                                let mut s2v = 0.0_f64;
-                                let mut any = false;
-                                for k in 0..nlev {
-                                    let qk = q_col[k].to_f64();
-                                    let uk = u_col[k].to_f64();
-                                    let vk = v_col[k].to_f64();
-                                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                                        let wq = qk * (da[k] + db[k] * ps_j);
-                                        s2u += wq * uk;
-                                        s2v += wq * vk;
-                                        any = true;
-                                    }
-                                }
-                                if any {
-                                    su = s2u;
-                                    sv = s2v;
-                                } else {
-                                    su = f64::NAN;
-                                    sv = f64::NAN;
-                                }
-                            }
-                            let iu = su / rg;
-                            let iv = sv / rg;
-                            cu[lj] = T::from_f64(iu);
-                            cv[lj] = T::from_f64(iv);
-                            cm[lj] = T::from_f64(iu.hypot(iv));
-                        } else {
-                            let col_top = if !hyb.reversed {
-                                ak[0] + bk[0] * ps_j
-                            } else {
-                                ak[nlev] + bk[nlev] * ps_j
-                            };
-                            let col_bot = if !hyb.reversed {
-                                ak[nlev] + bk[nlev] * ps_j
-                            } else {
-                                ak[0] + bk[0] * ps_j
-                            };
-                            let Some((et, eb, _)) = resolve_col_bounds(
-                                col_top, col_bot, p_top, p_bottom, None, false, j,
-                            ) else {
-                                let nan = T::from_f64(f64::NAN);
-                                cu[lj] = nan;
-                                cv[lj] = nan;
-                                cm[lj] = nan;
-                                continue;
-                            };
-                            let mut su = 0.0_f64;
-                            let mut sv = 0.0_f64;
-                            let mut any = false;
-                            let mut nan_hit = false;
-                            for k in 0..nlev {
-                                let (lo, hi) = hyb.layer_bounds(k, ps_j);
-                                let w = layer_overlap(lo, hi, et, eb);
-                                if w > 0.0 {
-                                    let qk = q_col[k].to_f64();
-                                    let uk = u_col[k].to_f64();
-                                    let vk = v_col[k].to_f64();
-                                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                                        let wq = qk * w;
-                                        su += wq * uk;
-                                        sv += wq * vk;
-                                        any = true;
-                                    } else if !skipna {
-                                        nan_hit = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if nan_hit || (skipna && !any && et < eb) {
-                                let nan = T::from_f64(f64::NAN);
-                                cu[lj] = nan;
-                                cv[lj] = nan;
-                                cm[lj] = nan;
-                            } else {
-                                let iu = su / rg;
-                                let iv = sv / rg;
-                                cu[lj] = T::from_f64(iu);
-                                cv[lj] = T::from_f64(iv);
-                                cm[lj] = T::from_f64(iu.hypot(iv));
-                            }
-                        }
-                    }
-                };
-
-                if should_parallelize(ncol * nlev) {
-                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-                    out_u
-                        .par_chunks_mut(vertical_tile)
-                        .zip(out_v.par_chunks_mut(vertical_tile))
-                        .zip(out_mag.par_chunks_mut(vertical_tile))
-                        .enumerate()
-                        .for_each(|(t, ((cu, cv), cm))| {
-                            run_tile(t * vertical_tile, cu, cv, cm);
-                        });
-                } else {
-                    run_tile(0, &mut out_u, &mut out_v, &mut out_mag);
-                }
-                return Ok((out_u, out_v, out_mag));
-            }
-
-            // Strided n_inner > 1 (axis=0): fused single-pass L1-resident accumulation
-            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-            let mut tiles: Vec<IvtStridedTile<'_, T>> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
-            for (o, ((ou, ov), om)) in out_u
-                .chunks_exact_mut(n_inner)
-                .zip(out_v.chunks_exact_mut(n_inner))
-                .zip(out_mag.chunks_exact_mut(n_inner))
-                .enumerate()
-            {
-                for (t_idx, ((su, sv), sm)) in ou
-                    .chunks_mut(strided_tile)
-                    .zip(ov.chunks_mut(strided_tile))
-                    .zip(om.chunks_mut(strided_tile))
-                    .enumerate()
-                {
-                    tiles.push((o, t_idx * strided_tile, su, sv, sm));
-                }
-            }
-
-            let run_strided = |scratch: &mut IntegralScratch<P>,
-                               (o, col_start, su_seg, sv_seg, sm_seg): (
-                usize,
-                usize,
-                &mut [T],
-                &mut [T],
-                &mut [T],
-            )| {
-                let tile_cols = su_seg.len();
-                let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
-
-                if !has_bounds {
-                    scratch.acc0[..tile_cols].fill(0.0);
-                    scratch.acc1[..tile_cols].fill(0.0);
-                    let base = o * nlev * n_inner + col_start;
-                    for k in 0..nlev {
-                        let da_k = da[k];
-                        let db_k = db[k];
-                        let off = base + k * n_inner;
-                        let qr = &q[off..off + tile_cols];
-                        let ur = &u[off..off + tile_cols];
-                        let vr = &v[off..off + tile_cols];
-                        if let (Some(qf), Some(uf), Some(vf)) = (
-                            T::as_f64_slice(qr),
-                            T::as_f64_slice(ur),
-                            T::as_f64_slice(vr),
-                        ) {
-                            for lj in 0..tile_cols {
-                                let wq = qf[lj] * (da_k + db_k * ps_row[lj]);
-                                scratch.acc0[lj] += wq * uf[lj];
-                                scratch.acc1[lj] += wq * vf[lj];
-                            }
-                        } else {
-                            for lj in 0..tile_cols {
-                                let wq = qr[lj].to_f64() * (da_k + db_k * ps_row[lj]);
-                                scratch.acc0[lj] += wq * ur[lj].to_f64();
-                                scratch.acc1[lj] += wq * vr[lj].to_f64();
-                            }
-                        }
-                    }
-                    if skipna {
-                        for lj in 0..tile_cols {
-                            if !scratch.acc0[lj].is_finite() || !scratch.acc1[lj].is_finite() {
-                                let ps_j = ps_row[lj];
-                                let mut s2u = 0.0_f64;
-                                let mut s2v = 0.0_f64;
-                                let mut any = false;
-                                for k in 0..nlev {
-                                    let idx = (o * nlev + k) * n_inner + col_start + lj;
-                                    let qk = q[idx].to_f64();
-                                    let uk = u[idx].to_f64();
-                                    let vk = v[idx].to_f64();
-                                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                                        let wq = qk * (da[k] + db[k] * ps_j);
-                                        s2u += wq * uk;
-                                        s2v += wq * vk;
-                                        any = true;
-                                    }
-                                }
-                                if any {
-                                    scratch.acc0[lj] = s2u;
-                                    scratch.acc1[lj] = s2v;
-                                } else {
-                                    scratch.acc0[lj] = f64::NAN;
-                                    scratch.acc1[lj] = f64::NAN;
-                                }
-                            }
-                        }
-                    }
-                    for lj in 0..tile_cols {
-                        let iu = scratch.acc0[lj] / rg;
-                        let iv = scratch.acc1[lj] / rg;
-                        su_seg[lj] = T::from_f64(iu);
-                        sv_seg[lj] = T::from_f64(iv);
-                        sm_seg[lj] = T::from_f64(iu.hypot(iv));
-                    }
-                } else {
-                    for lj in 0..tile_cols {
-                        let j = o * n_inner + col_start + lj;
-                        let ps_j = ps_row[lj];
-                        let col_top = if !hyb.reversed {
-                            ak[0] + bk[0] * ps_j
-                        } else {
-                            ak[nlev] + bk[nlev] * ps_j
-                        };
-                        let col_bot = if !hyb.reversed {
-                            ak[nlev] + bk[nlev] * ps_j
-                        } else {
-                            ak[0] + bk[0] * ps_j
-                        };
-                        if let Some((et, eb, _)) =
-                            resolve_col_bounds(col_top, col_bot, p_top, p_bottom, None, false, j)
-                        {
-                            scratch.et_tile[lj] = et;
-                            scratch.eb_tile[lj] = eb;
-                            scratch.col_valid[lj] = true;
-                            scratch.acc0[lj] = 0.0;
-                            scratch.acc1[lj] = 0.0;
-                            scratch.acc2[lj] = 0.0;
-                        } else {
-                            scratch.col_valid[lj] = false;
-                            scratch.acc0[lj] = f64::NAN;
-                            scratch.acc1[lj] = f64::NAN;
-                        }
-                    }
-                    let base = o * nlev * n_inner + col_start;
-                    for k in 0..nlev {
-                        let a0 = ak[k];
-                        let b0 = bk[k];
-                        let a1 = ak[k + 1];
-                        let b1 = bk[k + 1];
-                        let off = base + k * n_inner;
-                        let qr = &q[off..off + tile_cols];
-                        let ur = &u[off..off + tile_cols];
-                        let vr = &v[off..off + tile_cols];
-                        for lj in 0..tile_cols {
-                            if !scratch.col_valid[lj] {
-                                continue;
-                            }
-                            let ps_j = ps_row[lj];
-                            let p0 = a0 + b0 * ps_j;
-                            let p1 = a1 + b1 * ps_j;
-                            let (lo, hi) = if !hyb.reversed { (p0, p1) } else { (p1, p0) };
-                            let w = layer_overlap(lo, hi, scratch.et_tile[lj], scratch.eb_tile[lj]);
-                            if w > 0.0 {
-                                let qk = qr[lj].to_f64();
-                                let uk = ur[lj].to_f64();
-                                let vk = vr[lj].to_f64();
-                                if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                                    let wq = qk * w;
-                                    scratch.acc0[lj] += wq * uk;
-                                    scratch.acc1[lj] += wq * vk;
-                                    scratch.acc2[lj] += 1.0;
-                                } else if !skipna {
-                                    scratch.acc0[lj] = f64::NAN;
-                                    scratch.acc1[lj] = f64::NAN;
-                                    scratch.col_valid[lj] = false;
-                                }
-                            }
-                        }
-                    }
-                    for lj in 0..tile_cols {
-                        if skipna
-                            && scratch.col_valid[lj]
-                            && scratch.acc2[lj] == 0.0
-                            && scratch.et_tile[lj] < scratch.eb_tile[lj]
-                        {
-                            let nan = T::from_f64(f64::NAN);
-                            su_seg[lj] = nan;
-                            sv_seg[lj] = nan;
-                            sm_seg[lj] = nan;
-                        } else {
-                            let iu = scratch.acc0[lj] / rg;
-                            let iv = scratch.acc1[lj] / rg;
-                            su_seg[lj] = T::from_f64(iu);
-                            sv_seg[lj] = T::from_f64(iv);
-                            sm_seg[lj] = T::from_f64(iu.hypot(iv));
-                        }
-                    }
-                }
+            let ctx = IvtHybCtx {
+                q,
+                u,
+                v,
+                hyb: &hyb,
+                ps,
+                p_top,
+                p_bottom,
+                nlev,
+                n_inner,
+                has_bounds,
+                skipna,
+                rg,
             };
-
-            if should_parallelize(ncol * nlev) {
-                tiles.into_par_iter().for_each_init(
-                    || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
-                    run_strided,
-                );
+            if n_inner == 1 {
+                run_ivt_1d_tiles(
+                    &mut out_u,
+                    &mut out_v,
+                    &mut out_mag,
+                    ncol,
+                    nlev,
+                    &ctx,
+                    || IntegralScratch::new(nlev, false, false, 0),
+                    run_ivt_hyb_1d_tile,
+                )?;
             } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
-                for tile in tiles {
-                    run_strided(&mut scratch, tile);
-                }
+                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                run_ivt_strided_tiles(
+                    &mut out_u,
+                    &mut out_v,
+                    &mut out_mag,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    &ctx,
+                    || IntegralScratch::new(nlev, false, false, strided_tile),
+                    run_ivt_hyb_strided_tile,
+                )?;
             }
             Ok((out_u, out_v, out_mag))
         }
 
-        VerticalCoord::HalfPressures {
+        ColVerticalCoord::HalfPressures {
             p_half,
             is_1d: true,
             ps,
         }
-        | VerticalCoord::FullPressures {
+        | ColVerticalCoord::FullPressures {
             p_full: p_half,
             is_1d: true,
             ps,
         } => {
-            let is_full = matches!(coord, VerticalCoord::FullPressures { .. });
+            let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
             if let Some(ps_slice) = ps {
                 validate_surface_pressures(ps_slice, ncol)?;
             }
@@ -2711,305 +3689,92 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
 
             if let Some((weights, (k_start, k_end))) = fast_weights {
                 if !weights.is_empty() && k_start == 0 && k_end == 0 && weights[0].is_nan() {
-                    let nan = T::from_f64(f64::NAN);
-                    out_u.fill(nan);
-                    out_v.fill(nan);
-                    out_mag.fill(nan);
+                    out_u.fill_nan();
+                    out_v.fill_nan();
+                    out_mag.fill_nan();
                     return Ok((out_u, out_v, out_mag));
                 }
 
-                if n_inner == 1 {
-                    let run_tile = |col_start: usize, cu: &mut [T], cv: &mut [T], cm: &mut [T]| {
-                        for lj in 0..cu.len() {
-                            let j = col_start + lj;
-                            let q_col = &q[j * nlev..(j + 1) * nlev];
-                            let u_col = &u[j * nlev..(j + 1) * nlev];
-                            let v_col = &v[j * nlev..(j + 1) * nlev];
-                            let mut su = 0.0_f64;
-                            let mut sv = 0.0_f64;
-                            if let (Some(qf), Some(uf), Some(vf)) = (
-                                T::as_f64_slice(q_col),
-                                T::as_f64_slice(u_col),
-                                T::as_f64_slice(v_col),
-                            ) {
-                                for k in k_start..k_end {
-                                    let wq = qf[k] * weights[k];
-                                    su += wq * uf[k];
-                                    sv += wq * vf[k];
-                                }
-                            } else {
-                                for k in k_start..k_end {
-                                    let wq = q_col[k].to_f64() * weights[k];
-                                    su += wq * u_col[k].to_f64();
-                                    sv += wq * v_col[k].to_f64();
-                                }
-                            }
-                            if skipna && (!su.is_finite() || !sv.is_finite()) {
-                                let mut s2u = 0.0_f64;
-                                let mut s2v = 0.0_f64;
-                                let mut any = false;
-                                for k in k_start..k_end {
-                                    if weights[k] > 0.0 {
-                                        let qk = q_col[k].to_f64();
-                                        let uk = u_col[k].to_f64();
-                                        let vk = v_col[k].to_f64();
-                                        if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                                            let wq = qk * weights[k];
-                                            s2u += wq * uk;
-                                            s2v += wq * vk;
-                                            any = true;
-                                        }
-                                    }
-                                }
-                                if any {
-                                    su = s2u;
-                                    sv = s2v;
-                                } else {
-                                    su = f64::NAN;
-                                    sv = f64::NAN;
-                                }
-                            }
-                            let iu = su / rg;
-                            let iv = sv / rg;
-                            cu[lj] = T::from_f64(iu);
-                            cv[lj] = T::from_f64(iv);
-                            cm[lj] = T::from_f64(iu.hypot(iv));
-                        }
-                    };
-                    if should_parallelize(ncol * nlev) {
-                        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-                        out_u
-                            .par_chunks_mut(vertical_tile)
-                            .zip(out_v.par_chunks_mut(vertical_tile))
-                            .zip(out_mag.par_chunks_mut(vertical_tile))
-                            .enumerate()
-                            .for_each(|(t, ((cu, cv), cm))| {
-                                run_tile(t * vertical_tile, cu, cv, cm);
-                            });
-                    } else {
-                        run_tile(0, &mut out_u, &mut out_v, &mut out_mag);
-                    }
-                    return Ok((out_u, out_v, out_mag));
-                }
-
-                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-                let mut tiles: Vec<IvtStridedTile<'_, T>> =
-                    Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
-                for (o, ((ou, ov), om)) in out_u
-                    .chunks_exact_mut(n_inner)
-                    .zip(out_v.chunks_exact_mut(n_inner))
-                    .zip(out_mag.chunks_exact_mut(n_inner))
-                    .enumerate()
-                {
-                    for (t_idx, ((su, sv), sm)) in ou
-                        .chunks_mut(strided_tile)
-                        .zip(ov.chunks_mut(strided_tile))
-                        .zip(om.chunks_mut(strided_tile))
-                        .enumerate()
-                    {
-                        tiles.push((o, t_idx * strided_tile, su, sv, sm));
-                    }
-                }
-                let run_strided = |scratch: &mut IntegralScratch<P>,
-                                   (o, col_start, su_seg, sv_seg, sm_seg): (
-                    usize,
-                    usize,
-                    &mut [T],
-                    &mut [T],
-                    &mut [T],
-                )| {
-                    let tile_cols = su_seg.len();
-                    scratch.acc0[..tile_cols].fill(0.0);
-                    scratch.acc1[..tile_cols].fill(0.0);
-                    let base = o * nlev * n_inner + col_start;
-                    for (k, &wk) in weights.iter().enumerate().take(k_end).skip(k_start) {
-                        let off = base + k * n_inner;
-                        let qr = &q[off..off + tile_cols];
-                        let ur = &u[off..off + tile_cols];
-                        let vr = &v[off..off + tile_cols];
-                        if let (Some(qf), Some(uf), Some(vf)) = (
-                            T::as_f64_slice(qr),
-                            T::as_f64_slice(ur),
-                            T::as_f64_slice(vr),
-                        ) {
-                            for lj in 0..tile_cols {
-                                let wq = qf[lj] * wk;
-                                scratch.acc0[lj] += wq * uf[lj];
-                                scratch.acc1[lj] += wq * vf[lj];
-                            }
-                        } else {
-                            for lj in 0..tile_cols {
-                                let wq = qr[lj].to_f64() * wk;
-                                scratch.acc0[lj] += wq * ur[lj].to_f64();
-                                scratch.acc1[lj] += wq * vr[lj].to_f64();
-                            }
-                        }
-                    }
-                    if skipna {
-                        for lj in 0..tile_cols {
-                            if !scratch.acc0[lj].is_finite() || !scratch.acc1[lj].is_finite() {
-                                let mut s2u = 0.0_f64;
-                                let mut s2v = 0.0_f64;
-                                let mut any = false;
-                                for (k, &wk) in weights.iter().enumerate().take(k_end).skip(k_start)
-                                {
-                                    if wk > 0.0 {
-                                        let idx = (o * nlev + k) * n_inner + col_start + lj;
-                                        let qk = q[idx].to_f64();
-                                        let uk = u[idx].to_f64();
-                                        let vk = v[idx].to_f64();
-                                        if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                                            let wq = qk * wk;
-                                            s2u += wq * uk;
-                                            s2v += wq * vk;
-                                            any = true;
-                                        }
-                                    }
-                                }
-                                if any {
-                                    scratch.acc0[lj] = s2u;
-                                    scratch.acc1[lj] = s2v;
-                                } else {
-                                    scratch.acc0[lj] = f64::NAN;
-                                    scratch.acc1[lj] = f64::NAN;
-                                }
-                            }
-                        }
-                    }
-                    for lj in 0..tile_cols {
-                        let iu = scratch.acc0[lj] / rg;
-                        let iv = scratch.acc1[lj] / rg;
-                        su_seg[lj] = T::from_f64(iu);
-                        sv_seg[lj] = T::from_f64(iv);
-                        sm_seg[lj] = T::from_f64(iu.hypot(iv));
-                    }
+                let ctx = IvtP1dFastCtx {
+                    q,
+                    u,
+                    v,
+                    weights,
+                    k_start,
+                    k_end,
+                    nlev,
+                    n_inner,
+                    skipna,
+                    rg,
                 };
-                if should_parallelize(ncol * nlev) {
-                    tiles.into_par_iter().for_each_init(
-                        || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
-                        run_strided,
-                    );
+                if n_inner == 1 {
+                    run_ivt_1d_tiles(
+                        &mut out_u,
+                        &mut out_v,
+                        &mut out_mag,
+                        ncol,
+                        nlev,
+                        &ctx,
+                        || IntegralScratch::new(nlev, false, false, 0),
+                        run_ivt_p1d_fast_1d_tile,
+                    )?;
                 } else {
-                    let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
-                    for tile in tiles {
-                        run_strided(&mut scratch, tile);
-                    }
+                    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                    run_ivt_strided_tiles(
+                        &mut out_u,
+                        &mut out_v,
+                        &mut out_mag,
+                        n_outer,
+                        nlev,
+                        n_inner,
+                        &ctx,
+                        || IntegralScratch::new(nlev, false, false, strided_tile),
+                        run_ivt_p1d_fast_strided_tile,
+                    )?;
                 }
                 return Ok((out_u, out_v, out_mag));
             }
 
-            // General 1D with ps / per-column bounds
             let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-            let mut tiles: Vec<IvtStridedTile<'_, T>> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
-            for (o, ((ou, ov), om)) in out_u
-                .chunks_exact_mut(n_inner)
-                .zip(out_v.chunks_exact_mut(n_inner))
-                .zip(out_mag.chunks_exact_mut(n_inner))
-                .enumerate()
-            {
-                for (t_idx, ((su, sv), sm)) in ou
-                    .chunks_mut(strided_tile)
-                    .zip(ov.chunks_mut(strided_tile))
-                    .zip(om.chunks_mut(strided_tile))
-                    .enumerate()
-                {
-                    tiles.push((o, t_idx * strided_tile, su, sv, sm));
-                }
-            }
-            let run_strided = |scratch: &mut IntegralScratch<P>,
-                               (o, col_start, su_seg, sv_seg, sm_seg): (
-                usize,
-                usize,
-                &mut [T],
-                &mut [T],
-                &mut [T],
-            )| {
-                let tile_cols = su_seg.len();
-                for lj in 0..tile_cols {
-                    let j = o * n_inner + col_start + lj;
-                    let ps_j = ps.map(|s| s[j]);
-                    if compute_pressure_1d_or_nd_weights(
-                        &p1d.p_lo,
-                        &p1d.p_hi,
-                        p1d.reversed,
-                        is_full,
-                        p_top,
-                        p_bottom,
-                        ps_j,
-                        j,
-                        &mut scratch.nd.dp,
-                    )
-                    .is_none()
-                    {
-                        let nan = T::from_f64(f64::NAN);
-                        su_seg[lj] = nan;
-                        sv_seg[lj] = nan;
-                        sm_seg[lj] = nan;
-                        continue;
-                    }
-                    let mut su = 0.0_f64;
-                    let mut sv = 0.0_f64;
-                    let mut any = false;
-                    let mut any_pos = false;
-                    let mut nan_hit = false;
-                    for (k, &wk) in scratch.nd.dp.iter().enumerate().take(nlev) {
-                        if wk > 0.0 {
-                            any_pos = true;
-                            let idx = (o * nlev + k) * n_inner + col_start + lj;
-                            let qk = q[idx].to_f64();
-                            let uk = u[idx].to_f64();
-                            let vk = v[idx].to_f64();
-                            if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                                let wq = qk * wk;
-                                su += wq * uk;
-                                sv += wq * vk;
-                                any = true;
-                            } else if !skipna {
-                                nan_hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    if nan_hit || (skipna && any_pos && !any) {
-                        let nan = T::from_f64(f64::NAN);
-                        su_seg[lj] = nan;
-                        sv_seg[lj] = nan;
-                        sm_seg[lj] = nan;
-                    } else {
-                        let iu = su / rg;
-                        let iv = sv / rg;
-                        su_seg[lj] = T::from_f64(iu);
-                        sv_seg[lj] = T::from_f64(iv);
-                        sm_seg[lj] = T::from_f64(iu.hypot(iv));
-                    }
-                }
+            let ctx = IvtP1dGenCtx {
+                q,
+                u,
+                v,
+                p1d: &p1d,
+                is_full,
+                ps,
+                p_top,
+                p_bottom,
+                nlev,
+                n_inner,
+                skipna,
+                rg,
             };
-            if should_parallelize(ncol * nlev) {
-                tiles.into_par_iter().for_each_init(
-                    || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
-                    run_strided,
-                );
-            } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
-                for tile in tiles {
-                    run_strided(&mut scratch, tile);
-                }
-            }
+            run_ivt_strided_tiles(
+                &mut out_u,
+                &mut out_v,
+                &mut out_mag,
+                n_outer,
+                nlev,
+                n_inner,
+                &ctx,
+                || IntegralScratch::new(nlev, false, false, strided_tile),
+                run_ivt_p1d_gen_strided_tile,
+            )?;
             Ok((out_u, out_v, out_mag))
         }
 
-        VerticalCoord::HalfPressures {
+        ColVerticalCoord::HalfPressures {
             p_half,
             is_1d: false,
             ps,
         }
-        | VerticalCoord::FullPressures {
+        | ColVerticalCoord::FullPressures {
             p_full: p_half,
             is_1d: false,
             ps,
         } => {
-            let is_full = matches!(coord, VerticalCoord::FullPressures { .. });
+            let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
             let p_nlev = nlev + usize::from(!is_full);
             if p_half.len() != ncol * p_nlev {
                 return Err(FullposError::DimensionMismatch {
@@ -3022,137 +3787,33 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
             }
 
             let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-            let mut tiles: Vec<IvtStridedTile<'_, T>> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
-            for (o, ((ou, ov), om)) in out_u
-                .chunks_exact_mut(n_inner)
-                .zip(out_v.chunks_exact_mut(n_inner))
-                .zip(out_mag.chunks_exact_mut(n_inner))
-                .enumerate()
-            {
-                for (t_idx, ((su, sv), sm)) in ou
-                    .chunks_mut(strided_tile)
-                    .zip(ov.chunks_mut(strided_tile))
-                    .zip(om.chunks_mut(strided_tile))
-                    .enumerate()
-                {
-                    tiles.push((o, t_idx * strided_tile, su, sv, sm));
-                }
-            }
-            let run_strided = |scratch: &mut IntegralScratch<P>,
-                               (o, col_start, su_seg, sv_seg, sm_seg): (
-                usize,
-                usize,
-                &mut [T],
-                &mut [T],
-                &mut [T],
-            )|
-             -> Result<()> {
-                let tile_cols = su_seg.len();
-                for lj in 0..tile_cols {
-                    let j = o * n_inner + col_start + lj;
-                    let p_col: &[P] = if n_inner == 1 {
-                        &p_half[j * p_nlev..(j + 1) * p_nlev]
-                    } else {
-                        for k in 0..p_nlev {
-                            scratch.p_col_tmp[k] =
-                                p_half[(o * p_nlev + k) * n_inner + col_start + lj];
-                        }
-                        &scratch.p_col_tmp
-                    };
-                    let status = if is_full {
-                        prepare_nd_full_col(p_col, nlev, skipna, &mut scratch.nd)?
-                    } else {
-                        prepare_nd_half_col(p_col, nlev, skipna, &mut scratch.nd)?
-                    };
-                    let reversed = match status {
-                        NdColStatus::AllMasked => {
-                            let nan = T::from_f64(f64::NAN);
-                            su_seg[lj] = nan;
-                            sv_seg[lj] = nan;
-                            sm_seg[lj] = nan;
-                            continue;
-                        }
-                        NdColStatus::AllValid { reversed }
-                        | NdColStatus::HasMaskedLayers { reversed } => reversed,
-                    };
-                    let ps_j = ps.map(|s| s[j]);
-                    if (has_bounds || ps_j.is_some())
-                        && compute_pressure_1d_or_nd_weights_inplace(
-                            &scratch.nd.p_lo,
-                            &scratch.nd.p_hi,
-                            reversed,
-                            is_full,
-                            p_top,
-                            p_bottom,
-                            ps_j,
-                            j,
-                            &mut scratch.nd.dp,
-                        )
-                        .is_none()
-                    {
-                        let nan = T::from_f64(f64::NAN);
-                        su_seg[lj] = nan;
-                        sv_seg[lj] = nan;
-                        sm_seg[lj] = nan;
-                        continue;
-                    }
-                    let mut su = 0.0_f64;
-                    let mut sv = 0.0_f64;
-                    let mut any = false;
-                    let mut any_pos = false;
-                    let mut nan_hit = false;
-                    for (k, &wk) in scratch.nd.dp.iter().enumerate().take(nlev) {
-                        if !wk.is_finite() {
-                            if !skipna {
-                                nan_hit = true;
-                                break;
-                            }
-                            continue;
-                        }
-                        if wk > 0.0 {
-                            any_pos = true;
-                            let idx = (o * nlev + k) * n_inner + col_start + lj;
-                            let qk = q[idx].to_f64();
-                            let uk = u[idx].to_f64();
-                            let vk = v[idx].to_f64();
-                            if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                                let wq = qk * wk;
-                                su += wq * uk;
-                                sv += wq * vk;
-                                any = true;
-                            } else if !skipna {
-                                nan_hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    if nan_hit || (skipna && any_pos && !any) {
-                        let nan = T::from_f64(f64::NAN);
-                        su_seg[lj] = nan;
-                        sv_seg[lj] = nan;
-                        sm_seg[lj] = nan;
-                    } else {
-                        let iu = su / rg;
-                        let iv = sv / rg;
-                        su_seg[lj] = T::from_f64(iu);
-                        sv_seg[lj] = T::from_f64(iv);
-                        sm_seg[lj] = T::from_f64(iu.hypot(iv));
-                    }
-                }
-                Ok(())
+            let ctx = IvtNdCtx {
+                q,
+                u,
+                v,
+                p_half,
+                is_full,
+                p_nlev,
+                ps,
+                p_top,
+                p_bottom,
+                nlev,
+                n_inner,
+                has_bounds,
+                skipna,
+                rg,
             };
-            if should_parallelize(ncol * nlev) {
-                tiles.into_par_iter().try_for_each_init(
-                    || IntegralScratch::<P>::new(nlev, true, !is_full, strided_tile),
-                    run_strided,
-                )?;
-            } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, true, !is_full, strided_tile);
-                for tile in tiles {
-                    run_strided(&mut scratch, tile)?;
-                }
-            }
+            run_ivt_strided_tiles(
+                &mut out_u,
+                &mut out_v,
+                &mut out_mag,
+                n_outer,
+                nlev,
+                n_inner,
+                &ctx,
+                || IntegralScratch::new(nlev, true, !is_full, strided_tile),
+                run_ivt_nd_strided_tile,
+            )?;
             Ok((out_u, out_v, out_mag))
         }
     }
@@ -3191,6 +3852,2291 @@ pub fn diagnose_ivt_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
     diagnose_ivt_strided_with_constants(
         q, u, v, ncol, nlev, 1, coord, p_top, p_bottom, skipna, constants,
     )
+}
+
+#[inline]
+fn fill_nan_opt(opt: &mut Option<ColOutBuf>) {
+    if let Some(buf) = opt.as_mut() {
+        buf.fill_nan();
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_energy_1d_tiles<C: Sync, S>(
+    out_dse: &mut ColOutBuf,
+    out_mse: &mut Option<ColOutBuf>,
+    out_ke: &mut Option<ColOutBuf>,
+    ncol: usize,
+    nlev: usize,
+    ctx: &C,
+    init_sc: impl Fn() -> S + Send + Sync,
+    run_tile: fn(
+        &C,
+        &mut S,
+        usize,
+        &mut ColOutMut<'_>,
+        &mut Option<ColOutMut<'_>>,
+        &mut Option<ColOutMut<'_>>,
+    ),
+) {
+    if should_parallelize(ncol * nlev) {
+        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+        let d_chunks = out_dse.as_mut().into_chunks(vertical_tile);
+        let mut m_chunks = out_mse
+            .as_mut()
+            .map(|b| b.as_mut().into_chunks(vertical_tile).into_iter());
+        let mut k_chunks = out_ke
+            .as_mut()
+            .map(|b| b.as_mut().into_chunks(vertical_tile).into_iter());
+        let mut tiles: Vec<(
+            usize,
+            ColOutMut<'_>,
+            Option<ColOutMut<'_>>,
+            Option<ColOutMut<'_>>,
+        )> = Vec::with_capacity(d_chunks.len());
+        for (t, cd) in d_chunks.into_iter().enumerate() {
+            let cm = m_chunks.as_mut().map(|it| it.next().expect("mse chunk"));
+            let ck = k_chunks.as_mut().map(|it| it.next().expect("ke chunk"));
+            tiles.push((t * vertical_tile, cd, cm, ck));
+        }
+        tiles
+            .into_par_iter()
+            .for_each_init(init_sc, |sc, (col_start, mut cd, mut cm, mut ck)| {
+                run_tile(ctx, sc, col_start, &mut cd, &mut cm, &mut ck);
+            });
+    } else {
+        let mut sc = init_sc();
+        let mut cm = out_mse.as_mut().map(ColOutBuf::as_mut);
+        let mut ck = out_ke.as_mut().map(ColOutBuf::as_mut);
+        run_tile(ctx, &mut sc, 0, &mut out_dse.as_mut(), &mut cm, &mut ck);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_energy_strided_tiles<C: Sync, S>(
+    out_dse: &mut ColOutBuf,
+    out_mse: &mut Option<ColOutBuf>,
+    out_ke: &mut Option<ColOutBuf>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    ctx: &C,
+    init_sc: impl Fn() -> S + Send + Sync,
+    run_tile: fn(
+        &C,
+        &mut S,
+        usize,
+        usize,
+        &mut ColOutMut<'_>,
+        &mut Option<ColOutMut<'_>>,
+        &mut Option<ColOutMut<'_>>,
+    ) -> Result<()>,
+) -> Result<()> {
+    let ncol = n_outer * n_inner;
+    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+    let d_rows = out_dse.as_mut().into_rows(n_inner);
+    let mut m_rows = out_mse
+        .as_mut()
+        .map(|b| b.as_mut().into_rows(n_inner).into_iter());
+    let mut k_rows = out_ke
+        .as_mut()
+        .map(|b| b.as_mut().into_rows(n_inner).into_iter());
+
+    if should_parallelize(ncol * nlev) {
+        let mut tiles: Vec<(
+            usize,
+            usize,
+            ColOutMut<'_>,
+            Option<ColOutMut<'_>>,
+            Option<ColOutMut<'_>>,
+        )> = Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
+        for (o, od) in d_rows.into_iter().enumerate() {
+            let om = m_rows.as_mut().map(|it| it.next().expect("mse row"));
+            let ok = k_rows.as_mut().map(|it| it.next().expect("ke row"));
+            let d_segs = od.into_chunks(strided_tile);
+            let mut m_segs = om.map(|s| s.into_chunks(strided_tile).into_iter());
+            let mut k_segs = ok.map(|s| s.into_chunks(strided_tile).into_iter());
+            for (t_idx, ds) in d_segs.into_iter().enumerate() {
+                let ms = m_segs.as_mut().map(|it| it.next().expect("mse seg"));
+                let ks = k_segs.as_mut().map(|it| it.next().expect("ke seg"));
+                tiles.push((o, t_idx * strided_tile, ds, ms, ks));
+            }
+        }
+        tiles.into_par_iter().try_for_each_init(
+            init_sc,
+            |sc, (o, col_start, mut ds, mut ms, mut ks)| {
+                run_tile(ctx, sc, o, col_start, &mut ds, &mut ms, &mut ks)
+            },
+        )
+    } else {
+        let mut sc = init_sc();
+        for (o, od) in d_rows.into_iter().enumerate() {
+            let om = m_rows.as_mut().map(|it| it.next().expect("mse row"));
+            let ok = k_rows.as_mut().map(|it| it.next().expect("ke row"));
+            let d_segs = od.into_chunks(strided_tile);
+            let mut m_segs = om.map(|s| s.into_chunks(strided_tile).into_iter());
+            let mut k_segs = ok.map(|s| s.into_chunks(strided_tile).into_iter());
+            for (t_idx, mut ds) in d_segs.into_iter().enumerate() {
+                let mut ms = m_segs.as_mut().map(|it| it.next().expect("mse seg"));
+                let mut ks = k_segs.as_mut().map(|it| it.next().expect("ke seg"));
+                run_tile(
+                    ctx,
+                    &mut sc,
+                    o,
+                    t_idx * strided_tile,
+                    &mut ds,
+                    &mut ms,
+                    &mut ks,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct EnergyHydro4Scratch {
+    t4: Row4Buf,
+    q4: Row4Buf,
+    u4: Row4Buf,
+    v4: Row4Buf,
+}
+
+impl EnergyHydro4Scratch {
+    fn new() -> Self {
+        Self {
+            t4: Row4Buf::new(),
+            q4: Row4Buf::new(),
+            u4: Row4Buf::new(),
+            v4: Row4Buf::new(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_explicit_col_skipna(
+    t_col: &[f64],
+    phi_col: &[f64],
+    q_col: Option<&[f64]>,
+    u_col: Option<&[f64]>,
+    v_col: Option<&[f64]>,
+    mut weight_fn: impl FnMut(usize) -> f64,
+    skipna: bool,
+    thermo: CustomThermo,
+) -> (f64, f64, f64) {
+    let nlev = t_col.len();
+    let mut s_dse = 0.0_f64;
+    let mut s_mse = 0.0_f64;
+    let mut s_ke = 0.0_f64;
+    let mut any_dse = false;
+    let mut any_mse = false;
+    let mut any_ke = false;
+    let mut nan_dse = false;
+    let mut nan_mse = false;
+    let mut nan_ke = false;
+    let mut any_w = false;
+
+    for k in 0..nlev {
+        let w = weight_fn(k);
+        if !w.is_finite() {
+            if !skipna {
+                return (f64::NAN, f64::NAN, f64::NAN);
+            }
+            continue;
+        }
+        if w > 0.0 {
+            any_w = true;
+            let tk = t_col[k];
+            let pk = phi_col[k];
+            let dse_ok = tk.is_finite() && pk.is_finite();
+            if dse_ok {
+                s_dse += (thermo.cp_dry() * tk + pk) * w;
+                any_dse = true;
+            } else if !skipna {
+                nan_dse = true;
+            }
+            if let Some(qc) = q_col {
+                let qk = qc[k];
+                if dse_ok && qk.is_finite() {
+                    s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
+                    any_mse = true;
+                } else if !skipna {
+                    nan_mse = true;
+                }
+            }
+            if let (Some(uc), Some(vc)) = (u_col, v_col) {
+                let uk = uc[k];
+                let vk = vc[k];
+                if uk.is_finite() && vk.is_finite() {
+                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
+                    any_ke = true;
+                } else if !skipna {
+                    nan_ke = true;
+                }
+            }
+        }
+    }
+
+    let dse_v = if nan_dse || (skipna && any_w && !any_dse) {
+        f64::NAN
+    } else {
+        s_dse / thermo.g()
+    };
+    let mse_v = if nan_mse || (skipna && any_w && !any_mse) {
+        f64::NAN
+    } else {
+        s_mse / thermo.g()
+    };
+    let ke_v = if nan_ke || (skipna && any_w && !any_ke) {
+        f64::NAN
+    } else {
+        s_ke / thermo.g()
+    };
+    (dse_v, mse_v, ke_v)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn eval_hybrid_hydrostatic_1d_scalar(
+    j: usize,
+    lj: usize,
+    t: ColSlice<'_>,
+    q: Option<ColSlice<'_>>,
+    u: Option<ColSlice<'_>>,
+    v: Option<ColSlice<'_>>,
+    orog: BoundSpec<'_>,
+    hyb: &HybridPrecomp<'_>,
+    ps: &[f64],
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    has_bounds: bool,
+    skipna: bool,
+    nlev: usize,
+    cdse: &mut ColOutMut<'_>,
+    cmse: &mut Option<ColOutMut<'_>>,
+    cke: &mut Option<ColOutMut<'_>>,
+    thermo: CustomThermo,
+) {
+    let ps_j = ps[j];
+    let off = j * nlev;
+    let orog_j = orog.get(j).unwrap_or(0.0);
+
+    let bounds_opt = if has_bounds {
+        resolve_hyb_col_bounds(hyb, nlev, ps_j, p_top, p_bottom, j)
+    } else {
+        Some((0.0, f64::INFINITY, f64::INFINITY))
+    };
+
+    let Some((et, eb, _)) = bounds_opt else {
+        write_energy_nan(cdse, cmse, cke, lj);
+        return;
+    };
+
+    if !orog_j.is_finite() {
+        write_energy_nan(cdse, cmse, cke, lj);
+        return;
+    }
+
+    let mut phi_bot = orog_j;
+    let mut s_dse = 0.0_f64;
+    let mut s_mse = 0.0_f64;
+    let mut s_ke = 0.0_f64;
+    let mut any_dse = false;
+    let mut any_mse = false;
+    let mut any_ke = false;
+    let mut nan_dse = false;
+    let mut nan_mse = false;
+    let mut nan_ke = false;
+    let mut any_w = false;
+
+    let mut step = |k: usize| {
+        let (p_t, p_b) = hyb.layer_bounds(k, ps_j);
+        let (dp, lnpr, alph) = if !hyb.reversed && k < hyb.n_pure_p {
+            (hyb.prefix_dp[k], hyb.prefix_lnpr[k], hyb.prefix_alph[k])
+        } else {
+            let is_top = if !hyb.reversed { k == 0 } else { k == nlev - 1 };
+            let (lp, al) =
+                eval_gphpre_layer_fast(p_t, p_b, is_top, hyb.has_zero_top, thermo.top_pressure());
+            (p_b - p_t, lp, al)
+        };
+        let tk = t.get_f64(off + k);
+        let qk = q.map_or(0.0, |qc| qc.get_f64(off + k));
+        let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
+            thermo.r_moist(qk)
+        } else {
+            thermo.rd()
+        };
+        let phi_k = if skipna && !tk.is_finite() {
+            f64::NAN
+        } else {
+            let rt = r_moist * tk;
+            let pk = phi_bot + alph * rt;
+            phi_bot += rt * lnpr;
+            pk
+        };
+
+        let w = if has_bounds {
+            layer_overlap(p_t, p_b, et, eb)
+        } else {
+            dp
+        };
+        if w > 0.0 {
+            any_w = true;
+            if tk.is_finite() && phi_k.is_finite() {
+                s_dse += (thermo.cp_dry() * tk + phi_k) * w;
+                any_dse = true;
+                if q.is_some() {
+                    if qk.is_finite() {
+                        s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
+                        any_mse = true;
+                    } else if !skipna {
+                        nan_mse = true;
+                    }
+                }
+            } else if !skipna {
+                nan_dse = true;
+                nan_mse = true;
+            }
+            if let (Some(uc), Some(vc)) = (u, v) {
+                let uk = uc.get_f64(off + k);
+                let vk = vc.get_f64(off + k);
+                if uk.is_finite() && vk.is_finite() {
+                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
+                    any_ke = true;
+                } else if !skipna {
+                    nan_ke = true;
+                }
+            }
+        }
+    };
+
+    if !hyb.reversed {
+        for k in (0..nlev).rev() {
+            step(k);
+        }
+    } else {
+        for k in 0..nlev {
+            step(k);
+        }
+    }
+
+    let dse_out = if nan_dse || (skipna && any_w && !any_dse) {
+        f64::NAN
+    } else {
+        s_dse / thermo.g()
+    };
+    let mse_out = if nan_mse || (skipna && any_w && !any_mse) {
+        f64::NAN
+    } else {
+        s_mse / thermo.g()
+    };
+    let ke_out = if nan_ke || (skipna && any_w && !any_ke) {
+        f64::NAN
+    } else {
+        s_ke / thermo.g()
+    };
+    write_energy_col(cdse, cmse, cke, lj, dse_out, mse_out, ke_out);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn eval_energy_1d_explicit_exact(
+    t: ColSlice<'_>,
+    q: Option<ColSlice<'_>>,
+    phi: ColSlice<'_>,
+    u: Option<ColSlice<'_>>,
+    v: Option<ColSlice<'_>>,
+    weights: &[f64],
+    k_start: usize,
+    k_end: usize,
+    skipna: bool,
+    o: usize,
+    nlev: usize,
+    n_inner: usize,
+    col_start: usize,
+    lj: usize,
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+    thermo: CustomThermo,
+) {
+    let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut any_d, mut any_m, mut any_k) = (false, false, false);
+    let (mut nan_d, mut nan_m, mut nan_k) = (false, false, false);
+    let mut any_w = false;
+
+    let col_base = if n_inner == 1 {
+        (col_start + lj) * nlev
+    } else {
+        o * nlev * n_inner + col_start + lj
+    };
+    for (k, &w) in weights.iter().enumerate().take(k_end).skip(k_start) {
+        if w > 0.0 {
+            any_w = true;
+            let idx = col_base + k * n_inner;
+            let tk = t.get_f64(idx);
+            let pk = phi.get_f64(idx);
+            if tk.is_finite() && pk.is_finite() {
+                s_dse += (thermo.cp_dry() * tk + pk) * w;
+                any_d = true;
+                if let Some(qs) = q {
+                    let qk = qs.get_f64(idx);
+                    if qk.is_finite() {
+                        s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
+                        any_m = true;
+                    } else if !skipna {
+                        nan_m = true;
+                    }
+                }
+            } else if !skipna {
+                nan_d = true;
+                nan_m = true;
+            }
+            if let (Some(us), Some(vs)) = (u, v) {
+                let uk = us.get_f64(idx);
+                let vk = vs.get_f64(idx);
+                if uk.is_finite() && vk.is_finite() {
+                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
+                    any_k = true;
+                } else if !skipna {
+                    nan_k = true;
+                }
+            }
+        }
+    }
+
+    let dse_v = if nan_d || (skipna && any_w && !any_d) {
+        f64::NAN
+    } else {
+        s_dse / thermo.g()
+    };
+    let mse_v = if nan_m || (skipna && any_w && !any_m) {
+        f64::NAN
+    } else {
+        s_mse / thermo.g()
+    };
+    let ke_v = if nan_k || (skipna && any_w && !any_k) {
+        f64::NAN
+    } else {
+        s_ke / thermo.g()
+    };
+    write_energy_col(sd, sm, sk, lj, dse_v, mse_v, ke_v);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn eval_energy_1d_hydro_exact(
+    t: ColSlice<'_>,
+    q: Option<ColSlice<'_>>,
+    u: Option<ColSlice<'_>>,
+    v: Option<ColSlice<'_>>,
+    orog: BoundSpec<'_>,
+    weights: &[f64],
+    lnpr: &[f64],
+    alph: &[f64],
+    reversed: bool,
+    skipna: bool,
+    o: usize,
+    nlev: usize,
+    n_inner: usize,
+    col_start: usize,
+    lj: usize,
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+    thermo: CustomThermo,
+) {
+    let j = o * n_inner + col_start + lj;
+    let orog_j = orog.get(j).unwrap_or(0.0);
+    if !orog_j.is_finite() {
+        write_energy_nan(sd, sm, sk, lj);
+        return;
+    }
+    let mut phi_bot = orog_j;
+    let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut any_d, mut any_m, mut any_k) = (false, false, false);
+    let (mut nan_d, mut nan_m, mut nan_k) = (false, false, false);
+    let mut any_w = false;
+
+    let col_base = if n_inner == 1 {
+        j * nlev
+    } else {
+        o * nlev * n_inner + col_start + lj
+    };
+    let mut step = |k: usize| {
+        let idx = col_base + k * n_inner;
+        let tk = t.get_f64(idx);
+        let qk = q.map_or(0.0, |qs| qs.get_f64(idx));
+        let phi_k = if skipna && !tk.is_finite() {
+            f64::NAN
+        } else {
+            let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
+                thermo.r_moist(qk)
+            } else {
+                thermo.rd()
+            };
+            let rt = r_moist * tk;
+            let pk = phi_bot + alph[k] * rt;
+            phi_bot += rt * lnpr[k];
+            pk
+        };
+        let w = weights[k];
+        if w > 0.0 {
+            any_w = true;
+            if tk.is_finite() && phi_k.is_finite() {
+                s_dse += (thermo.cp_dry() * tk + phi_k) * w;
+                any_d = true;
+                if q.is_some() {
+                    if qk.is_finite() {
+                        s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
+                        any_m = true;
+                    } else if !skipna {
+                        nan_m = true;
+                    }
+                }
+            } else if !skipna {
+                nan_d = true;
+                nan_m = true;
+            }
+            if let (Some(us), Some(vs)) = (u, v) {
+                let uk = us.get_f64(idx);
+                let vk = vs.get_f64(idx);
+                if uk.is_finite() && vk.is_finite() {
+                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
+                    any_k = true;
+                } else if !skipna {
+                    nan_k = true;
+                }
+            }
+        }
+    };
+
+    if !reversed {
+        for k in (0..nlev).rev() {
+            step(k);
+        }
+    } else {
+        for k in 0..nlev {
+            step(k);
+        }
+    }
+
+    let dse_v = if nan_d || (skipna && any_w && !any_d) {
+        f64::NAN
+    } else {
+        s_dse / thermo.g()
+    };
+    let mse_v = if nan_m || (skipna && any_w && !any_m) {
+        f64::NAN
+    } else {
+        s_mse / thermo.g()
+    };
+    let ke_v = if nan_k || (skipna && any_w && !any_k) {
+        f64::NAN
+    } else {
+        s_ke / thermo.g()
+    };
+    write_energy_col(sd, sm, sk, lj, dse_v, mse_v, ke_v);
+}
+
+struct EnergyHybExplicitCtx<'a> {
+    t: ColSlice<'a>,
+    q: Option<ColSlice<'a>>,
+    phi: ColSlice<'a>,
+    u: Option<ColSlice<'a>>,
+    v: Option<ColSlice<'a>>,
+    hyb: &'a HybridPrecomp<'a>,
+    ps: &'a [f64],
+    p_top: BoundSpec<'a>,
+    p_bottom: BoundSpec<'a>,
+    has_bounds: bool,
+    has_ke: bool,
+    skipna: bool,
+    nlev: usize,
+    n_inner: usize,
+    thermo: CustomThermo,
+}
+
+#[inline(never)]
+fn run_energy_hyb_explicit_1d_tile(
+    ctx: &EnergyHybExplicitCtx<'_>,
+    sc: &mut IntegralScratch,
+    col_start: usize,
+    cdse: &mut ColOutMut<'_>,
+    cmse: &mut Option<ColOutMut<'_>>,
+    cke: &mut Option<ColOutMut<'_>>,
+) {
+    let nlev = ctx.nlev;
+    let da = &ctx.hyb.da;
+    let db = &ctx.hyb.db;
+    for lj in 0..cdse.len() {
+        let j = col_start + lj;
+        let ps_j = ctx.ps[j];
+        let off = j * nlev;
+        let t_col = ctx.t.read_slice_f64(off, nlev, &mut sc.buf0);
+        let phi_col = ctx.phi.read_slice_f64(off, nlev, &mut sc.buf1);
+        let q_col = ctx.q.map(|s| s.read_slice_f64(off, nlev, &mut sc.buf2));
+        let u_col = ctx.u.map(|s| s.read_slice_f64(off, nlev, &mut sc.buf3));
+        let v_col = ctx.v.map(|s| s.read_slice_f64(off, nlev, &mut sc.buf4));
+
+        let bounds_opt = if ctx.has_bounds {
+            resolve_hyb_col_bounds(ctx.hyb, nlev, ps_j, ctx.p_top, ctx.p_bottom, j)
+        } else {
+            Some((0.0, f64::INFINITY, f64::INFINITY))
+        };
+
+        let Some((et, eb, _)) = bounds_opt else {
+            write_energy_nan(cdse, cmse, cke, lj);
+            continue;
+        };
+
+        if !ctx.has_bounds {
+            let mut s_dse = 0.0_f64;
+            let mut s_q = 0.0_f64;
+            let mut s_ke = 0.0_f64;
+            for k in 0..nlev {
+                let w = da[k] + db[k] * ps_j;
+                let dse_k = ctx.thermo.cp_dry() * t_col[k] + phi_col[k];
+                s_dse += dse_k * w;
+                if let Some(qc) = q_col {
+                    s_q += qc[k] * w;
+                }
+                if let (Some(uc), Some(vc)) = (u_col, v_col) {
+                    let uk = uc[k];
+                    let vk = vc[k];
+                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
+                }
+            }
+            if ctx.skipna
+                && (!s_dse.is_finite()
+                    || (q_col.is_some() && !s_q.is_finite())
+                    || (ctx.has_ke && !s_ke.is_finite()))
+            {
+                let (d, m, ke_v) = eval_explicit_col_skipna(
+                    t_col,
+                    phi_col,
+                    q_col,
+                    u_col,
+                    v_col,
+                    |k| da[k] + db[k] * ps_j,
+                    ctx.skipna,
+                    ctx.thermo,
+                );
+                write_energy_col(cdse, cmse, cke, lj, d, m, ke_v);
+            } else {
+                write_energy_col(
+                    cdse,
+                    cmse,
+                    cke,
+                    lj,
+                    s_dse / ctx.thermo.g(),
+                    (s_dse + ctx.thermo.lv() * s_q) / ctx.thermo.g(),
+                    s_ke / ctx.thermo.g(),
+                );
+            }
+        } else {
+            let (d, m, ke_v) = eval_explicit_col_skipna(
+                t_col,
+                phi_col,
+                q_col,
+                u_col,
+                v_col,
+                |k| {
+                    let (lo, hi) = ctx.hyb.layer_bounds(k, ps_j);
+                    layer_overlap(lo, hi, et, eb)
+                },
+                ctx.skipna,
+                ctx.thermo,
+            );
+            write_energy_col(cdse, cmse, cke, lj, d, m, ke_v);
+        }
+    }
+}
+
+#[inline(never)]
+fn run_energy_hyb_explicit_strided_tile(
+    ctx: &EnergyHybExplicitCtx<'_>,
+    scratch: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let tile_cols = sd.len();
+    let ps_row = &ctx.ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
+    let base = o * nlev * n_inner + col_start;
+    let da = &ctx.hyb.da;
+    let db = &ctx.hyb.db;
+    let ak = ctx.hyb.ak;
+    let bk = ctx.hyb.bk;
+
+    if !ctx.has_bounds {
+        scratch.acc0[..tile_cols].fill(0.0);
+        scratch.acc1[..tile_cols].fill(0.0);
+        scratch.acc2[..tile_cols].fill(0.0);
+        for k in 0..nlev {
+            let da_k = da[k];
+            let db_k = db[k];
+            let off = base + k * n_inner;
+            let tr = ctx.t.read_slice_f64(off, tile_cols, &mut scratch.buf0);
+            let pr = ctx.phi.read_slice_f64(off, tile_cols, &mut scratch.buf1);
+            for lj in 0..tile_cols {
+                let w = da_k + db_k * ps_row[lj];
+                scratch.acc0[lj] += (ctx.thermo.cp_dry() * tr[lj] + pr[lj]) * w;
+            }
+            if let Some(qs) = ctx.q {
+                let qr = qs.read_slice_f64(off, tile_cols, &mut scratch.buf2);
+                for lj in 0..tile_cols {
+                    let w = da_k + db_k * ps_row[lj];
+                    scratch.acc1[lj] += qr[lj] * w;
+                }
+            }
+            if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
+                let ur = us.read_slice_f64(off, tile_cols, &mut scratch.buf2);
+                let vr = vs.read_slice_f64(off, tile_cols, &mut scratch.buf3);
+                for lj in 0..tile_cols {
+                    let w = da_k + db_k * ps_row[lj];
+                    let uk = ur[lj];
+                    let vk = vr[lj];
+                    scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * w;
+                }
+            }
+        }
+        for lj in 0..tile_cols {
+            if ctx.skipna
+                && (!scratch.acc0[lj].is_finite()
+                    || (sm.is_some() && !scratch.acc1[lj].is_finite())
+                    || (sk.is_some() && !scratch.acc2[lj].is_finite()))
+            {
+                let ps_j = ps_row[lj];
+                let mut sdse = 0.0_f64;
+                let mut smse = 0.0_f64;
+                let mut ske = 0.0_f64;
+                let (mut ad, mut am, mut ak_f) = (false, false, false);
+                for k in 0..nlev {
+                    let idx = (o * nlev + k) * n_inner + col_start + lj;
+                    let w = da[k] + db[k] * ps_j;
+                    let tk = ctx.t.get_f64(idx);
+                    let pk = ctx.phi.get_f64(idx);
+                    if tk.is_finite() && pk.is_finite() {
+                        sdse += (ctx.thermo.cp_dry() * tk + pk) * w;
+                        ad = true;
+                        if let Some(qs) = ctx.q {
+                            let qk = qs.get_f64(idx);
+                            if qk.is_finite() {
+                                smse += (ctx.thermo.cp_dry() * tk + pk + ctx.thermo.lv() * qk) * w;
+                                am = true;
+                            }
+                        }
+                    }
+                    if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
+                        let uk = us.get_f64(idx);
+                        let vk = vs.get_f64(idx);
+                        if uk.is_finite() && vk.is_finite() {
+                            ske += 0.5 * (uk * uk + vk * vk) * w;
+                            ak_f = true;
+                        }
+                    }
+                }
+                write_energy_col(
+                    sd,
+                    sm,
+                    sk,
+                    lj,
+                    if ad { sdse / ctx.thermo.g() } else { f64::NAN },
+                    if am { smse / ctx.thermo.g() } else { f64::NAN },
+                    if ak_f { ske / ctx.thermo.g() } else { f64::NAN },
+                );
+            } else {
+                write_energy_col(
+                    sd,
+                    sm,
+                    sk,
+                    lj,
+                    scratch.acc0[lj] / ctx.thermo.g(),
+                    (scratch.acc0[lj] + ctx.thermo.lv() * scratch.acc1[lj]) / ctx.thermo.g(),
+                    scratch.acc2[lj] / ctx.thermo.g(),
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    // Bounded strided explicit phi
+    for lj in 0..tile_cols {
+        let j = o * n_inner + col_start + lj;
+        let ps_j = ps_row[lj];
+        let Some((et, eb, _)) =
+            resolve_hyb_col_bounds(ctx.hyb, nlev, ps_j, ctx.p_top, ctx.p_bottom, j)
+        else {
+            write_energy_nan(sd, sm, sk, lj);
+            continue;
+        };
+        let mut sdse = 0.0_f64;
+        let mut smse = 0.0_f64;
+        let mut ske = 0.0_f64;
+        let (mut ad, mut am, mut ak_f) = (false, false, false);
+        let (mut nd, mut nm, mut nk) = (false, false, false);
+        let mut any_w = false;
+        for k in 0..nlev {
+            let p0 = ak[k] + bk[k] * ps_j;
+            let p1 = ak[k + 1] + bk[k + 1] * ps_j;
+            let (lo, hi) = if !ctx.hyb.reversed {
+                (p0, p1)
+            } else {
+                (p1, p0)
+            };
+            let w = layer_overlap(lo, hi, et, eb);
+            if w > 0.0 {
+                any_w = true;
+                let idx = (o * nlev + k) * n_inner + col_start + lj;
+                let tk = ctx.t.get_f64(idx);
+                let pk = ctx.phi.get_f64(idx);
+                if tk.is_finite() && pk.is_finite() {
+                    sdse += (ctx.thermo.cp_dry() * tk + pk) * w;
+                    ad = true;
+                    if let Some(qs) = ctx.q {
+                        let qk = qs.get_f64(idx);
+                        if qk.is_finite() {
+                            smse += (ctx.thermo.cp_dry() * tk + pk + ctx.thermo.lv() * qk) * w;
+                            am = true;
+                        } else if !ctx.skipna {
+                            nm = true;
+                        }
+                    }
+                } else if !ctx.skipna {
+                    nd = true;
+                    nm = true;
+                }
+                if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
+                    let uk = us.get_f64(idx);
+                    let vk = vs.get_f64(idx);
+                    if uk.is_finite() && vk.is_finite() {
+                        ske += 0.5 * (uk * uk + vk * vk) * w;
+                        ak_f = true;
+                    } else if !ctx.skipna {
+                        nk = true;
+                    }
+                }
+            }
+        }
+        write_energy_col(
+            sd,
+            sm,
+            sk,
+            lj,
+            if nd || (ctx.skipna && any_w && !ad) {
+                f64::NAN
+            } else {
+                sdse / ctx.thermo.g()
+            },
+            if nm || (ctx.skipna && any_w && !am) {
+                f64::NAN
+            } else {
+                smse / ctx.thermo.g()
+            },
+            if nk || (ctx.skipna && any_w && !ak_f) {
+                f64::NAN
+            } else {
+                ske / ctx.thermo.g()
+            },
+        );
+    }
+    Ok(())
+}
+
+struct EnergyHybHydroCtx<'a> {
+    t: ColSlice<'a>,
+    q: Option<ColSlice<'a>>,
+    u: Option<ColSlice<'a>>,
+    v: Option<ColSlice<'a>>,
+    orog: BoundSpec<'a>,
+    hyb: &'a HybridPrecomp<'a>,
+    ps: &'a [f64],
+    p_top: BoundSpec<'a>,
+    p_bottom: BoundSpec<'a>,
+    has_bounds: bool,
+    skipna: bool,
+    nlev: usize,
+    n_inner: usize,
+    thermo: CustomThermo,
+}
+
+#[inline(never)]
+fn run_energy_hyb_hydro_1d_tile(
+    ctx: &EnergyHybHydroCtx<'_>,
+    sc: &mut EnergyHydro4Scratch,
+    col_start: usize,
+    cdse: &mut ColOutMut<'_>,
+    cmse: &mut Option<ColOutMut<'_>>,
+    cke: &mut Option<ColOutMut<'_>>,
+) {
+    let nlev = ctx.nlev;
+    let ak = ctx.hyb.ak;
+    let bk = ctx.hyb.bk;
+    let tile_cols = cdse.len();
+    let mut lj = 0usize;
+
+    if !ctx.has_bounds && !ctx.hyb.reversed && nlev > 0 {
+        let pure_end = ctx.hyb.n_pure_p;
+        let dyn_start = pure_end.max(1);
+        let ps_check_k = dyn_start.min(nlev);
+
+        while lj + 4 <= tile_cols {
+            let j0 = col_start + lj;
+            let ps4 = [ctx.ps[j0], ctx.ps[j0 + 1], ctx.ps[j0 + 2], ctx.ps[j0 + 3]];
+            let orog4 = [
+                ctx.orog.get(j0).unwrap_or(0.0),
+                ctx.orog.get(j0 + 1).unwrap_or(0.0),
+                ctx.orog.get(j0 + 2).unwrap_or(0.0),
+                ctx.orog.get(j0 + 3).unwrap_or(0.0),
+            ];
+            let min_pt = (0..4)
+                .map(|m| ak[ps_check_k] + bk[ps_check_k] * ps4[m])
+                .fold(f64::INFINITY, f64::min);
+
+            if orog4.iter().all(|v| v.is_finite()) && min_pt > 1.0e-290 {
+                let mut phi_bot = orog4;
+                let mut s_dse = [0.0_f64; 4];
+                let mut s_q = [0.0_f64; 4];
+                let mut s_ke = [0.0_f64; 4];
+
+                let off0 = j0 * nlev;
+                let (t0, t1, t2, t3) = ctx.t.read_4cols_f64(off0, nlev, &mut sc.t4);
+                let qs = ctx.q.map(|s| s.read_4cols_f64(off0, nlev, &mut sc.q4));
+                let uvs = match (ctx.u, ctx.v) {
+                    (Some(us), Some(vs)) => {
+                        let (u0, u1, u2, u3) = us.read_4cols_f64(off0, nlev, &mut sc.u4);
+                        let (v0, v1, v2, v3) = vs.read_4cols_f64(off0, nlev, &mut sc.v4);
+                        Some((u0, u1, u2, u3, v0, v1, v2, v3))
+                    }
+                    _ => None,
+                };
+
+                for k in (dyn_start..nlev).rev() {
+                    let a0 = ak[k];
+                    let b0 = bk[k];
+                    let a1 = ak[k + 1];
+                    let b1 = bk[k + 1];
+                    let pt = [
+                        a0 + b0 * ps4[0],
+                        a0 + b0 * ps4[1],
+                        a0 + b0 * ps4[2],
+                        a0 + b0 * ps4[3],
+                    ];
+                    let pb = [
+                        a1 + b1 * ps4[0],
+                        a1 + b1 * ps4[1],
+                        a1 + b1 * ps4[2],
+                        a1 + b1 * ps4[3],
+                    ];
+                    let dp = [pb[0] - pt[0], pb[1] - pt[1], pb[2] - pt[2], pb[3] - pt[3]];
+                    let lnpr =
+                        fast_ln_f64x4([pb[0] / pt[0], pb[1] / pt[1], pb[2] / pt[2], pb[3] / pt[3]]);
+                    let tk = [t0[k], t1[k], t2[k], t3[k]];
+                    let qk = match qs {
+                        Some((q0, q1, q2, q3)) => [q0[k], q1[k], q2[k], q3[k]],
+                        None => [0.0; 4],
+                    };
+                    for m in 0..4 {
+                        let alph = 1.0 - (pt[m] / dp[m]) * lnpr[m];
+                        let r_moist = if qs.is_some() {
+                            ctx.thermo.r_moist(qk[m])
+                        } else {
+                            ctx.thermo.rd()
+                        };
+                        let rt = r_moist * tk[m];
+                        let phi_k = phi_bot[m] + alph * rt;
+                        phi_bot[m] += rt * lnpr[m];
+                        s_dse[m] += (ctx.thermo.cp_dry() * tk[m] + phi_k) * dp[m];
+                        if qs.is_some() {
+                            s_q[m] += qk[m] * dp[m];
+                        }
+                    }
+                    if let Some((u0, u1, u2, u3, v0, v1, v2, v3)) = uvs {
+                        let uk = [u0[k], u1[k], u2[k], u3[k]];
+                        let vk = [v0[k], v1[k], v2[k], v3[k]];
+                        for m in 0..4 {
+                            s_ke[m] += 0.5 * (uk[m] * uk[m] + vk[m] * vk[m]) * dp[m];
+                        }
+                    }
+                }
+
+                if pure_end == 0 {
+                    let a0 = ak[0];
+                    let b0 = bk[0];
+                    let a1 = ak[1];
+                    let b1 = bk[1];
+                    for m in 0..4 {
+                        let pt = a0 + b0 * ps4[m];
+                        let pb = a1 + b1 * ps4[m];
+                        let dp = pb - pt;
+                        let (_lnpr, alph) = eval_gphpre_layer_fast(
+                            pt,
+                            pb,
+                            true,
+                            ctx.hyb.has_zero_top,
+                            ctx.thermo.top_pressure(),
+                        );
+                        let tkm = match m {
+                            0 => t0[0],
+                            1 => t1[0],
+                            2 => t2[0],
+                            _ => t3[0],
+                        };
+                        let qkm = match qs {
+                            Some((q0, q1, q2, q3)) => match m {
+                                0 => q0[0],
+                                1 => q1[0],
+                                2 => q2[0],
+                                _ => q3[0],
+                            },
+                            None => 0.0,
+                        };
+                        let r_moist = if qs.is_some() {
+                            ctx.thermo.r_moist(qkm)
+                        } else {
+                            ctx.thermo.rd()
+                        };
+                        let phi_k = phi_bot[m] + alph * r_moist * tkm;
+                        s_dse[m] += (ctx.thermo.cp_dry() * tkm + phi_k) * dp;
+                        if qs.is_some() {
+                            s_q[m] += qkm * dp;
+                        }
+                        if let Some((u0, u1, u2, u3, v0, v1, v2, v3)) = uvs {
+                            let ukm = match m {
+                                0 => u0[0],
+                                1 => u1[0],
+                                2 => u2[0],
+                                _ => u3[0],
+                            };
+                            let vkm = match m {
+                                0 => v0[0],
+                                1 => v1[0],
+                                2 => v2[0],
+                                _ => v3[0],
+                            };
+                            s_ke[m] += 0.5 * (ukm * ukm + vkm * vkm) * dp;
+                        }
+                    }
+                } else {
+                    for k in (0..pure_end).rev() {
+                        let dp = ctx.hyb.prefix_dp[k];
+                        let lnpr = ctx.hyb.prefix_lnpr[k];
+                        let alph = ctx.hyb.prefix_alph[k];
+                        let tk = [t0[k], t1[k], t2[k], t3[k]];
+                        let qk = match qs {
+                            Some((q0, q1, q2, q3)) => [q0[k], q1[k], q2[k], q3[k]],
+                            None => [0.0; 4],
+                        };
+                        for m in 0..4 {
+                            let r_moist = if qs.is_some() {
+                                ctx.thermo.r_moist(qk[m])
+                            } else {
+                                ctx.thermo.rd()
+                            };
+                            let rt = r_moist * tk[m];
+                            let phi_k = phi_bot[m] + alph * rt;
+                            phi_bot[m] += rt * lnpr;
+                            s_dse[m] += (ctx.thermo.cp_dry() * tk[m] + phi_k) * dp;
+                            if qs.is_some() {
+                                s_q[m] += qk[m] * dp;
+                            }
+                        }
+                        if let Some((u0, u1, u2, u3, v0, v1, v2, v3)) = uvs {
+                            let uk = [u0[k], u1[k], u2[k], u3[k]];
+                            let vk = [v0[k], v1[k], v2[k], v3[k]];
+                            for m in 0..4 {
+                                s_ke[m] += 0.5 * (uk[m] * uk[m] + vk[m] * vk[m]) * dp;
+                            }
+                        }
+                    }
+                }
+
+                for m in 0..4 {
+                    let finite_ok = s_dse[m].is_finite()
+                        && (cmse.is_none() || s_q[m].is_finite())
+                        && (cke.is_none() || s_ke[m].is_finite());
+                    if finite_ok {
+                        write_energy_col(
+                            cdse,
+                            cmse,
+                            cke,
+                            lj + m,
+                            s_dse[m] / ctx.thermo.g(),
+                            (s_dse[m] + ctx.thermo.lv() * s_q[m]) / ctx.thermo.g(),
+                            s_ke[m] / ctx.thermo.g(),
+                        );
+                    } else {
+                        eval_hybrid_hydrostatic_1d_scalar(
+                            col_start + lj + m,
+                            lj + m,
+                            ctx.t,
+                            ctx.q,
+                            ctx.u,
+                            ctx.v,
+                            ctx.orog,
+                            ctx.hyb,
+                            ctx.ps,
+                            ctx.p_top,
+                            ctx.p_bottom,
+                            ctx.has_bounds,
+                            ctx.skipna,
+                            nlev,
+                            cdse,
+                            cmse,
+                            cke,
+                            ctx.thermo,
+                        );
+                    }
+                }
+                lj += 4;
+                continue;
+            }
+
+            for m in 0..4 {
+                eval_hybrid_hydrostatic_1d_scalar(
+                    col_start + lj + m,
+                    lj + m,
+                    ctx.t,
+                    ctx.q,
+                    ctx.u,
+                    ctx.v,
+                    ctx.orog,
+                    ctx.hyb,
+                    ctx.ps,
+                    ctx.p_top,
+                    ctx.p_bottom,
+                    ctx.has_bounds,
+                    ctx.skipna,
+                    nlev,
+                    cdse,
+                    cmse,
+                    cke,
+                    ctx.thermo,
+                );
+            }
+            lj += 4;
+        }
+    }
+
+    while lj < tile_cols {
+        eval_hybrid_hydrostatic_1d_scalar(
+            col_start + lj,
+            lj,
+            ctx.t,
+            ctx.q,
+            ctx.u,
+            ctx.v,
+            ctx.orog,
+            ctx.hyb,
+            ctx.ps,
+            ctx.p_top,
+            ctx.p_bottom,
+            ctx.has_bounds,
+            ctx.skipna,
+            nlev,
+            cdse,
+            cmse,
+            cke,
+            ctx.thermo,
+        );
+        lj += 1;
+    }
+}
+
+#[inline(never)]
+fn run_energy_hyb_hydro_strided_tile(
+    ctx: &EnergyHybHydroCtx<'_>,
+    scratch: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let tile_cols = sd.len();
+    let ps_row = &ctx.ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
+    let ak = ctx.hyb.ak;
+    let bk = ctx.hyb.bk;
+
+    for lj in 0..tile_cols {
+        let j = o * n_inner + col_start + lj;
+        let orog_j = ctx.orog.get(j).unwrap_or(0.0);
+        scratch.phi_bot[lj] = orog_j;
+        scratch.acc0[lj] = 0.0;
+        scratch.acc1[lj] = 0.0;
+        scratch.acc2[lj] = 0.0;
+
+        if !orog_j.is_finite() {
+            scratch.col_valid[lj] = false;
+            continue;
+        }
+        if ctx.has_bounds {
+            let ps_j = ps_row[lj];
+            if let Some((et, eb, _)) =
+                resolve_hyb_col_bounds(ctx.hyb, nlev, ps_j, ctx.p_top, ctx.p_bottom, j)
+            {
+                scratch.et_tile[lj] = et;
+                scratch.eb_tile[lj] = eb;
+                scratch.col_valid[lj] = true;
+            } else {
+                scratch.col_valid[lj] = false;
+            }
+        } else {
+            scratch.et_tile[lj] = 0.0;
+            scratch.eb_tile[lj] = f64::INFINITY;
+            scratch.col_valid[lj] = true;
+        }
+    }
+
+    let base = o * nlev * n_inner + col_start;
+    let step_k = |k: usize, scratch: &mut IntegralScratch| {
+        let off = base + k * n_inner;
+        let tr = ctx.t.read_slice_f64(off, tile_cols, &mut scratch.buf0);
+        let qr = ctx
+            .q
+            .map(|qs| qs.read_slice_f64(off, tile_cols, &mut scratch.buf1));
+        let ur = ctx
+            .u
+            .map(|us| us.read_slice_f64(off, tile_cols, &mut scratch.buf2));
+        let vr = ctx
+            .v
+            .map(|vs| vs.read_slice_f64(off, tile_cols, &mut scratch.buf3));
+        let is_top = if !ctx.hyb.reversed {
+            k == 0
+        } else {
+            k == nlev - 1
+        };
+
+        if !ctx.hyb.reversed && k < ctx.hyb.n_pure_p {
+            let dp = ctx.hyb.prefix_dp[k];
+            let lnpr = ctx.hyb.prefix_lnpr[k];
+            let alph = ctx.hyb.prefix_alph[k];
+            let p_t = ak[k];
+            let p_b = ak[k + 1];
+            for lj in 0..tile_cols {
+                if !scratch.col_valid[lj] {
+                    continue;
+                }
+                let tk = tr[lj];
+                let qk = qr.map_or(0.0, |r| r[lj]);
+                let r_moist = if qr.is_some() {
+                    ctx.thermo.r_moist(qk)
+                } else {
+                    ctx.thermo.rd()
+                };
+                let rt = r_moist * tk;
+                let phi_k = scratch.phi_bot[lj] + alph * rt;
+                scratch.phi_bot[lj] += rt * lnpr;
+                let w = if ctx.has_bounds {
+                    layer_overlap(p_t, p_b, scratch.et_tile[lj], scratch.eb_tile[lj])
+                } else {
+                    dp
+                };
+                if w > 0.0 {
+                    scratch.acc0[lj] += (ctx.thermo.cp_dry() * tk + phi_k) * w;
+                    if qr.is_some() {
+                        scratch.acc1[lj] += qk * w;
+                    }
+                    if let (Some(u_r), Some(v_r)) = (ur, vr) {
+                        let uk = u_r[lj];
+                        let vk = v_r[lj];
+                        scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * w;
+                    }
+                }
+            }
+        } else {
+            let a0 = ak[k];
+            let b0 = bk[k];
+            let a1 = ak[k + 1];
+            let b1 = bk[k + 1];
+            for lj in 0..tile_cols {
+                if !scratch.col_valid[lj] {
+                    continue;
+                }
+                let ps_j = ps_row[lj];
+                let p0 = a0 + b0 * ps_j;
+                let p1 = a1 + b1 * ps_j;
+                let (p_t, p_b) = if !ctx.hyb.reversed {
+                    (p0, p1)
+                } else {
+                    (p1, p0)
+                };
+                let dp = p_b - p_t;
+                let (lnpr, alph) = eval_gphpre_layer_fast(
+                    p_t,
+                    p_b,
+                    is_top,
+                    ctx.hyb.has_zero_top,
+                    ctx.thermo.top_pressure(),
+                );
+                let tk = tr[lj];
+                let qk = qr.map_or(0.0, |r| r[lj]);
+                let r_moist = if qr.is_some() {
+                    ctx.thermo.r_moist(qk)
+                } else {
+                    ctx.thermo.rd()
+                };
+                let rt = r_moist * tk;
+                let phi_k = scratch.phi_bot[lj] + alph * rt;
+                scratch.phi_bot[lj] += rt * lnpr;
+                let w = if ctx.has_bounds {
+                    layer_overlap(p_t, p_b, scratch.et_tile[lj], scratch.eb_tile[lj])
+                } else {
+                    dp
+                };
+                if w > 0.0 {
+                    scratch.acc0[lj] += (ctx.thermo.cp_dry() * tk + phi_k) * w;
+                    if qr.is_some() {
+                        scratch.acc1[lj] += qk * w;
+                    }
+                    if let (Some(u_r), Some(v_r)) = (ur, vr) {
+                        let uk = u_r[lj];
+                        let vk = v_r[lj];
+                        scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * w;
+                    }
+                }
+            }
+        }
+    };
+
+    if !ctx.hyb.reversed {
+        for k in (0..nlev).rev() {
+            step_k(k, scratch);
+        }
+    } else {
+        for k in 0..nlev {
+            step_k(k, scratch);
+        }
+    }
+
+    for lj in 0..tile_cols {
+        if !scratch.col_valid[lj] {
+            write_energy_nan(sd, sm, sk, lj);
+            continue;
+        }
+        if ctx.skipna
+            && (!scratch.acc0[lj].is_finite()
+                || (sm.is_some() && !scratch.acc1[lj].is_finite())
+                || (sk.is_some() && !scratch.acc2[lj].is_finite()))
+        {
+            let j = o * n_inner + col_start + lj;
+            let ps_j = ps_row[lj];
+            let mut phi_bot = ctx.orog.get(j).unwrap_or(0.0);
+            let (mut sdse, mut smse, mut ske) = (0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut ad, mut am, mut ak_f) = (false, false, false);
+            let mut any_w = false;
+            let mut step_skip = |k: usize| {
+                let idx = (o * nlev + k) * n_inner + col_start + lj;
+                let (p_t, p_b) = ctx.hyb.layer_bounds(k, ps_j);
+                let is_top = if !ctx.hyb.reversed {
+                    k == 0
+                } else {
+                    k == nlev - 1
+                };
+                let (lnpr, alph) = eval_gphpre_layer_fast(
+                    p_t,
+                    p_b,
+                    is_top,
+                    ctx.hyb.has_zero_top,
+                    ctx.thermo.top_pressure(),
+                );
+                let tk = ctx.t.get_f64(idx);
+                let qk = ctx.q.map_or(0.0, |qs| qs.get_f64(idx));
+                let r_moist = if ctx.q.is_some() && qk.is_finite() {
+                    ctx.thermo.r_moist(qk)
+                } else {
+                    ctx.thermo.rd()
+                };
+                let phi_k = if tk.is_finite() {
+                    let rt = r_moist * tk;
+                    let pk = phi_bot + alph * rt;
+                    phi_bot += rt * lnpr;
+                    pk
+                } else {
+                    f64::NAN
+                };
+                let w = if ctx.has_bounds {
+                    layer_overlap(p_t, p_b, scratch.et_tile[lj], scratch.eb_tile[lj])
+                } else {
+                    p_b - p_t
+                };
+                if w > 0.0 {
+                    any_w = true;
+                    if tk.is_finite() && phi_k.is_finite() {
+                        sdse += (ctx.thermo.cp_dry() * tk + phi_k) * w;
+                        ad = true;
+                        if let Some(qs) = ctx.q {
+                            let qv = qs.get_f64(idx);
+                            if qv.is_finite() {
+                                smse +=
+                                    (ctx.thermo.cp_dry() * tk + phi_k + ctx.thermo.lv() * qv) * w;
+                                am = true;
+                            }
+                        }
+                    }
+                    if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
+                        let uk = us.get_f64(idx);
+                        let vk = vs.get_f64(idx);
+                        if uk.is_finite() && vk.is_finite() {
+                            ske += 0.5 * (uk * uk + vk * vk) * w;
+                            ak_f = true;
+                        }
+                    }
+                }
+            };
+            if !ctx.hyb.reversed {
+                for k in (0..nlev).rev() {
+                    step_skip(k);
+                }
+            } else {
+                for k in 0..nlev {
+                    step_skip(k);
+                }
+            }
+            write_energy_col(
+                sd,
+                sm,
+                sk,
+                lj,
+                if any_w && !ad {
+                    f64::NAN
+                } else {
+                    sdse / ctx.thermo.g()
+                },
+                if any_w && !am {
+                    f64::NAN
+                } else {
+                    smse / ctx.thermo.g()
+                },
+                if any_w && !ak_f {
+                    f64::NAN
+                } else {
+                    ske / ctx.thermo.g()
+                },
+            );
+        } else {
+            write_energy_col(
+                sd,
+                sm,
+                sk,
+                lj,
+                scratch.acc0[lj] / ctx.thermo.g(),
+                (scratch.acc0[lj] + ctx.thermo.lv() * scratch.acc1[lj]) / ctx.thermo.g(),
+                scratch.acc2[lj] / ctx.thermo.g(),
+            );
+        }
+    }
+    Ok(())
+}
+
+struct EnergyP1dFastCtx<'a> {
+    t: ColSlice<'a>,
+    q: Option<ColSlice<'a>>,
+    phi: Option<ColSlice<'a>>,
+    u: Option<ColSlice<'a>>,
+    v: Option<ColSlice<'a>>,
+    orog: BoundSpec<'a>,
+    weights: &'a [f64],
+    lnpr: &'a [f64],
+    alph: &'a [f64],
+    reversed: bool,
+    k_start: usize,
+    k_end: usize,
+    skipna: bool,
+    nlev: usize,
+    n_inner: usize,
+    thermo: CustomThermo,
+}
+
+#[inline(never)]
+fn run_energy_p1d_fast_explicit_1d_tile(
+    ctx: &EnergyP1dFastCtx<'_>,
+    sc: &mut IntegralScratch,
+    col_start: usize,
+    cdse: &mut ColOutMut<'_>,
+    cmse: &mut Option<ColOutMut<'_>>,
+    cke: &mut Option<ColOutMut<'_>>,
+) {
+    let nlev = ctx.nlev;
+    let phi_slice = ctx.phi.expect("phi slice");
+    for lj in 0..cdse.len() {
+        let j = col_start + lj;
+        let off = j * nlev;
+        let tc = ctx.t.read_slice_f64(off, nlev, &mut sc.buf0);
+        let pc = phi_slice.read_slice_f64(off, nlev, &mut sc.buf1);
+        let qc = ctx.q.map(|s| s.read_slice_f64(off, nlev, &mut sc.buf2));
+        let uc = ctx.u.map(|s| s.read_slice_f64(off, nlev, &mut sc.buf3));
+        let vc = ctx.v.map(|s| s.read_slice_f64(off, nlev, &mut sc.buf4));
+
+        let (mut s_dse, mut s_q, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for k in ctx.k_start..ctx.k_end {
+            let w = ctx.weights[k];
+            s_dse += (ctx.thermo.cp_dry() * tc[k] + pc[k]) * w;
+            if let Some(qcol) = qc {
+                s_q += qcol[k] * w;
+            }
+            if let (Some(ucol), Some(vcol)) = (uc, vc) {
+                let uk = ucol[k];
+                let vk = vcol[k];
+                s_ke += 0.5 * (uk * uk + vk * vk) * w;
+            }
+        }
+        let ok = s_dse.is_finite()
+            && (cmse.is_none() || s_q.is_finite())
+            && (cke.is_none() || s_ke.is_finite());
+        if ok {
+            write_energy_col(
+                cdse,
+                cmse,
+                cke,
+                lj,
+                s_dse / ctx.thermo.g(),
+                (s_dse + ctx.thermo.lv() * s_q) / ctx.thermo.g(),
+                s_ke / ctx.thermo.g(),
+            );
+        } else {
+            eval_energy_1d_explicit_exact(
+                ctx.t,
+                ctx.q,
+                phi_slice,
+                ctx.u,
+                ctx.v,
+                ctx.weights,
+                ctx.k_start,
+                ctx.k_end,
+                ctx.skipna,
+                0,
+                nlev,
+                1,
+                col_start,
+                lj,
+                cdse,
+                cmse,
+                cke,
+                ctx.thermo,
+            );
+        }
+    }
+}
+
+#[inline(never)]
+fn run_energy_p1d_fast_explicit_strided_tile(
+    ctx: &EnergyP1dFastCtx<'_>,
+    scratch: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let phi_slice = ctx.phi.expect("phi slice");
+    let tile_cols = sd.len();
+    scratch.acc0[..tile_cols].fill(0.0);
+    scratch.acc1[..tile_cols].fill(0.0);
+    scratch.acc2[..tile_cols].fill(0.0);
+    let base = o * nlev * n_inner + col_start;
+    for (k, &wk) in ctx
+        .weights
+        .iter()
+        .enumerate()
+        .take(ctx.k_end)
+        .skip(ctx.k_start)
+    {
+        if wk == 0.0 {
+            continue;
+        }
+        let off = base + k * n_inner;
+        let tr = ctx.t.read_slice_f64(off, tile_cols, &mut scratch.buf0);
+        let pr = phi_slice.read_slice_f64(off, tile_cols, &mut scratch.buf1);
+        for lj in 0..tile_cols {
+            scratch.acc0[lj] += (ctx.thermo.cp_dry() * tr[lj] + pr[lj]) * wk;
+        }
+        if let Some(qs) = ctx.q {
+            let qr = qs.read_slice_f64(off, tile_cols, &mut scratch.buf2);
+            for lj in 0..tile_cols {
+                scratch.acc1[lj] += qr[lj] * wk;
+            }
+        }
+        if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
+            let ur = us.read_slice_f64(off, tile_cols, &mut scratch.buf2);
+            let vr = vs.read_slice_f64(off, tile_cols, &mut scratch.buf3);
+            for lj in 0..tile_cols {
+                let uk = ur[lj];
+                let vk = vr[lj];
+                scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * wk;
+            }
+        }
+    }
+    for lj in 0..tile_cols {
+        let ok = scratch.acc0[lj].is_finite()
+            && (sm.is_none() || scratch.acc1[lj].is_finite())
+            && (sk.is_none() || scratch.acc2[lj].is_finite());
+        if ok {
+            write_energy_col(
+                sd,
+                sm,
+                sk,
+                lj,
+                scratch.acc0[lj] / ctx.thermo.g(),
+                (scratch.acc0[lj] + ctx.thermo.lv() * scratch.acc1[lj]) / ctx.thermo.g(),
+                scratch.acc2[lj] / ctx.thermo.g(),
+            );
+        } else {
+            eval_energy_1d_explicit_exact(
+                ctx.t,
+                ctx.q,
+                phi_slice,
+                ctx.u,
+                ctx.v,
+                ctx.weights,
+                ctx.k_start,
+                ctx.k_end,
+                ctx.skipna,
+                o,
+                nlev,
+                n_inner,
+                col_start,
+                lj,
+                sd,
+                sm,
+                sk,
+                ctx.thermo,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_energy_p1d_fast_hydro_1d_tile(
+    ctx: &EnergyP1dFastCtx<'_>,
+    sc: &mut EnergyHydro4Scratch,
+    col_start: usize,
+    cdse: &mut ColOutMut<'_>,
+    cmse: &mut Option<ColOutMut<'_>>,
+    cke: &mut Option<ColOutMut<'_>>,
+) {
+    let nlev = ctx.nlev;
+    let tile_cols = cdse.len();
+    let mut lj = 0usize;
+    while lj + 4 <= tile_cols {
+        let j0 = col_start + lj;
+        let orog4 = [
+            ctx.orog.get(j0).unwrap_or(0.0),
+            ctx.orog.get(j0 + 1).unwrap_or(0.0),
+            ctx.orog.get(j0 + 2).unwrap_or(0.0),
+            ctx.orog.get(j0 + 3).unwrap_or(0.0),
+        ];
+        if orog4.iter().all(|v| v.is_finite()) {
+            let mut phi_bot = orog4;
+            let mut s_dse = [0.0_f64; 4];
+            let mut s_q = [0.0_f64; 4];
+            let mut s_ke = [0.0_f64; 4];
+            let off0 = j0 * nlev;
+            let (t0, t1, t2, t3) = ctx.t.read_4cols_f64(off0, nlev, &mut sc.t4);
+            let qs = ctx.q.map(|s| s.read_4cols_f64(off0, nlev, &mut sc.q4));
+            let uvs = match (ctx.u, ctx.v) {
+                (Some(us), Some(vs)) => {
+                    let (u0, u1, u2, u3) = us.read_4cols_f64(off0, nlev, &mut sc.u4);
+                    let (v0, v1, v2, v3) = vs.read_4cols_f64(off0, nlev, &mut sc.v4);
+                    Some((u0, u1, u2, u3, v0, v1, v2, v3))
+                }
+                _ => None,
+            };
+
+            let mut step_k = |k: usize| {
+                let wk = ctx.weights[k];
+                let lk = ctx.lnpr[k];
+                let ak = ctx.alph[k];
+                let tk = [t0[k], t1[k], t2[k], t3[k]];
+                let qk = match qs {
+                    Some((q0, q1, q2, q3)) => [q0[k], q1[k], q2[k], q3[k]],
+                    None => [0.0; 4],
+                };
+                if wk > 0.0 {
+                    for m in 0..4 {
+                        let r_moist = if qs.is_some() {
+                            ctx.thermo.r_moist(qk[m])
+                        } else {
+                            ctx.thermo.rd()
+                        };
+                        let rt = r_moist * tk[m];
+                        let phi_k = phi_bot[m] + ak * rt;
+                        phi_bot[m] += rt * lk;
+                        s_dse[m] += (ctx.thermo.cp_dry() * tk[m] + phi_k) * wk;
+                        if qs.is_some() {
+                            s_q[m] += qk[m] * wk;
+                        }
+                    }
+                    if let Some((u0, u1, u2, u3, v0, v1, v2, v3)) = uvs {
+                        let uk = [u0[k], u1[k], u2[k], u3[k]];
+                        let vk = [v0[k], v1[k], v2[k], v3[k]];
+                        for m in 0..4 {
+                            s_ke[m] += 0.5 * (uk[m] * uk[m] + vk[m] * vk[m]) * wk;
+                        }
+                    }
+                } else {
+                    for m in 0..4 {
+                        let r_moist = if qs.is_some() {
+                            ctx.thermo.r_moist(qk[m])
+                        } else {
+                            ctx.thermo.rd()
+                        };
+                        phi_bot[m] += r_moist * tk[m] * lk;
+                    }
+                }
+            };
+            if !ctx.reversed {
+                for k in (0..nlev).rev() {
+                    step_k(k);
+                }
+            } else {
+                for k in 0..nlev {
+                    step_k(k);
+                }
+            }
+
+            for m in 0..4 {
+                let ok = s_dse[m].is_finite()
+                    && (cmse.is_none() || s_q[m].is_finite())
+                    && (cke.is_none() || s_ke[m].is_finite());
+                if ok {
+                    write_energy_col(
+                        cdse,
+                        cmse,
+                        cke,
+                        lj + m,
+                        s_dse[m] / ctx.thermo.g(),
+                        (s_dse[m] + ctx.thermo.lv() * s_q[m]) / ctx.thermo.g(),
+                        s_ke[m] / ctx.thermo.g(),
+                    );
+                } else {
+                    eval_energy_1d_hydro_exact(
+                        ctx.t,
+                        ctx.q,
+                        ctx.u,
+                        ctx.v,
+                        ctx.orog,
+                        ctx.weights,
+                        ctx.lnpr,
+                        ctx.alph,
+                        ctx.reversed,
+                        ctx.skipna,
+                        0,
+                        nlev,
+                        1,
+                        col_start,
+                        lj + m,
+                        cdse,
+                        cmse,
+                        cke,
+                        ctx.thermo,
+                    );
+                }
+            }
+            lj += 4;
+            continue;
+        }
+        for m in 0..4 {
+            eval_energy_1d_hydro_exact(
+                ctx.t,
+                ctx.q,
+                ctx.u,
+                ctx.v,
+                ctx.orog,
+                ctx.weights,
+                ctx.lnpr,
+                ctx.alph,
+                ctx.reversed,
+                ctx.skipna,
+                0,
+                nlev,
+                1,
+                col_start,
+                lj + m,
+                cdse,
+                cmse,
+                cke,
+                ctx.thermo,
+            );
+        }
+        lj += 4;
+    }
+    while lj < tile_cols {
+        eval_energy_1d_hydro_exact(
+            ctx.t,
+            ctx.q,
+            ctx.u,
+            ctx.v,
+            ctx.orog,
+            ctx.weights,
+            ctx.lnpr,
+            ctx.alph,
+            ctx.reversed,
+            ctx.skipna,
+            0,
+            nlev,
+            1,
+            col_start,
+            lj,
+            cdse,
+            cmse,
+            cke,
+            ctx.thermo,
+        );
+        lj += 1;
+    }
+}
+
+#[inline(never)]
+fn run_energy_p1d_fast_hydro_strided_tile(
+    ctx: &EnergyP1dFastCtx<'_>,
+    scratch: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let tile_cols = sd.len();
+    for lj in 0..tile_cols {
+        let j = o * n_inner + col_start + lj;
+        let orog_j = ctx.orog.get(j).unwrap_or(0.0);
+        scratch.phi_bot[lj] = orog_j;
+        scratch.acc0[lj] = 0.0;
+        scratch.acc1[lj] = 0.0;
+        scratch.acc2[lj] = 0.0;
+        scratch.col_valid[lj] = orog_j.is_finite();
+    }
+    let base = o * nlev * n_inner + col_start;
+    let step_k = |k: usize, scratch: &mut IntegralScratch| {
+        let off = base + k * n_inner;
+        let tr = ctx.t.read_slice_f64(off, tile_cols, &mut scratch.buf0);
+        let qr = ctx
+            .q
+            .map(|qs| qs.read_slice_f64(off, tile_cols, &mut scratch.buf1));
+        let wk = ctx.weights[k];
+        let lk = ctx.lnpr[k];
+        let ak = ctx.alph[k];
+        if wk > 0.0 {
+            for lj in 0..tile_cols {
+                let tk = tr[lj];
+                let qk = qr.map_or(0.0, |r| r[lj]);
+                let r_moist = if qr.is_some() {
+                    ctx.thermo.r_moist(qk)
+                } else {
+                    ctx.thermo.rd()
+                };
+                let rt = r_moist * tk;
+                let phi_k = scratch.phi_bot[lj] + ak * rt;
+                scratch.phi_bot[lj] += rt * lk;
+                scratch.acc0[lj] += (ctx.thermo.cp_dry() * tk + phi_k) * wk;
+                if qr.is_some() {
+                    scratch.acc1[lj] += qk * wk;
+                }
+            }
+            if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
+                let ur = us.read_slice_f64(off, tile_cols, &mut scratch.buf2);
+                let vr = vs.read_slice_f64(off, tile_cols, &mut scratch.buf3);
+                for lj in 0..tile_cols {
+                    let uk = ur[lj];
+                    let vk = vr[lj];
+                    scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * wk;
+                }
+            }
+        } else {
+            for lj in 0..tile_cols {
+                let tk = tr[lj];
+                let qk = qr.map_or(0.0, |r| r[lj]);
+                let r_moist = if qr.is_some() {
+                    ctx.thermo.r_moist(qk)
+                } else {
+                    ctx.thermo.rd()
+                };
+                scratch.phi_bot[lj] += r_moist * tk * lk;
+            }
+        }
+    };
+    if !ctx.reversed {
+        for k in (0..nlev).rev() {
+            step_k(k, scratch);
+        }
+    } else {
+        for k in 0..nlev {
+            step_k(k, scratch);
+        }
+    }
+
+    for lj in 0..tile_cols {
+        let ok = scratch.col_valid[lj]
+            && scratch.acc0[lj].is_finite()
+            && (sm.is_none() || scratch.acc1[lj].is_finite())
+            && (sk.is_none() || scratch.acc2[lj].is_finite());
+        if ok {
+            write_energy_col(
+                sd,
+                sm,
+                sk,
+                lj,
+                scratch.acc0[lj] / ctx.thermo.g(),
+                (scratch.acc0[lj] + ctx.thermo.lv() * scratch.acc1[lj]) / ctx.thermo.g(),
+                scratch.acc2[lj] / ctx.thermo.g(),
+            );
+        } else {
+            eval_energy_1d_hydro_exact(
+                ctx.t,
+                ctx.q,
+                ctx.u,
+                ctx.v,
+                ctx.orog,
+                ctx.weights,
+                ctx.lnpr,
+                ctx.alph,
+                ctx.reversed,
+                ctx.skipna,
+                o,
+                nlev,
+                n_inner,
+                col_start,
+                lj,
+                sd,
+                sm,
+                sk,
+                ctx.thermo,
+            );
+        }
+    }
+    Ok(())
+}
+
+struct EnergyPressureGenCtx<'a> {
+    t: ColSlice<'a>,
+    q: Option<ColSlice<'a>>,
+    phi: Option<ColSlice<'a>>,
+    u: Option<ColSlice<'a>>,
+    v: Option<ColSlice<'a>>,
+    orog: BoundSpec<'a>,
+    p1d_opt: Option<&'a Pressure1D>,
+    p_nd: ColSlice<'a>,
+    is_full: bool,
+    p_nlev: usize,
+    ps: Option<&'a [f64]>,
+    p_top: BoundSpec<'a>,
+    p_bottom: BoundSpec<'a>,
+    has_bounds: bool,
+    skipna: bool,
+    nlev: usize,
+    n_inner: usize,
+    thermo: CustomThermo,
+}
+
+#[inline(never)]
+fn run_energy_pressure_gen_tile(
+    ctx: &EnergyPressureGenCtx<'_>,
+    scratch: &mut IntegralScratch,
+    o: usize,
+    col_start: usize,
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let n_inner = ctx.n_inner;
+    let p_nlev = ctx.p_nlev;
+    let tile_cols = sd.len();
+
+    for lj in 0..tile_cols {
+        let j = o * n_inner + col_start + lj;
+        let ps_j = ctx.ps.map(|s| s[j]);
+
+        let (p_lo_slice, p_hi_slice, reversed): (&[f64], &[f64], bool) = if let Some(p1d) =
+            ctx.p1d_opt
+        {
+            (&p1d.p_lo, &p1d.p_hi, p1d.reversed)
+        } else {
+            let p_col: &[f64] = if n_inner == 1 {
+                ctx.p_nd
+                    .read_slice_f64(j * p_nlev, p_nlev, &mut scratch.buf3)
+            } else {
+                for k in 0..p_nlev {
+                    scratch.p_col_tmp[k] = ctx
+                        .p_nd
+                        .get_f64((o * p_nlev + k) * n_inner + col_start + lj);
+                }
+                &scratch.p_col_tmp
+            };
+            let status = if ctx.is_full {
+                prepare_nd_full_col(p_col, nlev, ctx.skipna, &mut scratch.nd)?
+            } else {
+                prepare_nd_half_col(p_col, nlev, ctx.skipna, &mut scratch.nd)?
+            };
+            match status {
+                NdColStatus::AllMasked => {
+                    write_energy_nan(sd, sm, sk, lj);
+                    continue;
+                }
+                NdColStatus::AllValid { reversed } | NdColStatus::HasMaskedLayers { reversed } => {
+                    (&scratch.nd.p_lo, &scratch.nd.p_hi, reversed)
+                }
+            }
+        };
+
+        let (mut col_top, mut col_bot) = (f64::INFINITY, 0.0_f64);
+        let mut bottom_k = nlev;
+        for k in 0..nlev {
+            let lo = p_lo_slice[k];
+            let hi = p_hi_slice[k];
+            if lo.is_finite() && hi.is_finite() {
+                if lo < col_top {
+                    col_top = lo;
+                }
+                if hi >= col_bot {
+                    col_bot = hi;
+                    bottom_k = k;
+                }
+            }
+        }
+        if bottom_k == nlev {
+            write_energy_nan(sd, sm, sk, lj);
+            continue;
+        }
+        let Some((et, eb, _)) = resolve_col_bounds(
+            col_top,
+            col_bot,
+            ctx.p_top,
+            ctx.p_bottom,
+            ps_j,
+            ctx.is_full,
+            j,
+        ) else {
+            write_energy_nan(sd, sm, sk, lj);
+            continue;
+        };
+
+        let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut any_d, mut any_m, mut any_k) = (false, false, false);
+        let (mut nan_d, mut nan_m, mut nan_k) = (false, false, false);
+        let mut any_w = false;
+
+        if let Some(phi_slice) = ctx.phi {
+            for k in 0..nlev {
+                let lo = p_lo_slice[k];
+                let hi = p_hi_slice[k];
+                if !lo.is_finite() || !hi.is_finite() {
+                    if !ctx.skipna {
+                        nan_d = true;
+                        nan_m = true;
+                        nan_k = true;
+                        break;
+                    }
+                    continue;
+                }
+                let eff_hi = if ctx.is_full && k == bottom_k {
+                    if let Some(p_s) = ps_j {
+                        if p_s > hi {
+                            p_s
+                        } else {
+                            hi
+                        }
+                    } else {
+                        hi
+                    }
+                } else {
+                    hi
+                };
+                let w = if ctx.has_bounds || ps_j.is_some() {
+                    layer_overlap(lo, eff_hi, et, eb)
+                } else {
+                    eff_hi - lo
+                };
+                if w > 0.0 {
+                    any_w = true;
+                    let idx = (o * nlev + k) * n_inner + col_start + lj;
+                    let tk = ctx.t.get_f64(idx);
+                    let pk = phi_slice.get_f64(idx);
+                    if tk.is_finite() && pk.is_finite() {
+                        s_dse += (ctx.thermo.cp_dry() * tk + pk) * w;
+                        any_d = true;
+                        if let Some(qs) = ctx.q {
+                            let qk = qs.get_f64(idx);
+                            if qk.is_finite() {
+                                s_mse += (ctx.thermo.cp_dry() * tk + pk + ctx.thermo.lv() * qk) * w;
+                                any_m = true;
+                            } else if !ctx.skipna {
+                                nan_m = true;
+                            }
+                        }
+                    } else if !ctx.skipna {
+                        nan_d = true;
+                        nan_m = true;
+                    }
+                    if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
+                        let uk = us.get_f64(idx);
+                        let vk = vs.get_f64(idx);
+                        if uk.is_finite() && vk.is_finite() {
+                            s_ke += 0.5 * (uk * uk + vk * vk) * w;
+                            any_k = true;
+                        } else if !ctx.skipna {
+                            nan_k = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let orog_j = ctx.orog.get(j).unwrap_or(0.0);
+            if !orog_j.is_finite() {
+                write_energy_nan(sd, sm, sk, lj);
+                continue;
+            }
+            let mut phi_bot = orog_j;
+            let top_pressure = ctx.thermo.top_pressure();
+            let has_zero_top = col_top <= top_pressure;
+            let mut step_p = |k: usize| {
+                let lo = p_lo_slice[k];
+                let hi = p_hi_slice[k];
+                if !lo.is_finite() || !hi.is_finite() {
+                    if !ctx.skipna {
+                        nan_d = true;
+                        nan_m = true;
+                        nan_k = true;
+                    }
+                    return;
+                }
+                let eff_hi = if ctx.is_full && k == bottom_k {
+                    if let Some(p_s) = ps_j {
+                        if p_s > hi {
+                            p_s
+                        } else {
+                            hi
+                        }
+                    } else {
+                        hi
+                    }
+                } else {
+                    hi
+                };
+                let (hydro_hi, hydro_valid) = if let Some(p_s) = ps_j {
+                    if lo >= p_s {
+                        (eff_hi, false)
+                    } else {
+                        (fmin_fast(eff_hi, p_s), true)
+                    }
+                } else {
+                    (eff_hi, true)
+                };
+                let idx = (o * nlev + k) * n_inner + col_start + lj;
+                let tk = ctx.t.get_f64(idx);
+                let qk = ctx.q.map_or(0.0, |qs| qs.get_f64(idx));
+
+                let phi_k = if hydro_valid {
+                    if ctx.skipna && !tk.is_finite() {
+                        f64::NAN
+                    } else {
+                        let is_top = (lo - col_top).abs() <= 1.0e-12;
+                        let (lnpr, alph) = eval_gphpre_layer_fast(
+                            lo,
+                            hydro_hi,
+                            is_top,
+                            has_zero_top,
+                            top_pressure,
+                        );
+                        let r_moist = if ctx.q.is_some() && (!ctx.skipna || qk.is_finite()) {
+                            ctx.thermo.r_moist(qk)
+                        } else {
+                            ctx.thermo.rd()
+                        };
+                        let rt = r_moist * tk;
+                        let pk = phi_bot + alph * rt;
+                        phi_bot += rt * lnpr;
+                        pk
+                    }
+                } else {
+                    0.0
+                };
+
+                let w = if ctx.has_bounds || ps_j.is_some() {
+                    layer_overlap(lo, eff_hi, et, eb)
+                } else {
+                    eff_hi - lo
+                };
+                if w > 0.0 {
+                    any_w = true;
+                    if tk.is_finite() && phi_k.is_finite() {
+                        s_dse += (ctx.thermo.cp_dry() * tk + phi_k) * w;
+                        any_d = true;
+                        if ctx.q.is_some() {
+                            if qk.is_finite() {
+                                s_mse +=
+                                    (ctx.thermo.cp_dry() * tk + phi_k + ctx.thermo.lv() * qk) * w;
+                                any_m = true;
+                            } else if !ctx.skipna {
+                                nan_m = true;
+                            }
+                        }
+                    } else if !ctx.skipna {
+                        nan_d = true;
+                        nan_m = true;
+                    }
+                    if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
+                        let uk = us.get_f64(idx);
+                        let vk = vs.get_f64(idx);
+                        if uk.is_finite() && vk.is_finite() {
+                            s_ke += 0.5 * (uk * uk + vk * vk) * w;
+                            any_k = true;
+                        } else if !ctx.skipna {
+                            nan_k = true;
+                        }
+                    }
+                }
+            };
+
+            if !reversed {
+                for k in (0..nlev).rev() {
+                    step_p(k);
+                }
+            } else {
+                for k in 0..nlev {
+                    step_p(k);
+                }
+            }
+        }
+
+        write_energy_col(
+            sd,
+            sm,
+            sk,
+            lj,
+            if nan_d || (ctx.skipna && any_w && !any_d) {
+                f64::NAN
+            } else {
+                s_dse / ctx.thermo.g()
+            },
+            if nan_m || (ctx.skipna && any_w && !any_m) {
+                f64::NAN
+            } else {
+                s_mse / ctx.thermo.g()
+            },
+            if nan_k || (ctx.skipna && any_w && !any_k) {
+                f64::NAN
+            } else {
+                s_ke / ctx.thermo.g()
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Fused single-pass Dry Static Energy (`DSE = c_p T + Phi`), Moist Static Energy
@@ -3252,60 +6198,50 @@ pub fn diagnose_column_energy_strided_with_constants<T: ZeroAllocFloat, P: Fullp
     skipna: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<ColumnEnergyResult<T>> {
-    if use_default_thermo(Some(constants)) {
-        diagnose_column_energy_strided_impl(
-            t,
-            q,
-            phi,
-            u,
-            v,
-            orog,
-            n_outer,
-            nlev,
-            n_inner,
-            coord,
-            p_top,
-            p_bottom,
-            skipna,
-            DefaultThermo,
-        )
-    } else {
-        diagnose_column_energy_strided_impl(
-            t,
-            q,
-            phi,
-            u,
-            v,
-            orog,
-            n_outer,
-            nlev,
-            n_inner,
-            coord,
-            p_top,
-            p_bottom,
-            skipna,
-            constants.into_effective_custom()?,
-        )
-    }
+    let thermo = constants.into_effective_custom()?;
+    let (out_dse, out_mse, out_ke) = diagnose_column_energy_strided_core(
+        ColSlice::from_slice(t),
+        q.map(ColSlice::from_slice),
+        phi.map(ColSlice::from_slice),
+        u.map(ColSlice::from_slice),
+        v.map(ColSlice::from_slice),
+        orog,
+        n_outer,
+        nlev,
+        n_inner,
+        ColVerticalCoord::from_coord(coord),
+        p_top,
+        p_bottom,
+        skipna,
+        thermo,
+        ColOutBuf::zeroed::<T>,
+    )?;
+    Ok(ColumnEnergyResult {
+        dse: out_dse.into_vec(),
+        mse: out_mse.map(ColOutBuf::into_vec),
+        ke: out_ke.map(ColOutBuf::into_vec),
+    })
 }
 
-#[allow(clippy::too_many_arguments, private_bounds)]
-fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstSource>(
-    t: &[T],
-    q: Option<&[T]>,
-    phi: Option<&[T]>,
-    u: Option<&[T]>,
-    v: Option<&[T]>,
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn diagnose_column_energy_strided_core(
+    t: ColSlice<'_>,
+    q: Option<ColSlice<'_>>,
+    phi: Option<ColSlice<'_>>,
+    u: Option<ColSlice<'_>>,
+    v: Option<ColSlice<'_>>,
     orog: BoundSpec<'_>,
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
-    coord: VerticalCoord<'_, P>,
+    coord: ColVerticalCoord<'_>,
     p_top: BoundSpec<'_>,
     p_bottom: BoundSpec<'_>,
     skipna: bool,
-    thermo: C,
-) -> Result<ColumnEnergyResult<T>> {
+    thermo: CustomThermo,
+    alloc_out: fn(usize) -> ColOutBuf,
+) -> Result<(ColOutBuf, Option<ColOutBuf>, Option<ColOutBuf>)> {
     let ncol = validate_strided_dims(
         n_outer,
         nlev,
@@ -3350,587 +6286,119 @@ fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: Th
     validate_orog_spec(orog, ncol)?;
     if ncol == 0 {
         validate_coord_empty(coord, nlev)?;
-        return Ok(ColumnEnergyResult {
-            dse: Vec::new(),
-            mse: q.map(|_| Vec::new()),
-            ke: if has_ke { Some(Vec::new()) } else { None },
-        });
+        return Ok((
+            alloc_out(0),
+            q.map(|_| alloc_out(0)),
+            if has_ke { Some(alloc_out(0)) } else { None },
+        ));
     }
 
-    let mut out_dse = T::alloc_zeroed(ncol);
-    let mut out_mse = q.map(|_| T::alloc_zeroed(ncol));
-    let mut out_ke = if has_ke {
-        Some(T::alloc_zeroed(ncol))
-    } else {
-        None
-    };
-
+    let mut out_dse = alloc_out(ncol);
+    let mut out_mse = q.map(|_| alloc_out(ncol));
+    let mut out_ke = if has_ke { Some(alloc_out(ncol)) } else { None };
     let has_bounds = !p_top.is_none() || !p_bottom.is_none();
 
     match coord {
-        VerticalCoord::Hybrid { ak, bk, ps } => {
+        ColVerticalCoord::Hybrid { ak, bk, ps } => {
             let hyb = HybridPrecomp::new(ak, bk, nlev, ps, ncol, thermo.top_pressure())?;
-            let da = &hyb.da;
-            let db = &hyb.db;
 
-            // Fast path when explicit `phi` is supplied on hybrid levels (pure top-down FMA).
             if let Some(phi_slice) = phi {
-                if n_inner == 1 {
-                    let run_tile = |col_start: usize,
-                                    cdse: &mut [T],
-                                    mut cmse: Option<&mut [T]>,
-                                    mut cke: Option<&mut [T]>| {
-                        for lj in 0..cdse.len() {
-                            let j = col_start + lj;
-                            let ps_j = ps[j];
-                            let off = j * nlev;
-                            let t_col = &t[off..off + nlev];
-                            let phi_col = &phi_slice[off..off + nlev];
-                            let q_col = q.map(|s| &s[off..off + nlev]);
-                            let u_col = u.map(|s| &s[off..off + nlev]);
-                            let v_col = v.map(|s| &s[off..off + nlev]);
-
-                            let bounds_opt = if has_bounds {
-                                let col_top = if !hyb.reversed {
-                                    ak[0] + bk[0] * ps_j
-                                } else {
-                                    ak[nlev] + bk[nlev] * ps_j
-                                };
-                                let col_bot = if !hyb.reversed {
-                                    ak[nlev] + bk[nlev] * ps_j
-                                } else {
-                                    ak[0] + bk[0] * ps_j
-                                };
-                                resolve_col_bounds(
-                                    col_top, col_bot, p_top, p_bottom, None, false, j,
-                                )
-                            } else {
-                                Some((0.0, f64::INFINITY, f64::INFINITY))
-                            };
-
-                            let Some((et, eb, _)) = bounds_opt else {
-                                let nan = T::from_f64(f64::NAN);
-                                cdse[lj] = nan;
-                                if let Some(ref mut m) = cmse {
-                                    m[lj] = nan;
-                                }
-                                if let Some(ref mut ke) = cke {
-                                    ke[lj] = nan;
-                                }
-                                continue;
-                            };
-
-                            if !has_bounds {
-                                let mut s_dse = 0.0_f64;
-                                let mut s_q = 0.0_f64;
-                                let mut s_ke = 0.0_f64;
-                                for k in 0..nlev {
-                                    let w = da[k] + db[k] * ps_j;
-                                    let dse_k =
-                                        thermo.cp_dry() * t_col[k].to_f64() + phi_col[k].to_f64();
-                                    s_dse += dse_k * w;
-                                    if let Some(qc) = q_col {
-                                        s_q += qc[k].to_f64() * w;
-                                    }
-                                    if let (Some(uc), Some(vc)) = (u_col, v_col) {
-                                        let uk = uc[k].to_f64();
-                                        let vk = vc[k].to_f64();
-                                        s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                                    }
-                                }
-                                if skipna
-                                    && (!s_dse.is_finite()
-                                        || (q_col.is_some() && !s_q.is_finite())
-                                        || (has_ke && !s_ke.is_finite()))
-                                {
-                                    let (d, m, ke_v) = eval_explicit_col_skipna(
-                                        t_col,
-                                        phi_col,
-                                        q_col,
-                                        u_col,
-                                        v_col,
-                                        |k| da[k] + db[k] * ps_j,
-                                        skipna,
-                                        thermo,
-                                    );
-                                    cdse[lj] = T::from_f64(d);
-                                    if let Some(ref mut ms) = cmse {
-                                        ms[lj] = T::from_f64(m);
-                                    }
-                                    if let Some(ref mut kes) = cke {
-                                        kes[lj] = T::from_f64(ke_v);
-                                    }
-                                } else {
-                                    cdse[lj] = T::from_f64(s_dse / thermo.g());
-                                    if let Some(ref mut ms) = cmse {
-                                        ms[lj] =
-                                            T::from_f64((s_dse + thermo.lv() * s_q) / thermo.g());
-                                    }
-                                    if let Some(ref mut kes) = cke {
-                                        kes[lj] = T::from_f64(s_ke / thermo.g());
-                                    }
-                                }
-                            } else {
-                                let (d, m, ke_v) = eval_explicit_col_skipna(
-                                    t_col,
-                                    phi_col,
-                                    q_col,
-                                    u_col,
-                                    v_col,
-                                    |k| {
-                                        let (lo, hi) = hyb.layer_bounds(k, ps_j);
-                                        layer_overlap(lo, hi, et, eb)
-                                    },
-                                    skipna,
-                                    thermo,
-                                );
-                                cdse[lj] = T::from_f64(d);
-                                if let Some(ref mut ms) = cmse {
-                                    ms[lj] = T::from_f64(m);
-                                }
-                                if let Some(ref mut kes) = cke {
-                                    kes[lj] = T::from_f64(ke_v);
-                                }
-                            }
-                        }
-                    };
-                    run_energy_tiles_1d(
-                        &mut out_dse,
-                        out_mse.as_deref_mut(),
-                        out_ke.as_deref_mut(),
-                        ncol,
-                        nlev,
-                        run_tile,
-                    );
-                    return Ok(ColumnEnergyResult {
-                        dse: out_dse,
-                        mse: out_mse,
-                        ke: out_ke,
-                    });
-                }
-
-                // Strided n_inner > 1 with explicit `phi`
-                run_energy_strided_hybrid_explicit(
+                let ctx = EnergyHybExplicitCtx {
                     t,
                     q,
-                    phi_slice,
+                    phi: phi_slice,
                     u,
                     v,
-                    &hyb,
+                    hyb: &hyb,
                     ps,
                     p_top,
                     p_bottom,
                     has_bounds,
+                    has_ke,
                     skipna,
-                    n_outer,
                     nlev,
                     n_inner,
-                    &mut out_dse,
-                    out_mse.as_deref_mut(),
-                    out_ke.as_deref_mut(),
                     thermo,
-                );
-                return Ok(ColumnEnergyResult {
-                    dse: out_dse,
-                    mse: out_mse,
-                    ke: out_ke,
-                });
-            }
-
-            // `phi == None`: On-the-fly hydrostatic `GPHPRE` + `GPGEO` using `fast_ln_f64` inside tiles!
-            if n_inner == 1 {
-                let run_tile = |col_start: usize,
-                                cdse: &mut [T],
-                                mut cmse: Option<&mut [T]>,
-                                mut cke: Option<&mut [T]>| {
-                    let tile_cols = cdse.len();
-                    let mut lj = 0usize;
-
-                    if !has_bounds && !hyb.reversed && nlev > 0 {
-                        let pure_end = hyb.n_pure_p;
-                        let dyn_start = pure_end.max(1);
-                        let ps_check_k = dyn_start.min(nlev);
-
-                        while lj + 4 <= tile_cols {
-                            let j0 = col_start + lj;
-                            let ps4 = [ps[j0], ps[j0 + 1], ps[j0 + 2], ps[j0 + 3]];
-                            let orog4 = [
-                                orog.get(j0).unwrap_or(0.0),
-                                orog.get(j0 + 1).unwrap_or(0.0),
-                                orog.get(j0 + 2).unwrap_or(0.0),
-                                orog.get(j0 + 3).unwrap_or(0.0),
-                            ];
-                            let min_pt = (0..4)
-                                .map(|m| ak[ps_check_k] + bk[ps_check_k] * ps4[m])
-                                .fold(f64::INFINITY, f64::min);
-
-                            if orog4.iter().all(|v| v.is_finite()) && min_pt > 1.0e-290 {
-                                let mut phi_bot = orog4;
-                                let mut s_dse = [0.0_f64; 4];
-                                let mut s_q = [0.0_f64; 4];
-                                let mut s_ke = [0.0_f64; 4];
-
-                                let off0 = j0 * nlev;
-                                let t0 = &t[off0..off0 + nlev];
-                                let t1 = &t[off0 + nlev..off0 + 2 * nlev];
-                                let t2 = &t[off0 + 2 * nlev..off0 + 3 * nlev];
-                                let t3 = &t[off0 + 3 * nlev..off0 + 4 * nlev];
-
-                                let qs = q.map(|s| {
-                                    (
-                                        &s[off0..off0 + nlev],
-                                        &s[off0 + nlev..off0 + 2 * nlev],
-                                        &s[off0 + 2 * nlev..off0 + 3 * nlev],
-                                        &s[off0 + 3 * nlev..off0 + 4 * nlev],
-                                    )
-                                });
-                                let uvs = match (u, v) {
-                                    (Some(us), Some(vs)) => Some((
-                                        &us[off0..off0 + nlev],
-                                        &us[off0 + nlev..off0 + 2 * nlev],
-                                        &us[off0 + 2 * nlev..off0 + 3 * nlev],
-                                        &us[off0 + 3 * nlev..off0 + 4 * nlev],
-                                        &vs[off0..off0 + nlev],
-                                        &vs[off0 + nlev..off0 + 2 * nlev],
-                                        &vs[off0 + 2 * nlev..off0 + 3 * nlev],
-                                        &vs[off0 + 3 * nlev..off0 + 4 * nlev],
-                                    )),
-                                    _ => None,
-                                };
-
-                                for k in (dyn_start..nlev).rev() {
-                                    let a0 = ak[k];
-                                    let b0 = bk[k];
-                                    let a1 = ak[k + 1];
-                                    let b1 = bk[k + 1];
-                                    let pt = [
-                                        a0 + b0 * ps4[0],
-                                        a0 + b0 * ps4[1],
-                                        a0 + b0 * ps4[2],
-                                        a0 + b0 * ps4[3],
-                                    ];
-                                    let pb = [
-                                        a1 + b1 * ps4[0],
-                                        a1 + b1 * ps4[1],
-                                        a1 + b1 * ps4[2],
-                                        a1 + b1 * ps4[3],
-                                    ];
-                                    let dp = [
-                                        pb[0] - pt[0],
-                                        pb[1] - pt[1],
-                                        pb[2] - pt[2],
-                                        pb[3] - pt[3],
-                                    ];
-                                    let lnpr = fast_ln_f64x4([
-                                        pb[0] / pt[0],
-                                        pb[1] / pt[1],
-                                        pb[2] / pt[2],
-                                        pb[3] / pt[3],
-                                    ]);
-                                    let tk = [
-                                        t0[k].to_f64(),
-                                        t1[k].to_f64(),
-                                        t2[k].to_f64(),
-                                        t3[k].to_f64(),
-                                    ];
-                                    let qk = match qs {
-                                        Some((q0, q1, q2, q3)) => [
-                                            q0[k].to_f64(),
-                                            q1[k].to_f64(),
-                                            q2[k].to_f64(),
-                                            q3[k].to_f64(),
-                                        ],
-                                        None => [0.0; 4],
-                                    };
-                                    for m in 0..4 {
-                                        let alph = 1.0 - (pt[m] / dp[m]) * lnpr[m];
-                                        let r_moist = if qs.is_some() {
-                                            thermo.r_moist(qk[m])
-                                        } else {
-                                            thermo.rd()
-                                        };
-                                        let rt = r_moist * tk[m];
-                                        let phi_k = phi_bot[m] + alph * rt;
-                                        phi_bot[m] += rt * lnpr[m];
-                                        s_dse[m] += (thermo.cp_dry() * tk[m] + phi_k) * dp[m];
-                                        if qs.is_some() {
-                                            s_q[m] += qk[m] * dp[m];
-                                        }
-                                    }
-                                    if let Some((u0, u1, u2, u3, v0, v1, v2, v3)) = uvs {
-                                        let uk = [
-                                            u0[k].to_f64(),
-                                            u1[k].to_f64(),
-                                            u2[k].to_f64(),
-                                            u3[k].to_f64(),
-                                        ];
-                                        let vk = [
-                                            v0[k].to_f64(),
-                                            v1[k].to_f64(),
-                                            v2[k].to_f64(),
-                                            v3[k].to_f64(),
-                                        ];
-                                        for m in 0..4 {
-                                            s_ke[m] +=
-                                                0.5 * (uk[m] * uk[m] + vk[m] * vk[m]) * dp[m];
-                                        }
-                                    }
-                                }
-
-                                if pure_end == 0 {
-                                    let a0 = ak[0];
-                                    let b0 = bk[0];
-                                    let a1 = ak[1];
-                                    let b1 = bk[1];
-                                    for m in 0..4 {
-                                        let pt = a0 + b0 * ps4[m];
-                                        let pb = a1 + b1 * ps4[m];
-                                        let dp = pb - pt;
-                                        let (_lnpr, alph) = eval_gphpre_layer_fast(
-                                            pt,
-                                            pb,
-                                            true,
-                                            hyb.has_zero_top,
-                                            thermo.top_pressure(),
-                                        );
-                                        let tkm = match m {
-                                            0 => t0[0].to_f64(),
-                                            1 => t1[0].to_f64(),
-                                            2 => t2[0].to_f64(),
-                                            _ => t3[0].to_f64(),
-                                        };
-                                        let qkm = match qs {
-                                            Some((q0, q1, q2, q3)) => match m {
-                                                0 => q0[0].to_f64(),
-                                                1 => q1[0].to_f64(),
-                                                2 => q2[0].to_f64(),
-                                                _ => q3[0].to_f64(),
-                                            },
-                                            None => 0.0,
-                                        };
-                                        let r_moist = if qs.is_some() {
-                                            thermo.r_moist(qkm)
-                                        } else {
-                                            thermo.rd()
-                                        };
-                                        let phi_k = phi_bot[m] + alph * r_moist * tkm;
-                                        s_dse[m] += (thermo.cp_dry() * tkm + phi_k) * dp;
-                                        if qs.is_some() {
-                                            s_q[m] += qkm * dp;
-                                        }
-                                        if let Some((u0, u1, u2, u3, v0, v1, v2, v3)) = uvs {
-                                            let ukm = match m {
-                                                0 => u0[0].to_f64(),
-                                                1 => u1[0].to_f64(),
-                                                2 => u2[0].to_f64(),
-                                                _ => u3[0].to_f64(),
-                                            };
-                                            let vkm = match m {
-                                                0 => v0[0].to_f64(),
-                                                1 => v1[0].to_f64(),
-                                                2 => v2[0].to_f64(),
-                                                _ => v3[0].to_f64(),
-                                            };
-                                            s_ke[m] += 0.5 * (ukm * ukm + vkm * vkm) * dp;
-                                        }
-                                    }
-                                } else {
-                                    for k in (0..pure_end).rev() {
-                                        let dp = hyb.prefix_dp[k];
-                                        let lnpr = hyb.prefix_lnpr[k];
-                                        let alph = hyb.prefix_alph[k];
-                                        let tk = [
-                                            t0[k].to_f64(),
-                                            t1[k].to_f64(),
-                                            t2[k].to_f64(),
-                                            t3[k].to_f64(),
-                                        ];
-                                        let qk = match qs {
-                                            Some((q0, q1, q2, q3)) => [
-                                                q0[k].to_f64(),
-                                                q1[k].to_f64(),
-                                                q2[k].to_f64(),
-                                                q3[k].to_f64(),
-                                            ],
-                                            None => [0.0; 4],
-                                        };
-                                        for m in 0..4 {
-                                            let r_moist = if qs.is_some() {
-                                                thermo.r_moist(qk[m])
-                                            } else {
-                                                thermo.rd()
-                                            };
-                                            let rt = r_moist * tk[m];
-                                            let phi_k = phi_bot[m] + alph * rt;
-                                            phi_bot[m] += rt * lnpr;
-                                            s_dse[m] += (thermo.cp_dry() * tk[m] + phi_k) * dp;
-                                            if qs.is_some() {
-                                                s_q[m] += qk[m] * dp;
-                                            }
-                                        }
-                                        if let Some((u0, u1, u2, u3, v0, v1, v2, v3)) = uvs {
-                                            let uk = [
-                                                u0[k].to_f64(),
-                                                u1[k].to_f64(),
-                                                u2[k].to_f64(),
-                                                u3[k].to_f64(),
-                                            ];
-                                            let vk = [
-                                                v0[k].to_f64(),
-                                                v1[k].to_f64(),
-                                                v2[k].to_f64(),
-                                                v3[k].to_f64(),
-                                            ];
-                                            for m in 0..4 {
-                                                s_ke[m] +=
-                                                    0.5 * (uk[m] * uk[m] + vk[m] * vk[m]) * dp;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                for m in 0..4 {
-                                    let finite_ok = s_dse[m].is_finite()
-                                        && (cmse.is_none() || s_q[m].is_finite())
-                                        && (cke.is_none() || s_ke[m].is_finite());
-                                    if finite_ok {
-                                        cdse[lj + m] = T::from_f64(s_dse[m] / thermo.g());
-                                        if let Some(ref mut ms) = cmse {
-                                            ms[lj + m] = T::from_f64(
-                                                (s_dse[m] + thermo.lv() * s_q[m]) / thermo.g(),
-                                            );
-                                        }
-                                        if let Some(ref mut kes) = cke {
-                                            kes[lj + m] = T::from_f64(s_ke[m] / thermo.g());
-                                        }
-                                    } else {
-                                        eval_hybrid_hydrostatic_1d_scalar(
-                                            col_start + lj + m,
-                                            lj + m,
-                                            t,
-                                            q,
-                                            u,
-                                            v,
-                                            orog,
-                                            &hyb,
-                                            ps,
-                                            p_top,
-                                            p_bottom,
-                                            has_bounds,
-                                            skipna,
-                                            nlev,
-                                            cdse,
-                                            cmse.as_deref_mut(),
-                                            cke.as_deref_mut(),
-                                            thermo,
-                                        );
-                                    }
-                                }
-                                lj += 4;
-                                continue;
-                            }
-
-                            for m in 0..4 {
-                                eval_hybrid_hydrostatic_1d_scalar(
-                                    col_start + lj + m,
-                                    lj + m,
-                                    t,
-                                    q,
-                                    u,
-                                    v,
-                                    orog,
-                                    &hyb,
-                                    ps,
-                                    p_top,
-                                    p_bottom,
-                                    has_bounds,
-                                    skipna,
-                                    nlev,
-                                    cdse,
-                                    cmse.as_deref_mut(),
-                                    cke.as_deref_mut(),
-                                    thermo,
-                                );
-                            }
-                            lj += 4;
-                        }
-                    }
-
-                    while lj < tile_cols {
-                        eval_hybrid_hydrostatic_1d_scalar(
-                            col_start + lj,
-                            lj,
-                            t,
-                            q,
-                            u,
-                            v,
-                            orog,
-                            &hyb,
-                            ps,
-                            p_top,
-                            p_bottom,
-                            has_bounds,
-                            skipna,
-                            nlev,
-                            cdse,
-                            cmse.as_deref_mut(),
-                            cke.as_deref_mut(),
-                            thermo,
-                        );
-                        lj += 1;
-                    }
                 };
-                run_energy_tiles_1d(
-                    &mut out_dse,
-                    out_mse.as_deref_mut(),
-                    out_ke.as_deref_mut(),
-                    ncol,
-                    nlev,
-                    run_tile,
-                );
-                return Ok(ColumnEnergyResult {
-                    dse: out_dse,
-                    mse: out_mse,
-                    ke: out_ke,
-                });
+                if n_inner == 1 {
+                    run_energy_1d_tiles(
+                        &mut out_dse,
+                        &mut out_mse,
+                        &mut out_ke,
+                        ncol,
+                        nlev,
+                        &ctx,
+                        || IntegralScratch::new(nlev, false, false, 0),
+                        run_energy_hyb_explicit_1d_tile,
+                    );
+                } else {
+                    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                    run_energy_strided_tiles(
+                        &mut out_dse,
+                        &mut out_mse,
+                        &mut out_ke,
+                        n_outer,
+                        nlev,
+                        n_inner,
+                        &ctx,
+                        || IntegralScratch::new(nlev, false, false, strided_tile),
+                        run_energy_hyb_explicit_strided_tile,
+                    )?;
+                }
+                return Ok((out_dse, out_mse, out_ke));
             }
 
-            // Strided n_inner > 1 with on-the-fly hydrostatic `GPHPRE` + `GPGEO` (ZERO 3D Phi buffer!)
-            run_energy_strided_hybrid_hydrostatic(
+            let ctx = EnergyHybHydroCtx {
                 t,
                 q,
                 u,
                 v,
                 orog,
-                &hyb,
+                hyb: &hyb,
                 ps,
                 p_top,
                 p_bottom,
                 has_bounds,
                 skipna,
-                n_outer,
                 nlev,
                 n_inner,
-                &mut out_dse,
-                out_mse.as_deref_mut(),
-                out_ke.as_deref_mut(),
                 thermo,
-            );
-            Ok(ColumnEnergyResult {
-                dse: out_dse,
-                mse: out_mse,
-                ke: out_ke,
-            })
+            };
+            if n_inner == 1 {
+                run_energy_1d_tiles(
+                    &mut out_dse,
+                    &mut out_mse,
+                    &mut out_ke,
+                    ncol,
+                    nlev,
+                    &ctx,
+                    || EnergyHydro4Scratch::new(),
+                    run_energy_hyb_hydro_1d_tile,
+                );
+            } else {
+                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                run_energy_strided_tiles(
+                    &mut out_dse,
+                    &mut out_mse,
+                    &mut out_ke,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    &ctx,
+                    || IntegralScratch::new(nlev, false, false, strided_tile),
+                    run_energy_hyb_hydro_strided_tile,
+                )?;
+            }
+            Ok((out_dse, out_mse, out_ke))
         }
 
-        // Pressure coordinates (`p_half` or `p_full`, 1D or N-D)
-        VerticalCoord::HalfPressures { p_half, is_1d, ps }
-        | VerticalCoord::FullPressures {
+        ColVerticalCoord::HalfPressures { p_half, is_1d, ps }
+        | ColVerticalCoord::FullPressures {
             p_full: p_half,
             is_1d,
             ps,
         } => {
-            let is_full = matches!(coord, VerticalCoord::FullPressures { .. });
+            let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
             if let Some(ps_slice) = ps {
                 validate_surface_pressures(ps_slice, ncol)?;
             }
@@ -3951,2151 +6419,170 @@ fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: Th
                 None
             };
 
-            run_energy_pressure_coords(
+            if let Some(ref p1d) = p1d_opt {
+                let fast_weights = if !has_bounds && ps.is_none() {
+                    Some((&p1d.dp[..], (0, nlev)))
+                } else {
+                    p1d.eff_weights.as_ref().map(|w| (&w[..], p1d.active_range))
+                };
+                if let Some((weights, (k_start, k_end))) = fast_weights {
+                    if !weights.is_empty() && k_start == 0 && k_end == 0 && weights[0].is_nan() {
+                        out_dse.fill_nan();
+                        fill_nan_opt(&mut out_mse);
+                        fill_nan_opt(&mut out_ke);
+                        return Ok((out_dse, out_mse, out_ke));
+                    }
+                    if phi.is_some() {
+                        let ctx = EnergyP1dFastCtx {
+                            t,
+                            q,
+                            phi,
+                            u,
+                            v,
+                            orog,
+                            weights,
+                            lnpr: &[],
+                            alph: &[],
+                            reversed: p1d.reversed,
+                            k_start,
+                            k_end,
+                            skipna,
+                            nlev,
+                            n_inner,
+                            thermo,
+                        };
+                        if n_inner == 1 {
+                            run_energy_1d_tiles(
+                                &mut out_dse,
+                                &mut out_mse,
+                                &mut out_ke,
+                                ncol,
+                                nlev,
+                                &ctx,
+                                || IntegralScratch::new(nlev, false, false, 0),
+                                run_energy_p1d_fast_explicit_1d_tile,
+                            );
+                        } else {
+                            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                            run_energy_strided_tiles(
+                                &mut out_dse,
+                                &mut out_mse,
+                                &mut out_ke,
+                                n_outer,
+                                nlev,
+                                n_inner,
+                                &ctx,
+                                || IntegralScratch::new(nlev, false, false, strided_tile),
+                                run_energy_p1d_fast_explicit_strided_tile,
+                            )?;
+                        }
+                        return Ok((out_dse, out_mse, out_ke));
+                    }
+
+                    let col_top = if !p1d.reversed {
+                        p1d.p_lo[0]
+                    } else {
+                        p1d.p_lo[nlev - 1]
+                    };
+                    let top_pressure = thermo.top_pressure();
+                    let has_zero_top = col_top <= top_pressure;
+                    let top_k = if !p1d.reversed { 0 } else { nlev - 1 };
+                    let mut lnpr = Vec::with_capacity(nlev);
+                    let mut alph = Vec::with_capacity(nlev);
+                    for k in 0..nlev {
+                        let (lp, al) = eval_gphpre_layer_fast(
+                            p1d.p_lo[k],
+                            p1d.p_hi[k],
+                            k == top_k,
+                            has_zero_top,
+                            top_pressure,
+                        );
+                        lnpr.push(lp);
+                        alph.push(al);
+                    }
+                    let ctx = EnergyP1dFastCtx {
+                        t,
+                        q,
+                        phi: None,
+                        u,
+                        v,
+                        orog,
+                        weights,
+                        lnpr: &lnpr,
+                        alph: &alph,
+                        reversed: p1d.reversed,
+                        k_start,
+                        k_end,
+                        skipna,
+                        nlev,
+                        n_inner,
+                        thermo,
+                    };
+                    if n_inner == 1 {
+                        run_energy_1d_tiles(
+                            &mut out_dse,
+                            &mut out_mse,
+                            &mut out_ke,
+                            ncol,
+                            nlev,
+                            &ctx,
+                            || EnergyHydro4Scratch::new(),
+                            run_energy_p1d_fast_hydro_1d_tile,
+                        );
+                    } else {
+                        let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+                        run_energy_strided_tiles(
+                            &mut out_dse,
+                            &mut out_mse,
+                            &mut out_ke,
+                            n_outer,
+                            nlev,
+                            n_inner,
+                            &ctx,
+                            || IntegralScratch::new(nlev, false, false, strided_tile),
+                            run_energy_p1d_fast_hydro_strided_tile,
+                        )?;
+                    }
+                    return Ok((out_dse, out_mse, out_ke));
+                }
+            }
+
+            let p_nlev = nlev + usize::from(!is_full);
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+            let ctx = EnergyPressureGenCtx {
                 t,
                 q,
                 phi,
                 u,
                 v,
                 orog,
-                p1d_opt.as_ref(),
-                p_half,
-                is_1d,
+                p1d_opt: p1d_opt.as_ref(),
+                p_nd: p_half,
                 is_full,
+                p_nlev,
                 ps,
                 p_top,
                 p_bottom,
                 has_bounds,
                 skipna,
+                nlev,
+                n_inner,
+                thermo,
+            };
+            run_energy_strided_tiles(
+                &mut out_dse,
+                &mut out_mse,
+                &mut out_ke,
                 n_outer,
                 nlev,
                 n_inner,
-                &mut out_dse,
-                out_mse.as_deref_mut(),
-                out_ke.as_deref_mut(),
-                thermo,
+                &ctx,
+                || IntegralScratch::new(nlev, !is_1d, !is_full, strided_tile),
+                run_energy_pressure_gen_tile,
             )?;
-            Ok(ColumnEnergyResult {
-                dse: out_dse,
-                mse: out_mse,
-                ke: out_ke,
-            })
+            Ok((out_dse, out_mse, out_ke))
         }
     }
-}
-
-fn eval_explicit_col_skipna<T: ZeroAllocFloat, C: ThermoConstSource>(
-    t_col: &[T],
-    phi_col: &[T],
-    q_col: Option<&[T]>,
-    u_col: Option<&[T]>,
-    v_col: Option<&[T]>,
-    mut weight_fn: impl FnMut(usize) -> f64,
-    skipna: bool,
-    thermo: C,
-) -> (f64, f64, f64) {
-    let nlev = t_col.len();
-    let mut s_dse = 0.0_f64;
-    let mut s_mse = 0.0_f64;
-    let mut s_ke = 0.0_f64;
-    let mut any_dse = false;
-    let mut any_mse = false;
-    let mut any_ke = false;
-    let mut nan_dse = false;
-    let mut nan_mse = false;
-    let mut nan_ke = false;
-    let mut any_w = false;
-
-    for k in 0..nlev {
-        let w = weight_fn(k);
-        if !w.is_finite() {
-            if !skipna {
-                return (f64::NAN, f64::NAN, f64::NAN);
-            }
-            continue;
-        }
-        if w > 0.0 {
-            any_w = true;
-            let tk = t_col[k].to_f64();
-            let pk = phi_col[k].to_f64();
-            let dse_ok = tk.is_finite() && pk.is_finite();
-            if dse_ok {
-                s_dse += (thermo.cp_dry() * tk + pk) * w;
-                any_dse = true;
-            } else if !skipna {
-                nan_dse = true;
-            }
-            if let Some(qc) = q_col {
-                let qk = qc[k].to_f64();
-                if dse_ok && qk.is_finite() {
-                    s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
-                    any_mse = true;
-                } else if !skipna {
-                    nan_mse = true;
-                }
-            }
-            if let (Some(uc), Some(vc)) = (u_col, v_col) {
-                let uk = uc[k].to_f64();
-                let vk = vc[k].to_f64();
-                if uk.is_finite() && vk.is_finite() {
-                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                    any_ke = true;
-                } else if !skipna {
-                    nan_ke = true;
-                }
-            }
-        }
-    }
-
-    let dse_v = if nan_dse || (skipna && any_w && !any_dse) {
-        f64::NAN
-    } else {
-        s_dse / thermo.g()
-    };
-    let mse_v = if nan_mse || (skipna && any_w && !any_mse) {
-        f64::NAN
-    } else {
-        s_mse / thermo.g()
-    };
-    let ke_v = if nan_ke || (skipna && any_w && !any_ke) {
-        f64::NAN
-    } else {
-        s_ke / thermo.g()
-    };
-    (dse_v, mse_v, ke_v)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cold]
-#[inline(never)]
-fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat, C: ThermoConstSource>(
-    j: usize,
-    lj: usize,
-    t: &[T],
-    q: Option<&[T]>,
-    u: Option<&[T]>,
-    v: Option<&[T]>,
-    orog: BoundSpec<'_>,
-    hyb: &HybridPrecomp<'_>,
-    ps: &[f64],
-    p_top: BoundSpec<'_>,
-    p_bottom: BoundSpec<'_>,
-    has_bounds: bool,
-    skipna: bool,
-    nlev: usize,
-    cdse: &mut [T],
-    mut cmse: Option<&mut [T]>,
-    mut cke: Option<&mut [T]>,
-    thermo: C,
-) {
-    let ak = hyb.ak;
-    let bk = hyb.bk;
-    let ps_j = ps[j];
-    let off = j * nlev;
-    let t_col = &t[off..off + nlev];
-    let q_col = q.map(|s| &s[off..off + nlev]);
-    let u_col = u.map(|s| &s[off..off + nlev]);
-    let v_col = v.map(|s| &s[off..off + nlev]);
-    let orog_j = orog.get(j).unwrap_or(0.0);
-
-    let bounds_opt = if has_bounds {
-        let col_top = if !hyb.reversed {
-            ak[0] + bk[0] * ps_j
-        } else {
-            ak[nlev] + bk[nlev] * ps_j
-        };
-        let col_bot = if !hyb.reversed {
-            ak[nlev] + bk[nlev] * ps_j
-        } else {
-            ak[0] + bk[0] * ps_j
-        };
-        resolve_col_bounds(col_top, col_bot, p_top, p_bottom, None, false, j)
-    } else {
-        Some((0.0, f64::INFINITY, f64::INFINITY))
-    };
-
-    let Some((et, eb, _)) = bounds_opt else {
-        let nan = T::from_f64(f64::NAN);
-        cdse[lj] = nan;
-        if let Some(ref mut m) = cmse {
-            m[lj] = nan;
-        }
-        if let Some(ref mut ke) = cke {
-            ke[lj] = nan;
-        }
-        return;
-    };
-
-    if !orog_j.is_finite() {
-        let nan = T::from_f64(f64::NAN);
-        cdse[lj] = nan;
-        if let Some(ref mut m) = cmse {
-            m[lj] = nan;
-        }
-        if let Some(ref mut ke) = cke {
-            ke[lj] = nan;
-        }
-        return;
-    }
-
-    let mut phi_bot = orog_j;
-    let mut s_dse = 0.0_f64;
-    let mut s_mse = 0.0_f64;
-    let mut s_ke = 0.0_f64;
-    let mut any_dse = false;
-    let mut any_mse = false;
-    let mut any_ke = false;
-    let mut nan_dse = false;
-    let mut nan_mse = false;
-    let mut nan_ke = false;
-    let mut any_w = false;
-
-    let step = |k: usize,
-                phi_bot: &mut f64,
-                s_dse: &mut f64,
-                s_mse: &mut f64,
-                s_ke: &mut f64,
-                any_dse: &mut bool,
-                any_mse: &mut bool,
-                any_ke: &mut bool,
-                nan_dse: &mut bool,
-                nan_mse: &mut bool,
-                nan_ke: &mut bool,
-                any_w: &mut bool| {
-        let (p_t, p_b) = hyb.layer_bounds(k, ps_j);
-        let (dp, lnpr, alph) = if !hyb.reversed && k < hyb.n_pure_p {
-            (hyb.prefix_dp[k], hyb.prefix_lnpr[k], hyb.prefix_alph[k])
-        } else {
-            let is_top = if !hyb.reversed { k == 0 } else { k == nlev - 1 };
-            let (lp, al) =
-                eval_gphpre_layer_fast(p_t, p_b, is_top, hyb.has_zero_top, thermo.top_pressure());
-            (p_b - p_t, lp, al)
-        };
-        let tk = t_col[k].to_f64();
-        let qk = q_col.map_or(0.0, |qc| qc[k].to_f64());
-        let r_moist = if q_col.is_some() && (!skipna || qk.is_finite()) {
-            thermo.r_moist(qk)
-        } else {
-            thermo.rd()
-        };
-        let phi_k = if skipna && !tk.is_finite() {
-            f64::NAN
-        } else {
-            let rt = r_moist * tk;
-            let pk = *phi_bot + alph * rt;
-            *phi_bot += rt * lnpr;
-            pk
-        };
-
-        let w = if has_bounds {
-            layer_overlap(p_t, p_b, et, eb)
-        } else {
-            dp
-        };
-        if w > 0.0 {
-            *any_w = true;
-            if tk.is_finite() && phi_k.is_finite() {
-                *s_dse += (thermo.cp_dry() * tk + phi_k) * w;
-                *any_dse = true;
-                if q_col.is_some() {
-                    if qk.is_finite() {
-                        *s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
-                        *any_mse = true;
-                    } else if !skipna {
-                        *nan_mse = true;
-                    }
-                }
-            } else if !skipna {
-                *nan_dse = true;
-                *nan_mse = true;
-            }
-            if let (Some(uc), Some(vc)) = (u_col, v_col) {
-                let uk = uc[k].to_f64();
-                let vk = vc[k].to_f64();
-                if uk.is_finite() && vk.is_finite() {
-                    *s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                    *any_ke = true;
-                } else if !skipna {
-                    *nan_ke = true;
-                }
-            }
-        }
-    };
-
-    if !hyb.reversed {
-        for k in (0..nlev).rev() {
-            step(
-                k,
-                &mut phi_bot,
-                &mut s_dse,
-                &mut s_mse,
-                &mut s_ke,
-                &mut any_dse,
-                &mut any_mse,
-                &mut any_ke,
-                &mut nan_dse,
-                &mut nan_mse,
-                &mut nan_ke,
-                &mut any_w,
-            );
-        }
-    } else {
-        for k in 0..nlev {
-            step(
-                k,
-                &mut phi_bot,
-                &mut s_dse,
-                &mut s_mse,
-                &mut s_ke,
-                &mut any_dse,
-                &mut any_mse,
-                &mut any_ke,
-                &mut nan_dse,
-                &mut nan_mse,
-                &mut nan_ke,
-                &mut any_w,
-            );
-        }
-    }
-
-    let dse_out = if nan_dse || (skipna && any_w && !any_dse) {
-        f64::NAN
-    } else {
-        s_dse / thermo.g()
-    };
-    cdse[lj] = T::from_f64(dse_out);
-    if let Some(ref mut ms) = cmse {
-        let mse_out = if nan_mse || (skipna && any_w && !any_mse) {
-            f64::NAN
-        } else {
-            s_mse / thermo.g()
-        };
-        ms[lj] = T::from_f64(mse_out);
-    }
-    if let Some(ref mut kes) = cke {
-        let ke_out = if nan_ke || (skipna && any_w && !any_ke) {
-            f64::NAN
-        } else {
-            s_ke / thermo.g()
-        };
-        kes[lj] = T::from_f64(ke_out);
-    }
-}
-
-fn run_energy_tiles_1d<T: ZeroAllocFloat>(
-    out_dse: &mut [T],
-    out_mse: Option<&mut [T]>,
-    out_ke: Option<&mut [T]>,
-    ncol: usize,
-    nlev: usize,
-    run_tile: impl Fn(usize, &mut [T], Option<&mut [T]>, Option<&mut [T]>) + Sync,
-) {
-    if should_parallelize(ncol * nlev) {
-        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-        match (out_mse, out_ke) {
-            (Some(om), Some(ok)) => {
-                out_dse
-                    .par_chunks_mut(vertical_tile)
-                    .zip(om.par_chunks_mut(vertical_tile))
-                    .zip(ok.par_chunks_mut(vertical_tile))
-                    .enumerate()
-                    .for_each(|(t, ((cd, cm), ck))| {
-                        run_tile(t * vertical_tile, cd, Some(cm), Some(ck));
-                    });
-            }
-            (Some(om), None) => {
-                out_dse
-                    .par_chunks_mut(vertical_tile)
-                    .zip(om.par_chunks_mut(vertical_tile))
-                    .enumerate()
-                    .for_each(|(t, (cd, cm))| {
-                        run_tile(t * vertical_tile, cd, Some(cm), None);
-                    });
-            }
-            (None, Some(ok)) => {
-                out_dse
-                    .par_chunks_mut(vertical_tile)
-                    .zip(ok.par_chunks_mut(vertical_tile))
-                    .enumerate()
-                    .for_each(|(t, (cd, ck))| {
-                        run_tile(t * vertical_tile, cd, None, Some(ck));
-                    });
-            }
-            (None, None) => {
-                out_dse
-                    .par_chunks_mut(vertical_tile)
-                    .enumerate()
-                    .for_each(|(t, cd)| {
-                        run_tile(t * vertical_tile, cd, None, None);
-                    });
-            }
-        }
-    } else {
-        run_tile(0, out_dse, out_mse, out_ke);
-    }
-}
-
-type EnergyStridedTile<'a, T> = (
-    usize,
-    usize,
-    &'a mut [T],
-    Option<&'a mut [T]>,
-    Option<&'a mut [T]>,
-);
-
-type IvtStridedTile<'a, T> = (usize, usize, &'a mut [T], &'a mut [T], &'a mut [T]);
-
-fn collect_energy_strided_tiles<'a, T>(
-    out_dse: &'a mut [T],
-    out_mse: Option<&'a mut [T]>,
-    out_ke: Option<&'a mut [T]>,
-    n_outer: usize,
-    n_inner: usize,
-    strided_tile: usize,
-) -> Vec<EnergyStridedTile<'a, T>> {
-    let mut tiles = Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
-    let mut dse_chunks = out_dse.chunks_exact_mut(n_inner);
-    let mut mse_chunks = out_mse.map(|s| s.chunks_exact_mut(n_inner));
-    let mut ke_chunks = out_ke.map(|s| s.chunks_exact_mut(n_inner));
-
-    for o in 0..n_outer {
-        let od = dse_chunks.next().expect("dse chunks");
-        let om = mse_chunks.as_mut().map(|it| it.next().expect("mse chunks"));
-        let ok = ke_chunks.as_mut().map(|it| it.next().expect("ke chunks"));
-
-        let d_segs = od.chunks_mut(strided_tile);
-        let mut m_segs = om.map(|s| s.chunks_mut(strided_tile));
-        let mut k_segs = ok.map(|s| s.chunks_mut(strided_tile));
-
-        for (t_idx, ds) in d_segs.enumerate() {
-            let ms = m_segs.as_mut().map(|it| it.next().expect("mse seg"));
-            let ks = k_segs.as_mut().map(|it| it.next().expect("ke seg"));
-            tiles.push((o, t_idx * strided_tile, ds, ms, ks));
-        }
-    }
-    tiles
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat, C: ThermoConstSource>(
-    t: &[T],
-    q: Option<&[T]>,
-    phi: &[T],
-    u: Option<&[T]>,
-    v: Option<&[T]>,
-    hyb: &HybridPrecomp<'_>,
-    ps: &[f64],
-    p_top: BoundSpec<'_>,
-    p_bottom: BoundSpec<'_>,
-    has_bounds: bool,
-    skipna: bool,
-    n_outer: usize,
-    nlev: usize,
-    n_inner: usize,
-    out_dse: &mut [T],
-    out_mse: Option<&mut [T]>,
-    out_ke: Option<&mut [T]>,
-    thermo: C,
-) {
-    let ncol = n_outer * n_inner;
-    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-    let tiles =
-        collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
-    let da = &hyb.da;
-    let db = &hyb.db;
-    let ak = hyb.ak;
-    let bk = hyb.bk;
-
-    let run_tile =
-        |scratch: &mut IntegralScratch<f64>,
-         (o, col_start, sd, mut sm, mut sk): EnergyStridedTile<'_, T>| {
-            let tile_cols = sd.len();
-            let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
-            let base = o * nlev * n_inner + col_start;
-
-            if !has_bounds {
-                scratch.acc0[..tile_cols].fill(0.0);
-                scratch.acc1[..tile_cols].fill(0.0);
-                scratch.acc2[..tile_cols].fill(0.0);
-                for k in 0..nlev {
-                    let da_k = da[k];
-                    let db_k = db[k];
-                    let off = base + k * n_inner;
-                    let tr = &t[off..off + tile_cols];
-                    let pr = &phi[off..off + tile_cols];
-                    for lj in 0..tile_cols {
-                        let w = da_k + db_k * ps_row[lj];
-                        scratch.acc0[lj] +=
-                            (thermo.cp_dry() * tr[lj].to_f64() + pr[lj].to_f64()) * w;
-                    }
-                    if let Some(qs) = q {
-                        let qr = &qs[off..off + tile_cols];
-                        for lj in 0..tile_cols {
-                            let w = da_k + db_k * ps_row[lj];
-                            scratch.acc1[lj] += qr[lj].to_f64() * w;
-                        }
-                    }
-                    if let (Some(us), Some(vs)) = (u, v) {
-                        let ur = &us[off..off + tile_cols];
-                        let vr = &vs[off..off + tile_cols];
-                        for lj in 0..tile_cols {
-                            let w = da_k + db_k * ps_row[lj];
-                            let uk = ur[lj].to_f64();
-                            let vk = vr[lj].to_f64();
-                            scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * w;
-                        }
-                    }
-                }
-                for lj in 0..tile_cols {
-                    if skipna
-                        && (!scratch.acc0[lj].is_finite()
-                            || (sm.is_some() && !scratch.acc1[lj].is_finite())
-                            || (sk.is_some() && !scratch.acc2[lj].is_finite()))
-                    {
-                        let ps_j = ps_row[lj];
-                        let mut sdse = 0.0_f64;
-                        let mut smse = 0.0_f64;
-                        let mut ske = 0.0_f64;
-                        let (mut ad, mut am, mut ak_f) = (false, false, false);
-                        for k in 0..nlev {
-                            let idx = (o * nlev + k) * n_inner + col_start + lj;
-                            let w = da[k] + db[k] * ps_j;
-                            let tk = t[idx].to_f64();
-                            let pk = phi[idx].to_f64();
-                            if tk.is_finite() && pk.is_finite() {
-                                sdse += (thermo.cp_dry() * tk + pk) * w;
-                                ad = true;
-                                if let Some(qs) = q {
-                                    let qk = qs[idx].to_f64();
-                                    if qk.is_finite() {
-                                        smse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
-                                        am = true;
-                                    }
-                                }
-                            }
-                            if let (Some(us), Some(vs)) = (u, v) {
-                                let uk = us[idx].to_f64();
-                                let vk = vs[idx].to_f64();
-                                if uk.is_finite() && vk.is_finite() {
-                                    ske += 0.5 * (uk * uk + vk * vk) * w;
-                                    ak_f = true;
-                                }
-                            }
-                        }
-                        sd[lj] = T::from_f64(if ad { sdse / thermo.g() } else { f64::NAN });
-                        if let Some(ref mut m_seg) = sm {
-                            m_seg[lj] = T::from_f64(if am { smse / thermo.g() } else { f64::NAN });
-                        }
-                        if let Some(ref mut k_seg) = sk {
-                            k_seg[lj] = T::from_f64(if ak_f { ske / thermo.g() } else { f64::NAN });
-                        }
-                    } else {
-                        sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
-                        if let Some(ref mut m_seg) = sm {
-                            m_seg[lj] = T::from_f64(
-                                (scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g(),
-                            );
-                        }
-                        if let Some(ref mut k_seg) = sk {
-                            k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
-                        }
-                    }
-                }
-                return;
-            }
-
-            // Bounded strided explicit phi
-            for lj in 0..tile_cols {
-                let j = o * n_inner + col_start + lj;
-                let ps_j = ps_row[lj];
-                let col_top = if !hyb.reversed {
-                    ak[0] + bk[0] * ps_j
-                } else {
-                    ak[nlev] + bk[nlev] * ps_j
-                };
-                let col_bot = if !hyb.reversed {
-                    ak[nlev] + bk[nlev] * ps_j
-                } else {
-                    ak[0] + bk[0] * ps_j
-                };
-                let Some((et, eb, _)) =
-                    resolve_col_bounds(col_top, col_bot, p_top, p_bottom, None, false, j)
-                else {
-                    let nan = T::from_f64(f64::NAN);
-                    sd[lj] = nan;
-                    if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = nan;
-                    }
-                    if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = nan;
-                    }
-                    continue;
-                };
-                let mut sdse = 0.0_f64;
-                let mut smse = 0.0_f64;
-                let mut ske = 0.0_f64;
-                let (mut ad, mut am, mut ak_f) = (false, false, false);
-                let (mut nd, mut nm, mut nk) = (false, false, false);
-                let mut any_w = false;
-                for k in 0..nlev {
-                    let (lo, hi) = hyb.layer_bounds(k, ps_j);
-                    let w = layer_overlap(lo, hi, et, eb);
-                    if w > 0.0 {
-                        any_w = true;
-                        let idx = (o * nlev + k) * n_inner + col_start + lj;
-                        let tk = t[idx].to_f64();
-                        let pk = phi[idx].to_f64();
-                        if tk.is_finite() && pk.is_finite() {
-                            sdse += (thermo.cp_dry() * tk + pk) * w;
-                            ad = true;
-                            if let Some(qs) = q {
-                                let qk = qs[idx].to_f64();
-                                if qk.is_finite() {
-                                    smse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
-                                    am = true;
-                                } else if !skipna {
-                                    nm = true;
-                                }
-                            }
-                        } else if !skipna {
-                            nd = true;
-                            nm = true;
-                        }
-                        if let (Some(us), Some(vs)) = (u, v) {
-                            let uk = us[idx].to_f64();
-                            let vk = vs[idx].to_f64();
-                            if uk.is_finite() && vk.is_finite() {
-                                ske += 0.5 * (uk * uk + vk * vk) * w;
-                                ak_f = true;
-                            } else if !skipna {
-                                nk = true;
-                            }
-                        }
-                    }
-                }
-                sd[lj] = T::from_f64(if nd || (skipna && any_w && !ad) {
-                    f64::NAN
-                } else {
-                    sdse / thermo.g()
-                });
-                if let Some(ref mut m_seg) = sm {
-                    m_seg[lj] = T::from_f64(if nm || (skipna && any_w && !am) {
-                        f64::NAN
-                    } else {
-                        smse / thermo.g()
-                    });
-                }
-                if let Some(ref mut k_seg) = sk {
-                    k_seg[lj] = T::from_f64(if nk || (skipna && any_w && !ak_f) {
-                        f64::NAN
-                    } else {
-                        ske / thermo.g()
-                    });
-                }
-            }
-        };
-
-    if should_parallelize(ncol * nlev) {
-        tiles.into_par_iter().for_each_init(
-            || IntegralScratch::<f64>::new(nlev, false, false, strided_tile),
-            run_tile,
-        );
-    } else {
-        let mut sc = IntegralScratch::<f64>::new(nlev, false, false, strided_tile);
-        for tile in tiles {
-            run_tile(&mut sc, tile);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource>(
-    t: &[T],
-    q: Option<&[T]>,
-    u: Option<&[T]>,
-    v: Option<&[T]>,
-    orog: BoundSpec<'_>,
-    hyb: &HybridPrecomp<'_>,
-    ps: &[f64],
-    p_top: BoundSpec<'_>,
-    p_bottom: BoundSpec<'_>,
-    has_bounds: bool,
-    skipna: bool,
-    n_outer: usize,
-    nlev: usize,
-    n_inner: usize,
-    out_dse: &mut [T],
-    out_mse: Option<&mut [T]>,
-    out_ke: Option<&mut [T]>,
-    thermo: C,
-) {
-    let ncol = n_outer * n_inner;
-    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-    let tiles =
-        collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
-    let ak = hyb.ak;
-    let bk = hyb.bk;
-
-    let run_tile =
-        |scratch: &mut IntegralScratch<f64>,
-         (o, col_start, sd, mut sm, mut sk): EnergyStridedTile<'_, T>| {
-            let tile_cols = sd.len();
-            let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
-
-            for lj in 0..tile_cols {
-                let j = o * n_inner + col_start + lj;
-                let orog_j = orog.get(j).unwrap_or(0.0);
-                scratch.phi_bot[lj] = orog_j;
-                scratch.acc0[lj] = 0.0;
-                scratch.acc1[lj] = 0.0;
-                scratch.acc2[lj] = 0.0;
-
-                if !orog_j.is_finite() {
-                    scratch.col_valid[lj] = false;
-                    continue;
-                }
-                if has_bounds {
-                    let ps_j = ps_row[lj];
-                    let col_top = if !hyb.reversed {
-                        ak[0] + bk[0] * ps_j
-                    } else {
-                        ak[nlev] + bk[nlev] * ps_j
-                    };
-                    let col_bot = if !hyb.reversed {
-                        ak[nlev] + bk[nlev] * ps_j
-                    } else {
-                        ak[0] + bk[0] * ps_j
-                    };
-                    if let Some((et, eb, _)) =
-                        resolve_col_bounds(col_top, col_bot, p_top, p_bottom, None, false, j)
-                    {
-                        scratch.et_tile[lj] = et;
-                        scratch.eb_tile[lj] = eb;
-                        scratch.col_valid[lj] = true;
-                    } else {
-                        scratch.col_valid[lj] = false;
-                    }
-                } else {
-                    scratch.et_tile[lj] = 0.0;
-                    scratch.eb_tile[lj] = f64::INFINITY;
-                    scratch.col_valid[lj] = true;
-                }
-            }
-
-            let base = o * nlev * n_inner + col_start;
-            let step_k = |k: usize, scratch: &mut IntegralScratch<f64>| {
-                let off = base + k * n_inner;
-                let tr = &t[off..off + tile_cols];
-                let qr = q.map(|qs| &qs[off..off + tile_cols]);
-                let ur = u.map(|us| &us[off..off + tile_cols]);
-                let vr = v.map(|vs| &vs[off..off + tile_cols]);
-                let is_top = if !hyb.reversed { k == 0 } else { k == nlev - 1 };
-
-                if !hyb.reversed && k < hyb.n_pure_p {
-                    let dp = hyb.prefix_dp[k];
-                    let lnpr = hyb.prefix_lnpr[k];
-                    let alph = hyb.prefix_alph[k];
-                    let p_t = ak[k];
-                    let p_b = ak[k + 1];
-                    for lj in 0..tile_cols {
-                        if !scratch.col_valid[lj] {
-                            continue;
-                        }
-                        let tk = tr[lj].to_f64();
-                        let qk = qr.map_or(0.0, |r| r[lj].to_f64());
-                        let r_moist = if qr.is_some() {
-                            thermo.r_moist(qk)
-                        } else {
-                            thermo.rd()
-                        };
-                        let rt = r_moist * tk;
-                        let phi_k = scratch.phi_bot[lj] + alph * rt;
-                        scratch.phi_bot[lj] += rt * lnpr;
-                        let w = if has_bounds {
-                            layer_overlap(p_t, p_b, scratch.et_tile[lj], scratch.eb_tile[lj])
-                        } else {
-                            dp
-                        };
-                        if w > 0.0 {
-                            scratch.acc0[lj] += (thermo.cp_dry() * tk + phi_k) * w;
-                            if qr.is_some() {
-                                scratch.acc1[lj] += qk * w;
-                            }
-                            if let (Some(u_r), Some(v_r)) = (ur, vr) {
-                                let uk = u_r[lj].to_f64();
-                                let vk = v_r[lj].to_f64();
-                                scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * w;
-                            }
-                        }
-                    }
-                } else {
-                    let a0 = ak[k];
-                    let b0 = bk[k];
-                    let a1 = ak[k + 1];
-                    let b1 = bk[k + 1];
-                    for lj in 0..tile_cols {
-                        if !scratch.col_valid[lj] {
-                            continue;
-                        }
-                        let ps_j = ps_row[lj];
-                        let p0 = a0 + b0 * ps_j;
-                        let p1 = a1 + b1 * ps_j;
-                        let (p_t, p_b) = if !hyb.reversed { (p0, p1) } else { (p1, p0) };
-                        let dp = p_b - p_t;
-                        let (lnpr, alph) = eval_gphpre_layer_fast(
-                            p_t,
-                            p_b,
-                            is_top,
-                            hyb.has_zero_top,
-                            thermo.top_pressure(),
-                        );
-                        let tk = tr[lj].to_f64();
-                        let qk = qr.map_or(0.0, |r| r[lj].to_f64());
-                        let r_moist = if qr.is_some() {
-                            thermo.r_moist(qk)
-                        } else {
-                            thermo.rd()
-                        };
-                        let rt = r_moist * tk;
-                        let phi_k = scratch.phi_bot[lj] + alph * rt;
-                        scratch.phi_bot[lj] += rt * lnpr;
-                        let w = if has_bounds {
-                            layer_overlap(p_t, p_b, scratch.et_tile[lj], scratch.eb_tile[lj])
-                        } else {
-                            dp
-                        };
-                        if w > 0.0 {
-                            scratch.acc0[lj] += (thermo.cp_dry() * tk + phi_k) * w;
-                            if qr.is_some() {
-                                scratch.acc1[lj] += qk * w;
-                            }
-                            if let (Some(u_r), Some(v_r)) = (ur, vr) {
-                                let uk = u_r[lj].to_f64();
-                                let vk = v_r[lj].to_f64();
-                                scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * w;
-                            }
-                        }
-                    }
-                }
-            };
-
-            if !hyb.reversed {
-                for k in (0..nlev).rev() {
-                    step_k(k, scratch);
-                }
-            } else {
-                for k in 0..nlev {
-                    step_k(k, scratch);
-                }
-            }
-
-            for lj in 0..tile_cols {
-                if !scratch.col_valid[lj] {
-                    let nan = T::from_f64(f64::NAN);
-                    sd[lj] = nan;
-                    if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = nan;
-                    }
-                    if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = nan;
-                    }
-                    continue;
-                }
-                if skipna
-                    && (!scratch.acc0[lj].is_finite()
-                        || (sm.is_some() && !scratch.acc1[lj].is_finite())
-                        || (sk.is_some() && !scratch.acc2[lj].is_finite()))
-                {
-                    let j = o * n_inner + col_start + lj;
-                    let ps_j = ps_row[lj];
-                    let mut phi_bot = orog.get(j).unwrap_or(0.0);
-                    let (mut sdse, mut smse, mut ske) = (0.0_f64, 0.0_f64, 0.0_f64);
-                    let (mut ad, mut am, mut ak_f) = (false, false, false);
-                    let mut any_w = false;
-                    let mut step_skip = |k: usize| {
-                        let idx = (o * nlev + k) * n_inner + col_start + lj;
-                        let (p_t, p_b) = hyb.layer_bounds(k, ps_j);
-                        let is_top = if !hyb.reversed { k == 0 } else { k == nlev - 1 };
-                        let (lnpr, alph) = eval_gphpre_layer_fast(
-                            p_t,
-                            p_b,
-                            is_top,
-                            hyb.has_zero_top,
-                            thermo.top_pressure(),
-                        );
-                        let tk = t[idx].to_f64();
-                        let qk = q.map_or(0.0, |qs| qs[idx].to_f64());
-                        let r_moist = if q.is_some() && qk.is_finite() {
-                            thermo.r_moist(qk)
-                        } else {
-                            thermo.rd()
-                        };
-                        let phi_k = if tk.is_finite() {
-                            let rt = r_moist * tk;
-                            let pk = phi_bot + alph * rt;
-                            phi_bot += rt * lnpr;
-                            pk
-                        } else {
-                            f64::NAN
-                        };
-                        let w = if has_bounds {
-                            layer_overlap(p_t, p_b, scratch.et_tile[lj], scratch.eb_tile[lj])
-                        } else {
-                            p_b - p_t
-                        };
-                        if w > 0.0 {
-                            any_w = true;
-                            if tk.is_finite() && phi_k.is_finite() {
-                                sdse += (thermo.cp_dry() * tk + phi_k) * w;
-                                ad = true;
-                                if let Some(qs) = q {
-                                    let qv = qs[idx].to_f64();
-                                    if qv.is_finite() {
-                                        smse +=
-                                            (thermo.cp_dry() * tk + phi_k + thermo.lv() * qv) * w;
-                                        am = true;
-                                    }
-                                }
-                            }
-                            if let (Some(us), Some(vs)) = (u, v) {
-                                let uk = us[idx].to_f64();
-                                let vk = vs[idx].to_f64();
-                                if uk.is_finite() && vk.is_finite() {
-                                    ske += 0.5 * (uk * uk + vk * vk) * w;
-                                    ak_f = true;
-                                }
-                            }
-                        }
-                    };
-                    if !hyb.reversed {
-                        for k in (0..nlev).rev() {
-                            step_skip(k);
-                        }
-                    } else {
-                        for k in 0..nlev {
-                            step_skip(k);
-                        }
-                    }
-                    sd[lj] = T::from_f64(if any_w && !ad {
-                        f64::NAN
-                    } else {
-                        sdse / thermo.g()
-                    });
-                    if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = T::from_f64(if any_w && !am {
-                            f64::NAN
-                        } else {
-                            smse / thermo.g()
-                        });
-                    }
-                    if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = T::from_f64(if any_w && !ak_f {
-                            f64::NAN
-                        } else {
-                            ske / thermo.g()
-                        });
-                    }
-                } else {
-                    sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
-                    if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = T::from_f64(
-                            (scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g(),
-                        );
-                    }
-                    if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
-                    }
-                }
-            }
-        };
-
-    if should_parallelize(ncol * nlev) {
-        tiles.into_par_iter().for_each_init(
-            || IntegralScratch::<f64>::new(nlev, false, false, strided_tile),
-            run_tile,
-        );
-    } else {
-        let mut sc = IntegralScratch::<f64>::new(nlev, false, false, strided_tile);
-        for tile in tiles {
-            run_tile(&mut sc, tile);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cold]
-#[inline(never)]
-fn eval_energy_1d_explicit_exact<T: ZeroAllocFloat, C: ThermoConstSource>(
-    t: &[T],
-    q: Option<&[T]>,
-    phi: &[T],
-    u: Option<&[T]>,
-    v: Option<&[T]>,
-    weights: &[f64],
-    k_start: usize,
-    k_end: usize,
-    skipna: bool,
-    o: usize,
-    nlev: usize,
-    n_inner: usize,
-    col_start: usize,
-    lj: usize,
-    sd: &mut [T],
-    mut sm: Option<&mut [T]>,
-    mut sk: Option<&mut [T]>,
-    thermo: C,
-) {
-    let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut any_d, mut any_m, mut any_k) = (false, false, false);
-    let (mut nan_d, mut nan_m, mut nan_k) = (false, false, false);
-    let mut any_w = false;
-
-    let col_base = if n_inner == 1 {
-        (col_start + lj) * nlev
-    } else {
-        o * nlev * n_inner + col_start + lj
-    };
-    for (k, &w) in weights.iter().enumerate().take(k_end).skip(k_start) {
-        if w > 0.0 {
-            any_w = true;
-            let idx = col_base + k * n_inner;
-            let tk = t[idx].to_f64();
-            let pk = phi[idx].to_f64();
-            if tk.is_finite() && pk.is_finite() {
-                s_dse += (thermo.cp_dry() * tk + pk) * w;
-                any_d = true;
-                if let Some(qs) = q {
-                    let qk = qs[idx].to_f64();
-                    if qk.is_finite() {
-                        s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
-                        any_m = true;
-                    } else if !skipna {
-                        nan_m = true;
-                    }
-                }
-            } else if !skipna {
-                nan_d = true;
-                nan_m = true;
-            }
-            if let (Some(us), Some(vs)) = (u, v) {
-                let uk = us[idx].to_f64();
-                let vk = vs[idx].to_f64();
-                if uk.is_finite() && vk.is_finite() {
-                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                    any_k = true;
-                } else if !skipna {
-                    nan_k = true;
-                }
-            }
-        }
-    }
-
-    sd[lj] = T::from_f64(if nan_d || (skipna && any_w && !any_d) {
-        f64::NAN
-    } else {
-        s_dse / thermo.g()
-    });
-    if let Some(ref mut ms) = sm {
-        ms[lj] = T::from_f64(if nan_m || (skipna && any_w && !any_m) {
-            f64::NAN
-        } else {
-            s_mse / thermo.g()
-        });
-    }
-    if let Some(ref mut ks) = sk {
-        ks[lj] = T::from_f64(if nan_k || (skipna && any_w && !any_k) {
-            f64::NAN
-        } else {
-            s_ke / thermo.g()
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cold]
-#[inline(never)]
-fn eval_energy_1d_hydro_exact<T: ZeroAllocFloat, C: ThermoConstSource>(
-    t: &[T],
-    q: Option<&[T]>,
-    u: Option<&[T]>,
-    v: Option<&[T]>,
-    orog: BoundSpec<'_>,
-    weights: &[f64],
-    lnpr: &[f64],
-    alph: &[f64],
-    reversed: bool,
-    skipna: bool,
-    o: usize,
-    nlev: usize,
-    n_inner: usize,
-    col_start: usize,
-    lj: usize,
-    sd: &mut [T],
-    mut sm: Option<&mut [T]>,
-    mut sk: Option<&mut [T]>,
-    thermo: C,
-) {
-    let j = o * n_inner + col_start + lj;
-    let orog_j = orog.get(j).unwrap_or(0.0);
-    if !orog_j.is_finite() {
-        let nan = T::from_f64(f64::NAN);
-        sd[lj] = nan;
-        if let Some(ref mut ms) = sm {
-            ms[lj] = nan;
-        }
-        if let Some(ref mut ks) = sk {
-            ks[lj] = nan;
-        }
-        return;
-    }
-    let mut phi_bot = orog_j;
-    let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut any_d, mut any_m, mut any_k) = (false, false, false);
-    let (mut nan_d, mut nan_m, mut nan_k) = (false, false, false);
-    let mut any_w = false;
-
-    let col_base = if n_inner == 1 {
-        j * nlev
-    } else {
-        o * nlev * n_inner + col_start + lj
-    };
-    let mut step = |k: usize| {
-        let idx = col_base + k * n_inner;
-        let tk = t[idx].to_f64();
-        let qk = q.map_or(0.0, |qs| qs[idx].to_f64());
-        let phi_k = if skipna && !tk.is_finite() {
-            f64::NAN
-        } else {
-            let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
-                thermo.r_moist(qk)
-            } else {
-                thermo.rd()
-            };
-            let rt = r_moist * tk;
-            let pk = phi_bot + alph[k] * rt;
-            phi_bot += rt * lnpr[k];
-            pk
-        };
-        let w = weights[k];
-        if w > 0.0 {
-            any_w = true;
-            if tk.is_finite() && phi_k.is_finite() {
-                s_dse += (thermo.cp_dry() * tk + phi_k) * w;
-                any_d = true;
-                if q.is_some() {
-                    if qk.is_finite() {
-                        s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
-                        any_m = true;
-                    } else if !skipna {
-                        nan_m = true;
-                    }
-                }
-            } else if !skipna {
-                nan_d = true;
-                nan_m = true;
-            }
-            if let (Some(us), Some(vs)) = (u, v) {
-                let uk = us[idx].to_f64();
-                let vk = vs[idx].to_f64();
-                if uk.is_finite() && vk.is_finite() {
-                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                    any_k = true;
-                } else if !skipna {
-                    nan_k = true;
-                }
-            }
-        }
-    };
-
-    if !reversed {
-        for k in (0..nlev).rev() {
-            step(k);
-        }
-    } else {
-        for k in 0..nlev {
-            step(k);
-        }
-    }
-
-    sd[lj] = T::from_f64(if nan_d || (skipna && any_w && !any_d) {
-        f64::NAN
-    } else {
-        s_dse / thermo.g()
-    });
-    if let Some(ref mut ms) = sm {
-        ms[lj] = T::from_f64(if nan_m || (skipna && any_w && !any_m) {
-            f64::NAN
-        } else {
-            s_mse / thermo.g()
-        });
-    }
-    if let Some(ref mut ks) = sk {
-        ks[lj] = T::from_f64(if nan_k || (skipna && any_w && !any_k) {
-            f64::NAN
-        } else {
-            s_ke / thermo.g()
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
-    t: &[T],
-    q: Option<&[T]>,
-    phi: Option<&[T]>,
-    u: Option<&[T]>,
-    v: Option<&[T]>,
-    orog: BoundSpec<'_>,
-    p1d: &Pressure1D,
-    weights: &[f64],
-    k_start: usize,
-    k_end: usize,
-    skipna: bool,
-    n_outer: usize,
-    nlev: usize,
-    n_inner: usize,
-    out_dse: &mut [T],
-    mut out_mse: Option<&mut [T]>,
-    mut out_ke: Option<&mut [T]>,
-    thermo: C,
-) {
-    let ncol = n_outer * n_inner;
-    if !weights.is_empty() && k_start == 0 && k_end == 0 && weights[0].is_nan() {
-        let nan = T::from_f64(f64::NAN);
-        out_dse.fill(nan);
-        if let Some(ref mut m) = out_mse {
-            m.fill(nan);
-        }
-        if let Some(ref mut k) = out_ke {
-            k.fill(nan);
-        }
-        return;
-    }
-
-    if let Some(phi_slice) = phi {
-        if n_inner == 1 {
-            let run_tile = |col_start: usize,
-                            cdse: &mut [T],
-                            mut cmse: Option<&mut [T]>,
-                            mut cke: Option<&mut [T]>| {
-                for lj in 0..cdse.len() {
-                    let j = col_start + lj;
-                    let off = j * nlev;
-                    let tc = &t[off..off + nlev];
-                    let pc = &phi_slice[off..off + nlev];
-                    let qc = q.map(|s| &s[off..off + nlev]);
-                    let uc = u.map(|s| &s[off..off + nlev]);
-                    let vc = v.map(|s| &s[off..off + nlev]);
-
-                    let (mut s_dse, mut s_q, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
-                    for k in k_start..k_end {
-                        let w = weights[k];
-                        let tk = tc[k].to_f64();
-                        let pk = pc[k].to_f64();
-                        s_dse += (thermo.cp_dry() * tk + pk) * w;
-                        if let Some(qcol) = qc {
-                            s_q += qcol[k].to_f64() * w;
-                        }
-                        if let (Some(ucol), Some(vcol)) = (uc, vc) {
-                            let uk = ucol[k].to_f64();
-                            let vk = vcol[k].to_f64();
-                            s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                        }
-                    }
-                    let ok = s_dse.is_finite()
-                        && (cmse.is_none() || s_q.is_finite())
-                        && (cke.is_none() || s_ke.is_finite());
-                    if ok {
-                        cdse[lj] = T::from_f64(s_dse / thermo.g());
-                        if let Some(ref mut ms) = cmse {
-                            ms[lj] = T::from_f64((s_dse + thermo.lv() * s_q) / thermo.g());
-                        }
-                        if let Some(ref mut kes) = cke {
-                            kes[lj] = T::from_f64(s_ke / thermo.g());
-                        }
-                    } else {
-                        eval_energy_1d_explicit_exact(
-                            t,
-                            q,
-                            phi_slice,
-                            u,
-                            v,
-                            weights,
-                            k_start,
-                            k_end,
-                            skipna,
-                            0,
-                            nlev,
-                            1,
-                            col_start,
-                            lj,
-                            cdse,
-                            cmse.as_deref_mut(),
-                            cke.as_deref_mut(),
-                            thermo,
-                        );
-                    }
-                }
-            };
-            run_energy_tiles_1d(out_dse, out_mse, out_ke, ncol, nlev, run_tile);
-            return;
-        }
-
-        let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-        let tiles =
-            collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
-        let run_tile =
-            |scratch: &mut IntegralScratch<f64>,
-             (o, col_start, sd, mut sm, mut sk): EnergyStridedTile<'_, T>| {
-                let tile_cols = sd.len();
-                scratch.acc0[..tile_cols].fill(0.0);
-                scratch.acc1[..tile_cols].fill(0.0);
-                scratch.acc2[..tile_cols].fill(0.0);
-                let base = o * nlev * n_inner + col_start;
-                for (k, &wk) in weights.iter().enumerate().take(k_end).skip(k_start) {
-                    if wk == 0.0 {
-                        continue;
-                    }
-                    let off = base + k * n_inner;
-                    let tr = &t[off..off + tile_cols];
-                    let pr = &phi_slice[off..off + tile_cols];
-                    for lj in 0..tile_cols {
-                        scratch.acc0[lj] +=
-                            (thermo.cp_dry() * tr[lj].to_f64() + pr[lj].to_f64()) * wk;
-                    }
-                    if let Some(qs) = q {
-                        let qr = &qs[off..off + tile_cols];
-                        for lj in 0..tile_cols {
-                            scratch.acc1[lj] += qr[lj].to_f64() * wk;
-                        }
-                    }
-                    if let (Some(us), Some(vs)) = (u, v) {
-                        let ur = &us[off..off + tile_cols];
-                        let vr = &vs[off..off + tile_cols];
-                        for lj in 0..tile_cols {
-                            let uk = ur[lj].to_f64();
-                            let vk = vr[lj].to_f64();
-                            scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * wk;
-                        }
-                    }
-                }
-                for lj in 0..tile_cols {
-                    let ok = scratch.acc0[lj].is_finite()
-                        && (sm.is_none() || scratch.acc1[lj].is_finite())
-                        && (sk.is_none() || scratch.acc2[lj].is_finite());
-                    if ok {
-                        sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
-                        if let Some(ref mut m_seg) = sm {
-                            m_seg[lj] = T::from_f64(
-                                (scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g(),
-                            );
-                        }
-                        if let Some(ref mut k_seg) = sk {
-                            k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
-                        }
-                    } else {
-                        eval_energy_1d_explicit_exact(
-                            t,
-                            q,
-                            phi_slice,
-                            u,
-                            v,
-                            weights,
-                            k_start,
-                            k_end,
-                            skipna,
-                            o,
-                            nlev,
-                            n_inner,
-                            col_start,
-                            lj,
-                            sd,
-                            sm.as_deref_mut(),
-                            sk.as_deref_mut(),
-                            thermo,
-                        );
-                    }
-                }
-            };
-        if should_parallelize(ncol * nlev) {
-            tiles.into_par_iter().for_each_init(
-                || IntegralScratch::<f64>::new(nlev, false, false, strided_tile),
-                run_tile,
-            );
-        } else {
-            let mut sc = IntegralScratch::<f64>::new(nlev, false, false, strided_tile);
-            for tile in tiles {
-                run_tile(&mut sc, tile);
-            }
-        }
-        return;
-    }
-
-    // Hydrostatic GPHPRE + GPGEO on 1D pressure grid: precompute (lnpr, alph) once in O(nlev)!
-    let col_top = if !p1d.reversed {
-        p1d.p_lo[0]
-    } else {
-        p1d.p_lo[nlev - 1]
-    };
-    let top_pressure = thermo.top_pressure();
-    let has_zero_top = col_top <= top_pressure;
-    let top_k = if !p1d.reversed { 0 } else { nlev - 1 };
-    let mut lnpr = Vec::with_capacity(nlev);
-    let mut alph = Vec::with_capacity(nlev);
-    for k in 0..nlev {
-        let (lp, al) = eval_gphpre_layer_fast(
-            p1d.p_lo[k],
-            p1d.p_hi[k],
-            k == top_k,
-            has_zero_top,
-            top_pressure,
-        );
-        lnpr.push(lp);
-        alph.push(al);
-    }
-
-    if n_inner == 1 {
-        let run_tile = |col_start: usize,
-                        cdse: &mut [T],
-                        mut cmse: Option<&mut [T]>,
-                        mut cke: Option<&mut [T]>| {
-            let tile_cols = cdse.len();
-            let mut lj = 0usize;
-            while lj + 4 <= tile_cols {
-                let j0 = col_start + lj;
-                let orog4 = [
-                    orog.get(j0).unwrap_or(0.0),
-                    orog.get(j0 + 1).unwrap_or(0.0),
-                    orog.get(j0 + 2).unwrap_or(0.0),
-                    orog.get(j0 + 3).unwrap_or(0.0),
-                ];
-                if orog4.iter().all(|v| v.is_finite()) {
-                    let mut phi_bot = orog4;
-                    let mut s_dse = [0.0_f64; 4];
-                    let mut s_q = [0.0_f64; 4];
-                    let mut s_ke = [0.0_f64; 4];
-                    let off0 = j0 * nlev;
-                    let t0 = &t[off0..off0 + nlev];
-                    let t1 = &t[off0 + nlev..off0 + 2 * nlev];
-                    let t2 = &t[off0 + 2 * nlev..off0 + 3 * nlev];
-                    let t3 = &t[off0 + 3 * nlev..off0 + 4 * nlev];
-                    let qs = q.map(|s| {
-                        (
-                            &s[off0..off0 + nlev],
-                            &s[off0 + nlev..off0 + 2 * nlev],
-                            &s[off0 + 2 * nlev..off0 + 3 * nlev],
-                            &s[off0 + 3 * nlev..off0 + 4 * nlev],
-                        )
-                    });
-                    let uvs = match (u, v) {
-                        (Some(us), Some(vs)) => Some((
-                            &us[off0..off0 + nlev],
-                            &us[off0 + nlev..off0 + 2 * nlev],
-                            &us[off0 + 2 * nlev..off0 + 3 * nlev],
-                            &us[off0 + 3 * nlev..off0 + 4 * nlev],
-                            &vs[off0..off0 + nlev],
-                            &vs[off0 + nlev..off0 + 2 * nlev],
-                            &vs[off0 + 2 * nlev..off0 + 3 * nlev],
-                            &vs[off0 + 3 * nlev..off0 + 4 * nlev],
-                        )),
-                        _ => None,
-                    };
-
-                    let mut step_k = |k: usize| {
-                        let wk = weights[k];
-                        let lk = lnpr[k];
-                        let ak = alph[k];
-                        let tk = [
-                            t0[k].to_f64(),
-                            t1[k].to_f64(),
-                            t2[k].to_f64(),
-                            t3[k].to_f64(),
-                        ];
-                        let qk = match qs {
-                            Some((q0, q1, q2, q3)) => [
-                                q0[k].to_f64(),
-                                q1[k].to_f64(),
-                                q2[k].to_f64(),
-                                q3[k].to_f64(),
-                            ],
-                            None => [0.0; 4],
-                        };
-                        if wk > 0.0 {
-                            for m in 0..4 {
-                                let r_moist = if qs.is_some() {
-                                    thermo.r_moist(qk[m])
-                                } else {
-                                    thermo.rd()
-                                };
-                                let rt = r_moist * tk[m];
-                                let phi_k = phi_bot[m] + ak * rt;
-                                phi_bot[m] += rt * lk;
-                                s_dse[m] += (thermo.cp_dry() * tk[m] + phi_k) * wk;
-                                if qs.is_some() {
-                                    s_q[m] += qk[m] * wk;
-                                }
-                            }
-                            if let Some((u0, u1, u2, u3, v0, v1, v2, v3)) = uvs {
-                                let uk = [
-                                    u0[k].to_f64(),
-                                    u1[k].to_f64(),
-                                    u2[k].to_f64(),
-                                    u3[k].to_f64(),
-                                ];
-                                let vk = [
-                                    v0[k].to_f64(),
-                                    v1[k].to_f64(),
-                                    v2[k].to_f64(),
-                                    v3[k].to_f64(),
-                                ];
-                                for m in 0..4 {
-                                    s_ke[m] += 0.5 * (uk[m] * uk[m] + vk[m] * vk[m]) * wk;
-                                }
-                            }
-                        } else {
-                            for m in 0..4 {
-                                let r_moist = if qs.is_some() {
-                                    thermo.r_moist(qk[m])
-                                } else {
-                                    thermo.rd()
-                                };
-                                phi_bot[m] += r_moist * tk[m] * lk;
-                            }
-                        }
-                    };
-                    if !p1d.reversed {
-                        for k in (0..nlev).rev() {
-                            step_k(k);
-                        }
-                    } else {
-                        for k in 0..nlev {
-                            step_k(k);
-                        }
-                    }
-
-                    for m in 0..4 {
-                        let ok = s_dse[m].is_finite()
-                            && (cmse.is_none() || s_q[m].is_finite())
-                            && (cke.is_none() || s_ke[m].is_finite());
-                        if ok {
-                            cdse[lj + m] = T::from_f64(s_dse[m] / thermo.g());
-                            if let Some(ref mut ms) = cmse {
-                                ms[lj + m] =
-                                    T::from_f64((s_dse[m] + thermo.lv() * s_q[m]) / thermo.g());
-                            }
-                            if let Some(ref mut kes) = cke {
-                                kes[lj + m] = T::from_f64(s_ke[m] / thermo.g());
-                            }
-                        } else {
-                            eval_energy_1d_hydro_exact(
-                                t,
-                                q,
-                                u,
-                                v,
-                                orog,
-                                weights,
-                                &lnpr,
-                                &alph,
-                                p1d.reversed,
-                                skipna,
-                                0,
-                                nlev,
-                                1,
-                                col_start,
-                                lj + m,
-                                cdse,
-                                cmse.as_deref_mut(),
-                                cke.as_deref_mut(),
-                                thermo,
-                            );
-                        }
-                    }
-                    lj += 4;
-                    continue;
-                }
-                for m in 0..4 {
-                    eval_energy_1d_hydro_exact(
-                        t,
-                        q,
-                        u,
-                        v,
-                        orog,
-                        weights,
-                        &lnpr,
-                        &alph,
-                        p1d.reversed,
-                        skipna,
-                        0,
-                        nlev,
-                        1,
-                        col_start,
-                        lj + m,
-                        cdse,
-                        cmse.as_deref_mut(),
-                        cke.as_deref_mut(),
-                        thermo,
-                    );
-                }
-                lj += 4;
-            }
-            while lj < tile_cols {
-                eval_energy_1d_hydro_exact(
-                    t,
-                    q,
-                    u,
-                    v,
-                    orog,
-                    weights,
-                    &lnpr,
-                    &alph,
-                    p1d.reversed,
-                    skipna,
-                    0,
-                    nlev,
-                    1,
-                    col_start,
-                    lj,
-                    cdse,
-                    cmse.as_deref_mut(),
-                    cke.as_deref_mut(),
-                    thermo,
-                );
-                lj += 1;
-            }
-        };
-        run_energy_tiles_1d(out_dse, out_mse, out_ke, ncol, nlev, run_tile);
-        return;
-    }
-
-    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-    let tiles =
-        collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
-    let run_tile =
-        |scratch: &mut IntegralScratch<f64>,
-         (o, col_start, sd, mut sm, mut sk): EnergyStridedTile<'_, T>| {
-            let tile_cols = sd.len();
-            for lj in 0..tile_cols {
-                let j = o * n_inner + col_start + lj;
-                let orog_j = orog.get(j).unwrap_or(0.0);
-                scratch.phi_bot[lj] = orog_j;
-                scratch.acc0[lj] = 0.0;
-                scratch.acc1[lj] = 0.0;
-                scratch.acc2[lj] = 0.0;
-                scratch.col_valid[lj] = orog_j.is_finite();
-            }
-            let base = o * nlev * n_inner + col_start;
-            let step_k = |k: usize, scratch: &mut IntegralScratch<f64>| {
-                let off = base + k * n_inner;
-                let tr = &t[off..off + tile_cols];
-                let qr = q.map(|qs| &qs[off..off + tile_cols]);
-                let wk = weights[k];
-                let lk = lnpr[k];
-                let ak = alph[k];
-                if wk > 0.0 {
-                    for lj in 0..tile_cols {
-                        let tk = tr[lj].to_f64();
-                        let qk = qr.map_or(0.0, |r| r[lj].to_f64());
-                        let r_moist = if qr.is_some() {
-                            thermo.r_moist(qk)
-                        } else {
-                            thermo.rd()
-                        };
-                        let rt = r_moist * tk;
-                        let phi_k = scratch.phi_bot[lj] + ak * rt;
-                        scratch.phi_bot[lj] += rt * lk;
-                        scratch.acc0[lj] += (thermo.cp_dry() * tk + phi_k) * wk;
-                        if qr.is_some() {
-                            scratch.acc1[lj] += qk * wk;
-                        }
-                    }
-                    if let (Some(us), Some(vs)) = (u, v) {
-                        let ur = &us[off..off + tile_cols];
-                        let vr = &vs[off..off + tile_cols];
-                        for lj in 0..tile_cols {
-                            let uk = ur[lj].to_f64();
-                            let vk = vr[lj].to_f64();
-                            scratch.acc2[lj] += 0.5 * (uk * uk + vk * vk) * wk;
-                        }
-                    }
-                } else {
-                    for lj in 0..tile_cols {
-                        let tk = tr[lj].to_f64();
-                        let qk = qr.map_or(0.0, |r| r[lj].to_f64());
-                        let r_moist = if qr.is_some() {
-                            thermo.r_moist(qk)
-                        } else {
-                            thermo.rd()
-                        };
-                        scratch.phi_bot[lj] += r_moist * tk * lk;
-                    }
-                }
-            };
-            if !p1d.reversed {
-                for k in (0..nlev).rev() {
-                    step_k(k, scratch);
-                }
-            } else {
-                for k in 0..nlev {
-                    step_k(k, scratch);
-                }
-            }
-
-            for lj in 0..tile_cols {
-                let ok = scratch.col_valid[lj]
-                    && scratch.acc0[lj].is_finite()
-                    && (sm.is_none() || scratch.acc1[lj].is_finite())
-                    && (sk.is_none() || scratch.acc2[lj].is_finite());
-                if ok {
-                    sd[lj] = T::from_f64(scratch.acc0[lj] / thermo.g());
-                    if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = T::from_f64(
-                            (scratch.acc0[lj] + thermo.lv() * scratch.acc1[lj]) / thermo.g(),
-                        );
-                    }
-                    if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = T::from_f64(scratch.acc2[lj] / thermo.g());
-                    }
-                } else {
-                    eval_energy_1d_hydro_exact(
-                        t,
-                        q,
-                        u,
-                        v,
-                        orog,
-                        weights,
-                        &lnpr,
-                        &alph,
-                        p1d.reversed,
-                        skipna,
-                        o,
-                        nlev,
-                        n_inner,
-                        col_start,
-                        lj,
-                        sd,
-                        sm.as_deref_mut(),
-                        sk.as_deref_mut(),
-                        thermo,
-                    );
-                }
-            }
-        };
-    if should_parallelize(ncol * nlev) {
-        tiles.into_par_iter().for_each_init(
-            || IntegralScratch::<f64>::new(nlev, false, false, strided_tile),
-            run_tile,
-        );
-    } else {
-        let mut sc = IntegralScratch::<f64>::new(nlev, false, false, strided_tile);
-        for tile in tiles {
-            run_tile(&mut sc, tile);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstSource>(
-    t: &[T],
-    q: Option<&[T]>,
-    phi: Option<&[T]>,
-    u: Option<&[T]>,
-    v: Option<&[T]>,
-    orog: BoundSpec<'_>,
-    p1d_opt: Option<&Pressure1D>,
-    p_nd: &[P],
-    is_1d: bool,
-    is_full: bool,
-    ps: Option<&[f64]>,
-    p_top: BoundSpec<'_>,
-    p_bottom: BoundSpec<'_>,
-    has_bounds: bool,
-    skipna: bool,
-    n_outer: usize,
-    nlev: usize,
-    n_inner: usize,
-    out_dse: &mut [T],
-    out_mse: Option<&mut [T]>,
-    out_ke: Option<&mut [T]>,
-    thermo: C,
-) -> Result<()> {
-    if let Some(p1d) = p1d_opt {
-        let fast_weights = if !has_bounds && ps.is_none() {
-            Some((&p1d.dp[..], (0, nlev)))
-        } else {
-            p1d.eff_weights.as_ref().map(|w| (&w[..], p1d.active_range))
-        };
-        if let Some((weights, (k_start, k_end))) = fast_weights {
-            run_energy_1d_pressure_fast(
-                t, q, phi, u, v, orog, p1d, weights, k_start, k_end, skipna, n_outer, nlev,
-                n_inner, out_dse, out_mse, out_ke, thermo,
-            );
-            return Ok(());
-        }
-    }
-
-    let ncol = n_outer * n_inner;
-    let p_nlev = nlev + usize::from(!is_full);
-    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-    let tiles =
-        collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
-
-    let run_tile = |scratch: &mut IntegralScratch<P>,
-                    (o, col_start, sd, mut sm, mut sk): EnergyStridedTile<'_, T>|
-     -> Result<()> {
-        let tile_cols = sd.len();
-        for lj in 0..tile_cols {
-            let j = o * n_inner + col_start + lj;
-            let ps_j = ps.map(|s| s[j]);
-
-            let (p_lo_slice, p_hi_slice, reversed, all_valid): (&[f64], &[f64], bool, bool) =
-                if let Some(p1d) = p1d_opt {
-                    (&p1d.p_lo, &p1d.p_hi, p1d.reversed, true)
-                } else {
-                    let p_col: &[P] = if n_inner == 1 {
-                        &p_nd[j * p_nlev..(j + 1) * p_nlev]
-                    } else {
-                        for k in 0..p_nlev {
-                            scratch.p_col_tmp[k] =
-                                p_nd[(o * p_nlev + k) * n_inner + col_start + lj];
-                        }
-                        &scratch.p_col_tmp
-                    };
-                    let status = if is_full {
-                        prepare_nd_full_col(p_col, nlev, skipna, &mut scratch.nd)?
-                    } else {
-                        prepare_nd_half_col(p_col, nlev, skipna, &mut scratch.nd)?
-                    };
-                    match status {
-                        NdColStatus::AllMasked => {
-                            let nan = T::from_f64(f64::NAN);
-                            sd[lj] = nan;
-                            if let Some(ref mut m_seg) = sm {
-                                m_seg[lj] = nan;
-                            }
-                            if let Some(ref mut k_seg) = sk {
-                                k_seg[lj] = nan;
-                            }
-                            continue;
-                        }
-                        NdColStatus::AllValid { reversed } => {
-                            (&scratch.nd.p_lo, &scratch.nd.p_hi, reversed, true)
-                        }
-                        NdColStatus::HasMaskedLayers { reversed } => {
-                            (&scratch.nd.p_lo, &scratch.nd.p_hi, reversed, false)
-                        }
-                    }
-                };
-
-            let _ = all_valid;
-            // Find active finite top/bottom bounds for this column
-            let (mut col_top, mut col_bot) = (f64::INFINITY, 0.0_f64);
-            let mut bottom_k = nlev;
-            for k in 0..nlev {
-                let lo = p_lo_slice[k];
-                let hi = p_hi_slice[k];
-                if lo.is_finite() && hi.is_finite() {
-                    if lo < col_top {
-                        col_top = lo;
-                    }
-                    if hi >= col_bot {
-                        col_bot = hi;
-                        bottom_k = k;
-                    }
-                }
-            }
-            if bottom_k == nlev {
-                let nan = T::from_f64(f64::NAN);
-                sd[lj] = nan;
-                if let Some(ref mut m_seg) = sm {
-                    m_seg[lj] = nan;
-                }
-                if let Some(ref mut k_seg) = sk {
-                    k_seg[lj] = nan;
-                }
-                continue;
-            }
-            let Some((et, eb, _)) =
-                resolve_col_bounds(col_top, col_bot, p_top, p_bottom, ps_j, is_full, j)
-            else {
-                let nan = T::from_f64(f64::NAN);
-                sd[lj] = nan;
-                if let Some(ref mut m_seg) = sm {
-                    m_seg[lj] = nan;
-                }
-                if let Some(ref mut k_seg) = sk {
-                    k_seg[lj] = nan;
-                }
-                continue;
-            };
-
-            let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
-            let (mut any_d, mut any_m, mut any_k) = (false, false, false);
-            let (mut nan_d, mut nan_m, mut nan_k) = (false, false, false);
-            let mut any_w = false;
-
-            if let Some(phi_slice) = phi {
-                for k in 0..nlev {
-                    let lo = p_lo_slice[k];
-                    let hi = p_hi_slice[k];
-                    if !lo.is_finite() || !hi.is_finite() {
-                        if !skipna {
-                            nan_d = true;
-                            nan_m = true;
-                            nan_k = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    let eff_hi = if is_full && k == bottom_k {
-                        if let Some(p_s) = ps_j {
-                            if p_s > hi {
-                                p_s
-                            } else {
-                                hi
-                            }
-                        } else {
-                            hi
-                        }
-                    } else {
-                        hi
-                    };
-                    let w = if has_bounds || ps_j.is_some() {
-                        layer_overlap(lo, eff_hi, et, eb)
-                    } else {
-                        eff_hi - lo
-                    };
-                    if w > 0.0 {
-                        any_w = true;
-                        let idx = (o * nlev + k) * n_inner + col_start + lj;
-                        let tk = t[idx].to_f64();
-                        let pk = phi_slice[idx].to_f64();
-                        if tk.is_finite() && pk.is_finite() {
-                            s_dse += (thermo.cp_dry() * tk + pk) * w;
-                            any_d = true;
-                            if let Some(qs) = q {
-                                let qk = qs[idx].to_f64();
-                                if qk.is_finite() {
-                                    s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
-                                    any_m = true;
-                                } else if !skipna {
-                                    nan_m = true;
-                                }
-                            }
-                        } else if !skipna {
-                            nan_d = true;
-                            nan_m = true;
-                        }
-                        if let (Some(us), Some(vs)) = (u, v) {
-                            let uk = us[idx].to_f64();
-                            let vk = vs[idx].to_f64();
-                            if uk.is_finite() && vk.is_finite() {
-                                s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                                any_k = true;
-                            } else if !skipna {
-                                nan_k = true;
-                            }
-                        }
-                    }
-                }
-            } else {
-                // On-the-fly hydrostatic `GPHPRE` + `GPGEO` from bottom to top
-                let orog_j = orog.get(j).unwrap_or(0.0);
-                if !orog_j.is_finite() {
-                    let nan = T::from_f64(f64::NAN);
-                    sd[lj] = nan;
-                    if let Some(ref mut m_seg) = sm {
-                        m_seg[lj] = nan;
-                    }
-                    if let Some(ref mut k_seg) = sk {
-                        k_seg[lj] = nan;
-                    }
-                    continue;
-                }
-                let mut phi_bot = orog_j;
-                let top_pressure = thermo.top_pressure();
-                let has_zero_top = col_top <= top_pressure;
-                let step_p = |k: usize,
-                              phi_bot: &mut f64,
-                              s_dse: &mut f64,
-                              s_mse: &mut f64,
-                              s_ke: &mut f64,
-                              any_d: &mut bool,
-                              any_m: &mut bool,
-                              any_k: &mut bool,
-                              nan_d: &mut bool,
-                              nan_m: &mut bool,
-                              nan_k: &mut bool,
-                              any_w: &mut bool| {
-                    let lo = p_lo_slice[k];
-                    let hi = p_hi_slice[k];
-                    if !lo.is_finite() || !hi.is_finite() {
-                        if !skipna {
-                            *nan_d = true;
-                            *nan_m = true;
-                            *nan_k = true;
-                        }
-                        return;
-                    }
-                    let eff_hi = if is_full && k == bottom_k {
-                        if let Some(p_s) = ps_j {
-                            if p_s > hi {
-                                p_s
-                            } else {
-                                hi
-                            }
-                        } else {
-                            hi
-                        }
-                    } else {
-                        hi
-                    };
-                    // If `ps_j` cuts through or above this layer:
-                    let (hydro_hi, hydro_valid) = if let Some(p_s) = ps_j {
-                        if lo >= p_s {
-                            (eff_hi, false)
-                        } else {
-                            (fmin_fast(eff_hi, p_s), true)
-                        }
-                    } else {
-                        (eff_hi, true)
-                    };
-                    let idx = (o * nlev + k) * n_inner + col_start + lj;
-                    let tk = t[idx].to_f64();
-                    let qk = q.map_or(0.0, |qs| qs[idx].to_f64());
-
-                    let phi_k = if hydro_valid {
-                        if skipna && !tk.is_finite() {
-                            f64::NAN
-                        } else {
-                            let is_top = (lo - col_top).abs() <= 1.0e-12;
-                            let (lnpr, alph) = eval_gphpre_layer_fast(
-                                lo,
-                                hydro_hi,
-                                is_top,
-                                has_zero_top,
-                                top_pressure,
-                            );
-                            let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
-                                thermo.r_moist(qk)
-                            } else {
-                                thermo.rd()
-                            };
-                            let rt = r_moist * tk;
-                            let pk = *phi_bot + alph * rt;
-                            *phi_bot += rt * lnpr;
-                            pk
-                        }
-                    } else {
-                        0.0
-                    };
-
-                    let w = if has_bounds || ps_j.is_some() {
-                        layer_overlap(lo, eff_hi, et, eb)
-                    } else {
-                        eff_hi - lo
-                    };
-                    if w > 0.0 {
-                        *any_w = true;
-                        if tk.is_finite() && phi_k.is_finite() {
-                            *s_dse += (thermo.cp_dry() * tk + phi_k) * w;
-                            *any_d = true;
-                            if q.is_some() {
-                                if qk.is_finite() {
-                                    *s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
-                                    *any_m = true;
-                                } else if !skipna {
-                                    *nan_m = true;
-                                }
-                            }
-                        } else if !skipna {
-                            *nan_d = true;
-                            *nan_m = true;
-                        }
-                        if let (Some(us), Some(vs)) = (u, v) {
-                            let uk = us[idx].to_f64();
-                            let vk = vs[idx].to_f64();
-                            if uk.is_finite() && vk.is_finite() {
-                                *s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                                *any_k = true;
-                            } else if !skipna {
-                                *nan_k = true;
-                            }
-                        }
-                    }
-                };
-
-                if !reversed {
-                    for k in (0..nlev).rev() {
-                        step_p(
-                            k,
-                            &mut phi_bot,
-                            &mut s_dse,
-                            &mut s_mse,
-                            &mut s_ke,
-                            &mut any_d,
-                            &mut any_m,
-                            &mut any_k,
-                            &mut nan_d,
-                            &mut nan_m,
-                            &mut nan_k,
-                            &mut any_w,
-                        );
-                    }
-                } else {
-                    for k in 0..nlev {
-                        step_p(
-                            k,
-                            &mut phi_bot,
-                            &mut s_dse,
-                            &mut s_mse,
-                            &mut s_ke,
-                            &mut any_d,
-                            &mut any_m,
-                            &mut any_k,
-                            &mut nan_d,
-                            &mut nan_m,
-                            &mut nan_k,
-                            &mut any_w,
-                        );
-                    }
-                }
-            }
-
-            sd[lj] = T::from_f64(if nan_d || (skipna && any_w && !any_d) {
-                f64::NAN
-            } else {
-                s_dse / thermo.g()
-            });
-            if let Some(ref mut m_seg) = sm {
-                m_seg[lj] = T::from_f64(if nan_m || (skipna && any_w && !any_m) {
-                    f64::NAN
-                } else {
-                    s_mse / thermo.g()
-                });
-            }
-            if let Some(ref mut k_seg) = sk {
-                k_seg[lj] = T::from_f64(if nan_k || (skipna && any_w && !any_k) {
-                    f64::NAN
-                } else {
-                    s_ke / thermo.g()
-                });
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol * nlev) {
-        tiles.into_par_iter().try_for_each_init(
-            || IntegralScratch::<P>::new(nlev, !is_1d, !is_full, strided_tile),
-            run_tile,
-        )?;
-    } else {
-        let mut sc = IntegralScratch::<P>::new(nlev, !is_1d, !is_full, strided_tile);
-        for tile in tiles {
-            run_tile(&mut sc, tile)?;
-        }
-    }
-    Ok(())
 }
 
 /// Convenience 2D `(ncol, nlev)` wrapper for [`diagnose_column_energy_strided`].
