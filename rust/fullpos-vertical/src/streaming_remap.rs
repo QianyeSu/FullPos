@@ -6,7 +6,7 @@
 //! - [`StreamingOceanVerticalAccumulator`]: ocean conservative depth, linear/PCHIP depth, and
 //!   isopycnal cross-chunk streaming using `ChunkSeamState`.
 
-use fullpos_core::constants::{RDTDZ1, TOPPRES};
+use fullpos_core::constants::RDTDZ1;
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::conservative_remap::{
@@ -14,7 +14,9 @@ use crate::conservative_remap::{
     fmax_fast, fmin_fast, ppm_cell_coeffs_flags, ppm_sub_mean, ConservativeRemapConfig,
     ConservativeRemapMethod, OutOfBoundsPolicy,
 };
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::ocean::{
     eval_hermite, ocean_potential_density_point, pchip_edge_slope, pchip_interior_slope,
     IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
@@ -23,7 +25,6 @@ use crate::pp_chain::{ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc, ppsta_poi
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, ChunkSeamState,
     HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
-    STREAM_TILE_COLS,
 };
 
 /// Cross-chunk conservative pressure-thickness vertical remapping accumulator (`1st-order` and `PPM`).
@@ -484,8 +485,9 @@ impl StreamingAccumulator for StreamingConservativeRemapAccumulator {
             + self.seam.memory_bytes()
             + (self.ring_len.len() + self.has_nan.len()) as u64;
         let per_level_input_bytes = (self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 32;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 32;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -990,7 +992,7 @@ impl StreamingVerticalInterpAccumulator {
                 });
             }
         }
-        if self.constants.is_default() {
+        if use_default_thermo(Some(&self.constants)) {
             self.update_chunk_impl(
                 k_start,
                 k_stop,
@@ -1001,7 +1003,7 @@ impl StreamingVerticalInterpAccumulator {
                 DefaultThermo,
             )
         } else {
-            let custom = self.constants.into_custom()?;
+            let custom = self.constants.into_effective_custom()?;
             self.update_chunk_impl(
                 k_start, k_stop, f0_chunk, f1_chunk, n_outer, n_inner, custom,
             )
@@ -1099,11 +1101,13 @@ impl StreamingVerticalInterpAccumulator {
                     let v1_k = f1_chunk.map_or(0.0, |s| s[idx].to_f64());
 
                     let (phi_k, dev_k, zfldf_k) = if has_hydro {
+                        let top_p = thermo.top_pressure();
                         let (lnpr, alph) = eval_gphpre_layer_fast(
                             p_t,
                             p_b,
                             k_glob == 0,
-                            ak[0] + bk[0] * ps_j <= TOPPRES,
+                            ak[0] + bk[0] * ps_j <= top_p,
+                            top_p,
                         );
                         let r_moist = if f1_chunk.is_some() {
                             thermo.r_moist(v1_k)
@@ -1411,8 +1415,9 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
         let per_level_input_bytes = n_in
             .saturating_mul(self.ncol as u64)
             .saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 32;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 32;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -2096,8 +2101,9 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
         let per_level_input_bytes = n_in
             .saturating_mul(self.ncol as u64)
             .saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 16;
+        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+            * (fullpos_core::runtime_config::stream_tile_cols() as u64)
+            * 16;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,

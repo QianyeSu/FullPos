@@ -9,7 +9,7 @@
 
 use core::f64::consts::{FRAC_PI_2, PI};
 
-use fullpos_core::{FullposError, GaussianGridSpec, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{runtime_config, FullposError, GaussianGridSpec, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
 /// Two times pi (`ZDEPI = 2.0_JPRB * PI` in OpenIFS `SUHOW1`/`SUHOX1`).
@@ -1703,8 +1703,6 @@ const WENO_ZC: [[f64; 10]; 3] = [
     ],
 ];
 
-/// OpenIFS `LAITRI_WENO` smoothness denominator floor (`ZEPS = 1e-6`, `laitri_weno.F90:178`).
-const WENO_EPS: f64 = 1.0e-6;
 /// OpenIFS `LAITRI_WENO` safe denominator floor (`ZEPS_MAX = 100 * eps`, `laitri_weno.F90:179`).
 const WENO_EPS_MAX: f64 = 100.0 * f64::EPSILON;
 
@@ -1810,9 +1808,10 @@ fn weno_combine(u: [f64; 6], p: [f64; 3], pcw: [f64; 3]) -> f64 {
     let b1 = weno_smoothness_beta(1, u[2], u[3], u[4], u[5]);
     let b2 = weno_smoothness_beta(2, u[0], u[1], u[2], u[3]);
 
-    let s0 = b0 + WENO_EPS;
-    let s1 = b1 + WENO_EPS;
-    let s2 = b2 + WENO_EPS;
+    let weno_eps = runtime_config::weno_eps();
+    let s0 = b0 + weno_eps;
+    let s1 = b1 + weno_eps;
+    let s2 = b2 + weno_eps;
     let d0 = (s0 * s0).max(WENO_EPS_MAX);
     let d1 = (s1 * s1).max(WENO_EPS_MAX);
     let d2 = (s2 * s2).max(WENO_EPS_MAX);

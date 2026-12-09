@@ -1,8 +1,6 @@
 //! Shared non-generic latitude/longitude cell-edge inference and validation helpers.
 
-use fullpos_core::{FullposError, Result};
-
-use crate::conservative::MIR_351_TOL_RAD;
+use fullpos_core::{runtime_config, FullposError, Result};
 
 const PI: f64 = core::f64::consts::PI;
 const HALF_PI: f64 = 0.5 * PI;
@@ -58,7 +56,7 @@ pub(crate) fn normalize_explicit_lon_bounds_asc(
             ));
         }
     }
-    if check_span_2pi && asc[nlon] - asc[0] > TWO_PI + MIR_351_TOL_RAD {
+    if check_span_2pi && asc[nlon] - asc[0] > TWO_PI + runtime_config::mir_351_tol_rad() {
         return Err(FullposError::InvalidGrid(
             "lon_bounds_rad span exceeds 2*pi".to_string(),
         ));
@@ -85,8 +83,9 @@ pub(crate) fn infer_regular_lat_bounds_desc(desc_lats: &[f64]) -> Vec<f64> {
         edges.push(-HALF_PI);
         return edges;
     }
+    let mir_351_tol_rad = runtime_config::mir_351_tol_rad();
     let e0_raw = desc_lats[0] + 0.5 * (desc_lats[0] - desc_lats[1]);
-    let e0 = if desc_lats[0] >= HALF_PI - MIR_351_TOL_RAD || e0_raw >= HALF_PI - MIR_351_TOL_RAD {
+    let e0 = if desc_lats[0] >= HALF_PI - mir_351_tol_rad || e0_raw >= HALF_PI - mir_351_tol_rad {
         HALF_PI
     } else {
         e0_raw.min(HALF_PI)
@@ -96,8 +95,8 @@ pub(crate) fn infer_regular_lat_bounds_desc(desc_lats: &[f64]) -> Vec<f64> {
         edges.push(0.5 * (desc_lats[r - 1] + desc_lats[r]));
     }
     let en_raw = desc_lats[nlat - 1] - 0.5 * (desc_lats[nlat - 2] - desc_lats[nlat - 1]);
-    let en = if desc_lats[nlat - 1] <= -HALF_PI + MIR_351_TOL_RAD
-        || en_raw <= -HALF_PI + MIR_351_TOL_RAD
+    let en = if desc_lats[nlat - 1] <= -HALF_PI + mir_351_tol_rad
+        || en_raw <= -HALF_PI + mir_351_tol_rad
     {
         -HALF_PI
     } else {
@@ -122,7 +121,8 @@ pub(crate) fn infer_regular_lon_bounds_asc(
     let d_first = asc_lons[1] - asc_lons[0];
     let d_last = asc_lons[nlon - 1] - asc_lons[nlon - 2];
 
-    if (span - TWO_PI).abs() <= MIR_351_TOL_RAD {
+    let mir_351_tol_rad = runtime_config::mir_351_tol_rad();
+    if (span - TWO_PI).abs() <= mir_351_tol_rad {
         // Pole/seam-inclusive duplicate endpoint grid (e.g. [0, 1, ..., 360]): half-width boundary cells
         edges.push(asc_lons[0]);
         for c in 1..nlon {
@@ -132,10 +132,10 @@ pub(crate) fn infer_regular_lon_bounds_asc(
     } else {
         let mut e0 = asc_lons[0] - 0.5 * d_first;
         let mut en = asc_lons[nlon - 1] + 0.5 * d_last;
-        if ((en - e0) - TWO_PI).abs() <= MIR_351_TOL_RAD {
+        if ((en - e0) - TWO_PI).abs() <= mir_351_tol_rad {
             // Snap exact full-circle periodic coverage under MIR-351 2-microdegree tolerance
             en = e0 + TWO_PI;
-        } else if en - e0 > TWO_PI + MIR_351_TOL_RAD {
+        } else if en - e0 > TWO_PI + mir_351_tol_rad {
             if reject_over_2pi {
                 let over_span = en - e0;
                 return Err(FullposError::InvalidGrid(format!(

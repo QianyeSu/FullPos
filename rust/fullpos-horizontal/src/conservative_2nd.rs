@@ -18,7 +18,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use fullpos_core::{FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result};
+use fullpos_core::{
+    runtime_config, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
+};
 use rayon::prelude::*;
 
 use crate::conservative::{
@@ -26,7 +28,7 @@ use crate::conservative::{
     global_conservative_cache, healpix_convex_pieces_ring, healpix_ring_j_k_to_fij, hp_fij_to_nest,
     hp_fij_to_ring, AreaSpec, ConservativeGrid, ConservativePlan, ConservativePlanScratch,
     HealpixAnalyticHalf, HealpixAnalyticPixel, Poly2D, Quad2D, QuadtreeMode, RingBandR,
-    RingGridDesc, RingLonSpec, MIR_351_TOL_RAD,
+    RingGridDesc, RingLonSpec,
 };
 use crate::conservative_fct::{validate_mw_inputs, MwDpMeta};
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
@@ -425,7 +427,7 @@ impl SourceGeom2nd {
             RingLonSpec::UniformPeriodic { .. } => true,
             RingLonSpec::Explicit { edges_rad, .. } => {
                 let span = edges_rad.last().unwrap() - edges_rad[0];
-                (span - TWO_PI).abs() <= MIR_351_TOL_RAD
+                (span - TWO_PI).abs() <= runtime_config::mir_351_tol_rad()
             }
         };
         let touches_np = is_periodic_lon && desc.z_hi[0] >= 1.0 - 1.0e-7;
@@ -4797,6 +4799,11 @@ impl Conservative2ndPlanCache {
     pub fn clear(&self) {
         self.cache.clear();
     }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
 }
 
 static GLOBAL_CONSERVATIVE_2ND_CACHE: OnceLock<Conservative2ndPlanCache> = OnceLock::new();
@@ -4810,6 +4817,12 @@ pub fn global_conservative_2nd_cache() -> &'static Conservative2ndPlanCache {
 pub fn clear_conservative_2nd_caches() {
     if let Some(cache) = GLOBAL_CONSERVATIVE_2ND_CACHE.get() {
         cache.clear();
+    }
+}
+
+pub(crate) fn sync_conservative_2nd_cache_limit() {
+    if let Some(cache) = GLOBAL_CONSERVATIVE_2ND_CACHE.get() {
+        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
     }
 }
 

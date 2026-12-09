@@ -36,8 +36,10 @@ from .._grid_utils import (
     is_grid_mapping_coord,
 )
 from .._resource_budget import (
+    coerce_planner_policy,
     get_active_resource_budget,
     resolve_budget_value,
+    resolve_planner_policy_dict,
     scoped_threads,
     unwrap_memory_estimate,
 )
@@ -389,6 +391,7 @@ class StreamRegridPlan:
     clamp_low_ram: bool = True
     oversubscribed: bool = False
     warnings: list[str] = field(default_factory=list)
+    policy: Any = None
     _exec_source: Any = field(default=None, repr=False)
     _exec_kwargs: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -707,6 +710,7 @@ class WorkerPoolPlan:
     ledger_reserved_bytes: int = 0
     ledger_reserved_cpus: int = 0
     clamp_low_ram: bool = True
+    policy: Any = None
 
     def acquire_lease(
         self,
@@ -855,6 +859,7 @@ def plan_worker_pool(
     state_bytes: int | None = None,
     per_level_input_bytes: int | None = None,
     tile_scratch_bytes: int | None = None,
+    policy: Any = None,
 ) -> WorkerPoolPlan:
     """Compute a swap-safe multi-process worker pool and Rayon thread-cap plan.
 
@@ -903,6 +908,7 @@ def plan_worker_pool(
     eff_prefetch = 1 if raw_prefetch is None else (_parse_positive_int_opt(raw_prefetch, "prefetch_buffers") or 1)
     eff_prefer_phys = bool(resolve_budget_value(prefer_physical_cores, budget, "prefer_physical_cores", False))
     eff_clamp_low_ram = bool(resolve_budget_value(clamp_low_ram, budget, "clamp_low_ram", True))
+    policy_obj, policy_dict = resolve_planner_policy_dict(policy, budget)
     eff_ledger = _resolve_cooperative_ledger_arg(cooperative_ledger, budget)
 
     ledger_dir_str: str | None = None
@@ -986,6 +992,7 @@ def plan_worker_pool(
         eff_state_bytes,
         eff_per_level_input,
         eff_tile_scratch,
+        policy=policy_dict,
     )
     raw_warns = raw["warnings"]
     if extra_ledger_warnings or raw_warns:
@@ -1024,6 +1031,7 @@ def plan_worker_pool(
         ledger_reserved_bytes=ledger_res_bytes,
         ledger_reserved_cpus=ledger_res_cpus,
         clamp_low_ram=eff_clamp_low_ram,
+        policy=policy_obj,
     )
 
 
@@ -2319,6 +2327,7 @@ def _stream_in_memory(
 
         if live_mem is not None and plan is not None and rs_planner is not None:
             cur_est_ws = max(1, int(step)) * per_plane
+            plan_policy = coerce_planner_policy(getattr(plan, "policy", None))
             adj = rs_planner.adjust_batch_window(
                 [step],
                 [1],
@@ -2333,6 +2342,7 @@ def _stream_in_memory(
                 int(plan.num_workers),
                 int(plan.extra_private_bytes),
                 int(plan.shared_mmap_bytes),
+                policy=None if plan_policy is None else plan_policy.to_dict(),
             )
             if adj["action"] != "hold":
                 plan.governor_history.append({"step_start": start, **adj})
@@ -2369,6 +2379,7 @@ def _compute_stream_plan(
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
+    policy: Any = None,
     exec_source: Any = None,
     exec_kwargs: dict[str, Any] | None = None,
 ) -> tuple[StreamRegridPlan, tuple[str, ...], tuple[int, ...], int | None, int | None]:
@@ -2445,6 +2456,7 @@ def _compute_stream_plan(
     )
     eff_prefetch = _parse_positive_int_opt(raw_pf, "prefetch_buffers") or 1
     eff_clamp_low_ram = bool(resolve_budget_value(clamp_low_ram, budget, "clamp_low_ram", True))
+    policy_obj, policy_dict = resolve_planner_policy_dict(policy, budget)
     if accumulator is not None:
         memory_estimate = accumulator.estimate_memory_bytes(1)
     if memory_estimate is not None:
@@ -2477,6 +2489,7 @@ def _compute_stream_plan(
         eff_shared_mmap,
         eff_storage_chunk,
         eff_prefetch,
+        policy=policy_dict,
     )
 
     full_dims = (*stream_dims, *rg.target_dims)
@@ -2522,6 +2535,7 @@ def _compute_stream_plan(
         clamp_low_ram=eff_clamp_low_ram,
         oversubscribed=bool(raw_plan["oversubscribed"]),
         warnings=list(raw_plan["warnings"]),
+        policy=policy_obj,
         _exec_source=exec_source,
         _exec_kwargs=exec_kwargs or {},
     )
@@ -2624,6 +2638,7 @@ def _stream_to_zarr_direct(
                 if peak_rss_box[0] == 0:
                     _sample_peak()
                 cur_est_ws = max(1, int(np.prod(cur_batch)) * per_plane)
+                plan_policy = coerce_planner_policy(getattr(plan, "policy", None))
                 adj = rs_planner.adjust_batch_window(
                     cur_batch,
                     align_chunks,
@@ -2638,6 +2653,7 @@ def _stream_to_zarr_direct(
                     int(plan.num_workers),
                     int(plan.extra_private_bytes),
                     int(plan.shared_mmap_bytes),
+                    policy=None if plan_policy is None else plan_policy.to_dict(),
                 )
                 if adj["action"] != "hold":
                     plan.governor_history.append({"step_start": start0, **adj})
@@ -3156,6 +3172,7 @@ def plan_stream_regrid(
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
+    policy: Any = None,
     **method_kwargs: Any,
 ) -> StreamRegridPlan:
     """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
@@ -3262,6 +3279,7 @@ def plan_stream_regrid(
             "storage_chunk_levels": storage_chunk_levels,
             "prefetch_buffers": prefetch_buffers,
             "clamp_low_ram": clamp_low_ram,
+            "policy": policy,
             **method_kwargs,
         }
         with scoped_threads(num_threads):
@@ -3289,6 +3307,7 @@ def plan_stream_regrid(
                 clamp_low_ram=clamp_low_ram,
                 memory_estimate=memory_estimate,
                 accumulator=accumulator,
+                policy=policy,
                 exec_source=source,
                 exec_kwargs=exec_kwargs,
             )
@@ -3351,6 +3370,7 @@ def stream_regrid(
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
+    policy: Any = None,
     **method_kwargs: Any,
 ) -> xr.DataArray: ...
 
@@ -3402,6 +3422,7 @@ def stream_regrid(
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
+    policy: Any = None,
     **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
@@ -3453,6 +3474,7 @@ def stream_regrid(
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
+    policy: Any = None,
     **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
@@ -3504,6 +3526,7 @@ def stream_regrid(
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
+    policy: Any = None,
     **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset: ...
 
@@ -3554,6 +3577,7 @@ def stream_regrid(
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
+    policy: Any = None,
     **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset:
     """Stream out-of-core horizontal (and optional vertical) regridding over xarray, Zarr v3, or Icechunk.
@@ -3654,6 +3678,7 @@ def stream_regrid(
                 clamp_low_ram=clamp_low_ram,
                 memory_estimate=memory_estimate,
                 accumulator=accumulator,
+                policy=policy,
             )
 
             if target_info is None:
@@ -3798,6 +3823,7 @@ def regrid_zarr(
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
+    policy: Any = None,
     **method_kwargs: Any,
 ) -> xr.Dataset:
     """Regrid a Zarr v3 / Icechunk store out-of-core into ``target_store``.
@@ -3850,6 +3876,7 @@ def regrid_zarr(
         clamp_low_ram=clamp_low_ram,
         memory_estimate=memory_estimate,
         accumulator=accumulator,
+        policy=policy,
         **method_kwargs,
     )
 

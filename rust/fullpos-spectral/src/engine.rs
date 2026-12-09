@@ -20,6 +20,7 @@
 //!   ~384 MiB (`MAX_FIELDS_PER_CHUNK = 32`) while balanced `(k, trunc - k)` scheduling
 //!   eliminates triangular Rayon load skew.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use faer::linalg::matmul::matmul;
@@ -41,18 +42,6 @@ use crate::legendre::{suleg_for_geometry, LegendreTable};
 
 /// Maximum number of [`SpectralPlan`] instances retained in the global LRU cache.
 pub const DEFAULT_MAX_CACHED_PLANS: usize = 4;
-
-/// Target upper bound on intermediate Fourier scratch memory per streaming batch (~384 MiB).
-/// Sized so high-resolution multi-output kernels (e.g., ERA5 `F480 T639` 6-output Helmholtz,
-/// `75 MiB/level`) batch multiple levels per Legendre sweep while keeping peak RSS bounded.
-const TARGET_FOURIER_SCRATCH_BYTES: usize = 384 * 1024 * 1024;
-
-/// Upper bound on fields processed in one DGEMM/FFT streaming chunk.
-const MAX_FIELDS_PER_CHUNK: usize = 32;
-
-/// Number of consecutive same-hemisphere latitude rings gathered per `FTINV` tile
-/// (`4 * 16 B = 64 B` = one full CPU cache line per `fourier_by_m[m]` touch).
-const FTINV_LAT_TILE: usize = 4;
 
 /// Return `true` when `work_items` exceeds [`PAR_WORK_THRESHOLD`] and Rayon has >1 worker thread.
 #[inline]
@@ -213,11 +202,76 @@ where
     out
 }
 
-#[derive(Default)]
+enum FtinvSpecBufs {
+    Inline([Vec<Complex64>; 4]),
+    Heap(Vec<Vec<Complex64>>),
+}
+
 struct FtinvTileScratch {
-    spec_bufs: [Vec<Complex64>; FTINV_LAT_TILE],
+    spec_bufs: FtinvSpecBufs,
+    spec_lens_inline: [usize; 4],
+    fill_lens_inline: [usize; 4],
+    spec_lens_heap: Vec<usize>,
+    fill_lens_heap: Vec<usize>,
     fft_scratch: Vec<Complex64>,
     ring_f64: Vec<f64>,
+}
+
+impl FtinvTileScratch {
+    fn with_tile(tile: usize) -> Self {
+        let tile = tile.max(1);
+        let (spec_bufs, spec_lens_heap, fill_lens_heap) = if tile <= 4 {
+            (
+                FtinvSpecBufs::Inline(std::array::from_fn(|_| Vec::new())),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            (
+                FtinvSpecBufs::Heap(vec![Vec::new(); tile]),
+                vec![0; tile],
+                vec![0; tile],
+            )
+        };
+        Self {
+            spec_bufs,
+            spec_lens_inline: [0; 4],
+            fill_lens_inline: [0; 4],
+            spec_lens_heap,
+            fill_lens_heap,
+            fft_scratch: Vec::new(),
+            ring_f64: Vec::new(),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    fn slices_mut(
+        &mut self,
+    ) -> (
+        &mut [Vec<Complex64>],
+        &mut [usize],
+        &mut [usize],
+        &mut Vec<Complex64>,
+        &mut Vec<f64>,
+    ) {
+        match &mut self.spec_bufs {
+            FtinvSpecBufs::Inline(arr) => (
+                arr.as_mut_slice(),
+                &mut self.spec_lens_inline,
+                &mut self.fill_lens_inline,
+                &mut self.fft_scratch,
+                &mut self.ring_f64,
+            ),
+            FtinvSpecBufs::Heap(v) => (
+                v.as_mut_slice(),
+                self.spec_lens_heap.as_mut_slice(),
+                self.fill_lens_heap.as_mut_slice(),
+                &mut self.fft_scratch,
+                &mut self.ring_f64,
+            ),
+        }
+    }
 }
 
 /// Output target descriptor for a fused multi-variable [`SpectralPlan::ftinv_multi_from_m_chunk`] pass.
@@ -367,11 +421,12 @@ impl SpectralPlan {
         (complex_entries.max(1)) * core::mem::size_of::<Complex64>()
     }
 
-    /// Choose a bounded field chunk size keeping scratch memory within `TARGET_FOURIER_SCRATCH_BYTES`.
+    /// Choose a bounded field chunk size keeping scratch memory within `fourier_scratch_bytes`.
     pub(crate) fn choose_field_chunk(&self, nfld: usize, factor: usize) -> usize {
         let per_unit = self.fourier_bytes_per_field().saturating_mul(factor.max(1));
-        let max_by_mem = (TARGET_FOURIER_SCRATCH_BYTES / per_unit.max(1)).max(1);
-        let cap = MAX_FIELDS_PER_CHUNK;
+        let max_by_mem =
+            (fullpos_core::runtime_config::fourier_scratch_bytes() / per_unit.max(1)).max(1);
+        let cap = fullpos_core::runtime_config::max_fields_per_chunk();
         nfld.min(max_by_mem.min(cap)).max(1)
     }
 
@@ -817,10 +872,9 @@ impl SpectralPlan {
         map_wavenumbers_balanced::<LeinvScalarScratch, _, _>(trunc, use_par, compute_m)
     }
 
-    /// Execute `FTINV` for a tile of `1..=FTINV_LAT_TILE` consecutive same-hemisphere latitude
+    /// Execute `FTINV` for a tile of `k` consecutive same-hemisphere latitude
     /// rings (`j0..j0 + k`) directly from `fourier_by_m`, gathering all `k` rings per wavenumber
-    /// `m` from a single contiguous cache line (`4 * 16 B = 64 B`) before running O(1)-lookup
-    /// inverse FFTs and fused `GM` writeback.
+    /// `m` from contiguous cache lines before running O(1)-lookup inverse FFTs and fused `GM` writeback.
     #[allow(clippy::too_many_arguments)]
     fn ftinv_lat_tile<T: FullposFloat>(
         &self,
@@ -835,7 +889,8 @@ impl SpectralPlan {
         tile_out: &mut [T],
         scratch: &mut FtinvTileScratch,
     ) -> Result<()> {
-        debug_assert!((1..=FTINV_LAT_TILE).contains(&k));
+        let (spec_bufs, spec_lens, fill_lens, fft_scratch, ring_f64) = scratch.slices_mut();
+        debug_assert!((1..=spec_bufs.len()).contains(&k));
         let grid = &self.geometry.grid;
         let nlat = grid.nlat;
         let ndgnh = self.legendre.ndgnh;
@@ -843,8 +898,6 @@ impl SpectralPlan {
         debug_assert!((is_south && j0 + k <= nlat) || (!is_south && j0 + k <= ndgnh));
         let src_f = field_offset + f;
 
-        let mut spec_lens = [0_usize; FTINV_LAT_TILE];
-        let mut fill_lens = [0_usize; FTINV_LAT_TILE];
         let mut common_fill = usize::MAX;
         for i in 0..k {
             let jgl = j0 + i;
@@ -855,19 +908,21 @@ impl SpectralPlan {
             if fill_len < common_fill {
                 common_fill = fill_len;
             }
-            if scratch.spec_bufs[i].len() < spec_len {
-                scratch.spec_bufs[i].resize(spec_len, Complex64::new(0.0_f64, 0.0_f64));
+            if spec_bufs[i].len() < spec_len {
+                spec_bufs[i].resize(spec_len, Complex64::new(0.0_f64, 0.0_f64));
             }
         }
 
         // Fast cache-line-aligned 4-ring gather (hits 100% of tiles on regular F* grids
         // and ~98% of modes on reduced O*/N* grids).
         if k == 4 {
-            let [s0, s1, s2, s3] = &mut scratch.spec_bufs;
-            let s0 = &mut s0[..spec_lens[0]];
-            let s1 = &mut s1[..spec_lens[1]];
-            let s2 = &mut s2[..spec_lens[2]];
-            let s3 = &mut s3[..spec_lens[3]];
+            let [s0_buf, s1_buf, s2_buf, s3_buf, ..] = spec_bufs else {
+                unreachable!();
+            };
+            let s0 = &mut s0_buf[..spec_lens[0]];
+            let s1 = &mut s1_buf[..spec_lens[1]];
+            let s2 = &mut s2_buf[..spec_lens[2]];
+            let s3 = &mut s3_buf[..spec_lens[3]];
             let r0 = self.quadrature.racthe[j0];
             let r1 = self.quadrature.racthe[j0 + 1];
             let r2 = self.quadrature.racthe[j0 + 2];
@@ -974,7 +1029,7 @@ impl SpectralPlan {
                     let src = &fm[base..base + k];
                     for (i, &val) in src.iter().enumerate() {
                         let racthe = self.quadrature.racthe[j0 + i];
-                        scratch.spec_bufs[i][m] = match fsc_mode {
+                        spec_bufs[i][m] = match fsc_mode {
                             FscMode::None => val,
                             FscMode::ScaleRacthe => {
                                 Complex64::new(val.re * racthe, val.im * racthe)
@@ -992,7 +1047,7 @@ impl SpectralPlan {
                     for i in 0..k {
                         let val = src[k - 1 - i];
                         let racthe = self.quadrature.racthe[j0 + i];
-                        scratch.spec_bufs[i][m] = match fsc_mode {
+                        spec_bufs[i][m] = match fsc_mode {
                             FscMode::None => val,
                             FscMode::ScaleRacthe => {
                                 Complex64::new(val.re * racthe, val.im * racthe)
@@ -1015,7 +1070,7 @@ impl SpectralPlan {
             let nloen = grid.nloen[jgl];
             let spec_len = spec_lens[i];
             let fill_len = fill_lens[i];
-            let spec_slice = &mut scratch.spec_bufs[i][..spec_len];
+            let spec_slice = &mut spec_bufs[i][..spec_len];
 
             if fill_len > common_fill {
                 let nh_idx = if is_south { nlat - 1 - jgl } else { jgl };
@@ -1041,16 +1096,12 @@ impl SpectralPlan {
                 *slot = Complex64::new(0.0_f64, 0.0_f64);
             }
 
-            if scratch.ring_f64.len() < nloen {
-                scratch.ring_f64.resize(nloen, 0.0_f64);
+            if ring_f64.len() < nloen {
+                ring_f64.resize(nloen, 0.0_f64);
             }
-            let ring_slice = &mut scratch.ring_f64[..nloen];
-            self.fft.inverse_ring_from_spec_lat(
-                jgl,
-                spec_slice,
-                &mut scratch.fft_scratch,
-                ring_slice,
-            )?;
+            let ring_slice = &mut ring_f64[..nloen];
+            self.fft
+                .inverse_ring_from_spec_lat(jgl, spec_slice, fft_scratch, ring_slice)?;
 
             let ring_out = &mut tile_out[out_off..out_off + nloen];
             out_off += nloen;
@@ -1107,6 +1158,7 @@ impl SpectralPlan {
         gm_power: u8,
         f: usize,
         field_out: &mut [T],
+        lat_tile: usize,
         scratch: &mut FtinvTileScratch,
     ) -> Result<()> {
         let grid = &self.geometry.grid;
@@ -1116,7 +1168,7 @@ impl SpectralPlan {
 
         let mut j0 = 0_usize;
         while j0 < ndgnh {
-            let k = FTINV_LAT_TILE.min(ndgnh - j0);
+            let k = lat_tile.min(ndgnh - j0);
             let start = grid.row_offsets[j0];
             let end = if j0 + k < nlat {
                 grid.row_offsets[j0 + k]
@@ -1139,7 +1191,7 @@ impl SpectralPlan {
         }
         let mut j0 = ndgnh;
         while j0 < nlat {
-            let k = FTINV_LAT_TILE.min(nlat - j0);
+            let k = lat_tile.min(nlat - j0);
             let start = grid.row_offsets[j0];
             let end = if j0 + k < nlat {
                 grid.row_offsets[j0 + k]
@@ -1164,7 +1216,7 @@ impl SpectralPlan {
     }
 
     /// Execute `FTINV` (with optional `FSC` scaling/E-W derivative and fused `GM` rescaling) across
-    /// one or more output targets in a SINGLE Rayon parallel pass with 4-ring cache-line tiling.
+    /// one or more output targets in a SINGLE Rayon parallel pass with cache-line latitude tiling.
     pub(crate) fn ftinv_multi_from_m_chunk<T: FullposFloat>(
         &self,
         targets: &mut [FtinvTarget<'_, T>],
@@ -1178,11 +1230,12 @@ impl SpectralPlan {
         let nlat = grid.nlat;
         let ndgnh = self.legendre.ndgnh;
         let npoints = grid.npoints;
+        let lat_tile = fullpos_core::runtime_config::ftinv_lat_tile();
         let total_fields = targets.len().saturating_mul(chunk_nfld);
         let use_par = should_parallelize(total_fields.saturating_mul(npoints));
 
         if !use_par {
-            let mut scratch = FtinvTileScratch::default();
+            let mut scratch = FtinvTileScratch::with_tile(lat_tile);
             for target in targets.iter_mut() {
                 for (f, field_out) in target.out_gp.chunks_exact_mut(npoints).enumerate() {
                     self.ftinv_field_tiled(
@@ -1193,6 +1246,7 @@ impl SpectralPlan {
                         target.gm_power,
                         f,
                         field_out,
+                        lat_tile,
                         &mut scratch,
                     )?;
                 }
@@ -1201,7 +1255,7 @@ impl SpectralPlan {
         }
 
         // Large batch: parallelize directly over `(target, field)` with zero tile-descriptor
-        // Vec allocation and 4-ring cache-line-aligned tiling inside each field.
+        // Vec allocation and cache-line-aligned tiling inside each field.
         if total_fields >= 2 * rayon::current_num_threads() {
             return targets
                 .par_iter_mut()
@@ -1217,7 +1271,7 @@ impl SpectralPlan {
                     )
                 })
                 .try_for_each_init(
-                    FtinvTileScratch::default,
+                    || FtinvTileScratch::with_tile(lat_tile),
                     |scratch, (fourier_by_m, field_offset, fsc_mode, gm_power, f, field_out)| {
                         self.ftinv_field_tiled(
                             fourier_by_m,
@@ -1227,16 +1281,16 @@ impl SpectralPlan {
                             gm_power,
                             f,
                             field_out,
+                            lat_tile,
                             scratch,
                         )
                     },
                 );
         }
 
-        // Small/medium batch: flatten 4-ring same-hemisphere tiles across all `(target, field)`
-        // into ONE Rayon parallel pass (4x fewer descriptors & 4x fewer fourier_by_m cache misses).
-        let tiles_per_field =
-            ndgnh.div_ceil(FTINV_LAT_TILE) + (nlat - ndgnh).div_ceil(FTINV_LAT_TILE);
+        // Small/medium batch: flatten same-hemisphere tiles across all `(target, field)`
+        // into ONE Rayon parallel pass.
+        let tiles_per_field = ndgnh.div_ceil(lat_tile) + (nlat - ndgnh).div_ceil(lat_tile);
         let mut tiles = Vec::with_capacity(total_fields.saturating_mul(tiles_per_field));
         for target in targets.iter_mut() {
             let fourier_by_m = target.fourier_by_m;
@@ -1247,7 +1301,7 @@ impl SpectralPlan {
                 let mut rest = field_buf;
                 let mut j0 = 0_usize;
                 while j0 < ndgnh {
-                    let k = FTINV_LAT_TILE.min(ndgnh - j0);
+                    let k = lat_tile.min(ndgnh - j0);
                     let tile_pts: usize = grid.nloen[j0..j0 + k].iter().sum();
                     let (head, tail) = rest.split_at_mut(tile_pts);
                     tiles.push((
@@ -1265,7 +1319,7 @@ impl SpectralPlan {
                 }
                 let mut j0 = ndgnh;
                 while j0 < nlat {
-                    let k = FTINV_LAT_TILE.min(nlat - j0);
+                    let k = lat_tile.min(nlat - j0);
                     let tile_pts: usize = grid.nloen[j0..j0 + k].iter().sum();
                     let (head, tail) = rest.split_at_mut(tile_pts);
                     tiles.push((
@@ -1285,7 +1339,7 @@ impl SpectralPlan {
         }
 
         tiles.into_par_iter().try_for_each_init(
-            FtinvTileScratch::default,
+            || FtinvTileScratch::with_tile(lat_tile),
             |scratch, (fourier_by_m, field_offset, fsc_mode, gm_power, f, j0, k, tile_out)| {
                 self.ftinv_lat_tile(
                     fourier_by_m,
@@ -3269,27 +3323,39 @@ pub struct VectorScalarDiagnostics<T: FullposFloat> {
 /// memory footprint across multi-resolution workflows while providing instant cache hits.
 #[derive(Debug)]
 pub struct SpectralPlanCache {
-    max_entries: usize,
+    max_entries: AtomicUsize,
     entries: Mutex<Vec<(SpectralPlanKey, Arc<SpectralPlan>)>>,
 }
 
 impl Default for SpectralPlanCache {
     fn default() -> Self {
-        Self::with_capacity(DEFAULT_MAX_CACHED_PLANS)
+        Self::with_capacity(fullpos_core::runtime_config::spectral_plan_cache_size())
     }
 }
 
 impl SpectralPlanCache {
-    /// Create an empty cache with the default LRU capacity ([`DEFAULT_MAX_CACHED_PLANS`]).
+    /// Create an empty cache with default capacity from runtime configuration.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
     pub fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
         Self {
-            max_entries: max_entries.max(1),
-            entries: Mutex::new(Vec::with_capacity(max_entries.max(1))),
+            max_entries: AtomicUsize::new(cap),
+            entries: Mutex::new(Vec::with_capacity(cap)),
+        }
+    }
+
+    /// Update the maximum number of cached plans, evicting oldest entries immediately.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        let cap = max_entries.max(1);
+        self.max_entries.store(cap, Ordering::Relaxed);
+        if let Ok(mut guard) = self.entries.lock() {
+            while guard.len() > cap {
+                guard.remove(0);
+            }
         }
     }
 
@@ -3330,7 +3396,8 @@ impl SpectralPlanCache {
                 guard.push(entry);
                 return Ok(existing);
             }
-            if guard.len() >= self.max_entries {
+            let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+            while guard.len() >= cap {
                 guard.remove(0);
             }
             guard.push((key, Arc::clone(&plan)));
@@ -3351,6 +3418,22 @@ static GLOBAL_SPECTRAL_CACHE: OnceLock<SpectralPlanCache> = OnceLock::new();
 /// Access the process-wide [`SpectralPlanCache`].
 pub fn global_spectral_cache() -> &'static SpectralPlanCache {
     GLOBAL_SPECTRAL_CACHE.get_or_init(SpectralPlanCache::new)
+}
+
+/// Synchronize already-initialized global spectral LRU caches with `fullpos_core::runtime_config`.
+pub fn sync_cache_limits() {
+    if let Some(cache) = GLOBAL_SPECTRAL_CACHE.get() {
+        cache.set_max_entries(fullpos_core::runtime_config::spectral_plan_cache_size());
+    }
+    if let Some(cache) = crate::lam::try_global_lam_spectral_cache() {
+        cache.set_max_entries(fullpos_core::runtime_config::lam_plan_cache_size());
+    }
+    if let Some(cache) = crate::healpix::try_global_healpix_spectral_cache() {
+        cache.set_max_entries(fullpos_core::runtime_config::healpix_spectral_cache_size());
+    }
+    if let Some(cache) = crate::filter::try_global_stretched_filter_cache() {
+        cache.set_max_entries(fullpos_core::runtime_config::stretched_filter_cache_size());
+    }
 }
 
 /// Clear all cached spectral transform plans (Gaussian, LAM, and stretched filter matrices).
@@ -4248,7 +4331,7 @@ mod tests {
         use crate::helmholtz::{stretched_map_factor_per_lat, HelmholtzOutputs, MapFactor};
 
         // O16 T15 has n_asym_scalar(trunc) == 0, reduced polar rings, and fast execution.
-        // nfld = 40 > MAX_FIELDS_PER_CHUNK (32) and >= 2 * rayon::current_num_threads()
+        // nfld = 40 > default max_fields_per_chunk (32) and >= 2 * rayon::current_num_threads()
         // exercises both chunk boundary splitting (32 + 8) and the zero-allocation large-batch
         // branch of `ftinv_multi_from_m_chunk` alongside reusable per-thread `ScratchMat` buffers.
         let grid = GaussianGridSpec::octahedral(32).unwrap();
@@ -4258,7 +4341,12 @@ mod tests {
         let nspec2 = plan.geometry.nspec2;
         let nfld = 40_usize;
 
-        assert_eq!(plan.choose_field_chunk(nfld, 10), MAX_FIELDS_PER_CHUNK);
+        {
+            let _lock = crate::RUNTIME_CONFIG_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(plan.choose_field_chunk(nfld, 10), 32);
+        }
 
         let mut u_all = vec![0.0_f64; nfld * npoints];
         let mut v_all = vec![0.0_f64; nfld * npoints];
@@ -4777,6 +4865,97 @@ mod tests {
                 div_err / div_scale
             );
             assert_eq!(nspec2, (trunc + 1) * (trunc + 2));
+        }
+    }
+
+    #[test]
+    fn spectral_cache_set_max_entries_and_sync_limits() {
+        let cache = SpectralPlanCache::with_capacity(4);
+        let g1 = GaussianGridSpec::regular(8, 16).unwrap();
+        let g2 = GaussianGridSpec::regular(12, 24).unwrap();
+        let g3 = GaussianGridSpec::regular(16, 32).unwrap();
+        let p1 = cache.get_or_build(g1.clone(), 5).unwrap();
+        let p2 = cache.get_or_build(g2.clone(), 7).unwrap();
+        let p3 = cache.get_or_build(g3.clone(), 11).unwrap();
+        assert_eq!(cache.len(), 3);
+        let p1_hit = cache.get_or_build(g1.clone(), 5).unwrap();
+        assert!(Arc::ptr_eq(&p1, &p1_hit));
+
+        cache.set_max_entries(2);
+        assert_eq!(cache.len(), 2);
+        let p3_hit = cache.get_or_build(g3, 11).unwrap();
+        assert!(Arc::ptr_eq(&p3, &p3_hit));
+        let p2_rebuilt = cache.get_or_build(g2, 7).unwrap();
+        assert!(!Arc::ptr_eq(&p2, &p2_rebuilt));
+
+        // Verify sync_cache_limits shrinks an already-initialized global cache cleanly.
+        let global = global_spectral_cache();
+        let _ = global
+            .get_or_build(GaussianGridSpec::regular(8, 16).unwrap(), 5)
+            .unwrap();
+        let _ = global
+            .get_or_build(GaussianGridSpec::regular(12, 24).unwrap(), 7)
+            .unwrap();
+        crate::with_runtime_config(
+            |cfg| cfg.spectral_plan_cache_size = 1,
+            || {
+                sync_cache_limits();
+                assert!(global.len() <= 1);
+            },
+        );
+        sync_cache_limits();
+    }
+
+    #[test]
+    fn choose_field_chunk_respects_runtime_config() {
+        let grid = GaussianGridSpec::regular(16, 32).unwrap();
+        let plan = SpectralPlan::build(grid, 11).unwrap();
+        let per_field = plan.fourier_bytes_per_field();
+
+        crate::with_runtime_config(
+            |cfg| {
+                cfg.max_fields_per_chunk = 5;
+                cfg.fourier_scratch_bytes = per_field * 64;
+            },
+            || {
+                assert_eq!(plan.choose_field_chunk(40, 1), 5);
+            },
+        );
+
+        crate::with_runtime_config(
+            |cfg| {
+                cfg.max_fields_per_chunk = 32;
+                cfg.fourier_scratch_bytes = per_field * 3;
+            },
+            || {
+                assert_eq!(plan.choose_field_chunk(40, 1), 3);
+                assert_eq!(plan.choose_field_chunk(40, 2), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn ftinv_lat_tile_invariance() {
+        let grid = GaussianGridSpec::octahedral(32).unwrap();
+        let trunc = 15_usize;
+        let plan = SpectralPlan::build(grid, trunc).unwrap();
+        let nspec2 = plan.geometry.nspec2;
+        let nfld = 4_usize;
+        let mut coeffs = Vec::with_capacity(nfld * nspec2);
+        for f in 0..nfld {
+            coeffs.extend_from_slice(&synthetic_spectrum(trunc, 300 + f as u64));
+        }
+
+        let reference = crate::with_runtime_config(
+            |cfg| cfg.ftinv_lat_tile = 4,
+            || plan.synthesis(&coeffs, nfld).unwrap(),
+        );
+        for &tile in &[1_usize, 3, 7] {
+            let got = crate::with_runtime_config(
+                |cfg| cfg.ftinv_lat_tile = tile,
+                || plan.synthesis(&coeffs, nfld).unwrap(),
+            );
+            assert!(max_abs_diff(&got, &reference) == 0.0, "tile={tile}");
         }
     }
 }

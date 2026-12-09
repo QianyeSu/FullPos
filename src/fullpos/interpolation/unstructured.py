@@ -1417,6 +1417,9 @@ def fe_interpolate(
     nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0,
     validate_mesh: bool = False,
+    epsilon: float | None = None,
+    max_epsilon_attempts: int | None = None,
+    quad_newton_max_iters: int | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     variables: Any = None,
@@ -1453,6 +1456,9 @@ def fe_interpolate(
     nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0,
     validate_mesh: bool = False,
+    epsilon: float | None = None,
+    max_epsilon_attempts: int | None = None,
+    quad_newton_max_iters: int | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     variables: Any = None,
@@ -1489,6 +1495,9 @@ def fe_interpolate(
     nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0,
     validate_mesh: bool = False,
+    epsilon: float | None = None,
+    max_epsilon_attempts: int | None = None,
+    quad_newton_max_iters: int | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     variables: Any = None,
@@ -1524,6 +1533,9 @@ def fe_interpolate(
     nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0,
     validate_mesh: bool = False,
+    epsilon: float | None = None,
+    max_epsilon_attempts: int | None = None,
+    quad_newton_max_iters: int | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     variables=None,
@@ -1606,6 +1618,13 @@ def fe_interpolate(
                 missing_mode=policy,
                 lsm_weight_adjustment=float(lsm_weight_adjustment),
                 validate_mesh=bool(validate_mesh),
+                epsilon=None if epsilon is None else float(epsilon),
+                max_epsilon_attempts=(
+                    None if max_epsilon_attempts is None else int(max_epsilon_attempts)
+                ),
+                quad_newton_max_iters=(
+                    None if quad_newton_max_iters is None else int(quad_newton_max_iters)
+                ),
             ),
         )
 

@@ -27,9 +27,9 @@ pub mod legendre;
 pub mod schmidt;
 
 pub use engine::{
-    clear_caches, fit, global_spectral_cache, regrid, synthesis, vector_scalar_diagnostics,
-    vordiv_synthesis, SpectralPlan, SpectralPlanCache, SpectralPlanKey, VectorScalarDiagnostics,
-    DEFAULT_MAX_CACHED_PLANS,
+    clear_caches, fit, global_spectral_cache, regrid, sync_cache_limits, synthesis,
+    vector_scalar_diagnostics, vordiv_synthesis, SpectralPlan, SpectralPlanCache, SpectralPlanKey,
+    VectorScalarDiagnostics, DEFAULT_MAX_CACHED_PLANS,
 };
 pub use fft::{ftdir, ftinv, RingFftTable};
 pub use filter::{
@@ -79,3 +79,28 @@ pub use schmidt::{
     schmidt_unstretch_mu_and_cos, SchmidtCoordsOutput, SchmidtGridCoordinates, SchmidtParams,
     SchmidtPoint, WindFrame,
 };
+
+#[cfg(test)]
+pub(crate) static RUNTIME_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn with_runtime_config<T>(
+    mutate: impl FnOnce(&mut fullpos_core::runtime_config::RuntimeConfig),
+    f: impl FnOnce() -> T,
+) -> T {
+    struct ResetGuard(fullpos_core::runtime_config::RuntimeConfig);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            let _ = fullpos_core::runtime_config::set_runtime_config(self.0);
+        }
+    }
+    let _lock = RUNTIME_CONFIG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = fullpos_core::runtime_config::snapshot();
+    let _guard = ResetGuard(prev);
+    let mut next = prev;
+    mutate(&mut next);
+    fullpos_core::runtime_config::set_runtime_config(next).unwrap();
+    f()
+}

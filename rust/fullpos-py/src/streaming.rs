@@ -2836,7 +2836,8 @@ pub struct StreamingPrecipitationTypeAccumulator {
 #[pymethods]
 impl StreamingPrecipitationTypeAccumulator {
     #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, top_pressure_pa=30000.0, constants=None, input_itemsize=8))]
+    #[pyo3(signature = (ak, bk, ps, top_pressure_pa=30000.0, constants=None, input_itemsize=8, t_melt=None, warm_nose_offset=2.0))]
+    #[allow(clippy::too_many_arguments)]
     fn hybrid(
         py: Python<'_>,
         ak: &Bound<'_, PyAny>,
@@ -2845,17 +2846,21 @@ impl StreamingPrecipitationTypeAccumulator {
         top_pressure_pa: f64,
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
+        t_melt: Option<f64>,
+        warm_nose_offset: f64,
     ) -> PyResult<Self> {
         let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
-        let inner = RsStreamingPrecipitationTypeAccumulator::new_hybrid(
+        let inner = RsStreamingPrecipitationTypeAccumulator::new_hybrid_with_thresholds(
             &ak_v,
             &bk_v,
             &ps_v,
             top_pressure_pa,
             tc,
             input_itemsize,
+            t_melt,
+            warm_nose_offset,
         )
         .map_err(error_to_py)?;
         Ok(Self { inner, nlev, ncol })
@@ -3014,7 +3019,8 @@ pub struct StreamingTropopauseAccumulator {
 #[pymethods]
 impl StreamingTropopauseAccumulator {
     #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, p_min_pa=5000.0, p_max_pa=50000.0, constants=None, input_itemsize=8))]
+    #[pyo3(signature = (ak, bk, ps, p_min_pa=5000.0, p_max_pa=50000.0, constants=None, input_itemsize=8, lapse_rate=0.002))]
+    #[allow(clippy::too_many_arguments)]
     fn hybrid(
         py: Python<'_>,
         ak: &Bound<'_, PyAny>,
@@ -3024,11 +3030,12 @@ impl StreamingTropopauseAccumulator {
         p_max_pa: f64,
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
+        lapse_rate: f64,
     ) -> PyResult<Self> {
         let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
-        let inner = RsStreamingTropopauseAccumulator::new_hybrid(
+        let inner = RsStreamingTropopauseAccumulator::new_hybrid_with_lapse_rate(
             &ak_v,
             &bk_v,
             &ps_v,
@@ -3036,6 +3043,7 @@ impl StreamingTropopauseAccumulator {
             p_max_pa,
             tc,
             input_itemsize,
+            lapse_rate,
         )
         .map_err(error_to_py)?;
         Ok(Self { inner, nlev, ncol })

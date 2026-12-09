@@ -36,12 +36,6 @@ use crate::geometry::vdtuv_m_tables;
 use crate::helmholtz::{stretched_map_factor_per_lat, MapFactor};
 use crate::legendre::{eval_legendre_on_mus, eval_legendre_split_nh};
 
-/// Tolerance for treating two poles or angles as identical.
-const POLE_TOL_DEG: f64 = 1.0e-11;
-
-/// Tolerance for switching to the exact polar / Euler-gimbal-lock limit.
-const POLE_COS_TOL: f64 = 1.0e-12;
-
 /// Number of target points evaluated per SIMD-friendly tile in Tier-3 direct evaluation.
 const POINT_TILE: usize = 16;
 
@@ -51,11 +45,18 @@ const MAX_POINT_FIELDS: usize = 8;
 /// Maximum fields per chunk in ring-based spectral regridding.
 const RING_FIELD_CHUNK: usize = 16;
 
-/// Maximum unstretched geographical working truncation `T_geo` for the Tier-3 de-stretch + Wigner-`D` path.
-const TIER3_DESTRETCH_MAX_TRUNC: usize = 800;
-
 /// Maximum fields per outer batch in the Tier-3 de-stretch + Wigner-`D` path to bound peak working memory.
 const TIER3_FIELD_CHUNK: usize = 32;
+
+#[inline]
+fn point_tile_plan(npts: usize) -> (usize, usize, usize, usize) {
+    let configured_tile = fullpos_core::runtime_config::schmidt_point_tile().max(1);
+    let strip_cap = configured_tile.min(POINT_TILE);
+    let task_tile = configured_tile.min(npts.max(1));
+    let strips_per_task = task_tile.div_ceil(strip_cap);
+    let n_tasks = npts.div_ceil(task_tile);
+    (strip_cap, task_tile, strips_per_task, n_tasks)
+}
 
 /// Wind reference frame for vector spectral regridding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,25 +138,27 @@ impl SchmidtParams {
     /// Return `true` when the focus pole sits at the geographic North Pole (`lat_p == 90°`).
     #[inline]
     pub fn is_north_pole(&self) -> bool {
-        (90.0_f64 - self.lat_p_deg).abs() <= POLE_TOL_DEG
+        (90.0_f64 - self.lat_p_deg).abs() <= fullpos_core::runtime_config::schmidt_pole_tol_deg()
     }
 
     /// Return `true` when the mapping is the exact geographic identity (`c=1, lat_p=90°, lon_p=0°`).
     #[inline]
     pub fn is_identity(&self) -> bool {
+        let pole_tol_deg = fullpos_core::runtime_config::schmidt_pole_tol_deg();
         self.is_unstretched()
             && self.is_north_pole()
-            && wrap_angle_deg_signed(self.lon_p_deg).abs() <= POLE_TOL_DEG
+            && wrap_angle_deg_signed(self.lon_p_deg).abs() <= pole_tol_deg
     }
 
     /// Return `true` when `self` and `other` share the same tilted coordinate frame (`R_1 == R_2`).
     #[inline]
     pub fn same_pole(&self, other: &Self) -> bool {
+        let pole_tol_deg = fullpos_core::runtime_config::schmidt_pole_tol_deg();
         if self.is_north_pole() && other.is_north_pole() {
-            return wrap_angle_deg_signed(self.lon_p_deg - other.lon_p_deg).abs() <= POLE_TOL_DEG;
+            return wrap_angle_deg_signed(self.lon_p_deg - other.lon_p_deg).abs() <= pole_tol_deg;
         }
-        (self.lat_p_deg - other.lat_p_deg).abs() <= POLE_TOL_DEG
-            && wrap_angle_deg_signed(self.lon_p_deg - other.lon_p_deg).abs() <= POLE_TOL_DEG
+        (self.lat_p_deg - other.lat_p_deg).abs() <= pole_tol_deg
+            && wrap_angle_deg_signed(self.lon_p_deg - other.lon_p_deg).abs() <= pole_tol_deg
     }
 
     /// Return `true` when both pole orientation and stretching factor match.
@@ -167,10 +170,11 @@ impl SchmidtParams {
     /// Return `(sin(lat_p), cos(lat_p), lon_p_rad)` with exact polar values at `±90°`.
     #[inline]
     fn pole_trig(&self) -> (f64, f64, f64) {
+        let pole_tol_deg = fullpos_core::runtime_config::schmidt_pole_tol_deg();
         let lon_p_rad = self.lon_p_deg.to_radians();
-        if (90.0_f64 - self.lat_p_deg).abs() <= POLE_TOL_DEG {
+        if (90.0_f64 - self.lat_p_deg).abs() <= pole_tol_deg {
             (1.0_f64, 0.0_f64, lon_p_rad)
-        } else if (self.lat_p_deg + 90.0_f64).abs() <= POLE_TOL_DEG {
+        } else if (self.lat_p_deg + 90.0_f64).abs() <= pole_tol_deg {
             (-1.0_f64, 0.0_f64, lon_p_rad)
         } else {
             let (s, c) = self.lat_p_deg.to_radians().sin_cos();
@@ -306,13 +310,14 @@ pub fn schmidt_to_geographic_point(
         };
     }
 
+    let pole_cos_tol = fullpos_core::runtime_config::schmidt_pole_cos_tol();
     let (sin_lc, cos_lc) = lon_comp_rad.sin_cos();
     let x1 = sin_p * cos_tilt * cos_lc + cos_p * mu_tilt;
     let y1 = cos_tilt * sin_lc;
     let mu_geo = (sin_p * mu_tilt - cos_p * cos_tilt * cos_lc).clamp(-1.0_f64, 1.0_f64);
     let cos_geo = x1.hypot(y1);
     let lat_geo_rad = mu_geo.atan2(cos_geo);
-    let lon_geo_rad = if cos_geo > POLE_COS_TOL {
+    let lon_geo_rad = if cos_geo > pole_cos_tol {
         (lon_p_rad + y1.atan2(x1)).rem_euclid(TAU)
     } else {
         lon_p_rad.rem_euclid(TAU)
@@ -321,7 +326,7 @@ pub fn schmidt_to_geographic_point(
     let a = sin_p * cos_tilt + cos_p * mu_tilt * cos_lc;
     let b = cos_p * sin_lc;
     let norm = a.hypot(b);
-    let (cos_alpha, sin_alpha) = if norm > POLE_COS_TOL {
+    let (cos_alpha, sin_alpha) = if norm > pole_cos_tol {
         (a / norm, b / norm)
     } else {
         (1.0_f64, 0.0_f64)
@@ -358,13 +363,14 @@ pub fn geographic_to_schmidt_point(
         };
         (lon_c, mu_t, cos_geo, sin_p, 0.0_f64)
     } else {
+        let pole_cos_tol = fullpos_core::runtime_config::schmidt_pole_cos_tol();
         let dlon = lon_geo_rad - lon_p_rad;
         let (sin_dl, cos_dl) = dlon.sin_cos();
         let xt = sin_p * cos_geo * cos_dl - cos_p * mu_geo;
         let yt = cos_geo * sin_dl;
         let cos_t = xt.hypot(yt);
         let mu_t = (cos_p * cos_geo * cos_dl + sin_p * mu_geo).clamp(-1.0_f64, 1.0_f64);
-        let lon_c = if cos_t > POLE_COS_TOL {
+        let lon_c = if cos_t > pole_cos_tol {
             yt.atan2(xt).rem_euclid(TAU)
         } else {
             0.0_f64
@@ -373,7 +379,7 @@ pub fn geographic_to_schmidt_point(
         let a = sin_p * cos_geo - cos_p * mu_geo * cos_dl;
         let b = cos_p * sin_dl;
         let norm = a.hypot(b);
-        let (ca, sa) = if norm > POLE_COS_TOL {
+        let (ca, sa) = if norm > pole_cos_tol {
             (a / norm, b / norm)
         } else {
             (1.0_f64, 0.0_f64)
@@ -763,6 +769,7 @@ fn schmidt_grid_rotation_factors_with_quad(
                 sa_row.fill(0.0_f64);
                 return;
             }
+            let pole_cos_tol = fullpos_core::runtime_config::schmidt_pole_cos_tol();
             let (mu_t, cos_t) = schmidt_unstretch_mu_and_cos(mu_c, params.rstret);
             let s_ct = sin_p * cos_t;
             let c_mt = cos_p * mu_t;
@@ -773,7 +780,7 @@ fn schmidt_grid_rotation_factors_with_quad(
                 let a = s_ct + c_mt * cos_lc;
                 let b = cos_p * sin_lc;
                 let norm = a.hypot(b);
-                if norm > POLE_COS_TOL {
+                if norm > pole_cos_tol {
                     ca_row[i] = a / norm;
                     sa_row[i] = b / norm;
                 } else {
@@ -1093,7 +1100,8 @@ pub fn schmidt_rotate_winds_grid_into<T: FullposFloat>(
     // Zero-overhead fast path when unstretched and untilted pole.
     if params.is_north_pole()
         && (!scale_by_map_factor || params.is_unstretched())
-        && (90.0_f64 - params.lat_p_deg).abs() <= POLE_TOL_DEG
+        && (90.0_f64 - params.lat_p_deg).abs()
+            <= fullpos_core::runtime_config::schmidt_pole_tol_deg()
     {
         out_u.copy_from_slice(u);
         out_v.copy_from_slice(v);
@@ -2394,183 +2402,207 @@ fn eval_scalar_at_points_into<T: FullposFloat>(
         off += 2 * (trunc + 1 - m);
     }
 
-    let n_tiles = npts.div_ceil(POINT_TILE);
+    let (strip_cap, task_tile, strips_per_task, n_tasks) = point_tile_plan(npts);
     let use_par = should_parallelize(nfld.saturating_mul(npts));
+    let mut task_out = vec![[0.0_f64; MAX_POINT_FIELDS * POINT_TILE]; n_tasks * strips_per_task];
 
     let mut f0 = 0_usize;
     while f0 < nfld {
         let f1 = (f0 + MAX_POINT_FIELDS).min(nfld);
         let cnt = f1 - f0;
 
-        let eval_tile = |tile_idx: usize| -> [f64; MAX_POINT_FIELDS * POINT_TILE] {
-            let p_start = tile_idx * POINT_TILE;
-            let p_end = (p_start + POINT_TILE).min(npts);
-            let b_len = p_end - p_start;
+        let eval_strip =
+            |p_start: usize, b_len: usize, out_tile: &mut [f64; MAX_POINT_FIELDS * POINT_TILE]| {
+                out_tile.fill(0.0_f64);
+                let mut mu = [0.0_f64; POINT_TILE];
+                let mut sin_th = [0.0_f64; POINT_TILE];
+                let mut cos1 = [1.0_f64; POINT_TILE];
+                let mut sin1 = [0.0_f64; POINT_TILE];
+                let mut cosm = [1.0_f64; POINT_TILE];
+                let mut sinm = [0.0_f64; POINT_TILE];
+                let mut pmm = [1.0_f64; POINT_TILE];
 
-            let mut mu = [0.0_f64; POINT_TILE];
-            let mut sin_th = [0.0_f64; POINT_TILE];
-            let mut cos1 = [1.0_f64; POINT_TILE];
-            let mut sin1 = [0.0_f64; POINT_TILE];
-            let mut cosm = [1.0_f64; POINT_TILE];
-            let mut sinm = [0.0_f64; POINT_TILE];
-            let mut pmm = [1.0_f64; POINT_TILE];
-            let mut out_tile = [0.0_f64; MAX_POINT_FIELDS * POINT_TILE];
-
-            for i in 0..b_len {
-                let m_val = mu_pts[p_start + i].clamp(-1.0_f64, 1.0_f64);
-                mu[i] = m_val;
-                sin_th[i] = (1.0_f64 - m_val * m_val).max(0.0_f64).sqrt();
-                let (sl, cl) = lon_rad[p_start + i].sin_cos();
-                sin1[i] = sl;
-                cos1[i] = cl;
-            }
-
-            // m = 0
-            {
-                let mut p_prev = [0.0_f64; POINT_TILE];
-                let mut p_curr = [1.0_f64; POINT_TILE];
-                for f_loc in 0..cnt {
-                    let c0 = coeffs[(f0 + f_loc) * nspec2];
-                    for i in 0..b_len {
-                        out_tile[f_loc * POINT_TILE + i] += c0;
-                    }
+                for i in 0..b_len {
+                    let m_val = mu_pts[p_start + i].clamp(-1.0_f64, 1.0_f64);
+                    mu[i] = m_val;
+                    sin_th[i] = (1.0_f64 - m_val * m_val).max(0.0_f64).sqrt();
+                    let (sl, cl) = lon_rad[p_start + i].sin_cos();
+                    sin1[i] = sl;
+                    cos1[i] = cl;
                 }
-                if trunc >= 1 {
-                    let s3 = 3.0_f64.sqrt();
-                    for i in 0..b_len {
-                        p_prev[i] = 1.0_f64;
-                        p_curr[i] = s3 * mu[i];
-                    }
+
+                // m = 0
+                {
+                    let mut p_prev = [0.0_f64; POINT_TILE];
+                    let mut p_curr = [1.0_f64; POINT_TILE];
                     for f_loc in 0..cnt {
-                        let c1 = coeffs[(f0 + f_loc) * nspec2 + 2];
+                        let c0 = coeffs[(f0 + f_loc) * nspec2];
                         for i in 0..b_len {
-                            out_tile[f_loc * POINT_TILE + i] += c1 * p_curr[i];
+                            out_tile[f_loc * POINT_TILE + i] += c0;
                         }
                     }
-                    for (idx_n, &(a_nm, b_nm)) in tbl.ab_by_m[0].iter().enumerate() {
-                        let n = idx_n + 2;
-                        let spec_idx = 2 * n;
-                        let mut p_next = [0.0_f64; POINT_TILE];
+                    if trunc >= 1 {
+                        let s3 = 3.0_f64.sqrt();
                         for i in 0..b_len {
-                            p_next[i] = a_nm * mu[i] * p_curr[i] - b_nm * p_prev[i];
+                            p_prev[i] = 1.0_f64;
+                            p_curr[i] = s3 * mu[i];
                         }
                         for f_loc in 0..cnt {
-                            let cn = coeffs[(f0 + f_loc) * nspec2 + spec_idx];
+                            let c1 = coeffs[(f0 + f_loc) * nspec2 + 2];
                             for i in 0..b_len {
-                                out_tile[f_loc * POINT_TILE + i] += cn * p_next[i];
+                                out_tile[f_loc * POINT_TILE + i] += c1 * p_curr[i];
                             }
                         }
-                        p_prev = p_curr;
-                        p_curr = p_next;
-                    }
-                }
-            }
-
-            // m >= 1
-            for m in 1..=trunc {
-                let s_fac = tbl.sector_fac[m];
-                let mut max_pmm = 0.0_f64;
-                for i in 0..b_len {
-                    pmm[i] *= s_fac * sin_th[i];
-                    max_pmm = max_pmm.max(pmm[i].abs());
-                }
-                if max_pmm < 1.0e-260 {
-                    break;
-                }
-                if m % 32 == 1 {
-                    let mf = m as f64;
-                    for i in 0..b_len {
-                        let (sm, cm) = (mf * lon_rad[p_start + i]).sin_cos();
-                        sinm[i] = sm;
-                        cosm[i] = cm;
-                    }
-                } else {
-                    for i in 0..b_len {
-                        let c_new = cosm[i] * cos1[i] - sinm[i] * sin1[i];
-                        let s_new = sinm[i] * cos1[i] + cosm[i] * sin1[i];
-                        cosm[i] = c_new;
-                        sinm[i] = s_new;
+                        for (idx_n, &(a_nm, b_nm)) in tbl.ab_by_m[0].iter().enumerate() {
+                            let n = idx_n + 2;
+                            let spec_idx = 2 * n;
+                            let mut p_next = [0.0_f64; POINT_TILE];
+                            for i in 0..b_len {
+                                p_next[i] = a_nm * mu[i] * p_curr[i] - b_nm * p_prev[i];
+                            }
+                            for f_loc in 0..cnt {
+                                let cn = coeffs[(f0 + f_loc) * nspec2 + spec_idx];
+                                for i in 0..b_len {
+                                    out_tile[f_loc * POINT_TILE + i] += cn * p_next[i];
+                                }
+                            }
+                            p_prev = p_curr;
+                            p_curr = p_next;
+                        }
                     }
                 }
 
-                let mut sum_re = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
-                let mut sum_im = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
-                let m_off = m_offsets[m];
-
-                // n = m
-                for f_loc in 0..cnt {
-                    let base = (f0 + f_loc) * nspec2 + m_off;
-                    let cr = coeffs[base];
-                    let ci = coeffs[base + 1];
+                // m >= 1
+                for m in 1..=trunc {
+                    let s_fac = tbl.sector_fac[m];
+                    let mut max_pmm = 0.0_f64;
                     for i in 0..b_len {
-                        sum_re[f_loc][i] += cr * pmm[i];
-                        sum_im[f_loc][i] += ci * pmm[i];
+                        pmm[i] *= s_fac * sin_th[i];
+                        max_pmm = max_pmm.max(pmm[i].abs());
                     }
-                }
+                    if max_pmm < 1.0e-260 {
+                        break;
+                    }
+                    if m % 32 == 1 {
+                        let mf = m as f64;
+                        for i in 0..b_len {
+                            let (sm, cm) = (mf * lon_rad[p_start + i]).sin_cos();
+                            sinm[i] = sm;
+                            cosm[i] = cm;
+                        }
+                    } else {
+                        for i in 0..b_len {
+                            let c_new = cosm[i] * cos1[i] - sinm[i] * sin1[i];
+                            let s_new = sinm[i] * cos1[i] + cosm[i] * sin1[i];
+                            cosm[i] = c_new;
+                            sinm[i] = s_new;
+                        }
+                    }
 
-                if m < trunc {
-                    let fac_mp1 = ((2 * m + 3) as f64).sqrt();
-                    let mut p_prev = pmm;
-                    let mut p_curr = [0.0_f64; POINT_TILE];
-                    for i in 0..b_len {
-                        p_curr[i] = fac_mp1 * mu[i] * p_prev[i];
-                    }
+                    let mut sum_re = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
+                    let mut sum_im = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
+                    let m_off = m_offsets[m];
+
+                    // n = m
                     for f_loc in 0..cnt {
-                        let base = (f0 + f_loc) * nspec2 + m_off + 2;
+                        let base = (f0 + f_loc) * nspec2 + m_off;
                         let cr = coeffs[base];
                         let ci = coeffs[base + 1];
                         for i in 0..b_len {
-                            sum_re[f_loc][i] += cr * p_curr[i];
-                            sum_im[f_loc][i] += ci * p_curr[i];
+                            sum_re[f_loc][i] += cr * pmm[i];
+                            sum_im[f_loc][i] += ci * pmm[i];
                         }
                     }
 
-                    for (idx_n, &(a_nm, b_nm)) in tbl.ab_by_m[m].iter().enumerate() {
-                        let spec_off = m_off + 2 * (idx_n + 2);
-                        let mut p_next = [0.0_f64; POINT_TILE];
+                    if m < trunc {
+                        let fac_mp1 = ((2 * m + 3) as f64).sqrt();
+                        let mut p_prev = pmm;
+                        let mut p_curr = [0.0_f64; POINT_TILE];
                         for i in 0..b_len {
-                            p_next[i] = a_nm * mu[i] * p_curr[i] - b_nm * p_prev[i];
+                            p_curr[i] = fac_mp1 * mu[i] * p_prev[i];
                         }
                         for f_loc in 0..cnt {
-                            let base = (f0 + f_loc) * nspec2 + spec_off;
+                            let base = (f0 + f_loc) * nspec2 + m_off + 2;
                             let cr = coeffs[base];
                             let ci = coeffs[base + 1];
                             for i in 0..b_len {
-                                sum_re[f_loc][i] += cr * p_next[i];
-                                sum_im[f_loc][i] += ci * p_next[i];
+                                sum_re[f_loc][i] += cr * p_curr[i];
+                                sum_im[f_loc][i] += ci * p_curr[i];
                             }
                         }
-                        p_prev = p_curr;
-                        p_curr = p_next;
+
+                        for (idx_n, &(a_nm, b_nm)) in tbl.ab_by_m[m].iter().enumerate() {
+                            let spec_off = m_off + 2 * (idx_n + 2);
+                            let mut p_next = [0.0_f64; POINT_TILE];
+                            for i in 0..b_len {
+                                p_next[i] = a_nm * mu[i] * p_curr[i] - b_nm * p_prev[i];
+                            }
+                            for f_loc in 0..cnt {
+                                let base = (f0 + f_loc) * nspec2 + spec_off;
+                                let cr = coeffs[base];
+                                let ci = coeffs[base + 1];
+                                for i in 0..b_len {
+                                    sum_re[f_loc][i] += cr * p_next[i];
+                                    sum_im[f_loc][i] += ci * p_next[i];
+                                }
+                            }
+                            p_prev = p_curr;
+                            p_curr = p_next;
+                        }
+                    }
+
+                    for f_loc in 0..cnt {
+                        for i in 0..b_len {
+                            out_tile[f_loc * POINT_TILE + i] +=
+                                2.0_f64 * (sum_re[f_loc][i] * cosm[i] - sum_im[f_loc][i] * sinm[i]);
+                        }
                     }
                 }
+            };
 
-                for f_loc in 0..cnt {
-                    for i in 0..b_len {
-                        out_tile[f_loc * POINT_TILE + i] +=
-                            2.0_f64 * (sum_re[f_loc][i] * cosm[i] - sum_im[f_loc][i] * sinm[i]);
-                    }
+        let eval_task =
+            |(task_idx, task_chunk): (usize, &mut [[f64; MAX_POINT_FIELDS * POINT_TILE]])| {
+                let t_start = task_idx * task_tile;
+                let t_end = (t_start + task_tile).min(npts);
+                let mut p_start = t_start;
+                let mut sub_idx = 0_usize;
+                while p_start < t_end {
+                    let b_len = (p_start + strip_cap).min(t_end) - p_start;
+                    eval_strip(p_start, b_len, &mut task_chunk[sub_idx]);
+                    p_start += b_len;
+                    sub_idx += 1;
                 }
-            }
+            };
 
-            out_tile
-        };
-
-        let tile_results: Vec<[f64; MAX_POINT_FIELDS * POINT_TILE]> = if use_par {
-            (0..n_tiles).into_par_iter().map(eval_tile).collect()
+        if use_par {
+            task_out
+                .par_chunks_exact_mut(strips_per_task)
+                .enumerate()
+                .for_each(eval_task);
         } else {
-            (0..n_tiles).map(eval_tile).collect()
-        };
+            task_out
+                .chunks_exact_mut(strips_per_task)
+                .enumerate()
+                .for_each(eval_task);
+        }
 
-        for (tile_idx, tile) in tile_results.iter().enumerate() {
-            let p_start = tile_idx * POINT_TILE;
-            let b_len = (p_start + POINT_TILE).min(npts) - p_start;
-            for f_loc in 0..cnt {
-                let dst =
-                    &mut out[(f0 + f_loc) * npts + p_start..(f0 + f_loc) * npts + p_start + b_len];
-                for i in 0..b_len {
-                    dst[i] = T::from_f64(tile[f_loc * POINT_TILE + i]);
+        for (task_idx, task_chunk) in task_out.chunks_exact(strips_per_task).enumerate() {
+            let t_start = task_idx * task_tile;
+            let t_end = (t_start + task_tile).min(npts);
+            let mut p_start = t_start;
+            let mut sub_idx = 0_usize;
+            while p_start < t_end {
+                let b_len = (p_start + strip_cap).min(t_end) - p_start;
+                let tile = &task_chunk[sub_idx];
+                for f_loc in 0..cnt {
+                    let dst = &mut out
+                        [(f0 + f_loc) * npts + p_start..(f0 + f_loc) * npts + p_start + b_len];
+                    for i in 0..b_len {
+                        dst[i] = T::from_f64(tile[f_loc * POINT_TILE + i]);
+                    }
                 }
+                p_start += b_len;
+                sub_idx += 1;
             }
         }
 
@@ -2700,308 +2732,339 @@ fn eval_vordiv_at_points_into<T: FullposFloat>(
         })
         .collect();
 
-    let n_tiles = npts.div_ceil(POINT_TILE);
+    let (strip_cap, task_tile, strips_per_task, n_tasks) = point_tile_plan(npts);
+    let pole_cos_tol = fullpos_core::runtime_config::schmidt_pole_cos_tol();
     let use_par = should_parallelize(nfld.saturating_mul(npts));
+    let mut task_out = vec![
+        (
+            [0.0_f64; MAX_POINT_FIELDS * POINT_TILE],
+            [0.0_f64; MAX_POINT_FIELDS * POINT_TILE]
+        );
+        n_tasks * strips_per_task
+    ];
 
     let mut f0 = 0_usize;
     while f0 < nfld {
         let f1 = (f0 + MAX_POINT_FIELDS).min(nfld);
         let cnt = f1 - f0;
 
-        let eval_tile = |tile_idx: usize| -> (
-            [f64; MAX_POINT_FIELDS * POINT_TILE],
-            [f64; MAX_POINT_FIELDS * POINT_TILE],
-        ) {
-            let p_start = tile_idx * POINT_TILE;
-            let p_end = (p_start + POINT_TILE).min(npts);
-            let b_len = p_end - p_start;
+        let eval_strip =
+            |p_start: usize,
+             b_len: usize,
+             out_u_tile: &mut [f64; MAX_POINT_FIELDS * POINT_TILE],
+             out_v_tile: &mut [f64; MAX_POINT_FIELDS * POINT_TILE]| {
+                let mut mu = [0.0_f64; POINT_TILE];
+                let mut sin_th = [0.0_f64; POINT_TILE];
+                let mut cos1 = [1.0_f64; POINT_TILE];
+                let mut sin1 = [0.0_f64; POINT_TILE];
+                let mut cosm = [1.0_f64; POINT_TILE];
+                let mut sinm = [0.0_f64; POINT_TILE];
+                let mut pmm = [1.0_f64; POINT_TILE];
+                let mut u_cos = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
+                let mut v_cos = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
 
-            let mut mu = [0.0_f64; POINT_TILE];
-            let mut sin_th = [0.0_f64; POINT_TILE];
-            let mut cos1 = [1.0_f64; POINT_TILE];
-            let mut sin1 = [0.0_f64; POINT_TILE];
-            let mut cosm = [1.0_f64; POINT_TILE];
-            let mut sinm = [0.0_f64; POINT_TILE];
-            let mut pmm = [1.0_f64; POINT_TILE];
-            let mut u_cos = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
-            let mut v_cos = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
-
-            for i in 0..b_len {
-                let m_val = mu1_pts[p_start + i].clamp(-1.0_f64, 1.0_f64);
-                mu[i] = m_val;
-                sin_th[i] = (1.0_f64 - m_val * m_val).max(0.0_f64).sqrt();
-                let (sl, cl) = lon1_rad[p_start + i].sin_cos();
-                sin1[i] = sl;
-                cos1[i] = cl;
-            }
-
-            // m = 0
-            {
-                let mut p_prev = [1.0_f64; POINT_TILE];
-                let mut p_curr = [0.0_f64; POINT_TILE];
-                for f_loc in 0..cnt {
-                    let base = (f0 + f_loc) * nspec2_ext;
-                    let u0 = u_spec[base];
-                    let v0 = v_spec[base];
-                    for i in 0..b_len {
-                        u_cos[f_loc][i] += u0;
-                        v_cos[f_loc][i] += v0;
-                    }
-                }
-                let s3 = 3.0_f64.sqrt();
                 for i in 0..b_len {
-                    p_curr[i] = s3 * mu[i];
+                    let m_val = mu1_pts[p_start + i].clamp(-1.0_f64, 1.0_f64);
+                    mu[i] = m_val;
+                    sin_th[i] = (1.0_f64 - m_val * m_val).max(0.0_f64).sqrt();
+                    let (sl, cl) = lon1_rad[p_start + i].sin_cos();
+                    sin1[i] = sl;
+                    cos1[i] = cl;
                 }
-                for f_loc in 0..cnt {
-                    let base = (f0 + f_loc) * nspec2_ext + 2;
-                    let u1 = u_spec[base];
-                    let v1 = v_spec[base];
-                    for i in 0..b_len {
-                        u_cos[f_loc][i] += u1 * p_curr[i];
-                        v_cos[f_loc][i] += v1 * p_curr[i];
-                    }
-                }
-                for (idx_n, &(a_nm, b_nm)) in tbl.ab_by_m[0].iter().enumerate() {
-                    let spec_idx = 2 * (idx_n + 2);
-                    let mut p_next = [0.0_f64; POINT_TILE];
-                    for i in 0..b_len {
-                        p_next[i] = a_nm * mu[i] * p_curr[i] - b_nm * p_prev[i];
-                    }
+
+                // m = 0
+                {
+                    let mut p_prev = [1.0_f64; POINT_TILE];
+                    let mut p_curr = [0.0_f64; POINT_TILE];
                     for f_loc in 0..cnt {
-                        let base = (f0 + f_loc) * nspec2_ext + spec_idx;
-                        let un = u_spec[base];
-                        let vn = v_spec[base];
+                        let base = (f0 + f_loc) * nspec2_ext;
+                        let u0 = u_spec[base];
+                        let v0 = v_spec[base];
                         for i in 0..b_len {
-                            u_cos[f_loc][i] += un * p_next[i];
-                            v_cos[f_loc][i] += vn * p_next[i];
+                            u_cos[f_loc][i] += u0;
+                            v_cos[f_loc][i] += v0;
                         }
                     }
-                    p_prev = p_curr;
-                    p_curr = p_next;
-                }
-            }
-
-            // m >= 1
-            for m in 1..=trunc {
-                let s_fac = tbl.sector_fac[m];
-                let mut max_pmm = 0.0_f64;
-                for i in 0..b_len {
-                    pmm[i] *= s_fac * sin_th[i];
-                    max_pmm = max_pmm.max(pmm[i].abs());
-                }
-                if max_pmm < 1.0e-260 {
-                    break;
-                }
-                if m % 32 == 1 {
-                    let mf = m as f64;
+                    let s3 = 3.0_f64.sqrt();
                     for i in 0..b_len {
-                        let (sm, cm) = (mf * lon1_rad[p_start + i]).sin_cos();
-                        sinm[i] = sm;
-                        cosm[i] = cm;
-                    }
-                } else {
-                    for i in 0..b_len {
-                        let c_new = cosm[i] * cos1[i] - sinm[i] * sin1[i];
-                        let s_new = sinm[i] * cos1[i] + cosm[i] * sin1[i];
-                        cosm[i] = c_new;
-                        sinm[i] = s_new;
-                    }
-                }
-
-                let mut u_re = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
-                let mut u_im = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
-                let mut v_re = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
-                let mut v_im = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
-                let ext_off = m_offsets_ext[m];
-
-                for f_loc in 0..cnt {
-                    let base = (f0 + f_loc) * nspec2_ext + ext_off;
-                    let ur = u_spec[base];
-                    let ui = u_spec[base + 1];
-                    let vr = v_spec[base];
-                    let vi = v_spec[base + 1];
-                    for i in 0..b_len {
-                        u_re[f_loc][i] += ur * pmm[i];
-                        u_im[f_loc][i] += ui * pmm[i];
-                        v_re[f_loc][i] += vr * pmm[i];
-                        v_im[f_loc][i] += vi * pmm[i];
-                    }
-                }
-
-                // n = m + 1 <= max_deg (always true since max_deg = trunc + 1 >= m + 1)
-                let fac_mp1 = ((2 * m + 3) as f64).sqrt();
-                let mut p_prev = pmm;
-                let mut p_curr = [0.0_f64; POINT_TILE];
-                for i in 0..b_len {
-                    p_curr[i] = fac_mp1 * mu[i] * p_prev[i];
-                }
-                for f_loc in 0..cnt {
-                    let base = (f0 + f_loc) * nspec2_ext + ext_off + 2;
-                    let ur = u_spec[base];
-                    let ui = u_spec[base + 1];
-                    let vr = v_spec[base];
-                    let vi = v_spec[base + 1];
-                    for i in 0..b_len {
-                        u_re[f_loc][i] += ur * p_curr[i];
-                        u_im[f_loc][i] += ui * p_curr[i];
-                        v_re[f_loc][i] += vr * p_curr[i];
-                        v_im[f_loc][i] += vi * p_curr[i];
-                    }
-                }
-
-                for (idx_n, &(a_nm, b_nm)) in tbl.ab_by_m[m].iter().enumerate() {
-                    let spec_off = ext_off + 2 * (idx_n + 2);
-                    let mut p_next = [0.0_f64; POINT_TILE];
-                    for i in 0..b_len {
-                        p_next[i] = a_nm * mu[i] * p_curr[i] - b_nm * p_prev[i];
+                        p_curr[i] = s3 * mu[i];
                     }
                     for f_loc in 0..cnt {
-                        let base = (f0 + f_loc) * nspec2_ext + spec_off;
+                        let base = (f0 + f_loc) * nspec2_ext + 2;
+                        let u1 = u_spec[base];
+                        let v1 = v_spec[base];
+                        for i in 0..b_len {
+                            u_cos[f_loc][i] += u1 * p_curr[i];
+                            v_cos[f_loc][i] += v1 * p_curr[i];
+                        }
+                    }
+                    for (idx_n, &(a_nm, b_nm)) in tbl.ab_by_m[0].iter().enumerate() {
+                        let spec_idx = 2 * (idx_n + 2);
+                        let mut p_next = [0.0_f64; POINT_TILE];
+                        for i in 0..b_len {
+                            p_next[i] = a_nm * mu[i] * p_curr[i] - b_nm * p_prev[i];
+                        }
+                        for f_loc in 0..cnt {
+                            let base = (f0 + f_loc) * nspec2_ext + spec_idx;
+                            let un = u_spec[base];
+                            let vn = v_spec[base];
+                            for i in 0..b_len {
+                                u_cos[f_loc][i] += un * p_next[i];
+                                v_cos[f_loc][i] += vn * p_next[i];
+                            }
+                        }
+                        p_prev = p_curr;
+                        p_curr = p_next;
+                    }
+                }
+
+                // m >= 1
+                for m in 1..=trunc {
+                    let s_fac = tbl.sector_fac[m];
+                    let mut max_pmm = 0.0_f64;
+                    for i in 0..b_len {
+                        pmm[i] *= s_fac * sin_th[i];
+                        max_pmm = max_pmm.max(pmm[i].abs());
+                    }
+                    if max_pmm < 1.0e-260 {
+                        break;
+                    }
+                    if m % 32 == 1 {
+                        let mf = m as f64;
+                        for i in 0..b_len {
+                            let (sm, cm) = (mf * lon1_rad[p_start + i]).sin_cos();
+                            sinm[i] = sm;
+                            cosm[i] = cm;
+                        }
+                    } else {
+                        for i in 0..b_len {
+                            let c_new = cosm[i] * cos1[i] - sinm[i] * sin1[i];
+                            let s_new = sinm[i] * cos1[i] + cosm[i] * sin1[i];
+                            cosm[i] = c_new;
+                            sinm[i] = s_new;
+                        }
+                    }
+
+                    let mut u_re = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
+                    let mut u_im = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
+                    let mut v_re = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
+                    let mut v_im = [[0.0_f64; POINT_TILE]; MAX_POINT_FIELDS];
+                    let ext_off = m_offsets_ext[m];
+
+                    for f_loc in 0..cnt {
+                        let base = (f0 + f_loc) * nspec2_ext + ext_off;
                         let ur = u_spec[base];
                         let ui = u_spec[base + 1];
                         let vr = v_spec[base];
                         let vi = v_spec[base + 1];
                         for i in 0..b_len {
-                            u_re[f_loc][i] += ur * p_next[i];
-                            u_im[f_loc][i] += ui * p_next[i];
-                            v_re[f_loc][i] += vr * p_next[i];
-                            v_im[f_loc][i] += vi * p_next[i];
+                            u_re[f_loc][i] += ur * pmm[i];
+                            u_im[f_loc][i] += ui * pmm[i];
+                            v_re[f_loc][i] += vr * pmm[i];
+                            v_im[f_loc][i] += vi * pmm[i];
                         }
                     }
-                    p_prev = p_curr;
-                    p_curr = p_next;
-                }
 
-                for f_loc in 0..cnt {
+                    // n = m + 1 <= max_deg (always true since max_deg = trunc + 1 >= m + 1)
+                    let fac_mp1 = ((2 * m + 3) as f64).sqrt();
+                    let mut p_prev = pmm;
+                    let mut p_curr = [0.0_f64; POINT_TILE];
                     for i in 0..b_len {
-                        u_cos[f_loc][i] +=
-                            2.0_f64 * (u_re[f_loc][i] * cosm[i] - u_im[f_loc][i] * sinm[i]);
-                        v_cos[f_loc][i] +=
-                            2.0_f64 * (v_re[f_loc][i] * cosm[i] - v_im[f_loc][i] * sinm[i]);
+                        p_curr[i] = fac_mp1 * mu[i] * p_prev[i];
+                    }
+                    for f_loc in 0..cnt {
+                        let base = (f0 + f_loc) * nspec2_ext + ext_off + 2;
+                        let ur = u_spec[base];
+                        let ui = u_spec[base + 1];
+                        let vr = v_spec[base];
+                        let vi = v_spec[base + 1];
+                        for i in 0..b_len {
+                            u_re[f_loc][i] += ur * p_curr[i];
+                            u_im[f_loc][i] += ui * p_curr[i];
+                            v_re[f_loc][i] += vr * p_curr[i];
+                            v_im[f_loc][i] += vi * p_curr[i];
+                        }
+                    }
+
+                    for (idx_n, &(a_nm, b_nm)) in tbl.ab_by_m[m].iter().enumerate() {
+                        let spec_off = ext_off + 2 * (idx_n + 2);
+                        let mut p_next = [0.0_f64; POINT_TILE];
+                        for i in 0..b_len {
+                            p_next[i] = a_nm * mu[i] * p_curr[i] - b_nm * p_prev[i];
+                        }
+                        for f_loc in 0..cnt {
+                            let base = (f0 + f_loc) * nspec2_ext + spec_off;
+                            let ur = u_spec[base];
+                            let ui = u_spec[base + 1];
+                            let vr = v_spec[base];
+                            let vi = v_spec[base + 1];
+                            for i in 0..b_len {
+                                u_re[f_loc][i] += ur * p_next[i];
+                                u_im[f_loc][i] += ui * p_next[i];
+                                v_re[f_loc][i] += vr * p_next[i];
+                                v_im[f_loc][i] += vi * p_next[i];
+                            }
+                        }
+                        p_prev = p_curr;
+                        p_curr = p_next;
+                    }
+
+                    for f_loc in 0..cnt {
+                        for i in 0..b_len {
+                            u_cos[f_loc][i] +=
+                                2.0_f64 * (u_re[f_loc][i] * cosm[i] - u_im[f_loc][i] * sinm[i]);
+                            v_cos[f_loc][i] +=
+                                2.0_f64 * (v_re[f_loc][i] * cosm[i] - v_im[f_loc][i] * sinm[i]);
+                        }
                     }
                 }
-            }
 
-            // Convert `(U_cos, V_cos)` -> sphere-1 physical `(u'_1, v'_1)` -> 3D geographic -> `tgt_frame`!
-            let mut out_u_tile = [0.0_f64; MAX_POINT_FIELDS * POINT_TILE];
-            let mut out_v_tile = [0.0_f64; MAX_POINT_FIELDS * POINT_TILE];
+                // Convert `(U_cos, V_cos)` -> sphere-1 physical `(u'_1, v'_1)` -> 3D geographic -> `tgt_frame`!
+                for i in 0..b_len {
+                    let p_idx = p_start + i;
+                    let mu_1 = mu[i];
+                    let gm_1 = schmidt_map_factor_at_mu_comp(mu_1, src_params.rstret);
+                    let (mu_t1, cos_t1) = schmidt_unstretch_mu_and_cos(mu_1, src_params.rstret);
+                    let sin_l1 = sin1[i];
+                    let cos_l1 = cos1[i];
 
-            for i in 0..b_len {
-                let p_idx = p_start + i;
-                let mu_1 = mu[i];
-                let gm_1 = schmidt_map_factor_at_mu_comp(mu_1, src_params.rstret);
-                let (mu_t1, cos_t1) = schmidt_unstretch_mu_and_cos(mu_1, src_params.rstret);
-                let sin_l1 = sin1[i];
-                let cos_l1 = cos1[i];
+                    // Sphere-1 tilted basis vectors in tilted-1 3D space:
+                    let e_lam1_t = [-sin_l1, cos_l1, 0.0_f64];
+                    let e_phi1_t = [-mu_t1 * cos_l1, -mu_t1 * sin_l1, cos_t1];
+                    let e_lam1_geo = mat3_vec(&r1_t, e_lam1_t);
+                    let e_phi1_geo = mat3_vec(&r1_t, e_phi1_t);
 
-                // Sphere-1 tilted basis vectors in tilted-1 3D space:
-                let e_lam1_t = [-sin_l1, cos_l1, 0.0_f64];
-                let e_phi1_t = [-mu_t1 * cos_l1, -mu_t1 * sin_l1, cos_t1];
-                let e_lam1_geo = mat3_vec(&r1_t, e_lam1_t);
-                let e_phi1_geo = mat3_vec(&r1_t, e_phi1_t);
-
-                // Target East/North unit vectors in geographic 3D space:
-                let lg = lon_geo_rad[p_idx];
-                let phig = lat_geo_rad[p_idx];
-                let (slg, clg) = lg.sin_cos();
-                let (sphig, cphig) = phig.sin_cos();
-                let (e_lam_tgt, e_phi_tgt) = match tgt_frame {
-                    WindFrame::Geographic => {
-                        ([-slg, clg, 0.0_f64], [-sphig * clg, -sphig * slg, cphig])
-                    }
-                    WindFrame::Computational => {
-                        let r_geo = [cphig * clg, cphig * slg, sphig];
-                        let r_t2 = mat3_vec(&r2, r_geo);
-                        let norm = r_t2[0].hypot(r_t2[1]);
-                        if norm > POLE_COS_TOL {
-                            let inv = 1.0_f64 / norm;
-                            let cl2 = r_t2[0] * inv;
-                            let sl2 = r_t2[1] * inv;
-                            let r2_t = mat3_transpose(&r2);
-                            let el2 = mat3_vec(&r2_t, [-sl2, cl2, 0.0_f64]);
-                            let ep2 = mat3_vec(&r2_t, [-r_t2[2] * cl2, -r_t2[2] * sl2, norm]);
-                            (el2, ep2)
-                        } else {
+                    // Target East/North unit vectors in geographic 3D space:
+                    let lg = lon_geo_rad[p_idx];
+                    let phig = lat_geo_rad[p_idx];
+                    let (slg, clg) = lg.sin_cos();
+                    let (sphig, cphig) = phig.sin_cos();
+                    let (e_lam_tgt, e_phi_tgt) = match tgt_frame {
+                        WindFrame::Geographic => {
                             ([-slg, clg, 0.0_f64], [-sphig * clg, -sphig * slg, cphig])
                         }
-                    }
-                };
-
-                let cos1_th = sin_th[i];
-                if cos1_th > 1.0e-11 {
-                    let scale = gm_1 * inv_ra / cos1_th;
-                    for f_loc in 0..cnt {
-                        let u1 = u_cos[f_loc][i] * scale;
-                        let v1 = v_cos[f_loc][i] * scale;
-                        let vx = u1 * e_lam1_geo[0] + v1 * e_phi1_geo[0];
-                        let vy = u1 * e_lam1_geo[1] + v1 * e_phi1_geo[1];
-                        let vz = u1 * e_lam1_geo[2] + v1 * e_phi1_geo[2];
-                        out_u_tile[f_loc * POINT_TILE + i] =
-                            vx * e_lam_tgt[0] + vy * e_lam_tgt[1] + vz * e_lam_tgt[2];
-                        out_v_tile[f_loc * POINT_TILE + i] =
-                            vx * e_phi_tgt[0] + vy * e_phi_tgt[1] + vz * e_phi_tgt[2];
-                    }
-                } else if trunc >= 1 {
-                    // Exact m = 1 L'Hopital polar limit when target point sits at sphere-1 pole.
-                    let sign_pow_base = if mu_1 < 0.0_f64 { -1.0_f64 } else { 1.0_f64 };
-                    let ext_off1 = m_offsets_ext[1];
-                    for f_loc in 0..cnt {
-                        let mut ur_sum = 0.0_f64;
-                        let mut ui_sum = 0.0_f64;
-                        let mut vr_sum = 0.0_f64;
-                        let mut vi_sum = 0.0_f64;
-                        let mut sgn = 1.0_f64;
-                        for (idx_n, &pfac) in pole_m1_fac.iter().enumerate() {
-                            let base = (f0 + f_loc) * nspec2_ext + ext_off1 + 2 * idx_n;
-                            let w = pfac * sgn;
-                            ur_sum += u_spec[base] * w;
-                            ui_sum += u_spec[base + 1] * w;
-                            vr_sum += v_spec[base] * w;
-                            vi_sum += v_spec[base + 1] * w;
-                            sgn *= sign_pow_base;
+                        WindFrame::Computational => {
+                            let r_geo = [cphig * clg, cphig * slg, sphig];
+                            let r_t2 = mat3_vec(&r2, r_geo);
+                            let norm = r_t2[0].hypot(r_t2[1]);
+                            if norm > pole_cos_tol {
+                                let inv = 1.0_f64 / norm;
+                                let cl2 = r_t2[0] * inv;
+                                let sl2 = r_t2[1] * inv;
+                                let r2_t = mat3_transpose(&r2);
+                                let el2 = mat3_vec(&r2_t, [-sl2, cl2, 0.0_f64]);
+                                let ep2 = mat3_vec(&r2_t, [-r_t2[2] * cl2, -r_t2[2] * sl2, norm]);
+                                (el2, ep2)
+                            } else {
+                                ([-slg, clg, 0.0_f64], [-sphig * clg, -sphig * slg, cphig])
+                            }
                         }
-                        let u1 = 2.0_f64 * gm_1 * inv_ra * (ur_sum * cos1[i] - ui_sum * sin1[i]);
-                        let v1 = 2.0_f64 * gm_1 * inv_ra * (vr_sum * cos1[i] - vi_sum * sin1[i]);
-                        let vx = u1 * e_lam1_geo[0] + v1 * e_phi1_geo[0];
-                        let vy = u1 * e_lam1_geo[1] + v1 * e_phi1_geo[1];
-                        let vz = u1 * e_lam1_geo[2] + v1 * e_phi1_geo[2];
-                        out_u_tile[f_loc * POINT_TILE + i] =
-                            vx * e_lam_tgt[0] + vy * e_lam_tgt[1] + vz * e_lam_tgt[2];
-                        out_v_tile[f_loc * POINT_TILE + i] =
-                            vx * e_phi_tgt[0] + vy * e_phi_tgt[1] + vz * e_phi_tgt[2];
-                    }
-                } else {
-                    for f_loc in 0..cnt {
-                        out_u_tile[f_loc * POINT_TILE + i] = 0.0_f64;
-                        out_v_tile[f_loc * POINT_TILE + i] = 0.0_f64;
+                    };
+
+                    let cos1_th = sin_th[i];
+                    if cos1_th > 1.0e-11 {
+                        let scale = gm_1 * inv_ra / cos1_th;
+                        for f_loc in 0..cnt {
+                            let u1 = u_cos[f_loc][i] * scale;
+                            let v1 = v_cos[f_loc][i] * scale;
+                            let vx = u1 * e_lam1_geo[0] + v1 * e_phi1_geo[0];
+                            let vy = u1 * e_lam1_geo[1] + v1 * e_phi1_geo[1];
+                            let vz = u1 * e_lam1_geo[2] + v1 * e_phi1_geo[2];
+                            out_u_tile[f_loc * POINT_TILE + i] =
+                                vx * e_lam_tgt[0] + vy * e_lam_tgt[1] + vz * e_lam_tgt[2];
+                            out_v_tile[f_loc * POINT_TILE + i] =
+                                vx * e_phi_tgt[0] + vy * e_phi_tgt[1] + vz * e_phi_tgt[2];
+                        }
+                    } else if trunc >= 1 {
+                        // Exact m = 1 L'Hopital polar limit when target point sits at sphere-1 pole.
+                        let sign_pow_base = if mu_1 < 0.0_f64 { -1.0_f64 } else { 1.0_f64 };
+                        let ext_off1 = m_offsets_ext[1];
+                        for f_loc in 0..cnt {
+                            let mut ur_sum = 0.0_f64;
+                            let mut ui_sum = 0.0_f64;
+                            let mut vr_sum = 0.0_f64;
+                            let mut vi_sum = 0.0_f64;
+                            let mut sgn = 1.0_f64;
+                            for (idx_n, &pfac) in pole_m1_fac.iter().enumerate() {
+                                let base = (f0 + f_loc) * nspec2_ext + ext_off1 + 2 * idx_n;
+                                let w = pfac * sgn;
+                                ur_sum += u_spec[base] * w;
+                                ui_sum += u_spec[base + 1] * w;
+                                vr_sum += v_spec[base] * w;
+                                vi_sum += v_spec[base + 1] * w;
+                                sgn *= sign_pow_base;
+                            }
+                            let u1 =
+                                2.0_f64 * gm_1 * inv_ra * (ur_sum * cos1[i] - ui_sum * sin1[i]);
+                            let v1 =
+                                2.0_f64 * gm_1 * inv_ra * (vr_sum * cos1[i] - vi_sum * sin1[i]);
+                            let vx = u1 * e_lam1_geo[0] + v1 * e_phi1_geo[0];
+                            let vy = u1 * e_lam1_geo[1] + v1 * e_phi1_geo[1];
+                            let vz = u1 * e_lam1_geo[2] + v1 * e_phi1_geo[2];
+                            out_u_tile[f_loc * POINT_TILE + i] =
+                                vx * e_lam_tgt[0] + vy * e_lam_tgt[1] + vz * e_lam_tgt[2];
+                            out_v_tile[f_loc * POINT_TILE + i] =
+                                vx * e_phi_tgt[0] + vy * e_phi_tgt[1] + vz * e_phi_tgt[2];
+                        }
+                    } else {
+                        for f_loc in 0..cnt {
+                            out_u_tile[f_loc * POINT_TILE + i] = 0.0_f64;
+                            out_v_tile[f_loc * POINT_TILE + i] = 0.0_f64;
+                        }
                     }
                 }
+            };
+
+        type VordivTilePair = (
+            [f64; MAX_POINT_FIELDS * POINT_TILE],
+            [f64; MAX_POINT_FIELDS * POINT_TILE],
+        );
+        let eval_task = |(task_idx, task_chunk): (usize, &mut [VordivTilePair])| {
+            let t_start = task_idx * task_tile;
+            let t_end = (t_start + task_tile).min(npts);
+            let mut p_start = t_start;
+            let mut sub_idx = 0_usize;
+            while p_start < t_end {
+                let b_len = (p_start + strip_cap).min(t_end) - p_start;
+                let (tu, tv) = &mut task_chunk[sub_idx];
+                eval_strip(p_start, b_len, tu, tv);
+                p_start += b_len;
+                sub_idx += 1;
             }
-
-            (out_u_tile, out_v_tile)
         };
 
-        let tile_results: Vec<(
-            [f64; MAX_POINT_FIELDS * POINT_TILE],
-            [f64; MAX_POINT_FIELDS * POINT_TILE],
-        )> = if use_par {
-            (0..n_tiles).into_par_iter().map(eval_tile).collect()
+        if use_par {
+            task_out
+                .par_chunks_exact_mut(strips_per_task)
+                .enumerate()
+                .for_each(eval_task);
         } else {
-            (0..n_tiles).map(eval_tile).collect()
-        };
+            task_out
+                .chunks_exact_mut(strips_per_task)
+                .enumerate()
+                .for_each(eval_task);
+        }
 
-        for (tile_idx, (tu, tv)) in tile_results.iter().enumerate() {
-            let p_start = tile_idx * POINT_TILE;
-            let b_len = (p_start + POINT_TILE).min(npts) - p_start;
-            for f_loc in 0..cnt {
-                let du = &mut out_u
-                    [(f0 + f_loc) * npts + p_start..(f0 + f_loc) * npts + p_start + b_len];
-                let dv = &mut out_v
-                    [(f0 + f_loc) * npts + p_start..(f0 + f_loc) * npts + p_start + b_len];
-                for i in 0..b_len {
-                    du[i] = T::from_f64(tu[f_loc * POINT_TILE + i]);
-                    dv[i] = T::from_f64(tv[f_loc * POINT_TILE + i]);
+        for (task_idx, task_chunk) in task_out.chunks_exact(strips_per_task).enumerate() {
+            let t_start = task_idx * task_tile;
+            let t_end = (t_start + task_tile).min(npts);
+            let mut p_start = t_start;
+            let mut sub_idx = 0_usize;
+            while p_start < t_end {
+                let b_len = (p_start + strip_cap).min(t_end) - p_start;
+                let (tu, tv) = &task_chunk[sub_idx];
+                for f_loc in 0..cnt {
+                    let du = &mut out_u
+                        [(f0 + f_loc) * npts + p_start..(f0 + f_loc) * npts + p_start + b_len];
+                    let dv = &mut out_v
+                        [(f0 + f_loc) * npts + p_start..(f0 + f_loc) * npts + p_start + b_len];
+                    for i in 0..b_len {
+                        du[i] = T::from_f64(tu[f_loc * POINT_TILE + i]);
+                        dv[i] = T::from_f64(tv[f_loc * POINT_TILE + i]);
+                    }
                 }
+                p_start += b_len;
+                sub_idx += 1;
             }
         }
 
@@ -3154,7 +3217,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
 
     // Tier 3 fast path: 1D de-stretch (T -> T_geo) -> drop plan_ds -> Wigner-D -> 1D ring Legendre + FTINV.
     let (t_geo, ndgl_geo) = resolve_stretched_dims(trunc, src_params.rstret, None)?;
-    if t_geo <= TIER3_DESTRETCH_MAX_TRUNC && npts_tgt >= 512 {
+    if t_geo <= fullpos_core::runtime_config::schmidt_tier3_max_trunc() && npts_tgt >= 512 {
         let nspec2_geo = nspec2_for_truncation(t_geo)?;
         let r1 = src_params.rot_geo_to_tilt();
         let r2 = tgt_params.rot_geo_to_tilt();
@@ -3573,7 +3636,10 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
     // Tier 3 fast path: de-stretch reduced (vor1, div1) with M1^2 -> physical (vor, div) at T_geo
     // -> drop plan_ds -> single Wigner-D pass -> 1D ring VDTUV + FTINV sharing `leg_cache` & `tgt_rot`.
     let (t_geo, ndgl_geo) = resolve_stretched_dims(trunc, src_params.rstret, None)?;
-    if all_safe && t_geo <= TIER3_DESTRETCH_MAX_TRUNC && npts_tgt >= 512 {
+    if all_safe
+        && t_geo <= fullpos_core::runtime_config::schmidt_tier3_max_trunc()
+        && npts_tgt >= 512
+    {
         let nspec2_geo = nspec2_for_truncation(t_geo)?;
         let r1 = src_params.rot_geo_to_tilt();
         let r2 = tgt_params.rot_geo_to_tilt();
@@ -4477,5 +4543,77 @@ mod tests {
         )
         .unwrap();
         assert!(u_out.iter().chain(v_out.iter()).all(|&x| x == 0.0_f64));
+    }
+
+    #[test]
+    fn schmidt_point_tile_invariance() {
+        let g1 = GaussianGridSpec::regular(16, 32).unwrap();
+        let g2 = GaussianGridSpec::regular(24, 48).unwrap();
+        let p1 = SchmidtParams::new(1.8, 25.0, 62.0).unwrap();
+        let p2 = SchmidtParams::new(1.3, -40.0, 75.0).unwrap();
+        let trunc = 11_usize;
+        let nfld = 2_usize;
+        let mut s_in = vec![0.0_f64; nfld * g1.npoints];
+        let mut u_in = vec![0.0_f64; nfld * g1.npoints];
+        let mut v_in = vec![0.0_f64; nfld * g1.npoints];
+        for (i, ((s, u), v)) in s_in
+            .iter_mut()
+            .zip(u_in.iter_mut())
+            .zip(v_in.iter_mut())
+            .enumerate()
+        {
+            let x = (i as f64) * 0.07;
+            *s = 280.0 + 10.0 * x.sin() + 3.0 * (2.0 * x).cos();
+            *u = 6.0 * x.cos();
+            *v = -4.0 * x.sin();
+        }
+
+        let run_with_tile = |tile: usize| {
+            crate::with_runtime_config(
+                |cfg| {
+                    cfg.schmidt_tier3_max_trunc = 0;
+                    cfg.schmidt_point_tile = tile;
+                },
+                || {
+                    let mut s_out = vec![0.0_f64; nfld * g2.npoints];
+                    let mut u_out = vec![0.0_f64; nfld * g2.npoints];
+                    let mut v_out = vec![0.0_f64; nfld * g2.npoints];
+                    schmidt_spectral_regrid_into(
+                        &s_in, nfld, &g1, &p1, &g2, &p2, trunc, &mut s_out,
+                    )
+                    .unwrap();
+                    schmidt_spectral_regrid_vector_into(
+                        &u_in,
+                        &v_in,
+                        nfld,
+                        &g1,
+                        &p1,
+                        &g2,
+                        &p2,
+                        trunc,
+                        WindFrame::Geographic,
+                        WindFrame::Geographic,
+                        &mut u_out,
+                        &mut v_out,
+                    )
+                    .unwrap();
+                    (s_out, u_out, v_out)
+                },
+            )
+        };
+
+        let (s_ref, u_ref, v_ref) = run_with_tile(16);
+        for &tile in &[4_usize, 20, 32] {
+            let (s_got, u_got, v_got) = run_with_tile(tile);
+            let max_diff = |a: &[f64], b: &[f64]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f64, f64::max)
+            };
+            assert!(max_diff(&s_got, &s_ref) < 1e-13, "scalar tile={tile}");
+            assert!(max_diff(&u_got, &u_ref) < 1e-13, "u tile={tile}");
+            assert!(max_diff(&v_got, &v_ref) < 1e-13, "v tile={tile}");
+        }
     }
 }

@@ -10,11 +10,13 @@
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, HydrostaticStreamState,
-    MergeableAccumulator, StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    MergeableAccumulator, StreamingAccumulator, StreamingMemoryEstimate,
 };
 
 const NUM_BUDGET_MOMENTS: usize = 17;
@@ -346,7 +348,7 @@ impl StreamingBudgetAccumulator {
         }
 
         let constants = *self.hydrostatic.constants();
-        if constants.is_default() {
+        if use_default_thermo(Some(&constants)) {
             self.update_hybrid_chunk_impl(
                 k_start,
                 k_stop,
@@ -360,7 +362,7 @@ impl StreamingBudgetAccumulator {
                 DefaultThermo,
             );
         } else {
-            let custom = constants.into_custom()?;
+            let custom = constants.into_effective_custom()?;
             self.update_hybrid_chunk_impl(
                 k_start, k_stop, u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk, n_outer, n_inner,
                 custom,
@@ -440,7 +442,7 @@ impl StreamingBudgetAccumulator {
         }
 
         let constants = *self.hydrostatic.constants();
-        if constants.is_default() {
+        if use_default_thermo(Some(&constants)) {
             self.update_pressure_chunk_impl(
                 k_start,
                 k_stop,
@@ -456,7 +458,7 @@ impl StreamingBudgetAccumulator {
                 DefaultThermo,
             );
         } else {
-            let custom = constants.into_custom()?;
+            let custom = constants.into_effective_custom()?;
             self.update_pressure_chunk_impl(
                 k_start,
                 k_stop,
@@ -559,9 +561,11 @@ impl StreamingBudgetAccumulator {
         let prefix_dp = hydro.prefix_dp;
         let prefix_lnpr = hydro.prefix_lnpr;
         let prefix_alph = hydro.prefix_alph;
+        let top_pressure = thermo.top_pressure();
+        let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
         if n_inner == 1 {
-            let num_tiles = self.ncol.div_ceil(STREAM_TILE_COLS);
+            let num_tiles = self.ncol.div_ceil(stream_tile);
             let tile_refs = collect_budget_tiles_1d(
                 &mut self.m_dry,
                 &mut self.m_q,
@@ -583,12 +587,12 @@ impl StreamingBudgetAccumulator {
                 hydro.phi_half,
                 &mut self.any_finite,
                 &mut self.nan_hit,
-                STREAM_TILE_COLS,
+                stream_tile,
                 num_tiles,
             );
 
             let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
-                let col_start = t_idx * STREAM_TILE_COLS;
+                let col_start = t_idx * stream_tile;
                 let tile_cols = tile.m_dry.len();
                 for lj in 0..tile_cols {
                     if !skipna && tile.nan_hit[lj] != 0 {
@@ -624,7 +628,8 @@ impl StreamingBudgetAccumulator {
                             } else {
                                 k_glob == nlev - 1
                             };
-                            let (lp, al) = eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top);
+                            let (lp, al) =
+                                eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
                             (pb - pt, lp, al)
                         };
 
@@ -721,7 +726,7 @@ impl StreamingBudgetAccumulator {
             &mut self.nan_hit,
             n_outer,
             n_inner,
-            STREAM_TILE_COLS,
+            stream_tile,
         );
 
         let run_strided_tile = |(o, col_start, mut tile): (usize, usize, BudgetTile<'_>)| {
@@ -818,8 +823,13 @@ impl StreamingBudgetAccumulator {
                                     let p0 = a0 + b0 * ps_j;
                                     let p1 = a1 + b1 * ps_j;
                                     let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                                    let (lnpr, alph) =
-                                        eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top);
+                                    let (lnpr, alph) = eval_gphpre_layer_fast(
+                                        pt,
+                                        pb,
+                                        is_top,
+                                        has_zero_top,
+                                        top_pressure,
+                                    );
                                     let rt = thermo.r_moist(q0) * t0;
                                     let pk = tile.phi_half[lj] + alph * rt;
                                     tile.phi_half[lj] += rt * lnpr;
@@ -900,9 +910,11 @@ impl StreamingBudgetAccumulator {
         let skipna = self.config.skipna;
         let t_ref_h = self.config.enthalpy_reference_temp.unwrap_or(0.0);
         let formulation = self.config.formulation;
+        let top_pressure = thermo.top_pressure();
+        let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
         if n_inner == 1 {
-            let num_tiles = self.ncol.div_ceil(STREAM_TILE_COLS);
+            let num_tiles = self.ncol.div_ceil(stream_tile);
             let tile_refs = collect_budget_tiles_1d(
                 &mut self.m_dry,
                 &mut self.m_q,
@@ -924,12 +936,12 @@ impl StreamingBudgetAccumulator {
                 self.hydrostatic.phi_half_mut(),
                 &mut self.any_finite,
                 &mut self.nan_hit,
-                STREAM_TILE_COLS,
+                stream_tile,
                 num_tiles,
             );
 
             let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
-                let col_start = t_idx * STREAM_TILE_COLS;
+                let col_start = t_idx * stream_tile;
                 let tile_cols = tile.m_dry.len();
                 for lj in 0..tile_cols {
                     if !skipna && tile.nan_hit[lj] != 0 {
@@ -980,7 +992,8 @@ impl StreamingBudgetAccumulator {
                                         pt,
                                         pb,
                                         is_top,
-                                        pt <= fullpos_core::constants::TOPPRES,
+                                        pt <= top_pressure,
+                                        top_pressure,
                                     );
                                     let rt = thermo.r_moist(q0) * t0;
                                     let pk = phi_b + alph * rt;
@@ -1069,7 +1082,7 @@ impl StreamingBudgetAccumulator {
             &mut self.nan_hit,
             n_outer,
             n_inner,
-            STREAM_TILE_COLS,
+            stream_tile,
         );
 
         let run_strided_tile = |(o, col_start, mut tile): (usize, usize, BudgetTile<'_>)| {
@@ -1123,7 +1136,8 @@ impl StreamingBudgetAccumulator {
                                     pt,
                                     pb,
                                     is_top,
-                                    pt <= fullpos_core::constants::TOPPRES,
+                                    pt <= top_pressure,
+                                    top_pressure,
                                 );
                                 let rt = thermo.r_moist(q0) * t0;
                                 let pk = tile.phi_half[lj] + alph * rt;
@@ -1224,7 +1238,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             .saturating_mul(self.config.input_itemsize as u64);
         let threads = rayon::current_num_threads().max(1) as u64;
         let tile_scratch_bytes = threads
-            .saturating_mul(STREAM_TILE_COLS as u64)
+            .saturating_mul(fullpos_core::runtime_config::stream_tile_cols() as u64)
             .saturating_mul(32)
             .saturating_mul(8);
         StreamingMemoryEstimate::new(

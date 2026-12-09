@@ -21,6 +21,7 @@ class ThermodynamicConstants:
         c_liquid: float | None = None,
         lv: float | None = None,
         t_ref: float | None = None,
+        top_pressure: float | None = None,
     ) -> ThermodynamicConstants: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, float]) -> ThermodynamicConstants: ...
@@ -43,6 +44,8 @@ class ThermodynamicConstants:
     @property
     def t_ref(self) -> float: ...
     @property
+    def top_pressure(self) -> float: ...
+    @property
     def rkappa(self) -> float: ...
     @property
     def is_default(self) -> bool: ...
@@ -60,6 +63,7 @@ class ThermodynamicConstants:
         c_liquid: float | None = None,
         lv: float | None = None,
         t_ref: float | None = None,
+        top_pressure: float | None = None,
     ) -> ThermodynamicConstants: ...
     def __repr__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
@@ -966,6 +970,9 @@ def fe_interpolate_batch(
     missing_mode: str = "missing_if_heaviest",
     lsm_weight_adjustment: float = 0.0,
     validate_mesh: bool = False,
+    epsilon: float | None = None,
+    max_epsilon_attempts: int | None = None,
+    quad_newton_max_iters: int | None = None,
 ) -> NDArray[Any]: ...
 def fe_longest_diagonal(
     src_lats_rad: Any,
@@ -1084,6 +1091,9 @@ def csr_extract_fe(
     missing_mode: str = "missing_if_heaviest",
     lsm_weight_adjustment: float = 0.0,
     validate_mesh: bool = False,
+    epsilon: float | None = None,
+    max_epsilon_attempts: int | None = None,
+    quad_newton_max_iters: int | None = None,
 ) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
 def stencil_extract_quadratic12_monotonic(
     nloen: Any,
@@ -1124,7 +1134,10 @@ def lam_next_fft_size(n: int) -> int: ...
 
 # --- lib.rs ---
 def backend_info() -> dict[str, Any]: ...
-def clear_caches() -> None: ...
+def clear_caches(include_thread_pools: bool = False) -> None: ...
+def get_runtime_config() -> dict[str, int | float]: ...
+def set_runtime_config(updates: dict[str, Any], /) -> dict[str, int | float]: ...
+def reset_runtime_config() -> dict[str, int | float]: ...
 
 # --- nabla.rs ---
 def nabla_gradient_batch(
@@ -2098,6 +2111,7 @@ def diagnose_tropopause_pressure(
     geopotential: Any | None = None,
     mode: int = 0,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any] | None]: ...
 def pressure_ppvvel(
     vvel: Any,
@@ -2164,6 +2178,7 @@ def diagnose_cape_cin(
     rh_cls: Any | None = None,
     klevst: int | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    bounds: dict[str, Any] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def diagnose_srh(
     u: Any,
@@ -2183,6 +2198,7 @@ def diagnose_srh(
     storm_u: Any | None = None,
     storm_v: Any | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    storm_deviation: float = 7.5,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def pressure_pp2dint(
     values: Any,
@@ -2335,6 +2351,7 @@ def diagnose_wind_gust(
     conv_precip_threshold: float = 0.0,
     conv_precip_scale: float = 0.0,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    von_karman: float = 0.4,
 ) -> NDArray[Any]: ...
 def diagnose_precipitation_type(
     temperature: Any,
@@ -2350,6 +2367,7 @@ def diagnose_precipitation_type(
     use_wet_bulb: bool = True,
     precip_threshold: float = 0.0,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    thresholds: dict[str, Any] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_cloud_base(
     cloud_cover: Any,
@@ -2424,6 +2442,7 @@ def plan_streaming_rechunk(
     shared_mmap_bytes: int = 0,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]: ...
 def adjust_batch_window(
     current_batch: Sequence[int],
@@ -2439,6 +2458,7 @@ def adjust_batch_window(
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int = 0,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]: ...
 def adjust_vertical_chunk_levels(
     current_chunk_levels: int,
@@ -2454,6 +2474,7 @@ def adjust_vertical_chunk_levels(
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int = 0,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]: ...
 def plan_worker_pool(
     task_count: int | None = None,
@@ -2475,6 +2496,7 @@ def plan_worker_pool(
     state_bytes: int | None = None,
     per_level_input_bytes: int | None = None,
     tile_scratch_bytes: int | None = None,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]: ...
 def repack_contiguous_tiles(
     arr: Any,
@@ -2951,6 +2973,8 @@ class StreamingPrecipitationTypeAccumulator:
         top_pressure_pa: float = 30000.0,
         constants: Any = None,
         input_itemsize: int = 8,
+        t_melt: float | None = None,
+        warm_nose_offset: float = 2.0,
     ) -> StreamingPrecipitationTypeAccumulator: ...
     def update(
         self,
@@ -2995,6 +3019,7 @@ class StreamingTropopauseAccumulator:
         p_max_pa: float = 50000.0,
         constants: Any = None,
         input_itemsize: int = 8,
+        lapse_rate: float = 0.002,
     ) -> StreamingTropopauseAccumulator: ...
     def update(
         self,

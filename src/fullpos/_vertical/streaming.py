@@ -25,7 +25,13 @@ from typing import Any, Generic, Literal, TypeVar
 
 import numpy as np
 
-from .._resource_budget import get_active_resource_budget, resolve_budget_value, unwrap_memory_estimate
+from .._resource_budget import (
+    coerce_planner_policy,
+    get_active_resource_budget,
+    resolve_budget_value,
+    resolve_planner_policy_dict,
+    unwrap_memory_estimate,
+)
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..native import add_native_runtime_dir
 from .constants import ThermodynamicConstantsLike, coerce_constants
@@ -1548,6 +1554,8 @@ class StreamingPrecipitationTypeAccumulator(_EarlyExitHybridAccumulatorMixin[np.
         top_pressure_pa: float = 30000.0,
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
+        t_melt: float | None = None,
+        warm_nose_offset: float = 2.0,
     ) -> StreamingPrecipitationTypeAccumulator:
         """Construct a bottom-up WMO 4.201 precipitation-type accumulator stopping above ``top_pressure_pa`` [Pa]."""
         return cls._from_hybrid(
@@ -1557,6 +1565,8 @@ class StreamingPrecipitationTypeAccumulator(_EarlyExitHybridAccumulatorMixin[np.
             float(top_pressure_pa),
             _coerce_const_dict(constants),
             int(input_itemsize),
+            None if t_melt is None else float(t_melt),
+            float(warm_nose_offset),
         )
 
     def update(self, k_start: int, k_stop: int, t: Any, precip: Any = None) -> bool:
@@ -1620,6 +1630,7 @@ class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, 
         p_max_pa: float = 50000.0,
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
+        lapse_rate: float = 0.002,
     ) -> StreamingTropopauseAccumulator:
         """Construct a bottom-up WMO lapse-rate tropopause (``TROPLEV``) accumulator over ``[p_min_pa, p_max_pa]``."""
         return cls._from_hybrid(
@@ -1630,6 +1641,7 @@ class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, 
             float(p_max_pa),
             _coerce_const_dict(constants),
             int(input_itemsize),
+            float(lapse_rate),
         )
 
     def update(self, k_start: int, k_stop: int, t: Any) -> bool:
@@ -1655,8 +1667,10 @@ def adjust_vertical_chunk_levels(
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int = 0,
     mem_info_override: Mapping[str, Any] | None = None,
+    policy: Any = None,
 ) -> dict[str, Any]:
     """Adjust ``vertical_chunk_levels`` between chunks under live RSS pressure."""
+    _, policy_dict = resolve_planner_policy_dict(policy, get_active_resource_budget())
     if (
         current_rss_bytes is None
         or available_bytes is None
@@ -1687,6 +1701,7 @@ def adjust_vertical_chunk_levels(
         int(num_workers) if num_workers is not None else None,
         max(0, int(extra_private_bytes)),
         max(0, int(shared_mmap_bytes)),
+        policy=policy_dict,
     )
     return {
         "next_chunk_levels": int(raw["next_chunk_levels"]),
@@ -1713,6 +1728,7 @@ class AdaptiveVerticalChunker:
     shared_mmap_bytes: int = 0
     baseline_rss_bytes: int = 0
     probe_fn: Callable[[], Mapping[str, Any]] | None = None
+    policy: Any = None
     history: list[dict[str, Any]] = field(default_factory=list)
     chunk_levels: int = field(init=False)
 
@@ -1746,6 +1762,7 @@ class AdaptiveVerticalChunker:
         clamp_low_ram: bool | None = None,
         mem_info_override: Mapping[str, Any] | None = None,
         probe_fn: Callable[[], Mapping[str, Any]] | None = None,
+        policy: Any = None,
     ) -> AdaptiveVerticalChunker:
         """Construct an :class:`AdaptiveVerticalChunker` directly from an accumulator."""
         budget = get_active_resource_budget()
@@ -1753,6 +1770,7 @@ class AdaptiveVerticalChunker:
         eff_shared = int(resolve_budget_value(shared_mmap_bytes, budget, "shared_mmap_bytes", 0))
         eff_prefetch = int(resolve_budget_value(prefetch_buffers, budget, "prefetch_buffers", 1))
         eff_sc = resolve_budget_value(storage_chunk_levels, budget, "storage_chunk_levels")
+        eff_policy = coerce_planner_policy(resolve_budget_value(policy, budget, "policy"))
         est = unwrap_memory_estimate(accumulator.estimate_memory_bytes(1))
         total_extra = eff_extra + est["state_bytes"] + est["tile_scratch_bytes"]
         plan = plan_vertical_chunk_levels(
@@ -1764,6 +1782,7 @@ class AdaptiveVerticalChunker:
             max_mem=max_mem,
             clamp_low_ram=clamp_low_ram,
             mem_info_override=mem_info_override,
+            policy=eff_policy,
             _memory_estimate=est,
         )
         baseline_rss = (
@@ -1790,6 +1809,7 @@ class AdaptiveVerticalChunker:
             shared_mmap_bytes=eff_shared,
             baseline_rss_bytes=baseline_rss,
             probe_fn=probe_fn,
+            policy=eff_policy,
         )
 
     def _sample(self) -> Mapping[str, Any]:
@@ -1814,6 +1834,7 @@ class AdaptiveVerticalChunker:
             num_workers=self.num_workers,
             extra_private_bytes=self.extra_private_bytes,
             shared_mmap_bytes=self.shared_mmap_bytes,
+            policy=self.policy,
         )
         if adj["next_chunk_levels"] != self.chunk_levels or adj["action"] != "hold":
             self.history.append({"prev_chunk_levels": self.chunk_levels, **adj})
@@ -1857,6 +1878,7 @@ def plan_vertical_chunk_levels(
     prefer_physical_cores: bool | None = None,
     clamp_low_ram: bool | None = None,
     cooperative_ledger: Any = None,
+    policy: Any = None,
     _memory_estimate: Mapping[str, int] | None = None,
 ) -> Any:
     """Co-size ``num_workers``, ``rayon_threads_per_worker``, and ``vertical_chunk_levels``
@@ -1889,6 +1911,7 @@ def plan_vertical_chunk_levels(
         state_bytes=est["state_bytes"],
         per_level_input_bytes=est["per_level_input_bytes"],
         tile_scratch_bytes=est["tile_scratch_bytes"],
+        policy=policy,
     )
 
 

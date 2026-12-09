@@ -73,6 +73,13 @@ Common imports:
        StreamRegridPlan,
        plan_worker_pool,
        WorkerPoolPlan,
+       PlannerPolicy,
+       RuntimeConfig,
+       get_runtime_config,
+       set_runtime_config,
+       reset_runtime_config,
+       runtime_config,
+       clear_caches,
        probe_system_memory,
        regrid_vector,
        vector_interpolate,
@@ -88,6 +95,9 @@ Common imports:
        capabilities,
        doctor,
        ThermodynamicConstants,
+       TropopauseConfig,
+       CapeBounds,
+       PtypeThresholds,
        column_integral,
        column_cumsum,
        mass_streamfunction,
@@ -177,6 +187,7 @@ on ``F480``).
 For multi-process worker sizing, low-RAM (``<= 32 GiB``) swap protection, and
 bounded-memory cross-chunk vertical streaming, see :func:`fullpos.plan_worker_pool`,
 :func:`fullpos.plan_vertical_chunk_levels`, :class:`fullpos.WorkerPoolPlan`,
+:class:`fullpos.PlannerPolicy`, :class:`fullpos.RuntimeConfig`,
 :class:`fullpos.ThermodynamicConstants`, and the ``Streaming*Accumulator``
 classes in :doc:`vertical` and :doc:`horizontal`.
 

@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const MAX_CACHED_POOLS: usize = 8;
+use crate::runtime_config::thread_pool_cache_size;
 
 thread_local! {
     static SCOPED_THREADS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -19,7 +19,26 @@ thread_local! {
 static POOL_CACHE: OnceLock<Mutex<VecDeque<(usize, Arc<rayon::ThreadPool>)>>> = OnceLock::new();
 
 fn pool_cache() -> &'static Mutex<VecDeque<(usize, Arc<rayon::ThreadPool>)>> {
-    POOL_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_POOLS)))
+    POOL_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(thread_pool_cache_size())))
+}
+
+/// Evict oldest cached thread pools down to the current configured limit.
+pub fn sync_pool_cache_limit() {
+    if let Some(cache) = POOL_CACHE.get() {
+        let cap = thread_pool_cache_size().max(1);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() > cap {
+            guard.pop_front();
+        }
+    }
+}
+
+/// Clear all cached scoped Rayon thread pools.
+pub fn clear_pool_cache() {
+    if let Some(cache) = POOL_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
 }
 
 fn get_or_build_pool(
@@ -52,7 +71,8 @@ fn get_or_build_pool(
             return Ok(existing);
         }
     }
-    if guard.len() >= MAX_CACHED_POOLS {
+    let cap = thread_pool_cache_size().max(1);
+    while guard.len() >= cap {
         guard.pop_front();
     }
     guard.push_back((num_threads, Arc::clone(&pool)));
@@ -88,7 +108,7 @@ pub fn active_rayon_threads() -> usize {
 /// (or directly on the current pool when `None` or `eff == rayon::current_num_threads()`).
 ///
 /// Thread pools of distinct sizes are retained in a bounded LRU cache
-/// (`MAX_CACHED_POOLS = 8`) and constructed outside the cache mutex so concurrent
+/// (`thread_pool_cache_size`, default `8`) and constructed outside the cache mutex so concurrent
 /// callers requesting different sizes do not serialize.
 #[inline(never)]
 pub fn run_with_resolved_dyn(target: Option<usize>, f: &mut (dyn FnMut() + Send)) {
@@ -205,12 +225,13 @@ mod tests {
 
     #[test]
     fn bounded_pool_cache_evicts_cleanly_without_unbounded_growth() {
-        for k in 1..=(MAX_CACHED_POOLS + 3) {
+        let cap = thread_pool_cache_size();
+        for k in 1..=(cap + 3) {
             let observed = run_with_threads(Some(k), rayon::current_num_threads);
             assert_eq!(observed, k);
         }
         let guard = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(guard.len() <= MAX_CACHED_POOLS);
+        assert!(guard.len() <= cap);
     }
 
     #[test]

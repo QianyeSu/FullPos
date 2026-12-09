@@ -13,11 +13,12 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__ = version("fullpos")
 except PackageNotFoundError:  # pragma: no cover - local source tree fallback
-    __version__ = "0.4.0"
+    __version__ = "0.4.1"
 
 _OBJECT_EXPORTS = {
     "AdaptiveVerticalChunker": ("fullpos.vertical", "AdaptiveVerticalChunker"),
     "ArakawaCGrid": ("fullpos.ocean_cgrid", "ArakawaCGrid"),
+    "CapeBounds": ("fullpos.vertical", "CapeBounds"),
     "ChunkSeamState": ("fullpos.vertical", "ChunkSeamState"),
     "CooperativeHostLease": ("fullpos.interpolation.zarr_io", "CooperativeHostLease"),
     "CooperativeLedgerSnapshot": ("fullpos.interpolation.zarr_io", "CooperativeLedgerSnapshot"),
@@ -28,10 +29,13 @@ _OBJECT_EXPORTS = {
     "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
     "HydrostaticStreamState": ("fullpos.vertical", "HydrostaticStreamState"),
     "LamSpectralTransform": ("fullpos.spectral", "LamSpectralTransform"),
+    "PlannerPolicy": ("fullpos._resource_budget", "PlannerPolicy"),
     "ProjectedGrid": ("fullpos.grids", "ProjectedGrid"),
+    "PtypeThresholds": ("fullpos.vertical", "PtypeThresholds"),
     "Regridder": ("fullpos.regridder", "Regridder"),
     "RegularLatLonGrid": ("fullpos.grids", "RegularLatLonGrid"),
     "ResourceBudget": ("fullpos._resource_budget", "ResourceBudget"),
+    "RuntimeConfig": ("fullpos._runtime_config", "RuntimeConfig"),
     "SpectralFilter": ("fullpos.filters", "SpectralFilter"),
     "StreamRegridPlan": ("fullpos.interpolation.zarr_io", "StreamRegridPlan"),
     "StreamingBudgetAccumulator": ("fullpos.vertical", "StreamingBudgetAccumulator"),
@@ -61,6 +65,7 @@ _OBJECT_EXPORTS = {
     "StreamingWindGustAccumulator": ("fullpos.vertical", "StreamingWindGustAccumulator"),
     "StretchedSpectralFilter": ("fullpos.filters", "StretchedSpectralFilter"),
     "ThermodynamicConstants": ("fullpos.vertical", "ThermodynamicConstants"),
+    "TropopauseConfig": ("fullpos.vertical", "TropopauseConfig"),
     "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
     "WorkerPoolPlan": ("fullpos.interpolation.zarr_io", "WorkerPoolPlan"),
     "active_rayon_threads": ("fullpos._resource_budget", "active_rayon_threads"),
@@ -82,6 +87,7 @@ _OBJECT_EXPORTS = {
     "cgrid_divergence": ("fullpos.ocean_cgrid", "cgrid_divergence"),
     "cgrid_to_agrid": ("fullpos.ocean_cgrid", "cgrid_to_agrid"),
     "cgrid_vorticity": ("fullpos.ocean_cgrid", "cgrid_vorticity"),
+    "clear_caches": ("fullpos._runtime_config", "clear_caches"),
     "clip_physical_fields": ("fullpos.surface", "clip_physical_fields"),
     "column_cumsum": ("fullpos.vertical", "column_cumsum"),
     "column_integral": ("fullpos.vertical", "column_integral"),
@@ -124,6 +130,7 @@ _OBJECT_EXPORTS = {
     "frame_indices": ("fullpos.filters", "frame_indices"),
     "gaussian_filter_profile": ("fullpos.filters", "gaussian_filter_profile"),
     "generic_spectral_filter": ("fullpos.filters", "generic_spectral_filter"),
+    "get_runtime_config": ("fullpos._runtime_config", "get_runtime_config"),
     "gpept": ("fullpos.vertical", "gpept"),
     "gpiet": ("fullpos.vertical", "gpiet"),
     "grid_cell_areas": ("fullpos.interpolation", "grid_cell_areas"),
@@ -213,11 +220,13 @@ _OBJECT_EXPORTS = {
     "register_xarray_accessor": ("fullpos._xarray_compat", "register_xarray_accessor"),
     "regular_latlon_grid": ("fullpos.grids", "regular_latlon_grid"),
     "remap_model_levels_3d": ("fullpos.vertical", "remap_model_levels_3d"),
+    "reset_runtime_config": ("fullpos._runtime_config", "reset_runtime_config"),
     "restructure_interpolate": ("fullpos.interpolation", "restructure_interpolate"),
     "rotate_tensor_field": ("fullpos.interpolation.horizontal", "rotate_tensor_field"),
     "rotate_vector_field": ("fullpos.interpolation.horizontal", "rotate_vector_field"),
     "rotate_winds_to_grid": ("fullpos.interpolation.horizontal", "rotate_winds_to_grid"),
     "rotated_latlon_grid": ("fullpos.grids", "rotated_latlon_grid"),
+    "runtime_config": ("fullpos._runtime_config", "runtime_config"),
     "sample_trajectories": ("fullpos.vertical", "sample_trajectories"),
     "scoped_threads": ("fullpos._resource_budget", "scoped_threads"),
     "save_esmf_weights": ("fullpos.interpolation.weights_io", "save_esmf_weights"),
@@ -232,6 +241,7 @@ _OBJECT_EXPORTS = {
     "schmidt_spectral_regrid": ("fullpos.schmidt", "schmidt_spectral_regrid"),
     "schmidt_spectral_regrid_vector": ("fullpos.schmidt", "schmidt_spectral_regrid_vector"),
     "schmidt_spectral_synthesis": ("fullpos.schmidt", "schmidt_spectral_synthesis"),
+    "set_runtime_config": ("fullpos._runtime_config", "set_runtime_config"),
     "shift_longitude": ("fullpos.area", "shift_longitude"),
     "space_view_grid": ("fullpos.grids", "space_view_grid"),
     "spectral_filter": ("fullpos.filters", "spectral_filter"),
@@ -430,10 +440,19 @@ if TYPE_CHECKING:
         stream_regrid as stream_regrid,
     )
     from ._resource_budget import (
+        PlannerPolicy as PlannerPolicy,
         ResourceBudget as ResourceBudget,
         active_rayon_threads as active_rayon_threads,
         resource_budget as resource_budget,
         scoped_threads as scoped_threads,
+    )
+    from ._runtime_config import (
+        RuntimeConfig as RuntimeConfig,
+        clear_caches as clear_caches,
+        get_runtime_config as get_runtime_config,
+        reset_runtime_config as reset_runtime_config,
+        runtime_config as runtime_config,
+        set_runtime_config as set_runtime_config,
     )
     from .lam_ezone import (
         lam_crop_ci_domain as lam_crop_ci_domain,
@@ -511,10 +530,13 @@ if TYPE_CHECKING:
         modify_precipitation_field as modify_precipitation_field,
     )
     from .vertical import (
+        CapeBounds as CapeBounds,
+        PtypeThresholds as PtypeThresholds,
         StreamingColumnCumsumAccumulator as StreamingColumnCumsumAccumulator,
         StreamingMassStreamfunctionAccumulator as StreamingMassStreamfunctionAccumulator,
         StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
         ThermodynamicConstants as ThermodynamicConstants,
+        TropopauseConfig as TropopauseConfig,
         apache_pressure_interpolate as apache_pressure_interpolate,
         cap_saturation_humidity as cap_saturation_humidity,
         column_cumsum as column_cumsum,

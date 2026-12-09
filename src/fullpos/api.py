@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "AdaptiveVerticalChunker": (".vertical", "AdaptiveVerticalChunker"),
+    "CapeBounds": (".vertical", "CapeBounds"),
     "CooperativeHostLease": (".interpolation.zarr_io", "CooperativeHostLease"),
     "CooperativeLedgerSnapshot": (".interpolation.zarr_io", "CooperativeLedgerSnapshot"),
     "CubedSphereGrid": (".grids", "CubedSphereGrid"),
@@ -15,9 +16,12 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "FullposDatasetAccessor": (".xarray_accessor", "FullposDatasetAccessor"),
     "HealpixGrid": (".grids", "HealpixGrid"),
     "LamSpectralTransform": (".spectral", "LamSpectralTransform"),
+    "PlannerPolicy": ("._resource_budget", "PlannerPolicy"),
     "ProjectedGrid": (".grids", "ProjectedGrid"),
+    "PtypeThresholds": (".vertical", "PtypeThresholds"),
     "RegularLatLonGrid": (".grids", "RegularLatLonGrid"),
     "ResourceBudget": ("._resource_budget", "ResourceBudget"),
+    "RuntimeConfig": ("._runtime_config", "RuntimeConfig"),
     "StreamRegridPlan": (".interpolation.zarr_io", "StreamRegridPlan"),
     "StreamingColumnCumsumAccumulator": (".vertical", "StreamingColumnCumsumAccumulator"),
     "StreamingMassStreamfunctionAccumulator": (
@@ -29,6 +33,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         "StreamingVerticalVelocityAccumulator",
     ),
     "StretchedSpectralFilter": (".filters", "StretchedSpectralFilter"),
+    "TropopauseConfig": (".vertical", "TropopauseConfig"),
     "UnstructuredGrid": (".grids", "UnstructuredGrid"),
     "WorkerPoolPlan": (".interpolation.zarr_io", "WorkerPoolPlan"),
     "active_rayon_threads": ("._resource_budget", "active_rayon_threads"),
@@ -38,6 +43,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "build_stretched_filter_matrix": (".filters", "build_stretched_filter_matrix"),
     "caas_filter": (".interpolation.conservative", "caas_filter"),
     "cap_saturation_humidity": (".vertical", "cap_saturation_humidity"),
+    "clear_caches": ("._runtime_config", "clear_caches"),
     "clip_physical_fields": (".surface", "clip_physical_fields"),
     "column_cumsum": (".vertical", "column_cumsum"),
     "column_integral": (".vertical", "column_integral"),
@@ -70,6 +76,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "frame_expand": (".filters", "frame_expand"),
     "frame_filter": (".filters", "frame_filter"),
     "frame_indices": (".filters", "frame_indices"),
+    "get_runtime_config": ("._runtime_config", "get_runtime_config"),
     "gpept": (".vertical", "gpept"),
     "gpiet": (".vertical", "gpiet"),
     "grid_cell_areas": (".interpolation.conservative", "grid_cell_areas"),
@@ -138,11 +145,13 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "register_xarray_accessor": ("._xarray_compat", "register_xarray_accessor"),
     "regular_latlon_grid": (".grids", "regular_latlon_grid"),
     "remap_model_levels_3d": (".vertical", "remap_model_levels_3d"),
+    "reset_runtime_config": ("._runtime_config", "reset_runtime_config"),
     "restructure_interpolate": (".interpolation.unstructured", "restructure_interpolate"),
     "rotate_tensor_field": (".interpolation.horizontal", "rotate_tensor_field"),
     "rotate_vector_field": (".interpolation.horizontal", "rotate_vector_field"),
     "rotate_winds_to_grid": (".interpolation.horizontal", "rotate_winds_to_grid"),
     "rotated_latlon_grid": (".grids", "rotated_latlon_grid"),
+    "runtime_config": ("._runtime_config", "runtime_config"),
     "sample_trajectories": (".vertical", "sample_trajectories"),
     "scoped_threads": ("._resource_budget", "scoped_threads"),
     "schmidt_coordinates": (".schmidt", "schmidt_coordinates"),
@@ -152,6 +161,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "schmidt_spectral_regrid": (".schmidt", "schmidt_spectral_regrid"),
     "schmidt_spectral_regrid_vector": (".schmidt", "schmidt_spectral_regrid_vector"),
     "schmidt_spectral_synthesis": (".schmidt", "schmidt_spectral_synthesis"),
+    "set_runtime_config": ("._runtime_config", "set_runtime_config"),
     "shift_longitude": (".area", "shift_longitude"),
     "space_view_grid": (".grids", "space_view_grid"),
     "spectral_filter_fused": (".filters", "spectral_filter_fused"),
@@ -266,10 +276,19 @@ if TYPE_CHECKING:
         stream_regrid as stream_regrid,
     )
     from ._resource_budget import (
+        PlannerPolicy as PlannerPolicy,
         ResourceBudget as ResourceBudget,
         active_rayon_threads as active_rayon_threads,
         resource_budget as resource_budget,
         scoped_threads as scoped_threads,
+    )
+    from ._runtime_config import (
+        RuntimeConfig as RuntimeConfig,
+        clear_caches as clear_caches,
+        get_runtime_config as get_runtime_config,
+        reset_runtime_config as reset_runtime_config,
+        runtime_config as runtime_config,
+        set_runtime_config as set_runtime_config,
     )
     from .lam_ezone import (
         lam_crop_ci_domain as lam_crop_ci_domain,
@@ -314,9 +333,12 @@ if TYPE_CHECKING:
         modify_precipitation_field as modify_precipitation_field,
     )
     from .vertical import (
+        CapeBounds as CapeBounds,
+        PtypeThresholds as PtypeThresholds,
         StreamingColumnCumsumAccumulator as StreamingColumnCumsumAccumulator,
         StreamingMassStreamfunctionAccumulator as StreamingMassStreamfunctionAccumulator,
         StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
+        TropopauseConfig as TropopauseConfig,
         apache_pressure_interpolate as apache_pressure_interpolate,
         cap_saturation_humidity as cap_saturation_humidity,
         column_cumsum as column_cumsum,

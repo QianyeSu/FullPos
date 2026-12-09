@@ -16,19 +16,15 @@
 //!   the fly inside each tile (`GPHPRE` + `GPGEO` using [`fast_ln_f64`]) when `geopotential`
 //!   is omitted.
 
-use fullpos_core::constants::TOPPRES;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::fast_math::fast_ln_f64x4;
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::eval_gphpre_layer_fast;
-use crate::targets::VERTICAL_TILE_COLS;
-
-/// Tile width along `n_inner` for strided `(n_outer, nlev, n_inner)` column accumulation
-/// (128 `f64` accumulators = 1 KiB; L1-resident per Rayon worker with unit-stride loads).
-const STRIDED_TILE_COLS: usize = 128;
 
 /// Concrete zero-initialized allocation and zero-copy `f64` slice view helper.
 ///
@@ -366,7 +362,14 @@ struct HybridPrecomp<'a> {
 }
 
 impl<'a> HybridPrecomp<'a> {
-    fn new(ak: &'a [f64], bk: &'a [f64], nlev: usize, ps: &[f64], ncol: usize) -> Result<Self> {
+    fn new(
+        ak: &'a [f64],
+        bk: &'a [f64],
+        nlev: usize,
+        ps: &[f64],
+        ncol: usize,
+        top_pressure: f64,
+    ) -> Result<Self> {
         if ak.len() != nlev + 1 || bk.len() != nlev + 1 {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("ak/bk len {}", nlev + 1),
@@ -445,8 +448,8 @@ impl<'a> HybridPrecomp<'a> {
         }
 
         let top_idx = if !reversed { 0 } else { nlev };
-        let has_zero_top = ak[top_idx] + bk[top_idx] * ps_min <= TOPPRES
-            || ak[top_idx] + bk[top_idx] * ps_max <= TOPPRES;
+        let has_zero_top = ak[top_idx] + bk[top_idx] * ps_min <= top_pressure
+            || ak[top_idx] + bk[top_idx] * ps_max <= top_pressure;
 
         let mut n_pure_p = 0;
         let mut prefix_dp = Vec::new();
@@ -464,7 +467,8 @@ impl<'a> HybridPrecomp<'a> {
                     let p_t = ak[k];
                     let p_b = ak[k + 1];
                     prefix_dp.push(p_b - p_t);
-                    let (lnpr, alph) = eval_gphpre_layer_fast(p_t, p_b, k == 0, has_zero_top);
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(p_t, p_b, k == 0, has_zero_top, top_pressure);
                     prefix_lnpr.push(lnpr);
                     prefix_alph.push(alph);
                 }
@@ -1110,19 +1114,19 @@ fn finalize_scalar(acc: f64, divide_by_g: bool, rg: f64) -> f64 {
 struct IntegralScratch<P: FullposFloat> {
     nd: NdPressureScratch,
     p_row: Vec<P>,
-    acc0: [f64; STRIDED_TILE_COLS],
-    acc1: [f64; STRIDED_TILE_COLS],
-    acc2: [f64; STRIDED_TILE_COLS],
-    phi_bot: [f64; STRIDED_TILE_COLS],
-    et_tile: [f64; STRIDED_TILE_COLS],
-    eb_tile: [f64; STRIDED_TILE_COLS],
-    col_valid: [bool; STRIDED_TILE_COLS],
+    acc0: Vec<f64>,
+    acc1: Vec<f64>,
+    acc2: Vec<f64>,
+    phi_bot: Vec<f64>,
+    et_tile: Vec<f64>,
+    eb_tile: Vec<f64>,
+    col_valid: Vec<bool>,
     // Per-column gathered buffer only for N-D pressures in `n_inner > 1` or `skipna` fallback
     p_col_tmp: Vec<P>,
 }
 
 impl<P: FullposFloat> IntegralScratch<P> {
-    fn new(nlev: usize, has_nd_p: bool, is_half_nd: bool) -> Self {
+    fn new(nlev: usize, has_nd_p: bool, is_half_nd: bool, strided_tile: usize) -> Self {
         let p_len = if has_nd_p {
             nlev + usize::from(is_half_nd)
         } else {
@@ -1130,14 +1134,14 @@ impl<P: FullposFloat> IntegralScratch<P> {
         };
         Self {
             nd: NdPressureScratch::new(nlev),
-            p_row: vec![P::from_f64(0.0); p_len * STRIDED_TILE_COLS],
-            acc0: [0.0_f64; STRIDED_TILE_COLS],
-            acc1: [0.0_f64; STRIDED_TILE_COLS],
-            acc2: [0.0_f64; STRIDED_TILE_COLS],
-            phi_bot: [0.0_f64; STRIDED_TILE_COLS],
-            et_tile: [0.0_f64; STRIDED_TILE_COLS],
-            eb_tile: [0.0_f64; STRIDED_TILE_COLS],
-            col_valid: [true; STRIDED_TILE_COLS],
+            p_row: vec![P::from_f64(0.0); p_len * strided_tile],
+            acc0: vec![0.0_f64; strided_tile],
+            acc1: vec![0.0_f64; strided_tile],
+            acc2: vec![0.0_f64; strided_tile],
+            phi_bot: vec![0.0_f64; strided_tile],
+            et_tile: vec![0.0_f64; strided_tile],
+            eb_tile: vec![0.0_f64; strided_tile],
+            col_valid: vec![true; strided_tile],
             p_col_tmp: vec![P::from_f64(0.0); p_len],
         }
     }
@@ -1252,7 +1256,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
     p_bottom: BoundSpec<'_>,
     config: ColumnIntegralConfig,
 ) -> Result<Vec<T>> {
-    column_integral_strided_impl(
+    column_integral_strided_with_constants(
         values,
         n_outer,
         nlev,
@@ -1261,7 +1265,7 @@ pub fn column_integral_strided<T: ZeroAllocFloat, P: FullposFloat>(
         p_top,
         p_bottom,
         config,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -1279,7 +1283,7 @@ pub fn column_integral_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat
     config: ColumnIntegralConfig,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         column_integral_strided_impl(
             values,
             n_outer,
@@ -1301,7 +1305,7 @@ pub fn column_integral_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat
             p_top,
             p_bottom,
             config,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -1333,7 +1337,7 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
 
     match coord {
         VerticalCoord::Hybrid { ak, bk, ps } => {
-            let hyb = HybridPrecomp::new(ak, bk, nlev, ps, ncol)?;
+            let hyb = HybridPrecomp::new(ak, bk, nlev, ps, ncol, thermo.top_pressure())?;
             let da = &hyb.da;
             let db = &hyb.db;
 
@@ -1413,9 +1417,10 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
                 };
 
                 if should_parallelize(ncol * nlev) {
-                    out.par_chunks_mut(VERTICAL_TILE_COLS)
+                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+                    out.par_chunks_mut(vertical_tile)
                         .enumerate()
-                        .for_each(|(t, chunk)| run_tile(t * VERTICAL_TILE_COLS, chunk));
+                        .for_each(|(t, chunk)| run_tile(t * vertical_tile, chunk));
                 } else {
                     run_tile(0, &mut out);
                 }
@@ -1423,11 +1428,12 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
             }
 
             // Strided n_inner > 1 (e.g. axis=0): zero-transpose L1-cached unit-stride accumulation.
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let mut tiles: Vec<(usize, usize, &mut [T])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
+                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
             for (o, out_o) in out.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in out_o.chunks_mut(STRIDED_TILE_COLS).enumerate() {
-                    tiles.push((o, t_idx * STRIDED_TILE_COLS, seg));
+                for (t_idx, seg) in out_o.chunks_mut(strided_tile).enumerate() {
+                    tiles.push((o, t_idx * strided_tile, seg));
                 }
             }
 
@@ -1552,11 +1558,11 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
 
             if should_parallelize(ncol * nlev) {
                 tiles.into_par_iter().for_each_init(
-                    || IntegralScratch::<P>::new(nlev, false, false),
+                    || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
                     run_strided,
                 );
             } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, false, false);
+                let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
                 for tile in tiles {
                     run_strided(&mut scratch, tile);
                 }
@@ -1633,9 +1639,10 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
                         }
                     };
                     if should_parallelize(ncol * nlev) {
-                        out.par_chunks_mut(VERTICAL_TILE_COLS)
+                        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+                        out.par_chunks_mut(vertical_tile)
                             .enumerate()
-                            .for_each(|(t, c)| run_tile(t * VERTICAL_TILE_COLS, c));
+                            .for_each(|(t, c)| run_tile(t * vertical_tile, c));
                     } else {
                         run_tile(0, &mut out);
                     }
@@ -1643,11 +1650,12 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
                 }
 
                 // Strided n_inner > 1 with 1D precomputed weights: maximally vectorizable!
+                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
                 let mut tiles: Vec<(usize, usize, &mut [T])> =
-                    Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
+                    Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
                 for (o, out_o) in out.chunks_exact_mut(n_inner).enumerate() {
-                    for (t_idx, seg) in out_o.chunks_mut(STRIDED_TILE_COLS).enumerate() {
-                        tiles.push((o, t_idx * STRIDED_TILE_COLS, seg));
+                    for (t_idx, seg) in out_o.chunks_mut(strided_tile).enumerate() {
+                        tiles.push((o, t_idx * strided_tile, seg));
                     }
                 }
                 let run_strided =
@@ -1697,11 +1705,11 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
                     };
                 if should_parallelize(ncol * nlev) {
                     tiles.into_par_iter().for_each_init(
-                        || IntegralScratch::<P>::new(nlev, false, false),
+                        || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
                         run_strided,
                     );
                 } else {
-                    let mut scratch = IntegralScratch::<P>::new(nlev, false, false);
+                    let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
                     for tile in tiles {
                         run_strided(&mut scratch, tile);
                     }
@@ -1743,24 +1751,24 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
                         }
                     };
                 if should_parallelize(ncol * nlev) {
-                    out.par_chunks_mut(VERTICAL_TILE_COLS)
-                        .enumerate()
-                        .for_each_init(
-                            || IntegralScratch::<P>::new(nlev, false, false),
-                            |sc, (t, c)| run_tile(sc, t * VERTICAL_TILE_COLS, c),
-                        );
+                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+                    out.par_chunks_mut(vertical_tile).enumerate().for_each_init(
+                        || IntegralScratch::<P>::new(nlev, false, false, 0),
+                        |sc, (t, c)| run_tile(sc, t * vertical_tile, c),
+                    );
                 } else {
-                    let mut sc = IntegralScratch::<P>::new(nlev, false, false);
+                    let mut sc = IntegralScratch::<P>::new(nlev, false, false, 0);
                     run_tile(&mut sc, 0, &mut out);
                 }
                 return Ok(out);
             }
 
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let mut tiles: Vec<(usize, usize, &mut [T])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
+                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
             for (o, out_o) in out.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in out_o.chunks_mut(STRIDED_TILE_COLS).enumerate() {
-                    tiles.push((o, t_idx * STRIDED_TILE_COLS, seg));
+                for (t_idx, seg) in out_o.chunks_mut(strided_tile).enumerate() {
+                    tiles.push((o, t_idx * strided_tile, seg));
                 }
             }
             let run_strided =
@@ -1851,11 +1859,11 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
                 };
             if should_parallelize(ncol * nlev) {
                 tiles.into_par_iter().for_each_init(
-                    || IntegralScratch::<P>::new(nlev, false, false),
+                    || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
                     run_strided,
                 );
             } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, false, false);
+                let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
                 for tile in tiles {
                     run_strided(&mut scratch, tile);
                 }
@@ -1963,25 +1971,27 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
                 };
 
                 if should_parallelize(ncol * nlev) {
-                    out.par_chunks_mut(VERTICAL_TILE_COLS)
+                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+                    out.par_chunks_mut(vertical_tile)
                         .enumerate()
                         .try_for_each_init(
-                            || IntegralScratch::<P>::new(nlev, false, false),
-                            |sc, (t, c)| run_tile(sc, t * VERTICAL_TILE_COLS, c),
+                            || IntegralScratch::<P>::new(nlev, false, false, 0),
+                            |sc, (t, c)| run_tile(sc, t * vertical_tile, c),
                         )?;
                 } else {
-                    let mut sc = IntegralScratch::<P>::new(nlev, false, false);
+                    let mut sc = IntegralScratch::<P>::new(nlev, false, false, 0);
                     run_tile(&mut sc, 0, &mut out)?;
                 }
                 return Ok(out);
             }
 
             // Strided n_inner > 1 with N-D pressures: coalesce p_row gather + per-col resolve
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let mut tiles: Vec<(usize, usize, &mut [T])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
+                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
             for (o, out_o) in out.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in out_o.chunks_mut(STRIDED_TILE_COLS).enumerate() {
-                    tiles.push((o, t_idx * STRIDED_TILE_COLS, seg));
+                for (t_idx, seg) in out_o.chunks_mut(strided_tile).enumerate() {
+                    tiles.push((o, t_idx * strided_tile, seg));
                 }
             }
             let run_strided = |scratch: &mut IntegralScratch<P>,
@@ -2064,11 +2074,11 @@ fn column_integral_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoCon
             };
             if should_parallelize(ncol * nlev) {
                 tiles.into_par_iter().try_for_each_init(
-                    || IntegralScratch::<P>::new(nlev, true, !is_full),
+                    || IntegralScratch::<P>::new(nlev, true, !is_full, strided_tile),
                     run_strided,
                 )?;
             } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, true, !is_full);
+                let mut scratch = IntegralScratch::<P>::new(nlev, true, !is_full, strided_tile);
                 for tile in tiles {
                     run_strided(&mut scratch, tile)?;
                 }
@@ -2237,7 +2247,7 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
     p_bottom: BoundSpec<'_>,
     skipna: bool,
 ) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
-    diagnose_ivt_strided_impl(
+    diagnose_ivt_strided_with_constants(
         q,
         u,
         v,
@@ -2248,7 +2258,7 @@ pub fn diagnose_ivt_strided<T: ZeroAllocFloat, P: FullposFloat>(
         p_top,
         p_bottom,
         skipna,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -2267,7 +2277,7 @@ pub fn diagnose_ivt_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
     skipna: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         diagnose_ivt_strided_impl(
             q,
             u,
@@ -2293,7 +2303,7 @@ pub fn diagnose_ivt_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
             p_top,
             p_bottom,
             skipna,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -2339,7 +2349,7 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
 
     match coord {
         VerticalCoord::Hybrid { ak, bk, ps } => {
-            let hyb = HybridPrecomp::new(ak, bk, nlev, ps, ncol)?;
+            let hyb = HybridPrecomp::new(ak, bk, nlev, ps, ncol, thermo.top_pressure())?;
             let da = &hyb.da;
             let db = &hyb.db;
 
@@ -2460,13 +2470,14 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
                 };
 
                 if should_parallelize(ncol * nlev) {
+                    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
                     out_u
-                        .par_chunks_mut(VERTICAL_TILE_COLS)
-                        .zip(out_v.par_chunks_mut(VERTICAL_TILE_COLS))
-                        .zip(out_mag.par_chunks_mut(VERTICAL_TILE_COLS))
+                        .par_chunks_mut(vertical_tile)
+                        .zip(out_v.par_chunks_mut(vertical_tile))
+                        .zip(out_mag.par_chunks_mut(vertical_tile))
                         .enumerate()
                         .for_each(|(t, ((cu, cv), cm))| {
-                            run_tile(t * VERTICAL_TILE_COLS, cu, cv, cm);
+                            run_tile(t * vertical_tile, cu, cv, cm);
                         });
                 } else {
                     run_tile(0, &mut out_u, &mut out_v, &mut out_mag);
@@ -2475,8 +2486,9 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
             }
 
             // Strided n_inner > 1 (axis=0): fused single-pass L1-resident accumulation
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let mut tiles: Vec<IvtStridedTile<'_, T>> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
+                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
             for (o, ((ou, ov), om)) in out_u
                 .chunks_exact_mut(n_inner)
                 .zip(out_v.chunks_exact_mut(n_inner))
@@ -2484,12 +2496,12 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
                 .enumerate()
             {
                 for (t_idx, ((su, sv), sm)) in ou
-                    .chunks_mut(STRIDED_TILE_COLS)
-                    .zip(ov.chunks_mut(STRIDED_TILE_COLS))
-                    .zip(om.chunks_mut(STRIDED_TILE_COLS))
+                    .chunks_mut(strided_tile)
+                    .zip(ov.chunks_mut(strided_tile))
+                    .zip(om.chunks_mut(strided_tile))
                     .enumerate()
                 {
-                    tiles.push((o, t_idx * STRIDED_TILE_COLS, su, sv, sm));
+                    tiles.push((o, t_idx * strided_tile, su, sv, sm));
                 }
             }
 
@@ -2657,11 +2669,11 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
 
             if should_parallelize(ncol * nlev) {
                 tiles.into_par_iter().for_each_init(
-                    || IntegralScratch::<P>::new(nlev, false, false),
+                    || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
                     run_strided,
                 );
             } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, false, false);
+                let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
                 for tile in tiles {
                     run_strided(&mut scratch, tile);
                 }
@@ -2765,13 +2777,14 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
                         }
                     };
                     if should_parallelize(ncol * nlev) {
+                        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
                         out_u
-                            .par_chunks_mut(VERTICAL_TILE_COLS)
-                            .zip(out_v.par_chunks_mut(VERTICAL_TILE_COLS))
-                            .zip(out_mag.par_chunks_mut(VERTICAL_TILE_COLS))
+                            .par_chunks_mut(vertical_tile)
+                            .zip(out_v.par_chunks_mut(vertical_tile))
+                            .zip(out_mag.par_chunks_mut(vertical_tile))
                             .enumerate()
                             .for_each(|(t, ((cu, cv), cm))| {
-                                run_tile(t * VERTICAL_TILE_COLS, cu, cv, cm);
+                                run_tile(t * vertical_tile, cu, cv, cm);
                             });
                     } else {
                         run_tile(0, &mut out_u, &mut out_v, &mut out_mag);
@@ -2779,8 +2792,9 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
                     return Ok((out_u, out_v, out_mag));
                 }
 
+                let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
                 let mut tiles: Vec<IvtStridedTile<'_, T>> =
-                    Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
+                    Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
                 for (o, ((ou, ov), om)) in out_u
                     .chunks_exact_mut(n_inner)
                     .zip(out_v.chunks_exact_mut(n_inner))
@@ -2788,12 +2802,12 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
                     .enumerate()
                 {
                     for (t_idx, ((su, sv), sm)) in ou
-                        .chunks_mut(STRIDED_TILE_COLS)
-                        .zip(ov.chunks_mut(STRIDED_TILE_COLS))
-                        .zip(om.chunks_mut(STRIDED_TILE_COLS))
+                        .chunks_mut(strided_tile)
+                        .zip(ov.chunks_mut(strided_tile))
+                        .zip(om.chunks_mut(strided_tile))
                         .enumerate()
                     {
-                        tiles.push((o, t_idx * STRIDED_TILE_COLS, su, sv, sm));
+                        tiles.push((o, t_idx * strided_tile, su, sv, sm));
                     }
                 }
                 let run_strided = |scratch: &mut IntegralScratch<P>,
@@ -2872,11 +2886,11 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
                 };
                 if should_parallelize(ncol * nlev) {
                     tiles.into_par_iter().for_each_init(
-                        || IntegralScratch::<P>::new(nlev, false, false),
+                        || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
                         run_strided,
                     );
                 } else {
-                    let mut scratch = IntegralScratch::<P>::new(nlev, false, false);
+                    let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
                     for tile in tiles {
                         run_strided(&mut scratch, tile);
                     }
@@ -2885,8 +2899,9 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
             }
 
             // General 1D with ps / per-column bounds
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let mut tiles: Vec<IvtStridedTile<'_, T>> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
+                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
             for (o, ((ou, ov), om)) in out_u
                 .chunks_exact_mut(n_inner)
                 .zip(out_v.chunks_exact_mut(n_inner))
@@ -2894,12 +2909,12 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
                 .enumerate()
             {
                 for (t_idx, ((su, sv), sm)) in ou
-                    .chunks_mut(STRIDED_TILE_COLS)
-                    .zip(ov.chunks_mut(STRIDED_TILE_COLS))
-                    .zip(om.chunks_mut(STRIDED_TILE_COLS))
+                    .chunks_mut(strided_tile)
+                    .zip(ov.chunks_mut(strided_tile))
+                    .zip(om.chunks_mut(strided_tile))
                     .enumerate()
                 {
-                    tiles.push((o, t_idx * STRIDED_TILE_COLS, su, sv, sm));
+                    tiles.push((o, t_idx * strided_tile, su, sv, sm));
                 }
             }
             let run_strided = |scratch: &mut IntegralScratch<P>,
@@ -2972,11 +2987,11 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
             };
             if should_parallelize(ncol * nlev) {
                 tiles.into_par_iter().for_each_init(
-                    || IntegralScratch::<P>::new(nlev, false, false),
+                    || IntegralScratch::<P>::new(nlev, false, false, strided_tile),
                     run_strided,
                 );
             } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, false, false);
+                let mut scratch = IntegralScratch::<P>::new(nlev, false, false, strided_tile);
                 for tile in tiles {
                     run_strided(&mut scratch, tile);
                 }
@@ -3006,8 +3021,9 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
                 validate_surface_pressures(ps_slice, ncol)?;
             }
 
+            let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let mut tiles: Vec<IvtStridedTile<'_, T>> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
+                Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
             for (o, ((ou, ov), om)) in out_u
                 .chunks_exact_mut(n_inner)
                 .zip(out_v.chunks_exact_mut(n_inner))
@@ -3015,12 +3031,12 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
                 .enumerate()
             {
                 for (t_idx, ((su, sv), sm)) in ou
-                    .chunks_mut(STRIDED_TILE_COLS)
-                    .zip(ov.chunks_mut(STRIDED_TILE_COLS))
-                    .zip(om.chunks_mut(STRIDED_TILE_COLS))
+                    .chunks_mut(strided_tile)
+                    .zip(ov.chunks_mut(strided_tile))
+                    .zip(om.chunks_mut(strided_tile))
                     .enumerate()
                 {
-                    tiles.push((o, t_idx * STRIDED_TILE_COLS, su, sv, sm));
+                    tiles.push((o, t_idx * strided_tile, su, sv, sm));
                 }
             }
             let run_strided = |scratch: &mut IntegralScratch<P>,
@@ -3128,11 +3144,11 @@ fn diagnose_ivt_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstS
             };
             if should_parallelize(ncol * nlev) {
                 tiles.into_par_iter().try_for_each_init(
-                    || IntegralScratch::<P>::new(nlev, true, !is_full),
+                    || IntegralScratch::<P>::new(nlev, true, !is_full, strided_tile),
                     run_strided,
                 )?;
             } else {
-                let mut scratch = IntegralScratch::<P>::new(nlev, true, !is_full);
+                let mut scratch = IntegralScratch::<P>::new(nlev, true, !is_full, strided_tile);
                 for tile in tiles {
                     run_strided(&mut scratch, tile)?;
                 }
@@ -3200,7 +3216,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
     p_bottom: BoundSpec<'_>,
     skipna: bool,
 ) -> Result<ColumnEnergyResult<T>> {
-    diagnose_column_energy_strided_impl(
+    diagnose_column_energy_strided_with_constants(
         t,
         q,
         phi,
@@ -3214,7 +3230,7 @@ pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(
         p_top,
         p_bottom,
         skipna,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -3236,7 +3252,7 @@ pub fn diagnose_column_energy_strided_with_constants<T: ZeroAllocFloat, P: Fullp
     skipna: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<ColumnEnergyResult<T>> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         diagnose_column_energy_strided_impl(
             t,
             q,
@@ -3268,7 +3284,7 @@ pub fn diagnose_column_energy_strided_with_constants<T: ZeroAllocFloat, P: Fullp
             p_top,
             p_bottom,
             skipna,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -3353,7 +3369,7 @@ fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: Th
 
     match coord {
         VerticalCoord::Hybrid { ak, bk, ps } => {
-            let hyb = HybridPrecomp::new(ak, bk, nlev, ps, ncol)?;
+            let hyb = HybridPrecomp::new(ak, bk, nlev, ps, ncol, thermo.top_pressure())?;
             let da = &hyb.da;
             let db = &hyb.db;
 
@@ -3670,8 +3686,13 @@ fn diagnose_column_energy_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: Th
                                         let pt = a0 + b0 * ps4[m];
                                         let pb = a1 + b1 * ps4[m];
                                         let dp = pb - pt;
-                                        let (_lnpr, alph) =
-                                            eval_gphpre_layer_fast(pt, pb, true, hyb.has_zero_top);
+                                        let (_lnpr, alph) = eval_gphpre_layer_fast(
+                                            pt,
+                                            pb,
+                                            true,
+                                            hyb.has_zero_top,
+                                            thermo.top_pressure(),
+                                        );
                                         let tkm = match m {
                                             0 => t0[0].to_f64(),
                                             1 => t1[0].to_f64(),
@@ -4146,7 +4167,8 @@ fn eval_hybrid_hydrostatic_1d_scalar<T: ZeroAllocFloat, C: ThermoConstSource>(
             (hyb.prefix_dp[k], hyb.prefix_lnpr[k], hyb.prefix_alph[k])
         } else {
             let is_top = if !hyb.reversed { k == 0 } else { k == nlev - 1 };
-            let (lp, al) = eval_gphpre_layer_fast(p_t, p_b, is_top, hyb.has_zero_top);
+            let (lp, al) =
+                eval_gphpre_layer_fast(p_t, p_b, is_top, hyb.has_zero_top, thermo.top_pressure());
             (p_b - p_t, lp, al)
         };
         let tk = t_col[k].to_f64();
@@ -4269,41 +4291,42 @@ fn run_energy_tiles_1d<T: ZeroAllocFloat>(
     run_tile: impl Fn(usize, &mut [T], Option<&mut [T]>, Option<&mut [T]>) + Sync,
 ) {
     if should_parallelize(ncol * nlev) {
+        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
         match (out_mse, out_ke) {
             (Some(om), Some(ok)) => {
                 out_dse
-                    .par_chunks_mut(VERTICAL_TILE_COLS)
-                    .zip(om.par_chunks_mut(VERTICAL_TILE_COLS))
-                    .zip(ok.par_chunks_mut(VERTICAL_TILE_COLS))
+                    .par_chunks_mut(vertical_tile)
+                    .zip(om.par_chunks_mut(vertical_tile))
+                    .zip(ok.par_chunks_mut(vertical_tile))
                     .enumerate()
                     .for_each(|(t, ((cd, cm), ck))| {
-                        run_tile(t * VERTICAL_TILE_COLS, cd, Some(cm), Some(ck));
+                        run_tile(t * vertical_tile, cd, Some(cm), Some(ck));
                     });
             }
             (Some(om), None) => {
                 out_dse
-                    .par_chunks_mut(VERTICAL_TILE_COLS)
-                    .zip(om.par_chunks_mut(VERTICAL_TILE_COLS))
+                    .par_chunks_mut(vertical_tile)
+                    .zip(om.par_chunks_mut(vertical_tile))
                     .enumerate()
                     .for_each(|(t, (cd, cm))| {
-                        run_tile(t * VERTICAL_TILE_COLS, cd, Some(cm), None);
+                        run_tile(t * vertical_tile, cd, Some(cm), None);
                     });
             }
             (None, Some(ok)) => {
                 out_dse
-                    .par_chunks_mut(VERTICAL_TILE_COLS)
-                    .zip(ok.par_chunks_mut(VERTICAL_TILE_COLS))
+                    .par_chunks_mut(vertical_tile)
+                    .zip(ok.par_chunks_mut(vertical_tile))
                     .enumerate()
                     .for_each(|(t, (cd, ck))| {
-                        run_tile(t * VERTICAL_TILE_COLS, cd, None, Some(ck));
+                        run_tile(t * vertical_tile, cd, None, Some(ck));
                     });
             }
             (None, None) => {
                 out_dse
-                    .par_chunks_mut(VERTICAL_TILE_COLS)
+                    .par_chunks_mut(vertical_tile)
                     .enumerate()
                     .for_each(|(t, cd)| {
-                        run_tile(t * VERTICAL_TILE_COLS, cd, None, None);
+                        run_tile(t * vertical_tile, cd, None, None);
                     });
             }
         }
@@ -4328,8 +4351,9 @@ fn collect_energy_strided_tiles<'a, T>(
     out_ke: Option<&'a mut [T]>,
     n_outer: usize,
     n_inner: usize,
+    strided_tile: usize,
 ) -> Vec<EnergyStridedTile<'a, T>> {
-    let mut tiles = Vec::with_capacity(n_outer * n_inner.div_ceil(STRIDED_TILE_COLS));
+    let mut tiles = Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
     let mut dse_chunks = out_dse.chunks_exact_mut(n_inner);
     let mut mse_chunks = out_mse.map(|s| s.chunks_exact_mut(n_inner));
     let mut ke_chunks = out_ke.map(|s| s.chunks_exact_mut(n_inner));
@@ -4339,14 +4363,14 @@ fn collect_energy_strided_tiles<'a, T>(
         let om = mse_chunks.as_mut().map(|it| it.next().expect("mse chunks"));
         let ok = ke_chunks.as_mut().map(|it| it.next().expect("ke chunks"));
 
-        let d_segs = od.chunks_mut(STRIDED_TILE_COLS);
-        let mut m_segs = om.map(|s| s.chunks_mut(STRIDED_TILE_COLS));
-        let mut k_segs = ok.map(|s| s.chunks_mut(STRIDED_TILE_COLS));
+        let d_segs = od.chunks_mut(strided_tile);
+        let mut m_segs = om.map(|s| s.chunks_mut(strided_tile));
+        let mut k_segs = ok.map(|s| s.chunks_mut(strided_tile));
 
         for (t_idx, ds) in d_segs.enumerate() {
             let ms = m_segs.as_mut().map(|it| it.next().expect("mse seg"));
             let ks = k_segs.as_mut().map(|it| it.next().expect("ke seg"));
-            tiles.push((o, t_idx * STRIDED_TILE_COLS, ds, ms, ks));
+            tiles.push((o, t_idx * strided_tile, ds, ms, ks));
         }
     }
     tiles
@@ -4374,7 +4398,9 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat, C: ThermoConstSource>(
     thermo: C,
 ) {
     let ncol = n_outer * n_inner;
-    let tiles = collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner);
+    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+    let tiles =
+        collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
     let da = &hyb.da;
     let db = &hyb.db;
     let ak = hyb.ak;
@@ -4570,11 +4596,12 @@ fn run_energy_strided_hybrid_explicit<T: ZeroAllocFloat, C: ThermoConstSource>(
         };
 
     if should_parallelize(ncol * nlev) {
-        tiles
-            .into_par_iter()
-            .for_each_init(|| IntegralScratch::<f64>::new(nlev, false, false), run_tile);
+        tiles.into_par_iter().for_each_init(
+            || IntegralScratch::<f64>::new(nlev, false, false, strided_tile),
+            run_tile,
+        );
     } else {
-        let mut sc = IntegralScratch::<f64>::new(nlev, false, false);
+        let mut sc = IntegralScratch::<f64>::new(nlev, false, false, strided_tile);
         for tile in tiles {
             run_tile(&mut sc, tile);
         }
@@ -4603,7 +4630,9 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource
     thermo: C,
 ) {
     let ncol = n_outer * n_inner;
-    let tiles = collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner);
+    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+    let tiles =
+        collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
     let ak = hyb.ak;
     let bk = hyb.bk;
 
@@ -4713,8 +4742,13 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource
                         let p1 = a1 + b1 * ps_j;
                         let (p_t, p_b) = if !hyb.reversed { (p0, p1) } else { (p1, p0) };
                         let dp = p_b - p_t;
-                        let (lnpr, alph) =
-                            eval_gphpre_layer_fast(p_t, p_b, is_top, hyb.has_zero_top);
+                        let (lnpr, alph) = eval_gphpre_layer_fast(
+                            p_t,
+                            p_b,
+                            is_top,
+                            hyb.has_zero_top,
+                            thermo.top_pressure(),
+                        );
                         let tk = tr[lj].to_f64();
                         let qk = qr.map_or(0.0, |r| r[lj].to_f64());
                         let r_moist = if qr.is_some() {
@@ -4782,8 +4816,13 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource
                         let idx = (o * nlev + k) * n_inner + col_start + lj;
                         let (p_t, p_b) = hyb.layer_bounds(k, ps_j);
                         let is_top = if !hyb.reversed { k == 0 } else { k == nlev - 1 };
-                        let (lnpr, alph) =
-                            eval_gphpre_layer_fast(p_t, p_b, is_top, hyb.has_zero_top);
+                        let (lnpr, alph) = eval_gphpre_layer_fast(
+                            p_t,
+                            p_b,
+                            is_top,
+                            hyb.has_zero_top,
+                            thermo.top_pressure(),
+                        );
                         let tk = t[idx].to_f64();
                         let qk = q.map_or(0.0, |qs| qs[idx].to_f64());
                         let r_moist = if q.is_some() && qk.is_finite() {
@@ -4871,11 +4910,12 @@ fn run_energy_strided_hybrid_hydrostatic<T: ZeroAllocFloat, C: ThermoConstSource
         };
 
     if should_parallelize(ncol * nlev) {
-        tiles
-            .into_par_iter()
-            .for_each_init(|| IntegralScratch::<f64>::new(nlev, false, false), run_tile);
+        tiles.into_par_iter().for_each_init(
+            || IntegralScratch::<f64>::new(nlev, false, false, strided_tile),
+            run_tile,
+        );
     } else {
-        let mut sc = IntegralScratch::<f64>::new(nlev, false, false);
+        let mut sc = IntegralScratch::<f64>::new(nlev, false, false, strided_tile);
         for tile in tiles {
             run_tile(&mut sc, tile);
         }
@@ -5201,7 +5241,9 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
             return;
         }
 
-        let tiles = collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner);
+        let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+        let tiles =
+            collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
         let run_tile =
             |scratch: &mut IntegralScratch<f64>,
              (o, col_start, sd, mut sm, mut sk): EnergyStridedTile<'_, T>| {
@@ -5276,11 +5318,12 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
                 }
             };
         if should_parallelize(ncol * nlev) {
-            tiles
-                .into_par_iter()
-                .for_each_init(|| IntegralScratch::<f64>::new(nlev, false, false), run_tile);
+            tiles.into_par_iter().for_each_init(
+                || IntegralScratch::<f64>::new(nlev, false, false, strided_tile),
+                run_tile,
+            );
         } else {
-            let mut sc = IntegralScratch::<f64>::new(nlev, false, false);
+            let mut sc = IntegralScratch::<f64>::new(nlev, false, false, strided_tile);
             for tile in tiles {
                 run_tile(&mut sc, tile);
             }
@@ -5294,12 +5337,19 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
     } else {
         p1d.p_lo[nlev - 1]
     };
-    let has_zero_top = col_top <= TOPPRES;
+    let top_pressure = thermo.top_pressure();
+    let has_zero_top = col_top <= top_pressure;
     let top_k = if !p1d.reversed { 0 } else { nlev - 1 };
     let mut lnpr = Vec::with_capacity(nlev);
     let mut alph = Vec::with_capacity(nlev);
     for k in 0..nlev {
-        let (lp, al) = eval_gphpre_layer_fast(p1d.p_lo[k], p1d.p_hi[k], k == top_k, has_zero_top);
+        let (lp, al) = eval_gphpre_layer_fast(
+            p1d.p_lo[k],
+            p1d.p_hi[k],
+            k == top_k,
+            has_zero_top,
+            top_pressure,
+        );
         lnpr.push(lp);
         alph.push(al);
     }
@@ -5517,7 +5567,9 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
         return;
     }
 
-    let tiles = collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner);
+    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+    let tiles =
+        collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
     let run_tile =
         |scratch: &mut IntegralScratch<f64>,
          (o, col_start, sd, mut sm, mut sk): EnergyStridedTile<'_, T>| {
@@ -5629,11 +5681,12 @@ fn run_energy_1d_pressure_fast<T: ZeroAllocFloat, C: ThermoConstSource>(
             }
         };
     if should_parallelize(ncol * nlev) {
-        tiles
-            .into_par_iter()
-            .for_each_init(|| IntegralScratch::<f64>::new(nlev, false, false), run_tile);
+        tiles.into_par_iter().for_each_init(
+            || IntegralScratch::<f64>::new(nlev, false, false, strided_tile),
+            run_tile,
+        );
     } else {
-        let mut sc = IntegralScratch::<f64>::new(nlev, false, false);
+        let mut sc = IntegralScratch::<f64>::new(nlev, false, false, strided_tile);
         for tile in tiles {
             run_tile(&mut sc, tile);
         }
@@ -5682,7 +5735,9 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
 
     let ncol = n_outer * n_inner;
     let p_nlev = nlev + usize::from(!is_full);
-    let tiles = collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner);
+    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
+    let tiles =
+        collect_energy_strided_tiles(out_dse, out_mse, out_ke, n_outer, n_inner, strided_tile);
 
     let run_tile = |scratch: &mut IntegralScratch<P>,
                     (o, col_start, sd, mut sm, mut sk): EnergyStridedTile<'_, T>|
@@ -5857,7 +5912,8 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                     continue;
                 }
                 let mut phi_bot = orog_j;
-                let has_zero_top = col_top <= TOPPRES;
+                let top_pressure = thermo.top_pressure();
+                let has_zero_top = col_top <= top_pressure;
                 let step_p = |k: usize,
                               phi_bot: &mut f64,
                               s_dse: &mut f64,
@@ -5912,8 +5968,13 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
                             f64::NAN
                         } else {
                             let is_top = (lo - col_top).abs() <= 1.0e-12;
-                            let (lnpr, alph) =
-                                eval_gphpre_layer_fast(lo, hydro_hi, is_top, has_zero_top);
+                            let (lnpr, alph) = eval_gphpre_layer_fast(
+                                lo,
+                                hydro_hi,
+                                is_top,
+                                has_zero_top,
+                                top_pressure,
+                            );
                             let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
                                 thermo.r_moist(qk)
                             } else {
@@ -6025,11 +6086,11 @@ fn run_energy_pressure_coords<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConst
 
     if should_parallelize(ncol * nlev) {
         tiles.into_par_iter().try_for_each_init(
-            || IntegralScratch::<P>::new(nlev, !is_1d, !is_full),
+            || IntegralScratch::<P>::new(nlev, !is_1d, !is_full, strided_tile),
             run_tile,
         )?;
     } else {
-        let mut sc = IntegralScratch::<P>::new(nlev, !is_1d, !is_full);
+        let mut sc = IntegralScratch::<P>::new(nlev, !is_1d, !is_full, strided_tile);
         for tile in tiles {
             run_tile(&mut sc, tile)?;
         }

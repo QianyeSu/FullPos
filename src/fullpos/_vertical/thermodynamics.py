@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -8,6 +9,12 @@ from .._xarray_compat import import_xarray, is_dataarray
 from ..grids import GaussianGrid
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
+from .config import (
+    CapeBounds,
+    TropopauseConfig,
+    coerce_cape_bounds,
+    coerce_tropopause_config,
+)
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -268,6 +275,7 @@ def diagnose_tropopause(
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    config: TropopauseConfig | Mapping[str, Any] | str | None = None,
 ) -> xr.Dataset:
     """Diagnose tropopause pressure, temperature, and optional geopotential/height.
 
@@ -279,6 +287,11 @@ def diagnose_tropopause(
       (default ``2.0e-6`` = 2 PVU), returning tropopause pressure, temperature, and optional geopotential/height.
     """
     tc = coerce_constants(constants)
+    if config is None:
+        cfg_dict = None
+    else:
+        cfg_obj = coerce_tropopause_config(config)
+        cfg_dict = None if cfg_obj is None else cfg_obj.to_dict()
     _ensure_xr_helpers()
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
@@ -378,6 +391,7 @@ def diagnose_tropopause(
                 None,
                 mode,
                 constants=tc,
+                config=cfg_dict,
             )
         else:
             p_arg = (
@@ -399,7 +413,19 @@ def diagnose_tropopause(
                 if g_block is None
                 else _flatten_vertical_columns_typed(g_block, vert_dim, np.dtype(np.float64))
             )
-            lvls, pr, tp, gp = fn(t_flat, p_arg, None, None, None, q_flat, None, g_flat, mode, constants=tc)
+            lvls, pr, tp, gp = fn(
+                t_flat,
+                p_arg,
+                None,
+                None,
+                None,
+                q_flat,
+                None,
+                g_flat,
+                mode,
+                constants=tc,
+                config=cfg_dict,
+            )
 
         lvl_b = np.asarray(lvls, dtype=np.int32).reshape(block_surf_shape)
         p_b = np.asarray(pr, dtype=out_dtype).reshape(block_surf_shape)
@@ -1052,6 +1078,7 @@ def diagnose_cape_cin(
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    bounds: CapeBounds | Mapping[str, Any] | str | None = None,
 ) -> xr.Dataset:
     """Diagnose CAPE, CIN, LCL, LFC, and EL via OpenIFS CY49R1 ``FPCICA`` / ``FPCINCAPE``.
 
@@ -1063,6 +1090,11 @@ def diagnose_cape_cin(
     - ``"cls"`` (``KCAPETYPE=3``) / ``"most_unstable_cls"`` (``KCAPETYPE=5``): using screen-level ``t_cls, p_cls, rh_cls``
     """
     tc = coerce_constants(constants)
+    if bounds is None or (isinstance(bounds, str) and bounds.strip().lower() == "auto"):
+        bounds_dict = None
+    else:
+        bounds_obj = coerce_cape_bounds(bounds)
+        bounds_dict = None if bounds_obj is None else bounds_obj.to_dict()
     _ensure_xr_helpers()
     if not isinstance(temperature, xr.DataArray):
         raise TypeError("temperature must be an xarray.DataArray")
@@ -1167,6 +1199,7 @@ def diagnose_cape_cin(
                 rc_flat,
                 None,
                 constants=tc,
+                bounds=bounds_dict,
             )
         else:
             p_arg = (
@@ -1203,6 +1236,7 @@ def diagnose_cape_cin(
                 rc_flat,
                 None,
                 constants=tc,
+                bounds=bounds_dict,
             )
 
         cape_b = np.asarray(res[0], dtype=out_dtype).reshape(block_surf_shape)
@@ -1298,6 +1332,7 @@ def diagnose_srh(
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    storm_deviation: float = 7.5,
 ) -> xr.Dataset:
     """Diagnose Storm-Relative Helicity [m2 s-2] via OpenIFS CY49R1 ``FPSRH`` + ``FPSTRMM`` / Bunkers.
 
@@ -1444,6 +1479,7 @@ def diagnose_srh(
                 su_flat,
                 sv_flat,
                 constants=tc,
+                storm_deviation=float(storm_deviation),
             )
         else:
             assert geopotential is not None
@@ -1468,6 +1504,7 @@ def diagnose_srh(
                 su_flat,
                 sv_flat,
                 constants=tc,
+                storm_deviation=float(storm_deviation),
             )
 
         srh_b = np.asarray(srh_r, dtype=out_dtype).reshape(block_surf_shape)

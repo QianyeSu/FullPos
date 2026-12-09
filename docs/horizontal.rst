@@ -28,7 +28,9 @@ Performance, Precision & Memory Design
   allocating duplicate ``f64`` 3D copies.
 * **Compact bounded LRU plan cache**: ``SUHOW1``/``SUHOW2``/``SUHOX1`` weights
   and ``u32`` stencil indices are computed once per grid pair and reused across
-  all 137 model levels and timesteps (evictable via ``clear_caches()``).
+  all 137 model levels and timesteps (capacities tunable via
+  :class:`~fullpos.RuntimeConfig`, evictable via
+  ``clear_caches(include_thread_pools=...)``).
 * **Native polar guard-row handling**: polar rows outside ``[src_lats[2], src_lats[-3]]``
   are resolved directly in Rust in the same pass, eliminating legacy Python polar
   fallback loops and duplicate full-grid buffers.
@@ -563,8 +565,10 @@ caps are coordinated against live host/container memory:
   on worker count; ``extra_private_bytes`` reserves per-worker private state.
 * **Co-sizing with streaming & xarray**: ``plan_stream_regrid`` and
   ``stream_regrid`` accept ``num_workers``, ``extra_private_bytes``,
-  ``total_levels``, ``per_level_bytes``, ``memory_estimate``, and
-  ``accumulator``. For vertical accumulators,
+  ``total_levels``, ``per_level_bytes``, ``memory_estimate``, ``accumulator``,
+  and ``policy=`` (:class:`~fullpos.PlannerPolicy`, defaulting to ``None`` /
+  ``"auto"``; also accepted by ``plan_worker_pool``, ``regrid_zarr``, and
+  ``plan_vertical_chunk_levels``). For vertical accumulators,
   :func:`~fullpos.plan_vertical_chunk_levels` derives ``extra_private_bytes``
   and level budgets directly from ``accumulator.estimate_memory_bytes(1)``, and
   ``da.fp.plan_worker_pool(level_dim=...)`` / ``ds.fp.plan_worker_pool(level_dim=...)``

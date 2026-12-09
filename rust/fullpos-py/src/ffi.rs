@@ -12,8 +12,9 @@ use numpy::{
     PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
     PyUntypedArray, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict};
 
 // ============================================================================
 // Buffer Abstractions (Zero-Copy C/F-Contiguous Borrow or Owned Fallback)
@@ -352,6 +353,194 @@ impl FloatBufND<'_> {
 #[inline(never)]
 pub(crate) fn value_err(msg: String) -> PyErr {
     PyValueError::new_err(msg)
+}
+
+#[inline(never)]
+pub(crate) fn unknown_key_err(type_name: &str, key: &str, allowed: &[&str]) -> PyErr {
+    PyValueError::new_err(format!(
+        "unknown {type_name} field {key:?}; expected one of {}",
+        allowed.join(", ")
+    ))
+}
+
+#[inline(never)]
+pub(crate) fn type_name_str(obj: &Bound<'_, PyAny>) -> String {
+    obj.get_type()
+        .name()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| "object".to_string())
+}
+
+#[inline(never)]
+pub(crate) fn is_auto_str(obj: &Bound<'_, PyAny>) -> bool {
+    obj.extract::<&str>()
+        .map(|s| s.trim().eq_ignore_ascii_case("auto"))
+        .unwrap_or(false)
+}
+
+#[inline(never)]
+pub(crate) fn extract_opt_f64(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<f64>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() || is_auto_str(val) {
+        return Ok(None);
+    }
+    if val.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{field} must be a real float, got bool"
+        )));
+    }
+    let f: f64 = val.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{field} must be a finite float, got {}",
+            type_name_str(val)
+        ))
+    })?;
+    Ok(Some(f))
+}
+
+#[inline(never)]
+pub(crate) fn extract_opt_usize(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<usize>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() || is_auto_str(val) {
+        return Ok(None);
+    }
+    if val.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{field} must be a positive integer, got bool"
+        )));
+    }
+    let v: i128 = val.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{field} must be a positive integer, got {}",
+            type_name_str(val)
+        ))
+    })?;
+    if v <= 0 {
+        return Err(PyValueError::new_err(format!(
+            "{field} must be >= 1, got {v}"
+        )));
+    }
+    usize::try_from(v)
+        .map(Some)
+        .map_err(|_| PyValueError::new_err(format!("{field} value {v} exceeds usize::MAX")))
+}
+
+#[inline(never)]
+pub(crate) fn extract_opt_u64(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<u64>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() || is_auto_str(val) {
+        return Ok(None);
+    }
+    if val.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{field} must be a non-negative integer, got bool"
+        )));
+    }
+    let v: i128 = val.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{field} must be a non-negative integer, got {}",
+            type_name_str(val)
+        ))
+    })?;
+    if v < 0 {
+        return Err(PyValueError::new_err(format!(
+            "{field} must be >= 0, got {v}"
+        )));
+    }
+    u64::try_from(v)
+        .map(Some)
+        .map_err(|_| PyValueError::new_err(format!("{field} value {v} exceeds u64::MAX")))
+}
+
+#[inline(never)]
+pub(crate) fn extract_opt_mem_bytes(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<u64>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() || is_auto_str(val) {
+        return Ok(None);
+    }
+    if val.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{field} must be an integer or memory size string, got bool"
+        )));
+    }
+    if let Ok(s) = val.extract::<&str>() {
+        return fullpos_core::planner::parse_memory_size_string(s, false)
+            .map(Some)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!("{field}: invalid memory size string {s:?}"))
+            });
+    }
+    let v: i128 = val.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{field} must be an integer or memory size string, got {}",
+            type_name_str(val)
+        ))
+    })?;
+    if v < 0 {
+        return Err(PyValueError::new_err(format!(
+            "{field} must be >= 0, got {v}"
+        )));
+    }
+    u64::try_from(v)
+        .map(Some)
+        .map_err(|_| PyValueError::new_err(format!("{field} value {v} exceeds u64::MAX")))
+}
+
+#[inline(never)]
+pub(crate) fn extract_mapping_items<'py>(
+    py: Python<'py>,
+    mapping: &Bound<'py, PyAny>,
+    type_name: &str,
+) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
+    if let Ok(d) = mapping.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(d.len());
+        for (k, v) in d.iter() {
+            let ks: String = k.extract().map_err(|_| {
+                PyTypeError::new_err(format!("{type_name} mapping keys must be str"))
+            })?;
+            out.push((ks, v));
+        }
+        return Ok(out);
+    }
+    let abc = py.import("collections.abc")?;
+    let mapping_cls = abc.getattr("Mapping")?;
+    if !mapping.is_instance(&mapping_cls)? {
+        return Err(PyTypeError::new_err(format!(
+            "{type_name} must be a mapping or None, got {}",
+            type_name_str(mapping)
+        )));
+    }
+    let items_obj = mapping.call_method0("items")?;
+    let mut out = Vec::new();
+    for pair in items_obj.try_iter()? {
+        let pair = pair?;
+        let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair.extract()?;
+        let ks: String = k
+            .extract()
+            .map_err(|_| PyTypeError::new_err(format!("{type_name} mapping keys must be str")))?;
+        out.push((ks, v));
+    }
+    Ok(out)
 }
 
 #[inline(never)]

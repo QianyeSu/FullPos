@@ -20,19 +20,20 @@
 use fullpos_core::constants::{
     RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RPABOV, RPMEPO,
     RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2,
-    RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP, TOPPRES,
-    VP00,
+    RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP, VP00,
 };
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::fast_math::{fast_exp_f64, fast_ln_f64, saturation_vapor_pressure_scaled};
 use crate::hydrostatic::{
     compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, validate_hybrid_ab,
     HybridTopPrefix, LN_TOP_FLOOR,
 };
-use crate::targets::{is_identity_hybrid_grid, VERTICAL_TILE_COLS};
+use crate::targets::is_identity_hybrid_grid;
 
 /// Authentic ECMWF OpenIFS CY49R1 `YOETHF` / `fcttre.func.h` `FOEEWM(T)`:
 /// `R2ES * (FOEALFA(T) * exp(R3LES*(T-RTT)/(T-R4LES)) + (1 - FOEALFA(T)) * exp(R3IES*(T-RTT)/(T-R4IES)))`
@@ -278,6 +279,7 @@ impl PpColTables {
         presh: &[f64],
         presf: &[f64],
         k_src_start: usize,
+        top_pressure: f64,
     ) {
         let nlev = self.nlev;
         if nlev == 0 {
@@ -293,7 +295,7 @@ impl PpColTables {
         for k in k0..nlev {
             self.presf_ext[k + 1] = presf[k];
             let ph = presh[k + 1];
-            self.ln_presh[k + 1] = if ph <= TOPPRES {
+            self.ln_presh[k + 1] = if ph <= top_pressure {
                 LN_TOP_FLOOR
             } else {
                 fast_ln_f64(ph)
@@ -1975,10 +1977,11 @@ pub fn pressure_pp2dint<T: FullposFloat>(
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols * nout)
             .enumerate()
             .for_each_init(make_scratch, |scratch, (tile_idx, chunk)| {
-                run_tile(scratch, tile_idx * VERTICAL_TILE_COLS, chunk)
+                run_tile(scratch, tile_idx * tile_cols, chunk)
             });
     } else {
         let mut scratch = make_scratch();
@@ -2084,10 +2087,11 @@ pub fn column_pressure_pp2dint<T: FullposFloat>(
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols * nout)
             .enumerate()
             .for_each_init(make_scratch, |scratch, (tile_idx, chunk)| {
-                run_tile(scratch, tile_idx * VERTICAL_TILE_COLS, chunk)
+                run_tile(scratch, tile_idx * tile_cols, chunk)
             });
     } else {
         let mut scratch = make_scratch();
@@ -3554,8 +3558,10 @@ fn ppgeop_tiled_impl<T: FullposFloat, C: ThermoConstSource>(
         vdelb[k] = bk[k + 1] - bk[k];
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
-    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
+    let top_pressure = tc.top_pressure();
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, true)?;
     let lnp_1d: Vec<f64> = if targets_are_1d {
         targets.iter().map(|&p| p.ln()).collect()
     } else {
@@ -3604,6 +3610,7 @@ fn ppgeop_tiled_impl<T: FullposFloat, C: ThermoConstSource>(
                 &vc,
                 ps_j,
                 has_zero_top,
+                top_pressure,
                 true,
                 &prefix,
                 &mut presh,
@@ -3673,9 +3680,10 @@ fn ppgeop_tiled_impl<T: FullposFloat, C: ThermoConstSource>(
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols * nout)
             .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk))?;
     } else {
         run_tile(0, &mut out)?;
     }
@@ -3699,20 +3707,18 @@ pub fn pressure_ppgeop<T: FullposFloat>(
     levels: &[f64],
     return_height: bool,
 ) -> Result<Vec<T>> {
-    ppgeop_tiled_impl(
+    pressure_ppgeop_with_constants(
         temperature,
         specific_humidity,
         ncol,
         nlev,
-        levels.len(),
         ak,
         bk,
         ps,
         orography_geopotential,
         levels,
-        true,
         return_height,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -3732,7 +3738,7 @@ pub fn pressure_ppgeop_with_constants<T: FullposFloat>(
     return_height: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         ppgeop_tiled_impl(
             temperature,
             specific_humidity,
@@ -3762,7 +3768,7 @@ pub fn pressure_ppgeop_with_constants<T: FullposFloat>(
             levels,
             true,
             return_height,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -3784,7 +3790,7 @@ pub fn column_pressure_ppgeop<T: FullposFloat>(
     targets: &[f64],
     return_height: bool,
 ) -> Result<Vec<T>> {
-    ppgeop_tiled_impl(
+    column_pressure_ppgeop_with_constants(
         temperature,
         specific_humidity,
         ncol,
@@ -3795,9 +3801,8 @@ pub fn column_pressure_ppgeop<T: FullposFloat>(
         ps,
         orography_geopotential,
         targets,
-        false,
         return_height,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -3818,7 +3823,7 @@ pub fn column_pressure_ppgeop_with_constants<T: FullposFloat>(
     return_height: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         ppgeop_tiled_impl(
             temperature,
             specific_humidity,
@@ -3848,7 +3853,7 @@ pub fn column_pressure_ppgeop_with_constants<T: FullposFloat>(
             targets,
             false,
             return_height,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -3997,9 +4002,10 @@ fn pppmer_batch_impl<T: FullposFloat, C: ThermoConstSource>(
     };
 
     if should_parallelize(ncol) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols)
             .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk))?;
     } else {
         run_tile(0, &mut out)?;
     }
@@ -4093,11 +4099,13 @@ mod tier1_parity_tests {
                 vdelb[k] = bk[k + 1] - bk[k];
                 vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
             }
-            let has_zero_top = ak[0] + bk[0] * ps <= TOPPRES;
+            let top_p = fullpos_core::constants::TOPPRES;
+            let has_zero_top = ak[0] + bk[0] * ps <= top_p;
             assert_eq!(has_zero_top, zero_top);
 
             let prefix =
-                HybridTopPrefix::build_gphpre(&ak, &bk, &vdelb, &vc, has_zero_top, true).unwrap();
+                HybridTopPrefix::build_gphpre(&ak, &bk, &vdelb, &vc, has_zero_top, top_p, true)
+                    .unwrap();
             assert_eq!(prefix.n_pure_p, 25);
 
             // Reference gphpre_col vs gphpre_col_with_prefix (0.0 bit-exact!)
@@ -4126,6 +4134,7 @@ mod tier1_parity_tests {
                 &vc,
                 ps,
                 has_zero_top,
+                top_p,
                 true,
                 &mut ph0,
                 &mut pf0,
@@ -4143,6 +4152,7 @@ mod tier1_parity_tests {
                 &vc,
                 ps,
                 has_zero_top,
+                top_p,
                 true,
                 &prefix,
                 &mut ph1,

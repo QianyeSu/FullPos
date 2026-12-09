@@ -19,7 +19,6 @@ use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
 const TWO_PI: f64 = 2.0 * PI;
-const WENO_EPS: f64 = 1.0e-6;
 const WENO_EPS_MAX: f64 = 100.0 * f64::EPSILON;
 
 /// Verbatim OpenIFS `LAITRI_WENO` `NEDER = 1` (`D1 + D2 + D3`) smoothness coefficients.
@@ -543,9 +542,10 @@ fn weno_combine_vertical(z: [f64; 6], p: [f64; 3], pcw: [f64; 3], clamp_vert: bo
     let b1 = weno_smoothness_beta(1, z[2], z[3], z[4], z[5]);
     let b2 = weno_smoothness_beta(2, z[0], z[1], z[2], z[3]);
 
-    let s0 = b0 + WENO_EPS;
-    let s1 = b1 + WENO_EPS;
-    let s2 = b2 + WENO_EPS;
+    let weno_eps = fullpos_core::runtime_config::weno_eps();
+    let s0 = b0 + weno_eps;
+    let s1 = b1 + weno_eps;
+    let s2 = b2 + weno_eps;
     let d0 = (s0 * s0).max(WENO_EPS_MAX);
     let d1 = (s1 * s1).max(WENO_EPS_MAX);
     let d2 = (s2 * s2).max(WENO_EPS_MAX);

@@ -29,7 +29,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
@@ -56,20 +56,12 @@ pub(crate) const EMPTY_VERTEX: u32 = u32::MAX;
 /// Fast Stage-1 K-nearest cell-centroid probe count (handles >99.8% of targets in O(log N)).
 const FAST_K_NEAREST_CELLS: usize = 8;
 
-/// Parallel target tile size for single-field / small-batch `apply_*` execution.
-const FE_TARGET_TILE_SIZE: usize = 4_096;
-
-/// Parallel target tile size during `FePlan::build` projection search.
-const FE_BUILD_TILE_SIZE: usize = 1_024;
-
 /// Adaptive tile size saturating all Rayon cores on medium & fine grids without oversplitting.
 #[inline]
 fn adaptive_fe_tile(n_items: usize) -> usize {
-    (n_items / (rayon::current_num_threads() * 4).max(1)).clamp(512, FE_TARGET_TILE_SIZE)
+    let max_tile = runtime_config::fe_target_tile_size();
+    (n_items / (rayon::current_num_threads() * 4).max(1)).clamp(512.min(max_tile), max_tile)
 }
-
-/// Maximum Newton–Raphson iterations for bilinear isoparametric quad inversion.
-const QUAD_NEWTON_MAX_ITERS: usize = 12;
 
 /// Degenerate vertex coincidence threshold (`(1e-9 / R_earth)^2` in unit-sphere chord^2;
 /// conservatively `1e-24`, ~6 nm on Earth).
@@ -878,6 +870,7 @@ fn intersect_quad_barycentric_fallback(
 /// exact linear reproduction on distorted quads, automatic `Triag3D` fallback on collapsed/near-
 /// degenerate quads).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn intersect_quad_isoparametric(
     v0: [f64; 3],
     v1: [f64; 3],
@@ -886,6 +879,7 @@ fn intersect_quad_isoparametric(
     centroid: [f64; 3],
     p: [f64; 3],
     eps: f64,
+    quad_newton_max_iters: usize,
 ) -> Option<[f64; 4]> {
     // Handle collapsed-edge quads (e.g. South Pole or ORCA tripolar pivot triangles) directly via
     // exact 3-vertex barycentric intersection.
@@ -986,7 +980,7 @@ fn intersect_quad_isoparametric(
         let mut singular = false;
 
         let mut prev_step = f64::INFINITY;
-        for iter in 0..QUAD_NEWTON_MAX_ITERS {
+        for iter in 0..quad_newton_max_iters {
             let rx = ax + bx * xi + cx * eta + dx * xi * eta;
             let ry = ay + by * xi + cy * eta + dy * xi * eta;
             if rx == 0.0 && ry == 0.0 {
@@ -1017,7 +1011,7 @@ fn intersect_quad_isoparametric(
             // on extreme 1000:1 stretched/rotated coastal quads instead of discarding a `~1e-13`
             // root for the coarser triangle fallback!
             let at_rounding_floor = step <= 1.0e-10
-                && ((iter >= 3 && step >= 0.5 * prev_step) || iter + 1 == QUAD_NEWTON_MAX_ITERS);
+                && ((iter >= 3 && step >= 0.5 * prev_step) || iter + 1 == quad_newton_max_iters);
             if step <= 1.0e-14 || at_rounding_floor {
                 let rx2 = ax + bx * xi + cx * eta + dx * xi * eta;
                 let ry2 = ay + by * xi + cy * eta + dy * xi * eta;
@@ -1071,6 +1065,7 @@ fn intersect_quad_isoparametric(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn intersect_element(
     connectivity: &FeConnectivity,
     node_xyz: &[[f64; 3]],
@@ -1079,6 +1074,7 @@ fn intersect_element(
     p: [f64; 3],
     eps: f64,
     quad_mode: FeQuadMode,
+    quad_newton_max_iters: usize,
 ) -> Option<([u32; 4], [f64; 4])> {
     let (verts, len) = connectivity.cell_vertices(cell_idx);
     if len == 3 {
@@ -1096,9 +1092,16 @@ fn intersect_element(
         let v2 = node_xyz[verts[2] as usize];
         let v3 = node_xyz[verts[3] as usize];
         let w4 = match quad_mode {
-            FeQuadMode::Isoparametric => {
-                intersect_quad_isoparametric(v0, v1, v2, v3, centroid, p, eps)?
-            }
+            FeQuadMode::Isoparametric => intersect_quad_isoparametric(
+                v0,
+                v1,
+                v2,
+                v3,
+                centroid,
+                p,
+                eps,
+                quad_newton_max_iters,
+            )?,
             FeQuadMode::AtlasSubTriangles => {
                 intersect_quad_atlas_subtriangles(v0, v1, v2, v3, p, eps)?
             }
@@ -1354,6 +1357,29 @@ pub struct FePlan {
     pub(crate) stencil_w: Vec<[f64; 4]>,
 }
 
+fn validate_fe_tolerances(
+    epsilon: f64,
+    max_epsilon_attempts: usize,
+    quad_newton_max_iters: usize,
+) -> Result<()> {
+    if !epsilon.is_finite() || epsilon <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "FE epsilon must be finite and > 0.0, got {epsilon}"
+        )));
+    }
+    if max_epsilon_attempts == 0 {
+        return Err(FullposError::InvalidArgument(
+            "FE max_epsilon_attempts must be >= 1".to_string(),
+        ));
+    }
+    if quad_newton_max_iters == 0 {
+        return Err(FullposError::InvalidArgument(
+            "FE quad_newton_max_iters must be >= 1".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl FePlan {
     /// Build a compact [`FePlan`] projecting `(target_lats_rad, target_lons_rad)` onto `mesh`
     /// with optional coastal LSM (`src_lsm`, `tgt_lsm`) and [`FeOptions`].
@@ -1365,6 +1391,35 @@ impl FePlan {
         tgt_lsm: Option<&[bool]>,
         options: FeOptions,
     ) -> Result<Self> {
+        Self::build_with_tolerances(
+            mesh,
+            target_lats_rad,
+            target_lons_rad,
+            src_lsm,
+            tgt_lsm,
+            options,
+            runtime_config::fe_epsilon(),
+            runtime_config::fe_max_epsilon_attempts(),
+            runtime_config::fe_quad_newton_max_iters(),
+        )
+    }
+
+    /// Build a compact [`FePlan`] with explicit parametric edge tolerance and solver iteration caps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_tolerances(
+        mesh: &FeMesh,
+        target_lats_rad: &[f64],
+        target_lons_rad: &[f64],
+        source_lsm: Option<&[bool]>,
+        target_lsm: Option<&[bool]>,
+        options: FeOptions,
+        epsilon: f64,
+        max_epsilon_attempts: usize,
+        quad_newton_max_iters: usize,
+    ) -> Result<Self> {
+        validate_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
+        let src_lsm = source_lsm;
+        let tgt_lsm = target_lsm;
         let n_src = mesh.n_nodes();
         let n_tgt = target_lats_rad.len();
         if target_lons_rad.len() != n_tgt {
@@ -1536,7 +1591,7 @@ impl FePlan {
 
         let max_eps_attempts = match options.projection_fail {
             FeProjectionFail::IncreaseEpsilon | FeProjectionFail::NearestValid => {
-                MAX_FE_EPSILON_ATTEMPTS
+                max_epsilon_attempts
             }
             FeProjectionFail::MissingValue | FeProjectionFail::Error => 1,
         };
@@ -1585,8 +1640,9 @@ impl FePlan {
                             mesh_e,
                             cell_tree.point_xyz(cid),
                             p,
-                            DEFAULT_FE_EPSILON,
+                            epsilon,
                             options.quad_mode,
+                            quad_newton_max_iters,
                         ) {
                             hit = Some(res);
                             break;
@@ -1632,18 +1688,18 @@ impl FePlan {
                             }
 
                             if !s.filt_cands.is_empty() {
-                                // If `fast_exhausted`, attempt 0 (`DEFAULT_FE_EPSILON`) was already
+                                // If `fast_exhausted`, attempt 0 (`epsilon`) was already
                                 // tested in Stage 1 -> start at attempt 1 (`2 * eps`).
                                 let start_attempt = usize::from(fast_exhausted);
                                 let mut eps = if fast_exhausted {
-                                    DEFAULT_FE_EPSILON * 2.0
+                                    epsilon * 2.0
                                 } else {
-                                    DEFAULT_FE_EPSILON
+                                    epsilon
                                 };
                                 'retry: for attempt in start_attempt..max_eps_attempts {
                                     for &(tree_cid, _) in &s.filt_cands {
                                         // On attempt 0 (`!fast_exhausted`), skip cells already
-                                        // tested at `DEFAULT_FE_EPSILON` in Stage 1 (`<= 8` L1 cmps).
+                                        // tested at `epsilon` in Stage 1 (`<= 8` L1 cmps).
                                         if attempt == 0
                                             && s.fast_cands.iter().any(|&(fc, _)| fc == tree_cid)
                                         {
@@ -1663,6 +1719,7 @@ impl FePlan {
                                             p,
                                             eps,
                                             options.quad_mode,
+                                            quad_newton_max_iters,
                                         ) {
                                             hit = Some(res);
                                             break 'retry;
@@ -1741,14 +1798,15 @@ impl FePlan {
         };
 
         let (n_projected, n_missing, all_quads, all_tris) = if should_parallelize(n_tgt) {
+            let build_tile = runtime_config::fe_build_tile_size();
             let counts: Vec<(usize, usize, bool, bool)> = stencil_idx
-                .par_chunks_mut(FE_BUILD_TILE_SIZE)
-                .zip(stencil_w.par_chunks_mut(FE_BUILD_TILE_SIZE))
+                .par_chunks_mut(build_tile)
+                .zip(stencil_w.par_chunks_mut(build_tile))
                 .enumerate()
                 .map_init(
                     FeBuildScratch::default,
                     |scratch, (tile_id, (idx_tile, w_tile))| {
-                        project_tile(scratch, tile_id * FE_BUILD_TILE_SIZE, idx_tile, w_tile)
+                        project_tile(scratch, tile_id * build_tile, idx_tile, w_tile)
                     },
                 )
                 .collect::<Result<Vec<_>>>()?;
@@ -2169,7 +2227,8 @@ impl FePlan {
                     .max(1)
                     .div_ceil(nfields)
                     .max(1);
-                let tile = (self.n_tgt / target_tiles_per_field).clamp(512, FE_TARGET_TILE_SIZE);
+                let max_tile = runtime_config::fe_target_tile_size();
+                let tile = (self.n_tgt / target_tiles_per_field).clamp(512.min(max_tile), max_tile);
                 let n_tiles = self.n_tgt.div_ceil(tile);
                 let mut tasks: Vec<(&[T], usize, &mut [T])> = Vec::with_capacity(nfields * n_tiles);
                 for (src_f, out_f) in values
@@ -2251,6 +2310,9 @@ struct FeCacheKey {
     projection_fail: FeProjectionFail,
     lsm_adj_bits: u64,
     validate_mesh: bool,
+    epsilon_bits: u64,
+    max_epsilon_attempts: usize,
+    quad_newton_max_iters: usize,
 }
 
 fn fingerprint_targets256(lats: &[f64], lons: &[f64]) -> (Fingerprint, Fingerprint) {
@@ -2306,6 +2368,7 @@ fn fingerprint_lsm(src_lsm: Option<&[bool]>, tgt_lsm: Option<&[bool]>) -> Finger
 impl FeCacheKey {
     /// Note: omits `options.missing_mode` because missing-value handling is applied purely at
     /// evaluation time, letting callers switch `FeMissingMode` with 0 ms geometric plan reuse!
+    #[allow(clippy::too_many_arguments)]
     fn from_inputs(
         mesh: &FeMesh,
         target_lats_rad: &[f64],
@@ -2313,6 +2376,9 @@ impl FeCacheKey {
         src_lsm: Option<&[bool]>,
         tgt_lsm: Option<&[bool]>,
         options: FeOptions,
+        epsilon: f64,
+        max_epsilon_attempts: usize,
+        quad_newton_max_iters: usize,
     ) -> Self {
         let (mesh_fp_a, mesh_fp_b) = mesh.fingerprint256();
         let (tgt_fp_a, tgt_fp_b) = fingerprint_targets256(target_lats_rad, target_lons_rad);
@@ -2336,6 +2402,9 @@ impl FeCacheKey {
             projection_fail: options.projection_fail,
             lsm_adj_bits: adj_norm,
             validate_mesh: options.validate_mesh,
+            epsilon_bits: epsilon.to_bits(),
+            max_epsilon_attempts,
+            quad_newton_max_iters,
         }
     }
 }
@@ -2350,12 +2419,12 @@ pub struct FePlanCache {
 
 impl Default for FePlanCache {
     fn default() -> Self {
-        Self::with_capacity(DEFAULT_MAX_CACHED_FE_PLANS)
+        Self::with_capacity(runtime_config::fe_plan_cache_size())
     }
 }
 
 impl FePlanCache {
-    /// Create an empty cache with default capacity ([`DEFAULT_MAX_CACHED_FE_PLANS`]).
+    /// Create an empty cache with default capacity (`runtime_config::fe_plan_cache_size()`).
     pub fn new() -> Self {
         Self::default()
     }
@@ -2365,6 +2434,11 @@ impl FePlanCache {
         Self {
             cache: BoundedLruCache::new(max_entries),
         }
+    }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
     }
 
     /// Current number of cached plans.
@@ -2387,6 +2461,34 @@ impl FePlanCache {
         tgt_lsm: Option<&[bool]>,
         options: FeOptions,
     ) -> Result<Arc<FePlan>> {
+        self.get_or_build_with_tolerances(
+            mesh,
+            target_lats_rad,
+            target_lons_rad,
+            src_lsm,
+            tgt_lsm,
+            options,
+            runtime_config::fe_epsilon(),
+            runtime_config::fe_max_epsilon_attempts(),
+            runtime_config::fe_quad_newton_max_iters(),
+        )
+    }
+
+    /// Retrieve a cached [`FePlan`] or build and insert a new one with explicit tolerances.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_build_with_tolerances(
+        &self,
+        mesh: &FeMesh,
+        target_lats_rad: &[f64],
+        target_lons_rad: &[f64],
+        src_lsm: Option<&[bool]>,
+        tgt_lsm: Option<&[bool]>,
+        options: FeOptions,
+        epsilon: f64,
+        max_epsilon_attempts: usize,
+        quad_newton_max_iters: usize,
+    ) -> Result<Arc<FePlan>> {
+        validate_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
         let key = FeCacheKey::from_inputs(
             mesh,
             target_lats_rad,
@@ -2394,15 +2496,21 @@ impl FePlanCache {
             src_lsm,
             tgt_lsm,
             options,
+            epsilon,
+            max_epsilon_attempts,
+            quad_newton_max_iters,
         );
         self.cache.get_or_build_with(key, || {
-            FePlan::build(
+            FePlan::build_with_tolerances(
                 mesh,
                 target_lats_rad,
                 target_lons_rad,
                 src_lsm,
                 tgt_lsm,
                 options,
+                epsilon,
+                max_epsilon_attempts,
+                quad_newton_max_iters,
             )
         })
     }
@@ -2427,6 +2535,12 @@ pub fn clear_fe_caches() {
     }
 }
 
+pub(crate) fn sync_fe_cache_limit() {
+    if let Some(cache) = GLOBAL_FE_CACHE.get() {
+        cache.set_max_entries(runtime_config::fe_plan_cache_size());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // High-level cached entry points
 // ---------------------------------------------------------------------------
@@ -2441,13 +2555,45 @@ pub fn apply_fe_single<T: FullposFloat>(
     tgt_lsm: Option<&[bool]>,
     options: FeOptions,
 ) -> Result<Vec<T>> {
-    let plan = global_fe_cache().get_or_build(
+    apply_fe_single_with_tolerances(
+        values,
         mesh,
         target_lats_rad,
         target_lons_rad,
         src_lsm,
         tgt_lsm,
         options,
+        runtime_config::fe_epsilon(),
+        runtime_config::fe_max_epsilon_attempts(),
+        runtime_config::fe_quad_newton_max_iters(),
+    )
+}
+
+/// High-level cached FiniteElement interpolation for a single field `(n_src,) -> (n_tgt,)`
+/// with explicit parametric tolerances and quad Newton iteration cap.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_fe_single_with_tolerances<T: FullposFloat>(
+    values: &[T],
+    mesh: &FeMesh,
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    options: FeOptions,
+    epsilon: f64,
+    max_epsilon_attempts: usize,
+    quad_newton_max_iters: usize,
+) -> Result<Vec<T>> {
+    let plan = global_fe_cache().get_or_build_with_tolerances(
+        mesh,
+        target_lats_rad,
+        target_lons_rad,
+        src_lsm,
+        tgt_lsm,
+        options,
+        epsilon,
+        max_epsilon_attempts,
+        quad_newton_max_iters,
     )?;
     let mut out = vec![T::ZERO; plan.n_tgt()];
     plan.apply_single_into_with_mode(values, &mut out, options.missing_mode)?;
@@ -2467,13 +2613,47 @@ pub fn apply_fe_batch<T: FullposFloat>(
     tgt_lsm: Option<&[bool]>,
     options: FeOptions,
 ) -> Result<Vec<T>> {
-    let plan = global_fe_cache().get_or_build(
+    apply_fe_batch_with_tolerances(
+        values,
+        nfields,
         mesh,
         target_lats_rad,
         target_lons_rad,
         src_lsm,
         tgt_lsm,
         options,
+        runtime_config::fe_epsilon(),
+        runtime_config::fe_max_epsilon_attempts(),
+        runtime_config::fe_quad_newton_max_iters(),
+    )
+}
+
+/// High-level cached FiniteElement interpolation for a field-major batch
+/// `(nfields, n_src) -> (nfields, n_tgt)` with explicit parametric tolerances.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_fe_batch_with_tolerances<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    mesh: &FeMesh,
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    src_lsm: Option<&[bool]>,
+    tgt_lsm: Option<&[bool]>,
+    options: FeOptions,
+    epsilon: f64,
+    max_epsilon_attempts: usize,
+    quad_newton_max_iters: usize,
+) -> Result<Vec<T>> {
+    let plan = global_fe_cache().get_or_build_with_tolerances(
+        mesh,
+        target_lats_rad,
+        target_lons_rad,
+        src_lsm,
+        tgt_lsm,
+        options,
+        epsilon,
+        max_epsilon_attempts,
+        quad_newton_max_iters,
     )?;
     let total = nfields
         .checked_mul(plan.n_tgt())
@@ -3310,6 +3490,7 @@ mod tests {
                 qc,
                 p,
                 DEFAULT_FE_EPSILON,
+                runtime_config::fe_quad_newton_max_iters(),
             )
             .expect("direct 1000:1 rotated quad intersection must succeed");
             for (k, (&wg, &we)) in w_direct.iter().zip(&[w0, w1, w2, w3]).enumerate() {
@@ -3403,5 +3584,75 @@ mod tests {
             err_cached.is_err(),
             "apply_fe_batch must reject usize overflow cleanly"
         );
+    }
+
+    #[test]
+    fn fe_build_with_tolerances_and_cache_key_separation() {
+        let q_lats = vec![0.0_f64, 0.0, 0.2, 0.2];
+        let q_lons = vec![0.0_f64, 0.2, 0.2, 0.0];
+        let mesh = FeMesh::from_quads(q_lats, q_lons, vec![[0, 1, 2, 3]]).unwrap();
+        let t_lats = vec![0.1_f64, 0.15];
+        let t_lons = vec![0.1_f64, 0.05];
+        let opts = FeOptions::default();
+
+        assert!(FePlan::build_with_tolerances(
+            &mesh, &t_lats, &t_lons, None, None, opts, 0.0, 1, 1
+        )
+        .is_err());
+        assert!(FePlan::build_with_tolerances(
+            &mesh,
+            &t_lats,
+            &t_lons,
+            None,
+            None,
+            opts,
+            f64::NAN,
+            1,
+            1
+        )
+        .is_err());
+        assert!(FePlan::build_with_tolerances(
+            &mesh, &t_lats, &t_lons, None, None, opts, 1e-12, 0, 1
+        )
+        .is_err());
+        assert!(FePlan::build_with_tolerances(
+            &mesh, &t_lats, &t_lons, None, None, opts, 1e-12, 1, 0
+        )
+        .is_err());
+
+        let cache = FePlanCache::with_capacity(6);
+        let p_a1 = cache
+            .get_or_build_with_tolerances(&mesh, &t_lats, &t_lons, None, None, opts, 1e-15, 10, 12)
+            .unwrap();
+        let p_a2 = cache
+            .get_or_build_with_tolerances(&mesh, &t_lats, &t_lons, None, None, opts, 1e-15, 10, 12)
+            .unwrap();
+        assert!(Arc::ptr_eq(&p_a1, &p_a2));
+
+        let p_eps = cache
+            .get_or_build_with_tolerances(&mesh, &t_lats, &t_lons, None, None, opts, 1e-12, 10, 12)
+            .unwrap();
+        let p_att = cache
+            .get_or_build_with_tolerances(&mesh, &t_lats, &t_lons, None, None, opts, 1e-15, 4, 12)
+            .unwrap();
+        let p_iter = cache
+            .get_or_build_with_tolerances(&mesh, &t_lats, &t_lons, None, None, opts, 1e-15, 10, 6)
+            .unwrap();
+
+        assert!(!Arc::ptr_eq(&p_a1, &p_eps));
+        assert!(!Arc::ptr_eq(&p_a1, &p_att));
+        assert!(!Arc::ptr_eq(&p_a1, &p_iter));
+        assert_eq!(cache.len(), 4);
+
+        let vals = [1.0_f64, 2.0, 3.0, 4.0];
+        let single = apply_fe_single_with_tolerances(
+            &vals, &mesh, &t_lats, &t_lons, None, None, opts, 1e-13, 5, 8,
+        )
+        .unwrap();
+        let batch = apply_fe_batch_with_tolerances(
+            &vals, 1, &mesh, &t_lats, &t_lons, None, None, opts, 1e-13, 5, 8,
+        )
+        .unwrap();
+        assert_eq!(single, batch);
     }
 }

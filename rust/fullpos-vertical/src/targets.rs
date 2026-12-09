@@ -9,19 +9,18 @@
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpps.F90`
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpview.F90`
 
-use fullpos_core::constants::{RATM, RDTDZ1, RZTROP, TOPPRES};
+use fullpos_core::constants::{RATM, RDTDZ1, RZTROP};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::hydrostatic::{
     compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point_with,
     should_parallelize, validate_hybrid_ab, HybridTopPrefix, PP_PRESSURE_FLOOR,
 };
 use crate::pp_chain::{fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point_with_tc};
-
-/// Default column tile size for cache-resident Rayon parallel execution.
-pub(crate) const VERTICAL_TILE_COLS: usize = 256;
 
 /// Check whether source and target hybrid `(ak, bk)` coefficient vectors coincide identically
 /// (OpenIFS `CDCONF='M'` identity pass-through condition).
@@ -119,9 +118,10 @@ pub fn ppleta(ak: &[f64], bk: &[f64], ps: &[f64], eta_levels: &[f64]) -> Result<
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols * nout)
             .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk))?;
     } else {
         run_tile(0, &mut out)?;
     }
@@ -317,9 +317,10 @@ fn pplteta_impl<C: ThermoConstSource>(
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols * nout)
             .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk))?;
     } else {
         run_tile(0, &mut out)?;
     }
@@ -473,11 +474,12 @@ pub fn ppltp_full(
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         out_pres
-            .par_chunks_mut(VERTICAL_TILE_COLS * nout)
-            .zip(out_cp2d.par_chunks_mut(VERTICAL_TILE_COLS * nout))
+            .par_chunks_mut(tile_cols * nout)
+            .zip(out_cp2d.par_chunks_mut(tile_cols * nout))
             .enumerate()
-            .try_for_each(|(tile_idx, (pc, cc))| run_tile(tile_idx * VERTICAL_TILE_COLS, pc, cc))?;
+            .try_for_each(|(tile_idx, (pc, cc))| run_tile(tile_idx * tile_cols, pc, cc))?;
     } else {
         run_tile(0, &mut out_pres, &mut out_cp2d)?;
     }
@@ -843,9 +845,10 @@ fn fpps_raw_impl<C: ThermoConstSource>(
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols * nout)
             .enumerate()
-            .for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk));
+            .for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk));
     } else {
         run_tile(0, &mut out);
     }
@@ -869,7 +872,7 @@ pub fn fpps(
     height_levels_m: &[f64],
     above_sea: bool,
 ) -> Result<Vec<f64>> {
-    fpps_impl(
+    fpps_with_constants(
         temperature,
         specific_humidity,
         ncol,
@@ -880,7 +883,7 @@ pub fn fpps(
         orography_geopotential,
         height_levels_m,
         above_sea,
-        DefaultThermo,
+        &ThermodynamicConstants::default(),
     )
 }
 
@@ -900,7 +903,7 @@ pub fn fpps_with_constants(
     above_sea: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         fpps_impl(
             temperature,
             specific_humidity,
@@ -926,7 +929,7 @@ pub fn fpps_with_constants(
             orography_geopotential,
             height_levels_m,
             above_sea,
-            constants.into_custom()?,
+            constants.into_effective_custom()?,
         )
     }
 }
@@ -994,8 +997,10 @@ fn fpps_impl<C: ThermoConstSource>(
         vdelb[k] = bk[k + 1] - bk[k];
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= TOPPRES);
-    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, true)?;
+    let top_pressure = tc.top_pressure();
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, true)?;
     let rd = tc.rd();
     let rg = tc.g();
 
@@ -1023,6 +1028,7 @@ fn fpps_impl<C: ThermoConstSource>(
                 &vc,
                 ps[j],
                 has_zero_top,
+                top_pressure,
                 true,
                 &prefix,
                 &mut presh,
@@ -1072,9 +1078,10 @@ fn fpps_impl<C: ThermoConstSource>(
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols * nout)
             .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk))?;
     } else {
         run_tile(0, &mut out)?;
     }
@@ -1131,10 +1138,11 @@ pub fn fpview_weights(
 
     let mut out = vec![0.0_f64; ncol * nout];
     if should_parallelize(ncol * nout) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols * nout)
             .enumerate()
             .for_each(|(tile_idx, chunk)| {
-                let col_start = tile_idx * VERTICAL_TILE_COLS;
+                let col_start = tile_idx * tile_cols;
                 let tile_cols = chunk.len() / nout;
                 for local_j in 0..tile_cols {
                     let j = col_start + local_j;
@@ -1425,9 +1433,10 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
-        out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        out.par_chunks_mut(tile_cols * nout)
             .enumerate()
-            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * VERTICAL_TILE_COLS, chunk))?;
+            .try_for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk))?;
     } else {
         run_tile(0, &mut out)?;
     }

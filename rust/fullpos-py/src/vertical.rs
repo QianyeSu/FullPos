@@ -17,10 +17,10 @@ use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, borrow_1d_or_2d, borrow_2d_c, borrow_float_1d, borrow_float_2d_c,
     borrow_float_2d_c_checked, borrow_float_nd_c, borrow_opt_2d_c_checked,
-    borrow_opt_float_2d_c_checked, check_shape_2d, into_c_pyarray2, into_pyarray1,
-    into_pyarray_float_1d, into_pyarray_float_2d, into_pyarray_float_dyn, is_f32_ndarray,
-    is_f32_ndim, value_err, Buf1D, Buf1Or2D, Buf2D, FloatBuf1D, FloatBuf2D, FloatSlice,
-    OwnedFloatVec,
+    borrow_opt_float_2d_c_checked, check_shape_2d, extract_mapping_items, extract_opt_f64,
+    into_c_pyarray2, into_pyarray1, into_pyarray_float_1d, into_pyarray_float_2d,
+    into_pyarray_float_dyn, is_auto_str, is_f32_ndarray, is_f32_ndim, unknown_key_err, value_err,
+    Buf1D, Buf1Or2D, Buf2D, FloatBuf1D, FloatBuf2D, FloatSlice, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -1674,11 +1674,124 @@ fn seapre_level_search<'py>(
     }
 }
 
+const TROPOPAUSE_CONFIG_FIELDS: [&str; 9] = [
+    "wmo_lapse_rate",
+    "wmo_p_min_pa",
+    "wmo_p_max_pa",
+    "wmo_check_depth_m",
+    "troplev_n2_threshold",
+    "troplev_p_min_pa",
+    "troplev_p_max_pa",
+    "troplev_q_min",
+    "troplev_q_lower",
+];
+
+#[inline(never)]
+fn tropopause_config_from_opt(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<fullpos_vertical::TropopauseConfig> {
+    let def = fullpos_vertical::TropopauseConfig::default();
+    let Some(val) = obj else {
+        return Ok(def);
+    };
+    if val.is_none() || is_auto_str(val) {
+        return Ok(def);
+    }
+    let items = extract_mapping_items(py, val, "TropopauseConfig")?;
+    let mut cfg = def;
+    for (k, v) in items {
+        match k.as_str() {
+            "wmo_lapse_rate" => {
+                cfg.wmo_lapse_rate =
+                    extract_opt_f64(Some(&v), "wmo_lapse_rate")?.unwrap_or(def.wmo_lapse_rate);
+            }
+            "wmo_p_min_pa" => {
+                cfg.wmo_p_min_pa =
+                    extract_opt_f64(Some(&v), "wmo_p_min_pa")?.unwrap_or(def.wmo_p_min_pa);
+            }
+            "wmo_p_max_pa" => {
+                cfg.wmo_p_max_pa =
+                    extract_opt_f64(Some(&v), "wmo_p_max_pa")?.unwrap_or(def.wmo_p_max_pa);
+            }
+            "wmo_check_depth_m" => {
+                cfg.wmo_check_depth_m = extract_opt_f64(Some(&v), "wmo_check_depth_m")?
+                    .unwrap_or(def.wmo_check_depth_m);
+            }
+            "troplev_n2_threshold" => {
+                cfg.troplev_n2_threshold = extract_opt_f64(Some(&v), "troplev_n2_threshold")?
+                    .unwrap_or(def.troplev_n2_threshold);
+            }
+            "troplev_p_min_pa" => {
+                cfg.troplev_p_min_pa =
+                    extract_opt_f64(Some(&v), "troplev_p_min_pa")?.unwrap_or(def.troplev_p_min_pa);
+            }
+            "troplev_p_max_pa" => {
+                cfg.troplev_p_max_pa =
+                    extract_opt_f64(Some(&v), "troplev_p_max_pa")?.unwrap_or(def.troplev_p_max_pa);
+            }
+            "troplev_q_min" => {
+                cfg.troplev_q_min =
+                    extract_opt_f64(Some(&v), "troplev_q_min")?.unwrap_or(def.troplev_q_min);
+            }
+            "troplev_q_lower" => {
+                cfg.troplev_q_lower =
+                    extract_opt_f64(Some(&v), "troplev_q_lower")?.unwrap_or(def.troplev_q_lower);
+            }
+            _ => {
+                return Err(unknown_key_err(
+                    "TropopauseConfig",
+                    &k,
+                    &TROPOPAUSE_CONFIG_FIELDS,
+                ));
+            }
+        }
+    }
+    cfg.validate().map_err(error_to_py)?;
+    Ok(cfg)
+}
+
+const CAPE_BOUNDS_FIELDS: [&str; 5] = ["t_min", "t_max", "q_min", "q_max", "min_deriv"];
+
+#[inline(never)]
+fn cape_bounds_from_opt(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<fullpos_vertical::CapeBounds> {
+    let def = fullpos_vertical::CapeBounds::from_runtime_config();
+    let Some(val) = obj else {
+        def.validate().map_err(error_to_py)?;
+        return Ok(def);
+    };
+    if val.is_none() || is_auto_str(val) {
+        def.validate().map_err(error_to_py)?;
+        return Ok(def);
+    }
+    let items = extract_mapping_items(py, val, "CapeBounds")?;
+    let mut bounds = def;
+    for (k, v) in items {
+        match k.as_str() {
+            "t_min" => bounds.t_min = extract_opt_f64(Some(&v), "t_min")?.unwrap_or(def.t_min),
+            "t_max" => bounds.t_max = extract_opt_f64(Some(&v), "t_max")?.unwrap_or(def.t_max),
+            "q_min" => bounds.q_min = extract_opt_f64(Some(&v), "q_min")?.unwrap_or(def.q_min),
+            "q_max" => bounds.q_max = extract_opt_f64(Some(&v), "q_max")?.unwrap_or(def.q_max),
+            "min_deriv" => {
+                bounds.min_deriv = extract_opt_f64(Some(&v), "min_deriv")?.unwrap_or(def.min_deriv);
+            }
+            _ => {
+                return Err(unknown_key_err("CapeBounds", &k, &CAPE_BOUNDS_FIELDS));
+            }
+        }
+    }
+    bounds.validate().map_err(error_to_py)?;
+    Ok(bounds)
+}
+
 /// Diagnose tropopause (`mode=0` OpenIFS `TROPLEV` thermal, `mode=1` `TROPLEV` humidity, `mode=2` WMO 2 K/km).
 ///
 /// Returns `(level_index [int32], pressure, temperature, geopotential_or_None)`.
 #[pyfunction]
-#[pyo3(signature = (temperature, pressure=None, ak=None, bk=None, ps=None, specific_humidity=None, orography_geopotential=None, geopotential=None, mode=0, constants=None))]
+#[pyo3(signature = (temperature, pressure=None, ak=None, bk=None, ps=None, specific_humidity=None, orography_geopotential=None, geopotential=None, mode=0, constants=None, config=None))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn diagnose_tropopause_pressure<'py>(
     py: Python<'py>,
@@ -1692,6 +1805,7 @@ fn diagnose_tropopause_pressure<'py>(
     geopotential: Option<&Bound<'py, PyAny>>,
     mode: u8,
     constants: Option<&Bound<'py, PyAny>>,
+    config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -1699,6 +1813,7 @@ fn diagnose_tropopause_pressure<'py>(
     Option<Bound<'py, PyAny>>,
 )> {
     let tc_opt = extract_constants(py, constants)?;
+    let trop_cfg = tropopause_config_from_opt(py, config)?;
     let has_hybrid =
         check_pressure_or_hybrid_flag(pressure, ak, bk, ps, "diagnose_tropopause_pressure")?;
     let use_f32 = is_f32_ndim(py, temperature, 2) && is_f32_opt_ndim(py, specific_humidity, 2);
@@ -1718,13 +1833,20 @@ fn diagnose_tropopause_pressure<'py>(
             (ncol, nlev),
             use_f32,
         )?;
-        dispatch_trop_result!(py, use_f32, t_b, q_b, |t_s, q_s| match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::diagnose_tropopause_hybrid_with_constants(
-                t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, mode, tc,
-            ),
-            None => fullpos_vertical::diagnose_tropopause_hybrid(
-                t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, mode,
-            ),
+        dispatch_trop_result!(py, use_f32, t_b, q_b, |t_s, q_s| {
+            fullpos_vertical::diagnose_tropopause_hybrid_with_config(
+                t_s,
+                q_s,
+                ncol,
+                nlev,
+                ak_s,
+                bk_s,
+                ps_s,
+                orog_s,
+                mode,
+                tc_opt.as_ref(),
+                &trop_cfg,
+            )
         })
     } else {
         let (p_is_1d, d0, d1, p_buf) = extract_pressure_1d_or_2d(py, pressure.unwrap())?;
@@ -1747,13 +1869,19 @@ fn diagnose_tropopause_pressure<'py>(
             check_shape_2d((ncol, nlev), gb.shape(), "geopotential")?;
         }
         let g_s = g_b.as_ref().map(Buf2D::as_slice);
-        dispatch_trop_result!(py, use_f32, t_b, q_b, |t_s, q_s| match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::diagnose_tropopause_pressure_with_constants(
-                t_s, q_s, p_s, g_s, ncol, nlev, p_is_1d, mode, tc,
-            ),
-            None => fullpos_vertical::diagnose_tropopause_pressure(
-                t_s, q_s, p_s, g_s, ncol, nlev, p_is_1d, mode,
-            ),
+        dispatch_trop_result!(py, use_f32, t_b, q_b, |t_s, q_s| {
+            fullpos_vertical::diagnose_tropopause_pressure_with_config(
+                t_s,
+                q_s,
+                p_s,
+                g_s,
+                ncol,
+                nlev,
+                p_is_1d,
+                mode,
+                tc_opt.as_ref(),
+                &trop_cfg,
+            )
         })
     };
     Ok(pack_tropopause_tuple(py, idx, p_out, t_out, g_out))
@@ -2183,7 +2311,8 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
     p_cls=None,
     rh_cls=None,
     klevst=None,
-    constants=None
+    constants=None,
+    bounds=None
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn diagnose_cape_cin<'py>(
@@ -2212,6 +2341,7 @@ fn diagnose_cape_cin<'py>(
     rh_cls: Option<&Bound<'py, PyAny>>,
     klevst: Option<i32>,
     constants: Option<&Bound<'py, PyAny>>,
+    bounds: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -2225,6 +2355,7 @@ fn diagnose_cape_cin<'py>(
     Bound<'py, PyAny>,
 )> {
     let tc_opt = extract_constants(py, constants)?;
+    let cape_bounds = cape_bounds_from_opt(py, bounds)?;
     let has_hybrid = check_pressure_or_hybrid_flag(pressure, ak, bk, ps, "diagnose_cape_cin")?;
 
     let cfg = fullpos_vertical::CapeConfig {
@@ -2289,14 +2420,19 @@ fn diagnose_cape_cin<'py>(
             use_f32,
         )?;
         Ok(dispatch_cape_result!(py, use_f32, t_b, q_b, |t_s, q_s| {
-            match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::fpcica_hybrid_with_constants(
-                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, cls_slices, &cfg, tc,
-                ),
-                None => fullpos_vertical::fpcica_hybrid(
-                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, cls_slices, &cfg,
-                ),
-            }
+            fullpos_vertical::fpcica_hybrid_with_config_and_bounds(
+                t_s,
+                q_s,
+                ncol,
+                nlev,
+                ak_s,
+                bk_s,
+                ps_s,
+                cls_slices,
+                &cfg,
+                tc_opt.as_ref(),
+                &cape_bounds,
+            )
         }))
     } else {
         let (p_is_1d, d0, d1, p_buf) = extract_pressure_1d_or_2d(py, pressure.unwrap())?;
@@ -2312,19 +2448,31 @@ fn diagnose_cape_cin<'py>(
         )?;
         check_pressure_1d_or_2d(p_is_1d, d0, d1, ncol, nlev)?;
         Ok(dispatch_cape_result!(py, use_f32, t_b, q_b, |t_s, q_s| {
-            match (klevst, tc_opt.as_ref()) {
-                (Some(k), Some(tc)) => fullpos_vertical::fpcincape_with_constants(
-                    t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg, tc,
+            match klevst {
+                Some(k) => fullpos_vertical::fpcincape_with_config_and_bounds(
+                    t_s,
+                    q_s,
+                    p_s,
+                    ncol,
+                    nlev,
+                    p_is_1d,
+                    k,
+                    &cfg,
+                    tc_opt.as_ref(),
+                    &cape_bounds,
                 ),
-                (Some(k), None) => {
-                    fullpos_vertical::fpcincape(t_s, q_s, p_s, ncol, nlev, p_is_1d, k, &cfg)
-                }
-                (None, Some(tc)) => fullpos_vertical::fpcica_with_constants(
-                    t_s, q_s, p_s, ncol, nlev, p_is_1d, cls_slices, &cfg, tc,
+                None => fullpos_vertical::fpcica_with_config_and_bounds(
+                    t_s,
+                    q_s,
+                    p_s,
+                    ncol,
+                    nlev,
+                    p_is_1d,
+                    cls_slices,
+                    &cfg,
+                    tc_opt.as_ref(),
+                    &cape_bounds,
                 ),
-                (None, None) => {
-                    fullpos_vertical::fpcica(t_s, q_s, p_s, ncol, nlev, p_is_1d, cls_slices, &cfg)
-                }
             }
         }))
     }
@@ -2351,7 +2499,8 @@ fn diagnose_cape_cin<'py>(
     storm_motion_height_m=6000.0,
     storm_u=None,
     storm_v=None,
-    constants=None
+    constants=None,
+    storm_deviation=7.5
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_srh<'py>(
@@ -2373,7 +2522,13 @@ fn diagnose_srh<'py>(
     storm_u: Option<&Bound<'py, PyAny>>,
     storm_v: Option<&Bound<'py, PyAny>>,
     constants: Option<&Bound<'py, PyAny>>,
+    storm_deviation: f64,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    if !storm_deviation.is_finite() || storm_deviation < 0.0 {
+        return Err(value_err(format!(
+            "storm_deviation must be finite and >= 0.0, got {storm_deviation}"
+        )));
+    }
     let tc_opt = extract_constants(py, constants)?;
     let mode = match storm_motion.trim().to_ascii_lowercase().as_str() {
         "fpstrmm" | "mean" | "openifs" => fullpos_vertical::StormMotionMode::Fpstrmm {
@@ -2440,8 +2595,8 @@ fn diagnose_srh<'py>(
                 t_b.as_slice().as_f32(),
                 opt_2d_f32(&q_b),
             );
-            let res = detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::diagnose_srh_hybrid_with_constants(
+            let res = detach_scoped(py, || {
+                fullpos_vertical::diagnose_srh_hybrid_with_options(
                     u_s,
                     v_s,
                     t_s,
@@ -2456,24 +2611,9 @@ fn diagnose_srh<'py>(
                     mode,
                     su_s,
                     sv_s,
-                    tc,
-                ),
-                None => fullpos_vertical::diagnose_srh_hybrid(
-                    u_s,
-                    v_s,
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    top_height_m,
-                    mode,
-                    su_s,
-                    sv_s,
-                ),
+                    tc_opt.as_ref(),
+                    storm_deviation,
+                )
             })
             .map_err(error_to_py)?;
             (
@@ -2488,8 +2628,8 @@ fn diagnose_srh<'py>(
                 t_b.as_slice().as_f64(),
                 opt_2d_f64(&q_b),
             );
-            let res = detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::diagnose_srh_hybrid_with_constants(
+            let res = detach_scoped(py, || {
+                fullpos_vertical::diagnose_srh_hybrid_with_options(
                     u_s,
                     v_s,
                     t_s,
@@ -2504,24 +2644,9 @@ fn diagnose_srh<'py>(
                     mode,
                     su_s,
                     sv_s,
-                    tc,
-                ),
-                None => fullpos_vertical::diagnose_srh_hybrid(
-                    u_s,
-                    v_s,
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    top_height_m,
-                    mode,
-                    su_s,
-                    sv_s,
-                ),
+                    tc_opt.as_ref(),
+                    storm_deviation,
+                )
             })
             .map_err(error_to_py)?;
             (
@@ -2544,8 +2669,8 @@ fn diagnose_srh<'py>(
         check_shape_2d((ncol, nlev), (gn, gl), "geopotential")?;
         if use_f32 {
             let (u_s, v_s) = (u_b.as_slice().as_f32(), v_b.as_slice().as_f32());
-            let res = detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::diagnose_srh_geopotential_with_constants(
+            let res = detach_scoped(py, || {
+                fullpos_vertical::diagnose_srh_geopotential_with_options(
                     u_s,
                     v_s,
                     g_s,
@@ -2558,22 +2683,9 @@ fn diagnose_srh<'py>(
                     mode,
                     su_s,
                     sv_s,
-                    tc,
-                ),
-                None => fullpos_vertical::diagnose_srh_geopotential(
-                    u_s,
-                    v_s,
-                    g_s,
-                    orog_s,
-                    p_s,
-                    dp_s,
-                    ncol,
-                    nlev,
-                    top_height_m,
-                    mode,
-                    su_s,
-                    sv_s,
-                ),
+                    tc_opt.as_ref(),
+                    storm_deviation,
+                )
             })
             .map_err(error_to_py)?;
             (
@@ -2583,8 +2695,8 @@ fn diagnose_srh<'py>(
             )
         } else {
             let (u_s, v_s) = (u_b.as_slice().as_f64(), v_b.as_slice().as_f64());
-            let res = detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::diagnose_srh_geopotential_with_constants(
+            let res = detach_scoped(py, || {
+                fullpos_vertical::diagnose_srh_geopotential_with_options(
                     u_s,
                     v_s,
                     g_s,
@@ -2597,22 +2709,9 @@ fn diagnose_srh<'py>(
                     mode,
                     su_s,
                     sv_s,
-                    tc,
-                ),
-                None => fullpos_vertical::diagnose_srh_geopotential(
-                    u_s,
-                    v_s,
-                    g_s,
-                    orog_s,
-                    p_s,
-                    dp_s,
-                    ncol,
-                    nlev,
-                    top_height_m,
-                    mode,
-                    su_s,
-                    sv_s,
-                ),
+                    tc_opt.as_ref(),
+                    storm_deviation,
+                )
             })
             .map_err(error_to_py)?;
             (

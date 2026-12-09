@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-09
+
+### Added
+- **Configurable `PlannerPolicy` for dynamic resource planning (#94)**: exposed `PlannerPolicy` (immutable dataclass with `.replace()`, `.to_dict()`, `.from_mapping()`, and zero-config `None` / `"auto"` defaults across `plan_stream_regrid`, `plan_worker_pool`, `plan_vertical_chunk_levels`, `stream_regrid`, `regrid_zarr`, and `.fp` accessors), exposing the headroom fraction (`0.70`), low-RAM host clamping threshold (`32 GiB`), worker min budget (`64 MiB`), RSS governor spike/backoff/growth ratios, hysteresis, step bounds, and GPU/shared-storage sizing knobs without wheel recompilation.
+- **Process-wide `RuntimeConfig` & cache capacity governance (#94)**: added `RuntimeConfig`, `get_runtime_config()`, `set_runtime_config()`, `reset_runtime_config()`, and `runtime_config()` context manager alongside `FULLPOS_*` environment variable initialization for all internal plan/thread-pool LRU capacities, FCT/tile/scratch limits, and numerical geometry tolerances (evicting excess cache entries immediately on capacity reduction), plus `clear_caches(include_thread_pools=...)`.
+- **Exposed diagnostic, FE, & `top_pressure` parameters (#94)**: added `ThermodynamicConstants.top_pressure` (`TOPPRES` default `0.1 Pa`), `TropopauseConfig` (`lapse_rate`), `CapeBounds` (`t_min`, `t_max`, `q_min`, `q_max`, `min_deriv`), `PtypeThresholds` (`t_melt`, warm-nose / refreezing energy thresholds), `diagnose_srh(..., storm_deviation=7.5)`, `diagnose_wind_gust(..., von_karman=0.4)`, streaming `lapse_rate`/`t_melt`/`warm_nose_offset` kwargs, and FE Newton/tolerance parameters (`epsilon`, `max_epsilon_attempts`, `quad_newton_max_iters`) on `fe_interpolate` / `Regridder(..., method="fe")`.
+
+### Performance
+- **Zero-overhead fast-path preservation (#94)**: kept default zero-config hot paths bit-identical via zero-sized `DefaultCapeBounds` / `DefaultPtypeThresholds` trait dispatch, restored inline 4-ring `FtinvTileScratch` buffers, and preserved compile-time `TOPPRES` constant folding on `DefaultThermo` (paired `--release` benchmarks within `[-1.93%, +0.67%]` across all 14 kernels; `manylinux_x86_64` wheel delta `+77.80 KiB`).
+
 ## [0.4.0] - 2026-12-09
 
 ### Added
@@ -67,7 +77,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial standalone pure-Rust OpenIFS CY49R1 `FULLPOS` & `ecTrans` release**: shipped zero-dependency binary wheels (`fullpos-core`, `fullpos-horizontal`, `fullpos-spectral`, `fullpos-vertical`, `fullpos-py`) eliminating `gfortran`, `libopenblas`, `libfftw`, `FIAT`, `ecTrans`, and MPI runtime linkage while delivering 10×–62× speedups and up to 94.8% peak `VmHWM` reduction against legacy Fortran baselines.
 
-[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/QianyeSu/FullPos/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/QianyeSu/FullPos/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/QianyeSu/FullPos/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/QianyeSu/FullPos/compare/v0.2.0...v0.2.1

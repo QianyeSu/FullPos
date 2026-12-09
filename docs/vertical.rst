@@ -523,17 +523,24 @@ supports ``formulation="coupled" | "atmospheric" | "classic"`` together with
        enthalpy_reference_temp=273.15,
    )
 
-Runtime ``ThermodynamicConstants``
-----------------------------------
+Runtime ``ThermodynamicConstants`` & Configurable Thresholds
+------------------------------------------------------------
 
 All vertical kernels and streaming accumulators accept an optional
 ``constants=`` parameter (:class:`~fullpos.ThermodynamicConstants` or a
 mapping of field overrides). It defaults bit-for-bit to OpenIFS CY49R1
 ``YOMCST`` (``rd``, ``rv``, ``retv = rv/rd - 1``, ``g = 9.80665``, ``cp_dry``,
-``cp_vapor``, ``c_liquid``, ``lv``, ``t_ref = 273.16``, derived ``rkappa =
-rd / cp_dry``) with zero overhead on the default fast path, and supports
-``.replace(...)``, ``.to_dict()``, ``.overrides()``, ``.is_default``, and
-automatic CF ``history`` provenance when overrides are active.
+``cp_vapor``, ``c_liquid``, ``lv``, ``t_ref = 273.16``, ``top_pressure = 0.1``,
+derived ``rkappa = rd / cp_dry``) with zero overhead on the default fast path,
+and supports ``.replace(...)``, ``.to_dict()``, ``.overrides()``,
+``.is_default``, and automatic CF ``history`` provenance when overrides are
+active. Diagnostic criteria are also configurable via
+:class:`~fullpos.TropopauseConfig` (``config=`` on :func:`diagnose_tropopause`),
+:class:`~fullpos.CapeBounds` (``bounds=`` on :func:`diagnose_cape_cin`),
+:class:`~fullpos.PtypeThresholds` (``thresholds=`` on
+:func:`diagnose_precipitation_type`), ``diagnose_srh(..., storm_deviation=...)``,
+``diagnose_wind_gust(..., von_karman=...)``, and streaming threshold arguments
+(defaulting to ``None`` / ``"auto"``).
 
 .. code-block:: python
 

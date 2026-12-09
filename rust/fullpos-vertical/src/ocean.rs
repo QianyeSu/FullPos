@@ -27,7 +27,6 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::pp_chain::should_parallelize;
-use crate::targets::VERTICAL_TILE_COLS;
 
 /// Seawater equation of state for [`ocean_potential_density`] / [`ocean_potential_density_typed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1232,9 +1231,10 @@ pub fn ocean_vertical_interp_depth_strided<T: FullposFloat>(
         };
 
         if should_parallelize(ncol * nlev.max(nout)) {
-            out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+            out.par_chunks_mut(vertical_tile * nout)
                 .enumerate()
-                .try_for_each(|(ti, chunk)| run_tile(ti * VERTICAL_TILE_COLS, chunk))?;
+                .try_for_each(|(ti, chunk)| run_tile(ti * vertical_tile, chunk))?;
         } else {
             run_tile(0, &mut out)?;
         }
@@ -1242,7 +1242,8 @@ pub fn ocean_vertical_interp_depth_strided<T: FullposFloat>(
     }
 
     // General strided path: `(n_outer, nlev, n_inner)` with L1/L2 column-tile gather/scatter.
-    let n_tiles_inner = n_inner.div_ceil(VERTICAL_TILE_COLS);
+    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
     let total_tiles = n_outer * n_tiles_inner;
     let out_ptr = DisjointMutPtr(out.as_mut_ptr());
 
@@ -1255,26 +1256,26 @@ pub fn ocean_vertical_interp_depth_strided<T: FullposFloat>(
     }
 
     let make_bufs = || TileBufs {
-        val_tile: vec![0.0; VERTICAL_TILE_COLS * nlev],
+        val_tile: vec![0.0; vertical_tile * nlev],
         sz_tile: if uniform_src_z.is_empty() {
-            vec![0.0; VERTICAL_TILE_COLS * nlev]
+            vec![0.0; vertical_tile * nlev]
         } else {
             Vec::new()
         },
         dz_tile: if uniform_dst_z.is_empty() {
-            vec![0.0; VERTICAL_TILE_COLS * nout]
+            vec![0.0; vertical_tile * nout]
         } else {
             Vec::new()
         },
-        out_tile: vec![0.0; VERTICAL_TILE_COLS * nout],
+        out_tile: vec![0.0; vertical_tile * nout],
         scratch: DepthColScratch::new(nlev),
     };
 
     let run_strided_tile = |bufs: &mut TileBufs, task_idx: usize| -> Result<()> {
         let outer = task_idx / n_tiles_inner;
         let ti = task_idx % n_tiles_inner;
-        let col_start = ti * VERTICAL_TILE_COLS;
-        let tile_len = (n_inner - col_start).min(VERTICAL_TILE_COLS);
+        let col_start = ti * vertical_tile;
+        let tile_len = (n_inner - col_start).min(vertical_tile);
 
         StridedLayout::Full3D(values).gather_tile(
             outer,
@@ -1674,16 +1675,18 @@ pub fn ocean_conservative_remap_depth_strided<T: FullposFloat>(
         };
 
         if should_parallelize(ncol * nlev.max(nout)) {
-            out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+            out.par_chunks_mut(vertical_tile * nout)
                 .enumerate()
-                .try_for_each(|(ti, chunk)| run_tile(ti * VERTICAL_TILE_COLS, chunk))?;
+                .try_for_each(|(ti, chunk)| run_tile(ti * vertical_tile, chunk))?;
         } else {
             run_tile(0, &mut out)?;
         }
         return Ok(out);
     }
 
-    let n_tiles_inner = n_inner.div_ceil(VERTICAL_TILE_COLS);
+    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
     let total_tiles = n_outer * n_tiles_inner;
     let out_ptr = DisjointMutPtr(out.as_mut_ptr());
 
@@ -1698,18 +1701,18 @@ pub fn ocean_conservative_remap_depth_strided<T: FullposFloat>(
     }
 
     let make_bufs = || ConsBufs {
-        val_tile: vec![0.0; VERTICAL_TILE_COLS * nlev],
+        val_tile: vec![0.0; vertical_tile * nlev],
         se_tile: if uniform_src_e.is_empty() {
-            vec![0.0; VERTICAL_TILE_COLS * (nlev + 1)]
+            vec![0.0; vertical_tile * (nlev + 1)]
         } else {
             Vec::new()
         },
         de_tile: if uniform_dst_e.is_empty() {
-            vec![0.0; VERTICAL_TILE_COLS * (nout + 1)]
+            vec![0.0; vertical_tile * (nout + 1)]
         } else {
             Vec::new()
         },
-        out_tile: vec![0.0; VERTICAL_TILE_COLS * nout],
+        out_tile: vec![0.0; vertical_tile * nout],
         src_a: Vec::with_capacity(nlev),
         src_b: Vec::with_capacity(nlev),
         src_val: Vec::with_capacity(nlev),
@@ -1718,8 +1721,8 @@ pub fn ocean_conservative_remap_depth_strided<T: FullposFloat>(
     let run_tile = |bufs: &mut ConsBufs, task_idx: usize| -> Result<()> {
         let outer = task_idx / n_tiles_inner;
         let ti = task_idx % n_tiles_inner;
-        let col_start = ti * VERTICAL_TILE_COLS;
-        let tile_len = (n_inner - col_start).min(VERTICAL_TILE_COLS);
+        let col_start = ti * vertical_tile;
+        let tile_len = (n_inner - col_start).min(vertical_tile);
 
         StridedLayout::Full3D(values).gather_tile(
             outer,
@@ -2015,24 +2018,26 @@ pub fn ocean_sigma_to_depth_strided<T: FullposFloat>(
             }
         };
         if should_parallelize(n_outer * ns) {
-            out.par_chunks_mut(VERTICAL_TILE_COLS * ns)
+            let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+            out.par_chunks_mut(vertical_tile * ns)
                 .enumerate()
-                .for_each(|(ti, chunk)| run_tile(ti * VERTICAL_TILE_COLS, chunk));
+                .for_each(|(ti, chunk)| run_tile(ti * vertical_tile, chunk));
         } else {
             run_tile(0, &mut out);
         }
         return Ok(out);
     }
 
-    let n_tiles_inner = n_inner.div_ceil(VERTICAL_TILE_COLS);
+    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
     let total_tiles = n_outer * n_tiles_inner;
     let out_ptr = DisjointMutPtr(out.as_mut_ptr());
 
     let run_tile = |z_tile: &mut Vec<f64>, task_idx: usize| {
         let outer = task_idx / n_tiles_inner;
         let ti = task_idx % n_tiles_inner;
-        let col_start = ti * VERTICAL_TILE_COLS;
-        let tile_len = (n_inner - col_start).min(VERTICAL_TILE_COLS);
+        let col_start = ti * vertical_tile;
+        let tile_len = (n_inner - col_start).min(vertical_tile);
         for lj in 0..tile_len {
             let h = bathymetry.get_f64(outer, col_start + lj, n_inner);
             let zeta = ssh
@@ -2065,9 +2070,9 @@ pub fn ocean_sigma_to_depth_strided<T: FullposFloat>(
     if should_parallelize(n_outer * n_inner * ns) {
         (0..total_tiles)
             .into_par_iter()
-            .for_each_init(|| vec![0.0_f64; VERTICAL_TILE_COLS * ns], run_tile);
+            .for_each_init(|| vec![0.0_f64; vertical_tile * ns], run_tile);
     } else {
-        let mut z_tile = vec![0.0_f64; VERTICAL_TILE_COLS * ns];
+        let mut z_tile = vec![0.0_f64; vertical_tile * ns];
         for task_idx in 0..total_tiles {
             run_tile(&mut z_tile, task_idx);
         }
@@ -2146,9 +2151,10 @@ pub fn ocean_vertical_interp_sigma_strided<T: FullposFloat>(
 
     let mut out = vec![T::ZERO; n_outer * nout * n_inner];
 
-    let n_tiles_inner = n_inner.div_ceil(VERTICAL_TILE_COLS);
+    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
     let total_tiles = if n_inner == 1 {
-        n_outer.div_ceil(VERTICAL_TILE_COLS)
+        n_outer.div_ceil(vertical_tile)
     } else {
         n_outer * n_tiles_inner
     };
@@ -2166,14 +2172,14 @@ pub fn ocean_vertical_interp_sigma_strided<T: FullposFloat>(
     }
 
     let make_bufs = || SigmaBufs {
-        val_tile: vec![0.0; VERTICAL_TILE_COLS * nlev],
+        val_tile: vec![0.0; vertical_tile * nlev],
         sz_tile: if uniform_src_z.is_empty() {
-            vec![0.0; VERTICAL_TILE_COLS * src_z_len]
+            vec![0.0; vertical_tile * src_z_len]
         } else {
             Vec::new()
         },
         dz_col: vec![0.0; ns],
-        out_tile: vec![0.0; VERTICAL_TILE_COLS * nout],
+        out_tile: vec![0.0; vertical_tile * nout],
         depth_scratch: DepthColScratch::new(nlev),
         src_a: Vec::with_capacity(nlev),
         src_b: Vec::with_capacity(nlev),
@@ -2182,8 +2188,8 @@ pub fn ocean_vertical_interp_sigma_strided<T: FullposFloat>(
 
     let run_tile = |bufs: &mut SigmaBufs, task_idx: usize| -> Result<()> {
         if n_inner == 1 {
-            let col_start = task_idx * VERTICAL_TILE_COLS;
-            let tile_len = (n_outer - col_start).min(VERTICAL_TILE_COLS);
+            let col_start = task_idx * vertical_tile;
+            let tile_len = (n_outer - col_start).min(vertical_tile);
             for lj in 0..tile_len {
                 let j = col_start + lj;
                 let v_row = &values[j * nlev..(j + 1) * nlev];
@@ -2262,8 +2268,8 @@ pub fn ocean_vertical_interp_sigma_strided<T: FullposFloat>(
 
         let outer = task_idx / n_tiles_inner;
         let ti = task_idx % n_tiles_inner;
-        let col_start = ti * VERTICAL_TILE_COLS;
-        let tile_len = (n_inner - col_start).min(VERTICAL_TILE_COLS);
+        let col_start = ti * vertical_tile;
+        let tile_len = (n_inner - col_start).min(vertical_tile);
 
         StridedLayout::Full3D(values).gather_tile(
             outer,
@@ -2978,16 +2984,18 @@ pub fn ocean_vertical_interp_isopycnal_strided<T: FullposFloat>(
         };
 
         if should_parallelize(ncol * nlev.max(nout)) {
-            out.par_chunks_mut(VERTICAL_TILE_COLS * nout)
+            let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+            out.par_chunks_mut(vertical_tile * nout)
                 .enumerate()
-                .for_each(|(ti, chunk)| run_tile(ti * VERTICAL_TILE_COLS, chunk));
+                .for_each(|(ti, chunk)| run_tile(ti * vertical_tile, chunk));
         } else {
             run_tile(0, &mut out);
         }
         return Ok(out);
     }
 
-    let n_tiles_inner = n_inner.div_ceil(VERTICAL_TILE_COLS);
+    let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
     let total_tiles = n_outer * n_tiles_inner;
     let out_ptr = DisjointMutPtr(out.as_mut_ptr());
 
@@ -3001,29 +3009,29 @@ pub fn ocean_vertical_interp_isopycnal_strided<T: FullposFloat>(
 
     let make_bufs = || IsoBufs {
         val_tile: if uniform_val.is_empty() {
-            vec![0.0; VERTICAL_TILE_COLS * nlev]
+            vec![0.0; vertical_tile * nlev]
         } else {
             Vec::new()
         },
         den_tile: if uniform_den.is_empty() {
-            vec![0.0; VERTICAL_TILE_COLS * nlev]
+            vec![0.0; vertical_tile * nlev]
         } else {
             Vec::new()
         },
         sig_tile: if uniform_sig.is_empty() {
-            vec![0.0; VERTICAL_TILE_COLS * nout]
+            vec![0.0; vertical_tile * nout]
         } else {
             Vec::new()
         },
-        out_tile: vec![0.0; VERTICAL_TILE_COLS * nout],
+        out_tile: vec![0.0; vertical_tile * nout],
         scratch: IsopycnalScratch::new(nlev),
     };
 
     let run_tile = |bufs: &mut IsoBufs, task_idx: usize| {
         let outer = task_idx / n_tiles_inner;
         let ti = task_idx % n_tiles_inner;
-        let col_start = ti * VERTICAL_TILE_COLS;
-        let tile_len = (n_inner - col_start).min(VERTICAL_TILE_COLS);
+        let col_start = ti * vertical_tile;
+        let tile_len = (n_inner - col_start).min(vertical_tile);
 
         if uniform_val.is_empty() {
             values.gather_tile(

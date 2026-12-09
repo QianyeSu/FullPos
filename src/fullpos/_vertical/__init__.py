@@ -7,9 +7,11 @@ from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "AdaptiveVerticalChunker": (".streaming", "AdaptiveVerticalChunker"),
+    "CapeBounds": (".config", "CapeBounds"),
     "ChunkSeamState": (".streaming", "ChunkSeamState"),
     "HydrostaticStreamState": (".streaming", "HydrostaticStreamState"),
     "PotentialVorticityDiagnostic": (".diagnostics", "PotentialVorticityDiagnostic"),
+    "PtypeThresholds": (".config", "PtypeThresholds"),
     "SUPPORTED_VERTICAL_TARGETS": (".common", "SUPPORTED_VERTICAL_TARGETS"),
     "StreamingBudgetAccumulator": (".streaming", "StreamingBudgetAccumulator"),
     "StreamingCapeCinAccumulator": (".streaming", "StreamingCapeCinAccumulator"),
@@ -37,6 +39,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "StreamingWindGustAccumulator": (".streaming", "StreamingWindGustAccumulator"),
     "ThermodynamicConstants": (".constants", "ThermodynamicConstants"),
+    "TropopauseConfig": (".config", "TropopauseConfig"),
     "adjust_vertical_chunk_levels": (".streaming", "adjust_vertical_chunk_levels"),
     "apache_pressure_interpolate": (".remap_927", "apache_pressure_interpolate"),
     "cap_saturation_humidity": (".thermodynamics", "cap_saturation_humidity"),
@@ -88,6 +91,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "column_cumsum",
         "column_integral",
         "common",
+        "config",
         "conservative",
         "constants",
         "diagnostics",
@@ -117,6 +121,7 @@ if TYPE_CHECKING:
         api as api,
         column_cumsum as column_cumsum_mod,
         common as common,
+        config as config,
         conservative as conservative,
         constants as constants,
         diagnostics as diagnostics,
@@ -161,6 +166,11 @@ if TYPE_CHECKING:
     )
     from .common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,
+    )
+    from .config import (
+        CapeBounds as CapeBounds,
+        PtypeThresholds as PtypeThresholds,
+        TropopauseConfig as TropopauseConfig,
     )
     from .constants import (
         ThermodynamicConstants as ThermodynamicConstants,

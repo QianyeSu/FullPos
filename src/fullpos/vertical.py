@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "AdaptiveVerticalChunker": ("._vertical.streaming", "AdaptiveVerticalChunker"),
+    "CapeBounds": ("._vertical.config", "CapeBounds"),
     "ChunkSeamState": ("._vertical.streaming", "ChunkSeamState"),
     "HydrostaticStreamState": ("._vertical.streaming", "HydrostaticStreamState"),
+    "PtypeThresholds": ("._vertical.config", "PtypeThresholds"),
     "SUPPORTED_VERTICAL_TARGETS": ("._vertical.common", "SUPPORTED_VERTICAL_TARGETS"),
     "StreamingBudgetAccumulator": ("._vertical.streaming", "StreamingBudgetAccumulator"),
     "StreamingCapeCinAccumulator": ("._vertical.streaming", "StreamingCapeCinAccumulator"),
@@ -36,6 +38,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "StreamingWindGustAccumulator": ("._vertical.streaming", "StreamingWindGustAccumulator"),
     "ThermodynamicConstants": ("._vertical.constants", "ThermodynamicConstants"),
+    "TropopauseConfig": ("._vertical.config", "TropopauseConfig"),
     "adjust_vertical_chunk_levels": ("._vertical.streaming", "adjust_vertical_chunk_levels"),
     "apache_pressure_interpolate": ("._vertical.remap_927", "apache_pressure_interpolate"),
     "cap_saturation_humidity": ("._vertical.thermodynamics", "cap_saturation_humidity"),
@@ -107,6 +110,11 @@ if TYPE_CHECKING:
     )
     from ._vertical.common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,
+    )
+    from ._vertical.config import (
+        CapeBounds as CapeBounds,
+        PtypeThresholds as PtypeThresholds,
+        TropopauseConfig as TropopauseConfig,
     )
     from ._vertical.constants import (
         ThermodynamicConstants as ThermodynamicConstants,

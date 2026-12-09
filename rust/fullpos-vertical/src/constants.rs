@@ -12,7 +12,7 @@
 
 use fullpos_core::constants::{
     RALPD, RALPW, RBETD, RBETW, RCPD, RCPV, RCS, RCW, RD, RESTT, RETV, RG, RGAMD, RGAMW, RKAPPA,
-    RLMLT, RLSTT, RLVTT, RTT, RV,
+    RLMLT, RLSTT, RLVTT, RTT, RV, TOPPRES,
 };
 use fullpos_core::{FullposError, Result};
 
@@ -39,6 +39,8 @@ pub struct ThermodynamicConstants {
     pub lv: f64,
     /// Reference temperature `T_ref` [K] (`YOMCST::RTT = 273.16`).
     pub t_ref: f64,
+    /// Top pressure threshold for vertical coordinate `TOPPRES` [Pa] (`0.1`).
+    pub top_pressure: f64,
 }
 
 impl Default for ThermodynamicConstants {
@@ -54,6 +56,7 @@ impl Default for ThermodynamicConstants {
             c_liquid: RCW,
             lv: RLVTT,
             t_ref: RTT,
+            top_pressure: TOPPRES,
         }
     }
 }
@@ -73,6 +76,26 @@ impl ThermodynamicConstants {
         c_liquid: Option<f64>,
         lv: Option<f64>,
         t_ref: Option<f64>,
+    ) -> Result<Self> {
+        Self::from_overrides_full(rd, rv, retv, g, cp_dry, cp_vapor, c_liquid, lv, t_ref, None)
+    }
+
+    /// Construct a validated `ThermodynamicConstants` from all optional field overrides
+    /// including `top_pressure`.
+    ///
+    /// When `retv` is `None`, it is derived consistently as `rv / rd - 1.0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_overrides_full(
+        rd: Option<f64>,
+        rv: Option<f64>,
+        retv: Option<f64>,
+        g: Option<f64>,
+        cp_dry: Option<f64>,
+        cp_vapor: Option<f64>,
+        c_liquid: Option<f64>,
+        lv: Option<f64>,
+        t_ref: Option<f64>,
+        top_pressure: Option<f64>,
     ) -> Result<Self> {
         let rd_val = rd.unwrap_or(RD);
         let rv_val = rv.unwrap_or(RV);
@@ -102,9 +125,17 @@ impl ThermodynamicConstants {
             c_liquid: c_liquid.unwrap_or(RCW),
             lv: lv.unwrap_or(RLVTT),
             t_ref: t_ref.unwrap_or(RTT),
+            top_pressure: top_pressure.unwrap_or(TOPPRES),
         };
         out.validate()?;
         Ok(out)
+    }
+
+    /// Return a validated copy with `top_pressure` overridden.
+    pub fn with_top_pressure(mut self, top_pressure: f64) -> Result<Self> {
+        self.top_pressure = top_pressure;
+        self.validate()?;
+        Ok(self)
     }
 
     /// Validate that every thermodynamic constant is finite and strictly positive (`> 0.0`).
@@ -122,6 +153,7 @@ impl ThermodynamicConstants {
             ("c_liquid", self.c_liquid),
             ("lv", self.lv),
             ("t_ref", self.t_ref),
+            ("top_pressure", self.top_pressure),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -144,6 +176,25 @@ impl ThermodynamicConstants {
             && self.c_liquid == RCW
             && self.lv == RLVTT
             && self.t_ref == RTT
+            && self.top_pressure == TOPPRES
+    }
+
+    /// Resolve effective top pressure threshold (`self.top_pressure` if explicitly overridden,
+    /// otherwise `runtime_config::top_pressure_pa()`).
+    #[inline]
+    pub(crate) fn effective_top_pressure(&self) -> f64 {
+        if self.top_pressure != TOPPRES {
+            self.top_pressure
+        } else {
+            fullpos_core::runtime_config::top_pressure_pa()
+        }
+    }
+
+    /// Return `true` when every constant (including runtime `top_pressure_pa`) equals the
+    /// OpenIFS CY49R1 `YOMCST` default bit-for-bit.
+    #[inline]
+    pub(crate) fn is_effective_default(&self) -> bool {
+        self.is_default() && fullpos_core::runtime_config::top_pressure_pa() == TOPPRES
     }
 
     /// Dry-air Poisson exponent `R_d / c_pd` [1].
@@ -157,6 +208,33 @@ impl ThermodynamicConstants {
     pub(crate) fn into_custom(self) -> Result<CustomThermo> {
         self.validate()?;
         Ok(CustomThermo::new(self))
+    }
+
+    /// Prepare custom-constant state with effective runtime `top_pressure_pa` materialized so
+    /// hot inner loops read `self.c.top_pressure` directly without an atomic load or branch.
+    #[inline]
+    pub(crate) fn into_effective_custom(mut self) -> Result<CustomThermo> {
+        self.validate()?;
+        self.top_pressure = self.effective_top_pressure();
+        Ok(CustomThermo::new(self))
+    }
+}
+
+#[inline]
+pub(crate) fn use_default_thermo(constants: Option<&ThermodynamicConstants>) -> bool {
+    match constants {
+        Some(c) => c.is_effective_default(),
+        None => fullpos_core::runtime_config::top_pressure_pa() == TOPPRES,
+    }
+}
+
+#[inline]
+pub(crate) fn resolve_custom_thermo(
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<CustomThermo> {
+    match constants {
+        Some(c) => c.into_effective_custom(),
+        None => ThermodynamicConstants::default().into_effective_custom(),
     }
 }
 
@@ -175,6 +253,7 @@ pub(crate) trait ThermoConstSource: Copy + Sync {
     fn c_liquid(self) -> f64;
     fn lv(self) -> f64;
     fn t_ref(self) -> f64;
+    fn top_pressure(self) -> f64;
 
     fn rkappa(self) -> f64;
     fn r2es(self) -> f64;
@@ -280,6 +359,10 @@ impl ThermoConstSource for DefaultThermo {
     #[inline(always)]
     fn t_ref(self) -> f64 {
         RTT
+    }
+    #[inline(always)]
+    fn top_pressure(self) -> f64 {
+        TOPPRES
     }
     #[inline(always)]
     fn rkappa(self) -> f64 {
@@ -421,6 +504,10 @@ impl ThermoConstSource for CustomThermo {
     #[inline(always)]
     fn t_ref(self) -> f64 {
         self.c.t_ref
+    }
+    #[inline(always)]
+    fn top_pressure(self) -> f64 {
+        self.c.top_pressure
     }
     #[inline(always)]
     fn rkappa(self) -> f64 {

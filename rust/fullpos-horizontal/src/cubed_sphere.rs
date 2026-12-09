@@ -6,7 +6,7 @@
 use std::sync::{Arc, OnceLock};
 
 use fullpos_core::constants::RAD2DEG;
-use fullpos_core::{FullposError, HealpixGridSpec, HealpixOrder, Result};
+use fullpos_core::{runtime_config, FullposError, HealpixGridSpec, HealpixOrder, Result};
 use rayon::prelude::*;
 
 use crate::conservative::{
@@ -14,7 +14,7 @@ use crate::conservative::{
     triplets_to_csr, AreaSpec, ConservativeGrid, Quad2D, RingGridDesc, RingLonSpec,
 };
 use crate::fe::FeMesh;
-use crate::plan::{should_parallelize, BoundedLruCache, Fingerprint, MAX_CACHED_PLANS};
+use crate::plan::{should_parallelize, BoundedLruCache, Fingerprint};
 use crate::spatial::{cross3, dot3, normalize3_or, unit_xyz_to_latlon_rad, wrap_lon_deg_0_360};
 use crate::weights::CsrWeights;
 
@@ -1720,19 +1720,32 @@ impl CubedSphereConservativeCache {
     pub fn clear(&self) {
         self.cache.clear();
     }
+
+    /// Update the maximum cached entries and immediately evict oldest excess entries.
+    pub fn set_max_entries(&self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
 }
 
 static GLOBAL_CS_CONS_CACHE: OnceLock<CubedSphereConservativeCache> = OnceLock::new();
 
 /// Return the global bounded LRU cache for cubed-sphere conservative CSR plans.
 pub fn global_cubed_sphere_conservative_cache() -> &'static CubedSphereConservativeCache {
-    GLOBAL_CS_CONS_CACHE.get_or_init(|| CubedSphereConservativeCache::new(MAX_CACHED_PLANS))
+    GLOBAL_CS_CONS_CACHE.get_or_init(|| {
+        CubedSphereConservativeCache::new(runtime_config::horizontal_plan_cache_size())
+    })
 }
 
 /// Clear the global cubed-sphere conservative CSR plan cache.
 pub fn clear_cubed_sphere_caches() {
     if let Some(cache) = GLOBAL_CS_CONS_CACHE.get() {
         cache.clear();
+    }
+}
+
+pub(crate) fn sync_cubed_sphere_cache_limit() {
+    if let Some(cache) = GLOBAL_CS_CONS_CACHE.get() {
+        cache.set_max_entries(runtime_config::horizontal_plan_cache_size());
     }
 }
 

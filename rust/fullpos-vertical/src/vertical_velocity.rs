@@ -8,7 +8,7 @@
 //!   integrating `div + (db/dp) * ps * (u . grad ln ps)` top-down, with optional surface
 //!   pressure tendency `dlnps_dt` and `#67` [`ThermodynamicConstants`].
 
-use fullpos_core::constants::{RATM, TOPPRES};
+use fullpos_core::constants::RATM;
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::column_cumsum::{
@@ -16,11 +16,13 @@ use crate::column_cumsum::{
     LevelLocation, Pressure1DGeom, StreamingColumnCumsumState,
 };
 use crate::column_integral::{BoundSpec, VerticalCoord, ZeroAllocFloat};
-use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, StreamingAccumulator,
-    StreamingMemoryEstimate, STREAM_TILE_COLS,
+    StreamingMemoryEstimate,
 };
 
 /// Physical output quantity for continuity [`vertical_velocity`].
@@ -90,7 +92,7 @@ pub fn vertical_velocity_strided<T: ZeroAllocFloat, P: FullposFloat>(
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
     constants.validate()?;
-    if constants.is_default() {
+    if use_default_thermo(Some(constants)) {
         vertical_velocity_strided_impl(
             div,
             u_grad_lnps,
@@ -106,7 +108,7 @@ pub fn vertical_velocity_strided<T: ZeroAllocFloat, P: FullposFloat>(
             DefaultThermo,
         )
     } else {
-        let custom = constants.into_custom()?;
+        let custom = constants.into_effective_custom()?;
         vertical_velocity_strided_impl(
             div,
             u_grad_lnps,
@@ -263,7 +265,8 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
             )?;
 
             let mut out = T::alloc_zeroed(ncol * out_nlev);
-            let has_zero_top = ak[0] + bk[0] * ps[0] <= TOPPRES;
+            let top_pressure = thermo.top_pressure();
+            let has_zero_top = ak[0] + bk[0] * ps[0] <= top_pressure;
             let mut vc = Vec::with_capacity(nlev);
             for k in 0..nlev {
                 vc.push(ak[k + 1] * bk[k] - ak[k] * bk[k + 1]);
@@ -312,8 +315,13 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                                 let p_bot = ak[k + 1] + bk[k + 1] * ps_j;
                                 let dp_k = p_bot - p_top;
                                 let rdp = 1.0 / dp_k;
-                                let (lnpr, alph) =
-                                    eval_gphpre_layer_fast(p_top, p_bot, k == 0, has_zero_top);
+                                let (lnpr, alph) = eval_gphpre_layer_fast(
+                                    p_top,
+                                    p_bot,
+                                    k == 0,
+                                    has_zero_top,
+                                    top_pressure,
+                                );
                                 let p_full = 0.5 * (p_top + p_bot);
                                 let db_k = hyb.db[k];
                                 let rtgr = rdp * (db_k + vc[k] * lnpr * rdp);
@@ -665,7 +673,8 @@ impl StreamingVerticalVelocityState {
             },
             constants,
         )?;
-        let has_zero_top = !ps.is_empty() && ak[0] + bk[0] * ps[0] <= TOPPRES;
+        let has_zero_top =
+            !ps.is_empty() && ak[0] + bk[0] * ps[0] <= constants.effective_top_pressure();
         let mut vc = Vec::with_capacity(nlev);
         for k in 0..nlev {
             vc.push(ak[k + 1] * bk[k] - ak[k] * bk[k + 1]);
@@ -800,7 +809,8 @@ impl StreamingVerticalVelocityState {
             * std::mem::size_of::<f64>();
         let state_bytes = est.state_bytes.saturating_add(extra_state as u64);
         let threads = rayon::current_num_threads().max(1) as u64;
-        let tile_scratch_bytes = est.tile_scratch_bytes + threads * (STREAM_TILE_COLS as u64) * 16;
+        let tile_scratch_bytes = est.tile_scratch_bytes
+            + threads * (fullpos_core::runtime_config::stream_tile_cols() as u64) * 16;
         StreamingMemoryEstimate::new(
             ncol,
             self.cumsum.nlev(),
@@ -1018,6 +1028,7 @@ impl StreamingVerticalVelocityState {
                                         p_bot,
                                         k_glob == 0,
                                         self.has_zero_top,
+                                        self.constants.effective_top_pressure(),
                                     );
                                     let p_full = 0.5 * (p_top + p_bot);
                                     let db_k = hyb.db[k_glob];
