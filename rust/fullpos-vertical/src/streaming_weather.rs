@@ -8,14 +8,206 @@
 //! - [`StreamingTropopauseAccumulator`] (`diagnose_tropopause`)
 
 use fullpos_core::{FullposError, FullposFloat, Result};
+use rayon::prelude::*;
 
 use crate::constants::ThermodynamicConstants;
 use crate::diagnostics::{CapeCinResult, CapeConfig, SrhResult, StormMotionMode, TropopauseResult};
+use crate::fast_math::{fast_exp_f64, fast_ln_f64};
+use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, take_or_clone_vec, ChunkSeamState,
     HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::weather::{CloudBaseResult, FreezingCrossingMode, FreezingLevelResult, SubfreezingMode};
+
+/// Type-erased read-only input slice (`f32` or `f64`) so Rayon tile kernels compile once
+/// instead of duplicating LLVM codegen across `T = f32 / f64`.
+#[derive(Clone, Copy)]
+enum WeatherSlice<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+impl<'a> WeatherSlice<'a> {
+    #[inline]
+    fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is `f32`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const f32, slice.len()) };
+            Self::F32(s)
+        } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is `f64`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const f64, slice.len()) };
+            Self::F64(s)
+        } else {
+            unreachable!("FullposFloat is only implemented for f32 and f64")
+        }
+    }
+
+    #[inline(always)]
+    fn len(self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn get_f64(self, idx: usize) -> f64 {
+        match self {
+            Self::F32(s) => f64::from(s[idx]),
+            Self::F64(s) => s[idx],
+        }
+    }
+}
+
+enum RowScratch {
+    Empty,
+    Stack([f64; 256]),
+    Heap(Vec<f64>),
+}
+
+impl RowScratch {
+    #[inline]
+    fn for_slice(src: WeatherSlice<'_>, len: usize) -> Self {
+        match src {
+            WeatherSlice::F64(_) => Self::Empty,
+            WeatherSlice::F32(_) if len <= 256 => Self::Stack([0.0; 256]),
+            WeatherSlice::F32(_) => Self::Heap(vec![0.0; len]),
+        }
+    }
+
+    #[inline]
+    fn for_opt_slice(src: Option<WeatherSlice<'_>>, len: usize) -> Self {
+        match src {
+            Some(s) => Self::for_slice(s, len),
+            None => Self::Empty,
+        }
+    }
+}
+
+#[inline]
+fn read_tile_row_f64<'a>(
+    src: WeatherSlice<'a>,
+    off: usize,
+    len: usize,
+    scratch: &'a mut RowScratch,
+) -> &'a [f64] {
+    match src {
+        WeatherSlice::F64(s) => &s[off..off + len],
+        WeatherSlice::F32(s) => {
+            let dst = match scratch {
+                RowScratch::Stack(arr) => &mut arr[..len],
+                RowScratch::Heap(v) => &mut v[..len],
+                RowScratch::Empty => unreachable!("RowScratch::Empty used for f32"),
+            };
+            for (d, &v) in dst.iter_mut().zip(&s[off..off + len]) {
+                *d = f64::from(v);
+            }
+            dst
+        }
+    }
+}
+
+#[inline(never)]
+fn weather_gphpre_layer(
+    p0: f64,
+    p1: f64,
+    is_top: bool,
+    has_zero_top: bool,
+    top_pressure: f64,
+) -> (f64, f64) {
+    eval_gphpre_layer_fast(p0, p1, is_top, has_zero_top, top_pressure)
+}
+
+/// Generate a disjoint horizontal tile struct + 1D / strided parallel dispatcher for a
+/// streaming weather accumulator. Every tile owns non-overlapping `&mut [...]` slices of width
+/// `stream_tile_cols()`, preventing locks and false sharing across Rayon workers.
+macro_rules! define_weather_tile {
+    ($tile_name:ident, { $( $field:ident : $ty:ty ),+ $(,)? }) => {
+        struct $tile_name<'a> {
+            $( $field: &'a mut [$ty], )+
+        }
+
+        impl<'a> $tile_name<'a> {
+            #[inline(never)]
+            fn collect_1d(self, tile_w: usize, cap: usize) -> Vec<Self> {
+                let mut out = Vec::with_capacity(cap);
+                $( let mut $field = self.$field.chunks_mut(tile_w); )+
+                while let ( $( Some($field), )+ ) = ( $( $field.next(), )+ ) {
+                    out.push(Self { $( $field, )+ });
+                }
+                out
+            }
+
+            #[inline(never)]
+            fn collect_strided(
+                self,
+                n_outer: usize,
+                n_inner: usize,
+                tile_w: usize,
+            ) -> Vec<(usize, usize, Self)> {
+                let tiles_per_row = n_inner.div_ceil(tile_w);
+                let mut out = Vec::with_capacity(n_outer.saturating_mul(tiles_per_row));
+                $( let mut $field = self.$field.chunks_exact_mut(n_inner); )+
+                for o in 0..n_outer {
+                    $( let mut $field = $field.next().expect("row slice").chunks_mut(tile_w); )+
+                    let mut t_idx = 0usize;
+                    while let ( $( Some($field), )+ ) = ( $( $field.next(), )+ ) {
+                        out.push((o, t_idx * tile_w, Self { $( $field, )+ }));
+                        t_idx += 1;
+                    }
+                }
+                out
+            }
+
+            #[inline(never)]
+            fn dispatch(
+                self,
+                ncol: usize,
+                chunk_levels: usize,
+                n_outer: usize,
+                n_inner: usize,
+                run_1d: &(dyn Fn(usize, Self) -> usize + Sync),
+                run_strided: &(dyn Fn(usize, usize, Self) -> usize + Sync),
+            ) -> usize {
+                if ncol == 0 || chunk_levels == 0 || n_outer == 0 || n_inner == 0 {
+                    return 0;
+                }
+                let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
+                let parallel = should_parallelize(ncol.saturating_mul(chunk_levels));
+                if n_inner == 1 {
+                    if !parallel {
+                        run_1d(0, self)
+                    } else {
+                        self.collect_1d(tile_w, ncol.div_ceil(tile_w))
+                            .into_par_iter()
+                            .enumerate()
+                            .map(|(t_idx, tile)| run_1d(t_idx * tile_w, tile))
+                            .sum()
+                    }
+                } else if !parallel && n_outer == 1 && n_inner <= tile_w {
+                    run_strided(0, 0, self)
+                } else {
+                    let tiles = self.collect_strided(n_outer, n_inner, tile_w);
+                    if parallel {
+                        tiles
+                            .into_par_iter()
+                            .map(|(o, col_start, tile)| run_strided(o, col_start, tile))
+                            .sum()
+                    } else {
+                        tiles
+                            .into_iter()
+                            .map(|(o, col_start, tile)| run_strided(o, col_start, tile))
+                            .sum()
+                    }
+                }
+            }
+        }
+    };
+}
 
 // ============================================================================
 // 1. StreamingFreezingLevelAccumulator (FPZ0 with early exit)
@@ -115,13 +307,36 @@ impl StreamingFreezingLevelAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(t_chunk),
+            q_chunk.map(WeatherSlice::from_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: Option<WeatherSlice<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
-        if n_outer * n_inner != self.ncol || t_chunk.len() != self.ncol * chunk_levels {
+        let exp = self.ncol * chunk_levels;
+        if n_outer * n_inner != self.ncol
+            || t_chunk.len() != exp
+            || q_chunk.is_some_and(|q| q.len() != exp)
+        {
             return Err(FullposError::DimensionMismatch {
-                expected: format!("t_chunk len {}", self.ncol * chunk_levels),
+                expected: format!("t_chunk len {exp}"),
                 actual: t_chunk.len().to_string(),
             });
         }
@@ -150,112 +365,268 @@ impl StreamingFreezingLevelAccumulator {
         let bk = hparts.bk;
         let ps = hparts.ps;
         let has_zero_top = hparts.has_zero_top;
-        let phi_half = hparts.phi_half;
 
         let sm = seam.split_mut();
         let prev_t = &mut sm.field_seams[..ncol];
         let prev_p = &mut sm.coord_seam[..ncol];
         let prev_z = &mut sm.half_seam[..ncol];
-        let done = sm.done;
-        let done_count = sm.done_count;
         let can_early_exit = matches!(
             crossing_mode,
             FreezingCrossingMode::Lowest | FreezingCrossingMode::SurfaceZero
         );
+        let ctx = FreezingStepCtx {
+            nlev,
+            target_temp,
+            crossing_mode,
+            can_early_exit,
+            has_q: q_chunk.is_some(),
+            has_zero_top,
+            top_pressure,
+            inv_g,
+            constants,
+        };
 
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                if can_early_exit && done[j] != 0 {
-                    continue;
-                }
-                let ps_j = ps[j];
-                let zs_j = z_sfc[j];
-                let mut phi_b = phi_half[j];
-                for lk in (0..chunk_levels).rev() {
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let t_k = t_chunk[idx].to_f64();
-                    let q_k = q_chunk.map_or(0.0, |q| q[idx].to_f64().max(0.0));
-                    let p0 = ak[k_glob] + bk[k_glob] * ps_j;
-                    let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                    let pf_k = 0.5 * (p0 + p1);
-                    let (lnpr, alph) =
-                        eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top, top_pressure);
-                    let r_moist = if q_chunk.is_some() {
-                        constants.rd + (constants.rv - constants.rd) * q_k
-                    } else {
-                        constants.rd
-                    };
-                    let rt = r_moist * t_k;
-                    let z_k = (phi_b + alph * rt) * inv_g;
-                    phi_b += rt * lnpr;
-
-                    if k_glob == nlev - 1 {
-                        t_bot[j] = t_k;
-                        if crossing_mode == FreezingCrossingMode::SurfaceZero
-                            && t_k.is_finite()
-                            && t_k <= target_temp
-                        {
-                            out_h[j] = zs_j;
-                            out_h_agl[j] = 0.0;
-                            out_p[j] = ps_j;
-                            found[j] = 1;
-                            ChunkSeamState::mark_done_in(done, done_count, j);
+        let newly_done = FreezingTile {
+            phi_half: hparts.phi_half,
+            prev_t,
+            prev_p,
+            prev_z,
+            t_bot,
+            out_h,
+            out_h_agl,
+            out_p,
+            found,
+            found_up,
+            done: sm.done,
+        }
+        .dispatch(
+            ncol,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            &|col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut tile_done = 0usize;
+                for lj in 0..tile_cols {
+                    if can_early_exit && tile.done[lj] != 0 {
+                        continue;
+                    }
+                    let j = col_start + lj;
+                    let ps_j = ps[j];
+                    let zs_j = z_sfc[j];
+                    let off = j * chunk_levels;
+                    for lk in (0..chunk_levels).rev() {
+                        let k_glob = k_start + lk;
+                        let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                        let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                        let t_k = t_chunk.get_f64(off + lk);
+                        let q_k = q_chunk.map_or(0.0, |q| q.get_f64(off + lk).max(0.0));
+                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_j), (t_k, q_k)) {
+                            tile_done += 1;
                             break;
                         }
                     }
-
-                    if t_k.is_finite() && prev_t[j].is_finite() {
-                        let lo_t = prev_t[j];
-                        if (lo_t - target_temp) * (t_k - target_temp) <= 0.0 {
-                            let w = if (t_k - lo_t).abs() > 0.0 {
-                                (target_temp - lo_t) / (t_k - lo_t)
-                            } else {
-                                0.0
-                            };
-                            let z_iso = prev_z[j] + w * (z_k - prev_z[j]);
-                            let p_iso = prev_p[j] + w * (pf_k - prev_p[j]);
-                            let is_up_cooling = lo_t >= target_temp && t_k <= target_temp;
-                            let accept = match crossing_mode {
-                                FreezingCrossingMode::Lowest
-                                | FreezingCrossingMode::SurfaceZero => found[j] == 0,
-                                FreezingCrossingMode::Highest => {
-                                    if is_up_cooling {
-                                        found_up[j] = 1;
-                                        true
-                                    } else {
-                                        found_up[j] == 0
-                                    }
-                                }
-                            };
-                            if accept {
-                                out_h[j] = z_iso;
-                                out_h_agl[j] = (z_iso - zs_j).max(0.0);
-                                out_p[j] = p_iso;
-                                found[j] = 1;
-                                if can_early_exit {
-                                    ChunkSeamState::mark_done_in(done, done_count, j);
-                                    break;
-                                }
-                            }
+                }
+                tile_done
+            },
+            &|o, col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut active_cols = if can_early_exit {
+                    tile.done.iter().filter(|&&d| d == 0).count()
+                } else {
+                    tile_cols
+                };
+                if active_cols == 0 {
+                    return 0;
+                }
+                let global_col_start = o * n_inner + col_start;
+                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let zs_row = &z_sfc[global_col_start..global_col_start + tile_cols];
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut q_scratch = RowScratch::for_opt_slice(q_chunk, tile_cols);
+                let mut tile_done = 0usize;
+                for lk in (0..chunk_levels).rev() {
+                    if can_early_exit && active_cols == 0 {
+                        break;
+                    }
+                    let k_glob = k_start + lk;
+                    let a0 = ak[k_glob];
+                    let b0 = bk[k_glob];
+                    let a1 = ak[k_glob + 1];
+                    let b1 = bk[k_glob + 1];
+                    let row_off = (o * chunk_levels + lk) * n_inner + col_start;
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    let q_row =
+                        q_chunk.map(|q| read_tile_row_f64(q, row_off, tile_cols, &mut q_scratch));
+                    for lj in 0..tile_cols {
+                        if can_early_exit && tile.done[lj] != 0 {
+                            continue;
+                        }
+                        let ps_j = ps_row[lj];
+                        let p0 = a0 + b0 * ps_j;
+                        let p1 = a1 + b1 * ps_j;
+                        let t_k = t_row[lj];
+                        let q_k = q_row.map_or(0.0, |q| q[lj].max(0.0));
+                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_row[lj]), (t_k, q_k))
+                        {
+                            tile_done += 1;
+                            active_cols -= 1;
                         }
                     }
-                    prev_t[j] = t_k;
-                    prev_p[j] = pf_k;
-                    prev_z[j] = z_k;
                 }
-                phi_half[j] = phi_b;
-            }
-        }
+                tile_done
+            },
+        );
+        *sm.done_count += newly_done;
 
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 1)?;
         Ok(seam.is_all_done())
+    }
+
+    fn apply_subfreezing_surface(&self, h: &mut [f64], h_agl: &mut [f64], p: &mut [f64]) {
+        if self.subfreezing_mode != SubfreezingMode::Surface || self.ncol == 0 {
+            return;
+        }
+        let ps = self.hydro.ps();
+        let apply_tile = |col_start: usize, h_t: &mut [f64], ha_t: &mut [f64], p_t: &mut [f64]| {
+            for lj in 0..h_t.len() {
+                let j = col_start + lj;
+                if self.found[j] == 0
+                    && self.t_bot[j].is_finite()
+                    && self.t_bot[j] < self.target_temp
+                {
+                    h_t[lj] = self.z_sfc[j];
+                    ha_t[lj] = 0.0;
+                    p_t[lj] = ps[j];
+                }
+            }
+        };
+        let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
+        if should_parallelize(self.ncol) {
+            h.par_chunks_mut(tile_w)
+                .zip(h_agl.par_chunks_mut(tile_w))
+                .zip(p.par_chunks_mut(tile_w))
+                .enumerate()
+                .for_each(|(t_idx, ((ht, hat), pt))| {
+                    apply_tile(t_idx * tile_w, ht, hat, pt);
+                });
+        } else {
+            apply_tile(0, h, h_agl, p);
+        }
+    }
+}
+
+define_weather_tile!(FreezingTile, {
+    phi_half: f64,
+    prev_t: f64,
+    prev_p: f64,
+    prev_z: f64,
+    t_bot: f64,
+    out_h: f64,
+    out_h_agl: f64,
+    out_p: f64,
+    found: u8,
+    found_up: u8,
+    done: u8,
+});
+
+struct FreezingStepCtx {
+    nlev: usize,
+    target_temp: f64,
+    crossing_mode: FreezingCrossingMode,
+    can_early_exit: bool,
+    has_q: bool,
+    has_zero_top: bool,
+    top_pressure: f64,
+    inv_g: f64,
+    constants: ThermodynamicConstants,
+}
+
+impl FreezingTile<'_> {
+    #[inline(never)]
+    fn step_col(
+        &mut self,
+        lj: usize,
+        ctx: &FreezingStepCtx,
+        k_glob: usize,
+        p_pair: (f64, f64),
+        sfc: (f64, f64),
+        tq: (f64, f64),
+    ) -> bool {
+        let (p0, p1) = p_pair;
+        let (ps_j, zs_j) = sfc;
+        let (t_k, q_k) = tq;
+        let pf_k = 0.5 * (p0 + p1);
+        let (lnpr, alph) =
+            weather_gphpre_layer(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+        let r_moist = if ctx.has_q {
+            ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k
+        } else {
+            ctx.constants.rd
+        };
+        let rt = r_moist * t_k;
+        let z_k = (self.phi_half[lj] + alph * rt) * ctx.inv_g;
+        self.phi_half[lj] += rt * lnpr;
+
+        if k_glob == ctx.nlev - 1 {
+            self.t_bot[lj] = t_k;
+            if ctx.crossing_mode == FreezingCrossingMode::SurfaceZero
+                && t_k.is_finite()
+                && t_k <= ctx.target_temp
+            {
+                self.out_h[lj] = zs_j;
+                self.out_h_agl[lj] = 0.0;
+                self.out_p[lj] = ps_j;
+                self.found[lj] = 1;
+                self.done[lj] = 1;
+                return true;
+            }
+        }
+
+        if t_k.is_finite() && self.prev_t[lj].is_finite() {
+            let lo_t = self.prev_t[lj];
+            if (lo_t - ctx.target_temp) * (t_k - ctx.target_temp) <= 0.0 {
+                let dt = lo_t - t_k;
+                let w = if dt.abs() <= 1.0e-12 {
+                    0.5
+                } else {
+                    ((ctx.target_temp - t_k) / dt).clamp(0.0, 1.0)
+                };
+                let ln_p0 = fast_ln_f64(pf_k);
+                let ln_p1 = fast_ln_f64(self.prev_p[lj]);
+                let p_iso = fast_exp_f64(ln_p0 + w * (ln_p1 - ln_p0));
+                let z_iso = z_k + w * (self.prev_z[lj] - z_k);
+                let is_up_cooling = lo_t >= ctx.target_temp && t_k <= ctx.target_temp;
+                let accept = match ctx.crossing_mode {
+                    FreezingCrossingMode::Lowest | FreezingCrossingMode::SurfaceZero => {
+                        self.found[lj] == 0
+                    }
+                    FreezingCrossingMode::Highest => {
+                        if is_up_cooling {
+                            self.found_up[lj] = 1;
+                            true
+                        } else {
+                            self.found_up[lj] == 0
+                        }
+                    }
+                };
+                if accept {
+                    self.out_h[lj] = z_iso;
+                    self.out_h_agl[lj] = z_iso - zs_j;
+                    self.out_p[lj] = p_iso;
+                    self.found[lj] = 1;
+                    if ctx.can_early_exit {
+                        self.done[lj] = 1;
+                        return true;
+                    }
+                }
+            }
+        }
+        self.prev_t[lj] = t_k;
+        self.prev_p[lj] = pf_k;
+        self.prev_z[lj] = z_k;
+        false
     }
 }
 
@@ -304,17 +675,7 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
         let mut h = self.out_h.clone();
         let mut h_agl = self.out_h_agl.clone();
         let mut p = self.out_p.clone();
-        for j in 0..self.ncol {
-            if self.found[j] == 0
-                && self.subfreezing_mode == SubfreezingMode::Surface
-                && self.t_bot[j].is_finite()
-                && self.t_bot[j] < self.target_temp
-            {
-                h[j] = self.z_sfc[j];
-                h_agl[j] = 0.0;
-                p[j] = self.hydro.ps()[j];
-            }
-        }
+        self.apply_subfreezing_surface(&mut h, &mut h_agl, &mut p);
         Ok(FreezingLevelResult {
             height: h,
             height_above_orography: h_agl,
@@ -330,17 +691,7 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
         let mut h = std::mem::take(&mut self.out_h);
         let mut h_agl = std::mem::take(&mut self.out_h_agl);
         let mut p = std::mem::take(&mut self.out_p);
-        for j in 0..self.ncol {
-            if self.found[j] == 0
-                && self.subfreezing_mode == SubfreezingMode::Surface
-                && self.t_bot[j].is_finite()
-                && self.t_bot[j] < self.target_temp
-            {
-                h[j] = self.z_sfc[j];
-                h_agl[j] = 0.0;
-                p[j] = self.hydro.ps()[j];
-            }
-        }
+        self.apply_subfreezing_surface(&mut h, &mut h_agl, &mut p);
         drop(std::mem::take(&mut self.t_bot));
         drop(std::mem::take(&mut self.found));
         drop(std::mem::take(&mut self.found_up));
@@ -439,17 +790,44 @@ impl StreamingCloudBaseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(cc_chunk),
+            WeatherSlice::from_slice(t_chunk),
+            q_chunk.map(WeatherSlice::from_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        cc_chunk: WeatherSlice<'_>,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: Option<WeatherSlice<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
         let exp = self.ncol * chunk_levels;
-        if n_outer * n_inner != self.ncol || cc_chunk.len() != exp || t_chunk.len() != exp {
+        if n_outer * n_inner != self.ncol
+            || cc_chunk.len() != exp
+            || t_chunk.len() != exp
+            || q_chunk.is_some_and(|q| q.len() != exp)
+        {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("chunk len {exp}"),
                 actual: format!("cc={}, t={}", cc_chunk.len(), t_chunk.len()),
             });
         }
+        let ncol = self.ncol;
         let base_threshold = self.base_threshold;
         let ceiling_threshold = self.ceiling_threshold;
         let Self {
@@ -475,69 +853,180 @@ impl StreamingCloudBaseAccumulator {
         let bk = hparts.bk;
         let ps = hparts.ps;
         let has_zero_top = hparts.has_zero_top;
-        let phi_half = hparts.phi_half;
         let sm = seam.split_mut();
-        let done = sm.done;
-        let done_count = sm.done_count;
+        let ctx = CloudBaseStepCtx {
+            base_threshold,
+            ceiling_threshold,
+            has_q: q_chunk.is_some(),
+            has_zero_top,
+            top_pressure,
+            inv_g,
+            constants,
+        };
 
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                if done[j] != 0 {
-                    continue;
-                }
-                let ps_j = ps[j];
-                let zs_j = z_sfc[j];
-                let mut phi_b = phi_half[j];
-                for lk in (0..chunk_levels).rev() {
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let cc = cc_chunk[idx].to_f64();
-                    let t_k = t_chunk[idx].to_f64();
-                    let q_k = q_chunk.map_or(0.0, |q| q[idx].to_f64().max(0.0));
-                    let p0 = ak[k_glob] + bk[k_glob] * ps_j;
-                    let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                    let pf_k = 0.5 * (p0 + p1);
-                    let (lnpr, alph) =
-                        eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top, top_pressure);
-                    let r_moist = if q_chunk.is_some() {
-                        constants.rd + (constants.rv - constants.rd) * q_k
-                    } else {
-                        constants.rd
-                    };
-                    let rt = r_moist * t_k;
-                    let z_k = (phi_b + alph * rt) * inv_g;
-                    phi_b += rt * lnpr;
-
-                    if cc.is_finite() {
-                        if found_base[j] == 0 && cc >= base_threshold {
-                            cloud_base[j] = z_k;
-                            cloud_base_agl[j] = (z_k - zs_j).max(0.0);
-                            cloud_base_p[j] = pf_k;
-                            found_base[j] = 1;
-                        }
-                        if found_ceil[j] == 0 && cc > ceiling_threshold {
-                            ceiling[j] = z_k;
-                            ceiling_agl[j] = (z_k - zs_j).max(0.0);
-                            ceiling_p[j] = pf_k;
-                            found_ceil[j] = 1;
-                        }
-                        if found_base[j] != 0 && found_ceil[j] != 0 {
-                            ChunkSeamState::mark_done_in(done, done_count, j);
+        let newly_done = CloudBaseTile {
+            phi_half: hparts.phi_half,
+            cloud_base,
+            ceiling,
+            cloud_base_agl,
+            ceiling_agl,
+            cloud_base_p,
+            ceiling_p,
+            found_base,
+            found_ceil,
+            done: sm.done,
+        }
+        .dispatch(
+            ncol,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            &|col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut tile_done = 0usize;
+                for lj in 0..tile_cols {
+                    if tile.done[lj] != 0 {
+                        continue;
+                    }
+                    let j = col_start + lj;
+                    let ps_j = ps[j];
+                    let zs_j = z_sfc[j];
+                    let off = j * chunk_levels;
+                    for lk in (0..chunk_levels).rev() {
+                        let k_glob = k_start + lk;
+                        let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                        let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                        let cc = cc_chunk.get_f64(off + lk);
+                        let t_k = t_chunk.get_f64(off + lk);
+                        let q_k = q_chunk.map_or(0.0, |q| q.get_f64(off + lk).max(0.0));
+                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), zs_j, (cc, t_k, q_k)) {
+                            tile_done += 1;
                             break;
                         }
                     }
                 }
-                phi_half[j] = phi_b;
-            }
-        }
+                tile_done
+            },
+            &|o, col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
+                if active_cols == 0 {
+                    return 0;
+                }
+                let global_col_start = o * n_inner + col_start;
+                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let zs_row = &z_sfc[global_col_start..global_col_start + tile_cols];
+                let mut cc_scratch = RowScratch::for_slice(cc_chunk, tile_cols);
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut q_scratch = RowScratch::for_opt_slice(q_chunk, tile_cols);
+                let mut tile_done = 0usize;
+                for lk in (0..chunk_levels).rev() {
+                    if active_cols == 0 {
+                        break;
+                    }
+                    let k_glob = k_start + lk;
+                    let a0 = ak[k_glob];
+                    let b0 = bk[k_glob];
+                    let a1 = ak[k_glob + 1];
+                    let b1 = bk[k_glob + 1];
+                    let row_off = (o * chunk_levels + lk) * n_inner + col_start;
+                    let cc_row = read_tile_row_f64(cc_chunk, row_off, tile_cols, &mut cc_scratch);
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    let q_row =
+                        q_chunk.map(|q| read_tile_row_f64(q, row_off, tile_cols, &mut q_scratch));
+                    for lj in 0..tile_cols {
+                        if tile.done[lj] != 0 {
+                            continue;
+                        }
+                        let ps_j = ps_row[lj];
+                        let p0 = a0 + b0 * ps_j;
+                        let p1 = a1 + b1 * ps_j;
+                        let cc = cc_row[lj];
+                        let t_k = t_row[lj];
+                        let q_k = q_row.map_or(0.0, |q| q[lj].max(0.0));
+                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), zs_row[lj], (cc, t_k, q_k)) {
+                            tile_done += 1;
+                            active_cols -= 1;
+                        }
+                    }
+                }
+                tile_done
+            },
+        );
+        *sm.done_count += newly_done;
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 0)?;
         Ok(seam.is_all_done())
+    }
+}
+
+define_weather_tile!(CloudBaseTile, {
+    phi_half: f64,
+    cloud_base: f64,
+    ceiling: f64,
+    cloud_base_agl: f64,
+    ceiling_agl: f64,
+    cloud_base_p: f64,
+    ceiling_p: f64,
+    found_base: u8,
+    found_ceil: u8,
+    done: u8,
+});
+
+struct CloudBaseStepCtx {
+    base_threshold: f64,
+    ceiling_threshold: f64,
+    has_q: bool,
+    has_zero_top: bool,
+    top_pressure: f64,
+    inv_g: f64,
+    constants: ThermodynamicConstants,
+}
+
+impl CloudBaseTile<'_> {
+    #[inline(never)]
+    fn step_col(
+        &mut self,
+        lj: usize,
+        ctx: &CloudBaseStepCtx,
+        k_glob: usize,
+        p_pair: (f64, f64),
+        zs_j: f64,
+        cctq: (f64, f64, f64),
+    ) -> bool {
+        let (p0, p1) = p_pair;
+        let (cc, t_k, q_k) = cctq;
+        let pf_k = 0.5 * (p0 + p1);
+        let (lnpr, alph) =
+            weather_gphpre_layer(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+        let r_moist = if ctx.has_q {
+            ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k
+        } else {
+            ctx.constants.rd
+        };
+        let rt = r_moist * t_k;
+        let z_k = (self.phi_half[lj] + alph * rt) * ctx.inv_g;
+        self.phi_half[lj] += rt * lnpr;
+
+        if cc.is_finite() {
+            if self.found_base[lj] == 0 && cc >= ctx.base_threshold {
+                self.cloud_base[lj] = z_k;
+                self.cloud_base_agl[lj] = (z_k - zs_j).max(0.0);
+                self.cloud_base_p[lj] = pf_k;
+                self.found_base[lj] = 1;
+            }
+            if self.found_ceil[lj] == 0 && cc > ctx.ceiling_threshold {
+                self.ceiling[lj] = z_k;
+                self.ceiling_agl[lj] = (z_k - zs_j).max(0.0);
+                self.ceiling_p[lj] = pf_k;
+                self.found_ceil[lj] = 1;
+            }
+            if self.found_base[lj] != 0 && self.found_ceil[lj] != 0 {
+                self.done[lj] = 1;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -692,6 +1181,30 @@ impl StreamingSrhAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(u_chunk),
+            WeatherSlice::from_slice(v_chunk),
+            WeatherSlice::from_slice(t_chunk),
+            q_chunk.map(WeatherSlice::from_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: WeatherSlice<'_>,
+        v_chunk: WeatherSlice<'_>,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: Option<WeatherSlice<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
@@ -701,6 +1214,7 @@ impl StreamingSrhAccumulator {
             || u_chunk.len() != exp
             || v_chunk.len() != exp
             || t_chunk.len() != exp
+            || q_chunk.is_some_and(|q| q.len() != exp)
         {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("chunk len {exp}"),
@@ -730,75 +1244,198 @@ impl StreamingSrhAccumulator {
         let bk = hparts.bk;
         let ps = hparts.ps;
         let has_zero_top = hparts.has_zero_top;
-        let phi_half = hparts.phi_half;
 
         let sm = seam.split_mut();
         let (prev_u, prev_v) = sm.field_seams.split_at_mut(ncol);
         let prev_v = &mut prev_v[..ncol];
         let prev_phi = &mut sm.half_seam[..ncol];
-        let done = sm.done;
-        let done_count = sm.done_count;
+        let ctx = SrhStepCtx {
+            has_q: q_chunk.is_some(),
+            has_zero_top,
+            top_pressure,
+            rg,
+            constants,
+        };
 
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                if done[j] != 0 {
-                    continue;
-                }
-                let ps_j = ps[j];
-                let z_thresh = top_height_m * rg + orog[j];
-                let cu = storm_u[j];
-                let cv = storm_v[j];
-                let mut phi_b = phi_half[j];
-
-                for lk in (0..chunk_levels).rev() {
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let uk = u_chunk[idx].to_f64();
-                    let vk = v_chunk[idx].to_f64();
-                    let tk = t_chunk[idx].to_f64();
-                    let qk = q_chunk.map_or(0.0, |q| q[idx].to_f64().max(0.0));
-                    let p0 = ak[k_glob] + bk[k_glob] * ps_j;
-                    let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                    let (lnpr, alph) =
-                        eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top, top_pressure);
-                    let r_moist = if q_chunk.is_some() {
-                        constants.rd + (constants.rv - constants.rd) * q_k_safe(qk)
-                    } else {
-                        constants.rd
-                    };
-                    let rt = r_moist * tk;
-                    let phi_f = phi_b + alph * rt;
-                    phi_b += rt * lnpr;
-
-                    if k_glob < nlev - 1 && (has_prev || lk < chunk_levels - 1) {
-                        // Exact match to `fpsrh_col_with_tc`: `mask = 1 if prev_phi <= z_thresh else 0`
-                        if prev_phi[j] <= z_thresh {
-                            let dz = (phi_f - prev_phi[j]) / rg;
-                            if dz.abs() > 0.0 {
-                                let dudz = (uk - prev_u[j]) / dz;
-                                let dvdz = (vk - prev_v[j]) / dz;
-                                srh[j] += ((prev_v[j] - cv) * dudz - (prev_u[j] - cu) * dvdz) * dz;
-                            }
-                        } else {
-                            ChunkSeamState::mark_done_in(done, done_count, j);
+        let newly_done = SrhTile {
+            phi_half: hparts.phi_half,
+            srh,
+            prev_u,
+            prev_v,
+            prev_phi,
+            done: sm.done,
+        }
+        .dispatch(
+            ncol,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            &|col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut tile_done = 0usize;
+                for lj in 0..tile_cols {
+                    if tile.done[lj] != 0 {
+                        continue;
+                    }
+                    let j = col_start + lj;
+                    let ps_j = ps[j];
+                    let z_thresh = top_height_m * rg + orog[j];
+                    let cu = storm_u[j];
+                    let cv = storm_v[j];
+                    let off = j * chunk_levels;
+                    for lk in (0..chunk_levels).rev() {
+                        let k_glob = k_start + lk;
+                        let can_pair = k_glob < nlev - 1 && (has_prev || lk < chunk_levels - 1);
+                        let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                        let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                        let uk = u_chunk.get_f64(off + lk);
+                        let vk = v_chunk.get_f64(off + lk);
+                        let tk = t_chunk.get_f64(off + lk);
+                        let qk = q_chunk.map_or(0.0, |q| q.get_f64(off + lk).max(0.0));
+                        if tile.step_col(
+                            lj,
+                            &ctx,
+                            (k_glob, can_pair),
+                            (p0, p1),
+                            (z_thresh, cu, cv),
+                            (uk, vk, tk, qk),
+                        ) {
+                            tile_done += 1;
                             break;
                         }
                     }
-                    prev_u[j] = uk;
-                    prev_v[j] = vk;
-                    prev_phi[j] = phi_f;
                 }
-                phi_half[j] = phi_b;
-            }
-        }
+                tile_done
+            },
+            &|o, col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
+                if active_cols == 0 {
+                    return 0;
+                }
+                let global_col_start = o * n_inner + col_start;
+                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let orog_row = &orog[global_col_start..global_col_start + tile_cols];
+                let cu_row = &storm_u[global_col_start..global_col_start + tile_cols];
+                let cv_row = &storm_v[global_col_start..global_col_start + tile_cols];
+                let mut u_scratch = RowScratch::for_slice(u_chunk, tile_cols);
+                let mut v_scratch = RowScratch::for_slice(v_chunk, tile_cols);
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut q_scratch = RowScratch::for_opt_slice(q_chunk, tile_cols);
+                let mut tile_done = 0usize;
+                for lk in (0..chunk_levels).rev() {
+                    if active_cols == 0 {
+                        break;
+                    }
+                    let k_glob = k_start + lk;
+                    let can_pair = k_glob < nlev - 1 && (has_prev || lk < chunk_levels - 1);
+                    let a0 = ak[k_glob];
+                    let b0 = bk[k_glob];
+                    let a1 = ak[k_glob + 1];
+                    let b1 = bk[k_glob + 1];
+                    let row_off = (o * chunk_levels + lk) * n_inner + col_start;
+                    let u_row = read_tile_row_f64(u_chunk, row_off, tile_cols, &mut u_scratch);
+                    let v_row = read_tile_row_f64(v_chunk, row_off, tile_cols, &mut v_scratch);
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    let q_row =
+                        q_chunk.map(|q| read_tile_row_f64(q, row_off, tile_cols, &mut q_scratch));
+                    for lj in 0..tile_cols {
+                        if tile.done[lj] != 0 {
+                            continue;
+                        }
+                        let ps_j = ps_row[lj];
+                        let p0 = a0 + b0 * ps_j;
+                        let p1 = a1 + b1 * ps_j;
+                        let z_thresh = top_height_m * rg + orog_row[lj];
+                        let uk = u_row[lj];
+                        let vk = v_row[lj];
+                        let tk = t_row[lj];
+                        let qk = q_row.map_or(0.0, |q| q[lj].max(0.0));
+                        if tile.step_col(
+                            lj,
+                            &ctx,
+                            (k_glob, can_pair),
+                            (p0, p1),
+                            (z_thresh, cu_row[lj], cv_row[lj]),
+                            (uk, vk, tk, qk),
+                        ) {
+                            tile_done += 1;
+                            active_cols -= 1;
+                        }
+                    }
+                }
+                tile_done
+            },
+        );
+        *sm.done_count += newly_done;
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 1)?;
         Ok(seam.is_all_done())
+    }
+}
+
+define_weather_tile!(SrhTile, {
+    phi_half: f64,
+    srh: f64,
+    prev_u: f64,
+    prev_v: f64,
+    prev_phi: f64,
+    done: u8,
+});
+
+struct SrhStepCtx {
+    has_q: bool,
+    has_zero_top: bool,
+    top_pressure: f64,
+    rg: f64,
+    constants: ThermodynamicConstants,
+}
+
+impl SrhTile<'_> {
+    #[inline(never)]
+    fn step_col(
+        &mut self,
+        lj: usize,
+        ctx: &SrhStepCtx,
+        k_info: (usize, bool),
+        p_pair: (f64, f64),
+        storm: (f64, f64, f64),
+        uvtq: (f64, f64, f64, f64),
+    ) -> bool {
+        let (k_glob, can_pair) = k_info;
+        let (p0, p1) = p_pair;
+        let (z_thresh, cu, cv) = storm;
+        let (uk, vk, tk, qk) = uvtq;
+        let (lnpr, alph) =
+            weather_gphpre_layer(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+        let r_moist = if ctx.has_q {
+            ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k_safe(qk)
+        } else {
+            ctx.constants.rd
+        };
+        let rt = r_moist * tk;
+        let phi_f = self.phi_half[lj] + alph * rt;
+        self.phi_half[lj] += rt * lnpr;
+
+        if can_pair {
+            // Exact match to `fpsrh_col_with_tc`: `mask = 1 if prev_phi <= z_thresh else 0`
+            if self.prev_phi[lj] <= z_thresh {
+                let dz = (phi_f - self.prev_phi[lj]) / ctx.rg;
+                if dz.abs() > 0.0 {
+                    let dudz = (uk - self.prev_u[lj]) / dz;
+                    let dvdz = (vk - self.prev_v[lj]) / dz;
+                    self.srh[lj] +=
+                        ((self.prev_v[lj] - cv) * dudz - (self.prev_u[lj] - cu) * dvdz) * dz;
+                }
+            } else {
+                self.done[lj] = 1;
+                return true;
+            }
+        }
+        self.prev_u[lj] = uk;
+        self.prev_v[lj] = vk;
+        self.prev_phi[lj] = phi_f;
+        false
     }
 }
 
@@ -947,6 +1584,25 @@ impl StreamingWindGustAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(u_chunk),
+            WeatherSlice::from_slice(v_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: WeatherSlice<'_>,
+        v_chunk: WeatherSlice<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -977,74 +1633,164 @@ impl StreamingWindGustAccumulator {
         let prev_p = &mut sm.coord_seam[..ncol];
         let (prev_u, prev_v) = sm.field_seams.split_at_mut(ncol);
         let prev_v = &mut prev_v[..ncol];
-        let done = sm.done;
-        let done_count = sm.done_count;
 
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                if done[j] != 0 {
-                    continue;
-                }
-                let ps_j = ps[j];
-                for lk in (0..chunk_levels).rev() {
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let pf = 0.5
-                        * (ak[k_glob] + bk[k_glob] * ps_j + ak[k_glob + 1] + bk[k_glob + 1] * ps_j);
-                    let uk = u_chunk[idx].to_f64();
-                    let vk = v_chunk[idx].to_f64();
-
-                    if prev_p[j].is_finite() {
-                        if got_950[j] == 0 && prev_p[j] >= 95_000.0 && pf <= 95_000.0 {
-                            let w = (95_000.0 - prev_p[j]) / (pf - prev_p[j]);
-                            u950[j] = prev_u[j] + w * (uk - prev_u[j]);
-                            v950[j] = prev_v[j] + w * (vk - prev_v[j]);
-                            got_950[j] = 1;
-                        }
-                        if got_850[j] == 0 && prev_p[j] >= 85_000.0 && pf <= 85_000.0 {
-                            let w = (85_000.0 - prev_p[j]) / (pf - prev_p[j]);
-                            u850[j] = prev_u[j] + w * (uk - prev_u[j]);
-                            v850[j] = prev_v[j] + w * (vk - prev_v[j]);
-                            got_850[j] = 1;
-                            ChunkSeamState::mark_done_in(done, done_count, j);
+        let newly_done = WindGustTile {
+            prev_p,
+            prev_u,
+            prev_v,
+            u950,
+            v950,
+            u850,
+            v850,
+            got_950,
+            got_850,
+            done: sm.done,
+        }
+        .dispatch(
+            ncol,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            &|col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut tile_done = 0usize;
+                for lj in 0..tile_cols {
+                    if tile.done[lj] != 0 {
+                        continue;
+                    }
+                    let j = col_start + lj;
+                    let ps_j = ps[j];
+                    let off = j * chunk_levels;
+                    for lk in (0..chunk_levels).rev() {
+                        let k_glob = k_start + lk;
+                        let pf = 0.5
+                            * (ak[k_glob]
+                                + bk[k_glob] * ps_j
+                                + ak[k_glob + 1]
+                                + bk[k_glob + 1] * ps_j);
+                        let uk = u_chunk.get_f64(off + lk);
+                        let vk = v_chunk.get_f64(off + lk);
+                        if tile.step_col(lj, pf, uk, vk) {
+                            tile_done += 1;
                             break;
                         }
                     }
-                    if pf < 85_000.0 && got_850[j] == 0 {
-                        u850[j] = uk;
-                        v850[j] = vk;
-                        got_850[j] = 1;
-                        ChunkSeamState::mark_done_in(done, done_count, j);
+                }
+                tile_done
+            },
+            &|o, col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
+                if active_cols == 0 {
+                    return 0;
+                }
+                let global_col_start = o * n_inner + col_start;
+                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let mut u_scratch = RowScratch::for_slice(u_chunk, tile_cols);
+                let mut v_scratch = RowScratch::for_slice(v_chunk, tile_cols);
+                let mut tile_done = 0usize;
+                for lk in (0..chunk_levels).rev() {
+                    if active_cols == 0 {
                         break;
                     }
-                    prev_p[j] = pf;
-                    prev_u[j] = uk;
-                    prev_v[j] = vk;
+                    let k_glob = k_start + lk;
+                    let a0 = ak[k_glob];
+                    let b0 = bk[k_glob];
+                    let a1 = ak[k_glob + 1];
+                    let b1 = bk[k_glob + 1];
+                    let row_off = (o * chunk_levels + lk) * n_inner + col_start;
+                    let u_row = read_tile_row_f64(u_chunk, row_off, tile_cols, &mut u_scratch);
+                    let v_row = read_tile_row_f64(v_chunk, row_off, tile_cols, &mut v_scratch);
+                    for lj in 0..tile_cols {
+                        if tile.done[lj] != 0 {
+                            continue;
+                        }
+                        let ps_j = ps_row[lj];
+                        let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
+                        if tile.step_col(lj, pf, u_row[lj], v_row[lj]) {
+                            tile_done += 1;
+                            active_cols -= 1;
+                        }
+                    }
                 }
-            }
-        }
+                tile_done
+            },
+        );
+        *sm.done_count += newly_done;
         seam.commit_chunk_range(k_start, k_stop, 1)?;
         Ok(seam.is_all_done())
     }
 }
 
+define_weather_tile!(WindGustTile, {
+    prev_p: f64,
+    prev_u: f64,
+    prev_v: f64,
+    u950: f64,
+    v950: f64,
+    u850: f64,
+    v850: f64,
+    got_950: u8,
+    got_850: u8,
+    done: u8,
+});
+
+impl WindGustTile<'_> {
+    #[inline(never)]
+    fn step_col(&mut self, lj: usize, pf: f64, uk: f64, vk: f64) -> bool {
+        if self.prev_p[lj].is_finite() {
+            if self.got_950[lj] == 0 && self.prev_p[lj] >= 95_000.0 && pf <= 95_000.0 {
+                let w = (95_000.0 - self.prev_p[lj]) / (pf - self.prev_p[lj]);
+                self.u950[lj] = self.prev_u[lj] + w * (uk - self.prev_u[lj]);
+                self.v950[lj] = self.prev_v[lj] + w * (vk - self.prev_v[lj]);
+                self.got_950[lj] = 1;
+            }
+            if self.got_850[lj] == 0 && self.prev_p[lj] >= 85_000.0 && pf <= 85_000.0 {
+                let w = (85_000.0 - self.prev_p[lj]) / (pf - self.prev_p[lj]);
+                self.u850[lj] = self.prev_u[lj] + w * (uk - self.prev_u[lj]);
+                self.v850[lj] = self.prev_v[lj] + w * (vk - self.prev_v[lj]);
+                self.got_850[lj] = 1;
+                self.done[lj] = 1;
+                return true;
+            }
+        }
+        if pf < 85_000.0 && self.got_850[lj] == 0 {
+            self.u850[lj] = uk;
+            self.v850[lj] = vk;
+            self.got_850[lj] = 1;
+            self.done[lj] = 1;
+            return true;
+        }
+        self.prev_p[lj] = pf;
+        self.prev_u[lj] = uk;
+        self.prev_v[lj] = vk;
+        false
+    }
+}
+
 impl StreamingWindGustAccumulator {
     fn compute_gust_in_place(&self, out: &mut [f64]) {
-        for j in 0..self.ncol {
-            let spd10 = self.u10[j].hypot(self.v10[j]);
-            let conv = if self.got_850[j] != 0 && self.got_950[j] != 0 {
-                let du = self.u850[j] - out[j];
-                let dv = self.v850[j] - self.v950[j];
-                self.c_conv * du.hypot(dv)
-            } else {
-                0.0
-            };
-            out[j] = spd10 + conv;
+        let apply_tile = |col_start: usize, out_t: &mut [f64]| {
+            for (lj, dst) in out_t.iter_mut().enumerate() {
+                let j = col_start + lj;
+                let spd10 = self.u10[j].hypot(self.v10[j]);
+                let conv = if self.got_850[j] != 0 && self.got_950[j] != 0 {
+                    let du = self.u850[j] - *dst;
+                    let dv = self.v850[j] - self.v950[j];
+                    self.c_conv * du.hypot(dv)
+                } else {
+                    0.0
+                };
+                *dst = spd10 + conv;
+            }
+        };
+        let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
+        if should_parallelize(self.ncol) {
+            out.par_chunks_mut(tile_w)
+                .enumerate()
+                .for_each(|(t_idx, out_t)| apply_tile(t_idx * tile_w, out_t));
+        } else {
+            apply_tile(0, out);
         }
     }
 }
@@ -1219,68 +1965,207 @@ impl StreamingPrecipitationTypeAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(t_chunk),
+            precip_rate,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: WeatherSlice<'_>,
+        precip_rate: Option<&[f64]>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
-        if n_outer * n_inner != self.ncol || t_chunk.len() != self.ncol * chunk_levels {
+        if n_outer * n_inner != self.ncol
+            || t_chunk.len() != self.ncol * chunk_levels
+            || precip_rate.is_some_and(|pr| pr.len() != self.ncol)
+        {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("t_chunk len {}", self.ncol * chunk_levels),
                 actual: t_chunk.len().to_string(),
             });
         }
+        let ncol = self.ncol;
+        let nlev = self.nlev;
         let t_melt = self.t_melt_override.unwrap_or(self.constants.t_ref);
         let warm_nose_offset = self.warm_nose_offset;
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                if self.seam.done[j] != 0 {
-                    continue;
-                }
-                if let Some(pr) = precip_rate {
-                    if pr[j] <= 0.0 {
-                        self.ptype[j] = 0.0;
-                        self.seam.mark_done(j);
+        let top_pressure_pa = self.top_pressure_pa;
+        let Self {
+            ak,
+            bk,
+            ps,
+            seam,
+            t_sfc,
+            t_max_aloft,
+            has_cold_below,
+            has_warm_nose,
+            ptype,
+            ..
+        } = self;
+        let sm = seam.split_mut();
+        let ctx = PrecipTypeStepCtx {
+            nlev,
+            t_melt,
+            warm_nose_offset,
+            top_pressure_pa,
+        };
+
+        let newly_done = PrecipTypeTile {
+            t_sfc,
+            t_max_aloft,
+            has_cold_below,
+            has_warm_nose,
+            ptype,
+            done: sm.done,
+        }
+        .dispatch(
+            ncol,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            &|col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut tile_done = 0usize;
+                for lj in 0..tile_cols {
+                    if tile.done[lj] != 0 {
                         continue;
                     }
+                    let j = col_start + lj;
+                    if let Some(pr) = precip_rate {
+                        if pr[j] <= 0.0 {
+                            tile.ptype[lj] = 0.0;
+                            tile.done[lj] = 1;
+                            tile_done += 1;
+                            continue;
+                        }
+                    }
+                    let ps_j = ps[j];
+                    let off = j * chunk_levels;
+                    for lk in (0..chunk_levels).rev() {
+                        let k_glob = k_start + lk;
+                        let pf = 0.5
+                            * (ak[k_glob]
+                                + bk[k_glob] * ps_j
+                                + ak[k_glob + 1]
+                                + bk[k_glob + 1] * ps_j);
+                        let tk = t_chunk.get_f64(off + lk);
+                        if tile.step_col(lj, &ctx, k_glob, pf, tk) {
+                            tile_done += 1;
+                            break;
+                        }
+                    }
                 }
-                let ps_j = self.ps[j];
+                tile_done
+            },
+            &|o, col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let global_col_start = o * n_inner + col_start;
+                let mut tile_done = 0usize;
+                if let Some(pr) = precip_rate {
+                    let pr_row = &pr[global_col_start..global_col_start + tile_cols];
+                    for lj in 0..tile_cols {
+                        if tile.done[lj] == 0 && pr_row[lj] <= 0.0 {
+                            tile.ptype[lj] = 0.0;
+                            tile.done[lj] = 1;
+                            tile_done += 1;
+                        }
+                    }
+                }
+                let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
+                if active_cols == 0 {
+                    return tile_done;
+                }
+                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
                 for lk in (0..chunk_levels).rev() {
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let pf = 0.5
-                        * (self.ak[k_glob]
-                            + self.bk[k_glob] * ps_j
-                            + self.ak[k_glob + 1]
-                            + self.bk[k_glob + 1] * ps_j);
-                    let tk = t_chunk[idx].to_f64();
-                    if k_glob == self.nlev - 1 {
-                        self.t_sfc[j] = tk;
-                    }
-                    if tk.is_finite() {
-                        if tk > self.t_max_aloft[j] {
-                            self.t_max_aloft[j] = tk;
-                        }
-                        if tk <= t_melt {
-                            if self.has_warm_nose[j] == 0 {
-                                self.has_cold_below[j] = 1;
-                            }
-                        } else if self.has_cold_below[j] != 0 && tk > t_melt + warm_nose_offset {
-                            self.has_warm_nose[j] = 1;
-                        }
-                    }
-                    if pf < self.top_pressure_pa {
-                        self.seam.mark_done(j);
+                    if active_cols == 0 {
                         break;
                     }
+                    let k_glob = k_start + lk;
+                    let a0 = ak[k_glob];
+                    let b0 = bk[k_glob];
+                    let a1 = ak[k_glob + 1];
+                    let b1 = bk[k_glob + 1];
+                    let row_off = (o * chunk_levels + lk) * n_inner + col_start;
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    for lj in 0..tile_cols {
+                        if tile.done[lj] != 0 {
+                            continue;
+                        }
+                        let ps_j = ps_row[lj];
+                        let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
+                        if tile.step_col(lj, &ctx, k_glob, pf, t_row[lj]) {
+                            tile_done += 1;
+                            active_cols -= 1;
+                        }
+                    }
                 }
+                tile_done
+            },
+        );
+        *sm.done_count += newly_done;
+        seam.commit_chunk_range(k_start, k_stop, 0)?;
+        Ok(seam.is_all_done())
+    }
+}
+
+define_weather_tile!(PrecipTypeTile, {
+    t_sfc: f64,
+    t_max_aloft: f64,
+    has_cold_below: u8,
+    has_warm_nose: u8,
+    ptype: f64,
+    done: u8,
+});
+
+struct PrecipTypeStepCtx {
+    nlev: usize,
+    t_melt: f64,
+    warm_nose_offset: f64,
+    top_pressure_pa: f64,
+}
+
+impl PrecipTypeTile<'_> {
+    #[inline(never)]
+    fn step_col(
+        &mut self,
+        lj: usize,
+        ctx: &PrecipTypeStepCtx,
+        k_glob: usize,
+        pf: f64,
+        tk: f64,
+    ) -> bool {
+        if k_glob == ctx.nlev - 1 {
+            self.t_sfc[lj] = tk;
+        }
+        if tk.is_finite() {
+            if tk > self.t_max_aloft[lj] {
+                self.t_max_aloft[lj] = tk;
+            }
+            if tk <= ctx.t_melt {
+                if self.has_warm_nose[lj] == 0 {
+                    self.has_cold_below[lj] = 1;
+                }
+            } else if self.has_cold_below[lj] != 0 && tk > ctx.t_melt + ctx.warm_nose_offset {
+                self.has_warm_nose[lj] = 1;
             }
         }
-        self.seam.commit_chunk_range(k_start, k_stop, 0)?;
-        Ok(self.seam.is_all_done())
+        if pf < ctx.top_pressure_pa {
+            self.done[lj] = 1;
+            return true;
+        }
+        false
     }
 }
 
@@ -1340,21 +2225,32 @@ impl StreamingPrecipitationTypeAccumulator {
     fn finalize_ptype_into(&self, out: &mut [f64]) {
         let t_melt = self.t_melt_override.unwrap_or(self.constants.t_ref);
         let warm_nose_offset = self.warm_nose_offset;
-        for (j, dst) in out.iter_mut().enumerate() {
-            let ts = self.t_sfc[j];
-            *dst = if !ts.is_finite() {
-                f64::NAN
-            } else if ts > t_melt + warm_nose_offset {
-                1.0
-            } else if ts > t_melt {
-                6.0
-            } else if self.has_warm_nose[j] != 0 {
-                3.0
-            } else if self.t_max_aloft[j] > t_melt {
-                8.0
-            } else {
-                5.0
-            };
+        let apply_tile = |col_start: usize, out_t: &mut [f64]| {
+            for (lj, dst) in out_t.iter_mut().enumerate() {
+                let j = col_start + lj;
+                let ts = self.t_sfc[j];
+                *dst = if !ts.is_finite() {
+                    f64::NAN
+                } else if ts > t_melt + warm_nose_offset {
+                    1.0
+                } else if ts > t_melt {
+                    6.0
+                } else if self.has_warm_nose[j] != 0 {
+                    3.0
+                } else if self.t_max_aloft[j] > t_melt {
+                    8.0
+                } else {
+                    5.0
+                };
+            }
+        };
+        let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
+        if should_parallelize(self.ncol) {
+            out.par_chunks_mut(tile_w)
+                .enumerate()
+                .for_each(|(t_idx, out_t)| apply_tile(t_idx * tile_w, out_t));
+        } else {
+            apply_tile(0, out);
         }
     }
 }
@@ -1423,6 +2319,25 @@ impl StreamingCapeCinAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(t_chunk),
+            WeatherSlice::from_slice(q_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: WeatherSlice<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         self.hydro.validate_chunk_range(k_start, k_stop)?;
@@ -1434,6 +2349,7 @@ impl StreamingCapeCinAccumulator {
                 actual: t_chunk.len().to_string(),
             });
         }
+        let ncol = self.ncol;
         let top_pressure_pa = self.top_pressure_pa;
         let Self {
             hydro,
@@ -1454,67 +2370,162 @@ impl StreamingCapeCinAccumulator {
         let bk = hparts.bk;
         let ps = hparts.ps;
         let has_zero_top = hparts.has_zero_top;
-        let phi_half = hparts.phi_half;
         let sm = seam.split_mut();
-        let done = sm.done;
-        let done_count = sm.done_count;
+        let ctx = CapeCinStepCtx {
+            top_pressure_pa,
+            has_zero_top,
+            top_pressure,
+            inv_g,
+            constants,
+        };
 
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                if done[j] != 0 {
-                    continue;
-                }
-                let ps_j = ps[j];
-                let mut phi_b = phi_half[j];
-                for lk in (0..chunk_levels).rev() {
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let tk = t_chunk[idx].to_f64();
-                    let qk = q_chunk[idx].to_f64().max(0.0);
-                    let p0 = ak[k_glob] + bk[k_glob] * ps_j;
-                    let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                    let pf = 0.5 * (p0 + p1);
-                    let (lnpr, alph) =
-                        eval_gphpre_layer_fast(p0, p1, k_glob == 0, has_zero_top, top_pressure);
-                    let rt = (constants.rd + (constants.rv - constants.rd) * qk) * tk;
-                    let z_k = (phi_b + alph * rt) * inv_g;
-                    phi_b += rt * lnpr;
-
-                    if has_parcel[j] == 0 {
-                        let theta_e = tk
-                            * (100_000.0 / pf).powf(constants.rd / constants.cp_dry)
-                            * (constants.lv * qk / (constants.cp_dry * tk.max(150.0))).exp();
-                        parcel_theta_e[j] = theta_e;
-                        has_parcel[j] = 1;
-                    } else if prev_z[j].is_finite() {
-                        let dz = (z_k - prev_z[j]).max(0.0);
-                        let t_env_v = tk * (1.0 + constants.retv * qk);
-                        let t_par_approx = parcel_theta_e[j]
-                            * (pf / 100_000.0).powf(constants.rd / constants.cp_dry);
-                        let buoy = constants.g * (t_par_approx - t_env_v) / t_env_v.max(100.0);
-                        if buoy > 0.0 {
-                            cape[j] += buoy * dz;
-                        } else if cape[j] == 0.0 {
-                            cin[j] += buoy * dz;
+        let newly_done = CapeCinTile {
+            phi_half: hparts.phi_half,
+            parcel_theta_e,
+            cape,
+            cin,
+            prev_z,
+            has_parcel,
+            done: sm.done,
+        }
+        .dispatch(
+            ncol,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            &|col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut tile_done = 0usize;
+                for lj in 0..tile_cols {
+                    if tile.done[lj] != 0 {
+                        continue;
+                    }
+                    let j = col_start + lj;
+                    let ps_j = ps[j];
+                    let off = j * chunk_levels;
+                    for lk in (0..chunk_levels).rev() {
+                        let k_glob = k_start + lk;
+                        let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                        let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                        let tk = t_chunk.get_f64(off + lk);
+                        let qk = q_chunk.get_f64(off + lk).max(0.0);
+                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), tk, qk) {
+                            tile_done += 1;
+                            break;
                         }
                     }
-                    prev_z[j] = z_k;
-                    if pf < top_pressure_pa {
-                        ChunkSeamState::mark_done_in(done, done_count, j);
+                }
+                tile_done
+            },
+            &|o, col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
+                if active_cols == 0 {
+                    return 0;
+                }
+                let global_col_start = o * n_inner + col_start;
+                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut q_scratch = RowScratch::for_slice(q_chunk, tile_cols);
+                let mut tile_done = 0usize;
+                for lk in (0..chunk_levels).rev() {
+                    if active_cols == 0 {
                         break;
                     }
+                    let k_glob = k_start + lk;
+                    let a0 = ak[k_glob];
+                    let b0 = bk[k_glob];
+                    let a1 = ak[k_glob + 1];
+                    let b1 = bk[k_glob + 1];
+                    let row_off = (o * chunk_levels + lk) * n_inner + col_start;
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    let q_row = read_tile_row_f64(q_chunk, row_off, tile_cols, &mut q_scratch);
+                    for lj in 0..tile_cols {
+                        if tile.done[lj] != 0 {
+                            continue;
+                        }
+                        let ps_j = ps_row[lj];
+                        let p0 = a0 + b0 * ps_j;
+                        let p1 = a1 + b1 * ps_j;
+                        let tk = t_row[lj];
+                        let qk = q_row[lj].max(0.0);
+                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), tk, qk) {
+                            tile_done += 1;
+                            active_cols -= 1;
+                        }
+                    }
                 }
-                phi_half[j] = phi_b;
-            }
-        }
+                tile_done
+            },
+        );
+        *sm.done_count += newly_done;
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 0)?;
         Ok(seam.is_all_done())
+    }
+}
+
+define_weather_tile!(CapeCinTile, {
+    phi_half: f64,
+    parcel_theta_e: f64,
+    cape: f64,
+    cin: f64,
+    prev_z: f64,
+    has_parcel: u8,
+    done: u8,
+});
+
+struct CapeCinStepCtx {
+    top_pressure_pa: f64,
+    has_zero_top: bool,
+    top_pressure: f64,
+    inv_g: f64,
+    constants: ThermodynamicConstants,
+}
+
+impl CapeCinTile<'_> {
+    #[inline(never)]
+    fn step_col(
+        &mut self,
+        lj: usize,
+        ctx: &CapeCinStepCtx,
+        k_glob: usize,
+        p_pair: (f64, f64),
+        tk: f64,
+        qk: f64,
+    ) -> bool {
+        let (p0, p1) = p_pair;
+        let pf = 0.5 * (p0 + p1);
+        let (lnpr, alph) =
+            weather_gphpre_layer(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+        let rt = (ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * qk) * tk;
+        let z_k = (self.phi_half[lj] + alph * rt) * ctx.inv_g;
+        self.phi_half[lj] += rt * lnpr;
+
+        if self.has_parcel[lj] == 0 {
+            let theta_e = tk
+                * (100_000.0 / pf).powf(ctx.constants.rd / ctx.constants.cp_dry)
+                * (ctx.constants.lv * qk / (ctx.constants.cp_dry * tk.max(150.0))).exp();
+            self.parcel_theta_e[lj] = theta_e;
+            self.has_parcel[lj] = 1;
+        } else if self.prev_z[lj].is_finite() {
+            let dz = (z_k - self.prev_z[lj]).max(0.0);
+            let t_env_v = tk * (1.0 + ctx.constants.retv * qk);
+            let t_par_approx = self.parcel_theta_e[lj]
+                * (pf / 100_000.0).powf(ctx.constants.rd / ctx.constants.cp_dry);
+            let buoy = ctx.constants.g * (t_par_approx - t_env_v) / t_env_v.max(100.0);
+            if buoy > 0.0 {
+                self.cape[lj] += buoy * dz;
+            } else if self.cape[lj] == 0.0 {
+                self.cin[lj] += buoy * dz;
+            }
+        }
+        self.prev_z[lj] = z_k;
+        if pf < ctx.top_pressure_pa {
+            self.done[lj] = 1;
+            return true;
+        }
+        false
     }
 }
 
@@ -1699,6 +2710,23 @@ impl StreamingTropopauseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(t_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    fn update_chunk_erased(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: WeatherSlice<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -1726,59 +2754,148 @@ impl StreamingTropopauseAccumulator {
         let sm = seam.split_mut();
         let prev_p = &mut sm.coord_seam[..ncol];
         let prev_t = &mut sm.field_seams[..ncol];
-        let done = sm.done;
-        let done_count = sm.done_count;
+        let ctx = TropopauseStepCtx {
+            p_min_pa,
+            p_max_pa,
+            lapse_rate,
+            g_over_rd,
+        };
 
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                if done[j] != 0 {
-                    continue;
-                }
-                let ps_j = ps[j];
-                for lk in (0..chunk_levels).rev() {
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let pf = 0.5
-                        * (ak[k_glob] + bk[k_glob] * ps_j + ak[k_glob + 1] + bk[k_glob + 1] * ps_j);
-                    let tk = t_chunk[idx].to_f64();
-
-                    if prev_p[j].is_finite()
-                        && prev_t[j].is_finite()
-                        && tk.is_finite()
-                        && pf <= p_max_pa
-                        && pf >= p_min_pa
-                    {
-                        // WMO lapse rate: -dT/dz = (g / R_d) * (p / T) * (dT / dp) <= 2e-3 K m-1
-                        let dp = prev_p[j] - pf;
-                        if dp > 0.0 {
-                            let dtdz = -g_over_rd
-                                * (0.5 * (prev_p[j] + pf) / (0.5 * (prev_t[j] + tk)))
-                                * ((prev_t[j] - tk) / dp);
-                            if dtdz <= lapse_rate && trop_level[j] == usize::MAX {
-                                trop_p[j] = pf;
-                                trop_t[j] = tk;
-                                trop_level[j] = k_glob;
-                                ChunkSeamState::mark_done_in(done, done_count, j);
-                                break;
-                            }
+        let newly_done = TropopauseTile {
+            prev_p,
+            prev_t,
+            trop_p,
+            trop_t,
+            trop_level,
+            done: sm.done,
+        }
+        .dispatch(
+            ncol,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            &|col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut tile_done = 0usize;
+                for lj in 0..tile_cols {
+                    if tile.done[lj] != 0 {
+                        continue;
+                    }
+                    let j = col_start + lj;
+                    let ps_j = ps[j];
+                    let off = j * chunk_levels;
+                    for lk in (0..chunk_levels).rev() {
+                        let k_glob = k_start + lk;
+                        let pf = 0.5
+                            * (ak[k_glob]
+                                + bk[k_glob] * ps_j
+                                + ak[k_glob + 1]
+                                + bk[k_glob + 1] * ps_j);
+                        let tk = t_chunk.get_f64(off + lk);
+                        if tile.step_col(lj, &ctx, k_glob, pf, tk) {
+                            tile_done += 1;
+                            break;
                         }
                     }
-                    if pf < p_min_pa {
-                        ChunkSeamState::mark_done_in(done, done_count, j);
+                }
+                tile_done
+            },
+            &|o, col_start, mut tile| {
+                let tile_cols = tile.done.len();
+                let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
+                if active_cols == 0 {
+                    return 0;
+                }
+                let global_col_start = o * n_inner + col_start;
+                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut tile_done = 0usize;
+                for lk in (0..chunk_levels).rev() {
+                    if active_cols == 0 {
                         break;
                     }
-                    prev_p[j] = pf;
-                    prev_t[j] = tk;
+                    let k_glob = k_start + lk;
+                    let a0 = ak[k_glob];
+                    let b0 = bk[k_glob];
+                    let a1 = ak[k_glob + 1];
+                    let b1 = bk[k_glob + 1];
+                    let row_off = (o * chunk_levels + lk) * n_inner + col_start;
+                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    for lj in 0..tile_cols {
+                        if tile.done[lj] != 0 {
+                            continue;
+                        }
+                        let ps_j = ps_row[lj];
+                        let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
+                        if tile.step_col(lj, &ctx, k_glob, pf, t_row[lj]) {
+                            tile_done += 1;
+                            active_cols -= 1;
+                        }
+                    }
+                }
+                tile_done
+            },
+        );
+        *sm.done_count += newly_done;
+        seam.commit_chunk_range(k_start, k_stop, 1)?;
+        Ok(seam.is_all_done())
+    }
+}
+
+define_weather_tile!(TropopauseTile, {
+    prev_p: f64,
+    prev_t: f64,
+    trop_p: f64,
+    trop_t: f64,
+    trop_level: usize,
+    done: u8,
+});
+
+struct TropopauseStepCtx {
+    p_min_pa: f64,
+    p_max_pa: f64,
+    lapse_rate: f64,
+    g_over_rd: f64,
+}
+
+impl TropopauseTile<'_> {
+    #[inline(never)]
+    fn step_col(
+        &mut self,
+        lj: usize,
+        ctx: &TropopauseStepCtx,
+        k_glob: usize,
+        pf: f64,
+        tk: f64,
+    ) -> bool {
+        if self.prev_p[lj].is_finite()
+            && self.prev_t[lj].is_finite()
+            && tk.is_finite()
+            && pf <= ctx.p_max_pa
+            && pf >= ctx.p_min_pa
+        {
+            // WMO lapse rate: -dT/dz = (g / R_d) * (p / T) * (dT / dp) <= 2e-3 K m-1
+            let dp = self.prev_p[lj] - pf;
+            if dp > 0.0 {
+                let dtdz = -ctx.g_over_rd
+                    * (0.5 * (self.prev_p[lj] + pf) / (0.5 * (self.prev_t[lj] + tk)))
+                    * ((self.prev_t[lj] - tk) / dp);
+                if dtdz <= ctx.lapse_rate && self.trop_level[lj] == usize::MAX {
+                    self.trop_p[lj] = pf;
+                    self.trop_t[lj] = tk;
+                    self.trop_level[lj] = k_glob;
+                    self.done[lj] = 1;
+                    return true;
                 }
             }
         }
-        seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(seam.is_all_done())
+        if pf < ctx.p_min_pa {
+            self.done[lj] = 1;
+            return true;
+        }
+        self.prev_p[lj] = pf;
+        self.prev_t[lj] = tk;
+        false
     }
 }
 
@@ -1788,10 +2905,17 @@ impl StreamingTropopauseAccumulator {
         pressure: Vec<f64>,
         temperature: Vec<f64>,
     ) -> TropopauseResult<f64> {
-        let mut level = vec![0_i32; self.ncol];
-        for (j, &lvl) in self.trop_level.iter().enumerate() {
-            level[j] = if lvl == usize::MAX { -1 } else { lvl as i32 };
-        }
+        let level: Vec<i32> = if should_parallelize(self.ncol) {
+            self.trop_level
+                .par_iter()
+                .map(|&lvl| if lvl == usize::MAX { -1 } else { lvl as i32 })
+                .collect()
+        } else {
+            self.trop_level
+                .iter()
+                .map(|&lvl| if lvl == usize::MAX { -1 } else { lvl as i32 })
+                .collect()
+        };
         TropopauseResult {
             level_index: level,
             pressure,

@@ -1166,3 +1166,327 @@ def test_xarray_accessor_streaming_budget_formulation() -> None:
 
     with pytest.raises(ValueError, match="formulation"):
         ds.fp.streaming_budget(ak=ak, bk=bk, surface_pressure=ps, formulation="bad_mode")
+
+
+def _build_strided_3d_atmos(ny: int = 64, nx: int = 64, nlev: int = 20) -> dict[str, Any]:
+    ncol = ny * nx
+    d = _synthetic_atmosphere(ncol=ncol, nlev=nlev)
+    return {
+        "ny": ny,
+        "nx": nx,
+        "ncol": ncol,
+        "nlev": nlev,
+        "ak": d["ak"],
+        "bk": d["bk"],
+        "ps": d["ps"].reshape(ny, nx),
+        "orog": d["orog"].reshape(ny, nx),
+        "zs": (d["orog"] / 9.80665).reshape(ny, nx),
+        "t": np.ascontiguousarray(d["t"].T.reshape(nlev, ny, nx)),
+        "q": np.ascontiguousarray(d["q"].T.reshape(nlev, ny, nx)),
+        "u": np.ascontiguousarray(d["u"].T.reshape(nlev, ny, nx)),
+        "v": np.ascontiguousarray(d["v"].T.reshape(nlev, ny, nx)),
+    }
+
+
+def test_multitile_strided_chunk_levels_ny_nx_parity() -> None:
+    d = _build_strided_3d_atmos(ny=64, nx=64, nlev=20)
+    ny, nx, ncol, nlev = d["ny"], d["nx"], d["ncol"], d["nlev"]
+    ak, bk, ps, orog, zs = d["ak"], d["bk"], d["ps"], d["orog"], d["zs"]
+    t, q, u, v = d["t"], d["q"], d["u"], d["v"]
+    cl = 7
+
+    # 1. Column integral (generic, tcwv, ivt, column_energy) on (chunk_levels, ny, nx)
+    ref_gen = fp.column_integral(q, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0)
+    ref_tcwv = fp.diagnose_tcwv(q, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0)
+    ref_uq, ref_vq, ref_ivt = fp.diagnose_ivt(
+        q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0
+    )
+    ref_dse, ref_mse, ref_ke = fp.diagnose_column_energy(
+        t,
+        specific_humidity=q,
+        u=u,
+        v=v,
+        orography_geopotential=orog,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=0,
+    )
+
+    acc_gen = fp.StreamingColumnIntegralAccumulator.hybrid("generic", ak, bk, ps, vertical_axis=0)
+    acc_tcwv = fp.StreamingColumnIntegralAccumulator.hybrid("tcwv", ak, bk, ps, vertical_axis=0)
+    acc_ivt = fp.StreamingColumnIntegralAccumulator.hybrid("ivt", ak, bk, ps, vertical_axis=0)
+    acc_ce = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "column_energy", ak, bk, ps, phis=orog, has_q=True, has_ke=True, vertical_axis=0
+    )
+    for ks, ke in _bottom_up_ranges(nlev, cl):
+        acc_gen.update_scalar(ks, ke, q[ks:ke])
+        acc_tcwv.update_scalar(ks, ke, q[ks:ke])
+        acc_ivt.update_ivt(ks, ke, q[ks:ke], u[ks:ke], v[ks:ke])
+        acc_ce.update_energy(ks, ke, t[ks:ke], q=q[ks:ke], u=u[ks:ke], v=v[ks:ke])
+
+    np.testing.assert_allclose(acc_gen.finalize(), ref_gen, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(acc_tcwv.finalize(), ref_tcwv, rtol=1e-12, atol=1e-12)
+    gu, gv, gm = acc_ivt.finalize()
+    np.testing.assert_allclose(gu, ref_uq, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(gv, ref_vq, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(gm, ref_ivt, rtol=1e-12, atol=1e-12)
+    ce = acc_ce.finalize()
+    np.testing.assert_allclose(ce["dse"], ref_dse, rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(ce["mse"], ref_mse, rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(ce["ke"], ref_ke, rtol=1e-12, atol=1e-6)
+
+    # 2. Conservative remap (PPM) on (chunk_levels, ny, nx)
+    tgt_half = np.array([0.0, 5_000.0, 20_000.0, 50_000.0, 80_000.0, 105_000.0])
+    ref_cr = (
+        fp.vertical_conservative_remap(
+            q,
+            target_half_pressures=tgt_half,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=ps,
+            axis=0,
+            method="ppm",
+            out_of_bounds="nan",
+        )
+        .transpose(1, 2, 0)
+        .reshape(ncol, tgt_half.size - 1)
+    )
+    acc_cr = fp.StreamingConservativeRemapAccumulator.hybrid_to_pressures(
+        ak, bk, ps, tgt_half, method="ppm", out_of_bounds="nan"
+    )
+    for ks in range(0, nlev, cl):
+        ke = min(nlev, ks + cl)
+        acc_cr.update(ks, ke, q[ks:ke])
+    np.testing.assert_allclose(acc_cr.finalize(), ref_cr, rtol=1e-12, atol=1e-12)
+
+    # 3. Vertical interp (ppq, ppt, ppuv, ppgeop) on (chunk_levels, ny, nx) with edge-case targets
+    tgt_edge = np.array([85_000.0, 200.0, 50_000.0, 105_000.0, 50_000.0, 10.0])
+    for mode, f0, f1 in [
+        ("ppq", q, None),
+        ("ppt", t, None),
+        ("ppuv", u, v),
+        ("ppgeop", t, None),
+    ]:
+        acc_mono = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode, ak, bk, ps, tgt_edge, orog=orog if mode == "ppgeop" else None
+        )
+        acc_mono.update(0, nlev, f0, f1)
+        ref = acc_mono.finalize()
+
+        acc_7 = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode, ak, bk, ps, tgt_edge, orog=orog if mode == "ppgeop" else None
+        )
+        acc_1 = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode, ak, bk, ps, tgt_edge, orog=orog if mode == "ppgeop" else None
+        )
+        for ks, ke in _bottom_up_ranges(nlev, cl):
+            acc_7.update(ks, ke, f0[ks:ke], f1[ks:ke] if f1 is not None else None)
+        for ks, ke in _bottom_up_ranges(nlev, 1):
+            acc_1.update(ks, ke, f0[ks:ke], f1[ks:ke] if f1 is not None else None)
+        out7 = acc_7.finalize()
+        out1 = acc_1.finalize()
+        if isinstance(ref, tuple):
+            np.testing.assert_allclose(out7[0], ref[0], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(out7[1], ref[1], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(out1[0], ref[0], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(out1[1], ref[1], rtol=1e-12, atol=1e-12)
+        else:
+            np.testing.assert_allclose(out7, ref, rtol=1e-12, atol=1e-9)
+            np.testing.assert_allclose(out1, ref, rtol=1e-12, atol=1e-9)
+
+    # 4. Ocean vertical streaming on (chunk_levels, ny, nx)
+    nz = 12
+    z_half = np.linspace(0.0, 1200.0, nz + 1)
+    z_mid = 0.5 * (z_half[:-1] + z_half[1:])
+    dst_mid = np.array([125.0, 425.0, 900.0])
+    oz_vals = (
+        np.linspace(20.0, 4.0, nz)[:, None, None]
+        + 0.01 * (np.arange(ncol) % 37).reshape(1, ny, nx)
+    )
+    bdepth = np.full((ny, nx), 1150.0)
+    ref_pchip = (
+        fp.ocean_vertical_interpolate(
+            oz_vals,
+            target="depth",
+            source_depth=z_mid,
+            levels=dst_mid,
+            method="pchip",
+            bathymetry=bdepth,
+            axis=0,
+        )
+        .transpose(1, 2, 0)
+        .reshape(ncol, dst_mid.size)
+    )
+    acc_oz = fp.StreamingOceanVerticalAccumulator.create(
+        "depth", ncol, nz, dst_mid, bottom_depth=bdepth, method="pchip"
+    )
+    for ks in range(0, nz, 5):
+        ke = min(nz, ks + 5)
+        acc_oz.update(ks, ke, oz_vals[ks:ke], z_mid[ks:ke])
+    np.testing.assert_allclose(acc_oz.finalize(), ref_pchip, rtol=1e-12, atol=1e-12)
+
+    # 5. Weather accumulators on (chunk_levels, ny, nx)
+    cc = np.full_like(t, 0.05)
+    cc[-3, :, :] = 0.9
+    for AccCls, pos_args, kw_args, fn_call in [
+        (
+            fp.StreamingFreezingLevelAccumulator,
+            (ak, bk, ps),
+            {"z_sfc": zs},
+            lambda a, ks, ke: a.update(ks, ke, t[ks:ke], q[ks:ke]),
+        ),
+        (
+            fp.StreamingCloudBaseAccumulator,
+            (ak, bk, ps),
+            {"z_sfc": zs},
+            lambda a, ks, ke: a.update(ks, ke, cc[ks:ke], t[ks:ke], q[ks:ke]),
+        ),
+        (
+            fp.StreamingSrhAccumulator,
+            (ak, bk, ps, np.full((ny, nx), 2.0), np.full((ny, nx), 1.0)),
+            {"orog": orog},
+            lambda a, ks, ke: a.update(ks, ke, u[ks:ke], v[ks:ke], t[ks:ke], q[ks:ke]),
+        ),
+        (
+            fp.StreamingWindGustAccumulator,
+            (ak, bk, ps, np.full((ny, nx), 8.0), np.full((ny, nx), 2.0)),
+            {},
+            lambda a, ks, ke: a.update(ks, ke, u[ks:ke], v[ks:ke]),
+        ),
+        (
+            fp.StreamingPrecipitationTypeAccumulator,
+            (ak, bk, ps),
+            {},
+            lambda a, ks, ke: a.update(ks, ke, t[ks:ke]),
+        ),
+        (
+            fp.StreamingCapeCinAccumulator,
+            (ak, bk, ps),
+            {"orog": orog},
+            lambda a, ks, ke: a.update(ks, ke, t[ks:ke], q[ks:ke]),
+        ),
+        (
+            fp.StreamingTropopauseAccumulator,
+            (ak, bk, ps),
+            {},
+            lambda a, ks, ke: a.update(ks, ke, t[ks:ke]),
+        ),
+    ]:
+        a_mono = AccCls.hybrid(*pos_args, **kw_args)
+        a_7 = AccCls.hybrid(*pos_args, **kw_args)
+        fn_call(a_mono, 0, nlev)
+        for ks, ke in _bottom_up_ranges(nlev, cl):
+            if fn_call(a_7, ks, ke):
+                break
+        f_mono, f_7 = a_mono.finalize(), a_7.finalize()
+        if isinstance(f_mono, dict):
+            for k in f_mono:
+                np.testing.assert_allclose(f_7[k], f_mono[k], rtol=1e-12, atol=1e-12, err_msg=k)
+        else:
+            np.testing.assert_allclose(f_7, f_mono, rtol=1e-12, atol=1e-12)
+
+    # 6. StreamingVerticalVelocityAccumulator on (chunk_levels, ny, nx)
+    div_3d = (u - 15.0) * 1.0e-6
+    ug_3d = v * 5.0e-7
+    dt_2d = np.full((ny, nx), 1.0e-6)
+    ref_vv = fp.vertical_velocity(
+        div_3d,
+        u_grad_lnps=ug_3d,
+        dlnps_dt=dt_2d,
+        temperature=t,
+        specific_humidity=q,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=0,
+        output="w",
+        level_location="full",
+    )
+    vv_acc = fp.StreamingVerticalVelocityAccumulator(
+        div_3d.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        dlnps_dt=dt_2d,
+        output="w",
+        level_location="full",
+    )
+    vv_pieces = []
+    for ks in range(0, nlev, cl):
+        ke = min(nlev, ks + cl)
+        vv_pieces.append(
+            vv_acc.update(
+                div_3d[ks:ke],
+                u_grad_lnps_chunk=ug_3d[ks:ke],
+                temperature_chunk=t[ks:ke],
+                specific_humidity_chunk=q[ks:ke],
+                k_start=ks,
+                k_stop=ke,
+            )
+        )
+    np.testing.assert_allclose(np.concatenate(vv_pieces, axis=0), ref_vv, rtol=1e-12, atol=1e-10)
+
+
+def test_vertical_interp_hybrid_float32_input_itemsize4() -> None:
+    d = _build_strided_3d_atmos(ny=64, nx=64, nlev=20)
+    nlev = d["nlev"]
+    ncol = d["ncol"]
+    ak, bk, ps, orog = d["ak"], d["bk"], d["ps"], d["orog"]
+    t64, q64, u64, v64 = d["t"], d["q"], d["u"], d["v"]
+    t32 = t64.astype(np.float32)
+    q32 = q64.astype(np.float32)
+    u32 = u64.astype(np.float32)
+    v32 = v64.astype(np.float32)
+
+    tgt_p = np.array([85_000.0, 200.0, 50_000.0, 105_000.0, 50_000.0, 10.0], dtype=np.float64)
+    cl = 7
+
+    for mode, f0_64, f1_64, f0_32, f1_32, atol in [
+        ("ppq", q64, None, q32, None, 1e-6),
+        ("ppt", t64, None, t32, None, 1e-3),
+        ("ppuv", u64, v64, u32, v32, 1e-4),
+        ("ppgeop", t64, None, t32, None, 1e-1),
+    ]:
+        acc64 = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode,
+            ak,
+            bk,
+            ps,
+            tgt_p,
+            orog=orog if mode == "ppgeop" else None,
+            input_itemsize=8,
+        )
+        acc32 = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode,
+            ak,
+            bk,
+            ps,
+            tgt_p,
+            orog=orog if mode == "ppgeop" else None,
+            input_itemsize=4,
+        )
+        est64 = acc64.estimate_memory_bytes(cl)
+        est32 = acc32.estimate_memory_bytes(cl)
+        assert est32.state_bytes < est64.state_bytes
+        assert est32.per_level_input_bytes < est64.per_level_input_bytes
+
+        for ks, ke in _bottom_up_ranges(nlev, cl):
+            acc64.update(ks, ke, f0_64[ks:ke], f1_64[ks:ke] if f1_64 is not None else None)
+            acc32.update(ks, ke, f0_32[ks:ke], f1_32[ks:ke] if f1_32 is not None else None)
+
+        out64 = acc64.finalize(consume=True)
+        out32 = acc32.finalize(consume=True)
+        if mode == "ppuv":
+            assert isinstance(out32, tuple) and len(out32) == 2
+            assert isinstance(out64, tuple) and len(out64) == 2
+            assert out32[0].dtype == np.float32 and out32[1].dtype == np.float32
+            assert out64[0].dtype == np.float64 and out64[1].dtype == np.float64
+            assert out32[0].shape == (ncol, tgt_p.size)
+            assert out32[1].shape == (ncol, tgt_p.size)
+            np.testing.assert_allclose(out32[0], out64[0], rtol=1e-5, atol=atol)
+            np.testing.assert_allclose(out32[1], out64[1], rtol=1e-5, atol=atol)
+        else:
+            assert isinstance(out32, np.ndarray)
+            assert isinstance(out64, np.ndarray)
+            assert out32.dtype == np.float32
+            assert out64.dtype == np.float64
+            assert out32.shape == (ncol, tgt_p.size)
+            np.testing.assert_allclose(out32, out64, rtol=1e-5, atol=atol)

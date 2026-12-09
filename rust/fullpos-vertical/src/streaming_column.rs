@@ -2,11 +2,11 @@
 //! `diagnose_ivt`, `diagnose_column_energy`, and chunked geopotential reconstruction).
 
 use fullpos_core::{FullposError, FullposFloat, Result};
+use rayon::prelude::*;
 
 use crate::column_integral::{BoundSpec, ColumnEnergyResult, ColumnIntegralConfig};
-use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
-};
+use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, ChunkSeamState,
     HydrostaticStreamState, MergeableAccumulator, StreamDirection, StreamingAccumulator,
@@ -174,11 +174,6 @@ impl StoredBound {
             Self::Scalar(v) => Some(*v),
             Self::PerColumn(s) => Some(s[col]),
         }
-    }
-
-    #[inline]
-    fn is_none(&self) -> bool {
-        matches!(self, Self::None)
     }
 
     fn memory_bytes(&self) -> u64 {
@@ -635,33 +630,6 @@ impl StreamingColumnIntegralAccumulator {
         self.levels_accumulated == self.nlev
     }
 
-    #[inline]
-    fn has_bounds(&self) -> bool {
-        !self.p_top.is_none() || !self.p_bottom.is_none() || self.ps_optional.is_some()
-    }
-
-    #[inline]
-    fn resolve_bounds(&self, col: usize, col_top: f64, col_bot: f64) -> Option<(f64, f64)> {
-        let mut et = col_top;
-        let mut eb = col_bot;
-        if let Some(pt) = self.p_top.get(col) {
-            if !pt.is_finite() {
-                return None;
-            }
-            et = fmax_fast(et, pt);
-        }
-        if let Some(pb) = self.p_bottom.get(col) {
-            if !pb.is_finite() {
-                return None;
-            }
-            eb = fmin_fast(eb, pb);
-        }
-        if let Some(ref ps_v) = self.ps_optional {
-            eb = fmin_fast(eb, ps_v[col]);
-        }
-        Some((et, eb))
-    }
-
     /// Update a scalar (`Generic` or `Tcwv`) accumulator with a chunk `[k_start, k_stop)`.
     #[allow(clippy::too_many_arguments)]
     pub fn update_scalar_chunk<T: FullposFloat, P: FullposFloat>(
@@ -690,12 +658,12 @@ impl StreamingColumnIntegralAccumulator {
             n_outer,
             n_inner,
         )?;
-        self.dispatch_scalar_chunk(
+        self.dispatch_scalar_chunk_mono(
             k_start,
             k_stop,
             chunk_levels,
-            values_chunk,
-            p_chunk,
+            ColInputSlice::from_slice(values_chunk),
+            p_chunk.map(ColInputSlice::from_slice),
             p_is_1d,
             n_outer,
             n_inner,
@@ -733,14 +701,14 @@ impl StreamingColumnIntegralAccumulator {
             n_outer,
             n_inner,
         )?;
-        self.dispatch_ivt_chunk(
+        self.dispatch_ivt_chunk_mono(
             k_start,
             k_stop,
             chunk_levels,
-            q_chunk,
-            u_chunk,
-            v_chunk,
-            p_chunk,
+            ColInputSlice::from_slice(q_chunk),
+            ColInputSlice::from_slice(u_chunk),
+            ColInputSlice::from_slice(v_chunk),
+            p_chunk.map(ColInputSlice::from_slice),
             p_is_1d,
             n_outer,
             n_inner,
@@ -805,40 +773,22 @@ impl StreamingColumnIntegralAccumulator {
         }
         let chunk_levels =
             self.validate_chunk_common(k_start, k_stop, &checks, n_outer, n_inner)?;
-        if use_default_thermo(Some(&self.constants)) {
-            self.dispatch_energy_chunk(
-                k_start,
-                k_stop,
-                chunk_levels,
-                t_chunk,
-                q_chunk,
-                phi_chunk,
-                u_chunk,
-                v_chunk,
-                p_chunk,
-                p_is_1d,
-                n_outer,
-                n_inner,
-                DefaultThermo,
-            )
-        } else {
-            let custom = self.constants.into_effective_custom()?;
-            self.dispatch_energy_chunk(
-                k_start,
-                k_stop,
-                chunk_levels,
-                t_chunk,
-                q_chunk,
-                phi_chunk,
-                u_chunk,
-                v_chunk,
-                p_chunk,
-                p_is_1d,
-                n_outer,
-                n_inner,
-                custom,
-            )
-        }
+        let thermo = self.constants.into_effective_custom()?;
+        self.dispatch_energy_chunk_mono(
+            k_start,
+            k_stop,
+            chunk_levels,
+            ColInputSlice::from_slice(t_chunk),
+            q_chunk.map(ColInputSlice::from_slice),
+            phi_chunk.map(ColInputSlice::from_slice),
+            u_chunk.map(ColInputSlice::from_slice),
+            v_chunk.map(ColInputSlice::from_slice),
+            p_chunk.map(ColInputSlice::from_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+            thermo,
+        )
     }
 
     fn validate_chunk_common(
@@ -879,9 +829,9 @@ impl StreamingColumnIntegralAccumulator {
         Ok(chunk_levels)
     }
 
-    fn check_p_chunk<P: FullposFloat>(
+    fn check_p_chunk(
         &self,
-        p_chunk: Option<&[P]>,
+        p_chunk: Option<ColInputSlice<'_>>,
         p_is_1d: bool,
         expected_levels: usize,
         label: &str,
@@ -905,102 +855,30 @@ impl StreamingColumnIntegralAccumulator {
         Ok(())
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn layer_bounds_for_col(
-        coord: &ColCoordKind,
-        k_glob: usize,
-        lk: usize,
-        chunk_levels: usize,
-        col: usize,
-        o: usize,
-        col_inner: usize,
-        n_inner: usize,
-        p_chunk: Option<&[f64]>,
-        p_is_1d: bool,
-    ) -> (f64, f64, f64, f64) {
-        match coord {
-            ColCoordKind::Hybrid { hydro } => {
-                let ps_j = hydro.ps()[col];
-                let ak = hydro.ak();
-                let bk = hydro.bk();
-                let rev = hydro.is_reversed();
-                let p0 = ak[k_glob] + bk[k_glob] * ps_j;
-                let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                let (lo, hi) = if !rev { (p0, p1) } else { (p1, p0) };
-                let top = if !rev {
-                    ak[0] + bk[0] * ps_j
-                } else {
-                    ak[hydro.nlev()] + bk[hydro.nlev()] * ps_j
-                };
-                let bot = if !rev {
-                    ak[hydro.nlev()] + bk[hydro.nlev()] * ps_j
-                } else {
-                    ak[0] + bk[0] * ps_j
-                };
-                (lo, hi, top, bot)
-            }
-            ColCoordKind::HalfPressures1D {
-                p_lo,
-                p_hi,
-                reversed,
-                ..
-            }
-            | ColCoordKind::FullPressures1D {
-                p_lo,
-                p_hi,
-                reversed,
-                ..
-            } => {
-                let nlev = p_lo.len();
-                let top = if !*reversed { p_lo[0] } else { p_lo[nlev - 1] };
-                let bot = if !*reversed { p_hi[nlev - 1] } else { p_hi[0] };
-                (p_lo[k_glob], p_hi[k_glob], top, bot)
-            }
-            ColCoordKind::HalfPressuresChunked { hydro } => {
-                let p_s = p_chunk.expect("validated");
-                let (a, b) = if p_is_1d {
-                    (p_s[lk], p_s[lk + 1])
-                } else if n_inner == 1 {
-                    let off = col * (chunk_levels + 1) + lk;
-                    (p_s[off], p_s[off + 1])
-                } else {
-                    let off0 = (o * (chunk_levels + 1) + lk) * n_inner + col_inner;
-                    let off1 = off0 + n_inner;
-                    (p_s[off0], p_s[off1])
-                };
-                let rev = hydro.as_ref().is_some_and(|h| h.is_reversed()) || b < a;
-                let (lo, hi) = if !rev { (a, b) } else { (b, a) };
-                (lo, hi, 0.0, f64::INFINITY)
-            }
-            ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_scalar_chunk<T: FullposFloat, P: FullposFloat>(
+    fn dispatch_scalar_chunk_mono(
         &mut self,
         k_start: usize,
         k_stop: usize,
         chunk_levels: usize,
-        values_chunk: &[T],
-        p_chunk: Option<&[P]>,
+        values_chunk: ColInputSlice<'_>,
+        p_chunk: Option<ColInputSlice<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
         let skipna = self.mode.skipna();
-        let has_bounds = self.has_bounds();
 
         // Handle FullPressuresChunked via `ChunkSeamState` midpoint seam
         if matches!(self.coord, ColCoordKind::FullPressuresChunked { .. }) {
             self.check_p_chunk(p_chunk, p_is_1d, chunk_levels, "p_full")?;
             let p_s = p_chunk.unwrap();
-            let p_f64: Vec<f64> = p_s.iter().map(|v| v.to_f64()).collect();
             self.step_full_pressure_chunked_scalar(
                 k_start,
                 k_stop,
                 values_chunk,
-                &p_f64,
+                p_s,
                 p_is_1d,
                 n_outer,
                 n_inner,
@@ -1009,62 +887,110 @@ impl StreamingColumnIntegralAccumulator {
             return Ok(());
         }
 
-        let p_f64_opt: Option<Vec<f64>> = match &self.coord {
-            ColCoordKind::HalfPressuresChunked { .. } => {
-                self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
-                Some(p_chunk.unwrap().iter().map(|v| v.to_f64()).collect())
-            }
-            _ => None,
-        };
+        if matches!(self.coord, ColCoordKind::HalfPressuresChunked { .. }) {
+            self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
+        }
 
         if self.ncol == 0 {
             self.levels_accumulated += chunk_levels;
             return Ok(());
         }
 
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                if !skipna && self.nan0[j] != 0 {
-                    continue;
+        let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
+        let parallelize = should_parallelize(self.ncol * chunk_levels);
+        let nlev = self.nlev;
+        let mut p1d_scratch = Vec::new();
+        let (p_1d_slice, p_nd_chunk): (&[f64], Option<ColInputSlice<'_>>) = match p_chunk {
+            Some(pc) if p_is_1d => (pc.row_as_f64(0, pc.len(), &mut p1d_scratch), None),
+            Some(pc) => (&[], Some(pc)),
+            None => (&[], None),
+        };
+        let Self {
+            coord,
+            p_top,
+            p_bottom,
+            ps_optional,
+            acc0,
+            any0,
+            nan0,
+            ..
+        } = self;
+
+        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev, true);
+        let ps_opt = ps_optional.as_deref();
+
+        if n_inner == 1 {
+            let tiles = collect_tiles_1d(
+                acc0,
+                None,
+                None,
+                any0,
+                None,
+                None,
+                nan0,
+                None,
+                None,
+                None,
+                stream_tile,
+            );
+            let ctx = ScalarTileCtx {
+                k_start,
+                chunk_levels,
+                n_inner,
+                skipna,
+                values_chunk,
+                p_nd_chunk,
+                cview,
+                p_top,
+                p_bottom,
+                ps_opt,
+            };
+            if parallelize {
+                tiles
+                    .into_par_iter()
+                    .for_each_init(TileScratch::new, |s, t| run_scalar_tile_1d(s, t, &ctx));
+            } else {
+                let mut scratch = TileScratch::new();
+                for tile in tiles {
+                    run_scalar_tile_1d(&mut scratch, tile, &ctx);
                 }
-                for lk in 0..chunk_levels {
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let (lo, hi, col_top, col_bot) = Self::layer_bounds_for_col(
-                        &self.coord,
-                        k_glob,
-                        lk,
-                        chunk_levels,
-                        j,
-                        o,
-                        ci,
-                        n_inner,
-                        p_f64_opt.as_deref(),
-                        p_is_1d,
-                    );
-                    let w = if !has_bounds {
-                        hi - lo
-                    } else if let Some((et, eb)) = self.resolve_bounds(j, col_top, col_bot) {
-                        layer_overlap(lo, hi, et, eb)
-                    } else {
-                        self.nan0[j] = 1;
-                        break;
-                    };
-                    if w > 0.0 {
-                        let v = values_chunk[idx].to_f64();
-                        if v.is_finite() {
-                            self.acc0[j] += v * w;
-                            self.any0[j] = 1;
-                        } else if !skipna {
-                            self.nan0[j] = 1;
-                            break;
-                        }
-                    }
+            }
+        } else {
+            let tiles = collect_tiles_strided(
+                acc0,
+                None,
+                None,
+                any0,
+                None,
+                None,
+                nan0,
+                None,
+                None,
+                None,
+                n_outer,
+                n_inner,
+                stream_tile,
+            );
+            let ctx = ScalarTileCtx {
+                k_start,
+                chunk_levels,
+                n_inner,
+                skipna,
+                values_chunk,
+                p_nd_chunk,
+                cview,
+                p_top,
+                p_bottom,
+                ps_opt,
+            };
+            if parallelize {
+                tiles
+                    .into_par_iter()
+                    .for_each_init(TileScratch::new, |s, t| run_scalar_tile_strided(s, t, &ctx));
+            } else {
+                let mut scratch = TileScratch::new();
+                for tile in tiles {
+                    run_scalar_tile_strided(&mut scratch, tile, &ctx);
                 }
             }
         }
@@ -1072,20 +998,20 @@ impl StreamingColumnIntegralAccumulator {
         Ok(())
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn step_full_pressure_chunked_scalar<T: FullposFloat>(
+    fn step_full_pressure_chunked_scalar(
         &mut self,
         k_start: usize,
         k_stop: usize,
-        values_chunk: &[T],
-        p_f64: &[f64],
+        values_chunk: ColInputSlice<'_>,
+        p_chunk: ColInputSlice<'_>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
         let chunk_levels = k_stop - k_start;
         let skipna = self.mode.skipna();
-        let has_bounds = self.has_bounds();
 
         let Self {
             coord,
@@ -1111,90 +1037,105 @@ impl StreamingColumnIntegralAccumulator {
             let mut has_curr = seam.populated_levels >= 1;
             let mut is_first_deferred = *deferred_is_first;
             let direction = seam.direction;
+            if ncol == 0 {
+                for _ in 0..chunk_levels {
+                    if has_curr {
+                        has_prev = true;
+                        is_first_deferred = false;
+                    }
+                    has_curr = true;
+                }
+                let pop = usize::from(has_curr) + usize::from(has_prev);
+                seam.commit_chunk_range(k_start, k_stop, pop)?;
+                *deferred_is_first = is_first_deferred;
+                return Ok(());
+            }
+
+            let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
+            let parallelize = should_parallelize(ncol * chunk_levels);
+            let ps_opt = ps_optional.as_deref();
+            let mut p1d_scratch = Vec::new();
+            let p1d_slice: &[f64] = if p_is_1d {
+                p_chunk.row_as_f64(0, p_chunk.len(), &mut p1d_scratch)
+            } else {
+                &[]
+            };
             let sm = seam.split_mut();
             let (p_prev_buf, rest_coord) = sm.coord_seam.split_at_mut(ncol);
             let (p_curr_buf, _) = rest_coord.split_at_mut(ncol);
             let v_curr_buf = &mut sm.field_seams[ncol..2 * ncol];
 
-            for step_i in 0..chunk_levels {
-                let lk = match direction {
-                    StreamDirection::TopDown => step_i,
-                    StreamDirection::BottomUp => chunk_levels - 1 - step_i,
-                };
-                for o in 0..n_outer {
-                    for ci in 0..n_inner {
-                        let j = o * n_inner + ci;
-                        let idx = if n_inner == 1 {
-                            j * chunk_levels + lk
-                        } else {
-                            (o * chunk_levels + lk) * n_inner + ci
-                        };
-                        let p_next = if p_is_1d {
-                            p_f64[lk]
-                        } else if n_inner == 1 {
-                            p_f64[j * chunk_levels + lk]
-                        } else {
-                            p_f64[(o * chunk_levels + lk) * n_inner + ci]
-                        };
-                        let v_next = values_chunk[idx].to_f64();
+            let ctx = SeamTileCtx {
+                chunk_levels,
+                n_inner,
+                direction,
+                has_curr,
+                is_first_deferred,
+                skipna,
+                p_is_1d,
+                values_chunk,
+                p_chunk,
+                p1d_slice,
+                p_top,
+                p_bottom,
+                ps_opt,
+            };
 
-                        if has_curr {
-                            let p_c = p_curr_buf[j];
-                            let (e0, e1) = if is_first_deferred {
-                                let step_half = 0.5 * (p_next - p_c);
-                                let e_outer = if p_next > p_c {
-                                    fmax_fast(0.0, p_c - step_half)
-                                } else {
-                                    p_c - step_half
-                                };
-                                (e_outer, 0.5 * (p_c + p_next))
-                            } else {
-                                let p_p = p_prev_buf[j];
-                                (0.5 * (p_p + p_c), 0.5 * (p_c + p_next))
-                            };
-                            let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
-                            if skipna || nan0[j] == 0 {
-                                let w = if !has_bounds {
-                                    hi - lo
-                                } else if let Some((et, eb)) = Self::resolve_bounds_parts(
-                                    p_top,
-                                    p_bottom,
-                                    ps_optional.as_deref(),
-                                    j,
-                                    0.0,
-                                    f64::INFINITY,
-                                ) {
-                                    layer_overlap(lo, hi, et, eb)
-                                } else {
-                                    nan0[j] = 1;
-                                    0.0
-                                };
-                                if w > 0.0 && (skipna || nan0[j] == 0) {
-                                    let vc = v_curr_buf[j];
-                                    if vc.is_finite() {
-                                        acc0[j] += vc * w;
-                                        any0[j] = 1;
-                                    } else if !skipna {
-                                        nan0[j] = 1;
-                                    }
-                                }
-                            }
-                        }
-
-                        if has_curr {
-                            p_prev_buf[j] = p_curr_buf[j];
-                        }
-                        p_curr_buf[j] = p_next;
-                        v_curr_buf[j] = v_next;
+            if n_inner == 1 {
+                let tiles = collect_seam_tiles_1d(
+                    acc0,
+                    any0,
+                    nan0,
+                    p_prev_buf,
+                    p_curr_buf,
+                    v_curr_buf,
+                    stream_tile,
+                );
+                if parallelize {
+                    tiles
+                        .into_par_iter()
+                        .for_each_init(TileScratch::new, |s, t| {
+                            run_seam_scalar_tile_1d(s, t, &ctx)
+                        });
+                } else {
+                    let mut scratch = TileScratch::new();
+                    for tile in tiles {
+                        run_seam_scalar_tile_1d(&mut scratch, tile, &ctx);
                     }
                 }
+            } else {
+                let tiles = collect_seam_tiles_strided(
+                    acc0,
+                    any0,
+                    nan0,
+                    p_prev_buf,
+                    p_curr_buf,
+                    v_curr_buf,
+                    n_outer,
+                    n_inner,
+                    stream_tile,
+                );
+                if parallelize {
+                    tiles
+                        .into_par_iter()
+                        .for_each_init(TileScratch::new, |s, t| {
+                            run_seam_scalar_tile_strided(s, t, &ctx)
+                        });
+                } else {
+                    let mut scratch = TileScratch::new();
+                    for tile in tiles {
+                        run_seam_scalar_tile_strided(&mut scratch, tile, &ctx);
+                    }
+                }
+            }
+
+            for _ in 0..chunk_levels {
                 if has_curr {
                     has_prev = true;
                     is_first_deferred = false;
                 }
                 has_curr = true;
             }
-
             let pop = usize::from(has_curr) + usize::from(has_prev);
             seam.commit_chunk_range(k_start, k_stop, pop)?;
             *deferred_is_first = is_first_deferred;
@@ -1204,27 +1145,26 @@ impl StreamingColumnIntegralAccumulator {
         Ok(())
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_ivt_chunk<T: FullposFloat, P: FullposFloat>(
+    fn dispatch_ivt_chunk_mono(
         &mut self,
         k_start: usize,
         _k_stop: usize,
         chunk_levels: usize,
-        q_chunk: &[T],
-        u_chunk: &[T],
-        v_chunk: &[T],
-        p_chunk: Option<&[P]>,
+        q_chunk: ColInputSlice<'_>,
+        u_chunk: ColInputSlice<'_>,
+        v_chunk: ColInputSlice<'_>,
+        p_chunk: Option<ColInputSlice<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
         let skipna = self.mode.skipna();
-        let has_bounds = self.has_bounds();
 
-        let p_f64_opt: Option<Vec<f64>> = match &self.coord {
+        match &self.coord {
             ColCoordKind::HalfPressuresChunked { .. } => {
                 self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
-                Some(p_chunk.unwrap().iter().map(|v| v.to_f64()).collect())
             }
             ColCoordKind::FullPressuresChunked { .. } => {
                 return Err(FullposError::NotImplemented {
@@ -1232,70 +1172,103 @@ impl StreamingColumnIntegralAccumulator {
                     detail: "use FullPressures1D or HalfPressures for chunked IVT",
                 });
             }
-            _ => None,
-        };
+            _ => {}
+        }
 
         if self.ncol == 0 {
             self.levels_accumulated += chunk_levels;
             return Ok(());
         }
 
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                if !skipna && (self.nan0[j] != 0 || self.nan1[j] != 0) {
-                    continue;
+        let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
+        let parallelize = should_parallelize(self.ncol * chunk_levels);
+        let nlev = self.nlev;
+        let mut p1d_scratch = Vec::new();
+        let (p_1d_slice, p_nd_chunk): (&[f64], Option<ColInputSlice<'_>>) = match p_chunk {
+            Some(pc) if p_is_1d => (pc.row_as_f64(0, pc.len(), &mut p1d_scratch), None),
+            Some(pc) => (&[], Some(pc)),
+            None => (&[], None),
+        };
+        let Self {
+            coord,
+            p_top,
+            p_bottom,
+            ps_optional,
+            acc0,
+            acc1,
+            any0,
+            any1,
+            nan0,
+            nan1,
+            ..
+        } = self;
+
+        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev, true);
+        let ps_opt = ps_optional.as_deref();
+
+        let ctx = IvtTileCtx {
+            k_start,
+            chunk_levels,
+            n_inner,
+            skipna,
+            q_chunk,
+            u_chunk,
+            v_chunk,
+            p_nd_chunk,
+            cview,
+            p_top,
+            p_bottom,
+            ps_opt,
+        };
+
+        if n_inner == 1 {
+            let tiles = collect_tiles_1d(
+                acc0,
+                Some(acc1),
+                None,
+                any0,
+                Some(any1),
+                None,
+                nan0,
+                Some(nan1),
+                None,
+                None,
+                stream_tile,
+            );
+            if parallelize {
+                tiles
+                    .into_par_iter()
+                    .for_each_init(TileScratch::new, |s, t| run_ivt_tile_1d(s, t, &ctx));
+            } else {
+                let mut scratch = TileScratch::new();
+                for tile in tiles {
+                    run_ivt_tile_1d(&mut scratch, tile, &ctx);
                 }
-                for lk in 0..chunk_levels {
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let (lo, hi, col_top, col_bot) = Self::layer_bounds_for_col(
-                        &self.coord,
-                        k_glob,
-                        lk,
-                        chunk_levels,
-                        j,
-                        o,
-                        ci,
-                        n_inner,
-                        p_f64_opt.as_deref(),
-                        p_is_1d,
-                    );
-                    let w = if !has_bounds {
-                        hi - lo
-                    } else if let Some((et, eb)) = self.resolve_bounds(j, col_top, col_bot) {
-                        layer_overlap(lo, hi, et, eb)
-                    } else {
-                        self.nan0[j] = 1;
-                        self.nan1[j] = 1;
-                        break;
-                    };
-                    if w > 0.0 {
-                        let qv = q_chunk[idx].to_f64();
-                        let uv = u_chunk[idx].to_f64();
-                        let vv = v_chunk[idx].to_f64();
-                        let qu = qv * uv;
-                        let q_v = qv * vv;
-                        if qu.is_finite() {
-                            self.acc0[j] += qu * w;
-                            self.any0[j] = 1;
-                        } else if !skipna {
-                            self.nan0[j] = 1;
-                        }
-                        if q_v.is_finite() {
-                            self.acc1[j] += q_v * w;
-                            self.any1[j] = 1;
-                        } else if !skipna {
-                            self.nan1[j] = 1;
-                        }
-                        if !skipna && (self.nan0[j] != 0 || self.nan1[j] != 0) {
-                            break;
-                        }
-                    }
+            }
+        } else {
+            let tiles = collect_tiles_strided(
+                acc0,
+                Some(acc1),
+                None,
+                any0,
+                Some(any1),
+                None,
+                nan0,
+                Some(nan1),
+                None,
+                None,
+                n_outer,
+                n_inner,
+                stream_tile,
+            );
+            if parallelize {
+                tiles
+                    .into_par_iter()
+                    .for_each_init(TileScratch::new, |s, t| run_ivt_tile_strided(s, t, &ctx));
+            } else {
+                let mut scratch = TileScratch::new();
+                for tile in tiles {
+                    run_ivt_tile_strided(&mut scratch, tile, &ctx);
                 }
             }
         }
@@ -1303,34 +1276,29 @@ impl StreamingColumnIntegralAccumulator {
         Ok(())
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_energy_chunk<
-        T: FullposFloat,
-        Q: FullposFloat,
-        P: FullposFloat,
-        C: ThermoConstSource,
-    >(
+    fn dispatch_energy_chunk_mono(
         &mut self,
         k_start: usize,
         k_stop: usize,
         chunk_levels: usize,
-        t_chunk: &[T],
-        q_chunk: Option<&[T]>,
-        phi_chunk: Option<&[Q]>,
-        u_chunk: Option<&[T]>,
-        v_chunk: Option<&[T]>,
-        p_chunk: Option<&[P]>,
+        t_chunk: ColInputSlice<'_>,
+        q_chunk: Option<ColInputSlice<'_>>,
+        phi_chunk: Option<ColInputSlice<'_>>,
+        u_chunk: Option<ColInputSlice<'_>>,
+        v_chunk: Option<ColInputSlice<'_>>,
+        p_chunk: Option<ColInputSlice<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
-        thermo: C,
+        thermo: CustomThermo,
     ) -> Result<()> {
         let skipna = self.mode.skipna();
 
-        let p_f64_opt: Option<Vec<f64>> = match &self.coord {
+        match &self.coord {
             ColCoordKind::HalfPressuresChunked { .. } => {
                 self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
-                Some(p_chunk.unwrap().iter().map(|v| v.to_f64()).collect())
             }
             ColCoordKind::FullPressuresChunked { .. } => {
                 return Err(FullposError::NotImplemented {
@@ -1338,8 +1306,8 @@ impl StreamingColumnIntegralAccumulator {
                     detail: "use FullPressures1D or HalfPressures for chunked ColumnEnergy",
                 });
             }
-            _ => None,
-        };
+            _ => {}
+        }
 
         // Validate bottom-up hydrostatic order when `phi_chunk` is omitted.
         if phi_chunk.is_none() {
@@ -1384,273 +1352,176 @@ impl StreamingColumnIntegralAccumulator {
             return Ok(());
         }
 
-        // Extract immutable coordinate tables before mutating `self.acc*` and `hydro.phi_half_mut()`.
-        enum CoordView<'a> {
-            Hybrid {
-                ak: &'a [f64],
-                bk: &'a [f64],
-                ps: &'a [f64],
-                has_zero_top: bool,
-                n_pure_p: usize,
-                prefix_lnpr: &'a [f64],
-                prefix_alph: &'a [f64],
-            },
-            Fixed1D {
-                p_lo: &'a [f64],
-                p_hi: &'a [f64],
-            },
-            ChunkedHalf {
-                p_s: &'a [f64],
-                p_is_1d: bool,
-            },
-        }
-
-        let mut dummy_phi_half: [f64; 0] = [];
         let nlev = self.nlev;
-        let has_bounds = self.has_bounds();
-        let Self {
-            coord,
-            p_top,
-            p_bottom,
-            ps_optional,
-            acc0,
-            acc1,
-            acc2,
-            any0,
-            any1,
-            any2,
-            nan0,
-            nan1,
-            nan2,
-            ..
-        } = self;
-
-        let (cview, phi_half_slice): (CoordView<'_>, &mut [f64]) = match coord {
-            ColCoordKind::Hybrid { hydro } => {
-                let hp = hydro.update_parts_mut();
-                (
-                    CoordView::Hybrid {
-                        ak: hp.ak,
-                        bk: hp.bk,
-                        ps: hp.ps,
-                        has_zero_top: hp.has_zero_top,
-                        n_pure_p: hp.n_pure_p,
-                        prefix_lnpr: hp.prefix_lnpr,
-                        prefix_alph: hp.prefix_alph,
-                    },
-                    hp.phi_half,
-                )
-            }
-            ColCoordKind::HalfPressures1D {
-                p_lo, p_hi, hydro, ..
-            }
-            | ColCoordKind::FullPressures1D {
-                p_lo, p_hi, hydro, ..
-            } => (
-                CoordView::Fixed1D { p_lo, p_hi },
-                match hydro {
-                    Some(ref mut h) => h.update_parts_mut().phi_half,
-                    None => &mut dummy_phi_half,
-                },
-            ),
-            ColCoordKind::HalfPressuresChunked { hydro } => (
-                CoordView::ChunkedHalf {
-                    p_s: p_f64_opt.as_deref().unwrap(),
-                    p_is_1d,
-                },
-                match hydro {
-                    Some(ref mut h) => h.update_parts_mut().phi_half,
-                    None => &mut dummy_phi_half,
-                },
-            ),
-            ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
+        let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
+        let parallelize = should_parallelize(self.ncol * chunk_levels);
+        let need_hydro = phi_chunk.is_none();
+        let top_pressure = thermo.top_pressure();
+        let has_q = q_chunk.is_some();
+        let mut p1d_scratch = Vec::new();
+        let (p_1d_slice, p_nd_chunk): (&[f64], Option<ColInputSlice<'_>>) = match p_chunk {
+            Some(pc) if p_is_1d => (pc.row_as_f64(0, pc.len(), &mut p1d_scratch), None),
+            Some(pc) => (&[], Some(pc)),
+            None => (&[], None),
         };
 
-        for o in 0..n_outer {
-            for ci in 0..n_inner {
-                let j = o * n_inner + ci;
-                let mut phi_b = if phi_chunk.is_none() {
-                    phi_half_slice[j]
+        {
+            let Self {
+                coord,
+                p_top,
+                p_bottom,
+                ps_optional,
+                acc0,
+                acc1,
+                acc2,
+                any0,
+                any1,
+                any2,
+                nan0,
+                nan1,
+                nan2,
+                ..
+            } = self;
+
+            let (cview, phi_half_opt): (ColCoordView<'_>, Option<&mut [f64]>) = match coord {
+                ColCoordKind::Hybrid { hydro } => {
+                    let hp = hydro.update_parts_mut();
+                    (
+                        ColCoordView::Hybrid {
+                            ak: hp.ak,
+                            bk: hp.bk,
+                            ps: hp.ps,
+                            nlev,
+                            reversed: hp.reversed,
+                            has_zero_top: hp.has_zero_top,
+                            n_pure_p: hp.n_pure_p,
+                            prefix_lnpr: hp.prefix_lnpr,
+                            prefix_alph: hp.prefix_alph,
+                        },
+                        if need_hydro { Some(hp.phi_half) } else { None },
+                    )
+                }
+                ColCoordKind::HalfPressures1D {
+                    p_lo,
+                    p_hi,
+                    reversed,
+                    hydro,
+                    ..
+                }
+                | ColCoordKind::FullPressures1D {
+                    p_lo,
+                    p_hi,
+                    reversed,
+                    hydro,
+                    ..
+                } => (
+                    ColCoordView::Fixed1D {
+                        p_lo,
+                        p_hi,
+                        reversed: *reversed,
+                    },
+                    if need_hydro {
+                        hydro.as_mut().map(|h| h.update_parts_mut().phi_half)
+                    } else {
+                        None
+                    },
+                ),
+                ColCoordKind::HalfPressuresChunked { hydro } => {
+                    let rev = hydro.as_ref().is_some_and(|h| h.is_reversed());
+                    (
+                        ColCoordView::ChunkedHalf {
+                            p_1d: p_1d_slice,
+                            p_nd: p_nd_chunk,
+                            p_is_1d,
+                            nlev,
+                            reversed: rev,
+                            infer_reversed: hydro.is_none(),
+                        },
+                        if need_hydro {
+                            hydro.as_mut().map(|h| h.update_parts_mut().phi_half)
+                        } else {
+                            None
+                        },
+                    )
+                }
+                ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
+            };
+
+            let ps_opt = ps_optional.as_deref();
+
+            let ctx = EnergyTileCtx {
+                k_start,
+                chunk_levels,
+                n_inner,
+                reversed,
+                need_hydro,
+                has_q,
+                skipna,
+                top_pressure,
+                thermo,
+                t_chunk,
+                q_chunk,
+                phi_chunk,
+                u_chunk,
+                v_chunk,
+                p_nd_chunk,
+                cview,
+                p_top,
+                p_bottom,
+                ps_opt,
+            };
+
+            if n_inner == 1 {
+                let tiles = collect_tiles_1d(
+                    acc0,
+                    opt_nonempty(acc1),
+                    opt_nonempty(acc2),
+                    any0,
+                    opt_nonempty(any1),
+                    opt_nonempty(any2),
+                    nan0,
+                    opt_nonempty(nan1),
+                    opt_nonempty(nan2),
+                    phi_half_opt,
+                    stream_tile,
+                );
+                if parallelize {
+                    tiles
+                        .into_par_iter()
+                        .for_each_init(TileScratch::new, |s, t| run_energy_tile_1d(s, t, &ctx));
                 } else {
-                    0.0
-                };
-                for step_i in 0..chunk_levels {
-                    let lk = if !reversed {
-                        chunk_levels - 1 - step_i
-                    } else {
-                        step_i
-                    };
-                    let k_glob = k_start + lk;
-                    let idx = if n_inner == 1 {
-                        j * chunk_levels + lk
-                    } else {
-                        (o * chunk_levels + lk) * n_inner + ci
-                    };
-                    let (lo, hi, col_top, col_bot, lnpr, alph) = match cview {
-                        CoordView::Hybrid {
-                            ak,
-                            bk,
-                            ps,
-                            has_zero_top,
-                            n_pure_p,
-                            prefix_lnpr,
-                            prefix_alph,
-                        } => {
-                            let ps_j = ps[j];
-                            let p0 = ak[k_glob] + bk[k_glob] * ps_j;
-                            let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                            let (lo, hi) = if !reversed { (p0, p1) } else { (p1, p0) };
-                            let top = if !reversed {
-                                ak[0] + bk[0] * ps_j
-                            } else {
-                                ak[nlev] + bk[nlev] * ps_j
-                            };
-                            let bot = if !reversed {
-                                ak[nlev] + bk[nlev] * ps_j
-                            } else {
-                                ak[0] + bk[0] * ps_j
-                            };
-                            let (lp, al) = if !reversed && k_glob < n_pure_p {
-                                (prefix_lnpr[k_glob], prefix_alph[k_glob])
-                            } else if phi_chunk.is_some() {
-                                (0.0, 0.0)
-                            } else {
-                                let is_top = if !reversed {
-                                    k_glob == 0
-                                } else {
-                                    k_glob == nlev - 1
-                                };
-                                eval_gphpre_layer_fast(
-                                    lo,
-                                    hi,
-                                    is_top,
-                                    has_zero_top,
-                                    thermo.top_pressure(),
-                                )
-                            };
-                            (lo, hi, top, bot, lp, al)
-                        }
-                        CoordView::Fixed1D { p_lo, p_hi } => {
-                            let lo = p_lo[k_glob];
-                            let hi = p_hi[k_glob];
-                            let top = if !reversed { p_lo[0] } else { p_lo[nlev - 1] };
-                            let bot = if !reversed { p_hi[nlev - 1] } else { p_hi[0] };
-                            let (lp, al) = if phi_chunk.is_some() {
-                                (0.0, 0.0)
-                            } else {
-                                let is_top = if !reversed {
-                                    k_glob == 0
-                                } else {
-                                    k_glob == nlev - 1
-                                };
-                                let top_p = thermo.top_pressure();
-                                eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_p, top_p)
-                            };
-                            (lo, hi, top, bot, lp, al)
-                        }
-                        CoordView::ChunkedHalf { p_s, p_is_1d } => {
-                            let (a, b) = if p_is_1d {
-                                (p_s[lk], p_s[lk + 1])
-                            } else if n_inner == 1 {
-                                let off = j * (chunk_levels + 1) + lk;
-                                (p_s[off], p_s[off + 1])
-                            } else {
-                                let off0 = (o * (chunk_levels + 1) + lk) * n_inner + ci;
-                                (p_s[off0], p_s[off0 + n_inner])
-                            };
-                            let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
-                            let (lp, al) = if phi_chunk.is_some() {
-                                (0.0, 0.0)
-                            } else {
-                                let is_top = if !reversed {
-                                    k_glob == 0
-                                } else {
-                                    k_glob == nlev - 1
-                                };
-                                let top_p = thermo.top_pressure();
-                                eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_p, top_p)
-                            };
-                            (lo, hi, 0.0, f64::INFINITY, lp, al)
-                        }
-                    };
-
-                    let tk = t_chunk[idx].to_f64();
-                    let qk = q_chunk.map_or(0.0, |qs| qs[idx].to_f64());
-                    let phi_k = match phi_chunk {
-                        Some(pc) => pc[idx].to_f64(),
-                        None => {
-                            if !tk.is_finite() || (q_chunk.is_some() && !qk.is_finite()) {
-                                f64::NAN
-                            } else {
-                                let r_moist = if q_chunk.is_some() {
-                                    thermo.r_moist(qk)
-                                } else {
-                                    thermo.rd()
-                                };
-                                let rt = r_moist * tk;
-                                let pk = phi_b + alph * rt;
-                                phi_b += rt * lnpr;
-                                pk
-                            }
-                        }
-                    };
-
-                    let w = if !has_bounds {
-                        hi - lo
-                    } else if let Some((et, eb)) = Self::resolve_bounds_parts(
-                        p_top,
-                        p_bottom,
-                        ps_optional.as_deref(),
-                        j,
-                        col_top,
-                        col_bot,
-                    ) {
-                        layer_overlap(lo, hi, et, eb)
-                    } else {
-                        nan0[j] = 1;
-                        if !nan1.is_empty() {
-                            nan1[j] = 1;
-                        }
-                        if !nan2.is_empty() {
-                            nan2[j] = 1;
-                        }
-                        continue;
-                    };
-
-                    if w > 0.0 {
-                        if tk.is_finite() && phi_k.is_finite() {
-                            let dse_k = thermo.cp_dry() * tk + phi_k;
-                            acc0[j] += dse_k * w;
-                            any0[j] = 1;
-                            if q_chunk.is_some() {
-                                if qk.is_finite() {
-                                    acc1[j] += (dse_k + thermo.lv() * qk) * w;
-                                    any1[j] = 1;
-                                } else if !skipna {
-                                    nan1[j] = 1;
-                                }
-                            }
-                        } else if !skipna {
-                            nan0[j] = 1;
-                            if !nan1.is_empty() {
-                                nan1[j] = 1;
-                            }
-                        }
-                        if let (Some(us), Some(vs)) = (u_chunk, v_chunk) {
-                            let uk = us[idx].to_f64();
-                            let vk = vs[idx].to_f64();
-                            let ke_k = 0.5 * (uk * uk + vk * vk);
-                            if ke_k.is_finite() {
-                                acc2[j] += ke_k * w;
-                                any2[j] = 1;
-                            } else if !skipna {
-                                nan2[j] = 1;
-                            }
-                        }
+                    let mut scratch = TileScratch::new();
+                    for tile in tiles {
+                        run_energy_tile_1d(&mut scratch, tile, &ctx);
                     }
                 }
-                if phi_chunk.is_none() {
-                    phi_half_slice[j] = phi_b;
+            } else {
+                let tiles = collect_tiles_strided(
+                    acc0,
+                    opt_nonempty(acc1),
+                    opt_nonempty(acc2),
+                    any0,
+                    opt_nonempty(any1),
+                    opt_nonempty(any2),
+                    nan0,
+                    opt_nonempty(nan1),
+                    opt_nonempty(nan2),
+                    phi_half_opt,
+                    n_outer,
+                    n_inner,
+                    stream_tile,
+                );
+                if parallelize {
+                    tiles
+                        .into_par_iter()
+                        .for_each_init(TileScratch::new, |s, t| {
+                            run_energy_tile_strided(s, t, &ctx)
+                        });
+                } else {
+                    let mut scratch = TileScratch::new();
+                    for tile in tiles {
+                        run_energy_tile_strided(&mut scratch, tile, &ctx);
+                    }
                 }
             }
         }
@@ -1670,35 +1541,6 @@ impl StreamingColumnIntegralAccumulator {
         }
         self.levels_accumulated += chunk_levels;
         Ok(())
-    }
-
-    #[inline]
-    fn resolve_bounds_parts(
-        p_top: &StoredBound,
-        p_bottom: &StoredBound,
-        ps_opt: Option<&[f64]>,
-        col: usize,
-        col_top: f64,
-        col_bot: f64,
-    ) -> Option<(f64, f64)> {
-        let mut et = col_top;
-        let mut eb = col_bot;
-        if let Some(pt) = p_top.get(col) {
-            if !pt.is_finite() {
-                return None;
-            }
-            et = fmax_fast(et, pt);
-        }
-        if let Some(pb) = p_bottom.get(col) {
-            if !pb.is_finite() {
-                return None;
-            }
-            eb = fmin_fast(eb, pb);
-        }
-        if let Some(ps_v) = ps_opt {
-            eb = fmin_fast(eb, ps_v[col]);
-        }
-        Some((et, eb))
     }
 
     fn finalize_full_pressure_tail(
@@ -1724,51 +1566,66 @@ impl StreamingColumnIntegralAccumulator {
         let p_curr = seam.coord_seam_slice(1)?;
         let v_curr = seam.field_seam_slice(0, 1)?;
         let skipna = self.mode.skipna();
-        let has_bounds = self.has_bounds();
+        let ps_opt = self.ps_optional.as_deref();
+        let tile_w = fullpos_core::runtime_config::stream_tile_cols();
 
-        for j in 0..self.ncol {
-            if !skipna && nan0[j] != 0 {
-                continue;
-            }
-            let pc = p_curr[j];
-            let (e0, e1) = if deferred_is_first {
-                (pc, pc)
-            } else {
-                let pp = p_prev[j];
-                let e_mid = 0.5 * (pp + pc);
-                let e_end = pc + 0.5 * (pc - pp);
-                let e_end_clamped = if pc < pp {
-                    fmax_fast(0.0, e_end)
+        let run_tile = |col_start: usize,
+                        a0_t: &mut [f64],
+                        y0_t: &mut [u8],
+                        n0_t: &mut [u8],
+                        pp_t: &[f64],
+                        pc_t: &[f64],
+                        vc_t: &[f64]| {
+            let bounds =
+                TileBounds::slice(&self.p_top, &self.p_bottom, ps_opt, col_start, a0_t.len());
+            for lj in 0..a0_t.len() {
+                if !skipna && n0_t[lj] != 0 {
+                    continue;
+                }
+                let pc = pc_t[lj];
+                let (e0, e1) = if deferred_is_first {
+                    (pc, pc)
                 } else {
-                    e_end
+                    let pp = pp_t[lj];
+                    let e_mid = 0.5 * (pp + pc);
+                    let e_end = pc + 0.5 * (pc - pp);
+                    let e_end_clamped = if pc < pp {
+                        fmax_fast(0.0, e_end)
+                    } else {
+                        e_end
+                    };
+                    (e_mid, e_end_clamped)
                 };
-                (e_mid, e_end_clamped)
-            };
-            let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
-            let w = if !has_bounds {
-                hi - lo
-            } else if let Some((et, eb)) = Self::resolve_bounds_parts(
-                &self.p_top,
-                &self.p_bottom,
-                self.ps_optional.as_deref(),
-                j,
-                0.0,
-                f64::INFINITY,
-            ) {
-                layer_overlap(lo, hi, et, eb)
-            } else {
-                nan0[j] = 1;
-                continue;
-            };
-            if w > 0.0 {
-                let vc = v_curr[j];
-                if vc.is_finite() {
-                    acc0[j] += vc * w;
-                    any0[j] = 1;
-                } else if !skipna {
-                    nan0[j] = 1;
+                let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
+                let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY) else {
+                    n0_t[lj] = 1;
+                    continue;
+                };
+                if w > 0.0 {
+                    let vc = vc_t[lj];
+                    if vc.is_finite() {
+                        a0_t[lj] += vc * w;
+                        y0_t[lj] = 1;
+                    } else if !skipna {
+                        n0_t[lj] = 1;
+                    }
                 }
             }
+        };
+
+        if should_parallelize(self.ncol) {
+            acc0.par_chunks_mut(tile_w)
+                .zip(any0.par_chunks_mut(tile_w))
+                .zip(nan0.par_chunks_mut(tile_w))
+                .zip(p_prev.par_chunks(tile_w))
+                .zip(p_curr.par_chunks(tile_w))
+                .zip(v_curr.par_chunks(tile_w))
+                .enumerate()
+                .for_each(|(t_idx, (((((a0_t, y0_t), n0_t), pp_t), pc_t), vc_t))| {
+                    run_tile(t_idx * tile_w, a0_t, y0_t, n0_t, pp_t, pc_t, vc_t);
+                });
+        } else {
+            run_tile(0, acc0, any0, nan0, p_prev, p_curr, v_curr);
         }
         Ok(())
     }
@@ -1929,15 +1786,8 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                     inv_g,
                     skipna,
                 );
-                let mut mag = vec![0.0_f64; self.ncol];
-                for j in 0..self.ncol {
-                    mag[j] = u[j].hypot(v[j]);
-                }
-                Ok(StreamingColumnIntegralOutput::Ivt {
-                    u,
-                    v,
-                    magnitude: mag,
-                })
+                let magnitude = compute_ivt_magnitude(&u, &v);
+                Ok(StreamingColumnIntegralOutput::Ivt { u, v, magnitude })
             }
             StreamingColumnIntegralMode::ColumnEnergy { has_q, has_ke, .. } => {
                 let dse = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
@@ -2003,15 +1853,8 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                 let nan1 = std::mem::take(&mut self.nan1);
                 let u = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
                 let v = finish_col_vec_in_place(a1, &any1, &nan1, inv_g, skipna);
-                let mut mag = vec![0.0_f64; self.ncol];
-                for j in 0..self.ncol {
-                    mag[j] = u[j].hypot(v[j]);
-                }
-                Ok(StreamingColumnIntegralOutput::Ivt {
-                    u,
-                    v,
-                    magnitude: mag,
-                })
+                let magnitude = compute_ivt_magnitude(&u, &v);
+                Ok(StreamingColumnIntegralOutput::Ivt { u, v, magnitude })
             }
             StreamingColumnIntegralMode::ColumnEnergy { has_q, has_ke, .. } => {
                 let dse = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
@@ -2066,11 +1909,1620 @@ fn finish_col_vec_in_place(
     inv_g: f64,
     skipna: bool,
 ) -> Vec<f64> {
-    for j in 0..raw.len() {
-        let bad = nan[j] != 0 || (skipna && any[j] == 0);
-        raw[j] = if bad { f64::NAN } else { raw[j] * inv_g };
+    let tile_w = fullpos_core::runtime_config::stream_tile_cols();
+    if should_parallelize(raw.len()) {
+        raw.par_chunks_mut(tile_w)
+            .zip(any.par_chunks(tile_w))
+            .zip(nan.par_chunks(tile_w))
+            .for_each(|((r_t, a_t), n_t)| {
+                for j in 0..r_t.len() {
+                    let bad = n_t[j] != 0 || (skipna && a_t[j] == 0);
+                    r_t[j] = if bad { f64::NAN } else { r_t[j] * inv_g };
+                }
+            });
+    } else {
+        for j in 0..raw.len() {
+            let bad = nan[j] != 0 || (skipna && any[j] == 0);
+            raw[j] = if bad { f64::NAN } else { raw[j] * inv_g };
+        }
     }
     raw
+}
+
+fn compute_ivt_magnitude(u: &[f64], v: &[f64]) -> Vec<f64> {
+    let mut mag = vec![0.0_f64; u.len()];
+    let tile_w = fullpos_core::runtime_config::stream_tile_cols();
+    if should_parallelize(u.len()) {
+        mag.par_chunks_mut(tile_w)
+            .zip(u.par_chunks(tile_w))
+            .zip(v.par_chunks(tile_w))
+            .for_each(|((m_t, u_t), v_t)| {
+                for j in 0..m_t.len() {
+                    m_t[j] = u_t[j].hypot(v_t[j]);
+                }
+            });
+    } else {
+        for j in 0..u.len() {
+            mag[j] = u[j].hypot(v[j]);
+        }
+    }
+    mag
+}
+
+fn merge_channel(
+    dst_acc: &mut [f64],
+    dst_any: &mut [u8],
+    dst_nan: &mut [u8],
+    src_acc: &[f64],
+    src_any: &[u8],
+    src_nan: &[u8],
+) {
+    let tile_w = fullpos_core::runtime_config::stream_tile_cols();
+    if should_parallelize(dst_acc.len()) {
+        dst_acc
+            .par_chunks_mut(tile_w)
+            .zip(dst_any.par_chunks_mut(tile_w))
+            .zip(dst_nan.par_chunks_mut(tile_w))
+            .zip(src_acc.par_chunks(tile_w))
+            .zip(src_any.par_chunks(tile_w))
+            .zip(src_nan.par_chunks(tile_w))
+            .for_each(|(((((da, dy), dn), sa), sy), sn)| {
+                for j in 0..da.len() {
+                    da[j] += sa[j];
+                    dy[j] |= sy[j];
+                    dn[j] |= sn[j];
+                }
+            });
+    } else {
+        for j in 0..dst_acc.len() {
+            dst_acc[j] += src_acc[j];
+            dst_any[j] |= src_any[j];
+            dst_nan[j] |= src_nan[j];
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BoundTile<'a> {
+    None,
+    Scalar(f64),
+    Slice(&'a [f64]),
+}
+
+impl<'a> BoundTile<'a> {
+    #[inline]
+    fn from_stored(bound: &'a StoredBound, col_start: usize, tile_cols: usize) -> Self {
+        match bound {
+            StoredBound::None => Self::None,
+            StoredBound::Scalar(v) => Self::Scalar(*v),
+            StoredBound::PerColumn(s) => Self::Slice(&s[col_start..col_start + tile_cols]),
+        }
+    }
+
+    #[inline(always)]
+    fn get(self, lj: usize) -> Option<f64> {
+        match self {
+            Self::None => None,
+            Self::Scalar(v) => Some(v),
+            Self::Slice(s) => Some(s[lj]),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TileBounds<'a> {
+    p_top: BoundTile<'a>,
+    p_bottom: BoundTile<'a>,
+    ps: Option<&'a [f64]>,
+    has_bounds: bool,
+}
+
+impl<'a> TileBounds<'a> {
+    #[inline]
+    fn slice(
+        p_top: &'a StoredBound,
+        p_bottom: &'a StoredBound,
+        ps_opt: Option<&'a [f64]>,
+        col_start: usize,
+        tile_cols: usize,
+    ) -> Self {
+        let pt = BoundTile::from_stored(p_top, col_start, tile_cols);
+        let pb = BoundTile::from_stored(p_bottom, col_start, tile_cols);
+        let ps = ps_opt.map(|s| &s[col_start..col_start + tile_cols]);
+        let has_bounds =
+            !matches!(pt, BoundTile::None) || !matches!(pb, BoundTile::None) || ps.is_some();
+        Self {
+            p_top: pt,
+            p_bottom: pb,
+            ps,
+            has_bounds,
+        }
+    }
+
+    #[inline(always)]
+    fn weight(self, lj: usize, lo: f64, hi: f64, col_top: f64, col_bot: f64) -> Option<f64> {
+        if !self.has_bounds {
+            return Some(hi - lo);
+        }
+        let mut et = col_top;
+        let mut eb = col_bot;
+        if let Some(pt) = self.p_top.get(lj) {
+            if !pt.is_finite() {
+                return None;
+            }
+            et = fmax_fast(et, pt);
+        }
+        if let Some(pb) = self.p_bottom.get(lj) {
+            if !pb.is_finite() {
+                return None;
+            }
+            eb = fmin_fast(eb, pb);
+        }
+        if let Some(ps_s) = self.ps {
+            eb = fmin_fast(eb, ps_s[lj]);
+        }
+        Some(layer_overlap(lo, hi, et, eb))
+    }
+}
+
+struct ColumnTile<'a> {
+    acc0: &'a mut [f64],
+    acc1: Option<&'a mut [f64]>,
+    acc2: Option<&'a mut [f64]>,
+    any0: &'a mut [u8],
+    any1: Option<&'a mut [u8]>,
+    any2: Option<&'a mut [u8]>,
+    nan0: &'a mut [u8],
+    nan1: Option<&'a mut [u8]>,
+    nan2: Option<&'a mut [u8]>,
+    phi_half: Option<&'a mut [f64]>,
+}
+
+struct SeamScalarTile<'a> {
+    acc0: &'a mut [f64],
+    any0: &'a mut [u8],
+    nan0: &'a mut [u8],
+    p_prev: &'a mut [f64],
+    p_curr: &'a mut [f64],
+    v_curr: &'a mut [f64],
+}
+
+#[inline]
+fn opt_nonempty<T>(s: &mut [T]) -> Option<&mut [T]> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_tiles_1d<'a>(
+    acc0: &'a mut [f64],
+    acc1: Option<&'a mut [f64]>,
+    acc2: Option<&'a mut [f64]>,
+    any0: &'a mut [u8],
+    any1: Option<&'a mut [u8]>,
+    any2: Option<&'a mut [u8]>,
+    nan0: &'a mut [u8],
+    nan1: Option<&'a mut [u8]>,
+    nan2: Option<&'a mut [u8]>,
+    phi_half: Option<&'a mut [f64]>,
+    tile_w: usize,
+) -> Vec<(usize, ColumnTile<'a>)> {
+    let mut out = Vec::with_capacity(acc0.len().div_ceil(tile_w));
+    let mut it_a0 = acc0.chunks_mut(tile_w);
+    let mut it_a1 = acc1.map(|s| s.chunks_mut(tile_w));
+    let mut it_a2 = acc2.map(|s| s.chunks_mut(tile_w));
+    let mut it_y0 = any0.chunks_mut(tile_w);
+    let mut it_y1 = any1.map(|s| s.chunks_mut(tile_w));
+    let mut it_y2 = any2.map(|s| s.chunks_mut(tile_w));
+    let mut it_n0 = nan0.chunks_mut(tile_w);
+    let mut it_n1 = nan1.map(|s| s.chunks_mut(tile_w));
+    let mut it_n2 = nan2.map(|s| s.chunks_mut(tile_w));
+    let mut it_ph = phi_half.map(|s| s.chunks_mut(tile_w));
+
+    let mut col_start = 0;
+    while let (Some(a0), Some(y0), Some(n0)) = (it_a0.next(), it_y0.next(), it_n0.next()) {
+        let len = a0.len();
+        out.push((
+            col_start,
+            ColumnTile {
+                acc0: a0,
+                acc1: it_a1.as_mut().and_then(Iterator::next),
+                acc2: it_a2.as_mut().and_then(Iterator::next),
+                any0: y0,
+                any1: it_y1.as_mut().and_then(Iterator::next),
+                any2: it_y2.as_mut().and_then(Iterator::next),
+                nan0: n0,
+                nan1: it_n1.as_mut().and_then(Iterator::next),
+                nan2: it_n2.as_mut().and_then(Iterator::next),
+                phi_half: it_ph.as_mut().and_then(Iterator::next),
+            },
+        ));
+        col_start += len;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_tiles_strided<'a>(
+    acc0: &'a mut [f64],
+    acc1: Option<&'a mut [f64]>,
+    acc2: Option<&'a mut [f64]>,
+    any0: &'a mut [u8],
+    any1: Option<&'a mut [u8]>,
+    any2: Option<&'a mut [u8]>,
+    nan0: &'a mut [u8],
+    nan1: Option<&'a mut [u8]>,
+    nan2: Option<&'a mut [u8]>,
+    phi_half: Option<&'a mut [f64]>,
+    n_outer: usize,
+    n_inner: usize,
+    tile_w: usize,
+) -> Vec<(usize, usize, ColumnTile<'a>)> {
+    let tiles_per_row = n_inner.div_ceil(tile_w);
+    let mut out = Vec::with_capacity(n_outer * tiles_per_row);
+    let mut r_a0 = acc0.chunks_exact_mut(n_inner);
+    let mut r_a1 = acc1.map(|s| s.chunks_exact_mut(n_inner));
+    let mut r_a2 = acc2.map(|s| s.chunks_exact_mut(n_inner));
+    let mut r_y0 = any0.chunks_exact_mut(n_inner);
+    let mut r_y1 = any1.map(|s| s.chunks_exact_mut(n_inner));
+    let mut r_y2 = any2.map(|s| s.chunks_exact_mut(n_inner));
+    let mut r_n0 = nan0.chunks_exact_mut(n_inner);
+    let mut r_n1 = nan1.map(|s| s.chunks_exact_mut(n_inner));
+    let mut r_n2 = nan2.map(|s| s.chunks_exact_mut(n_inner));
+    let mut r_ph = phi_half.map(|s| s.chunks_exact_mut(n_inner));
+
+    for o in 0..n_outer {
+        let row_tiles = collect_tiles_1d(
+            r_a0.next().unwrap(),
+            r_a1.as_mut().and_then(Iterator::next),
+            r_a2.as_mut().and_then(Iterator::next),
+            r_y0.next().unwrap(),
+            r_y1.as_mut().and_then(Iterator::next),
+            r_y2.as_mut().and_then(Iterator::next),
+            r_n0.next().unwrap(),
+            r_n1.as_mut().and_then(Iterator::next),
+            r_n2.as_mut().and_then(Iterator::next),
+            r_ph.as_mut().and_then(Iterator::next),
+            tile_w,
+        );
+        for (col_start, tile) in row_tiles {
+            out.push((o, col_start, tile));
+        }
+    }
+    out
+}
+
+fn collect_seam_tiles_1d<'a>(
+    acc0: &'a mut [f64],
+    any0: &'a mut [u8],
+    nan0: &'a mut [u8],
+    p_prev: &'a mut [f64],
+    p_curr: &'a mut [f64],
+    v_curr: &'a mut [f64],
+    tile_w: usize,
+) -> Vec<(usize, SeamScalarTile<'a>)> {
+    let mut out = Vec::with_capacity(acc0.len().div_ceil(tile_w));
+    let mut it_a0 = acc0.chunks_mut(tile_w);
+    let mut it_y0 = any0.chunks_mut(tile_w);
+    let mut it_n0 = nan0.chunks_mut(tile_w);
+    let mut it_pp = p_prev.chunks_mut(tile_w);
+    let mut it_pc = p_curr.chunks_mut(tile_w);
+    let mut it_vc = v_curr.chunks_mut(tile_w);
+    let mut col_start = 0;
+    while let (Some(a0), Some(y0), Some(n0), Some(pp), Some(pc), Some(vc)) = (
+        it_a0.next(),
+        it_y0.next(),
+        it_n0.next(),
+        it_pp.next(),
+        it_pc.next(),
+        it_vc.next(),
+    ) {
+        let len = a0.len();
+        out.push((
+            col_start,
+            SeamScalarTile {
+                acc0: a0,
+                any0: y0,
+                nan0: n0,
+                p_prev: pp,
+                p_curr: pc,
+                v_curr: vc,
+            },
+        ));
+        col_start += len;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_seam_tiles_strided<'a>(
+    acc0: &'a mut [f64],
+    any0: &'a mut [u8],
+    nan0: &'a mut [u8],
+    p_prev: &'a mut [f64],
+    p_curr: &'a mut [f64],
+    v_curr: &'a mut [f64],
+    n_outer: usize,
+    n_inner: usize,
+    tile_w: usize,
+) -> Vec<(usize, usize, SeamScalarTile<'a>)> {
+    let tiles_per_row = n_inner.div_ceil(tile_w);
+    let mut out = Vec::with_capacity(n_outer * tiles_per_row);
+    let mut r_a0 = acc0.chunks_exact_mut(n_inner);
+    let mut r_y0 = any0.chunks_exact_mut(n_inner);
+    let mut r_n0 = nan0.chunks_exact_mut(n_inner);
+    let mut r_pp = p_prev.chunks_exact_mut(n_inner);
+    let mut r_pc = p_curr.chunks_exact_mut(n_inner);
+    let mut r_vc = v_curr.chunks_exact_mut(n_inner);
+    for o in 0..n_outer {
+        let row_tiles = collect_seam_tiles_1d(
+            r_a0.next().unwrap(),
+            r_y0.next().unwrap(),
+            r_n0.next().unwrap(),
+            r_pp.next().unwrap(),
+            r_pc.next().unwrap(),
+            r_vc.next().unwrap(),
+            tile_w,
+        );
+        for (col_start, tile) in row_tiles {
+            out.push((o, col_start, tile));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+enum ColInputSlice<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+impl<'a> ColInputSlice<'a> {
+    #[inline]
+    fn from_slice<T: FullposFloat>(s: &'a [T]) -> Self {
+        if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f64>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is `f64`.
+            Self::F64(unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<f64>(), s.len()) })
+        } else if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is `f32`.
+            Self::F32(unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<f32>(), s.len()) })
+        } else {
+            unreachable!("FullposFloat is only implemented for f32 and f64")
+        }
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn row_as_f64<'b>(self, off: usize, len: usize, scratch: &'b mut Vec<f64>) -> &'b [f64]
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::F64(s) => &s[off..off + len],
+            Self::F32(s) => {
+                scratch.clear();
+                scratch.extend(s[off..off + len].iter().map(|&x| f64::from(x)));
+                scratch.as_slice()
+            }
+        }
+    }
+}
+
+struct TileScratch {
+    v0: Vec<f64>,
+    v1: Vec<f64>,
+    v2: Vec<f64>,
+    v3: Vec<f64>,
+    v4: Vec<f64>,
+    p0: Vec<f64>,
+    p1: Vec<f64>,
+    w: Vec<f64>,
+    lnpr: Vec<f64>,
+    alph: Vec<f64>,
+    bound_err: Vec<u8>,
+}
+
+impl TileScratch {
+    fn new() -> Self {
+        Self {
+            v0: Vec::new(),
+            v1: Vec::new(),
+            v2: Vec::new(),
+            v3: Vec::new(),
+            v4: Vec::new(),
+            p0: Vec::new(),
+            p1: Vec::new(),
+            w: Vec::new(),
+            lnpr: Vec::new(),
+            alph: Vec::new(),
+            bound_err: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ColCoordView<'a> {
+    Hybrid {
+        ak: &'a [f64],
+        bk: &'a [f64],
+        ps: &'a [f64],
+        nlev: usize,
+        reversed: bool,
+        has_zero_top: bool,
+        n_pure_p: usize,
+        prefix_lnpr: &'a [f64],
+        prefix_alph: &'a [f64],
+    },
+    Fixed1D {
+        p_lo: &'a [f64],
+        p_hi: &'a [f64],
+        reversed: bool,
+    },
+    ChunkedHalf {
+        p_1d: &'a [f64],
+        p_nd: Option<ColInputSlice<'a>>,
+        p_is_1d: bool,
+        nlev: usize,
+        reversed: bool,
+        infer_reversed: bool,
+    },
+}
+
+impl<'a> ColCoordView<'a> {
+    fn from_coord(
+        coord: &'a ColCoordKind,
+        p_1d: &'a [f64],
+        p_nd: Option<ColInputSlice<'a>>,
+        p_is_1d: bool,
+        nlev: usize,
+        infer_reversed: bool,
+    ) -> Self {
+        match coord {
+            ColCoordKind::Hybrid { hydro } => Self::Hybrid {
+                ak: hydro.ak(),
+                bk: hydro.bk(),
+                ps: hydro.ps(),
+                nlev,
+                reversed: hydro.is_reversed(),
+                has_zero_top: hydro.has_zero_top(),
+                n_pure_p: hydro.n_pure_pressure(),
+                prefix_lnpr: hydro.prefix_tables().1,
+                prefix_alph: hydro.prefix_tables().2,
+            },
+            ColCoordKind::HalfPressures1D {
+                p_lo,
+                p_hi,
+                reversed,
+                ..
+            }
+            | ColCoordKind::FullPressures1D {
+                p_lo,
+                p_hi,
+                reversed,
+                ..
+            } => Self::Fixed1D {
+                p_lo,
+                p_hi,
+                reversed: *reversed,
+            },
+            ColCoordKind::HalfPressuresChunked { hydro } => Self::ChunkedHalf {
+                p_1d,
+                p_nd,
+                p_is_1d,
+                nlev,
+                reversed: hydro.as_ref().is_some_and(|h| h.is_reversed()),
+                infer_reversed,
+            },
+            ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
+        }
+    }
+
+    fn bounds_and_hydro_at_col(
+        self,
+        k_glob: usize,
+        lk: usize,
+        col: usize,
+        p_col: Option<&[f64]>,
+        need_hydro: bool,
+        top_pressure: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        match self {
+            Self::Hybrid {
+                ak,
+                bk,
+                ps,
+                nlev,
+                reversed,
+                has_zero_top,
+                n_pure_p,
+                prefix_lnpr,
+                prefix_alph,
+            } => {
+                let ps_j = ps[col];
+                let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                let (lo, hi) = if !reversed { (p0, p1) } else { (p1, p0) };
+                let (top_idx, bot_idx) = if !reversed { (0, nlev) } else { (nlev, 0) };
+                let top = ak[top_idx] + bk[top_idx] * ps_j;
+                let bot = ak[bot_idx] + bk[bot_idx] * ps_j;
+                let (lp, al) = if !need_hydro {
+                    (0.0, 0.0)
+                } else if !reversed && k_glob < n_pure_p {
+                    (prefix_lnpr[k_glob], prefix_alph[k_glob])
+                } else {
+                    let is_top = if !reversed {
+                        k_glob == 0
+                    } else {
+                        k_glob == nlev - 1
+                    };
+                    eval_gphpre_layer_fast(lo, hi, is_top, has_zero_top, top_pressure)
+                };
+                (lo, hi, top, bot, lp, al)
+            }
+            Self::Fixed1D {
+                p_lo,
+                p_hi,
+                reversed,
+            } => {
+                let nlev = p_lo.len();
+                let lo = p_lo[k_glob];
+                let hi = p_hi[k_glob];
+                let top = if !reversed { p_lo[0] } else { p_lo[nlev - 1] };
+                let bot = if !reversed { p_hi[nlev - 1] } else { p_hi[0] };
+                let (lp, al) = if !need_hydro {
+                    (0.0, 0.0)
+                } else {
+                    let is_top = if !reversed {
+                        k_glob == 0
+                    } else {
+                        k_glob == nlev - 1
+                    };
+                    eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_pressure, top_pressure)
+                };
+                (lo, hi, top, bot, lp, al)
+            }
+            Self::ChunkedHalf {
+                p_1d,
+                p_is_1d,
+                nlev,
+                reversed,
+                infer_reversed,
+                ..
+            } => {
+                let (a, b) = if p_is_1d {
+                    (p_1d[lk], p_1d[lk + 1])
+                } else {
+                    let pc = p_col.expect("p_col validated");
+                    (pc[lk], pc[lk + 1])
+                };
+                let rev = if infer_reversed {
+                    reversed || b < a
+                } else {
+                    reversed
+                };
+                let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                let (lp, al) = if !need_hydro {
+                    (0.0, 0.0)
+                } else {
+                    let is_top = if !reversed {
+                        k_glob == 0
+                    } else {
+                        k_glob == nlev - 1
+                    };
+                    eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_pressure, top_pressure)
+                };
+                (lo, hi, 0.0, f64::INFINITY, lp, al)
+            }
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_tile_level(
+    cview: ColCoordView<'_>,
+    bounds: TileBounds<'_>,
+    k_glob: usize,
+    lk: usize,
+    chunk_levels: usize,
+    o: usize,
+    col_start: usize,
+    tile_cols: usize,
+    n_inner: usize,
+    need_hydro: bool,
+    top_pressure: f64,
+    scratch: &mut TileScratch,
+) -> bool {
+    scratch.w.resize(tile_cols, 0.0);
+    if bounds.has_bounds {
+        scratch.bound_err.resize(tile_cols, 0);
+    }
+    if need_hydro {
+        scratch.lnpr.resize(tile_cols, 0.0);
+        scratch.alph.resize(tile_cols, 0.0);
+    }
+    let mut any_err = false;
+    match cview {
+        ColCoordView::Hybrid {
+            ak,
+            bk,
+            ps,
+            nlev,
+            reversed,
+            has_zero_top,
+            n_pure_p,
+            prefix_lnpr,
+            prefix_alph,
+        } => {
+            let (top_idx, bot_idx) = if !reversed { (0, nlev) } else { (nlev, 0) };
+            let a_top = ak[top_idx];
+            let b_top = bk[top_idx];
+            let a_bot = ak[bot_idx];
+            let b_bot = bk[bot_idx];
+            let ps_row = &ps[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
+            if !reversed && k_glob < n_pure_p {
+                let lo = ak[k_glob];
+                let hi = ak[k_glob + 1];
+                if need_hydro {
+                    scratch.lnpr[..tile_cols].fill(prefix_lnpr[k_glob]);
+                    scratch.alph[..tile_cols].fill(prefix_alph[k_glob]);
+                }
+                if !bounds.has_bounds {
+                    scratch.w[..tile_cols].fill(hi - lo);
+                } else {
+                    for lj in 0..tile_cols {
+                        let ps_j = ps_row[lj];
+                        if let Some(w) =
+                            bounds.weight(lj, lo, hi, a_top + b_top * ps_j, a_bot + b_bot * ps_j)
+                        {
+                            scratch.w[lj] = w;
+                            scratch.bound_err[lj] = 0;
+                        } else {
+                            scratch.w[lj] = 0.0;
+                            scratch.bound_err[lj] = 1;
+                            any_err = true;
+                        }
+                    }
+                }
+            } else {
+                let a0 = ak[k_glob];
+                let b0 = bk[k_glob];
+                let a1 = ak[k_glob + 1];
+                let b1 = bk[k_glob + 1];
+                let is_top = if !reversed {
+                    k_glob == 0
+                } else {
+                    k_glob == nlev - 1
+                };
+                for lj in 0..tile_cols {
+                    let ps_j = ps_row[lj];
+                    let p0 = a0 + b0 * ps_j;
+                    let p1 = a1 + b1 * ps_j;
+                    let (lo, hi) = if !reversed { (p0, p1) } else { (p1, p0) };
+                    if need_hydro {
+                        let (lnpr, alph) =
+                            eval_gphpre_layer_fast(lo, hi, is_top, has_zero_top, top_pressure);
+                        scratch.lnpr[lj] = lnpr;
+                        scratch.alph[lj] = alph;
+                    }
+                    if !bounds.has_bounds {
+                        scratch.w[lj] = hi - lo;
+                    } else if let Some(w) =
+                        bounds.weight(lj, lo, hi, a_top + b_top * ps_j, a_bot + b_bot * ps_j)
+                    {
+                        scratch.w[lj] = w;
+                        scratch.bound_err[lj] = 0;
+                    } else {
+                        scratch.w[lj] = 0.0;
+                        scratch.bound_err[lj] = 1;
+                        any_err = true;
+                    }
+                }
+            }
+        }
+        ColCoordView::Fixed1D {
+            p_lo,
+            p_hi,
+            reversed,
+        } => {
+            let nlev = p_lo.len();
+            let lo = p_lo[k_glob];
+            let hi = p_hi[k_glob];
+            let col_top = if !reversed { p_lo[0] } else { p_lo[nlev - 1] };
+            let col_bot = if !reversed { p_hi[nlev - 1] } else { p_hi[0] };
+            if need_hydro {
+                let is_top = if !reversed {
+                    k_glob == 0
+                } else {
+                    k_glob == nlev - 1
+                };
+                let (lnpr, alph) =
+                    eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_pressure, top_pressure);
+                scratch.lnpr[..tile_cols].fill(lnpr);
+                scratch.alph[..tile_cols].fill(alph);
+            }
+            if !bounds.has_bounds {
+                scratch.w[..tile_cols].fill(hi - lo);
+            } else {
+                for lj in 0..tile_cols {
+                    if let Some(w) = bounds.weight(lj, lo, hi, col_top, col_bot) {
+                        scratch.w[lj] = w;
+                        scratch.bound_err[lj] = 0;
+                    } else {
+                        scratch.w[lj] = 0.0;
+                        scratch.bound_err[lj] = 1;
+                        any_err = true;
+                    }
+                }
+            }
+        }
+        ColCoordView::ChunkedHalf {
+            p_1d,
+            p_nd,
+            p_is_1d,
+            nlev,
+            reversed,
+            infer_reversed,
+        } => {
+            let is_top = if !reversed {
+                k_glob == 0
+            } else {
+                k_glob == nlev - 1
+            };
+            if p_is_1d {
+                let a = p_1d[lk];
+                let b = p_1d[lk + 1];
+                let rev = if infer_reversed {
+                    reversed || b < a
+                } else {
+                    reversed
+                };
+                let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                if need_hydro {
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_pressure, top_pressure);
+                    scratch.lnpr[..tile_cols].fill(lnpr);
+                    scratch.alph[..tile_cols].fill(alph);
+                }
+                if !bounds.has_bounds {
+                    scratch.w[..tile_cols].fill(hi - lo);
+                } else {
+                    for lj in 0..tile_cols {
+                        if let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY) {
+                            scratch.w[lj] = w;
+                            scratch.bound_err[lj] = 0;
+                        } else {
+                            scratch.w[lj] = 0.0;
+                            scratch.bound_err[lj] = 1;
+                            any_err = true;
+                        }
+                    }
+                }
+            } else {
+                let p_s = p_nd.expect("p_nd validated");
+                let p_base = o * (chunk_levels + 1) * n_inner + col_start;
+                let p0_row = p_s.row_as_f64(p_base + lk * n_inner, tile_cols, &mut scratch.p0);
+                let p1_row =
+                    p_s.row_as_f64(p_base + (lk + 1) * n_inner, tile_cols, &mut scratch.p1);
+                for lj in 0..tile_cols {
+                    let a = p0_row[lj];
+                    let b = p1_row[lj];
+                    let rev = if infer_reversed {
+                        reversed || b < a
+                    } else {
+                        reversed
+                    };
+                    let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                    if need_hydro {
+                        let (lnpr, alph) = eval_gphpre_layer_fast(
+                            lo,
+                            hi,
+                            is_top,
+                            lo <= top_pressure,
+                            top_pressure,
+                        );
+                        scratch.lnpr[lj] = lnpr;
+                        scratch.alph[lj] = alph;
+                    }
+                    if !bounds.has_bounds {
+                        scratch.w[lj] = hi - lo;
+                    } else if let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY) {
+                        scratch.w[lj] = w;
+                        scratch.bound_err[lj] = 0;
+                    } else {
+                        scratch.w[lj] = 0.0;
+                        scratch.bound_err[lj] = 1;
+                        any_err = true;
+                    }
+                }
+            }
+        }
+    }
+    any_err
+}
+
+struct ScalarTileCtx<'a> {
+    k_start: usize,
+    chunk_levels: usize,
+    n_inner: usize,
+    skipna: bool,
+    values_chunk: ColInputSlice<'a>,
+    p_nd_chunk: Option<ColInputSlice<'a>>,
+    cview: ColCoordView<'a>,
+    p_top: &'a StoredBound,
+    p_bottom: &'a StoredBound,
+    ps_opt: Option<&'a [f64]>,
+}
+
+#[inline(never)]
+fn run_scalar_tile_1d(
+    scratch: &mut TileScratch,
+    (col_start, tile): (usize, ColumnTile<'_>),
+    ctx: &ScalarTileCtx<'_>,
+) {
+    let tile_cols = tile.acc0.len();
+    let bounds = TileBounds::slice(ctx.p_top, ctx.p_bottom, ctx.ps_opt, col_start, tile_cols);
+    for lj in 0..tile_cols {
+        if !ctx.skipna && tile.nan0[lj] != 0 {
+            continue;
+        }
+        let j = col_start + lj;
+        let v_col =
+            ctx.values_chunk
+                .row_as_f64(j * ctx.chunk_levels, ctx.chunk_levels, &mut scratch.v0);
+        let p_col = ctx.p_nd_chunk.map(|s| {
+            s.row_as_f64(
+                j * (ctx.chunk_levels + 1),
+                ctx.chunk_levels + 1,
+                &mut scratch.p0,
+            )
+        });
+        for lk in 0..ctx.chunk_levels {
+            let k_glob = ctx.k_start + lk;
+            let (lo, hi, col_top, col_bot, _, _) = ctx
+                .cview
+                .bounds_and_hydro_at_col(k_glob, lk, j, p_col, false, 0.0);
+            let Some(w) = bounds.weight(lj, lo, hi, col_top, col_bot) else {
+                tile.nan0[lj] = 1;
+                break;
+            };
+            if w > 0.0 {
+                let v = v_col[lk];
+                if v.is_finite() {
+                    tile.acc0[lj] += v * w;
+                    tile.any0[lj] = 1;
+                } else if !ctx.skipna {
+                    tile.nan0[lj] = 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn run_scalar_tile_strided(
+    scratch: &mut TileScratch,
+    (o, col_start, tile): (usize, usize, ColumnTile<'_>),
+    ctx: &ScalarTileCtx<'_>,
+) {
+    let tile_cols = tile.acc0.len();
+    let bounds = TileBounds::slice(
+        ctx.p_top,
+        ctx.p_bottom,
+        ctx.ps_opt,
+        o * ctx.n_inner + col_start,
+        tile_cols,
+    );
+    let base = o * ctx.chunk_levels * ctx.n_inner + col_start;
+    for lk in 0..ctx.chunk_levels {
+        let k_glob = ctx.k_start + lk;
+        let row_off = base + lk * ctx.n_inner;
+        let any_err = eval_tile_level(
+            ctx.cview,
+            bounds,
+            k_glob,
+            lk,
+            ctx.chunk_levels,
+            o,
+            col_start,
+            tile_cols,
+            ctx.n_inner,
+            false,
+            0.0,
+            scratch,
+        );
+        let v_row = ctx
+            .values_chunk
+            .row_as_f64(row_off, tile_cols, &mut scratch.v0);
+        let w_row = &scratch.w[..tile_cols];
+        for lj in 0..tile_cols {
+            if !ctx.skipna && tile.nan0[lj] != 0 {
+                continue;
+            }
+            if any_err && scratch.bound_err[lj] != 0 {
+                tile.nan0[lj] = 1;
+                continue;
+            }
+            let w = w_row[lj];
+            if w > 0.0 {
+                let v = v_row[lj];
+                if v.is_finite() {
+                    tile.acc0[lj] += v * w;
+                    tile.any0[lj] = 1;
+                } else if !ctx.skipna {
+                    tile.nan0[lj] = 1;
+                }
+            }
+        }
+    }
+}
+
+struct SeamTileCtx<'a> {
+    chunk_levels: usize,
+    n_inner: usize,
+    direction: StreamDirection,
+    has_curr: bool,
+    is_first_deferred: bool,
+    skipna: bool,
+    p_is_1d: bool,
+    values_chunk: ColInputSlice<'a>,
+    p_chunk: ColInputSlice<'a>,
+    p1d_slice: &'a [f64],
+    p_top: &'a StoredBound,
+    p_bottom: &'a StoredBound,
+    ps_opt: Option<&'a [f64]>,
+}
+
+#[inline(never)]
+fn run_seam_scalar_tile_1d(
+    scratch: &mut TileScratch,
+    (col_start, tile): (usize, SeamScalarTile<'_>),
+    ctx: &SeamTileCtx<'_>,
+) {
+    let tile_cols = tile.acc0.len();
+    let bounds = TileBounds::slice(ctx.p_top, ctx.p_bottom, ctx.ps_opt, col_start, tile_cols);
+    for lj in 0..tile_cols {
+        let j = col_start + lj;
+        let off = j * ctx.chunk_levels;
+        let v_col = ctx
+            .values_chunk
+            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v0);
+        let p_col = if ctx.p_is_1d {
+            ctx.p1d_slice
+        } else {
+            ctx.p_chunk
+                .row_as_f64(off, ctx.chunk_levels, &mut scratch.p0)
+        };
+        let mut col_has_curr = ctx.has_curr;
+        let mut col_first_def = ctx.is_first_deferred;
+        let mut p_prev = tile.p_prev[lj];
+        let mut p_curr = tile.p_curr[lj];
+        let mut v_curr = tile.v_curr[lj];
+        let mut a0 = tile.acc0[lj];
+        let mut y0 = tile.any0[lj];
+        let mut n0 = tile.nan0[lj];
+
+        for step_i in 0..ctx.chunk_levels {
+            let lk = match ctx.direction {
+                StreamDirection::TopDown => step_i,
+                StreamDirection::BottomUp => ctx.chunk_levels - 1 - step_i,
+            };
+            let p_next = p_col[lk];
+            let v_next = v_col[lk];
+            if col_has_curr {
+                step_full_pressure_col(
+                    p_prev,
+                    p_curr,
+                    v_curr,
+                    p_next,
+                    col_first_def,
+                    bounds,
+                    lj,
+                    ctx.skipna,
+                    &mut a0,
+                    &mut y0,
+                    &mut n0,
+                );
+                p_prev = p_curr;
+                col_first_def = false;
+            }
+            col_has_curr = true;
+            p_curr = p_next;
+            v_curr = v_next;
+        }
+        tile.p_prev[lj] = p_prev;
+        tile.p_curr[lj] = p_curr;
+        tile.v_curr[lj] = v_curr;
+        tile.acc0[lj] = a0;
+        tile.any0[lj] = y0;
+        tile.nan0[lj] = n0;
+    }
+}
+
+#[inline(never)]
+fn run_seam_scalar_tile_strided(
+    scratch: &mut TileScratch,
+    (o, col_start, tile): (usize, usize, SeamScalarTile<'_>),
+    ctx: &SeamTileCtx<'_>,
+) {
+    let tile_cols = tile.acc0.len();
+    let bounds = TileBounds::slice(
+        ctx.p_top,
+        ctx.p_bottom,
+        ctx.ps_opt,
+        o * ctx.n_inner + col_start,
+        tile_cols,
+    );
+    let base = o * ctx.chunk_levels * ctx.n_inner + col_start;
+    let mut tile_has_curr = ctx.has_curr;
+    let mut tile_first_def = ctx.is_first_deferred;
+
+    for step_i in 0..ctx.chunk_levels {
+        let lk = match ctx.direction {
+            StreamDirection::TopDown => step_i,
+            StreamDirection::BottomUp => ctx.chunk_levels - 1 - step_i,
+        };
+        let row_off = base + lk * ctx.n_inner;
+        let v_row = ctx
+            .values_chunk
+            .row_as_f64(row_off, tile_cols, &mut scratch.v0);
+        let p_row = if ctx.p_is_1d {
+            None
+        } else {
+            Some(ctx.p_chunk.row_as_f64(row_off, tile_cols, &mut scratch.p0))
+        };
+        let p_1d_val = if ctx.p_is_1d { ctx.p1d_slice[lk] } else { 0.0 };
+        for lj in 0..tile_cols {
+            let p_next = match p_row {
+                Some(pr) => pr[lj],
+                None => p_1d_val,
+            };
+            let v_next = v_row[lj];
+            if tile_has_curr {
+                let p_c = tile.p_curr[lj];
+                step_full_pressure_col(
+                    tile.p_prev[lj],
+                    p_c,
+                    tile.v_curr[lj],
+                    p_next,
+                    tile_first_def,
+                    bounds,
+                    lj,
+                    ctx.skipna,
+                    &mut tile.acc0[lj],
+                    &mut tile.any0[lj],
+                    &mut tile.nan0[lj],
+                );
+                tile.p_prev[lj] = p_c;
+            }
+            tile.p_curr[lj] = p_next;
+            tile.v_curr[lj] = v_next;
+        }
+        if tile_has_curr {
+            tile_first_def = false;
+        }
+        tile_has_curr = true;
+    }
+}
+
+struct IvtTileCtx<'a> {
+    k_start: usize,
+    chunk_levels: usize,
+    n_inner: usize,
+    skipna: bool,
+    q_chunk: ColInputSlice<'a>,
+    u_chunk: ColInputSlice<'a>,
+    v_chunk: ColInputSlice<'a>,
+    p_nd_chunk: Option<ColInputSlice<'a>>,
+    cview: ColCoordView<'a>,
+    p_top: &'a StoredBound,
+    p_bottom: &'a StoredBound,
+    ps_opt: Option<&'a [f64]>,
+}
+
+#[inline(never)]
+fn run_ivt_tile_1d(
+    scratch: &mut TileScratch,
+    (col_start, mut tile): (usize, ColumnTile<'_>),
+    ctx: &IvtTileCtx<'_>,
+) {
+    let tile_cols = tile.acc0.len();
+    let bounds = TileBounds::slice(ctx.p_top, ctx.p_bottom, ctx.ps_opt, col_start, tile_cols);
+    let a1 = tile.acc1.as_deref_mut().expect("ivt acc1");
+    let y1 = tile.any1.as_deref_mut().expect("ivt any1");
+    let n1 = tile.nan1.as_deref_mut().expect("ivt nan1");
+    for lj in 0..tile_cols {
+        if !ctx.skipna && (tile.nan0[lj] != 0 || n1[lj] != 0) {
+            continue;
+        }
+        let j = col_start + lj;
+        let off = j * ctx.chunk_levels;
+        let q_col = ctx
+            .q_chunk
+            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v0);
+        let u_col = ctx
+            .u_chunk
+            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v1);
+        let v_col = ctx
+            .v_chunk
+            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v2);
+        let p_col = ctx.p_nd_chunk.map(|s| {
+            s.row_as_f64(
+                j * (ctx.chunk_levels + 1),
+                ctx.chunk_levels + 1,
+                &mut scratch.p0,
+            )
+        });
+        for lk in 0..ctx.chunk_levels {
+            let k_glob = ctx.k_start + lk;
+            let (lo, hi, col_top, col_bot, _, _) = ctx
+                .cview
+                .bounds_and_hydro_at_col(k_glob, lk, j, p_col, false, 0.0);
+            let Some(w) = bounds.weight(lj, lo, hi, col_top, col_bot) else {
+                tile.nan0[lj] = 1;
+                n1[lj] = 1;
+                break;
+            };
+            if w > 0.0 {
+                ivt_step_col(
+                    q_col[lk],
+                    u_col[lk],
+                    v_col[lk],
+                    w,
+                    ctx.skipna,
+                    &mut tile.acc0[lj],
+                    &mut tile.any0[lj],
+                    &mut tile.nan0[lj],
+                    &mut a1[lj],
+                    &mut y1[lj],
+                    &mut n1[lj],
+                );
+                if !ctx.skipna && (tile.nan0[lj] != 0 || n1[lj] != 0) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn run_ivt_tile_strided(
+    scratch: &mut TileScratch,
+    (o, col_start, mut tile): (usize, usize, ColumnTile<'_>),
+    ctx: &IvtTileCtx<'_>,
+) {
+    let tile_cols = tile.acc0.len();
+    let bounds = TileBounds::slice(
+        ctx.p_top,
+        ctx.p_bottom,
+        ctx.ps_opt,
+        o * ctx.n_inner + col_start,
+        tile_cols,
+    );
+    let base = o * ctx.chunk_levels * ctx.n_inner + col_start;
+    let a1 = tile.acc1.as_deref_mut().expect("ivt acc1");
+    let y1 = tile.any1.as_deref_mut().expect("ivt any1");
+    let n1 = tile.nan1.as_deref_mut().expect("ivt nan1");
+    for lk in 0..ctx.chunk_levels {
+        let k_glob = ctx.k_start + lk;
+        let row_off = base + lk * ctx.n_inner;
+        let any_err = eval_tile_level(
+            ctx.cview,
+            bounds,
+            k_glob,
+            lk,
+            ctx.chunk_levels,
+            o,
+            col_start,
+            tile_cols,
+            ctx.n_inner,
+            false,
+            0.0,
+            scratch,
+        );
+        let q_row = ctx.q_chunk.row_as_f64(row_off, tile_cols, &mut scratch.v0);
+        let u_row = ctx.u_chunk.row_as_f64(row_off, tile_cols, &mut scratch.v1);
+        let v_row = ctx.v_chunk.row_as_f64(row_off, tile_cols, &mut scratch.v2);
+        let w_row = &scratch.w[..tile_cols];
+        for lj in 0..tile_cols {
+            if !ctx.skipna && (tile.nan0[lj] != 0 || n1[lj] != 0) {
+                continue;
+            }
+            if any_err && scratch.bound_err[lj] != 0 {
+                tile.nan0[lj] = 1;
+                n1[lj] = 1;
+                continue;
+            }
+            let w = w_row[lj];
+            if w > 0.0 {
+                ivt_step_col(
+                    q_row[lj],
+                    u_row[lj],
+                    v_row[lj],
+                    w,
+                    ctx.skipna,
+                    &mut tile.acc0[lj],
+                    &mut tile.any0[lj],
+                    &mut tile.nan0[lj],
+                    &mut a1[lj],
+                    &mut y1[lj],
+                    &mut n1[lj],
+                );
+            }
+        }
+    }
+}
+
+struct EnergyTileCtx<'a> {
+    k_start: usize,
+    chunk_levels: usize,
+    n_inner: usize,
+    reversed: bool,
+    need_hydro: bool,
+    has_q: bool,
+    skipna: bool,
+    top_pressure: f64,
+    thermo: CustomThermo,
+    t_chunk: ColInputSlice<'a>,
+    q_chunk: Option<ColInputSlice<'a>>,
+    phi_chunk: Option<ColInputSlice<'a>>,
+    u_chunk: Option<ColInputSlice<'a>>,
+    v_chunk: Option<ColInputSlice<'a>>,
+    p_nd_chunk: Option<ColInputSlice<'a>>,
+    cview: ColCoordView<'a>,
+    p_top: &'a StoredBound,
+    p_bottom: &'a StoredBound,
+    ps_opt: Option<&'a [f64]>,
+}
+
+#[inline(never)]
+fn run_energy_tile_1d(
+    scratch: &mut TileScratch,
+    (col_start, mut tile): (usize, ColumnTile<'_>),
+    ctx: &EnergyTileCtx<'_>,
+) {
+    let tile_cols = tile.acc0.len();
+    let bounds = TileBounds::slice(ctx.p_top, ctx.p_bottom, ctx.ps_opt, col_start, tile_cols);
+    for lj in 0..tile_cols {
+        let j = col_start + lj;
+        let off = j * ctx.chunk_levels;
+        let t_col = ctx
+            .t_chunk
+            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v0);
+        let q_col = ctx
+            .q_chunk
+            .map(|s| s.row_as_f64(off, ctx.chunk_levels, &mut scratch.v1));
+        let phi_col = ctx
+            .phi_chunk
+            .map(|s| s.row_as_f64(off, ctx.chunk_levels, &mut scratch.v2));
+        let u_col = ctx
+            .u_chunk
+            .map(|s| s.row_as_f64(off, ctx.chunk_levels, &mut scratch.v3));
+        let v_col = ctx
+            .v_chunk
+            .map(|s| s.row_as_f64(off, ctx.chunk_levels, &mut scratch.v4));
+        let p_col = ctx.p_nd_chunk.map(|s| {
+            s.row_as_f64(
+                j * (ctx.chunk_levels + 1),
+                ctx.chunk_levels + 1,
+                &mut scratch.p0,
+            )
+        });
+        let mut phi_b = tile.phi_half.as_deref().map_or(0.0, |p| p[lj]);
+
+        for step_i in 0..ctx.chunk_levels {
+            let lk = if !ctx.reversed {
+                ctx.chunk_levels - 1 - step_i
+            } else {
+                step_i
+            };
+            let k_glob = ctx.k_start + lk;
+            let (lo, hi, col_top, col_bot, lnpr, alph) = ctx.cview.bounds_and_hydro_at_col(
+                k_glob,
+                lk,
+                j,
+                p_col,
+                ctx.need_hydro,
+                ctx.top_pressure,
+            );
+            let w_opt = bounds.weight(lj, lo, hi, col_top, col_bot);
+            let tk = t_col[lk];
+            let qk = q_col.map_or(0.0, |qs| qs[lk]);
+            let phi_explicit = phi_col.map(|pc| pc[lk]);
+            let uv = match (u_col, v_col) {
+                (Some(us), Some(vs)) => Some((us[lk], vs[lk])),
+                _ => None,
+            };
+            energy_step_col(
+                &mut tile,
+                lj,
+                w_opt,
+                lnpr,
+                alph,
+                tk,
+                qk,
+                ctx.has_q,
+                phi_explicit,
+                uv,
+                Some(&mut phi_b),
+                ctx.thermo,
+                ctx.skipna,
+            );
+        }
+        if let Some(ph) = tile.phi_half.as_deref_mut() {
+            ph[lj] = phi_b;
+        }
+    }
+}
+
+#[inline(never)]
+fn run_energy_tile_strided(
+    scratch: &mut TileScratch,
+    (o, col_start, mut tile): (usize, usize, ColumnTile<'_>),
+    ctx: &EnergyTileCtx<'_>,
+) {
+    let tile_cols = tile.acc0.len();
+    let bounds = TileBounds::slice(
+        ctx.p_top,
+        ctx.p_bottom,
+        ctx.ps_opt,
+        o * ctx.n_inner + col_start,
+        tile_cols,
+    );
+    let base = o * ctx.chunk_levels * ctx.n_inner + col_start;
+
+    for step_i in 0..ctx.chunk_levels {
+        let lk = if !ctx.reversed {
+            ctx.chunk_levels - 1 - step_i
+        } else {
+            step_i
+        };
+        let k_glob = ctx.k_start + lk;
+        let row_off = base + lk * ctx.n_inner;
+        let any_err = eval_tile_level(
+            ctx.cview,
+            bounds,
+            k_glob,
+            lk,
+            ctx.chunk_levels,
+            o,
+            col_start,
+            tile_cols,
+            ctx.n_inner,
+            ctx.need_hydro,
+            ctx.top_pressure,
+            scratch,
+        );
+        let t_row = ctx.t_chunk.row_as_f64(row_off, tile_cols, &mut scratch.v0);
+        let q_row = ctx
+            .q_chunk
+            .map(|s| s.row_as_f64(row_off, tile_cols, &mut scratch.v1));
+        let phi_row = ctx
+            .phi_chunk
+            .map(|s| s.row_as_f64(row_off, tile_cols, &mut scratch.v2));
+        let u_row = ctx
+            .u_chunk
+            .map(|s| s.row_as_f64(row_off, tile_cols, &mut scratch.v3));
+        let v_row = ctx
+            .v_chunk
+            .map(|s| s.row_as_f64(row_off, tile_cols, &mut scratch.v4));
+
+        for lj in 0..tile_cols {
+            let w_opt = if any_err && scratch.bound_err[lj] != 0 {
+                None
+            } else {
+                Some(scratch.w[lj])
+            };
+            let (lnpr, alph) = if ctx.need_hydro {
+                (scratch.lnpr[lj], scratch.alph[lj])
+            } else {
+                (0.0, 0.0)
+            };
+            let tk = t_row[lj];
+            let qk = q_row.map_or(0.0, |qs| qs[lj]);
+            let phi_explicit = phi_row.map(|pc| pc[lj]);
+            let uv = match (u_row, v_row) {
+                (Some(us), Some(vs)) => Some((us[lj], vs[lj])),
+                _ => None,
+            };
+            energy_step_col(
+                &mut tile,
+                lj,
+                w_opt,
+                lnpr,
+                alph,
+                tk,
+                qk,
+                ctx.has_q,
+                phi_explicit,
+                uv,
+                None,
+                ctx.thermo,
+                ctx.skipna,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_full_pressure_col(
+    p_prev: f64,
+    p_curr: f64,
+    v_curr: f64,
+    p_next: f64,
+    is_first_deferred: bool,
+    bounds: TileBounds<'_>,
+    lj: usize,
+    skipna: bool,
+    acc0: &mut f64,
+    any0: &mut u8,
+    nan0: &mut u8,
+) {
+    let (e0, e1) = if is_first_deferred {
+        let step_half = 0.5 * (p_next - p_curr);
+        let e_outer = if p_next > p_curr {
+            fmax_fast(0.0, p_curr - step_half)
+        } else {
+            p_curr - step_half
+        };
+        (e_outer, 0.5 * (p_curr + p_next))
+    } else {
+        (0.5 * (p_prev + p_curr), 0.5 * (p_curr + p_next))
+    };
+    let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
+    if skipna || *nan0 == 0 {
+        let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY) else {
+            *nan0 = 1;
+            return;
+        };
+        if w > 0.0 {
+            if v_curr.is_finite() {
+                *acc0 += v_curr * w;
+                *any0 = 1;
+            } else if !skipna {
+                *nan0 = 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ivt_step_col(
+    qv: f64,
+    uv: f64,
+    vv: f64,
+    w: f64,
+    skipna: bool,
+    acc0: &mut f64,
+    any0: &mut u8,
+    nan0: &mut u8,
+    acc1: &mut f64,
+    any1: &mut u8,
+    nan1: &mut u8,
+) {
+    let qu = qv * uv;
+    let q_v = qv * vv;
+    if qu.is_finite() {
+        *acc0 += qu * w;
+        *any0 = 1;
+    } else if !skipna {
+        *nan0 = 1;
+    }
+    if q_v.is_finite() {
+        *acc1 += q_v * w;
+        *any1 = 1;
+    } else if !skipna {
+        *nan1 = 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn energy_step_col(
+    tile: &mut ColumnTile<'_>,
+    lj: usize,
+    w_opt: Option<f64>,
+    lnpr: f64,
+    alph: f64,
+    tk: f64,
+    qk: f64,
+    has_q: bool,
+    phi_explicit: Option<f64>,
+    uv: Option<(f64, f64)>,
+    phi_b_reg: Option<&mut f64>,
+    thermo: CustomThermo,
+    skipna: bool,
+) {
+    let phi_k = match phi_explicit {
+        Some(pk) => pk,
+        None => {
+            if !tk.is_finite() || (has_q && !qk.is_finite()) {
+                f64::NAN
+            } else {
+                let r_moist = if has_q {
+                    thermo.r_moist(qk)
+                } else {
+                    thermo.rd()
+                };
+                let rt = r_moist * tk;
+                match phi_b_reg {
+                    Some(phi_b) => {
+                        let pk = *phi_b + alph * rt;
+                        *phi_b += rt * lnpr;
+                        pk
+                    }
+                    None => {
+                        let ph = tile.phi_half.as_deref_mut().expect("phi_half");
+                        let phi_b = ph[lj];
+                        let pk = phi_b + alph * rt;
+                        ph[lj] = phi_b + rt * lnpr;
+                        pk
+                    }
+                }
+            }
+        }
+    };
+
+    let Some(w) = w_opt else {
+        tile.nan0[lj] = 1;
+        if let Some(n1) = tile.nan1.as_deref_mut() {
+            n1[lj] = 1;
+        }
+        if let Some(n2) = tile.nan2.as_deref_mut() {
+            n2[lj] = 1;
+        }
+        return;
+    };
+
+    if w > 0.0 {
+        if tk.is_finite() && phi_k.is_finite() {
+            let dse_k = thermo.cp_dry() * tk + phi_k;
+            tile.acc0[lj] += dse_k * w;
+            tile.any0[lj] = 1;
+            if has_q {
+                if qk.is_finite() {
+                    if let (Some(a1), Some(y1)) =
+                        (tile.acc1.as_deref_mut(), tile.any1.as_deref_mut())
+                    {
+                        a1[lj] += (dse_k + thermo.lv() * qk) * w;
+                        y1[lj] = 1;
+                    }
+                } else if !skipna {
+                    if let Some(n1) = tile.nan1.as_deref_mut() {
+                        n1[lj] = 1;
+                    }
+                }
+            }
+        } else if !skipna {
+            tile.nan0[lj] = 1;
+            if let Some(n1) = tile.nan1.as_deref_mut() {
+                n1[lj] = 1;
+            }
+        }
+        if let Some((uk, vk)) = uv {
+            let ke_k = 0.5 * (uk * uk + vk * vk);
+            if ke_k.is_finite() {
+                if let (Some(a2), Some(y2)) = (tile.acc2.as_deref_mut(), tile.any2.as_deref_mut()) {
+                    a2[lj] += ke_k * w;
+                    y2[lj] = 1;
+                }
+            } else if !skipna {
+                if let Some(n2) = tile.nan2.as_deref_mut() {
+                    n2[lj] = 1;
+                }
+            }
+        }
+    }
 }
 
 impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
@@ -2110,24 +3562,33 @@ impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
                 self.nlev
             )));
         }
-        for j in 0..self.ncol {
-            self.acc0[j] += other.acc0[j];
-            self.any0[j] |= other.any0[j];
-            self.nan0[j] |= other.nan0[j];
-        }
+        merge_channel(
+            &mut self.acc0,
+            &mut self.any0,
+            &mut self.nan0,
+            &other.acc0,
+            &other.any0,
+            &other.nan0,
+        );
         if !self.acc1.is_empty() {
-            for j in 0..self.ncol {
-                self.acc1[j] += other.acc1[j];
-                self.any1[j] |= other.any1[j];
-                self.nan1[j] |= other.nan1[j];
-            }
+            merge_channel(
+                &mut self.acc1,
+                &mut self.any1,
+                &mut self.nan1,
+                &other.acc1,
+                &other.any1,
+                &other.nan1,
+            );
         }
         if !self.acc2.is_empty() {
-            for j in 0..self.ncol {
-                self.acc2[j] += other.acc2[j];
-                self.any2[j] |= other.any2[j];
-                self.nan2[j] |= other.nan2[j];
-            }
+            merge_channel(
+                &mut self.acc2,
+                &mut self.any2,
+                &mut self.nan2,
+                &other.acc2,
+                &other.any2,
+                &other.nan2,
+            );
         }
         self.levels_accumulated += other.levels_accumulated;
         Ok(())
