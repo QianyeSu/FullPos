@@ -10,6 +10,7 @@
 
 use fullpos_core::constants::RATM;
 use fullpos_core::{FullposError, FullposFloat, Result};
+use rayon::prelude::*;
 
 use crate::column_cumsum::{
     column_cumsum_strided_with_constants, ColumnCumsumConfig, CumsumDirection, HybridGeom,
@@ -842,6 +843,11 @@ impl StreamingVerticalVelocityState {
         k_stop: Option<usize>,
     ) -> Result<Vec<T>> {
         ensure_not_consumed(self.consumed)?;
+        if chunk_levels == 0 {
+            return Err(FullposError::InvalidArgument(
+                "chunk_levels must be positive".to_string(),
+            ));
+        }
         let ncol = self.cumsum.ncol();
         let n_outer = self.cumsum.n_outer();
         let n_inner = self.cumsum.n_inner();
@@ -887,44 +893,18 @@ impl StreamingVerticalVelocityState {
         let ks = k_start.unwrap_or_else(|| self.cumsum.steps_done());
         let ke = k_stop.unwrap_or(ks + chunk_levels);
         let is_first_chunk = self.cumsum.steps_done() == 0;
+        let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
 
         // Build effective integrand chunk for StreamingColumnCumsumState
-        let eff_div_chunk: Vec<f64> =
-            if let (Some(ref hyb), Some(ug)) = (&self.hyb, u_grad_lnps_chunk) {
-                let ps_s = self.ps.as_ref().unwrap();
-                let mut buf = vec![0.0_f64; expected_in];
-                if n_inner == 1 {
-                    for j in 0..ncol {
-                        let ps_j = ps_s[j];
-                        for lk in 0..chunk_levels {
-                            let k_glob = ks + lk;
-                            let idx = j * chunk_levels + lk;
-                            let dp_k = hyb.da[k_glob] + hyb.db[k_glob] * ps_j;
-                            buf[idx] = div_chunk[idx].to_f64()
-                                + (hyb.db[k_glob] / dp_k) * ps_j * ug[idx].to_f64();
-                        }
-                    }
-                } else {
-                    for o in 0..n_outer {
-                        for lk in 0..chunk_levels {
-                            let k_glob = ks + lk;
-                            let da_k = hyb.da[k_glob];
-                            let db_k = hyb.db[k_glob];
-                            for lj in 0..n_inner {
-                                let j = o * n_inner + lj;
-                                let ps_j = ps_s[j];
-                                let dp_k = da_k + db_k * ps_j;
-                                let idx = (o * chunk_levels + lk) * n_inner + lj;
-                                buf[idx] = div_chunk[idx].to_f64()
-                                    + (db_k / dp_k) * ps_j * ug[idx].to_f64();
-                            }
-                        }
-                    }
-                }
-                buf
-            } else {
-                div_chunk.iter().map(|v| v.to_f64()).collect()
-            };
+        let eff_div_chunk = self.build_eff_div_chunk(
+            div_chunk,
+            u_grad_lnps_chunk,
+            ks,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            tile_w,
+        );
 
         // Advance StreamingColumnCumsumState (returns half-level S_chunk!)
         let s_half_chunk =
@@ -935,298 +915,234 @@ impl StreamingVerticalVelocityState {
             + usize::from(self.config.level_location == LevelLocation::Half && is_first_chunk);
         let mut out = T::alloc_zeroed(ncol * out_chunk_nlev);
 
-        let custom_thermo;
-        let is_default = self.constants.is_default();
-        if !is_default {
-            custom_thermo = Some(self.constants.into_custom()?);
-        } else {
-            custom_thermo = None;
+        if self.hyb.is_some()
+            && self.config.output == VerticalVelocityOutput::SigmaDot
+            && self.dlnps_dt.is_none()
+        {
+            return Err(FullposError::InvalidArgument(
+                "StreamingVerticalVelocityState with output='sigma_dot' requires dlnps_dt for single-pass chunk emission".to_string(),
+            ));
         }
+        if ncol == 0 {
+            return Ok(out);
+        }
+
+        let use_default = use_default_thermo(Some(&self.constants));
+        let custom_thermo = if use_default {
+            None
+        } else {
+            Some(self.constants.into_effective_custom()?)
+        };
 
         if let Some(ref hyb) = self.hyb {
             let ps_s = self.ps.as_ref().unwrap();
-            if self.config.output == VerticalVelocityOutput::SigmaDot && self.dlnps_dt.is_none() {
-                return Err(FullposError::InvalidArgument(
-                    "StreamingVerticalVelocityState with output='sigma_dot' requires dlnps_dt for single-pass chunk emission".to_string(),
-                ));
-            }
-            let emit_hybrid_col =
-                |j: usize,
-                 prev_s_val: &mut f64,
-                 s_at: &dyn Fn(usize) -> f64,
-                 div_at: &dyn Fn(usize) -> f64,
-                 ug_at: &dyn Fn(usize) -> f64,
-                 t_at: &dyn Fn(usize) -> f64,
-                 q_at: &dyn Fn(usize) -> Option<f64>,
-                 out_at: &mut dyn FnMut(usize, T)| {
-                    let ps_j = ps_s[j];
-                    if self.config.level_location == LevelLocation::Half {
-                        if is_first_chunk {
-                            out_at(0, T::ZERO);
-                        }
-                        for lk in 0..chunk_levels {
-                            let k_glob = ks + lk;
-                            let kh_glob = k_glob + 1;
-                            let s_idx = if is_first_chunk { lk + 1 } else { lk };
-                            let s_cur = s_at(s_idx);
-                            let p_h = hyb.ak[kh_glob] + hyb.bk[kh_glob] * ps_j;
-                            let val = match self.config.output {
-                                VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
-                                    let ug_h = if u_grad_lnps_chunk.is_none() {
-                                        0.0
-                                    } else {
-                                        ug_at(lk)
-                                    };
-                                    let om = hyb.bk[kh_glob] * ps_j * ug_h - s_cur;
-                                    if self.config.output == VerticalVelocityOutput::Omega {
-                                        om
-                                    } else if is_default {
-                                        omega_to_w(om, p_h, t_at(lk), q_at(lk), DefaultThermo)
-                                    } else {
-                                        omega_to_w(
-                                            om,
-                                            p_h,
-                                            t_at(lk),
-                                            q_at(lk),
-                                            custom_thermo.unwrap(),
-                                        )
-                                    }
-                                }
-                                VerticalVelocityOutput::SigmaDot => {
-                                    let dps_dt = ps_j * self.dlnps_dt.as_ref().unwrap()[j];
-                                    let evel_p = -hyb.bk[kh_glob] * dps_dt - s_cur;
-                                    let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
-                                        + (hyb.bk[k_glob + 1] - hyb.bk[k_glob]);
-                                    let dp_deta = if d_eta.abs() > 1.0e-12 {
-                                        ((hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j)
-                                            - (hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j))
-                                            / d_eta
-                                    } else {
-                                        ps_j
-                                    };
-                                    evel_p / dp_deta
-                                }
-                            };
-                            let out_k = if is_first_chunk { lk + 1 } else { lk };
-                            out_at(out_k, T::from_f64(val));
-                            *prev_s_val = s_cur;
-                        }
-                    } else {
-                        for lk in 0..chunk_levels {
-                            let k_glob = ks + lk;
-                            let s_idx = if is_first_chunk { lk + 1 } else { lk };
-                            let s_cur = s_at(s_idx);
-                            let s_top = *prev_s_val;
-                            let p_top = hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j;
-                            let p_bot = hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j;
-                            let dp_k = p_bot - p_top;
-                            let rdp = 1.0 / dp_k;
-                            let val = match self.config.output {
-                                VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
-                                    let (lnpr, alph) = eval_gphpre_layer_fast(
-                                        p_top,
-                                        p_bot,
-                                        k_glob == 0,
-                                        self.has_zero_top,
-                                        self.constants.effective_top_pressure(),
-                                    );
-                                    let p_full = 0.5 * (p_top + p_bot);
-                                    let db_k = hyb.db[k_glob];
-                                    let rtgr = rdp * (db_k + self.vc[k_glob] * lnpr * rdp);
-                                    let vp = ps_j * ug_at(lk);
-                                    let dk = div_at(lk);
-                                    let om = (rtgr * vp
-                                        - rdp * alph * db_k * vp
-                                        - alph * dk
-                                        - rdp * s_top * lnpr)
-                                        * p_full;
-                                    if self.config.output == VerticalVelocityOutput::Omega {
-                                        om
-                                    } else if is_default {
-                                        omega_to_w(om, p_full, t_at(lk), q_at(lk), DefaultThermo)
-                                    } else {
-                                        omega_to_w(
-                                            om,
-                                            p_full,
-                                            t_at(lk),
-                                            q_at(lk),
-                                            custom_thermo.unwrap(),
-                                        )
-                                    }
-                                }
-                                VerticalVelocityOutput::SigmaDot => {
-                                    let dps_dt = ps_j * self.dlnps_dt.as_ref().unwrap()[j];
-                                    let evel_top = -hyb.bk[k_glob] * dps_dt - s_top;
-                                    let evel_bot = -hyb.bk[k_glob + 1] * dps_dt - s_cur;
-                                    let evel_mid = 0.5 * (evel_top + evel_bot);
-                                    let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
-                                        + (hyb.bk[k_glob + 1] - hyb.bk[k_glob]);
-                                    let dp_deta = if d_eta.abs() > 1.0e-12 {
-                                        dp_k / d_eta
-                                    } else {
-                                        ps_j
-                                    };
-                                    evel_mid / dp_deta
-                                }
-                            };
-                            out_at(lk, T::from_f64(val));
-                            *prev_s_val = s_cur;
-                        }
-                    }
-                };
-
-            if n_inner == 1 {
-                for j in 0..ncol {
-                    let s_col = &s_half_chunk[j * s_chunk_nlev..(j + 1) * s_chunk_nlev];
-                    let div_at = |lk: usize| div_chunk[j * chunk_levels + lk].to_f64();
-                    let ug_at = |lk: usize| {
-                        u_grad_lnps_chunk.map_or(0.0, |u| u[j * chunk_levels + lk].to_f64())
-                    };
-                    let t_at = |lk: usize| {
-                        temperature_chunk.map_or(0.0, |t| t[j * chunk_levels + lk].to_f64())
-                    };
-                    let q_at = |lk: usize| {
-                        specific_humidity_chunk.map(|q| q[j * chunk_levels + lk].to_f64())
-                    };
-                    let dst = &mut out[j * out_chunk_nlev..(j + 1) * out_chunk_nlev];
-                    emit_hybrid_col(
-                        j,
-                        &mut self.prev_s[j],
-                        &|k| s_col[k],
-                        &div_at,
-                        &ug_at,
-                        &t_at,
-                        &q_at,
-                        &mut |k, v| dst[k] = v,
-                    );
-                }
+            let dlnps_dt = self.dlnps_dt.as_deref();
+            if use_default {
+                emit_hybrid_chunk_impl(
+                    hyb,
+                    ps_s,
+                    dlnps_dt,
+                    &self.vc,
+                    self.has_zero_top,
+                    self.config,
+                    &mut self.prev_s,
+                    &s_half_chunk,
+                    div_chunk,
+                    u_grad_lnps_chunk,
+                    temperature_chunk,
+                    specific_humidity_chunk,
+                    &mut out,
+                    ks,
+                    chunk_levels,
+                    s_chunk_nlev,
+                    out_chunk_nlev,
+                    is_first_chunk,
+                    n_outer,
+                    n_inner,
+                    tile_w,
+                    DefaultThermo,
+                );
             } else {
-                for o in 0..n_outer {
-                    for lj in 0..n_inner {
-                        let j = o * n_inner + lj;
-                        let s_at = |k: usize| s_half_chunk[(o * s_chunk_nlev + k) * n_inner + lj];
-                        let div_at =
-                            |lk: usize| div_chunk[(o * chunk_levels + lk) * n_inner + lj].to_f64();
-                        let ug_at = |lk: usize| {
-                            u_grad_lnps_chunk
-                                .map_or(0.0, |u| u[(o * chunk_levels + lk) * n_inner + lj].to_f64())
-                        };
-                        let t_at = |lk: usize| {
-                            temperature_chunk
-                                .map_or(0.0, |t| t[(o * chunk_levels + lk) * n_inner + lj].to_f64())
-                        };
-                        let q_at = |lk: usize| {
-                            specific_humidity_chunk
-                                .map(|q| q[(o * chunk_levels + lk) * n_inner + lj].to_f64())
-                        };
-                        emit_hybrid_col(
-                            j,
-                            &mut self.prev_s[j],
-                            &s_at,
-                            &div_at,
-                            &ug_at,
-                            &t_at,
-                            &q_at,
-                            &mut |k, v| out[(o * out_chunk_nlev + k) * n_inner + lj] = v,
-                        );
-                    }
-                }
+                emit_hybrid_chunk_impl(
+                    hyb,
+                    ps_s,
+                    dlnps_dt,
+                    &self.vc,
+                    self.has_zero_top,
+                    self.config,
+                    &mut self.prev_s,
+                    &s_half_chunk,
+                    div_chunk,
+                    u_grad_lnps_chunk,
+                    temperature_chunk,
+                    specific_humidity_chunk,
+                    &mut out,
+                    ks,
+                    chunk_levels,
+                    s_chunk_nlev,
+                    out_chunk_nlev,
+                    is_first_chunk,
+                    n_outer,
+                    n_inner,
+                    tile_w,
+                    custom_thermo.unwrap(),
+                );
             }
         } else {
             let p1d = self.p1d.as_ref().unwrap();
-            let emit_pres_col = |prev_s_val: &mut f64,
-                                 s_at: &dyn Fn(usize) -> f64,
-                                 t_at: &dyn Fn(usize) -> f64,
-                                 q_at: &dyn Fn(usize) -> Option<f64>,
-                                 out_at: &mut dyn FnMut(usize, T)| {
-                if self.config.level_location == LevelLocation::Half {
-                    if is_first_chunk {
-                        out_at(0, T::ZERO);
-                    }
-                    for lk in 0..chunk_levels {
-                        let k_glob = ks + lk;
-                        let s_idx = if is_first_chunk { lk + 1 } else { lk };
-                        let s_cur = s_at(s_idx);
-                        let om = -s_cur;
-                        let val = if self.config.output == VerticalVelocityOutput::Omega {
-                            om
-                        } else {
-                            let pk = 0.5 * (p1d.p_lo[k_glob] + p1d.p_hi[k_glob]);
-                            if is_default {
-                                omega_to_w(om, pk, t_at(lk), q_at(lk), DefaultThermo)
-                            } else {
-                                omega_to_w(om, pk, t_at(lk), q_at(lk), custom_thermo.unwrap())
-                            }
-                        };
-                        let out_k = if is_first_chunk { lk + 1 } else { lk };
-                        out_at(out_k, T::from_f64(val));
-                        *prev_s_val = s_cur;
-                    }
-                } else {
-                    for lk in 0..chunk_levels {
-                        let k_glob = ks + lk;
-                        let s_idx = if is_first_chunk { lk + 1 } else { lk };
-                        let s_cur = s_at(s_idx);
-                        let om = -0.5 * (*prev_s_val + s_cur);
-                        let val = if self.config.output == VerticalVelocityOutput::Omega {
-                            om
-                        } else {
-                            let pk = 0.5 * (p1d.p_lo[k_glob] + p1d.p_hi[k_glob]);
-                            if is_default {
-                                omega_to_w(om, pk, t_at(lk), q_at(lk), DefaultThermo)
-                            } else {
-                                omega_to_w(om, pk, t_at(lk), q_at(lk), custom_thermo.unwrap())
-                            }
-                        };
-                        out_at(lk, T::from_f64(val));
-                        *prev_s_val = s_cur;
-                    }
-                }
-            };
-
-            if n_inner == 1 {
-                for j in 0..ncol {
-                    let s_col = &s_half_chunk[j * s_chunk_nlev..(j + 1) * s_chunk_nlev];
-                    let t_at = |lk: usize| {
-                        temperature_chunk.map_or(0.0, |t| t[j * chunk_levels + lk].to_f64())
-                    };
-                    let q_at = |lk: usize| {
-                        specific_humidity_chunk.map(|q| q[j * chunk_levels + lk].to_f64())
-                    };
-                    let dst = &mut out[j * out_chunk_nlev..(j + 1) * out_chunk_nlev];
-                    emit_pres_col(
-                        &mut self.prev_s[j],
-                        &|k| s_col[k],
-                        &t_at,
-                        &q_at,
-                        &mut |k, v| {
-                            dst[k] = v;
-                        },
-                    );
-                }
+            if use_default {
+                emit_pressure_chunk_impl(
+                    p1d,
+                    self.config,
+                    &mut self.prev_s,
+                    &s_half_chunk,
+                    temperature_chunk,
+                    specific_humidity_chunk,
+                    &mut out,
+                    ks,
+                    chunk_levels,
+                    s_chunk_nlev,
+                    out_chunk_nlev,
+                    is_first_chunk,
+                    n_outer,
+                    n_inner,
+                    tile_w,
+                    DefaultThermo,
+                );
             } else {
-                for o in 0..n_outer {
-                    for lj in 0..n_inner {
-                        let j = o * n_inner + lj;
-                        let s_at = |k: usize| s_half_chunk[(o * s_chunk_nlev + k) * n_inner + lj];
-                        let t_at = |lk: usize| {
-                            temperature_chunk
-                                .map_or(0.0, |t| t[(o * chunk_levels + lk) * n_inner + lj].to_f64())
-                        };
-                        let q_at = |lk: usize| {
-                            specific_humidity_chunk
-                                .map(|q| q[(o * chunk_levels + lk) * n_inner + lj].to_f64())
-                        };
-                        emit_pres_col(&mut self.prev_s[j], &s_at, &t_at, &q_at, &mut |k, v| {
-                            out[(o * out_chunk_nlev + k) * n_inner + lj] = v
-                        });
-                    }
-                }
+                emit_pressure_chunk_impl(
+                    p1d,
+                    self.config,
+                    &mut self.prev_s,
+                    &s_half_chunk,
+                    temperature_chunk,
+                    specific_humidity_chunk,
+                    &mut out,
+                    ks,
+                    chunk_levels,
+                    s_chunk_nlev,
+                    out_chunk_nlev,
+                    is_first_chunk,
+                    n_outer,
+                    n_inner,
+                    tile_w,
+                    custom_thermo.unwrap(),
+                );
             }
         }
 
-        let _ = should_parallelize;
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_eff_div_chunk<T: ZeroAllocFloat>(
+        &self,
+        div_chunk: &[T],
+        u_grad_lnps_chunk: Option<&[T]>,
+        ks: usize,
+        chunk_levels: usize,
+        n_outer: usize,
+        n_inner: usize,
+        tile_w: usize,
+    ) -> Vec<f64> {
+        let expected_in = div_chunk.len();
+        if expected_in == 0 {
+            return Vec::new();
+        }
+        let par = should_parallelize(expected_in);
+        let mut buf = vec![0.0_f64; expected_in];
+        if let (Some(ref hyb), Some(ug)) = (&self.hyb, u_grad_lnps_chunk) {
+            let ps_s = self.ps.as_ref().unwrap();
+            if n_inner == 1 {
+                let tile_elems = tile_w * chunk_levels;
+                if par {
+                    buf.par_chunks_mut(tile_elems)
+                        .zip(div_chunk.par_chunks(tile_elems))
+                        .zip(ug.par_chunks(tile_elems))
+                        .zip(ps_s.par_chunks(tile_w))
+                        .for_each(|(((dst_tile, div_tile), ug_tile), ps_tile)| {
+                            run_flat_eff_tile(
+                                hyb,
+                                ks,
+                                chunk_levels,
+                                dst_tile,
+                                div_tile,
+                                ug_tile,
+                                ps_tile,
+                            );
+                        });
+                } else {
+                    buf.chunks_mut(tile_elems)
+                        .zip(div_chunk.chunks(tile_elems))
+                        .zip(ug.chunks(tile_elems))
+                        .zip(ps_s.chunks(tile_w))
+                        .for_each(|(((dst_tile, div_tile), ug_tile), ps_tile)| {
+                            run_flat_eff_tile(
+                                hyb,
+                                ks,
+                                chunk_levels,
+                                dst_tile,
+                                div_tile,
+                                ug_tile,
+                                ps_tile,
+                            );
+                        });
+                }
+            } else {
+                let (mut flat_tiles, tiles_per_row) =
+                    collect_strided_tiles_mut(&mut buf, n_outer, chunk_levels, n_inner, tile_w);
+                let run_strided_tile = |(tile_idx, rows): (usize, &mut [Option<&mut [f64]>])| {
+                    let o = tile_idx / tiles_per_row;
+                    let t = tile_idx % tiles_per_row;
+                    let col_start = t * tile_w;
+                    let tile_cols = (n_inner - col_start).min(tile_w);
+                    let ps_tile =
+                        &ps_s[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
+                    for (lk, dst_opt) in rows.iter_mut().enumerate() {
+                        let dst_row = dst_opt.as_deref_mut().unwrap();
+                        let k_glob = ks + lk;
+                        let da_k = hyb.da[k_glob];
+                        let db_k = hyb.db[k_glob];
+                        let row_off = (o * chunk_levels + lk) * n_inner + col_start;
+                        let div_row = &div_chunk[row_off..row_off + tile_cols];
+                        let ug_row = &ug[row_off..row_off + tile_cols];
+                        for lj in 0..tile_cols {
+                            let ps_j = ps_tile[lj];
+                            let dp_k = da_k + db_k * ps_j;
+                            dst_row[lj] =
+                                div_row[lj].to_f64() + (db_k / dp_k) * ps_j * ug_row[lj].to_f64();
+                        }
+                    }
+                };
+                if par {
+                    flat_tiles
+                        .par_chunks_exact_mut(chunk_levels)
+                        .enumerate()
+                        .for_each(run_strided_tile);
+                } else {
+                    flat_tiles
+                        .chunks_exact_mut(chunk_levels)
+                        .enumerate()
+                        .for_each(run_strided_tile);
+                }
+            }
+        } else {
+            let copy_tile = |(dst, src): (&mut [f64], &[T])| {
+                for (d, s) in dst.iter_mut().zip(src.iter()) {
+                    *d = s.to_f64();
+                }
+            };
+            if par {
+                buf.par_chunks_mut(tile_w)
+                    .zip(div_chunk.par_chunks(tile_w))
+                    .for_each(copy_tile);
+            } else {
+                buf.chunks_mut(tile_w)
+                    .zip(div_chunk.chunks(tile_w))
+                    .for_each(copy_tile);
+            }
+        }
+        buf
     }
 
     /// Return finalized 2D surface mass-divergence tendency `-S_bot` (`dps_dt` [Pa s-1])
@@ -1272,5 +1188,678 @@ impl StreamingAccumulator for StreamingVerticalVelocityState {
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         self.finalize_surface_pressure_tendency_with_consume(consume)
+    }
+}
+
+fn collect_strided_tiles_mut<T>(
+    buf: &mut [T],
+    n_outer: usize,
+    nlev_c: usize,
+    n_inner: usize,
+    tile_w: usize,
+) -> (Vec<Option<&mut [T]>>, usize) {
+    let tiles_per_row = n_inner.div_ceil(tile_w);
+    let mut flat: Vec<Option<&mut [T]>> = Vec::with_capacity(n_outer * tiles_per_row * nlev_c);
+    flat.resize_with(n_outer * tiles_per_row * nlev_c, || None);
+    for (o, plane) in buf.chunks_exact_mut(nlev_c * n_inner).enumerate() {
+        for (lk, row) in plane.chunks_exact_mut(n_inner).enumerate() {
+            for (t_idx, chunk) in row.chunks_mut(tile_w).enumerate() {
+                flat[(o * tiles_per_row + t_idx) * nlev_c + lk] = Some(chunk);
+            }
+        }
+    }
+    (flat, tiles_per_row)
+}
+
+fn run_flat_eff_tile<T: ZeroAllocFloat>(
+    hyb: &HybridGeom,
+    ks: usize,
+    chunk_levels: usize,
+    dst_tile: &mut [f64],
+    div_tile: &[T],
+    ug_tile: &[T],
+    ps_tile: &[f64],
+) {
+    for (lj, ((dst_col, div_col), ug_col)) in dst_tile
+        .chunks_exact_mut(chunk_levels)
+        .zip(div_tile.chunks_exact(chunk_levels))
+        .zip(ug_tile.chunks_exact(chunk_levels))
+        .enumerate()
+    {
+        let ps_j = ps_tile[lj];
+        for lk in 0..chunk_levels {
+            let k_glob = ks + lk;
+            let dp_k = hyb.da[k_glob] + hyb.db[k_glob] * ps_j;
+            dst_col[lk] =
+                div_col[lk].to_f64() + (hyb.db[k_glob] / dp_k) * ps_j * ug_col[lk].to_f64();
+        }
+    }
+}
+
+fn collect_prev_s_tiles_mut(
+    prev_s: &mut [f64],
+    n_outer: usize,
+    n_inner: usize,
+    tile_w: usize,
+) -> Vec<&mut [f64]> {
+    let tiles_per_row = n_inner.div_ceil(tile_w);
+    let mut prev_tiles = Vec::with_capacity(n_outer * tiles_per_row);
+    for prev_plane in prev_s.chunks_exact_mut(n_inner) {
+        prev_tiles.extend(prev_plane.chunks_mut(tile_w));
+    }
+    prev_tiles
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_hybrid_half_val<C: ThermoConstSource>(
+    hyb: &HybridGeom,
+    config: VerticalVelocityConfig,
+    k_glob: usize,
+    ps_j: f64,
+    s_cur: f64,
+    ug_val: f64,
+    dlnps_dt_j: Option<f64>,
+    t_val: f64,
+    q_val: Option<f64>,
+    thermo: C,
+) -> f64 {
+    let kh_glob = k_glob + 1;
+    match config.output {
+        VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
+            let p_h = hyb.ak[kh_glob] + hyb.bk[kh_glob] * ps_j;
+            let om = hyb.bk[kh_glob] * ps_j * ug_val - s_cur;
+            if config.output == VerticalVelocityOutput::Omega {
+                om
+            } else {
+                omega_to_w(om, p_h, t_val, q_val, thermo)
+            }
+        }
+        VerticalVelocityOutput::SigmaDot => {
+            let dps_dt = ps_j * dlnps_dt_j.unwrap();
+            let evel_p = -hyb.bk[kh_glob] * dps_dt - s_cur;
+            let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
+                + (hyb.bk[k_glob + 1] - hyb.bk[k_glob]);
+            let dp_deta = if d_eta.abs() > 1.0e-12 {
+                ((hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j)
+                    - (hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j))
+                    / d_eta
+            } else {
+                ps_j
+            };
+            evel_p / dp_deta
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_hybrid_full_val<C: ThermoConstSource>(
+    hyb: &HybridGeom,
+    vc_k: f64,
+    has_zero_top: bool,
+    config: VerticalVelocityConfig,
+    k_glob: usize,
+    ps_j: f64,
+    s_top: f64,
+    s_cur: f64,
+    div_val: f64,
+    ug_val: f64,
+    dlnps_dt_j: Option<f64>,
+    t_val: f64,
+    q_val: Option<f64>,
+    thermo: C,
+) -> f64 {
+    let p_top = hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j;
+    let p_bot = hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j;
+    let dp_k = p_bot - p_top;
+    match config.output {
+        VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
+            let rdp = 1.0 / dp_k;
+            let (lnpr, alph) = eval_gphpre_layer_fast(
+                p_top,
+                p_bot,
+                k_glob == 0,
+                has_zero_top,
+                thermo.top_pressure(),
+            );
+            let p_full = 0.5 * (p_top + p_bot);
+            let db_k = hyb.db[k_glob];
+            let rtgr = rdp * (db_k + vc_k * lnpr * rdp);
+            let vp = ps_j * ug_val;
+            let om =
+                (rtgr * vp - rdp * alph * db_k * vp - alph * div_val - rdp * s_top * lnpr) * p_full;
+            if config.output == VerticalVelocityOutput::Omega {
+                om
+            } else {
+                omega_to_w(om, p_full, t_val, q_val, thermo)
+            }
+        }
+        VerticalVelocityOutput::SigmaDot => {
+            let dps_dt = ps_j * dlnps_dt_j.unwrap();
+            let evel_top = -hyb.bk[k_glob] * dps_dt - s_top;
+            let evel_bot = -hyb.bk[k_glob + 1] * dps_dt - s_cur;
+            let evel_mid = 0.5 * (evel_top + evel_bot);
+            let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
+                + (hyb.bk[k_glob + 1] - hyb.bk[k_glob]);
+            let dp_deta = if d_eta.abs() > 1.0e-12 {
+                dp_k / d_eta
+            } else {
+                ps_j
+            };
+            evel_mid / dp_deta
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_hybrid_chunk_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
+    hyb: &HybridGeom,
+    ps_s: &[f64],
+    dlnps_dt: Option<&[f64]>,
+    vc: &[f64],
+    has_zero_top: bool,
+    config: VerticalVelocityConfig,
+    prev_s: &mut [f64],
+    s_half_chunk: &[f64],
+    div_chunk: &[T],
+    u_grad_lnps_chunk: Option<&[T]>,
+    temperature_chunk: Option<&[T]>,
+    specific_humidity_chunk: Option<&[T]>,
+    out: &mut [T],
+    ks: usize,
+    chunk_levels: usize,
+    s_chunk_nlev: usize,
+    out_chunk_nlev: usize,
+    is_first_chunk: bool,
+    n_outer: usize,
+    n_inner: usize,
+    tile_w: usize,
+    thermo: C,
+) {
+    let ncol = n_outer * n_inner;
+    let par = should_parallelize(ncol * chunk_levels);
+    if n_inner == 1 {
+        let run_tile = |(t_idx, (prev_tile, out_tile)): (usize, (&mut [f64], &mut [T]))| {
+            let col_start = t_idx * tile_w;
+            for (lj, prev_s_val) in prev_tile.iter_mut().enumerate() {
+                let j = col_start + lj;
+                let ps_j = ps_s[j];
+                let dt_j = dlnps_dt.map(|dt| dt[j]);
+                let s_col = &s_half_chunk[j * s_chunk_nlev..(j + 1) * s_chunk_nlev];
+                let dst = &mut out_tile[lj * out_chunk_nlev..(lj + 1) * out_chunk_nlev];
+                let in_base = j * chunk_levels;
+                if config.level_location == LevelLocation::Half {
+                    if is_first_chunk {
+                        dst[0] = T::ZERO;
+                    }
+                    for lk in 0..chunk_levels {
+                        let s_idx = if is_first_chunk { lk + 1 } else { lk };
+                        let s_cur = s_col[s_idx];
+                        let ug_val = u_grad_lnps_chunk.map_or(0.0, |u| u[in_base + lk].to_f64());
+                        let t_val = temperature_chunk.map_or(0.0, |t| t[in_base + lk].to_f64());
+                        let q_val = specific_humidity_chunk.map(|q| q[in_base + lk].to_f64());
+                        let val = eval_hybrid_half_val(
+                            hyb,
+                            config,
+                            ks + lk,
+                            ps_j,
+                            s_cur,
+                            ug_val,
+                            dt_j,
+                            t_val,
+                            q_val,
+                            thermo,
+                        );
+                        dst[s_idx] = T::from_f64(val);
+                        *prev_s_val = s_cur;
+                    }
+                } else {
+                    for lk in 0..chunk_levels {
+                        let s_idx = if is_first_chunk { lk + 1 } else { lk };
+                        let s_cur = s_col[s_idx];
+                        let k_glob = ks + lk;
+                        let div_val = div_chunk[in_base + lk].to_f64();
+                        let ug_val = u_grad_lnps_chunk.map_or(0.0, |u| u[in_base + lk].to_f64());
+                        let t_val = temperature_chunk.map_or(0.0, |t| t[in_base + lk].to_f64());
+                        let q_val = specific_humidity_chunk.map(|q| q[in_base + lk].to_f64());
+                        let val = eval_hybrid_full_val(
+                            hyb,
+                            vc[k_glob],
+                            has_zero_top,
+                            config,
+                            k_glob,
+                            ps_j,
+                            *prev_s_val,
+                            s_cur,
+                            div_val,
+                            ug_val,
+                            dt_j,
+                            t_val,
+                            q_val,
+                            thermo,
+                        );
+                        dst[lk] = T::from_f64(val);
+                        *prev_s_val = s_cur;
+                    }
+                }
+            }
+        };
+        if par {
+            prev_s
+                .par_chunks_mut(tile_w)
+                .zip(out.par_chunks_mut(tile_w * out_chunk_nlev))
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            prev_s
+                .chunks_mut(tile_w)
+                .zip(out.chunks_mut(tile_w * out_chunk_nlev))
+                .enumerate()
+                .for_each(run_tile);
+        }
+    } else {
+        let (mut flat_out, tiles_per_row) =
+            collect_strided_tiles_mut(out, n_outer, out_chunk_nlev, n_inner, tile_w);
+        let prev_tiles = collect_prev_s_tiles_mut(prev_s, n_outer, n_inner, tile_w);
+        if par {
+            flat_out
+                .par_chunks_exact_mut(out_chunk_nlev)
+                .zip(prev_tiles.into_par_iter())
+                .enumerate()
+                .for_each(|(tile_idx, (out_rows, prev_tile))| {
+                    run_hybrid_strided_tile(
+                        tile_idx,
+                        tiles_per_row,
+                        out_rows,
+                        prev_tile,
+                        hyb,
+                        ps_s,
+                        dlnps_dt,
+                        vc,
+                        has_zero_top,
+                        config,
+                        s_half_chunk,
+                        div_chunk,
+                        u_grad_lnps_chunk,
+                        temperature_chunk,
+                        specific_humidity_chunk,
+                        ks,
+                        chunk_levels,
+                        s_chunk_nlev,
+                        is_first_chunk,
+                        n_inner,
+                        tile_w,
+                        thermo,
+                    );
+                });
+        } else {
+            flat_out
+                .chunks_exact_mut(out_chunk_nlev)
+                .zip(prev_tiles)
+                .enumerate()
+                .for_each(|(tile_idx, (out_rows, prev_tile))| {
+                    run_hybrid_strided_tile(
+                        tile_idx,
+                        tiles_per_row,
+                        out_rows,
+                        prev_tile,
+                        hyb,
+                        ps_s,
+                        dlnps_dt,
+                        vc,
+                        has_zero_top,
+                        config,
+                        s_half_chunk,
+                        div_chunk,
+                        u_grad_lnps_chunk,
+                        temperature_chunk,
+                        specific_humidity_chunk,
+                        ks,
+                        chunk_levels,
+                        s_chunk_nlev,
+                        is_first_chunk,
+                        n_inner,
+                        tile_w,
+                        thermo,
+                    );
+                });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hybrid_strided_tile<T: ZeroAllocFloat, C: ThermoConstSource>(
+    tile_idx: usize,
+    tiles_per_row: usize,
+    out_rows: &mut [Option<&mut [T]>],
+    prev_tile: &mut [f64],
+    hyb: &HybridGeom,
+    ps_s: &[f64],
+    dlnps_dt: Option<&[f64]>,
+    vc: &[f64],
+    has_zero_top: bool,
+    config: VerticalVelocityConfig,
+    s_half_chunk: &[f64],
+    div_chunk: &[T],
+    u_grad_lnps_chunk: Option<&[T]>,
+    temperature_chunk: Option<&[T]>,
+    specific_humidity_chunk: Option<&[T]>,
+    ks: usize,
+    chunk_levels: usize,
+    s_chunk_nlev: usize,
+    is_first_chunk: bool,
+    n_inner: usize,
+    tile_w: usize,
+    thermo: C,
+) {
+    let o = tile_idx / tiles_per_row;
+    let t = tile_idx % tiles_per_row;
+    let col_start = t * tile_w;
+    let tile_cols = prev_tile.len();
+    let ps_tile = &ps_s[o * n_inner + col_start..o * n_inner + col_start + tile_cols];
+    let dt_tile =
+        dlnps_dt.map(|dt| &dt[o * n_inner + col_start..o * n_inner + col_start + tile_cols]);
+    if config.level_location == LevelLocation::Half {
+        if is_first_chunk {
+            out_rows[0].as_deref_mut().unwrap().fill(T::ZERO);
+        }
+        for lk in 0..chunk_levels {
+            let k_glob = ks + lk;
+            let s_idx = if is_first_chunk { lk + 1 } else { lk };
+            let s_off = (o * s_chunk_nlev + s_idx) * n_inner + col_start;
+            let s_row = &s_half_chunk[s_off..s_off + tile_cols];
+            let in_off = (o * chunk_levels + lk) * n_inner + col_start;
+            let ug_row = u_grad_lnps_chunk.map(|u| &u[in_off..in_off + tile_cols]);
+            let t_row = temperature_chunk.map(|t| &t[in_off..in_off + tile_cols]);
+            let q_row = specific_humidity_chunk.map(|q| &q[in_off..in_off + tile_cols]);
+            let out_row = out_rows[s_idx].as_deref_mut().unwrap();
+            for lj in 0..tile_cols {
+                let s_cur = s_row[lj];
+                let val = eval_hybrid_half_val(
+                    hyb,
+                    config,
+                    k_glob,
+                    ps_tile[lj],
+                    s_cur,
+                    ug_row.map_or(0.0, |u| u[lj].to_f64()),
+                    dt_tile.map(|dt| dt[lj]),
+                    t_row.map_or(0.0, |t| t[lj].to_f64()),
+                    q_row.map(|q| q[lj].to_f64()),
+                    thermo,
+                );
+                out_row[lj] = T::from_f64(val);
+                prev_tile[lj] = s_cur;
+            }
+        }
+    } else {
+        for (lk, out_opt) in out_rows.iter_mut().enumerate().take(chunk_levels) {
+            let k_glob = ks + lk;
+            let vc_k = vc[k_glob];
+            let s_idx = if is_first_chunk { lk + 1 } else { lk };
+            let s_off = (o * s_chunk_nlev + s_idx) * n_inner + col_start;
+            let s_row = &s_half_chunk[s_off..s_off + tile_cols];
+            let in_off = (o * chunk_levels + lk) * n_inner + col_start;
+            let div_row = &div_chunk[in_off..in_off + tile_cols];
+            let ug_row = u_grad_lnps_chunk.map(|u| &u[in_off..in_off + tile_cols]);
+            let t_row = temperature_chunk.map(|t| &t[in_off..in_off + tile_cols]);
+            let q_row = specific_humidity_chunk.map(|q| &q[in_off..in_off + tile_cols]);
+            let out_row = out_opt.as_deref_mut().unwrap();
+            for lj in 0..tile_cols {
+                let s_cur = s_row[lj];
+                let val = eval_hybrid_full_val(
+                    hyb,
+                    vc_k,
+                    has_zero_top,
+                    config,
+                    k_glob,
+                    ps_tile[lj],
+                    prev_tile[lj],
+                    s_cur,
+                    div_row[lj].to_f64(),
+                    ug_row.map_or(0.0, |u| u[lj].to_f64()),
+                    dt_tile.map(|dt| dt[lj]),
+                    t_row.map_or(0.0, |t| t[lj].to_f64()),
+                    q_row.map(|q| q[lj].to_f64()),
+                    thermo,
+                );
+                out_row[lj] = T::from_f64(val);
+                prev_tile[lj] = s_cur;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_pressure_chunk_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
+    p1d: &Pressure1DGeom,
+    config: VerticalVelocityConfig,
+    prev_s: &mut [f64],
+    s_half_chunk: &[f64],
+    temperature_chunk: Option<&[T]>,
+    specific_humidity_chunk: Option<&[T]>,
+    out: &mut [T],
+    ks: usize,
+    chunk_levels: usize,
+    s_chunk_nlev: usize,
+    out_chunk_nlev: usize,
+    is_first_chunk: bool,
+    n_outer: usize,
+    n_inner: usize,
+    tile_w: usize,
+    thermo: C,
+) {
+    let ncol = n_outer * n_inner;
+    let par = should_parallelize(ncol * chunk_levels);
+    if n_inner == 1 {
+        let run_tile = |(t_idx, (prev_tile, out_tile)): (usize, (&mut [f64], &mut [T]))| {
+            let col_start = t_idx * tile_w;
+            for (lj, prev_s_val) in prev_tile.iter_mut().enumerate() {
+                let j = col_start + lj;
+                let s_col = &s_half_chunk[j * s_chunk_nlev..(j + 1) * s_chunk_nlev];
+                let dst = &mut out_tile[lj * out_chunk_nlev..(lj + 1) * out_chunk_nlev];
+                let in_base = j * chunk_levels;
+                if config.level_location == LevelLocation::Half {
+                    if is_first_chunk {
+                        dst[0] = T::ZERO;
+                    }
+                    for lk in 0..chunk_levels {
+                        let s_idx = if is_first_chunk { lk + 1 } else { lk };
+                        let s_cur = s_col[s_idx];
+                        let om = -s_cur;
+                        let val = if config.output == VerticalVelocityOutput::Omega {
+                            om
+                        } else {
+                            let k_glob = ks + lk;
+                            let pk = 0.5 * (p1d.p_lo[k_glob] + p1d.p_hi[k_glob]);
+                            let t_val = temperature_chunk.map_or(0.0, |t| t[in_base + lk].to_f64());
+                            let q_val = specific_humidity_chunk.map(|q| q[in_base + lk].to_f64());
+                            omega_to_w(om, pk, t_val, q_val, thermo)
+                        };
+                        dst[s_idx] = T::from_f64(val);
+                        *prev_s_val = s_cur;
+                    }
+                } else {
+                    for lk in 0..chunk_levels {
+                        let s_idx = if is_first_chunk { lk + 1 } else { lk };
+                        let s_cur = s_col[s_idx];
+                        let om = -0.5 * (*prev_s_val + s_cur);
+                        let val = if config.output == VerticalVelocityOutput::Omega {
+                            om
+                        } else {
+                            let k_glob = ks + lk;
+                            let pk = 0.5 * (p1d.p_lo[k_glob] + p1d.p_hi[k_glob]);
+                            let t_val = temperature_chunk.map_or(0.0, |t| t[in_base + lk].to_f64());
+                            let q_val = specific_humidity_chunk.map(|q| q[in_base + lk].to_f64());
+                            omega_to_w(om, pk, t_val, q_val, thermo)
+                        };
+                        dst[lk] = T::from_f64(val);
+                        *prev_s_val = s_cur;
+                    }
+                }
+            }
+        };
+        if par {
+            prev_s
+                .par_chunks_mut(tile_w)
+                .zip(out.par_chunks_mut(tile_w * out_chunk_nlev))
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            prev_s
+                .chunks_mut(tile_w)
+                .zip(out.chunks_mut(tile_w * out_chunk_nlev))
+                .enumerate()
+                .for_each(run_tile);
+        }
+    } else {
+        let (mut flat_out, tiles_per_row) =
+            collect_strided_tiles_mut(out, n_outer, out_chunk_nlev, n_inner, tile_w);
+        let prev_tiles = collect_prev_s_tiles_mut(prev_s, n_outer, n_inner, tile_w);
+        if par {
+            flat_out
+                .par_chunks_exact_mut(out_chunk_nlev)
+                .zip(prev_tiles.into_par_iter())
+                .enumerate()
+                .for_each(|(tile_idx, (out_rows, prev_tile))| {
+                    run_pressure_strided_tile(
+                        tile_idx,
+                        tiles_per_row,
+                        out_rows,
+                        prev_tile,
+                        p1d,
+                        config,
+                        s_half_chunk,
+                        temperature_chunk,
+                        specific_humidity_chunk,
+                        ks,
+                        chunk_levels,
+                        s_chunk_nlev,
+                        is_first_chunk,
+                        n_inner,
+                        tile_w,
+                        thermo,
+                    );
+                });
+        } else {
+            flat_out
+                .chunks_exact_mut(out_chunk_nlev)
+                .zip(prev_tiles)
+                .enumerate()
+                .for_each(|(tile_idx, (out_rows, prev_tile))| {
+                    run_pressure_strided_tile(
+                        tile_idx,
+                        tiles_per_row,
+                        out_rows,
+                        prev_tile,
+                        p1d,
+                        config,
+                        s_half_chunk,
+                        temperature_chunk,
+                        specific_humidity_chunk,
+                        ks,
+                        chunk_levels,
+                        s_chunk_nlev,
+                        is_first_chunk,
+                        n_inner,
+                        tile_w,
+                        thermo,
+                    );
+                });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pressure_strided_tile<T: ZeroAllocFloat, C: ThermoConstSource>(
+    tile_idx: usize,
+    tiles_per_row: usize,
+    out_rows: &mut [Option<&mut [T]>],
+    prev_tile: &mut [f64],
+    p1d: &Pressure1DGeom,
+    config: VerticalVelocityConfig,
+    s_half_chunk: &[f64],
+    temperature_chunk: Option<&[T]>,
+    specific_humidity_chunk: Option<&[T]>,
+    ks: usize,
+    chunk_levels: usize,
+    s_chunk_nlev: usize,
+    is_first_chunk: bool,
+    n_inner: usize,
+    tile_w: usize,
+    thermo: C,
+) {
+    let o = tile_idx / tiles_per_row;
+    let t = tile_idx % tiles_per_row;
+    let col_start = t * tile_w;
+    let tile_cols = prev_tile.len();
+    if config.level_location == LevelLocation::Half {
+        if is_first_chunk {
+            out_rows[0].as_deref_mut().unwrap().fill(T::ZERO);
+        }
+        for lk in 0..chunk_levels {
+            let k_glob = ks + lk;
+            let pk = 0.5 * (p1d.p_lo[k_glob] + p1d.p_hi[k_glob]);
+            let s_idx = if is_first_chunk { lk + 1 } else { lk };
+            let s_off = (o * s_chunk_nlev + s_idx) * n_inner + col_start;
+            let s_row = &s_half_chunk[s_off..s_off + tile_cols];
+            let in_off = (o * chunk_levels + lk) * n_inner + col_start;
+            let t_row = temperature_chunk.map(|t| &t[in_off..in_off + tile_cols]);
+            let q_row = specific_humidity_chunk.map(|q| &q[in_off..in_off + tile_cols]);
+            let out_row = out_rows[s_idx].as_deref_mut().unwrap();
+            if config.output == VerticalVelocityOutput::Omega {
+                for lj in 0..tile_cols {
+                    let s_cur = s_row[lj];
+                    out_row[lj] = T::from_f64(-s_cur);
+                    prev_tile[lj] = s_cur;
+                }
+            } else {
+                for lj in 0..tile_cols {
+                    let s_cur = s_row[lj];
+                    let val = omega_to_w(
+                        -s_cur,
+                        pk,
+                        t_row.map_or(0.0, |t| t[lj].to_f64()),
+                        q_row.map(|q| q[lj].to_f64()),
+                        thermo,
+                    );
+                    out_row[lj] = T::from_f64(val);
+                    prev_tile[lj] = s_cur;
+                }
+            }
+        }
+    } else {
+        for (lk, out_opt) in out_rows.iter_mut().enumerate().take(chunk_levels) {
+            let k_glob = ks + lk;
+            let pk = 0.5 * (p1d.p_lo[k_glob] + p1d.p_hi[k_glob]);
+            let s_idx = if is_first_chunk { lk + 1 } else { lk };
+            let s_off = (o * s_chunk_nlev + s_idx) * n_inner + col_start;
+            let s_row = &s_half_chunk[s_off..s_off + tile_cols];
+            let in_off = (o * chunk_levels + lk) * n_inner + col_start;
+            let t_row = temperature_chunk.map(|t| &t[in_off..in_off + tile_cols]);
+            let q_row = specific_humidity_chunk.map(|q| &q[in_off..in_off + tile_cols]);
+            let out_row = out_opt.as_deref_mut().unwrap();
+            if config.output == VerticalVelocityOutput::Omega {
+                for lj in 0..tile_cols {
+                    let s_cur = s_row[lj];
+                    out_row[lj] = T::from_f64(-0.5 * (prev_tile[lj] + s_cur));
+                    prev_tile[lj] = s_cur;
+                }
+            } else {
+                for lj in 0..tile_cols {
+                    let s_cur = s_row[lj];
+                    let om = -0.5 * (prev_tile[lj] + s_cur);
+                    let val = omega_to_w(
+                        om,
+                        pk,
+                        t_row.map_or(0.0, |t| t[lj].to_f64()),
+                        q_row.map(|q| q[lj].to_f64()),
+                        thermo,
+                    );
+                    out_row[lj] = T::from_f64(val);
+                    prev_tile[lj] = s_cur;
+                }
+            }
+        }
     }
 }

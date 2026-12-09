@@ -2188,15 +2188,23 @@ impl StreamingVerticalInterpAccumulator {
     fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Py<PyAny>> {
         let (v0, v1_opt) = self
             .inner
-            .finalize_with_consume(consume)
+            .finalize_typed_with_consume(consume)
             .map_err(error_to_py)?;
         let ncol = self.inner.ncol();
         let nout = self.inner.nout();
-        let a0 = into_c_pyarray2(py, v0, ncol, nout)?;
+        let buf_to_py = |buf: fullpos_vertical::streaming_remap::InterpOutBuf| match buf {
+            fullpos_vertical::streaming_remap::InterpOutBuf::F64(v) => {
+                into_c_pyarray2(py, v, ncol, nout)
+            }
+            fullpos_vertical::streaming_remap::InterpOutBuf::F32(v) => {
+                into_c_pyarray2(py, v, ncol, nout)
+            }
+        };
+        let a0 = buf_to_py(v0)?;
         match v1_opt {
             None => Ok(a0.unbind()),
             Some(v1) => {
-                let a1 = into_c_pyarray2(py, v1, ncol, nout)?;
+                let a1 = buf_to_py(v1)?;
                 Ok((a0, a1).into_pyobject(py)?.into_any().unbind())
             }
         }

@@ -1,22 +1,26 @@
 use fullpos_core::FullposError;
+use fullpos_vertical::streaming_remap::InterpOutBuf;
 use fullpos_vertical::{
     column_integral_strided_with_constants, conservative_remap_hybrid_to_pressures,
-    diagnose_cloud_base_hybrid, diagnose_column_energy_strided_with_constants,
-    diagnose_freezing_level_hybrid, diagnose_ivt_strided_with_constants, diagnose_srh_hybrid,
-    diagnose_tcwv_strided_with_constants, finalize_budget, folh_with_constants,
-    ocean_conservative_remap_depth_strided, ocean_potential_density,
-    ocean_vertical_interp_depth_strided, ocean_vertical_interp_isopycnal_strided, ppflev, ppgeop,
-    ppinit, ppq, ppt, ppuv, BoundSpec, BudgetConfig, BudgetFormulation, CapeConfig,
+    conservative_remap_hybrid_to_pressures_strided, diagnose_cloud_base_hybrid,
+    diagnose_column_energy_strided_with_constants, diagnose_freezing_level_hybrid,
+    diagnose_ivt_strided_with_constants, diagnose_srh_hybrid, diagnose_tcwv_strided_with_constants,
+    finalize_budget, folh_with_constants, ocean_conservative_remap_depth_strided,
+    ocean_potential_density, ocean_vertical_interp_depth_strided,
+    ocean_vertical_interp_isopycnal_strided, ppflev, ppgeop, ppinit, ppq, ppt, ppuv,
+    vertical_velocity_strided, BoundSpec, BudgetConfig, BudgetFormulation, CapeConfig,
     ColumnIntegralConfig, ConservativeRemapConfig, ConservativeRemapMethod, FreezingCrossingMode,
-    IsopycnalInversionMode, MergeableAccumulator, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
-    OceanStreamMode, OutOfBoundsPolicy, StormMotionMode, StreamingAccumulator,
-    StreamingBudgetAccumulator, StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator,
-    StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
-    StreamingConservativeRemapAccumulator, StreamingFreezingLevelAccumulator,
-    StreamingOceanVerticalAccumulator, StreamingPrecipitationTypeAccumulator,
-    StreamingSrhAccumulator, StreamingTropopauseAccumulator, StreamingVerticalInterpAccumulator,
+    IsopycnalInversionMode, LevelLocation, MergeableAccumulator, OceanDepthMethod, OceanEos,
+    OceanExtrapolateMode, OceanStreamMode, OutOfBoundsPolicy, StormMotionMode,
+    StreamingAccumulator, StreamingBudgetAccumulator, StreamingCapeCinAccumulator,
+    StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
+    StreamingColumnIntegralOutput, StreamingConservativeRemapAccumulator,
+    StreamingFreezingLevelAccumulator, StreamingOceanVerticalAccumulator,
+    StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
+    StreamingVerticalInterpAccumulator, StreamingVerticalVelocityState,
     StreamingWindGustAccumulator, StridedLayout, SubfreezingMode, SurfaceLayout,
-    ThermodynamicConstants, VerticalCoord, VerticalStreamInterpMode,
+    ThermodynamicConstants, VerticalCoord, VerticalStreamInterpMode, VerticalVelocityConfig,
+    VerticalVelocityOutput,
 };
 
 fn build_l20_hybrid() -> (Vec<f64>, Vec<f64>) {
@@ -1516,6 +1520,1609 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
                     1e-9,
                     "classic f_total",
                 );
+            }
+        }
+    }
+}
+
+fn chunk_ranges_top_down(nlev: usize, chunk_levels: usize) -> Vec<(usize, usize)> {
+    (0..nlev)
+        .step_by(chunk_levels)
+        .map(|ks| (ks, (ks + chunk_levels).min(nlev)))
+        .collect()
+}
+
+fn strided_to_flat(arr: &[f64], n_outer: usize, nlev: usize, n_inner: usize) -> Vec<f64> {
+    if n_inner == 1 {
+        return arr.to_vec();
+    }
+    let ncol = n_outer * n_inner;
+    let mut out = vec![0.0_f64; ncol * nlev];
+    for o in 0..n_outer {
+        for ci in 0..n_inner {
+            let j = o * n_inner + ci;
+            for k in 0..nlev {
+                out[j * nlev + k] = arr[(o * nlev + k) * n_inner + ci];
+            }
+        }
+    }
+    out
+}
+
+fn build_pp_reference(
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orog: &[f64],
+    fields: (&[f64], &[f64], &[f64], &[f64]),
+    tgt_p: &[f64],
+    tc: ThermodynamicConstants,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let (t_flat, q_flat, u_flat, v_flat) = fields;
+    let ncol = ps.len();
+    let nlev = ak.len() - 1;
+    let n_p = tgt_p.len();
+    let mut presh_all = Vec::with_capacity(ncol * (nlev + 1));
+    let mut presf_all = Vec::with_capacity(ncol * nlev);
+    for &ps_j in ps {
+        for k in 0..=nlev {
+            let ph = ak[k] + bk[k] * ps_j;
+            presh_all.push(if k == 0 && ph <= 0.1 { 0.1 } else { ph });
+        }
+        for k in 0..nlev {
+            let p0 = ak[k] + bk[k] * ps_j;
+            let p1 = ak[k + 1] + bk[k + 1] * ps_j;
+            presf_all.push(0.5 * (p0 + p1));
+        }
+    }
+    let tgt_p_2d: Vec<f64> = (0..ncol).flat_map(|_| tgt_p.iter().copied()).collect();
+    let init = ppinit(&presh_all, &presf_all, ncol, nlev).unwrap();
+    let brackets = ppflev(&init, &tgt_p_2d, n_p).unwrap();
+
+    let ref_ppq = ppq(&init, &brackets, q_flat, &tgt_p_2d).unwrap();
+    let ref_ppt = ppt(&init, &brackets, t_flat, &tgt_p_2d).unwrap();
+    let (ref_u, ref_v) = ppuv(&init, &brackets, u_flat, v_flat, &tgt_p_2d).unwrap();
+
+    let mut phi_full = vec![0.0_f64; ncol * nlev];
+    for j in 0..ncol {
+        let ph = &init.presh[j * (nlev + 1)..(j + 1) * (nlev + 1)];
+        let mut pb = orog[j];
+        for k in (0..nlev).rev() {
+            let (lnpr, alph) = if k == 0 && ph[k] <= 0.1 {
+                ((ph[k + 1] / 0.1).ln(), core::f64::consts::LN_2)
+            } else {
+                let lr = (ph[k + 1] / ph[k]).ln();
+                (lr, 1.0 - ph[k] * lr / (ph[k + 1] - ph[k]))
+            };
+            let rt = tc.rd * t_flat[j * nlev + k];
+            phi_full[j * nlev + k] = pb + alph * rt;
+            pb += rt * lnpr;
+        }
+    }
+    let ref_geop = ppgeop(&init, &brackets, &phi_full, t_flat, &tgt_p_2d).unwrap();
+    (ref_ppq, ref_ppt, ref_u, ref_v, ref_geop)
+}
+
+#[test]
+fn test_multitile_strided_column_and_vvel_parity() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let tc = ThermodynamicConstants::default();
+    let ncol = 4096usize;
+    let p_1d: Vec<f64> = (0..nlev).map(|k| 1_000.0 + (k as f64) * 5_000.0).collect();
+
+    for &(n_outer, n_inner) in &[(ncol, 1usize), (1usize, ncol)] {
+        let (ps, orog, t, q, u, v) = synthetic_profiles(n_outer, nlev, n_inner, &ak, &bk);
+        let div: Vec<f64> = u.iter().map(|&x| (x - 15.0) * 1.0e-6).collect();
+        let ug: Vec<f64> = v.iter().map(|&x| x * 5.0e-7).collect();
+        let dlnps_dt: Vec<f64> = (0..ncol)
+            .map(|j| 1.0e-6 * ((j as f64) * 0.13).sin())
+            .collect();
+
+        let coord = VerticalCoord::<'_, f64>::Hybrid {
+            ak: &ak,
+            bk: &bk,
+            ps: &ps,
+        };
+        let ref_gen = column_integral_strided_with_constants(
+            &q,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            BoundSpec::None,
+            BoundSpec::None,
+            ColumnIntegralConfig {
+                divide_by_g: true,
+                skipna: false,
+            },
+            &tc,
+        )
+        .unwrap();
+        let ref_tcwv = diagnose_tcwv_strided_with_constants(
+            &q,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            BoundSpec::None,
+            BoundSpec::None,
+            false,
+            &tc,
+        )
+        .unwrap();
+        let (ref_uq, ref_vq, ref_ivt) = diagnose_ivt_strided_with_constants(
+            &q,
+            &u,
+            &v,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            BoundSpec::None,
+            BoundSpec::None,
+            false,
+            &tc,
+        )
+        .unwrap();
+        let ref_ce = diagnose_column_energy_strided_with_constants(
+            &t,
+            Some(&q),
+            None,
+            Some(&u),
+            Some(&v),
+            BoundSpec::PerColumn(&orog),
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            BoundSpec::None,
+            BoundSpec::None,
+            false,
+            &tc,
+        )
+        .unwrap();
+
+        let mut eff_div = vec![0.0_f64; ncol * nlev];
+        for o in 0..n_outer {
+            for k in 0..nlev {
+                let da_k = ak[k + 1] - ak[k];
+                let db_k = bk[k + 1] - bk[k];
+                for ci in 0..n_inner {
+                    let j = o * n_inner + ci;
+                    let idx = if n_inner == 1 {
+                        j * nlev + k
+                    } else {
+                        (o * nlev + k) * n_inner + ci
+                    };
+                    let dp_k = da_k + db_k * ps[j];
+                    eff_div[idx] = div[idx] + (db_k / dp_k) * ps[j] * ug[idx];
+                }
+            }
+        }
+        let ref_dpdt: Vec<f64> = column_integral_strided_with_constants(
+            &eff_div,
+            n_outer,
+            nlev,
+            n_inner,
+            coord,
+            BoundSpec::None,
+            BoundSpec::None,
+            ColumnIntegralConfig {
+                divide_by_g: false,
+                skipna: false,
+            },
+            &tc,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| -s)
+        .collect();
+
+        let vvel_cases = [
+            (
+                true,
+                VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::Omega,
+                    level_location: LevelLocation::Full,
+                    skipna: false,
+                },
+            ),
+            (
+                true,
+                VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::W,
+                    level_location: LevelLocation::Full,
+                    skipna: false,
+                },
+            ),
+            (
+                true,
+                VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::W,
+                    level_location: LevelLocation::Half,
+                    skipna: false,
+                },
+            ),
+            (
+                true,
+                VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::SigmaDot,
+                    level_location: LevelLocation::Full,
+                    skipna: false,
+                },
+            ),
+            (
+                true,
+                VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::SigmaDot,
+                    level_location: LevelLocation::Half,
+                    skipna: false,
+                },
+            ),
+            (
+                false,
+                VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::Omega,
+                    level_location: LevelLocation::Full,
+                    skipna: false,
+                },
+            ),
+            (
+                false,
+                VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::W,
+                    level_location: LevelLocation::Half,
+                    skipna: false,
+                },
+            ),
+        ];
+
+        for &cl in &[1usize, 7, nlev] {
+            let mut acc_gen = StreamingColumnIntegralAccumulator::new_hybrid(
+                StreamingColumnIntegralMode::Generic {
+                    divide_by_g: true,
+                    skipna: false,
+                },
+                &ak,
+                &bk,
+                &ps,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut acc_tcwv = StreamingColumnIntegralAccumulator::new_hybrid(
+                StreamingColumnIntegralMode::Tcwv { skipna: false },
+                &ak,
+                &bk,
+                &ps,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut acc_ivt = StreamingColumnIntegralAccumulator::new_hybrid(
+                StreamingColumnIntegralMode::Ivt { skipna: false },
+                &ak,
+                &bk,
+                &ps,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut acc_ce = StreamingColumnIntegralAccumulator::new_hybrid(
+                StreamingColumnIntegralMode::ColumnEnergy {
+                    has_q: true,
+                    has_ke: true,
+                    skipna: false,
+                },
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+
+            for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+                let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+                let tc_b = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+                let uc = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+                let vc = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+                acc_gen
+                    .update_scalar_chunk::<f64, f64>(ks, ke, &qc, None, false, n_outer, n_inner)
+                    .unwrap();
+                acc_tcwv
+                    .update_scalar_chunk::<f64, f64>(ks, ke, &qc, None, false, n_outer, n_inner)
+                    .unwrap();
+                acc_ivt
+                    .update_ivt_chunk::<f64, f64>(
+                        ks, ke, &qc, &uc, &vc, None, false, n_outer, n_inner,
+                    )
+                    .unwrap();
+                acc_ce
+                    .update_energy_chunk::<f64, f64, f64>(
+                        ks,
+                        ke,
+                        &tc_b,
+                        Some(&qc),
+                        None,
+                        Some(&uc),
+                        Some(&vc),
+                        None,
+                        false,
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+            }
+
+            let ctx = format!("layout=({n_outer},{n_inner}) cl={cl}");
+            if let StreamingColumnIntegralOutput::Generic(g) = acc_gen.finalize().unwrap() {
+                assert_close_slice(&g, &ref_gen, 1e-12, 1e-12, &format!("gen {ctx}"));
+            }
+            if let StreamingColumnIntegralOutput::Tcwv(g) = acc_tcwv.finalize().unwrap() {
+                assert_close_slice(&g, &ref_tcwv, 1e-12, 1e-12, &format!("tcwv {ctx}"));
+            }
+            if let StreamingColumnIntegralOutput::Ivt { u, v, magnitude } =
+                acc_ivt.finalize().unwrap()
+            {
+                assert_close_slice(&u, &ref_uq, 1e-12, 1e-12, &format!("ivt_u {ctx}"));
+                assert_close_slice(&v, &ref_vq, 1e-12, 1e-12, &format!("ivt_v {ctx}"));
+                assert_close_slice(
+                    &magnitude,
+                    &ref_ivt,
+                    1e-12,
+                    1e-12,
+                    &format!("ivt_mag {ctx}"),
+                );
+            }
+            if let StreamingColumnIntegralOutput::ColumnEnergy(ce) = acc_ce.finalize().unwrap() {
+                assert_close_slice(&ce.dse, &ref_ce.dse, 1e-12, 1e-6, &format!("dse {ctx}"));
+                assert_close_slice(
+                    ce.mse.as_ref().unwrap(),
+                    ref_ce.mse.as_ref().unwrap(),
+                    1e-12,
+                    1e-6,
+                    &format!("mse {ctx}"),
+                );
+                assert_close_slice(
+                    ce.ke.as_ref().unwrap(),
+                    ref_ce.ke.as_ref().unwrap(),
+                    1e-12,
+                    1e-6,
+                    &format!("ke {ctx}"),
+                );
+            }
+
+            // StreamingVerticalVelocityState parity vs monolithic & K=1/7/nlev
+            for &(is_hybrid, cfg) in &vvel_cases {
+                let out_nlev = match cfg.level_location {
+                    LevelLocation::Full => nlev,
+                    LevelLocation::Half => nlev + 1,
+                };
+                let ref_vv = if cfg.level_location == LevelLocation::Full
+                    || (!is_hybrid && cfg.output == VerticalVelocityOutput::Omega)
+                {
+                    if is_hybrid {
+                        vertical_velocity_strided(
+                            &div,
+                            Some(&ug),
+                            Some(&dlnps_dt),
+                            Some(&t),
+                            Some(&q),
+                            n_outer,
+                            nlev,
+                            n_inner,
+                            coord,
+                            cfg,
+                            &tc,
+                        )
+                        .unwrap()
+                    } else {
+                        vertical_velocity_strided(
+                            &div,
+                            None,
+                            None,
+                            Some(&t),
+                            Some(&q),
+                            n_outer,
+                            nlev,
+                            n_inner,
+                            VerticalCoord::FullPressures {
+                                p_full: &p_1d,
+                                is_1d: true,
+                                ps: Some(&ps),
+                            },
+                            cfg,
+                            &tc,
+                        )
+                        .unwrap()
+                    }
+                } else {
+                    let mut mono_vv = if is_hybrid {
+                        StreamingVerticalVelocityState::new_hybrid(
+                            n_outer,
+                            nlev,
+                            n_inner,
+                            &ak,
+                            &bk,
+                            &ps,
+                            Some(&dlnps_dt),
+                            cfg,
+                            tc,
+                        )
+                        .unwrap()
+                    } else {
+                        StreamingVerticalVelocityState::new_pressure_1d(
+                            n_outer,
+                            nlev,
+                            n_inner,
+                            &p_1d,
+                            true,
+                            Some(&ps),
+                            cfg,
+                            tc,
+                        )
+                        .unwrap()
+                    };
+                    mono_vv
+                        .update_chunk(
+                            &div,
+                            if is_hybrid { Some(&ug) } else { None },
+                            Some(&t),
+                            Some(&q),
+                            nlev,
+                            Some(0),
+                            Some(nlev),
+                        )
+                        .unwrap()
+                };
+
+                let mut vv_acc = if is_hybrid {
+                    StreamingVerticalVelocityState::new_hybrid(
+                        n_outer,
+                        nlev,
+                        n_inner,
+                        &ak,
+                        &bk,
+                        &ps,
+                        Some(&dlnps_dt),
+                        cfg,
+                        tc,
+                    )
+                    .unwrap()
+                } else {
+                    StreamingVerticalVelocityState::new_pressure_1d(
+                        n_outer,
+                        nlev,
+                        n_inner,
+                        &p_1d,
+                        true,
+                        Some(&ps),
+                        cfg,
+                        tc,
+                    )
+                    .unwrap()
+                };
+
+                let mut assembled = vec![0.0_f64; ncol * out_nlev];
+                let mut out_k_cursor = 0usize;
+                for (ks, ke) in chunk_ranges_top_down(nlev, cl) {
+                    let c_levels = ke - ks;
+                    let div_c = slice_chunk(&div, n_outer, nlev, n_inner, ks, ke);
+                    let ug_c = if is_hybrid {
+                        Some(slice_chunk(&ug, n_outer, nlev, n_inner, ks, ke))
+                    } else {
+                        None
+                    };
+                    let t_c = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+                    let q_c = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+                    let emitted = vv_acc
+                        .update_chunk(
+                            &div_c,
+                            ug_c.as_deref(),
+                            Some(&t_c),
+                            Some(&q_c),
+                            c_levels,
+                            Some(ks),
+                            Some(ke),
+                        )
+                        .unwrap();
+                    let emit_nlev = emitted.len() / ncol;
+                    if n_inner == 1 {
+                        for j in 0..ncol {
+                            let src = &emitted[j * emit_nlev..(j + 1) * emit_nlev];
+                            let dst_off = j * out_nlev + out_k_cursor;
+                            assembled[dst_off..dst_off + emit_nlev].copy_from_slice(src);
+                        }
+                    } else {
+                        let dst_off = out_k_cursor * n_inner;
+                        assembled[dst_off..dst_off + emitted.len()].copy_from_slice(&emitted);
+                    }
+                    out_k_cursor += emit_nlev;
+                }
+                assert_eq!(out_k_cursor, out_nlev);
+                assert_close_slice(
+                    &assembled,
+                    &ref_vv,
+                    1e-12,
+                    1e-10,
+                    &format!("vvel hyb={is_hybrid} {:?} {ctx}", cfg),
+                );
+                if is_hybrid {
+                    let dpdt = vv_acc.finalize_surface_pressure_tendency();
+                    assert_close_slice(&dpdt, &ref_dpdt, 1e-12, 1e-12, &format!("dpdt {ctx}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_multitile_strided_remap_interp_ocean_parity() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let tc = ThermodynamicConstants::default();
+    let ncol = 4096usize;
+    let tgt_p_half = vec![0.0, 5_000.0, 20_000.0, 50_000.0, 80_000.0, 105_000.0];
+    let nout_cr = tgt_p_half.len() - 1;
+    let tgt_p = vec![25_000.0, 50_000.0, 85_000.0, 102_000.0];
+    let n_p = tgt_p.len();
+
+    for &(n_outer, n_inner) in &[(ncol, 1usize), (1usize, ncol)] {
+        let (ps, orog, t, q, u, v) = synthetic_profiles(n_outer, nlev, n_inner, &ak, &bk);
+        let t_flat = strided_to_flat(&t, n_outer, nlev, n_inner);
+        let q_flat = strided_to_flat(&q, n_outer, nlev, n_inner);
+        let u_flat = strided_to_flat(&u, n_outer, nlev, n_inner);
+        let v_flat = strided_to_flat(&v, n_outer, nlev, n_inner);
+        let (ref_ppq, ref_ppt, ref_u, ref_v, ref_geop) = build_pp_reference(
+            &ak,
+            &bk,
+            &ps,
+            &orog,
+            (&t_flat, &q_flat, &u_flat, &v_flat),
+            &tgt_p,
+            tc,
+        );
+
+        for method in [
+            ConservativeRemapMethod::PiecewiseConstant,
+            ConservativeRemapMethod::Ppm,
+        ] {
+            let cfg = ConservativeRemapConfig {
+                method,
+                out_of_bounds: OutOfBoundsPolicy::Nan,
+                positive_definite: false,
+            };
+            let ref_cr_raw = conservative_remap_hybrid_to_pressures_strided(
+                &q,
+                n_outer,
+                nlev,
+                n_inner,
+                &ak,
+                &bk,
+                &ps,
+                &tgt_p_half,
+                nout_cr,
+                true,
+                cfg,
+            )
+            .unwrap();
+            let ref_cr = strided_to_flat(&ref_cr_raw, n_outer, nout_cr, n_inner);
+            let mut cr_cl1: Option<Vec<f64>> = None;
+            for &cl in &[1usize, 7, nlev] {
+                let mut acc = StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+                    &ak,
+                    &bk,
+                    &ps,
+                    &tgt_p_half,
+                    true,
+                    nout_cr,
+                    cfg,
+                    8,
+                )
+                .unwrap();
+                for (ks, ke) in chunk_ranges_top_down(nlev, cl) {
+                    let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+                    acc.update_chunk::<f64, f64>(ks, ke, &qc, None, false, n_outer, n_inner)
+                        .unwrap();
+                }
+                let got = acc.finalize().unwrap();
+                assert_close_slice(
+                    &got,
+                    &ref_cr,
+                    1e-12,
+                    1e-12,
+                    &format!("remap {:?} ({n_outer},{n_inner}) cl={cl}", method),
+                );
+                if let Some(ref base) = cr_cl1 {
+                    assert_close_slice(&got, base, 1e-14, 1e-14, "remap chunk invariance");
+                } else {
+                    cr_cl1 = Some(got);
+                }
+            }
+        }
+
+        let mut ppq_cl1: Option<Vec<f64>> = None;
+        let mut ppt_cl1: Option<Vec<f64>> = None;
+        let mut ppuv_cl1: Option<(Vec<f64>, Vec<f64>)> = None;
+        let mut ppz_cl1: Option<Vec<f64>> = None;
+
+        for &cl in &[1usize, 7, nlev] {
+            let mut a_q = StreamingVerticalInterpAccumulator::new_hybrid(
+                VerticalStreamInterpMode::Ppq,
+                &ak,
+                &bk,
+                &ps,
+                None,
+                &tgt_p,
+                true,
+                n_p,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut a_t = StreamingVerticalInterpAccumulator::new_hybrid(
+                VerticalStreamInterpMode::Ppt { extrapolate: true },
+                &ak,
+                &bk,
+                &ps,
+                None,
+                &tgt_p,
+                true,
+                n_p,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut a_uv = StreamingVerticalInterpAccumulator::new_hybrid(
+                VerticalStreamInterpMode::Ppuv,
+                &ak,
+                &bk,
+                &ps,
+                None,
+                &tgt_p,
+                true,
+                n_p,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut a_z = StreamingVerticalInterpAccumulator::new_hybrid(
+                VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                &tgt_p,
+                true,
+                n_p,
+                tc,
+                8,
+            )
+            .unwrap();
+
+            for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+                let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+                let tc_b = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+                let uc = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+                let vc = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+                a_q.update_chunk::<f64>(ks, ke, &qc, None, n_outer, n_inner)
+                    .unwrap();
+                a_t.update_chunk::<f64>(ks, ke, &tc_b, None, n_outer, n_inner)
+                    .unwrap();
+                a_uv.update_chunk::<f64>(ks, ke, &uc, Some(&vc), n_outer, n_inner)
+                    .unwrap();
+                a_z.update_chunk::<f64>(ks, ke, &tc_b, None, n_outer, n_inner)
+                    .unwrap();
+            }
+
+            let gq = a_q.finalize().unwrap().0;
+            let gt = a_t.finalize().unwrap().0;
+            let (gu, gv_opt) = a_uv.finalize().unwrap();
+            let gv = gv_opt.unwrap();
+            let gz = a_z.finalize().unwrap().0;
+            assert_close_slice(
+                &gq,
+                &ref_ppq,
+                1e-12,
+                1e-12,
+                &format!("ppq ({n_outer},{n_inner}) cl={cl}"),
+            );
+            assert_close_slice(
+                &gt,
+                &ref_ppt,
+                1e-12,
+                1e-10,
+                &format!("ppt ({n_outer},{n_inner}) cl={cl}"),
+            );
+            assert_close_slice(
+                &gu,
+                &ref_u,
+                1e-12,
+                1e-12,
+                &format!("ppuv_u ({n_outer},{n_inner}) cl={cl}"),
+            );
+            assert_close_slice(
+                &gv,
+                &ref_v,
+                1e-12,
+                1e-12,
+                &format!("ppuv_v ({n_outer},{n_inner}) cl={cl}"),
+            );
+            assert_close_slice(
+                &gz,
+                &ref_geop,
+                1e-12,
+                1e-6,
+                &format!("ppgeop ({n_outer},{n_inner}) cl={cl}"),
+            );
+
+            if let Some(ref b) = ppq_cl1 {
+                assert_close_slice(&gq, b, 1e-14, 1e-14, "ppq chunk invariance");
+            } else {
+                ppq_cl1 = Some(gq);
+            }
+            if let Some(ref b) = ppt_cl1 {
+                assert_close_slice(&gt, b, 1e-14, 1e-12, "ppt chunk invariance");
+            } else {
+                ppt_cl1 = Some(gt);
+            }
+            if let Some((ref bu, ref bv)) = ppuv_cl1 {
+                assert_close_slice(&gu, bu, 1e-14, 1e-14, "ppuv_u chunk invariance");
+                assert_close_slice(&gv, bv, 1e-14, 1e-14, "ppuv_v chunk invariance");
+            } else {
+                ppuv_cl1 = Some((gu, gv));
+            }
+            if let Some(ref b) = ppz_cl1 {
+                assert_close_slice(&gz, b, 1e-14, 1e-8, "ppgeop chunk invariance");
+            } else {
+                ppz_cl1 = Some(gz);
+            }
+        }
+
+        // Ocean multi-tile + strided
+        let oz_nlev = 12usize;
+        let oz_half: Vec<f64> = (0..=oz_nlev).map(|k| (k as f64) * 100.0).collect();
+        let oz_mid: Vec<f64> = (0..oz_nlev).map(|k| (k as f64) * 100.0 + 50.0).collect();
+        let oz_dst_half = vec![0.0, 250.0, 600.0, 1200.0];
+        let oz_dst_mid = vec![125.0, 425.0, 900.0];
+        let mut oz_temp = vec![0.0_f64; ncol * oz_nlev];
+        let mut oz_sal = vec![0.0_f64; ncol * oz_nlev];
+        let mut oz_vals = vec![0.0_f64; ncol * oz_nlev];
+        for o in 0..n_outer {
+            for ci in 0..n_inner {
+                let j = o * n_inner + ci;
+                for k in 0..oz_nlev {
+                    let idx = if n_inner == 1 {
+                        j * oz_nlev + k
+                    } else {
+                        (o * oz_nlev + k) * n_inner + ci
+                    };
+                    oz_temp[idx] = 20.0 - 1.2 * (k as f64) + 0.01 * ((j % 37) as f64);
+                    oz_sal[idx] = 34.5 + 0.08 * (k as f64) + 0.005 * ((j % 29) as f64);
+                    oz_vals[idx] = 10.0 + 0.5 * (k as f64) + 0.02 * ((j % 41) as f64);
+                }
+            }
+        }
+        let bdepth = vec![1150.0; ncol];
+        let ref_oc = strided_to_flat(
+            &ocean_conservative_remap_depth_strided(
+                &oz_vals,
+                n_outer,
+                oz_nlev,
+                n_inner,
+                StridedLayout::Uniform1D(&oz_half),
+                StridedLayout::Uniform1D(&oz_dst_half),
+                3,
+                Some(SurfaceLayout::Full2D(&bdepth)),
+                Some(true),
+            )
+            .unwrap(),
+            n_outer,
+            3,
+            n_inner,
+        );
+        let ref_od_lin = strided_to_flat(
+            &ocean_vertical_interp_depth_strided(
+                &oz_vals,
+                n_outer,
+                oz_nlev,
+                n_inner,
+                StridedLayout::Uniform1D(&oz_mid),
+                StridedLayout::Uniform1D(&oz_dst_mid),
+                3,
+                OceanDepthMethod::Linear,
+                OceanExtrapolateMode::Nan,
+                Some(SurfaceLayout::Full2D(&bdepth)),
+                Some(true),
+            )
+            .unwrap(),
+            n_outer,
+            3,
+            n_inner,
+        );
+        let ref_od_pchip = strided_to_flat(
+            &ocean_vertical_interp_depth_strided(
+                &oz_vals,
+                n_outer,
+                oz_nlev,
+                n_inner,
+                StridedLayout::Uniform1D(&oz_mid),
+                StridedLayout::Uniform1D(&oz_dst_mid),
+                3,
+                OceanDepthMethod::Pchip,
+                OceanExtrapolateMode::Nan,
+                Some(SurfaceLayout::Full2D(&bdepth)),
+                Some(true),
+            )
+            .unwrap(),
+            n_outer,
+            3,
+            n_inner,
+        );
+        let oz_sigma =
+            ocean_potential_density(&oz_temp, &oz_sal, None, 0.0, OceanEos::Teos10, true).unwrap();
+        let tgt_sig = vec![26.5, 27.0, 27.5];
+        let ref_iso = strided_to_flat(
+            &ocean_vertical_interp_isopycnal_strided(
+                StridedLayout::Full3D(&oz_vals),
+                StridedLayout::Full3D(&oz_sigma),
+                n_outer,
+                oz_nlev,
+                n_inner,
+                StridedLayout::Uniform1D(&tgt_sig),
+                3,
+                OceanDepthMethod::Linear,
+                IsopycnalInversionMode::MonotoneEnvelope,
+                OceanExtrapolateMode::Nan,
+            )
+            .unwrap(),
+            n_outer,
+            3,
+            n_inner,
+        );
+
+        for &cl in &[1usize, 7, oz_nlev] {
+            let mut a_oc = StreamingOceanVerticalAccumulator::new(
+                OceanStreamMode::ConservativeDepth,
+                ncol,
+                oz_nlev,
+                &oz_dst_half,
+                true,
+                3,
+                Some(&bdepth),
+                true,
+                8,
+            )
+            .unwrap();
+            let mut a_lin = StreamingOceanVerticalAccumulator::new(
+                OceanStreamMode::Depth {
+                    method: OceanDepthMethod::Linear,
+                    extrapolate: OceanExtrapolateMode::Nan,
+                },
+                ncol,
+                oz_nlev,
+                &oz_dst_mid,
+                true,
+                3,
+                Some(&bdepth),
+                true,
+                8,
+            )
+            .unwrap();
+            let mut a_pchip = StreamingOceanVerticalAccumulator::new(
+                OceanStreamMode::Depth {
+                    method: OceanDepthMethod::Pchip,
+                    extrapolate: OceanExtrapolateMode::Nan,
+                },
+                ncol,
+                oz_nlev,
+                &oz_dst_mid,
+                true,
+                3,
+                Some(&bdepth),
+                true,
+                8,
+            )
+            .unwrap();
+            let mut a_iso = StreamingOceanVerticalAccumulator::new(
+                OceanStreamMode::Isopycnal {
+                    eos: OceanEos::Teos10,
+                    p_ref: 0.0,
+                    inversion_mode: IsopycnalInversionMode::MonotoneEnvelope,
+                    extrapolate: OceanExtrapolateMode::Nan,
+                },
+                ncol,
+                oz_nlev,
+                &tgt_sig,
+                true,
+                3,
+                Some(&bdepth),
+                true,
+                8,
+            )
+            .unwrap();
+            for (ks, ke) in chunk_ranges_top_down(oz_nlev, cl) {
+                let vc = slice_chunk(&oz_vals, n_outer, oz_nlev, n_inner, ks, ke);
+                let tc_o = slice_chunk(&oz_temp, n_outer, oz_nlev, n_inner, ks, ke);
+                let sc_o = slice_chunk(&oz_sal, n_outer, oz_nlev, n_inner, ks, ke);
+                a_oc.update_chunk::<f64, f64>(
+                    ks,
+                    ke,
+                    &vc,
+                    &oz_half[ks..=ke],
+                    true,
+                    None,
+                    None,
+                    n_outer,
+                    n_inner,
+                )
+                .unwrap();
+                a_lin
+                    .update_chunk::<f64, f64>(
+                        ks,
+                        ke,
+                        &vc,
+                        &oz_mid[ks..ke],
+                        true,
+                        None,
+                        None,
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                a_pchip
+                    .update_chunk::<f64, f64>(
+                        ks,
+                        ke,
+                        &vc,
+                        &oz_mid[ks..ke],
+                        true,
+                        None,
+                        None,
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                a_iso
+                    .update_chunk::<f64, f64>(
+                        ks,
+                        ke,
+                        &vc,
+                        &oz_mid[ks..ke],
+                        true,
+                        Some(&tc_o),
+                        Some(&sc_o),
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+            }
+            assert_close_slice(
+                &a_oc.finalize().unwrap(),
+                &ref_oc,
+                1e-12,
+                1e-12,
+                "ocean_cons",
+            );
+            assert_close_slice(
+                &a_lin.finalize().unwrap(),
+                &ref_od_lin,
+                1e-12,
+                1e-12,
+                "ocean_lin",
+            );
+            assert_close_slice(
+                &a_pchip.finalize().unwrap(),
+                &ref_od_pchip,
+                1e-11,
+                1e-11,
+                "ocean_pchip",
+            );
+            assert_close_slice(
+                &a_iso.finalize().unwrap(),
+                &ref_iso,
+                1e-12,
+                1e-12,
+                "ocean_iso",
+            );
+        }
+    }
+}
+
+#[test]
+fn test_vertical_interp_edge_cases_and_f32_typed() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let tc = ThermodynamicConstants::default();
+    let ncol = 4096usize;
+    let (n_outer, n_inner) = (1usize, ncol);
+    let (ps, orog, t, q, u, v) = synthetic_profiles(n_outer, nlev, n_inner, &ak, &bk);
+    let t_flat = strided_to_flat(&t, n_outer, nlev, n_inner);
+    let q_flat = strided_to_flat(&q, n_outer, nlev, n_inner);
+    let u_flat = strided_to_flat(&u, n_outer, nlev, n_inner);
+    let v_flat = strided_to_flat(&v, n_outer, nlev, n_inner);
+
+    // Unsorted 1D targets with duplicates, below-surface OOB (> ps), and above-top OOB (< pf[0])
+    let tgt_edge = vec![
+        85_000.0, 200.0, 50_000.0, 105_000.0, 50_000.0, 10.0, 30_000.0, 105_000.0,
+    ];
+    let n_p = tgt_edge.len();
+    let (ref_ppq, ref_ppt, ref_u, ref_v, ref_geop) = build_pp_reference(
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        (&t_flat, &q_flat, &u_flat, &v_flat),
+        &tgt_edge,
+        tc,
+    );
+
+    for &cl in &[1usize, 7, nlev] {
+        let mut a_q = StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppq,
+            &ak,
+            &bk,
+            &ps,
+            None,
+            &tgt_edge,
+            true,
+            n_p,
+            tc,
+            8,
+        )
+        .unwrap();
+        let mut a_t = StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppt { extrapolate: true },
+            &ak,
+            &bk,
+            &ps,
+            None,
+            &tgt_edge,
+            true,
+            n_p,
+            tc,
+            8,
+        )
+        .unwrap();
+        let mut a_uv = StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppuv,
+            &ak,
+            &bk,
+            &ps,
+            None,
+            &tgt_edge,
+            true,
+            n_p,
+            tc,
+            8,
+        )
+        .unwrap();
+        let mut a_z = StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            &tgt_edge,
+            true,
+            n_p,
+            tc,
+            8,
+        )
+        .unwrap();
+
+        for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+            let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+            let tc_b = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+            let uc = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+            let vc = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+            a_q.update_chunk::<f64>(ks, ke, &qc, None, n_outer, n_inner)
+                .unwrap();
+            a_t.update_chunk::<f64>(ks, ke, &tc_b, None, n_outer, n_inner)
+                .unwrap();
+            a_uv.update_chunk::<f64>(ks, ke, &uc, Some(&vc), n_outer, n_inner)
+                .unwrap();
+            a_z.update_chunk::<f64>(ks, ke, &tc_b, None, n_outer, n_inner)
+                .unwrap();
+        }
+        assert_close_slice(
+            &a_q.finalize().unwrap().0,
+            &ref_ppq,
+            1e-12,
+            1e-12,
+            "edge ppq",
+        );
+        assert_close_slice(
+            &a_t.finalize().unwrap().0,
+            &ref_ppt,
+            1e-12,
+            1e-10,
+            "edge ppt",
+        );
+        let (gu, gv) = a_uv.finalize().unwrap();
+        assert_close_slice(&gu, &ref_u, 1e-12, 1e-12, "edge ppuv_u");
+        assert_close_slice(&gv.unwrap(), &ref_v, 1e-12, 1e-12, "edge ppuv_v");
+        assert_close_slice(
+            &a_z.finalize().unwrap().0,
+            &ref_geop,
+            1e-12,
+            1e-6,
+            "edge ppgeop",
+        );
+    }
+
+    // Verify 2D per-column target_pressures (duplicates + OOB) and extrapolate=false chunk invariance
+    let tgt_2d: Vec<f64> = (0..ncol)
+        .flat_map(|j| {
+            let off = ((j % 7) as f64) * 500.0;
+            [
+                25_000.0 + off,
+                50_000.0 + off,
+                50_000.0 + off,
+                105_000.0,
+                15.0,
+            ]
+        })
+        .collect();
+    let mut noextrap_t_cl1: Option<Vec<f64>> = None;
+    let mut noextrap_z_cl1: Option<Vec<f64>> = None;
+    for &cl in &[1usize, 7, nlev] {
+        let mut a_t = StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppt { extrapolate: false },
+            &ak,
+            &bk,
+            &ps,
+            None,
+            &tgt_2d,
+            false,
+            5,
+            tc,
+            8,
+        )
+        .unwrap();
+        let mut a_z = StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppgeop { extrapolate: false },
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            &tgt_2d,
+            false,
+            5,
+            tc,
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+            let tc_b = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+            a_t.update_chunk::<f64>(ks, ke, &tc_b, None, n_outer, n_inner)
+                .unwrap();
+            a_z.update_chunk::<f64>(ks, ke, &tc_b, None, n_outer, n_inner)
+                .unwrap();
+        }
+        let gt = a_t.finalize().unwrap().0;
+        let gz = a_z.finalize().unwrap().0;
+        if let Some(ref b) = noextrap_t_cl1 {
+            assert_close_slice(&gt, b, 1e-14, 1e-12, "2d noextrap ppt");
+        } else {
+            noextrap_t_cl1 = Some(gt);
+        }
+        if let Some(ref b) = noextrap_z_cl1 {
+            assert_close_slice(&gz, b, 1e-14, 1e-8, "2d noextrap ppgeop");
+        } else {
+            noextrap_z_cl1 = Some(gz);
+        }
+    }
+
+    // Native f32 (input_itemsize=4) + finalize_typed_with_consume vs finalize_with_consume
+    let t32: Vec<f32> = t.iter().map(|&x| x as f32).collect();
+    let q32: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+    let u32: Vec<f32> = u.iter().map(|&x| x as f32).collect();
+    let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+
+    let a_q64_mem = StreamingVerticalInterpAccumulator::new_hybrid(
+        VerticalStreamInterpMode::Ppq,
+        &ak,
+        &bk,
+        &ps,
+        None,
+        &tgt_edge,
+        true,
+        n_p,
+        tc,
+        8,
+    )
+    .unwrap()
+    .estimate_memory_bytes(7)
+    .unwrap();
+    let mut a_q32 = StreamingVerticalInterpAccumulator::new_hybrid(
+        VerticalStreamInterpMode::Ppq,
+        &ak,
+        &bk,
+        &ps,
+        None,
+        &tgt_edge,
+        true,
+        n_p,
+        tc,
+        4,
+    )
+    .unwrap();
+    let a_q32_mem = a_q32.estimate_memory_bytes(7).unwrap();
+    assert!(a_q32_mem.state_bytes < a_q64_mem.state_bytes);
+    assert!(a_q32_mem.per_level_input_bytes < a_q64_mem.per_level_input_bytes);
+
+    let mut a_t32 = StreamingVerticalInterpAccumulator::new_hybrid(
+        VerticalStreamInterpMode::Ppt { extrapolate: true },
+        &ak,
+        &bk,
+        &ps,
+        None,
+        &tgt_edge,
+        true,
+        n_p,
+        tc,
+        4,
+    )
+    .unwrap();
+    let mut a_uv32 = StreamingVerticalInterpAccumulator::new_hybrid(
+        VerticalStreamInterpMode::Ppuv,
+        &ak,
+        &bk,
+        &ps,
+        None,
+        &tgt_edge,
+        true,
+        n_p,
+        tc,
+        4,
+    )
+    .unwrap();
+    let mut a_z32 = StreamingVerticalInterpAccumulator::new_hybrid(
+        VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+        &ak,
+        &bk,
+        &ps,
+        Some(&orog),
+        &tgt_edge,
+        true,
+        n_p,
+        tc,
+        4,
+    )
+    .unwrap();
+
+    for (ks, ke) in chunk_ranges_bottom_up(nlev, 7) {
+        let qc = slice_chunk(&q32, n_outer, nlev, n_inner, ks, ke);
+        let tc_b = slice_chunk(&t32, n_outer, nlev, n_inner, ks, ke);
+        let uc = slice_chunk(&u32, n_outer, nlev, n_inner, ks, ke);
+        let vc = slice_chunk(&v32, n_outer, nlev, n_inner, ks, ke);
+        a_q32
+            .update_chunk::<f32>(ks, ke, &qc, None, n_outer, n_inner)
+            .unwrap();
+        a_t32
+            .update_chunk::<f32>(ks, ke, &tc_b, None, n_outer, n_inner)
+            .unwrap();
+        a_uv32
+            .update_chunk::<f32>(ks, ke, &uc, Some(&vc), n_outer, n_inner)
+            .unwrap();
+        a_z32
+            .update_chunk::<f32>(ks, ke, &tc_b, None, n_outer, n_inner)
+            .unwrap();
+    }
+
+    let (q_typed, q_none) = a_q32.finalize_typed_with_consume(false).unwrap();
+    assert!(q_none.is_none());
+    let q_f32_vec = match q_typed {
+        InterpOutBuf::F32(v) => v,
+        InterpOutBuf::F64(_) => panic!("expected InterpOutBuf::F32 for input_itemsize=4"),
+    };
+    let q_f64_compat = a_q32.finalize_with_consume(true).unwrap().0;
+    let q_f32_as_f64: Vec<f64> = q_f32_vec.iter().map(|&x| x as f64).collect();
+    assert_close_slice(&q_f64_compat, &q_f32_as_f64, 0.0, 0.0, "ppq f32 compat");
+    assert_close_slice(&q_f64_compat, &ref_ppq, 1e-5, 1e-6, "ppq f32 vs f64 ref");
+
+    let (t_typed, _) = a_t32.finalize_typed_with_consume(true).unwrap();
+    let t_f32_as_f64: Vec<f64> = match t_typed {
+        InterpOutBuf::F32(v) => v.into_iter().map(|x| x as f64).collect(),
+        InterpOutBuf::F64(_) => panic!("expected F32"),
+    };
+    assert_close_slice(&t_f32_as_f64, &ref_ppt, 1e-5, 1e-3, "ppt f32 vs f64 ref");
+
+    let (u_typed, v_typed_opt) = a_uv32.finalize_typed_with_consume(true).unwrap();
+    let u_f32_as_f64: Vec<f64> = match u_typed {
+        InterpOutBuf::F32(v) => v.into_iter().map(|x| x as f64).collect(),
+        InterpOutBuf::F64(_) => panic!("expected F32 u"),
+    };
+    let v_f32_as_f64: Vec<f64> = match v_typed_opt.unwrap() {
+        InterpOutBuf::F32(v) => v.into_iter().map(|x| x as f64).collect(),
+        InterpOutBuf::F64(_) => panic!("expected F32 v"),
+    };
+    assert_close_slice(&u_f32_as_f64, &ref_u, 1e-5, 1e-4, "ppuv_u f32 vs f64 ref");
+    assert_close_slice(&v_f32_as_f64, &ref_v, 1e-5, 1e-4, "ppuv_v f32 vs f64 ref");
+
+    let (z_typed, _) = a_z32.finalize_typed_with_consume(true).unwrap();
+    let z_f32_as_f64: Vec<f64> = match z_typed {
+        InterpOutBuf::F32(v) => v.into_iter().map(|x| x as f64).collect(),
+        InterpOutBuf::F64(_) => panic!("expected F32 geop"),
+    };
+    assert_close_slice(
+        &z_f32_as_f64,
+        &ref_geop,
+        1e-5,
+        1e-1,
+        "ppgeop f32 vs f64 ref",
+    );
+}
+
+#[test]
+fn test_multitile_strided_weather_parity() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let tc = ThermodynamicConstants::default();
+    let ncol = 4096usize;
+    let storm_u = vec![2.0_f64; ncol];
+    let storm_v = vec![1.0_f64; ncol];
+    let u10 = vec![8.0_f64; ncol];
+    let v10 = vec![2.0_f64; ncol];
+
+    for &(n_outer, n_inner) in &[(ncol, 1usize), (1usize, ncol)] {
+        let (ps, orog, t, q, u, v) = synthetic_profiles(n_outer, nlev, n_inner, &ak, &bk);
+        let zs: Vec<f64> = orog.iter().map(|&g| g / tc.g).collect();
+        let mut cc = vec![0.05_f64; ncol * nlev];
+        for o in 0..n_outer {
+            for ci in 0..n_inner {
+                let j = o * n_inner + ci;
+                let k_hit = nlev - 2 - (j % 4);
+                let idx = if n_inner == 1 {
+                    j * nlev + k_hit
+                } else {
+                    (o * nlev + k_hit) * n_inner + ci
+                };
+                cc[idx] = 0.9;
+            }
+        }
+
+        let ref_fz = diagnose_freezing_level_hybrid(
+            StridedLayout::Full3D(&t),
+            Some(StridedLayout::Full3D(&q)),
+            &ak,
+            &bk,
+            SurfaceLayout::Full2D(&ps),
+            Some(SurfaceLayout::Full2D(&zs)),
+            n_outer,
+            nlev,
+            n_inner,
+            273.15,
+            FreezingCrossingMode::Lowest,
+            SubfreezingMode::Surface,
+        )
+        .unwrap();
+        let ref_cb = diagnose_cloud_base_hybrid(
+            StridedLayout::Full3D(&cc),
+            &ak,
+            &bk,
+            SurfaceLayout::Full2D(&ps),
+            Some(StridedLayout::Full3D(&t)),
+            Some(StridedLayout::Full3D(&q)),
+            Some(SurfaceLayout::Full2D(&zs)),
+            n_outer,
+            nlev,
+            n_inner,
+            0.5,
+            0.5,
+            false,
+            false,
+        )
+        .unwrap();
+        let u_flat = strided_to_flat(&u, n_outer, nlev, n_inner);
+        let v_flat = strided_to_flat(&v, n_outer, nlev, n_inner);
+        let t_flat = strided_to_flat(&t, n_outer, nlev, n_inner);
+        let q_flat = strided_to_flat(&q, n_outer, nlev, n_inner);
+        let ref_srh = diagnose_srh_hybrid(
+            &u_flat,
+            &v_flat,
+            &t_flat,
+            Some(&q_flat),
+            ncol,
+            nlev,
+            &ak,
+            &bk,
+            &ps,
+            &orog,
+            3000.0,
+            StormMotionMode::Explicit,
+            Some(&storm_u),
+            Some(&storm_v),
+        )
+        .unwrap();
+
+        let mut gust_mono: Option<Vec<f64>> = None;
+        let mut ptype_mono: Option<Vec<f64>> = None;
+        let mut cape_mono: Option<(Vec<f64>, Vec<f64>)> = None;
+        let mut trop_mono: Option<Vec<f64>> = None;
+
+        // Run nlev (monolithic single-chunk) first, then K=7 and K=1
+        for &cl in &[nlev, 7usize, 1usize] {
+            let mut fz = StreamingFreezingLevelAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &ps,
+                Some(&zs),
+                273.15,
+                FreezingCrossingMode::Lowest,
+                SubfreezingMode::Surface,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut cb = StreamingCloudBaseAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &ps,
+                Some(&zs),
+                0.5,
+                0.5,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut srh = StreamingSrhAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                3000.0,
+                &storm_u,
+                &storm_v,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut gust =
+                StreamingWindGustAccumulator::new_hybrid(&ak, &bk, &ps, &u10, &v10, 0.6, 8)
+                    .unwrap();
+            let mut ptype =
+                StreamingPrecipitationTypeAccumulator::new_hybrid(&ak, &bk, &ps, 30_000.0, tc, 8)
+                    .unwrap();
+            let mut cape = StreamingCapeCinAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                CapeConfig::default(),
+                10_000.0,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut trop =
+                StreamingTropopauseAccumulator::new_hybrid(&ak, &bk, &ps, 5_000.0, 50_000.0, tc, 8)
+                    .unwrap();
+
+            let mut fz_done = false;
+            let mut cb_done = false;
+            let mut srh_done = false;
+            let mut gust_done = false;
+            let mut ptype_done = false;
+            let mut cape_done = false;
+            let mut trop_done = false;
+
+            for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+                let tc_b = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+                let qc_b = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+                let uc_b = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+                let vc_b = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+                let cc_b = slice_chunk(&cc, n_outer, nlev, n_inner, ks, ke);
+
+                if !fz_done {
+                    fz_done = fz
+                        .update_chunk(ks, ke, &tc_b, Some(&qc_b), n_outer, n_inner)
+                        .unwrap();
+                }
+                if !cb_done {
+                    cb_done = cb
+                        .update_chunk(ks, ke, &cc_b, &tc_b, Some(&qc_b), n_outer, n_inner)
+                        .unwrap();
+                }
+                if !srh_done {
+                    srh_done = srh
+                        .update_chunk(ks, ke, &uc_b, &vc_b, &tc_b, Some(&qc_b), n_outer, n_inner)
+                        .unwrap();
+                }
+                if !gust_done {
+                    gust_done = gust
+                        .update_chunk(ks, ke, &uc_b, &vc_b, n_outer, n_inner)
+                        .unwrap();
+                }
+                if !ptype_done {
+                    ptype_done = ptype
+                        .update_chunk(ks, ke, &tc_b, None, n_outer, n_inner)
+                        .unwrap();
+                }
+                if !cape_done {
+                    cape_done = cape
+                        .update_chunk(ks, ke, &tc_b, &qc_b, n_outer, n_inner)
+                        .unwrap();
+                }
+                if !trop_done {
+                    trop_done = trop.update_chunk(ks, ke, &tc_b, n_outer, n_inner).unwrap();
+                }
+            }
+
+            let ctx = format!("({n_outer},{n_inner}) cl={cl}");
+            let got_fz = fz.finalize().unwrap();
+            assert_close_slice(
+                &got_fz.height,
+                &ref_fz.height,
+                1e-12,
+                1e-6,
+                &format!("fz_h {ctx}"),
+            );
+            assert_close_slice(
+                &got_fz.pressure,
+                &ref_fz.pressure,
+                1e-12,
+                1e-4,
+                &format!("fz_p {ctx}"),
+            );
+
+            let got_cb = cb.finalize().unwrap();
+            assert_close_slice(
+                &got_cb.cloud_base,
+                &ref_cb.cloud_base,
+                1e-12,
+                1e-6,
+                &format!("cb {ctx}"),
+            );
+
+            let got_srh = srh.finalize().unwrap();
+            assert_close_slice(
+                &got_srh.srh,
+                &ref_srh.srh,
+                1e-12,
+                1e-6,
+                &format!("srh {ctx}"),
+            );
+
+            let g_gust = gust.finalize().unwrap();
+            let g_ptype = ptype.finalize().unwrap();
+            let g_cape = cape.finalize().unwrap();
+            let g_trop = trop.finalize().unwrap();
+            if let Some(ref b) = gust_mono {
+                assert_close_slice(&g_gust, b, 1e-12, 1e-12, &format!("gust {ctx}"));
+            } else {
+                gust_mono = Some(g_gust);
+            }
+            if let Some(ref b) = ptype_mono {
+                assert_close_slice(&g_ptype, b, 1e-12, 1e-12, &format!("ptype {ctx}"));
+            } else {
+                ptype_mono = Some(g_ptype);
+            }
+            if let Some((ref b_cape, ref b_cin)) = cape_mono {
+                assert_close_slice(&g_cape.cape, b_cape, 1e-12, 1e-12, &format!("cape {ctx}"));
+                assert_close_slice(&g_cape.cin, b_cin, 1e-12, 1e-12, &format!("cin {ctx}"));
+            } else {
+                cape_mono = Some((g_cape.cape, g_cape.cin));
+            }
+            if let Some(ref b) = trop_mono {
+                assert_close_slice(&g_trop.pressure, b, 1e-12, 1e-12, &format!("trop {ctx}"));
+            } else {
+                trop_mono = Some(g_trop.pressure);
             }
         }
     }
