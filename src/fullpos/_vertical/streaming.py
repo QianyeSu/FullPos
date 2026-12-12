@@ -1345,6 +1345,7 @@ class _EarlyExitHybridAccumulatorMixin(Generic[_FinalizeOut]):
         bk: Any,
         ps: Any,
         *extra_args: Any,
+        **extra_kwargs: Any,
     ) -> _SelfEarlyExit:
         ps_flat, _, _, _ = _flatten_surface(ps)
         ak_arr = np.ascontiguousarray(_as_array(ak), dtype=np.float64)
@@ -1353,6 +1354,7 @@ class _EarlyExitHybridAccumulatorMixin(Generic[_FinalizeOut]):
             np.ascontiguousarray(_as_array(bk), dtype=np.float64),
             ps_flat,
             *extra_args,
+            **extra_kwargs,
         )
         return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1))
 
@@ -1508,8 +1510,17 @@ class StreamingSrhAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndar
         return bool(self._rs.update(int(k_start), int(k_stop), un, vn, tn, qn))
 
 
+def _flatten_optional_surface(arr: Any, ncol: int) -> np.ndarray | None:
+    if arr is None:
+        return None
+    flat, _, _, shape = _flatten_surface(arr)
+    if shape == () and ncol > 1:
+        return np.full((ncol,), float(flat[0]), dtype=np.float64)
+    return flat
+
+
 class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray]):
-    """Bottom-up cross-chunk wind-gust accumulator with early exit above 850 hPa."""
+    """Bottom-up cross-chunk ``SPPGUST`` wind-gust accumulator with early exit above 850 hPa."""
 
     _rs_cls_name = "StreamingWindGustAccumulator"
 
@@ -1522,18 +1533,46 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
         u10: Any,
         v10: Any,
         *,
-        c_conv: float = 0.6,
+        c_conv: float = 0.3,
         input_itemsize: int = 8,
+        u_star: Any = None,
+        roughness_length: Any = None,
+        obukhov_length: Any = None,
+        t2m: Any = None,
+        t_skin: Any = None,
+        convective_precip: Any = None,
+        c_ugn: float = 7.71,
+        pbl_height: float = 1000.0,
+        default_roughness: float = 0.03,
+        conv_precip_threshold: float = 0.0,
+        conv_precip_scale: float = 0.0,
+        constants: ThermodynamicConstantsLike | None = None,
+        von_karman: float = 0.4,
     ) -> StreamingWindGustAccumulator:
-        """Construct a bottom-up 10 m + convective-mixing wind-gust accumulator (``|V10| + c_conv * |V850 - V950|``)."""
+        """Construct a bottom-up OpenIFS ``SPPGUST`` accumulator (10 m speed + turbulence + ``c_conv * max(0, |V850| - |V950|)``)."""
+        ps_flat, _, _, _ = _flatten_surface(ps)
+        ncol = len(ps_flat)
         return cls._from_hybrid(
             ak,
             bk,
-            ps,
+            ps_flat,
             _flatten_surface(u10)[0],
             _flatten_surface(v10)[0],
             float(c_conv),
             int(input_itemsize),
+            u_star=_flatten_optional_surface(u_star, ncol),
+            roughness_length=_flatten_optional_surface(roughness_length, ncol),
+            obukhov_length=_flatten_optional_surface(obukhov_length, ncol),
+            t2m=_flatten_optional_surface(t2m, ncol),
+            t_skin=_flatten_optional_surface(t_skin, ncol),
+            convective_precip=_flatten_optional_surface(convective_precip, ncol),
+            c_ugn=float(c_ugn),
+            pbl_height=float(pbl_height),
+            default_roughness=float(default_roughness),
+            conv_precip_threshold=float(conv_precip_threshold),
+            conv_precip_scale=float(conv_precip_scale),
+            constants=_coerce_const_dict(constants),
+            von_karman=float(von_karman),
         )
 
     def update(self, k_start: int, k_stop: int, u: Any, v: Any) -> bool:
