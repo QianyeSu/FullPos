@@ -153,7 +153,7 @@ pub use streaming_weather::{
     PtypeOptions, StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator,
     StreamingFreezingLevelAccumulator, StreamingPrecipitationTypeAccumulator,
     StreamingSrhAccumulator, StreamingTropopauseAccumulator, StreamingWindGustAccumulator,
-    WindGustOptions,
+    TropopauseOptions, WindGustOptions,
 };
 pub use vertical_velocity::{
     vertical_velocity_strided, StreamingVerticalVelocityState, VerticalVelocityConfig,

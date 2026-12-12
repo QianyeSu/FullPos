@@ -700,6 +700,97 @@ impl TropopauseConfig {
         }
         Ok(())
     }
+
+    /// Apply legacy optional override parameters (`p_min_pa`, `p_max_pa`, `lapse_rate`) and validate.
+    pub fn apply_legacy_overrides(
+        &mut self,
+        p_min_pa: Option<f64>,
+        p_max_pa: Option<f64>,
+        lapse_rate: Option<f64>,
+    ) -> Result<()> {
+        if let Some(p_min) = p_min_pa {
+            self.wmo_p_min_pa = p_min;
+        }
+        if let Some(p_max) = p_max_pa {
+            self.wmo_p_max_pa = p_max;
+        }
+        if let Some(lr) = lapse_rate {
+            self.wmo_lapse_rate = lr;
+        }
+        self.validate()
+    }
+}
+
+/// Evaluate the OpenIFS `TROPLEV` stability criterion on a 3-level centered stencil `(0=upper, 1=mid, 2=lower)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_troplev_stability_hit(
+    p0: f64,
+    p1: f64,
+    p2: f64,
+    t0: f64,
+    t1: f64,
+    t2: f64,
+    stab_coeff: f64,
+    rkappa: f64,
+) -> bool {
+    let dp = p2 - p0;
+    let zstab = if dp != 0.0 && t1 != 0.0 {
+        p1 * (t2 - t0) / (t1 * dp) + t1 * stab_coeff
+    } else {
+        0.0
+    };
+    zstab > rkappa
+}
+
+/// Compute Reichler et al. (2003) continuous WMO tropopause crossing candidate `(z_cand, p_cand, t_cand)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_wmo_crossing_candidate(
+    gamma: f64,
+    z_mid: f64,
+    lnp_mid: f64,
+    prev_gamma: f64,
+    prev_z_mid: f64,
+    prev_lnp_mid: f64,
+    gamma_wmo: f64,
+    z_upper: f64,
+    z_lower: f64,
+    z_below: f64,
+    t_upper: f64,
+    t_lower: f64,
+    t_below: f64,
+    p_lower: f64,
+    dz: f64,
+    has_below: bool,
+) -> (f64, f64, f64) {
+    if prev_gamma.is_finite() && prev_gamma > gamma_wmo {
+        let dgamma = prev_gamma - gamma;
+        let w = if dgamma > 1.0e-12 {
+            ((prev_gamma - gamma_wmo) / dgamma).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let z_c = (prev_z_mid + w * (z_mid - prev_z_mid)).clamp(z_lower.min(prev_z_mid), z_upper);
+        let lnp_c = prev_lnp_mid + w * (lnp_mid - prev_lnp_mid);
+        let t_c = if z_c >= z_lower {
+            let frac = ((z_c - z_lower) / dz).clamp(0.0, 1.0);
+            t_lower + frac * (t_upper - t_lower)
+        } else if has_below {
+            let dz_lo = z_lower - z_below;
+            let frac = if dz_lo > 0.0 {
+                ((z_c - z_below) / dz_lo).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            t_below + frac * (t_lower - t_below)
+        } else {
+            t_lower
+        };
+        (z_c, lnp_c.exp(), t_c)
+    } else {
+        (z_lower, p_lower, t_lower)
+    }
 }
 
 /// criterion (`humidity_mode == false`) or the humidity criterion (`humidity_mode == true`).
@@ -747,13 +838,18 @@ fn troplev_col_with_tc(
                     }
                 }
             } else {
-                let dp = presf[k + 2] - presf[k];
-                let zstab = if dp != 0.0 && pt[k + 1] != 0.0 {
-                    presf[k + 1] * (pt[k + 2] - pt[k]) / (pt[k + 1] * dp) + pt[k + 1] * stab_coeff
-                } else {
-                    0.0
-                };
-                if kltrop == ilevm2 && zstab > rkappa {
+                if kltrop == ilevm2
+                    && eval_troplev_stability_hit(
+                        presf[k],
+                        presf[k + 1],
+                        presf[k + 2],
+                        pt[k],
+                        pt[k + 1],
+                        pt[k + 2],
+                        stab_coeff,
+                        rkappa,
+                    )
+                {
                     kltrop = jlev;
                 }
             }
@@ -1034,39 +1130,25 @@ fn wmo_tropopause_col_with_tc(
         let p_bot = presf[k + 1];
 
         if (p_min_pa..=p_max_pa).contains(&p_bot) && gamma <= gamma_wmo {
-            // Candidate tropopause: interpolate crossing if previous (lower) layer had gamma > gamma_wmo
-            let (z_cand, lnp_cand, t_cand) = if prev_gamma.is_finite() && prev_gamma > gamma_wmo {
-                let dgamma = prev_gamma - gamma;
-                let w = if dgamma > 1.0e-12 {
-                    ((prev_gamma - gamma_wmo) / dgamma).clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                // Place the crossing at level k+1 if kink sits right at level k+1, else Reichler midpoint interp
-                let z_c =
-                    (prev_z_mid + w * (z_mid - prev_z_mid)).clamp(z[k + 1].min(prev_z_mid), z[k]);
-                let lnp_c = prev_lnp_mid + w * (lnp_mid - prev_lnp_mid);
-                // Linearly interpolate T(z_c) within the bracketing model layer
-                let t_c = if z_c >= z[k + 1] {
-                    let frac = ((z_c - z[k + 1]) / dz).clamp(0.0, 1.0);
-                    pt[k + 1] + frac * (pt[k] - pt[k + 1])
-                } else if k + 2 < nlev {
-                    let dz_lo = z[k + 1] - z[k + 2];
-                    let frac = if dz_lo > 0.0 {
-                        ((z_c - z[k + 2]) / dz_lo).clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    pt[k + 2] + frac * (pt[k + 1] - pt[k + 2])
-                } else {
-                    pt[k + 1]
-                };
-                (z_c, lnp_c, t_c)
-            } else {
-                (z[k + 1], presf[k + 1].ln(), pt[k + 1])
-            };
-
-            let p_cand = lnp_cand.exp();
+            let has_below = k + 2 < nlev;
+            let (z_cand, p_cand, t_cand) = eval_wmo_crossing_candidate(
+                gamma,
+                z_mid,
+                lnp_mid,
+                prev_gamma,
+                prev_z_mid,
+                prev_lnp_mid,
+                gamma_wmo,
+                z[k],
+                z[k + 1],
+                if has_below { z[k + 2] } else { z[k + 1] },
+                pt[k],
+                pt[k + 1],
+                if has_below { pt[k + 2] } else { pt[k + 1] },
+                presf[k + 1],
+                dz,
+                has_below,
+            );
             if (p_min_pa..=p_max_pa).contains(&p_cand) && satisfies_2km_check(k, z_cand, t_cand) {
                 return (k + 2, p_cand, t_cand, z_cand * rg);
             }

@@ -1490,3 +1490,80 @@ def test_vertical_interp_hybrid_float32_input_itemsize4() -> None:
             assert out64.dtype == np.float64
             assert out32.shape == (ncol, tgt_p.size)
             np.testing.assert_allclose(out32, out64, rtol=1e-5, atol=atol)
+
+
+def test_tropopause_streaming_parity_all_modes_and_inversion() -> None:
+    xr = pytest.importorskip("xarray")
+
+    nlev, ny, nx = 28, 2, 2
+    ncol = ny * nx
+    eta = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    p_ref = 1000.0 * (101_325.0 / 1000.0) ** eta
+    bk = eta**2
+    ak = p_ref * (1.0 - bk)
+    ak[0] = 0.0
+    bk[0] = 0.0
+
+    ps = np.array([[101_000.0, 99_000.0], [100_000.0, 96_000.0]], dtype=np.float64)
+    orog = np.array([[0.0, 2000.0], [1000.0, 4500.0]], dtype=np.float64)
+    pf = 0.5 * (ak[:-1, None, None] + bk[:-1, None, None] * ps[None, :, :] + ak[1:, None, None] + bk[1:, None, None] * ps[None, :, :])
+    p_hpa = pf / 100.0
+
+    t = np.empty_like(pf)
+    q = np.empty_like(pf)
+    # Col (0,0): tropical high trop (~95 hPa)
+    t[:, 0, 0] = np.where(p_hpa[:, 0, 0] >= 95.0, 200.0 + (p_hpa[:, 0, 0] - 95.0) * 0.10, 200.0 + (95.0 - p_hpa[:, 0, 0]) * 0.25)
+    # Col (0,1): shallow tropospheric inversion 430-370 hPa (fails 2km check), true trop at ~220 hPa
+    p01 = p_hpa[:, 0, 1]
+    t[:, 0, 1] = np.where(
+        p01 > 430.0,
+        245.0 + (p01 - 430.0) * 0.07,
+        np.where(p01 > 370.0, 245.0 + (430.0 - p01) * 0.01, np.where(p01 > 220.0, 245.6 - (370.0 - p01) * 0.14, 224.6 + (220.0 - p01) * 0.08)),
+    )
+    # Col (1,0): steep profile (no WMO crossing -> TROPLEV fallback)
+    t[:, 1, 0] = 190.0 + 110.0 * (p_hpa[:, 1, 0] / 1000.0) ** 0.286
+    # Col (1,1): mid-latitude (~260 hPa)
+    p11 = p_hpa[:, 1, 1]
+    t[:, 1, 1] = np.where(p11 > 260.0, 218.0 + (p11 - 260.0) * 0.08, 218.0 + (260.0 - p11) * 0.04)
+    q[:] = np.where(p_hpa > 250.0, 1.5e-3, 1.5e-6)
+
+    t_da = xr.DataArray(t, dims=("hybrid", "y", "x"))
+    q_da = xr.DataArray(q, dims=("hybrid", "y", "x"))
+    sp_da = xr.DataArray(ps, dims=("y", "x"))
+    orog_da = xr.DataArray(orog, dims=("y", "x"))
+
+    for method in ("wmo", "troplev", "humidity"):
+        cfg = {"wmo_lapse_rate": 0.0022} if method == "wmo" else None
+        ref = fp.diagnose_tropopause(
+            t_da,
+            specific_humidity=q_da,
+            surface_pressure=sp_da,
+            hybrid_coefficients=(ak, bk),
+            orography_geopotential=orog_da,
+            method=method,
+            config=cfg,
+            auto_stream=False,
+        )
+        got = fp.diagnose_tropopause(
+            t_da,
+            specific_humidity=q_da,
+            surface_pressure=sp_da,
+            hybrid_coefficients=(ak, bk),
+            orography_geopotential=orog_da,
+            method=method,
+            config=cfg,
+            chunks={"hybrid": 4},
+            auto_stream=True,
+        )
+        np.testing.assert_array_equal(got["level_index"].values, ref["level_index"].values, err_msg=method)
+        for v in ("pressure", "temperature", "geopotential"):
+            np.testing.assert_allclose(got[v].values, ref[v].values, rtol=1e-10, atol=1e-7, err_msg=f"{method}:{v}")
+
+    # Direct accumulator with mode + orog + config + q
+    acc = fp.StreamingTropopauseAccumulator.hybrid(ak, bk, ps, mode="humidity", orog=orog)
+    assert acc.ncol == ncol
+    for ks, ke in _bottom_up_ranges(nlev, 5):
+        if acc.update(ks, ke, t[ks:ke], q[ks:ke]):
+            break
+    out = acc.finalize(consume=True)
+    assert "geopotential" in out and out["geopotential"].shape == (ncol,)

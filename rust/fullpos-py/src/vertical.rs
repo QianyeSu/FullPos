@@ -1687,7 +1687,7 @@ const TROPOPAUSE_CONFIG_FIELDS: [&str; 9] = [
 ];
 
 #[inline(never)]
-fn tropopause_config_from_opt(
+pub(crate) fn tropopause_config_from_opt(
     py: Python<'_>,
     obj: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<fullpos_vertical::TropopauseConfig> {

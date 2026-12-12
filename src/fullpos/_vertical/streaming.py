@@ -1680,9 +1680,10 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
 
 
 class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndarray]]):
-    """Bottom-up cross-chunk WMO tropopause accumulator with early exit above ``p_min_pa``."""
+    """Bottom-up cross-chunk tropopause accumulator (``wmo``, ``troplev``, ``humidity``) with early exit."""
 
     _rs_cls_name = "StreamingTropopauseAccumulator"
+    _MODE_MAP: dict[str, int] = {"troplev": 0, "simmons": 0, "humidity": 1, "wmo": 2}
 
     @classmethod
     def hybrid(
@@ -1691,29 +1692,51 @@ class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, 
         bk: Any,
         ps: Any,
         *,
-        p_min_pa: float = 5000.0,
-        p_max_pa: float = 50000.0,
+        p_min_pa: float | None = None,
+        p_max_pa: float | None = None,
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
-        lapse_rate: float = 0.002,
+        lapse_rate: float | None = None,
+        mode: int | str = 2,
+        orog: Any = None,
+        config: Any = None,
     ) -> StreamingTropopauseAccumulator:
-        """Construct a bottom-up WMO lapse-rate tropopause (``TROPLEV``) accumulator over ``[p_min_pa, p_max_pa]``."""
+        """Construct a bottom-up tropopause accumulator (``wmo``, ``troplev``, or ``humidity``) with early exit."""
+        from .config import coerce_tropopause_config
+
+        if isinstance(mode, str):
+            norm = mode.strip().lower()
+            if norm not in cls._MODE_MAP:
+                raise ValueError(
+                    f"unsupported tropopause mode {mode!r}; expected 'wmo', 'troplev', or 'humidity'"
+                )
+            mode_id = cls._MODE_MAP[norm]
+        else:
+            mode_id = int(mode)
+
+        orog_flat = _flatten_surface(orog)[0] if orog is not None else None
+        cfg_obj = None if config is None else coerce_tropopause_config(config)
+        cfg_dict = None if cfg_obj is None else cfg_obj.to_dict()
         return cls._from_hybrid(
             ak,
             bk,
             ps,
-            float(p_min_pa),
-            float(p_max_pa),
+            None if p_min_pa is None else float(p_min_pa),
+            None if p_max_pa is None else float(p_max_pa),
             _coerce_const_dict(constants),
             int(input_itemsize),
-            float(lapse_rate),
+            None if lapse_rate is None else float(lapse_rate),
+            mode_id,
+            orog_flat,
+            cfg_dict,
         )
 
-    def update(self, k_start: int, k_stop: int, t: Any) -> bool:
-        """Ingest bottom-up temperature ``t`` [K] over ``[k_start, k_stop)``; returns ``True`` once all columns find a WMO tropopause or cross ``p_min_pa``."""
+    def update(self, k_start: int, k_stop: int, t: Any, q: Any = None) -> bool:
+        """Ingest bottom-up ``t`` [K] and optional ``q`` [kg kg-1] over ``[k_start, k_stop)``."""
         cl = int(k_stop) - int(k_start)
         tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
-        return bool(self._rs.update(int(k_start), int(k_stop), tn))
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        return bool(self._rs.update(int(k_start), int(k_stop), tn, qn))
 
 
 def adjust_vertical_chunk_levels(

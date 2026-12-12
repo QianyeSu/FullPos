@@ -387,13 +387,8 @@ def diagnose_tropopause(
         )
         use_streaming_acc = (
             coord_mode == "hybrid"
-            and norm_method == "wmo"
-            and orog is None
-            and (
-                auto_stream is True
-                or v_chunk_explicit is not None
-                or _has_lazy_vertical_chunks(temperature, vert_dim)
-            )
+            and geopotential is None
+            and should_stream
         )
         if not use_streaming_acc:
             lead_chunks = _auto_lead_chunks_for_budget(
@@ -417,6 +412,11 @@ def diagnose_tropopause(
         fn = _native_vertical_fn("diagnose_tropopause_pressure")
         for selection in selections:
             t_block = temperature.isel(selection) if selection else temperature
+            q_block = (
+                specific_humidity.isel(selection)
+                if (specific_humidity is not None and selection)
+                else specific_humidity
+            )
             block_surf_shape = tuple(t_block.sizes[d] for d in surf_dims)
 
             if use_streaming_acc:
@@ -424,22 +424,30 @@ def diagnose_tropopause(
 
                 assert ps is not None
                 ps_block = _surface_block(ps, selection)
-                p_min_pa = float(cfg_dict["wmo_p_min_pa"]) if cfg_dict else 5000.0
-                p_max_pa = float(cfg_dict["wmo_p_max_pa"]) if cfg_dict else 50000.0
-                lapse_rate = float(cfg_dict["wmo_lapse_rate"]) if cfg_dict else 0.002
+                orog_block = None if orog is None else _surface_block(orog, selection)
                 acc = StreamingTropopauseAccumulator.hybrid(
                     ak,
                     bk,
                     _flatten_surface_columns(ps_block),
-                    p_min_pa=p_min_pa,
-                    p_max_pa=p_max_pa,
                     constants=tc,
                     input_itemsize=out_dtype.itemsize,
-                    lapse_rate=lapse_rate,
+                    mode=mode,
+                    orog=None if orog_block is None else _flatten_surface_columns(orog_block),
+                    config=cfg_dict,
                 )
-                def _fetch_tropo(ks: int, ke: int, _tb: Any = t_block) -> tuple[Any, ...]:
+
+                def _fetch_tropo(
+                    ks: int,
+                    ke: int,
+                    _tb: Any = t_block,
+                    _qb: Any = q_block,
+                ) -> tuple[Any, ...]:
+                    t_s = _view_da_strided_3d(_tb.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0]
+                    if _qb is None:
+                        return (t_s,)
                     return (
-                        _view_da_strided_3d(_tb.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0],
+                        t_s,
+                        _view_da_strided_3d(_qb.isel({vert_dim: slice(ks, ke)}), vert_dim, out_dtype)[0],
                     )
 
                 res = _run_early_exit_hybrid_stream(
@@ -453,13 +461,12 @@ def diagnose_tropopause(
                 lvl_b = np.asarray(res["level_index"], dtype=np.int32).reshape(block_surf_shape)
                 p_b = np.asarray(res["pressure"], dtype=out_dtype).reshape(block_surf_shape)
                 t_b = np.asarray(res["temperature"], dtype=out_dtype).reshape(block_surf_shape)
-                z_b = None
-            else:
-                q_block = (
-                    specific_humidity.isel(selection)
-                    if (specific_humidity is not None and selection)
-                    else specific_humidity
+                z_b = (
+                    np.asarray(res["geopotential"], dtype=out_dtype).reshape(block_surf_shape)
+                    if (want_geop and "geopotential" in res)
+                    else None
                 )
+            else:
                 t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
                 q_flat = None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
                 if coord_mode == "hybrid":
