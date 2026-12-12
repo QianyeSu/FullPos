@@ -1,0 +1,222 @@
+"""Deterministic small-grid streaming memory and budget scaling regression tests."""
+
+from __future__ import annotations
+
+import gc
+import math
+import sys
+import tracemalloc
+
+import numpy as np
+
+sys.dont_write_bytecode = True
+
+
+def _measure_tracemalloc_peak_bytes(fn) -> tuple[object, int]:
+    """Run ``fn()`` under tracemalloc after GC and return ``(result, peak_bytes)``."""
+    gc.collect()
+    tracemalloc.start()
+    try:
+        result = fn()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        gc.collect()
+    return result, peak
+
+
+def test_resolve_slab_chunk_size_scales_monotonically_with_budget() -> None:
+    from fullpos._resource_budget import (
+        PlannerPolicy,
+        ResourceBudget,
+        resolve_slab_chunk_size,
+    )
+
+    policy = PlannerPolicy(
+        slab_min_chunk_bytes=1,
+        slab_target_bytes=512 * 1024 * 1024,
+        slab_budget_fraction=0.25,
+        slab_min_levels=1,
+        slab_max_levels=64,
+    )
+    ncol = 1_843_200
+    nlev = 137
+
+    k_by_mem = [
+        resolve_slab_chunk_size(
+            nlev,
+            ncol,
+            8,
+            budget=ResourceBudget(max_mem=limit, policy=policy),
+        )
+        for limit in ("4 GiB", "2 GiB", "512 MiB", "128 MiB")
+    ]
+    assert all(1 <= k <= 64 for k in k_by_mem)
+    assert k_by_mem[0] >= k_by_mem[1] >= k_by_mem[2] >= k_by_mem[3]
+    assert k_by_mem[0] > k_by_mem[-1]
+
+    # Doubling active fields per level cuts permissible slab depth by ~half.
+    k_scalar = resolve_slab_chunk_size(
+        nlev,
+        ncol,
+        8,
+        n_active_fields=1,
+        budget=ResourceBudget(max_mem="1 GiB", policy=policy),
+    )
+    k_vector = resolve_slab_chunk_size(
+        nlev,
+        ncol,
+        8,
+        n_active_fields=2,
+        budget=ResourceBudget(max_mem="1 GiB", policy=policy),
+    )
+    assert k_vector <= max(1, k_scalar // 2)
+
+    # Bound check against explicit slab_min_levels / slab_max_levels.
+    bounded = PlannerPolicy(
+        slab_min_chunk_bytes=1,
+        slab_target_bytes=512 * 1024 * 1024,
+        slab_budget_fraction=0.25,
+        slab_min_levels=4,
+        slab_max_levels=16,
+    )
+    k_clamped_low = resolve_slab_chunk_size(
+        nlev,
+        ncol,
+        8,
+        budget=ResourceBudget(max_mem="64 MiB", policy=bounded),
+    )
+    k_clamped_high = resolve_slab_chunk_size(
+        nlev,
+        ncol,
+        8,
+        budget=ResourceBudget(max_mem="16 GiB", policy=bounded),
+    )
+    assert 4 <= k_clamped_low <= k_clamped_high <= 16
+
+
+def test_plan_vertical_chunk_levels_shrinks_working_set_under_tight_budget() -> None:
+    from fullpos._vertical.streaming import plan_vertical_chunk_levels
+
+    estimate = {
+        "nlev": 137,
+        "state_bytes": 16 * 1024 * 1024,
+        "per_level_input_bytes": 128 * 1024 * 1024,
+        "tile_scratch_bytes": 8 * 1024 * 1024,
+    }
+    mem_override = {
+        "total_bytes": 128 * 1024**3,
+        "available_bytes": 64 * 1024**3,
+        "logical_cpus": 8,
+    }
+
+    plans = [
+        plan_vertical_chunk_levels(
+            None,
+            task_count=1,
+            threads_per_worker=2,
+            max_mem=limit,
+            prefetch_buffers=1,
+            clamp_low_ram=False,
+            mem_info_override=mem_override,
+            _memory_estimate=estimate,
+        )
+        for limit in ("8 GiB", "2 GiB", "512 MiB")
+    ]
+    levels = [int(p.vertical_chunk_levels or 1) for p in plans]
+    rss_est = [int(p.estimated_total_rss_bytes) for p in plans]
+
+    assert levels[0] >= levels[1] >= levels[2]
+    assert levels[0] > levels[2]
+    assert rss_est[0] >= rss_est[1] >= rss_est[2]
+    assert rss_est[0] > rss_est[2]
+
+
+def test_spectral_slab_iterator_bounds_per_slab_and_tracemalloc_peak() -> None:
+    import fullpos as fp
+
+    ntrunc = 15
+    nspec2 = (ntrunc + 1) * (ntrunc + 2)
+    nfld = 48
+    rng = np.random.default_rng(126)
+    coeffs = rng.normal(0.0, 1.0, size=(nfld, nspec2)).astype(np.float64) * 1e-3
+
+    def _run_slabs(chunk_size: int) -> tuple[float, int, list[int]]:
+        total_sq = 0.0
+        max_bytes = 0
+        depths: list[int] = []
+        for k_start, k_stop, slab in fp.iter_spectral_synthesis_slabs(
+            coeffs,
+            grid="O32",
+            ntrunc=ntrunc,
+            axis=-1,
+            chunk_size=chunk_size,
+            reuse_buffer=True,
+            num_threads=1,
+        ):
+            depths.append(k_stop - k_start)
+            assert slab.shape[0] == k_stop - k_start
+            max_bytes = max(max_bytes, int(slab.nbytes))
+            total_sq += float(np.sum(slab * slab))
+        return total_sq, max_bytes, depths
+
+    (sum_small, bytes_small, depths_small), peak_small = _measure_tracemalloc_peak_bytes(
+        lambda: _run_slabs(4)
+    )
+    (sum_large, bytes_large, depths_large), peak_large = _measure_tracemalloc_peak_bytes(
+        lambda: _run_slabs(24)
+    )
+
+    assert math.isclose(sum_small, sum_large, rel_tol=1e-12, abs_tol=1e-12)
+    assert all(d <= 4 for d in depths_small)
+    assert max(depths_large) == 24
+    assert bytes_small <= bytes_large // 4
+    assert peak_small < peak_large
+
+
+def test_streaming_column_integral_chunked_bounds_peak_and_matches_monolithic() -> None:
+    import fullpos as fp
+
+    nlev = 48
+    ncol = 4096
+    ak = np.linspace(0.0, 10_000.0, nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64) ** 1.4
+    ps = np.full(ncol, 101_325.0, dtype=np.float64)
+
+    col_phase = np.linspace(0.0, 2.0 * math.pi, ncol, dtype=np.float64)
+    lev_phase = np.linspace(0.1, 1.7, nlev, dtype=np.float64)
+
+    def _run_monolithic() -> np.ndarray:
+        full_field = np.sin(col_phase[None, :] + lev_phase[:, None]) + 2.0
+        return fp.column_integral(
+            full_field,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=ps,
+            axis=0,
+            num_threads=1,
+        )
+
+    full_field_nbytes = nlev * ncol * 8
+    chunk_depth = 4
+
+    def _run_chunked() -> tuple[np.ndarray, int]:
+        acc = fp.StreamingColumnIntegralAccumulator.hybrid(
+            "generic", ak, bk, ps, vertical_axis=0
+        )
+        max_chunk_nbytes = 0
+        for k_start in range(0, nlev, chunk_depth):
+            k_stop = min(nlev, k_start + chunk_depth)
+            chunk = np.sin(col_phase[None, :] + lev_phase[k_start:k_stop, None]) + 2.0
+            max_chunk_nbytes = max(max_chunk_nbytes, int(chunk.nbytes))
+            acc.update_scalar(k_start, k_stop, chunk)
+            del chunk
+        return acc.finalize(), max_chunk_nbytes
+
+    ref_out, mono_peak = _measure_tracemalloc_peak_bytes(_run_monolithic)
+    (stream_out, max_chunk_bytes), stream_peak = _measure_tracemalloc_peak_bytes(
+        _run_chunked
+    )
+
+    np.testing.assert_allclose(stream_out, ref_out, rtol=1e-12, atol=1e-12)
+    assert max_chunk_bytes <= full_field_nbytes // (nlev // chunk_depth)
+    assert stream_peak < mono_peak
