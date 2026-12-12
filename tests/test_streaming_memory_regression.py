@@ -220,3 +220,115 @@ def test_streaming_column_integral_chunked_bounds_peak_and_matches_monolithic() 
     np.testing.assert_allclose(stream_out, ref_out, rtol=1e-12, atol=1e-12)
     assert max_chunk_bytes <= full_field_nbytes // (nlev // chunk_depth)
     assert stream_peak < mono_peak
+
+
+def test_ptype_auto_streams_under_tight_resource_budget_via_planner(monkeypatch) -> None:
+    import importlib
+
+    import pytest
+
+    xr = pytest.importorskip("xarray")
+    from fullpos._resource_budget import PlannerPolicy, ResourceBudget, resource_budget
+
+    vs = importlib.import_module("fullpos._vertical.streaming")
+    vw = importlib.import_module("fullpos._vertical.weather")
+
+    nlev, ny, nx = 16, 4, 4
+    ak = np.zeros(nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    t_3d = np.full((nlev, ny, nx), 270.0, dtype=np.float64)
+    sp_2d = np.full((ny, nx), 100_000.0, dtype=np.float64)
+    t_da = xr.DataArray(t_3d, dims=("hybrid", "y", "x"))
+    sp_da = xr.DataArray(sp_2d, dims=("y", "x"))
+
+    assert not vw._resolve_eager_streaming_plan(
+        t_3d.shape, axis=0, itemsize=8, chunks=None, auto_stream=None, n_3d_fields=1, name="diagnose_precipitation_type"
+    )[0]
+    assert not vw._resolve_vertical_streaming_plan(
+        t_da, vdim="hybrid", chunks=None, auto_stream=None, n_3d_fields=1, name="diagnose_precipitation_type"
+    )[0]
+
+    calls: list[str] = []
+
+    class _FakeAcc:
+        @classmethod
+        def hybrid(cls, *args, **kwargs):
+            return cls()
+
+    def _fake_fn(arr, *a, axis=0, **kw):
+        norm_ax = axis % arr.ndim
+        return np.zeros(arr.shape[:norm_ax] + arr.shape[norm_ax + 1 :], dtype=np.int32)
+
+    monkeypatch.setattr(vw, "_native_fn", lambda name: _fake_fn)
+    monkeypatch.setattr(vs, "StreamingPrecipitationTypeAccumulator", _FakeAcc)
+
+    def _fake_stream(acc, *, nlev: int, **kwargs):
+        calls.append("stream")
+        return np.ones(ny * nx, dtype=np.float64)
+
+    monkeypatch.setattr(vw, "_run_early_exit_hybrid_stream", _fake_stream)
+
+    tight = ResourceBudget(
+        max_mem=4096,
+        policy=PlannerPolicy(slab_min_chunk_bytes=1, slab_budget_fraction=0.25, high_watermark_ratio=0.25),
+    )
+    with resource_budget(tight):
+        out_np = vw.diagnose_precipitation_type(t_3d, ak=ak, bk=bk, surface_pressure=sp_2d, axis=0, use_wet_bulb=False)
+        out_xr = vw.diagnose_precipitation_type(t_da, hybrid_coefficients=(ak, bk), surface_pressure=sp_da, use_wet_bulb=False)
+        out_off = vw.diagnose_precipitation_type(t_3d, ak=ak, bk=bk, surface_pressure=sp_2d, axis=0, auto_stream=False, use_wet_bulb=False)
+
+    assert calls == ["stream", "stream"]
+    assert np.all(out_np == 1) and np.all(out_xr.values == 1) and np.all(out_off == 0)
+
+
+def test_wind_gust_3d_broadcasts_scalar_surface_options(monkeypatch) -> None:
+    import importlib
+
+    import pytest
+
+    xr = pytest.importorskip("xarray")
+
+    vs = importlib.import_module("fullpos._vertical.streaming")
+    vw = importlib.import_module("fullpos._vertical.weather")
+
+    captured: list[tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]] = []
+
+    class _FakeGustAcc:
+        @classmethod
+        def hybrid(cls, ak, bk, ps, u10, v10, **kwargs):
+            captured.append((ps, u10, kwargs.get("roughness_length"), kwargs.get("convective_precip")))
+            return cls()
+
+    monkeypatch.setattr(vw, "_native_fn", lambda name: lambda *a, **kw: None)
+    monkeypatch.setattr(vs, "StreamingWindGustAccumulator", _FakeGustAcc)
+    monkeypatch.setattr(vw, "_run_early_exit_hybrid_stream", lambda acc, **kw: np.full(12, 9.0))
+
+    nlev, ny, nx = 4, 3, 4
+    ak = np.zeros(nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    u = np.full((nlev, ny, nx), 10.0, dtype=np.float64)
+    v = np.full((nlev, ny, nx), 2.0, dtype=np.float64)
+    sp = np.full((ny, nx), 100_000.0, dtype=np.float64)
+    u10 = np.full((ny, nx), 6.0, dtype=np.float64)
+
+    out_np = vw.diagnose_wind_gust(
+        u10, u=u, v=v, ak=ak, bk=bk, surface_pressure=sp, axis=0, roughness_length=0.05, convective_precip=5e-4, auto_stream=True
+    )
+    ds = xr.Dataset(
+        {
+            "u": xr.DataArray(u, dims=("hybrid", "y", "x")),
+            "v": xr.DataArray(v, dims=("hybrid", "y", "x")),
+            "u10": xr.DataArray(u10, dims=("y", "x")),
+            "sp": xr.DataArray(sp, dims=("y", "x")),
+            "hyai": xr.DataArray(ak, dims=("nhalf",)),
+            "hybi": xr.DataArray(bk, dims=("nhalf",)),
+        }
+    )
+    out_xr = vw.diagnose_wind_gust(ds, roughness_length=0.05, convective_precip=5e-4, auto_stream=True)
+
+    assert out_np.shape == (ny, nx) and out_xr.shape == (ny, nx)
+    assert len(captured) == 2
+    for ps_f, u10_f, z0_f, cp_f in captured:
+        assert ps_f.shape == (ny * nx,) and u10_f.shape == (ny * nx,)
+        assert z0_f is not None and z0_f.shape == (ny * nx,) and np.allclose(z0_f, 0.05)
+        assert cp_f is not None and cp_f.shape == (ny * nx,) and np.allclose(cp_f, 5e-4)

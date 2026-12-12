@@ -20,10 +20,9 @@ from ..native import add_native_runtime_dir
 from .column_integral import (
     _auto_lead_chunks_for_budget,
     _budget_ctx,
-    _lazy_lead_chunks,
     _flatten_surface,
-    _has_lazy_vertical_chunks,
     _iter_contiguous_col_slices,
+    _lazy_lead_chunks,
     _leading_chunk_selections,
     _prod,
     _resolve_col_batch_size,
@@ -829,6 +828,63 @@ def _slice_axis_batch(
     return np.broadcast_to(arr, other_shape)[nd_sel]
 
 
+def _build_wind_gust_accumulator(
+    ak: Any,
+    bk: Any,
+    sp: Any,
+    u10: Any,
+    v10: Any,
+    *,
+    target_shape: tuple[int, ...],
+    input_itemsize: int,
+    u_star: Any,
+    roughness_length: Any,
+    obukhov_length: Any,
+    t2m: Any,
+    t_skin: Any,
+    convective_precip: Any,
+    c_ugn: float,
+    c_conv: float,
+    pbl_height: float,
+    default_roughness: float,
+    conv_precip_threshold: float,
+    conv_precip_scale: float,
+    constants: Any,
+    von_karman: float,
+) -> Any:
+    from .streaming import StreamingWindGustAccumulator
+
+    sp_flat = _flatten_surface(sp, target_shape=target_shape)
+    u10_flat = _flatten_surface(u10, target_shape=target_shape)
+    v10_flat = (
+        np.zeros_like(u10_flat, dtype=np.float64)
+        if v10 is None
+        else _flatten_surface(v10, target_shape=target_shape)
+    )
+    return StreamingWindGustAccumulator.hybrid(
+        ak,
+        bk,
+        sp_flat,
+        u10_flat,
+        v10_flat,
+        c_conv=float(c_conv),
+        input_itemsize=input_itemsize,
+        u_star=_flatten_surface(u_star, target_shape=target_shape),
+        roughness_length=_flatten_surface(roughness_length, target_shape=target_shape),
+        obukhov_length=_flatten_surface(obukhov_length, target_shape=target_shape),
+        t2m=_flatten_surface(t2m, target_shape=target_shape),
+        t_skin=_flatten_surface(t_skin, target_shape=target_shape),
+        convective_precip=_flatten_surface(convective_precip, target_shape=target_shape),
+        c_ugn=float(c_ugn),
+        pbl_height=float(pbl_height),
+        default_roughness=float(default_roughness),
+        conv_precip_threshold=float(conv_precip_threshold),
+        conv_precip_scale=float(conv_precip_scale),
+        constants=constants,
+        von_karman=float(von_karman),
+    )
+
+
 def diagnose_wind_gust(
     u10: Any,
     v10: Any = None,
@@ -940,8 +996,6 @@ def diagnose_wind_gust(
             )
 
         if u_in is not None and v_in is not None and u8_in is None and v8_in is None and u9_in is None and v9_in is None:
-            from .streaming import StreamingWindGustAccumulator
-
             if is_dataarray(u_in) and is_dataarray(v_in):
                 vdim = _detect_vertical_dim(u_in, dim)
                 u_dims = tuple(str(d) for d in u_in.dims)
@@ -996,29 +1050,23 @@ def diagnose_wind_gust(
                         if (is_dataarray(v_blk_da) and selection)
                         else v_blk_da
                     )
-                    sp_blk = _slice_weather_obj(sp_obj, selection, u_dims, vdim)
-                    u10_blk = _slice_weather_obj(u10_obj, selection, u_dims, vdim)
-                    v10_blk = _slice_weather_obj(v10_obj, selection, u_dims, vdim)
-                    v10_flat = (
-                        np.zeros_like(_flatten_surface(u10_blk), dtype=work_dtype)
-                        if v10_blk is None
-                        else _flatten_surface(v10_blk)
-                    )
-                    acc = StreamingWindGustAccumulator.hybrid(
+                    b_shape = tuple(u_blk.sizes[d] for d in surf_dims)
+                    acc = _build_wind_gust_accumulator(
                         ak_np,
                         bk_np,
-                        _flatten_surface(sp_blk),
-                        _flatten_surface(u10_blk),
-                        v10_flat,
-                        c_conv=float(c_conv),
+                        _slice_weather_obj(sp_obj, selection, u_dims, vdim),
+                        _slice_weather_obj(u10_obj, selection, u_dims, vdim),
+                        _slice_weather_obj(v10_obj, selection, u_dims, vdim),
+                        target_shape=b_shape,
                         input_itemsize=work_dtype.itemsize,
-                        u_star=_flatten_surface(_slice_weather_obj(ust_obj, selection, u_dims, vdim)),
-                        roughness_length=_flatten_surface(_slice_weather_obj(z0_obj, selection, u_dims, vdim)),
-                        obukhov_length=_flatten_surface(_slice_weather_obj(ob_obj, selection, u_dims, vdim)),
-                        t2m=_flatten_surface(_slice_weather_obj(t2_obj, selection, u_dims, vdim)),
-                        t_skin=_flatten_surface(_slice_weather_obj(ts_obj, selection, u_dims, vdim)),
-                        convective_precip=_flatten_surface(_slice_weather_obj(cp_obj, selection, u_dims, vdim)),
+                        u_star=_slice_weather_obj(ust_obj, selection, u_dims, vdim),
+                        roughness_length=_slice_weather_obj(z0_obj, selection, u_dims, vdim),
+                        obukhov_length=_slice_weather_obj(ob_obj, selection, u_dims, vdim),
+                        t2m=_slice_weather_obj(t2_obj, selection, u_dims, vdim),
+                        t_skin=_slice_weather_obj(ts_obj, selection, u_dims, vdim),
+                        convective_precip=_slice_weather_obj(cp_obj, selection, u_dims, vdim),
                         c_ugn=float(c_ugn),
+                        c_conv=float(c_conv),
                         pbl_height=float(pbl_height),
                         default_roughness=float(default_roughness),
                         conv_precip_threshold=float(conv_precip_threshold),
@@ -1040,7 +1088,6 @@ def diagnose_wind_gust(
                         storage_chunk_levels=storage_chunk_levels,
                         fetch_fn=_fetch_wg,
                     )
-                    b_shape = tuple(u_blk.sizes[d] for d in surf_dims)
                     arr_b = np.asarray(res_b, dtype=work_dtype).reshape(b_shape)
                     if out is None:
                         out = arr_b
@@ -1090,7 +1137,6 @@ def diagnose_wind_gust(
             other_shape = outer_shape + inner_shape
             work_dtype = np.dtype(np.float32) if u_arr.dtype == np.float32 else np.dtype(np.float64)
             u10_arr = np.asarray(u10_in)
-            v10_arr = np.zeros_like(u10_arr) if v10_in is None else np.asarray(v10_in)
             _, v_chunk_explicit = _resolve_eager_streaming_plan(
                 u_arr.shape,
                 axis=norm_ax,
@@ -1100,21 +1146,22 @@ def diagnose_wind_gust(
                 n_3d_fields=2,
                 name="diagnose_wind_gust",
             )
-            acc = StreamingWindGustAccumulator.hybrid(
+            acc = _build_wind_gust_accumulator(
                 ak_np,
                 bk_np,
-                np.ascontiguousarray(sp_np, dtype=np.float64).reshape(-1),
-                np.ascontiguousarray(u10_arr, dtype=np.float64).reshape(-1),
-                np.ascontiguousarray(v10_arr, dtype=np.float64).reshape(-1),
-                c_conv=float(c_conv),
+                sp_np,
+                u10_arr,
+                None if v10_in is None else np.asarray(v10_in),
+                target_shape=other_shape,
                 input_itemsize=work_dtype.itemsize,
-                u_star=_flatten_surface(ust_in),
-                roughness_length=_flatten_surface(z0_in),
-                obukhov_length=_flatten_surface(ob_in),
-                t2m=_flatten_surface(t2_in),
-                t_skin=_flatten_surface(ts_in),
-                convective_precip=_flatten_surface(cp_in),
+                u_star=ust_in,
+                roughness_length=z0_in,
+                obukhov_length=ob_in,
+                t2m=t2_in,
+                t_skin=ts_in,
+                convective_precip=cp_in,
                 c_ugn=float(c_ugn),
+                c_conv=float(c_conv),
                 pbl_height=float(pbl_height),
                 default_roughness=float(default_roughness),
                 conv_precip_threshold=float(conv_precip_threshold),
@@ -1407,26 +1454,16 @@ def diagnose_precipitation_type(
         ax = _resolve_axis(t_arr, axis, nlev_hint)
         norm_ax = ax % t_arr.ndim
         in_dtype = np.dtype(np.float32) if t_arr.dtype == np.float32 else np.dtype(np.float64)
-        explicit_v_stream = (
-            auto_stream is True
-            or isinstance(chunks, int)
-            or (isinstance(chunks, Mapping) and (norm_ax in chunks or axis in chunks))
-        )
-        _, v_chunk_explicit = _resolve_eager_streaming_plan(
+        should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             t_arr.shape,
             axis=norm_ax,
             itemsize=in_dtype.itemsize,
             chunks=chunks,
             auto_stream=auto_stream,
-            n_3d_fields=1 + int(q_np is not None),
+            n_3d_fields=1 + int(q_np is not None and use_wet_bulb),
             name="diagnose_precipitation_type",
         )
-        if (
-            explicit_v_stream
-            and ak_np is not None
-            and bk_np is not None
-            and sp_np is not None
-        ):
+        if should_stream and ak_np is not None and bk_np is not None and sp_np is not None:
             from .streaming import StreamingPrecipitationTypeAccumulator
 
             other_shape = t_arr.shape[:norm_ax] + t_arr.shape[norm_ax + 1 :]
@@ -1565,22 +1602,18 @@ def _ptype(
     )
 
     in_dtype = np.dtype(np.float32) if t_da.dtype == np.float32 else np.dtype(np.float64)
-    n_3d = 1 + int(q_obj is not None)
-    _, v_chunk_explicit, lead_chunks, storage_chunk_levels = _resolve_vertical_streaming_plan(
-        t_da,
-        vdim=vdim,
-        chunks=chunks,
-        auto_stream=auto_stream,
-        n_3d_fields=n_3d,
-        name="diagnose_precipitation_type",
+    n_3d = 1 + int(q_obj is not None and use_wet_bulb)
+    should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
+        _resolve_vertical_streaming_plan(
+            t_da,
+            vdim=vdim,
+            chunks=chunks,
+            auto_stream=auto_stream,
+            n_3d_fields=n_3d,
+            name="diagnose_precipitation_type",
+        )
     )
-    explicit_v_stream = (
-        auto_stream is True
-        or isinstance(chunks, int)
-        or (isinstance(chunks, Mapping) and vdim in chunks)
-        or _has_lazy_vertical_chunks(t_da, vdim)
-    )
-    use_streaming_acc = coord_mode == "hybrid" and explicit_v_stream
+    use_streaming_acc = coord_mode == "hybrid" and should_stream
     lead_chunks = _resolve_weather_lead_chunks(
         t_da,
         vdim=vdim,
