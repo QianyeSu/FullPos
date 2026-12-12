@@ -353,7 +353,7 @@ def _extract_subarea_reduced_gg(da: xr.DataArray, dim_1d: str) -> dict[str, Any]
     }
 
 
-def _describe_grid_for_numpy(
+def _describe_grid(
     *,
     grid=None,
     lats=None,
@@ -498,7 +498,7 @@ def _describe_da(
     dims: tuple[str, str] | str | None = None,
 ) -> dict[str, Any]:
     if grid is not None or lats is not None or lons is not None or pl is not None:
-        spec = _describe_grid_for_numpy(
+        spec = _describe_grid(
             grid=grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x
         )
         if spec["kind"] == "ambiguous_1d":
@@ -1686,7 +1686,7 @@ def crop_area(
     area_tuple = _parse_area(area)
 
     if _is_grid_object(obj):
-        spec = _describe_grid_for_numpy(grid=obj, periodic_x=periodic_x)
+        spec = _describe_grid(grid=obj, periodic_x=periodic_x)
         shape = (
             (int(spec["lats_1d"].size), int(spec["lons_1d"].size))
             if spec["kind"] in {"regular_ll", "regular_gg"}
@@ -1896,7 +1896,7 @@ def crop_area(
         return xr_mod.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
     arr = obj if is_dask_array(obj) else np.asarray(obj)
-    spec = _describe_grid_for_numpy(
+    spec = _describe_grid(
         grid=eff_grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x
     )
     need_coords = bool(return_coords or return_grid)
@@ -2638,7 +2638,7 @@ def shift_longitude(
         return xr_mod.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
     arr = obj if is_dask_array(obj) else np.asarray(obj)
-    spec = _describe_grid_for_numpy(
+    spec = _describe_grid(
         grid=eff_grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x
     )
     need_coords = bool(return_coords or return_grid)

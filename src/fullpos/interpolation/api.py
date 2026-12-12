@@ -543,7 +543,7 @@ def _regrid_impl(
     **method_kwargs: Any,
 ) -> Any:
     if is_xarray(obj) and _is_dask_xarray(obj):
-        return _regrid_dask_xarray(
+        return _regrid_chunked(
             obj,
             source_grid=source_grid,
             target_grid=target_grid,
@@ -1523,7 +1523,7 @@ def _regular_ll_history(*, source_grid, target_name: str, method: str) -> str:
     )
 
 
-def _regrid_dask_xarray(
+def _regrid_chunked(
     obj,
     *,
     source_grid,

@@ -382,7 +382,7 @@ def _extend_array(
     chunk_size: int | Literal["auto"] | None,
     num_threads: int | None,
 ) -> Any:
-    def _run_np(arr_in: np.ndarray) -> np.ndarray:
+    def _run_block(arr_in: np.ndarray) -> np.ndarray:
         return _run_ezone_numpy_slabbed(
             arr_in,
             out_shape_2d=(ny_ext, nx_ext),
@@ -407,9 +407,9 @@ def _extend_array(
             op_shape_2d=(ny_ext, nx_ext),
             chunk_size=chunk_size,
             op_name="lam_extend_ezone",
-            blk_fn=lambda blk: _run_np(np.asarray(blk)),
+            blk_fn=lambda blk: _run_block(np.asarray(blk)),
         )
-    return _run_np(np.asarray(values))
+    return _run_block(np.asarray(values))
 
 
 def _crop_array(
@@ -430,7 +430,7 @@ def _crop_array(
             f"C+I region ({ny_ci}, {nx_ci}) at offset ({oy}, {ox}) exceeds extended shape ({ny_ext}, {nx_ext})"
         )
 
-    def _run_np(arr_in: np.ndarray) -> np.ndarray:
+    def _run_block(arr_in: np.ndarray) -> np.ndarray:
         return _run_ezone_numpy_slabbed(
             arr_in,
             out_shape_2d=(ny_ci, nx_ci),
@@ -454,9 +454,9 @@ def _crop_array(
             op_shape_2d=(ny_ext, nx_ext),
             chunk_size=chunk_size,
             op_name="lam_crop_ci_domain",
-            blk_fn=lambda blk: _run_np(np.asarray(blk)),
+            blk_fn=lambda blk: _run_block(np.asarray(blk)),
         )
-    return _run_np(np.asarray(values))
+    return _run_block(np.asarray(values))
 
 
 @overload

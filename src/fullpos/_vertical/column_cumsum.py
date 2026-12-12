@@ -809,16 +809,16 @@ class StreamingColumnCumsumAccumulator:
         other_shape = self._outer_shape + self._inner_shape
         ncol = self._n_outer * self._n_inner
 
-        def _unwrap_xr(v):
+        def _unwrap(v):
             if v is not None and is_dataarray(v):
                 return np.asarray(v.values)
             return v
 
-        sp_val = _unwrap_xr(surface_pressure)
-        pt_val = _unwrap_xr(p_top)
-        pb_val = _unwrap_xr(p_bottom)
-        p_val = _unwrap_xr(pressure)
-        ph_val = _unwrap_xr(half_pressures)
+        sp_val = _unwrap(surface_pressure)
+        pt_val = _unwrap(p_top)
+        pb_val = _unwrap(p_bottom)
+        p_val = _unwrap(pressure)
+        ph_val = _unwrap(half_pressures)
 
         mode_count = sum(x is not None for x in (p_val, ph_val, hybrid_coefficients))
         if mode_count != 1:

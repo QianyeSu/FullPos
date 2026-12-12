@@ -443,7 +443,7 @@ def diagnose_freezing_level(
             g_val=g_val,
         )
         with _budget_ctx(max_mem), scoped_threads(num_threads):
-            return _freezing_level_xarray(
+            return _freezing_level(
                 t_da,
                 vdim=vdim,
                 pressure=pressure,
@@ -475,7 +475,7 @@ def diagnose_freezing_level(
             g_val=g_val,
         )
         with _budget_ctx(max_mem), scoped_threads(num_threads):
-            return _freezing_level_xarray(
+            return _freezing_level(
                 temperature,
                 vdim=vdim,
                 pressure=pressure,
@@ -595,7 +595,7 @@ def diagnose_freezing_level(
     }
 
 
-def _freezing_level_xarray(
+def _freezing_level(
     t_da: Any,
     *,
     vdim: str,
@@ -1280,7 +1280,7 @@ def diagnose_precipitation_type(
             q_da = _pick_var(ds, specific_humidity, ("q", "specific_humidity", "hus"), require_dim=vdim)
             ts_da = _pick_var(ds, t_sfc, ("t2m", "2t", "t_sfc", "skt", "ts"))
             pr_da = _pick_var(ds, precip, ("tp", "precip", "pr"))
-            return _ptype_xarray(
+            return _ptype(
                 t_da,
                 vdim=vdim,
                 pressure=pressure,
@@ -1306,7 +1306,7 @@ def diagnose_precipitation_type(
         if is_dataarray(temperature):
             xr = import_xarray()
             vdim = _detect_vertical_dim(temperature, dim)
-            return _ptype_xarray(
+            return _ptype(
                 temperature,
                 vdim=vdim,
                 pressure=pressure,
@@ -1451,7 +1451,7 @@ def diagnose_precipitation_type(
         )
 
 
-def _ptype_xarray(
+def _ptype(
     t_da: Any,
     *,
     vdim: str,
@@ -1668,7 +1668,7 @@ def diagnose_cloud_base(
                 vert_dim=vdim,
                 g_val=g_val,
             )
-            return _cloud_base_xarray(
+            return _cloud_base(
                 cc_da,
                 vdim=vdim,
                 pressure=pressure,
@@ -1701,7 +1701,7 @@ def diagnose_cloud_base(
                 orography_geopotential=orography_geopotential,
                 g_val=g_val,
             )
-            return _cloud_base_xarray(
+            return _cloud_base(
                 cloud_cover,
                 vdim=vdim,
                 pressure=pressure,
@@ -1910,7 +1910,7 @@ def diagnose_cloud_base(
     return out
 
 
-def _cloud_base_xarray(
+def _cloud_base(
     cc_da: Any,
     *,
     vdim: str,

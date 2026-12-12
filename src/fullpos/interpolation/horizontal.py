@@ -459,7 +459,7 @@ def horizontal_interpolate(
             missing_mode=policy,
             pre_resolved_source=validated_sources,
         )
-    return _horizontal_interpolate_numpy(
+    return _horizontal_interpolate(
         values,
         source_grid=source_grid,
         source_pl=source_pl,
@@ -1067,7 +1067,7 @@ def _build_horizontal_slab_runner(
     return _run_slab
 
 
-def _horizontal_interpolate_numpy(
+def _horizontal_interpolate(
     values,
     *,
     source_grid,

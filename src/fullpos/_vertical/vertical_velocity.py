@@ -97,7 +97,7 @@ def _resolve_grid_for_vvel(grid: Any, reference_da: Any = None):
     raise ValueError("grid is required when computing divergence or gradients from (u, v)")
 
 
-def _find_horiz_axes_numpy(
+def _find_horiz_axes(
     shape: tuple[int, ...],
     v_axis: int,
     horiz_shape: tuple[int, ...],
@@ -136,7 +136,7 @@ def _find_horiz_dims_da(
     )
 
 
-def _compute_divergence_from_uv_numpy(
+def _compute_divergence_from_uv(
     u_arr: np.ndarray,
     v_arr: np.ndarray,
     *,
@@ -228,7 +228,7 @@ def _compute_divergence_from_uv_da(
     return nabla_divergence(u_da, v_da, grid=grid_obj, axis=axis_arg, keep_attrs=keep_attrs)
 
 
-def _compute_u_grad_lnps_numpy(
+def _compute_u_grad_lnps(
     u_arr: np.ndarray,
     v_arr: np.ndarray,
     ps_field: Any,
@@ -763,12 +763,12 @@ def _vertical_velocity_impl(
 
     if div is None:
         assert grid_obj is not None
-        h_axes = _find_horiz_axes_numpy(u_arr.shape, norm_axis, _grid_horiz_shape(grid_obj))
-        div_arr = _compute_divergence_from_uv_numpy(
+        h_axes = _find_horiz_axes(u_arr.shape, norm_axis, _grid_horiz_shape(grid_obj))
+        div_arr = _compute_divergence_from_uv(
             u_arr, v_arr, grid_obj=grid_obj, h_axes=h_axes, ntrunc=ntrunc
         )
         if u_grad_lnps is None and hybrid_coefficients is not None and surface_pressure is not None:
-            u_grad_lnps, _ = _compute_u_grad_lnps_numpy(
+            u_grad_lnps, _ = _compute_u_grad_lnps(
                 u_arr, v_arr, surface_pressure, grid_obj=grid_obj, v_axis=norm_axis, h_axes=h_axes
             )
     else:
@@ -776,8 +776,8 @@ def _vertical_velocity_impl(
             u_arr = np.asarray(u)
             v_arr = np.asarray(v)
             norm_v = axis + u_arr.ndim if axis < 0 else axis
-            h_axes = _find_horiz_axes_numpy(u_arr.shape, norm_v, _grid_horiz_shape(grid_obj))
-            u_grad_lnps, _ = _compute_u_grad_lnps_numpy(
+            h_axes = _find_horiz_axes(u_arr.shape, norm_v, _grid_horiz_shape(grid_obj))
+            u_grad_lnps, _ = _compute_u_grad_lnps(
                 u_arr, v_arr, surface_pressure, grid_obj=grid_obj, v_axis=norm_v, h_axes=h_axes
             )
 
@@ -1060,7 +1060,7 @@ class StreamingVerticalVelocityAccumulator:
         self._grid = parse_grid(grid) if grid is not None else None
         self._ntrunc = ntrunc
         self._h_axes = (
-            _find_horiz_axes_numpy(shape_t, norm_axis, _grid_horiz_shape(self._grid))
+            _find_horiz_axes(shape_t, norm_axis, _grid_horiz_shape(self._grid))
             if self._grid is not None
             else None
         )
@@ -1070,16 +1070,16 @@ class StreamingVerticalVelocityAccumulator:
         other_shape = self._outer_shape + self._inner_shape
         ncol = self._n_outer * self._n_inner
 
-        def _unwrap_xr(v):
+        def _unwrap(v):
             if v is not None and is_dataarray(v):
                 return np.asarray(v.values)
             return v
 
-        sp_val = _unwrap_xr(surface_pressure)
+        sp_val = _unwrap(surface_pressure)
         self._ps_raw = None if sp_val is None else np.asarray(sp_val, dtype=np.float64)
-        dt_val = _unwrap_xr(dlnps_dt)
-        p_val = _unwrap_xr(pressure)
-        ph_val = _unwrap_xr(half_pressures)
+        dt_val = _unwrap(dlnps_dt)
+        p_val = _unwrap(pressure)
+        ph_val = _unwrap(half_pressures)
 
         mode_count = sum(x is not None for x in (p_val, ph_val, hybrid_coefficients))
         if mode_count != 1:
@@ -1187,11 +1187,11 @@ class StreamingVerticalVelocityAccumulator:
                 raise ValueError("grid must be passed to StreamingVerticalVelocityAccumulator when passing (u_chunk, v_chunk)")
             u_raw = np.asarray(u_chunk.values if is_dataarray(u_chunk) else u_chunk)
             v_raw = np.asarray(v_chunk.values if is_dataarray(v_chunk) else v_chunk)
-            div_nd = _compute_divergence_from_uv_numpy(
+            div_nd = _compute_divergence_from_uv(
                 u_raw, v_raw, grid_obj=self._grid, h_axes=self._h_axes, ntrunc=self._ntrunc
             )
             if u_grad_lnps_chunk is None and self._is_hybrid and self._ps_raw is not None:
-                ug_nd, self._lnps_grad_cached = _compute_u_grad_lnps_numpy(
+                ug_nd, self._lnps_grad_cached = _compute_u_grad_lnps(
                     u_raw,
                     v_raw,
                     self._ps_raw,

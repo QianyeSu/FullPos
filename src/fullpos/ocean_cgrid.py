@@ -667,7 +667,7 @@ def _prepare_uv_data(
 ) -> tuple[Any, Any, tuple[int, ...], tuple[int, ...] | None, np.dtype, bool]:
     has_dask = is_dask_array(u) or is_dask_array(v)
     if not has_dask:
-        u_m, v_m, leading_shape, moved_back, work_dtype = _prepare_uv_numpy(u, v, shape, axis)
+        u_m, v_m, leading_shape, moved_back, work_dtype = _prepare_uv(u, v, shape, axis)
         return u_m, v_m, leading_shape, moved_back, work_dtype, False
 
     import dask.array as dask_da
@@ -698,7 +698,7 @@ def _prepare_uv_data(
     return u_m, v_m, leading_shape, moved_back, work_dtype, True
 
 
-def _prepare_uv_numpy(
+def _prepare_uv(
     u: Any,
     v: Any,
     shape: tuple[int, int],
@@ -758,7 +758,7 @@ def _prepare_e3_data(
             if moved.shape == leading_shape + shape:
                 return moved
         raise ValueError(f"{name} shape {arr_d.shape} must match {shape} or {leading_shape + shape}")
-    return _prepare_e3_numpy(
+    return _prepare_e3(
         e3,
         shape=shape,
         leading_shape=leading_shape,
@@ -887,7 +887,7 @@ def _move_dask_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tupl
     return _move_horizontal_from_end(arr, tgt_shape, moved_back, n_h)
 
 
-def _prepare_e3_numpy(
+def _prepare_e3(
     e3: Any,
     *,
     shape: tuple[int, int],

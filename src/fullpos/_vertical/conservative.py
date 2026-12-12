@@ -393,7 +393,7 @@ def _resolve_numpy_remap_stream_plan(
     )
 
 
-def _remap_numpy(
+def _remap_array(
     values: np.ndarray,
     *,
     source_half_pressures,
@@ -1068,7 +1068,7 @@ def _remap_dataarray(
     return xr_mod.DataArray(out_values, dims=out_dims, coords=coords, attrs=attrs, name=obj.name)
 
 
-def _remap_xarray(
+def _remap_field(
     values,
     *,
     source_half_pressures,
@@ -1430,7 +1430,7 @@ def vertical_conservative_remap(
 
     with scoped_threads(num_threads):
         if is_xarray(values):
-            return _remap_xarray(
+            return _remap_field(
                 values,
                 source_half_pressures=source_half_pressures,
                 target_half_pressures=target_half_pressures,
@@ -1450,7 +1450,7 @@ def vertical_conservative_remap(
                 auto_stream=auto_stream,
             )
 
-        return _remap_numpy(
+        return _remap_array(
             values,
             source_half_pressures=source_half_pressures,
             target_half_pressures=target_half_pressures,

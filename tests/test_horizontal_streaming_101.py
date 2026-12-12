@@ -160,20 +160,20 @@ def test_regrid_csr_numpy_zero_slowdown_and_budget_slabbing(monkeypatch) -> None
 
     # 1. Default contiguous "auto" with no budget: single monolithic call
     calls.clear()
-    out_auto = rg._regrid_csr_numpy(data, axis=-1, chunk_size="auto")
+    out_auto = rg._regrid_csr(data, axis=-1, chunk_size="auto")
     assert calls == [(12, n_src)]
     np.testing.assert_allclose(out_auto, data[:, :n_tgt] * 2.0)
 
     # 2. Explicit int chunk_size slabs strictly into chunks <= 5
     calls.clear()
-    out_cs5 = rg._regrid_csr_numpy(data, axis=-1, chunk_size=5)
+    out_cs5 = rg._regrid_csr(data, axis=-1, chunk_size=5)
     assert [c[0] for c in calls] == [5, 5, 2]
     np.testing.assert_allclose(out_cs5, out_auto)
 
     # 3. Tight active ResourceBudget forces slabbing under chunk_size="auto"
     calls.clear()
     with resource_budget(max_mem="256B", slab_min_levels=1, slab_max_levels=3):
-        out_budget = rg._regrid_csr_numpy(data, axis=-1, chunk_size="auto")
+        out_budget = rg._regrid_csr(data, axis=-1, chunk_size="auto")
     assert all(c[0] <= 3 for c in calls) and len(calls) > 1
     np.testing.assert_allclose(out_budget, out_auto)
 
@@ -244,18 +244,18 @@ def test_apply_vector_numpy_zero_slowdown_and_slabbing(monkeypatch) -> None:
     v = -u.copy()
 
     calls.clear()
-    u_auto, v_auto = rg._apply_vector_numpy(u, v, axis=-1, chunk_size="auto")
+    u_auto, v_auto = rg._apply_vector_eager(u, v, axis=-1, chunk_size="auto")
     assert calls == [10]
 
     calls.clear()
-    u_cs4, v_cs4 = rg._apply_vector_numpy(u, v, axis=-1, chunk_size=4)
+    u_cs4, v_cs4 = rg._apply_vector_eager(u, v, axis=-1, chunk_size=4)
     assert calls == [4, 4, 2]
     np.testing.assert_allclose(u_cs4, u_auto)
     np.testing.assert_allclose(v_cs4, v_auto)
 
     calls.clear()
     with resource_budget(max_mem="256B", slab_min_levels=1, slab_max_levels=3):
-        u_bdg, v_bdg = rg._apply_vector_numpy(u, v, axis=-1, chunk_size="auto")
+        u_bdg, v_bdg = rg._apply_vector_eager(u, v, axis=-1, chunk_size="auto")
     assert all(c <= 3 for c in calls) and len(calls) > 1
     np.testing.assert_allclose(u_bdg, u_auto)
     np.testing.assert_allclose(v_bdg, v_auto)

@@ -609,7 +609,7 @@ def _run_leading_axis_slabs(
     return out
 
 
-def _ocean_potential_density_numpy(
+def _ocean_potential_density(
     t_arr: np.ndarray,
     s_arr: np.ndarray,
     p_arg: np.ndarray | None,
@@ -687,7 +687,7 @@ def _ocean_potential_density_numpy(
     return out.reshape(orig_shape) if collapsed else out
 
 
-def _ocean_sigma_to_depth_numpy(
+def _ocean_sigma_to_depth(
     s_np: np.ndarray,
     b_np: np.ndarray,
     z_np: np.ndarray | None,
@@ -918,7 +918,7 @@ def ocean_potential_density(
         p_arg: Any = p_dask
 
         def _density_block(tb: np.ndarray, sb: np.ndarray, *pb: np.ndarray) -> np.ndarray:
-            return _ocean_potential_density_numpy(
+            return _ocean_potential_density(
                 np.asarray(tb),
                 np.asarray(sb),
                 None if not pb else np.asarray(pb[0]),
@@ -946,7 +946,7 @@ def ocean_potential_density(
                 p_np = np.broadcast_to(p_np, t_arr.shape)
             p_arg = p_np
 
-        out = _ocean_potential_density_numpy(
+        out = _ocean_potential_density(
             t_arr,
             s_arr,
             p_arg,
@@ -1062,7 +1062,7 @@ def ocean_sigma_to_depth(
         )
 
         def _sigma_block(bb: np.ndarray, *zb: np.ndarray) -> np.ndarray:
-            return _ocean_sigma_to_depth_numpy(
+            return _ocean_sigma_to_depth(
                 s_np,
                 np.asarray(bb),
                 None if not zb else np.asarray(zb[0]),
@@ -1087,7 +1087,7 @@ def ocean_sigma_to_depth(
         b_np = np.asarray(bathymetry.values if is_dataarray(bathymetry) else bathymetry)
         z_np = None if ssh is None else np.asarray(ssh.values if is_dataarray(ssh) else ssh)
 
-        out = _ocean_sigma_to_depth_numpy(
+        out = _ocean_sigma_to_depth(
             s_np,
             b_np,
             z_np,
@@ -1805,7 +1805,7 @@ def _finalize_ocean_acc_output(
     return np.ascontiguousarray(res, dtype=out_dtype)
 
 
-def _stream_ocean_numpy(
+def _stream_ocean(
     *,
     v_data: np.ndarray,
     v_dims: tuple[str, ...],
@@ -2514,7 +2514,7 @@ def _stream_ocean_dask_vertical(
     return cur.item()
 
 
-def _interpolate_dask_or_numpy(
+def _interpolate_chunked(
     v_data: Any,
     v_dims: tuple[str, ...],
     *,
@@ -2661,7 +2661,7 @@ def _interpolate_dask_or_numpy(
             if auto_stream is True and eff_k_np >= nlev_np and nlev_np > 1:
                 if isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto":
                     step_k = max(1, min(16, nlev_np // 2))
-            return _stream_ocean_numpy(
+            return _stream_ocean(
                 v_data=v_np,
                 v_dims=v_dims,
                 v_is_1d=v_is_1d_np,
@@ -2905,7 +2905,7 @@ def _interpolate_dask_or_numpy(
             if auto_stream is True and eff_k_blk >= nlev_blk and nlev_blk > 1:
                 if isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto":
                     step_blk = max(1, min(16, nlev_blk // 2))
-            return _stream_ocean_numpy(
+            return _stream_ocean(
                 v_data=vals_blk,
                 v_dims=v_dims,
                 v_is_1d=v_is_1d,
@@ -3307,7 +3307,7 @@ def ocean_vertical_interpolate(
                 return (arr, (vdim_raw,))
             return (arr, full_dims[base_ndim - arr.ndim :])
 
-        return _interpolate_dask_or_numpy(
+        return _interpolate_chunked(
             v_data,
             full_dims[base_ndim - v_data.ndim :],
             vdim=vdim_raw,
@@ -3450,7 +3450,7 @@ def ocean_vertical_interpolate(
             out_dims_base = tuple(str(d) for d in tmpl_cand.dims)
             ax = out_dims_base.index(vdim)
 
-        raw_out = _interpolate_dask_or_numpy(
+        raw_out = _interpolate_chunked(
             values.data,
             v_dims,
             vdim=vdim,
@@ -3640,7 +3640,7 @@ def ocean_vertical_interpolate(
             else (ssh_arr, ssh_da)
         )
 
-        raw_out = _interpolate_dask_or_numpy(
+        raw_out = _interpolate_chunked(
             da.data,
             da_dims,
             vdim=vdim,
@@ -3700,7 +3700,7 @@ def ocean_vertical_interpolate(
         z_in_dims = tuple(str(d) for d in src_z_da.dims) if src_z_da is not None else (
             (vdim,) if src_z_arr.ndim == 1 else d_dims
         )
-        z_on_iso = _interpolate_dask_or_numpy(
+        z_on_iso = _interpolate_chunked(
             src_z_arr,
             z_in_dims,
             vdim=vdim,
