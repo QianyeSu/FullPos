@@ -23,7 +23,11 @@ use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, take_or_clone_vec, ChunkSeamState,
     HydrostaticStreamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
-use crate::weather::{CloudBaseResult, FreezingCrossingMode, FreezingLevelResult, SubfreezingMode};
+use crate::weather::{
+    classify_ptype_cold_branch, classify_ptype_warm_branch, split_melting_refreezing_energy,
+    wet_bulb_temperature_with_tc, CloudBaseResult, FreezingCrossingMode, FreezingLevelResult,
+    PtypeThresholds, SubfreezingMode,
+};
 
 /// Type-erased read-only input slice (`f32` or `f64`) so Rayon tile kernels compile once
 /// instead of duplicating LLVM codegen across `T = f32 / f64`.
@@ -2026,6 +2030,37 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
     }
 }
 
+const PTYPE_FLAG_INIT: u8 = 1 << 0;
+const PTYPE_FLAG_WARM_BRANCH: u8 = 1 << 1;
+const PTYPE_FLAG_IN_COLD: u8 = 1 << 2;
+const PTYPE_FLAG_ENTERED_WARM: u8 = 1 << 3;
+const PTYPE_FLAG_SUBFREEZING_ALOFT: u8 = 1 << 4;
+const PTYPE_FLAG_RESOLVED: u8 = 1 << 5;
+
+/// Optional physical configuration and surface inputs for [`StreamingPrecipitationTypeAccumulator`].
+#[derive(Debug, Clone, Copy)]
+pub struct PtypeOptions<'a> {
+    pub top_pressure_pa: f64,
+    pub constants: Option<&'a ThermodynamicConstants>,
+    pub thresholds: Option<PtypeThresholds>,
+    pub t_sfc: Option<&'a [f64]>,
+    pub use_wet_bulb: bool,
+    pub precip_threshold: f64,
+}
+
+impl Default for PtypeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            top_pressure_pa: 30_000.0,
+            constants: None,
+            thresholds: None,
+            t_sfc: None,
+            use_wet_bulb: false,
+            precip_threshold: 0.0,
+        }
+    }
+}
+
 /// Bottom-up precipitation type (`PTYPE` / WMO 4.201) accumulator with early exit above `top_pressure_pa`.
 #[derive(Debug, Clone)]
 pub struct StreamingPrecipitationTypeAccumulator {
@@ -2034,21 +2069,95 @@ pub struct StreamingPrecipitationTypeAccumulator {
     ak: Vec<f64>,
     bk: Vec<f64>,
     ps: Vec<f64>,
+    t_sfc_opt: Option<Vec<f64>>,
     top_pressure_pa: f64,
-    constants: ThermodynamicConstants,
-    t_melt_override: Option<f64>,
-    warm_nose_offset: f64,
+    thermo: CustomThermo,
+    thresholds: PtypeThresholds,
+    use_wet_bulb: bool,
+    precip_threshold: f64,
     seam: ChunkSeamState,
-    t_sfc: Vec<f64>,
-    t_max_aloft: Vec<f64>,
-    has_cold_below: Vec<u8>,
-    has_warm_nose: Vec<u8>,
+    prev_p: Vec<f64>,
+    prev_te: Vec<f64>,
+    t_ground: Vec<f64>,
+    pa_accum: Vec<f64>,
+    na_sfc_cold: Vec<f64>,
+    t_warm_max: Vec<f64>,
+    flags: Vec<u8>,
     ptype: Vec<f64>,
     input_itemsize: usize,
     consumed: bool,
 }
 
 impl StreamingPrecipitationTypeAccumulator {
+    /// Initialize a bottom-up WMO 4.201 precipitation-type accumulator with full physical options.
+    pub fn new_hybrid_with_options(
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        options: PtypeOptions<'_>,
+        input_itemsize: usize,
+    ) -> Result<Self> {
+        let constants = options.constants.copied().unwrap_or_default();
+        constants.validate()?;
+        let thermo = resolve_custom_thermo(Some(&constants))?;
+        let thresholds = options.thresholds.unwrap_or_default();
+        thresholds.validate()?;
+        if !options.top_pressure_pa.is_finite() || options.top_pressure_pa < 0.0 {
+            return Err(FullposError::InvalidArgument(
+                "top_pressure_pa must be non-negative and finite".to_string(),
+            ));
+        }
+        if !options.precip_threshold.is_finite() {
+            return Err(FullposError::InvalidArgument(
+                "precip_threshold must be finite".to_string(),
+            ));
+        }
+        let ncol = ps.len();
+        let nlev = ak.len().saturating_sub(1);
+        if nlev == 0 || ak.len() != bk.len() {
+            return Err(FullposError::InvalidArgument(
+                "invalid ak/bk for StreamingPrecipitationTypeAccumulator".to_string(),
+            ));
+        }
+        let t_sfc_opt = if let Some(ts) = options.t_sfc {
+            if ts.len() != ncol {
+                return Err(FullposError::DimensionMismatch {
+                    expected: format!("t_sfc len {ncol}"),
+                    actual: ts.len().to_string(),
+                });
+            }
+            Some(ts.to_vec())
+        } else {
+            None
+        };
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        seam.fill_nan();
+        Ok(Self {
+            ncol,
+            nlev,
+            ak: ak.to_vec(),
+            bk: bk.to_vec(),
+            ps: ps.to_vec(),
+            t_sfc_opt,
+            top_pressure_pa: options.top_pressure_pa,
+            thermo,
+            thresholds,
+            use_wet_bulb: options.use_wet_bulb,
+            precip_threshold: options.precip_threshold,
+            seam,
+            prev_p: vec![f64::NAN; ncol],
+            prev_te: vec![f64::NAN; ncol],
+            t_ground: vec![f64::NAN; ncol],
+            pa_accum: vec![0.0; ncol],
+            na_sfc_cold: vec![0.0; ncol],
+            t_warm_max: vec![f64::NEG_INFINITY; ncol],
+            flags: vec![0; ncol],
+            ptype: vec![0.0; ncol],
+            input_itemsize,
+            consumed: false,
+        })
+    }
+
     /// Initialize a bottom-up WMO 4.201 precipitation-type accumulator bounded aloft at `top_pressure_pa`.
     pub fn new_hybrid(
         ak: &[f64],
@@ -2058,15 +2167,17 @@ impl StreamingPrecipitationTypeAccumulator {
         constants: ThermodynamicConstants,
         input_itemsize: usize,
     ) -> Result<Self> {
-        Self::new_hybrid_with_thresholds(
+        Self::new_hybrid_with_options(
             ak,
             bk,
             ps,
-            top_pressure_pa,
-            constants,
+            PtypeOptions {
+                top_pressure_pa,
+                constants: Some(&constants),
+                thresholds: Some(PtypeThresholds::default()),
+                ..PtypeOptions::default()
+            },
             input_itemsize,
-            None,
-            2.0,
         )
     }
 
@@ -2082,52 +2193,41 @@ impl StreamingPrecipitationTypeAccumulator {
         t_melt: Option<f64>,
         warm_nose_offset: f64,
     ) -> Result<Self> {
-        constants.validate()?;
         if let Some(tm) = t_melt {
-            if !tm.is_finite() {
+            if !tm.is_finite() || tm <= 0.0 {
                 return Err(FullposError::InvalidArgument(
-                    "t_melt override must be finite".to_string(),
+                    "t_melt override must be positive and finite".to_string(),
                 ));
             }
         }
-        if !warm_nose_offset.is_finite() {
+        if !warm_nose_offset.is_finite() || warm_nose_offset < 0.0 {
             return Err(FullposError::InvalidArgument(
-                "warm_nose_offset must be finite".to_string(),
+                "warm_nose_offset must be non-negative and finite".to_string(),
             ));
         }
-        let ncol = ps.len();
-        let nlev = ak.len().saturating_sub(1);
-        if nlev == 0 || ak.len() != bk.len() {
-            return Err(FullposError::InvalidArgument(
-                "invalid ak/bk for StreamingPrecipitationTypeAccumulator".to_string(),
-            ));
+        let mut thresholds = PtypeThresholds::default();
+        if let Some(tm) = t_melt {
+            thresholds.t_melt = tm;
         }
-        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
-        seam.fill_nan();
-        Ok(Self {
-            ncol,
-            nlev,
-            ak: ak.to_vec(),
-            bk: bk.to_vec(),
-            ps: ps.to_vec(),
-            top_pressure_pa,
-            constants,
-            t_melt_override: t_melt,
-            warm_nose_offset,
-            seam,
-            t_sfc: vec![f64::NAN; ncol],
-            t_max_aloft: vec![f64::NEG_INFINITY; ncol],
-            has_cold_below: vec![0; ncol],
-            has_warm_nose: vec![0; ncol],
-            ptype: vec![0.0; ncol],
+        thresholds.t_warm_complete_offset = warm_nose_offset;
+        thresholds.t_sfc_rain_offset = warm_nose_offset;
+        Self::new_hybrid_with_options(
+            ak,
+            bk,
+            ps,
+            PtypeOptions {
+                top_pressure_pa,
+                constants: Some(&constants),
+                thresholds: Some(thresholds),
+                ..PtypeOptions::default()
+            },
             input_itemsize,
-            consumed: false,
-        })
+        )
     }
 
     /// Ingest bottom-up temperature chunk `[k_start, k_stop)` of layout `(n_outer, chunk_levels, n_inner)`.
     ///
-    /// Dry columns (`precip_rate <= 0`) and columns rising past `top_pressure_pa` are marked done early;
+    /// Dry columns (`precip_rate <= precip_threshold`) and columns completing early are marked done;
     /// returns `Ok(true)` once every column has finished so callers can skip upper chunks.
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
@@ -2138,21 +2238,47 @@ impl StreamingPrecipitationTypeAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_erased(
+        self.update_chunk_with_humidity::<T>(
             k_start,
             k_stop,
-            WeatherSlice::from_slice(t_chunk),
+            t_chunk,
+            None,
             precip_rate,
             n_outer,
             n_inner,
         )
     }
 
+    /// Ingest bottom-up temperature and optional specific humidity chunks `[k_start, k_stop)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_with_humidity<T: FullposFloat>(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: &[T],
+        q_chunk: Option<&[T]>,
+        precip_rate: Option<&[f64]>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
+        self.update_chunk_erased(
+            k_start,
+            k_stop,
+            WeatherSlice::from_slice(t_chunk),
+            q_chunk.map(WeatherSlice::from_slice),
+            precip_rate,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn update_chunk_erased(
         &mut self,
         k_start: usize,
         k_stop: usize,
         t_chunk: WeatherSlice<'_>,
+        q_chunk: Option<WeatherSlice<'_>>,
         precip_rate: Option<&[f64]>,
         n_outer: usize,
         n_inner: usize,
@@ -2162,6 +2288,7 @@ impl StreamingPrecipitationTypeAccumulator {
         let chunk_levels = k_stop - k_start;
         if n_outer * n_inner != self.ncol
             || t_chunk.len() != self.ncol * chunk_levels
+            || q_chunk.is_some_and(|qc| qc.len() != self.ncol * chunk_levels)
             || precip_rate.is_some_and(|pr| pr.len() != self.ncol)
         {
             return Err(FullposError::DimensionMismatch {
@@ -2171,34 +2298,42 @@ impl StreamingPrecipitationTypeAccumulator {
         }
         let ncol = self.ncol;
         let nlev = self.nlev;
-        let t_melt = self.t_melt_override.unwrap_or(self.constants.t_ref);
-        let warm_nose_offset = self.warm_nose_offset;
         let top_pressure_pa = self.top_pressure_pa;
+        let precip_threshold = self.precip_threshold;
+        let ctx = PrecipTypeStepCtx {
+            nlev,
+            top_pressure_pa,
+            thermo: self.thermo,
+            thresholds: self.thresholds,
+            use_wet_bulb: self.use_wet_bulb,
+        };
         let Self {
             ak,
             bk,
             ps,
+            t_sfc_opt,
             seam,
-            t_sfc,
-            t_max_aloft,
-            has_cold_below,
-            has_warm_nose,
+            prev_p,
+            prev_te,
+            t_ground,
+            pa_accum,
+            na_sfc_cold,
+            t_warm_max,
+            flags,
             ptype,
             ..
         } = self;
+        let ts_slice = t_sfc_opt.as_deref();
         let sm = seam.split_mut();
-        let ctx = PrecipTypeStepCtx {
-            nlev,
-            t_melt,
-            warm_nose_offset,
-            top_pressure_pa,
-        };
 
         let newly_done = PrecipTypeTile {
-            t_sfc,
-            t_max_aloft,
-            has_cold_below,
-            has_warm_nose,
+            prev_p,
+            prev_te,
+            t_ground,
+            pa_accum,
+            na_sfc_cold,
+            t_warm_max,
+            flags,
             ptype,
             done: sm.done,
         }
@@ -2215,25 +2350,29 @@ impl StreamingPrecipitationTypeAccumulator {
                         continue;
                     }
                     let j = col_start + lj;
-                    if let Some(pr) = precip_rate {
-                        if pr[j] <= 0.0 {
-                            tile.ptype[lj] = 0.0;
-                            tile.done[lj] = 1;
-                            tile_done += 1;
-                            continue;
-                        }
-                    }
+                    let is_dry = precip_rate
+                        .is_some_and(|pr| !pr[j].is_finite() || pr[j] <= precip_threshold);
                     let ps_j = ps[j];
+                    if is_dry || !ps_j.is_finite() || ps_j <= 0.0 {
+                        tile.ptype[lj] = 0.0;
+                        tile.flags[lj] |= PTYPE_FLAG_RESOLVED;
+                        tile.done[lj] = 1;
+                        tile_done += 1;
+                        continue;
+                    }
+                    let ts_j = ts_slice.map(|s| s[j]);
                     let off = j * chunk_levels;
                     for lk in (0..chunk_levels).rev() {
                         let k_glob = k_start + lk;
-                        let pf = 0.5
-                            * (ak[k_glob]
-                                + bk[k_glob] * ps_j
-                                + ak[k_glob + 1]
-                                + bk[k_glob + 1] * ps_j);
+                        let pb = if k_glob + 1 == nlev {
+                            ps_j
+                        } else {
+                            ak[k_glob + 1] + bk[k_glob + 1] * ps_j
+                        };
+                        let pf = 0.5 * (ak[k_glob] + bk[k_glob] * ps_j + pb);
                         let tk = t_chunk.get_f64(off + lk);
-                        if tile.step_col(lj, &ctx, k_glob, pf, tk) {
+                        let qk = q_chunk.map(|qc| qc.get_f64(off + lk));
+                        if tile.step_col(lj, &ctx, k_glob, pf, tk, qk, ts_j) {
                             tile_done += 1;
                             break;
                         }
@@ -2245,22 +2384,30 @@ impl StreamingPrecipitationTypeAccumulator {
                 let tile_cols = tile.done.len();
                 let global_col_start = o * n_inner + col_start;
                 let mut tile_done = 0usize;
-                if let Some(pr) = precip_rate {
-                    let pr_row = &pr[global_col_start..global_col_start + tile_cols];
-                    for lj in 0..tile_cols {
-                        if tile.done[lj] == 0 && pr_row[lj] <= 0.0 {
-                            tile.ptype[lj] = 0.0;
-                            tile.done[lj] = 1;
-                            tile_done += 1;
-                        }
+                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let pr_row =
+                    precip_rate.map(|pr| &pr[global_col_start..global_col_start + tile_cols]);
+                for lj in 0..tile_cols {
+                    if tile.done[lj] != 0 {
+                        continue;
+                    }
+                    let is_dry =
+                        pr_row.is_some_and(|pr| !pr[lj].is_finite() || pr[lj] <= precip_threshold);
+                    let ps_j = ps_row[lj];
+                    if is_dry || !ps_j.is_finite() || ps_j <= 0.0 {
+                        tile.ptype[lj] = 0.0;
+                        tile.flags[lj] |= PTYPE_FLAG_RESOLVED;
+                        tile.done[lj] = 1;
+                        tile_done += 1;
                     }
                 }
                 let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
                 if active_cols == 0 {
                     return tile_done;
                 }
-                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+                let ts_row = ts_slice.map(|s| &s[global_col_start..global_col_start + tile_cols]);
                 let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+                let mut q_scratch = RowScratch::for_opt_slice(q_chunk, tile_cols);
                 for lk in (0..chunk_levels).rev() {
                     if active_cols == 0 {
                         break;
@@ -2268,17 +2415,23 @@ impl StreamingPrecipitationTypeAccumulator {
                     let k_glob = k_start + lk;
                     let a0 = ak[k_glob];
                     let b0 = bk[k_glob];
-                    let a1 = ak[k_glob + 1];
-                    let b1 = bk[k_glob + 1];
+                    let is_bottom = k_glob + 1 == nlev;
+                    let a1 = if is_bottom { 0.0 } else { ak[k_glob + 1] };
+                    let b1 = if is_bottom { 1.0 } else { bk[k_glob + 1] };
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
                     let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+                    let q_row =
+                        q_chunk.map(|qc| read_tile_row_f64(qc, row_off, tile_cols, &mut q_scratch));
                     for lj in 0..tile_cols {
                         if tile.done[lj] != 0 {
                             continue;
                         }
                         let ps_j = ps_row[lj];
                         let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
-                        if tile.step_col(lj, &ctx, k_glob, pf, t_row[lj]) {
+                        let tk = t_row[lj];
+                        let qk = q_row.as_ref().map(|r| r[lj]);
+                        let ts_j = ts_row.map(|r| r[lj]);
+                        if tile.step_col(lj, &ctx, k_glob, pf, tk, qk, ts_j) {
                             tile_done += 1;
                             active_cols -= 1;
                         }
@@ -2294,23 +2447,28 @@ impl StreamingPrecipitationTypeAccumulator {
 }
 
 define_weather_tile!(PrecipTypeTile, {
-    t_sfc: f64,
-    t_max_aloft: f64,
-    has_cold_below: u8,
-    has_warm_nose: u8,
+    prev_p: f64,
+    prev_te: f64,
+    t_ground: f64,
+    pa_accum: f64,
+    na_sfc_cold: f64,
+    t_warm_max: f64,
+    flags: u8,
     ptype: f64,
     done: u8,
 });
 
 struct PrecipTypeStepCtx {
     nlev: usize,
-    t_melt: f64,
-    warm_nose_offset: f64,
     top_pressure_pa: f64,
+    thermo: CustomThermo,
+    thresholds: PtypeThresholds,
+    use_wet_bulb: bool,
 }
 
 impl PrecipTypeTile<'_> {
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn step_col(
         &mut self,
         lj: usize,
@@ -2318,22 +2476,107 @@ impl PrecipTypeTile<'_> {
         k_glob: usize,
         pf: f64,
         tk: f64,
+        qk: Option<f64>,
+        t_sfc_j: Option<f64>,
     ) -> bool {
-        if k_glob == ctx.nlev - 1 {
-            self.t_sfc[lj] = tk;
+        if !tk.is_finite() || !pf.is_finite() || pf <= 0.0 {
+            self.ptype[lj] = 0.0;
+            self.flags[lj] |= PTYPE_FLAG_RESOLVED;
+            self.done[lj] = 1;
+            return true;
         }
-        if tk.is_finite() {
-            if tk > self.t_max_aloft[lj] {
-                self.t_max_aloft[lj] = tk;
+        let te_k = if ctx.use_wet_bulb {
+            if let Some(qv) = qk {
+                wet_bulb_temperature_with_tc(tk, qv, pf, ctx.thermo)
+            } else {
+                tk
             }
-            if tk <= ctx.t_melt {
-                if self.has_warm_nose[lj] == 0 {
-                    self.has_cold_below[lj] = 1;
+        } else {
+            tk
+        };
+        if !te_k.is_finite() {
+            self.ptype[lj] = 0.0;
+            self.flags[lj] |= PTYPE_FLAG_RESOLVED;
+            self.done[lj] = 1;
+            return true;
+        }
+
+        let t_melt = ctx.thresholds.t_melt;
+        if k_glob == ctx.nlev - 1 || (self.flags[lj] & PTYPE_FLAG_INIT) == 0 {
+            let tg = t_sfc_j.filter(|v| v.is_finite()).unwrap_or(te_k);
+            self.flags[lj] |= PTYPE_FLAG_INIT;
+            self.t_ground[lj] = tg;
+            self.prev_p[lj] = pf;
+            self.prev_te[lj] = te_k;
+            self.pa_accum[lj] = 0.0;
+            self.na_sfc_cold[lj] = 0.0;
+            self.t_warm_max[lj] = f64::NEG_INFINITY;
+            if te_k < t_melt || tg < t_melt {
+                if te_k < t_melt {
+                    self.flags[lj] |= PTYPE_FLAG_IN_COLD;
                 }
-            } else if self.has_cold_below[lj] != 0 && tk > ctx.t_melt + ctx.warm_nose_offset {
-                self.has_warm_nose[lj] = 1;
+            } else {
+                self.flags[lj] |= PTYPE_FLAG_WARM_BRANCH;
+                if tg - t_melt > ctx.thresholds.t_sfc_rain_offset {
+                    self.ptype[lj] = 1.0;
+                    self.flags[lj] |= PTYPE_FLAG_RESOLVED;
+                    self.done[lj] = 1;
+                    return true;
+                }
             }
+        } else {
+            let p_prev = self.prev_p[lj];
+            let te_prev = self.prev_te[lj];
+            let dlnp = fast_ln_f64(p_prev / pf).max(0.0);
+            let (pa, na) =
+                split_melting_refreezing_energy(te_k, te_prev, dlnp, t_melt, ctx.thermo.rd());
+            if (self.flags[lj] & PTYPE_FLAG_WARM_BRANCH) == 0 {
+                let entered_warm = (self.flags[lj] & PTYPE_FLAG_ENTERED_WARM) != 0;
+                let in_cold = (self.flags[lj] & PTYPE_FLAG_IN_COLD) != 0;
+                if !entered_warm {
+                    if in_cold {
+                        self.na_sfc_cold[lj] += na;
+                        if te_k >= t_melt {
+                            self.flags[lj] |= PTYPE_FLAG_ENTERED_WARM;
+                            self.pa_accum[lj] += pa;
+                            self.t_warm_max[lj] = self.t_warm_max[lj].max(te_k);
+                        }
+                    } else {
+                        self.pa_accum[lj] += pa;
+                        self.t_warm_max[lj] = self.t_warm_max[lj].max(te_prev).max(te_k);
+                        if te_k < t_melt {
+                            self.flags[lj] |= PTYPE_FLAG_IN_COLD | PTYPE_FLAG_ENTERED_WARM;
+                        }
+                    }
+                } else if te_k >= t_melt || te_prev >= t_melt {
+                    self.pa_accum[lj] += pa;
+                    self.t_warm_max[lj] = self.t_warm_max[lj].max(te_prev).max(te_k);
+                    if te_k < t_melt {
+                        self.done[lj] = 1;
+                        return true;
+                    }
+                } else {
+                    self.done[lj] = 1;
+                    return true;
+                }
+            } else {
+                self.pa_accum[lj] += pa;
+                if self.pa_accum[lj] >= ctx.thresholds.pa_complete_melt {
+                    self.ptype[lj] = 1.0;
+                    self.flags[lj] |= PTYPE_FLAG_RESOLVED;
+                    self.done[lj] = 1;
+                    return true;
+                }
+                if te_k < t_melt {
+                    self.flags[lj] |= PTYPE_FLAG_SUBFREEZING_ALOFT;
+                    self.done[lj] = 1;
+                    return true;
+                }
+            }
+            self.prev_p[lj] = pf;
+            self.prev_te[lj] = te_k;
         }
+
         if pf < ctx.top_pressure_pa {
             self.done[lj] = 1;
             return true;
@@ -2346,11 +2589,16 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
     type Output = Vec<f64>;
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate> {
-        let state_bytes = ((self.ncol * 4) as u64) * 8 + self.seam.memory_bytes();
-        let per_level_input_bytes = (self.ncol as u64).saturating_mul(self.input_itemsize as u64);
+        let opt_2d = usize::from(self.t_sfc_opt.is_some());
+        let state_bytes = ((self.ncol * (8 + opt_2d)) as u64) * 8
+            + (self.flags.len() as u64)
+            + self.seam.memory_bytes();
+        let n_3d = 1_u64 + u64::from(self.use_wet_bulb);
+        let per_level_input_bytes =
+            (n_3d * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
         let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
             * (fullpos_core::runtime_config::stream_tile_cols() as u64)
-            * 8;
+            * (n_3d * 8);
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -2363,18 +2611,22 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
 
     fn reset(&mut self) {
         self.seam.reset();
-        reset_vec_with(&mut self.t_sfc, self.ncol, f64::NAN);
-        reset_vec_with(&mut self.t_max_aloft, self.ncol, f64::NEG_INFINITY);
-        reset_vec_with(&mut self.has_cold_below, self.ncol, 0);
-        reset_vec_with(&mut self.has_warm_nose, self.ncol, 0);
+        self.seam.fill_nan();
+        reset_vec_with(&mut self.prev_p, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.prev_te, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.t_ground, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.pa_accum, self.ncol, 0.0);
+        reset_vec_with(&mut self.na_sfc_cold, self.ncol, 0.0);
+        reset_vec_with(&mut self.t_warm_max, self.ncol, f64::NEG_INFINITY);
+        reset_vec_with(&mut self.flags, self.ncol, 0);
         reset_vec_with(&mut self.ptype, self.ncol, 0.0);
         self.consumed = false;
     }
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
-        let mut out = vec![0.0_f64; self.ncol];
-        self.finalize_ptype_into(&mut out);
+        let mut out = self.ptype.clone();
+        self.finalize_ptype_in_place(&mut out);
         Ok(out)
     }
 
@@ -2384,37 +2636,47 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
             return self.finalize();
         }
         let mut out = std::mem::take(&mut self.ptype);
-        self.finalize_ptype_into(&mut out);
-        drop(std::mem::take(&mut self.t_sfc));
-        drop(std::mem::take(&mut self.t_max_aloft));
-        drop(std::mem::take(&mut self.has_cold_below));
-        drop(std::mem::take(&mut self.has_warm_nose));
+        self.finalize_ptype_in_place(&mut out);
+        drop(std::mem::take(&mut self.prev_p));
+        drop(std::mem::take(&mut self.prev_te));
+        drop(std::mem::take(&mut self.t_ground));
+        drop(std::mem::take(&mut self.pa_accum));
+        drop(std::mem::take(&mut self.na_sfc_cold));
+        drop(std::mem::take(&mut self.t_warm_max));
+        drop(std::mem::take(&mut self.flags));
         self.consumed = true;
         Ok(out)
     }
 }
 
 impl StreamingPrecipitationTypeAccumulator {
-    fn finalize_ptype_into(&self, out: &mut [f64]) {
-        let t_melt = self.t_melt_override.unwrap_or(self.constants.t_ref);
-        let warm_nose_offset = self.warm_nose_offset;
+    fn finalize_ptype_in_place(&self, out: &mut [f64]) {
+        let thresholds = self.thresholds;
         let apply_tile = |col_start: usize, out_t: &mut [f64]| {
             for (lj, dst) in out_t.iter_mut().enumerate() {
                 let j = col_start + lj;
-                let ts = self.t_sfc[j];
-                *dst = if !ts.is_finite() {
-                    f64::NAN
-                } else if ts > t_melt + warm_nose_offset {
-                    1.0
-                } else if ts > t_melt {
-                    6.0
-                } else if self.has_warm_nose[j] != 0 {
-                    3.0
-                } else if self.t_max_aloft[j] > t_melt {
-                    8.0
+                let fl = self.flags[j];
+                if (fl & PTYPE_FLAG_RESOLVED) != 0 {
+                    continue;
+                }
+                if (fl & PTYPE_FLAG_INIT) == 0 {
+                    *dst = 0.0;
+                } else if (fl & PTYPE_FLAG_WARM_BRANCH) == 0 {
+                    *dst = classify_ptype_cold_branch(
+                        self.pa_accum[j],
+                        self.na_sfc_cold[j],
+                        self.t_warm_max[j],
+                        self.t_ground[j],
+                        &thresholds,
+                    ) as f64;
                 } else {
-                    5.0
-                };
+                    *dst = classify_ptype_warm_branch(
+                        self.pa_accum[j],
+                        self.t_ground[j],
+                        (fl & PTYPE_FLAG_SUBFREEZING_ALOFT) != 0,
+                        &thresholds,
+                    ) as f64;
+                }
             }
         };
         let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
@@ -3404,7 +3666,11 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::weather::diagnose_wind_gust_with_options;
+    use crate::weather::{
+        diagnose_precipitation_type_hybrid_with_thresholds, diagnose_wind_gust_with_options,
+        PtypeThresholds,
+    };
+    use crate::{StridedLayout, SurfaceLayout};
 
     #[test]
     fn streaming_wind_gust_uses_scalar_shear_not_vector_shear() {
@@ -3692,5 +3958,147 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn streaming_ptype_matches_monolithic_all_regimes_dry_and_wet_bulb() {
+        let ak = [0.0_f64; 7];
+        let bk = [0.50, 0.70, 0.85, 0.92, 0.97, 0.99, 1.00];
+        let nlev = 6_usize;
+        let ncol = 8_usize;
+        let ps = [100_000.0_f64; 8];
+        let t_cols: [[f64; 6]; 8] = [
+            // 0: dry column (warm profile masked to 0 by precip=0)
+            [260.0, 270.0, 276.0, 278.0, 280.0, 282.0],
+            // 1: rain
+            [260.0, 270.0, 276.0, 278.0, 280.0, 282.0],
+            // 3: freezing rain (warm nose aloft, shallow subfreezing surface layer)
+            [260.0, 276.0, 276.0, 275.0, 272.15, 270.15],
+            // 5: snow (all subfreezing)
+            [255.0, 260.0, 265.0, 268.0, 270.0, 271.0],
+            // 6: wet snow (shallow barely-above-freezing surface layer)
+            [255.0, 262.0, 268.0, 271.15, 273.35, 273.65],
+            // 7: rain/snow mixture (sleet: modest surface melting + cold aloft)
+            [255.0, 262.0, 268.0, 271.15, 274.15, 275.35],
+            // 8: ice pellets (warm nose aloft + deep cold surface refreezing layer)
+            [255.0, 275.5, 275.5, 260.0, 260.0, 260.0],
+            // NaN precip column -> also dry 0.0 (never NaN)
+            [260.0, 270.0, 276.0, 278.0, 280.0, 282.0],
+        ];
+        let t_flat: Vec<f64> = t_cols.iter().flat_map(|c| c.iter().copied()).collect();
+        let q_flat = vec![2.5e-3_f64; ncol * nlev];
+        let precip = [
+            0.0,
+            1.0e-3,
+            1.0e-3,
+            1.0e-3,
+            1.0e-3,
+            1.0e-3,
+            1.0e-3,
+            f64::NAN,
+        ];
+        let t_sfc = [283.0, 283.0, 270.15, 271.0, 273.65, 275.35, 260.0, 283.0];
+        let mut thresholds = PtypeThresholds::default();
+        thresholds.pa_weak_nose_frzr = 5.6;
+
+        for use_wet_bulb in [false, true] {
+            let mono = diagnose_precipitation_type_hybrid_with_thresholds(
+                StridedLayout::Full3D(&t_flat),
+                use_wet_bulb.then_some(StridedLayout::Full3D(&q_flat)),
+                &ak,
+                &bk,
+                SurfaceLayout::Full2D(&ps),
+                Some(SurfaceLayout::Full2D(&t_sfc)),
+                Some(SurfaceLayout::Full2D(&precip)),
+                ncol,
+                nlev,
+                1,
+                use_wet_bulb,
+                1.0e-5,
+                None,
+                &thresholds,
+            )
+            .unwrap();
+
+            if !use_wet_bulb {
+                let mut sorted = mono.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(sorted, vec![0, 1, 3, 5, 6, 7, 8]);
+            }
+
+            // Column-major `(ncol, cl)` with 2-level chunks + consume + reset reuse.
+            let mut acc_cm = StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                &ak,
+                &bk,
+                &ps,
+                PtypeOptions {
+                    top_pressure_pa: 0.0,
+                    constants: None,
+                    thresholds: Some(thresholds),
+                    t_sfc: Some(&t_sfc),
+                    use_wet_bulb,
+                    precip_threshold: 1.0e-5,
+                },
+                8,
+            )
+            .unwrap();
+            for (ks, ke) in [(4, 6), (2, 4), (0, 2)] {
+                let tc = u_slice_cols(&t_flat, ncol, nlev, ks, ke);
+                let qc = u_slice_cols(&q_flat, ncol, nlev, ks, ke);
+                if acc_cm
+                    .update_chunk_with_humidity(
+                        ks,
+                        ke,
+                        &tc,
+                        use_wet_bulb.then_some(qc.as_slice()),
+                        Some(&precip),
+                        ncol,
+                        1,
+                    )
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            let out_cm = acc_cm.finalize_with_consume(true).unwrap();
+            for j in 0..ncol {
+                assert!(out_cm[j].is_finite(), "col {j} must be finite");
+                assert_eq!(
+                    out_cm[j],
+                    f64::from(mono[j]),
+                    "cm wb={use_wet_bulb} col {j}"
+                );
+            }
+
+            // Lifecycle reuse after consuming finalize: reset() + 1-level level-major chunks.
+            acc_cm.reset();
+            for ks in (0..nlev).rev() {
+                let tc = u_slice_level_major(&t_flat, ncol, nlev, ks, ks + 1);
+                let qc = u_slice_level_major(&q_flat, ncol, nlev, ks, ks + 1);
+                if acc_cm
+                    .update_chunk_with_humidity(
+                        ks,
+                        ks + 1,
+                        &tc,
+                        use_wet_bulb.then_some(qc.as_slice()),
+                        Some(&precip),
+                        1,
+                        ncol,
+                    )
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            let out_lm = acc_cm.finalize().unwrap();
+            for j in 0..ncol {
+                assert_eq!(
+                    out_lm[j],
+                    f64::from(mono[j]),
+                    "lm wb={use_wet_bulb} col {j}"
+                );
+            }
+        }
     }
 }

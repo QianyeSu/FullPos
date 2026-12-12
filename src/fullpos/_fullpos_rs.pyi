@@ -3032,7 +3032,11 @@ class StreamingPrecipitationTypeAccumulator:
         constants: Any = None,
         input_itemsize: int = 8,
         t_melt: float | None = None,
-        warm_nose_offset: float = 2.0,
+        warm_nose_offset: float | None = None,
+        t_sfc: Any = None,
+        use_wet_bulb: bool = False,
+        precip_threshold: float = 0.0,
+        thresholds: Any = None,
     ) -> StreamingPrecipitationTypeAccumulator: ...
     def update(
         self,
@@ -3040,6 +3044,7 @@ class StreamingPrecipitationTypeAccumulator:
         k_stop: int,
         t: Any,
         precip: Any = None,
+        q: Any = None,
     ) -> bool: ...
     def finalize(self, consume: bool = False) -> NDArray[np.float64]: ...
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...

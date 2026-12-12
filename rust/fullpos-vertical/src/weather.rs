@@ -2249,7 +2249,7 @@ pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(
 /// Integrate positive (`T > T_melt`) and negative (`T < T_melt`) area over segment `[a, b]`
 /// with exact zero-crossing split, returning `(pos_area, neg_area)` in [J kg-1].
 #[inline]
-fn split_melting_refreezing_energy(
+pub(crate) fn split_melting_refreezing_energy(
     t_a: f64,
     t_b: f64,
     dlnp: f64,
@@ -2430,6 +2430,68 @@ impl PtypeColSource<'_> {
     }
 }
 
+#[inline]
+pub(crate) fn classify_ptype_cold_branch(
+    pa_warm_aloft: f64,
+    na_sfc_cold: f64,
+    t_warm_max: f64,
+    t_ground: f64,
+    thresholds: &PtypeThresholds,
+) -> i32 {
+    if pa_warm_aloft > 0.0 {
+        let complete_melt = pa_warm_aloft >= thresholds.pa_complete_melt
+            || t_warm_max >= thresholds.t_melt + thresholds.t_warm_complete_offset;
+        if complete_melt {
+            let na_crit =
+                thresholds.na_refreeze_base + thresholds.na_refreeze_slope * pa_warm_aloft;
+            if na_sfc_cold >= na_crit {
+                return 8;
+            }
+            if t_ground < thresholds.t_melt {
+                return 3;
+            }
+            return 1;
+        }
+        if pa_warm_aloft >= thresholds.pa_weak_nose_min {
+            if na_sfc_cold >= thresholds.na_weak_nose_pellets {
+                return 8;
+            }
+            if t_ground < thresholds.t_melt {
+                return if pa_warm_aloft >= thresholds.pa_weak_nose_frzr {
+                    3
+                } else {
+                    5
+                };
+            }
+            return 7;
+        }
+    }
+    5
+}
+
+#[inline]
+pub(crate) fn classify_ptype_warm_branch(
+    pa_sfc_warm: f64,
+    t_ground: f64,
+    has_subfreezing_aloft: bool,
+    thresholds: &PtypeThresholds,
+) -> i32 {
+    if !has_subfreezing_aloft {
+        return 1;
+    }
+    let t_sfc_c = t_ground - thresholds.t_melt;
+    if pa_sfc_warm >= thresholds.pa_complete_melt || t_sfc_c > thresholds.t_sfc_rain_offset {
+        1
+    } else if pa_sfc_warm >= thresholds.pa_weak_nose_frzr || t_sfc_c > thresholds.t_sfc_sleet_offset
+    {
+        7
+    } else if t_sfc_c > 0.0 {
+        6
+    } else {
+        5
+    }
+}
+
 /// Classify a single top-to-bottom column into WMO Code-Table 4.201 precipitation type,
 /// skipping `q`/`p`/`Tw` completely on `all_subfreezing` columns and evaluating pressures
 /// and specific humidities lazily from `kb` upward, stopping once the warm layer passes.
@@ -2510,35 +2572,13 @@ fn classify_ptype_col_lazy(
             te_k = te_up;
         }
 
-        if pa_warm_aloft > 0.0 {
-            let complete_melt = pa_warm_aloft >= thresholds.pa_complete_melt
-                || t_warm_max >= t_melt + thresholds.t_warm_complete_offset;
-            if complete_melt {
-                let na_crit =
-                    thresholds.na_refreeze_base + thresholds.na_refreeze_slope * pa_warm_aloft;
-                if na_sfc_cold >= na_crit {
-                    return 8;
-                }
-                if t_ground < t_melt {
-                    return 3;
-                }
-                return 1;
-            }
-            if pa_warm_aloft >= thresholds.pa_weak_nose_min {
-                if na_sfc_cold >= thresholds.na_weak_nose_pellets {
-                    return 8;
-                }
-                if t_ground < t_melt {
-                    return if pa_warm_aloft >= thresholds.pa_weak_nose_frzr {
-                        3
-                    } else {
-                        5
-                    };
-                }
-                return 7;
-            }
-        }
-        return 5;
+        return classify_ptype_cold_branch(
+            pa_warm_aloft,
+            na_sfc_cold,
+            t_warm_max,
+            t_ground,
+            thresholds,
+        );
     }
 
     let t_sfc_c = t_ground - t_melt;
@@ -2566,20 +2606,7 @@ fn classify_ptype_col_lazy(
         te_k = te_up;
     }
 
-    if !has_subfreezing_aloft {
-        return 1;
-    }
-
-    if pa_sfc_warm >= thresholds.pa_complete_melt || t_sfc_c > thresholds.t_sfc_rain_offset {
-        1
-    } else if pa_sfc_warm >= thresholds.pa_weak_nose_frzr || t_sfc_c > thresholds.t_sfc_sleet_offset
-    {
-        7
-    } else if t_sfc_c > 0.0 {
-        6
-    } else {
-        5
-    }
+    classify_ptype_warm_branch(pa_sfc_warm, t_ground, has_subfreezing_aloft, thresholds)
 }
 
 fn run_i32_tiles<C: Sync>(

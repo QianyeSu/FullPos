@@ -505,3 +505,96 @@ def test_bottom_to_top_terrain_masked_nan_endpoints() -> None:
     )
     np.testing.assert_allclose(fz_hi["height"], 3750.0)
     np.testing.assert_allclose(fz_lo["height"], 750.0 + 3750.0 / 7.0)
+
+
+def test_precipitation_type_streaming_matches_monolithic_all_regimes_dry_and_wet_bulb() -> None:
+    """Verify streaming ptype matches monolithic across all 7 WMO 4.201 regimes, dry cols, and wet-bulb q."""
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+
+    ak = np.zeros(7, dtype=np.float64)
+    bk = np.array([0.50, 0.70, 0.85, 0.92, 0.97, 0.99, 1.00], dtype=np.float64)
+    # 8 columns covering WMO 4.201 codes {0, 1, 3, 5, 6, 7, 8} + NaN precip dry col.
+    t_cols = np.array(
+        [
+            [260.0, 270.0, 276.0, 278.0, 280.0, 282.0],  # 0 (dry precip=0)
+            [260.0, 270.0, 276.0, 278.0, 280.0, 282.0],  # 1 (rain)
+            [260.0, 276.0, 276.0, 275.0, 272.15, 270.15],  # 3 (freezing rain)
+            [255.0, 260.0, 265.0, 268.0, 270.0, 271.0],  # 5 (snow)
+            [255.0, 262.0, 268.0, 271.15, 273.35, 273.65],  # 6 (wet snow)
+            [255.0, 262.0, 268.0, 271.15, 274.15, 275.35],  # 7 (rain/snow mix)
+            [255.0, 275.5, 275.5, 260.0, 260.0, 260.0],  # 8 (ice pellets)
+            [260.0, 270.0, 276.0, 278.0, 280.0, 282.0],  # 0 (dry precip=NaN)
+        ],
+        dtype=np.float64,
+    )
+    t_3d = t_cols.T[:, None, :]  # (lev=6, y=1, x=8)
+    q_3d = np.full_like(t_3d, 2.5e-3)
+    sp_2d = np.full((1, 8), 100_000.0, dtype=np.float64)
+    pr_2d = np.array([[0.0, 1e-3, 1e-3, 1e-3, 1e-3, 1e-3, 1e-3, np.nan]], dtype=np.float64)
+    ts_2d = np.array([[283.0, 283.0, 270.15, 271.0, 273.65, 275.35, 260.0, 283.0]], dtype=np.float64)
+    thresholds = {"pa_weak_nose_frzr": 5.6}
+
+    for use_wb in (False, True):
+        mono = diagnose_precipitation_type(
+            t_3d,
+            specific_humidity=q_3d,
+            ak=ak,
+            bk=bk,
+            surface_pressure=sp_2d,
+            t_sfc=ts_2d,
+            precip=pr_2d,
+            axis=0,
+            use_wet_bulb=use_wb,
+            precip_threshold=1.0e-5,
+            thresholds=thresholds,
+        )
+        if not use_wb:
+            assert set(np.unique(mono).tolist()) == {0, 1, 3, 5, 6, 7, 8}
+        assert mono.dtype == np.int32
+        assert mono[0, 0] == 0 and mono[0, -1] == 0
+
+        stream_np = diagnose_precipitation_type(
+            t_3d,
+            specific_humidity=q_3d,
+            ak=ak,
+            bk=bk,
+            surface_pressure=sp_2d,
+            t_sfc=ts_2d,
+            precip=pr_2d,
+            axis=0,
+            use_wet_bulb=use_wb,
+            precip_threshold=1.0e-5,
+            thresholds=thresholds,
+            auto_stream=True,
+            chunks=2,
+        )
+        assert stream_np.dtype == np.int32
+        np.testing.assert_array_equal(stream_np, mono)
+
+        ds = xr.Dataset(
+            {
+                "t": xr.DataArray(
+                    da.from_array(t_3d, chunks=(2, 1, 4)),
+                    dims=("hybrid", "y", "x"),
+                ),
+                "q": xr.DataArray(
+                    da.from_array(q_3d, chunks=(2, 1, 4)),
+                    dims=("hybrid", "y", "x"),
+                ),
+                "sp": xr.DataArray(sp_2d, dims=("y", "x")),
+                "t2m": xr.DataArray(ts_2d, dims=("y", "x")),
+                "tp": xr.DataArray(pr_2d, dims=("y", "x")),
+                "hyai": xr.DataArray(ak, dims=("nhalf",)),
+                "hybi": xr.DataArray(bk, dims=("nhalf",)),
+            }
+        )
+        stream_xr = diagnose_precipitation_type(
+            ds,
+            use_wet_bulb=use_wb,
+            precip_threshold=1.0e-5,
+            thresholds=thresholds,
+            chunks={"hybrid": 2},
+        )
+        assert stream_xr.dtype == np.int32
+        np.testing.assert_array_equal(stream_xr.values, mono)

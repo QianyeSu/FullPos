@@ -289,9 +289,26 @@ fn ptype_thresholds_and_streaming_ptype_overrides() {
     assert!(bad.validate().is_err());
 
     let tc = ThermodynamicConstants::default();
-    let t_stream = [255.0, 265.0, 276.0, 272.0, 274.0];
+    let t_stream = [255.0, 265.0, 270.0, 271.0, 273.5];
+    let mono_stream_def = diagnose_precipitation_type_hybrid_with_thresholds(
+        StridedLayout::Full3D(&t_stream),
+        None,
+        &ak,
+        &bk,
+        SurfaceLayout::Spatial1D(&ps),
+        None,
+        None,
+        1,
+        5,
+        1,
+        false,
+        0.0,
+        None,
+        &def,
+    )
+    .unwrap();
     let mut acc_def =
-        StreamingPrecipitationTypeAccumulator::new_hybrid(&ak, &bk, &ps, 10_000.0, tc, 8).unwrap();
+        StreamingPrecipitationTypeAccumulator::new_hybrid(&ak, &bk, &ps, 0.0, tc, 8).unwrap();
     acc_def.update_chunk(0, 5, &t_stream, None, 1, 1).unwrap();
     let out_def = acc_def.finalize().unwrap();
 
@@ -299,17 +316,18 @@ fn ptype_thresholds_and_streaming_ptype_overrides() {
         &ak,
         &bk,
         &ps,
-        10_000.0,
+        0.0,
         tc,
         8,
         Some(273.15),
-        0.5,
+        0.2,
     )
     .unwrap();
     acc_custom
         .update_chunk(0, 5, &t_stream, None, 1, 1)
         .unwrap();
     let out_custom = acc_custom.finalize().unwrap();
+    assert_eq!(out_def[0], f64::from(mono_stream_def[0]));
     assert_eq!(out_def[0], 6.0);
     assert_eq!(out_custom[0], 1.0);
     assert!(

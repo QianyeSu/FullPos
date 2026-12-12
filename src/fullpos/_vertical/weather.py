@@ -1256,6 +1256,15 @@ def diagnose_wind_gust(
 # ===========================================================================
 
 
+def _flat_surface_for_shape(val: Any, shape: tuple[int, ...]) -> np.ndarray | None:
+    if val is None:
+        return None
+    arr = np.asarray(val, dtype=np.float64)
+    if arr.shape != shape:
+        arr = np.broadcast_to(arr, shape)
+    return np.ascontiguousarray(arr, dtype=np.float64).reshape(-1)
+
+
 def diagnose_precipitation_type(
     temperature: Any,
     *,
@@ -1397,21 +1406,29 @@ def diagnose_precipitation_type(
             and ak_np is not None
             and bk_np is not None
             and sp_np is not None
-            and (q_np is None or not use_wet_bulb)
-            and ts_np is None
-            and float(precip_threshold) == 0.0
-            and thresh_dict is None
         ):
             from .streaming import StreamingPrecipitationTypeAccumulator
 
             other_shape = t_arr.shape[:norm_ax] + t_arr.shape[norm_ax + 1 :]
-            pr_flat = None if pr_np is None else np.ascontiguousarray(pr_np, dtype=np.float64).reshape(-1)
+            sp_flat = _flat_surface_for_shape(sp_np, other_shape)
+            ts_flat = _flat_surface_for_shape(ts_np, other_shape)
+            pr_flat = _flat_surface_for_shape(pr_np, other_shape)
+            q_src = (
+                None
+                if (q_np is None or not use_wet_bulb)
+                else (q_np if q_np.shape == t_arr.shape else np.broadcast_to(q_np, t_arr.shape))
+            )
             acc = StreamingPrecipitationTypeAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                np.ascontiguousarray(sp_np, dtype=np.float64).reshape(-1),
+                sp_flat,
+                top_pressure_pa=0.0,
                 constants=tc,
                 input_itemsize=in_dtype.itemsize,
+                t_sfc=ts_flat,
+                use_wet_bulb=bool(use_wet_bulb),
+                precip_threshold=float(precip_threshold),
+                thresholds=thresh_dict,
             )
             res = _run_early_exit_hybrid_stream(
                 acc,
@@ -1423,6 +1440,11 @@ def diagnose_precipitation_type(
                         t_arr[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, in_dtype
                     )[0],
                     pr_flat,
+                    None
+                    if q_src is None
+                    else _view_nd_strided_3d(
+                        q_src[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, in_dtype
+                    )[0],
                 ),
             )
             return np.asarray(res, dtype=np.int32).reshape(other_shape)
@@ -1535,14 +1557,7 @@ def _ptype(
         or (isinstance(chunks, Mapping) and vdim in chunks)
         or _has_lazy_vertical_chunks(t_da, vdim)
     )
-    use_streaming_acc = (
-        coord_mode == "hybrid"
-        and explicit_v_stream
-        and (q_obj is None or not use_wet_bulb)
-        and ts_obj is None
-        and float(precip_threshold) == 0.0
-        and thresholds is None
-    )
+    use_streaming_acc = coord_mode == "hybrid" and explicit_v_stream
     lead_chunks = _resolve_weather_lead_chunks(
         t_da,
         vdim=vdim,
@@ -1563,19 +1578,64 @@ def _ptype(
             from .streaming import StreamingPrecipitationTypeAccumulator
 
             sp_blk = _slice_weather_obj(sp_obj, selection, t_dims, vdim)
+            ts_blk = _slice_weather_obj(ts_obj, selection, t_dims, vdim)
             pr_blk = _slice_weather_obj(pr_obj, selection, t_dims, vdim)
-            pr_flat = None if pr_blk is None else _flatten_surface(pr_blk)
+            sp_flat = _flat_surface_for_shape(sp_blk, block_surf_shape)
+            ts_flat = _flat_surface_for_shape(ts_blk, block_surf_shape)
+            pr_flat = _flat_surface_for_shape(pr_blk, block_surf_shape)
+            q_blk: Any = None
+            if q_obj is not None and use_wet_bulb:
+                q_blk = (
+                    q_obj.isel({d: s for d, s in selection.items() if d in q_obj.dims})
+                    if (is_dataarray(q_obj) and selection)
+                    else (
+                        q_obj
+                        if is_dataarray(q_obj)
+                        else _slice_weather_obj(q_obj, selection, t_dims, vdim)
+                    )
+                )
             acc = StreamingPrecipitationTypeAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                _flatten_surface(sp_blk),
+                sp_flat,
+                top_pressure_pa=0.0,
                 constants=constants,
                 input_itemsize=in_dtype.itemsize,
+                t_sfc=ts_flat,
+                use_wet_bulb=bool(use_wet_bulb),
+                precip_threshold=float(precip_threshold),
+                thresholds=thresholds,
             )
-            def _fetch_ptype(ks: int, ke: int, _tb: Any = t_blk, _pf: Any = pr_flat) -> tuple[Any, ...]:
+
+            def _fetch_ptype(
+                ks: int,
+                ke: int,
+                _tb: Any = t_blk,
+                _pf: Any = pr_flat,
+                _qb: Any = q_blk,
+            ) -> tuple[Any, ...]:
+                t_sel = _tb.isel({vdim: slice(ks, ke)})
+                q_chunk: Any = None
+                if _qb is not None:
+                    if is_dataarray(_qb):
+                        q_sub = _qb.isel({vdim: slice(ks, ke)}) if vdim in _qb.dims else _qb
+                        if tuple(q_sub.shape) == tuple(t_sel.shape):
+                            q_chunk = _view_da_strided_3d(q_sub, vdim, in_dtype)[0]
+                        else:
+                            q_vals = q_sub.data if isinstance(q_sub.data, np.ndarray) else np.asarray(q_sub.values)
+                            q_chunk = _view_nd_strided_3d(
+                                np.broadcast_to(q_vals, t_sel.shape), ax, in_dtype
+                            )[0]
+                    else:
+                        q_arr = np.asarray(_qb)
+                        q_src = q_arr if q_arr.shape == _tb.shape else np.broadcast_to(q_arr, _tb.shape)
+                        q_chunk = _view_nd_strided_3d(
+                            q_src[(slice(None),) * ax + (slice(ks, ke),)], ax, in_dtype
+                        )[0]
                 return (
-                    _view_da_strided_3d(_tb.isel({vdim: slice(ks, ke)}), vdim, in_dtype)[0],
+                    _view_da_strided_3d(t_sel, vdim, in_dtype)[0],
                     _pf,
+                    q_chunk,
                 )
 
             res = _run_early_exit_hybrid_stream(
