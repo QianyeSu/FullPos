@@ -1,0 +1,146 @@
+"""Pure-Python unit tests for extended static CI guardrails."""
+
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+import sys
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+GUARDRAILS_PATH = REPO_ROOT / "tools" / "check_ci_guardrails.py"
+
+_SPEC = importlib.util.spec_from_file_location("check_ci_guardrails", GUARDRAILS_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+guardrails = importlib.util.module_from_spec(_SPEC)
+sys.modules["check_ci_guardrails"] = guardrails
+_SPEC.loader.exec_module(guardrails)
+
+
+def test_internal_lib_helper_names_flags_disallowed_and_allows_shims() -> None:
+    sample = """
+def _compute_numpy(x):
+    return x
+
+def _xarray_helper(x):
+    return x
+
+def _dask_slab(x):
+    return x
+
+def _np_fast(x):
+    return x
+
+def _xr_wrap(x):
+    return x
+
+async def _dask_fetch(x):
+    return x
+
+def _loaded_xarray():
+    return None
+
+def _xarray_types():
+    return ()
+
+def _ensure_xr_helpers():
+    return ()
+
+def _has_dask_array(x):
+    return False
+
+def _as_dask_array(x):
+    return None
+
+def __array__(self):
+    return None
+
+def from_xarray(x):
+    return x
+
+def is_dask_array(x):
+    return False
+
+def _compute_values(x):
+    return x
+
+def _da_dispatch(x):
+    return x
+
+def _lazy_slab(x):
+    return x
+"""
+    errors = guardrails.check_internal_lib_helper_names_source(sample, "sample.py")
+    flagged = [err.split("def ", 1)[1].split(" ", 1)[0] for err in errors]
+    assert flagged == [
+        "_compute_numpy",
+        "_xarray_helper",
+        "_dask_slab",
+        "_np_fast",
+        "_xr_wrap",
+        "_dask_fetch",
+    ]
+
+
+def test_live_src_fullpos_passes_internal_lib_helper_naming() -> None:
+    assert guardrails.scan_internal_lib_helper_names(REPO_ROOT) == []
+
+
+def test_extract_object_exports_supports_plain_and_annotated_dicts() -> None:
+    plain_src = """
+_OBJECT_EXPORTS = {
+    "regrid": ("fullpos.api", "regrid"),
+    "spectral_filter": ("fullpos.spectral", "spectral_filter"),
+}
+"""
+    annotated_src = """
+_OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
+    "vertical_velocity": ("fullpos.vertical", "vertical_velocity"),
+}
+"""
+    assert guardrails.extract_object_exports_source(plain_src) == {
+        "regrid",
+        "spectral_filter",
+    }
+    assert guardrails.extract_object_exports_source(annotated_src) == {
+        "vertical_velocity",
+    }
+
+
+def test_new_exports_documented_ratchet_behavior() -> None:
+    base = {"existing_undoc", "existing_doc"}
+    current = {"existing_undoc", "existing_doc", "new_documented", "new_missing"}
+    api_rst = """
+API Reference
+=============
+
+- ``existing_doc``
+- ``new_documented``
+"""
+    errors = guardrails.check_new_exports_documented(base, current, api_rst)
+    assert errors == ["undocumented new export in docs/api.rst: new_missing"]
+
+    clean_errors = guardrails.check_new_exports_documented(
+        base, {"existing_undoc", "existing_doc", "new_documented"}, api_rst
+    )
+    assert clean_errors == []
+
+
+def test_oversized_file_growth_advisory_thresholds() -> None:
+    assert (
+        guardrails.check_oversized_file_growth("src/fullpos/small.py", 100, 500)
+        is None
+    )
+    assert (
+        guardrails.check_oversized_file_growth("src/fullpos/shrinking.py", 3500, 3200)
+        is None
+    )
+    assert (
+        guardrails.check_oversized_file_growth("src/fullpos/unchanged.py", 3500, 3500)
+        is None
+    )
+    adv = guardrails.check_oversized_file_growth("src/fullpos/huge.py", 3500, 3520)
+    assert adv is not None
+    assert "src/fullpos/huge.py" in adv
+    assert "3500 -> 3520" in adv
