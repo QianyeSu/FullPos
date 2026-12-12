@@ -1256,13 +1256,33 @@ def diagnose_wind_gust(
 # ===========================================================================
 
 
-def _flat_surface_for_shape(val: Any, shape: tuple[int, ...]) -> np.ndarray | None:
-    if val is None:
+def _slice_optional_3d_chunk(
+    src: Any,
+    ks: int,
+    ke: int,
+    *,
+    target_shape: tuple[int, ...],
+    vdim: str | None,
+    axis: int,
+    dtype: np.dtype[Any],
+) -> np.ndarray | None:
+    if src is None:
         return None
-    arr = np.asarray(val, dtype=np.float64)
-    if arr.shape != shape:
-        arr = np.broadcast_to(arr, shape)
-    return np.ascontiguousarray(arr, dtype=np.float64).reshape(-1)
+    if vdim is not None and is_dataarray(src):
+        sub = src.isel({vdim: slice(ks, ke)}) if vdim in src.dims else src
+        if tuple(sub.shape) == target_shape:
+            return _view_da_strided_3d(sub, vdim, dtype)[0]
+        vals = sub.data if isinstance(sub.data, np.ndarray) else np.asarray(sub.values)
+        return _view_nd_strided_3d(np.broadcast_to(vals, target_shape), axis, dtype)[0]
+    arr = np.asarray(src)
+    sub_arr = (
+        arr[(slice(None),) * axis + (slice(ks, ke),)]
+        if arr.ndim == len(target_shape)
+        else arr
+    )
+    if sub_arr.shape != target_shape:
+        sub_arr = np.broadcast_to(sub_arr, target_shape)
+    return _view_nd_strided_3d(sub_arr, axis, dtype)[0]
 
 
 def diagnose_precipitation_type(
@@ -1410,14 +1430,10 @@ def diagnose_precipitation_type(
             from .streaming import StreamingPrecipitationTypeAccumulator
 
             other_shape = t_arr.shape[:norm_ax] + t_arr.shape[norm_ax + 1 :]
-            sp_flat = _flat_surface_for_shape(sp_np, other_shape)
-            ts_flat = _flat_surface_for_shape(ts_np, other_shape)
-            pr_flat = _flat_surface_for_shape(pr_np, other_shape)
-            q_src = (
-                None
-                if (q_np is None or not use_wet_bulb)
-                else (q_np if q_np.shape == t_arr.shape else np.broadcast_to(q_np, t_arr.shape))
-            )
+            sp_flat = _flatten_surface(sp_np, target_shape=other_shape)
+            ts_flat = _flatten_surface(ts_np, target_shape=other_shape)
+            pr_flat = _flatten_surface(pr_np, target_shape=other_shape)
+            q_src = q_np if (q_np is not None and use_wet_bulb) else None
             acc = StreamingPrecipitationTypeAccumulator.hybrid(
                 ak_np,
                 bk_np,
@@ -1430,22 +1446,29 @@ def diagnose_precipitation_type(
                 precip_threshold=float(precip_threshold),
                 thresholds=thresh_dict,
             )
+
+            def _fetch_ptype_chunk(ks: int, ke: int) -> tuple[Any, ...]:
+                t_sub = t_arr[(slice(None),) * norm_ax + (slice(ks, ke),)]
+                return (
+                    _view_nd_strided_3d(t_sub, norm_ax, in_dtype)[0],
+                    pr_flat,
+                    _slice_optional_3d_chunk(
+                        q_src,
+                        ks,
+                        ke,
+                        target_shape=t_sub.shape,
+                        vdim=None,
+                        axis=norm_ax,
+                        dtype=in_dtype,
+                    ),
+                )
+
             res = _run_early_exit_hybrid_stream(
                 acc,
                 nlev=int(t_arr.shape[norm_ax]),
                 direction="bottom_up",
                 explicit_chunk_levels=v_chunk_explicit,
-                fetch_fn=lambda ks, ke: (
-                    _view_nd_strided_3d(
-                        t_arr[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, in_dtype
-                    )[0],
-                    pr_flat,
-                    None
-                    if q_src is None
-                    else _view_nd_strided_3d(
-                        q_src[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, in_dtype
-                    )[0],
-                ),
+                fetch_fn=_fetch_ptype_chunk,
             )
             return np.asarray(res, dtype=np.int32).reshape(other_shape)
 
@@ -1580,9 +1603,9 @@ def _ptype(
             sp_blk = _slice_weather_obj(sp_obj, selection, t_dims, vdim)
             ts_blk = _slice_weather_obj(ts_obj, selection, t_dims, vdim)
             pr_blk = _slice_weather_obj(pr_obj, selection, t_dims, vdim)
-            sp_flat = _flat_surface_for_shape(sp_blk, block_surf_shape)
-            ts_flat = _flat_surface_for_shape(ts_blk, block_surf_shape)
-            pr_flat = _flat_surface_for_shape(pr_blk, block_surf_shape)
+            sp_flat = _flatten_surface(sp_blk, target_shape=block_surf_shape)
+            ts_flat = _flatten_surface(ts_blk, target_shape=block_surf_shape)
+            pr_flat = _flatten_surface(pr_blk, target_shape=block_surf_shape)
             q_blk: Any = None
             if q_obj is not None and use_wet_bulb:
                 q_blk = (
@@ -1615,27 +1638,18 @@ def _ptype(
                 _qb: Any = q_blk,
             ) -> tuple[Any, ...]:
                 t_sel = _tb.isel({vdim: slice(ks, ke)})
-                q_chunk: Any = None
-                if _qb is not None:
-                    if is_dataarray(_qb):
-                        q_sub = _qb.isel({vdim: slice(ks, ke)}) if vdim in _qb.dims else _qb
-                        if tuple(q_sub.shape) == tuple(t_sel.shape):
-                            q_chunk = _view_da_strided_3d(q_sub, vdim, in_dtype)[0]
-                        else:
-                            q_vals = q_sub.data if isinstance(q_sub.data, np.ndarray) else np.asarray(q_sub.values)
-                            q_chunk = _view_nd_strided_3d(
-                                np.broadcast_to(q_vals, t_sel.shape), ax, in_dtype
-                            )[0]
-                    else:
-                        q_arr = np.asarray(_qb)
-                        q_src = q_arr if q_arr.shape == _tb.shape else np.broadcast_to(q_arr, _tb.shape)
-                        q_chunk = _view_nd_strided_3d(
-                            q_src[(slice(None),) * ax + (slice(ks, ke),)], ax, in_dtype
-                        )[0]
                 return (
                     _view_da_strided_3d(t_sel, vdim, in_dtype)[0],
                     _pf,
-                    q_chunk,
+                    _slice_optional_3d_chunk(
+                        _qb,
+                        ks,
+                        ke,
+                        target_shape=tuple(t_sel.shape),
+                        vdim=vdim,
+                        axis=ax,
+                        dtype=in_dtype,
+                    ),
                 )
 
             res = _run_early_exit_hybrid_stream(

@@ -500,10 +500,14 @@ def _slice_aligned(obj, selection: dict[str, slice]):
     return obj.isel(sub) if sub else obj
 
 
-def _flatten_surface(obj) -> np.ndarray | float | None:
+def _flatten_surface(
+    obj: Any,
+    *,
+    target_shape: tuple[int, ...] | None = None,
+) -> np.ndarray | float | None:
     if obj is None:
         return None
-    if isinstance(obj, (int, float)):
+    if target_shape is None and isinstance(obj, (int, float)):
         return float(obj)
     if isinstance(obj, np.ndarray):
         raw = obj
@@ -511,6 +515,11 @@ def _flatten_surface(obj) -> np.ndarray | float | None:
         raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
     else:
         raw = np.asarray(obj)
+    if target_shape is not None:
+        arr = np.asarray(raw, dtype=np.float64)
+        if arr.shape != target_shape:
+            arr = np.broadcast_to(arr, target_shape)
+        return np.ascontiguousarray(arr, dtype=np.float64).reshape(-1)
     if raw.dtype == np.float64 and raw.flags.c_contiguous:
         return raw.reshape(-1)
     return np.ascontiguousarray(raw, dtype=np.float64).reshape(-1)

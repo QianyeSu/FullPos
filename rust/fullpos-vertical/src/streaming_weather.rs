@@ -2130,8 +2130,7 @@ impl StreamingPrecipitationTypeAccumulator {
         } else {
             None
         };
-        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
-        seam.fill_nan();
+        let seam = ChunkSeamState::new(ncol, nlev, 0, 0, StreamDirection::BottomUp, true)?;
         Ok(Self {
             ncol,
             nlev,
@@ -2193,24 +2192,8 @@ impl StreamingPrecipitationTypeAccumulator {
         t_melt: Option<f64>,
         warm_nose_offset: f64,
     ) -> Result<Self> {
-        if let Some(tm) = t_melt {
-            if !tm.is_finite() || tm <= 0.0 {
-                return Err(FullposError::InvalidArgument(
-                    "t_melt override must be positive and finite".to_string(),
-                ));
-            }
-        }
-        if !warm_nose_offset.is_finite() || warm_nose_offset < 0.0 {
-            return Err(FullposError::InvalidArgument(
-                "warm_nose_offset must be non-negative and finite".to_string(),
-            ));
-        }
         let mut thresholds = PtypeThresholds::default();
-        if let Some(tm) = t_melt {
-            thresholds.t_melt = tm;
-        }
-        thresholds.t_warm_complete_offset = warm_nose_offset;
-        thresholds.t_sfc_rain_offset = warm_nose_offset;
+        thresholds.apply_legacy_overrides(t_melt, Some(warm_nose_offset))?;
         Self::new_hybrid_with_options(
             ak,
             bk,
@@ -2300,12 +2283,12 @@ impl StreamingPrecipitationTypeAccumulator {
         let nlev = self.nlev;
         let top_pressure_pa = self.top_pressure_pa;
         let precip_threshold = self.precip_threshold;
+        let active_wb = self.use_wet_bulb && q_chunk.is_some();
         let ctx = PrecipTypeStepCtx {
             nlev,
             top_pressure_pa,
             thermo: self.thermo,
             thresholds: self.thresholds,
-            use_wet_bulb: self.use_wet_bulb,
         };
         let Self {
             ak,
@@ -2343,101 +2326,78 @@ impl StreamingPrecipitationTypeAccumulator {
             n_outer,
             n_inner,
             &|col_start, mut tile| {
-                let tile_cols = tile.done.len();
-                let mut tile_done = 0usize;
-                for lj in 0..tile_cols {
-                    if tile.done[lj] != 0 {
-                        continue;
-                    }
-                    let j = col_start + lj;
-                    let is_dry = precip_rate
-                        .is_some_and(|pr| !pr[j].is_finite() || pr[j] <= precip_threshold);
-                    let ps_j = ps[j];
-                    if is_dry || !ps_j.is_finite() || ps_j <= 0.0 {
-                        tile.ptype[lj] = 0.0;
-                        tile.flags[lj] |= PTYPE_FLAG_RESOLVED;
-                        tile.done[lj] = 1;
-                        tile_done += 1;
-                        continue;
-                    }
-                    let ts_j = ts_slice.map(|s| s[j]);
-                    let off = j * chunk_levels;
-                    for lk in (0..chunk_levels).rev() {
-                        let k_glob = k_start + lk;
-                        let pb = if k_glob + 1 == nlev {
-                            ps_j
-                        } else {
-                            ak[k_glob + 1] + bk[k_glob + 1] * ps_j
-                        };
-                        let pf = 0.5 * (ak[k_glob] + bk[k_glob] * ps_j + pb);
-                        let tk = t_chunk.get_f64(off + lk);
-                        let qk = q_chunk.map(|qc| qc.get_f64(off + lk));
-                        if tile.step_col(lj, &ctx, k_glob, pf, tk, qk, ts_j) {
-                            tile_done += 1;
-                            break;
-                        }
-                    }
+                if active_wb {
+                    tile.run_1d::<true>(
+                        col_start,
+                        k_start,
+                        chunk_levels,
+                        nlev,
+                        ak,
+                        bk,
+                        ps,
+                        ts_slice,
+                        precip_rate,
+                        precip_threshold,
+                        t_chunk,
+                        q_chunk,
+                        &ctx,
+                    )
+                } else {
+                    tile.run_1d::<false>(
+                        col_start,
+                        k_start,
+                        chunk_levels,
+                        nlev,
+                        ak,
+                        bk,
+                        ps,
+                        ts_slice,
+                        precip_rate,
+                        precip_threshold,
+                        t_chunk,
+                        None,
+                        &ctx,
+                    )
                 }
-                tile_done
             },
             &|o, col_start, mut tile| {
-                let tile_cols = tile.done.len();
-                let global_col_start = o * n_inner + col_start;
-                let mut tile_done = 0usize;
-                let ps_row = &ps[global_col_start..global_col_start + tile_cols];
-                let pr_row =
-                    precip_rate.map(|pr| &pr[global_col_start..global_col_start + tile_cols]);
-                for lj in 0..tile_cols {
-                    if tile.done[lj] != 0 {
-                        continue;
-                    }
-                    let is_dry =
-                        pr_row.is_some_and(|pr| !pr[lj].is_finite() || pr[lj] <= precip_threshold);
-                    let ps_j = ps_row[lj];
-                    if is_dry || !ps_j.is_finite() || ps_j <= 0.0 {
-                        tile.ptype[lj] = 0.0;
-                        tile.flags[lj] |= PTYPE_FLAG_RESOLVED;
-                        tile.done[lj] = 1;
-                        tile_done += 1;
-                    }
+                if active_wb {
+                    tile.run_strided::<true>(
+                        o,
+                        col_start,
+                        k_start,
+                        chunk_levels,
+                        nlev,
+                        n_inner,
+                        ak,
+                        bk,
+                        ps,
+                        ts_slice,
+                        precip_rate,
+                        precip_threshold,
+                        t_chunk,
+                        q_chunk,
+                        &ctx,
+                    )
+                } else {
+                    tile.run_strided::<false>(
+                        o,
+                        col_start,
+                        k_start,
+                        chunk_levels,
+                        nlev,
+                        n_inner,
+                        ak,
+                        bk,
+                        ps,
+                        ts_slice,
+                        precip_rate,
+                        precip_threshold,
+                        t_chunk,
+                        None,
+                        &ctx,
+                    )
                 }
-                let mut active_cols = tile.done.iter().filter(|&&d| d == 0).count();
-                if active_cols == 0 {
-                    return tile_done;
-                }
-                let ts_row = ts_slice.map(|s| &s[global_col_start..global_col_start + tile_cols]);
-                let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
-                let mut q_scratch = RowScratch::for_opt_slice(q_chunk, tile_cols);
-                for lk in (0..chunk_levels).rev() {
-                    if active_cols == 0 {
-                        break;
-                    }
-                    let k_glob = k_start + lk;
-                    let a0 = ak[k_glob];
-                    let b0 = bk[k_glob];
-                    let is_bottom = k_glob + 1 == nlev;
-                    let a1 = if is_bottom { 0.0 } else { ak[k_glob + 1] };
-                    let b1 = if is_bottom { 1.0 } else { bk[k_glob + 1] };
-                    let row_off = (o * chunk_levels + lk) * n_inner + col_start;
-                    let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
-                    let q_row =
-                        q_chunk.map(|qc| read_tile_row_f64(qc, row_off, tile_cols, &mut q_scratch));
-                    for lj in 0..tile_cols {
-                        if tile.done[lj] != 0 {
-                            continue;
-                        }
-                        let ps_j = ps_row[lj];
-                        let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
-                        let tk = t_row[lj];
-                        let qk = q_row.as_ref().map(|r| r[lj]);
-                        let ts_j = ts_row.map(|r| r[lj]);
-                        if tile.step_col(lj, &ctx, k_glob, pf, tk, qk, ts_j) {
-                            tile_done += 1;
-                            active_cols -= 1;
-                        }
-                    }
-                }
-                tile_done
             },
         );
         *sm.done_count += newly_done;
@@ -2463,13 +2423,164 @@ struct PrecipTypeStepCtx {
     top_pressure_pa: f64,
     thermo: CustomThermo,
     thresholds: PtypeThresholds,
-    use_wet_bulb: bool,
 }
 
 impl PrecipTypeTile<'_> {
+    #[inline(always)]
+    fn resolve_dry_or_invalid(&mut self, lj: usize) -> bool {
+        self.ptype[lj] = 0.0;
+        self.flags[lj] |= PTYPE_FLAG_RESOLVED;
+        self.done[lj] = 1;
+        true
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn step_col(
+    fn run_1d<const USE_WET_BULB: bool>(
+        &mut self,
+        col_start: usize,
+        k_start: usize,
+        chunk_levels: usize,
+        nlev: usize,
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        ts_slice: Option<&[f64]>,
+        precip_rate: Option<&[f64]>,
+        precip_threshold: f64,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: Option<WeatherSlice<'_>>,
+        ctx: &PrecipTypeStepCtx,
+    ) -> usize {
+        let tile_cols = self.done.len();
+        let mut tile_done = 0usize;
+        for lj in 0..tile_cols {
+            if self.done[lj] != 0 {
+                continue;
+            }
+            let j = col_start + lj;
+            let is_dry =
+                precip_rate.is_some_and(|pr| !pr[j].is_finite() || pr[j] <= precip_threshold);
+            let ps_j = ps[j];
+            if is_dry || !ps_j.is_finite() || ps_j <= 0.0 {
+                self.resolve_dry_or_invalid(lj);
+                tile_done += 1;
+                continue;
+            }
+            let ts_j = ts_slice.map(|s| s[j]);
+            let off = j * chunk_levels;
+            for lk in (0..chunk_levels).rev() {
+                let k_glob = k_start + lk;
+                let pb = if k_glob + 1 == nlev {
+                    ps_j
+                } else {
+                    ak[k_glob + 1] + bk[k_glob + 1] * ps_j
+                };
+                let pf = 0.5 * (ak[k_glob] + bk[k_glob] * ps_j + pb);
+                let tk = t_chunk.get_f64(off + lk);
+                let qk = if USE_WET_BULB {
+                    q_chunk.map(|qc| qc.get_f64(off + lk))
+                } else {
+                    None
+                };
+                if self.step_col::<USE_WET_BULB>(lj, ctx, k_glob, pf, tk, qk, ts_j) {
+                    tile_done += 1;
+                    break;
+                }
+            }
+        }
+        tile_done
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_strided<const USE_WET_BULB: bool>(
+        &mut self,
+        o: usize,
+        col_start: usize,
+        k_start: usize,
+        chunk_levels: usize,
+        nlev: usize,
+        n_inner: usize,
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        ts_slice: Option<&[f64]>,
+        precip_rate: Option<&[f64]>,
+        precip_threshold: f64,
+        t_chunk: WeatherSlice<'_>,
+        q_chunk: Option<WeatherSlice<'_>>,
+        ctx: &PrecipTypeStepCtx,
+    ) -> usize {
+        let tile_cols = self.done.len();
+        let global_col_start = o * n_inner + col_start;
+        let mut tile_done = 0usize;
+        let ps_row = &ps[global_col_start..global_col_start + tile_cols];
+        let pr_row = precip_rate.map(|pr| &pr[global_col_start..global_col_start + tile_cols]);
+        for lj in 0..tile_cols {
+            if self.done[lj] != 0 {
+                continue;
+            }
+            let is_dry = pr_row.is_some_and(|pr| !pr[lj].is_finite() || pr[lj] <= precip_threshold);
+            let ps_j = ps_row[lj];
+            if is_dry || !ps_j.is_finite() || ps_j <= 0.0 {
+                self.resolve_dry_or_invalid(lj);
+                tile_done += 1;
+            }
+        }
+        let mut active_cols = self.done.iter().filter(|&&d| d == 0).count();
+        if active_cols == 0 {
+            return tile_done;
+        }
+        let ts_row = ts_slice.map(|s| &s[global_col_start..global_col_start + tile_cols]);
+        let mut t_scratch = RowScratch::for_slice(t_chunk, tile_cols);
+        let mut q_scratch = if USE_WET_BULB {
+            RowScratch::for_opt_slice(q_chunk, tile_cols)
+        } else {
+            RowScratch::Empty
+        };
+        for lk in (0..chunk_levels).rev() {
+            if active_cols == 0 {
+                break;
+            }
+            let k_glob = k_start + lk;
+            let a0 = ak[k_glob];
+            let b0 = bk[k_glob];
+            let is_bottom = k_glob + 1 == nlev;
+            let a1 = if is_bottom { 0.0 } else { ak[k_glob + 1] };
+            let b1 = if is_bottom { 1.0 } else { bk[k_glob + 1] };
+            let row_off = (o * chunk_levels + lk) * n_inner + col_start;
+            let t_row = read_tile_row_f64(t_chunk, row_off, tile_cols, &mut t_scratch);
+            let q_row = if USE_WET_BULB {
+                q_chunk.map(|qc| read_tile_row_f64(qc, row_off, tile_cols, &mut q_scratch))
+            } else {
+                None
+            };
+            for lj in 0..tile_cols {
+                if self.done[lj] != 0 {
+                    continue;
+                }
+                let ps_j = ps_row[lj];
+                let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
+                let tk = t_row[lj];
+                let qk = if USE_WET_BULB {
+                    q_row.as_ref().map(|r| r[lj])
+                } else {
+                    None
+                };
+                let ts_j = ts_row.map(|r| r[lj]);
+                if self.step_col::<USE_WET_BULB>(lj, ctx, k_glob, pf, tk, qk, ts_j) {
+                    tile_done += 1;
+                    active_cols -= 1;
+                }
+            }
+        }
+        tile_done
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_col<const USE_WET_BULB: bool>(
         &mut self,
         lj: usize,
         ctx: &PrecipTypeStepCtx,
@@ -2480,12 +2591,9 @@ impl PrecipTypeTile<'_> {
         t_sfc_j: Option<f64>,
     ) -> bool {
         if !tk.is_finite() || !pf.is_finite() || pf <= 0.0 {
-            self.ptype[lj] = 0.0;
-            self.flags[lj] |= PTYPE_FLAG_RESOLVED;
-            self.done[lj] = 1;
-            return true;
+            return self.resolve_dry_or_invalid(lj);
         }
-        let te_k = if ctx.use_wet_bulb {
+        let te_k = if USE_WET_BULB {
             if let Some(qv) = qk {
                 wet_bulb_temperature_with_tc(tk, qv, pf, ctx.thermo)
             } else {
@@ -2495,10 +2603,7 @@ impl PrecipTypeTile<'_> {
             tk
         };
         if !te_k.is_finite() {
-            self.ptype[lj] = 0.0;
-            self.flags[lj] |= PTYPE_FLAG_RESOLVED;
-            self.done[lj] = 1;
-            return true;
+            return self.resolve_dry_or_invalid(lj);
         }
 
         let t_melt = ctx.thresholds.t_melt;
@@ -2611,7 +2716,6 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
 
     fn reset(&mut self) {
         self.seam.reset();
-        self.seam.fill_nan();
         reset_vec_with(&mut self.prev_p, self.ncol, f64::NAN);
         reset_vec_with(&mut self.prev_te, self.ncol, f64::NAN);
         reset_vec_with(&mut self.t_ground, self.ncol, f64::NAN);
