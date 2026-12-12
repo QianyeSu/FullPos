@@ -459,7 +459,7 @@ def horizontal_interpolate(
             missing_mode=policy,
             pre_resolved_source=validated_sources,
         )
-    return _horizontal_interpolate_numpy(
+    return _horizontal_interpolate(
         values,
         source_grid=source_grid,
         source_pl=source_pl,
@@ -1067,7 +1067,7 @@ def _build_horizontal_slab_runner(
     return _run_slab
 
 
-def _horizontal_interpolate_numpy(
+def _horizontal_interpolate(
     values,
     *,
     source_grid,
@@ -1088,7 +1088,7 @@ def _horizontal_interpolate_numpy(
 ) -> Any:
     is_dask = is_dask_array(values)
     nloen = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=None)
-    source_shape, src_lats, src_lons = _resolve_numpy_source_geometry(
+    source_shape, src_lats, src_lons = _resolve_source_geometry(
         source_pl=nloen,
         source_grid=source_grid,
         values=values,
@@ -1124,7 +1124,7 @@ def _horizontal_interpolate_numpy(
     if is_dask:
         if is_dask_xarray(source_mask) or is_dask_array(source_mask):
             raise ValueError("Dask-backed source_mask is not supported; pass NumPy mask")
-        static_mask = _prepare_numpy_source_mask(
+        static_mask = _prepare_source_mask(
             source_mask,
             values_shape=values.shape,
             source_shape=source_shape,
@@ -1160,7 +1160,7 @@ def _horizontal_interpolate_numpy(
     arr = np.asarray(values)
     moved, leading_shape, original_axes = _move_source_to_end(arr, source_shape, axis)
     flat_count = 1 if not leading_shape else int(np.prod(leading_shape))
-    flat_mask = _prepare_numpy_source_mask(
+    flat_mask = _prepare_source_mask(
         source_mask,
         values_shape=arr.shape,
         source_shape=source_shape,
@@ -1613,7 +1613,7 @@ def _resolve_pundef(missing_value) -> float:
     return 1.0e20
 
 
-def _prepare_numpy_source_mask(
+def _prepare_source_mask(
     source_mask,
     *,
     values_shape: tuple[int, ...],
@@ -2041,7 +2041,7 @@ def _output_attrs(
     )
 
 
-def _resolve_numpy_source_geometry(
+def _resolve_source_geometry(
     *,
     source_pl: np.ndarray | None,
     source_grid,

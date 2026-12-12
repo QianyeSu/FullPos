@@ -442,7 +442,7 @@ def _frame_count_reduced(pl_arr: np.ndarray, frame: int) -> int:
     return top + mid + bot
 
 
-def _transpose_array_or_dask(arr: Any, perm: tuple[int, ...], *, contiguous_np: bool = False) -> Any:
+def _transpose_array(arr: Any, perm: tuple[int, ...], *, contiguous_np: bool = False) -> Any:
     if is_dask_array(arr):
         import dask.array as dask_da
 
@@ -451,7 +451,7 @@ def _transpose_array_or_dask(arr: Any, perm: tuple[int, ...], *, contiguous_np: 
     return np.ascontiguousarray(out) if contiguous_np else out
 
 
-def _moveaxis_array_or_dask(arr: Any, src: int, dst: int) -> Any:
+def _moveaxis_array(arr: Any, src: int, dst: int) -> Any:
     if is_dask_array(arr):
         import dask.array as dask_da
 
@@ -498,7 +498,7 @@ def _run_frame_op(
     if nfields <= 1:
         eff_chunk_size = max(1, nfields)
 
-    def _exec_np(arr_np: np.ndarray, arr_lead: tuple[int, ...]) -> np.ndarray:
+    def _eval_block(arr_np: np.ndarray, arr_lead: tuple[int, ...]) -> np.ndarray:
         arr_nfields = 1 if not arr_lead else int(np.prod(arr_lead))
         if arr_lead and 0 in arr_lead:
             return np.empty(arr_lead + out_spatial_shape, dtype=work_dtype)
@@ -547,7 +547,7 @@ def _run_frame_op(
 
         def _block(blk: np.ndarray) -> np.ndarray:
             b_arr = np.asarray(blk)
-            return _exec_np(b_arr, b_arr.shape[:d_lead_ndim])
+            return _eval_block(b_arr, b_arr.shape[:d_lead_ndim])
 
         map_kwargs: dict[str, Any] = {
             "chunks": out_chunks,
@@ -560,7 +560,7 @@ def _run_frame_op(
             map_kwargs["new_axis"] = d_in.ndim
         return dask_da.map_blocks(_block, d_in, **map_kwargs)
 
-    return _exec_np(np.asarray(data), lead_shape)
+    return _eval_block(np.asarray(data), lead_shape)
 
 
 def _mask_da_attrs(
@@ -700,7 +700,7 @@ def _frame_filter_da_core(
             )
             if orig_dims != ordered_dims:
                 perm = tuple(ordered_dims.index(d) for d in orig_dims)
-                raw_out = _transpose_array_or_dask(raw_out, perm, contiguous_np=True)
+                raw_out = _transpose_array(raw_out, perm, contiguous_np=True)
             return orig_dims, raw_out, out_attrs, None
 
         n_frame = _frame_count_reduced(pl_arr, frame)
@@ -784,7 +784,7 @@ def _frame_filter_da_core(
         )
         if orig_dims != ordered_dims:
             perm = tuple(ordered_dims.index(d) for d in orig_dims)
-            raw_out = _transpose_array_or_dask(raw_out, perm, contiguous_np=True)
+            raw_out = _transpose_array(raw_out, perm, contiguous_np=True)
         return orig_dims, raw_out, out_attrs, None
 
     n_frame = _frame_count_2d(ny, nx, frame)
@@ -1157,7 +1157,7 @@ def frame_filter(
             raise ValueError(
                 f"array axis {norm_ax} has length {arr.shape[norm_ax]}, expected {grid_obj.name} size {grid_obj.size}"
             )
-        moved = arr if norm_ax == arr.ndim - 1 else _moveaxis_array_or_dask(arr, norm_ax, -1)
+        moved = arr if norm_ax == arr.ndim - 1 else _moveaxis_array(arr, norm_ax, -1)
         pl_arr = _native_pl(grid_obj).astype(np.int64)
         if canon_mode == "mask":
             raw_out = _run_frame_op(
@@ -1172,7 +1172,7 @@ def frame_filter(
                 chunk_size=chunk_size,
                 num_threads=num_threads,
             )
-            out = raw_out if norm_ax == arr.ndim - 1 else _moveaxis_array_or_dask(raw_out, -1, norm_ax)
+            out = raw_out if norm_ax == arr.ndim - 1 else _moveaxis_array(raw_out, -1, norm_ax)
         else:
             n_frame = _frame_count_reduced(pl_arr, f)
             out = _run_frame_op(
@@ -1222,7 +1222,7 @@ def frame_filter(
             chunk_size=chunk_size,
             num_threads=num_threads,
         )
-        out = raw_out if inv_perm is None else _transpose_array_or_dask(raw_out, inv_perm)
+        out = raw_out if inv_perm is None else _transpose_array(raw_out, inv_perm)
     else:
         n_frame = _frame_count_2d(ny, nx, f)
         out = _run_frame_op(

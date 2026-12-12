@@ -1201,7 +1201,7 @@ def conservative_interpolate(
             axis=axis,
         )
 
-        def _dask_np_block(blk: np.ndarray) -> np.ndarray:
+        def _dask_eager_block(blk: np.ndarray) -> np.ndarray:
             blk_lead = blk.shape[: blk.ndim - len(src_shape)]
             return _run_moved(blk, blk_lead, src_shape, src_spec, mask_arg)
 
@@ -1213,7 +1213,7 @@ def conservative_interpolate(
             chunk_size=chunk_size,
             chunks=chunks,
             num_threads=num_threads,
-            run_block=_dask_np_block,
+            run_block=_dask_eager_block,
         )
 
     arr = np.asarray(values)
@@ -2374,7 +2374,7 @@ def mass_weighted_conservative_interpolate(
             raw_mask, src_shape=src_shape, leading_shape=(), n_src=n_src, axis=axis
         )
 
-        def _dask_mw_np_block(blk: np.ndarray) -> np.ndarray:
+        def _dask_mw_eager_block(blk: np.ndarray) -> np.ndarray:
             blk_lead = blk.shape[: blk.ndim - len(src_shape)]
             q_b, _ = _run_mw_moved(
                 blk,
@@ -2400,7 +2400,7 @@ def mass_weighted_conservative_interpolate(
             chunk_size=chunk_size,
             chunks=chunks,
             num_threads=num_threads,
-            run_block=_dask_mw_np_block,
+            run_block=_dask_mw_eager_block,
         )
 
     arr = np.asarray(values)

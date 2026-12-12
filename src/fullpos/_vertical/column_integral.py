@@ -129,7 +129,7 @@ def _reshape_collapsed(
     return np.asarray(out_arr).reshape(outer_shape + inner_shape)
 
 
-def _prepare_numpy_surface_field(
+def _prepare_surface_field(
     val,
     other_shape: tuple[int, ...],
     ncol: int,
@@ -153,7 +153,7 @@ def _prepare_numpy_surface_field(
     return np.ascontiguousarray(arr, dtype=np.float64).reshape((ncol,))
 
 
-def _prepare_numpy_pressure(
+def _prepare_pressure(
     p,
     *,
     outer_shape: tuple[int, ...],
@@ -190,7 +190,7 @@ def _prepare_numpy_pressure(
     return view_3d
 
 
-def _resolve_numpy_coord_kwargs(
+def _resolve_coord_kwargs(
     *,
     pressure,
     half_pressures,
@@ -213,8 +213,8 @@ def _resolve_numpy_coord_kwargs(
             "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
         )
 
-    pt_arg = _prepare_numpy_surface_field(p_top, other_shape, ncol, "p_top")
-    pb_arg = _prepare_numpy_surface_field(p_bottom, other_shape, ncol, "p_bottom")
+    pt_arg = _prepare_surface_field(p_top, other_shape, ncol, "p_top")
+    pb_arg = _prepare_surface_field(p_bottom, other_shape, ncol, "p_bottom")
 
     if hybrid_coefficients is not None:
         if surface_pressure is None:
@@ -226,16 +226,16 @@ def _resolve_numpy_coord_kwargs(
             raise ValueError(
                 f"hybrid coefficients length {ak.size} must equal nlev + 1 ({nlev + 1})"
             )
-        ps_arg = _prepare_numpy_surface_field(
+        ps_arg = _prepare_surface_field(
             surface_pressure, other_shape, ncol, "surface_pressure"
         )
         return {"ak": ak, "bk": bk, "ps": ps_arg}, pt_arg, pb_arg
 
-    ps_arg = _prepare_numpy_surface_field(
+    ps_arg = _prepare_surface_field(
         surface_pressure, other_shape, ncol, "surface_pressure"
     )
     if half_pressures is not None:
-        p_in = _prepare_numpy_pressure(
+        p_in = _prepare_pressure(
             half_pressures,
             outer_shape=outer_shape,
             inner_shape=inner_shape,
@@ -245,7 +245,7 @@ def _resolve_numpy_coord_kwargs(
         )
         return {"p_half": p_in, "ps": ps_arg}, pt_arg, pb_arg
 
-    p_in = _prepare_numpy_pressure(
+    p_in = _prepare_pressure(
         pressure,
         outer_shape=outer_shape,
         inner_shape=inner_shape,
@@ -996,7 +996,7 @@ def _auto_lead_chunks_for_budget(
     return merged or None
 
 
-def _resolve_numpy_streaming_plan(
+def _resolve_eager_streaming_plan(
     shape: tuple[int, ...],
     *,
     axis: int,
@@ -1650,7 +1650,7 @@ def column_integral(
         if norm_axis < 0 or norm_axis >= arr.ndim:
             raise ValueError(f"axis {axis} is out of bounds for array of dimension {arr.ndim}")
         work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-        should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+        should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             arr.shape,
             axis=norm_axis,
             itemsize=work_dtype.itemsize,
@@ -1660,7 +1660,7 @@ def column_integral(
             include_output_3d=False,
         )
         if should_stream:
-            return _stream_numpy_column_integral(
+            return _stream_column_integral(
                 arr,
                 norm_axis=norm_axis,
                 work_dtype=work_dtype,
@@ -1678,7 +1678,7 @@ def column_integral(
 
         vals_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
         nlev = vals_3d.shape[1]
-        coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=pressure,
             half_pressures=half_pressures,
             hybrid_coefficients=hybrid_coefficients,
@@ -1702,7 +1702,7 @@ def column_integral(
         return _reshape_collapsed(out, outer_shape, inner_shape)
 
 
-def _build_numpy_stream_acc(
+def _build_stream_acc(
     mode: str,
     *,
     norm_axis: int,
@@ -1730,9 +1730,9 @@ def _build_numpy_stream_acc(
         raise ValueError(
             "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
         )
-    pt_arg = _prepare_numpy_surface_field(p_top, other_shape, ncol, "p_top")
-    pb_arg = _prepare_numpy_surface_field(p_bottom, other_shape, ncol, "p_bottom")
-    ps_arg = _prepare_numpy_surface_field(surface_pressure, other_shape, ncol, "surface_pressure")
+    pt_arg = _prepare_surface_field(p_top, other_shape, ncol, "p_top")
+    pb_arg = _prepare_surface_field(p_bottom, other_shape, ncol, "p_bottom")
+    ps_arg = _prepare_surface_field(surface_pressure, other_shape, ncol, "surface_pressure")
 
     p_nd_arr: np.ndarray | None = None
     p_dt: np.dtype[Any] = np.dtype(np.float64)
@@ -1853,7 +1853,7 @@ def _build_numpy_stream_acc(
     return acc, p_nd_arr, p_dt, is_half, stream_dir
 
 
-def _stream_numpy_column_integral(
+def _stream_column_integral(
     arr: np.ndarray,
     *,
     norm_axis: int,
@@ -1876,7 +1876,7 @@ def _stream_numpy_column_integral(
     other_shape = outer_shape + inner_shape
     ncol = _prod(other_shape)
 
-    acc, p_nd_arr, p_dt, is_half, stream_dir = _build_numpy_stream_acc(
+    acc, p_nd_arr, p_dt, is_half, stream_dir = _build_stream_acc(
         "generic",
         norm_axis=norm_axis,
         nlev=nlev,
@@ -1913,7 +1913,7 @@ def _stream_numpy_column_integral(
     return _reshape_collapsed(native, outer_shape, inner_shape)
 
 
-def _stream_numpy_ivt(
+def _stream_ivt(
     q_arr: np.ndarray,
     u_arr: np.ndarray,
     v_arr: np.ndarray,
@@ -1936,7 +1936,7 @@ def _stream_numpy_ivt(
     other_shape = outer_shape + inner_shape
     ncol = _prod(other_shape)
 
-    acc, p_nd_arr, p_dt, is_half, stream_dir = _build_numpy_stream_acc(
+    acc, p_nd_arr, p_dt, is_half, stream_dir = _build_stream_acc(
         "ivt",
         norm_axis=norm_axis,
         nlev=nlev,
@@ -1977,7 +1977,7 @@ def _stream_numpy_ivt(
     )
 
 
-def _stream_numpy_column_energy(
+def _stream_column_energy(
     t_arr: np.ndarray,
     q_arr: np.ndarray | None,
     phi_arr: np.ndarray | None,
@@ -2002,10 +2002,10 @@ def _stream_numpy_column_energy(
     inner_shape = t_arr.shape[norm_axis + 1 :]
     other_shape = outer_shape + inner_shape
     ncol = _prod(other_shape)
-    orog_arg = _prepare_numpy_surface_field(
+    orog_arg = _prepare_surface_field(
         orography_geopotential, other_shape, ncol, "orography_geopotential"
     )
-    acc, p_nd_arr, p_dt, is_half, stream_dir = _build_numpy_stream_acc(
+    acc, p_nd_arr, p_dt, is_half, stream_dir = _build_stream_acc(
         "column_energy",
         norm_axis=norm_axis,
         nlev=nlev,
@@ -2162,7 +2162,7 @@ def diagnose_tcwv(
         raise ValueError(f"axis {axis} is out of bounds for array of dimension {arr.ndim}")
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+        should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             arr.shape,
             axis=norm_axis,
             itemsize=work_dtype.itemsize,
@@ -2173,7 +2173,7 @@ def diagnose_tcwv(
             name="diagnose_tcwv",
         )
         if should_stream:
-            return _stream_numpy_column_integral(
+            return _stream_column_integral(
                 arr,
                 norm_axis=norm_axis,
                 work_dtype=work_dtype,
@@ -2191,7 +2191,7 @@ def diagnose_tcwv(
 
         q_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
         nlev = q_3d.shape[1]
-        coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=pressure,
             half_pressures=half_pressures,
             hybrid_coefficients=hybrid_coefficients,
@@ -2467,7 +2467,7 @@ def diagnose_ivt(
         hybrid_coefficients=hybrid_coefficients,
     )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+        should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             q_arr.shape,
             axis=norm_axis,
             itemsize=work_dtype.itemsize,
@@ -2478,7 +2478,7 @@ def diagnose_ivt(
             name="diagnose_ivt",
         )
         if should_stream and can_v_stream:
-            return _stream_numpy_ivt(
+            return _stream_ivt(
                 q_arr,
                 u_arr,
                 v_arr,
@@ -2499,7 +2499,7 @@ def diagnose_ivt(
         u_3d, _, _, _ = _view_nd_strided_3d(u_arr, axis, work_dtype)
         v_3d, _, _, _ = _view_nd_strided_3d(v_arr, axis, work_dtype)
         nlev = q_3d.shape[1]
-        coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=pressure,
             half_pressures=half_pressures,
             hybrid_coefficients=hybrid_coefficients,
@@ -2864,7 +2864,7 @@ def diagnose_column_energy(
         hybrid_coefficients=hybrid_coefficients,
     )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+        should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             t_arr.shape,
             axis=norm_axis,
             itemsize=work_dtype.itemsize,
@@ -2875,7 +2875,7 @@ def diagnose_column_energy(
             name="diagnose_column_energy",
         )
         if should_stream and can_v_stream:
-            dse_c, mse_c, ke_c = _stream_numpy_column_energy(
+            dse_c, mse_c, ke_c = _stream_column_energy(
                 t_arr,
                 q_arr,
                 phi_arr,
@@ -2911,7 +2911,7 @@ def diagnose_column_energy(
         other_shape = outer_shape + inner_shape
         ncol = _prod(other_shape)
 
-        coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=pressure,
             half_pressures=half_pressures,
             hybrid_coefficients=hybrid_coefficients,
@@ -2923,7 +2923,7 @@ def diagnose_column_energy(
             norm_axis=norm_axis,
             nlev=nlev,
         )
-        orog_arg = _prepare_numpy_surface_field(
+        orog_arg = _prepare_surface_field(
             orography_geopotential, other_shape, ncol, "orography_geopotential"
         )
         rd, rm, rk = _native_col_fn("diagnose_column_energy")(

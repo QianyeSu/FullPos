@@ -576,7 +576,7 @@ def _strip_spatial_grid_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def _build_query_coords_for_xarray(
+def _build_query_coords(
     lat,
     lon,
     level,
@@ -1143,7 +1143,7 @@ def _interpolate_3d_dataarray(
     default_q_dims = (
         ("points",) if len(q_shape) == 1 else tuple(f"point_dim_{i}" for i in range(len(q_shape)))
     )
-    q_dims, q_coords = _build_query_coords_for_xarray(
+    q_dims, q_coords = _build_query_coords(
         lat, lon, level, q_shape, default_dims=default_q_dims
     )
     out_dims = batch_dims + q_dims
@@ -1401,7 +1401,7 @@ def _interpolate_3d_dataset(
     default_q_dims = (
         ("points",) if len(q_shape) == 1 else tuple(f"point_dim_{i}" for i in range(len(q_shape)))
     )
-    q_dims, q_coords = _build_query_coords_for_xarray(
+    q_dims, q_coords = _build_query_coords(
         lat, lon, level, q_shape, default_dims=default_q_dims
     )
     out_dims = batch_dims + q_dims
@@ -1731,7 +1731,7 @@ def sample_trajectories(
                     var_lists[name].append(out_ds_t[name].values)
 
             default_dims = _default_traj_dims(q_shape, t_ax, dims)
-            out_dims, coords = _build_query_coords_for_xarray(
+            out_dims, coords = _build_query_coords(
                 lats,
                 lon_raw if not is_dataarray(lons) else lons,
                 lev_raw if not is_dataarray(levels) else levels,
@@ -1795,7 +1795,7 @@ def sample_trajectories(
                 slices.append(out_t.values)
             stacked = np.stack(slices, axis=t_ax)
         default_dims = _default_traj_dims(q_shape, t_ax, dims)
-        out_dims, coords = _build_query_coords_for_xarray(
+        out_dims, coords = _build_query_coords(
             lats, lons, levels, q_shape, default_dims=default_dims
         )
         if time_dim in ref.coords and out_dims[t_ax] not in coords:

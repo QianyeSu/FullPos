@@ -667,7 +667,7 @@ def _prepare_uv_data(
 ) -> tuple[Any, Any, tuple[int, ...], tuple[int, ...] | None, np.dtype, bool]:
     has_dask = is_dask_array(u) or is_dask_array(v)
     if not has_dask:
-        u_m, v_m, leading_shape, moved_back, work_dtype = _prepare_uv_numpy(u, v, shape, axis)
+        u_m, v_m, leading_shape, moved_back, work_dtype = _prepare_uv(u, v, shape, axis)
         return u_m, v_m, leading_shape, moved_back, work_dtype, False
 
     import dask.array as dask_da
@@ -698,7 +698,7 @@ def _prepare_uv_data(
     return u_m, v_m, leading_shape, moved_back, work_dtype, True
 
 
-def _prepare_uv_numpy(
+def _prepare_uv(
     u: Any,
     v: Any,
     shape: tuple[int, int],
@@ -758,7 +758,7 @@ def _prepare_e3_data(
             if moved.shape == leading_shape + shape:
                 return moved
         raise ValueError(f"{name} shape {arr_d.shape} must match {shape} or {leading_shape + shape}")
-    return _prepare_e3_numpy(
+    return _prepare_e3(
         e3,
         shape=shape,
         leading_shape=leading_shape,
@@ -887,7 +887,7 @@ def _move_dask_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tupl
     return _move_horizontal_from_end(arr, tgt_shape, moved_back, n_h)
 
 
-def _prepare_e3_numpy(
+def _prepare_e3(
     e3: Any,
     *,
     shape: tuple[int, int],
@@ -972,7 +972,7 @@ def _slice_cgrid_slab(
     return np.ascontiguousarray(np.stack(planes, axis=0), dtype=dtype)
 
 
-def _run_cgrid_numpy_slabbed(
+def _run_cgrid_slabbed(
     *,
     op_name: str,
     u_m: np.ndarray,
@@ -1124,7 +1124,7 @@ def _dispatch_cgrid_op(
             loc = block_info[0]["array-location"]
             e3_res = _extract_e3_block(np_e3, dask_e3_meta, extra, loc, lead_ndim)
             blk_lead = tuple(int(s) for s in ub.shape[:-2])
-            res = _run_cgrid_numpy_slabbed(
+            res = _run_cgrid_slabbed(
                 op_name=op_name,
                 u_m=np.asarray(ub),
                 v_m=np.asarray(vb),
@@ -1162,7 +1162,7 @@ def _dispatch_cgrid_op(
         )
         return _move_dask_h_from_end(out_d, tgt_shape, moved_back, 2)
 
-    res = _run_cgrid_numpy_slabbed(
+    res = _run_cgrid_slabbed(
         op_name=op_name,
         u_m=u_m,
         v_m=v_m,

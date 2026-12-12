@@ -1890,7 +1890,7 @@ def _run_xr_per_col_thermo(
     return out
 
 
-def _run_np_per_col_thermo(
+def _run_per_col_thermo(
     primary: np.ndarray,
     *,
     fields: tuple[np.ndarray | None, ...],
@@ -2029,7 +2029,7 @@ def cap_saturation_humidity(
         raise ValueError("cap_saturation_humidity expects at least 2D arrays (..., nlev)")
     out_dtype = np.dtype(np.float32) if (t_arr.dtype == np.float32 and q_arr.dtype == np.float32) else np.dtype(np.float64)
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        return _run_np_per_col_thermo(
+        return _run_per_col_thermo(
             t_arr,
             fields=(q_arr,),
             out_dtype=out_dtype,
@@ -2270,7 +2270,7 @@ def gpept(
         else np.dtype(np.float64)
     )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        return _run_np_per_col_thermo(
+        return _run_per_col_thermo(
             t_arr,
             fields=(th_arr,),
             out_dtype=out_dtype,
@@ -2375,7 +2375,7 @@ def gpiet(
         else np.dtype(np.float64)
     )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        return _run_np_per_col_thermo(
+        return _run_per_col_thermo(
             t_arr,
             fields=(q_arr, cp_arr),
             out_dtype=out_dtype,

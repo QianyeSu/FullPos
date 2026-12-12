@@ -27,7 +27,7 @@ from .column_integral import (
     _leading_chunk_selections,
     _prod,
     _resolve_col_batch_size,
-    _resolve_numpy_streaming_plan,
+    _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
     _run_early_exit_hybrid_stream,
     _view_da_strided_3d,
@@ -82,7 +82,7 @@ def _native_fn(name: str) -> Any:
     return fn
 
 
-def _resolve_numpy_axis(arr: np.ndarray, axis: int | None, nlev_hint: int | None = None) -> int:
+def _resolve_axis(arr: np.ndarray, axis: int | None, nlev_hint: int | None = None) -> int:
     if axis is not None:
         return int(axis)
     if arr.ndim == 1:
@@ -97,7 +97,7 @@ def _resolve_numpy_axis(arr: np.ndarray, axis: int | None, nlev_hint: int | None
     return -1
 
 
-def _as_np_or_none(val: Any) -> np.ndarray | None:
+def _as_array_or_none(val: Any) -> np.ndarray | None:
     if val is None:
         return None
     if is_dataarray(val):
@@ -443,7 +443,7 @@ def diagnose_freezing_level(
             g_val=g_val,
         )
         with _budget_ctx(max_mem), scoped_threads(num_threads):
-            return _freezing_level_xarray(
+            return _freezing_level(
                 t_da,
                 vdim=vdim,
                 pressure=pressure,
@@ -475,7 +475,7 @@ def diagnose_freezing_level(
             g_val=g_val,
         )
         with _budget_ctx(max_mem), scoped_threads(num_threads):
-            return _freezing_level_xarray(
+            return _freezing_level(
                 temperature,
                 vdim=vdim,
                 pressure=pressure,
@@ -503,13 +503,13 @@ def diagnose_freezing_level(
         from .pressure import _coefficients_from_source
 
         ak, bk = _coefficients_from_source(hybrid_coefficients)
-    ak_np = _as_np_or_none(ak)
-    bk_np = _as_np_or_none(bk)
-    p_np = _as_np_or_none(pressure)
-    q_np = _as_np_or_none(specific_humidity)
-    gh_np = _as_np_or_none(geopotential_height)
-    sp_np = _as_np_or_none(surface_pressure)
-    zs_arr = _as_np_or_none(
+    ak_np = _as_array_or_none(ak)
+    bk_np = _as_array_or_none(bk)
+    p_np = _as_array_or_none(pressure)
+    q_np = _as_array_or_none(specific_humidity)
+    gh_np = _as_array_or_none(geopotential_height)
+    sp_np = _as_array_or_none(surface_pressure)
+    zs_arr = _as_array_or_none(
         _resolve_surface_z_sfc_obj(
             z_sfc=z_sfc,
             orography_geopotential=orography_geopotential,
@@ -521,11 +521,11 @@ def diagnose_freezing_level(
         if ak_np is not None
         else (int(p_np.size) if (p_np is not None and p_np.ndim == 1) else None)
     )
-    ax = _resolve_numpy_axis(t_arr, axis, nlev_hint)
+    ax = _resolve_axis(t_arr, axis, nlev_hint)
     norm_ax = ax + t_arr.ndim if ax < 0 else ax
     out_dtype = np.dtype(np.float32) if t_arr.dtype == np.float32 else np.dtype(np.float64)
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+        should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             t_arr.shape,
             axis=norm_ax,
             itemsize=out_dtype.itemsize,
@@ -595,7 +595,7 @@ def diagnose_freezing_level(
     }
 
 
-def _freezing_level_xarray(
+def _freezing_level(
     t_da: Any,
     *,
     vdim: str,
@@ -802,7 +802,7 @@ def _freezing_level_xarray(
 # ===========================================================================
 
 
-def _slice_np_leading(arr: np.ndarray | None, nd_sel: Any, target_shape: tuple[int, ...]) -> np.ndarray | None:
+def _slice_leading(arr: np.ndarray | None, nd_sel: Any, target_shape: tuple[int, ...]) -> np.ndarray | None:
     if arr is None:
         return None
     if arr.ndim == 0:
@@ -811,7 +811,7 @@ def _slice_np_leading(arr: np.ndarray | None, nd_sel: Any, target_shape: tuple[i
     return b[nd_sel]
 
 
-def _slice_np_axis_batch(
+def _slice_axis_batch(
     arr: np.ndarray | None,
     *,
     norm_ax: int,
@@ -1058,15 +1058,15 @@ def diagnose_wind_gust(
                 from .pressure import _coefficients_from_source
 
                 ak, bk = _coefficients_from_source(hybrid_coefficients)
-            ak_np = _as_np_or_none(ak)
-            bk_np = _as_np_or_none(bk)
-            sp_np = _as_np_or_none(surface_pressure)
+            ak_np = _as_array_or_none(ak)
+            bk_np = _as_array_or_none(bk)
+            sp_np = _as_array_or_none(surface_pressure)
             if ak_np is None or bk_np is None or sp_np is None:
                 raise ValueError(
                     "3D wind gust streaming requires hybrid level coordinates (ak, bk, surface_pressure)"
                 )
             nlev_hint = int(ak_np.size - 1)
-            ax = _resolve_numpy_axis(u_arr, axis, nlev_hint)
+            ax = _resolve_axis(u_arr, axis, nlev_hint)
             norm_ax = ax % u_arr.ndim
             outer_shape = u_arr.shape[:norm_ax]
             nlev = int(u_arr.shape[norm_ax])
@@ -1075,7 +1075,7 @@ def diagnose_wind_gust(
             work_dtype = np.dtype(np.float32) if u_arr.dtype == np.float32 else np.dtype(np.float64)
             u10_arr = np.asarray(u10_in)
             v10_arr = np.zeros_like(u10_arr) if v10_in is None else np.asarray(v10_in)
-            _, v_chunk_explicit = _resolve_numpy_streaming_plan(
+            _, v_chunk_explicit = _resolve_eager_streaming_plan(
                 u_arr.shape,
                 axis=norm_ax,
                 itemsize=work_dtype.itemsize,
@@ -1198,7 +1198,7 @@ def diagnose_wind_gust(
             }
             return xr.DataArray(out, dims=template.dims, coords=coords, attrs=attrs, name="fg10")
 
-        np_opts = [_as_np_or_none(item) for item in opt_inputs]
+        np_opts = [_as_array_or_none(item) for item in opt_inputs]
         u10_np = np_opts[0]
         assert u10_np is not None
         out_dtype = np.dtype(np.float32) if u10_np.dtype == np.float32 else np.dtype(np.float64)
@@ -1216,7 +1216,7 @@ def diagnose_wind_gust(
         if batch_cols < ncol and u10_np.ndim >= 1:
             out_np = np.empty(u10_np.shape, dtype=out_dtype)
             for nd_sel, _, _ in _iter_contiguous_col_slices(u10_np.shape, batch_cols):
-                sliced_np = [_slice_np_leading(arr, nd_sel, u10_np.shape) for arr in np_opts]
+                sliced_np = [_slice_leading(arr, nd_sel, u10_np.shape) for arr in np_opts]
                 out_np[nd_sel] = _call_2d_gust(*sliced_np)
             return out_np
         return _call_2d_gust(*np_opts)
@@ -1280,7 +1280,7 @@ def diagnose_precipitation_type(
             q_da = _pick_var(ds, specific_humidity, ("q", "specific_humidity", "hus"), require_dim=vdim)
             ts_da = _pick_var(ds, t_sfc, ("t2m", "2t", "t_sfc", "skt", "ts"))
             pr_da = _pick_var(ds, precip, ("tp", "precip", "pr"))
-            return _ptype_xarray(
+            return _ptype(
                 t_da,
                 vdim=vdim,
                 pressure=pressure,
@@ -1306,7 +1306,7 @@ def diagnose_precipitation_type(
         if is_dataarray(temperature):
             xr = import_xarray()
             vdim = _detect_vertical_dim(temperature, dim)
-            return _ptype_xarray(
+            return _ptype(
                 temperature,
                 vdim=vdim,
                 pressure=pressure,
@@ -1334,19 +1334,19 @@ def diagnose_precipitation_type(
             from .pressure import _coefficients_from_source
 
             ak, bk = _coefficients_from_source(hybrid_coefficients)
-        ak_np = _as_np_or_none(ak)
-        bk_np = _as_np_or_none(bk)
-        p_np = _as_np_or_none(pressure)
-        q_np = _as_np_or_none(specific_humidity)
-        sp_np = _as_np_or_none(surface_pressure)
-        ts_np = _as_np_or_none(t_sfc)
-        pr_np = _as_np_or_none(precip)
+        ak_np = _as_array_or_none(ak)
+        bk_np = _as_array_or_none(bk)
+        p_np = _as_array_or_none(pressure)
+        q_np = _as_array_or_none(specific_humidity)
+        sp_np = _as_array_or_none(surface_pressure)
+        ts_np = _as_array_or_none(t_sfc)
+        pr_np = _as_array_or_none(precip)
         nlev_hint = (
             int(ak_np.size - 1)
             if ak_np is not None
             else (int(p_np.size) if (p_np is not None and p_np.ndim == 1) else None)
         )
-        ax = _resolve_numpy_axis(t_arr, axis, nlev_hint)
+        ax = _resolve_axis(t_arr, axis, nlev_hint)
         norm_ax = ax % t_arr.ndim
         in_dtype = np.dtype(np.float32) if t_arr.dtype == np.float32 else np.dtype(np.float64)
         explicit_v_stream = (
@@ -1354,7 +1354,7 @@ def diagnose_precipitation_type(
             or isinstance(chunks, int)
             or (isinstance(chunks, Mapping) and (norm_ax in chunks or axis in chunks))
         )
-        _, v_chunk_explicit = _resolve_numpy_streaming_plan(
+        _, v_chunk_explicit = _resolve_eager_streaming_plan(
             t_arr.shape,
             axis=norm_ax,
             itemsize=in_dtype.itemsize,
@@ -1415,17 +1415,17 @@ def diagnose_precipitation_type(
                 p_sub = (
                     p_np
                     if (p_np is None or p_np.ndim <= 1)
-                    else _slice_np_axis_batch(p_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev)
+                    else _slice_axis_batch(p_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev)
                 )
                 out[nd_sel] = fn(
                     t_arr[full_sel],
                     pressure=p_sub,
-                    specific_humidity=_slice_np_axis_batch(q_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
+                    specific_humidity=_slice_axis_batch(q_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
                     ak=ak_np,
                     bk=bk_np,
-                    surface_pressure=_slice_np_axis_batch(sp_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
-                    t_sfc=_slice_np_axis_batch(ts_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
-                    precip=_slice_np_axis_batch(pr_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
+                    surface_pressure=_slice_axis_batch(sp_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
+                    t_sfc=_slice_axis_batch(ts_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
+                    precip=_slice_axis_batch(pr_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
                     axis=ax,
                     use_wet_bulb=bool(use_wet_bulb),
                     precip_threshold=float(precip_threshold),
@@ -1451,7 +1451,7 @@ def diagnose_precipitation_type(
         )
 
 
-def _ptype_xarray(
+def _ptype(
     t_da: Any,
     *,
     vdim: str,
@@ -1668,7 +1668,7 @@ def diagnose_cloud_base(
                 vert_dim=vdim,
                 g_val=g_val,
             )
-            return _cloud_base_xarray(
+            return _cloud_base(
                 cc_da,
                 vdim=vdim,
                 pressure=pressure,
@@ -1701,7 +1701,7 @@ def diagnose_cloud_base(
                 orography_geopotential=orography_geopotential,
                 g_val=g_val,
             )
-            return _cloud_base_xarray(
+            return _cloud_base(
                 cloud_cover,
                 vdim=vdim,
                 pressure=pressure,
@@ -1731,13 +1731,13 @@ def diagnose_cloud_base(
             from .pressure import _coefficients_from_source
 
             ak, bk = _coefficients_from_source(hybrid_coefficients)
-        ak_np = _as_np_or_none(ak)
-        bk_np = _as_np_or_none(bk)
-        p_np = _as_np_or_none(pressure)
-        h_np = _as_np_or_none(height)
-        t_np = _as_np_or_none(temperature)
-        q_np = _as_np_or_none(specific_humidity)
-        sp_np = _as_np_or_none(surface_pressure)
+        ak_np = _as_array_or_none(ak)
+        bk_np = _as_array_or_none(bk)
+        p_np = _as_array_or_none(pressure)
+        h_np = _as_array_or_none(height)
+        t_np = _as_array_or_none(temperature)
+        q_np = _as_array_or_none(specific_humidity)
+        sp_np = _as_array_or_none(surface_pressure)
         nlev_hint = (
             int(ak_np.size - 1)
             if ak_np is not None
@@ -1747,17 +1747,17 @@ def diagnose_cloud_base(
                 else (int(h_np.size) if (h_np is not None and h_np.ndim == 1) else None)
             )
         )
-        ax = _resolve_numpy_axis(cc_arr, axis, nlev_hint)
+        ax = _resolve_axis(cc_arr, axis, nlev_hint)
         norm_ax = ax % cc_arr.ndim
         out_dtype = np.dtype(np.float32) if cc_arr.dtype == np.float32 else np.dtype(np.float64)
-        zs_arr = _as_np_or_none(
+        zs_arr = _as_array_or_none(
             _resolve_surface_z_sfc_obj(
                 z_sfc=z_sfc,
                 orography_geopotential=orography_geopotential,
                 g_val=g_val,
             )
         )
-        should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+        should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             cc_arr.shape,
             axis=norm_ax,
             itemsize=out_dtype.itemsize,
@@ -1842,23 +1842,23 @@ def diagnose_cloud_base(
                 p_sub = (
                     p_np
                     if (p_np is None or p_np.ndim <= 1)
-                    else _slice_np_axis_batch(p_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev)
+                    else _slice_axis_batch(p_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev)
                 )
                 h_sub = (
                     h_np
                     if (h_np is None or h_np.ndim <= 1)
-                    else _slice_np_axis_batch(h_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev)
+                    else _slice_axis_batch(h_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev)
                 )
                 zb_b, zc_b, zba_b, zca_b, pb_b, pc_b = fn(
                     cc_arr[full_sel],
                     pressure=p_sub,
                     height=h_sub,
-                    temperature=_slice_np_axis_batch(t_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
-                    specific_humidity=_slice_np_axis_batch(q_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
+                    temperature=_slice_axis_batch(t_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
+                    specific_humidity=_slice_axis_batch(q_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
                     ak=ak_np,
                     bk=bk_np,
-                    surface_pressure=_slice_np_axis_batch(sp_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
-                    z_sfc=_slice_np_axis_batch(zs_arr, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
+                    surface_pressure=_slice_axis_batch(sp_np, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
+                    z_sfc=_slice_axis_batch(zs_arr, norm_ax=norm_ax, nd_sel=nd_sel, other_shape=other_shape, nlev=nlev),
                     axis=ax,
                     base_threshold=float(base_threshold),
                     ceiling_threshold=float(ceiling_threshold),
@@ -1910,7 +1910,7 @@ def diagnose_cloud_base(
     return out
 
 
-def _cloud_base_xarray(
+def _cloud_base(
     cc_da: Any,
     *,
     vdim: str,

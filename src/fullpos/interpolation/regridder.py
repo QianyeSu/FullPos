@@ -131,7 +131,7 @@ def _dask_regrid_vector_block(
         work_dtype = np.float32 if block.dtype == np.float32 else np.float64
         return np.empty((2, *leading_shape, *regridder.target_shape), dtype=work_dtype)
     with scoped_threads(num_threads):
-        u_out, v_out = regridder._apply_vector_numpy(
+        u_out, v_out = regridder._apply_vector_eager(
             block[0],
             block[1],
             rotate_from_grid=rotate_from_grid,
@@ -806,7 +806,7 @@ class Regridder:
             return "missing_if_heaviest_missing"
         return "missing_if_any_missing"
 
-    def _regrid_csr_numpy(
+    def _regrid_csr(
         self,
         values,
         *,
@@ -1241,7 +1241,7 @@ class Regridder:
             )
 
             if self._fpw is not None:
-                return self._regrid_csr_numpy(values, axis=axis, chunk_size=resolved_chunk_size)
+                return self._regrid_csr(values, axis=axis, chunk_size=resolved_chunk_size)
 
             if (
                 self.method == "masked"
@@ -1752,7 +1752,7 @@ class Regridder:
             rot_cache[key] = cached
         return cached
 
-    def _apply_vector_numpy(
+    def _apply_vector_eager(
         self,
         u,
         v,
@@ -2064,7 +2064,7 @@ class Regridder:
                     chunk_size=resolved_chunk_size,
                     num_threads=num_threads,
                 )
-            return self._apply_vector_numpy(
+            return self._apply_vector_eager(
                 u,
                 v,
                 rotate_from_grid=rotate_from_grid,
@@ -2443,7 +2443,7 @@ class Regridder:
             u_sub = np.asarray(u_t.isel(idx).values)
             v_sub = np.asarray(v_t.isel(idx).values)
             sub_mask = mask_arr[slice_tuple] if mask_is_leading else mask_arr
-            uc, vc = self._apply_vector_numpy(
+            uc, vc = self._apply_vector_eager(
                 u_sub,
                 v_sub,
                 rotate_from_grid=rotate_from_grid,

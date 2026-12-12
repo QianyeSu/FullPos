@@ -3360,7 +3360,7 @@ class LamSpectralTransform:
         d_in = darr.rechunk(rechunk_spec) if rechunk_spec else darr
         return d_in, work_dtype
 
-    def _run_ci_numpy_slabbed(
+    def _run_ci_slabbed(
         self,
         arrays: tuple[np.ndarray, ...],
         *,
@@ -3534,7 +3534,7 @@ class LamSpectralTransform:
             del ext
             return lam_crop_ci_domain(filt_ext, (ny_in, nx_in), chunk_size=None)
 
-        return self._run_ci_numpy_slabbed(
+        return self._run_ci_slabbed(
             (arr,),
             chunk_size=chunk_size,
             num_threads=num_threads,
@@ -3654,7 +3654,7 @@ class LamSpectralTransform:
                 lam_crop_ci_domain(df_dy_ext, (ny_in, nx_in), chunk_size=None),
             )
 
-        return self._run_ci_numpy_slabbed(
+        return self._run_ci_slabbed(
             (arr,),
             chunk_size=chunk_size,
             num_threads=num_threads,
@@ -3809,7 +3809,7 @@ class LamSpectralTransform:
             del div_ext
             return vor_ci, div_ci
 
-        return self._run_ci_numpy_slabbed(
+        return self._run_ci_slabbed(
             (u_arr, v_arr),
             chunk_size=chunk_size,
             num_threads=num_threads,

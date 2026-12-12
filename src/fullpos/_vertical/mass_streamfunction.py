@@ -40,7 +40,7 @@ from .column_integral import (
     _parse_hybrid_coeffs,
     _pressure_coord_in_pa,
     _prod,
-    _resolve_numpy_streaming_plan,
+    _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
     _select_hybrid_subset,
     _slice_aligned,
@@ -902,7 +902,7 @@ def _mass_streamfunction_impl(
         )
 
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+    should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
         arr.shape,
         axis=norm_v,
         itemsize=work_dtype.itemsize,

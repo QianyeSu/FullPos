@@ -700,7 +700,7 @@ def _output_attrs(
     return out
 
 
-def _as_raw_or_dask(val: Any) -> Any:
+def _as_raw(val: Any) -> Any:
     if val is None:
         return None
     if is_dataarray(val):
@@ -708,7 +708,7 @@ def _as_raw_or_dask(val: Any) -> Any:
     return val if is_dask_array(val) else np.asarray(val)
 
 
-def _wrap_like_xarray(arr: Any, template, name: str | None = None):
+def _wrap_like(arr: Any, template, name: str | None = None):
     if is_dataarray(template):
         xr = import_xarray()
         return xr.DataArray(
@@ -809,10 +809,10 @@ def correct_surface_orography(
     """
     from .interpolation.kernels import correct_surface_orography_kernel
 
-    src_o = _as_raw_or_dask(source_orography)
-    tgt_o = _as_raw_or_dask(target_orography)
+    src_o = _as_raw(source_orography)
+    tgt_o = _as_raw(target_orography)
     opt_inputs = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
-    opt_raw = {k: _as_raw_or_dask(v) for k, v in opt_inputs.items()}
+    opt_raw = {k: _as_raw(v) for k, v in opt_inputs.items()}
     active_keys = [k for k, v in opt_raw.items() if v is not None]
     templates = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
 
@@ -866,7 +866,7 @@ def correct_surface_orography(
             new_axis=0,
         )
         return {
-            k: _wrap_like_xarray(stacked[i], templates.get(k), name=k)
+            k: _wrap_like(stacked[i], templates.get(k), name=k)
             for i, k in enumerate(active_keys)
         }
 
@@ -910,7 +910,7 @@ def correct_surface_orography(
                         if k not in raw_out:
                             raw_out[k] = np.empty((n_units,) + arr_p.shape[1:], dtype=arr_p.dtype)
                         raw_out[k][start:stop] = arr_p
-                return {k: _wrap_like_xarray(v, templates.get(k), name=k) for k, v in raw_out.items()}
+                return {k: _wrap_like(v, templates.get(k), name=k) for k, v in raw_out.items()}
 
         raw = correct_surface_orography_kernel(
             src_o,
@@ -926,7 +926,7 @@ def correct_surface_orography(
             clip_humidity=clip_humidity,
             rh_percent=rh_percent,
         )
-        return {k: _wrap_like_xarray(v, templates.get(k), name=k) for k, v in raw.items()}
+        return {k: _wrap_like(v, templates.get(k), name=k) for k, v in raw.items()}
 
 
 def clip_physical_fields(
@@ -954,11 +954,11 @@ def clip_physical_fields(
     """
     from .interpolation.kernels import clip_physical_field_kernel
 
-    lsm_arr = _as_raw_or_dask(lsm)
-    ts_arr = _as_raw_or_dask(surface_temperature)
+    lsm_arr = _as_raw(lsm)
+    ts_arr = _as_raw(surface_temperature)
 
     def _clip_one(val: Any, kind: str, template: Any) -> Any:
-        raw = _as_raw_or_dask(val)
+        raw = _as_raw(val)
         if is_dask_array(raw) or is_dask_array(lsm_arr) or is_dask_array(ts_arr):
             arrays: list[Any] = [raw]
             has_lsm = lsm_arr is not None
@@ -986,9 +986,9 @@ def clip_physical_fields(
                 )
 
             out_d = _dask_map_aligned_arrays(arrays, _blk, out_dtype=np.dtype(raw.dtype))
-            return _wrap_like_xarray(out_d, template)
+            return _wrap_like(out_d, template)
 
-        def _run_np(chunk_arr: np.ndarray) -> np.ndarray:
+        def _run_chunk(chunk_arr: np.ndarray) -> np.ndarray:
             return clip_physical_field_kernel(
                 chunk_arr,
                 kind,
@@ -1005,7 +1005,7 @@ def clip_physical_fields(
                 raw,
                 op_name="clip_physical_fields",
                 scratch_mult=2,
-                fn=_run_np,
+                fn=_run_chunk,
                 chunk_size=chunk_size,
                 budget=budget,
             )
@@ -1021,7 +1021,7 @@ def clip_physical_fields(
                     sea_val=sea_val,
                     threshold=threshold,
                 )
-        return _wrap_like_xarray(clipped, template)
+        return _wrap_like(clipped, template)
 
     if is_dataset(fields):
         xr = import_xarray()
@@ -1075,7 +1075,7 @@ def diagnose_surface_achmt(
     from .interpolation.kernels import diagnose_surface_achmt_kernel
 
     inputs = [
-        _as_raw_or_dask(x)
+        _as_raw(x)
         for x in (t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf)
     ]
     out_names = ("t2m", "q2m", "rh2m", "u10m", "v10m", "wind_speed_10m")

@@ -276,7 +276,7 @@ def diagnose_potential_vorticity(
                 rv_flat = (
                     _flatten_hybrid_columns(relative_vorticity.isel(selection) if selection else relative_vorticity, hybrid_dim)
                     if relative_vorticity is not None
-                    else _flatten_np_hybrid(rv_arr, t_b.dims.index(hybrid_dim))
+                    else _flatten_hybrid_array(rv_arr, t_b.dims.index(hybrid_dim))
                 )
                 tm_flat = (
                     _flatten_hybrid_columns(
@@ -284,7 +284,7 @@ def diagnose_potential_vorticity(
                         hybrid_dim,
                     )
                     if temperature_meridional_gradient is not None
-                    else _flatten_np_hybrid(tm_arr, t_b.dims.index(hybrid_dim))
+                    else _flatten_hybrid_array(tm_arr, t_b.dims.index(hybrid_dim))
                 )
                 tl_flat = (
                     _flatten_hybrid_columns(
@@ -292,7 +292,7 @@ def diagnose_potential_vorticity(
                         hybrid_dim,
                     )
                     if temperature_zonal_gradient is not None
-                    else _flatten_np_hybrid(tl_arr, t_b.dims.index(hybrid_dim))
+                    else _flatten_hybrid_array(tl_arr, t_b.dims.index(hybrid_dim))
                 )
                 spm_flat = (
                     _flatten_surface_columns(_surface_block(spm, selection))
@@ -383,7 +383,7 @@ def diagnose_potential_vorticity(
     return PotentialVorticityDiagnostic(potential_vorticity=pv, potential_temperature=theta)
 
 
-def _flatten_np_hybrid(arr: np.ndarray, h_axis: int) -> np.ndarray:
+def _flatten_hybrid_array(arr: np.ndarray, h_axis: int) -> np.ndarray:
     moved = arr if h_axis == arr.ndim - 1 else np.moveaxis(arr, h_axis, -1)
     nlev = arr.shape[h_axis]
     if moved.dtype == np.float64 and moved.flags.c_contiguous:

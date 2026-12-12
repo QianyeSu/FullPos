@@ -192,7 +192,7 @@ def _reshape_from_strided_3d(
     return arr_3d.reshape(outer_shape + (nout,) + inner_shape)
 
 
-def _prepare_numpy_surface_pressure(
+def _prepare_surface_pressure(
     ps,
     other_shape: tuple[int, ...],
     ncol: int,
@@ -210,7 +210,7 @@ def _prepare_numpy_surface_pressure(
     return np.ascontiguousarray(arr, dtype=np.float64).reshape((ncol,))
 
 
-def _prepare_numpy_half_pressures(
+def _prepare_half_pressures(
     p_half,
     *,
     outer_shape: tuple[int, ...],
@@ -328,7 +328,7 @@ def _stream_conservative_block(
     return unflatten_strided_output(native, outer_shape, inner_shape, nout, out_dtype)
 
 
-def _resolve_numpy_remap_stream_plan(
+def _resolve_remap_stream_plan(
     *,
     nlev: int,
     ncol: int,
@@ -393,7 +393,7 @@ def _resolve_numpy_remap_stream_plan(
     )
 
 
-def _remap_numpy(
+def _remap_array(
     values: np.ndarray,
     *,
     source_half_pressures,
@@ -444,18 +444,18 @@ def _remap_numpy(
             raise ValueError(
                 f"source hybrid coefficients length {ak_src.size} must equal nlev + 1 ({nlev + 1})"
             )
-        ps_src = _prepare_numpy_surface_pressure(surface_pressure, other_shape, ncol, "surface_pressure")
+        ps_src = _prepare_surface_pressure(surface_pressure, other_shape, ncol, "surface_pressure")
         if target_hybrid_coefficients is not None:
             ak_tgt, bk_tgt = _parse_hybrid_coeffs(target_hybrid_coefficients)
             ps_tgt = (
                 None
                 if target_surface_pressure is None
-                else _prepare_numpy_surface_pressure(
+                else _prepare_surface_pressure(
                     target_surface_pressure, other_shape, ncol, "target_surface_pressure"
                 )
             )
             nout = int(ak_tgt.size - 1)
-            plan = _resolve_numpy_remap_stream_plan(
+            plan = _resolve_remap_stream_plan(
                 nlev=nlev, ncol=ncol, nout=nout, itemsize=work_dtype.itemsize,
                 n_fields=1, chunks=chunks, auto_stream=auto_stream,
             )
@@ -483,7 +483,7 @@ def _remap_numpy(
                 positive_definite,
             )
             return _reshape_from_strided_3d(out_3d, outer_shape, inner_shape, nout)
-        p_tgt, nout = _prepare_numpy_half_pressures(
+        p_tgt, nout = _prepare_half_pressures(
             target_half_pressures,
             outer_shape=outer_shape,
             inner_shape=inner_shape,
@@ -491,7 +491,7 @@ def _remap_numpy(
             expected_n=None,
             name="target_half_pressures",
         )
-        plan = _resolve_numpy_remap_stream_plan(
+        plan = _resolve_remap_stream_plan(
             nlev=nlev, ncol=ncol, nout=nout, itemsize=work_dtype.itemsize,
             n_fields=1, chunks=chunks, auto_stream=auto_stream,
         )
@@ -518,7 +518,7 @@ def _remap_numpy(
         )
         return _reshape_from_strided_3d(out_3d, outer_shape, inner_shape, nout)
 
-    p_src, _ = _prepare_numpy_half_pressures(
+    p_src, _ = _prepare_half_pressures(
         source_half_pressures,
         outer_shape=outer_shape,
         inner_shape=inner_shape,
@@ -534,9 +534,9 @@ def _remap_numpy(
                 "target_surface_pressure (or surface_pressure) is required when target_hybrid_coefficients is provided"
             )
         ak_tgt, bk_tgt = _parse_hybrid_coeffs(target_hybrid_coefficients)
-        ps_tgt = _prepare_numpy_surface_pressure(ps_for_tgt, other_shape, ncol, "target_surface_pressure")
+        ps_tgt = _prepare_surface_pressure(ps_for_tgt, other_shape, ncol, "target_surface_pressure")
         nout = int(ak_tgt.size - 1)
-        plan = _resolve_numpy_remap_stream_plan(
+        plan = _resolve_remap_stream_plan(
             nlev=nlev, ncol=ncol, nout=nout, itemsize=work_dtype.itemsize,
             n_fields=1 if p_src_is_1d else 2, chunks=chunks, auto_stream=auto_stream,
         )
@@ -565,7 +565,7 @@ def _remap_numpy(
             positive_definite,
         )
         return _reshape_from_strided_3d(out_3d, outer_shape, inner_shape, nout)
-    p_tgt, nout = _prepare_numpy_half_pressures(
+    p_tgt, nout = _prepare_half_pressures(
         target_half_pressures,
         outer_shape=outer_shape,
         inner_shape=inner_shape,
@@ -573,7 +573,7 @@ def _remap_numpy(
         expected_n=None,
         name="target_half_pressures",
     )
-    plan = _resolve_numpy_remap_stream_plan(
+    plan = _resolve_remap_stream_plan(
         nlev=nlev, ncol=ncol, nout=nout, itemsize=work_dtype.itemsize,
         n_fields=1 if p_src_is_1d else 2, chunks=chunks, auto_stream=auto_stream,
     )
@@ -1068,7 +1068,7 @@ def _remap_dataarray(
     return xr_mod.DataArray(out_values, dims=out_dims, coords=coords, attrs=attrs, name=obj.name)
 
 
-def _remap_xarray(
+def _remap_field(
     values,
     *,
     source_half_pressures,
@@ -1430,7 +1430,7 @@ def vertical_conservative_remap(
 
     with scoped_threads(num_threads):
         if is_xarray(values):
-            return _remap_xarray(
+            return _remap_field(
                 values,
                 source_half_pressures=source_half_pressures,
                 target_half_pressures=target_half_pressures,
@@ -1450,7 +1450,7 @@ def vertical_conservative_remap(
                 auto_stream=auto_stream,
             )
 
-        return _remap_numpy(
+        return _remap_array(
             values,
             source_half_pressures=source_half_pressures,
             target_half_pressures=target_half_pressures,

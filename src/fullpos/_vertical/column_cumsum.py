@@ -32,10 +32,10 @@ from .column_integral import (
     _native_col_fn,
     _normalize_xr_surface_field,
     _parse_hybrid_coeffs,
-    _prepare_numpy_surface_field,
+    _prepare_surface_field,
     _prod,
-    _resolve_numpy_coord_kwargs,
-    _resolve_numpy_streaming_plan,
+    _resolve_coord_kwargs,
+    _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
     _resolve_xr_coord_mode,
     _select_hybrid_subset,
@@ -502,7 +502,7 @@ def _column_cumsum_impl(
     if norm_axis < 0 or norm_axis >= arr.ndim:
         raise ValueError(f"axis {axis} is out of bounds for array of dimension {arr.ndim}")
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+    should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
         arr.shape,
         axis=norm_axis,
         itemsize=work_dtype.itemsize,
@@ -512,7 +512,7 @@ def _column_cumsum_impl(
         include_output_3d=True,
     )
     if should_stream:
-        return _stream_numpy_column_cumsum(
+        return _stream_column_cumsum(
             arr,
             norm_axis=norm_axis,
             work_dtype=work_dtype,
@@ -532,7 +532,7 @@ def _column_cumsum_impl(
 
     vals_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
     nlev = vals_3d.shape[1]
-    coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+    coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
         pressure=pressure,
         half_pressures=half_pressures,
         hybrid_coefficients=hybrid_coefficients,
@@ -603,7 +603,7 @@ def _iter_nd_non_vertical_slices(
     return [tuple(s) for s in out_slices]
 
 
-def _stream_numpy_column_cumsum(
+def _stream_column_cumsum(
     arr: np.ndarray,
     *,
     norm_axis: int,
@@ -698,7 +698,7 @@ def _stream_numpy_column_cumsum(
     slices = _iter_nd_non_vertical_slices(arr.shape, norm_axis, bytes_per_col)
     if len(slices) == 1:
         vals_3d, _, _, _ = _view_nd_strided_3d(arr, norm_axis, work_dtype)
-        coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=pressure,
             half_pressures=half_pressures,
             hybrid_coefficients=None,
@@ -729,7 +729,7 @@ def _stream_numpy_column_cumsum(
         sub = arr[sl_nd]
         sub_3d, s_outer, s_inner, _ = _view_nd_strided_3d(sub, norm_axis, work_dtype)
         p_sub = p_arr[sl_nd]
-        coord_kw, pt_arg, pb_arg = _resolve_numpy_coord_kwargs(
+        coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=None if is_half else p_sub,
             half_pressures=p_sub if is_half else None,
             hybrid_coefficients=None,
@@ -809,25 +809,25 @@ class StreamingColumnCumsumAccumulator:
         other_shape = self._outer_shape + self._inner_shape
         ncol = self._n_outer * self._n_inner
 
-        def _unwrap_xr(v):
+        def _unwrap(v):
             if v is not None and is_dataarray(v):
                 return np.asarray(v.values)
             return v
 
-        sp_val = _unwrap_xr(surface_pressure)
-        pt_val = _unwrap_xr(p_top)
-        pb_val = _unwrap_xr(p_bottom)
-        p_val = _unwrap_xr(pressure)
-        ph_val = _unwrap_xr(half_pressures)
+        sp_val = _unwrap(surface_pressure)
+        pt_val = _unwrap(p_top)
+        pb_val = _unwrap(p_bottom)
+        p_val = _unwrap(pressure)
+        ph_val = _unwrap(half_pressures)
 
         mode_count = sum(x is not None for x in (p_val, ph_val, hybrid_coefficients))
         if mode_count != 1:
             raise ValueError(
                 "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
             )
-        pt_arg = _prepare_numpy_surface_field(pt_val, other_shape, ncol, "p_top")
-        pb_arg = _prepare_numpy_surface_field(pb_val, other_shape, ncol, "p_bottom")
-        ps_arg = _prepare_numpy_surface_field(sp_val, other_shape, ncol, "surface_pressure")
+        pt_arg = _prepare_surface_field(pt_val, other_shape, ncol, "p_top")
+        pb_arg = _prepare_surface_field(pb_val, other_shape, ncol, "p_bottom")
+        ps_arg = _prepare_surface_field(sp_val, other_shape, ncol, "surface_pressure")
 
         coord_kw: dict[str, Any]
         if hybrid_coefficients is not None:
