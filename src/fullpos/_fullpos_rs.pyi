@@ -3078,17 +3078,21 @@ class StreamingTropopauseAccumulator:
         ak: Any,
         bk: Any,
         ps: Any,
-        p_min_pa: float = 5000.0,
-        p_max_pa: float = 50000.0,
+        p_min_pa: float | None = None,
+        p_max_pa: float | None = None,
         constants: Any = None,
         input_itemsize: int = 8,
-        lapse_rate: float = 0.002,
+        lapse_rate: float | None = None,
+        mode: int = 2,
+        orog: Any = None,
+        config: Any = None,
     ) -> StreamingTropopauseAccumulator: ...
     def update(
         self,
         k_start: int,
         k_stop: int,
         t: Any,
+        q: Any = None,
     ) -> bool: ...
     def finalize(self, consume: bool = False) -> dict[str, Any]: ...
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...

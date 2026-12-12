@@ -22,8 +22,8 @@ use fullpos_vertical::{
     StreamingTropopauseAccumulator as RsStreamingTropopauseAccumulator,
     StreamingVerticalInterpAccumulator as RsStreamingVerticalInterpAccumulator,
     StreamingWindGustAccumulator as RsStreamingWindGustAccumulator, SubfreezingMode,
-    ThermodynamicConstants as RsThermodynamicConstants, VerticalStreamInterpMode,
-    WindGustOptions as RsWindGustOptions,
+    ThermodynamicConstants as RsThermodynamicConstants, TropopauseOptions as RsTropopauseOptions,
+    VerticalStreamInterpMode, WindGustOptions as RsWindGustOptions,
 };
 use numpy::ndarray::Array1;
 use numpy::{
@@ -3147,53 +3147,94 @@ pub struct StreamingTropopauseAccumulator {
 #[pymethods]
 impl StreamingTropopauseAccumulator {
     #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, p_min_pa=5000.0, p_max_pa=50000.0, constants=None, input_itemsize=8, lapse_rate=0.002))]
+    #[pyo3(signature = (
+        ak,
+        bk,
+        ps,
+        p_min_pa=None,
+        p_max_pa=None,
+        constants=None,
+        input_itemsize=8,
+        lapse_rate=None,
+        mode=2,
+        orog=None,
+        config=None
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn hybrid(
         py: Python<'_>,
         ak: &Bound<'_, PyAny>,
         bk: &Bound<'_, PyAny>,
         ps: &Bound<'_, PyAny>,
-        p_min_pa: f64,
-        p_max_pa: f64,
+        p_min_pa: Option<f64>,
+        p_max_pa: Option<f64>,
         constants: Option<&Bound<'_, PyAny>>,
         input_itemsize: usize,
-        lapse_rate: f64,
+        lapse_rate: Option<f64>,
+        mode: u8,
+        orog: Option<&Bound<'_, PyAny>>,
+        config: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
-        let inner = RsStreamingTropopauseAccumulator::new_hybrid_with_lapse_rate(
+        let mut cfg = crate::vertical::tropopause_config_from_opt(py, config)?;
+        cfg.apply_legacy_overrides(p_min_pa, p_max_pa, lapse_rate)
+            .map_err(error_to_py)?;
+        let orog_v = extract_opt_flat_f64(orog, "orog")?;
+        let inner = RsStreamingTropopauseAccumulator::new_hybrid_with_options(
             &ak_v,
             &bk_v,
             &ps_v,
-            p_min_pa,
-            p_max_pa,
-            tc,
+            RsTropopauseOptions {
+                mode,
+                config: Some(cfg),
+                orography_geopotential: orog_v.as_deref(),
+                constants: Some(&tc),
+            },
             input_itemsize,
-            lapse_rate,
         )
         .map_err(error_to_py)?;
         Ok(Self { inner, nlev, ncol })
     }
 
+    #[pyo3(signature = (k_start, k_stop, t, q=None))]
     fn update(
         &mut self,
         py: Python<'_>,
         k_start: isize,
         k_stop: isize,
         t: &Bound<'_, PyAny>,
+        q: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
         let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
         let cl = ke - ks;
         let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
+        let q_ext = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+        if let Some((_, q_no, q_ni)) = &q_ext {
+            if *q_no != no || *q_ni != ni {
+                return Err(value_err(
+                    "q chunk layout must match t chunk layout".to_string(),
+                ));
+            }
+        }
         let tr = tb.as_slice();
+        let qr = q_ext.as_ref().map(|(qb, _, _)| qb.as_slice());
         detach_scoped(py, || {
-            if tr.is_f32() {
-                self.inner.update_chunk::<f32>(ks, ke, tr.as_f32(), no, ni)
+            if tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
+                self.inner.update_chunk_with_humidity::<f32>(
+                    ks,
+                    ke,
+                    tr.as_f32(),
+                    qr.map(|qs| qs.as_f32()),
+                    no,
+                    ni,
+                )
             } else {
                 let t64 = tr.as_f64_cow();
-                self.inner.update_chunk::<f64>(ks, ke, &t64, no, ni)
+                let q64 = qr.map(|qs| qs.as_f64_cow());
+                self.inner
+                    .update_chunk_with_humidity::<f64>(ks, ke, &t64, q64.as_deref(), no, ni)
             }
         })
         .map_err(error_to_py)
@@ -3205,10 +3246,11 @@ impl StreamingTropopauseAccumulator {
             .inner
             .finalize_with_consume(consume)
             .map_err(error_to_py)?;
-        let d = dict_from_f64_vecs(
-            py,
-            vec![("pressure", res.pressure), ("temperature", res.temperature)],
-        )?;
+        let mut pairs = vec![("pressure", res.pressure), ("temperature", res.temperature)];
+        if let Some(geop) = res.geopotential {
+            pairs.push(("geopotential", geop));
+        }
+        let d = dict_from_f64_vecs(py, pairs)?;
         d.set_item(
             "level_index",
             Array1::from_vec(res.level_index).into_pyarray(py),

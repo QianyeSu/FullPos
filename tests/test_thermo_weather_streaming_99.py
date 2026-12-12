@@ -209,9 +209,11 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
     tr_mem = diagnose_tropopause(
         ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), max_mem=512
     )
-    np.testing.assert_allclose(tr_mem["pressure"].values, tr_ref["pressure"].values, rtol=1e-12)
-    assert tr_str["pressure"].shape == tr_ref["pressure"].shape
-    assert np.all(np.isfinite(tr_str["pressure"].values))
+    for var_f in ("pressure", "temperature"):
+        np.testing.assert_allclose(tr_mem[var_f].values, tr_ref[var_f].values, rtol=rtol, atol=1e-4, err_msg=var_f)
+        np.testing.assert_allclose(tr_str[var_f].values, tr_ref[var_f].values, rtol=rtol, atol=1e-4, err_msg=var_f)
+    np.testing.assert_array_equal(tr_mem["level_index"].values, tr_ref["level_index"].values)
+    np.testing.assert_array_equal(tr_str["level_index"].values, tr_ref["level_index"].values)
 
     # 2. CAPE/CIN streaming & tight budget (parcel="surface" matches OpenIFS FPCINCAPE across all 8 outputs)
     cc_ref = diagnose_cape_cin(

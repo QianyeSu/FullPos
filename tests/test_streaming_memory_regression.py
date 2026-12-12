@@ -332,3 +332,90 @@ def test_wind_gust_3d_broadcasts_scalar_surface_options(monkeypatch) -> None:
         assert ps_f.shape == (ny * nx,) and u10_f.shape == (ny * nx,)
         assert z0_f is not None and z0_f.shape == (ny * nx,) and np.allclose(z0_f, 0.05)
         assert cp_f is not None and cp_f.shape == (ny * nx,) and np.allclose(cp_f, 5e-4)
+
+
+def test_tropopause_auto_streams_under_tight_resource_budget_via_planner(monkeypatch) -> None:
+    import importlib
+
+    import pytest
+
+    xr = pytest.importorskip("xarray")
+    from fullpos._resource_budget import PlannerPolicy, ResourceBudget, resource_budget
+
+    vs = importlib.import_module("fullpos._vertical.streaming")
+    vt = importlib.import_module("fullpos._vertical.thermodynamics")
+
+    nlev, ny, nx = 16, 4, 4
+    ncol = ny * nx
+    ak = np.zeros(nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    t_da = xr.DataArray(np.full((nlev, ny, nx), 240.0, dtype=np.float64), dims=("hybrid", "y", "x"))
+    q_da = xr.DataArray(np.full((nlev, ny, nx), 1e-4, dtype=np.float64), dims=("hybrid", "y", "x"))
+    sp_da = xr.DataArray(np.full((ny, nx), 100_000.0, dtype=np.float64), dims=("y", "x"))
+    orog_da = xr.DataArray(np.full((ny, nx), 500.0, dtype=np.float64), dims=("y", "x"))
+
+    assert not vt._resolve_vertical_streaming_plan(
+        t_da, vdim="hybrid", chunks=None, auto_stream=None, n_3d_fields=1, name="diagnose_tropopause"
+    )[0]
+
+    seen: list[tuple[int, bool, bool]] = []
+
+    class _FakeTropoAcc:
+        @classmethod
+        def hybrid(cls, ak_a, bk_a, ps_a, **kwargs):
+            seen.append((int(kwargs["mode"]), kwargs.get("orog") is not None, kwargs.get("config") is not None))
+            return cls()
+
+    def _fake_mono(t_flat, *a, **kw):
+        b_ncol = t_flat.size // nlev
+        return (
+            np.zeros(b_ncol, dtype=np.int32),
+            np.full(b_ncol, 25_000.0),
+            np.full(b_ncol, 215.0),
+            np.full(b_ncol, 100_000.0),
+        )
+
+    def _fake_stream(acc, *, nlev: int, **kwargs):
+        return {
+            "level_index": np.full(ncol, 5, dtype=np.int32),
+            "pressure": np.full(ncol, 20_000.0),
+            "temperature": np.full(ncol, 210.0),
+            "geopotential": np.full(ncol, 110_000.0),
+        }
+
+    monkeypatch.setattr(vt, "_native_vertical_fn", lambda name: _fake_mono)
+    monkeypatch.setattr(vs, "StreamingTropopauseAccumulator", _FakeTropoAcc)
+    monkeypatch.setattr(vt, "_run_early_exit_hybrid_stream", _fake_stream)
+
+    tight = ResourceBudget(
+        max_mem=4096,
+        policy=PlannerPolicy(slab_min_chunk_bytes=1, slab_budget_fraction=0.25, high_watermark_ratio=0.25),
+    )
+    with resource_budget(tight):
+        ds_wmo = vt.diagnose_tropopause(
+            t_da,
+            surface_pressure=sp_da,
+            hybrid_coefficients=(ak, bk),
+            orography_geopotential=orog_da,
+            method="wmo",
+            config={"wmo_lapse_rate": 0.0025},
+        )
+        ds_hum = vt.diagnose_tropopause(
+            t_da,
+            specific_humidity=q_da,
+            surface_pressure=sp_da,
+            hybrid_coefficients=(ak, bk),
+            method="humidity",
+        )
+        ds_off = vt.diagnose_tropopause(
+            t_da,
+            surface_pressure=sp_da,
+            hybrid_coefficients=(ak, bk),
+            method="troplev",
+            auto_stream=False,
+        )
+
+    assert seen == [(2, True, True), (1, False, False)]
+    assert np.all(ds_wmo["level_index"].values == 5) and "geopotential" in ds_wmo
+    assert np.all(ds_hum["level_index"].values == 5)
+    assert np.all(ds_off["level_index"].values == 0)
