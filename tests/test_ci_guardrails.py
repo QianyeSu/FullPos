@@ -87,6 +87,10 @@ def test_live_src_fullpos_passes_internal_lib_helper_naming() -> None:
     assert guardrails.scan_internal_lib_helper_names(REPO_ROOT) == []
 
 
+def test_live_api_rst_covers_all_object_exports() -> None:
+    assert guardrails.scan_api_doc_coverage(REPO_ROOT) == []
+
+
 def test_extract_object_exports_supports_plain_and_annotated_dicts() -> None:
     plain_src = """
 _OBJECT_EXPORTS = {

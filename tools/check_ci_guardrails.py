@@ -759,6 +759,21 @@ def scan_new_undocumented_exports(root: pathlib.Path, base_ref: str) -> list[str
     return check_new_exports_documented(base_exports, current_exports, api_rst_text)
 
 
+def scan_api_doc_coverage(root: pathlib.Path) -> list[str]:
+    """Verify every exported symbol in src/fullpos/__init__.py is referenced in docs/api.rst."""
+    init_path = root / "src" / "fullpos" / "__init__.py"
+    api_rst_path = root / "docs" / "api.rst"
+    if not init_path.is_file() or not api_rst_path.is_file():
+        return []
+    exports = extract_object_exports_source(init_path.read_text(encoding="utf-8"))
+    api_rst_text = api_rst_path.read_text(encoding="utf-8")
+    errors: list[str] = []
+    for sym in sorted(exports):
+        if not re.search(rf"\b{re.escape(sym)}\b", api_rst_text):
+            errors.append(f"undocumented public export in docs/api.rst: {sym}")
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -766,6 +781,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_vertical_lazy_imports(root))
     errors.extend(scan_unapproved_detach(root))
     errors.extend(scan_internal_lib_helper_names(root))
+    errors.extend(scan_api_doc_coverage(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))
