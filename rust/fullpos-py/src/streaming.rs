@@ -2938,23 +2938,8 @@ impl StreamingPrecipitationTypeAccumulator {
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
         let mut pt = crate::weather::ptype_thresholds_from_opt(py, thresholds)?;
-        if let Some(tm) = t_melt {
-            if !tm.is_finite() || tm <= 0.0 {
-                return Err(value_err(
-                    "t_melt override must be positive and finite".to_string(),
-                ));
-            }
-            pt.t_melt = tm;
-        }
-        if let Some(wno) = warm_nose_offset {
-            if !wno.is_finite() || wno < 0.0 {
-                return Err(value_err(
-                    "warm_nose_offset must be non-negative and finite".to_string(),
-                ));
-            }
-            pt.t_warm_complete_offset = wno;
-            pt.t_sfc_rain_offset = wno;
-        }
+        pt.apply_legacy_overrides(t_melt, warm_nose_offset)
+            .map_err(error_to_py)?;
         let ts_v = extract_opt_flat_f64(t_sfc, "t_sfc")?;
         let inner = RsStreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
             &ak_v,
@@ -2998,37 +2983,29 @@ impl StreamingPrecipitationTypeAccumulator {
         let pr_v = extract_opt_flat_f64(precip, "precip")?;
         let tr = tb.as_slice();
         let qr = q_ext.as_ref().map(|(qb, _, _)| qb.as_slice());
-        detach_scoped(py, || match qr {
-            Some(qs) if tr.is_f32() && qs.is_f32() => self.inner.update_chunk_with_humidity::<f32>(
-                ks,
-                ke,
-                tr.as_f32(),
-                Some(qs.as_f32()),
-                pr_v.as_deref(),
-                no,
-                ni,
-            ),
-            Some(qs) => {
-                let t64 = tr.as_f64_cow();
-                let q64 = qs.as_f64_cow();
-                self.inner.update_chunk_with_humidity::<f64>(
+        detach_scoped(py, || {
+            if tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
+                self.inner.update_chunk_with_humidity::<f32>(
                     ks,
                     ke,
-                    &t64,
-                    Some(&q64),
+                    tr.as_f32(),
+                    qr.map(|qs| qs.as_f32()),
                     pr_v.as_deref(),
                     no,
                     ni,
                 )
-            }
-            None if tr.is_f32() => {
-                self.inner
-                    .update_chunk::<f32>(ks, ke, tr.as_f32(), pr_v.as_deref(), no, ni)
-            }
-            None => {
+            } else {
                 let t64 = tr.as_f64_cow();
-                self.inner
-                    .update_chunk::<f64>(ks, ke, &t64, pr_v.as_deref(), no, ni)
+                let q64 = qr.map(|qs| qs.as_f64_cow());
+                self.inner.update_chunk_with_humidity::<f64>(
+                    ks,
+                    ke,
+                    &t64,
+                    q64.as_deref(),
+                    pr_v.as_deref(),
+                    no,
+                    ni,
+                )
             }
         })
         .map_err(error_to_py)

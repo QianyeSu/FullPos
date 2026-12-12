@@ -2342,6 +2342,32 @@ impl PtypeThresholds {
         }
         Ok(())
     }
+
+    /// Apply legacy `(t_melt, warm_nose_offset)` overrides with finite/range checks.
+    pub fn apply_legacy_overrides(
+        &mut self,
+        t_melt: Option<f64>,
+        warm_nose_offset: Option<f64>,
+    ) -> Result<()> {
+        if let Some(tm) = t_melt {
+            if !tm.is_finite() || tm <= 0.0 {
+                return Err(FullposError::InvalidArgument(
+                    "t_melt override must be positive and finite".to_string(),
+                ));
+            }
+            self.t_melt = tm;
+        }
+        if let Some(wno) = warm_nose_offset {
+            if !wno.is_finite() || wno < 0.0 {
+                return Err(FullposError::InvalidArgument(
+                    "warm_nose_offset must be non-negative and finite".to_string(),
+                ));
+            }
+            self.t_warm_complete_offset = wno;
+            self.t_sfc_rain_offset = wno;
+        }
+        Ok(())
+    }
 }
 
 enum PtypeColSource<'a> {
