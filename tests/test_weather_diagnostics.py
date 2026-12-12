@@ -598,3 +598,68 @@ def test_precipitation_type_streaming_matches_monolithic_all_regimes_dry_and_wet
         )
         assert stream_xr.dtype == np.int32
         np.testing.assert_array_equal(stream_xr.values, mono)
+
+
+def test_weather_planner_autostream_ptype_and_scalar_gust_parity() -> None:
+    """Verify planner-triggered streaming ptype and scalar surface options on 3D wind gust."""
+    xr = pytest.importorskip("xarray")
+    from fullpos._resource_budget import PlannerPolicy, ResourceBudget, resource_budget
+
+    nlev, nt, ny, nx = 8, 2, 4, 4
+    ak = np.zeros(nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.4, 1.0, nlev + 1, dtype=np.float64)
+    t = np.linspace(260.0, 276.0, nlev * nt * ny * nx, dtype=np.float64).reshape(nt, nlev, ny, nx)
+    sp = np.full((nt, ny, nx), 100_000.0, dtype=np.float64)
+    pr = np.full((nt, ny, nx), 1.0e-3, dtype=np.float64)
+    pr[0, 0, 0] = 0.0
+
+    ref = diagnose_precipitation_type(
+        t, ak=ak, bk=bk, surface_pressure=sp, precip=pr, axis=1, use_wet_bulb=False, auto_stream=False
+    )
+    tight = ResourceBudget(
+        max_mem=4096,
+        policy=PlannerPolicy(slab_min_chunk_bytes=1, slab_budget_fraction=0.25, high_watermark_ratio=0.25),
+    )
+    with resource_budget(tight):
+        auto_np = diagnose_precipitation_type(t, ak=ak, bk=bk, surface_pressure=sp, precip=pr, axis=1, use_wet_bulb=False)
+        t_da = xr.DataArray(t, dims=("time", "hybrid", "y", "x"))
+        sp_da = xr.DataArray(sp, dims=("time", "y", "x"))
+        pr_da = xr.DataArray(pr, dims=("time", "y", "x"))
+        auto_xr = diagnose_precipitation_type(
+            t_da, hybrid_coefficients=(ak, bk), surface_pressure=sp_da, precip=pr_da, use_wet_bulb=False
+        )
+    np.testing.assert_array_equal(auto_np, ref)
+    np.testing.assert_array_equal(auto_xr.values, ref)
+
+    u = np.full((nlev, ny, nx), 14.0, dtype=np.float64)
+    v = np.full((nlev, ny, nx), 6.0, dtype=np.float64)
+    u10 = np.full((ny, nx), 7.0, dtype=np.float64)
+    v10 = np.full((ny, nx), 2.0, dtype=np.float64)
+    sp2 = np.full((ny, nx), 100_000.0, dtype=np.float64)
+    g_ref = diagnose_wind_gust(
+        u10,
+        v10,
+        u=u,
+        v=v,
+        ak=ak,
+        bk=bk,
+        surface_pressure=sp2,
+        axis=0,
+        roughness_length=np.full((ny, nx), 0.05),
+        convective_precip=np.full((ny, nx), 5.0e-4),
+        auto_stream=True,
+    )
+    g_scalar_np = diagnose_wind_gust(
+        u10,
+        v10,
+        u=u,
+        v=v,
+        ak=ak,
+        bk=bk,
+        surface_pressure=sp2,
+        axis=0,
+        roughness_length=0.05,
+        convective_precip=5.0e-4,
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(g_scalar_np, g_ref, rtol=1e-12, atol=1e-12)
