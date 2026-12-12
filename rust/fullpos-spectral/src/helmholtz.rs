@@ -1929,8 +1929,33 @@ mod tests {
         (vor, div)
     }
 
+    fn assert_ke_spectrum_close(
+        actual: &[f64],
+        expected: &[f64],
+        ke_peak: f64,
+        tol: f64,
+        label: &str,
+        kind: &str,
+    ) {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{label}: {kind} length mismatch"
+        );
+        let bound = tol * ke_peak.max(1.0e-30);
+        for (idx, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+            let diff = (a - b).abs();
+            assert!(
+                diff <= bound,
+                "{label}: {kind}[{idx}] mismatch actual={a:e}, expected={b:e}, abs={diff:e}, rel_peak={:e}",
+                diff / ke_peak.max(1.0e-30)
+            );
+        }
+    }
+
     #[test]
     fn helmholtz_identity_and_pure_modes_exact_on_regular_and_octahedral() {
+        let _rc_guard = crate::read_runtime_config_lock();
         let cases = [
             (GaussianGridSpec::regular(32, 64).unwrap(), 15_usize),
             (GaussianGridSpec::octahedral(32).unwrap(), 15_usize),
@@ -2090,6 +2115,7 @@ mod tests {
 
     #[test]
     fn analytic_solid_body_rotation_and_dipole_potentials_match_to_1e_13() {
+        let _rc_guard = crate::read_runtime_config_lock();
         let grid = GaussianGridSpec::regular(32, 64).unwrap();
         let plan = SpectralPlan::build(grid.clone(), 15).unwrap();
         let npoints = grid.npoints;
@@ -2166,6 +2192,7 @@ mod tests {
 
     #[test]
     fn stretched_map_factor_helmholtz_preserves_identity_and_physical_scaling() {
+        let _rc_guard = crate::read_runtime_config_lock();
         let grid = GaussianGridSpec::regular(32, 64).unwrap();
         let plan = SpectralPlan::build(grid.clone(), 15).unwrap();
         let npoints = grid.npoints;
@@ -2242,6 +2269,7 @@ mod tests {
 
     #[test]
     fn spectral_norms_satisfy_parseval_and_ke_identities() {
+        let _rc_guard = crate::read_runtime_config_lock();
         let grid = GaussianGridSpec::regular(32, 64).unwrap();
         let trunc = 15_usize;
         let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
@@ -2307,6 +2335,7 @@ mod tests {
 
     #[test]
     fn kinetic_energy_spectrum_parseval_and_fused_grid_parity() {
+        let _rc_guard = crate::read_runtime_config_lock();
         let cases = [
             (GaussianGridSpec::regular(32, 64).unwrap(), 15_usize, "F16"),
             (GaussianGridSpec::octahedral(32).unwrap(), 15_usize, "O16"),
@@ -2335,7 +2364,8 @@ mod tests {
                 .kinetic_energy_spectrum_grid(u, v, nfld, MapFactor::Uniform)
                 .unwrap();
 
-            // Check fused gridpath matches uv_to_vordiv -> spectral bit-for-bit in f64.
+            // Check fused gridpath (`choose_field_chunk(nfld, 3)`) matches `uv_to_vordiv -> spectral`
+            // (`choose_field_chunk(nfld, 2)`) to tight machine precision across GEMM chunk widths.
             let mut vor_rt = vec![0.0_f64; nfld * nspec2];
             let mut div_rt = vec![0.0_f64; nfld * nspec2];
             plan.uv_to_vordiv_spectral_into(
@@ -2349,18 +2379,10 @@ mod tests {
             .unwrap();
             let (tot_rt, rot_rt, div_e_rt) =
                 kinetic_energy_spectrum_spectral(&vor_rt, &div_rt, nfld, trunc).unwrap();
-            assert_eq!(
-                tot_g, tot_rt,
-                "{label}: fused grid total != uv_to_vordiv->spec"
-            );
-            assert_eq!(
-                rot_g, rot_rt,
-                "{label}: fused grid rot != uv_to_vordiv->spec"
-            );
-            assert_eq!(
-                div_e_g, div_e_rt,
-                "{label}: fused grid div != uv_to_vordiv->spec"
-            );
+            let ke_peak_rt = tot_rt.iter().copied().fold(1.0e-30_f64, f64::max);
+            assert_ke_spectrum_close(&tot_g, &tot_rt, ke_peak_rt, 1.0e-13, label, "total");
+            assert_ke_spectrum_close(&rot_g, &rot_rt, ke_peak_rt, 1.0e-13, label, "rot");
+            assert_ke_spectrum_close(&div_e_g, &div_e_rt, ke_peak_rt, 1.0e-13, label, "div");
 
             for f in 0..nfld {
                 let r = f * stride..(f + 1) * stride;
@@ -2512,6 +2534,7 @@ mod tests {
 
     #[test]
     fn helmholtz_and_ke_spectrum_at_explicit_cubic_and_linear_truncations() {
+        let _rc_guard = crate::read_runtime_config_lock();
         for (label, grid, trunc, recon_tol, parity_tol) in [
             (
                 "F32 T42",
@@ -2621,5 +2644,88 @@ mod tests {
                 div_diff / ke_peak
             );
         }
+    }
+
+    #[test]
+    fn kinetic_energy_spectrum_grid_matches_vordiv_when_chunk_widths_differ() {
+        let grid = GaussianGridSpec::octahedral(64).unwrap();
+        let trunc = 31_usize;
+        let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+        let npoints = grid.npoints;
+        let nspec2 = plan.geometry.nspec2;
+        let nfld = 4_usize;
+        let (vor_s, div_s) = synthetic_bandlimited_vordiv(trunc, nfld);
+        let uv = plan.vordiv_synthesis(&vor_s, &div_s, nfld).unwrap();
+        let u = &uv[..nfld * npoints];
+        let v = &uv[nfld * npoints..];
+
+        let per_field = plan
+            .geometry
+            .ndglu
+            .iter()
+            .map(|&d| 2 * d)
+            .sum::<usize>()
+            .max(1)
+            * core::mem::size_of::<f64>()
+            * 2;
+
+        crate::with_runtime_config(
+            |cfg| {
+                cfg.max_fields_per_chunk = 32;
+                cfg.fourier_scratch_bytes = per_field * 4;
+            },
+            || {
+                let chunk_vordiv = plan.choose_field_chunk(nfld, 2);
+                let chunk_fused = plan.choose_field_chunk(nfld, 3);
+                assert_ne!(
+                    chunk_fused, chunk_vordiv,
+                    "expected distinct chunk widths under constrained scratch budget"
+                );
+
+                let (tot_g, rot_g, div_e_g) = plan
+                    .kinetic_energy_spectrum_grid(u, v, nfld, MapFactor::Uniform)
+                    .unwrap();
+
+                let mut vor_rt = vec![0.0_f64; nfld * nspec2];
+                let mut div_rt = vec![0.0_f64; nfld * nspec2];
+                plan.uv_to_vordiv_spectral_into(
+                    u,
+                    v,
+                    nfld,
+                    MapFactor::Uniform,
+                    &mut vor_rt,
+                    &mut div_rt,
+                )
+                .unwrap();
+                let (tot_rt, rot_rt, div_e_rt) =
+                    kinetic_energy_spectrum_spectral(&vor_rt, &div_rt, nfld, trunc).unwrap();
+
+                let ke_peak_rt = tot_rt.iter().copied().fold(1.0e-30_f64, f64::max);
+                assert_ke_spectrum_close(
+                    &tot_g,
+                    &tot_rt,
+                    ke_peak_rt,
+                    1.0e-13,
+                    "O32 cross-chunk",
+                    "total",
+                );
+                assert_ke_spectrum_close(
+                    &rot_g,
+                    &rot_rt,
+                    ke_peak_rt,
+                    1.0e-13,
+                    "O32 cross-chunk",
+                    "rot",
+                );
+                assert_ke_spectrum_close(
+                    &div_e_g,
+                    &div_e_rt,
+                    ke_peak_rt,
+                    1.0e-13,
+                    "O32 cross-chunk",
+                    "div",
+                );
+            },
+        );
     }
 }
