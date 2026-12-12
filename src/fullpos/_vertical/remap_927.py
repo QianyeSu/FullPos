@@ -159,7 +159,7 @@ def _extract_hybrid_ab(
     return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(bk, dtype=np.float64)
 
 
-def _slice_np_cols_1d(arr: np.ndarray | None, c0: int, c1: int) -> np.ndarray | None:
+def _slice_cols_1d(arr: np.ndarray | None, c0: int, c1: int) -> np.ndarray | None:
     if arr is None:
         return None
     if arr.size == 1:
@@ -283,10 +283,10 @@ def _apache_remap_batched(
         v_s = None if v_3d is None else np.ascontiguousarray(v_3d[o0:o1, :, i0:i1])
         q_s = None if q_3d is None else np.ascontiguousarray(q_3d[o0:o1, :, i0:i1])
         tr_s = [np.ascontiguousarray(tr[o0:o1, :, i0:i1]) for tr in tr_3ds]
-        ps_s = _slice_np_cols_1d(ps_1d, c0, c1)
+        ps_s = _slice_cols_1d(ps_1d, c0, c1)
         assert ps_s is not None
-        oro1_s = _slice_np_cols_1d(oro1_1d, c0, c1)
-        oro2_s = _slice_np_cols_1d(oro2_1d, c0, c1)
+        oro1_s = _slice_cols_1d(oro1_1d, c0, c1)
+        oro2_s = _slice_cols_1d(oro2_1d, c0, c1)
         tps_s: np.ndarray | None
         if target_ps_1d is None and compute_sp_method is not None:
             assert ps_tgt_buf is not None
@@ -307,7 +307,7 @@ def _apache_remap_batched(
             ps_tgt_buf[c0:c1] = tps_computed
             tps_s = tps_computed
         else:
-            tps_s = _slice_np_cols_1d(target_ps_1d, c0, c1)
+            tps_s = _slice_cols_1d(target_ps_1d, c0, c1)
         kw_s = dict(kw_targets)
         if tgt_3d is not None:
             kw_s["target_pressures"] = np.ascontiguousarray(tgt_3d[o0:o1, :, i0:i1])
@@ -323,8 +323,8 @@ def _apache_remap_batched(
             target_ps=tps_s,
             source_orography=oro1_s,
             target_orography=oro2_s,
-            pts1=_slice_np_cols_1d(pts1_1d, c0, c1),
-            pts2=_slice_np_cols_1d(pts2_1d, c0, c1),
+            pts1=_slice_cols_1d(pts1_1d, c0, c1),
+            pts2=_slice_cols_1d(pts2_1d, c0, c1),
             enable_lescale=bool(enable_lescale),
             pdpblc=float(pdpblc),
             use_ctstar=use_ctstar,

@@ -744,7 +744,7 @@ def _cropped_projected_grid(
     )
 
 
-def _crop_numpy_core(
+def _crop_core(
     arr: np.ndarray,
     area_tuple: tuple[float, float, float, float],
     spec: dict[str, Any],
@@ -1096,7 +1096,7 @@ def _crop_block_with_plan(
 ) -> np.ndarray:
     out_kind = out_spec["kind"]
     if out_kind in {"regular_ll", "regular_gg", "reduced_gg"}:
-        out_arr, _ = _crop_numpy_core(
+        out_arr, _ = _crop_core(
             block,
             area_tuple,
             spec,
@@ -1127,7 +1127,7 @@ def _crop_block_with_plan(
             out_spec["inside_mask"] if mask_outside else None,
             bool(mask_outside),
         )
-    out_arr, _ = _crop_numpy_core(
+    out_arr, _ = _crop_core(
         block,
         area_tuple,
         spec,
@@ -1195,7 +1195,7 @@ def _crop_array_with_budget(
         d_ready = moved.rechunk(rechunk_spec)
         if cached_plan is None:
             dummy = np.empty((0, *spatial_shape), dtype=np.dtype(d_ready.dtype))
-            _, out_spec = _crop_numpy_core(
+            _, out_spec = _crop_core(
                 dummy,
                 area_tuple,
                 spec,
@@ -1271,7 +1271,7 @@ def _crop_array_with_budget(
                 with scoped_threads(budget.num_threads if budget is not None else None):
                     for s, e in _chunk_slices(n_fields, slab_k):
                         if out_spec_res is None:
-                            part, out_spec_res = _crop_numpy_core(
+                            part, out_spec_res = _crop_core(
                                 flat[s:e],
                                 area_tuple,
                                 spec,
@@ -1309,7 +1309,7 @@ def _crop_array_with_budget(
                 ),
                 cached_plan,
             )
-        return _crop_numpy_core(
+        return _crop_core(
             arr_np,
             area_tuple,
             spec,
@@ -1705,7 +1705,7 @@ def crop_area(
             )
         )
         dummy = np.empty((0, *shape), dtype=np.float32)
-        _, out_spec = _crop_numpy_core(
+        _, out_spec = _crop_core(
             dummy,
             area_tuple,
             spec,
@@ -1926,7 +1926,7 @@ def _is_global_regular_lons(lons_1d: np.ndarray) -> bool:
     return span >= 360.0 - 1.5 * dlon
 
 
-def _shift_numpy_core(
+def _shift_core(
     arr: np.ndarray,
     spec: dict[str, Any],
     *,
@@ -2050,7 +2050,7 @@ def _shift_array_with_budget(
         rechunk_spec = {moved.ndim - spatial_ndim + i: -1 for i in range(spatial_ndim)}
         d_ready = moved.rechunk(rechunk_spec)
         dummy = np.empty((0, *spatial_shape), dtype=np.dtype(d_ready.dtype))
-        _, out_lons, target_west, out_kind = _shift_numpy_core(
+        _, out_lons, target_west, out_kind = _shift_core(
             dummy,
             spec,
             convention=convention,
@@ -2061,7 +2061,7 @@ def _shift_array_with_budget(
         )
 
         def _blk_shift(block: np.ndarray) -> np.ndarray:
-            out_b, _, _, _ = _shift_numpy_core(
+            out_b, _, _, _ = _shift_core(
                 block,
                 spec,
                 convention=convention,
@@ -2114,7 +2114,7 @@ def _shift_array_with_budget(
                 out_kind = spec["kind"]
                 with scoped_threads(budget.num_threads if budget is not None else None):
                     for s, e in _chunk_slices(n_fields, slab_k):
-                        part, slab_lons, target_west, out_kind = _shift_numpy_core(
+                        part, slab_lons, target_west, out_kind = _shift_core(
                             flat[s:e],
                             spec,
                             convention=convention,
@@ -2129,7 +2129,7 @@ def _shift_array_with_budget(
                 return out_arr.reshape(lead_shape + spatial_shape), slab_out_lons, target_west, out_kind
 
     with scoped_threads(budget.num_threads if budget is not None else None):
-        return _shift_numpy_core(
+        return _shift_core(
             arr_np,
             spec,
             convention=convention,

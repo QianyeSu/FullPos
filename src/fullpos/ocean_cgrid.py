@@ -972,7 +972,7 @@ def _slice_cgrid_slab(
     return np.ascontiguousarray(np.stack(planes, axis=0), dtype=dtype)
 
 
-def _run_cgrid_numpy_slabbed(
+def _run_cgrid_slabbed(
     *,
     op_name: str,
     u_m: np.ndarray,
@@ -1124,7 +1124,7 @@ def _dispatch_cgrid_op(
             loc = block_info[0]["array-location"]
             e3_res = _extract_e3_block(np_e3, dask_e3_meta, extra, loc, lead_ndim)
             blk_lead = tuple(int(s) for s in ub.shape[:-2])
-            res = _run_cgrid_numpy_slabbed(
+            res = _run_cgrid_slabbed(
                 op_name=op_name,
                 u_m=np.asarray(ub),
                 v_m=np.asarray(vb),
@@ -1162,7 +1162,7 @@ def _dispatch_cgrid_op(
         )
         return _move_dask_h_from_end(out_d, tgt_shape, moved_back, 2)
 
-    res = _run_cgrid_numpy_slabbed(
+    res = _run_cgrid_slabbed(
         op_name=op_name,
         u_m=u_m,
         v_m=v_m,

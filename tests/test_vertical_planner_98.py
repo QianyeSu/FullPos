@@ -240,23 +240,23 @@ def test_auto_stream_none_resolves_for_eager_inputs_only_when_exceeding_budget()
     # Unset budget -> monolithic fast path (should_stream=False)
     s0, _, _, _ = col_mod._resolve_vertical_streaming_plan(da, vdim="level", chunks=None, auto_stream=None)
     assert s0 is False
-    assert col_mod._resolve_numpy_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None) == (False, None)
+    assert col_mod._resolve_eager_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None) == (False, None)
 
     # Large budget -> monolithic fast path
     with resource_budget(max_mem="64MiB"):
         s_big, _, _, _ = col_mod._resolve_vertical_streaming_plan(da, vdim="level", chunks=None, auto_stream=None)
         assert s_big is False
-        assert col_mod._resolve_numpy_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None) == (False, None)
+        assert col_mod._resolve_eager_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None) == (False, None)
 
     # Tight budget (16 * 32 * 32 * 8 = 128 KiB > 80 KiB) -> engages streaming!
     with resource_budget(max_mem="96KiB"):
         s_tight, _, _, _ = col_mod._resolve_vertical_streaming_plan(da, vdim="level", chunks=None, auto_stream=None)
         assert s_tight is True
-        assert col_mod._resolve_numpy_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None) == (True, None)
+        assert col_mod._resolve_eager_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None) == (True, None)
         # Explicit auto_stream=False still disables streaming
         s_off, _, _, _ = col_mod._resolve_vertical_streaming_plan(da, vdim="level", chunks=None, auto_stream=False)
         assert s_off is False
-        assert col_mod._resolve_numpy_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=False) == (False, None)
+        assert col_mod._resolve_eager_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=False) == (False, None)
 
 
 def test_streaming_accumulators_reject_nd_pressure_cleanly() -> None:

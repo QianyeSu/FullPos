@@ -37,10 +37,10 @@ from .column_integral import (
     _native_col_fn,
     _normalize_xr_surface_field,
     _parse_hybrid_coeffs,
-    _prepare_numpy_surface_field,
+    _prepare_surface_field,
     _prod,
-    _resolve_numpy_coord_kwargs,
-    _resolve_numpy_streaming_plan,
+    _resolve_coord_kwargs,
+    _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
     _resolve_xr_coord_mode,
     _select_hybrid_subset,
@@ -308,7 +308,7 @@ def _flatten_surface_dlnps_dt(
     raw = np.asarray(val, dtype=np.float64)
     if raw.ndim == 0:
         return np.full((ncol,), float(raw), dtype=np.float64)
-    prep = _prepare_numpy_surface_field(raw, other_shape, ncol, "dlnps_dt")
+    prep = _prepare_surface_field(raw, other_shape, ncol, "dlnps_dt")
     if isinstance(prep, float):
         return np.full((ncol,), prep, dtype=np.float64)
     return np.ascontiguousarray(prep, dtype=np.float64).reshape(-1)
@@ -726,7 +726,7 @@ def _vertical_velocity_impl(
         + int(temperature is not None)
         + int(specific_humidity is not None)
     )
-    should_stream, v_chunk_explicit = _resolve_numpy_streaming_plan(
+    should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
         base_arr.shape,
         axis=norm_axis,
         itemsize=base_dtype.itemsize,
@@ -736,7 +736,7 @@ def _vertical_velocity_impl(
         include_output_3d=True,
     )
     if should_stream:
-        streamed = _stream_numpy_vertical_velocity(
+        streamed = _stream_vertical_velocity(
             div=None if div is None else div_arr,
             u=u_arr if div is None else u,
             v=v_arr if div is None else v,
@@ -800,7 +800,7 @@ def _vertical_velocity_impl(
     q_3d = _align_matching(specific_humidity, "specific_humidity")
     dt_flat = _flatten_surface_dlnps_dt(dlnps_dt, other_shape, ncol)
 
-    coord_kw, _, _ = _resolve_numpy_coord_kwargs(
+    coord_kw, _, _ = _resolve_coord_kwargs(
         pressure=pressure,
         half_pressures=half_pressures,
         hybrid_coefficients=hybrid_coefficients,
@@ -828,7 +828,7 @@ def _vertical_velocity_impl(
     return np.asarray(out).reshape(outer_shape + (out_nlev,) + inner_shape)
 
 
-def _stream_numpy_vertical_velocity(
+def _stream_vertical_velocity(
     *,
     div: np.ndarray | None,
     u: Any,
@@ -981,7 +981,7 @@ def _stream_numpy_vertical_velocity(
         t_3d = None if t_arr is None else _view_nd_strided_3d(t_arr[sl_nd], norm_axis, work_dtype)[0]
         q_3d = None if q_arr is None else _view_nd_strided_3d(q_arr[sl_nd], norm_axis, work_dtype)[0]
         dt_flat = _flatten_surface_dlnps_dt(_slice_surf(dlnps_dt, sl_nd, "dlnps_dt"), s_other, s_ncol)
-        coord_kw, _, _ = _resolve_numpy_coord_kwargs(
+        coord_kw, _, _ = _resolve_coord_kwargs(
             pressure=None if is_half else p_sub,
             half_pressures=p_sub if is_half else None,
             hybrid_coefficients=None,
@@ -1086,7 +1086,7 @@ class StreamingVerticalVelocityAccumulator:
             raise ValueError(
                 "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
             )
-        ps_arg = _prepare_numpy_surface_field(sp_val, other_shape, ncol, "surface_pressure")
+        ps_arg = _prepare_surface_field(sp_val, other_shape, ncol, "surface_pressure")
         dt_arg = _flatten_surface_dlnps_dt(dt_val, other_shape, ncol)
 
         coord_kw: dict[str, Any]

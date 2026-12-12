@@ -287,7 +287,7 @@ def _resolve_grid(obj, *, grid, source_grid):
     raise ValueError("grid or source_grid is required when it cannot be inferred from metadata")
 
 
-def _resolve_numpy_axes(
+def _resolve_axes(
     arr: np.ndarray,
     expected_shape: tuple[int, ...],
     npoints: int,
@@ -706,7 +706,7 @@ def _run_nabla_operator(
             npoints = int(raw0.shape[-1])
         else:
             npoints = int(np.prod(expected_shape))
-            axes, eff_shape = _resolve_numpy_axes(raw0, expected_shape, npoints, axis)
+            axes, eff_shape = _resolve_axes(raw0, expected_shape, npoints, axis)
         moved_list: list[Any] = []
         leading_shape = ()
         for idx, raw in enumerate(raw_list):

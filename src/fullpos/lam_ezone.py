@@ -251,7 +251,7 @@ def _ezone_operator_cost_profile(
     )
 
 
-def _run_ezone_numpy_slabbed(
+def _run_ezone_slabbed(
     arr: np.ndarray,
     *,
     out_shape_2d: tuple[int, int],
@@ -383,7 +383,7 @@ def _extend_array(
     num_threads: int | None,
 ) -> Any:
     def _run_block(arr_in: np.ndarray) -> np.ndarray:
-        return _run_ezone_numpy_slabbed(
+        return _run_ezone_slabbed(
             arr_in,
             out_shape_2d=(ny_ext, nx_ext),
             op_shape_2d=(ny_ext, nx_ext),
@@ -431,7 +431,7 @@ def _crop_array(
         )
 
     def _run_block(arr_in: np.ndarray) -> np.ndarray:
-        return _run_ezone_numpy_slabbed(
+        return _run_ezone_slabbed(
             arr_in,
             out_shape_2d=(ny_ci, nx_ci),
             op_shape_2d=(ny_ext, nx_ext),
