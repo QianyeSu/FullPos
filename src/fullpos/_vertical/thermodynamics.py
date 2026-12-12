@@ -1817,7 +1817,7 @@ def _ensure_c_typed(arr: np.ndarray, target_dtype: np.dtype) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=target_dtype)
 
 
-def _run_xr_per_col_thermo(
+def _run_da_per_col_thermo(
     primary: xr.DataArray,
     *,
     fields: tuple[xr.DataArray | None, ...],
@@ -1996,7 +1996,7 @@ def cap_saturation_humidity(
             "cap_saturation_humidity_hybrid" if mode == "hybrid" else "cap_saturation_humidity"
         )
         with _budget_ctx(max_mem), scoped_threads(num_threads):
-            out = _run_xr_per_col_thermo(
+            out = _run_da_per_col_thermo(
                 temperature,
                 fields=(specific_humidity,),
                 mode=mode,
@@ -2235,7 +2235,7 @@ def gpept(
             else (theta if isinstance(theta, xr.DataArray) else xr.DataArray(theta, dims=temperature.dims, coords=temperature.coords))
         )
         with _budget_ctx(max_mem), scoped_threads(num_threads):
-            out = _run_xr_per_col_thermo(
+            out = _run_da_per_col_thermo(
                 temperature,
                 fields=(theta_da,),
                 mode=mode,
@@ -2337,7 +2337,7 @@ def gpiet(
             else (cp if isinstance(cp, xr.DataArray) else xr.DataArray(cp, dims=temperature.dims, coords=temperature.coords))
         )
         with _budget_ctx(max_mem), scoped_threads(num_threads):
-            out = _run_xr_per_col_thermo(
+            out = _run_da_per_col_thermo(
                 temperature,
                 fields=(specific_humidity, cp_da),
                 mode=mode,

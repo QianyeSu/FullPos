@@ -319,7 +319,7 @@ def _apply_lon_slice_if_needed(arr: np.ndarray, flip_lon: bool, drop_seam: bool)
     return arr
 
 
-def _find_xarray_dims(
+def _find_labeled_dims(
     da: xr.DataArray,
     *,
     is_packed_hint: bool | None = None,
@@ -383,7 +383,7 @@ def _select_dataset_3d_vars(
         if name in skip_vars or da.ndim < 2:
             continue
         try:
-            _, v_dim, _ = _find_xarray_dims(da, is_packed_hint=is_packed_hint)
+            _, v_dim, _ = _find_labeled_dims(da, is_packed_hint=is_packed_hint)
         except ValueError:
             continue
         parsed_dims.append((str(name), v_dim))
@@ -1017,7 +1017,7 @@ def _interpolate_3d_dataarray(
 ) -> xr.DataArray:
     xr = import_xarray()
     is_packed_hint = _infer_is_packed_hint(source_grid, source_pl)
-    batch_dims, vert_dim, horiz_dims = _find_xarray_dims(da, is_packed_hint=is_packed_hint)
+    batch_dims, vert_dim, horiz_dims = _find_labeled_dims(da, is_packed_hint=is_packed_hint)
     if batch_fields is False and len(batch_dims) > 0:
         raise ValueError(f"batch_fields=False conflicts with leading batch dims {batch_dims}")
     if batch_fields is True and len(batch_dims) == 0:
@@ -1201,9 +1201,9 @@ def _interpolate_3d_dataset(
     selected = _select_dataset_3d_vars(ds, variables, is_packed_hint=is_packed_hint)
 
     ref_da = ds[selected[0]]
-    batch_dims, vert_dim, horiz_dims = _find_xarray_dims(ref_da, is_packed_hint=is_packed_hint)
+    batch_dims, vert_dim, horiz_dims = _find_labeled_dims(ref_da, is_packed_hint=is_packed_hint)
     for name in selected[1:]:
-        v_batch_dims, v_vert_dim, v_horiz_dims = _find_xarray_dims(
+        v_batch_dims, v_vert_dim, v_horiz_dims = _find_labeled_dims(
             ds[name], is_packed_hint=is_packed_hint
         )
         if v_batch_dims != batch_dims or v_vert_dim != vert_dim or v_horiz_dims != horiz_dims:

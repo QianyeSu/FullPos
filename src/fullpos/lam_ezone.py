@@ -320,7 +320,7 @@ def _run_ezone_slabbed(
     return out_flat.reshape(lead_shape + (out_ny, out_nx))
 
 
-def _run_ezone_dask_slabbed(
+def _run_ezone_lazy_slabbed(
     darr: Any,
     *,
     out_shape_2d: tuple[int, int],
@@ -401,7 +401,7 @@ def _extend_array(
         )
 
     if is_dask_array(values):
-        return _run_ezone_dask_slabbed(
+        return _run_ezone_lazy_slabbed(
             values,
             out_shape_2d=(ny_ext, nx_ext),
             op_shape_2d=(ny_ext, nx_ext),
@@ -448,7 +448,7 @@ def _crop_array(
         )
 
     if is_dask_array(values):
-        return _run_ezone_dask_slabbed(
+        return _run_ezone_lazy_slabbed(
             values,
             out_shape_2d=(ny_ci, nx_ci),
             op_shape_2d=(ny_ext, nx_ext),

@@ -20,7 +20,7 @@ from ..native import add_native_runtime_dir
 from .column_integral import (
     _auto_lead_chunks_for_budget,
     _budget_ctx,
-    _dask_lead_chunks,
+    _lazy_lead_chunks,
     _flatten_surface,
     _has_lazy_vertical_chunks,
     _iter_contiguous_col_slices,
@@ -207,7 +207,7 @@ def _pressure_to_pa_obj(p_da: Any) -> Any:
     return p_da * 100.0 if is_hpa else p_da
 
 
-def _resolve_xr_hybrid(
+def _resolve_da_hybrid(
     template: Any,
     vert_dim: str,
     *,
@@ -245,7 +245,7 @@ def _resolve_xr_hybrid(
     return ak, bk, np.asarray(sp_obj)
 
 
-def _align_xr_obj(
+def _align_labeled_obj(
     val: Any,
     template_dims: tuple[str, ...],
     vert_dim: str | None = None,
@@ -310,7 +310,7 @@ def _resolve_weather_lead_chunks(
             name=name,
             explicit_chunks=lead_chunks,
         )
-    dask_lead = _dask_lead_chunks(da, vdim=vdim)
+    dask_lead = _lazy_lead_chunks(da, vdim=vdim)
     if dask_lead is None:
         return lead_chunks
     merged = dict(dask_lead)
@@ -319,7 +319,7 @@ def _resolve_weather_lead_chunks(
     return merged
 
 
-def _resolve_weather_xr_coords(
+def _resolve_weather_da_coords(
     da: Any,
     *,
     vdim: str,
@@ -339,14 +339,14 @@ def _resolve_weather_xr_coords(
             "hybrid",
             np.asarray(ak, dtype=np.float64),
             np.asarray(bk, dtype=np.float64),
-            _align_xr_obj(surface_pressure, t_dims, vdim),
+            _align_labeled_obj(surface_pressure, t_dims, vdim),
             None,
             height_obj,
         )
     if pressure is not None:
         p_obj = _pressure_to_pa_obj(pressure) if is_dataarray(pressure) else np.asarray(pressure)
         if is_dataarray(p_obj):
-            p_obj = _align_xr_obj(p_obj, t_dims, vdim)
+            p_obj = _align_labeled_obj(p_obj, t_dims, vdim)
         return ("pressure", None, None, None, p_obj, height_obj)
     if height_obj is not None:
         return ("height", None, None, None, None, height_obj)
@@ -357,7 +357,7 @@ def _resolve_weather_xr_coords(
         return ("pressure", None, None, None, _pressure_to_pa_obj(da.coords[vdim]), None)
     if allow_height_coord and vdim in _HEIGHT_DIM_CANDIDATES and vdim in da.coords:
         return ("height", None, None, None, None, np.asarray(da.coords[vdim].values))
-    ak_np, bk_np, sp_obj = _resolve_xr_hybrid(
+    ak_np, bk_np, sp_obj = _resolve_da_hybrid(
         da,
         vdim,
         hybrid_coefficients=hybrid_coefficients,
@@ -620,9 +620,9 @@ def _freezing_level(
 ) -> Any:
     t_dims = tuple(t_da.dims)
     ax = t_dims.index(vdim)
-    q_obj = _align_xr_obj(specific_humidity, t_dims, vdim)
-    gh_obj = _align_xr_obj(geopotential_height, t_dims, vdim)
-    coord_mode, ak_np, bk_np, sp_obj, p_obj, _ = _resolve_weather_xr_coords(
+    q_obj = _align_labeled_obj(specific_humidity, t_dims, vdim)
+    gh_obj = _align_labeled_obj(geopotential_height, t_dims, vdim)
+    coord_mode, ak_np, bk_np, sp_obj, p_obj, _ = _resolve_weather_da_coords(
         t_da,
         vdim=vdim,
         pressure=pressure,
@@ -948,7 +948,7 @@ def diagnose_wind_gust(
             if is_dataarray(u_in) and is_dataarray(v_in):
                 vdim = _detect_vertical_dim(u_in, dim)
                 u_dims = tuple(str(d) for d in u_in.dims)
-                coord_mode, ak_np, bk_np, sp_obj, _, _ = _resolve_weather_xr_coords(
+                coord_mode, ak_np, bk_np, sp_obj, _, _ = _resolve_weather_da_coords(
                     u_in,
                     vdim=vdim,
                     pressure=None,
@@ -979,9 +979,9 @@ def diagnose_wind_gust(
                     lead_chunks=lead_chunks,
                     use_streaming_acc=True,
                 )
-                v_blk_da = _align_xr_obj(v_in, u_dims, vdim)
-                u10_obj = _align_xr_obj(u10_in, u_dims, vdim)
-                v10_obj = _align_xr_obj(v10_in, u_dims, vdim)
+                v_blk_da = _align_labeled_obj(v_in, u_dims, vdim)
+                u10_obj = _align_labeled_obj(u10_in, u_dims, vdim)
+                v10_obj = _align_labeled_obj(v10_in, u_dims, vdim)
                 surf_dims, surf_coords, gm_attr = _collapse_surface_coords(u_in, vdim)
                 surf_shape = tuple(u_in.sizes[d] for d in surf_dims)
                 selections = list(_leading_chunk_selections(u_in, vertical_dim=vdim, chunks=lead_chunks))
@@ -1167,7 +1167,7 @@ def diagnose_wind_gust(
                 explicit_chunks=explicit_chunks,
             )
             selections = list(_leading_chunk_selections(template, vertical_dim=None, chunks=lead_chunks))
-            aligned_opts = [_align_xr_obj(item, t_dims, None) for item in opt_inputs]
+            aligned_opts = [_align_labeled_obj(item, t_dims, None) for item in opt_inputs]
             out = np.empty(template.shape, dtype=out_dtype) if len(selections) > 1 else None
             for selection in selections:
                 sliced = [_slice_weather_obj(item, selection, t_dims, None) for item in aligned_opts]
@@ -1476,10 +1476,10 @@ def _ptype(
 ) -> Any:
     t_dims = tuple(t_da.dims)
     ax = t_dims.index(vdim)
-    q_obj = _align_xr_obj(specific_humidity, t_dims, vdim)
-    ts_obj = _align_xr_obj(t_sfc, t_dims, vdim)
-    pr_obj = _align_xr_obj(precip, t_dims, vdim)
-    coord_mode, ak_np, bk_np, sp_obj, p_obj, _ = _resolve_weather_xr_coords(
+    q_obj = _align_labeled_obj(specific_humidity, t_dims, vdim)
+    ts_obj = _align_labeled_obj(t_sfc, t_dims, vdim)
+    pr_obj = _align_labeled_obj(precip, t_dims, vdim)
+    coord_mode, ak_np, bk_np, sp_obj, p_obj, _ = _resolve_weather_da_coords(
         t_da,
         vdim=vdim,
         pressure=pressure,
@@ -1937,10 +1937,10 @@ def _cloud_base(
 ) -> Any:
     cc_dims = tuple(cc_da.dims)
     ax = cc_dims.index(vdim)
-    h_obj = _align_xr_obj(height, cc_dims, vdim)
-    t_obj = _align_xr_obj(temperature, cc_dims, vdim)
-    q_obj = _align_xr_obj(specific_humidity, cc_dims, vdim)
-    coord_mode, ak_np, bk_np, sp_obj, p_obj, coord_h_obj = _resolve_weather_xr_coords(
+    h_obj = _align_labeled_obj(height, cc_dims, vdim)
+    t_obj = _align_labeled_obj(temperature, cc_dims, vdim)
+    q_obj = _align_labeled_obj(specific_humidity, cc_dims, vdim)
+    coord_mode, ak_np, bk_np, sp_obj, p_obj, coord_h_obj = _resolve_weather_da_coords(
         cc_da,
         vdim=vdim,
         pressure=pressure,

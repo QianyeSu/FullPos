@@ -368,7 +368,7 @@ def test_num_threads_and_dask_laziness_ocean_and_cgrid(monkeypatch: pytest.Monke
     assert is_dask_array(ur_lazy.data) and is_dask_array(vr_lazy.data)
     _ = ur_lazy.compute()
 
-    # Non-trailing Dask 2D -> 1D staggered regridding must remain lazy (no eager compute in _move_dask_h_from_end)
+    # Non-trailing Dask 2D -> 1D staggered regridding must remain lazy (no eager compute in _move_lazy_h_from_end)
     u_nt_np = np.ones((6, 2, 8), dtype=np.float64) * 1.5
     v_nt_np = np.ones((6, 2, 8), dtype=np.float64) * -0.5
     u_nt = dask_da.from_array(u_nt_np, chunks=(6, 1, 8))

@@ -37,11 +37,11 @@ from ._grid_utils import (
 from ._policy import normalize_nonlinear_policy
 from .conservative import (
     ChunkSizeSpec,
-    _apply_dask_da_named_chunks,
+    _apply_lazy_da_named_chunks,
     _execute_da_chunks_or_slabs,
     _load_native_fn,
     _resolve_source_for_obj,
-    _run_horiz_dask_array,
+    _run_horiz_lazy_array,
     _run_horiz_slabbed_moved,
     _slice_box_mask,
     _wrap_da_target,
@@ -295,14 +295,14 @@ def gridbox_statistics(
                 leading_dims=leading_dims,
                 hdims=hdims,
             )
-            aligned = _apply_dask_da_named_chunks(transposed, leading_dims, hdims, chunks)
+            aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
             aux_lead: tuple[Any, ...] = (
                 (mask_arg.reshape((*leading_shape, *src_shape)),)
                 if (mask_arg is not None and mask_arg.ndim >= 2)
                 else ()
             )
 
-            def _dask_gb_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+            def _lazy_gb_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
                 blk_lead = blk.shape[: blk.ndim - len(hdims)]
                 blk_mask = (
                     aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False)
@@ -311,7 +311,7 @@ def gridbox_statistics(
                 )
                 return _run_gb_moved(blk, blk_lead, src_shape, src_spec, blk_mask)
 
-            out_dask = _run_horiz_dask_array(
+            out_dask = _run_horiz_lazy_array(
                 aligned.data,
                 horiz_shape=src_shape,
                 tgt_shape=tgt_shape,
@@ -319,7 +319,7 @@ def gridbox_statistics(
                 chunk_size=chunk_size,
                 num_threads=num_threads,
                 aux_leading_arrays=aux_lead,
-                run_block=_dask_gb_block,
+                run_block=_lazy_gb_block,
             )
             return out_dask, leading_shape
 
@@ -461,7 +461,7 @@ def gridbox_statistics(
         mask_arg = _prepare_conservative_mask(
             raw_mask, src_shape=src_shape, leading_shape=(), n_src=n_src, axis=axis
         )
-        return _run_horiz_dask_array(
+        return _run_horiz_lazy_array(
             values,
             horiz_shape=src_shape,
             tgt_shape=tgt_shape,

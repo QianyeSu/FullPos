@@ -330,7 +330,7 @@ def _fused_diagonal_chunks(
     )
 
 
-def _dask_resolve_axes(ndim: int, shape: tuple[int, ...], expected_shape: tuple[int, ...], axis: int | tuple[int, ...]) -> tuple[int, ...]:
+def _lazy_resolve_axes(ndim: int, shape: tuple[int, ...], expected_shape: tuple[int, ...], axis: int | tuple[int, ...]) -> tuple[int, ...]:
     axes: tuple[int, ...]
     if isinstance(axis, int):
         if len(expected_shape) == 1:
@@ -346,7 +346,7 @@ def _dask_resolve_axes(ndim: int, shape: tuple[int, ...], expected_shape: tuple[
     return axes
 
 
-def _dask_map_tail(
+def _lazy_map_tail(
     darr: Any,
     *,
     n_tail: int,
@@ -366,7 +366,7 @@ def _dask_map_tail(
     )
 
 
-def _dask_map_horizontal(
+def _lazy_map_horizontal(
     darr: Any,
     expected_shape: tuple[int, ...],
     axis: int | tuple[int, ...],
@@ -374,13 +374,13 @@ def _dask_map_horizontal(
 ) -> Any:
     import dask.array as dask_da
 
-    h_axes = _dask_resolve_axes(darr.ndim, darr.shape, expected_shape, axis)
+    h_axes = _lazy_resolve_axes(darr.ndim, darr.shape, expected_shape, axis)
     n_h = len(expected_shape)
     other_axes = tuple(i for i in range(darr.ndim) if i not in h_axes)
     perm = other_axes + h_axes
     moved = darr if perm == tuple(range(darr.ndim)) else dask_da.transpose(darr, perm)
     out_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
-    mapped = _dask_map_tail(moved, n_tail=n_h, block_fn=block_fn, out_dtype=out_dtype)
+    mapped = _lazy_map_tail(moved, n_tail=n_h, block_fn=block_fn, out_dtype=out_dtype)
     if perm == tuple(range(darr.ndim)):
         return mapped
     inv_perm = tuple(int(v) for v in np.argsort(perm))
@@ -425,7 +425,7 @@ def _filter_data_array_gaussian(
             with scoped_threads(num_threads):
                 return chunk_fn(arr_b, lead_b, eff_chunk_size)
 
-        stacked: Any = _dask_map_tail(
+        stacked: Any = _lazy_map_tail(
             transposed.data,
             n_tail=len(horizontal_dims),
             block_fn=_block,
@@ -914,7 +914,7 @@ def level_specific_spectral_filter(
     source_grid = _ensure_grid(grid)
     expected_shape = _horizontal_shape(source_grid)
     is_dask = is_dask_array(values)
-    h_axes = _dask_resolve_axes(values.ndim, values.shape, expected_shape, axis) if is_dask else _resolve_horizontal_axes(np.asarray(values), expected_shape, axis)
+    h_axes = _lazy_resolve_axes(values.ndim, values.shape, expected_shape, axis) if is_dask else _resolve_horizontal_axes(np.asarray(values), expected_shape, axis)
 
     if isinstance(level_axis, str):
         raise ValueError("string level_axis is only supported for xarray.DataArray inputs")
@@ -1055,7 +1055,7 @@ def level_specific_spectral_filter(
                     )
                 return out_buf_b.reshape(lead_b + (lvl_b,) + expected_shape)
 
-        mapped = _dask_map_tail(moved_d, n_tail=n_tail, block_fn=_lvl_block, out_dtype=work_dtype)
+        mapped = _lazy_map_tail(moved_d, n_tail=n_tail, block_fn=_lvl_block, out_dtype=work_dtype)
         if perm == tuple(range(values.ndim)):
             return mapped
         inv_perm_d = tuple(int(v) for v in np.argsort(perm))
@@ -1757,7 +1757,7 @@ def _filter_spectral_coeffs_array(
             with scoped_threads(num_threads):
                 return _run_coeff_slabs(b_arr, b_arr.shape[:-1])
 
-        mapped = _dask_map_tail(moved_d, n_tail=1, block_fn=_spec_block, out_dtype=work_dtype)
+        mapped = _lazy_map_tail(moved_d, n_tail=1, block_fn=_spec_block, out_dtype=work_dtype)
         return mapped if coeff_axis == values_or_coeffs.ndim - 1 else dask_da.moveaxis(mapped, -1, coeff_axis)
 
     arr = np.asarray(values_or_coeffs)
@@ -1783,7 +1783,7 @@ def _filter_grid_array(
     is_dask = is_dask_array(values_or_coeffs)
     arr_or_dask = values_or_coeffs if is_dask else np.asarray(values_or_coeffs)
     h_axes = (
-        _dask_resolve_axes(arr_or_dask.ndim, arr_or_dask.shape, expected_shape, axis)
+        _lazy_resolve_axes(arr_or_dask.ndim, arr_or_dask.shape, expected_shape, axis)
         if is_dask
         else _resolve_horizontal_axes(arr_or_dask, expected_shape, axis)
     )
@@ -1813,7 +1813,7 @@ def _filter_grid_array(
             with scoped_threads(num_threads):
                 return chunk_fn(b_arr, lead_b, eff_chunk_size)
 
-        return _dask_map_horizontal(arr_or_dask, expected_shape, axis, _grid_block)
+        return _lazy_map_horizontal(arr_or_dask, expected_shape, axis, _grid_block)
 
     moved, leading_shape, inv_perm = _move_horizontal_to_end(arr_or_dask, expected_shape, axis)
     with scoped_threads(num_threads):
