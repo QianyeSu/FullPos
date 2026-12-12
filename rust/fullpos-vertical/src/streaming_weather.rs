@@ -2014,20 +2014,12 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
         ensure_not_consumed(self.consumed)?;
         let out = self.compute_gust()?;
         if consume {
-            drop(std::mem::take(&mut self.u10));
-            drop(std::mem::take(&mut self.v10));
             drop(std::mem::take(&mut self.u950));
             drop(std::mem::take(&mut self.v950));
             drop(std::mem::take(&mut self.u850));
             drop(std::mem::take(&mut self.v850));
             drop(std::mem::take(&mut self.got_950));
             drop(std::mem::take(&mut self.got_850));
-            self.u_star = None;
-            self.roughness_length = None;
-            self.obukhov_length = None;
-            self.t2m = None;
-            self.t_skin = None;
-            self.convective_precip = None;
             self.consumed = true;
         }
         Ok(out)
@@ -3593,6 +3585,24 @@ mod tests {
                 (stream[j] - mono[j]).abs() <= 1.0e-12,
                 "col {j}: stream={} != mono={}",
                 stream[j],
+                mono[j]
+            );
+        }
+        // Lifecycle reuse after consuming finalize: reset() + re-stream must match identically.
+        acc.reset();
+        for (ks, ke) in [(3, 5), (1, 3), (0, 1)] {
+            let uc = u_slice_cols(&u, ncol, nlev, ks, ke);
+            let vc = u_slice_cols(&v, ncol, nlev, ks, ke);
+            if acc.update_chunk(ks, ke, &uc, &vc, ncol, 1).unwrap() {
+                break;
+            }
+        }
+        let reused = acc.finalize().unwrap();
+        for j in 0..ncol {
+            assert!(
+                (reused[j] - mono[j]).abs() <= 1.0e-12,
+                "reused col {j}: reused={} != mono={}",
+                reused[j],
                 mono[j]
             );
         }
