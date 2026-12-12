@@ -383,6 +383,8 @@ def test_weather_streaming_and_lazy_slabbing(dtype) -> None:
     pt_xr = diagnose_precipitation_type(ds_lazy["t"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), use_wet_bulb=False, auto_stream=True, chunks={"time": 1, "hybrid": 4})
     assert pt_np.dtype == np.int32 and pt_xr.dtype == np.int32
     assert pt_np.shape == pt_ref.shape and pt_xr.shape == pt_ref.shape
+    np.testing.assert_array_equal(pt_np, pt_ref)
+    np.testing.assert_array_equal(pt_xr.values, pt_ref)
 
 
 def test_remap_927_resource_budget_and_chunking() -> None:

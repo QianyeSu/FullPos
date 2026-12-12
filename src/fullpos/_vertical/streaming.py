@@ -1599,9 +1599,18 @@ class StreamingPrecipitationTypeAccumulator(_EarlyExitHybridAccumulatorMixin[np.
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
         t_melt: float | None = None,
-        warm_nose_offset: float = 2.0,
+        warm_nose_offset: float | None = None,
+        t_sfc: Any = None,
+        use_wet_bulb: bool = False,
+        precip_threshold: float = 0.0,
+        thresholds: Any = None,
     ) -> StreamingPrecipitationTypeAccumulator:
         """Construct a bottom-up WMO 4.201 precipitation-type accumulator stopping above ``top_pressure_pa`` [Pa]."""
+        from .config import coerce_ptype_thresholds
+
+        ts_flat = _flatten_surface(t_sfc)[0] if t_sfc is not None else None
+        thresh_obj = None if thresholds is None else coerce_ptype_thresholds(thresholds)
+        thresh_dict = None if thresh_obj is None else thresh_obj.to_dict()
         return cls._from_hybrid(
             ak,
             bk,
@@ -1610,15 +1619,27 @@ class StreamingPrecipitationTypeAccumulator(_EarlyExitHybridAccumulatorMixin[np.
             _coerce_const_dict(constants),
             int(input_itemsize),
             None if t_melt is None else float(t_melt),
-            float(warm_nose_offset),
+            None if warm_nose_offset is None else float(warm_nose_offset),
+            ts_flat,
+            bool(use_wet_bulb),
+            float(precip_threshold),
+            thresh_dict,
         )
 
-    def update(self, k_start: int, k_stop: int, t: Any, precip: Any = None) -> bool:
-        """Ingest bottom-up ``t`` [K] and optional surface ``precip`` over ``[k_start, k_stop)``; returns ``True`` when dry/aloft columns finish."""
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        t: Any,
+        precip: Any = None,
+        q: Any = None,
+    ) -> bool:
+        """Ingest bottom-up ``t`` [K] and optional ``precip`` / ``q`` over ``[k_start, k_stop)``; returns ``True`` when done."""
         cl = int(k_stop) - int(k_start)
         tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
         pr = _flatten_surface(precip)[0] if precip is not None else None
-        return bool(self._rs.update(int(k_start), int(k_stop), tn, pr))
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        return bool(self._rs.update(int(k_start), int(k_stop), tn, pr, qn))
 
 
 class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndarray]]):

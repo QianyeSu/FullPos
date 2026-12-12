@@ -50,7 +50,7 @@ const PTYPE_THRESHOLDS_FIELDS: [&str; 10] = [
 ];
 
 #[inline(never)]
-fn ptype_thresholds_from_opt(
+pub(crate) fn ptype_thresholds_from_opt(
     py: Python<'_>,
     obj: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PtypeThresholds> {

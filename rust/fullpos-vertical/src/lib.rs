@@ -150,9 +150,10 @@ pub use streaming_remap::{
     StreamingVerticalInterpAccumulator, VerticalStreamInterpMode,
 };
 pub use streaming_weather::{
-    StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator, StreamingFreezingLevelAccumulator,
-    StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
-    StreamingWindGustAccumulator, WindGustOptions,
+    PtypeOptions, StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator,
+    StreamingFreezingLevelAccumulator, StreamingPrecipitationTypeAccumulator,
+    StreamingSrhAccumulator, StreamingTropopauseAccumulator, StreamingWindGustAccumulator,
+    WindGustOptions,
 };
 pub use vertical_velocity::{
     vertical_velocity_strided, StreamingVerticalVelocityState, VerticalVelocityConfig,
