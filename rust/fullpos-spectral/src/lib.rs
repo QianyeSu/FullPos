@@ -242,7 +242,14 @@ pub use schmidt::{
 };
 
 #[cfg(test)]
-pub(crate) static RUNTIME_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static RUNTIME_CONFIG_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+pub(crate) fn read_runtime_config_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+    RUNTIME_CONFIG_TEST_LOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 #[cfg(test)]
 pub(crate) fn with_runtime_config<T>(
@@ -256,7 +263,7 @@ pub(crate) fn with_runtime_config<T>(
         }
     }
     let _lock = RUNTIME_CONFIG_TEST_LOCK
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner());
     let prev = fullpos_core::runtime_config::snapshot();
     let _guard = ResetGuard(prev);

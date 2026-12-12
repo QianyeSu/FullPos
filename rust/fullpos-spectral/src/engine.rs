@@ -4424,9 +4424,7 @@ mod tests {
         let nfld = 40_usize;
 
         {
-            let _lock = crate::RUNTIME_CONFIG_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _lock = crate::read_runtime_config_lock();
             assert_eq!(plan.choose_field_chunk(nfld, 10), 32);
         }
 
@@ -4985,7 +4983,10 @@ mod tests {
                 assert!(global.len() <= 1);
             },
         );
-        sync_cache_limits();
+        {
+            let _lock = crate::read_runtime_config_lock();
+            sync_cache_limits();
+        }
     }
 
     #[test]

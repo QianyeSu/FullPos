@@ -2384,6 +2384,8 @@ mod tests {
     fn healpix_matches_gaussian_spectral_fit_and_cache_clear() {
         use fullpos_core::GaussianGridSpec;
 
+        let _rc_guard = crate::read_runtime_config_lock();
+
         use crate::engine::{clear_caches, fit as gaussian_fit, SpectralPlan};
 
         // Smooth band-limited analytic field (degree <= 4) evaluated on F32 Gaussian grid,
