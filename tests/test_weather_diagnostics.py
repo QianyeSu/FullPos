@@ -230,12 +230,104 @@ def test_wind_gust_monotonic_stability_and_convective_shear() -> None:
         u10, v10, u_star=ustar, u850=u850, u950=u950, convective_precip=cp
     )
     np.testing.assert_allclose(g_conv[1], g_ust_neutral[1])  # dry -> no boost
-    np.testing.assert_allclose(g_conv[2] - g_ust_neutral[2], 0.6 * 15.0)  # wet -> +0.6*(25-10)
+    np.testing.assert_allclose(g_conv[2] - g_ust_neutral[2], 0.3 * 15.0)  # wet -> +0.3*(25-10)
+    g_conv_custom = diagnose_wind_gust(
+        u10, v10, u_star=ustar, u850=u850, u950=u950, convective_precip=cp, c_conv=0.6
+    )
+    np.testing.assert_allclose(g_conv_custom[2] - g_ust_neutral[2], 0.6 * 15.0)
 
     # Native float32 preservation
     g32 = diagnose_wind_gust(u10[:-1].astype(np.float32), v10[:-1].astype(np.float32))
     assert g32.dtype == np.float32
     np.testing.assert_allclose(g32, g_neutral[:-1], rtol=1.0e-5)
+
+
+def test_wind_gust_3d_streaming_matches_monolithic_sppgust_and_scalar_shear() -> None:
+    """Verify 3D hybrid streaming matches monolithic SPPGUST with surface turbulence & scalar shear."""
+    xr = pytest.importorskip("xarray")
+
+    ak = np.zeros(6, dtype=np.float64)
+    bk = np.array([0.50, 0.80, 0.90, 0.92, 0.98, 1.00], dtype=np.float64)
+    # Full sigma at ps=1000 hPa: [650, 850, 910, 950, 990] hPa.
+    nlev = len(bk) - 1
+    ny, nx = 2, 3
+    ps = np.array(
+        [[100_000.0, 100_000.0, 100_000.0], [100_000.0, 90_000.0, 78_000.0]],
+        dtype=np.float64,
+    )
+    u10 = np.array([[5.0, 10.0, 8.0], [12.0, 7.0, 14.0]], dtype=np.float64)
+    v10 = np.array([[-3.0, 4.0, 6.0], [-5.0, 1.0, -2.0]], dtype=np.float64)
+    u_star = np.array([[0.45, 0.72, 0.50], [0.35, 0.60, 0.80]], dtype=np.float64)
+    obukhov = np.array([[-20.0, 80.0, -10.0], [-5.0, -15.0, 30.0]], dtype=np.float64)
+    cp = np.array([[0.0, 2.0e-3, 1.0e-3], [5.0e-4, 2.0e-3, 2.0e-3]], dtype=np.float64)
+
+    u3d = np.broadcast_to(np.linspace(12.0, 6.0, nlev)[:, None, None], (nlev, ny, nx)).copy()
+    v3d = np.broadcast_to(np.linspace(8.0, -2.0, nlev)[:, None, None], (nlev, ny, nx)).copy()
+    # Grid cell (0, 2) has constant speed 10 m/s turning 90 deg from 950 (k=3) -> 850 hPa (k=1).
+    u3d[1, 0, 2], v3d[1, 0, 2] = 0.0, 10.0
+    u3d[3, 0, 2], v3d[3, 0, 2] = 10.0, 0.0
+
+    u850_ref = u3d[1].copy()
+    v850_ref = v3d[1].copy()
+    u950_ref = u3d[3].copy()
+    v950_ref = v3d[3].copy()
+    # High-elevation cells without 950 / 850 crossing have NaN at missing levels.
+    u950_ref[1, 1:] = np.nan
+    v950_ref[1, 1:] = np.nan
+    u850_ref[1, 2] = np.nan
+    v850_ref[1, 2] = np.nan
+
+    mono = diagnose_wind_gust(
+        u10,
+        v10,
+        u_star=u_star,
+        obukhov_length=obukhov,
+        u850=u850_ref,
+        v850=v850_ref,
+        u950=u950_ref,
+        v950=v950_ref,
+        convective_precip=cp,
+        c_ugn=7.2,
+    )
+    stream_np = diagnose_wind_gust(
+        u10,
+        v10,
+        u=u3d,
+        v=v3d,
+        ak=ak,
+        bk=bk,
+        surface_pressure=ps,
+        axis=0,
+        u_star=u_star,
+        obukhov_length=obukhov,
+        convective_precip=cp,
+        c_ugn=7.2,
+        chunks=2,
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(stream_np, mono, rtol=1.0e-12, atol=1.0e-12)
+
+    ds = xr.Dataset(
+        {
+            "u10": (("lat", "lon"), u10),
+            "v10": (("lat", "lon"), v10),
+            "u_star": (("lat", "lon"), u_star),
+            "obukhov_length": (("lat", "lon"), obukhov),
+            "convective_precip": (("lat", "lon"), cp),
+            "u": (("hybrid", "lat", "lon"), u3d),
+            "v": (("hybrid", "lat", "lon"), v3d),
+            "sp": (("lat", "lon"), ps),
+        },
+        coords={
+            "hybrid": np.arange(nlev),
+            "hyam": ("hybrid", 0.5 * (ak[:-1] + ak[1:])),
+            "hybm": ("hybrid", 0.5 * (bk[:-1] + bk[1:])),
+            "hyai": ("nhalf", ak),
+            "hybi": ("nhalf", bk),
+        },
+    )
+    stream_ds = diagnose_wind_gust(ds, c_ugn=7.2, auto_stream=True, chunks={"hybrid": 2})
+    np.testing.assert_allclose(stream_ds.values, mono, rtol=1.0e-12, atol=1.0e-12)
 
 
 def test_precipitation_type_all_wmo_regimes_and_wet_bulb() -> None:

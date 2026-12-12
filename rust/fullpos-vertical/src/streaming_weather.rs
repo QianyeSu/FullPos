@@ -10,7 +10,9 @@
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::constants::{
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
+};
 use crate::diagnostics::{
     fast_foew_f64_with_tc, fortran_step, fpcincape_step_point_undiluted, CapeBounds, CapeCinResult,
     CapeConfig, CapeParcelState, SrhResult, StormMotionMode, TropopauseResult,
@@ -1513,7 +1515,62 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
 //      WindGust, PrecipitationType, CapeCin, Tropopause
 // ============================================================================
 
-/// Bottom-up PBL & 850/950 hPa wind-gust accumulator with early exit above 850 hPa.
+/// Optional OpenIFS `SPPGUST` surface/turbulence fields and scaling parameters
+/// for [`StreamingWindGustAccumulator`].
+#[derive(Debug, Clone, Copy)]
+pub struct WindGustOptions<'a> {
+    /// Friction velocity `u*` [m s-1].
+    pub u_star: Option<&'a [f64]>,
+    /// Aerodynamic surface roughness length `z0` [m].
+    pub roughness_length: Option<&'a [f64]>,
+    /// Obukhov length `L` [m].
+    pub obukhov_length: Option<&'a [f64]>,
+    /// 2 m air temperature [K] (must be paired with `t_skin` if supplied).
+    pub t2m: Option<&'a [f64]>,
+    /// Skin / surface temperature [K] (must be paired with `t2m` if supplied).
+    pub t_skin: Option<&'a [f64]>,
+    /// Convective precipitation [kg m-2 / m] gating the 850–950 hPa downdraft boost.
+    pub convective_precip: Option<&'a [f64]>,
+    /// Universal turbulent gust factor `C_ugn` (OpenIFS default `7.71`).
+    pub c_ugn: f64,
+    /// Convective downdraft wind-shear factor `C_conv` (OpenIFS CY49R1 default `0.3`).
+    pub c_conv: f64,
+    /// PBL depth scale `z_i` [m] (default `1000.0`).
+    pub pbl_height: f64,
+    /// Fallback roughness length `z0` [m] when `roughness_length` is omitted (default `0.03`).
+    pub default_roughness: f64,
+    /// Minimum convective precipitation threshold gating downdraft boost (default `0.0`).
+    pub conv_precip_threshold: f64,
+    /// Linear ramp scale above `conv_precip_threshold` (default `0.0`, step gate).
+    pub conv_precip_scale: f64,
+    /// Optional custom [`ThermodynamicConstants`].
+    pub constants: Option<&'a ThermodynamicConstants>,
+    /// von Karman constant `kappa` (default `0.4`).
+    pub von_karman: f64,
+}
+
+impl Default for WindGustOptions<'_> {
+    fn default() -> Self {
+        Self {
+            u_star: None,
+            roughness_length: None,
+            obukhov_length: None,
+            t2m: None,
+            t_skin: None,
+            convective_precip: None,
+            c_ugn: 7.71,
+            c_conv: 0.3,
+            pbl_height: 1000.0,
+            default_roughness: 0.03,
+            conv_precip_threshold: 0.0,
+            conv_precip_scale: 0.0,
+            constants: None,
+            von_karman: 0.4,
+        }
+    }
+}
+
+/// Bottom-up PBL & 850/950 hPa wind-gust accumulator (`SPPGUST`) with early exit above 850 hPa.
 #[derive(Debug, Clone)]
 pub struct StreamingWindGustAccumulator {
     ncol: usize,
@@ -1524,35 +1581,99 @@ pub struct StreamingWindGustAccumulator {
     seam: ChunkSeamState,
     u10: Vec<f64>,
     v10: Vec<f64>,
+    u_star: Option<Vec<f64>>,
+    roughness_length: Option<Vec<f64>>,
+    obukhov_length: Option<Vec<f64>>,
+    t2m: Option<Vec<f64>>,
+    t_skin: Option<Vec<f64>>,
+    convective_precip: Option<Vec<f64>>,
     u950: Vec<f64>,
     v950: Vec<f64>,
     u850: Vec<f64>,
     v850: Vec<f64>,
     got_950: Vec<u8>,
     got_850: Vec<u8>,
+    c_ugn: f64,
     c_conv: f64,
+    pbl_height: f64,
+    default_roughness: f64,
+    conv_precip_threshold: f64,
+    conv_precip_scale: f64,
+    von_karman: f64,
+    thermo: CustomThermo,
     input_itemsize: usize,
     consumed: bool,
 }
 
 impl StreamingWindGustAccumulator {
-    /// Initialize a bottom-up 10 m + convective-mixing wind-gust accumulator (`|V10| + c_conv * |V850 - V950|`).
-    pub fn new_hybrid(
+    /// Initialize a bottom-up `SPPGUST` wind-gust accumulator with full surface turbulence options.
+    pub fn new_hybrid_with_options(
         ak: &[f64],
         bk: &[f64],
         ps: &[f64],
         u10: &[f64],
         v10: &[f64],
-        c_conv: f64,
+        options: WindGustOptions<'_>,
         input_itemsize: usize,
     ) -> Result<Self> {
         let ncol = ps.len();
         let nlev = ak.len().saturating_sub(1);
-        if nlev == 0 || ak.len() != bk.len() || u10.len() != ncol || v10.len() != ncol {
+        if nlev == 0 || ncol == 0 || ak.len() != bk.len() || u10.len() != ncol || v10.len() != ncol
+        {
             return Err(FullposError::InvalidArgument(
                 "invalid dimensions for StreamingWindGustAccumulator".to_string(),
             ));
         }
+        for (opt, name) in [
+            (options.u_star, "u_star"),
+            (options.roughness_length, "roughness_length"),
+            (options.obukhov_length, "obukhov_length"),
+            (options.t2m, "t2m"),
+            (options.t_skin, "t_skin"),
+            (options.convective_precip, "convective_precip"),
+        ] {
+            if let Some(s) = opt {
+                if s.len() != ncol {
+                    return Err(FullposError::dim_mismatch(
+                        format!("{name} length {ncol}"),
+                        s.len().to_string(),
+                    ));
+                }
+            }
+        }
+        if options.t2m.is_some() != options.t_skin.is_some() {
+            return Err(FullposError::InvalidArgument(
+                "t2m and t_skin must be provided together for thermal stability proxy".to_string(),
+            ));
+        }
+        if !options.von_karman.is_finite() || options.von_karman <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "von_karman must be positive and finite, got {}",
+                options.von_karman
+            )));
+        }
+        if !options.c_ugn.is_finite()
+            || options.c_ugn < 0.0
+            || !options.c_conv.is_finite()
+            || options.c_conv < 0.0
+        {
+            return Err(FullposError::InvalidArgument(
+                "gust coefficients c_ugn and c_conv must be finite and non-negative".to_string(),
+            ));
+        }
+        if !options.pbl_height.is_finite() || options.pbl_height <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "pbl_height must be positive and finite, got {}",
+                options.pbl_height
+            )));
+        }
+        if !options.default_roughness.is_finite() || options.default_roughness <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "default_roughness must be positive and finite, got {}",
+                options.default_roughness
+            )));
+        }
+        let thermo = resolve_custom_thermo(options.constants)?;
         let mut seam = ChunkSeamState::new(ncol, nlev, 1, 2, StreamDirection::BottomUp, true)?;
         seam.fill_nan();
         Ok(Self {
@@ -1564,16 +1685,53 @@ impl StreamingWindGustAccumulator {
             seam,
             u10: u10.to_vec(),
             v10: v10.to_vec(),
+            u_star: options.u_star.map(<[f64]>::to_vec),
+            roughness_length: options.roughness_length.map(<[f64]>::to_vec),
+            obukhov_length: options.obukhov_length.map(<[f64]>::to_vec),
+            t2m: options.t2m.map(<[f64]>::to_vec),
+            t_skin: options.t_skin.map(<[f64]>::to_vec),
+            convective_precip: options.convective_precip.map(<[f64]>::to_vec),
             u950: vec![f64::NAN; ncol],
             v950: vec![f64::NAN; ncol],
             u850: vec![f64::NAN; ncol],
             v850: vec![f64::NAN; ncol],
             got_950: vec![0; ncol],
             got_850: vec![0; ncol],
-            c_conv,
+            c_ugn: options.c_ugn,
+            c_conv: options.c_conv,
+            pbl_height: options.pbl_height,
+            default_roughness: options.default_roughness,
+            conv_precip_threshold: options.conv_precip_threshold,
+            conv_precip_scale: options.conv_precip_scale,
+            von_karman: options.von_karman,
+            thermo,
             input_itemsize,
             consumed: false,
         })
+    }
+
+    /// Initialize a bottom-up `SPPGUST` wind-gust accumulator with default surface options.
+    pub fn new_hybrid(
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        u10: &[f64],
+        v10: &[f64],
+        c_conv: f64,
+        input_itemsize: usize,
+    ) -> Result<Self> {
+        Self::new_hybrid_with_options(
+            ak,
+            bk,
+            ps,
+            u10,
+            v10,
+            WindGustOptions {
+                c_conv,
+                ..Default::default()
+            },
+            input_itemsize,
+        )
     }
 
     /// Ingest bottom-up `(u, v)` chunks `[k_start, k_stop)`. Returns `Ok(true)` once all
@@ -1742,14 +1900,23 @@ impl WindGustTile<'_> {
     #[inline(never)]
     fn step_col(&mut self, lj: usize, pf: f64, uk: f64, vk: f64) -> bool {
         if self.prev_p[lj].is_finite() {
+            let dp = pf - self.prev_p[lj];
             if self.got_950[lj] == 0 && self.prev_p[lj] >= 95_000.0 && pf <= 95_000.0 {
-                let w = (95_000.0 - self.prev_p[lj]) / (pf - self.prev_p[lj]);
+                let w = if dp.abs() > 0.0 {
+                    (95_000.0 - self.prev_p[lj]) / dp
+                } else {
+                    0.0
+                };
                 self.u950[lj] = self.prev_u[lj] + w * (uk - self.prev_u[lj]);
                 self.v950[lj] = self.prev_v[lj] + w * (vk - self.prev_v[lj]);
                 self.got_950[lj] = 1;
             }
             if self.got_850[lj] == 0 && self.prev_p[lj] >= 85_000.0 && pf <= 85_000.0 {
-                let w = (85_000.0 - self.prev_p[lj]) / (pf - self.prev_p[lj]);
+                let w = if dp.abs() > 0.0 {
+                    (85_000.0 - self.prev_p[lj]) / dp
+                } else {
+                    0.0
+                };
                 self.u850[lj] = self.prev_u[lj] + w * (uk - self.prev_u[lj]);
                 self.v850[lj] = self.prev_v[lj] + w * (vk - self.prev_v[lj]);
                 self.got_850[lj] = 1;
@@ -1772,29 +1939,29 @@ impl WindGustTile<'_> {
 }
 
 impl StreamingWindGustAccumulator {
-    fn compute_gust_in_place(&self, out: &mut [f64]) {
-        let apply_tile = |col_start: usize, out_t: &mut [f64]| {
-            for (lj, dst) in out_t.iter_mut().enumerate() {
-                let j = col_start + lj;
-                let spd10 = self.u10[j].hypot(self.v10[j]);
-                let conv = if self.got_850[j] != 0 && self.got_950[j] != 0 {
-                    let du = self.u850[j] - *dst;
-                    let dv = self.v850[j] - self.v950[j];
-                    self.c_conv * du.hypot(dv)
-                } else {
-                    0.0
-                };
-                *dst = spd10 + conv;
-            }
-        };
-        let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
-        if should_parallelize(self.ncol) {
-            out.par_chunks_mut(tile_w)
-                .enumerate()
-                .for_each(|(t_idx, out_t)| apply_tile(t_idx * tile_w, out_t));
-        } else {
-            apply_tile(0, out);
-        }
+    fn compute_gust(&self) -> Result<Vec<f64>> {
+        crate::weather::diagnose_wind_gust_f64_with_thermo(
+            &self.u10,
+            Some(&self.v10),
+            self.u_star.as_deref(),
+            self.roughness_length.as_deref(),
+            self.obukhov_length.as_deref(),
+            self.t2m.as_deref(),
+            self.t_skin.as_deref(),
+            Some(&self.u850),
+            Some(&self.v850),
+            Some(&self.u950),
+            Some(&self.v950),
+            self.convective_precip.as_deref(),
+            self.c_ugn,
+            self.c_conv,
+            self.pbl_height,
+            self.default_roughness,
+            self.conv_precip_threshold,
+            self.conv_precip_scale,
+            self.von_karman,
+            self.thermo,
+        )
     }
 }
 
@@ -1802,7 +1969,13 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
     type Output = Vec<f64>;
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate> {
-        let state_bytes = ((self.ncol * 9) as u64) * 8
+        let opt_2d = usize::from(self.u_star.is_some())
+            + usize::from(self.roughness_length.is_some())
+            + usize::from(self.obukhov_length.is_some())
+            + usize::from(self.t2m.is_some())
+            + usize::from(self.t_skin.is_some())
+            + usize::from(self.convective_precip.is_some());
+        let state_bytes = ((self.ncol * (9 + opt_2d)) as u64) * 8
             + (self.got_950.len() + self.got_850.len()) as u64
             + self.seam.memory_bytes();
         let per_level_input_bytes =
@@ -1834,24 +2007,29 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
-        let mut out = self.u950.clone();
-        self.compute_gust_in_place(&mut out);
-        Ok(out)
+        self.compute_gust()
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
-        if !consume {
-            return self.finalize();
+        let out = self.compute_gust()?;
+        if consume {
+            drop(std::mem::take(&mut self.u10));
+            drop(std::mem::take(&mut self.v10));
+            drop(std::mem::take(&mut self.u950));
+            drop(std::mem::take(&mut self.v950));
+            drop(std::mem::take(&mut self.u850));
+            drop(std::mem::take(&mut self.v850));
+            drop(std::mem::take(&mut self.got_950));
+            drop(std::mem::take(&mut self.got_850));
+            self.u_star = None;
+            self.roughness_length = None;
+            self.obukhov_length = None;
+            self.t2m = None;
+            self.t_skin = None;
+            self.convective_precip = None;
+            self.consumed = true;
         }
-        let mut out = std::mem::take(&mut self.u950);
-        self.compute_gust_in_place(&mut out);
-        drop(std::mem::take(&mut self.v950));
-        drop(std::mem::take(&mut self.u850));
-        drop(std::mem::take(&mut self.v850));
-        drop(std::mem::take(&mut self.got_950));
-        drop(std::mem::take(&mut self.got_850));
-        self.consumed = true;
         Ok(out)
     }
 }
@@ -3228,5 +3406,281 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
             self.consumed = true;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weather::diagnose_wind_gust_with_options;
+
+    #[test]
+    fn streaming_wind_gust_uses_scalar_shear_not_vector_shear() {
+        let p_half = [60_000.0_f64, 80_000.0, 90_000.0, 100_000.0, 102_000.0];
+        let ak = p_half;
+        let bk = [0.0_f64; 5];
+        let ps = [101_000.0_f64; 2];
+        let u10 = [8.0_f64, 8.0];
+        let v10 = [6.0_f64, 6.0];
+        // Full pressures: k=0 -> 700, k=1 -> 850, k=2 -> 950, k=3 -> 1010 hPa.
+        // Column 0 turns 90 deg at constant speed 10 m/s -> scalar shear = 0.0 (vector diff = 14.14 m/s).
+        // Column 1 accelerates from 8 m/s at 950 hPa to 15 m/s at 850 hPa -> scalar shear = 7.0 m/s.
+        let nlev = 4_usize;
+        let ncol = 2_usize;
+        let mut u = vec![0.0_f64; ncol * nlev];
+        let mut v = vec![0.0_f64; ncol * nlev];
+        // col 0
+        u[1] = 0.0;
+        v[1] = 10.0; // 850 hPa
+        u[2] = 10.0;
+        v[2] = 0.0; // 950 hPa
+                    // col 1
+        u[nlev + 1] = 0.0;
+        v[nlev + 1] = 15.0; // 850 hPa
+        u[nlev + 2] = 8.0;
+        v[nlev + 2] = 0.0; // 950 hPa
+
+        let mut acc =
+            StreamingWindGustAccumulator::new_hybrid(&ak, &bk, &ps, &u10, &v10, 0.3, 8).unwrap();
+        let done_1 = acc
+            .update_chunk(
+                2,
+                4,
+                &u_slice_cols(&u, ncol, nlev, 2, 4),
+                &u_slice_cols(&v, ncol, nlev, 2, 4),
+                ncol,
+                1,
+            )
+            .unwrap();
+        assert!(!done_1);
+        let done_2 = acc
+            .update_chunk(
+                0,
+                2,
+                &u_slice_cols(&u, ncol, nlev, 0, 2),
+                &u_slice_cols(&v, ncol, nlev, 0, 2),
+                ncol,
+                1,
+            )
+            .unwrap();
+        assert!(done_2);
+        let stream_out = acc.finalize().unwrap();
+
+        let mono_out = diagnose_wind_gust_with_options(
+            &u10,
+            Some(&v10),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&[0.0, 0.0]),
+            Some(&[10.0, 15.0]),
+            Some(&[10.0, 8.0]),
+            Some(&[0.0, 0.0]),
+            None,
+            7.71,
+            0.3,
+            1000.0,
+            0.03,
+            0.0,
+            0.0,
+            None,
+            0.4,
+        )
+        .unwrap();
+
+        let mut acc_zero =
+            StreamingWindGustAccumulator::new_hybrid(&ak, &bk, &ps, &u10, &v10, 0.0, 8).unwrap();
+        acc_zero.update_chunk(0, 4, &u, &v, ncol, 1).unwrap();
+        let zero_conv = acc_zero.finalize().unwrap();
+
+        assert!((stream_out[0] - zero_conv[0]).abs() < 1.0e-12);
+        assert!((stream_out[0] - mono_out[0]).abs() < 1.0e-12);
+        assert!((stream_out[1] - mono_out[1]).abs() < 1.0e-12);
+        assert!((stream_out[1] - (zero_conv[1] + 0.3 * 7.0)).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn streaming_wind_gust_matches_monolithic_with_surface_turbulence_and_precip() {
+        let ak = [0.0_f64; 6];
+        let bk = [0.50_f64, 0.80, 0.90, 0.92, 0.98, 1.00];
+        // cols 0..4 (ps = 1000 hPa) have p_full = [650, 850, 910, 950, 990] hPa.
+        // col 4 (ps = 900 hPa) has max p_full = 891 hPa < 950 hPa; col 5 (ps = 780 hPa) < 850 hPa.
+        let ps = [
+            100_000.0, 100_000.0, 100_000.0, 100_000.0, 90_000.0, 78_000.0,
+        ];
+        let ncol = ps.len();
+        let nlev = ak.len() - 1;
+        let u10 = [5.0, 10.0, 12.0, 8.0, 7.0, 14.0];
+        let v10 = [-3.0, 4.0, -5.0, 2.0, 1.0, -2.0];
+        let u_star = [0.45, 0.72, 0.35, 0.55, 0.60, 0.80];
+        let roughness = [0.02, 0.15, 0.05, 0.01, 0.03, 0.20];
+        let obukhov = [-20.0, 80.0, -5.0, 1.0e6, -15.0, 30.0];
+        let conv_precip = [0.0, 2.0e-3, 5.0e-4, 1.5e-3, 2.0e-3, 2.0e-3];
+
+        // Exact 850 hPa at k=1 and exact 950 hPa at k=3 for cols 0..4.
+        let mut u = vec![0.0_f64; ncol * nlev];
+        let mut v = vec![0.0_f64; ncol * nlev];
+        let mut u850_ref = vec![f64::NAN; ncol];
+        let mut v850_ref = vec![f64::NAN; ncol];
+        let mut u950_ref = vec![f64::NAN; ncol];
+        let mut v950_ref = vec![f64::NAN; ncol];
+        for j in 0..ncol {
+            for k in 0..nlev {
+                u[j * nlev + k] = 6.0 + 3.0 * (nlev - 1 - k) as f64 + 0.5 * j as f64;
+                v[j * nlev + k] = -2.0 + 2.5 * (nlev - 1 - k) as f64 - 0.3 * j as f64;
+            }
+            if j < 4 {
+                u850_ref[j] = u[j * nlev + 1];
+                v850_ref[j] = v[j * nlev + 1];
+                u950_ref[j] = u[j * nlev + 3];
+                v950_ref[j] = v[j * nlev + 3];
+            }
+        }
+
+        let mono = diagnose_wind_gust_with_options(
+            &u10,
+            Some(&v10),
+            Some(&u_star),
+            Some(&roughness),
+            Some(&obukhov),
+            None,
+            None,
+            Some(&u850_ref),
+            Some(&v850_ref),
+            Some(&u950_ref),
+            Some(&v950_ref),
+            Some(&conv_precip),
+            7.2,
+            0.3,
+            900.0,
+            0.03,
+            1.0e-4,
+            1.0e-3,
+            None,
+            0.4,
+        )
+        .unwrap();
+
+        let opts = WindGustOptions {
+            u_star: Some(&u_star),
+            roughness_length: Some(&roughness),
+            obukhov_length: Some(&obukhov),
+            convective_precip: Some(&conv_precip),
+            c_ugn: 7.2,
+            c_conv: 0.3,
+            pbl_height: 900.0,
+            conv_precip_threshold: 1.0e-4,
+            conv_precip_scale: 1.0e-3,
+            ..Default::default()
+        };
+        // Column-major `(ncol, cl)` streaming.
+        let mut acc = StreamingWindGustAccumulator::new_hybrid_with_options(
+            &ak, &bk, &ps, &u10, &v10, opts, 8,
+        )
+        .unwrap();
+        for (ks, ke) in [(3, 5), (1, 3), (0, 1)] {
+            let uc = u_slice_cols(&u, ncol, nlev, ks, ke);
+            let vc = u_slice_cols(&v, ncol, nlev, ks, ke);
+            if acc.update_chunk(ks, ke, &uc, &vc, ncol, 1).unwrap() {
+                break;
+            }
+        }
+        let stream = acc.finalize_with_consume(true).unwrap();
+        for j in 0..ncol {
+            assert!(
+                (stream[j] - mono[j]).abs() <= 1.0e-12,
+                "col {j}: stream={} != mono={}",
+                stream[j],
+                mono[j]
+            );
+        }
+
+        // Level-major `(1, cl, ncol)` strided streaming + thermal t2m / t_skin proxy.
+        let t2m = [288.0; 6];
+        let t_skin = [294.0, 286.0, 290.0, 288.0, 292.0, 280.0];
+        let mono_t = diagnose_wind_gust_with_options(
+            &u10,
+            Some(&v10),
+            None,
+            Some(&roughness),
+            None,
+            Some(&t2m),
+            Some(&t_skin),
+            Some(&u850_ref),
+            Some(&v850_ref),
+            Some(&u950_ref),
+            Some(&v950_ref),
+            Some(&conv_precip),
+            7.71,
+            0.3,
+            1000.0,
+            0.03,
+            0.0,
+            0.0,
+            None,
+            0.4,
+        )
+        .unwrap();
+        let mut acc_t = StreamingWindGustAccumulator::new_hybrid_with_options(
+            &ak,
+            &bk,
+            &ps,
+            &u10,
+            &v10,
+            WindGustOptions {
+                roughness_length: Some(&roughness),
+                t2m: Some(&t2m),
+                t_skin: Some(&t_skin),
+                convective_precip: Some(&conv_precip),
+                c_conv: 0.3,
+                ..Default::default()
+            },
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in [(3, 5), (1, 3), (0, 1)] {
+            let uc = u_slice_level_major(&u, ncol, nlev, ks, ke);
+            let vc = u_slice_level_major(&v, ncol, nlev, ks, ke);
+            if acc_t.update_chunk(ks, ke, &uc, &vc, 1, ncol).unwrap() {
+                break;
+            }
+        }
+        let stream_t = acc_t.finalize().unwrap();
+        for j in 0..ncol {
+            assert!(
+                (stream_t[j] - mono_t[j]).abs() <= 1.0e-12,
+                "thermal col {j}: stream={} != mono={}",
+                stream_t[j],
+                mono_t[j]
+            );
+        }
+    }
+
+    fn u_slice_cols(arr: &[f64], ncol: usize, nlev: usize, ks: usize, ke: usize) -> Vec<f64> {
+        let cl = ke - ks;
+        let mut out = Vec::with_capacity(ncol * cl);
+        for j in 0..ncol {
+            out.extend_from_slice(&arr[j * nlev + ks..j * nlev + ke]);
+        }
+        out
+    }
+
+    fn u_slice_level_major(
+        arr: &[f64],
+        ncol: usize,
+        nlev: usize,
+        ks: usize,
+        ke: usize,
+    ) -> Vec<f64> {
+        let cl = ke - ks;
+        let mut out = Vec::with_capacity(cl * ncol);
+        for lk in 0..cl {
+            for j in 0..ncol {
+                out.push(arr[j * nlev + ks + lk]);
+            }
+        }
+        out
     }
 }

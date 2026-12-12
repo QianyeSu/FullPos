@@ -852,7 +852,7 @@ def diagnose_wind_gust(
     axis: int | None = None,
     dim: str | None = None,
     c_ugn: float = 7.71,
-    c_conv: float = 0.6,
+    c_conv: float = 0.3,
     pbl_height: float = 1000.0,
     default_roughness: float = 0.03,
     conv_precip_threshold: float = 0.0,
@@ -897,10 +897,7 @@ def diagnose_wind_gust(
             u9_in = _pick_var(ds, u950, ("u950",))
             v9_in = _pick_var(ds, v950, ("v950",))
             cp_in = _pick_var(ds, convective_precip, ("convective_precip", "cp", "crr"))
-            has_2d_opt = any(
-                x is not None
-                for x in (ust_in, z0_in, ob_in, t2_in, ts_in, u8_in, v8_in, u9_in, v9_in, cp_in)
-            )
+            has_2d_opt = any(x is not None for x in (u8_in, v8_in, u9_in, v9_in))
             if u is not None or v is not None or (auto_stream is True and not has_2d_opt):
                 u_in = _pick_var(ds, u, ("u", "ua"))
                 v_in = _pick_var(ds, v, ("v", "va"))
@@ -982,6 +979,12 @@ def diagnose_wind_gust(
                 v_blk_da = _align_labeled_obj(v_in, u_dims, vdim)
                 u10_obj = _align_labeled_obj(u10_in, u_dims, vdim)
                 v10_obj = _align_labeled_obj(v10_in, u_dims, vdim)
+                ust_obj = _align_labeled_obj(ust_in, u_dims, vdim)
+                z0_obj = _align_labeled_obj(z0_in, u_dims, vdim)
+                ob_obj = _align_labeled_obj(ob_in, u_dims, vdim)
+                t2_obj = _align_labeled_obj(t2_in, u_dims, vdim)
+                ts_obj = _align_labeled_obj(ts_in, u_dims, vdim)
+                cp_obj = _align_labeled_obj(cp_in, u_dims, vdim)
                 surf_dims, surf_coords, gm_attr = _collapse_surface_coords(u_in, vdim)
                 surf_shape = tuple(u_in.sizes[d] for d in surf_dims)
                 selections = list(_leading_chunk_selections(u_in, vertical_dim=vdim, chunks=lead_chunks))
@@ -1009,6 +1012,19 @@ def diagnose_wind_gust(
                         v10_flat,
                         c_conv=float(c_conv),
                         input_itemsize=work_dtype.itemsize,
+                        u_star=_flatten_surface(_slice_weather_obj(ust_obj, selection, u_dims, vdim)),
+                        roughness_length=_flatten_surface(_slice_weather_obj(z0_obj, selection, u_dims, vdim)),
+                        obukhov_length=_flatten_surface(_slice_weather_obj(ob_obj, selection, u_dims, vdim)),
+                        t2m=_flatten_surface(_slice_weather_obj(t2_obj, selection, u_dims, vdim)),
+                        t_skin=_flatten_surface(_slice_weather_obj(ts_obj, selection, u_dims, vdim)),
+                        convective_precip=_flatten_surface(_slice_weather_obj(cp_obj, selection, u_dims, vdim)),
+                        c_ugn=float(c_ugn),
+                        pbl_height=float(pbl_height),
+                        default_roughness=float(default_roughness),
+                        conv_precip_threshold=float(conv_precip_threshold),
+                        conv_precip_scale=float(conv_precip_scale),
+                        constants=tc,
+                        von_karman=float(von_karman),
                     )
                     def _fetch_wg(ks: int, ke: int, _ub: Any = u_blk, _vb: Any = v_blk) -> tuple[Any, ...]:
                         return (
@@ -1092,6 +1108,19 @@ def diagnose_wind_gust(
                 np.ascontiguousarray(v10_arr, dtype=np.float64).reshape(-1),
                 c_conv=float(c_conv),
                 input_itemsize=work_dtype.itemsize,
+                u_star=_flatten_surface(ust_in),
+                roughness_length=_flatten_surface(z0_in),
+                obukhov_length=_flatten_surface(ob_in),
+                t2m=_flatten_surface(t2_in),
+                t_skin=_flatten_surface(ts_in),
+                convective_precip=_flatten_surface(cp_in),
+                c_ugn=float(c_ugn),
+                pbl_height=float(pbl_height),
+                default_roughness=float(default_roughness),
+                conv_precip_threshold=float(conv_precip_threshold),
+                conv_precip_scale=float(conv_precip_scale),
+                constants=tc,
+                von_karman=float(von_karman),
             )
             res = _run_early_exit_hybrid_stream(
                 acc,

@@ -1997,6 +1997,58 @@ pub fn diagnose_wind_gust_with_options<T: FullposFloat>(
     Ok(out.into_vec())
 }
 
+/// Internal `f64` entry point shared with [`crate::streaming_weather::StreamingWindGustAccumulator`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diagnose_wind_gust_f64_with_thermo(
+    u10: &[f64],
+    v10: Option<&[f64]>,
+    u_star: Option<&[f64]>,
+    roughness_length: Option<&[f64]>,
+    obukhov_length: Option<&[f64]>,
+    t2m: Option<&[f64]>,
+    t_skin: Option<&[f64]>,
+    u850: Option<&[f64]>,
+    v850: Option<&[f64]>,
+    u950: Option<&[f64]>,
+    v950: Option<&[f64]>,
+    convective_precip: Option<&[f64]>,
+    c_ugn: f64,
+    c_conv: f64,
+    pbl_height: f64,
+    default_roughness: f64,
+    conv_precip_threshold: f64,
+    conv_precip_scale: f64,
+    von_karman: f64,
+    thermo: CustomThermo,
+) -> Result<Vec<f64>> {
+    let mut out = OutBuf::F64(vec![0.0_f64; u10.len()]);
+    diagnose_wind_gust_core(
+        WeatherSlice::F64(u10),
+        v10.map(WeatherSlice::F64),
+        u_star.map(WeatherSlice::F64),
+        roughness_length.map(WeatherSlice::F64),
+        obukhov_length.map(WeatherSlice::F64),
+        t2m.map(WeatherSlice::F64),
+        t_skin.map(WeatherSlice::F64),
+        u850.map(WeatherSlice::F64),
+        v850.map(WeatherSlice::F64),
+        u950.map(WeatherSlice::F64),
+        v950.map(WeatherSlice::F64),
+        convective_precip.map(WeatherSlice::F64),
+        c_ugn,
+        c_conv,
+        pbl_height,
+        default_roughness,
+        conv_precip_threshold,
+        conv_precip_scale,
+        von_karman,
+        thermo,
+        &mut out,
+    )?;
+    Ok(out.into_vec())
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_wind_gust_core(

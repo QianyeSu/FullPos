@@ -463,7 +463,7 @@ fn diagnose_freezing_level<'py>(
     v950=None,
     convective_precip=None,
     c_ugn=7.71,
-    c_conv=0.6,
+    c_conv=0.3,
     pbl_height=1000.0,
     default_roughness=0.03,
     conv_precip_threshold=0.0,

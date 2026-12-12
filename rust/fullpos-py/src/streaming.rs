@@ -23,6 +23,7 @@ use fullpos_vertical::{
     StreamingVerticalInterpAccumulator as RsStreamingVerticalInterpAccumulator,
     StreamingWindGustAccumulator as RsStreamingWindGustAccumulator, SubfreezingMode,
     ThermodynamicConstants as RsThermodynamicConstants, VerticalStreamInterpMode,
+    WindGustOptions as RsWindGustOptions,
 };
 use numpy::ndarray::Array1;
 use numpy::{
@@ -2755,8 +2756,32 @@ pub struct StreamingWindGustAccumulator {
 #[pymethods]
 impl StreamingWindGustAccumulator {
     #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, u10, v10, c_conv=0.6, input_itemsize=8))]
+    #[pyo3(signature = (
+        ak,
+        bk,
+        ps,
+        u10,
+        v10,
+        c_conv=0.3,
+        input_itemsize=8,
+        *,
+        u_star=None,
+        roughness_length=None,
+        obukhov_length=None,
+        t2m=None,
+        t_skin=None,
+        convective_precip=None,
+        c_ugn=7.71,
+        pbl_height=1000.0,
+        default_roughness=0.03,
+        conv_precip_threshold=0.0,
+        conv_precip_scale=0.0,
+        constants=None,
+        von_karman=0.4
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn hybrid(
+        py: Python<'_>,
         ak: &Bound<'_, PyAny>,
         bk: &Bound<'_, PyAny>,
         ps: &Bound<'_, PyAny>,
@@ -2764,21 +2789,56 @@ impl StreamingWindGustAccumulator {
         v10: &Bound<'_, PyAny>,
         c_conv: f64,
         input_itemsize: usize,
+        u_star: Option<&Bound<'_, PyAny>>,
+        roughness_length: Option<&Bound<'_, PyAny>>,
+        obukhov_length: Option<&Bound<'_, PyAny>>,
+        t2m: Option<&Bound<'_, PyAny>>,
+        t_skin: Option<&Bound<'_, PyAny>>,
+        convective_precip: Option<&Bound<'_, PyAny>>,
+        c_ugn: f64,
+        pbl_height: f64,
+        default_roughness: f64,
+        conv_precip_threshold: f64,
+        conv_precip_scale: f64,
+        constants: Option<&Bound<'_, PyAny>>,
+        von_karman: f64,
     ) -> PyResult<Self> {
         let ak_v = extract_1d_f64(ak, "ak")?;
         let bk_v = extract_1d_f64(bk, "bk")?;
         let ps_v = extract_flat_f64(ps, "ps")?;
         let u10_v = extract_flat_f64(u10, "u10")?;
         let v10_v = extract_flat_f64(v10, "v10")?;
+        let u_star_v = extract_opt_flat_f64(u_star, "u_star")?;
+        let roughness_v = extract_opt_flat_f64(roughness_length, "roughness_length")?;
+        let obukhov_v = extract_opt_flat_f64(obukhov_length, "obukhov_length")?;
+        let t2m_v = extract_opt_flat_f64(t2m, "t2m")?;
+        let t_skin_v = extract_opt_flat_f64(t_skin, "t_skin")?;
+        let conv_precip_v = extract_opt_flat_f64(convective_precip, "convective_precip")?;
+        let tc = extract_constants(py, constants)?;
         let nlev = ak_v.len().saturating_sub(1);
         let ncol = ps_v.len();
-        let inner = RsStreamingWindGustAccumulator::new_hybrid(
+        let inner = RsStreamingWindGustAccumulator::new_hybrid_with_options(
             &ak_v,
             &bk_v,
             &ps_v,
             &u10_v,
             &v10_v,
-            c_conv,
+            RsWindGustOptions {
+                u_star: u_star_v.as_deref(),
+                roughness_length: roughness_v.as_deref(),
+                obukhov_length: obukhov_v.as_deref(),
+                t2m: t2m_v.as_deref(),
+                t_skin: t_skin_v.as_deref(),
+                convective_precip: conv_precip_v.as_deref(),
+                c_ugn,
+                c_conv,
+                pbl_height,
+                default_roughness,
+                conv_precip_threshold,
+                conv_precip_scale,
+                constants: tc.as_ref(),
+                von_karman,
+            },
             input_itemsize,
         )
         .map_err(error_to_py)?;
