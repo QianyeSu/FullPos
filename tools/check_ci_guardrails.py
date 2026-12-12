@@ -23,6 +23,19 @@ APPROVED_DETACH_FILES = {"lib.rs", "frame.rs", "planner.rs"}
 DEAD_CODE_RE = re.compile(r"allow\([^)]*dead_code")
 RUST_MILESTONE_TEST_RE = re.compile(r"\bfn\s+test_(?:phase|audit)")
 PY_MILESTONE_TEST_RE = re.compile(r"\bdef\s+test_(?:phase|audit)")
+INTERNAL_LIB_NAME_RE = re.compile(
+    r"(?:^|_)(?:numpy|np|xarray|xr|dask)(?:_|$)", re.IGNORECASE
+)
+APPROVED_INTERNAL_LIB_SHIMS = frozenset(
+    {
+        "_loaded_xarray",
+        "_xarray_types",
+        "_ensure_xr_helpers",
+        "_has_dask_array",
+        "_as_dask_array",
+    }
+)
+OVERSIZED_FILE_LINE_THRESHOLD = 3000
 
 CPD_SKIP_DIRS = {"tests", "target", "extern", "archive"}
 PYTHON_TOKEN_RE = re.compile(
@@ -590,14 +603,172 @@ def run_cpd(
     return True, []
 
 
+def check_internal_lib_helper_names_source(source: str, label: str) -> list[str]:
+    """Flag private helpers carrying third-party library names outside allowlisted shims."""
+    errors: list[str] = []
+    tree = ast.parse(source, filename=label)
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        name = node.name
+        if not name.startswith("_") or (name.startswith("__") and name.endswith("__")):
+            continue
+        if name in APPROVED_INTERNAL_LIB_SHIMS:
+            continue
+        if INTERNAL_LIB_NAME_RE.search(name):
+            errors.append(
+                f"internal lib-named helper: {label}:{node.lineno}: def {name} "
+                "(use neutral semantic/container naming instead of library names)"
+            )
+    return errors
+
+
+def scan_internal_lib_helper_names(root: pathlib.Path) -> list[str]:
+    """Enforce library-neutral internal helper naming across src/fullpos/."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("src/fullpos",)):
+        if path.suffix != ".py":
+            continue
+        source = path.read_text(encoding="utf-8")
+        rel = path.relative_to(root).as_posix()
+        errors.extend(check_internal_lib_helper_names_source(source, rel))
+    return errors
+
+
+def check_oversized_file_growth(
+    rel_path: str,
+    base_lines: int,
+    current_lines: int,
+    threshold: int = OVERSIZED_FILE_LINE_THRESHOLD,
+) -> str | None:
+    """Return a non-blocking advisory when a PR grows a file past the LOC threshold."""
+    if current_lines > threshold and current_lines > base_lines:
+        return (
+            f"oversized file grew beyond {threshold} lines: "
+            f"{rel_path} ({base_lines} -> {current_lines} lines)"
+        )
+    return None
+
+
+def collect_oversized_file_advisories(
+    root: pathlib.Path,
+    base_ref: str,
+    threshold: int = OVERSIZED_FILE_LINE_THRESHOLD,
+) -> list[str]:
+    """Check modified Python/Rust implementation files in PR diff for >threshold growth."""
+    diff = subprocess.run(
+        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if diff.returncode != 0:
+        return []
+    advisories: list[str] = []
+    for raw in diff.stdout.splitlines():
+        rel = raw.strip()
+        if not rel:
+            continue
+        if not ((rel.startswith("src/") and rel.endswith(".py")) or (rel.startswith("rust/") and rel.endswith(".rs"))):
+            continue
+        cur_path = root / rel
+        if not cur_path.is_file():
+            continue
+        current_lines = len(cur_path.read_text(encoding="utf-8", errors="ignore").splitlines())
+        base_proc = subprocess.run(
+            ["git", "show", f"{base_ref}:{rel}"],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        base_lines = len(base_proc.stdout.splitlines()) if base_proc.returncode == 0 else 0
+        adv = check_oversized_file_growth(
+            rel, base_lines, current_lines, threshold=threshold
+        )
+        if adv is not None:
+            advisories.append(adv)
+    return advisories
+
+
+def extract_object_exports_source(source: str) -> set[str]:
+    """Extract exported symbol keys from _OBJECT_EXPORTS in src/fullpos/__init__.py."""
+    tree = ast.parse(source)
+    exports: set[str] = set()
+    for node in tree.body:
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "_OBJECT_EXPORTS" for t in node.targets):
+                value = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "_OBJECT_EXPORTS"
+        ):
+            value = node.value
+        if isinstance(value, ast.Dict):
+            for key in value.keys:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    exports.add(key.value)
+    return exports
+
+
+def check_new_exports_documented(
+    base_exports: set[str],
+    current_exports: set[str],
+    api_rst_text: str,
+) -> list[str]:
+    """Verify every newly added public export since base_ref appears in docs/api.rst."""
+    errors: list[str] = []
+    for sym in sorted(current_exports - base_exports):
+        if not re.search(rf"\b{re.escape(sym)}\b", api_rst_text):
+            errors.append(f"undocumented new export in docs/api.rst: {sym}")
+    return errors
+
+
+def scan_new_undocumented_exports(root: pathlib.Path, base_ref: str) -> list[str]:
+    """Ratchet check: any newly exported symbol in fullpos.__init__ must be in docs/api.rst."""
+    init_path = root / "src" / "fullpos" / "__init__.py"
+    api_rst_path = root / "docs" / "api.rst"
+    if not init_path.is_file() or not api_rst_path.is_file():
+        return []
+    verify_ref = subprocess.run(
+        ["git", "rev-parse", "--verify", base_ref],
+        cwd=root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if verify_ref.returncode != 0:
+        return []
+    base_proc = subprocess.run(
+        ["git", "show", f"{base_ref}:src/fullpos/__init__.py"],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    base_exports = (
+        extract_object_exports_source(base_proc.stdout)
+        if base_proc.returncode == 0
+        else set()
+    )
+    current_exports = extract_object_exports_source(init_path.read_text(encoding="utf-8"))
+    api_rst_text = api_rst_path.read_text(encoding="utf-8")
+    return check_new_exports_documented(base_exports, current_exports, api_rst_text)
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
     errors.extend(scan_local_paths(root))
     errors.extend(scan_vertical_lazy_imports(root))
     errors.extend(scan_unapproved_detach(root))
+    errors.extend(scan_internal_lib_helper_names(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
+        errors.extend(scan_new_undocumented_exports(root, base_ref))
     return errors
 
 
@@ -621,6 +792,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = pathlib.Path(__file__).resolve().parent.parent
     errors = run_all(root, base_ref=args.base_ref)
+    if args.base_ref:
+        for advisory in collect_oversized_file_advisories(root, args.base_ref):
+            print(f"ADVISORY: {advisory}")
     if args.cpd:
         _, cpd_errors = run_cpd(
             root,
