@@ -19,7 +19,7 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from .column_integral import (
     _VERTICAL_DIM_CANDIDATES,
-    _align_xr_pressure,
+    _align_da_pressure,
     _auto_lead_chunks_for_budget,
     _build_coord_kwargs_for_selection,
     _build_shared_ds_coords,
@@ -30,14 +30,14 @@ from .column_integral import (
     _iter_adaptive_vertical_ranges,
     _leading_chunk_selections,
     _native_col_fn,
-    _normalize_xr_surface_field,
+    _normalize_da_surface_field,
     _parse_hybrid_coeffs,
     _prepare_surface_field,
     _prod,
     _resolve_coord_kwargs,
     _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
-    _resolve_xr_coord_mode,
+    _resolve_da_coord_mode,
     _select_hybrid_subset,
     _slice_aligned,
     _view_da_strided_3d,
@@ -374,7 +374,7 @@ def _column_cumsum_impl(
                         f"dataset variable {name!r} has {vdim}={da.sizes[vdim]}, expected {reference.sizes[vdim]}"
                     )
 
-        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             reference,
             vertical_dim=vdim,
             pressure=pressure,
@@ -384,8 +384,8 @@ def _column_cumsum_impl(
             ds_context=values if is_ds else None,
             xr_mod=xr_mod,
         )
-        pt_da = _normalize_xr_surface_field(p_top, reference, vdim, "p_top", xr_mod)
-        pb_da = _normalize_xr_surface_field(p_bottom, reference, vdim, "p_bottom", xr_mod)
+        pt_da = _normalize_da_surface_field(p_top, reference, vdim, "p_top", xr_mod)
+        pb_da = _normalize_da_surface_field(p_bottom, reference, vdim, "p_bottom", xr_mod)
         hist = format_history_with_constants(
             f"fullpos column_cumsum direction={eff_dir} level_location={eff_loc} "
             f"divide_by_g={bool(divide_by_g)} skipna={bool(skipna)}",
@@ -444,7 +444,7 @@ def _column_cumsum_impl(
         for name in selected:
             da = values[name]
             da_ps = (
-                _normalize_xr_surface_field(
+                _normalize_da_surface_field(
                     ps, da, vdim, "surface_pressure", xr_mod, allow_lnsp=False
                 )
                 if (ps is not None and da.dims != reference.dims)
@@ -453,16 +453,16 @@ def _column_cumsum_impl(
             da_p_obj = p_obj
             if not p_1d and da.dims != reference.dims:
                 exp_n = da.sizes[vdim] + (1 if coord_mode == "p_half" else 0)
-                _, da_p_obj, _ = _align_xr_pressure(
+                _, da_p_obj, _ = _align_da_pressure(
                     p_obj, da, vdim, exp_n, "pressure", xr_mod
                 )
             da_pt = (
-                _normalize_xr_surface_field(pt_da, da, vdim, "p_top", xr_mod)
+                _normalize_da_surface_field(pt_da, da, vdim, "p_top", xr_mod)
                 if (pt_da is not None and da.dims != reference.dims)
                 else pt_da
             )
             da_pb = (
-                _normalize_xr_surface_field(pb_da, da, vdim, "p_bottom", xr_mod)
+                _normalize_da_surface_field(pb_da, da, vdim, "p_bottom", xr_mod)
                 if (pb_da is not None and da.dims != reference.dims)
                 else pb_da
             )

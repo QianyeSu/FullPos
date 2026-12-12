@@ -23,8 +23,8 @@ from ..operators import _grid_horiz_shape, nabla_divergence, nabla_gradient
 from ..spectral import spectral_synthesis, spectral_vordiv
 from .column_cumsum import _build_cumsum_da_coords, _iter_nd_non_vertical_slices
 from .column_integral import (
-    _align_xr_matching_da,
-    _align_xr_pressure,
+    _align_matching_da,
+    _align_da_pressure,
     _auto_lead_chunks_for_budget,
     _build_coord_kwargs_for_selection,
     _build_shared_ds_coords,
@@ -35,14 +35,14 @@ from .column_integral import (
     _iter_adaptive_vertical_ranges,
     _leading_chunk_selections,
     _native_col_fn,
-    _normalize_xr_surface_field,
+    _normalize_da_surface_field,
     _parse_hybrid_coeffs,
     _prepare_surface_field,
     _prod,
     _resolve_coord_kwargs,
     _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
-    _resolve_xr_coord_mode,
+    _resolve_da_coord_mode,
     _select_hybrid_subset,
     _slice_aligned,
     _view_da_strided_3d,
@@ -461,7 +461,7 @@ def _vertical_velocity_impl(
                 else None
             )
 
-        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             ref_da,
             vertical_dim=vdim,
             pressure=pressure,
@@ -473,7 +473,7 @@ def _vertical_velocity_impl(
         )
 
         if div is None:
-            v = _align_xr_matching_da(v, u, vdim, "v", xr_mod)
+            v = _align_matching_da(v, u, vdim, "v", xr_mod)
 
         n_3d_fields = (
             (2 if div is None else 1)
@@ -513,7 +513,7 @@ def _vertical_velocity_impl(
             assert ps is not None
             if grid_obj is None:
                 grid_obj = _resolve_grid_for_vvel(grid, u if is_dataarray(u) else div_da)
-            ps_da = ps if is_dataarray(ps) else _normalize_xr_surface_field(ps, div_da, vdim, "surface_pressure", xr_mod)
+            ps_da = ps if is_dataarray(ps) else _normalize_da_surface_field(ps, div_da, vdim, "surface_pressure", xr_mod)
             lnps_da = xr_mod.DataArray(
                 np.log(np.asarray(ps_da.values, dtype=np.float64)),
                 dims=ps_da.dims,
@@ -536,10 +536,10 @@ def _vertical_velocity_impl(
                 gy_da = gy_da.astype(np.float32, copy=False)
             u_grad_lnps = u * gx_da + v * gy_da
 
-        ug_da = _align_xr_matching_da(u_grad_lnps, div_da, vdim, "u_grad_lnps", xr_mod) if u_grad_lnps is not None else None
-        dt_da = _normalize_xr_surface_field(dlnps_dt, div_da, vdim, "dlnps_dt", xr_mod) if dlnps_dt is not None else None
-        t_da = _align_xr_matching_da(temperature, div_da, vdim, "temperature", xr_mod) if temperature is not None else None
-        q_da = _align_xr_matching_da(specific_humidity, div_da, vdim, "specific_humidity", xr_mod) if specific_humidity is not None else None
+        ug_da = _align_matching_da(u_grad_lnps, div_da, vdim, "u_grad_lnps", xr_mod) if u_grad_lnps is not None else None
+        dt_da = _normalize_da_surface_field(dlnps_dt, div_da, vdim, "dlnps_dt", xr_mod) if dlnps_dt is not None else None
+        t_da = _align_matching_da(temperature, div_da, vdim, "temperature", xr_mod) if temperature is not None else None
+        q_da = _align_matching_da(specific_humidity, div_da, vdim, "specific_humidity", xr_mod) if specific_humidity is not None else None
 
         out_dtype = np.dtype(np.float32) if div_da.dtype == np.float32 else np.dtype(np.float64)
         out_nlev = div_da.sizes[vdim] + (1 if eff_loc == "half" else 0)

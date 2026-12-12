@@ -284,7 +284,7 @@ def _pressure_coord_in_pa(coord: xr.DataArray, dim_name: str) -> np.ndarray:
     return np.ascontiguousarray(vals, dtype=np.float64)
 
 
-def _normalize_xr_surface_field(
+def _normalize_da_surface_field(
     val,
     reference: xr.DataArray,
     vertical_dim: str,
@@ -379,7 +379,7 @@ def _normalize_xr_surface_field(
     return val if val.dims == target_dims else val.transpose(*target_dims)
 
 
-def _align_xr_pressure(
+def _align_da_pressure(
     p_obj,
     reference: xr.DataArray,
     vertical_dim: str,
@@ -573,7 +573,7 @@ def _clean_surface_attrs(attrs: dict, *, keep_attrs: bool) -> dict:
     return {k: v for k, v in attrs.items() if k not in _STALE_VERTICAL_ATTRS}
 
 
-def _resolve_xr_coord_mode(
+def _resolve_da_coord_mode(
     reference: xr.DataArray,
     *,
     vertical_dim: str,
@@ -633,7 +633,7 @@ def _resolve_xr_coord_mode(
                     break
         if surface_pressure is None:
             raise ValueError("surface_pressure is required for hybrid column integration")
-        ps = _normalize_xr_surface_field(
+        ps = _normalize_da_surface_field(
             surface_pressure, reference, vertical_dim, "surface_pressure", xr_mod, allow_lnsp=True
         )
         return ("hybrid", ak, bk, ps, True, None, None)
@@ -641,12 +641,12 @@ def _resolve_xr_coord_mode(
     ps = (
         None
         if surface_pressure is None
-        else _normalize_xr_surface_field(
+        else _normalize_da_surface_field(
             surface_pressure, reference, vertical_dim, "surface_pressure", xr_mod, allow_lnsp=True
         )
     )
     if half_pressures is not None:
-        p_1d, p_obj, p_vdim = _align_xr_pressure(
+        p_1d, p_obj, p_vdim = _align_da_pressure(
             half_pressures, reference, vertical_dim, nlev + 1, "half_pressures", xr_mod
         )
         return ("p_half", None, None, ps, p_1d, p_obj, p_vdim)
@@ -654,13 +654,13 @@ def _resolve_xr_coord_mode(
     if auto_pressure_1d is not None:
         return ("p_full", None, None, ps, True, auto_pressure_1d, None)
 
-    p_1d, p_obj, p_vdim = _align_xr_pressure(
+    p_1d, p_obj, p_vdim = _align_da_pressure(
         pressure, reference, vertical_dim, nlev, "pressure", xr_mod
     )
     return ("p_full", None, None, ps, p_1d, p_obj, p_vdim)
 
 
-def _align_xr_matching_da(
+def _align_matching_da(
     field,
     reference: xr.DataArray,
     vertical_dim: str,
@@ -739,7 +739,7 @@ def _has_lazy_vertical_chunks(da: Any, vdim: str) -> bool:
     return len(da_chunks[da.dims.index(vdim)]) > 1
 
 
-def _dask_lead_chunks(
+def _lazy_lead_chunks(
     da: Any,
     *,
     vdim: str | None = None,
@@ -961,7 +961,7 @@ def _auto_lead_chunks_for_budget(
     if not leading_dims:
         return explicit_chunks
     merged: dict[str, int] = dict(explicit_chunks) if explicit_chunks else {}
-    dask_lc = _dask_lead_chunks(da, vdim=vdim, exclude_dims=exclude_dims)
+    dask_lc = _lazy_lead_chunks(da, vdim=vdim, exclude_dims=exclude_dims)
     if dask_lc:
         for k, v in dask_lc.items():
             merged[k] = min(merged[k], v) if k in merged else v
@@ -1220,7 +1220,7 @@ def _resolve_column_stream_dir(
     return ("top_down" if is_rev else "bottom_up", is_rev)
 
 
-def _slice_xr_p_chunk(p_blk_base: Any, p_vdim: str | None, coord_mode: str, k_start: int, k_stop: int) -> Any:
+def _slice_da_p_chunk(p_blk_base: Any, p_vdim: str | None, coord_mode: str, k_start: int, k_stop: int) -> Any:
     if p_blk_base is None:
         return None
     assert p_vdim is not None
@@ -1316,7 +1316,7 @@ def _run_column_integral_da_values(
             ):
                 sub_block = block.isel({vertical_dim: slice(k_start, k_stop)})
                 vals_3d, _, _ = _view_da_strided_3d(sub_block, vertical_dim, out_dtype)
-                p_chunk = _slice_xr_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
+                p_chunk = _slice_da_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
                 acc.update_scalar(k_start, k_stop, vals_3d, p_chunk=p_chunk)
             native = acc.finalize(consume=True, as_xarray=False)
             unflat = _reshape_collapsed(native, outer_shape, inner_shape)
@@ -1530,7 +1530,7 @@ def column_integral(
                             f"dataset variable {name!r} has {vdim}={da.sizes[vdim]}, expected {reference.sizes[vdim]}"
                         )
 
-            coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+            coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
                 reference,
                 vertical_dim=vdim,
                 pressure=pressure,
@@ -1540,8 +1540,8 @@ def column_integral(
                 ds_context=values if is_ds else None,
                 xr_mod=xr_mod,
             )
-            pt_da = _normalize_xr_surface_field(p_top, reference, vdim, "p_top", xr_mod)
-            pb_da = _normalize_xr_surface_field(p_bottom, reference, vdim, "p_bottom", xr_mod)
+            pt_da = _normalize_da_surface_field(p_top, reference, vdim, "p_top", xr_mod)
+            pb_da = _normalize_da_surface_field(p_bottom, reference, vdim, "p_bottom", xr_mod)
             hist = format_history_with_constants(
                 f"fullpos column_integral divide_by_g={bool(divide_by_g)} skipna={bool(skipna)}",
                 tc,
@@ -1582,7 +1582,7 @@ def column_integral(
             for name in selected:
                 da = values[name]
                 da_ps = (
-                    _normalize_xr_surface_field(
+                    _normalize_da_surface_field(
                         ps, da, vdim, "surface_pressure", xr_mod, allow_lnsp=False
                     )
                     if (ps is not None and da.dims != reference.dims)
@@ -1591,7 +1591,7 @@ def column_integral(
                 da_p_obj = p_obj
                 if not p_1d and da.dims != reference.dims:
                     exp_n = da.sizes[vdim] + (1 if coord_mode == "p_half" else 0)
-                    _, da_p_obj, _ = _align_xr_pressure(
+                    _, da_p_obj, _ = _align_da_pressure(
                         p_obj,
                         da,
                         vdim,
@@ -1600,12 +1600,12 @@ def column_integral(
                         xr_mod,
                     )
                 da_pt = (
-                    _normalize_xr_surface_field(pt_da, da, vdim, "p_top", xr_mod)
+                    _normalize_da_surface_field(pt_da, da, vdim, "p_top", xr_mod)
                     if (pt_da is not None and da.dims != reference.dims)
                     else pt_da
                 )
                 da_pb = (
-                    _normalize_xr_surface_field(pb_da, da, vdim, "p_bottom", xr_mod)
+                    _normalize_da_surface_field(pb_da, da, vdim, "p_bottom", xr_mod)
                     if (pb_da is not None and da.dims != reference.dims)
                     else pb_da
                 )
@@ -2110,7 +2110,7 @@ def diagnose_tcwv(
             q_da = specific_humidity
 
         vdim = _detect_vertical_dim(q_da, vertical_dim)
-        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             q_da,
             vertical_dim=vdim,
             pressure=pressure,
@@ -2120,8 +2120,8 @@ def diagnose_tcwv(
             ds_context=ds_ctx,
             xr_mod=xr_mod,
         )
-        pt_da = _normalize_xr_surface_field(p_top, q_da, vdim, "p_top", xr_mod)
-        pb_da = _normalize_xr_surface_field(p_bottom, q_da, vdim, "p_bottom", xr_mod)
+        pt_da = _normalize_da_surface_field(p_top, q_da, vdim, "p_top", xr_mod)
+        pb_da = _normalize_da_surface_field(p_bottom, q_da, vdim, "p_bottom", xr_mod)
         with _budget_ctx(max_mem), scoped_threads(num_threads):
             return _run_column_integral_da(
                 q_da,
@@ -2268,10 +2268,10 @@ def diagnose_ivt(
             q_da = specific_humidity
 
         vdim = _detect_vertical_dim(q_da, vertical_dim)
-        u_da = _align_xr_matching_da(u, q_da, vdim, "u", xr_mod)
-        v_da = _align_xr_matching_da(v, q_da, vdim, "v", xr_mod)
+        u_da = _align_matching_da(u, q_da, vdim, "u", xr_mod)
+        v_da = _align_matching_da(v, q_da, vdim, "v", xr_mod)
 
-        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             q_da,
             vertical_dim=vdim,
             pressure=pressure,
@@ -2281,8 +2281,8 @@ def diagnose_ivt(
             ds_context=ds_ctx,
             xr_mod=xr_mod,
         )
-        pt_da = _normalize_xr_surface_field(p_top, q_da, vdim, "p_top", xr_mod)
-        pb_da = _normalize_xr_surface_field(p_bottom, q_da, vdim, "p_bottom", xr_mod)
+        pt_da = _normalize_da_surface_field(p_top, q_da, vdim, "p_top", xr_mod)
+        pb_da = _normalize_da_surface_field(p_bottom, q_da, vdim, "p_bottom", xr_mod)
 
         out_dtype = (
             np.dtype(np.float32)
@@ -2361,7 +2361,7 @@ def diagnose_ivt(
                         q_s = _view_da_strided_3d(qb.isel(sl_v), vdim, out_dtype)[0]
                         u_s = _view_da_strided_3d(ub.isel(sl_v), vdim, out_dtype)[0]
                         v_s = _view_da_strided_3d(vb.isel(sl_v), vdim, out_dtype)[0]
-                        p_chunk = _slice_xr_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
+                        p_chunk = _slice_da_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
                         acc.update_ivt(k_start, k_stop, q_s, u_s, v_s, p_chunk=p_chunk)
                     ru, rv, rm = acc.finalize(consume=True, as_xarray=False)
                     ru = np.asarray(ru, dtype=out_dtype)
@@ -2606,17 +2606,17 @@ def diagnose_column_energy(
         q_da = (
             None
             if specific_humidity is None
-            else _align_xr_matching_da(specific_humidity, t_da, vdim, "specific_humidity", xr_mod)
+            else _align_matching_da(specific_humidity, t_da, vdim, "specific_humidity", xr_mod)
         )
         phi_da = (
             None
             if geopotential is None
-            else _align_xr_matching_da(geopotential, t_da, vdim, "geopotential", xr_mod)
+            else _align_matching_da(geopotential, t_da, vdim, "geopotential", xr_mod)
         )
-        u_da = None if u is None else _align_xr_matching_da(u, t_da, vdim, "u", xr_mod)
-        v_da = None if v is None else _align_xr_matching_da(v, t_da, vdim, "v", xr_mod)
+        u_da = None if u is None else _align_matching_da(u, t_da, vdim, "u", xr_mod)
+        v_da = None if v is None else _align_matching_da(v, t_da, vdim, "v", xr_mod)
 
-        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_xr_coord_mode(
+        coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             t_da,
             vertical_dim=vdim,
             pressure=pressure,
@@ -2626,11 +2626,11 @@ def diagnose_column_energy(
             ds_context=ds_ctx,
             xr_mod=xr_mod,
         )
-        orog_da = _normalize_xr_surface_field(
+        orog_da = _normalize_da_surface_field(
             orography_geopotential, t_da, vdim, "orography_geopotential", xr_mod
         )
-        pt_da = _normalize_xr_surface_field(p_top, t_da, vdim, "p_top", xr_mod)
-        pb_da = _normalize_xr_surface_field(p_bottom, t_da, vdim, "p_bottom", xr_mod)
+        pt_da = _normalize_da_surface_field(p_top, t_da, vdim, "p_top", xr_mod)
+        pb_da = _normalize_da_surface_field(p_bottom, t_da, vdim, "p_bottom", xr_mod)
 
         out_dtype = (
             np.dtype(np.float32)
@@ -2733,7 +2733,7 @@ def diagnose_column_energy(
                         phi_s = None if pb is None else _view_da_strided_3d(pb.isel(sl_v), vdim, out_dtype)[0]
                         u_s = None if ub is None else _view_da_strided_3d(ub.isel(sl_v), vdim, out_dtype)[0]
                         v_s = None if vb is None else _view_da_strided_3d(vb.isel(sl_v), vdim, out_dtype)[0]
-                        p_chunk = _slice_xr_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
+                        p_chunk = _slice_da_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
                         acc.update_energy(k_start, k_stop, t_s, q=q_s, phi=phi_s, u=u_s, v=v_s, p_chunk=p_chunk)
                     res = acc.finalize(consume=True, as_xarray=False)
                     rd = np.asarray(res["dse"], dtype=out_dtype)

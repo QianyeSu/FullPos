@@ -3319,7 +3319,7 @@ class LamSpectralTransform:
             num_threads=num_threads,
         )
 
-    def _rechunk_dask_ci(
+    def _rechunk_ci(
         self,
         darr: Any,
         *,
@@ -3480,7 +3480,7 @@ class LamSpectralTransform:
 
             if values.ndim < 2:
                 raise ValueError("filter_ci expects at least a 2D array (..., ny, nx)")
-            d_in, out_dtype = self._rechunk_dask_ci(
+            d_in, out_dtype = self._rechunk_ci(
                 values, chunk_size=chunk_size, op_name="lam_filter_ci", n_active_fields=3
             )
 
@@ -3609,7 +3609,7 @@ class LamSpectralTransform:
 
             if values.ndim < 2:
                 raise ValueError("derivatives_ci expects at least a 2D array (..., ny, nx)")
-            d_in, out_dtype = self._rechunk_dask_ci(
+            d_in, out_dtype = self._rechunk_ci(
                 values, chunk_size=chunk_size, op_name="lam_derivatives_ci", n_active_fields=4
             )
 
@@ -3739,7 +3739,7 @@ class LamSpectralTransform:
             v_d_in = v if is_dask_array(v) else dask_da.from_array(np.asarray(v))
             if u_d_in.ndim < 2 or u_d_in.shape != v_d_in.shape:
                 raise ValueError("vordiv_ci expects u and v with identical >=2D shapes (..., ny, nx)")
-            u_d, u_dt = self._rechunk_dask_ci(
+            u_d, u_dt = self._rechunk_ci(
                 u_d_in, chunk_size=chunk_size, op_name="lam_vordiv_ci", n_active_fields=8
             )
             v_d = v_d_in.rechunk(u_d.chunks)

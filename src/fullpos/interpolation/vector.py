@@ -189,7 +189,7 @@ def _rotate_flat_pair(
     return np.asarray(u_rot).reshape((nfields, npts)), np.asarray(v_rot).reshape((nfields, npts))
 
 
-def _dask_cartesian_transform(
+def _lazy_cartesian_transform(
     arrays: tuple[Any, ...],
     *,
     n_out: int,
@@ -407,7 +407,7 @@ def uv_to_cartesian_3d(
                 np.asarray(vz_f).reshape(out_s),
             )
 
-        vx_d, vy_d, vz_d = _dask_cartesian_transform(
+        vx_d, vy_d, vz_d = _lazy_cartesian_transform(
             (u, v),
             n_out=3,
             expected_shape=expected_shape,
@@ -649,7 +649,7 @@ def cartesian_3d_to_uv(
             out_s = lead + expected_shape
             return ua.reshape(out_s), va.reshape(out_s)
 
-        u_d, v_d = _dask_cartesian_transform(
+        u_d, v_d = _lazy_cartesian_transform(
             (vx, vy, vz),
             n_out=2,
             expected_shape=expected_shape,

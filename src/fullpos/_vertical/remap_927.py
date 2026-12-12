@@ -752,7 +752,7 @@ def _broadcast_surface_leading(
     return np.ascontiguousarray(bcast, dtype=np.float64)
 
 
-def _detect_xr_var(ds, candidates: tuple[str, ...], *, require_hybrid_dim: str | None = None) -> str | None:
+def _detect_dataset_var(ds, candidates: tuple[str, ...], *, require_hybrid_dim: str | None = None) -> str | None:
     for name in candidates:
         if name in ds.data_vars:
             da = ds[name]
@@ -1102,7 +1102,7 @@ def remap_model_levels_3d(
         if sample_hdim is None:
             raise ValueError("input Dataset does not contain any variable with a hybrid/model-level dimension")
 
-        t_name = temperature_var or _detect_xr_var(
+        t_name = temperature_var or _detect_dataset_var(
             values, ("t", "temperature"), require_hybrid_dim=sample_hdim
         )
         if t_name is None or t_name not in values.data_vars:
@@ -1112,11 +1112,11 @@ def remap_model_levels_3d(
         hybrid_dim = _find_hybrid_dim_name(tuple(str(d) for d in t_da.dims))
         assert hybrid_dim is not None
 
-        u_name = u_var or _detect_xr_var(values, ("u",), require_hybrid_dim=hybrid_dim)
-        v_name = v_var or _detect_xr_var(values, ("v",), require_hybrid_dim=hybrid_dim)
+        u_name = u_var or _detect_dataset_var(values, ("u",), require_hybrid_dim=hybrid_dim)
+        v_name = v_var or _detect_dataset_var(values, ("v",), require_hybrid_dim=hybrid_dim)
         if (u_name is None) != (v_name is None):
             raise ValueError("both u and v variables must be present when remapping wind fields")
-        q_name = q_var or _detect_xr_var(values, ("q",), require_hybrid_dim=hybrid_dim)
+        q_name = q_var or _detect_dataset_var(values, ("q",), require_hybrid_dim=hybrid_dim)
 
         # Resolve horizontal dimensions and leading dimension layout.
         if active_regridder is not None:
@@ -1216,7 +1216,7 @@ def remap_model_levels_3d(
             target_kind = "model_level"
 
         # Resolve surface pressure and orographies.
-        resolved_sp_var = sp_var or _detect_xr_var(values, _SURFACE_PRESSURE_CANDIDATES)
+        resolved_sp_var = sp_var or _detect_dataset_var(values, _SURFACE_PRESSURE_CANDIDATES)
         if surface_pressure is not None:
             sp_in = values[surface_pressure] if isinstance(surface_pressure, str) else surface_pressure
         elif resolved_sp_var is not None:
@@ -1227,7 +1227,7 @@ def remap_model_levels_3d(
             )
 
         # Resolve surface pressure and orography inputs lazily before leading-chunk slicing.
-        resolved_sp_var = sp_var or _detect_xr_var(values, _SURFACE_PRESSURE_CANDIDATES)
+        resolved_sp_var = sp_var or _detect_dataset_var(values, _SURFACE_PRESSURE_CANDIDATES)
         if surface_pressure is not None:
             sp_in = values[surface_pressure] if isinstance(surface_pressure, str) else surface_pressure
         elif resolved_sp_var is not None:
@@ -1237,7 +1237,7 @@ def remap_model_levels_3d(
                 "surface_pressure is required (pass surface_pressure=... or include 'sp'/'lnsp' in Dataset)"
             )
 
-        resolved_oro_var = orography_var or _detect_xr_var(values, _OROGRAPHY_NAME_CANDIDATES)
+        resolved_oro_var = orography_var or _detect_dataset_var(values, _OROGRAPHY_NAME_CANDIDATES)
         if source_orography is not None:
             oro1_in = (
                 values[source_orography]

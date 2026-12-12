@@ -74,7 +74,7 @@ def _masked_regrid_cost_profile(n_src: int, n_tgt: int, itemsize: int) -> Operat
     )
 
 
-def _dask_move_axes_to_end(
+def _lazy_move_axes_to_end(
     darr: Any,
     expected_shape: tuple[int, ...],
     axis: int | tuple[int, ...],
@@ -107,7 +107,7 @@ def _dask_move_axes_to_end(
     return moved, moved.shape[: len(lead_axes)], inv_perm, horiz_ndim
 
 
-def _dask_masked_regrid_array(
+def _lazy_masked_regrid_array(
     darr: Any,
     *,
     src_grid: GaussianGrid | RegularLatLonGrid,
@@ -129,7 +129,7 @@ def _dask_masked_regrid_array(
 
     expected_shape = _horizontal_shape(src_grid)
     target_shape = _horizontal_shape(tgt_grid)
-    moved, lead_shape, inv_perm, horiz_ndim = _dask_move_axes_to_end(darr, expected_shape, axis)
+    moved, lead_shape, inv_perm, horiz_ndim = _lazy_move_axes_to_end(darr, expected_shape, axis)
     rechunk_spec = {moved.ndim - horiz_ndim + i: -1 for i in range(horiz_ndim)}
     moved_r = moved.rechunk(rechunk_spec)
     val_dtype = np.dtype(np.float32) if np.dtype(moved_r.dtype) == np.float32 else np.dtype(np.float64)
@@ -297,7 +297,7 @@ def masked_regrid_values(
     src_grid = _ensure_surface_grid(source_grid)
     tgt_grid = _ensure_surface_grid(target_grid)
     if is_dask_array(values):
-        return _dask_masked_regrid_array(
+        return _lazy_masked_regrid_array(
             values,
             src_grid=src_grid,
             tgt_grid=tgt_grid,
@@ -396,7 +396,7 @@ def masked_regrid_data_array(
             sm_arr = np.asarray(sm_raw, dtype=bool)
             if sm_arr.shape != _horizontal_shape(src_grid) and sm_arr.size == src_grid.size:
                 sm_raw = sm_arr.reshape(_horizontal_shape(src_grid))
-        stacked: Any = _dask_masked_regrid_array(
+        stacked: Any = _lazy_masked_regrid_array(
             transposed.data,
             src_grid=src_grid,
             tgt_grid=tgt_grid,
@@ -765,7 +765,7 @@ def _surface_pointwise_slab_run(
         return out
 
 
-def _dask_map_aligned_arrays(
+def _lazy_map_aligned_arrays(
     arrays: list[Any],
     fn: Callable[..., np.ndarray],
     *,
@@ -985,7 +985,7 @@ def clip_physical_fields(
                     threshold=threshold,
                 )
 
-            out_d = _dask_map_aligned_arrays(arrays, _blk, out_dtype=np.dtype(raw.dtype))
+            out_d = _lazy_map_aligned_arrays(arrays, _blk, out_dtype=np.dtype(raw.dtype))
             return _wrap_like(out_d, template)
 
         def _run_chunk(chunk_arr: np.ndarray) -> np.ndarray:
@@ -1287,7 +1287,7 @@ def _run_modify_precip_slabbed(
         return out.reshape(lead_shape + tail_shape)
 
 
-def _dask_modify_precip(
+def _lazy_modify_precip(
     darr: Any,
     *,
     tail_ndim: int,
@@ -1397,7 +1397,7 @@ def modify_precipitation_field(
         lead_shape = transposed.shape[: len(leading_dims)]
 
         if is_dask_xarray(transposed):
-            res: Any = _dask_modify_precip(
+            res: Any = _lazy_modify_precip(
                 transposed.data,
                 tail_ndim=len(tail_shape),
                 tail_shape=tail_shape,
@@ -1445,7 +1445,7 @@ def modify_precipitation_field(
             if values.shape[ax_norm] != npts:
                 raise ValueError(f"packed axis size {values.shape[ax_norm]} does not match sum(source_pl)={npts}")
             moved = dask_da.moveaxis(values, ax_norm, -1) if ax_norm != values.ndim - 1 else values
-            out_d = _dask_modify_precip(
+            out_d = _lazy_modify_precip(
                 moved,
                 tail_ndim=1,
                 tail_shape=(npts,),
@@ -1458,8 +1458,8 @@ def modify_precipitation_field(
         if values.ndim < 2:
             raise ValueError("regular modify_precipitation_field requires at least 2D array (nlat, nlon) or source_pl")
         ax_seq = (values.ndim - 2, values.ndim - 1) if axis is None else ((axis,) if isinstance(axis, int) else tuple(axis))
-        moved, lshape, iperm, _ = _dask_move_axes_to_end(values, (values.shape[ax_seq[0]], values.shape[ax_seq[1]]), ax_seq)
-        out_d = _dask_modify_precip(
+        moved, lshape, iperm, _ = _lazy_move_axes_to_end(values, (values.shape[ax_seq[0]], values.shape[ax_seq[1]]), ax_seq)
+        out_d = _lazy_modify_precip(
             moved,
             tail_ndim=2,
             tail_shape=moved.shape[-2:],

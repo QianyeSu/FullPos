@@ -536,7 +536,7 @@ def _extract_slab_flat(
     return buf.reshape((cnt, npoints))
 
 
-def _dask_move_to_end(
+def _lazy_move_to_end(
     darr: Any,
     axes: tuple[int, ...],
 ) -> tuple[Any, tuple[int, ...], tuple[int, ...] | None]:
@@ -711,7 +711,7 @@ def _run_nabla_operator(
         leading_shape = ()
         for idx, raw in enumerate(raw_list):
             if is_dask_array(raw):
-                mv, lshape, iperm = _dask_move_to_end(raw, axes)
+                mv, lshape, iperm = _lazy_move_to_end(raw, axes)
             else:
                 mv, lshape, iperm = _move_to_end(raw, axes)
             if idx == 0:
@@ -773,7 +773,7 @@ def _run_nabla_operator(
             m_shaped = merged_mask.reshape(leading_shape + eff_shape)
             d_mask = dask_da.from_array(m_shaped, chunks=d_inputs[0].chunks)
 
-        def _dask_block(*blocks: np.ndarray) -> np.ndarray:
+        def _lazy_block(*blocks: np.ndarray) -> np.ndarray:
             if d_mask is not None:
                 arr_blocks = tuple(np.asarray(b) for b in blocks[:-1])
                 blk_lead = arr_blocks[0].shape[:d_lead_ndim]
@@ -804,7 +804,7 @@ def _run_nabla_operator(
         map_args = (*d_inputs, d_mask) if d_mask is not None else tuple(d_inputs)
         if n_outputs == 1:
             mapped = dask_da.map_blocks(
-                _dask_block,
+                _lazy_block,
                 *map_args,
                 chunks=d_inputs[0].chunks,
                 dtype=work_dtype,
@@ -813,7 +813,7 @@ def _run_nabla_operator(
             out_raws: tuple[Any, ...] = (mapped,)
         else:
             stacked = dask_da.map_blocks(
-                _dask_block,
+                _lazy_block,
                 *map_args,
                 new_axis=0,
                 chunks=((n_outputs,), *d_inputs[0].chunks),

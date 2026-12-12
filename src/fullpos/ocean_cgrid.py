@@ -771,7 +771,7 @@ def _prepare_e3_data(
     )
 
 
-def _align_cgrid_dask_inputs(
+def _align_cgrid_lazy_inputs(
     u_m: Any,
     v_m: Any,
     e3_items: dict[str, Any | None],
@@ -828,7 +828,7 @@ def _extract_e3_block(
     return resolved
 
 
-def _dask_map_cgrid_vector(
+def _lazy_map_cgrid_vector(
     u_d: Any,
     v_d: Any,
     dask_e3: list[tuple[str, Any, bool]],
@@ -872,7 +872,7 @@ def _dask_map_cgrid_vector(
     return stacked[0], stacked[1]
 
 
-def _move_dask_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tuple[int, ...] | None, n_h: int) -> Any:
+def _move_lazy_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tuple[int, ...] | None, n_h: int) -> Any:
     if moved_back is None:
         return arr
     if is_dask_array(arr):
@@ -1114,7 +1114,7 @@ def _dispatch_cgrid_op(
 
         u_d_in = u_m if is_dask_array(u_m) else dask_da.from_array(u_m)
         v_d_in = v_m if is_dask_array(v_m) else dask_da.from_array(v_m)
-        u_d, v_d, np_e3, dask_e3 = _align_cgrid_dask_inputs(
+        u_d, v_d, np_e3, dask_e3 = _align_cgrid_lazy_inputs(
             u_d_in, v_d_in, e3_prepped, leading_shape
         )
         dask_e3_meta = [(k, is_2d) for k, _, is_2d in dask_e3]
@@ -1144,12 +1144,12 @@ def _dispatch_cgrid_op(
             return res
 
         if n_outputs == 2:
-            o0_d, o1_d = _dask_map_cgrid_vector(
+            o0_d, o1_d = _lazy_map_cgrid_vector(
                 u_d, v_d, dask_e3, _block, tgt_shape=tgt_shape, out_dtype=work_dtype
             )
             return (
-                _move_dask_h_from_end(o0_d, tgt_shape, moved_back, 2),
-                _move_dask_h_from_end(o1_d, tgt_shape, moved_back, 2),
+                _move_lazy_h_from_end(o0_d, tgt_shape, moved_back, 2),
+                _move_lazy_h_from_end(o1_d, tgt_shape, moved_back, 2),
             )
         out_d = dask_da.map_blocks(
             _block,
@@ -1160,7 +1160,7 @@ def _dispatch_cgrid_op(
             dtype=work_dtype,
             meta=np.empty((), dtype=work_dtype),
         )
-        return _move_dask_h_from_end(out_d, tgt_shape, moved_back, 2)
+        return _move_lazy_h_from_end(out_d, tgt_shape, moved_back, 2)
 
     res = _run_cgrid_slabbed(
         op_name=op_name,

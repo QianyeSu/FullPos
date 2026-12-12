@@ -468,7 +468,7 @@ def _run_slabbed_pair(
         return uo_flat.reshape(out_shape), vo_flat.reshape(out_shape)
 
 
-def _rechunk_dask_for_schmidt(d_in: Any, src_hndim: int, eff_chunk: int) -> Any:
+def _rechunk_for_schmidt(d_in: Any, src_hndim: int, eff_chunk: int) -> Any:
     spec: dict[int, int] = {d_in.ndim - src_hndim + i: -1 for i in range(src_hndim)}
     if d_in.ndim == src_hndim + 1 and eff_chunk > 0 and max(d_in.chunks[0]) > eff_chunk:
         spec[0] = int(eff_chunk)
@@ -486,7 +486,7 @@ def _map_blocks_schmidt_single(
 ) -> Any:
     import dask.array as dask_da
 
-    d_ready = _rechunk_dask_for_schmidt(d_in, src_hndim, eff_chunk)
+    d_ready = _rechunk_for_schmidt(d_in, src_hndim, eff_chunk)
     lead_chunks = d_ready.chunks[:-src_hndim]
     tgt_chunks = tuple((int(dim),) for dim in out_cols)
     kwargs: dict[str, Any] = {
@@ -515,7 +515,7 @@ def _map_blocks_schmidt_pair(
 
     u_d_in = u_raw if is_dask_array(u_raw) else dask_da.from_array(np.asarray(u_raw), chunks=-1)
     v_d_in = v_raw if is_dask_array(v_raw) else dask_da.from_array(np.asarray(v_raw), chunks=-1)
-    u_ready = _rechunk_dask_for_schmidt(u_d_in, src_hndim, eff_chunk)
+    u_ready = _rechunk_for_schmidt(u_d_in, src_hndim, eff_chunk)
     v_ready = v_d_in.rechunk(u_ready.chunks)
     lead_chunks = u_ready.chunks[:-src_hndim]
     tgt_chunks = tuple((int(dim),) for dim in out_cols)

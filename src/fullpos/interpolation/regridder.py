@@ -93,7 +93,7 @@ ChunkSizeSpec = int | Literal["auto"] | None
 _LINEAR_VORONOI_STATS = frozenset({None, "mean", "weighted_mean"})
 
 
-def _dask_regrid_block(
+def _lazy_regrid_block(
     block: np.ndarray,
     *,
     regridder: Regridder,
@@ -114,7 +114,7 @@ def _dask_regrid_block(
     )
 
 
-def _dask_regrid_vector_block(
+def _lazy_regrid_vector_block(
     block: np.ndarray,
     *,
     regridder: Regridder,
@@ -1132,7 +1132,7 @@ class Regridder:
             out[...] = np.asarray(res, dtype=out_dtype).reshape(out.shape)
             return out
 
-    def _regrid_dask_values(
+    def _regrid_lazy_values(
         self,
         values,
         *,
@@ -1170,7 +1170,7 @@ class Regridder:
         new_axis = list(range(horiz_start, horiz_start + target_ndim))
 
         out = da.map_blocks(
-            _dask_regrid_block,
+            _lazy_regrid_block,
             moved,
             regridder=self,
             chunk_size=chunk_size,
@@ -1206,7 +1206,7 @@ class Regridder:
         with scoped_threads(num_threads):
             resolved_chunk_size = self._resolve_chunk_size(chunk_size)
             if _is_dask_array(values):
-                return self._regrid_dask_values(
+                return self._regrid_lazy_values(
                     values,
                     axis=axis,
                     chunk_size=resolved_chunk_size,
@@ -1950,7 +1950,7 @@ class Regridder:
             _move_horizontal_from_end(v_res, target_shape, moved_back, horizontal_ndim),
         )
 
-    def _regrid_dask_vector(
+    def _regrid_lazy_vector(
         self,
         u,
         v,
@@ -2011,7 +2011,7 @@ class Regridder:
 
         mask_arr = None if src_mask is None else np.ascontiguousarray(np.asarray(src_mask, dtype=bool))
         out = da.map_blocks(
-            _dask_regrid_vector_block,
+            _lazy_regrid_vector_block,
             uv,
             regridder=self,
             rotate_from_grid=rotate_from_grid,
@@ -2054,7 +2054,7 @@ class Regridder:
 
                 u_da = u if _is_dask_array(u) else da.from_array(np.asarray(u), chunks="auto")
                 v_da = v if _is_dask_array(v) else da.from_array(np.asarray(v), chunks="auto")
-                return self._regrid_dask_vector(
+                return self._regrid_lazy_vector(
                     u_da,
                     v_da,
                     rotate_from_grid=rotate_from_grid,
@@ -2193,10 +2193,10 @@ class Regridder:
                         chunk_size=resolved_chunk_size,
                     )
                 if is_dask and chunks is not None:
-                    u_t = self._align_dask_dataarray_chunks(
+                    u_t = self._align_lazy_da_chunks(
                         u_t, chunks=chunks, chunk_size=resolved_chunk_size
                     )
-                    v_t = self._align_dask_dataarray_chunks(
+                    v_t = self._align_lazy_da_chunks(
                         v_t, chunks=chunks, chunk_size=resolved_chunk_size
                     )
                 u_data = u_t.data if is_dask else np.asarray(u_t.data)
@@ -2267,7 +2267,7 @@ class Regridder:
                 num_threads=num_threads,
             )
 
-    def _align_dask_dataarray_chunks(
+    def _align_lazy_da_chunks(
         self,
         obj: xr.DataArray,
         *,
@@ -2603,7 +2603,7 @@ class Regridder:
                 if vector_pairs is not None:
                     raise ValueError("vector_pairs is only supported for xarray.Dataset inputs")
                 if _is_dask_xarray(obj):
-                    aligned = self._align_dask_dataarray_chunks(
+                    aligned = self._align_lazy_da_chunks(
                         obj, chunks=chunks, batch_size=batch_size, chunk_size=resolved_chunk_size
                     )
                     return self.regrid_data_array(
@@ -2672,7 +2672,7 @@ class Regridder:
                 for name in scalar_vars:
                     da = obj[name]
                     if _is_dask_xarray(da):
-                        aligned = self._align_dask_dataarray_chunks(
+                        aligned = self._align_lazy_da_chunks(
                             da, chunks=chunks, batch_size=batch_size, chunk_size=resolved_chunk_size
                         )
                         out[name] = self.regrid_data_array(
@@ -2695,14 +2695,14 @@ class Regridder:
                     v_da = obj[v_name]
                     if _is_dask_xarray(u_da) or _is_dask_xarray(v_da):
                         u_aligned = (
-                            self._align_dask_dataarray_chunks(
+                            self._align_lazy_da_chunks(
                                 u_da, chunks=chunks, batch_size=batch_size, chunk_size=resolved_chunk_size
                             )
                             if _is_dask_xarray(u_da)
                             else u_da
                         )
                         v_aligned = (
-                            self._align_dask_dataarray_chunks(
+                            self._align_lazy_da_chunks(
                                 v_da, chunks=chunks, batch_size=batch_size, chunk_size=resolved_chunk_size
                             )
                             if _is_dask_xarray(v_da)
@@ -3022,7 +3022,7 @@ class Regridder:
                 ]
                 stacked_da = da.stack(dask_inputs, axis=0)
                 resolved_cs = self._resolve_chunk_size(chunk_size)
-                out_da = self._regrid_dask_values(
+                out_da = self._regrid_lazy_values(
                     stacked_da,
                     axis=tuple(range(stacked_da.ndim - horiz_ndim, stacked_da.ndim)),
                     chunk_size=resolved_cs,

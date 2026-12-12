@@ -2298,16 +2298,16 @@ class FullposDatasetAccessor(_FullposAccessorBase["xr.Dataset"]):
         )
         tc = coerce_constants(eff_constants)
 
-        v_da = col_mod._align_xr_matching_da(ds[v_var], u_da, lev_dim, v_var, xr)
-        q_da = col_mod._align_xr_matching_da(ds[q_var], u_da, lev_dim, q_var, xr)
-        t_da = col_mod._align_xr_matching_da(ds[t_var], u_da, lev_dim, t_var, xr)
+        v_da = col_mod._align_matching_da(ds[v_var], u_da, lev_dim, v_var, xr)
+        q_da = col_mod._align_matching_da(ds[q_var], u_da, lev_dim, q_var, xr)
+        t_da = col_mod._align_matching_da(ds[t_var], u_da, lev_dim, t_var, xr)
         phi_da = (
-            col_mod._align_xr_matching_da(ds[phi_var], u_da, lev_dim, phi_var, xr)
+            col_mod._align_matching_da(ds[phi_var], u_da, lev_dim, phi_var, xr)
             if phi_var is not None and phi_var in ds
             else None
         )
 
-        coord_mode, ak_r, bk_r, ps_da, p_1d, p_obj, p_vdim = col_mod._resolve_xr_coord_mode(
+        coord_mode, ak_r, bk_r, ps_da, p_1d, p_obj, p_vdim = col_mod._resolve_da_coord_mode(
             u_da,
             vertical_dim=lev_dim,
             pressure=pressure,
@@ -2317,8 +2317,8 @@ class FullposDatasetAccessor(_FullposAccessorBase["xr.Dataset"]):
             ds_context=ds,
             xr_mod=xr,
         )
-        du_da = col_mod._normalize_xr_surface_field(du, u_da, lev_dim, "du", xr)
-        dv_da = col_mod._normalize_xr_surface_field(dv, u_da, lev_dim, "dv", xr)
+        du_da = col_mod._normalize_da_surface_field(du, u_da, lev_dim, "du", xr)
+        dv_da = col_mod._normalize_da_surface_field(dv, u_da, lev_dim, "dv", xr)
 
         _, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
             col_mod._resolve_vertical_streaming_plan(

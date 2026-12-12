@@ -73,10 +73,10 @@ from ._grid_utils import (
 from ._policy import normalize_nonlinear_policy
 from .conservative import (
     ChunkSizeSpec,
-    _apply_dask_da_named_chunks,
+    _apply_lazy_da_named_chunks,
     _execute_da_chunks_or_slabs,
     _load_native_fn,
-    _run_horiz_dask_array,
+    _run_horiz_lazy_array,
     _run_horiz_slabbed_moved,
     _slice_box_mask,
 )
@@ -618,14 +618,14 @@ def _execute_array_or_da(
                 leading_dims=leading_dims,
                 hdims=hdims,
             )
-            aligned = _apply_dask_da_named_chunks(transposed, leading_dims, hdims, chunks)
+            aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
             aux_lead: tuple[Any, ...] = (
                 (mask_arg.reshape((*leading_shape, *eff_src_shape)),)
                 if (mask_arg is not None and mask_arg.ndim >= 2)
                 else ()
             )
 
-            def _dask_unstr_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+            def _lazy_unstr_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
                 blk_lead = blk.shape[: blk.ndim - len(hdims)]
                 blk_mask = (
                     aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False)
@@ -634,7 +634,7 @@ def _execute_array_or_da(
                 )
                 return _run_unstructured_moved(blk, blk_lead, eff_src_shape, blk_mask)
 
-            out_arr = _run_horiz_dask_array(
+            out_arr = _run_horiz_lazy_array(
                 aligned.data,
                 horiz_shape=eff_src_shape,
                 tgt_shape=tgt_shape,
@@ -642,7 +642,7 @@ def _execute_array_or_da(
                 chunk_size=chunk_size,
                 num_threads=num_threads,
                 aux_leading_arrays=aux_lead,
-                run_block=_dask_unstr_block,
+                run_block=_lazy_unstr_block,
             )
         else:
             mask_arg = _prepare_src_mask(
@@ -689,7 +689,7 @@ def _execute_array_or_da(
             n_src=n_src,
             axis=axis,
         )
-        return _run_horiz_dask_array(
+        return _run_horiz_lazy_array(
             values,
             horiz_shape=eff_src_shape,
             tgt_shape=tgt_shape,

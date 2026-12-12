@@ -322,7 +322,7 @@ def _resolve_target_coord_vals(
     return None
 
 
-def _align_dask_aux_to_base(
+def _align_lazy_aux_to_base(
     darr: Any,
     arr_dims: tuple[str, ...],
     base_dims: tuple[str, ...],
@@ -2184,7 +2184,7 @@ def _align_sliced_to_dims(
     return arr[tuple(slice(None) if d in a_map else None for d in target_dims)]
 
 
-def _stream_ocean_dask_vertical(
+def _stream_ocean_lazy_vertical(
     *,
     dask_da: Any,
     base_dask: Any,
@@ -2242,8 +2242,8 @@ def _stream_ocean_dask_vertical(
 
     def _align_non_v_only(arr: Any, arr_dims: tuple[str, ...], *, keep_v: bool = True, v_target: Any = None) -> tuple[Any, tuple[int, ...]]:
         if keep_v:
-            return _align_dask_aux_to_base(arr, arr_dims, base_dims, base_dask.chunks, vdim, v_chunk_target=v_target)
-        return _align_dask_aux_to_base(arr, arr_dims, non_v_dims, non_v_chunks, None, v_chunk_target=None)
+            return _align_lazy_aux_to_base(arr, arr_dims, base_dims, base_dask.chunks, vdim, v_chunk_target=v_target)
+        return _align_lazy_aux_to_base(arr, arr_dims, non_v_dims, non_v_chunks, None, v_chunk_target=None)
 
     # Prepare dst_coords (fixed 1D/NumPy or per-tile Dask).
     dst_dask_aligned: Any = None
@@ -2802,7 +2802,7 @@ def _interpolate_chunked(
             method_kind=method_kind,
             chunk_size=chunk_size,
         )
-        return _stream_ocean_dask_vertical(
+        return _stream_ocean_lazy_vertical(
             dask_da=dask_da,
             base_dask=base_dask,
             base_dims=base_dims,
@@ -2857,7 +2857,7 @@ def _interpolate_chunked(
         if not has_non_vert:
             np_fixed[key] = np.asarray(arr.compute() if is_dask_array(arr) else arr)
         elif is_dask_array(arr):
-            aligned, sq_axes = _align_dask_aux_to_base(arr, dims, base_dims, base_dask.chunks, vdim)
+            aligned, sq_axes = _align_lazy_aux_to_base(arr, dims, base_dims, base_dask.chunks, vdim)
             dask_names.append(key)
             dask_arrays.append(aligned)
             dask_squeeze.append(sq_axes)

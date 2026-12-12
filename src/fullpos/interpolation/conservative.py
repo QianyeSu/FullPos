@@ -340,7 +340,7 @@ def _resolve_horiz_named_chunks(
     return tuple(resolved)
 
 
-def _dask_horiz_block(
+def _lazy_horiz_block(
     block: np.ndarray,
     *aux_blocks: np.ndarray,
     n_hdims: int,
@@ -355,7 +355,7 @@ def _dask_horiz_block(
     return np.asarray(run_block(block, *aux_blocks)).reshape(leading_shape + tgt_shape)
 
 
-def _run_horiz_dask_array(
+def _run_horiz_lazy_array(
     arr: Any,
     *,
     horiz_shape: tuple[int, ...],
@@ -418,7 +418,7 @@ def _run_horiz_dask_array(
 
     def _wrapped_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
         with scoped_threads(num_threads):
-            return _dask_horiz_block(
+            return _lazy_horiz_block(
                 blk,
                 *aux_blks,
                 n_hdims=horiz_ndim,
@@ -445,7 +445,7 @@ def _run_horiz_dask_array(
     return out.transpose(output_order)
 
 
-def _apply_dask_da_named_chunks(
+def _apply_lazy_da_named_chunks(
     da_in: xr.DataArray,
     leading_dims: list[str] | tuple[str, ...],
     hdims: tuple[str, ...],
@@ -493,9 +493,9 @@ def _execute_da_chunks_or_slabs(
     if is_dask_xarray(transposed):
         if run_dask_block is None:
             raise RuntimeError(f"{operator_name} does not support Dask blocks")
-        aligned = _apply_dask_da_named_chunks(transposed, leading_dims, hdims, chunks)
+        aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
         horiz_shape = tuple(int(aligned.sizes[d]) for d in hdims)
-        return _run_horiz_dask_array(
+        return _run_horiz_lazy_array(
             aligned.data,
             horiz_shape=horiz_shape,
             tgt_shape=tgt_shape,
@@ -1032,14 +1032,14 @@ def conservative_interpolate(
                 leading_dims=leading_dims,
                 hdims=hdims,
             )
-            aligned = _apply_dask_da_named_chunks(transposed, leading_dims, hdims, chunks)
+            aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
             aux_lead: tuple[Any, ...] = (
                 (mask_arg.reshape((*leading_shape, *src_shape)),)
                 if (mask_arg is not None and mask_arg.ndim >= 2)
                 else ()
             )
 
-            def _dask_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+            def _lazy_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
                 blk_lead = blk.shape[: blk.ndim - len(hdims)]
                 blk_mask = (
                     aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False)
@@ -1048,7 +1048,7 @@ def conservative_interpolate(
                 )
                 return _run_moved(blk, blk_lead, src_shape, src_spec, blk_mask)
 
-            return _run_horiz_dask_array(
+            return _run_horiz_lazy_array(
                 aligned.data,
                 horiz_shape=src_shape,
                 tgt_shape=tgt_shape,
@@ -1056,7 +1056,7 @@ def conservative_interpolate(
                 chunk_size=chunk_size,
                 num_threads=num_threads,
                 aux_leading_arrays=aux_lead,
-                run_block=_dask_block,
+                run_block=_lazy_block,
             )
 
         mask_arg = _prepare_conservative_mask(
@@ -1201,11 +1201,11 @@ def conservative_interpolate(
             axis=axis,
         )
 
-        def _dask_eager_block(blk: np.ndarray) -> np.ndarray:
+        def _lazy_eval_block(blk: np.ndarray) -> np.ndarray:
             blk_lead = blk.shape[: blk.ndim - len(src_shape)]
             return _run_moved(blk, blk_lead, src_shape, src_spec, mask_arg)
 
-        return _run_horiz_dask_array(
+        return _run_horiz_lazy_array(
             values,
             horiz_shape=src_shape,
             tgt_shape=tgt_shape,
@@ -1213,7 +1213,7 @@ def conservative_interpolate(
             chunk_size=chunk_size,
             chunks=chunks,
             num_threads=num_threads,
-            run_block=_dask_eager_block,
+            run_block=_lazy_eval_block,
         )
 
     arr = np.asarray(values)
@@ -1866,7 +1866,7 @@ def mass_weighted_conservative_interpolate(
                 raise ValueError("Dask-backed dp is not supported yet; pass NumPy/eager dp")
             if raw_sp is not None and (is_dask_xarray(raw_sp) or is_dask_array(raw_sp)):
                 raise ValueError("Dask-backed surface_pressure is not supported yet; pass NumPy/eager surface_pressure")
-            aligned = _apply_dask_da_named_chunks(transposed, leading_dims, hdims, chunks)
+            aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
             if dp is None:
                 hdim = _find_hybrid_dim(aligned)
                 if hdim is None and leading_dims:
@@ -1949,7 +1949,7 @@ def mass_weighted_conservative_interpolate(
             if mask_arg_d is not None and mask_arg_d.ndim >= 2:
                 raise ValueError("Dask mass_weighted_conservative_interpolate requires 2D spatial src_mask")
 
-            def _dask_mw_block(blk: np.ndarray) -> np.ndarray:
+            def _lazy_mw_block(blk: np.ndarray) -> np.ndarray:
                 blk_lead = blk.shape[: blk.ndim - len(hdims)]
                 blk_nlev = blk_lead[-1] if (dp is None and blk_lead) else 1
                 q_b, _ = _run_mw_moved(
@@ -1968,14 +1968,14 @@ def mass_weighted_conservative_interpolate(
                 )
                 return q_b
 
-            q_dask = _run_horiz_dask_array(
+            q_dask = _run_horiz_lazy_array(
                 aligned.data,
                 horiz_shape=src_shape,
                 tgt_shape=tgt_shape,
                 axis=-1,
                 chunk_size=chunk_size,
                 num_threads=num_threads,
-                run_block=_dask_mw_block,
+                run_block=_lazy_mw_block,
             )
             return q_dask, None
 
@@ -2374,7 +2374,7 @@ def mass_weighted_conservative_interpolate(
             raw_mask, src_shape=src_shape, leading_shape=(), n_src=n_src, axis=axis
         )
 
-        def _dask_mw_eager_block(blk: np.ndarray) -> np.ndarray:
+        def _lazy_mw_eval_block(blk: np.ndarray) -> np.ndarray:
             blk_lead = blk.shape[: blk.ndim - len(src_shape)]
             q_b, _ = _run_mw_moved(
                 blk,
@@ -2392,7 +2392,7 @@ def mass_weighted_conservative_interpolate(
             )
             return q_b
 
-        return _run_horiz_dask_array(
+        return _run_horiz_lazy_array(
             values,
             horiz_shape=src_shape,
             tgt_shape=tgt_shape,
@@ -2400,7 +2400,7 @@ def mass_weighted_conservative_interpolate(
             chunk_size=chunk_size,
             chunks=chunks,
             num_threads=num_threads,
-            run_block=_dask_mw_eager_block,
+            run_block=_lazy_mw_eval_block,
         )
 
     arr = np.asarray(values)
@@ -2764,8 +2764,8 @@ def caas_filter(
         if is_dask_xarray(transposed):
             if any(a is not None and a.ndim >= 2 for a in (w_arg, lo_arg, hi_arg)):
                 raise ValueError("Dask caas_filter requires spatial/scalar weights, lo, and hi")
-            aligned = _apply_dask_da_named_chunks(transposed, leading_dims, hdims, chunks)
-            out_da = _run_horiz_dask_array(
+            aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
+            out_da = _run_horiz_lazy_array(
                 aligned.data,
                 horiz_shape=horiz_shape,
                 tgt_shape=horiz_shape,
@@ -2884,7 +2884,7 @@ def caas_filter(
         )
         lo_arg_d = _prepare_aux_array(lo, horiz_shape=horiz_shape, leading_shape=(), n_pts=n_pts, name="lo")
         hi_arg_d = _prepare_aux_array(hi, horiz_shape=horiz_shape, leading_shape=(), n_pts=n_pts, name="hi")
-        return _run_horiz_dask_array(
+        return _run_horiz_lazy_array(
             values,
             horiz_shape=horiz_shape,
             tgt_shape=horiz_shape,
@@ -3047,7 +3047,7 @@ def healpix_reorder(
         raise ValueError("healpix_reorder requires `grid` or `nside` for NumPy inputs")
     dst_hp = HealpixGrid(nside=src_hp.nside, order=to_order)
     if is_dask_array(values):
-        return _run_horiz_dask_array(
+        return _run_horiz_lazy_array(
             values,
             horiz_shape=(src_hp.npoints,),
             tgt_shape=(dst_hp.npoints,),
@@ -3505,7 +3505,7 @@ def healpix_interpolate(
     src_shape = _grid_horiz_shape(src_parsed)
     tgt_shape = _resolve_hp_tgt_shape(src_parsed)
     if is_dask_array(values):
-        return _run_horiz_dask_array(
+        return _run_horiz_lazy_array(
             values,
             horiz_shape=src_shape,
             tgt_shape=tgt_shape,

@@ -617,7 +617,7 @@ def _detect_vertical_dim(obj: xr.DataArray, explicit: str | None) -> str:
     )
 
 
-def _normalize_xr_surface_pressure(
+def _normalize_da_surface_pressure(
     ps,
     reference: xr.DataArray,
     vertical_dim: str,
@@ -673,7 +673,7 @@ def _normalize_xr_surface_pressure(
     return ps if ps.dims == target_dims else ps.transpose(*target_dims)
 
 
-def _align_xr_half_pressures(
+def _align_da_half_pressures(
     p_half,
     reference: xr.DataArray,
     vertical_dim: str,
@@ -906,7 +906,7 @@ def _remap_dataarray(
             else:
                 p_t_in = p_tgt_obj
 
-            def _read_xr_chunk(
+            def _read_da_chunk(
                 ks: int,
                 ke: int,
                 blk=block,
@@ -941,7 +941,7 @@ def _remap_dataarray(
                 ps_t_flat=ps_t_flat,
                 p_tgt_1d=p_tgt_1d,
                 p_t_in=p_t_in,
-                chunk_reader=_read_xr_chunk,
+                chunk_reader=_read_da_chunk,
                 plan=plan,
             )
             if single_chunk:
@@ -1188,10 +1188,10 @@ def _remap_field(
             raise ValueError(
                 "surface_pressure is required for hybrid vertical remapping"
             )
-        ps_src = _normalize_xr_surface_pressure(surface_pressure, reference, vdim, xr_mod)
+        ps_src = _normalize_da_surface_pressure(surface_pressure, reference, vdim, xr_mod)
     else:
         src_mode = "pressures"
-        p_src_1d, p_src_obj, p_src_vdim, _ = _align_xr_half_pressures(
+        p_src_1d, p_src_obj, p_src_vdim, _ = _align_da_half_pressures(
             source_half_pressures, reference, vdim, nlev + 1, "source_half_pressures", xr_mod
         )
 
@@ -1210,16 +1210,16 @@ def _remap_field(
         out_vdim = target_dim or "model_level"
         target_coord_values = np.arange(1, nout + 1, dtype=np.int32)
         if target_surface_pressure is not None:
-            ps_tgt = _normalize_xr_surface_pressure(target_surface_pressure, reference, vdim, xr_mod)
+            ps_tgt = _normalize_da_surface_pressure(target_surface_pressure, reference, vdim, xr_mod)
         elif src_mode != "hybrid":
             if surface_pressure is None:
                 raise ValueError(
                     "target_surface_pressure (or surface_pressure) is required when target_hybrid_coefficients is provided"
                 )
-            ps_tgt = _normalize_xr_surface_pressure(surface_pressure, reference, vdim, xr_mod)
+            ps_tgt = _normalize_da_surface_pressure(surface_pressure, reference, vdim, xr_mod)
     else:
         tgt_mode = "pressures"
-        p_tgt_1d, p_tgt_obj, p_tgt_vdim, nout = _align_xr_half_pressures(
+        p_tgt_1d, p_tgt_obj, p_tgt_vdim, nout = _align_da_half_pressures(
             target_half_pressures, reference, vdim, None, "target_half_pressures", xr_mod
         )
         out_vdim = target_dim or "pressure"
@@ -1266,12 +1266,12 @@ def _remap_field(
         da = values[name]
         # Align per-variable surface/half-level arrays if dims order differs from reference.
         da_ps_src = (
-            _normalize_xr_surface_pressure(surface_pressure, da, vdim, xr_mod)
+            _normalize_da_surface_pressure(surface_pressure, da, vdim, xr_mod)
             if (src_mode == "hybrid" and da.dims != reference.dims)
             else ps_src
         )
         da_ps_tgt = (
-            _normalize_xr_surface_pressure(
+            _normalize_da_surface_pressure(
                 target_surface_pressure if target_surface_pressure is not None else surface_pressure,
                 da,
                 vdim,
@@ -1282,12 +1282,12 @@ def _remap_field(
         )
         da_p_src_obj = p_src_obj
         if not p_src_1d and src_mode == "pressures" and da.dims != reference.dims:
-            _, da_p_src_obj, _, _ = _align_xr_half_pressures(
+            _, da_p_src_obj, _, _ = _align_da_half_pressures(
                 source_half_pressures, da, vdim, nlev + 1, "source_half_pressures", xr_mod
             )
         da_p_tgt_obj = p_tgt_obj
         if not p_tgt_1d and tgt_mode == "pressures" and da.dims != reference.dims:
-            _, da_p_tgt_obj, _, _ = _align_xr_half_pressures(
+            _, da_p_tgt_obj, _, _ = _align_da_half_pressures(
                 target_half_pressures, da, vdim, None, "target_half_pressures", xr_mod
             )
         outputs[name] = _remap_dataarray(

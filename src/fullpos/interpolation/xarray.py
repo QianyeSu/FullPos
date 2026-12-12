@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     import xarray as xr
 
 
-def _dask_spectral_regrid_block(
+def _lazy_spectral_regrid_block(
     block: np.ndarray,
     *,
     source_grid: GaussianGrid,
@@ -117,7 +117,7 @@ def regrid_data_array(
             work_dtype = np.float32 if np.dtype(d_in.dtype) == np.float32 else np.float64
             out_chunks = d_in.chunks[:horiz_start] + tuple((int(s),) for s in tgt_horiz_shape)
             stacked: Any = da_mod.map_blocks(
-                _dask_spectral_regrid_block,
+                _lazy_spectral_regrid_block,
                 d_in,
                 source_grid=source_grid,
                 target_grid=target_grid,

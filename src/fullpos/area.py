@@ -1139,7 +1139,7 @@ def _crop_block_with_plan(
     return out_arr
 
 
-def _area_dask_move_to_end(
+def _area_lazy_move_to_end(
     darr: Any,
     spatial_shape: tuple[int, ...],
     axis: int | tuple[int, int] | None,
@@ -1190,7 +1190,7 @@ def _crop_array_with_budget(
     if is_dask_array(arr):
         import dask.array as dask_da
 
-        moved, lead_shape, inv_perm = _area_dask_move_to_end(arr, spatial_shape, axis)
+        moved, lead_shape, inv_perm = _area_lazy_move_to_end(arr, spatial_shape, axis)
         rechunk_spec = {moved.ndim - spatial_ndim + i: -1 for i in range(spatial_ndim)}
         d_ready = moved.rechunk(rechunk_spec)
         if cached_plan is None:
@@ -2046,7 +2046,7 @@ def _shift_array_with_budget(
     if is_dask_array(arr):
         import dask.array as dask_da
 
-        moved, lead_shape, inv_perm = _area_dask_move_to_end(arr, spatial_shape, axis)
+        moved, lead_shape, inv_perm = _area_lazy_move_to_end(arr, spatial_shape, axis)
         rechunk_spec = {moved.ndim - spatial_ndim + i: -1 for i in range(spatial_ndim)}
         d_ready = moved.rechunk(rechunk_spec)
         dummy = np.empty((0, *spatial_shape), dtype=np.dtype(d_ready.dtype))
@@ -2188,7 +2188,7 @@ def _shift_da_raw(
     return out_arr, orig_dims, out_lons, target_west, out_kind, spatial_dims
 
 
-def _build_shift_xr_spatial(
+def _build_shift_da_spatial(
     coords_mapping,
     spec: dict[str, Any],
     out_kind: str,
@@ -2247,7 +2247,7 @@ def _shift_dataarray_with_spec(
     )
     new_coords = dict(da.coords)
     new_coords.update(
-        _build_shift_xr_spatial(da.coords, spec, out_kind, out_lons, spatial_dims)
+        _build_shift_da_spatial(da.coords, spec, out_kind, out_lons, spatial_dims)
     )
 
     base_attrs = dict(da.attrs) if keep_attrs else {}
@@ -2582,7 +2582,7 @@ def shift_longitude(
             if cached_lons is None:
                 cached_lons = out_lons
             if xr_spatial is None:
-                xr_spatial = _build_shift_xr_spatial(
+                xr_spatial = _build_shift_da_spatial(
                     ds.coords, template_spec, resolved_kind, cached_lons, spatial_dims
                 )
                 var_shift_patch = (

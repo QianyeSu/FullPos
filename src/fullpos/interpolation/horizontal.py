@@ -60,9 +60,9 @@ from ._grid_utils import (
 from ._policy import resolve_optional_nonlinear_policy
 from .conservative import (
     ChunkSizeSpec,
-    _apply_dask_da_named_chunks,
+    _apply_lazy_da_named_chunks,
     _execute_da_chunks_or_slabs,
-    _run_horiz_dask_array,
+    _run_horiz_lazy_array,
     _run_horiz_slabbed_moved,
     conservative_interpolate,
     healpix_interpolate,
@@ -1133,7 +1133,7 @@ def _horizontal_interpolate(
         )
         if static_mask is not None and static_mask.ndim >= 2:
             raise ValueError("Dask horizontal_interpolate requires spatial source_mask")
-        return _run_horiz_dask_array(
+        return _run_horiz_lazy_array(
             values,
             horiz_shape=source_shape,
             tgt_shape=tgt_shape,
@@ -1210,7 +1210,7 @@ def _horizontal_interpolate_data_array(
     source = (
         pre_resolved_source
         if pre_resolved_source is not None
-        else _resolve_xarray_source(
+        else _resolve_labeled_source(
             obj,
             source_grid=source_grid,
             source_pl=source_pl,
@@ -1229,7 +1229,7 @@ def _horizontal_interpolate_data_array(
     disk_mask = resolved_target.get("disk_mask")
     if disk_mask is not None:
         tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
-    prepared_mask = _prepare_xarray_source_mask(source_mask, transposed, source, leading_dims)
+    prepared_mask = _prepare_da_source_mask(source_mask, transposed, source, leading_dims)
     out_dtype = np.dtype(np.float32) if transposed.dtype == np.float32 else np.dtype(np.float64)
     run_slab = _build_horizontal_slab_runner(
         src_lats=src_lats,
@@ -1255,7 +1255,7 @@ def _horizontal_interpolate_data_array(
     if is_dask_xarray(transposed):
         if is_dask_xarray(source_mask) or is_dask_array(source_mask):
             raise ValueError("Dask-backed source_mask is not supported; pass NumPy/eager mask")
-        aligned = _apply_dask_da_named_chunks(transposed, leading_dims, tuple(source["dims"]), chunks)
+        aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, tuple(source["dims"]), chunks)
         static_mask = (
             None
             if prepared_mask is None
@@ -1267,7 +1267,7 @@ def _horizontal_interpolate_data_array(
         )
         if prepared_mask is not None and static_mask is None:
             raise ValueError("Dask horizontal_interpolate requires spatial source_mask")
-        out_values: Any = _run_horiz_dask_array(
+        out_values: Any = _run_horiz_lazy_array(
             aligned.data,
             horiz_shape=source_shape,
             tgt_shape=tgt_shape,
@@ -1313,7 +1313,7 @@ def _horizontal_interpolate_data_array(
                     else tuple(slice(0, s) for s in leading_shape_full)
                 )
                 flat_shape_box = (int(np.prod(sub_lead)),) + source_shape
-                bm = _mask_for_xarray_block_native(prepared_mask, eff_slice, flat_shape_box)
+                bm = _mask_for_labeled_block_native(prepared_mask, eff_slice, flat_shape_box)
                 n_src_pts = int(np.prod(source_shape))
                 if bm is None:
                     box_mask = None
@@ -1634,7 +1634,7 @@ def _prepare_source_mask(
     )
 
 
-def _prepare_xarray_source_mask(
+def _prepare_da_source_mask(
     source_mask,
     transposed: xr.DataArray,
     source: dict,
@@ -1660,7 +1660,7 @@ def _prepare_xarray_source_mask(
     return mask
 
 
-def _mask_for_xarray_block_native(
+def _mask_for_labeled_block_native(
     prepared_mask,
     leading_slice: tuple[slice, ...],
     flat_shape: tuple[int, ...],
@@ -1686,7 +1686,7 @@ def _mask_for_xarray_block_native(
     raise ValueError("source_mask shape is not compatible with the current xarray chunk")
 
 
-def _mask_for_xarray_block(prepared_mask, leading_slice: tuple[slice, ...], flat_shape: tuple[int, ...]):
+def _mask_for_labeled_block(prepared_mask, leading_slice: tuple[slice, ...], flat_shape: tuple[int, ...]):
     if prepared_mask is None:
         return None
     if is_dataarray(prepared_mask):
@@ -1858,7 +1858,7 @@ def _validate_data_array_request(
     source_pl,
     chunks: dict[str, int] | None,
 ) -> dict:
-    source = _resolve_xarray_source(obj, source_grid=source_grid, source_pl=source_pl)
+    source = _resolve_labeled_source(obj, source_grid=source_grid, source_pl=source_pl)
     _resolve_named_chunks(obj, [str(dim) for dim in obj.dims if dim not in source["dims"]], chunks)
     return source
 
@@ -1881,7 +1881,7 @@ def _validate_dataset_request(
         name_key = str(name)
         data_array = obj[name_key]
         try:
-            source = _resolve_xarray_source(
+            source = _resolve_labeled_source(
                 data_array, source_grid=source_grid, source_pl=source_pl
             )
         except ValueError:
@@ -2064,14 +2064,14 @@ def _resolve_source_geometry(
     )
 
 
-def _resolve_xarray_source(
+def _resolve_labeled_source(
     obj: xr.DataArray,
     *,
     source_grid: GridLike | None,
     source_pl,
 ) -> dict:
     pl = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=obj.attrs)
-    dims = _find_xarray_source_dims(obj, source_grid=source_grid, source_pl=source_pl, resolved_pl=pl)
+    dims = _find_labeled_source_dims(obj, source_grid=source_grid, source_pl=source_pl, resolved_pl=pl)
     if len(dims) == 1:
         assert pl is not None
         return {
@@ -2116,7 +2116,7 @@ def _resolve_xarray_source(
     }
 
 
-def _find_xarray_source_dims(
+def _find_labeled_source_dims(
     obj: xr.DataArray,
     *,
     source_grid: GridLike | None,
