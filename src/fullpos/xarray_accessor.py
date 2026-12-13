@@ -16,6 +16,7 @@ import math
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from . import _xarray_compat
+from ._physics.pbl import _PblDataArrayMixin, _PblDatasetMixin
 from ._xarray_compat import (
     import_xarray,
     is_dataarray,
@@ -682,6 +683,9 @@ class _FullposAccessorBase(Generic[_ObjT]):
         """Return runtime physics capabilities via :func:`fullpos.physics.physics_capabilities`."""
         return _get_fn(".physics", "physics_capabilities")()
 
+    def _call_pbl(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
+        return _call_op(".physics", op_name, *args, **kwargs)
+
     def plan_worker_pool(
         self, task_count: int | None = None, *, level_dim: str | None = None,
         per_worker_base_bytes: int = 0, extra_private_bytes: int = 0,
@@ -707,7 +711,7 @@ class _FullposAccessorBase(Generic[_ObjT]):
         )
 
 
-class FullposDataArrayAccessor(_FullposAccessorBase["xr.DataArray"]):
+class FullposDataArrayAccessor(_PblDataArrayMixin, _FullposAccessorBase["xr.DataArray"]):
     """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects."""
 
     __slots__ = ("_obj",)
@@ -1616,13 +1620,19 @@ class FullposDataArrayAccessor(_FullposAccessorBase["xr.DataArray"]):
         )
 
 
-class FullposDatasetAccessor(_FullposAccessorBase["xr.Dataset"]):
+class FullposDatasetAccessor(_PblDatasetMixin, _FullposAccessorBase["xr.Dataset"]):
     """Fluent ``.fp`` accessor attached to ``xarray.Dataset`` objects."""
 
     __slots__ = ("_obj",)
 
     def __init__(self, xarray_obj: xr.Dataset) -> None:
         self._obj = xarray_obj
+
+    def _resolve_ds(self, specs: tuple[tuple[Any, tuple[str, ...], str], ...]) -> list[Any]:
+        return _resolve_ds_specs(self._obj, specs)
+
+    def _resolve_opt_ds(self, val: Any, label: str) -> Any:
+        return _resolve_opt_ds_var(self._obj, val, label)
 
     def regrid(
         self, target_grid: Any = None, *, source_grid: Any = None,

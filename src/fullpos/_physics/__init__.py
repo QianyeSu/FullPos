@@ -7,10 +7,16 @@ from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "MoistThermoConstants": (".moist_thermo", "MoistThermoConstants"),
+    "PblConstants": (".pbl", "PblConstants"),
     "SurfaceLayerConstants": (".surface_layer", "SurfaceLayerConstants"),
     "ThermodynamicConstants": (".._vertical.constants", "ThermodynamicConstants"),
     "clip_supersaturation": (".moist_thermo", "clip_supersaturation"),
+    "diagnose_cat_ellrod": (".pbl", "diagnose_cat_ellrod"),
+    "diagnose_convective_velocity_scale": (".pbl", "diagnose_convective_velocity_scale"),
     "diagnose_cuadjtq": (".moist_thermo", "diagnose_cuadjtq"),
+    "diagnose_eis": (".pbl", "diagnose_eis"),
+    "diagnose_inversion_strength": (".pbl", "diagnose_inversion_strength"),
+    "diagnose_layer_richardson": (".pbl", "diagnose_layer_richardson"),
     "diagnose_lcl": (".moist_thermo", "diagnose_lcl"),
     "diagnose_monin_obukhov_from_fluxes": (
         ".surface_layer",
@@ -24,9 +30,13 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         ".surface_layer",
         "diagnose_ocean_skin_temperature",
     ),
+    "diagnose_pbl_height": (".pbl", "diagnose_pbl_height"),
+    "diagnose_refractivity_ducting": (".pbl", "diagnose_refractivity_ducting"),
     "diagnose_satur": (".moist_thermo", "diagnose_satur"),
     "diagnose_screen_level": (".surface_layer", "diagnose_screen_level"),
     "diagnose_sea_roughness": (".surface_layer", "diagnose_sea_roughness"),
+    "diagnose_tofd": (".pbl", "diagnose_tofd"),
+    "diagnose_turbulence_edr": (".pbl", "diagnose_turbulence_edr"),
     "diagnose_wet_bulb_temperature": (
         ".moist_thermo",
         "diagnose_wet_bulb_temperature",
@@ -37,7 +47,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "run_pointwise_slabbed": ("._dispatch", "run_pointwise_slabbed"),
 }
 
-_LAZY_SUBMODULES: frozenset[str] = frozenset({"_dispatch", "moist_thermo", "surface_layer"})
+_LAZY_SUBMODULES: frozenset[str] = frozenset({"_dispatch", "moist_thermo", "pbl", "surface_layer"})
 
 __all__ = sorted(_OBJECT_EXPORTS)
 
@@ -58,6 +68,18 @@ if TYPE_CHECKING:
         diagnose_lcl as diagnose_lcl,
         diagnose_satur as diagnose_satur,
         diagnose_wet_bulb_temperature as diagnose_wet_bulb_temperature,
+    )
+    from .pbl import (
+        PblConstants as PblConstants,
+        diagnose_cat_ellrod as diagnose_cat_ellrod,
+        diagnose_convective_velocity_scale as diagnose_convective_velocity_scale,
+        diagnose_eis as diagnose_eis,
+        diagnose_inversion_strength as diagnose_inversion_strength,
+        diagnose_layer_richardson as diagnose_layer_richardson,
+        diagnose_pbl_height as diagnose_pbl_height,
+        diagnose_refractivity_ducting as diagnose_refractivity_ducting,
+        diagnose_tofd as diagnose_tofd,
+        diagnose_turbulence_edr as diagnose_turbulence_edr,
     )
     from .surface_layer import (
         SurfaceLayerConstants as SurfaceLayerConstants,

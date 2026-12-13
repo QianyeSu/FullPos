@@ -1,7 +1,5 @@
 //! PyO3 bindings for Pure-Rust ECMWF OpenIFS CY49R1 atmospheric physics (`fullpos-physics`).
 
-use std::collections::HashSet;
-
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::execution::capabilities;
 use fullpos_physics::moist_thermo::{
@@ -21,12 +19,12 @@ use fullpos_physics::surface_layer::{
 use numpy::Element;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyTuple};
+use pyo3::types::{PyBool, PyDict};
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64, into_pyarray_dyn,
-    is_f32_ndarray, type_name_str, unknown_key_err, value_err, BufND, FfiFloat,
+    borrow_nd_c, dispatch_f32_f64, into_pyarray_dyn, is_f32_ndarray, type_name_str, value_err,
+    BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -48,34 +46,46 @@ macro_rules! define_py_constants {
             pub(crate) inner: $RustName,
         }
 
-        fn $parse_fn(py: Python<'_>, mapping: &Bound<'_, PyAny>) -> PyResult<$RustName> {
+        pub(crate) fn $parse_fn(
+            py: Python<'_>,
+            mapping: &Bound<'_, PyAny>,
+        ) -> PyResult<$RustName> {
             const FIELDS: &[&str] = &[$(stringify!($field)),+];
-            let items = extract_mapping_items(py, mapping, stringify!($PyName))?;
-            let mut seen: HashSet<&'static str> = HashSet::with_capacity(FIELDS.len());
+            let items = $crate::ffi::extract_mapping_items(py, mapping, stringify!($PyName))?;
+            let mut seen: std::collections::HashSet<&'static str> =
+                std::collections::HashSet::with_capacity(FIELDS.len());
             let mut inner = $RustName::default();
             for (k, v) in items {
                 match k.as_str() {
                     $(
                         stringify!($field) => {
                             if !seen.insert(stringify!($field)) {
-                                return Err(PyValueError::new_err(format!(
+                                return Err(pyo3::exceptions::PyValueError::new_err(format!(
                                     "duplicate {} field {k:?}",
                                     stringify!($PyName)
                                 )));
                             }
-                            if let Some(parsed) = extract_opt_f64(Some(&v), stringify!($field))? {
+                            if let Some(parsed) =
+                                $crate::ffi::extract_opt_f64(Some(&v), stringify!($field))?
+                            {
                                 inner.$field = parsed;
                             }
                         }
                     )+
-                    _ => return Err(unknown_key_err(stringify!($PyName), &k, FIELDS)),
+                    _ => {
+                        return Err($crate::ffi::unknown_key_err(
+                            stringify!($PyName),
+                            &k,
+                            FIELDS,
+                        ))
+                    }
                 }
             }
-            inner.validate().map_err(error_to_py)?;
+            inner.validate().map_err($crate::error_to_py)?;
             Ok(inner)
         }
 
-        fn $extract_fn(
+        pub(crate) fn $extract_fn(
             py: Python<'_>,
             obj: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Option<$RustName>> {
@@ -100,11 +110,11 @@ macro_rules! define_py_constants {
             fn new($($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
                 let mut inner = $RustName::default();
                 $(
-                    if let Some(v) = extract_opt_f64($field, stringify!($field))? {
+                    if let Some(v) = $crate::ffi::extract_opt_f64($field, stringify!($field))? {
                         inner.$field = v;
                     }
                 )+
-                inner.validate().map_err(error_to_py)?;
+                inner.validate().map_err($crate::error_to_py)?;
                 Ok(Self { inner })
             }
 
@@ -130,15 +140,15 @@ macro_rules! define_py_constants {
                 self.inner.is_default()
             }
 
-            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                let d = PyDict::new(py);
+            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+                let d = pyo3::types::PyDict::new(py);
                 $(d.set_item(stringify!($field), self.inner.$field)?;)+
                 Ok(d)
             }
 
-            fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
                 let def = $RustName::default();
-                let d = PyDict::new(py);
+                let d = pyo3::types::PyDict::new(py);
                 $(
                     if self.inner.$field != def.$field {
                         d.set_item(stringify!($field), self.inner.$field)?;
@@ -152,11 +162,11 @@ macro_rules! define_py_constants {
             fn replace(&self, $($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
                 let mut inner = self.inner;
                 $(
-                    if let Some(v) = extract_opt_f64($field, stringify!($field))? {
+                    if let Some(v) = $crate::ffi::extract_opt_f64($field, stringify!($field))? {
                         inner.$field = v;
                     }
                 )+
-                inner.validate().map_err(error_to_py)?;
+                inner.validate().map_err($crate::error_to_py)?;
                 Ok(Self { inner })
             }
 
@@ -187,17 +197,22 @@ macro_rules! define_py_constants {
                 }
             }
 
-            fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+            fn __reduce__<'py>(
+                slf: &Bound<'py, Self>,
+            ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
                 let py = slf.py();
                 let cls = slf.get_type();
                 let from_mapping = cls.getattr("from_mapping")?;
                 let d = slf.borrow().to_dict(py)?;
-                let args = PyTuple::new(py, [d.into_any()])?;
-                PyTuple::new(py, [from_mapping, args.into_any()])
+                let args = pyo3::types::PyTuple::new(py, [d.into_any()])?;
+                pyo3::types::PyTuple::new(py, [from_mapping, args.into_any()])
             }
         }
     };
 }
+
+#[path = "physics_pbl.rs"]
+mod physics_pbl;
 
 define_py_constants!(
     MoistThermoConstants,
@@ -258,7 +273,7 @@ define_py_constants!(
     ]
 );
 
-fn all_f32(
+pub(crate) fn all_f32(
     py: Python<'_>,
     required: &[&Bound<'_, PyAny>],
     optional: &[Option<&Bound<'_, PyAny>>],
@@ -271,7 +286,7 @@ fn all_f32(
             .all(|obj| is_f32_ndarray(py, obj))
 }
 
-fn borrow_req_typed<'py, T: FfiFloat>(
+pub(crate) fn borrow_req_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     items: &[(&str, &Bound<'py, PyAny>)],
 ) -> PyResult<(Vec<usize>, Vec<BufND<'py, T>>)> {
@@ -294,7 +309,7 @@ fn borrow_req_typed<'py, T: FfiFloat>(
     Ok((expected_shape.unwrap_or_default(), bufs))
 }
 
-fn borrow_opt_typed<'py, T: FfiFloat>(
+pub(crate) fn borrow_opt_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     items: &[(&str, Option<&Bound<'py, PyAny>>)],
     expected_shape: &[usize],
@@ -315,6 +330,20 @@ fn borrow_opt_typed<'py, T: FfiFloat>(
         out.push(Some(buf));
     }
     Ok(out)
+}
+
+#[inline]
+pub(crate) fn slices_of<'a, T: Element>(bufs: &'a [BufND<'_, T>]) -> Vec<&'a [T]> {
+    bufs.iter().map(BufND::as_slice).collect()
+}
+
+#[inline]
+pub(crate) fn opt_slices_of<'a, T: Element>(
+    bufs: &'a [Option<BufND<'_, T>>],
+) -> Vec<Option<&'a [T]>> {
+    bufs.iter()
+        .map(|opt| opt.as_ref().map(BufND::as_slice))
+        .collect()
 }
 
 fn box_tuple2<'py, T: Element>(
@@ -343,7 +372,7 @@ fn box_tuple3<'py, T: Element>(
     ))
 }
 
-fn box_dict<'py, T: Element>(
+pub(crate) fn box_dict<'py, T: Element>(
     py: Python<'py>,
     entries: Vec<(&str, Vec<T>)>,
     shape: &[usize],
@@ -1464,5 +1493,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(physics_sea_roughness, m)?)?;
     m.add_function(wrap_pyfunction!(physics_screen_level, m)?)?;
     m.add_function(wrap_pyfunction!(physics_ocean_skin_temperature, m)?)?;
+    physics_pbl::register_physics_pbl(m)?;
     Ok(())
 }
