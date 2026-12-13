@@ -17,6 +17,11 @@ from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
+from ._hybrid import (
+    _HYBRID_DIM_CANDIDATES,
+    _find_hybrid_dim,
+    _find_surface_pressure_in_dataset,
+)
 from .column_integral import (
     _auto_lead_chunks_for_budget,
     _budget_ctx,
@@ -55,13 +60,6 @@ _PRESSURE_DIM_CANDIDATES: tuple[str, ...] = (
     "plev",
     "isobaricInhPa",
     "isobaricInPa",
-)
-_HYBRID_DIM_CANDIDATES: tuple[str, ...] = (
-    "hybrid",
-    "model_level",
-    "lev",
-    "level",
-    "eta",
 )
 
 
@@ -109,6 +107,9 @@ def _detect_vertical_dim(da: Any, dim: str | None) -> str:
         if dim not in da.dims:
             raise ValueError(f"vertical dimension {dim!r} not found in {da.dims}")
         return dim
+    hdim = _find_hybrid_dim(da)
+    if hdim is not None:
+        return hdim
     for candidate in (
         *_HYBRID_DIM_CANDIDATES,
         *_PRESSURE_DIM_CANDIDATES,
@@ -220,9 +221,12 @@ def _resolve_da_hybrid(
         _select_hybrid_coefficients_for_levels,
     )
 
-    if hybrid_coefficients is None and ds is not None and "hyai" in ds and "hybi" in ds:
-        hybrid_coefficients = ds
-    ak, bk = _resolve_hybrid_coefficients(template, hybrid_coefficients=hybrid_coefficients)
+    ak, bk = _resolve_hybrid_coefficients(
+        template,
+        hybrid_coefficients=hybrid_coefficients,
+        dataset=ds,
+        expected_half_levels=template.sizes[vert_dim] + 1,
+    )
     ak, bk = _select_hybrid_coefficients_for_levels(
         template,
         hybrid_dim=vert_dim,
@@ -232,7 +236,7 @@ def _resolve_da_hybrid(
     )
     sp_obj = surface_pressure
     if sp_obj is None and ds is not None:
-        sp_obj = _pick_var(ds, None, ("sp", "surface_pressure", "ps", "lnsp"))
+        sp_obj = _find_surface_pressure_in_dataset(ds, vertical_dim=vert_dim)
     if sp_obj is None:
         raise ValueError("surface_pressure is required for hybrid model-level diagnostics")
     if is_dataarray(sp_obj):

@@ -29,15 +29,21 @@ from ..grids import (
 )
 from ..interpolation.conservative import grid_cell_areas
 from ..metadata import append_history, infer_source_grid
-from ._hybrid import _is_lnsp_dataarray
+from ._hybrid import (
+    _dataset_has_hybrid_coeffs,
+    _find_hybrid_dim,
+    _find_surface_pressure_in_dataset,
+    _is_lnsp_dataarray,
+    _normalize_surface_pressure,
+    _parse_hybrid_coeffs,
+    _resolve_hybrid_coeffs_from_context,
+)
 from .column_integral import (
     _clean_surface_attrs,
-    _coefficients_from_grib_pv,
     _detect_vertical_dim,
     _iter_adaptive_vertical_ranges,
     _leading_chunk_selections,
     _native_col_fn,
-    _parse_hybrid_coeffs,
     _pressure_coord_in_pa,
     _prod,
     _resolve_eager_streaming_plan,
@@ -700,10 +706,11 @@ def _mass_streamfunction_impl(
 
         # Resolve vertical coordinates
         has_mode = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
+        has_cf_hybrid = ds_ctx is not None and _dataset_has_hybrid_coeffs(ds_ctx) and _find_hybrid_dim(da) == vdim
         use_hybrid = hybrid_coefficients is not None
         auto_p = None
         if has_mode == 0:
-            if "GRIB_pv" in da.attrs:
+            if "GRIB_pv" in da.attrs or has_cf_hybrid:
                 use_hybrid = True
             elif vdim in da.coords:
                 auto_p = _pressure_coord_in_pa(da.coords[vdim], vdim)
@@ -718,6 +725,8 @@ def _mass_streamfunction_impl(
             if allow_lnsp and _is_lnsp_dataarray(val):
                 val = xr_mod.apply_ufunc(np.exp, val, dask="allowed")
                 val.name = "sp"
+            elif allow_lnsp:
+                val = _normalize_surface_pressure(val)
             s_lead = [d for d in lead_dims if d in val.dims]
             s_tail = [d for d in val.dims if d not in s_lead]
             if tuple(s_lead) + tuple(s_tail) != tuple(val.dims):
@@ -725,16 +734,20 @@ def _mass_streamfunction_impl(
             return val
 
         if use_hybrid:
-            if hybrid_coefficients is not None:
-                ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
-            else:
-                ak, bk = _coefficients_from_grib_pv(da.attrs["GRIB_pv"])
+            resolved = _resolve_hybrid_coeffs_from_context(
+                da,
+                hybrid_coefficients=hybrid_coefficients,
+                dataset=ds_ctx,
+                expected_half_levels=nlev + 1,
+            )
+            if resolved is None:
+                raise ValueError(
+                    "hybrid coefficients are required for hybrid mass_streamfunction"
+                )
+            ak, bk = resolved
             ak, bk = _select_hybrid_subset(da, vertical_dim=vdim, ak=ak, bk=bk, expected_half=nlev + 1)
             if surface_pressure is None and ds_ctx is not None:
-                for cand in ("sp", "lnsp"):
-                    if cand in ds_ctx.data_vars:
-                        surface_pressure = ds_ctx[cand]
-                        break
+                surface_pressure = _find_surface_pressure_in_dataset(ds_ctx, vertical_dim=vdim)
             if surface_pressure is None:
                 raise ValueError("surface_pressure is required for hybrid mass_streamfunction")
             ps_src = _prep_lazy_msf_surface(surface_pressure, allow_lnsp=True)

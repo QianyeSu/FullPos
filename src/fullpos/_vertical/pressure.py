@@ -21,7 +21,11 @@ from ..native import add_native_runtime_dir
 from ._hybrid import (
     _coefficients_from_grib_pv,
     _coefficients_from_source,
+    _find_hybrid_dim,
+    _find_surface_pressure_in_dataset,
     _normalize_surface_pressure,
+    _pressure_unit_scale_to_pa,
+    _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
 from ._stream_dispatch import (
@@ -1096,11 +1100,13 @@ def prepare_pressure_request(
     )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
+    expected_half_levels = reference.sizes[hybrid_dim] + 1
     ak, bk = _resolve_hybrid_coefficients(
         reference,
         hybrid_coefficients=hybrid_coefficients,
+        dataset=values if is_dataset(values) else None,
+        expected_half_levels=expected_half_levels,
     )
-    expected_half_levels = reference.sizes[hybrid_dim] + 1
     ak, bk = _select_hybrid_coefficients_for_levels(
         reference,
         hybrid_dim=hybrid_dim,
@@ -1113,6 +1119,8 @@ def prepare_pressure_request(
             "hybrid coefficients do not match the input hybrid dimension: "
             f"expected {expected_half_levels} half levels, got {ak.size} A and {bk.size} B values"
         )
+    if surface_pressure is None and is_dataset(values):
+        surface_pressure = _find_surface_pressure_in_dataset(values, vertical_dim=hybrid_dim)
     ps = _resolve_surface_pressure(reference, surface_pressure=surface_pressure)
     return PressureRequest(
         levels=normalized_levels,
@@ -1213,27 +1221,24 @@ def _validate_pressure_data_array(
         raise ValueError(f"{label} does not have a supported hybrid/model-level dimension")
 
 
-def _find_hybrid_dim(obj: xr.DataArray) -> str | None:
-    """Locate the hybrid/model-level dimension used by native FULLPOS."""
-    for dim in ("hybrid", "level", "model_level", "ml"):
-        if dim in obj.dims:
-            return dim
-    return None
-
-
 def _resolve_hybrid_coefficients(
     obj: xr.DataArray,
     *,
     hybrid_coefficients,
+    dataset=None,
+    expected_half_levels: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Resolve hybrid A/B coefficients from explicit input or GRIB metadata."""
-    if hybrid_coefficients is not None:
-        return _coefficients_from_source(hybrid_coefficients)
-    pv = obj.attrs.get("GRIB_pv")
-    if pv is not None:
-        return _coefficients_from_grib_pv(pv)
+    """Resolve hybrid A/B coefficients [Pa, 1] from explicit input, GRIB metadata, or CF Dataset."""
+    resolved = _resolve_hybrid_coeffs_from_context(
+        obj,
+        hybrid_coefficients=hybrid_coefficients,
+        dataset=dataset,
+        expected_half_levels=expected_half_levels,
+    )
+    if resolved is not None:
+        return resolved
     raise ValueError(
-        "hybrid coefficients are required; pass hybrid_coefficients=... or use a GRIB-backed field with GRIB_pv metadata"
+        "hybrid coefficients are required; pass hybrid_coefficients=... or use a GRIB-backed / CF hybrid Dataset"
     )
 
 
@@ -1256,10 +1261,9 @@ def _midlevel_coefficients_from_half_levels(
 
 def _infer_reference_pressure_from_ak(ak: np.ndarray, *, units: str | None = None) -> float:
     """Infer whether hybrid A coefficients use normalized or pressure units."""
-    if units is not None:
-        normalized = units.strip().lower()
-        if normalized in {"pa", "pascal", "pascals"}:
-            return 1.0
+    scale = _pressure_unit_scale_to_pa(units)
+    if scale is not None:
+        return 1.0 if scale == 1.0 else scale
     ak = np.asarray(ak, dtype=np.float64).reshape(-1)
     if ak.size and float(np.nanmax(np.abs(ak))) > 10.0:
         return 1.0

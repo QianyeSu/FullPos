@@ -19,7 +19,7 @@ Provides:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -35,9 +35,13 @@ from ..metadata import (
 )
 from ..native import add_native_runtime_dir
 from ._hybrid import (
-    _coefficients_from_grib_pv,
     _coefficients_from_source,
+    _find_hybrid_dim,
+    _find_surface_pressure_in_dataset,
+    _hybrid_aux_var_names,
     _is_lnsp_dataarray,
+    _normalize_surface_pressure,
+    _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
 from .column_integral import (
@@ -46,6 +50,7 @@ from .column_integral import (
     _leading_chunk_selections,
     _prod,
     _resolve_col_batch_size,
+    _view_nd_strided_3d,
 )
 from .constants import (
     ThermodynamicConstantsLike,
@@ -55,9 +60,8 @@ from .constants import (
 )
 
 _RG = 9.80665
-_HYBRID_DIM_CANDIDATES = ("hybrid", "level", "model_level", "ml")
 _OROGRAPHY_NAME_CANDIDATES = ("z", "orog", "orography", "fis", "geopotential_surface")
-_SURFACE_PRESSURE_CANDIDATES = ("sp", "lnsp", "ps")
+_SURFACE_PRESSURE_CANDIDATES = ("sp", "lnsp", "ps", "PS", "surface_pressure")
 _STALE_TARGET_ATTRS = frozenset(
     {
         "grid_mapping",
@@ -95,55 +99,28 @@ def _scale_orography_to_geopotential(
     return np.ascontiguousarray(arr, dtype=np.float64)
 
 
-def _find_hybrid_dim_name(dims: Sequence[str]) -> str | None:
-    for cand in _HYBRID_DIM_CANDIDATES:
-        if cand in dims:
-            return cand
-    return None
-
-
-def _view_nd_strided_3d(
-    arr: np.ndarray,
-    axis: int,
-    work_dtype: np.dtype,
-) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...], int]:
-    """Return a zero-copy C-contiguous `(n_outer, nlev, n_inner)` view over `axis`."""
-    ndim = arr.ndim
-    if ndim < 2:
-        raise ValueError("input array must be at least 2D for vertical interpolation")
-    norm_axis = axis + ndim if axis < 0 else axis
-    if norm_axis < 0 or norm_axis >= ndim:
-        raise ValueError(f"axis {axis} is out of bounds for array of dimension {ndim}")
-    outer_shape = arr.shape[:norm_axis]
-    nlev = arr.shape[norm_axis]
-    inner_shape = arr.shape[norm_axis + 1 :]
-    n_outer = int(np.prod(outer_shape, dtype=np.int64)) if outer_shape else 1
-    n_inner = int(np.prod(inner_shape, dtype=np.int64)) if inner_shape else 1
-    contig = (
-        arr
-        if (arr.dtype == work_dtype and arr.flags.c_contiguous)
-        else np.ascontiguousarray(arr, dtype=work_dtype)
-    )
-    return contig.reshape((n_outer, nlev, n_inner)), outer_shape, inner_shape, norm_axis
-
-
 def _extract_hybrid_ab(
     reference,
     hybrid_coefficients,
     nlev: int,
+    *,
+    dataset=None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    if hybrid_coefficients is not None:
-        ak, bk = _coefficients_from_source(hybrid_coefficients)
-    elif reference is not None and "GRIB_pv" in getattr(reference, "attrs", {}):
-        ak, bk = _coefficients_from_grib_pv(reference.attrs["GRIB_pv"])
-    else:
+    resolved = _resolve_hybrid_coeffs_from_context(
+        reference,
+        hybrid_coefficients=hybrid_coefficients,
+        dataset=dataset,
+        expected_half_levels=nlev + 1,
+    )
+    if resolved is None:
         raise ValueError(
-            "hybrid_coefficients are required; pass hybrid_coefficients=(ak, bk) or provide GRIB_pv metadata"
+            "hybrid_coefficients are required; pass hybrid_coefficients=(ak, bk), GRIB_pv, or CF formula_terms metadata"
         )
+    ak, bk = resolved
 
     expected = nlev + 1
     if ak.size != expected and reference is not None:
-        hdim = _find_hybrid_dim_name(reference.dims)
+        hdim = _find_hybrid_dim(reference)
         if hdim is not None:
             ak, bk = _select_hybrid_coefficients_for_levels(
                 reference,
@@ -757,13 +734,13 @@ def _detect_dataset_var(ds, candidates: tuple[str, ...], *, require_hybrid_dim: 
         if name in ds.data_vars:
             da = ds[name]
             if require_hybrid_dim is None or require_hybrid_dim in da.dims:
-                if require_hybrid_dim is None and _find_hybrid_dim_name(da.dims) is not None:
+                if require_hybrid_dim is None and _find_hybrid_dim(da) is not None:
                     continue
                 return name
     for name, da in ds.data_vars.items():
         if require_hybrid_dim is not None and require_hybrid_dim not in da.dims:
             continue
-        if require_hybrid_dim is None and _find_hybrid_dim_name(da.dims) is not None:
+        if require_hybrid_dim is None and _find_hybrid_dim(da) is not None:
             continue
         short = str(da.attrs.get("GRIB_shortName", "")).lower()
         if short in candidates:
@@ -1093,9 +1070,12 @@ def remap_model_levels_3d(
             )
 
         # Identify core prognostic 3D variables on hybrid levels.
+        aux_names = _hybrid_aux_var_names(values)
         sample_hdim = None
-        for da in values.data_vars.values():
-            hdim = _find_hybrid_dim_name(tuple(str(d) for d in da.dims))
+        for name, da in values.data_vars.items():
+            if str(name) in aux_names:
+                continue
+            hdim = _find_hybrid_dim(da)
             if hdim is not None:
                 sample_hdim = hdim
                 break
@@ -1103,20 +1083,20 @@ def remap_model_levels_3d(
             raise ValueError("input Dataset does not contain any variable with a hybrid/model-level dimension")
 
         t_name = temperature_var or _detect_dataset_var(
-            values, ("t", "temperature"), require_hybrid_dim=sample_hdim
+            values, ("t", "T", "ta", "temperature"), require_hybrid_dim=sample_hdim
         )
         if t_name is None or t_name not in values.data_vars:
             raise ValueError("temperature variable ('t') is required in Dataset for 927 APACHE remapping")
 
         t_da = values[t_name]
-        hybrid_dim = _find_hybrid_dim_name(tuple(str(d) for d in t_da.dims))
+        hybrid_dim = _find_hybrid_dim(t_da)
         assert hybrid_dim is not None
 
-        u_name = u_var or _detect_dataset_var(values, ("u",), require_hybrid_dim=hybrid_dim)
-        v_name = v_var or _detect_dataset_var(values, ("v",), require_hybrid_dim=hybrid_dim)
+        u_name = u_var or _detect_dataset_var(values, ("u", "U", "ua"), require_hybrid_dim=hybrid_dim)
+        v_name = v_var or _detect_dataset_var(values, ("v", "V", "va"), require_hybrid_dim=hybrid_dim)
         if (u_name is None) != (v_name is None):
             raise ValueError("both u and v variables must be present when remapping wind fields")
-        q_name = q_var or _detect_dataset_var(values, ("q",), require_hybrid_dim=hybrid_dim)
+        q_name = q_var or _detect_dataset_var(values, ("q", "Q", "hus"), require_hybrid_dim=hybrid_dim)
 
         # Resolve horizontal dimensions and leading dimension layout.
         if active_regridder is not None:
@@ -1174,6 +1154,7 @@ def remap_model_levels_3d(
                 str(name)
                 for name, da in values.data_vars.items()
                 if name not in core_names
+                and str(name) not in aux_names
                 and hybrid_dim in da.dims
                 and set(da.dims) == set(t_da.dims)
                 and (selected_set is None or name in selected_set)
@@ -1187,7 +1168,7 @@ def remap_model_levels_3d(
         include_q = q_name is not None and (selected_set is None or q_name in selected_set)
 
         # Extract hybrid A/B coefficients.
-        ak_src, bk_src = _extract_hybrid_ab(t_da, hybrid_coefficients, nlev_in)
+        ak_src, bk_src = _extract_hybrid_ab(t_da, hybrid_coefficients, nlev_in, dataset=values)
         if target_pressure_levels is not None:
             tgt_p_levels = np.ascontiguousarray(target_pressure_levels, dtype=np.float64).reshape(-1)
             if tgt_p_levels.size == 0 or not np.isfinite(tgt_p_levels).all() or np.any(tgt_p_levels <= 0.0):
@@ -1215,27 +1196,22 @@ def remap_model_levels_3d(
             grib_pv = np.concatenate([ak_tgt, bk_tgt])
             target_kind = "model_level"
 
-        # Resolve surface pressure and orographies.
-        resolved_sp_var = sp_var or _detect_dataset_var(values, _SURFACE_PRESSURE_CANDIDATES)
-        if surface_pressure is not None:
-            sp_in = values[surface_pressure] if isinstance(surface_pressure, str) else surface_pressure
-        elif resolved_sp_var is not None:
-            sp_in = values[resolved_sp_var]
-        else:
-            raise ValueError(
-                "surface_pressure is required (pass surface_pressure=... or include 'sp'/'lnsp' in Dataset)"
-            )
-
         # Resolve surface pressure and orography inputs lazily before leading-chunk slicing.
-        resolved_sp_var = sp_var or _detect_dataset_var(values, _SURFACE_PRESSURE_CANDIDATES)
         if surface_pressure is not None:
             sp_in = values[surface_pressure] if isinstance(surface_pressure, str) else surface_pressure
-        elif resolved_sp_var is not None:
-            sp_in = values[resolved_sp_var]
+        elif sp_var is not None:
+            sp_in = values[sp_var]
         else:
+            sp_in = _find_surface_pressure_in_dataset(values, vertical_dim=hybrid_dim)
+            if sp_in is None:
+                resolved_sp_var = _detect_dataset_var(values, _SURFACE_PRESSURE_CANDIDATES)
+                sp_in = None if resolved_sp_var is None else values[resolved_sp_var]
+        if sp_in is None:
             raise ValueError(
-                "surface_pressure is required (pass surface_pressure=... or include 'sp'/'lnsp' in Dataset)"
+                "surface_pressure is required (pass surface_pressure=... or include 'sp'/'lnsp'/'PS' in Dataset)"
             )
+        if is_dataarray(sp_in):
+            sp_in = _normalize_surface_pressure(sp_in)
 
         resolved_oro_var = orography_var or _detect_dataset_var(values, _OROGRAPHY_NAME_CANDIDATES)
         if source_orography is not None:
@@ -1507,6 +1483,8 @@ def remap_model_levels_3d(
                         active_regridder.target_dims if active_regridder is not None else h_dims_in
                     )
                     tps_h_shape = tgt_h_shape
+                if is_dataarray(tps_raw):
+                    tps_raw = _normalize_surface_pressure(tps_raw)
                 tps_blk = _slice_lead_block(
                     tps_raw,
                     selection,

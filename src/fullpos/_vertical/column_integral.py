@@ -25,9 +25,17 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
 from ._hybrid import (
+    _HYBRID_DIM_CANDIDATES,
+    _HYBRID_DIM_NAMES,
     _coefficients_from_grib_pv,
+    _dataset_has_hybrid_coeffs,
+    _find_hybrid_dim,
+    _find_surface_pressure_in_dataset,
+    _hybrid_aux_var_names,
     _is_lnsp_dataarray,
+    _normalize_surface_pressure,
     _parse_hybrid_coeffs,
+    _resolve_hybrid_coeffs_from_context,
     _select_hybrid_subset,
 )
 from .constants import (
@@ -41,19 +49,14 @@ if TYPE_CHECKING:
 
 _NATIVE_FN_CACHE: dict[str, Any] = {}
 
-_VERTICAL_DIM_CANDIDATES = (
-    "hybrid",
-    "model_level",
-    "ml",
-    "level",
+_PRESSURE_DIM_CANDIDATES = (
     "pressure",
     "plev",
     "isobaricInPa",
     "isobaricInhPa",
 )
-
-_PRESSURE_DIM_NAMES = frozenset({"pressure", "plev", "isobaricInPa", "isobaricInhPa"})
-_HYBRID_DIM_NAMES = frozenset({"hybrid", "model_level", "ml", "level"})
+_VERTICAL_DIM_CANDIDATES = (*_HYBRID_DIM_CANDIDATES, *_PRESSURE_DIM_CANDIDATES)
+_PRESSURE_DIM_NAMES = frozenset(_PRESSURE_DIM_CANDIDATES)
 _HPA_UNITS = frozenset({"hpa", "mb", "millibar", "millibars", "hectopascal", "hectopascals"})
 _STALE_VERTICAL_ATTRS = frozenset(
     {
@@ -268,7 +271,10 @@ def _detect_vertical_dim(obj: xr.DataArray, explicit: str | None) -> str:
                 f"vertical_dim {explicit!r} not found in DataArray dimensions {obj.dims}"
             )
         return explicit
-    for candidate in _VERTICAL_DIM_CANDIDATES:
+    hdim = _find_hybrid_dim(obj)
+    if hdim is not None:
+        return hdim
+    for candidate in _PRESSURE_DIM_CANDIDATES:
         if candidate in obj.dims:
             return candidate
     raise ValueError(
@@ -315,7 +321,9 @@ def _normalize_da_surface_field(
             )
         return xr_mod.DataArray(arr, dims=other_dims)
 
-    if allow_lnsp and _is_lnsp_dataarray(val):
+    if name == "surface_pressure":
+        val = _normalize_surface_pressure(val, allow_lnsp=allow_lnsp)
+    elif allow_lnsp and _is_lnsp_dataarray(val):
         val = xr_mod.apply_ufunc(np.exp, val, dask="allowed")
         val.name = "sp"
 
@@ -602,12 +610,15 @@ def _resolve_da_coord_mode(
             "specify at most one of pressure, half_pressures, or hybrid_coefficients"
         )
 
+    has_cf_hybrid = (
+        ds_context is not None
+        and _dataset_has_hybrid_coeffs(ds_context)
+        and (_find_hybrid_dim(reference) == vertical_dim or surface_pressure is not None)
+    )
     use_hybrid = hybrid_coefficients is not None
     auto_pressure_1d = None
     if has_explicit_mode == 0:
-        if "GRIB_pv" in reference.attrs and (
-            vertical_dim in _HYBRID_DIM_NAMES or surface_pressure is not None
-        ):
+        if ("GRIB_pv" in reference.attrs and (vertical_dim in _HYBRID_DIM_NAMES or surface_pressure is not None)) or has_cf_hybrid:
             use_hybrid = True
         elif vertical_dim in _PRESSURE_DIM_NAMES and vertical_dim in reference.coords:
             auto_pressure_1d = _pressure_coord_in_pa(
@@ -624,10 +635,17 @@ def _resolve_da_coord_mode(
             )
 
     if use_hybrid:
-        if hybrid_coefficients is not None:
-            ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
-        else:
-            ak, bk = _coefficients_from_grib_pv(reference.attrs["GRIB_pv"])
+        resolved = _resolve_hybrid_coeffs_from_context(
+            reference,
+            hybrid_coefficients=hybrid_coefficients,
+            dataset=ds_context,
+            expected_half_levels=nlev + 1,
+        )
+        if resolved is None:
+            raise ValueError(
+                "hybrid coefficients are required; pass hybrid_coefficients=..., GRIB_pv, or CF formula_terms"
+            )
+        ak, bk = resolved
         ak, bk = _select_hybrid_subset(
             reference, vertical_dim=vertical_dim, ak=ak, bk=bk, expected_half=nlev + 1
         )
@@ -636,10 +654,9 @@ def _resolve_da_coord_mode(
                 f"hybrid coefficients length ({ak.size}, {bk.size}) must equal nlev + 1 ({nlev + 1})"
             )
         if surface_pressure is None and ds_context is not None:
-            for sp_cand in ("sp", "lnsp"):
-                if sp_cand in ds_context.data_vars and vertical_dim not in ds_context[sp_cand].dims:
-                    surface_pressure = ds_context[sp_cand]
-                    break
+            surface_pressure = _find_surface_pressure_in_dataset(
+                ds_context, vertical_dim=vertical_dim
+            )
         if surface_pressure is None:
             raise ValueError("surface_pressure is required for hybrid column integration")
         ps = _normalize_da_surface_field(
@@ -1498,15 +1515,19 @@ def column_integral(
             is_ds = is_dataset(values)
             if is_ds:
                 if variables is None:
+                    aux_names = _hybrid_aux_var_names(values)
                     if vertical_dim is not None:
                         selected = tuple(
-                            str(n) for n, da in values.data_vars.items() if vertical_dim in da.dims
+                            str(n)
+                            for n, da in values.data_vars.items()
+                            if str(n) not in aux_names and vertical_dim in da.dims
                         )
                     else:
                         selected = tuple(
                             str(n)
                             for n, da in values.data_vars.items()
-                            if any(c in da.dims for c in _VERTICAL_DIM_CANDIDATES)
+                            if str(n) not in aux_names
+                            and (_find_hybrid_dim(da) is not None or any(c in da.dims for c in _PRESSURE_DIM_CANDIDATES))
                         )
                     if not selected:
                         raise ValueError(

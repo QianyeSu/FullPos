@@ -1,12 +1,13 @@
-"""Shared hybrid sigma-pressure coordinate and ``GRIB_pv``/``lnsp`` helpers.
+"""Shared hybrid sigma-pressure coordinate, CF ``formula_terms``, and ``GRIB_pv``/``lnsp`` helpers.
 
 Keeps ``xarray`` unloaded on pure-NumPy code paths via ``_xarray_compat``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -14,6 +15,270 @@ from .._xarray_compat import import_xarray, is_dataset
 
 if TYPE_CHECKING:
     import xarray as xr
+
+_HYBRID_DIM_CANDIDATES: tuple[str, ...] = (
+    "hybrid",
+    "model_level",
+    "ml",
+    "lev",
+    "ilev",
+    "level",
+    "eta",
+)
+_HYBRID_DIM_NAMES: frozenset[str] = frozenset(_HYBRID_DIM_CANDIDATES)
+_CF_HYBRID_STANDARD_NAME = "atmosphere_hybrid_sigma_pressure_coordinate"
+_SURFACE_PRESSURE_NAMES: tuple[str, ...] = ("sp", "lnsp", "ps", "PS", "surface_pressure")
+_FALLBACK_COEFF_PAIRS: tuple[tuple[str, str, bool], ...] = (
+    ("hyai", "hybi", False),
+    ("ap", "b", True),
+    ("a", "b", False),
+    ("a_bnds", "b_bnds", False),
+    ("ap_bnds", "b_bnds", True),
+)
+_STATIC_HYBRID_AUX_VARS: frozenset[str] = frozenset(
+    {
+        "hyai",
+        "hybi",
+        "hyam",
+        "hybm",
+        "a",
+        "b",
+        "ap",
+        "a_bnds",
+        "b_bnds",
+        "ap_bnds",
+        "lev_bnds",
+        "ilev_bnds",
+        "P0",
+        "p0",
+        "p0_ref",
+        "PS",
+        "ps",
+        "sp",
+        "lnsp",
+        "surface_pressure",
+    }
+)
+_PRESSURE_UNIT_SCALES: dict[str, float] = {
+    "pa": 1.0,
+    "pascal": 1.0,
+    "pascals": 1.0,
+    "hpa": 100.0,
+    "mb": 100.0,
+    "mbar": 100.0,
+    "millibar": 100.0,
+    "millibars": 100.0,
+    "hectopascal": 100.0,
+    "hectopascals": 100.0,
+    "kpa": 1000.0,
+    "kilopascal": 1000.0,
+    "kilopascals": 1000.0,
+    "bar": 100000.0,
+    "bars": 100000.0,
+}
+
+
+def _pressure_unit_scale_to_pa(units: str | None) -> float | None:
+    """Return scale factor to Pa for explicit pressure unit strings, else ``None``."""
+    if not isinstance(units, str):
+        return None
+    return _PRESSURE_UNIT_SCALES.get(units.strip().lower())
+
+
+def _parse_formula_terms(raw: str | None) -> dict[str, str]:
+    """Parse CF ``formula_terms`` attribute string into ``{term: var_name}``."""
+    if not isinstance(raw, str):
+        return {}
+    tokens = raw.replace(":", ": ").split()
+    terms: dict[str, str] = {}
+    i = 0
+    while i + 1 < len(tokens):
+        key = tokens[i]
+        if key.endswith(":"):
+            term_name = key[:-1].strip().lower()
+            var_name = tokens[i + 1].strip()
+            if term_name and var_name:
+                terms[term_name] = var_name
+            i += 2
+        else:
+            i += 1
+    return terms
+
+
+def _is_cf_hybrid_coord(coord: Any) -> bool:
+    """Return True when coordinate attrs declare CF hybrid sigma-pressure semantics."""
+    attrs = getattr(coord, "attrs", {}) or {}
+    std_name = str(attrs.get("standard_name", "")).strip().lower()
+    if std_name == _CF_HYBRID_STANDARD_NAME:
+        return True
+    terms = _parse_formula_terms(attrs.get("formula_terms"))
+    return "b" in terms and ("a" in terms or "ap" in terms)
+
+
+def _is_pressure_coord(coord: Any) -> bool:
+    """Return True when coordinate attrs explicitly declare a pressure (not hybrid) axis."""
+    if _is_cf_hybrid_coord(coord):
+        return False
+    attrs = getattr(coord, "attrs", {}) or {}
+    std_name = str(attrs.get("standard_name", "")).strip().lower()
+    if std_name == "air_pressure":
+        return True
+    return _pressure_unit_scale_to_pa(attrs.get("units")) is not None
+
+
+def _find_hybrid_dim(obj: Any) -> str | None:
+    """Locate the hybrid/model-level dimension using CF attrs first, then standard names."""
+    coords = getattr(obj, "coords", {})
+    for dim in getattr(obj, "dims", ()):
+        dim_str = str(dim)
+        if dim_str in coords and _is_cf_hybrid_coord(coords[dim_str]):
+            return dim_str
+    dims = getattr(obj, "dims", ())
+    for cand in _HYBRID_DIM_CANDIDATES:
+        if cand in dims:
+            if cand in {"lev", "level"} and cand in coords and _is_pressure_coord(coords[cand]):
+                continue
+            return cand
+    return None
+
+
+def _lookup_dataset_item(ds: xr.Dataset, name: str) -> Any | None:
+    if name in ds.data_vars:
+        return ds.data_vars[name]
+    if name in ds.coords:
+        return ds.coords[name]
+    return None
+
+
+def _collect_dataset_formula_terms(
+    ds: xr.Dataset,
+    *,
+    preferred_dims: Sequence[str] = (),
+) -> list[tuple[str | None, dict[str, str]]]:
+    """Collect valid hybrid ``formula_terms`` entries, prioritizing interface coordinates."""
+    entries: list[tuple[int, str | None, dict[str, str]]] = []
+    seen_terms: set[tuple[tuple[str, str], ...]] = set()
+    pref_set = {str(d) for d in preferred_dims}
+
+    def _add(src_name: str | None, raw: str | None, default_prio: int) -> None:
+        terms = _parse_formula_terms(raw)
+        if not ("b" in terms and ("a" in terms or "ap" in terms)):
+            return
+        sig = tuple(sorted(terms.items()))
+        if sig in seen_terms:
+            return
+        seen_terms.add(sig)
+        prio = default_prio
+        if src_name in {"ilev", "nhalf", "nhyi"}:
+            prio = min(prio, 0)
+        elif src_name in pref_set:
+            prio = min(prio, 1)
+        entries.append((prio, src_name, terms))
+
+    for name, coord in ds.coords.items():
+        sname = str(name)
+        _add(sname, coord.attrs.get("formula_terms"), 2 if _is_cf_hybrid_coord(coord) else 3)
+    for name, var in ds.data_vars.items():
+        _add(str(name), var.attrs.get("formula_terms"), 4)
+    _add(None, ds.attrs.get("formula_terms"), 5)
+    entries.sort(key=lambda item: item[0])
+    return [(src_name, terms) for _, src_name, terms in entries]
+
+
+def _hybrid_aux_var_names(ds: Any) -> frozenset[str]:
+    """Return Dataset variable names representing vertical coordinate/aux metadata."""
+    if not is_dataset(ds):
+        return _STATIC_HYBRID_AUX_VARS
+    aux: set[str] = set(_STATIC_HYBRID_AUX_VARS)
+    for _, terms in _collect_dataset_formula_terms(ds):
+        aux.update(terms.values())
+    for obj in (*ds.coords.values(), *ds.data_vars.values()):
+        attrs = getattr(obj, "attrs", {}) or {}
+        bnds = attrs.get("bounds")
+        if isinstance(bnds, str) and bnds.strip():
+            # Only exclude bounds attached to vertical or 1D/aux variables.
+            if (
+                getattr(obj, "ndim", 0) <= 1
+                or str(getattr(obj, "name", "")) in aux
+                or _is_cf_hybrid_coord(obj)
+            ):
+                aux.add(bnds.strip())
+    return frozenset(aux)
+
+
+def _collapse_bounds_to_half(arr: np.ndarray, name: str) -> np.ndarray:
+    """Collapse CF `(nlev, 2)` interface bounds array into `nlev + 1` half-level values."""
+    arr64 = np.asarray(arr, dtype=np.float64)
+    if arr64.ndim == 2 and arr64.shape[1] == 2 and arr64.shape[0] >= 1:
+        if arr64.shape[0] > 1:
+            if np.allclose(arr64[:-1, 1], arr64[1:, 0], rtol=1e-6, atol=1e-9):
+                return np.concatenate([arr64[:, 0], arr64[-1:, 1]])
+            if np.allclose(arr64[:-1, 0], arr64[1:, 1], rtol=1e-6, atol=1e-9):
+                return np.concatenate([arr64[:, 1], arr64[-1:, 0]])
+            raise ValueError(f"CF hybrid bounds array {name!r} has non-contiguous adjacent levels")
+        return np.array([arr64[0, 0], arr64[0, 1]], dtype=np.float64)
+    return arr64.reshape(-1)
+
+
+def _resolve_p0_pa(ds: xr.Dataset, p0_name: str | None) -> float | None:
+    """Resolve scalar CF reference pressure ``P0`` [Pa] from Dataset vars/coords/attrs."""
+    item = None
+    found_name = p0_name
+    if p0_name is not None:
+        item = _lookup_dataset_item(ds, p0_name)
+        if item is None and p0_name in ds.attrs:
+            val = float(ds.attrs[p0_name])
+            if not np.isfinite(val) or val <= 0.0:
+                raise ValueError(f"CF reference pressure {p0_name!r} must be positive and finite")
+            return val
+        if item is None:
+            raise ValueError(
+                f"CF formula_terms references missing reference pressure variable {p0_name!r}"
+            )
+    else:
+        for cand in ("P0", "p0", "p0_ref"):
+            item = _lookup_dataset_item(ds, cand)
+            if item is not None:
+                found_name = cand
+                break
+        if item is None:
+            for cand in ("P0", "p0", "p0_ref"):
+                if cand in ds.attrs:
+                    val = float(ds.attrs[cand])
+                    if np.isfinite(val) and val > 0.0:
+                        return val
+            return None
+
+    arr = np.asarray(item.values, dtype=np.float64).reshape(-1)
+    if arr.size != 1 or not np.isfinite(arr[0]) or arr[0] <= 0.0:
+        raise ValueError(
+            f"reference pressure {found_name!r} must be a positive finite scalar, got {arr}"
+        )
+    units = getattr(item, "attrs", {}).get("units")
+    scale = _pressure_unit_scale_to_pa(units)
+    if isinstance(units, str) and units.strip() and scale is None:
+        raise ValueError(f"unsupported pressure units {units!r} on {found_name!r}")
+    return float(arr[0]) * (1.0 if scale is None else scale)
+
+
+def _scale_hybrid_ak_to_pa(
+    ak: np.ndarray,
+    *,
+    a_units: str | None,
+    is_ap_term: bool,
+    p0_pa: float | None,
+    p0_explicit_in_formula: bool,
+) -> np.ndarray:
+    """Convert hybrid ``A`` / ``ap`` / dimensionless ``hyai`` coefficients into Pa."""
+    a_scale = _pressure_unit_scale_to_pa(a_units)
+    if a_scale is not None:
+        return ak * a_scale
+    if is_ap_term:
+        return ak
+    if p0_pa is not None:
+        if p0_explicit_in_formula or ak.size == 0 or float(np.nanmax(np.abs(ak))) <= 10.0:
+            return ak * p0_pa
+    return ak
 
 
 def _coefficients_from_grib_pv(pv) -> tuple[np.ndarray, np.ndarray]:
@@ -28,13 +293,158 @@ def _coefficients_from_grib_pv(pv) -> tuple[np.ndarray, np.ndarray]:
     )
 
 
+def _extract_var_with_optional_bounds(
+    ds: xr.Dataset,
+    name: str,
+    *,
+    prefer_bounds: bool,
+) -> tuple[np.ndarray, str | None]:
+    """Read variable ``name`` (or its CF 2-edge ``bounds`` array when half-levels are needed)."""
+    item = _lookup_dataset_item(ds, name)
+    if item is None:
+        raise ValueError(f"hybrid coefficient variable {name!r} not found in Dataset")
+    attrs = getattr(item, "attrs", {}) or {}
+    units = attrs.get("units")
+    raw_arr = np.asarray(item.values, dtype=np.float64)
+    if raw_arr.ndim == 2 and raw_arr.shape[1] == 2:
+        return _collapse_bounds_to_half(raw_arr, name), units
+    if prefer_bounds:
+        bnds_name = attrs.get("bounds")
+        if isinstance(bnds_name, str):
+            bnds_item = _lookup_dataset_item(ds, bnds_name.strip())
+            if bnds_item is not None:
+                b_units = getattr(bnds_item, "attrs", {}).get("units") or units
+                return (
+                    _collapse_bounds_to_half(np.asarray(bnds_item.values, dtype=np.float64), bnds_name),
+                    b_units,
+                )
+    return raw_arr.reshape(-1), units
+
+
+def _infer_expected_half_from_ds(ds: xr.Dataset) -> int | None:
+    """Infer interface half-level count from a CF Dataset when ``lev``/``ilev`` dims exist."""
+    for d in ("ilev", "nhalf", "nhyi"):
+        if d in ds.dims:
+            return int(ds.sizes[d])
+    for d in _HYBRID_DIM_CANDIDATES:
+        if d in ds.dims and d != "ilev":
+            if d in {"lev", "level"} and d in ds.coords and _is_pressure_coord(ds.coords[d]):
+                continue
+            return int(ds.sizes[d]) + 1
+    return None
+
+
+def _extract_pair_from_dataset(
+    ds: xr.Dataset,
+    a_name: str,
+    b_name: str,
+    *,
+    is_ap_term: bool,
+    p0_name: str | None,
+    p0_explicit: bool,
+    prefer_bounds: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    ak_raw, a_units = _extract_var_with_optional_bounds(ds, a_name, prefer_bounds=prefer_bounds)
+    bk_raw, _ = _extract_var_with_optional_bounds(ds, b_name, prefer_bounds=prefer_bounds)
+    p0_pa = _resolve_p0_pa(ds, p0_name)
+    ak = _scale_hybrid_ak_to_pa(
+        ak_raw,
+        a_units=a_units,
+        is_ap_term=is_ap_term,
+        p0_pa=p0_pa,
+        p0_explicit_in_formula=p0_explicit,
+    )
+    return ak, bk_raw
+
+
+def _parse_dataset_hybrid_coeffs(
+    ds: xr.Dataset,
+    *,
+    expected_half_levels: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parse half-level ``(ak, bk)`` [Pa, 1] from a CF or GRIB-backed xarray Dataset."""
+    target_half = expected_half_levels if expected_half_levels is not None else _infer_expected_half_from_ds(ds)
+    ft_entries = _collect_dataset_formula_terms(ds)
+
+    candidates: list[tuple[np.ndarray, np.ndarray]] = []
+    fallback_p0_name: str | None = None
+
+    for _, terms in ft_entries:
+        is_ap = "ap" in terms and "a" not in terms
+        a_name = terms["ap"] if is_ap else terms["a"]
+        b_name = terms["b"]
+        p0_name = terms.get("p0")
+        if p0_name is not None and fallback_p0_name is None:
+            fallback_p0_name = p0_name
+        if _lookup_dataset_item(ds, a_name) is None or _lookup_dataset_item(ds, b_name) is None:
+            # Validate p0 early if formula_terms explicitly cites a missing p0 variable.
+            if p0_name is not None:
+                _resolve_p0_pa(ds, p0_name)
+            continue
+        # Try bounds-collapsed half-levels when bounds exist (e.g. CMIP6 a/b on lev with a_bnds/b_bnds).
+        a_item = _lookup_dataset_item(ds, a_name)
+        has_bnds = isinstance(getattr(a_item, "attrs", {}).get("bounds"), str)
+        ak, bk = _extract_pair_from_dataset(
+            ds,
+            a_name,
+            b_name,
+            is_ap_term=is_ap,
+            p0_name=p0_name,
+            p0_explicit=(p0_name is not None),
+            prefer_bounds=has_bnds,
+        )
+        if target_half is None or ak.size == target_half:
+            return ak, bk
+        candidates.append((ak, bk))
+
+    for a_name, b_name, is_ap in _FALLBACK_COEFF_PAIRS:
+        if _lookup_dataset_item(ds, a_name) is not None and _lookup_dataset_item(ds, b_name) is not None:
+            ak, bk = _extract_pair_from_dataset(
+                ds,
+                a_name,
+                b_name,
+                is_ap_term=is_ap,
+                p0_name=fallback_p0_name,
+                p0_explicit=(fallback_p0_name is not None),
+                prefer_bounds=False,
+            )
+            if target_half is None or ak.size == target_half:
+                return ak, bk
+            candidates.append((ak, bk))
+
+    if "GRIB_pv" in ds.attrs:
+        return _coefficients_from_grib_pv(ds.attrs["GRIB_pv"])
+
+    if candidates:
+        return candidates[0]
+
+    raise ValueError(
+        "hybrid_coefficients Dataset must provide CF formula_terms, hyai/hybi, ap/b, a/b, or GRIB_pv"
+    )
+
+
+def _dataset_has_hybrid_coeffs(ds: Any) -> bool:
+    """Return True when ``ds`` exposes recognizable hybrid sigma-pressure coefficients."""
+    if not is_dataset(ds):
+        return False
+    if "GRIB_pv" in getattr(ds, "attrs", {}):
+        return True
+    if _collect_dataset_formula_terms(ds):
+        return True
+    for a_name, b_name, _ in _FALLBACK_COEFF_PAIRS:
+        if _lookup_dataset_item(ds, a_name) is not None and _lookup_dataset_item(ds, b_name) is not None:
+            return True
+    return False
+
+
 def _parse_hybrid_coeffs(
     source,
     *,
     min_len: int = 2,
     allow_path: bool = True,
+    expected_half_levels: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Load hybrid A/B coefficient arrays from a tuple, Dataset, or NetCDF/GRIB path."""
+    """Load hybrid A/B coefficient arrays [Pa, 1] from a tuple, Dataset, or NetCDF/GRIB path."""
     if isinstance(source, tuple) and len(source) == 2:
         ak = np.asarray(source[0], dtype=np.float64).reshape(-1)
         bk = np.asarray(source[1], dtype=np.float64).reshape(-1)
@@ -51,14 +461,7 @@ def _parse_hybrid_coeffs(
                 "hybrid_coefficients must be a (ak, bk) tuple, xarray.Dataset, or NetCDF/GRIB path"
             )
         try:
-            if "hyai" in ds and "hybi" in ds:
-                ak = np.asarray(ds["hyai"].values, dtype=np.float64).reshape(-1)
-                bk = np.asarray(ds["hybi"].values, dtype=np.float64).reshape(-1)
-            elif "a" in ds and "b" in ds:
-                ak = np.asarray(ds["a"].values, dtype=np.float64).reshape(-1)
-                bk = np.asarray(ds["b"].values, dtype=np.float64).reshape(-1)
-            else:
-                raise ValueError("hybrid_coefficients must provide hyai/hybi or a/b variables")
+            ak, bk = _parse_dataset_hybrid_coeffs(ds, expected_half_levels=expected_half_levels)
         finally:
             if should_close:
                 ds.close()
@@ -70,8 +473,57 @@ def _parse_hybrid_coeffs(
     return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(bk, dtype=np.float64)
 
 
-def _coefficients_from_source(source) -> tuple[np.ndarray, np.ndarray]:
-    return _parse_hybrid_coeffs(source, min_len=0, allow_path=True)
+def _coefficients_from_source(source, *, expected_half_levels: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    return _parse_hybrid_coeffs(
+        source,
+        min_len=0,
+        allow_path=True,
+        expected_half_levels=expected_half_levels,
+    )
+
+
+def _resolve_hybrid_coeffs_from_context(
+    reference: Any = None,
+    *,
+    hybrid_coefficients: Any = None,
+    dataset: Any = None,
+    expected_half_levels: int | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Resolve half-level ``(ak, bk)`` [Pa, 1] from explicit args, ``GRIB_pv``, or Dataset CF metadata."""
+    if hybrid_coefficients is not None:
+        return _parse_hybrid_coeffs(
+            hybrid_coefficients,
+            min_len=0,
+            allow_path=True,
+            expected_half_levels=expected_half_levels,
+        )
+    if reference is not None and "GRIB_pv" in getattr(reference, "attrs", {}):
+        return _coefficients_from_grib_pv(reference.attrs["GRIB_pv"])
+    if dataset is not None and _dataset_has_hybrid_coeffs(dataset):
+        return _parse_hybrid_coeffs(
+            dataset,
+            min_len=0,
+            allow_path=False,
+            expected_half_levels=expected_half_levels,
+        )
+    return None
+
+
+def _find_surface_pressure_in_dataset(ds: Any, *, vertical_dim: str | None = None) -> Any | None:
+    """Locate surface pressure (``ps`` from CF ``formula_terms`` or standard names) in Dataset."""
+    if not is_dataset(ds):
+        return None
+    for _, terms in _collect_dataset_formula_terms(ds):
+        ps_name = terms.get("ps")
+        if ps_name:
+            item = _lookup_dataset_item(ds, ps_name)
+            if item is not None and (vertical_dim is None or vertical_dim not in item.dims):
+                return item
+    for cand in _SURFACE_PRESSURE_NAMES:
+        item = _lookup_dataset_item(ds, cand)
+        if item is not None and (vertical_dim is None or vertical_dim not in item.dims):
+            return item
+    return None
 
 
 def _select_hybrid_coefficients_for_levels(
@@ -141,11 +593,12 @@ def _normalize_surface_pressure(
     ps: xr.DataArray,
     *,
     update_attrs: bool = True,
+    allow_lnsp: bool = True,
 ) -> xr.DataArray:
-    """Convert ``lnsp`` to ``sp`` before handing the field to native FULLPOS."""
-    if _is_lnsp_dataarray(ps):
+    """Convert ``lnsp`` or non-Pa surface pressures to ``sp`` in Pa before native FULLPOS."""
+    if allow_lnsp and _is_lnsp_dataarray(ps):
         xr = import_xarray()
-        out = xr.apply_ufunc(np.exp, ps)
+        out = xr.apply_ufunc(np.exp, ps, dask="allowed")
         out.name = "sp"
         if update_attrs:
             out.attrs = dict(ps.attrs)
@@ -153,15 +606,37 @@ def _normalize_surface_pressure(
             out.attrs["long_name"] = "surface pressure"
             out.attrs["units"] = "Pa"
         return out
+    units = getattr(ps, "attrs", {}).get("units")
+    scale = _pressure_unit_scale_to_pa(units)
+    if scale is not None and scale != 1.0:
+        out = ps * np.asarray(scale, dtype=np.float64 if getattr(ps, "dtype", None) != np.float32 else np.float32)
+        out.name = getattr(ps, "name", None)
+        if update_attrs:
+            out.attrs = dict(ps.attrs)
+            out.attrs["units"] = "Pa"
+        return out
     return ps
 
 
 __all__ = [
+    "_CF_HYBRID_STANDARD_NAME",
+    "_HYBRID_DIM_CANDIDATES",
+    "_HYBRID_DIM_NAMES",
     "_coefficients_from_grib_pv",
     "_coefficients_from_source",
+    "_collect_dataset_formula_terms",
+    "_dataset_has_hybrid_coeffs",
+    "_find_hybrid_dim",
+    "_find_surface_pressure_in_dataset",
+    "_hybrid_aux_var_names",
+    "_is_cf_hybrid_coord",
     "_is_lnsp_dataarray",
+    "_is_pressure_coord",
     "_normalize_surface_pressure",
+    "_parse_formula_terms",
     "_parse_hybrid_coeffs",
+    "_pressure_unit_scale_to_pa",
+    "_resolve_hybrid_coeffs_from_context",
     "_select_hybrid_coefficients_for_levels",
     "_select_hybrid_subset",
 ]

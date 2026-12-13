@@ -19,7 +19,7 @@ from ..grids import (
 )
 from ..metadata import append_history, resolve_source_grid
 from ..native import add_native_runtime_dir
-from ._hybrid import _is_lnsp_dataarray
+from ._hybrid import _hybrid_aux_var_names, _is_lnsp_dataarray
 from ._stream_dispatch import (
     build_vertical_operator_profile,
     dispatch_geopotential_interp,
@@ -1856,7 +1856,16 @@ def _split_dataset_variables(
 ) -> tuple[xr.DataArray, tuple[str, ...], set[str]]:
     """Separate hybrid source variables from on-demand derived POS variables (`z`, `gh`, `r`, `rh`)."""
     explicit_variables = variables is not None
-    selected = [str(k) for k in obj.data_vars] if variables is None else [str(v) for v in variables]
+    if variables is None:
+        aux_names = _hybrid_aux_var_names(obj)
+        non_aux = [str(k) for k in obj.data_vars if str(k) not in aux_names]
+        selected = (
+            non_aux
+            if any(_find_hybrid_dim(obj[k]) is not None for k in non_aux)
+            else [str(k) for k in obj.data_vars]
+        )
+    else:
+        selected = [str(v) for v in variables]
     if not selected:
         raise ValueError("variables must select at least one variable")
 

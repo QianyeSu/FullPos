@@ -1249,7 +1249,7 @@ def _resolve_hybrid_ab_for_mass_weighted(
     elif hybrid_coefficients is not None:
         from .._vertical.pressure import _coefficients_from_source
 
-        ak, bk = _coefficients_from_source(hybrid_coefficients)
+        ak, bk = _coefficients_from_source(hybrid_coefficients, expected_half_levels=nlev + 1)
     elif da is not None and da.attrs.get("GRIB_pv") is not None:
         from .._vertical.pressure import _coefficients_from_grib_pv
 

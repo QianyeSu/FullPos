@@ -23,9 +23,15 @@ from ..grids import (
 from ..metadata import append_history, clear_grid_grib_attrs
 from ..native import add_native_runtime_dir
 from ._hybrid import (
-    _coefficients_from_grib_pv,
+    _HYBRID_DIM_CANDIDATES,
+    _dataset_has_hybrid_coeffs,
+    _find_hybrid_dim,
+    _find_surface_pressure_in_dataset,
+    _hybrid_aux_var_names,
     _is_lnsp_dataarray,
     _parse_hybrid_coeffs,
+    _pressure_unit_scale_to_pa,
+    _resolve_hybrid_coeffs_from_context,
 )
 from .column_integral import (
     _auto_lead_chunks_for_budget,
@@ -39,21 +45,15 @@ if TYPE_CHECKING:
 
 _NATIVE_SL3D_CACHE: dict[str, Any] = {}
 
+_PRESSURE_DIM_NAMES = frozenset({"isobaricInPa", "isobaricInhPa", "plev", "pressure", "level", "z"})
 _VERTICAL_DIM_CANDIDATES = (
-    "hybrid",
-    "model_level",
-    "ml",
+    *_HYBRID_DIM_CANDIDATES,
     "isobaricInPa",
     "isobaricInhPa",
     "plev",
     "pressure",
-    "level",
     "z",
-    "eta",
 )
-
-_HYBRID_DIM_NAMES = frozenset({"hybrid", "model_level", "ml", "eta"})
-_PRESSURE_DIM_NAMES = frozenset({"isobaricInPa", "isobaricInhPa", "plev", "pressure", "level", "z"})
 _LAT_DIM_CANDIDATES = ("latitude", "lat", "y")
 _LON_DIM_CANDIDATES = ("longitude", "lon", "x")
 _PACKED_DIM_CANDIDATES = ("values", "ncol", "ncells", "cell", "points")
@@ -368,7 +368,7 @@ def _select_dataset_3d_vars(
     is_packed_hint: bool | None = None,
 ) -> list[str]:
     """Select 3D/4D vertical-coordinate variables from an xarray Dataset."""
-    skip_vars = {"sp", "lnsp", "hyai", "hybi", "hyam", "hybm", "a", "b"}
+    skip_vars = _hybrid_aux_var_names(ds)
     if variables is not None:
         selected = [str(v) for v in variables]
         missing = [v for v in selected if v not in ds.data_vars]
@@ -427,14 +427,13 @@ def _resolve_vertical_spec(
             vc = "pressure"
         elif reference_da is not None and vert_dim is not None:
             if (
-                vert_dim in _HYBRID_DIM_NAMES
+                _find_hybrid_dim(reference_da) == vert_dim
                 or "GRIB_pv" in reference_da.attrs
                 or (
                     dataset is not None
                     and (
-                        "GRIB_pv" in dataset.attrs
-                        or ("hyai" in dataset and "hybi" in dataset)
-                        or ("sp" in dataset or "lnsp" in dataset)
+                        _dataset_has_hybrid_coeffs(dataset)
+                        or _find_surface_pressure_in_dataset(dataset, vertical_dim=vert_dim) is not None
                     )
                 )
             ):
@@ -460,30 +459,31 @@ def _resolve_vertical_spec(
         return "pressure", lev_arr, None, None, None
 
     # Hybrid mode
+    expected_half = None if reference_da is None or vert_dim is None else reference_da.sizes[vert_dim] + 1
     if hybrid_coefficients is not None:
         if ak is not None or bk is not None:
             raise ValueError("pass either (ak, bk) or hybrid_coefficients, not both")
-        ak_arr, bk_arr = _parse_hybrid_coeffs(hybrid_coefficients, min_len=1, allow_path=False)
+        ak_arr, bk_arr = _parse_hybrid_coeffs(
+            hybrid_coefficients, min_len=1, allow_path=False, expected_half_levels=expected_half
+        )
     elif ak is not None or bk is not None:
         if ak is None or bk is None:
             raise ValueError("both ak and bk must be provided for hybrid coordinates")
         ak_arr = np.asarray(ak, dtype=np.float64).reshape(-1)
         bk_arr = np.asarray(bk, dtype=np.float64).reshape(-1)
-    elif reference_da is not None and "GRIB_pv" in reference_da.attrs:
-        ak_arr, bk_arr = _coefficients_from_grib_pv(reference_da.attrs["GRIB_pv"])
-    elif dataset is not None and "GRIB_pv" in dataset.attrs:
-        ak_arr, bk_arr = _coefficients_from_grib_pv(dataset.attrs["GRIB_pv"])
-    elif dataset is not None and ("hyai" in dataset and "hybi" in dataset or "a" in dataset and "b" in dataset):
-        ak_arr, bk_arr = _parse_hybrid_coeffs(dataset, min_len=0, allow_path=False)
     else:
-        raise ValueError("hybrid vertical coordinate requires ak and bk (or hybrid_coefficients / GRIB_pv)")
+        resolved = _resolve_hybrid_coeffs_from_context(
+            reference_da,
+            dataset=dataset,
+            expected_half_levels=expected_half,
+        )
+        if resolved is None:
+            raise ValueError("hybrid vertical coordinate requires ak and bk (or hybrid_coefficients / GRIB_pv / CF formula_terms)")
+        ak_arr, bk_arr = resolved
 
     sp_obj = sp if sp is not None else surface_pressure
     if sp_obj is None and dataset is not None:
-        if "sp" in dataset:
-            sp_obj = dataset["sp"]
-        elif "lnsp" in dataset:
-            sp_obj = dataset["lnsp"]
+        sp_obj = _find_surface_pressure_in_dataset(dataset, vertical_dim=vert_dim)
     if sp_obj is None:
         raise ValueError("hybrid vertical coordinate requires surface pressure `sp`")
 
@@ -523,6 +523,10 @@ def _align_sp_array(
         else:
             arr = sub_obj.values
         sp_vals = np.exp(arr) if is_lnsp else np.asarray(arr)
+        if not is_lnsp:
+            scale = _pressure_unit_scale_to_pa(getattr(sp_obj, "attrs", {}).get("units"))
+            if scale is not None and scale != 1.0:
+                sp_vals = sp_vals * scale
         if len(batch_dims) > 1 and sp_vals.ndim > len(horiz_dims):
             sp_vals = sp_vals.reshape((_prod(batch_shape),) + sp_vals.shape[len(batch_dims) :])
     assert sp_vals is not None
@@ -1684,17 +1688,15 @@ def sample_trajectories(
 
         sp_has_time = is_dataarray(sp_obj) and time_dim in sp_obj.dims
         if sp_obj is None and is_dataset(data):
-            if "sp" in data and time_dim in data["sp"].dims:
-                sp_obj = data["sp"]
-                sp_has_time = True
-            elif "lnsp" in data and time_dim in data["lnsp"].dims:
-                sp_obj = data["lnsp"]
+            cand_sp = _find_surface_pressure_in_dataset(data)
+            if cand_sp is not None and time_dim in cand_sp.dims:
+                sp_obj = cand_sp
                 sp_has_time = True
 
         if is_dataset(data):
             assert selected is not None
             keep_vars = list(selected)
-            for aux in ("sp", "lnsp", "hyai", "hybi", "a", "b"):
+            for aux in sorted(_hybrid_aux_var_names(data)):
                 if aux in data.data_vars and aux not in keep_vars:
                     keep_vars.append(aux)
             sub_data = data[keep_vars]
