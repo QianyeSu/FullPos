@@ -17,16 +17,81 @@ use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, borrow_1d_or_2d, borrow_2d_c, borrow_float_1d, borrow_float_2d_c,
     borrow_float_2d_c_checked, borrow_float_nd_c, borrow_opt_2d_c_checked,
-    borrow_opt_float_2d_c_checked, check_shape_2d, extract_mapping_items, extract_opt_f64,
-    into_c_pyarray2, into_pyarray1, into_pyarray_float_1d, into_pyarray_float_2d,
-    into_pyarray_float_dyn, is_auto_str, is_f32_ndarray, is_f32_ndim, unknown_key_err, value_err,
-    Buf1D, Buf1Or2D, Buf2D, FloatBuf1D, FloatBuf2D, FloatSlice, OwnedFloatVec,
+    borrow_opt_float_2d_c_checked, check_shape_2d, dispatch_f32_f64, dispatch_float_2pair,
+    dispatch_float_2vec, dispatch_float_vec, extract_mapping_items, extract_opt_1d_f64,
+    extract_opt_f64, extract_opt_float_1d, into_c_pyarray2, into_pyarray1, into_pyarray_float_1d,
+    into_pyarray_float_2d, into_pyarray_float_dyn, is_auto_str, is_f32_ndarray, is_f32_ndim,
+    unknown_key_err, value_err, Buf1D, Buf1Or2D, Buf2D, FfiFloat, FloatBuf1D, FloatBuf2D,
+    FloatSlice, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
 // ===========================================================================
 // Out-of-line Validation & Marshaling Helpers
 // ===========================================================================
+
+trait FloatCast: FfiFloat {
+    fn from_slice<'a>(s: FloatSlice<'a>) -> &'a [Self];
+    fn into_owned(v: Vec<Self>) -> OwnedFloatVec;
+
+    #[inline]
+    fn from_1d<'a>(b: &'a FloatBuf1D<'_>) -> &'a [Self] {
+        Self::from_slice(b.as_slice())
+    }
+
+    #[inline]
+    fn from_2d<'a>(b: &'a FloatBuf2D<'_>) -> &'a [Self] {
+        Self::from_slice(b.as_slice())
+    }
+
+    #[inline]
+    fn opt_1d<'a>(b: &'a Option<FloatBuf1D<'_>>) -> Option<&'a [Self]> {
+        b.as_ref().map(Self::from_1d)
+    }
+
+    #[inline]
+    fn opt_2d<'a>(b: &'a Option<FloatBuf2D<'_>>) -> Option<&'a [Self]> {
+        b.as_ref().map(Self::from_2d)
+    }
+}
+
+impl FloatCast for f32 {
+    #[inline]
+    fn from_slice<'a>(s: FloatSlice<'a>) -> &'a [Self] {
+        s.as_f32()
+    }
+
+    #[inline]
+    fn into_owned(v: Vec<Self>) -> OwnedFloatVec {
+        OwnedFloatVec::F32(v)
+    }
+}
+
+impl FloatCast for f64 {
+    #[inline]
+    fn from_slice<'a>(s: FloatSlice<'a>) -> &'a [Self] {
+        s.as_f64()
+    }
+
+    #[inline]
+    fn into_owned(v: Vec<Self>) -> OwnedFloatVec {
+        OwnedFloatVec::F64(v)
+    }
+}
+
+#[inline(never)]
+fn extract_hybrid_3<'py>(
+    py: Python<'py>,
+    ak: &Bound<'py, PyAny>,
+    bk: &Bound<'py, PyAny>,
+    ps: &Bound<'py, PyAny>,
+) -> PyResult<(Buf1D<'py, f64>, Buf1D<'py, f64>, Buf1D<'py, f64>)> {
+    Ok((
+        borrow_1d::<f64>(py, ak, "ak", "float64")?,
+        borrow_1d::<f64>(py, bk, "bk", "float64")?,
+        borrow_1d::<f64>(py, ps, "ps", "float64")?,
+    ))
+}
 
 #[inline(never)]
 fn extract_hybrid_4<'py>(
@@ -42,12 +107,32 @@ fn extract_hybrid_4<'py>(
     Buf1D<'py, f64>,
     Buf1D<'py, f64>,
 )> {
-    Ok((
-        borrow_1d::<f64>(py, ak, "ak", "float64")?,
-        borrow_1d::<f64>(py, bk, "bk", "float64")?,
-        borrow_1d::<f64>(py, ps, "ps", "float64")?,
-        borrow_1d::<f64>(py, fourth, fourth_name, "float64")?,
-    ))
+    let (ak_b, bk_b, ps_b) = extract_hybrid_3(py, ak, bk, ps)?;
+    let fourth_b = borrow_1d::<f64>(py, fourth, fourth_name, "float64")?;
+    Ok((ak_b, bk_b, ps_b, fourth_b))
+}
+
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn extract_hybrid_targets<'py>(
+    py: Python<'py>,
+    ak: &Bound<'py, PyAny>,
+    bk: &Bound<'py, PyAny>,
+    ps: &Bound<'py, PyAny>,
+    target_ak: &Bound<'py, PyAny>,
+    target_bk: &Bound<'py, PyAny>,
+) -> PyResult<(
+    Buf1D<'py, f64>,
+    Buf1D<'py, f64>,
+    Buf1D<'py, f64>,
+    Buf1D<'py, f64>,
+    Buf1D<'py, f64>,
+    usize,
+)> {
+    let (ak_b, bk_b, ps_b, tak_b) = extract_hybrid_4(py, ak, bk, ps, target_ak, "target_ak")?;
+    let tbk_b = borrow_1d::<f64>(py, target_bk, "target_bk", "float64")?;
+    let nout = require_target_hybrid_nout(tak_b.as_slice())?;
+    Ok((ak_b, bk_b, ps_b, tak_b, tbk_b, nout))
 }
 
 #[inline(never)]
@@ -63,37 +148,9 @@ fn extract_column_targets<'py>(
     Buf1D<'py, f64>,
     Buf2D<'py, f64>,
 )> {
-    Ok((
-        borrow_1d::<f64>(py, ak, "ak", "float64")?,
-        borrow_1d::<f64>(py, bk, "bk", "float64")?,
-        borrow_1d::<f64>(py, ps, "ps", "float64")?,
-        borrow_2d_c::<f64>(py, targets, "targets", "float64")?,
-    ))
-}
-
-#[inline(never)]
-fn extract_opt_1d_f64<'py>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    name: &str,
-) -> PyResult<Option<Buf1D<'py, f64>>> {
-    match obj.filter(|o| !o.is_none()) {
-        Some(o) => Ok(Some(borrow_1d::<f64>(py, o, name, "float64")?)),
-        None => Ok(None),
-    }
-}
-
-#[inline(never)]
-fn extract_opt_float_1d<'py>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    name: &str,
-    use_f32: bool,
-) -> PyResult<Option<FloatBuf1D<'py>>> {
-    match obj.filter(|o| !o.is_none()) {
-        Some(o) => Ok(Some(borrow_float_1d(py, o, name, use_f32)?)),
-        None => Ok(None),
-    }
+    let (ak_b, bk_b, ps_b) = extract_hybrid_3(py, ak, bk, ps)?;
+    let tgt_b = borrow_2d_c::<f64>(py, targets, "targets", "float64")?;
+    Ok((ak_b, bk_b, ps_b, tgt_b))
 }
 
 #[inline(never)]
@@ -113,11 +170,30 @@ fn extract_hybrid_args<'py>(
     let ps_obj = ps
         .filter(|o| !o.is_none())
         .ok_or_else(|| value_err(format!("{fn_name} requires ak, bk, and ps together")))?;
-    Ok((
-        borrow_1d::<f64>(py, ak_obj, "ak", "float64")?,
-        borrow_1d::<f64>(py, bk_obj, "bk", "float64")?,
-        borrow_1d::<f64>(py, ps_obj, "ps", "float64")?,
-    ))
+    extract_hybrid_3(py, ak_obj, bk_obj, ps_obj)
+}
+
+#[inline(never)]
+fn borrow_2d_uv_with<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    use_f32: bool,
+) -> PyResult<(FloatBuf2D<'py>, FloatBuf2D<'py>, usize, usize)> {
+    let u_b = borrow_float_2d_c(py, u, "u", use_f32)?;
+    let (ncol, nlev) = u_b.shape();
+    let v_b = borrow_float_2d_c_checked(py, v, "v", (ncol, nlev), use_f32)?;
+    Ok((u_b, v_b, ncol, nlev))
+}
+
+#[inline(never)]
+fn borrow_2d_uv<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+) -> PyResult<(FloatBuf2D<'py>, FloatBuf2D<'py>, usize, usize)> {
+    let use_f32 = is_f32_ndim(py, u, 2) && is_f32_ndim(py, v, 2);
+    borrow_2d_uv_with(py, u, v, use_f32)
 }
 
 #[inline(never)]
@@ -208,23 +284,13 @@ fn is_f32_opt_ndim(py: Python<'_>, obj: Option<&Bound<'_, PyAny>>, ndim: usize) 
 }
 
 #[inline]
-fn opt_1d_f32<'a>(buf: &'a Option<FloatBuf1D<'_>>) -> Option<&'a [f32]> {
-    buf.as_ref().map(|b| b.as_slice().as_f32())
+fn all_f32_ndim(py: Python<'_>, objs: &[&Bound<'_, PyAny>], ndim: usize) -> bool {
+    objs.iter().all(|o| is_f32_ndim(py, o, ndim))
 }
 
 #[inline]
-fn opt_1d_f64<'a>(buf: &'a Option<FloatBuf1D<'_>>) -> Option<&'a [f64]> {
-    buf.as_ref().map(|b| b.as_slice().as_f64())
-}
-
-#[inline]
-fn opt_2d_f32<'a>(buf: &'a Option<FloatBuf2D<'_>>) -> Option<&'a [f32]> {
-    buf.as_ref().map(|b| b.as_slice().as_f32())
-}
-
-#[inline]
-fn opt_2d_f64<'a>(buf: &'a Option<FloatBuf2D<'_>>) -> Option<&'a [f64]> {
-    buf.as_ref().map(|b| b.as_slice().as_f64())
+fn all_f32_opt_ndim(py: Python<'_>, objs: &[Option<&Bound<'_, PyAny>>], ndim: usize) -> bool {
+    objs.iter().all(|o| is_f32_opt_ndim(py, *o, ndim))
 }
 
 #[inline(never)]
@@ -241,25 +307,22 @@ fn pack_float_pair<'py>(
 }
 
 #[inline(never)]
-fn pack_srh_triple<'py>(
+fn pack_srh_res<'py, T: FfiFloat>(
     py: Python<'py>,
-    triple: (OwnedFloatVec, OwnedFloatVec, OwnedFloatVec),
+    r: fullpos_vertical::SrhResult<T>,
 ) -> (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>) {
     (
-        into_pyarray_float_1d(py, triple.0),
-        into_pyarray_float_1d(py, triple.1),
-        into_pyarray_float_1d(py, triple.2),
+        into_pyarray1(py, r.srh),
+        into_pyarray1(py, r.storm_u),
+        into_pyarray1(py, r.storm_v),
     )
 }
 
 #[allow(clippy::type_complexity)]
 #[inline(never)]
-fn pack_tropopause_tuple<'py>(
+fn pack_tropopause_res<'py, T: FfiFloat>(
     py: Python<'py>,
-    level_index: Vec<i32>,
-    pressure: OwnedFloatVec,
-    temperature: OwnedFloatVec,
-    geopotential: Option<OwnedFloatVec>,
+    r: fullpos_vertical::TropopauseResult<T>,
 ) -> (
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -267,27 +330,18 @@ fn pack_tropopause_tuple<'py>(
     Option<Bound<'py, PyAny>>,
 ) {
     (
-        into_pyarray1(py, level_index),
-        into_pyarray_float_1d(py, pressure),
-        into_pyarray_float_1d(py, temperature),
-        geopotential.map(|g| into_pyarray_float_1d(py, g)),
+        into_pyarray1(py, r.level_index),
+        into_pyarray1(py, r.pressure),
+        into_pyarray1(py, r.temperature),
+        r.geopotential.map(|g| into_pyarray1(py, g)),
     )
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 #[inline(never)]
-fn pack_cape_tuple<'py>(
+fn pack_cape_res<'py, T: FfiFloat>(
     py: Python<'py>,
-    cape: OwnedFloatVec,
-    cin: OwnedFloatVec,
-    lcl_level: Vec<i32>,
-    lfc_level: Vec<i32>,
-    el_level: Vec<i32>,
-    lcl_pressure: OwnedFloatVec,
-    lfc_pressure: OwnedFloatVec,
-    el_pressure: OwnedFloatVec,
-    tcvs: OwnedFloatVec,
-    mlcape: OwnedFloatVec,
+    r: fullpos_vertical::CapeCinResult<T>,
 ) -> (
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -301,126 +355,92 @@ fn pack_cape_tuple<'py>(
     Bound<'py, PyAny>,
 ) {
     (
-        into_pyarray_float_1d(py, cape),
-        into_pyarray_float_1d(py, cin),
-        into_pyarray1(py, lcl_level),
-        into_pyarray1(py, lfc_level),
-        into_pyarray1(py, el_level),
-        into_pyarray_float_1d(py, lcl_pressure),
-        into_pyarray_float_1d(py, lfc_pressure),
-        into_pyarray_float_1d(py, el_pressure),
-        into_pyarray_float_1d(py, tcvs),
-        into_pyarray_float_1d(py, mlcape),
+        into_pyarray1(py, r.cape),
+        into_pyarray1(py, r.cin),
+        into_pyarray1(py, r.lcl_level),
+        into_pyarray1(py, r.lfc_level),
+        into_pyarray1(py, r.el_level),
+        into_pyarray1(py, r.lcl_pressure),
+        into_pyarray1(py, r.lfc_pressure),
+        into_pyarray1(py, r.el_pressure),
+        into_pyarray1(py, r.tcvs),
+        into_pyarray1(py, r.mlcape),
     )
 }
 
-macro_rules! dispatch_float_vec {
-    ($py:expr, $slice:expr, |$s:ident| $kernel:expr) => {
-        match $slice {
-            FloatSlice::F32($s) => {
-                OwnedFloatVec::F32(detach_scoped($py, || $kernel).map_err(error_to_py)?)
-            }
-            FloatSlice::F64($s) => {
-                OwnedFloatVec::F64(detach_scoped($py, || $kernel).map_err(error_to_py)?)
-            }
+macro_rules! call_tc {
+    ($tc_opt:expr, $with_tc:path, $without_tc:path, ($($arg:expr),* $(,)?)) => {
+        match $tc_opt {
+            Some(tc) => $with_tc($($arg,)* tc),
+            None => $without_tc($($arg),*),
         }
+    };
+    (detach $py:expr, $tc_opt:expr, $with_tc:path, $without_tc:path, ($($arg:expr),* $(,)?)) => {
+        detach_scoped($py, || call_tc!($tc_opt, $with_tc, $without_tc, ($($arg),*)))
+            .map_err(error_to_py)?
     };
 }
 
-macro_rules! dispatch_float_2vec {
-    ($py:expr, $s1:expr, $s2:expr, |$a:ident, $b:ident| $kernel:expr) => {
-        match ($s1, $s2) {
-            (FloatSlice::F32($a), FloatSlice::F32($b)) => {
-                OwnedFloatVec::F32(detach_scoped($py, || $kernel).map_err(error_to_py)?)
-            }
-            (FloatSlice::F64($a), FloatSlice::F64($b)) => {
-                OwnedFloatVec::F64(detach_scoped($py, || $kernel).map_err(error_to_py)?)
-            }
-            _ => unreachable!("mismatched float buffer precision"),
-        }
-    };
+macro_rules! pp_scalar_body {
+    (
+        $py:expr, $input:expr, $input_name:expr, $ak:expr, $bk:expr, $ps:expr, $levels:expr,
+        |$v_s:ident, $ncol:ident, $nlev:ident, $ak_s:ident, $bk_s:ident, $ps_s:ident, $lv_s:ident| $kernel:expr
+    ) => {{
+        let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4($py, $ak, $bk, $ps, $levels, "levels")?;
+        let ($ak_s, $bk_s, $ps_s, $lv_s) = (
+            ak_b.as_slice(),
+            bk_b.as_slice(),
+            ps_b.as_slice(),
+            lv_b.as_slice(),
+        );
+        let nout = $lv_s.len();
+        let v_b = borrow_float_2d_c($py, $input, $input_name, is_f32_ndim($py, $input, 2))?;
+        let ($ncol, $nlev) = v_b.shape();
+        let out = dispatch_float_vec!($py, v_b.as_slice(), |$v_s| $kernel);
+        into_pyarray_float_2d($py, out, $ncol, nout)
+    }};
 }
 
-macro_rules! dispatch_float_2pair {
-    ($py:expr, $s1:expr, $s2:expr, |$a:ident, $b:ident| $kernel:expr) => {
-        match ($s1, $s2) {
-            (FloatSlice::F32($a), FloatSlice::F32($b)) => {
-                let (o1, o2) = detach_scoped($py, || $kernel).map_err(error_to_py)?;
-                (OwnedFloatVec::F32(o1), OwnedFloatVec::F32(o2))
-            }
-            (FloatSlice::F64($a), FloatSlice::F64($b)) => {
-                let (o1, o2) = detach_scoped($py, || $kernel).map_err(error_to_py)?;
-                (OwnedFloatVec::F64(o1), OwnedFloatVec::F64(o2))
-            }
-            _ => unreachable!("mismatched float buffer precision"),
-        }
-    };
+macro_rules! column_pp_scalar_body {
+    (
+        $py:expr, $input:expr, $input_name:expr, $ak:expr, $bk:expr, $ps:expr, $targets:expr,
+        |$v_s:ident, $ncol:ident, $nlev:ident, $nout:ident, $ak_s:ident, $bk_s:ident, $ps_s:ident, $tgt_s:ident| $kernel:expr
+    ) => {{
+        let (ak_b, bk_b, ps_b, tgt_b) = extract_column_targets($py, $ak, $bk, $ps, $targets)?;
+        let (tncol, $nout) = tgt_b.shape();
+        let ($ak_s, $bk_s, $ps_s, $tgt_s) = (
+            ak_b.as_slice(),
+            bk_b.as_slice(),
+            ps_b.as_slice(),
+            tgt_b.as_slice(),
+        );
+        let v_b = borrow_float_2d_c($py, $input, $input_name, is_f32_ndim($py, $input, 2))?;
+        let ($ncol, $nlev) = v_b.shape();
+        check_targets_ncol(tncol, $ncol, $input_name)?;
+        let out = dispatch_float_vec!($py, v_b.as_slice(), |$v_s| $kernel);
+        into_pyarray_float_2d($py, out, $ncol, $nout)
+    }};
 }
 
-macro_rules! dispatch_trop_result {
-    ($py:expr, $use_f32:expr, $t_b:expr, $q_b:expr, |$t_s:ident, $q_s:ident| $kernel:expr) => {
-        if $use_f32 {
-            let $t_s = $t_b.as_slice().as_f32();
-            let $q_s = opt_2d_f32(&$q_b);
-            let r = detach_scoped($py, || $kernel).map_err(error_to_py)?;
-            (
-                r.level_index,
-                OwnedFloatVec::F32(r.pressure),
-                OwnedFloatVec::F32(r.temperature),
-                r.geopotential.map(OwnedFloatVec::F32),
-            )
-        } else {
-            let $t_s = $t_b.as_slice().as_f64();
-            let $q_s = opt_2d_f64(&$q_b);
-            let r = detach_scoped($py, || $kernel).map_err(error_to_py)?;
-            (
-                r.level_index,
-                OwnedFloatVec::F64(r.pressure),
-                OwnedFloatVec::F64(r.temperature),
-                r.geopotential.map(OwnedFloatVec::F64),
-            )
-        }
-    };
-}
-
-macro_rules! dispatch_cape_result {
-    ($py:expr, $use_f32:expr, $t_b:expr, $q_b:expr, |$t_s:ident, $q_s:ident| $kernel:expr) => {
-        if $use_f32 {
-            let $t_s = $t_b.as_slice().as_f32();
-            let $q_s = $q_b.as_slice().as_f32();
-            let r = detach_scoped($py, || $kernel).map_err(error_to_py)?;
-            pack_cape_tuple(
-                $py,
-                OwnedFloatVec::F32(r.cape),
-                OwnedFloatVec::F32(r.cin),
-                r.lcl_level,
-                r.lfc_level,
-                r.el_level,
-                OwnedFloatVec::F32(r.lcl_pressure),
-                OwnedFloatVec::F32(r.lfc_pressure),
-                OwnedFloatVec::F32(r.el_pressure),
-                OwnedFloatVec::F32(r.tcvs),
-                OwnedFloatVec::F32(r.mlcape),
-            )
-        } else {
-            let $t_s = $t_b.as_slice().as_f64();
-            let $q_s = $q_b.as_slice().as_f64();
-            let r = detach_scoped($py, || $kernel).map_err(error_to_py)?;
-            pack_cape_tuple(
-                $py,
-                OwnedFloatVec::F64(r.cape),
-                OwnedFloatVec::F64(r.cin),
-                r.lcl_level,
-                r.lfc_level,
-                r.el_level,
-                OwnedFloatVec::F64(r.lcl_pressure),
-                OwnedFloatVec::F64(r.lfc_pressure),
-                OwnedFloatVec::F64(r.el_pressure),
-                OwnedFloatVec::F64(r.tcvs),
-                OwnedFloatVec::F64(r.mlcape),
-            )
-        }
-    };
+macro_rules! hybrid_pp_scalar_body {
+    (
+        $py:expr, $input:expr, $ak:expr, $bk:expr, $ps:expr, $tak:expr, $tbk:expr,
+        |$v_s:ident, $ncol:ident, $nlev:ident, $ak_s:ident, $bk_s:ident, $ps_s:ident, $tak_s:ident, $tbk_s:ident| $kernel:expr
+    ) => {{
+        let (ak_b, bk_b, ps_b, tak_b, tbk_b, nout) =
+            extract_hybrid_targets($py, $ak, $bk, $ps, $tak, $tbk)?;
+        let ($ak_s, $bk_s, $ps_s, $tak_s, $tbk_s) = (
+            ak_b.as_slice(),
+            bk_b.as_slice(),
+            ps_b.as_slice(),
+            tak_b.as_slice(),
+            tbk_b.as_slice(),
+        );
+        let v_b = borrow_float_2d_c($py, $input, "values", is_f32_ndim($py, $input, 2))?;
+        let ($ncol, $nlev) = v_b.shape();
+        let out = dispatch_float_vec!($py, v_b.as_slice(), |$v_s| $kernel);
+        into_pyarray_float_2d($py, out, $ncol, nout)
+    }};
 }
 
 // ===========================================================================
@@ -438,20 +458,18 @@ fn pressure_ppq<'py>(
     ps: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
-    let (ak_s, bk_s, ps_s, lv_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        lv_b.as_slice(),
-    );
-    let nout = lv_s.len();
-    let v_b = borrow_float_2d_c(py, values, "values", is_f32_ndim(py, values, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| {
-        fullpos_vertical::pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    pp_scalar_body!(
+        py,
+        values,
+        "values",
+        ak,
+        bk,
+        ps,
+        levels,
+        |v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s| {
+            fullpos_vertical::pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
+        }
+    )
 }
 
 /// Interpolate temperature `(ncol, nlev)` to constant pressure levels with OpenIFS `PPT`.
@@ -468,25 +486,23 @@ fn pressure_ppt<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
-    let (ak_s, bk_s, ps_s, lv_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        lv_b.as_slice(),
-    );
-    let nout = lv_s.len();
-    let v_b = borrow_float_2d_c(py, values, "values", is_f32_ndim(py, values, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| match tc_opt.as_ref() {
-        Some(tc) => {
-            fullpos_vertical::pressure_ppt_with_constants(
-                v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, tc,
+    pp_scalar_body!(
+        py,
+        values,
+        "values",
+        ak,
+        bk,
+        ps,
+        levels,
+        |v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s| {
+            call_tc!(
+                tc_opt.as_ref(),
+                fullpos_vertical::pressure_ppt_with_constants,
+                fullpos_vertical::pressure_ppt,
+                (v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
             )
         }
-        None => fullpos_vertical::pressure_ppt(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s),
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    )
 }
 
 /// Interpolate `(u, v)` winds `(ncol, nlev)` to constant pressure levels with OpenIFS `PPUV`.
@@ -508,15 +524,11 @@ fn pressure_ppuv<'py>(
         ps_b.as_slice(),
         lv_b.as_slice(),
     );
-    let nout = lv_s.len();
-    let use_f32 = is_f32_ndim(py, u, 2) && is_f32_ndim(py, v, 2);
-    let u_b = borrow_float_2d_c(py, u, "u", use_f32)?;
-    let (ncol, nlev) = u_b.shape();
-    let v_b = borrow_float_2d_c_checked(py, v, "v", (ncol, nlev), use_f32)?;
+    let (u_b, v_b, ncol, nlev) = borrow_2d_uv(py, u, v)?;
     let pair = dispatch_float_2pair!(py, u_b.as_slice(), v_b.as_slice(), |u_s, v_s| {
         fullpos_vertical::pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
     });
-    pack_float_pair(py, pair, ncol, nout)
+    pack_float_pair(py, pair, ncol, lv_s.len())
 }
 
 /// Interpolate `(T, U, V, Q)` to per-column target pressures with OpenIFS CY49R1 `APACHE`.
@@ -565,10 +577,7 @@ fn apache_pressure_interpolate<'py>(
     );
     let tps_s = tps_b.as_ref().map(Buf1D::as_slice);
 
-    let use_f32 = is_f32_ndim(py, t, 2)
-        && is_f32_ndim(py, u, 2)
-        && is_f32_ndim(py, v, 2)
-        && is_f32_ndim(py, q, 2);
+    let use_f32 = all_f32_ndim(py, &[t, u, v, q], 2);
     let t_b = borrow_float_2d_c(py, t, "t", use_f32)?;
     let (ncol, nlev) = t_b.shape();
     let u_b = borrow_float_2d_c_checked(py, u, "u", (ncol, nlev), use_f32)?;
@@ -576,15 +585,19 @@ fn apache_pressure_interpolate<'py>(
     let q_b = borrow_float_2d_c_checked(py, q, "q", (ncol, nlev), use_f32)?;
     check_targets_ncol(tncol, ncol, "t")?;
 
-    let (to, uo, vo, qo) = if use_f32 {
+    let (to, uo, vo, qo) = dispatch_f32_f64!(use_f32, |T| {
         let (t_s, u_s, v_s, q_s) = (
-            t_b.as_slice().as_f32(),
-            u_b.as_slice().as_f32(),
-            v_b.as_slice().as_f32(),
-            q_b.as_slice().as_f32(),
+            T::from_2d(&t_b),
+            T::from_2d(&u_b),
+            T::from_2d(&v_b),
+            T::from_2d(&q_b),
         );
-        let res = detach_scoped(py, || match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::apache_pressure_interpolate_with_constants(
+        let res = call_tc!(
+            detach py,
+            tc_opt.as_ref(),
+            fullpos_vertical::apache_pressure_interpolate_with_constants,
+            fullpos_vertical::apache_pressure_interpolate,
+            (
                 ncol,
                 nlev,
                 nout,
@@ -598,79 +611,15 @@ fn apache_pressure_interpolate<'py>(
                 tgt_s,
                 tps_s,
                 effective_lescale,
-                tc,
-            ),
-            None => fullpos_vertical::apache_pressure_interpolate(
-                ncol,
-                nlev,
-                nout,
-                t_s,
-                u_s,
-                v_s,
-                q_s,
-                ak_s,
-                bk_s,
-                ps_s,
-                tgt_s,
-                tps_s,
-                effective_lescale,
-            ),
-        })
-        .map_err(error_to_py)?;
-        (
-            OwnedFloatVec::F32(res.temperature),
-            OwnedFloatVec::F32(res.u),
-            OwnedFloatVec::F32(res.v),
-            OwnedFloatVec::F32(res.q),
-        )
-    } else {
-        let (t_s, u_s, v_s, q_s) = (
-            t_b.as_slice().as_f64(),
-            u_b.as_slice().as_f64(),
-            v_b.as_slice().as_f64(),
-            q_b.as_slice().as_f64(),
+            )
         );
-        let res = detach_scoped(py, || match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::apache_pressure_interpolate_with_constants(
-                ncol,
-                nlev,
-                nout,
-                t_s,
-                u_s,
-                v_s,
-                q_s,
-                ak_s,
-                bk_s,
-                ps_s,
-                tgt_s,
-                tps_s,
-                effective_lescale,
-                tc,
-            ),
-            None => fullpos_vertical::apache_pressure_interpolate(
-                ncol,
-                nlev,
-                nout,
-                t_s,
-                u_s,
-                v_s,
-                q_s,
-                ak_s,
-                bk_s,
-                ps_s,
-                tgt_s,
-                tps_s,
-                effective_lescale,
-            ),
-        })
-        .map_err(error_to_py)?;
         (
-            OwnedFloatVec::F64(res.temperature),
-            OwnedFloatVec::F64(res.u),
-            OwnedFloatVec::F64(res.v),
-            OwnedFloatVec::F64(res.q),
+            T::into_owned(res.temperature),
+            T::into_owned(res.u),
+            T::into_owned(res.v),
+            T::into_owned(res.q),
         )
-    };
+    });
     Ok((
         into_pyarray_float_2d(py, to, ncol, nout)?,
         into_pyarray_float_2d(py, uo, ncol, nout)?,
@@ -690,21 +639,18 @@ fn column_pressure_ppq<'py>(
     ps: &Bound<'py, PyAny>,
     targets: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (ak_b, bk_b, ps_b, tgt_b) = extract_column_targets(py, ak, bk, ps, targets)?;
-    let (tncol, nout) = tgt_b.shape();
-    let (ak_s, bk_s, ps_s, tgt_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        tgt_b.as_slice(),
-    );
-    let v_b = borrow_float_2d_c(py, values, "values", is_f32_ndim(py, values, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    check_targets_ncol(tncol, ncol, "values")?;
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| {
-        fullpos_vertical::column_pressure_ppq(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    column_pp_scalar_body!(
+        py,
+        values,
+        "values",
+        ak,
+        bk,
+        ps,
+        targets,
+        |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
+            fullpos_vertical::column_pressure_ppq(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+        }
+    )
 }
 
 /// Interpolate temperature `(ncol, nlev)` to per-column target pressures with OpenIFS `PPT`.
@@ -721,25 +667,23 @@ fn column_pressure_ppt<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let (ak_b, bk_b, ps_b, tgt_b) = extract_column_targets(py, ak, bk, ps, targets)?;
-    let (tncol, nout) = tgt_b.shape();
-    let (ak_s, bk_s, ps_s, tgt_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        tgt_b.as_slice(),
-    );
-    let v_b = borrow_float_2d_c(py, values, "values", is_f32_ndim(py, values, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    check_targets_ncol(tncol, ncol, "values")?;
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| match tc_opt.as_ref() {
-        Some(tc) => fullpos_vertical::column_pressure_ppt_with_constants(
-            v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s, tc,
-        ),
-        None =>
-            fullpos_vertical::column_pressure_ppt(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s,),
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    column_pp_scalar_body!(
+        py,
+        values,
+        "values",
+        ak,
+        bk,
+        ps,
+        targets,
+        |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
+            call_tc!(
+                tc_opt.as_ref(),
+                fullpos_vertical::column_pressure_ppt_with_constants,
+                fullpos_vertical::column_pressure_ppt,
+                (v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+            )
+        }
+    )
 }
 
 /// Interpolate `(u, v)` winds `(ncol, nlev)` to per-column target pressures with OpenIFS `PPUV`.
@@ -762,10 +706,7 @@ fn column_pressure_ppuv<'py>(
         ps_b.as_slice(),
         tgt_b.as_slice(),
     );
-    let use_f32 = is_f32_ndim(py, u, 2) && is_f32_ndim(py, v, 2);
-    let u_b = borrow_float_2d_c(py, u, "u", use_f32)?;
-    let (ncol, nlev) = u_b.shape();
-    let v_b = borrow_float_2d_c_checked(py, v, "v", (ncol, nlev), use_f32)?;
+    let (u_b, v_b, ncol, nlev) = borrow_2d_uv(py, u, v)?;
     check_targets_ncol(tncol, ncol, "u")?;
     let pair = dispatch_float_2pair!(py, u_b.as_slice(), v_b.as_slice(), |u_s, v_s| {
         fullpos_vertical::column_pressure_ppuv(u_s, v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
@@ -785,22 +726,18 @@ fn hybrid_pressure_ppq<'py>(
     target_ak: &Bound<'py, PyAny>,
     target_bk: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (ak_b, bk_b, ps_b, tak_b) = extract_hybrid_4(py, ak, bk, ps, target_ak, "target_ak")?;
-    let tbk_b = borrow_1d::<f64>(py, target_bk, "target_bk", "float64")?;
-    let (ak_s, bk_s, ps_s, tak_s, tbk_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        tak_b.as_slice(),
-        tbk_b.as_slice(),
-    );
-    let nout = require_target_hybrid_nout(tak_s)?;
-    let v_b = borrow_float_2d_c(py, values, "values", is_f32_ndim(py, values, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| {
-        fullpos_vertical::hybrid_pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    hybrid_pp_scalar_body!(
+        py,
+        values,
+        ak,
+        bk,
+        ps,
+        target_ak,
+        target_bk,
+        |v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s| {
+            fullpos_vertical::hybrid_pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
+        }
+    )
 }
 
 /// Interpolate temperature `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` with `PPT`.
@@ -818,26 +755,23 @@ fn hybrid_pressure_ppt<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let (ak_b, bk_b, ps_b, tak_b) = extract_hybrid_4(py, ak, bk, ps, target_ak, "target_ak")?;
-    let tbk_b = borrow_1d::<f64>(py, target_bk, "target_bk", "float64")?;
-    let (ak_s, bk_s, ps_s, tak_s, tbk_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        tak_b.as_slice(),
-        tbk_b.as_slice(),
-    );
-    let nout = require_target_hybrid_nout(tak_s)?;
-    let v_b = borrow_float_2d_c(py, values, "values", is_f32_ndim(py, values, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| match tc_opt.as_ref() {
-        Some(tc) => fullpos_vertical::hybrid_pressure_ppt_with_constants(
-            v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s, tc,
-        ),
-        None =>
-            fullpos_vertical::hybrid_pressure_ppt(v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s,),
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    hybrid_pp_scalar_body!(
+        py,
+        values,
+        ak,
+        bk,
+        ps,
+        target_ak,
+        target_bk,
+        |v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s| {
+            call_tc!(
+                tc_opt.as_ref(),
+                fullpos_vertical::hybrid_pressure_ppt_with_constants,
+                fullpos_vertical::hybrid_pressure_ppt,
+                (v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
+            )
+        }
+    )
 }
 
 /// Interpolate `(u, v)` winds `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` with `PPUV`.
@@ -853,8 +787,8 @@ fn hybrid_pressure_ppuv<'py>(
     target_ak: &Bound<'py, PyAny>,
     target_bk: &Bound<'py, PyAny>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let (ak_b, bk_b, ps_b, tak_b) = extract_hybrid_4(py, ak, bk, ps, target_ak, "target_ak")?;
-    let tbk_b = borrow_1d::<f64>(py, target_bk, "target_bk", "float64")?;
+    let (ak_b, bk_b, ps_b, tak_b, tbk_b, nout) =
+        extract_hybrid_targets(py, ak, bk, ps, target_ak, target_bk)?;
     let (ak_s, bk_s, ps_s, tak_s, tbk_s) = (
         ak_b.as_slice(),
         bk_b.as_slice(),
@@ -862,11 +796,7 @@ fn hybrid_pressure_ppuv<'py>(
         tak_b.as_slice(),
         tbk_b.as_slice(),
     );
-    let nout = require_target_hybrid_nout(tak_s)?;
-    let use_f32 = is_f32_ndim(py, u, 2) && is_f32_ndim(py, v, 2);
-    let u_b = borrow_float_2d_c(py, u, "u", use_f32)?;
-    let (ncol, nlev) = u_b.shape();
-    let v_b = borrow_float_2d_c_checked(py, v, "v", (ncol, nlev), use_f32)?;
+    let (u_b, v_b, ncol, nlev) = borrow_2d_uv(py, u, v)?;
     let pair = dispatch_float_2pair!(py, u_b.as_slice(), v_b.as_slice(), |u_s, v_s| {
         fullpos_vertical::hybrid_pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
     });
@@ -936,13 +866,13 @@ fn theta_pressures<'py>(
     );
     let q_s = q_b.as_ref().map(Buf2D::as_slice);
     let nout = lv_s.len();
-    let out = detach_scoped(py, || match tc_opt.as_ref() {
-        Some(tc) => fullpos_vertical::pplteta_with_constants(
-            t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, tc,
-        ),
-        None => fullpos_vertical::pplteta(t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s),
-    })
-    .map_err(error_to_py)?;
+    let out = call_tc!(
+        detach py,
+        tc_opt.as_ref(),
+        fullpos_vertical::pplteta_with_constants,
+        fullpos_vertical::pplteta,
+        (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
+    );
     into_c_pyarray2(py, out, ncol, nout)
 }
 
@@ -971,11 +901,73 @@ fn temperature_pressures<'py>(
         lv_b.as_slice(),
     );
     let nout = lv_s.len();
-    let out = detach_scoped(py, || match tc_opt.as_ref() {
-        Some(tc) => fullpos_vertical::temperature_pressures_with_constants(
-            t_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, tc,
-        ),
-        None => fullpos_vertical::temperature_pressures(t_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s),
+    let out = call_tc!(
+        detach py,
+        tc_opt.as_ref(),
+        fullpos_vertical::temperature_pressures_with_constants,
+        fullpos_vertical::temperature_pressures,
+        (t_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
+    );
+    into_c_pyarray2(py, out, ncol, nout)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn height_pressures_impl<'py>(
+    py: Python<'py>,
+    temperature: &Bound<'py, PyAny>,
+    specific_humidity: Option<&Bound<'py, PyAny>>,
+    ak: &Bound<'py, PyAny>,
+    bk: &Bound<'py, PyAny>,
+    ps: &Bound<'py, PyAny>,
+    orography_geopotential: &Bound<'py, PyAny>,
+    levels: &Bound<'py, PyAny>,
+    constants: Option<&Bound<'py, PyAny>>,
+    above_sea: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let tc_opt = extract_constants(py, constants)?;
+    let t_b = borrow_2d_c::<f64>(py, temperature, "temperature", "float64")?;
+    let (ncol, nlev) = t_b.shape();
+    let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
+    let orog_b = borrow_1d::<f64>(
+        py,
+        orography_geopotential,
+        "orography_geopotential",
+        "float64",
+    )?;
+    let q_b = borrow_opt_2d_c_checked::<f64>(
+        py,
+        specific_humidity,
+        "specific_humidity",
+        "float64",
+        (ncol, nlev),
+    )?;
+    let (t_s, ak_s, bk_s, ps_s, orog_s, lv_s) = (
+        t_b.as_slice(),
+        ak_b.as_slice(),
+        bk_b.as_slice(),
+        ps_b.as_slice(),
+        orog_b.as_slice(),
+        lv_b.as_slice(),
+    );
+    let q_s = q_b.as_ref().map(Buf2D::as_slice);
+    let nout = lv_s.len();
+    let out = detach_scoped(py, || {
+        if above_sea {
+            call_tc!(
+                tc_opt.as_ref(),
+                fullpos_vertical::height_above_sea_pressures_with_constants,
+                fullpos_vertical::height_above_sea_pressures,
+                (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s)
+            )
+        } else {
+            call_tc!(
+                tc_opt.as_ref(),
+                fullpos_vertical::height_above_orography_pressures_with_constants,
+                fullpos_vertical::height_above_orography_pressures,
+                (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s)
+            )
+        }
     })
     .map_err(error_to_py)?;
     into_c_pyarray2(py, out, ncol, nout)
@@ -996,43 +988,18 @@ fn height_above_orography_pressures<'py>(
     levels: &Bound<'py, PyAny>,
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let tc_opt = extract_constants(py, constants)?;
-    let t_b = borrow_2d_c::<f64>(py, temperature, "temperature", "float64")?;
-    let (ncol, nlev) = t_b.shape();
-    let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
-    let orog_b = borrow_1d::<f64>(
+    height_pressures_impl(
         py,
-        orography_geopotential,
-        "orography_geopotential",
-        "float64",
-    )?;
-    let q_b = borrow_opt_2d_c_checked::<f64>(
-        py,
+        temperature,
         specific_humidity,
-        "specific_humidity",
-        "float64",
-        (ncol, nlev),
-    )?;
-    let (t_s, ak_s, bk_s, ps_s, orog_s, lv_s) = (
-        t_b.as_slice(),
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        orog_b.as_slice(),
-        lv_b.as_slice(),
-    );
-    let q_s = q_b.as_ref().map(Buf2D::as_slice);
-    let nout = lv_s.len();
-    let out = detach_scoped(py, || match tc_opt.as_ref() {
-        Some(tc) => fullpos_vertical::height_above_orography_pressures_with_constants(
-            t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, tc,
-        ),
-        None => fullpos_vertical::height_above_orography_pressures(
-            t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s,
-        ),
-    })
-    .map_err(error_to_py)?;
-    into_c_pyarray2(py, out, ncol, nout)
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        levels,
+        constants,
+        false,
+    )
 }
 
 /// Compute height-above-mean-sea-level target pressures with OpenIFS `GPHPRE`/`GPGEO`/`FPPS`.
@@ -1050,43 +1017,18 @@ fn height_above_sea_pressures<'py>(
     levels: &Bound<'py, PyAny>,
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let tc_opt = extract_constants(py, constants)?;
-    let t_b = borrow_2d_c::<f64>(py, temperature, "temperature", "float64")?;
-    let (ncol, nlev) = t_b.shape();
-    let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
-    let orog_b = borrow_1d::<f64>(
+    height_pressures_impl(
         py,
-        orography_geopotential,
-        "orography_geopotential",
-        "float64",
-    )?;
-    let q_b = borrow_opt_2d_c_checked::<f64>(
-        py,
+        temperature,
         specific_humidity,
-        "specific_humidity",
-        "float64",
-        (ncol, nlev),
-    )?;
-    let (t_s, ak_s, bk_s, ps_s, orog_s, lv_s) = (
-        t_b.as_slice(),
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        orog_b.as_slice(),
-        lv_b.as_slice(),
-    );
-    let q_s = q_b.as_ref().map(Buf2D::as_slice);
-    let nout = lv_s.len();
-    let out = detach_scoped(py, || match tc_opt.as_ref() {
-        Some(tc) => fullpos_vertical::height_above_sea_pressures_with_constants(
-            t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, tc,
-        ),
-        None => fullpos_vertical::height_above_sea_pressures(
-            t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s,
-        ),
-    })
-    .map_err(error_to_py)?;
-    into_c_pyarray2(py, out, ncol, nout)
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        levels,
+        constants,
+        true,
+    )
 }
 
 /// Compute potential-vorticity target pressures with OpenIFS `PPLTP`.
@@ -1134,9 +1076,13 @@ fn gprcp_kappa<'py>(
     let tc_opt = extract_constants(py, constants)?;
     let q_b = borrow_float_2d_c(py, q, "q", is_f32_ndim(py, q, 2))?;
     let (ncol, nlev) = q_b.shape();
-    let out = dispatch_float_vec!(py, q_b.as_slice(), |q_s| match tc_opt.as_ref() {
-        Some(tc) => fullpos_vertical::gprcp_kappa_with_constants(q_s, ncol, nlev, tc),
-        None => fullpos_vertical::gprcp_kappa(q_s, ncol, nlev),
+    let out = dispatch_float_vec!(py, q_b.as_slice(), |q_s| {
+        call_tc!(
+            tc_opt.as_ref(),
+            fullpos_vertical::gprcp_kappa_with_constants,
+            fullpos_vertical::gprcp_kappa,
+            (q_s, ncol, nlev)
+        )
     });
     into_pyarray_float_2d(py, out, ncol, nlev)
 }
@@ -1171,15 +1117,8 @@ fn diagnose_potential_vorticity<'py>(
         cor_b.as_slice(),
     );
 
-    let use_f32 = is_f32_ndim(py, u, 2)
-        && is_f32_ndim(py, v, 2)
-        && is_f32_ndim(py, temperature, 2)
-        && is_f32_ndim(py, vort, 2)
-        && is_f32_ndim(py, tm, 2)
-        && is_f32_ndim(py, tl, 2)
-        && is_f32_ndim(py, kappa, 2)
-        && is_f32_ndim(py, spm, 1)
-        && is_f32_ndim(py, spl, 1);
+    let use_f32 = all_f32_ndim(py, &[u, v, temperature, vort, tm, tl, kappa], 2)
+        && all_f32_ndim(py, &[spm, spl], 1);
 
     let u_b = borrow_float_2d_c(py, u, "u", use_f32)?;
     let (ncol, nlev) = u_b.shape();
@@ -1192,55 +1131,30 @@ fn diagnose_potential_vorticity<'py>(
     let spm_b = borrow_float_1d(py, spm, "spm", use_f32)?;
     let spl_b = borrow_float_1d(py, spl, "spl", use_f32)?;
 
-    let pair = if use_f32 {
+    let pair = dispatch_f32_f64!(use_f32, |T| {
         let (u_s, v_s, t_s, vo_s, tm_s, tl_s, kap_s, spm_s, spl_s) = (
-            u_b.as_slice().as_f32(),
-            v_b.as_slice().as_f32(),
-            t_b.as_slice().as_f32(),
-            vo_b.as_slice().as_f32(),
-            tm_b.as_slice().as_f32(),
-            tl_b.as_slice().as_f32(),
-            kap_b.as_slice().as_f32(),
-            spm_b.as_slice().as_f32(),
-            spl_b.as_slice().as_f32(),
+            T::from_2d(&u_b),
+            T::from_2d(&v_b),
+            T::from_2d(&t_b),
+            T::from_2d(&vo_b),
+            T::from_2d(&tm_b),
+            T::from_2d(&tl_b),
+            T::from_2d(&kap_b),
+            T::from_1d(&spm_b),
+            T::from_1d(&spl_b),
         );
-        let diag = detach_scoped(py, || match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::diagnose_potential_vorticity_with_constants(
-                ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s, ps_s,
-                cor_s, tc,
-            ),
-            None => fullpos_vertical::diagnose_potential_vorticity(
-                ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s, ps_s,
-                cor_s,
-            ),
-        })
-        .map_err(error_to_py)?;
-        (OwnedFloatVec::F32(diag.pv), OwnedFloatVec::F32(diag.theta))
-    } else {
-        let (u_s, v_s, t_s, vo_s, tm_s, tl_s, kap_s, spm_s, spl_s) = (
-            u_b.as_slice().as_f64(),
-            v_b.as_slice().as_f64(),
-            t_b.as_slice().as_f64(),
-            vo_b.as_slice().as_f64(),
-            tm_b.as_slice().as_f64(),
-            tl_b.as_slice().as_f64(),
-            kap_b.as_slice().as_f64(),
-            spm_b.as_slice().as_f64(),
-            spl_b.as_slice().as_f64(),
+        let diag = call_tc!(
+            detach py,
+            tc_opt.as_ref(),
+            fullpos_vertical::diagnose_potential_vorticity_with_constants,
+            fullpos_vertical::diagnose_potential_vorticity,
+            (
+                ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s,
+                ps_s, cor_s,
+            )
         );
-        let diag = detach_scoped(py, || match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::diagnose_potential_vorticity_with_constants(
-                ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s, ps_s,
-                cor_s, tc,
-            ),
-            None => fullpos_vertical::diagnose_potential_vorticity(
-                ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s, ps_s,
-                cor_s,
-            ),
-        })
-        .map_err(error_to_py)?;
-        (OwnedFloatVec::F64(diag.pv), OwnedFloatVec::F64(diag.theta))
-    };
+        (T::into_owned(diag.pv), T::into_owned(diag.theta))
+    });
     pack_float_pair(py, pair, ncol, nlev)
 }
 
@@ -1291,73 +1205,16 @@ fn pressure_ppgeop<'py>(
         use_f32,
     )?;
 
-    let out = if use_f32 {
-        let t_s = t_b.as_slice().as_f32();
-        let q_s = opt_2d_f32(&q_b);
-        OwnedFloatVec::F32(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::pressure_ppgeop_with_constants(
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    lv_s,
-                    return_height,
-                    tc,
-                ),
-                None => fullpos_vertical::pressure_ppgeop(
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    lv_s,
-                    return_height,
-                ),
-            })
-            .map_err(error_to_py)?,
-        )
-    } else {
-        let t_s = t_b.as_slice().as_f64();
-        let q_s = opt_2d_f64(&q_b);
-        OwnedFloatVec::F64(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::pressure_ppgeop_with_constants(
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    lv_s,
-                    return_height,
-                    tc,
-                ),
-                None => fullpos_vertical::pressure_ppgeop(
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    lv_s,
-                    return_height,
-                ),
-            })
-            .map_err(error_to_py)?,
-        )
-    };
+    let out = dispatch_f32_f64!(use_f32, |T| {
+        let (t_s, q_s) = (T::from_2d(&t_b), T::opt_2d(&q_b));
+        T::into_owned(call_tc!(
+            detach py,
+            tc_opt.as_ref(),
+            fullpos_vertical::pressure_ppgeop_with_constants,
+            fullpos_vertical::pressure_ppgeop,
+            (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, return_height)
+        ))
+    });
     into_pyarray_float_2d(py, out, ncol, nout)
 }
 
@@ -1407,77 +1264,28 @@ fn column_pressure_ppgeop<'py>(
         use_f32,
     )?;
 
-    let out = if use_f32 {
-        let t_s = t_b.as_slice().as_f32();
-        let q_s = opt_2d_f32(&q_b);
-        OwnedFloatVec::F32(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::column_pressure_ppgeop_with_constants(
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    nout,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    tgt_s,
-                    return_height,
-                    tc,
-                ),
-                None => fullpos_vertical::column_pressure_ppgeop(
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    nout,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    tgt_s,
-                    return_height,
-                ),
-            })
-            .map_err(error_to_py)?,
-        )
-    } else {
-        let t_s = t_b.as_slice().as_f64();
-        let q_s = opt_2d_f64(&q_b);
-        OwnedFloatVec::F64(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::column_pressure_ppgeop_with_constants(
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    nout,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    tgt_s,
-                    return_height,
-                    tc,
-                ),
-                None => fullpos_vertical::column_pressure_ppgeop(
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    nout,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    tgt_s,
-                    return_height,
-                ),
-            })
-            .map_err(error_to_py)?,
-        )
-    };
+    let out = dispatch_f32_f64!(use_f32, |T| {
+        let (t_s, q_s) = (T::from_2d(&t_b), T::opt_2d(&q_b));
+        T::into_owned(call_tc!(
+            detach py,
+            tc_opt.as_ref(),
+            fullpos_vertical::column_pressure_ppgeop_with_constants,
+            fullpos_vertical::column_pressure_ppgeop,
+            (
+                t_s,
+                q_s,
+                ncol,
+                nlev,
+                nout,
+                ak_s,
+                bk_s,
+                ps_s,
+                orog_s,
+                tgt_s,
+                return_height,
+            )
+        ))
+    });
     into_pyarray_float_2d(py, out, ncol, nout)
 }
 
@@ -1499,10 +1307,8 @@ fn diagnose_msl_pressure<'py>(
     let pbot_b = extract_opt_1d_f64(py, bottom_level_pressure, "bottom_level_pressure")?;
     let pbot_s = pbot_b.as_ref().map(Buf1D::as_slice);
 
-    let use_f32 = is_f32_ndim(py, ps, 1)
-        && is_f32_ndim(py, orography_geopotential, 1)
-        && is_f32_ndim(py, t_star, 1)
-        && is_f32_opt_ndim(py, t0, 1);
+    let use_f32 =
+        all_f32_ndim(py, &[ps, orography_geopotential, t_star], 1) && is_f32_opt_ndim(py, t0, 1);
 
     let ps_b = borrow_float_1d(py, ps, "ps", use_f32)?;
     let orog_b = borrow_float_1d(
@@ -1514,39 +1320,21 @@ fn diagnose_msl_pressure<'py>(
     let ts_b = borrow_float_1d(py, t_star, "t_star", use_f32)?;
     let t0_b = extract_opt_float_1d(py, t0, "t0", use_f32)?;
 
-    let out = if use_f32 {
+    let out = dispatch_f32_f64!(use_f32, |T| {
         let (ps_s, orog_s, ts_s, t0_s) = (
-            ps_b.as_slice().as_f32(),
-            orog_b.as_slice().as_f32(),
-            ts_b.as_slice().as_f32(),
-            opt_1d_f32(&t0_b),
+            T::from_1d(&ps_b),
+            T::from_1d(&orog_b),
+            T::from_1d(&ts_b),
+            T::opt_1d(&t0_b),
         );
-        OwnedFloatVec::F32(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::diagnose_msl_with_constants(
-                    ps_s, orog_s, ts_s, t0_s, pbot_s, qnh, tc,
-                ),
-                None => fullpos_vertical::diagnose_msl(ps_s, orog_s, ts_s, t0_s, pbot_s, qnh),
-            })
-            .map_err(error_to_py)?,
-        )
-    } else {
-        let (ps_s, orog_s, ts_s, t0_s) = (
-            ps_b.as_slice().as_f64(),
-            orog_b.as_slice().as_f64(),
-            ts_b.as_slice().as_f64(),
-            opt_1d_f64(&t0_b),
-        );
-        OwnedFloatVec::F64(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::diagnose_msl_with_constants(
-                    ps_s, orog_s, ts_s, t0_s, pbot_s, qnh, tc,
-                ),
-                None => fullpos_vertical::diagnose_msl(ps_s, orog_s, ts_s, t0_s, pbot_s, qnh),
-            })
-            .map_err(error_to_py)?,
-        )
-    };
+        T::into_owned(call_tc!(
+            detach py,
+            tc_opt.as_ref(),
+            fullpos_vertical::diagnose_msl_with_constants,
+            fullpos_vertical::diagnose_msl,
+            (ps_s, orog_s, ts_s, t0_s, pbot_s, qnh)
+        ))
+    });
     Ok(into_pyarray_float_1d(py, out))
 }
 
@@ -1571,7 +1359,7 @@ fn diagnose_relative_humidity<'py>(
     let tc_opt = extract_constants(py, constants)?;
     let has_hybrid =
         check_pressure_or_hybrid_flag(pressure, ak, bk, ps, "diagnose_relative_humidity")?;
-    let use_f32 = is_f32_ndim(py, temperature, 2) && is_f32_ndim(py, specific_humidity, 2);
+    let use_f32 = all_f32_ndim(py, &[temperature, specific_humidity], 2);
 
     if has_hybrid {
         let (ak_b, bk_b, ps_b) = extract_hybrid_args(py, ak, bk, ps, "diagnose_relative_humidity")?;
@@ -1586,14 +1374,12 @@ fn diagnose_relative_humidity<'py>(
             use_f32,
         )?;
         let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
-            match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gprh_hybrid_with_constants(
-                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max, tc,
-                ),
-                None => fullpos_vertical::gprh_hybrid(
-                    t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max,
-                ),
-            }
+            call_tc!(
+                tc_opt.as_ref(),
+                fullpos_vertical::gprh_hybrid_with_constants,
+                fullpos_vertical::gprh_hybrid,
+                (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max)
+            )
         });
         into_pyarray_float_2d(py, out, ncol, nlev)
     } else {
@@ -1610,14 +1396,12 @@ fn diagnose_relative_humidity<'py>(
         )?;
         check_pressure_1d_or_2d(p_is_1d, d0, d1, ncol, nlev)?;
         let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
-            match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gprh_with_constants(
-                    t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max, tc,
-                ),
-                None => fullpos_vertical::gprh(
-                    t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max,
-                ),
-            }
+            call_tc!(
+                tc_opt.as_ref(),
+                fullpos_vertical::gprh_with_constants,
+                fullpos_vertical::gprh,
+                (t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max)
+            )
         });
         into_pyarray_float_2d(py, out, ncol, nlev)
     }
@@ -1686,6 +1470,12 @@ const TROPOPAUSE_CONFIG_FIELDS: [&str; 9] = [
     "troplev_q_lower",
 ];
 
+#[inline]
+fn set_opt_f64(dst: &mut f64, default: f64, val: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    *dst = extract_opt_f64(Some(val), name)?.unwrap_or(default);
+    Ok(())
+}
+
 #[inline(never)]
 pub(crate) fn tropopause_config_from_opt(
     py: Python<'_>,
@@ -1703,40 +1493,30 @@ pub(crate) fn tropopause_config_from_opt(
     for (k, v) in items {
         match k.as_str() {
             "wmo_lapse_rate" => {
-                cfg.wmo_lapse_rate =
-                    extract_opt_f64(Some(&v), "wmo_lapse_rate")?.unwrap_or(def.wmo_lapse_rate);
+                set_opt_f64(&mut cfg.wmo_lapse_rate, def.wmo_lapse_rate, &v, &k)?;
             }
-            "wmo_p_min_pa" => {
-                cfg.wmo_p_min_pa =
-                    extract_opt_f64(Some(&v), "wmo_p_min_pa")?.unwrap_or(def.wmo_p_min_pa);
-            }
-            "wmo_p_max_pa" => {
-                cfg.wmo_p_max_pa =
-                    extract_opt_f64(Some(&v), "wmo_p_max_pa")?.unwrap_or(def.wmo_p_max_pa);
-            }
+            "wmo_p_min_pa" => set_opt_f64(&mut cfg.wmo_p_min_pa, def.wmo_p_min_pa, &v, &k)?,
+            "wmo_p_max_pa" => set_opt_f64(&mut cfg.wmo_p_max_pa, def.wmo_p_max_pa, &v, &k)?,
             "wmo_check_depth_m" => {
-                cfg.wmo_check_depth_m = extract_opt_f64(Some(&v), "wmo_check_depth_m")?
-                    .unwrap_or(def.wmo_check_depth_m);
+                set_opt_f64(&mut cfg.wmo_check_depth_m, def.wmo_check_depth_m, &v, &k)?;
             }
             "troplev_n2_threshold" => {
-                cfg.troplev_n2_threshold = extract_opt_f64(Some(&v), "troplev_n2_threshold")?
-                    .unwrap_or(def.troplev_n2_threshold);
+                set_opt_f64(
+                    &mut cfg.troplev_n2_threshold,
+                    def.troplev_n2_threshold,
+                    &v,
+                    &k,
+                )?;
             }
             "troplev_p_min_pa" => {
-                cfg.troplev_p_min_pa =
-                    extract_opt_f64(Some(&v), "troplev_p_min_pa")?.unwrap_or(def.troplev_p_min_pa);
+                set_opt_f64(&mut cfg.troplev_p_min_pa, def.troplev_p_min_pa, &v, &k)?;
             }
             "troplev_p_max_pa" => {
-                cfg.troplev_p_max_pa =
-                    extract_opt_f64(Some(&v), "troplev_p_max_pa")?.unwrap_or(def.troplev_p_max_pa);
+                set_opt_f64(&mut cfg.troplev_p_max_pa, def.troplev_p_max_pa, &v, &k)?;
             }
-            "troplev_q_min" => {
-                cfg.troplev_q_min =
-                    extract_opt_f64(Some(&v), "troplev_q_min")?.unwrap_or(def.troplev_q_min);
-            }
+            "troplev_q_min" => set_opt_f64(&mut cfg.troplev_q_min, def.troplev_q_min, &v, &k)?,
             "troplev_q_lower" => {
-                cfg.troplev_q_lower =
-                    extract_opt_f64(Some(&v), "troplev_q_lower")?.unwrap_or(def.troplev_q_lower);
+                set_opt_f64(&mut cfg.troplev_q_lower, def.troplev_q_lower, &v, &k)?;
             }
             _ => {
                 return Err(unknown_key_err(
@@ -1771,13 +1551,11 @@ fn cape_bounds_from_opt(
     let mut bounds = def;
     for (k, v) in items {
         match k.as_str() {
-            "t_min" => bounds.t_min = extract_opt_f64(Some(&v), "t_min")?.unwrap_or(def.t_min),
-            "t_max" => bounds.t_max = extract_opt_f64(Some(&v), "t_max")?.unwrap_or(def.t_max),
-            "q_min" => bounds.q_min = extract_opt_f64(Some(&v), "q_min")?.unwrap_or(def.q_min),
-            "q_max" => bounds.q_max = extract_opt_f64(Some(&v), "q_max")?.unwrap_or(def.q_max),
-            "min_deriv" => {
-                bounds.min_deriv = extract_opt_f64(Some(&v), "min_deriv")?.unwrap_or(def.min_deriv);
-            }
+            "t_min" => set_opt_f64(&mut bounds.t_min, def.t_min, &v, &k)?,
+            "t_max" => set_opt_f64(&mut bounds.t_max, def.t_max, &v, &k)?,
+            "q_min" => set_opt_f64(&mut bounds.q_min, def.q_min, &v, &k)?,
+            "q_max" => set_opt_f64(&mut bounds.q_max, def.q_max, &v, &k)?,
+            "min_deriv" => set_opt_f64(&mut bounds.min_deriv, def.min_deriv, &v, &k)?,
             _ => {
                 return Err(unknown_key_err("CapeBounds", &k, &CAPE_BOUNDS_FIELDS));
             }
@@ -1818,7 +1596,7 @@ fn diagnose_tropopause_pressure<'py>(
         check_pressure_or_hybrid_flag(pressure, ak, bk, ps, "diagnose_tropopause_pressure")?;
     let use_f32 = is_f32_ndim(py, temperature, 2) && is_f32_opt_ndim(py, specific_humidity, 2);
 
-    let (idx, p_out, t_out, g_out) = if has_hybrid {
+    if has_hybrid {
         let (ak_b, bk_b, ps_b) =
             extract_hybrid_args(py, ak, bk, ps, "diagnose_tropopause_pressure")?;
         let orog_b = extract_opt_1d_f64(py, orography_geopotential, "orography_geopotential")?;
@@ -1833,21 +1611,26 @@ fn diagnose_tropopause_pressure<'py>(
             (ncol, nlev),
             use_f32,
         )?;
-        dispatch_trop_result!(py, use_f32, t_b, q_b, |t_s, q_s| {
-            fullpos_vertical::diagnose_tropopause_hybrid_with_config(
-                t_s,
-                q_s,
-                ncol,
-                nlev,
-                ak_s,
-                bk_s,
-                ps_s,
-                orog_s,
-                mode,
-                tc_opt.as_ref(),
-                &trop_cfg,
-            )
-        })
+        Ok(dispatch_f32_f64!(use_f32, |T| {
+            let (t_s, q_s) = (T::from_2d(&t_b), T::opt_2d(&q_b));
+            let r = detach_scoped(py, || {
+                fullpos_vertical::diagnose_tropopause_hybrid_with_config(
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    orog_s,
+                    mode,
+                    tc_opt.as_ref(),
+                    &trop_cfg,
+                )
+            })
+            .map_err(error_to_py)?;
+            pack_tropopause_res(py, r)
+        }))
     } else {
         let (p_is_1d, d0, d1, p_buf) = extract_pressure_1d_or_2d(py, pressure.unwrap())?;
         let p_s = p_buf.as_slice();
@@ -1869,22 +1652,26 @@ fn diagnose_tropopause_pressure<'py>(
             check_shape_2d((ncol, nlev), gb.shape(), "geopotential")?;
         }
         let g_s = g_b.as_ref().map(Buf2D::as_slice);
-        dispatch_trop_result!(py, use_f32, t_b, q_b, |t_s, q_s| {
-            fullpos_vertical::diagnose_tropopause_pressure_with_config(
-                t_s,
-                q_s,
-                p_s,
-                g_s,
-                ncol,
-                nlev,
-                p_is_1d,
-                mode,
-                tc_opt.as_ref(),
-                &trop_cfg,
-            )
-        })
-    };
-    Ok(pack_tropopause_tuple(py, idx, p_out, t_out, g_out))
+        Ok(dispatch_f32_f64!(use_f32, |T| {
+            let (t_s, q_s) = (T::from_2d(&t_b), T::opt_2d(&q_b));
+            let r = detach_scoped(py, || {
+                fullpos_vertical::diagnose_tropopause_pressure_with_config(
+                    t_s,
+                    q_s,
+                    p_s,
+                    g_s,
+                    ncol,
+                    nlev,
+                    p_is_1d,
+                    mode,
+                    tc_opt.as_ref(),
+                    &trop_cfg,
+                )
+            })
+            .map_err(error_to_py)?;
+            pack_tropopause_res(py, r)
+        }))
+    }
 }
 
 /// Interpolate pressure vertical velocity `omega` (`dp/dt`) to constant pressure levels with `PPVVEL`.
@@ -1899,20 +1686,18 @@ fn pressure_ppvvel<'py>(
     levels: &Bound<'py, PyAny>,
     omega_over_p: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
-    let (ak_s, bk_s, ps_s, lv_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        lv_b.as_slice(),
-    );
-    let nout = lv_s.len();
-    let v_b = borrow_float_2d_c(py, vvel, "vvel", is_f32_ndim(py, vvel, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| {
-        fullpos_vertical::pressure_ppvvel(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, omega_over_p)
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    pp_scalar_body!(
+        py,
+        vvel,
+        "vvel",
+        ak,
+        bk,
+        ps,
+        levels,
+        |v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s| {
+            fullpos_vertical::pressure_ppvvel(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, omega_over_p)
+        }
+    )
 }
 
 /// Interpolate pressure vertical velocity `omega` to per-column target pressures `(ncol, nout)` with `PPVVEL`.
@@ -1927,31 +1712,28 @@ fn column_pressure_ppvvel<'py>(
     targets: &Bound<'py, PyAny>,
     omega_over_p: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (ak_b, bk_b, ps_b, tgt_b) = extract_column_targets(py, ak, bk, ps, targets)?;
-    let (tncol, nout) = tgt_b.shape();
-    let (ak_s, bk_s, ps_s, tgt_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        tgt_b.as_slice(),
-    );
-    let v_b = borrow_float_2d_c(py, vvel, "vvel", is_f32_ndim(py, vvel, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    check_targets_ncol(tncol, ncol, "vvel")?;
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| {
-        fullpos_vertical::column_pressure_ppvvel(
-            v_s,
-            ncol,
-            nlev,
-            nout,
-            ak_s,
-            bk_s,
-            ps_s,
-            tgt_s,
-            omega_over_p,
-        )
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    column_pp_scalar_body!(
+        py,
+        vvel,
+        "vvel",
+        ak,
+        bk,
+        ps,
+        targets,
+        |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
+            fullpos_vertical::column_pressure_ppvvel(
+                v_s,
+                ncol,
+                nlev,
+                nout,
+                ak_s,
+                bk_s,
+                ps_s,
+                tgt_s,
+                omega_over_p,
+            )
+        }
+    )
 }
 
 /// Convert hydrostatic vertical velocity `omega <-> w` via `w = -omega / (rho * g)`.
@@ -1973,9 +1755,8 @@ fn convert_vertical_velocity<'py>(
     let tc_opt = extract_constants(py, constants)?;
     let has_hybrid =
         check_pressure_or_hybrid_flag(pressure, ak, bk, ps, "convert_vertical_velocity")?;
-    let use_f32 = is_f32_ndim(py, vvel, 2)
-        && is_f32_ndim(py, temperature, 2)
-        && is_f32_opt_ndim(py, specific_humidity, 2);
+    let use_f32 =
+        all_f32_ndim(py, &[vvel, temperature], 2) && is_f32_opt_ndim(py, specific_humidity, 2);
 
     if has_hybrid {
         let (ak_b, bk_b, ps_b) = extract_hybrid_args(py, ak, bk, ps, "convert_vertical_velocity")?;
@@ -1990,75 +1771,16 @@ fn convert_vertical_velocity<'py>(
             (ncol, nlev),
             use_f32,
         )?;
-        let out = if use_f32 {
-            let (v_s, t_s, q_s) = (
-                v_b.as_slice().as_f32(),
-                t_b.as_slice().as_f32(),
-                opt_2d_f32(&q_b),
-            );
-            OwnedFloatVec::F32(
-                detach_scoped(py, || match tc_opt.as_ref() {
-                    Some(tc) => fullpos_vertical::convert_vertical_velocity_hybrid_with_constants(
-                        v_s,
-                        t_s,
-                        q_s,
-                        ncol,
-                        nlev,
-                        ak_s,
-                        bk_s,
-                        ps_s,
-                        to_geometric_w,
-                        tc,
-                    ),
-                    None => fullpos_vertical::convert_vertical_velocity_hybrid(
-                        v_s,
-                        t_s,
-                        q_s,
-                        ncol,
-                        nlev,
-                        ak_s,
-                        bk_s,
-                        ps_s,
-                        to_geometric_w,
-                    ),
-                })
-                .map_err(error_to_py)?,
-            )
-        } else {
-            let (v_s, t_s, q_s) = (
-                v_b.as_slice().as_f64(),
-                t_b.as_slice().as_f64(),
-                opt_2d_f64(&q_b),
-            );
-            OwnedFloatVec::F64(
-                detach_scoped(py, || match tc_opt.as_ref() {
-                    Some(tc) => fullpos_vertical::convert_vertical_velocity_hybrid_with_constants(
-                        v_s,
-                        t_s,
-                        q_s,
-                        ncol,
-                        nlev,
-                        ak_s,
-                        bk_s,
-                        ps_s,
-                        to_geometric_w,
-                        tc,
-                    ),
-                    None => fullpos_vertical::convert_vertical_velocity_hybrid(
-                        v_s,
-                        t_s,
-                        q_s,
-                        ncol,
-                        nlev,
-                        ak_s,
-                        bk_s,
-                        ps_s,
-                        to_geometric_w,
-                    ),
-                })
-                .map_err(error_to_py)?,
-            )
-        };
+        let out = dispatch_f32_f64!(use_f32, |T| {
+            let (v_s, t_s, q_s) = (T::from_2d(&v_b), T::from_2d(&t_b), T::opt_2d(&q_b));
+            T::into_owned(call_tc!(
+                detach py,
+                tc_opt.as_ref(),
+                fullpos_vertical::convert_vertical_velocity_hybrid_with_constants,
+                fullpos_vertical::convert_vertical_velocity_hybrid,
+                (v_s, t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, to_geometric_w)
+            ))
+        });
         into_pyarray_float_2d(py, out, ncol, nlev)
     } else {
         let (p_is_1d, d0, d1, p_buf) = extract_pressure_1d_or_2d(py, pressure.unwrap())?;
@@ -2074,71 +1796,16 @@ fn convert_vertical_velocity<'py>(
             (ncol, nlev),
             use_f32,
         )?;
-        let out = if use_f32 {
-            let (v_s, t_s, q_s) = (
-                v_b.as_slice().as_f32(),
-                t_b.as_slice().as_f32(),
-                opt_2d_f32(&q_b),
-            );
-            OwnedFloatVec::F32(
-                detach_scoped(py, || match tc_opt.as_ref() {
-                    Some(tc) => fullpos_vertical::convert_vertical_velocity_with_constants(
-                        v_s,
-                        t_s,
-                        q_s,
-                        p_s,
-                        ncol,
-                        nlev,
-                        p_is_1d,
-                        to_geometric_w,
-                        tc,
-                    ),
-                    None => fullpos_vertical::convert_vertical_velocity(
-                        v_s,
-                        t_s,
-                        q_s,
-                        p_s,
-                        ncol,
-                        nlev,
-                        p_is_1d,
-                        to_geometric_w,
-                    ),
-                })
-                .map_err(error_to_py)?,
-            )
-        } else {
-            let (v_s, t_s, q_s) = (
-                v_b.as_slice().as_f64(),
-                t_b.as_slice().as_f64(),
-                opt_2d_f64(&q_b),
-            );
-            OwnedFloatVec::F64(
-                detach_scoped(py, || match tc_opt.as_ref() {
-                    Some(tc) => fullpos_vertical::convert_vertical_velocity_with_constants(
-                        v_s,
-                        t_s,
-                        q_s,
-                        p_s,
-                        ncol,
-                        nlev,
-                        p_is_1d,
-                        to_geometric_w,
-                        tc,
-                    ),
-                    None => fullpos_vertical::convert_vertical_velocity(
-                        v_s,
-                        t_s,
-                        q_s,
-                        p_s,
-                        ncol,
-                        nlev,
-                        p_is_1d,
-                        to_geometric_w,
-                    ),
-                })
-                .map_err(error_to_py)?,
-            )
-        };
+        let out = dispatch_f32_f64!(use_f32, |T| {
+            let (v_s, t_s, q_s) = (T::from_2d(&v_b), T::from_2d(&t_b), T::opt_2d(&q_b));
+            T::into_owned(call_tc!(
+                detach py,
+                tc_opt.as_ref(),
+                fullpos_vertical::convert_vertical_velocity_with_constants,
+                fullpos_vertical::convert_vertical_velocity,
+                (v_s, t_s, q_s, p_s, ncol, nlev, p_is_1d, to_geometric_w)
+            ))
+        });
         into_pyarray_float_2d(py, out, ncol, nlev)
     }
 }
@@ -2169,10 +1836,8 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
         ps,
         "diagnose_wet_bulb_potential_temperature",
     )?;
-    let use_f32 = is_f32_ndim(py, temperature, 2)
-        && is_f32_ndim(py, specific_humidity, 2)
-        && is_f32_opt_ndim(py, ql, 2)
-        && is_f32_opt_ndim(py, qi, 2);
+    let use_f32 = all_f32_ndim(py, &[temperature, specific_humidity], 2)
+        && all_f32_opt_ndim(py, &[ql, qi], 2);
 
     if has_hybrid {
         let (ak_b, bk_b, ps_b) =
@@ -2189,43 +1854,21 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
         )?;
         let ql_b = borrow_opt_float_2d_c_checked(py, ql, "ql", (ncol, nlev), use_f32)?;
         let qi_b = borrow_opt_float_2d_c_checked(py, qi, "qi", (ncol, nlev), use_f32)?;
-        let out = if use_f32 {
+        let out = dispatch_f32_f64!(use_f32, |T| {
             let (t_s, q_s, ql_s, qi_s) = (
-                t_b.as_slice().as_f32(),
-                q_b.as_slice().as_f32(),
-                opt_2d_f32(&ql_b),
-                opt_2d_f32(&qi_b),
+                T::from_2d(&t_b),
+                T::from_2d(&q_b),
+                T::opt_2d(&ql_b),
+                T::opt_2d(&qi_b),
             );
-            OwnedFloatVec::F32(
-                detach_scoped(py, || match tc_opt.as_ref() {
-                    Some(tc) => fullpos_vertical::ppthpw_hybrid_with_constants(
-                        t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter, tc,
-                    ),
-                    None => fullpos_vertical::ppthpw_hybrid(
-                        t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter,
-                    ),
-                })
-                .map_err(error_to_py)?,
-            )
-        } else {
-            let (t_s, q_s, ql_s, qi_s) = (
-                t_b.as_slice().as_f64(),
-                q_b.as_slice().as_f64(),
-                opt_2d_f64(&ql_b),
-                opt_2d_f64(&qi_b),
-            );
-            OwnedFloatVec::F64(
-                detach_scoped(py, || match tc_opt.as_ref() {
-                    Some(tc) => fullpos_vertical::ppthpw_hybrid_with_constants(
-                        t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter, tc,
-                    ),
-                    None => fullpos_vertical::ppthpw_hybrid(
-                        t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter,
-                    ),
-                })
-                .map_err(error_to_py)?,
-            )
-        };
+            T::into_owned(call_tc!(
+                detach py,
+                tc_opt.as_ref(),
+                fullpos_vertical::ppthpw_hybrid_with_constants,
+                fullpos_vertical::ppthpw_hybrid,
+                (t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter)
+            ))
+        });
         into_pyarray_float_2d(py, out, ncol, nlev)
     } else {
         let (p_is_1d, d0, d1, p_buf) = extract_pressure_1d_or_2d(py, pressure.unwrap())?;
@@ -2242,43 +1885,21 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
         check_pressure_1d_or_2d(p_is_1d, d0, d1, ncol, nlev)?;
         let ql_b = borrow_opt_float_2d_c_checked(py, ql, "ql", (ncol, nlev), use_f32)?;
         let qi_b = borrow_opt_float_2d_c_checked(py, qi, "qi", (ncol, nlev), use_f32)?;
-        let out = if use_f32 {
+        let out = dispatch_f32_f64!(use_f32, |T| {
             let (t_s, q_s, ql_s, qi_s) = (
-                t_b.as_slice().as_f32(),
-                q_b.as_slice().as_f32(),
-                opt_2d_f32(&ql_b),
-                opt_2d_f32(&qi_b),
+                T::from_2d(&t_b),
+                T::from_2d(&q_b),
+                T::opt_2d(&ql_b),
+                T::opt_2d(&qi_b),
             );
-            OwnedFloatVec::F32(
-                detach_scoped(py, || match tc_opt.as_ref() {
-                    Some(tc) => fullpos_vertical::ppthpw_with_constants(
-                        t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter, tc,
-                    ),
-                    None => fullpos_vertical::ppthpw(
-                        t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter,
-                    ),
-                })
-                .map_err(error_to_py)?,
-            )
-        } else {
-            let (t_s, q_s, ql_s, qi_s) = (
-                t_b.as_slice().as_f64(),
-                q_b.as_slice().as_f64(),
-                opt_2d_f64(&ql_b),
-                opt_2d_f64(&qi_b),
-            );
-            OwnedFloatVec::F64(
-                detach_scoped(py, || match tc_opt.as_ref() {
-                    Some(tc) => fullpos_vertical::ppthpw_with_constants(
-                        t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter, tc,
-                    ),
-                    None => fullpos_vertical::ppthpw(
-                        t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter,
-                    ),
-                })
-                .map_err(error_to_py)?,
-            )
-        };
+            T::into_owned(call_tc!(
+                detach py,
+                tc_opt.as_ref(),
+                fullpos_vertical::ppthpw_with_constants,
+                fullpos_vertical::ppthpw,
+                (t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter)
+            ))
+        });
         into_pyarray_float_2d(py, out, ncol, nlev)
     }
 }
@@ -2399,7 +2020,7 @@ fn diagnose_cape_cin<'py>(
         .as_ref()
         .map(|(a, b, c)| (a.as_slice(), b.as_slice(), c.as_slice()));
 
-    let use_f32 = is_f32_ndim(py, temperature, 2) && is_f32_ndim(py, specific_humidity, 2);
+    let use_f32 = all_f32_ndim(py, &[temperature, specific_humidity], 2);
 
     if has_hybrid {
         if klevst.is_some() {
@@ -2419,20 +2040,25 @@ fn diagnose_cape_cin<'py>(
             (ncol, nlev),
             use_f32,
         )?;
-        Ok(dispatch_cape_result!(py, use_f32, t_b, q_b, |t_s, q_s| {
-            fullpos_vertical::fpcica_hybrid_with_config_and_bounds(
-                t_s,
-                q_s,
-                ncol,
-                nlev,
-                ak_s,
-                bk_s,
-                ps_s,
-                cls_slices,
-                &cfg,
-                tc_opt.as_ref(),
-                &cape_bounds,
-            )
+        Ok(dispatch_f32_f64!(use_f32, |T| {
+            let (t_s, q_s) = (T::from_2d(&t_b), T::from_2d(&q_b));
+            let r = detach_scoped(py, || {
+                fullpos_vertical::fpcica_hybrid_with_config_and_bounds(
+                    t_s,
+                    q_s,
+                    ncol,
+                    nlev,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    cls_slices,
+                    &cfg,
+                    tc_opt.as_ref(),
+                    &cape_bounds,
+                )
+            })
+            .map_err(error_to_py)?;
+            pack_cape_res(py, r)
         }))
     } else {
         let (p_is_1d, d0, d1, p_buf) = extract_pressure_1d_or_2d(py, pressure.unwrap())?;
@@ -2447,8 +2073,9 @@ fn diagnose_cape_cin<'py>(
             use_f32,
         )?;
         check_pressure_1d_or_2d(p_is_1d, d0, d1, ncol, nlev)?;
-        Ok(dispatch_cape_result!(py, use_f32, t_b, q_b, |t_s, q_s| {
-            match klevst {
+        Ok(dispatch_f32_f64!(use_f32, |T| {
+            let (t_s, q_s) = (T::from_2d(&t_b), T::from_2d(&q_b));
+            let r = detach_scoped(py, || match klevst {
                 Some(k) => fullpos_vertical::fpcincape_with_config_and_bounds(
                     t_s,
                     q_s,
@@ -2473,7 +2100,9 @@ fn diagnose_cape_cin<'py>(
                     tc_opt.as_ref(),
                     &cape_bounds,
                 ),
-            }
+            })
+            .map_err(error_to_py)?;
+            pack_cape_res(py, r)
         }))
     }
 }
@@ -2566,10 +2195,8 @@ fn diagnose_srh<'py>(
         ));
     }
 
-    let use_f32 = is_f32_ndim(py, u, 2)
-        && is_f32_ndim(py, v, 2)
-        && is_f32_opt_ndim(py, temperature, 2)
-        && is_f32_opt_ndim(py, specific_humidity, 2);
+    let use_f32 =
+        all_f32_ndim(py, &[u, v], 2) && all_f32_opt_ndim(py, &[temperature, specific_humidity], 2);
 
     let triple = if has_hybrid {
         let t_obj = temperature.filter(|o| !o.is_none()).ok_or_else(|| {
@@ -2577,9 +2204,7 @@ fn diagnose_srh<'py>(
         })?;
         let (ak_b, bk_b, ps_b) = extract_hybrid_args(py, ak, bk, ps, "diagnose_srh")?;
         let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
-        let u_b = borrow_float_2d_c(py, u, "u", use_f32)?;
-        let (ncol, nlev) = u_b.shape();
-        let v_b = borrow_float_2d_c_checked(py, v, "v", (ncol, nlev), use_f32)?;
+        let (u_b, v_b, ncol, nlev) = borrow_2d_uv_with(py, u, v, use_f32)?;
         let t_b = borrow_float_2d_c_checked(py, t_obj, "temperature", (ncol, nlev), use_f32)?;
         let q_b = borrow_opt_float_2d_c_checked(
             py,
@@ -2588,12 +2213,12 @@ fn diagnose_srh<'py>(
             (ncol, nlev),
             use_f32,
         )?;
-        if use_f32 {
+        dispatch_f32_f64!(use_f32, |T| {
             let (u_s, v_s, t_s, q_s) = (
-                u_b.as_slice().as_f32(),
-                v_b.as_slice().as_f32(),
-                t_b.as_slice().as_f32(),
-                opt_2d_f32(&q_b),
+                T::from_2d(&u_b),
+                T::from_2d(&v_b),
+                T::from_2d(&t_b),
+                T::opt_2d(&q_b),
             );
             let res = detach_scoped(py, || {
                 fullpos_vertical::diagnose_srh_hybrid_with_options(
@@ -2616,45 +2241,8 @@ fn diagnose_srh<'py>(
                 )
             })
             .map_err(error_to_py)?;
-            (
-                OwnedFloatVec::F32(res.srh),
-                OwnedFloatVec::F32(res.storm_u),
-                OwnedFloatVec::F32(res.storm_v),
-            )
-        } else {
-            let (u_s, v_s, t_s, q_s) = (
-                u_b.as_slice().as_f64(),
-                v_b.as_slice().as_f64(),
-                t_b.as_slice().as_f64(),
-                opt_2d_f64(&q_b),
-            );
-            let res = detach_scoped(py, || {
-                fullpos_vertical::diagnose_srh_hybrid_with_options(
-                    u_s,
-                    v_s,
-                    t_s,
-                    q_s,
-                    ncol,
-                    nlev,
-                    ak_s,
-                    bk_s,
-                    ps_s,
-                    orog_s,
-                    top_height_m,
-                    mode,
-                    su_s,
-                    sv_s,
-                    tc_opt.as_ref(),
-                    storm_deviation,
-                )
-            })
-            .map_err(error_to_py)?;
-            (
-                OwnedFloatVec::F64(res.srh),
-                OwnedFloatVec::F64(res.storm_u),
-                OwnedFloatVec::F64(res.storm_v),
-            )
-        }
+            pack_srh_res(py, res)
+        })
     } else {
         let g_b = borrow_2d_c::<f64>(py, geopotential.unwrap(), "geopotential", "float64")?;
         let (gn, gl) = g_b.shape();
@@ -2663,12 +2251,10 @@ fn diagnose_srh<'py>(
         let g_s = g_b.as_slice();
         let p_s = p_b.as_ref().map(Buf2D::as_slice);
         let dp_s = dp_b.as_ref().map(Buf2D::as_slice);
-        let u_b = borrow_float_2d_c(py, u, "u", use_f32)?;
-        let (ncol, nlev) = u_b.shape();
-        let v_b = borrow_float_2d_c_checked(py, v, "v", (ncol, nlev), use_f32)?;
+        let (u_b, v_b, ncol, nlev) = borrow_2d_uv_with(py, u, v, use_f32)?;
         check_shape_2d((ncol, nlev), (gn, gl), "geopotential")?;
-        if use_f32 {
-            let (u_s, v_s) = (u_b.as_slice().as_f32(), v_b.as_slice().as_f32());
+        dispatch_f32_f64!(use_f32, |T| {
+            let (u_s, v_s) = (T::from_2d(&u_b), T::from_2d(&v_b));
             let res = detach_scoped(py, || {
                 fullpos_vertical::diagnose_srh_geopotential_with_options(
                     u_s,
@@ -2688,40 +2274,10 @@ fn diagnose_srh<'py>(
                 )
             })
             .map_err(error_to_py)?;
-            (
-                OwnedFloatVec::F32(res.srh),
-                OwnedFloatVec::F32(res.storm_u),
-                OwnedFloatVec::F32(res.storm_v),
-            )
-        } else {
-            let (u_s, v_s) = (u_b.as_slice().as_f64(), v_b.as_slice().as_f64());
-            let res = detach_scoped(py, || {
-                fullpos_vertical::diagnose_srh_geopotential_with_options(
-                    u_s,
-                    v_s,
-                    g_s,
-                    orog_s,
-                    p_s,
-                    dp_s,
-                    ncol,
-                    nlev,
-                    top_height_m,
-                    mode,
-                    su_s,
-                    sv_s,
-                    tc_opt.as_ref(),
-                    storm_deviation,
-                )
-            })
-            .map_err(error_to_py)?;
-            (
-                OwnedFloatVec::F64(res.srh),
-                OwnedFloatVec::F64(res.storm_u),
-                OwnedFloatVec::F64(res.storm_v),
-            )
-        }
+            pack_srh_res(py, res)
+        })
     };
-    Ok(pack_srh_triple(py, triple))
+    Ok(triple)
 }
 
 /// Interpolate fields `(ncol, nlev)` to constant pressure levels with OpenIFS `PP2DINT`.
@@ -2736,20 +2292,27 @@ fn pressure_pp2dint<'py>(
     levels: &Bound<'py, PyAny>,
     log_pressure: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
-    let (ak_s, bk_s, ps_s, lv_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        lv_b.as_slice(),
-    );
-    let nout = lv_s.len();
-    let v_b = borrow_float_2d_c(py, values, "values", is_f32_ndim(py, values, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| {
-        fullpos_vertical::pressure_pp2dint(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, log_pressure)
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    pp_scalar_body!(
+        py,
+        values,
+        "values",
+        ak,
+        bk,
+        ps,
+        levels,
+        |v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s| {
+            fullpos_vertical::pressure_pp2dint(
+                v_s,
+                ncol,
+                nlev,
+                ak_s,
+                bk_s,
+                ps_s,
+                lv_s,
+                log_pressure,
+            )
+        }
+    )
 }
 
 /// Interpolate fields `(ncol, nlev)` to per-column target pressures `(ncol, nout)` with `PP2DINT`.
@@ -2764,31 +2327,28 @@ fn column_pressure_pp2dint<'py>(
     targets: &Bound<'py, PyAny>,
     log_pressure: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (ak_b, bk_b, ps_b, tgt_b) = extract_column_targets(py, ak, bk, ps, targets)?;
-    let (tncol, nout) = tgt_b.shape();
-    let (ak_s, bk_s, ps_s, tgt_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
-        ps_b.as_slice(),
-        tgt_b.as_slice(),
-    );
-    let v_b = borrow_float_2d_c(py, values, "values", is_f32_ndim(py, values, 2))?;
-    let (ncol, nlev) = v_b.shape();
-    check_targets_ncol(tncol, ncol, "values")?;
-    let out = dispatch_float_vec!(py, v_b.as_slice(), |v_s| {
-        fullpos_vertical::column_pressure_pp2dint(
-            v_s,
-            ncol,
-            nlev,
-            nout,
-            ak_s,
-            bk_s,
-            ps_s,
-            tgt_s,
-            log_pressure,
-        )
-    });
-    into_pyarray_float_2d(py, out, ncol, nout)
+    column_pp_scalar_body!(
+        py,
+        values,
+        "values",
+        ak,
+        bk,
+        ps,
+        targets,
+        |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
+            fullpos_vertical::column_pressure_pp2dint(
+                v_s,
+                ncol,
+                nlev,
+                nout,
+                ak_s,
+                bk_s,
+                ps_s,
+                tgt_s,
+                log_pressure,
+            )
+        }
+    )
 }
 
 /// Cap specific humidity at saturation (`FPSATURCAP`) on explicit 1D or 2D pressure levels.
@@ -2802,7 +2362,7 @@ fn cap_saturation_humidity<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let use_f32 = is_f32_ndim(py, temperature, 2) && is_f32_ndim(py, specific_humidity, 2);
+    let use_f32 = all_f32_ndim(py, &[temperature, specific_humidity], 2);
     let t_b = borrow_float_2d_c(py, temperature, "temperature", use_f32)?;
     let (ncol, nlev) = t_b.shape();
     let q_b = borrow_float_2d_c_checked(
@@ -2815,12 +2375,12 @@ fn cap_saturation_humidity<'py>(
     let (p_1d, p_b) = extract_validated_pressure_1d_or_2d(py, pressure, ncol, nlev)?;
     let p_s = p_b.as_slice();
     let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
-        match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::cap_saturation_humidity_with_constants(
-                t_s, q_s, p_s, ncol, nlev, p_1d, tc,
-            ),
-            None => fullpos_vertical::cap_saturation_humidity(t_s, q_s, p_s, ncol, nlev, p_1d),
-        }
+        call_tc!(
+            tc_opt.as_ref(),
+            fullpos_vertical::cap_saturation_humidity_with_constants,
+            fullpos_vertical::cap_saturation_humidity,
+            (t_s, q_s, p_s, ncol, nlev, p_1d)
+        )
     });
     into_pyarray_float_2d(py, out, ncol, nlev)
 }
@@ -2839,12 +2399,10 @@ fn cap_saturation_humidity_hybrid<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
-    let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
-    let ps_b = borrow_1d::<f64>(py, ps, "ps", "float64")?;
+    let (ak_b, bk_b, ps_b) = extract_hybrid_3(py, ak, bk, ps)?;
     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
 
-    let use_f32 = is_f32_ndim(py, temperature, 2) && is_f32_ndim(py, specific_humidity, 2);
+    let use_f32 = all_f32_ndim(py, &[temperature, specific_humidity], 2);
     let t_b = borrow_float_2d_c(py, temperature, "temperature", use_f32)?;
     let (ncol, nlev) = t_b.shape();
     let q_b = borrow_float_2d_c_checked(
@@ -2855,14 +2413,12 @@ fn cap_saturation_humidity_hybrid<'py>(
         use_f32,
     )?;
     let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
-        match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::cap_saturation_humidity_hybrid_with_constants(
-                t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, tc,
-            ),
-            None => fullpos_vertical::cap_saturation_humidity_hybrid(
-                t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s,
-            ),
-        }
+        call_tc!(
+            tc_opt.as_ref(),
+            fullpos_vertical::cap_saturation_humidity_hybrid_with_constants,
+            fullpos_vertical::cap_saturation_humidity_hybrid,
+            (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s)
+        )
     });
     into_pyarray_float_2d(py, out, ncol, nlev)
 }
@@ -2885,29 +2441,16 @@ fn gpept<'py>(
     let th_b = borrow_opt_float_2d_c_checked(py, theta, "theta", (ncol, nlev), use_f32)?;
     let (p_1d, p_b) = extract_validated_pressure_1d_or_2d(py, pressure, ncol, nlev)?;
     let p_s = p_b.as_slice();
-    let out = if use_f32 {
-        let (t_s, th_s) = (t_b.as_slice().as_f32(), opt_2d_f32(&th_b));
-        OwnedFloatVec::F32(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gpept_with_constants(
-                    t_s, p_s, th_s, ncol, nlev, p_1d, lneige, tc,
-                ),
-                None => fullpos_vertical::gpept(t_s, p_s, th_s, ncol, nlev, p_1d, lneige),
-            })
-            .map_err(error_to_py)?,
-        )
-    } else {
-        let (t_s, th_s) = (t_b.as_slice().as_f64(), opt_2d_f64(&th_b));
-        OwnedFloatVec::F64(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gpept_with_constants(
-                    t_s, p_s, th_s, ncol, nlev, p_1d, lneige, tc,
-                ),
-                None => fullpos_vertical::gpept(t_s, p_s, th_s, ncol, nlev, p_1d, lneige),
-            })
-            .map_err(error_to_py)?,
-        )
-    };
+    let out = dispatch_f32_f64!(use_f32, |T| {
+        let (t_s, th_s) = (T::from_2d(&t_b), T::opt_2d(&th_b));
+        T::into_owned(call_tc!(
+            detach py,
+            tc_opt.as_ref(),
+            fullpos_vertical::gpept_with_constants,
+            fullpos_vertical::gpept,
+            (t_s, p_s, th_s, ncol, nlev, p_1d, lneige)
+        ))
+    });
     into_pyarray_float_2d(py, out, ncol, nlev)
 }
 
@@ -2926,42 +2469,23 @@ fn gpept_hybrid<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
-    let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
-    let ps_b = borrow_1d::<f64>(py, ps, "ps", "float64")?;
+    let (ak_b, bk_b, ps_b) = extract_hybrid_3(py, ak, bk, ps)?;
     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
 
     let use_f32 = is_f32_ndim(py, temperature, 2) && is_f32_opt_ndim(py, theta, 2);
     let t_b = borrow_float_2d_c(py, temperature, "temperature", use_f32)?;
     let (ncol, nlev) = t_b.shape();
     let th_b = borrow_opt_float_2d_c_checked(py, theta, "theta", (ncol, nlev), use_f32)?;
-    let out = if use_f32 {
-        let (t_s, th_s) = (t_b.as_slice().as_f32(), opt_2d_f32(&th_b));
-        OwnedFloatVec::F32(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gpept_hybrid_with_constants(
-                    t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
-                ),
-                None => {
-                    fullpos_vertical::gpept_hybrid(t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
-                }
-            })
-            .map_err(error_to_py)?,
-        )
-    } else {
-        let (t_s, th_s) = (t_b.as_slice().as_f64(), opt_2d_f64(&th_b));
-        OwnedFloatVec::F64(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gpept_hybrid_with_constants(
-                    t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
-                ),
-                None => {
-                    fullpos_vertical::gpept_hybrid(t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
-                }
-            })
-            .map_err(error_to_py)?,
-        )
-    };
+    let out = dispatch_f32_f64!(use_f32, |T| {
+        let (t_s, th_s) = (T::from_2d(&t_b), T::opt_2d(&th_b));
+        T::into_owned(call_tc!(
+            detach py,
+            tc_opt.as_ref(),
+            fullpos_vertical::gpept_hybrid_with_constants,
+            fullpos_vertical::gpept_hybrid,
+            (t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
+        ))
+    });
     into_pyarray_float_2d(py, out, ncol, nlev)
 }
 
@@ -2978,9 +2502,8 @@ fn gpiet<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let use_f32 = is_f32_ndim(py, temperature, 2)
-        && is_f32_ndim(py, specific_humidity, 2)
-        && is_f32_opt_ndim(py, cp, 2);
+    let use_f32 =
+        all_f32_ndim(py, &[temperature, specific_humidity], 2) && is_f32_opt_ndim(py, cp, 2);
     let t_b = borrow_float_2d_c(py, temperature, "temperature", use_f32)?;
     let (ncol, nlev) = t_b.shape();
     let q_b = borrow_float_2d_c_checked(
@@ -2993,37 +2516,16 @@ fn gpiet<'py>(
     let cp_b = borrow_opt_float_2d_c_checked(py, cp, "cp", (ncol, nlev), use_f32)?;
     let (p_1d, p_b) = extract_validated_pressure_1d_or_2d(py, pressure, ncol, nlev)?;
     let p_s = p_b.as_slice();
-    let out = if use_f32 {
-        let (t_s, q_s, cp_s) = (
-            t_b.as_slice().as_f32(),
-            q_b.as_slice().as_f32(),
-            opt_2d_f32(&cp_b),
-        );
-        OwnedFloatVec::F32(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gpiet_with_constants(
-                    t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige, tc,
-                ),
-                None => fullpos_vertical::gpiet(t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige),
-            })
-            .map_err(error_to_py)?,
-        )
-    } else {
-        let (t_s, q_s, cp_s) = (
-            t_b.as_slice().as_f64(),
-            q_b.as_slice().as_f64(),
-            opt_2d_f64(&cp_b),
-        );
-        OwnedFloatVec::F64(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gpiet_with_constants(
-                    t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige, tc,
-                ),
-                None => fullpos_vertical::gpiet(t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige),
-            })
-            .map_err(error_to_py)?,
-        )
-    };
+    let out = dispatch_f32_f64!(use_f32, |T| {
+        let (t_s, q_s, cp_s) = (T::from_2d(&t_b), T::from_2d(&q_b), T::opt_2d(&cp_b));
+        T::into_owned(call_tc!(
+            detach py,
+            tc_opt.as_ref(),
+            fullpos_vertical::gpiet_with_constants,
+            fullpos_vertical::gpiet,
+            (t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige)
+        ))
+    });
     into_pyarray_float_2d(py, out, ncol, nlev)
 }
 
@@ -3043,14 +2545,11 @@ fn gpiet_hybrid<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
-    let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
-    let ps_b = borrow_1d::<f64>(py, ps, "ps", "float64")?;
+    let (ak_b, bk_b, ps_b) = extract_hybrid_3(py, ak, bk, ps)?;
     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
 
-    let use_f32 = is_f32_ndim(py, temperature, 2)
-        && is_f32_ndim(py, specific_humidity, 2)
-        && is_f32_opt_ndim(py, cp, 2);
+    let use_f32 =
+        all_f32_ndim(py, &[temperature, specific_humidity], 2) && is_f32_opt_ndim(py, cp, 2);
     let t_b = borrow_float_2d_c(py, temperature, "temperature", use_f32)?;
     let (ncol, nlev) = t_b.shape();
     let q_b = borrow_float_2d_c_checked(
@@ -3061,41 +2560,16 @@ fn gpiet_hybrid<'py>(
         use_f32,
     )?;
     let cp_b = borrow_opt_float_2d_c_checked(py, cp, "cp", (ncol, nlev), use_f32)?;
-    let out = if use_f32 {
-        let (t_s, q_s, cp_s) = (
-            t_b.as_slice().as_f32(),
-            q_b.as_slice().as_f32(),
-            opt_2d_f32(&cp_b),
-        );
-        OwnedFloatVec::F32(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gpiet_hybrid_with_constants(
-                    t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
-                ),
-                None => fullpos_vertical::gpiet_hybrid(
-                    t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige,
-                ),
-            })
-            .map_err(error_to_py)?,
-        )
-    } else {
-        let (t_s, q_s, cp_s) = (
-            t_b.as_slice().as_f64(),
-            q_b.as_slice().as_f64(),
-            opt_2d_f64(&cp_b),
-        );
-        OwnedFloatVec::F64(
-            detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => fullpos_vertical::gpiet_hybrid_with_constants(
-                    t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, tc,
-                ),
-                None => fullpos_vertical::gpiet_hybrid(
-                    t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige,
-                ),
-            })
-            .map_err(error_to_py)?,
-        )
-    };
+    let out = dispatch_f32_f64!(use_f32, |T| {
+        let (t_s, q_s, cp_s) = (T::from_2d(&t_b), T::from_2d(&q_b), T::opt_2d(&cp_b));
+        T::into_owned(call_tc!(
+            detach py,
+            tc_opt.as_ref(),
+            fullpos_vertical::gpiet_hybrid_with_constants,
+            fullpos_vertical::gpiet_hybrid,
+            (t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
+        ))
+    });
     into_pyarray_float_2d(py, out, ncol, nlev)
 }
 
@@ -3121,10 +2595,12 @@ fn ctvtot<'py>(
         )));
     }
     let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
-        match tc_opt.as_ref() {
-            Some(tc) => fullpos_vertical::ctvtot_with_constants(t_s, q_s, to_virtual, tc),
-            None => fullpos_vertical::ctvtot(t_s, q_s, to_virtual),
-        }
+        call_tc!(
+            tc_opt.as_ref(),
+            fullpos_vertical::ctvtot_with_constants,
+            fullpos_vertical::ctvtot,
+            (t_s, q_s, to_virtual)
+        )
     });
     into_pyarray_float_dyn(py, out, t_shape)
 }

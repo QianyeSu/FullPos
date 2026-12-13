@@ -35,25 +35,10 @@ use pyo3::types::PyDict;
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    copy_2d_row_major, copy_3d_row_major, into_c_pyarray2, value_err, Buf1Or2Or3D, Buf2Or3D,
-    FloatSlice,
+    copy_2d_row_major, copy_3d_row_major, into_c_pyarray2, into_pyarray1, value_err, Buf1Or2Or3D,
+    Buf2Or3D, FloatBuf2Or3D, FloatSlice,
 };
 use crate::{detach_scoped, error_to_py};
-
-enum StridedChunk<'py> {
-    F32(Buf2Or3D<'py, f32>),
-    F64(Buf2Or3D<'py, f64>),
-}
-
-impl StridedChunk<'_> {
-    #[inline]
-    fn as_slice(&self) -> FloatSlice<'_> {
-        match self {
-            Self::F32(b) => FloatSlice::F32(b.as_slice()),
-            Self::F64(b) => FloatSlice::F64(b.as_slice()),
-        }
-    }
-}
 
 enum Vec1Or2<'py> {
     F32(Buf1Or2Or3D<'py, f32>),
@@ -181,30 +166,23 @@ fn extract_strided_chunk<'py>(
     name: &str,
     expected_ncol: usize,
     expected_cl: usize,
-) -> PyResult<(StridedChunk<'py>, usize, usize)> {
-    if obj.cast::<PyArray2<f32>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray2<'py, f32>>()?;
-        let (buf, no, ni) = finish_strided_2d(ro, name, expected_ncol, expected_cl)?;
-        return Ok((StridedChunk::F32(buf), no, ni));
+) -> PyResult<(FloatBuf2Or3D<'py>, usize, usize)> {
+    macro_rules! try_cast {
+        ($arr:ty, $variant:ident, $finish:ident) => {
+            if obj.cast::<$arr>().is_ok() {
+                let ro = obj.extract()?;
+                let (buf, no, ni) = $finish(ro, name, expected_ncol, expected_cl)?;
+                return Ok((FloatBuf2Or3D::$variant(buf), no, ni));
+            }
+        };
     }
-    if obj.cast::<PyArray3<f32>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray3<'py, f32>>()?;
-        let (buf, no, ni) = finish_strided_3d(ro, name, expected_ncol, expected_cl)?;
-        return Ok((StridedChunk::F32(buf), no, ni));
-    }
-    if obj.cast::<PyArray2<f64>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray2<'py, f64>>()?;
-        let (buf, no, ni) = finish_strided_2d(ro, name, expected_ncol, expected_cl)?;
-        return Ok((StridedChunk::F64(buf), no, ni));
-    }
-    if obj.cast::<PyArray3<f64>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray3<'py, f64>>()?;
-        let (buf, no, ni) = finish_strided_3d(ro, name, expected_ncol, expected_cl)?;
-        return Ok((StridedChunk::F64(buf), no, ni));
-    }
+    try_cast!(PyArray2<f32>, F32, finish_strided_2d);
+    try_cast!(PyArray3<f32>, F32, finish_strided_3d);
+    try_cast!(PyArray2<f64>, F64, finish_strided_2d);
+    try_cast!(PyArray3<f64>, F64, finish_strided_3d);
     if let Ok(ro) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
         let (buf, no, ni) = finish_strided_2d(ro, name, expected_ncol, expected_cl)?;
-        return Ok((StridedChunk::F64(buf), no, ni));
+        return Ok((FloatBuf2Or3D::F64(buf), no, ni));
     }
     let ro3 = obj.extract::<PyReadonlyArray3<'py, f64>>().map_err(|_| {
         value_err(format!(
@@ -212,7 +190,7 @@ fn extract_strided_chunk<'py>(
         ))
     })?;
     let (buf, no, ni) = finish_strided_3d(ro3, name, expected_ncol, expected_cl)?;
-    Ok((StridedChunk::F64(buf), no, ni))
+    Ok((FloatBuf2Or3D::F64(buf), no, ni))
 }
 
 fn extract_opt_strided_chunk<'py>(
@@ -220,10 +198,33 @@ fn extract_opt_strided_chunk<'py>(
     name: &str,
     expected_ncol: usize,
     expected_cl: usize,
-) -> PyResult<Option<(StridedChunk<'py>, usize, usize)>> {
+) -> PyResult<Option<(FloatBuf2Or3D<'py>, usize, usize)>> {
     obj.filter(|x| !x.is_none())
         .map(|x| extract_strided_chunk(x, name, expected_ncol, expected_cl))
         .transpose()
+}
+
+fn extract_t_and_checked_opt_q<'py>(
+    t: &Bound<'py, PyAny>,
+    q: Option<&Bound<'py, PyAny>>,
+    ncol: usize,
+    cl: usize,
+) -> PyResult<(
+    FloatBuf2Or3D<'py>,
+    Option<(FloatBuf2Or3D<'py>, usize, usize)>,
+    usize,
+    usize,
+)> {
+    let (tb, no, ni) = extract_strided_chunk(t, "t", ncol, cl)?;
+    let q_ext = extract_opt_strided_chunk(q, "q", ncol, cl)?;
+    if let Some((_, q_no, q_ni)) = &q_ext {
+        if *q_no != no || *q_ni != ni {
+            return Err(value_err(
+                "q chunk layout must match t chunk layout".to_string(),
+            ));
+        }
+    }
+    Ok((tb, q_ext, no, ni))
 }
 
 fn finish_coord_1d<'py, T: Element + Copy>(
@@ -277,42 +278,23 @@ fn extract_coord_chunk<'py>(
     expected_ncol: usize,
     expected_lev: usize,
 ) -> PyResult<(Vec1Or2<'py>, bool)> {
-    if obj.cast::<PyArray1<f32>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray1<'py, f32>>()?;
-        return Ok((Vec1Or2::F32(finish_coord_1d(ro, name, expected_lev)?), true));
+    macro_rules! try_cast {
+        ($arr:ty, $variant:ident, $is_1d:expr, $finish:ident $(, $ncol:expr)?) => {
+            if obj.cast::<$arr>().is_ok() {
+                let ro = obj.extract()?;
+                return Ok((
+                    Vec1Or2::$variant($finish(ro, name, $($ncol,)? expected_lev)?),
+                    $is_1d,
+                ));
+            }
+        };
     }
-    if obj.cast::<PyArray1<f64>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray1<'py, f64>>()?;
-        return Ok((Vec1Or2::F64(finish_coord_1d(ro, name, expected_lev)?), true));
-    }
-    if obj.cast::<PyArray2<f32>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray2<'py, f32>>()?;
-        return Ok((
-            Vec1Or2::F32(finish_coord_2d(ro, name, expected_ncol, expected_lev)?),
-            false,
-        ));
-    }
-    if obj.cast::<PyArray3<f32>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray3<'py, f32>>()?;
-        return Ok((
-            Vec1Or2::F32(finish_coord_3d(ro, name, expected_ncol, expected_lev)?),
-            false,
-        ));
-    }
-    if obj.cast::<PyArray2<f64>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray2<'py, f64>>()?;
-        return Ok((
-            Vec1Or2::F64(finish_coord_2d(ro, name, expected_ncol, expected_lev)?),
-            false,
-        ));
-    }
-    if obj.cast::<PyArray3<f64>>().is_ok() {
-        let ro = obj.extract::<PyReadonlyArray3<'py, f64>>()?;
-        return Ok((
-            Vec1Or2::F64(finish_coord_3d(ro, name, expected_ncol, expected_lev)?),
-            false,
-        ));
-    }
+    try_cast!(PyArray1<f32>, F32, true, finish_coord_1d);
+    try_cast!(PyArray1<f64>, F64, true, finish_coord_1d);
+    try_cast!(PyArray2<f32>, F32, false, finish_coord_2d, expected_ncol);
+    try_cast!(PyArray3<f32>, F32, false, finish_coord_3d, expected_ncol);
+    try_cast!(PyArray2<f64>, F64, false, finish_coord_2d, expected_ncol);
+    try_cast!(PyArray3<f64>, F64, false, finish_coord_3d, expected_ncol);
     if let Ok(ro1) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
         return Ok((
             Vec1Or2::F64(finish_coord_1d(ro1, name, expected_lev)?),
@@ -557,6 +539,300 @@ fn merge_acc<A: MergeableAccumulator>(dst: &mut A, src: &A) -> PyResult<()> {
 }
 
 // ============================================================================
+// Declarative Macros for Chunk Dispatch & Unified #[pymethods] Generation
+// ============================================================================
+
+macro_rules! dispatch_strided_chunk_update {
+    (
+        $py:expr,
+        req: [$($req:ident),+ $(,)?],
+        opt: [$($opt:ident),* $(,)?],
+        |$T:ident, ($($req_arg:ident),+), ($($opt_arg:ident),*)| $body:expr
+    ) => {
+        detach_scoped($py, || {
+            if $($req.is_f32())&&+ $(&& $opt.is_none_or(|x| x.is_f32()))* {
+                type $T = f32;
+                $(let $req_arg = $req.as_f32();)+
+                $(let $opt_arg = $opt.map(|x| x.as_f32());)*
+                $body
+            } else {
+                type $T = f64;
+                $(let $req_arg = $req.as_f64_cow();)+
+                $(let $opt_arg = $opt.map(|x| x.as_f64_cow());)*
+                $(let $req_arg: &[f64] = &$req_arg;)+
+                $(let $opt_arg: Option<&[f64]> = $opt_arg.as_deref();)*
+                $body
+            }
+        })
+        .map_err(error_to_py)
+    };
+}
+
+macro_rules! dispatch_opt_coord_arms {
+    ($P:ident, $pr:expr, $ps:ident, $p1d:ident, $body:expr) => {
+        match $pr {
+            None => {
+                type $P = f64;
+                let $ps: Option<&[f64]> = None;
+                let $p1d = false;
+                $body
+            }
+            Some((p_raw, $p1d)) if p_raw.is_f32() => {
+                type $P = f32;
+                let $ps = Some(p_raw.as_f32());
+                $body
+            }
+            Some((p_raw, $p1d)) => {
+                type $P = f64;
+                let $ps = Some(p_raw.as_f64());
+                $body
+            }
+        }
+    };
+}
+
+macro_rules! dispatch_chunk_opt_coord {
+    (
+        $py:expr,
+        req: [$($req:ident),+ $(,)?],
+        coord: $pr:expr,
+        |$T:ident, $P:ident, ($($req_arg:ident),+), $ps:ident, $p1d:ident| $body:expr
+    ) => {
+        detach_scoped($py, || {
+            if $($req.is_f32())&&+ {
+                type $T = f32;
+                $(let $req_arg = $req.as_f32();)+
+                dispatch_opt_coord_arms!($P, $pr, $ps, $p1d, $body)
+            } else {
+                type $T = f64;
+                $(let $req_arg = $req.as_f64_cow();)+
+                $(let $req_arg: &[f64] = &$req_arg;)+
+                dispatch_opt_coord_arms!($P, $pr, $ps, $p1d, $body)
+            }
+        })
+        .map_err(error_to_py)
+    };
+}
+
+macro_rules! dispatch_req_coord_arms {
+    ($C:ident, $cr:expr, $cs:ident, $body:expr) => {
+        if $cr.is_f32() {
+            type $C = f32;
+            let $cs = $cr.as_f32();
+            $body
+        } else {
+            type $C = f64;
+            let $cs = $cr.as_f64();
+            $body
+        }
+    };
+}
+
+macro_rules! dispatch_chunk_req_coord {
+    (
+        $py:expr,
+        req: [$($req:ident),+ $(,)?],
+        opt: [$($opt:ident),* $(,)?],
+        coord: $cr:expr,
+        |$T:ident, $C:ident, ($($req_arg:ident),+), ($($opt_arg:ident),*), $cs:ident| $body:expr
+    ) => {
+        detach_scoped($py, || {
+            if $($req.is_f32())&&+ $(&& $opt.is_none_or(|x| x.is_f32()))* {
+                type $T = f32;
+                $(let $req_arg = $req.as_f32();)+
+                $(let $opt_arg = $opt.map(|x| x.as_f32());)*
+                dispatch_req_coord_arms!($C, $cr, $cs, $body)
+            } else {
+                type $T = f64;
+                $(let $req_arg = $req.as_f64_cow();)+
+                $(let $opt_arg = $opt.map(|x| x.as_f64_cow());)*
+                $(let $req_arg: &[f64] = &$req_arg;)+
+                $(let $opt_arg: Option<&[f64]> = $opt_arg.as_deref();)*
+                dispatch_req_coord_arms!($C, $cr, $cs, $body)
+            }
+        })
+        .map_err(error_to_py)
+    };
+}
+
+macro_rules! impl_memory_estimate_pymethods {
+    ($($field:ident : $ty:ty),+ $(,)?) => {
+        #[pymethods]
+        impl StreamingMemoryEstimate {
+            $(
+                #[getter]
+                fn $field(&self) -> $ty {
+                    self.inner.$field
+                }
+            )+
+
+            fn as_tuple(&self) -> (u64, u64, u64, u64) {
+                self.inner.as_tuple()
+            }
+
+            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                let d = PyDict::new(py);
+                $(d.set_item(stringify!($field), self.inner.$field)?;)+
+                Ok(d)
+            }
+
+            fn __repr__(&self) -> String {
+                format!(
+                    "StreamingMemoryEstimate(ncol={}, nlev={}, chunk_levels={}, state_bytes={}, per_level_input_bytes={}, per_chunk_input_bytes={}, tile_scratch_bytes={}, peak_bytes={})",
+                    self.inner.ncol,
+                    self.inner.nlev,
+                    self.inner.chunk_levels,
+                    self.inner.state_bytes,
+                    self.inner.per_level_input_bytes,
+                    self.inner.per_chunk_input_bytes,
+                    self.inner.tile_scratch_bytes,
+                    self.inner.peak_bytes,
+                )
+            }
+        }
+    };
+}
+
+/// Outer `#[pymethods]` generator for state wrapper classes (`HydrostaticStreamState`, `ChunkSeamState`).
+macro_rules! impl_stream_state_pymethods {
+    (
+        $Struct:ident,
+        method_getters: [$($mg:ident : $mty:ty),* $(,)?],
+        field_getters: [$($fg:ident => $field:ident : $fty:ty),* $(,)?],
+        { $($item:tt)* }
+    ) => {
+        #[pymethods]
+        impl $Struct {
+            $($item)*
+
+            $(
+                #[getter]
+                fn $mg(&self) -> $mty {
+                    self.inner.$mg()
+                }
+            )*
+
+            $(
+                #[getter]
+                fn $fg(&self) -> $fty {
+                    self.inner.$field
+                }
+            )*
+
+            fn memory_bytes(&self) -> u64 {
+                self.inner.memory_bytes()
+            }
+
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+
+            fn validate_chunk_range(&self, k_start: usize, k_stop: usize) -> PyResult<()> {
+                self.inner
+                    .validate_chunk_range(k_start, k_stop)
+                    .map_err(error_to_py)
+            }
+        }
+    };
+}
+
+/// Outer `#[pymethods]` generator for streaming accumulators.
+/// Must expand to a single complete `#[pymethods] impl $Struct` block (PyO3 0.30 requirement).
+macro_rules! impl_streaming_pymethods {
+    (
+        $Struct:ident,
+        getters: [$($getter:ident : $gty:ty),* $(,)?],
+        $(merge: $merge_fn:ident,)?
+        $(finalize_2d: $fin2d:ident,)?
+        $(finalize_1d: $fin1d:ident,)?
+        { $($item:tt)* }
+    ) => {
+        #[pymethods]
+        impl $Struct {
+            $($item)*
+
+            $(
+                #[getter]
+                fn $getter(&self) -> $gty {
+                    self.inner.$getter()
+                }
+            )*
+
+            $(
+                #[pyo3(signature = (consume=false))]
+                fn $fin2d<'py>(
+                    &mut self,
+                    py: Python<'py>,
+                    consume: bool,
+                ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+                    let flat = self
+                        .inner
+                        .finalize_with_consume(consume)
+                        .map_err(error_to_py)?;
+                    vec_to_py2d(py, flat, self.inner.ncol(), self.inner.nout())
+                }
+            )?
+
+            $(
+                #[pyo3(signature = (consume=false))]
+                fn $fin1d<'py>(
+                    &mut self,
+                    py: Python<'py>,
+                    consume: bool,
+                ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+                    let out = self
+                        .inner
+                        .finalize_with_consume(consume)
+                        .map_err(error_to_py)?;
+                    Ok(vec_to_py1d(py, out))
+                }
+            )?
+
+            fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
+                estimate_mem(&self.inner, chunk_levels)
+            }
+
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+
+            $(
+                fn $merge_fn(&mut self, other: &Self) -> PyResult<()> {
+                    merge_acc(&mut self.inner, &other.inner)
+                }
+            )?
+        }
+    };
+}
+
+/// Defines a bottom-up accumulator `#[pyclass]` struct (`inner`, `nlev`, `ncol`) and its unified `#[pymethods]` impl.
+macro_rules! define_bottom_up_accumulator {
+    (
+        $Struct:ident,
+        $pyname:literal,
+        $RsStruct:ident
+        $(, finalize_1d: $fin1d:ident)?
+        ;
+        { $($item:tt)* }
+    ) => {
+        #[pyclass(name = $pyname)]
+        #[derive(Clone)]
+        pub struct $Struct {
+            inner: $RsStruct,
+            nlev: usize,
+            ncol: usize,
+        }
+
+        impl_streaming_pymethods!(
+            $Struct,
+            getters: [],
+            $(finalize_1d: $fin1d,)?
+            { $($item)* }
+        );
+    };
+}
+
+// ============================================================================
 // Core State & Memory Estimate Classes
 // ============================================================================
 
@@ -572,79 +848,16 @@ impl StreamingMemoryEstimate {
     }
 }
 
-#[pymethods]
-impl StreamingMemoryEstimate {
-    #[getter]
-    fn state_bytes(&self) -> u64 {
-        self.inner.state_bytes
-    }
-
-    #[getter]
-    fn per_level_input_bytes(&self) -> u64 {
-        self.inner.per_level_input_bytes
-    }
-
-    #[getter]
-    fn per_chunk_input_bytes(&self) -> u64 {
-        self.inner.per_chunk_input_bytes
-    }
-
-    #[getter]
-    fn tile_scratch_bytes(&self) -> u64 {
-        self.inner.tile_scratch_bytes
-    }
-
-    #[getter]
-    fn peak_bytes(&self) -> u64 {
-        self.inner.peak_bytes
-    }
-
-    #[getter]
-    fn ncol(&self) -> usize {
-        self.inner.ncol
-    }
-
-    #[getter]
-    fn nlev(&self) -> usize {
-        self.inner.nlev
-    }
-
-    #[getter]
-    fn chunk_levels(&self) -> usize {
-        self.inner.chunk_levels
-    }
-
-    fn as_tuple(&self) -> (u64, u64, u64, u64) {
-        self.inner.as_tuple()
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("state_bytes", self.inner.state_bytes)?;
-        d.set_item("per_level_input_bytes", self.inner.per_level_input_bytes)?;
-        d.set_item("per_chunk_input_bytes", self.inner.per_chunk_input_bytes)?;
-        d.set_item("tile_scratch_bytes", self.inner.tile_scratch_bytes)?;
-        d.set_item("peak_bytes", self.inner.peak_bytes)?;
-        d.set_item("ncol", self.inner.ncol)?;
-        d.set_item("nlev", self.inner.nlev)?;
-        d.set_item("chunk_levels", self.inner.chunk_levels)?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "StreamingMemoryEstimate(ncol={}, nlev={}, chunk_levels={}, state_bytes={}, per_level_input_bytes={}, per_chunk_input_bytes={}, tile_scratch_bytes={}, peak_bytes={})",
-            self.inner.ncol,
-            self.inner.nlev,
-            self.inner.chunk_levels,
-            self.inner.state_bytes,
-            self.inner.per_level_input_bytes,
-            self.inner.per_chunk_input_bytes,
-            self.inner.tile_scratch_bytes,
-            self.inner.peak_bytes,
-        )
-    }
-}
+impl_memory_estimate_pymethods!(
+    state_bytes: u64,
+    per_level_input_bytes: u64,
+    per_chunk_input_bytes: u64,
+    tile_scratch_bytes: u64,
+    peak_bytes: u64,
+    ncol: usize,
+    nlev: usize,
+    chunk_levels: usize,
+);
 
 #[pyclass(name = "HydrostaticStreamState")]
 #[derive(Clone)]
@@ -652,88 +865,60 @@ pub struct HydrostaticStreamState {
     inner: RsHydrostaticStreamState,
 }
 
-#[pymethods]
-impl HydrostaticStreamState {
-    #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, phis=None, constants=None))]
-    fn new_hybrid(
-        py: Python<'_>,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        phis: Option<&Bound<'_, PyAny>>,
-        constants: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let inner =
-            RsHydrostaticStreamState::new_hybrid(&ak_v, &bk_v, &ps_v, phis_v.as_deref(), tc)
-                .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None))]
-    fn new_pressure(
-        py: Python<'_>,
+impl_stream_state_pymethods!(
+    HydrostaticStreamState,
+    method_getters: [
         ncol: usize,
         nlev: usize,
-        reversed: bool,
-        phis: Option<&Bound<'_, PyAny>>,
-        constants: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let tc = parse_constants(py, constants)?;
-        let inner =
-            RsHydrostaticStreamState::new_pressure(ncol, nlev, reversed, phis_v.as_deref(), tc)
-                .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
+        cursor_k: usize,
+        is_hybrid: bool,
+        is_reversed: bool,
+        n_pure_pressure: usize,
+    ],
+    field_getters: [],
+    {
+        #[staticmethod]
+        #[pyo3(signature = (ak, bk, ps, phis=None, constants=None))]
+        fn new_hybrid(
+            py: Python<'_>,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            phis: Option<&Bound<'_, PyAny>>,
+            constants: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Self> {
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let phis_v = extract_opt_flat_f64(phis, "phis")?;
+            let inner =
+                RsHydrostaticStreamState::new_hybrid(&ak_v, &bk_v, &ps_v, phis_v.as_deref(), tc)
+                    .map_err(error_to_py)?;
+            Ok(Self { inner })
+        }
 
-    #[getter]
-    fn ncol(&self) -> usize {
-        self.inner.ncol()
+        #[staticmethod]
+        #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None))]
+        fn new_pressure(
+            py: Python<'_>,
+            ncol: usize,
+            nlev: usize,
+            reversed: bool,
+            phis: Option<&Bound<'_, PyAny>>,
+            constants: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Self> {
+            let phis_v = extract_opt_flat_f64(phis, "phis")?;
+            let tc = parse_constants(py, constants)?;
+            let inner = RsHydrostaticStreamState::new_pressure(
+                ncol,
+                nlev,
+                reversed,
+                phis_v.as_deref(),
+                tc,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
+        }
     }
-
-    #[getter]
-    fn nlev(&self) -> usize {
-        self.inner.nlev()
-    }
-
-    #[getter]
-    fn cursor_k(&self) -> usize {
-        self.inner.cursor_k()
-    }
-
-    #[getter]
-    fn is_hybrid(&self) -> bool {
-        self.inner.is_hybrid()
-    }
-
-    #[getter]
-    fn is_reversed(&self) -> bool {
-        self.inner.is_reversed()
-    }
-
-    #[getter]
-    fn n_pure_pressure(&self) -> usize {
-        self.inner.n_pure_pressure()
-    }
-
-    fn memory_bytes(&self) -> u64 {
-        self.inner.memory_bytes()
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-
-    fn validate_chunk_range(&self, k_start: usize, k_stop: usize) -> PyResult<()> {
-        self.inner
-            .validate_chunk_range(k_start, k_stop)
-            .map_err(error_to_py)
-    }
-}
+);
 
 #[pyclass(name = "ChunkSeamState")]
 #[derive(Clone)]
@@ -752,77 +937,44 @@ fn parse_direction(direction: &str) -> PyResult<StreamDirection> {
     }
 }
 
-#[pymethods]
-impl ChunkSeamState {
-    #[new]
-    #[pyo3(signature = (ncol, nlev, overlap_levels=1, n_fields=1, direction="bottom_up", track_done=false, half_seam=false))]
-    fn new(
-        ncol: usize,
-        nlev: usize,
-        overlap_levels: usize,
-        n_fields: usize,
-        direction: &str,
-        track_done: bool,
-        half_seam: bool,
-    ) -> PyResult<Self> {
-        let dir = parse_direction(direction)?;
-        let mut inner =
-            RsChunkSeamState::new(ncol, nlev, overlap_levels, n_fields, dir, track_done)
-                .map_err(error_to_py)?;
-        if half_seam {
-            inner = inner.with_half_seam();
+impl_stream_state_pymethods!(
+    ChunkSeamState,
+    method_getters: [],
+    field_getters: [
+        ncol => ncol: usize,
+        nlev => nlev: usize,
+        overlap_levels => overlap_levels: usize,
+        n_fields => n_fields: usize,
+        populated_levels => populated_levels: usize,
+        cursor_k => next_k: usize,
+    ],
+    {
+        #[new]
+        #[pyo3(signature = (ncol, nlev, overlap_levels=1, n_fields=1, direction="bottom_up", track_done=false, half_seam=false))]
+        fn new(
+            ncol: usize,
+            nlev: usize,
+            overlap_levels: usize,
+            n_fields: usize,
+            direction: &str,
+            track_done: bool,
+            half_seam: bool,
+        ) -> PyResult<Self> {
+            let dir = parse_direction(direction)?;
+            let mut inner =
+                RsChunkSeamState::new(ncol, nlev, overlap_levels, n_fields, dir, track_done)
+                    .map_err(error_to_py)?;
+            if half_seam {
+                inner = inner.with_half_seam();
+            }
+            Ok(Self { inner })
         }
-        Ok(Self { inner })
-    }
 
-    #[getter]
-    fn ncol(&self) -> usize {
-        self.inner.ncol
+        fn is_all_done(&self) -> bool {
+            self.inner.is_all_done()
+        }
     }
-
-    #[getter]
-    fn nlev(&self) -> usize {
-        self.inner.nlev
-    }
-
-    #[getter]
-    fn overlap_levels(&self) -> usize {
-        self.inner.overlap_levels
-    }
-
-    #[getter]
-    fn n_fields(&self) -> usize {
-        self.inner.n_fields
-    }
-
-    #[getter]
-    fn populated_levels(&self) -> usize {
-        self.inner.populated_levels
-    }
-
-    #[getter]
-    fn cursor_k(&self) -> usize {
-        self.inner.next_k
-    }
-
-    fn is_all_done(&self) -> bool {
-        self.inner.is_all_done()
-    }
-
-    fn memory_bytes(&self) -> u64 {
-        self.inner.memory_bytes()
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-
-    fn validate_chunk_range(&self, k_start: usize, k_stop: usize) -> PyResult<()> {
-        self.inner
-            .validate_chunk_range(k_start, k_stop)
-            .map_err(error_to_py)
-    }
-}
+);
 
 // ============================================================================
 // StreamingColumnIntegralAccumulator
@@ -874,562 +1026,368 @@ pub struct StreamingColumnIntegralAccumulator {
     inner: RsStreamingColumnIntegralAccumulator,
 }
 
-#[pymethods]
-impl StreamingColumnIntegralAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (mode, ak, bk, ps, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid(
-        py: Python<'_>,
-        mode: &str,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        phis: Option<&Bound<'_, PyAny>>,
-        p_top: Option<&Bound<'_, PyAny>>,
-        p_bottom: Option<&Bound<'_, PyAny>>,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-        divide_by_g: bool,
-        skipna: bool,
-        has_q: bool,
-        has_ke: bool,
-    ) -> PyResult<Self> {
-        let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ps_v.len(), phis, p_top, p_bottom)?;
-        let inner = RsStreamingColumnIntegralAccumulator::new_hybrid(
-            m,
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            phis_v.as_deref(),
-            pt_b.as_spec(),
-            pb_b.as_spec(),
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (mode, ncol, p_half_1d, ps=None, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
-    #[allow(clippy::too_many_arguments)]
-    fn half_pressure_1d(
-        py: Python<'_>,
-        mode: &str,
-        ncol: usize,
-        p_half_1d: &Bound<'_, PyAny>,
-        ps: Option<&Bound<'_, PyAny>>,
-        phis: Option<&Bound<'_, PyAny>>,
-        p_top: Option<&Bound<'_, PyAny>>,
-        p_bottom: Option<&Bound<'_, PyAny>>,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-        divide_by_g: bool,
-        skipna: bool,
-        has_q: bool,
-        has_ke: bool,
-    ) -> PyResult<Self> {
-        let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
-        let ph_v = extract_1d_f64(p_half_1d, "p_half_1d")?;
-        let ps_v = extract_opt_flat_f64(ps, "ps")?;
-        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
-        let tc = parse_constants(py, constants)?;
-        let inner = RsStreamingColumnIntegralAccumulator::new_half_pressure_1d(
-            m,
-            ncol,
-            &ph_v,
-            ps_v.as_deref(),
-            phis_v.as_deref(),
-            pt_b.as_spec(),
-            pb_b.as_spec(),
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (mode, ncol, nlev, reversed=false, ps=None, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
-    #[allow(clippy::too_many_arguments)]
-    fn half_pressure_chunked(
-        py: Python<'_>,
-        mode: &str,
-        ncol: usize,
-        nlev: usize,
-        reversed: bool,
-        ps: Option<&Bound<'_, PyAny>>,
-        phis: Option<&Bound<'_, PyAny>>,
-        p_top: Option<&Bound<'_, PyAny>>,
-        p_bottom: Option<&Bound<'_, PyAny>>,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-        divide_by_g: bool,
-        skipna: bool,
-        has_q: bool,
-        has_ke: bool,
-    ) -> PyResult<Self> {
-        let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
-        let ps_v = extract_opt_flat_f64(ps, "ps")?;
-        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
-        let tc = parse_constants(py, constants)?;
-        let inner = RsStreamingColumnIntegralAccumulator::new_half_pressure_chunked(
-            m,
-            ncol,
-            nlev,
-            reversed,
-            ps_v.as_deref(),
-            phis_v.as_deref(),
-            pt_b.as_spec(),
-            pb_b.as_spec(),
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (mode, ncol, p_full_1d, ps=None, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
-    #[allow(clippy::too_many_arguments)]
-    fn full_pressure_1d(
-        py: Python<'_>,
-        mode: &str,
-        ncol: usize,
-        p_full_1d: &Bound<'_, PyAny>,
-        ps: Option<&Bound<'_, PyAny>>,
-        phis: Option<&Bound<'_, PyAny>>,
-        p_top: Option<&Bound<'_, PyAny>>,
-        p_bottom: Option<&Bound<'_, PyAny>>,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-        divide_by_g: bool,
-        skipna: bool,
-        has_q: bool,
-        has_ke: bool,
-    ) -> PyResult<Self> {
-        let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
-        let pf_v = extract_1d_f64(p_full_1d, "p_full_1d")?;
-        let ps_v = extract_opt_flat_f64(ps, "ps")?;
-        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
-        let tc = parse_constants(py, constants)?;
-        let inner = RsStreamingColumnIntegralAccumulator::new_full_pressure_1d(
-            m,
-            ncol,
-            &pf_v,
-            ps_v.as_deref(),
-            phis_v.as_deref(),
-            pt_b.as_spec(),
-            pb_b.as_spec(),
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (mode, ncol, nlev, direction="bottom_up", ps=None, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
-    #[allow(clippy::too_many_arguments)]
-    fn full_pressure_chunked(
-        py: Python<'_>,
-        mode: &str,
-        ncol: usize,
-        nlev: usize,
-        direction: &str,
-        ps: Option<&Bound<'_, PyAny>>,
-        phis: Option<&Bound<'_, PyAny>>,
-        p_top: Option<&Bound<'_, PyAny>>,
-        p_bottom: Option<&Bound<'_, PyAny>>,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-        divide_by_g: bool,
-        skipna: bool,
-        has_q: bool,
-        has_ke: bool,
-    ) -> PyResult<Self> {
-        let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
-        let dir = parse_direction(direction)?;
-        let ps_v = extract_opt_flat_f64(ps, "ps")?;
-        let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
-        let tc = parse_constants(py, constants)?;
-        let inner = RsStreamingColumnIntegralAccumulator::new_full_pressure_chunked(
-            m,
-            ncol,
-            nlev,
-            dir,
-            ps_v.as_deref(),
-            phis_v.as_deref(),
-            pt_b.as_spec(),
-            pb_b.as_spec(),
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[getter]
-    fn ncol(&self) -> usize {
-        self.inner.ncol()
-    }
-
-    #[getter]
-    fn nlev(&self) -> usize {
-        self.inner.nlev()
-    }
-
-    #[getter]
-    fn levels_accumulated(&self) -> usize {
-        self.inner.levels_accumulated()
-    }
-
-    #[getter]
-    fn is_complete(&self) -> bool {
-        self.inner.is_complete()
-    }
-
-    #[pyo3(signature = (k_start, k_stop, values, p_chunk=None))]
-    fn update_scalar(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        values: &Bound<'_, PyAny>,
-        p_chunk: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
-        let cl = ke - ks;
-        let ncol = self.inner.ncol();
-        let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
-        let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
-
-        let vr = vbuf.as_slice();
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
-
-        macro_rules! call_scalar {
-            ($t:ty, $p:ty, $v:expr, $ps:expr, $p1d:expr) => {
-                self.inner
-                    .update_scalar_chunk::<$t, $p>(ks, ke, $v, $ps, $p1d, n_outer, n_inner)
-            };
-        }
-
-        detach_scoped(py, || match (vr.is_f32(), pr) {
-            (true, None) => call_scalar!(f32, f64, vr.as_f32(), None, false),
-            (false, None) => call_scalar!(f64, f64, vr.as_f64(), None, false),
-            (true, Some((p_raw, p1d))) if p_raw.is_f32() => {
-                call_scalar!(f32, f32, vr.as_f32(), Some(p_raw.as_f32()), p1d)
-            }
-            (true, Some((p_raw, p1d))) => {
-                call_scalar!(f32, f64, vr.as_f32(), Some(p_raw.as_f64()), p1d)
-            }
-            (false, Some((p_raw, p1d))) if p_raw.is_f32() => {
-                call_scalar!(f64, f32, vr.as_f64(), Some(p_raw.as_f32()), p1d)
-            }
-            (false, Some((p_raw, p1d))) => {
-                call_scalar!(f64, f64, vr.as_f64(), Some(p_raw.as_f64()), p1d)
-            }
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (k_start, k_stop, q, u, v, p_chunk=None))]
-    fn update_ivt(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        q: &Bound<'_, PyAny>,
-        u: &Bound<'_, PyAny>,
-        v: &Bound<'_, PyAny>,
-        p_chunk: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
-        let cl = ke - ks;
-        let ncol = self.inner.ncol();
-        let (qbuf, n_outer, n_inner) = extract_strided_chunk(q, "q", ncol, cl)?;
-        let (ubuf, uo, ui) = extract_strided_chunk(u, "u", ncol, cl)?;
-        let (vbuf, vo, vi) = extract_strided_chunk(v, "v", ncol, cl)?;
-        if (uo, ui) != (n_outer, n_inner) || (vo, vi) != (n_outer, n_inner) {
-            return Err(value_err("q, u, v layouts must match".to_owned()));
-        }
-        let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
-        let (qr, ur, vr) = (qbuf.as_slice(), ubuf.as_slice(), vbuf.as_slice());
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
-        let all_f32 = qr.is_f32() && ur.is_f32() && vr.is_f32();
-
-        macro_rules! call_ivt {
-            ($t:ty, $p:ty, $q:expr, $u:expr, $v:expr, $ps:expr, $p1d:expr) => {
-                self.inner
-                    .update_ivt_chunk::<$t, $p>(ks, ke, $q, $u, $v, $ps, $p1d, n_outer, n_inner)
-            };
-        }
-
-        detach_scoped(py, || {
-            if all_f32 {
-                match pr {
-                    None => call_ivt!(f32, f64, qr.as_f32(), ur.as_f32(), vr.as_f32(), None, false),
-                    Some((p_raw, p1d)) if p_raw.is_f32() => call_ivt!(
-                        f32,
-                        f32,
-                        qr.as_f32(),
-                        ur.as_f32(),
-                        vr.as_f32(),
-                        Some(p_raw.as_f32()),
-                        p1d
-                    ),
-                    Some((p_raw, p1d)) => call_ivt!(
-                        f32,
-                        f64,
-                        qr.as_f32(),
-                        ur.as_f32(),
-                        vr.as_f32(),
-                        Some(p_raw.as_f64()),
-                        p1d
-                    ),
-                }
-            } else {
-                let (q64, u64, v64) = (qr.as_f64_cow(), ur.as_f64_cow(), vr.as_f64_cow());
-                match pr {
-                    None => call_ivt!(f64, f64, &q64, &u64, &v64, None, false),
-                    Some((p_raw, p1d)) if p_raw.is_f32() => {
-                        call_ivt!(f64, f32, &q64, &u64, &v64, Some(p_raw.as_f32()), p1d)
-                    }
-                    Some((p_raw, p1d)) => {
-                        call_ivt!(f64, f64, &q64, &u64, &v64, Some(p_raw.as_f64()), p1d)
-                    }
-                }
-            }
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (k_start, k_stop, t, q=None, phi=None, u=None, v=None, p_chunk=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn update_energy(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        t: &Bound<'_, PyAny>,
-        q: Option<&Bound<'_, PyAny>>,
-        phi: Option<&Bound<'_, PyAny>>,
-        u: Option<&Bound<'_, PyAny>>,
-        v: Option<&Bound<'_, PyAny>>,
-        p_chunk: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
-        let cl = ke - ks;
-        let ncol = self.inner.ncol();
-        let (tbuf, n_outer, n_inner) = extract_strided_chunk(t, "t", ncol, cl)?;
-        let qbuf = extract_opt_strided_chunk(q, "q", ncol, cl)?;
-        let phibuf = extract_opt_strided_chunk(phi, "phi", ncol, cl)?;
-        let ubuf = extract_opt_strided_chunk(u, "u", ncol, cl)?;
-        let vbuf = extract_opt_strided_chunk(v, "v", ncol, cl)?;
-        let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
-
-        let tr = tbuf.as_slice();
-        let qr = qbuf.as_ref().map(|b| b.0.as_slice());
-        let phir = phibuf.as_ref().map(|b| b.0.as_slice());
-        let ur = ubuf.as_ref().map(|b| b.0.as_slice());
-        let vr = vbuf.as_ref().map(|b| b.0.as_slice());
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
-
-        let all_t_f32 = tr.is_f32()
-            && qr.is_none_or(|r| r.is_f32())
-            && ur.is_none_or(|r| r.is_f32())
-            && vr.is_none_or(|r| r.is_f32());
-
-        macro_rules! call_energy {
-            ($t:ty, $phi:ty, $p:ty, $ts:expr, $qs:expr, $phs:expr, $us:expr, $vs:expr, $ps:expr, $p1d:expr) => {
-                self.inner.update_energy_chunk::<$t, $phi, $p>(
-                    ks, ke, $ts, $qs, $phs, $us, $vs, $ps, $p1d, n_outer, n_inner,
-                )
-            };
-        }
-
-        detach_scoped(py, || {
-            if all_t_f32 {
-                let ts = tr.as_f32();
-                let qs = qr.map(|r| r.as_f32());
-                let us = ur.map(|r| r.as_f32());
-                let vs = vr.map(|r| r.as_f32());
-                match (phir, pr) {
-                    (None, None) => call_energy!(f32, f32, f64, ts, qs, None, us, vs, None, false),
-                    (Some(pb), None) if pb.is_f32() => {
-                        call_energy!(
-                            f32,
-                            f32,
-                            f64,
-                            ts,
-                            qs,
-                            Some(pb.as_f32()),
-                            us,
-                            vs,
-                            None,
-                            false
-                        )
-                    }
-                    (Some(pb), None) => {
-                        call_energy!(
-                            f32,
-                            f64,
-                            f64,
-                            ts,
-                            qs,
-                            Some(pb.as_f64()),
-                            us,
-                            vs,
-                            None,
-                            false
-                        )
-                    }
-                    (None, Some((pc, p1d))) if pc.is_f32() => {
-                        call_energy!(f32, f32, f32, ts, qs, None, us, vs, Some(pc.as_f32()), p1d)
-                    }
-                    (None, Some((pc, p1d))) => {
-                        call_energy!(f32, f32, f64, ts, qs, None, us, vs, Some(pc.as_f64()), p1d)
-                    }
-                    (Some(pb), Some((pc, p1d))) if pb.is_f32() && pc.is_f32() => call_energy!(
-                        f32,
-                        f32,
-                        f32,
-                        ts,
-                        qs,
-                        Some(pb.as_f32()),
-                        us,
-                        vs,
-                        Some(pc.as_f32()),
-                        p1d
-                    ),
-                    (Some(pb), Some((pc, p1d))) if pb.is_f32() => call_energy!(
-                        f32,
-                        f32,
-                        f64,
-                        ts,
-                        qs,
-                        Some(pb.as_f32()),
-                        us,
-                        vs,
-                        Some(pc.as_f64()),
-                        p1d
-                    ),
-                    (Some(pb), Some((pc, p1d))) if pc.is_f32() => call_energy!(
-                        f32,
-                        f64,
-                        f32,
-                        ts,
-                        qs,
-                        Some(pb.as_f64()),
-                        us,
-                        vs,
-                        Some(pc.as_f32()),
-                        p1d
-                    ),
-                    (Some(pb), Some((pc, p1d))) => call_energy!(
-                        f32,
-                        f64,
-                        f64,
-                        ts,
-                        qs,
-                        Some(pb.as_f64()),
-                        us,
-                        vs,
-                        Some(pc.as_f64()),
-                        p1d
-                    ),
-                }
-            } else {
-                let t64 = tr.as_f64_cow();
-                let q64 = qr.map(|r| r.as_f64_cow());
-                let u64 = ur.map(|r| r.as_f64_cow());
-                let v64 = vr.map(|r| r.as_f64_cow());
-                let phi64 = phir.map(|b| b.as_f64_cow());
-                match pr {
-                    None => call_energy!(
-                        f64,
-                        f64,
-                        f64,
-                        &t64,
-                        q64.as_deref(),
-                        phi64.as_deref(),
-                        u64.as_deref(),
-                        v64.as_deref(),
-                        None,
-                        false
-                    ),
-                    Some((pc, p1d)) if pc.is_f32() => call_energy!(
-                        f64,
-                        f64,
-                        f32,
-                        &t64,
-                        q64.as_deref(),
-                        phi64.as_deref(),
-                        u64.as_deref(),
-                        v64.as_deref(),
-                        Some(pc.as_f32()),
-                        p1d
-                    ),
-                    Some((pc, p1d)) => call_energy!(
-                        f64,
-                        f64,
-                        f64,
-                        &t64,
-                        q64.as_deref(),
-                        phi64.as_deref(),
-                        u64.as_deref(),
-                        v64.as_deref(),
-                        Some(pc.as_f64()),
-                        p1d
-                    ),
-                }
-            }
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Py<PyAny>> {
-        let out = self
-            .inner
-            .finalize_with_consume(consume)
+impl_streaming_pymethods!(
+    StreamingColumnIntegralAccumulator,
+    getters: [ncol: usize, nlev: usize, levels_accumulated: usize, is_complete: bool],
+    merge: merge,
+    {
+        #[staticmethod]
+        #[pyo3(signature = (mode, ak, bk, ps, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid(
+            py: Python<'_>,
+            mode: &str,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            phis: Option<&Bound<'_, PyAny>>,
+            p_top: Option<&Bound<'_, PyAny>>,
+            p_bottom: Option<&Bound<'_, PyAny>>,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+            divide_by_g: bool,
+            skipna: bool,
+            has_q: bool,
+            has_ke: bool,
+        ) -> PyResult<Self> {
+            let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let (phis_v, pt_b, pb_b) = extract_col_common_opts(ps_v.len(), phis, p_top, p_bottom)?;
+            let inner = RsStreamingColumnIntegralAccumulator::new_hybrid(
+                m,
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                phis_v.as_deref(),
+                pt_b.as_spec(),
+                pb_b.as_spec(),
+                tc,
+                input_itemsize,
+            )
             .map_err(error_to_py)?;
-        match out {
-            StreamingColumnIntegralOutput::Generic(v) | StreamingColumnIntegralOutput::Tcwv(v) => {
-                Ok(vec_to_py1d(py, v).into_any().unbind())
+            Ok(Self { inner })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (mode, ncol, p_half_1d, ps=None, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
+        #[allow(clippy::too_many_arguments)]
+        fn half_pressure_1d(
+            py: Python<'_>,
+            mode: &str,
+            ncol: usize,
+            p_half_1d: &Bound<'_, PyAny>,
+            ps: Option<&Bound<'_, PyAny>>,
+            phis: Option<&Bound<'_, PyAny>>,
+            p_top: Option<&Bound<'_, PyAny>>,
+            p_bottom: Option<&Bound<'_, PyAny>>,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+            divide_by_g: bool,
+            skipna: bool,
+            has_q: bool,
+            has_ke: bool,
+        ) -> PyResult<Self> {
+            let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
+            let ph_v = extract_1d_f64(p_half_1d, "p_half_1d")?;
+            let ps_v = extract_opt_flat_f64(ps, "ps")?;
+            let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
+            let tc = parse_constants(py, constants)?;
+            let inner = RsStreamingColumnIntegralAccumulator::new_half_pressure_1d(
+                m,
+                ncol,
+                &ph_v,
+                ps_v.as_deref(),
+                phis_v.as_deref(),
+                pt_b.as_spec(),
+                pb_b.as_spec(),
+                tc,
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (mode, ncol, nlev, reversed=false, ps=None, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
+        #[allow(clippy::too_many_arguments)]
+        fn half_pressure_chunked(
+            py: Python<'_>,
+            mode: &str,
+            ncol: usize,
+            nlev: usize,
+            reversed: bool,
+            ps: Option<&Bound<'_, PyAny>>,
+            phis: Option<&Bound<'_, PyAny>>,
+            p_top: Option<&Bound<'_, PyAny>>,
+            p_bottom: Option<&Bound<'_, PyAny>>,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+            divide_by_g: bool,
+            skipna: bool,
+            has_q: bool,
+            has_ke: bool,
+        ) -> PyResult<Self> {
+            let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
+            let ps_v = extract_opt_flat_f64(ps, "ps")?;
+            let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
+            let tc = parse_constants(py, constants)?;
+            let inner = RsStreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                m,
+                ncol,
+                nlev,
+                reversed,
+                ps_v.as_deref(),
+                phis_v.as_deref(),
+                pt_b.as_spec(),
+                pb_b.as_spec(),
+                tc,
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (mode, ncol, p_full_1d, ps=None, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
+        #[allow(clippy::too_many_arguments)]
+        fn full_pressure_1d(
+            py: Python<'_>,
+            mode: &str,
+            ncol: usize,
+            p_full_1d: &Bound<'_, PyAny>,
+            ps: Option<&Bound<'_, PyAny>>,
+            phis: Option<&Bound<'_, PyAny>>,
+            p_top: Option<&Bound<'_, PyAny>>,
+            p_bottom: Option<&Bound<'_, PyAny>>,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+            divide_by_g: bool,
+            skipna: bool,
+            has_q: bool,
+            has_ke: bool,
+        ) -> PyResult<Self> {
+            let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
+            let pf_v = extract_1d_f64(p_full_1d, "p_full_1d")?;
+            let ps_v = extract_opt_flat_f64(ps, "ps")?;
+            let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
+            let tc = parse_constants(py, constants)?;
+            let inner = RsStreamingColumnIntegralAccumulator::new_full_pressure_1d(
+                m,
+                ncol,
+                &pf_v,
+                ps_v.as_deref(),
+                phis_v.as_deref(),
+                pt_b.as_spec(),
+                pb_b.as_spec(),
+                tc,
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (mode, ncol, nlev, direction="bottom_up", ps=None, phis=None, p_top=None, p_bottom=None, constants=None, input_itemsize=8, divide_by_g=true, skipna=false, has_q=true, has_ke=false))]
+        #[allow(clippy::too_many_arguments)]
+        fn full_pressure_chunked(
+            py: Python<'_>,
+            mode: &str,
+            ncol: usize,
+            nlev: usize,
+            direction: &str,
+            ps: Option<&Bound<'_, PyAny>>,
+            phis: Option<&Bound<'_, PyAny>>,
+            p_top: Option<&Bound<'_, PyAny>>,
+            p_bottom: Option<&Bound<'_, PyAny>>,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+            divide_by_g: bool,
+            skipna: bool,
+            has_q: bool,
+            has_ke: bool,
+        ) -> PyResult<Self> {
+            let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
+            let dir = parse_direction(direction)?;
+            let ps_v = extract_opt_flat_f64(ps, "ps")?;
+            let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
+            let tc = parse_constants(py, constants)?;
+            let inner = RsStreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+                m,
+                ncol,
+                nlev,
+                dir,
+                ps_v.as_deref(),
+                phis_v.as_deref(),
+                pt_b.as_spec(),
+                pb_b.as_spec(),
+                tc,
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
+        }
+
+        #[pyo3(signature = (k_start, k_stop, values, p_chunk=None))]
+        fn update_scalar(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            values: &Bound<'_, PyAny>,
+            p_chunk: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<()> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
+            let cl = ke - ks;
+            let ncol = self.inner.ncol();
+            let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
+            let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
+            let vr = vbuf.as_slice();
+            let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
+
+            dispatch_chunk_opt_coord!(py, req: [vr], coord: pr, |T, P, (vs), ps, p1d| {
+                self.inner
+                    .update_scalar_chunk::<T, P>(ks, ke, vs, ps, p1d, n_outer, n_inner)
+            })
+        }
+
+        #[pyo3(signature = (k_start, k_stop, q, u, v, p_chunk=None))]
+        fn update_ivt(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            q: &Bound<'_, PyAny>,
+            u: &Bound<'_, PyAny>,
+            v: &Bound<'_, PyAny>,
+            p_chunk: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<()> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
+            let cl = ke - ks;
+            let ncol = self.inner.ncol();
+            let (qbuf, n_outer, n_inner) = extract_strided_chunk(q, "q", ncol, cl)?;
+            let (ubuf, uo, ui) = extract_strided_chunk(u, "u", ncol, cl)?;
+            let (vbuf, vo, vi) = extract_strided_chunk(v, "v", ncol, cl)?;
+            if (uo, ui) != (n_outer, n_inner) || (vo, vi) != (n_outer, n_inner) {
+                return Err(value_err("q, u, v layouts must match".to_owned()));
             }
-            StreamingColumnIntegralOutput::Ivt { u, v, magnitude } => {
-                let tup = (
-                    vec_to_py1d(py, u),
-                    vec_to_py1d(py, v),
-                    vec_to_py1d(py, magnitude),
-                );
-                Ok(tup.into_pyobject(py)?.into_any().unbind())
+            let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
+            let (qr, ur, vr) = (qbuf.as_slice(), ubuf.as_slice(), vbuf.as_slice());
+            let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
+
+            dispatch_chunk_opt_coord!(py, req: [qr, ur, vr], coord: pr, |T, P, (qs, us, vs), ps, p1d| {
+                self.inner
+                    .update_ivt_chunk::<T, P>(ks, ke, qs, us, vs, ps, p1d, n_outer, n_inner)
+            })
+        }
+
+        #[pyo3(signature = (k_start, k_stop, t, q=None, phi=None, u=None, v=None, p_chunk=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn update_energy(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            t: &Bound<'_, PyAny>,
+            q: Option<&Bound<'_, PyAny>>,
+            phi: Option<&Bound<'_, PyAny>>,
+            u: Option<&Bound<'_, PyAny>>,
+            v: Option<&Bound<'_, PyAny>>,
+            p_chunk: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<()> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
+            let cl = ke - ks;
+            let ncol = self.inner.ncol();
+            let (tbuf, n_outer, n_inner) = extract_strided_chunk(t, "t", ncol, cl)?;
+            let qbuf = extract_opt_strided_chunk(q, "q", ncol, cl)?;
+            let phibuf = extract_opt_strided_chunk(phi, "phi", ncol, cl)?;
+            let ubuf = extract_opt_strided_chunk(u, "u", ncol, cl)?;
+            let vbuf = extract_opt_strided_chunk(v, "v", ncol, cl)?;
+            let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
+
+            let tr = tbuf.as_slice();
+            let qr = qbuf.as_ref().map(|b| b.0.as_slice());
+            let phir = phibuf.as_ref().map(|b| b.0.as_slice());
+            let ur = ubuf.as_ref().map(|b| b.0.as_slice());
+            let vr = vbuf.as_ref().map(|b| b.0.as_slice());
+            let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
+
+            let all_t_f32 = tr.is_f32()
+                && qr.is_none_or(|r| r.is_f32())
+                && ur.is_none_or(|r| r.is_f32())
+                && vr.is_none_or(|r| r.is_f32());
+
+            macro_rules! call_energy_coord {
+                ($t:ty, $phi:ty, $ts:expr, $qs:expr, $phs:expr, $us:expr, $vs:expr) => {
+                    dispatch_opt_coord_arms!(P, pr, ps, p1d, {
+                        self.inner.update_energy_chunk::<$t, $phi, P>(
+                            ks, ke, $ts, $qs, $phs, $us, $vs, ps, p1d, n_outer, n_inner,
+                        )
+                    })
+                };
             }
-            StreamingColumnIntegralOutput::ColumnEnergy(ce) => {
-                let d = dict_from_f64_vecs(py, vec![("dse", ce.dse)])?;
-                dict_set_opt_f64(py, &d, "mse", ce.mse)?;
-                dict_set_opt_f64(py, &d, "ke", ce.ke)?;
-                Ok(d.into_any().unbind())
+
+            detach_scoped(py, || {
+                if all_t_f32 {
+                    let ts = tr.as_f32();
+                    let qs = qr.map(|r| r.as_f32());
+                    let us = ur.map(|r| r.as_f32());
+                    let vs = vr.map(|r| r.as_f32());
+                    match phir {
+                        None => call_energy_coord!(f32, f32, ts, qs, None, us, vs),
+                        Some(pb) if pb.is_f32() => {
+                            call_energy_coord!(f32, f32, ts, qs, Some(pb.as_f32()), us, vs)
+                        }
+                        Some(pb) => call_energy_coord!(f32, f64, ts, qs, Some(pb.as_f64()), us, vs),
+                    }
+                } else {
+                    let t64 = tr.as_f64_cow();
+                    let q64 = qr.map(|r| r.as_f64_cow());
+                    let u64 = ur.map(|r| r.as_f64_cow());
+                    let v64 = vr.map(|r| r.as_f64_cow());
+                    let phi64 = phir.map(|b| b.as_f64_cow());
+                    call_energy_coord!(
+                        f64,
+                        f64,
+                        &t64,
+                        q64.as_deref(),
+                        phi64.as_deref(),
+                        u64.as_deref(),
+                        v64.as_deref()
+                    )
+                }
+            })
+            .map_err(error_to_py)
+        }
+
+        #[pyo3(signature = (consume=false))]
+        fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Py<PyAny>> {
+            let out = self
+                .inner
+                .finalize_with_consume(consume)
+                .map_err(error_to_py)?;
+            match out {
+                StreamingColumnIntegralOutput::Generic(v)
+                | StreamingColumnIntegralOutput::Tcwv(v) => {
+                    Ok(vec_to_py1d(py, v).into_any().unbind())
+                }
+                StreamingColumnIntegralOutput::Ivt { u, v, magnitude } => {
+                    let tup = (
+                        vec_to_py1d(py, u),
+                        vec_to_py1d(py, v),
+                        vec_to_py1d(py, magnitude),
+                    );
+                    Ok(tup.into_pyobject(py)?.into_any().unbind())
+                }
+                StreamingColumnIntegralOutput::ColumnEnergy(ce) => {
+                    let d = dict_from_f64_vecs(py, vec![("dse", ce.dse)])?;
+                    dict_set_opt_f64(py, &d, "mse", ce.mse)?;
+                    dict_set_opt_f64(py, &d, "ke", ce.ke)?;
+                    Ok(d.into_any().unbind())
+                }
             }
         }
     }
-
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-
-    fn merge(&mut self, other: &Self) -> PyResult<()> {
-        merge_acc(&mut self.inner, &other.inner)
-    }
-}
+);
 
 // ============================================================================
 // StreamingBudgetAccumulator + finalize_budget
@@ -1513,339 +1471,290 @@ pub struct StreamingBudgetAccumulator {
     inner: RsStreamingBudgetAccumulator,
 }
 
-#[pymethods]
-impl StreamingBudgetAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid(
-        py: Python<'_>,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        phis: Option<&Bound<'_, PyAny>>,
-        constants: Option<&Bound<'_, PyAny>>,
-        skipna: bool,
-        enthalpy_reference_temp: f64,
-        divide_by_g: bool,
-        input_itemsize: usize,
-        formulation: &str,
-    ) -> PyResult<Self> {
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let cfg = parse_budget_config(
-            divide_by_g,
-            skipna,
-            enthalpy_reference_temp,
-            input_itemsize,
-            formulation,
-        )?;
-        let inner = RsStreamingBudgetAccumulator::new_hybrid(
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            phis_v.as_deref(),
-            tc,
-            cfg,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
-    #[allow(clippy::too_many_arguments)]
-    fn pressure(
-        py: Python<'_>,
-        ncol: usize,
-        nlev: usize,
-        reversed: bool,
-        phis: Option<&Bound<'_, PyAny>>,
-        constants: Option<&Bound<'_, PyAny>>,
-        skipna: bool,
-        enthalpy_reference_temp: f64,
-        divide_by_g: bool,
-        input_itemsize: usize,
-        formulation: &str,
-    ) -> PyResult<Self> {
-        let phis_v = extract_opt_flat_f64(phis, "phis")?;
-        let tc = parse_constants(py, constants)?;
-        let cfg = parse_budget_config(
-            divide_by_g,
-            skipna,
-            enthalpy_reference_temp,
-            input_itemsize,
-            formulation,
-        )?;
-        let inner = RsStreamingBudgetAccumulator::new_pressure(
-            ncol,
-            nlev,
-            reversed,
-            phis_v.as_deref(),
-            tc,
-            cfg,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[getter]
-    fn ncol(&self) -> usize {
-        self.inner.ncol()
-    }
-
-    #[getter]
-    fn nlev(&self) -> usize {
-        self.inner.nlev()
-    }
-
-    #[getter]
-    fn levels_accumulated(&self) -> usize {
-        self.inner.levels_accumulated()
-    }
-
-    #[getter]
-    fn is_complete(&self) -> bool {
-        self.inner.is_complete()
-    }
-
-    #[getter]
-    fn formulation(&self) -> &'static str {
-        self.inner.formulation().as_str()
-    }
-
-    #[pyo3(signature = (k_start, k_stop, u, v, q, t, phi=None, p_half=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        u: &Bound<'_, PyAny>,
-        v: &Bound<'_, PyAny>,
-        q: &Bound<'_, PyAny>,
-        t: &Bound<'_, PyAny>,
-        phi: Option<&Bound<'_, PyAny>>,
-        p_half: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
-        let cl = ke - ks;
-        let ncol = self.inner.ncol();
-        let (ubuf, n_outer, n_inner) = extract_strided_chunk(u, "u", ncol, cl)?;
-        let (vbuf, vo, vi) = extract_strided_chunk(v, "v", ncol, cl)?;
-        let (qbuf, qo, qi) = extract_strided_chunk(q, "q", ncol, cl)?;
-        let (tbuf, to, ti) = extract_strided_chunk(t, "t", ncol, cl)?;
-        if (vo, vi) != (n_outer, n_inner)
-            || (qo, qi) != (n_outer, n_inner)
-            || (to, ti) != (n_outer, n_inner)
-        {
-            return Err(value_err(
-                "u, v, q, t must share identical chunk shapes".to_owned(),
-            ));
-        }
-        let phibuf = extract_opt_strided_chunk(phi, "phi", ncol, cl)?;
-        let p_parsed = p_half
-            .filter(|x| !x.is_none())
-            .map(|x| extract_coord_chunk(x, "p_half", ncol, cl + 1))
-            .transpose()?;
-
-        let is_hyb = self.inner.hydrostatic().is_hybrid();
-        if is_hyb && p_parsed.is_some() {
-            return Err(error_to_py(FullposError::InvalidArgument(
-                "p_half must be None for hybrid StreamingBudgetAccumulator".to_owned(),
-            )));
-        }
-        if !is_hyb && p_parsed.is_none() {
-            return Err(error_to_py(FullposError::InvalidArgument(
-                "p_half is required for pressure-mode StreamingBudgetAccumulator".to_owned(),
-            )));
+impl_streaming_pymethods!(
+    StreamingBudgetAccumulator,
+    getters: [ncol: usize, nlev: usize, levels_accumulated: usize, is_complete: bool],
+    merge: merge,
+    {
+        #[staticmethod]
+        #[pyo3(signature = (ak, bk, ps, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid(
+            py: Python<'_>,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            phis: Option<&Bound<'_, PyAny>>,
+            constants: Option<&Bound<'_, PyAny>>,
+            skipna: bool,
+            enthalpy_reference_temp: f64,
+            divide_by_g: bool,
+            input_itemsize: usize,
+            formulation: &str,
+        ) -> PyResult<Self> {
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let phis_v = extract_opt_flat_f64(phis, "phis")?;
+            let cfg = parse_budget_config(
+                divide_by_g,
+                skipna,
+                enthalpy_reference_temp,
+                input_itemsize,
+                formulation,
+            )?;
+            let inner = RsStreamingBudgetAccumulator::new_hybrid(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                phis_v.as_deref(),
+                tc,
+                cfg,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
         }
 
-        let (ur, vr, qr, tr) = (
-            ubuf.as_slice(),
-            vbuf.as_slice(),
-            qbuf.as_slice(),
-            tbuf.as_slice(),
-        );
-        let phir = phibuf.as_ref().map(|b| b.0.as_slice());
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
-        let all_f32 = ur.is_f32() && vr.is_f32() && qr.is_f32() && tr.is_f32();
-
-        macro_rules! call_hyb {
-            ($t:ty, $phi:ty, $u:expr, $v:expr, $q:expr, $ts:expr, $phs:expr) => {
-                self.inner.update_hybrid_chunk::<$t, $phi>(
-                    ks, ke, $u, $v, $q, $ts, $phs, n_outer, n_inner,
-                )
-            };
+        #[staticmethod]
+        #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
+        #[allow(clippy::too_many_arguments)]
+        fn pressure(
+            py: Python<'_>,
+            ncol: usize,
+            nlev: usize,
+            reversed: bool,
+            phis: Option<&Bound<'_, PyAny>>,
+            constants: Option<&Bound<'_, PyAny>>,
+            skipna: bool,
+            enthalpy_reference_temp: f64,
+            divide_by_g: bool,
+            input_itemsize: usize,
+            formulation: &str,
+        ) -> PyResult<Self> {
+            let phis_v = extract_opt_flat_f64(phis, "phis")?;
+            let tc = parse_constants(py, constants)?;
+            let cfg = parse_budget_config(
+                divide_by_g,
+                skipna,
+                enthalpy_reference_temp,
+                input_itemsize,
+                formulation,
+            )?;
+            let inner = RsStreamingBudgetAccumulator::new_pressure(
+                ncol,
+                nlev,
+                reversed,
+                phis_v.as_deref(),
+                tc,
+                cfg,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
         }
-        macro_rules! call_pres {
-            ($t:ty, $p:ty, $phi:ty, $u:expr, $v:expr, $q:expr, $ts:expr, $ps:expr, $p1d:expr, $phs:expr) => {
-                self.inner.update_pressure_chunk::<$t, $p, $phi>(
-                    ks, ke, $u, $v, $q, $ts, $ps, $p1d, $phs, n_outer, n_inner,
-                )
-            };
+
+        #[getter]
+        fn formulation(&self) -> &'static str {
+            self.inner.formulation().as_str()
         }
 
-        detach_scoped(py, || {
-            if is_hyb {
-                if all_f32 {
-                    let (us, vs, qs, ts) = (ur.as_f32(), vr.as_f32(), qr.as_f32(), tr.as_f32());
-                    match phir {
-                        None => call_hyb!(f32, f64, us, vs, qs, ts, None),
-                        Some(pb) if pb.is_f32() => {
-                            call_hyb!(f32, f32, us, vs, qs, ts, Some(pb.as_f32()))
-                        }
-                        Some(pb) => call_hyb!(f32, f64, us, vs, qs, ts, Some(pb.as_f64())),
-                    }
-                } else {
-                    let (u64, v64, q64, t64) = (
-                        ur.as_f64_cow(),
-                        vr.as_f64_cow(),
-                        qr.as_f64_cow(),
-                        tr.as_f64_cow(),
-                    );
-                    let p64 = phir.map(|b| b.as_f64_cow());
-                    call_hyb!(f64, f64, &u64, &v64, &q64, &t64, p64.as_deref())
-                }
-            } else {
-                let (pb, p1d) = pr.expect("checked non-None above");
-                if all_f32 {
-                    let (us, vs, qs, ts) = (ur.as_f32(), vr.as_f32(), qr.as_f32(), tr.as_f32());
-                    match (pb.is_f32(), phir) {
-                        (true, None) => {
-                            call_pres!(f32, f32, f64, us, vs, qs, ts, pb.as_f32(), p1d, None)
-                        }
-                        (false, None) => {
-                            call_pres!(f32, f64, f64, us, vs, qs, ts, pb.as_f64(), p1d, None)
-                        }
-                        (true, Some(qb)) if qb.is_f32() => call_pres!(
-                            f32,
-                            f32,
-                            f32,
-                            us,
-                            vs,
-                            qs,
-                            ts,
-                            pb.as_f32(),
-                            p1d,
-                            Some(qb.as_f32())
-                        ),
-                        (false, Some(qb)) if qb.is_f32() => call_pres!(
-                            f32,
-                            f64,
-                            f32,
-                            us,
-                            vs,
-                            qs,
-                            ts,
-                            pb.as_f64(),
-                            p1d,
-                            Some(qb.as_f32())
-                        ),
-                        (true, Some(qb)) => call_pres!(
-                            f32,
-                            f32,
-                            f64,
-                            us,
-                            vs,
-                            qs,
-                            ts,
-                            pb.as_f32(),
-                            p1d,
-                            Some(qb.as_f64())
-                        ),
-                        (false, Some(qb)) => call_pres!(
-                            f32,
-                            f64,
-                            f64,
-                            us,
-                            vs,
-                            qs,
-                            ts,
-                            pb.as_f64(),
-                            p1d,
-                            Some(qb.as_f64())
-                        ),
-                    }
-                } else {
-                    let (u64, v64, q64, t64) = (
-                        ur.as_f64_cow(),
-                        vr.as_f64_cow(),
-                        qr.as_f64_cow(),
-                        tr.as_f64_cow(),
-                    );
-                    let phi64 = phir.map(|b| b.as_f64_cow());
-                    if pb.is_f32() {
-                        call_pres!(
-                            f64,
-                            f32,
-                            f64,
-                            &u64,
-                            &v64,
-                            &q64,
-                            &t64,
-                            pb.as_f32(),
-                            p1d,
-                            phi64.as_deref()
-                        )
-                    } else {
-                        call_pres!(
-                            f64,
-                            f64,
-                            f64,
-                            &u64,
-                            &v64,
-                            &q64,
-                            &t64,
-                            pb.as_f64(),
-                            p1d,
-                            phi64.as_deref()
-                        )
-                    }
-                }
+        #[pyo3(signature = (k_start, k_stop, u, v, q, t, phi=None, p_half=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            u: &Bound<'_, PyAny>,
+            v: &Bound<'_, PyAny>,
+            q: &Bound<'_, PyAny>,
+            t: &Bound<'_, PyAny>,
+            phi: Option<&Bound<'_, PyAny>>,
+            p_half: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<()> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
+            let cl = ke - ks;
+            let ncol = self.inner.ncol();
+            let (ubuf, n_outer, n_inner) = extract_strided_chunk(u, "u", ncol, cl)?;
+            let (vbuf, vo, vi) = extract_strided_chunk(v, "v", ncol, cl)?;
+            let (qbuf, qo, qi) = extract_strided_chunk(q, "q", ncol, cl)?;
+            let (tbuf, to, ti) = extract_strided_chunk(t, "t", ncol, cl)?;
+            if (vo, vi) != (n_outer, n_inner)
+                || (qo, qi) != (n_outer, n_inner)
+                || (to, ti) != (n_outer, n_inner)
+            {
+                return Err(value_err(
+                    "u, v, q, t must share identical chunk shapes".to_owned(),
+                ));
             }
-        })
-        .map_err(error_to_py)
-    }
+            let phibuf = extract_opt_strided_chunk(phi, "phi", ncol, cl)?;
+            let p_parsed = p_half
+                .filter(|x| !x.is_none())
+                .map(|x| extract_coord_chunk(x, "p_half", ncol, cl + 1))
+                .transpose()?;
 
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
-        let m = self
-            .inner
-            .finalize_with_consume(consume)
-            .map_err(error_to_py)?;
-        budget_moments_to_py(py, m)
-    }
+            let is_hyb = self.inner.hydrostatic().is_hybrid();
+            if is_hyb && p_parsed.is_some() {
+                return Err(error_to_py(FullposError::InvalidArgument(
+                    "p_half must be None for hybrid StreamingBudgetAccumulator".to_owned(),
+                )));
+            }
+            if !is_hyb && p_parsed.is_none() {
+                return Err(error_to_py(FullposError::InvalidArgument(
+                    "p_half is required for pressure-mode StreamingBudgetAccumulator".to_owned(),
+                )));
+            }
 
-    #[pyo3(signature = (du, dv, consume=false))]
-    fn finalize_budget<'py>(
-        &mut self,
-        py: Python<'py>,
-        du: &Bound<'_, PyAny>,
-        dv: &Bound<'_, PyAny>,
-        consume: bool,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let du_v = extract_flat_f64(du, "du")?;
-        let dv_v = extract_flat_f64(dv, "dv")?;
-        let f = self
-            .inner
-            .finalize_budget_with_consume(&du_v, &dv_v, consume)
-            .map_err(error_to_py)?;
-        finalized_budget_to_py(py, f)
-    }
+            let (ur, vr, qr, tr) = (
+                ubuf.as_slice(),
+                vbuf.as_slice(),
+                qbuf.as_slice(),
+                tbuf.as_slice(),
+            );
+            let phir = phibuf.as_ref().map(|b| b.0.as_slice());
+            let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
+            let all_f32 = ur.is_f32() && vr.is_f32() && qr.is_f32() && tr.is_f32();
 
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
+            macro_rules! call_hyb {
+                ($phi:ty, $us:expr, $vs:expr, $qs:expr, $ts:expr, $phs:expr) => {
+                    self.inner.update_hybrid_chunk::<f32, $phi>(
+                        ks, ke, $us, $vs, $qs, $ts, $phs, n_outer, n_inner,
+                    )
+                };
+            }
+            macro_rules! call_pres_phi {
+                ($p:ty, $us:expr, $vs:expr, $qs:expr, $ts:expr, $ps:expr, $p1d:expr) => {
+                    match phir {
+                        None => self.inner.update_pressure_chunk::<f32, $p, f64>(
+                            ks, ke, $us, $vs, $qs, $ts, $ps, $p1d, None, n_outer, n_inner,
+                        ),
+                        Some(qb) if qb.is_f32() => {
+                            self.inner.update_pressure_chunk::<f32, $p, f32>(
+                                ks,
+                                ke,
+                                $us,
+                                $vs,
+                                $qs,
+                                $ts,
+                                $ps,
+                                $p1d,
+                                Some(qb.as_f32()),
+                                n_outer,
+                                n_inner,
+                            )
+                        }
+                        Some(qb) => self.inner.update_pressure_chunk::<f32, $p, f64>(
+                            ks,
+                            ke,
+                            $us,
+                            $vs,
+                            $qs,
+                            $ts,
+                            $ps,
+                            $p1d,
+                            Some(qb.as_f64()),
+                            n_outer,
+                            n_inner,
+                        ),
+                    }
+                };
+            }
 
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
+            detach_scoped(py, || {
+                if is_hyb {
+                    if all_f32 {
+                        let (us, vs, qs, ts) =
+                            (ur.as_f32(), vr.as_f32(), qr.as_f32(), tr.as_f32());
+                        match phir {
+                            None => call_hyb!(f64, us, vs, qs, ts, None),
+                            Some(pb) if pb.is_f32() => {
+                                call_hyb!(f32, us, vs, qs, ts, Some(pb.as_f32()))
+                            }
+                            Some(pb) => call_hyb!(f64, us, vs, qs, ts, Some(pb.as_f64())),
+                        }
+                    } else {
+                        let (u64, v64, q64, t64) = (
+                            ur.as_f64_cow(),
+                            vr.as_f64_cow(),
+                            qr.as_f64_cow(),
+                            tr.as_f64_cow(),
+                        );
+                        let p64 = phir.map(|b| b.as_f64_cow());
+                        self.inner.update_hybrid_chunk::<f64, f64>(
+                            ks,
+                            ke,
+                            &u64,
+                            &v64,
+                            &q64,
+                            &t64,
+                            p64.as_deref(),
+                            n_outer,
+                            n_inner,
+                        )
+                    }
+                } else {
+                    let (pb, p1d) = pr.expect("checked non-None above");
+                    if all_f32 {
+                        let (us, vs, qs, ts) =
+                            (ur.as_f32(), vr.as_f32(), qr.as_f32(), tr.as_f32());
+                        if pb.is_f32() {
+                            call_pres_phi!(f32, us, vs, qs, ts, pb.as_f32(), p1d)
+                        } else {
+                            call_pres_phi!(f64, us, vs, qs, ts, pb.as_f64(), p1d)
+                        }
+                    } else {
+                        let (u64, v64, q64, t64) = (
+                            ur.as_f64_cow(),
+                            vr.as_f64_cow(),
+                            qr.as_f64_cow(),
+                            tr.as_f64_cow(),
+                        );
+                        let phi64 = phir.map(|b| b.as_f64_cow());
+                        dispatch_req_coord_arms!(P, pb, ps, {
+                            self.inner.update_pressure_chunk::<f64, P, f64>(
+                                ks,
+                                ke,
+                                &u64,
+                                &v64,
+                                &q64,
+                                &t64,
+                                ps,
+                                p1d,
+                                phi64.as_deref(),
+                                n_outer,
+                                n_inner,
+                            )
+                        })
+                    }
+                }
+            })
+            .map_err(error_to_py)
+        }
 
-    fn merge(&mut self, other: &Self) -> PyResult<()> {
-        merge_acc(&mut self.inner, &other.inner)
+        #[pyo3(signature = (consume=false))]
+        fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+            let m = self
+                .inner
+                .finalize_with_consume(consume)
+                .map_err(error_to_py)?;
+            budget_moments_to_py(py, m)
+        }
+
+        #[pyo3(signature = (du, dv, consume=false))]
+        fn finalize_budget<'py>(
+            &mut self,
+            py: Python<'py>,
+            du: &Bound<'_, PyAny>,
+            dv: &Bound<'_, PyAny>,
+            consume: bool,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            let du_v = extract_flat_f64(du, "du")?;
+            let dv_v = extract_flat_f64(dv, "dv")?;
+            let f = self
+                .inner
+                .finalize_budget_with_consume(&du_v, &dv_v, consume)
+                .map_err(error_to_py)?;
+            finalized_budget_to_py(py, f)
+        }
     }
-}
+);
 
 #[pyfunction]
 fn finalize_budget<'py>(
@@ -1925,152 +1834,103 @@ pub struct StreamingConservativeRemapAccumulator {
     inner: RsStreamingConservativeRemapAccumulator,
 }
 
-#[pymethods]
-impl StreamingConservativeRemapAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, tgt_p_half, method="ppm", out_of_bounds="nan", positive_definite=false, input_itemsize=8))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid_to_pressures(
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        tgt_p_half: &Bound<'_, PyAny>,
-        method: &str,
-        out_of_bounds: &str,
-        positive_definite: bool,
-        input_itemsize: usize,
-    ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
-        let ncol = ps_v.len();
-        let (tgt_v, tgt_is_1d, nout) =
-            extract_target_1d_or_2d(tgt_p_half, ncol, "invalid tgt_p_half shape", 2, true)?;
-        let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
-        let inner = RsStreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            &tgt_v,
-            tgt_is_1d,
-            nout,
-            cfg,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (ncol, nlev, tgt_p_half, src_p_half_1d=None, method="ppm", out_of_bounds="nan", positive_definite=false, input_itemsize=8))]
-    #[allow(clippy::too_many_arguments)]
-    fn pressures(
-        ncol: usize,
-        nlev: usize,
-        tgt_p_half: &Bound<'_, PyAny>,
-        src_p_half_1d: Option<&Bound<'_, PyAny>>,
-        method: &str,
-        out_of_bounds: &str,
-        positive_definite: bool,
-        input_itemsize: usize,
-    ) -> PyResult<Self> {
-        let src_v = extract_opt_1d_f64(src_p_half_1d, "src_p_half_1d")?;
-        let (tgt_v, tgt_is_1d, nout) =
-            extract_target_1d_or_2d(tgt_p_half, ncol, "invalid tgt_p_half shape", 2, true)?;
-        let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
-        let inner = RsStreamingConservativeRemapAccumulator::new_pressures(
-            ncol,
-            nlev,
-            src_v.as_deref(),
-            &tgt_v,
-            tgt_is_1d,
-            nout,
-            cfg,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[getter]
-    fn ncol(&self) -> usize {
-        self.inner.ncol()
-    }
-
-    #[getter]
-    fn nlev(&self) -> usize {
-        self.inner.nlev()
-    }
-
-    #[getter]
-    fn nout(&self) -> usize {
-        self.inner.nout()
-    }
-
-    #[pyo3(signature = (k_start, k_stop, values, src_p_half=None))]
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        values: &Bound<'_, PyAny>,
-        src_p_half: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
-        let cl = ke - ks;
-        let ncol = self.inner.ncol();
-        let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
-        let p_parsed = src_p_half
-            .filter(|x| !x.is_none())
-            .map(|x| extract_coord_chunk(x, "src_p_half", ncol, cl + 1))
-            .transpose()?;
-
-        let vr = vbuf.as_slice();
-        let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
-
-        macro_rules! call_remap {
-            ($t:ty, $p:ty, $v:expr, $ps:expr, $p1d:expr) => {
-                self.inner
-                    .update_chunk::<$t, $p>(ks, ke, $v, $ps, $p1d, n_outer, n_inner)
-            };
+impl_streaming_pymethods!(
+    StreamingConservativeRemapAccumulator,
+    getters: [ncol: usize, nlev: usize, nout: usize],
+    finalize_2d: finalize,
+    {
+        #[staticmethod]
+        #[pyo3(signature = (ak, bk, ps, tgt_p_half, method="ppm", out_of_bounds="nan", positive_definite=false, input_itemsize=8))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid_to_pressures(
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            tgt_p_half: &Bound<'_, PyAny>,
+            method: &str,
+            out_of_bounds: &str,
+            positive_definite: bool,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let ak_v = extract_1d_f64(ak, "ak")?;
+            let bk_v = extract_1d_f64(bk, "bk")?;
+            let ps_v = extract_flat_f64(ps, "ps")?;
+            let ncol = ps_v.len();
+            let (tgt_v, tgt_is_1d, nout) =
+                extract_target_1d_or_2d(tgt_p_half, ncol, "invalid tgt_p_half shape", 2, true)?;
+            let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
+            let inner = RsStreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                &tgt_v,
+                tgt_is_1d,
+                nout,
+                cfg,
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
         }
 
-        detach_scoped(py, || match (vr.is_f32(), pr) {
-            (true, None) => call_remap!(f32, f64, vr.as_f32(), None, false),
-            (false, None) => call_remap!(f64, f64, vr.as_f64(), None, false),
-            (true, Some((pb, p1d))) if pb.is_f32() => {
-                call_remap!(f32, f32, vr.as_f32(), Some(pb.as_f32()), p1d)
-            }
-            (true, Some((pb, p1d))) => call_remap!(f32, f64, vr.as_f32(), Some(pb.as_f64()), p1d),
-            (false, Some((pb, p1d))) if pb.is_f32() => {
-                call_remap!(f64, f32, vr.as_f64(), Some(pb.as_f32()), p1d)
-            }
-            (false, Some((pb, p1d))) => call_remap!(f64, f64, vr.as_f64(), Some(pb.as_f64()), p1d),
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(
-        &mut self,
-        py: Python<'py>,
-        consume: bool,
-    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let flat = self
-            .inner
-            .finalize_with_consume(consume)
+        #[staticmethod]
+        #[pyo3(signature = (ncol, nlev, tgt_p_half, src_p_half_1d=None, method="ppm", out_of_bounds="nan", positive_definite=false, input_itemsize=8))]
+        #[allow(clippy::too_many_arguments)]
+        fn pressures(
+            ncol: usize,
+            nlev: usize,
+            tgt_p_half: &Bound<'_, PyAny>,
+            src_p_half_1d: Option<&Bound<'_, PyAny>>,
+            method: &str,
+            out_of_bounds: &str,
+            positive_definite: bool,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let src_v = extract_opt_1d_f64(src_p_half_1d, "src_p_half_1d")?;
+            let (tgt_v, tgt_is_1d, nout) =
+                extract_target_1d_or_2d(tgt_p_half, ncol, "invalid tgt_p_half shape", 2, true)?;
+            let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
+            let inner = RsStreamingConservativeRemapAccumulator::new_pressures(
+                ncol,
+                nlev,
+                src_v.as_deref(),
+                &tgt_v,
+                tgt_is_1d,
+                nout,
+                cfg,
+                input_itemsize,
+            )
             .map_err(error_to_py)?;
-        vec_to_py2d(py, flat, self.inner.ncol(), self.inner.nout())
-    }
+            Ok(Self { inner })
+        }
 
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
+        #[pyo3(signature = (k_start, k_stop, values, src_p_half=None))]
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            values: &Bound<'_, PyAny>,
+            src_p_half: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<()> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
+            let cl = ke - ks;
+            let ncol = self.inner.ncol();
+            let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
+            let p_parsed = src_p_half
+                .filter(|x| !x.is_none())
+                .map(|x| extract_coord_chunk(x, "src_p_half", ncol, cl + 1))
+                .transpose()?;
+            let vr = vbuf.as_slice();
+            let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
 
-    fn reset(&mut self) {
-        self.inner.reset();
+            dispatch_chunk_opt_coord!(py, req: [vr], coord: pr, |T, P, (vs), ps, p1d| {
+                self.inner
+                    .update_chunk::<T, P>(ks, ke, vs, ps, p1d, n_outer, n_inner)
+            })
+        }
     }
-}
+);
 
 #[pyclass(name = "StreamingVerticalInterpAccumulator")]
 #[derive(Clone)]
@@ -2089,136 +1949,102 @@ fn parse_vertical_interp_mode(mode: &str, extrapolate: bool) -> PyResult<Vertica
     }
 }
 
-#[pymethods]
-impl StreamingVerticalInterpAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (mode, ak, bk, ps, target_pressures, orog=None, extrapolate=true, constants=None, input_itemsize=8))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid(
-        py: Python<'_>,
-        mode: &str,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        target_pressures: &Bound<'_, PyAny>,
-        orog: Option<&Bound<'_, PyAny>>,
-        extrapolate: bool,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-    ) -> PyResult<Self> {
-        let vm = parse_vertical_interp_mode(mode, extrapolate)?;
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let orog_v = extract_opt_flat_f64(orog, "orog")?;
-        let (tgt_v, tgt_1d, nout) = extract_target_1d_or_2d(
-            target_pressures,
-            ps_v.len(),
-            "target_pressures ncol mismatch",
-            0,
-            false,
-        )?;
-        let inner = RsStreamingVerticalInterpAccumulator::new_hybrid(
-            vm,
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            orog_v.as_deref(),
-            &tgt_v,
-            tgt_1d,
-            nout,
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[getter]
-    fn ncol(&self) -> usize {
-        self.inner.ncol()
-    }
-
-    #[getter]
-    fn nlev(&self) -> usize {
-        self.inner.nlev()
-    }
-
-    #[getter]
-    fn nout(&self) -> usize {
-        self.inner.nout()
-    }
-
-    #[pyo3(signature = (k_start, k_stop, f0, f1=None))]
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        f0: &Bound<'_, PyAny>,
-        f1: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
-        let cl = ke - ks;
-        let ncol = self.inner.ncol();
-        let (b0, n_outer, n_inner) = extract_strided_chunk(f0, "f0", ncol, cl)?;
-        let b1 = extract_opt_strided_chunk(f1, "f1", ncol, cl)?;
-
-        let r0 = b0.as_slice();
-        let r1 = b1.as_ref().map(|x| x.0.as_slice());
-
-        detach_scoped(py, || {
-            if r0.is_f32() && r1.is_none_or(|x| x.is_f32()) {
-                self.inner.update_chunk::<f32>(
-                    ks,
-                    ke,
-                    r0.as_f32(),
-                    r1.map(|x| x.as_f32()),
-                    n_outer,
-                    n_inner,
-                )
-            } else {
-                let c0 = r0.as_f64_cow();
-                let c1 = r1.map(|x| x.as_f64_cow());
-                self.inner
-                    .update_chunk::<f64>(ks, ke, &c0, c1.as_deref(), n_outer, n_inner)
-            }
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Py<PyAny>> {
-        let (v0, v1_opt) = self
-            .inner
-            .finalize_typed_with_consume(consume)
+impl_streaming_pymethods!(
+    StreamingVerticalInterpAccumulator,
+    getters: [ncol: usize, nlev: usize, nout: usize],
+    {
+        #[staticmethod]
+        #[pyo3(signature = (mode, ak, bk, ps, target_pressures, orog=None, extrapolate=true, constants=None, input_itemsize=8))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid(
+            py: Python<'_>,
+            mode: &str,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            target_pressures: &Bound<'_, PyAny>,
+            orog: Option<&Bound<'_, PyAny>>,
+            extrapolate: bool,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let vm = parse_vertical_interp_mode(mode, extrapolate)?;
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let orog_v = extract_opt_flat_f64(orog, "orog")?;
+            let (tgt_v, tgt_1d, nout) = extract_target_1d_or_2d(
+                target_pressures,
+                ps_v.len(),
+                "target_pressures ncol mismatch",
+                0,
+                false,
+            )?;
+            let inner = RsStreamingVerticalInterpAccumulator::new_hybrid(
+                vm,
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                orog_v.as_deref(),
+                &tgt_v,
+                tgt_1d,
+                nout,
+                tc,
+                input_itemsize,
+            )
             .map_err(error_to_py)?;
-        let ncol = self.inner.ncol();
-        let nout = self.inner.nout();
-        let buf_to_py = |buf: fullpos_vertical::streaming_remap::InterpOutBuf| match buf {
-            fullpos_vertical::streaming_remap::InterpOutBuf::F64(v) => {
-                into_c_pyarray2(py, v, ncol, nout)
-            }
-            fullpos_vertical::streaming_remap::InterpOutBuf::F32(v) => {
-                into_c_pyarray2(py, v, ncol, nout)
-            }
-        };
-        let a0 = buf_to_py(v0)?;
-        match v1_opt {
-            None => Ok(a0.unbind()),
-            Some(v1) => {
-                let a1 = buf_to_py(v1)?;
-                Ok((a0, a1).into_pyobject(py)?.into_any().unbind())
+            Ok(Self { inner })
+        }
+
+        #[pyo3(signature = (k_start, k_stop, f0, f1=None))]
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            f0: &Bound<'_, PyAny>,
+            f1: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<()> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
+            let cl = ke - ks;
+            let ncol = self.inner.ncol();
+            let (b0, n_outer, n_inner) = extract_strided_chunk(f0, "f0", ncol, cl)?;
+            let b1 = extract_opt_strided_chunk(f1, "f1", ncol, cl)?;
+
+            let r0 = b0.as_slice();
+            let r1 = b1.as_ref().map(|x| x.0.as_slice());
+
+            dispatch_strided_chunk_update!(py, req: [r0], opt: [r1], |T, (s0), (s1)| {
+                self.inner
+                    .update_chunk::<T>(ks, ke, s0, s1, n_outer, n_inner)
+            })
+        }
+
+        #[pyo3(signature = (consume=false))]
+        fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Py<PyAny>> {
+            let (v0, v1_opt) = self
+                .inner
+                .finalize_typed_with_consume(consume)
+                .map_err(error_to_py)?;
+            let ncol = self.inner.ncol();
+            let nout = self.inner.nout();
+            let buf_to_py = |buf: fullpos_vertical::streaming_remap::InterpOutBuf| match buf {
+                fullpos_vertical::streaming_remap::InterpOutBuf::F64(v) => {
+                    into_c_pyarray2(py, v, ncol, nout)
+                }
+                fullpos_vertical::streaming_remap::InterpOutBuf::F32(v) => {
+                    into_c_pyarray2(py, v, ncol, nout)
+                }
+            };
+            let a0 = buf_to_py(v0)?;
+            match v1_opt {
+                None => Ok(a0.unbind()),
+                Some(v1) => {
+                    let a1 = buf_to_py(v1)?;
+                    Ok((a0, a1).into_pyobject(py)?.into_any().unbind())
+                }
             }
         }
     }
-
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
+);
 
 #[pyclass(name = "StreamingOceanVerticalAccumulator")]
 #[derive(Clone)]
@@ -2273,999 +2099,726 @@ fn parse_ocean_mode(
     }
 }
 
-#[pymethods]
-impl StreamingOceanVerticalAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (mode, ncol, nlev, dst_coords, bottom_depth=None, positive_down=true, method="linear", extrapolate="nan", eos="teos10", p_ref=0.0, inversion_mode="monotone_envelope", input_itemsize=8))]
-    #[allow(clippy::too_many_arguments)]
-    fn create(
-        mode: &str,
-        ncol: usize,
-        nlev: usize,
-        dst_coords: &Bound<'_, PyAny>,
-        bottom_depth: Option<&Bound<'_, PyAny>>,
-        positive_down: bool,
-        method: &str,
-        extrapolate: &str,
-        eos: &str,
-        p_ref: f64,
-        inversion_mode: &str,
-        input_itemsize: usize,
-    ) -> PyResult<Self> {
-        let om = parse_ocean_mode(mode, method, extrapolate, eos, p_ref, inversion_mode)?;
-        let subtract_one = matches!(om, OceanStreamMode::ConservativeDepth);
-        let (dst_v, dst_1d, nout) = extract_target_1d_or_2d(
-            dst_coords,
-            ncol,
-            "dst_coords ncol mismatch",
-            0,
-            subtract_one,
-        )?;
-        let bd_v = extract_opt_flat_f64(bottom_depth, "bottom_depth")?;
-        let inner = RsStreamingOceanVerticalAccumulator::new(
-            om,
-            ncol,
-            nlev,
-            &dst_v,
-            dst_1d,
-            nout,
-            bd_v.as_deref(),
-            positive_down,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[getter]
-    fn ncol(&self) -> usize {
-        self.inner.ncol()
-    }
-
-    #[getter]
-    fn nlev(&self) -> usize {
-        self.inner.nlev()
-    }
-
-    #[getter]
-    fn nout(&self) -> usize {
-        self.inner.nout()
-    }
-
-    #[pyo3(signature = (k_start, k_stop, values, coord, temp=None, sal=None))]
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        values: &Bound<'_, PyAny>,
-        coord: &Bound<'_, PyAny>,
-        temp: Option<&Bound<'_, PyAny>>,
-        sal: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
-        let cl = ke - ks;
-        let ncol = self.inner.ncol();
-        let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
-        let (cbuf, coord_1d) =
-            extract_opt_coord_inferred(Some(coord), "coord", ncol, cl)?.expect("coord is non-None");
-        let tbuf = extract_opt_strided_chunk(temp, "temp", ncol, cl)?;
-        let sbuf = extract_opt_strided_chunk(sal, "sal", ncol, cl)?;
-
-        let (vr, cr) = (vbuf.as_slice(), cbuf.as_slice());
-        let tr = tbuf.as_ref().map(|x| x.0.as_slice());
-        let sr = sbuf.as_ref().map(|x| x.0.as_slice());
-        let all_f32 = vr.is_f32() && tr.is_none_or(|x| x.is_f32()) && sr.is_none_or(|x| x.is_f32());
-
-        macro_rules! call_ocean {
-            ($t:ty, $c:ty, $vs:expr, $cs:expr, $ts:expr, $ss:expr) => {
-                self.inner
-                    .update_chunk::<$t, $c>(ks, ke, $vs, $cs, coord_1d, $ts, $ss, n_outer, n_inner)
-            };
+impl_streaming_pymethods!(
+    StreamingOceanVerticalAccumulator,
+    getters: [ncol: usize, nlev: usize, nout: usize],
+    finalize_2d: finalize,
+    {
+        #[staticmethod]
+        #[pyo3(signature = (mode, ncol, nlev, dst_coords, bottom_depth=None, positive_down=true, method="linear", extrapolate="nan", eos="teos10", p_ref=0.0, inversion_mode="monotone_envelope", input_itemsize=8))]
+        #[allow(clippy::too_many_arguments)]
+        fn create(
+            mode: &str,
+            ncol: usize,
+            nlev: usize,
+            dst_coords: &Bound<'_, PyAny>,
+            bottom_depth: Option<&Bound<'_, PyAny>>,
+            positive_down: bool,
+            method: &str,
+            extrapolate: &str,
+            eos: &str,
+            p_ref: f64,
+            inversion_mode: &str,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let om = parse_ocean_mode(mode, method, extrapolate, eos, p_ref, inversion_mode)?;
+            let subtract_one = matches!(om, OceanStreamMode::ConservativeDepth);
+            let (dst_v, dst_1d, nout) = extract_target_1d_or_2d(
+                dst_coords,
+                ncol,
+                "dst_coords ncol mismatch",
+                0,
+                subtract_one,
+            )?;
+            let bd_v = extract_opt_flat_f64(bottom_depth, "bottom_depth")?;
+            let inner = RsStreamingOceanVerticalAccumulator::new(
+                om,
+                ncol,
+                nlev,
+                &dst_v,
+                dst_1d,
+                nout,
+                bd_v.as_deref(),
+                positive_down,
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
         }
 
-        detach_scoped(py, || {
-            if all_f32 {
-                let (vs, ts, ss) = (vr.as_f32(), tr.map(|x| x.as_f32()), sr.map(|x| x.as_f32()));
-                if cr.is_f32() {
-                    call_ocean!(f32, f32, vs, cr.as_f32(), ts, ss)
-                } else {
-                    call_ocean!(f32, f64, vs, cr.as_f64(), ts, ss)
+        #[pyo3(signature = (k_start, k_stop, values, coord, temp=None, sal=None))]
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            values: &Bound<'_, PyAny>,
+            coord: &Bound<'_, PyAny>,
+            temp: Option<&Bound<'_, PyAny>>,
+            sal: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<()> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
+            let cl = ke - ks;
+            let ncol = self.inner.ncol();
+            let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
+            let (cbuf, coord_1d) = extract_opt_coord_inferred(Some(coord), "coord", ncol, cl)?
+                .expect("coord is non-None");
+            let tbuf = extract_opt_strided_chunk(temp, "temp", ncol, cl)?;
+            let sbuf = extract_opt_strided_chunk(sal, "sal", ncol, cl)?;
+
+            let (vr, cr) = (vbuf.as_slice(), cbuf.as_slice());
+            let tr = tbuf.as_ref().map(|x| x.0.as_slice());
+            let sr = sbuf.as_ref().map(|x| x.0.as_slice());
+
+            dispatch_chunk_req_coord!(
+                py,
+                req: [vr],
+                opt: [tr, sr],
+                coord: cr,
+                |T, C, (vs), (ts, ss), cs| {
+                    self.inner
+                        .update_chunk::<T, C>(ks, ke, vs, cs, coord_1d, ts, ss, n_outer, n_inner)
                 }
-            } else {
-                let v64 = vr.as_f64_cow();
-                let t64 = tr.map(|x| x.as_f64_cow());
-                let s64 = sr.map(|x| x.as_f64_cow());
-                if cr.is_f32() {
-                    call_ocean!(f64, f32, &v64, cr.as_f32(), t64.as_deref(), s64.as_deref())
-                } else {
-                    call_ocean!(f64, f64, &v64, cr.as_f64(), t64.as_deref(), s64.as_deref())
-                }
-            }
-        })
-        .map_err(error_to_py)
+            )
+        }
     }
-
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(
-        &mut self,
-        py: Python<'py>,
-        consume: bool,
-    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let flat = self
-            .inner
-            .finalize_with_consume(consume)
-            .map_err(error_to_py)?;
-        vec_to_py2d(py, flat, self.inner.ncol(), self.inner.nout())
-    }
-
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
+);
 
 // ============================================================================
 // Early-Exit Bottom-Up Weather & Severe-Weather Accumulators
 // ============================================================================
 
-#[pyclass(name = "StreamingFreezingLevelAccumulator")]
-#[derive(Clone)]
-pub struct StreamingFreezingLevelAccumulator {
-    inner: RsStreamingFreezingLevelAccumulator,
-    nlev: usize,
-    ncol: usize,
-}
-
-#[pymethods]
-impl StreamingFreezingLevelAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, z_sfc=None, target_temp=273.15, crossing_mode="highest", subfreezing_mode="nan", constants=None, input_itemsize=8))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid(
-        py: Python<'_>,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        z_sfc: Option<&Bound<'_, PyAny>>,
-        target_temp: f64,
-        crossing_mode: &str,
-        subfreezing_mode: &str,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-    ) -> PyResult<Self> {
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let zs_v = extract_opt_flat_f64(z_sfc, "z_sfc")?;
-        let cm = match crossing_mode.to_ascii_lowercase().as_str() {
-            "highest" => FreezingCrossingMode::Highest,
-            "lowest" => FreezingCrossingMode::Lowest,
-            "surface_zero" => FreezingCrossingMode::SurfaceZero,
-            other => return Err(value_err(format!("unknown crossing_mode {other:?}"))),
-        };
-        let sm = match subfreezing_mode.to_ascii_lowercase().as_str() {
-            "surface" => SubfreezingMode::Surface,
-            "nan" => SubfreezingMode::Nan,
-            other => return Err(value_err(format!("unknown subfreezing_mode {other:?}"))),
-        };
-        let nlev = ak_v.len().saturating_sub(1);
-        let ncol = ps_v.len();
-        let inner = RsStreamingFreezingLevelAccumulator::new_hybrid(
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            zs_v.as_deref(),
-            target_temp,
-            cm,
-            sm,
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner, nlev, ncol })
-    }
-
-    #[pyo3(signature = (k_start, k_stop, t, q=None))]
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        t: &Bound<'_, PyAny>,
-        q: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
-        let cl = ke - ks;
-        let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
-        let tr = tb.as_slice();
-        let qr = qb.as_ref().map(|x| x.0.as_slice());
-        detach_scoped(py, || {
-            if tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
-                self.inner
-                    .update_chunk::<f32>(ks, ke, tr.as_f32(), qr.map(|x| x.as_f32()), no, ni)
-            } else {
-                let t64 = tr.as_f64_cow();
-                let q64 = qr.map(|x| x.as_f64_cow());
-                self.inner
-                    .update_chunk::<f64>(ks, ke, &t64, q64.as_deref(), no, ni)
-            }
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
-        let res = self
-            .inner
-            .finalize_with_consume(consume)
+define_bottom_up_accumulator!(
+    StreamingFreezingLevelAccumulator,
+    "StreamingFreezingLevelAccumulator",
+    RsStreamingFreezingLevelAccumulator;
+    {
+        #[staticmethod]
+        #[pyo3(signature = (ak, bk, ps, z_sfc=None, target_temp=273.15, crossing_mode="highest", subfreezing_mode="nan", constants=None, input_itemsize=8))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid(
+            py: Python<'_>,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            z_sfc: Option<&Bound<'_, PyAny>>,
+            target_temp: f64,
+            crossing_mode: &str,
+            subfreezing_mode: &str,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let zs_v = extract_opt_flat_f64(z_sfc, "z_sfc")?;
+            let cm = match crossing_mode.to_ascii_lowercase().as_str() {
+                "highest" => FreezingCrossingMode::Highest,
+                "lowest" => FreezingCrossingMode::Lowest,
+                "surface_zero" => FreezingCrossingMode::SurfaceZero,
+                other => return Err(value_err(format!("unknown crossing_mode {other:?}"))),
+            };
+            let sm = match subfreezing_mode.to_ascii_lowercase().as_str() {
+                "surface" => SubfreezingMode::Surface,
+                "nan" => SubfreezingMode::Nan,
+                other => return Err(value_err(format!("unknown subfreezing_mode {other:?}"))),
+            };
+            let nlev = ak_v.len().saturating_sub(1);
+            let ncol = ps_v.len();
+            let inner = RsStreamingFreezingLevelAccumulator::new_hybrid(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                zs_v.as_deref(),
+                target_temp,
+                cm,
+                sm,
+                tc,
+                input_itemsize,
+            )
             .map_err(error_to_py)?;
-        dict_from_f64_vecs(
-            py,
-            vec![
-                ("height", res.height),
-                ("height_above_orography", res.height_above_orography),
-                ("pressure", res.pressure),
-            ],
-        )
+            Ok(Self { inner, nlev, ncol })
+        }
+
+        #[pyo3(signature = (k_start, k_stop, t, q=None))]
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            t: &Bound<'_, PyAny>,
+            q: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<bool> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
+            let cl = ke - ks;
+            let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
+            let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+            let tr = tb.as_slice();
+            let qr = qb.as_ref().map(|x| x.0.as_slice());
+            dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], |T, (ts), (qs)| {
+                self.inner.update_chunk::<T>(ks, ke, ts, qs, no, ni)
+            })
+        }
+
+        #[pyo3(signature = (consume=false))]
+        fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+            let res = self
+                .inner
+                .finalize_with_consume(consume)
+                .map_err(error_to_py)?;
+            dict_from_f64_vecs(
+                py,
+                vec![
+                    ("height", res.height),
+                    ("height_above_orography", res.height_above_orography),
+                    ("pressure", res.pressure),
+                ],
+            )
+        }
     }
+);
 
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
+define_bottom_up_accumulator!(
+    StreamingCloudBaseAccumulator,
+    "StreamingCloudBaseAccumulator",
+    RsStreamingCloudBaseAccumulator;
+    {
+        #[staticmethod]
+        #[pyo3(signature = (ak, bk, ps, z_sfc=None, base_threshold=0.01, ceiling_threshold=0.5, constants=None, input_itemsize=8))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid(
+            py: Python<'_>,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            z_sfc: Option<&Bound<'_, PyAny>>,
+            base_threshold: f64,
+            ceiling_threshold: f64,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let zs_v = extract_opt_flat_f64(z_sfc, "z_sfc")?;
+            let nlev = ak_v.len().saturating_sub(1);
+            let ncol = ps_v.len();
+            let inner = RsStreamingCloudBaseAccumulator::new_hybrid(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                zs_v.as_deref(),
+                base_threshold,
+                ceiling_threshold,
+                tc,
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner, nlev, ncol })
+        }
 
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
-
-#[pyclass(name = "StreamingCloudBaseAccumulator")]
-#[derive(Clone)]
-pub struct StreamingCloudBaseAccumulator {
-    inner: RsStreamingCloudBaseAccumulator,
-    nlev: usize,
-    ncol: usize,
-}
-
-#[pymethods]
-impl StreamingCloudBaseAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, z_sfc=None, base_threshold=0.01, ceiling_threshold=0.5, constants=None, input_itemsize=8))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid(
-        py: Python<'_>,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        z_sfc: Option<&Bound<'_, PyAny>>,
-        base_threshold: f64,
-        ceiling_threshold: f64,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-    ) -> PyResult<Self> {
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let zs_v = extract_opt_flat_f64(z_sfc, "z_sfc")?;
-        let nlev = ak_v.len().saturating_sub(1);
-        let ncol = ps_v.len();
-        let inner = RsStreamingCloudBaseAccumulator::new_hybrid(
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            zs_v.as_deref(),
-            base_threshold,
-            ceiling_threshold,
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner, nlev, ncol })
-    }
-
-    #[pyo3(signature = (k_start, k_stop, cc, t, q=None))]
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        cc: &Bound<'_, PyAny>,
-        t: &Bound<'_, PyAny>,
-        q: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
-        let cl = ke - ks;
-        let (ccb, no, ni) = extract_strided_chunk(cc, "cc", self.ncol, cl)?;
-        let (tb, _, _) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
-        let (ccr, tr) = (ccb.as_slice(), tb.as_slice());
-        let qr = qb.as_ref().map(|x| x.0.as_slice());
-        detach_scoped(py, || {
-            if ccr.is_f32() && tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
-                self.inner.update_chunk::<f32>(
-                    ks,
-                    ke,
-                    ccr.as_f32(),
-                    tr.as_f32(),
-                    qr.map(|x| x.as_f32()),
-                    no,
-                    ni,
-                )
-            } else {
-                let cc64 = ccr.as_f64_cow();
-                let t64 = tr.as_f64_cow();
-                let q64 = qr.map(|x| x.as_f64_cow());
+        #[pyo3(signature = (k_start, k_stop, cc, t, q=None))]
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            cc: &Bound<'_, PyAny>,
+            t: &Bound<'_, PyAny>,
+            q: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<bool> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
+            let cl = ke - ks;
+            let (ccb, no, ni) = extract_strided_chunk(cc, "cc", self.ncol, cl)?;
+            let (tb, _, _) = extract_strided_chunk(t, "t", self.ncol, cl)?;
+            let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+            let (ccr, tr) = (ccb.as_slice(), tb.as_slice());
+            let qr = qb.as_ref().map(|x| x.0.as_slice());
+            dispatch_strided_chunk_update!(py, req: [ccr, tr], opt: [qr], |T, (ccs, ts), (qs)| {
                 self.inner
-                    .update_chunk::<f64>(ks, ke, &cc64, &t64, q64.as_deref(), no, ni)
-            }
-        })
-        .map_err(error_to_py)
-    }
+                    .update_chunk::<T>(ks, ke, ccs, ts, qs, no, ni)
+            })
+        }
 
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
-        let res = self
-            .inner
-            .finalize_with_consume(consume)
+        #[pyo3(signature = (consume=false))]
+        fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+            let res = self
+                .inner
+                .finalize_with_consume(consume)
+                .map_err(error_to_py)?;
+            let d = dict_from_f64_vecs(
+                py,
+                vec![
+                    ("cloud_base", res.cloud_base),
+                    ("ceiling", res.ceiling),
+                    ("cloud_base_above_orography", res.cloud_base_above_orography),
+                    ("ceiling_above_orography", res.ceiling_above_orography),
+                ],
+            )?;
+            dict_set_opt_f64(py, &d, "cloud_base_pressure", res.cloud_base_pressure)?;
+            dict_set_opt_f64(py, &d, "ceiling_pressure", res.ceiling_pressure)?;
+            Ok(d)
+        }
+    }
+);
+
+define_bottom_up_accumulator!(
+    StreamingSrhAccumulator,
+    "StreamingSrhAccumulator",
+    RsStreamingSrhAccumulator;
+    {
+        #[staticmethod]
+        #[pyo3(signature = (ak, bk, ps, storm_u, storm_v, orog=None, top_height_m=3000.0, constants=None, input_itemsize=8))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid(
+            py: Python<'_>,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            storm_u: &Bound<'_, PyAny>,
+            storm_v: &Bound<'_, PyAny>,
+            orog: Option<&Bound<'_, PyAny>>,
+            top_height_m: f64,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let su_v = extract_flat_f64(storm_u, "storm_u")?;
+            let sv_v = extract_flat_f64(storm_v, "storm_v")?;
+            let orog_v = extract_opt_flat_f64(orog, "orog")?;
+            let nlev = ak_v.len().saturating_sub(1);
+            let ncol = ps_v.len();
+            let inner = RsStreamingSrhAccumulator::new_hybrid(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                orog_v.as_deref(),
+                top_height_m,
+                &su_v,
+                &sv_v,
+                tc,
+                input_itemsize,
+            )
             .map_err(error_to_py)?;
-        let d = dict_from_f64_vecs(
-            py,
-            vec![
-                ("cloud_base", res.cloud_base),
-                ("ceiling", res.ceiling),
-                ("cloud_base_above_orography", res.cloud_base_above_orography),
-                ("ceiling_above_orography", res.ceiling_above_orography),
-            ],
-        )?;
-        dict_set_opt_f64(py, &d, "cloud_base_pressure", res.cloud_base_pressure)?;
-        dict_set_opt_f64(py, &d, "ceiling_pressure", res.ceiling_pressure)?;
-        Ok(d)
+            Ok(Self { inner, nlev, ncol })
+        }
+
+        #[pyo3(signature = (k_start, k_stop, u, v, t, q=None))]
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            u: &Bound<'_, PyAny>,
+            v: &Bound<'_, PyAny>,
+            t: &Bound<'_, PyAny>,
+            q: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<bool> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
+            let cl = ke - ks;
+            let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
+            let (vb, _, _) = extract_strided_chunk(v, "v", self.ncol, cl)?;
+            let (tb, _, _) = extract_strided_chunk(t, "t", self.ncol, cl)?;
+            let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+            let (ur, vr, tr) = (ub.as_slice(), vb.as_slice(), tb.as_slice());
+            let qr = qb.as_ref().map(|x| x.0.as_slice());
+            dispatch_strided_chunk_update!(
+                py,
+                req: [ur, vr, tr],
+                opt: [qr],
+                |T, (us, vs, ts), (qs)| {
+                    self.inner
+                        .update_chunk::<T>(ks, ke, us, vs, ts, qs, no, ni)
+                }
+            )
+        }
+
+        #[pyo3(signature = (consume=false))]
+        fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+            let res = self
+                .inner
+                .finalize_with_consume(consume)
+                .map_err(error_to_py)?;
+            dict_from_f64_vecs(
+                py,
+                vec![
+                    ("srh", res.srh),
+                    ("storm_u", res.storm_u),
+                    ("storm_v", res.storm_v),
+                ],
+            )
+        }
     }
+);
 
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
+define_bottom_up_accumulator!(
+    StreamingWindGustAccumulator,
+    "StreamingWindGustAccumulator",
+    RsStreamingWindGustAccumulator,
+    finalize_1d: finalize;
+    {
+        #[staticmethod]
+        #[pyo3(signature = (
+            ak,
+            bk,
+            ps,
+            u10,
+            v10,
+            c_conv=0.3,
+            input_itemsize=8,
+            *,
+            u_star=None,
+            roughness_length=None,
+            obukhov_length=None,
+            t2m=None,
+            t_skin=None,
+            convective_precip=None,
+            c_ugn=7.71,
+            pbl_height=1000.0,
+            default_roughness=0.03,
+            conv_precip_threshold=0.0,
+            conv_precip_scale=0.0,
+            constants=None,
+            von_karman=0.4
+        ))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid(
+            py: Python<'_>,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            u10: &Bound<'_, PyAny>,
+            v10: &Bound<'_, PyAny>,
+            c_conv: f64,
+            input_itemsize: usize,
+            u_star: Option<&Bound<'_, PyAny>>,
+            roughness_length: Option<&Bound<'_, PyAny>>,
+            obukhov_length: Option<&Bound<'_, PyAny>>,
+            t2m: Option<&Bound<'_, PyAny>>,
+            t_skin: Option<&Bound<'_, PyAny>>,
+            convective_precip: Option<&Bound<'_, PyAny>>,
+            c_ugn: f64,
+            pbl_height: f64,
+            default_roughness: f64,
+            conv_precip_threshold: f64,
+            conv_precip_scale: f64,
+            constants: Option<&Bound<'_, PyAny>>,
+            von_karman: f64,
+        ) -> PyResult<Self> {
+            let ak_v = extract_1d_f64(ak, "ak")?;
+            let bk_v = extract_1d_f64(bk, "bk")?;
+            let ps_v = extract_flat_f64(ps, "ps")?;
+            let u10_v = extract_flat_f64(u10, "u10")?;
+            let v10_v = extract_flat_f64(v10, "v10")?;
+            let u_star_v = extract_opt_flat_f64(u_star, "u_star")?;
+            let roughness_v = extract_opt_flat_f64(roughness_length, "roughness_length")?;
+            let obukhov_v = extract_opt_flat_f64(obukhov_length, "obukhov_length")?;
+            let t2m_v = extract_opt_flat_f64(t2m, "t2m")?;
+            let t_skin_v = extract_opt_flat_f64(t_skin, "t_skin")?;
+            let conv_precip_v = extract_opt_flat_f64(convective_precip, "convective_precip")?;
+            let tc = extract_constants(py, constants)?;
+            let nlev = ak_v.len().saturating_sub(1);
+            let ncol = ps_v.len();
+            let inner = RsStreamingWindGustAccumulator::new_hybrid_with_options(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                &u10_v,
+                &v10_v,
+                RsWindGustOptions {
+                    u_star: u_star_v.as_deref(),
+                    roughness_length: roughness_v.as_deref(),
+                    obukhov_length: obukhov_v.as_deref(),
+                    t2m: t2m_v.as_deref(),
+                    t_skin: t_skin_v.as_deref(),
+                    convective_precip: conv_precip_v.as_deref(),
+                    c_ugn,
+                    c_conv,
+                    pbl_height,
+                    default_roughness,
+                    conv_precip_threshold,
+                    conv_precip_scale,
+                    constants: tc.as_ref(),
+                    von_karman,
+                },
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner, nlev, ncol })
+        }
+
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            u: &Bound<'_, PyAny>,
+            v: &Bound<'_, PyAny>,
+        ) -> PyResult<bool> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
+            let cl = ke - ks;
+            let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
+            let (vb, _, _) = extract_strided_chunk(v, "v", self.ncol, cl)?;
+            let (ur, vr) = (ub.as_slice(), vb.as_slice());
+            dispatch_strided_chunk_update!(py, req: [ur, vr], opt: [], |T, (us, vs), ()| {
+                self.inner.update_chunk::<T>(ks, ke, us, vs, no, ni)
+            })
+        }
     }
+);
 
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
+define_bottom_up_accumulator!(
+    StreamingPrecipitationTypeAccumulator,
+    "StreamingPrecipitationTypeAccumulator",
+    RsStreamingPrecipitationTypeAccumulator,
+    finalize_1d: finalize;
+    {
+        #[staticmethod]
+        #[pyo3(signature = (
+            ak,
+            bk,
+            ps,
+            top_pressure_pa=30000.0,
+            constants=None,
+            input_itemsize=8,
+            t_melt=None,
+            warm_nose_offset=None,
+            t_sfc=None,
+            use_wet_bulb=false,
+            precip_threshold=0.0,
+            thresholds=None
+        ))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid(
+            py: Python<'_>,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            top_pressure_pa: f64,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+            t_melt: Option<f64>,
+            warm_nose_offset: Option<f64>,
+            t_sfc: Option<&Bound<'_, PyAny>>,
+            use_wet_bulb: bool,
+            precip_threshold: f64,
+            thresholds: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Self> {
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let nlev = ak_v.len().saturating_sub(1);
+            let ncol = ps_v.len();
+            let mut pt = crate::weather::ptype_thresholds_from_opt(py, thresholds)?;
+            pt.apply_legacy_overrides(t_melt, warm_nose_offset)
+                .map_err(error_to_py)?;
+            let ts_v = extract_opt_flat_f64(t_sfc, "t_sfc")?;
+            let inner = RsStreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                RsPtypeOptions {
+                    top_pressure_pa,
+                    constants: Some(&tc),
+                    thresholds: Some(pt),
+                    t_sfc: ts_v.as_deref(),
+                    use_wet_bulb,
+                    precip_threshold,
+                },
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner, nlev, ncol })
+        }
 
-#[pyclass(name = "StreamingSrhAccumulator")]
-#[derive(Clone)]
-pub struct StreamingSrhAccumulator {
-    inner: RsStreamingSrhAccumulator,
-    nlev: usize,
-    ncol: usize,
-}
-
-#[pymethods]
-impl StreamingSrhAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, storm_u, storm_v, orog=None, top_height_m=3000.0, constants=None, input_itemsize=8))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid(
-        py: Python<'_>,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        storm_u: &Bound<'_, PyAny>,
-        storm_v: &Bound<'_, PyAny>,
-        orog: Option<&Bound<'_, PyAny>>,
-        top_height_m: f64,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-    ) -> PyResult<Self> {
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let su_v = extract_flat_f64(storm_u, "storm_u")?;
-        let sv_v = extract_flat_f64(storm_v, "storm_v")?;
-        let orog_v = extract_opt_flat_f64(orog, "orog")?;
-        let nlev = ak_v.len().saturating_sub(1);
-        let ncol = ps_v.len();
-        let inner = RsStreamingSrhAccumulator::new_hybrid(
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            orog_v.as_deref(),
-            top_height_m,
-            &su_v,
-            &sv_v,
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner, nlev, ncol })
-    }
-
-    #[pyo3(signature = (k_start, k_stop, u, v, t, q=None))]
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        u: &Bound<'_, PyAny>,
-        v: &Bound<'_, PyAny>,
-        t: &Bound<'_, PyAny>,
-        q: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
-        let cl = ke - ks;
-        let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
-        let (vb, _, _) = extract_strided_chunk(v, "v", self.ncol, cl)?;
-        let (tb, _, _) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
-        let (ur, vr, tr) = (ub.as_slice(), vb.as_slice(), tb.as_slice());
-        let qr = qb.as_ref().map(|x| x.0.as_slice());
-        detach_scoped(py, || {
-            if ur.is_f32() && vr.is_f32() && tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
-                self.inner.update_chunk::<f32>(
-                    ks,
-                    ke,
-                    ur.as_f32(),
-                    vr.as_f32(),
-                    tr.as_f32(),
-                    qr.map(|x| x.as_f32()),
-                    no,
-                    ni,
-                )
-            } else {
-                let u64 = ur.as_f64_cow();
-                let v64 = vr.as_f64_cow();
-                let t64 = tr.as_f64_cow();
-                let q64 = qr.map(|x| x.as_f64_cow());
+        #[pyo3(signature = (k_start, k_stop, t, precip=None, q=None))]
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            t: &Bound<'_, PyAny>,
+            precip: Option<&Bound<'_, PyAny>>,
+            q: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<bool> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
+            let cl = ke - ks;
+            let (tb, q_ext, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;
+            let pr_v = extract_opt_flat_f64(precip, "precip")?;
+            let tr = tb.as_slice();
+            let qr = q_ext.as_ref().map(|(qb, _, _)| qb.as_slice());
+            dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], |T, (ts), (qs)| {
                 self.inner
-                    .update_chunk::<f64>(ks, ke, &u64, &v64, &t64, q64.as_deref(), no, ni)
-            }
-        })
-        .map_err(error_to_py)
+                    .update_chunk_with_humidity::<T>(ks, ke, ts, qs, pr_v.as_deref(), no, ni)
+            })
+        }
     }
+);
 
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
-        let res = self
-            .inner
-            .finalize_with_consume(consume)
-            .map_err(error_to_py)?;
-        dict_from_f64_vecs(
-            py,
-            vec![
-                ("srh", res.srh),
-                ("storm_u", res.storm_u),
-                ("storm_v", res.storm_v),
-            ],
-        )
-    }
-
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
-
-#[pyclass(name = "StreamingWindGustAccumulator")]
-#[derive(Clone)]
-pub struct StreamingWindGustAccumulator {
-    inner: RsStreamingWindGustAccumulator,
-    nlev: usize,
-    ncol: usize,
-}
-
-#[pymethods]
-impl StreamingWindGustAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (
-        ak,
-        bk,
-        ps,
-        u10,
-        v10,
-        c_conv=0.3,
-        input_itemsize=8,
-        *,
-        u_star=None,
-        roughness_length=None,
-        obukhov_length=None,
-        t2m=None,
-        t_skin=None,
-        convective_precip=None,
-        c_ugn=7.71,
-        pbl_height=1000.0,
-        default_roughness=0.03,
-        conv_precip_threshold=0.0,
-        conv_precip_scale=0.0,
-        constants=None,
-        von_karman=0.4
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid(
-        py: Python<'_>,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        u10: &Bound<'_, PyAny>,
-        v10: &Bound<'_, PyAny>,
-        c_conv: f64,
-        input_itemsize: usize,
-        u_star: Option<&Bound<'_, PyAny>>,
-        roughness_length: Option<&Bound<'_, PyAny>>,
-        obukhov_length: Option<&Bound<'_, PyAny>>,
-        t2m: Option<&Bound<'_, PyAny>>,
-        t_skin: Option<&Bound<'_, PyAny>>,
-        convective_precip: Option<&Bound<'_, PyAny>>,
-        c_ugn: f64,
-        pbl_height: f64,
-        default_roughness: f64,
-        conv_precip_threshold: f64,
-        conv_precip_scale: f64,
-        constants: Option<&Bound<'_, PyAny>>,
-        von_karman: f64,
-    ) -> PyResult<Self> {
-        let ak_v = extract_1d_f64(ak, "ak")?;
-        let bk_v = extract_1d_f64(bk, "bk")?;
-        let ps_v = extract_flat_f64(ps, "ps")?;
-        let u10_v = extract_flat_f64(u10, "u10")?;
-        let v10_v = extract_flat_f64(v10, "v10")?;
-        let u_star_v = extract_opt_flat_f64(u_star, "u_star")?;
-        let roughness_v = extract_opt_flat_f64(roughness_length, "roughness_length")?;
-        let obukhov_v = extract_opt_flat_f64(obukhov_length, "obukhov_length")?;
-        let t2m_v = extract_opt_flat_f64(t2m, "t2m")?;
-        let t_skin_v = extract_opt_flat_f64(t_skin, "t_skin")?;
-        let conv_precip_v = extract_opt_flat_f64(convective_precip, "convective_precip")?;
-        let tc = extract_constants(py, constants)?;
-        let nlev = ak_v.len().saturating_sub(1);
-        let ncol = ps_v.len();
-        let inner = RsStreamingWindGustAccumulator::new_hybrid_with_options(
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            &u10_v,
-            &v10_v,
-            RsWindGustOptions {
-                u_star: u_star_v.as_deref(),
-                roughness_length: roughness_v.as_deref(),
-                obukhov_length: obukhov_v.as_deref(),
-                t2m: t2m_v.as_deref(),
-                t_skin: t_skin_v.as_deref(),
-                convective_precip: conv_precip_v.as_deref(),
-                c_ugn,
-                c_conv,
-                pbl_height,
-                default_roughness,
-                conv_precip_threshold,
-                conv_precip_scale,
-                constants: tc.as_ref(),
-                von_karman,
-            },
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner, nlev, ncol })
-    }
-
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        u: &Bound<'_, PyAny>,
-        v: &Bound<'_, PyAny>,
-    ) -> PyResult<bool> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
-        let cl = ke - ks;
-        let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
-        let (vb, _, _) = extract_strided_chunk(v, "v", self.ncol, cl)?;
-        let (ur, vr) = (ub.as_slice(), vb.as_slice());
-        detach_scoped(py, || {
-            if ur.is_f32() && vr.is_f32() {
-                self.inner
-                    .update_chunk::<f32>(ks, ke, ur.as_f32(), vr.as_f32(), no, ni)
-            } else {
-                let u64 = ur.as_f64_cow();
-                let v64 = vr.as_f64_cow();
-                self.inner.update_chunk::<f64>(ks, ke, &u64, &v64, no, ni)
-            }
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(
-        &mut self,
-        py: Python<'py>,
-        consume: bool,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let out = self
-            .inner
-            .finalize_with_consume(consume)
-            .map_err(error_to_py)?;
-        Ok(vec_to_py1d(py, out))
-    }
-
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
-
-#[pyclass(name = "StreamingPrecipitationTypeAccumulator")]
-#[derive(Clone)]
-pub struct StreamingPrecipitationTypeAccumulator {
-    inner: RsStreamingPrecipitationTypeAccumulator,
-    nlev: usize,
-    ncol: usize,
-}
-
-#[pymethods]
-impl StreamingPrecipitationTypeAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (
-        ak,
-        bk,
-        ps,
-        top_pressure_pa=30000.0,
-        constants=None,
-        input_itemsize=8,
-        t_melt=None,
-        warm_nose_offset=None,
-        t_sfc=None,
-        use_wet_bulb=false,
-        precip_threshold=0.0,
-        thresholds=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid(
-        py: Python<'_>,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        top_pressure_pa: f64,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-        t_melt: Option<f64>,
-        warm_nose_offset: Option<f64>,
-        t_sfc: Option<&Bound<'_, PyAny>>,
-        use_wet_bulb: bool,
-        precip_threshold: f64,
-        thresholds: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let nlev = ak_v.len().saturating_sub(1);
-        let ncol = ps_v.len();
-        let mut pt = crate::weather::ptype_thresholds_from_opt(py, thresholds)?;
-        pt.apply_legacy_overrides(t_melt, warm_nose_offset)
-            .map_err(error_to_py)?;
-        let ts_v = extract_opt_flat_f64(t_sfc, "t_sfc")?;
-        let inner = RsStreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            RsPtypeOptions {
+define_bottom_up_accumulator!(
+    StreamingCapeCinAccumulator,
+    "StreamingCapeCinAccumulator",
+    RsStreamingCapeCinAccumulator;
+    {
+        #[staticmethod]
+        #[pyo3(signature = (ak, bk, ps, orog=None, top_pressure_pa=10000.0, constants=None, input_itemsize=8))]
+        fn hybrid(
+            py: Python<'_>,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            orog: Option<&Bound<'_, PyAny>>,
+            top_pressure_pa: f64,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let orog_v = extract_opt_flat_f64(orog, "orog")?;
+            let nlev = ak_v.len().saturating_sub(1);
+            let ncol = ps_v.len();
+            let inner = RsStreamingCapeCinAccumulator::new_hybrid(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                orog_v.as_deref(),
+                CapeConfig::default(),
                 top_pressure_pa,
-                constants: Some(&tc),
-                thresholds: Some(pt),
-                t_sfc: ts_v.as_deref(),
-                use_wet_bulb,
-                precip_threshold,
-            },
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner, nlev, ncol })
-    }
-
-    #[pyo3(signature = (k_start, k_stop, t, precip=None, q=None))]
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        t: &Bound<'_, PyAny>,
-        precip: Option<&Bound<'_, PyAny>>,
-        q: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
-        let cl = ke - ks;
-        let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let q_ext = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
-        if let Some((_, q_no, q_ni)) = &q_ext {
-            if *q_no != no || *q_ni != ni {
-                return Err(value_err(
-                    "q chunk layout must match t chunk layout".to_string(),
-                ));
-            }
-        }
-        let pr_v = extract_opt_flat_f64(precip, "precip")?;
-        let tr = tb.as_slice();
-        let qr = q_ext.as_ref().map(|(qb, _, _)| qb.as_slice());
-        detach_scoped(py, || {
-            if tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
-                self.inner.update_chunk_with_humidity::<f32>(
-                    ks,
-                    ke,
-                    tr.as_f32(),
-                    qr.map(|qs| qs.as_f32()),
-                    pr_v.as_deref(),
-                    no,
-                    ni,
-                )
-            } else {
-                let t64 = tr.as_f64_cow();
-                let q64 = qr.map(|qs| qs.as_f64_cow());
-                self.inner.update_chunk_with_humidity::<f64>(
-                    ks,
-                    ke,
-                    &t64,
-                    q64.as_deref(),
-                    pr_v.as_deref(),
-                    no,
-                    ni,
-                )
-            }
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(
-        &mut self,
-        py: Python<'py>,
-        consume: bool,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let out = self
-            .inner
-            .finalize_with_consume(consume)
+                tc,
+                input_itemsize,
+            )
             .map_err(error_to_py)?;
-        Ok(vec_to_py1d(py, out))
+            Ok(Self { inner, nlev, ncol })
+        }
+
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            t: &Bound<'_, PyAny>,
+            q: &Bound<'_, PyAny>,
+        ) -> PyResult<bool> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
+            let cl = ke - ks;
+            let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
+            let (qb, _, _) = extract_strided_chunk(q, "q", self.ncol, cl)?;
+            let (tr, qr) = (tb.as_slice(), qb.as_slice());
+            dispatch_strided_chunk_update!(py, req: [tr, qr], opt: [], |T, (ts, qs), ()| {
+                self.inner.update_chunk::<T>(ks, ke, ts, qs, no, ni)
+            })
+        }
+
+        #[pyo3(signature = (consume=false))]
+        fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+            let res = self
+                .inner
+                .finalize_with_consume(consume)
+                .map_err(error_to_py)?;
+            let d = dict_from_f64_vecs(
+                py,
+                vec![
+                    ("cape", res.cape),
+                    ("cin", res.cin),
+                    ("lcl_pressure", res.lcl_pressure),
+                    ("lfc_pressure", res.lfc_pressure),
+                    ("el_pressure", res.el_pressure),
+                ],
+            )?;
+            d.set_item("lcl_level", into_pyarray1(py, res.lcl_level))?;
+            d.set_item("lfc_level", into_pyarray1(py, res.lfc_level))?;
+            d.set_item("el_level", into_pyarray1(py, res.el_level))?;
+            Ok(d)
+        }
     }
+);
 
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
+define_bottom_up_accumulator!(
+    StreamingTropopauseAccumulator,
+    "StreamingTropopauseAccumulator",
+    RsStreamingTropopauseAccumulator;
+    {
+        #[staticmethod]
+        #[pyo3(signature = (
+            ak,
+            bk,
+            ps,
+            p_min_pa=None,
+            p_max_pa=None,
+            constants=None,
+            input_itemsize=8,
+            lapse_rate=None,
+            mode=2,
+            orog=None,
+            config=None
+        ))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid(
+            py: Python<'_>,
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            p_min_pa: Option<f64>,
+            p_max_pa: Option<f64>,
+            constants: Option<&Bound<'_, PyAny>>,
+            input_itemsize: usize,
+            lapse_rate: Option<f64>,
+            mode: u8,
+            orog: Option<&Bound<'_, PyAny>>,
+            config: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Self> {
+            let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let nlev = ak_v.len().saturating_sub(1);
+            let ncol = ps_v.len();
+            let mut cfg = crate::vertical::tropopause_config_from_opt(py, config)?;
+            cfg.apply_legacy_overrides(p_min_pa, p_max_pa, lapse_rate)
+                .map_err(error_to_py)?;
+            let orog_v = extract_opt_flat_f64(orog, "orog")?;
+            let inner = RsStreamingTropopauseAccumulator::new_hybrid_with_options(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                RsTropopauseOptions {
+                    mode,
+                    config: Some(cfg),
+                    orography_geopotential: orog_v.as_deref(),
+                    constants: Some(&tc),
+                },
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner, nlev, ncol })
+        }
 
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
-
-#[pyclass(name = "StreamingCapeCinAccumulator")]
-#[derive(Clone)]
-pub struct StreamingCapeCinAccumulator {
-    inner: RsStreamingCapeCinAccumulator,
-    nlev: usize,
-    ncol: usize,
-}
-
-#[pymethods]
-impl StreamingCapeCinAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (ak, bk, ps, orog=None, top_pressure_pa=10000.0, constants=None, input_itemsize=8))]
-    fn hybrid(
-        py: Python<'_>,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        orog: Option<&Bound<'_, PyAny>>,
-        top_pressure_pa: f64,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-    ) -> PyResult<Self> {
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let orog_v = extract_opt_flat_f64(orog, "orog")?;
-        let nlev = ak_v.len().saturating_sub(1);
-        let ncol = ps_v.len();
-        let inner = RsStreamingCapeCinAccumulator::new_hybrid(
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            orog_v.as_deref(),
-            CapeConfig::default(),
-            top_pressure_pa,
-            tc,
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner, nlev, ncol })
-    }
-
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        t: &Bound<'_, PyAny>,
-        q: &Bound<'_, PyAny>,
-    ) -> PyResult<bool> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
-        let cl = ke - ks;
-        let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let (qb, _, _) = extract_strided_chunk(q, "q", self.ncol, cl)?;
-        let (tr, qr) = (tb.as_slice(), qb.as_slice());
-        detach_scoped(py, || {
-            if tr.is_f32() && qr.is_f32() {
+        #[pyo3(signature = (k_start, k_stop, t, q=None))]
+        fn update(
+            &mut self,
+            py: Python<'_>,
+            k_start: isize,
+            k_stop: isize,
+            t: &Bound<'_, PyAny>,
+            q: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<bool> {
+            let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
+            let cl = ke - ks;
+            let (tb, q_ext, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;
+            let tr = tb.as_slice();
+            let qr = q_ext.as_ref().map(|(qb, _, _)| qb.as_slice());
+            dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], |T, (ts), (qs)| {
                 self.inner
-                    .update_chunk::<f32>(ks, ke, tr.as_f32(), qr.as_f32(), no, ni)
-            } else {
-                let t64 = tr.as_f64_cow();
-                let q64 = qr.as_f64_cow();
-                self.inner.update_chunk::<f64>(ks, ke, &t64, &q64, no, ni)
-            }
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
-        let res = self
-            .inner
-            .finalize_with_consume(consume)
-            .map_err(error_to_py)?;
-        let d = dict_from_f64_vecs(
-            py,
-            vec![
-                ("cape", res.cape),
-                ("cin", res.cin),
-                ("lcl_pressure", res.lcl_pressure),
-                ("lfc_pressure", res.lfc_pressure),
-                ("el_pressure", res.el_pressure),
-            ],
-        )?;
-        d.set_item(
-            "lcl_level",
-            Array1::from_vec(res.lcl_level).into_pyarray(py),
-        )?;
-        d.set_item(
-            "lfc_level",
-            Array1::from_vec(res.lfc_level).into_pyarray(py),
-        )?;
-        d.set_item("el_level", Array1::from_vec(res.el_level).into_pyarray(py))?;
-        Ok(d)
-    }
-
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
-
-#[pyclass(name = "StreamingTropopauseAccumulator")]
-#[derive(Clone)]
-pub struct StreamingTropopauseAccumulator {
-    inner: RsStreamingTropopauseAccumulator,
-    nlev: usize,
-    ncol: usize,
-}
-
-#[pymethods]
-impl StreamingTropopauseAccumulator {
-    #[staticmethod]
-    #[pyo3(signature = (
-        ak,
-        bk,
-        ps,
-        p_min_pa=None,
-        p_max_pa=None,
-        constants=None,
-        input_itemsize=8,
-        lapse_rate=None,
-        mode=2,
-        orog=None,
-        config=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn hybrid(
-        py: Python<'_>,
-        ak: &Bound<'_, PyAny>,
-        bk: &Bound<'_, PyAny>,
-        ps: &Bound<'_, PyAny>,
-        p_min_pa: Option<f64>,
-        p_max_pa: Option<f64>,
-        constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
-        lapse_rate: Option<f64>,
-        mode: u8,
-        orog: Option<&Bound<'_, PyAny>>,
-        config: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
-        let nlev = ak_v.len().saturating_sub(1);
-        let ncol = ps_v.len();
-        let mut cfg = crate::vertical::tropopause_config_from_opt(py, config)?;
-        cfg.apply_legacy_overrides(p_min_pa, p_max_pa, lapse_rate)
-            .map_err(error_to_py)?;
-        let orog_v = extract_opt_flat_f64(orog, "orog")?;
-        let inner = RsStreamingTropopauseAccumulator::new_hybrid_with_options(
-            &ak_v,
-            &bk_v,
-            &ps_v,
-            RsTropopauseOptions {
-                mode,
-                config: Some(cfg),
-                orography_geopotential: orog_v.as_deref(),
-                constants: Some(&tc),
-            },
-            input_itemsize,
-        )
-        .map_err(error_to_py)?;
-        Ok(Self { inner, nlev, ncol })
-    }
-
-    #[pyo3(signature = (k_start, k_stop, t, q=None))]
-    fn update(
-        &mut self,
-        py: Python<'_>,
-        k_start: isize,
-        k_stop: isize,
-        t: &Bound<'_, PyAny>,
-        q: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
-        let cl = ke - ks;
-        let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-        let q_ext = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
-        if let Some((_, q_no, q_ni)) = &q_ext {
-            if *q_no != no || *q_ni != ni {
-                return Err(value_err(
-                    "q chunk layout must match t chunk layout".to_string(),
-                ));
-            }
+                    .update_chunk_with_humidity::<T>(ks, ke, ts, qs, no, ni)
+            })
         }
-        let tr = tb.as_slice();
-        let qr = q_ext.as_ref().map(|(qb, _, _)| qb.as_slice());
-        detach_scoped(py, || {
-            if tr.is_f32() && qr.is_none_or(|x| x.is_f32()) {
-                self.inner.update_chunk_with_humidity::<f32>(
-                    ks,
-                    ke,
-                    tr.as_f32(),
-                    qr.map(|qs| qs.as_f32()),
-                    no,
-                    ni,
-                )
-            } else {
-                let t64 = tr.as_f64_cow();
-                let q64 = qr.map(|qs| qs.as_f64_cow());
-                self.inner
-                    .update_chunk_with_humidity::<f64>(ks, ke, &t64, q64.as_deref(), no, ni)
+
+        #[pyo3(signature = (consume=false))]
+        fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
+            let res = self
+                .inner
+                .finalize_with_consume(consume)
+                .map_err(error_to_py)?;
+            let mut pairs = vec![("pressure", res.pressure), ("temperature", res.temperature)];
+            if let Some(geop) = res.geopotential {
+                pairs.push(("geopotential", geop));
             }
-        })
-        .map_err(error_to_py)
-    }
-
-    #[pyo3(signature = (consume=false))]
-    fn finalize<'py>(&mut self, py: Python<'py>, consume: bool) -> PyResult<Bound<'py, PyDict>> {
-        let res = self
-            .inner
-            .finalize_with_consume(consume)
-            .map_err(error_to_py)?;
-        let mut pairs = vec![("pressure", res.pressure), ("temperature", res.temperature)];
-        if let Some(geop) = res.geopotential {
-            pairs.push(("geopotential", geop));
+            let d = dict_from_f64_vecs(py, pairs)?;
+            d.set_item("level_index", into_pyarray1(py, res.level_index))?;
+            Ok(d)
         }
-        let d = dict_from_f64_vecs(py, pairs)?;
-        d.set_item(
-            "level_index",
-            Array1::from_vec(res.level_index).into_pyarray(py),
-        )?;
-        Ok(d)
     }
-
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
-        estimate_mem(&self.inner, chunk_levels)
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-}
+);
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<StreamingMemoryEstimate>()?;

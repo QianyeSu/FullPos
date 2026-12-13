@@ -63,8 +63,7 @@ use fullpos_horizontal::{
     DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 use numpy::{
-    Element, PyArray1, PyArrayDyn, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
-    PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -72,49 +71,66 @@ use pyo3::types::{PyDict, PyTuple};
 use rayon::prelude::*;
 
 use crate::ffi::{
-    borrow_1d as ffi_borrow_1d, borrow_2d_c as ffi_borrow_2d_c,
-    borrow_2d_fortran as ffi_borrow_2d_fortran, borrow_3d_fortran as ffi_borrow_3d_fortran,
-    borrow_nd_c as ffi_borrow_nd_c, borrow_opt_nd_c as ffi_borrow_opt_nd_c,
-    borrow_optional_bool_mask_1d as ffi_borrow_optional_bool_mask_1d,
-    borrow_optional_bool_mask_batch as ffi_borrow_optional_bool_mask_batch, coerce_contiguous_ndim,
-    extract_opt_f64, extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
-    into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim, value_err, Buf1D, Buf2D,
-    Buf3D, BufBoolMask, BufND,
+    borrow_1d, borrow_2d_c, borrow_2d_fortran, borrow_3d_fortran, borrow_mut_c_array, borrow_nd_c,
+    borrow_opt_nd_c, borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch,
+    coerce_contiguous_ndim, dispatch_f32_f64, extract_opt_1d_f64, extract_opt_f64,
+    extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
+    into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim,
+    value_err, Buf1D, Buf2D, BufBoolMask, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
-type Borrowed1D<'py, T> = Buf1D<'py, T>;
-type Borrowed2DFortran<'py, T> = Buf2D<'py, T>;
-type Borrowed2DC<'py, T> = Buf2D<'py, T>;
-type Borrowed3DFortran<'py, T> = Buf3D<'py, T>;
-type BorrowedNdC<'py, T> = BufND<'py, T>;
-type BorrowedBoolMask<'py> = BufBoolMask<'py>;
-
-#[inline]
-fn borrow_1d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<Borrowed1D<'py, T>> {
-    ffi_borrow_1d(py, obj, "array", dtype_name)
+#[inline(never)]
+fn validate_batch_fields(grid: &SourceRowGrid, nfields: usize, nsrc: usize) -> PyResult<()> {
+    if nfields == 0 {
+        return Err(PyValueError::new_err(
+            "values must contain at least one field",
+        ));
+    }
+    grid.validate_field_len(nsrc).map_err(error_to_py)
 }
 
-#[inline]
-fn borrow_2d_fortran<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<Borrowed2DFortran<'py, T>> {
-    ffi_borrow_2d_fortran(py, obj, "array", dtype_name)
+#[inline(never)]
+fn validate_1d_or_2d_src_shape(
+    shape: &[usize],
+    n_src: usize,
+    src_label: &str,
+    shape_err_prefix: &str,
+) -> PyResult<Option<usize>> {
+    match *shape {
+        [np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values length {np} does not match {src_label} {n_src}"
+                )));
+            }
+            Ok(None)
+        }
+        [nf, np] => {
+            if np != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "values shape ({nf}, {np}) does not match {src_label} {n_src}"
+                )));
+            }
+            Ok(Some(nf))
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "{shape_err_prefix}, got shape {shape:?}"
+        ))),
+    }
 }
 
-#[inline]
-fn borrow_2d_c<'py, T: Element + Copy>(
+#[inline(never)]
+fn borrow_src_mask_for_shape<'py>(
     py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<Borrowed2DC<'py, T>> {
-    ffi_borrow_2d_c(py, obj, "array", dtype_name)
+    src_mask: Option<&Bound<'py, PyAny>>,
+    nfields_opt: Option<usize>,
+    n_src: usize,
+) -> PyResult<Option<BufBoolMask<'py>>> {
+    match nfields_opt {
+        None => borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask"),
+        Some(nf) => borrow_optional_bool_mask_batch(py, src_mask, nf, n_src, "source_mask"),
+    }
 }
 
 /// Parse `(nloen, source_lats, target_lats, target_lons)` and validate matching shapes.
@@ -126,14 +142,14 @@ fn parse_grid_and_coords<'py>(
     target_lons_obj: &Bound<'py, PyAny>,
 ) -> PyResult<(
     SourceRowGrid,
-    Borrowed1D<'py, f64>,
-    Borrowed1D<'py, f64>,
-    Borrowed1D<'py, f64>,
+    Buf1D<'py, f64>,
+    Buf1D<'py, f64>,
+    Buf1D<'py, f64>,
 )> {
-    let nloen = borrow_1d::<i32>(py, nloen_obj, "int32")?;
-    let source_lats = borrow_1d::<f64>(py, source_lats_obj, "float64")?;
-    let target_lats = borrow_1d::<f64>(py, target_lats_obj, "float64")?;
-    let target_lons = borrow_1d::<f64>(py, target_lons_obj, "float64")?;
+    let nloen = borrow_1d::<i32>(py, nloen_obj, "array", "int32")?;
+    let source_lats = borrow_1d::<f64>(py, source_lats_obj, "array", "float64")?;
+    let target_lats = borrow_1d::<f64>(py, target_lats_obj, "array", "float64")?;
+    let target_lons = borrow_1d::<f64>(py, target_lons_obj, "array", "float64")?;
 
     let nlat = nloen.as_slice().len();
     let ntarget = target_lats.as_slice().len();
@@ -148,11 +164,10 @@ fn parse_grid_and_coords<'py>(
 
 /// Helper to read `pbuf`, `pwxx`, `pwxy` in `T` (`f32` or `f64`) and dispatch `FPINT4`.
 #[allow(clippy::too_many_arguments)]
-fn run_fpint4_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn run_fpint4_typed<'py, T: FfiFloat>(
     py: Python<'py>,
-    dtype_name: &str,
     pbuf_obj: &Bound<'py, PyAny>,
-    kl0: &Borrowed2DFortran<'py, i32>,
+    kl0: &Buf2D<'py, i32>,
     pwxx_obj: &Bound<'py, PyAny>,
     pwxy_obj: &Bound<'py, PyAny>,
     kbox: &[i32],
@@ -163,9 +178,9 @@ fn run_fpint4_typed<'py, T: Element + fullpos_core::FullposFloat>(
     ldml: bool,
     pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let pbuf = borrow_1d::<T>(py, pbuf_obj, dtype_name)?;
-    let pwxx = borrow_2d_fortran::<T>(py, pwxx_obj, dtype_name)?;
-    let pwxy = borrow_2d_fortran::<T>(py, pwxy_obj, dtype_name)?;
+    let pbuf = borrow_1d::<T>(py, pbuf_obj, "array", T::DTYPE_NAME)?;
+    let pwxx = borrow_2d_fortran::<T>(py, pwxx_obj, "array", T::DTYPE_NAME)?;
+    let pwxy = borrow_2d_fortran::<T>(py, pwxy_obj, "array", T::DTYPE_NAME)?;
 
     let (kfproma, kfprow) = kl0.shape();
     let kfields = kder.len();
@@ -241,17 +256,18 @@ fn fpint4_kernel<'py>(
     pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ldml_b = extract_truthy(ldml, false)?;
-    let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "int32")?;
-    let kbox_b = borrow_1d::<i32>(py, kbox, "int32")?;
-    let kder_b = borrow_1d::<i32>(py, kder, "int32")?;
-    let kdmp_b = borrow_1d::<i32>(py, kdmp, "int32")?;
-    let ldnrst_b = borrow_1d::<i32>(py, ldnrst, "int32")?;
-    let ldmask_b = borrow_1d::<i32>(py, ldmask, "int32")?;
+    let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "array", "int32")?;
+    let kbox_b = borrow_1d::<i32>(py, kbox, "array", "int32")?;
+    let kder_b = borrow_1d::<i32>(py, kder, "array", "int32")?;
+    let kdmp_b = borrow_1d::<i32>(py, kdmp, "array", "int32")?;
+    let ldnrst_b = borrow_1d::<i32>(py, ldnrst, "array", "int32")?;
+    let ldmask_b = borrow_1d::<i32>(py, ldmask, "array", "int32")?;
 
-    if is_f32_ndim(py, pbuf, 1) {
-        run_fpint4_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndim(py, pbuf, 1),
+        run_fpint4_typed,
+        (
             py,
-            "float32",
             pbuf,
             &kl0_b,
             pwxx,
@@ -264,32 +280,15 @@ fn fpint4_kernel<'py>(
             ldml_b,
             pundef,
         )
-    } else {
-        run_fpint4_typed::<f64>(
-            py,
-            "float64",
-            pbuf,
-            &kl0_b,
-            pwxx,
-            pwxy,
-            kbox_b.as_slice(),
-            kder_b.as_slice(),
-            kdmp_b.as_slice(),
-            ldnrst_b.as_slice(),
-            ldmask_b.as_slice(),
-            ldml_b,
-            pundef,
-        )
-    }
+    )
 }
 
 /// Helper to dispatch `FPINT12` for `f32` or `f64`.
 #[allow(clippy::too_many_arguments)]
-fn run_fpint12_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn run_fpint12_typed<'py, T: FfiFloat>(
     py: Python<'py>,
-    dtype_name: &str,
     pbuf_obj: &Bound<'py, PyAny>,
-    kl0: &Borrowed2DFortran<'py, i32>,
+    kl0: &Buf2D<'py, i32>,
     pwxx_obj: &Bound<'py, PyAny>,
     pwxy_obj: &Bound<'py, PyAny>,
     kbox: &[i32],
@@ -301,9 +300,9 @@ fn run_fpint12_typed<'py, T: Element + fullpos_core::FullposFloat>(
     ldml: bool,
     pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let pbuf = borrow_1d::<T>(py, pbuf_obj, dtype_name)?;
-    let pwxx = borrow_2d_fortran::<T>(py, pwxx_obj, dtype_name)?;
-    let pwxy = borrow_2d_fortran::<T>(py, pwxy_obj, dtype_name)?;
+    let pbuf = borrow_1d::<T>(py, pbuf_obj, "array", T::DTYPE_NAME)?;
+    let pwxx = borrow_2d_fortran::<T>(py, pwxx_obj, "array", T::DTYPE_NAME)?;
+    let pwxy = borrow_2d_fortran::<T>(py, pwxy_obj, "array", T::DTYPE_NAME)?;
 
     let (kfproma, kfprow) = kl0.shape();
     let kfields = kder.len();
@@ -374,18 +373,19 @@ fn fpint12_kernel<'py>(
     pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ldml_b = extract_truthy(ldml, false)?;
-    let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "int32")?;
-    let kbox_b = borrow_1d::<i32>(py, kbox, "int32")?;
-    let kder_b = borrow_1d::<i32>(py, kder, "int32")?;
-    let kdmp_b = borrow_1d::<i32>(py, kdmp, "int32")?;
-    let ldnrst_b = borrow_1d::<i32>(py, ldnrst, "int32")?;
-    let ldmono_b = borrow_1d::<i32>(py, ldmono, "int32")?;
-    let ldmask_b = borrow_1d::<i32>(py, ldmask, "int32")?;
+    let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "array", "int32")?;
+    let kbox_b = borrow_1d::<i32>(py, kbox, "array", "int32")?;
+    let kder_b = borrow_1d::<i32>(py, kder, "array", "int32")?;
+    let kdmp_b = borrow_1d::<i32>(py, kdmp, "array", "int32")?;
+    let ldnrst_b = borrow_1d::<i32>(py, ldnrst, "array", "int32")?;
+    let ldmono_b = borrow_1d::<i32>(py, ldmono, "array", "int32")?;
+    let ldmask_b = borrow_1d::<i32>(py, ldmask, "array", "int32")?;
 
-    if is_f32_ndim(py, pbuf, 1) {
-        run_fpint12_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndim(py, pbuf, 1),
+        run_fpint12_typed,
+        (
             py,
-            "float32",
             pbuf,
             &kl0_b,
             pwxx,
@@ -399,41 +399,23 @@ fn fpint12_kernel<'py>(
             ldml_b,
             pundef,
         )
-    } else {
-        run_fpint12_typed::<f64>(
-            py,
-            "float64",
-            pbuf,
-            &kl0_b,
-            pwxx,
-            pwxy,
-            kbox_b.as_slice(),
-            kder_b.as_slice(),
-            kdmp_b.as_slice(),
-            ldnrst_b.as_slice(),
-            ldmono_b.as_slice(),
-            ldmask_b.as_slice(),
-            ldml_b,
-            pundef,
-        )
-    }
+    )
 }
 
 /// Shared typed dispatcher for low-level `FPAVG` and `FPNEAR`.
 #[allow(clippy::too_many_arguments)]
-fn run_fpavg_or_near_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn run_fpavg_or_near_typed<'py, T: FfiFloat>(
     py: Python<'py>,
-    dtype_name: &str,
     pbuf_obj: &Bound<'py, PyAny>,
-    ks0: &Borrowed2DFortran<'py, i32>,
+    ks0: &Buf2D<'py, i32>,
     pmask_obj: &Bound<'py, PyAny>,
     kmask: &[i32],
     ldmask: &[i32],
     pundef: f64,
     use_near: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let pbuf = borrow_1d::<T>(py, pbuf_obj, dtype_name)?;
-    let pmask = borrow_2d_fortran::<T>(py, pmask_obj, dtype_name)?;
+    let pbuf = borrow_1d::<T>(py, pbuf_obj, "array", T::DTYPE_NAME)?;
+    let pmask = borrow_2d_fortran::<T>(py, pmask_obj, "array", T::DTYPE_NAME)?;
 
     let (kfproma, kslwide2) = ks0.shape();
     let kslwide = kslwide2 / 2;
@@ -480,6 +462,36 @@ fn run_fpavg_or_near_typed<'py, T: Element + fullpos_core::FullposFloat>(
     into_fortran_pyarray2(py, out, kfproma, kfields)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_fpavg_or_near_kernel<'py>(
+    py: Python<'py>,
+    pbuf: &Bound<'py, PyAny>,
+    ks0: &Bound<'py, PyAny>,
+    pmask: &Bound<'py, PyAny>,
+    kmask: &Bound<'py, PyAny>,
+    ldmask: &Bound<'py, PyAny>,
+    pundef: f64,
+    use_near: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let ks0_b = borrow_2d_fortran::<i32>(py, ks0, "array", "int32")?;
+    let kmask_b = borrow_1d::<i32>(py, kmask, "array", "int32")?;
+    let ldmask_b = borrow_1d::<i32>(py, ldmask, "array", "int32")?;
+    dispatch_f32_f64!(
+        is_f32_ndim(py, pbuf, 1),
+        run_fpavg_or_near_typed,
+        (
+            py,
+            pbuf,
+            &ks0_b,
+            pmask,
+            kmask_b.as_slice(),
+            ldmask_b.as_slice(),
+            pundef,
+            use_near,
+        )
+    )
+}
+
 /// Call the OpenIFS/FULLPOS `FPAVG` halo average interpolation kernel.
 #[pyfunction]
 #[pyo3(signature = (pbuf, ks0, pmask, kmask, ldmask, pundef=1.0e20))]
@@ -492,35 +504,7 @@ fn fpavg_kernel<'py>(
     ldmask: &Bound<'py, PyAny>,
     pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let ks0_b = borrow_2d_fortran::<i32>(py, ks0, "int32")?;
-    let kmask_b = borrow_1d::<i32>(py, kmask, "int32")?;
-    let ldmask_b = borrow_1d::<i32>(py, ldmask, "int32")?;
-
-    if is_f32_ndim(py, pbuf, 1) {
-        run_fpavg_or_near_typed::<f32>(
-            py,
-            "float32",
-            pbuf,
-            &ks0_b,
-            pmask,
-            kmask_b.as_slice(),
-            ldmask_b.as_slice(),
-            pundef,
-            false,
-        )
-    } else {
-        run_fpavg_or_near_typed::<f64>(
-            py,
-            "float64",
-            pbuf,
-            &ks0_b,
-            pmask,
-            kmask_b.as_slice(),
-            ldmask_b.as_slice(),
-            pundef,
-            false,
-        )
-    }
+    run_fpavg_or_near_kernel(py, pbuf, ks0, pmask, kmask, ldmask, pundef, false)
 }
 
 /// Call the OpenIFS/FULLPOS `FPNEAR` halo nearest-neighbour interpolation kernel.
@@ -535,35 +519,7 @@ fn fpnear_kernel<'py>(
     ldmask: &Bound<'py, PyAny>,
     pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let ks0_b = borrow_2d_fortran::<i32>(py, ks0, "int32")?;
-    let kmask_b = borrow_1d::<i32>(py, kmask, "int32")?;
-    let ldmask_b = borrow_1d::<i32>(py, ldmask, "int32")?;
-
-    if is_f32_ndim(py, pbuf, 1) {
-        run_fpavg_or_near_typed::<f32>(
-            py,
-            "float32",
-            pbuf,
-            &ks0_b,
-            pmask,
-            kmask_b.as_slice(),
-            ldmask_b.as_slice(),
-            pundef,
-            true,
-        )
-    } else {
-        run_fpavg_or_near_typed::<f64>(
-            py,
-            "float64",
-            pbuf,
-            &ks0_b,
-            pmask,
-            kmask_b.as_slice(),
-            ldmask_b.as_slice(),
-            pundef,
-            true,
-        )
-    }
+    run_fpavg_or_near_kernel(py, pbuf, ks0, pmask, kmask, ldmask, pundef, true)
 }
 
 /// Validate `method` and `monotonic` for regular horizontal kernels.
@@ -584,6 +540,36 @@ fn parse_regular_options(
     Ok((parsed_method, mono, parsed_polar))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_horizontal_regular_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: SourceRowGrid,
+    src_lats: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    parsed_method: InterpolationMethod,
+    mono: MonotonicMode,
+    parsed_polar: PolarMode,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
+    let vals = vals_b.as_slice();
+    let out = detach_scoped(py, move || {
+        horizontal_regular_kernel_for_grid_with_polar_mode(
+            vals,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            parsed_polar,
+        )
+    })
+    .map_err(error_to_py)?;
+    Ok(into_pyarray1(py, out))
+}
+
 /// Call OpenIFS/FULLPOS `SUHOW1`/`SUHOW2` + `FPINT4`/`FPINT12`/`LAQMLIMITER`/`LAITRI_WENO` for a single global field.
 #[pyfunction]
 #[pyo3(signature = (values, nloen, source_lats, target_lats, target_lons, method="bilinear", monotonic=None, polar_mode="legacy"))]
@@ -602,45 +588,54 @@ fn horizontal_regular_kernel<'py>(
     let (parsed_method, mono, parsed_polar) = parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
-    let src_lats = src_lats_b.as_slice();
-    let tgt_lats = tgt_lats_b.as_slice();
-    let tgt_lons = tgt_lons_b.as_slice();
+    dispatch_f32_f64!(
+        is_f32_ndim(py, values, 1),
+        run_horizontal_regular_typed,
+        (
+            py,
+            values,
+            grid,
+            src_lats_b.as_slice(),
+            tgt_lats_b.as_slice(),
+            tgt_lons_b.as_slice(),
+            parsed_method,
+            mono,
+            parsed_polar,
+        )
+    )
+}
 
-    if is_f32_ndim(py, values, 1) {
-        let vals_b = borrow_1d::<f32>(py, values, "float32")?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_regular_kernel_for_grid_with_polar_mode(
-                vals,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                parsed_polar,
-            )
-        })
-        .map_err(error_to_py)?;
-        Ok(into_pyarray1(py, out))
-    } else {
-        let vals_b = borrow_1d::<f64>(py, values, "float64")?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_regular_kernel_for_grid_with_polar_mode(
-                vals,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                parsed_polar,
-            )
-        })
-        .map_err(error_to_py)?;
-        Ok(into_pyarray1(py, out))
-    }
+#[allow(clippy::too_many_arguments)]
+fn run_horizontal_regular_batch_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: SourceRowGrid,
+    src_lats: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    parsed_method: InterpolationMethod,
+    mono: MonotonicMode,
+    parsed_polar: PolarMode,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_2d_fortran::<T>(py, values, "array", T::DTYPE_NAME)?;
+    let (nsrc, nfields) = vals_b.shape();
+    validate_batch_fields(&grid, nfields, nsrc)?;
+    let vals = vals_b.as_slice();
+    let out = detach_scoped(py, move || {
+        horizontal_regular_kernel_batch_for_grid_with_polar_mode(
+            vals,
+            nfields,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            parsed_polar,
+        )
+    })
+    .map_err(error_to_py)?;
+    into_fortran_pyarray2(py, out, tgt_lats.len(), nfields)
 }
 
 /// Call OpenIFS/FULLPOS regular/high-order kernel for a point-major batch `(nsrc, nfields)`.
@@ -661,62 +656,54 @@ fn horizontal_regular_kernel_batch<'py>(
     let (parsed_method, mono, parsed_polar) = parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
-    let src_lats = src_lats_b.as_slice();
-    let tgt_lats = tgt_lats_b.as_slice();
-    let tgt_lons = tgt_lons_b.as_slice();
-    let ntarget = tgt_lats.len();
+    dispatch_f32_f64!(
+        is_f32_ndim(py, values, 2),
+        run_horizontal_regular_batch_typed,
+        (
+            py,
+            values,
+            grid,
+            src_lats_b.as_slice(),
+            tgt_lats_b.as_slice(),
+            tgt_lons_b.as_slice(),
+            parsed_method,
+            mono,
+            parsed_polar,
+        )
+    )
+}
 
-    if is_f32_ndim(py, values, 2) {
-        let vals_b = borrow_2d_fortran::<f32>(py, values, "float32")?;
-        let (nsrc, nfields) = vals_b.shape();
-        if nfields == 0 {
-            return Err(PyValueError::new_err(
-                "values must contain at least one field",
-            ));
-        }
-        grid.validate_field_len(nsrc).map_err(error_to_py)?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_regular_kernel_batch_for_grid_with_polar_mode(
-                vals,
-                nfields,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                parsed_polar,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_fortran_pyarray2(py, out, ntarget, nfields)
-    } else {
-        let vals_b = borrow_2d_fortran::<f64>(py, values, "float64")?;
-        let (nsrc, nfields) = vals_b.shape();
-        if nfields == 0 {
-            return Err(PyValueError::new_err(
-                "values must contain at least one field",
-            ));
-        }
-        grid.validate_field_len(nsrc).map_err(error_to_py)?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_regular_kernel_batch_for_grid_with_polar_mode(
-                vals,
-                nfields,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                parsed_polar,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_fortran_pyarray2(py, out, ntarget, nfields)
-    }
+#[allow(clippy::too_many_arguments)]
+fn run_horizontal_regular_batch_field_major_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: SourceRowGrid,
+    src_lats: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    parsed_method: InterpolationMethod,
+    mono: MonotonicMode,
+    parsed_polar: PolarMode,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_2d_c::<T>(py, values, "array", T::DTYPE_NAME)?;
+    let (nfields, nsrc) = vals_b.shape();
+    validate_batch_fields(&grid, nfields, nsrc)?;
+    let vals = vals_b.as_slice();
+    let out = detach_scoped(py, move || {
+        horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
+            vals,
+            nfields,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            parsed_polar,
+        )
+    })
+    .map_err(error_to_py)?;
+    into_c_pyarray2(py, out, nfields, tgt_lats.len())
 }
 
 /// Call OpenIFS/FULLPOS regular/high-order kernel for a C-contiguous field-major batch `(nfields, nsrc)`.
@@ -737,66 +724,25 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
     let (parsed_method, mono, parsed_polar) = parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
-    let src_lats = src_lats_b.as_slice();
-    let tgt_lats = tgt_lats_b.as_slice();
-    let tgt_lons = tgt_lons_b.as_slice();
-    let ntarget = tgt_lats.len();
-
-    if is_f32_ndim(py, values, 2) {
-        let vals_b = borrow_2d_c::<f32>(py, values, "float32")?;
-        let (nfields, nsrc) = vals_b.shape();
-        if nfields == 0 {
-            return Err(PyValueError::new_err(
-                "values must contain at least one field",
-            ));
-        }
-        grid.validate_field_len(nsrc).map_err(error_to_py)?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
-                vals,
-                nfields,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                parsed_polar,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_c_pyarray2(py, out, nfields, ntarget)
-    } else {
-        let vals_b = borrow_2d_c::<f64>(py, values, "float64")?;
-        let (nfields, nsrc) = vals_b.shape();
-        if nfields == 0 {
-            return Err(PyValueError::new_err(
-                "values must contain at least one field",
-            ));
-        }
-        grid.validate_field_len(nsrc).map_err(error_to_py)?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
-                vals,
-                nfields,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                parsed_polar,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_c_pyarray2(py, out, nfields, ntarget)
-    }
+    dispatch_f32_f64!(
+        is_f32_ndim(py, values, 2),
+        run_horizontal_regular_batch_field_major_typed,
+        (
+            py,
+            values,
+            grid,
+            src_lats_b.as_slice(),
+            tgt_lats_b.as_slice(),
+            tgt_lons_b.as_slice(),
+            parsed_method,
+            mono,
+            parsed_polar,
+        )
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_regular_batch_field_major_into_typed<'py, T: Element + FullposFloat>(
+fn run_regular_batch_field_major_into_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: SourceRowGrid,
@@ -807,21 +753,15 @@ fn run_regular_batch_field_major_into_typed<'py, T: Element + FullposFloat>(
     parsed_method: InterpolationMethod,
     mono: MonotonicMode,
     parsed_polar: PolarMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let vals_b = borrow_2d_c::<T>(py, values, dtype_name)?;
+    let vals_b = borrow_2d_c::<T>(py, values, "array", T::DTYPE_NAME)?;
     let (nfields, nsrc) = vals_b.shape();
-    if nfields == 0 {
-        return Err(PyValueError::new_err(
-            "values must contain at least one field",
-        ));
-    }
-    grid.validate_field_len(nsrc).map_err(error_to_py)?;
+    validate_batch_fields(&grid, nfields, nsrc)?;
     let ntarget = tgt_lats.len();
     let expected_out_len = nfields
         .checked_mul(ntarget)
         .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
-    let mut out_rw = borrow_mut_c_array::<T>(out, dtype_name, "out", expected_out_len)?;
+    let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", expected_out_len)?;
     let out_slice = out_rw
         .as_slice_mut()
         .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
@@ -864,39 +804,22 @@ fn horizontal_regular_kernel_batch_field_major_into<'py>(
     let (parsed_method, mono, parsed_polar) = parse_regular_options(method, monotonic, polar_mode)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
-    let src_lats = src_lats_b.as_slice();
-    let tgt_lats = tgt_lats_b.as_slice();
-    let tgt_lons = tgt_lons_b.as_slice();
-
-    if is_f32_ndim(py, values, 2) {
-        run_regular_batch_field_major_into_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndim(py, values, 2),
+        run_regular_batch_field_major_into_typed,
+        (
             py,
             values,
             grid,
-            src_lats,
-            tgt_lats,
-            tgt_lons,
+            src_lats_b.as_slice(),
+            tgt_lats_b.as_slice(),
+            tgt_lons_b.as_slice(),
             out,
             parsed_method,
             mono,
             parsed_polar,
-            "float32",
         )
-    } else {
-        run_regular_batch_field_major_into_typed::<f64>(
-            py,
-            values,
-            grid,
-            src_lats,
-            tgt_lats,
-            tgt_lons,
-            out,
-            parsed_method,
-            mono,
-            parsed_polar,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Validate `method` and `kslwide` for halo horizontal kernels.
@@ -908,6 +831,33 @@ fn parse_halo_options(method: &str, kslwide: i32) -> PyResult<(InterpolationMeth
         )));
     }
     Ok((parsed_method, kslwide as usize))
+}
+
+fn run_horizontal_halo_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: SourceRowGrid,
+    src_lats: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    parsed_method: InterpolationMethod,
+    kslw: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
+    let vals = vals_b.as_slice();
+    let out = detach_scoped(py, move || {
+        horizontal_halo_kernel_for_grid(
+            vals,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            kslw,
+        )
+    })
+    .map_err(error_to_py)?;
+    Ok(into_pyarray1(py, out))
 }
 
 /// Call OpenIFS/FULLPOS `SUHOX1` + `FPNEAR`/`FPAVG` for a single global field.
@@ -927,43 +877,50 @@ fn horizontal_halo_kernel<'py>(
     let (parsed_method, kslw) = parse_halo_options(method, kslwide)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
-    let src_lats = src_lats_b.as_slice();
-    let tgt_lats = tgt_lats_b.as_slice();
-    let tgt_lons = tgt_lons_b.as_slice();
+    dispatch_f32_f64!(
+        is_f32_ndim(py, values, 1),
+        run_horizontal_halo_typed,
+        (
+            py,
+            values,
+            grid,
+            src_lats_b.as_slice(),
+            tgt_lats_b.as_slice(),
+            tgt_lons_b.as_slice(),
+            parsed_method,
+            kslw,
+        )
+    )
+}
 
-    if is_f32_ndim(py, values, 1) {
-        let vals_b = borrow_1d::<f32>(py, values, "float32")?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_halo_kernel_for_grid(
-                vals,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                kslw,
-            )
-        })
-        .map_err(error_to_py)?;
-        Ok(into_pyarray1(py, out))
-    } else {
-        let vals_b = borrow_1d::<f64>(py, values, "float64")?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_halo_kernel_for_grid(
-                vals,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                kslw,
-            )
-        })
-        .map_err(error_to_py)?;
-        Ok(into_pyarray1(py, out))
-    }
+fn run_horizontal_halo_batch_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: SourceRowGrid,
+    src_lats: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    parsed_method: InterpolationMethod,
+    kslw: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_2d_fortran::<T>(py, values, "array", T::DTYPE_NAME)?;
+    let (nsrc, nfields) = vals_b.shape();
+    validate_batch_fields(&grid, nfields, nsrc)?;
+    let vals = vals_b.as_slice();
+    let out = detach_scoped(py, move || {
+        horizontal_halo_kernel_batch_for_grid(
+            vals,
+            nfields,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            kslw,
+        )
+    })
+    .map_err(error_to_py)?;
+    into_fortran_pyarray2(py, out, tgt_lats.len(), nfields)
 }
 
 /// Call OpenIFS/FULLPOS `SUHOX1` + `FPNEAR`/`FPAVG` for a point-major batch `(nsrc, nfields)`.
@@ -983,104 +940,34 @@ fn horizontal_halo_kernel_batch<'py>(
     let (parsed_method, kslw) = parse_halo_options(method, kslwide)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
         parse_grid_and_coords(py, nloen, source_lats, target_lats, target_lons)?;
-    let src_lats = src_lats_b.as_slice();
-    let tgt_lats = tgt_lats_b.as_slice();
-    let tgt_lons = tgt_lons_b.as_slice();
-    let ntarget = tgt_lats.len();
-
-    if is_f32_ndim(py, values, 2) {
-        let vals_b = borrow_2d_fortran::<f32>(py, values, "float32")?;
-        let (nsrc, nfields) = vals_b.shape();
-        if nfields == 0 {
-            return Err(PyValueError::new_err(
-                "values must contain at least one field",
-            ));
-        }
-        grid.validate_field_len(nsrc).map_err(error_to_py)?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_halo_kernel_batch_for_grid(
-                vals,
-                nfields,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                kslw,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_fortran_pyarray2(py, out, ntarget, nfields)
-    } else {
-        let vals_b = borrow_2d_fortran::<f64>(py, values, "float64")?;
-        let (nsrc, nfields) = vals_b.shape();
-        if nfields == 0 {
-            return Err(PyValueError::new_err(
-                "values must contain at least one field",
-            ));
-        }
-        grid.validate_field_len(nsrc).map_err(error_to_py)?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_halo_kernel_batch_for_grid(
-                vals,
-                nfields,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                kslw,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_fortran_pyarray2(py, out, ntarget, nfields)
-    }
-}
-
-#[inline]
-fn borrow_3d_fortran<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<Borrowed3DFortran<'py, T>> {
-    ffi_borrow_3d_fortran(py, obj, "array", dtype_name)
-}
-
-#[inline]
-fn borrow_optional_bool_mask_1d<'py>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    expected_len: usize,
-    name: &str,
-) -> PyResult<Option<BorrowedBoolMask<'py>>> {
-    ffi_borrow_optional_bool_mask_1d(py, obj, expected_len, name)
-}
-
-#[inline]
-fn borrow_optional_bool_mask_batch<'py>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    nfields: usize,
-    nsrc: usize,
-) -> PyResult<Option<BorrowedBoolMask<'py>>> {
-    ffi_borrow_optional_bool_mask_batch(py, obj, nfields, nsrc, "source_mask")
+    dispatch_f32_f64!(
+        is_f32_ndim(py, values, 2),
+        run_horizontal_halo_batch_typed,
+        (
+            py,
+            values,
+            grid,
+            src_lats_b.as_slice(),
+            tgt_lats_b.as_slice(),
+            tgt_lons_b.as_slice(),
+            parsed_method,
+            kslw,
+        )
+    )
 }
 
 /// Dispatch low-level OpenIFS `FPINT4X` for `f32` or `f64`.
-fn run_fpint4x_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn run_fpint4x_typed<'py, T: FfiFloat>(
     py: Python<'py>,
-    dtype_name: &str,
     pbuf_obj: &Bound<'py, PyAny>,
-    kl0: &Borrowed2DFortran<'py, i32>,
+    kl0: &Buf2D<'py, i32>,
     pwxx_obj: &Bound<'py, PyAny>,
     kpsl: &[i32; 16],
     ldmask: &[i32],
     pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let pbuf = borrow_1d::<T>(py, pbuf_obj, dtype_name)?;
-    let pwxx = borrow_3d_fortran::<T>(py, pwxx_obj, dtype_name)?;
+    let pbuf = borrow_1d::<T>(py, pbuf_obj, "array", T::DTYPE_NAME)?;
+    let pwxx = borrow_3d_fortran::<T>(py, pwxx_obj, "array", T::DTYPE_NAME)?;
 
     let (kfproma, kfprow) = kl0.shape();
     let kfields = ldmask.len();
@@ -1131,13 +1018,13 @@ fn fpint4x_kernel<'py>(
     ldmask: &Bound<'py, PyAny>,
     pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "int32")?;
-    let ldmask_b = borrow_1d::<i32>(py, ldmask, "int32")?;
+    let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "array", "int32")?;
+    let ldmask_b = borrow_1d::<i32>(py, ldmask, "array", "int32")?;
 
     let np = py.import("numpy")?;
     let kpsl_f = np.call_method1("asfortranarray", (kpsl, "int32"))?;
     let kpsl_flat = kpsl_f.call_method1("ravel", ("F",))?;
-    let kpsl_b = borrow_1d::<i32>(py, &kpsl_flat, "int32")?;
+    let kpsl_b = borrow_1d::<i32>(py, &kpsl_flat, "array", "int32")?;
     let kpsl_slice = kpsl_b.as_slice();
     if kpsl_slice.len() != 16 {
         return Err(PyValueError::new_err(format!(
@@ -1148,10 +1035,11 @@ fn fpint4x_kernel<'py>(
     let mut kpsl_arr = [0_i32; 16];
     kpsl_arr.copy_from_slice(kpsl_slice);
 
-    if is_f32_ndim(py, pbuf, 1) {
-        run_fpint4x_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndim(py, pbuf, 1),
+        run_fpint4x_typed,
+        (
             py,
-            "float32",
             pbuf,
             &kl0_b,
             pwxx,
@@ -1159,18 +1047,7 @@ fn fpint4x_kernel<'py>(
             ldmask_b.as_slice(),
             pundef,
         )
-    } else {
-        run_fpint4x_typed::<f64>(
-            py,
-            "float64",
-            pbuf,
-            &kl0_b,
-            pwxx,
-            &kpsl_arr,
-            ldmask_b.as_slice(),
-            pundef,
-        )
-    }
+    )
 }
 
 fn parse_masked_options(
@@ -1202,6 +1079,38 @@ fn parse_masked_options(
     }
     let eff_kslw = if kslwide > 0 { kslwide as usize } else { 1 };
     Ok((parsed_method, mono, eff_kslw, fallback_radius as usize))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: SourceRowGrid,
+    src_lats: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    parsed_method: InterpolationMethod,
+    mono: MonotonicMode,
+    kslw: usize,
+    opts: MaskedApplyOptions<'_>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
+    let vals = vals_b.as_slice();
+    let out = detach_scoped(py, move || {
+        horizontal_masked_kernel_for_grid(
+            vals,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            kslw,
+            opts,
+        )
+    })
+    .map_err(error_to_py)?;
+    Ok(into_pyarray1(py, out))
 }
 
 /// Call authentic OpenIFS CY49R1 mask-aware horizontal interpolation (`SUHOWLSM` / `FPINT4X` /
@@ -1261,43 +1170,72 @@ fn horizontal_masked_regular_kernel<'py>(
         missing_mode: miss_enum,
     };
 
-    if is_f32_ndim(py, values, 1) {
-        let vals_b = borrow_1d::<f32>(py, values, "float32")?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_masked_kernel_for_grid(
-                vals,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                kslw,
-                opts,
-            )
-        })
-        .map_err(error_to_py)?;
-        Ok(into_pyarray1(py, out))
-    } else {
-        let vals_b = borrow_1d::<f64>(py, values, "float64")?;
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_masked_kernel_for_grid(
-                vals,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                kslw,
-                opts,
-            )
-        })
-        .map_err(error_to_py)?;
-        Ok(into_pyarray1(py, out))
-    }
+    dispatch_f32_f64!(
+        is_f32_ndim(py, values, 1),
+        run_horizontal_masked_regular_typed,
+        (
+            py,
+            values,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            kslw,
+            opts,
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    grid: SourceRowGrid,
+    src_lats: &[f64],
+    tgt_lats: &[f64],
+    tgt_lons: &[f64],
+    parsed_method: InterpolationMethod,
+    mono: MonotonicMode,
+    kslw: usize,
+    source_mask: Option<&Bound<'py, PyAny>>,
+    tgt_mask_slice: Option<&[bool]>,
+    missing_value: Option<f64>,
+    fb_rad: usize,
+    fill_value: f64,
+    miss_enum: MissingValueMode,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_2d_c::<T>(py, values, "array", T::DTYPE_NAME)?;
+    let (nfields, nsrc) = vals_b.shape();
+    validate_batch_fields(&grid, nfields, nsrc)?;
+    let src_mask_b =
+        borrow_optional_bool_mask_batch(py, source_mask, nfields, nsrc, "source_mask")?;
+    let opts = MaskedApplyOptions {
+        source_mask: src_mask_b.as_ref().map(|m| m.as_slice()),
+        target_mask: tgt_mask_slice,
+        missing_value,
+        fallback_radius: fb_rad,
+        fill_value,
+        missing_mode: miss_enum,
+    };
+    let vals = vals_b.as_slice();
+    let out = detach_scoped(py, move || {
+        horizontal_masked_kernel_batch_field_major_for_grid(
+            vals,
+            nfields,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            kslw,
+            opts,
+        )
+    })
+    .map_err(error_to_py)?;
+    into_c_pyarray2(py, out, nfields, tgt_lats.len())
 }
 
 /// Call authentic OpenIFS CY49R1 mask-aware horizontal interpolation for a C-contiguous
@@ -1345,98 +1283,29 @@ fn horizontal_masked_regular_kernel_batch<'py>(
     let src_lats = src_lats_b.as_slice();
     let tgt_lats = tgt_lats_b.as_slice();
     let tgt_lons = tgt_lons_b.as_slice();
-    let ntarget = tgt_lats.len();
-    let tgt_mask_b = borrow_optional_bool_mask_1d(py, target_mask, ntarget, "target_mask")?;
+    let tgt_mask_b = borrow_optional_bool_mask_1d(py, target_mask, tgt_lats.len(), "target_mask")?;
 
-    if is_f32_ndim(py, values, 2) {
-        let vals_b = borrow_2d_c::<f32>(py, values, "float32")?;
-        let (nfields, nsrc) = vals_b.shape();
-        if nfields == 0 {
-            return Err(PyValueError::new_err(
-                "values must contain at least one field",
-            ));
-        }
-        grid.validate_field_len(nsrc).map_err(error_to_py)?;
-        let src_mask_b = borrow_optional_bool_mask_batch(py, source_mask, nfields, nsrc)?;
-        let opts = MaskedApplyOptions {
-            source_mask: src_mask_b.as_ref().map(|m| m.as_slice()),
-            target_mask: tgt_mask_b.as_ref().map(|m| m.as_slice()),
+    dispatch_f32_f64!(
+        is_f32_ndim(py, values, 2),
+        run_horizontal_masked_regular_batch_typed,
+        (
+            py,
+            values,
+            grid,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            parsed_method,
+            mono,
+            kslw,
+            source_mask,
+            tgt_mask_b.as_ref().map(|m| m.as_slice()),
             missing_value,
-            fallback_radius: fb_rad,
+            fb_rad,
             fill_value,
-            missing_mode: miss_enum,
-        };
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_masked_kernel_batch_field_major_for_grid(
-                vals,
-                nfields,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                kslw,
-                opts,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_c_pyarray2(py, out, nfields, ntarget)
-    } else {
-        let vals_b = borrow_2d_c::<f64>(py, values, "float64")?;
-        let (nfields, nsrc) = vals_b.shape();
-        if nfields == 0 {
-            return Err(PyValueError::new_err(
-                "values must contain at least one field",
-            ));
-        }
-        grid.validate_field_len(nsrc).map_err(error_to_py)?;
-        let src_mask_b = borrow_optional_bool_mask_batch(py, source_mask, nfields, nsrc)?;
-        let opts = MaskedApplyOptions {
-            source_mask: src_mask_b.as_ref().map(|m| m.as_slice()),
-            target_mask: tgt_mask_b.as_ref().map(|m| m.as_slice()),
-            missing_value,
-            fallback_radius: fb_rad,
-            fill_value,
-            missing_mode: miss_enum,
-        };
-        let vals = vals_b.as_slice();
-        let out = detach_scoped(py, move || {
-            horizontal_masked_kernel_batch_field_major_for_grid(
-                vals,
-                nfields,
-                grid,
-                src_lats,
-                tgt_lats,
-                tgt_lons,
-                parsed_method,
-                mono,
-                kslw,
-                opts,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_c_pyarray2(py, out, nfields, ntarget)
-    }
-}
-
-#[inline]
-fn borrow_nd_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<BorrowedNdC<'py, T>> {
-    ffi_borrow_nd_c(py, obj, "values", dtype_name)
-}
-
-#[inline]
-fn borrow_opt_nd_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    dtype_name: &str,
-) -> PyResult<Option<BorrowedNdC<'py, T>>> {
-    ffi_borrow_opt_nd_c(py, obj, "values", dtype_name)
+            miss_enum,
+        )
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1568,6 +1437,59 @@ fn build_projection_spec(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_correct_surface_orography_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    source_orography: &Bound<'py, PyAny>,
+    target_orography: &Bound<'py, PyAny>,
+    sp: Option<&Bound<'py, PyAny>>,
+    t2m: Option<&Bound<'py, PyAny>>,
+    ts: Option<&Bound<'py, PyAny>>,
+    q2m: Option<&Bound<'py, PyAny>>,
+    rh2m: Option<&Bound<'py, PyAny>>,
+    opts: OrographyCorrectionOptions,
+) -> PyResult<Bound<'py, PyDict>> {
+    let src_b = borrow_nd_c::<T>(py, source_orography, "values", T::DTYPE_NAME)?;
+    let tgt_b = borrow_nd_c::<T>(py, target_orography, "values", T::DTYPE_NAME)?;
+    let shape = src_b.shape();
+    let sp_b = borrow_opt_nd_c::<T>(py, sp, "values", T::DTYPE_NAME)?;
+    let t2m_b = borrow_opt_nd_c::<T>(py, t2m, "values", T::DTYPE_NAME)?;
+    let ts_b = borrow_opt_nd_c::<T>(py, ts, "values", T::DTYPE_NAME)?;
+    let q2m_b = borrow_opt_nd_c::<T>(py, q2m, "values", T::DTYPE_NAME)?;
+    let rh2m_b = borrow_opt_nd_c::<T>(py, rh2m, "values", T::DTYPE_NAME)?;
+
+    let src_s = src_b.as_slice();
+    let tgt_s = tgt_b.as_slice();
+    let sp_s = sp_b.as_ref().map(|b| b.as_slice());
+    let t2m_s = t2m_b.as_ref().map(|b| b.as_slice());
+    let ts_s = ts_b.as_ref().map(|b| b.as_slice());
+    let q2m_s = q2m_b.as_ref().map(|b| b.as_slice());
+    let rh2m_s = rh2m_b.as_ref().map(|b| b.as_slice());
+
+    let out = detach_scoped(py, move || {
+        rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
+    })
+    .map_err(error_to_py)?;
+
+    let dict = PyDict::new(py);
+    if let Some(v) = out.sp {
+        dict.set_item("sp", into_c_pyarray_nd(py, v, shape)?)?;
+    }
+    if let Some(v) = out.t2m {
+        dict.set_item("t2m", into_c_pyarray_nd(py, v, shape)?)?;
+    }
+    if let Some(v) = out.ts {
+        dict.set_item("ts", into_c_pyarray_nd(py, v, shape)?)?;
+    }
+    if let Some(v) = out.q2m {
+        dict.set_item("q2m", into_c_pyarray_nd(py, v, shape)?)?;
+    }
+    if let Some(v) = out.rh2m {
+        dict.set_item("rh2m", into_c_pyarray_nd(py, v, shape)?)?;
+    }
+    Ok(dict)
+}
+
 /// Apply OpenIFS CY49R1 surface/screen-level orography-difference corrections (`fpcorphy`/`fpps`/`fpsaturcap`).
 #[pyfunction]
 #[pyo3(signature = (
@@ -1617,85 +1539,50 @@ fn correct_surface_orography<'py>(
         .map(|o| is_f32_ndarray(py, o))
         .unwrap_or_else(|| is_f32_ndarray(py, source_orography));
 
-    let dict = PyDict::new(py);
-    if use_f32 {
-        let src_b = borrow_nd_c::<f32>(py, source_orography, "float32")?;
-        let tgt_b = borrow_nd_c::<f32>(py, target_orography, "float32")?;
-        let shape = src_b.shape().to_vec();
-        let sp_b = borrow_opt_nd_c::<f32>(py, sp, "float32")?;
-        let t2m_b = borrow_opt_nd_c::<f32>(py, t2m, "float32")?;
-        let ts_b = borrow_opt_nd_c::<f32>(py, ts, "float32")?;
-        let q2m_b = borrow_opt_nd_c::<f32>(py, q2m, "float32")?;
-        let rh2m_b = borrow_opt_nd_c::<f32>(py, rh2m, "float32")?;
+    dispatch_f32_f64!(
+        use_f32,
+        run_correct_surface_orography_typed,
+        (
+            py,
+            source_orography,
+            target_orography,
+            sp,
+            t2m,
+            ts,
+            q2m,
+            rh2m,
+            opts,
+        )
+    )
+}
 
-        let src_s = src_b.as_slice();
-        let tgt_s = tgt_b.as_slice();
-        let sp_s = sp_b.as_ref().map(|b| b.as_slice());
-        let t2m_s = t2m_b.as_ref().map(|b| b.as_slice());
-        let ts_s = ts_b.as_ref().map(|b| b.as_slice());
-        let q2m_s = q2m_b.as_ref().map(|b| b.as_slice());
-        let rh2m_s = rh2m_b.as_ref().map(|b| b.as_slice());
-
-        let out = detach_scoped(py, move || {
-            rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
-        })
+#[allow(clippy::too_many_arguments)]
+fn run_clip_physical_field_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    kind: PhysicalFieldKind,
+    lsm: Option<&Bound<'py, PyAny>>,
+    surface_temperature: Option<&Bound<'py, PyAny>>,
+    min_val: Option<f64>,
+    max_val: Option<f64>,
+    sea_val: Option<f64>,
+    threshold: Option<f64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
+    let lsm_b = borrow_opt_nd_c::<T>(py, lsm, "values", T::DTYPE_NAME)?;
+    let ts_b = borrow_opt_nd_c::<T>(py, surface_temperature, "values", T::DTYPE_NAME)?;
+    let vals_s = vals_b.as_slice();
+    let opts = ClipFieldOptions {
+        lsm: lsm_b.as_ref().map(|b| b.as_slice()),
+        surface_temperature: ts_b.as_ref().map(|b| b.as_slice()),
+        min_val,
+        max_val,
+        sea_val,
+        threshold,
+    };
+    let out = detach_scoped(py, move || rs_clip_physical_field(vals_s, kind, opts))
         .map_err(error_to_py)?;
-
-        if let Some(v) = out.sp {
-            dict.set_item("sp", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-        if let Some(v) = out.t2m {
-            dict.set_item("t2m", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-        if let Some(v) = out.ts {
-            dict.set_item("ts", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-        if let Some(v) = out.q2m {
-            dict.set_item("q2m", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-        if let Some(v) = out.rh2m {
-            dict.set_item("rh2m", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-    } else {
-        let src_b = borrow_nd_c::<f64>(py, source_orography, "float64")?;
-        let tgt_b = borrow_nd_c::<f64>(py, target_orography, "float64")?;
-        let shape = src_b.shape().to_vec();
-        let sp_b = borrow_opt_nd_c::<f64>(py, sp, "float64")?;
-        let t2m_b = borrow_opt_nd_c::<f64>(py, t2m, "float64")?;
-        let ts_b = borrow_opt_nd_c::<f64>(py, ts, "float64")?;
-        let q2m_b = borrow_opt_nd_c::<f64>(py, q2m, "float64")?;
-        let rh2m_b = borrow_opt_nd_c::<f64>(py, rh2m, "float64")?;
-
-        let src_s = src_b.as_slice();
-        let tgt_s = tgt_b.as_slice();
-        let sp_s = sp_b.as_ref().map(|b| b.as_slice());
-        let t2m_s = t2m_b.as_ref().map(|b| b.as_slice());
-        let ts_s = ts_b.as_ref().map(|b| b.as_slice());
-        let q2m_s = q2m_b.as_ref().map(|b| b.as_slice());
-        let rh2m_s = rh2m_b.as_ref().map(|b| b.as_slice());
-
-        let out = detach_scoped(py, move || {
-            rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
-        })
-        .map_err(error_to_py)?;
-
-        if let Some(v) = out.sp {
-            dict.set_item("sp", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-        if let Some(v) = out.t2m {
-            dict.set_item("t2m", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-        if let Some(v) = out.ts {
-            dict.set_item("ts", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-        if let Some(v) = out.q2m {
-            dict.set_item("q2m", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-        if let Some(v) = out.rh2m {
-            dict.set_item("rh2m", into_c_pyarray_nd(py, v, &shape)?)?;
-        }
-    }
-    Ok(dict)
+    into_c_pyarray_nd(py, out, vals_b.shape())
 }
 
 /// Apply authentic OpenIFS CY49R1 physical bounds & land/sea consistency clipping (`fpcordyn`/`fpcorphy`/`fphor12`).
@@ -1723,41 +1610,75 @@ fn clip_physical_field<'py>(
     threshold: Option<f64>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let kind = PhysicalFieldKind::parse(field_kind).map_err(error_to_py)?;
-    if is_f32_ndarray(py, values) {
-        let vals_b = borrow_nd_c::<f32>(py, values, "float32")?;
-        let shape = vals_b.shape().to_vec();
-        let lsm_b = borrow_opt_nd_c::<f32>(py, lsm, "float32")?;
-        let ts_b = borrow_opt_nd_c::<f32>(py, surface_temperature, "float32")?;
-        let vals_s = vals_b.as_slice();
-        let opts = ClipFieldOptions {
-            lsm: lsm_b.as_ref().map(|b| b.as_slice()),
-            surface_temperature: ts_b.as_ref().map(|b| b.as_slice()),
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        run_clip_physical_field_typed,
+        (
+            py,
+            values,
+            kind,
+            lsm,
+            surface_temperature,
             min_val,
             max_val,
             sea_val,
             threshold,
-        };
-        let out = detach_scoped(py, move || rs_clip_physical_field(vals_s, kind, opts))
-            .map_err(error_to_py)?;
-        into_c_pyarray_nd(py, out, &shape)
-    } else {
-        let vals_b = borrow_nd_c::<f64>(py, values, "float64")?;
-        let shape = vals_b.shape().to_vec();
-        let lsm_b = borrow_opt_nd_c::<f64>(py, lsm, "float64")?;
-        let ts_b = borrow_opt_nd_c::<f64>(py, surface_temperature, "float64")?;
-        let vals_s = vals_b.as_slice();
-        let opts = ClipFieldOptions {
-            lsm: lsm_b.as_ref().map(|b| b.as_slice()),
-            surface_temperature: ts_b.as_ref().map(|b| b.as_slice()),
-            min_val,
-            max_val,
-            sea_val,
-            threshold,
-        };
-        let out = detach_scoped(py, move || rs_clip_physical_field(vals_s, kind, opts))
-            .map_err(error_to_py)?;
-        into_c_pyarray_nd(py, out, &shape)
-    }
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fphor12_clip_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    mode: Fphor12Mode,
+    lsm: Option<&Bound<'py, PyAny>>,
+    psea: Option<&Bound<'py, PyAny>>,
+    pmin: Option<&Bound<'py, PyAny>>,
+    pmax: Option<&Bound<'py, PyAny>>,
+    pscal: Option<&Bound<'py, PyAny>>,
+    ptt: Option<&Bound<'py, PyAny>>,
+    default_lsm: f64,
+    default_sea: f64,
+    default_min: f64,
+    default_max: f64,
+    default_scale: f64,
+    default_threshold: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    let vals_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
+    let lsm_b = borrow_opt_nd_c::<T>(py, lsm, "values", T::DTYPE_NAME)?;
+    let sea_b = borrow_opt_nd_c::<T>(py, psea, "values", T::DTYPE_NAME)?;
+    let min_b = borrow_opt_nd_c::<T>(py, pmin, "values", T::DTYPE_NAME)?;
+    let max_b = borrow_opt_nd_c::<T>(py, pmax, "values", T::DTYPE_NAME)?;
+    let sc_b = borrow_opt_nd_c::<T>(py, pscal, "values", T::DTYPE_NAME)?;
+    let tt_b = borrow_opt_nd_c::<T>(py, ptt, "values", T::DTYPE_NAME)?;
+    let vals_s = vals_b.as_slice();
+    let lsm_s = lsm_b.as_ref().map(|b| b.as_slice());
+    let sea_s = sea_b.as_ref().map(|b| b.as_slice());
+    let min_s = min_b.as_ref().map(|b| b.as_slice());
+    let max_s = max_b.as_ref().map(|b| b.as_slice());
+    let sc_s = sc_b.as_ref().map(|b| b.as_slice());
+    let tt_s = tt_b.as_ref().map(|b| b.as_slice());
+    let out = detach_scoped(py, move || {
+        rs_fphor12_clip(
+            vals_s,
+            mode,
+            lsm_s,
+            sea_s,
+            min_s,
+            max_s,
+            sc_s,
+            tt_s,
+            default_lsm,
+            default_sea,
+            default_min,
+            default_max,
+            default_scale,
+            default_threshold,
+        )
+    })
+    .map_err(error_to_py)?;
+    into_c_pyarray_nd(py, out, vals_b.shape())
 }
 
 /// Direct OpenIFS CY49R1 `FPHOR12` corrector (`KORR = 1..7`, `fphor12.F90`).
@@ -1797,79 +1718,89 @@ fn fphor12_clip<'py>(
     default_threshold: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let mode = Fphor12Mode::from_korr(korr).map_err(error_to_py)?;
-    if is_f32_ndarray(py, values) {
-        let vals_b = borrow_nd_c::<f32>(py, values, "float32")?;
-        let shape = vals_b.shape().to_vec();
-        let lsm_b = borrow_opt_nd_c::<f32>(py, lsm, "float32")?;
-        let sea_b = borrow_opt_nd_c::<f32>(py, psea, "float32")?;
-        let min_b = borrow_opt_nd_c::<f32>(py, pmin, "float32")?;
-        let max_b = borrow_opt_nd_c::<f32>(py, pmax, "float32")?;
-        let sc_b = borrow_opt_nd_c::<f32>(py, pscal, "float32")?;
-        let tt_b = borrow_opt_nd_c::<f32>(py, ptt, "float32")?;
-        let vals_s = vals_b.as_slice();
-        let lsm_s = lsm_b.as_ref().map(|b| b.as_slice());
-        let sea_s = sea_b.as_ref().map(|b| b.as_slice());
-        let min_s = min_b.as_ref().map(|b| b.as_slice());
-        let max_s = max_b.as_ref().map(|b| b.as_slice());
-        let sc_s = sc_b.as_ref().map(|b| b.as_slice());
-        let tt_s = tt_b.as_ref().map(|b| b.as_slice());
-        let out = detach_scoped(py, move || {
-            rs_fphor12_clip(
-                vals_s,
-                mode,
-                lsm_s,
-                sea_s,
-                min_s,
-                max_s,
-                sc_s,
-                tt_s,
-                default_lsm,
-                default_sea,
-                default_min,
-                default_max,
-                default_scale,
-                default_threshold,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_c_pyarray_nd(py, out, &shape)
-    } else {
-        let vals_b = borrow_nd_c::<f64>(py, values, "float64")?;
-        let shape = vals_b.shape().to_vec();
-        let lsm_b = borrow_opt_nd_c::<f64>(py, lsm, "float64")?;
-        let sea_b = borrow_opt_nd_c::<f64>(py, psea, "float64")?;
-        let min_b = borrow_opt_nd_c::<f64>(py, pmin, "float64")?;
-        let max_b = borrow_opt_nd_c::<f64>(py, pmax, "float64")?;
-        let sc_b = borrow_opt_nd_c::<f64>(py, pscal, "float64")?;
-        let tt_b = borrow_opt_nd_c::<f64>(py, ptt, "float64")?;
-        let vals_s = vals_b.as_slice();
-        let lsm_s = lsm_b.as_ref().map(|b| b.as_slice());
-        let sea_s = sea_b.as_ref().map(|b| b.as_slice());
-        let min_s = min_b.as_ref().map(|b| b.as_slice());
-        let max_s = max_b.as_ref().map(|b| b.as_slice());
-        let sc_s = sc_b.as_ref().map(|b| b.as_slice());
-        let tt_s = tt_b.as_ref().map(|b| b.as_slice());
-        let out = detach_scoped(py, move || {
-            rs_fphor12_clip(
-                vals_s,
-                mode,
-                lsm_s,
-                sea_s,
-                min_s,
-                max_s,
-                sc_s,
-                tt_s,
-                default_lsm,
-                default_sea,
-                default_min,
-                default_max,
-                default_scale,
-                default_threshold,
-            )
-        })
-        .map_err(error_to_py)?;
-        into_c_pyarray_nd(py, out, &shape)
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        run_fphor12_clip_typed,
+        (
+            py,
+            values,
+            mode,
+            lsm,
+            psea,
+            pmin,
+            pmax,
+            pscal,
+            ptt,
+            default_lsm,
+            default_sea,
+            default_min,
+            default_max,
+            default_scale,
+            default_threshold,
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_diagnose_surface_achmt_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    t_low: &Bound<'py, PyAny>,
+    q_low: &Bound<'py, PyAny>,
+    u_low: &Bound<'py, PyAny>,
+    v_low: &Bound<'py, PyAny>,
+    ts: &Bound<'py, PyAny>,
+    qs: &Bound<'py, PyAny>,
+    z0m: &Bound<'py, PyAny>,
+    z0h: &Bound<'py, PyAny>,
+    z_low: Option<&Bound<'py, PyAny>>,
+    p_surf: Option<&Bound<'py, PyAny>>,
+    opts: AchmtOptions,
+) -> PyResult<Bound<'py, PyDict>> {
+    let tl_b = borrow_nd_c::<T>(py, t_low, "values", T::DTYPE_NAME)?;
+    let shape = tl_b.shape();
+    let ql_b = borrow_nd_c::<T>(py, q_low, "values", T::DTYPE_NAME)?;
+    let ul_b = borrow_nd_c::<T>(py, u_low, "values", T::DTYPE_NAME)?;
+    let vl_b = borrow_nd_c::<T>(py, v_low, "values", T::DTYPE_NAME)?;
+    let ts_b = borrow_nd_c::<T>(py, ts, "values", T::DTYPE_NAME)?;
+    let qs_b = borrow_nd_c::<T>(py, qs, "values", T::DTYPE_NAME)?;
+    let zm_b = borrow_nd_c::<T>(py, z0m, "values", T::DTYPE_NAME)?;
+    let zh_b = borrow_nd_c::<T>(py, z0h, "values", T::DTYPE_NAME)?;
+    let zl_b = borrow_opt_nd_c::<T>(py, z_low, "values", T::DTYPE_NAME)?;
+    let ps_b = borrow_opt_nd_c::<T>(py, p_surf, "values", T::DTYPE_NAME)?;
+
+    let (tl_s, ql_s, ul_s, vl_s) = (
+        tl_b.as_slice(),
+        ql_b.as_slice(),
+        ul_b.as_slice(),
+        vl_b.as_slice(),
+    );
+    let (ts_s, qs_s, zm_s, zh_s) = (
+        ts_b.as_slice(),
+        qs_b.as_slice(),
+        zm_b.as_slice(),
+        zh_b.as_slice(),
+    );
+    let zl_s = zl_b.as_ref().map(|b| b.as_slice());
+    let ps_s = ps_b.as_ref().map(|b| b.as_slice());
+
+    let out = detach_scoped(py, move || {
+        rs_diagnose_surface_achmt(
+            tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
+        )
+    })
+    .map_err(error_to_py)?;
+
+    let dict = PyDict::new(py);
+    dict.set_item("t2m", into_c_pyarray_nd(py, out.t2m, shape)?)?;
+    dict.set_item("q2m", into_c_pyarray_nd(py, out.q2m, shape)?)?;
+    dict.set_item("rh2m", into_c_pyarray_nd(py, out.rh2m, shape)?)?;
+    dict.set_item("u10m", into_c_pyarray_nd(py, out.u10m, shape)?)?;
+    dict.set_item("v10m", into_c_pyarray_nd(py, out.v10m, shape)?)?;
+    dict.set_item(
+        "wind_speed_10m",
+        into_c_pyarray_nd(py, out.wind_speed_10m, shape)?,
+    )?;
+    Ok(dict)
 }
 
 /// Diagnose screen-level 2 m (`t2m`, `q2m`, `rh2m`) and 10 m (`u10m`, `v10m`, `wind_speed_10m`)
@@ -1918,97 +1849,38 @@ fn diagnose_surface_achmt<'py>(
         default_p_surf,
         water_only,
     };
-    let dict = PyDict::new(py);
-    if is_f32_ndarray(py, t_low) {
-        let tl_b = borrow_nd_c::<f32>(py, t_low, "float32")?;
-        let shape = tl_b.shape().to_vec();
-        let ql_b = borrow_nd_c::<f32>(py, q_low, "float32")?;
-        let ul_b = borrow_nd_c::<f32>(py, u_low, "float32")?;
-        let vl_b = borrow_nd_c::<f32>(py, v_low, "float32")?;
-        let ts_b = borrow_nd_c::<f32>(py, ts, "float32")?;
-        let qs_b = borrow_nd_c::<f32>(py, qs, "float32")?;
-        let zm_b = borrow_nd_c::<f32>(py, z0m, "float32")?;
-        let zh_b = borrow_nd_c::<f32>(py, z0h, "float32")?;
-        let zl_b = borrow_opt_nd_c::<f32>(py, z_low, "float32")?;
-        let ps_b = borrow_opt_nd_c::<f32>(py, p_surf, "float32")?;
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, t_low),
+        run_diagnose_surface_achmt_typed,
+        (py, t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf, opts)
+    )
+}
 
-        let (tl_s, ql_s, ul_s, vl_s) = (
-            tl_b.as_slice(),
-            ql_b.as_slice(),
-            ul_b.as_slice(),
-            vl_b.as_slice(),
-        );
-        let (ts_s, qs_s, zm_s, zh_s) = (
-            ts_b.as_slice(),
-            qs_b.as_slice(),
-            zm_b.as_slice(),
-            zh_b.as_slice(),
-        );
-        let zl_s = zl_b.as_ref().map(|b| b.as_slice());
-        let ps_s = ps_b.as_ref().map(|b| b.as_slice());
-
-        let out = detach_scoped(py, move || {
-            rs_diagnose_surface_achmt(
-                tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
-            )
-        })
+fn run_rotate_vector_field_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    cos_alpha: &Bound<'py, PyAny>,
+    sin_alpha: &Bound<'py, PyAny>,
+    inverse: bool,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let u_b = borrow_nd_c::<T>(py, u, "values", T::DTYPE_NAME)?;
+    let v_b = borrow_nd_c::<T>(py, v, "values", T::DTYPE_NAME)?;
+    let c_b = borrow_nd_c::<T>(py, cos_alpha, "values", T::DTYPE_NAME)?;
+    let s_b = borrow_nd_c::<T>(py, sin_alpha, "values", T::DTYPE_NAME)?;
+    let shape = u_b.shape();
+    let (us, vs, cs, ss) = (
+        u_b.as_slice(),
+        v_b.as_slice(),
+        c_b.as_slice(),
+        s_b.as_slice(),
+    );
+    let (uo, vo) = detach_scoped(py, move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
         .map_err(error_to_py)?;
-
-        dict.set_item("t2m", into_c_pyarray_nd(py, out.t2m, &shape)?)?;
-        dict.set_item("q2m", into_c_pyarray_nd(py, out.q2m, &shape)?)?;
-        dict.set_item("rh2m", into_c_pyarray_nd(py, out.rh2m, &shape)?)?;
-        dict.set_item("u10m", into_c_pyarray_nd(py, out.u10m, &shape)?)?;
-        dict.set_item("v10m", into_c_pyarray_nd(py, out.v10m, &shape)?)?;
-        dict.set_item(
-            "wind_speed_10m",
-            into_c_pyarray_nd(py, out.wind_speed_10m, &shape)?,
-        )?;
-    } else {
-        let tl_b = borrow_nd_c::<f64>(py, t_low, "float64")?;
-        let shape = tl_b.shape().to_vec();
-        let ql_b = borrow_nd_c::<f64>(py, q_low, "float64")?;
-        let ul_b = borrow_nd_c::<f64>(py, u_low, "float64")?;
-        let vl_b = borrow_nd_c::<f64>(py, v_low, "float64")?;
-        let ts_b = borrow_nd_c::<f64>(py, ts, "float64")?;
-        let qs_b = borrow_nd_c::<f64>(py, qs, "float64")?;
-        let zm_b = borrow_nd_c::<f64>(py, z0m, "float64")?;
-        let zh_b = borrow_nd_c::<f64>(py, z0h, "float64")?;
-        let zl_b = borrow_opt_nd_c::<f64>(py, z_low, "float64")?;
-        let ps_b = borrow_opt_nd_c::<f64>(py, p_surf, "float64")?;
-
-        let (tl_s, ql_s, ul_s, vl_s) = (
-            tl_b.as_slice(),
-            ql_b.as_slice(),
-            ul_b.as_slice(),
-            vl_b.as_slice(),
-        );
-        let (ts_s, qs_s, zm_s, zh_s) = (
-            ts_b.as_slice(),
-            qs_b.as_slice(),
-            zm_b.as_slice(),
-            zh_b.as_slice(),
-        );
-        let zl_s = zl_b.as_ref().map(|b| b.as_slice());
-        let ps_s = ps_b.as_ref().map(|b| b.as_slice());
-
-        let out = detach_scoped(py, move || {
-            rs_diagnose_surface_achmt(
-                tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
-            )
-        })
-        .map_err(error_to_py)?;
-
-        dict.set_item("t2m", into_c_pyarray_nd(py, out.t2m, &shape)?)?;
-        dict.set_item("q2m", into_c_pyarray_nd(py, out.q2m, &shape)?)?;
-        dict.set_item("rh2m", into_c_pyarray_nd(py, out.rh2m, &shape)?)?;
-        dict.set_item("u10m", into_c_pyarray_nd(py, out.u10m, &shape)?)?;
-        dict.set_item("v10m", into_c_pyarray_nd(py, out.v10m, &shape)?)?;
-        dict.set_item(
-            "wind_speed_10m",
-            into_c_pyarray_nd(py, out.wind_speed_10m, &shape)?,
-        )?;
-    }
-    Ok(dict)
+    Ok((
+        into_c_pyarray_nd(py, uo, shape)?,
+        into_c_pyarray_nd(py, vo, shape)?,
+    ))
 }
 
 /// Rotate horizontal vector components `(u, v)` using OpenIFS `FPGEO`/`FPTENSOR` rotation cosines.
@@ -2022,43 +1894,44 @@ fn rotate_vector_field<'py>(
     sin_alpha: &Bound<'py, PyAny>,
     inverse: bool,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    if is_f32_ndarray(py, u) {
-        let u_b = borrow_nd_c::<f32>(py, u, "float32")?;
-        let v_b = borrow_nd_c::<f32>(py, v, "float32")?;
-        let c_b = borrow_nd_c::<f32>(py, cos_alpha, "float32")?;
-        let s_b = borrow_nd_c::<f32>(py, sin_alpha, "float32")?;
-        let shape = u_b.shape().to_vec();
-        let (us, vs, cs, ss) = (
-            u_b.as_slice(),
-            v_b.as_slice(),
-            c_b.as_slice(),
-            s_b.as_slice(),
-        );
-        let (uo, vo) = detach_scoped(py, move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
-            .map_err(error_to_py)?;
-        Ok((
-            into_c_pyarray_nd(py, uo, &shape)?,
-            into_c_pyarray_nd(py, vo, &shape)?,
-        ))
-    } else {
-        let u_b = borrow_nd_c::<f64>(py, u, "float64")?;
-        let v_b = borrow_nd_c::<f64>(py, v, "float64")?;
-        let c_b = borrow_nd_c::<f64>(py, cos_alpha, "float64")?;
-        let s_b = borrow_nd_c::<f64>(py, sin_alpha, "float64")?;
-        let shape = u_b.shape().to_vec();
-        let (us, vs, cs, ss) = (
-            u_b.as_slice(),
-            v_b.as_slice(),
-            c_b.as_slice(),
-            s_b.as_slice(),
-        );
-        let (uo, vo) = detach_scoped(py, move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
-            .map_err(error_to_py)?;
-        Ok((
-            into_c_pyarray_nd(py, uo, &shape)?,
-            into_c_pyarray_nd(py, vo, &shape)?,
-        ))
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, u),
+        run_rotate_vector_field_typed,
+        (py, u, v, cos_alpha, sin_alpha, inverse)
+    )
+}
+
+fn run_rotate_tensor_field_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    t11: &Bound<'py, PyAny>,
+    t12: &Bound<'py, PyAny>,
+    t22: &Bound<'py, PyAny>,
+    cos_alpha: &Bound<'py, PyAny>,
+    sin_alpha: &Bound<'py, PyAny>,
+    inverse: bool,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let a_b = borrow_nd_c::<T>(py, t11, "values", T::DTYPE_NAME)?;
+    let b_b = borrow_nd_c::<T>(py, t12, "values", T::DTYPE_NAME)?;
+    let d_b = borrow_nd_c::<T>(py, t22, "values", T::DTYPE_NAME)?;
+    let c_b = borrow_nd_c::<T>(py, cos_alpha, "values", T::DTYPE_NAME)?;
+    let s_b = borrow_nd_c::<T>(py, sin_alpha, "values", T::DTYPE_NAME)?;
+    let shape = a_b.shape();
+    let (as_, bs_, ds_, cs, ss) = (
+        a_b.as_slice(),
+        b_b.as_slice(),
+        d_b.as_slice(),
+        c_b.as_slice(),
+        s_b.as_slice(),
+    );
+    let (o11, o12, o22) = detach_scoped(py, move || {
+        rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse)
+    })
+    .map_err(error_to_py)?;
+    Ok((
+        into_c_pyarray_nd(py, o11, shape)?,
+        into_c_pyarray_nd(py, o12, shape)?,
+        into_c_pyarray_nd(py, o22, shape)?,
+    ))
 }
 
 /// Rotate symmetric 2nd-order horizontal tensor `(t11, t12, t22)` via `T' = R T R^T` (`FPTENSOR`).
@@ -2073,53 +1946,11 @@ fn rotate_tensor_field<'py>(
     sin_alpha: &Bound<'py, PyAny>,
     inverse: bool,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    if is_f32_ndarray(py, t11) {
-        let a_b = borrow_nd_c::<f32>(py, t11, "float32")?;
-        let b_b = borrow_nd_c::<f32>(py, t12, "float32")?;
-        let d_b = borrow_nd_c::<f32>(py, t22, "float32")?;
-        let c_b = borrow_nd_c::<f32>(py, cos_alpha, "float32")?;
-        let s_b = borrow_nd_c::<f32>(py, sin_alpha, "float32")?;
-        let shape = a_b.shape().to_vec();
-        let (as_, bs_, ds_, cs, ss) = (
-            a_b.as_slice(),
-            b_b.as_slice(),
-            d_b.as_slice(),
-            c_b.as_slice(),
-            s_b.as_slice(),
-        );
-        let (o11, o12, o22) = detach_scoped(py, move || {
-            rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse)
-        })
-        .map_err(error_to_py)?;
-        Ok((
-            into_c_pyarray_nd(py, o11, &shape)?,
-            into_c_pyarray_nd(py, o12, &shape)?,
-            into_c_pyarray_nd(py, o22, &shape)?,
-        ))
-    } else {
-        let a_b = borrow_nd_c::<f64>(py, t11, "float64")?;
-        let b_b = borrow_nd_c::<f64>(py, t12, "float64")?;
-        let d_b = borrow_nd_c::<f64>(py, t22, "float64")?;
-        let c_b = borrow_nd_c::<f64>(py, cos_alpha, "float64")?;
-        let s_b = borrow_nd_c::<f64>(py, sin_alpha, "float64")?;
-        let shape = a_b.shape().to_vec();
-        let (as_, bs_, ds_, cs, ss) = (
-            a_b.as_slice(),
-            b_b.as_slice(),
-            d_b.as_slice(),
-            c_b.as_slice(),
-            s_b.as_slice(),
-        );
-        let (o11, o12, o22) = detach_scoped(py, move || {
-            rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse)
-        })
-        .map_err(error_to_py)?;
-        Ok((
-            into_c_pyarray_nd(py, o11, &shape)?,
-            into_c_pyarray_nd(py, o12, &shape)?,
-            into_c_pyarray_nd(py, o22, &shape)?,
-        ))
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, t11),
+        run_rotate_tensor_field_typed,
+        (py, t11, t12, t22, cos_alpha, sin_alpha, inverse)
+    )
 }
 
 /// Evaluate 2D `(ny, nx)` geographic coordinates `(lats_deg, lons_deg)`, local rotation cosines
@@ -2313,15 +2144,15 @@ fn projected_grid_forward<'py>(
         semi_major_axis,
         semi_minor_axis,
     )?;
-    let lat_b = borrow_nd_c::<f64>(py, lats_deg, "float64")?;
-    let lon_b = borrow_nd_c::<f64>(py, lons_deg, "float64")?;
-    let shape = lat_b.shape().to_vec();
+    let lat_b = borrow_nd_c::<f64>(py, lats_deg, "values", "float64")?;
+    let lon_b = borrow_nd_c::<f64>(py, lons_deg, "values", "float64")?;
+    let shape = lat_b.shape();
     let lat_s = lat_b.as_slice();
     let lon_s = lon_b.as_slice();
     let (xs, ys) = detach_scoped(py, move || spec.forward(lat_s, lon_s)).map_err(error_to_py)?;
     Ok((
-        into_c_pyarray_nd(py, xs, &shape)?,
-        into_c_pyarray_nd(py, ys, &shape)?,
+        into_c_pyarray_nd(py, xs, shape)?,
+        into_c_pyarray_nd(py, ys, shape)?,
     ))
 }
 
@@ -2414,15 +2245,15 @@ fn projected_grid_inverse<'py>(
         semi_major_axis,
         semi_minor_axis,
     )?;
-    let x_b = borrow_nd_c::<f64>(py, xs, "float64")?;
-    let y_b = borrow_nd_c::<f64>(py, ys, "float64")?;
-    let shape = x_b.shape().to_vec();
+    let x_b = borrow_nd_c::<f64>(py, xs, "values", "float64")?;
+    let y_b = borrow_nd_c::<f64>(py, ys, "values", "float64")?;
+    let shape = x_b.shape();
     let x_s = x_b.as_slice();
     let y_s = y_b.as_slice();
     let (lats, lons) = detach_scoped(py, move || spec.inverse(x_s, y_s)).map_err(error_to_py)?;
     Ok((
-        into_c_pyarray_nd(py, lats, &shape)?,
-        into_c_pyarray_nd(py, lons, &shape)?,
+        into_c_pyarray_nd(py, lats, shape)?,
+        into_c_pyarray_nd(py, lons, shape)?,
     ))
 }
 
@@ -2637,8 +2468,8 @@ pub(crate) fn parse_conservative_grid<'py>(
             let nloen_obj = dict
                 .get_item("nloen")?
                 .ok_or_else(|| PyValueError::new_err("gaussian grid_spec requires 'nloen'"))?;
-            let lats_b = borrow_1d::<f64>(py, &lats_obj, "float64")?;
-            let nloen_b = borrow_1d::<i64>(py, &nloen_obj, "int64")?;
+            let lats_b = borrow_1d::<f64>(py, &lats_obj, "array", "float64")?;
+            let nloen_b = borrow_1d::<i64>(py, &nloen_obj, "array", "int64")?;
             let mut nloen = Vec::with_capacity(nloen_b.as_slice().len());
             for (j, &v) in nloen_b.as_slice().iter().enumerate() {
                 if v <= 0 {
@@ -2652,8 +2483,9 @@ pub(crate) fn parse_conservative_grid<'py>(
                 Some(v) if !v.is_none() => v.extract()?,
                 _ => 0.0,
             };
-            if let Some(w_obj) = dict.get_item("quad_weights")?.filter(|v| !v.is_none()) {
-                let w_b = borrow_1d::<f64>(py, &w_obj, "float64")?;
+            if let Some(w_b) =
+                extract_opt_1d_f64(py, dict.get_item("quad_weights")?.as_ref(), "array")?
+            {
                 return ConservativeGrid::from_gaussian_with_weights(
                     lats_b.as_slice().to_vec(),
                     nloen,
@@ -2662,10 +2494,9 @@ pub(crate) fn parse_conservative_grid<'py>(
                 )
                 .map_err(error_to_py);
             }
-            let lat_bounds_rad = match dict.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(b_obj) => Some(borrow_1d::<f64>(py, &b_obj, "float64")?.as_slice().to_vec()),
-                None => None,
-            };
+            let lat_bounds_rad =
+                extract_opt_1d_f64(py, dict.get_item("lat_bounds_rad")?.as_ref(), "array")?
+                    .map(|b| b.as_slice().to_vec());
             if lat_bounds_rad.is_none() {
                 let use_weights: Option<bool> = match dict
                     .get_item("use_gaussian_weights")?
@@ -2709,16 +2540,14 @@ pub(crate) fn parse_conservative_grid<'py>(
             let lons_obj = dict
                 .get_item("lons_rad")?
                 .ok_or_else(|| PyValueError::new_err("regular_ll grid_spec requires 'lons_rad'"))?;
-            let lats_b = borrow_1d::<f64>(py, &lats_obj, "float64")?;
-            let lons_b = borrow_1d::<f64>(py, &lons_obj, "float64")?;
-            let lat_bounds_rad = match dict.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(b_obj) => Some(borrow_1d::<f64>(py, &b_obj, "float64")?.as_slice().to_vec()),
-                None => None,
-            };
-            let lon_bounds_rad = match dict.get_item("lon_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(b_obj) => Some(borrow_1d::<f64>(py, &b_obj, "float64")?.as_slice().to_vec()),
-                None => None,
-            };
+            let lats_b = borrow_1d::<f64>(py, &lats_obj, "array", "float64")?;
+            let lons_b = borrow_1d::<f64>(py, &lons_obj, "array", "float64")?;
+            let lat_bounds_rad =
+                extract_opt_1d_f64(py, dict.get_item("lat_bounds_rad")?.as_ref(), "array")?
+                    .map(|b| b.as_slice().to_vec());
+            let lon_bounds_rad =
+                extract_opt_1d_f64(py, dict.get_item("lon_bounds_rad")?.as_ref(), "array")?
+                    .map(|b| b.as_slice().to_vec());
             Ok(ConservativeGrid::RegularLatLon {
                 lats_rad: lats_b.as_slice().to_vec(),
                 lons_rad: lons_b.as_slice().to_vec(),
@@ -2732,54 +2561,61 @@ pub(crate) fn parse_conservative_grid<'py>(
     }
 }
 
-fn modify_precipitation_typed<'py, T: Element + fullpos_core::FullposFloat>(
-    py: Python<'py>,
-    values: &Bound<'py, PyAny>,
-    source_pl: Option<&Bound<'py, PyAny>>,
-    dtype_name: &str,
-) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
-    let val_s = val_b.as_slice();
-
-    let (grid, nfields) = if let Some(pl_obj) = source_pl.filter(|o| !o.is_none()) {
-        let pl_b = borrow_1d::<i32>(py, pl_obj, "int32")?;
+#[inline(never)]
+fn parse_source_row_grid_and_nfields(
+    py: Python<'_>,
+    shape: &[usize],
+    source_pl: Option<&Bound<'_, PyAny>>,
+    fn_name: &str,
+) -> PyResult<(SourceRowGrid, usize, bool)> {
+    if let Some(pl_obj) = source_pl.filter(|o| !o.is_none()) {
+        let pl_b = borrow_1d::<i32>(py, pl_obj, "array", "int32")?;
         let grid = SourceRowGrid::from_nloen_i32(pl_b.as_slice()).map_err(error_to_py)?;
-        let nf = match *shape.as_slice() {
+        let (nf, is_single) = match *shape {
             [np] => {
                 grid.validate_field_len(np).map_err(error_to_py)?;
-                1usize
+                (1usize, true)
             }
             [nf, np] => {
                 grid.validate_field_len(np).map_err(error_to_py)?;
-                nf
+                (nf, false)
             }
             _ => {
                 return Err(PyValueError::new_err(format!(
-                    "reduced modify_precipitation_field expects 1D (npoints,) or 2D (nfields, npoints), got shape {shape:?}"
+                    "reduced {fn_name} expects 1D (npoints,) or 2D (nfields, npoints), got shape {shape:?}"
                 )));
             }
         };
-        (grid, nf)
+        Ok((grid, nf, is_single))
     } else {
-        match *shape.as_slice() {
-            [nlat, nlon] => (
+        match *shape {
+            [nlat, nlon] => Ok((
                 SourceRowGrid::from_nloen(vec![nlon; nlat]).map_err(error_to_py)?,
                 1usize,
-            ),
-            [nf, nlat, nlon] => (
+                true,
+            )),
+            [nf, nlat, nlon] => Ok((
                 SourceRowGrid::from_nloen(vec![nlon; nlat]).map_err(error_to_py)?,
                 nf,
-            ),
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "regular modify_precipitation_field expects 2D (nlat, nlon) or 3D (nfields, nlat, nlon), got shape {shape:?}"
-                )));
-            }
+                false,
+            )),
+            _ => Err(PyValueError::new_err(format!(
+                "regular {fn_name} expects 2D (nlat, nlon) or 3D (nfields, nlat, nlon), got shape {shape:?}"
+            ))),
         }
-    };
+    }
+}
 
-    let is_single = nfields == 1 && (shape.len() == 1 || (source_pl.is_none() && shape.len() == 2));
+fn modify_precipitation_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    source_pl: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
+    let shape = val_b.shape();
+    let val_s = val_b.as_slice();
+    let (grid, nfields, is_single) =
+        parse_source_row_grid_and_nfields(py, shape, source_pl, "modify_precipitation_field")?;
     let out = detach_scoped(py, || {
         if is_single {
             rs_modify_precipitation_field(val_s, &grid)
@@ -2788,7 +2624,7 @@ fn modify_precipitation_typed<'py, T: Element + fullpos_core::FullposFloat>(
         }
     })
     .map_err(error_to_py)?;
-    into_c_pyarray_nd(py, out, &shape)
+    into_c_pyarray_nd(py, out, shape)
 }
 
 /// Apply OpenIFS CY49R1 `FPMODPREC` precipitation pre-modification prior to horizontal interpolation.
@@ -2799,11 +2635,11 @@ fn modify_precipitation_field<'py>(
     values: &Bound<'py, PyAny>,
     source_pl: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if is_f32_ndarray(py, values) {
-        modify_precipitation_typed::<f32>(py, values, source_pl, "float32")
-    } else {
-        modify_precipitation_typed::<f64>(py, values, source_pl, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        modify_precipitation_typed,
+        (py, values, source_pl)
+    )
 }
 
 /// Return exact spherical cell solid angles [steradians] for a `ConservativeGrid` specification.
@@ -2818,52 +2654,40 @@ fn grid_cell_areas<'py>(
     Ok(into_pyarray1(py, areas))
 }
 
-fn apply_conservative_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn apply_conservative_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &ConservativeGrid,
     tgt: &ConservativeGrid,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: MissingValueMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let val_s = val_b.as_slice();
     let n_src = src.npoints();
     let n_tgt = tgt.npoints();
-
-    match *shape.as_slice() {
-        [np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match source grid npoints {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || rs_apply_conservative_single_with_mode(val_s, src, tgt, mask_s, missing_mode))
-                .map_err(error_to_py)?;
-            Ok(into_pyarray1(py, out))
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        val_b.shape(),
+        n_src,
+        "source grid npoints",
+        "apply_conservative_batch expects 1D (n_src,) or 2D (nfields, n_src)",
+    )?;
+    let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
+    let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
+    let out = detach_scoped(py, || match nfields_opt {
+        None => rs_apply_conservative_single_with_mode(val_s, src, tgt, mask_s, missing_mode),
+        Some(nf) => {
+            rs_apply_conservative_batch_with_mode(val_s, nf, src, tgt, mask_s, missing_mode)
         }
-        [nf, np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match source grid npoints {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                    rs_apply_conservative_batch_with_mode(val_s, nf, src, tgt, mask_s, missing_mode)
-                })
-                .map_err(error_to_py)?;
-            into_c_pyarray2(py, out, nf, n_tgt)
-        }
-        _ => Err(PyValueError::new_err(format!(
-            "apply_conservative_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
-        ))),
-    }
+    })
+    .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(
+        py,
+        out,
+        if nfields_opt.is_none() { 1 } else { 2 },
+        nfields_opt.unwrap_or(1),
+        n_tgt,
+    )
 }
 
 /// First-order area-weighted conservative regridding (`MIR gridbox` + `HEALPixMethod` quadtree).
@@ -2880,15 +2704,14 @@ fn apply_conservative_batch<'py>(
     let miss_enum = parse_missing_value_mode(missing_mode)?;
     let src = parse_conservative_grid(py, source_grid)?;
     let tgt = parse_conservative_grid(py, target_grid)?;
-
-    if is_f32_ndarray(py, values) {
-        apply_conservative_typed::<f32>(py, values, &src, &tgt, src_mask, miss_enum, "float32")
-    } else {
-        apply_conservative_typed::<f64>(py, values, &src, &tgt, src_mask, miss_enum, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        apply_conservative_typed,
+        (py, values, &src, &tgt, src_mask, miss_enum)
+    )
 }
 
-fn apply_conservative_2nd_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn apply_conservative_2nd_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &ConservativeGrid,
@@ -2896,62 +2719,46 @@ fn apply_conservative_2nd_typed<'py, T: Element + fullpos_core::FullposFloat>(
     src_mask: Option<&Bound<'py, PyAny>>,
     limiter: SlopeLimiter,
     missing_mode: MissingValueMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let val_s = val_b.as_slice();
     let n_src = src.npoints();
     let n_tgt = tgt.npoints();
-
-    match *shape.as_slice() {
-        [np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match source grid npoints {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                    rs_apply_conservative_2nd_single_with_mode(
-                        val_s,
-                        src,
-                        tgt,
-                        mask_s,
-                        limiter,
-                        missing_mode,
-                    )
-                })
-                .map_err(error_to_py)?;
-            Ok(into_pyarray1(py, out))
-        }
-        [nf, np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match source grid npoints {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                    rs_apply_conservative_2nd_batch_with_mode(
-                        val_s,
-                        nf,
-                        src,
-                        tgt,
-                        mask_s,
-                        limiter,
-                        missing_mode,
-                    )
-                })
-                .map_err(error_to_py)?;
-            into_c_pyarray2(py, out, nf, n_tgt)
-        }
-        _ => Err(PyValueError::new_err(format!(
-            "apply_conservative_2nd_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
-        ))),
-    }
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        val_b.shape(),
+        n_src,
+        "source grid npoints",
+        "apply_conservative_2nd_batch expects 1D (n_src,) or 2D (nfields, n_src)",
+    )?;
+    let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
+    let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
+    let out = detach_scoped(py, || match nfields_opt {
+        None => rs_apply_conservative_2nd_single_with_mode(
+            val_s,
+            src,
+            tgt,
+            mask_s,
+            limiter,
+            missing_mode,
+        ),
+        Some(nf) => rs_apply_conservative_2nd_batch_with_mode(
+            val_s,
+            nf,
+            src,
+            tgt,
+            mask_s,
+            limiter,
+            missing_mode,
+        ),
+    })
+    .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(
+        py,
+        out,
+        if nfields_opt.is_none() { 1 } else { 2 },
+        nfields_opt.unwrap_or(1),
+        n_tgt,
+    )
 }
 
 /// Second-order monotone area-weighted conservative regridding with optional slope limiter.
@@ -2970,20 +2777,15 @@ fn apply_conservative_2nd_batch<'py>(
     let miss_enum = parse_missing_value_mode(missing_mode)?;
     let src = parse_conservative_grid(py, source_grid)?;
     let tgt = parse_conservative_grid(py, target_grid)?;
-
-    if is_f32_ndarray(py, values) {
-        apply_conservative_2nd_typed::<f32>(
-            py, values, &src, &tgt, src_mask, lim_enum, miss_enum, "float32",
-        )
-    } else {
-        apply_conservative_2nd_typed::<f64>(
-            py, values, &src, &tgt, src_mask, lim_enum, miss_enum, "float64",
-        )
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        apply_conservative_2nd_typed,
+        (py, values, &src, &tgt, src_mask, lim_enum, miss_enum)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_mass_weighted_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn apply_mass_weighted_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &ConservativeGrid,
@@ -3001,47 +2803,27 @@ fn apply_mass_weighted_typed<'py, T: Element + fullpos_core::FullposFloat>(
     empty_error: bool,
     empty_fill: f64,
     return_dp: bool,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
+    let shape = val_b.shape();
     let n_src = src.npoints();
     let n_tgt = tgt.npoints();
-    let (is_1d, nfields) = match *shape.as_slice() {
-        [np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match source grid npoints {n_src}"
-                )));
-            }
-            (true, 1_usize)
-        }
-        [nf, np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match source grid npoints {n_src}"
-                )));
-            }
-            (false, nf)
-        }
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "conservative_mass_weighted_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
-            )));
-        }
-    };
-    let mask_b = if is_1d {
-        borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?
-    } else {
-        borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src)?
-    };
-    let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        shape,
+        n_src,
+        "source grid npoints",
+        "conservative_mass_weighted_batch expects 1D (n_src,) or 2D (nfields, n_src)",
+    )?;
+    let is_1d = nfields_opt.is_none();
+    let nfields = nfields_opt.unwrap_or(1);
+    let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
+    let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let val_s = val_b.as_slice();
 
     let (q_out, dp_out) = if let Some(dp_obj) = dp {
-        let dp_b = borrow_nd_c::<T>(py, dp_obj, dtype_name)?;
-        let dp_shape = dp_b.shape().to_vec();
-        let shared = match *dp_shape.as_slice() {
+        let dp_b = borrow_nd_c::<T>(py, dp_obj, "values", T::DTYPE_NAME)?;
+        let dp_shape = dp_b.shape();
+        let shared = match *dp_shape {
             [np] if np == n_src => true,
             [nf, np] if !is_1d && nf == nfields && np == n_src => false,
             _ => {
@@ -3072,9 +2854,9 @@ fn apply_mass_weighted_typed<'py, T: Element + fullpos_core::FullposFloat>(
         })
         .map_err(error_to_py)?
     } else if let (Some(sp_obj), Some(da_obj), Some(db_obj)) = (sp, da, db) {
-        let sp_b = borrow_nd_c::<T>(py, sp_obj, dtype_name)?;
-        let sp_shape = sp_b.shape().to_vec();
-        let n_sp_fields = match *sp_shape.as_slice() {
+        let sp_b = borrow_nd_c::<T>(py, sp_obj, "values", T::DTYPE_NAME)?;
+        let sp_shape = sp_b.shape();
+        let n_sp_fields = match *sp_shape {
             [np] if np == n_src => 1_usize,
             [ns, np] if np == n_src && ns > 0 => ns,
             _ => {
@@ -3083,8 +2865,8 @@ fn apply_mass_weighted_typed<'py, T: Element + fullpos_core::FullposFloat>(
                 )));
             }
         };
-        let da_b = borrow_1d::<f64>(py, da_obj, "float64")?;
-        let db_b = borrow_1d::<f64>(py, db_obj, "float64")?;
+        let da_b = borrow_1d::<f64>(py, da_obj, "array", "float64")?;
+        let db_b = borrow_1d::<f64>(py, db_obj, "array", "float64")?;
         let dp_in = MassWeightDpInput::HybridSp {
             sp: sp_b.as_slice(),
             n_sp_fields,
@@ -3116,18 +2898,11 @@ fn apply_mass_weighted_typed<'py, T: Element + fullpos_core::FullposFloat>(
         ));
     };
 
-    let q_py = if is_1d {
-        into_pyarray1(py, q_out)
-    } else {
-        into_c_pyarray2(py, q_out, nfields, n_tgt)?
-    };
+    let out_ndim = if is_1d { 1 } else { 2 };
+    let q_py = into_pyarray_1d_or_2d(py, q_out, out_ndim, nfields, n_tgt)?;
     if let Some(dp_vec) = dp_out {
-        let dp_py = if is_1d {
-            into_pyarray1(py, dp_vec)
-        } else {
-            into_c_pyarray2(py, dp_vec, nfields, n_tgt)?
-        };
-        Ok(pyo3::types::PyTuple::new(py, [q_py, dp_py])?.into_any())
+        let dp_py = into_pyarray_1d_or_2d(py, dp_vec, out_ndim, nfields, n_tgt)?;
+        Ok(PyTuple::new(py, [q_py, dp_py])?.into_any())
     } else {
         Ok(q_py)
     }
@@ -3179,8 +2954,10 @@ fn conservative_mass_weighted_batch<'py>(
     let src = parse_conservative_grid(py, source_grid)?;
     let tgt = parse_conservative_grid(py, target_grid)?;
 
-    if is_f32_ndarray(py, values) {
-        apply_mass_weighted_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        apply_mass_weighted_typed,
+        (
             py,
             values,
             &src,
@@ -3198,30 +2975,8 @@ fn conservative_mass_weighted_batch<'py>(
             empty_error,
             empty_fill,
             return_dp,
-            "float32",
         )
-    } else {
-        apply_mass_weighted_typed::<f64>(
-            py,
-            values,
-            &src,
-            &tgt,
-            dp,
-            sp,
-            da,
-            db,
-            nlev,
-            inner_stride,
-            order,
-            lim_enum,
-            src_mask,
-            miss_enum,
-            empty_error,
-            empty_fill,
-            return_dp,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Return validated HEALPix grid metadata (`nside`, `order`, `nrings`, `npoints`, `pixel_area_sr`,
@@ -3270,46 +3025,27 @@ fn healpix_pixel_latlon_rad<'py>(
     Ok((into_pyarray1(py, lats), into_pyarray1(py, lons)))
 }
 
-fn healpix_reorder_typed<'py, T: Element + Copy + Send + Sync>(
+fn healpix_reorder_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     spec: HealpixGridSpec,
     to_order: HealpixOrder,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
+    let shape = val_b.shape();
     let val_s = val_b.as_slice();
-    let nfields = match *shape.as_slice() {
-        [np] => {
-            if np != spec.npoints {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match HEALPix npix {}",
-                    spec.npoints
-                )));
-            }
-            1usize
-        }
-        [nf, np] => {
-            if np != spec.npoints {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match HEALPix npix {}",
-                    spec.npoints
-                )));
-            }
-            nf
-        }
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "healpix_reorder_batch expects 1D (npix,) or 2D (nfields, npix), got shape {shape:?}"
-            )));
-        }
-    };
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        shape,
+        spec.npoints,
+        "HEALPix npix",
+        "healpix_reorder_batch expects 1D (npix,) or 2D (nfields, npix)",
+    )?;
+    let nfields = nfields_opt.unwrap_or(1);
     let out = detach_scoped(py, || {
         rs_healpix_reorder_batch(val_s, nfields, spec, to_order)
     })
     .map_err(error_to_py)?;
-    into_c_pyarray_nd(py, out, &shape)
+    into_c_pyarray_nd(py, out, shape)
 }
 
 /// Reorder 1D `(npix,)` or 2D `(nfields, npix)` HEALPix fields between `ring` and `nested`.
@@ -3324,14 +3060,14 @@ fn healpix_reorder_batch<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let spec = parse_healpix_spec(nside, from_order)?;
     let dst_order = HealpixOrder::parse(to_order).map_err(error_to_py)?;
-    if is_f32_ndarray(py, values) {
-        healpix_reorder_typed::<f32>(py, values, spec, dst_order, "float32")
-    } else {
-        healpix_reorder_typed::<f64>(py, values, spec, dst_order, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        healpix_reorder_typed,
+        (py, values, spec, dst_order)
+    )
 }
 
-fn healpix_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn healpix_interpolate_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     source: HealpixGridSpec,
@@ -3339,57 +3075,46 @@ fn healpix_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
     target_lons_rad: &[f64],
     target_shape: &[usize],
     method: HealpixInterpMethod,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let val_s = val_b.as_slice();
-    match *shape.as_slice() {
-        [np] => {
-            if np != source.npoints {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match HEALPix npix {}",
-                    source.npoints
-                )));
-            }
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        val_b.shape(),
+        source.npoints,
+        "HEALPix npix",
+        "healpix_interpolate_batch expects 1D (npix,) or 2D (nfields, npix)",
+    )?;
+    match nfields_opt {
+        None => {
             let out = detach_scoped(py, || {
-                    rs_healpix_interpolate_single(
-                        val_s,
-                        source,
-                        target_lats_rad,
-                        target_lons_rad,
-                        method,
-                    )
-                })
-                .map_err(error_to_py)?;
+                rs_healpix_interpolate_single(
+                    val_s,
+                    source,
+                    target_lats_rad,
+                    target_lons_rad,
+                    method,
+                )
+            })
+            .map_err(error_to_py)?;
             into_c_pyarray_nd(py, out, target_shape)
         }
-        [nf, np] => {
-            if np != source.npoints {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match HEALPix npix {}",
-                    source.npoints
-                )));
-            }
+        Some(nf) => {
             let out = detach_scoped(py, || {
-                    rs_healpix_interpolate_batch(
-                        val_s,
-                        nf,
-                        source,
-                        target_lats_rad,
-                        target_lons_rad,
-                        method,
-                    )
-                })
-                .map_err(error_to_py)?;
+                rs_healpix_interpolate_batch(
+                    val_s,
+                    nf,
+                    source,
+                    target_lats_rad,
+                    target_lons_rad,
+                    method,
+                )
+            })
+            .map_err(error_to_py)?;
             let mut out_shape = Vec::with_capacity(1 + target_shape.len());
             out_shape.push(nf);
             out_shape.extend_from_slice(target_shape);
             into_c_pyarray_nd(py, out, &out_shape)
         }
-        _ => Err(PyValueError::new_err(format!(
-            "healpix_interpolate_batch expects 1D (npix,) or 2D (nfields, npix), got shape {shape:?}"
-        ))),
     }
 }
 
@@ -3407,8 +3132,8 @@ fn healpix_interpolate_batch<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let source = parse_healpix_spec(nside, order)?;
     let interp_method = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
-    let lat_b = borrow_nd_c::<f64>(py, target_lats_rad, "float64")?;
-    let lon_b = borrow_nd_c::<f64>(py, target_lons_rad, "float64")?;
+    let lat_b = borrow_nd_c::<f64>(py, target_lats_rad, "values", "float64")?;
+    let lon_b = borrow_nd_c::<f64>(py, target_lons_rad, "values", "float64")?;
     if lat_b.shape() != lon_b.shape() {
         return Err(PyValueError::new_err(format!(
             "target_lats_rad shape {:?} must match target_lons_rad shape {:?}",
@@ -3416,76 +3141,51 @@ fn healpix_interpolate_batch<'py>(
             lon_b.shape()
         )));
     }
-    let target_shape = lat_b.shape().to_vec();
+    let target_shape = lat_b.shape();
     let (lat_s, lon_s) = (lat_b.as_slice(), lon_b.as_slice());
 
-    if is_f32_ndarray(py, values) {
-        healpix_interpolate_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        healpix_interpolate_typed,
+        (
             py,
             values,
             source,
             lat_s,
             lon_s,
-            &target_shape,
-            interp_method,
-            "float32",
+            target_shape,
+            interp_method
         )
-    } else {
-        healpix_interpolate_typed::<f64>(
-            py,
-            values,
-            source,
-            lat_s,
-            lon_s,
-            &target_shape,
-            interp_method,
-            "float64",
-        )
-    }
+    )
 }
 
-fn healpix_to_healpix_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn healpix_to_healpix_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     source: HealpixGridSpec,
     target: HealpixGridSpec,
     method: HealpixInterpMethod,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let val_s = val_b.as_slice();
-    match *shape.as_slice() {
-        [np] => {
-            if np != source.npoints {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match source HEALPix npix {}",
-                    source.npoints
-                )));
-            }
-            let out = detach_scoped(py, || {
-                rs_healpix_to_healpix_batch(val_s, 1, source, target, method)
-            })
-            .map_err(error_to_py)?;
-            Ok(into_pyarray1(py, out))
-        }
-        [nf, np] => {
-            if np != source.npoints {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match source HEALPix npix {}",
-                    source.npoints
-                )));
-            }
-            let out = detach_scoped(py, || {
-                rs_healpix_to_healpix_batch(val_s, nf, source, target, method)
-            })
-            .map_err(error_to_py)?;
-            into_c_pyarray2(py, out, nf, target.npoints)
-        }
-        _ => Err(PyValueError::new_err(format!(
-            "healpix_to_healpix_batch expects 1D (npix,) or 2D (nfields, npix), got shape {shape:?}"
-        ))),
-    }
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        val_b.shape(),
+        source.npoints,
+        "source HEALPix npix",
+        "healpix_to_healpix_batch expects 1D (npix,) or 2D (nfields, npix)",
+    )?;
+    let nfields = nfields_opt.unwrap_or(1);
+    let out = detach_scoped(py, || {
+        rs_healpix_to_healpix_batch(val_s, nfields, source, target, method)
+    })
+    .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(
+        py,
+        out,
+        if nfields_opt.is_none() { 1 } else { 2 },
+        nfields,
+        target.npoints,
+    )
 }
 
 /// Interpolate HEALPix fields directly onto another HEALPix grid (`H<N1>` -> `H<N2>`).
@@ -3503,15 +3203,15 @@ fn healpix_to_healpix_batch<'py>(
     let source = parse_healpix_spec(source_nside, source_order)?;
     let target = parse_healpix_spec(target_nside, target_order)?;
     let interp_method = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
-    if is_f32_ndarray(py, values) {
-        healpix_to_healpix_typed::<f32>(py, values, source, target, interp_method, "float32")
-    } else {
-        healpix_to_healpix_typed::<f64>(py, values, source, target, interp_method, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        healpix_to_healpix_typed,
+        (py, values, source, target, interp_method)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn grid_to_healpix_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn grid_to_healpix_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     source_lats_rad: &[f64],
@@ -3519,50 +3219,11 @@ fn grid_to_healpix_typed<'py, T: Element + fullpos_core::FullposFloat>(
     target_hp: HealpixGridSpec,
     method: HealpixInterpMethod,
     polar_mode: PolarMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let val_s = val_b.as_slice();
-
-    let (source_grid, nfields, is_single) = if let Some(pl_obj) = source_pl.filter(|o| !o.is_none())
-    {
-        let pl_b = borrow_1d::<i32>(py, pl_obj, "int32")?;
-        let grid = SourceRowGrid::from_nloen_i32(pl_b.as_slice()).map_err(error_to_py)?;
-        match *shape.as_slice() {
-            [np] => {
-                grid.validate_field_len(np).map_err(error_to_py)?;
-                (grid, 1usize, true)
-            }
-            [nf, np] => {
-                grid.validate_field_len(np).map_err(error_to_py)?;
-                (grid, nf, false)
-            }
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "reduced grid_to_healpix_batch expects 1D (npoints,) or 2D (nfields, npoints), got shape {shape:?}"
-                )));
-            }
-        }
-    } else {
-        match *shape.as_slice() {
-            [nlat, nlon] => (
-                SourceRowGrid::from_nloen(vec![nlon; nlat]).map_err(error_to_py)?,
-                1usize,
-                true,
-            ),
-            [nf, nlat, nlon] => (
-                SourceRowGrid::from_nloen(vec![nlon; nlat]).map_err(error_to_py)?,
-                nf,
-                false,
-            ),
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "regular grid_to_healpix_batch expects 2D (nlat, nlon) or 3D (nfields, nlat, nlon), got shape {shape:?}"
-                )));
-            }
-        }
-    };
+    let (source_grid, nfields, is_single) =
+        parse_source_row_grid_and_nfields(py, val_b.shape(), source_pl, "grid_to_healpix_batch")?;
 
     if source_lats_rad.len() != source_grid.nlat {
         return Err(PyValueError::new_err(format!(
@@ -3584,11 +3245,13 @@ fn grid_to_healpix_typed<'py, T: Element + fullpos_core::FullposFloat>(
         )
     })
     .map_err(error_to_py)?;
-    if is_single {
-        Ok(into_pyarray1(py, out))
-    } else {
-        into_c_pyarray2(py, out, nfields, target_hp.npoints)
-    }
+    into_pyarray_1d_or_2d(
+        py,
+        out,
+        if is_single { 1 } else { 2 },
+        nfields,
+        target_hp.npoints,
+    )
 }
 
 /// Interpolate fields from a regular/reduced Gaussian or lat-lon grid onto a HEALPix grid.
@@ -3605,12 +3268,14 @@ fn grid_to_healpix_batch<'py>(
     method: &str,
     polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let lats_b = borrow_1d::<f64>(py, source_lats_rad, "float64")?;
+    let lats_b = borrow_1d::<f64>(py, source_lats_rad, "array", "float64")?;
     let target_hp = parse_healpix_spec(target_nside, target_order)?;
     let interp_method = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
     let pmode = PolarMode::parse(polar_mode).map_err(error_to_py)?;
-    if is_f32_ndarray(py, values) {
-        grid_to_healpix_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        grid_to_healpix_typed,
+        (
             py,
             values,
             lats_b.as_slice(),
@@ -3618,20 +3283,8 @@ fn grid_to_healpix_batch<'py>(
             target_hp,
             interp_method,
             pmode,
-            "float32",
         )
-    } else {
-        grid_to_healpix_typed::<f64>(
-            py,
-            values,
-            lats_b.as_slice(),
-            source_pl,
-            target_hp,
-            interp_method,
-            pmode,
-            "float64",
-        )
-    }
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3829,13 +3482,52 @@ fn apply_optional_mask_to_nan<T: fullpos_core::FullposFloat>(
     Some(masked)
 }
 
+#[allow(clippy::type_complexity)]
+fn borrow_src_tgt_coords<'py>(
+    py: Python<'py>,
+    src_lats_rad: &Bound<'py, PyAny>,
+    src_lons_rad: &Bound<'py, PyAny>,
+    tgt_lats_rad: &Bound<'py, PyAny>,
+    tgt_lons_rad: &Bound<'py, PyAny>,
+    separate_pair_errs: bool,
+) -> PyResult<(
+    Buf1D<'py, f64>,
+    Buf1D<'py, f64>,
+    Buf1D<'py, f64>,
+    Buf1D<'py, f64>,
+)> {
+    let s_lats = borrow_1d::<f64>(py, src_lats_rad, "array", "float64")?;
+    let s_lons = borrow_1d::<f64>(py, src_lons_rad, "array", "float64")?;
+    let t_lats = borrow_1d::<f64>(py, tgt_lats_rad, "array", "float64")?;
+    let t_lons = borrow_1d::<f64>(py, tgt_lons_rad, "array", "float64")?;
+    let n_src = s_lats.len();
+    let n_tgt = t_lats.len();
+    if separate_pair_errs {
+        if s_lons.len() != n_src {
+            return Err(PyValueError::new_err(
+                "src_lats_rad and src_lons_rad must have equal length",
+            ));
+        }
+        if t_lons.len() != n_tgt {
+            return Err(PyValueError::new_err(
+                "tgt_lats_rad and tgt_lons_rad must have equal length",
+            ));
+        }
+    } else if s_lons.len() != n_src || t_lons.len() != n_tgt {
+        return Err(PyValueError::new_err(
+            "source/target lat and lon arrays must have matching lengths",
+        ));
+    }
+    Ok((s_lats, s_lons, t_lats, t_lons))
+}
+
 fn borrow_optional_lsm_pair<'py>(
     py: Python<'py>,
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
     n_src: usize,
     n_tgt: usize,
-) -> PyResult<(Option<BorrowedBoolMask<'py>>, Option<BorrowedBoolMask<'py>>)> {
+) -> PyResult<(Option<BufBoolMask<'py>>, Option<BufBoolMask<'py>>)> {
     let s = borrow_optional_bool_mask_1d(py, src_lsm, n_src, "src_lsm")?;
     let t = borrow_optional_bool_mask_1d(py, tgt_lsm, n_tgt, "tgt_lsm")?;
     if s.is_some() != t.is_some() {
@@ -3847,7 +3539,7 @@ fn borrow_optional_lsm_pair<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn knn_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn knn_interpolate_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_lats: &[f64],
@@ -3861,86 +3553,64 @@ fn knn_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
     lsm_adjustment: f64,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: MissingValueMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let n_src = src_lats.len();
     let n_tgt = tgt_lats.len();
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let val_s = val_b.as_slice();
-
-    match *shape.as_slice() {
-        [np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match src_lats_rad length {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                let lsm_cfg = match (src_lsm, tgt_lsm) {
-                    (Some(s), Some(t)) => Some(LsmWeightConfig {
-                        src_lsm: s.to_vec(),
-                        tgt_lsm: t.to_vec(),
-                        adjustment: lsm_adjustment,
-                    }),
-                    _ => None,
-                };
-                rs_apply_knn_single(
-                    val_s,
-                    src_lats,
-                    src_lons,
-                    tgt_lats,
-                    tgt_lons,
-                    pick,
-                    weighting,
-                    lsm_cfg.as_ref(),
-                    mask_s,
-                    missing_mode,
-                )
-            })
-            .map_err(error_to_py)?;
-            Ok(into_pyarray1(py, out))
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        val_b.shape(),
+        n_src,
+        "src_lats_rad length",
+        "knn_interpolate_batch expects 1D (n_src,) or 2D (nfields, n_src)",
+    )?;
+    let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
+    let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
+    let out = detach_scoped(py, || {
+        let lsm_cfg = match (src_lsm, tgt_lsm) {
+            (Some(s), Some(t)) => Some(LsmWeightConfig {
+                src_lsm: s.to_vec(),
+                tgt_lsm: t.to_vec(),
+                adjustment: lsm_adjustment,
+            }),
+            _ => None,
+        };
+        match nfields_opt {
+            None => rs_apply_knn_single(
+                val_s,
+                src_lats,
+                src_lons,
+                tgt_lats,
+                tgt_lons,
+                pick,
+                weighting,
+                lsm_cfg.as_ref(),
+                mask_s,
+                missing_mode,
+            ),
+            Some(nf) => rs_apply_knn_batch(
+                val_s,
+                nf,
+                src_lats,
+                src_lons,
+                tgt_lats,
+                tgt_lons,
+                pick,
+                weighting,
+                lsm_cfg.as_ref(),
+                mask_s,
+                missing_mode,
+            ),
         }
-        [nf, np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match src_lats_rad length {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                let lsm_cfg = match (src_lsm, tgt_lsm) {
-                    (Some(s), Some(t)) => Some(LsmWeightConfig {
-                        src_lsm: s.to_vec(),
-                        tgt_lsm: t.to_vec(),
-                        adjustment: lsm_adjustment,
-                    }),
-                    _ => None,
-                };
-                rs_apply_knn_batch(
-                    val_s,
-                    nf,
-                    src_lats,
-                    src_lons,
-                    tgt_lats,
-                    tgt_lons,
-                    pick,
-                    weighting,
-                    lsm_cfg.as_ref(),
-                    mask_s,
-                    missing_mode,
-                )
-            })
-            .map_err(error_to_py)?;
-            into_c_pyarray2(py, out, nf, n_tgt)
-        }
-        _ => Err(PyValueError::new_err(format!(
-            "knn_interpolate_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
-        ))),
-    }
+    })
+    .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(
+        py,
+        out,
+        if nfields_opt.is_none() { 1 } else { 2 },
+        nfields_opt.unwrap_or(1),
+        n_tgt,
+    )
 }
 
 /// ECMWF `MIR 1.30.2` K-Nearest Neighbors interpolation with 6 pickers, 11 distance weightings,
@@ -3989,22 +3659,16 @@ fn knn_interpolate_batch<'py>(
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
-    let n_src = s_lats_b.as_slice().len();
-    let n_tgt = t_lats_b.as_slice().len();
-    if s_lons_b.as_slice().len() != n_src {
-        return Err(PyValueError::new_err(
-            "src_lats_rad and src_lons_rad must have equal length",
-        ));
-    }
-    if t_lons_b.as_slice().len() != n_tgt {
-        return Err(PyValueError::new_err(
-            "tgt_lats_rad and tgt_lons_rad must have equal length",
-        ));
-    }
+    let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
+        py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        true,
+    )?;
+    let n_src = s_lats_b.len();
+    let n_tgt = t_lats_b.len();
 
     let pick_enum = parse_knn_pick(pick, k, radius_m)?;
     let weight_enum = parse_distance_weighting(
@@ -4017,8 +3681,10 @@ fn knn_interpolate_batch<'py>(
     let miss_enum = parse_missing_value_mode(missing_mode)?;
     let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
 
-    if is_f32_ndarray(py, values) {
-        knn_interpolate_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        knn_interpolate_typed,
+        (
             py,
             values,
             s_lats_b.as_slice(),
@@ -4027,35 +3693,17 @@ fn knn_interpolate_batch<'py>(
             t_lons_b.as_slice(),
             pick_enum,
             weight_enum,
-            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            s_lsm_b.as_ref().map(BufBoolMask::as_slice),
+            t_lsm_b.as_ref().map(BufBoolMask::as_slice),
             lsm_adjustment,
             src_mask,
             miss_enum,
-            "float32",
         )
-    } else {
-        knn_interpolate_typed::<f64>(
-            py,
-            values,
-            s_lats_b.as_slice(),
-            s_lons_b.as_slice(),
-            t_lats_b.as_slice(),
-            t_lons_b.as_slice(),
-            pick_enum,
-            weight_enum,
-            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            lsm_adjustment,
-            src_mask,
-            miss_enum,
-            "float64",
-        )
-    }
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn restructure_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn restructure_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_lats: &[f64],
@@ -4065,66 +3713,50 @@ fn restructure_typed<'py, T: Element + fullpos_core::FullposFloat>(
     max_distance_m: Option<f64>,
     src_mask: Option<&Bound<'py, PyAny>>,
     fill_value: f64,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let n_src = src_lats.len();
     let n_tgt = tgt_lats.len();
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let val_s = val_b.as_slice();
-
-    match *shape.as_slice() {
-        [np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match src_lats_rad length {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                rs_apply_restructure_single(
-                    val_s,
-                    src_lats,
-                    src_lons,
-                    tgt_lats,
-                    tgt_lons,
-                    max_distance_m,
-                    mask_s,
-                    fill_value,
-                )
-            })
-            .map_err(error_to_py)?;
-            Ok(into_pyarray1(py, out))
-        }
-        [nf, np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match src_lats_rad length {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                rs_apply_restructure_batch(
-                    val_s,
-                    nf,
-                    src_lats,
-                    src_lons,
-                    tgt_lats,
-                    tgt_lons,
-                    max_distance_m,
-                    mask_s,
-                    fill_value,
-                )
-            })
-            .map_err(error_to_py)?;
-            into_c_pyarray2(py, out, nf, n_tgt)
-        }
-        _ => Err(PyValueError::new_err(format!(
-            "restructure_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
-        ))),
-    }
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        val_b.shape(),
+        n_src,
+        "src_lats_rad length",
+        "restructure_batch expects 1D (n_src,) or 2D (nfields, n_src)",
+    )?;
+    let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
+    let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
+    let out = detach_scoped(py, || match nfields_opt {
+        None => rs_apply_restructure_single(
+            val_s,
+            src_lats,
+            src_lons,
+            tgt_lats,
+            tgt_lons,
+            max_distance_m,
+            mask_s,
+            fill_value,
+        ),
+        Some(nf) => rs_apply_restructure_batch(
+            val_s,
+            nf,
+            src_lats,
+            src_lons,
+            tgt_lats,
+            tgt_lons,
+            max_distance_m,
+            mask_s,
+            fill_value,
+        ),
+    })
+    .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(
+        py,
+        out,
+        if nfields_opt.is_none() { 1 } else { 2 },
+        nfields_opt.unwrap_or(1),
+        n_tgt,
+    )
 }
 
 /// ECMWF `MIR#102` `Restructure`: inverse nearest-target placement for sparse observations / swaths.
@@ -4152,22 +3784,18 @@ fn restructure_batch<'py>(
     src_mask: Option<&Bound<'py, PyAny>>,
     fill_value: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
-    if s_lats_b.as_slice().len() != s_lons_b.as_slice().len() {
-        return Err(PyValueError::new_err(
-            "src_lats_rad and src_lons_rad must have equal length",
-        ));
-    }
-    if t_lats_b.as_slice().len() != t_lons_b.as_slice().len() {
-        return Err(PyValueError::new_err(
-            "tgt_lats_rad and tgt_lons_rad must have equal length",
-        ));
-    }
-    if is_f32_ndarray(py, values) {
-        restructure_typed::<f32>(
+    let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
+        py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        true,
+    )?;
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        restructure_typed,
+        (
             py,
             values,
             s_lats_b.as_slice(),
@@ -4177,22 +3805,8 @@ fn restructure_batch<'py>(
             max_distance_m,
             src_mask,
             fill_value,
-            "float32",
         )
-    } else {
-        restructure_typed::<f64>(
-            py,
-            values,
-            s_lats_b.as_slice(),
-            s_lons_b.as_slice(),
-            t_lats_b.as_slice(),
-            t_lons_b.as_slice(),
-            max_distance_m,
-            src_mask,
-            fill_value,
-            "float64",
-        )
-    }
+    )
 }
 
 fn build_voronoi_config(
@@ -4226,8 +3840,72 @@ fn build_voronoi_config(
     cfg
 }
 
+struct VoronoiPrepared<'py> {
+    s_lats: Buf1D<'py, f64>,
+    s_lons: Buf1D<'py, f64>,
+    t_lats: Buf1D<'py, f64>,
+    t_lons: Buf1D<'py, f64>,
+    weights: Option<Buf1D<'py, f64>>,
+    s_lsm: Option<BufBoolMask<'py>>,
+    t_lsm: Option<BufBoolMask<'py>>,
+    cfg: VoronoiConfig,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn prepare_voronoi_inputs<'py>(
+    py: Python<'py>,
+    src_lats_rad: &Bound<'py, PyAny>,
+    src_lons_rad: &Bound<'py, PyAny>,
+    tgt_lats_rad: &Bound<'py, PyAny>,
+    tgt_lons_rad: &Bound<'py, PyAny>,
+    src_areas: Option<&Bound<'py, PyAny>>,
+    src_weights: Option<&Bound<'py, PyAny>>,
+    src_lsm: Option<&Bound<'py, PyAny>>,
+    tgt_lsm: Option<&Bound<'py, PyAny>>,
+    max_distance_m: Option<f64>,
+    fill_unassigned_nearest: Option<bool>,
+    mir_tie_tolerance_m: Option<f64>,
+    lsm_weight_adjustment: Option<f64>,
+    disambiguate_max: Option<bool>,
+    mir_default: bool,
+) -> PyResult<VoronoiPrepared<'py>> {
+    let (s_lats, s_lons, t_lats, t_lons) = borrow_src_tgt_coords(
+        py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        false,
+    )?;
+    let n_src = s_lats.len();
+    let n_tgt = t_lats.len();
+    let weights_obj = src_weights
+        .filter(|o| !o.is_none())
+        .or_else(|| src_areas.filter(|o| !o.is_none()));
+    let weights = extract_opt_1d_f64(py, weights_obj, "array")?;
+    let (s_lsm, t_lsm) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
+    let cfg = build_voronoi_config(
+        max_distance_m,
+        fill_unassigned_nearest,
+        mir_tie_tolerance_m,
+        lsm_weight_adjustment,
+        disambiguate_max,
+        mir_default,
+    );
+    Ok(VoronoiPrepared {
+        s_lats,
+        s_lons,
+        t_lats,
+        t_lons,
+        weights,
+        s_lsm,
+        t_lsm,
+        cfg,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn voronoi_dispatch_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_lats: &[f64],
@@ -4241,105 +3919,86 @@ fn voronoi_dispatch_typed<'py, T: Element + fullpos_core::FullposFloat>(
     config: &VoronoiConfig,
     stat: Option<VoronoiStat>,
     missing_mode: MissingValueMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let n_src = src_lats.len();
     let n_tgt = tgt_lats.len();
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let val_s = val_b.as_slice();
-
-    match *shape.as_slice() {
-        [np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match src_lats_rad length {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
-                let input = masked.as_deref().unwrap_or(val_s);
-                match stat {
-                    Some(st) => rs_apply_voronoi_stats_single_with_mode(
-                        input,
-                        src_lats,
-                        src_lons,
-                        tgt_lats,
-                        tgt_lons,
-                        src_weights,
-                        src_lsm,
-                        tgt_lsm,
-                        config,
-                        st,
-                        missing_mode,
-                    ),
-                    None => rs_apply_voronoi_single_with_mode(
-                        input,
-                        src_lats,
-                        src_lons,
-                        tgt_lats,
-                        tgt_lons,
-                        src_weights,
-                        src_lsm,
-                        tgt_lsm,
-                        config,
-                        missing_mode,
-                    ),
-                }
-            })
-            .map_err(error_to_py)?;
-            Ok(into_pyarray1(py, out))
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        val_b.shape(),
+        n_src,
+        "src_lats_rad length",
+        "voronoi expects 1D (n_src,) or 2D (nfields, n_src)",
+    )?;
+    let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
+    let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
+    let nf = nfields_opt.unwrap_or(1);
+    let out = detach_scoped(py, || {
+        let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
+        let input = masked.as_deref().unwrap_or(val_s);
+        match (nfields_opt, stat) {
+            (None, Some(st)) => rs_apply_voronoi_stats_single_with_mode(
+                input,
+                src_lats,
+                src_lons,
+                tgt_lats,
+                tgt_lons,
+                src_weights,
+                src_lsm,
+                tgt_lsm,
+                config,
+                st,
+                missing_mode,
+            ),
+            (None, None) => rs_apply_voronoi_single_with_mode(
+                input,
+                src_lats,
+                src_lons,
+                tgt_lats,
+                tgt_lons,
+                src_weights,
+                src_lsm,
+                tgt_lsm,
+                config,
+                missing_mode,
+            ),
+            (Some(nf), Some(st)) => rs_apply_voronoi_stats_batch_with_mode(
+                input,
+                nf,
+                src_lats,
+                src_lons,
+                tgt_lats,
+                tgt_lons,
+                src_weights,
+                src_lsm,
+                tgt_lsm,
+                config,
+                st,
+                missing_mode,
+            ),
+            (Some(nf), None) => rs_apply_voronoi_batch_with_mode(
+                input,
+                nf,
+                src_lats,
+                src_lons,
+                tgt_lats,
+                tgt_lons,
+                src_weights,
+                src_lsm,
+                tgt_lsm,
+                config,
+                missing_mode,
+            ),
         }
-        [nf, np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match src_lats_rad length {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
-                let input = masked.as_deref().unwrap_or(val_s);
-                match stat {
-                    Some(st) => rs_apply_voronoi_stats_batch_with_mode(
-                        input,
-                        nf,
-                        src_lats,
-                        src_lons,
-                        tgt_lats,
-                        tgt_lons,
-                        src_weights,
-                        src_lsm,
-                        tgt_lsm,
-                        config,
-                        st,
-                        missing_mode,
-                    ),
-                    None => rs_apply_voronoi_batch_with_mode(
-                        input,
-                        nf,
-                        src_lats,
-                        src_lons,
-                        tgt_lats,
-                        tgt_lons,
-                        src_weights,
-                        src_lsm,
-                        tgt_lsm,
-                        config,
-                        missing_mode,
-                    ),
-                }
-            })
-            .map_err(error_to_py)?;
-            into_c_pyarray2(py, out, nf, n_tgt)
-        }
-        _ => Err(PyValueError::new_err(format!(
-            "voronoi expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
-        ))),
-    }
+    })
+    .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(
+        py,
+        out,
+        if nfields_opt.is_none() { 1 } else { 2 },
+        nf,
+        n_tgt,
+    )
 }
 
 /// ECMWF `MIR 1.30.2` `VoronoiMethod` source-to-target cell aggregation (`WeightedMean` / `Mean`).
@@ -4386,69 +4045,42 @@ fn voronoi_interpolate_batch<'py>(
     mir_default: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let miss_enum = parse_missing_value_mode(missing_mode)?;
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
-    let n_src = s_lats_b.as_slice().len();
-    let n_tgt = t_lats_b.as_slice().len();
-    if s_lons_b.as_slice().len() != n_src || t_lons_b.as_slice().len() != n_tgt {
-        return Err(PyValueError::new_err(
-            "source/target lat and lon arrays must have matching lengths",
-        ));
-    }
-    let weights_obj = src_weights
-        .filter(|o| !o.is_none())
-        .or_else(|| src_areas.filter(|o| !o.is_none()));
-    let weights_b = match weights_obj {
-        Some(obj) => Some(borrow_1d::<f64>(py, obj, "float64")?),
-        None => None,
-    };
-    let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
-    let cfg = build_voronoi_config(
+    let prep = prepare_voronoi_inputs(
+        py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        src_areas,
+        src_weights,
+        src_lsm,
+        tgt_lsm,
         max_distance_m,
         fill_unassigned_nearest,
         mir_tie_tolerance_m,
         lsm_weight_adjustment,
         disambiguate_max,
         mir_default,
-    );
-
-    if is_f32_ndarray(py, values) {
-        voronoi_dispatch_typed::<f32>(
+    )?;
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        voronoi_dispatch_typed,
+        (
             py,
             values,
-            s_lats_b.as_slice(),
-            s_lons_b.as_slice(),
-            t_lats_b.as_slice(),
-            t_lons_b.as_slice(),
-            weights_b.as_ref().map(Borrowed1D::as_slice),
-            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            prep.s_lats.as_slice(),
+            prep.s_lons.as_slice(),
+            prep.t_lats.as_slice(),
+            prep.t_lons.as_slice(),
+            prep.weights.as_ref().map(Buf1D::as_slice),
+            prep.s_lsm.as_ref().map(BufBoolMask::as_slice),
+            prep.t_lsm.as_ref().map(BufBoolMask::as_slice),
             src_mask,
-            &cfg,
+            &prep.cfg,
             None,
             miss_enum,
-            "float32",
         )
-    } else {
-        voronoi_dispatch_typed::<f64>(
-            py,
-            values,
-            s_lats_b.as_slice(),
-            s_lons_b.as_slice(),
-            t_lats_b.as_slice(),
-            t_lons_b.as_slice(),
-            weights_b.as_ref().map(Borrowed1D::as_slice),
-            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            src_mask,
-            &cfg,
-            None,
-            miss_enum,
-            "float64",
-        )
-    }
+    )
 }
 
 /// ECMWF `MIR 1.30.2` `VoronoiStatistics`: all 13 cell-level statistical reductions.
@@ -4498,69 +4130,42 @@ fn voronoi_stats_batch<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let miss_enum = parse_missing_value_mode(missing_mode)?;
     let parsed_stat = VoronoiStat::parse(stat).map_err(error_to_py)?;
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
-    let n_src = s_lats_b.as_slice().len();
-    let n_tgt = t_lats_b.as_slice().len();
-    if s_lons_b.as_slice().len() != n_src || t_lons_b.as_slice().len() != n_tgt {
-        return Err(PyValueError::new_err(
-            "source/target lat and lon arrays must have matching lengths",
-        ));
-    }
-    let weights_obj = src_weights
-        .filter(|o| !o.is_none())
-        .or_else(|| src_areas.filter(|o| !o.is_none()));
-    let weights_b = match weights_obj {
-        Some(obj) => Some(borrow_1d::<f64>(py, obj, "float64")?),
-        None => None,
-    };
-    let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
-    let cfg = build_voronoi_config(
+    let prep = prepare_voronoi_inputs(
+        py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        src_areas,
+        src_weights,
+        src_lsm,
+        tgt_lsm,
         max_distance_m,
         fill_unassigned_nearest,
         mir_tie_tolerance_m,
         lsm_weight_adjustment,
         disambiguate_max,
         mir_default,
-    );
-
-    if is_f32_ndarray(py, values) {
-        voronoi_dispatch_typed::<f32>(
+    )?;
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        voronoi_dispatch_typed,
+        (
             py,
             values,
-            s_lats_b.as_slice(),
-            s_lons_b.as_slice(),
-            t_lats_b.as_slice(),
-            t_lons_b.as_slice(),
-            weights_b.as_ref().map(Borrowed1D::as_slice),
-            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            prep.s_lats.as_slice(),
+            prep.s_lons.as_slice(),
+            prep.t_lats.as_slice(),
+            prep.t_lons.as_slice(),
+            prep.weights.as_ref().map(Buf1D::as_slice),
+            prep.s_lsm.as_ref().map(BufBoolMask::as_slice),
+            prep.t_lsm.as_ref().map(BufBoolMask::as_slice),
             src_mask,
-            &cfg,
+            &prep.cfg,
             Some(parsed_stat),
             miss_enum,
-            "float32",
         )
-    } else {
-        voronoi_dispatch_typed::<f64>(
-            py,
-            values,
-            s_lats_b.as_slice(),
-            s_lons_b.as_slice(),
-            t_lats_b.as_slice(),
-            t_lons_b.as_slice(),
-            weights_b.as_ref().map(Borrowed1D::as_slice),
-            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            src_mask,
-            &cfg,
-            Some(parsed_stat),
-            miss_enum,
-            "float64",
-        )
-    }
+    )
 }
 
 #[inline]
@@ -5454,8 +5059,94 @@ fn get_or_build_py_fe_plan(
     Ok(plan)
 }
 
+struct FePrepared<'py> {
+    s_lats: Buf1D<'py, f64>,
+    s_lons: Buf1D<'py, f64>,
+    t_lats: Buf1D<'py, f64>,
+    t_lons: Buf1D<'py, f64>,
+    mesh_spec: BorrowedFeMeshSpec<'py>,
+    s_lsm: Option<BufBoolMask<'py>>,
+    t_lsm: Option<BufBoolMask<'py>>,
+    options: FeOptions,
+    eps: f64,
+    max_attempts: usize,
+    quad_iters: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn fe_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn prepare_fe_inputs<'py>(
+    py: Python<'py>,
+    src_lats_rad: &Bound<'py, PyAny>,
+    src_lons_rad: &Bound<'py, PyAny>,
+    tgt_lats_rad: &Bound<'py, PyAny>,
+    tgt_lons_rad: &Bound<'py, PyAny>,
+    triangles: Option<&Bound<'py, PyAny>>,
+    quads: Option<&Bound<'py, PyAny>>,
+    cell_offsets: Option<&Bound<'py, PyAny>>,
+    cell_vertices: Option<&Bound<'py, PyAny>>,
+    ny: Option<usize>,
+    nx: Option<usize>,
+    periodic_x: bool,
+    tripolar_north: bool,
+    src_lsm: Option<&Bound<'py, PyAny>>,
+    tgt_lsm: Option<&Bound<'py, PyAny>>,
+    quad_mode: &str,
+    projection_fail: &str,
+    missing_mode: &str,
+    lsm_weight_adjustment: f64,
+    validate_mesh: bool,
+    epsilon: Option<&Bound<'py, PyAny>>,
+    max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
+    quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
+) -> PyResult<FePrepared<'py>> {
+    let (eps, max_attempts, quad_iters) =
+        resolve_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
+    let (s_lats, s_lons, t_lats, t_lons) = borrow_src_tgt_coords(
+        py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        false,
+    )?;
+    let n_src = s_lats.len();
+    let n_tgt = t_lats.len();
+    let mesh_spec = borrow_fe_mesh_spec(
+        py,
+        triangles,
+        quads,
+        cell_offsets,
+        cell_vertices,
+        ny,
+        nx,
+        periodic_x,
+        tripolar_north,
+    )?;
+    let (s_lsm, t_lsm) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
+    let options = FeOptions {
+        quad_mode: parse_fe_quad_mode(quad_mode)?,
+        projection_fail: parse_fe_projection_fail(projection_fail)?,
+        missing_mode: parse_missing_value_mode(missing_mode)?,
+        lsm_weight_adjustment,
+        validate_mesh,
+    };
+    Ok(FePrepared {
+        s_lats,
+        s_lons,
+        t_lats,
+        t_lons,
+        mesh_spec,
+        s_lsm,
+        t_lsm,
+        options,
+        eps,
+        max_attempts,
+        quad_iters,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fe_interpolate_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_lats: &[f64],
@@ -5470,84 +5161,60 @@ fn fe_interpolate_typed<'py, T: Element + fullpos_core::FullposFloat>(
     epsilon: f64,
     max_epsilon_attempts: usize,
     quad_newton_max_iters: usize,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let n_src = src_lats.len();
     let n_tgt = tgt_lats.len();
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
-    let shape = val_b.shape().to_vec();
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let val_s = val_b.as_slice();
-
-    match *shape.as_slice() {
-        [np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values length {np} does not match src_lats_rad length {n_src}"
-                )));
-            }
-            let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                let plan = get_or_build_py_fe_plan(
-                    src_lats,
-                    src_lons,
-                    tgt_lats,
-                    tgt_lons,
-                    mesh_spec,
-                    src_lsm,
-                    tgt_lsm,
-                    options,
-                    epsilon,
-                    max_epsilon_attempts,
-                    quad_newton_max_iters,
-                )?;
-                let masked = apply_optional_mask_to_nan(val_s, 1, n_src, mask_s);
-                let input = masked.as_deref().unwrap_or(val_s);
+    let nfields_opt = validate_1d_or_2d_src_shape(
+        val_b.shape(),
+        n_src,
+        "src_lats_rad length",
+        "fe_interpolate_batch expects 1D (n_src,) or 2D (nfields, n_src)",
+    )?;
+    let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
+    let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
+    let nf = nfields_opt.unwrap_or(1);
+    let out = detach_scoped(py, || {
+        let plan = get_or_build_py_fe_plan(
+            src_lats,
+            src_lons,
+            tgt_lats,
+            tgt_lons,
+            mesh_spec,
+            src_lsm,
+            tgt_lsm,
+            options,
+            epsilon,
+            max_epsilon_attempts,
+            quad_newton_max_iters,
+        )?;
+        let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
+        let input = masked.as_deref().unwrap_or(val_s);
+        match nfields_opt {
+            None => {
                 let mut out = vec![T::ZERO; plan.n_tgt()];
                 plan.apply_single_into_with_mode(input, &mut out, options.missing_mode)?;
                 Ok::<Vec<T>, FullposError>(out)
-            })
-            .map_err(error_to_py)?;
-            Ok(into_pyarray1(py, out))
-        }
-        [nf, np] => {
-            if np != n_src {
-                return Err(PyValueError::new_err(format!(
-                    "values shape ({nf}, {np}) does not match src_lats_rad length {n_src}"
-                )));
             }
-            let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nf, n_src)?;
-            let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-            let out = detach_scoped(py, || {
-                let plan = get_or_build_py_fe_plan(
-                    src_lats,
-                    src_lons,
-                    tgt_lats,
-                    tgt_lons,
-                    mesh_spec,
-                    src_lsm,
-                    tgt_lsm,
-                    options,
-                    epsilon,
-                    max_epsilon_attempts,
-                    quad_newton_max_iters,
-                )?;
-                let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
-                let input = masked.as_deref().unwrap_or(val_s);
+            Some(nf) => {
                 let total = nf.checked_mul(plan.n_tgt()).ok_or_else(|| {
                     FullposError::InvalidArgument("FE output batch size overflow".into())
                 })?;
                 let mut out = vec![T::ZERO; total];
                 plan.apply_batch_into_with_mode(input, nf, &mut out, options.missing_mode)?;
                 Ok::<Vec<T>, FullposError>(out)
-            })
-            .map_err(error_to_py)?;
-            into_c_pyarray2(py, out, nf, n_tgt)
+            }
         }
-        _ => Err(PyValueError::new_err(format!(
-            "fe_interpolate_batch expects 1D (n_src,) or 2D (nfields, n_src), got shape {shape:?}"
-        ))),
-    }
+    })
+    .map_err(error_to_py)?;
+    into_pyarray_1d_or_2d(
+        py,
+        out,
+        if nfields_opt.is_none() { 1 } else { 2 },
+        nf,
+        n_tgt,
+    )
 }
 
 /// ECMWF `MIR 1.30.2` `FiniteElement` interpolation for unstructured triangle/quad meshes and
@@ -5608,21 +5275,12 @@ fn fe_interpolate_batch<'py>(
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
     quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (eps, max_attempts, quad_iters) =
-        resolve_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
-    let n_src = s_lats_b.as_slice().len();
-    let n_tgt = t_lats_b.as_slice().len();
-    if s_lons_b.as_slice().len() != n_src || t_lons_b.as_slice().len() != n_tgt {
-        return Err(PyValueError::new_err(
-            "source/target lat and lon arrays must have matching lengths",
-        ));
-    }
-    let mesh_spec_b = borrow_fe_mesh_spec(
+    let prep = prepare_fe_inputs(
         py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
         triangles,
         quads,
         cell_offsets,
@@ -5631,53 +5289,38 @@ fn fe_interpolate_batch<'py>(
         nx,
         periodic_x,
         tripolar_north,
-    )?;
-    let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
-    let options = FeOptions {
-        quad_mode: parse_fe_quad_mode(quad_mode)?,
-        projection_fail: parse_fe_projection_fail(projection_fail)?,
-        missing_mode: parse_missing_value_mode(missing_mode)?,
+        src_lsm,
+        tgt_lsm,
+        quad_mode,
+        projection_fail,
+        missing_mode,
         lsm_weight_adjustment,
         validate_mesh,
-    };
+        epsilon,
+        max_epsilon_attempts,
+        quad_newton_max_iters,
+    )?;
 
-    if is_f32_ndarray(py, values) {
-        fe_interpolate_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        fe_interpolate_typed,
+        (
             py,
             values,
-            s_lats_b.as_slice(),
-            s_lons_b.as_slice(),
-            t_lats_b.as_slice(),
-            t_lons_b.as_slice(),
-            mesh_spec_b.as_ref(),
-            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
+            prep.s_lats.as_slice(),
+            prep.s_lons.as_slice(),
+            prep.t_lats.as_slice(),
+            prep.t_lons.as_slice(),
+            prep.mesh_spec.as_ref(),
+            prep.s_lsm.as_ref().map(BufBoolMask::as_slice),
+            prep.t_lsm.as_ref().map(BufBoolMask::as_slice),
             src_mask,
-            options,
-            eps,
-            max_attempts,
-            quad_iters,
-            "float32",
+            prep.options,
+            prep.eps,
+            prep.max_attempts,
+            prep.quad_iters,
         )
-    } else {
-        fe_interpolate_typed::<f64>(
-            py,
-            values,
-            s_lats_b.as_slice(),
-            s_lons_b.as_slice(),
-            t_lats_b.as_slice(),
-            t_lons_b.as_slice(),
-            mesh_spec_b.as_ref(),
-            s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice),
-            src_mask,
-            options,
-            eps,
-            max_attempts,
-            quad_iters,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Compute `MIR 1.30.2` `CalculateCellLongestDiagonal` [meters] on a triangle/quad/curvilinear mesh.
@@ -5709,8 +5352,8 @@ fn fe_longest_diagonal<'py>(
     periodic_x: bool,
     tripolar_north: bool,
 ) -> PyResult<f64> {
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
+    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "array", "float64")?;
+    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "array", "float64")?;
     if s_lats_b.as_slice().len() != s_lons_b.as_slice().len() {
         return Err(PyValueError::new_err(
             "src_lats_rad and src_lons_rad must have equal length",
@@ -5752,7 +5395,7 @@ fn csr_to_py_tuple<'py>(py: Python<'py>, csr: CsrWeights) -> PyResult<Bound<'py,
     )
 }
 
-fn csr_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn csr_apply_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     row_ptr: &[u64],
@@ -5761,15 +5404,14 @@ fn csr_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
     n_src: usize,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: MissingValueMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ndim: usize = values.getattr("ndim")?.extract()?;
     let n_tgt = row_ptr.len().saturating_sub(1);
     if ndim == 1 {
-        let vals_b = borrow_1d::<T>(py, values, dtype_name)?;
+        let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
         let vals = vals_b.as_slice();
         let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
-        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let out = detach_scoped(py, || {
             rs_apply_csr_batch(
                 row_ptr,
@@ -5785,15 +5427,15 @@ fn csr_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
         .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     } else if ndim == 2 {
-        let vals_b = borrow_2d_c::<T>(py, values, dtype_name)?;
+        let vals_b = borrow_2d_c::<T>(py, values, "array", T::DTYPE_NAME)?;
         let (nfields, cols) = vals_b.shape();
         if cols != n_src {
             return Err(PyValueError::new_err(format!(
                 "expected trailing source dimension {n_src}, got {cols}"
             )));
         }
-        let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src)?;
-        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src, "source_mask")?;
+        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let vals = vals_b.as_slice();
         let out = detach_scoped(py, || {
             rs_apply_csr_batch(
@@ -5831,12 +5473,14 @@ fn csr_apply_batch<'py>(
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let rp_b = borrow_1d::<u64>(py, row_ptr, "uint64")?;
-    let ci_b = borrow_1d::<u32>(py, col_idx, "uint32")?;
-    let w_b = borrow_1d::<f64>(py, weights, "float64")?;
+    let rp_b = borrow_1d::<u64>(py, row_ptr, "array", "uint64")?;
+    let ci_b = borrow_1d::<u32>(py, col_idx, "array", "uint32")?;
+    let w_b = borrow_1d::<f64>(py, weights, "array", "float64")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
-    if is_f32_ndarray(py, values) {
-        csr_apply_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        csr_apply_typed,
+        (
             py,
             values,
             rp_b.as_slice(),
@@ -5845,46 +5489,8 @@ fn csr_apply_batch<'py>(
             n_src,
             src_mask,
             miss_enum,
-            "float32",
         )
-    } else {
-        csr_apply_typed::<f64>(
-            py,
-            values,
-            rp_b.as_slice(),
-            ci_b.as_slice(),
-            w_b.as_slice(),
-            n_src,
-            src_mask,
-            miss_enum,
-            "float64",
-        )
-    }
-}
-
-fn borrow_mut_c_array<'py, T: Element>(
-    out: &Bound<'py, PyAny>,
-    dtype_name: &str,
-    name: &str,
-    expected_len: usize,
-) -> PyResult<numpy::PyReadwriteArrayDyn<'py, T>> {
-    let arr = out.cast::<PyArrayDyn<T>>().map_err(|_| {
-        PyValueError::new_err(format!("{name} must be a {dtype_name} NumPy ndarray"))
-    })?;
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{name} buffer must be C-contiguous"
-        )));
-    }
-    let len = arr.len();
-    if len != expected_len {
-        return Err(PyValueError::new_err(format!(
-            "{name} has {len} elements, expected {expected_len}"
-        )));
-    }
-    arr.try_readwrite().map_err(|e| {
-        PyValueError::new_err(format!("{name} buffer must be writable and unaliased: {e}"))
-    })
+    )
 }
 
 #[cold]
@@ -6272,7 +5878,7 @@ fn apply_csr_into_slice<T: FullposFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn csr_apply_into_typed<'py, T: Element + FullposFloat>(
+fn csr_apply_into_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     row_ptr: &[u64],
@@ -6282,12 +5888,11 @@ fn csr_apply_into_typed<'py, T: Element + FullposFloat>(
     out: &Bound<'py, PyAny>,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: MissingValueMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ndim: usize = values.getattr("ndim")?.extract()?;
     let n_tgt = row_ptr.len().saturating_sub(1);
     if ndim == 1 {
-        let vals_b = borrow_1d::<T>(py, values, dtype_name)?;
+        let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
         let vals = vals_b.as_slice();
         if vals.len() != n_src {
             return Err(PyValueError::new_err(format!(
@@ -6296,8 +5901,8 @@ fn csr_apply_into_typed<'py, T: Element + FullposFloat>(
             )));
         }
         let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
-        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
-        let mut out_rw = borrow_mut_c_array::<T>(out, dtype_name, "out", n_tgt)?;
+        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
+        let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", n_tgt)?;
         let out_slice = out_rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
@@ -6317,7 +5922,7 @@ fn csr_apply_into_typed<'py, T: Element + FullposFloat>(
         .map_err(error_to_py)?;
         Ok(out.clone())
     } else if ndim == 2 {
-        let vals_b = borrow_2d_c::<T>(py, values, dtype_name)?;
+        let vals_b = borrow_2d_c::<T>(py, values, "array", T::DTYPE_NAME)?;
         let (nfields, cols) = vals_b.shape();
         if nfields == 0 {
             return Err(PyValueError::new_err(
@@ -6329,13 +5934,13 @@ fn csr_apply_into_typed<'py, T: Element + FullposFloat>(
                 "expected trailing source dimension {n_src}, got {cols}"
             )));
         }
-        let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src)?;
-        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src, "source_mask")?;
+        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let vals = vals_b.as_slice();
         let expected_out = nfields
             .checked_mul(n_tgt)
             .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
-        let mut out_rw = borrow_mut_c_array::<T>(out, dtype_name, "out", expected_out)?;
+        let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", expected_out)?;
         let out_slice = out_rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
@@ -6377,12 +5982,14 @@ fn csr_apply_batch_into<'py>(
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let rp_b = borrow_1d::<u64>(py, row_ptr, "uint64")?;
-    let ci_b = borrow_1d::<u32>(py, col_idx, "uint32")?;
-    let w_b = borrow_1d::<f64>(py, weights, "float64")?;
+    let rp_b = borrow_1d::<u64>(py, row_ptr, "array", "uint64")?;
+    let ci_b = borrow_1d::<u32>(py, col_idx, "array", "uint32")?;
+    let w_b = borrow_1d::<f64>(py, weights, "array", "float64")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
-    if is_f32_ndarray(py, values) {
-        csr_apply_into_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        csr_apply_into_typed,
+        (
             py,
             values,
             rp_b.as_slice(),
@@ -6392,22 +5999,8 @@ fn csr_apply_batch_into<'py>(
             out,
             src_mask,
             miss_enum,
-            "float32",
         )
-    } else {
-        csr_apply_into_typed::<f64>(
-            py,
-            values,
-            rp_b.as_slice(),
-            ci_b.as_slice(),
-            w_b.as_slice(),
-            n_src,
-            out,
-            src_mask,
-            miss_enum,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Analytically estimate the heap byte footprint of a horizontal interpolation plan
@@ -6617,8 +6210,8 @@ fn csr_extract_healpix<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let spec = parse_healpix_spec(nside, order)?;
     let meth = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
-    let t_lats_b = borrow_1d::<f64>(py, target_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, target_lons_rad, "float64")?;
+    let t_lats_b = borrow_1d::<f64>(py, target_lats_rad, "array", "float64")?;
+    let t_lons_b = borrow_1d::<f64>(py, target_lons_rad, "array", "float64")?;
     let t_lats = t_lats_b.as_slice();
     let t_lons = t_lons_b.as_slice();
     let csr = detach_scoped(py, || {
@@ -6692,17 +6285,16 @@ fn csr_extract_knn<'py>(
     tgt_lsm: Option<&Bound<'py, PyAny>>,
     lsm_adjustment: f64,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
-    let n_src = s_lats_b.as_slice().len();
-    let n_tgt = t_lats_b.as_slice().len();
-    if s_lons_b.as_slice().len() != n_src || t_lons_b.as_slice().len() != n_tgt {
-        return Err(PyValueError::new_err(
-            "source/target lat and lon arrays must have matching lengths",
-        ));
-    }
+    let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
+        py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        false,
+    )?;
+    let n_src = s_lats_b.len();
+    let n_tgt = t_lats_b.len();
     let pick_enum = parse_knn_pick(pick, k, radius_m)?;
     let weight_enum = parse_distance_weighting(
         weighting,
@@ -6750,10 +6342,10 @@ fn csr_extract_restructure<'py>(
     tgt_lons_rad: &Bound<'py, PyAny>,
     max_distance_m: Option<f64>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
+    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "array", "float64")?;
+    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "array", "float64")?;
+    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "array", "float64")?;
+    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "array", "float64")?;
     let s_lats = s_lats_b.as_slice();
     let s_lons = s_lons_b.as_slice();
     let t_lats = t_lats_b.as_slice();
@@ -6807,43 +6399,34 @@ fn csr_extract_voronoi<'py>(
     disambiguate_max: Option<bool>,
     mir_default: bool,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
-    let n_src = s_lats_b.as_slice().len();
-    let n_tgt = t_lats_b.as_slice().len();
-    if s_lons_b.as_slice().len() != n_src || t_lons_b.as_slice().len() != n_tgt {
-        return Err(PyValueError::new_err(
-            "source/target lat and lon arrays must have matching lengths",
-        ));
-    }
-    let weights_obj = src_weights
-        .filter(|o| !o.is_none())
-        .or_else(|| src_areas.filter(|o| !o.is_none()));
-    let weights_b = match weights_obj {
-        Some(obj) => Some(borrow_1d::<f64>(py, obj, "float64")?),
-        None => None,
-    };
-    let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
-    let cfg = build_voronoi_config(
+    let prep = prepare_voronoi_inputs(
+        py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        src_areas,
+        src_weights,
+        src_lsm,
+        tgt_lsm,
         max_distance_m,
         fill_unassigned_nearest,
         mir_tie_tolerance_m,
         lsm_weight_adjustment,
         disambiguate_max,
         mir_default,
-    );
-    let s_lats = s_lats_b.as_slice();
-    let s_lons = s_lons_b.as_slice();
-    let t_lats = t_lats_b.as_slice();
-    let t_lons = t_lons_b.as_slice();
-    let w_slice = weights_b.as_ref().map(Borrowed1D::as_slice);
-    let sl_slice = s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice);
-    let tl_slice = t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice);
+    )?;
+    let s_lats = prep.s_lats.as_slice();
+    let s_lons = prep.s_lons.as_slice();
+    let t_lats = prep.t_lats.as_slice();
+    let t_lons = prep.t_lons.as_slice();
+    let w_slice = prep.weights.as_ref().map(Buf1D::as_slice);
+    let sl_slice = prep.s_lsm.as_ref().map(BufBoolMask::as_slice);
+    let tl_slice = prep.t_lsm.as_ref().map(BufBoolMask::as_slice);
+    let cfg = &prep.cfg;
     let csr = detach_scoped(py, || {
         let plan = global_voronoi_cache().get_or_build(
-            s_lats, s_lons, t_lats, t_lons, w_slice, sl_slice, tl_slice, &cfg,
+            s_lats, s_lons, t_lats, t_lons, w_slice, sl_slice, tl_slice, cfg,
         )?;
         plan.to_csr()
     })
@@ -6902,21 +6485,12 @@ fn csr_extract_fe<'py>(
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
     quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let (eps, max_attempts, quad_iters) =
-        resolve_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
-    let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let t_lons_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
-    let n_src = s_lats_b.as_slice().len();
-    let n_tgt = t_lats_b.as_slice().len();
-    if s_lons_b.as_slice().len() != n_src || t_lons_b.as_slice().len() != n_tgt {
-        return Err(PyValueError::new_err(
-            "source/target lat and lon arrays must have matching lengths",
-        ));
-    }
-    let mesh_spec_b = borrow_fe_mesh_spec(
+    let prep = prepare_fe_inputs(
         py,
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
         triangles,
         quads,
         cell_offsets,
@@ -6925,22 +6499,24 @@ fn csr_extract_fe<'py>(
         nx,
         periodic_x,
         tripolar_north,
-    )?;
-    let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
-    let options = FeOptions {
-        quad_mode: parse_fe_quad_mode(quad_mode)?,
-        projection_fail: parse_fe_projection_fail(projection_fail)?,
-        missing_mode: parse_missing_value_mode(missing_mode)?,
+        src_lsm,
+        tgt_lsm,
+        quad_mode,
+        projection_fail,
+        missing_mode,
         lsm_weight_adjustment,
         validate_mesh,
-    };
-    let s_lats = s_lats_b.as_slice();
-    let s_lons = s_lons_b.as_slice();
-    let t_lats = t_lats_b.as_slice();
-    let t_lons = t_lons_b.as_slice();
-    let mesh_spec = mesh_spec_b.as_ref();
-    let sl_slice = s_lsm_b.as_ref().map(BorrowedBoolMask::as_slice);
-    let tl_slice = t_lsm_b.as_ref().map(BorrowedBoolMask::as_slice);
+        epsilon,
+        max_epsilon_attempts,
+        quad_newton_max_iters,
+    )?;
+    let s_lats = prep.s_lats.as_slice();
+    let s_lons = prep.s_lons.as_slice();
+    let t_lats = prep.t_lats.as_slice();
+    let t_lons = prep.t_lons.as_slice();
+    let mesh_spec = prep.mesh_spec.as_ref();
+    let sl_slice = prep.s_lsm.as_ref().map(BufBoolMask::as_slice);
+    let tl_slice = prep.t_lsm.as_ref().map(BufBoolMask::as_slice);
     let csr = detach_scoped(py, || {
         let plan = get_or_build_py_fe_plan(
             s_lats,
@@ -6950,10 +6526,10 @@ fn csr_extract_fe<'py>(
             mesh_spec,
             sl_slice,
             tl_slice,
-            options,
-            eps,
-            max_attempts,
-            quad_iters,
+            prep.options,
+            prep.eps,
+            prep.max_attempts,
+            prep.quad_iters,
         )?;
         plan.to_csr()
     })
@@ -6962,7 +6538,7 @@ fn csr_extract_fe<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stencil_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
+fn stencil_apply_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     col_idx: &[u32],
@@ -6970,7 +6546,6 @@ fn stencil_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
     n_src: usize,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: MissingValueMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ndim: usize = values.getattr("ndim")?.extract()?;
     if !col_idx.len().is_multiple_of(12) {
@@ -6980,10 +6555,10 @@ fn stencil_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
     }
     let n_tgt = col_idx.len() / 12;
     if ndim == 1 {
-        let vals_b = borrow_1d::<T>(py, values, dtype_name)?;
+        let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
         let vals = vals_b.as_slice();
         let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
-        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let out = detach_scoped(py, || {
             rs_apply_quadratic12_monotonic_stencil_batch(
                 col_idx,
@@ -6998,15 +6573,15 @@ fn stencil_apply_typed<'py, T: Element + fullpos_core::FullposFloat>(
         .map_err(error_to_py)?;
         Ok(into_pyarray1(py, out))
     } else if ndim == 2 {
-        let vals_b = borrow_2d_c::<T>(py, values, dtype_name)?;
+        let vals_b = borrow_2d_c::<T>(py, values, "array", T::DTYPE_NAME)?;
         let (nfields, cols) = vals_b.shape();
         if cols != n_src {
             return Err(PyValueError::new_err(format!(
                 "expected trailing source dimension {n_src}, got {cols}"
             )));
         }
-        let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src)?;
-        let mask_s = mask_b.as_ref().map(BorrowedBoolMask::as_slice);
+        let mask_b = borrow_optional_bool_mask_batch(py, src_mask, nfields, n_src, "source_mask")?;
+        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let vals = vals_b.as_slice();
         let out = detach_scoped(py, || {
             rs_apply_quadratic12_monotonic_stencil_batch(
@@ -7082,11 +6657,13 @@ fn stencil_apply_quadratic12_monotonic_batch<'py>(
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let ci_b = borrow_1d::<u32>(py, col_idx, "uint32")?;
-    let w_b = borrow_1d::<f64>(py, weights, "float64")?;
+    let ci_b = borrow_1d::<u32>(py, col_idx, "array", "uint32")?;
+    let w_b = borrow_1d::<f64>(py, weights, "array", "float64")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
-    if is_f32_ndarray(py, values) {
-        stencil_apply_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        stencil_apply_typed,
+        (
             py,
             values,
             ci_b.as_slice(),
@@ -7094,20 +6671,8 @@ fn stencil_apply_quadratic12_monotonic_batch<'py>(
             n_src,
             src_mask,
             miss_enum,
-            "float32",
         )
-    } else {
-        stencil_apply_typed::<f64>(
-            py,
-            values,
-            ci_b.as_slice(),
-            w_b.as_slice(),
-            n_src,
-            src_mask,
-            miss_enum,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Register all horizontal interpolation, physical-correction, projection, conservative,
