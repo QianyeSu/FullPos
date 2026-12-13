@@ -191,8 +191,9 @@ def _resolve_surface_z_sfc_obj(
         for name in ("z_sfc", "orog", "surface_altitude", "hgt_sfc"):
             if name in ds.data_vars and (vert_dim is None or vert_dim not in ds[name].dims):
                 return ds[name]
-        if "z" in ds.data_vars and (vert_dim is None or vert_dim not in ds["z"].dims):
-            return ds["z"] / g_val
+        for geop_name in ("z", "phis", "PHIS", "fis", "surface_geopotential", "orography_geopotential"):
+            if geop_name in ds.data_vars and (vert_dim is None or vert_dim not in ds[geop_name].dims):
+                return ds[geop_name] / g_val
     return None
 
 
@@ -430,11 +431,11 @@ def diagnose_freezing_level(
     if is_dataset(temperature):
         xr = import_xarray()
         ds = temperature
-        t_da = _pick_var(ds, None, ("t", "temperature", "temp", "ta"))
+        t_da = _pick_var(ds, None, ("t", "T", "temperature", "temp", "ta"))
         if t_da is None:
             raise ValueError("Dataset must contain temperature variable ('t' or 'temperature')")
         vdim = _detect_vertical_dim(t_da, dim)
-        q_da = _pick_var(ds, specific_humidity, ("q", "specific_humidity", "hus"), require_dim=vdim)
+        q_da = _pick_var(ds, specific_humidity, ("q", "Q", "specific_humidity", "hus"), require_dim=vdim)
         gh_da = _pick_var(ds, geopotential_height, ("gh", "height", "geopotential_height"), require_dim=vdim)
         if gh_da is None and "z" in ds.data_vars and vdim in ds["z"].dims:
             gh_da = ds["z"] / g_val
@@ -951,7 +952,7 @@ def diagnose_wind_gust(
             z0_in = _pick_var(ds, roughness_length, ("roughness_length", "z0", "z0m", "fsr"))
             ob_in = _pick_var(ds, obukhov_length, ("obukhov_length", "L"))
             t2_in = _pick_var(ds, t2m, ("t2m", "2t", "tas"))
-            ts_in = _pick_var(ds, t_skin, ("t_skin", "skt", "ts"))
+            ts_in = _pick_var(ds, t_skin, ("t_skin", "skt", "ts", "TS"))
             u8_in = _pick_var(ds, u850, ("u850",))
             v8_in = _pick_var(ds, v850, ("v850",))
             u9_in = _pick_var(ds, u950, ("u950",))
@@ -959,8 +960,8 @@ def diagnose_wind_gust(
             cp_in = _pick_var(ds, convective_precip, ("convective_precip", "cp", "crr"))
             has_2d_opt = any(x is not None for x in (u8_in, v8_in, u9_in, v9_in))
             if u is not None or v is not None or (auto_stream is True and not has_2d_opt):
-                u_in = _pick_var(ds, u, ("u", "ua"))
-                v_in = _pick_var(ds, v, ("v", "va"))
+                u_in = _pick_var(ds, u, ("u", "U", "ua"))
+                v_in = _pick_var(ds, v, ("v", "V", "va"))
             else:
                 u_in = v_in = None
             u10_in = u10_da
@@ -1382,12 +1383,12 @@ def diagnose_precipitation_type(
         if is_dataset(temperature):
             xr = import_xarray()
             ds = temperature
-            t_da = _pick_var(ds, None, ("t", "temperature", "temp", "ta"))
+            t_da = _pick_var(ds, None, ("t", "T", "temperature", "temp", "ta"))
             if t_da is None:
                 raise ValueError("Dataset must contain temperature variable ('t' or 'temperature')")
             vdim = _detect_vertical_dim(t_da, dim)
-            q_da = _pick_var(ds, specific_humidity, ("q", "specific_humidity", "hus"), require_dim=vdim)
-            ts_da = _pick_var(ds, t_sfc, ("t2m", "2t", "t_sfc", "skt", "ts"))
+            q_da = _pick_var(ds, specific_humidity, ("q", "Q", "specific_humidity", "hus"), require_dim=vdim)
+            ts_da = _pick_var(ds, t_sfc, ("t2m", "2t", "t_sfc", "skt", "ts", "TS"))
             pr_da = _pick_var(ds, precip, ("tp", "precip", "pr"))
             return _ptype(
                 t_da,
@@ -1796,8 +1797,8 @@ def diagnose_cloud_base(
             if cc_da is None:
                 raise ValueError("Dataset must contain cloud fraction variable ('cc' or 'cloud_cover')")
             vdim = _detect_vertical_dim(cc_da, dim)
-            t_da = _pick_var(ds, temperature, ("t", "temperature", "temp", "ta"), require_dim=vdim)
-            q_da = _pick_var(ds, specific_humidity, ("q", "specific_humidity", "hus"), require_dim=vdim)
+            t_da = _pick_var(ds, temperature, ("t", "T", "temperature", "temp", "ta"), require_dim=vdim)
+            q_da = _pick_var(ds, specific_humidity, ("q", "Q", "specific_humidity", "hus"), require_dim=vdim)
             h_da = _pick_var(ds, height, ("gh", "height", "geopotential_height"), require_dim=vdim)
             if h_da is None and "z" in ds.data_vars and vdim in ds["z"].dims:
                 h_da = ds["z"] / g_val

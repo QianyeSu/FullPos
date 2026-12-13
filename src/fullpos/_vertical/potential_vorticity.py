@@ -11,6 +11,7 @@ from ..metadata import append_history
 
 if TYPE_CHECKING:
     import xarray as xr
+from ._hybrid import _find_wind_pair_names
 from ._stream_dispatch import (
     dispatch_scalar_interp,
     dispatch_wind_pair_interp,
@@ -125,10 +126,12 @@ def interpolate_to_potential_vorticity(
         tp_cache = _TargetPressureCache()
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if "u" in source_selected and "v" in source_selected:
+        wind_pair = _find_wind_pair_names(source_selected, used=used)
+        if wind_pair is not None:
+            u_cand, v_cand = wind_pair
             u_out, v_out = _interpolate_wind_pair(
-                values["u"],
-                values["v"],
+                values[u_cand],
+                values[v_cand],
                 request=request,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
@@ -136,9 +139,9 @@ def interpolate_to_potential_vorticity(
                 constants=tc,
                 auto_stream=auto_stream,
             )
-            outputs["u"] = u_out
-            outputs["v"] = v_out
-            used.update(("u", "v"))
+            outputs[u_cand] = u_out
+            outputs[v_cand] = v_out
+            used.update((u_cand, v_cand))
 
         rh_interp_cache: xr.DataArray | None = None
         for name in selected:
@@ -293,8 +296,13 @@ def prepare_potential_vorticity_request(
     )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
-    ak, bk = _resolve_hybrid_coefficients(reference, hybrid_coefficients=hybrid_coefficients)
     expected_half_levels = reference.sizes[hybrid_dim] + 1
+    ak, bk = _resolve_hybrid_coefficients(
+        reference,
+        hybrid_coefficients=hybrid_coefficients,
+        dataset=values if is_dataset(values) else None,
+        expected_half_levels=expected_half_levels,
+    )
     ak, bk = _select_hybrid_coefficients_for_levels(
         reference,
         hybrid_dim=hybrid_dim,
@@ -307,7 +315,12 @@ def prepare_potential_vorticity_request(
             "hybrid coefficients do not match the input hybrid dimension: "
             f"expected {expected_half_levels} half levels, got {ak.size} A and {bk.size} B values"
         )
-    ps = _resolve_surface_pressure(reference, surface_pressure=surface_pressure)
+    ps = _resolve_surface_pressure(
+        reference,
+        surface_pressure=surface_pressure,
+        dataset=values if is_dataset(values) else None,
+        vertical_dim=hybrid_dim,
+    )
     corio = _resolve_coriolis(reference, hybrid_dim=hybrid_dim, coriolis=coriolis, source_grid=source_grid)
     pv = _resolve_pv_field(
         values,
@@ -431,10 +444,10 @@ def _diagnose_pv_from_dataset(
     """Diagnose PV from Dataset inputs when an explicit PV field is absent."""
     if not is_dataset(values):
         return None
-    u = _find_dataset_field(values, ("u", "eastward_wind", "u_component_of_wind"))
-    v = _find_dataset_field(values, ("v", "northward_wind", "v_component_of_wind"))
-    temperature = _find_dataset_field(values, ("t", "temperature", "air_temperature"))
-    humidity = specific_humidity if specific_humidity is not None else _find_dataset_field(values, ("q", "specific_humidity"))
+    u = _find_dataset_field(values, ("u", "U", "ua", "eastward_wind", "u_component_of_wind"))
+    v = _find_dataset_field(values, ("v", "V", "va", "northward_wind", "v_component_of_wind"))
+    temperature = _find_dataset_field(values, ("t", "T", "ta", "temperature", "air_temperature"))
+    humidity = specific_humidity if specific_humidity is not None else _find_dataset_field(values, ("q", "Q", "hus", "specific_humidity"))
     if u is None or v is None or temperature is None or humidity is None:
         return None
     for name, obj in {"u": u, "v": v, "temperature": temperature}.items():
@@ -620,7 +633,7 @@ def _interpolate_data_array(
     """Dispatch a scalar field to the native iso-PV pressure kernel."""
     _vertical_native = _get_vertical_native()
 
-    is_temp = str(variable_name or "").lower() in {"t", "temperature"}
+    is_temp = str(variable_name or "").lower() in {"t", "temperature", "ta"}
     kernel = _vertical_native.column_pressure_ppt if is_temp else _vertical_native.column_pressure_ppq
     return _apply_native_scalar_kernel(
         obj,

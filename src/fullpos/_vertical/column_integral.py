@@ -2131,7 +2131,7 @@ def diagnose_tcwv(
         xr_mod = import_xarray()
         ds_ctx = specific_humidity if is_dataset(specific_humidity) else None
         if ds_ctx is not None:
-            q_name = _find_dataset_var(ds_ctx, ("q", "specific_humidity", "hus"))
+            q_name = _find_dataset_var(ds_ctx, ("q", "Q", "specific_humidity", "hus"))
             if q_name is None:
                 raise KeyError("Dataset must contain 'q', 'specific_humidity', or 'hus'")
             q_da = ds_ctx[q_name]
@@ -2278,16 +2278,16 @@ def diagnose_ivt(
         ds_ctx = specific_humidity if is_dataset(specific_humidity) else None
         if ds_ctx is not None:
             if u is None:
-                u_name = _find_dataset_var(ds_ctx, ("u", "eastward_wind", "ua"))
+                u_name = _find_dataset_var(ds_ctx, ("u", "U", "eastward_wind", "ua"))
                 if u_name is None:
                     raise KeyError("Dataset must contain 'u' (or pass u=...)")
                 u = ds_ctx[u_name]
             if v is None:
-                v_name = _find_dataset_var(ds_ctx, ("v", "northward_wind", "va"))
+                v_name = _find_dataset_var(ds_ctx, ("v", "V", "northward_wind", "va"))
                 if v_name is None:
                     raise KeyError("Dataset must contain 'v' (or pass v=...)")
                 v = ds_ctx[v_name]
-            q_name = _find_dataset_var(ds_ctx, ("q", "specific_humidity", "hus"))
+            q_name = _find_dataset_var(ds_ctx, ("q", "Q", "specific_humidity", "hus"))
             if q_name is None:
                 raise KeyError("Dataset must contain 'q', 'specific_humidity', or 'hus'")
             q_da = ds_ctx[q_name]
@@ -2595,13 +2595,13 @@ def diagnose_column_energy(
         xr_mod = import_xarray()
         ds_ctx = temperature if is_dataset(temperature) else None
         if ds_ctx is not None:
-            t_name = _find_dataset_var(ds_ctx, ("t", "temperature", "ta"))
+            t_name = _find_dataset_var(ds_ctx, ("t", "T", "temperature", "ta"))
             if t_name is None:
-                raise KeyError("Dataset must contain 't', 'temperature', or 'ta'")
+                raise KeyError("Dataset must contain 't', 'T', 'temperature', or 'ta'")
             t_da = ds_ctx[t_name]
             vdim = _detect_vertical_dim(t_da, vertical_dim)
             if specific_humidity is None:
-                q_name = _find_dataset_var(ds_ctx, ("q", "specific_humidity", "hus"))
+                q_name = _find_dataset_var(ds_ctx, ("q", "Q", "specific_humidity", "hus"))
                 if q_name is not None and vdim in ds_ctx[q_name].dims:
                     specific_humidity = ds_ctx[q_name]
             if geopotential is None:
@@ -2609,13 +2609,13 @@ def diagnose_column_energy(
                 if z_name is not None and vdim in ds_ctx[z_name].dims:
                     geopotential = ds_ctx[z_name]
             if orography_geopotential is None and geopotential is None:
-                for oc in ("z", "orog", "orography_geopotential"):
+                for oc in ("z", "orog", "orography_geopotential", "phis", "PHIS", "fis"):
                     if oc in ds_ctx.data_vars and vdim not in ds_ctx[oc].dims:
                         orography_geopotential = ds_ctx[oc]
                         break
             if include_ke is not False and u is None and v is None:
-                u_name = _find_dataset_var(ds_ctx, ("u", "eastward_wind", "ua"))
-                v_name = _find_dataset_var(ds_ctx, ("v", "northward_wind", "va"))
+                u_name = _find_dataset_var(ds_ctx, ("u", "U", "eastward_wind", "ua"))
+                v_name = _find_dataset_var(ds_ctx, ("v", "V", "northward_wind", "va"))
                 if u_name is not None and v_name is not None:
                     if vdim in ds_ctx[u_name].dims and vdim in ds_ctx[v_name].dims:
                         u = ds_ctx[u_name]

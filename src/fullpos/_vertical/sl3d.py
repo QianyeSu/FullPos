@@ -28,6 +28,7 @@ from ._hybrid import (
     _find_hybrid_dim,
     _find_surface_pressure_in_dataset,
     _hybrid_aux_var_names,
+    _is_cf_hybrid_coord,
     _is_lnsp_dataarray,
     _parse_hybrid_coeffs,
     _pressure_unit_scale_to_pa,
@@ -426,17 +427,19 @@ def _resolve_vertical_spec(
         elif levels is not None:
             vc = "pressure"
         elif reference_da is not None and vert_dim is not None:
-            if (
-                _find_hybrid_dim(reference_da) == vert_dim
-                or "GRIB_pv" in reference_da.attrs
-                or (
-                    dataset is not None
-                    and (
-                        _dataset_has_hybrid_coeffs(dataset)
-                        or _find_surface_pressure_in_dataset(dataset, vertical_dim=vert_dim) is not None
-                    )
+            coord_obj = reference_da.coords.get(vert_dim) if vert_dim in reference_da.coords else None
+            is_explicit_hybrid_dim = vert_dim in {"hybrid", "model_level", "ml", "eta"} or (
+                coord_obj is not None and _is_cf_hybrid_coord(coord_obj)
+            )
+            has_hybrid_ctx = "GRIB_pv" in reference_da.attrs or (
+                dataset is not None
+                and _find_hybrid_dim(reference_da) == vert_dim
+                and (
+                    _dataset_has_hybrid_coeffs(dataset)
+                    or _find_surface_pressure_in_dataset(dataset, vertical_dim=vert_dim) is not None
                 )
-            ):
+            )
+            if is_explicit_hybrid_dim or has_hybrid_ctx:
                 vc = "hybrid"
             elif vert_dim in _PRESSURE_DIM_NAMES or vert_dim in reference_da.coords:
                 vc = "pressure"

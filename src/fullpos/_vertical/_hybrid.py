@@ -129,10 +129,15 @@ def _is_pressure_coord(coord: Any) -> bool:
 def _find_hybrid_dim(obj: Any) -> str | None:
     """Locate the hybrid/model-level dimension using CF attrs first, then standard names."""
     coords = getattr(obj, "coords", {})
+    cf_dims: list[str] = []
     for dim in getattr(obj, "dims", ()):
         dim_str = str(dim)
         if dim_str in coords and _is_cf_hybrid_coord(coords[dim_str]):
-            return dim_str
+            if dim_str not in {"ilev", "nhalf", "nhyi"}:
+                return dim_str
+            cf_dims.append(dim_str)
+    if cf_dims:
+        return cf_dims[0]
     dims = getattr(obj, "dims", ())
     for cand in _HYBRID_DIM_CANDIDATES:
         if cand in dims:
@@ -618,6 +623,50 @@ def _normalize_surface_pressure(
     return ps
 
 
+def _find_prognostic_var(
+    ds: Any,
+    candidates: Sequence[str],
+    *,
+    hybrid_dim: str | None = None,
+) -> str | None:
+    """Return the first Dataset variable matching ``candidates`` on a hybrid dimension."""
+    if not is_dataset(ds):
+        return None
+    for name in candidates:
+        if name in ds.data_vars:
+            vdim = _find_hybrid_dim(ds[name])
+            if vdim is not None and (hybrid_dim is None or vdim == hybrid_dim):
+                return name
+    return None
+
+
+def _resolve_core_tuvq_names(
+    ds: Any,
+    *,
+    hybrid_dim: str | None = None,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Resolve core `(t, u, v, q)` Dataset variable names across ECMWF and CF/CAM conventions."""
+    return (
+        _find_prognostic_var(ds, ("t", "T", "ta", "temperature"), hybrid_dim=hybrid_dim),
+        _find_prognostic_var(ds, ("u", "U", "ua"), hybrid_dim=hybrid_dim),
+        _find_prognostic_var(ds, ("v", "V", "va"), hybrid_dim=hybrid_dim),
+        _find_prognostic_var(ds, ("q", "Q", "hus", "specific_humidity"), hybrid_dim=hybrid_dim),
+    )
+
+
+def _find_wind_pair_names(
+    selected: Sequence[str],
+    *,
+    used: set[str] | frozenset[str] = frozenset(),
+) -> tuple[str, str] | None:
+    """Return the first unselected `(u, v)` wind-component pair present in ``selected``."""
+    sel_set = set(selected)
+    for u_name, v_name in (("u", "v"), ("U", "V"), ("ua", "va")):
+        if u_name in sel_set and v_name in sel_set and not {u_name, v_name}.issubset(used):
+            return u_name, v_name
+    return None
+
+
 __all__ = [
     "_CF_HYBRID_STANDARD_NAME",
     "_HYBRID_DIM_CANDIDATES",
@@ -627,7 +676,9 @@ __all__ = [
     "_collect_dataset_formula_terms",
     "_dataset_has_hybrid_coeffs",
     "_find_hybrid_dim",
+    "_find_prognostic_var",
     "_find_surface_pressure_in_dataset",
+    "_find_wind_pair_names",
     "_hybrid_aux_var_names",
     "_is_cf_hybrid_coord",
     "_is_lnsp_dataarray",
@@ -636,6 +687,7 @@ __all__ = [
     "_parse_formula_terms",
     "_parse_hybrid_coeffs",
     "_pressure_unit_scale_to_pa",
+    "_resolve_core_tuvq_names",
     "_resolve_hybrid_coeffs_from_context",
     "_select_hybrid_coefficients_for_levels",
     "_select_hybrid_subset",

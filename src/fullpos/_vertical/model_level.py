@@ -10,6 +10,7 @@ from ..metadata import append_history
 
 if TYPE_CHECKING:
     import xarray as xr
+from ._hybrid import _find_wind_pair_names, _resolve_core_tuvq_names
 from ._stream_dispatch import (
     dispatch_scalar_interp,
     dispatch_wind_pair_interp,
@@ -130,14 +131,15 @@ def interpolate_to_model_levels(
                 obj for obj in values.data_vars.values() if _find_hybrid_dim(obj) is not None
             )
 
+        t_name, u_name, v_name, q_name = _resolve_core_tuvq_names(values, hybrid_dim=request.hybrid_dim)
         has_orography = source_orography is not None or target_orography is not None
         use_apache_927 = bool(lescale) or has_orography or float(pdpblc) != 0.0
-        has_all_tuvq = {"t", "u", "v", "q"}.issubset(values.data_vars)
+        has_all_tuvq = all(x is not None for x in (t_name, u_name, v_name, q_name))
         if lescale and not has_all_tuvq and not has_orography:
             raise ValueError(
                 "lescale=True requires Dataset input containing t, u, v, and q for native FULLPOS APACHE"
             )
-        if use_apache_927 and "t" not in values.data_vars:
+        if use_apache_927 and t_name is None:
             raise ValueError(
                 "source_orography/target_orography and lescale require temperature ('t') in Dataset for APACHE"
             )
@@ -163,9 +165,10 @@ def interpolate_to_model_levels(
 
         effective_request = request
         if request.target_surface_pressure is None and oro1_da is not None and oro2_da is not None:
+            assert t_name is not None
             computed_tps = _compute_fpps_target_ps_da(
-                t_da=values["t"],
-                q_da=values["q"] if "q" in values.data_vars else None,
+                t_da=values[t_name],
+                q_da=values[q_name] if q_name is not None else None,
                 request_ak=request.source_ak,
                 request_bk=request.source_bk,
                 hybrid_dim=request.hybrid_dim,
@@ -216,10 +219,12 @@ def interpolate_to_model_levels(
                 if name in apache_outputs:
                     outputs[name] = apache_outputs[name]
                     used.add(name)
-        if "u" in source_selected and "v" in source_selected and not {"u", "v"}.issubset(used):
+        wind_pair = _find_wind_pair_names(source_selected, used=used)
+        if wind_pair is not None:
+            u_cand, v_cand = wind_pair
             u_out, v_out = _interpolate_wind_pair(
-                values["u"],
-                values["v"],
+                values[u_cand],
+                values[v_cand],
                 request=effective_request,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
@@ -228,9 +233,9 @@ def interpolate_to_model_levels(
                 constants=tc,
                 auto_stream=auto_stream,
             )
-            outputs["u"] = u_out
-            outputs["v"] = v_out
-            used.update(("u", "v"))
+            outputs[u_cand] = u_out
+            outputs[v_cand] = v_out
+            used.update((u_cand, v_cand))
 
         rh_interp_cache: xr.DataArray | None = None
         for name in selected:
@@ -377,11 +382,13 @@ def _interpolate_model_levels_apache(
 ) -> dict[str, xr.DataArray]:
     """Run coupled APACHE (PORO1 != PORO2, LESCALE) directly onto target hybrid levels."""
     _vertical_native = _get_vertical_native()
-    t = obj["t"]
     hybrid_dim = request.hybrid_dim
-    has_uv = "u" in obj.data_vars and "v" in obj.data_vars and ("u" in selected or "v" in selected)
-    has_q = "q" in obj.data_vars and "q" in selected
-    core = {"t"} | ({"u", "v"} if has_uv else set()) | ({"q"} if has_q else set())
+    t_n, u_n, v_n, q_n = _resolve_core_tuvq_names(obj, hybrid_dim=hybrid_dim)
+    assert t_n is not None
+    t = obj[t_n]
+    has_uv = u_n is not None and v_n is not None and (u_n in selected or v_n in selected)
+    has_q = q_n is not None and q_n in selected
+    core = {t_n} | ({u_n, v_n} if has_uv and u_n is not None and v_n is not None else set()) | ({q_n} if has_q and q_n is not None else set())
     tracer_names = [
         name
         for name in selected
@@ -390,7 +397,7 @@ def _interpolate_model_levels_apache(
     nout = request.target_ak.size - 1
     out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in t.dims)
     out_shape = tuple(nout if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
-    out_names = ["t"] + (["u", "v"] if has_uv else []) + (["q"] if has_q else []) + tracer_names
+    out_names = [t_n] + ([u_n, v_n] if has_uv and u_n is not None and v_n is not None else []) + ([q_n] if has_q and q_n is not None else []) + tracer_names
     work_dtype = _detect_apache_work_dtype(obj, out_names)
     _, lead_chunks = parse_chunks_arg(chunks, hybrid_dim)
     eff_chunks = resolve_leading_slab_chunks(
@@ -422,9 +429,9 @@ def _interpolate_model_levels_apache(
             request.source_ak,
             request.source_bk,
             ps_flat,
-            u=_flatten_hybrid_columns(obj["u"].isel(selection) if selection else obj["u"], hybrid_dim, dtype=work_dtype) if has_uv else None,
-            v=_flatten_hybrid_columns(obj["v"].isel(selection) if selection else obj["v"], hybrid_dim, dtype=work_dtype) if has_uv else None,
-            q=_flatten_hybrid_columns(obj["q"].isel(selection) if selection else obj["q"], hybrid_dim, dtype=work_dtype) if has_q else None,
+            u=_flatten_hybrid_columns(obj[u_n].isel(selection) if selection else obj[u_n], hybrid_dim, dtype=work_dtype) if has_uv and u_n is not None else None,
+            v=_flatten_hybrid_columns(obj[v_n].isel(selection) if selection else obj[v_n], hybrid_dim, dtype=work_dtype) if has_uv and v_n is not None else None,
+            q=_flatten_hybrid_columns(obj[q_n].isel(selection) if selection else obj[q_n], hybrid_dim, dtype=work_dtype) if has_q and q_n is not None else None,
             tracers=[_flatten_hybrid_columns(obj[n].isel(selection) if selection else obj[n], hybrid_dim, dtype=work_dtype) for n in tracer_names] or None,
             target_ak=request.target_ak,
             target_bk=request.target_bk,
@@ -436,11 +443,11 @@ def _interpolate_model_levels_apache(
             use_ctstar=(oro1_flat is not None or oro2_flat is not None),
             constants=constants,
         )
-        pairs: list[tuple[str, np.ndarray]] = [("t", nt)]
-        if has_uv and nu is not None and nv is not None:
-            pairs.extend([("u", nu), ("v", nv)])
-        if has_q and nq is not None:
-            pairs.append(("q", nq))
+        pairs: list[tuple[str, np.ndarray]] = [(t_n, nt)]
+        if has_uv and nu is not None and nv is not None and u_n is not None and v_n is not None:
+            pairs.extend([(u_n, nu), (v_n, nv)])
+        if has_q and nq is not None and q_n is not None:
+            pairs.append((q_n, nq))
         pairs.extend(zip(tracer_names, ntrs))
         if single_chunk:
             for name, native_arr in pairs:
@@ -487,11 +494,13 @@ def prepare_model_level_request(
     )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
+    expected_half_levels = reference.sizes[hybrid_dim] + 1
     source_ak, source_bk = _resolve_hybrid_coefficients(
         reference,
         hybrid_coefficients=hybrid_coefficients,
+        dataset=values if is_dataset(values) else None,
+        expected_half_levels=expected_half_levels,
     )
-    expected_half_levels = reference.sizes[hybrid_dim] + 1
     source_ak, source_bk = _select_hybrid_coefficients_for_levels(
         reference,
         hybrid_dim=hybrid_dim,
@@ -512,7 +521,12 @@ def prepare_model_level_request(
         raise ValueError("target hybrid A/B coefficient arrays must have matching lengths")
     if target_ak.size < 2:
         raise ValueError("target hybrid coefficients must contain at least two half levels")
-    ps = _resolve_surface_pressure(reference, surface_pressure=surface_pressure)
+    ps = _resolve_surface_pressure(
+        reference,
+        surface_pressure=surface_pressure,
+        dataset=values if is_dataset(values) else None,
+        vertical_dim=hybrid_dim,
+    )
     target_ps = (
         None
         if target_surface_pressure is None

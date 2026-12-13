@@ -358,3 +358,67 @@ def test_cf_hybrid_sigma_end_to_end_matches_ecmwf_grib_pv_across_vertical_apis()
     rm_ec = fp.remap_model_levels_3d(ec_ds, target_pressure_levels=[30_000.0, 70_000.0, 90_000.0])
     for var in ("t", "u", "v", "q"):
         np.testing.assert_allclose(rm_cf[var].values, rm_ec[var].values, rtol=1e-12, atol=1e-12)
+
+
+def test_cf_hybrid_ilev_before_lev_uppercase_cam_vars_and_bare_pressure_level_da() -> None:
+    xr = pytest.importorskip("xarray")
+    from fullpos._vertical import _hybrid as hy
+    from fullpos._vertical import sl3d
+
+    cf_ds, _, _ = _make_cam_cf_dataset(
+        nlev=6, ny=3, nx=4, p0_val=100_000.0, p0_units="Pa", with_winds_and_div=True
+    )
+    lev_coord = cf_ds.coords["lev"].assign_attrs({"units": "hPa"})
+    # Put ilev before lev in Dataset dims order and use CAM-style uppercase vars + metadata vars
+    cam_ds = xr.Dataset(
+        data_vars={
+            "gw": ("lat", np.ones(3, dtype=np.float64)),
+            "time_bnds": (("time", "nbnd"), np.zeros((1, 2), dtype=np.float64)),
+            "co2vmr": ("time", np.array([2.8e-4], dtype=np.float64)),
+            "hyai": cf_ds["hyai"],
+            "hybi": cf_ds["hybi"],
+            "hyam": cf_ds["hyam"],
+            "hybm": cf_ds["hybm"],
+            "P0": cf_ds["P0"],
+            "PS": cf_ds["PS"].astype(np.float32),
+            "PHIS": cf_ds["z"].astype(np.float32),
+            "T": cf_ds["t"].astype(np.float32),
+            "Q": cf_ds["q"].astype(np.float32),
+            "U": cf_ds["u"].astype(np.float32),
+            "V": cf_ds["v"].astype(np.float32),
+        },
+        coords={
+            "ilev": cf_ds.coords["ilev"],
+            "lev": lev_coord,
+            "time": cf_ds.coords["time"],
+            "lat": cf_ds.coords["lat"],
+            "lon": cf_ds.coords["lon"],
+        },
+    )
+    assert hy._find_hybrid_dim(cam_ds) == "lev"
+    assert hy._find_hybrid_dim(cam_ds["T"]) == "lev"
+    aux = hy._hybrid_aux_var_names(cam_ds)
+    assert {"hyai", "hybi", "hyam", "hybm", "P0", "PS"}.issubset(aux)
+
+    # Bare pressure DataArray on dim='level' without attrs must resolve to 'pressure', not 'hybrid'
+    p_da = xr.DataArray(
+        np.zeros((5, 3, 4), dtype=np.float64),
+        dims=("level", "lat", "lon"),
+        coords={"level": np.array([200.0, 400.0, 600.0, 800.0, 950.0])},
+        name="t",
+    )
+    vc, lev_arr, ak_arr, bk_arr, sp_info = sl3d._resolve_vertical_spec(
+        vertical_coord="auto",
+        levels=None,
+        ak=None,
+        bk=None,
+        sp=None,
+        hybrid_coefficients=None,
+        surface_pressure=None,
+        vert_dim="level",
+        reference_da=p_da,
+        dataset=None,
+    )
+    assert vc == "pressure"
+    assert ak_arr is None and bk_arr is None and sp_info is None
+    np.testing.assert_allclose(lev_arr, [200.0, 400.0, 600.0, 800.0, 950.0])

@@ -60,7 +60,7 @@ from .constants import (
 )
 
 _RG = 9.80665
-_OROGRAPHY_NAME_CANDIDATES = ("z", "orog", "orography", "fis", "geopotential_surface")
+_OROGRAPHY_NAME_CANDIDATES = ("z", "orog", "orography", "fis", "phis", "PHIS", "geopotential_surface")
 _SURFACE_PRESSURE_CANDIDATES = ("sp", "lnsp", "ps", "PS", "surface_pressure")
 _STALE_TARGET_ATTRS = frozenset(
     {
@@ -1197,13 +1197,30 @@ def remap_model_levels_3d(
             target_kind = "model_level"
 
         # Resolve surface pressure and orography inputs lazily before leading-chunk slicing.
+        resolved_sp_var: str | None = sp_var
         if surface_pressure is not None:
             sp_in = values[surface_pressure] if isinstance(surface_pressure, str) else surface_pressure
+            if resolved_sp_var is None:
+                if isinstance(surface_pressure, str):
+                    resolved_sp_var = surface_pressure
+                else:
+                    found_sp = _find_surface_pressure_in_dataset(values, vertical_dim=hybrid_dim)
+                    sp_name = getattr(found_sp, "name", None)
+                    if isinstance(sp_name, str) and sp_name in values.data_vars:
+                        resolved_sp_var = sp_name
+                    else:
+                        resolved_sp_var = _detect_dataset_var(values, _SURFACE_PRESSURE_CANDIDATES)
         elif sp_var is not None:
             sp_in = values[sp_var]
         else:
             sp_in = _find_surface_pressure_in_dataset(values, vertical_dim=hybrid_dim)
-            if sp_in is None:
+            if sp_in is not None:
+                sp_name = getattr(sp_in, "name", None)
+                if isinstance(sp_name, str) and sp_name in values.data_vars:
+                    resolved_sp_var = sp_name
+                else:
+                    resolved_sp_var = _detect_dataset_var(values, _SURFACE_PRESSURE_CANDIDATES)
+            else:
                 resolved_sp_var = _detect_dataset_var(values, _SURFACE_PRESSURE_CANDIDATES)
                 sp_in = None if resolved_sp_var is None else values[resolved_sp_var]
         if sp_in is None:

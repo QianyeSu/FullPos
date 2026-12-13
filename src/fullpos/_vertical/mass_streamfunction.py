@@ -647,9 +647,10 @@ def _mass_streamfunction_impl(
     if is_xarray(wind):
         xr_mod = import_xarray()
         if is_dataset(wind):
-            var = "v" if eff_axis == "meridional" else "u"
-            if var not in wind.data_vars:
-                raise KeyError(f"Dataset must contain {var!r} for axis={eff_axis!r}")
+            cands = ("v", "V", "va", "northward_wind") if eff_axis == "meridional" else ("u", "U", "ua", "eastward_wind")
+            var = next((c for c in cands if c in wind.data_vars), None)
+            if var is None:
+                raise KeyError(f"Dataset must contain {cands[0]!r} for axis={eff_axis!r}")
             da = wind[var]
             ds_ctx = wind
         else:
