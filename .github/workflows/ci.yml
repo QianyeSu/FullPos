@@ -218,7 +218,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy xarray pytest
+          python -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy xarray pytest "dask[array]" zarr scipy pyproj
           PY_EXE="$(python -B -c 'import sys; print(sys.executable)')"
           maturin build --release --out "$RUNNER_TEMP/wheels" -i "$PY_EXE"
           WHL="$(python -B -c 'import os, pathlib; print(next(pathlib.Path(os.environ["RUNNER_TEMP"], "wheels").glob("fullpos-*.whl")))')"

@@ -424,6 +424,8 @@ def test_diagnose_potential_vorticity_chunks_and_budget_no_1_level_mismatch(
             kappa=k_da,
         )
     assert out_b.potential_vorticity.shape == t_da.shape
+    np.testing.assert_allclose(out_b.potential_vorticity.values, out_v.potential_vorticity.values, rtol=1e-12)
+    np.testing.assert_allclose(out_b.potential_temperature.values, out_v.potential_temperature.values, rtol=1e-12)
     assert len(seen_gppvo_shapes) >= 2
     assert all(nlev_seen == nlev for _, nlev_seen in seen_gppvo_shapes)
 
@@ -454,6 +456,7 @@ def test_diagnose_relative_humidity_slabbed_under_tight_budget(
         rh = fp.diagnose_relative_humidity(t_da, q_da, surface_pressure=sp_da)
     assert rh.dtype == np.float32
     assert rh.shape == t_da.shape
+    np.testing.assert_allclose(rh.values, np.float32(0.5), rtol=1e-6)
     assert len(seen_calls) >= 2
     assert all(shape[0] * shape[1] < nt * nlev * nlat * nlon for shape, _ in seen_calls)
 

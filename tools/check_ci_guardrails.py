@@ -7,6 +7,7 @@ import argparse
 import ast
 import concurrent.futures
 from dataclasses import dataclass
+import json
 import os
 import pathlib
 import re
@@ -16,6 +17,11 @@ import time
 import zlib
 
 sys.dont_write_bytecode = True
+
+_TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, validate_golden_fixture  # noqa: E402
 
 LOCAL_PATH_PREFIXES = ("/" + "Users/", "/" + "Volumes/")
 FORBIDDEN_VERTICAL_IMPORTS = {"xarray", "pandas", "dask"}
@@ -36,6 +42,34 @@ APPROVED_INTERNAL_LIB_SHIMS = frozenset(
     }
 )
 OVERSIZED_FILE_LINE_THRESHOLD = 3000
+STREAMING_VALUE_ASSERT_CALLS = frozenset(
+    {
+        "assert_allclose",
+        "assert_array_equal",
+        "assert_equal",
+        "assert_array_almost_equal",
+    }
+)
+STREAMING_VALUE_EXPR_CALLS = frozenset(
+    {
+        "allclose",
+        "array_equal",
+        "isclose",
+        "nanmax",
+        "max",
+        "abs",
+    }
+)
+STREAMING_CONTRACT_ALLOWLIST_RE = re.compile(
+    r"(?:^|_)(?:lazy_imports?|lazy_exports?|signatures?|invalid(?:_[a-z0-9]+)?|"
+    r"missing(?:_[a-z0-9]+)?|errors?|rejection|empty|forwards?(?:_[a-z0-9]+)*|"
+    r"decision_matrix|contracts?|avoids_eager|budget_guard|cost_profile|"
+    r"reuse_buffer_fallback|mocked|consuming_finalize|peak|rss|scales_monotonically|"
+    r"shrinks_working_set|broadcasts_scalar|auto_streams|single_field_stays_monolithic|"
+    r"default_chunk_size|routes_through_fused)(?:$|_)"
+)
+STREAMING_REQUIRE_VALUE_RE = re.compile(r"parity|streaming|chunk|budget|zarr|dask")
+METADATA_ATTR_ONLY_RE = re.compile(r"\.(?:shape|dtype|dims|ndim)\b")
 
 CPD_SKIP_DIRS = {"tests", "target", "extern", "archive"}
 PYTHON_TOKEN_RE = re.compile(
@@ -774,6 +808,100 @@ def scan_api_doc_coverage(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _ast_call_name(call: ast.Call) -> str:
+    fn = call.func
+    if isinstance(fn, ast.Name):
+        return fn.id
+    if isinstance(fn, ast.Attribute):
+        return fn.attr
+    return ""
+
+
+def _iter_test_functions(
+    body: list[ast.stmt],
+) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    out: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for stmt in body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name.startswith("test_"):
+                out.append(stmt)
+        elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            out.extend(_iter_test_functions(stmt.body))
+    return out
+
+
+def _has_value_assertion(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and _ast_call_name(sub) in STREAMING_VALUE_ASSERT_CALLS:
+            return True
+        if isinstance(sub, ast.Assert):
+            for inner in ast.walk(sub):
+                if (
+                    isinstance(inner, ast.Call)
+                    and _ast_call_name(inner) in STREAMING_VALUE_EXPR_CALLS
+                ):
+                    return True
+    return False
+
+
+def check_streaming_value_assertions_source(source: str, label: str) -> list[str]:
+    """Flag streaming/parity tests lacking value-level assertions or asserting shape/dtype only."""
+    errors: list[str] = []
+    tree = ast.parse(source, filename=label)
+    for node in _iter_test_functions(tree.body):
+        if STREAMING_CONTRACT_ALLOWLIST_RE.search(node.name):
+            continue
+        if _has_value_assertion(node):
+            continue
+        assert_nodes = [sub for sub in ast.walk(node) if isinstance(sub, ast.Assert)]
+        only_meta_asserts = bool(assert_nodes) and all(
+            METADATA_ATTR_ONLY_RE.search(ast.get_source_segment(source, sub) or "")
+            for sub in assert_nodes
+        )
+        if STREAMING_REQUIRE_VALUE_RE.search(node.name) or only_meta_asserts:
+            errors.append(
+                f"streaming test lacks value-level assertion: {label}:{node.lineno}: def {node.name}"
+            )
+    return errors
+
+
+def scan_streaming_value_assertions(root: pathlib.Path) -> list[str]:
+    """Enforce value-level parity assertions across tests/test_*streaming*.py and *parity*.py."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("tests",)):
+        name = path.name
+        if not (name.startswith("test_") and name.endswith(".py")):
+            continue
+        if "streaming" not in name and "parity" not in name:
+            continue
+        rel = path.relative_to(root).as_posix()
+        source = path.read_text(encoding="utf-8")
+        errors.extend(check_streaming_value_assertions_source(source, rel))
+    return errors
+
+
+def scan_golden_fixtures(root: pathlib.Path) -> list[str]:
+    """Validate provenance schema and compactness of tests/fixtures/golden/*.json."""
+    golden_dir = root / "tests" / "fixtures" / "golden"
+    if not golden_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for path in sorted(golden_dir.glob("*.json")):
+        rel = path.relative_to(root).as_posix()
+        size = path.stat().st_size
+        if size > MAX_GOLDEN_FIXTURE_BYTES:
+            errors.append(
+                f"golden fixture {rel} exceeds size budget ({size} > {MAX_GOLDEN_FIXTURE_BYTES} bytes)"
+            )
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"golden fixture {rel}: invalid JSON ({exc})")
+            continue
+        errors.extend(validate_golden_fixture(payload, rel))
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -782,6 +910,8 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_unapproved_detach(root))
     errors.extend(scan_internal_lib_helper_names(root))
     errors.extend(scan_api_doc_coverage(root))
+    errors.extend(scan_streaming_value_assertions(root))
+    errors.extend(scan_golden_fixtures(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))

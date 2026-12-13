@@ -237,6 +237,40 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
         np.testing.assert_array_equal(cc_mem[var_i].values, cc_ref[var_i].values, err_msg=var_i)
         np.testing.assert_array_equal(cc_str[var_i].values, cc_ref[var_i].values, err_msg=var_i)
 
+    # MUCAPE and MLCAPE monolithic vs tight max_mem=512 budget parity across all 8 outputs
+    for parcel_mode in ("most_unstable", "mixed_layer"):
+        p_ref = diagnose_cape_cin(
+            ds["t"],
+            ds["q"],
+            surface_pressure=ds["sp"],
+            hybrid_coefficients=(ak, bk),
+            parcel=parcel_mode,
+            auto_stream=False,
+        )
+        p_mem = diagnose_cape_cin(
+            ds_lazy["t"],
+            ds_lazy["q"],
+            surface_pressure=ds_lazy["sp"],
+            hybrid_coefficients=(ak, bk),
+            parcel=parcel_mode,
+            max_mem=512,
+        )
+        for var_f in ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure"):
+            np.testing.assert_allclose(
+                p_mem[var_f].values,
+                p_ref[var_f].values,
+                rtol=rtol,
+                atol=1e-4,
+                equal_nan=True,
+                err_msg=f"{parcel_mode}:{var_f}",
+            )
+        for var_i in ("lcl_level", "lfc_level", "el_level"):
+            np.testing.assert_array_equal(
+                p_mem[var_i].values,
+                p_ref[var_i].values,
+                err_msg=f"{parcel_mode}:{var_i}",
+            )
+
     from fullpos import StreamingCapeCinAccumulator
 
     cape_acc = StreamingCapeCinAccumulator.hybrid(
@@ -374,12 +408,14 @@ def test_weather_streaming_and_lazy_slabbing(dtype) -> None:
     np.testing.assert_allclose(wg2_xr.values, wg2_ref, rtol=rtol)
     np.testing.assert_allclose(wg2_mem, wg2_ref, rtol=rtol)
 
+    wg3_ref = diagnose_wind_gust(u10, v10, u=st["u"], v=st["v"], ak=ak, bk=bk, surface_pressure=st["sp"], axis=1, auto_stream=False)
     wg3_np = diagnose_wind_gust(u10, v10, u=st["u"], v=st["v"], ak=ak, bk=bk, surface_pressure=st["sp"], axis=1, auto_stream=True, chunks=4)
     wg3_xr = diagnose_wind_gust(ds_lazy, u=ds_lazy["u"], v=ds_lazy["v"], chunks={"time": 1, "hybrid": 4})
-    np.testing.assert_allclose(wg3_xr.values, wg3_np, rtol=rtol)
+    np.testing.assert_allclose(wg3_np, wg3_ref, rtol=rtol)
+    np.testing.assert_allclose(wg3_xr.values, wg3_ref, rtol=rtol)
     assert np.all(wg3_np >= np.hypot(u10, v10) - 1e-6)
 
-    # 4. Precipitation type
+    # 4. Precipitation type (dry-bulb and wet-bulb with dry q=0 column against monolithic)
     pt_ref = diagnose_precipitation_type(st["t"], ak=ak, bk=bk, surface_pressure=st["sp"], use_wet_bulb=False, axis=1)
     pt_np = diagnose_precipitation_type(st["t"], ak=ak, bk=bk, surface_pressure=st["sp"], use_wet_bulb=False, axis=1, auto_stream=True, chunks=4)
     pt_xr = diagnose_precipitation_type(ds_lazy["t"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), use_wet_bulb=False, auto_stream=True, chunks={"time": 1, "hybrid": 4})
@@ -387,6 +423,16 @@ def test_weather_streaming_and_lazy_slabbing(dtype) -> None:
     assert pt_np.shape == pt_ref.shape and pt_xr.shape == pt_ref.shape
     np.testing.assert_array_equal(pt_np, pt_ref)
     np.testing.assert_array_equal(pt_xr.values, pt_ref)
+
+    q_dry_col = st["q"].copy()
+    q_dry_col[:, :, 0, 0] = 0.0
+    q_dry_da = xr.DataArray(da.from_array(q_dry_col, chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
+    pt_wb_ref = diagnose_precipitation_type(st["t"], specific_humidity=q_dry_col, ak=ak, bk=bk, surface_pressure=st["sp"], use_wet_bulb=True, axis=1, auto_stream=False)
+    pt_wb_np = diagnose_precipitation_type(st["t"], specific_humidity=q_dry_col, ak=ak, bk=bk, surface_pressure=st["sp"], use_wet_bulb=True, axis=1, auto_stream=True, chunks=4)
+    pt_wb_xr = diagnose_precipitation_type(ds_lazy["t"], specific_humidity=q_dry_da, surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), use_wet_bulb=True, auto_stream=True, chunks={"time": 1, "hybrid": 4})
+    assert np.all((pt_wb_ref >= 0) & (pt_wb_ref <= 12))
+    np.testing.assert_array_equal(pt_wb_np, pt_wb_ref)
+    np.testing.assert_array_equal(pt_wb_xr.values, pt_wb_ref)
 
 
 def test_remap_927_resource_budget_and_chunking() -> None:
