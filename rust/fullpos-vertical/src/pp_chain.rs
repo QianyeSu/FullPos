@@ -18,10 +18,9 @@
 //! - `extern/fullpos/upstream/ifsaux/support/isrchflt.F`
 
 use fullpos_core::constants::{
-    RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RPABOV, RPMEPO,
-    RPMES2, RPMESO, RPSTPO, RPSTR2, RPSTRA, RPTROP, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2,
-    RTSTRA, RTSUR, RTT, RTTROP, RV, RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP,
-    VP00,
+    RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RTABOV, RTMEPO,
+    RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA, RTSUR, RTT, RTTROP, RV, RZABOV, RZMEPO, RZMES2, RZMESO,
+    RZSTPO, RZSTR2, RZSTRA, RZTROP,
 };
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
@@ -896,12 +895,9 @@ const PPSTA_ZZ: [f64; 9] = [
 const PPSTA_ZT: [f64; 9] = [
     RTSUR, RTTROP, RTSTRA, RTSTR2, RTSTPO, RTMESO, RTMES2, RTMEPO, RTABOV,
 ];
-const PPSTA_ZP: [f64; 9] = [
-    VP00, RPTROP, RPSTRA, RPSTR2, RPSTPO, RPMESO, RPMES2, RPMEPO, RPABOV,
-];
 /// Exact hydrostatically continuous ICAO standard-atmosphere layer boundary pressures [Pa]
-/// computed from sea-level `P0 = 101325.0 Pa` with `YOMCST::{RD, RG}` (matching OpenIFS `susta.F90`).
-/// Ensures `dT = 0` and `dz = 0` to `< 1e-11 m` across all 8 layer interfaces in `PPGEOP`.
+/// computed from sea-level `P0 = 101325.0 Pa` with `YOMCST::{RD, RG}` (matching OpenIFS `susta.F90` & `sudefo_vv1.F90`).
+/// Ensures `dT = 0` and `dz = 0` to `< 1e-11 m` across all 8 layer interfaces in `PPSTA`, `PPT`, `APACHE`, and `PPGEOP`.
 const PPSTA_ICAO_ZP: [f64; 9] = [
     101_325.0,
     22_632.844_165_641_865,
@@ -917,16 +913,16 @@ const PPSTA_ZDTDZ: [f64; 9] = [
     RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9,
 ];
 
-const PPSTA_LN_ZP: [f64; 9] = [
-    11.512_925_464_970_229,   // ln(VP00 = 100000.0)
-    10.027_122_748_317_705,   // ln(RPTROP = 22632.06)
-    8.607_927_539_893_05,     // ln(RPSTRA = 5474.889)
-    6.766_213_292_186_241,    // ln(RPSTR2 = 868.0187)
-    4.708_685_519_051_14,     // ln(RPSTPO = 110.9063)
-    4.203_779_752_540_619,    // ln(RPMESO = 66.93887)
-    1.375_339_475_241_484_6,  // ln(RPMES2 = 3.956420)
-    -0.985_104_995_822_056_3, // ln(RPMEPO = 0.3734)
-    -2.302_585_092_994_045_5, // ln(RPABOV = 0.1)
+const PPSTA_ICAO_LN_ZP: [f64; 9] = [
+    11.526_088_451_496_51,
+    10.027_157_411_934_157,
+    8.607_994_330_226_402,
+    6.766_322_705_288_885,
+    4.708_842_533_144_724,
+    4.203_948_255_332_896,
+    1.375_573_124_756_119_8,
+    -0.984_861_270_769_448_3,
+    -1.925_603_955_314_372_5,
 ];
 
 #[inline]
@@ -963,28 +959,55 @@ fn ppsta_eval_table(p: f64, lnp: f64, zp: &[f64; 9], rd: f64, rg: f64) -> (f64, 
         let pstt = PPSTA_ZT[ipr] + dtdz * (zstz - PPSTA_ZZ[ipr]);
         (zstz, pstt)
     } else {
-        let zstz = PPSTA_ZZ[ipr] - PPSTA_ZT[ipr] * zrog * (lnp - zp[ipr].ln());
+        let ln_zp = if rd == RD && rg == RG {
+            PPSTA_ICAO_LN_ZP[ipr]
+        } else {
+            zp[ipr].ln()
+        };
+        let zstz = PPSTA_ZZ[ipr] - PPSTA_ZT[ipr] * zrog * (lnp - ln_zp);
         (zstz, PPSTA_ZT[ipr])
     };
     (pstt, zstz * rg)
 }
 
+/// Fast standard-atmosphere temperature `T_std(p)` using [`fast_exp_f64`] on default constants.
+#[inline]
+pub(crate) fn ppsta_t_fast(p: f64, lnp: f64, icao_zp: &[f64; 9], rd: f64, rg: f64) -> f64 {
+    if rd == RD && rg == RG {
+        let ipr = ppsta_layer_index(p, &PPSTA_ICAO_ZP);
+        let dtdz = PPSTA_ZDTDZ[ipr];
+        if dtdz == 0.0 {
+            PPSTA_ZT[ipr]
+        } else {
+            let zrog = rd / rg;
+            PPSTA_ZT[ipr] * fast_exp_f64((-dtdz * zrog) * (lnp - PPSTA_ICAO_LN_ZP[ipr]))
+        }
+    } else {
+        ppsta_eval_table(p, lnp, icao_zp, rd, rg).0
+    }
+}
+
 /// Fast standard-atmosphere temperature `T_std(p)` using [`fast_exp_f64`] (avoids `libm::pow`).
 #[inline]
 pub(crate) fn ppsta_t_fast_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, thermo: C) -> f64 {
-    let ipr = ppsta_layer_index(p, &PPSTA_ZP);
-    let dtdz = PPSTA_ZDTDZ[ipr];
-    if dtdz == 0.0 {
-        PPSTA_ZT[ipr]
+    let rd = thermo.rd();
+    let rg = thermo.g();
+    if rd == RD && rg == RG {
+        ppsta_t_fast(p, lnp, &PPSTA_ICAO_ZP, rd, rg)
     } else {
-        let zrog = thermo.rd() / thermo.g();
-        PPSTA_ZT[ipr] * fast_exp_f64((-dtdz * zrog) * (lnp - PPSTA_LN_ZP[ipr]))
+        let zp = ppsta_icao_zp(rd, rg);
+        ppsta_t_fast(p, lnp, &zp, rd, rg)
     }
 }
 
 #[inline]
-pub(crate) fn ppsta_point_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, tc: C) -> (f64, f64) {
-    ppsta_eval_table(p, lnp, &PPSTA_ZP, tc.rd(), tc.g())
+pub(crate) fn resolve_icao_zp<'a>(rd: f64, rg: f64, custom_buf: &'a mut [f64; 9]) -> &'a [f64; 9] {
+    if rd == RD && rg == RG {
+        &PPSTA_ICAO_ZP
+    } else {
+        *custom_buf = ppsta_icao_zp(rd, rg);
+        custom_buf
+    }
 }
 
 #[inline]
@@ -1054,6 +1077,8 @@ pub fn ppsta_full_with_constants(
 fn ppsta_full_impl(pressures: &[f64], tc: CustomThermo) -> Result<(Vec<f64>, Vec<f64>)> {
     let rd = tc.rd();
     let rg = tc.g();
+    let mut custom_zp = [0.0_f64; 9];
+    let zp = resolve_icao_zp(rd, rg, &mut custom_zp);
     let mut temps = vec![0.0_f64; pressures.len()];
     let mut geops = vec![0.0_f64; pressures.len()];
     for (i, &p) in pressures.iter().enumerate() {
@@ -1062,7 +1087,7 @@ fn ppsta_full_impl(pressures: &[f64], tc: CustomThermo) -> Result<(Vec<f64>, Vec
                 "ppsta: pressure must be positive and finite, got {p}"
             )));
         }
-        let (t, phi) = ppsta_eval_table(p, p.ln(), &PPSTA_ZP, rd, rg);
+        let (t, phi) = ppsta_eval_table(p, p.ln(), zp, rd, rg);
         temps[i] = t;
         geops[i] = phi;
     }
@@ -1321,11 +1346,12 @@ fn ppt_eval_point_f64(
     ln_pbot: f64,
     ztf_buf: &[f64],
     zr0_buf: &[f64],
+    icao_zp: &[f64; 9],
     rd: f64,
     rg: f64,
 ) -> f64 {
     if !b.ldbelo {
-        let (st_t_target, _) = ppsta_eval_table(p, lnp, &PPSTA_ZP, rd, rg);
+        let st_t_target = ppsta_t_fast(p, lnp, icao_zp, rd, rg);
         let zrp = ppintp_point(tables, b, 2, p, zr0_buf);
         let ibl = b.klevb_full;
         let ln_ibl = tables.ln_presf[ibl];
@@ -1371,10 +1397,11 @@ fn ppt_col_f64(
     rd: f64,
     rg: f64,
 ) {
+    let mut custom_zp = [0.0_f64; 9];
+    let icao_zp = resolve_icao_zp(rd, rg, &mut custom_zp);
     let nlev = tables.nlev;
     for k in 1..=nlev {
-        let (st_t, _) =
-            ppsta_eval_table(tables.presf_ext[k], tables.ln_presf[k], &PPSTA_ZP, rd, rg);
+        let st_t = ppsta_t_fast(tables.presf_ext[k], tables.ln_presf[k], icao_zp, rd, rg);
         ztf_buf[k] = ptf[k - 1] - st_t * rd / pr0[k - 1];
         zr0_buf[k] = pr0[k - 1];
     }
@@ -1405,7 +1432,7 @@ fn ppt_col_f64(
     {
         out[lev] = ppt_eval_point_f64(
             tables, b, p, lnp, ldextr, zalpha, ptstar, ptf_bot, ln_psurf, ln_pbot, ztf_buf,
-            zr0_buf, rd, rg,
+            zr0_buf, icao_zp, rd, rg,
         );
     }
 }
@@ -1470,12 +1497,13 @@ fn ppt_col_blend_masked_f64(
     rd: f64,
     rg: f64,
 ) {
+    let mut custom_zp = [0.0_f64; 9];
+    let icao_zp = resolve_icao_zp(rd, rg, &mut custom_zp);
     let nlev = tables.nlev;
     let k0 = k_src_start.min(nlev - 1);
     if any_non_below {
         for k in (k0 + 1)..=nlev {
-            let (st_t, _) =
-                ppsta_eval_table(tables.presf_ext[k], tables.ln_presf[k], &PPSTA_ZP, rd, rg);
+            let st_t = ppsta_t_fast(tables.presf_ext[k], tables.ln_presf[k], icao_zp, rd, rg);
             ztf_buf[k] = ptf[k - 1] - st_t * rd / pr0[k - 1];
             zr0_buf[k] = pr0[k - 1];
         }
@@ -1517,6 +1545,7 @@ fn ppt_col_blend_masked_f64(
                 ln_pbot,
                 ztf_buf,
                 zr0_buf,
+                icao_zp,
                 rd,
                 rg,
             );
@@ -1525,7 +1554,7 @@ fn ppt_col_blend_masked_f64(
     }
 }
 
-/// Active-level `PPT` evaluating `ppsta_point` only on `k_src_start..nlev` and blending into `t_out` where `w < 1.0`.
+/// Active-level `PPT` evaluating `ppsta_t_fast` only on `k_src_start..nlev` and blending into `t_out` where `w < 1.0`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ppt_col_blend_masked_with_tc<C: ThermoConstSource>(
@@ -4874,6 +4903,17 @@ mod tier1_parity_tests {
         // 1. Continuous ICAO standard-atmosphere interface pressures under custom (rd, g)
         let zp_def = ppsta_icao_zp_with_tc(DefaultThermo);
         assert_eq!(zp_def, PPSTA_ICAO_ZP);
+        for (i, (&zp, &ln_zp)) in PPSTA_ICAO_ZP
+            .iter()
+            .zip(PPSTA_ICAO_LN_ZP.iter())
+            .enumerate()
+        {
+            assert!(
+                (ln_zp - zp.ln()).abs() < 1e-15,
+                "PPSTA_ICAO_LN_ZP[{i}] mismatch: {ln_zp} vs {}",
+                zp.ln()
+            );
+        }
         let zp_cust = ppsta_icao_zp_with_tc(custom_tc);
         assert_eq!(zp_cust[0], 101_325.0);
         assert_ne!(zp_cust[1], zp_def[1]);

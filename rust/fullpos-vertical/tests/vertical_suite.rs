@@ -289,9 +289,19 @@ fn test_isrchflt_and_ppsta_all_icao_layers() {
     assert_eq!(isrchflt(&[5.0, 3.0, 1.0], 6.0).unwrap(), 1);
     assert_eq!(isrchflt(&[5.0, 3.0, 1.0], 0.5).unwrap(), 4);
 
-    // Sample pressures spanning VP00 surface (layer 1) through mesosphere/above (layer 9)
+    // Sample pressures spanning VP00=101325 Pa surface (layer 1) through mesosphere/above (layer 9)
     let pressures = [
-        100000.0, 50000.0, 22632.06, 10000.0, 3000.0, 500.0, 80.0, 20.0, 5.0, 1.0, 0.2,
+        101325.0,
+        50000.0,
+        22632.844165641865,
+        10000.0,
+        3000.0,
+        500.0,
+        80.0,
+        20.0,
+        5.0,
+        1.0,
+        0.2,
     ];
     let (temps, geops) = ppsta_full(&pressures).unwrap();
     assert_close(temps[0], 288.15, 1e-12, "ICAO VP00 surface T");
@@ -600,6 +610,18 @@ fn test_target_temperature_and_cy49r1_ppltw_f32_safety() {
         0.0,
         1e-15,
         "ppltw MAX(PXGEO, 0.0) non-negative clamp",
+    );
+
+    // 5. Subfreezing column (T < 273.15 K everywhere) extrapolates from near-surface NLEXTRAP
+    // rather than TOA, so PXGEO is clamped to 0.0 and temperature_pressures returns surface pressure ps.
+    let ps_subf = [82500.0];
+    let temp_subf = [208.0, 215.0, 232.0, 250.0];
+    let p_subf = temperature_pressures(&temp_subf, 1, 4, &ak, &bk, &ps_subf, &[273.15]).unwrap();
+    assert_close(
+        p_subf[0],
+        82500.0,
+        1e-9,
+        "subfreezing column clamps freezing level pressure to ps",
     );
 }
 
