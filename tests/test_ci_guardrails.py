@@ -200,3 +200,12 @@ def test_golden_fixture_validator_and_live_fixtures() -> None:
     assert any("upstream_repo" in e for e in errs)
     assert any("cases" in e for e in errs)
     assert guardrails.scan_golden_fixtures(REPO_ROOT) == []
+
+
+def test_filename_issue_suffix_guardrail_and_live_repo() -> None:
+    assert guardrails.check_test_filename_issue_suffix("test_parity_matrix_116.py") is not None
+    assert guardrails.check_test_filename_issue_suffix("test_vertical_planner_98.py") is not None
+    assert guardrails.check_test_filename_issue_suffix("test_parity_matrix.py") is None
+    assert guardrails.check_test_filename_issue_suffix("test_remap_927_pipeline.py") is None
+    assert guardrails.check_test_filename_issue_suffix("test_sl3d_streaming.py") is None
+    assert guardrails.scan_test_filename_issue_suffixes(REPO_ROOT) == []
