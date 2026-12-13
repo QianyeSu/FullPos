@@ -1,0 +1,635 @@
+//! Unit tests for CY49R1 `CULIGHT`, `CULINOX`, and `StreamingLightningAccumulator`.
+
+use fullpos_core::constants::{RA, RDAYI, RG, RNAVO, RPI};
+use fullpos_core::streaming::{StreamDirection, StreamingAccumulator};
+use fullpos_core::{FullposError, ThermodynamicConstants};
+
+use super::lightning::{
+    cell_area_km2_batch, cell_area_km2_from_pgaw, diagnose_lightning_and_nox_batch_with_constants,
+    diagnose_lightning_batch, diagnose_lightning_batch_with_constants,
+    diagnose_lightning_nox_batch, diagnose_lightning_nox_batch_with_constants, LightningBatch,
+    LightningMode, LinoxProfileMode, StreamingLightningAccumulator,
+};
+use super::{ConvectionConstants, NO_LEVEL_U32};
+
+struct ColumnFixtures {
+    nlev: usize,
+    ncol: usize,
+    p: Vec<f64>,
+    p_half: Vec<f64>,
+    geoh: Vec<f64>,
+    geof: Vec<f64>,
+    t: Vec<f64>,
+    plu: Vec<f64>,
+    pmfu: Vec<f64>,
+    pfplcl: Vec<f64>,
+    pfplcn: Vec<f64>,
+    pqpfroz: Vec<f64>,
+    pgaw: Vec<f64>,
+    lat_rad: Vec<f64>,
+    cape: Vec<f64>,
+    ldcum: Vec<bool>,
+    ldland: Vec<bool>,
+    kcbot: Vec<u32>,
+    kctop: Vec<u32>,
+}
+
+impl ColumnFixtures {
+    fn run(
+        &self,
+        mode: LightningMode,
+        with_qpf: bool,
+        conv: Option<&ConvectionConstants>,
+    ) -> Result<LightningBatch<f64>, FullposError> {
+        let qpf = if with_qpf {
+            Some(self.pqpfroz.as_slice())
+        } else {
+            None
+        };
+        diagnose_lightning_batch_with_constants(
+            &self.p,
+            &self.p_half,
+            &self.geoh,
+            &self.geof,
+            &self.t,
+            &self.plu,
+            &self.pmfu,
+            &self.pfplcl,
+            &self.pfplcn,
+            qpf,
+            &self.pgaw,
+            &self.cape,
+            &self.ldcum,
+            &self.ldland,
+            &self.kcbot,
+            &self.kctop,
+            self.nlev,
+            self.ncol,
+            mode,
+            None,
+            conv,
+        )
+    }
+}
+
+fn build_convective_fixture(ncol: usize) -> ColumnFixtures {
+    let nlev = 20usize;
+    let n_full = nlev * ncol;
+    let n_half = (nlev + 1) * ncol;
+    let (mut p, mut p_half, mut geoh, mut geof, mut t) = (
+        vec![0.0; n_full],
+        vec![0.0; n_half],
+        vec![0.0; n_half],
+        vec![0.0; n_full],
+        vec![0.0; n_full],
+    );
+    let (mut plu, mut pmfu, mut pfplcl, mut pfplcn, mut pqpfroz) = (
+        vec![0.0; n_full],
+        vec![0.0; n_full],
+        vec![0.0; n_half],
+        vec![0.0; n_half],
+        vec![0.0; n_full],
+    );
+
+    for j in 0..ncol {
+        for kh in 0..=nlev {
+            let z_m = ((nlev - kh) as f64) * 1000.0;
+            geoh[kh * ncol + j] = z_m * RG;
+            p_half[kh * ncol + j] = 101_325.0 * (-z_m / 7800.0).exp();
+            pfplcl[kh * ncol + j] = if (3..=nlev).contains(&kh) {
+                2.5e-3
+            } else {
+                0.0
+            };
+            pfplcn[kh * ncol + j] = if (3..=nlev).contains(&kh) {
+                1.2e-3
+            } else {
+                0.0
+            };
+        }
+        for k in 0..nlev {
+            let z_mid = ((nlev - k) as f64 - 0.25) * 1000.0;
+            geof[k * ncol + j] = z_mid * RG;
+            p[k * ncol + j] = 0.5 * (p_half[k * ncol + j] + p_half[(k + 1) * ncol + j]);
+            t[k * ncol + j] = (300.0 - 0.0065 * z_mid).max(200.0);
+            plu[k * ncol + j] = if (2..=18).contains(&k) { 1.8e-3 } else { 0.0 };
+            pmfu[k * ncol + j] = if (2..=18).contains(&k) { 0.35 } else { 0.0 };
+            pqpfroz[k * ncol + j] = if (2..=15).contains(&k) { 8.0e-4 } else { 0.0 };
+        }
+    }
+
+    ColumnFixtures {
+        nlev,
+        ncol,
+        p,
+        p_half,
+        geoh,
+        geof,
+        t,
+        plu,
+        pmfu,
+        pfplcl,
+        pfplcn,
+        pqpfroz,
+        pgaw: vec![1.5e-5; ncol],
+        lat_rad: vec![0.15; ncol],
+        cape: vec![1450.0; ncol],
+        ldcum: vec![true; ncol],
+        ldland: (0..ncol).map(|j| j % 2 == 0).collect(),
+        kcbot: vec![18; ncol],
+        kctop: vec![2; ncol],
+    }
+}
+
+#[test]
+fn mode_and_area_helpers_behave_as_expected() {
+    for m in 1..=8u8 {
+        assert_eq!(LightningMode::from_u8(m).unwrap().as_u8(), m);
+    }
+    assert_eq!(LightningMode::default(), LightningMode::Lopez2016);
+    assert!(matches!(
+        LightningMode::from_u8(0),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        LightningMode::from_u8(9),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    assert_eq!(
+        LinoxProfileMode::from_cshape(false),
+        LinoxProfileMode::Ott2010
+    );
+    assert_eq!(
+        LinoxProfileMode::from_cshape(true),
+        LinoxProfileMode::Tm5CShape
+    );
+
+    let pgaw = 1.0e-4;
+    let expected = 1.0e-6 * 4.0 * RPI * RA * RA * pgaw;
+    assert!((cell_area_km2_from_pgaw(pgaw) - expected).abs() < 1.0e-12);
+
+    let areas = cell_area_km2_batch(&[pgaw, 0.0, f64::NAN, -1.0]).unwrap();
+    assert!((areas[0] - expected).abs() < 1.0e-12);
+    assert!(areas[1].is_nan() && areas[2].is_nan() && areas[3].is_nan());
+}
+
+#[test]
+fn culight_all_eight_modes_and_thresholds() {
+    let mut fx = build_convective_fixture(3);
+    fx.ldland = vec![true, false, true];
+    fx.ldcum = vec![true, true, false];
+    fx.kcbot[2] = NO_LEVEL_U32;
+    fx.kctop[2] = NO_LEVEL_U32;
+
+    for m in 1..=8u8 {
+        let res = fx
+            .run(LightningMode::from_u8(m).unwrap(), true, None)
+            .unwrap();
+        assert!(res.ldlinox[0] && res.ldlinox[1] && !res.ldlinox[2]);
+        assert!(res.flash_total[0] > 0.0 && res.flash_ctg[0] > 0.0);
+        assert!(res.flash_total[1] > 0.0 && res.flash_total[0] >= res.flash_ctg[0]);
+        if m != 7 {
+            assert!(
+                res.flash_total[0] > res.flash_total[1],
+                "mode {m} land > ocean"
+            );
+        } else {
+            assert!((res.flash_total[0] - res.flash_total[1]).abs() < 1.0e-15);
+        }
+        assert_eq!(res.flash_total[2], 0.0);
+        assert_eq!(res.ctop_height_km[2], -99.0);
+        assert_eq!(res.mean_updraft_w[2], -99.0);
+    }
+
+    // Cloud base >= 4 km fails LDLINOX while keeping PPRECMX
+    let mut fx_high = build_convective_fixture(1);
+    fx_high.kcbot[0] = 14;
+    let high_res = fx_high.run(LightningMode::Lopez2016, false, None).unwrap();
+    assert!(!high_res.ldlinox[0]);
+    assert!(high_res.precip_max[0] > 1.0e-10);
+    assert_eq!(high_res.flash_total[0], 0.0);
+
+    // Precip <= 1e-10 fails LDLINOX
+    let mut fx_dry = build_convective_fixture(1);
+    fx_dry.pfplcl.fill(1.0e-12);
+    fx_dry.pfplcn.fill(1.0e-12);
+    let dry_res = fx_dry.run(LightningMode::Lopez2016, false, None).unwrap();
+    assert!(!dry_res.ldlinox[0]);
+    assert_eq!(dry_res.flash_total[0], 0.0);
+}
+
+#[test]
+fn lopez2016_explicit_vs_param_and_lmfglac_glaciation() {
+    let fx = build_convective_fixture(2);
+    let param = fx.run(LightningMode::Lopez2016, false, None).unwrap();
+
+    let explicit_cc = ConvectionConstants {
+        lmfpen: false,
+        ..ConvectionConstants::default()
+    };
+    let explicit = fx
+        .run(LightningMode::Lopez2016, true, Some(&explicit_cc))
+        .unwrap();
+    assert!(explicit.charge_rate[0] > 0.0);
+    assert!((explicit.charge_rate[0] - param.charge_rate[0]).abs() > 1.0e-6);
+
+    assert!(matches!(
+        fx.run(LightningMode::Lopez2016, false, Some(&explicit_cc)),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Glaciation lmfglac=true (RTICECU = RTT - 38) vs false (RTICECU = RTT - 23) affects PICE
+    let ice_glac = fx.run(LightningMode::Lopez2005V1, false, None).unwrap();
+    let unglac_cc = ConvectionConstants {
+        lmfglac: false,
+        ..ConvectionConstants::default()
+    };
+    let ice_unglac = fx
+        .run(LightningMode::Lopez2005V1, false, Some(&unglac_cc))
+        .unwrap();
+    assert!(ice_glac.cloud_ice_kg_m2[0] < ice_unglac.cloud_ice_kg_m2[0]);
+}
+
+#[test]
+fn culinox_ott2010_four_regimes_and_tm5_cshape_clamping() {
+    let mut fx = build_convective_fixture(4);
+    let deg2rad = RPI / 180.0;
+    fx.lat_rad = vec![
+        28.0 * deg2rad,
+        48.0 * deg2rad,
+        10.0 * deg2rad,
+        -10.0 * deg2rad,
+    ];
+    fx.ldland = vec![true, true, true, false];
+    let (ftot, fctg, ldlinox) = (vec![12.0; 4], vec![3.0; 4], vec![true; 4]);
+
+    let ott = diagnose_lightning_nox_batch(
+        &fx.lat_rad,
+        &fx.p_half,
+        &fx.geoh,
+        &fx.geof,
+        &fx.t,
+        &fx.ldland,
+        &ldlinox,
+        &fx.kctop,
+        &ftot,
+        &fctg,
+        fx.nlev,
+        4,
+        None,
+    )
+    .unwrap();
+
+    let expected_2d = 2.5 * (0.0300061 * 1.0e17 * 6.7e8 * 12.0 / RNAVO) / (RDAYI * 1.0e6);
+    for j in 0..4 {
+        assert!((ott.no_emission_2d[j] - expected_2d).abs() < 1.0e-18);
+        let col_sum: f64 = (0..fx.nlev).map(|k| ott.no_emission_3d[k * 4 + j]).sum();
+        assert!((col_sum - expected_2d).abs() / expected_2d < 1.0e-12);
+    }
+    assert!(ott.no_emission_3d[7 * 4 + 2] > ott.no_emission_3d[7 * 4 + 1]);
+
+    // TM5 C-shape (ligh_cshape = true) across nlev=20 and clamped nlev=6 <= 11
+    let cc_cshape = ConvectionConstants {
+        ligh_cshape: true,
+        ..ConvectionConstants::default()
+    };
+    let cshape = diagnose_lightning_nox_batch_with_constants(
+        &fx.lat_rad,
+        &fx.p_half,
+        &fx.geoh,
+        &fx.geof,
+        &fx.t,
+        &fx.ldland,
+        &ldlinox,
+        &fx.kctop,
+        &ftot,
+        &fctg,
+        fx.nlev,
+        4,
+        None,
+        Some(&cc_cshape),
+    )
+    .unwrap();
+    let sum_cshape: f64 = (0..fx.nlev).map(|k| cshape.no_emission_3d[k * 4]).sum();
+    assert!((sum_cshape - expected_2d).abs() / expected_2d < 1.0e-12);
+
+    let n_small = 6usize;
+    let p_half_s: Vec<f64> = (0..=n_small)
+        .map(|kh| 10_000.0 + (kh as f64) * 15_000.0)
+        .collect();
+    let geoh_s: Vec<f64> = (0..=n_small)
+        .map(|kh| ((n_small - kh) as f64) * 2500.0 * RG)
+        .collect();
+    let geof_s: Vec<f64> = (0..n_small)
+        .map(|k| ((n_small - k) as f64 - 0.5) * 2500.0 * RG)
+        .collect();
+    let small_res = diagnose_lightning_nox_batch_with_constants(
+        &[0.1],
+        &p_half_s,
+        &geoh_s,
+        &geof_s,
+        &[240.0, 250.0, 260.0, 275.0, 285.0, 295.0],
+        &[true],
+        &[true],
+        &[1],
+        &[10.0],
+        &[2.0],
+        n_small,
+        1,
+        None,
+        Some(&cc_cshape),
+    )
+    .unwrap();
+    let sum_small: f64 = small_res.no_emission_3d.iter().sum();
+    assert!(
+        (sum_small - small_res.no_emission_2d[0]).abs() / small_res.no_emission_2d[0] < 1.0e-12
+    );
+}
+
+#[test]
+fn streaming_lightning_accumulator_parity_early_exit_and_memory() {
+    let fx = build_convective_fixture(4);
+    let n_full = fx.nlev * fx.ncol;
+    let chunk_ranges = [(14, 20), (8, 14), (3, 8), (0, 3)];
+
+    for m in 1..=8u8 {
+        let mode = LightningMode::from_u8(m).unwrap();
+        let batch = fx.run(mode, true, None).unwrap();
+
+        let mut acc = StreamingLightningAccumulator::new(
+            fx.nlev,
+            fx.ncol,
+            mode,
+            &fx.p_half[n_full..],
+            &fx.geoh[n_full..],
+            &fx.pgaw,
+            &fx.cape,
+            &fx.ldcum,
+            &fx.ldland,
+            &fx.kcbot,
+            &fx.kctop,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(acc.direction(), StreamDirection::BottomUp);
+        assert_eq!(acc.mode(), mode);
+
+        let est = acc.estimate_memory_bytes(6).unwrap();
+        assert!(est.state_bytes > 0 && est.peak_bytes > est.state_bytes);
+
+        let mut finished = false;
+        for &(ks, ke) in &chunk_ranges {
+            let (s, e) = (ks * fx.ncol, ke * fx.ncol);
+            let (sb, eb) = ((ks + 1) * fx.ncol, (ke + 1) * fx.ncol);
+            finished = acc
+                .feed_chunk(
+                    &fx.p[s..e],
+                    &fx.t[s..e],
+                    &fx.plu[s..e],
+                    &fx.pmfu[s..e],
+                    &fx.p_half[s..e],
+                    &fx.geoh[s..e],
+                    &fx.geof[s..e],
+                    &fx.pfplcl[sb..eb],
+                    &fx.pfplcn[sb..eb],
+                    Some(&fx.pqpfroz[s..e]),
+                    ks,
+                    ke,
+                )
+                .unwrap();
+        }
+        if m >= 6 {
+            assert!(finished);
+        }
+        let streamed = acc.finalize().unwrap();
+        assert_eq!(streamed.ldlinox, batch.ldlinox);
+        for j in 0..fx.ncol {
+            assert!((streamed.flash_total[j] - batch.flash_total[j]).abs() <= 1.0e-13);
+            assert!((streamed.flash_ctg[j] - batch.flash_ctg[j]).abs() <= 1.0e-13);
+            assert!((streamed.cloud_ice_kg_m2[j] - batch.cloud_ice_kg_m2[j]).abs() <= 1.0e-13);
+            assert!((streamed.charge_rate[j] - batch.charge_rate[j]).abs() <= 1.0e-13);
+        }
+
+        acc.reset();
+        let zeroed = acc.finalize_with_consume(true).unwrap();
+        assert!(zeroed.ldlinox.iter().all(|&v| !v));
+        assert!(matches!(
+            acc.finalize(),
+            Err(FullposError::NumericalError(_))
+        ));
+    }
+
+    // Early exit for mode 6 once kctop is above k_start
+    let mut fx_low = build_convective_fixture(2);
+    fx_low.kctop = vec![10, 11];
+    let mut acc_early = StreamingLightningAccumulator::new(
+        fx_low.nlev,
+        2,
+        LightningMode::Lopez2016,
+        &fx_low.p_half[fx_low.nlev * 2..],
+        &fx_low.geoh[fx_low.nlev * 2..],
+        &fx_low.pgaw,
+        &fx_low.cape,
+        &fx_low.ldcum,
+        &fx_low.ldland,
+        &fx_low.kcbot,
+        &fx_low.kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    let done = acc_early
+        .feed_chunk(
+            &fx_low.p[18..40],
+            &fx_low.t[18..40],
+            &fx_low.plu[18..40],
+            &fx_low.pmfu[18..40],
+            &fx_low.p_half[18..40],
+            &fx_low.geoh[18..40],
+            &fx_low.geof[18..40],
+            &fx_low.pfplcl[20..42],
+            &fx_low.pfplcn[20..42],
+            None,
+            9,
+            20,
+        )
+        .unwrap();
+    assert!(done, "Lopez2016 must finish early once k < kctop");
+}
+
+#[test]
+fn dual_precision_nan_and_shape_validation() {
+    let fx = build_convective_fixture(2);
+    let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
+
+    let res_f64 = diagnose_lightning_and_nox_batch_with_constants(
+        &fx.p,
+        &fx.p_half,
+        &fx.geoh,
+        &fx.geof,
+        &fx.t,
+        &fx.plu,
+        &fx.pmfu,
+        &fx.pfplcl,
+        &fx.pfplcn,
+        None,
+        &fx.pgaw,
+        &fx.lat_rad,
+        &fx.cape,
+        &fx.ldcum,
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        fx.nlev,
+        fx.ncol,
+        LightningMode::Lopez2016,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let res_f32 = diagnose_lightning_and_nox_batch_with_constants(
+        &to_f32(&fx.p),
+        &to_f32(&fx.p_half),
+        &to_f32(&fx.geoh),
+        &to_f32(&fx.geof),
+        &to_f32(&fx.t),
+        &to_f32(&fx.plu),
+        &to_f32(&fx.pmfu),
+        &to_f32(&fx.pfplcl),
+        &to_f32(&fx.pfplcn),
+        None,
+        &to_f32(&fx.pgaw),
+        &to_f32(&fx.lat_rad),
+        &to_f32(&fx.cape),
+        &fx.ldcum,
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        fx.nlev,
+        fx.ncol,
+        LightningMode::Lopez2016,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert!(
+        (res_f32.lightning.flash_total[0] as f64 - res_f64.lightning.flash_total[0]).abs()
+            / res_f64.lightning.flash_total[0]
+            < 1.0e-5
+    );
+    assert!(
+        (res_f32.nox.no_emission_2d[0] as f64 - res_f64.nox.no_emission_2d[0]).abs()
+            / res_f64.nox.no_emission_2d[0]
+            < 1.0e-5
+    );
+
+    let custom_tc = ThermodynamicConstants::default()
+        .with_standard_surface_pressure(101_000.0)
+        .unwrap();
+    let custom_cc = ConvectionConstants {
+        ligh_linox_scaling: 1.5,
+        ..ConvectionConstants::default()
+    };
+    let res_custom = diagnose_lightning_and_nox_batch_with_constants(
+        &fx.p,
+        &fx.p_half,
+        &fx.geoh,
+        &fx.geof,
+        &fx.t,
+        &fx.plu,
+        &fx.pmfu,
+        &fx.pfplcl,
+        &fx.pfplcn,
+        None,
+        &fx.pgaw,
+        &fx.lat_rad,
+        &fx.cape,
+        &fx.ldcum,
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        fx.nlev,
+        fx.ncol,
+        LightningMode::Lopez2016,
+        Some(&custom_tc),
+        Some(&custom_cc),
+    )
+    .unwrap();
+    assert!(
+        (res_custom.nox.no_emission_2d[0] / res_f64.nox.no_emission_2d[0] - 1.5 / 2.5).abs()
+            < 1.0e-12
+    );
+
+    // Per-column NaN propagation leaves valid column intact
+    let mut fx_nan = build_convective_fixture(2);
+    fx_nan.cape[0] = f64::NAN;
+    let nan_res = fx_nan.run(LightningMode::Lopez2016, false, None).unwrap();
+    assert!(nan_res.flash_total[0].is_nan() && !nan_res.ldlinox[0]);
+    assert!(nan_res.flash_total[1].is_finite() && nan_res.flash_total[1] > 0.0);
+
+    // Shape, bounds, and chunk-order validation
+    assert!(diagnose_lightning_batch(
+        &fx.p[..fx.p.len() - 1],
+        &fx.p_half,
+        &fx.geoh,
+        &fx.geof,
+        &fx.t,
+        &fx.plu,
+        &fx.pmfu,
+        &fx.pfplcl,
+        &fx.pfplcn,
+        None,
+        &fx.pgaw,
+        &fx.cape,
+        &fx.ldcum,
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        fx.nlev,
+        fx.ncol,
+        LightningMode::Lopez2016,
+        None,
+    )
+    .is_err());
+
+    let mut fx_bad_k = build_convective_fixture(2);
+    fx_bad_k.kctop[0] = fx.nlev as u32;
+    assert!(fx_bad_k.run(LightningMode::Lopez2016, false, None).is_err());
+
+    let mut bad_acc = StreamingLightningAccumulator::new(
+        fx.nlev,
+        fx.ncol,
+        LightningMode::Lopez2016,
+        &fx.p_half[fx.nlev * fx.ncol..],
+        &fx.geoh[fx.nlev * fx.ncol..],
+        &fx.pgaw,
+        &fx.cape,
+        &fx.ldcum,
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(bad_acc
+        .feed_chunk(
+            &fx.p[..2 * fx.ncol],
+            &fx.t[..2 * fx.ncol],
+            &fx.plu[..2 * fx.ncol],
+            &fx.pmfu[..2 * fx.ncol],
+            &fx.p_half[..2 * fx.ncol],
+            &fx.geoh[..2 * fx.ncol],
+            &fx.geof[..2 * fx.ncol],
+            &fx.pfplcl[fx.ncol..3 * fx.ncol],
+            &fx.pfplcn[fx.ncol..3 * fx.ncol],
+            None,
+            0,
+            2,
+        )
+        .is_err());
+}

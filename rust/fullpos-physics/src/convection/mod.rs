@@ -1,0 +1,887 @@
+//! Pure-Rust ECMWF OpenIFS CY49R1 convection, entraining plume, EDMF PBL, and lightning crate module.
+//!
+//! Covers:
+//! - `sucumf.F90` / `yoecumf.F90` / `yomchem.F90` / `yoevdf.F90` validated constants (`ConvectionConstants`)
+//! - `sucumf.F90:279-293` vertical index bounds (`NjktLevels`, `compute_njkt_from_pressure`)
+//! - `cuinin.F90` half-level convective environment initialization (`diagnose_convective_env_init_batch*`)
+//! - `cuancape2.F90`, `cubasen.F90`, and `vdfhghtn.F90` (`cape_plume`)
+//! - `cuascn.F90`, `cuentr.F90`, `cubasmcn.F90`, and `cuccdia.F90` (`updraft`)
+//! - `culight.F90` and `culinox.F90` (`lightning`)
+
+pub mod cape_plume;
+pub mod lightning;
+pub mod updraft;
+
+#[cfg(test)]
+mod lightning_tests;
+#[cfg(test)]
+mod tests;
+
+use fullpos_core::constants::RG;
+use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::thermo_constants::ThermodynamicConstants;
+use fullpos_core::{FullposError, FullposFloat, Result};
+
+use crate::moist_thermo::{cuadjtq_conv_point, cuadjtqs_env_init, CuadjtqMode, MoistThermoSource};
+
+/// Sentinel `u32` value indicating no convective/cloud level (`-1` in OpenIFS Fortran).
+pub const NO_LEVEL_U32: u32 = u32::MAX;
+
+/// Ice threshold offset below `T_ref` when `lmfglac = true` (`sucumf.F90:272`: `RTT - 38.0`).
+const GLACIATED_RTICECU_OFFSET: f64 = 38.0;
+/// Ice threshold offset below `T_ref` when `lmfglac = false` (`suphec.F90:247`: `RTT - 23.0`).
+const UNGLACIATED_RTICECU_OFFSET: f64 = 23.0;
+/// Bergeron-Findeisen threshold offset below `T_ref` (`suphec.F90:245`: `RTT - 5.0`).
+const RTBERCU_OFFSET: f64 = 5.0;
+
+/// Configuration for convective plume and CAPE/CIN trigger diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConvectionDiagConfig {
+    /// Fractional lateral entrainment rate [m-1] (default `1.0e-4`).
+    pub entrainment_rate: f64,
+    /// Minimum CAPE threshold for convective activity [J kg-1] (default `100.0`).
+    pub cape_threshold_j_kg: f64,
+}
+
+impl Default for ConvectionDiagConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            entrainment_rate: 1.0e-4,
+            cape_threshold_j_kg: 100.0,
+        }
+    }
+}
+
+impl ConvectionDiagConfig {
+    /// Convert this diagnostic config into a full [`ConvectionConstants`].
+    #[inline]
+    pub fn to_convection_constants(&self) -> ConvectionConstants {
+        ConvectionConstants {
+            entrorg: self.entrainment_rate,
+            ligh_cape_min: self.cape_threshold_j_kg,
+            ..ConvectionConstants::default()
+        }
+    }
+}
+
+macro_rules! define_convection_constants {
+    (
+        floats: [$(#[doc = $fdoc:literal] $f:ident : $fdef:expr),+ $(,)?],
+        bools: [$(#[doc = $bdoc:literal] $b:ident : $bdef:expr),+ $(,)?]
+    ) => {
+        /// Validated, immutable runtime constants for CY49R1 convection (`YOECUMF`/`SUCUMF`),
+        /// `CUANCAPE2`, `CUBASEN`, `VDFHGHTN`, `CUASCN`, `CUCCDIA`, `CULIGHT`, and `CULINOX`.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub struct ConvectionConstants {
+            $(#[doc = $fdoc] pub $f: f64,)+
+            $(#[doc = $bdoc] pub $b: bool,)+
+        }
+
+        const DEFAULT_CONVECTION_CONSTANTS: ConvectionConstants = ConvectionConstants {
+            $($f: $fdef,)+
+            $($b: $bdef,)+
+        };
+
+        /// Zero-overhead constant provider trait for CY49R1 convection, EDMF PBL, and lightning kernels.
+        pub trait ConvectionConstSource: Copy + Sync {
+            $(fn $f(self) -> f64;)+
+            $(fn $b(self) -> bool;)+
+            fn rticecu_offset(self) -> f64;
+            fn inv_rticecu_span(self) -> f64;
+            fn rtbercu_offset(self) -> f64;
+        }
+
+        impl ConvectionConstSource for DefaultConvection {
+            $(#[inline(always)] fn $f(self) -> f64 { DEFAULT_CONVECTION_CONSTANTS.$f })+
+            $(#[inline(always)] fn $b(self) -> bool { DEFAULT_CONVECTION_CONSTANTS.$b })+
+            #[inline(always)] fn rticecu_offset(self) -> f64 { GLACIATED_RTICECU_OFFSET }
+            #[inline(always)] fn inv_rticecu_span(self) -> f64 { 1.0 / GLACIATED_RTICECU_OFFSET }
+            #[inline(always)] fn rtbercu_offset(self) -> f64 { RTBERCU_OFFSET }
+        }
+
+        impl ConvectionConstSource for CustomConvection {
+            $(#[inline(always)] fn $f(self) -> f64 { self.0.c.$f })+
+            $(#[inline(always)] fn $b(self) -> bool { self.0.c.$b })+
+            #[inline(always)] fn rticecu_offset(self) -> f64 { self.0.rticecu_offset }
+            #[inline(always)] fn inv_rticecu_span(self) -> f64 { self.0.inv_rticecu_span }
+            #[inline(always)] fn rtbercu_offset(self) -> f64 { self.0.rtbercu_offset }
+        }
+    };
+}
+
+/// Zero-sized compile-time default provider for CY49R1 [`ConvectionConstants`].
+#[derive(Debug, Clone, Copy)]
+pub struct DefaultConvection;
+
+/// Runtime custom constant provider wrapping [`ResolvedConvectionConstants`].
+#[derive(Debug, Clone, Copy)]
+pub struct CustomConvection(pub ResolvedConvectionConstants);
+
+define_convection_constants!(
+    floats: [
+        /// `ENTRORG` [m-1] (`1.75e-3`).
+        entrorg: 1.75e-3,
+        /// `ENTR_RH` [1] (`1.0`).
+        entr_rh: 1.0,
+        /// `ENTSHALP` [1] (`2.0`).
+        entshalp: 2.0,
+        /// `DETRPEN` [m-1] (`0.75e-4`).
+        detrpen: 0.75e-4,
+        /// `ENTSTPC1` [1] (`0.8`).
+        entstpc1: 0.8,
+        /// `ENTSTPC2` [m-1] (`2.0e-4`).
+        entstpc2: 2.0e-4,
+        /// `ENTSTPC3` [1] (`3.0`).
+        entstpc3: 3.0,
+        /// `ENTRDD` [m-1] (`3.0e-4`).
+        entrdd: 3.0e-4,
+        /// `RMFDEPS` [1] (`0.30`).
+        rmfdeps: 0.30,
+        /// `RPRCON` [m-1] (`1.4e-3`).
+        rprcon: 1.4e-3,
+        /// `RMFCMIN` [kg m-2 s-1] (`1.0e-8`).
+        rmfcmin: 1.0e-8,
+        /// `RMFCFL` [1] (`3.0`).
+        rmfcfl: 3.0,
+        /// `RMFLIA` [kg m-2 s-1] (`2.0`).
+        rmflia: 2.0,
+        /// `RDEPTHS` [Pa] (`2.0e4`).
+        rdepths: 2.0e4,
+        /// `RCUCOV` [1] (`0.05`).
+        rcucov: 0.05,
+        /// `RCPECONS` [s m-1] (`5.44e-4 / RG`).
+        rcpecons: 5.44e-4 / RG,
+        /// `RCVRFACTOR` [1] (`5.09e-3`).
+        rcvrfactor: 5.09e-3,
+        /// `RTAUMEL` [s] (`11880.0`).
+        rtaumel: 5.0 * 3.6e3 * 0.66,
+        /// `RHEBC` [1] (`0.92`).
+        rhebc: 0.92,
+        /// `RTAUA` [1] (`1.0`).
+        rtaua: 1.0,
+        /// `RTAULIM` [1] (`1.2`).
+        rtaulim: 1.2,
+        /// `RTAUFAC` [1] (`30.0`).
+        rtaufac: 30.0,
+        /// `RXMIN` [1] (`4.0`).
+        rxmin: 4.0,
+        /// `RMINCAPE` [1] (`0.05`).
+        rmincape: 0.05,
+        /// `RMINCIN` [J kg-1] (`-1000.0`).
+        rmincin: -1000.0,
+        /// `RCAPDCYCL` [1] (`2.0`).
+        rcapdcycl: 2.0,
+        /// `RCAPQADV` [1] (`0.8`).
+        rcapqadv: 0.8,
+        /// `RBASE0` [m] (`25_000.0`).
+        rbase0: 25_000.0,
+        /// `RLMIN` [kg kg-1] (`1.0e-8`).
+        rlmin: 1.0e-8,
+        /// `RPLRG` [1] (`1.0`).
+        rplrg: 1.0,
+        /// `RPLDARE` [1] (`1.0`).
+        rpldare: 1.0,
+        /// `CUANCAPE2` `p_low` [Pa] (`8_000.0`).
+        cuancape_p_low_pa: 8_000.0,
+        /// `CUANCAPE2` `ml50` [Pa] (`5_000.0`).
+        cuancape_ml50_pa: 5_000.0,
+        /// `CUANCAPE2` `ml100` [Pa] (`10_000.0`).
+        cuancape_ml100_pa: 10_000.0,
+        /// `CUANCAPE2` `max_dp_pa` [Pa] (`35_000.0`).
+        cuancape_max_dp_pa: 35_000.0,
+        /// `VDFHGHTN` parcel temperature excess [K] (`0.2`).
+        vdf_parcel_excess_k: 0.2,
+        /// `VDFHGHTN` parcel moisture excess [kg kg-1] (`1.0e-4`).
+        vdf_parcel_q_excess: 1.0e-4,
+        /// `VDFHGHTN` layer Richardson cap (`50.0`).
+        vdf_ri_cap: 50.0,
+        /// `VDFHGHTN` Sc EIS threshold `REISTHSC` [K] (`5.0`).
+        vdf_eis_sc_threshold_k: 5.0,
+        /// `VDFHGHTN` shear floor `REPDU2` [m2 s-2] (`0.01`).
+        vdf_repdu2: 0.01,
+        /// `VDFHGHTN` dry mass-flux prefactor (`0.1`).
+        vdf_cm: 0.1,
+        /// `CULIGHT` min total cloud depth [km] (`4.0`).
+        ligh_cdepth_min: 4.0,
+        /// `CULIGHT` min cold cloud depth [km] (`1.0`).
+        ligh_cold_depth_min: 1.0,
+        /// `CULIGHT` min CAPE [J kg-1] (`175.0`).
+        ligh_cape_min: 175.0,
+        /// `CULIGHT` min cloud base height [km] (`0.1`).
+        ligh_cbase_min_km: 0.1,
+        /// `CULIGHT` max cloud base height [km] (`4.0`).
+        ligh_cbase_max_km: 4.0,
+        /// `CULIGHT` max effective cloud base cap `ZHBMAX` [km] (`1.8`).
+        ligh_zhbmax_km: 1.8,
+        /// `CULIGHT` min precip flux [kg m-2 s-1] (`1.0e-10`).
+        ligh_precmx_min: 1.0e-10,
+        /// `CULIGHT` land graupel fraction (`0.70`).
+        ligh_land_beta: 0.70,
+        /// `CULIGHT` sea graupel fraction (`0.45`).
+        ligh_sea_beta: 0.45,
+        /// `CULIGHT` Lopez (2016) charge scale (`36.0`).
+        ligh_charge_scale: 36.0,
+        /// `CULINOX` `RCHEM_LINOX_SCALING` (`2.5`).
+        ligh_linox_scaling: 2.5,
+        /// `CULIGHT` graupel fall speed [m s-1] (`3.0`).
+        ligh_graup_fall_ms: 3.0,
+        /// `CULIGHT` snow fall speed [m s-1] (`0.5`).
+        ligh_snow_fall_ms: 0.5,
+        /// `CULIGHT` Lopez (2016) area reference scale [km] (`30.0`).
+        ligh_area_ref_scale: 30.0,
+        /// `CULIGHT` Lopez (2016) area exponent (`0.15`).
+        ligh_area_exp: 0.15,
+        /// `CULINOX` flash energy [J] (`6.7e8`).
+        ligh_flash_energy_j: 6.7e8,
+        /// `CULINOX` NO molecules per Joule (`1.0e17`).
+        ligh_no_per_j: 1.0e17,
+        /// `CULINOX` NO molar mass [kg mol-1] (`0.0300061`).
+        ligh_no_molar_mass_kg: 0.0300061,
+    ],
+    bools: [
+        /// `LMFPEN` (`true`).
+        lmfpen: true,
+        /// `LMFSCV` (`true`).
+        lmfscv: true,
+        /// `LMFMID` (`true`).
+        lmfmid: true,
+        /// `LMFDD` (`true`).
+        lmfdd: true,
+        /// `LMFGLAC` (`true` -> `RTICECU = RTT - 38.0`).
+        lmfglac: true,
+        /// `LSCVLIQ` (`true`).
+        lscvliq: true,
+        /// `LMFWETB` (`true`).
+        lmfwetb: true,
+        /// `LMFENTHCONS` (`false`).
+        lmfenthcons: false,
+        /// `LNEWTAU` (`false`).
+        lnewtau: false,
+        /// `CULINOX` TM5 C-shape profile switch (`false`).
+        ligh_cshape: false,
+    ]
+);
+
+impl Default for ConvectionConstants {
+    #[inline]
+    fn default() -> Self {
+        DEFAULT_CONVECTION_CONSTANTS
+    }
+}
+
+impl ConvectionConstants {
+    /// Validate that all scalar fields are finite and obey physical bound invariants.
+    pub fn validate(&self) -> Result<()> {
+        macro_rules! check_conv {
+            (pos: $($f:ident),+ $(,)?) => {
+                $(if !self.$f.is_finite() || self.$f <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ConvectionConstants.{} must be finite and positive, got {}",
+                        stringify!($f),
+                        self.$f
+                    )));
+                })+
+            };
+            (nonneg: $($f:ident),+ $(,)?) => {
+                $(if !self.$f.is_finite() || self.$f < 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ConvectionConstants.{} must be finite and non-negative, got {}",
+                        stringify!($f),
+                        self.$f
+                    )));
+                })+
+            };
+            (unit: $($f:ident),+ $(,)?) => {
+                $(if !self.$f.is_finite() || self.$f < 0.0 || self.$f > 1.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ConvectionConstants.{} must be finite and in [0, 1], got {}",
+                        stringify!($f),
+                        self.$f
+                    )));
+                })+
+            };
+        }
+        check_conv!(
+            pos: entrorg, entshalp, detrpen, entstpc1, entstpc2, entstpc3, entrdd,
+            rmfdeps, rprcon, rmfcmin, rmfcfl, rmflia, rdepths, rcucov, rcpecons,
+            rcvrfactor, rtaumel, rtaua, rtaulim, rtaufac, rxmin, rbase0, rlmin,
+            rplrg, rpldare, cuancape_p_low_pa, cuancape_ml50_pa, cuancape_ml100_pa,
+            cuancape_max_dp_pa, vdf_ri_cap, vdf_repdu2, vdf_cm, ligh_cdepth_min,
+            ligh_cold_depth_min, ligh_cbase_min_km, ligh_cbase_max_km, ligh_zhbmax_km,
+            ligh_charge_scale, ligh_graup_fall_ms, ligh_snow_fall_ms,
+            ligh_area_ref_scale, ligh_flash_energy_j, ligh_no_per_j,
+            ligh_no_molar_mass_kg
+        );
+        check_conv!(
+            nonneg: entr_rh, rmincape, rcapdcycl, rcapqadv, vdf_parcel_excess_k,
+            vdf_parcel_q_excess, ligh_cape_min, ligh_precmx_min,
+            ligh_linox_scaling, ligh_area_exp
+        );
+        check_conv!(unit: rhebc, ligh_land_beta, ligh_sea_beta);
+        if !self.rmincin.is_finite() || self.rmincin > 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "ConvectionConstants.rmincin must be finite and <= 0, got {}",
+                self.rmincin
+            )));
+        }
+        if !self.vdf_eis_sc_threshold_k.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "ConvectionConstants.vdf_eis_sc_threshold_k must be finite, got {}",
+                self.vdf_eis_sc_threshold_k
+            )));
+        }
+        if self.rcucov > 1.0 || self.rmfdeps > 1.0 {
+            return Err(FullposError::InvalidArgument(
+                "ConvectionConstants.rcucov and rmfdeps must be <= 1.0".to_string(),
+            ));
+        }
+        if self.cuancape_ml50_pa > self.cuancape_ml100_pa {
+            return Err(FullposError::InvalidArgument(format!(
+                "ConvectionConstants requires cuancape_ml50_pa <= cuancape_ml100_pa, got ({}, {})",
+                self.cuancape_ml50_pa, self.cuancape_ml100_pa
+            )));
+        }
+        if self.ligh_cbase_min_km >= self.ligh_cbase_max_km {
+            return Err(FullposError::InvalidArgument(format!(
+                "ConvectionConstants requires ligh_cbase_min_km < ligh_cbase_max_km, got ({}, {})",
+                self.ligh_cbase_min_km, self.ligh_cbase_max_km
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return `true` when every field equals the OpenIFS CY49R1 default bit-for-bit.
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        *self == DEFAULT_CONVECTION_CONSTANTS
+    }
+}
+
+/// Precomputed constants derived from a validated [`ConvectionConstants`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedConvectionConstants {
+    /// Underlying validated scalar and switch constants.
+    pub c: ConvectionConstants,
+    /// Convective mixed-phase ice offset `RTWAT - RTICECU` [K] (`38.0` if `lmfglac`, else `23.0`).
+    pub rticecu_offset: f64,
+    /// Reciprocal `1.0 / rticecu_offset` [K-1].
+    pub inv_rticecu_span: f64,
+    /// Bergeron-Findeisen offset `RTWAT - RTBERCU` [K] (`5.0`).
+    pub rtbercu_offset: f64,
+}
+
+impl ResolvedConvectionConstants {
+    /// Validate `c` and precompute convective mixed-phase glaciation offsets.
+    pub fn new(c: ConvectionConstants) -> Result<Self> {
+        c.validate()?;
+        let rticecu_offset = if c.lmfglac {
+            GLACIATED_RTICECU_OFFSET
+        } else {
+            UNGLACIATED_RTICECU_OFFSET
+        };
+        Ok(Self {
+            c,
+            rticecu_offset,
+            inv_rticecu_span: 1.0 / rticecu_offset,
+            rtbercu_offset: RTBERCU_OFFSET,
+        })
+    }
+}
+
+/// Return `true` when kernels can take the compile-time [`DefaultConvection`] fast path.
+#[inline]
+pub fn use_default_convection(constants: Option<&ConvectionConstants>) -> bool {
+    match constants {
+        Some(c) => c.is_default(),
+        None => true,
+    }
+}
+
+/// Resolve optional [`ConvectionConstants`] into a validated [`CustomConvection`].
+#[inline]
+pub fn resolve_custom_convection(
+    constants: Option<&ConvectionConstants>,
+) -> Result<CustomConvection> {
+    let c = constants.copied().unwrap_or_default();
+    Ok(CustomConvection(ResolvedConvectionConstants::new(c)?))
+}
+
+/// Monomorphized zero-overhead dispatch over `(DefaultThermo, DefaultConvection)` vs
+/// `(CustomThermo, CustomConvection)`.
+macro_rules! dispatch_conv {
+    ($thermo:expr, $conv:expr, |$tc:ident, $cc:ident| $body:expr) => {{
+        if fullpos_core::thermo_constants::use_default_thermo($thermo)
+            && crate::convection::use_default_convection($conv)
+        {
+            let $tc = fullpos_core::thermo_constants::DefaultThermo;
+            let $cc = crate::convection::DefaultConvection;
+            $body
+        } else {
+            let tc_val = fullpos_core::thermo_constants::resolve_custom_thermo($thermo)?;
+            let cc_val = crate::convection::resolve_custom_convection($conv)?;
+            let $tc = tc_val;
+            let $cc = cc_val;
+            $body
+        }
+    }};
+}
+pub(crate) use dispatch_conv;
+
+// ---------------------------------------------------------------------------
+// OpenIFS CY49R1 `SUCUMF` vertical pressure-threshold level indices (`NJKT1..8`)
+// ---------------------------------------------------------------------------
+
+/// 0-based vertical level indices matching OpenIFS CY49R1 `sucumf.F90:279-293`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NjktLevels {
+    /// Highest level index with `p_ref > 350 hPa` (`NJKT1 - 1`).
+    pub njkt1: usize,
+    /// Highest level index with `p_ref > 60 hPa` (`NJKT2 - 1`).
+    pub njkt2: usize,
+    /// Highest level index with `p_ref > 950 hPa`, capped at `nlev - 3` (`NJKT3 - 1`).
+    pub njkt3: usize,
+    /// Highest level index with `p_ref > 850 hPa` (`NJKT4 - 1`).
+    pub njkt4: usize,
+    /// Highest level index with `p_ref > 500 hPa` (`NJKT5 - 1`).
+    pub njkt5: usize,
+    /// Highest level index with `p_ref > 700 hPa` (`NJKT6 - 1`).
+    pub njkt6: usize,
+    /// Highest level index with `p_ref > 100 hPa` (`NJKT7 - 1`).
+    pub njkt7: usize,
+    /// Highest level index with `p_ref > 1 hPa` (`NJKT8 - 1`).
+    pub njkt8: usize,
+}
+
+impl NjktLevels {
+    #[inline]
+    pub(crate) fn clamp_for_nlev(self, nlev: usize) -> Self {
+        let m = nlev.saturating_sub(1);
+        Self {
+            njkt1: self.njkt1.min(m),
+            njkt2: self.njkt2.min(m),
+            njkt3: self.njkt3.min(m),
+            njkt4: self.njkt4.min(m),
+            njkt5: self.njkt5.min(m),
+            njkt6: self.njkt6.min(m),
+            njkt7: self.njkt7.min(m),
+            njkt8: self.njkt8.min(m),
+        }
+    }
+}
+
+#[inline]
+fn njkt_from_pressure_fn(nlev: usize, mut get_p: impl FnMut(usize) -> f64) -> NjktLevels {
+    if nlev <= 1 {
+        return NjktLevels::default();
+    }
+    let max_idx = nlev - 1;
+    let mut out = NjktLevels {
+        njkt1: 1,
+        njkt2: 1,
+        njkt3: nlev.saturating_sub(3),
+        njkt4: max_idx,
+        njkt5: max_idx,
+        njkt6: max_idx,
+        njkt7: max_idx,
+        njkt8: 1,
+    };
+    for k in (1..nlev).rev() {
+        let pk = get_p(k);
+        if pk > 35_000.0 {
+            out.njkt1 = k;
+        }
+        if pk > 6_000.0 {
+            out.njkt2 = k;
+        }
+        if pk > 95_000.0 {
+            out.njkt3 = k;
+        }
+        if pk > 85_000.0 {
+            out.njkt4 = k;
+        }
+        if pk > 50_000.0 {
+            out.njkt5 = k;
+        }
+        if pk > 70_000.0 {
+            out.njkt6 = k;
+        }
+        if pk > 10_000.0 {
+            out.njkt7 = k;
+        }
+        if pk > 100.0 {
+            out.njkt8 = k;
+        }
+    }
+    out.njkt3 = out.njkt3.min(nlev.saturating_sub(3));
+    out
+}
+
+/// Compute 0-based `NjktLevels` from a top-down reference pressure profile `p_ref` [Pa]
+/// following OpenIFS CY49R1 `sucumf.F90:279-293`.
+pub fn compute_njkt_from_pressure(p_ref: &[f64]) -> NjktLevels {
+    njkt_from_pressure_fn(p_ref.len(), |k| p_ref[k])
+}
+
+#[inline]
+pub(crate) fn njkt_from_half_pressure<T: FullposFloat>(
+    p_h: &[T],
+    nlev: usize,
+    ncol: usize,
+    j: usize,
+) -> NjktLevels {
+    njkt_from_pressure_fn(nlev, |k| {
+        0.5 * (p_h[k * ncol + j].to_f64() + p_h[(k + 1) * ncol + j].to_f64())
+    })
+}
+
+#[inline]
+pub(crate) fn njkt_from_strided<T: FullposFloat>(
+    p: &[T],
+    nlev: usize,
+    ncol: usize,
+    j: usize,
+) -> NjktLevels {
+    njkt_from_pressure_fn(nlev, |k| p[k * ncol + j].to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// Internal validation & tile pointer helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub(crate) struct ColTilePtr<T>(*mut T);
+
+unsafe impl<T: Send> Send for ColTilePtr<T> {}
+unsafe impl<T: Send> Sync for ColTilePtr<T> {}
+
+impl<T> ColTilePtr<T> {
+    #[inline(always)]
+    pub(crate) fn new(buf: &mut [T]) -> Self {
+        Self(buf.as_mut_ptr())
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn write(self, idx: usize, val: T) {
+        unsafe { self.0.add(idx).write(val) };
+    }
+}
+
+#[inline]
+pub(crate) fn verify_len<T>(name: &str, slice: &[T], expected: usize) -> Result<()> {
+    if slice.len() != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{name} length {expected}"),
+            format!("{name} length {}", slice.len()),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn verify_all_lens<T>(pairs: &[(&str, &[T])], expected: usize) -> Result<()> {
+    for &(name, s) in pairs {
+        verify_len(name, s, expected)?;
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn verify_nlev_min(caller: &str, nlev: usize, min_nlev: usize) -> Result<()> {
+    if nlev < min_nlev {
+        return Err(FullposError::InvalidArgument(format!(
+            "{caller} requires nlev >= {min_nlev}, got {nlev}"
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// OpenIFS CY49R1 `CUININ` convective environment half-level initialization
+// ---------------------------------------------------------------------------
+
+/// Batch output for OpenIFS CY49R1 `CUININ` half-level convective initialization.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ConvectiveEnvInitBatch<T> {
+    /// Environmental temperature on half levels `PTENH` [K], shape `(nlev, ncol)`.
+    pub t_enh: Vec<T>,
+    /// Environmental specific humidity on half levels `PQENH` [kg kg-1], shape `(nlev, ncol)`.
+    pub q_enh: Vec<T>,
+    /// Environmental saturation specific humidity on half levels `PQSENH` [kg kg-1], shape `(nlev, ncol)`.
+    pub q_senh: Vec<T>,
+    /// Initialized updraft temperature `PTU` [K], shape `(nlev, ncol)`.
+    pub t_u: Vec<T>,
+    /// Initialized updraft specific humidity `PQU` [kg kg-1], shape `(nlev, ncol)`.
+    pub q_u: Vec<T>,
+    /// Initialized downdraft temperature `PTD` [K], shape `(nlev, ncol)`.
+    pub t_d: Vec<T>,
+    /// Initialized downdraft specific humidity `PQD` [kg kg-1], shape `(nlev, ncol)`.
+    pub q_d: Vec<T>,
+    /// Initialized updraft zonal wind `PUU` [m s-1], shape `(nlev, ncol)`.
+    pub u_u: Vec<T>,
+    /// Initialized updraft meridional wind `PVU` [m s-1], shape `(nlev, ncol)`.
+    pub v_u: Vec<T>,
+    /// Initialized downdraft zonal wind `PUD` [m s-1], shape `(nlev, ncol)`.
+    pub u_d: Vec<T>,
+    /// Initialized downdraft meridional wind `PVD` [m s-1], shape `(nlev, ncol)`.
+    pub v_d: Vec<T>,
+    /// Initialized updraft condensate `PLU` [kg kg-1], shape `(nlev, ncol)`.
+    pub l_u: Vec<T>,
+    /// Layer convective label `KLAB` (`0` = stable), shape `(nlev, ncol)`.
+    pub klab: Vec<u8>,
+}
+
+pub(crate) trait LevelReader: Copy {
+    fn at(self, k: usize, ncol: usize, j: usize) -> f64;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StridedLevels<'a, T>(pub &'a [T]);
+
+impl<T: FullposFloat> LevelReader for StridedLevels<'_, T> {
+    #[inline(always)]
+    fn at(self, k: usize, ncol: usize, j: usize) -> f64 {
+        self.0[k * ncol + j].to_f64()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ColLevels<'a>(pub &'a [f64]);
+
+impl LevelReader for ColLevels<'_> {
+    #[inline(always)]
+    fn at(self, k: usize, _ncol: usize, _j: usize) -> f64 {
+        self.0[k]
+    }
+}
+
+/// Column-level `CUININ` kernel writing into caller-provided `nlev`-length scratch buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cuinin_col<
+    C: MoistThermoSource,
+    K: ConvectionConstSource,
+    T: FullposFloat,
+    Q: LevelReader,
+>(
+    t_en: &[T],
+    q_en: &[T],
+    q_sen: Q,
+    geom: &[T],
+    geom_h: &[T],
+    p_h: &[T],
+    nlev: usize,
+    ncol: usize,
+    j: usize,
+    njkt2: usize,
+    ldphylin: bool,
+    tc: C,
+    cc: K,
+    t_enh_col: &mut [f64],
+    q_enh_col: &mut [f64],
+    q_senh_col: &mut [f64],
+) {
+    let cpd = tc.cp_dry();
+    let inv_cpd = 1.0 / cpd;
+    let rticecu_off = cc.rticecu_offset();
+    let inv_rticecu = cc.inv_rticecu_span();
+    let njkt2_c = njkt2.min(nlev.saturating_sub(1));
+    let adj_stop = nlev.saturating_sub(2);
+
+    t_enh_col[0] = t_en[j].to_f64();
+    q_enh_col[0] = q_en[j].to_f64();
+    q_senh_col[0] = 0.0;
+
+    for k in 1..nlev {
+        let idx = k * ncol + j;
+        let idx_p = (k - 1) * ncol + j;
+        let q_prev = q_en[idx_p].to_f64();
+        let qs_prev = q_sen.at(k - 1, ncol, j);
+        let mut th = ((cpd * t_en[idx_p].to_f64() + geom[idx_p].to_f64())
+            .max(cpd * t_en[idx].to_f64() + geom[idx].to_f64())
+            - geom_h[idx].to_f64())
+            * inv_cpd;
+        let mut qsh = qs_prev;
+        let qh = if k >= adj_stop || k < njkt2_c {
+            q_prev
+        } else {
+            let ph = p_h[idx].to_f64();
+            let (t_adj, qs_adj) = if ldphylin {
+                cuadjtqs_env_init(ph, th, qsh, tc)
+            } else {
+                cuadjtq_conv_point(
+                    ph,
+                    th,
+                    qsh,
+                    CuadjtqMode::ConvectiveSaturation,
+                    false,
+                    false,
+                    rticecu_off,
+                    inv_rticecu,
+                    tc,
+                )
+            };
+            th = t_adj;
+            qsh = qs_adj;
+            (q_prev.min(qs_prev) + (qsh - qs_prev)).max(0.0)
+        };
+        t_enh_col[k] = th;
+        q_enh_col[k] = qh;
+        q_senh_col[k] = qsh;
+    }
+
+    if nlev >= 1 {
+        let bot = (nlev - 1) * ncol + j;
+        t_enh_col[nlev - 1] =
+            (cpd * t_en[bot].to_f64() + geom[bot].to_f64() - geom_h[bot].to_f64()) * inv_cpd;
+        q_enh_col[nlev - 1] = q_en[bot].to_f64();
+    }
+}
+
+/// Diagnose half-level convective environmental profiles and updraft/downdraft initializations
+/// following OpenIFS CY49R1 `CUININ`.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
+    t_en: &[T],
+    q_en: &[T],
+    q_sen: &[T],
+    u_en: Option<&[T]>,
+    v_en: Option<&[T]>,
+    geom: &[T],
+    geom_h: &[T],
+    p_h: &[T],
+    nlev: usize,
+    ncol: usize,
+    njkt2: Option<usize>,
+    ldphylin: bool,
+    constants: Option<&ThermodynamicConstants>,
+    conv_constants: Option<&ConvectionConstants>,
+) -> Result<ConvectiveEnvInitBatch<T>> {
+    verify_nlev_min("diagnose_convective_env_init_batch_with_constants", nlev, 2)?;
+    let n_full = nlev * ncol;
+    let n_half = (nlev + 1) * ncol;
+    verify_all_lens(
+        &[
+            ("t_en", t_en),
+            ("q_en", q_en),
+            ("q_sen", q_sen),
+            ("geom", geom),
+        ],
+        n_full,
+    )?;
+    verify_all_lens(&[("geom_h", geom_h), ("p_h", p_h)], n_half)?;
+    if let Some(u) = u_en {
+        verify_len("u_en", u, n_full)?;
+    }
+    if let Some(v) = v_en {
+        verify_len("v_en", v, n_full)?;
+    }
+
+    let mut out = ConvectiveEnvInitBatch {
+        t_enh: vec![T::ZERO; n_full],
+        q_enh: vec![T::ZERO; n_full],
+        q_senh: vec![T::ZERO; n_full],
+        t_u: vec![T::ZERO; n_full],
+        q_u: vec![T::ZERO; n_full],
+        t_d: vec![T::ZERO; n_full],
+        q_d: vec![T::ZERO; n_full],
+        u_u: vec![T::ZERO; n_full],
+        v_u: vec![T::ZERO; n_full],
+        u_d: vec![T::ZERO; n_full],
+        v_d: vec![T::ZERO; n_full],
+        l_u: vec![T::ZERO; n_full],
+        klab: vec![0_u8; n_full],
+    };
+    if ncol == 0 {
+        return Ok(out);
+    }
+
+    let p_t_enh = ColTilePtr::new(&mut out.t_enh);
+    let p_q_enh = ColTilePtr::new(&mut out.q_enh);
+    let p_q_senh = ColTilePtr::new(&mut out.q_senh);
+    let p_t_u = ColTilePtr::new(&mut out.t_u);
+    let p_q_u = ColTilePtr::new(&mut out.q_u);
+    let p_t_d = ColTilePtr::new(&mut out.t_d);
+    let p_q_d = ColTilePtr::new(&mut out.q_d);
+    let p_u_u = ColTilePtr::new(&mut out.u_u);
+    let p_v_u = ColTilePtr::new(&mut out.v_u);
+    let p_u_d = ColTilePtr::new(&mut out.u_d);
+    let p_v_d = ColTilePtr::new(&mut out.v_d);
+
+    dispatch_conv!(constants, conv_constants, |tc, cc| {
+        for_each_col_tile(ncol, |start, end| {
+            let mut t_enh_col = vec![0.0_f64; nlev];
+            let mut q_enh_col = vec![0.0_f64; nlev];
+            let mut q_senh_col = vec![0.0_f64; nlev];
+            for j in start..end {
+                let njkt2_col = njkt2.map_or_else(
+                    || njkt_from_half_pressure(p_h, nlev, ncol, j).njkt2,
+                    |v| v.min(nlev - 1),
+                );
+                cuinin_col(
+                    t_en,
+                    q_en,
+                    StridedLevels(q_sen),
+                    geom,
+                    geom_h,
+                    p_h,
+                    nlev,
+                    ncol,
+                    j,
+                    njkt2_col,
+                    ldphylin,
+                    tc,
+                    cc,
+                    &mut t_enh_col,
+                    &mut q_enh_col,
+                    &mut q_senh_col,
+                );
+                for k in 0..nlev {
+                    let idx = k * ncol + j;
+                    let th = T::from_f64(t_enh_col[k]);
+                    let qh = T::from_f64(q_enh_col[k]);
+                    let qsh = T::from_f64(q_senh_col[k]);
+                    let ik = k.saturating_sub(1) * ncol + j;
+                    let uu = u_en.map_or(T::ZERO, |s| s[ik]);
+                    let vu = v_en.map_or(T::ZERO, |s| s[ik]);
+                    unsafe {
+                        p_t_enh.write(idx, th);
+                        p_q_enh.write(idx, qh);
+                        p_q_senh.write(idx, qsh);
+                        p_t_u.write(idx, th);
+                        p_t_d.write(idx, th);
+                        p_q_u.write(idx, qh);
+                        p_q_d.write(idx, qh);
+                        p_u_u.write(idx, uu);
+                        p_u_d.write(idx, uu);
+                        p_v_u.write(idx, vu);
+                        p_v_d.write(idx, vu);
+                    }
+                }
+            }
+        });
+        Ok(out)
+    })
+}
+
+/// Diagnose half-level convective environmental profiles (`CUININ`) with default constants.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_convective_env_init_batch<T: FullposFloat>(
+    t_en: &[T],
+    q_en: &[T],
+    q_sen: &[T],
+    u_en: Option<&[T]>,
+    v_en: Option<&[T]>,
+    geom: &[T],
+    geom_h: &[T],
+    p_h: &[T],
+    nlev: usize,
+    ncol: usize,
+    njkt2: Option<usize>,
+    ldphylin: bool,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<ConvectiveEnvInitBatch<T>> {
+    diagnose_convective_env_init_batch_with_constants(
+        t_en, q_en, q_sen, u_en, v_en, geom, geom_h, p_h, nlev, ncol, njkt2, ldphylin, constants,
+        None,
+    )
+}

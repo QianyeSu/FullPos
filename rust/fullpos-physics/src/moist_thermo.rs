@@ -246,9 +246,10 @@ pub fn saturation_state_with_constants(
 // Internal zero-overhead ThermoConstSource + MoistConstSource dispatch
 // ---------------------------------------------------------------------------
 
-trait MoistThermoSource: ThermoConstSource {
+pub(crate) trait MoistThermoSource: ThermoConstSource {
     fn ralvdcp(self) -> f64;
     fn ralsdcp(self) -> f64;
+    fn ralfdcp(self) -> f64;
 }
 
 impl MoistThermoSource for DefaultThermo {
@@ -260,6 +261,10 @@ impl MoistThermoSource for DefaultThermo {
     fn ralsdcp(self) -> f64 {
         RALSDCP
     }
+    #[inline(always)]
+    fn ralfdcp(self) -> f64 {
+        RLMLT / RCPD
+    }
 }
 
 impl MoistThermoSource for CustomThermo {
@@ -270,6 +275,10 @@ impl MoistThermoSource for CustomThermo {
     #[inline(always)]
     fn ralsdcp(self) -> f64 {
         (self.lv() + RLMLT) / self.cp_dry()
+    }
+    #[inline(always)]
+    fn ralfdcp(self) -> f64 {
+        RLMLT / self.cp_dry()
     }
 }
 
@@ -650,6 +659,46 @@ fn eval_pair_tiled<T: FullposFloat, F: Fn(usize) -> (f64, f64) + Sync>(
 // OpenIFS CY49R1 `fcttre.func.h` statement functions
 // ---------------------------------------------------------------------------
 
+#[inline(always)]
+pub(crate) fn foealfcu_with_span(
+    t: f64,
+    t_ref: f64,
+    rticecu_offset: f64,
+    inv_rticecu_span: f64,
+) -> f64 {
+    mixed_alpha_from_span(t, t_ref, rticecu_offset, inv_rticecu_span)
+}
+
+#[inline(always)]
+pub(crate) fn foeewm_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 {
+    let t_safe = clamp_t_safe(t, DefaultMoist);
+    let alpha = mixed_alpha_from_span(
+        t_safe,
+        tc.t_ref(),
+        DEFAULT_RTICE_OFFSET,
+        DefaultMoist.inv_rtice_span(),
+    );
+    zew_from_alpha(t_safe, alpha, tc, DefaultMoist)
+}
+
+#[inline(always)]
+pub(crate) fn foeldcp_with_tc<C: MoistThermoSource>(t: f64, tc: C) -> f64 {
+    if t >= tc.t_ref() {
+        tc.ralvdcp()
+    } else {
+        tc.ralsdcp()
+    }
+}
+
+#[inline(always)]
+pub(crate) fn foelh_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 {
+    if t >= tc.t_ref() {
+        tc.lv()
+    } else {
+        tc.lv() + RLMLT
+    }
+}
+
 /// Convective liquid-phase fraction `FOEALFCU(T)` (`fcttre.func.h`).
 #[inline]
 pub fn foealfcu(temperature: f64) -> f64 {
@@ -718,6 +767,76 @@ fn satur_with_tc<C: ThermoConstSource, M: MoistConstSource>(
     let zqs = (zew / p).min(mc.zqmax());
     let zcor = 1.0 / (1.0 - tc.retv() * zqs);
     zqs * zcor
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConvMoist {
+    rticecu_offset: f64,
+    inv_rticecu_span: f64,
+}
+
+impl MoistConstSource for ConvMoist {
+    #[inline(always)]
+    fn r3les(self) -> f64 {
+        R3LES
+    }
+    #[inline(always)]
+    fn r3ies(self) -> f64 {
+        R3IES
+    }
+    #[inline(always)]
+    fn r4les(self) -> f64 {
+        R4LES
+    }
+    #[inline(always)]
+    fn r4ies(self) -> f64 {
+        R4IES
+    }
+    #[inline(always)]
+    fn rtice_offset(self) -> f64 {
+        DEFAULT_RTICE_OFFSET
+    }
+    #[inline(always)]
+    fn rticecu_offset(self) -> f64 {
+        self.rticecu_offset
+    }
+    #[inline(always)]
+    fn inv_rtice_span(self) -> f64 {
+        DefaultMoist.inv_rtice_span()
+    }
+    #[inline(always)]
+    fn inv_rticecu_span(self) -> f64 {
+        self.inv_rticecu_span
+    }
+    #[inline(always)]
+    fn zqmax(self) -> f64 {
+        ZQMAX
+    }
+    #[inline(always)]
+    fn rlpal1(self) -> f64 {
+        RLPAL1
+    }
+    #[inline(always)]
+    fn rlpal2(self) -> f64 {
+        RLPAL2
+    }
+}
+
+#[inline(always)]
+pub(crate) fn satur_conv_with_tc<C: ThermoConstSource>(
+    p: f64,
+    t: f64,
+    flag: SaturFlag,
+    ldphylin: bool,
+    rticecu_offset: f64,
+    inv_rticecu_span: f64,
+    tc: C,
+) -> f64 {
+    let mc = ConvMoist {
+        rticecu_offset,
+        inv_rticecu_span,
+    };
+    satur_with_tc(p, t, flag, ldphylin, tc, mc)
 }
 
 #[inline(always)]
@@ -1003,6 +1122,54 @@ fn cuadjtq_with_tc<C: MoistThermoSource, M: MoistConstSource>(
         mc,
     );
     (t1 + ldcp2 * zcond1, q1 - zcond1)
+}
+
+#[inline(always)]
+pub(crate) fn cuadjtq_conv_point<C: MoistThermoSource>(
+    p: f64,
+    t: f64,
+    q: f64,
+    mode: CuadjtqMode,
+    ldphylin: bool,
+    water_only_mask: bool,
+    rticecu_offset: f64,
+    inv_rticecu_span: f64,
+    tc: C,
+) -> (f64, f64) {
+    let mc = ConvMoist {
+        rticecu_offset,
+        inv_rticecu_span,
+    };
+    cuadjtq_with_tc(p, t, q, mode, ldphylin, water_only_mask, tc, mc)
+}
+
+#[inline(always)]
+pub(crate) fn cuadjtqs_env_init<C: MoistThermoSource>(p: f64, t: f64, q: f64, tc: C) -> (f64, f64) {
+    if !p.is_finite() || !t.is_finite() || !q.is_finite() || p <= 0.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let t_ref = tc.t_ref();
+    let (r3es, r4es, aldcp) = if t > t_ref {
+        (R3LES, R4LES, tc.ralvdcp())
+    } else {
+        (R3IES, R4IES, tc.ralsdcp())
+    };
+    let r5alcp = r3es * (t_ref - r4es) * aldcp;
+    let zqp = 1.0 / p;
+    let mut t_cur = t;
+    let mut q_cur = q;
+    for _ in 0..2 {
+        let zfoeew = tc.r2es() * fast_exp_f64(r3es * (t_cur - t_ref) / (t_cur - r4es));
+        let zqsat_raw = (zqp * zfoeew).min(ZQMAX);
+        let zcor = 1.0 / (1.0 - tc.retv() * zqsat_raw);
+        let zqsat = zqsat_raw * zcor;
+        let denom = t_cur - r4es;
+        let z2s = r5alcp / (denom * denom);
+        let zcond = (q_cur - zqsat) / (1.0 + zqsat * zcor * z2s);
+        t_cur += aldcp * zcond;
+        q_cur -= zcond;
+    }
+    (t_cur, q_cur)
 }
 
 /// 2-pass Newton saturation adjustment `(T_adj, q_adj)` following OpenIFS CY49R1 `cuadjtq.F90`.
