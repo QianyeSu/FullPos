@@ -13,7 +13,15 @@
 
 use std::any::TypeId;
 
-use fullpos_core::constants::RHYDR0;
+use fullpos_core::streaming::should_parallelize;
+pub(crate) use fullpos_core::streaming::{
+    ensure_not_consumed, eval_gphpre_layer_fast, finalize_scalar, fmax_fast, fmin_fast,
+    layer_overlap, reset_vec_with, take_or_clone_vec, Row4Buf, RowBuf, StackScratchBuf,
+};
+pub use fullpos_core::streaming::{
+    MergeableAccumulator, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
+};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
@@ -21,183 +29,6 @@ use crate::column_integral::{BoundSpec, VerticalCoord};
 use crate::constants::{
     use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
 };
-use crate::fast_math::fast_ln_f64;
-use crate::pp_chain::should_parallelize;
-
-/// Maximum columns per Rayon tile (cache-resident, strictly `<= 4096`).
-pub const STREAM_TILE_COLS: usize = 256;
-
-/// Direction of vertical chunk ingestion across `[k_start, k_stop)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamDirection {
-    /// Model top (`k = 0`) toward surface / bottom (`k = nlev`).
-    TopDown,
-    /// Surface / bottom (`k = nlev`) toward model top (`k = 0`).
-    BottomUp,
-}
-
-/// Pre-flight memory footprint breakdown for a streaming vertical accumulator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamingMemoryEstimate {
-    /// Persistent `O(ncol)` accumulator state bytes.
-    pub state_bytes: u64,
-    /// Input chunk bytes per single vertical level across active input arrays.
-    pub per_level_input_bytes: u64,
-    /// Input bytes for `chunk_levels` vertical levels (`per_level_input_bytes * chunk_levels`).
-    pub per_chunk_input_bytes: u64,
-    /// Transient per-thread / Rayon-pool tile scratch bytes (`< 1 MiB / thread`).
-    pub tile_scratch_bytes: u64,
-    /// Conservative total working-set peak bytes (`state_bytes + per_chunk_input_bytes + tile_scratch_bytes`).
-    pub peak_bytes: u64,
-    /// Total number of horizontal columns (`ncol`).
-    pub ncol: usize,
-    /// Total number of vertical levels (`nlev`).
-    pub nlev: usize,
-    /// Vertical chunk size used for `per_chunk_input_bytes` and `peak_bytes`.
-    pub chunk_levels: usize,
-}
-
-impl StreamingMemoryEstimate {
-    /// Construct a validated [`StreamingMemoryEstimate`] (`chunk_levels >= 1`).
-    pub fn new(
-        ncol: usize,
-        nlev: usize,
-        chunk_levels: usize,
-        state_bytes: u64,
-        per_level_input_bytes: u64,
-        tile_scratch_bytes: u64,
-    ) -> Result<Self> {
-        if nlev == 0 {
-            return Err(FullposError::InvalidArgument(
-                "nlev must be positive for StreamingMemoryEstimate".to_string(),
-            ));
-        }
-        if chunk_levels == 0 {
-            return Err(FullposError::InvalidArgument(
-                "chunk_levels must be >= 1 for StreamingMemoryEstimate".to_string(),
-            ));
-        }
-        let per_chunk_input_bytes = per_level_input_bytes.saturating_mul(chunk_levels as u64);
-        let peak_bytes = state_bytes
-            .saturating_add(per_chunk_input_bytes)
-            .saturating_add(tile_scratch_bytes);
-        Ok(Self {
-            state_bytes,
-            per_level_input_bytes,
-            per_chunk_input_bytes,
-            tile_scratch_bytes,
-            peak_bytes,
-            ncol,
-            nlev,
-            chunk_levels,
-        })
-    }
-
-    /// Return `(state_bytes, per_chunk_input_bytes, tile_scratch_bytes, peak_bytes)`.
-    #[inline]
-    pub const fn as_tuple(&self) -> (u64, u64, u64, u64) {
-        (
-            self.state_bytes,
-            self.per_chunk_input_bytes,
-            self.tile_scratch_bytes,
-            self.peak_bytes,
-        )
-    }
-
-    /// Return `(state_bytes, per_level_input_bytes, tile_scratch_bytes, peak_bytes)`.
-    #[inline]
-    pub const fn as_per_level_tuple(&self) -> (u64, u64, u64, u64) {
-        (
-            self.state_bytes,
-            self.per_level_input_bytes,
-            self.tile_scratch_bytes,
-            self.peak_bytes,
-        )
-    }
-}
-
-/// Shared lifecycle protocol for all crate-wide cross-chunk vertical streaming accumulators.
-pub trait StreamingAccumulator {
-    /// Output emitted by [`Self::finalize`].
-    type Output;
-
-    /// Estimate `(state_bytes, per_chunk_input_bytes, tile_scratch_bytes, peak_bytes)` before
-    /// allocating large buffers.
-    fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate>;
-
-    /// Zero internal accumulator state in-place so buffers can be reused across timesteps.
-    fn reset(&mut self);
-
-    /// Finalize accumulated state into final outputs without retaining input chunks.
-    fn finalize(&self) -> Result<Self::Output>;
-
-    /// Finalize accumulated state, optionally consuming internal buffers (`consume = true`)
-    /// for zero-copy ownership transfer.
-    fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
-        let _ = consume;
-        self.finalize()
-    }
-}
-
-/// Shared post-consume lifecycle guard across all `Streaming*Accumulator` structs.
-#[inline]
-pub(crate) fn ensure_not_consumed(consumed: bool) -> Result<()> {
-    if consumed {
-        Err(FullposError::NumericalError(
-            "accumulator buffers were consumed; call reset() before reuse".to_string(),
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-/// Take ownership of `buf` via `std::mem::take` (`O(1)`, zero alloc, zero copy) when
-/// `consume == true`, or clone it when `consume == false`.
-#[inline]
-pub(crate) fn take_or_clone_vec<T: Clone>(buf: &mut Vec<T>, consume: bool) -> Vec<T> {
-    if consume {
-        std::mem::take(buf)
-    } else {
-        buf.clone()
-    }
-}
-
-/// Reset `buf` to `len` elements of `val` in-place when length matches, or reallocate
-/// after a consuming `finalize(consume=True)`.
-#[inline]
-pub(crate) fn reset_vec_with<T: Clone>(buf: &mut Vec<T>, len: usize, val: T) {
-    if buf.len() == len {
-        buf.fill(val);
-    } else {
-        *buf = vec![val; len];
-    }
-}
-
-/// Associative state merge across disjoint spatial or vertical shards (`#65` worker pools).
-pub trait MergeableAccumulator: StreamingAccumulator {
-    /// Combine `other`'s accumulated state into `self`.
-    fn merge(&mut self, other: &Self) -> Result<()>;
-}
-
-/// Compute `(lnpr, alph)` for a single hydrostatic layer `(p_top < p_bot)`.
-#[inline(always)]
-pub(crate) fn eval_gphpre_layer_fast(
-    p_top: f64,
-    p_bot: f64,
-    is_top_layer: bool,
-    has_zero_top: bool,
-    top_pressure: f64,
-) -> (f64, f64) {
-    if is_top_layer && has_zero_top && p_top <= top_pressure {
-        let lnpr = fast_ln_f64(p_bot / top_pressure);
-        (lnpr, RHYDR0)
-    } else {
-        let dp = p_bot - p_top;
-        let lnpr = fast_ln_f64(p_bot / p_top);
-        let alph = 1.0 - (p_top / dp) * lnpr;
-        (lnpr, alph)
-    }
-}
 
 #[cold]
 #[inline(never)]
@@ -213,75 +44,6 @@ fn dim_mismatch(expected: impl Into<String>, actual: usize) -> FullposError {
         actual: actual.to_string(),
     }
 }
-
-/// Fast `f64` minimum for pressure-bound geometry.
-#[inline(always)]
-pub(crate) fn fmin_fast(a: f64, b: f64) -> f64 {
-    if a < b {
-        a
-    } else {
-        b
-    }
-}
-
-/// Fast `f64` maximum for pressure-bound geometry.
-#[inline(always)]
-pub(crate) fn fmax_fast(a: f64, b: f64) -> f64 {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
-
-/// Overlap thickness `[eff_top, eff_bot] ∩ [p_lo, p_hi]` clamped at `0.0`.
-#[inline(always)]
-pub(crate) fn layer_overlap(p_lo: f64, p_hi: f64, eff_top: f64, eff_bot: f64) -> f64 {
-    let a = fmax_fast(p_lo, eff_top);
-    let b = fmin_fast(p_hi, eff_bot);
-    fmax_fast(b - a, 0.0)
-}
-
-/// Finalize accumulated integral scalar, dividing by `rg` when `divide_by_g` is set.
-#[inline(always)]
-pub(crate) fn finalize_scalar(acc: f64, divide_by_g: bool, rg: f64) -> f64 {
-    if divide_by_g {
-        acc / rg
-    } else {
-        acc
-    }
-}
-
-/// Stack-backed `f64` row scratch buffer with heap fallback when `len > N`.
-pub(crate) struct StackScratchBuf<const N: usize> {
-    stack: [f64; N],
-    heap: Vec<f64>,
-}
-
-impl<const N: usize> StackScratchBuf<N> {
-    #[inline]
-    pub(crate) fn new() -> Self {
-        Self {
-            stack: [0.0; N],
-            heap: Vec::new(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_mut_slice(&mut self, len: usize) -> &mut [f64] {
-        if len <= N {
-            &mut self.stack[..len]
-        } else {
-            if self.heap.len() < len {
-                self.heap.resize(len, 0.0);
-            }
-            &mut self.heap[..len]
-        }
-    }
-}
-
-pub(crate) type RowBuf = StackScratchBuf<256>;
-pub(crate) type Row4Buf = StackScratchBuf<1024>;
 
 /// Zero-copy monomorphized `f32`/`f64` slice wrapper for column and weather kernels.
 #[derive(Clone, Copy)]

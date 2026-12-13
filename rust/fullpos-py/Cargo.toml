@@ -10,9 +10,14 @@ description = "PyO3 Python extension module (fullpos._fullpos_rs) for Pure-Rust 
 name = "_fullpos_rs"
 crate-type = ["cdylib"]
 
+[features]
+default = ["physics"]
+physics = ["dep:fullpos-physics"]
+
 [dependencies]
 fullpos-core.workspace = true
 fullpos-horizontal.workspace = true
+fullpos-physics = { workspace = true, optional = true }
 fullpos-spectral.workspace = true
 fullpos-vertical.workspace = true
 pyo3.workspace = true

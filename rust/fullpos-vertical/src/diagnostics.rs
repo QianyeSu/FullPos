@@ -22,12 +22,10 @@ use fullpos_core::FullposFloat;
 use rayon::prelude::*;
 
 use crate::constants::{
-    resolve_custom_thermo, CustomThermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    default_custom_thermo, resolve_custom_thermo, CustomThermo, ThermoConstSource,
+    ThermodynamicConstants,
 };
-use crate::fast_math::{
-    fast_exp_f64, fast_exp_f64x4, fast_foew_and_fodlew_f64_with_tc, fast_ln_f64, fast_ln_f64x4,
-    foqs_with_tc,
-};
+use crate::fast_math::{fast_exp_f64, fast_foew_and_fodlew_f64_with_tc, fast_ln_f64, foqs_with_tc};
 use crate::hydrostatic::{
     compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point_with,
     prepare_gphpre_batch, validate_hybrid_ab, HybridTopPrefix,
@@ -36,14 +34,6 @@ use crate::pp_chain::{
     foeewm_cy49r1_with_tc, ppflev_point, ppintp_point, should_parallelize, validate_batch_common,
     PpBracketPoint, PpColTables,
 };
-
-/// Return the [`CustomThermo`] corresponding to CY49R1 `YOMCST` defaults.
-#[inline]
-fn default_custom_thermo() -> CustomThermo {
-    ThermodynamicConstants::default()
-        .into_custom()
-        .expect("default ThermodynamicConstants must be valid")
-}
 
 #[inline]
 fn resolve_fast_custom_thermo(constants: &ThermodynamicConstants) -> Result<CustomThermo> {
@@ -410,196 +400,18 @@ pub(crate) fn fortran_step(x: f64) -> f64 {
     }
 }
 
-/// Latent heat of vaporisation (`delta = 0`) or sublimation (`delta = 1`) at temperature `t` [J kg-1]
-/// (`fcttrm.func.h::FOLH`).
-///
-/// Uses `lv + (cp_vapor - c_liquid) * (t - t_ref) + delta * (RLMLT + (c_liquid - RCS) * (t - t_ref))`
-/// with `c_liquid` (`RCW` by default) coupled across `streaming_budget` and `constants`.
-#[inline]
-pub fn folh(t: f64, delta: f64) -> f64 {
-    DefaultThermo.folh(t, delta)
-}
-
-/// Latent heat of vaporisation/sublimation with custom [`ThermodynamicConstants`].
-#[inline]
-pub fn folh_with_constants(t: f64, delta: f64, constants: &ThermodynamicConstants) -> Result<f64> {
-    Ok(constants.into_custom()?.folh(t, delta))
-}
-
-/// Natural logarithm of saturation vapour pressure `ln(FOEW(t, delta))` given precomputed
-/// `ln_t = t.max(1.0).ln()` (`fcttrm.func.h::FOEW`), eliminating redundant `ln(exp(x))`.
-#[inline]
-pub fn ln_foew_from_lnt(t: f64, ln_t: f64, delta: f64) -> f64 {
-    let thermo = default_custom_thermo();
-    ln_foew_from_lnt_with_tc(t, ln_t, delta, &thermo)
-}
-
-/// Natural logarithm of saturation vapour pressure with custom [`ThermodynamicConstants`].
-#[inline]
-pub fn ln_foew_from_lnt_with_constants(
-    t: f64,
-    ln_t: f64,
-    delta: f64,
-    constants: &ThermodynamicConstants,
-) -> Result<f64> {
-    let thermo = constants.into_custom()?;
-    Ok(ln_foew_from_lnt_with_tc(t, ln_t, delta, &thermo))
-}
-
-#[inline(always)]
-fn ln_foew_from_lnt_with_tc(t: f64, ln_t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
-    let t_safe = t.max(1.0);
-    (thermo.ralpw() + delta * thermo.ralpd())
-        - (thermo.rbetw() + delta * thermo.rbetd()) / t_safe
-        - (thermo.rgamw() + delta * thermo.rgamd()) * ln_t
-}
-
-/// Saturation vapour pressure over liquid water (`delta = 0`) or ice (`delta = 1`) [Pa]
-/// (`fcttrm.func.h::FOEW`).
-#[inline]
-pub fn foew(t: f64, delta: f64) -> f64 {
-    let thermo = default_custom_thermo();
-    foew_with_tc(t, delta, &thermo)
-}
-
-/// Saturation vapour pressure `FOEW(t, delta)` with custom [`ThermodynamicConstants`].
-#[inline]
-pub fn foew_with_constants(t: f64, delta: f64, constants: &ThermodynamicConstants) -> Result<f64> {
-    let thermo = constants.into_custom()?;
-    Ok(foew_with_tc(t, delta, &thermo))
-}
-
-#[inline(always)]
-fn foew_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
-    let t_safe = t.max(1.0);
-    ln_foew_from_lnt_with_tc(t_safe, t_safe.ln(), delta, thermo).exp()
-}
-
-/// Inlineable `<= 2 ULP` `FOEW(t, delta)` using [`fast_ln_f64`] and [`fast_exp_f64`] (zero `libm` calls).
-#[inline(always)]
-pub(crate) fn fast_foew_f64_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
-    let t_safe = t.max(1.0);
-    let ln_t = fast_ln_f64(t_safe);
-    fast_exp_f64(ln_foew_from_lnt_with_tc(t_safe, ln_t, delta, thermo))
-}
-
 #[cfg(test)]
-#[inline(always)]
-fn fast_foew_f64(t: f64, delta: f64) -> f64 {
-    let thermo = default_custom_thermo();
-    fast_foew_f64_with_tc(t, delta, &thermo)
-}
-
-/// 4-lane lockstep `FOEW([f64; 4], [f64; 4])` for SIMD-vectorizable `FPCINCAPE` parcel ascent.
-#[inline(always)]
-fn fast_foew_f64x4_with_tc(t: [f64; 4], delta: [f64; 4], thermo: &CustomThermo) -> [f64; 4] {
-    let mut t_safe = [0.0_f64; 4];
-    for i in 0..4 {
-        t_safe[i] = t[i].max(1.0);
-    }
-    let ln_t = fast_ln_f64x4(t_safe);
-    let mut arg = [0.0_f64; 4];
-    for i in 0..4 {
-        let d = delta[i];
-        arg[i] = (thermo.ralpw() + d * thermo.ralpd())
-            - (thermo.rbetw() + d * thermo.rbetd()) / t_safe[i]
-            - (thermo.rgamw() + d * thermo.rgamd()) * ln_t[i];
-    }
-    fast_exp_f64x4(arg)
-}
-
-/// Fused 4-lane lockstep `(FOEW, FODLEW)` for the saturated moist-ascent Newton loop in
-/// `fpcincape_col_4`: halves divisions from 8 to 4 per iteration and keeps all 4 lanes branchless.
-#[inline(always)]
-fn fast_foew_and_fodlew_f64x4_with_tc(
-    t: [f64; 4],
-    delta: [f64; 4],
-    thermo: &CustomThermo,
-) -> ([f64; 4], [f64; 4]) {
-    let mut t_safe = [0.0_f64; 4];
-    for i in 0..4 {
-        t_safe[i] = t[i].max(1.0);
-    }
-    let ln_t = fast_ln_f64x4(t_safe);
-    let mut arg = [0.0_f64; 4];
-    let mut dlew = [0.0_f64; 4];
-    for i in 0..4 {
-        let d = delta[i];
-        let inv_t = 1.0 / t_safe[i];
-        let b = thermo.rbetw() + d * thermo.rbetd();
-        let g = thermo.rgamw() + d * thermo.rgamd();
-        let b_inv_t = b * inv_t;
-        arg[i] = (thermo.ralpw() + d * thermo.ralpd()) - b_inv_t - g * ln_t[i];
-        dlew[i] = (b_inv_t - g) * inv_t;
-    }
-    (fast_exp_f64x4(arg), dlew)
-}
-
-/// Derivative `d(ln FOEW) / dT` [K-1] (`fcttrm.func.h::FODLEW`).
-#[inline]
-pub fn fodlew(t: f64, delta: f64) -> f64 {
-    let thermo = default_custom_thermo();
-    fodlew_with_tc(t, delta, &thermo)
-}
-
-/// Derivative `d(ln FOEW) / dT` with custom [`ThermodynamicConstants`].
-#[inline]
-pub fn fodlew_with_constants(
-    t: f64,
-    delta: f64,
-    constants: &ThermodynamicConstants,
-) -> Result<f64> {
-    let thermo = constants.into_custom()?;
-    Ok(fodlew_with_tc(t, delta, &thermo))
-}
-
-#[inline(always)]
-fn fodlew_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
-    let t_safe = t.max(1.0);
-    ((thermo.rbetw() + delta * thermo.rbetd()) - (thermo.rgamw() + delta * thermo.rgamd()) * t_safe)
-        / (t_safe * t_safe)
-}
-
-/// Saturation specific humidity from `pesp = es / p` (`fcttrm.func.h::FOQS`).
-#[inline]
-pub fn foqs(pesp: f64) -> f64 {
-    foqs_with_tc(pesp, DefaultThermo)
-}
-
-/// Saturation specific humidity `FOQS(pesp)` with custom [`ThermodynamicConstants`].
-#[inline]
-pub fn foqs_with_constants(pesp: f64, constants: &ThermodynamicConstants) -> Result<f64> {
-    Ok(foqs_with_tc(pesp, constants.into_custom()?))
-}
-
-/// Derivative `d(FOQS) / dT` given `pqs = foqs(pesp)`, `pesp = es / p`, `pdlew = fodlew(t, delta)`
-/// (`fcttrm.func.h::FODQS`).
-#[inline]
-pub fn fodqs(pqs: f64, pesp: f64, pdlew: f64) -> f64 {
-    let thermo = default_custom_thermo();
-    fodqs_with_tc(pqs, pesp, pdlew, &thermo)
-}
-
-/// Derivative `d(FOQS) / dT` with custom [`ThermodynamicConstants`].
-#[inline]
-pub fn fodqs_with_constants(
-    pqs: f64,
-    pesp: f64,
-    pdlew: f64,
-    constants: &ThermodynamicConstants,
-) -> Result<f64> {
-    let thermo = constants.into_custom()?;
-    Ok(fodqs_with_tc(pqs, pesp, pdlew, &thermo))
-}
-
-#[inline(always)]
-fn fodqs_with_tc(pqs: f64, pesp: f64, pdlew: f64, thermo: &CustomThermo) -> f64 {
-    if pesp < 1.0 {
-        pqs * (1.0 + thermo.retv() * pqs) * pdlew
-    } else {
-        pqs * pdlew
-    }
-}
+use fullpos_core::thermo::fast_foew_f64;
+pub(crate) use fullpos_core::thermo::fast_foew_f64_with_tc;
+use fullpos_core::thermo::{
+    fast_foew_and_fodlew_f64x4_with_tc, fast_foew_f64x4_with_tc, fodlew_with_tc, fodqs_with_tc,
+    ln_foew_from_lnt_with_tc,
+};
+pub use fullpos_core::thermo::{
+    fodlew, fodlew_with_constants, fodqs, fodqs_with_constants, foew, foew_with_constants, folh,
+    folh_with_constants, foqs, foqs_with_constants, ln_foew_from_lnt,
+    ln_foew_from_lnt_with_constants,
+};
 
 // ===========================================================================
 // 1. `SEAPRE` (`pp_obs/seapre.F90`) — Search Pressure Level in Standard Profile
@@ -8239,6 +8051,7 @@ fn ctvtot_impl(
 #[cfg(test)]
 mod tier1_parity_tests {
     use super::*;
+    use crate::constants::DefaultThermo;
     use fullpos_core::constants::{RCPD, RCPV, RCW, RD, RETV, RG, RGAMD, RGAMW, RKAPPA, RTT, RV};
 
     /// Unoptimized naive `PPTHPW` matching `ppthpw.F90` with direct `foew(...).ln()` calls.

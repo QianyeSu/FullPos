@@ -1,8 +1,8 @@
-//! PyO3 bindings and fast-path coercion for [`fullpos_vertical::ThermodynamicConstants`].
+//! PyO3 bindings and fast-path coercion for [`fullpos_core::ThermodynamicConstants`].
 
 use std::collections::HashSet;
 
-use fullpos_vertical::ThermodynamicConstants as RustThermodynamicConstants;
+use fullpos_core::ThermodynamicConstants as RustThermodynamicConstants;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};

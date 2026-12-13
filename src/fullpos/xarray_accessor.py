@@ -661,6 +661,10 @@ class _FullposAccessorBase(Generic[_ObjT]):
             num_threads=num_threads,
         )
 
+    def physics_capabilities(self) -> dict[str, Any]:
+        """Return runtime physics capabilities via :func:`fullpos.physics.physics_capabilities`."""
+        return _get_fn(".physics", "physics_capabilities")()
+
     def plan_worker_pool(
         self, task_count: int | None = None, *, level_dim: str | None = None,
         per_worker_base_bytes: int = 0, extra_private_bytes: int = 0,

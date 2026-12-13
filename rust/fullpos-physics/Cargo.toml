@@ -1,0 +1,11 @@
+[package]
+name = "fullpos-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "ECMWF OpenIFS CY49R1 FULLPOS atmospheric physics diagnostics and parameterization primitives"
+
+[dependencies]
+fullpos-core.workspace = true
+rayon.workspace = true

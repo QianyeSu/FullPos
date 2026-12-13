@@ -22,6 +22,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PURE_RUST_CRATES: tuple[str, ...] = (
     "fullpos-core",
     "fullpos-horizontal",
+    "fullpos-physics",
     "fullpos-spectral",
     "fullpos-vertical",
 )
@@ -30,11 +31,13 @@ CRATE_DEPENDENTS: dict[str, tuple[str, ...]] = {
     "fullpos-core": (
         "fullpos-core",
         "fullpos-horizontal",
+        "fullpos-physics",
         "fullpos-spectral",
         "fullpos-vertical",
         "fullpos-py",
     ),
     "fullpos-horizontal": ("fullpos-horizontal", "fullpos-py"),
+    "fullpos-physics": ("fullpos-physics", "fullpos-py"),
     "fullpos-spectral": ("fullpos-spectral", "fullpos-py"),
     "fullpos-vertical": ("fullpos-vertical", "fullpos-py"),
     "fullpos-py": ("fullpos-py",),
