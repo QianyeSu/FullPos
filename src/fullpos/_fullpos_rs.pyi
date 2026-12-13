@@ -1426,7 +1426,341 @@ def regrid_cgrid_vector(
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 
 # --- physics.rs ---
+class MoistThermoConstants:
+    def __new__(
+        cls,
+        *,
+        r3les: float | None = None,
+        r3ies: float | None = None,
+        r4les: float | None = None,
+        r4ies: float | None = None,
+        rtice_offset: float | None = None,
+        rticecu_offset: float | None = None,
+        zqmax: float | None = None,
+        rlpal1: float | None = None,
+        rlpal2: float | None = None,
+    ) -> MoistThermoConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> MoistThermoConstants: ...
+    @property
+    def r3les(self) -> float: ...
+    @property
+    def r3ies(self) -> float: ...
+    @property
+    def r4les(self) -> float: ...
+    @property
+    def r4ies(self) -> float: ...
+    @property
+    def rtice_offset(self) -> float: ...
+    @property
+    def rticecu_offset(self) -> float: ...
+    @property
+    def zqmax(self) -> float: ...
+    @property
+    def rlpal1(self) -> float: ...
+    @property
+    def rlpal2(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(
+        self,
+        *,
+        r3les: float | None = None,
+        r3ies: float | None = None,
+        r4les: float | None = None,
+        r4ies: float | None = None,
+        rtice_offset: float | None = None,
+        rticecu_offset: float | None = None,
+        zqmax: float | None = None,
+        rlpal1: float | None = None,
+        rlpal2: float | None = None,
+    ) -> MoistThermoConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+class SurfaceLayerConstants:
+    def __new__(
+        cls,
+        *,
+        kappa: float | None = None,
+        charnock: float | None = None,
+        repdu2: float | None = None,
+        repust: float | None = None,
+        rnu: float | None = None,
+        rnum_coeff: float | None = None,
+        rnuh_coeff: float | None = None,
+        rnuq_coeff: float | None = None,
+        pbl_height_m: float | None = None,
+        rcdhalf: float | None = None,
+        rchba: float | None = None,
+        rchbb: float | None = None,
+        rchbc: float | None = None,
+        rchbd: float | None = None,
+        rchbhdl: float | None = None,
+        rcheta: float | None = None,
+        rchetb: float | None = None,
+        rz0ice: float | None = None,
+        z0hq_min: float | None = None,
+        zcdfc: float | None = None,
+        knmi_zscale: float | None = None,
+        knmi_zlimval: float | None = None,
+        ocean_rho_w: float | None = None,
+        ocean_rho_a: float | None = None,
+        ocean_cp_w: float | None = None,
+        ocean_kw: float | None = None,
+        ocean_csa: float | None = None,
+        ocean_cra: float | None = None,
+        ocean_dzc: float | None = None,
+        ocean_nu_profile: float | None = None,
+    ) -> SurfaceLayerConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> SurfaceLayerConstants: ...
+    @property
+    def kappa(self) -> float: ...
+    @property
+    def charnock(self) -> float: ...
+    @property
+    def repdu2(self) -> float: ...
+    @property
+    def repust(self) -> float: ...
+    @property
+    def rnu(self) -> float: ...
+    @property
+    def rnum_coeff(self) -> float: ...
+    @property
+    def rnuh_coeff(self) -> float: ...
+    @property
+    def rnuq_coeff(self) -> float: ...
+    @property
+    def pbl_height_m(self) -> float: ...
+    @property
+    def rcdhalf(self) -> float: ...
+    @property
+    def rchba(self) -> float: ...
+    @property
+    def rchbb(self) -> float: ...
+    @property
+    def rchbc(self) -> float: ...
+    @property
+    def rchbd(self) -> float: ...
+    @property
+    def rchbhdl(self) -> float: ...
+    @property
+    def rcheta(self) -> float: ...
+    @property
+    def rchetb(self) -> float: ...
+    @property
+    def rz0ice(self) -> float: ...
+    @property
+    def z0hq_min(self) -> float: ...
+    @property
+    def zcdfc(self) -> float: ...
+    @property
+    def knmi_zscale(self) -> float: ...
+    @property
+    def knmi_zlimval(self) -> float: ...
+    @property
+    def ocean_rho_w(self) -> float: ...
+    @property
+    def ocean_rho_a(self) -> float: ...
+    @property
+    def ocean_cp_w(self) -> float: ...
+    @property
+    def ocean_kw(self) -> float: ...
+    @property
+    def ocean_csa(self) -> float: ...
+    @property
+    def ocean_cra(self) -> float: ...
+    @property
+    def ocean_dzc(self) -> float: ...
+    @property
+    def ocean_nu_profile(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(
+        self,
+        *,
+        kappa: float | None = None,
+        charnock: float | None = None,
+        repdu2: float | None = None,
+        repust: float | None = None,
+        rnu: float | None = None,
+        rnum_coeff: float | None = None,
+        rnuh_coeff: float | None = None,
+        rnuq_coeff: float | None = None,
+        pbl_height_m: float | None = None,
+        rcdhalf: float | None = None,
+        rchba: float | None = None,
+        rchbb: float | None = None,
+        rchbc: float | None = None,
+        rchbd: float | None = None,
+        rchbhdl: float | None = None,
+        rcheta: float | None = None,
+        rchetb: float | None = None,
+        rz0ice: float | None = None,
+        z0hq_min: float | None = None,
+        zcdfc: float | None = None,
+        knmi_zscale: float | None = None,
+        knmi_zlimval: float | None = None,
+        ocean_rho_w: float | None = None,
+        ocean_rho_a: float | None = None,
+        ocean_cp_w: float | None = None,
+        ocean_kw: float | None = None,
+        ocean_csa: float | None = None,
+        ocean_cra: float | None = None,
+        ocean_dzc: float | None = None,
+        ocean_nu_profile: float | None = None,
+    ) -> SurfaceLayerConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
 def physics_capabilities() -> dict[str, Any]: ...
+def physics_satur(
+    pressure: Any,
+    temperature: Any,
+    *,
+    flag: str | int = "cloud",
+    linear_mixed: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_cuadjtq(
+    pressure: Any,
+    temperature: Any,
+    specific_humidity: Any,
+    *,
+    mode: str | int = "moist_masked",
+    linear_mixed: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def physics_wet_bulb_temperature(
+    pressure: Any,
+    temperature: Any,
+    specific_humidity: Any,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_lcl(
+    pressure: Any,
+    temperature: Any,
+    specific_humidity: Any,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def physics_qsupersatclip(
+    pressure: Any,
+    temperature: Any,
+    specific_humidity: Any,
+    *,
+    flag: str | int = "cloud",
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_monin_obukhov_from_fluxes(
+    sshf: Any,
+    slhf: Any,
+    ewss: Any,
+    nsss: Any,
+    temperature: Any,
+    specific_humidity: Any,
+    pressure: Any,
+    height_m: Any,
+    *,
+    flux_sign: str = "ecmwf_downward",
+    accum_seconds: float = 1.0,
+    pbl_height_m: float = 1000.0,
+    include_wstar_gustiness: bool = True,
+    charnock: float = 0.018,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_monin_obukhov_from_profile(
+    u: Any,
+    v: Any,
+    temperature: Any,
+    specific_humidity: Any,
+    pressure: Any,
+    geopotential: Any,
+    dry_static_energy: Any,
+    surface_dry_static_energy: Any,
+    surface_specific_humidity: Any,
+    z0m: Any,
+    z0h: Any,
+    z0q: Any,
+    buoyancy_flux: Any,
+    *,
+    u_curr: Any | None = None,
+    v_curr: Any | None = None,
+    init_zdl: Any | None = None,
+    kitt: int = 3,
+    pbl_height_m: float = 1000.0,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_sea_roughness(
+    u_star: Any,
+    *,
+    charnock: float = 0.018,
+    sea_state_heat: bool = False,
+    charnock_hq: float = 0.018,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
+def physics_screen_level(
+    u: Any,
+    v: Any,
+    specific_humidity: Any,
+    geopotential: Any,
+    surface_dry_static_energy: Any,
+    dry_static_energy: Any,
+    pressure: Any,
+    z0m: Any,
+    zdl_wind: Any,
+    z0ms: Any,
+    z0h: Any,
+    z0q: Any,
+    zdl: Any,
+    surface_specific_humidity: Any,
+    *,
+    pblend: Any | None = None,
+    fblend: Any | None = None,
+    u_curr: Any | None = None,
+    v_curr: Any | None = None,
+    compute_wind: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_ocean_skin_temperature(
+    ssr: Any,
+    slr: Any,
+    sshf: Any,
+    slhf: Any,
+    ewss: Any,
+    nsss: Any,
+    u: Any,
+    v: Any,
+    t_skin_prev: Any,
+    sst: Any,
+    *,
+    u_stokes: Any | None = None,
+    v_stokes: Any | None = None,
+    dt_seconds: float = 3600.0,
+    cool_skin: bool = True,
+    warm_layer: bool = True,
+    langmuir: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
 
 # --- remap_927.rs ---
 def apache_remap_927(
