@@ -2662,6 +2662,542 @@ def physics_diagnose_aerosol_lidar_532nm(
     aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 
+# --- physics_convection.rs ---
+class ConvectionConstants:
+    def __new__(
+        cls,
+        *,
+        entrorg: float | None = None,
+        entr_rh: float | None = None,
+        entshalp: float | None = None,
+        detrpen: float | None = None,
+        entstpc1: float | None = None,
+        entstpc2: float | None = None,
+        entstpc3: float | None = None,
+        entrdd: float | None = None,
+        rmfdeps: float | None = None,
+        rprcon: float | None = None,
+        rmfcmin: float | None = None,
+        rmfcfl: float | None = None,
+        rmflia: float | None = None,
+        rdepths: float | None = None,
+        rcucov: float | None = None,
+        rcpecons: float | None = None,
+        rcvrfactor: float | None = None,
+        rtaumel: float | None = None,
+        rhebc: float | None = None,
+        rtaua: float | None = None,
+        rtaulim: float | None = None,
+        rtaufac: float | None = None,
+        rxmin: float | None = None,
+        rmincape: float | None = None,
+        rmincin: float | None = None,
+        rcapdcycl: float | None = None,
+        rcapqadv: float | None = None,
+        rbase0: float | None = None,
+        rlmin: float | None = None,
+        rplrg: float | None = None,
+        rpldare: float | None = None,
+        cuancape_p_low_pa: float | None = None,
+        cuancape_ml50_pa: float | None = None,
+        cuancape_ml100_pa: float | None = None,
+        cuancape_max_dp_pa: float | None = None,
+        vdf_parcel_excess_k: float | None = None,
+        vdf_parcel_q_excess: float | None = None,
+        vdf_ri_cap: float | None = None,
+        vdf_eis_sc_threshold_k: float | None = None,
+        vdf_repdu2: float | None = None,
+        vdf_cm: float | None = None,
+        ligh_cdepth_min: float | None = None,
+        ligh_cold_depth_min: float | None = None,
+        ligh_cape_min: float | None = None,
+        ligh_cbase_min_km: float | None = None,
+        ligh_cbase_max_km: float | None = None,
+        ligh_zhbmax_km: float | None = None,
+        ligh_precmx_min: float | None = None,
+        ligh_land_beta: float | None = None,
+        ligh_sea_beta: float | None = None,
+        ligh_charge_scale: float | None = None,
+        ligh_linox_scaling: float | None = None,
+        ligh_graup_fall_ms: float | None = None,
+        ligh_snow_fall_ms: float | None = None,
+        ligh_area_ref_scale: float | None = None,
+        ligh_area_exp: float | None = None,
+        ligh_flash_energy_j: float | None = None,
+        ligh_no_per_j: float | None = None,
+        ligh_no_molar_mass_kg: float | None = None,
+        lmfpen: bool | None = None,
+        lmfscv: bool | None = None,
+        lmfmid: bool | None = None,
+        lmfdd: bool | None = None,
+        lmfglac: bool | None = None,
+        lscvliq: bool | None = None,
+        lmfwetb: bool | None = None,
+        lmfenthcons: bool | None = None,
+        lnewtau: bool | None = None,
+        ligh_cshape: bool | None = None,
+    ) -> ConvectionConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float | int | bool]) -> ConvectionConstants: ...
+    @property
+    def entrorg(self) -> float: ...
+    @property
+    def entr_rh(self) -> float: ...
+    @property
+    def entshalp(self) -> float: ...
+    @property
+    def detrpen(self) -> float: ...
+    @property
+    def entstpc1(self) -> float: ...
+    @property
+    def entstpc2(self) -> float: ...
+    @property
+    def entstpc3(self) -> float: ...
+    @property
+    def entrdd(self) -> float: ...
+    @property
+    def rmfdeps(self) -> float: ...
+    @property
+    def rprcon(self) -> float: ...
+    @property
+    def rmfcmin(self) -> float: ...
+    @property
+    def rmfcfl(self) -> float: ...
+    @property
+    def rmflia(self) -> float: ...
+    @property
+    def rdepths(self) -> float: ...
+    @property
+    def rcucov(self) -> float: ...
+    @property
+    def rcpecons(self) -> float: ...
+    @property
+    def rcvrfactor(self) -> float: ...
+    @property
+    def rtaumel(self) -> float: ...
+    @property
+    def rhebc(self) -> float: ...
+    @property
+    def rtaua(self) -> float: ...
+    @property
+    def rtaulim(self) -> float: ...
+    @property
+    def rtaufac(self) -> float: ...
+    @property
+    def rxmin(self) -> float: ...
+    @property
+    def rmincape(self) -> float: ...
+    @property
+    def rmincin(self) -> float: ...
+    @property
+    def rcapdcycl(self) -> float: ...
+    @property
+    def rcapqadv(self) -> float: ...
+    @property
+    def rbase0(self) -> float: ...
+    @property
+    def rlmin(self) -> float: ...
+    @property
+    def rplrg(self) -> float: ...
+    @property
+    def rpldare(self) -> float: ...
+    @property
+    def cuancape_p_low_pa(self) -> float: ...
+    @property
+    def cuancape_ml50_pa(self) -> float: ...
+    @property
+    def cuancape_ml100_pa(self) -> float: ...
+    @property
+    def cuancape_max_dp_pa(self) -> float: ...
+    @property
+    def vdf_parcel_excess_k(self) -> float: ...
+    @property
+    def vdf_parcel_q_excess(self) -> float: ...
+    @property
+    def vdf_ri_cap(self) -> float: ...
+    @property
+    def vdf_eis_sc_threshold_k(self) -> float: ...
+    @property
+    def vdf_repdu2(self) -> float: ...
+    @property
+    def vdf_cm(self) -> float: ...
+    @property
+    def ligh_cdepth_min(self) -> float: ...
+    @property
+    def ligh_cold_depth_min(self) -> float: ...
+    @property
+    def ligh_cape_min(self) -> float: ...
+    @property
+    def ligh_cbase_min_km(self) -> float: ...
+    @property
+    def ligh_cbase_max_km(self) -> float: ...
+    @property
+    def ligh_zhbmax_km(self) -> float: ...
+    @property
+    def ligh_precmx_min(self) -> float: ...
+    @property
+    def ligh_land_beta(self) -> float: ...
+    @property
+    def ligh_sea_beta(self) -> float: ...
+    @property
+    def ligh_charge_scale(self) -> float: ...
+    @property
+    def ligh_linox_scaling(self) -> float: ...
+    @property
+    def ligh_graup_fall_ms(self) -> float: ...
+    @property
+    def ligh_snow_fall_ms(self) -> float: ...
+    @property
+    def ligh_area_ref_scale(self) -> float: ...
+    @property
+    def ligh_area_exp(self) -> float: ...
+    @property
+    def ligh_flash_energy_j(self) -> float: ...
+    @property
+    def ligh_no_per_j(self) -> float: ...
+    @property
+    def ligh_no_molar_mass_kg(self) -> float: ...
+    @property
+    def lmfpen(self) -> bool: ...
+    @property
+    def lmfscv(self) -> bool: ...
+    @property
+    def lmfmid(self) -> bool: ...
+    @property
+    def lmfdd(self) -> bool: ...
+    @property
+    def lmfglac(self) -> bool: ...
+    @property
+    def lscvliq(self) -> bool: ...
+    @property
+    def lmfwetb(self) -> bool: ...
+    @property
+    def lmfenthcons(self) -> bool: ...
+    @property
+    def lnewtau(self) -> bool: ...
+    @property
+    def ligh_cshape(self) -> bool: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float | bool]: ...
+    def overrides(self) -> dict[str, float | bool]: ...
+    def replace(self, **kwargs: float | bool | None) -> ConvectionConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float | bool]]]: ...
+
+class ConvectionDiagConfig:
+    def __new__(
+        cls,
+        *,
+        entrainment_rate: float | None = None,
+        cape_threshold_j_kg: float | None = None,
+    ) -> ConvectionDiagConfig: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> ConvectionDiagConfig: ...
+    @property
+    def entrainment_rate(self) -> float: ...
+    @property
+    def cape_threshold_j_kg(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_convection_constants(self) -> ConvectionConstants: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(
+        self,
+        *,
+        entrainment_rate: float | None = None,
+        cape_threshold_j_kg: float | None = None,
+    ) -> ConvectionDiagConfig: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+class NjktLevels:
+    def __new__(
+        cls,
+        *,
+        njkt1: int | None = None,
+        njkt2: int | None = None,
+        njkt3: int | None = None,
+        njkt4: int | None = None,
+        njkt5: int | None = None,
+        njkt6: int | None = None,
+        njkt7: int | None = None,
+        njkt8: int | None = None,
+    ) -> NjktLevels: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, int]) -> NjktLevels: ...
+    @property
+    def njkt1(self) -> int: ...
+    @property
+    def njkt2(self) -> int: ...
+    @property
+    def njkt3(self) -> int: ...
+    @property
+    def njkt4(self) -> int: ...
+    @property
+    def njkt5(self) -> int: ...
+    @property
+    def njkt6(self) -> int: ...
+    @property
+    def njkt7(self) -> int: ...
+    @property
+    def njkt8(self) -> int: ...
+    def to_dict(self) -> dict[str, int]: ...
+    def replace(
+        self,
+        *,
+        njkt1: int | None = None,
+        njkt2: int | None = None,
+        njkt3: int | None = None,
+        njkt4: int | None = None,
+        njkt5: int | None = None,
+        njkt6: int | None = None,
+        njkt7: int | None = None,
+        njkt8: int | None = None,
+    ) -> NjktLevels: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, int]]]: ...
+
+class StreamingLightningAccumulator:
+    def __init__(
+        self,
+        nlev: int,
+        ncol: int,
+        p_sfc: Any,
+        geoh_sfc: Any,
+        pgaw: Any,
+        cape: Any,
+        ldcum: Any,
+        ldland: Any,
+        kcbot: Any,
+        kctop: Any,
+        *,
+        mode: str | int | None = None,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+        conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+        dtype: Any | None = None,
+    ) -> None: ...
+    @property
+    def direction(self) -> str: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def mode(self) -> int: ...
+    def all_done(self) -> bool: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> dict[str, int]: ...
+    def reset(self) -> None: ...
+    def feed_chunk(
+        self,
+        p: Any,
+        t: Any,
+        plu: Any,
+        pmfu: Any,
+        p_half_top: Any,
+        geoh_top: Any,
+        geof: Any,
+        pfplcl_bot: Any,
+        pfplcn_bot: Any,
+        k_start: int,
+        k_stop: int,
+        *,
+        pqpfroz: Any | None = None,
+    ) -> bool: ...
+    def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
+
+def physics_compute_njkt_from_pressure(p_ref: Any) -> NjktLevels: ...
+def physics_cell_area_km2(pgaw: Any) -> NDArray[Any]: ...
+def physics_diagnose_cape_cin(
+    p: Any,
+    p_h: Any,
+    t: Any,
+    q: Any,
+    *,
+    njkt: NjktLevels | Mapping[str, int] | None = None,
+    ldphylin: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_convective_env_init(
+    t_en: Any,
+    q_en: Any,
+    q_sen: Any,
+    geom: Any,
+    geom_h: Any,
+    p_h: Any,
+    *,
+    u_en: Any | None = None,
+    v_en: Any | None = None,
+    njkt2: int | None = None,
+    ldphylin: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_convective_base(
+    t_enh: Any,
+    q_enh: Any,
+    geom_h: Any,
+    p_h: Any,
+    q_hfl_sfc: Any,
+    ahfs_sfc: Any,
+    kmfl_sfc: Any,
+    t_en: Any,
+    q_en: Any,
+    q_sen: Any,
+    geom: Any,
+    ldland: Any,
+    *,
+    t_enqa: Any | None = None,
+    ldmixs: bool = True,
+    ldtdkmf: bool = True,
+    kindex: int | None = None,
+    njkt: NjktLevels | Mapping[str, int] | None = None,
+    ldphylin: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_edmf_pbl(
+    t: Any,
+    q: Any,
+    u: Any,
+    v: Any,
+    p: Any,
+    p_h: Any,
+    geom: Any,
+    geom_h: Any,
+    pblh: Any,
+    kmfl: Any,
+    khfl: Any,
+    kqfl: Any,
+    ldland: Any,
+    *,
+    slgsm1: Any | None = None,
+    qe: Any | None = None,
+    ptmst: float = 1800.0,
+    use_eis: bool = True,
+    ldphylin: bool = False,
+    njkt: NjktLevels | Mapping[str, int] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_convective_ascent(
+    t_enh: Any,
+    q_enh: Any,
+    t_en: Any,
+    q_en: Any,
+    q_sen: Any,
+    litot: Any,
+    geom: Any,
+    geom_h: Any,
+    p: Any,
+    p_h: Any,
+    vervel: Any,
+    t_u: Any,
+    q_u: Any,
+    l_u: Any,
+    klab: Any,
+    w_ubase: Any,
+    mfub: Any,
+    ldcum: Any,
+    ktype: Any,
+    kcbot: Any,
+    kdpl: Any,
+    *,
+    ptsphy: float = 900.0,
+    ldtdkmf: bool = True,
+    ldphylin: bool = False,
+    njkt7: int | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_convective_cloud_diag(
+    q_u: Any,
+    l_u: Any,
+    mfu: Any,
+    rain: Any,
+    kcbot: Any,
+    kctop: Any,
+    ldcum: Any,
+    *,
+    arprc_in: Any | None = None,
+    ktopc_in: Any | None = None,
+    kbasec_in: Any | None = None,
+    kstep: int | None = None,
+    nradfr: int | None = None,
+    lecumf: bool = True,
+    leradi: bool = True,
+    ldphylin: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_lightning(
+    p: Any,
+    p_half: Any,
+    geoh: Any,
+    geof: Any,
+    t: Any,
+    plu: Any,
+    pmfu: Any,
+    pfplcl: Any,
+    pfplcn: Any,
+    pgaw: Any,
+    cape: Any,
+    ldcum: Any,
+    ldland: Any,
+    kcbot: Any,
+    kctop: Any,
+    *,
+    pqpfroz: Any | None = None,
+    mode: str | int | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_lightning_nox(
+    lat_rad: Any,
+    p_half: Any,
+    geoh: Any,
+    geof: Any,
+    t: Any,
+    ldland: Any,
+    ldlinox: Any,
+    kctop: Any,
+    flash_total: Any,
+    flash_ctg: Any,
+    *,
+    profile_mode: str | int | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_lightning_and_nox(
+    p: Any,
+    p_half: Any,
+    geoh: Any,
+    geof: Any,
+    t: Any,
+    plu: Any,
+    pmfu: Any,
+    pfplcl: Any,
+    pfplcn: Any,
+    pgaw: Any,
+    lat_rad: Any,
+    cape: Any,
+    ldcum: Any,
+    ldland: Any,
+    kcbot: Any,
+    kctop: Any,
+    *,
+    pqpfroz: Any | None = None,
+    mode: str | int | None = None,
+    profile_mode: str | int | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+
 # --- remap_927.rs ---
 def apache_remap_927(
     t: Any,

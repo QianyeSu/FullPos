@@ -1,0 +1,1537 @@
+//! ECMWF OpenIFS CY49R1 CAPE/CIN (`CUANCAPE2`), entraining plume cloud base (`CUBASEN`),
+//! and Eddy-Diffusivity Mass-Flux PBL (`VDFHGHTN`) diagnostics.
+
+use fullpos_core::constants::{RATM, RESTT};
+use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::thermo::foealfa_with_tref;
+use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
+use fullpos_core::{FullposError, FullposFloat, Result};
+
+use super::{
+    cuinin_col, dispatch_conv, njkt_from_half_pressure, njkt_from_strided, verify_all_lens,
+    verify_len, verify_nlev_min, ColLevels, ColTilePtr, ConvectionConstSource, ConvectionConstants,
+    LevelReader, NjktLevels, StridedLevels, NO_LEVEL_U32,
+};
+use crate::moist_thermo::{
+    cuadjtq_conv_point, foealfcu_with_span, foeewm_with_tc, foeldcp_with_tc, foelh_with_tc,
+    satur_conv_with_tc, CuadjtqMode, MoistThermoSource, SaturFlag, R3IES, R3LES, R4IES, R4LES,
+};
+use crate::pbl::{eval_eis_point, DefaultPbl};
+use crate::surface_layer::RKAP;
+
+// ---------------------------------------------------------------------------
+// 1. OpenIFS CY49R1 `CUANCAPE2` (MUCAPE, MLCAPE_50, MLCAPE_100, CIN, P_DEPL)
+// ---------------------------------------------------------------------------
+
+/// Batch output for OpenIFS CY49R1 `CUANCAPE2` CAPE/CIN diagnostics.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CapeCinBatch<T> {
+    /// Approximate `theta_e` CAPE `PCAPE(:,0)` [J kg-1].
+    pub cape_thetae: Vec<T>,
+    /// Most-unstable `theta_v` CAPE `PCAPE(:,1)` [J kg-1].
+    pub mucape: Vec<T>,
+    /// 50 hPa mixed-layer `theta_v` CAPE `PCAPE(:,2)` [J kg-1].
+    pub mlcape_50: Vec<T>,
+    /// 100 hPa mixed-layer `theta_v` CAPE `PCAPE(:,3)` [J kg-1].
+    pub mlcape_100: Vec<T>,
+    /// Most-unstable convective inhibition `PCIN(:,1)` [J kg-1] (`>= 0`).
+    pub mucin: Vec<T>,
+    /// 50 hPa mixed-layer convective inhibition `PCIN(:,2)` [J kg-1] (`>= 0`).
+    pub mlcin_50: Vec<T>,
+    /// 100 hPa mixed-layer convective inhibition `PCIN(:,3)` [J kg-1] (`>= 0`).
+    pub mlcin_100: Vec<T>,
+    /// Departure pressure level of most-unstable parcel `PPDEPL` [Pa].
+    pub p_depl: Vec<T>,
+}
+
+struct CapeColScratch {
+    zexn: Vec<f64>,
+    zthetad: Vec<f64>,
+    zthv: Vec<f64>,
+    zzdz: Vec<f64>,
+    zthmix: Vec<f64>,
+    zqmix: Vec<f64>,
+    zpmix: Vec<f64>,
+    zplcl: Vec<f64>,
+    zcape: Vec<f64>,
+    llpap: Vec<bool>,
+}
+
+impl CapeColScratch {
+    fn new(nlev: usize) -> Self {
+        Self {
+            zexn: vec![0.0; nlev],
+            zthetad: vec![0.0; nlev],
+            zthv: vec![0.0; nlev],
+            zzdz: vec![0.0; nlev],
+            zthmix: vec![0.0; nlev],
+            zqmix: vec![0.0; nlev],
+            zpmix: vec![0.0; nlev],
+            zplcl: vec![0.0; nlev],
+            zcape: vec![0.0; nlev],
+            llpap: vec![false; nlev],
+        }
+    }
+}
+
+#[inline(always)]
+fn cuancape_lcl_pressure(
+    q_mix: f64,
+    p_mix: f64,
+    th_mix: f64,
+    t_mix: f64,
+    zcst: f64,
+    t_ref: f64,
+    zorkappa: f64,
+) -> f64 {
+    let ztemp = fast_ln_f64(q_mix.max(1.0e-4) * p_mix * zcst);
+    let ztd = (R4LES * ztemp - R3LES * t_ref) / (ztemp - R3LES);
+    let ztlcl =
+        ztd - (0.212 + 1.571e-3 * (ztd - t_ref) - 4.36e-4 * (t_mix - t_ref)) * (t_mix - ztd);
+    let ztlcl_clamped = ztlcl.clamp(160.0, t_mix);
+    RATM * fast_exp_f64(zorkappa * fast_ln_f64(ztlcl_clamped / th_mix))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
+    p: &[T],
+    p_h: &[T],
+    t: &[T],
+    q: &[T],
+    nlev: usize,
+    ncol: usize,
+    j: usize,
+    njkt: NjktLevels,
+    ldphylin: bool,
+    tc: C,
+    cc: K,
+    sc: &mut CapeColScratch,
+) -> [f64; 8] {
+    let rd = tc.rd();
+    let rv = tc.rv();
+    let retv = tc.retv();
+    let rkappa = tc.rkappa();
+    let zorkappa = 1.0 / rkappa;
+    let t_ref = tc.t_ref();
+    let zcst = 1.0 / (RESTT * rd / rv);
+    let p_low = cc.cuancape_p_low_pa();
+    let ml_depths = [cc.cuancape_ml50_pa(), cc.cuancape_ml100_pa()];
+    let max_dp = cc.cuancape_max_dp_pa();
+    let rmincin = cc.rmincin();
+    let rticecu_off = cc.rticecu_offset();
+    let inv_rticecu = cc.inv_rticecu_span();
+
+    let njkt1 = njkt.njkt1.clamp(1, nlev - 1);
+    let njkt2 = njkt.njkt2.clamp(1, nlev - 1);
+    let njkt4 = njkt.njkt4.clamp(1, nlev - 1);
+
+    for k in 0..nlev {
+        let idx = k * ncol + j;
+        let pk = p[idx].to_f64();
+        let tk = t[idx].to_f64();
+        let qk = q[idx].to_f64();
+        let ph_top = p_h[idx].to_f64();
+        let ph_bot = p_h[(k + 1) * ncol + j].to_f64();
+        if !pk.is_finite()
+            || !tk.is_finite()
+            || !qk.is_finite()
+            || !ph_top.is_finite()
+            || !ph_bot.is_finite()
+            || pk <= 0.0
+            || tk <= 0.0
+        {
+            return [f64::NAN; 8];
+        }
+        sc.llpap[k] = false;
+        sc.zcape[k] = 0.0;
+    }
+    let ph_sfc = p_h[nlev * ncol + j].to_f64();
+    if !ph_sfc.is_finite() {
+        return [f64::NAN; 8];
+    }
+
+    let bot_idx = (nlev - 1) * ncol + j;
+    sc.zexn[nlev - 1] = fast_exp_f64(rkappa * fast_ln_f64(RATM / p[bot_idx].to_f64()));
+
+    for k in (njkt2..=(nlev - 2)).rev() {
+        let idx = k * ncol + j;
+        let pk = p[idx].to_f64();
+        let tk = t[idx].to_f64();
+        let qk = q[idx].to_f64();
+        let active = pk > p_low;
+        sc.llpap[k] = active;
+        if active {
+            let zrpap = 1.0 / pk;
+            let mut zqs = (foeewm_with_tc(tk, tc) * zrpap).max(1.0e-8);
+            zqs /= 1.0 - retv * zqs;
+            let exn = fast_exp_f64(rkappa * fast_ln_f64(RATM * zrpap));
+            sc.zexn[k] = exn;
+            let zth = tk * exn;
+            let zthetes = zth * fast_exp_f64(foeldcp_with_tc(tk, tc) * zqs / tk);
+            sc.zthetad[k] = 1.0 / zthetes;
+            sc.zthv[k] = 1.0 / (zth * (1.0 + retv * qk));
+            let dp = p_h[(k + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
+            sc.zzdz[k] = dp * zrpap * rd * tk * (1.0 + retv * qk);
+        }
+    }
+
+    for jkk in (njkt1..=(nlev - 2)).rev() {
+        sc.zcape[jkk] = 0.0;
+        let ztmix;
+        if ph_sfc - p_h[(jkk - 1) * ncol + j].to_f64() < 6_000.0 {
+            let mut th_sum = 0.0;
+            let mut q_sum = 0.0;
+            let mut p_sum = 0.0;
+            for jk in (jkk - 1..=jkk + 1).rev() {
+                if p_sum <= 3_000.0 {
+                    let idx = jk * ncol + j;
+                    let zdp = p_h[(jk + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
+                    p_sum += zdp;
+                    th_sum += t[idx].to_f64() * zdp * sc.zexn[jk];
+                    q_sum += q[idx].to_f64() * zdp;
+                }
+            }
+            let zp = 1.0 / p_sum;
+            sc.zqmix[jkk] = q_sum * zp;
+            sc.zpmix[jkk] = p_h[(jkk + 2) * ncol + j].to_f64() - 0.5 * p_sum;
+            sc.zthmix[jkk] = th_sum * zp;
+            ztmix = sc.zthmix[jkk] * fast_exp_f64(rkappa * fast_ln_f64(sc.zpmix[jkk] / RATM));
+        } else {
+            let idx = jkk * ncol + j;
+            let qk = q[idx].to_f64();
+            let pk = p[idx].to_f64();
+            let tk = t[idx].to_f64();
+            sc.zqmix[jkk] = qk;
+            sc.zpmix[jkk] = pk;
+            ztmix = tk;
+            sc.zthmix[jkk] = tk * fast_exp_f64(rkappa * fast_ln_f64(RATM / pk));
+        }
+        let ztheteu =
+            sc.zthmix[jkk] * fast_exp_f64(foeldcp_with_tc(ztmix, tc) * sc.zqmix[jkk] / ztmix);
+        let llz = (ph_sfc - p_h[jkk * ncol + j].to_f64()) < max_dp;
+        let zplcl = cuancape_lcl_pressure(
+            sc.zqmix[jkk],
+            sc.zpmix[jkk],
+            sc.zthmix[jkk],
+            ztmix,
+            zcst,
+            t_ref,
+            zorkappa,
+        );
+        sc.zplcl[jkk] = zplcl;
+        if llz {
+            for jk in (njkt2..=jkk).rev() {
+                if sc.llpap[jk] {
+                    let ztemp = ztheteu * sc.zthetad[jk] - 1.0;
+                    if p[jk * ncol + j].to_f64() <= zplcl && ztemp > 0.0 {
+                        sc.zcape[jkk] += ztemp * sc.zzdz[jk];
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cape_thetae = 0.0;
+    let mut jdep0 = nlev - 2;
+    for jk in (njkt1..=(nlev - 2)).rev() {
+        if sc.zcape[jk] > cape_thetae {
+            cape_thetae = sc.zcape[jk];
+            jdep0 = jk;
+        }
+    }
+    let p_depl = p[jdep0 * ncol + j].to_f64();
+
+    // Mixed-layer 50 hPa and 100 hPa parcels
+    let zdp_bot = ph_sfc - p_h[(nlev - 1) * ncol + j].to_f64();
+    let mut ml_pmix = [zdp_bot; 2];
+    let mut ml_thmix = [t[bot_idx].to_f64() * zdp_bot * sc.zexn[nlev - 1]; 2];
+    let mut ml_qmix = [q[bot_idx].to_f64() * zdp_bot; 2];
+    let mut zpmixa = zdp_bot;
+    for jk in (njkt4..=(nlev - 2)).rev() {
+        let idx = jk * ncol + j;
+        let zdp = p_h[(jk + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
+        zpmixa += zdp;
+        for m in 0..2 {
+            if zpmixa <= ml_depths[m] {
+                ml_pmix[m] += zdp;
+                ml_thmix[m] += t[idx].to_f64() * zdp * sc.zexn[jk];
+                ml_qmix[m] += q[idx].to_f64() * zdp;
+            }
+        }
+    }
+    let mut ml_plcl = [0.0_f64; 2];
+    for m in 0..2 {
+        let zp = 1.0 / ml_pmix[m];
+        ml_thmix[m] *= zp;
+        ml_qmix[m] *= zp;
+        ml_pmix[m] = ph_sfc - 0.5 * ml_pmix[m];
+        let ztmix = ml_thmix[m] * fast_exp_f64(rkappa * fast_ln_f64(ml_pmix[m] / RATM));
+        ml_plcl[m] = cuancape_lcl_pressure(
+            ml_qmix[m],
+            ml_pmix[m],
+            ml_thmix[m],
+            ztmix,
+            zcst,
+            t_ref,
+            zorkappa,
+        );
+    }
+
+    let parcels = [
+        (
+            sc.zthmix[jdep0],
+            sc.zqmix[jdep0],
+            sc.zpmix[jdep0],
+            sc.zplcl[jdep0],
+        ),
+        (ml_thmix[0], ml_qmix[0], ml_pmix[0], ml_plcl[0]),
+        (ml_thmix[1], ml_qmix[1], ml_pmix[1], ml_plcl[1]),
+    ];
+    let mut cape_out = [0.0_f64; 3];
+    let mut cin_out = [0.0_f64; 3];
+
+    for (jn, &(thmix, qmix, pmix, plcl)) in parcels.iter().enumerate() {
+        let mut zcin2 = 0.0;
+        let mut zcape_v = 0.0;
+        let mut ztu_prev = thmix / sc.zexn[nlev - 2];
+        let mut zqs_prev = qmix;
+        if nlev >= 3 && njkt2 <= nlev - 3 {
+            for jk in (njkt2..=(nlev - 3)).rev() {
+                if sc.llpap[jk] {
+                    let pk = p[jk * ncol + j].to_f64();
+                    let mut ztu = ztu_prev * sc.zexn[jk + 1] / sc.zexn[jk];
+                    let mut zqs = zqs_prev;
+                    if pk <= plcl {
+                        let (t_adj, q_adj) = cuadjtq_conv_point(
+                            pk,
+                            ztu,
+                            zqs,
+                            CuadjtqMode::UpdraftCondensation,
+                            ldphylin,
+                            false,
+                            rticecu_off,
+                            inv_rticecu,
+                            tc,
+                        );
+                        ztu = t_adj;
+                        zqs = q_adj;
+                    }
+                    if pk <= pmix {
+                        let ztvemp = ztu * sc.zexn[jk] * (1.0 + retv * zqs) * sc.zthv[jk] - 1.0;
+                        if pk <= plcl {
+                            zcape_v += ztvemp.max(0.0) * sc.zzdz[jk];
+                        }
+                        if ztvemp < 0.0 && zcape_v < 20.0 {
+                            zcin2 += ztvemp * sc.zzdz[jk];
+                        }
+                    }
+                    ztu_prev = ztu;
+                    zqs_prev = zqs;
+                }
+            }
+        }
+        cin_out[jn] = -rmincin.max(zcin2);
+        cape_out[jn] = zcape_v;
+    }
+
+    [
+        cape_thetae,
+        cape_out[0],
+        cape_out[1],
+        cape_out[2],
+        cin_out[0],
+        cin_out[1],
+        cin_out[2],
+        p_depl,
+    ]
+}
+
+/// Diagnose OpenIFS CY49R1 `CUANCAPE2` CAPE/CIN diagnostics across `(nlev, ncol)` columns.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
+    p: &[T],
+    p_h: &[T],
+    t: &[T],
+    q: &[T],
+    nlev: usize,
+    ncol: usize,
+    njkt: Option<NjktLevels>,
+    ldphylin: bool,
+    constants: Option<&ThermodynamicConstants>,
+    conv_constants: Option<&ConvectionConstants>,
+) -> Result<CapeCinBatch<T>> {
+    verify_nlev_min("diagnose_cape_cin_batch_with_constants", nlev, 3)?;
+    let n_full = nlev * ncol;
+    let n_half = (nlev + 1) * ncol;
+    verify_all_lens(&[("p", p), ("t", t), ("q", q)], n_full)?;
+    verify_len("p_h", p_h, n_half)?;
+
+    let mut out = CapeCinBatch {
+        cape_thetae: vec![T::ZERO; ncol],
+        mucape: vec![T::ZERO; ncol],
+        mlcape_50: vec![T::ZERO; ncol],
+        mlcape_100: vec![T::ZERO; ncol],
+        mucin: vec![T::ZERO; ncol],
+        mlcin_50: vec![T::ZERO; ncol],
+        mlcin_100: vec![T::ZERO; ncol],
+        p_depl: vec![T::ZERO; ncol],
+    };
+    if ncol == 0 {
+        return Ok(out);
+    }
+
+    let p_ct = ColTilePtr::new(&mut out.cape_thetae);
+    let p_mu = ColTilePtr::new(&mut out.mucape);
+    let p_ml50 = ColTilePtr::new(&mut out.mlcape_50);
+    let p_ml100 = ColTilePtr::new(&mut out.mlcape_100);
+    let p_mucin = ColTilePtr::new(&mut out.mucin);
+    let p_cin50 = ColTilePtr::new(&mut out.mlcin_50);
+    let p_cin100 = ColTilePtr::new(&mut out.mlcin_100);
+    let p_depl = ColTilePtr::new(&mut out.p_depl);
+
+    dispatch_conv!(constants, conv_constants, |tc, cc| {
+        for_each_col_tile(ncol, |start, end| {
+            let mut sc = CapeColScratch::new(nlev);
+            for j in start..end {
+                let njkt_col = njkt
+                    .unwrap_or_else(|| njkt_from_strided(p, nlev, ncol, j))
+                    .clamp_for_nlev(nlev);
+                let res = cuancape_col(
+                    p, p_h, t, q, nlev, ncol, j, njkt_col, ldphylin, tc, cc, &mut sc,
+                );
+                unsafe {
+                    p_ct.write(j, T::from_f64(res[0]));
+                    p_mu.write(j, T::from_f64(res[1]));
+                    p_ml50.write(j, T::from_f64(res[2]));
+                    p_ml100.write(j, T::from_f64(res[3]));
+                    p_mucin.write(j, T::from_f64(res[4]));
+                    p_cin50.write(j, T::from_f64(res[5]));
+                    p_cin100.write(j, T::from_f64(res[6]));
+                    p_depl.write(j, T::from_f64(res[7]));
+                }
+            }
+        });
+        Ok(out)
+    })
+}
+
+/// Diagnose OpenIFS CY49R1 `CUANCAPE2` CAPE/CIN diagnostics using default constants.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_cape_cin_batch<T: FullposFloat>(
+    p: &[T],
+    p_h: &[T],
+    t: &[T],
+    q: &[T],
+    nlev: usize,
+    ncol: usize,
+    njkt: Option<NjktLevels>,
+    ldphylin: bool,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<CapeCinBatch<T>> {
+    diagnose_cape_cin_batch_with_constants(
+        p, p_h, t, q, nlev, ncol, njkt, ldphylin, constants, None,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 2. OpenIFS CY49R1 `CUBASEN` convective cloud-base / plume trigger
+// ---------------------------------------------------------------------------
+
+/// Batch output for OpenIFS CY49R1 `CUBASEN` convective base and plume diagnostics.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ConvectiveBaseBatch<T> {
+    /// Updraft temperature `PTU` [K], shape `(nlev, ncol)`.
+    pub t_u: Vec<T>,
+    /// Updraft specific humidity `PQU` [kg kg-1], shape `(nlev, ncol)`.
+    pub q_u: Vec<T>,
+    /// Updraft liquid/ice condensate `PLU` [kg kg-1], shape `(nlev, ncol)`.
+    pub l_u: Vec<T>,
+    /// Surface-parcel updraft kinetic energy on half levels `PWU2H` [m2 s-2], shape `(nlev, ncol)`.
+    pub wu2_h: Vec<T>,
+    /// Updraft vertical velocity at cloud base `PWUBASE` [m s-1], shape `(ncol,)`.
+    pub w_ubase: Vec<T>,
+    /// Convective layer flag `KLAB` (`0` stable, `1` subcloud, `2` cloud), shape `(nlev, ncol)`.
+    pub klab: Vec<u8>,
+    /// Active convection flag `LDCUM`, shape `(ncol,)`.
+    pub ldcum: Vec<bool>,
+    /// Boundary-layer cloud flag `LDSC`, shape `(ncol,)`.
+    pub ldsc: Vec<bool>,
+    /// 0-based convective cloud base level `KCBOT` (`NO_LEVEL_U32` if none), shape `(ncol,)`.
+    pub kcbot: Vec<u32>,
+    /// 0-based boundary-layer cloud base level `KBOTSC` (`NO_LEVEL_U32` if none), shape `(ncol,)`.
+    pub kbotsc: Vec<u32>,
+    /// 0-based convective cloud top level `KCTOP` (`NO_LEVEL_U32` if none), shape `(ncol,)`.
+    pub kctop: Vec<u32>,
+    /// 0-based parcel departure level `KDPL`, shape `(ncol,)`.
+    pub kdpl: Vec<u32>,
+    /// Maximum pseudoadiabatic plume CAPE `PCAPE` [J kg-1], shape `(ncol,)`.
+    pub cape: Vec<T>,
+}
+
+struct CubasenScratch {
+    t_enh: Vec<f64>,
+    q_enh: Vec<f64>,
+    q_senh: Vec<f64>,
+    s_enh: Vec<f64>,
+    z_tu: Vec<f64>,
+    z_qu: Vec<f64>,
+    z_lu: Vec<f64>,
+    z_suh: Vec<f64>,
+    z_buoh: Vec<f64>,
+    z_wu2h: Vec<f64>,
+    t_u: Vec<f64>,
+    q_u: Vec<f64>,
+    l_u: Vec<f64>,
+    wu2_h: Vec<f64>,
+    ilab: Vec<u8>,
+    klab: Vec<u8>,
+    zcape: Vec<f64>,
+}
+
+impl CubasenScratch {
+    fn new(nlev: usize) -> Self {
+        Self {
+            t_enh: vec![0.0; nlev],
+            q_enh: vec![0.0; nlev],
+            q_senh: vec![0.0; nlev],
+            s_enh: vec![0.0; nlev],
+            z_tu: vec![0.0; nlev],
+            z_qu: vec![0.0; nlev],
+            z_lu: vec![0.0; nlev],
+            z_suh: vec![0.0; nlev],
+            z_buoh: vec![0.0; nlev],
+            z_wu2h: vec![0.0; nlev],
+            t_u: vec![0.0; nlev],
+            q_u: vec![0.0; nlev],
+            l_u: vec![0.0; nlev],
+            wu2_h: vec![0.0; nlev],
+            ilab: vec![0; nlev],
+            klab: vec![0; nlev],
+            zcape: vec![0.0; nlev],
+        }
+    }
+}
+
+struct CubasenColSummary {
+    w_ubase: f64,
+    ldcum: bool,
+    ldsc: bool,
+    kcbot: u32,
+    kbotsc: u32,
+    kctop: u32,
+    kdpl: u32,
+    cape: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cubasen_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat, Q: LevelReader>(
+    geom_h: &[T],
+    p_h: &[T],
+    q_hfl_sfc: f64,
+    ahfs_sfc: f64,
+    t_enqa: Option<&[T]>,
+    kmfl_sfc: f64,
+    t_en: &[T],
+    q_en: &[T],
+    q_sen: Q,
+    geom: &[T],
+    ldland: bool,
+    ldmixs: bool,
+    ldtdkmf: bool,
+    kindex: usize,
+    njkt: NjktLevels,
+    ldphylin: bool,
+    nlev: usize,
+    ncol: usize,
+    j: usize,
+    tc: C,
+    cc: K,
+    sc: &mut CubasenScratch,
+) -> CubasenColSummary {
+    let cpd = tc.cp_dry();
+    let inv_cpd = 1.0 / cpd;
+    let rd = tc.rd();
+    let retv = tc.retv();
+    let g = tc.g();
+    let inv_g = 1.0 / g;
+    let t_ref = tc.t_ref();
+    let ralfdcp = tc.ralfdcp();
+    let r5les = R3LES * (t_ref - R4LES);
+    let r5ies = R3IES * (t_ref - R4IES);
+    let rplrg = cc.rplrg();
+    let rpldare = cc.rpldare();
+    let entrorg = cc.entrorg();
+    let entstpc1 = cc.entstpc1();
+    let entstpc2 = cc.entstpc2();
+    let entstpc3 = cc.entstpc3();
+    let rdepths = cc.rdepths();
+    let rlmin = cc.rlmin();
+    let rticecu_off = cc.rticecu_offset();
+    let inv_rticecu = cc.inv_rticecu_span();
+
+    let jkt1 = kindex.min(nlev - 1);
+    let jkt2 = njkt.njkt2.clamp(1, nlev - 1);
+    let njkt6 = njkt.njkt6.min(nlev - 1);
+
+    for k in 0..nlev {
+        let idx = k * ncol + j;
+        let th = sc.t_enh[k];
+        let qh = sc.q_enh[k];
+        let gh = geom_h[idx].to_f64();
+        sc.t_u[k] = th;
+        sc.q_u[k] = qh;
+        sc.l_u[k] = 0.0;
+        sc.klab[k] = 0;
+        sc.z_tu[k] = th;
+        sc.z_qu[k] = qh;
+        sc.z_lu[k] = 0.0;
+        sc.ilab[k] = 0;
+        sc.zcape[k] = 0.0;
+        sc.wu2_h[k] = 0.0;
+        sc.z_wu2h[k] = 0.0;
+        sc.s_enh[k] = cpd * th + gh;
+    }
+
+    let mut w_ubase = 0.0;
+    let mut llgo_on = true;
+    let mut llfirst = true;
+    let mut lldeep = false;
+    let mut kdpl = (nlev - 1) as u32;
+    let mut ldcum = false;
+    let mut ldsc = false;
+    let mut kcbot = NO_LEVEL_U32;
+    let mut kbotsc = NO_LEVEL_U32;
+    let mut kctop = NO_LEVEL_U32;
+    let mut ztex = 0.0_f64;
+    let mut zqex = 0.0_f64;
+
+    let bot_idx = (nlev - 1) * ncol + j;
+    let ph_sfc = p_h[nlev * ncol + j].to_f64();
+    let gh_sfc = geom_h[nlev * ncol + j].to_f64();
+
+    for jkk in (jkt1..nlev).rev() {
+        if !llgo_on {
+            continue;
+        }
+        let idpl = jkk;
+        let mut icbot = jkk;
+        let mut ibotsc = nlev.saturating_sub(2);
+        let mut ictop = nlev.saturating_sub(2);
+        let mut lldcum = false;
+        let mut lldsc = false;
+
+        let jkk_idx = jkk * ncol + j;
+        let jkk_bot_ph = p_h[(jkk + 1) * ncol + j].to_f64();
+        let jkk_gh = geom_h[jkk_idx].to_f64();
+
+        if jkk == nlev - 1 {
+            let t_bot = t_en[bot_idx].to_f64();
+            let q_bot = q_en[bot_idx].to_f64();
+            let zrho = jkk_bot_ph / (rd * t_bot * (1.0 + retv * q_bot));
+            let zkhvfl = (ahfs_sfc * inv_cpd + retv * t_bot * q_hfl_sfc) / (zrho * rplrg * rpldare);
+            let zust = kmfl_sfc.sqrt().max(0.1);
+            let mut zws =
+                zust.powi(3) - 1.5 * RKAP * zkhvfl * (geom_h[bot_idx].to_f64() - gh_sfc) / t_bot;
+            ztex = 0.0;
+            zqex = 0.0;
+            if zkhvfl < 0.0 {
+                zws = 1.2 * zws.powf(0.3333_f64);
+                sc.ilab[jkk] = 1;
+                ztex = (-1.5 * ahfs_sfc / (zrho * zws * cpd * rplrg * rpldare))
+                    .max(cc.vdf_parcel_excess_k())
+                    .min(1.0);
+                zqex = (-1.5 * q_hfl_sfc / (zrho * zws * rplrg * rpldare))
+                    .max(cc.vdf_parcel_q_excess())
+                    .min(5.0e-4);
+                sc.z_qu[jkk] = sc.q_enh[jkk] + zqex;
+                sc.z_suh[jkk] = sc.s_enh[jkk] + cpd * ztex;
+                sc.z_tu[jkk] = (sc.s_enh[jkk] - jkk_gh) * inv_cpd + ztex;
+                sc.z_lu[jkk] = 0.0;
+                sc.z_wu2h[jkk] = zws * zws + 0.1;
+                sc.wu2_h[jkk] = sc.z_wu2h[jkk];
+                let ztvenh = (1.0 + retv * sc.q_enh[jkk]) * (sc.s_enh[jkk] - jkk_gh) * inv_cpd;
+                let ztvuh = (1.0 + retv * sc.z_qu[jkk]) * sc.z_tu[jkk];
+                sc.z_buoh[jkk] = (ztvuh - ztvenh) * g / ztvenh;
+            } else {
+                llgo_on = false;
+            }
+        } else {
+            sc.ilab[jkk] = 1;
+            let mut ztexc = cc.vdf_parcel_excess_k();
+            let mut zqexc = cc.vdf_parcel_q_excess();
+            if jkk == nlev - 2 {
+                ztexc = ztexc.max(ztex);
+                zqexc = zqexc.max(zqex);
+                if ldtdkmf {
+                    ztexc = ztexc.min(3.0);
+                    zqexc = zqexc.min(2.0e-3);
+                } else {
+                    ztexc = ztexc.min(1.0);
+                    zqexc = zqexc.min(5.0e-4);
+                }
+            }
+            if ldland
+                && jkk < nlev - 2
+                && jkk > njkt6
+                && sc.q_enh[jkk] / q_sen.at(jkk, ncol, j) < 0.9
+            {
+                let qa = t_enqa.map_or(0.0, |s| s[jkk_idx].to_f64());
+                zqexc += (qa * 600.0).max(0.0).min(3.0e-4);
+            }
+            sc.z_qu[jkk] = sc.q_enh[jkk] + zqexc;
+            sc.z_suh[jkk] = sc.s_enh[jkk] + cpd * ztexc;
+            sc.z_tu[jkk] = (sc.s_enh[jkk] - jkk_gh) * inv_cpd + ztexc;
+            sc.z_lu[jkk] = 0.0;
+            if jkk >= 1 && ph_sfc - p_h[(jkk - 1) * ncol + j].to_f64() < 6_000.0 {
+                let mut q_acc = 0.0;
+                let mut s_acc = 0.0;
+                let mut w1 = 0.0;
+                for jk in (jkk - 1..=jkk + 1).rev() {
+                    if w1 < 5_000.0 && jk >= 1 {
+                        let w2 = p_h[jk * ncol + j].to_f64() - p_h[(jk - 1) * ncol + j].to_f64();
+                        w1 += w2;
+                        q_acc += sc.q_enh[jk] * w2;
+                        s_acc += sc.s_enh[jk] * w2;
+                    }
+                }
+                if w1 > 0.0 {
+                    sc.z_qu[jkk] = q_acc / w1 + zqexc;
+                    sc.z_suh[jkk] = s_acc / w1 + cpd * ztexc;
+                    sc.z_tu[jkk] = (sc.z_suh[jkk] - jkk_gh) * inv_cpd + ztexc;
+                }
+            }
+            sc.z_wu2h[jkk] = 1.0;
+            let ztvenh = (1.0 + retv * sc.q_enh[jkk]) * (sc.s_enh[jkk] - jkk_gh) * inv_cpd;
+            let ztvuh = (1.0 + retv * sc.z_qu[jkk]) * sc.z_tu[jkk];
+            sc.z_buoh[jkk] = (ztvuh - ztvenh) * g / ztvenh;
+        }
+
+        // Ascent loop from jkk - 1 up to jkt2
+        if jkk >= 1 && jkt2 <= jkk - 1 {
+            for jk in (jkt2..=(jkk - 1)).rev() {
+                if !llgo_on {
+                    break;
+                }
+                let idx = jk * ncol + j;
+                let gh_k = geom_h[idx].to_f64();
+                let gh_kp1 = geom_h[(jk + 1) * ncol + j].to_f64();
+                let zdz = (gh_k - gh_kp1) * inv_g;
+                let zmix = if jkk == nlev - 1 || jkt1 == nlev - 2 {
+                    let h_ref = if ldtdkmf { gh_k } else { geom[idx].to_f64() };
+                    let zeps = entstpc1 / ((h_ref - gh_sfc) * inv_g * rplrg) + entstpc2;
+                    let zeps = if !ldtdkmf && ldmixs && jkt1 == nlev - 1 && sc.z_lu[jk + 1] > 0.0 {
+                        zeps * entstpc3
+                    } else {
+                        zeps
+                    };
+                    let zm = 0.5 * zdz * rplrg * zeps;
+                    if ldtdkmf {
+                        zm
+                    } else {
+                        zm.min(1.0)
+                    }
+                } else {
+                    let qs_ratio = q_sen.at(jk, ncol, j) / q_sen.at(nlev - 1, ncol, j);
+                    (0.4 * entrorg * zdz * qs_ratio.powi(3).min(1.0)).min(1.0)
+                };
+                let zqf = 0.5 * (sc.q_enh[jk + 1] + sc.q_enh[jk]);
+                let zsf = 0.5 * (sc.s_enh[jk + 1] + sc.s_enh[jk]);
+                if jkk == nlev - 1 || jkt1 == nlev - 2 {
+                    let ztmp = 1.0 / (1.0 + zmix);
+                    sc.z_qu[jk] = (sc.z_qu[jk + 1] * (1.0 - zmix) + 2.0 * zmix * zqf) * ztmp;
+                    sc.z_suh[jk] = (sc.z_suh[jk + 1] * (1.0 - zmix) + 2.0 * zmix * zsf) * ztmp;
+                } else {
+                    sc.z_qu[jk] = sc.z_qu[jk + 1] * (1.0 - zmix) + zqf * zmix;
+                    sc.z_suh[jk] = sc.z_suh[jk + 1] * (1.0 - zmix) + zsf * zmix;
+                }
+                let zqold = sc.z_qu[jk];
+                let ztu_pre = (sc.z_suh[jk] - gh_k) * inv_cpd;
+                let ph_k = p_h[idx].to_f64();
+                let (t_adj, q_adj) = cuadjtq_conv_point(
+                    ph_k,
+                    ztu_pre,
+                    sc.z_qu[jk],
+                    CuadjtqMode::UpdraftCondensation,
+                    ldphylin,
+                    false,
+                    rticecu_off,
+                    inv_rticecu,
+                    tc,
+                );
+                sc.z_tu[jk] = t_adj;
+                sc.z_qu[jk] = q_adj;
+
+                let zdq = (zqold - q_adj).max(0.0);
+                let zlglac = zdq
+                    * ((1.0 - foealfcu_with_span(t_adj, t_ref, rticecu_off, inv_rticecu))
+                        - (1.0
+                            - foealfcu_with_span(
+                                sc.z_tu[jk + 1],
+                                t_ref,
+                                rticecu_off,
+                                inv_rticecu,
+                            )));
+                sc.z_lu[jk] = 0.5 * (sc.z_lu[jk + 1] + zdq);
+                sc.z_tu[jk] = t_adj + ralfdcp * zlglac;
+                sc.z_suh[jk] = cpd * sc.z_tu[jk] + gh_k;
+
+                let ztvuh =
+                    (1.0 + retv * sc.z_qu[jk] - sc.z_lu[jk]) * sc.z_tu[jk] + ralfdcp * zlglac;
+                let ztvenh = (1.0 + retv * sc.q_enh[jk]) * (sc.s_enh[jk] - gh_k) * inv_cpd;
+                sc.z_buoh[jk] = (ztvuh - ztvenh) * g / ztvenh;
+                let zbuof = 0.5 * (sc.z_buoh[jk] + sc.z_buoh[jk + 1]);
+
+                let ztmp = 1.0 / (1.0 + 2.0 * zmix);
+                sc.z_wu2h[jk] = (sc.z_wu2h[jk + 1] * (1.0 - 2.0 * zmix) + 2.0 * zbuof * zdz) * ztmp;
+                if jkk == nlev - 1 {
+                    sc.wu2_h[jk] = sc.z_wu2h[jk];
+                }
+                sc.zcape[jkk] += (zbuof * zdz).max(0.0);
+
+                if sc.z_lu[jk] > 0.0 && sc.ilab[jk + 1] == 1 {
+                    let ph_ik = p_h[(jk + 1) * ncol + j].to_f64();
+                    let t_ik = sc.z_tu[jk + 1];
+                    let zesdp = foeewm_with_tc(t_ik, tc) / ph_ik;
+                    let mut zqsu = zesdp.min(0.5);
+                    zqsu /= 1.0 - retv * zqsu;
+                    let zdq_cb = (sc.z_qu[jk + 1] - zqsu).min(0.0);
+                    let zalfaw = foealfa_with_tref(t_ik, t_ref);
+                    let zfacw = r5les / (t_ik - R4LES).powi(2);
+                    let zfaci = r5ies / (t_ik - R4IES).powi(2);
+                    let zfac = zalfaw * zfacw + (1.0 - zalfaw) * zfaci;
+                    let zdqsdt = zfac / (1.0 - retv * zesdp) * zqsu;
+                    let zdtdp = rd * t_ik / (cpd * ph_ik);
+                    let zcbase = ph_ik + zdq_cb / (zdqsdt * zdtdp);
+                    let zpdiff_top = zcbase - ph_k;
+                    let zpdiff_bot = ph_ik - zcbase;
+                    if zpdiff_top > zpdiff_bot && sc.z_wu2h[jk + 1] > 0.0 {
+                        let jkb = (nlev - 2).min(jk + 1);
+                        sc.ilab[jkb] = 2;
+                        sc.ilab[jk] = 2;
+                        lldsc = true;
+                        ibotsc = jkb;
+                        icbot = jkb;
+                        sc.z_lu[jk + 1] = rlmin;
+                    } else if zpdiff_top <= zpdiff_bot && sc.z_wu2h[jk] > 0.0 {
+                        sc.ilab[jk] = 2;
+                        lldsc = true;
+                        ibotsc = jk;
+                        icbot = jk;
+                    }
+                }
+
+                if sc.z_wu2h[jk] < 0.0 {
+                    llgo_on = false;
+                    if sc.z_lu[jk + 1] > 0.0 {
+                        ictop = jk;
+                        lldcum = true;
+                    } else {
+                        lldcum = false;
+                    }
+                } else if sc.z_lu[jk] > 0.0 {
+                    sc.ilab[jk] = 2;
+                } else {
+                    sc.ilab[jk] = 1;
+                }
+            }
+        }
+
+        if jkk == nlev - 1 || (jkk == nlev - 2 && jkt1 == nlev - 2) {
+            ldsc = lldsc;
+            kbotsc = if ldsc { ibotsc as u32 } else { NO_LEVEL_U32 };
+            let dp_cloud = p_h[icbot * ncol + j].to_f64() - p_h[ictop * ncol + j].to_f64();
+            if dp_cloud > rdepths && jkt1 < nlev - 2 {
+                lldcum = false;
+            }
+            lldeep = false;
+            llgo_on = if jkt1 == nlev - 2 { !lldcum } else { true };
+            if lldcum {
+                kcbot = icbot as u32;
+                kctop = ictop as u32;
+                kdpl = idpl as u32;
+                ldcum = true;
+                w_ubase = sc.z_wu2h[icbot].max(0.0).sqrt();
+            } else {
+                kctop = NO_LEVEL_U32;
+                kcbot = NO_LEVEL_U32;
+                kdpl = (nlev - 2) as u32;
+                ldcum = false;
+                w_ubase = 0.0;
+            }
+            for k in (0..nlev).rev() {
+                if k >= ictop || (jkt1 >= nlev - 2 && jkk == nlev - 1) {
+                    sc.klab[k] = sc.ilab[k];
+                    sc.t_u[k] = sc.z_tu[k];
+                    sc.q_u[k] = sc.z_qu[k];
+                    sc.l_u[k] = sc.z_lu[k];
+                }
+            }
+        } else {
+            if !lldeep {
+                lldeep =
+                    (p_h[icbot * ncol + j].to_f64() - p_h[ictop * ncol + j].to_f64()) >= rdepths;
+            }
+            let llreset = lldeep && llfirst;
+            if llreset {
+                for k in (0..nlev).rev() {
+                    if k <= idpl && k >= ictop {
+                        sc.klab[k] = sc.ilab[k];
+                        sc.t_u[k] = sc.z_tu[k];
+                        sc.q_u[k] = sc.z_qu[k];
+                        sc.l_u[k] = sc.z_lu[k];
+                    } else {
+                        sc.klab[k] = 1;
+                        sc.t_u[k] = sc.t_enh[k];
+                        sc.q_u[k] = sc.q_enh[k];
+                        sc.l_u[k] = 0.0;
+                    }
+                    if k < ictop {
+                        sc.klab[k] = 0;
+                    }
+                }
+                kdpl = idpl as u32;
+                kctop = ictop as u32;
+                kcbot = icbot as u32;
+                ldcum = lldcum;
+                ldsc = false;
+                kbotsc = NO_LEVEL_U32;
+                w_ubase = sc.z_wu2h[icbot].max(0.0).sqrt();
+                llfirst = false;
+            }
+            llgo_on = !lldeep;
+        }
+    }
+
+    let cape = sc.zcape.iter().copied().fold(0.0_f64, f64::max);
+    CubasenColSummary {
+        w_ubase,
+        ldcum,
+        ldsc,
+        kcbot,
+        kbotsc,
+        kctop,
+        kdpl,
+        cape,
+    }
+}
+
+/// Diagnose convective cloud base, top, departure level, and plume CAPE following OpenIFS
+/// CY49R1 `CUBASEN` (`CUININ` half-level fields supplied as input).
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
+    t_enh: &[T],
+    q_enh: &[T],
+    geom_h: &[T],
+    p_h: &[T],
+    q_hfl_sfc: &[T],
+    ahfs_sfc: &[T],
+    t_enqa: Option<&[T]>,
+    kmfl_sfc: &[T],
+    t_en: &[T],
+    q_en: &[T],
+    q_sen: &[T],
+    geom: &[T],
+    ldland: &[bool],
+    ldmixs: bool,
+    ldtdkmf: bool,
+    kindex: Option<usize>,
+    njkt: Option<NjktLevels>,
+    ldphylin: bool,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+    conv_constants: Option<&ConvectionConstants>,
+) -> Result<ConvectiveBaseBatch<T>> {
+    verify_nlev_min("diagnose_convective_base_batch_with_constants", nlev, 3)?;
+    let n_full = nlev * ncol;
+    let n_half = (nlev + 1) * ncol;
+    verify_all_lens(
+        &[
+            ("t_enh", t_enh),
+            ("q_enh", q_enh),
+            ("t_en", t_en),
+            ("q_en", q_en),
+            ("q_sen", q_sen),
+            ("geom", geom),
+        ],
+        n_full,
+    )?;
+    verify_all_lens(&[("geom_h", geom_h), ("p_h", p_h)], n_half)?;
+    verify_all_lens(
+        &[
+            ("q_hfl_sfc", q_hfl_sfc),
+            ("ahfs_sfc", ahfs_sfc),
+            ("kmfl_sfc", kmfl_sfc),
+        ],
+        ncol,
+    )?;
+    verify_len("ldland", ldland, ncol)?;
+    if let Some(qa) = t_enqa {
+        verify_len("t_enqa", qa, n_full)?;
+    }
+
+    let mut out = ConvectiveBaseBatch {
+        t_u: vec![T::ZERO; n_full],
+        q_u: vec![T::ZERO; n_full],
+        l_u: vec![T::ZERO; n_full],
+        wu2_h: vec![T::ZERO; n_full],
+        w_ubase: vec![T::ZERO; ncol],
+        klab: vec![0_u8; n_full],
+        ldcum: vec![false; ncol],
+        ldsc: vec![false; ncol],
+        kcbot: vec![NO_LEVEL_U32; ncol],
+        kbotsc: vec![NO_LEVEL_U32; ncol],
+        kctop: vec![NO_LEVEL_U32; ncol],
+        kdpl: vec![(nlev - 1) as u32; ncol],
+        cape: vec![T::ZERO; ncol],
+    };
+    if ncol == 0 {
+        return Ok(out);
+    }
+
+    let p_tu = ColTilePtr::new(&mut out.t_u);
+    let p_qu = ColTilePtr::new(&mut out.q_u);
+    let p_lu = ColTilePtr::new(&mut out.l_u);
+    let p_wu2h = ColTilePtr::new(&mut out.wu2_h);
+    let p_klab = ColTilePtr::new(&mut out.klab);
+    let p_wub = ColTilePtr::new(&mut out.w_ubase);
+    let p_ldcum = ColTilePtr::new(&mut out.ldcum);
+    let p_ldsc = ColTilePtr::new(&mut out.ldsc);
+    let p_kcbot = ColTilePtr::new(&mut out.kcbot);
+    let p_kbotsc = ColTilePtr::new(&mut out.kbotsc);
+    let p_kctop = ColTilePtr::new(&mut out.kctop);
+    let p_kdpl = ColTilePtr::new(&mut out.kdpl);
+    let p_cape = ColTilePtr::new(&mut out.cape);
+
+    dispatch_conv!(constants, conv_constants, |tc, cc| {
+        for_each_col_tile(ncol, |start, end| {
+            let mut sc = CubasenScratch::new(nlev);
+            for j in start..end {
+                let njkt_col = njkt
+                    .unwrap_or_else(|| njkt_from_half_pressure(p_h, nlev, ncol, j))
+                    .clamp_for_nlev(nlev);
+                let kidx = kindex.unwrap_or(njkt_col.njkt1).min(nlev - 1);
+                for k in 0..nlev {
+                    let idx = k * ncol + j;
+                    sc.t_enh[k] = t_enh[idx].to_f64();
+                    sc.q_enh[k] = q_enh[idx].to_f64();
+                }
+                let s = cubasen_col(
+                    geom_h,
+                    p_h,
+                    q_hfl_sfc[j].to_f64(),
+                    ahfs_sfc[j].to_f64(),
+                    t_enqa,
+                    kmfl_sfc[j].to_f64(),
+                    t_en,
+                    q_en,
+                    StridedLevels(q_sen),
+                    geom,
+                    ldland[j],
+                    ldmixs,
+                    ldtdkmf,
+                    kidx,
+                    njkt_col,
+                    ldphylin,
+                    nlev,
+                    ncol,
+                    j,
+                    tc,
+                    cc,
+                    &mut sc,
+                );
+                for k in 0..nlev {
+                    let idx = k * ncol + j;
+                    unsafe {
+                        p_tu.write(idx, T::from_f64(sc.t_u[k]));
+                        p_qu.write(idx, T::from_f64(sc.q_u[k]));
+                        p_lu.write(idx, T::from_f64(sc.l_u[k]));
+                        p_wu2h.write(idx, T::from_f64(sc.wu2_h[k]));
+                        p_klab.write(idx, sc.klab[k]);
+                    }
+                }
+                unsafe {
+                    p_wub.write(j, T::from_f64(s.w_ubase));
+                    p_ldcum.write(j, s.ldcum);
+                    p_ldsc.write(j, s.ldsc);
+                    p_kcbot.write(j, s.kcbot);
+                    p_kbotsc.write(j, s.kbotsc);
+                    p_kctop.write(j, s.kctop);
+                    p_kdpl.write(j, s.kdpl);
+                    p_cape.write(j, T::from_f64(s.cape));
+                }
+            }
+        });
+        Ok(out)
+    })
+}
+
+/// Diagnose convective cloud base and plume trigger (`CUBASEN`) using default constants.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_convective_base_batch<T: FullposFloat>(
+    t_enh: &[T],
+    q_enh: &[T],
+    geom_h: &[T],
+    p_h: &[T],
+    q_hfl_sfc: &[T],
+    ahfs_sfc: &[T],
+    t_enqa: Option<&[T]>,
+    kmfl_sfc: &[T],
+    t_en: &[T],
+    q_en: &[T],
+    q_sen: &[T],
+    geom: &[T],
+    ldland: &[bool],
+    ldmixs: bool,
+    ldtdkmf: bool,
+    kindex: Option<usize>,
+    njkt: Option<NjktLevels>,
+    ldphylin: bool,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<ConvectiveBaseBatch<T>> {
+    diagnose_convective_base_batch_with_constants(
+        t_enh, q_enh, geom_h, p_h, q_hfl_sfc, ahfs_sfc, t_enqa, kmfl_sfc, t_en, q_en, q_sen, geom,
+        ldland, ldmixs, ldtdkmf, kindex, njkt, ldphylin, nlev, ncol, constants, None,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. OpenIFS CY49R1 `VDFHGHTN` EDMF PBL height, regime type, and dry mass flux
+// ---------------------------------------------------------------------------
+
+/// Batch output for OpenIFS CY49R1 `VDFHGHTN` EDMF boundary-layer diagnostics.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EdmfPblBatch<T> {
+    /// PBL regime `KPBLTYPE` (`0` stable, `1` dry convective, `2` Sc cloudy, `3` Cu below conv), `(ncol,)`.
+    pub kpbltype: Vec<u8>,
+    /// Boundary-layer inversion height `PZINV` [m], `(ncol,)`.
+    pub zinv: Vec<T>,
+    /// PBL cloud base height `PZCLDBASE` [m] (`-100.0` when absent), `(ncol,)`.
+    pub zcldbase: Vec<T>,
+    /// 0-based PBL cloud base level `KCLDBASE` (`NO_LEVEL_U32` when absent), `(ncol,)`.
+    pub kcldbase: Vec<u32>,
+    /// 0-based PBL cloud top level `KCLDTOP` (`NO_LEVEL_U32` when absent), `(ncol,)`.
+    pub kcldtop: Vec<u32>,
+    /// 0-based inversion height level `KINV`, `(ncol,)`.
+    pub kinv: Vec<u32>,
+    /// Dry EDMF mass flux `PMFLX` [kg m-2 s-1], shape `(nlev + 1, ncol)`.
+    pub mflx: Vec<T>,
+    /// Surface virtual buoyancy flux `PKHVFL` [K m s-1], `(ncol,)`.
+    pub khvfl: Vec<T>,
+    /// Inversion strength parameter `PEIS` [K], `(ncol,)`.
+    pub eis: Vec<T>,
+    /// Updraft generalized liquid static energy on half levels `PSLGUH` [J kg-1], shape `(nlev + 1, ncol)`.
+    pub slg_uh: Vec<T>,
+    /// Updraft specific total water on half levels `PQTUH` [kg kg-1], shape `(nlev + 1, ncol)`.
+    pub qt_uh: Vec<T>,
+}
+
+struct VdfColScratch {
+    q_sat: Vec<f64>,
+    pri: Vec<f64>,
+    cubasen: CubasenScratch,
+}
+
+impl VdfColScratch {
+    fn new(nlev: usize) -> Self {
+        Self {
+            q_sat: vec![0.0; nlev],
+            pri: vec![0.0; nlev],
+            cubasen: CubasenScratch::new(nlev),
+        }
+    }
+}
+
+/// Diagnose OpenIFS CY49R1 `VDFHGHTN` EDMF PBL type, inversion height, cloud levels,
+/// and dry convective mass flux across `(nlev, ncol)` columns.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
+    t: &[T],
+    q: &[T],
+    u: &[T],
+    v: &[T],
+    p: &[T],
+    p_h: &[T],
+    geom: &[T],
+    geom_h: &[T],
+    pblh: &[T],
+    kmfl: &[T],
+    khfl: &[T],
+    kqfl: &[T],
+    slgsm1: Option<&[T]>,
+    qe: Option<&[T]>,
+    ldland: &[bool],
+    ptmst: f64,
+    use_eis: bool,
+    ldphylin: bool,
+    njkt: Option<NjktLevels>,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+    conv_constants: Option<&ConvectionConstants>,
+) -> Result<EdmfPblBatch<T>> {
+    verify_nlev_min("diagnose_edmf_pbl_batch_with_constants", nlev, 3)?;
+    if !ptmst.is_finite() || ptmst <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "diagnose_edmf_pbl_batch_with_constants requires ptmst > 0, got {ptmst}"
+        )));
+    }
+    if !use_eis && slgsm1.is_none() {
+        return Err(FullposError::InvalidArgument(
+            "diagnose_edmf_pbl_batch_with_constants requires slgsm1 when use_eis is false"
+                .to_string(),
+        ));
+    }
+    let n_full = nlev * ncol;
+    let n_half = (nlev + 1) * ncol;
+    verify_all_lens(
+        &[
+            ("t", t),
+            ("q", q),
+            ("u", u),
+            ("v", v),
+            ("p", p),
+            ("geom", geom),
+        ],
+        n_full,
+    )?;
+    verify_all_lens(&[("p_h", p_h), ("geom_h", geom_h)], n_half)?;
+    verify_all_lens(
+        &[
+            ("pblh", pblh),
+            ("kmfl", kmfl),
+            ("khfl", khfl),
+            ("kqfl", kqfl),
+        ],
+        ncol,
+    )?;
+    verify_len("ldland", ldland, ncol)?;
+    if let Some(s) = slgsm1 {
+        verify_len("slgsm1", s, n_full)?;
+    }
+    if let Some(q_adv) = qe {
+        verify_len("qe", q_adv, n_full)?;
+    }
+
+    let mut out = EdmfPblBatch {
+        kpbltype: vec![0_u8; ncol],
+        zinv: vec![T::ZERO; ncol],
+        zcldbase: vec![T::from_f64(-100.0); ncol],
+        kcldbase: vec![NO_LEVEL_U32; ncol],
+        kcldtop: vec![NO_LEVEL_U32; ncol],
+        kinv: vec![(nlev - 1) as u32; ncol],
+        mflx: vec![T::ZERO; n_half],
+        khvfl: vec![T::ZERO; ncol],
+        eis: vec![T::from_f64(-999.0); ncol],
+        slg_uh: vec![T::ZERO; n_half],
+        qt_uh: vec![T::ZERO; n_half],
+    };
+    if ncol == 0 {
+        return Ok(out);
+    }
+
+    let p_type = ColTilePtr::new(&mut out.kpbltype);
+    let p_zinv = ColTilePtr::new(&mut out.zinv);
+    let p_zcb = ColTilePtr::new(&mut out.zcldbase);
+    let p_kcb = ColTilePtr::new(&mut out.kcldbase);
+    let p_kct = ColTilePtr::new(&mut out.kcldtop);
+    let p_kinv = ColTilePtr::new(&mut out.kinv);
+    let p_mflx = ColTilePtr::new(&mut out.mflx);
+    let p_khvfl = ColTilePtr::new(&mut out.khvfl);
+    let p_eis = ColTilePtr::new(&mut out.eis);
+    let p_slg = ColTilePtr::new(&mut out.slg_uh);
+    let p_qt = ColTilePtr::new(&mut out.qt_uh);
+
+    dispatch_conv!(constants, conv_constants, |tc, cc| {
+        let g = tc.g();
+        let inv_g = 1.0 / g;
+        let cpd = tc.cp_dry();
+        let inv_cpd = 1.0 / cpd;
+        let rd = tc.rd();
+        let retv = tc.retv();
+        let rticecu_off = cc.rticecu_offset();
+        let inv_rticecu = cc.inv_rticecu_span();
+        let repdu2 = cc.vdf_repdu2();
+        let ri_cap = cc.vdf_ri_cap();
+        let eis_thresh = cc.vdf_eis_sc_threshold_k();
+        let rdepths = cc.rdepths();
+        let zcm = cc.vdf_cm();
+        let zcons10 = 3.0 / (g * ptmst);
+
+        for_each_col_tile(ncol, |start, end| {
+            let mut sc = VdfColScratch::new(nlev);
+            for j in start..end {
+                let njkt_col = njkt
+                    .unwrap_or_else(|| njkt_from_strided(p, nlev, ncol, j))
+                    .clamp_for_nlev(nlev);
+                let njkt2 = njkt_col.njkt2;
+                let njkt3 = njkt_col.njkt3;
+                let njkt4 = njkt_col.njkt4;
+                let njkt5 = njkt_col.njkt5;
+                let njkt6 = njkt_col.njkt6;
+
+                // 1. Saturation qsat (KFLAG=1) and layer-to-layer Richardson PRI
+                for k in 0..nlev {
+                    let idx = k * ncol + j;
+                    sc.q_sat[k] = if k >= njkt2 {
+                        satur_conv_with_tc(
+                            p[idx].to_f64(),
+                            t[idx].to_f64(),
+                            SaturFlag::Convection,
+                            ldphylin,
+                            rticecu_off,
+                            inv_rticecu,
+                            tc,
+                        )
+                    } else {
+                        q[idx].to_f64()
+                    };
+                    sc.pri[k] = 0.0;
+                }
+                for k in 0..(nlev - 1) {
+                    let i0 = k * ncol + j;
+                    let i1 = (k + 1) * ncol + j;
+                    let g0 = geom[i0].to_f64();
+                    let g1 = geom[i1].to_f64();
+                    let q0 = q[i0].to_f64();
+                    let q1 = q[i1].to_f64();
+                    let t0 = t[i0].to_f64();
+                    let t1 = t[i1].to_f64();
+                    let cptgz0 = g0 + t0 * tc.cp_moist(q0);
+                    let cptgz1 = g1 + t1 * tc.cp_moist(q1);
+                    let du = u[i0].to_f64() - u[i1].to_f64();
+                    let dv = v[i0].to_f64() - v[i1].to_f64();
+                    let zdu2 = repdu2.max(du * du + dv * dv);
+                    let zdroro =
+                        2.0 * (cptgz0 - cptgz1) / (cptgz0 + cptgz1 - g0 - g1) + retv * (q0 - q1);
+                    sc.pri[k] = (g0 - g1) * zdroro / zdu2;
+                }
+
+                // 2. Half-level initialization via CUININ
+                cuinin_col(
+                    t,
+                    q,
+                    ColLevels(&sc.q_sat),
+                    geom,
+                    geom_h,
+                    p_h,
+                    nlev,
+                    ncol,
+                    j,
+                    njkt2,
+                    ldphylin,
+                    tc,
+                    cc,
+                    &mut sc.cubasen.t_enh,
+                    &mut sc.cubasen.q_enh,
+                    &mut sc.cubasen.q_senh,
+                );
+
+                // 3. Surface flux scaling and CUBASEN (LDMIXS=.TRUE., KINDEX=nlev-1, LDTDKMF=.FALSE.)
+                let bot = (nlev - 1) * ncol + j;
+                let t_bot = t[bot].to_f64();
+                let q_bot = q[bot].to_f64();
+                let ph_sfc = p_h[nlev * ncol + j].to_f64();
+                let zrho_sfc = ph_sfc / (rd * t_bot * (1.0 + retv * q_bot));
+                let kh_j = khfl[j].to_f64();
+                let kq_j = kqfl[j].to_f64();
+                let ahfs_j = kh_j * cpd * zrho_sfc;
+                let qhfl_j = kq_j * zrho_sfc;
+
+                let base = cubasen_col(
+                    geom_h,
+                    p_h,
+                    qhfl_j,
+                    ahfs_j,
+                    qe,
+                    kmfl[j].to_f64(),
+                    t,
+                    q,
+                    ColLevels(&sc.q_sat),
+                    geom,
+                    ldland[j],
+                    true,
+                    false,
+                    nlev - 1,
+                    njkt_col,
+                    ldphylin,
+                    nlev,
+                    ncol,
+                    j,
+                    tc,
+                    cc,
+                    &mut sc.cubasen,
+                );
+
+                // 4. Conserved updraft quantities PSLGUH / PQTUH
+                for k in 0..nlev {
+                    let idx = k * ncol + j;
+                    let tu_k = sc.cubasen.t_u[k];
+                    let qu_k = sc.cubasen.q_u[k];
+                    let lu_k = sc.cubasen.l_u[k];
+                    let zcpm = tc.cp_moist(qu_k);
+                    let slg = zcpm * tu_k + geom_h[idx].to_f64() - foelh_with_tc(tu_k, tc) * lu_k;
+                    let qt = qu_k + lu_k;
+                    unsafe {
+                        p_slg.write(idx, T::from_f64(slg));
+                        p_qt.write(idx, T::from_f64(qt));
+                        p_mflx.write(idx, T::ZERO);
+                    }
+                    if k == nlev - 1 {
+                        let sfc_idx = nlev * ncol + j;
+                        unsafe {
+                            p_slg.write(sfc_idx, T::from_f64(slg));
+                            p_qt.write(sfc_idx, T::from_f64(qt));
+                            p_mflx.write(sfc_idx, T::ZERO);
+                        }
+                    }
+                }
+
+                // 5. Buoyancy flux, EIS, inversion height, and KPBLTYPE
+                let pkhvfl = kh_j + retv * t_bot * kq_j;
+                let llconv = pkhvfl < 0.0;
+                let eis_val = if use_eis {
+                    let u_idx = njkt6 * ncol + j;
+                    let m_idx = njkt4 * ncol + j;
+                    let (e, _, _, _, _) = eval_eis_point(
+                        t_bot,
+                        q_bot,
+                        p[bot].to_f64(),
+                        t[u_idx].to_f64(),
+                        p[u_idx].to_f64(),
+                        geom[u_idx].to_f64(),
+                        p[m_idx].to_f64(),
+                        Some(pblh[j].to_f64()),
+                        tc,
+                        DefaultPbl,
+                        None,
+                    );
+                    e
+                } else if let Some(slg) = slgsm1 {
+                    let s6 = slg[njkt6 * ncol + j].to_f64();
+                    let s3 = slg[njkt3 * ncol + j].to_f64();
+                    let sb = slg[bot].to_f64();
+                    (s6 - s3).max(s3 - sb) * inv_cpd
+                } else {
+                    -999.0
+                };
+
+                let mut iinv = nlev - 1;
+                for k in (1..nlev).rev() {
+                    if llconv && sc.cubasen.wu2_h[k] > 0.0 && sc.pri[k] < ri_cap {
+                        iinv = k;
+                    }
+                }
+
+                let mut pzinv = 0.0;
+                let mut zinv_lim = 0.0;
+                let mut pzcldbase = -100.0;
+                let mut kpbltype = 0_u8;
+                if llconv {
+                    pzinv = geom_h[iinv * ncol + j].to_f64() * inv_g;
+                    zinv_lim = pzinv;
+                    kpbltype = 1;
+                    if base.kcbot != NO_LEVEL_U32 {
+                        let ikb = base.kcbot as usize;
+                        let ikt = if base.kcbot == base.kctop || base.kctop == NO_LEVEL_U32 {
+                            ikb
+                        } else {
+                            (base.kctop as usize + 1).min(nlev - 1)
+                        };
+                        kpbltype = 3;
+                        pzcldbase = geom_h[ikb * ncol + j].to_f64() * inv_g;
+                        zinv_lim = pzcldbase;
+                        if eis_val > eis_thresh
+                            && (p_h[ikb * ncol + j].to_f64() - p_h[ikt * ncol + j].to_f64())
+                                <= rdepths
+                        {
+                            kpbltype = 2;
+                            iinv = ikt;
+                            pzinv = geom_h[iinv * ncol + j].to_f64() * inv_g;
+                        }
+                    }
+                    let zmax_inv = geom_h[njkt5 * ncol + j].to_f64() * inv_g;
+                    pzinv = pzinv.min(zmax_inv);
+                    zinv_lim = zinv_lim.min(zmax_inv);
+                }
+                let kinv_val = njkt5.max(iinv) as u32;
+
+                // 6. Dry EDMF mass flux profile (KPBLTYPE <= 1)
+                let zz = geom_h[bot].to_f64() * inv_g;
+                if zinv_lim > zz && kpbltype <= 1 {
+                    let p_bot = p[bot].to_f64();
+                    let p_above = p[(nlev - 2) * ncol + j].to_f64();
+                    let zrho = p_bot / (rd * t_bot * (1.0 + retv * q_bot));
+                    let w3 = (1.5 * RKAP * (-pkhvfl).max(0.0) * g * zz / t_bot).powf(0.33333_f64);
+                    let mflx_bot = (zcm * 1.2 * w3 * (1.0 - zz / zinv_lim).sqrt() * zrho)
+                        .min((p_bot - p_above) * zcons10);
+                    unsafe {
+                        p_mflx.write(bot, T::from_f64(mflx_bot));
+                    }
+                    for k in (1..=(nlev - 2)).rev() {
+                        let idx = k * ncol + j;
+                        let gh_k = geom_h[idx].to_f64();
+                        let z_k = gh_k * inv_g;
+                        if z_k < zinv_lim {
+                            let zmfmax =
+                                (p[idx].to_f64() - p[(k - 1) * ncol + j].to_f64()) * zcons10;
+                            let ratio = gh_k / geom_h[bot].to_f64();
+                            let m_k =
+                                (mflx_bot * ratio * (1.0 - z_k / zinv_lim).powi(2)).min(zmfmax);
+                            unsafe {
+                                p_mflx.write(idx, T::from_f64(m_k));
+                            }
+                        }
+                    }
+                }
+
+                unsafe {
+                    p_type.write(j, kpbltype);
+                    p_zinv.write(j, T::from_f64(pzinv));
+                    p_zcb.write(j, T::from_f64(pzcldbase));
+                    p_kcb.write(j, base.kcbot);
+                    p_kct.write(j, base.kctop);
+                    p_kinv.write(j, kinv_val);
+                    p_khvfl.write(j, T::from_f64(pkhvfl));
+                    p_eis.write(j, T::from_f64(eis_val));
+                }
+            }
+        });
+        Ok(out)
+    })
+}
+
+/// Diagnose OpenIFS CY49R1 `VDFHGHTN` EDMF PBL diagnostics using default constants.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_edmf_pbl_batch<T: FullposFloat>(
+    t: &[T],
+    q: &[T],
+    u: &[T],
+    v: &[T],
+    p: &[T],
+    p_h: &[T],
+    geom: &[T],
+    geom_h: &[T],
+    pblh: &[T],
+    kmfl: &[T],
+    khfl: &[T],
+    kqfl: &[T],
+    slgsm1: Option<&[T]>,
+    qe: Option<&[T]>,
+    ldland: &[bool],
+    ptmst: f64,
+    use_eis: bool,
+    ldphylin: bool,
+    njkt: Option<NjktLevels>,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<EdmfPblBatch<T>> {
+    diagnose_edmf_pbl_batch_with_constants(
+        t, q, u, v, p, p_h, geom, geom_h, pblh, kmfl, khfl, kqfl, slgsm1, qe, ldland, ptmst,
+        use_eis, ldphylin, njkt, nlev, ncol, constants, None,
+    )
+}

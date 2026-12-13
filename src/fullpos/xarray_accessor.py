@@ -16,6 +16,10 @@ import math
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from . import _xarray_compat
+from ._physics._convection_accessor import (
+    _ConvectionDataArrayMixin,
+    _ConvectionDatasetMixin,
+)
 from ._physics._thermo_surface_accessor import (
     _ThermoSurfaceDataArrayMixin,
     _ThermoSurfaceDatasetMixin,
@@ -725,6 +729,7 @@ class FullposDataArrayAccessor(
     _PblDataArrayMixin,
     _CloudsFogDataArrayMixin,
     _AerosolDataArrayMixin,
+    _ConvectionDataArrayMixin,
     _FullposAccessorBase["xr.DataArray"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects."""
@@ -1501,6 +1506,7 @@ class FullposDatasetAccessor(
     _PblDatasetMixin,
     _CloudsFogDatasetMixin,
     _AerosolDatasetMixin,
+    _ConvectionDatasetMixin,
     _FullposAccessorBase["xr.Dataset"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.Dataset`` objects."""

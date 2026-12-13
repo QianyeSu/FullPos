@@ -9,12 +9,20 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "AERO_SPECIES_NAMES": (".aerosol", "AERO_SPECIES_NAMES"),
     "AerosolConstants": (".aerosol", "AerosolConstants"),
     "CLOUD_OVERLAP_SCHEMES": (".clouds_fog", "CLOUD_OVERLAP_SCHEMES"),
+    "CONVECTION_TYPE_CODES": (".convection", "CONVECTION_TYPE_CODES"),
     "CamsHygroscopicExtinction": (".aerosol", "CamsHygroscopicExtinction"),
     "CloudFogConstants": (".clouds_fog", "CloudFogConstants"),
+    "ConvectionConstants": (".convection", "ConvectionConstants"),
+    "ConvectionDiagConfig": (".convection", "ConvectionDiagConfig"),
     "DECORR_LAT_MODES": (".clouds_fog", "DECORR_LAT_MODES"),
+    "LIGHTNING_MODES": (".convection", "LIGHTNING_MODES"),
+    "LINOX_PROFILE_MODES": (".convection", "LINOX_PROFILE_MODES"),
     "MoistThermoConstants": (".moist_thermo", "MoistThermoConstants"),
+    "NO_LEVEL_U32": (".convection", "NO_LEVEL_U32"),
     "NUM_AERO_SPECIES": (".aerosol", "NUM_AERO_SPECIES"),
     "NUM_RH_BINS": (".aerosol", "NUM_RH_BINS"),
+    "NjktLevels": (".convection", "NjktLevels"),
+    "PBL_TYPE_CODES": (".convection", "PBL_TYPE_CODES"),
     "PRECIP_TYPE_CODES": (".clouds_fog", "PRECIP_TYPE_CODES"),
     "PblConstants": (".pbl", "PblConstants"),
     "RRHTAB": (".aerosol", "RRHTAB"),
@@ -27,19 +35,30 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "VISIBILITY_ALGORITHMS": (".clouds_fog", "VISIBILITY_ALGORITHMS"),
     "VISIBILITY_REGIME_CODES": (".clouds_fog", "VISIBILITY_REGIME_CODES"),
     "VisibilityThresholds": (".clouds_fog", "VisibilityThresholds"),
+    "cell_area_km2": (".convection", "cell_area_km2"),
     "clip_supersaturation": (".moist_thermo", "clip_supersaturation"),
+    "compute_njkt_from_pressure": (".convection", "compute_njkt_from_pressure"),
     "diagnose_aerosol_lidar_532nm": (".aerosol", "diagnose_aerosol_lidar_532nm"),
     "diagnose_aerosol_optics_550nm": (".aerosol", "diagnose_aerosol_optics_550nm"),
+    "diagnose_cape_cin": (".convection", "diagnose_cape_cin"),
     "diagnose_cat_ellrod": (".pbl", "diagnose_cat_ellrod"),
     "diagnose_cloud_base_and_levels": (".clouds_fog", "diagnose_cloud_base_and_levels"),
     "diagnose_cloud_cover": (".clouds_fog", "diagnose_cloud_cover"),
+    "diagnose_convective_ascent": (".convection", "diagnose_convective_ascent"),
+    "diagnose_convective_base": (".convection", "diagnose_convective_base"),
+    "diagnose_convective_cloud_diag": (".convection", "diagnose_convective_cloud_diag"),
+    "diagnose_convective_env_init": (".convection", "diagnose_convective_env_init"),
     "diagnose_convective_velocity_scale": (".pbl", "diagnose_convective_velocity_scale"),
     "diagnose_cuadjtq": (".moist_thermo", "diagnose_cuadjtq"),
     "diagnose_dust_emission_potential": (".aerosol", "diagnose_dust_emission_potential"),
+    "diagnose_edmf_pbl": (".convection", "diagnose_edmf_pbl"),
     "diagnose_eis": (".pbl", "diagnose_eis"),
     "diagnose_inversion_strength": (".pbl", "diagnose_inversion_strength"),
     "diagnose_layer_richardson": (".pbl", "diagnose_layer_richardson"),
     "diagnose_lcl": (".moist_thermo", "diagnose_lcl"),
+    "diagnose_lightning": (".convection", "diagnose_lightning"),
+    "diagnose_lightning_and_nox": (".convection", "diagnose_lightning_and_nox"),
+    "diagnose_lightning_nox": (".convection", "diagnose_lightning_nox"),
     "diagnose_monin_obukhov_from_fluxes": (
         ".surface_layer",
         "diagnose_monin_obukhov_from_fluxes",
@@ -78,7 +97,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"_dispatch", "aerosol", "clouds_fog", "moist_thermo", "pbl", "surface_layer"}
+    {"_dispatch", "aerosol", "clouds_fog", "convection", "moist_thermo", "pbl", "surface_layer"}
 )
 
 __all__ = sorted(_OBJECT_EXPORTS)
@@ -123,6 +142,27 @@ if TYPE_CHECKING:
         diagnose_sea_fog as diagnose_sea_fog,
         diagnose_visibility as diagnose_visibility,
         diagnose_visibility_with_aerosol_model as diagnose_visibility_with_aerosol_model,
+    )
+    from .convection import (
+        CONVECTION_TYPE_CODES as CONVECTION_TYPE_CODES,
+        LIGHTNING_MODES as LIGHTNING_MODES,
+        LINOX_PROFILE_MODES as LINOX_PROFILE_MODES,
+        NO_LEVEL_U32 as NO_LEVEL_U32,
+        PBL_TYPE_CODES as PBL_TYPE_CODES,
+        ConvectionConstants as ConvectionConstants,
+        ConvectionDiagConfig as ConvectionDiagConfig,
+        NjktLevels as NjktLevels,
+        cell_area_km2 as cell_area_km2,
+        compute_njkt_from_pressure as compute_njkt_from_pressure,
+        diagnose_cape_cin as diagnose_cape_cin,
+        diagnose_convective_ascent as diagnose_convective_ascent,
+        diagnose_convective_base as diagnose_convective_base,
+        diagnose_convective_cloud_diag as diagnose_convective_cloud_diag,
+        diagnose_convective_env_init as diagnose_convective_env_init,
+        diagnose_edmf_pbl as diagnose_edmf_pbl,
+        diagnose_lightning as diagnose_lightning,
+        diagnose_lightning_and_nox as diagnose_lightning_and_nox,
+        diagnose_lightning_nox as diagnose_lightning_nox,
     )
     from .moist_thermo import (
         MoistThermoConstants as MoistThermoConstants,
