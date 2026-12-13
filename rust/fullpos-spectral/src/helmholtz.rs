@@ -33,12 +33,12 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use crate::engine::{
-    assemble_nh_sh_fourier_m, map_wavenumbers_balanced, should_parallelize, FscMode, FtinvTarget,
-    ScratchMat, SpectralPlan,
+    assemble_nh_sh_fourier_m, map_wavenumbers_balanced, should_parallelize,
+    uv_sym_asym_pair_to_vordiv_m, FscMode, FtinvTarget, ScratchMat, SpectralPlan,
 };
 use crate::filter::is_unit_stretch;
 use crate::gauss::GaussianQuadrature;
-use crate::geometry::{uvtvd_m, vdtuv_m};
+use crate::geometry::vdtuv_m;
 
 /// Conformal map factor `GM` layout for stretched-geometry wind/potential diagnostics.
 #[derive(Debug, Clone, Copy)]
@@ -722,7 +722,6 @@ impl SpectralPlan {
         out_div: &mut [T],
     ) -> Result<()> {
         let npoints = self.geometry.grid.npoints;
-        let nlat = self.geometry.grid.nlat;
         let trunc = self.geometry.trunc;
         let nspec2 = self.geometry.nspec2;
 
@@ -776,68 +775,17 @@ impl SpectralPlan {
                 let n_asym_ext = self.legendre.n_asym_ext(m);
                 let kifc = if m == 0 { nfld_uv } else { 2 * nfld_uv };
 
-                {
-                    let mut b_sym_t = s.b_sym.as_mut_sub(kifc, idglu);
-                    let mut b_asym_t = s.b_asym.as_mut_sub(kifc, idglu);
-                    let m_base = m * cnt;
-                    for j in 0..idglu {
-                        let jgl_n = isl + j;
-                        let jgl_s = nlat - 1 - jgl_n;
-                        let rw = self.quadrature.racthe[jgl_n] * self.quadrature.weights[jgl_n];
-                        let un = &fourier_u[jgl_n][m_base..m_base + cnt];
-                        let us = &fourier_u[jgl_s][m_base..m_base + cnt];
-                        let vn = &fourier_v[jgl_n][m_base..m_base + cnt];
-                        let vs = &fourier_v[jgl_s][m_base..m_base + cnt];
-
-                        if m == 0 {
-                            for lp in 0..cnt {
-                                let fu = lp;
-                                let fv = cnt + lp;
-                                let unr = un[lp].re;
-                                let usr = us[lp].re;
-                                let vnr = vn[lp].re;
-                                let vsr = vs[lp].re;
-                                b_sym_t[(fu, j)] = (unr + usr) * rw;
-                                b_asym_t[(fu, j)] = (unr - usr) * rw;
-                                b_sym_t[(fv, j)] = (vnr + vsr) * rw;
-                                b_asym_t[(fv, j)] = (vnr - vsr) * rw;
-                            }
-                        } else {
-                            for lp in 0..cnt {
-                                let fu = lp;
-                                let fv = cnt + lp;
-                                let unc = un[lp];
-                                let usc = us[lp];
-                                let vnc = vn[lp];
-                                let vsc = vs[lp];
-                                b_sym_t[(2 * fu, j)] = (unc.re + usc.re) * rw;
-                                b_sym_t[(2 * fu + 1, j)] = (unc.im + usc.im) * rw;
-                                b_asym_t[(2 * fu, j)] = (unc.re - usc.re) * rw;
-                                b_asym_t[(2 * fu + 1, j)] = (unc.im - usc.im) * rw;
-                                b_sym_t[(2 * fv, j)] = (vnc.re + vsc.re) * rw;
-                                b_sym_t[(2 * fv + 1, j)] = (vnc.im + vsc.im) * rw;
-                                b_asym_t[(2 * fv, j)] = (vnc.re - vsc.re) * rw;
-                                b_asym_t[(2 * fv + 1, j)] = (vnc.im - vsc.im) * rw;
-                            }
-                        }
-                    }
-                }
-
-                matmul(
-                    s.uv_sym.as_mut_sub(n_sym_ext, kifc),
-                    Accum::Replace,
-                    self.legendre.sym_blocks[m].as_ref().transpose(),
-                    s.b_sym.as_ref_sub(kifc, idglu).transpose(),
-                    1.0_f64,
-                    Par::Seq,
-                );
-                matmul(
-                    s.uv_asym.as_mut_sub(n_asym_ext, kifc),
-                    Accum::Replace,
-                    self.legendre.asym_blocks[m].as_ref().transpose(),
-                    s.b_asym.as_ref_sub(kifc, idglu).transpose(),
-                    1.0_f64,
-                    Par::Seq,
+                self.fourier_uv_to_legendre_ext(
+                    &fourier_u,
+                    &fourier_v,
+                    m,
+                    cnt,
+                    idglu,
+                    isl,
+                    &mut s.b_sym,
+                    &mut s.b_asym,
+                    &mut s.uv_sym,
+                    &mut s.uv_asym,
                 );
 
                 let ext_len = 2 * (trunc + 2 - m);
@@ -852,41 +800,17 @@ impl SpectralPlan {
                 let u_m = &mut s.u_m[..ext_len];
                 let v_m = &mut s.v_m[..ext_len];
                 for lp in 0..cnt {
-                    let fu = lp;
-                    let fv = cnt + lp;
-                    if m == 0 {
-                        for k in 0..n_sym_ext {
-                            u_m[4 * k] = u_v_sym[(k, fu)];
-                            u_m[4 * k + 1] = 0.0_f64;
-                            v_m[4 * k] = u_v_sym[(k, fv)];
-                            v_m[4 * k + 1] = 0.0_f64;
-                        }
-                        for k in 0..n_asym_ext {
-                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, fu)];
-                            u_m[2 * (2 * k + 1) + 1] = 0.0_f64;
-                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, fv)];
-                            v_m[2 * (2 * k + 1) + 1] = 0.0_f64;
-                        }
-                    } else {
-                        for k in 0..n_sym_ext {
-                            u_m[4 * k] = u_v_sym[(k, 2 * fu)];
-                            u_m[4 * k + 1] = u_v_sym[(k, 2 * fu + 1)];
-                            v_m[4 * k] = u_v_sym[(k, 2 * fv)];
-                            v_m[4 * k + 1] = u_v_sym[(k, 2 * fv + 1)];
-                        }
-                        for k in 0..n_asym_ext {
-                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fu)];
-                            u_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fu + 1)];
-                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fv)];
-                            v_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fv + 1)];
-                        }
-                    }
-                    uvtvd_m(
+                    uv_sym_asym_pair_to_vordiv_m(
                         &self.geometry,
                         m,
+                        lp,
+                        cnt,
+                        n_sym_ext,
+                        n_asym_ext,
+                        u_v_sym,
+                        u_v_asym,
                         u_m,
                         v_m,
-                        trunc + 1,
                         &mut vor_all[lp * std_len..(lp + 1) * std_len],
                         &mut div_all[lp * std_len..(lp + 1) * std_len],
                     );
@@ -937,7 +861,6 @@ impl SpectralPlan {
     ) -> Result<()> {
         let grid = &self.geometry.grid;
         let npoints = grid.npoints;
-        let nlat = grid.nlat;
         let trunc = self.geometry.trunc;
         let nspec2 = self.geometry.nspec2;
         let expected = nfld * npoints;
@@ -1103,68 +1026,17 @@ impl SpectralPlan {
                 let kifc_in = if m == 0 { nfld_uv_in } else { 2 * nfld_uv_in };
 
                 // 1. Fold N/S Fourier inputs with racthe * w -> LEDIR (n <= trunc + 1).
-                {
-                    let mut b_sym_t = s.b_sym.as_mut_sub(kifc_in, idglu);
-                    let mut b_asym_t = s.b_asym.as_mut_sub(kifc_in, idglu);
-                    let m_base = m * cnt;
-                    for j in 0..idglu {
-                        let jgl_n = isl + j;
-                        let jgl_s = nlat - 1 - jgl_n;
-                        let rw = self.quadrature.racthe[jgl_n] * self.quadrature.weights[jgl_n];
-                        let un = &fourier_u[jgl_n][m_base..m_base + cnt];
-                        let us = &fourier_u[jgl_s][m_base..m_base + cnt];
-                        let vn = &fourier_v[jgl_n][m_base..m_base + cnt];
-                        let vs = &fourier_v[jgl_s][m_base..m_base + cnt];
-
-                        if m == 0 {
-                            for lp in 0..cnt {
-                                let fu = lp;
-                                let fv = cnt + lp;
-                                let unr = un[lp].re;
-                                let usr = us[lp].re;
-                                let vnr = vn[lp].re;
-                                let vsr = vs[lp].re;
-                                b_sym_t[(fu, j)] = (unr + usr) * rw;
-                                b_asym_t[(fu, j)] = (unr - usr) * rw;
-                                b_sym_t[(fv, j)] = (vnr + vsr) * rw;
-                                b_asym_t[(fv, j)] = (vnr - vsr) * rw;
-                            }
-                        } else {
-                            for lp in 0..cnt {
-                                let fu = lp;
-                                let fv = cnt + lp;
-                                let unc = un[lp];
-                                let usc = us[lp];
-                                let vnc = vn[lp];
-                                let vsc = vs[lp];
-                                b_sym_t[(2 * fu, j)] = (unc.re + usc.re) * rw;
-                                b_sym_t[(2 * fu + 1, j)] = (unc.im + usc.im) * rw;
-                                b_asym_t[(2 * fu, j)] = (unc.re - usc.re) * rw;
-                                b_asym_t[(2 * fu + 1, j)] = (unc.im - usc.im) * rw;
-                                b_sym_t[(2 * fv, j)] = (vnc.re + vsc.re) * rw;
-                                b_sym_t[(2 * fv + 1, j)] = (vnc.im + vsc.im) * rw;
-                                b_asym_t[(2 * fv, j)] = (vnc.re - vsc.re) * rw;
-                                b_asym_t[(2 * fv + 1, j)] = (vnc.im - vsc.im) * rw;
-                            }
-                        }
-                    }
-                }
-
-                matmul(
-                    s.uv_sym.as_mut_sub(n_sym_ext, kifc_in),
-                    Accum::Replace,
-                    self.legendre.sym_blocks[m].as_ref().transpose(),
-                    s.b_sym.as_ref_sub(kifc_in, idglu).transpose(),
-                    1.0_f64,
-                    Par::Seq,
-                );
-                matmul(
-                    s.uv_asym.as_mut_sub(n_asym_ext, kifc_in),
-                    Accum::Replace,
-                    self.legendre.asym_blocks[m].as_ref().transpose(),
-                    s.b_asym.as_ref_sub(kifc_in, idglu).transpose(),
-                    1.0_f64,
-                    Par::Seq,
+                self.fourier_uv_to_legendre_ext(
+                    &fourier_u,
+                    &fourier_v,
+                    m,
+                    cnt,
+                    idglu,
+                    isl,
+                    &mut s.b_sym,
+                    &mut s.b_asym,
+                    &mut s.uv_sym,
+                    &mut s.uv_asym,
                 );
 
                 // 2. UVTVD -> pack requested scalar & vector spectral outputs.
@@ -1226,37 +1098,20 @@ impl SpectralPlan {
                     let div_m = &mut s.div_m[..std_len];
 
                     for lp in 0..cnt {
-                        let fu = lp;
-                        let fv = cnt + lp;
-                        if m == 0 {
-                            for k in 0..n_sym_ext {
-                                u_m[4 * k] = u_v_sym[(k, fu)];
-                                u_m[4 * k + 1] = 0.0_f64;
-                                v_m[4 * k] = u_v_sym[(k, fv)];
-                                v_m[4 * k + 1] = 0.0_f64;
-                            }
-                            for k in 0..n_asym_ext {
-                                u_m[2 * (2 * k + 1)] = u_v_asym[(k, fu)];
-                                u_m[2 * (2 * k + 1) + 1] = 0.0_f64;
-                                v_m[2 * (2 * k + 1)] = u_v_asym[(k, fv)];
-                                v_m[2 * (2 * k + 1) + 1] = 0.0_f64;
-                            }
-                        } else {
-                            for k in 0..n_sym_ext {
-                                u_m[4 * k] = u_v_sym[(k, 2 * fu)];
-                                u_m[4 * k + 1] = u_v_sym[(k, 2 * fu + 1)];
-                                v_m[4 * k] = u_v_sym[(k, 2 * fv)];
-                                v_m[4 * k + 1] = u_v_sym[(k, 2 * fv + 1)];
-                            }
-                            for k in 0..n_asym_ext {
-                                u_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fu)];
-                                u_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fu + 1)];
-                                v_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fv)];
-                                v_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fv + 1)];
-                            }
-                        }
-
-                        uvtvd_m(&self.geometry, m, u_m, v_m, trunc + 1, vor_m, div_m);
+                        uv_sym_asym_pair_to_vordiv_m(
+                            &self.geometry,
+                            m,
+                            lp,
+                            cnt,
+                            n_sym_ext,
+                            n_asym_ext,
+                            u_v_sym,
+                            u_v_asym,
+                            u_m,
+                            v_m,
+                            vor_m,
+                            div_m,
+                        );
 
                         // Pack scalar outputs (`psi`, `chi`, `vo`, `div`).
                         let mut pack_scalar = |slot: usize, coeffs: &[f64], apply_rlapin: bool| {
@@ -1595,7 +1450,6 @@ impl SpectralPlan {
         out_div: &mut [f64],
     ) -> Result<()> {
         let npoints = self.geometry.grid.npoints;
-        let nlat = self.geometry.grid.nlat;
         let trunc = self.geometry.trunc;
         let nspec2 = self.geometry.nspec2;
         let stride = trunc + 1;
@@ -1671,68 +1525,17 @@ impl SpectralPlan {
                 let n_asym_ext = self.legendre.n_asym_ext(m);
                 let kifc = if m == 0 { nfld_uv } else { 2 * nfld_uv };
 
-                {
-                    let mut b_sym_t = s.b_sym.as_mut_sub(kifc, idglu);
-                    let mut b_asym_t = s.b_asym.as_mut_sub(kifc, idglu);
-                    let m_base = m * cnt;
-                    for j in 0..idglu {
-                        let jgl_n = isl + j;
-                        let jgl_s = nlat - 1 - jgl_n;
-                        let rw = self.quadrature.racthe[jgl_n] * self.quadrature.weights[jgl_n];
-                        let un = &fourier_u[jgl_n][m_base..m_base + cnt];
-                        let us = &fourier_u[jgl_s][m_base..m_base + cnt];
-                        let vn = &fourier_v[jgl_n][m_base..m_base + cnt];
-                        let vs = &fourier_v[jgl_s][m_base..m_base + cnt];
-
-                        if m == 0 {
-                            for lp in 0..cnt {
-                                let fu = lp;
-                                let fv = cnt + lp;
-                                let unr = un[lp].re;
-                                let usr = us[lp].re;
-                                let vnr = vn[lp].re;
-                                let vsr = vs[lp].re;
-                                b_sym_t[(fu, j)] = (unr + usr) * rw;
-                                b_asym_t[(fu, j)] = (unr - usr) * rw;
-                                b_sym_t[(fv, j)] = (vnr + vsr) * rw;
-                                b_asym_t[(fv, j)] = (vnr - vsr) * rw;
-                            }
-                        } else {
-                            for lp in 0..cnt {
-                                let fu = lp;
-                                let fv = cnt + lp;
-                                let unc = un[lp];
-                                let usc = us[lp];
-                                let vnc = vn[lp];
-                                let vsc = vs[lp];
-                                b_sym_t[(2 * fu, j)] = (unc.re + usc.re) * rw;
-                                b_sym_t[(2 * fu + 1, j)] = (unc.im + usc.im) * rw;
-                                b_asym_t[(2 * fu, j)] = (unc.re - usc.re) * rw;
-                                b_asym_t[(2 * fu + 1, j)] = (unc.im - usc.im) * rw;
-                                b_sym_t[(2 * fv, j)] = (vnc.re + vsc.re) * rw;
-                                b_sym_t[(2 * fv + 1, j)] = (vnc.im + vsc.im) * rw;
-                                b_asym_t[(2 * fv, j)] = (vnc.re - vsc.re) * rw;
-                                b_asym_t[(2 * fv + 1, j)] = (vnc.im - vsc.im) * rw;
-                            }
-                        }
-                    }
-                }
-
-                matmul(
-                    s.uv_sym.as_mut_sub(n_sym_ext, kifc),
-                    Accum::Replace,
-                    self.legendre.sym_blocks[m].as_ref().transpose(),
-                    s.b_sym.as_ref_sub(kifc, idglu).transpose(),
-                    1.0_f64,
-                    Par::Seq,
-                );
-                matmul(
-                    s.uv_asym.as_mut_sub(n_asym_ext, kifc),
-                    Accum::Replace,
-                    self.legendre.asym_blocks[m].as_ref().transpose(),
-                    s.b_asym.as_ref_sub(kifc, idglu).transpose(),
-                    1.0_f64,
-                    Par::Seq,
+                self.fourier_uv_to_legendre_ext(
+                    &fourier_u,
+                    &fourier_v,
+                    m,
+                    cnt,
+                    idglu,
+                    isl,
+                    &mut s.b_sym,
+                    &mut s.b_asym,
+                    &mut s.uv_sym,
+                    &mut s.uv_asym,
                 );
 
                 let ext_len = 2 * (trunc + 2 - m);
@@ -1758,37 +1561,20 @@ impl SpectralPlan {
                 let div_m_buf = &mut s.div_m[..std_len];
 
                 for lp in 0..cnt {
-                    let fu = lp;
-                    let fv = cnt + lp;
-                    if m == 0 {
-                        for k in 0..n_sym_ext {
-                            u_m[4 * k] = u_v_sym[(k, fu)];
-                            u_m[4 * k + 1] = 0.0_f64;
-                            v_m[4 * k] = u_v_sym[(k, fv)];
-                            v_m[4 * k + 1] = 0.0_f64;
-                        }
-                        for k in 0..n_asym_ext {
-                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, fu)];
-                            u_m[2 * (2 * k + 1) + 1] = 0.0_f64;
-                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, fv)];
-                            v_m[2 * (2 * k + 1) + 1] = 0.0_f64;
-                        }
-                    } else {
-                        for k in 0..n_sym_ext {
-                            u_m[4 * k] = u_v_sym[(k, 2 * fu)];
-                            u_m[4 * k + 1] = u_v_sym[(k, 2 * fu + 1)];
-                            v_m[4 * k] = u_v_sym[(k, 2 * fv)];
-                            v_m[4 * k + 1] = u_v_sym[(k, 2 * fv + 1)];
-                        }
-                        for k in 0..n_asym_ext {
-                            u_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fu)];
-                            u_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fu + 1)];
-                            v_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fv)];
-                            v_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fv + 1)];
-                        }
-                    }
-
-                    uvtvd_m(&self.geometry, m, u_m, v_m, trunc + 1, vor_m, div_m_buf);
+                    uv_sym_asym_pair_to_vordiv_m(
+                        &self.geometry,
+                        m,
+                        lp,
+                        cnt,
+                        n_sym_ext,
+                        n_asym_ext,
+                        u_v_sym,
+                        u_v_asym,
+                        u_m,
+                        v_m,
+                        vor_m,
+                        div_m_buf,
+                    );
 
                     let rot_lp = &mut rot_m[lp * n_deg..(lp + 1) * n_deg];
                     let div_lp = &mut div_m[lp * n_deg..(lp + 1) * n_deg];

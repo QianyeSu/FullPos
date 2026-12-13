@@ -515,38 +515,7 @@ impl NablaGrid {
                     .to_string(),
             ));
         }
-        let ascending = lats_rad[1] > lats_rad[0];
-        let w_sum: f64 = quad_weights.iter().copied().sum();
-        if !w_sum.is_finite() || w_sum <= 0.0 {
-            return Err(FullposError::InvalidGrid(
-                "Gaussian quadrature weights must sum to a positive finite value".to_string(),
-            ));
-        }
-        let scale = 2.0 / w_sum;
-        let mut edges = Vec::with_capacity(nlat + 1);
-        if ascending {
-            let mut z = -1.0_f64;
-            edges.push(-HALF_PI);
-            for (i, &w) in quad_weights.iter().enumerate() {
-                z = if i + 1 == nlat {
-                    1.0
-                } else {
-                    (z + w * scale).clamp(-1.0, 1.0)
-                };
-                edges.push(z.asin());
-            }
-        } else {
-            let mut z = 1.0_f64;
-            edges.push(HALF_PI);
-            for (i, &w) in quad_weights.iter().enumerate() {
-                z = if i + 1 == nlat {
-                    -1.0
-                } else {
-                    (z - w * scale).clamp(-1.0, 1.0)
-                };
-                edges.push(z.asin());
-            }
-        }
+        let edges = crate::conservative::gaussian_lat_edges_from_weights(&lats_rad, quad_weights)?;
         let first = nloen[0];
         if nloen.iter().all(|&n| n == first) {
             Ok(Self::RegularGaussian {
@@ -2086,26 +2055,6 @@ impl RegularPlan {
         }
     }
 
-    fn apply_gradient_single<T: FullposFloat>(
-        &self,
-        f: &[T],
-        mask: Option<&[bool]>,
-        all_valid: bool,
-        inv_r: f64,
-        out_x: &mut [T],
-        out_y: &mut [T],
-    ) {
-        run_1in_2out_with_masked(
-            f,
-            all_valid,
-            self.npoints,
-            out_x,
-            out_y,
-            |fi, ox, oy| self.apply_gradient_finite(fi, inv_r, ox, oy),
-            |f64_in, gx, gy| self.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy),
-        );
-    }
-
     fn apply_gradient_finite<T: FullposFloat>(
         &self,
         f: &[T],
@@ -2511,30 +2460,6 @@ impl RegularPlan {
 
     /// Unified conservative spherical FVM divergence (`curl_mode = false`: `div(u, v)`) and
     /// curl (`curl_mode = true`: `curl(u, v) = div(v, -u)`).
-    #[allow(clippy::too_many_arguments)]
-    fn apply_div_or_curl_single<T: FullposFloat>(
-        &self,
-        u: &[T],
-        v: &[T],
-        mask: Option<&[bool]>,
-        all_valid: bool,
-        inv_r: f64,
-        curl_mode: bool,
-        out: &mut [T],
-    ) {
-        run_2in_1out_with_masked(
-            u,
-            v,
-            all_valid,
-            self.npoints,
-            out,
-            |ui, vi, o| self.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o),
-            |u64, v64, o64| {
-                self.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
-            },
-        );
-    }
-
     fn apply_div_or_curl_finite<T: FullposFloat>(
         &self,
         u: &[T],
@@ -3843,26 +3768,6 @@ impl ReducedRingsPlan {
         }
     }
 
-    fn apply_gradient_single<T: FullposFloat>(
-        &self,
-        f: &[T],
-        mask: Option<&[bool]>,
-        all_valid: bool,
-        inv_r: f64,
-        out_x: &mut [T],
-        out_y: &mut [T],
-    ) {
-        run_1in_2out_with_masked(
-            f,
-            all_valid,
-            self.npoints,
-            out_x,
-            out_y,
-            |fi, ox, oy| self.apply_gradient_finite(fi, inv_r, ox, oy),
-            |f64_in, gx, gy| self.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy),
-        );
-    }
-
     fn apply_gradient_finite<T: FullposFloat>(
         &self,
         f: &[T],
@@ -4018,30 +3923,6 @@ impl ReducedRingsPlan {
             self.lat_asc,
             should_parallelize(self.npoints),
             &compute_ring,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_div_or_curl_single<T: FullposFloat>(
-        &self,
-        u: &[T],
-        v: &[T],
-        mask: Option<&[bool]>,
-        all_valid: bool,
-        inv_r: f64,
-        curl_mode: bool,
-        out: &mut [T],
-    ) {
-        run_2in_1out_with_masked(
-            u,
-            v,
-            all_valid,
-            self.npoints,
-            out,
-            |ui, vi, o| self.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o),
-            |u64, v64, o64| {
-                self.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
-            },
         );
     }
 
@@ -5297,26 +5178,6 @@ impl MeshCsrPlan {
         })
     }
 
-    fn apply_gradient_single<T: FullposFloat>(
-        &self,
-        f: &[T],
-        mask: Option<&[bool]>,
-        all_valid: bool,
-        inv_r: f64,
-        out_x: &mut [T],
-        out_y: &mut [T],
-    ) {
-        run_1in_2out_with_masked(
-            f,
-            all_valid,
-            self.npoints,
-            out_x,
-            out_y,
-            |fi, ox, oy| self.apply_gradient_finite(fi, inv_r, ox, oy),
-            |f64_in, gx, gy| self.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy),
-        );
-    }
-
     fn apply_gradient_finite<T: FullposFloat>(
         &self,
         f: &[T],
@@ -5422,30 +5283,6 @@ impl MeshCsrPlan {
             tile,
             should_parallelize(self.npoints),
             &|t_idx, gx_c, gy_c| eval_range(t_idx * tile, gx_c, gy_c),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_div_or_curl_single<T: FullposFloat>(
-        &self,
-        u: &[T],
-        v: &[T],
-        mask: Option<&[bool]>,
-        all_valid: bool,
-        inv_r: f64,
-        curl_mode: bool,
-        out: &mut [T],
-    ) {
-        run_2in_1out_with_masked(
-            u,
-            v,
-            all_valid,
-            self.npoints,
-            out,
-            |ui, vi, o| self.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o),
-            |u64, v64, o64| {
-                self.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
-            },
         );
     }
 
@@ -5945,6 +5782,80 @@ impl NablaPlan {
         }
     }
 
+    #[inline]
+    fn apply_gradient_single<T: FullposFloat>(
+        &self,
+        f: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r: f64,
+        out_x: &mut [T],
+        out_y: &mut [T],
+    ) {
+        run_1in_2out_with_masked(
+            f,
+            all_valid,
+            self.npoints,
+            out_x,
+            out_y,
+            |fi, ox, oy| match &self.kind {
+                NablaPlanKind::Regular(p) => p.apply_gradient_finite(fi, inv_r, ox, oy),
+                NablaPlanKind::ReducedRings(p) => p.apply_gradient_finite(fi, inv_r, ox, oy),
+                NablaPlanKind::Mesh(p) => p.apply_gradient_finite(fi, inv_r, ox, oy),
+            },
+            |f64_in, gx, gy| match &self.kind {
+                NablaPlanKind::Regular(p) => {
+                    p.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy)
+                }
+                NablaPlanKind::ReducedRings(p) => {
+                    p.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy)
+                }
+                NablaPlanKind::Mesh(p) => p.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy),
+            },
+        );
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_div_or_curl_single<T: FullposFloat>(
+        &self,
+        u: &[T],
+        v: &[T],
+        mask: Option<&[bool]>,
+        all_valid: bool,
+        inv_r: f64,
+        curl_mode: bool,
+        out: &mut [T],
+    ) {
+        run_2in_1out_with_masked(
+            u,
+            v,
+            all_valid,
+            self.npoints,
+            out,
+            |ui, vi, o| match &self.kind {
+                NablaPlanKind::Regular(p) => {
+                    p.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o)
+                }
+                NablaPlanKind::ReducedRings(p) => {
+                    p.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o)
+                }
+                NablaPlanKind::Mesh(p) => p.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o),
+            },
+            |u64, v64, o64| match &self.kind {
+                NablaPlanKind::Regular(p) => {
+                    p.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
+                }
+                NablaPlanKind::ReducedRings(p) => {
+                    p.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
+                }
+                NablaPlanKind::Mesh(p) => {
+                    p.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
+                }
+            },
+        );
+    }
+
     /// Compute spherical gradient `(df_dx, df_dy)` for a single field.
     pub fn gradient_single<T: FullposFloat>(
         &self,
@@ -5986,17 +5897,7 @@ impl NablaPlan {
             let f_slice = &values[s..s + np];
             let fm = slice_mask_for_field(src_mask, per_field, f_idx, np);
             let all_valid = fm.is_none() && f_slice.iter().all(|v| v.is_finite());
-            match &self.kind {
-                NablaPlanKind::Regular(p) => {
-                    p.apply_gradient_single(f_slice, fm, all_valid, inv_r, ox, oy)
-                }
-                NablaPlanKind::ReducedRings(p) => {
-                    p.apply_gradient_single(f_slice, fm, all_valid, inv_r, ox, oy)
-                }
-                NablaPlanKind::Mesh(p) => {
-                    p.apply_gradient_single(f_slice, fm, all_valid, inv_r, ox, oy)
-                }
-            }
+            self.apply_gradient_single(f_slice, fm, all_valid, inv_r, ox, oy);
             if options.poles_missing_values && !polar_nodes.is_empty() {
                 apply_poles_missing(ox, polar_nodes);
                 apply_poles_missing(oy, polar_nodes);
@@ -6101,17 +6002,7 @@ impl NablaPlan {
             let all_valid = fm.is_none()
                 && us.iter().all(|x| x.is_finite())
                 && vs.iter().all(|x| x.is_finite());
-            match &self.kind {
-                NablaPlanKind::Regular(p) => {
-                    p.apply_div_or_curl_single(us, vs, fm, all_valid, inv_r, curl_mode, dst)
-                }
-                NablaPlanKind::ReducedRings(p) => {
-                    p.apply_div_or_curl_single(us, vs, fm, all_valid, inv_r, curl_mode, dst)
-                }
-                NablaPlanKind::Mesh(p) => {
-                    p.apply_div_or_curl_single(us, vs, fm, all_valid, inv_r, curl_mode, dst)
-                }
-            }
+            self.apply_div_or_curl_single(us, vs, fm, all_valid, inv_r, curl_mode, dst);
             if options.poles_missing_values && !polar_nodes.is_empty() {
                 apply_poles_missing(dst, polar_nodes);
             }

@@ -34,7 +34,8 @@ use rayon::prelude::*;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
 use crate::engine::{
-    assemble_nh_sh_fourier_m, map_wavenumbers_balanced, should_parallelize, ScratchMat,
+    assemble_nh_sh_fourier_m, impl_plan_cache_common, map_wavenumbers_balanced,
+    pack_pair_m_to_sym_asym, should_parallelize, unpack_sym_asym_to_spec_m, ScratchMat,
 };
 use crate::geometry::vdtuv_m_tables;
 use crate::legendre::eval_legendre_split_nh;
@@ -1521,30 +1522,16 @@ impl HealpixSpectralPlan {
             } else {
                 None
             };
-            for f in 0..chunk_nfld {
-                let f_off = f * 2 * n_deg;
-                if m == 0 {
-                    for k in 0..n_sym {
-                        spec_m[f_off + 4 * k] = c_sym[(k, f)];
-                    }
-                    if let Some(ca) = c_asym {
-                        for k in 0..n_asym {
-                            spec_m[f_off + 2 * (2 * k + 1)] = ca[(k, f)];
-                        }
-                    }
-                } else {
-                    for k in 0..n_sym {
-                        spec_m[f_off + 4 * k] = c_sym[(k, 2 * f)];
-                        spec_m[f_off + 4 * k + 1] = c_sym[(k, 2 * f + 1)];
-                    }
-                    if let Some(ca) = c_asym {
-                        for k in 0..n_asym {
-                            spec_m[f_off + 2 * (2 * k + 1)] = ca[(k, 2 * f)];
-                            spec_m[f_off + 2 * (2 * k + 1) + 1] = ca[(k, 2 * f + 1)];
-                        }
-                    }
-                }
-            }
+            unpack_sym_asym_to_spec_m(
+                m,
+                chunk_nfld,
+                n_deg,
+                n_sym,
+                n_asym,
+                c_sym,
+                c_asym,
+                &mut spec_m,
+            );
             spec_m
         };
 
@@ -1739,31 +1726,17 @@ impl HealpixSpectralPlan {
                             trunc + 1,
                         );
 
-                        let fu = local_p;
-                        let fv = cnt + local_p;
-                        if m == 0 {
-                            for k in 0..n_sym {
-                                b_sym[(k, fu)] = u_m[4 * k];
-                                b_sym[(k, fv)] = v_m[4 * k];
-                            }
-                            for k in 0..n_asym {
-                                b_asym[(k, fu)] = u_m[2 * (2 * k + 1)];
-                                b_asym[(k, fv)] = v_m[2 * (2 * k + 1)];
-                            }
-                        } else {
-                            for k in 0..n_sym {
-                                b_sym[(k, 2 * fu)] = u_m[4 * k];
-                                b_sym[(k, 2 * fu + 1)] = u_m[4 * k + 1];
-                                b_sym[(k, 2 * fv)] = v_m[4 * k];
-                                b_sym[(k, 2 * fv + 1)] = v_m[4 * k + 1];
-                            }
-                            for k in 0..n_asym {
-                                b_asym[(k, 2 * fu)] = u_m[2 * (2 * k + 1)];
-                                b_asym[(k, 2 * fu + 1)] = u_m[2 * (2 * k + 1) + 1];
-                                b_asym[(k, 2 * fv)] = v_m[2 * (2 * k + 1)];
-                                b_asym[(k, 2 * fv + 1)] = v_m[2 * (2 * k + 1) + 1];
-                            }
-                        }
+                        pack_pair_m_to_sym_asym(
+                            m,
+                            n_sym,
+                            n_asym,
+                            local_p,
+                            cnt + local_p,
+                            u_m,
+                            v_m,
+                            &mut b_sym,
+                            Some(&mut b_asym),
+                        );
                     }
                 }
 
@@ -1992,7 +1965,7 @@ impl HealpixSpectralPlan {
 /// Bounded thread-safe LRU cache of [`HealpixSpectralPlan`] instances.
 #[derive(Debug)]
 pub struct HealpixSpectralPlanCache {
-    cache: crate::ByteLruCache<HealpixSpectralPlanKey, HealpixSpectralPlan>,
+    pub(crate) cache: crate::ByteLruCache<HealpixSpectralPlanKey, HealpixSpectralPlan>,
 }
 
 impl Default for HealpixSpectralPlanCache {
@@ -2004,57 +1977,9 @@ impl Default for HealpixSpectralPlanCache {
     }
 }
 
+impl_plan_cache_common!(HealpixSpectralPlanCache, cache);
+
 impl HealpixSpectralPlanCache {
-    /// Create an empty cache with default capacity and byte budget from runtime configuration.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
-    pub fn with_capacity(max_entries: usize) -> Self {
-        Self::new_with_limits(
-            max_entries,
-            fullpos_core::runtime_config::spectral_cache_max_bytes(),
-        )
-    }
-
-    /// Create an empty cache bounded by both `max_entries` and `max_bytes`.
-    pub fn new_with_limits(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            cache: crate::ByteLruCache::new(max_entries, max_bytes),
-        }
-    }
-
-    /// Update the maximum number of cached plans, evicting oldest entries immediately.
-    pub fn set_max_entries(&self, max_entries: usize) {
-        self.cache.set_max_entries(max_entries);
-    }
-
-    /// Update the byte budget for cached plans, evicting oldest entries while `len > 1 && total_bytes > max_bytes`.
-    pub fn set_max_bytes(&self, max_bytes: usize) {
-        self.cache.set_max_bytes(max_bytes);
-    }
-
-    /// Update both entry and byte limits atomically.
-    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
-        self.cache.set_limits(max_entries, max_bytes);
-    }
-
-    /// Return the current number of cached plans.
-    pub fn len(&self) -> usize {
-        self.cache.len()
-    }
-
-    /// Return the estimated total bytes currently retained in this cache.
-    pub fn total_bytes(&self) -> usize {
-        self.cache.total_bytes()
-    }
-
-    /// Return `true` when the cache contains no plans.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Retrieve a cached [`HealpixSpectralPlan`] or build and insert a new one, automatically
     /// sharing the order-independent `HealpixSpectralCore` (Legendre/FFT/twiddles) across
     /// `Ring` and `Nested` entries for the same `(nside, trunc)`.
@@ -2082,11 +2007,6 @@ impl HealpixSpectralPlanCache {
         )?);
         let bytes = plan.estimated_bytes();
         Ok(self.cache.insert_or_get(key, plan, bytes, |a, b| a == b))
-    }
-
-    /// Remove all cached HEALPix spectral plans immediately.
-    pub fn clear(&self) {
-        self.cache.clear();
     }
 }
 

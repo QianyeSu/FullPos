@@ -24,11 +24,13 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use crate::conservative::{
-    apply_hp_target_rings, finalize_csr_weights, for_each_ring_pixel_fij,
-    global_conservative_cache, healpix_convex_pieces_ring, healpix_ring_j_k_to_fij, hp_fij_to_nest,
-    hp_fij_to_ring, AreaSpec, ConservativeGrid, ConservativePlan, ConservativePlanScratch,
-    HealpixAnalyticHalf, HealpixAnalyticPixel, Poly2D, Quad2D, QuadtreeMode, RingBandR,
-    RingGridDesc, RingLonSpec,
+    apply_hp_target_rings, build_ring_lon_pieces, equatorial_lon_breakpoints, finalize_csr_weights,
+    for_each_ring_pixel_fij, global_conservative_cache, healpix_convex_pieces_ring,
+    healpix_ring_j_k_to_fij, hp_fij_to_nest, hp_fij_to_ring, polar_lon_breakpoints,
+    precompute_healpix_target_geoms, quad_pieces_bbox, visit_lon_piece_overlaps, AreaSpec,
+    ConservativeGrid, ConservativePlan, ConservativePlanScratch, HealpixAnalyticHalf,
+    HealpixAnalyticPixel, Poly2D, Quad2D, QuadtreeMode, RingBandR, RingGridDesc, RingLonSpec,
+    SepRowDenAccum,
 };
 use crate::conservative_fct::{validate_mw_inputs, MwDpMeta};
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
@@ -1332,35 +1334,7 @@ impl ClippedHpHalf2nd {
             } => {
                 let dcw = cw - lam_tip;
                 let dce = ce - lam_tip;
-                let mut pts = [0.0_f64; 6];
-                pts[0] = s0;
-                pts[1] = s1;
-                let mut n = 2_usize;
-                let mut push_root = |k: f64, dc: f64| {
-                    if k != 0.0 {
-                        let denom = k - sign * dc;
-                        if denom != 0.0 {
-                            let s = (dc * r_tip) / denom;
-                            if s > s0 && s < s1 {
-                                pts[n] = s;
-                                n += 1;
-                            }
-                        }
-                    }
-                };
-                push_root(k_w, dcw);
-                push_root(k_w, dce);
-                push_root(k_e, dcw);
-                push_root(k_e, dce);
-                for i in 1..n {
-                    let key = pts[i];
-                    let mut j = i;
-                    while j > 0 && pts[j - 1] > key {
-                        pts[j] = pts[j - 1];
-                        j -= 1;
-                    }
-                    pts[j] = key;
-                }
+                let (pts, n) = polar_lon_breakpoints(s0, s1, r_tip, sign, k_w, k_e, dcw, dce);
 
                 let mut area = 0.0_f64;
                 let mut jx = 0.0_f64;
@@ -1426,29 +1400,7 @@ impl ClippedHpHalf2nd {
             } => {
                 let dcw = cw - lam_tip;
                 let dce = ce - lam_tip;
-                let mut pts = [0.0_f64; 6];
-                pts[0] = s0;
-                pts[1] = s1;
-                let mut n = 2_usize;
-                let mut push_root = |s: f64| {
-                    if s > s0 && s < s1 {
-                        pts[n] = s;
-                        n += 1;
-                    }
-                };
-                push_root(-dcw * inv_step);
-                push_root(-dce * inv_step);
-                push_root(dcw * inv_step);
-                push_root(dce * inv_step);
-                for i in 1..n {
-                    let key = pts[i];
-                    let mut j = i;
-                    while j > 0 && pts[j - 1] > key {
-                        pts[j] = pts[j - 1];
-                        j -= 1;
-                    }
-                    pts[j] = key;
-                }
+                let (pts, n) = equatorial_lon_breakpoints(s0, s1, inv_step, dcw, dce);
 
                 let mut area = 0.0_f64;
                 let mut jx = 0.0_f64;
@@ -1552,41 +1504,7 @@ fn build_lon_overlap_table_2nd(
 ) -> LonOverlapTable2nd {
     let ns = src.nloen[rs];
     let nt = tgt.nloen[rt];
-
-    struct Piece {
-        w: f64,
-        e: f64,
-        src_user: u32,
-    }
-    let mut src_pieces: Vec<Piece> = Vec::with_capacity(ns + 1);
-    for cs in 0..ns {
-        let (aw, ae, cs_user) = src.cell_lon_bounds(rs, cs);
-        let width = ae - aw;
-        if width <= 0.0 {
-            continue;
-        }
-        let a0 = aw.rem_euclid(TWO_PI);
-        let a1 = a0 + width;
-        if a1 <= TWO_PI + 1.0e-14 {
-            src_pieces.push(Piece {
-                w: a0,
-                e: a1.min(TWO_PI),
-                src_user: cs_user as u32,
-            });
-        } else {
-            src_pieces.push(Piece {
-                w: a0,
-                e: TWO_PI,
-                src_user: cs_user as u32,
-            });
-            src_pieces.push(Piece {
-                w: 0.0,
-                e: (a1 - TWO_PI).min(TWO_PI),
-                src_user: cs_user as u32,
-            });
-        }
-    }
-    src_pieces.sort_unstable_by(|a, b| a.w.total_cmp(&b.w));
+    let src_pieces = build_ring_lon_pieces(src, rs);
 
     let mut col_ptr: Vec<u32> = Vec::with_capacity(nt + 1);
     let mut src_col = Vec::with_capacity(nt.saturating_mul(2).max(ns));
@@ -1598,50 +1516,25 @@ fn build_lon_overlap_table_2nd(
     let mut max_nnz = 0_usize;
 
     // (src_user, ov_dlon, ov_dsin, ov_dcos)
-    let scan_sub_interval = |tw: f64, te: f64, row_entries: &mut Vec<(u32, f64, f64, f64)>| {
-        if te <= tw {
-            return;
-        }
-        let start = src_pieces.partition_point(|p| p.e <= tw);
-        for p in &src_pieces[start..] {
-            if p.w >= te {
-                break;
-            }
-            let l0 = p.w.max(tw);
-            let l1 = p.e.min(te);
-            let ov = l1 - l0;
-            if ov > 1.0e-15 * TWO_PI {
-                let (s0, c0) = l0.sin_cos();
-                let (s1, c1) = l1.sin_cos();
-                let ds = s1 - s0;
-                let dc = c0 - c1;
-                if let Some(last) = row_entries.iter_mut().find(|e| e.0 == p.src_user) {
-                    last.1 += ov;
-                    last.2 += ds;
-                    last.3 += dc;
-                } else {
-                    row_entries.push((p.src_user, ov, ds, dc));
-                }
-            }
-        }
-    };
-
     let mut row_entries: Vec<(u32, f64, f64, f64)> = Vec::with_capacity(8);
     col_ptr.push(0);
     for ct in 0..nt {
         row_entries.clear();
         let (bw, be, _) = tgt.cell_lon_bounds(rt, ct);
-        let width = be - bw;
-        if width > 0.0 {
-            let b0 = bw.rem_euclid(TWO_PI);
-            let b1 = b0 + width;
-            if b1 <= TWO_PI + 1.0e-14 {
-                scan_sub_interval(b0, b1.min(TWO_PI), &mut row_entries);
+        let width = visit_lon_piece_overlaps(&src_pieces, bw, be, |src_user, l0, l1| {
+            let ov = l1 - l0;
+            let (s0, c0) = l0.sin_cos();
+            let (s1, c1) = l1.sin_cos();
+            let ds = s1 - s0;
+            let dc = c0 - c1;
+            if let Some(last) = row_entries.iter_mut().find(|e| e.0 == src_user) {
+                last.1 += ov;
+                last.2 += ds;
+                last.3 += dc;
             } else {
-                scan_sub_interval(b0, TWO_PI, &mut row_entries);
-                scan_sub_interval(0.0, (b1 - TWO_PI).min(TWO_PI), &mut row_entries);
+                row_entries.push((src_user, ov, ds, dc));
             }
-        }
+        });
         max_nnz = max_nnz.max(row_entries.len());
         let cov: f64 = row_entries.iter().map(|e| e.1).sum();
         let col_full = cov > 0.0 && (cov - width).abs() <= 1.0e-11 * width.max(1.0);
@@ -2059,10 +1952,7 @@ fn eval_separable_2nd_row<T: FullposFloat>(
 
     let num = &mut scratch.num_buf[..nt];
     let den = &mut scratch.den_buf[..nt];
-    let mut fast_mode = src_mask.is_none() && row.all_tables_full_cov;
-    let mut all_rows_valid = src_mask.is_none();
-    let mut den_initialized = false;
-    let mut dz_accum = 0.0_f64;
+    let mut den_acc = SepRowDenAccum::new(src_mask.is_some(), row.all_tables_full_cov);
 
     for (ov_idx, &(rs, s_off, s_n, dz_ov, ic_ov, iz_ov, tab_idx)) in row.overlaps.iter().enumerate()
     {
@@ -2073,13 +1963,7 @@ fn eval_separable_2nd_row<T: FullposFloat>(
         let (z_a, z_xy, z_z, z_den, row_valid) = scratch
             .cache
             .get_or_compute(rs, s_row, c_row, m_row, tab_idx, table);
-        all_rows_valid &= row_valid;
-
-        if fast_mode && !row_valid {
-            fast_mode = false;
-            den.fill(dz_accum);
-            den_initialized = true;
-        }
+        den_acc.pre_row(row_valid, den);
 
         if ov_idx == 0 {
             for ct in 0..nt {
@@ -2091,56 +1975,10 @@ fn eval_separable_2nd_row<T: FullposFloat>(
             }
         }
 
-        if fast_mode {
-            dz_accum += dz_ov;
-        } else {
-            if !den_initialized {
-                den.fill(0.0);
-                den_initialized = true;
-            }
-            if row_valid && table.full_coverage {
-                for d in den.iter_mut() {
-                    *d += dz_ov;
-                }
-            } else {
-                for ct in 0..nt {
-                    den[ct] += dz_ov * z_den[ct];
-                }
-            }
-        }
+        den_acc.post_row(dz_ov, row_valid, table.full_coverage, z_den, den);
     }
 
-    if fast_mode {
-        let inv_dz = 1.0 / dz_accum;
-        if row.tgt_lon_reversed {
-            for ct in 0..nt {
-                out_row[nt - 1 - ct] = T::from_f64(num[ct] * inv_dz);
-            }
-        } else {
-            for ct in 0..nt {
-                out_row[ct] = T::from_f64(num[ct] * inv_dz);
-            }
-        }
-    } else if row.tgt_lon_reversed {
-        for ct in 0..nt {
-            let d = den[ct];
-            out_row[nt - 1 - ct] = if d > 0.0 {
-                T::from_f64(num[ct] / d)
-            } else {
-                T::from_f64(f64::NAN)
-            };
-        }
-    } else {
-        for ct in 0..nt {
-            let d = den[ct];
-            out_row[ct] = if d > 0.0 {
-                T::from_f64(num[ct] / d)
-            } else {
-                T::from_f64(f64::NAN)
-            };
-        }
-    }
-    all_rows_valid
+    den_acc.finalize_row(num, den, row.tgt_lon_reversed, out_row)
 }
 
 #[cold]
@@ -3028,62 +2866,10 @@ fn build_general_hp_to_hp_2nd_csr(
     tgt_hp: HealpixGridSpec,
     src_centroids: &[[f64; 3]],
 ) -> (Vec<usize>, Vec<u32>, Vec<f64>, Vec<[f64; 3]>) {
-    let tgt_nrings = tgt_hp.nrings;
     let tgt_np = tgt_hp.npoints;
-    let tgt_nested = tgt_hp.order == HealpixOrder::Nested;
     let src_nested = src_hp.order == HealpixOrder::Nested;
 
-    struct TgtPixGeom {
-        pieces: [Quad2D; 2],
-        x_min: f64,
-        x_max: f64,
-        y_min: f64,
-        y_max: f64,
-        user_idx: u32,
-        npieces: u8,
-    }
-
-    let mut tgt_geoms = Vec::with_capacity(tgt_np);
-    let mut ring_z_min = vec![f64::INFINITY; tgt_nrings];
-    let mut ring_z_max = vec![f64::NEG_INFINITY; tgt_nrings];
-    for j in 0..tgt_nrings {
-        let start = tgt_hp.ring_offset(j);
-        let n = tgt_hp.ring_nlon(j);
-        let mut r_ymin = f64::INFINITY;
-        let mut r_ymax = f64::NEG_INFINITY;
-        for rpix in start..start + n {
-            let (pieces, npieces) = healpix_convex_pieces_ring(tgt_hp, rpix);
-            let mut x_min = f64::INFINITY;
-            let mut x_max = f64::NEG_INFINITY;
-            let mut y_min = f64::INFINITY;
-            let mut y_max = f64::NEG_INFINITY;
-            for p in &pieces[..npieces as usize] {
-                let (a, b, c, d) = p.bbox();
-                x_min = x_min.min(a);
-                x_max = x_max.max(b);
-                y_min = y_min.min(c);
-                y_max = y_max.max(d);
-            }
-            r_ymin = r_ymin.min(y_min);
-            r_ymax = r_ymax.max(y_max);
-            let user_idx = if tgt_nested {
-                tgt_hp.ring_to_nest(rpix) as u32
-            } else {
-                rpix as u32
-            };
-            tgt_geoms.push(TgtPixGeom {
-                pieces,
-                x_min,
-                x_max,
-                y_min,
-                y_max,
-                user_idx,
-                npieces,
-            });
-        }
-        ring_z_min[j] = r_ymin;
-        ring_z_max[j] = r_ymax;
-    }
+    let (tgt_geoms, ring_z_min, ring_z_max) = precompute_healpix_target_geoms(tgt_hp);
 
     let eval_src_ring = |js: usize| -> Vec<Triplet2nd> {
         let s_start = src_hp.ring_offset(js);
@@ -3091,17 +2877,7 @@ fn build_general_hp_to_hp_2nd_csr(
         let mut local = Vec::with_capacity(s_n * 4);
         for s_rpix in s_start..s_start + s_n {
             let (s_pieces, s_np) = healpix_convex_pieces_ring(src_hp, s_rpix);
-            let mut sx_min = f64::INFINITY;
-            let mut sx_max = f64::NEG_INFINITY;
-            let mut sy_min = f64::INFINITY;
-            let mut sy_max = f64::NEG_INFINITY;
-            for p in &s_pieces[..s_np as usize] {
-                let (a, b, c, d) = p.bbox();
-                sx_min = sx_min.min(a);
-                sx_max = sx_max.max(b);
-                sy_min = sy_min.min(c);
-                sy_max = sy_max.max(d);
-            }
+            let (sx_min, sx_max, sy_min, sy_max) = quad_pieces_bbox(&s_pieces[..s_np as usize]);
             let src_user = if src_nested {
                 src_hp.ring_to_nest(s_rpix) as u32
             } else {
