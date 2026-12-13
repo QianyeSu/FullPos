@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import pathlib
 import sys
 from typing import Any
@@ -18,7 +17,7 @@ TOOLS_DIR = REPO_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from golden_reference import GOLDEN_SCHEMA_VERSION, load_golden_fixture  # noqa: E402
+from golden_reference import GOLDEN_SCHEMA_VERSION, write_golden_fixture  # noqa: E402
 
 ECMWF_RADIUS_M = 6_371_229.0
 OUT_PATH = REPO_ROOT / "tests" / "fixtures" / "golden" / "pyproj_grids_v1.json"
@@ -206,10 +205,7 @@ def main() -> int:
         ],
     }
 
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PATH.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    load_golden_fixture(OUT_PATH)
-    print(f"WROTE_GOLDEN_FIXTURE {OUT_PATH.relative_to(REPO_ROOT)} ({OUT_PATH.stat().st_size} bytes)")
+    write_golden_fixture(OUT_PATH, payload, repo_root=REPO_ROOT, indent=2)
     return 0
 
 

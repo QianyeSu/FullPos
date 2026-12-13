@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sys
 from typing import Any
@@ -58,3 +59,34 @@ def load_golden_fixture(path: pathlib.Path) -> dict[str, Any]:
     if errors:
         raise ValueError("; ".join(errors))
     return payload
+
+
+def write_golden_fixture(
+    out_path: pathlib.Path,
+    payload: dict[str, Any],
+    *,
+    repo_root: pathlib.Path | None = None,
+    indent: int | None = None,
+) -> int:
+    """Validate, atomically write, and size-check a Golden Reference JSON fixture."""
+    separators = None if indent is not None else (",", ":")
+    raw = json.dumps(payload, indent=indent, separators=separators) + "\n"
+    encoded = raw.encode("utf-8")
+    if len(encoded) > MAX_GOLDEN_FIXTURE_BYTES:
+        raise ValueError(
+            f"Fixture {out_path.name} exceeds 256 KiB limit: {len(encoded)} bytes"
+        )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".json.tmp")
+    tmp_path.write_bytes(encoded)
+    os.replace(tmp_path, out_path)
+    load_golden_fixture(out_path)
+    resolved_out = out_path.resolve()
+    disp: pathlib.Path = resolved_out
+    if repo_root is not None:
+        try:
+            disp = resolved_out.relative_to(repo_root.resolve())
+        except ValueError:
+            pass
+    print(f"Wrote {disp} ({len(encoded)} bytes)")
+    return len(encoded)
