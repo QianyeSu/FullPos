@@ -1762,6 +1762,361 @@ def physics_ocean_skin_temperature(
     surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 
+# --- physics_pbl.rs ---
+class PblConstants:
+    def __new__(
+        cls,
+        *,
+        ri_crit: float | None = None,
+        default_blh_m: float | None = None,
+        sv_eps: float | None = None,
+        repdu2: float | None = None,
+        pbl_ri_cap: float | None = None,
+        eis_sc_threshold_k: float | None = None,
+        eis_espy_coeff: float | None = None,
+        eis_q_min: float | None = None,
+        eis_e0_pa: float | None = None,
+        eis_p_ref_pa: float | None = None,
+        eis_p_upper_pa: float | None = None,
+        eis_p_mid_pa: float | None = None,
+        inversion_search_max_z_m: float | None = None,
+        tofd_alpha: float | None = None,
+        tofd_beta: float | None = None,
+        tofd_cmd: float | None = None,
+        tofd_corr: float | None = None,
+        tofd_k1: float | None = None,
+        tofd_ih: float | None = None,
+        tofd_kflt: float | None = None,
+        tofd_n1: float | None = None,
+        tofd_n2: float | None = None,
+        tofd_ic: float | None = None,
+        tofd_iz_m: float | None = None,
+        tofd_in: float | None = None,
+        tofd_zmax_m: float | None = None,
+        duct_c1: float | None = None,
+        duct_c2: float | None = None,
+        duct_earth_curvature: float | None = None,
+        duct_zmax_m: float | None = None,
+        duct_missing_value: float | None = None,
+        edr_c1: float | None = None,
+        edr_c2: float | None = None,
+        edr_c_eps: float | None = None,
+        edr_cat_scale: float | None = None,
+        edr_ellrod_scale: float | None = None,
+        edr_ev_ellrod: float | None = None,
+        edr_sd_ellrod: float | None = None,
+        edr_ev_f3d: float | None = None,
+        edr_sd_f3d: float | None = None,
+        edr_ev_mwt: float | None = None,
+        edr_sd_mwt: float | None = None,
+        edr_ev_gwd: float | None = None,
+        edr_sd_gwd: float | None = None,
+        edr_ev_turb: float | None = None,
+        edr_sd_turb: float | None = None,
+        edr_orog_max_m: float | None = None,
+        edr_orog_std_min_m: float | None = None,
+    ) -> PblConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> PblConstants: ...
+    @property
+    def ri_crit(self) -> float: ...
+    @property
+    def default_blh_m(self) -> float: ...
+    @property
+    def sv_eps(self) -> float: ...
+    @property
+    def repdu2(self) -> float: ...
+    @property
+    def pbl_ri_cap(self) -> float: ...
+    @property
+    def eis_sc_threshold_k(self) -> float: ...
+    @property
+    def eis_espy_coeff(self) -> float: ...
+    @property
+    def eis_q_min(self) -> float: ...
+    @property
+    def eis_e0_pa(self) -> float: ...
+    @property
+    def eis_p_ref_pa(self) -> float: ...
+    @property
+    def eis_p_upper_pa(self) -> float: ...
+    @property
+    def eis_p_mid_pa(self) -> float: ...
+    @property
+    def inversion_search_max_z_m(self) -> float: ...
+    @property
+    def tofd_alpha(self) -> float: ...
+    @property
+    def tofd_beta(self) -> float: ...
+    @property
+    def tofd_cmd(self) -> float: ...
+    @property
+    def tofd_corr(self) -> float: ...
+    @property
+    def tofd_k1(self) -> float: ...
+    @property
+    def tofd_ih(self) -> float: ...
+    @property
+    def tofd_kflt(self) -> float: ...
+    @property
+    def tofd_n1(self) -> float: ...
+    @property
+    def tofd_n2(self) -> float: ...
+    @property
+    def tofd_ic(self) -> float: ...
+    @property
+    def tofd_iz_m(self) -> float: ...
+    @property
+    def tofd_in(self) -> float: ...
+    @property
+    def tofd_zmax_m(self) -> float: ...
+    @property
+    def duct_c1(self) -> float: ...
+    @property
+    def duct_c2(self) -> float: ...
+    @property
+    def duct_earth_curvature(self) -> float: ...
+    @property
+    def duct_zmax_m(self) -> float: ...
+    @property
+    def duct_missing_value(self) -> float: ...
+    @property
+    def edr_c1(self) -> float: ...
+    @property
+    def edr_c2(self) -> float: ...
+    @property
+    def edr_c_eps(self) -> float: ...
+    @property
+    def edr_cat_scale(self) -> float: ...
+    @property
+    def edr_ellrod_scale(self) -> float: ...
+    @property
+    def edr_ev_ellrod(self) -> float: ...
+    @property
+    def edr_sd_ellrod(self) -> float: ...
+    @property
+    def edr_ev_f3d(self) -> float: ...
+    @property
+    def edr_sd_f3d(self) -> float: ...
+    @property
+    def edr_ev_mwt(self) -> float: ...
+    @property
+    def edr_sd_mwt(self) -> float: ...
+    @property
+    def edr_ev_gwd(self) -> float: ...
+    @property
+    def edr_sd_gwd(self) -> float: ...
+    @property
+    def edr_ev_turb(self) -> float: ...
+    @property
+    def edr_sd_turb(self) -> float: ...
+    @property
+    def edr_orog_max_m(self) -> float: ...
+    @property
+    def edr_orog_std_min_m(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(self, **kwargs: float | None) -> PblConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+class StreamingPblHeightAccumulator:
+    def __init__(
+        self,
+        nlev: int,
+        ncol: int,
+        *,
+        khfl: Any | None = None,
+        kqfl: Any | None = None,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+        pbl_constants: PblConstants | Mapping[str, float] | None = None,
+        dtype: Any | None = None,
+    ) -> None: ...
+    @property
+    def direction(self) -> str: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def ncol(self) -> int: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> dict[str, int]: ...
+    def reset(self) -> None: ...
+    def feed_chunk(
+        self, u: Any, v: Any, t: Any, q: Any, geom: Any, k_start: int, k_stop: int
+    ) -> bool: ...
+    def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
+
+class StreamingInversionAccumulator:
+    def __init__(
+        self,
+        nlev: int,
+        ncol: int,
+        *,
+        k_upper: int | None = None,
+        k_mid: int | None = None,
+        lcl: Any | None = None,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+        moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+        pbl_constants: PblConstants | Mapping[str, float] | None = None,
+        dtype: Any | None = None,
+    ) -> None: ...
+    @property
+    def direction(self) -> str: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def ncol(self) -> int: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> dict[str, int]: ...
+    def reset(self) -> None: ...
+    def feed_chunk(
+        self, t: Any, q: Any, p: Any, geom: Any, k_start: int, k_stop: int
+    ) -> bool: ...
+    def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
+
+class StreamingDuctingAccumulator:
+    def __init__(
+        self,
+        nlev: int,
+        ncol: int,
+        *,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+        pbl_constants: PblConstants | Mapping[str, float] | None = None,
+        dtype: Any | None = None,
+    ) -> None: ...
+    @property
+    def direction(self) -> str: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def ncol(self) -> int: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> dict[str, int]: ...
+    def reset(self) -> None: ...
+    def feed_chunk(
+        self, t: Any, q: Any, p: Any, geom: Any, k_start: int, k_stop: int
+    ) -> bool: ...
+    def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
+
+def physics_diagnose_pbl_height(
+    u: Any,
+    v: Any,
+    t: Any,
+    q: Any,
+    geom: Any,
+    *,
+    khfl: Any | None = None,
+    kqfl: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_eis(
+    t_sfc: Any,
+    q_sfc: Any,
+    p_sfc: Any,
+    t_upper: Any,
+    p_upper: Any,
+    geom_upper: Any,
+    p_mid: Any,
+    *,
+    lcl: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_inversion_strength(
+    t: Any,
+    q: Any,
+    p: Any,
+    geom: Any,
+    *,
+    k_upper: int | None = None,
+    k_mid: int | None = None,
+    lcl: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_convective_velocity_scale(
+    khfl: Any,
+    kqfl: Any,
+    t_bot: Any,
+    q_bot: Any,
+    blh: Any,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_layer_richardson(
+    u: Any,
+    v: Any,
+    t: Any,
+    q: Any,
+    geom: Any,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_turbulence_edr(
+    u: Any,
+    v: Any,
+    tend_udif: Any,
+    tend_vdif: Any,
+    tenogw_u: Any,
+    tenogw_v: Any,
+    disscu: Any,
+    *,
+    k_top: int | None = None,
+    k_type: Any | None = None,
+    k_launch: int | None = None,
+    k_heat_top: int | None = None,
+    k_heat_bot: int | None = None,
+    tend_t: Any | None = None,
+    paph: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_cat_ellrod(
+    u: Any,
+    v: Any,
+    t: Any,
+    p: Any,
+    geom: Any,
+    dudx: Any,
+    dvdx: Any,
+    vor: Any,
+    div: Any,
+    *,
+    k_top: int | None = None,
+    ri: Any | None = None,
+    dtdx: Any | None = None,
+    dtdy: Any | None = None,
+    orog: Any | None = None,
+    orog_std: Any | None = None,
+    uv_low: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_refractivity_ducting(
+    t: Any,
+    q: Any,
+    p: Any,
+    geom: Any,
+    *,
+    return_refractivity: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_tofd(
+    u: Any,
+    v: Any,
+    geom: Any,
+    sigflt: Any,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+
 # --- remap_927.rs ---
 def apache_remap_927(
     t: Any,

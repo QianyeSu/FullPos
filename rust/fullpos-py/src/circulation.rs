@@ -7,8 +7,8 @@ use fullpos_vertical::{
     mass_streamfunction_pressure_1d, vertical_velocity_strided, BelowSurfacePolicy,
     ColumnCumsumConfig, CumsumDirection, LevelLocation, MsfAxis, MsfHorizontalMap,
     StreamingAccumulator, StreamingColumnCumsumState, StreamingMassStreamfunctionState,
-    StreamingMemoryEstimate, StreamingVerticalVelocityState, VerticalVelocityConfig,
-    VerticalVelocityOutput, ZeroAllocFloat, DEFAULT_EARTH_RADIUS,
+    StreamingVerticalVelocityState, VerticalVelocityConfig, VerticalVelocityOutput, ZeroAllocFloat,
+    DEFAULT_EARTH_RADIUS,
 };
 use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -16,7 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
-use crate::ffi::{dispatch_f32_f64, extract_opt_1d_f64, FfiFloat};
+use crate::ffi::{dispatch_f32_f64, extract_opt_1d_f64, mem_est_to_pydict, FfiFloat};
 use crate::vertical_io::{
     extract_1d, extract_bound_arg, extract_ps_optional, extract_ps_required,
     extract_values_2d_or_3d, extract_vertical_coord, is_f32_values, resolve_coord_kind, run_coord,
@@ -139,22 +139,6 @@ fn extract_pressure_1d_and_ps<'py>(
     let p_b = extract_1d::<f64>(py, p_obj, "pressure", "float64")?;
     let ps_opt = extract_ps_optional(py, ps, ncol)?;
     Ok((is_full, p_b, ps_opt))
-}
-
-fn mem_est_to_pydict<'py>(
-    py: Python<'py>,
-    est: StreamingMemoryEstimate,
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("state_bytes", est.state_bytes)?;
-    d.set_item("per_level_input_bytes", est.per_level_input_bytes)?;
-    d.set_item("per_chunk_input_bytes", est.per_chunk_input_bytes)?;
-    d.set_item("tile_scratch_bytes", est.tile_scratch_bytes)?;
-    d.set_item("peak_bytes", est.peak_bytes)?;
-    d.set_item("ncol", est.ncol)?;
-    d.set_item("nlev", est.nlev)?;
-    d.set_item("chunk_levels", est.chunk_levels)?;
-    Ok(d)
 }
 
 #[allow(clippy::too_many_arguments)]

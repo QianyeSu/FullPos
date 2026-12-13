@@ -1,0 +1,639 @@
+use fullpos_core::streaming::{StreamDirection, StreamingAccumulator};
+
+use super::*;
+
+#[test]
+fn stage0_pbl_height_config_and_to_pbl_constants() {
+    let cfg = PblHeightConfig::default();
+    assert_eq!(cfg.ri_crit, 0.25);
+    assert_eq!(cfg.parcel_excess_k, 0.5);
+
+    let custom = PblHeightConfig {
+        ri_crit: 0.35,
+        parcel_excess_k: 0.8,
+    };
+    let pc = custom.to_pbl_constants();
+    assert_eq!(pc.ri_crit, 0.35);
+    assert!(!pc.is_default());
+    assert!(pc.validate().is_ok());
+}
+
+#[test]
+fn default_pbl_precomputed_constants_match_exact_bits() {
+    let p = PblConstants::default();
+    assert!(p.is_default());
+    assert!(p.validate().is_ok());
+    assert!(use_default_pbl(None));
+    assert!(use_default_pbl(Some(&p)));
+
+    let expected_zfact1 =
+        p.tofd_k1.powf(p.tofd_n1 - p.tofd_n2) / (p.tofd_ih * p.tofd_kflt.powf(p.tofd_n1));
+    let expected_zfact2 =
+        p.tofd_alpha * p.tofd_beta * p.tofd_cmd * p.tofd_corr * p.tofd_ic * expected_zfact1;
+    assert_eq!(DEFAULT_TOFD_ZFACT2.to_bits(), expected_zfact2.to_bits());
+
+    let ev = [
+        p.edr_ev_ellrod,
+        p.edr_ev_f3d,
+        p.edr_ev_mwt,
+        p.edr_ev_gwd,
+        p.edr_ev_turb,
+    ];
+    let sd = [
+        p.edr_sd_ellrod,
+        p.edr_sd_f3d,
+        p.edr_sd_mwt,
+        p.edr_sd_gwd,
+        p.edr_sd_turb,
+    ];
+    for i in 0..5 {
+        let expected_zb = p.edr_c2 / sd[i].sqrt();
+        let expected_zea = (p.edr_c1 - expected_zb * ev[i]).exp();
+        assert_eq!(DEFAULT_EDR_ZB[i].to_bits(), expected_zb.to_bits());
+        assert_eq!(DEFAULT_EDR_ZEA[i].to_bits(), expected_zea.to_bits());
+    }
+
+    let resolved = resolve_custom_pbl(None).unwrap();
+    assert_eq!(resolved.tofd_zfact2(), DefaultPbl.tofd_zfact2());
+    assert_eq!(resolved.edr_zea(), DefaultPbl.edr_zea());
+    assert_eq!(resolved.edr_zb(), DefaultPbl.edr_zb());
+}
+
+#[test]
+fn pbl_constants_validate_rejects_invalid_fields() {
+    let bad_pos = PblConstants {
+        ri_crit: 0.0,
+        ..PblConstants::default()
+    };
+    assert!(bad_pos.validate().is_err());
+
+    let bad_nonneg = PblConstants {
+        tofd_alpha: -0.1,
+        ..PblConstants::default()
+    };
+    assert!(bad_nonneg.validate().is_err());
+
+    let bad_nan = PblConstants {
+        edr_c1: f64::NAN,
+        ..PblConstants::default()
+    };
+    assert!(bad_nan.validate().is_err());
+}
+
+#[test]
+fn pbl_height_batch_and_streaming_parity_and_wstar() {
+    // 6 levels (top=0 .. bottom=5), 2 columns:
+    // col 0: stable inversion crossing Ri_c=0.25
+    // col 1: well-mixed neutral/unstable hitting fallback 1000 m
+    let nlev = 6;
+    let ncol = 2;
+    let g = DefaultThermo.g();
+    let z = [3000.0, 2000.0, 1200.0, 600.0, 200.0, 20.0];
+    let u = [
+        10.0, 12.0, 9.0, 12.0, 7.0, 12.0, 5.0, 12.0, 4.0, 12.0, 3.0, 12.0,
+    ];
+    let v = [0.0; 12];
+    let t = [
+        290.0, 270.0, 291.0, 279.8, 292.0, 287.6, 293.0, 293.5, 294.0, 297.4, 292.0, 299.2,
+    ];
+    let q = [0.005; 12];
+    let mut geom = vec![0.0; 12];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom[k * ncol + j] = z[k] * g;
+        }
+    }
+    let khfl = [-0.12, -0.08];
+    let kqfl = [-1.0e-5, -5.0e-6];
+
+    let batch = diagnose_pbl_height_batch(
+        &u,
+        &v,
+        &t,
+        &q,
+        &geom,
+        nlev,
+        ncol,
+        Some(khfl.as_slice()),
+        Some(kqfl.as_slice()),
+        None,
+    )
+    .unwrap();
+    assert!(batch.blh[0] > 20.0 && batch.blh[0] < 600.0);
+    assert_eq!(batch.blh[1], 1000.0);
+    let ws = batch.w_star.as_ref().unwrap();
+    assert!(ws[0] > 0.0 && ws[1] > 0.0);
+
+    // Multi-chunk bottom-up streaming must match monolithic bit-for-bit
+    let mut acc = StreamingPblHeightAccumulator::<f64>::new(nlev, ncol, None, None)
+        .unwrap()
+        .with_surface_fluxes(&khfl, &kqfl)
+        .unwrap();
+    assert_eq!(acc.direction(), StreamDirection::BottomUp);
+    assert!(acc.estimate_memory_bytes(2).unwrap().peak_bytes > 0);
+    let done1 = acc
+        .feed_chunk(
+            &u[8..12],
+            &v[8..12],
+            &t[8..12],
+            &q[8..12],
+            &geom[8..12],
+            4,
+            6,
+        )
+        .unwrap();
+    assert!(!done1);
+    let done2 = acc
+        .feed_chunk(&u[4..8], &v[4..8], &t[4..8], &q[4..8], &geom[4..8], 2, 4)
+        .unwrap();
+    assert!(!done2);
+    acc.feed_chunk(&u[0..4], &v[0..4], &t[0..4], &q[0..4], &geom[0..4], 0, 2)
+        .unwrap();
+    let streamed = acc.finalize_with_consume(true).unwrap();
+    assert_eq!(streamed, batch);
+    assert!(acc.finalize().is_err());
+
+    acc.reset();
+    let f32_u: Vec<f32> = u.iter().map(|&x| x as f32).collect();
+    let f32_v: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+    let f32_t: Vec<f32> = t.iter().map(|&x| x as f32).collect();
+    let f32_q: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+    let f32_g: Vec<f32> = geom.iter().map(|&x| x as f32).collect();
+    let b32 = diagnose_pbl_height_batch(
+        &f32_u, &f32_v, &f32_t, &f32_q, &f32_g, nlev, ncol, None, None, None,
+    )
+    .unwrap();
+    assert!((f64::from(b32.blh[0]) - batch.blh[0]).abs() < 1.0e-3);
+}
+
+#[test]
+fn eis_and_inversion_strength_match_wood_bretherton_and_streaming() {
+    let g = DefaultThermo.g();
+    let t_sfc = [288.0, 298.0];
+    let q_sfc = [0.008, 0.014];
+    let p_sfc = [101_325.0, 101_000.0];
+    let t_700 = [281.0, 273.0];
+    let p_700 = [70_000.0, 70_000.0];
+    let geom_700 = [3050.0 * g, 3100.0 * g];
+    let p_850 = [85_000.0, 85_000.0];
+
+    let eis_espy = diagnose_eis_batch(
+        &t_sfc, &q_sfc, &p_sfc, &t_700, &p_700, &geom_700, &p_850, None, None,
+    )
+    .unwrap();
+    assert!(eis_espy.eis[0] > 5.0 && eis_espy.is_stratocumulus[0]);
+    assert!(!eis_espy.is_stratocumulus[1]);
+
+    let lcl_given = [500.0, 900.0];
+    let eis_given = diagnose_eis_batch(
+        &t_sfc,
+        &q_sfc,
+        &p_sfc,
+        &t_700,
+        &p_700,
+        &geom_700,
+        &p_850,
+        Some(lcl_given.as_slice()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(eis_given.lcl_m, lcl_given);
+    assert_eq!(eis_given.lts, eis_espy.lts);
+
+    // 3D column with marine BL inversion between 600 m and 1100 m (col 0) and monotonic (col 1)
+    let nlev = 5;
+    let ncol = 2;
+    let p = [
+        70_000.0, 70_000.0, 85_000.0, 85_000.0, 89_000.0, 89_000.0, 94_000.0, 94_000.0, 101_325.0,
+        101_000.0,
+    ];
+    let z = [
+        3050.0, 3100.0, 1500.0, 1500.0, 1100.0, 1100.0, 600.0, 600.0, 10.0, 10.0,
+    ];
+    let t = [
+        281.0, 273.0, 286.0, 284.0, 289.0, 287.0, 283.0, 291.0, 288.0, 298.0,
+    ];
+    let q = [
+        0.002, 0.002, 0.003, 0.004, 0.004, 0.006, 0.007, 0.010, 0.008, 0.014,
+    ];
+    let mut geom = vec![0.0; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom[k * ncol + j] = z[k * ncol + j] * g;
+        }
+    }
+
+    let inv_auto =
+        diagnose_inversion_strength_batch(&t, &q, &p, &geom, nlev, ncol, None, None, None, None)
+            .unwrap();
+    assert_eq!(inv_auto.eis, eis_espy.eis);
+    assert_eq!(inv_auto.inversion_base_m[0], 600.0);
+    assert_eq!(inv_auto.inversion_top_m[0], 1100.0);
+    assert_eq!(inv_auto.inversion_strength_k[0], 6.0);
+    assert!(inv_auto.inversion_base_m[1].is_nan());
+    assert_eq!(inv_auto.inversion_strength_k[1], 0.0);
+
+    let mut acc =
+        StreamingInversionAccumulator::<f64>::new(nlev, ncol, Some(0), Some(1), None, None, None)
+            .unwrap();
+    acc.feed_chunk(&t[6..10], &q[6..10], &p[6..10], &geom[6..10], 3, 5)
+        .unwrap();
+    acc.feed_chunk(&t[0..6], &q[0..6], &p[0..6], &geom[0..6], 0, 3)
+        .unwrap();
+    let streamed = acc.finalize_with_consume(true).unwrap();
+    assert_eq!(streamed.eis, inv_auto.eis);
+    assert_eq!(streamed.inversion_strength_k, inv_auto.inversion_strength_k);
+}
+
+#[test]
+fn layer_richardson_and_convective_velocity_scale_match_vdfhghtn() {
+    let nlev = 3;
+    let ncol = 2;
+    let g = DefaultThermo.g();
+    let u = [12.0, 0.0, 8.0, 0.0, 4.0, 0.0];
+    let v = [0.0; 6];
+    let t = [285.0, 290.0, 289.0, 290.0, 293.0, 290.0];
+    let q = [0.004, 0.01, 0.006, 0.01, 0.008, 0.01];
+    let geom = [
+        1500.0 * g,
+        1500.0 * g,
+        800.0 * g,
+        800.0 * g,
+        20.0 * g,
+        20.0 * g,
+    ];
+
+    let pri = diagnose_layer_richardson_batch(&u, &v, &t, &q, &geom, nlev, ncol, None).unwrap();
+    assert_eq!(pri.len(), 6);
+    assert_eq!(pri[4], 0.0);
+    assert_eq!(pri[5], 0.0);
+    assert!(pri[0].is_finite() && pri[1].is_finite());
+
+    let (khv_up, ws_up) = convective_velocity_scale_point(-0.1, -1.0e-5, 295.0, 0.01, 800.0, None);
+    assert!(khv_up < 0.0 && ws_up > 0.0);
+    let (khv_stab, ws_stab) =
+        convective_velocity_scale_point(0.05, 1.0e-5, 295.0, 0.01, 800.0, None);
+    assert!(khv_stab > 0.0 && ws_stab == 0.0);
+
+    let batch = diagnose_convective_velocity_scale_batch(
+        &[-0.1, 0.05],
+        &[-1.0e-5, 1.0e-5],
+        &[295.0, 295.0],
+        &[0.01, 0.01],
+        &[800.0, 800.0],
+        None,
+    )
+    .unwrap();
+    assert_eq!(batch.khvfl, vec![khv_up, khv_stab]);
+    assert_eq!(batch.w_star, vec![ws_up, ws_stab]);
+}
+
+#[test]
+fn turbulence_edr_and_cat_ellrod_match_diag_turb() {
+    let nlev = 4;
+    let ncol = 2;
+    let g = DefaultThermo.g();
+    let u = [25.0, 15.0, 20.0, 14.0, 12.0, 12.0, 5.0, 10.0];
+    let v = [5.0, 2.0, 4.0, 2.0, 2.0, 1.0, 1.0, 1.0];
+    let tend_udif = [1.0e-4; 8];
+    let tend_vdif = [0.5e-4; 8];
+    let tenogw_u = [2.0e-5; 8];
+    let tenogw_v = [1.0e-5; 8];
+    let disscu = [1.0e-4, 0.0, 2.0e-4, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    let edr_no_gwd = diagnose_turbulence_edr_batch(
+        &u, &v, &tend_udif, &tend_vdif, &tenogw_u, &tenogw_v, &disscu, nlev, ncol, 1, None, None,
+    )
+    .unwrap();
+    assert_eq!(edr_no_gwd.edr_cat[0], 0.0);
+    assert!(edr_no_gwd.edr_cat[2] > 0.0);
+    assert_eq!(edr_no_gwd.edr_mwt, vec![0.0; 8]);
+
+    let paph = [
+        20_000.0, 20_000.0, 45_000.0, 45_000.0, 70_000.0, 70_000.0, 90_000.0, 90_000.0, 101_000.0,
+        101_000.0,
+    ];
+    let tend_t = [1.0e-4, 1.0e-4, 2.0e-4, 2.0e-4, 1.0e-4, 1.0e-4, 0.0, 0.0];
+    let k_type = [1, 0];
+    let gwd_in = ConvectiveGwdInput {
+        k_type: &k_type,
+        k_launch: 2,
+        k_heat_top: 0,
+        k_heat_bot: 2,
+        tend_t: &tend_t,
+        paph: &paph,
+    };
+    let edr_gwd = diagnose_turbulence_edr_batch(
+        &u,
+        &v,
+        &tend_udif,
+        &tend_vdif,
+        &tenogw_u,
+        &tenogw_v,
+        &disscu,
+        nlev,
+        ncol,
+        1,
+        Some(&gwd_in),
+        None,
+    )
+    .unwrap();
+    assert!(edr_gwd.edr_mwt[2] > edr_no_gwd.edr_mwt[2]);
+    assert_eq!(edr_gwd.edr_mwt[3], 0.0);
+    assert_eq!(edr_gwd.edr_mwt[6], 0.0);
+
+    let t = [230.0, 232.0, 255.0, 256.0, 275.0, 276.0, 290.0, 291.0];
+    let p = [
+        30_000.0, 30_000.0, 50_000.0, 50_000.0, 75_000.0, 75_000.0, 98_000.0, 98_000.0,
+    ];
+    let geom = [
+        9000.0 * g,
+        9000.0 * g,
+        5500.0 * g,
+        5500.0 * g,
+        2500.0 * g,
+        2500.0 * g,
+        200.0 * g,
+        200.0 * g,
+    ];
+    let dudx = [1.0e-5; 8];
+    let dvdx = [2.0e-5; 8];
+    let vor = [3.0e-5; 8];
+    let div = [-1.0e-5; 8];
+    let ri = [0.4; 8];
+    let dtdx = [2.0e-5; 8];
+    let dtdy = [-1.5e-5; 8];
+    let orog = [1200.0, 1200.0];
+    let orog_std = [50.0, 5.0];
+    let uv_low = [15.0, 15.0];
+    let cat = diagnose_cat_ellrod_batch(
+        &u,
+        &v,
+        &t,
+        &p,
+        &geom,
+        &dudx,
+        &dvdx,
+        &vor,
+        &div,
+        nlev,
+        ncol,
+        1,
+        Some(ri.as_slice()),
+        Some(dtdx.as_slice()),
+        Some(dtdy.as_slice()),
+        Some(orog.as_slice()),
+        Some(orog_std.as_slice()),
+        Some(uv_low.as_slice()),
+        None,
+    )
+    .unwrap();
+    assert!(cat.ellrod1[2] > 0.0 && cat.edr_ellrod[2] > 0.0);
+    let f3d = cat.f3d.as_ref().unwrap();
+    let mwt = cat.edr_mwt.as_ref().unwrap();
+    assert!(f3d[2] > 0.0 && mwt[2] > 0.0);
+    assert_eq!(mwt[3], 0.0);
+}
+
+#[test]
+fn refractivity_ducting_handles_elevated_surface_and_no_duct() {
+    let g = DefaultThermo.g();
+    // 5 levels, 3 columns:
+    // col 0: elevated duct (sharp moisture drop between 600 m and 1000 m, ZM_SURF < ZM_MIN)
+    // col 1: surface duct (sharp drop right above lowest level)
+    // col 2: standard well-mixed profile (no duct -> -1.0 sentinels)
+    let nlev = 5;
+    let ncol = 3;
+    let z = [2000.0, 1400.0, 1000.0, 600.0, 50.0];
+    let p = [
+        80_000.0, 80_000.0, 80_000.0, 86_000.0, 86_000.0, 86_000.0, 90_000.0, 90_000.0, 90_000.0,
+        94_500.0, 94_500.0, 94_500.0, 100_500.0, 100_500.0, 100_500.0,
+    ];
+    let t = [
+        276.0, 276.0, 276.0, 281.0, 281.0, 281.0, 287.0, 285.0, 284.0, 285.0, 288.0, 287.5, 289.0,
+        289.0, 292.0,
+    ];
+    let q = [
+        0.002, 0.002, 0.006, 0.0025, 0.0025, 0.007, 0.002, 0.003, 0.008, 0.015, 0.0035, 0.009,
+        0.010, 0.016, 0.010,
+    ];
+    let mut geom = vec![0.0; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom[k * ncol + j] = z[k] * g;
+        }
+    }
+
+    let batch =
+        diagnose_refractivity_ducting_batch(&t, &q, &p, &geom, nlev, ncol, true, None).unwrap();
+    assert_eq!(batch.refractivity.as_ref().unwrap().len(), nlev * ncol);
+
+    assert_eq!(batch.trapping_base_height[0], 600.0);
+    assert_eq!(batch.trapping_top_height[0], 1000.0);
+    assert!(batch.duct_base_height[0] > 50.0 && batch.duct_base_height[0] <= 600.0);
+    assert!(batch.dndz_min[0] >= 0.157 && batch.dndz_avg[0] >= 0.157);
+
+    assert_eq!(batch.trapping_base_height[1], 0.0);
+    assert_eq!(batch.duct_base_height[1], 0.0);
+
+    assert_eq!(batch.trapping_base_height[2], -1.0);
+    assert_eq!(batch.trapping_top_height[2], -1.0);
+    assert_eq!(batch.duct_base_height[2], -1.0);
+    assert_eq!(batch.dndz_min[2], -1.0);
+
+    let mut acc = StreamingDuctingAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+    acc.feed_chunk(&t[9..15], &q[9..15], &p[9..15], &geom[9..15], 3, 5)
+        .unwrap();
+    acc.feed_chunk(&t[0..9], &q[0..9], &p[0..9], &geom[0..9], 0, 3)
+        .unwrap();
+    let streamed = acc.finalize_with_consume(true).unwrap();
+    assert_eq!(streamed.dndz_min, batch.dndz_min);
+    assert_eq!(streamed.dndz_avg, batch.dndz_avg);
+    assert_eq!(streamed.duct_base_height, batch.duct_base_height);
+    assert_eq!(streamed.trapping_base_height, batch.trapping_base_height);
+    assert_eq!(streamed.trapping_top_height, batch.trapping_top_height);
+}
+
+#[test]
+fn tofd_zeroes_above_zmax_and_preserves_repdu2_floor() {
+    let g = DefaultThermo.g();
+    let nlev = 3;
+    let ncol = 2;
+    let u = [10.0, 10.0, 0.0, 8.0, 5.0, 5.0];
+    let v = [0.0; 6];
+    let geom = [
+        5500.0 * g,
+        5500.0 * g,
+        1500.0 * g,
+        1500.0 * g,
+        100.0 * g,
+        100.0 * g,
+    ];
+    let sigflt = [200.0, 0.0];
+
+    let tofd = diagnose_tofd_batch(&u, &v, &geom, &sigflt, nlev, ncol, None).unwrap();
+    assert_eq!(tofd[0], 0.0);
+    assert_eq!(tofd[1], 0.0);
+    assert!(tofd[2] > 0.0);
+    assert!(tofd[4] > tofd[2]);
+    assert_eq!(tofd[3], 0.0);
+    assert_eq!(tofd[5], 0.0);
+}
+
+#[test]
+fn edge_cases_and_custom_constants_paths_succeed() {
+    // Empty ncol = 0 across batch routines
+    let empty: [f64; 0] = [];
+    let pbl0 = diagnose_pbl_height_batch(
+        &empty, &empty, &empty, &empty, &empty, 3, 0, None, None, None,
+    )
+    .unwrap();
+    assert!(pbl0.blh.is_empty());
+    let tofd0 = diagnose_tofd_batch(&empty, &empty, &empty, &empty, 3, 0, None).unwrap();
+    assert!(tofd0.is_empty());
+
+    // Single level nlev = 1 hits fallback BLH and zero PRI
+    let g = DefaultThermo.g();
+    let pbl1 = diagnose_pbl_height_batch(
+        &[5.0],
+        &[0.0],
+        &[290.0],
+        &[0.008],
+        &[10.0 * g],
+        1,
+        1,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(pbl1.blh[0], 1000.0);
+    let pri1 = diagnose_layer_richardson_batch(
+        &[5.0],
+        &[0.0],
+        &[290.0],
+        &[0.008],
+        &[10.0 * g],
+        1,
+        1,
+        None,
+    )
+    .unwrap();
+    assert_eq!(pri1, vec![0.0]);
+
+    // Custom ThermodynamicConstants + MoistThermoConstants + PblConstants on EIS
+    let tc = fullpos_core::ThermodynamicConstants::from_overrides(
+        Some(287.5),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mc = MoistThermoConstants {
+        zqmax: 0.45,
+        ..MoistThermoConstants::default()
+    };
+    let pc = PblConstants {
+        eis_sc_threshold_k: 4.0,
+        ..PblConstants::default()
+    };
+    let eis_c = diagnose_eis_batch_with_constants(
+        &[288.0],
+        &[0.008],
+        &[101_325.0],
+        &[281.0],
+        &[70_000.0],
+        &[3050.0 * g],
+        &[85_000.0],
+        None,
+        Some(&tc),
+        Some(&mc),
+        Some(&pc),
+    )
+    .unwrap();
+    assert!(eis_c.eis[0].is_finite() && eis_c.is_stratocumulus[0]);
+
+    // Ducting: trapping gradient above 2500 m is ignored; open-at-top is guarded
+    let t_hi = [280.0, 285.0, 290.0];
+    let q_hi = [0.001, 0.015, 0.016];
+    let p_hi = [70_000.0, 73_000.0, 99_000.0];
+    let geom_hi = [3000.0 * g, 2600.0 * g, 100.0 * g];
+    let d_hi =
+        diagnose_refractivity_ducting_batch(&t_hi, &q_hi, &p_hi, &geom_hi, 3, 1, false, None)
+            .unwrap();
+    assert_eq!(d_hi.trapping_base_height[0], -1.0);
+
+    let t_open_sfc = [286.0, 287.0, 289.0];
+    let q_open_sfc = [0.0005, 0.008, 0.018];
+    let p_open_sfc = [92_000.0, 96_000.0, 100_000.0];
+    let geom_open_sfc = [600.0 * g, 350.0 * g, 50.0 * g];
+    let d_open_sfc = diagnose_refractivity_ducting_batch(
+        &t_open_sfc,
+        &q_open_sfc,
+        &p_open_sfc,
+        &geom_open_sfc,
+        3,
+        1,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(d_open_sfc.trapping_base_height[0], 0.0);
+    assert_eq!(d_open_sfc.trapping_top_height[0], 600.0);
+
+    let t_open_elev = [286.0, 285.0, 289.0];
+    let q_open_elev = [0.001, 0.016, 0.016];
+    let p_open_elev = [88_000.0, 92_000.0, 100_000.0];
+    let geom_open_elev = [1200.0 * g, 800.0 * g, 50.0 * g];
+    let d_open_elev = diagnose_refractivity_ducting_batch(
+        &t_open_elev,
+        &q_open_elev,
+        &p_open_elev,
+        &geom_open_elev,
+        3,
+        1,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(d_open_elev.trapping_base_height[0], 800.0);
+    assert_eq!(d_open_elev.trapping_top_height[0], 1200.0);
+
+    // Custom inversion_search_max_z_m excludes higher inversions, and pbl_ri_cap getter matches
+    let pc_inv = PblConstants {
+        inversion_search_max_z_m: 900.0,
+        pbl_ri_cap: 42.0,
+        ..PblConstants::default()
+    };
+    assert_eq!(
+        resolve_custom_pbl(Some(&pc_inv)).unwrap().pbl_ri_cap(),
+        42.0
+    );
+    assert_eq!(DefaultPbl.pbl_ri_cap(), 50.0);
+    let t_inv = [285.0, 290.0, 282.0, 288.0];
+    let q_inv = [0.002, 0.004, 0.007, 0.009];
+    let p_inv = [70_000.0, 85_000.0, 90_000.0, 100_000.0];
+    let geom_inv = [3000.0 * g, 1200.0 * g, 700.0 * g, 10.0 * g];
+    let inv_capped = diagnose_inversion_strength_batch_with_constants(
+        &t_inv,
+        &q_inv,
+        &p_inv,
+        &geom_inv,
+        4,
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&pc_inv),
+    )
+    .unwrap();
+    assert_eq!(inv_capped.inversion_strength_k[0], 0.0);
+    assert!(inv_capped.inversion_base_m[0].is_nan());
+}

@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 
+use fullpos_core::streaming::StreamingMemoryEstimate;
 use fullpos_core::{FullposFloat, GaussianGridSpec};
 use numpy::ndarray::{Array2, Array3, ArrayD, IxDyn, ShapeBuilder};
 use numpy::{
@@ -1966,4 +1967,21 @@ where
         crate::detach_scoped(py, || op(slice_a, slice_b)).map_err(crate::error_to_py)?;
     }
     Ok((out_a.into_any(), out_b.into_any()))
+}
+
+#[inline(never)]
+pub(crate) fn mem_est_to_pydict<'py>(
+    py: Python<'py>,
+    est: StreamingMemoryEstimate,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("state_bytes", est.state_bytes)?;
+    d.set_item("per_level_input_bytes", est.per_level_input_bytes)?;
+    d.set_item("per_chunk_input_bytes", est.per_chunk_input_bytes)?;
+    d.set_item("tile_scratch_bytes", est.tile_scratch_bytes)?;
+    d.set_item("peak_bytes", est.peak_bytes)?;
+    d.set_item("ncol", est.ncol)?;
+    d.set_item("nlev", est.nlev)?;
+    d.set_item("chunk_levels", est.chunk_levels)?;
+    Ok(d)
 }

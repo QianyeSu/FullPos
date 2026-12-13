@@ -540,7 +540,7 @@ fn foeldcpm_from_alpha<C: MoistThermoSource>(alpha: f64, tc: C) -> f64 {
 }
 
 #[inline(always)]
-fn zew_from_alpha<C: MoistThermoSource, M: MoistConstSource>(
+fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
     t_safe: f64,
     alpha: f64,
     tc: C,
@@ -700,7 +700,7 @@ pub fn foeldcpmcu(temperature: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-fn satur_with_tc<C: MoistThermoSource, M: MoistConstSource>(
+fn satur_with_tc<C: ThermoConstSource, M: MoistConstSource>(
     p: f64,
     t: f64,
     flag: SaturFlag,
@@ -718,6 +718,26 @@ fn satur_with_tc<C: MoistThermoSource, M: MoistConstSource>(
     let zqs = (zew / p).min(mc.zqmax());
     let zcor = 1.0 / (1.0 - tc.retv() * zqs);
     zqs * zcor
+}
+
+#[inline(always)]
+pub(crate) fn satur_qsat_with_moist_opt<C: ThermoConstSource>(
+    t: f64,
+    p: f64,
+    tc: C,
+    mc_opt: Option<&MoistThermoConstants>,
+) -> f64 {
+    match mc_opt {
+        None => satur_with_tc(p, t, SaturFlag::Cloud, false, tc, DefaultMoist),
+        Some(m) => {
+            let mc = CustomMoist {
+                m: *m,
+                inv_rtice_span: 1.0 / m.rtice_offset,
+                inv_rticecu_span: 1.0 / m.rticecu_offset,
+            };
+            satur_with_tc(p, t, SaturFlag::Cloud, false, tc, mc)
+        }
+    }
 }
 
 /// Compute saturation specific humidity `q_sat(p, T)` [kg kg-1] following OpenIFS CY49R1 `satur.F90`.

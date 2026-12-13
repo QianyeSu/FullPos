@@ -186,6 +186,28 @@ def _collapse_leading_singletons(
     return shape, False
 
 
+def _resolve_output_dtype(
+    arr: np.ndarray,
+    work_dtype: np.dtype[Any],
+    target_dtype: np.dtype[Any] | None = None,
+) -> np.dtype[Any]:
+    if target_dtype is not None:
+        return np.dtype(target_dtype)
+    if arr.dtype.kind in ("b", "i", "u"):
+        return arr.dtype
+    return work_dtype
+
+
+def _coerce_output_array(
+    raw: Any,
+    work_dtype: np.dtype[Any],
+    target_dtype: np.dtype[Any] | None = None,
+) -> np.ndarray:
+    arr = np.asarray(raw)
+    out_dtype = _resolve_output_dtype(arr, work_dtype, target_dtype)
+    return arr if arr.dtype == out_dtype else arr.astype(out_dtype)
+
+
 def _execute_slabbed_arrays(
     arrays: Sequence[np.ndarray | None],
     *,
@@ -196,6 +218,7 @@ def _execute_slabbed_arrays(
     num_threads: int | None,
     cost_profile: OperatorCostProfile | None,
     budget: ResourceBudget | None,
+    output_dtypes: Sequence[np.dtype[Any] | None] | None = None,
 ) -> Any:
     primary_arr = arrays[0]
     assert primary_arr is not None
@@ -206,6 +229,9 @@ def _execute_slabbed_arrays(
         for item in arrays
     ]
 
+    def _slot_dtype(idx: int) -> np.dtype[Any] | None:
+        return None if output_dtypes is None else output_dtypes[idx]
+
     if len(work_shape) == 0 or 0 in work_shape:
         with scoped_threads(num_threads):
             call_args = [
@@ -215,9 +241,10 @@ def _execute_slabbed_arrays(
             raw_out = kernel(*call_args)
         if isinstance(raw_out, tuple):
             return tuple(
-                np.asarray(part, dtype=work_dtype).reshape(orig_shape) for part in raw_out
+                _coerce_output_array(part, work_dtype, _slot_dtype(i)).reshape(orig_shape)
+                for i, part in enumerate(raw_out)
             )
-        return np.asarray(raw_out, dtype=work_dtype).reshape(orig_shape)
+        return _coerce_output_array(raw_out, work_dtype, _slot_dtype(0)).reshape(orig_shape)
 
     n_units = int(work_shape[0])
     cols_per_unit = max(1, math.prod(work_shape) // n_units)
@@ -250,12 +277,13 @@ def _execute_slabbed_arrays(
             raw_out = kernel(*call_args)
             if isinstance(raw_out, tuple):
                 return tuple(
-                    np.asarray(part, dtype=work_dtype).reshape(orig_shape)
-                    if collapsed
-                    else np.asarray(part, dtype=work_dtype)
-                    for part in raw_out
+                    arr.reshape(orig_shape) if collapsed else arr
+                    for arr in (
+                        _coerce_output_array(part, work_dtype, _slot_dtype(i))
+                        for i, part in enumerate(raw_out)
+                    )
                 )
-            arr_out = np.asarray(raw_out, dtype=work_dtype)
+            arr_out = _coerce_output_array(raw_out, work_dtype, _slot_dtype(0))
             return arr_out.reshape(orig_shape) if collapsed else arr_out
 
         out_single: np.ndarray | None = None
@@ -270,13 +298,17 @@ def _execute_slabbed_arrays(
             if isinstance(piece, tuple):
                 if out_multi is None:
                     out_multi = tuple(
-                        np.empty(work_shape, dtype=np.dtype(p.dtype)) for p in piece
+                        np.empty(
+                            work_shape,
+                            dtype=_resolve_output_dtype(np.asarray(p), work_dtype, _slot_dtype(i)),
+                        )
+                        for i, p in enumerate(piece)
                     )
                 for buf, part in zip(out_multi, piece):
                     buf[start:stop] = part
             else:
                 if out_single is None:
-                    piece_arr = np.asarray(piece, dtype=work_dtype)
+                    piece_arr = _coerce_output_array(piece, work_dtype, _slot_dtype(0))
                     out_single = np.empty(work_shape, dtype=piece_arr.dtype)
                 out_single[start:stop] = piece
 
@@ -344,10 +376,22 @@ def run_pointwise_slabbed(
     extra_attrs: Mapping[str, Any] | None = None,
     output_names: Sequence[str | None] | None = None,
     n_outputs: int | None = None,
+    output_dtypes: Sequence[np.dtype[Any] | None] | None = None,
 ) -> Any:
     """Execute a pointwise physics kernel across budget-bounded slabs or lazy Dask blocks."""
     if is_dataset(primary):
         raise TypeError("run_pointwise_slabbed expects an array or xarray.DataArray, not Dataset")
+
+    expected_outputs = n_outputs if n_outputs is not None else (
+        len(output_names) if output_names is not None else 1
+    )
+    if output_dtypes is not None and len(output_dtypes) != expected_outputs:
+        raise ValueError(
+            f"output_dtypes length ({len(output_dtypes)}) must match output count ({expected_outputs})"
+        )
+
+    def _target_dtype(idx: int) -> np.dtype[Any] | None:
+        return None if output_dtypes is None else output_dtypes[idx]
 
     resolved_constants = coerce_constants(constants)
     extras_list = list(extra_inputs)
@@ -390,10 +434,12 @@ def run_pointwise_slabbed(
                 rebuilt[orig_idx] = np.asarray(blocks[pos])
             return rebuilt
 
+        single_dt = work_dtype if _target_dtype(0) is None else np.dtype(_target_dtype(0))
+
         def _block_single(*blocks: np.ndarray) -> np.ndarray:
             rebuilt = _reconstruct_block(blocks)
             with resource_budget(budget) if budget is not None else nullcontext():
-                return np.asarray(
+                return _coerce_output_array(
                     _execute_slabbed_arrays(
                         rebuilt,
                         work_dtype=work_dtype,
@@ -403,14 +449,23 @@ def run_pointwise_slabbed(
                         num_threads=num_threads,
                         cost_profile=cost_profile,
                         budget=budget,
+                        output_dtypes=output_dtypes,
                     ),
-                    dtype=work_dtype,
+                    work_dtype,
+                    single_dt,
                 )
 
         if n_outputs is not None and n_outputs > 1:
             lazy_results = []
             for out_idx in range(n_outputs):
-                def _block_nth(*blocks: np.ndarray, _idx: int = out_idx) -> np.ndarray:
+                out_slot_dt = _target_dtype(out_idx)
+                meta_dt = work_dtype if out_slot_dt is None else np.dtype(out_slot_dt)
+
+                def _block_nth(
+                    *blocks: np.ndarray,
+                    _idx: int = out_idx,
+                    _dt: np.dtype[Any] = meta_dt,
+                ) -> np.ndarray:
                     rebuilt = _reconstruct_block(blocks)
                     with resource_budget(budget) if budget is not None else nullcontext():
                         res = _execute_slabbed_arrays(
@@ -422,16 +477,17 @@ def run_pointwise_slabbed(
                             num_threads=num_threads,
                             cost_profile=cost_profile,
                             budget=budget,
+                            output_dtypes=output_dtypes,
                         )
-                    return np.asarray(res[_idx], dtype=work_dtype)
+                    return _coerce_output_array(res[_idx], work_dtype, _dt)
 
                 lazy_results.append(
-                    lazy_da.map_blocks(_block_nth, *bcast, dtype=work_dtype, chunks=base_chunks)
+                    lazy_da.map_blocks(_block_nth, *bcast, dtype=meta_dt, chunks=base_chunks)
                 )
             raw_res: Any = tuple(lazy_results)
         else:
             raw_res = lazy_da.map_blocks(
-                _block_single, *bcast, dtype=work_dtype, chunks=base_chunks
+                _block_single, *bcast, dtype=single_dt, chunks=base_chunks
             )
 
         return _wrap_pointwise_outputs(
@@ -486,6 +542,7 @@ def run_pointwise_slabbed(
                         num_threads=num_threads,
                         cost_profile=cost_profile,
                         budget=budget,
+                        output_dtypes=output_dtypes,
                     )
                     target = tuple(selection.get(str(d), slice(None)) for d in template.dims)
                     if isinstance(block_res, tuple):
@@ -523,6 +580,7 @@ def run_pointwise_slabbed(
             num_threads=num_threads,
             cost_profile=cost_profile,
             budget=budget,
+            output_dtypes=output_dtypes,
         )
 
     return _wrap_pointwise_outputs(
