@@ -1,37 +1,36 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
-from ..metadata import append_history
+from .._xarray_compat import is_dataarray, is_dataset
 
 if TYPE_CHECKING:
     import xarray as xr
-from ._hybrid import _find_prognostic_var, _find_wind_pair_names
-from ._stream_dispatch import dispatch_scalar_interp, dispatch_wind_pair_interp
-from .common import build_vertical_coords
+from ._hybrid import _find_prognostic_var
+from ._stream_dispatch import (
+    TargetPressureCache,
+    apply_column_pressure_scalar,
+    apply_column_pressure_wind_pair,
+    dispatch_vertical_target_dataset,
+    resolve_hybrid_target_geometry,
+    slice_aligned,
+    validate_hybrid_target_request,
+)
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
-    format_history_with_constants,
 )
 from .pressure import (
     _TargetPressureCache,
-    _find_hybrid_dim,
     _flatten_hybrid_columns,
     _flatten_surface_columns,
     _get_vertical_native,
     _is_temperature_name,
     _leading_chunk_selections,
-    _output_selection,
-    _resolve_hybrid_coefficients,
-    _resolve_surface_pressure,
-    _select_hybrid_coefficients_for_levels,
-    _surface_block,
-    _unflatten_output_columns,
     _validate_pressure_data_array,
     _validate_same_coords,
 )
@@ -49,6 +48,43 @@ class PotentialTemperatureRequest:
     temperature: xr.DataArray
     variables: tuple[str, ...] | None
     specific_humidity: xr.DataArray | None = None
+
+
+def _theta_history_line(levels: np.ndarray) -> str:
+    return (
+        "fullpos vertical_interpolate target=potential_temperature "
+        f"levels={','.join(f'{x:g}' for x in levels)}"
+    )
+
+
+def _theta_extra_attrs(moist: bool) -> dict[str, str]:
+    return {
+        "potential_temperature_units": "K",
+        "vertical_native_path": (
+            "GPRCP/GPTET/PPLTETA + PPINIT/PPFLEV/PPQ-PPUV-PPT"
+            if moist
+            else "GPTET/PPLTETA + PPINIT/PPFLEV/PPQ-PPUV-PPT"
+        ),
+    }
+
+
+def _theta_tp_fn(
+    request: PotentialTemperatureRequest,
+    constants: Any,
+) -> Callable[[dict[str, slice], xr.DataArray, np.ndarray], np.ndarray]:
+    def _tp(sel: dict[str, slice], ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
+        temp_block = slice_aligned(request.temperature, sel)
+        q_block = slice_aligned(request.specific_humidity, sel)
+        return _theta_target_pressures(
+            temp_block,
+            request=request,
+            ps_block=ps_b,
+            q_block=q_block,
+            ps_flat=ps_f,
+            constants=constants,
+        )
+
+    return _tp
 
 
 def interpolate_to_potential_temperature(
@@ -89,143 +125,110 @@ def interpolate_to_potential_temperature(
         orography_geopotential=orography_geopotential,
     )
     if is_dataset(values):
-        xr_mod = import_xarray()
         from .diagnostics import (
             _compute_derived_geopotential_column_target,
-            _compute_derived_rh_model_levels,
-            _derived_var_names,
-            _finalize_derived_rh_output,
             _resolve_derived_humidity,
             _resolve_derived_orography,
         )
 
         selected = request.variables or tuple(str(k) for k in values.data_vars)
-        derived = _derived_var_names(
-            values,
-            selected,
-            explicit_variables=(variables is not None),
-            allow_surface_z_override=(orography_geopotential is not None),
-        )
-        source_selected = tuple(name for name in selected if name not in derived)
         tp_cache = _TargetPressureCache()
-        outputs: dict[str, xr.DataArray] = {}
-        used: set[str] = set()
-        wind_pair = _find_wind_pair_names(source_selected, used=used)
-        if wind_pair is not None:
-            u_cand, v_cand = wind_pair
-            u_out, v_out = _interpolate_wind_pair(
-                values[u_cand],
-                values[v_cand],
-                request=request,
-                chunks=chunks,
-                keep_attrs=keep_attrs,
-                tp_cache=tp_cache,
-                constants=tc,
-                auto_stream=auto_stream,
+
+        def _derive_geopotential(name: str, cache: TargetPressureCache) -> xr.DataArray:
+            orog = _resolve_derived_orography(
+                values,
+                request.temperature,
+                orography_geopotential=orography_geopotential,
+                hybrid_dim=request.hybrid_dim,
             )
-            outputs[u_cand] = u_out
-            outputs[v_cand] = v_out
-            used.update((u_cand, v_cand))
+            return _compute_derived_geopotential_column_target(
+                temperature=request.temperature,
+                specific_humidity=request.specific_humidity,
+                surface_pressure=request.surface_pressure,
+                orography_geopotential=orog,
+                ak=request.ak,
+                bk=request.bk,
+                hybrid_dim=request.hybrid_dim,
+                target_dim="potential_temperature",
+                target_name="potential_temperature",
+                levels=request.levels,
+                target_pressures_fn=lambda sel, t_b, ps_b, q_b, _o: cache.get_or_compute(
+                    sel,
+                    lambda: _theta_target_pressures(
+                        t_b, request=request, ps_block=ps_b, q_block=q_b, constants=tc
+                    ),
+                ),
+                chunks=chunks,
+                auto_stream=auto_stream,
+                height=(name == "gh"),
+                var_name=name,
+                keep_attrs=keep_attrs,
+                constants=tc,
+            )
 
-        rh_interp_cache: xr.DataArray | None = None
-        for name in selected:
-            if name in used:
-                continue
-            if name in derived:
-                if name in {"z", "gh"}:
-                    orog = _resolve_derived_orography(
-                        values,
-                        request.temperature,
-                        orography_geopotential=orography_geopotential,
-                        hybrid_dim=request.hybrid_dim,
-                    )
-                    outputs[name] = _compute_derived_geopotential_column_target(
-                        temperature=request.temperature,
-                        specific_humidity=request.specific_humidity,
-                        surface_pressure=request.surface_pressure,
-                        orography_geopotential=orog,
-                        ak=request.ak,
-                        bk=request.bk,
-                        hybrid_dim=request.hybrid_dim,
-                        target_dim="potential_temperature",
-                        target_name="potential_temperature",
-                        levels=request.levels,
-                        target_pressures_fn=lambda sel, t_b, ps_b, q_b, _o: tp_cache.get_or_compute(
-                            sel,
-                            lambda: _theta_target_pressures(
-                                t_b, request=request, ps_block=ps_b, q_block=q_b, constants=tc
-                            ),
-                        ),
-                        chunks=chunks,
-                        auto_stream=auto_stream,
-                        height=(name == "gh"),
-                        var_name=name,
-                        keep_attrs=keep_attrs,
-                        constants=tc,
-                    )
-                else:
-                    if rh_interp_cache is None:
-                        _vertical_native = _get_vertical_native()
+        def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
+            hum = _resolve_derived_humidity(
+                values,
+                request.temperature,
+                specific_humidity=request.specific_humidity,
+                chunks=chunks,
+                required=True,
+            )
+            assert hum is not None
+            return request.temperature, hum
 
-                        hum = _resolve_derived_humidity(
-                            values,
-                            request.temperature,
-                            specific_humidity=request.specific_humidity,
-                            chunks=chunks,
-                            required=True,
-                        )
-                        assert hum is not None
-                        rh_ml = _compute_derived_rh_model_levels(
-                            temperature=request.temperature,
-                            specific_humidity=hum,
-                            surface_pressure=request.surface_pressure,
-                            ak=request.ak,
-                            bk=request.bk,
-                            hybrid_dim=request.hybrid_dim,
-                            chunks=chunks,
-                            auto_stream=auto_stream,
-                            keep_attrs=keep_attrs,
-                            constants=tc,
-                        )
-                        rh_interp_cache = _apply_native_scalar_kernel(
-                            rh_ml,
-                            request=request,
-                            chunks=chunks,
-                            keep_attrs=keep_attrs,
-                            kernel=_vertical_native.column_pressure_ppq,
-                            tp_cache=tp_cache,
-                            constants=None,
-                            history_constants=tc,
-                            auto_stream=auto_stream,
-                            is_temp=False,
-                        )
-                    outputs[name] = _finalize_derived_rh_output(
-                        rh_interp_cache,
-                        var_name=name,
-                        native_path="GPRH + PPLTETA + PPINIT/PPFLEV/PPQ",
-                    )
-                used.add(name)
-                continue
-            outputs[name] = _interpolate_data_array(
-                values[name],
+        return dispatch_vertical_target_dataset(
+            values,
+            selected=selected,
+            hybrid_dim=request.hybrid_dim,
+            ak=request.ak,
+            bk=request.bk,
+            surface_pressure=request.surface_pressure,
+            interpolate_scalar=lambda da, name, cache: _interpolate_data_array(
+                da,
                 request=request,
                 chunks=chunks,
                 variable_name=name,
                 keep_attrs=keep_attrs,
-                tp_cache=tp_cache,
+                tp_cache=cache,
                 constants=tc,
                 auto_stream=auto_stream,
-            )
-        out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
-        if keep_attrs:
-            out.attrs = append_history(
-                out.attrs,
-                format_history_with_constants(
-                    f"fullpos vertical_interpolate target=potential_temperature levels={','.join(f'{x:g}' for x in request.levels)}",
-                    tc,
-                ),
-            )
-        return out
+            ),
+            interpolate_wind_pair=lambda u_da, v_da, cache: _interpolate_wind_pair(
+                u_da,
+                v_da,
+                request=request,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                tp_cache=cache,
+                constants=tc,
+                auto_stream=auto_stream,
+            ),
+            history_line=_theta_history_line(request.levels),
+            constants=tc,
+            keep_attrs=keep_attrs,
+            allow_derived=True,
+            explicit_variables=(variables is not None),
+            allow_surface_z_override=(orography_geopotential is not None),
+            derive_geopotential=_derive_geopotential,
+            derive_rh_inputs=_derive_rh_inputs,
+            interpolate_rh=lambda rh_ml, cache: _interpolate_data_array(
+                rh_ml,
+                request=request,
+                chunks=chunks,
+                variable_name="",
+                keep_attrs=keep_attrs,
+                tp_cache=cache,
+                constants=None,
+                history_constants=tc,
+                auto_stream=auto_stream,
+                is_temp=False,
+            ),
+            rh_native_path="GPRH + PPLTETA + PPINIT/PPFLEV/PPQ",
+            chunks=chunks,
+            auto_stream=auto_stream,
+            tp_cache=tp_cache,
+        )
     return _interpolate_data_array(
         values,
         request=request,
@@ -257,32 +260,11 @@ def prepare_potential_temperature_request(
         chunks=chunks,
         allow_surface_z_override=(orography_geopotential is not None),
     )
-    hybrid_dim = _find_hybrid_dim(reference)
-    assert hybrid_dim is not None
-    expected_half_levels = reference.sizes[hybrid_dim] + 1
-    ak, bk = _resolve_hybrid_coefficients(
+    hybrid_dim, ak, bk, ps = resolve_hybrid_target_geometry(
+        values,
         reference,
         hybrid_coefficients=hybrid_coefficients,
-        dataset=values if is_dataset(values) else None,
-        expected_half_levels=expected_half_levels,
-    )
-    ak, bk = _select_hybrid_coefficients_for_levels(
-        reference,
-        hybrid_dim=hybrid_dim,
-        ak=ak,
-        bk=bk,
-        expected_half_levels=expected_half_levels,
-    )
-    if ak.size != expected_half_levels or bk.size != expected_half_levels:
-        raise ValueError(
-            "hybrid coefficients do not match the input hybrid dimension: "
-            f"expected {expected_half_levels} half levels, got {ak.size} A and {bk.size} B values"
-        )
-    ps = _resolve_surface_pressure(
-        reference,
         surface_pressure=surface_pressure,
-        dataset=values if is_dataset(values) else None,
-        vertical_dim=hybrid_dim,
     )
     temp = _resolve_temperature(values, reference, temperature=temperature, chunks=chunks)
     humidity = _resolve_specific_humidity(
@@ -311,20 +293,14 @@ def _validate_theta_request(
     allow_surface_z_override: bool = False,
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before theta-surface lookup."""
-    if is_dataset(values):
-        from .diagnostics import _split_dataset_variables
-
-        reference, selected, _derived = _split_dataset_variables(
-            values,
-            variables=variables,
-            chunks=chunks,
-            allow_surface_z_override=allow_surface_z_override,
-        )
-        return reference, selected
-    if is_dataarray(values):
-        _validate_pressure_data_array(values, chunks=chunks)
-        return values, None
-    raise TypeError("potential-temperature interpolation currently requires xarray DataArray or Dataset input")
+    return validate_hybrid_target_request(
+        values,
+        target_label="potential-temperature",
+        variables=variables,
+        chunks=chunks,
+        allow_derived=True,
+        allow_surface_z_override=allow_surface_z_override,
+    )
 
 
 def _resolve_temperature(
@@ -350,7 +326,9 @@ def _resolve_temperature(
         raise TypeError("temperature must be an xarray.DataArray")
     _validate_pressure_data_array(temperature, chunks=chunks, variable_name="temperature")
     if temperature.dims != reference.dims or temperature.shape != reference.shape:
-        raise ValueError("temperature must have the same dimensions and shape as the interpolated fields")
+        raise ValueError(
+            "temperature must have the same dimensions and shape as the interpolated fields"
+        )
     _validate_same_coords(reference, temperature)
     return temperature
 
@@ -373,9 +351,13 @@ def _resolve_specific_humidity(
             return None
     if not is_dataarray(specific_humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
-    _validate_pressure_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
+    _validate_pressure_data_array(
+        specific_humidity, chunks=chunks, variable_name="specific_humidity"
+    )
     if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:
-        raise ValueError("specific_humidity must have the same dimensions and shape as the interpolated fields")
+        raise ValueError(
+            "specific_humidity must have the same dimensions and shape as the interpolated fields"
+        )
     _validate_same_coords(reference, specific_humidity)
     return specific_humidity
 
@@ -384,7 +366,9 @@ def _normalize_theta_levels(levels) -> np.ndarray:
     """Normalize positive theta targets before native dispatch."""
     arr = np.asarray(levels, dtype=np.float64).reshape(-1)
     if arr.size == 0:
-        raise ValueError("potential-temperature interpolation requires at least one target theta level")
+        raise ValueError(
+            "potential-temperature interpolation requires at least one target theta level"
+        )
     if not np.isfinite(arr).all():
         raise ValueError("potential-temperature levels must be finite")
     if np.any(arr <= 0.0):
@@ -399,26 +383,37 @@ def _interpolate_data_array(
     chunks: dict[str, int] | None,
     variable_name: str,
     keep_attrs: bool,
-    tp_cache: _TargetPressureCache | None = None,
-    constants=None,
+    tp_cache: TargetPressureCache | None = None,
+    constants: Any = None,
+    history_constants: Any = None,
     auto_stream: bool | None = None,
+    is_temp: bool | None = None,
 ) -> xr.DataArray:
     """Dispatch a scalar field to the native theta pressure kernel."""
-    _vertical_native = _get_vertical_native()
-
-    is_temp = _is_temperature_name(variable_name, obj)
-    kernel = _vertical_native.column_pressure_ppt if is_temp else _vertical_native.column_pressure_ppq
-    return _apply_native_scalar_kernel(
+    eff_history = history_constants if history_constants is not None else constants
+    return apply_column_pressure_scalar(
         obj,
-        request=request,
+        hybrid_dim=request.hybrid_dim,
+        ak=request.ak,
+        bk=request.bk,
+        surface_pressure=request.surface_pressure,
+        target_dim="potential_temperature",
+        levels=request.levels,
+        target_pressures_fn=_theta_tp_fn(request, eff_history),
+        get_native=lambda: _get_vertical_native(),
         chunks=chunks,
+        variable_name=variable_name,
         keep_attrs=keep_attrs,
-        kernel=kernel,
         tp_cache=tp_cache,
-        constants=constants if is_temp else None,
-        history_constants=constants,
+        constants=constants,
+        history_constants=eff_history,
         auto_stream=auto_stream,
         is_temp=is_temp,
+        extra_arrays=(request.temperature, request.specific_humidity),
+        operator_prefix="theta",
+        extra_attrs=_theta_extra_attrs(request.specific_humidity is not None),
+        history_line=_theta_history_line(request.levels),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
     )
 
 
@@ -429,124 +424,32 @@ def _interpolate_wind_pair(
     request: PotentialTemperatureRequest,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
-    tp_cache: _TargetPressureCache | None = None,
-    constants=None,
+    tp_cache: TargetPressureCache | None = None,
+    constants: Any = None,
     auto_stream: bool | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch a wind pair to the native theta PPUV kernel."""
-    _vertical_native = _get_vertical_native()
-
-    if u.dims != v.dims or u.shape != v.shape:
-        raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
-    _validate_same_coords(u, v)
-    hybrid_dim = request.hybrid_dim
-    out_dims = tuple("potential_temperature" if dim == hybrid_dim else str(dim) for dim in u.dims)
-    moist = request.specific_humidity is not None
-
-    def _get_tp(sel: dict[str, slice], ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
-        def _compute_tp(s=sel, psb=ps_b, psf=ps_f):
-            temp_block = request.temperature.isel(s) if s else request.temperature
-            q_block = (
-                request.specific_humidity.isel(s)
-                if (request.specific_humidity is not None and s)
-                else request.specific_humidity
-            )
-            return _theta_target_pressures(
-                temp_block, request=request, ps_block=psb, q_block=q_block, ps_flat=psf, constants=constants
-            )
-
-        return tp_cache.get_or_compute(sel, _compute_tp) if tp_cache is not None else _compute_tp()
-
-    u_values, v_values = dispatch_wind_pair_interp(
+    return apply_column_pressure_wind_pair(
         u,
         v,
-        hybrid_dim=hybrid_dim,
+        hybrid_dim=request.hybrid_dim,
         ak=request.ak,
         bk=request.bk,
         surface_pressure=request.surface_pressure,
-        nout=request.levels.size,
-        monolithic_fn=lambda u_b, v_b, ps_b, sel, ps_f, dt: _vertical_native.column_pressure_ppuv(
-            _flatten_hybrid_columns(u_b, hybrid_dim, dtype=dt),
-            _flatten_hybrid_columns(v_b, hybrid_dim, dtype=dt),
-            request.ak,
-            request.bk,
-            ps_f,
-            _get_tp(sel, ps_b, ps_f),
-        ),
-        target_pressures_fn=_get_tp,
+        target_dim="potential_temperature",
+        levels=request.levels,
+        target_pressures_fn=_theta_tp_fn(request, constants),
+        get_native=lambda: _get_vertical_native(),
         chunks=chunks,
+        keep_attrs=keep_attrs,
+        tp_cache=tp_cache,
+        constants=constants,
         auto_stream=auto_stream,
         extra_arrays=(request.temperature, request.specific_humidity),
         operator_name="theta_ppuv",
-    )
-    return (
-        _wrap_theta_output(u, u_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist, constants=constants),
-        _wrap_theta_output(v, v_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist, constants=constants),
-    )
-
-
-def _apply_native_scalar_kernel(
-    obj: xr.DataArray,
-    *,
-    request: PotentialTemperatureRequest,
-    chunks: dict[str, int] | None,
-    keep_attrs: bool,
-    kernel,
-    tp_cache: _TargetPressureCache | None = None,
-    constants=None,
-    history_constants=None,
-    auto_stream: bool | None = None,
-    is_temp: bool | None = None,
-) -> xr.DataArray:
-    """Apply a native scalar theta kernel block-by-block or via vertical streaming."""
-    hybrid_dim = request.hybrid_dim
-    out_dims = tuple("potential_temperature" if dim == hybrid_dim else str(dim) for dim in obj.dims)
-    moist = request.specific_humidity is not None
-    tp_const = history_constants if history_constants is not None else constants
-    eff_temp = is_temp if is_temp is not None else (
-        constants is not None or kernel is _get_vertical_native().column_pressure_ppt
-    )
-    mode = "ppt" if eff_temp else "ppq"
-
-    def _get_tp(sel: dict[str, slice], ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
-        def _compute_tp(s=sel, psb=ps_b, psf=ps_f):
-            temp_block = request.temperature.isel(s) if s else request.temperature
-            q_block = (
-                request.specific_humidity.isel(s)
-                if (request.specific_humidity is not None and s)
-                else request.specific_humidity
-            )
-            return _theta_target_pressures(
-                temp_block, request=request, ps_block=psb, q_block=q_block, ps_flat=psf, constants=tp_const
-            )
-
-        return tp_cache.get_or_compute(sel, _compute_tp) if tp_cache is not None else _compute_tp()
-
-    def _mono(block, ps_b, sel, ps_f, dt):
-        tp = _get_tp(sel, ps_b, ps_f)
-        flat = _flatten_hybrid_columns(block, hybrid_dim, dtype=dt)
-        if constants is not None:
-            return kernel(flat, request.ak, request.bk, ps_f, tp, constants=constants)
-        return kernel(flat, request.ak, request.bk, ps_f, tp)
-
-    out_values = dispatch_scalar_interp(
-        obj,
-        hybrid_dim=hybrid_dim,
-        ak=request.ak,
-        bk=request.bk,
-        surface_pressure=request.surface_pressure,
-        nout=request.levels.size,
-        mode=mode,
-        monolithic_fn=_mono,
-        target_pressures_fn=_get_tp,
-        chunks=chunks,
-        auto_stream=auto_stream,
-        constants=tp_const,
-        extra_arrays=(request.temperature, request.specific_humidity),
-        operator_name=f"theta_{mode}",
-    )
-    return _wrap_theta_output(
-        obj, out_values, out_dims, request.levels, keep_attrs=keep_attrs, moist=moist, constants=tp_const
+        extra_attrs=_theta_extra_attrs(request.specific_humidity is not None),
+        history_line=_theta_history_line(request.levels),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
     )
 
 
@@ -583,56 +486,3 @@ def _theta_target_pressures(
         request.levels,
         constants=constants,
     )
-
-
-def _temperature_target_pressures(
-    temperature: xr.DataArray,
-    *,
-    request: PotentialTemperatureRequest,
-    ps_block: xr.DataArray,
-    constants=None,
-) -> np.ndarray:
-    """Compute native target pressures for temperature surfaces."""
-    _vertical_native = _get_vertical_native()
-
-    return _vertical_native.temperature_pressures(
-        _flatten_hybrid_columns(temperature, request.hybrid_dim),
-        request.ak,
-        request.bk,
-        _flatten_surface_columns(ps_block),
-        request.levels,
-        constants=constants,
-    )
-
-
-def _wrap_theta_output(
-    template: xr.DataArray,
-    values: np.ndarray,
-    dims: tuple[str, ...],
-    levels: np.ndarray,
-    *,
-    keep_attrs: bool,
-    moist: bool = False,
-    constants=None,
-) -> xr.DataArray:
-    """Attach Python-side metadata after native theta interpolation."""
-    coords = build_vertical_coords(template, dims, "potential_temperature", levels)
-    attrs = dict(template.attrs) if keep_attrs else {}
-    attrs["vertical_target"] = "potential_temperature"
-    attrs["vertical_backend"] = "FULLPOS"
-    attrs["potential_temperature_units"] = "K"
-    attrs["vertical_native_path"] = (
-        "GPRCP/GPTET/PPLTETA + PPINIT/PPFLEV/PPQ-PPUV-PPT"
-        if moist
-        else "GPTET/PPLTETA + PPINIT/PPFLEV/PPQ-PPUV-PPT"
-    )
-    if keep_attrs:
-        attrs = append_history(
-            attrs,
-            format_history_with_constants(
-                f"fullpos vertical_interpolate target=potential_temperature levels={','.join(f'{x:g}' for x in levels)}",
-                constants,
-            ),
-        )
-    xr = import_xarray()
-    return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

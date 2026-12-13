@@ -16,11 +16,22 @@ import numpy as np
 from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
-from ..native import add_native_runtime_dir
+from ..native import get_native_module, load_native_fn
 from ._hybrid import (
-    _HYBRID_DIM_CANDIDATES,
-    _find_hybrid_dim,
+    _coefficients_from_source,
     _find_surface_pressure_in_dataset,
+    _normalize_surface_pressure,
+    _resolve_hybrid_coeffs_from_context,
+    _select_hybrid_coefficients_for_levels,
+)
+from ._stream_dispatch import (
+    _HEIGHT_DIM_CANDIDATES,
+    _PRESSURE_DIM_CANDIDATES,
+    detect_vertical_dim,
+    leading_chunk_selections,
+    slice_aligned,
+    view_da_strided_3d,
+    view_nd_strided_3d,
 )
 from .column_integral import (
     _auto_lead_chunks_for_budget,
@@ -28,14 +39,11 @@ from .column_integral import (
     _flatten_surface,
     _iter_contiguous_col_slices,
     _lazy_lead_chunks,
-    _leading_chunk_selections,
     _prod,
     _resolve_col_batch_size,
     _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
     _run_early_exit_hybrid_stream,
-    _view_da_strided_3d,
-    _view_nd_strided_3d,
 )
 from .config import PtypeThresholds, coerce_ptype_thresholds
 from .constants import (
@@ -46,37 +54,25 @@ from .constants import (
 )
 
 _RG = 9.80665
-_NATIVE_WEATHER_CACHE: dict[str, Any] = {}
 
-_HEIGHT_DIM_CANDIDATES: tuple[str, ...] = (
-    "height",
-    "altitude",
-    "z",
-    "level",
-    "lev",
-)
-_PRESSURE_DIM_CANDIDATES: tuple[str, ...] = (
-    "pressure",
-    "plev",
-    "isobaricInhPa",
-    "isobaricInPa",
-)
+
+def _get_vertical_native() -> Any:
+    """Return the cached native vertical extension module."""
+    return get_native_module()
+
+
+def _native_vertical_fn(name: str) -> Any:
+    """Resolve a native vertical symbol via ``_get_vertical_native`` or ``load_native_fn``."""
+    vertical_native = _get_vertical_native()
+    fn = getattr(vertical_native, name, None)
+    if fn is not None:
+        return fn
+    return load_native_fn(name)
 
 
 def _native_fn(name: str) -> Any:
-    fn = _NATIVE_WEATHER_CACHE.get(name)
-    if fn is not None:
-        return fn
-    add_native_runtime_dir()
-    from fullpos import _vertical_native
-
-    fn = getattr(_vertical_native, name, None)
-    if fn is None:
-        from fullpos import _fullpos_rs
-
-        fn = getattr(_fullpos_rs, name)
-    _NATIVE_WEATHER_CACHE[name] = fn
-    return fn
+    """Module-level native lookup hook for weather diagnostics."""
+    return _native_vertical_fn(name)
 
 
 def _resolve_axis(arr: np.ndarray, axis: int | None, nlev_hint: int | None = None) -> int:
@@ -103,24 +99,12 @@ def _as_array_or_none(val: Any) -> np.ndarray | None:
 
 
 def _detect_vertical_dim(da: Any, dim: str | None) -> str:
-    if dim is not None:
-        if dim not in da.dims:
-            raise ValueError(f"vertical dimension {dim!r} not found in {da.dims}")
-        return dim
-    hdim = _find_hybrid_dim(da)
-    if hdim is not None:
-        return hdim
-    for candidate in (
-        *_HYBRID_DIM_CANDIDATES,
-        *_PRESSURE_DIM_CANDIDATES,
-        *_HEIGHT_DIM_CANDIDATES,
-    ):
-        if candidate in da.dims:
-            return candidate
-    if da.ndim == 1:
-        return str(da.dims[0])
-    raise ValueError(
-        f"could not infer vertical dimension from dims {da.dims}; pass dim=..."
+    return detect_vertical_dim(
+        da,
+        dim,
+        allow_height_dims=True,
+        allow_single_dim=True,
+        dim_kwarg_name="dim",
     )
 
 
@@ -216,18 +200,17 @@ def _resolve_da_hybrid(
     surface_pressure: Any,
     ds: Any = None,
 ) -> tuple[np.ndarray, np.ndarray, Any]:
-    from .pressure import (
-        _normalize_surface_pressure,
-        _resolve_hybrid_coefficients,
-        _select_hybrid_coefficients_for_levels,
-    )
-
-    ak, bk = _resolve_hybrid_coefficients(
+    resolved = _resolve_hybrid_coeffs_from_context(
         template,
         hybrid_coefficients=hybrid_coefficients,
         dataset=ds,
         expected_half_levels=template.sizes[vert_dim] + 1,
     )
+    if resolved is None:
+        raise ValueError(
+            "hybrid coefficients are required; pass hybrid_coefficients=... or use a GRIB-backed / CF hybrid Dataset"
+        )
+    ak, bk = resolved
     ak, bk = _select_hybrid_coefficients_for_levels(
         template,
         hybrid_dim=vert_dim,
@@ -280,10 +263,7 @@ def _slice_weather_obj(
     if obj is None:
         return None
     if is_dataarray(obj):
-        if selection:
-            sub = {d: s for d, s in selection.items() if d in obj.dims}
-            if sub:
-                obj = obj.isel(sub)
+        obj = slice_aligned(obj, selection)
         return obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
     arr = np.asarray(obj)
     if not selection or arr.ndim == 0:
@@ -295,6 +275,134 @@ def _slice_weather_obj(
         if arr.ndim == len(surf_dims):
             return arr[tuple(selection.get(d, slice(None)) for d in surf_dims)]
     return arr
+
+
+def _resolve_array_hybrid_and_axis(
+    arr: np.ndarray,
+    *,
+    axis: int | None,
+    ak: Any,
+    bk: Any,
+    hybrid_coefficients: Any,
+    pressure: np.ndarray | None = None,
+    height: np.ndarray | None = None,
+) -> tuple[np.ndarray | None, np.ndarray | None, int, int, tuple[int, ...]]:
+    """Resolve hybrid coefficients, vertical axis, and collapsed surface shape for array inputs."""
+    if hybrid_coefficients is not None and (ak is None or bk is None):
+        ak, bk = _coefficients_from_source(hybrid_coefficients)
+    ak_arr = _as_array_or_none(ak)
+    bk_arr = _as_array_or_none(bk)
+    nlev_hint = (
+        int(ak_arr.size - 1)
+        if ak_arr is not None
+        else (
+            int(pressure.size)
+            if (pressure is not None and pressure.ndim == 1)
+            else (int(height.size) if (height is not None and height.ndim == 1) else None)
+        )
+    )
+    ax = _resolve_axis(arr, axis, nlev_hint)
+    norm_ax = ax % arr.ndim
+    other_shape = arr.shape[:norm_ax] + arr.shape[norm_ax + 1 :]
+    return ak_arr, bk_arr, ax, norm_ax, other_shape
+
+
+def _view_vertical_window(
+    src: Any,
+    ks: int,
+    ke: int,
+    *,
+    vdim: str | None,
+    axis: int,
+    dtype: np.dtype[Any],
+) -> np.ndarray | None:
+    """Return a zero-copy 3D strided view of ``src`` over vertical levels ``ks:ke``."""
+    if src is None:
+        return None
+    if vdim is not None and is_dataarray(src):
+        return view_da_strided_3d(src.isel({vdim: slice(ks, ke)}), vdim, dtype)[0]
+    sub = np.asarray(src)[(slice(None),) * axis + (slice(ks, ke),)]
+    return view_nd_strided_3d(sub, axis, dtype)[0]
+
+
+def _run_labeled_surface_chunks(
+    primary: Any,
+    *,
+    vdim: str,
+    lead_chunks: dict[str, int] | None,
+    out_specs: tuple[tuple[str, np.dtype[Any], bool], ...],
+    block_fn: Any,
+) -> tuple[tuple[str, ...], dict[str, Any], dict[str, Any], dict[str, np.ndarray | None]]:
+    """Run a surface-output weather diagnostic across leading-dimension chunks."""
+    surf_dims, coords, gm_attr = _collapse_surface_coords(primary, vdim)
+    surf_shape = tuple(primary.sizes[d] for d in surf_dims)
+    selections = list(leading_chunk_selections(primary, vertical_dim=vdim, chunks=lead_chunks))
+    single_chunk = len(selections) == 1
+    out_arrays: dict[str, np.ndarray | None] = {
+        name: None if (single_chunk or optional) else np.empty(surf_shape, dtype=dtype)
+        for name, dtype, optional in out_specs
+    }
+    dtype_map = {name: dtype for name, dtype, _ in out_specs}
+    for selection in selections:
+        blk = primary.isel(selection) if selection else primary
+        block_surf_shape = tuple(blk.sizes[d] for d in surf_dims)
+        block_res = block_fn(selection, blk, block_surf_shape)
+        if single_chunk:
+            for name, _, _ in out_specs:
+                out_arrays[name] = block_res[name]
+        else:
+            idx = tuple(selection.get(d, slice(None)) for d in surf_dims)
+            for name, _, _ in out_specs:
+                val = block_res[name]
+                if val is None:
+                    continue
+                target = out_arrays[name]
+                if target is None:
+                    target = np.empty(surf_shape, dtype=dtype_map[name])
+                    out_arrays[name] = target
+                target[idx] = val
+    return surf_dims, coords, gm_attr, out_arrays
+
+
+def _build_weather_dataset(
+    template: Any,
+    out_arrays: Mapping[str, np.ndarray | None],
+    *,
+    field_specs: tuple[tuple[str, dict[str, Any]], ...],
+    surf_dims: tuple[str, ...],
+    coords: dict[str, Any],
+    gm_attr: dict[str, Any],
+    ds: Any,
+    native_path: str,
+    extra_attrs: dict[str, Any],
+    history_cmd: str,
+    keep_attrs: bool,
+    constants: Any,
+    xr_mod: Any,
+) -> Any:
+    """Assemble a FULLPOS weather diagnostic ``xr.Dataset`` with metadata and history."""
+    base_gm = gm_attr if keep_attrs else {}
+    out_vars: dict[str, Any] = {}
+    for name, field_attrs in field_specs:
+        arr = out_arrays.get(name)
+        if arr is None:
+            continue
+        out_vars[name] = xr_mod.DataArray(
+            arr,
+            dims=surf_dims,
+            coords=coords,
+            attrs={**field_attrs, "vertical_native_path": native_path, **base_gm},
+        )
+    if keep_attrs and ds is not None and "grid_mapping" in gm_attr:
+        _preserve_ds_grid_mapping(ds, out_vars, {gm_attr["grid_mapping"]})
+
+    attrs = dict(ds.attrs if ds is not None else template.attrs) if keep_attrs else {}
+    attrs["vertical_backend"] = "FULLPOS"
+    attrs["vertical_native_path"] = native_path
+    attrs.update(extra_attrs)
+    if keep_attrs:
+        attrs = append_history(attrs, format_history_with_constants(history_cmd, constants))
+    return xr_mod.Dataset(out_vars, coords=coords, attrs=attrs)
 
 
 def _resolve_weather_lead_chunks(
@@ -503,12 +611,6 @@ def diagnose_freezing_level(
             )
 
     t_arr = np.asarray(temperature)
-    if hybrid_coefficients is not None and (ak is None or bk is None):
-        from .pressure import _coefficients_from_source
-
-        ak, bk = _coefficients_from_source(hybrid_coefficients)
-    ak_np = _as_array_or_none(ak)
-    bk_np = _as_array_or_none(bk)
     p_np = _as_array_or_none(pressure)
     q_np = _as_array_or_none(specific_humidity)
     gh_np = _as_array_or_none(geopotential_height)
@@ -520,13 +622,14 @@ def diagnose_freezing_level(
             g_val=g_val,
         )
     )
-    nlev_hint = (
-        int(ak_np.size - 1)
-        if ak_np is not None
-        else (int(p_np.size) if (p_np is not None and p_np.ndim == 1) else None)
+    ak_np, bk_np, ax, norm_ax, other_shape = _resolve_array_hybrid_and_axis(
+        t_arr,
+        axis=axis,
+        ak=ak,
+        bk=bk,
+        hybrid_coefficients=hybrid_coefficients,
+        pressure=p_np,
     )
-    ax = _resolve_axis(t_arr, axis, nlev_hint)
-    norm_ax = ax + t_arr.ndim if ax < 0 else ax
     out_dtype = np.dtype(np.float32) if t_arr.dtype == np.float32 else np.dtype(np.float64)
     with _budget_ctx(max_mem), scoped_threads(num_threads):
         should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
@@ -541,10 +644,6 @@ def diagnose_freezing_level(
         if ak_np is not None and bk_np is not None and sp_np is not None and gh_np is None and should_stream:
             from .streaming import StreamingFreezingLevelAccumulator
 
-            outer_shape = t_arr.shape[:norm_ax]
-            nlev = int(t_arr.shape[norm_ax])
-            inner_shape = t_arr.shape[norm_ax + 1 :]
-            other_shape = outer_shape + inner_shape
             acc = StreamingFreezingLevelAccumulator.hybrid(
                 ak_np,
                 bk_np,
@@ -558,18 +657,12 @@ def diagnose_freezing_level(
             )
             res = _run_early_exit_hybrid_stream(
                 acc,
-                nlev=nlev,
+                nlev=int(t_arr.shape[norm_ax]),
                 direction="bottom_up",
                 explicit_chunk_levels=v_chunk_explicit,
                 fetch_fn=lambda ks, ke: (
-                    _view_nd_strided_3d(
-                        t_arr[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, out_dtype
-                    )[0],
-                    None
-                    if q_np is None
-                    else _view_nd_strided_3d(
-                        q_np[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, out_dtype
-                    )[0],
+                    _view_vertical_window(t_arr, ks, ke, vdim=None, axis=norm_ax, dtype=out_dtype),
+                    _view_vertical_window(q_np, ks, ke, vdim=None, axis=norm_ax, dtype=out_dtype),
                 ),
             )
             return {
@@ -658,21 +751,9 @@ def _freezing_level(
         lead_chunks=lead_chunks,
         use_streaming_acc=use_streaming_acc,
     )
-    selections = list(_leading_chunk_selections(t_da, vertical_dim=vdim, chunks=lead_chunks))
-    surf_dims, coords, gm_attr = _collapse_surface_coords(t_da, vdim)
-    surf_shape = tuple(t_da.sizes[d] for d in surf_dims)
-    single_chunk = len(selections) == 1
-    if single_chunk:
-        h_out = h_agl_out = p_out = None
-    else:
-        h_out = np.empty(surf_shape, dtype=out_dtype)
-        h_agl_out = np.empty(surf_shape, dtype=out_dtype)
-        p_out = np.empty(surf_shape, dtype=out_dtype)
 
-    for selection in selections:
-        t_blk = t_da.isel(selection) if selection else t_da
-        block_surf_shape = tuple(t_blk.sizes[d] for d in surf_dims)
-        q_blk = q_obj.isel({d: s for d, s in selection.items() if d in q_obj.dims}) if (is_dataarray(q_obj) and selection) else q_obj
+    def _run_block(selection: dict[str, slice], t_blk: Any, block_surf_shape: tuple[int, ...]) -> dict[str, np.ndarray]:
+        q_blk = slice_aligned(q_obj, selection)
         zs_blk = _slice_weather_obj(zs_obj, selection, t_dims, vdim)
         if use_streaming_acc:
             from .streaming import StreamingFreezingLevelAccumulator
@@ -691,16 +772,8 @@ def _freezing_level(
             )
             def _fetch_fz(ks: int, ke: int, _tb: Any = t_blk, _qb: Any = q_blk) -> tuple[Any, ...]:
                 return (
-                    _view_da_strided_3d(_tb.isel({vdim: slice(ks, ke)}), vdim, out_dtype)[0],
-                    None
-                    if _qb is None
-                    else (
-                        _view_da_strided_3d(_qb.isel({vdim: slice(ks, ke)}), vdim, out_dtype)[0]
-                        if is_dataarray(_qb)
-                        else _view_nd_strided_3d(
-                            np.asarray(_qb)[(slice(None),) * ax + (slice(ks, ke),)], ax, out_dtype
-                        )[0]
-                    ),
+                    _view_vertical_window(_tb, ks, ke, vdim=vdim, axis=ax, dtype=out_dtype),
+                    _view_vertical_window(_qb, ks, ke, vdim=vdim, axis=ax, dtype=out_dtype),
                 )
 
             res = _run_early_exit_hybrid_stream(
@@ -711,94 +784,77 @@ def _freezing_level(
                 storage_chunk_levels=storage_chunk_levels,
                 fetch_fn=_fetch_fz,
             )
-            h_b = np.asarray(res["height"], dtype=out_dtype).reshape(block_surf_shape)
-            ha_b = np.asarray(res["height_above_orography"], dtype=out_dtype).reshape(block_surf_shape)
-            p_b = np.asarray(res["pressure"], dtype=out_dtype).reshape(block_surf_shape)
-        else:
-            t_arr = _slice_weather_obj(t_blk, {}, t_dims, vdim)
-            q_arr = _slice_weather_obj(q_obj, selection, t_dims, vdim)
-            gh_arr = _slice_weather_obj(gh_obj, selection, t_dims, vdim)
-            sp_arr = _slice_weather_obj(sp_obj, selection, t_dims, vdim)
-            p_arr = _slice_weather_obj(p_obj, selection, t_dims, vdim)
-            h_b, ha_b, p_b = fn(
-                t_arr,
-                pressure=p_arr,
-                geopotential_height=gh_arr,
-                specific_humidity=q_arr,
-                ak=ak_np,
-                bk=bk_np,
-                surface_pressure=sp_arr,
-                z_sfc=zs_blk,
-                axis=ax,
-                target_temp=float(target_temp),
-                crossing_mode=str(crossing_mode),
-                subfreezing_mode=str(subfreezing_mode),
-                constants=constants,
-            )
-        if single_chunk:
-            h_out, h_agl_out, p_out = h_b, ha_b, p_b
-        else:
-            assert h_out is not None and h_agl_out is not None and p_out is not None
-            idx = tuple(selection.get(d, slice(None)) for d in surf_dims)
-            h_out[idx] = h_b
-            h_agl_out[idx] = ha_b
-            p_out[idx] = p_b
-
-    base_gm = gm_attr if keep_attrs else {}
-    out_vars: dict[str, Any] = {
-        "height": xr.DataArray(
-            h_out,
-            dims=surf_dims,
-            coords=coords,
-            attrs={
-                "standard_name": "freezing_level_altitude",
-                "long_name": "0 degC isotherm height above sea level",
-                "units": "m",
-                "vertical_native_path": "FPZ0",
-                **base_gm,
-            },
-        ),
-        "height_above_orography": xr.DataArray(
-            h_agl_out,
-            dims=surf_dims,
-            coords=coords,
-            attrs={
-                "long_name": "0 degC isotherm height above orography",
-                "units": "m",
-                "vertical_native_path": "FPZ0",
-                **base_gm,
-            },
-        ),
-        "pressure": xr.DataArray(
-            p_out,
-            dims=surf_dims,
-            coords=coords,
-            attrs={
-                "standard_name": "air_pressure_at_freezing_level",
-                "long_name": "0 degC isotherm pressure",
-                "units": "Pa",
-                "vertical_native_path": "FPZ0",
-                **base_gm,
-            },
-        ),
-    }
-    if keep_attrs and ds is not None and "grid_mapping" in gm_attr:
-        _preserve_ds_grid_mapping(ds, out_vars, {gm_attr["grid_mapping"]})
-
-    attrs = dict(ds.attrs if ds is not None else t_da.attrs) if keep_attrs else {}
-    attrs["vertical_backend"] = "FULLPOS"
-    attrs["vertical_native_path"] = "FPZ0"
-    attrs["target_temp_k"] = float(target_temp)
-    attrs["crossing_mode"] = str(crossing_mode)
-    if keep_attrs:
-        attrs = append_history(
-            attrs,
-            format_history_with_constants(
-                f"fullpos diagnose_freezing_level target_temp={target_temp:g} mode={crossing_mode}",
-                constants,
-            ),
+            return {
+                k: np.asarray(res[k], dtype=out_dtype).reshape(block_surf_shape)
+                for k in ("height", "height_above_orography", "pressure")
+            }
+        h_b, ha_b, p_b = fn(
+            _slice_weather_obj(t_blk, {}, t_dims, vdim),
+            pressure=_slice_weather_obj(p_obj, selection, t_dims, vdim),
+            geopotential_height=_slice_weather_obj(gh_obj, selection, t_dims, vdim),
+            specific_humidity=_slice_weather_obj(q_obj, selection, t_dims, vdim),
+            ak=ak_np,
+            bk=bk_np,
+            surface_pressure=_slice_weather_obj(sp_obj, selection, t_dims, vdim),
+            z_sfc=zs_blk,
+            axis=ax,
+            target_temp=float(target_temp),
+            crossing_mode=str(crossing_mode),
+            subfreezing_mode=str(subfreezing_mode),
+            constants=constants,
         )
-    return xr.Dataset(out_vars, coords=coords, attrs=attrs)
+        return {"height": h_b, "height_above_orography": ha_b, "pressure": p_b}
+
+    surf_dims, coords, gm_attr, out_arrays = _run_labeled_surface_chunks(
+        t_da,
+        vdim=vdim,
+        lead_chunks=lead_chunks,
+        out_specs=(
+            ("height", out_dtype, False),
+            ("height_above_orography", out_dtype, False),
+            ("pressure", out_dtype, False),
+        ),
+        block_fn=_run_block,
+    )
+    return _build_weather_dataset(
+        t_da,
+        out_arrays,
+        field_specs=(
+            (
+                "height",
+                {
+                    "standard_name": "freezing_level_altitude",
+                    "long_name": "0 degC isotherm height above sea level",
+                    "units": "m",
+                },
+            ),
+            (
+                "height_above_orography",
+                {
+                    "long_name": "0 degC isotherm height above orography",
+                    "units": "m",
+                },
+            ),
+            (
+                "pressure",
+                {
+                    "standard_name": "air_pressure_at_freezing_level",
+                    "long_name": "0 degC isotherm pressure",
+                    "units": "Pa",
+                },
+            ),
+        ),
+        surf_dims=surf_dims,
+        coords=coords,
+        gm_attr=gm_attr,
+        ds=ds,
+        native_path="FPZ0",
+        extra_attrs={"target_temp_k": float(target_temp), "crossing_mode": str(crossing_mode)},
+        history_cmd=f"fullpos diagnose_freezing_level target_temp={target_temp:g} mode={crossing_mode}",
+        keep_attrs=keep_attrs,
+        constants=constants,
+        xr_mod=xr,
+    )
 
 
 # ===========================================================================
@@ -1000,6 +1056,33 @@ def diagnose_wind_gust(
                 v,
             )
 
+        def _wrap_fg10(
+            values: np.ndarray,
+            dims: tuple[str, ...],
+            coords: dict[str, Any],
+            extra_attrs: dict[str, Any] | None = None,
+        ) -> Any:
+            assert template is not None
+            xr_mod = import_xarray()
+            attrs = dict(template.attrs) if keep_attrs else {}
+            for stale in ("standard_name", "long_name", "units"):
+                attrs.pop(stale, None)
+            attrs["standard_name"] = "wind_speed_of_gust"
+            attrs["long_name"] = "10 metre wind gust"
+            attrs["units"] = "m s-1"
+            attrs["vertical_native_path"] = "FPGUST"
+            if extra_attrs and keep_attrs:
+                attrs.update(extra_attrs)
+            if keep_attrs:
+                attrs = append_history(
+                    attrs,
+                    format_history_with_constants(
+                        f"fullpos diagnose_wind_gust c_ugn={c_ugn:g} c_conv={c_conv:g}",
+                        tc,
+                    ),
+                )
+            return xr_mod.DataArray(values, dims=dims, coords=coords, attrs=attrs, name="fg10")
+
         if u_in is not None and v_in is not None and u8_in is None and v8_in is None and u9_in is None and v9_in is None:
             if is_dataarray(u_in) and is_dataarray(v_in):
                 vdim = _detect_vertical_dim(u_in, dim)
@@ -1044,18 +1127,10 @@ def diagnose_wind_gust(
                 t2_obj = _align_labeled_obj(t2_in, u_dims, vdim)
                 ts_obj = _align_labeled_obj(ts_in, u_dims, vdim)
                 cp_obj = _align_labeled_obj(cp_in, u_dims, vdim)
-                surf_dims, surf_coords, gm_attr = _collapse_surface_coords(u_in, vdim)
-                surf_shape = tuple(u_in.sizes[d] for d in surf_dims)
-                selections = list(_leading_chunk_selections(u_in, vertical_dim=vdim, chunks=lead_chunks))
-                out = np.empty(surf_shape, dtype=work_dtype) if len(selections) > 1 else None
-                for selection in selections:
-                    u_blk = u_in.isel(selection) if selection else u_in
-                    v_blk = (
-                        v_blk_da.isel({d: s for d, s in selection.items() if d in v_blk_da.dims})
-                        if (is_dataarray(v_blk_da) and selection)
-                        else v_blk_da
-                    )
-                    b_shape = tuple(u_blk.sizes[d] for d in surf_dims)
+                def _run_gust_block(
+                    selection: dict[str, slice], u_blk: Any, b_shape: tuple[int, ...]
+                ) -> dict[str, np.ndarray]:
+                    v_blk = slice_aligned(v_blk_da, selection)
                     acc = _build_wind_gust_accumulator(
                         ak_np,
                         bk_np,
@@ -1081,8 +1156,8 @@ def diagnose_wind_gust(
                     )
                     def _fetch_wg(ks: int, ke: int, _ub: Any = u_blk, _vb: Any = v_blk) -> tuple[Any, ...]:
                         return (
-                            _view_da_strided_3d(_ub.isel({vdim: slice(ks, ke)}), vdim, work_dtype)[0],
-                            _view_da_strided_3d(_vb.isel({vdim: slice(ks, ke)}), vdim, work_dtype)[0],
+                            _view_vertical_window(_ub, ks, ke, vdim=vdim, axis=0, dtype=work_dtype),
+                            _view_vertical_window(_vb, ks, ke, vdim=vdim, axis=0, dtype=work_dtype),
                         )
 
                     res_b = _run_early_exit_hybrid_stream(
@@ -1093,53 +1168,36 @@ def diagnose_wind_gust(
                         storage_chunk_levels=storage_chunk_levels,
                         fetch_fn=_fetch_wg,
                     )
-                    arr_b = np.asarray(res_b, dtype=work_dtype).reshape(b_shape)
-                    if out is None:
-                        out = arr_b
-                    else:
-                        out[tuple(selection.get(d, slice(None)) for d in surf_dims)] = arr_b
+                    return {"fg10": np.asarray(res_b, dtype=work_dtype).reshape(b_shape)}
+
+                surf_dims, surf_coords, gm_attr, out_arrays = _run_labeled_surface_chunks(
+                    u_in,
+                    vdim=vdim,
+                    lead_chunks=lead_chunks,
+                    out_specs=(("fg10", work_dtype, False),),
+                    block_fn=_run_gust_block,
+                )
+                out = out_arrays["fg10"]
                 assert out is not None
                 if template is None:
                     return out
-                xr = import_xarray()
-                attrs = dict(template.attrs) if keep_attrs else {}
-                for stale in ("standard_name", "long_name", "units"):
-                    attrs.pop(stale, None)
-                attrs["standard_name"] = "wind_speed_of_gust"
-                attrs["long_name"] = "10 metre wind gust"
-                attrs["units"] = "m s-1"
-                attrs["vertical_native_path"] = "FPGUST"
-                attrs.update(gm_attr if keep_attrs else {})
-                if keep_attrs:
-                    attrs = append_history(
-                        attrs,
-                        format_history_with_constants(
-                            f"fullpos diagnose_wind_gust c_ugn={c_ugn:g} c_conv={c_conv:g}",
-                            tc,
-                        ),
-                    )
-                return xr.DataArray(out, dims=surf_dims, coords=surf_coords, attrs=attrs, name="fg10")
+                return _wrap_fg10(out, surf_dims, surf_coords, gm_attr)
 
             u_arr = np.asarray(u_in)
             v_arr = np.asarray(v_in)
-            if hybrid_coefficients is not None and (ak is None or bk is None):
-                from .pressure import _coefficients_from_source
-
-                ak, bk = _coefficients_from_source(hybrid_coefficients)
-            ak_np = _as_array_or_none(ak)
-            bk_np = _as_array_or_none(bk)
+            ak_np, bk_np, ax, norm_ax, other_shape = _resolve_array_hybrid_and_axis(
+                u_arr,
+                axis=axis,
+                ak=ak,
+                bk=bk,
+                hybrid_coefficients=hybrid_coefficients,
+            )
             sp_np = _as_array_or_none(surface_pressure)
             if ak_np is None or bk_np is None or sp_np is None:
                 raise ValueError(
                     "3D wind gust streaming requires hybrid level coordinates (ak, bk, surface_pressure)"
                 )
-            nlev_hint = int(ak_np.size - 1)
-            ax = _resolve_axis(u_arr, axis, nlev_hint)
-            norm_ax = ax % u_arr.ndim
-            outer_shape = u_arr.shape[:norm_ax]
             nlev = int(u_arr.shape[norm_ax])
-            inner_shape = u_arr.shape[norm_ax + 1 :]
-            other_shape = outer_shape + inner_shape
             work_dtype = np.dtype(np.float32) if u_arr.dtype == np.float32 else np.dtype(np.float64)
             u10_arr = np.asarray(u10_in)
             _, v_chunk_explicit = _resolve_eager_streaming_plan(
@@ -1180,12 +1238,8 @@ def diagnose_wind_gust(
                 direction="bottom_up",
                 explicit_chunk_levels=v_chunk_explicit,
                 fetch_fn=lambda ks, ke: (
-                    _view_nd_strided_3d(
-                        u_arr[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, work_dtype
-                    )[0],
-                    _view_nd_strided_3d(
-                        v_arr[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, work_dtype
-                    )[0],
+                    _view_vertical_window(u_arr, ks, ke, vdim=None, axis=norm_ax, dtype=work_dtype),
+                    _view_vertical_window(v_arr, ks, ke, vdim=None, axis=norm_ax, dtype=work_dtype),
                 ),
             )
             return np.asarray(res, dtype=work_dtype).reshape(other_shape)
@@ -1247,7 +1301,7 @@ def diagnose_wind_gust(
                 name="diagnose_wind_gust",
                 explicit_chunks=explicit_chunks,
             )
-            selections = list(_leading_chunk_selections(template, vertical_dim=None, chunks=lead_chunks))
+            selections = list(leading_chunk_selections(template, vertical_dim=None, chunks=lead_chunks))
             aligned_opts = [_align_labeled_obj(item, t_dims, None) for item in opt_inputs]
             out = np.empty(template.shape, dtype=out_dtype) if len(selections) > 1 else None
             for selection in selections:
@@ -1258,26 +1312,10 @@ def diagnose_wind_gust(
                 else:
                     out[tuple(selection.get(d, slice(None)) for d in t_dims)] = out_b
             assert out is not None
-            xr = import_xarray()
-            attrs = dict(template.attrs) if keep_attrs else {}
-            for stale in ("standard_name", "long_name", "units"):
-                attrs.pop(stale, None)
-            attrs["standard_name"] = "wind_speed_of_gust"
-            attrs["long_name"] = "10 metre wind gust"
-            attrs["units"] = "m s-1"
-            attrs["vertical_native_path"] = "FPGUST"
-            if keep_attrs:
-                attrs = append_history(
-                    attrs,
-                    format_history_with_constants(
-                        f"fullpos diagnose_wind_gust c_ugn={c_ugn:g} c_conv={c_conv:g}",
-                        tc,
-                    ),
-                )
             coords = {
                 k: (tuple(c.dims), c.values, dict(c.attrs)) for k, c in template.coords.items()
             }
-            return xr.DataArray(out, dims=template.dims, coords=coords, attrs=attrs, name="fg10")
+            return _wrap_fg10(out, tuple(str(d) for d in template.dims), coords)
 
         np_opts = [_as_array_or_none(item) for item in opt_inputs]
         u10_np = np_opts[0]
@@ -1323,9 +1361,9 @@ def _slice_optional_3d_chunk(
     if vdim is not None and is_dataarray(src):
         sub = src.isel({vdim: slice(ks, ke)}) if vdim in src.dims else src
         if tuple(sub.shape) == target_shape:
-            return _view_da_strided_3d(sub, vdim, dtype)[0]
+            return view_da_strided_3d(sub, vdim, dtype)[0]
         vals = sub.data if isinstance(sub.data, np.ndarray) else np.asarray(sub.values)
-        return _view_nd_strided_3d(np.broadcast_to(vals, target_shape), axis, dtype)[0]
+        return view_nd_strided_3d(np.broadcast_to(vals, target_shape), axis, dtype)[0]
     arr = np.asarray(src)
     sub_arr = (
         arr[(slice(None),) * axis + (slice(ks, ke),)]
@@ -1334,7 +1372,7 @@ def _slice_optional_3d_chunk(
     )
     if sub_arr.shape != target_shape:
         sub_arr = np.broadcast_to(sub_arr, target_shape)
-    return _view_nd_strided_3d(sub_arr, axis, dtype)[0]
+    return view_nd_strided_3d(sub_arr, axis, dtype)[0]
 
 
 def diagnose_precipitation_type(
@@ -1440,24 +1478,19 @@ def diagnose_precipitation_type(
             )
 
         t_arr = np.asarray(temperature)
-        if hybrid_coefficients is not None and (ak is None or bk is None):
-            from .pressure import _coefficients_from_source
-
-            ak, bk = _coefficients_from_source(hybrid_coefficients)
-        ak_np = _as_array_or_none(ak)
-        bk_np = _as_array_or_none(bk)
         p_np = _as_array_or_none(pressure)
         q_np = _as_array_or_none(specific_humidity)
         sp_np = _as_array_or_none(surface_pressure)
         ts_np = _as_array_or_none(t_sfc)
         pr_np = _as_array_or_none(precip)
-        nlev_hint = (
-            int(ak_np.size - 1)
-            if ak_np is not None
-            else (int(p_np.size) if (p_np is not None and p_np.ndim == 1) else None)
+        ak_np, bk_np, ax, norm_ax, other_shape = _resolve_array_hybrid_and_axis(
+            t_arr,
+            axis=axis,
+            ak=ak,
+            bk=bk,
+            hybrid_coefficients=hybrid_coefficients,
+            pressure=p_np,
         )
-        ax = _resolve_axis(t_arr, axis, nlev_hint)
-        norm_ax = ax % t_arr.ndim
         in_dtype = np.dtype(np.float32) if t_arr.dtype == np.float32 else np.dtype(np.float64)
         should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             t_arr.shape,
@@ -1471,7 +1504,6 @@ def diagnose_precipitation_type(
         if should_stream and ak_np is not None and bk_np is not None and sp_np is not None:
             from .streaming import StreamingPrecipitationTypeAccumulator
 
-            other_shape = t_arr.shape[:norm_ax] + t_arr.shape[norm_ax + 1 :]
             sp_flat = _flatten_surface(sp_np, target_shape=other_shape)
             ts_flat = _flatten_surface(ts_np, target_shape=other_shape)
             pr_flat = _flatten_surface(pr_np, target_shape=other_shape)
@@ -1492,7 +1524,7 @@ def diagnose_precipitation_type(
             def _fetch_ptype_chunk(ks: int, ke: int) -> tuple[Any, ...]:
                 t_sub = t_arr[(slice(None),) * norm_ax + (slice(ks, ke),)]
                 return (
-                    _view_nd_strided_3d(t_sub, norm_ax, in_dtype)[0],
+                    view_nd_strided_3d(t_sub, norm_ax, in_dtype)[0],
                     pr_flat,
                     _slice_optional_3d_chunk(
                         q_src,
@@ -1627,34 +1659,17 @@ def _ptype(
         lead_chunks=lead_chunks,
         use_streaming_acc=use_streaming_acc,
     )
-    selections = list(_leading_chunk_selections(t_da, vertical_dim=vdim, chunks=lead_chunks))
-    surf_dims, coords, gm_attr = _collapse_surface_coords(t_da, vdim)
-    surf_shape = tuple(t_da.sizes[d] for d in surf_dims)
-    out = np.empty(surf_shape, dtype=np.int32) if len(selections) > 1 else None
 
-    for selection in selections:
-        t_blk = t_da.isel(selection) if selection else t_da
-        block_surf_shape = tuple(t_blk.sizes[d] for d in surf_dims)
+    def _run_block(selection: dict[str, slice], t_blk: Any, block_surf_shape: tuple[int, ...]) -> dict[str, np.ndarray]:
         if use_streaming_acc:
             from .streaming import StreamingPrecipitationTypeAccumulator
 
-            sp_blk = _slice_weather_obj(sp_obj, selection, t_dims, vdim)
-            ts_blk = _slice_weather_obj(ts_obj, selection, t_dims, vdim)
-            pr_blk = _slice_weather_obj(pr_obj, selection, t_dims, vdim)
-            sp_flat = _flatten_surface(sp_blk, target_shape=block_surf_shape)
-            ts_flat = _flatten_surface(ts_blk, target_shape=block_surf_shape)
-            pr_flat = _flatten_surface(pr_blk, target_shape=block_surf_shape)
+            sp_flat = _flatten_surface(_slice_weather_obj(sp_obj, selection, t_dims, vdim), target_shape=block_surf_shape)
+            ts_flat = _flatten_surface(_slice_weather_obj(ts_obj, selection, t_dims, vdim), target_shape=block_surf_shape)
+            pr_flat = _flatten_surface(_slice_weather_obj(pr_obj, selection, t_dims, vdim), target_shape=block_surf_shape)
             q_blk: Any = None
             if q_obj is not None and use_wet_bulb:
-                q_blk = (
-                    q_obj.isel({d: s for d, s in selection.items() if d in q_obj.dims})
-                    if (is_dataarray(q_obj) and selection)
-                    else (
-                        q_obj
-                        if is_dataarray(q_obj)
-                        else _slice_weather_obj(q_obj, selection, t_dims, vdim)
-                    )
-                )
+                q_blk = slice_aligned(q_obj, selection) if is_dataarray(q_obj) else _slice_weather_obj(q_obj, selection, t_dims, vdim)
             acc = StreamingPrecipitationTypeAccumulator.hybrid(
                 ak_np,
                 bk_np,
@@ -1677,7 +1692,7 @@ def _ptype(
             ) -> tuple[Any, ...]:
                 t_sel = _tb.isel({vdim: slice(ks, ke)})
                 return (
-                    _view_da_strided_3d(t_sel, vdim, in_dtype)[0],
+                    view_da_strided_3d(t_sel, vdim, in_dtype)[0],
                     _pf,
                     _slice_optional_3d_chunk(
                         _qb,
@@ -1715,11 +1730,16 @@ def _ptype(
                 constants=constants,
                 thresholds=thresholds,
             )
-        if out is None:
-            out = out_b
-        else:
-            out[tuple(selection.get(d, slice(None)) for d in surf_dims)] = out_b
+        return {"ptype": out_b}
 
+    surf_dims, coords, gm_attr, out_arrays = _run_labeled_surface_chunks(
+        t_da,
+        vdim=vdim,
+        lead_chunks=lead_chunks,
+        out_specs=(("ptype", np.dtype(np.int32), False),),
+        block_fn=_run_block,
+    )
+    out = out_arrays["ptype"]
     assert out is not None
     attrs = dict(t_da.attrs) if keep_attrs else {}
     for stale in ("standard_name", "long_name", "units"):
@@ -1868,28 +1888,20 @@ def diagnose_cloud_base(
             )
 
         cc_arr = np.asarray(cloud_cover)
-        if hybrid_coefficients is not None and (ak is None or bk is None):
-            from .pressure import _coefficients_from_source
-
-            ak, bk = _coefficients_from_source(hybrid_coefficients)
-        ak_np = _as_array_or_none(ak)
-        bk_np = _as_array_or_none(bk)
         p_np = _as_array_or_none(pressure)
         h_np = _as_array_or_none(height)
         t_np = _as_array_or_none(temperature)
         q_np = _as_array_or_none(specific_humidity)
         sp_np = _as_array_or_none(surface_pressure)
-        nlev_hint = (
-            int(ak_np.size - 1)
-            if ak_np is not None
-            else (
-                int(p_np.size)
-                if (p_np is not None and p_np.ndim == 1)
-                else (int(h_np.size) if (h_np is not None and h_np.ndim == 1) else None)
-            )
+        ak_np, bk_np, ax, norm_ax, other_shape = _resolve_array_hybrid_and_axis(
+            cc_arr,
+            axis=axis,
+            ak=ak,
+            bk=bk,
+            hybrid_coefficients=hybrid_coefficients,
+            pressure=p_np,
+            height=h_np,
         )
-        ax = _resolve_axis(cc_arr, axis, nlev_hint)
-        norm_ax = ax % cc_arr.ndim
         out_dtype = np.dtype(np.float32) if cc_arr.dtype == np.float32 else np.dtype(np.float64)
         zs_arr = _as_array_or_none(
             _resolve_surface_z_sfc_obj(
@@ -1919,7 +1931,6 @@ def diagnose_cloud_base(
         ):
             from .streaming import StreamingCloudBaseAccumulator
 
-            other_shape = cc_arr.shape[:norm_ax] + cc_arr.shape[norm_ax + 1 :]
             acc = StreamingCloudBaseAccumulator.hybrid(
                 ak_np,
                 bk_np,
@@ -1936,17 +1947,9 @@ def diagnose_cloud_base(
                 direction="bottom_up",
                 explicit_chunk_levels=v_chunk_explicit,
                 fetch_fn=lambda ks, ke: (
-                    _view_nd_strided_3d(
-                        cc_arr[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, out_dtype
-                    )[0],
-                    _view_nd_strided_3d(
-                        t_np[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, out_dtype
-                    )[0],
-                    None
-                    if q_np is None
-                    else _view_nd_strided_3d(
-                        q_np[(slice(None),) * norm_ax + (slice(ks, ke),)], norm_ax, out_dtype
-                    )[0],
+                    _view_vertical_window(cc_arr, ks, ke, vdim=None, axis=norm_ax, dtype=out_dtype),
+                    _view_vertical_window(t_np, ks, ke, vdim=None, axis=norm_ax, dtype=out_dtype),
+                    _view_vertical_window(q_np, ks, ke, vdim=None, axis=norm_ax, dtype=out_dtype),
                 ),
             )
             return {
@@ -2123,36 +2126,14 @@ def _cloud_base(
         lead_chunks=lead_chunks,
         use_streaming_acc=use_streaming_acc,
     )
-    selections = list(_leading_chunk_selections(cc_da, vertical_dim=vdim, chunks=lead_chunks))
-    surf_dims, coords, gm_attr = _collapse_surface_coords(cc_da, vdim)
-    surf_shape = tuple(cc_da.sizes[d] for d in surf_dims)
-    single_chunk = len(selections) == 1
-    if single_chunk:
-        zb = zc = zba = zca = pb = pc = None
-    else:
-        zb = np.empty(surf_shape, dtype=out_dtype)
-        zc = np.empty(surf_shape, dtype=out_dtype)
-        zba = np.empty(surf_shape, dtype=out_dtype)
-        zca = np.empty(surf_shape, dtype=out_dtype)
-        pb = pc = None
 
-    for selection in selections:
-        cc_blk = cc_da.isel(selection) if selection else cc_da
-        block_surf_shape = tuple(cc_blk.sizes[d] for d in surf_dims)
+    def _run_block(selection: dict[str, slice], cc_blk: Any, block_surf_shape: tuple[int, ...]) -> dict[str, np.ndarray | None]:
         zs_blk = _slice_weather_obj(zs_obj, selection, cc_dims, vdim)
         if use_streaming_acc:
             from .streaming import StreamingCloudBaseAccumulator
 
-            t_blk = (
-                t_obj.isel({d: s for d, s in selection.items() if d in t_obj.dims})
-                if (is_dataarray(t_obj) and selection)
-                else t_obj
-            )
-            q_blk = (
-                q_obj.isel({d: s for d, s in selection.items() if d in q_obj.dims})
-                if (is_dataarray(q_obj) and selection)
-                else q_obj
-            )
+            t_blk = slice_aligned(t_obj, selection)
+            q_blk = slice_aligned(q_obj, selection)
             sp_blk = _slice_weather_obj(sp_obj, selection, cc_dims, vdim)
             acc = StreamingCloudBaseAccumulator.hybrid(
                 ak_np,
@@ -2164,23 +2145,13 @@ def _cloud_base(
                 constants=constants,
                 input_itemsize=out_dtype.itemsize,
             )
-            def _fetch_cb(ks: int, ke: int, _cb: Any = cc_blk, _tb: Any = t_blk, _qb: Any = q_blk) -> tuple[Any, ...]:
+            def _fetch_cb(
+                ks: int, ke: int, _cb: Any = cc_blk, _tb: Any = t_blk, _qb: Any = q_blk
+            ) -> tuple[Any, ...]:
                 return (
-                    _view_da_strided_3d(_cb.isel({vdim: slice(ks, ke)}), vdim, out_dtype)[0],
-                    _view_da_strided_3d(_tb.isel({vdim: slice(ks, ke)}), vdim, out_dtype)[0]
-                    if is_dataarray(_tb)
-                    else _view_nd_strided_3d(
-                        np.asarray(_tb)[(slice(None),) * ax + (slice(ks, ke),)], ax, out_dtype
-                    )[0],
-                    None
-                    if _qb is None
-                    else (
-                        _view_da_strided_3d(_qb.isel({vdim: slice(ks, ke)}), vdim, out_dtype)[0]
-                        if is_dataarray(_qb)
-                        else _view_nd_strided_3d(
-                            np.asarray(_qb)[(slice(None),) * ax + (slice(ks, ke),)], ax, out_dtype
-                        )[0]
-                    ),
+                    _view_vertical_window(_cb, ks, ke, vdim=vdim, axis=ax, dtype=out_dtype),
+                    _view_vertical_window(_tb, ks, ke, vdim=vdim, axis=ax, dtype=out_dtype),
+                    _view_vertical_window(_qb, ks, ke, vdim=vdim, axis=ax, dtype=out_dtype),
                 )
 
             res = _run_early_exit_hybrid_stream(
@@ -2191,139 +2162,82 @@ def _cloud_base(
                 storage_chunk_levels=storage_chunk_levels,
                 fetch_fn=_fetch_cb,
             )
-            zb_b = np.asarray(res["cloud_base"], dtype=out_dtype).reshape(block_surf_shape)
-            zc_b = np.asarray(res["ceiling"], dtype=out_dtype).reshape(block_surf_shape)
-            zba_b = np.asarray(res["cloud_base_above_orography"], dtype=out_dtype).reshape(block_surf_shape)
-            zca_b = np.asarray(res["ceiling_above_orography"], dtype=out_dtype).reshape(block_surf_shape)
-            pb_b = np.asarray(res["cloud_base_pressure"], dtype=out_dtype).reshape(block_surf_shape)
-            pc_b = np.asarray(res["ceiling_pressure"], dtype=out_dtype).reshape(block_surf_shape)
-        else:
-            zb_b, zc_b, zba_b, zca_b, pb_b, pc_b = fn(
-                _slice_weather_obj(cc_blk, {}, cc_dims, vdim),
-                pressure=_slice_weather_obj(p_obj, selection, cc_dims, vdim),
-                height=_slice_weather_obj(h_obj, selection, cc_dims, vdim),
-                temperature=_slice_weather_obj(t_obj, selection, cc_dims, vdim),
-                specific_humidity=_slice_weather_obj(q_obj, selection, cc_dims, vdim),
-                ak=ak_np,
-                bk=bk_np,
-                surface_pressure=_slice_weather_obj(sp_obj, selection, cc_dims, vdim),
-                z_sfc=zs_blk,
-                axis=ax,
-                base_threshold=float(base_threshold),
-                ceiling_threshold=float(ceiling_threshold),
-                lcl_fallback=bool(lcl_fallback),
-                interpolate=bool(interpolate),
-                constants=constants,
-            )
-        if single_chunk:
-            zb, zc, zba, zca, pb, pc = zb_b, zc_b, zba_b, zca_b, pb_b, pc_b
-        else:
-            assert zb is not None and zc is not None and zba is not None and zca is not None
-            idx = tuple(selection.get(d, slice(None)) for d in surf_dims)
-            zb[idx] = zb_b
-            zc[idx] = zc_b
-            zba[idx] = zba_b
-            zca[idx] = zca_b
-            if pb_b is not None:
-                if pb is None:
-                    pb = np.empty(surf_shape, dtype=out_dtype)
-                pb[idx] = pb_b
-            if pc_b is not None:
-                if pc is None:
-                    pc = np.empty(surf_shape, dtype=out_dtype)
-                pc[idx] = pc_b
+            return {
+                k: np.asarray(res[k], dtype=out_dtype).reshape(block_surf_shape)
+                for k in (
+                    "cloud_base",
+                    "ceiling",
+                    "cloud_base_above_orography",
+                    "ceiling_above_orography",
+                    "cloud_base_pressure",
+                    "ceiling_pressure",
+                )
+            }
+        zb_b, zc_b, zba_b, zca_b, pb_b, pc_b = fn(
+            _slice_weather_obj(cc_blk, {}, cc_dims, vdim),
+            pressure=_slice_weather_obj(p_obj, selection, cc_dims, vdim),
+            height=_slice_weather_obj(h_obj, selection, cc_dims, vdim),
+            temperature=_slice_weather_obj(t_obj, selection, cc_dims, vdim),
+            specific_humidity=_slice_weather_obj(q_obj, selection, cc_dims, vdim),
+            ak=ak_np,
+            bk=bk_np,
+            surface_pressure=_slice_weather_obj(sp_obj, selection, cc_dims, vdim),
+            z_sfc=zs_blk,
+            axis=ax,
+            base_threshold=float(base_threshold),
+            ceiling_threshold=float(ceiling_threshold),
+            lcl_fallback=bool(lcl_fallback),
+            interpolate=bool(interpolate),
+            constants=constants,
+        )
+        return {
+            "cloud_base": zb_b,
+            "ceiling": zc_b,
+            "cloud_base_above_orography": zba_b,
+            "ceiling_above_orography": zca_b,
+            "cloud_base_pressure": pb_b,
+            "ceiling_pressure": pc_b,
+        }
 
-    surf_dims, coords, gm_attr = _collapse_surface_coords(cc_da, vdim)
-    base_gm = gm_attr if keep_attrs else {}
-    out_vars: dict[str, Any] = {
-        "cloud_base": xr.DataArray(
-            zb,
-            dims=surf_dims,
-            coords=coords,
-            attrs={
-                "standard_name": "cloud_base_altitude",
-                "long_name": "Cloud base height above sea level",
-                "units": "m",
-                "vertical_native_path": "CBASE",
-                **base_gm,
-            },
+    surf_dims, coords, gm_attr, out_arrays = _run_labeled_surface_chunks(
+        cc_da,
+        vdim=vdim,
+        lead_chunks=lead_chunks,
+        out_specs=(
+            ("cloud_base", out_dtype, False),
+            ("ceiling", out_dtype, False),
+            ("cloud_base_above_orography", out_dtype, False),
+            ("ceiling_above_orography", out_dtype, False),
+            ("cloud_base_pressure", out_dtype, True),
+            ("ceiling_pressure", out_dtype, True),
         ),
-        "ceiling": xr.DataArray(
-            zc,
-            dims=surf_dims,
-            coords=coords,
-            attrs={
-                "standard_name": "cloud_ceiling_altitude",
-                "long_name": "Broken-sky ceiling height above sea level",
-                "units": "m",
-                "vertical_native_path": "CBASE",
-                **base_gm,
-            },
+        block_fn=_run_block,
+    )
+    return _build_weather_dataset(
+        cc_da,
+        out_arrays,
+        field_specs=(
+            ("cloud_base", {"standard_name": "cloud_base_altitude", "long_name": "Cloud base height above sea level", "units": "m"}),
+            ("ceiling", {"standard_name": "cloud_ceiling_altitude", "long_name": "Broken-sky ceiling height above sea level", "units": "m"}),
+            ("cloud_base_above_orography", {"long_name": "Cloud base height above orography", "units": "m"}),
+            ("ceiling_above_orography", {"long_name": "Broken-sky ceiling height above orography", "units": "m"}),
+            ("cloud_base_pressure", {"long_name": "Cloud base pressure", "units": "Pa"}),
+            ("ceiling_pressure", {"long_name": "Broken-sky ceiling pressure", "units": "Pa"}),
         ),
-        "cloud_base_above_orography": xr.DataArray(
-            zba,
-            dims=surf_dims,
-            coords=coords,
-            attrs={
-                "long_name": "Cloud base height above orography",
-                "units": "m",
-                "vertical_native_path": "CBASE",
-                **base_gm,
-            },
-        ),
-        "ceiling_above_orography": xr.DataArray(
-            zca,
-            dims=surf_dims,
-            coords=coords,
-            attrs={
-                "long_name": "Broken-sky ceiling height above orography",
-                "units": "m",
-                "vertical_native_path": "CBASE",
-                **base_gm,
-            },
-        ),
-    }
-    if pb is not None:
-        out_vars["cloud_base_pressure"] = xr.DataArray(
-            pb,
-            dims=surf_dims,
-            coords=coords,
-            attrs={
-                "long_name": "Cloud base pressure",
-                "units": "Pa",
-                "vertical_native_path": "CBASE",
-                **base_gm,
-            },
-        )
-    if pc is not None:
-        out_vars["ceiling_pressure"] = xr.DataArray(
-            pc,
-            dims=surf_dims,
-            coords=coords,
-            attrs={
-                "long_name": "Broken-sky ceiling pressure",
-                "units": "Pa",
-                "vertical_native_path": "CBASE",
-                **base_gm,
-            },
-        )
-    if keep_attrs and ds is not None and "grid_mapping" in gm_attr:
-        _preserve_ds_grid_mapping(ds, out_vars, {gm_attr["grid_mapping"]})
-
-    attrs = dict(ds.attrs if ds is not None else cc_da.attrs) if keep_attrs else {}
-    attrs["vertical_backend"] = "FULLPOS"
-    attrs["vertical_native_path"] = "CBASE"
-    attrs["base_threshold"] = float(base_threshold)
-    attrs["ceiling_threshold"] = float(ceiling_threshold)
-    if keep_attrs:
-        attrs = append_history(
-            attrs,
-            format_history_with_constants(
-                f"fullpos diagnose_cloud_base base={base_threshold:g} ceiling={ceiling_threshold:g} lcl_fallback={bool(lcl_fallback)}",
-                constants,
-            ),
-        )
-    return xr.Dataset(out_vars, coords=coords, attrs=attrs)
+        surf_dims=surf_dims,
+        coords=coords,
+        gm_attr=gm_attr,
+        ds=ds,
+        native_path="CBASE",
+        extra_attrs={
+            "base_threshold": float(base_threshold),
+            "ceiling_threshold": float(ceiling_threshold),
+        },
+        history_cmd=f"fullpos diagnose_cloud_base base={base_threshold:g} ceiling={ceiling_threshold:g} lcl_fallback={bool(lcl_fallback)}",
+        keep_attrs=keep_attrs,
+        constants=constants,
+        xr_mod=xr,
+    )
 
 
 __all__ = [
