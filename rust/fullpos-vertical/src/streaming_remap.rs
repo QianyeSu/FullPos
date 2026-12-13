@@ -22,7 +22,7 @@ use crate::ocean::{
     IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
 };
 use crate::pp_chain::{
-    ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc, ppsta_point_with_tc, should_parallelize,
+    ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc, ppsta_t_fast, should_parallelize,
 };
 use crate::stream_state::{
     ensure_not_consumed, reset_vec_with, ChunkSeamState, HydrostaticStreamState, StreamDirection,
@@ -2471,10 +2471,14 @@ fn eval_interior_point(
             )
         }
         VerticalStreamInterpMode::Ppt { .. } => {
-            let (st_t, _) = ppsta_point_with_tc(pt, lnp, thermo);
+            let st_t = ppsta_t_fast(pt, lnp, icao_zp, thermo.rd(), thermo.g());
             let dev_hi = prev_v0 - st_hi;
             let dev_lo = v0_k - st_lo;
-            let zxx = (lnp_hi - lnp) / denom;
+            let zxx = if denom == 0.0 {
+                0.0
+            } else {
+                (lnp_hi - lnp) / denom
+            };
             let t_val = st_t + dev_hi + (dev_lo - dev_hi) * (zxx + 3.0 * zgam * zxx * (zxx - 1.0));
             (t_val, 0.0)
         }
@@ -2515,7 +2519,7 @@ fn eval_top_point(
         VerticalStreamInterpMode::Ppq => (v0_k, 0.0),
         VerticalStreamInterpMode::Ppuv => (v0_k, v1_k),
         VerticalStreamInterpMode::Ppt { .. } => {
-            let (st_t, _) = ppsta_point_with_tc(pt, lnp, thermo);
+            let st_t = ppsta_t_fast(pt, lnp, icao_zp, thermo.rd(), thermo.g());
             (st_t + (v0_k - st_0), 0.0)
         }
         VerticalStreamInterpMode::Ppgeop { .. } => {
@@ -2557,9 +2561,13 @@ impl InteriorPrep {
         let denom = lnp_hi - lnp_lo;
         let (st_hi, st_lo, zgam) = match ctx.mode {
             VerticalStreamInterpMode::Ppt { .. } => (
-                ppsta_point_with_tc(p_hi, lnp_hi, ctx.thermo).0,
-                ppsta_point_with_tc(p_lo, lnp_lo, ctx.thermo).0,
-                (lnp_lo + lnp_hi - 2.0 * lnh) / denom,
+                ppsta_t_fast(p_hi, lnp_hi, ctx.icao_zp, ctx.thermo.rd(), ctx.thermo.g()),
+                ppsta_t_fast(p_lo, lnp_lo, ctx.icao_zp, ctx.thermo.rd(), ctx.thermo.g()),
+                if denom == 0.0 {
+                    0.0
+                } else {
+                    (lnp_lo + lnp_hi - 2.0 * lnh) / denom
+                },
             ),
             VerticalStreamInterpMode::Ppgeop { .. } => {
                 let psurf = ps_j.max(0.1);
@@ -2601,9 +2609,10 @@ impl InteriorPrep {
 fn prep_top_extrap(p_top0: f64, ps_j: f64, ctx: &InterpCtx<'_>) -> (f64, f64, f64) {
     let lnp0 = p_top0.ln();
     let (st_0, zstzh) = match ctx.mode {
-        VerticalStreamInterpMode::Ppt { .. } => {
-            (ppsta_point_with_tc(p_top0, lnp0, ctx.thermo).0, 0.0)
-        }
+        VerticalStreamInterpMode::Ppt { .. } => (
+            ppsta_t_fast(p_top0, lnp0, ctx.icao_zp, ctx.thermo.rd(), ctx.thermo.g()),
+            0.0,
+        ),
         VerticalStreamInterpMode::Ppgeop { .. } => {
             let psurf = ps_j.max(0.1);
             (
@@ -2655,7 +2664,13 @@ fn step_interp_level(
         tile.phi_half[lj] += rt * lnpr;
         let pf_clamped = pf_k.max(0.1);
         let lnp_k = pf_clamped.ln();
-        let (st_t_k, _) = ppsta_icao_point_with_tc(pf_clamped, lnp_k, ctx.icao_zp, ctx.thermo);
+        let st_t_k = ppsta_t_fast(
+            pf_clamped,
+            lnp_k,
+            ctx.icao_zp,
+            ctx.thermo.rd(),
+            ctx.thermo.g(),
+        );
         let sttf_k = (v0_k - st_t_k * ctx.thermo.rd() / r_moist) * r_moist;
         let zfk = tile.zfldh[lj] + alph * sttf_k;
         tile.zfldh[lj] += lnpr * sttf_k;
@@ -2729,13 +2744,14 @@ fn step_interp_level(
         let ppitpq_start = cur;
 
         // Interior bracket [k_glob, k_glob + 1] (between current level and `prev` below)
+        // Strict `pt > p_lo` matches `ppflev.F90` (`presf[ilb - 1] >= pt` places exact nodes in `[k-1, k]`).
         if k_glob < ctx.nlev - 1 && (ctx.has_prev || lk < ctx.chunk_levels - 1) {
             let p_lo = pf_k.max(0.1);
-            if cur < nout && tp[cur] >= p_lo {
+            if cur < nout && tp[cur] > p_lo {
                 let prep = InteriorPrep::new(tile, lj, p_lo, p_b, ps_j, ctx);
                 while cur < nout {
                     let pt = tp[cur];
-                    if pt < p_lo {
+                    if pt <= p_lo {
                         break;
                     }
                     if pt <= prep.p_hi {
@@ -2779,11 +2795,11 @@ fn step_interp_level(
         // Top extrapolation / PPITPQ quadratic when reaching k = 0
         if k_glob == 0 {
             let p_top0 = pf_k.max(0.1);
-            if cur < nout && tp[cur] < p_top0 {
+            if cur < nout && tp[cur] <= p_top0 {
                 let (lnp0, st_0, zstzh) = prep_top_extrap(p_top0, ps_j, ctx);
                 while cur < nout {
                     let pt = tp[cur];
-                    if pt < p_top0 {
+                    if pt <= p_top0 {
                         let lnp = tlnp[cur];
                         let (val0, val1) = eval_top_point(
                             ctx.mode,
@@ -2877,13 +2893,16 @@ fn step_interp_level(
         // Interior bracket [k_glob, k_glob + 1] (between current level and `prev` below)
         if k_glob < ctx.nlev - 1 && (ctx.has_prev || lk < ctx.chunk_levels - 1) {
             let p_lo = pf_k.max(0.1);
-            let prep = InteriorPrep::new(tile, lj, p_lo, p_b, ps_j, ctx);
+            let p_hi_bound = tile.prev_pf[lj].max(0.1);
+            let mut prep_cache: Option<InteriorPrep> = None;
             for lev in 0..nout {
                 if tile.assigned[out_base + lev] != 0 {
                     continue;
                 }
                 let pt = tp[lev];
-                if pt >= p_lo && pt <= prep.p_hi {
+                if pt > p_lo && pt <= p_hi_bound {
+                    let prep = prep_cache
+                        .get_or_insert_with(|| InteriorPrep::new(tile, lj, p_lo, p_b, ps_j, ctx));
                     let lnp = tlnp[lev];
                     let (val0, val1) = eval_interior_point(
                         ctx.mode,
@@ -2926,7 +2945,7 @@ fn step_interp_level(
             for lev in 0..nout {
                 let pt = tp[lev];
                 let lnp = tlnp[lev];
-                if pt < p_top0 {
+                if tile.assigned[out_base + lev] == 0 && pt <= p_top0 {
                     let (val0, val1) = eval_top_point(
                         ctx.mode,
                         pt,
@@ -4478,6 +4497,81 @@ fn emit_hermite_segment(
 mod ppgeop_parity_tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
+    fn assert_ppgeop_streaming_matches_mono(
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        orog: &[f64],
+        t: &[f64],
+        q: &[f64],
+        tgt_1d: &[f64],
+        target_is_1d: bool,
+        chunks: &[(usize, usize)],
+        label: &str,
+    ) {
+        let nlev = ak.len() - 1;
+        let ncol = ps.len();
+        let tc = ThermodynamicConstants::default();
+        let tgt_arg = if target_is_1d {
+            tgt_1d.to_vec()
+        } else {
+            tgt_1d.repeat(ncol)
+        };
+        let mono = crate::pp_chain::pressure_ppgeop_with_constants(
+            t,
+            Some(q),
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            orog,
+            tgt_1d,
+            false,
+            &tc,
+        )
+        .expect("ppgeop mono");
+
+        let mut acc = StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+            ak,
+            bk,
+            ps,
+            Some(orog),
+            &tgt_arg,
+            target_is_1d,
+            tgt_1d.len(),
+            tc,
+            8,
+        )
+        .expect("ppgeop acc");
+
+        for &(ks, ke) in chunks {
+            let cl = ke - ks;
+            let mut t_c = vec![0.0_f64; ncol * cl];
+            let mut q_c = vec![0.0_f64; ncol * cl];
+            for j in 0..ncol {
+                t_c[j * cl..(j + 1) * cl].copy_from_slice(&t[j * nlev + ks..j * nlev + ke]);
+                q_c[j * cl..(j + 1) * cl].copy_from_slice(&q[j * nlev + ks..j * nlev + ke]);
+            }
+            acc.update_chunk(ks, ke, &t_c, Some(&q_c), ncol, 1)
+                .expect("update");
+        }
+        let (got, _) = acc.finalize_with_consume(true).expect("finalize");
+        let max_abs = got
+            .iter()
+            .zip(mono.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let mono_scale = mono.iter().map(|b| b.abs()).fold(0.0_f64, f64::max);
+        let max_rel = max_abs / mono_scale.max(1.0);
+        assert!(
+            max_abs <= 1e-9 && max_rel <= 1e-13,
+            "{label}: max_abs={max_abs}, max_rel={max_rel}"
+        );
+    }
+
     #[test]
     fn streaming_ppgeop_moist_and_below_surface_matches_pp_chain() {
         let nlev = 12usize;
@@ -4501,58 +4595,66 @@ mod ppgeop_parity_tests {
                 q[j * nlev + k] = 1.0e-5 + 0.016 * frac.powi(2) * (1.0 + 0.1 * j as f64);
             }
         }
-        let tc = ThermodynamicConstants::default();
-        let mono = crate::pp_chain::pressure_ppgeop_with_constants(
-            &t,
-            Some(&q),
-            ncol,
-            nlev,
+        assert_ppgeop_streaming_matches_mono(
             &ak,
             &bk,
             &ps,
             &orog,
-            &tgt_p,
-            false,
-            &tc,
-        )
-        .expect("ppgeop mono");
-
-        let mut acc = StreamingVerticalInterpAccumulator::new_hybrid(
-            VerticalStreamInterpMode::Ppgeop { extrapolate: true },
-            &ak,
-            &bk,
-            &ps,
-            Some(&orog),
+            &t,
+            &q,
             &tgt_p,
             true,
-            tgt_p.len(),
-            tc,
-            8,
-        )
-        .expect("ppgeop acc");
-
-        for &(ks, ke) in &[(9usize, 12usize), (6, 9), (3, 6), (0, 3)] {
-            let cl = ke - ks;
-            let mut t_c = vec![0.0_f64; ncol * cl];
-            let mut q_c = vec![0.0_f64; ncol * cl];
-            for j in 0..ncol {
-                t_c[j * cl..(j + 1) * cl].copy_from_slice(&t[j * nlev + ks..j * nlev + ke]);
-                q_c[j * cl..(j + 1) * cl].copy_from_slice(&q[j * nlev + ks..j * nlev + ke]);
-            }
-            acc.update_chunk(ks, ke, &t_c, Some(&q_c), ncol, 1)
-                .expect("update");
-        }
-        let (got, _) = acc.finalize_with_consume(true).expect("finalize");
-        let max_abs = got
-            .iter()
-            .zip(mono.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        let mono_scale = mono.iter().map(|b| b.abs()).fold(0.0_f64, f64::max);
-        let max_rel = max_abs / mono_scale.max(1.0);
-        assert!(
-            max_abs <= 1e-9 && max_rel <= 1e-13,
-            "ppgeop moist+below max_abs={max_abs}, max_rel={max_rel}"
+            &[(9usize, 12usize), (6, 9), (3, 6), (0, 3)],
+            "ppgeop moist+below",
         );
+    }
+
+    #[test]
+    fn streaming_ppgeop_exact_full_level_pressure_matches_pp_chain() {
+        let nlev = 12usize;
+        let ncol = 3usize;
+        let mut ak = vec![0.0_f64; nlev + 1];
+        let mut bk = vec![0.0_f64; nlev + 1];
+        for k in 0..=nlev {
+            if k <= 4 {
+                ak[k] = 2_000.0 * (k as f64);
+                bk[k] = 0.0;
+            } else {
+                let s = (k - 4) as f64 / (nlev - 4) as f64;
+                ak[k] = 8_000.0 * (1.0 - s);
+                bk[k] = s;
+            }
+        }
+        let ps = vec![101_325.0, 95_000.0, 88_000.0];
+        let orog = vec![0.0, 450.0, 1800.0];
+        let mut t = vec![0.0_f64; ncol * nlev];
+        let mut q = vec![0.0_f64; ncol * nlev];
+        for j in 0..ncol {
+            for k in 0..nlev {
+                let frac = k as f64 / (nlev - 1) as f64;
+                t[j * nlev + k] = 212.0 + 80.0 * frac + 2.0 * (j as f64);
+                q[j * nlev + k] = 1.0e-5 + 0.015 * frac.powi(2);
+            }
+        }
+        let pf0_k0 = 0.5 * (ak[0] + ak[1]);
+        let pf0_k2 = 0.5 * (ak[2] + ak[3]);
+        let pf0_k3 = 0.5 * (ak[3] + ak[4]);
+        let pf0_bot = 0.5 * ((ak[nlev - 1] + bk[nlev - 1] * ps[0]) + (ak[nlev] + bk[nlev] * ps[0]));
+        let tgt_1d = vec![pf0_k0, pf0_k2, pf0_k3, pf0_bot];
+
+        for target_is_1d in [true, false] {
+            assert_ppgeop_streaming_matches_mono(
+                &ak,
+                &bk,
+                &ps,
+                &orog,
+                &t,
+                &q,
+                &tgt_1d,
+                target_is_1d,
+                &[(8usize, 12usize), (4, 8), (0, 4)],
+                &format!("exact full-level Ppgeop parity (target_is_1d={target_is_1d})"),
+            );
+        }
     }
 }

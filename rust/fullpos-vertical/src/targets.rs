@@ -17,10 +17,13 @@ use crate::constants::{
     use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use crate::hydrostatic::{
-    compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point_with,
-    should_parallelize, validate_hybrid_ab, HybridTopPrefix, PP_PRESSURE_FLOOR,
+    build_vdelb_vc, compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix,
+    gprcp_point_with, should_parallelize, validate_hybrid_ab, HybridTopPrefix, PP_PRESSURE_FLOOR,
 };
-use crate::pp_chain::{fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point_with_tc};
+use crate::pp_chain::{
+    ctstar_point_with_tc, fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point_with_tc,
+    ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc,
+};
 
 /// Check whether source and target hybrid `(ak, bk)` coefficient vectors coincide identically
 /// (OpenIFS `CDCONF='M'` identity pass-through condition).
@@ -596,6 +599,23 @@ pub(crate) fn ppltw_ilevtop(stz: &[f64]) -> usize {
     0
 }
 
+/// Find `NLEXTRAP` from standard altitude profile `stz` (`susta.F90`, `HEXTRAP = 150.0 m`).
+#[inline]
+pub(crate) fn ppltw_nlextrap(stz: &[f64]) -> usize {
+    const HEXTRAP: f64 = 150.0;
+    let nlev = stz.len();
+    let mut nlextrap = nlev - 1;
+    let mut zmin = 1.0e12_f64;
+    for k in (0..nlev).rev() {
+        let dz = (stz[k] - HEXTRAP).abs();
+        if dz < zmin {
+            nlextrap = k;
+        }
+        zmin = zmin.min(dz);
+    }
+    nlextrap
+}
+
 /// Compute geopotential of a target temperature/wet-bulb temperature (`PPLTW`, CY49R1).
 ///
 /// Implements the CY49R1 single-precision-safe guard `ZSECUR = T::EPSILON * 1000`
@@ -650,10 +670,10 @@ fn ppltw_impl<T: FullposFloat, C: ThermoConstSource>(
     }
 
     let rg = tc.g();
-    // Standard altitude profile STZ matching fullpos_temperature_pressures_c (0.5 * geopf(1, k) / RG).
-    let stz: Vec<f64> = (0..nlev).map(|k| 0.5 * (pgeo[k].to_f64() / rg)).collect();
+    // Standard altitude profile STZ (SUSTA: STPHI / RG) and near-surface NLEXTRAP (HEXTRAP = 150 m).
+    let stz: Vec<f64> = (0..nlev).map(|k| pgeo[k].to_f64() / rg).collect();
     let ilevtop = ppltw_ilevtop(&stz);
-    let nlextrap = 0usize; // Fortran NLEXTRAP = 1 in _vertical_support.F90
+    let nlextrap = ppltw_nlextrap(&stz);
 
     let mut out = vec![T::ZERO; ncol];
     if should_parallelize(total) {
@@ -991,12 +1011,7 @@ fn fpps_impl<C: ThermoConstSource>(
         }
     }
 
-    let mut vdelb = vec![0.0_f64; nlev];
-    let mut vc = vec![0.0_f64; nlev];
-    for k in 0..nlev {
-        vdelb[k] = bk[k + 1] - bk[k];
-        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
-    }
+    let (vdelb, vc) = build_vdelb_vc(ak, bk);
     let top_pressure = tc.top_pressure();
     let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
     let prefix =
@@ -1368,36 +1383,37 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
 
     let rd = tc.rd();
     let rg = tc.g();
+    let top_p = tc.top_pressure();
+    let (vdelb, vc) = build_vdelb_vc(ak, bk);
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_p);
+    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_p, false)?;
 
-    // Helper: compute clamped half-level pressures and dry hydrostatic geopotential for one column
-    // (exact match to fullpos_temperature_pressures_c lines 1129-1142).
-    let compute_col_geop = |j: usize, presh: &mut [f64], geoph: &mut [f64], geopf: &mut [f64]| {
-        let p_s = ps[j];
-        for k in 0..=nlev {
-            let p = ak[k] + bk[k] * p_s;
-            presh[k] = if p <= 0.0 { PP_PRESSURE_FLOOR } else { p };
+    // Official CY49R1 SUSTA standard-atmosphere heights (PPSTA('ICAO') / RG at VP00 = 101325 Pa).
+    let icao_zp = ppsta_icao_zp_with_tc(tc);
+    let stz: Vec<f64> = {
+        let mut p_prev = ak[0] + bk[0] * icao_zp[0];
+        let mut out_stz = Vec::with_capacity(nlev);
+        for k in 0..nlev {
+            let p_next = ak[k + 1] + bk[k + 1] * icao_zp[0];
+            let pf = (0.5 * (p_prev + p_next)).max(PP_PRESSURE_FLOOR);
+            out_stz.push(ppsta_icao_point_with_tc(pf, pf.ln(), &icao_zp, tc).1 / rg);
+            p_prev = p_next;
         }
-        geoph[nlev] = 0.0;
-        let t_col = &temperature[j * nlev..(j + 1) * nlev];
-        for k in (0..nlev).rev() {
-            geoph[k] = geoph[k + 1] + rd * t_col[k] * (presh[k + 1] / presh[k]).ln();
-            geopf[k] = 0.5 * (geoph[k] + geoph[k + 1]);
-        }
+        out_stz
     };
-
-    // Column 0 defines STA%STZ(k) = 0.5 * (geopf(0, k) / RG) -> ilevtop (lines 1143-1145).
-    let mut presh0 = vec![0.0_f64; nlev + 1];
-    let mut geoph0 = vec![0.0_f64; nlev + 1];
-    let mut geopf0 = vec![0.0_f64; nlev];
-    compute_col_geop(0, &mut presh0, &mut geoph0, &mut geopf0);
-    let stz: Vec<f64> = geopf0.iter().map(|&g| 0.5 * (g / rg)).collect();
     let ilevtop = ppltw_ilevtop(&stz);
-    let nlextrap = 0usize;
+    let nlextrap = ppltw_nlextrap(&stz);
 
     let mut out = vec![0.0_f64; ncol * nout];
     let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
         let tile_cols = out_chunk.len() / nout;
         let mut presh = vec![0.0_f64; nlev + 1];
+        let mut presf = vec![0.0_f64; nlev];
+        let mut delp = vec![0.0_f64; nlev];
+        let mut rdelp = vec![0.0_f64; nlev];
+        let mut lnpr = vec![0.0_f64; nlev];
+        let mut alph = vec![0.0_f64; nlev];
+        let mut rtgr = vec![0.0_f64; nlev];
         let mut geoph = vec![0.0_f64; nlev + 1];
         let mut geopf = vec![0.0_f64; nlev];
         let mut out_geop = vec![0.0_f64; nout];
@@ -1405,22 +1421,32 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
-            compute_col_geop(j, &mut presh, &mut geoph, &mut geopf);
+            gphpre_col_with_prefix(
+                ak,
+                bk,
+                &vdelb,
+                &vc,
+                ps[j],
+                has_zero_top,
+                top_p,
+                false,
+                &prefix,
+                &mut presh,
+                &mut presf,
+                &mut delp,
+                &mut rdelp,
+                &mut lnpr,
+                &mut alph,
+                &mut rtgr,
+            )?;
             let t_col = &temperature[j * nlev..(j + 1) * nlev];
+            gpgeo_col(t_col, &rgas, &lnpr, &alph, 0.0, &mut geoph, &mut geopf);
             for (lev, &target_t) in levels.iter().enumerate() {
                 out_geop[lev] = ppltw_col_with_tc(&geopf, t_col, ilevtop, nlextrap, target_t, tc);
             }
+            let (tstar, _) = ctstar_point_with_tc(t_col[nlev - 1], ps[j], presf[nlev - 1], 0.0, tc);
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            fpps_col_with_tc(
-                &geoph,
-                &out_geop,
-                t_col,
-                &rgas,
-                &presh,
-                t_col[nlev - 1],
-                dst,
-                tc,
-            );
+            fpps_col_with_tc(&geoph, &out_geop, t_col, &rgas, &presh, tstar, dst, tc);
             for (lev, &p) in dst.iter().enumerate() {
                 if !p.is_finite() || p <= 0.0 {
                     return Err(FullposError::NumericalError(format!(

@@ -88,22 +88,6 @@ def _build_vertical_dataset(xr: Any, case: dict[str, Any], dt: np.dtype) -> tupl
     return ds, ds.chunk({"latitude": 1, "longitude": 3}), ak, bk
 
 
-def _diagnose_geopotential_pair(
-    fp: Any, ds: Any, ds_lazy: Any, ak: np.ndarray, bk: np.ndarray, plevs: list[float]
-) -> tuple[Any, Any]:
-    z_mono = fp.diagnose_geopotential(
-        ds["t"], levels=plevs, surface_pressure=ds["sp"],
-        orography_geopotential=ds["z"], specific_humidity=ds["q"],
-        hybrid_coefficients=(ak, bk), auto_stream=False,
-    )
-    z_str = fp.diagnose_geopotential(
-        ds_lazy["t"], levels=plevs, surface_pressure=ds_lazy["sp"],
-        orography_geopotential=ds_lazy["z"], specific_humidity=ds_lazy["q"],
-        hybrid_coefficients=(ak, bk), chunks={"latitude": 1}, auto_stream=True,
-    )
-    return z_mono, z_str
-
-
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_openifs_cy49r1_vertical_parity(dtype) -> None:
     if not _has_native_backend():
@@ -132,44 +116,46 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
 
     # 1. Pressure-level PP chain (PPQ, PPT, PPUV, PPGEOP)
     p_mono = fp.vertical_interpolate(
-        ds, target="pressure", levels=plevs, variables=["t", "q", "u", "v"], auto_stream=False
+        ds, target="pressure", levels=plevs, variables=["t", "q", "u", "v"],
+        source_orography=ds["z"], auto_stream=False,
     )
     p_str = fp.vertical_interpolate(
         ds_lazy, target="pressure", levels=plevs, variables=["t", "q", "u", "v"],
-        chunks={"latitude": 1}, auto_stream=True,
+        source_orography=ds_lazy["z"], chunks={"latitude": 1}, auto_stream=True,
     )
     with fp.resource_budget(max_mem=2048):
         p_bud = fp.vertical_interpolate(
             ds_lazy, target="pressure", levels=plevs, variables=["t", "q", "u", "v"],
+            source_orography=ds_lazy["z"],
         )
 
     for var, gkey, atol_v in (
-        ("t", "ppt", 2e-2 if is_f32 else 1e-8),
+        ("t", "ppt_moist_orog", 2e-2 if is_f32 else 1e-8),
         ("q", "ppq", 1e-6 if is_f32 else 1e-12),
         ("u", "ppu", 2e-3 if is_f32 else 1e-9),
         ("v", "ppv", 2e-3 if is_f32 else 1e-9),
     ):
         exp = _from_golden_3d(golden[gkey], nplev)
-        # Known ~3.4e-4 K VP00=100000 vs 101325 split in pp_chain.rs (strictly tracked below).
-        rtol_gold = 2e-4 if is_f32 else (2e-6 if var == "t" else rtol)
-        atol_gold = atol_v if (is_f32 or var != "t") else 5e-4
-        np.testing.assert_allclose(p_mono[var].values, exp, rtol=rtol_gold, atol=atol_gold)
+        np.testing.assert_allclose(p_mono[var].values, exp, rtol=rtol, atol=atol_v)
         np.testing.assert_allclose(p_str[var].values, p_mono[var].values, rtol=rtol, atol=atol_v)
         np.testing.assert_allclose(p_bud[var].values, p_mono[var].values, rtol=rtol, atol=atol_v)
 
-    z_mono, z_str = _diagnose_geopotential_pair(fp, ds, ds_lazy, ak, bk, plevs)
+    z_mono = fp.diagnose_geopotential(
+        ds["t"], levels=plevs, surface_pressure=ds["sp"],
+        orography_geopotential=ds["z"], specific_humidity=ds["q"],
+        hybrid_coefficients=(ak, bk), auto_stream=False,
+    )
+    z_str = fp.diagnose_geopotential(
+        ds_lazy["t"], levels=plevs, surface_pressure=ds_lazy["sp"],
+        orography_geopotential=ds_lazy["z"], specific_humidity=ds_lazy["q"],
+        hybrid_coefficients=(ak, bk), chunks={"latitude": 1}, auto_stream=True,
+    )
     atol_z = 2.0 if is_f32 else 1e-6
     np.testing.assert_allclose(
         z_mono.values, _from_golden_3d(golden["ppgeop"], nplev),
         rtol=rtol, atol=atol_z,
     )
-    # Non-exact pressure levels (1000, 850, 500, 250 hPa) match to machine precision;
-    # exact-node 100 hPa (pf[5] == 10000.0 Pa) hits a known bracket boundary bug in
-    # streaming_remap.rs (strictly tracked in test_openifs_cy49r1_ppgeop_exact_level_streaming_parity).
-    np.testing.assert_allclose(z_str.values[:-1], z_mono.values[:-1], rtol=rtol, atol=atol_z)
-    np.testing.assert_allclose(
-        z_str.values, z_mono.values, rtol=2e-4 if is_f32 else 1e-5, atol=2.0 if is_f32 else 1.0
-    )
+    np.testing.assert_allclose(z_str.values, z_mono.values, rtol=rtol, atol=atol_z)
 
     # 2. Mean sea-level pressure (PPPMER: msl and qnh)
     for qnh_flag, gkey in ((False, "pppmer_msl"), (True, "pppmer_qnh")):
@@ -231,8 +217,7 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
     np.testing.assert_allclose(thpw_mono.values, exp_thpw, rtol=rtol, atol=atol_tw)
     np.testing.assert_allclose(thpw_str.values, thpw_mono.values, rtol=rtol, atol=atol_tw)
 
-    # 6. FPPS isothermal target pressure & PPLTETA / PPLETA / PPLTP (float64 native contracts)
-    # (PPLTW is tested separately in test_openifs_cy49r1_ppltw_parity.)
+    # 6. PPLTW + FPPS isothermal target pressure & PPLTETA / PPLETA / PPLTP (float64 native contracts)
     t_col = np.asarray(case["t"], dtype=np.float64)
     q_col = np.asarray(case["q"], dtype=np.float64)
     u_col = np.asarray(case["u"], dtype=np.float64)
@@ -240,6 +225,18 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
     ps_1d = np.asarray(case["ps"], dtype=np.float64)
     oro1_1d = np.asarray(case["orog_geopotential"], dtype=np.float64)
     oro2_1d = np.asarray(case["target_orog_geopotential"], dtype=np.float64)
+
+    t_pp_nat = vn.pressure_ppt(
+        np.ascontiguousarray(t_col, dtype=dt), ak, bk, ps_1d, np.asarray(plevs, dtype=np.float64)
+    )
+    np.testing.assert_allclose(
+        t_pp_nat, np.asarray(golden["ppt"], dtype=np.float64), rtol=rtol, atol=2e-2 if is_f32 else 1e-8
+    )
+
+    tw_pres = vn.temperature_pressures(t_col, ak, bk, ps_1d, [case["isotherm_temp_k"]])
+    np.testing.assert_allclose(
+        tw_pres[:, 0], np.asarray(golden["ppltw_pres"], dtype=np.float64), rtol=1e-10, atol=1e-6
+    )
 
     eta_pres = vn.eta_pressures(ak, bk, ps_1d, case["eta_levels"])
     np.testing.assert_allclose(
@@ -295,10 +292,7 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
             (q_out, q_chk, "q", 1e-6 if is_f32 else 1e-12),
         ):
             exp_ap = np.asarray(ap_gold[key], dtype=np.float64)
-            # Known ~3.4e-4 K VP00=100000 vs 101325 split in pp_chain.rs (strictly tracked below).
-            rtol_gold = 2e-4 if is_f32 else (2e-6 if key == "t" else rtol)
-            atol_gold = atol_v if (is_f32 or key != "t") else 5e-4
-            np.testing.assert_allclose(arr_m, exp_ap, rtol=rtol_gold, atol=atol_gold)
+            np.testing.assert_allclose(arr_m, exp_ap, rtol=rtol, atol=atol_v)
             np.testing.assert_allclose(arr_c, arr_m, rtol=rtol, atol=atol_v)
 
     # 8. Potential vorticity & potential temperature (GPPVO)
@@ -336,105 +330,6 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
         pv_str_diag.potential_vorticity.values, pv_mono_diag.potential_vorticity.values,
         rtol=rtol, atol=1e-11 if is_f32 else 1e-14,
     )
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "targets.rs diverges from official OpenIFS CY49R1 PPLTW/GPGEO/SUSTA: "
-        "hardcodes nlextrap=0 (TOA) instead of NFLEVG/HEXTRAP, uses trapezoidal "
-        "geopf = 0.5*(geoph[k]+geoph[k+1]) instead of GPGEO, and sets stz = 0.5*geopf0/rg "
-        "instead of SUSTA standard heights."
-    ),
-)
-def test_openifs_cy49r1_ppltw_parity() -> None:
-    if not _has_native_backend():
-        pytest.skip("compiled fullpos._fullpos_rs extension not available")
-    from fullpos import _vertical_native as vn
-
-    case = _load_vert_cases()["l31_columns"]
-    ak = np.asarray(case["ak"], dtype=np.float64)
-    bk = np.asarray(case["bk"], dtype=np.float64)
-    ps_1d = np.asarray(case["ps"], dtype=np.float64)
-    t_col = np.asarray(case["t"], dtype=np.float64)
-    tw_pres = vn.temperature_pressures(t_col, ak, bk, ps_1d, [case["isotherm_temp_k"]])
-    np.testing.assert_allclose(
-        tw_pres[:, 0],
-        np.asarray(case["golden"]["ppltw_pres"], dtype=np.float64),
-        rtol=1e-10,
-        atol=1e-6,
-    )
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "pp_chain.rs mixes PPSTA_ICAO_ZP (VP00=101325 Pa, used by PPGEOP) with "
-        "PPSTA_ZP (VP00=100000 Pa, used by PPT/PPSTA/APACHE), causing ~3.4e-4 K "
-        "temperature departure vs official OpenIFS CY49R1 (sudefo_vv1.F90 VP00=101325 Pa)."
-    ),
-)
-def test_openifs_cy49r1_ppt_apache_vp00_strict_parity() -> None:
-    if not _has_native_backend():
-        pytest.skip("compiled fullpos._fullpos_rs extension not available")
-    import fullpos as fp
-    from fullpos import _vertical_native as vn
-
-    case = _load_vert_cases()["l31_columns"]
-    golden = case["golden"]
-    ak = np.asarray(case["ak"], dtype=np.float64)
-    bk = np.asarray(case["bk"], dtype=np.float64)
-    ps_1d = np.asarray(case["ps"], dtype=np.float64)
-    t_col = np.asarray(case["t"], dtype=np.float64)
-    u_col = np.asarray(case["u"], dtype=np.float64)
-    v_col = np.asarray(case["v"], dtype=np.float64)
-    q_col = np.asarray(case["q"], dtype=np.float64)
-    plevs = np.asarray(case["plevs_pa"], dtype=np.float64)
-    oro1_1d = np.asarray(case["orog_geopotential"], dtype=np.float64)
-    oro2_1d = np.asarray(case["target_orog_geopotential"], dtype=np.float64)
-
-    t_pp = vn.pressure_ppt(t_col, ak, bk, ps_1d, plevs)
-    np.testing.assert_allclose(t_pp, np.asarray(golden["ppt"], dtype=np.float64), rtol=1e-10, atol=1e-8)
-
-    t_ap, _, _, _ = fp.apache_pressure_interpolate(
-        t_col,
-        u_col,
-        v_col,
-        q_col,
-        ak,
-        bk,
-        ps_1d,
-        plevs,
-        target_ps=np.asarray(golden["fpps_ps2"], dtype=np.float64),
-        source_orography=oro1_1d,
-        target_orography=oro2_1d,
-        lescale=True,
-        pdpblc=17_500.0,
-    )
-    np.testing.assert_allclose(
-        t_ap, np.asarray(golden["apache"]["lescale_true"]["t"], dtype=np.float64), rtol=1e-10, atol=1e-8
-    )
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "streaming_remap.rs Ppgeop bottom-up sweep checks tp[cur] >= p_lo at exact full-level "
-        "pressure (10000.0 Pa == pf[5]), evaluating lower bracket [5,6] at zxx=1 instead of "
-        "ppflev.F90 upper bracket [4,5] at zxx=0 (up to 0.886 m2/s2 discrepancy vs pp_chain.rs)."
-    ),
-)
-def test_openifs_cy49r1_ppgeop_exact_level_streaming_parity() -> None:
-    if not _has_native_backend():
-        pytest.skip("compiled fullpos._fullpos_rs extension not available")
-    xr = pytest.importorskip("xarray")
-    pytest.importorskip("dask.array")
-    import fullpos as fp
-
-    case = _load_vert_cases()["l31_columns"]
-    ds, ds_lazy, ak, bk = _build_vertical_dataset(xr, case, np.dtype(np.float64))
-    z_mono, z_str = _diagnose_geopotential_pair(fp, ds, ds_lazy, ak, bk, list(case["plevs_pa"]))
-    np.testing.assert_allclose(z_str.values, z_mono.values, rtol=1e-10, atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])

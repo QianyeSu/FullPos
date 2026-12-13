@@ -303,6 +303,18 @@ impl HybridTopPrefix {
     }
 }
 
+/// Build hybrid layer coordinate differences `vdelb[k] = bk[k+1] - bk[k]` and `vc[k] = ak[k+1]*bk[k] - ak[k]*bk[k+1]`.
+pub(crate) fn build_vdelb_vc(ak: &[f64], bk: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let nlev = ak.len().saturating_sub(1);
+    let mut vdelb = vec![0.0_f64; nlev];
+    let mut vc = vec![0.0_f64; nlev];
+    for k in 0..nlev {
+        vdelb[k] = bk[k + 1] - bk[k];
+        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
+    }
+    (vdelb, vc)
+}
+
 /// Half-level and full-level pressures + `XYB` hydrostatic factors from OpenIFS CY49R1 `GPHPRE`.
 #[derive(Debug, Clone)]
 pub struct HalfFullPressures {
