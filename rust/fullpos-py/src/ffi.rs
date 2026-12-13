@@ -6,15 +6,128 @@
 
 use std::borrow::Cow;
 
+use fullpos_core::{FullposFloat, GaussianGridSpec};
 use numpy::ndarray::{Array2, Array3, ArrayD, IxDyn, ShapeBuilder};
 use numpy::{
     dtype, Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayDyn,
     PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
-    PyUntypedArray, PyUntypedArrayMethods,
+    PyReadwriteArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict};
+
+// ============================================================================
+// Float Element Trait & Precision Dispatch Macros
+// ============================================================================
+
+pub(crate) trait FfiFloat: Element + FullposFloat {
+    const DTYPE_NAME: &'static str;
+}
+
+impl FfiFloat for f32 {
+    const DTYPE_NAME: &'static str = "float32";
+}
+
+impl FfiFloat for f64 {
+    const DTYPE_NAME: &'static str = "float64";
+}
+
+macro_rules! dispatch_f32_f64 {
+    ($is_f32:expr, $($func:ident)::+, ($($arg:expr),* $(,)?)) => {
+        if $is_f32 {
+            $($func)::+::<f32>($($arg),*)
+        } else {
+            $($func)::+::<f64>($($arg),*)
+        }
+    };
+    ($is_f32:expr, with_dtype $($func:ident)::+, ($($arg:expr),* $(,)?)) => {
+        if $is_f32 {
+            $($func)::+::<f32>($($arg,)* "float32")
+        } else {
+            $($func)::+::<f64>($($arg,)* "float64")
+        }
+    };
+    ($is_f32:expr, |$T:ident| $body:expr) => {
+        if $is_f32 {
+            type $T = f32;
+            $body
+        } else {
+            type $T = f64;
+            $body
+        }
+    };
+    ($is_f32:expr, |$T:ident, $dt:ident| $body:expr) => {
+        if $is_f32 {
+            type $T = f32;
+            let $dt = "float32";
+            $body
+        } else {
+            type $T = f64;
+            let $dt = "float64";
+            $body
+        }
+    };
+}
+pub(crate) use dispatch_f32_f64;
+
+macro_rules! dispatch_float_vec {
+    ($py:expr, $slice:expr, |$s:ident| $kernel:expr) => {
+        match $slice {
+            $crate::ffi::FloatSlice::F32($s) => $crate::ffi::OwnedFloatVec::F32(
+                $crate::detach_scoped($py, || $kernel).map_err($crate::error_to_py)?,
+            ),
+            $crate::ffi::FloatSlice::F64($s) => $crate::ffi::OwnedFloatVec::F64(
+                $crate::detach_scoped($py, || $kernel).map_err($crate::error_to_py)?,
+            ),
+        }
+    };
+}
+pub(crate) use dispatch_float_vec;
+
+macro_rules! dispatch_float_2vec {
+    ($py:expr, $s1:expr, $s2:expr, |$a:ident, $b:ident| $kernel:expr) => {
+        match ($s1, $s2) {
+            ($crate::ffi::FloatSlice::F32($a), $crate::ffi::FloatSlice::F32($b)) => {
+                $crate::ffi::OwnedFloatVec::F32(
+                    $crate::detach_scoped($py, || $kernel).map_err($crate::error_to_py)?,
+                )
+            }
+            ($crate::ffi::FloatSlice::F64($a), $crate::ffi::FloatSlice::F64($b)) => {
+                $crate::ffi::OwnedFloatVec::F64(
+                    $crate::detach_scoped($py, || $kernel).map_err($crate::error_to_py)?,
+                )
+            }
+            _ => unreachable!("mismatched float buffer precision"),
+        }
+    };
+}
+pub(crate) use dispatch_float_2vec;
+
+macro_rules! dispatch_float_2pair {
+    ($py:expr, $s1:expr, $s2:expr, |$a:ident, $b:ident| $kernel:expr) => {
+        match ($s1, $s2) {
+            ($crate::ffi::FloatSlice::F32($a), $crate::ffi::FloatSlice::F32($b)) => {
+                let (o1, o2) =
+                    $crate::detach_scoped($py, || $kernel).map_err($crate::error_to_py)?;
+                (
+                    $crate::ffi::OwnedFloatVec::F32(o1),
+                    $crate::ffi::OwnedFloatVec::F32(o2),
+                )
+            }
+            ($crate::ffi::FloatSlice::F64($a), $crate::ffi::FloatSlice::F64($b)) => {
+                let (o1, o2) =
+                    $crate::detach_scoped($py, || $kernel).map_err($crate::error_to_py)?;
+                (
+                    $crate::ffi::OwnedFloatVec::F64(o1),
+                    $crate::ffi::OwnedFloatVec::F64(o2),
+                )
+            }
+            _ => unreachable!("mismatched float buffer precision"),
+        }
+    };
+}
+pub(crate) use dispatch_float_2pair;
 
 // ============================================================================
 // Buffer Abstractions (Zero-Copy C/F-Contiguous Borrow or Owned Fallback)
@@ -353,6 +466,11 @@ impl FloatBufND<'_> {
 #[inline(never)]
 pub(crate) fn value_err(msg: String) -> PyErr {
     PyValueError::new_err(msg)
+}
+
+#[inline(never)]
+pub(crate) fn len_mismatch_err(name: &str, actual: usize, expected: usize) -> PyErr {
+    PyValueError::new_err(format!("{name} has {actual} elements, expected {expected}"))
 }
 
 #[inline(never)]
@@ -1757,4 +1875,143 @@ pub(crate) fn into_pyarray_float_collapsed<'py>(
         OwnedFloatVec::F32(v) => into_pyarray_collapsed(py, v, is_3d, n_outer, n_inner),
         OwnedFloatVec::F64(v) => into_pyarray_collapsed(py, v, is_3d, n_outer, n_inner),
     }
+}
+
+// ============================================================================
+// Shared Promoted Helpers (Grid Specs, Writable Buffers, Direct Output Runners)
+// ============================================================================
+
+#[inline(never)]
+pub(crate) fn extract_opt_1d_f64<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    name: &str,
+) -> PyResult<Option<Buf1D<'py, f64>>> {
+    match obj.filter(|o| !o.is_none()) {
+        Some(o) => Ok(Some(borrow_1d::<f64>(py, o, name, "float64")?)),
+        None => Ok(None),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn extract_opt_float_1d<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    name: &str,
+    use_f32: bool,
+) -> PyResult<Option<FloatBuf1D<'py>>> {
+    match obj.filter(|o| !o.is_none()) {
+        Some(o) => Ok(Some(borrow_float_1d(py, o, name, use_f32)?)),
+        None => Ok(None),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn extract_grid_spec(
+    py: Python<'_>,
+    pl_obj: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<GaussianGridSpec> {
+    if let Ok(arr32) = pl_obj.cast::<PyArray1<i32>>() {
+        if arr32.is_c_contiguous() {
+            let ro = arr32.readonly();
+            let slice = ro
+                .as_slice()
+                .map_err(|e| PyValueError::new_err(format!("{name} must be contiguous: {e}")))?;
+            return GaussianGridSpec::from_nloen_i32(slice).map_err(crate::error_to_py);
+        }
+    }
+    let nloen = borrow_nonneg_usize_1d(py, pl_obj, name, false)?;
+    GaussianGridSpec::from_nloen(nloen).map_err(crate::error_to_py)
+}
+
+#[inline(never)]
+pub(crate) fn borrow_mut_c_array<'py, T: Element>(
+    out: &Bound<'py, PyAny>,
+    dtype_name: &str,
+    name: &str,
+    expected_len: usize,
+) -> PyResult<PyReadwriteArrayDyn<'py, T>> {
+    let arr = out.cast::<PyArrayDyn<T>>().map_err(|_| {
+        PyValueError::new_err(format!("{name} must be a {dtype_name} NumPy ndarray"))
+    })?;
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{name} buffer must be C-contiguous"
+        )));
+    }
+    let len = arr.len();
+    if len != expected_len {
+        return Err(len_mismatch_err(name, len, expected_len));
+    }
+    arr.try_readwrite().map_err(|e| {
+        PyValueError::new_err(format!("{name} buffer must be writable and unaliased: {e}"))
+    })
+}
+
+#[inline]
+fn alloc_c_1d_or_2d<'py, T: Element>(
+    py: Python<'py>,
+    ndim: usize,
+    nfld: usize,
+    out_cols: usize,
+) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
+    let out = if ndim == 1 {
+        PyArrayDyn::<T>::zeros(py, IxDyn(&[out_cols]), false)
+    } else {
+        PyArrayDyn::<T>::zeros(py, IxDyn(&[nfld, out_cols]), false)
+    };
+    if !out.is_c_contiguous() {
+        return Err(value_err("output buffer must be C-contiguous".to_string()));
+    }
+    Ok(out)
+}
+
+pub(crate) fn run_into_c_1d_or_2d<'py, T, F>(
+    py: Python<'py>,
+    ndim: usize,
+    nfld: usize,
+    out_cols: usize,
+    op: F,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    T: Element + FullposFloat,
+    F: FnOnce(&mut [T]) -> fullpos_core::Result<()> + Send,
+{
+    let out = alloc_c_1d_or_2d::<T>(py, ndim, nfld, out_cols)?;
+    {
+        let mut rw = out.readwrite();
+        let slice = rw
+            .as_slice_mut()
+            .map_err(|e| value_err(format!("output buffer error: {e}")))?;
+        crate::detach_scoped(py, || op(slice)).map_err(crate::error_to_py)?;
+    }
+    Ok(out.into_any())
+}
+
+pub(crate) fn run_into_c_pair_1d_or_2d<'py, T, F>(
+    py: Python<'py>,
+    ndim: usize,
+    nfld: usize,
+    out_cols: usize,
+    op: F,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>
+where
+    T: Element + FullposFloat,
+    F: FnOnce(&mut [T], &mut [T]) -> fullpos_core::Result<()> + Send,
+{
+    let out_a = alloc_c_1d_or_2d::<T>(py, ndim, nfld, out_cols)?;
+    let out_b = alloc_c_1d_or_2d::<T>(py, ndim, nfld, out_cols)?;
+    {
+        let mut rw_a = out_a.readwrite();
+        let mut rw_b = out_b.readwrite();
+        let slice_a = rw_a
+            .as_slice_mut()
+            .map_err(|e| value_err(format!("output buffer error: {e}")))?;
+        let slice_b = rw_b
+            .as_slice_mut()
+            .map_err(|e| value_err(format!("output buffer error: {e}")))?;
+        crate::detach_scoped(py, || op(slice_a, slice_b)).map_err(crate::error_to_py)?;
+    }
+    Ok((out_a.into_any(), out_b.into_any()))
 }
