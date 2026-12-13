@@ -70,6 +70,7 @@ STREAMING_CONTRACT_ALLOWLIST_RE = re.compile(
 )
 STREAMING_REQUIRE_VALUE_RE = re.compile(r"parity|streaming|chunk|budget|zarr|dask")
 METADATA_ATTR_ONLY_RE = re.compile(r"\.(?:shape|dtype|dims|ndim)\b")
+TEST_ISSUE_SUFFIX_RE = re.compile(r"^test_.*_[0-9]+\.py$")
 
 CPD_SKIP_DIRS = {"tests", "target", "extern", "archive"}
 PYTHON_TOKEN_RE = re.compile(
@@ -902,6 +903,23 @@ def scan_golden_fixtures(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_test_filename_issue_suffix(name: str) -> str | None:
+    """Flag test module names carrying an issue-number suffix such as test_*_99.py."""
+    if TEST_ISSUE_SUFFIX_RE.match(name):
+        return f"test filename must not end with an issue-number suffix: {name}"
+    return None
+
+
+def scan_test_filename_issue_suffixes(root: pathlib.Path) -> list[str]:
+    """Ensure tests/test_*.py filenames do not regress to _<issue>.py suffixes."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("tests",)):
+        msg = check_test_filename_issue_suffix(path.name)
+        if msg is not None:
+            errors.append(f"{msg} ({path.relative_to(root).as_posix()})")
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -911,6 +929,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_internal_lib_helper_names(root))
     errors.extend(scan_api_doc_coverage(root))
     errors.extend(scan_streaming_value_assertions(root))
+    errors.extend(scan_test_filename_issue_suffixes(root))
     errors.extend(scan_golden_fixtures(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
