@@ -10,6 +10,7 @@ from ..metadata import append_history
 
 if TYPE_CHECKING:
     import xarray as xr
+from ._hybrid import _find_wind_pair_names, _hybrid_aux_var_names
 from ._stream_dispatch import dispatch_scalar_interp, dispatch_wind_pair_interp
 from .constants import (
     ThermodynamicConstantsLike,
@@ -82,10 +83,12 @@ def interpolate_to_eta(
         tp_cache = _TargetPressureCache()
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if "u" in selected and "v" in selected:
+        wind_pair = _find_wind_pair_names(selected, used=used)
+        if wind_pair is not None:
+            u_cand, v_cand = wind_pair
             u_out, v_out = _interpolate_wind_pair(
-                values["u"],
-                values["v"],
+                values[u_cand],
+                values[v_cand],
                 request=request,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
@@ -93,9 +96,9 @@ def interpolate_to_eta(
                 constants=tc,
                 auto_stream=auto_stream,
             )
-            outputs["u"] = u_out
-            outputs["v"] = v_out
-            used.update(("u", "v"))
+            outputs[u_cand] = u_out
+            outputs[v_cand] = v_out
+            used.update((u_cand, v_cand))
         for name in selected:
             if name in used:
                 continue
@@ -146,8 +149,13 @@ def prepare_eta_request(
     reference, selected = _validate_eta_request(values, variables=variables, chunks=chunks)
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
-    ak, bk = _resolve_hybrid_coefficients(reference, hybrid_coefficients=hybrid_coefficients)
     expected_half_levels = reference.sizes[hybrid_dim] + 1
+    ak, bk = _resolve_hybrid_coefficients(
+        reference,
+        hybrid_coefficients=hybrid_coefficients,
+        dataset=values if is_dataset(values) else None,
+        expected_half_levels=expected_half_levels,
+    )
     ak, bk = _select_hybrid_coefficients_for_levels(
         reference,
         hybrid_dim=hybrid_dim,
@@ -165,7 +173,12 @@ def prepare_eta_request(
             "eta levels are FULLPOS integer model-level indexes and must be in "
             f"1..{reference.sizes[hybrid_dim]}"
         )
-    ps = _resolve_surface_pressure(reference, surface_pressure=surface_pressure)
+    ps = _resolve_surface_pressure(
+        reference,
+        surface_pressure=surface_pressure,
+        dataset=values if is_dataset(values) else None,
+        vertical_dim=hybrid_dim,
+    )
     return EtaRequest(
         levels=normalized_levels,
         hybrid_dim=hybrid_dim,
@@ -184,7 +197,17 @@ def _validate_eta_request(
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before native eta interpolation."""
     if is_dataset(values):
-        selected = [str(k) for k in values.data_vars] if variables is None else [str(v) for v in variables]
+        if variables is None:
+            aux_names = _hybrid_aux_var_names(values)
+            selected = [
+                str(k)
+                for k, da in values.data_vars.items()
+                if str(k) not in aux_names and _find_hybrid_dim(da) is not None
+            ]
+            if not selected:
+                selected = [str(k) for k in values.data_vars if str(k) not in aux_names]
+        else:
+            selected = [str(v) for v in variables]
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")

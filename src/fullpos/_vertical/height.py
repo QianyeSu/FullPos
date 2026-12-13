@@ -10,6 +10,7 @@ from ..metadata import append_history
 
 if TYPE_CHECKING:
     import xarray as xr
+from ._hybrid import _find_prognostic_var, _find_wind_pair_names
 from ._stream_dispatch import dispatch_scalar_interp, dispatch_wind_pair_interp
 from .common import build_vertical_coords
 from .constants import (
@@ -227,10 +228,12 @@ def _interpolate_to_height(
         tp_cache = _TargetPressureCache()
         outputs: dict[str, xr.DataArray] = {}
         used: set[str] = set()
-        if "u" in source_selected and "v" in source_selected:
+        wind_pair = _find_wind_pair_names(source_selected, used=used)
+        if wind_pair is not None:
+            u_cand, v_cand = wind_pair
             u_out, v_out = _interpolate_wind_pair(
-                values["u"],
-                values["v"],
+                values[u_cand],
+                values[v_cand],
                 request=request,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
@@ -238,9 +241,9 @@ def _interpolate_to_height(
                 constants=tc,
                 auto_stream=auto_stream,
             )
-            outputs["u"] = u_out
-            outputs["v"] = v_out
-            used.update(("u", "v"))
+            outputs[u_cand] = u_out
+            outputs[v_cand] = v_out
+            used.update((u_cand, v_cand))
 
         rh_interp_cache: xr.DataArray | None = None
         for name in selected:
@@ -464,8 +467,13 @@ def _prepare_height_request(
     )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
-    ak, bk = _resolve_hybrid_coefficients(reference, hybrid_coefficients=hybrid_coefficients)
     expected_half_levels = reference.sizes[hybrid_dim] + 1
+    ak, bk = _resolve_hybrid_coefficients(
+        reference,
+        hybrid_coefficients=hybrid_coefficients,
+        dataset=values if is_dataset(values) else None,
+        expected_half_levels=expected_half_levels,
+    )
     ak, bk = _select_hybrid_coefficients_for_levels(
         reference,
         hybrid_dim=hybrid_dim,
@@ -478,7 +486,12 @@ def _prepare_height_request(
             "hybrid coefficients do not match the input hybrid dimension: "
             f"expected {expected_half_levels} half levels, got {ak.size} A and {bk.size} B values"
         )
-    ps = _resolve_surface_pressure(reference, surface_pressure=surface_pressure)
+    ps = _resolve_surface_pressure(
+        reference,
+        surface_pressure=surface_pressure,
+        dataset=values if is_dataset(values) else None,
+        vertical_dim=hybrid_dim,
+    )
     temp = _resolve_temperature(values, reference, temperature=temperature, chunks=chunks)
     orog = _resolve_orography_geopotential(
         values,
@@ -516,13 +529,6 @@ def _validate_height_request(
 ) -> tuple[xr.DataArray, tuple[str, ...] | None]:
     """Validate xarray inputs before height-target pressure lookup."""
     if is_dataset(values):
-        if variables is None:
-            selected = [str(name) for name, obj in values.data_vars.items() if _find_hybrid_dim(obj) is not None]
-            if not selected:
-                raise ValueError("height-above-orography interpolation requires at least one hybrid-level variable")
-            for name in selected:
-                _validate_pressure_data_array(values[name], chunks=chunks, variable_name=name)
-            return values[selected[0]], tuple(selected)
         from .diagnostics import _split_dataset_variables
 
         reference, selected_tuple, _derived = _split_dataset_variables(
@@ -572,7 +578,7 @@ def _resolve_orography_geopotential(
     """Resolve the surface geopotential needed by native height targets."""
     if orography_geopotential is None:
         if is_dataset(values):
-            for name in ("orography_geopotential", "surface_geopotential", "z", "fis", "geopotential", "orog"):
+            for name in ("orography_geopotential", "surface_geopotential", "z", "fis", "phis", "PHIS", "geopotential", "orog"):
                 if name in values and _find_hybrid_dim(values[name]) is None:
                     orography_geopotential = values[name]
                     break
@@ -600,9 +606,10 @@ def _resolve_specific_humidity(
 ) -> xr.DataArray | None:
     """Resolve optional specific humidity for moist native height lookup."""
     if specific_humidity is None:
-        if is_dataset(values) and "q" in values and _find_hybrid_dim(values["q"]) is not None:
-            specific_humidity = values["q"]
-        elif is_dataarray(values) and str(values.name or "").lower() in {"q", "specific_humidity"}:
+        q_name = _find_prognostic_var(values, ("q", "Q", "hus", "specific_humidity"))
+        if q_name is not None:
+            specific_humidity = values[q_name]
+        elif is_dataarray(values) and str(values.name or "").lower() in {"q", "specific_humidity", "hus"}:
             specific_humidity = values
         else:
             return None

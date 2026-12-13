@@ -19,7 +19,7 @@ from ..grids import (
 )
 from ..metadata import append_history, resolve_source_grid
 from ..native import add_native_runtime_dir
-from ._hybrid import _is_lnsp_dataarray
+from ._hybrid import _hybrid_aux_var_names, _is_lnsp_dataarray
 from ._stream_dispatch import (
     build_vertical_operator_profile,
     dispatch_geopotential_interp,
@@ -1856,7 +1856,16 @@ def _split_dataset_variables(
 ) -> tuple[xr.DataArray, tuple[str, ...], set[str]]:
     """Separate hybrid source variables from on-demand derived POS variables (`z`, `gh`, `r`, `rh`)."""
     explicit_variables = variables is not None
-    selected = [str(k) for k in obj.data_vars] if variables is None else [str(v) for v in variables]
+    if variables is None:
+        aux_names = _hybrid_aux_var_names(obj)
+        non_aux = [str(k) for k in obj.data_vars if str(k) not in aux_names]
+        selected = (
+            non_aux
+            if any(_find_hybrid_dim(obj[k]) is not None for k in non_aux)
+            else [str(k) for k in obj.data_vars]
+        )
+    else:
+        selected = [str(v) for v in variables]
     if not selected:
         raise ValueError("variables must select at least one variable")
 
@@ -1888,7 +1897,7 @@ def _split_dataset_variables(
         # Only derived variables (e.g. variables=["z", "r"]) requested:
         # prefer hybrid 't'/'temperature', else fall back to any hybrid variable in the Dataset.
         ref_candidate: xr.DataArray | None = None
-        for cand_name in ("t", "temperature"):
+        for cand_name in ("t", "T", "temperature", "ta"):
             if cand_name in obj.data_vars and _find_hybrid_dim(obj[cand_name]) is not None:
                 ref_candidate = obj[cand_name]
                 break
@@ -1916,7 +1925,7 @@ def _resolve_derived_orography(
 ) -> xr.DataArray:
     """Resolve surface orography geopotential [m2 s-2] for derived `z`/`gh` via `PPGEOP`."""
     if orography_geopotential is None:
-        for candidate in ("orography_geopotential", "surface_geopotential", "z", "fis", "geopotential", "orog"):
+        for candidate in ("orography_geopotential", "surface_geopotential", "z", "fis", "phis", "PHIS", "geopotential", "orog"):
             if candidate in ds.data_vars and _find_hybrid_dim(ds[candidate]) is None:
                 orography_geopotential = ds[candidate]
                 break
@@ -1937,7 +1946,7 @@ def _resolve_derived_temperature(
 ) -> xr.DataArray:
     """Resolve hybrid temperature for derived `z`/`gh`/`r`/`rh`."""
     if temperature is None:
-        for candidate in ("t", "temperature"):
+        for candidate in ("t", "T", "temperature", "ta"):
             if candidate in ds.data_vars and _find_hybrid_dim(ds[candidate]) is not None:
                 temperature = ds[candidate]
                 break
@@ -1965,7 +1974,7 @@ def _resolve_derived_humidity(
 ) -> xr.DataArray | None:
     """Resolve hybrid specific humidity for derived `r`/`rh` (required) or moist `z`/`gh` (optional)."""
     if specific_humidity is None:
-        for candidate in ("q", "specific_humidity"):
+        for candidate in ("q", "Q", "specific_humidity", "hus"):
             if candidate in ds.data_vars:
                 cand = ds[candidate]
                 if cand.dims == reference.dims and cand.shape == reference.shape:

@@ -18,9 +18,14 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import add_native_runtime_dir
 from ._hybrid import (
-    _coefficients_from_grib_pv,
-    _is_lnsp_dataarray,
+    _HYBRID_DIM_CANDIDATES,
+    _dataset_has_hybrid_coeffs,
+    _find_hybrid_dim,
+    _find_surface_pressure_in_dataset,
+    _hybrid_aux_var_names,
+    _normalize_surface_pressure,
     _parse_hybrid_coeffs,
+    _resolve_hybrid_coeffs_from_context,
     _select_hybrid_subset,
 )
 from ._stream_dispatch import (
@@ -53,16 +58,13 @@ _METHOD_ALIASES: dict[str, tuple[str, int]] = {
 
 _VALID_OOB = frozenset({"renormalize", "nan", "clamp"})
 
-_VERTICAL_DIM_CANDIDATES = (
-    "hybrid",
-    "model_level",
-    "ml",
-    "level",
+_PRESSURE_DIM_CANDIDATES = (
     "pressure",
     "plev",
     "isobaricInPa",
     "isobaricInhPa",
 )
+_VERTICAL_DIM_CANDIDATES = (*_HYBRID_DIM_CANDIDATES, *_PRESSURE_DIM_CANDIDATES)
 
 
 def _native_remap_fn(name: str):
@@ -609,7 +611,10 @@ def _detect_vertical_dim(obj: xr.DataArray, explicit: str | None) -> str:
                 f"vertical_dim {explicit!r} not found in DataArray dimensions {obj.dims}"
             )
         return explicit
-    for candidate in _VERTICAL_DIM_CANDIDATES:
+    hdim = _find_hybrid_dim(obj)
+    if hdim is not None:
+        return hdim
+    for candidate in _PRESSURE_DIM_CANDIDATES:
         if candidate in obj.dims:
             return candidate
     raise ValueError(
@@ -635,9 +640,7 @@ def _normalize_da_surface_pressure(
             )
         return xr_mod.DataArray(arr, dims=other_dims)
 
-    if _is_lnsp_dataarray(ps):
-        ps = xr_mod.apply_ufunc(np.exp, ps)
-        ps.name = "sp"
+    ps = _normalize_surface_pressure(ps)
 
     if "time" in reference.dims and "time" not in ps.dims:
         raise ValueError("surface_pressure must include a time dimension when values has time")
@@ -1093,15 +1096,22 @@ def _remap_field(
 
     if is_ds:
         if variables is None:
+            aux_names = _hybrid_aux_var_names(values)
             if vertical_dim is not None:
                 selected = tuple(
-                    str(name) for name, da in values.data_vars.items() if vertical_dim in da.dims
+                    str(name)
+                    for name, da in values.data_vars.items()
+                    if str(name) not in aux_names and vertical_dim in da.dims
                 )
             else:
                 selected = tuple(
                     str(name)
                     for name, da in values.data_vars.items()
-                    if any(cand in da.dims for cand in _VERTICAL_DIM_CANDIDATES)
+                    if str(name) not in aux_names
+                    and (
+                        _find_hybrid_dim(da) is not None
+                        or any(cand in da.dims for cand in _PRESSURE_DIM_CANDIDATES)
+                    )
                 )
             if not selected:
                 raise ValueError(
@@ -1134,14 +1144,15 @@ def _remap_field(
                 )
 
     nlev = reference.sizes[vdim]
+    has_cf_hybrid = is_ds and _dataset_has_hybrid_coeffs(values) and _find_hybrid_dim(reference) == vdim
     use_src_hybrid = hybrid_coefficients is not None or (
-        source_half_pressures is None and "GRIB_pv" in reference.attrs
+        source_half_pressures is None and ("GRIB_pv" in reference.attrs or has_cf_hybrid)
     )
     if source_half_pressures is not None and hybrid_coefficients is not None:
         raise ValueError("specify either source_half_pressures or hybrid_coefficients, not both")
     if not use_src_hybrid and source_half_pressures is None:
         raise ValueError(
-            "either source_half_pressures, hybrid_coefficients, or GRIB_pv metadata must be provided"
+            "either source_half_pressures, hybrid_coefficients, GRIB_pv, or CF formula_terms metadata must be provided"
         )
 
     tgt_specs = sum(
@@ -1159,10 +1170,7 @@ def _remap_field(
         levels_arr = None
 
     if is_ds and surface_pressure is None and use_src_hybrid:
-        for sp_cand in ("sp", "lnsp"):
-            if sp_cand in values.data_vars and vdim not in values[sp_cand].dims:
-                surface_pressure = values[sp_cand]
-                break
+        surface_pressure = _find_surface_pressure_in_dataset(values, vertical_dim=vdim)
 
     ak_src: np.ndarray | None = None
     bk_src: np.ndarray | None = None
@@ -1173,10 +1181,14 @@ def _remap_field(
 
     if use_src_hybrid:
         src_mode = "hybrid"
-        if hybrid_coefficients is not None:
-            ak_src, bk_src = _parse_hybrid_coeffs(hybrid_coefficients)
-        else:
-            ak_src, bk_src = _coefficients_from_grib_pv(reference.attrs["GRIB_pv"])
+        resolved = _resolve_hybrid_coeffs_from_context(
+            reference,
+            hybrid_coefficients=hybrid_coefficients,
+            dataset=values if is_ds else None,
+            expected_half_levels=nlev + 1,
+        )
+        assert resolved is not None
+        ak_src, bk_src = resolved
         ak_src, bk_src = _select_hybrid_subset(
             reference, vertical_dim=vdim, ak=ak_src, bk=bk_src, expected_half=nlev + 1
         )

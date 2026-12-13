@@ -416,21 +416,23 @@ def _vertical_velocity_impl(
                 div = ds_ctx[cand]
                 break
         else:
-            if u is None and v is None and "u" in ds_ctx.data_vars and "v" in ds_ctx.data_vars:
-                u = ds_ctx["u"]
-                v = ds_ctx["v"]
+            u_ds = None if u is not None else next((ds_ctx[c] for c in ("u", "U", "ua") if c in ds_ctx.data_vars), None)
+            v_ds = None if v is not None else next((ds_ctx[c] for c in ("v", "V", "va") if c in ds_ctx.data_vars), None)
+            if u is None and v is None and u_ds is not None and v_ds is not None:
+                u = u_ds
+                v = v_ds
                 div = None
             else:
                 raise KeyError(
                     "Dataset must contain divergence ('div'/'divergence'/'d') or ('u', 'v')"
                 )
         if temperature is None:
-            for cand in ("temperature", "t"):
+            for cand in ("temperature", "t", "T", "ta"):
                 if cand in ds_ctx.data_vars:
                     temperature = ds_ctx[cand]
                     break
         if specific_humidity is None:
-            for cand in ("specific_humidity", "q"):
+            for cand in ("specific_humidity", "q", "Q", "hus"):
                 if cand in ds_ctx.data_vars:
                     specific_humidity = ds_ctx[cand]
                     break

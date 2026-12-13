@@ -21,7 +21,13 @@ from ..native import add_native_runtime_dir
 from ._hybrid import (
     _coefficients_from_grib_pv,
     _coefficients_from_source,
+    _find_hybrid_dim,
+    _find_surface_pressure_in_dataset,
+    _find_wind_pair_names,
     _normalize_surface_pressure,
+    _pressure_unit_scale_to_pa,
+    _resolve_core_tuvq_names,
+    _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
 from ._stream_dispatch import (
@@ -175,9 +181,10 @@ def interpolate_to_pressure(
                 obj for obj in values.data_vars.values() if _find_hybrid_dim(obj) is not None
             )
 
+        t_name, _u_name, _v_name, q_name = _resolve_core_tuvq_names(values, hybrid_dim=request.hybrid_dim)
         has_orography_diff = source_orography is not None or target_orography is not None
         if (lescale or has_orography_diff) and not _can_use_apache_coupled(values, source_selected):
-            if has_orography_diff and "t" in values.data_vars:
+            if has_orography_diff and t_name is not None:
                 pass
             else:
                 raise ValueError(
@@ -208,10 +215,10 @@ def interpolate_to_pressure(
                 request.surface_pressure,
                 target_surface_pressure=target_surface_pressure,
             )
-        elif oro1_da is not None and oro2_da is not None and "t" in values.data_vars:
+        elif oro1_da is not None and oro2_da is not None and t_name is not None:
             target_ps = _compute_fpps_target_ps_da(
-                t_da=values["t"],
-                q_da=values["q"] if "q" in values.data_vars else None,
+                t_da=values[t_name],
+                q_da=values[q_name] if q_name is not None else None,
                 request_ak=request.ak,
                 request_bk=request.bk,
                 hybrid_dim=request.hybrid_dim,
@@ -244,7 +251,7 @@ def interpolate_to_pressure(
                 if name in apache_outputs:
                     outputs[name] = apache_outputs[name]
                     used.add(name)
-        elif has_orography_diff and "t" in values.data_vars:
+        elif has_orography_diff and t_name is not None:
             apache_outputs = _interpolate_pressure_coupled(
                 values,
                 selected=source_selected,
@@ -263,18 +270,20 @@ def interpolate_to_pressure(
                 if name in apache_outputs:
                     outputs[name] = apache_outputs[name]
                     used.add(name)
-        if "u" in source_selected and "v" in source_selected and not {"u", "v"}.issubset(used):
+        wind_pair = _find_wind_pair_names(source_selected, used=used)
+        if wind_pair is not None:
+            u_cand, v_cand = wind_pair
             u_out, v_out = _interpolate_wind_pair(
-                values["u"],
-                values["v"],
+                values[u_cand],
+                values[v_cand],
                 request=request,
                 chunks=chunks,
                 keep_attrs=keep_attrs,
                 auto_stream=auto_stream,
             )
-            outputs["u"] = u_out
-            outputs["v"] = v_out
-            used.update(("u", "v"))
+            outputs[u_cand] = u_out
+            outputs[v_cand] = v_out
+            used.update((u_cand, v_cand))
 
         rh_interp_cache: xr.DataArray | None = None
         for name in selected:
@@ -407,8 +416,11 @@ def pressure_capabilities() -> dict[str, str]:
 
 def _can_use_apache_coupled(obj: xr.Dataset, selected: tuple[str, ...]) -> bool:
     """Check whether the selected Dataset variables can use native APACHE."""
-    required = {"t", "u", "v", "q"}
-    return required.issubset(obj.data_vars) and any(name in required for name in selected)
+    t_n, u_n, v_n, q_n = _resolve_core_tuvq_names(obj)
+    if t_n is None or u_n is None or v_n is None or q_n is None:
+        return False
+    required = {t_n, u_n, v_n, q_n}
+    return any(name in required for name in selected)
 
 
 def _detect_apache_work_dtype(obj: xr.Dataset, names: list[str]) -> np.dtype:
@@ -436,26 +448,29 @@ def _interpolate_pressure_coupled(
     """Run native FULLPOS APACHE pressure interpolation for core fields and passive tracers."""
     _vertical_native = _get_vertical_native()
 
-    t = obj["t"]
+    t_n, u_n, v_n, q_n = _resolve_core_tuvq_names(obj, hybrid_dim=request.hybrid_dim)
+    assert t_n is not None
+    t = obj[t_n]
     if require_all_core:
+        assert u_n is not None and v_n is not None and q_n is not None
         has_uv = True
         has_q = True
-        for name in ("u", "v", "q"):
+        for name in (u_n, v_n, q_n):
             candidate = obj[name]
             if t.dims != candidate.dims or t.shape != candidate.shape:
                 raise ValueError(
-                    f"t and {name} variables must have matching dimensions and shapes for FULLPOS APACHE"
+                    f"{t_n} and {name} variables must have matching dimensions and shapes for FULLPOS APACHE"
                 )
             _validate_same_coords(t, candidate)
     else:
         has_uv = (
-            "u" in obj.data_vars
-            and "v" in obj.data_vars
-            and ("u" in selected or "v" in selected)
+            u_n is not None
+            and v_n is not None
+            and (u_n in selected or v_n in selected)
         )
-        has_q = "q" in obj.data_vars and "q" in selected
+        has_q = q_n is not None and q_n in selected
 
-    core = {"t"} | ({"u", "v"} if has_uv else set()) | ({"q"} if has_q else set())
+    core = {t_n} | ({u_n, v_n} if has_uv and u_n is not None and v_n is not None else set()) | ({q_n} if has_q and q_n is not None else set())
     tracer_names = [
         name
         for name in selected
@@ -465,9 +480,9 @@ def _interpolate_pressure_coupled(
         and obj[name].dims == t.dims
     ]
     out_names = (
-        ["t"]
-        + (["u", "v"] if has_uv else [])
-        + (["q"] if has_q else [])
+        [t_n]
+        + ([u_n, v_n] if has_uv and u_n is not None and v_n is not None else [])
+        + ([q_n] if has_q and q_n is not None else [])
         + tracer_names
     )
     work_dtype = _detect_apache_work_dtype(obj, out_names)
@@ -534,29 +549,29 @@ def _interpolate_pressure_coupled(
             ps_flat,
             u=(
                 _flatten_hybrid_columns(
-                    obj["u"].isel(selection) if selection else obj["u"],
+                    obj[u_n].isel(selection) if selection else obj[u_n],
                     hybrid_dim,
                     dtype=work_dtype,
                 )
-                if has_uv
+                if has_uv and u_n is not None
                 else None
             ),
             v=(
                 _flatten_hybrid_columns(
-                    obj["v"].isel(selection) if selection else obj["v"],
+                    obj[v_n].isel(selection) if selection else obj[v_n],
                     hybrid_dim,
                     dtype=work_dtype,
                 )
-                if has_uv
+                if has_uv and v_n is not None
                 else None
             ),
             q=(
                 _flatten_hybrid_columns(
-                    obj["q"].isel(selection) if selection else obj["q"],
+                    obj[q_n].isel(selection) if selection else obj[q_n],
                     hybrid_dim,
                     dtype=work_dtype,
                 )
-                if has_q
+                if has_q and q_n is not None
                 else None
             ),
             tracers=(
@@ -579,11 +594,11 @@ def _interpolate_pressure_coupled(
             use_ctstar=use_ctstar,
             constants=constants,
         )
-        pairs: list[tuple[str, np.ndarray]] = [("t", nt)]
-        if has_uv and nu is not None and nv is not None:
-            pairs.extend([("u", nu), ("v", nv)])
-        if has_q and nq is not None:
-            pairs.append(("q", nq))
+        pairs: list[tuple[str, np.ndarray]] = [(t_n, nt)]
+        if has_uv and nu is not None and nv is not None and u_n is not None and v_n is not None:
+            pairs.extend([(u_n, nu), (v_n, nv)])
+        if has_q and nq is not None and q_n is not None:
+            pairs.append((q_n, nq))
         pairs.extend(zip(tracer_names, ntrs))
         if single_chunk:
             for name, native_arr in pairs:
@@ -1096,11 +1111,13 @@ def prepare_pressure_request(
     )
     hybrid_dim = _find_hybrid_dim(reference)
     assert hybrid_dim is not None
+    expected_half_levels = reference.sizes[hybrid_dim] + 1
     ak, bk = _resolve_hybrid_coefficients(
         reference,
         hybrid_coefficients=hybrid_coefficients,
+        dataset=values if is_dataset(values) else None,
+        expected_half_levels=expected_half_levels,
     )
-    expected_half_levels = reference.sizes[hybrid_dim] + 1
     ak, bk = _select_hybrid_coefficients_for_levels(
         reference,
         hybrid_dim=hybrid_dim,
@@ -1113,7 +1130,12 @@ def prepare_pressure_request(
             "hybrid coefficients do not match the input hybrid dimension: "
             f"expected {expected_half_levels} half levels, got {ak.size} A and {bk.size} B values"
         )
-    ps = _resolve_surface_pressure(reference, surface_pressure=surface_pressure)
+    ps = _resolve_surface_pressure(
+        reference,
+        surface_pressure=surface_pressure,
+        dataset=values if is_dataset(values) else None,
+        vertical_dim=hybrid_dim,
+    )
     return PressureRequest(
         levels=normalized_levels,
         hybrid_dim=hybrid_dim,
@@ -1213,27 +1235,24 @@ def _validate_pressure_data_array(
         raise ValueError(f"{label} does not have a supported hybrid/model-level dimension")
 
 
-def _find_hybrid_dim(obj: xr.DataArray) -> str | None:
-    """Locate the hybrid/model-level dimension used by native FULLPOS."""
-    for dim in ("hybrid", "level", "model_level", "ml"):
-        if dim in obj.dims:
-            return dim
-    return None
-
-
 def _resolve_hybrid_coefficients(
     obj: xr.DataArray,
     *,
     hybrid_coefficients,
+    dataset=None,
+    expected_half_levels: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Resolve hybrid A/B coefficients from explicit input or GRIB metadata."""
-    if hybrid_coefficients is not None:
-        return _coefficients_from_source(hybrid_coefficients)
-    pv = obj.attrs.get("GRIB_pv")
-    if pv is not None:
-        return _coefficients_from_grib_pv(pv)
+    """Resolve hybrid A/B coefficients [Pa, 1] from explicit input, GRIB metadata, or CF Dataset."""
+    resolved = _resolve_hybrid_coeffs_from_context(
+        obj,
+        hybrid_coefficients=hybrid_coefficients,
+        dataset=dataset,
+        expected_half_levels=expected_half_levels,
+    )
+    if resolved is not None:
+        return resolved
     raise ValueError(
-        "hybrid coefficients are required; pass hybrid_coefficients=... or use a GRIB-backed field with GRIB_pv metadata"
+        "hybrid coefficients are required; pass hybrid_coefficients=... or use a GRIB-backed / CF hybrid Dataset"
     )
 
 
@@ -1256,10 +1275,9 @@ def _midlevel_coefficients_from_half_levels(
 
 def _infer_reference_pressure_from_ak(ak: np.ndarray, *, units: str | None = None) -> float:
     """Infer whether hybrid A coefficients use normalized or pressure units."""
-    if units is not None:
-        normalized = units.strip().lower()
-        if normalized in {"pa", "pascal", "pascals"}:
-            return 1.0
+    scale = _pressure_unit_scale_to_pa(units)
+    if scale is not None:
+        return 1.0 if scale == 1.0 else scale
     ak = np.asarray(ak, dtype=np.float64).reshape(-1)
     if ak.size and float(np.nanmax(np.abs(ak))) > 10.0:
         return 1.0
@@ -1270,9 +1288,13 @@ def _resolve_surface_pressure(
     reference: xr.DataArray,
     *,
     surface_pressure,
+    dataset=None,
+    vertical_dim: str | None = None,
 ) -> xr.DataArray:
     """Resolve the surface-pressure field required by native interpolation."""
     ps = surface_pressure
+    if ps is None and dataset is not None and is_dataset(dataset):
+        ps = _find_surface_pressure_in_dataset(dataset, vertical_dim=vertical_dim)
     if ps is None:
         raise ValueError(
             "surface_pressure is required for pressure interpolation; pass sp/lnsp as an xarray.DataArray"
