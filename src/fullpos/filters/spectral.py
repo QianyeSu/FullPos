@@ -43,6 +43,7 @@ from ..metadata import (
     resolve_source_grid,
 )
 from ..native import add_native_runtime_dir
+from ..spectral import _slice_batch_contiguous
 from .core import SpectralFilter
 from .profiles import (
     cesaro_filter_profile,
@@ -217,33 +218,6 @@ def _resolve_grid_filter_chunk_size(
     return max(1, int(nfields)) if nfields <= 1 else eff
 
 
-def _extract_grid_slab_2d(
-    arr: np.ndarray,
-    start: int,
-    stop: int,
-    *,
-    lead_shape: tuple[int, ...],
-    horiz_shape: tuple[int, ...],
-    npoints: int,
-    work_dtype: np.dtype[Any],
-) -> np.ndarray:
-    if not lead_shape:
-        c = arr if (arr.dtype == work_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=work_dtype)
-        return c.reshape((1, npoints))
-    if len(lead_shape) == 1:
-        sl = arr[start:stop]
-        c = sl if (sl.dtype == work_dtype and sl.flags.c_contiguous) else np.ascontiguousarray(sl, dtype=work_dtype)
-        return c.reshape((-1, npoints))
-    if arr.flags.c_contiguous:
-        sl = arr.reshape((-1, npoints))[start:stop]
-        return sl if sl.dtype == work_dtype else np.ascontiguousarray(sl, dtype=work_dtype)
-    cnt = stop - start
-    buf = np.empty((cnt, *horiz_shape), dtype=work_dtype)
-    for idx_i, flat_idx in enumerate(range(start, stop)):
-        buf[idx_i] = arr[np.unravel_index(flat_idx, lead_shape)]
-    return buf.reshape((cnt, npoints))
-
-
 def _run_fused_grid_slabs(
     arr_moved: np.ndarray,
     *,
@@ -263,14 +237,8 @@ def _run_fused_grid_slabs(
     slab_k = nfields if nfields <= 1 else min(nfields, eff_chunk_size)
 
     if nfields <= slab_k:
-        slab_in = _extract_grid_slab_2d(
-            arr_moved,
-            0,
-            nfields,
-            lead_shape=lead_shape,
-            horiz_shape=horiz_shape,
-            npoints=npoints,
-            work_dtype=work_dtype,
+        slab_in = _slice_batch_contiguous(
+            arr_moved, lead_shape, 0, nfields, work_dtype, flatten_tail=True
         )
         _validate_grid_batch(slab_in, grid, missing_policy=missing_policy)
         out_chunk = np.asarray(kernel_fn(slab_in, 0, nfields), dtype=work_dtype)
@@ -279,14 +247,8 @@ def _run_fused_grid_slabs(
     out = np.empty(lead_shape + horiz_shape, dtype=work_dtype)
     out_flat = out.reshape((nfields, npoints))
     for start, stop in _chunk_slices(nfields, slab_k):
-        slab_in = _extract_grid_slab_2d(
-            arr_moved,
-            start,
-            stop,
-            lead_shape=lead_shape,
-            horiz_shape=horiz_shape,
-            npoints=npoints,
-            work_dtype=work_dtype,
+        slab_in = _slice_batch_contiguous(
+            arr_moved, lead_shape, start, stop, work_dtype, flatten_tail=True
         )
         _validate_grid_batch(slab_in, grid, missing_policy=missing_policy)
         out_flat[start:stop] = np.asarray(kernel_fn(slab_in, start, stop), dtype=work_dtype)
@@ -768,6 +730,52 @@ def generic_spectral_filter(
     )
 
 
+def _run_level_specific_outer_batch(
+    arr_moved: np.ndarray,
+    *,
+    outer_shape: tuple[int, ...],
+    nlevels: int,
+    expected_shape: tuple[int, ...],
+    work_dtype: np.dtype[Any],
+    source_grid: GaussianGrid,
+    resolved_ntrunc: int,
+    prof_2d: np.ndarray,
+    eff_chunk_size: int,
+    missing_policy: str,
+    num_threads: int | None,
+) -> np.ndarray:
+    n_outer = int(np.prod(outer_shape, dtype=np.int64)) if outer_shape else 1
+    with scoped_threads(num_threads):
+        if n_outer == 1:
+            slice_in = arr_moved if not outer_shape else arr_moved[(0,) * len(outer_shape)]
+            out_lvl = _fused_diagonal_chunks(
+                slice_in,
+                lead_shape=(nlevels,),
+                horiz_shape=expected_shape,
+                grid=source_grid,
+                ntrunc=resolved_ntrunc,
+                weights=prof_2d,
+                eff_chunk_size=eff_chunk_size,
+                missing_policy=missing_policy,
+            )
+            return out_lvl.reshape(outer_shape + (nlevels,) + expected_shape)
+
+        out_buf = np.empty((n_outer, nlevels, *expected_shape), dtype=work_dtype)
+        for outer_idx in range(n_outer):
+            idx_tup = np.unravel_index(outer_idx, outer_shape)
+            out_buf[outer_idx] = _fused_diagonal_chunks(
+                arr_moved[idx_tup],
+                lead_shape=(nlevels,),
+                horiz_shape=expected_shape,
+                grid=source_grid,
+                ntrunc=resolved_ntrunc,
+                weights=prof_2d,
+                eff_chunk_size=eff_chunk_size,
+                missing_policy=missing_policy,
+            )
+        return out_buf.reshape(outer_shape + (nlevels,) + expected_shape)
+
+
 @overload
 def level_specific_spectral_filter(
     values: xr.DataArray,
@@ -1022,38 +1030,20 @@ def level_specific_spectral_filter(
         def _lvl_block(blk: np.ndarray) -> np.ndarray:
             arr_b = np.asarray(blk)
             lead_b = arr_b.shape[: arr_b.ndim - n_tail]
-            n_out_b = int(np.prod(lead_b, dtype=np.int64)) if lead_b else 1
             lvl_b = arr_b.shape[len(lead_b)]
-            with scoped_threads(num_threads):
-                if n_out_b == 1:
-                    slice_b = arr_b[0] if lead_b else arr_b
-                    if len(lead_b) > 1:
-                        slice_b = arr_b.reshape((lvl_b, *expected_shape))
-                    out_b = _fused_diagonal_chunks(
-                        slice_b,
-                        lead_shape=(lvl_b,),
-                        horiz_shape=expected_shape,
-                        grid=source_grid,
-                        ntrunc=resolved_ntrunc,
-                        weights=prof_2d,
-                        eff_chunk_size=eff_chunk_size,
-                        missing_policy=missing_policy,
-                    )
-                    return out_b.reshape(lead_b + (lvl_b,) + expected_shape)
-                out_buf_b = np.empty((n_out_b, lvl_b, *expected_shape), dtype=work_dtype)
-                for outer_idx in range(n_out_b):
-                    idx_tup = np.unravel_index(outer_idx, lead_b)
-                    out_buf_b[outer_idx] = _fused_diagonal_chunks(
-                        arr_b[idx_tup],
-                        lead_shape=(lvl_b,),
-                        horiz_shape=expected_shape,
-                        grid=source_grid,
-                        ntrunc=resolved_ntrunc,
-                        weights=prof_2d,
-                        eff_chunk_size=eff_chunk_size,
-                        missing_policy=missing_policy,
-                    )
-                return out_buf_b.reshape(lead_b + (lvl_b,) + expected_shape)
+            return _run_level_specific_outer_batch(
+                arr_b,
+                outer_shape=lead_b,
+                nlevels=lvl_b,
+                expected_shape=expected_shape,
+                work_dtype=work_dtype,
+                source_grid=source_grid,
+                resolved_ntrunc=resolved_ntrunc,
+                prof_2d=prof_2d,
+                eff_chunk_size=eff_chunk_size,
+                missing_policy=missing_policy,
+                num_threads=num_threads,
+            )
 
         mapped = _lazy_map_tail(moved_d, n_tail=n_tail, block_fn=_lvl_block, out_dtype=work_dtype)
         if perm == tuple(range(values.ndim)):
@@ -1070,39 +1060,21 @@ def level_specific_spectral_filter(
         inv_perm = tuple(int(v) for v in np.argsort(perm))
 
     outer_shape = moved.shape[: len(other_axes)]
-    n_outer = int(np.prod(outer_shape, dtype=np.int64)) if outer_shape else 1
-
-    with scoped_threads(num_threads):
-        if n_outer == 1:
-            slice_in = moved if not outer_shape else moved[(0,) * len(outer_shape)]
-            out_lvl = _fused_diagonal_chunks(
-                slice_in,
-                lead_shape=(nlevels,),
-                horiz_shape=expected_shape,
-                grid=source_grid,
-                ntrunc=resolved_ntrunc,
-                weights=prof_2d,
-                eff_chunk_size=eff_chunk_size,
-                missing_policy=missing_policy,
-            )
-            result = out_lvl.reshape(outer_shape + (nlevels,) + expected_shape)
-        else:
-            # Process each outer batch slice with the shared `(nlevels, ntrunc + 1)` profile table
-            # without forcing a full-4D contiguous transpose copy beforehand.
-            out_buf = np.empty((n_outer, nlevels, *expected_shape), dtype=work_dtype)
-            for outer_idx in range(n_outer):
-                idx_tup = np.unravel_index(outer_idx, outer_shape)
-                out_buf[outer_idx] = _fused_diagonal_chunks(
-                    moved[idx_tup],
-                    lead_shape=(nlevels,),
-                    horiz_shape=expected_shape,
-                    grid=source_grid,
-                    ntrunc=resolved_ntrunc,
-                    weights=prof_2d,
-                    eff_chunk_size=eff_chunk_size,
-                    missing_policy=missing_policy,
-                )
-            result = out_buf.reshape(outer_shape + (nlevels,) + expected_shape)
+    # Process each outer batch slice with the shared `(nlevels, ntrunc + 1)` profile table
+    # without forcing a full-4D contiguous transpose copy beforehand.
+    result = _run_level_specific_outer_batch(
+        moved,
+        outer_shape=outer_shape,
+        nlevels=nlevels,
+        expected_shape=expected_shape,
+        work_dtype=work_dtype,
+        source_grid=source_grid,
+        resolved_ntrunc=resolved_ntrunc,
+        prof_2d=prof_2d,
+        eff_chunk_size=eff_chunk_size,
+        missing_policy=missing_policy,
+        num_threads=num_threads,
+    )
 
     if inv_perm is not None:
         result = np.transpose(result, inv_perm)
@@ -1337,6 +1309,29 @@ def build_stretched_filter_matrix(
     )
 
 
+def _resolve_spectral_axis(ndim: int, axis: int | tuple[int, ...]) -> int:
+    if ndim == 0:
+        raise ValueError("coefficients must have at least one dimension")
+    if isinstance(axis, tuple):
+        raise ValueError("spectral axis must be an integer")
+    coeff_axis = int(axis) + ndim if int(axis) < 0 else int(axis)
+    if coeff_axis < 0 or coeff_axis >= ndim:
+        raise ValueError("axis is out of bounds")
+    return coeff_axis
+
+
+def _unpack_stretched_filter_matrix(
+    filter_matrix: StretchedSpectralFilter | dict,
+) -> tuple[np.ndarray, int]:
+    if isinstance(filter_matrix, StretchedSpectralFilter):
+        return filter_matrix.packed_matrix, filter_matrix.nsmax
+    if isinstance(filter_matrix, dict):
+        return np.ascontiguousarray(filter_matrix["packed_matrix"], dtype=np.float64), int(
+            filter_matrix["nsmax"]
+        )
+    raise TypeError("filter_matrix must be a StretchedSpectralFilter or dict")
+
+
 def apply_stretched_filter(
     values,
     filter_matrix: StretchedSpectralFilter | dict | None = None,
@@ -1368,15 +1363,7 @@ def apply_stretched_filter(
 
     if grid is None:
         # Spectral-space application (`SPOS`).
-        if values.ndim == 0:
-            raise ValueError("coefficients must have at least one dimension")
-        if isinstance(axis, tuple):
-            raise ValueError("spectral axis must be an integer")
-        coeff_axis = int(axis)
-        if coeff_axis < 0:
-            coeff_axis += values.ndim
-        if coeff_axis < 0 or coeff_axis >= values.ndim:
-            raise ValueError("axis is out of bounds")
+        coeff_axis = _resolve_spectral_axis(values.ndim, axis)
         nspec2 = values.shape[coeff_axis]
         inferred_nsmax = infer_ntrunc_from_nspec2(nspec2)
 
@@ -1397,16 +1384,9 @@ def apply_stretched_filter(
                 max_deviation=max_deviation,
                 num_threads=num_threads,
             )
-            packed = filt.packed_matrix
-            mat_nsmax = filt.nsmax
-        elif isinstance(filter_matrix, StretchedSpectralFilter):
-            packed = filter_matrix.packed_matrix
-            mat_nsmax = filter_matrix.nsmax
-        elif isinstance(filter_matrix, dict):
-            packed = np.ascontiguousarray(filter_matrix["packed_matrix"], dtype=np.float64)
-            mat_nsmax = int(filter_matrix["nsmax"])
+            packed, mat_nsmax = filt.packed_matrix, filt.nsmax
         else:
-            raise TypeError("filter_matrix must be a StretchedSpectralFilter or dict")
+            packed, mat_nsmax = _unpack_stretched_filter_matrix(filter_matrix)
 
         if mat_nsmax != inferred_nsmax:
             raise ValueError(
@@ -1432,14 +1412,7 @@ def apply_stretched_filter(
     expected_shape = _horizontal_shape(source_grid)
 
     if filter_matrix is not None:
-        if isinstance(filter_matrix, StretchedSpectralFilter):
-            packed_g = filter_matrix.packed_matrix
-            mat_nsmax_g = filter_matrix.nsmax
-        elif isinstance(filter_matrix, dict):
-            packed_g = np.ascontiguousarray(filter_matrix["packed_matrix"], dtype=np.float64)
-            mat_nsmax_g = int(filter_matrix["nsmax"])
-        else:
-            raise TypeError("filter_matrix must be a StretchedSpectralFilter or dict")
+        packed_g, mat_nsmax_g = _unpack_stretched_filter_matrix(filter_matrix)
         resolved_nsmax_g = _default_ntrunc(source_grid, mat_nsmax_g)
         extra_bytes = int(packed_g.nbytes)
 
@@ -1514,13 +1487,7 @@ def filter_spectral_coefficients(
 ) -> np.ndarray:
     """Apply a FULLPOS-style profile directly to ECTRANS spectral coefficients."""
     arr = np.asarray(coefficients)
-    if arr.ndim == 0:
-        raise ValueError("coefficients must have at least one dimension")
-    coeff_axis = int(axis)
-    if coeff_axis < 0:
-        coeff_axis += arr.ndim
-    if coeff_axis < 0 or coeff_axis >= arr.ndim:
-        raise ValueError("axis is out of bounds")
+    coeff_axis = _resolve_spectral_axis(arr.ndim, axis)
     nspec2 = arr.shape[coeff_axis]
     resolved_ntrunc = infer_ntrunc_from_nspec2(nspec2) if ntrunc is None else int(ntrunc)
     expected = (resolved_ntrunc + 1) * (resolved_ntrunc + 2)
@@ -1665,13 +1632,7 @@ def _filter_spectral_coeffs_array(
     op_name: str = "spectral_filter_coefficients",
     fixed_table_bytes: int = 0,
 ):
-    if values_or_coeffs.ndim == 0:
-        raise ValueError("coefficients must have at least one dimension")
-    if isinstance(axis, tuple):
-        raise ValueError("spectral axis must be an integer")
-    coeff_axis = int(axis) + values_or_coeffs.ndim if int(axis) < 0 else int(axis)
-    if coeff_axis < 0 or coeff_axis >= values_or_coeffs.ndim:
-        raise ValueError("axis is out of bounds")
+    coeff_axis = _resolve_spectral_axis(values_or_coeffs.ndim, axis)
     nspec2 = values_or_coeffs.shape[coeff_axis]
     resolved_ntrunc = infer_ntrunc_from_nspec2(nspec2) if ntrunc is None else int(ntrunc)
     expected = (resolved_ntrunc + 1) * (resolved_ntrunc + 2)
@@ -1718,27 +1679,15 @@ def _filter_spectral_coeffs_array(
                 )
                 out_c = kernel_fn(c_in)
                 return np.asarray(out_c, dtype=work_dtype)
-            c_in = _extract_grid_slab_2d(
-                arr_moved,
-                0,
-                c_nfields,
-                lead_shape=arr_lead,
-                horiz_shape=(nspec2,),
-                npoints=nspec2,
-                work_dtype=work_dtype,
+            c_in = _slice_batch_contiguous(
+                arr_moved, arr_lead, 0, c_nfields, work_dtype, flatten_tail=True
             )
             return np.asarray(kernel_fn(c_in), dtype=work_dtype).reshape(arr_lead + (nspec2,))
         out = np.empty(arr_lead + (nspec2,), dtype=work_dtype)
         out_flat = out.reshape((c_nfields, nspec2))
         for start, stop in _chunk_slices(c_nfields, slab_k):
-            c_in = _extract_grid_slab_2d(
-                arr_moved,
-                start,
-                stop,
-                lead_shape=arr_lead,
-                horiz_shape=(nspec2,),
-                npoints=nspec2,
-                work_dtype=work_dtype,
+            c_in = _slice_batch_contiguous(
+                arr_moved, arr_lead, start, stop, work_dtype, flatten_tail=True
             )
             out_flat[start:stop] = np.asarray(kernel_fn(c_in), dtype=work_dtype)
         return out
@@ -1821,6 +1770,24 @@ def _filter_grid_array(
     if inv_perm is not None:
         result = np.transpose(result, inv_perm)
     return result
+
+
+def _wrap_da_same_dims(
+    template: xr.DataArray,
+    data: Any,
+    *,
+    keep_attrs: bool,
+    history_msg: str,
+) -> xr.DataArray:
+    xr = import_xarray()
+    attrs = append_history(dict(template.attrs), history_msg) if keep_attrs else {}
+    return xr.DataArray(
+        data,
+        dims=template.dims,
+        coords=template.coords,
+        name=template.name,
+        attrs=attrs,
+    )
 
 
 @overload
@@ -1909,16 +1876,11 @@ def cesaro_summation_filter(
             missing_policy=missing_policy,
             num_threads=num_threads,
         )
-        xr = import_xarray()
-        attrs = dict(values_or_coeffs.attrs) if keep_attrs else {}
-        if keep_attrs:
-            attrs = append_history(attrs, f"fullpos cesaro_summation_filter k={k:g} tmin={tmin}")
-        return xr.DataArray(
+        return _wrap_da_same_dims(
+            values_or_coeffs,
             filtered,
-            dims=values_or_coeffs.dims,
-            coords=values_or_coeffs.coords,
-            name=values_or_coeffs.name,
-            attrs=attrs,
+            keep_attrs=keep_attrs,
+            history_msg=f"fullpos cesaro_summation_filter k={k:g} tmin={tmin}",
         )
 
     if grid is None:
@@ -2063,16 +2025,11 @@ def bandpass_spectral_filter(
             missing_policy=missing_policy,
             num_threads=num_threads,
         )
-        xr = import_xarray()
-        attrs = dict(values_or_coeffs.attrs) if keep_attrs else {}
-        if keep_attrs:
-            attrs = append_history(attrs, f"fullpos bandpass_spectral_filter m={min_m}..{max_m} n={min_n}..{max_n}")
-        return xr.DataArray(
+        return _wrap_da_same_dims(
+            values_or_coeffs,
             filtered,
-            dims=values_or_coeffs.dims,
-            coords=values_or_coeffs.coords,
-            name=values_or_coeffs.name,
-            attrs=attrs,
+            keep_attrs=keep_attrs,
+            history_msg=f"fullpos bandpass_spectral_filter m={min_m}..{max_m} n={min_n}..{max_n}",
         )
 
     if grid is None:

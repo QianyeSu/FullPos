@@ -1139,6 +1139,15 @@ def _has_dask_array() -> bool:
     return importlib.util.find_spec("dask.array") is not None
 
 
+def _optional_chunked_array_mod() -> Any:
+    """Lazily import ``dask.array`` when available, otherwise return ``None``."""
+    if not _has_dask_array():
+        return None
+    import dask.array as mod
+
+    return mod
+
+
 def _is_icechunk_session(obj: Any) -> bool:
     """Return ``True`` for real or duck-typed Icechunk ``Session`` objects."""
     if obj is None or isinstance(obj, (str, os.PathLike)) or is_xarray(obj):
@@ -1792,14 +1801,7 @@ def _build_template_dataset(
 ) -> tuple[xr.Dataset, dict[str, dict[str, Any]], list[str]]:
     """Build a zero-allocation template ``xr.Dataset`` for Zarr metadata initialization."""
     xr = import_xarray()
-    has_dask = _has_dask_array()
-    da_mod: Any
-    if has_dask:
-        import dask.array as _da_mod
-
-        da_mod = _da_mod
-    else:
-        da_mod = None
+    da_mod = _optional_chunked_array_mod()
 
     selected_all = list(scalar_vars) + [n for pair in vector_pairs for n in pair]
     ds_attrs = clear_grid_grib_attrs(src_ds.attrs) if keep_attrs else {}
@@ -1926,7 +1928,7 @@ def _build_template_dataset(
             dtype=out_dtype,
             attrs=attrs,
             user_encoding=user_encoding,
-            da_mod=da_mod if has_dask else None,
+            da_mod=da_mod,
             shards=var_shards,
         )
 
@@ -1948,7 +1950,7 @@ def _build_template_dataset(
                 dtype=nh_dtype,
                 attrs=nh_attrs,
                 user_encoding=user_encoding,
-                da_mod=da_mod if has_dask else None,
+                da_mod=da_mod,
             )
         else:
             tpl[name] = (nh_dims, np.asarray(da_nh.values), nh_attrs)
@@ -1971,14 +1973,7 @@ def _build_template_from_sample(
 ) -> tuple[xr.Dataset, dict[str, dict[str, Any]], list[str]]:
     """Build a full-shape lazy template from a post-``vertical_fn`` sample chunk."""
     xr = import_xarray()
-    has_dask = _has_dask_array()
-    da_mod: Any
-    if has_dask:
-        import dask.array as _da_mod
-
-        da_mod = _da_mod
-    else:
-        da_mod = None
+    da_mod = _optional_chunked_array_mod()
 
     tpl = xr.Dataset(attrs=dict(sample_ds.attrs))
     stream_set = set(stream_dims)
@@ -2029,7 +2024,7 @@ def _build_template_from_sample(
             dtype=dtype,
             attrs=attrs,
             user_encoding=user_encoding,
-            da_mod=da_mod if has_dask else None,
+            da_mod=da_mod,
             shards=shards_out,
         )
 
@@ -2185,6 +2180,20 @@ def _can_direct_zarr_write(
     return True
 
 
+def _zarr_write_payload(
+    payload: xr.Dataset,
+    dst_info: Mapping[str, Any],
+    *,
+    region: Mapping[str, slice],
+) -> None:
+    write_kw: dict[str, Any] = {"region": dict(region)}
+    if dst_info["group"] is not None:
+        write_kw["group"] = dst_info["group"]
+    if dst_info["consolidated"] is not None:
+        write_kw["consolidated"] = dst_info["consolidated"]
+    payload.to_zarr(dst_info["store"], **write_kw)
+
+
 def _write_zarr_region_chunk(
     chunk_ds: xr.Dataset,
     region_dict: dict[str, slice],
@@ -2227,9 +2236,6 @@ def _write_zarr_region_chunk(
         if sub_dims:
             by_region_dims.setdefault(sub_dims, []).append(name)
 
-    eff_group = target_info["group"]
-    eff_consolidated = target_info["consolidated"]
-
     for sub_dims, var_names in by_region_dims.items():
         sub_region = {d: region_dict[d] for d in sub_dims}
         payload = xr.Dataset(
@@ -2241,12 +2247,7 @@ def _write_zarr_region_chunk(
                 for name in var_names
             }
         )
-        write_kw: dict[str, Any] = {"region": sub_region}
-        if eff_group is not None:
-            write_kw["group"] = eff_group
-        if eff_consolidated is not None:
-            write_kw["consolidated"] = eff_consolidated
-        payload.to_zarr(target_info["store"], **write_kw)
+        _zarr_write_payload(payload, target_info, region=sub_region)
 
 
 def _finalize_zarr_target(
@@ -2343,12 +2344,13 @@ def _stream_in_memory(
 
     with _plan_execution_context(plan, num_threads):
         xr_mod = import_xarray()
-        if vertical_fn is None and _is_dask_xarray(src_obj) and not opened_from_store:
+
+        def _run_monolithic_chunked() -> xr.DataArray | xr.Dataset:
             eff_chunks = chunks
             eff_batch = batch_size
             if eff_chunks is None and eff_batch is None and plan is not None and plan.batch_sizes:
                 eff_chunks = dict(plan.batch_sizes)
-            return regridder.apply_chunked(
+            out = regridder.apply_chunked(
                 src_obj,
                 chunks=eff_chunks,
                 batch_size=eff_batch,
@@ -2361,6 +2363,12 @@ def _stream_in_memory(
                 src_mask=src_mask,
                 chunk_size=chunk_size,
             )
+            if opened_from_store and not _is_dask_xarray(out):
+                return out.load()
+            return out
+
+        if vertical_fn is None and _is_dask_xarray(src_obj) and not opened_from_store:
+            return _run_monolithic_chunked()
 
         src_ds: xr.Dataset
         if is_dataarray(src_obj):
@@ -2373,26 +2381,7 @@ def _stream_in_memory(
         eff_cs = chunk_size
         if not outer_dims or any(int(src_ds.sizes[d]) == 0 for d in outer_dims):
             if vertical_fn is None:
-                eff_chunks = chunks
-                eff_batch = batch_size
-                if eff_chunks is None and eff_batch is None and plan is not None and plan.batch_sizes:
-                    eff_chunks = dict(plan.batch_sizes)
-                out = regridder.apply_chunked(
-                    src_obj,
-                    chunks=eff_chunks,
-                    batch_size=eff_batch,
-                    keep_attrs=keep_attrs,
-                    variables=variables,
-                    skip_non_horizontal=skip_non_horizontal,
-                    vector_pairs=vector_pairs or None,
-                    rotate_from_grid=rotate_from_grid,
-                    rotate_to_grid=rotate_to_grid,
-                    src_mask=src_mask,
-                    chunk_size=eff_cs,
-                )
-                if opened_from_store and not _is_dask_xarray(out):
-                    return out.load()
-                return out
+                return _run_monolithic_chunked()
             sub_in = src_ds.load() if opened_from_store else src_ds
             regridded = _regrid_one_dataset_chunk(
                 sub_in,
@@ -2449,26 +2438,7 @@ def _stream_in_memory(
             static_non_horiz = [v for v in non_horiz_vars if v not in dyn_non_horiz]
             dyn_vars = [*dyn_scalars, *(n for pair in dyn_pairs for n in pair), *dyn_non_horiz]
             if not dyn_vars:
-                eff_chunks = chunks
-                eff_batch = batch_size
-                if eff_chunks is None and eff_batch is None and plan is not None and plan.batch_sizes:
-                    eff_chunks = dict(plan.batch_sizes)
-                out = regridder.apply_chunked(
-                    src_obj,
-                    chunks=eff_chunks,
-                    batch_size=eff_batch,
-                    keep_attrs=keep_attrs,
-                    variables=variables,
-                    skip_non_horizontal=skip_non_horizontal,
-                    vector_pairs=vector_pairs or None,
-                    rotate_from_grid=rotate_from_grid,
-                    rotate_to_grid=rotate_to_grid,
-                    src_mask=src_mask,
-                    chunk_size=eff_cs,
-                )
-                if opened_from_store and not _is_dask_xarray(out):
-                    return out.load()
-                return out
+                return _run_monolithic_chunked()
             if static_scalars or static_pairs or static_non_horiz:
                 static_names = [
                     *static_scalars,
@@ -2857,46 +2827,49 @@ def _write_rechunk_block(
         return
 
     sub_region = dict(zip(var_dims, box_slices))
-    payload = xr_mod.Dataset({name_s: (var_dims, block)})
-    write_kw: dict[str, Any] = {"region": sub_region}
-    if dst_info["group"] is not None:
-        write_kw["group"] = dst_info["group"]
-    if dst_info["consolidated"] is not None:
-        write_kw["consolidated"] = dst_info["consolidated"]
-    payload.to_zarr(dst_info["store"], **write_kw)
+    _zarr_write_payload(xr_mod.Dataset({name_s: (var_dims, block)}), dst_info, region=sub_region)
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamExecCtx:
+    """Bundled execution parameters shared across direct and two-stage Zarr streaming."""
+
+    src_obj: xr.DataArray | xr.Dataset
+    src_ds: xr.Dataset
+    rg: Regridder
+    was_dataarray: bool
+    da_var_name: str | None
+    opened_from_store: bool
+    scalar_vars: Sequence[str]
+    pairs: Sequence[tuple[str, str]]
+    non_horiz_vars: Sequence[str]
+    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]]
+    stream_dims: tuple[str, ...]
+    stream_shape: tuple[int, ...]
+    plan: StreamRegridPlan
+    explicit_batch_size: int | None
+    explicit_max_mem: int | None
+    chunks: Any
+    vertical_fn: Any
+    keep_attrs: bool
+    rotate_from_grid: bool
+    rotate_to_grid: bool
+    src_mask: Any
+    eff_cs: int | Literal["auto"] | None
+    encoding: Mapping[str, Any] | None
+    commit_message: str | None
+    num_threads: int | None = None
 
 
 def _stream_to_zarr_direct(
-    src_obj: xr.DataArray | xr.Dataset,
-    src_ds: xr.Dataset,
-    rg: Regridder,
+    ctx: _StreamExecCtx,
     target_info: dict[str, Any],
     *,
-    was_dataarray: bool,
-    da_var_name: str | None,
-    opened_from_store: bool,
-    scalar_vars: Sequence[str],
-    pairs: Sequence[tuple[str, str]],
-    non_horiz_vars: Sequence[str],
-    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]],
-    stream_dims: tuple[str, ...],
-    stream_shape: tuple[int, ...],
     batch_size_map: Mapping[str, int],
     write_chunk_map: Mapping[str, int],
     shard_chunk_map: Mapping[str, int] | None,
-    plan: StreamRegridPlan,
-    explicit_batch_size: int | None,
-    explicit_max_mem: int | None,
-    chunks: Any,
-    vertical_fn: Any,
-    keep_attrs: bool,
-    rotate_from_grid: bool,
-    rotate_to_grid: bool,
-    src_mask: Any,
-    eff_cs: int | Literal["auto"] | None,
-    encoding: Mapping[str, Any] | None,
-    commit_message: str | None,
-    num_threads: int | None = None,
+    encoding: Mapping[str, Any] | None = _UNSET,  # type: ignore[assignment]
+    commit_message: str | None = _UNSET,  # type: ignore[assignment]
 ) -> xr.Dataset:
     """Execute single-pass (direct or Zarr v3 sharded) streaming into ``target_info``.
 
@@ -2905,277 +2878,203 @@ def _stream_to_zarr_direct(
     ``plan.num_workers > 1`` in single-process mode) around all horizontal
     regridding and ``vertical_fn`` stages.
     """
-    with _plan_execution_context(plan, num_threads):
-        return _stream_to_zarr_direct_impl(
-            src_obj,
-            src_ds,
-            rg,
-            target_info,
-            was_dataarray=was_dataarray,
-            da_var_name=da_var_name,
-            opened_from_store=opened_from_store,
-            scalar_vars=scalar_vars,
-            pairs=pairs,
-            non_horiz_vars=non_horiz_vars,
-            horiz_specs=horiz_specs,
-            stream_dims=stream_dims,
-            stream_shape=stream_shape,
-            batch_size_map=batch_size_map,
-            write_chunk_map=write_chunk_map,
-            shard_chunk_map=shard_chunk_map,
-            plan=plan,
-            explicit_batch_size=explicit_batch_size,
-            explicit_max_mem=explicit_max_mem,
-            chunks=chunks,
-            vertical_fn=vertical_fn,
-            keep_attrs=keep_attrs,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            eff_cs=eff_cs,
-            encoding=encoding,
-            commit_message=commit_message,
-        )
+    src_ds = ctx.src_ds
+    rg = ctx.rg
+    was_dataarray = ctx.was_dataarray
+    da_var_name = ctx.da_var_name
+    opened_from_store = ctx.opened_from_store
+    scalar_vars = ctx.scalar_vars
+    pairs = ctx.pairs
+    non_horiz_vars = ctx.non_horiz_vars
+    horiz_specs = ctx.horiz_specs
+    stream_dims = ctx.stream_dims
+    stream_shape = ctx.stream_shape
+    plan = ctx.plan
+    explicit_batch_size = ctx.explicit_batch_size
+    explicit_max_mem = ctx.explicit_max_mem
+    chunks = ctx.chunks
+    vertical_fn = ctx.vertical_fn
+    keep_attrs = ctx.keep_attrs
+    rotate_from_grid = ctx.rotate_from_grid
+    rotate_to_grid = ctx.rotate_to_grid
+    src_mask = ctx.src_mask
+    eff_cs = ctx.eff_cs
+    eff_encoding = ctx.encoding if encoding is _UNSET else encoding
+    eff_commit_message = ctx.commit_message if commit_message is _UNSET else commit_message
 
+    with _plan_execution_context(plan, ctx.num_threads):
+        zero_dims = {d for d, sz in zip(stream_dims, stream_shape) if sz == 0}
+        nonempty_dims = tuple(d for d, sz in zip(stream_dims, stream_shape) if sz > 0)
+        nonempty_shape = tuple(int(src_ds.sizes[d]) for d in nonempty_dims)
+        nonempty_set = set(nonempty_dims)
+        stream_chunk_map = {d: int(batch_size_map.get(d, 1)) for d in stream_dims}
 
-def _stream_to_zarr_direct_impl(
-    src_obj: xr.DataArray | xr.Dataset,
-    src_ds: xr.Dataset,
-    rg: Regridder,
-    target_info: dict[str, Any],
-    *,
-    was_dataarray: bool,
-    da_var_name: str | None,
-    opened_from_store: bool,
-    scalar_vars: Sequence[str],
-    pairs: Sequence[tuple[str, str]],
-    non_horiz_vars: Sequence[str],
-    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]],
-    stream_dims: tuple[str, ...],
-    stream_shape: tuple[int, ...],
-    batch_size_map: Mapping[str, int],
-    write_chunk_map: Mapping[str, int],
-    shard_chunk_map: Mapping[str, int] | None,
-    plan: StreamRegridPlan,
-    explicit_batch_size: int | None,
-    explicit_max_mem: int | None,
-    chunks: Any,
-    vertical_fn: Any,
-    keep_attrs: bool,
-    rotate_from_grid: bool,
-    rotate_to_grid: bool,
-    src_mask: Any,
-    eff_cs: int | Literal["auto"] | None,
-    encoding: Mapping[str, Any] | None,
-    commit_message: str | None,
-) -> xr.Dataset:
-    zero_dims = {d for d, sz in zip(stream_dims, stream_shape) if sz == 0}
-    nonempty_dims = tuple(d for d, sz in zip(stream_dims, stream_shape) if sz > 0)
-    nonempty_shape = tuple(int(src_ds.sizes[d]) for d in nonempty_dims)
-    nonempty_set = set(nonempty_dims)
-    stream_chunk_map = {d: int(batch_size_map.get(d, 1)) for d in stream_dims}
-
-    def _run_governed_loop(on_region):
-        if not nonempty_dims:
-            return
-        rs_planner = _import_rs_planner()
-        baseline_rss = int(plan.process_rss_bytes)
-        cur_batch = [max(1, int(batch_size_map.get(d, 1))) for d in nonempty_dims]
-        if shard_chunk_map is not None:
-            align_chunks = [max(1, int(shard_chunk_map.get(d, write_chunk_map.get(d, 1)))) for d in nonempty_dims]
-        else:
-            align_chunks = [max(1, int(write_chunk_map.get(d, 1))) for d in nonempty_dims]
-
-        allow_coalesce = (
-            explicit_batch_size is None
-            and (chunks is None or isinstance(chunks, Mapping))
-            and plan.strategy != "zarr_v3_sharded"
-        )
-        enable_governor = (
-            explicit_batch_size is None or explicit_max_mem is not None
-        )
-        per_plane = max(1, int(plan.per_plane_bytes)) if plan.per_plane_bytes > 0 else max(
-            1, int(plan.estimated_working_set_bytes) // max(1, int(np.prod(cur_batch)))
-        )
-        pareto_cap = int(plan.pareto_cap_bytes) if plan.pareto_cap_bytes > 0 else int(plan.budget_bytes)
-        peak_rss_box = [0]
-        min_avail_box = [0]
-
-        def _sample_peak() -> None:
-            if not enable_governor:
+        def _run_governed_loop(on_region):
+            if not nonempty_dims:
                 return
-            lm = _probe_live_memory()
-            peak_rss_box[0] = max(peak_rss_box[0], int(lm["process_rss_bytes"]))
-            av = int(lm["available_bytes"])
-            min_avail_box[0] = av if min_avail_box[0] == 0 else min(min_avail_box[0], av)
-
-        dim0_len = nonempty_shape[0]
-        start0 = 0
-        while start0 < dim0_len:
-            peak_rss_box[0] = 0
-            min_avail_box[0] = 0
-            step0 = min(max(1, cur_batch[0]), dim0_len - start0)
-            sl0 = slice(start0, start0 + step0)
-            if len(nonempty_dims) == 1:
-                tail_iter = ((),)
+            rs_planner = _import_rs_planner()
+            baseline_rss = int(plan.process_rss_bytes)
+            cur_batch = [max(1, int(batch_size_map.get(d, 1))) for d in nonempty_dims]
+            if shard_chunk_map is not None:
+                align_chunks = [max(1, int(shard_chunk_map.get(d, write_chunk_map.get(d, 1)))) for d in nonempty_dims]
             else:
-                tail_iter = _iter_dim_slices(nonempty_shape[1:], tuple(cur_batch[1:]))
+                align_chunks = [max(1, int(write_chunk_map.get(d, 1))) for d in nonempty_dims]
 
-            for tail_slices in tail_iter:
-                region_dict = dict(zip(nonempty_dims, (sl0, *tail_slices)))
-                on_region(region_dict, _sample_peak)
-
-            start0 += step0
-            if start0 < dim0_len and enable_governor:
-                if peak_rss_box[0] == 0:
-                    _sample_peak()
-                cur_est_ws = max(1, int(np.prod(cur_batch)) * per_plane)
-                next_batch = _step_rss_governor(
-                    rs_planner,
-                    plan,
-                    cur_batch=cur_batch,
-                    align_chunks=align_chunks,
-                    outer_shape=list(nonempty_shape),
-                    baseline_rss=baseline_rss,
-                    current_rss=peak_rss_box[0],
-                    available_bytes=min_avail_box[0],
-                    cur_est_ws=cur_est_ws,
-                    allow_coalesce=allow_coalesce,
-                    pareto_cap=pareto_cap,
-                    step_start=start0,
-                )
-                if next_batch is not None:
-                    cur_batch = next_batch
-
-    if vertical_fn is None:
-        tpl, clean_encoding, streamed_vars = _build_template_dataset(
-            src_ds,
-            rg,
-            scalar_vars=scalar_vars,
-            vector_pairs=pairs,
-            non_horiz_vars=non_horiz_vars,
-            horiz_specs=horiz_specs,
-            stream_dims=stream_dims,
-            stream_chunk_map=stream_chunk_map,
-            keep_attrs=keep_attrs,
-            rotate_to_grid=rotate_to_grid,
-            chunk_size=eff_cs,
-            user_encoding=encoding,
-            write_chunk_map=write_chunk_map,
-            shard_chunk_map=shard_chunk_map,
-        )
-        stream_set = set(stream_dims)
-        for u_name, v_name in pairs:
-            _, u_lead = horiz_specs[u_name]
-            if not stream_set.intersection(u_lead):
-                u_out, v_out = rg.apply_vector(
-                    src_ds[u_name],
-                    src_ds[v_name],
-                    rotate_from_grid=rotate_from_grid,
-                    rotate_to_grid=rotate_to_grid,
-                    src_mask=src_mask,
-                    keep_attrs=keep_attrs,
-                    chunk_size=eff_cs,
-                )
-                tpl[u_name] = (u_out.dims, np.asarray(u_out.values), dict(u_out.attrs))
-                tpl[v_name] = (v_out.dims, np.asarray(v_out.values), dict(v_out.attrs))
-
-        _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
-        del tpl
-
-        def _process_region_no_vfn(region_dict: dict[str, slice], sample_peak) -> None:
-            active_vars: list[str] = []
-            active_scalars: list[str] = []
-            active_pairs: list[tuple[str, str]] = []
-            active_non_horiz: list[str] = []
-
-            def _is_active_for_region(var_dims: Sequence[str]) -> bool:
-                vset = set(var_dims)
-                if zero_dims.intersection(vset):
-                    return False
-                if not vset.intersection(nonempty_set):
-                    return False
-                for d, sl in region_dict.items():
-                    if d not in vset and sl.start != 0:
-                        return False
-                return True
-
-            for name in scalar_vars:
-                if _is_active_for_region(tuple(str(d) for d in src_ds[name].dims)):
-                    active_scalars.append(name)
-                    active_vars.append(name)
-            for u_name, v_name in pairs:
-                if _is_active_for_region(tuple(str(d) for d in src_ds[u_name].dims)):
-                    active_pairs.append((u_name, v_name))
-                    active_vars.extend((u_name, v_name))
-            for name in non_horiz_vars:
-                if _is_active_for_region(tuple(str(d) for d in src_ds[name].dims)):
-                    active_non_horiz.append(name)
-                    active_vars.append(name)
-
-            if not active_vars:
-                return
-
-            sub_ds = src_ds[active_vars].isel(
-                {d: sl for d, sl in region_dict.items() if d in src_ds[active_vars].dims}
+            allow_coalesce = (
+                explicit_batch_size is None
+                and (chunks is None or isinstance(chunks, Mapping))
+                and plan.strategy != "zarr_v3_sharded"
             )
-            sub_ds = sub_ds.load()
-            chunk_out = _regrid_one_dataset_chunk(
-                sub_ds,
-                rg,
-                scalar_vars=active_scalars,
-                vector_pairs=active_pairs,
-                non_horiz_vars=active_non_horiz,
-                keep_attrs=keep_attrs,
-                rotate_from_grid=rotate_from_grid,
-                rotate_to_grid=rotate_to_grid,
-                src_mask=src_mask,
-                chunk_size=eff_cs,
+            enable_governor = (
+                explicit_batch_size is None or explicit_max_mem is not None
             )
-            _write_zarr_region_chunk(chunk_out, region_dict, target_info)
-            sample_peak()
-            del sub_ds, chunk_out
+            per_plane = max(1, int(plan.per_plane_bytes)) if plan.per_plane_bytes > 0 else max(
+                1, int(plan.estimated_working_set_bytes) // max(1, int(np.prod(cur_batch)))
+            )
+            pareto_cap = int(plan.pareto_cap_bytes) if plan.pareto_cap_bytes > 0 else int(plan.budget_bytes)
+            peak_rss_box = [0]
+            min_avail_box = [0]
 
-        _run_governed_loop(_process_region_no_vfn)
-    else:
-        if not nonempty_dims:
-            regridded_empty = _regrid_one_dataset_chunk(
-                src_ds.load() if opened_from_store else src_ds,
+            def _sample_peak() -> None:
+                if not enable_governor:
+                    return
+                lm = _probe_live_memory()
+                peak_rss_box[0] = max(peak_rss_box[0], int(lm["process_rss_bytes"]))
+                av = int(lm["available_bytes"])
+                min_avail_box[0] = av if min_avail_box[0] == 0 else min(min_avail_box[0], av)
+
+            dim0_len = nonempty_shape[0]
+            start0 = 0
+            while start0 < dim0_len:
+                peak_rss_box[0] = 0
+                min_avail_box[0] = 0
+                step0 = min(max(1, cur_batch[0]), dim0_len - start0)
+                sl0 = slice(start0, start0 + step0)
+                if len(nonempty_dims) == 1:
+                    tail_iter = ((),)
+                else:
+                    tail_iter = _iter_dim_slices(nonempty_shape[1:], tuple(cur_batch[1:]))
+
+                for tail_slices in tail_iter:
+                    region_dict = dict(zip(nonempty_dims, (sl0, *tail_slices)))
+                    on_region(region_dict, _sample_peak)
+
+                start0 += step0
+                if start0 < dim0_len and enable_governor:
+                    if peak_rss_box[0] == 0:
+                        _sample_peak()
+                    cur_est_ws = max(1, int(np.prod(cur_batch)) * per_plane)
+                    next_batch = _step_rss_governor(
+                        rs_planner,
+                        plan,
+                        cur_batch=cur_batch,
+                        align_chunks=align_chunks,
+                        outer_shape=list(nonempty_shape),
+                        baseline_rss=baseline_rss,
+                        current_rss=peak_rss_box[0],
+                        available_bytes=min_avail_box[0],
+                        cur_est_ws=cur_est_ws,
+                        allow_coalesce=allow_coalesce,
+                        pareto_cap=pareto_cap,
+                        step_start=start0,
+                    )
+                    if next_batch is not None:
+                        cur_batch = next_batch
+
+        if vertical_fn is None:
+            tpl, clean_encoding, streamed_vars = _build_template_dataset(
+                src_ds,
                 rg,
                 scalar_vars=scalar_vars,
                 vector_pairs=pairs,
                 non_horiz_vars=non_horiz_vars,
-                keep_attrs=keep_attrs,
-                rotate_from_grid=rotate_from_grid,
-                rotate_to_grid=rotate_to_grid,
-                src_mask=src_mask,
-                chunk_size=eff_cs,
-            )
-            arg0 = regridded_empty[da_var_name] if was_dataarray else regridded_empty
-            proc0 = vertical_fn(arg0)
-            if is_dataarray(proc0):
-                proc0 = proc0.to_dataset(name=proc0.name or da_var_name or "data")
-            tpl, clean_encoding, streamed_vars = _build_template_from_sample(
-                proc0,
-                src_ds,
+                horiz_specs=horiz_specs,
                 stream_dims=stream_dims,
                 stream_chunk_map=stream_chunk_map,
-                user_encoding=encoding,
+                keep_attrs=keep_attrs,
+                rotate_to_grid=rotate_to_grid,
+                chunk_size=eff_cs,
+                user_encoding=eff_encoding,
                 write_chunk_map=write_chunk_map,
                 shard_chunk_map=shard_chunk_map,
             )
+            stream_set = set(stream_dims)
+            for u_name, v_name in pairs:
+                _, u_lead = horiz_specs[u_name]
+                if not stream_set.intersection(u_lead):
+                    u_out, v_out = rg.apply_vector(
+                        src_ds[u_name],
+                        src_ds[v_name],
+                        rotate_from_grid=rotate_from_grid,
+                        rotate_to_grid=rotate_to_grid,
+                        src_mask=src_mask,
+                        keep_attrs=keep_attrs,
+                        chunk_size=eff_cs,
+                    )
+                    tpl[u_name] = (u_out.dims, np.asarray(u_out.values), dict(u_out.attrs))
+                    tpl[v_name] = (v_out.dims, np.asarray(v_out.values), dict(v_out.attrs))
+
             _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
             del tpl
-        else:
-            initialized = False
 
-            def _process_region_vfn(region_dict: dict[str, slice], sample_peak) -> None:
-                nonlocal initialized
-                sub_ds = src_ds.isel(
-                    {d: sl for d, sl in region_dict.items() if d in src_ds.dims}
-                ).load()
-                regridded_chunk = _regrid_one_dataset_chunk(
+            def _process_region_no_vfn(region_dict: dict[str, slice], sample_peak) -> None:
+                active_vars: list[str] = []
+                active_scalars: list[str] = []
+                active_pairs: list[tuple[str, str]] = []
+                active_non_horiz: list[str] = []
+
+                def _is_active_for_region(var_dims: Sequence[str]) -> bool:
+                    vset = set(var_dims)
+                    if zero_dims.intersection(vset):
+                        return False
+                    if not vset.intersection(nonempty_set):
+                        return False
+                    for d, sl in region_dict.items():
+                        if d not in vset and sl.start != 0:
+                            return False
+                    return True
+
+                for name in scalar_vars:
+                    if _is_active_for_region(tuple(str(d) for d in src_ds[name].dims)):
+                        active_scalars.append(name)
+                        active_vars.append(name)
+                for u_name, v_name in pairs:
+                    if _is_active_for_region(tuple(str(d) for d in src_ds[u_name].dims)):
+                        active_pairs.append((u_name, v_name))
+                        active_vars.extend((u_name, v_name))
+                for name in non_horiz_vars:
+                    if _is_active_for_region(tuple(str(d) for d in src_ds[name].dims)):
+                        active_non_horiz.append(name)
+                        active_vars.append(name)
+
+                if not active_vars:
+                    return
+
+                sub_ds = src_ds[active_vars].isel(
+                    {d: sl for d, sl in region_dict.items() if d in src_ds[active_vars].dims}
+                )
+                sub_ds = sub_ds.load()
+                chunk_out = _regrid_one_dataset_chunk(
                     sub_ds,
+                    rg,
+                    scalar_vars=active_scalars,
+                    vector_pairs=active_pairs,
+                    non_horiz_vars=active_non_horiz,
+                    keep_attrs=keep_attrs,
+                    rotate_from_grid=rotate_from_grid,
+                    rotate_to_grid=rotate_to_grid,
+                    src_mask=src_mask,
+                    chunk_size=eff_cs,
+                )
+                _write_zarr_region_chunk(chunk_out, region_dict, target_info)
+                sample_peak()
+                del sub_ds, chunk_out
+
+            _run_governed_loop(_process_region_no_vfn)
+        else:
+            def _eval_vfn(sub_in: xr.Dataset) -> xr.Dataset:
+                regridded = _regrid_one_dataset_chunk(
+                    sub_in,
                     rg,
                     scalar_vars=scalar_vars,
                     vector_pairs=pairs,
@@ -3186,64 +3085,54 @@ def _stream_to_zarr_direct_impl(
                     src_mask=src_mask,
                     chunk_size=eff_cs,
                 )
-                arg = regridded_chunk[da_var_name] if was_dataarray else regridded_chunk
+                arg = regridded[da_var_name] if was_dataarray else regridded
                 proc = vertical_fn(arg)
                 if is_dataarray(proc):
                     proc = proc.to_dataset(name=proc.name or da_var_name or "data")
+                return proc
 
-                if not initialized:
-                    tpl, clean_encoding, streamed_vars = _build_template_from_sample(
-                        proc,
-                        src_ds,
-                        stream_dims=stream_dims,
-                        stream_chunk_map=stream_chunk_map,
-                        user_encoding=encoding,
-                        write_chunk_map=write_chunk_map,
-                        shard_chunk_map=shard_chunk_map,
-                    )
-                    _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
-                    del tpl
-                    initialized = True
+            def _init_from_sample(proc_ds: xr.Dataset) -> None:
+                tpl, clean_encoding, streamed_vars = _build_template_from_sample(
+                    proc_ds,
+                    src_ds,
+                    stream_dims=stream_dims,
+                    stream_chunk_map=stream_chunk_map,
+                    user_encoding=eff_encoding,
+                    write_chunk_map=write_chunk_map,
+                    shard_chunk_map=shard_chunk_map,
+                )
+                _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
 
-                _write_zarr_region_chunk(proc, region_dict, target_info)
-                sample_peak()
-                del sub_ds, regridded_chunk, proc
+            if not nonempty_dims:
+                proc0 = _eval_vfn(src_ds.load() if opened_from_store else src_ds)
+                _init_from_sample(proc0)
+            else:
+                initialized = False
 
-            _run_governed_loop(_process_region_vfn)
+                def _process_region_vfn(region_dict: dict[str, slice], sample_peak) -> None:
+                    nonlocal initialized
+                    sub_ds = src_ds.isel(
+                        {d: sl for d, sl in region_dict.items() if d in src_ds.dims}
+                    ).load()
+                    proc = _eval_vfn(sub_ds)
+                    if not initialized:
+                        _init_from_sample(proc)
+                        initialized = True
+                    _write_zarr_region_chunk(proc, region_dict, target_info)
+                    sample_peak()
+                    del sub_ds, proc
 
-    return _finalize_zarr_target(target_info, commit_message=commit_message)
+                _run_governed_loop(_process_region_vfn)
+
+        return _finalize_zarr_target(target_info, commit_message=eff_commit_message)
 
 
 def _execute_two_stage_rechunk(
-    src_obj: xr.DataArray | xr.Dataset,
-    src_ds: xr.Dataset,
-    rg: Regridder,
+    ctx: _StreamExecCtx,
     target_info: dict[str, Any],
     *,
-    was_dataarray: bool,
-    da_var_name: str | None,
-    opened_from_store: bool,
-    scalar_vars: Sequence[str],
-    pairs: Sequence[tuple[str, str]],
-    non_horiz_vars: Sequence[str],
-    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]],
-    stream_dims: tuple[str, ...],
-    stream_shape: tuple[int, ...],
-    plan: StreamRegridPlan,
-    explicit_batch_size: int | None,
-    explicit_max_mem: int | None,
-    chunks: Any,
-    vertical_fn: Any,
-    keep_attrs: bool,
-    rotate_from_grid: bool,
-    rotate_to_grid: bool,
-    src_mask: Any,
-    eff_cs: int | Literal["auto"] | None,
-    encoding: Mapping[str, Any] | None,
-    commit_message: str | None,
     output_store: Any,
     temp_store: Any,
-    num_threads: int | None = None,
 ) -> xr.Dataset:
     """Execute automatic multi-stage out-of-core rechunking via bounded ``temp_store`` stages.
 
@@ -3252,816 +3141,279 @@ def _execute_two_stage_rechunk(
     ``plan.num_workers > 1`` in single-process mode) across both Stage 1
     (including ``vertical_fn``) and Stage 2 Rayon tile repacking.
     """
-    with _plan_execution_context(plan, num_threads):
-        return _execute_two_stage_rechunk_impl(
-            src_obj,
-            src_ds,
-            rg,
-            target_info,
-            was_dataarray=was_dataarray,
-            da_var_name=da_var_name,
-            opened_from_store=opened_from_store,
-            scalar_vars=scalar_vars,
-            pairs=pairs,
-            non_horiz_vars=non_horiz_vars,
-            horiz_specs=horiz_specs,
-            stream_dims=stream_dims,
-            stream_shape=stream_shape,
-            plan=plan,
-            explicit_batch_size=explicit_batch_size,
-            explicit_max_mem=explicit_max_mem,
-            chunks=chunks,
-            vertical_fn=vertical_fn,
-            keep_attrs=keep_attrs,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            eff_cs=eff_cs,
-            encoding=encoding,
-            commit_message=commit_message,
-            output_store=output_store,
-            temp_store=temp_store,
-            num_threads=num_threads,
-        )
+    plan = ctx.plan
+    rg = ctx.rg
+    stream_dims = ctx.stream_dims
+    keep_attrs = ctx.keep_attrs
+    encoding = ctx.encoding
+    commit_message = ctx.commit_message
 
+    with _plan_execution_context(plan, ctx.num_threads):
+        zarr_mod = target_info["zarr_mod"]
+        zarr_major = target_info["zarr_major"]
+        eff_format = target_info["zarr_format"]
+        rs_planner = _import_rs_planner()
+        xr_mod = import_xarray()
 
-def _execute_two_stage_rechunk_impl(
-    src_obj: xr.DataArray | xr.Dataset,
-    src_ds: xr.Dataset,
-    rg: Regridder,
-    target_info: dict[str, Any],
-    *,
-    was_dataarray: bool,
-    da_var_name: str | None,
-    opened_from_store: bool,
-    scalar_vars: Sequence[str],
-    pairs: Sequence[tuple[str, str]],
-    non_horiz_vars: Sequence[str],
-    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]],
-    stream_dims: tuple[str, ...],
-    stream_shape: tuple[int, ...],
-    plan: StreamRegridPlan,
-    explicit_batch_size: int | None,
-    explicit_max_mem: int | None,
-    chunks: Any,
-    vertical_fn: Any,
-    keep_attrs: bool,
-    rotate_from_grid: bool,
-    rotate_to_grid: bool,
-    src_mask: Any,
-    eff_cs: int | Literal["auto"] | None,
-    encoding: Mapping[str, Any] | None,
-    commit_message: str | None,
-    output_store: Any,
-    temp_store: Any,
-    num_threads: int | None = None,
-) -> xr.Dataset:
-    zarr_mod = target_info["zarr_mod"]
-    zarr_major = target_info["zarr_major"]
-    eff_format = target_info["zarr_format"]
-    rs_planner = _import_rs_planner()
-    xr_mod = import_xarray()
-
-    temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
-    if temp_store is not None:
-        stage1_store = temp_store
-    else:
-        if isinstance(output_store, (str, os.PathLike)) and "://" not in os.fspath(output_store):
-            parent = Path(os.fspath(output_store)).resolve().parent
-            parent.mkdir(parents=True, exist_ok=True)
-            temp_dir_obj = tempfile.TemporaryDirectory(prefix=".fullpos_tmp_", dir=str(parent))
+        temp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+        if temp_store is not None:
+            stage1_store = temp_store
         else:
-            temp_dir_obj = tempfile.TemporaryDirectory(prefix="fullpos_tmp_")
-        stage1_store = Path(temp_dir_obj.name) / "stage1.zarr"
-
-    open_datasets_to_close: list[Any] = []
-    try:
-        stage1_target = _resolve_output_target(
-            stage1_store,
-            target_group=None,
-            zarr_format=eff_format,
-            mode="w",
-            overwrite=True,
-            consolidated=False,
-        )
-        stage1_write_map = dict(plan.read_chunks)
-        for td, ts in zip(rg.target_dims, rg.target_shape):
-            stage1_write_map[td] = max(1, int(ts))
-
-        stage1_ds = _stream_to_zarr_direct(
-            src_obj,
-            src_ds,
-            rg,
-            stage1_target,
-            was_dataarray=was_dataarray,
-            da_var_name=da_var_name,
-            opened_from_store=opened_from_store,
-            scalar_vars=scalar_vars,
-            pairs=pairs,
-            non_horiz_vars=non_horiz_vars,
-            horiz_specs=horiz_specs,
-            stream_dims=stream_dims,
-            stream_shape=stream_shape,
-            batch_size_map=plan.batch_sizes,
-            write_chunk_map=stage1_write_map,
-            shard_chunk_map=None,
-            plan=plan,
-            explicit_batch_size=explicit_batch_size,
-            explicit_max_mem=explicit_max_mem,
-            chunks=chunks,
-            vertical_fn=vertical_fn,
-            keep_attrs=keep_attrs,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            eff_cs=eff_cs,
-            encoding=None,
-            commit_message=None,
-            num_threads=num_threads,
-        )
-        if hasattr(stage1_ds, "close"):
-            stage1_ds.close()
-
-        rechunk_stages = list(plan.temp_stages[1:])
-        if not rechunk_stages:
-            rechunk_stages = [
-                {
-                    "dims": tuple(plan.write_chunks),
-                    "read_chunks": [plan.write_chunks[d] for d in plan.write_chunks],
-                    "write_chunks": [plan.write_chunks[d] for d in plan.write_chunks],
-                    "working_set_bytes": int(plan.budget_bytes),
-                    "io_ops": int(plan.total_io_ops),
-                }
-            ]
-
-        has_dask = _has_dask_array()
-        da_mod: Any
-        if has_dask:
-            import dask.array as _da_mod
-
-            da_mod = _da_mod
-        else:
-            da_mod = None
-
-        target_dim_set = set(rg.target_dims)
-        stream_dim_set = set(stream_dims)
-        stage_budget = max(1, int(plan.budget_bytes))
-
-        cur_src_store: Any = stage1_store
-        final_out_ds: xr.Dataset | None = None
-
-        for st_idx, st in enumerate(rechunk_stages):
-            is_last = st_idx == len(rechunk_stages) - 1
-            st_dims = tuple(st.get("dims", tuple(plan.write_chunks)))
-            st_write_map = dict(zip(st_dims, (int(x) for x in st["write_chunks"])))
-            st_read_map = dict(zip(st_dims, (int(x) for x in st["read_chunks"])))
-
-            if is_last:
-                cur_dst_info = target_info
-                cur_encoding = encoding
+            if isinstance(output_store, (str, os.PathLike)) and "://" not in os.fspath(output_store):
+                parent = Path(os.fspath(output_store)).resolve().parent
+                parent.mkdir(parents=True, exist_ok=True)
+                temp_dir_obj = tempfile.TemporaryDirectory(prefix=".fullpos_tmp_", dir=str(parent))
             else:
-                if temp_dir_obj is None:
-                    temp_dir_obj = tempfile.TemporaryDirectory(prefix="fullpos_tmp_")
-                mid_store = Path(temp_dir_obj.name) / f"stage_mid_{st_idx + 1}.zarr"
-                cur_dst_info = _resolve_output_target(
-                    mid_store,
-                    target_group=None,
-                    zarr_format=eff_format,
-                    mode="w",
-                    overwrite=True,
-                    consolidated=False,
-                )
-                cur_encoding = None
+                temp_dir_obj = tempfile.TemporaryDirectory(prefix="fullpos_tmp_")
+            stage1_store = Path(temp_dir_obj.name) / "stage1.zarr"
 
-            cur_src_ds, _, cur_session = _resolve_input_source(cur_src_store, consolidated=False)
-            open_datasets_to_close.append(cur_src_ds)
-            if cur_session is not None:
-                open_datasets_to_close.append(cur_session)
-            cur_src_grp = zarr_mod.open_group(cur_src_store, mode="r")
-
-            tpl = xr_mod.Dataset(attrs=dict(cur_src_ds.attrs))
-            for cname, coord in cur_src_ds.coords.items():
-                var = getattr(coord, "variable", coord)
-                tpl.coords[cname] = (var.dims, np.asarray(var.values), dict(var.attrs))
-
-            clean_encoding: dict[str, dict[str, Any]] = {}
-            streamed_vars: list[str] = []
-
-            for name, da in cur_src_ds.data_vars.items():
-                name_s = str(name)
-                dims = tuple(str(d) for d in da.dims)
-                shape = tuple(int(s) for s in da.shape)
-                dtype = np.dtype(da.dtype)
-                attrs = dict(da.attrs) if keep_attrs else {}
-                needs_rechunk = (
-                    not any(s == 0 for s in shape)
-                    and bool(set(dims) & (target_dim_set | stream_dim_set))
-                )
-                if not needs_rechunk:
-                    tpl[name_s] = (dims, np.asarray(da.values), attrs)
-                    var_enc = _strip_stale_zarr_encoding(cur_encoding.get(name_s) if cur_encoding else None)
-                    if var_enc:
-                        clean_encoding[name_s] = var_enc
-                    continue
-
-                var_chunks = tuple(
-                    min(max(1, int(st_write_map.get(d, sz))), max(1, int(sz)))
-                    if sz > 0
-                    else 1
-                    for d, sz in zip(dims, shape)
-                )
-                _attach_stream_template_var(
-                    tpl,
-                    clean_encoding,
-                    streamed_vars,
-                    name=name_s,
-                    dims=dims,
-                    shape=shape,
-                    chunks=var_chunks,
-                    dtype=dtype,
-                    attrs=attrs,
-                    user_encoding=cur_encoding,
-                    da_mod=da_mod if has_dask else None,
-                )
-
-            _initialize_zarr_store(tpl, clean_encoding, streamed_vars, cur_dst_info)
-            del tpl
-
-            write_grp = cur_dst_info.get("write_group")
-            for name_s in streamed_vars:
-                arr_in = cur_src_grp[name_s]
-                var_dims = tuple(str(d) for d in cur_src_ds[name_s].dims)
-                var_shape = tuple(int(s) for s in arr_in.shape)
-                if any(s == 0 for s in var_shape):
-                    continue
-                var_chunks = clean_encoding[name_s]["chunks"]
-                itemsize = max(1, int(np.dtype(arr_in.dtype).itemsize))
-
-                planned_box = [
-                    min(max(1, int(st_read_map.get(d, wc))), sz)
-                    for d, wc, sz in zip(var_dims, var_chunks, var_shape)
-                ]
-                if int(np.prod(planned_box)) * itemsize > stage_budget:
-                    read_box = tuple(
-                        int(x)
-                        for x in rs_planner.consolidate_chunks(
-                            list(var_shape),
-                            [min(b, c) for b, c in zip(planned_box, var_chunks)],
-                            itemsize,
-                            stage_budget,
-                            None,
-                            None,
-                        )
-                    )
-                else:
-                    read_box = tuple(
-                        int(x)
-                        for x in rs_planner.consolidate_chunks(
-                            list(var_shape),
-                            planned_box,
-                            itemsize,
-                            stage_budget,
-                            None,
-                            None,
-                        )
-                    )
-
-                direct_ok = write_grp is not None and _can_direct_zarr_write(
-                    name_s,
-                    arr_in.dtype,
-                    write_grp,
-                    encoding=cur_encoding,
-                    da=cur_src_ds[name_s],
-                )
-                for box_slices in _iter_dim_slices(var_shape, read_box):
-                    block = np.asarray(arr_in[box_slices])
-                    _write_rechunk_block(
-                        rs_planner,
-                        xr_mod,
-                        block=block,
-                        box_slices=box_slices,
-                        var_chunks=var_chunks,
-                        var_dims=var_dims,
-                        name_s=name_s,
-                        direct_ok=direct_ok,
-                        write_grp=write_grp,
-                        dst_info=cur_dst_info,
-                    )
-                    del block
-
-            if zarr_major >= 3 and hasattr(cur_src_grp, "store"):
-                try:
-                    cur_src_grp.store.close()
-                except Exception:
-                    pass
-            if hasattr(cur_src_ds, "close"):
-                try:
-                    cur_src_ds.close()
-                except Exception:
-                    pass
-
-            if is_last:
-                final_out_ds = _finalize_zarr_target(cur_dst_info, commit_message=commit_message)
-            else:
-                if zarr_major >= 3 and write_grp is not None and hasattr(write_grp, "store"):
-                    try:
-                        write_grp.store.close()
-                    except Exception:
-                        pass
-                cur_src_store = cur_dst_info["store"]
-
-        assert final_out_ds is not None
-        return final_out_ds
-    finally:
-        for ds_open in open_datasets_to_close:
-            if hasattr(ds_open, "close"):
-                try:
-                    ds_open.close()
-                except Exception:
-                    pass
-        if temp_dir_obj is not None:
-            try:
-                temp_dir_obj.cleanup()
-            except Exception:
-                shutil.rmtree(temp_dir_obj.name, ignore_errors=True)
-
-
-def plan_stream_regrid(
-    source: Any,
-    *,
-    target_grid: Any = None,
-    regridder: Regridder | None = None,
-    source_grid: Any = None,
-    method: str = "linear",
-    ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy: str = "error",
-    nonlinear: str | None = None,
-    polar_mode: str = "legacy",
-    missing_value: Any = None,
-    chunks: Any = None,
-    batch_size: int | str | None = "auto",
-    max_mem: int | float | str | None = "auto",
-    variables: Sequence[str] | None = None,
-    vector_pairs: Any = None,
-    vertical_fn: Any = None,
-    output_store: Any = None,
-    zarr_format: int | None = 3,
-    mode: str = "w",
-    overwrite: bool = False,
-    consolidated: bool | None = None,
-    commit_message: str | None = None,
-    keep_attrs: bool = True,
-    skip_non_horizontal: bool = True,
-    rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False,
-    src_mask: Any = None,
-    group: str | None = None,
-    source_group: str | None = None,
-    target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None,
-    temp_store: Any = None,
-    num_workers: int | None = None,
-    num_threads: int | None = None,
-    extra_private_bytes: int = 0,
-    shared_mmap_bytes: int | None = None,
-    total_levels: int | None = None,
-    per_level_bytes: int | None = None,
-    storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
-    clamp_low_ram: bool | None = None,
-    memory_estimate: Any = None,
-    accumulator: Any = None,
-    policy: Any = None,
-    **method_kwargs: Any,
-) -> StreamRegridPlan:
-    """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
-
-    Inspects input store chunk geometry and live OS/cgroup/scheduler RAM via the
-    Rust planner, chooses ``"direct_single_pass"``, ``"zarr_v3_sharded"``, or
-    ``"two_stage_temp_store"`` within ``max_mem``, and returns a runnable
-    :class:`StreamRegridPlan` (see :meth:`StreamRegridPlan.execute`).
-    """
-    eff_source_group = source_group if source_group is not None else group
-    src_obj, opened_from_store, opened_session = _resolve_input_source(
-        source,
-        source_group=eff_source_group,
-        consolidated=None,
-    )
-
-    try:
-        da_var_name: str | None = str(src_obj.name or "data") if is_dataarray(src_obj) else None
-        src_ds: xr.Dataset
-        if is_dataarray(src_obj):
-            assert da_var_name is not None
-            src_ds = src_obj.to_dataset(name=da_var_name)
-        elif is_dataset(src_obj):
-            src_ds = src_obj
-        else:
-            raise TypeError("source must be an xarray.DataArray or xarray.Dataset")
-
-        candidate_vars = (
-            [str(v) for v in src_ds.data_vars]
-            if variables is None
-            else [str(v) for v in variables if str(v) in src_ds.data_vars]
-        )
-        rg = _resolve_regridder_for_source(
-            src_obj,
-            regridder=regridder,
-            target_grid=target_grid,
-            source_grid=source_grid,
-            candidates=candidate_vars,
-            method=method,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            polar_mode=polar_mode,
-            missing_value=missing_value,
-            method_kwargs=method_kwargs,
-        )
-        scalar_vars, pairs, _, horiz_specs = _select_dataset_plan(
-            src_ds,
-            rg,
-            variables=variables,
-            vector_pairs=vector_pairs,
-            skip_non_horizontal=skip_non_horizontal,
-        )
-
-        if zarr_format is None or int(zarr_format) == 3:
-            if importlib.util.find_spec("zarr") is not None:
-                zarr_mod = _import_zarr()
-                sharding_ok = _resolve_zarr_format(zarr_mod, zarr_format) == 3 and _zarr_major_version(zarr_mod) >= 3
-            else:
-                sharding_ok = True
-        else:
-            sharding_ok = False
-
-        exec_kwargs: dict[str, Any] = {
-            "target_grid": target_grid,
-            "regridder": rg,
-            "source_grid": source_grid,
-            "method": method,
-            "ntrunc": ntrunc,
-            "chunk_size": chunk_size,
-            "missing_policy": missing_policy,
-            "nonlinear": nonlinear,
-            "polar_mode": polar_mode,
-            "missing_value": missing_value,
-            "chunks": chunks,
-            "batch_size": batch_size,
-            "max_mem": max_mem,
-            "variables": variables,
-            "vector_pairs": vector_pairs,
-            "vertical_fn": vertical_fn,
-            "output_store": output_store,
-            "zarr_format": zarr_format,
-            "mode": mode,
-            "overwrite": overwrite,
-            "consolidated": consolidated,
-            "commit_message": commit_message,
-            "keep_attrs": keep_attrs,
-            "skip_non_horizontal": skip_non_horizontal,
-            "rotate_from_grid": rotate_from_grid,
-            "rotate_to_grid": rotate_to_grid,
-            "src_mask": src_mask,
-            "group": group,
-            "source_group": source_group,
-            "target_group": target_group,
-            "encoding": encoding,
-            "temp_store": temp_store,
-            "num_workers": num_workers,
-            "num_threads": num_threads,
-            "extra_private_bytes": extra_private_bytes,
-            "shared_mmap_bytes": shared_mmap_bytes,
-            "total_levels": total_levels,
-            "per_level_bytes": per_level_bytes,
-            "storage_chunk_levels": storage_chunk_levels,
-            "prefetch_buffers": prefetch_buffers,
-            "clamp_low_ram": clamp_low_ram,
-            "policy": policy,
-            **method_kwargs,
-        }
-        with scoped_threads(num_threads):
-            plan, _, _, _, _ = _compute_stream_plan(
-                src_obj,
-                src_ds,
-                rg,
-                scalar_vars=scalar_vars,
-                vector_pairs=pairs,
-                horiz_specs=horiz_specs,
-                candidate_vars=candidate_vars,
-                chunks=chunks,
-                batch_size=batch_size,
-                max_mem=max_mem,
-                vertical_fn=vertical_fn,
-                zarr_format=zarr_format,
-                zarr_v3_sharding_available=sharding_ok,
-                num_workers=num_workers,
-                extra_private_bytes=extra_private_bytes,
-                shared_mmap_bytes=shared_mmap_bytes,
-                total_levels=total_levels,
-                per_level_bytes=per_level_bytes,
-                storage_chunk_levels=storage_chunk_levels,
-                prefetch_buffers=prefetch_buffers,
-                clamp_low_ram=clamp_low_ram,
-                memory_estimate=memory_estimate,
-                accumulator=accumulator,
-                policy=policy,
-                chunk_size=chunk_size,
-                exec_source=source,
-                exec_kwargs=exec_kwargs,
+        open_datasets_to_close: list[Any] = []
+        try:
+            stage1_target = _resolve_output_target(
+                stage1_store,
+                target_group=None,
+                zarr_format=eff_format,
+                mode="w",
+                overwrite=True,
+                consolidated=False,
             )
-        return plan
-    finally:
-        if opened_from_store and hasattr(src_obj, "close"):
-            try:
-                src_obj.close()
-            except Exception:
-                pass
-        if opened_session is not None and hasattr(opened_session, "close"):
-            with contextlib.suppress(Exception):
-                opened_session.close()
+            stage1_write_map = dict(plan.read_chunks)
+            for td, ts in zip(rg.target_dims, rg.target_shape):
+                stage1_write_map[td] = max(1, int(ts))
+
+            stage1_ds = _stream_to_zarr_direct(
+                ctx,
+                stage1_target,
+                batch_size_map=plan.batch_sizes,
+                write_chunk_map=stage1_write_map,
+                shard_chunk_map=None,
+                encoding=None,
+                commit_message=None,
+            )
+            if hasattr(stage1_ds, "close"):
+                stage1_ds.close()
+
+            rechunk_stages = list(plan.temp_stages[1:])
+            if not rechunk_stages:
+                rechunk_stages = [
+                    {
+                        "dims": tuple(plan.write_chunks),
+                        "read_chunks": [plan.write_chunks[d] for d in plan.write_chunks],
+                        "write_chunks": [plan.write_chunks[d] for d in plan.write_chunks],
+                        "working_set_bytes": int(plan.budget_bytes),
+                        "io_ops": int(plan.total_io_ops),
+                    }
+                ]
+
+            da_mod = _optional_chunked_array_mod()
+            target_dim_set = set(rg.target_dims)
+            stream_dim_set = set(stream_dims)
+            stage_budget = max(1, int(plan.budget_bytes))
+
+            cur_src_store: Any = stage1_store
+            final_out_ds: xr.Dataset | None = None
+
+            for st_idx, st in enumerate(rechunk_stages):
+                is_last = st_idx == len(rechunk_stages) - 1
+                st_dims = tuple(st.get("dims", tuple(plan.write_chunks)))
+                st_write_map = dict(zip(st_dims, (int(x) for x in st["write_chunks"])))
+                st_read_map = dict(zip(st_dims, (int(x) for x in st["read_chunks"])))
+
+                if is_last:
+                    cur_dst_info = target_info
+                    cur_encoding = encoding
+                else:
+                    if temp_dir_obj is None:
+                        temp_dir_obj = tempfile.TemporaryDirectory(prefix="fullpos_tmp_")
+                    mid_store = Path(temp_dir_obj.name) / f"stage_mid_{st_idx + 1}.zarr"
+                    cur_dst_info = _resolve_output_target(
+                        mid_store,
+                        target_group=None,
+                        zarr_format=eff_format,
+                        mode="w",
+                        overwrite=True,
+                        consolidated=False,
+                    )
+                    cur_encoding = None
+
+                cur_src_ds, _, cur_session = _resolve_input_source(cur_src_store, consolidated=False)
+                open_datasets_to_close.append(cur_src_ds)
+                if cur_session is not None:
+                    open_datasets_to_close.append(cur_session)
+                cur_src_grp = zarr_mod.open_group(cur_src_store, mode="r")
+
+                tpl = xr_mod.Dataset(attrs=dict(cur_src_ds.attrs))
+                for cname, coord in cur_src_ds.coords.items():
+                    var = getattr(coord, "variable", coord)
+                    tpl.coords[cname] = (var.dims, np.asarray(var.values), dict(var.attrs))
+
+                clean_encoding: dict[str, dict[str, Any]] = {}
+                streamed_vars: list[str] = []
+
+                for name, da in cur_src_ds.data_vars.items():
+                    name_s = str(name)
+                    dims = tuple(str(d) for d in da.dims)
+                    shape = tuple(int(s) for s in da.shape)
+                    dtype = np.dtype(da.dtype)
+                    attrs = dict(da.attrs) if keep_attrs else {}
+                    needs_rechunk = (
+                        not any(s == 0 for s in shape)
+                        and bool(set(dims) & (target_dim_set | stream_dim_set))
+                    )
+                    if not needs_rechunk:
+                        tpl[name_s] = (dims, np.asarray(da.values), attrs)
+                        var_enc = _strip_stale_zarr_encoding(cur_encoding.get(name_s) if cur_encoding else None)
+                        if var_enc:
+                            clean_encoding[name_s] = var_enc
+                        continue
+
+                    var_chunks = tuple(
+                        min(max(1, int(st_write_map.get(d, sz))), max(1, int(sz)))
+                        if sz > 0
+                        else 1
+                        for d, sz in zip(dims, shape)
+                    )
+                    _attach_stream_template_var(
+                        tpl,
+                        clean_encoding,
+                        streamed_vars,
+                        name=name_s,
+                        dims=dims,
+                        shape=shape,
+                        chunks=var_chunks,
+                        dtype=dtype,
+                        attrs=attrs,
+                        user_encoding=cur_encoding,
+                        da_mod=da_mod,
+                    )
+
+                _initialize_zarr_store(tpl, clean_encoding, streamed_vars, cur_dst_info)
+                del tpl
+
+                write_grp = cur_dst_info.get("write_group")
+                for name_s in streamed_vars:
+                    arr_in = cur_src_grp[name_s]
+                    var_dims = tuple(str(d) for d in cur_src_ds[name_s].dims)
+                    var_shape = tuple(int(s) for s in arr_in.shape)
+                    if any(s == 0 for s in var_shape):
+                        continue
+                    var_chunks = clean_encoding[name_s]["chunks"]
+                    itemsize = max(1, int(np.dtype(arr_in.dtype).itemsize))
+
+                    planned_box = [
+                        min(max(1, int(st_read_map.get(d, wc))), sz)
+                        for d, wc, sz in zip(var_dims, var_chunks, var_shape)
+                    ]
+                    box_input = (
+                        [min(b, c) for b, c in zip(planned_box, var_chunks)]
+                        if int(np.prod(planned_box)) * itemsize > stage_budget
+                        else planned_box
+                    )
+                    read_box = tuple(
+                        int(x)
+                        for x in rs_planner.consolidate_chunks(
+                            list(var_shape), box_input, itemsize, stage_budget, None, None
+                        )
+                    )
+
+                    direct_ok = write_grp is not None and _can_direct_zarr_write(
+                        name_s,
+                        arr_in.dtype,
+                        write_grp,
+                        encoding=cur_encoding,
+                        da=cur_src_ds[name_s],
+                    )
+                    for box_slices in _iter_dim_slices(var_shape, read_box):
+                        block = np.asarray(arr_in[box_slices])
+                        _write_rechunk_block(
+                            rs_planner,
+                            xr_mod,
+                            block=block,
+                            box_slices=box_slices,
+                            var_chunks=var_chunks,
+                            var_dims=var_dims,
+                            name_s=name_s,
+                            direct_ok=direct_ok,
+                            write_grp=write_grp,
+                            dst_info=cur_dst_info,
+                        )
+                        del block
+
+                if zarr_major >= 3 and hasattr(cur_src_grp, "store"):
+                    with contextlib.suppress(Exception):
+                        cur_src_grp.store.close()
+                if hasattr(cur_src_ds, "close"):
+                    with contextlib.suppress(Exception):
+                        cur_src_ds.close()
+
+                if is_last:
+                    final_out_ds = _finalize_zarr_target(cur_dst_info, commit_message=commit_message)
+                else:
+                    if zarr_major >= 3 and write_grp is not None and hasattr(write_grp, "store"):
+                        with contextlib.suppress(Exception):
+                            write_grp.store.close()
+                    cur_src_store = cur_dst_info["store"]
+
+            assert final_out_ds is not None
+            return final_out_ds
+        finally:
+            for ds_open in open_datasets_to_close:
+                if hasattr(ds_open, "close"):
+                    with contextlib.suppress(Exception):
+                        ds_open.close()
+            if temp_dir_obj is not None:
+                try:
+                    temp_dir_obj.cleanup()
+                except Exception:
+                    shutil.rmtree(temp_dir_obj.name, ignore_errors=True)
 
 
-@overload
-def stream_regrid(
-    source: xr.DataArray,
-    *,
-    target_grid: Any = None,
-    regridder: Regridder | None = None,
-    source_grid: Any = None,
-    method: str = "linear",
-    ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy: str = "error",
-    nonlinear: str | None = None,
-    polar_mode: str = "legacy",
-    missing_value: Any = None,
-    chunks: Any = None,
-    batch_size: int | str | None = "auto",
-    max_mem: int | float | str | None = "auto",
-    variables: Sequence[str] | None = None,
-    vector_pairs: Any = None,
-    vertical_fn: Any = None,
-    output_store: None = None,
-    zarr_format: int | None = 3,
-    mode: str = "w",
-    overwrite: bool = False,
-    consolidated: bool | None = None,
-    commit_message: str | None = None,
-    keep_attrs: bool = True,
-    skip_non_horizontal: bool = True,
-    rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False,
-    src_mask: Any = None,
-    group: str | None = None,
-    source_group: str | None = None,
-    target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None,
-    temp_store: Any = None,
-    num_workers: int | None = None,
-    num_threads: int | None = None,
-    extra_private_bytes: int = 0,
-    shared_mmap_bytes: int | None = None,
-    total_levels: int | None = None,
-    per_level_bytes: int | None = None,
-    storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
-    clamp_low_ram: bool | None = None,
-    memory_estimate: Any = None,
-    accumulator: Any = None,
-    policy: Any = None,
-    **method_kwargs: Any,
-) -> xr.DataArray: ...
-
-
-@overload
-def stream_regrid(
-    source: xr.DataArray,
-    *,
-    target_grid: Any = None,
-    regridder: Regridder | None = None,
-    source_grid: Any = None,
-    method: str = "linear",
-    ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy: str = "error",
-    nonlinear: str | None = None,
-    polar_mode: str = "legacy",
-    missing_value: Any = None,
-    chunks: Any = None,
-    batch_size: int | str | None = "auto",
-    max_mem: int | float | str | None = "auto",
-    variables: Sequence[str] | None = None,
-    vector_pairs: Any = None,
-    vertical_fn: Any = None,
-    output_store: str | os.PathLike[str] | Mapping[Any, Any],
-    zarr_format: int | None = 3,
-    mode: str = "w",
-    overwrite: bool = False,
-    consolidated: bool | None = None,
-    commit_message: str | None = None,
-    keep_attrs: bool = True,
-    skip_non_horizontal: bool = True,
-    rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False,
-    src_mask: Any = None,
-    group: str | None = None,
-    source_group: str | None = None,
-    target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None,
-    temp_store: Any = None,
-    num_workers: int | None = None,
-    num_threads: int | None = None,
-    extra_private_bytes: int = 0,
-    shared_mmap_bytes: int | None = None,
-    total_levels: int | None = None,
-    per_level_bytes: int | None = None,
-    storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
-    clamp_low_ram: bool | None = None,
-    memory_estimate: Any = None,
-    accumulator: Any = None,
-    policy: Any = None,
-    **method_kwargs: Any,
-) -> xr.Dataset: ...
-
-
-@overload
-def stream_regrid(
-    source: xr.Dataset | str | os.PathLike[str] | Mapping[Any, Any],
-    *,
-    target_grid: Any = None,
-    regridder: Regridder | None = None,
-    source_grid: Any = None,
-    method: str = "linear",
-    ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy: str = "error",
-    nonlinear: str | None = None,
-    polar_mode: str = "legacy",
-    missing_value: Any = None,
-    chunks: Any = None,
-    batch_size: int | str | None = "auto",
-    max_mem: int | float | str | None = "auto",
-    variables: Sequence[str] | None = None,
-    vector_pairs: Any = None,
-    vertical_fn: Any = None,
-    output_store: Any = None,
-    zarr_format: int | None = 3,
-    mode: str = "w",
-    overwrite: bool = False,
-    consolidated: bool | None = None,
-    commit_message: str | None = None,
-    keep_attrs: bool = True,
-    skip_non_horizontal: bool = True,
-    rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False,
-    src_mask: Any = None,
-    group: str | None = None,
-    source_group: str | None = None,
-    target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None,
-    temp_store: Any = None,
-    num_workers: int | None = None,
-    num_threads: int | None = None,
-    extra_private_bytes: int = 0,
-    shared_mmap_bytes: int | None = None,
-    total_levels: int | None = None,
-    per_level_bytes: int | None = None,
-    storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
-    clamp_low_ram: bool | None = None,
-    memory_estimate: Any = None,
-    accumulator: Any = None,
-    policy: Any = None,
-    **method_kwargs: Any,
-) -> xr.Dataset: ...
-
-
-@overload
-def stream_regrid(
+@contextlib.contextmanager
+def _open_resolved_stream_source(
     source: Any,
     *,
-    target_grid: Any = None,
-    regridder: Regridder | None = None,
-    source_grid: Any = None,
-    method: str = "linear",
-    ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy: str = "error",
-    nonlinear: str | None = None,
-    polar_mode: str = "legacy",
-    missing_value: Any = None,
-    chunks: Any = None,
-    batch_size: int | str | None = "auto",
-    max_mem: int | float | str | None = "auto",
-    variables: Sequence[str] | None = None,
-    vector_pairs: Any = None,
-    vertical_fn: Any = None,
-    output_store: Any = None,
-    zarr_format: int | None = 3,
-    mode: str = "w",
-    overwrite: bool = False,
-    consolidated: bool | None = None,
-    commit_message: str | None = None,
-    keep_attrs: bool = True,
-    skip_non_horizontal: bool = True,
-    rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False,
-    src_mask: Any = None,
-    group: str | None = None,
-    source_group: str | None = None,
-    target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None,
-    temp_store: Any = None,
-    num_workers: int | None = None,
-    num_threads: int | None = None,
-    extra_private_bytes: int = 0,
-    shared_mmap_bytes: int | None = None,
-    total_levels: int | None = None,
-    per_level_bytes: int | None = None,
-    storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
-    clamp_low_ram: bool | None = None,
-    memory_estimate: Any = None,
-    accumulator: Any = None,
-    policy: Any = None,
-    **method_kwargs: Any,
-) -> xr.DataArray | xr.Dataset: ...
-
-
-def stream_regrid(
-    source: Any,
-    *,
-    target_grid: Any = None,
-    regridder: Regridder | None = None,
-    source_grid: Any = None,
-    method: str = "linear",
-    ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy: str = "error",
-    nonlinear: str | None = None,
-    polar_mode: str = "legacy",
-    missing_value: Any = None,
-    chunks: Any = None,
-    batch_size: int | str | None = "auto",
-    max_mem: int | float | str | None = "auto",
-    variables: Sequence[str] | None = None,
-    vector_pairs: Any = None,
-    vertical_fn: Any = None,
-    output_store: Any = None,
-    zarr_format: int | None = 3,
-    mode: str = "w",
-    overwrite: bool = False,
-    consolidated: bool | None = None,
-    commit_message: str | None = None,
-    keep_attrs: bool = True,
-    skip_non_horizontal: bool = True,
-    rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False,
-    src_mask: Any = None,
-    group: str | None = None,
-    source_group: str | None = None,
-    target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None,
-    temp_store: Any = None,
-    num_workers: int | None = None,
-    num_threads: int | None = None,
-    extra_private_bytes: int = 0,
-    shared_mmap_bytes: int | None = None,
-    total_levels: int | None = None,
-    per_level_bytes: int | None = None,
-    storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
-    clamp_low_ram: bool | None = None,
-    memory_estimate: Any = None,
-    accumulator: Any = None,
-    policy: Any = None,
-    **method_kwargs: Any,
-) -> xr.DataArray | xr.Dataset:
-    """Stream out-of-core horizontal (and optional vertical) regridding over xarray, Zarr v3, or Icechunk.
-
-    Plans swap-safe outer batch windows via :func:`plan_stream_regrid`, adapts batch
-    sizes online via a closed-loop RSS governor, streams scalar and coupled
-    ``vector_pairs`` directly into memory, Zarr v3 sharded stores, or two-stage
-    temporary rechunking stores, and commits Icechunk sessions atomically.
-    """
+    source_group: str | None,
+    group: str | None,
+    target_grid: Any,
+    regridder: Regridder | None,
+    source_grid: Any,
+    method: str,
+    ntrunc: int | None,
+    chunk_size: int | Literal["auto"] | None,
+    missing_policy: str,
+    nonlinear: str | None,
+    polar_mode: str,
+    missing_value: Any,
+    variables: Sequence[str] | None,
+    vector_pairs: Any,
+    skip_non_horizontal: bool,
+    method_kwargs: dict[str, Any],
+) -> Iterator[
+    tuple[
+        xr.DataArray | xr.Dataset,
+        xr.Dataset,
+        bool,
+        str | None,
+        bool,
+        list[str],
+        Regridder,
+        list[str],
+        list[tuple[str, str]],
+        list[str],
+        dict[str, tuple[tuple[str, ...], list[str]]],
+    ]
+]:
     eff_source_group = source_group if source_group is not None else group
-    eff_target_group = target_group if target_group is not None else group
-
     src_obj, opened_from_store, opened_session = _resolve_input_source(
         source,
         source_group=eff_source_group,
         consolidated=None,
     )
-
     try:
         was_dataarray = is_dataarray(src_obj)
-        da_var_name: str | None = str(src_obj.name or "data") if is_dataarray(src_obj) else None
+        da_var_name: str | None = str(src_obj.name or "data") if was_dataarray else None
         src_ds: xr.Dataset
-        if is_dataarray(src_obj):
+        if was_dataarray:
             assert da_var_name is not None
             src_ds = src_obj.to_dataset(name=da_var_name)
         elif is_dataset(src_obj):
@@ -4069,18 +3421,6 @@ def stream_regrid(
         else:
             raise TypeError("source must be an xarray.DataArray or xarray.Dataset")
 
-        target_info = (
-            _resolve_output_target(
-                output_store,
-                target_group=eff_target_group,
-                zarr_format=zarr_format,
-                mode=mode,
-                overwrite=overwrite,
-                consolidated=consolidated,
-            )
-            if output_store is not None
-            else None
-        )
         candidate_vars = (
             [str(v) for v in src_ds.data_vars]
             if variables is None
@@ -4108,6 +3448,255 @@ def stream_regrid(
             vector_pairs=vector_pairs,
             skip_non_horizontal=skip_non_horizontal,
         )
+        yield (
+            src_obj,
+            src_ds,
+            was_dataarray,
+            da_var_name,
+            opened_from_store,
+            candidate_vars,
+            rg,
+            scalar_vars,
+            pairs,
+            non_horiz_vars,
+            horiz_specs,
+        )
+    finally:
+        if opened_from_store and hasattr(src_obj, "close"):
+            with contextlib.suppress(Exception):
+                src_obj.close()
+        if opened_session is not None and hasattr(opened_session, "close"):
+            with contextlib.suppress(Exception):
+                opened_session.close()
+
+
+def plan_stream_regrid(
+    source: Any, *, target_grid: Any = None, regridder: Regridder | None = None,
+    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
+    chunks: Any = None, batch_size: int | str | None = "auto",
+    max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
+    vector_pairs: Any = None, vertical_fn: Any = None, output_store: Any = None,
+    zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
+    consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
+    skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    source_group: str | None = None, target_group: str | None = None,
+    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None, total_levels: int | None = None,
+    per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
+    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+) -> StreamRegridPlan:
+    """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
+
+    Inspects input store chunk geometry and live OS/cgroup/scheduler RAM via the
+    Rust planner, chooses ``"direct_single_pass"``, ``"zarr_v3_sharded"``, or
+    ``"two_stage_temp_store"`` within ``max_mem``, and returns a runnable
+    :class:`StreamRegridPlan` (see :meth:`StreamRegridPlan.execute`).
+    """
+    with _open_resolved_stream_source(
+        source, source_group=source_group, group=group, target_grid=target_grid,
+        regridder=regridder, source_grid=source_grid, method=method, ntrunc=ntrunc,
+        chunk_size=chunk_size, missing_policy=missing_policy, nonlinear=nonlinear,
+        polar_mode=polar_mode, missing_value=missing_value, variables=variables,
+        vector_pairs=vector_pairs, skip_non_horizontal=skip_non_horizontal,
+        method_kwargs=method_kwargs,
+    ) as (
+        src_obj, src_ds, _, _, _, candidate_vars, rg, scalar_vars, pairs, _, horiz_specs,
+    ):
+        if zarr_format is None or int(zarr_format) == 3:
+            if importlib.util.find_spec("zarr") is not None:
+                zarr_mod = _import_zarr()
+                sharding_ok = _resolve_zarr_format(zarr_mod, zarr_format) == 3 and _zarr_major_version(zarr_mod) >= 3
+            else:
+                sharding_ok = True
+        else:
+            sharding_ok = False
+
+        exec_kwargs: dict[str, Any] = {
+            "target_grid": target_grid, "regridder": rg, "source_grid": source_grid,
+            "method": method, "ntrunc": ntrunc, "chunk_size": chunk_size,
+            "missing_policy": missing_policy, "nonlinear": nonlinear, "polar_mode": polar_mode,
+            "missing_value": missing_value, "chunks": chunks, "batch_size": batch_size,
+            "max_mem": max_mem, "variables": variables, "vector_pairs": vector_pairs,
+            "vertical_fn": vertical_fn, "output_store": output_store, "zarr_format": zarr_format,
+            "mode": mode, "overwrite": overwrite, "consolidated": consolidated,
+            "commit_message": commit_message, "keep_attrs": keep_attrs,
+            "skip_non_horizontal": skip_non_horizontal, "rotate_from_grid": rotate_from_grid,
+            "rotate_to_grid": rotate_to_grid, "src_mask": src_mask, "group": group,
+            "source_group": source_group, "target_group": target_group, "encoding": encoding,
+            "temp_store": temp_store, "num_workers": num_workers, "num_threads": num_threads,
+            "extra_private_bytes": extra_private_bytes, "shared_mmap_bytes": shared_mmap_bytes,
+            "total_levels": total_levels, "per_level_bytes": per_level_bytes,
+            "storage_chunk_levels": storage_chunk_levels, "prefetch_buffers": prefetch_buffers,
+            "clamp_low_ram": clamp_low_ram, "policy": policy, **method_kwargs,
+        }
+        with scoped_threads(num_threads):
+            plan, _, _, _, _ = _compute_stream_plan(
+                src_obj, src_ds, rg,
+                scalar_vars=scalar_vars, vector_pairs=pairs, horiz_specs=horiz_specs,
+                candidate_vars=candidate_vars, chunks=chunks, batch_size=batch_size,
+                max_mem=max_mem, vertical_fn=vertical_fn, zarr_format=zarr_format,
+                zarr_v3_sharding_available=sharding_ok, num_workers=num_workers,
+                extra_private_bytes=extra_private_bytes, shared_mmap_bytes=shared_mmap_bytes,
+                total_levels=total_levels, per_level_bytes=per_level_bytes,
+                storage_chunk_levels=storage_chunk_levels, prefetch_buffers=prefetch_buffers,
+                clamp_low_ram=clamp_low_ram, memory_estimate=memory_estimate,
+                accumulator=accumulator, policy=policy, chunk_size=chunk_size,
+                exec_source=source, exec_kwargs=exec_kwargs,
+            )
+        return plan
+
+
+@overload
+def stream_regrid(
+    source: xr.DataArray, *, target_grid: Any = None, regridder: Regridder | None = None,
+    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
+    chunks: Any = None, batch_size: int | str | None = "auto",
+    max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
+    vector_pairs: Any = None, vertical_fn: Any = None, output_store: None = None,
+    zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
+    consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
+    skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    source_group: str | None = None, target_group: str | None = None,
+    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None, total_levels: int | None = None,
+    per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
+    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+) -> xr.DataArray: ...
+
+
+@overload
+def stream_regrid(
+    source: xr.DataArray, *, target_grid: Any = None, regridder: Regridder | None = None,
+    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
+    chunks: Any = None, batch_size: int | str | None = "auto",
+    max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
+    vector_pairs: Any = None, vertical_fn: Any = None,
+    output_store: str | os.PathLike[str] | Mapping[Any, Any],
+    zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
+    consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
+    skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    source_group: str | None = None, target_group: str | None = None,
+    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None, total_levels: int | None = None,
+    per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
+    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+) -> xr.Dataset: ...
+
+
+@overload
+def stream_regrid(
+    source: xr.Dataset | str | os.PathLike[str] | Mapping[Any, Any], *,
+    target_grid: Any = None, regridder: Regridder | None = None, source_grid: Any = None,
+    method: str = "linear", ntrunc: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
+    chunks: Any = None, batch_size: int | str | None = "auto",
+    max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
+    vector_pairs: Any = None, vertical_fn: Any = None, output_store: Any = None,
+    zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
+    consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
+    skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    source_group: str | None = None, target_group: str | None = None,
+    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None, total_levels: int | None = None,
+    per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
+    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+) -> xr.Dataset: ...
+
+
+@overload
+def stream_regrid(
+    source: Any, *, target_grid: Any = None, regridder: Regridder | None = None,
+    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
+    chunks: Any = None, batch_size: int | str | None = "auto",
+    max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
+    vector_pairs: Any = None, vertical_fn: Any = None, output_store: Any = None,
+    zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
+    consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
+    skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    source_group: str | None = None, target_group: str | None = None,
+    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None, total_levels: int | None = None,
+    per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
+    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+) -> xr.DataArray | xr.Dataset: ...
+
+
+def stream_regrid(
+    source: Any, *, target_grid: Any = None, regridder: Regridder | None = None,
+    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
+    chunks: Any = None, batch_size: int | str | None = "auto",
+    max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
+    vector_pairs: Any = None, vertical_fn: Any = None, output_store: Any = None,
+    zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
+    consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
+    skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    source_group: str | None = None, target_group: str | None = None,
+    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None, total_levels: int | None = None,
+    per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
+    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+) -> xr.DataArray | xr.Dataset:
+    """Stream out-of-core horizontal (and optional vertical) regridding over xarray, Zarr v3, or Icechunk.
+
+    Plans swap-safe outer batch windows via :func:`plan_stream_regrid`, adapts batch
+    sizes online via a closed-loop RSS governor, streams scalar and coupled
+    ``vector_pairs`` directly into memory, Zarr v3 sharded stores, or two-stage
+    temporary rechunking stores, and commits Icechunk sessions atomically.
+    """
+    eff_target_group = target_group if target_group is not None else group
+
+    with _open_resolved_stream_source(
+        source, source_group=source_group, group=group, target_grid=target_grid,
+        regridder=regridder, source_grid=source_grid, method=method, ntrunc=ntrunc,
+        chunk_size=chunk_size, missing_policy=missing_policy, nonlinear=nonlinear,
+        polar_mode=polar_mode, missing_value=missing_value, variables=variables,
+        vector_pairs=vector_pairs, skip_non_horizontal=skip_non_horizontal,
+        method_kwargs=method_kwargs,
+    ) as (
+        src_obj, src_ds, was_dataarray, da_var_name, opened_from_store,
+        candidate_vars, rg, scalar_vars, pairs, non_horiz_vars, horiz_specs,
+    ):
+        target_info = (
+            _resolve_output_target(
+                output_store,
+                target_group=eff_target_group,
+                zarr_format=zarr_format,
+                mode=mode,
+                overwrite=overwrite,
+                consolidated=consolidated,
+            )
+            if output_store is not None
+            else None
+        )
 
         sharding_ok = bool(
             target_info is not None
@@ -4116,31 +3705,16 @@ def stream_regrid(
         )
         with scoped_threads(num_threads):
             plan, stream_dims, stream_shape, explicit_batch_size, explicit_max_mem = _compute_stream_plan(
-                src_obj,
-                src_ds,
-                rg,
-                scalar_vars=scalar_vars,
-                vector_pairs=pairs,
-                horiz_specs=horiz_specs,
-                candidate_vars=candidate_vars,
-                chunks=chunks,
-                batch_size=batch_size,
-                max_mem=max_mem,
-                vertical_fn=vertical_fn,
-                zarr_format=zarr_format,
-                zarr_v3_sharding_available=sharding_ok,
-                num_workers=num_workers,
-                extra_private_bytes=extra_private_bytes,
-                shared_mmap_bytes=shared_mmap_bytes,
-                total_levels=total_levels,
-                per_level_bytes=per_level_bytes,
-                storage_chunk_levels=storage_chunk_levels,
-                prefetch_buffers=prefetch_buffers,
-                clamp_low_ram=clamp_low_ram,
-                memory_estimate=memory_estimate,
-                accumulator=accumulator,
-                policy=policy,
-                chunk_size=chunk_size,
+                src_obj, src_ds, rg,
+                scalar_vars=scalar_vars, vector_pairs=pairs, horiz_specs=horiz_specs,
+                candidate_vars=candidate_vars, chunks=chunks, batch_size=batch_size,
+                max_mem=max_mem, vertical_fn=vertical_fn, zarr_format=zarr_format,
+                zarr_v3_sharding_available=sharding_ok, num_workers=num_workers,
+                extra_private_bytes=extra_private_bytes, shared_mmap_bytes=shared_mmap_bytes,
+                total_levels=total_levels, per_level_bytes=per_level_bytes,
+                storage_chunk_levels=storage_chunk_levels, prefetch_buffers=prefetch_buffers,
+                clamp_low_ram=clamp_low_ram, memory_estimate=memory_estimate,
+                accumulator=accumulator, policy=policy, chunk_size=chunk_size,
             )
 
             is_auto_cs = isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"
@@ -4179,43 +3753,11 @@ def stream_regrid(
                     explicit_batch_size=explicit_batch_size,
                     num_threads=num_threads,
                 )
-            if plan.strategy == "two_stage_temp_store":
-                return _execute_two_stage_rechunk(
-                    src_obj,
-                    src_ds,
-                    rg,
-                    target_info,
-                    was_dataarray=was_dataarray,
-                    da_var_name=da_var_name,
-                    opened_from_store=opened_from_store,
-                    scalar_vars=scalar_vars,
-                    pairs=pairs,
-                    non_horiz_vars=non_horiz_vars,
-                    horiz_specs=horiz_specs,
-                    stream_dims=stream_dims,
-                    stream_shape=stream_shape,
-                    plan=plan,
-                    explicit_batch_size=explicit_batch_size,
-                    explicit_max_mem=explicit_max_mem,
-                    chunks=chunks,
-                    vertical_fn=vertical_fn,
-                    keep_attrs=keep_attrs,
-                    rotate_from_grid=rotate_from_grid,
-                    rotate_to_grid=rotate_to_grid,
-                    src_mask=src_mask,
-                    eff_cs=eff_cs,
-                    encoding=encoding,
-                    commit_message=commit_message,
-                    output_store=output_store,
-                    temp_store=temp_store,
-                    num_threads=num_threads,
-                )
 
-            return _stream_to_zarr_direct(
-                src_obj,
-                src_ds,
-                rg,
-                target_info,
+            exec_ctx = _StreamExecCtx(
+                src_obj=src_obj,
+                src_ds=src_ds,
+                rg=rg,
                 was_dataarray=was_dataarray,
                 da_var_name=da_var_name,
                 opened_from_store=opened_from_store,
@@ -4225,9 +3767,6 @@ def stream_regrid(
                 horiz_specs=horiz_specs,
                 stream_dims=stream_dims,
                 stream_shape=stream_shape,
-                batch_size_map=plan.batch_sizes,
-                write_chunk_map=plan.write_chunks,
-                shard_chunk_map=plan.shard_chunks,
                 plan=plan,
                 explicit_batch_size=explicit_batch_size,
                 explicit_max_mem=explicit_max_mem,
@@ -4242,15 +3781,21 @@ def stream_regrid(
                 commit_message=commit_message,
                 num_threads=num_threads,
             )
-    finally:
-        if opened_from_store and hasattr(src_obj, "close"):
-            try:
-                src_obj.close()
-            except Exception:
-                pass
-        if opened_session is not None and hasattr(opened_session, "close"):
-            with contextlib.suppress(Exception):
-                opened_session.close()
+            if plan.strategy == "two_stage_temp_store":
+                return _execute_two_stage_rechunk(
+                    exec_ctx,
+                    target_info,
+                    output_store=output_store,
+                    temp_store=temp_store,
+                )
+
+            return _stream_to_zarr_direct(
+                exec_ctx,
+                target_info,
+                batch_size_map=plan.batch_sizes,
+                write_chunk_map=plan.write_chunks,
+                shard_chunk_map=plan.shard_chunks,
+            )
 
 
 def regrid_zarr(

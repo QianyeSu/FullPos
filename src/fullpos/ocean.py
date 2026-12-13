@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 import math
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
 import numpy as np
 
@@ -54,9 +54,14 @@ from ._xarray_compat import (
     is_dataset,
 )
 from .metadata import append_history
-from .native import add_native_runtime_dir
+from .native import get_native_module
 
-_NATIVE_MOD: Any = None
+_OceanFieldT = TypeVar(
+    "_OceanFieldT",
+    "xr.DataArray",
+    "xr.Dataset",
+    "np.ndarray[Any, Any]",
+)
 
 _OCEAN_VERTICAL_DIM_CANDIDATES: tuple[str, ...] = (
     "deptht",
@@ -134,13 +139,7 @@ __all__ = [
 
 
 def _get_native() -> Any:
-    global _NATIVE_MOD
-    if _NATIVE_MOD is None:
-        add_native_runtime_dir()
-        from . import _fullpos_rs
-
-        _NATIVE_MOD = _fullpos_rs
-    return _NATIVE_MOD
+    return get_native_module()
 
 
 def _normalize_target(target: str) -> tuple[str, float | None]:
@@ -1805,6 +1804,20 @@ def _finalize_ocean_acc_output(
     return np.ascontiguousarray(res, dtype=out_dtype)
 
 
+def _infer_eff_pos_down(
+    positive_down: bool | None,
+    src_z: tuple[Any, tuple[str, ...]] | None,
+    src_e: tuple[Any, tuple[str, ...]] | None,
+) -> bool:
+    if positive_down is not None:
+        return bool(positive_down)
+    if src_z is not None and not is_dask_array(src_z[0]):
+        return _infer_positive_down_arr(np.asarray(src_z[0]))
+    if src_e is not None and not is_dask_array(src_e[0]):
+        return _infer_positive_down_arr(np.asarray(src_e[0]))
+    return True
+
+
 def _stream_ocean(
     *,
     v_data: np.ndarray,
@@ -1842,14 +1855,7 @@ def _stream_ocean(
     ncol = n_outer * n_inner
     out_dtype = np.dtype(np.float32) if np.dtype(v_data.dtype) == np.float32 else np.dtype(np.float64)
 
-    if positive_down is not None:
-        eff_pos_down = bool(positive_down)
-    elif src_z is not None:
-        eff_pos_down = _infer_positive_down_arr(src_z[0])
-    elif src_e is not None:
-        eff_pos_down = _infer_positive_down_arr(src_e[0])
-    else:
-        eff_pos_down = True
+    eff_pos_down = _infer_eff_pos_down(positive_down, src_z, src_e)
 
     dst_coords, nout = _prepare_acc_dst_coords(
         method_kind=method_kind,
@@ -2514,6 +2520,146 @@ def _stream_ocean_lazy_vertical(
     return cur.item()
 
 
+def _is_1d_isopycnal_input(
+    v_data: Any,
+    target_kind: str,
+    dens: tuple[Any, tuple[str, ...]] | None,
+    temp: tuple[Any, tuple[str, ...]] | None,
+    sal: tuple[Any, tuple[str, ...]] | None,
+) -> bool:
+    return (
+        target_kind == "isopycnal"
+        and v_data.ndim == 1
+        and (
+            (dens is not None and dens[0].ndim > 1)
+            or (temp is not None and temp[0].ndim > 1)
+            or (sal is not None and sal[0].ndim > 1)
+        )
+    )
+
+
+def _execute_ocean_interp_unit(
+    *,
+    v_data: np.ndarray,
+    v_dims: tuple[str, ...],
+    v_is_1d: bool,
+    base_shape: tuple[int, ...],
+    base_dims: tuple[str, ...],
+    vdim: str | None,
+    axis: int,
+    nout: int,
+    itemsize: int,
+    can_acc: bool,
+    target_kind: str,
+    method_kind: str,
+    levels_arr: np.ndarray | None,
+    src_z: tuple[np.ndarray, tuple[str, ...]] | None,
+    dst_z: tuple[Any, tuple[str, ...]] | None,
+    src_e: tuple[np.ndarray, tuple[str, ...]] | None,
+    dst_e: tuple[Any, tuple[str, ...]] | None,
+    src_th: tuple[np.ndarray, tuple[str, ...]] | None,
+    dst_th: tuple[Any, tuple[str, ...]] | None,
+    dens: tuple[np.ndarray, tuple[str, ...]] | None,
+    temp: tuple[np.ndarray, tuple[str, ...]] | None,
+    sal: tuple[np.ndarray, tuple[str, ...]] | None,
+    bathy: tuple[np.ndarray, tuple[str, ...]] | None,
+    ssh: tuple[np.ndarray, tuple[str, ...]] | None,
+    cs_arr: np.ndarray | None,
+    hc: float,
+    vtransform: int,
+    positive_down: bool | None,
+    inversion_mode: str,
+    extrapolate: str,
+    p_ref_val: float,
+    eos: str,
+    density_anomaly: bool,
+    auto_stream: bool | None,
+    chunk_size: int | Literal["auto"] | None,
+    num_threads: int | None,
+) -> np.ndarray:
+    nlev = int(base_shape[axis])
+    ncol = max(1, math.prod(base_shape) // max(1, nlev))
+    n_fields = 3 if (target_kind == "isopycnal" and dens is None and temp is not None) else 2
+    eff_k = _plan_ocean_interp_slab_k(
+        nlev=nlev,
+        ncol=ncol,
+        nout=nout,
+        itemsize=itemsize,
+        n_active_fields=n_fields,
+        target_kind=target_kind,
+        method_kind=method_kind,
+        chunk_size=chunk_size,
+    )
+    if can_acc and ncol > 0 and nlev > 0 and (auto_stream is True or eff_k < nlev):
+        step_k = eff_k
+        if auto_stream is True and eff_k >= nlev and nlev > 1:
+            if isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto":
+                step_k = max(1, min(16, nlev // 2))
+        return _stream_ocean(
+            v_data=v_data,
+            v_dims=v_dims,
+            v_is_1d=v_is_1d,
+            base_shape=base_shape,
+            base_dims=base_dims,
+            vdim=vdim,
+            axis=axis,
+            target_kind=target_kind,
+            method_kind=method_kind,
+            levels_arr=levels_arr,
+            src_z=src_z,
+            dst_z=dst_z,
+            src_e=src_e,
+            dst_e=dst_e,
+            src_th=src_th,
+            dst_th=dst_th,
+            temp=temp,
+            sal=sal,
+            bathy=bathy,
+            p_ref_val=p_ref_val,
+            eos=eos,
+            positive_down=positive_down,
+            inversion_mode=inversion_mode,
+            extrapolate=extrapolate,
+            step_k=step_k,
+            num_threads=num_threads,
+        )
+
+    dens_arr = None if dens is None else dens[0]
+    if target_kind == "isopycnal" and dens_arr is None and temp is not None and sal is not None:
+        dens_arr = ocean_potential_density(
+            temp[0],
+            sal[0],
+            p_ref=p_ref_val,
+            eos=eos,
+            anomaly=density_anomaly,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
+    with scoped_threads(num_threads):
+        return _interpolate_core(
+            v_data,
+            target_kind=target_kind,
+            method_kind=method_kind,
+            axis=axis,
+            levels_arr=levels_arr,
+            src_z_arr=None if src_z is None else src_z[0],
+            dst_z_arr=None if dst_z is None else dst_z[0],
+            src_edges_arr=None if src_e is None else src_e[0],
+            dst_edges_arr=None if dst_e is None else dst_e[0],
+            src_thick_arr=None if src_th is None else src_th[0],
+            dst_thick_arr=None if dst_th is None else dst_th[0],
+            density_arr=dens_arr,
+            bathy_arr=None if bathy is None else bathy[0],
+            ssh_arr=None if ssh is None else ssh[0],
+            cs_arr=cs_arr,
+            hc=hc,
+            vtransform=vtransform,
+            positive_down=positive_down,
+            inversion_mode=inversion_mode,
+            extrapolate=extrapolate,
+        )
+
+
 def _interpolate_chunked(
     v_data: Any,
     v_dims: tuple[str, ...],
@@ -2565,14 +2711,7 @@ def _interpolate_chunked(
         item is not None and is_dask_array(item[0]) for item in aux_entries.values()
     )
 
-    if positive_down is not None:
-        eff_pos_down = bool(positive_down)
-    elif src_z is not None and not is_dask_array(src_z[0]):
-        eff_pos_down = _infer_positive_down_arr(np.asarray(src_z[0]))
-    elif src_e is not None and not is_dask_array(src_e[0]):
-        eff_pos_down = _infer_positive_down_arr(np.asarray(src_e[0]))
-    else:
-        eff_pos_down = True
+    eff_pos_down = _infer_eff_pos_down(positive_down, src_z, src_e)
 
     can_acc = _can_use_ocean_stream_accumulator(
         target_kind=target_kind,
@@ -2595,9 +2734,8 @@ def _interpolate_chunked(
         auto_stream=auto_stream,
     )
 
-    if not has_dask:
-        v_np = np.asarray(v_data)
-        nout_est = _infer_interp_nout(
+    def _infer_nout() -> int:
+        return _infer_interp_nout(
             target_kind=target_kind,
             method_kind=method_kind,
             axis=axis,
@@ -2615,15 +2753,11 @@ def _interpolate_chunked(
             ),
             bathy=None if bathy is None else bathy[0],
         )
-        v_is_1d_np = (
-            target_kind == "isopycnal"
-            and v_np.ndim == 1
-            and (
-                (dens is not None and dens[0].ndim > 1)
-                or (temp is not None and temp[0].ndim > 1)
-                or (sal is not None and sal[0].ndim > 1)
-            )
-        )
+
+    if not has_dask:
+        v_np = np.asarray(v_data)
+        nout_est = _infer_nout()
+        v_is_1d_np = _is_1d_isopycnal_input(v_np, target_kind, dens, temp, sal)
         if v_is_1d_np:
             if dens is not None:
                 base_shape_np = tuple(int(s) for s in dens[0].shape)
@@ -2636,106 +2770,48 @@ def _interpolate_chunked(
             base_shape_np = tuple(int(s) for s in v_np.shape)
             base_dims_np = v_dims
 
-        nlev_np = int(base_shape_np[axis])
-        ncol_np = max(1, math.prod(base_shape_np) // max(1, nlev_np))
-        itemsize_np = max(1, int(np.dtype(v_np.dtype).itemsize))
-        n_fields_np = 3 if (target_kind == "isopycnal" and dens is None and temp is not None) else 2
-        eff_k_np = _plan_ocean_interp_slab_k(
-            nlev=nlev_np,
-            ncol=ncol_np,
+        return _execute_ocean_interp_unit(
+            v_data=v_np,
+            v_dims=v_dims,
+            v_is_1d=v_is_1d_np,
+            base_shape=base_shape_np,
+            base_dims=base_dims_np,
+            vdim=vdim,
+            axis=axis,
             nout=nout_est,
-            itemsize=itemsize_np,
-            n_active_fields=n_fields_np,
+            itemsize=max(1, int(np.dtype(v_np.dtype).itemsize)),
+            can_acc=can_acc,
             target_kind=target_kind,
             method_kind=method_kind,
+            levels_arr=levels_arr,
+            src_z=None if src_z is None else (np.asarray(src_z[0]), src_z[1]),
+            dst_z=None if dst_z is None else (np.asarray(dst_z[0]), dst_z[1]),
+            src_e=None if src_e is None else (np.asarray(src_e[0]), src_e[1]),
+            dst_e=None if dst_e is None else (np.asarray(dst_e[0]), dst_e[1]),
+            src_th=None if src_th is None else (np.asarray(src_th[0]), src_th[1]),
+            dst_th=None if dst_th is None else (np.asarray(dst_th[0]), dst_th[1]),
+            dens=None if dens is None else (np.asarray(dens[0]), dens[1]),
+            temp=None if temp is None else (np.asarray(temp[0]), temp[1]),
+            sal=None if sal is None else (np.asarray(sal[0]), sal[1]),
+            bathy=None if bathy is None else (np.asarray(bathy[0]), bathy[1]),
+            ssh=None if ssh is None else (np.asarray(ssh[0]), ssh[1]),
+            cs_arr=cs_arr,
+            hc=hc,
+            vtransform=vtransform,
+            positive_down=positive_down,
+            inversion_mode=inversion_mode,
+            extrapolate=extrapolate,
+            p_ref_val=p_ref_val,
+            eos=eos,
+            density_anomaly=density_anomaly,
+            auto_stream=auto_stream,
             chunk_size=chunk_size,
+            num_threads=num_threads,
         )
-        should_stream_np = (
-            can_acc
-            and ncol_np > 0
-            and nlev_np > 0
-            and (auto_stream is True or eff_k_np < nlev_np)
-        )
-        if should_stream_np:
-            step_k = eff_k_np
-            if auto_stream is True and eff_k_np >= nlev_np and nlev_np > 1:
-                if isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto":
-                    step_k = max(1, min(16, nlev_np // 2))
-            return _stream_ocean(
-                v_data=v_np,
-                v_dims=v_dims,
-                v_is_1d=v_is_1d_np,
-                base_shape=base_shape_np,
-                base_dims=base_dims_np,
-                vdim=vdim,
-                axis=axis,
-                target_kind=target_kind,
-                method_kind=method_kind,
-                levels_arr=levels_arr,
-                src_z=None if src_z is None else (np.asarray(src_z[0]), src_z[1]),
-                dst_z=dst_z,
-                src_e=None if src_e is None else (np.asarray(src_e[0]), src_e[1]),
-                dst_e=dst_e,
-                src_th=None if src_th is None else (np.asarray(src_th[0]), src_th[1]),
-                dst_th=dst_th,
-                temp=None if temp is None else (np.asarray(temp[0]), temp[1]),
-                sal=None if sal is None else (np.asarray(sal[0]), sal[1]),
-                bathy=None if bathy is None else (np.asarray(bathy[0]), bathy[1]),
-                p_ref_val=p_ref_val,
-                eos=eos,
-                positive_down=positive_down,
-                inversion_mode=inversion_mode,
-                extrapolate=extrapolate,
-                step_k=step_k,
-                num_threads=num_threads,
-            )
-
-        dens_np = None if dens is None else np.asarray(dens[0])
-        if target_kind == "isopycnal" and dens_np is None and temp is not None and sal is not None:
-            dens_np = ocean_potential_density(
-                np.asarray(temp[0]),
-                np.asarray(sal[0]),
-                p_ref=p_ref_val,
-                eos=eos,
-                anomaly=density_anomaly,
-                chunk_size=chunk_size,
-                num_threads=num_threads,
-            )
-        with scoped_threads(num_threads):
-            return _interpolate_core(
-                v_np,
-                target_kind=target_kind,
-                method_kind=method_kind,
-                axis=axis,
-                levels_arr=levels_arr,
-                src_z_arr=None if src_z is None else np.asarray(src_z[0]),
-                dst_z_arr=None if dst_z is None else np.asarray(dst_z[0]),
-                src_edges_arr=None if src_e is None else np.asarray(src_e[0]),
-                dst_edges_arr=None if dst_e is None else np.asarray(dst_e[0]),
-                src_thick_arr=None if src_th is None else np.asarray(src_th[0]),
-                dst_thick_arr=None if dst_th is None else np.asarray(dst_th[0]),
-                density_arr=dens_np,
-                bathy_arr=None if bathy is None else np.asarray(bathy[0]),
-                ssh_arr=None if ssh is None else np.asarray(ssh[0]),
-                cs_arr=cs_arr,
-                hc=hc,
-                vtransform=vtransform,
-                positive_down=positive_down,
-                inversion_mode=inversion_mode,
-                extrapolate=extrapolate,
-            )
 
     import dask.array as dask_da
 
-    v_is_1d = (
-        target_kind == "isopycnal"
-        and v_data.ndim == 1
-        and (
-            (dens is not None and dens[0].ndim > 1)
-            or (temp is not None and temp[0].ndim > 1)
-            or (sal is not None and sal[0].ndim > 1)
-        )
-    )
+    v_is_1d = _is_1d_isopycnal_input(v_data, target_kind, dens, temp, sal)
     if v_is_1d:
         if dens is not None:
             base_raw, base_dims = dens
@@ -2748,24 +2824,7 @@ def _interpolate_chunked(
         v_1d_np = None
 
     base_dask = base_raw if is_dask_array(base_raw) else dask_da.from_array(np.asarray(base_raw))
-    nout = _infer_interp_nout(
-        target_kind=target_kind,
-        method_kind=method_kind,
-        axis=axis,
-        levels_arr=levels_arr,
-        src_z=None if src_z is None else src_z[0],
-        dst_z=None if dst_z is None else dst_z[0],
-        src_e=None if src_e is None else src_e[0],
-        dst_e=None if dst_e is None else dst_e[0],
-        src_th=None if src_th is None else src_th[0],
-        dst_th=None if dst_th is None else dst_th[0],
-        dens=(
-            None
-            if dens is None and temp is None
-            else (dens[0] if dens is not None else temp[0])  # type: ignore[index]
-        ),
-        bathy=None if bathy is None else bathy[0],
-    )
+    nout = _infer_nout()
     out_dtype = np.dtype(np.float32) if np.dtype(v_data.dtype) == np.float32 else np.dtype(np.float64)
 
     def _has_vert_chunks(entry: tuple[Any, tuple[str, ...]] | None) -> bool:
@@ -2888,87 +2947,48 @@ def _interpolate_chunked(
         else:
             vals_blk = np.asarray(base_blk)
 
-        nlev_blk = int(base_blk.shape[axis])
-        ncol_blk = max(1, base_blk.size // max(1, nlev_blk))
-        eff_k_blk = _plan_ocean_interp_slab_k(
-            nlev=nlev_blk,
-            ncol=ncol_blk,
+        def _pair_for(key: str, orig: tuple[Any, tuple[str, ...]] | None) -> tuple[np.ndarray, tuple[str, ...]] | None:
+            arr_v = resolved[key]
+            return None if arr_v is None else (arr_v, base_dims if orig is None else orig[1])
+
+        return _execute_ocean_interp_unit(
+            v_data=vals_blk,
+            v_dims=v_dims,
+            v_is_1d=v_is_1d,
+            base_shape=tuple(int(s) for s in base_blk.shape),
+            base_dims=base_dims,
+            vdim=vdim,
+            axis=axis,
             nout=nout,
             itemsize=out_dtype.itemsize,
-            n_active_fields=3 if (target_kind == "isopycnal" and resolved["dens"] is None and resolved["temp"] is not None) else 2,
+            can_acc=can_acc,
             target_kind=target_kind,
             method_kind=method_kind,
+            levels_arr=levels_arr,
+            src_z=_pair_for("src_z", src_z),
+            dst_z=_pair_for("dst_z", dst_z),
+            src_e=_pair_for("src_e", src_e),
+            dst_e=_pair_for("dst_e", dst_e),
+            src_th=_pair_for("src_th", src_th),
+            dst_th=_pair_for("dst_th", dst_th),
+            dens=_pair_for("dens", dens),
+            temp=_pair_for("temp", temp),
+            sal=_pair_for("sal", sal),
+            bathy=_pair_for("bathy", bathy),
+            ssh=_pair_for("ssh", ssh),
+            cs_arr=cs_arr,
+            hc=hc,
+            vtransform=vtransform,
+            positive_down=positive_down,
+            inversion_mode=inversion_mode,
+            extrapolate=extrapolate,
+            p_ref_val=p_ref_val,
+            eos=eos,
+            density_anomaly=density_anomaly,
+            auto_stream=auto_stream,
             chunk_size=chunk_size,
+            num_threads=num_threads,
         )
-        if can_acc and ncol_blk > 0 and nlev_blk > 0 and (auto_stream is True or eff_k_blk < nlev_blk):
-            step_blk = eff_k_blk
-            if auto_stream is True and eff_k_blk >= nlev_blk and nlev_blk > 1:
-                if isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto":
-                    step_blk = max(1, min(16, nlev_blk // 2))
-            return _stream_ocean(
-                v_data=vals_blk,
-                v_dims=v_dims,
-                v_is_1d=v_is_1d,
-                base_shape=tuple(int(s) for s in base_blk.shape),
-                base_dims=base_dims,
-                vdim=vdim,
-                axis=axis,
-                target_kind=target_kind,
-                method_kind=method_kind,
-                levels_arr=levels_arr,
-                src_z=None if resolved["src_z"] is None else (resolved["src_z"], base_dims if src_z is None else src_z[1]),
-                dst_z=None if resolved["dst_z"] is None else (resolved["dst_z"], base_dims if dst_z is None else dst_z[1]),
-                src_e=None if resolved["src_e"] is None else (resolved["src_e"], base_dims if src_e is None else src_e[1]),
-                dst_e=None if resolved["dst_e"] is None else (resolved["dst_e"], base_dims if dst_e is None else dst_e[1]),
-                src_th=None if resolved["src_th"] is None else (resolved["src_th"], base_dims if src_th is None else src_th[1]),
-                dst_th=None if resolved["dst_th"] is None else (resolved["dst_th"], base_dims if dst_th is None else dst_th[1]),
-                temp=None if resolved["temp"] is None else (resolved["temp"], base_dims if temp is None else temp[1]),
-                sal=None if resolved["sal"] is None else (resolved["sal"], base_dims if sal is None else sal[1]),
-                bathy=None if resolved["bathy"] is None else (resolved["bathy"], base_dims if bathy is None else bathy[1]),
-                p_ref_val=p_ref_val,
-                eos=eos,
-                positive_down=positive_down,
-                inversion_mode=inversion_mode,
-                extrapolate=extrapolate,
-                step_k=step_blk,
-                num_threads=num_threads,
-            )
-
-        dens_blk = resolved["dens"]
-        if target_kind == "isopycnal" and dens_blk is None and resolved["temp"] is not None and resolved["sal"] is not None:
-            dens_blk = ocean_potential_density(
-                resolved["temp"],
-                resolved["sal"],
-                p_ref=p_ref_val,
-                eos=eos,
-                anomaly=density_anomaly,
-                chunk_size=chunk_size,
-                num_threads=num_threads,
-            )
-
-        with scoped_threads(num_threads):
-            return _interpolate_core(
-                vals_blk,
-                target_kind=target_kind,
-                method_kind=method_kind,
-                axis=axis,
-                levels_arr=levels_arr,
-                src_z_arr=resolved["src_z"],
-                dst_z_arr=resolved["dst_z"],
-                src_edges_arr=resolved["src_e"],
-                dst_edges_arr=resolved["dst_e"],
-                src_thick_arr=resolved["src_th"],
-                dst_thick_arr=resolved["dst_th"],
-                density_arr=dens_blk,
-                bathy_arr=resolved["bathy"],
-                ssh_arr=resolved["ssh"],
-                cs_arr=cs_arr,
-                hc=hc,
-                vtransform=vtransform,
-                positive_down=positive_down,
-                inversion_mode=inversion_mode,
-                extrapolate=extrapolate,
-            )
 
     return dask_da.map_blocks(
         _block_interp,
@@ -2980,9 +3000,8 @@ def _interpolate_chunked(
     )
 
 
-@overload
 def ocean_vertical_interpolate(
-    values: xr.DataArray,
+    values: _OceanFieldT,
     *,
     target: str = "depth",
     levels: Any = None,
@@ -3016,123 +3035,7 @@ def ocean_vertical_interpolate(
     auto_stream: bool | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> xr.DataArray: ...
-
-
-@overload
-def ocean_vertical_interpolate(
-    values: xr.Dataset,
-    *,
-    target: str = "depth",
-    levels: Any = None,
-    source_depth: Any = None,
-    target_depth: Any = None,
-    source_edges: Any = None,
-    target_edges: Any = None,
-    source_thickness: Any = None,
-    target_thickness: Any = None,
-    density: Any = None,
-    temperature: Any = None,
-    salinity: Any = None,
-    p_ref: float | None = None,
-    eos: str = "teos10",
-    density_anomaly: bool = True,
-    bathymetry: Any = None,
-    ssh: Any = None,
-    cs: Any = None,
-    hc: float = 0.0,
-    vtransform: int = 2,
-    positive: str | bool | None = "auto",
-    method: str = "linear",
-    inversion_mode: str = "first_crossing",
-    extrapolate: str = "nan",
-    dim: str | None = None,
-    axis: int = -1,
-    target_dim: str | None = None,
-    variables: Sequence[str] | None = None,
-    include_depth: bool = False,
-    keep_attrs: bool = True,
-    auto_stream: bool | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    num_threads: int | None = None,
-) -> xr.Dataset: ...
-
-
-@overload
-def ocean_vertical_interpolate(
-    values: np.ndarray[Any, Any],
-    *,
-    target: str = "depth",
-    levels: Any = None,
-    source_depth: Any = None,
-    target_depth: Any = None,
-    source_edges: Any = None,
-    target_edges: Any = None,
-    source_thickness: Any = None,
-    target_thickness: Any = None,
-    density: Any = None,
-    temperature: Any = None,
-    salinity: Any = None,
-    p_ref: float | None = None,
-    eos: str = "teos10",
-    density_anomaly: bool = True,
-    bathymetry: Any = None,
-    ssh: Any = None,
-    cs: Any = None,
-    hc: float = 0.0,
-    vtransform: int = 2,
-    positive: str | bool | None = "auto",
-    method: str = "linear",
-    inversion_mode: str = "first_crossing",
-    extrapolate: str = "nan",
-    dim: str | None = None,
-    axis: int = -1,
-    target_dim: str | None = None,
-    variables: Sequence[str] | None = None,
-    include_depth: bool = False,
-    keep_attrs: bool = True,
-    auto_stream: bool | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    num_threads: int | None = None,
-) -> np.ndarray[Any, Any]: ...
-
-
-def ocean_vertical_interpolate(
-    values: Any,
-    *,
-    target: str = "depth",
-    levels: Any = None,
-    source_depth: Any = None,
-    target_depth: Any = None,
-    source_edges: Any = None,
-    target_edges: Any = None,
-    source_thickness: Any = None,
-    target_thickness: Any = None,
-    density: Any = None,
-    temperature: Any = None,
-    salinity: Any = None,
-    p_ref: float | None = None,
-    eos: str = "teos10",
-    density_anomaly: bool = True,
-    bathymetry: Any = None,
-    ssh: Any = None,
-    cs: Any = None,
-    hc: float = 0.0,
-    vtransform: int = 2,
-    positive: str | bool | None = "auto",
-    method: str = "linear",
-    inversion_mode: str = "first_crossing",
-    extrapolate: str = "nan",
-    dim: str | None = None,
-    axis: int = -1,
-    target_dim: str | None = None,
-    variables: Sequence[str] | None = None,
-    include_depth: bool = False,
-    keep_attrs: bool = True,
-    auto_stream: bool | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    num_threads: int | None = None,
-) -> Any:
+) -> _OceanFieldT:
     """Interpolate ocean fields across depth (``z``/``z*``), terrain-following (``sigma``/``s``),
     and potential-density (``isopycnal``) vertical coordinates.
 
@@ -3224,19 +3127,24 @@ def ocean_vertical_interpolate(
     # Fast pure-NumPy path (never imports xarray!)
     # ------------------------------------------------------------------
     if not is_dataarray(values) and not is_dataset(values):
+        def _coerce_lazy_or_array(val: Any) -> Any:
+            if val is None:
+                return None
+            return val if is_dask_array(val) else np.asarray(val)
+
         v_data = values if is_dask_array(values) else np.asarray(values)
         if v_data.ndim == 0:
             raise ValueError("values must be at least 1D")
 
         levels_arr = None if levels is None else np.asarray(levels)
-        src_z_data = None if source_depth is None else (source_depth if is_dask_array(source_depth) else np.asarray(source_depth))
-        dst_z_data = None if target_depth is None else (target_depth if is_dask_array(target_depth) else np.asarray(target_depth))
-        src_e_data = None if source_edges is None else (source_edges if is_dask_array(source_edges) else np.asarray(source_edges))
-        dst_e_data = None if target_edges is None else (target_edges if is_dask_array(target_edges) else np.asarray(target_edges))
-        src_th_data = None if source_thickness is None else (source_thickness if is_dask_array(source_thickness) else np.asarray(source_thickness))
-        dst_th_data = None if target_thickness is None else (target_thickness if is_dask_array(target_thickness) else np.asarray(target_thickness))
-        bathy_data = None if bathymetry is None else (bathymetry if is_dask_array(bathymetry) else np.asarray(bathymetry))
-        ssh_data = None if ssh is None else (ssh if is_dask_array(ssh) else np.asarray(ssh))
+        src_z_data = _coerce_lazy_or_array(source_depth)
+        dst_z_data = _coerce_lazy_or_array(target_depth)
+        src_e_data = _coerce_lazy_or_array(source_edges)
+        dst_e_data = _coerce_lazy_or_array(target_edges)
+        src_th_data = _coerce_lazy_or_array(source_thickness)
+        dst_th_data = _coerce_lazy_or_array(target_thickness)
+        bathy_data = _coerce_lazy_or_array(bathymetry)
+        ssh_data = _coerce_lazy_or_array(ssh)
         cs_arr = None if cs is None else np.asarray(cs)
 
         dens_data: Any | None = None
@@ -3244,10 +3152,10 @@ def ocean_vertical_interpolate(
         sal_data_raw: Any | None = None
         if target_kind == "isopycnal":
             if density is not None:
-                dens_data = density if is_dask_array(density) else np.asarray(density)
+                dens_data = _coerce_lazy_or_array(density)
             elif temperature is not None and salinity is not None:
-                temp_data_raw = temperature if is_dask_array(temperature) else np.asarray(temperature)
-                sal_data_raw = salinity if is_dask_array(salinity) else np.asarray(salinity)
+                temp_data_raw = _coerce_lazy_or_array(temperature)
+                sal_data_raw = _coerce_lazy_or_array(salinity)
                 raw_rank = max(v_data.ndim, temp_data_raw.ndim, sal_data_raw.ndim)
                 ax_hint = axis % raw_rank
                 nout_hint = 1 if levels_arr is None else int(levels_arr.size)
@@ -3307,37 +3215,40 @@ def ocean_vertical_interpolate(
                 return (arr, (vdim_raw,))
             return (arr, full_dims[base_ndim - arr.ndim :])
 
-        return _interpolate_chunked(
-            v_data,
-            full_dims[base_ndim - v_data.ndim :],
-            vdim=vdim_raw,
-            axis=ax,
-            target_kind=target_kind,
-            method_kind=method_kind,
-            levels_arr=levels_arr,
-            src_z=_raw_pair(src_z_data),
-            dst_z=_raw_pair(dst_z_data),
-            src_e=_raw_pair(src_e_data),
-            dst_e=_raw_pair(dst_e_data),
-            src_th=_raw_pair(src_th_data),
-            dst_th=_raw_pair(dst_th_data),
-            dens=_raw_pair(dens_data),
-            temp=_raw_pair(temp_data_raw),
-            sal=_raw_pair(sal_data_raw),
-            bathy=_raw_pair(bathy_data, is_horiz=True),
-            ssh=_raw_pair(ssh_data, is_horiz=True),
-            cs_arr=cs_arr,
-            hc=hc,
-            vtransform=vtransform,
-            positive_down=pos_down,
-            inversion_mode=inversion_mode,
-            extrapolate=extrapolate,
-            p_ref_val=p_ref_val,
-            eos=eos,
-            density_anomaly=density_anomaly,
-            auto_stream=auto_stream,
-            chunk_size=chunk_size,
-            num_threads=num_threads,
+        return cast(
+            _OceanFieldT,
+            _interpolate_chunked(
+                v_data,
+                full_dims[base_ndim - v_data.ndim :],
+                vdim=vdim_raw,
+                axis=ax,
+                target_kind=target_kind,
+                method_kind=method_kind,
+                levels_arr=levels_arr,
+                src_z=_raw_pair(src_z_data),
+                dst_z=_raw_pair(dst_z_data),
+                src_e=_raw_pair(src_e_data),
+                dst_e=_raw_pair(dst_e_data),
+                src_th=_raw_pair(src_th_data),
+                dst_th=_raw_pair(dst_th_data),
+                dens=_raw_pair(dens_data),
+                temp=_raw_pair(temp_data_raw),
+                sal=_raw_pair(sal_data_raw),
+                bathy=_raw_pair(bathy_data, is_horiz=True),
+                ssh=_raw_pair(ssh_data, is_horiz=True),
+                cs_arr=cs_arr,
+                hc=hc,
+                vtransform=vtransform,
+                positive_down=pos_down,
+                inversion_mode=inversion_mode,
+                extrapolate=extrapolate,
+                p_ref_val=p_ref_val,
+                eos=eos,
+                density_anomaly=density_anomaly,
+                auto_stream=auto_stream,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -3497,7 +3408,10 @@ def ocean_vertical_interpolate(
         )
         out_attrs = dict(values.attrs) if keep_attrs else {}
         out_attrs = append_history(out_attrs, _history_entry())
-        return xr.DataArray(raw_out, dims=out_dims, coords=coords, attrs=out_attrs, name=values.name)
+        return cast(
+            _OceanFieldT,
+            xr.DataArray(raw_out, dims=out_dims, coords=coords, attrs=out_attrs, name=values.name),
+        )
 
     # ------------------------------------------------------------------
     # xarray.Dataset path
@@ -3771,7 +3685,7 @@ def ocean_vertical_interpolate(
     )
     ds_attrs = dict(ds.attrs) if keep_attrs else {}
     ds_attrs = append_history(ds_attrs, _history_entry(out_vars.keys()))
-    return xr.Dataset(out_vars, coords=ds_coords, attrs=ds_attrs)
+    return cast(_OceanFieldT, xr.Dataset(out_vars, coords=ds_coords, attrs=ds_attrs))
 
 
 from .ocean_cgrid import (  # noqa: E402

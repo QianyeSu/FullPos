@@ -66,6 +66,7 @@ from ..metadata import (
     resolve_target_grid,
     update_target_grid_attrs,
 )
+from ..native import load_native_fn
 from ..spectral import _slab_ranges, spectral_regrid_chunks
 from ..surface import masked_regrid_data_array, masked_regrid_values
 from ._grid_utils import (
@@ -144,14 +145,12 @@ def _lazy_regrid_vector_block(
 
 
 def _load_rs_fn(name: str):
-    from importlib import import_module
-
     from .. import _ectrans
 
     fn = getattr(_ectrans, name, None)
     if fn is not None:
         return fn
-    return getattr(import_module("fullpos._fullpos_rs"), name)
+    return load_native_fn(name)
 
 
 class Regridder:
@@ -1386,23 +1385,33 @@ class Regridder:
                     dtype=work_dtype,
                 )
 
-            xr = import_xarray()
-            out_dims = tuple(leading_dims) + self.target_dims
-            coords = _leading_coords(obj, leading_dims)
-            coords.update(self.target_coords)
+            return self._wrap_scalar_da(
+                obj, data_out, leading_dims, keep_attrs=keep_attrs, chunk_size=concrete_chunk_size
+            )
 
-            attrs = self._build_scalar_da_attrs(
-                obj.attrs,
-                keep_attrs=keep_attrs,
-                chunk_size=concrete_chunk_size,
-            )
-            return xr.DataArray(
-                data_out,
-                dims=out_dims,
-                coords=coords,
-                name=obj.name,
-                attrs=attrs,
-            )
+    def _wrap_scalar_da(
+        self,
+        obj: xr.DataArray,
+        data_out: Any,
+        leading_dims: list[str],
+        *,
+        keep_attrs: bool,
+        chunk_size: ChunkSizeSpec,
+    ) -> xr.DataArray:
+        xr = import_xarray()
+        out_dims = tuple(leading_dims) + self.target_dims
+        coords = _leading_coords(obj, leading_dims)
+        coords.update(self.target_coords)
+        attrs = self._build_scalar_da_attrs(obj.attrs, keep_attrs=keep_attrs, chunk_size=chunk_size)
+        return xr.DataArray(data_out, dims=out_dims, coords=coords, name=obj.name, attrs=attrs)
+
+    def _base_da_attrs(self, src_attrs, *, keep_attrs: bool) -> dict[str, Any]:
+        if not keep_attrs:
+            return {}
+        attrs = dict(src_attrs)
+        if isinstance(self.source_grid, GaussianGrid):
+            attrs = preserve_source_grid_attrs(attrs, self.source_grid)
+        return update_target_grid_attrs(attrs, self.target_grid)
 
     def _build_scalar_da_attrs(
         self,
@@ -1413,10 +1422,7 @@ class Regridder:
     ) -> dict[str, Any]:
         if not keep_attrs:
             return {}
-        attrs = dict(src_attrs)
-        if isinstance(self.source_grid, GaussianGrid):
-            attrs = preserve_source_grid_attrs(attrs, self.source_grid)
-        attrs = update_target_grid_attrs(attrs, self.target_grid)
+        attrs = self._base_da_attrs(src_attrs, keep_attrs=True)
         if self.method != "linear" or not (
             isinstance(self.source_grid, GaussianGrid)
             and isinstance(self.target_grid, GaussianGrid)
@@ -1443,15 +1449,46 @@ class Regridder:
     ) -> dict[str, Any]:
         if not keep_attrs:
             return {}
-        attrs = dict(src_attrs)
-        if isinstance(self.source_grid, GaussianGrid):
-            attrs = preserve_source_grid_attrs(attrs, self.source_grid)
-        attrs = update_target_grid_attrs(attrs, self.target_grid)
+        attrs = self._base_da_attrs(src_attrs, keep_attrs=True)
         if isinstance(self.target_grid, (ProjectedGrid, CurvilinearGrid)):
             attrs["GRIB_uvRelativeToGrid"] = 1 if rotate_to_grid else 0
         attrs["fullpos_regrid_method"] = self.method
         attrs["fullpos_vector_space"] = "cartesian_3d"
         return append_history(attrs, hist_entry)
+
+    def _init_output_dataset(
+        self,
+        obj: xr.Dataset,
+        *,
+        method_label: str,
+        variables: Sequence[Any] | None,
+        chunk_size: ChunkSizeSpec,
+        keep_attrs: bool,
+        extra_hnames: Sequence[str] = (),
+    ) -> xr.Dataset:
+        xr = import_xarray()
+        if keep_attrs:
+            ds_attrs = clear_grid_grib_attrs(obj.attrs)
+            ds_attrs = update_target_grid_attrs(ds_attrs, self.target_grid)
+            ds_attrs = append_history(
+                ds_attrs,
+                format_regrid_history(
+                    source_grid=self.source_grid,
+                    target_grid=self.target_grid,
+                    method=method_label,
+                    ntrunc=self.ntrunc,
+                    chunk_size=chunk_size,
+                    variables=list(variables) if variables is not None else None,
+                ),
+            )
+        else:
+            ds_attrs = {}
+        out = xr.Dataset(attrs=ds_attrs)
+        src_hnames = set(self.source_dims) | {
+            "values", "latitude", "longitude", "lat", "lon", "y", "x", *extra_hnames
+        }
+        _copy_non_horiz_coords(obj, out, horiz_dims=src_hnames, drop_grid_mapping=True)
+        return out
 
     def regrid_dataset(
         self,
@@ -1470,33 +1507,19 @@ class Regridder:
         coordinate variables referencing the old grid are stripped cleanly.
         """
         with scoped_threads(num_threads):
-            xr = import_xarray()
             selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
             missing = [name for name in selected if name not in obj.data_vars]
             if missing:
                 raise KeyError(f"variables not found in dataset: {missing}")
 
             resolved_chunk_size = self._resolve_chunk_size(chunk_size)
-            if keep_attrs:
-                ds_attrs = clear_grid_grib_attrs(obj.attrs)
-                ds_attrs = update_target_grid_attrs(ds_attrs, self.target_grid)
-                ds_attrs = append_history(
-                    ds_attrs,
-                    format_regrid_history(
-                        source_grid=self.source_grid,
-                        target_grid=self.target_grid,
-                        method=self.method,
-                        ntrunc=self.ntrunc,
-                        chunk_size=resolved_chunk_size,
-                        variables=selected,
-                    ),
-                )
-            else:
-                ds_attrs = {}
-            out = xr.Dataset(attrs=ds_attrs)
-
-            src_hnames = set(self.source_dims) | {"values", "latitude", "longitude", "lat", "lon", "y", "x"}
-            _copy_non_horiz_coords(obj, out, horiz_dims=src_hnames, drop_grid_mapping=True)
+            out = self._init_output_dataset(
+                obj,
+                method_label=self.method,
+                variables=selected,
+                chunk_size=resolved_chunk_size,
+                keep_attrs=keep_attrs,
+            )
 
             for name in selected:
                 da = obj[name]
@@ -2074,6 +2097,82 @@ class Regridder:
                 chunk_size=resolved_chunk_size,
             )
 
+    def _prepare_vector_da_pair(
+        self,
+        u: xr.DataArray,
+        v: xr.DataArray,
+        src_mask: Any,
+    ) -> tuple[xr.DataArray, xr.DataArray, tuple[str, ...], list[str], Any, bool]:
+        hdims, leading_dims = _extract_da_horiz_dims(u, self.source_grid)
+        target_order = (*leading_dims, *hdims)
+        if set(v.dims) != set(target_order):
+            raise ValueError(f"v dims {v.dims} do not match u dims {u.dims}")
+        u_t = u if u.dims == target_order else u.transpose(*target_order)
+        v_t = v if v.dims == target_order else v.transpose(*target_order)
+        if u_t.shape != v_t.shape:
+            raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
+
+        mask_is_leading = False
+        mask_arr = src_mask
+        if is_dataarray(src_mask):
+            if set(src_mask.dims) == set(target_order):
+                mask_arr = np.asarray(
+                    (src_mask if src_mask.dims == target_order else src_mask.transpose(*target_order)).values
+                )
+                mask_is_leading = True
+            elif set(src_mask.dims) == set(hdims):
+                mask_arr = np.asarray(
+                    (src_mask if src_mask.dims == hdims else src_mask.transpose(*hdims)).values
+                )
+            else:
+                mask_arr = np.asarray(src_mask.values)
+        elif src_mask is not None:
+            mask_np = np.asarray(src_mask)
+            if mask_np.shape == u_t.shape:
+                mask_arr = mask_np
+                mask_is_leading = True
+        return u_t, v_t, hdims, leading_dims, mask_arr, mask_is_leading
+
+    def _wrap_vector_da_pair(
+        self,
+        u_t: xr.DataArray,
+        v_t: xr.DataArray,
+        u_out_arr: Any,
+        v_out_arr: Any,
+        leading_dims: list[str],
+        *,
+        keep_attrs: bool,
+        rotate_to_grid: bool,
+        chunk_size: ChunkSizeSpec,
+    ) -> tuple[xr.DataArray, xr.DataArray]:
+        xr_mod = import_xarray()
+        out_dims = tuple(leading_dims) + self.target_dims
+        coords = _leading_coords(u_t, leading_dims)
+        coords.update(self.target_coords)
+        hist_entry = format_regrid_history(
+            source_grid=self.source_grid,
+            target_grid=self.target_grid,
+            method=f"{self.method}:vector_3d",
+            ntrunc=self.ntrunc,
+            chunk_size=chunk_size,
+        )
+
+        def _make_da(src_da: xr.DataArray, arr: Any) -> xr.DataArray:
+            return xr_mod.DataArray(
+                arr,
+                dims=out_dims,
+                coords=coords,
+                name=src_da.name,
+                attrs=self._build_vector_da_attrs(
+                    src_da.attrs,
+                    keep_attrs=keep_attrs,
+                    rotate_to_grid=rotate_to_grid,
+                    hist_entry=hist_entry,
+                ),
+            )
+
+        return _make_da(u_t, u_out_arr), _make_da(v_t, v_out_arr)
+
     def apply_vector(
         self,
         u,
@@ -2106,7 +2205,6 @@ class Regridder:
                     raise ValueError("pass v=None when u is an xarray.Dataset")
                 from .vector import _resolve_dataset_vector_pair
 
-                xr_mod = import_xarray()
                 un, vn = _resolve_dataset_vector_pair(u, u_name, v_name)
                 u_out_da, v_out_da = self.apply_vector(
                     u[un],
@@ -2119,44 +2217,17 @@ class Regridder:
                     chunks=chunks,
                     num_threads=num_threads,
                 )
-                if keep_attrs:
-                    ds_attrs = clear_grid_grib_attrs(u.attrs)
-                    ds_attrs = update_target_grid_attrs(ds_attrs, self.target_grid)
-                    ds_attrs = append_history(
-                        ds_attrs,
-                        format_regrid_history(
-                            source_grid=self.source_grid,
-                            target_grid=self.target_grid,
-                            method=f"{self.method}:vector_3d",
-                            ntrunc=self.ntrunc,
-                            chunk_size=resolved_chunk_size,
-                            variables=[un, vn],
-                        ),
-                    )
-                else:
-                    ds_attrs = {}
-                out = xr_mod.Dataset(attrs=ds_attrs)
-                src_hnames = set(self.source_dims) | {
-                    "values",
-                    "latitude",
-                    "longitude",
-                    "lat",
-                    "lon",
-                    "y",
-                    "x",
-                }
-                referenced = _referenced_grid_mapping_names(u)
-                for name, coord in u.coords.items():
-                    if not set(coord.dims).isdisjoint(src_hnames):
-                        continue
-                    if coord.ndim == 0 and is_grid_mapping_coord(
-                        name, coord, referenced_names=referenced
-                    ):
-                        continue
-                    out.coords[name] = getattr(coord, "variable", coord)
+                out = self._init_output_dataset(
+                    u,
+                    method_label=f"{self.method}:vector_3d",
+                    variables=[un, vn],
+                    chunk_size=resolved_chunk_size,
+                    keep_attrs=keep_attrs,
+                )
                 out[un] = u_out_da
                 out[vn] = v_out_da
                 if skip_non_horizontal:
+                    referenced = _referenced_grid_mapping_names(u)
                     for name, da in u.data_vars.items():
                         if name not in (un, vn) and not _has_horizontal_dims_for_grid(da, self.source_grid):
                             if is_grid_mapping_coord(name, da, referenced_names=referenced):
@@ -2171,14 +2242,7 @@ class Regridder:
             if is_dataarray(u) or is_dataarray(v):
                 if not (is_dataarray(u) and is_dataarray(v)):
                     raise TypeError("u and v must both be xarray.DataArray")
-                hdims, leading_dims = _extract_da_horiz_dims(u, self.source_grid)
-                target_order = (*leading_dims, *hdims)
-                if set(v.dims) != set(target_order):
-                    raise ValueError(f"v dims {v.dims} do not match u dims {u.dims}")
-                u_t = u if u.dims == target_order else u.transpose(*target_order)
-                v_t = v if v.dims == target_order else v.transpose(*target_order)
-                if u_t.shape != v_t.shape:
-                    raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
+                u_t, v_t, _, leading_dims, mask_in, _ = self._prepare_vector_da_pair(u, v, src_mask)
 
                 is_dask = _is_dask_xarray(u_t) or _is_dask_xarray(v_t)
                 if not is_dask and chunks is not None:
@@ -2201,19 +2265,6 @@ class Regridder:
                     )
                 u_data = u_t.data if is_dask else np.asarray(u_t.data)
                 v_data = v_t.data if is_dask else np.asarray(v_t.data)
-                mask_in = src_mask
-                if is_dataarray(src_mask):
-                    if set(src_mask.dims) == set(target_order):
-                        mask_in = np.asarray(
-                            (src_mask if src_mask.dims == target_order else src_mask.transpose(*target_order)).values
-                        )
-                    elif set(src_mask.dims) == set(hdims):
-                        mask_in = np.asarray(
-                            (src_mask if src_mask.dims == hdims else src_mask.transpose(*hdims)).values
-                        )
-                    else:
-                        mask_in = np.asarray(src_mask.values)
-
                 u_out_arr, v_out_arr = self._apply_vector_array(
                     u_data,
                     v_data,
@@ -2224,35 +2275,16 @@ class Regridder:
                     chunk_size=resolved_chunk_size,
                     num_threads=num_threads,
                 )
-
-                xr_mod = import_xarray()
-                out_dims = tuple(leading_dims) + self.target_dims
-                coords = _leading_coords(u_t, leading_dims)
-                coords.update(self.target_coords)
-                hist_entry = format_regrid_history(
-                    source_grid=self.source_grid,
-                    target_grid=self.target_grid,
-                    method=f"{self.method}:vector_3d",
-                    ntrunc=self.ntrunc,
+                return self._wrap_vector_da_pair(
+                    u_t,
+                    v_t,
+                    u_out_arr,
+                    v_out_arr,
+                    leading_dims,
+                    keep_attrs=keep_attrs,
+                    rotate_to_grid=rotate_to_grid,
                     chunk_size=resolved_chunk_size,
                 )
-
-                def _build_da(src_da: xr.DataArray, out_arr) -> xr.DataArray:
-                    attrs = self._build_vector_da_attrs(
-                        src_da.attrs,
-                        keep_attrs=keep_attrs,
-                        rotate_to_grid=rotate_to_grid,
-                        hist_entry=hist_entry,
-                    )
-                    return xr_mod.DataArray(
-                        out_arr,
-                        dims=out_dims,
-                        coords=coords,
-                        name=src_da.name,
-                        attrs=attrs,
-                    )
-
-                return _build_da(u_t, u_out_arr), _build_da(v_t, v_out_arr)
 
             if v is None:
                 raise ValueError("v is required when u is an array")
@@ -2355,12 +2387,9 @@ class Regridder:
             out_arr[slice_tuple] = chunk_out
 
         assert out_arr is not None
-        xr = import_xarray()
-        out_dims = tuple(leading_dims) + self.target_dims
-        coords = _leading_coords(obj, leading_dims)
-        coords.update(self.target_coords)
-        attrs = self._build_scalar_da_attrs(obj.attrs, keep_attrs=keep_attrs, chunk_size=concrete_cs)
-        return xr.DataArray(out_arr, dims=out_dims, coords=coords, name=obj.name, attrs=attrs)
+        return self._wrap_scalar_da(
+            obj, out_arr, leading_dims, keep_attrs=keep_attrs, chunk_size=concrete_cs
+        )
 
     def _apply_vector_da_chunked_eager(
         self,
@@ -2377,10 +2406,9 @@ class Regridder:
     ) -> tuple[xr.DataArray, xr.DataArray]:
         from .zarr_io import _iter_dim_slices, _resolve_outer_chunk_sizes
 
-        hdims, leading_dims = _extract_da_horiz_dims(u, self.source_grid)
-        target_order = (*leading_dims, *hdims)
-        if set(v.dims) != set(target_order):
-            raise ValueError(f"v dims {v.dims} do not match u dims {u.dims}")
+        u_t, v_t, _, leading_dims, mask_arr, mask_is_leading = self._prepare_vector_da_pair(
+            u, v, src_mask
+        )
         if not leading_dims or any(int(u.sizes[d]) == 0 for d in leading_dims):
             return self.apply_vector(
                 u,
@@ -2391,31 +2419,6 @@ class Regridder:
                 keep_attrs=keep_attrs,
                 chunk_size=chunk_size,
             )
-
-        u_t = u if u.dims == target_order else u.transpose(*target_order)
-        v_t = v if v.dims == target_order else v.transpose(*target_order)
-        if u_t.shape != v_t.shape:
-            raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
-
-        mask_is_leading = False
-        mask_arr = src_mask
-        if is_dataarray(src_mask):
-            if set(src_mask.dims) == set(target_order):
-                mask_arr = np.asarray(
-                    (src_mask if src_mask.dims == target_order else src_mask.transpose(*target_order)).values
-                )
-                mask_is_leading = True
-            elif set(src_mask.dims) == set(hdims):
-                mask_arr = np.asarray(
-                    (src_mask if src_mask.dims == hdims else src_mask.transpose(*hdims)).values
-                )
-            else:
-                mask_arr = np.asarray(src_mask.values)
-        elif src_mask is not None:
-            mask_np = np.asarray(src_mask)
-            if mask_np.shape == u_t.shape:
-                mask_arr = mask_np
-                mask_is_leading = True
 
         leading_shape = tuple(int(u_t.sizes[d]) for d in leading_dims)
         vec_itemsize = (
@@ -2460,42 +2463,15 @@ class Regridder:
             v_out_arr[slice_tuple] = vc
 
         assert u_out_arr is not None and v_out_arr is not None
-        xr = import_xarray()
-        out_dims = tuple(leading_dims) + self.target_dims
-        coords = _leading_coords(u_t, leading_dims)
-        coords.update(self.target_coords)
-        hist_entry = format_regrid_history(
-            source_grid=self.source_grid,
-            target_grid=self.target_grid,
-            method=f"{self.method}:vector_3d",
-            ntrunc=self.ntrunc,
+        return self._wrap_vector_da_pair(
+            u_t,
+            v_t,
+            u_out_arr,
+            v_out_arr,
+            leading_dims,
+            keep_attrs=keep_attrs,
+            rotate_to_grid=rotate_to_grid,
             chunk_size=chunk_size,
-        )
-        return (
-            xr.DataArray(
-                u_out_arr,
-                dims=out_dims,
-                coords=coords,
-                name=u_t.name,
-                attrs=self._build_vector_da_attrs(
-                    u_t.attrs,
-                    keep_attrs=keep_attrs,
-                    rotate_to_grid=rotate_to_grid,
-                    hist_entry=hist_entry,
-                ),
-            ),
-            xr.DataArray(
-                v_out_arr,
-                dims=out_dims,
-                coords=coords,
-                name=v_t.name,
-                attrs=self._build_vector_da_attrs(
-                    v_t.attrs,
-                    keep_attrs=keep_attrs,
-                    rotate_to_grid=rotate_to_grid,
-                    hist_entry=hist_entry,
-                ),
-            ),
         )
 
     def apply_chunked(
@@ -2621,7 +2597,6 @@ class Regridder:
                 )
 
             if is_dataset(obj):
-                xr = import_xarray()
                 scalar_vars, pairs, non_horiz_vars, horiz_specs = _select_dataset_plan(
                     obj,
                     self,
@@ -2630,44 +2605,15 @@ class Regridder:
                     skip_non_horizontal=skip_non_horizontal,
                 )
                 selected_all = [*scalar_vars, *(n for pair in pairs for n in pair)]
-                if keep_attrs:
-                    ds_attrs = clear_grid_grib_attrs(obj.attrs)
-                    ds_attrs = update_target_grid_attrs(ds_attrs, self.target_grid)
-                    ds_attrs = append_history(
-                        ds_attrs,
-                        format_regrid_history(
-                            source_grid=self.source_grid,
-                            target_grid=self.target_grid,
-                            method=self.method if not pairs else f"{self.method}:chunked",
-                            ntrunc=self.ntrunc,
-                            chunk_size=resolved_chunk_size,
-                            variables=selected_all,
-                        ),
-                    )
-                else:
-                    ds_attrs = {}
-                out = xr.Dataset(attrs=ds_attrs)
-
-                src_hnames = set(self.source_dims) | {
-                    "values",
-                    "latitude",
-                    "longitude",
-                    "lat",
-                    "lon",
-                    "y",
-                    "x",
-                }
-                for hdims, _ in horiz_specs.values():
-                    src_hnames.update(hdims)
-                referenced = _referenced_grid_mapping_names(obj)
-                for cname, coord in obj.coords.items():
-                    if not set(coord.dims).isdisjoint(src_hnames):
-                        continue
-                    if coord.ndim == 0 and is_grid_mapping_coord(
-                        cname, coord, referenced_names=referenced
-                    ):
-                        continue
-                    out.coords[cname] = getattr(coord, "variable", coord)
+                extra_hnames = [d for hdims, _ in horiz_specs.values() for d in hdims]
+                out = self._init_output_dataset(
+                    obj,
+                    method_label=self.method if not pairs else f"{self.method}:chunked",
+                    variables=selected_all,
+                    chunk_size=resolved_chunk_size,
+                    keep_attrs=keep_attrs,
+                    extra_hnames=extra_hnames,
+                )
 
                 for name in scalar_vars:
                     da = obj[name]
@@ -2733,6 +2679,7 @@ class Regridder:
                     out[u_name] = u_out
                     out[v_name] = v_out
 
+                referenced = _referenced_grid_mapping_names(obj)
                 for name in non_horiz_vars:
                     nh = _strip_grid_mapping_coords(obj[name], referenced_names=referenced)
                     if not keep_attrs:
@@ -2846,6 +2793,47 @@ class Regridder:
         leading_shape = tuple(int(moved.shape[i]) for i in range(len(leading_axes)))
         return moved, leading_shape, expected_shape, moved_back_arr
 
+    def _plan_slab_ranges(
+        self,
+        leading_shape: tuple[int, ...],
+        *,
+        itemsize: int,
+        chunk_size: ChunkSizeSpec | object,
+        bottom_up: bool,
+        cost_n_fields: int,
+        budget_n_fields: int,
+    ) -> tuple[ChunkSizeSpec, list[tuple[int, int]], tuple[int, ...]]:
+        eff_spec = self._resolve_chunk_size(chunk_size)
+        if leading_shape and 0 in leading_shape:
+            self._resolve_concrete_chunk_size(
+                eff_spec, nlev=1, itemsize=itemsize, n_active_fields=budget_n_fields
+            )
+            return eff_spec, [], ()
+        nlev = leading_shape[0] if leading_shape else 1
+        inner_leading = leading_shape[1:]
+        inner_planes = math.prod(inner_leading) if inner_leading else 1
+        ncol_per_slab_level = inner_planes * max(
+            int(np.prod(self.source_shape)),
+            int(np.prod(self.target_shape)),
+        )
+        op_profile = self.operator_cost_profile(itemsize, n_active_fields=cost_n_fields)
+        eff_chunk_size = resolve_slab_chunk_size(
+            nlev,
+            ncol_per_slab_level,
+            itemsize,
+            n_active_fields=budget_n_fields,
+            chunk_size=eff_spec,
+            operator=op_profile,
+        )
+        return eff_spec, _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up), inner_leading
+
+    @staticmethod
+    def _materialize_slab_slice(
+        moved: Any, leading_shape: tuple[int, ...], k_start: int, k_stop: int
+    ) -> Any:
+        sub: Any = moved[k_start:k_stop] if leading_shape else moved
+        return np.asarray(sub.compute()) if _is_dask_array(sub) else sub
+
     def iter_regrid_slabs(
         self,
         obj: Any,
@@ -2872,29 +2860,16 @@ class Regridder:
 
         work_dtype = np.dtype(np.float32) if np.dtype(moved.dtype) == np.float32 else np.dtype(np.float64)
         out_dtype = self._regrid_output_dtype(work_dtype)
-        itemsize = work_dtype.itemsize
-        eff_spec = self._resolve_chunk_size(chunk_size)
-        if leading_shape and 0 in leading_shape:
-            self._resolve_concrete_chunk_size(eff_spec, nlev=1, itemsize=itemsize)
+        eff_spec, ranges, inner_leading = self._plan_slab_ranges(
+            leading_shape,
+            itemsize=work_dtype.itemsize,
+            chunk_size=chunk_size,
+            bottom_up=bottom_up,
+            cost_n_fields=math.prod(leading_shape[1:]) if len(leading_shape) > 1 else 1,
+            budget_n_fields=1,
+        )
+        if not ranges:
             return iter(())
-
-        nlev = leading_shape[0] if leading_shape else 1
-        inner_leading = leading_shape[1:]
-        inner_planes = math.prod(inner_leading) if inner_leading else 1
-        ncol_per_slab_level = inner_planes * max(
-            int(np.prod(self.source_shape)),
-            int(np.prod(self.target_shape)),
-        )
-        op_profile = self.operator_cost_profile(itemsize, n_active_fields=inner_planes)
-        eff_chunk_size = resolve_slab_chunk_size(
-            nlev,
-            ncol_per_slab_level,
-            itemsize,
-            n_active_fields=1,
-            chunk_size=eff_spec,
-            operator=op_profile,
-        )
-        ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
         inner_cs: ChunkSizeSpec = None if len(leading_shape) <= 1 else eff_spec
         use_buf = bool(reuse_buffer or out is not None)
         max_k = max((k1 - k0 for k0, k1 in ranges), default=1)
@@ -2919,9 +2894,7 @@ class Regridder:
 
         def _iter() -> Iterator[tuple[int, int, np.ndarray]]:
             for k_start, k_stop in ranges:
-                sub: Any = moved[k_start:k_stop] if leading_shape else moved
-                if _is_dask_array(sub):
-                    sub = np.asarray(sub.compute())
+                sub = self._materialize_slab_slice(moved, leading_shape, k_start, k_stop)
                 if shared_buf is not None:
                     slab_buf = shared_buf[: k_stop - k_start] if leading_shape else shared_buf
                     self._regrid_into(
@@ -3101,31 +3074,16 @@ class Regridder:
             self._prepare_multi_field_inputs(fields, axis=axis)
         )
         n_fields = len(moved_list)
-        itemsize = work_dtype.itemsize
-        eff_spec = self._resolve_chunk_size(chunk_size)
-        if leading_shape and 0 in leading_shape:
-            self._resolve_concrete_chunk_size(
-                eff_spec, nlev=1, itemsize=itemsize, n_active_fields=n_fields
-            )
+        _, ranges, inner_leading = self._plan_slab_ranges(
+            leading_shape,
+            itemsize=work_dtype.itemsize,
+            chunk_size=chunk_size,
+            bottom_up=bottom_up,
+            cost_n_fields=n_fields,
+            budget_n_fields=n_fields,
+        )
+        if not ranges:
             return iter(())
-
-        nlev = leading_shape[0] if leading_shape else 1
-        inner_leading = leading_shape[1:]
-        inner_planes = math.prod(inner_leading) if inner_leading else 1
-        ncol_per_slab_level = inner_planes * max(
-            int(np.prod(self.source_shape)),
-            int(np.prod(self.target_shape)),
-        )
-        op_profile = self.operator_cost_profile(itemsize, n_active_fields=n_fields)
-        eff_chunk_size = resolve_slab_chunk_size(
-            nlev,
-            ncol_per_slab_level,
-            itemsize,
-            n_active_fields=n_fields,
-            chunk_size=eff_spec,
-            operator=op_profile,
-        )
-        ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
         max_k = max((k1 - k0 for k0, k1 in ranges), default=1)
         use_direct_per_field = self._fpw is None and self._get_regular_into_geom() is not None
         out_dtype = self._regrid_output_dtype(work_dtype)
@@ -3143,12 +3101,10 @@ class Regridder:
             def _iter_direct() -> Iterator[tuple[int, int, tuple[np.ndarray, ...]]]:
                 for k_start, k_stop in ranges:
                     actual_k = k_stop - k_start
-                    if direct_out_buf is not None:
-                        slabs: list[np.ndarray] = []
-                        for idx, moved in enumerate(moved_list):
-                            sub_m: Any = moved[k_start:k_stop] if leading_shape else moved
-                            if _is_dask_array(sub_m):
-                                sub_m = np.asarray(sub_m.compute())
+                    slabs: list[np.ndarray] = []
+                    for idx, moved in enumerate(moved_list):
+                        sub_m = self._materialize_slab_slice(moved, leading_shape, k_start, k_stop)
+                        if direct_out_buf is not None:
                             out_slice = (
                                 direct_out_buf[idx, :actual_k]
                                 if leading_shape
@@ -3162,14 +3118,8 @@ class Regridder:
                                 num_threads=num_threads,
                             )
                             slabs.append(out_slice)
-                        yield k_start, k_stop, tuple(slabs)
-                    else:
-                        fresh_slabs: list[np.ndarray] = []
-                        for moved in moved_list:
-                            sub_m = moved[k_start:k_stop] if leading_shape else moved
-                            if _is_dask_array(sub_m):
-                                sub_m = np.asarray(sub_m.compute())
-                            fresh_slabs.append(
+                        else:
+                            slabs.append(
                                 np.asarray(
                                     self.regrid_values(
                                         sub_m,
@@ -3179,7 +3129,7 @@ class Regridder:
                                     )
                                 )
                             )
-                        yield k_start, k_stop, tuple(fresh_slabs)
+                    yield k_start, k_stop, tuple(slabs)
 
             return _iter_direct()
 
@@ -3209,10 +3159,9 @@ class Regridder:
                     else in_view
                 )
                 for idx, moved in enumerate(moved_list):
-                    sub_m: Any = moved[k_start:k_stop] if leading_shape else moved
-                    if _is_dask_array(sub_m):
-                        sub_m = np.asarray(sub_m.compute())
-                    in_reshaped[idx] = sub_m
+                    in_reshaped[idx] = self._materialize_slab_slice(
+                        moved, leading_shape, k_start, k_stop
+                    )
 
                 if out_buf is not None:
                     out_view = out_buf[:n_rows]
@@ -3223,25 +3172,21 @@ class Regridder:
                         chunk_size=None,
                         num_threads=num_threads,
                     )
-                    out_reshaped = (
-                        out_view.reshape((n_fields, actual_k, *inner_leading, *self.target_shape))
-                        if leading_shape
-                        else out_view
-                    )
+                    out_raw: Any = out_view
                 else:
-                    out_fresh = self.regrid_values(
-                        in_view,
-                        axis=-1,
-                        chunk_size=None,
-                        num_threads=num_threads,
-                    )
-                    out_reshaped = (
-                        np.asarray(out_fresh).reshape(
-                            (n_fields, actual_k, *inner_leading, *self.target_shape)
+                    out_raw = np.asarray(
+                        self.regrid_values(
+                            in_view,
+                            axis=-1,
+                            chunk_size=None,
+                            num_threads=num_threads,
                         )
-                        if leading_shape
-                        else np.asarray(out_fresh)
                     )
+                out_reshaped = (
+                    out_raw.reshape((n_fields, actual_k, *inner_leading, *self.target_shape))
+                    if leading_shape
+                    else out_raw
+                )
                 yield k_start, k_stop, tuple(out_reshaped[idx] for idx in range(n_fields))
 
         return _iter()

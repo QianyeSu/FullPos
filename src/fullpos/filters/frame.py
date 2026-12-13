@@ -51,12 +51,7 @@ from ..metadata import (
     has_grid_metadata,
     update_target_grid_attrs,
 )
-from ..native import add_native_runtime_dir
-
-if TYPE_CHECKING:
-    import xarray as xr
-
-_NATIVE_FN_CACHE: dict[str, Any] = {}
+from ..native import load_native_fn
 
 _PREFERRED_2D_DIM_PAIRS: tuple[tuple[str, str], ...] = (
     ("latitude", "longitude"),
@@ -90,17 +85,20 @@ _FRAME_ATTR_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_LAT_ATTRS: dict[str, str] = {
+    "units": "degrees_north",
+    "standard_name": "latitude",
+    "long_name": "latitude",
+}
+_LON_ATTRS: dict[str, str] = {
+    "units": "degrees_east",
+    "standard_name": "longitude",
+    "long_name": "longitude",
+}
+
 
 def _load_native_fn(name: str):
-    cached = _NATIVE_FN_CACHE.get(name)
-    if cached is not None:
-        return cached
-    add_native_runtime_dir()
-    from .. import _fullpos_rs
-
-    fn = getattr(_fullpos_rs, name)
-    _NATIVE_FN_CACHE[name] = fn
-    return fn
+    return load_native_fn(name)
 
 
 def _parse_frame(frame: Any) -> int:
@@ -624,17 +622,43 @@ def _build_compact_coord_vars(
 ) -> dict[str, Any]:
     out: dict[str, Any] = {pdim: xr.IndexVariable(pdim, np.arange(n_frame, dtype=np.int64))}
     if lats is not None and lons is not None:
-        out["latitude"] = xr.Variable(
-            (pdim,),
-            lats,
-            {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
-        )
-        out["longitude"] = xr.Variable(
-            (pdim,),
-            lons,
-            {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
-        )
+        out["latitude"] = xr.Variable((pdim,), lats, dict(_LAT_ATTRS))
+        out["longitude"] = xr.Variable((pdim,), lons, dict(_LON_ATTRS))
     return out
+
+
+def _resolve_compact_coords(
+    xr: Any,
+    *,
+    da_ord: xr.DataArray,
+    grid_obj: Any,
+    indices_fn: str,
+    indices_args: tuple[Any, ...],
+    spatial_dims: tuple[str, ...],
+    out_pdim: str,
+    n_frame: int,
+    cache_key: tuple[Any, ...],
+    compact_cache: dict[tuple[Any, ...], tuple[Any, Any, Any, dict[str, Any]]] | None,
+) -> dict[str, Any]:
+    lat_ref, lon_ref = _da_latlon_refs(da_ord)
+    cached = compact_cache.get(cache_key) if compact_cache is not None else None
+    if cached is not None and cached[0] is lat_ref and cached[1] is lon_ref and cached[2] == grid_obj:
+        return cached[3]
+    flat, rows, cols = _load_native_fn(indices_fn)(*indices_args)
+    lats, lons = _extract_da_boundary_latlon(
+        da_ord,
+        grid=grid_obj,
+        flat_idx=np.asarray(flat, dtype=np.int64),
+        row_idx=np.asarray(rows, dtype=np.int64),
+        col_idx=np.asarray(cols, dtype=np.int64),
+        spatial_dims=spatial_dims,
+    )
+    vars_dict = _build_compact_coord_vars(
+        xr, pdim=out_pdim, n_frame=n_frame, lats=lats, lons=lons
+    )
+    if compact_cache is not None:
+        compact_cache[cache_key] = (lat_ref, lon_ref, grid_obj, vars_dict)
+    return vars_dict
 
 
 def _frame_filter_da_core(
@@ -657,124 +681,85 @@ def _frame_filter_da_core(
     xr = import_xarray()
     grid_obj = _infer_grid_for_obj(da, grid)
     is_reduced = isinstance(grid_obj, GaussianGrid) and grid_obj.is_reduced
+    orig_dims = tuple(str(d) for d in da.dims)
 
     if is_reduced:
         assert grid_obj is not None and grid_obj.pl is not None
         pdim = _detect_da_1d_dim(da, grid_obj.size)
-        orig_dims = tuple(str(d) for d in da.dims)
+        spatial_dims: tuple[str, ...] = (pdim,)
         lead_dims = [d for d in orig_dims if d != pdim]
         ordered_dims = (*lead_dims, pdim)
-        da_ord = da if orig_dims == ordered_dims else da.transpose(*ordered_dims)
-        arr = da_ord.data if is_dask_array(da_ord.data) else np.asarray(da_ord.data)
         pl_arr = _native_pl(grid_obj).astype(np.int64)
-
-        if mode == "mask":
-            raw_out = _run_frame_op(
-                arr,
-                n_tail=1,
-                out_spatial_shape=(grid_obj.size,),
-                native_fn=lambda a: _load_native_fn("frame_mask_reduced")(
-                    a, pl_arr, frame, fill_value=fill_value
-                ),
-                op_name="frame_mask_reduced",
-                fixed_table_bytes=pl_arr.nbytes,
-                chunk_size=chunk_size,
-                num_threads=num_threads,
+        n_tail = 1
+        fixed_bytes = pl_arr.nbytes
+        mask_shape: tuple[int, ...] = (grid_obj.size,)
+        mask_op = "frame_mask_reduced"
+        mask_fn: Any = lambda a: _load_native_fn("frame_mask_reduced")(a, pl_arr, frame, fill_value=fill_value)
+        nlat = int(pl_arr.size)
+        known_nan: bool | None = (
+            True
+            if (
+                np.isnan(fill_value)
+                and 2 * frame < nlat
+                and any(2 * frame < int(v) for v in pl_arr[frame : nlat - frame])
             )
-            nlat = int(pl_arr.size)
-            known_nan = (
-                True
-                if (
-                    np.isnan(fill_value)
-                    and 2 * frame < nlat
-                    and any(2 * frame < int(v) for v in pl_arr[frame : nlat - frame])
-                )
-                else None
-            )
-            out_attrs = _mask_da_attrs(
-                da.attrs,
-                frame=frame,
-                out_data=raw_out,
-                keep_attrs=keep_attrs,
-                known_has_nan=known_nan,
-            )
-            if orig_dims != ordered_dims:
-                perm = tuple(ordered_dims.index(d) for d in orig_dims)
-                raw_out = _transpose_array(raw_out, perm, contiguous_np=True)
-            return orig_dims, raw_out, out_attrs, None
-
-        n_frame = _frame_count_reduced(pl_arr, frame)
-        raw_out = _run_frame_op(
-            arr,
-            n_tail=1,
-            out_spatial_shape=(n_frame,),
-            native_fn=lambda a: _load_native_fn("frame_extract_reduced")(a, pl_arr, frame),
-            op_name="frame_extract_reduced",
-            fixed_table_bytes=pl_arr.nbytes,
-            chunk_size=chunk_size,
-            num_threads=num_threads,
+            else None
         )
+        n_frame = 0 if mode == "mask" else _frame_count_reduced(pl_arr, frame)
+        extract_op = "frame_extract_reduced"
+        extract_fn: Any = lambda a: _load_native_fn("frame_extract_reduced")(a, pl_arr, frame)
         out_pdim = pdim if pdim in _PREFERRED_1D_DIMS else "values"
-        cache_key = ("reduced", tuple(int(v) for v in pl_arr), pdim, out_pdim)
-        lat_ref, lon_ref = _da_latlon_refs(da_ord)
-        cached = compact_cache.get(cache_key) if compact_cache is not None else None
-        if cached is not None and cached[0] is lat_ref and cached[1] is lon_ref and cached[2] == grid_obj:
-            compact_coord_vars = cached[3]
-        else:
-            flat, rows, cols = _load_native_fn("frame_indices_reduced")(pl_arr, frame)
-            flat_i = np.asarray(flat, dtype=np.int64)
-            row_i = np.asarray(rows, dtype=np.int64)
-            col_i = np.asarray(cols, dtype=np.int64)
-            lats, lons = _extract_da_boundary_latlon(
-                da_ord,
-                grid=grid_obj,
-                flat_idx=flat_i,
-                row_idx=row_i,
-                col_idx=col_i,
-                spatial_dims=(pdim,),
-            )
-            compact_coord_vars = _build_compact_coord_vars(
-                xr, pdim=out_pdim, n_frame=n_frame, lats=lats, lons=lons
-            )
-            if compact_cache is not None:
-                compact_cache[cache_key] = (lat_ref, lon_ref, grid_obj, compact_coord_vars)
+        indices_fn = "frame_indices_reduced"
+        indices_args: tuple[Any, ...] = (pl_arr, frame)
+        cache_key: tuple[Any, ...] = ("reduced", tuple(int(v) for v in pl_arr), pdim, out_pdim)
+        compact_extra: dict[str, Any] = {
+            "fullpos_frame_grid_kind": "reduced",
+            "fullpos_frame_pl": pl_arr.copy(),
+            "fullpos_frame_dim": pdim,
+        }
+    else:
+        expected_shape = _grid_2d_shape(grid_obj)
+        y_dim, x_dim = _detect_da_2d_dims(da, expected_shape=expected_shape, dims=dims)
+        spatial_dims = (y_dim, x_dim)
+        lead_dims = [d for d in orig_dims if d not in (y_dim, x_dim)]
+        ordered_dims = (*lead_dims, y_dim, x_dim)
+        ny = int(da.sizes[y_dim])
+        nx = int(da.sizes[x_dim])
+        n_tail = 2
+        fixed_bytes = 0
+        mask_shape = (ny, nx)
+        mask_op = "frame_mask_2d"
+        mask_fn = lambda a: _load_native_fn("frame_mask_2d")(a, frame, fill_value=fill_value)
+        known_nan = True if (np.isnan(fill_value) and 2 * frame < ny and 2 * frame < nx) else None
+        n_frame = 0 if mode == "mask" else _frame_count_2d(ny, nx, frame)
+        extract_op = "frame_extract_2d"
+        extract_fn = lambda a: _load_native_fn("frame_extract_2d")(a, frame)
+        out_pdim = "values"
+        indices_fn = "frame_indices_2d"
+        indices_args = (ny, nx, frame)
+        cache_key = ("2d", ny, nx, y_dim, x_dim)
+        compact_extra = {
+            "fullpos_frame_grid_kind": "2d",
+            "fullpos_frame_ny": ny,
+            "fullpos_frame_nx": nx,
+            "fullpos_frame_y_dim": y_dim,
+            "fullpos_frame_x_dim": x_dim,
+        }
 
-        attrs = _compact_da_attrs(
-            da.attrs,
-            frame=frame,
-            n_frame=n_frame,
-            keep_attrs=keep_attrs,
-            extra={
-                "fullpos_frame_grid_kind": "reduced",
-                "fullpos_frame_pl": pl_arr.copy(),
-                "fullpos_frame_dim": pdim,
-            },
-        )
-        return (*lead_dims, out_pdim), raw_out, attrs, compact_coord_vars
-
-    # 2D structured grid
-    expected_shape = _grid_2d_shape(grid_obj)
-    y_dim, x_dim = _detect_da_2d_dims(da, expected_shape=expected_shape, dims=dims)
-    orig_dims = tuple(str(d) for d in da.dims)
-    lead_dims = [d for d in orig_dims if d not in (y_dim, x_dim)]
-    ordered_dims = (*lead_dims, y_dim, x_dim)
     da_ord = da if orig_dims == ordered_dims else da.transpose(*ordered_dims)
-    ny = int(da_ord.sizes[y_dim])
-    nx = int(da_ord.sizes[x_dim])
     arr = da_ord.data if is_dask_array(da_ord.data) else np.asarray(da_ord.data)
 
     if mode == "mask":
         raw_out = _run_frame_op(
             arr,
-            n_tail=2,
-            out_spatial_shape=(ny, nx),
-            native_fn=lambda a: _load_native_fn("frame_mask_2d")(a, frame, fill_value=fill_value),
-            op_name="frame_mask_2d",
-            fixed_table_bytes=0,
+            n_tail=n_tail,
+            out_spatial_shape=mask_shape,
+            native_fn=mask_fn,
+            op_name=mask_op,
+            fixed_table_bytes=fixed_bytes,
             chunk_size=chunk_size,
             num_threads=num_threads,
         )
-        known_nan = True if (np.isnan(fill_value) and 2 * frame < ny and 2 * frame < nx) else None
         out_attrs = _mask_da_attrs(
             da.attrs,
             frame=frame,
@@ -787,55 +772,36 @@ def _frame_filter_da_core(
             raw_out = _transpose_array(raw_out, perm, contiguous_np=True)
         return orig_dims, raw_out, out_attrs, None
 
-    n_frame = _frame_count_2d(ny, nx, frame)
     raw_out = _run_frame_op(
         arr,
-        n_tail=2,
+        n_tail=n_tail,
         out_spatial_shape=(n_frame,),
-        native_fn=lambda a: _load_native_fn("frame_extract_2d")(a, frame),
-        op_name="frame_extract_2d",
-        fixed_table_bytes=0,
+        native_fn=extract_fn,
+        op_name=extract_op,
+        fixed_table_bytes=fixed_bytes,
         chunk_size=chunk_size,
         num_threads=num_threads,
     )
-    cache_key_2d = ("2d", ny, nx, y_dim, x_dim)
-    lat_ref, lon_ref = _da_latlon_refs(da_ord)
-    cached = compact_cache.get(cache_key_2d) if compact_cache is not None else None
-    if cached is not None and cached[0] is lat_ref and cached[1] is lon_ref and cached[2] == grid_obj:
-        compact_coord_vars = cached[3]
-    else:
-        flat, rows, cols = _load_native_fn("frame_indices_2d")(ny, nx, frame)
-        flat_i = np.asarray(flat, dtype=np.int64)
-        row_i = np.asarray(rows, dtype=np.int64)
-        col_i = np.asarray(cols, dtype=np.int64)
-        lats, lons = _extract_da_boundary_latlon(
-            da_ord,
-            grid=grid_obj,
-            flat_idx=flat_i,
-            row_idx=row_i,
-            col_idx=col_i,
-            spatial_dims=(y_dim, x_dim),
-        )
-        compact_coord_vars = _build_compact_coord_vars(
-            xr, pdim="values", n_frame=n_frame, lats=lats, lons=lons
-        )
-        if compact_cache is not None:
-            compact_cache[cache_key_2d] = (lat_ref, lon_ref, grid_obj, compact_coord_vars)
-
+    compact_coord_vars = _resolve_compact_coords(
+        xr,
+        da_ord=da_ord,
+        grid_obj=grid_obj,
+        indices_fn=indices_fn,
+        indices_args=indices_args,
+        spatial_dims=spatial_dims,
+        out_pdim=out_pdim,
+        n_frame=n_frame,
+        cache_key=cache_key,
+        compact_cache=compact_cache,
+    )
     attrs = _compact_da_attrs(
         da.attrs,
         frame=frame,
         n_frame=n_frame,
         keep_attrs=keep_attrs,
-        extra={
-            "fullpos_frame_grid_kind": "2d",
-            "fullpos_frame_ny": ny,
-            "fullpos_frame_nx": nx,
-            "fullpos_frame_y_dim": y_dim,
-            "fullpos_frame_x_dim": x_dim,
-        },
+        extra=compact_extra,
     )
-    return (*lead_dims, "values"), raw_out, attrs, compact_coord_vars
+    return (*lead_dims, out_pdim), raw_out, attrs, compact_coord_vars
 
 
 def _frame_filter_dataarray(
@@ -882,6 +848,19 @@ def _da_has_horizontal_dims(da: xr.DataArray, *, grid_obj: Any, dims: tuple[str,
         return False
 
 
+def _resolve_dataset_variables(
+    ds: xr.Dataset,
+    variables: Sequence[str] | None,
+) -> list[str]:
+    if variables is None:
+        return [str(v) for v in ds.data_vars]
+    selected = list(variables)
+    missing = [v for v in selected if v not in ds.data_vars]
+    if missing:
+        raise ValueError(f"variables not found in Dataset: {missing}")
+    return selected
+
+
 def _frame_filter_dataset(
     ds: xr.Dataset,
     *,
@@ -898,14 +877,7 @@ def _frame_filter_dataset(
 ) -> xr.Dataset:
     xr_mod = import_xarray()
     base_grid = _infer_grid_for_obj(ds, grid)
-
-    if variables is not None:
-        selected = list(variables)
-        missing = [v for v in selected if v not in ds.data_vars]
-        if missing:
-            raise ValueError(f"variables not found in Dataset: {missing}")
-    else:
-        selected = [str(v) for v in ds.data_vars]
+    selected = _resolve_dataset_variables(ds, variables)
 
     data_vars: dict[str, Any] = {}
     used_dims: set[str] = set()
@@ -1258,68 +1230,73 @@ def _build_full_coords_from_grid(
     if isinstance(grid_obj, GaussianGrid) and grid_obj.is_reduced:
         pdim = dims[0]
         coords[pdim] = np.arange(grid_obj.size, dtype=np.int64)
-        coords["latitude"] = (
-            (pdim,),
-            _packed_latitudes(grid_obj),
-            {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
-        )
-        coords["longitude"] = (
-            (pdim,),
-            _packed_longitudes(grid_obj),
-            {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
-        )
+        coords["latitude"] = ((pdim,), _packed_latitudes(grid_obj), dict(_LAT_ATTRS))
+        coords["longitude"] = ((pdim,), _packed_longitudes(grid_obj), dict(_LON_ATTRS))
         return coords
 
     assert len(dims) == 2
     y_dim, x_dim = dims[0], dims[1]
     if isinstance(grid_obj, GaussianGrid):
-        coords[y_dim] = (
-            (y_dim,),
-            gaussian_latitudes(grid_obj.nlat),
-            {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
-        )
-        coords[x_dim] = (
-            (x_dim,),
-            regular_longitudes(grid_obj.work_nlon),
-            {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
-        )
+        coords[y_dim] = ((y_dim,), gaussian_latitudes(grid_obj.nlat), dict(_LAT_ATTRS))
+        coords[x_dim] = ((x_dim,), regular_longitudes(grid_obj.work_nlon), dict(_LON_ATTRS))
     elif isinstance(grid_obj, RegularLatLonGrid):
-        coords[y_dim] = (
-            (y_dim,),
-            grid_obj.lat_values(),
-            {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
-        )
-        coords[x_dim] = (
-            (x_dim,),
-            grid_obj.lon_values(),
-            {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
-        )
+        coords[y_dim] = ((y_dim,), grid_obj.lat_values(), dict(_LAT_ATTRS))
+        coords[x_dim] = ((x_dim,), grid_obj.lon_values(), dict(_LON_ATTRS))
     elif isinstance(grid_obj, ProjectedGrid):
         lats_2d, lons_2d, _, _, _ = grid_obj.latlon_and_rotation()
         coords[y_dim] = grid_obj.y_values()
         coords[x_dim] = grid_obj.x_values()
-        coords["latitude"] = (
-            (y_dim, x_dim),
-            lats_2d.copy(),
-            {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
-        )
-        coords["longitude"] = (
-            (y_dim, x_dim),
-            lons_2d.copy(),
-            {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
-        )
+        coords["latitude"] = ((y_dim, x_dim), lats_2d.copy(), dict(_LAT_ATTRS))
+        coords["longitude"] = ((y_dim, x_dim), lons_2d.copy(), dict(_LON_ATTRS))
     elif isinstance(grid_obj, CurvilinearGrid):
-        coords["latitude"] = (
-            (y_dim, x_dim),
-            grid_obj.lat_values(),
-            {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
-        )
-        coords["longitude"] = (
-            (y_dim, x_dim),
-            grid_obj.lon_values(),
-            {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
-        )
+        coords["latitude"] = ((y_dim, x_dim), grid_obj.lat_values(), dict(_LAT_ATTRS))
+        coords["longitude"] = ((y_dim, x_dim), grid_obj.lon_values(), dict(_LON_ATTRS))
     return coords
+
+
+def _parse_expand_shape(shape: tuple[int, int]) -> tuple[int, int]:
+    if len(shape) != 2 or int(shape[0]) <= 0 or int(shape[1]) <= 0:
+        raise ValueError(f"shape must be a pair of positive integers (ny, nx), got {shape!r}")
+    return int(shape[0]), int(shape[1])
+
+
+def _run_frame_expand_array(
+    arr: Any,
+    *,
+    f: int,
+    fill_value: float,
+    eff_pl: np.ndarray | None,
+    eff_shape: tuple[int, int] | None,
+    chunk_size: int | Literal["auto"] | None,
+    num_threads: int | None,
+) -> Any:
+    if eff_pl is not None:
+        return _run_frame_op(
+            arr,
+            n_tail=1,
+            out_spatial_shape=(int(eff_pl.sum()),),
+            native_fn=lambda a: _load_native_fn("frame_expand_reduced")(
+                a, eff_pl, f, fill_value=fill_value
+            ),
+            op_name="frame_expand_reduced",
+            fixed_table_bytes=eff_pl.nbytes,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
+    assert eff_shape is not None
+    ny, nx = eff_shape
+    return _run_frame_op(
+        arr,
+        n_tail=1,
+        out_spatial_shape=(ny, nx),
+        native_fn=lambda a: _load_native_fn("frame_expand_2d")(
+            a, ny, nx, f, fill_value=fill_value
+        ),
+        op_name="frame_expand_2d",
+        fixed_table_bytes=0,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+    )
 
 
 def _frame_expand_dataarray(
@@ -1353,9 +1330,7 @@ def _frame_expand_dataarray(
     elif pl is not None:
         eff_pl = _coerce_pl_1d(pl)
     elif shape is not None:
-        if len(shape) != 2 or int(shape[0]) <= 0 or int(shape[1]) <= 0:
-            raise ValueError(f"shape must be a pair of positive integers (ny, nx), got {shape!r}")
-        eff_shape = (int(shape[0]), int(shape[1]))
+        eff_shape = _parse_expand_shape(shape)
     elif "fullpos_frame_pl" in da.attrs:
         eff_pl = _coerce_pl_1d(da.attrs["fullpos_frame_pl"])
     elif "fullpos_frame_ny" in da.attrs and "fullpos_frame_nx" in da.attrs:
@@ -1379,77 +1354,62 @@ def _frame_expand_dataarray(
 
     lead_coords = _leading_coords(da_ord, lead_dims, drop_grid_mapping=True)
     base_attrs = {k: v for k, v in da.attrs.items() if k not in _FRAME_ATTR_KEYS} if keep_attrs else {}
-
-    if eff_pl is not None:
-        npoints = int(eff_pl.sum())
-        raw_out = _run_frame_op(
-            arr,
-            n_tail=1,
-            out_spatial_shape=(npoints,),
-            native_fn=lambda a: _load_native_fn("frame_expand_reduced")(
-                a, eff_pl, f, fill_value=fill_value
-            ),
-            op_name="frame_expand_reduced",
-            fixed_table_bytes=eff_pl.nbytes,
-            chunk_size=chunk_size,
-            num_threads=num_threads,
-        )
-        out_pdim = pdim if pdim in _PREFERRED_1D_DIMS else "values"
-        if grid_obj is not None:
-            coords = _build_full_coords_from_grid(grid_obj, lead_coords=lead_coords, dims=(out_pdim,))
-            attrs = update_target_grid_attrs(base_attrs, grid_obj) if keep_attrs else {}
-        else:
-            coords = dict(lead_coords)
-            coords[out_pdim] = np.arange(npoints, dtype=np.int64)
-            attrs = clear_grid_grib_attrs(base_attrs) if keep_attrs else {}
-        attrs = append_history(attrs, f"fullpos frame_expand frame={f} npoints={npoints}")
-        return xr.DataArray(
-            raw_out,
-            dims=(*lead_dims, out_pdim),
-            coords=coords,
-            name=da.name,
-            attrs=attrs,
-        )
-
-    assert eff_shape is not None
-    ny, nx = eff_shape
-    raw_out = _run_frame_op(
+    raw_out = _run_frame_expand_array(
         arr,
-        n_tail=1,
-        out_spatial_shape=(ny, nx),
-        native_fn=lambda a: _load_native_fn("frame_expand_2d")(
-            a, ny, nx, f, fill_value=fill_value
-        ),
-        op_name="frame_expand_2d",
-        fixed_table_bytes=0,
+        f=f,
+        fill_value=fill_value,
+        eff_pl=eff_pl,
+        eff_shape=eff_shape,
         chunk_size=chunk_size,
         num_threads=num_threads,
     )
 
-    if dims is not None:
-        if len(dims) != 2 or dims[0] == dims[1]:
-            raise ValueError(f"dims must be 2 distinct dimension names, got {dims!r}")
-        y_dim, x_dim = str(dims[0]), str(dims[1])
-    elif isinstance(da.attrs.get("fullpos_frame_y_dim"), str) and isinstance(
-        da.attrs.get("fullpos_frame_x_dim"), str
-    ):
-        y_dim = str(da.attrs["fullpos_frame_y_dim"])
-        x_dim = str(da.attrs["fullpos_frame_x_dim"])
-    elif isinstance(grid_obj, (ProjectedGrid, CurvilinearGrid)):
-        y_dim, x_dim = "y", "x"
+    if eff_pl is not None:
+        npoints = int(eff_pl.sum())
+        out_pdim = pdim if pdim in _PREFERRED_1D_DIMS else "values"
+        out_spatial_dims: tuple[str, ...] = (out_pdim,)
+        if grid_obj is not None:
+            coords = _build_full_coords_from_grid(grid_obj, lead_coords=lead_coords, dims=(out_pdim,))
+        else:
+            coords = dict(lead_coords)
+            coords[out_pdim] = np.arange(npoints, dtype=np.int64)
+        hist_msg = f"fullpos frame_expand frame={f} npoints={npoints}"
     else:
-        y_dim, x_dim = "latitude", "longitude"
+        assert eff_shape is not None
+        ny, nx = eff_shape
+        if dims is not None:
+            if len(dims) != 2 or dims[0] == dims[1]:
+                raise ValueError(f"dims must be 2 distinct dimension names, got {dims!r}")
+            y_dim, x_dim = str(dims[0]), str(dims[1])
+        elif isinstance(da.attrs.get("fullpos_frame_y_dim"), str) and isinstance(
+            da.attrs.get("fullpos_frame_x_dim"), str
+        ):
+            y_dim = str(da.attrs["fullpos_frame_y_dim"])
+            x_dim = str(da.attrs["fullpos_frame_x_dim"])
+        elif isinstance(grid_obj, (ProjectedGrid, CurvilinearGrid)):
+            y_dim, x_dim = "y", "x"
+        else:
+            y_dim, x_dim = "latitude", "longitude"
+        out_spatial_dims = (y_dim, x_dim)
+        coords = (
+            _build_full_coords_from_grid(grid_obj, lead_coords=lead_coords, dims=(y_dim, x_dim))
+            if grid_obj is not None
+            else dict(lead_coords)
+        )
+        hist_msg = f"fullpos frame_expand frame={f} shape=({ny},{nx})"
 
-    if grid_obj is not None:
-        coords = _build_full_coords_from_grid(grid_obj, lead_coords=lead_coords, dims=(y_dim, x_dim))
-        attrs = update_target_grid_attrs(base_attrs, grid_obj) if keep_attrs else {}
+    if keep_attrs:
+        attrs = (
+            update_target_grid_attrs(base_attrs, grid_obj)
+            if grid_obj is not None
+            else clear_grid_grib_attrs(base_attrs)
+        )
     else:
-        coords = dict(lead_coords)
-        attrs = clear_grid_grib_attrs(base_attrs) if keep_attrs else {}
-    attrs = append_history(attrs, f"fullpos frame_expand frame={f} shape=({ny},{nx})")
+        attrs = {}
+    attrs = append_history(attrs, hist_msg)
     return xr.DataArray(
         raw_out,
-        dims=(*lead_dims, y_dim, x_dim),
+        dims=(*lead_dims, *out_spatial_dims),
         coords=coords,
         name=da.name,
         attrs=attrs,
@@ -1539,13 +1499,7 @@ def frame_expand(
 
     if is_dataset(obj):
         xr_mod = import_xarray()
-        if variables is not None:
-            selected = list(variables)
-            missing = [v for v in selected if v not in obj.data_vars]
-            if missing:
-                raise ValueError(f"variables not found in Dataset: {missing}")
-        else:
-            selected = [str(v) for v in obj.data_vars]
+        selected = _resolve_dataset_variables(obj, variables)
 
         out_vars: dict[str, xr.DataArray] = {}
         if variables is None:
@@ -1616,63 +1570,26 @@ def frame_expand(
     if arr.ndim < 1:
         raise ValueError(f"frame_expand expects at least a 1D array (..., n_frame), got {arr.ndim}D")
 
+    eff_pl: np.ndarray | None = None
+    eff_shape: tuple[int, int] | None = None
     if grid is not None:
         grid_obj = _resolve_grid_obj(grid)
         if isinstance(grid_obj, GaussianGrid) and grid_obj.is_reduced:
-            pl_arr = _native_pl(grid_obj).astype(np.int64)
-            return _run_frame_op(
-                arr,
-                n_tail=1,
-                out_spatial_shape=(int(pl_arr.sum()),),
-                native_fn=lambda a: _load_native_fn("frame_expand_reduced")(
-                    a, pl_arr, f, fill_value=fill
-                ),
-                op_name="frame_expand_reduced",
-                fixed_table_bytes=pl_arr.nbytes,
-                chunk_size=chunk_size,
-                num_threads=num_threads,
-            )
-        s2d = _grid_2d_shape(grid_obj)
-        assert s2d is not None
-        return _run_frame_op(
-            arr,
-            n_tail=1,
-            out_spatial_shape=s2d,
-            native_fn=lambda a: _load_native_fn("frame_expand_2d")(
-                a, s2d[0], s2d[1], f, fill_value=fill
-            ),
-            op_name="frame_expand_2d",
-            fixed_table_bytes=0,
-            chunk_size=chunk_size,
-            num_threads=num_threads,
-        )
+            eff_pl = _native_pl(grid_obj).astype(np.int64)
+        else:
+            eff_shape = _grid_2d_shape(grid_obj)
+    elif pl is not None:
+        eff_pl = _coerce_pl_1d(pl)
+    else:
+        assert shape is not None
+        eff_shape = _parse_expand_shape(shape)
 
-    if pl is not None:
-        pl_arr = _coerce_pl_1d(pl)
-        return _run_frame_op(
-            arr,
-            n_tail=1,
-            out_spatial_shape=(int(pl_arr.sum()),),
-            native_fn=lambda a: _load_native_fn("frame_expand_reduced")(
-                a, pl_arr, f, fill_value=fill
-            ),
-            op_name="frame_expand_reduced",
-            fixed_table_bytes=pl_arr.nbytes,
-            chunk_size=chunk_size,
-            num_threads=num_threads,
-        )
-
-    assert shape is not None
-    if len(shape) != 2 or int(shape[0]) <= 0 or int(shape[1]) <= 0:
-        raise ValueError(f"shape must be a pair of positive integers (ny, nx), got {shape!r}")
-    ny_s, nx_s = int(shape[0]), int(shape[1])
-    return _run_frame_op(
+    return _run_frame_expand_array(
         arr,
-        n_tail=1,
-        out_spatial_shape=(ny_s, nx_s),
-        native_fn=lambda a: _load_native_fn("frame_expand_2d")(a, ny_s, nx_s, f, fill_value=fill),
-        op_name="frame_expand_2d",
-        fixed_table_bytes=0,
+        f=f,
+        fill_value=fill,
+        eff_pl=eff_pl,
+        eff_shape=eff_shape,
         chunk_size=chunk_size,
         num_threads=num_threads,
     )

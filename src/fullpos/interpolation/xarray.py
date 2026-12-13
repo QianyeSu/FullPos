@@ -138,22 +138,17 @@ def regrid_data_array(
                 derived = _derive_chunk_size_from_mapping(transposed, leading_dims, chunks)
                 if derived is not None:
                     eff_chunk_size = derived
-            leading_shape = transposed.shape[: len(leading_dims)]
-            raw_vals = np.asarray(transposed.data)
-            work_dtype = np.float32 if raw_vals.dtype == np.float32 else np.float64
-            if not raw_vals.flags.c_contiguous or raw_vals.dtype != work_dtype:
-                raw_vals = np.ascontiguousarray(raw_vals, dtype=work_dtype)
-            flat = raw_vals.reshape((-1, source_grid.size))
-            batched = spectral_regrid_chunks(
-                flat,
+            stacked = _lazy_spectral_regrid_block(
+                np.asarray(transposed.data),
                 source_grid=source_grid,
                 target_grid=target_grid,
                 ntrunc=ntrunc,
                 chunk_size=eff_chunk_size,
                 missing_policy=missing_policy,
                 num_threads=num_threads,
+                horiz_ndim=len(horizontal_dims),
+                tgt_horiz_shape=tgt_horiz_shape,
             )
-            stacked = batched.reshape(leading_shape + tgt_horiz_shape)
 
     tgt_hdims, tgt_hcoords = _target_horiz_coords(target_grid)
     out_dims = tuple(leading_dims) + tgt_hdims
