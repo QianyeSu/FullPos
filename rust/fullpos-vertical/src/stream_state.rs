@@ -11,10 +11,13 @@
 //!   optional per-column early-exit mask (`done`).
 //! - [`StreamingAccumulator`] / [`MergeableAccumulator`]: shared lifecycle traits.
 
+use std::any::TypeId;
+
 use fullpos_core::constants::RHYDR0;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::column_integral::{BoundSpec, VerticalCoord};
 use crate::constants::{
     use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
 };
@@ -196,6 +199,1171 @@ pub(crate) fn eval_gphpre_layer_fast(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_arg(msg: impl Into<String>) -> FullposError {
+    FullposError::InvalidArgument(msg.into())
+}
+
+#[cold]
+#[inline(never)]
+fn dim_mismatch(expected: impl Into<String>, actual: usize) -> FullposError {
+    FullposError::DimensionMismatch {
+        expected: expected.into(),
+        actual: actual.to_string(),
+    }
+}
+
+/// Fast `f64` minimum for pressure-bound geometry.
+#[inline(always)]
+pub(crate) fn fmin_fast(a: f64, b: f64) -> f64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Fast `f64` maximum for pressure-bound geometry.
+#[inline(always)]
+pub(crate) fn fmax_fast(a: f64, b: f64) -> f64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Overlap thickness `[eff_top, eff_bot] ∩ [p_lo, p_hi]` clamped at `0.0`.
+#[inline(always)]
+pub(crate) fn layer_overlap(p_lo: f64, p_hi: f64, eff_top: f64, eff_bot: f64) -> f64 {
+    let a = fmax_fast(p_lo, eff_top);
+    let b = fmin_fast(p_hi, eff_bot);
+    fmax_fast(b - a, 0.0)
+}
+
+/// Finalize accumulated integral scalar, dividing by `rg` when `divide_by_g` is set.
+#[inline(always)]
+pub(crate) fn finalize_scalar(acc: f64, divide_by_g: bool, rg: f64) -> f64 {
+    if divide_by_g {
+        acc / rg
+    } else {
+        acc
+    }
+}
+
+/// Stack-backed `f64` row scratch buffer with heap fallback when `len > N`.
+pub(crate) struct StackScratchBuf<const N: usize> {
+    stack: [f64; N],
+    heap: Vec<f64>,
+}
+
+impl<const N: usize> StackScratchBuf<N> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            stack: [0.0; N],
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self, len: usize) -> &mut [f64] {
+        if len <= N {
+            &mut self.stack[..len]
+        } else {
+            if self.heap.len() < len {
+                self.heap.resize(len, 0.0);
+            }
+            &mut self.heap[..len]
+        }
+    }
+}
+
+pub(crate) type RowBuf = StackScratchBuf<256>;
+pub(crate) type Row4Buf = StackScratchBuf<1024>;
+
+/// Zero-copy monomorphized `f32`/`f64` slice wrapper for column and weather kernels.
+#[derive(Clone, Copy)]
+pub(crate) enum FloatSlice<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+impl<'a> FloatSlice<'a> {
+    #[inline]
+    pub(crate) fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is `f64`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f64>(), slice.len()) };
+            Self::F64(s)
+        } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is `f32`.
+            let s =
+                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f32>(), slice.len()) };
+            Self::F32(s)
+        } else {
+            unreachable!("FullposFloat is only implemented for f32 and f64")
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_f64(self, idx: usize) -> f64 {
+        match self {
+            Self::F32(s) => f64::from(s[idx]),
+            Self::F64(s) => s[idx],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_slice_f64<'b, const N: usize>(
+        self,
+        start: usize,
+        len: usize,
+        buf: &'b mut StackScratchBuf<N>,
+    ) -> &'b [f64]
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::F64(s) => &s[start..start + len],
+            Self::F32(s) => {
+                let dst = buf.as_mut_slice(len);
+                for (d, &v) in dst.iter_mut().zip(&s[start..start + len]) {
+                    *d = f64::from(v);
+                }
+                dst
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_4cols_f64<'b, const N: usize>(
+        self,
+        off0: usize,
+        nlev: usize,
+        buf: &'b mut StackScratchBuf<N>,
+    ) -> (&'b [f64], &'b [f64], &'b [f64], &'b [f64])
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::F64(s) => (
+                &s[off0..off0 + nlev],
+                &s[off0 + nlev..off0 + 2 * nlev],
+                &s[off0 + 2 * nlev..off0 + 3 * nlev],
+                &s[off0 + 3 * nlev..off0 + 4 * nlev],
+            ),
+            Self::F32(s) => {
+                let total = 4 * nlev;
+                let dst = buf.as_mut_slice(total);
+                for (d, &v) in dst.iter_mut().zip(&s[off0..off0 + total]) {
+                    *d = f64::from(v);
+                }
+                let (c0, rest) = dst.split_at(nlev);
+                let (c1, rest) = rest.split_at(nlev);
+                let (c2, c3) = rest.split_at(nlev);
+                (c0, c1, c2, c3)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn gather_nd_tile(
+        self,
+        o: usize,
+        col_start: usize,
+        tile_cols: usize,
+        p_nlev: usize,
+        n_inner: usize,
+        dst: &mut [f64],
+    ) {
+        let p_base = o * p_nlev * n_inner + col_start;
+        match self {
+            Self::F64(s) => {
+                for k in 0..p_nlev {
+                    let row = &s[p_base + k * n_inner..p_base + k * n_inner + tile_cols];
+                    for (lj, &val) in row.iter().enumerate() {
+                        dst[lj * p_nlev + k] = val;
+                    }
+                }
+            }
+            Self::F32(s) => {
+                for k in 0..p_nlev {
+                    let row = &s[p_base + k * n_inner..p_base + k * n_inner + tile_cols];
+                    for (lj, &val) in row.iter().enumerate() {
+                        dst[lj * p_nlev + k] = f64::from(val);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn copy_strided_row(
+        self,
+        start: usize,
+        tile_len: usize,
+        nlev: usize,
+        dst: &mut [f64],
+        k: usize,
+    ) {
+        match self {
+            Self::F64(s) => {
+                for (lj, &val) in s[start..start + tile_len].iter().enumerate() {
+                    dst[lj * nlev + k] = val;
+                }
+            }
+            Self::F32(s) => {
+                for (lj, &val) in s[start..start + tile_len].iter().enumerate() {
+                    dst[lj * nlev + k] = f64::from(val);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn copy_col(self, start: usize, nlev: usize, dst: &mut [f64]) {
+        match self {
+            Self::F64(s) => dst[..nlev].copy_from_slice(&s[start..start + nlev]),
+            Self::F32(s) => {
+                for (d, &val) in dst[..nlev].iter_mut().zip(&s[start..start + nlev]) {
+                    *d = f64::from(val);
+                }
+            }
+        }
+    }
+}
+
+/// Validate `(n_outer, nlev, n_inner)` strided dimensions and return total column count `ncol`.
+pub(crate) fn validate_strided_dims(
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    values_len: usize,
+    label: &str,
+) -> Result<usize> {
+    if nlev == 0 {
+        return Err(invalid_arg(format!(
+            "{label}: vertical level count nlev must be positive, got nlev={nlev}"
+        )));
+    }
+    let ncol = n_outer
+        .checked_mul(n_inner)
+        .ok_or_else(|| invalid_arg(format!("{label}: column count overflow")))?;
+    let expected = ncol
+        .checked_mul(nlev)
+        .ok_or_else(|| invalid_arg(format!("{label}: values length overflow")))?;
+    if values_len != expected {
+        return Err(dim_mismatch(expected.to_string(), values_len));
+    }
+    Ok(ncol)
+}
+
+#[inline(always)]
+pub(crate) fn bound_is_none(b: BoundSpec<'_>) -> bool {
+    matches!(b, BoundSpec::None)
+}
+
+#[inline(always)]
+pub(crate) fn bound_get(b: BoundSpec<'_>, col: usize) -> Option<f64> {
+    match b {
+        BoundSpec::None => None,
+        BoundSpec::Scalar(v) => Some(v),
+        BoundSpec::PerColumn(s) => Some(s[col]),
+    }
+}
+
+/// Validate that a pressure [`BoundSpec`] has matching length (if per-column) and no negative finite values.
+pub(crate) fn validate_nonneg_bound(bound: BoundSpec<'_>, ncol: usize, label: &str) -> Result<()> {
+    match bound {
+        BoundSpec::None => Ok(()),
+        BoundSpec::Scalar(v) => {
+            if v.is_finite() && v < 0.0 {
+                return Err(invalid_arg(format!(
+                    "{label}: pressure bound must be non-negative, got {v}"
+                )));
+            }
+            Ok(())
+        }
+        BoundSpec::PerColumn(s) => {
+            if s.len() != ncol {
+                return Err(dim_mismatch(format!("{label} len {ncol}"), s.len()));
+            }
+            for (j, &v) in s.iter().enumerate() {
+                if v.is_finite() && v < 0.0 {
+                    return Err(invalid_arg(format!(
+                        "{label}: pressure bound must be non-negative at column {j}, got {v}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validate `(p_top, p_bottom)` pressure bounds individually and verify `p_top <= p_bottom` per column.
+pub(crate) fn validate_bound_pair(
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    ncol: usize,
+) -> Result<()> {
+    validate_nonneg_bound(p_top, ncol, "p_top")?;
+    validate_nonneg_bound(p_bottom, ncol, "p_bottom")?;
+    match (p_top, p_bottom) {
+        (BoundSpec::Scalar(t), BoundSpec::Scalar(b)) => {
+            if t.is_finite() && b.is_finite() && t > b {
+                return Err(invalid_arg(format!(
+                    "p_top ({t}) must be <= p_bottom ({b})"
+                )));
+            }
+        }
+        (BoundSpec::None, _) | (_, BoundSpec::None) => {}
+        _ => {
+            for j in 0..ncol {
+                if let (Some(t), Some(b)) = (bound_get(p_top, j), bound_get(p_bottom, j)) {
+                    if t.is_finite() && b.is_finite() && t > b {
+                        return Err(invalid_arg(format!(
+                            "p_top ({t}) must be <= p_bottom ({b}) at column {j}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate `ps.len() == ncol`, positivity/finiteness, and return `(ps_min, ps_max)`.
+pub(crate) fn validate_surface_pressures(ps: &[f64], ncol: usize) -> Result<(f64, f64)> {
+    if ps.len() != ncol {
+        return Err(dim_mismatch(
+            format!("surface_pressure len {ncol}"),
+            ps.len(),
+        ));
+    }
+    let mut ps_min = f64::INFINITY;
+    let mut ps_max = 0.0_f64;
+    for (j, &p) in ps.iter().enumerate() {
+        if !p.is_finite() || p <= 0.0 {
+            return Err(invalid_arg(format!(
+                "surface_pressure must be positive and finite at column {j}, got {p}"
+            )));
+        }
+        if p < ps_min {
+            ps_min = p;
+        }
+        if p > ps_max {
+            ps_max = p;
+        }
+    }
+    Ok((ps_min, ps_max))
+}
+
+/// Validate an empty (`ncol == 0`) hybrid coordinate specification.
+pub(crate) fn validate_coord_empty_hybrid(
+    ak_len: usize,
+    bk_len: usize,
+    ps_len: usize,
+    nlev: usize,
+) -> Result<()> {
+    if ak_len != nlev + 1 || bk_len != nlev + 1 {
+        return Err(FullposError::DimensionMismatch {
+            expected: format!("ak/bk len {}", nlev + 1),
+            actual: format!("ak={ak_len}, bk={bk_len}"),
+        });
+    }
+    if ps_len != 0 {
+        return Err(dim_mismatch("ps len 0", ps_len));
+    }
+    Ok(())
+}
+
+/// Validate an empty (`ncol == 0`) half-level pressure coordinate specification.
+pub(crate) fn validate_coord_empty_half(
+    p_len: usize,
+    is_1d: bool,
+    ps_len: Option<usize>,
+    nlev: usize,
+) -> Result<()> {
+    let expected = if is_1d { nlev + 1 } else { 0 };
+    if p_len != expected {
+        return Err(dim_mismatch(format!("p_half len {expected}"), p_len));
+    }
+    if let Some(ps_l) = ps_len {
+        if ps_l != 0 {
+            return Err(dim_mismatch("ps len 0", ps_l));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an empty (`ncol == 0`) full-level pressure coordinate specification.
+pub(crate) fn validate_coord_empty_full(
+    p_len: usize,
+    is_1d: bool,
+    ps_len: Option<usize>,
+    nlev: usize,
+) -> Result<()> {
+    let expected = if is_1d { nlev } else { 0 };
+    if p_len != expected {
+        return Err(dim_mismatch(format!("p_full len {expected}"), p_len));
+    }
+    if let Some(ps_l) = ps_len {
+        if ps_l != 0 {
+            return Err(dim_mismatch("ps len 0", ps_l));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an empty (`ncol == 0`) [`VerticalCoord`] specification.
+pub(crate) fn validate_coord_empty<P: FullposFloat>(
+    coord: VerticalCoord<'_, P>,
+    nlev: usize,
+) -> Result<()> {
+    match coord {
+        VerticalCoord::Hybrid { ak, bk, ps } => {
+            validate_coord_empty_hybrid(ak.len(), bk.len(), ps.len(), nlev)
+        }
+        VerticalCoord::HalfPressures { p_half, is_1d, ps } => {
+            validate_coord_empty_half(p_half.len(), is_1d, ps.map(<[f64]>::len), nlev)
+        }
+        VerticalCoord::FullPressures { p_full, is_1d, ps } => {
+            validate_coord_empty_full(p_full.len(), is_1d, ps.map(<[f64]>::len), nlev)
+        }
+    }
+}
+
+/// Validated hybrid-coordinate layer thickness coefficients `(da, db)` and direction.
+#[derive(Debug, Clone)]
+pub(crate) struct HybridGeomCore {
+    pub(crate) da: Vec<f64>,
+    pub(crate) db: Vec<f64>,
+    pub(crate) reversed: bool,
+    pub(crate) ps_min: f64,
+    pub(crate) ps_max: f64,
+}
+
+/// Precomputed pure-pressure top-level prefix tables (`bk[k] == bk[k + 1] == 0`) for hybrid grids.
+#[derive(Debug, Clone)]
+pub(crate) struct HybridPrefixTables {
+    pub(crate) has_zero_top: bool,
+    pub(crate) n_pure_p: usize,
+    pub(crate) prefix_dp: Vec<f64>,
+    pub(crate) prefix_lnpr: Vec<f64>,
+    pub(crate) prefix_alph: Vec<f64>,
+}
+
+/// Validate hybrid `(ak, bk)` lengths against `nlev + 1` and verify all coefficients are finite.
+pub(crate) fn validate_hybrid_coeffs(ak: &[f64], bk: &[f64], nlev: usize) -> Result<()> {
+    if ak.len() != nlev + 1 || bk.len() != nlev + 1 {
+        return Err(FullposError::DimensionMismatch {
+            expected: format!("ak/bk len {}", nlev + 1),
+            actual: format!("ak={}, bk={}", ak.len(), bk.len()),
+        });
+    }
+    for (k, (&a, &b)) in ak.iter().zip(bk.iter()).enumerate() {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(invalid_arg(format!(
+                "non-finite hybrid coefficient at half level {k} (a={a}, b={b})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_hybrid_geom_validated(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    ps: &[f64],
+    ncol: usize,
+) -> Result<HybridGeomCore> {
+    let (ps_min, ps_max) = validate_surface_pressures(ps, ncol)?;
+
+    let check_at = |p_s: f64| -> Result<bool> {
+        let first = ak[0] + bk[0] * p_s;
+        let last = ak[nlev] + bk[nlev] * p_s;
+        if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
+            return Err(invalid_arg(
+                "hybrid half-level pressures must be finite and non-negative",
+            ));
+        }
+        if last > first {
+            let mut prev = first;
+            for k in 1..=nlev {
+                let v = ak[k] + bk[k] * p_s;
+                if !v.is_finite() || v <= prev {
+                    return Err(invalid_arg(format!(
+                        "hybrid half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+                    )));
+                }
+                prev = v;
+            }
+            Ok(false)
+        } else if last < first {
+            let mut prev = first;
+            for k in 1..=nlev {
+                let v = ak[k] + bk[k] * p_s;
+                if !v.is_finite() || v < 0.0 || v >= prev {
+                    return Err(invalid_arg(format!(
+                        "hybrid half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+                    )));
+                }
+                prev = v;
+            }
+            Ok(true)
+        } else {
+            Err(invalid_arg(format!(
+                "hybrid half-level pressures must be strictly monotonic (endpoints equal: {first})"
+            )))
+        }
+    };
+
+    let rev_min = check_at(ps_min)?;
+    let rev_max = check_at(ps_max)?;
+    if rev_min != rev_max {
+        return Err(invalid_arg(format!(
+            "hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}]"
+        )));
+    }
+    let reversed = rev_min;
+
+    let mut da = Vec::with_capacity(nlev);
+    let mut db = Vec::with_capacity(nlev);
+    if !reversed {
+        for k in 0..nlev {
+            da.push(ak[k + 1] - ak[k]);
+            db.push(bk[k + 1] - bk[k]);
+        }
+    } else {
+        for k in 0..nlev {
+            da.push(ak[k] - ak[k + 1]);
+            db.push(bk[k] - bk[k + 1]);
+        }
+    }
+
+    Ok(HybridGeomCore {
+        da,
+        db,
+        reversed,
+        ps_min,
+        ps_max,
+    })
+}
+
+/// Validate hybrid `(ak, bk, ps)`, check monotonicity across `[ps_min, ps_max]`, and build `(da, db)`.
+pub(crate) fn prepare_hybrid_geom(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    ps: &[f64],
+    ncol: usize,
+) -> Result<HybridGeomCore> {
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    prepare_hybrid_geom_validated(ak, bk, nlev, ps, ncol)
+}
+
+/// Precompute `has_zero_top` and pure-pressure top-level `(dp, lnpr, alph)` prefix tables.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_hybrid_prefix(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    reversed: bool,
+    ps_min: f64,
+    ps_max: f64,
+    top_pressure: f64,
+    max_pure_p: usize,
+) -> HybridPrefixTables {
+    let top_idx = if !reversed { 0 } else { nlev };
+    let has_zero_top = ak[top_idx] + bk[top_idx] * ps_min <= top_pressure
+        || ak[top_idx] + bk[top_idx] * ps_max <= top_pressure;
+
+    let mut n_pure_p = 0;
+    let mut prefix_dp = Vec::new();
+    let mut prefix_lnpr = Vec::new();
+    let mut prefix_alph = Vec::new();
+    let limit = max_pure_p.min(nlev);
+    if !reversed {
+        while n_pure_p < limit && bk[n_pure_p] == 0.0 && bk[n_pure_p + 1] == 0.0 {
+            n_pure_p += 1;
+        }
+        if n_pure_p > 0 {
+            prefix_dp.reserve(n_pure_p);
+            prefix_lnpr.reserve(n_pure_p);
+            prefix_alph.reserve(n_pure_p);
+            for k in 0..n_pure_p {
+                let p_t = ak[k];
+                let p_b = ak[k + 1];
+                prefix_dp.push(p_b - p_t);
+                let (lnpr, alph) =
+                    eval_gphpre_layer_fast(p_t, p_b, k == 0, has_zero_top, top_pressure);
+                prefix_lnpr.push(lnpr);
+                prefix_alph.push(alph);
+            }
+        }
+    }
+
+    HybridPrefixTables {
+        has_zero_top,
+        n_pure_p,
+        prefix_dp,
+        prefix_lnpr,
+        prefix_alph,
+    }
+}
+
+/// Validate 1D half-level pressures and build `(p_lo, p_hi, dp, reversed)`.
+pub(crate) fn build_1d_half_pressures<P: FullposFloat>(
+    p_half: &[P],
+    nlev: usize,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, bool)> {
+    if p_half.len() != nlev + 1 {
+        return Err(dim_mismatch(
+            format!("p_half len {}", nlev + 1),
+            p_half.len(),
+        ));
+    }
+    let first = p_half[0].to_f64();
+    let last = p_half[nlev].to_f64();
+    if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
+        return Err(invalid_arg(
+            "1D half-level pressures must be finite and non-negative",
+        ));
+    }
+    let reversed = if last > first {
+        false
+    } else if last < first {
+        true
+    } else {
+        return Err(invalid_arg(format!(
+            "1D half-level pressures must be strictly monotonic (endpoints equal: {first})"
+        )));
+    };
+
+    let mut prev = first;
+    for (k, p) in p_half.iter().enumerate().skip(1) {
+        let v = p.to_f64();
+        if !v.is_finite() || v < 0.0 || (!reversed && v <= prev) || (reversed && v >= prev) {
+            return Err(invalid_arg(format!(
+                "1D half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+            )));
+        }
+        prev = v;
+    }
+
+    let mut p_lo = Vec::with_capacity(nlev);
+    let mut p_hi = Vec::with_capacity(nlev);
+    let mut dp = Vec::with_capacity(nlev);
+    for k in 0..nlev {
+        let a = p_half[k].to_f64();
+        let b = p_half[k + 1].to_f64();
+        let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
+        p_lo.push(lo);
+        p_hi.push(hi);
+        dp.push(hi - lo);
+    }
+
+    Ok((p_lo, p_hi, dp, reversed))
+}
+
+/// Validate 1D full-level pressures, infer midpoint interfaces, and build `(p_lo, p_hi, dp, reversed)`.
+pub(crate) fn build_1d_full_pressures<P: FullposFloat>(
+    p_full: &[P],
+    nlev: usize,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, bool)> {
+    if p_full.len() != nlev {
+        return Err(dim_mismatch(format!("p_full len {nlev}"), p_full.len()));
+    }
+    if nlev < 2 {
+        return Err(invalid_arg(
+            "1D full-level pressure grid requires at least 2 levels to infer midpoint interfaces; pass half_pressures explicitly for a single layer",
+        ));
+    }
+    let first = p_full[0].to_f64();
+    let last = p_full[nlev - 1].to_f64();
+    if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
+        return Err(invalid_arg(
+            "1D full-level pressures must be finite and non-negative",
+        ));
+    }
+    let reversed = if last > first {
+        false
+    } else if last < first {
+        true
+    } else {
+        return Err(invalid_arg(format!(
+            "1D full-level pressures must be strictly monotonic (endpoints equal: {first})"
+        )));
+    };
+
+    let mut asc = Vec::with_capacity(nlev);
+    if !reversed {
+        let mut prev = first;
+        asc.push(first);
+        for (k, p) in p_full.iter().enumerate().skip(1) {
+            let v = p.to_f64();
+            if !v.is_finite() || v <= prev {
+                return Err(invalid_arg(format!(
+                    "1D full-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+                )));
+            }
+            asc.push(v);
+            prev = v;
+        }
+    } else {
+        let mut prev = last;
+        asc.push(last);
+        for k in 1..nlev {
+            let v = p_full[nlev - 1 - k].to_f64();
+            if !v.is_finite() || v <= prev {
+                return Err(invalid_arg(format!(
+                    "1D full-level pressures must be strictly monotonic (index {}: {prev} -> {v})",
+                    nlev - 1 - k
+                )));
+            }
+            asc.push(v);
+            prev = v;
+        }
+    }
+
+    let mut edges_asc = Vec::with_capacity(nlev + 1);
+    edges_asc.push(fmax_fast(0.0, asc[0] - 0.5 * (asc[1] - asc[0])));
+    for k in 1..nlev {
+        edges_asc.push(0.5 * (asc[k - 1] + asc[k]));
+    }
+    edges_asc.push(asc[nlev - 1] + 0.5 * (asc[nlev - 1] - asc[nlev - 2]));
+
+    let mut p_lo = Vec::with_capacity(nlev);
+    let mut p_hi = Vec::with_capacity(nlev);
+    let mut dp = Vec::with_capacity(nlev);
+    if !reversed {
+        for k in 0..nlev {
+            let lo = edges_asc[k];
+            let hi = edges_asc[k + 1];
+            p_lo.push(lo);
+            p_hi.push(hi);
+            dp.push(hi - lo);
+        }
+    } else {
+        for k in 0..nlev {
+            let idx = nlev - 1 - k;
+            let lo = edges_asc[idx];
+            let hi = edges_asc[idx + 1];
+            p_lo.push(lo);
+            p_hi.push(hi);
+            dp.push(hi - lo);
+        }
+    }
+
+    Ok((p_lo, p_hi, dp, reversed))
+}
+
+/// Precompute `O(nlev)` overlap weights for 1D pressure grids with uniform scalar bounds.
+///
+/// Returns `Some((eff_weights, active_range, scalar_bounds_nan))`, or `None` when
+/// per-column `ps` / per-column bounds require per-column evaluation (or no bounds apply).
+pub(crate) fn compute_1d_scalar_weights(
+    p_lo: &[f64],
+    p_hi: &[f64],
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    has_ps: bool,
+) -> Option<(Vec<f64>, (usize, usize), bool)> {
+    let nlev = p_lo.len();
+    if has_ps
+        || matches!(p_top, BoundSpec::PerColumn(_))
+        || matches!(p_bottom, BoundSpec::PerColumn(_))
+    {
+        return None;
+    }
+    if bound_is_none(p_top) && bound_is_none(p_bottom) {
+        return None;
+    }
+    let et = match p_top {
+        BoundSpec::Scalar(v) => v,
+        BoundSpec::None => 0.0,
+        BoundSpec::PerColumn(_) => unreachable!(),
+    };
+    let eb = match p_bottom {
+        BoundSpec::Scalar(v) => v,
+        BoundSpec::None => f64::INFINITY,
+        BoundSpec::PerColumn(_) => unreachable!(),
+    };
+    if !et.is_finite() || (matches!(p_bottom, BoundSpec::Scalar(_)) && !eb.is_finite()) {
+        return Some((vec![f64::NAN; nlev], (0, 0), true));
+    }
+    let mut eff_w = Vec::with_capacity(nlev);
+    let mut first_active = nlev;
+    let mut last_active = 0;
+    for k in 0..nlev {
+        let w = layer_overlap(p_lo[k], p_hi[k], et, eb);
+        if w > 0.0 {
+            if first_active == nlev {
+                first_active = k;
+            }
+            last_active = k + 1;
+        }
+        eff_w.push(w);
+    }
+    let active_range = if first_active < last_active {
+        (first_active, last_active)
+    } else {
+        (0, 0)
+    };
+    Some((eff_w, active_range, false))
+}
+
+/// Classification of a single column's N-D pressure levels after finite/monotonicity inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NdColStatus {
+    AllValid { reversed: bool },
+    HasMaskedLayers { reversed: bool },
+    AllMasked,
+}
+
+/// Reusable per-worker scratch buffers for N-D per-column pressure interface preparation.
+pub(crate) struct NdPressureScratch {
+    pub(crate) p_lo: Vec<f64>,
+    pub(crate) p_hi: Vec<f64>,
+    pub(crate) dp: Vec<f64>,
+    pub(crate) fin_idx: Vec<usize>,
+    pub(crate) fin_val: Vec<f64>,
+    pub(crate) edges: Vec<f64>,
+}
+
+impl NdPressureScratch {
+    pub(crate) fn new(nlev: usize) -> Self {
+        Self {
+            p_lo: vec![0.0_f64; nlev],
+            p_hi: vec![0.0_f64; nlev],
+            dp: vec![0.0_f64; nlev],
+            fin_idx: Vec::with_capacity(nlev),
+            fin_val: Vec::with_capacity(nlev),
+            edges: Vec::with_capacity(nlev + 1),
+        }
+    }
+}
+
+/// Detect orientation from first and last finite elements in `vals`, validate strict
+/// monotonicity of all finite elements, and return `(reversed, first_fin, last_fin, all_finite)`.
+#[inline]
+pub(crate) fn detect_nd_orientation<P: FullposFloat>(
+    vals: &[P],
+    label: &str,
+) -> Result<Option<(bool, usize, usize, bool)>> {
+    let n = vals.len();
+    let mut first: Option<(usize, f64)> = None;
+    let mut last: Option<(usize, f64)> = None;
+    let mut fin_count = 0usize;
+    for (k, p) in vals.iter().enumerate() {
+        let v = p.to_f64();
+        if v.is_finite() {
+            if v < 0.0 {
+                return Err(invalid_arg(format!(
+                    "{label}: pressure must be non-negative, got {v} at index {k}"
+                )));
+            }
+            if first.is_none() {
+                first = Some((k, v));
+            }
+            last = Some((k, v));
+            fin_count += 1;
+        }
+    }
+    let (Some((i0, v0)), Some((i1, v1))) = (first, last) else {
+        return Ok(None);
+    };
+    if i0 == i1 {
+        return Ok(Some((false, i0, i1, false)));
+    }
+    let reversed = if v1 > v0 {
+        false
+    } else if v1 < v0 {
+        true
+    } else {
+        return Err(invalid_arg(format!(
+            "{label}: pressures must be strictly monotonic (finite endpoints equal: {v0})"
+        )));
+    };
+    let mut prev = v0;
+    for (offset, p) in vals[i0 + 1..=i1].iter().enumerate() {
+        let k = i0 + 1 + offset;
+        let v = p.to_f64();
+        if v.is_finite() {
+            if (!reversed && v <= prev) || (reversed && v >= prev) {
+                return Err(invalid_arg(format!(
+                    "{label}: pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+                )));
+            }
+            prev = v;
+        }
+    }
+    Ok(Some((reversed, i0, i1, fin_count == n)))
+}
+
+/// Resolve per-column half-level pressure intervals `[p_lo, p_hi]` and `dp` into `scratch`.
+pub(crate) fn prepare_nd_half_col<P: FullposFloat>(
+    p_half_col: &[P],
+    nlev: usize,
+    skipna: bool,
+    scratch: &mut NdPressureScratch,
+) -> Result<NdColStatus> {
+    debug_assert_eq!(p_half_col.len(), nlev + 1);
+    let f0 = p_half_col[0].to_f64();
+    let fl = p_half_col[nlev].to_f64();
+    if f0.is_finite() && fl.is_finite() && f0 >= 0.0 && fl >= 0.0 && f0 != fl {
+        let reversed = fl < f0;
+        let mut prev = f0;
+        let mut all_ok = true;
+        for (k, p) in p_half_col[1..=nlev].iter().enumerate() {
+            let b = p.to_f64();
+            if !b.is_finite() || b < 0.0 {
+                all_ok = false;
+                break;
+            }
+            if (!reversed && b <= prev) || (reversed && b >= prev) {
+                return Err(invalid_arg(format!(
+                    "p_half: half-level pressures must be strictly monotonic (index {}: {prev} -> {b})",
+                    k + 1
+                )));
+            }
+            let (lo, hi) = if !reversed { (prev, b) } else { (b, prev) };
+            scratch.p_lo[k] = lo;
+            scratch.p_hi[k] = hi;
+            scratch.dp[k] = hi - lo;
+            prev = b;
+        }
+        if all_ok {
+            return Ok(NdColStatus::AllValid { reversed });
+        }
+    }
+
+    let Some((reversed, i0, i1, all_finite)) = detect_nd_orientation(p_half_col, "p_half")? else {
+        return Ok(NdColStatus::AllMasked);
+    };
+    if i0 == i1 || (!all_finite && !skipna) {
+        return Ok(NdColStatus::AllMasked);
+    }
+
+    let mut any_valid = false;
+    for k in 0..nlev {
+        let a = p_half_col[k].to_f64();
+        let b = p_half_col[k + 1].to_f64();
+        if a.is_finite() && b.is_finite() {
+            let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
+            scratch.p_lo[k] = lo;
+            scratch.p_hi[k] = hi;
+            scratch.dp[k] = hi - lo;
+            any_valid = true;
+        } else {
+            scratch.p_lo[k] = f64::NAN;
+            scratch.p_hi[k] = f64::NAN;
+            scratch.dp[k] = f64::NAN;
+        }
+    }
+    if !any_valid {
+        Ok(NdColStatus::AllMasked)
+    } else if all_finite {
+        Ok(NdColStatus::AllValid { reversed })
+    } else {
+        Ok(NdColStatus::HasMaskedLayers { reversed })
+    }
+}
+
+/// Resolve per-column full-level pressure midpoint intervals `[p_lo, p_hi]` and `dp` into `scratch`.
+pub(crate) fn prepare_nd_full_col<P: FullposFloat>(
+    p_full_col: &[P],
+    nlev: usize,
+    skipna: bool,
+    scratch: &mut NdPressureScratch,
+) -> Result<NdColStatus> {
+    debug_assert_eq!(p_full_col.len(), nlev);
+    if nlev < 2 {
+        return Err(invalid_arg(
+            "p_full: full-level pressure grid requires at least 2 levels; pass half_pressures explicitly for a single layer",
+        ));
+    }
+
+    let f0 = p_full_col[0].to_f64();
+    let fl = p_full_col[nlev - 1].to_f64();
+    if f0.is_finite() && fl.is_finite() && f0 >= 0.0 && fl >= 0.0 && f0 != fl {
+        let reversed = fl < f0;
+        let mut prev = f0;
+        let mut all_ok = true;
+        scratch.fin_val.clear();
+        scratch.fin_val.push(f0);
+        for (k, p) in p_full_col.iter().enumerate().skip(1) {
+            let v = p.to_f64();
+            if !v.is_finite() || v < 0.0 {
+                all_ok = false;
+                break;
+            }
+            if (!reversed && v <= prev) || (reversed && v >= prev) {
+                return Err(invalid_arg(format!(
+                    "p_full: pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+                )));
+            }
+            scratch.fin_val.push(v);
+            prev = v;
+        }
+        if all_ok {
+            if !reversed {
+                let mut lo = fmax_fast(
+                    0.0,
+                    scratch.fin_val[0] - 0.5 * (scratch.fin_val[1] - scratch.fin_val[0]),
+                );
+                for k in 0..nlev {
+                    let hi = if k + 1 < nlev {
+                        0.5 * (scratch.fin_val[k] + scratch.fin_val[k + 1])
+                    } else {
+                        scratch.fin_val[nlev - 1]
+                            + 0.5 * (scratch.fin_val[nlev - 1] - scratch.fin_val[nlev - 2])
+                    };
+                    scratch.p_lo[k] = lo;
+                    scratch.p_hi[k] = hi;
+                    scratch.dp[k] = hi - lo;
+                    lo = hi;
+                }
+            } else {
+                let mut hi = scratch.fin_val[0] + 0.5 * (scratch.fin_val[0] - scratch.fin_val[1]);
+                for k in 0..nlev {
+                    let lo = if k + 1 < nlev {
+                        0.5 * (scratch.fin_val[k] + scratch.fin_val[k + 1])
+                    } else {
+                        fmax_fast(
+                            0.0,
+                            scratch.fin_val[nlev - 1]
+                                - 0.5 * (scratch.fin_val[nlev - 2] - scratch.fin_val[nlev - 1]),
+                        )
+                    };
+                    scratch.p_lo[k] = lo;
+                    scratch.p_hi[k] = hi;
+                    scratch.dp[k] = hi - lo;
+                    hi = lo;
+                }
+            }
+            return Ok(NdColStatus::AllValid { reversed });
+        }
+    }
+
+    let Some((reversed, i0, i1, all_finite)) = detect_nd_orientation(p_full_col, "p_full")? else {
+        return Ok(NdColStatus::AllMasked);
+    };
+    if i0 == i1 || (!all_finite && !skipna) {
+        return Ok(NdColStatus::AllMasked);
+    }
+
+    scratch.fin_idx.clear();
+    scratch.fin_val.clear();
+    if !reversed {
+        for (offset, p) in p_full_col[i0..=i1].iter().enumerate() {
+            let v = p.to_f64();
+            if v.is_finite() {
+                scratch.fin_idx.push(i0 + offset);
+                scratch.fin_val.push(v);
+            }
+        }
+    } else {
+        for k in (i0..=i1).rev() {
+            let v = p_full_col[k].to_f64();
+            if v.is_finite() {
+                scratch.fin_idx.push(k);
+                scratch.fin_val.push(v);
+            }
+        }
+    }
+    let nf = scratch.fin_val.len();
+    if nf < 2 {
+        return Ok(NdColStatus::AllMasked);
+    }
+
+    scratch.p_lo.fill(f64::NAN);
+    scratch.p_hi.fill(f64::NAN);
+    scratch.dp.fill(f64::NAN);
+
+    scratch.edges.clear();
+    scratch.edges.push(fmax_fast(
+        0.0,
+        scratch.fin_val[0] - 0.5 * (scratch.fin_val[1] - scratch.fin_val[0]),
+    ));
+    for m in 1..nf {
+        scratch
+            .edges
+            .push(0.5 * (scratch.fin_val[m - 1] + scratch.fin_val[m]));
+    }
+    scratch
+        .edges
+        .push(scratch.fin_val[nf - 1] + 0.5 * (scratch.fin_val[nf - 1] - scratch.fin_val[nf - 2]));
+
+    for m in 0..nf {
+        let orig_k = scratch.fin_idx[m];
+        let lo = scratch.edges[m];
+        let hi = scratch.edges[m + 1];
+        scratch.p_lo[orig_k] = lo;
+        scratch.p_hi[orig_k] = hi;
+        scratch.dp[orig_k] = hi - lo;
+    }
+
+    Ok(NdColStatus::HasMaskedLayers { reversed })
+}
+
+/// Resolve per-column effective `(eff_top, eff_bot, effective_col_bot)` bounds.
+#[inline(always)]
+pub(crate) fn resolve_col_bounds(
+    col_top: f64,
+    col_bot: f64,
+    p_top: BoundSpec<'_>,
+    p_bottom: BoundSpec<'_>,
+    ps: Option<f64>,
+    extend_to_ps: bool,
+    j: usize,
+) -> Option<(f64, f64, f64)> {
+    let t = match bound_get(p_top, j) {
+        Some(v) => {
+            if !v.is_finite() {
+                return None;
+            }
+            v
+        }
+        None => col_top,
+    };
+    let effective_col_bot = match ps {
+        Some(p_s) => {
+            if !p_s.is_finite() {
+                return None;
+            }
+            if extend_to_ps && p_s > col_bot {
+                p_s
+            } else {
+                fmin_fast(col_bot, p_s)
+            }
+        }
+        None => col_bot,
+    };
+    let b = match bound_get(p_bottom, j) {
+        Some(v) => {
+            if !v.is_finite() {
+                return None;
+            }
+            fmin_fast(v, effective_col_bot)
+        }
+        None => effective_col_bot,
+    };
+    Some((fmax_fast(t, col_top), b, effective_col_bot))
+}
+
 /// Cross-chunk bottom-up hydrostatic geopotential (`GPHPRE` + `GPGEO`) state.
 ///
 /// Carries the `O(ncol)` interface geopotential `phi_half`, surface pressure `ps`,
@@ -245,20 +1413,11 @@ impl HydrostaticStreamState {
             )));
         }
         let nlev = ak.len() - 1;
-        for (k, (&a, &b)) in ak.iter().zip(bk.iter()).enumerate() {
-            if !a.is_finite() || !b.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "non-finite hybrid coefficient at half level {k} (a={a}, b={b})"
-                )));
-            }
-        }
+        validate_hybrid_coeffs(ak, bk, nlev)?;
         let ncol = ps.len();
         if let Some(p0) = phis {
             if p0.len() != ncol {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("phis len {ncol}"),
-                    actual: p0.len().to_string(),
-                });
+                return Err(dim_mismatch(format!("phis len {ncol}"), p0.len()));
             }
         }
         let top_pressure = constants.effective_top_pressure();
@@ -286,137 +1445,43 @@ impl HydrostaticStreamState {
             });
         }
 
-        let mut ps_min = f64::INFINITY;
-        let mut ps_max = 0.0_f64;
-        for (j, &p) in ps.iter().enumerate() {
-            if !p.is_finite() || p <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "surface_pressure must be positive and finite at column {j}, got {p}"
-                )));
-            }
-            if p < ps_min {
-                ps_min = p;
-            }
-            if p > ps_max {
-                ps_max = p;
-            }
-        }
-
-        let check_at = |p_s: f64| -> Result<bool> {
-            let first = ak[0] + bk[0] * p_s;
-            let last = ak[nlev] + bk[nlev] * p_s;
-            if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
-                return Err(FullposError::InvalidArgument(
-                    "hybrid half-level pressures must be finite and non-negative".to_string(),
-                ));
-            }
-            if last > first {
-                let mut prev = first;
-                for k in 1..=nlev {
-                    let v = ak[k] + bk[k] * p_s;
-                    if !v.is_finite() || v <= prev {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "hybrid half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                        )));
-                    }
-                    prev = v;
-                }
-                Ok(false)
-            } else if last < first {
-                let mut prev = first;
-                for k in 1..=nlev {
-                    let v = ak[k] + bk[k] * p_s;
-                    if !v.is_finite() || v < 0.0 || v >= prev {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "hybrid half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                        )));
-                    }
-                    prev = v;
-                }
-                Ok(true)
-            } else {
-                Err(FullposError::InvalidArgument(format!(
-                    "hybrid half-level pressures must be strictly monotonic (endpoints equal: {first})"
-                )))
-            }
-        };
-
-        let rev_min = check_at(ps_min)?;
-        let rev_max = check_at(ps_max)?;
-        if rev_min != rev_max {
-            return Err(FullposError::InvalidArgument(format!(
-                "hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}]"
-            )));
-        }
-        let reversed = rev_min;
-
-        let mut da = Vec::with_capacity(nlev);
-        let mut db = Vec::with_capacity(nlev);
-        if !reversed {
-            for k in 0..nlev {
-                da.push(ak[k + 1] - ak[k]);
-                db.push(bk[k + 1] - bk[k]);
-            }
-        } else {
-            for k in 0..nlev {
-                da.push(ak[k] - ak[k + 1]);
-                db.push(bk[k] - bk[k + 1]);
-            }
-        }
-
-        let top_idx = if !reversed { 0 } else { nlev };
-        let has_zero_top = ak[top_idx] + bk[top_idx] * ps_min <= top_pressure
-            || ak[top_idx] + bk[top_idx] * ps_max <= top_pressure;
-
-        let mut n_pure_p = 0;
-        let mut prefix_dp = Vec::new();
-        let mut prefix_lnpr = Vec::new();
-        let mut prefix_alph = Vec::new();
-        if !reversed {
-            while n_pure_p < nlev && bk[n_pure_p] == 0.0 && bk[n_pure_p + 1] == 0.0 {
-                n_pure_p += 1;
-            }
-            if n_pure_p > 0 {
-                prefix_dp.reserve(n_pure_p);
-                prefix_lnpr.reserve(n_pure_p);
-                prefix_alph.reserve(n_pure_p);
-                for k in 0..n_pure_p {
-                    let p_t = ak[k];
-                    let p_b = ak[k + 1];
-                    prefix_dp.push(p_b - p_t);
-                    let (lnpr, alph) =
-                        eval_gphpre_layer_fast(p_t, p_b, k == 0, has_zero_top, top_pressure);
-                    prefix_lnpr.push(lnpr);
-                    prefix_alph.push(alph);
-                }
-            }
-        }
+        let core = prepare_hybrid_geom_validated(ak, bk, nlev, ps, ncol)?;
+        let prefix = prepare_hybrid_prefix(
+            ak,
+            bk,
+            nlev,
+            core.reversed,
+            core.ps_min,
+            core.ps_max,
+            top_pressure,
+            nlev,
+        );
 
         let phis_vec = match phis {
             Some(p0) => p0.to_vec(),
             None => vec![0.0_f64; ncol],
         };
         let phi_half = phis_vec.clone();
-        let cursor_k = if reversed { 0 } else { nlev };
+        let cursor_k = if core.reversed { 0 } else { nlev };
 
         Ok(Self {
             ncol,
             nlev,
             cursor_k,
-            reversed,
-            has_zero_top,
+            reversed: core.reversed,
+            has_zero_top: prefix.has_zero_top,
             is_hybrid: true,
             ak: ak.to_vec(),
             bk: bk.to_vec(),
-            da,
-            db,
+            da: core.da,
+            db: core.db,
             ps: ps.to_vec(),
             phis: phis_vec,
             phi_half,
-            n_pure_p,
-            prefix_dp,
-            prefix_lnpr,
-            prefix_alph,
+            n_pure_p: prefix.n_pure_p,
+            prefix_dp: prefix.prefix_dp,
+            prefix_lnpr: prefix.prefix_lnpr,
+            prefix_alph: prefix.prefix_alph,
             constants,
         })
     }
@@ -651,6 +1716,53 @@ impl HydrostaticStreamState {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn validate_chunk_inputs<T: FullposFloat>(
+        &self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: &[T],
+        q_chunk: Option<&[T]>,
+        n_outer: usize,
+        n_inner: usize,
+        phi_full_out: &Option<&mut [f64]>,
+    ) -> Result<(usize, usize)> {
+        self.validate_chunk_range(k_start, k_stop)?;
+        let chunk_levels = k_stop - k_start;
+        let expected_ncol = n_outer
+            .checked_mul(n_inner)
+            .ok_or_else(|| invalid_arg("HydrostaticStreamState column overflow"))?;
+        if expected_ncol != self.ncol {
+            return Err(dim_mismatch(format!("ncol {}", self.ncol), expected_ncol));
+        }
+        let expected_len = expected_ncol
+            .checked_mul(chunk_levels)
+            .ok_or_else(|| invalid_arg("HydrostaticStreamState chunk overflow"))?;
+        if t_chunk.len() != expected_len {
+            return Err(dim_mismatch(
+                format!("t_chunk len {expected_len}"),
+                t_chunk.len(),
+            ));
+        }
+        if let Some(q_s) = q_chunk {
+            if q_s.len() != expected_len {
+                return Err(dim_mismatch(
+                    format!("q_chunk len {expected_len}"),
+                    q_s.len(),
+                ));
+            }
+        }
+        if let Some(ref p_out) = phi_full_out {
+            if p_out.len() != expected_len {
+                return Err(dim_mismatch(
+                    format!("phi_full_out len {expected_len}"),
+                    p_out.len(),
+                ));
+            }
+        }
+        Ok((expected_ncol, chunk_levels))
+    }
+
     /// Advance hydrostatic `phi_half` across a contiguous hybrid chunk `[k_start, k_stop)`
     /// in `(n_outer, chunk_levels, n_inner)` strided C-order, optionally writing full-level
     /// geopotential into `phi_full_out`.
@@ -666,46 +1778,19 @@ impl HydrostaticStreamState {
         phi_full_out: Option<&mut [f64]>,
     ) -> Result<()> {
         if !self.is_hybrid {
-            return Err(FullposError::InvalidArgument(
-                "advance_hybrid_chunk called on pressure-mode HydrostaticStreamState".to_string(),
+            return Err(invalid_arg(
+                "advance_hybrid_chunk called on pressure-mode HydrostaticStreamState",
             ));
         }
-        self.validate_chunk_range(k_start, k_stop)?;
-        let chunk_levels = k_stop - k_start;
-        let expected_ncol = n_outer.checked_mul(n_inner).ok_or_else(|| {
-            FullposError::InvalidArgument("HydrostaticStreamState column overflow".to_string())
-        })?;
-        if expected_ncol != self.ncol {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("ncol {}", self.ncol),
-                actual: expected_ncol.to_string(),
-            });
-        }
-        let expected_len = expected_ncol.checked_mul(chunk_levels).ok_or_else(|| {
-            FullposError::InvalidArgument("HydrostaticStreamState chunk overflow".to_string())
-        })?;
-        if t_chunk.len() != expected_len {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("t_chunk len {expected_len}"),
-                actual: t_chunk.len().to_string(),
-            });
-        }
-        if let Some(q_s) = q_chunk {
-            if q_s.len() != expected_len {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("q_chunk len {expected_len}"),
-                    actual: q_s.len().to_string(),
-                });
-            }
-        }
-        if let Some(ref p_out) = phi_full_out {
-            if p_out.len() != expected_len {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("phi_full_out len {expected_len}"),
-                    actual: p_out.len().to_string(),
-                });
-            }
-        }
+        self.validate_chunk_inputs(
+            k_start,
+            k_stop,
+            t_chunk,
+            q_chunk,
+            n_outer,
+            n_inner,
+            &phi_full_out,
+        )?;
         if self.ncol == 0 {
             self.cursor_k = if self.reversed { k_stop } else { k_start };
             return Ok(());
@@ -748,7 +1833,7 @@ impl HydrostaticStreamState {
         q_chunk: Option<&[T]>,
         n_outer: usize,
         n_inner: usize,
-        mut phi_full_out: Option<&mut [f64]>,
+        phi_full_out: Option<&mut [f64]>,
         thermo: C,
     ) {
         let chunk_levels = k_stop - k_start;
@@ -766,84 +1851,44 @@ impl HydrostaticStreamState {
         let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
         if n_inner == 1 {
-            let run_tile = |col_start: usize,
-                            phi_tile: &mut [f64],
-                            mut out_tile: Option<&mut [f64]>| {
-                for (lj, phi_bot) in phi_tile.iter_mut().enumerate() {
-                    let j = col_start + lj;
-                    let ps_j = ps[j];
-                    let off = j * chunk_levels;
-                    let t_col = &t_chunk[off..off + chunk_levels];
-                    let q_col = q_chunk.map(|s| &s[off..off + chunk_levels]);
-                    let mut phi_b = *phi_bot;
-
-                    let step_k = |lk: usize,
-                                  k_glob: usize,
-                                  phi_b: &mut f64,
-                                  out: &mut Option<&mut [f64]>| {
-                        let (lnpr, alph) = if !reversed && k_glob < n_pure_p {
-                            (prefix_lnpr[k_glob], prefix_alph[k_glob])
-                        } else {
-                            let p0 = ak[k_glob] + bk[k_glob] * ps_j;
-                            let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                            let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                            let is_top = if !reversed {
-                                k_glob == 0
+            let run_tile =
+                |col_start: usize, phi_tile: &mut [f64], out_tile: Option<&mut [f64]>| {
+                    run_col_tile_1d(
+                        col_start,
+                        phi_tile,
+                        out_tile,
+                        chunk_levels,
+                        reversed,
+                        t_chunk,
+                        q_chunk,
+                        &thermo,
+                        |j, lk| {
+                            let k_glob = k_start + lk;
+                            if !reversed && k_glob < n_pure_p {
+                                (prefix_lnpr[k_glob], prefix_alph[k_glob])
                             } else {
-                                k_glob == nlev - 1
-                            };
-                            eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure)
-                        };
-                        let tk = t_col[lk].to_f64();
-                        let r_moist = match q_col {
-                            Some(qc) => thermo.r_moist(qc[lk].to_f64()),
-                            None => thermo.rd(),
-                        };
-                        let rt = r_moist * tk;
-                        let phi_k = *phi_b + alph * rt;
-                        *phi_b += rt * lnpr;
-                        if let Some(ref mut o) = out {
-                            o[lj * chunk_levels + lk] = phi_k;
-                        }
-                    };
-
-                    if !reversed {
-                        for lk in (0..chunk_levels).rev() {
-                            step_k(lk, k_start + lk, &mut phi_b, &mut out_tile);
-                        }
-                    } else {
-                        for lk in 0..chunk_levels {
-                            step_k(lk, k_start + lk, &mut phi_b, &mut out_tile);
-                        }
-                    }
-                    *phi_bot = phi_b;
-                }
-            };
-
-            let out_chunk_elems = stream_tile * chunk_levels;
-            if should_parallelize(self.ncol * chunk_levels) {
-                match phi_full_out.as_deref_mut() {
-                    Some(out_slice) => {
-                        self.phi_half
-                            .par_chunks_mut(stream_tile)
-                            .zip(out_slice.par_chunks_mut(out_chunk_elems))
-                            .enumerate()
-                            .for_each(|(t_idx, (pt, ot))| {
-                                run_tile(t_idx * stream_tile, pt, Some(ot));
-                            });
-                    }
-                    None => {
-                        self.phi_half
-                            .par_chunks_mut(stream_tile)
-                            .enumerate()
-                            .for_each(|(t_idx, pt)| {
-                                run_tile(t_idx * stream_tile, pt, None);
-                            });
-                    }
-                }
-            } else {
-                run_tile(0, &mut self.phi_half, phi_full_out);
-            }
+                                let ps_j = ps[j];
+                                let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                                let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                                let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                                let is_top = if !reversed {
+                                    k_glob == 0
+                                } else {
+                                    k_glob == nlev - 1
+                                };
+                                eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure)
+                            }
+                        },
+                    );
+                };
+            dispatch_phi_tiles_1d(
+                &mut self.phi_half,
+                self.ncol,
+                chunk_levels,
+                stream_tile,
+                phi_full_out,
+                run_tile,
+            );
             return;
         }
 
@@ -920,41 +1965,16 @@ impl HydrostaticStreamState {
                 }
             };
 
-        if let Some(out_slice) = phi_full_out {
-            let out_o_len = chunk_levels * n_inner;
-            if should_parallelize(self.ncol * chunk_levels) && n_outer > 1 {
-                self.phi_half
-                    .par_chunks_mut(n_inner)
-                    .zip(out_slice.par_chunks_mut(out_o_len))
-                    .enumerate()
-                    .for_each(|(o, (phi_o, out_o))| {
-                        run_row_tile(o, 0, phi_o, Some(out_o));
-                    });
-            } else {
-                for o in 0..n_outer {
-                    let phi_o = &mut self.phi_half[o * n_inner..(o + 1) * n_inner];
-                    let out_o = &mut out_slice[o * out_o_len..(o + 1) * out_o_len];
-                    run_row_tile(o, 0, phi_o, Some(out_o));
-                }
-            }
-        } else if should_parallelize(self.ncol * chunk_levels) {
-            let mut tiles: Vec<(usize, usize, &mut [f64])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(stream_tile));
-            for (o, phi_o) in self.phi_half.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
-                    tiles.push((o, t_idx * stream_tile, seg));
-                }
-            }
-            tiles
-                .into_par_iter()
-                .for_each(|(o, col_start, seg)| run_row_tile(o, col_start, seg, None));
-        } else {
-            for (o, phi_o) in self.phi_half.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
-                    run_row_tile(o, t_idx * stream_tile, seg, None);
-                }
-            }
-        }
+        dispatch_phi_rows_strided(
+            &mut self.phi_half,
+            self.ncol,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            stream_tile,
+            phi_full_out,
+            run_row_tile,
+        );
     }
 
     /// Advance hydrostatic `phi_half` across an explicit half-level pressure chunk
@@ -973,54 +1993,29 @@ impl HydrostaticStreamState {
         phi_full_out: Option<&mut [f64]>,
     ) -> Result<()> {
         if self.is_hybrid {
-            return Err(FullposError::InvalidArgument(
-                "advance_pressure_chunk called on hybrid-mode HydrostaticStreamState".to_string(),
+            return Err(invalid_arg(
+                "advance_pressure_chunk called on hybrid-mode HydrostaticStreamState",
             ));
         }
-        self.validate_chunk_range(k_start, k_stop)?;
-        let chunk_levels = k_stop - k_start;
-        let expected_ncol = n_outer.checked_mul(n_inner).ok_or_else(|| {
-            FullposError::InvalidArgument("HydrostaticStreamState column overflow".to_string())
-        })?;
-        if expected_ncol != self.ncol {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("ncol {}", self.ncol),
-                actual: expected_ncol.to_string(),
-            });
-        }
-        let expected_len = expected_ncol * chunk_levels;
-        if t_chunk.len() != expected_len {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("t_chunk len {expected_len}"),
-                actual: t_chunk.len().to_string(),
-            });
-        }
-        if let Some(q_s) = q_chunk {
-            if q_s.len() != expected_len {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("q_chunk len {expected_len}"),
-                    actual: q_s.len().to_string(),
-                });
-            }
-        }
+        let (expected_ncol, chunk_levels) = self.validate_chunk_inputs(
+            k_start,
+            k_stop,
+            t_chunk,
+            q_chunk,
+            n_outer,
+            n_inner,
+            &phi_full_out,
+        )?;
         let expected_p_len = if p_is_1d {
             chunk_levels + 1
         } else {
             expected_ncol * (chunk_levels + 1)
         };
         if p_half_chunk.len() != expected_p_len {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("p_half_chunk len {expected_p_len}"),
-                actual: p_half_chunk.len().to_string(),
-            });
-        }
-        if let Some(ref p_out) = phi_full_out {
-            if p_out.len() != expected_len {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("phi_full_out len {expected_len}"),
-                    actual: p_out.len().to_string(),
-                });
-            }
+            return Err(dim_mismatch(
+                format!("p_half_chunk len {expected_p_len}"),
+                p_half_chunk.len(),
+            ));
         }
         if self.ncol == 0 {
             self.cursor_k = if self.reversed { k_stop } else { k_start };
@@ -1070,7 +2065,7 @@ impl HydrostaticStreamState {
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
-        mut phi_full_out: Option<&mut [f64]>,
+        phi_full_out: Option<&mut [f64]>,
         thermo: C,
     ) {
         let chunk_levels = k_stop - k_start;
@@ -1082,16 +2077,18 @@ impl HydrostaticStreamState {
 
         if n_inner == 1 {
             let run_tile =
-                |col_start: usize, phi_tile: &mut [f64], mut out_tile: Option<&mut [f64]>| {
-                    for (lj, phi_bot) in phi_tile.iter_mut().enumerate() {
-                        let j = col_start + lj;
-                        let off = j * chunk_levels;
-                        let p_off = j * (chunk_levels + 1);
-                        let t_col = &t_chunk[off..off + chunk_levels];
-                        let q_col = q_chunk.map(|s| &s[off..off + chunk_levels]);
-                        let mut phi_b = *phi_bot;
-
-                        let mut step_k = |lk: usize| {
+                |col_start: usize, phi_tile: &mut [f64], out_tile: Option<&mut [f64]>| {
+                    run_col_tile_1d(
+                        col_start,
+                        phi_tile,
+                        out_tile,
+                        chunk_levels,
+                        reversed,
+                        t_chunk,
+                        q_chunk,
+                        &thermo,
+                        |j, lk| {
+                            let p_off = j * (chunk_levels + 1);
                             let (p0, p1) = if p_is_1d {
                                 (p_half_chunk[lk].to_f64(), p_half_chunk[lk + 1].to_f64())
                             } else {
@@ -1107,63 +2104,18 @@ impl HydrostaticStreamState {
                             } else {
                                 k_glob == nlev - 1
                             };
-                            let (lnpr, alph) = eval_gphpre_layer_fast(
-                                pt,
-                                pb,
-                                is_top,
-                                pt <= top_pressure,
-                                top_pressure,
-                            );
-                            let tk = t_col[lk].to_f64();
-                            let r_moist = match q_col {
-                                Some(qc) => thermo.r_moist(qc[lk].to_f64()),
-                                None => thermo.rd(),
-                            };
-                            let rt = r_moist * tk;
-                            let phi_k = phi_b + alph * rt;
-                            phi_b += rt * lnpr;
-                            if let Some(ref mut o) = out_tile {
-                                o[lj * chunk_levels + lk] = phi_k;
-                            }
-                        };
-
-                        if !reversed {
-                            for lk in (0..chunk_levels).rev() {
-                                step_k(lk);
-                            }
-                        } else {
-                            for lk in 0..chunk_levels {
-                                step_k(lk);
-                            }
-                        }
-                        *phi_bot = phi_b;
-                    }
+                            eval_gphpre_layer_fast(pt, pb, is_top, pt <= top_pressure, top_pressure)
+                        },
+                    );
                 };
-
-            let out_chunk_elems = stream_tile * chunk_levels;
-            if should_parallelize(self.ncol * chunk_levels) {
-                match phi_full_out.as_deref_mut() {
-                    Some(out_slice) => {
-                        self.phi_half
-                            .par_chunks_mut(stream_tile)
-                            .zip(out_slice.par_chunks_mut(out_chunk_elems))
-                            .enumerate()
-                            .for_each(|(t_idx, (pt, ot))| {
-                                run_tile(t_idx * stream_tile, pt, Some(ot));
-                            });
-                    }
-                    None => {
-                        self.phi_half
-                            .par_chunks_mut(stream_tile)
-                            .enumerate()
-                            .for_each(|(t_idx, pt)| {
-                                run_tile(t_idx * stream_tile, pt, None);
-                            });
-                    }
-                }
-            } else {
-                run_tile(0, &mut self.phi_half, phi_full_out);
-            }
+            dispatch_phi_tiles_1d(
+                &mut self.phi_half,
+                self.ncol,
+                chunk_levels,
+                stream_tile,
+                phi_full_out,
+                run_tile,
+            );
             return;
         }
 
@@ -1250,39 +2202,152 @@ impl HydrostaticStreamState {
             }
         };
 
-        if let Some(out_slice) = phi_full_out {
-            let out_o_len = chunk_levels * n_inner;
-            if should_parallelize(self.ncol * chunk_levels) && n_outer > 1 {
-                self.phi_half
-                    .par_chunks_mut(n_inner)
-                    .zip(out_slice.par_chunks_mut(out_o_len))
-                    .enumerate()
-                    .for_each(|(o, (phi_o, out_o))| {
-                        run_row(o, 0, phi_o, Some(out_o));
-                    });
-            } else {
-                for o in 0..n_outer {
-                    let phi_o = &mut self.phi_half[o * n_inner..(o + 1) * n_inner];
-                    let out_o = &mut out_slice[o * out_o_len..(o + 1) * out_o_len];
-                    run_row(o, 0, phi_o, Some(out_o));
-                }
+        dispatch_phi_rows_strided(
+            &mut self.phi_half,
+            self.ncol,
+            chunk_levels,
+            n_outer,
+            n_inner,
+            stream_tile,
+            phi_full_out,
+            run_row,
+        );
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_col_tile_1d<T: FullposFloat, C: ThermoConstSource, L>(
+    col_start: usize,
+    phi_tile: &mut [f64],
+    mut out_tile: Option<&mut [f64]>,
+    chunk_levels: usize,
+    reversed: bool,
+    t_chunk: &[T],
+    q_chunk: Option<&[T]>,
+    thermo: &C,
+    layer_fn: L,
+) where
+    L: Fn(usize, usize) -> (f64, f64),
+{
+    for (lj, phi_bot) in phi_tile.iter_mut().enumerate() {
+        let j = col_start + lj;
+        let off = j * chunk_levels;
+        let t_col = &t_chunk[off..off + chunk_levels];
+        let q_col = q_chunk.map(|s| &s[off..off + chunk_levels]);
+        let mut phi_b = *phi_bot;
+
+        let mut step_k = |lk: usize| {
+            let (lnpr, alph) = layer_fn(j, lk);
+            let tk = t_col[lk].to_f64();
+            let r_moist = match q_col {
+                Some(qc) => thermo.r_moist(qc[lk].to_f64()),
+                None => thermo.rd(),
+            };
+            let rt = r_moist * tk;
+            let phi_k = phi_b + alph * rt;
+            phi_b += rt * lnpr;
+            if let Some(ref mut o) = out_tile {
+                o[lj * chunk_levels + lk] = phi_k;
             }
-        } else if should_parallelize(self.ncol * chunk_levels) {
-            let mut tiles: Vec<(usize, usize, &mut [f64])> =
-                Vec::with_capacity(n_outer * n_inner.div_ceil(stream_tile));
-            for (o, phi_o) in self.phi_half.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
-                    tiles.push((o, t_idx * stream_tile, seg));
-                }
+        };
+
+        if !reversed {
+            for lk in (0..chunk_levels).rev() {
+                step_k(lk);
             }
-            tiles
-                .into_par_iter()
-                .for_each(|(o, col_start, seg)| run_row(o, col_start, seg, None));
         } else {
-            for (o, phi_o) in self.phi_half.chunks_exact_mut(n_inner).enumerate() {
-                for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
-                    run_row(o, t_idx * stream_tile, seg, None);
-                }
+            for lk in 0..chunk_levels {
+                step_k(lk);
+            }
+        }
+        *phi_bot = phi_b;
+    }
+}
+
+#[inline]
+fn dispatch_phi_tiles_1d<F>(
+    phi_half: &mut [f64],
+    ncol: usize,
+    chunk_levels: usize,
+    stream_tile: usize,
+    phi_full_out: Option<&mut [f64]>,
+    run_tile: F,
+) where
+    F: Fn(usize, &mut [f64], Option<&mut [f64]>) + Sync,
+{
+    let out_chunk_elems = stream_tile * chunk_levels;
+    if should_parallelize(ncol * chunk_levels) {
+        match phi_full_out {
+            Some(out_slice) => {
+                phi_half
+                    .par_chunks_mut(stream_tile)
+                    .zip(out_slice.par_chunks_mut(out_chunk_elems))
+                    .enumerate()
+                    .for_each(|(t_idx, (pt, ot))| {
+                        run_tile(t_idx * stream_tile, pt, Some(ot));
+                    });
+            }
+            None => {
+                phi_half
+                    .par_chunks_mut(stream_tile)
+                    .enumerate()
+                    .for_each(|(t_idx, pt)| {
+                        run_tile(t_idx * stream_tile, pt, None);
+                    });
+            }
+        }
+    } else {
+        run_tile(0, phi_half, phi_full_out);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_phi_rows_strided<F>(
+    phi_half: &mut [f64],
+    ncol: usize,
+    chunk_levels: usize,
+    n_outer: usize,
+    n_inner: usize,
+    stream_tile: usize,
+    phi_full_out: Option<&mut [f64]>,
+    run_row: F,
+) where
+    F: Fn(usize, usize, &mut [f64], Option<&mut [f64]>) + Sync,
+{
+    if let Some(out_slice) = phi_full_out {
+        let out_o_len = chunk_levels * n_inner;
+        if should_parallelize(ncol * chunk_levels) && n_outer > 1 {
+            phi_half
+                .par_chunks_mut(n_inner)
+                .zip(out_slice.par_chunks_mut(out_o_len))
+                .enumerate()
+                .for_each(|(o, (phi_o, out_o))| {
+                    run_row(o, 0, phi_o, Some(out_o));
+                });
+        } else {
+            for o in 0..n_outer {
+                let phi_o = &mut phi_half[o * n_inner..(o + 1) * n_inner];
+                let out_o = &mut out_slice[o * out_o_len..(o + 1) * out_o_len];
+                run_row(o, 0, phi_o, Some(out_o));
+            }
+        }
+    } else if should_parallelize(ncol * chunk_levels) {
+        let mut tiles: Vec<(usize, usize, &mut [f64])> =
+            Vec::with_capacity(n_outer * n_inner.div_ceil(stream_tile));
+        for (o, phi_o) in phi_half.chunks_exact_mut(n_inner).enumerate() {
+            for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
+                tiles.push((o, t_idx * stream_tile, seg));
+            }
+        }
+        tiles
+            .into_par_iter()
+            .for_each(|(o, col_start, seg)| run_row(o, col_start, seg, None));
+    } else {
+        for (o, phi_o) in phi_half.chunks_exact_mut(n_inner).enumerate() {
+            for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {
+                run_row(o, t_idx * stream_tile, seg, None);
             }
         }
     }

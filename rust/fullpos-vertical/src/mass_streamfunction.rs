@@ -29,8 +29,8 @@ use crate::column_integral::{BoundSpec, ZeroAllocFloat};
 use crate::constants::ThermodynamicConstants;
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    ensure_not_consumed, reset_vec_with, ChunkSeamState, StreamDirection, StreamingAccumulator,
-    StreamingMemoryEstimate,
+    ensure_not_consumed, fmax_fast, fmin_fast, reset_vec_with, validate_surface_pressures,
+    ChunkSeamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 
 enum PtCursorBuf {
@@ -919,6 +919,277 @@ fn accumulate_point_to_bins(
     }
 }
 
+#[inline(always)]
+fn add_weighted_to_bins(col_j: usize, val: f64, hmap: &MsfHorizontalMap, psi_row: &mut [f64]) {
+    match hmap {
+        MsfHorizontalMap::OneToOne {
+            bin_of_point,
+            weight_of_point,
+            ..
+        } => {
+            let b = bin_of_point[col_j];
+            if b != u32::MAX {
+                psi_row[b as usize] += val * weight_of_point[col_j];
+            }
+        }
+        MsfHorizontalMap::Csr {
+            row_ptr,
+            bin_idx,
+            weights,
+            ..
+        } => {
+            let r0 = row_ptr[col_j] as usize;
+            let r1 = row_ptr[col_j + 1] as usize;
+            for p in r0..r1 {
+                psi_row[bin_idx[p] as usize] += val * weights[p];
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn mask_bins_nan(col_j: usize, hmap: &MsfHorizontalMap, psi_row: &mut [f64]) {
+    match hmap {
+        MsfHorizontalMap::OneToOne { bin_of_point, .. } => {
+            let b = bin_of_point[col_j];
+            if b != u32::MAX {
+                psi_row[b as usize] = f64::NAN;
+            }
+        }
+        MsfHorizontalMap::Csr {
+            row_ptr, bin_idx, ..
+        } => {
+            let r0 = row_ptr[col_j] as usize;
+            let r1 = row_ptr[col_j + 1] as usize;
+            for p in r0..r1 {
+                psi_row[bin_idx[p] as usize] = f64::NAN;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn advance_msf_top_down(
+    p_a: f64,
+    p_f: f64,
+    col_bot: f64,
+    s_a: f64,
+    dv: f64,
+    is_first: bool,
+    is_last: bool,
+    col_j: usize,
+    cursor: &mut usize,
+    p_prev: &mut f64,
+    s_prev: &mut f64,
+    s_acc: &mut f64,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    below_surface: BelowSurfacePolicy,
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    let s_next = *s_acc + dv;
+    let s_full = 0.5 * (*s_acc + s_next);
+    let p_hi_cap = fmin_fast(p_f, col_bot);
+    *cursor = if is_first {
+        project_bracket_into_bin::<true>(
+            p_a, p_hi_cap, s_a, s_full, *cursor, targets, col_j, hmap, local_psi, local_cnt,
+        )
+    } else {
+        project_bracket_into_bin::<false>(
+            p_a, p_hi_cap, s_a, s_full, *cursor, targets, col_j, hmap, local_psi, local_cnt,
+        )
+    };
+    *p_prev = p_f;
+    *s_prev = s_full;
+    *s_acc = s_next;
+    if is_last {
+        *cursor = project_bracket_into_bin::<false>(
+            p_f, col_bot, s_full, s_next, *cursor, targets, col_j, hmap, local_psi, local_cnt,
+        );
+        handle_below_surface_trailing(
+            below_surface,
+            col_bot,
+            s_next,
+            *cursor,
+            targets,
+            col_j,
+            hmap,
+            local_psi,
+            local_cnt,
+        );
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn advance_msf_bottom_up(
+    p_h0: f64,
+    p_f: f64,
+    col_bot: f64,
+    dv: f64,
+    is_bottom: bool,
+    is_top: bool,
+    col_j: usize,
+    p_prev: &mut f64,
+    s_prev: &mut f64,
+    s_acc: &mut f64,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    below_surface: BelowSurfacePolicy,
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    let s_bot_next = *s_acc + dv;
+    let s_bot_full = 0.5 * (*s_acc + s_bot_next);
+    let (p_b, s_b_neg) = if is_bottom {
+        (col_bot, 0.0)
+    } else {
+        (*p_prev, -*s_prev)
+    };
+    let _ = project_bracket_into_bin::<false>(
+        p_f,
+        p_b,
+        -s_bot_full,
+        s_b_neg,
+        0,
+        targets,
+        col_j,
+        hmap,
+        local_psi,
+        local_cnt,
+    );
+    if is_bottom {
+        handle_below_surface_trailing(
+            below_surface,
+            col_bot,
+            0.0,
+            0,
+            targets,
+            col_j,
+            hmap,
+            local_psi,
+            local_cnt,
+        );
+    }
+    *p_prev = p_f;
+    *s_prev = s_bot_full;
+    *s_acc = s_bot_next;
+    if is_top {
+        let _ = project_bracket_into_bin::<true>(
+            p_h0,
+            fmin_fast(p_f, col_bot),
+            -s_bot_next,
+            -s_bot_full,
+            0,
+            targets,
+            col_j,
+            hmap,
+            local_psi,
+            local_cnt,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_msf_tiles<F>(
+    p_prev_buf: &mut [f64],
+    s_acc_buf: &mut [f64],
+    s_prev_buf: &mut [f64],
+    poison_plane: &mut [u8],
+    psi_plane: &mut [f64],
+    cnt_plane: &mut [u64],
+    stream_tile: usize,
+    plane_out_len: usize,
+    ncol: usize,
+    chunk_levels: usize,
+    process_tile: F,
+) where
+    F: Fn(
+            usize,
+            &mut [f64],
+            &mut [f64],
+            &mut [f64],
+            &mut [u8],
+            &mut [f64],
+            &mut [u64],
+            &mut [usize],
+        ) + Sync
+        + Send,
+{
+    let tile_count = ncol.div_ceil(stream_tile);
+    if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
+        let min_tiles = (tile_count / (rayon::current_num_threads().max(1) * 2)).max(1);
+        if let Some((acc_psi, acc_cnt, _)) = p_prev_buf
+            .par_chunks_mut(stream_tile)
+            .zip(s_acc_buf.par_chunks_mut(stream_tile))
+            .zip(s_prev_buf.par_chunks_mut(stream_tile))
+            .zip(poison_plane.par_chunks_mut(stream_tile))
+            .enumerate()
+            .with_min_len(min_tiles)
+            .fold(
+                || {
+                    (
+                        vec![0.0_f64; plane_out_len],
+                        vec![0_u64; plane_out_len],
+                        PtCursorBuf::new(stream_tile),
+                    )
+                },
+                |(mut acc_psi, mut acc_cnt, mut pt_cursor), (t, (((a, b), c), d))| {
+                    process_tile(
+                        t,
+                        a,
+                        b,
+                        c,
+                        d,
+                        &mut acc_psi,
+                        &mut acc_cnt,
+                        pt_cursor.as_mut_slice(),
+                    );
+                    (acc_psi, acc_cnt, pt_cursor)
+                },
+            )
+            .reduce_with(|(mut p0, mut c0, cur), (p1, c1, _)| {
+                for (a, b) in p0.iter_mut().zip(p1.iter()) {
+                    *a += *b;
+                }
+                for (a, b) in c0.iter_mut().zip(c1.iter()) {
+                    *a += *b;
+                }
+                (p0, c0, cur)
+            })
+        {
+            for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
+                *dst += *src;
+            }
+            for (dst, src) in cnt_plane.iter_mut().zip(acc_cnt.iter()) {
+                *dst += *src;
+            }
+        }
+    } else {
+        let mut pt_cursor = PtCursorBuf::new(stream_tile);
+        for (t, (((a, b), c), d)) in p_prev_buf
+            .chunks_mut(stream_tile)
+            .zip(s_acc_buf.chunks_mut(stream_tile))
+            .zip(s_prev_buf.chunks_mut(stream_tile))
+            .zip(poison_plane.chunks_mut(stream_tile))
+            .enumerate()
+        {
+            process_tile(
+                t,
+                a,
+                b,
+                c,
+                d,
+                psi_plane,
+                cnt_plane,
+                pt_cursor.as_mut_slice(),
+            );
+        }
+    }
+}
+
 /// Zero-3D streaming overturning mass streamfunction accumulator.
 ///
 /// Consumes contiguous `[k_start, k_stop)` wind chunks (`v` for `Meridional`, `u` for `Zonal`)
@@ -955,6 +1226,77 @@ pub struct StreamingMassStreamfunctionState {
 }
 
 impl StreamingMassStreamfunctionState {
+    #[allow(clippy::too_many_arguments)]
+    fn build_state(
+        n_outer: usize,
+        nlev: usize,
+        ncol: usize,
+        total_cols: usize,
+        hmap: MsfHorizontalMap,
+        targets: TargetPressures,
+        hyb: Option<HybridGeom>,
+        p1d: Option<Pressure1DGeom>,
+        ps: Option<Vec<f64>>,
+        direction: StreamDirection,
+        below_surface: BelowSurfacePolicy,
+        skipna: bool,
+        constants: ThermodynamicConstants,
+        n_pure_p: usize,
+        pure_p_half: Vec<f64>,
+        pure_p_full: Vec<f64>,
+        pure_dp: Vec<f64>,
+    ) -> Result<Self> {
+        let mut seams = Vec::with_capacity(n_outer);
+        for _ in 0..n_outer {
+            // 1 overlap level, 2 field seams: [0] = s_acc, [1] = s_prev; coord_seam = p_full_prev
+            seams.push(ChunkSeamState::new(ncol, nlev, 1, 2, direction, false)?);
+        }
+        let out_len = n_outer * targets.n_plev * hmap.n_axis();
+        Ok(Self {
+            n_outer,
+            nlev,
+            ncol,
+            hmap,
+            targets,
+            hyb,
+            p1d,
+            ps,
+            direction,
+            below_surface,
+            skipna,
+            constants,
+            input_is_f32: false,
+            seams,
+            n_pure_p,
+            pure_p_half,
+            pure_p_full,
+            pure_dp,
+            psi_accum: vec![0.0_f64; out_len],
+            active_count: vec![0_u64; out_len],
+            poisoned: vec![0_u8; total_cols],
+            consumed: false,
+        })
+    }
+
+    fn validate_common_ctor(
+        n_outer: usize,
+        nlev: usize,
+        hmap: &MsfHorizontalMap,
+        constants: &ThermodynamicConstants,
+    ) -> Result<(usize, usize)> {
+        if nlev == 0 {
+            return Err(FullposError::InvalidArgument(
+                "nlev must be positive".to_string(),
+            ));
+        }
+        constants.validate()?;
+        let ncol = hmap.npoints();
+        let total_cols = n_outer
+            .checked_mul(ncol)
+            .ok_or_else(|| FullposError::InvalidArgument("column count overflow".to_string()))?;
+        Ok((ncol, total_cols))
+    }
+
     /// Create a hybrid-coordinate streaming mass streamfunction accumulator.
     #[allow(clippy::too_many_arguments)]
     pub fn new_hybrid(
@@ -970,16 +1312,7 @@ impl StreamingMassStreamfunctionState {
         skipna: bool,
         constants: ThermodynamicConstants,
     ) -> Result<Self> {
-        if nlev == 0 {
-            return Err(FullposError::InvalidArgument(
-                "nlev must be positive".to_string(),
-            ));
-        }
-        constants.validate()?;
-        let ncol = hmap.npoints();
-        let total_cols = n_outer
-            .checked_mul(ncol)
-            .ok_or_else(|| FullposError::InvalidArgument("column count overflow".to_string()))?;
+        let (ncol, total_cols) = Self::validate_common_ctor(n_outer, nlev, &hmap, &constants)?;
         let hyb = HybridGeom::new(ak, bk, nlev, ps, total_cols)?;
         let targets = TargetPressures::new(target_pressures_pa)?;
 
@@ -1000,36 +1333,25 @@ impl StreamingMassStreamfunctionState {
             }
         }
 
-        let mut seams = Vec::with_capacity(n_outer);
-        for _ in 0..n_outer {
-            // 1 overlap level, 2 field seams: [0] = s_acc, [1] = s_prev; coord_seam = p_full_prev
-            seams.push(ChunkSeamState::new(ncol, nlev, 1, 2, direction, false)?);
-        }
-        let out_len = n_outer * targets.n_plev * hmap.n_axis();
-        Ok(Self {
+        Self::build_state(
             n_outer,
             nlev,
             ncol,
+            total_cols,
             hmap,
             targets,
-            hyb: Some(hyb),
-            p1d: None,
-            ps: Some(ps.to_vec()),
+            Some(hyb),
+            None,
+            Some(ps.to_vec()),
             direction,
             below_surface,
             skipna,
             constants,
-            input_is_f32: false,
-            seams,
             n_pure_p,
             pure_p_half,
             pure_p_full,
             pure_dp,
-            psi_accum: vec![0.0_f64; out_len],
-            active_count: vec![0_u64; out_len],
-            poisoned: vec![0_u8; total_cols],
-            consumed: false,
-        })
+        )
     }
 
     /// Create a 1D pressure-coordinate streaming mass streamfunction accumulator.
@@ -1047,30 +1369,9 @@ impl StreamingMassStreamfunctionState {
         skipna: bool,
         constants: ThermodynamicConstants,
     ) -> Result<Self> {
-        if nlev == 0 {
-            return Err(FullposError::InvalidArgument(
-                "nlev must be positive".to_string(),
-            ));
-        }
-        constants.validate()?;
-        let ncol = hmap.npoints();
-        let total_cols = n_outer
-            .checked_mul(ncol)
-            .ok_or_else(|| FullposError::InvalidArgument("column count overflow".to_string()))?;
+        let (ncol, total_cols) = Self::validate_common_ctor(n_outer, nlev, &hmap, &constants)?;
         if let Some(ps_s) = ps {
-            if ps_s.len() != total_cols {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("surface_pressure len {total_cols}"),
-                    actual: ps_s.len().to_string(),
-                });
-            }
-            for (j, &p) in ps_s.iter().enumerate() {
-                if !p.is_finite() || p <= 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "surface_pressure must be positive and finite at column {j}, got {p}"
-                    )));
-                }
-            }
+            validate_surface_pressures(ps_s, total_cols)?;
         }
         let p1d = if is_full {
             Pressure1DGeom::from_full(
@@ -1090,35 +1391,25 @@ impl StreamingMassStreamfunctionState {
             )?
         };
         let targets = TargetPressures::new(target_pressures_pa)?;
-        let mut seams = Vec::with_capacity(n_outer);
-        for _ in 0..n_outer {
-            seams.push(ChunkSeamState::new(ncol, nlev, 1, 2, direction, false)?);
-        }
-        let out_len = n_outer * targets.n_plev * hmap.n_axis();
-        Ok(Self {
+        Self::build_state(
             n_outer,
             nlev,
             ncol,
+            total_cols,
             hmap,
             targets,
-            hyb: None,
-            p1d: Some(p1d),
-            ps: ps.map(|s| s.to_vec()),
+            None,
+            Some(p1d),
+            ps.map(|s| s.to_vec()),
             direction,
             below_surface,
             skipna,
             constants,
-            input_is_f32: false,
-            seams,
-            n_pure_p: 0,
-            pure_p_half: Vec::new(),
-            pure_p_full: Vec::new(),
-            pure_dp: Vec::new(),
-            psi_accum: vec![0.0_f64; out_len],
-            active_count: vec![0_u64; out_len],
-            poisoned: vec![0_u8; total_cols],
-            consumed: false,
-        })
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
     /// Record input precision (`f32` vs `f64`) used by `StreamingAccumulator::estimate_memory_bytes`.
@@ -1348,66 +1639,27 @@ impl StreamingMassStreamfunctionState {
                                 } else {
                                     0.0
                                 };
-                                let s_next = s_acc_t[lj] + dv;
-                                let s_full = 0.5 * (s_acc_t[lj] + s_next);
                                 let s_a = if is_first_level { 0.0 } else { s_prev_t[lj] };
                                 let ps_j = ps_plane[col_j];
-                                let p_hi_cap = p_f.min(ps_j);
-                                if is_first_level {
-                                    pt_cursor[lj] = project_bracket_into_bin::<true>(
-                                        p_a_scalar,
-                                        p_hi_cap,
-                                        s_a,
-                                        s_full,
-                                        pt_cursor[lj],
-                                        targets,
-                                        col_j,
-                                        hmap,
-                                        local_psi,
-                                        local_cnt,
-                                    );
-                                } else {
-                                    pt_cursor[lj] = project_bracket_into_bin::<false>(
-                                        p_a_scalar,
-                                        p_hi_cap,
-                                        s_a,
-                                        s_full,
-                                        pt_cursor[lj],
-                                        targets,
-                                        col_j,
-                                        hmap,
-                                        local_psi,
-                                        local_cnt,
-                                    );
-                                }
-                                p_prev_t[lj] = p_f;
-                                s_prev_t[lj] = s_full;
-                                s_acc_t[lj] = s_next;
-                                if is_last_level {
-                                    pt_cursor[lj] = project_bracket_into_bin::<false>(
-                                        p_f,
-                                        ps_j,
-                                        s_full,
-                                        s_next,
-                                        pt_cursor[lj],
-                                        targets,
-                                        col_j,
-                                        hmap,
-                                        local_psi,
-                                        local_cnt,
-                                    );
-                                    handle_below_surface_trailing(
-                                        below_surface,
-                                        ps_j,
-                                        s_next,
-                                        pt_cursor[lj],
-                                        targets,
-                                        col_j,
-                                        hmap,
-                                        local_psi,
-                                        local_cnt,
-                                    );
-                                }
+                                advance_msf_top_down(
+                                    p_a_scalar,
+                                    p_f,
+                                    ps_j,
+                                    s_a,
+                                    dv,
+                                    is_first_level,
+                                    is_last_level,
+                                    col_j,
+                                    &mut pt_cursor[lj],
+                                    &mut p_prev_t[lj],
+                                    &mut s_prev_t[lj],
+                                    &mut s_acc_t[lj],
+                                    targets,
+                                    hmap,
+                                    below_surface,
+                                    local_psi,
+                                    local_cnt,
+                                );
                             }
                         } else {
                             let a0 = ak[k_glob];
@@ -1436,68 +1688,30 @@ impl StreamingMassStreamfunctionState {
                                 } else {
                                     0.0
                                 };
-                                let s_next = s_acc_t[lj] + dv;
-                                let s_full = 0.5 * (s_acc_t[lj] + s_next);
                                 let (p_a, s_a) = if is_first_level {
                                     (p_h0, 0.0)
                                 } else {
                                     (p_prev_t[lj], s_prev_t[lj])
                                 };
-                                if is_first_level {
-                                    pt_cursor[lj] = project_bracket_into_bin::<true>(
-                                        p_a,
-                                        p_f.min(ps_j),
-                                        s_a,
-                                        s_full,
-                                        pt_cursor[lj],
-                                        targets,
-                                        col_j,
-                                        hmap,
-                                        local_psi,
-                                        local_cnt,
-                                    );
-                                } else {
-                                    pt_cursor[lj] = project_bracket_into_bin::<false>(
-                                        p_a,
-                                        p_f.min(ps_j),
-                                        s_a,
-                                        s_full,
-                                        pt_cursor[lj],
-                                        targets,
-                                        col_j,
-                                        hmap,
-                                        local_psi,
-                                        local_cnt,
-                                    );
-                                }
-                                p_prev_t[lj] = p_f;
-                                s_prev_t[lj] = s_full;
-                                s_acc_t[lj] = s_next;
-                                if is_last_level {
-                                    pt_cursor[lj] = project_bracket_into_bin::<false>(
-                                        p_f,
-                                        ps_j,
-                                        s_full,
-                                        s_next,
-                                        pt_cursor[lj],
-                                        targets,
-                                        col_j,
-                                        hmap,
-                                        local_psi,
-                                        local_cnt,
-                                    );
-                                    handle_below_surface_trailing(
-                                        below_surface,
-                                        ps_j,
-                                        s_next,
-                                        pt_cursor[lj],
-                                        targets,
-                                        col_j,
-                                        hmap,
-                                        local_psi,
-                                        local_cnt,
-                                    );
-                                }
+                                advance_msf_top_down(
+                                    p_a,
+                                    p_f,
+                                    ps_j,
+                                    s_a,
+                                    dv,
+                                    is_first_level,
+                                    is_last_level,
+                                    col_j,
+                                    &mut pt_cursor[lj],
+                                    &mut p_prev_t[lj],
+                                    &mut s_prev_t[lj],
+                                    &mut s_acc_t[lj],
+                                    targets,
+                                    hmap,
+                                    below_surface,
+                                    local_psi,
+                                    local_cnt,
+                                );
                             }
                         }
                     }
@@ -1538,137 +1752,42 @@ impl StreamingMassStreamfunctionState {
                             } else {
                                 0.0
                             };
-                            // Centered midpoint integral `0.5 * (s_acc + s_bot_next)` places the streamfunction
-                            // at full-level pressure `p_f` (trapezoidal midpoint across `[p_h0, p_h1]`), matching
-                            // top-down `s_full` up to the sign/constant offset `+T_0` resolved at `finalize()`.
-                            let s_bot_next = s_acc_t[lj] + dv;
-                            let s_bot_full = 0.5 * (s_acc_t[lj] + s_bot_next);
-
-                            // Bracket `[p_full_bot, ps]` (lowest level) or `(p_f, p_prev]` above:
-                            // at the surface `s = 0` (`s_b_neg = 0.0`), linearly bridging `p_full_bot -> ps`.
-                            let (p_b, s_b_neg) = if is_bottom_level {
-                                (ps_j, 0.0)
-                            } else {
-                                (p_prev_t[lj], -s_prev_t[lj])
-                            };
-                            let _ = project_bracket_into_bin::<false>(
+                            advance_msf_bottom_up(
+                                p_h0,
                                 p_f,
-                                p_b,
-                                -s_bot_full,
-                                s_b_neg,
-                                0,
-                                targets,
+                                ps_j,
+                                dv,
+                                is_bottom_level,
+                                is_top_level,
                                 col_j,
+                                &mut p_prev_t[lj],
+                                &mut s_prev_t[lj],
+                                &mut s_acc_t[lj],
+                                targets,
                                 hmap,
+                                below_surface,
                                 local_psi,
                                 local_cnt,
                             );
-                            if is_bottom_level {
-                                handle_below_surface_trailing(
-                                    below_surface,
-                                    ps_j,
-                                    0.0,
-                                    0,
-                                    targets,
-                                    col_j,
-                                    hmap,
-                                    local_psi,
-                                    local_cnt,
-                                );
-                            }
-                            p_prev_t[lj] = p_f;
-                            s_prev_t[lj] = s_bot_full;
-                            s_acc_t[lj] = s_bot_next;
-                            if is_top_level {
-                                let _ = project_bracket_into_bin::<true>(
-                                    p_h0,
-                                    p_f.min(ps_j),
-                                    -s_bot_next,
-                                    -s_bot_full,
-                                    0,
-                                    targets,
-                                    col_j,
-                                    hmap,
-                                    local_psi,
-                                    local_cnt,
-                                );
-                            }
                         }
                     }
                 }
                 let _ = is_first_chunk;
             };
 
-            let tile_count = ncol.div_ceil(stream_tile);
-            if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
-                let min_tiles = (tile_count / (rayon::current_num_threads().max(1) * 2)).max(1);
-                if let Some((acc_psi, acc_cnt, _)) = p_prev_buf
-                    .par_chunks_mut(stream_tile)
-                    .zip(s_acc_buf.par_chunks_mut(stream_tile))
-                    .zip(s_prev_buf.par_chunks_mut(stream_tile))
-                    .zip(poison_plane.par_chunks_mut(stream_tile))
-                    .enumerate()
-                    .with_min_len(min_tiles)
-                    .fold(
-                        || {
-                            (
-                                vec![0.0_f64; plane_out_len],
-                                vec![0_u64; plane_out_len],
-                                PtCursorBuf::new(stream_tile),
-                            )
-                        },
-                        |(mut acc_psi, mut acc_cnt, mut pt_cursor), (t, (((a, b), c), d))| {
-                            process_tile(
-                                t,
-                                a,
-                                b,
-                                c,
-                                d,
-                                &mut acc_psi,
-                                &mut acc_cnt,
-                                pt_cursor.as_mut_slice(),
-                            );
-                            (acc_psi, acc_cnt, pt_cursor)
-                        },
-                    )
-                    .reduce_with(|(mut p0, mut c0, cur), (p1, c1, _)| {
-                        for (a, b) in p0.iter_mut().zip(p1.iter()) {
-                            *a += *b;
-                        }
-                        for (a, b) in c0.iter_mut().zip(c1.iter()) {
-                            *a += *b;
-                        }
-                        (p0, c0, cur)
-                    })
-                {
-                    for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
-                        *dst += *src;
-                    }
-                    for (dst, src) in cnt_plane.iter_mut().zip(acc_cnt.iter()) {
-                        *dst += *src;
-                    }
-                }
-            } else {
-                let mut pt_cursor = PtCursorBuf::new(stream_tile);
-                for (t, (((a, b), c), d)) in p_prev_buf
-                    .chunks_mut(stream_tile)
-                    .zip(s_acc_buf.chunks_mut(stream_tile))
-                    .zip(s_prev_buf.chunks_mut(stream_tile))
-                    .zip(poison_plane.chunks_mut(stream_tile))
-                    .enumerate()
-                {
-                    process_tile(
-                        t,
-                        a,
-                        b,
-                        c,
-                        d,
-                        psi_plane,
-                        cnt_plane,
-                        pt_cursor.as_mut_slice(),
-                    );
-                }
-            }
+            dispatch_msf_tiles(
+                p_prev_buf,
+                s_acc_buf,
+                s_prev_buf,
+                poison_plane,
+                psi_plane,
+                cnt_plane,
+                stream_tile,
+                plane_out_len,
+                ncol,
+                chunk_levels,
+                process_tile,
+            );
         }
         Ok(())
     }
@@ -1712,14 +1831,14 @@ impl StreamingMassStreamfunctionState {
             let (s_acc_buf, s_prev_buf) = seam.field_seams.split_at_mut(ncol);
             let s_prev_buf = &mut s_prev_buf[..ncol];
 
-            let tile_count = ncol.div_ceil(stream_tile);
             let process_tile = |t_idx: usize,
                                 p_prev_t: &mut [f64],
                                 s_acc_t: &mut [f64],
                                 s_prev_t: &mut [f64],
                                 poison_t: &mut [u8],
                                 local_psi: &mut [f64],
-                                local_cnt: &mut [u64]| {
+                                local_cnt: &mut [u64],
+                                _pt_cursor: &mut [usize]| {
                 let col_start = t_idx * stream_tile;
                 let tile_cols = p_prev_t.len();
 
@@ -1741,16 +1860,16 @@ impl StreamingMassStreamfunctionState {
                             }
                             let ps_j = ps_plane.map_or(p1d.p_hi[nlev - 1], |s| s[col_j]);
                             let col_bot = if p1d.is_full {
-                                ps_j.max(p1d.p_hi[nlev - 1]).min(ps_j)
+                                fmin_fast(fmax_fast(ps_j, p1d.p_hi[nlev - 1]), ps_j)
                             } else {
-                                ps_j.min(p1d.p_hi[nlev - 1])
+                                fmin_fast(ps_j, p1d.p_hi[nlev - 1])
                             };
                             let eff_hi = if p1d.is_full && is_last {
-                                ps_j.max(p_hi_k)
+                                fmax_fast(ps_j, p_hi_k)
                             } else {
                                 p_hi_k
                             };
-                            let active_dp = (eff_hi.min(col_bot) - p_lo_k).max(0.0);
+                            let active_dp = fmax_fast(fmin_fast(eff_hi, col_bot) - p_lo_k, 0.0);
                             let v_val = v_row[lj].to_f64();
                             if active_dp > 0.0 && !v_val.is_finite() && !skipna {
                                 poison_t[lj] = 1;
@@ -1761,60 +1880,31 @@ impl StreamingMassStreamfunctionState {
                             } else {
                                 0.0
                             };
-                            let s_next = s_acc_t[lj] + dv;
-                            let s_full = 0.5 * (s_acc_t[lj] + s_next);
                             let (p_a, s_a) = if is_first {
                                 (p_lo_k, 0.0)
                             } else {
                                 (p_prev_t[lj], s_prev_t[lj])
                             };
-                            if is_first {
-                                project_bracket_into_bin::<true>(
-                                    p_a,
-                                    p_f.min(col_bot),
-                                    s_a,
-                                    s_full,
-                                    0,
-                                    targets,
-                                    col_j,
-                                    hmap,
-                                    local_psi,
-                                    local_cnt,
-                                );
-                            } else {
-                                project_bracket_into_bin::<false>(
-                                    p_a,
-                                    p_f.min(col_bot),
-                                    s_a,
-                                    s_full,
-                                    0,
-                                    targets,
-                                    col_j,
-                                    hmap,
-                                    local_psi,
-                                    local_cnt,
-                                );
-                            }
-                            p_prev_t[lj] = p_f;
-                            s_prev_t[lj] = s_full;
-                            s_acc_t[lj] = s_next;
-                            if is_last {
-                                project_bracket_into_bin::<false>(
-                                    p_f, col_bot, s_full, s_next, 0, targets, col_j, hmap,
-                                    local_psi, local_cnt,
-                                );
-                                handle_below_surface_trailing(
-                                    below_surface,
-                                    col_bot,
-                                    s_next,
-                                    0,
-                                    targets,
-                                    col_j,
-                                    hmap,
-                                    local_psi,
-                                    local_cnt,
-                                );
-                            }
+                            let mut cur = 0_usize;
+                            advance_msf_top_down(
+                                p_a,
+                                p_f,
+                                col_bot,
+                                s_a,
+                                dv,
+                                is_first,
+                                is_last,
+                                col_j,
+                                &mut cur,
+                                &mut p_prev_t[lj],
+                                &mut s_prev_t[lj],
+                                &mut s_acc_t[lj],
+                                targets,
+                                hmap,
+                                below_surface,
+                                local_psi,
+                                local_cnt,
+                            );
                         }
                     }
                 } else {
@@ -1834,13 +1924,13 @@ impl StreamingMassStreamfunctionState {
                                 continue;
                             }
                             let ps_j = ps_plane.map_or(p1d.p_hi[nlev - 1], |s| s[col_j]);
-                            let col_bot = ps_j.min(p1d.p_hi[nlev - 1]);
+                            let col_bot = fmin_fast(ps_j, p1d.p_hi[nlev - 1]);
                             let eff_hi = if p1d.is_full && is_bottom {
-                                ps_j.max(p_hi_k)
+                                fmax_fast(ps_j, p_hi_k)
                             } else {
                                 p_hi_k
                             };
-                            let active_dp = (eff_hi.min(col_bot) - p_lo_k).max(0.0);
+                            let active_dp = fmax_fast(fmin_fast(eff_hi, col_bot) - p_lo_k, 0.0);
                             let v_val = v_row[lj].to_f64();
                             if active_dp > 0.0 && !v_val.is_finite() && !skipna {
                                 poison_t[lj] = 1;
@@ -1851,104 +1941,41 @@ impl StreamingMassStreamfunctionState {
                             } else {
                                 0.0
                             };
-                            let s_bot_next = s_acc_t[lj] + dv;
-                            let s_bot_full = 0.5 * (s_acc_t[lj] + s_bot_next);
-                            let (p_b, s_b_neg) = if is_bottom {
-                                (col_bot, 0.0)
-                            } else {
-                                (p_prev_t[lj], -s_prev_t[lj])
-                            };
-                            project_bracket_into_bin::<false>(
+                            advance_msf_bottom_up(
+                                p_lo_k,
                                 p_f,
-                                p_b,
-                                -s_bot_full,
-                                s_b_neg,
-                                0,
-                                targets,
+                                col_bot,
+                                dv,
+                                is_bottom,
+                                is_top,
                                 col_j,
+                                &mut p_prev_t[lj],
+                                &mut s_prev_t[lj],
+                                &mut s_acc_t[lj],
+                                targets,
                                 hmap,
+                                below_surface,
                                 local_psi,
                                 local_cnt,
                             );
-                            if is_bottom {
-                                handle_below_surface_trailing(
-                                    below_surface,
-                                    col_bot,
-                                    0.0,
-                                    0,
-                                    targets,
-                                    col_j,
-                                    hmap,
-                                    local_psi,
-                                    local_cnt,
-                                );
-                            }
-                            p_prev_t[lj] = p_f;
-                            s_prev_t[lj] = s_bot_full;
-                            s_acc_t[lj] = s_bot_next;
-                            if is_top {
-                                project_bracket_into_bin::<true>(
-                                    p_lo_k,
-                                    p_f.min(col_bot),
-                                    -s_bot_next,
-                                    -s_bot_full,
-                                    0,
-                                    targets,
-                                    col_j,
-                                    hmap,
-                                    local_psi,
-                                    local_cnt,
-                                );
-                            }
                         }
                     }
                 }
             };
 
-            if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
-                let min_tiles = (tile_count / (rayon::current_num_threads().max(1) * 2)).max(1);
-                if let Some((acc_psi, acc_cnt)) = p_prev_buf
-                    .par_chunks_mut(stream_tile)
-                    .zip(s_acc_buf.par_chunks_mut(stream_tile))
-                    .zip(s_prev_buf.par_chunks_mut(stream_tile))
-                    .zip(poison_plane.par_chunks_mut(stream_tile))
-                    .enumerate()
-                    .with_min_len(min_tiles)
-                    .fold(
-                        || (vec![0.0_f64; plane_out_len], vec![0_u64; plane_out_len]),
-                        |(mut acc_psi, mut acc_cnt), (t, (((a, b), c), d))| {
-                            process_tile(t, a, b, c, d, &mut acc_psi, &mut acc_cnt);
-                            (acc_psi, acc_cnt)
-                        },
-                    )
-                    .reduce_with(|(mut p0, mut c0), (p1, c1)| {
-                        for (a, b) in p0.iter_mut().zip(p1.iter()) {
-                            *a += *b;
-                        }
-                        for (a, b) in c0.iter_mut().zip(c1.iter()) {
-                            *a += *b;
-                        }
-                        (p0, c0)
-                    })
-                {
-                    for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
-                        *dst += *src;
-                    }
-                    for (dst, src) in cnt_plane.iter_mut().zip(acc_cnt.iter()) {
-                        *dst += *src;
-                    }
-                }
-            } else {
-                for (t, (((a, b), c), d)) in p_prev_buf
-                    .chunks_mut(stream_tile)
-                    .zip(s_acc_buf.chunks_mut(stream_tile))
-                    .zip(s_prev_buf.chunks_mut(stream_tile))
-                    .zip(poison_plane.chunks_mut(stream_tile))
-                    .enumerate()
-                {
-                    process_tile(t, a, b, c, d, psi_plane, cnt_plane);
-                }
-            }
+            dispatch_msf_tiles(
+                p_prev_buf,
+                s_acc_buf,
+                s_prev_buf,
+                poison_plane,
+                psi_plane,
+                cnt_plane,
+                stream_tile,
+                plane_out_len,
+                ncol,
+                chunk_levels,
+                process_tile,
+            );
         }
         Ok(())
     }
@@ -2031,68 +2058,21 @@ impl StreamingMassStreamfunctionState {
                         if pt < p_top_j {
                             continue;
                         }
-                        if pt <= p_bot_j {
-                            let corr = t0_j + bw_j * (pt - p_top_j) * inv_g;
-                            if corr != 0.0 {
-                                let row_off = p_out * n_axis;
-                                match &self.hmap {
-                                    MsfHorizontalMap::OneToOne {
-                                        bin_of_point,
-                                        weight_of_point,
-                                        ..
-                                    } => {
-                                        let b = bin_of_point[j];
-                                        if b != u32::MAX {
-                                            psi_plane[row_off + b as usize] +=
-                                                corr * weight_of_point[j];
-                                        }
-                                    }
-                                    MsfHorizontalMap::Csr {
-                                        row_ptr,
-                                        bin_idx,
-                                        weights,
-                                        ..
-                                    } => {
-                                        let r0 = row_ptr[j] as usize;
-                                        let r1 = row_ptr[j + 1] as usize;
-                                        for p in r0..r1 {
-                                            psi_plane[row_off + bin_idx[p] as usize] +=
-                                                corr * weights[p];
-                                        }
-                                    }
-                                }
-                            }
+                        let corr = if pt <= p_bot_j {
+                            t0_j + bw_j * (pt - p_top_j) * inv_g
                         } else if self.below_surface == BelowSurfacePolicy::Clamp {
-                            let corr = t0_j + bw_j * (p_bot_j - p_top_j) * inv_g;
-                            if corr != 0.0 {
-                                let row_off = p_out * n_axis;
-                                match &self.hmap {
-                                    MsfHorizontalMap::OneToOne {
-                                        bin_of_point,
-                                        weight_of_point,
-                                        ..
-                                    } => {
-                                        let b = bin_of_point[j];
-                                        if b != u32::MAX {
-                                            psi_plane[row_off + b as usize] +=
-                                                corr * weight_of_point[j];
-                                        }
-                                    }
-                                    MsfHorizontalMap::Csr {
-                                        row_ptr,
-                                        bin_idx,
-                                        weights,
-                                        ..
-                                    } => {
-                                        let r0 = row_ptr[j] as usize;
-                                        let r1 = row_ptr[j + 1] as usize;
-                                        for p in r0..r1 {
-                                            psi_plane[row_off + bin_idx[p] as usize] +=
-                                                corr * weights[p];
-                                        }
-                                    }
-                                }
-                            }
+                            t0_j + bw_j * (p_bot_j - p_top_j) * inv_g
+                        } else {
+                            0.0
+                        };
+                        if corr != 0.0 {
+                            let row_off = p_out * n_axis;
+                            add_weighted_to_bins(
+                                j,
+                                corr,
+                                &self.hmap,
+                                &mut psi_plane[row_off..row_off + n_axis],
+                            );
                         }
                     }
                 }
@@ -2127,23 +2107,7 @@ impl StreamingMassStreamfunctionState {
                         continue;
                     }
                     let row_off = self.targets.orig_idx[p_idx] * n_axis;
-                    match &self.hmap {
-                        MsfHorizontalMap::OneToOne { bin_of_point, .. } => {
-                            let b = bin_of_point[j];
-                            if b != u32::MAX {
-                                psi_plane[row_off + b as usize] = f64::NAN;
-                            }
-                        }
-                        MsfHorizontalMap::Csr {
-                            row_ptr, bin_idx, ..
-                        } => {
-                            let r0 = row_ptr[j] as usize;
-                            let r1 = row_ptr[j + 1] as usize;
-                            for p in r0..r1 {
-                                psi_plane[row_off + bin_idx[p] as usize] = f64::NAN;
-                            }
-                        }
-                    }
+                    mask_bins_nan(j, &self.hmap, &mut psi_plane[row_off..row_off + n_axis]);
                 }
             }
         }
@@ -2300,33 +2264,22 @@ pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
         // Ascending check; if descending, reverse view on-the-fly in Streaming state
         let mut p_vec: Vec<f64> = pressures.iter().map(|v| v.to_f64()).collect();
         let rev = p_vec.len() >= 2 && p_vec[p_vec.len() - 1] < p_vec[0];
-        if rev {
+        let w_rev_opt = if rev {
             p_vec.reverse();
-            let mut w_rev = T::alloc_zeroed(wind.len());
+            let mut buf = T::alloc_zeroed(wind.len());
             for o in 0..n_outer {
                 for k in 0..nlev {
                     let src_off = (o * nlev + (nlev - 1 - k)) * npoints;
                     let dst_off = (o * nlev + k) * npoints;
-                    w_rev[dst_off..dst_off + npoints]
+                    buf[dst_off..dst_off + npoints]
                         .copy_from_slice(&wind[src_off..src_off + npoints]);
                 }
             }
-            let mut state = StreamingMassStreamfunctionState::new_pressure_1d(
-                n_outer,
-                nlev,
-                hmap.clone(),
-                &p_vec,
-                is_full,
-                ps,
-                targets,
-                StreamDirection::TopDown,
-                below_surface,
-                skipna,
-                *constants,
-            )?;
-            state.update_chunk(&w_rev, nlev, Some(0), Some(nlev))?;
-            return state.finalize_with_barotropic(barotropic_wind);
-        }
+            Some(buf)
+        } else {
+            None
+        };
+        let wind_asc = w_rev_opt.as_deref().unwrap_or(wind);
         let mut state = StreamingMassStreamfunctionState::new_pressure_1d(
             n_outer,
             nlev,
@@ -2340,7 +2293,7 @@ pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
             skipna,
             *constants,
         )?;
-        state.update_chunk(wind, nlev, Some(0), Some(nlev))?;
+        state.update_chunk(wind_asc, nlev, Some(0), Some(nlev))?;
         return state.finalize_with_barotropic(barotropic_wind);
     }
 
@@ -2411,57 +2364,44 @@ pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
                 let p_mid = 0.5 * (p_lo + p_hi);
                 let is_above = ps_j.map_or(true, |p_s| p_mid <= p_s);
 
+                let emit_row = |val: f64, out_p: &mut [f64], cnt_p: &mut [u64]| {
+                    let row_off = k * n_axis;
+                    accumulate_point_to_bins(
+                        j,
+                        val,
+                        hmap,
+                        &mut out_p[row_off..row_off + n_axis],
+                        &mut cnt_p[row_off..row_off + n_axis],
+                    );
+                };
+
                 if !is_above {
                     // Below topography
                     match below_surface {
                         BelowSurfacePolicy::Mask => return,
                         BelowSurfacePolicy::Clamp => {
-                            let row_off = k * n_axis;
-                            accumulate_point_to_bins(
-                                j,
+                            emit_row(
                                 if poisoned { f64::NAN } else { s_acc },
-                                hmap,
-                                &mut out_plane[row_off..row_off + n_axis],
-                                &mut cnt_plane[row_off..row_off + n_axis],
+                                out_plane,
+                                cnt_plane,
                             );
                             return;
                         }
                         BelowSurfacePolicy::Zero => {
-                            let row_off = k * n_axis;
-                            accumulate_point_to_bins(
-                                j,
-                                0.0,
-                                hmap,
-                                &mut out_plane[row_off..row_off + n_axis],
-                                &mut cnt_plane[row_off..row_off + n_axis],
-                            );
+                            emit_row(0.0, out_plane, cnt_plane);
                             return;
                         }
                     }
                 }
                 if poisoned {
-                    let row_off = k * n_axis;
-                    accumulate_point_to_bins(
-                        j,
-                        f64::NAN,
-                        hmap,
-                        &mut out_plane[row_off..row_off + n_axis],
-                        &mut cnt_plane[row_off..row_off + n_axis],
-                    );
+                    emit_row(f64::NAN, out_plane, cnt_plane);
                     return;
                 }
                 let v_raw = w_plane[k * npoints + j].to_f64();
                 if !v_raw.is_finite() {
                     if !skipna {
                         poisoned = true;
-                        let row_off = k * n_axis;
-                        accumulate_point_to_bins(
-                            j,
-                            f64::NAN,
-                            hmap,
-                            &mut out_plane[row_off..row_off + n_axis],
-                            &mut cnt_plane[row_off..row_off + n_axis],
-                        );
+                        emit_row(f64::NAN, out_plane, cnt_plane);
                         return;
                     }
                     // skipna=True: skip masked point
@@ -2471,14 +2411,7 @@ pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
                 let s_next = s_acc + v_eff * dp * inv_g;
                 let s_full = 0.5 * (s_acc + s_next);
                 s_acc = s_next;
-                let row_off = k * n_axis;
-                accumulate_point_to_bins(
-                    j,
-                    s_full,
-                    hmap,
-                    &mut out_plane[row_off..row_off + n_axis],
-                    &mut cnt_plane[row_off..row_off + n_axis],
-                );
+                emit_row(s_full, out_plane, cnt_plane);
             };
             if !rev {
                 for k in 0..nlev {
