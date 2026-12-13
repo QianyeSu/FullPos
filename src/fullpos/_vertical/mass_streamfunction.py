@@ -497,7 +497,7 @@ def _run_msf_da_branch(
             axis=eff_axis,
             vertical_axis=len(lead_dims),
             **stream_coord_kw,
-            surface_pressure=ps_flat,
+            _pre_flattened_ps=ps_flat,
             lat=lat,
             lon=lon,
             cell_area=cell_area,
@@ -520,7 +520,7 @@ def _run_msf_da_branch(
             storage_chunk_levels=storage_chunk_levels,
         ):
             acc.update(da_ord.isel({vdim: slice(k_start, k_stop)}), k_start=k_start, k_stop=k_stop)
-        return acc.finalize(barotropic_wind=bw_flat)
+        return acc.finalize(_pre_flattened_bw=bw_flat)
 
     raw_vals = np.asarray(da_ord.values)
     w_contig = (
@@ -962,7 +962,7 @@ def _mass_streamfunction_impl(
             axis=eff_axis,
             vertical_axis=len(lead_shape),
             **stream_coord_kw_np,
-            surface_pressure=ps_flat,
+            _pre_flattened_ps=ps_flat,
             lat=lat,
             lon=lon,
             cell_area=cell_area,
@@ -995,7 +995,7 @@ def _mass_streamfunction_impl(
             if perm_slab is not None:
                 slab = np.transpose(slab, perm_slab)
             acc.update(slab, k_start=k_start, k_stop=k_stop)
-        return acc.finalize(consume=True, barotropic_wind=bw_flat)
+        return acc.finalize(consume=True, _pre_flattened_bw=bw_flat)
 
     w_in, lead_shape, is_3d = _reshape_wind_to_3d(arr, horiz_shape, vertical_axis)
     ps_flat = _flatten_surface_for_msf(surface_pressure, lead_shape, horiz_shape, "surface_pressure")
@@ -1080,6 +1080,7 @@ class StreamingMassStreamfunctionAccumulator:
         dtype: Any = np.float64,
         constants: ThermodynamicConstantsLike = None,
         _resolved_grid_spec: tuple[dict[str, Any], tuple[int, ...], int | None, Any] | None = None,
+        _pre_flattened_ps: np.ndarray | None = None,
     ) -> None:
         shape_t = tuple(int(s) for s in shape)
         eff_axis = _normalize_msf_axis(axis)
@@ -1125,7 +1126,11 @@ class StreamingMassStreamfunctionAccumulator:
         self._is_3d = bool(self._lead_shape)
 
         tgt_pa = np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
-        ps_flat = _flatten_surface_for_msf(surface_pressure, self._lead_shape, horiz_shape, "surface_pressure")
+        ps_flat = (
+            _pre_flattened_ps
+            if _pre_flattened_ps is not None
+            else _flatten_surface_for_msf(surface_pressure, self._lead_shape, horiz_shape, "surface_pressure")
+        )
 
         mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
         if mode_count != 1:
@@ -1190,10 +1195,20 @@ class StreamingMassStreamfunctionAccumulator:
             )
         self._native.update(w_in, k_start=k_start, k_stop=k_stop)
 
-    def finalize(self, consume: bool = False, *, barotropic_wind=None) -> tuple[np.ndarray, np.ndarray]:
+    def finalize(
+        self,
+        consume: bool = False,
+        *,
+        barotropic_wind=None,
+        _pre_flattened_bw: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Finalize streamfunction ``(psi, axis_coords_deg)``, optionally with 2D ``(du/dv)``."""
-        bw_flat = _flatten_surface_for_msf(
-            barotropic_wind, self._lead_shape, self._horiz_shape, "barotropic_wind"
+        bw_flat = (
+            _pre_flattened_bw
+            if _pre_flattened_bw is not None
+            else _flatten_surface_for_msf(
+                barotropic_wind, self._lead_shape, self._horiz_shape, "barotropic_wind"
+            )
         )
         psi_raw, ax_coords = self._native.finalize(consume=bool(consume), barotropic_wind=bw_flat)
         psi_arr = np.asarray(psi_raw)

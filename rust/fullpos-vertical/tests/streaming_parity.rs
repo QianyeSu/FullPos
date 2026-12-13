@@ -4,23 +4,24 @@ use fullpos_vertical::{
     column_integral_strided_with_constants, conservative_remap_hybrid_to_pressures,
     conservative_remap_hybrid_to_pressures_strided, diagnose_cloud_base_hybrid,
     diagnose_column_energy_strided_with_constants, diagnose_freezing_level_hybrid,
-    diagnose_ivt_strided_with_constants, diagnose_srh_hybrid, diagnose_tcwv_strided_with_constants,
-    finalize_budget, folh_with_constants, ocean_conservative_remap_depth_strided,
-    ocean_potential_density, ocean_vertical_interp_depth_strided,
-    ocean_vertical_interp_isopycnal_strided, ppflev, ppinit, ppq, ppt, ppuv,
-    pressure_ppgeop_with_constants, vertical_velocity_strided, BoundSpec, BudgetConfig,
-    BudgetFormulation, CapeConfig, ColumnIntegralConfig, ConservativeRemapConfig,
+    diagnose_ivt_strided_with_constants, diagnose_precipitation_type_hybrid, diagnose_srh_hybrid,
+    diagnose_tcwv_strided_with_constants, diagnose_tropopause_hybrid_with_config,
+    diagnose_wind_gust_with_options, finalize_budget, folh_with_constants, fpcincape,
+    ocean_conservative_remap_depth_strided, ocean_potential_density,
+    ocean_vertical_interp_depth_strided, ocean_vertical_interp_isopycnal_strided, ppflev, ppinit,
+    ppq, ppt, ppuv, pressure_ppgeop_with_constants, vertical_velocity_strided, BoundSpec,
+    BudgetConfig, BudgetFormulation, CapeConfig, ColumnIntegralConfig, ConservativeRemapConfig,
     ConservativeRemapMethod, FreezingCrossingMode, IsopycnalInversionMode, LevelLocation,
     MergeableAccumulator, OceanDepthMethod, OceanEos, OceanExtrapolateMode, OceanStreamMode,
-    OutOfBoundsPolicy, StormMotionMode, StreamingAccumulator, StreamingBudgetAccumulator,
-    StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator,
-    StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
+    OutOfBoundsPolicy, PtypeOptions, StormMotionMode, StreamingAccumulator,
+    StreamingBudgetAccumulator, StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator,
+    StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
     StreamingConservativeRemapAccumulator, StreamingFreezingLevelAccumulator,
     StreamingOceanVerticalAccumulator, StreamingPrecipitationTypeAccumulator,
     StreamingSrhAccumulator, StreamingTropopauseAccumulator, StreamingVerticalInterpAccumulator,
     StreamingVerticalVelocityState, StreamingWindGustAccumulator, StridedLayout, SubfreezingMode,
-    SurfaceLayout, ThermodynamicConstants, VerticalCoord, VerticalStreamInterpMode,
-    VerticalVelocityConfig, VerticalVelocityOutput,
+    SurfaceLayout, ThermodynamicConstants, TropopauseConfig, VerticalCoord,
+    VerticalStreamInterpMode, VerticalVelocityConfig, VerticalVelocityOutput,
 };
 
 fn build_l20_hybrid() -> (Vec<f64>, Vec<f64>) {
@@ -142,6 +143,76 @@ fn assert_close_slice(a: &[f64], b: &[f64], rtol: f64, atol: f64, ctx: &str) {
             "{ctx}[{i}]: diff={diff} > tol={tol} (got={x}, ref={y})"
         );
     }
+}
+
+fn compute_hybrid_p_full(ak: &[f64], bk: &[f64], ps: &[f64]) -> Vec<f64> {
+    let nlev = ak.len() - 1;
+    let ncol = ps.len();
+    let mut p_full = vec![0.0_f64; ncol * nlev];
+    for j in 0..ncol {
+        for k in 0..nlev {
+            p_full[j * nlev + k] = 0.5 * (ak[k] + bk[k] * ps[j] + ak[k + 1] + bk[k + 1] * ps[j]);
+        }
+    }
+    p_full
+}
+
+fn extract_gust_850_950_ref(
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    u_flat: &[f64],
+    v_flat: &[f64],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let nlev = ak.len() - 1;
+    let ncol = ps.len();
+    let mut u850 = vec![f64::NAN; ncol];
+    let mut v850 = vec![f64::NAN; ncol];
+    let mut u950 = vec![f64::NAN; ncol];
+    let mut v950 = vec![f64::NAN; ncol];
+    for j in 0..ncol {
+        let mut prev_p = f64::NAN;
+        let mut prev_u = f64::NAN;
+        let mut prev_v = f64::NAN;
+        let mut got_950 = false;
+        for k in (0..nlev).rev() {
+            let pf = 0.5 * (ak[k] + bk[k] * ps[j] + ak[k + 1] + bk[k + 1] * ps[j]);
+            let uk = u_flat[j * nlev + k];
+            let vk = v_flat[j * nlev + k];
+            if prev_p.is_finite() {
+                let dp = pf - prev_p;
+                if !got_950 && prev_p >= 95_000.0 && pf <= 95_000.0 {
+                    let w = if dp.abs() > 0.0 {
+                        (95_000.0 - prev_p) / dp
+                    } else {
+                        0.0
+                    };
+                    u950[j] = prev_u + w * (uk - prev_u);
+                    v950[j] = prev_v + w * (vk - prev_v);
+                    got_950 = true;
+                }
+                if prev_p >= 85_000.0 && pf <= 85_000.0 {
+                    let w = if dp.abs() > 0.0 {
+                        (85_000.0 - prev_p) / dp
+                    } else {
+                        0.0
+                    };
+                    u850[j] = prev_u + w * (uk - prev_u);
+                    v850[j] = prev_v + w * (vk - prev_v);
+                    break;
+                }
+            }
+            if pf < 85_000.0 {
+                u850[j] = uk;
+                v850[j] = vk;
+                break;
+            }
+            prev_p = pf;
+            prev_u = uk;
+            prev_v = vk;
+        }
+    }
+    (u850, v850, u950, v950)
 }
 
 #[test]
@@ -991,11 +1062,69 @@ fn test_weather_early_exit_and_chunk_invariance() {
     let u10 = vec![8.0; ncol];
     let v10 = vec![2.0; ncol];
 
-    let mut cb_cl1: Option<Vec<f64>> = None;
-    let mut gust_cl1: Option<Vec<f64>> = None;
-    let mut ptype_cl1: Option<Vec<f64>> = None;
-    let mut cape_cl1: Option<Vec<f64>> = None;
-    let mut trop_cl1: Option<Vec<f64>> = None;
+    // Exact monolithic baselines for wind gust, ptype, CAPE/CIN, and WMO tropopause
+    let p_full_ref = compute_hybrid_p_full(&ak, &bk, &ps);
+    let (u850_ref, v850_ref, u950_ref, v950_ref) = extract_gust_850_950_ref(&ak, &bk, &ps, &u, &v);
+    let ref_gust = diagnose_wind_gust_with_options(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&u850_ref),
+        Some(&v850_ref),
+        Some(&u950_ref),
+        Some(&v950_ref),
+        None,
+        7.71,
+        0.6,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+        None,
+        0.4,
+    )
+    .unwrap();
+    let ref_ptype: Vec<f64> = diagnose_precipitation_type_hybrid(
+        StridedLayout::Full3D(&t),
+        None,
+        &ak,
+        &bk,
+        SurfaceLayout::Full2D(&ps),
+        None,
+        None,
+        ncol,
+        nlev,
+        1,
+        false,
+        0.0,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|code| code as f64)
+    .collect();
+    let ref_cape = fpcincape(
+        &t,
+        &q,
+        &p_full_ref,
+        ncol,
+        nlev,
+        false,
+        nlev as i32,
+        &CapeConfig::default(),
+    )
+    .unwrap();
+    let mut trop_cfg = TropopauseConfig::default();
+    trop_cfg
+        .apply_legacy_overrides(Some(5_000.0), Some(50_000.0), Some(0.002))
+        .unwrap();
+    let ref_trop = diagnose_tropopause_hybrid_with_config(
+        &t, None, ncol, nlev, &ak, &bk, &ps, None, 2, None, &trop_cfg,
+    )
+    .unwrap();
 
     for &cl in &[1usize, 4, 16, nlev] {
         let mut fz = StreamingFreezingLevelAccumulator::new_hybrid(
@@ -1028,15 +1157,14 @@ fn test_weather_early_exit_and_chunk_invariance() {
         let mut gust =
             StreamingWindGustAccumulator::new_hybrid(&ak, &bk, &ps, &u10, &v10, 0.6, 8).unwrap();
         let mut ptype =
-            StreamingPrecipitationTypeAccumulator::new_hybrid(&ak, &bk, &ps, 30_000.0, tc, 8)
-                .unwrap();
+            StreamingPrecipitationTypeAccumulator::new_hybrid(&ak, &bk, &ps, 0.0, tc, 8).unwrap();
         let mut cape = StreamingCapeCinAccumulator::new_hybrid(
             &ak,
             &bk,
             &ps,
             Some(&orog),
             CapeConfig::default(),
-            10_000.0,
+            0.0,
             tc,
             8,
         )
@@ -1109,42 +1237,52 @@ fn test_weather_early_exit_and_chunk_invariance() {
         let got_srh = srh.finalize().unwrap();
         assert_close_slice(&got_srh.srh, &ref_srh.srh, 1e-12, 1e-6, "srh");
 
-        let g_cb = got_cb.cloud_base;
         let g_gust = gust.finalize().unwrap();
         let g_ptype = ptype.finalize().unwrap();
         let g_cape = cape.finalize().unwrap();
         let g_trop = trop.finalize().unwrap();
-        if let Some(ref base) = cb_cl1 {
-            assert_close_slice(&g_cb, base, 1e-12, 1e-12, "cb chunk invariance");
-        } else {
-            cb_cl1 = Some(g_cb);
-        }
-        if let Some(ref base) = gust_cl1 {
-            assert_close_slice(&g_gust, base, 1e-12, 1e-12, "gust chunk invariance");
-        } else {
-            gust_cl1 = Some(g_gust);
-        }
-        if let Some(ref base) = ptype_cl1 {
-            assert_close_slice(&g_ptype, base, 1e-12, 1e-12, "ptype chunk invariance");
-        } else {
-            ptype_cl1 = Some(g_ptype);
-        }
-        if let Some(ref base) = cape_cl1 {
-            assert_close_slice(&g_cape.cape, base, 1e-12, 1e-12, "cape chunk invariance");
-        } else {
-            cape_cl1 = Some(g_cape.cape);
-        }
-        if let Some(ref base) = trop_cl1 {
-            assert_close_slice(
-                &g_trop.pressure,
-                base,
-                1e-12,
-                1e-12,
-                "trop chunk invariance",
-            );
-        } else {
-            trop_cl1 = Some(g_trop.pressure);
-        }
+        assert_close_slice(
+            &g_gust,
+            &ref_gust,
+            1e-12,
+            1e-12,
+            &format!("gust vs mono cl={cl}"),
+        );
+        assert_close_slice(
+            &g_ptype,
+            &ref_ptype,
+            1e-12,
+            1e-12,
+            &format!("ptype vs mono cl={cl}"),
+        );
+        assert_close_slice(
+            &g_cape.cape,
+            &ref_cape.cape,
+            1e-10,
+            1e-8,
+            &format!("cape vs mono cl={cl}"),
+        );
+        assert_close_slice(
+            &g_cape.cin,
+            &ref_cape.cin,
+            1e-10,
+            1e-8,
+            &format!("cin vs mono cl={cl}"),
+        );
+        assert_close_slice(
+            &g_trop.pressure,
+            &ref_trop.pressure,
+            1e-12,
+            1e-9,
+            &format!("trop p vs mono cl={cl}"),
+        );
+        assert_close_slice(
+            &g_trop.temperature,
+            &ref_trop.temperature,
+            1e-12,
+            1e-9,
+            &format!("trop t vs mono cl={cl}"),
+        );
     }
 }
 
@@ -2925,10 +3063,69 @@ fn test_multitile_strided_weather_parity() {
         )
         .unwrap();
 
-        let mut gust_mono: Option<Vec<f64>> = None;
-        let mut ptype_mono: Option<Vec<f64>> = None;
-        let mut cape_mono: Option<(Vec<f64>, Vec<f64>)> = None;
-        let mut trop_mono: Option<Vec<f64>> = None;
+        let p_full_ref = compute_hybrid_p_full(&ak, &bk, &ps);
+        let (u850_ref, v850_ref, u950_ref, v950_ref) =
+            extract_gust_850_950_ref(&ak, &bk, &ps, &u_flat, &v_flat);
+        let ref_gust = diagnose_wind_gust_with_options(
+            &u10,
+            Some(&v10),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&u850_ref),
+            Some(&v850_ref),
+            Some(&u950_ref),
+            Some(&v950_ref),
+            None,
+            7.71,
+            0.6,
+            1000.0,
+            0.03,
+            0.0,
+            0.0,
+            None,
+            0.4,
+        )
+        .unwrap();
+        let ref_ptype: Vec<f64> = diagnose_precipitation_type_hybrid(
+            StridedLayout::Full3D(&t_flat),
+            None,
+            &ak,
+            &bk,
+            SurfaceLayout::Full2D(&ps),
+            None,
+            None,
+            ncol,
+            nlev,
+            1,
+            false,
+            0.0,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|code| code as f64)
+        .collect();
+        let ref_cape = fpcincape(
+            &t_flat,
+            &q_flat,
+            &p_full_ref,
+            ncol,
+            nlev,
+            false,
+            nlev as i32,
+            &CapeConfig::default(),
+        )
+        .unwrap();
+        let mut trop_cfg = TropopauseConfig::default();
+        trop_cfg
+            .apply_legacy_overrides(Some(5_000.0), Some(50_000.0), Some(0.002))
+            .unwrap();
+        let ref_trop = diagnose_tropopause_hybrid_with_config(
+            &t_flat, None, ncol, nlev, &ak, &bk, &ps, None, 2, None, &trop_cfg,
+        )
+        .unwrap();
 
         // Run nlev (monolithic single-chunk) first, then K=7 and K=1
         for &cl in &[nlev, 7usize, 1usize] {
@@ -2971,7 +3168,7 @@ fn test_multitile_strided_weather_parity() {
                 StreamingWindGustAccumulator::new_hybrid(&ak, &bk, &ps, &u10, &v10, 0.6, 8)
                     .unwrap();
             let mut ptype =
-                StreamingPrecipitationTypeAccumulator::new_hybrid(&ak, &bk, &ps, 30_000.0, tc, 8)
+                StreamingPrecipitationTypeAccumulator::new_hybrid(&ak, &bk, &ps, 0.0, tc, 8)
                     .unwrap();
             let mut cape = StreamingCapeCinAccumulator::new_hybrid(
                 &ak,
@@ -2979,7 +3176,7 @@ fn test_multitile_strided_weather_parity() {
                 &ps,
                 Some(&orog),
                 CapeConfig::default(),
-                10_000.0,
+                0.0,
                 tc,
                 8,
             )
@@ -3077,27 +3274,225 @@ fn test_multitile_strided_weather_parity() {
             let g_ptype = ptype.finalize().unwrap();
             let g_cape = cape.finalize().unwrap();
             let g_trop = trop.finalize().unwrap();
-            if let Some(ref b) = gust_mono {
-                assert_close_slice(&g_gust, b, 1e-12, 1e-12, &format!("gust {ctx}"));
+            assert_close_slice(
+                &g_gust,
+                &ref_gust,
+                1e-12,
+                1e-12,
+                &format!("gust vs mono {ctx}"),
+            );
+            assert_close_slice(
+                &g_ptype,
+                &ref_ptype,
+                1e-12,
+                1e-12,
+                &format!("ptype vs mono {ctx}"),
+            );
+            assert_close_slice(
+                &g_cape.cape,
+                &ref_cape.cape,
+                1e-10,
+                1e-8,
+                &format!("cape vs mono {ctx}"),
+            );
+            assert_close_slice(
+                &g_cape.cin,
+                &ref_cape.cin,
+                1e-10,
+                1e-8,
+                &format!("cin vs mono {ctx}"),
+            );
+            assert_close_slice(
+                &g_trop.pressure,
+                &ref_trop.pressure,
+                1e-12,
+                1e-9,
+                &format!("trop p vs mono {ctx}"),
+            );
+            assert_close_slice(
+                &g_trop.temperature,
+                &ref_trop.temperature,
+                1e-12,
+                1e-9,
+                &format!("trop t vs mono {ctx}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn test_streaming_weather_canonical_edge_regimes_vs_monolithic() {
+    let nlev = 31usize;
+    let ncol = 3usize;
+    let tc = ThermodynamicConstants::default();
+    let ak: Vec<f64> = (0..=nlev)
+        .map(|k| {
+            if k <= 10 {
+                100.0 + ((k as f64) / 10.0) * 18_000.0
             } else {
-                gust_mono = Some(g_gust);
+                let s = ((k - 10) as f64) / ((nlev - 10) as f64);
+                18_100.0 * (1.0 - s)
             }
-            if let Some(ref b) = ptype_mono {
-                assert_close_slice(&g_ptype, b, 1e-12, 1e-12, &format!("ptype {ctx}"));
+        })
+        .collect();
+    let mut bk: Vec<f64> = (0..=nlev)
+        .map(|k| {
+            if k <= 10 {
+                0.0
             } else {
-                ptype_mono = Some(g_ptype);
+                ((k - 10) as f64) / ((nlev - 10) as f64)
             }
-            if let Some((ref b_cape, ref b_cin)) = cape_mono {
-                assert_close_slice(&g_cape.cape, b_cape, 1e-12, 1e-12, &format!("cape {ctx}"));
-                assert_close_slice(&g_cape.cin, b_cin, 1e-12, 1e-12, &format!("cin {ctx}"));
+        })
+        .collect();
+    bk[0] = 0.0;
+    bk[nlev] = 1.0;
+    let ps = vec![101_000.0, 99_500.0, 100_200.0];
+
+    // Col 0: dry q=0 warm/cold profile; Col 1: strong stratospheric -g/Rd inversion trap at k=21; Col 2: moist column
+    let mut t = vec![0.0_f64; ncol * nlev];
+    let mut q = vec![0.0_f64; ncol * nlev];
+    let mut u = vec![0.0_f64; ncol * nlev];
+    let mut v = vec![0.0_f64; ncol * nlev];
+    for j in 0..ncol {
+        for k in 0..nlev {
+            let p_mid = 0.5 * (ak[k] + bk[k] * ps[j] + ak[k + 1] + bk[k + 1] * ps[j]);
+            let sig = p_mid / ps[j];
+            let mut tk = if sig > 0.25 {
+                215.0 + 75.0 * (sig - 0.25)
             } else {
-                cape_mono = Some((g_cape.cape, g_cape.cin));
+                215.0 + 15.0 * (0.25 - sig)
+            };
+            if j == 1 && k == 21 {
+                tk -= 6.5; // Sharp inversion trap near ~300-400 hPa
             }
-            if let Some(ref b) = trop_mono {
-                assert_close_slice(&g_trop.pressure, b, 1e-12, 1e-12, &format!("trop {ctx}"));
+            t[j * nlev + k] = tk;
+            q[j * nlev + k] = if j == 0 { 0.0 } else { 0.014 * sig.powi(3) };
+            // Zero scalar shear in col 0, strong 850-950 hPa shear in col 1..2
+            if j == 0 {
+                u[j * nlev + k] = 6.0;
+                v[j * nlev + k] = -3.0;
             } else {
-                trop_mono = Some(g_trop.pressure);
+                u[j * nlev + k] = 4.0 + 20.0 * (1.0 - sig);
+                v[j * nlev + k] = -2.0 + 12.0 * (1.0 - sig);
             }
         }
+    }
+    let u10 = [5.0, 9.0, 11.0];
+    let v10 = [-1.0, 2.0, -3.0];
+
+    let ref_ptype_wb: Vec<f64> = diagnose_precipitation_type_hybrid(
+        StridedLayout::Full3D(&t),
+        Some(StridedLayout::Full3D(&q)),
+        &ak,
+        &bk,
+        SurfaceLayout::Full2D(&ps),
+        None,
+        None,
+        ncol,
+        nlev,
+        1,
+        true,
+        0.0,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|c| {
+        assert!((0..=12).contains(&c), "invalid ptype code {c}");
+        c as f64
+    })
+    .collect();
+
+    let mut trop_cfg = TropopauseConfig::default();
+    trop_cfg
+        .apply_legacy_overrides(Some(5_000.0), Some(50_000.0), Some(0.002))
+        .unwrap();
+    let ref_trop = diagnose_tropopause_hybrid_with_config(
+        &t, None, ncol, nlev, &ak, &bk, &ps, None, 2, None, &trop_cfg,
+    )
+    .unwrap();
+
+    let (u850, v850, u950, v950) = extract_gust_850_950_ref(&ak, &bk, &ps, &u, &v);
+    let ref_gust = diagnose_wind_gust_with_options(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&u850),
+        Some(&v850),
+        Some(&u950),
+        Some(&v950),
+        None,
+        7.71,
+        0.3,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+        None,
+        0.4,
+    )
+    .unwrap();
+
+    for &cl in &[1usize, 4, nlev] {
+        let mut ptype = StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+            &ak,
+            &bk,
+            &ps,
+            PtypeOptions {
+                top_pressure_pa: 0.0,
+                use_wet_bulb: true,
+                constants: Some(&tc),
+                ..Default::default()
+            },
+            8,
+        )
+        .unwrap();
+        let mut trop =
+            StreamingTropopauseAccumulator::new_hybrid(&ak, &bk, &ps, 5_000.0, 50_000.0, tc, 8)
+                .unwrap();
+        let mut gust =
+            StreamingWindGustAccumulator::new_hybrid(&ak, &bk, &ps, &u10, &v10, 0.3, 8).unwrap();
+
+        let mut pt_done = false;
+        let mut tr_done = false;
+        let mut gu_done = false;
+        for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+            let tb = slice_chunk(&t, ncol, nlev, 1, ks, ke);
+            let qb = slice_chunk(&q, ncol, nlev, 1, ks, ke);
+            let ub = slice_chunk(&u, ncol, nlev, 1, ks, ke);
+            let vb = slice_chunk(&v, ncol, nlev, 1, ks, ke);
+            if !pt_done {
+                pt_done = ptype
+                    .update_chunk_with_humidity(ks, ke, &tb, Some(&qb), None, ncol, 1)
+                    .unwrap();
+            }
+            if !tr_done {
+                tr_done = trop.update_chunk(ks, ke, &tb, ncol, 1).unwrap();
+            }
+            if !gu_done {
+                gu_done = gust.update_chunk(ks, ke, &ub, &vb, ncol, 1).unwrap();
+            }
+        }
+        let gpt = ptype.finalize().unwrap();
+        let gtr = trop.finalize().unwrap();
+        let ggu = gust.finalize().unwrap();
+        assert_close_slice(
+            &gpt,
+            &ref_ptype_wb,
+            1e-12,
+            1e-12,
+            &format!("edge ptype cl={cl}"),
+        );
+        assert_close_slice(
+            &gtr.pressure,
+            &ref_trop.pressure,
+            1e-12,
+            1e-9,
+            &format!("edge trop p cl={cl}"),
+        );
+        assert_close_slice(&ggu, &ref_gust, 1e-12, 1e-12, &format!("edge gust cl={cl}"));
     }
 }

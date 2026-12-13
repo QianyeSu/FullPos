@@ -148,3 +148,55 @@ def test_oversized_file_growth_advisory_thresholds() -> None:
     assert adv is not None
     assert "src/fullpos/huge.py" in adv
     assert "3500 -> 3520" in adv
+
+
+def test_streaming_value_assertion_guardrail_flags_shape_only_and_allows_contracts() -> None:
+    sample = """
+import numpy as np
+
+def test_bad_shape_only_streaming():
+    \"\"\"np.testing.assert_allclose in docstring does not count.\"\"\"
+    # np.testing.assert_allclose in comment does not count
+    _ = abs(-1)
+    out = object()
+    assert out.shape == (2, 3)
+    assert out.dtype == np.float64
+
+def test_nonempty_chunk_parity():
+    out = object()
+    assert out.shape == (2, 3)
+
+def test_good_streaming_parity():
+    np.testing.assert_allclose([1.0], [1.0])
+
+def test_lazy_imports_and_signatures():
+    assert True
+
+def test_decision_matrix_streaming():
+    assert True
+
+def test_mocked_streaming_wiring():
+    assert True
+
+def test_budget_guard_only():
+    assert True
+"""
+    errors = guardrails.check_streaming_value_assertions_source(sample, "test_sample_streaming.py")
+    assert len(errors) == 2
+    assert "test_bad_shape_only_streaming" in errors[0]
+    assert "test_nonempty_chunk_parity" in errors[1]
+
+
+def test_live_streaming_tests_pass_value_assertion_guardrail() -> None:
+    assert guardrails.scan_streaming_value_assertions(REPO_ROOT) == []
+
+
+def test_golden_fixture_validator_and_live_fixtures() -> None:
+    from golden_reference import validate_golden_fixture
+
+    bad = {"provenance": {"schema_version": 2}, "cases": []}
+    errs = validate_golden_fixture(bad, "bad.json")
+    assert any("schema_version" in e for e in errs)
+    assert any("upstream_repo" in e for e in errs)
+    assert any("cases" in e for e in errs)
+    assert guardrails.scan_golden_fixtures(REPO_ROOT) == []
