@@ -209,3 +209,23 @@ def test_filename_issue_suffix_guardrail_and_live_repo() -> None:
     assert guardrails.check_test_filename_issue_suffix("test_remap_927_pipeline.py") is None
     assert guardrails.check_test_filename_issue_suffix("test_sl3d_streaming.py") is None
     assert guardrails.scan_test_filename_issue_suffixes(REPO_ROOT) == []
+
+
+def test_roadmap_stage_filename_guardrail_and_live_repo() -> None:
+    for bad in (
+        "physics_stage2.rs",
+        "_stage1a_accessor.py",
+        "test_physics_stage1b.py",
+        "openifs_cy49r1_physics_stage2_v1.json",
+        "openifs_cy49r1_stage2_shim.F90",
+        "phase_3_solver.py",
+    ):
+        assert guardrails.check_roadmap_stage_filename(bad) is not None, bad
+    for good in (
+        "physics_clouds_fog.rs",
+        "_thermo_surface_accessor.py",
+        "test_physics_pbl.py",
+        "test_dynamic_planner.py",
+    ):
+        assert guardrails.check_roadmap_stage_filename(good) is None, good
+    assert guardrails.scan_roadmap_stage_filenames(REPO_ROOT) == []

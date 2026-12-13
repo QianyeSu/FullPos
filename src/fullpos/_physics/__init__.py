@@ -6,14 +6,36 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
+    "AERO_SPECIES_NAMES": (".aerosol", "AERO_SPECIES_NAMES"),
+    "AerosolConstants": (".aerosol", "AerosolConstants"),
+    "CLOUD_OVERLAP_SCHEMES": (".clouds_fog", "CLOUD_OVERLAP_SCHEMES"),
+    "CamsHygroscopicExtinction": (".aerosol", "CamsHygroscopicExtinction"),
+    "CloudFogConstants": (".clouds_fog", "CloudFogConstants"),
+    "DECORR_LAT_MODES": (".clouds_fog", "DECORR_LAT_MODES"),
     "MoistThermoConstants": (".moist_thermo", "MoistThermoConstants"),
+    "NUM_AERO_SPECIES": (".aerosol", "NUM_AERO_SPECIES"),
+    "NUM_RH_BINS": (".aerosol", "NUM_RH_BINS"),
+    "PRECIP_TYPE_CODES": (".clouds_fog", "PRECIP_TYPE_CODES"),
     "PblConstants": (".pbl", "PblConstants"),
+    "RRHTAB": (".aerosol", "RRHTAB"),
+    "RSSDENS_RHTAB": (".aerosol", "RSSDENS_RHTAB"),
+    "RSSGROWTH_RHTAB": (".aerosol", "RSSGROWTH_RHTAB"),
+    "SEA_FOG_REGIME_CODES": (".clouds_fog", "SEA_FOG_REGIME_CODES"),
+    "SEA_SALT_SCHEMES": (".aerosol", "SEA_SALT_SCHEMES"),
     "SurfaceLayerConstants": (".surface_layer", "SurfaceLayerConstants"),
     "ThermodynamicConstants": (".._vertical.constants", "ThermodynamicConstants"),
+    "VISIBILITY_ALGORITHMS": (".clouds_fog", "VISIBILITY_ALGORITHMS"),
+    "VISIBILITY_REGIME_CODES": (".clouds_fog", "VISIBILITY_REGIME_CODES"),
+    "VisibilityThresholds": (".clouds_fog", "VisibilityThresholds"),
     "clip_supersaturation": (".moist_thermo", "clip_supersaturation"),
+    "diagnose_aerosol_lidar_532nm": (".aerosol", "diagnose_aerosol_lidar_532nm"),
+    "diagnose_aerosol_optics_550nm": (".aerosol", "diagnose_aerosol_optics_550nm"),
     "diagnose_cat_ellrod": (".pbl", "diagnose_cat_ellrod"),
+    "diagnose_cloud_base_and_levels": (".clouds_fog", "diagnose_cloud_base_and_levels"),
+    "diagnose_cloud_cover": (".clouds_fog", "diagnose_cloud_cover"),
     "diagnose_convective_velocity_scale": (".pbl", "diagnose_convective_velocity_scale"),
     "diagnose_cuadjtq": (".moist_thermo", "diagnose_cuadjtq"),
+    "diagnose_dust_emission_potential": (".aerosol", "diagnose_dust_emission_potential"),
     "diagnose_eis": (".pbl", "diagnose_eis"),
     "diagnose_inversion_strength": (".pbl", "diagnose_inversion_strength"),
     "diagnose_layer_richardson": (".pbl", "diagnose_layer_richardson"),
@@ -31,12 +53,20 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         "diagnose_ocean_skin_temperature",
     ),
     "diagnose_pbl_height": (".pbl", "diagnose_pbl_height"),
+    "diagnose_precip_type": (".clouds_fog", "diagnose_precip_type"),
     "diagnose_refractivity_ducting": (".pbl", "diagnose_refractivity_ducting"),
     "diagnose_satur": (".moist_thermo", "diagnose_satur"),
     "diagnose_screen_level": (".surface_layer", "diagnose_screen_level"),
+    "diagnose_sea_fog": (".clouds_fog", "diagnose_sea_fog"),
     "diagnose_sea_roughness": (".surface_layer", "diagnose_sea_roughness"),
+    "diagnose_sea_salt_emission": (".aerosol", "diagnose_sea_salt_emission"),
     "diagnose_tofd": (".pbl", "diagnose_tofd"),
     "diagnose_turbulence_edr": (".pbl", "diagnose_turbulence_edr"),
+    "diagnose_visibility": (".clouds_fog", "diagnose_visibility"),
+    "diagnose_visibility_with_aerosol_model": (
+        ".clouds_fog",
+        "diagnose_visibility_with_aerosol_model",
+    ),
     "diagnose_wet_bulb_temperature": (
         ".moist_thermo",
         "diagnose_wet_bulb_temperature",
@@ -47,7 +77,9 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "run_pointwise_slabbed": ("._dispatch", "run_pointwise_slabbed"),
 }
 
-_LAZY_SUBMODULES: frozenset[str] = frozenset({"_dispatch", "moist_thermo", "pbl", "surface_layer"})
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {"_dispatch", "aerosol", "clouds_fog", "moist_thermo", "pbl", "surface_layer"}
+)
 
 __all__ = sorted(_OBJECT_EXPORTS)
 
@@ -60,6 +92,37 @@ if TYPE_CHECKING:
         preserve_coords as preserve_coords,
         run_column_streamed as run_column_streamed,
         run_pointwise_slabbed as run_pointwise_slabbed,
+    )
+    from .aerosol import (
+        AERO_SPECIES_NAMES as AERO_SPECIES_NAMES,
+        NUM_AERO_SPECIES as NUM_AERO_SPECIES,
+        NUM_RH_BINS as NUM_RH_BINS,
+        RRHTAB as RRHTAB,
+        RSSDENS_RHTAB as RSSDENS_RHTAB,
+        RSSGROWTH_RHTAB as RSSGROWTH_RHTAB,
+        SEA_SALT_SCHEMES as SEA_SALT_SCHEMES,
+        AerosolConstants as AerosolConstants,
+        CamsHygroscopicExtinction as CamsHygroscopicExtinction,
+        diagnose_aerosol_lidar_532nm as diagnose_aerosol_lidar_532nm,
+        diagnose_aerosol_optics_550nm as diagnose_aerosol_optics_550nm,
+        diagnose_dust_emission_potential as diagnose_dust_emission_potential,
+        diagnose_sea_salt_emission as diagnose_sea_salt_emission,
+    )
+    from .clouds_fog import (
+        CLOUD_OVERLAP_SCHEMES as CLOUD_OVERLAP_SCHEMES,
+        DECORR_LAT_MODES as DECORR_LAT_MODES,
+        PRECIP_TYPE_CODES as PRECIP_TYPE_CODES,
+        SEA_FOG_REGIME_CODES as SEA_FOG_REGIME_CODES,
+        VISIBILITY_ALGORITHMS as VISIBILITY_ALGORITHMS,
+        VISIBILITY_REGIME_CODES as VISIBILITY_REGIME_CODES,
+        CloudFogConstants as CloudFogConstants,
+        VisibilityThresholds as VisibilityThresholds,
+        diagnose_cloud_base_and_levels as diagnose_cloud_base_and_levels,
+        diagnose_cloud_cover as diagnose_cloud_cover,
+        diagnose_precip_type as diagnose_precip_type,
+        diagnose_sea_fog as diagnose_sea_fog,
+        diagnose_visibility as diagnose_visibility,
+        diagnose_visibility_with_aerosol_model as diagnose_visibility_with_aerosol_model,
     )
     from .moist_thermo import (
         MoistThermoConstants as MoistThermoConstants,

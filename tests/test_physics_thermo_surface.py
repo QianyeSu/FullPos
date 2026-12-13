@@ -1,4 +1,4 @@
-"""Tests for Stage 1A ``fullpos.physics`` moist thermodynamics and surface-layer diagnostics."""
+"""Tests for ``fullpos.physics`` moist thermodynamics and surface-layer diagnostics."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-STAGE1A_PUBLIC_EXPORTS: tuple[str, ...] = (
+THERMO_SURFACE_PUBLIC_EXPORTS: tuple[str, ...] = (
     "MoistThermoConstants",
     "SurfaceLayerConstants",
     "clip_supersaturation",
@@ -41,7 +41,7 @@ STAGE1A_PUBLIC_EXPORTS: tuple[str, ...] = (
 )
 
 
-def _has_stage1a_native() -> bool:
+def _has_thermo_surface_native() -> bool:
     try:
         import fullpos._fullpos_rs as rs
     except ImportError:
@@ -54,7 +54,7 @@ def _has_stage1a_native() -> bool:
     )
 
 
-def test_stage1a_lazy_import_and_exports() -> None:
+def test_thermo_surface_lazy_import_and_exports() -> None:
     repo_src = REPO_ROOT / "src"
     code = f"""
 import sys
@@ -81,7 +81,7 @@ blocked = sorted(
 )
 assert not blocked, f"Unexpected eager imports on import fullpos.physics: {{blocked}}"
 
-expected = {STAGE1A_PUBLIC_EXPORTS!r}
+expected = {THERMO_SURFACE_PUBLIC_EXPORTS!r}
 for sym in expected:
     assert sym in phys.__all__
     assert sym in dir(phys)
@@ -101,7 +101,7 @@ assert not blocked_after, f"Unexpected heavy imports after resolving functions: 
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_stage1a_argument_validation_contracts() -> None:
+def test_thermo_surface_argument_validation_contracts() -> None:
     p = np.array([85000.0, 70000.0], dtype=np.float64)
     t = np.array([280.0, 265.0], dtype=np.float64)
     q = np.array([0.006, 0.003], dtype=np.float64)
@@ -134,10 +134,10 @@ def test_stage1a_argument_validation_contracts() -> None:
         )
 
 
-def test_stage1a_mocked_moist_thermo_slabbing_xarray_and_accessor(
+def test_thermo_surface_mocked_moist_thermo_slabbing_xarray_and_accessor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if not _has_stage1a_native():
+    if not _has_thermo_surface_native():
         monkeypatch.setattr(rb_mod, "_set_rust_scoped_threads", lambda _n: None)
     monkeypatch.setattr(xa, "_FN_CACHE", {})
 
@@ -211,10 +211,10 @@ def test_stage1a_mocked_moist_thermo_slabbing_xarray_and_accessor(
     np.testing.assert_allclose(q_clip.values, np.full((3, 4), 0.01, dtype=np.float32))
 
 
-def test_stage1a_mocked_surface_layer_dict_dataset_and_dask(
+def test_thermo_surface_mocked_surface_layer_dict_dataset_and_dask(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if not _has_stage1a_native():
+    if not _has_thermo_surface_native():
         monkeypatch.setattr(rb_mod, "_set_rust_scoped_threads", lambda _n: None)
     monkeypatch.setattr(xa, "_FN_CACHE", {})
 
@@ -302,8 +302,8 @@ def test_stage1a_mocked_surface_layer_dict_dataset_and_dask(
 
 
 @pytest.mark.skipif(
-    not _has_stage1a_native(),
-    reason="compiled Stage 1A fullpos._fullpos_rs physics bindings not available",
+    not _has_thermo_surface_native(),
+    reason="compiled fullpos._fullpos_rs moist-thermo/surface-layer bindings not available",
 )
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_native_moist_thermo_end_to_end(dtype: Any) -> None:
@@ -373,8 +373,8 @@ def test_native_moist_thermo_end_to_end(dtype: Any) -> None:
 
 
 @pytest.mark.skipif(
-    not _has_stage1a_native(),
-    reason="compiled Stage 1A fullpos._fullpos_rs physics bindings not available",
+    not _has_thermo_surface_native(),
+    reason="compiled fullpos._fullpos_rs moist-thermo/surface-layer bindings not available",
 )
 def test_native_moist_thermo_layouts_constants_xarray_and_dask() -> None:
     p_base = np.linspace(50000.0, 100000.0, 24, dtype=np.float64).reshape((2, 3, 4))
@@ -420,8 +420,8 @@ def test_native_moist_thermo_layouts_constants_xarray_and_dask() -> None:
 
 
 @pytest.mark.skipif(
-    not _has_stage1a_native(),
-    reason="compiled Stage 1A fullpos._fullpos_rs physics bindings not available",
+    not _has_thermo_surface_native(),
+    reason="compiled fullpos._fullpos_rs moist-thermo/surface-layer bindings not available",
 )
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_native_surface_layer_end_to_end(dtype: Any) -> None:
@@ -511,8 +511,8 @@ def test_native_surface_layer_end_to_end(dtype: Any) -> None:
 
 
 @pytest.mark.skipif(
-    not _has_stage1a_native(),
-    reason="compiled Stage 1A fullpos._fullpos_rs physics bindings not available",
+    not _has_thermo_surface_native(),
+    reason="compiled fullpos._fullpos_rs moist-thermo/surface-layer bindings not available",
 )
 def test_native_direct_py_bindings_errors() -> None:
     import fullpos._fullpos_rs as rs
@@ -533,8 +533,8 @@ def test_native_direct_py_bindings_errors() -> None:
 
 
 @pytest.mark.skipif(
-    not _has_stage1a_native(),
-    reason="compiled Stage 1A fullpos._fullpos_rs physics bindings not available",
+    not _has_thermo_surface_native(),
+    reason="compiled fullpos._fullpos_rs moist-thermo/surface-layer bindings not available",
 )
 def test_native_domain_constants_runtime_overrides() -> None:
     import pickle

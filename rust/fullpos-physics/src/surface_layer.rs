@@ -525,7 +525,7 @@ macro_rules! dispatch_point_surface {
 }
 
 // ---------------------------------------------------------------------------
-// Existing Stage 0 public types
+// Public surface-layer configuration & state types
 // ---------------------------------------------------------------------------
 
 /// Sign convention for turbulent surface fluxes.

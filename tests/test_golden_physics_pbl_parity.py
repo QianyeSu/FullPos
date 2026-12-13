@@ -1,4 +1,4 @@
-"""Offline parity gates against compiled official OpenIFS CY49R1 Stage 1B PBL Golden fixtures."""
+"""Offline parity gates against compiled official OpenIFS CY49R1 PBL Golden fixtures."""
 
 from __future__ import annotations
 
@@ -13,11 +13,11 @@ from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 GOLDEN_DIR = REPO_ROOT / "tests" / "fixtures" / "golden"
-PHYSICS_STAGE1B_FIXTURE_PATH = GOLDEN_DIR / "openifs_cy49r1_physics_stage1b_v1.json"
+PHYSICS_PBL_FIXTURE_PATH = GOLDEN_DIR / "openifs_cy49r1_physics_pbl_v1.json"
 EXPECTED_COMMIT = "cd4484bf471c6fb55c4c58e22846e837df9e9190"
 
 
-def _has_stage1b_native() -> bool:
+def _has_pbl_native() -> bool:
     try:
         import fullpos._fullpos_rs as rs
     except ImportError:
@@ -54,12 +54,12 @@ def _import_pbl_api() -> tuple[Any, ...]:
     )
 
 
-def test_openifs_cy49r1_physics_stage1b_golden_fixture_valid() -> None:
-    assert PHYSICS_STAGE1B_FIXTURE_PATH.is_file(), (
-        f"Missing Golden fixture: {PHYSICS_STAGE1B_FIXTURE_PATH}"
+def test_openifs_cy49r1_physics_pbl_golden_fixture_valid() -> None:
+    assert PHYSICS_PBL_FIXTURE_PATH.is_file(), (
+        f"Missing Golden fixture: {PHYSICS_PBL_FIXTURE_PATH}"
     )
-    assert PHYSICS_STAGE1B_FIXTURE_PATH.stat().st_size <= MAX_GOLDEN_FIXTURE_BYTES
-    payload = load_golden_fixture(PHYSICS_STAGE1B_FIXTURE_PATH)
+    assert PHYSICS_PBL_FIXTURE_PATH.stat().st_size <= MAX_GOLDEN_FIXTURE_BYTES
+    payload = load_golden_fixture(PHYSICS_PBL_FIXTURE_PATH)
     prov = payload["provenance"]
     assert prov["upstream_version"] == "CY49R1"
     assert prov["upstream_commit_sha"] == EXPECTED_COMMIT
@@ -72,7 +72,7 @@ def test_openifs_cy49r1_physics_stage1b_golden_fixture_valid() -> None:
 
 @functools.lru_cache(maxsize=None)
 def _load_pbl_cases() -> dict[str, Any]:
-    return load_golden_fixture(PHYSICS_STAGE1B_FIXTURE_PATH)["cases"]
+    return load_golden_fixture(PHYSICS_PBL_FIXTURE_PATH)["cases"]
 
 
 def _arr(values: Any, dt: np.dtype[Any]) -> np.ndarray:
@@ -81,8 +81,8 @@ def _arr(values: Any, dt: np.dtype[Any]) -> np.ndarray:
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_vdfdpbl_parity(dtype: type[np.floating[Any]]) -> None:
-    if not _has_stage1b_native():
-        pytest.skip("compiled fullpos._fullpos_rs Stage 1B extension not available")
+    if not _has_pbl_native():
+        pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
     _, diagnose_pbl_height, *_ = _import_pbl_api()
 
     case = _load_pbl_cases()["vdfdpbl"]
@@ -116,8 +116,8 @@ def test_golden_vdfdpbl_parity(dtype: type[np.floating[Any]]) -> None:
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
-    if not _has_stage1b_native():
-        pytest.skip("compiled fullpos._fullpos_rs Stage 1B extension not available")
+    if not _has_pbl_native():
+        pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
     _, _, diagnose_eis, diagnose_inversion_strength, *_ = _import_pbl_api()
 
     case = _load_pbl_cases()["vdfeis"]
@@ -172,8 +172,8 @@ def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_vdfhghtn_layer_richardson_parity(dtype: type[np.floating[Any]]) -> None:
-    if not _has_stage1b_native():
-        pytest.skip("compiled fullpos._fullpos_rs Stage 1B extension not available")
+    if not _has_pbl_native():
+        pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
     _, _, _, _, diagnose_layer_richardson, *_ = _import_pbl_api()
 
     case = _load_pbl_cases()["vdfhghtn"]
@@ -212,8 +212,8 @@ def test_golden_vdfhghtn_layer_richardson_parity(dtype: type[np.floating[Any]]) 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_diag_turb_parity(dtype: type[np.floating[Any]]) -> None:
-    if not _has_stage1b_native():
-        pytest.skip("compiled fullpos._fullpos_rs Stage 1B extension not available")
+    if not _has_pbl_native():
+        pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
     _, _, _, _, _, diagnose_turbulence_edr, _, _ = _import_pbl_api()
 
     case = _load_pbl_cases()["diag_turb"]
@@ -280,8 +280,8 @@ def test_golden_diag_turb_parity(dtype: type[np.floating[Any]]) -> None:
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_ductdia_parity(dtype: type[np.floating[Any]]) -> None:
-    if not _has_stage1b_native():
-        pytest.skip("compiled fullpos._fullpos_rs Stage 1B extension not available")
+    if not _has_pbl_native():
+        pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
     _, _, _, _, _, _, diagnose_refractivity_ducting, _ = _import_pbl_api()
 
     case = _load_pbl_cases()["ductdia"]
@@ -329,8 +329,8 @@ def test_golden_ductdia_parity(dtype: type[np.floating[Any]]) -> None:
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_vdftofdc_parity(dtype: type[np.floating[Any]]) -> None:
-    if not _has_stage1b_native():
-        pytest.skip("compiled fullpos._fullpos_rs Stage 1B extension not available")
+    if not _has_pbl_native():
+        pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
     PblConstants, *_, diagnose_tofd = _import_pbl_api()
 
     case = _load_pbl_cases()["vdftofdc"]
@@ -377,8 +377,8 @@ def test_golden_vdftofdc_parity(dtype: type[np.floating[Any]]) -> None:
 
 
 def test_golden_physics_pbl_xarray_chunked_parity() -> None:
-    if not _has_stage1b_native():
-        pytest.skip("compiled fullpos._fullpos_rs Stage 1B extension not available")
+    if not _has_pbl_native():
+        pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
     xr = pytest.importorskip("xarray")
     pytest.importorskip("dask.array")
     _, diagnose_pbl_height, *_, diagnose_tofd = _import_pbl_api()
