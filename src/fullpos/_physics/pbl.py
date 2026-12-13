@@ -1003,6 +1003,7 @@ def diagnose_layer_richardson(
     if not all_flux:
         return pri
 
+    t_bot: Any
     if is_dataarray(t):
         vdim = detect_vertical_dim(t, vertical_dim, allow_height_dims=True, allow_single_dim=True)
         t_bot = t.isel({vdim: -1}, drop=True)
@@ -1011,6 +1012,7 @@ def diagnose_layer_richardson(
         ax = _normalize_axis(axis, t_arr.ndim)
         t_bot = _slice_axis_index(t_arr, ax, -1)
 
+    q_bot: Any
     if is_dataarray(q):
         vdim_q = detect_vertical_dim(q, vertical_dim, allow_height_dims=True, allow_single_dim=True)
         q_bot = q.isel({vdim_q: -1}, drop=True)
