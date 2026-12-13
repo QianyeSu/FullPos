@@ -1,41 +1,34 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
-from ..metadata import append_history
-
-if TYPE_CHECKING:
-    import xarray as xr
-from ._hybrid import _find_prognostic_var, _find_wind_pair_names
-from ._stream_dispatch import dispatch_scalar_interp, dispatch_wind_pair_interp
-from .common import build_vertical_coords
+from .._xarray_compat import is_dataarray, is_dataset
+from ..native import get_native_module
+from ._hybrid import _find_hybrid_dim, _find_prognostic_var
+from ._stream_dispatch import (
+    TargetPressureCache,
+    apply_column_pressure_scalar,
+    apply_column_pressure_wind_pair,
+    dispatch_vertical_target_dataset,
+    flatten_hybrid_columns,
+    flatten_surface_columns,
+    resolve_hybrid_target_geometry,
+    slice_aligned,
+    validate_hybrid_data_array,
+    validate_hybrid_target_request,
+    validate_same_coords,
+)
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
-    format_history_with_constants,
 )
 from .potential_temperature import _resolve_temperature
-from .pressure import (
-    _TargetPressureCache,
-    _find_hybrid_dim,
-    _flatten_hybrid_columns,
-    _flatten_surface_columns,
-    _get_vertical_native,
-    _is_temperature_name,
-    _leading_chunk_selections,
-    _output_selection,
-    _resolve_hybrid_coefficients,
-    _resolve_surface_pressure,
-    _select_hybrid_coefficients_for_levels,
-    _surface_block,
-    _unflatten_output_columns,
-    _validate_pressure_data_array,
-    _validate_same_coords,
-)
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,136 +201,101 @@ def _interpolate_to_height(
         specific_humidity=specific_humidity,
     )
     if is_dataset(values):
-        xr_mod = import_xarray()
         from .diagnostics import (
             _compute_derived_geopotential_column_target,
-            _compute_derived_rh_model_levels,
-            _derived_var_names,
-            _finalize_derived_rh_output,
             _resolve_derived_humidity,
         )
 
         selected = request.variables or tuple(str(k) for k in values.data_vars)
-        derived = _derived_var_names(
-            values,
-            selected,
-            explicit_variables=(variables is not None),
-            allow_surface_z_override=(orography_geopotential is not None),
-        )
-        source_selected = tuple(name for name in selected if name not in derived)
-        tp_cache = _TargetPressureCache()
-        outputs: dict[str, xr.DataArray] = {}
-        used: set[str] = set()
-        wind_pair = _find_wind_pair_names(source_selected, used=used)
-        if wind_pair is not None:
-            u_cand, v_cand = wind_pair
-            u_out, v_out = _interpolate_wind_pair(
-                values[u_cand],
-                values[v_cand],
-                request=request,
+
+        def _derive_geopotential(name: str, cache: TargetPressureCache) -> xr.DataArray:
+            def _geop_tp(sel: dict[str, slice], _t: Any, _ps: Any, _q: Any, _o: Any) -> np.ndarray:
+                return cache.get_or_compute(
+                    sel,
+                    lambda: _height_target_pressures(request=request, selection=sel, constants=tc),
+                )
+
+            return _compute_derived_geopotential_column_target(
+                temperature=request.temperature,
+                specific_humidity=request.specific_humidity,
+                surface_pressure=request.surface_pressure,
+                orography_geopotential=request.orography_geopotential,
+                ak=request.ak,
+                bk=request.bk,
+                hybrid_dim=request.hybrid_dim,
+                target_dim=request.target_name,
+                target_name=request.target_name,
+                levels=request.levels,
+                target_pressures_fn=_geop_tp,
                 chunks=chunks,
-                keep_attrs=keep_attrs,
-                tp_cache=tp_cache,
-                constants=tc,
                 auto_stream=auto_stream,
+                height=(name == "gh"),
+                var_name=name,
+                keep_attrs=keep_attrs,
+                constants=tc,
             )
-            outputs[u_cand] = u_out
-            outputs[v_cand] = v_out
-            used.update((u_cand, v_cand))
 
-        rh_interp_cache: xr.DataArray | None = None
-        for name in selected:
-            if name in used:
-                continue
-            if name in derived:
-                if name in {"z", "gh"}:
-                    outputs[name] = _compute_derived_geopotential_column_target(
-                        temperature=request.temperature,
-                        specific_humidity=request.specific_humidity,
-                        surface_pressure=request.surface_pressure,
-                        orography_geopotential=request.orography_geopotential,
-                        ak=request.ak,
-                        bk=request.bk,
-                        hybrid_dim=request.hybrid_dim,
-                        target_dim=request.target_name,
-                        target_name=request.target_name,
-                        levels=request.levels,
-                        target_pressures_fn=lambda sel, _t, _ps, _q, _o: tp_cache.get_or_compute(
-                            sel,
-                            lambda: _height_target_pressures(
-                                request=request, selection=sel, constants=tc
-                            ),
-                        ),
-                        chunks=chunks,
-                        auto_stream=auto_stream,
-                        height=(name == "gh"),
-                        var_name=name,
-                        keep_attrs=keep_attrs,
-                        constants=tc,
-                    )
-                else:
-                    if rh_interp_cache is None:
-                        _vertical_native = _get_vertical_native()
+        def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
+            hum = _resolve_derived_humidity(
+                values,
+                request.temperature,
+                specific_humidity=request.specific_humidity,
+                chunks=chunks,
+                required=True,
+            )
+            assert hum is not None
+            return request.temperature, hum
 
-                        hum = _resolve_derived_humidity(
-                            values,
-                            request.temperature,
-                            specific_humidity=request.specific_humidity,
-                            chunks=chunks,
-                            required=True,
-                        )
-                        assert hum is not None
-                        rh_ml = _compute_derived_rh_model_levels(
-                            temperature=request.temperature,
-                            specific_humidity=hum,
-                            surface_pressure=request.surface_pressure,
-                            ak=request.ak,
-                            bk=request.bk,
-                            hybrid_dim=request.hybrid_dim,
-                            chunks=chunks,
-                            auto_stream=auto_stream,
-                            keep_attrs=keep_attrs,
-                            constants=tc,
-                        )
-                        rh_interp_cache = _apply_native_scalar_kernel(
-                            rh_ml,
-                            request=request,
-                            chunks=chunks,
-                            keep_attrs=keep_attrs,
-                            kernel=_vertical_native.column_pressure_ppq,
-                            tp_cache=tp_cache,
-                            constants=None,
-                            history_constants=tc,
-                            auto_stream=auto_stream,
-                            is_temp=False,
-                        )
-                    outputs[name] = _finalize_derived_rh_output(
-                        rh_interp_cache,
-                        var_name=name,
-                        native_path="GPRH + GPHPRE/GPGEO/FPPS + PPINIT/PPFLEV/PPQ",
-                    )
-                used.add(name)
-                continue
-            outputs[name] = _interpolate_data_array(
-                values[name],
+        return dispatch_vertical_target_dataset(
+            values,
+            selected=selected,
+            hybrid_dim=request.hybrid_dim,
+            ak=request.ak,
+            bk=request.bk,
+            surface_pressure=request.surface_pressure,
+            interpolate_scalar=lambda da, name, cache: _interpolate_data_array(
+                da,
                 request=request,
                 chunks=chunks,
                 variable_name=name,
                 keep_attrs=keep_attrs,
-                tp_cache=tp_cache,
+                tp_cache=cache,
                 constants=tc,
                 auto_stream=auto_stream,
-            )
-        out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
-        if keep_attrs:
-            out.attrs = append_history(
-                out.attrs,
-                format_history_with_constants(
-                    f"fullpos vertical_interpolate target={request.target_name} levels={','.join(f'{x:g}' for x in request.levels)}",
-                    tc,
-                ),
-            )
-        return out
+            ),
+            interpolate_wind_pair=lambda u_da, v_da, cache: _interpolate_wind_pair(
+                u_da,
+                v_da,
+                request=request,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                tp_cache=cache,
+                constants=tc,
+                auto_stream=auto_stream,
+            ),
+            history_line=_height_history_line(request.target_name, request.levels),
+            constants=tc,
+            keep_attrs=keep_attrs,
+            allow_derived=True,
+            explicit_variables=(variables is not None),
+            allow_surface_z_override=(orography_geopotential is not None),
+            derive_geopotential=_derive_geopotential,
+            derive_rh_inputs=_derive_rh_inputs,
+            interpolate_rh=lambda rh_ml, cache: _apply_native_scalar_kernel(
+                rh_ml,
+                request=request,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                tp_cache=cache,
+                constants=None,
+                history_constants=tc,
+                auto_stream=auto_stream,
+                is_temp=False,
+            ),
+            rh_native_path="GPRH + GPHPRE/GPGEO/FPPS + PPINIT/PPFLEV/PPQ",
+            chunks=chunks,
+            auto_stream=auto_stream,
+        )
     return _interpolate_data_array(
         values,
         request=request,
@@ -459,38 +417,19 @@ def _prepare_height_request(
         raise ValueError("target_levels_m must be finite")
     if np.any(normalized_target_levels_m < 0.0):
         raise ValueError("target_levels_m must be non-negative")
-    reference, selected = _validate_height_request(
+    reference, selected = validate_hybrid_target_request(
         values,
+        target_label="height-above-orography",
         variables=variables,
         chunks=chunks,
+        allow_derived=True,
         allow_surface_z_override=(orography_geopotential is not None),
     )
-    hybrid_dim = _find_hybrid_dim(reference)
-    assert hybrid_dim is not None
-    expected_half_levels = reference.sizes[hybrid_dim] + 1
-    ak, bk = _resolve_hybrid_coefficients(
+    hybrid_dim, ak, bk, ps = resolve_hybrid_target_geometry(
+        values,
         reference,
         hybrid_coefficients=hybrid_coefficients,
-        dataset=values if is_dataset(values) else None,
-        expected_half_levels=expected_half_levels,
-    )
-    ak, bk = _select_hybrid_coefficients_for_levels(
-        reference,
-        hybrid_dim=hybrid_dim,
-        ak=ak,
-        bk=bk,
-        expected_half_levels=expected_half_levels,
-    )
-    if ak.size != expected_half_levels or bk.size != expected_half_levels:
-        raise ValueError(
-            "hybrid coefficients do not match the input hybrid dimension: "
-            f"expected {expected_half_levels} half levels, got {ak.size} A and {bk.size} B values"
-        )
-    ps = _resolve_surface_pressure(
-        reference,
         surface_pressure=surface_pressure,
-        dataset=values if is_dataset(values) else None,
-        vertical_dim=hybrid_dim,
     )
     temp = _resolve_temperature(values, reference, temperature=temperature, chunks=chunks)
     orog = _resolve_orography_geopotential(
@@ -520,52 +459,26 @@ def _prepare_height_request(
     )
 
 
-def _validate_height_request(
-    values,
-    *,
-    variables,
-    chunks: dict[str, int] | None,
-    allow_surface_z_override: bool = False,
-) -> tuple[xr.DataArray, tuple[str, ...] | None]:
-    """Validate xarray inputs before height-target pressure lookup."""
-    if is_dataset(values):
-        from .diagnostics import _split_dataset_variables
-
-        reference, selected_tuple, _derived = _split_dataset_variables(
-            values,
-            variables=variables,
-            chunks=chunks,
-            allow_surface_z_override=allow_surface_z_override,
-        )
-        return reference, selected_tuple
-    if is_dataarray(values):
-        _validate_pressure_data_array(values, chunks=chunks)
-        return values, None
-    raise TypeError("height-above-orography interpolation currently requires xarray DataArray or Dataset input")
+def _normalize_nonnegative_levels(levels, *, label: str, noun: str) -> np.ndarray:
+    """Normalize finite non-negative vertical target levels."""
+    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
+    if arr.size == 0:
+        raise ValueError(f"{label} interpolation requires at least one {noun}")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{label} levels must be finite")
+    if np.any(arr < 0.0):
+        raise ValueError(f"{label} levels must be non-negative")
+    return arr
 
 
 def _normalize_height_levels(levels) -> np.ndarray:
     """Normalize above-orography or above-sea target heights in metres."""
-    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
-    if arr.size == 0:
-        raise ValueError("height-above-orography interpolation requires at least one target height")
-    if not np.isfinite(arr).all():
-        raise ValueError("height-above-orography levels must be finite")
-    if np.any(arr < 0.0):
-        raise ValueError("height-above-orography levels must be non-negative")
-    return arr
+    return _normalize_nonnegative_levels(levels, label="height-above-orography", noun="target height")
 
 
 def _normalize_flight_levels(levels) -> np.ndarray:
     """Normalize flight-level numbers before conversion to metres."""
-    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
-    if arr.size == 0:
-        raise ValueError("flight-level interpolation requires at least one target level")
-    if not np.isfinite(arr).all():
-        raise ValueError("flight-level levels must be finite")
-    if np.any(arr < 0.0):
-        raise ValueError("flight-level levels must be non-negative")
-    return arr
+    return _normalize_nonnegative_levels(levels, label="flight-level", noun="target level")
 
 
 def _resolve_orography_geopotential(
@@ -615,10 +528,10 @@ def _resolve_specific_humidity(
             return None
     if not is_dataarray(specific_humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
-    _validate_pressure_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
+    validate_hybrid_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
     if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:
         raise ValueError("specific_humidity must have the same dimensions and shape as the interpolated fields")
-    _validate_same_coords(reference, specific_humidity)
+    validate_same_coords(reference, specific_humidity)
     return specific_humidity
 
 
@@ -675,6 +588,21 @@ def _align_surface_like(
     return aligned
 
 
+def _height_extra_attrs(target_name: str) -> dict[str, str]:
+    extra = {
+        "height_units": "FL" if target_name == "flight_level" else "m",
+        "orography_geopotential_units": "m2 s-2",
+        "vertical_native_path": "GPHPRE/GPGEO/FPPS + PPINIT/PPFLEV/PPQ-PPUV-PPT",
+    }
+    if target_name == "flight_level":
+        extra["flight_level_units"] = "hundreds of feet"
+    return extra
+
+
+def _height_history_line(target_name: str, levels: np.ndarray) -> str:
+    return f"fullpos vertical_interpolate target={target_name} levels={','.join(f'{x:g}' for x in levels)}"
+
+
 def _interpolate_data_array(
     obj: xr.DataArray,
     *,
@@ -682,26 +610,21 @@ def _interpolate_data_array(
     chunks: dict[str, int] | None,
     variable_name: str,
     keep_attrs: bool,
-    tp_cache: _TargetPressureCache | None = None,
+    tp_cache: TargetPressureCache | None = None,
     constants=None,
     auto_stream: bool | None = None,
 ) -> xr.DataArray:
     """Dispatch a scalar field to the native height interpolation kernels."""
-    _vertical_native = _get_vertical_native()
-
-    is_temp = _is_temperature_name(variable_name, obj)
-    kernel = _vertical_native.column_pressure_ppt if is_temp else _vertical_native.column_pressure_ppq
     return _apply_native_scalar_kernel(
         obj,
         request=request,
         chunks=chunks,
         keep_attrs=keep_attrs,
-        kernel=kernel,
+        variable_name=variable_name,
         tp_cache=tp_cache,
-        constants=constants if is_temp else None,
+        constants=constants,
         history_constants=constants,
         auto_stream=auto_stream,
-        is_temp=is_temp,
     )
 
 
@@ -712,58 +635,33 @@ def _interpolate_wind_pair(
     request: HeightTargetRequest,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
-    tp_cache: _TargetPressureCache | None = None,
+    tp_cache: TargetPressureCache | None = None,
     constants=None,
     auto_stream: bool | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Dispatch a wind pair to the native PPUV kernel for height targets."""
-    _vertical_native = _get_vertical_native()
-
-    if u.dims != v.dims or u.shape != v.shape:
-        raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
-    _validate_same_coords(u, v)
-    hybrid_dim = request.hybrid_dim
-    out_dims = tuple(request.target_name if dim == hybrid_dim else str(dim) for dim in u.dims)
-
-    def _get_tp(sel: dict[str, slice], _ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
-        if tp_cache is not None:
-            return tp_cache.get_or_compute(
-                sel,
-                lambda s=sel, psf=ps_f: _height_target_pressures(
-                    request=request, selection=s, ps_flat=psf, constants=constants
-                ),
-            )
-        return _height_target_pressures(request=request, selection=sel, ps_flat=ps_f, constants=constants)
-
-    u_values, v_values = dispatch_wind_pair_interp(
+    return apply_column_pressure_wind_pair(
         u,
         v,
-        hybrid_dim=hybrid_dim,
+        hybrid_dim=request.hybrid_dim,
         ak=request.ak,
         bk=request.bk,
         surface_pressure=request.surface_pressure,
-        nout=request.levels.size,
-        monolithic_fn=lambda u_b, v_b, ps_b, sel, ps_f, dt: _vertical_native.column_pressure_ppuv(
-            _flatten_hybrid_columns(u_b, hybrid_dim, dtype=dt),
-            _flatten_hybrid_columns(v_b, hybrid_dim, dtype=dt),
-            request.ak,
-            request.bk,
-            ps_f,
-            _get_tp(sel, ps_b, ps_f),
+        target_dim=request.target_name,
+        levels=request.levels,
+        target_pressures_fn=lambda sel, _ps_b, ps_f: _height_target_pressures(
+            request=request, selection=sel, ps_flat=ps_f, constants=constants
         ),
-        target_pressures_fn=_get_tp,
+        get_native=get_native_module,
         chunks=chunks,
+        keep_attrs=keep_attrs,
+        tp_cache=tp_cache,
+        constants=constants,
         auto_stream=auto_stream,
         extra_arrays=(request.temperature, request.specific_humidity),
         operator_name="height_ppuv",
-    )
-    return (
-        _wrap_height_output(
-            u, u_values, out_dims, request.levels, target_name=request.target_name, keep_attrs=keep_attrs, constants=constants
-        ),
-        _wrap_height_output(
-            v, v_values, out_dims, request.levels, target_name=request.target_name, keep_attrs=keep_attrs, constants=constants
-        ),
+        extra_attrs=_height_extra_attrs(request.target_name),
+        history_line=_height_history_line(request.target_name, request.levels),
     )
 
 
@@ -773,63 +671,41 @@ def _apply_native_scalar_kernel(
     request: HeightTargetRequest,
     chunks: dict[str, int] | None,
     keep_attrs: bool,
-    kernel,
-    tp_cache: _TargetPressureCache | None = None,
+    kernel: Any = None,
+    variable_name: str = "",
+    tp_cache: TargetPressureCache | None = None,
     constants=None,
     history_constants=None,
     auto_stream: bool | None = None,
     is_temp: bool | None = None,
 ) -> xr.DataArray:
     """Apply a native scalar height kernel block-by-block or via vertical streaming."""
-    hybrid_dim = request.hybrid_dim
-    out_dims = tuple(request.target_name if dim == hybrid_dim else str(dim) for dim in obj.dims)
     tp_const = history_constants if history_constants is not None else constants
-    eff_temp = is_temp if is_temp is not None else (
-        constants is not None or kernel is _get_vertical_native().column_pressure_ppt
-    )
-    mode = "ppt" if eff_temp else "ppq"
-
-    def _get_tp(sel: dict[str, slice], _ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
-        if tp_cache is not None:
-            return tp_cache.get_or_compute(
-                sel,
-                lambda s=sel, psf=ps_f: _height_target_pressures(
-                    request=request, selection=s, ps_flat=psf, constants=tp_const
-                ),
-            )
-        return _height_target_pressures(request=request, selection=sel, ps_flat=ps_f, constants=tp_const)
-
-    def _mono(block, ps_b, sel, ps_f, dt):
-        tp = _get_tp(sel, ps_b, ps_f)
-        flat = _flatten_hybrid_columns(block, hybrid_dim, dtype=dt)
-        if constants is not None:
-            return kernel(flat, request.ak, request.bk, ps_f, tp, constants=constants)
-        return kernel(flat, request.ak, request.bk, ps_f, tp)
-
-    out_values = dispatch_scalar_interp(
+    return apply_column_pressure_scalar(
         obj,
-        hybrid_dim=hybrid_dim,
+        hybrid_dim=request.hybrid_dim,
         ak=request.ak,
         bk=request.bk,
         surface_pressure=request.surface_pressure,
-        nout=request.levels.size,
-        mode=mode,
-        monolithic_fn=_mono,
-        target_pressures_fn=_get_tp,
+        target_dim=request.target_name,
+        levels=request.levels,
+        target_pressures_fn=lambda sel, _ps_b, ps_f: _height_target_pressures(
+            request=request, selection=sel, ps_flat=ps_f, constants=tp_const
+        ),
+        get_native=get_native_module,
         chunks=chunks,
-        auto_stream=auto_stream,
-        constants=tp_const,
-        extra_arrays=(request.temperature, request.specific_humidity),
-        operator_name=f"height_{mode}",
-    )
-    return _wrap_height_output(
-        obj,
-        out_values,
-        out_dims,
-        request.levels,
-        target_name=request.target_name,
+        variable_name=variable_name,
         keep_attrs=keep_attrs,
-        constants=tp_const,
+        tp_cache=tp_cache,
+        constants=constants,
+        history_constants=history_constants,
+        auto_stream=auto_stream,
+        is_temp=is_temp,
+        extra_arrays=(request.temperature, request.specific_humidity),
+        operator_prefix="height",
+        extra_attrs=_height_extra_attrs(request.target_name),
+        history_line=_height_history_line(request.target_name, request.levels),
+        kernel=kernel,
     )
 
 
@@ -841,64 +717,29 @@ def _height_target_pressures(
     constants=None,
 ) -> np.ndarray:
     """Compute native target pressures for a height or flight-level surface."""
-    _vertical_native = _get_vertical_native()
-
-    temperature = request.temperature.isel(selection) if selection else request.temperature
+    native = get_native_module()
+    temperature = slice_aligned(request.temperature, selection)
     ps_arr = (
         ps_flat
         if ps_flat is not None
-        else _flatten_surface_columns(_surface_block(request.surface_pressure, selection))
+        else flatten_surface_columns(slice_aligned(request.surface_pressure, selection))
     )
-    orog = _surface_block(request.orography_geopotential, selection)
-    q = None
-    if request.specific_humidity is not None:
-        q = request.specific_humidity.isel(selection) if selection else request.specific_humidity
+    orog = slice_aligned(request.orography_geopotential, selection)
+    q = slice_aligned(request.specific_humidity, selection)
 
     pressure_func = (
-        _vertical_native.height_above_sea_pressures
+        native.height_above_sea_pressures
         if request.target_name in {"height_above_sea", "flight_level"}
-        else _vertical_native.height_above_orography_pressures
+        else native.height_above_orography_pressures
     )
 
     return pressure_func(
-        _flatten_hybrid_columns(temperature, request.hybrid_dim),
-        None if q is None else _flatten_hybrid_columns(q, request.hybrid_dim),
+        flatten_hybrid_columns(temperature, request.hybrid_dim),
+        None if q is None else flatten_hybrid_columns(q, request.hybrid_dim),
         request.ak,
         request.bk,
         ps_arr,
-        _flatten_surface_columns(orog),
+        flatten_surface_columns(orog),
         request.target_levels_m,
         constants=constants,
     )
-
-
-def _wrap_height_output(
-    template: xr.DataArray,
-    values: np.ndarray,
-    dims: tuple[str, ...],
-    levels: np.ndarray,
-    *,
-    target_name: str,
-    keep_attrs: bool,
-    constants=None,
-) -> xr.DataArray:
-    """Attach Python-side metadata after native height interpolation."""
-    coords = build_vertical_coords(template, dims, target_name, levels)
-    attrs = dict(template.attrs) if keep_attrs else {}
-    attrs["vertical_target"] = target_name
-    attrs["vertical_backend"] = "FULLPOS"
-    attrs["height_units"] = "FL" if target_name == "flight_level" else "m"
-    if target_name == "flight_level":
-        attrs["flight_level_units"] = "hundreds of feet"
-    attrs["orography_geopotential_units"] = "m2 s-2"
-    attrs["vertical_native_path"] = "GPHPRE/GPGEO/FPPS + PPINIT/PPFLEV/PPQ-PPUV-PPT"
-    if keep_attrs:
-        attrs = append_history(
-            attrs,
-            format_history_with_constants(
-                f"fullpos vertical_interpolate target={target_name} levels={','.join(f'{x:g}' for x in levels)}",
-                constants,
-            ),
-        )
-    xr = import_xarray()
-    return xr.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)

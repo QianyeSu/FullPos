@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 
 _NATIVE_LIB_STEMS = (
@@ -92,6 +93,7 @@ def external_runtime_library_status() -> dict[str, str | None]:
 
 _ADDED_RUNTIME_DIRS: set[str] = set()
 _DLL_DIR_HANDLES: list[object] = []
+_NATIVE_MODULE: Any = None
 
 
 def add_native_runtime_dir() -> None:
@@ -105,6 +107,22 @@ def add_native_runtime_dir() -> None:
     if directory.exists():
         _DLL_DIR_HANDLES.append(os.add_dll_directory(key))
         _ADDED_RUNTIME_DIRS.add(key)
+
+
+def get_native_module() -> Any:
+    """Return the cached ``fullpos._fullpos_rs`` native extension module."""
+    global _NATIVE_MODULE
+    if _NATIVE_MODULE is None:
+        add_native_runtime_dir()
+        from . import _fullpos_rs
+
+        _NATIVE_MODULE = _fullpos_rs
+    return _NATIVE_MODULE
+
+
+def load_native_fn(name: str) -> Any:
+    """Load and return the named symbol from ``fullpos._fullpos_rs``."""
+    return getattr(get_native_module(), name)
 
 
 def native_runtime_info() -> dict:

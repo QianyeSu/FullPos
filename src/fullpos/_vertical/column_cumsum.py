@@ -4,6 +4,7 @@ zero-3D cross-chunk ``StreamingColumnCumsumAccumulator``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -15,33 +16,35 @@ from .._resource_budget import (
     resolve_planner_policy_dict,
     scoped_threads,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import import_xarray, is_dataarray, is_xarray
 from ..metadata import append_history
+from ..native import load_native_fn
+from ._stream_dispatch import (
+    _prod,
+    leading_chunk_selections,
+    resolve_vertical_dataset_selection,
+    slice_aligned,
+    view_da_strided_3d,
+    view_nd_strided_3d,
+)
 from .column_integral import (
-    _VERTICAL_DIM_CANDIDATES,
-    _align_da_pressure,
+    _align_ds_var_aux,
     _auto_lead_chunks_for_budget,
     _build_coord_kwargs_for_selection,
     _build_shared_ds_coords,
     _clean_surface_attrs,
-    _coefficients_from_grib_pv,
-    _detect_vertical_dim,
+    _finalize_vertical_dataset,
     _flatten_surface,
     _iter_adaptive_vertical_ranges,
-    _leading_chunk_selections,
-    _native_col_fn,
     _normalize_da_surface_field,
     _parse_hybrid_coeffs,
     _prepare_surface_field,
-    _prod,
     _resolve_coord_kwargs,
+    _resolve_da_coord_mode,
     _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
-    _resolve_da_coord_mode,
-    _select_hybrid_subset,
-    _slice_aligned,
-    _view_da_strided_3d,
-    _view_nd_strided_3d,
+    _resolve_work_dtype,
+    _validate_nd_axis,
 )
 from .constants import (
     ThermodynamicConstantsLike,
@@ -106,6 +109,38 @@ def _build_cumsum_da_coords(
     return dims, coords
 
 
+def _stream_cumsum_chunks(
+    acc: Any,
+    *,
+    nlev: int,
+    out_nlev: int,
+    v_axis: int,
+    direction: str,
+    out_view: np.ndarray,
+    fetch_chunk: Callable[[int, int], Any],
+    explicit_chunk_levels: int | None = None,
+    storage_chunk_levels: int | None = None,
+) -> None:
+    v_cursor = 0 if direction == "top_down" else out_nlev
+    for k_start, k_stop in _iter_adaptive_vertical_ranges(
+        acc,
+        nlev=nlev,
+        direction=direction,
+        explicit_chunk_levels=explicit_chunk_levels,
+        storage_chunk_levels=storage_chunk_levels,
+    ):
+        piece = acc.update(fetch_chunk(k_start, k_stop), k_start=k_start, k_stop=k_stop)
+        p_len = int(piece.shape[v_axis])
+        if direction == "top_down":
+            v_slice = slice(v_cursor, v_cursor + p_len)
+            v_cursor += p_len
+        else:
+            v_slice = slice(v_cursor - p_len, v_cursor)
+            v_cursor -= p_len
+        out_sl = tuple(v_slice if i == v_axis else slice(None) for i in range(out_view.ndim))
+        np.copyto(out_view[out_sl], piece)
+
+
 def _run_column_cumsum_da_values(
     da: xr.DataArray,
     *,
@@ -129,7 +164,7 @@ def _run_column_cumsum_da_values(
     history_entry: str,
     constants=None,
 ) -> tuple[tuple[str, ...], np.ndarray, dict[str, Any]]:
-    out_dtype = np.dtype(np.float32) if da.dtype == np.float32 else np.dtype(np.float64)
+    out_dtype = _resolve_work_dtype(da)
     nlev = da.sizes[vertical_dim]
     out_nlev = nlev + 1 if level_location == "half" else nlev
     out_vdim = vertical_dim if level_location == "full" else f"{vertical_dim}_half"
@@ -151,19 +186,19 @@ def _run_column_cumsum_da_values(
         lead_chunks = _auto_lead_chunks_for_budget(
             da, vdim=vertical_dim, n_3d_fields=1, include_output_3d=True
         )
-    selections = list(_leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks))
+    selections = list(leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks))
     single_chunk = len(selections) == 1
     out_values = np.empty(out_shape, dtype=out_dtype) if (can_stream or not single_chunk) else None
 
-    fn = _native_col_fn("column_cumsum")
+    fn = load_native_fn("column_cumsum")
     for selection in selections:
         block = da.isel(selection) if selection else da
         if can_stream:
             assert out_values is not None
             block_v_axis = block.dims.index(vertical_dim)
-            ps_sel = _slice_aligned(ps, selection)
-            pt_sel = _slice_aligned(pt_da, selection)
-            pb_sel = _slice_aligned(pb_da, selection)
+            ps_sel = slice_aligned(ps, selection)
+            pt_sel = slice_aligned(pt_da, selection)
+            pb_sel = slice_aligned(pb_da, selection)
             acc_coord_kw: dict[str, Any]
             if coord_mode == "hybrid":
                 acc_coord_kw = {"hybrid_coefficients": (ak, bk)}
@@ -190,35 +225,27 @@ def _run_column_cumsum_da_values(
                 if single_chunk
                 else out_values[tuple(slice(None) if d == out_vdim else selection.get(d, slice(None)) for d in out_dims)]
             )
-            v_cursor = 0 if direction == "top_down" else out_nlev
-            for k_start, k_stop in _iter_adaptive_vertical_ranges(
+            def _fetch_da_chunk(ks: int, ke: int, blk: xr.DataArray = block) -> xr.DataArray:
+                return blk.isel({vertical_dim: slice(ks, ke)})
+
+            _stream_cumsum_chunks(
                 acc,
                 nlev=int(block.sizes[vertical_dim]),
+                out_nlev=out_nlev,
+                v_axis=block_v_axis,
                 direction=direction,
+                out_view=out_view,
+                fetch_chunk=_fetch_da_chunk,
                 explicit_chunk_levels=v_chunk_explicit,
                 storage_chunk_levels=storage_chunk_levels,
-            ):
-                sub_block = block.isel({vertical_dim: slice(k_start, k_stop)})
-                piece = acc.update(sub_block, k_start=k_start, k_stop=k_stop)
-                p_len = int(piece.shape[block_v_axis])
-                if direction == "top_down":
-                    v_slice = slice(v_cursor, v_cursor + p_len)
-                    v_cursor += p_len
-                else:
-                    v_slice = slice(v_cursor - p_len, v_cursor)
-                    v_cursor -= p_len
-                out_sl = tuple(
-                    v_slice if i == block_v_axis else slice(None)
-                    for i in range(out_view.ndim)
-                )
-                np.copyto(out_view[out_sl], piece)
+            )
             continue
-        vals_3d, outer_shape, inner_shape = _view_da_strided_3d(block, vertical_dim, out_dtype)
+        vals_3d, outer_shape, inner_shape = view_da_strided_3d(block, vertical_dim, out_dtype)
         coord_kw = _build_coord_kwargs_for_selection(
             coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
         )
-        pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
-        pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
+        pt_arg = _flatten_surface(slice_aligned(pt_da, selection))
+        pb_arg = _flatten_surface(slice_aligned(pb_da, selection))
         native = fn(
             vals_3d,
             **coord_kw,
@@ -330,49 +357,13 @@ def _column_cumsum_impl(
 
     if is_xarray(values):
         xr_mod = import_xarray()
-        is_ds = is_dataset(values)
-        if is_ds:
-            if variables is None:
-                if vertical_dim is not None:
-                    selected = tuple(
-                        str(n) for n, da in values.data_vars.items() if vertical_dim in da.dims
-                    )
-                else:
-                    selected = tuple(
-                        str(n)
-                        for n, da in values.data_vars.items()
-                        if any(c in da.dims for c in _VERTICAL_DIM_CANDIDATES)
-                    )
-                if not selected:
-                    raise ValueError(
-                        "Dataset contains no variables with a recognized vertical dimension; "
-                        "pass variables=... and/or vertical_dim=..."
-                    )
-            else:
-                selected = tuple(str(v) for v in variables)
-                missing = [v for v in selected if v not in values.data_vars]
-                if missing:
-                    raise KeyError(f"variables not found in dataset: {missing}")
-                if not selected:
-                    raise ValueError("variables must contain at least one variable name")
-            reference = values[selected[0]]
-        else:
-            selected = ()
-            assert is_dataarray(values)
-            reference = values
-
-        vdim = _detect_vertical_dim(reference, vertical_dim)
-        if is_ds:
-            for name in selected:
-                da = values[name]
-                if vdim not in da.dims:
-                    raise ValueError(
-                        f"dataset variable {name!r} does not contain vertical dimension {vdim!r}"
-                    )
-                if da.sizes[vdim] != reference.sizes[vdim]:
-                    raise ValueError(
-                        f"dataset variable {name!r} has {vdim}={da.sizes[vdim]}, expected {reference.sizes[vdim]}"
-                    )
+        is_ds, reference, selected, vdim = resolve_vertical_dataset_selection(
+            values,
+            vertical_dim=vertical_dim,
+            variables=variables,
+            exclude_aux=False,
+            match_any_vertical_candidate=True,
+        )
 
         coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             reference,
@@ -443,28 +434,8 @@ def _column_cumsum_impl(
         data_vars: dict[str, Any] = {}
         for name in selected:
             da = values[name]
-            da_ps = (
-                _normalize_da_surface_field(
-                    ps, da, vdim, "surface_pressure", xr_mod, allow_lnsp=False
-                )
-                if (ps is not None and da.dims != reference.dims)
-                else ps
-            )
-            da_p_obj = p_obj
-            if not p_1d and da.dims != reference.dims:
-                exp_n = da.sizes[vdim] + (1 if coord_mode == "p_half" else 0)
-                _, da_p_obj, _ = _align_da_pressure(
-                    p_obj, da, vdim, exp_n, "pressure", xr_mod
-                )
-            da_pt = (
-                _normalize_da_surface_field(pt_da, da, vdim, "p_top", xr_mod)
-                if (pt_da is not None and da.dims != reference.dims)
-                else pt_da
-            )
-            da_pb = (
-                _normalize_da_surface_field(pb_da, da, vdim, "p_bottom", xr_mod)
-                if (pb_da is not None and da.dims != reference.dims)
-                else pb_da
+            da_ps, da_p_obj, da_pt, da_pb = _align_ds_var_aux(
+                da, reference, vdim, coord_mode, ps, p_1d, p_obj, pt_da, pb_da, xr_mod
             )
             out_dims, out_arr, var_attrs = _run_column_cumsum_da_values(
                 da,
@@ -489,19 +460,18 @@ def _column_cumsum_impl(
                 constants=tc,
             )
             data_vars[name] = xr_mod.Variable(out_dims, out_arr, var_attrs)
-        ds_attrs = _clean_surface_attrs(values.attrs, keep_attrs=keep_attrs)
-        ds_attrs["vertical_backend"] = "FULLPOS"
-        if keep_attrs:
-            ds_attrs = append_history(ds_attrs, hist)
-        return xr_mod.Dataset(data_vars, coords=shared_coords, attrs=ds_attrs)
+        return _finalize_vertical_dataset(
+            xr_mod,
+            data_vars,
+            shared_coords,
+            values.attrs,
+            keep_attrs=keep_attrs,
+            history_entry=hist,
+        )
 
     arr = np.asarray(values)
-    if arr.ndim == 0:
-        raise ValueError("input array must be at least 1D")
-    norm_axis = axis + arr.ndim if axis < 0 else axis
-    if norm_axis < 0 or norm_axis >= arr.ndim:
-        raise ValueError(f"axis {axis} is out of bounds for array of dimension {arr.ndim}")
-    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    norm_axis = _validate_nd_axis(arr, axis)
+    work_dtype = _resolve_work_dtype(arr)
     should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
         arr.shape,
         axis=norm_axis,
@@ -530,7 +500,7 @@ def _column_cumsum_impl(
             constants=tc,
         )
 
-    vals_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
+    vals_3d, outer_shape, inner_shape, norm_axis = view_nd_strided_3d(arr, axis, work_dtype)
     nlev = vals_3d.shape[1]
     coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
         pressure=pressure,
@@ -544,7 +514,7 @@ def _column_cumsum_impl(
         norm_axis=norm_axis,
         nlev=nlev,
     )
-    out = _native_col_fn("column_cumsum")(
+    out = load_native_fn("column_cumsum")(
         vals_3d,
         **coord_kw,
         p_top=pt_arg,
@@ -651,24 +621,16 @@ def _stream_column_cumsum(
             constants=constants,
         )
         out_arr = np.empty(out_shape, dtype=work_dtype)
-        v_cursor = 0 if direction == "top_down" else out_nlev
-        for k_start, k_stop in _iter_adaptive_vertical_ranges(
+        _stream_cumsum_chunks(
             acc,
             nlev=nlev,
+            out_nlev=out_nlev,
+            v_axis=norm_axis,
             direction=direction,
+            out_view=out_arr,
+            fetch_chunk=lambda ks, ke: arr[(slice(None),) * norm_axis + (slice(ks, ke),)],
             explicit_chunk_levels=v_chunk_explicit,
-        ):
-            v_sl = (slice(None),) * norm_axis + (slice(k_start, k_stop),)
-            piece = acc.update(arr[v_sl], k_start=k_start, k_stop=k_stop)
-            p_len = int(piece.shape[norm_axis])
-            if direction == "top_down":
-                v_slice = slice(v_cursor, v_cursor + p_len)
-                v_cursor += p_len
-            else:
-                v_slice = slice(v_cursor - p_len, v_cursor)
-                v_cursor -= p_len
-            out_sl = tuple(v_slice if i == norm_axis else slice(None) for i in range(out_arr.ndim))
-            np.copyto(out_arr[out_sl], piece)
+        )
         return out_arr
 
     # N-D pressure/half_pressures: validate once, then chunk along non-vertical dims.
@@ -696,46 +658,20 @@ def _stream_column_cumsum(
 
     bytes_per_col = max(1, nlev * work_dtype.itemsize * 3)
     slices = _iter_nd_non_vertical_slices(arr.shape, norm_axis, bytes_per_col)
-    if len(slices) == 1:
-        vals_3d, _, _, _ = _view_nd_strided_3d(arr, norm_axis, work_dtype)
-        coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
-            pressure=pressure,
-            half_pressures=half_pressures,
-            hybrid_coefficients=None,
-            surface_pressure=surface_pressure,
-            p_top=p_top,
-            p_bottom=p_bottom,
-            outer_shape=outer_shape,
-            inner_shape=inner_shape,
-            norm_axis=norm_axis,
-            nlev=nlev,
-        )
-        out = _native_col_fn("column_cumsum")(
-            vals_3d,
-            **coord_kw,
-            p_top=pt_arg,
-            p_bottom=pb_arg,
-            direction=direction,
-            level_location=level_location,
-            divide_by_g=bool(divide_by_g),
-            skipna=bool(skipna),
-            constants=constants,
-        )
-        return np.asarray(out).reshape(out_shape)
-
-    out_arr = np.empty(out_shape, dtype=work_dtype)
-    fn = _native_col_fn("column_cumsum")
+    single_slice = len(slices) == 1
+    out_nd: np.ndarray | None = None if single_slice else np.empty(out_shape, dtype=work_dtype)
+    fn = load_native_fn("column_cumsum")
     for sl_nd in slices:
-        sub = arr[sl_nd]
-        sub_3d, s_outer, s_inner, _ = _view_nd_strided_3d(sub, norm_axis, work_dtype)
-        p_sub = p_arr[sl_nd]
+        sub = arr if single_slice else arr[sl_nd]
+        sub_3d, s_outer, s_inner, _ = view_nd_strided_3d(sub, norm_axis, work_dtype)
+        p_sub = p_arr if single_slice else p_arr[sl_nd]
         coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=None if is_half else p_sub,
             half_pressures=p_sub if is_half else None,
             hybrid_coefficients=None,
-            surface_pressure=_slice_surf(surface_pressure, sl_nd, "surface_pressure"),
-            p_top=_slice_surf(p_top, sl_nd, "p_top"),
-            p_bottom=_slice_surf(p_bottom, sl_nd, "p_bottom"),
+            surface_pressure=surface_pressure if single_slice else _slice_surf(surface_pressure, sl_nd, "surface_pressure"),
+            p_top=p_top if single_slice else _slice_surf(p_top, sl_nd, "p_top"),
+            p_bottom=p_bottom if single_slice else _slice_surf(p_bottom, sl_nd, "p_bottom"),
             outer_shape=s_outer,
             inner_shape=s_inner,
             norm_axis=norm_axis,
@@ -752,8 +688,12 @@ def _stream_column_cumsum(
             skipna=bool(skipna),
             constants=constants,
         )
-        out_arr[sl_nd] = np.asarray(native).reshape(s_outer + (out_nlev,) + s_inner)
-    return out_arr
+        reshaped = np.asarray(native).reshape(s_outer + (out_nlev,) + s_inner)
+        if out_nd is None:
+            return reshaped
+        out_nd[sl_nd] = reshaped
+    assert out_nd is not None
+    return out_nd
 
 
 class StreamingColumnCumsumAccumulator:
@@ -862,7 +802,7 @@ class StreamingColumnCumsumAccumulator:
             p_arr = np.ascontiguousarray(p_raw, dtype=np.float64)
             coord_kw = {"p_full": p_arr, "ps": ps_arg}
 
-        rs_cls = _native_col_fn("StreamingColumnCumsumAccumulator")
+        rs_cls = load_native_fn("StreamingColumnCumsumAccumulator")
         self._native = rs_cls(
             self._n_outer,
             self._nlev,
