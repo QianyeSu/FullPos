@@ -21,6 +21,7 @@ use rayon::prelude::*;
 
 use crate::column_integral::ZeroAllocFloat;
 use crate::pp_chain::should_parallelize;
+pub(crate) use crate::stream_state::{fmax_fast, fmin_fast};
 
 /// Conservative vertical remapping reconstruction scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,32 +366,31 @@ impl<T: FullposFloat, P: FullposFloat> StridedTileBufs<T, P> {
     }
 }
 
-/// Load a half-level pressure slice of length `n + 1` into `dst` in strictly ascending order.
-///
-/// Returns `Ok(reversed)` where `reversed == true` indicates the input was strictly descending
-/// (bottom-to-top) and has been reversed into ascending (top-to-bottom) order.
-fn load_ordered_half_levels<P: FullposFloat>(
-    src: &[P],
+/// Load `len >= 2` half-level pressures produced by `get(k)` into `dst` in strictly ascending order.
+#[inline(always)]
+fn load_monotonic_half_levels(
+    len: usize,
+    get: impl Fn(usize) -> f64,
     dst: &mut [f64],
     label: &str,
+    kind: &str,
 ) -> Result<bool> {
-    let len = src.len();
     debug_assert!(len >= 2 && dst.len() == len);
-    let first = src[0].to_f64();
-    let last = src[len - 1].to_f64();
+    let first = get(0);
+    let last = get(len - 1);
     if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
         return Err(FullposError::InvalidArgument(format!(
-            "{label}: half-level pressures must be finite and non-negative"
+            "{label}: {kind} must be finite and non-negative"
         )));
     }
     if last > first {
         dst[0] = first;
         let mut prev = first;
         for k in 1..len {
-            let v = src[k].to_f64();
+            let v = get(k);
             if !v.is_finite() || v <= prev {
                 return Err(FullposError::InvalidArgument(format!(
-                    "{label}: half-level pressures must be strictly monotonic (failed at index {k}: {prev} -> {v})"
+                    "{label}: {kind} must be strictly monotonic (failed at index {k}: {prev} -> {v})"
                 )));
             }
             dst[k] = v;
@@ -401,10 +401,10 @@ fn load_ordered_half_levels<P: FullposFloat>(
         dst[len - 1] = first;
         let mut prev = first;
         for k in 1..len {
-            let v = src[k].to_f64();
+            let v = get(k);
             if !v.is_finite() || v < 0.0 || v >= prev {
                 return Err(FullposError::InvalidArgument(format!(
-                    "{label}: half-level pressures must be strictly monotonic (failed at index {k}: {prev} -> {v})"
+                    "{label}: {kind} must be strictly monotonic (failed at index {k}: {prev} -> {v})"
                 )));
             }
             dst[len - 1 - k] = v;
@@ -413,12 +413,32 @@ fn load_ordered_half_levels<P: FullposFloat>(
         Ok(true)
     } else {
         Err(FullposError::InvalidArgument(format!(
-            "{label}: half-level pressures must be strictly monotonic (endpoints equal: {first})"
+            "{label}: {kind} must be strictly monotonic (endpoints equal: {first})"
         )))
     }
 }
 
+/// Load a half-level pressure slice of length `n + 1` into `dst` in strictly ascending order.
+///
+/// Returns `Ok(reversed)` where `reversed == true` indicates the input was strictly descending
+/// (bottom-to-top) and has been reversed into ascending (top-to-bottom) order.
+#[inline]
+fn load_ordered_half_levels<P: FullposFloat>(
+    src: &[P],
+    dst: &mut [f64],
+    label: &str,
+) -> Result<bool> {
+    load_monotonic_half_levels(
+        src.len(),
+        |k| src[k].to_f64(),
+        dst,
+        label,
+        "half-level pressures",
+    )
+}
+
 /// Checked hybrid half-level evaluation at a single surface pressure `ps`.
+#[inline]
 fn fill_hybrid_half_levels_checked(
     ak: &[f64],
     bk: &[f64],
@@ -426,48 +446,14 @@ fn fill_hybrid_half_levels_checked(
     dst: &mut [f64],
     label: &str,
 ) -> Result<bool> {
-    let len = ak.len();
-    debug_assert!(len >= 2 && bk.len() == len && dst.len() == len);
-    let first = ak[0] + bk[0] * ps;
-    let last = ak[len - 1] + bk[len - 1] * ps;
-    if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "{label}: hybrid half-level pressures must be finite and non-negative"
-        )));
-    }
-    if last > first {
-        dst[0] = first;
-        let mut prev = first;
-        for k in 1..len {
-            let v = ak[k] + bk[k] * ps;
-            if !v.is_finite() || v <= prev {
-                return Err(FullposError::InvalidArgument(format!(
-                    "{label}: hybrid half-level pressures must be strictly monotonic (failed at index {k}: {prev} -> {v})"
-                )));
-            }
-            dst[k] = v;
-            prev = v;
-        }
-        Ok(false)
-    } else if last < first {
-        dst[len - 1] = first;
-        let mut prev = first;
-        for k in 1..len {
-            let v = ak[k] + bk[k] * ps;
-            if !v.is_finite() || v < 0.0 || v >= prev {
-                return Err(FullposError::InvalidArgument(format!(
-                    "{label}: hybrid half-level pressures must be strictly monotonic (failed at index {k}: {prev} -> {v})"
-                )));
-            }
-            dst[len - 1 - k] = v;
-            prev = v;
-        }
-        Ok(true)
-    } else {
-        Err(FullposError::InvalidArgument(format!(
-            "{label}: hybrid half-level pressures must be strictly monotonic (endpoints equal: {first})"
-        )))
-    }
+    debug_assert_eq!(ak.len(), bk.len());
+    load_monotonic_half_levels(
+        ak.len(),
+        |k| ak[k] + bk[k] * ps,
+        dst,
+        label,
+        "hybrid half-level pressures",
+    )
 }
 
 /// Validate hybrid `(ak, bk)` over the entire surface-pressure interval `[ps_min, ps_max]` in
@@ -509,31 +495,24 @@ fn fill_hybrid_half_levels_fast(ak: &[f64], bk: &[f64], ps: f64, dst: &mut [f64]
     }
 }
 
-/// Branchless single-instruction `minsd`/`minpd` for guaranteed-finite `f64` operands
-/// (avoids Rust's IEEE `minNum` NaN branches and `clamp` panic checks in hot finite loops).
-#[inline(always)]
-pub(crate) fn fmin_fast(a: f64, b: f64) -> f64 {
-    if a < b {
-        a
-    } else {
-        b
-    }
-}
-
-/// Branchless single-instruction `maxsd`/`maxpd` for guaranteed-finite `f64` operands.
-#[inline(always)]
-pub(crate) fn fmax_fast(a: f64, b: f64) -> f64 {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
-
 /// Branchless clamp for guaranteed-finite `f64` operands with `lo <= hi`.
 #[inline(always)]
 pub(crate) fn fclamp_fast(v: f64, lo: f64, hi: f64) -> f64 {
     fmin_fast(fmax_fast(v, lo), hi)
+}
+
+/// Branchless Colella–Woodward (1984 Eq. 1.8) monotone slope limiter given raw slope `dq`
+/// and one-sided differences `dq_m = q_c - q_m`, `dq_p = q_p - q_c`.
+#[inline(always)]
+pub(crate) fn cw_limit_slope(dq: f64, dq_m: f64, dq_p: f64) -> f64 {
+    let same_sign = (dq_p > 0.0 && dq_m > 0.0) || (dq_p < 0.0 && dq_m < 0.0);
+    let limit = 2.0 * fmin_fast(dq_m.abs(), dq_p.abs());
+    let limited = fmin_fast(dq.abs(), limit).copysign(dq);
+    if same_sign {
+        limited
+    } else {
+        0.0
+    }
 }
 
 /// Colella–Woodward (1984 Eqs. 1.7–1.8) monotone slope on non-uniform cell thicknesses
@@ -550,6 +529,15 @@ pub(crate) fn cw_monotone_slope(hm: f64, hc: f64, hp: f64, qm: f64, qc: f64, qp:
         * (((2.0 * hm + hc) / (hc + hp)) * dq_p + ((hc + 2.0 * hp) / (hm + hc)) * dq_m);
     let limit = 2.0 * fmin_fast(dq_m.abs(), dq_p.abs());
     fmin_fast(dq.abs(), limit).copysign(dq)
+}
+
+/// Colella–Woodward (1984 Eqs. 1.7–1.8) monotone slope at index `k` of a local `(dp, q)` window.
+#[inline]
+pub(crate) fn cw_slope_at(dp: &[f64], q: &[f64], k: usize) -> f64 {
+    if k == 0 || k + 1 >= dp.len() {
+        return 0.0;
+    }
+    cw_monotone_slope(dp[k - 1], dp[k], dp[k + 1], q[k - 1], q[k], q[k + 1])
 }
 
 /// Colella–Woodward (1984) bounded near-top 3-cell interface `edge[1]`.
@@ -599,6 +587,38 @@ pub(crate) fn cw_interior_edge(
     fclamp_fast(val, fmin_fast(qk, qkp1), fmax_fast(qk, qkp1))
 }
 
+/// Reconstruct the right-hand CW84 interface value of cell `k` in a local `(dp, q)` window,
+/// dispatching boundary, near-top, near-bottom, and 4-cell interior formulas consistently.
+#[inline]
+pub(crate) fn cw_edge_right(
+    dp: &[f64],
+    q: &[f64],
+    k: usize,
+    is_first_total: bool,
+    is_last_total: bool,
+) -> f64 {
+    let n = dp.len();
+    if is_last_total || k + 1 >= n {
+        return q[k];
+    }
+    if is_first_total || k == 0 {
+        return cw_near_top_edge(dp[0], dp[1], q[0], q[1], cw_slope_at(dp, q, 1));
+    }
+    if k + 2 == n {
+        return cw_near_bottom_edge(dp[k], dp[k + 1], q[k], q[k + 1], cw_slope_at(dp, q, k));
+    }
+    cw_interior_edge(
+        dp[k - 1],
+        dp[k],
+        dp[k + 1],
+        dp[k + 2],
+        q[k],
+        q[k + 1],
+        cw_slope_at(dp, q, k),
+        cw_slope_at(dp, q, k + 1),
+    )
+}
+
 /// Reconstruct non-uniform-grid PPM monotone slopes and 4th-order cubic interface edges
 /// (Colella & Woodward 1984 Eqs. 1.6–1.8) using **2 contiguous auto-vectorizable passes**
 /// (2 divisions/level total instead of 3, zero `h_pair`/`inv_h_pair` scratch arrays, zero
@@ -644,13 +664,10 @@ fn reconstruct_ppm_segment(dp: &[f64], q: &[f64], delta_m: &mut [f64], edge: &mu
             let h3 = h_left + hp;
             let dq_p = q[k + 1] - q[k];
             let dq_m = q[k] - q[k - 1];
-            let same_sign = (dq_p > 0.0 && dq_m > 0.0) || (dq_p < 0.0 && dq_m < 0.0);
             let inv_d = hc / (h3 * h_left * h_right);
             let dq = ((2.0 * hm + hc) * h_left * inv_d) * dq_p
                 + ((hc + 2.0 * hp) * h_right * inv_d) * dq_m;
-            let limit = 2.0 * fmin_fast(dq_m.abs(), dq_p.abs());
-            let limited = fmin_fast(dq.abs(), limit).copysign(dq);
-            delta_m[k] = if same_sign { limited } else { 0.0 };
+            delta_m[k] = cw_limit_slope(dq, dq_m, dq_p);
         }
     } else {
         for k in 1..n - 1 {
@@ -741,11 +758,8 @@ fn reconstruct_ppm_precomputed(
     for k in 1..n - 1 {
         let dq_p = q[k + 1] - q[k];
         let dq_m = q[k] - q[k - 1];
-        let same_sign = (dq_p > 0.0 && dq_m > 0.0) || (dq_p < 0.0 && dq_m < 0.0);
         let dq = swp[k] * dq_p + swm[k] * dq_m;
-        let limit = 2.0 * fmin_fast(dq_m.abs(), dq_p.abs());
-        let limited = fmin_fast(dq.abs(), limit).copysign(dq);
-        delta_m[k] = if same_sign { limited } else { 0.0 };
+        delta_m[k] = cw_limit_slope(dq, dq_m, dq_p);
     }
 
     // Near-top interface edge[1] (0 divisions).
@@ -882,7 +896,6 @@ fn reconstruct_ppm_split_only_segment(
         for &k in &ppm.need_slope {
             let dq_p = q_s[k + 1] - q_s[k];
             let dq_m = q_s[k] - q_s[k - 1];
-            let same_sign = (dq_p > 0.0 && dq_m > 0.0) || (dq_p < 0.0 && dq_m < 0.0);
             let hm = p_s[k] - p_s[k - 1];
             let hc = p_s[k + 1] - p_s[k];
             let hp = p_s[k + 2] - p_s[k + 1];
@@ -897,26 +910,18 @@ fn reconstruct_ppm_split_only_segment(
             } else {
                 (hc / h3) * (((2.0 * hm + hc) / h_right) * dq_p + ((hc + 2.0 * hp) / h_left) * dq_m)
             };
-            let limit = 2.0 * fmin_fast(dq_m.abs(), dq_p.abs());
-            let limited = fmin_fast(dq.abs(), limit).copysign(dq);
-            ppm.delta_m[k] = if same_sign { limited } else { 0.0 };
+            ppm.delta_m[k] = cw_limit_slope(dq, dq_m, dq_p);
         }
     } else {
         for &k in &ppm.need_slope {
-            let dq_p = q_s[k + 1] - q_s[k];
-            let dq_m = q_s[k] - q_s[k - 1];
-            let same_sign = (dq_p > 0.0 && dq_m > 0.0) || (dq_p < 0.0 && dq_m < 0.0);
-            let hm = p_s[k] - p_s[k - 1];
-            let hc = p_s[k + 1] - p_s[k];
-            let hp = p_s[k + 2] - p_s[k + 1];
-            let h_left = p_s[k + 1] - p_s[k - 1];
-            let h_right = p_s[k + 2] - p_s[k];
-            let h3 = p_s[k + 2] - p_s[k - 1];
-            let dq = (hc / h3)
-                * (((2.0 * hm + hc) / h_right) * dq_p + ((hc + 2.0 * hp) / h_left) * dq_m);
-            let limit = 2.0 * fmin_fast(dq_m.abs(), dq_p.abs());
-            let limited = fmin_fast(dq.abs(), limit).copysign(dq);
-            ppm.delta_m[k] = if same_sign { limited } else { 0.0 };
+            ppm.delta_m[k] = cw_monotone_slope(
+                p_s[k] - p_s[k - 1],
+                p_s[k + 1] - p_s[k],
+                p_s[k + 2] - p_s[k + 1],
+                q_s[k - 1],
+                q_s[k],
+                q_s[k + 1],
+            );
         }
     }
 
@@ -924,30 +929,22 @@ fn reconstruct_ppm_split_only_segment(
     let mut lo = 0_usize;
     let mut hi = ppm.need_edge.len();
     if lo < hi && ppm.need_edge[lo] == s + 1 {
-        let h0 = p_s[s + 1] - p_s[s];
-        let h1 = p_s[s + 2] - p_s[s + 1];
-        let h01 = p_s[s + 2] - p_s[s];
-        let lin01 = (h1 / h01) * q_s[s] + (h0 / h01) * q_s[s + 1];
-        let e1_raw = (h1 / (2.0 * h0 + h1)) * lin01
-            + ((2.0 * h0) / (2.0 * h0 + h1)) * (q_s[s + 1] - 0.5 * ppm.delta_m[s + 1]);
-        ppm.edge[s + 1] = fclamp_fast(
-            e1_raw,
-            fmin_fast(q_s[s], q_s[s + 1]),
-            fmax_fast(q_s[s], q_s[s + 1]),
+        ppm.edge[s + 1] = cw_near_top_edge(
+            p_s[s + 1] - p_s[s],
+            p_s[s + 2] - p_s[s + 1],
+            q_s[s],
+            q_s[s + 1],
+            ppm.delta_m[s + 1],
         );
         lo += 1;
     }
     if lo < hi && ppm.need_edge[hi - 1] == e - 1 {
-        let hm2 = p_s[e - 1] - p_s[e - 2];
-        let hm1 = p_s[e] - p_s[e - 1];
-        let h_last = p_s[e] - p_s[e - 2];
-        let lin_last = (hm1 / h_last) * q_s[e - 2] + (hm2 / h_last) * q_s[e - 1];
-        let e_last_raw = (hm2 / (hm2 + 2.0 * hm1)) * lin_last
-            + ((2.0 * hm1) / (hm2 + 2.0 * hm1)) * (q_s[e - 2] + 0.5 * ppm.delta_m[e - 2]);
-        ppm.edge[e - 1] = fclamp_fast(
-            e_last_raw,
-            fmin_fast(q_s[e - 2], q_s[e - 1]),
-            fmax_fast(q_s[e - 2], q_s[e - 1]),
+        ppm.edge[e - 1] = cw_near_bottom_edge(
+            p_s[e - 1] - p_s[e - 2],
+            p_s[e] - p_s[e - 1],
+            q_s[e - 2],
+            q_s[e - 1],
+            ppm.delta_m[e - 2],
         );
         hi -= 1;
     }
@@ -970,52 +967,45 @@ fn reconstruct_ppm_split_only_segment(
             let prod4 = h_mid * d3;
             let qj = q_s[j];
             let qjp1 = q_s[j + 1];
-            let dq = qjp1 - qj;
-            let val = if prod4 > 1.0e-250 {
+            if prod4 > 1.0e-250 {
+                let dq = qjp1 - qj;
                 let inv4 = 1.0 / prod4;
                 let ratio_j = h_j * d3 * inv4;
                 let inv_prod = h_mid * inv4;
                 let t_left_h4 = h_left * d_right * inv_prod;
                 let t_right_h4 = h_right * d_left * inv_prod;
-                qj + ratio_j * dq
+                let val = qj
+                    + ratio_j * dq
                     + (2.0 * h_jp1 * ratio_j * (t_left_h4 - t_right_h4) * dq
                         - h_j * t_left_h4 * ppm.delta_m[j + 1]
-                        + h_jp1 * t_right_h4 * ppm.delta_m[j])
+                        + h_jp1 * t_right_h4 * ppm.delta_m[j]);
+                ppm.edge[idx] = fclamp_fast(val, fmin_fast(qj, qjp1), fmax_fast(qj, qjp1));
             } else {
-                let ratio_j = h_j / h_mid;
-                let a_l = h_left / d_left;
-                let a_r = h_right / d_right;
-                let u_l = a_l * (h_jp1 / h4);
-                let u_r = a_r * (h_jp1 / h4);
-                let v_l = a_l * (h_j / h4);
-                qj + (ratio_j + 2.0 * ratio_j * (u_l - u_r)) * dq - v_l * ppm.delta_m[j + 1]
-                    + u_r * ppm.delta_m[j]
-            };
-            ppm.edge[idx] = fclamp_fast(val, fmin_fast(qj, qjp1), fmax_fast(qj, qjp1));
+                ppm.edge[idx] = cw_interior_edge(
+                    p_s[j] - p_s[j - 1],
+                    h_j,
+                    h_jp1,
+                    p_s[j + 3] - p_s[j + 2],
+                    qj,
+                    qjp1,
+                    ppm.delta_m[j],
+                    ppm.delta_m[j + 1],
+                );
+            }
         }
     } else {
         for &idx in &ppm.need_edge[lo..hi] {
             let j = idx - 1;
-            let h_j = p_s[j + 1] - p_s[j];
-            let h_jp1 = p_s[j + 2] - p_s[j + 1];
-            let h_left = p_s[j + 1] - p_s[j - 1];
-            let h_mid = p_s[j + 2] - p_s[j];
-            let h_right = p_s[j + 3] - p_s[j + 1];
-            let h4 = p_s[j + 3] - p_s[j - 1];
-            let d_left = 2.0 * h_j + h_jp1;
-            let d_right = 2.0 * h_jp1 + h_j;
-            let ratio_j = h_j / h_mid;
-            let a_l = h_left / d_left;
-            let a_r = h_right / d_right;
-            let u_l = a_l * (h_jp1 / h4);
-            let u_r = a_r * (h_jp1 / h4);
-            let v_l = a_l * (h_j / h4);
-            let qj = q_s[j];
-            let qjp1 = q_s[j + 1];
-            let dq = qjp1 - qj;
-            let val = qj + (ratio_j + 2.0 * ratio_j * (u_l - u_r)) * dq - v_l * ppm.delta_m[j + 1]
-                + u_r * ppm.delta_m[j];
-            ppm.edge[idx] = fclamp_fast(val, fmin_fast(qj, qjp1), fmax_fast(qj, qjp1));
+            ppm.edge[idx] = cw_interior_edge(
+                p_s[j] - p_s[j - 1],
+                p_s[j + 1] - p_s[j],
+                p_s[j + 2] - p_s[j + 1],
+                p_s[j + 3] - p_s[j + 2],
+                q_s[j],
+                q_s[j + 1],
+                ppm.delta_m[j],
+                ppm.delta_m[j + 1],
+            );
         }
     }
 }
@@ -1757,115 +1747,227 @@ fn split_strided_output_tiles<T>(
     all_tiles
 }
 
-/// Strided zero-copy conservative remapping for C-contiguous `(n_outer, nlev, n_inner)` arrays
-/// between explicit half-level pressure interfaces `p_half_src` and `p_half_tgt`.
-#[allow(clippy::too_many_arguments, private_bounds)]
-pub fn conservative_remap_pressures_strided<T: ZeroAllocFloat, P: FullposFloat>(
+enum RemapSrcGrid<'a, P: FullposFloat> {
+    Shared1D {
+        p_asc: Vec<f64>,
+        reversed: bool,
+        geom: Option<PpmGridGeom>,
+    },
+    PerColPressures {
+        p_half: &'a [P],
+    },
+    Hybrid {
+        ak: &'a [f64],
+        bk: &'a [f64],
+        ps: &'a [f64],
+        reversed: bool,
+    },
+}
+
+enum RemapTgtGrid<'a, P: FullposFloat> {
+    Shared1D {
+        p_asc: Vec<f64>,
+        reversed: bool,
+    },
+    PerColPressures {
+        p_half: &'a [P],
+    },
+    Hybrid {
+        ak: &'a [f64],
+        bk: &'a [f64],
+        ps: &'a [f64],
+        reversed: bool,
+    },
+}
+
+fn validate_pressure_grid_len<P: FullposFloat>(
+    p_half: &[P],
+    n: usize,
+    ncol: usize,
+    is_1d: bool,
+    label: &str,
+) -> Result<()> {
+    let expected = if is_1d { n + 1 } else { ncol * (n + 1) };
+    if p_half.len() != expected {
+        return Err(FullposError::DimensionMismatch {
+            expected: format!("{label} len {expected}"),
+            actual: p_half.len().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn prepare_src_pressure_grid<'a, P: FullposFloat>(
+    p_half_src: &'a [P],
+    nlev: usize,
+    ncol: usize,
+    src_is_1d: bool,
+    is_ppm: bool,
+) -> Result<RemapSrcGrid<'a, P>> {
+    validate_pressure_grid_len(p_half_src, nlev, ncol, src_is_1d, "p_half_src")?;
+    if src_is_1d {
+        let mut p_asc = vec![0.0_f64; nlev + 1];
+        let reversed = load_ordered_half_levels(p_half_src, &mut p_asc, "p_half_src")?;
+        let geom = if is_ppm {
+            Some(PpmGridGeom::new(&p_asc))
+        } else {
+            None
+        };
+        Ok(RemapSrcGrid::Shared1D {
+            p_asc,
+            reversed,
+            geom,
+        })
+    } else {
+        Ok(RemapSrcGrid::PerColPressures { p_half: p_half_src })
+    }
+}
+
+fn prepare_tgt_pressure_grid<'a, P: FullposFloat>(
+    p_half_tgt: &'a [P],
+    nout: usize,
+    ncol: usize,
+    tgt_is_1d: bool,
+) -> Result<RemapTgtGrid<'a, P>> {
+    validate_pressure_grid_len(p_half_tgt, nout, ncol, tgt_is_1d, "p_half_tgt")?;
+    if tgt_is_1d {
+        let mut p_asc = vec![0.0_f64; nout + 1];
+        let reversed = load_ordered_half_levels(p_half_tgt, &mut p_asc, "p_half_tgt")?;
+        Ok(RemapTgtGrid::Shared1D { p_asc, reversed })
+    } else {
+        Ok(RemapTgtGrid::PerColPressures { p_half: p_half_tgt })
+    }
+}
+
+#[inline(always)]
+fn resolve_src_levels<'b, P: FullposFloat>(
+    src: &'b RemapSrcGrid<'_, P>,
+    j: usize,
+    nlev: usize,
+    tile_row: Option<&[P]>,
+    scratch_p: &'b mut [f64],
+) -> Result<(&'b [f64], bool)> {
+    match src {
+        RemapSrcGrid::Shared1D {
+            p_asc, reversed, ..
+        } => Ok((p_asc, *reversed)),
+        RemapSrcGrid::PerColPressures { p_half } => {
+            let row = tile_row.unwrap_or_else(|| &p_half[j * (nlev + 1)..(j + 1) * (nlev + 1)]);
+            let rev = load_ordered_half_levels(row, scratch_p, "p_half_src")?;
+            Ok((scratch_p, rev))
+        }
+        RemapSrcGrid::Hybrid {
+            ak,
+            bk,
+            ps,
+            reversed,
+        } => {
+            fill_hybrid_half_levels_fast(ak, bk, ps[j], scratch_p, *reversed);
+            Ok((scratch_p, *reversed))
+        }
+    }
+}
+
+#[inline(always)]
+fn resolve_tgt_levels<'b, P: FullposFloat>(
+    tgt: &'b RemapTgtGrid<'_, P>,
+    j: usize,
+    nout: usize,
+    tile_row: Option<&[P]>,
+    scratch_p: &'b mut [f64],
+) -> Result<(&'b [f64], bool)> {
+    match tgt {
+        RemapTgtGrid::Shared1D { p_asc, reversed } => Ok((p_asc, *reversed)),
+        RemapTgtGrid::PerColPressures { p_half } => {
+            let row = tile_row.unwrap_or_else(|| &p_half[j * (nout + 1)..(j + 1) * (nout + 1)]);
+            let rev = load_ordered_half_levels(row, scratch_p, "p_half_tgt")?;
+            Ok((scratch_p, rev))
+        }
+        RemapTgtGrid::Hybrid {
+            ak,
+            bk,
+            ps,
+            reversed,
+        } => {
+            fill_hybrid_half_levels_fast(ak, bk, ps[j], scratch_p, *reversed);
+            Ok((scratch_p, *reversed))
+        }
+    }
+}
+
+#[inline(always)]
+fn gather_strided_tile_2d<F: Copy>(
+    src: &[F],
+    dst: &mut [F],
+    n_levs: usize,
+    n_inner: usize,
+    o: usize,
+    col_start: usize,
+    tile_cols: usize,
+) {
+    let base = o * n_levs * n_inner + col_start;
+    for k in 0..n_levs {
+        let src_row = &src[base + k * n_inner..base + k * n_inner + tile_cols];
+        for lj in 0..tile_cols {
+            dst[lj * n_levs + k] = src_row[lj];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_conservative_remap_strided<T: ZeroAllocFloat, P: FullposFloat>(
     values: &[T],
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
-    p_half_src: &[P],
-    src_is_1d: bool,
-    p_half_tgt: &[P],
     nout: usize,
-    tgt_is_1d: bool,
+    ncol: usize,
+    src_grid: &RemapSrcGrid<'_, P>,
+    tgt_grid: &RemapTgtGrid<'_, P>,
     config: ConservativeRemapConfig,
 ) -> Result<Vec<T>> {
-    let ncol = validate_strided_dims(n_outer, nlev, n_inner, nout, values.len())?;
-
-    let expected_src_p = if src_is_1d {
-        nlev + 1
-    } else {
-        ncol * (nlev + 1)
+    let (src_is_1d, shared_geom, need_tile_ps) = match src_grid {
+        RemapSrcGrid::Shared1D { geom, .. } => (true, geom.as_ref(), false),
+        RemapSrcGrid::PerColPressures { .. } => (false, None, true),
+        RemapSrcGrid::Hybrid { .. } => (false, None, false),
     };
-    if p_half_src.len() != expected_src_p {
-        return Err(FullposError::DimensionMismatch {
-            expected: format!("p_half_src len {expected_src_p}"),
-            actual: p_half_src.len().to_string(),
-        });
-    }
-    let expected_tgt_p = if tgt_is_1d {
-        nout + 1
-    } else {
-        ncol * (nout + 1)
-    };
-    if p_half_tgt.len() != expected_tgt_p {
-        return Err(FullposError::DimensionMismatch {
-            expected: format!("p_half_tgt len {expected_tgt_p}"),
-            actual: p_half_tgt.len().to_string(),
-        });
-    }
-
-    let (shared_p_src, shared_src_rev) = if src_is_1d {
-        let mut buf = vec![0.0_f64; nlev + 1];
-        let rev = load_ordered_half_levels(p_half_src, &mut buf, "p_half_src")?;
-        (Some(buf), rev)
-    } else {
-        (None, false)
+    let (tgt_is_1d, need_tile_pt) = match tgt_grid {
+        RemapTgtGrid::Shared1D { .. } => (true, false),
+        RemapTgtGrid::PerColPressures { .. } => (false, true),
+        RemapTgtGrid::Hybrid { .. } => (false, false),
     };
 
-    let (shared_p_tgt, shared_tgt_rev) = if tgt_is_1d {
-        let mut buf = vec![0.0_f64; nout + 1];
-        let rev = load_ordered_half_levels(p_half_tgt, &mut buf, "p_half_tgt")?;
-        (Some(buf), rev)
-    } else {
-        (None, false)
-    };
-
-    let is_ppm = config.method == ConservativeRemapMethod::Ppm;
-    let shared_geom = if is_ppm {
-        shared_p_src.as_deref().map(PpmGridGeom::new)
-    } else {
-        None
-    };
     let ppm_mode = select_ppm_scratch_mode(config, src_is_1d, nlev, nout);
     let mut out = T::alloc_zeroed(ncol * nout);
 
     if n_inner == 1 {
-        let run_tile = |scratch: &mut TileScratch,
-                        col_start: usize,
-                        out_chunk: &mut [T]|
-         -> Result<()> {
-            let tile_cols = out_chunk.len() / nout;
-
-            for local_j in 0..tile_cols {
-                let j = col_start + local_j;
-                let (p_s, src_rev): (&[f64], bool) = match shared_p_src.as_deref() {
-                    Some(shared) => (shared, shared_src_rev),
-                    None => {
-                        let row = &p_half_src[j * (nlev + 1)..(j + 1) * (nlev + 1)];
-                        let rev = load_ordered_half_levels(row, &mut scratch.p_src, "p_half_src")?;
-                        (&scratch.p_src, rev)
-                    }
-                };
-                let (p_t, tgt_rev): (&[f64], bool) = match shared_p_tgt.as_deref() {
-                    Some(shared) => (shared, shared_tgt_rev),
-                    None => {
-                        let row = &p_half_tgt[j * (nout + 1)..(j + 1) * (nout + 1)];
-                        let rev = load_ordered_half_levels(row, &mut scratch.p_tgt, "p_half_tgt")?;
-                        (&scratch.p_tgt, rev)
-                    }
-                };
-
-                let raw_q = &values[j * nlev..(j + 1) * nlev];
-                let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-                remap_one_column(
-                    raw_q,
-                    src_rev,
-                    p_s,
-                    shared_geom.as_ref(),
-                    &mut scratch.q_src,
-                    &mut scratch.ppm,
-                    p_t,
-                    dst,
-                    &mut scratch.out_asc,
-                    tgt_rev,
-                    config,
-                );
-            }
-            Ok(())
-        };
+        let run_tile =
+            |scratch: &mut TileScratch, col_start: usize, out_chunk: &mut [T]| -> Result<()> {
+                let tile_cols = out_chunk.len() / nout;
+                for local_j in 0..tile_cols {
+                    let j = col_start + local_j;
+                    let (p_s, src_rev) =
+                        resolve_src_levels(src_grid, j, nlev, None, &mut scratch.p_src)?;
+                    let (p_t, tgt_rev) =
+                        resolve_tgt_levels(tgt_grid, j, nout, None, &mut scratch.p_tgt)?;
+                    let raw_q = &values[j * nlev..(j + 1) * nlev];
+                    let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+                    remap_one_column(
+                        raw_q,
+                        src_rev,
+                        p_s,
+                        shared_geom,
+                        &mut scratch.q_src,
+                        &mut scratch.ppm,
+                        p_t,
+                        dst,
+                        &mut scratch.out_asc,
+                        tgt_rev,
+                        config,
+                    );
+                }
+                Ok(())
+            };
 
         if should_parallelize(ncol * nlev.max(nout)) {
             let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
@@ -1891,60 +1993,39 @@ pub fn conservative_remap_pressures_strided<T: ZeroAllocFloat, P: FullposFloat>(
         let tile_q = &mut bufs.tile_q[..tile_cols * nlev];
         let tile_out = &mut bufs.tile_out[..tile_cols * nout];
 
-        // Stride-1 cache-coalesced gather of values and optional 3D half-level pressures.
-        let v_base = o * nlev * n_inner + col_start;
-        for k in 0..nlev {
-            let src_row = &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
-            for lj in 0..tile_cols {
-                tile_q[lj * nlev + k] = src_row[lj];
-            }
-        }
-        if !src_is_1d {
+        gather_strided_tile_2d(values, tile_q, nlev, n_inner, o, col_start, tile_cols);
+        if let RemapSrcGrid::PerColPressures { p_half } = src_grid {
             let tile_ps = &mut bufs.tile_ps[..tile_cols * (nlev + 1)];
-            let ps_base = o * (nlev + 1) * n_inner + col_start;
-            for k in 0..=nlev {
-                let row = &p_half_src[ps_base + k * n_inner..ps_base + k * n_inner + tile_cols];
-                for lj in 0..tile_cols {
-                    tile_ps[lj * (nlev + 1) + k] = row[lj];
-                }
-            }
+            gather_strided_tile_2d(p_half, tile_ps, nlev + 1, n_inner, o, col_start, tile_cols);
         }
-        if !tgt_is_1d {
+        if let RemapTgtGrid::PerColPressures { p_half } = tgt_grid {
             let tile_pt = &mut bufs.tile_pt[..tile_cols * (nout + 1)];
-            let pt_base = o * (nout + 1) * n_inner + col_start;
-            for m in 0..=nout {
-                let row = &p_half_tgt[pt_base + m * n_inner..pt_base + m * n_inner + tile_cols];
-                for lj in 0..tile_cols {
-                    tile_pt[lj * (nout + 1) + m] = row[lj];
-                }
-            }
+            gather_strided_tile_2d(p_half, tile_pt, nout + 1, n_inner, o, col_start, tile_cols);
         }
 
         let scratch = &mut bufs.scratch;
+        let col_base = o * n_inner + col_start;
         for lj in 0..tile_cols {
-            let (p_s, src_rev): (&[f64], bool) = match shared_p_src.as_deref() {
-                Some(shared) => (shared, shared_src_rev),
-                None => {
-                    let row = &bufs.tile_ps[lj * (nlev + 1)..(lj + 1) * (nlev + 1)];
-                    let rev = load_ordered_half_levels(row, &mut scratch.p_src, "p_half_src")?;
-                    (&scratch.p_src, rev)
-                }
+            let j = col_base + lj;
+            let ps_row = if need_tile_ps {
+                Some(&bufs.tile_ps[lj * (nlev + 1)..(lj + 1) * (nlev + 1)])
+            } else {
+                None
             };
-            let (p_t, tgt_rev): (&[f64], bool) = match shared_p_tgt.as_deref() {
-                Some(shared) => (shared, shared_tgt_rev),
-                None => {
-                    let row = &bufs.tile_pt[lj * (nout + 1)..(lj + 1) * (nout + 1)];
-                    let rev = load_ordered_half_levels(row, &mut scratch.p_tgt, "p_half_tgt")?;
-                    (&scratch.p_tgt, rev)
-                }
+            let pt_row = if need_tile_pt {
+                Some(&bufs.tile_pt[lj * (nout + 1)..(lj + 1) * (nout + 1)])
+            } else {
+                None
             };
+            let (p_s, src_rev) = resolve_src_levels(src_grid, j, nlev, ps_row, &mut scratch.p_src)?;
+            let (p_t, tgt_rev) = resolve_tgt_levels(tgt_grid, j, nout, pt_row, &mut scratch.p_tgt)?;
             let raw_q = &tile_q[lj * nlev..(lj + 1) * nlev];
             let dst = &mut tile_out[lj * nout..(lj + 1) * nout];
             remap_one_column(
                 raw_q,
                 src_rev,
                 p_s,
-                shared_geom.as_ref(),
+                shared_geom,
                 &mut scratch.q_src,
                 &mut scratch.ppm,
                 p_t,
@@ -1955,7 +2036,6 @@ pub fn conservative_remap_pressures_strided<T: ZeroAllocFloat, P: FullposFloat>(
             );
         }
 
-        // Stride-1 cache-coalesced scatter directly into C-contiguous (n_outer, nout, n_inner).
         for (m, dst_row) in out_rows.iter_mut().enumerate() {
             for lj in 0..tile_cols {
                 dst_row[lj] = tile_out[lj * nout + m];
@@ -1973,8 +2053,8 @@ pub fn conservative_remap_pressures_strided<T: ZeroAllocFloat, P: FullposFloat>(
                     ppm_mode,
                     !src_is_1d,
                     !tgt_is_1d,
-                    !src_is_1d,
-                    !tgt_is_1d,
+                    need_tile_ps,
+                    need_tile_pt,
                     strided_tile,
                 )
             },
@@ -1987,8 +2067,8 @@ pub fn conservative_remap_pressures_strided<T: ZeroAllocFloat, P: FullposFloat>(
             ppm_mode,
             !src_is_1d,
             !tgt_is_1d,
-            !src_is_1d,
-            !tgt_is_1d,
+            need_tile_ps,
+            need_tile_pt,
             strided_tile,
         );
         for tile in tiles {
@@ -1997,6 +2077,30 @@ pub fn conservative_remap_pressures_strided<T: ZeroAllocFloat, P: FullposFloat>(
     }
 
     Ok(out)
+}
+
+/// Strided zero-copy conservative remapping for C-contiguous `(n_outer, nlev, n_inner)` arrays
+/// between explicit half-level pressure interfaces `p_half_src` and `p_half_tgt`.
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn conservative_remap_pressures_strided<T: ZeroAllocFloat, P: FullposFloat>(
+    values: &[T],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    p_half_src: &[P],
+    src_is_1d: bool,
+    p_half_tgt: &[P],
+    nout: usize,
+    tgt_is_1d: bool,
+    config: ConservativeRemapConfig,
+) -> Result<Vec<T>> {
+    let ncol = validate_strided_dims(n_outer, nlev, n_inner, nout, values.len())?;
+    let is_ppm = config.method == ConservativeRemapMethod::Ppm;
+    let src_grid = prepare_src_pressure_grid(p_half_src, nlev, ncol, src_is_1d, is_ppm)?;
+    let tgt_grid = prepare_tgt_pressure_grid(p_half_tgt, nout, ncol, tgt_is_1d)?;
+    execute_conservative_remap_strided(
+        values, n_outer, nlev, n_inner, nout, ncol, &src_grid, &tgt_grid, config,
+    )
 }
 
 /// Conservatively remap column profiles `(ncol, nlev)` between explicit half-level pressure
@@ -2057,155 +2161,21 @@ pub fn conservative_remap_hybrid_to_hybrid_strided<T: ZeroAllocFloat>(
     let tgt_rev =
         validate_hybrid_over_ps_range(ak_tgt, bk_tgt, ps_t_min, ps_t_max, "target hybrid")?;
 
-    let ppm_mode = select_ppm_scratch_mode(config, false, nlev, nout);
-    let mut out = T::alloc_zeroed(ncol * nout);
-
-    if n_inner == 1 {
-        let run_tile = |scratch: &mut TileScratch, col_start: usize, out_chunk: &mut [T]| {
-            let tile_cols = out_chunk.len() / nout;
-
-            for local_j in 0..tile_cols {
-                let j = col_start + local_j;
-                fill_hybrid_half_levels_fast(
-                    ak_src,
-                    bk_src,
-                    ps_src[j],
-                    &mut scratch.p_src,
-                    src_rev,
-                );
-                fill_hybrid_half_levels_fast(
-                    ak_tgt,
-                    bk_tgt,
-                    ps_t_slice[j],
-                    &mut scratch.p_tgt,
-                    tgt_rev,
-                );
-
-                let raw_q = &values[j * nlev..(j + 1) * nlev];
-                let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-                remap_one_column(
-                    raw_q,
-                    src_rev,
-                    &scratch.p_src,
-                    None,
-                    &mut scratch.q_src,
-                    &mut scratch.ppm,
-                    &scratch.p_tgt,
-                    dst,
-                    &mut scratch.out_asc,
-                    tgt_rev,
-                    config,
-                );
-            }
-        };
-
-        if should_parallelize(ncol * nlev.max(nout)) {
-            let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-            out.par_chunks_mut(vertical_tile * nout)
-                .enumerate()
-                .for_each_init(
-                    || TileScratch::new(nlev, nout, ppm_mode, true, true),
-                    |scratch, (tile_idx, chunk)| run_tile(scratch, tile_idx * vertical_tile, chunk),
-                );
-        } else {
-            let mut scratch = TileScratch::new(nlev, nout, ppm_mode, true, true);
-            run_tile(&mut scratch, 0, &mut out);
-        }
-        return Ok(out);
-    }
-
-    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-    let tiles = split_strided_output_tiles(&mut out, n_outer, nout, n_inner, strided_tile);
-    let run_strided_tile =
-        |bufs: &mut StridedTileBufs<T, f64>,
-         (o, col_start, mut out_rows): (usize, usize, Vec<&mut [T]>)| {
-            let tile_cols = out_rows[0].len();
-            let tile_q = &mut bufs.tile_q[..tile_cols * nlev];
-            let tile_out = &mut bufs.tile_out[..tile_cols * nout];
-
-            let v_base = o * nlev * n_inner + col_start;
-            for k in 0..nlev {
-                let src_row = &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
-                for lj in 0..tile_cols {
-                    tile_q[lj * nlev + k] = src_row[lj];
-                }
-            }
-
-            let scratch = &mut bufs.scratch;
-            let ps_base = o * n_inner + col_start;
-            for lj in 0..tile_cols {
-                let j = ps_base + lj;
-                fill_hybrid_half_levels_fast(
-                    ak_src,
-                    bk_src,
-                    ps_src[j],
-                    &mut scratch.p_src,
-                    src_rev,
-                );
-                fill_hybrid_half_levels_fast(
-                    ak_tgt,
-                    bk_tgt,
-                    ps_t_slice[j],
-                    &mut scratch.p_tgt,
-                    tgt_rev,
-                );
-                let raw_q = &tile_q[lj * nlev..(lj + 1) * nlev];
-                let dst = &mut tile_out[lj * nout..(lj + 1) * nout];
-                remap_one_column(
-                    raw_q,
-                    src_rev,
-                    &scratch.p_src,
-                    None,
-                    &mut scratch.q_src,
-                    &mut scratch.ppm,
-                    &scratch.p_tgt,
-                    dst,
-                    &mut scratch.out_asc,
-                    tgt_rev,
-                    config,
-                );
-            }
-
-            for (m, dst_row) in out_rows.iter_mut().enumerate() {
-                for lj in 0..tile_cols {
-                    dst_row[lj] = tile_out[lj * nout + m];
-                }
-            }
-        };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        tiles.into_par_iter().for_each_init(
-            || {
-                StridedTileBufs::<T, f64>::new(
-                    nlev,
-                    nout,
-                    ppm_mode,
-                    true,
-                    true,
-                    false,
-                    false,
-                    strided_tile,
-                )
-            },
-            run_strided_tile,
-        );
-    } else {
-        let mut bufs = StridedTileBufs::<T, f64>::new(
-            nlev,
-            nout,
-            ppm_mode,
-            true,
-            true,
-            false,
-            false,
-            strided_tile,
-        );
-        for tile in tiles {
-            run_strided_tile(&mut bufs, tile);
-        }
-    }
-
-    Ok(out)
+    let src_grid = RemapSrcGrid::<'_, f64>::Hybrid {
+        ak: ak_src,
+        bk: bk_src,
+        ps: ps_src,
+        reversed: src_rev,
+    };
+    let tgt_grid = RemapTgtGrid::<'_, f64>::Hybrid {
+        ak: ak_tgt,
+        bk: bk_tgt,
+        ps: ps_t_slice,
+        reversed: tgt_rev,
+    };
+    execute_conservative_remap_strided(
+        values, n_outer, nlev, n_inner, nout, ncol, &src_grid, &tgt_grid, config,
+    )
 }
 
 /// Conservatively remap hybrid model-level columns `(ak_src, bk_src, ps_src)` directly onto
@@ -2256,186 +2226,16 @@ pub fn conservative_remap_hybrid_to_pressures_strided<T: ZeroAllocFloat, P: Full
     let (ps_s_min, ps_s_max) = validate_surface_pressures(ps_src, ncol, "ps_src")?;
     let src_rev =
         validate_hybrid_over_ps_range(ak_src, bk_src, ps_s_min, ps_s_max, "source hybrid")?;
-
-    let expected_tgt_p = if tgt_is_1d {
-        nout + 1
-    } else {
-        ncol * (nout + 1)
+    let src_grid = RemapSrcGrid::Hybrid {
+        ak: ak_src,
+        bk: bk_src,
+        ps: ps_src,
+        reversed: src_rev,
     };
-    if p_half_tgt.len() != expected_tgt_p {
-        return Err(FullposError::DimensionMismatch {
-            expected: format!("p_half_tgt len {expected_tgt_p}"),
-            actual: p_half_tgt.len().to_string(),
-        });
-    }
-
-    let (shared_p_tgt, shared_tgt_rev) = if tgt_is_1d {
-        let mut buf = vec![0.0_f64; nout + 1];
-        let rev = load_ordered_half_levels(p_half_tgt, &mut buf, "p_half_tgt")?;
-        (Some(buf), rev)
-    } else {
-        (None, false)
-    };
-
-    let ppm_mode = select_ppm_scratch_mode(config, false, nlev, nout);
-    let mut out = T::alloc_zeroed(ncol * nout);
-
-    if n_inner == 1 {
-        let run_tile =
-            |scratch: &mut TileScratch, col_start: usize, out_chunk: &mut [T]| -> Result<()> {
-                let tile_cols = out_chunk.len() / nout;
-
-                for local_j in 0..tile_cols {
-                    let j = col_start + local_j;
-                    fill_hybrid_half_levels_fast(
-                        ak_src,
-                        bk_src,
-                        ps_src[j],
-                        &mut scratch.p_src,
-                        src_rev,
-                    );
-                    let (p_t, tgt_rev): (&[f64], bool) = match shared_p_tgt.as_deref() {
-                        Some(shared) => (shared, shared_tgt_rev),
-                        None => {
-                            let row = &p_half_tgt[j * (nout + 1)..(j + 1) * (nout + 1)];
-                            let rev =
-                                load_ordered_half_levels(row, &mut scratch.p_tgt, "p_half_tgt")?;
-                            (&scratch.p_tgt, rev)
-                        }
-                    };
-
-                    let raw_q = &values[j * nlev..(j + 1) * nlev];
-                    let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-                    remap_one_column(
-                        raw_q,
-                        src_rev,
-                        &scratch.p_src,
-                        None,
-                        &mut scratch.q_src,
-                        &mut scratch.ppm,
-                        p_t,
-                        dst,
-                        &mut scratch.out_asc,
-                        tgt_rev,
-                        config,
-                    );
-                }
-                Ok(())
-            };
-
-        if should_parallelize(ncol * nlev.max(nout)) {
-            let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-            out.par_chunks_mut(vertical_tile * nout)
-                .enumerate()
-                .try_for_each_init(
-                    || TileScratch::new(nlev, nout, ppm_mode, true, !tgt_is_1d),
-                    |scratch, (tile_idx, chunk)| run_tile(scratch, tile_idx * vertical_tile, chunk),
-                )?;
-        } else {
-            let mut scratch = TileScratch::new(nlev, nout, ppm_mode, true, !tgt_is_1d);
-            run_tile(&mut scratch, 0, &mut out)?;
-        }
-        return Ok(out);
-    }
-
-    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-    let tiles = split_strided_output_tiles(&mut out, n_outer, nout, n_inner, strided_tile);
-    let run_strided_tile = |bufs: &mut StridedTileBufs<T, P>,
-                            (o, col_start, mut out_rows): (usize, usize, Vec<&mut [T]>)|
-     -> Result<()> {
-        let tile_cols = out_rows[0].len();
-        let tile_q = &mut bufs.tile_q[..tile_cols * nlev];
-        let tile_out = &mut bufs.tile_out[..tile_cols * nout];
-
-        let v_base = o * nlev * n_inner + col_start;
-        for k in 0..nlev {
-            let src_row = &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
-            for lj in 0..tile_cols {
-                tile_q[lj * nlev + k] = src_row[lj];
-            }
-        }
-        if !tgt_is_1d {
-            let tile_pt = &mut bufs.tile_pt[..tile_cols * (nout + 1)];
-            let pt_base = o * (nout + 1) * n_inner + col_start;
-            for m in 0..=nout {
-                let row = &p_half_tgt[pt_base + m * n_inner..pt_base + m * n_inner + tile_cols];
-                for lj in 0..tile_cols {
-                    tile_pt[lj * (nout + 1) + m] = row[lj];
-                }
-            }
-        }
-
-        let scratch = &mut bufs.scratch;
-        let ps_base = o * n_inner + col_start;
-        for lj in 0..tile_cols {
-            let j = ps_base + lj;
-            fill_hybrid_half_levels_fast(ak_src, bk_src, ps_src[j], &mut scratch.p_src, src_rev);
-            let (p_t, tgt_rev): (&[f64], bool) = match shared_p_tgt.as_deref() {
-                Some(shared) => (shared, shared_tgt_rev),
-                None => {
-                    let row = &bufs.tile_pt[lj * (nout + 1)..(lj + 1) * (nout + 1)];
-                    let rev = load_ordered_half_levels(row, &mut scratch.p_tgt, "p_half_tgt")?;
-                    (&scratch.p_tgt, rev)
-                }
-            };
-            let raw_q = &tile_q[lj * nlev..(lj + 1) * nlev];
-            let dst = &mut tile_out[lj * nout..(lj + 1) * nout];
-            remap_one_column(
-                raw_q,
-                src_rev,
-                &scratch.p_src,
-                None,
-                &mut scratch.q_src,
-                &mut scratch.ppm,
-                p_t,
-                dst,
-                &mut scratch.out_asc,
-                tgt_rev,
-                config,
-            );
-        }
-
-        for (m, dst_row) in out_rows.iter_mut().enumerate() {
-            for lj in 0..tile_cols {
-                dst_row[lj] = tile_out[lj * nout + m];
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        tiles.into_par_iter().try_for_each_init(
-            || {
-                StridedTileBufs::<T, P>::new(
-                    nlev,
-                    nout,
-                    ppm_mode,
-                    true,
-                    !tgt_is_1d,
-                    false,
-                    !tgt_is_1d,
-                    strided_tile,
-                )
-            },
-            run_strided_tile,
-        )?;
-    } else {
-        let mut bufs = StridedTileBufs::<T, P>::new(
-            nlev,
-            nout,
-            ppm_mode,
-            true,
-            !tgt_is_1d,
-            false,
-            !tgt_is_1d,
-            strided_tile,
-        );
-        for tile in tiles {
-            run_strided_tile(&mut bufs, tile)?;
-        }
-    }
-
-    Ok(out)
+    let tgt_grid = prepare_tgt_pressure_grid(p_half_tgt, nout, ncol, tgt_is_1d)?;
+    execute_conservative_remap_strided(
+        values, n_outer, nlev, n_inner, nout, ncol, &src_grid, &tgt_grid, config,
+    )
 }
 
 /// Conservatively remap hybrid model-level columns `(ak_src, bk_src, ps_src)` directly onto
@@ -2481,196 +2281,20 @@ pub fn conservative_remap_pressures_to_hybrid_strided<T: ZeroAllocFloat, P: Full
 ) -> Result<Vec<T>> {
     let nout = validate_hybrid_coeffs_remap(ak_tgt, bk_tgt, "target hybrid")?;
     let ncol = validate_strided_dims(n_outer, nlev, n_inner, nout, values.len())?;
-
-    let expected_src_p = if src_is_1d {
-        nlev + 1
-    } else {
-        ncol * (nlev + 1)
-    };
-    if p_half_src.len() != expected_src_p {
-        return Err(FullposError::DimensionMismatch {
-            expected: format!("p_half_src len {expected_src_p}"),
-            actual: p_half_src.len().to_string(),
-        });
-    }
-
+    let is_ppm = config.method == ConservativeRemapMethod::Ppm;
+    let src_grid = prepare_src_pressure_grid(p_half_src, nlev, ncol, src_is_1d, is_ppm)?;
     let (ps_t_min, ps_t_max) = validate_surface_pressures(ps_tgt, ncol, "ps_tgt")?;
     let tgt_rev =
         validate_hybrid_over_ps_range(ak_tgt, bk_tgt, ps_t_min, ps_t_max, "target hybrid")?;
-
-    let (shared_p_src, shared_src_rev) = if src_is_1d {
-        let mut buf = vec![0.0_f64; nlev + 1];
-        let rev = load_ordered_half_levels(p_half_src, &mut buf, "p_half_src")?;
-        (Some(buf), rev)
-    } else {
-        (None, false)
+    let tgt_grid = RemapTgtGrid::Hybrid {
+        ak: ak_tgt,
+        bk: bk_tgt,
+        ps: ps_tgt,
+        reversed: tgt_rev,
     };
-
-    let is_ppm = config.method == ConservativeRemapMethod::Ppm;
-    let shared_geom = if is_ppm {
-        shared_p_src.as_deref().map(PpmGridGeom::new)
-    } else {
-        None
-    };
-    let ppm_mode = select_ppm_scratch_mode(config, src_is_1d, nlev, nout);
-    let mut out = T::alloc_zeroed(ncol * nout);
-
-    if n_inner == 1 {
-        let run_tile =
-            |scratch: &mut TileScratch, col_start: usize, out_chunk: &mut [T]| -> Result<()> {
-                let tile_cols = out_chunk.len() / nout;
-
-                for local_j in 0..tile_cols {
-                    let j = col_start + local_j;
-                    let (p_s, src_rev): (&[f64], bool) = match shared_p_src.as_deref() {
-                        Some(shared) => (shared, shared_src_rev),
-                        None => {
-                            let row = &p_half_src[j * (nlev + 1)..(j + 1) * (nlev + 1)];
-                            let rev =
-                                load_ordered_half_levels(row, &mut scratch.p_src, "p_half_src")?;
-                            (&scratch.p_src, rev)
-                        }
-                    };
-                    fill_hybrid_half_levels_fast(
-                        ak_tgt,
-                        bk_tgt,
-                        ps_tgt[j],
-                        &mut scratch.p_tgt,
-                        tgt_rev,
-                    );
-
-                    let raw_q = &values[j * nlev..(j + 1) * nlev];
-                    let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-                    remap_one_column(
-                        raw_q,
-                        src_rev,
-                        p_s,
-                        shared_geom.as_ref(),
-                        &mut scratch.q_src,
-                        &mut scratch.ppm,
-                        &scratch.p_tgt,
-                        dst,
-                        &mut scratch.out_asc,
-                        tgt_rev,
-                        config,
-                    );
-                }
-                Ok(())
-            };
-
-        if should_parallelize(ncol * nlev.max(nout)) {
-            let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-            out.par_chunks_mut(vertical_tile * nout)
-                .enumerate()
-                .try_for_each_init(
-                    || TileScratch::new(nlev, nout, ppm_mode, !src_is_1d, true),
-                    |scratch, (tile_idx, chunk)| run_tile(scratch, tile_idx * vertical_tile, chunk),
-                )?;
-        } else {
-            let mut scratch = TileScratch::new(nlev, nout, ppm_mode, !src_is_1d, true);
-            run_tile(&mut scratch, 0, &mut out)?;
-        }
-        return Ok(out);
-    }
-
-    let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
-    let tiles = split_strided_output_tiles(&mut out, n_outer, nout, n_inner, strided_tile);
-    let run_strided_tile = |bufs: &mut StridedTileBufs<T, P>,
-                            (o, col_start, mut out_rows): (usize, usize, Vec<&mut [T]>)|
-     -> Result<()> {
-        let tile_cols = out_rows[0].len();
-        let tile_q = &mut bufs.tile_q[..tile_cols * nlev];
-        let tile_out = &mut bufs.tile_out[..tile_cols * nout];
-
-        let v_base = o * nlev * n_inner + col_start;
-        for k in 0..nlev {
-            let src_row = &values[v_base + k * n_inner..v_base + k * n_inner + tile_cols];
-            for lj in 0..tile_cols {
-                tile_q[lj * nlev + k] = src_row[lj];
-            }
-        }
-        if !src_is_1d {
-            let tile_ps = &mut bufs.tile_ps[..tile_cols * (nlev + 1)];
-            let ps_base = o * (nlev + 1) * n_inner + col_start;
-            for k in 0..=nlev {
-                let row = &p_half_src[ps_base + k * n_inner..ps_base + k * n_inner + tile_cols];
-                for lj in 0..tile_cols {
-                    tile_ps[lj * (nlev + 1) + k] = row[lj];
-                }
-            }
-        }
-
-        let scratch = &mut bufs.scratch;
-        let ps_base = o * n_inner + col_start;
-        for lj in 0..tile_cols {
-            let j = ps_base + lj;
-            let (p_s, src_rev): (&[f64], bool) = match shared_p_src.as_deref() {
-                Some(shared) => (shared, shared_src_rev),
-                None => {
-                    let row = &bufs.tile_ps[lj * (nlev + 1)..(lj + 1) * (nlev + 1)];
-                    let rev = load_ordered_half_levels(row, &mut scratch.p_src, "p_half_src")?;
-                    (&scratch.p_src, rev)
-                }
-            };
-            fill_hybrid_half_levels_fast(ak_tgt, bk_tgt, ps_tgt[j], &mut scratch.p_tgt, tgt_rev);
-            let raw_q = &tile_q[lj * nlev..(lj + 1) * nlev];
-            let dst = &mut tile_out[lj * nout..(lj + 1) * nout];
-            remap_one_column(
-                raw_q,
-                src_rev,
-                p_s,
-                shared_geom.as_ref(),
-                &mut scratch.q_src,
-                &mut scratch.ppm,
-                &scratch.p_tgt,
-                dst,
-                &mut scratch.out_asc,
-                tgt_rev,
-                config,
-            );
-        }
-
-        for (m, dst_row) in out_rows.iter_mut().enumerate() {
-            for lj in 0..tile_cols {
-                dst_row[lj] = tile_out[lj * nout + m];
-            }
-        }
-        Ok(())
-    };
-
-    if should_parallelize(ncol * nlev.max(nout)) {
-        tiles.into_par_iter().try_for_each_init(
-            || {
-                StridedTileBufs::<T, P>::new(
-                    nlev,
-                    nout,
-                    ppm_mode,
-                    !src_is_1d,
-                    true,
-                    !src_is_1d,
-                    false,
-                    strided_tile,
-                )
-            },
-            run_strided_tile,
-        )?;
-    } else {
-        let mut bufs = StridedTileBufs::<T, P>::new(
-            nlev,
-            nout,
-            ppm_mode,
-            !src_is_1d,
-            true,
-            !src_is_1d,
-            false,
-            strided_tile,
-        );
-        for tile in tiles {
-            run_strided_tile(&mut bufs, tile)?;
-        }
-    }
-
-    Ok(out)
+    execute_conservative_remap_strided(
+        values, n_outer, nlev, n_inner, nout, ncol, &src_grid, &tgt_grid, config,
+    )
 }
 
 /// Conservatively remap explicit source pressure-layer columns `(ncol, nlev)` directly onto

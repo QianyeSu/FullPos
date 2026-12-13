@@ -24,7 +24,14 @@ use rayon::prelude::*;
 use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::fast_math::fast_ln_f64x4;
 use crate::pp_chain::should_parallelize;
-use crate::stream_state::eval_gphpre_layer_fast;
+use crate::stream_state::{
+    bound_get, bound_is_none, build_1d_full_pressures, build_1d_half_pressures,
+    compute_1d_scalar_weights, eval_gphpre_layer_fast, finalize_scalar, fmin_fast, layer_overlap,
+    prepare_hybrid_geom, prepare_hybrid_prefix, prepare_nd_full_col, prepare_nd_half_col,
+    resolve_col_bounds, validate_bound_pair, validate_coord_empty_full, validate_coord_empty_half,
+    validate_coord_empty_hybrid, validate_strided_dims, validate_surface_pressures, FloatSlice,
+    NdColStatus, NdPressureScratch, Row4Buf, RowBuf,
+};
 
 /// Concrete zero-initialized allocation and zero-copy `f64` slice view helper.
 ///
@@ -99,16 +106,12 @@ pub enum BoundSpec<'a> {
 impl BoundSpec<'_> {
     #[inline(always)]
     fn is_none(&self) -> bool {
-        matches!(self, Self::None)
+        bound_is_none(*self)
     }
 
     #[inline(always)]
     fn get(&self, col: usize) -> Option<f64> {
-        match self {
-            Self::None => None,
-            Self::Scalar(v) => Some(*v),
-            Self::PerColumn(s) => Some(s[col]),
-        }
+        bound_get(*self, col)
     }
 }
 
@@ -141,232 +144,6 @@ pub struct ColumnEnergyResult<T: FullposFloat> {
     pub ke: Option<Vec<T>>,
 }
 
-#[inline(always)]
-fn fmin_fast(a: f64, b: f64) -> f64 {
-    if a < b {
-        a
-    } else {
-        b
-    }
-}
-
-#[inline(always)]
-fn fmax_fast(a: f64, b: f64) -> f64 {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
-
-#[inline(always)]
-fn layer_overlap(p_lo: f64, p_hi: f64, eff_top: f64, eff_bot: f64) -> f64 {
-    let a = fmax_fast(p_lo, eff_top);
-    let b = fmin_fast(p_hi, eff_bot);
-    fmax_fast(b - a, 0.0)
-}
-
-fn validate_strided_dims(
-    n_outer: usize,
-    nlev: usize,
-    n_inner: usize,
-    values_len: usize,
-    label: &str,
-) -> Result<usize> {
-    if nlev == 0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "{label}: vertical level count nlev must be positive, got nlev={nlev}"
-        )));
-    }
-    let ncol = n_outer
-        .checked_mul(n_inner)
-        .ok_or_else(|| FullposError::InvalidArgument(format!("{label}: column count overflow")))?;
-    let expected = ncol
-        .checked_mul(nlev)
-        .ok_or_else(|| FullposError::InvalidArgument(format!("{label}: values length overflow")))?;
-    if values_len != expected {
-        return Err(FullposError::DimensionMismatch {
-            expected: expected.to_string(),
-            actual: values_len.to_string(),
-        });
-    }
-    Ok(ncol)
-}
-
-#[derive(Clone, Copy)]
-enum ColSlice<'a> {
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-}
-
-impl<'a> ColSlice<'a> {
-    #[inline]
-    fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
-        if TypeId::of::<T>() == TypeId::of::<f64>() {
-            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is `f64`.
-            let s =
-                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f64>(), slice.len()) };
-            Self::F64(s)
-        } else if TypeId::of::<T>() == TypeId::of::<f32>() {
-            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is `f32`.
-            let s =
-                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f32>(), slice.len()) };
-            Self::F32(s)
-        } else {
-            unreachable!("FullposFloat is only implemented for f32 and f64")
-        }
-    }
-
-    #[inline(always)]
-    fn len(self) -> usize {
-        match self {
-            Self::F32(s) => s.len(),
-            Self::F64(s) => s.len(),
-        }
-    }
-
-    #[inline(always)]
-    fn get_f64(self, idx: usize) -> f64 {
-        match self {
-            Self::F32(s) => f64::from(s[idx]),
-            Self::F64(s) => s[idx],
-        }
-    }
-
-    #[inline]
-    fn read_slice_f64<'b>(self, start: usize, len: usize, buf: &'b mut RowBuf) -> &'b [f64]
-    where
-        'a: 'b,
-    {
-        match self {
-            Self::F64(s) => &s[start..start + len],
-            Self::F32(s) => {
-                let dst = buf.as_mut_slice(len);
-                for (d, &v) in dst.iter_mut().zip(&s[start..start + len]) {
-                    *d = f64::from(v);
-                }
-                dst
-            }
-        }
-    }
-
-    #[inline]
-    fn read_4cols_f64<'b>(
-        self,
-        off0: usize,
-        nlev: usize,
-        buf: &'b mut Row4Buf,
-    ) -> (&'b [f64], &'b [f64], &'b [f64], &'b [f64])
-    where
-        'a: 'b,
-    {
-        match self {
-            Self::F64(s) => (
-                &s[off0..off0 + nlev],
-                &s[off0 + nlev..off0 + 2 * nlev],
-                &s[off0 + 2 * nlev..off0 + 3 * nlev],
-                &s[off0 + 3 * nlev..off0 + 4 * nlev],
-            ),
-            Self::F32(s) => {
-                let total = 4 * nlev;
-                let dst = buf.as_mut_slice(total);
-                for (d, &v) in dst.iter_mut().zip(&s[off0..off0 + total]) {
-                    *d = f64::from(v);
-                }
-                let (c0, rest) = dst.split_at(nlev);
-                let (c1, rest) = rest.split_at(nlev);
-                let (c2, c3) = rest.split_at(nlev);
-                (c0, c1, c2, c3)
-            }
-        }
-    }
-
-    #[inline]
-    fn gather_nd_tile(
-        self,
-        o: usize,
-        col_start: usize,
-        tile_cols: usize,
-        p_nlev: usize,
-        n_inner: usize,
-        dst: &mut [f64],
-    ) {
-        let p_base = o * p_nlev * n_inner + col_start;
-        match self {
-            Self::F64(s) => {
-                for k in 0..p_nlev {
-                    let row = &s[p_base + k * n_inner..p_base + k * n_inner + tile_cols];
-                    for (lj, &val) in row.iter().enumerate() {
-                        dst[lj * p_nlev + k] = val;
-                    }
-                }
-            }
-            Self::F32(s) => {
-                for k in 0..p_nlev {
-                    let row = &s[p_base + k * n_inner..p_base + k * n_inner + tile_cols];
-                    for (lj, &val) in row.iter().enumerate() {
-                        dst[lj * p_nlev + k] = f64::from(val);
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct RowBuf {
-    stack: [f64; 256],
-    heap: Vec<f64>,
-}
-
-impl RowBuf {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            stack: [0.0; 256],
-            heap: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn as_mut_slice(&mut self, len: usize) -> &mut [f64] {
-        if len <= self.stack.len() {
-            &mut self.stack[..len]
-        } else {
-            if self.heap.len() < len {
-                self.heap.resize(len, 0.0);
-            }
-            &mut self.heap[..len]
-        }
-    }
-}
-
-struct Row4Buf {
-    stack: [f64; 1024],
-    heap: Vec<f64>,
-}
-
-impl Row4Buf {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            stack: [0.0; 1024],
-            heap: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn as_mut_slice(&mut self, len: usize) -> &mut [f64] {
-        if len <= self.stack.len() {
-            &mut self.stack[..len]
-        } else {
-            if self.heap.len() < len {
-                self.heap.resize(len, 0.0);
-            }
-            &mut self.heap[..len]
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum ColVerticalCoord<'a> {
     Hybrid {
@@ -375,12 +152,12 @@ enum ColVerticalCoord<'a> {
         ps: &'a [f64],
     },
     HalfPressures {
-        p_half: ColSlice<'a>,
+        p_half: FloatSlice<'a>,
         is_1d: bool,
         ps: Option<&'a [f64]>,
     },
     FullPressures {
-        p_full: ColSlice<'a>,
+        p_full: FloatSlice<'a>,
         is_1d: bool,
         ps: Option<&'a [f64]>,
     },
@@ -392,12 +169,12 @@ impl<'a> ColVerticalCoord<'a> {
         match coord {
             VerticalCoord::Hybrid { ak, bk, ps } => Self::Hybrid { ak, bk, ps },
             VerticalCoord::HalfPressures { p_half, is_1d, ps } => Self::HalfPressures {
-                p_half: ColSlice::from_slice(p_half),
+                p_half: FloatSlice::from_slice(p_half),
                 is_1d,
                 ps,
             },
             VerticalCoord::FullPressures { p_full, is_1d, ps } => Self::FullPressures {
-                p_full: ColSlice::from_slice(p_full),
+                p_full: FloatSlice::from_slice(p_full),
                 is_1d,
                 ps,
             },
@@ -584,85 +361,13 @@ fn write_energy_col(
 fn validate_coord_empty(coord: ColVerticalCoord<'_>, nlev: usize) -> Result<()> {
     match coord {
         ColVerticalCoord::Hybrid { ak, bk, ps } => {
-            if ak.len() != nlev + 1 || bk.len() != nlev + 1 {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("ak/bk len {}", nlev + 1),
-                    actual: format!("ak={}, bk={}", ak.len(), bk.len()),
-                });
-            }
-            if !ps.is_empty() {
-                return Err(FullposError::DimensionMismatch {
-                    expected: "ps len 0".to_string(),
-                    actual: ps.len().to_string(),
-                });
-            }
-            Ok(())
+            validate_coord_empty_hybrid(ak.len(), bk.len(), ps.len(), nlev)
         }
         ColVerticalCoord::HalfPressures { p_half, is_1d, ps } => {
-            let expected = if is_1d { nlev + 1 } else { 0 };
-            if p_half.len() != expected {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("p_half len {expected}"),
-                    actual: p_half.len().to_string(),
-                });
-            }
-            if let Some(ps_s) = ps {
-                if !ps_s.is_empty() {
-                    return Err(FullposError::DimensionMismatch {
-                        expected: "ps len 0".to_string(),
-                        actual: ps_s.len().to_string(),
-                    });
-                }
-            }
-            Ok(())
+            validate_coord_empty_half(p_half.len(), is_1d, ps.map(<[f64]>::len), nlev)
         }
         ColVerticalCoord::FullPressures { p_full, is_1d, ps } => {
-            let expected = if is_1d { nlev } else { 0 };
-            if p_full.len() != expected {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("p_full len {expected}"),
-                    actual: p_full.len().to_string(),
-                });
-            }
-            if let Some(ps_s) = ps {
-                if !ps_s.is_empty() {
-                    return Err(FullposError::DimensionMismatch {
-                        expected: "ps len 0".to_string(),
-                        actual: ps_s.len().to_string(),
-                    });
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-fn validate_nonneg_bound(bound: BoundSpec<'_>, ncol: usize, label: &str) -> Result<()> {
-    match bound {
-        BoundSpec::None => Ok(()),
-        BoundSpec::Scalar(v) => {
-            if v.is_finite() && v < 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "{label}: pressure bound must be non-negative, got {v}"
-                )));
-            }
-            Ok(())
-        }
-        BoundSpec::PerColumn(s) => {
-            if s.len() != ncol {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("{label} len {ncol}"),
-                    actual: s.len().to_string(),
-                });
-            }
-            for (j, &v) in s.iter().enumerate() {
-                if v.is_finite() && v < 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "{label}: pressure bound must be non-negative at column {j}, got {v}"
-                    )));
-                }
-            }
-            Ok(())
+            validate_coord_empty_full(p_full.len(), is_1d, ps.map(<[f64]>::len), nlev)
         }
     }
 }
@@ -680,58 +385,6 @@ fn validate_orog_spec(orog: BoundSpec<'_>, ncol: usize) -> Result<()> {
             Ok(())
         }
     }
-}
-
-fn validate_bound_pair(p_top: BoundSpec<'_>, p_bottom: BoundSpec<'_>, ncol: usize) -> Result<()> {
-    validate_nonneg_bound(p_top, ncol, "p_top")?;
-    validate_nonneg_bound(p_bottom, ncol, "p_bottom")?;
-    match (p_top, p_bottom) {
-        (BoundSpec::Scalar(t), BoundSpec::Scalar(b)) => {
-            if t.is_finite() && b.is_finite() && t > b {
-                return Err(FullposError::InvalidArgument(format!(
-                    "p_top ({t}) must be <= p_bottom ({b})"
-                )));
-            }
-        }
-        (BoundSpec::None, _) | (_, BoundSpec::None) => {}
-        _ => {
-            for j in 0..ncol {
-                if let (Some(t), Some(b)) = (p_top.get(j), p_bottom.get(j)) {
-                    if t.is_finite() && b.is_finite() && t > b {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "p_top ({t}) must be <= p_bottom ({b}) at column {j}"
-                        )));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_surface_pressures(ps: &[f64], ncol: usize) -> Result<(f64, f64)> {
-    if ps.len() != ncol {
-        return Err(FullposError::DimensionMismatch {
-            expected: format!("surface_pressure len {ncol}"),
-            actual: ps.len().to_string(),
-        });
-    }
-    let mut ps_min = f64::INFINITY;
-    let mut ps_max = 0.0_f64;
-    for (j, &p) in ps.iter().enumerate() {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "surface_pressure must be positive and finite at column {j}, got {p}"
-            )));
-        }
-        if p < ps_min {
-            ps_min = p;
-        }
-        if p > ps_max {
-            ps_max = p;
-        }
-    }
-    Ok((ps_min, ps_max))
 }
 
 /// Precomputed `O(nlev)` hybrid layer thickness coefficients `(da_k, db_k)` and optional
@@ -758,122 +411,28 @@ impl<'a> HybridPrecomp<'a> {
         ncol: usize,
         top_pressure: f64,
     ) -> Result<Self> {
-        if ak.len() != nlev + 1 || bk.len() != nlev + 1 {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("ak/bk len {}", nlev + 1),
-                actual: format!("ak={}, bk={}", ak.len(), bk.len()),
-            });
-        }
-        for (k, (&a, &b)) in ak.iter().zip(bk.iter()).enumerate() {
-            if !a.is_finite() || !b.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "non-finite hybrid coefficient at half level {k} (a={a}, b={b})"
-                )));
-            }
-        }
-        let (ps_min, ps_max) = validate_surface_pressures(ps, ncol)?;
-
-        let check_at = |p_s: f64| -> Result<bool> {
-            let first = ak[0] + bk[0] * p_s;
-            let last = ak[nlev] + bk[nlev] * p_s;
-            if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
-                return Err(FullposError::InvalidArgument(
-                    "hybrid half-level pressures must be finite and non-negative".to_string(),
-                ));
-            }
-            if last > first {
-                let mut prev = first;
-                for k in 1..=nlev {
-                    let v = ak[k] + bk[k] * p_s;
-                    if !v.is_finite() || v <= prev {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "hybrid half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                        )));
-                    }
-                    prev = v;
-                }
-                Ok(false)
-            } else if last < first {
-                let mut prev = first;
-                for k in 1..=nlev {
-                    let v = ak[k] + bk[k] * p_s;
-                    if !v.is_finite() || v < 0.0 || v >= prev {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "hybrid half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                        )));
-                    }
-                    prev = v;
-                }
-                Ok(true)
-            } else {
-                Err(FullposError::InvalidArgument(format!(
-                    "hybrid half-level pressures must be strictly monotonic (endpoints equal: {first})"
-                )))
-            }
-        };
-
-        let rev_min = check_at(ps_min)?;
-        let rev_max = check_at(ps_max)?;
-        if rev_min != rev_max {
-            return Err(FullposError::InvalidArgument(format!(
-                "hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}]"
-            )));
-        }
-        let reversed = rev_min;
-
-        let mut da = Vec::with_capacity(nlev);
-        let mut db = Vec::with_capacity(nlev);
-        if !reversed {
-            for k in 0..nlev {
-                da.push(ak[k + 1] - ak[k]);
-                db.push(bk[k + 1] - bk[k]);
-            }
-        } else {
-            for k in 0..nlev {
-                da.push(ak[k] - ak[k + 1]);
-                db.push(bk[k] - bk[k + 1]);
-            }
-        }
-
-        let top_idx = if !reversed { 0 } else { nlev };
-        let has_zero_top = ak[top_idx] + bk[top_idx] * ps_min <= top_pressure
-            || ak[top_idx] + bk[top_idx] * ps_max <= top_pressure;
-
-        let mut n_pure_p = 0;
-        let mut prefix_dp = Vec::new();
-        let mut prefix_lnpr = Vec::new();
-        let mut prefix_alph = Vec::new();
-        if !reversed {
-            while n_pure_p + 1 < nlev && bk[n_pure_p] == 0.0 && bk[n_pure_p + 1] == 0.0 {
-                n_pure_p += 1;
-            }
-            if n_pure_p > 0 {
-                prefix_dp.reserve(n_pure_p);
-                prefix_lnpr.reserve(n_pure_p);
-                prefix_alph.reserve(n_pure_p);
-                for k in 0..n_pure_p {
-                    let p_t = ak[k];
-                    let p_b = ak[k + 1];
-                    prefix_dp.push(p_b - p_t);
-                    let (lnpr, alph) =
-                        eval_gphpre_layer_fast(p_t, p_b, k == 0, has_zero_top, top_pressure);
-                    prefix_lnpr.push(lnpr);
-                    prefix_alph.push(alph);
-                }
-            }
-        }
-
+        let core = prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+        let prefix = prepare_hybrid_prefix(
+            ak,
+            bk,
+            nlev,
+            core.reversed,
+            core.ps_min,
+            core.ps_max,
+            top_pressure,
+            nlev.saturating_sub(1),
+        );
         Ok(Self {
             ak,
             bk,
-            da,
-            db,
-            reversed,
-            has_zero_top,
-            n_pure_p,
-            prefix_dp,
-            prefix_lnpr,
-            prefix_alph,
+            da: core.da,
+            db: core.db,
+            reversed: core.reversed,
+            has_zero_top: prefix.has_zero_top,
+            n_pure_p: prefix.n_pure_p,
+            prefix_dp: prefix.prefix_dp,
+            prefix_lnpr: prefix.prefix_lnpr,
+            prefix_alph: prefix.prefix_alph,
         })
     }
 
@@ -890,606 +449,132 @@ impl<'a> HybridPrecomp<'a> {
 }
 
 /// Precomputed 1D pressure-grid half-level geometry (`p_lo[k] < p_hi[k]`, `dp[k] > 0`).
-struct Pressure1D {
-    p_lo: Vec<f64>,
-    p_hi: Vec<f64>,
-    dp: Vec<f64>,
-    reversed: bool,
-    active_range: (usize, usize),
-    eff_weights: Option<Vec<f64>>,
+#[derive(Debug, Clone)]
+pub(crate) struct Pressure1D {
+    pub(crate) p_lo: Vec<f64>,
+    pub(crate) p_hi: Vec<f64>,
+    pub(crate) dp: Vec<f64>,
+    pub(crate) reversed: bool,
+    pub(crate) is_full: bool,
+    pub(crate) active_range: (usize, usize),
+    pub(crate) eff_weights: Option<Vec<f64>>,
+    pub(crate) scalar_bounds_nan: bool,
 }
 
 impl Pressure1D {
-    fn from_half(
-        p_half: ColSlice<'_>,
+    pub(crate) fn from_1d(
+        p_coord: FloatSlice<'_>,
+        is_full: bool,
         nlev: usize,
         p_top: BoundSpec<'_>,
         p_bottom: BoundSpec<'_>,
         has_ps: bool,
     ) -> Result<Self> {
-        if p_half.len() != nlev + 1 {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("p_half len {}", nlev + 1),
-                actual: p_half.len().to_string(),
-            });
-        }
-        let mut buf = RowBuf::new();
-        let p_half = p_half.read_slice_f64(0, nlev + 1, &mut buf);
-        let first = p_half[0];
-        let last = p_half[nlev];
-        if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
-            return Err(FullposError::InvalidArgument(
-                "1D half-level pressures must be finite and non-negative".to_string(),
-            ));
-        }
-        let reversed = if last > first {
-            false
-        } else if last < first {
-            true
-        } else {
-            return Err(FullposError::InvalidArgument(format!(
-                "1D half-level pressures must be strictly monotonic (endpoints equal: {first})"
-            )));
+        let (p_lo, p_hi, dp, reversed) = match (is_full, p_coord) {
+            (false, FloatSlice::F32(s)) => build_1d_half_pressures(s, nlev)?,
+            (false, FloatSlice::F64(s)) => build_1d_half_pressures(s, nlev)?,
+            (true, FloatSlice::F32(s)) => build_1d_full_pressures(s, nlev)?,
+            (true, FloatSlice::F64(s)) => build_1d_full_pressures(s, nlev)?,
         };
-
-        let mut prev = first;
-        for (k, &v) in p_half.iter().enumerate().skip(1) {
-            if !v.is_finite() || v < 0.0 || (!reversed && v <= prev) || (reversed && v >= prev) {
-                return Err(FullposError::InvalidArgument(format!(
-                    "1D half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                )));
-            }
-            prev = v;
-        }
-
-        let mut p_lo = Vec::with_capacity(nlev);
-        let mut p_hi = Vec::with_capacity(nlev);
-        let mut dp = Vec::with_capacity(nlev);
-        for k in 0..nlev {
-            let a = p_half[k];
-            let b = p_half[k + 1];
-            let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
-            p_lo.push(lo);
-            p_hi.push(hi);
-            dp.push(hi - lo);
-        }
-
-        Self::finalize(p_lo, p_hi, dp, reversed, p_top, p_bottom, has_ps)
-    }
-
-    fn from_full(
-        p_full: ColSlice<'_>,
-        nlev: usize,
-        p_top: BoundSpec<'_>,
-        p_bottom: BoundSpec<'_>,
-        has_ps: bool,
-    ) -> Result<Self> {
-        if p_full.len() != nlev {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("p_full len {nlev}"),
-                actual: p_full.len().to_string(),
-            });
-        }
-        if nlev < 2 {
-            return Err(FullposError::InvalidArgument(
-                "1D full-level pressure grid requires at least 2 levels to infer midpoint interfaces; pass half_pressures explicitly for a single layer".to_string(),
-            ));
-        }
-        let mut buf = RowBuf::new();
-        let p_full = p_full.read_slice_f64(0, nlev, &mut buf);
-        let first = p_full[0];
-        let last = p_full[nlev - 1];
-        if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
-            return Err(FullposError::InvalidArgument(
-                "1D full-level pressures must be finite and non-negative".to_string(),
-            ));
-        }
-        let reversed = if last > first {
-            false
-        } else if last < first {
-            true
-        } else {
-            return Err(FullposError::InvalidArgument(format!(
-                "1D full-level pressures must be strictly monotonic (endpoints equal: {first})"
-            )));
-        };
-
-        let mut asc = Vec::with_capacity(nlev);
-        if !reversed {
-            let mut prev = first;
-            asc.push(first);
-            for (k, &v) in p_full.iter().enumerate().skip(1) {
-                if !v.is_finite() || v <= prev {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "1D full-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                    )));
-                }
-                asc.push(v);
-                prev = v;
-            }
-        } else {
-            let mut prev = last;
-            asc.push(last);
-            for k in 1..nlev {
-                let v = p_full[nlev - 1 - k];
-                if !v.is_finite() || v <= prev {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "1D full-level pressures must be strictly monotonic (index {}: {prev} -> {v})",
-                        nlev - 1 - k
-                    )));
-                }
-                asc.push(v);
-                prev = v;
-            }
-        }
-
-        let mut edges_asc = Vec::with_capacity(nlev + 1);
-        edges_asc.push(fmax_fast(0.0, asc[0] - 0.5 * (asc[1] - asc[0])));
-        for k in 1..nlev {
-            edges_asc.push(0.5 * (asc[k - 1] + asc[k]));
-        }
-        edges_asc.push(asc[nlev - 1] + 0.5 * (asc[nlev - 1] - asc[nlev - 2]));
-
-        let mut p_lo = Vec::with_capacity(nlev);
-        let mut p_hi = Vec::with_capacity(nlev);
-        let mut dp = Vec::with_capacity(nlev);
-        if !reversed {
-            for k in 0..nlev {
-                let lo = edges_asc[k];
-                let hi = edges_asc[k + 1];
-                p_lo.push(lo);
-                p_hi.push(hi);
-                dp.push(hi - lo);
-            }
-        } else {
-            for k in 0..nlev {
-                let idx = nlev - 1 - k;
-                let lo = edges_asc[idx];
-                let hi = edges_asc[idx + 1];
-                p_lo.push(lo);
-                p_hi.push(hi);
-                dp.push(hi - lo);
-            }
-        }
-
-        Self::finalize(p_lo, p_hi, dp, reversed, p_top, p_bottom, has_ps)
-    }
-
-    fn finalize(
-        p_lo: Vec<f64>,
-        p_hi: Vec<f64>,
-        dp: Vec<f64>,
-        reversed: bool,
-        p_top: BoundSpec<'_>,
-        p_bottom: BoundSpec<'_>,
-        has_ps: bool,
-    ) -> Result<Self> {
-        let nlev = dp.len();
-
-        if has_ps
-            || matches!(p_top, BoundSpec::PerColumn(_))
-            || matches!(p_bottom, BoundSpec::PerColumn(_))
-        {
-            return Ok(Self {
-                p_lo,
-                p_hi,
-                dp,
-                reversed,
-                active_range: (0, nlev),
-                eff_weights: None,
-            });
-        }
-
-        // Scalar or no bounds without per-column surface pressure: precompute O(nlev) weights!
-        if p_top.is_none() && p_bottom.is_none() {
-            return Ok(Self {
-                p_lo,
-                p_hi,
-                dp,
-                reversed,
-                active_range: (0, nlev),
-                eff_weights: None,
-            });
-        }
-
-        let et = match p_top {
-            BoundSpec::Scalar(v) => v,
-            BoundSpec::None => 0.0,
-            BoundSpec::PerColumn(_) => unreachable!(),
-        };
-        let eb = match p_bottom {
-            BoundSpec::Scalar(v) => v,
-            BoundSpec::None => f64::INFINITY,
-            BoundSpec::PerColumn(_) => unreachable!(),
-        };
-        if !et.is_finite() || (matches!(p_bottom, BoundSpec::Scalar(_)) && !eb.is_finite()) {
-            // NaN scalar bound: represent via empty/NaN path
-            return Ok(Self {
-                p_lo,
-                p_hi,
-                dp,
-                reversed,
-                active_range: (0, 0),
-                eff_weights: Some(vec![f64::NAN; nlev]),
-            });
-        }
-        let mut eff_w = Vec::with_capacity(nlev);
-        let mut first_active = nlev;
-        let mut last_active = 0;
-        for k in 0..nlev {
-            let w = layer_overlap(p_lo[k], p_hi[k], et, eb);
-            if w > 0.0 {
-                if first_active == nlev {
-                    first_active = k;
-                }
-                last_active = k + 1;
-            }
-            eff_w.push(w);
-        }
-        let active_range = if first_active < last_active {
-            (first_active, last_active)
-        } else {
-            (0, 0)
-        };
+        let (eff_weights, active_range, scalar_bounds_nan) =
+            match compute_1d_scalar_weights(&p_lo, &p_hi, p_top, p_bottom, has_ps) {
+                Some((w, range, nan)) => (Some(w), range, nan),
+                None => (None, (0, nlev), false),
+            };
         Ok(Self {
             p_lo,
             p_hi,
             dp,
             reversed,
+            is_full,
             active_range,
-            eff_weights: Some(eff_w),
+            eff_weights,
+            scalar_bounds_nan,
         })
     }
-}
 
-/// Resolved per-column pressure intervals `[p_lo[k], p_hi[k]]` in original layer order `0..nlev`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NdColStatus {
-    AllValid { reversed: bool },
-    HasMaskedLayers { reversed: bool },
-    AllMasked,
-}
-
-struct NdPressureScratch {
-    p_lo: Vec<f64>,
-    p_hi: Vec<f64>,
-    dp: Vec<f64>,
-    fin_idx: Vec<usize>,
-    fin_val: Vec<f64>,
-    edges: Vec<f64>,
-}
-
-impl NdPressureScratch {
-    fn new(nlev: usize) -> Self {
-        Self {
-            p_lo: vec![0.0_f64; nlev],
-            p_hi: vec![0.0_f64; nlev],
-            dp: vec![0.0_f64; nlev],
-            fin_idx: Vec::with_capacity(nlev),
-            fin_val: Vec::with_capacity(nlev),
-            edges: Vec::with_capacity(nlev + 1),
-        }
-    }
-}
-
-/// Detect orientation from first & last **finite** endpoints in `vals`, validate strict
-/// monotonicity of all finite elements, and return `(reversed, first_fin, last_fin, all_finite)`.
-#[inline]
-fn detect_nd_orientation(vals: &[f64], label: &str) -> Result<Option<(bool, usize, usize, bool)>> {
-    let n = vals.len();
-    let mut first: Option<(usize, f64)> = None;
-    let mut last: Option<(usize, f64)> = None;
-    let mut fin_count = 0usize;
-    for (k, &v) in vals.iter().enumerate() {
-        if v.is_finite() {
-            if v < 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "{label}: pressure must be non-negative, got {v} at index {k}"
-                )));
-            }
-            if first.is_none() {
-                first = Some((k, v));
-            }
-            last = Some((k, v));
-            fin_count += 1;
-        }
-    }
-    let (Some((i0, v0)), Some((i1, v1))) = (first, last) else {
-        return Ok(None);
-    };
-    if i0 == i1 {
-        return Ok(Some((false, i0, i1, false)));
-    }
-    let reversed = if v1 > v0 {
-        false
-    } else if v1 < v0 {
-        true
-    } else {
-        return Err(FullposError::InvalidArgument(format!(
-            "{label}: pressures must be strictly monotonic (finite endpoints equal: {v0})"
-        )));
-    };
-    let mut prev = v0;
-    for (offset, &v) in vals[i0 + 1..=i1].iter().enumerate() {
-        let k = i0 + 1 + offset;
-        if v.is_finite() {
-            if (!reversed && v <= prev) || (reversed && v >= prev) {
-                return Err(FullposError::InvalidArgument(format!(
-                    "{label}: pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                )));
-            }
-            prev = v;
-        }
-    }
-    Ok(Some((reversed, i0, i1, fin_count == n)))
-}
-
-fn prepare_nd_half_col(
-    p_half_col: &[f64],
-    nlev: usize,
-    skipna: bool,
-    scratch: &mut NdPressureScratch,
-) -> Result<NdColStatus> {
-    debug_assert_eq!(p_half_col.len(), nlev + 1);
-    // Fast path when endpoints are finite and all interior values are finite.
-    let f0 = p_half_col[0];
-    let fl = p_half_col[nlev];
-    if f0.is_finite() && fl.is_finite() && f0 >= 0.0 && fl >= 0.0 && f0 != fl {
-        let reversed = fl < f0;
-        let mut prev = f0;
-        let mut all_ok = true;
-        for (k, &b) in p_half_col[1..=nlev].iter().enumerate() {
-            if !b.is_finite() || b < 0.0 {
-                all_ok = false;
-                break;
-            }
-            if (!reversed && b <= prev) || (reversed && b >= prev) {
-                return Err(FullposError::InvalidArgument(format!(
-                    "p_half: half-level pressures must be strictly monotonic (index {}: {prev} -> {b})",
-                    k + 1
-                )));
-            }
-            let (lo, hi) = if !reversed { (prev, b) } else { (b, prev) };
-            scratch.p_lo[k] = lo;
-            scratch.p_hi[k] = hi;
-            scratch.dp[k] = hi - lo;
-            prev = b;
-        }
-        if all_ok {
-            return Ok(NdColStatus::AllValid { reversed });
-        }
+    pub(crate) fn from_full<P: FullposFloat>(
+        p_full: &[P],
+        nlev: usize,
+        p_top: BoundSpec<'_>,
+        p_bottom: BoundSpec<'_>,
+        has_ps: bool,
+    ) -> Result<Self> {
+        Self::from_1d(
+            FloatSlice::from_slice(p_full),
+            true,
+            nlev,
+            p_top,
+            p_bottom,
+            has_ps,
+        )
     }
 
-    let Some((reversed, i0, i1, all_finite)) = detect_nd_orientation(p_half_col, "p_half")? else {
-        return Ok(NdColStatus::AllMasked);
-    };
-    if i0 == i1 {
-        return Ok(NdColStatus::AllMasked);
-    }
-    if !all_finite && !skipna {
-        return Ok(NdColStatus::AllMasked);
+    pub(crate) fn from_half<P: FullposFloat>(
+        p_half: &[P],
+        nlev: usize,
+        p_top: BoundSpec<'_>,
+        p_bottom: BoundSpec<'_>,
+        has_ps: bool,
+    ) -> Result<Self> {
+        Self::from_1d(
+            FloatSlice::from_slice(p_half),
+            false,
+            nlev,
+            p_top,
+            p_bottom,
+            has_ps,
+        )
     }
 
-    let mut any_valid = false;
-    for k in 0..nlev {
-        let a = p_half_col[k];
-        let b = p_half_col[k + 1];
-        if a.is_finite() && b.is_finite() {
-            let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
-            scratch.p_lo[k] = lo;
-            scratch.p_hi[k] = hi;
-            scratch.dp[k] = hi - lo;
-            any_valid = true;
+    pub(crate) fn fast_weights(
+        &self,
+        has_bounds: bool,
+        has_ps: bool,
+    ) -> Option<(&[f64], (usize, usize))> {
+        if !has_bounds && !has_ps {
+            Some((&self.dp[..], (0, self.dp.len())))
         } else {
-            scratch.p_lo[k] = f64::NAN;
-            scratch.p_hi[k] = f64::NAN;
-            scratch.dp[k] = f64::NAN;
+            self.eff_weights
+                .as_ref()
+                .map(|w| (&w[..], self.active_range))
         }
-    }
-    if !any_valid {
-        Ok(NdColStatus::AllMasked)
-    } else if all_finite {
-        Ok(NdColStatus::AllValid { reversed })
-    } else {
-        Ok(NdColStatus::HasMaskedLayers { reversed })
     }
 }
 
-fn prepare_nd_full_col(
-    p_full_col: &[f64],
+fn prepare_1d_pressure_coord(
+    p_coord: FloatSlice<'_>,
+    is_full: bool,
+    ps: Option<&[f64]>,
+    ncol: usize,
     nlev: usize,
-    skipna: bool,
-    scratch: &mut NdPressureScratch,
-) -> Result<NdColStatus> {
-    debug_assert_eq!(p_full_col.len(), nlev);
-    if nlev < 2 {
-        return Err(FullposError::InvalidArgument(
-            "p_full: full-level pressure grid requires at least 2 levels; pass half_pressures explicitly for a single layer".to_string(),
-        ));
-    }
-
-    // Fast path when endpoints are finite and all levels are finite.
-    let f0 = p_full_col[0];
-    let fl = p_full_col[nlev - 1];
-    if f0.is_finite() && fl.is_finite() && f0 >= 0.0 && fl >= 0.0 && f0 != fl {
-        let reversed = fl < f0;
-        let mut prev = f0;
-        let mut all_ok = true;
-        scratch.fin_val.clear();
-        scratch.fin_val.push(f0);
-        for (k, &v) in p_full_col.iter().enumerate().skip(1) {
-            if !v.is_finite() || v < 0.0 {
-                all_ok = false;
-                break;
-            }
-            if (!reversed && v <= prev) || (reversed && v >= prev) {
-                return Err(FullposError::InvalidArgument(format!(
-                    "p_full: pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                )));
-            }
-            scratch.fin_val.push(v);
-            prev = v;
-        }
-        if all_ok {
-            if !reversed {
-                let top = fmax_fast(
-                    0.0,
-                    scratch.fin_val[0] - 0.5 * (scratch.fin_val[1] - scratch.fin_val[0]),
-                );
-                let mut lo = top;
-                for k in 0..nlev {
-                    let hi = if k + 1 < nlev {
-                        0.5 * (scratch.fin_val[k] + scratch.fin_val[k + 1])
-                    } else {
-                        scratch.fin_val[nlev - 1]
-                            + 0.5 * (scratch.fin_val[nlev - 1] - scratch.fin_val[nlev - 2])
-                    };
-                    scratch.p_lo[k] = lo;
-                    scratch.p_hi[k] = hi;
-                    scratch.dp[k] = hi - lo;
-                    lo = hi;
-                }
-            } else {
-                // Descending: k=0 is largest pressure, k=nlev-1 is smallest pressure.
-                let bot = scratch.fin_val[0] + 0.5 * (scratch.fin_val[0] - scratch.fin_val[1]);
-                let mut hi = bot;
-                for k in 0..nlev {
-                    let lo = if k + 1 < nlev {
-                        0.5 * (scratch.fin_val[k] + scratch.fin_val[k + 1])
-                    } else {
-                        fmax_fast(
-                            0.0,
-                            scratch.fin_val[nlev - 1]
-                                - 0.5 * (scratch.fin_val[nlev - 2] - scratch.fin_val[nlev - 1]),
-                        )
-                    };
-                    scratch.p_lo[k] = lo;
-                    scratch.p_hi[k] = hi;
-                    scratch.dp[k] = hi - lo;
-                    hi = lo;
-                }
-            }
-            return Ok(NdColStatus::AllValid { reversed });
-        }
-    }
-
-    let Some((reversed, i0, i1, all_finite)) = detect_nd_orientation(p_full_col, "p_full")? else {
-        return Ok(NdColStatus::AllMasked);
-    };
-    if i0 == i1 {
-        return Ok(NdColStatus::AllMasked);
-    }
-    if !all_finite && !skipna {
-        return Ok(NdColStatus::AllMasked);
-    }
-
-    // Collect finite levels in ascending order to build midpoint interfaces.
-    scratch.fin_idx.clear();
-    scratch.fin_val.clear();
-    if !reversed {
-        for (offset, &v) in p_full_col[i0..=i1].iter().enumerate() {
-            let k = i0 + offset;
-            if v.is_finite() {
-                scratch.fin_idx.push(k);
-                scratch.fin_val.push(v);
-            }
-        }
-    } else {
-        for k in (i0..=i1).rev() {
-            let v = p_full_col[k];
-            if v.is_finite() {
-                scratch.fin_idx.push(k);
-                scratch.fin_val.push(v);
-            }
-        }
-    }
-    let nf = scratch.fin_val.len();
-    if nf < 2 {
-        return Ok(NdColStatus::AllMasked);
-    }
-
-    scratch.p_lo.fill(f64::NAN);
-    scratch.p_hi.fill(f64::NAN);
-    scratch.dp.fill(f64::NAN);
-
-    scratch.edges.clear();
-    scratch.edges.push(fmax_fast(
-        0.0,
-        scratch.fin_val[0] - 0.5 * (scratch.fin_val[1] - scratch.fin_val[0]),
-    ));
-    for m in 1..nf {
-        scratch
-            .edges
-            .push(0.5 * (scratch.fin_val[m - 1] + scratch.fin_val[m]));
-    }
-    scratch
-        .edges
-        .push(scratch.fin_val[nf - 1] + 0.5 * (scratch.fin_val[nf - 1] - scratch.fin_val[nf - 2]));
-
-    for m in 0..nf {
-        let orig_k = scratch.fin_idx[m];
-        let lo = scratch.edges[m];
-        let hi = scratch.edges[m + 1];
-        scratch.p_lo[orig_k] = lo;
-        scratch.p_hi[orig_k] = hi;
-        scratch.dp[orig_k] = hi - lo;
-    }
-
-    Ok(NdColStatus::HasMaskedLayers { reversed })
-}
-
-/// Resolve effective `[eff_top, eff_bot]` and whether `p_full` extends bottom boundary to `ps`.
-#[inline(always)]
-fn resolve_col_bounds(
-    col_top: f64,
-    col_bot: f64,
     p_top: BoundSpec<'_>,
     p_bottom: BoundSpec<'_>,
-    ps: Option<f64>,
-    extend_to_ps: bool,
-    j: usize,
-) -> Option<(f64, f64, f64)> {
-    let t = match p_top.get(j) {
-        Some(v) => {
-            if !v.is_finite() {
-                return None;
-            }
-            v
-        }
-        None => col_top,
-    };
-    let effective_col_bot = match ps {
-        Some(p_s) => {
-            if !p_s.is_finite() {
-                return None;
-            }
-            if extend_to_ps && p_s > col_bot {
-                p_s
-            } else {
-                fmin_fast(col_bot, p_s)
-            }
-        }
-        None => col_bot,
-    };
-    let b = match p_bottom.get(j) {
-        Some(v) => {
-            if !v.is_finite() {
-                return None;
-            }
-            fmin_fast(v, effective_col_bot)
-        }
-        None => effective_col_bot,
-    };
-    Some((fmax_fast(t, col_top), b, effective_col_bot))
+) -> Result<Pressure1D> {
+    if let Some(ps_slice) = ps {
+        validate_surface_pressures(ps_slice, ncol)?;
+    }
+    Pressure1D::from_1d(p_coord, is_full, nlev, p_top, p_bottom, ps.is_some())
 }
 
-#[inline(always)]
-fn finalize_scalar(acc: f64, divide_by_g: bool, rg: f64) -> f64 {
-    if divide_by_g {
-        acc / rg
-    } else {
-        acc
+fn validate_nd_pressure_coord(
+    p_coord: FloatSlice<'_>,
+    is_full: bool,
+    ps: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+) -> Result<usize> {
+    let p_nlev = nlev + usize::from(!is_full);
+    if p_coord.len() != ncol * p_nlev {
+        return Err(FullposError::DimensionMismatch {
+            expected: format!("N-D pressure len {}", ncol * p_nlev),
+            actual: p_coord.len().to_string(),
+        });
     }
+    if let Some(ps_slice) = ps {
+        validate_surface_pressures(ps_slice, ncol)?;
+    }
+    Ok(p_nlev)
 }
 
 /// Worker-reused scratch buffers for strided `(n_outer, nlev, n_inner)` and 2D tiles.
@@ -1540,10 +625,9 @@ impl IntegralScratch {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_pressure_1d_or_nd_weights(
+pub(crate) fn compute_pressure_weights_inplace(
     p_lo: &[f64],
     p_hi: &[f64],
-    reversed: bool,
     extend_to_ps: bool,
     p_top: BoundSpec<'_>,
     p_bottom: BoundSpec<'_>,
@@ -1571,7 +655,6 @@ fn compute_pressure_1d_or_nd_weights(
     if bottom_k == nlev {
         return None;
     }
-    let _ = reversed;
     let (et, eb, _) = resolve_col_bounds(col_top, col_bot, p_top, p_bottom, ps, extend_to_ps, j)?;
     for k in 0..nlev {
         let lo = p_lo[k];
@@ -1598,6 +681,166 @@ fn compute_pressure_1d_or_nd_weights(
     Some(())
 }
 
+/// Single-layer scalar accumulation step shared by `column_integral` and `streaming_column`.
+///
+/// Returns `false` if a non-finite value poisoned the column (`skipna == false`), signalling
+/// early loop termination.
+#[inline(always)]
+pub(crate) fn step_scalar_layer(
+    v: f64,
+    w: f64,
+    skipna: bool,
+    acc: &mut f64,
+    any: &mut u8,
+    nan: &mut u8,
+) -> bool {
+    if w > 0.0 {
+        if v.is_finite() {
+            *acc += v * w;
+            *any = 1;
+        } else if !skipna {
+            *nan = 1;
+            return false;
+        }
+    }
+    true
+}
+
+/// Single-layer coupled IVT `(q * u, q * v)` accumulation step.
+///
+/// Returns `false` if any component is non-finite when `skipna == false`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_ivt_coupled_layer(
+    qk: f64,
+    uk: f64,
+    vk: f64,
+    w: f64,
+    skipna: bool,
+    su: &mut f64,
+    sv: &mut f64,
+    any: &mut bool,
+    nan_hit: &mut bool,
+) -> bool {
+    if w > 0.0 {
+        if qk.is_finite() && uk.is_finite() && vk.is_finite() {
+            let wq = qk * w;
+            *su += wq * uk;
+            *sv += wq * vk;
+            *any = true;
+        } else if !skipna {
+            *nan_hit = true;
+            return false;
+        }
+    }
+    true
+}
+
+/// Single-layer hydrostatic full-level geopotential `Phi_k` step, updating `phi_bot` in-place.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_hydrostatic_phi_layer(
+    tk: f64,
+    qk: f64,
+    has_q: bool,
+    lnpr: f64,
+    alph: f64,
+    skipna: bool,
+    thermo: CustomThermo,
+    phi_bot: &mut f64,
+) -> f64 {
+    if skipna && !tk.is_finite() {
+        f64::NAN
+    } else {
+        let r_moist = if has_q && (!skipna || qk.is_finite()) {
+            thermo.r_moist(qk)
+        } else {
+            thermo.rd()
+        };
+        let rt = r_moist * tk;
+        let pk = *phi_bot + alph * rt;
+        *phi_bot += rt * lnpr;
+        pk
+    }
+}
+
+/// Single-layer DSE/MSE/KE accumulation step shared by `column_integral` and `streaming_column`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_energy_layer(
+    w: f64,
+    tk: f64,
+    qk: f64,
+    phi_k: f64,
+    has_q: bool,
+    uv: Option<(f64, f64)>,
+    skipna: bool,
+    thermo: CustomThermo,
+    acc_dse: &mut f64,
+    any_dse: &mut u8,
+    nan_dse: &mut u8,
+    acc_mse: Option<&mut f64>,
+    any_mse: Option<&mut u8>,
+    nan_mse: Option<&mut u8>,
+    acc_ke: Option<&mut f64>,
+    any_ke: Option<&mut u8>,
+    nan_ke: Option<&mut u8>,
+) {
+    if w > 0.0 {
+        if tk.is_finite() && phi_k.is_finite() {
+            let dse_k = thermo.cp_dry() * tk + phi_k;
+            *acc_dse += dse_k * w;
+            *any_dse = 1;
+            if has_q {
+                if qk.is_finite() {
+                    if let (Some(a1), Some(y1)) = (acc_mse, any_mse) {
+                        *a1 += (dse_k + thermo.lv() * qk) * w;
+                        *y1 = 1;
+                    }
+                } else if !skipna {
+                    if let Some(n1) = nan_mse {
+                        *n1 = 1;
+                    }
+                }
+            }
+        } else if !skipna {
+            *nan_dse = 1;
+            if let Some(n1) = nan_mse {
+                *n1 = 1;
+            }
+        }
+        if let Some((uk, vk)) = uv {
+            if uk.is_finite() && vk.is_finite() {
+                if let (Some(a2), Some(y2)) = (acc_ke, any_ke) {
+                    *a2 += 0.5 * (uk * uk + vk * vk) * w;
+                    *y2 = 1;
+                }
+            } else if !skipna {
+                if let Some(n2) = nan_ke {
+                    *n2 = 1;
+                }
+            }
+        }
+    }
+}
+
+/// Finalize a single accumulated energy channel (`DSE`, `MSE`, or `KE`), dividing by `g`.
+#[inline(always)]
+pub(crate) fn finalize_energy_val(
+    acc: f64,
+    any: u8,
+    nan: u8,
+    any_w: bool,
+    skipna: bool,
+    g: f64,
+) -> f64 {
+    if nan != 0 || (skipna && any_w && any == 0) {
+        f64::NAN
+    } else {
+        acc / g
+    }
+}
+
 /// Integrate one column `[0..nlev]` with `skipna` handling over explicit weights `w[0..nlev]`.
 #[inline]
 fn integrate_col_with_weights(
@@ -1609,7 +852,8 @@ fn integrate_col_with_weights(
 ) -> f64 {
     let nlev = col.len();
     let mut sum = 0.0_f64;
-    let mut any_finite = false;
+    let mut any_finite = 0_u8;
+    let mut nan_hit = 0_u8;
     let mut any_pos = false;
     for k in 0..nlev {
         let wk = w[k];
@@ -1621,16 +865,12 @@ fn integrate_col_with_weights(
         }
         if wk > 0.0 {
             any_pos = true;
-            let v = col[k];
-            if v.is_finite() {
-                sum += v * wk;
-                any_finite = true;
-            } else if !skipna {
+            if !step_scalar_layer(col[k], wk, skipna, &mut sum, &mut any_finite, &mut nan_hit) {
                 return f64::NAN;
             }
         }
     }
-    if skipna && any_pos && !any_finite {
+    if skipna && any_pos && any_finite == 0 {
         return f64::NAN;
     }
     finalize_scalar(sum, divide_by_g, rg)
@@ -1852,7 +1092,7 @@ fn resolve_hyb_col_bounds(
 }
 
 struct ColHybCtx<'a> {
-    values: ColSlice<'a>,
+    values: FloatSlice<'a>,
     hyb: &'a HybridPrecomp<'a>,
     ps: &'a [f64],
     p_top: BoundSpec<'a>,
@@ -2048,7 +1288,7 @@ fn run_col_hyb_strided_tile(
 }
 
 struct ColP1dFastCtx<'a> {
-    values: ColSlice<'a>,
+    values: FloatSlice<'a>,
     weights: &'a [f64],
     k_start: usize,
     k_end: usize,
@@ -2142,7 +1382,7 @@ fn run_col_p1d_fast_strided_tile(
 }
 
 struct ColP1dGenCtx<'a> {
-    values: ColSlice<'a>,
+    values: FloatSlice<'a>,
     p1d: &'a Pressure1D,
     is_full: bool,
     ps: Option<&'a [f64]>,
@@ -2166,10 +1406,9 @@ fn run_col_p1d_gen_1d_tile(
     for lj in 0..out_chunk.len() {
         let j = col_start + lj;
         let ps_j = ctx.ps.map(|s| s[j]);
-        if compute_pressure_1d_or_nd_weights(
+        if compute_pressure_weights_inplace(
             &ctx.p1d.p_lo,
             &ctx.p1d.p_hi,
-            ctx.p1d.reversed,
             ctx.is_full,
             ctx.p_top,
             ctx.p_bottom,
@@ -2290,8 +1529,8 @@ fn run_col_p1d_gen_strided_tile(
 }
 
 struct ColNdCtx<'a> {
-    values: ColSlice<'a>,
-    p_half: ColSlice<'a>,
+    values: FloatSlice<'a>,
+    p_half: FloatSlice<'a>,
     is_full: bool,
     p_nlev: usize,
     ps: Option<&'a [f64]>,
@@ -2322,15 +1561,10 @@ fn run_col_nd_1d_tile(
         } else {
             prepare_nd_half_col(p_col, nlev, ctx.skipna, &mut sc.nd)?
         };
-        let reversed = match status {
-            NdColStatus::AllMasked => {
-                out_chunk.set_f64(lj, f64::NAN);
-                continue;
-            }
-            NdColStatus::AllValid { reversed } | NdColStatus::HasMaskedLayers { reversed } => {
-                reversed
-            }
-        };
+        if matches!(status, NdColStatus::AllMasked) {
+            out_chunk.set_f64(lj, f64::NAN);
+            continue;
+        }
         let ps_j = ctx.ps.map(|s| s[j]);
         let col = ctx.values.read_slice_f64(j * nlev, nlev, &mut sc.buf0);
 
@@ -2353,10 +1587,9 @@ fn run_col_nd_1d_tile(
             }
             out_chunk.set_f64(lj, finalize_scalar(sum, ctx.divide_by_g, ctx.rg));
         } else {
-            if compute_pressure_1d_or_nd_weights_inplace(
+            if compute_pressure_weights_inplace(
                 &sc.nd.p_lo,
                 &sc.nd.p_hi,
-                reversed,
                 ctx.is_full,
                 ctx.p_top,
                 ctx.p_bottom,
@@ -2400,21 +1633,15 @@ fn run_col_nd_strided_tile(
         } else {
             prepare_nd_half_col(p_col, nlev, ctx.skipna, &mut sc.nd)?
         };
-        let reversed = match status {
-            NdColStatus::AllMasked => {
-                out_seg.set_f64(lj, f64::NAN);
-                continue;
-            }
-            NdColStatus::AllValid { reversed } | NdColStatus::HasMaskedLayers { reversed } => {
-                reversed
-            }
-        };
+        if matches!(status, NdColStatus::AllMasked) {
+            out_seg.set_f64(lj, f64::NAN);
+            continue;
+        }
         let ps_j = ctx.ps.map(|s| s[j]);
         if (ctx.has_bounds || ps_j.is_some())
-            && compute_pressure_1d_or_nd_weights_inplace(
+            && compute_pressure_weights_inplace(
                 &sc.nd.p_lo,
                 &sc.nd.p_hi,
-                reversed,
                 ctx.is_full,
                 ctx.p_top,
                 ctx.p_bottom,
@@ -2428,13 +1655,13 @@ fn run_col_nd_strided_tile(
             continue;
         }
         let mut sum = 0.0_f64;
-        let mut any = false;
+        let mut any = 0_u8;
         let mut any_pos = false;
-        let mut nan_hit = false;
+        let mut nan_hit = 0_u8;
         for (k, &wk) in sc.nd.dp.iter().enumerate().take(nlev) {
             if !wk.is_finite() {
                 if !ctx.skipna {
-                    nan_hit = true;
+                    nan_hit = 1;
                     break;
                 }
                 continue;
@@ -2444,16 +1671,12 @@ fn run_col_nd_strided_tile(
                 let v = ctx
                     .values
                     .get_f64((o * nlev + k) * n_inner + col_start + lj);
-                if v.is_finite() {
-                    sum += v * wk;
-                    any = true;
-                } else if !ctx.skipna {
-                    nan_hit = true;
+                if !step_scalar_layer(v, wk, ctx.skipna, &mut sum, &mut any, &mut nan_hit) {
                     break;
                 }
             }
         }
-        let res = if nan_hit || (ctx.skipna && any_pos && !any) {
+        let res = if nan_hit != 0 || (ctx.skipna && any_pos && any == 0) {
             f64::NAN
         } else {
             finalize_scalar(sum, ctx.divide_by_g, ctx.rg)
@@ -2504,7 +1727,7 @@ pub fn column_integral_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat
 ) -> Result<Vec<T>> {
     let thermo = constants.into_effective_custom()?;
     let out = column_integral_strided_core(
-        ColSlice::from_slice(values),
+        FloatSlice::from_slice(values),
         n_outer,
         nlev,
         n_inner,
@@ -2521,7 +1744,7 @@ pub fn column_integral_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn column_integral_strided_core(
-    values: ColSlice<'_>,
+    values: FloatSlice<'_>,
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
@@ -2596,25 +1819,10 @@ fn column_integral_strided_core(
             ps,
         } => {
             let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
-            if let Some(ps_slice) = ps {
-                validate_surface_pressures(ps_slice, ncol)?;
-            }
-            let p1d = if is_full {
-                Pressure1D::from_full(p_half, nlev, p_top, p_bottom, ps.is_some())?
-            } else {
-                Pressure1D::from_half(p_half, nlev, p_top, p_bottom, ps.is_some())?
-            };
+            let p1d = prepare_1d_pressure_coord(p_half, is_full, ps, ncol, nlev, p_top, p_bottom)?;
 
-            let fast_weights = if !has_bounds && ps.is_none() {
-                Some((&p1d.dp[..], (0, nlev)))
-            } else if let Some(ref w) = p1d.eff_weights {
-                Some((&w[..], p1d.active_range))
-            } else {
-                None
-            };
-
-            if let Some((weights, (k_start, k_end))) = fast_weights {
-                if !weights.is_empty() && k_start == 0 && k_end == 0 && weights[0].is_nan() {
+            if let Some((weights, (k_start, k_end))) = p1d.fast_weights(has_bounds, ps.is_some()) {
+                if p1d.scalar_bounds_nan {
                     out.fill_nan();
                     return Ok(out);
                 }
@@ -2701,16 +1909,7 @@ fn column_integral_strided_core(
             ps,
         } => {
             let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
-            let p_nlev = nlev + usize::from(!is_full);
-            if p_half.len() != ncol * p_nlev {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("N-D pressure len {}", ncol * p_nlev),
-                    actual: p_half.len().to_string(),
-                });
-            }
-            if let Some(ps_slice) = ps {
-                validate_surface_pressures(ps_slice, ncol)?;
-            }
+            let p_nlev = validate_nd_pressure_coord(p_half, is_full, ps, ncol, nlev)?;
 
             let ctx = ColNdCtx {
                 values,
@@ -2751,31 +1950,6 @@ fn column_integral_strided_core(
             Ok(out)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_pressure_1d_or_nd_weights_inplace(
-    p_lo: &[f64],
-    p_hi: &[f64],
-    reversed: bool,
-    extend_to_ps: bool,
-    p_top: BoundSpec<'_>,
-    p_bottom: BoundSpec<'_>,
-    ps: Option<f64>,
-    j: usize,
-    dp_io: &mut [f64],
-) -> Option<()> {
-    compute_pressure_1d_or_nd_weights(
-        p_lo,
-        p_hi,
-        reversed,
-        extend_to_ps,
-        p_top,
-        p_bottom,
-        ps,
-        j,
-        dp_io,
-    )
 }
 
 /// Convenience 2D `(ncol, nlev)` wrapper for [`column_integral_strided`].
@@ -2930,9 +2104,9 @@ fn write_ivt_tile(
 }
 
 struct IvtHybCtx<'a> {
-    q: ColSlice<'a>,
-    u: ColSlice<'a>,
-    v: ColSlice<'a>,
+    q: FloatSlice<'a>,
+    u: FloatSlice<'a>,
+    v: FloatSlice<'a>,
     hyb: &'a HybridPrecomp<'a>,
     ps: &'a [f64],
     p_top: BoundSpec<'a>,
@@ -3011,19 +2185,18 @@ fn run_ivt_hyb_1d_tile(
             for k in 0..nlev {
                 let (lo, hi) = ctx.hyb.layer_bounds(k, ps_j);
                 let w = layer_overlap(lo, hi, et, eb);
-                if w > 0.0 {
-                    let qk = qf[k];
-                    let uk = uf[k];
-                    let vk = vf[k];
-                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                        let wq = qk * w;
-                        su += wq * uk;
-                        sv += wq * vk;
-                        any = true;
-                    } else if !ctx.skipna {
-                        nan_hit = true;
-                        break;
-                    }
+                if !step_ivt_coupled_layer(
+                    qf[k],
+                    uf[k],
+                    vf[k],
+                    w,
+                    ctx.skipna,
+                    &mut su,
+                    &mut sv,
+                    &mut any,
+                    &mut nan_hit,
+                ) {
+                    break;
                 }
             }
             if nan_hit || (ctx.skipna && !any && et < eb) {
@@ -3182,9 +2355,9 @@ fn run_ivt_hyb_strided_tile(
 }
 
 struct IvtP1dFastCtx<'a> {
-    q: ColSlice<'a>,
-    u: ColSlice<'a>,
-    v: ColSlice<'a>,
+    q: FloatSlice<'a>,
+    u: FloatSlice<'a>,
+    v: FloatSlice<'a>,
     weights: &'a [f64],
     k_start: usize,
     k_end: usize,
@@ -3318,9 +2491,9 @@ fn run_ivt_p1d_fast_strided_tile(
 }
 
 struct IvtP1dGenCtx<'a> {
-    q: ColSlice<'a>,
-    u: ColSlice<'a>,
-    v: ColSlice<'a>,
+    q: FloatSlice<'a>,
+    u: FloatSlice<'a>,
+    v: FloatSlice<'a>,
     p1d: &'a Pressure1D,
     is_full: bool,
     ps: Option<&'a [f64]>,
@@ -3348,10 +2521,9 @@ fn run_ivt_p1d_gen_strided_tile(
     for lj in 0..tile_cols {
         let j = o * n_inner + col_start + lj;
         let ps_j = ctx.ps.map(|s| s[j]);
-        if compute_pressure_1d_or_nd_weights(
+        if compute_pressure_weights_inplace(
             &ctx.p1d.p_lo,
             &ctx.p1d.p_hi,
-            ctx.p1d.reversed,
             ctx.is_full,
             ctx.p_top,
             ctx.p_bottom,
@@ -3373,16 +2545,17 @@ fn run_ivt_p1d_gen_strided_tile(
             if wk > 0.0 {
                 any_pos = true;
                 let idx = (o * nlev + k) * n_inner + col_start + lj;
-                let qk = ctx.q.get_f64(idx);
-                let uk = ctx.u.get_f64(idx);
-                let vk = ctx.v.get_f64(idx);
-                if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                    let wq = qk * wk;
-                    su += wq * uk;
-                    sv += wq * vk;
-                    any = true;
-                } else if !ctx.skipna {
-                    nan_hit = true;
+                if !step_ivt_coupled_layer(
+                    ctx.q.get_f64(idx),
+                    ctx.u.get_f64(idx),
+                    ctx.v.get_f64(idx),
+                    wk,
+                    ctx.skipna,
+                    &mut su,
+                    &mut sv,
+                    &mut any,
+                    &mut nan_hit,
+                ) {
                     break;
                 }
             }
@@ -3397,10 +2570,10 @@ fn run_ivt_p1d_gen_strided_tile(
 }
 
 struct IvtNdCtx<'a> {
-    q: ColSlice<'a>,
-    u: ColSlice<'a>,
-    v: ColSlice<'a>,
-    p_half: ColSlice<'a>,
+    q: FloatSlice<'a>,
+    u: FloatSlice<'a>,
+    v: FloatSlice<'a>,
+    p_half: FloatSlice<'a>,
     is_full: bool,
     p_nlev: usize,
     ps: Option<&'a [f64]>,
@@ -3444,21 +2617,15 @@ fn run_ivt_nd_strided_tile(
         } else {
             prepare_nd_half_col(p_col, nlev, ctx.skipna, &mut sc.nd)?
         };
-        let reversed = match status {
-            NdColStatus::AllMasked => {
-                write_ivt_nan(su_seg, sv_seg, sm_seg, lj);
-                continue;
-            }
-            NdColStatus::AllValid { reversed } | NdColStatus::HasMaskedLayers { reversed } => {
-                reversed
-            }
-        };
+        if matches!(status, NdColStatus::AllMasked) {
+            write_ivt_nan(su_seg, sv_seg, sm_seg, lj);
+            continue;
+        }
         let ps_j = ctx.ps.map(|s| s[j]);
         if (ctx.has_bounds || ps_j.is_some())
-            && compute_pressure_1d_or_nd_weights_inplace(
+            && compute_pressure_weights_inplace(
                 &sc.nd.p_lo,
                 &sc.nd.p_hi,
-                reversed,
                 ctx.is_full,
                 ctx.p_top,
                 ctx.p_bottom,
@@ -3487,16 +2654,17 @@ fn run_ivt_nd_strided_tile(
             if wk > 0.0 {
                 any_pos = true;
                 let idx = (o * nlev + k) * n_inner + col_start + lj;
-                let qk = ctx.q.get_f64(idx);
-                let uk = ctx.u.get_f64(idx);
-                let vk = ctx.v.get_f64(idx);
-                if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                    let wq = qk * wk;
-                    su += wq * uk;
-                    sv += wq * vk;
-                    any = true;
-                } else if !ctx.skipna {
-                    nan_hit = true;
+                if !step_ivt_coupled_layer(
+                    ctx.q.get_f64(idx),
+                    ctx.u.get_f64(idx),
+                    ctx.v.get_f64(idx),
+                    wk,
+                    ctx.skipna,
+                    &mut su,
+                    &mut sv,
+                    &mut any,
+                    &mut nan_hit,
+                ) {
                     break;
                 }
             }
@@ -3557,9 +2725,9 @@ pub fn diagnose_ivt_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
 ) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
     let thermo = constants.into_effective_custom()?;
     let (out_u, out_v, out_mag) = diagnose_ivt_strided_core(
-        ColSlice::from_slice(q),
-        ColSlice::from_slice(u),
-        ColSlice::from_slice(v),
+        FloatSlice::from_slice(q),
+        FloatSlice::from_slice(u),
+        FloatSlice::from_slice(v),
         n_outer,
         nlev,
         n_inner,
@@ -3576,9 +2744,9 @@ pub fn diagnose_ivt_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_ivt_strided_core(
-    q: ColSlice<'_>,
-    u: ColSlice<'_>,
-    v: ColSlice<'_>,
+    q: FloatSlice<'_>,
+    u: FloatSlice<'_>,
+    v: FloatSlice<'_>,
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
@@ -3670,25 +2838,10 @@ fn diagnose_ivt_strided_core(
             ps,
         } => {
             let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
-            if let Some(ps_slice) = ps {
-                validate_surface_pressures(ps_slice, ncol)?;
-            }
-            let p1d = if is_full {
-                Pressure1D::from_full(p_half, nlev, p_top, p_bottom, ps.is_some())?
-            } else {
-                Pressure1D::from_half(p_half, nlev, p_top, p_bottom, ps.is_some())?
-            };
+            let p1d = prepare_1d_pressure_coord(p_half, is_full, ps, ncol, nlev, p_top, p_bottom)?;
 
-            let fast_weights = if !has_bounds && ps.is_none() {
-                Some((&p1d.dp[..], (0, nlev)))
-            } else if let Some(ref w) = p1d.eff_weights {
-                Some((&w[..], p1d.active_range))
-            } else {
-                None
-            };
-
-            if let Some((weights, (k_start, k_end))) = fast_weights {
-                if !weights.is_empty() && k_start == 0 && k_end == 0 && weights[0].is_nan() {
+            if let Some((weights, (k_start, k_end))) = p1d.fast_weights(has_bounds, ps.is_some()) {
+                if p1d.scalar_bounds_nan {
                     out_u.fill_nan();
                     out_v.fill_nan();
                     out_mag.fill_nan();
@@ -3775,16 +2928,7 @@ fn diagnose_ivt_strided_core(
             ps,
         } => {
             let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
-            let p_nlev = nlev + usize::from(!is_full);
-            if p_half.len() != ncol * p_nlev {
-                return Err(FullposError::DimensionMismatch {
-                    expected: format!("N-D pressure len {}", ncol * p_nlev),
-                    actual: p_half.len().to_string(),
-                });
-            }
-            if let Some(ps_slice) = ps {
-                validate_surface_pressures(ps_slice, ncol)?;
-            }
+            let p_nlev = validate_nd_pressure_coord(p_half, is_full, ps, ncol, nlev)?;
 
             let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let ctx = IvtNdCtx {
@@ -4012,6 +3156,37 @@ impl EnergyHydro4Scratch {
     }
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_energy_finalized(
+    sd: &mut ColOutMut<'_>,
+    sm: &mut Option<ColOutMut<'_>>,
+    sk: &mut Option<ColOutMut<'_>>,
+    lj: usize,
+    s_dse: f64,
+    any_d: u8,
+    nan_d: u8,
+    s_mse: f64,
+    any_m: u8,
+    nan_m: u8,
+    s_ke: f64,
+    any_k: u8,
+    nan_k: u8,
+    any_w: bool,
+    skipna: bool,
+    g: f64,
+) {
+    write_energy_col(
+        sd,
+        sm,
+        sk,
+        lj,
+        finalize_energy_val(s_dse, any_d, nan_d, any_w, skipna, g),
+        finalize_energy_val(s_mse, any_m, nan_m, any_w, skipna, g),
+        finalize_energy_val(s_ke, any_k, nan_k, any_w, skipna, g),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_explicit_col_skipna(
     t_col: &[f64],
@@ -4024,15 +3199,13 @@ fn eval_explicit_col_skipna(
     thermo: CustomThermo,
 ) -> (f64, f64, f64) {
     let nlev = t_col.len();
+    let has_q = q_col.is_some();
+    let has_ke = u_col.is_some() && v_col.is_some();
     let mut s_dse = 0.0_f64;
     let mut s_mse = 0.0_f64;
     let mut s_ke = 0.0_f64;
-    let mut any_dse = false;
-    let mut any_mse = false;
-    let mut any_ke = false;
-    let mut nan_dse = false;
-    let mut nan_mse = false;
-    let mut nan_ke = false;
+    let (mut any_d, mut any_m, mut any_k) = (0_u8, 0_u8, 0_u8);
+    let (mut nan_d, mut nan_m, mut nan_k) = (0_u8, 0_u8, 0_u8);
     let mut any_w = false;
 
     for k in 0..nlev {
@@ -4045,53 +3218,38 @@ fn eval_explicit_col_skipna(
         }
         if w > 0.0 {
             any_w = true;
-            let tk = t_col[k];
-            let pk = phi_col[k];
-            let dse_ok = tk.is_finite() && pk.is_finite();
-            if dse_ok {
-                s_dse += (thermo.cp_dry() * tk + pk) * w;
-                any_dse = true;
-            } else if !skipna {
-                nan_dse = true;
-            }
-            if let Some(qc) = q_col {
-                let qk = qc[k];
-                if dse_ok && qk.is_finite() {
-                    s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
-                    any_mse = true;
-                } else if !skipna {
-                    nan_mse = true;
-                }
-            }
-            if let (Some(uc), Some(vc)) = (u_col, v_col) {
-                let uk = uc[k];
-                let vk = vc[k];
-                if uk.is_finite() && vk.is_finite() {
-                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                    any_ke = true;
-                } else if !skipna {
-                    nan_ke = true;
-                }
-            }
+            let uv = match (u_col, v_col) {
+                (Some(uc), Some(vc)) => Some((uc[k], vc[k])),
+                _ => None,
+            };
+            step_energy_layer(
+                w,
+                t_col[k],
+                q_col.map_or(0.0, |qc| qc[k]),
+                phi_col[k],
+                has_q,
+                uv,
+                skipna,
+                thermo,
+                &mut s_dse,
+                &mut any_d,
+                &mut nan_d,
+                if has_q { Some(&mut s_mse) } else { None },
+                if has_q { Some(&mut any_m) } else { None },
+                if has_q { Some(&mut nan_m) } else { None },
+                if has_ke { Some(&mut s_ke) } else { None },
+                if has_ke { Some(&mut any_k) } else { None },
+                if has_ke { Some(&mut nan_k) } else { None },
+            );
         }
     }
 
-    let dse_v = if nan_dse || (skipna && any_w && !any_dse) {
-        f64::NAN
-    } else {
-        s_dse / thermo.g()
-    };
-    let mse_v = if nan_mse || (skipna && any_w && !any_mse) {
-        f64::NAN
-    } else {
-        s_mse / thermo.g()
-    };
-    let ke_v = if nan_ke || (skipna && any_w && !any_ke) {
-        f64::NAN
-    } else {
-        s_ke / thermo.g()
-    };
-    (dse_v, mse_v, ke_v)
+    let g = thermo.g();
+    (
+        finalize_energy_val(s_dse, any_d, nan_d, any_w, skipna, g),
+        finalize_energy_val(s_mse, any_m, nan_m, any_w, skipna, g),
+        finalize_energy_val(s_ke, any_k, nan_k, any_w, skipna, g),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4100,10 +3258,10 @@ fn eval_explicit_col_skipna(
 fn eval_hybrid_hydrostatic_1d_scalar(
     j: usize,
     lj: usize,
-    t: ColSlice<'_>,
-    q: Option<ColSlice<'_>>,
-    u: Option<ColSlice<'_>>,
-    v: Option<ColSlice<'_>>,
+    t: FloatSlice<'_>,
+    q: Option<FloatSlice<'_>>,
+    u: Option<FloatSlice<'_>>,
+    v: Option<FloatSlice<'_>>,
     orog: BoundSpec<'_>,
     hyb: &HybridPrecomp<'_>,
     ps: &[f64],
@@ -4137,16 +3295,12 @@ fn eval_hybrid_hydrostatic_1d_scalar(
         return;
     }
 
+    let has_q = q.is_some();
+    let has_ke = u.is_some() && v.is_some();
     let mut phi_bot = orog_j;
-    let mut s_dse = 0.0_f64;
-    let mut s_mse = 0.0_f64;
-    let mut s_ke = 0.0_f64;
-    let mut any_dse = false;
-    let mut any_mse = false;
-    let mut any_ke = false;
-    let mut nan_dse = false;
-    let mut nan_mse = false;
-    let mut nan_ke = false;
+    let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut any_d, mut any_m, mut any_k) = (0_u8, 0_u8, 0_u8);
+    let (mut nan_d, mut nan_m, mut nan_k) = (0_u8, 0_u8, 0_u8);
     let mut any_w = false;
 
     let mut step = |k: usize| {
@@ -4161,19 +3315,8 @@ fn eval_hybrid_hydrostatic_1d_scalar(
         };
         let tk = t.get_f64(off + k);
         let qk = q.map_or(0.0, |qc| qc.get_f64(off + k));
-        let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
-            thermo.r_moist(qk)
-        } else {
-            thermo.rd()
-        };
-        let phi_k = if skipna && !tk.is_finite() {
-            f64::NAN
-        } else {
-            let rt = r_moist * tk;
-            let pk = phi_bot + alph * rt;
-            phi_bot += rt * lnpr;
-            pk
-        };
+        let phi_k =
+            step_hydrostatic_phi_layer(tk, qk, has_q, lnpr, alph, skipna, thermo, &mut phi_bot);
 
         let w = if has_bounds {
             layer_overlap(p_t, p_b, et, eb)
@@ -4182,31 +3325,29 @@ fn eval_hybrid_hydrostatic_1d_scalar(
         };
         if w > 0.0 {
             any_w = true;
-            if tk.is_finite() && phi_k.is_finite() {
-                s_dse += (thermo.cp_dry() * tk + phi_k) * w;
-                any_dse = true;
-                if q.is_some() {
-                    if qk.is_finite() {
-                        s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
-                        any_mse = true;
-                    } else if !skipna {
-                        nan_mse = true;
-                    }
-                }
-            } else if !skipna {
-                nan_dse = true;
-                nan_mse = true;
-            }
-            if let (Some(uc), Some(vc)) = (u, v) {
-                let uk = uc.get_f64(off + k);
-                let vk = vc.get_f64(off + k);
-                if uk.is_finite() && vk.is_finite() {
-                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                    any_ke = true;
-                } else if !skipna {
-                    nan_ke = true;
-                }
-            }
+            let uv = match (u, v) {
+                (Some(uc), Some(vc)) => Some((uc.get_f64(off + k), vc.get_f64(off + k))),
+                _ => None,
+            };
+            step_energy_layer(
+                w,
+                tk,
+                qk,
+                phi_k,
+                has_q,
+                uv,
+                skipna,
+                thermo,
+                &mut s_dse,
+                &mut any_d,
+                &mut nan_d,
+                if has_q { Some(&mut s_mse) } else { None },
+                if has_q { Some(&mut any_m) } else { None },
+                if has_q { Some(&mut nan_m) } else { None },
+                if has_ke { Some(&mut s_ke) } else { None },
+                if has_ke { Some(&mut any_k) } else { None },
+                if has_ke { Some(&mut nan_k) } else { None },
+            );
         }
     };
 
@@ -4220,33 +3361,35 @@ fn eval_hybrid_hydrostatic_1d_scalar(
         }
     }
 
-    let dse_out = if nan_dse || (skipna && any_w && !any_dse) {
-        f64::NAN
-    } else {
-        s_dse / thermo.g()
-    };
-    let mse_out = if nan_mse || (skipna && any_w && !any_mse) {
-        f64::NAN
-    } else {
-        s_mse / thermo.g()
-    };
-    let ke_out = if nan_ke || (skipna && any_w && !any_ke) {
-        f64::NAN
-    } else {
-        s_ke / thermo.g()
-    };
-    write_energy_col(cdse, cmse, cke, lj, dse_out, mse_out, ke_out);
+    write_energy_finalized(
+        cdse,
+        cmse,
+        cke,
+        lj,
+        s_dse,
+        any_d,
+        nan_d,
+        s_mse,
+        any_m,
+        nan_m,
+        s_ke,
+        any_k,
+        nan_k,
+        any_w,
+        skipna,
+        thermo.g(),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 fn eval_energy_1d_explicit_exact(
-    t: ColSlice<'_>,
-    q: Option<ColSlice<'_>>,
-    phi: ColSlice<'_>,
-    u: Option<ColSlice<'_>>,
-    v: Option<ColSlice<'_>>,
+    t: FloatSlice<'_>,
+    q: Option<FloatSlice<'_>>,
+    phi: FloatSlice<'_>,
+    u: Option<FloatSlice<'_>>,
+    v: Option<FloatSlice<'_>>,
     weights: &[f64],
     k_start: usize,
     k_end: usize,
@@ -4261,9 +3404,11 @@ fn eval_energy_1d_explicit_exact(
     sk: &mut Option<ColOutMut<'_>>,
     thermo: CustomThermo,
 ) {
+    let has_q = q.is_some();
+    let has_ke = u.is_some() && v.is_some();
     let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut any_d, mut any_m, mut any_k) = (false, false, false);
-    let (mut nan_d, mut nan_m, mut nan_k) = (false, false, false);
+    let (mut any_d, mut any_m, mut any_k) = (0_u8, 0_u8, 0_u8);
+    let (mut nan_d, mut nan_m, mut nan_k) = (0_u8, 0_u8, 0_u8);
     let mut any_w = false;
 
     let col_base = if n_inner == 1 {
@@ -4275,63 +3420,60 @@ fn eval_energy_1d_explicit_exact(
         if w > 0.0 {
             any_w = true;
             let idx = col_base + k * n_inner;
-            let tk = t.get_f64(idx);
-            let pk = phi.get_f64(idx);
-            if tk.is_finite() && pk.is_finite() {
-                s_dse += (thermo.cp_dry() * tk + pk) * w;
-                any_d = true;
-                if let Some(qs) = q {
-                    let qk = qs.get_f64(idx);
-                    if qk.is_finite() {
-                        s_mse += (thermo.cp_dry() * tk + pk + thermo.lv() * qk) * w;
-                        any_m = true;
-                    } else if !skipna {
-                        nan_m = true;
-                    }
-                }
-            } else if !skipna {
-                nan_d = true;
-                nan_m = true;
-            }
-            if let (Some(us), Some(vs)) = (u, v) {
-                let uk = us.get_f64(idx);
-                let vk = vs.get_f64(idx);
-                if uk.is_finite() && vk.is_finite() {
-                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                    any_k = true;
-                } else if !skipna {
-                    nan_k = true;
-                }
-            }
+            let uv = match (u, v) {
+                (Some(us), Some(vs)) => Some((us.get_f64(idx), vs.get_f64(idx))),
+                _ => None,
+            };
+            step_energy_layer(
+                w,
+                t.get_f64(idx),
+                q.map_or(0.0, |qs| qs.get_f64(idx)),
+                phi.get_f64(idx),
+                has_q,
+                uv,
+                skipna,
+                thermo,
+                &mut s_dse,
+                &mut any_d,
+                &mut nan_d,
+                if has_q { Some(&mut s_mse) } else { None },
+                if has_q { Some(&mut any_m) } else { None },
+                if has_q { Some(&mut nan_m) } else { None },
+                if has_ke { Some(&mut s_ke) } else { None },
+                if has_ke { Some(&mut any_k) } else { None },
+                if has_ke { Some(&mut nan_k) } else { None },
+            );
         }
     }
 
-    let dse_v = if nan_d || (skipna && any_w && !any_d) {
-        f64::NAN
-    } else {
-        s_dse / thermo.g()
-    };
-    let mse_v = if nan_m || (skipna && any_w && !any_m) {
-        f64::NAN
-    } else {
-        s_mse / thermo.g()
-    };
-    let ke_v = if nan_k || (skipna && any_w && !any_k) {
-        f64::NAN
-    } else {
-        s_ke / thermo.g()
-    };
-    write_energy_col(sd, sm, sk, lj, dse_v, mse_v, ke_v);
+    write_energy_finalized(
+        sd,
+        sm,
+        sk,
+        lj,
+        s_dse,
+        any_d,
+        nan_d,
+        s_mse,
+        any_m,
+        nan_m,
+        s_ke,
+        any_k,
+        nan_k,
+        any_w,
+        skipna,
+        thermo.g(),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 fn eval_energy_1d_hydro_exact(
-    t: ColSlice<'_>,
-    q: Option<ColSlice<'_>>,
-    u: Option<ColSlice<'_>>,
-    v: Option<ColSlice<'_>>,
+    t: FloatSlice<'_>,
+    q: Option<FloatSlice<'_>>,
+    u: Option<FloatSlice<'_>>,
+    v: Option<FloatSlice<'_>>,
     orog: BoundSpec<'_>,
     weights: &[f64],
     lnpr: &[f64],
@@ -4354,10 +3496,12 @@ fn eval_energy_1d_hydro_exact(
         write_energy_nan(sd, sm, sk, lj);
         return;
     }
+    let has_q = q.is_some();
+    let has_ke = u.is_some() && v.is_some();
     let mut phi_bot = orog_j;
     let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
-    let (mut any_d, mut any_m, mut any_k) = (false, false, false);
-    let (mut nan_d, mut nan_m, mut nan_k) = (false, false, false);
+    let (mut any_d, mut any_m, mut any_k) = (0_u8, 0_u8, 0_u8);
+    let (mut nan_d, mut nan_m, mut nan_k) = (0_u8, 0_u8, 0_u8);
     let mut any_w = false;
 
     let col_base = if n_inner == 1 {
@@ -4369,47 +3513,42 @@ fn eval_energy_1d_hydro_exact(
         let idx = col_base + k * n_inner;
         let tk = t.get_f64(idx);
         let qk = q.map_or(0.0, |qs| qs.get_f64(idx));
-        let phi_k = if skipna && !tk.is_finite() {
-            f64::NAN
-        } else {
-            let r_moist = if q.is_some() && (!skipna || qk.is_finite()) {
-                thermo.r_moist(qk)
-            } else {
-                thermo.rd()
-            };
-            let rt = r_moist * tk;
-            let pk = phi_bot + alph[k] * rt;
-            phi_bot += rt * lnpr[k];
-            pk
-        };
+        let phi_k = step_hydrostatic_phi_layer(
+            tk,
+            qk,
+            has_q,
+            lnpr[k],
+            alph[k],
+            skipna,
+            thermo,
+            &mut phi_bot,
+        );
         let w = weights[k];
         if w > 0.0 {
             any_w = true;
-            if tk.is_finite() && phi_k.is_finite() {
-                s_dse += (thermo.cp_dry() * tk + phi_k) * w;
-                any_d = true;
-                if q.is_some() {
-                    if qk.is_finite() {
-                        s_mse += (thermo.cp_dry() * tk + phi_k + thermo.lv() * qk) * w;
-                        any_m = true;
-                    } else if !skipna {
-                        nan_m = true;
-                    }
-                }
-            } else if !skipna {
-                nan_d = true;
-                nan_m = true;
-            }
-            if let (Some(us), Some(vs)) = (u, v) {
-                let uk = us.get_f64(idx);
-                let vk = vs.get_f64(idx);
-                if uk.is_finite() && vk.is_finite() {
-                    s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                    any_k = true;
-                } else if !skipna {
-                    nan_k = true;
-                }
-            }
+            let uv = match (u, v) {
+                (Some(us), Some(vs)) => Some((us.get_f64(idx), vs.get_f64(idx))),
+                _ => None,
+            };
+            step_energy_layer(
+                w,
+                tk,
+                qk,
+                phi_k,
+                has_q,
+                uv,
+                skipna,
+                thermo,
+                &mut s_dse,
+                &mut any_d,
+                &mut nan_d,
+                if has_q { Some(&mut s_mse) } else { None },
+                if has_q { Some(&mut any_m) } else { None },
+                if has_q { Some(&mut nan_m) } else { None },
+                if has_ke { Some(&mut s_ke) } else { None },
+                if has_ke { Some(&mut any_k) } else { None },
+                if has_ke { Some(&mut nan_k) } else { None },
+            );
         }
     };
 
@@ -4423,30 +3562,32 @@ fn eval_energy_1d_hydro_exact(
         }
     }
 
-    let dse_v = if nan_d || (skipna && any_w && !any_d) {
-        f64::NAN
-    } else {
-        s_dse / thermo.g()
-    };
-    let mse_v = if nan_m || (skipna && any_w && !any_m) {
-        f64::NAN
-    } else {
-        s_mse / thermo.g()
-    };
-    let ke_v = if nan_k || (skipna && any_w && !any_k) {
-        f64::NAN
-    } else {
-        s_ke / thermo.g()
-    };
-    write_energy_col(sd, sm, sk, lj, dse_v, mse_v, ke_v);
+    write_energy_finalized(
+        sd,
+        sm,
+        sk,
+        lj,
+        s_dse,
+        any_d,
+        nan_d,
+        s_mse,
+        any_m,
+        nan_m,
+        s_ke,
+        any_k,
+        nan_k,
+        any_w,
+        skipna,
+        thermo.g(),
+    );
 }
 
 struct EnergyHybExplicitCtx<'a> {
-    t: ColSlice<'a>,
-    q: Option<ColSlice<'a>>,
-    phi: ColSlice<'a>,
-    u: Option<ColSlice<'a>>,
-    v: Option<ColSlice<'a>>,
+    t: FloatSlice<'a>,
+    q: Option<FloatSlice<'a>>,
+    phi: FloatSlice<'a>,
+    u: Option<FloatSlice<'a>>,
+    v: Option<FloatSlice<'a>>,
     hyb: &'a HybridPrecomp<'a>,
     ps: &'a [f64],
     p_top: BoundSpec<'a>,
@@ -4668,6 +3809,8 @@ fn run_energy_hyb_explicit_strided_tile(
     }
 
     // Bounded strided explicit phi
+    let has_q = ctx.q.is_some();
+    let has_ke = ctx.u.is_some() && ctx.v.is_some();
     for lj in 0..tile_cols {
         let j = o * n_inner + col_start + lj;
         let ps_j = ps_row[lj];
@@ -4680,8 +3823,8 @@ fn run_energy_hyb_explicit_strided_tile(
         let mut sdse = 0.0_f64;
         let mut smse = 0.0_f64;
         let mut ske = 0.0_f64;
-        let (mut ad, mut am, mut ak_f) = (false, false, false);
-        let (mut nd, mut nm, mut nk) = (false, false, false);
+        let (mut ad, mut am, mut ak_f) = (0_u8, 0_u8, 0_u8);
+        let (mut nd, mut nm, mut nk) = (0_u8, 0_u8, 0_u8);
         let mut any_w = false;
         for k in 0..nlev {
             let p0 = ak[k] + bk[k] * ps_j;
@@ -4695,66 +3838,58 @@ fn run_energy_hyb_explicit_strided_tile(
             if w > 0.0 {
                 any_w = true;
                 let idx = (o * nlev + k) * n_inner + col_start + lj;
-                let tk = ctx.t.get_f64(idx);
-                let pk = ctx.phi.get_f64(idx);
-                if tk.is_finite() && pk.is_finite() {
-                    sdse += (ctx.thermo.cp_dry() * tk + pk) * w;
-                    ad = true;
-                    if let Some(qs) = ctx.q {
-                        let qk = qs.get_f64(idx);
-                        if qk.is_finite() {
-                            smse += (ctx.thermo.cp_dry() * tk + pk + ctx.thermo.lv() * qk) * w;
-                            am = true;
-                        } else if !ctx.skipna {
-                            nm = true;
-                        }
-                    }
-                } else if !ctx.skipna {
-                    nd = true;
-                    nm = true;
-                }
-                if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
-                    let uk = us.get_f64(idx);
-                    let vk = vs.get_f64(idx);
-                    if uk.is_finite() && vk.is_finite() {
-                        ske += 0.5 * (uk * uk + vk * vk) * w;
-                        ak_f = true;
-                    } else if !ctx.skipna {
-                        nk = true;
-                    }
-                }
+                let uv = match (ctx.u, ctx.v) {
+                    (Some(us), Some(vs)) => Some((us.get_f64(idx), vs.get_f64(idx))),
+                    _ => None,
+                };
+                step_energy_layer(
+                    w,
+                    ctx.t.get_f64(idx),
+                    ctx.q.map_or(0.0, |qs| qs.get_f64(idx)),
+                    ctx.phi.get_f64(idx),
+                    has_q,
+                    uv,
+                    ctx.skipna,
+                    ctx.thermo,
+                    &mut sdse,
+                    &mut ad,
+                    &mut nd,
+                    if has_q { Some(&mut smse) } else { None },
+                    if has_q { Some(&mut am) } else { None },
+                    if has_q { Some(&mut nm) } else { None },
+                    if has_ke { Some(&mut ske) } else { None },
+                    if has_ke { Some(&mut ak_f) } else { None },
+                    if has_ke { Some(&mut nk) } else { None },
+                );
             }
         }
-        write_energy_col(
+        write_energy_finalized(
             sd,
             sm,
             sk,
             lj,
-            if nd || (ctx.skipna && any_w && !ad) {
-                f64::NAN
-            } else {
-                sdse / ctx.thermo.g()
-            },
-            if nm || (ctx.skipna && any_w && !am) {
-                f64::NAN
-            } else {
-                smse / ctx.thermo.g()
-            },
-            if nk || (ctx.skipna && any_w && !ak_f) {
-                f64::NAN
-            } else {
-                ske / ctx.thermo.g()
-            },
+            sdse,
+            ad,
+            nd,
+            smse,
+            am,
+            nm,
+            ske,
+            ak_f,
+            nk,
+            any_w,
+            ctx.skipna,
+            ctx.thermo.g(),
         );
     }
     Ok(())
 }
 
 struct EnergyHybHydroCtx<'a> {
-    t: ColSlice<'a>,
-    q: Option<ColSlice<'a>>,
-    u: Option<ColSlice<'a>>,
-    v: Option<ColSlice<'a>>,
+    t: FloatSlice<'a>,
+    q: Option<FloatSlice<'a>>,
+    u: Option<FloatSlice<'a>>,
+    v: Option<FloatSlice<'a>>,
     orog: BoundSpec<'a>,
     hyb: &'a HybridPrecomp<'a>,
     ps: &'a [f64],
@@ -5230,9 +4365,12 @@ fn run_energy_hyb_hydro_strided_tile(
         {
             let j = o * n_inner + col_start + lj;
             let ps_j = ps_row[lj];
+            let has_q = ctx.q.is_some();
+            let has_ke = ctx.u.is_some() && ctx.v.is_some();
             let mut phi_bot = ctx.orog.get(j).unwrap_or(0.0);
             let (mut sdse, mut smse, mut ske) = (0.0_f64, 0.0_f64, 0.0_f64);
-            let (mut ad, mut am, mut ak_f) = (false, false, false);
+            let (mut ad, mut am, mut ak_f) = (0_u8, 0_u8, 0_u8);
+            let (mut nd, mut nm, mut nk) = (0_u8, 0_u8, 0_u8);
             let mut any_w = false;
             let mut step_skip = |k: usize| {
                 let idx = (o * nlev + k) * n_inner + col_start + lj;
@@ -5251,19 +4389,16 @@ fn run_energy_hyb_hydro_strided_tile(
                 );
                 let tk = ctx.t.get_f64(idx);
                 let qk = ctx.q.map_or(0.0, |qs| qs.get_f64(idx));
-                let r_moist = if ctx.q.is_some() && qk.is_finite() {
-                    ctx.thermo.r_moist(qk)
-                } else {
-                    ctx.thermo.rd()
-                };
-                let phi_k = if tk.is_finite() {
-                    let rt = r_moist * tk;
-                    let pk = phi_bot + alph * rt;
-                    phi_bot += rt * lnpr;
-                    pk
-                } else {
-                    f64::NAN
-                };
+                let phi_k = step_hydrostatic_phi_layer(
+                    tk,
+                    qk,
+                    has_q,
+                    lnpr,
+                    alph,
+                    true,
+                    ctx.thermo,
+                    &mut phi_bot,
+                );
                 let w = if ctx.has_bounds {
                     layer_overlap(p_t, p_b, scratch.et_tile[lj], scratch.eb_tile[lj])
                 } else {
@@ -5271,26 +4406,29 @@ fn run_energy_hyb_hydro_strided_tile(
                 };
                 if w > 0.0 {
                     any_w = true;
-                    if tk.is_finite() && phi_k.is_finite() {
-                        sdse += (ctx.thermo.cp_dry() * tk + phi_k) * w;
-                        ad = true;
-                        if let Some(qs) = ctx.q {
-                            let qv = qs.get_f64(idx);
-                            if qv.is_finite() {
-                                smse +=
-                                    (ctx.thermo.cp_dry() * tk + phi_k + ctx.thermo.lv() * qv) * w;
-                                am = true;
-                            }
-                        }
-                    }
-                    if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
-                        let uk = us.get_f64(idx);
-                        let vk = vs.get_f64(idx);
-                        if uk.is_finite() && vk.is_finite() {
-                            ske += 0.5 * (uk * uk + vk * vk) * w;
-                            ak_f = true;
-                        }
-                    }
+                    let uv = match (ctx.u, ctx.v) {
+                        (Some(us), Some(vs)) => Some((us.get_f64(idx), vs.get_f64(idx))),
+                        _ => None,
+                    };
+                    step_energy_layer(
+                        w,
+                        tk,
+                        qk,
+                        phi_k,
+                        has_q,
+                        uv,
+                        true,
+                        ctx.thermo,
+                        &mut sdse,
+                        &mut ad,
+                        &mut nd,
+                        if has_q { Some(&mut smse) } else { None },
+                        if has_q { Some(&mut am) } else { None },
+                        if has_q { Some(&mut nm) } else { None },
+                        if has_ke { Some(&mut ske) } else { None },
+                        if has_ke { Some(&mut ak_f) } else { None },
+                        if has_ke { Some(&mut nk) } else { None },
+                    );
                 }
             };
             if !ctx.hyb.reversed {
@@ -5302,26 +4440,23 @@ fn run_energy_hyb_hydro_strided_tile(
                     step_skip(k);
                 }
             }
-            write_energy_col(
+            write_energy_finalized(
                 sd,
                 sm,
                 sk,
                 lj,
-                if any_w && !ad {
-                    f64::NAN
-                } else {
-                    sdse / ctx.thermo.g()
-                },
-                if any_w && !am {
-                    f64::NAN
-                } else {
-                    smse / ctx.thermo.g()
-                },
-                if any_w && !ak_f {
-                    f64::NAN
-                } else {
-                    ske / ctx.thermo.g()
-                },
+                sdse,
+                ad,
+                nd,
+                smse,
+                am,
+                nm,
+                ske,
+                ak_f,
+                nk,
+                any_w,
+                true,
+                ctx.thermo.g(),
             );
         } else {
             write_energy_col(
@@ -5339,11 +4474,11 @@ fn run_energy_hyb_hydro_strided_tile(
 }
 
 struct EnergyP1dFastCtx<'a> {
-    t: ColSlice<'a>,
-    q: Option<ColSlice<'a>>,
-    phi: Option<ColSlice<'a>>,
-    u: Option<ColSlice<'a>>,
-    v: Option<ColSlice<'a>>,
+    t: FloatSlice<'a>,
+    q: Option<FloatSlice<'a>>,
+    phi: Option<FloatSlice<'a>>,
+    u: Option<FloatSlice<'a>>,
+    v: Option<FloatSlice<'a>>,
     orog: BoundSpec<'a>,
     weights: &'a [f64],
     lnpr: &'a [f64],
@@ -5823,14 +4958,14 @@ fn run_energy_p1d_fast_hydro_strided_tile(
 }
 
 struct EnergyPressureGenCtx<'a> {
-    t: ColSlice<'a>,
-    q: Option<ColSlice<'a>>,
-    phi: Option<ColSlice<'a>>,
-    u: Option<ColSlice<'a>>,
-    v: Option<ColSlice<'a>>,
+    t: FloatSlice<'a>,
+    q: Option<FloatSlice<'a>>,
+    phi: Option<FloatSlice<'a>>,
+    u: Option<FloatSlice<'a>>,
+    v: Option<FloatSlice<'a>>,
     orog: BoundSpec<'a>,
     p1d_opt: Option<&'a Pressure1D>,
-    p_nd: ColSlice<'a>,
+    p_nd: FloatSlice<'a>,
     is_full: bool,
     p_nlev: usize,
     ps: Option<&'a [f64]>,
@@ -5926,9 +5061,11 @@ fn run_energy_pressure_gen_tile(
             continue;
         };
 
+        let has_q = ctx.q.is_some();
+        let has_ke = ctx.u.is_some() && ctx.v.is_some();
         let (mut s_dse, mut s_mse, mut s_ke) = (0.0_f64, 0.0_f64, 0.0_f64);
-        let (mut any_d, mut any_m, mut any_k) = (false, false, false);
-        let (mut nan_d, mut nan_m, mut nan_k) = (false, false, false);
+        let (mut any_d, mut any_m, mut any_k) = (0_u8, 0_u8, 0_u8);
+        let (mut nan_d, mut nan_m, mut nan_k) = (0_u8, 0_u8, 0_u8);
         let mut any_w = false;
 
         if let Some(phi_slice) = ctx.phi {
@@ -5937,9 +5074,9 @@ fn run_energy_pressure_gen_tile(
                 let hi = p_hi_slice[k];
                 if !lo.is_finite() || !hi.is_finite() {
                     if !ctx.skipna {
-                        nan_d = true;
-                        nan_m = true;
-                        nan_k = true;
+                        nan_d = 1;
+                        nan_m = 1;
+                        nan_k = 1;
                         break;
                     }
                     continue;
@@ -5965,34 +5102,29 @@ fn run_energy_pressure_gen_tile(
                 if w > 0.0 {
                     any_w = true;
                     let idx = (o * nlev + k) * n_inner + col_start + lj;
-                    let tk = ctx.t.get_f64(idx);
-                    let pk = phi_slice.get_f64(idx);
-                    if tk.is_finite() && pk.is_finite() {
-                        s_dse += (ctx.thermo.cp_dry() * tk + pk) * w;
-                        any_d = true;
-                        if let Some(qs) = ctx.q {
-                            let qk = qs.get_f64(idx);
-                            if qk.is_finite() {
-                                s_mse += (ctx.thermo.cp_dry() * tk + pk + ctx.thermo.lv() * qk) * w;
-                                any_m = true;
-                            } else if !ctx.skipna {
-                                nan_m = true;
-                            }
-                        }
-                    } else if !ctx.skipna {
-                        nan_d = true;
-                        nan_m = true;
-                    }
-                    if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
-                        let uk = us.get_f64(idx);
-                        let vk = vs.get_f64(idx);
-                        if uk.is_finite() && vk.is_finite() {
-                            s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                            any_k = true;
-                        } else if !ctx.skipna {
-                            nan_k = true;
-                        }
-                    }
+                    let uv = match (ctx.u, ctx.v) {
+                        (Some(us), Some(vs)) => Some((us.get_f64(idx), vs.get_f64(idx))),
+                        _ => None,
+                    };
+                    step_energy_layer(
+                        w,
+                        ctx.t.get_f64(idx),
+                        ctx.q.map_or(0.0, |qs| qs.get_f64(idx)),
+                        phi_slice.get_f64(idx),
+                        has_q,
+                        uv,
+                        ctx.skipna,
+                        ctx.thermo,
+                        &mut s_dse,
+                        &mut any_d,
+                        &mut nan_d,
+                        if has_q { Some(&mut s_mse) } else { None },
+                        if has_q { Some(&mut any_m) } else { None },
+                        if has_q { Some(&mut nan_m) } else { None },
+                        if has_ke { Some(&mut s_ke) } else { None },
+                        if has_ke { Some(&mut any_k) } else { None },
+                        if has_ke { Some(&mut nan_k) } else { None },
+                    );
                 }
             }
         } else {
@@ -6009,9 +5141,9 @@ fn run_energy_pressure_gen_tile(
                 let hi = p_hi_slice[k];
                 if !lo.is_finite() || !hi.is_finite() {
                     if !ctx.skipna {
-                        nan_d = true;
-                        nan_m = true;
-                        nan_k = true;
+                        nan_d = 1;
+                        nan_m = 1;
+                        nan_k = 1;
                     }
                     return;
                 }
@@ -6042,27 +5174,19 @@ fn run_energy_pressure_gen_tile(
                 let qk = ctx.q.map_or(0.0, |qs| qs.get_f64(idx));
 
                 let phi_k = if hydro_valid {
-                    if ctx.skipna && !tk.is_finite() {
-                        f64::NAN
-                    } else {
-                        let is_top = (lo - col_top).abs() <= 1.0e-12;
-                        let (lnpr, alph) = eval_gphpre_layer_fast(
-                            lo,
-                            hydro_hi,
-                            is_top,
-                            has_zero_top,
-                            top_pressure,
-                        );
-                        let r_moist = if ctx.q.is_some() && (!ctx.skipna || qk.is_finite()) {
-                            ctx.thermo.r_moist(qk)
-                        } else {
-                            ctx.thermo.rd()
-                        };
-                        let rt = r_moist * tk;
-                        let pk = phi_bot + alph * rt;
-                        phi_bot += rt * lnpr;
-                        pk
-                    }
+                    let is_top = (lo - col_top).abs() <= 1.0e-12;
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(lo, hydro_hi, is_top, has_zero_top, top_pressure);
+                    step_hydrostatic_phi_layer(
+                        tk,
+                        qk,
+                        has_q,
+                        lnpr,
+                        alph,
+                        ctx.skipna,
+                        ctx.thermo,
+                        &mut phi_bot,
+                    )
                 } else {
                     0.0
                 };
@@ -6074,32 +5198,29 @@ fn run_energy_pressure_gen_tile(
                 };
                 if w > 0.0 {
                     any_w = true;
-                    if tk.is_finite() && phi_k.is_finite() {
-                        s_dse += (ctx.thermo.cp_dry() * tk + phi_k) * w;
-                        any_d = true;
-                        if ctx.q.is_some() {
-                            if qk.is_finite() {
-                                s_mse +=
-                                    (ctx.thermo.cp_dry() * tk + phi_k + ctx.thermo.lv() * qk) * w;
-                                any_m = true;
-                            } else if !ctx.skipna {
-                                nan_m = true;
-                            }
-                        }
-                    } else if !ctx.skipna {
-                        nan_d = true;
-                        nan_m = true;
-                    }
-                    if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
-                        let uk = us.get_f64(idx);
-                        let vk = vs.get_f64(idx);
-                        if uk.is_finite() && vk.is_finite() {
-                            s_ke += 0.5 * (uk * uk + vk * vk) * w;
-                            any_k = true;
-                        } else if !ctx.skipna {
-                            nan_k = true;
-                        }
-                    }
+                    let uv = match (ctx.u, ctx.v) {
+                        (Some(us), Some(vs)) => Some((us.get_f64(idx), vs.get_f64(idx))),
+                        _ => None,
+                    };
+                    step_energy_layer(
+                        w,
+                        tk,
+                        qk,
+                        phi_k,
+                        has_q,
+                        uv,
+                        ctx.skipna,
+                        ctx.thermo,
+                        &mut s_dse,
+                        &mut any_d,
+                        &mut nan_d,
+                        if has_q { Some(&mut s_mse) } else { None },
+                        if has_q { Some(&mut any_m) } else { None },
+                        if has_q { Some(&mut nan_m) } else { None },
+                        if has_ke { Some(&mut s_ke) } else { None },
+                        if has_ke { Some(&mut any_k) } else { None },
+                        if has_ke { Some(&mut nan_k) } else { None },
+                    );
                 }
             };
 
@@ -6114,26 +5235,23 @@ fn run_energy_pressure_gen_tile(
             }
         }
 
-        write_energy_col(
+        write_energy_finalized(
             sd,
             sm,
             sk,
             lj,
-            if nan_d || (ctx.skipna && any_w && !any_d) {
-                f64::NAN
-            } else {
-                s_dse / ctx.thermo.g()
-            },
-            if nan_m || (ctx.skipna && any_w && !any_m) {
-                f64::NAN
-            } else {
-                s_mse / ctx.thermo.g()
-            },
-            if nan_k || (ctx.skipna && any_w && !any_k) {
-                f64::NAN
-            } else {
-                s_ke / ctx.thermo.g()
-            },
+            s_dse,
+            any_d,
+            nan_d,
+            s_mse,
+            any_m,
+            nan_m,
+            s_ke,
+            any_k,
+            nan_k,
+            any_w,
+            ctx.skipna,
+            ctx.thermo.g(),
         );
     }
     Ok(())
@@ -6200,11 +5318,11 @@ pub fn diagnose_column_energy_strided_with_constants<T: ZeroAllocFloat, P: Fullp
 ) -> Result<ColumnEnergyResult<T>> {
     let thermo = constants.into_effective_custom()?;
     let (out_dse, out_mse, out_ke) = diagnose_column_energy_strided_core(
-        ColSlice::from_slice(t),
-        q.map(ColSlice::from_slice),
-        phi.map(ColSlice::from_slice),
-        u.map(ColSlice::from_slice),
-        v.map(ColSlice::from_slice),
+        FloatSlice::from_slice(t),
+        q.map(FloatSlice::from_slice),
+        phi.map(FloatSlice::from_slice),
+        u.map(FloatSlice::from_slice),
+        v.map(FloatSlice::from_slice),
         orog,
         n_outer,
         nlev,
@@ -6226,11 +5344,11 @@ pub fn diagnose_column_energy_strided_with_constants<T: ZeroAllocFloat, P: Fullp
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_column_energy_strided_core(
-    t: ColSlice<'_>,
-    q: Option<ColSlice<'_>>,
-    phi: Option<ColSlice<'_>>,
-    u: Option<ColSlice<'_>>,
-    v: Option<ColSlice<'_>>,
+    t: FloatSlice<'_>,
+    q: Option<FloatSlice<'_>>,
+    phi: Option<FloatSlice<'_>>,
+    u: Option<FloatSlice<'_>>,
+    v: Option<FloatSlice<'_>>,
     orog: BoundSpec<'_>,
     n_outer: usize,
     nlev: usize,
@@ -6399,34 +5517,25 @@ fn diagnose_column_energy_strided_core(
             ps,
         } => {
             let is_full = matches!(coord, ColVerticalCoord::FullPressures { .. });
-            if let Some(ps_slice) = ps {
-                validate_surface_pressures(ps_slice, ncol)?;
-            }
-            let p1d_opt = if is_1d {
-                Some(if is_full {
-                    Pressure1D::from_full(p_half, nlev, p_top, p_bottom, ps.is_some())?
-                } else {
-                    Pressure1D::from_half(p_half, nlev, p_top, p_bottom, ps.is_some())?
-                })
+            let (p1d_opt, p_nlev) = if is_1d {
+                (
+                    Some(prepare_1d_pressure_coord(
+                        p_half, is_full, ps, ncol, nlev, p_top, p_bottom,
+                    )?),
+                    nlev + usize::from(!is_full),
+                )
             } else {
-                let p_nlev = nlev + usize::from(!is_full);
-                if p_half.len() != ncol * p_nlev {
-                    return Err(FullposError::DimensionMismatch {
-                        expected: format!("N-D pressure len {}", ncol * p_nlev),
-                        actual: p_half.len().to_string(),
-                    });
-                }
-                None
+                (
+                    None,
+                    validate_nd_pressure_coord(p_half, is_full, ps, ncol, nlev)?,
+                )
             };
 
             if let Some(ref p1d) = p1d_opt {
-                let fast_weights = if !has_bounds && ps.is_none() {
-                    Some((&p1d.dp[..], (0, nlev)))
-                } else {
-                    p1d.eff_weights.as_ref().map(|w| (&w[..], p1d.active_range))
-                };
-                if let Some((weights, (k_start, k_end))) = fast_weights {
-                    if !weights.is_empty() && k_start == 0 && k_end == 0 && weights[0].is_nan() {
+                if let Some((weights, (k_start, k_end))) =
+                    p1d.fast_weights(has_bounds, ps.is_some())
+                {
+                    if p1d.scalar_bounds_nan {
                         out_dse.fill_nan();
                         fill_nan_opt(&mut out_mse);
                         fill_nan_opt(&mut out_ke);
@@ -6547,7 +5656,6 @@ fn diagnose_column_energy_strided_core(
                 }
             }
 
-            let p_nlev = nlev + usize::from(!is_full);
             let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
             let ctx = EnergyPressureGenCtx {
                 t,

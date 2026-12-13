@@ -1127,6 +1127,53 @@ pub(crate) fn ppintp_point(
     }
 }
 
+/// Single-point linear interpolation in pressure for `PPQ`.
+#[inline(always)]
+pub(crate) fn ppq_linear_point(p: f64, p_lo: f64, p_hi: f64, v_lo: f64, v_hi: f64) -> f64 {
+    let w = (p - p_hi) / (p_lo - p_hi);
+    v_hi + w * (v_lo - v_hi)
+}
+
+/// Single-point linear interpolation in `ln(p)` for `PPUV` `(u, v)`.
+#[inline(always)]
+pub(crate) fn ppuv_linear_point(
+    lnp: f64,
+    lnp_lo: f64,
+    lnp_hi: f64,
+    u_lo: f64,
+    u_hi: f64,
+    v_lo: f64,
+    v_hi: f64,
+) -> (f64, f64) {
+    let w = (lnp - lnp_hi) / (lnp_lo - lnp_hi);
+    (u_hi + w * (u_lo - u_hi), v_hi + w * (v_lo - v_hi))
+}
+
+/// Lagrange denominators `(zden1, zden2)` for 3-point `PPITPQ` quadratic interpolation.
+#[inline(always)]
+pub(crate) fn ppitpq_dens(x1: f64, x2: f64, x3: f64) -> (f64, f64) {
+    ((x2 - x1) * (x1 - x3), (x2 - x3) * (x1 - x3))
+}
+
+/// Lagrange weights `(w1, w2)` for 3-point `PPITPQ` quadratic interpolation.
+#[inline(always)]
+pub(crate) fn ppitpq_weights(
+    x: f64,
+    x1: f64,
+    x2: f64,
+    x3: f64,
+    zden1: f64,
+    zden2: f64,
+) -> (f64, f64) {
+    ((x - x2) * (x - x3) / zden1, (x - x1) * (x - x2) / zden2)
+}
+
+/// Evaluate 3-point `PPITPQ` quadratic interpolant from precomputed weights `(w1, w2)`.
+#[inline(always)]
+pub(crate) fn ppitpq_eval_with_weights(f1: f64, f2: f64, f3: f64, w1: f64, w2: f64) -> f64 {
+    f2 + (f2 - f1) * w1 - (f2 - f3) * w2
+}
+
 /// Quadratic top-level override for one target coordinate (`PPITPQ`, `ppitpq.F90` lines 109-143).
 ///
 /// Overwrites `*pzpp` when `prpresc < prxp(i2, ksl)`.
@@ -1150,13 +1197,9 @@ pub(crate) fn ppitpq_point(
     if prpresc < x2 {
         let x1 = tables.prxp(i1, ksl);
         let x3 = tables.prxp(i3, ksl);
-        let zden1 = (x2 - x1) * (x1 - x3);
-        let zden2 = (x2 - x3) * (x1 - x3);
-        let f1 = pfld[i1];
-        let f2 = pfld[i2];
-        let f3 = pfld[i3];
-        *pzpp = f2 + (f2 - f1) * (prpresc - x2) * (prpresc - x3) / zden1
-            - (f2 - f3) * (prpresc - x1) * (prpresc - x2) / zden2;
+        let (zden1, zden2) = ppitpq_dens(x1, x2, x3);
+        let (w1, w2) = ppitpq_weights(prpresc, x1, x2, x3, zden1, zden2);
+        *pzpp = ppitpq_eval_with_weights(pfld[i1], pfld[i2], pfld[i3], w1, w2);
     }
 }
 
@@ -1337,6 +1380,54 @@ pub(crate) fn ppuv_col_blend_masked(
     }
 }
 
+/// Asymmetric log-pressure shape factor `zgam` shared by `PPT` and `PPGEOP` brackets.
+#[inline(always)]
+pub(crate) fn pp_lnp_zgam(lnp_lo: f64, lnp_hi: f64, lnh: f64, denom: f64) -> f64 {
+    if denom == 0.0 {
+        0.0
+    } else {
+        (lnp_lo + lnp_hi - 2.0 * lnh) / denom
+    }
+}
+
+/// `PPT` quadratic departure shape factor `zxx + 3 * zgam * zxx * (zxx - 1)`.
+#[inline(always)]
+pub(crate) fn ppt_interior_quad_shape(zxx: f64, zgam: f64) -> f64 {
+    zxx + 3.0 * zgam * zxx * (zxx - 1.0)
+}
+
+/// `PPT` interpolation between the lowest full model level and surface (`!LDBELS && LDBELO`).
+#[inline(always)]
+pub(crate) fn ppt_below_full_point(
+    ptstar: f64,
+    ptf_bot: f64,
+    lnp: f64,
+    ln_psurf: f64,
+    ln_pbot: f64,
+) -> f64 {
+    let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
+    ptstar + zxx * (ptf_bot - ptstar)
+}
+
+/// `PPT` below-surface lapse-rate coefficient `zalpha` (`ppt.F90:292-301`).
+#[inline]
+pub(crate) fn ppt_extrap_alpha(porog: f64, pt0: f64, rd: f64, rg: f64) -> f64 {
+    let ztxx = 298.0;
+    let zfi2000 = 2000.0 * rg;
+    let zfi2500 = 2500.0 * rg;
+    let zusdfi = 1.0 / (zfi2500 - zfi2000);
+    let zalpc = -RDTDZ1 * rd / rg;
+    let zxxx = rd * ((porog - zfi2000) * zusdfi).clamp(0.0, 1.0);
+    (zalpc + zxxx * (ztxx - pt0).min(0.0) / porog.max(zfi2000)).max(0.0)
+}
+
+/// `PPT` below-surface 3rd-order Taylor hydrostatic temperature extrapolation (`LDBELS && LDEXTR`).
+#[inline(always)]
+pub(crate) fn ppt_extrap_below_surface(ptstar: f64, zalpha: f64, lnp: f64, ln_psurf: f64) -> f64 {
+    let zalp = zalpha * (lnp - ln_psurf);
+    ptstar * (1.0 + (1.0 + (0.5 + zalp / 6.0) * zalp) * zalp)
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn ppt_eval_point_f64(
@@ -1369,16 +1460,14 @@ fn ppt_eval_point_f64(
         } else {
             let denom = ln_ibl - ln_iab;
             let zxx = (ln_ibl - lnp) / denom;
-            let zgam = (ln_iab + ln_ibl - 2.0 * ln_h_iab) / denom;
-            df * (zxx + 3.0 * zgam * zxx * (zxx - 1.0))
+            let zgam = pp_lnp_zgam(ln_iab, ln_ibl, ln_h_iab, denom);
+            df * ppt_interior_quad_shape(zxx, zgam)
         };
         st_t_target * rd / zrp + ztf_buf[ibl] + quad_term
     } else if !b.ldbels {
-        let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
-        ptstar + zxx * (ptf_bot - ptstar)
+        ppt_below_full_point(ptstar, ptf_bot, lnp, ln_psurf, ln_pbot)
     } else if ldextr {
-        let zalp = zalpha * (lnp - ln_psurf);
-        ptstar * (1.0 + (1.0 + (0.5 + zalp / 6.0) * zalp) * zalp)
+        ppt_extrap_below_surface(ptstar, zalpha, lnp, ln_psurf)
     } else {
         ptf_bot
     }
@@ -1415,13 +1504,7 @@ fn ppt_col_f64(
 
     // Below-surface extrapolation coefficient (ppt.F90 lines 292-301)
     let zalpha = if ldextr {
-        let ztxx = 298.0;
-        let zfi2000 = 2000.0 * rg;
-        let zfi2500 = 2500.0 * rg;
-        let zusdfi = 1.0 / (zfi2500 - zfi2000);
-        let zalpc = -RDTDZ1 * rd / rg;
-        let zxxx = rd * ((porog - zfi2000) * zusdfi).clamp(0.0, 1.0);
-        (zalpc + zxxx * (ztxx - pt0).min(0.0) / porog.max(zfi2000)).max(0.0)
+        ppt_extrap_alpha(porog, pt0, rd, rg)
     } else {
         0.0
     };
@@ -1520,13 +1603,7 @@ fn ppt_col_blend_masked_f64(
     }
 
     let zalpha = if ldextr {
-        let ztxx = 298.0;
-        let zfi2000 = 2000.0 * rg;
-        let zfi2500 = 2500.0 * rg;
-        let zusdfi = 1.0 / (zfi2500 - zfi2000);
-        let zalpc = -RDTDZ1 * rd / rg;
-        let zxxx = rd * ((porog - zfi2000) * zusdfi).clamp(0.0, 1.0);
-        (zalpc + zxxx * (ztxx - pt0).min(0.0) / porog.max(zfi2000)).max(0.0)
+        ppt_extrap_alpha(porog, pt0, rd, rg)
     } else {
         0.0
     };
@@ -3821,6 +3898,93 @@ pub fn ctstar_point_with_constants(
     ))
 }
 
+/// OpenIFS CY49R1 `PPGEOP` below-surface downward extrapolation coefficients `(ztstar, zalpha)`
+/// (`ppgeop.F90:306-327`).
+#[inline]
+pub(crate) fn ppgeop_extrap_coeffs(ptstar: f64, orog: f64, rd: f64, rg: f64) -> (f64, f64) {
+    let ztx = 290.5;
+    let zty = 255.0;
+    let zdtdzsg = -RDTDZ1 / rg;
+    let ztstar = if ptstar < zty {
+        0.5 * (zty + ptstar)
+    } else if ptstar < ztx {
+        ptstar
+    } else {
+        0.5 * (ztx + ptstar)
+    };
+    let mut zt0 = ztstar + zdtdzsg * orog;
+    if ztx > ztstar && zt0 > ztx {
+        zt0 = ztx;
+    } else if ztx <= ztstar && zt0 > ztstar {
+        zt0 = ztstar;
+    }
+    let zorog = fortran_sign(orog.abs().max(1.0), orog);
+    let zalpha = rd * (zt0 - ztstar) / zorog;
+    (ztstar, zalpha)
+}
+
+/// `PPGEOP` below-surface geopotential extrapolation (`LDBELS && LDEXTR`).
+#[inline(always)]
+pub(crate) fn ppgeop_extrap_below_surface(
+    orog: f64,
+    rd: f64,
+    ztstar: f64,
+    zalpha: f64,
+    lnp: f64,
+    ln_psurf: f64,
+) -> f64 {
+    let zlnprt = lnp - ln_psurf;
+    let zalflpr = zalpha * zlnprt;
+    orog - rd * ztstar * zlnprt * (1.0 + zalflpr * (0.5 + zalflpr / 6.0))
+}
+
+/// `PPGEOP` departure between lowest full model level and surface (`!LDBELS && LDBELO`).
+#[inline(always)]
+pub(crate) fn ppgeop_below_full_dep(lnp: f64, ln_psurf: f64, ln_pbot: f64, zfldf_bot: f64) -> f64 {
+    let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
+    zxx * zfldf_bot
+}
+
+/// `PPGEOP` interior bracket departure integral between adjacent full levels.
+#[inline(always)]
+pub(crate) fn ppgeop_interior_dep(
+    zfldf_hi: f64,
+    sttf_hi: f64,
+    sttf_lo: f64,
+    lnp: f64,
+    lnp_hi: f64,
+    denom: f64,
+    zgam: f64,
+) -> f64 {
+    let dlnp = lnp_hi - lnp;
+    let zxx = if denom == 0.0 { 0.0 } else { dlnp / denom };
+    let zval = (0.5 + zgam * (zxx - 1.5)) * zxx;
+    zfldf_hi + dlnp * (sttf_hi + (sttf_lo - sttf_hi) * zval)
+}
+
+/// `PPGEOP` top-layer isothermal departure extrapolation above `k = 0`.
+#[inline(always)]
+pub(crate) fn ppgeop_top_dep(zfldf_top: f64, sttf_top: f64, lnp: f64, lnp_top: f64) -> f64 {
+    zfldf_top + (lnp_top - lnp) * sttf_top
+}
+
+/// Reconstruct total geopotential `orog - zstzh + zstzp(pt) + dep` from a `PPGEOP` departure.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ppgeop_from_dep(
+    orog: f64,
+    zstzh: f64,
+    pt: f64,
+    lnp: f64,
+    dep: f64,
+    icao_zp: &[f64; 9],
+    rd: f64,
+    rg: f64,
+) -> f64 {
+    let (_, zstzp) = ppsta_eval_table(pt, lnp, icao_zp, rd, rg);
+    orog - zstzh + zstzp + dep
+}
+
 /// Zero-allocation single-column OpenIFS CY49R1 `PPGEOP` (`ppgeop.F90`, `LOLDPP = false`, `LDEXTR = true`).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -3867,24 +4031,7 @@ fn ppgeop_col_f64(
     let (_, zstzh) = ppsta_eval_table(tables.presh[nlev], tables.ln_presh[nlev], icao_zp, rd, rg);
 
     // 1.6 Downward extrapolation coefficients (ppgeop.F90:306-327)
-    let ztx = 290.5;
-    let zty = 255.0;
-    let zdtdzsg = -RDTDZ1 / rg;
-    let ztstar = if ptstar < zty {
-        0.5 * (zty + ptstar)
-    } else if ptstar < ztx {
-        ptstar
-    } else {
-        0.5 * (ztx + ptstar)
-    };
-    let mut zt0 = ztstar + zdtdzsg * orog;
-    if ztx > ztstar && zt0 > ztx {
-        zt0 = ztx;
-    } else if ztx <= ztstar && zt0 > ztstar {
-        zt0 = ztstar;
-    }
-    let zorog = fortran_sign(orog.abs().max(1.0), orog);
-    let zalpha = rd * (zt0 - ztstar) / zorog;
+    let (ztstar, zalpha) = ppgeop_extrap_coeffs(ptstar, orog, rd, rg);
 
     let ln_psurf = tables.ln_presh[nlev];
     let ln_pbot = tables.ln_presf[nlev];
@@ -3895,9 +4042,7 @@ fn ppgeop_col_f64(
         .enumerate()
     {
         if b.ldbels {
-            let zlnprt = lnp - ln_psurf;
-            let zalflpr = zalpha * zlnprt;
-            out[lev] = orog - rd * ztstar * zlnprt * (1.0 + zalflpr * (0.5 + zalflpr / 6.0));
+            out[lev] = ppgeop_extrap_below_surface(orog, rd, ztstar, zalpha, lnp, ln_psurf);
         } else {
             let dep = if !b.ldbelo {
                 let ibl = b.klevb_full;
@@ -3905,25 +4050,20 @@ fn ppgeop_col_f64(
                 let ln_iab = tables.ln_presf[ibl - 1];
                 let ln_h_iab = tables.ln_presh[ibl - 1];
                 let denom = ln_ibl - ln_iab;
-                let zxx = if denom == 0.0 {
-                    0.0
-                } else {
-                    (ln_ibl - lnp) / denom
-                };
-                let zgam = if denom == 0.0 {
-                    0.0
-                } else {
-                    (ln_iab + ln_ibl - 2.0 * ln_h_iab) / denom
-                };
-                let zval = (0.5 + zgam * (zxx - 1.5)) * zxx;
-                zfldf[ibl - 1]
-                    + (ln_ibl - lnp) * (zsttf[ibl] + (zsttf[ibl - 1] - zsttf[ibl]) * zval)
+                let zgam = pp_lnp_zgam(ln_iab, ln_ibl, ln_h_iab, denom);
+                ppgeop_interior_dep(
+                    zfldf[ibl - 1],
+                    zsttf[ibl],
+                    zsttf[ibl - 1],
+                    lnp,
+                    ln_ibl,
+                    denom,
+                    zgam,
+                )
             } else {
-                let zxx = (ln_psurf - lnp) / (ln_psurf - ln_pbot);
-                zxx * zfldf[nlev - 1]
+                ppgeop_below_full_dep(lnp, ln_psurf, ln_pbot, zfldf[nlev - 1])
             };
-            let (_, zstzp) = ppsta_eval_table(p, lnp, icao_zp, rd, rg);
-            out[lev] = orog - zstzh + zstzp + dep;
+            out[lev] = ppgeop_from_dep(orog, zstzh, p, lnp, dep, icao_zp, rd, rg);
         }
     }
 }

@@ -178,73 +178,21 @@ impl HybridTopPrefix {
         let mut alph = vec![0.0_f64; m];
         let mut rtgr = vec![0.0_f64; m];
 
-        let k_start = if has_zero_top {
-            if presh[1] <= 0.0 {
-                return Err(FullposError::NumericalError(format!(
-                    "gphpre: non-positive half-level pressure at level 1: {}",
-                    presh[1]
-                )));
-            }
-            let dp0 = presh[1] - presh[0];
-            if dp0 == 0.0 {
-                return Err(FullposError::NumericalError(
-                    "gphpre: zero pressure thickness at top model layer".to_string(),
-                ));
-            }
-            let rdp0 = 1.0 / dp0;
-            delp[0] = dp0;
-            rdelp[0] = rdp0;
-            lnpr[0] = (presh[1] / top_pressure).ln();
-            alph[0] = RHYDR0;
-            rtgr[0] = rdp0 * vdelb[0];
-            1
-        } else {
-            if presh[0] <= 0.0 {
-                return Err(FullposError::NumericalError(format!(
-                    "gphpre: non-positive top half-level pressure: {}",
-                    presh[0]
-                )));
-            }
-            0
-        };
-
-        if k_start < m {
-            let mut inv_prev = 1.0 / presh[k_start];
-            for k in k_start..m {
-                let p_bot = presh[k + 1];
-                let p_top = presh[k];
-                if p_bot <= 0.0 {
-                    return Err(FullposError::NumericalError(format!(
-                        "gphpre: non-positive half-level pressure at level {}: {p_bot}",
-                        k + 1
-                    )));
-                }
-                let dp = p_bot - p_top;
-                if dp == 0.0 {
-                    return Err(FullposError::NumericalError(format!(
-                        "gphpre: zero pressure thickness at layer {k}"
-                    )));
-                }
-                let rdp = 1.0 / dp;
-                let ln_ratio = (p_bot * inv_prev).ln();
-                delp[k] = dp;
-                rdelp[k] = rdp;
-                lnpr[k] = ln_ratio;
-                alph[k] = 1.0 - p_top * rdp * ln_ratio;
-                rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
-                inv_prev = 1.0 / p_bot;
-            }
-        }
-
-        if laprxpk {
-            for k in 0..m {
-                presf[k] = 0.5 * (presh[k] + presh[k + 1]);
-            }
-        } else {
-            for k in 0..m {
-                presf[k] = (-alph[k]).exp() * presh[k + 1];
-            }
-        }
+        let k_start = init_gphpre_top(
+            &presh,
+            vdelb,
+            has_zero_top,
+            top_pressure,
+            &mut delp,
+            &mut rdelp,
+            &mut lnpr,
+            &mut alph,
+            &mut rtgr,
+        )?;
+        eval_gphpre_xyb_range(
+            k_start, m, vdelb, vc, &presh, &mut delp, &mut rdelp, &mut lnpr, &mut alph, &mut rtgr,
+        )?;
+        fill_gphpre_presf_range(0, m, laprxpk, &presh, &alph, &mut presf);
 
         let pp = Self::populate_pp_tables(&presh, &presf);
 
@@ -445,6 +393,173 @@ pub(crate) fn compute_pp_pressures_col_with_prefix(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn init_gphpre_top(
+    presh: &[f64],
+    vdelb: &[f64],
+    has_zero_top: bool,
+    top_pressure: f64,
+    delp: &mut [f64],
+    rdelp: &mut [f64],
+    lnpr: &mut [f64],
+    alph: &mut [f64],
+    rtgr: &mut [f64],
+) -> Result<usize> {
+    if has_zero_top {
+        if presh[1] <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: non-positive half-level pressure at level 1: {}",
+                presh[1]
+            )));
+        }
+        let dp0 = presh[1] - presh[0];
+        if dp0 == 0.0 {
+            return Err(FullposError::NumericalError(
+                "gphpre: zero pressure thickness at top model layer".to_string(),
+            ));
+        }
+        let rdp0 = 1.0 / dp0;
+        delp[0] = dp0;
+        rdelp[0] = rdp0;
+        lnpr[0] = (presh[1] / top_pressure).ln();
+        alph[0] = RHYDR0;
+        rtgr[0] = rdp0 * vdelb[0];
+        Ok(1)
+    } else {
+        if presh[0] <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: non-positive top half-level pressure: {}",
+                presh[0]
+            )));
+        }
+        Ok(0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_gphpre_xyb_range(
+    k_start: usize,
+    k_end: usize,
+    vdelb: &[f64],
+    vc: &[f64],
+    presh: &[f64],
+    delp: &mut [f64],
+    rdelp: &mut [f64],
+    lnpr: &mut [f64],
+    alph: &mut [f64],
+    rtgr: &mut [f64],
+) -> Result<()> {
+    if k_start >= k_end {
+        return Ok(());
+    }
+    let mut inv_prev = 1.0 / presh[k_start];
+    for k in k_start..k_end {
+        let p_bot = presh[k + 1];
+        let p_top = presh[k];
+        if p_bot <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: non-positive half-level pressure at level {}: {p_bot}",
+                k + 1
+            )));
+        }
+        let dp = p_bot - p_top;
+        if dp == 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: zero pressure thickness at layer {k}"
+            )));
+        }
+        let rdp = 1.0 / dp;
+        let ln_ratio = (p_bot * inv_prev).ln();
+        delp[k] = dp;
+        rdelp[k] = rdp;
+        lnpr[k] = ln_ratio;
+        alph[k] = 1.0 - p_top * rdp * ln_ratio;
+        rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
+        inv_prev = 1.0 / p_bot;
+    }
+    Ok(())
+}
+
+#[inline]
+fn fill_gphpre_presf_range(
+    k_start: usize,
+    k_end: usize,
+    laprxpk: bool,
+    presh: &[f64],
+    alph: &[f64],
+    presf: &mut [f64],
+) {
+    if laprxpk {
+        for k in k_start..k_end {
+            presf[k] = 0.5 * (presh[k] + presh[k + 1]);
+        }
+    } else {
+        for k in k_start..k_end {
+            presf[k] = (-alph[k]).exp() * presh[k + 1];
+        }
+    }
+}
+
+#[inline]
+fn fill_gphpre_presh_tail(ak: &[f64], bk: &[f64], ps: f64, k_start: usize, presh: &mut [f64]) {
+    let nlev = presh.len() - 1;
+    for k in k_start..nlev {
+        presh[k] = ak[k] + bk[k] * ps;
+    }
+    presh[nlev] = ps;
+}
+
+#[inline]
+fn eval_gphpre_presf_midpoint_range(
+    k_start: usize,
+    k_end: usize,
+    presh: &[f64],
+    presf: &mut [f64],
+) -> Result<()> {
+    for k in k_start..k_end {
+        let p_bot = presh[k + 1];
+        let p_top = presh[k];
+        if p_bot <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: non-positive half-level pressure at level {}: {p_bot}",
+                k + 1
+            )));
+        }
+        if p_bot == p_top {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: zero pressure thickness at layer {k}"
+            )));
+        }
+        presf[k] = 0.5 * (p_top + p_bot);
+    }
+    Ok(())
+}
+
+/// Validate `ps`, compute `vdelb`/`vc`, detect `has_zero_top`, and build `HybridTopPrefix`
+/// for hybrid-coordinate `GPHPRE` batch kernels.
+pub(crate) fn prepare_gphpre_batch(
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    laprxpk: bool,
+    top_pressure: f64,
+) -> Result<(Vec<f64>, Vec<f64>, bool, HybridTopPrefix)> {
+    let (vdelb, vc) = build_vdelb_vc(ak, bk);
+    for &p_s in ps {
+        if !p_s.is_finite() || p_s <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "surface pressure must be positive and finite, got {p_s}"
+            )));
+        }
+    }
+    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, laprxpk)?;
+    Ok((vdelb, vc, has_zero_top, prefix))
+}
+
 /// Compute CY49R1 `GPHPRE` half/full pressures and `XYB` factors for a single column,
 /// reusing precomputed pure-pressure top levels from [`HybridTopPrefix`] (bit-for-bit identical
 /// to [`gphpre_col`]).
@@ -501,46 +616,9 @@ pub(crate) fn gphpre_col_with_prefix(
     alph[..m].copy_from_slice(&prefix.alph);
     rtgr[..m].copy_from_slice(&prefix.rtgr);
 
-    for k in (m + 1)..nlev {
-        presh[k] = ak[k] + bk[k] * ps;
-    }
-    presh[nlev] = ps;
-
-    let mut inv_prev = 1.0 / presh[m];
-    for k in m..nlev {
-        let p_bot = presh[k + 1];
-        let p_top = presh[k];
-        if p_bot <= 0.0 {
-            return Err(FullposError::NumericalError(format!(
-                "gphpre: non-positive half-level pressure at level {}: {p_bot}",
-                k + 1
-            )));
-        }
-        let dp = p_bot - p_top;
-        if dp == 0.0 {
-            return Err(FullposError::NumericalError(format!(
-                "gphpre: zero pressure thickness at layer {k}"
-            )));
-        }
-        let rdp = 1.0 / dp;
-        let ln_ratio = (p_bot * inv_prev).ln();
-        delp[k] = dp;
-        rdelp[k] = rdp;
-        lnpr[k] = ln_ratio;
-        alph[k] = 1.0 - p_top * rdp * ln_ratio;
-        rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
-        inv_prev = 1.0 / p_bot;
-    }
-
-    if laprxpk {
-        for k in m..nlev {
-            presf[k] = 0.5 * (presh[k] + presh[k + 1]);
-        }
-    } else {
-        for k in m..nlev {
-            presf[k] = (-alph[k]).exp() * presh[k + 1];
-        }
-    }
+    fill_gphpre_presh_tail(ak, bk, ps, m + 1, presh);
+    eval_gphpre_xyb_range(m, nlev, vdelb, vc, presh, delp, rdelp, lnpr, alph, rtgr)?;
+    fill_gphpre_presf_range(m, nlev, laprxpk, presh, alph, presf);
     Ok(())
 }
 
@@ -567,34 +645,11 @@ pub(crate) fn gphpre_pressures_col_with_prefix(
     if m > 0 {
         presh[..=m].copy_from_slice(&prefix.presh);
         presf[..m].copy_from_slice(&prefix.presf);
-        for k in (m + 1)..nlev {
-            presh[k] = ak[k] + bk[k] * ps;
-        }
-        presh[nlev] = ps;
-        for k in m..nlev {
-            let p_bot = presh[k + 1];
-            let p_top = presh[k];
-            if p_bot <= 0.0 {
-                return Err(FullposError::NumericalError(format!(
-                    "gphpre: non-positive half-level pressure at level {}: {p_bot}",
-                    k + 1
-                )));
-            }
-            if p_bot == p_top {
-                return Err(FullposError::NumericalError(format!(
-                    "gphpre: zero pressure thickness at layer {k}"
-                )));
-            }
-            presf[k] = 0.5 * (p_top + p_bot);
-        }
-        return Ok(());
+        fill_gphpre_presh_tail(ak, bk, ps, m + 1, presh);
+        return eval_gphpre_presf_midpoint_range(m, nlev, presh, presf);
     }
 
-    for k in 0..nlev {
-        presh[k] = ak[k] + bk[k] * ps;
-    }
-    presh[nlev] = ps;
-
+    fill_gphpre_presh_tail(ak, bk, ps, 0, presh);
     let k_start = if has_zero_top {
         if presh[1] <= 0.0 {
             return Err(FullposError::NumericalError(format!(
@@ -618,23 +673,7 @@ pub(crate) fn gphpre_pressures_col_with_prefix(
         }
         0
     };
-    for k in k_start..nlev {
-        let p_bot = presh[k + 1];
-        let p_top = presh[k];
-        if p_bot <= 0.0 {
-            return Err(FullposError::NumericalError(format!(
-                "gphpre: non-positive half-level pressure at level {}: {p_bot}",
-                k + 1
-            )));
-        }
-        if p_bot == p_top {
-            return Err(FullposError::NumericalError(format!(
-                "gphpre: zero pressure thickness at layer {k}"
-            )));
-        }
-        presf[k] = 0.5 * (p_top + p_bot);
-    }
-    Ok(())
+    eval_gphpre_presf_midpoint_range(k_start, nlev, presh, presf)
 }
 
 /// Compute CY49R1 `GPHPRE` half/full pressures and `XYB` factors for a single column.
@@ -666,78 +705,22 @@ pub(crate) fn gphpre_col(
             "surface pressure must be positive and finite, got {ps}"
         )));
     }
-    for k in 0..nlev {
-        presh[k] = ak[k] + bk[k] * ps;
-    }
-    presh[nlev] = ps;
-
-    let k_start = if has_zero_top {
-        // IFIRST == 2 in gphpre.F90 (top half-level pressure <= TOPPRES)
-        if presh[1] <= 0.0 {
-            return Err(FullposError::NumericalError(format!(
-                "gphpre: non-positive half-level pressure at level 1: {}",
-                presh[1]
-            )));
-        }
-        let dp0 = presh[1] - presh[0];
-        if dp0 == 0.0 {
-            return Err(FullposError::NumericalError(
-                "gphpre: zero pressure thickness at top model layer".to_string(),
-            ));
-        }
-        let rdp0 = 1.0 / dp0;
-        delp[0] = dp0;
-        rdelp[0] = rdp0;
-        lnpr[0] = (presh[1] / top_pressure).ln();
-        alph[0] = RHYDR0;
-        rtgr[0] = rdp0 * vdelb[0];
-        1
-    } else {
-        if presh[0] <= 0.0 {
-            return Err(FullposError::NumericalError(format!(
-                "gphpre: non-positive top half-level pressure: {}",
-                presh[0]
-            )));
-        }
-        0
-    };
-
-    let mut inv_prev = 1.0 / presh[k_start];
-    for k in k_start..nlev {
-        let p_bot = presh[k + 1];
-        let p_top = presh[k];
-        if p_bot <= 0.0 {
-            return Err(FullposError::NumericalError(format!(
-                "gphpre: non-positive half-level pressure at level {}: {p_bot}",
-                k + 1
-            )));
-        }
-        let dp = p_bot - p_top;
-        if dp == 0.0 {
-            return Err(FullposError::NumericalError(format!(
-                "gphpre: zero pressure thickness at layer {k}"
-            )));
-        }
-        let rdp = 1.0 / dp;
-        let ln_ratio = (p_bot * inv_prev).ln();
-        delp[k] = dp;
-        rdelp[k] = rdp;
-        lnpr[k] = ln_ratio;
-        alph[k] = 1.0 - p_top * rdp * ln_ratio;
-        rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
-        inv_prev = 1.0 / p_bot;
-    }
-
-    if laprxpk {
-        for k in 0..nlev {
-            presf[k] = 0.5 * (presh[k] + presh[k + 1]);
-        }
-    } else {
-        for k in 0..nlev {
-            presf[k] = (-alph[k]).exp() * presh[k + 1];
-        }
-    }
-
+    fill_gphpre_presh_tail(ak, bk, ps, 0, presh);
+    let k_start = init_gphpre_top(
+        presh,
+        vdelb,
+        has_zero_top,
+        top_pressure,
+        delp,
+        rdelp,
+        lnpr,
+        alph,
+        rtgr,
+    )?;
+    eval_gphpre_xyb_range(
+        k_start, nlev, vdelb, vc, presh, delp, rdelp, lnpr, alph, rtgr,
+    )?;
+    fill_gphpre_presf_range(0, nlev, laprxpk, presh, alph, presf);
     Ok(())
 }
 
@@ -765,26 +748,10 @@ pub fn gphpre_with_laprxpk(
         ));
     }
 
-    let mut vdelb = vec![0.0_f64; nlev];
-    let mut vc = vec![0.0_f64; nlev];
-    for k in 0..nlev {
-        vdelb[k] = bk[k + 1] - bk[k];
-        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
-    }
-
-    for &p_s in ps {
-        if !p_s.is_finite() || p_s <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "surface pressure must be positive and finite, got {p_s}"
-            )));
-        }
-    }
-
     // Match gphpre.F90 lines 235-245 global IFIRST test over the column set.
     let top_pressure = fullpos_core::runtime_config::top_pressure_pa();
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
-    let prefix =
-        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, laprxpk)?;
+    let (vdelb, vc, has_zero_top, prefix) =
+        prepare_gphpre_batch(ak, bk, ps, laprxpk, top_pressure)?;
 
     let nlev_h = nlev + 1;
     let total_f = ncol * nlev;
@@ -1844,7 +1811,7 @@ pub fn diagnose_potential_vorticity_with_constants<T: FullposFloat>(
     coriolis: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<PotentialVorticityDiagnostics<T>> {
-    gppvo_with_gradients_and_constants(
+    gppvo_with_constants(
         ncol,
         nlev,
         u,
@@ -1860,7 +1827,6 @@ pub fn diagnose_potential_vorticity_with_constants<T: FullposFloat>(
         bk,
         ps,
         coriolis,
-        false,
         constants,
     )
 }
@@ -1951,6 +1917,17 @@ pub(crate) fn gprh_point(
     )
 }
 
+#[derive(Clone, Copy)]
+enum GprhPressure<'a> {
+    Pres1D(&'a [f64]),
+    Pres2D(&'a [f64]),
+    Hybrid {
+        ak: &'a [f64],
+        bk: &'a [f64],
+        ps: &'a [f64],
+    },
+}
+
 /// Compute relative humidity `(ncol, nlev)` from `(temperature, specific_humidity, pressure)`
 /// via OpenIFS CY49R1 `GPRH` (`gprh.F90` + `FOEEWM`/`FOEEWMO`), in cache-resident 256-column tiles.
 ///
@@ -1971,13 +1948,17 @@ pub fn gprh<T: FullposFloat>(
     rh_min: f64,
     rh_max: f64,
 ) -> Result<Vec<T>> {
-    gprh_impl(
+    let p_mode = if pressure_is_1d {
+        GprhPressure::Pres1D(pressure)
+    } else {
+        GprhPressure::Pres2D(pressure)
+    };
+    gprh_unified_impl(
         FloatSlice::from_slice(temperature),
         FloatSlice::from_slice(specific_humidity),
-        pressure,
+        p_mode,
         ncol,
         nlev,
-        pressure_is_1d,
         water_only,
         clip,
         rh_min,
@@ -2002,13 +1983,17 @@ pub fn gprh_with_constants<T: FullposFloat>(
     rh_max: f64,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    gprh_impl(
+    let p_mode = if pressure_is_1d {
+        GprhPressure::Pres1D(pressure)
+    } else {
+        GprhPressure::Pres2D(pressure)
+    };
+    gprh_unified_impl(
         FloatSlice::from_slice(temperature),
         FloatSlice::from_slice(specific_humidity),
-        pressure,
+        p_mode,
         ncol,
         nlev,
-        pressure_is_1d,
         water_only,
         clip,
         rh_min,
@@ -2016,120 +2001,6 @@ pub fn gprh_with_constants<T: FullposFloat>(
         constants.into_effective_custom()?,
     )
     .map(FloatOutBuf::into_vec)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn run_gprh_tile(
-    temperature: FloatSlice<'_>,
-    specific_humidity: FloatSlice<'_>,
-    pressure: &[f64],
-    nlev: usize,
-    pressure_is_1d: bool,
-    water_only: bool,
-    clip: bool,
-    rh_min: f64,
-    rh_max: f64,
-    tc: CustomThermo,
-    col_start: usize,
-    mut out_chunk: FloatOutSlice<'_>,
-) {
-    let tile_cols = out_chunk.len() / nlev;
-    let is_f32 = temperature.is_f32();
-    let scratch_len = if is_f32 { nlev } else { 0 };
-    let mut t_buf = vec![0.0_f64; scratch_len];
-    let mut q_buf = vec![0.0_f64; scratch_len];
-    let mut out_col = vec![0.0_f64; nlev];
-
-    for local_j in 0..tile_cols {
-        let j = col_start + local_j;
-        let base = j * nlev;
-        let t_col = temperature.read_f64(base..base + nlev, &mut t_buf);
-        let q_col = specific_humidity.read_f64(base..base + nlev, &mut q_buf);
-        let p_col: &[f64] = if pressure_is_1d {
-            pressure
-        } else {
-            &pressure[base..base + nlev]
-        };
-        for k in 0..nlev {
-            let (rh, _) = gprh_point_with(
-                t_col[k], q_col[k], p_col[k], water_only, clip, rh_min, rh_max, tc,
-            );
-            out_col[k] = rh;
-        }
-        out_chunk.write_f64(local_j * nlev..(local_j + 1) * nlev, &out_col);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn gprh_impl(
-    temperature: FloatSlice<'_>,
-    specific_humidity: FloatSlice<'_>,
-    pressure: &[f64],
-    ncol: usize,
-    nlev: usize,
-    pressure_is_1d: bool,
-    water_only: bool,
-    clip: bool,
-    rh_min: f64,
-    rh_max: f64,
-    tc: CustomThermo,
-) -> Result<FloatOutBuf> {
-    if ncol == 0 || nlev == 0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "gprh requires non-empty (ncol, nlev) dimensions, got ({ncol}, {nlev})"
-        )));
-    }
-    let total = ncol * nlev;
-    if temperature.len() != total || specific_humidity.len() != total {
-        return Err(FullposError::dim_mismatch(
-            format!("temperature and specific_humidity length {total} ({ncol}x{nlev})"),
-            format!("({}, {})", temperature.len(), specific_humidity.len()),
-        ));
-    }
-    let expected_p = if pressure_is_1d { nlev } else { total };
-    if pressure.len() != expected_p {
-        return Err(FullposError::dim_mismatch(
-            format!("pressure length {expected_p}"),
-            pressure.len().to_string(),
-        ));
-    }
-    if clip && (!rh_min.is_finite() || !rh_max.is_finite() || rh_min > rh_max) {
-        return Err(FullposError::InvalidArgument(format!(
-            "gprh requires finite rh_min <= rh_max when clip=true, got ({rh_min}, {rh_max})"
-        )));
-    }
-    for &p in pressure {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "gprh: pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
-
-    let mut out = FloatOutBuf::zeros(total, temperature.is_f32());
-    let par = should_parallelize(total);
-    let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
-    out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
-        run_gprh_tile(
-            temperature,
-            specific_humidity,
-            pressure,
-            nlev,
-            pressure_is_1d,
-            water_only,
-            clip,
-            rh_min,
-            rh_max,
-            tc,
-            tile_idx * rh_tile,
-            chunk,
-        );
-        Ok(())
-    })?;
-
-    Ok(out)
 }
 
 /// Compute model-level relative humidity `(ncol, nlev)` directly from hybrid `(ak, bk, ps)`
@@ -2148,14 +2019,12 @@ pub fn gprh_hybrid<T: FullposFloat>(
     rh_min: f64,
     rh_max: f64,
 ) -> Result<Vec<T>> {
-    gprh_hybrid_impl(
+    gprh_unified_impl(
         FloatSlice::from_slice(temperature),
         FloatSlice::from_slice(specific_humidity),
+        GprhPressure::Hybrid { ak, bk, ps },
         ncol,
         nlev,
-        ak,
-        bk,
-        ps,
         water_only,
         clip,
         rh_min,
@@ -2181,14 +2050,12 @@ pub fn gprh_hybrid_with_constants<T: FullposFloat>(
     rh_max: f64,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    gprh_hybrid_impl(
+    gprh_unified_impl(
         FloatSlice::from_slice(temperature),
         FloatSlice::from_slice(specific_humidity),
+        GprhPressure::Hybrid { ak, bk, ps },
         ncol,
         nlev,
-        ak,
-        bk,
-        ps,
         water_only,
         clip,
         rh_min,
@@ -2200,13 +2067,11 @@ pub fn gprh_hybrid_with_constants<T: FullposFloat>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_gprh_hybrid_tile(
+fn run_gprh_tile(
     temperature: FloatSlice<'_>,
     specific_humidity: FloatSlice<'_>,
+    p_mode: GprhPressure<'_>,
     nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
     water_only: bool,
     clip: bool,
     rh_min: f64,
@@ -2218,30 +2083,39 @@ fn run_gprh_hybrid_tile(
     let tile_cols = out_chunk.len() / nlev;
     let is_f32 = temperature.is_f32();
     let scratch_len = if is_f32 { nlev } else { 0 };
-    let mut presh = vec![0.0_f64; nlev + 1];
     let mut t_buf = vec![0.0_f64; scratch_len];
     let mut q_buf = vec![0.0_f64; scratch_len];
     let mut out_col = vec![0.0_f64; nlev];
+    let is_hybrid = matches!(p_mode, GprhPressure::Hybrid { .. });
+    let mut presh = vec![0.0_f64; if is_hybrid { nlev + 1 } else { 0 }];
+    let mut presf = vec![0.0_f64; if is_hybrid { nlev } else { 0 }];
 
     for local_j in 0..tile_cols {
         let j = col_start + local_j;
-        let ps_j = ps[j];
-        for k in 0..nlev {
-            presh[k] = ak[k] + bk[k] * ps_j;
-        }
-        presh[nlev] = ps_j;
         let base = j * nlev;
         let t_col = temperature.read_f64(base..base + nlev, &mut t_buf);
         let q_col = specific_humidity.read_f64(base..base + nlev, &mut q_buf);
-        for k in 0..nlev {
-            let pf = 0.5 * (presh[k] + presh[k + 1]);
-            if !pf.is_finite() || pf <= 0.0 {
-                return Err(FullposError::NumericalError(format!(
-                    "gprh_hybrid: non-positive full-level pressure {pf} at col {j}, level {k}"
-                )));
+        let p_col: &[f64] = match p_mode {
+            GprhPressure::Pres1D(p) => p,
+            GprhPressure::Pres2D(p) => &p[base..base + nlev],
+            GprhPressure::Hybrid { ak, bk, ps } => {
+                fill_gphpre_presh_tail(ak, bk, ps[j], 0, &mut presh);
+                for k in 0..nlev {
+                    let pf = 0.5 * (presh[k] + presh[k + 1]);
+                    if !pf.is_finite() || pf <= 0.0 {
+                        return Err(FullposError::NumericalError(format!(
+                            "gprh_hybrid: non-positive full-level pressure {pf} at col {j}, level {k}"
+                        )));
+                    }
+                    presf[k] = pf;
+                }
+                &presf
             }
-            let (rh, _) =
-                gprh_point_with(t_col[k], q_col[k], pf, water_only, clip, rh_min, rh_max, tc);
+        };
+        for k in 0..nlev {
+            let (rh, _) = gprh_point_with(
+                t_col[k], q_col[k], p_col[k], water_only, clip, rh_min, rh_max, tc,
+            );
             out_col[k] = rh;
         }
         out_chunk.write_f64(local_j * nlev..(local_j + 1) * nlev, &out_col);
@@ -2251,31 +2125,36 @@ fn run_gprh_hybrid_tile(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn gprh_hybrid_impl(
+fn gprh_unified_impl(
     temperature: FloatSlice<'_>,
     specific_humidity: FloatSlice<'_>,
+    p_mode: GprhPressure<'_>,
     ncol: usize,
     nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
     water_only: bool,
     clip: bool,
     rh_min: f64,
     rh_max: f64,
     tc: CustomThermo,
 ) -> Result<FloatOutBuf> {
+    let caller = if matches!(p_mode, GprhPressure::Hybrid { .. }) {
+        "gprh_hybrid"
+    } else {
+        "gprh"
+    };
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(format!(
-            "gprh_hybrid requires non-empty (ncol, nlev) dimensions, got ({ncol}, {nlev})"
+            "{caller} requires non-empty (ncol, nlev) dimensions, got ({ncol}, {nlev})"
         )));
     }
-    let ab_nlev = validate_hybrid_ab(ak, bk, 1)?;
-    if ab_nlev != nlev {
-        return Err(FullposError::dim_mismatch(
-            format!("ak/bk half levels = {}", nlev + 1),
-            ak.len().to_string(),
-        ));
+    if let GprhPressure::Hybrid { ak, bk, .. } = p_mode {
+        let ab_nlev = validate_hybrid_ab(ak, bk, 1)?;
+        if ab_nlev != nlev {
+            return Err(FullposError::dim_mismatch(
+                format!("ak/bk half levels = {}", nlev + 1),
+                ak.len().to_string(),
+            ));
+        }
     }
     let total = ncol * nlev;
     if temperature.len() != total || specific_humidity.len() != total {
@@ -2284,36 +2163,68 @@ fn gprh_hybrid_impl(
             format!("({}, {})", temperature.len(), specific_humidity.len()),
         ));
     }
-    if ps.len() != ncol {
-        return Err(FullposError::dim_mismatch(
-            format!("ps length {ncol}"),
-            ps.len().to_string(),
-        ));
+    match p_mode {
+        GprhPressure::Pres1D(p) => {
+            if p.len() != nlev {
+                return Err(FullposError::dim_mismatch(
+                    format!("pressure length {nlev}"),
+                    p.len().to_string(),
+                ));
+            }
+            for &pv in p {
+                if !pv.is_finite() || pv <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "gprh: pressure must be positive and finite, got {pv}"
+                    )));
+                }
+            }
+        }
+        GprhPressure::Pres2D(p) => {
+            if p.len() != total {
+                return Err(FullposError::dim_mismatch(
+                    format!("pressure length {total}"),
+                    p.len().to_string(),
+                ));
+            }
+            for &pv in p {
+                if !pv.is_finite() || pv <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "gprh: pressure must be positive and finite, got {pv}"
+                    )));
+                }
+            }
+        }
+        GprhPressure::Hybrid { ps, .. } => {
+            if ps.len() != ncol {
+                return Err(FullposError::dim_mismatch(
+                    format!("ps length {ncol}"),
+                    ps.len().to_string(),
+                ));
+            }
+            for (j, &p_s) in ps.iter().enumerate() {
+                if !p_s.is_finite() || p_s <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "gprh_hybrid: surface pressure must be positive and finite at col {j}, got {p_s}"
+                    )));
+                }
+            }
+        }
     }
     if clip && (!rh_min.is_finite() || !rh_max.is_finite() || rh_min > rh_max) {
         return Err(FullposError::InvalidArgument(format!(
-            "gprh_hybrid requires finite rh_min <= rh_max when clip=true, got ({rh_min}, {rh_max})"
+            "{caller} requires finite rh_min <= rh_max when clip=true, got ({rh_min}, {rh_max})"
         )));
-    }
-    for (j, &p_s) in ps.iter().enumerate() {
-        if !p_s.is_finite() || p_s <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "gprh_hybrid: surface pressure must be positive and finite at col {j}, got {p_s}"
-            )));
-        }
     }
 
     let mut out = FloatOutBuf::zeros(total, temperature.is_f32());
     let par = should_parallelize(total);
     let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
     out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
-        run_gprh_hybrid_tile(
+        run_gprh_tile(
             temperature,
             specific_humidity,
+            p_mode,
             nlev,
-            ak,
-            bk,
-            ps,
             water_only,
             clip,
             rh_min,

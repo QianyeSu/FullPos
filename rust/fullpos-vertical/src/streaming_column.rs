@@ -4,39 +4,18 @@
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::column_integral::{BoundSpec, ColumnEnergyResult, ColumnIntegralConfig};
+use crate::column_integral::{
+    step_energy_layer, step_hydrostatic_phi_layer, step_scalar_layer, BoundSpec,
+    ColumnEnergyResult, ColumnIntegralConfig,
+};
 use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, ChunkSeamState,
-    HydrostaticStreamState, MergeableAccumulator, StreamDirection, StreamingAccumulator,
-    StreamingMemoryEstimate,
+    build_1d_full_pressures, build_1d_half_pressures, ensure_not_consumed, eval_gphpre_layer_fast,
+    fmax_fast, fmin_fast, layer_overlap, reset_vec_with, validate_bound_pair,
+    validate_surface_pressures, ChunkSeamState, FloatSlice, HydrostaticStreamState,
+    MergeableAccumulator, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
-
-#[inline(always)]
-fn fmin_fast(a: f64, b: f64) -> f64 {
-    if a < b {
-        a
-    } else {
-        b
-    }
-}
-
-#[inline(always)]
-fn fmax_fast(a: f64, b: f64) -> f64 {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
-
-#[inline(always)]
-fn layer_overlap(p_lo: f64, p_hi: f64, eff_top: f64, eff_bot: f64) -> f64 {
-    let a = fmax_fast(p_lo, eff_top);
-    let b = fmin_fast(p_hi, eff_bot);
-    fmax_fast(b - a, 0.0)
-}
 
 /// Diagnostic mode for [`StreamingColumnIntegralAccumulator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,42 +116,11 @@ enum StoredBound {
 }
 
 impl StoredBound {
-    fn from_spec(spec: BoundSpec<'_>, ncol: usize, label: &str) -> Result<Self> {
+    fn from_spec(spec: BoundSpec<'_>) -> Self {
         match spec {
-            BoundSpec::None => Ok(Self::None),
-            BoundSpec::Scalar(v) => {
-                if v.is_finite() && v < 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "{label}: pressure bound must be non-negative, got {v}"
-                    )));
-                }
-                Ok(Self::Scalar(v))
-            }
-            BoundSpec::PerColumn(s) => {
-                if s.len() != ncol {
-                    return Err(FullposError::DimensionMismatch {
-                        expected: format!("{label} len {ncol}"),
-                        actual: s.len().to_string(),
-                    });
-                }
-                for (j, &v) in s.iter().enumerate() {
-                    if v.is_finite() && v < 0.0 {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "{label}: pressure bound must be non-negative at column {j}, got {v}"
-                        )));
-                    }
-                }
-                Ok(Self::PerColumn(s.to_vec()))
-            }
-        }
-    }
-
-    #[inline]
-    fn get(&self, col: usize) -> Option<f64> {
-        match self {
-            Self::None => None,
-            Self::Scalar(v) => Some(*v),
-            Self::PerColumn(s) => Some(s[col]),
+            BoundSpec::None => Self::None,
+            BoundSpec::Scalar(v) => Self::Scalar(v),
+            BoundSpec::PerColumn(s) => Self::PerColumn(s.to_vec()),
         }
     }
 
@@ -263,36 +211,7 @@ impl StreamingColumnIntegralAccumulator {
             ));
         }
         let nlev = p_half_1d.len() - 1;
-        let first = p_half_1d[0].to_f64();
-        let last = p_half_1d[nlev].to_f64();
-        if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 || first == last {
-            return Err(FullposError::InvalidArgument(
-                "1D half-level pressures must be finite, non-negative, and strictly monotonic"
-                    .to_string(),
-            ));
-        }
-        let reversed = last < first;
-        let mut prev = first;
-        for (k, p) in p_half_1d.iter().enumerate().skip(1) {
-            let v = p.to_f64();
-            if !v.is_finite() || v < 0.0 || (!reversed && v <= prev) || (reversed && v >= prev) {
-                return Err(FullposError::InvalidArgument(format!(
-                    "1D half-level pressures must be strictly monotonic at index {k}"
-                )));
-            }
-            prev = v;
-        }
-        let mut p_lo = Vec::with_capacity(nlev);
-        let mut p_hi = Vec::with_capacity(nlev);
-        let mut dp = Vec::with_capacity(nlev);
-        for k in 0..nlev {
-            let a = p_half_1d[k].to_f64();
-            let b = p_half_1d[k + 1].to_f64();
-            let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
-            p_lo.push(lo);
-            p_hi.push(hi);
-            dp.push(hi - lo);
-        }
+        let (p_lo, p_hi, dp, reversed) = build_1d_half_pressures(p_half_1d, nlev)?;
         let hydro = if matches!(mode, StreamingColumnIntegralMode::ColumnEnergy { .. }) {
             Some(HydrostaticStreamState::new_pressure(
                 ncol, nlev, reversed, phis, constants,
@@ -367,67 +286,7 @@ impl StreamingColumnIntegralAccumulator {
         input_itemsize: usize,
     ) -> Result<Self> {
         let nlev = p_full_1d.len();
-        if nlev < 2 {
-            return Err(FullposError::InvalidArgument(
-                "1D full-level pressure grid requires at least 2 levels".to_string(),
-            ));
-        }
-        let first = p_full_1d[0].to_f64();
-        let last = p_full_1d[nlev - 1].to_f64();
-        if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 || first == last {
-            return Err(FullposError::InvalidArgument(
-                "1D full-level pressures must be finite, non-negative, and strictly monotonic"
-                    .to_string(),
-            ));
-        }
-        let reversed = last < first;
-        let mut asc = Vec::with_capacity(nlev);
-        if !reversed {
-            let mut prev = first;
-            asc.push(first);
-            for (k, p) in p_full_1d.iter().enumerate().skip(1) {
-                let v = p.to_f64();
-                if !v.is_finite() || v <= prev {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "1D full-level pressures must be strictly monotonic at index {k}"
-                    )));
-                }
-                asc.push(v);
-                prev = v;
-            }
-        } else {
-            let mut prev = last;
-            asc.push(last);
-            for k in 1..nlev {
-                let v = p_full_1d[nlev - 1 - k].to_f64();
-                if !v.is_finite() || v <= prev {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "1D full-level pressures must be strictly monotonic at index {}",
-                        nlev - 1 - k
-                    )));
-                }
-                asc.push(v);
-                prev = v;
-            }
-        }
-        let mut edges_asc = Vec::with_capacity(nlev + 1);
-        edges_asc.push(fmax_fast(0.0, asc[0] - 0.5 * (asc[1] - asc[0])));
-        for k in 1..nlev {
-            edges_asc.push(0.5 * (asc[k - 1] + asc[k]));
-        }
-        edges_asc.push(asc[nlev - 1] + 0.5 * (asc[nlev - 1] - asc[nlev - 2]));
-
-        let mut p_lo = Vec::with_capacity(nlev);
-        let mut p_hi = Vec::with_capacity(nlev);
-        let mut dp = Vec::with_capacity(nlev);
-        for k in 0..nlev {
-            let idx = if !reversed { k } else { nlev - 1 - k };
-            let lo = edges_asc[idx];
-            let hi = edges_asc[idx + 1];
-            p_lo.push(lo);
-            p_hi.push(hi);
-            dp.push(hi - lo);
-        }
+        let (p_lo, p_hi, dp, reversed) = build_1d_full_pressures(p_full_1d, nlev)?;
         let hydro = if matches!(mode, StreamingColumnIntegralMode::ColumnEnergy { .. }) {
             Some(HydrostaticStreamState::new_pressure(
                 ncol, nlev, reversed, phis, constants,
@@ -535,32 +394,12 @@ impl StreamingColumnIntegralAccumulator {
                 "input_itemsize must be 4 or 8 bytes, got {input_itemsize}"
             )));
         }
-        let pt = StoredBound::from_spec(p_top, ncol, "p_top")?;
-        let pb = StoredBound::from_spec(p_bottom, ncol, "p_bottom")?;
-        for j in 0..ncol {
-            if let (Some(t), Some(b)) = (pt.get(j), pb.get(j)) {
-                if t.is_finite() && b.is_finite() && t > b {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "p_top ({t}) must be <= p_bottom ({b}) at column {j}"
-                    )));
-                }
-            }
-        }
+        validate_bound_pair(p_top, p_bottom, ncol)?;
+        let pt = StoredBound::from_spec(p_top);
+        let pb = StoredBound::from_spec(p_bottom);
         let ps_vec = match ps_optional {
             Some(ps_s) => {
-                if ps_s.len() != ncol {
-                    return Err(FullposError::DimensionMismatch {
-                        expected: format!("surface_pressure len {ncol}"),
-                        actual: ps_s.len().to_string(),
-                    });
-                }
-                for (j, &p) in ps_s.iter().enumerate() {
-                    if !p.is_finite() || p <= 0.0 {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "surface_pressure must be positive and finite at column {j}, got {p}"
-                        )));
-                    }
-                }
+                validate_surface_pressures(ps_s, ncol)?;
                 Some(ps_s.to_vec())
             }
             None => None,
@@ -662,8 +501,8 @@ impl StreamingColumnIntegralAccumulator {
             k_start,
             k_stop,
             chunk_levels,
-            ColInputSlice::from_slice(values_chunk),
-            p_chunk.map(ColInputSlice::from_slice),
+            FloatSlice::from_slice(values_chunk),
+            p_chunk.map(FloatSlice::from_slice),
             p_is_1d,
             n_outer,
             n_inner,
@@ -705,10 +544,10 @@ impl StreamingColumnIntegralAccumulator {
             k_start,
             k_stop,
             chunk_levels,
-            ColInputSlice::from_slice(q_chunk),
-            ColInputSlice::from_slice(u_chunk),
-            ColInputSlice::from_slice(v_chunk),
-            p_chunk.map(ColInputSlice::from_slice),
+            FloatSlice::from_slice(q_chunk),
+            FloatSlice::from_slice(u_chunk),
+            FloatSlice::from_slice(v_chunk),
+            p_chunk.map(FloatSlice::from_slice),
             p_is_1d,
             n_outer,
             n_inner,
@@ -778,12 +617,12 @@ impl StreamingColumnIntegralAccumulator {
             k_start,
             k_stop,
             chunk_levels,
-            ColInputSlice::from_slice(t_chunk),
-            q_chunk.map(ColInputSlice::from_slice),
-            phi_chunk.map(ColInputSlice::from_slice),
-            u_chunk.map(ColInputSlice::from_slice),
-            v_chunk.map(ColInputSlice::from_slice),
-            p_chunk.map(ColInputSlice::from_slice),
+            FloatSlice::from_slice(t_chunk),
+            q_chunk.map(FloatSlice::from_slice),
+            phi_chunk.map(FloatSlice::from_slice),
+            u_chunk.map(FloatSlice::from_slice),
+            v_chunk.map(FloatSlice::from_slice),
+            p_chunk.map(FloatSlice::from_slice),
             p_is_1d,
             n_outer,
             n_inner,
@@ -831,7 +670,7 @@ impl StreamingColumnIntegralAccumulator {
 
     fn check_p_chunk(
         &self,
-        p_chunk: Option<ColInputSlice<'_>>,
+        p_chunk: Option<FloatSlice<'_>>,
         p_is_1d: bool,
         expected_levels: usize,
         label: &str,
@@ -862,8 +701,8 @@ impl StreamingColumnIntegralAccumulator {
         k_start: usize,
         k_stop: usize,
         chunk_levels: usize,
-        values_chunk: ColInputSlice<'_>,
-        p_chunk: Option<ColInputSlice<'_>>,
+        values_chunk: FloatSlice<'_>,
+        p_chunk: Option<FloatSlice<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
@@ -899,9 +738,9 @@ impl StreamingColumnIntegralAccumulator {
         let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
         let parallelize = should_parallelize(self.ncol * chunk_levels);
         let nlev = self.nlev;
-        let mut p1d_scratch = Vec::new();
-        let (p_1d_slice, p_nd_chunk): (&[f64], Option<ColInputSlice<'_>>) = match p_chunk {
-            Some(pc) if p_is_1d => (pc.row_as_f64(0, pc.len(), &mut p1d_scratch), None),
+        let mut p1d_scratch = RowBuf::new();
+        let (p_1d_slice, p_nd_chunk): (&[f64], Option<FloatSlice<'_>>) = match p_chunk {
+            Some(pc) if p_is_1d => (pc.read_slice_f64(0, pc.len(), &mut p1d_scratch), None),
             Some(pc) => (&[], Some(pc)),
             None => (&[], None),
         };
@@ -1004,8 +843,8 @@ impl StreamingColumnIntegralAccumulator {
         &mut self,
         k_start: usize,
         k_stop: usize,
-        values_chunk: ColInputSlice<'_>,
-        p_chunk: ColInputSlice<'_>,
+        values_chunk: FloatSlice<'_>,
+        p_chunk: FloatSlice<'_>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
@@ -1054,9 +893,9 @@ impl StreamingColumnIntegralAccumulator {
             let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
             let parallelize = should_parallelize(ncol * chunk_levels);
             let ps_opt = ps_optional.as_deref();
-            let mut p1d_scratch = Vec::new();
+            let mut p1d_scratch = RowBuf::new();
             let p1d_slice: &[f64] = if p_is_1d {
-                p_chunk.row_as_f64(0, p_chunk.len(), &mut p1d_scratch)
+                p_chunk.read_slice_f64(0, p_chunk.len(), &mut p1d_scratch)
             } else {
                 &[]
             };
@@ -1152,10 +991,10 @@ impl StreamingColumnIntegralAccumulator {
         k_start: usize,
         _k_stop: usize,
         chunk_levels: usize,
-        q_chunk: ColInputSlice<'_>,
-        u_chunk: ColInputSlice<'_>,
-        v_chunk: ColInputSlice<'_>,
-        p_chunk: Option<ColInputSlice<'_>>,
+        q_chunk: FloatSlice<'_>,
+        u_chunk: FloatSlice<'_>,
+        v_chunk: FloatSlice<'_>,
+        p_chunk: Option<FloatSlice<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
@@ -1183,9 +1022,9 @@ impl StreamingColumnIntegralAccumulator {
         let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
         let parallelize = should_parallelize(self.ncol * chunk_levels);
         let nlev = self.nlev;
-        let mut p1d_scratch = Vec::new();
-        let (p_1d_slice, p_nd_chunk): (&[f64], Option<ColInputSlice<'_>>) = match p_chunk {
-            Some(pc) if p_is_1d => (pc.row_as_f64(0, pc.len(), &mut p1d_scratch), None),
+        let mut p1d_scratch = RowBuf::new();
+        let (p_1d_slice, p_nd_chunk): (&[f64], Option<FloatSlice<'_>>) = match p_chunk {
+            Some(pc) if p_is_1d => (pc.read_slice_f64(0, pc.len(), &mut p1d_scratch), None),
             Some(pc) => (&[], Some(pc)),
             None => (&[], None),
         };
@@ -1283,12 +1122,12 @@ impl StreamingColumnIntegralAccumulator {
         k_start: usize,
         k_stop: usize,
         chunk_levels: usize,
-        t_chunk: ColInputSlice<'_>,
-        q_chunk: Option<ColInputSlice<'_>>,
-        phi_chunk: Option<ColInputSlice<'_>>,
-        u_chunk: Option<ColInputSlice<'_>>,
-        v_chunk: Option<ColInputSlice<'_>>,
-        p_chunk: Option<ColInputSlice<'_>>,
+        t_chunk: FloatSlice<'_>,
+        q_chunk: Option<FloatSlice<'_>>,
+        phi_chunk: Option<FloatSlice<'_>>,
+        u_chunk: Option<FloatSlice<'_>>,
+        v_chunk: Option<FloatSlice<'_>>,
+        p_chunk: Option<FloatSlice<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
@@ -1358,9 +1197,9 @@ impl StreamingColumnIntegralAccumulator {
         let need_hydro = phi_chunk.is_none();
         let top_pressure = thermo.top_pressure();
         let has_q = q_chunk.is_some();
-        let mut p1d_scratch = Vec::new();
-        let (p_1d_slice, p_nd_chunk): (&[f64], Option<ColInputSlice<'_>>) = match p_chunk {
-            Some(pc) if p_is_1d => (pc.row_as_f64(0, pc.len(), &mut p1d_scratch), None),
+        let mut p1d_scratch = RowBuf::new();
+        let (p_1d_slice, p_nd_chunk): (&[f64], Option<FloatSlice<'_>>) = match p_chunk {
+            Some(pc) if p_is_1d => (pc.read_slice_f64(0, pc.len(), &mut p1d_scratch), None),
             Some(pc) => (&[], Some(pc)),
             None => (&[], None),
         };
@@ -1602,13 +1441,14 @@ impl StreamingColumnIntegralAccumulator {
                     continue;
                 };
                 if w > 0.0 {
-                    let vc = vc_t[lj];
-                    if vc.is_finite() {
-                        a0_t[lj] += vc * w;
-                        y0_t[lj] = 1;
-                    } else if !skipna {
-                        n0_t[lj] = 1;
-                    }
+                    step_scalar_layer(
+                        vc_t[lj],
+                        w,
+                        skipna,
+                        &mut a0_t[lj],
+                        &mut y0_t[lj],
+                        &mut n0_t[lj],
+                    );
                 }
             }
         };
@@ -2274,58 +2114,14 @@ fn collect_seam_tiles_strided<'a>(
     out
 }
 
-#[derive(Clone, Copy)]
-enum ColInputSlice<'a> {
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-}
-
-impl<'a> ColInputSlice<'a> {
-    #[inline]
-    fn from_slice<T: FullposFloat>(s: &'a [T]) -> Self {
-        if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f64>() {
-            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is `f64`.
-            Self::F64(unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<f64>(), s.len()) })
-        } else if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>() {
-            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is `f32`.
-            Self::F32(unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<f32>(), s.len()) })
-        } else {
-            unreachable!("FullposFloat is only implemented for f32 and f64")
-        }
-    }
-
-    #[inline]
-    fn len(self) -> usize {
-        match self {
-            Self::F32(s) => s.len(),
-            Self::F64(s) => s.len(),
-        }
-    }
-
-    #[inline(always)]
-    fn row_as_f64<'b>(self, off: usize, len: usize, scratch: &'b mut Vec<f64>) -> &'b [f64]
-    where
-        'a: 'b,
-    {
-        match self {
-            Self::F64(s) => &s[off..off + len],
-            Self::F32(s) => {
-                scratch.clear();
-                scratch.extend(s[off..off + len].iter().map(|&x| f64::from(x)));
-                scratch.as_slice()
-            }
-        }
-    }
-}
-
 struct TileScratch {
-    v0: Vec<f64>,
-    v1: Vec<f64>,
-    v2: Vec<f64>,
-    v3: Vec<f64>,
-    v4: Vec<f64>,
-    p0: Vec<f64>,
-    p1: Vec<f64>,
+    v0: RowBuf,
+    v1: RowBuf,
+    v2: RowBuf,
+    v3: RowBuf,
+    v4: RowBuf,
+    p0: RowBuf,
+    p1: RowBuf,
     w: Vec<f64>,
     lnpr: Vec<f64>,
     alph: Vec<f64>,
@@ -2335,13 +2131,13 @@ struct TileScratch {
 impl TileScratch {
     fn new() -> Self {
         Self {
-            v0: Vec::new(),
-            v1: Vec::new(),
-            v2: Vec::new(),
-            v3: Vec::new(),
-            v4: Vec::new(),
-            p0: Vec::new(),
-            p1: Vec::new(),
+            v0: RowBuf::new(),
+            v1: RowBuf::new(),
+            v2: RowBuf::new(),
+            v3: RowBuf::new(),
+            v4: RowBuf::new(),
+            p0: RowBuf::new(),
+            p1: RowBuf::new(),
             w: Vec::new(),
             lnpr: Vec::new(),
             alph: Vec::new(),
@@ -2370,7 +2166,7 @@ enum ColCoordView<'a> {
     },
     ChunkedHalf {
         p_1d: &'a [f64],
-        p_nd: Option<ColInputSlice<'a>>,
+        p_nd: Option<FloatSlice<'a>>,
         p_is_1d: bool,
         nlev: usize,
         reversed: bool,
@@ -2382,7 +2178,7 @@ impl<'a> ColCoordView<'a> {
     fn from_coord(
         coord: &'a ColCoordKind,
         p_1d: &'a [f64],
-        p_nd: Option<ColInputSlice<'a>>,
+        p_nd: Option<FloatSlice<'a>>,
         p_is_1d: bool,
         nlev: usize,
         infer_reversed: bool,
@@ -2711,9 +2507,9 @@ fn eval_tile_level(
             } else {
                 let p_s = p_nd.expect("p_nd validated");
                 let p_base = o * (chunk_levels + 1) * n_inner + col_start;
-                let p0_row = p_s.row_as_f64(p_base + lk * n_inner, tile_cols, &mut scratch.p0);
+                let p0_row = p_s.read_slice_f64(p_base + lk * n_inner, tile_cols, &mut scratch.p0);
                 let p1_row =
-                    p_s.row_as_f64(p_base + (lk + 1) * n_inner, tile_cols, &mut scratch.p1);
+                    p_s.read_slice_f64(p_base + (lk + 1) * n_inner, tile_cols, &mut scratch.p1);
                 for lj in 0..tile_cols {
                     let a = p0_row[lj];
                     let b = p1_row[lj];
@@ -2756,8 +2552,8 @@ struct ScalarTileCtx<'a> {
     chunk_levels: usize,
     n_inner: usize,
     skipna: bool,
-    values_chunk: ColInputSlice<'a>,
-    p_nd_chunk: Option<ColInputSlice<'a>>,
+    values_chunk: FloatSlice<'a>,
+    p_nd_chunk: Option<FloatSlice<'a>>,
     cview: ColCoordView<'a>,
     p_top: &'a StoredBound,
     p_bottom: &'a StoredBound,
@@ -2777,11 +2573,13 @@ fn run_scalar_tile_1d(
             continue;
         }
         let j = col_start + lj;
-        let v_col =
-            ctx.values_chunk
-                .row_as_f64(j * ctx.chunk_levels, ctx.chunk_levels, &mut scratch.v0);
+        let v_col = ctx.values_chunk.read_slice_f64(
+            j * ctx.chunk_levels,
+            ctx.chunk_levels,
+            &mut scratch.v0,
+        );
         let p_col = ctx.p_nd_chunk.map(|s| {
-            s.row_as_f64(
+            s.read_slice_f64(
                 j * (ctx.chunk_levels + 1),
                 ctx.chunk_levels + 1,
                 &mut scratch.p0,
@@ -2796,15 +2594,15 @@ fn run_scalar_tile_1d(
                 tile.nan0[lj] = 1;
                 break;
             };
-            if w > 0.0 {
-                let v = v_col[lk];
-                if v.is_finite() {
-                    tile.acc0[lj] += v * w;
-                    tile.any0[lj] = 1;
-                } else if !ctx.skipna {
-                    tile.nan0[lj] = 1;
-                    break;
-                }
+            if !step_scalar_layer(
+                v_col[lk],
+                w,
+                ctx.skipna,
+                &mut tile.acc0[lj],
+                &mut tile.any0[lj],
+                &mut tile.nan0[lj],
+            ) {
+                break;
             }
         }
     }
@@ -2844,7 +2642,7 @@ fn run_scalar_tile_strided(
         );
         let v_row = ctx
             .values_chunk
-            .row_as_f64(row_off, tile_cols, &mut scratch.v0);
+            .read_slice_f64(row_off, tile_cols, &mut scratch.v0);
         let w_row = &scratch.w[..tile_cols];
         for lj in 0..tile_cols {
             if !ctx.skipna && tile.nan0[lj] != 0 {
@@ -2855,15 +2653,14 @@ fn run_scalar_tile_strided(
                 continue;
             }
             let w = w_row[lj];
-            if w > 0.0 {
-                let v = v_row[lj];
-                if v.is_finite() {
-                    tile.acc0[lj] += v * w;
-                    tile.any0[lj] = 1;
-                } else if !ctx.skipna {
-                    tile.nan0[lj] = 1;
-                }
-            }
+            step_scalar_layer(
+                v_row[lj],
+                w,
+                ctx.skipna,
+                &mut tile.acc0[lj],
+                &mut tile.any0[lj],
+                &mut tile.nan0[lj],
+            );
         }
     }
 }
@@ -2876,8 +2673,8 @@ struct SeamTileCtx<'a> {
     is_first_deferred: bool,
     skipna: bool,
     p_is_1d: bool,
-    values_chunk: ColInputSlice<'a>,
-    p_chunk: ColInputSlice<'a>,
+    values_chunk: FloatSlice<'a>,
+    p_chunk: FloatSlice<'a>,
     p1d_slice: &'a [f64],
     p_top: &'a StoredBound,
     p_bottom: &'a StoredBound,
@@ -2897,12 +2694,12 @@ fn run_seam_scalar_tile_1d(
         let off = j * ctx.chunk_levels;
         let v_col = ctx
             .values_chunk
-            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v0);
+            .read_slice_f64(off, ctx.chunk_levels, &mut scratch.v0);
         let p_col = if ctx.p_is_1d {
             ctx.p1d_slice
         } else {
             ctx.p_chunk
-                .row_as_f64(off, ctx.chunk_levels, &mut scratch.p0)
+                .read_slice_f64(off, ctx.chunk_levels, &mut scratch.p0)
         };
         let mut col_has_curr = ctx.has_curr;
         let mut col_first_def = ctx.is_first_deferred;
@@ -2976,11 +2773,14 @@ fn run_seam_scalar_tile_strided(
         let row_off = base + lk * ctx.n_inner;
         let v_row = ctx
             .values_chunk
-            .row_as_f64(row_off, tile_cols, &mut scratch.v0);
+            .read_slice_f64(row_off, tile_cols, &mut scratch.v0);
         let p_row = if ctx.p_is_1d {
             None
         } else {
-            Some(ctx.p_chunk.row_as_f64(row_off, tile_cols, &mut scratch.p0))
+            Some(
+                ctx.p_chunk
+                    .read_slice_f64(row_off, tile_cols, &mut scratch.p0),
+            )
         };
         let p_1d_val = if ctx.p_is_1d { ctx.p1d_slice[lk] } else { 0.0 };
         for lj in 0..tile_cols {
@@ -3021,10 +2821,10 @@ struct IvtTileCtx<'a> {
     chunk_levels: usize,
     n_inner: usize,
     skipna: bool,
-    q_chunk: ColInputSlice<'a>,
-    u_chunk: ColInputSlice<'a>,
-    v_chunk: ColInputSlice<'a>,
-    p_nd_chunk: Option<ColInputSlice<'a>>,
+    q_chunk: FloatSlice<'a>,
+    u_chunk: FloatSlice<'a>,
+    v_chunk: FloatSlice<'a>,
+    p_nd_chunk: Option<FloatSlice<'a>>,
     cview: ColCoordView<'a>,
     p_top: &'a StoredBound,
     p_bottom: &'a StoredBound,
@@ -3050,15 +2850,15 @@ fn run_ivt_tile_1d(
         let off = j * ctx.chunk_levels;
         let q_col = ctx
             .q_chunk
-            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v0);
+            .read_slice_f64(off, ctx.chunk_levels, &mut scratch.v0);
         let u_col = ctx
             .u_chunk
-            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v1);
+            .read_slice_f64(off, ctx.chunk_levels, &mut scratch.v1);
         let v_col = ctx
             .v_chunk
-            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v2);
+            .read_slice_f64(off, ctx.chunk_levels, &mut scratch.v2);
         let p_col = ctx.p_nd_chunk.map(|s| {
-            s.row_as_f64(
+            s.read_slice_f64(
                 j * (ctx.chunk_levels + 1),
                 ctx.chunk_levels + 1,
                 &mut scratch.p0,
@@ -3131,9 +2931,15 @@ fn run_ivt_tile_strided(
             0.0,
             scratch,
         );
-        let q_row = ctx.q_chunk.row_as_f64(row_off, tile_cols, &mut scratch.v0);
-        let u_row = ctx.u_chunk.row_as_f64(row_off, tile_cols, &mut scratch.v1);
-        let v_row = ctx.v_chunk.row_as_f64(row_off, tile_cols, &mut scratch.v2);
+        let q_row = ctx
+            .q_chunk
+            .read_slice_f64(row_off, tile_cols, &mut scratch.v0);
+        let u_row = ctx
+            .u_chunk
+            .read_slice_f64(row_off, tile_cols, &mut scratch.v1);
+        let v_row = ctx
+            .v_chunk
+            .read_slice_f64(row_off, tile_cols, &mut scratch.v2);
         let w_row = &scratch.w[..tile_cols];
         for lj in 0..tile_cols {
             if !ctx.skipna && (tile.nan0[lj] != 0 || n1[lj] != 0) {
@@ -3174,12 +2980,12 @@ struct EnergyTileCtx<'a> {
     skipna: bool,
     top_pressure: f64,
     thermo: CustomThermo,
-    t_chunk: ColInputSlice<'a>,
-    q_chunk: Option<ColInputSlice<'a>>,
-    phi_chunk: Option<ColInputSlice<'a>>,
-    u_chunk: Option<ColInputSlice<'a>>,
-    v_chunk: Option<ColInputSlice<'a>>,
-    p_nd_chunk: Option<ColInputSlice<'a>>,
+    t_chunk: FloatSlice<'a>,
+    q_chunk: Option<FloatSlice<'a>>,
+    phi_chunk: Option<FloatSlice<'a>>,
+    u_chunk: Option<FloatSlice<'a>>,
+    v_chunk: Option<FloatSlice<'a>>,
+    p_nd_chunk: Option<FloatSlice<'a>>,
     cview: ColCoordView<'a>,
     p_top: &'a StoredBound,
     p_bottom: &'a StoredBound,
@@ -3199,21 +3005,21 @@ fn run_energy_tile_1d(
         let off = j * ctx.chunk_levels;
         let t_col = ctx
             .t_chunk
-            .row_as_f64(off, ctx.chunk_levels, &mut scratch.v0);
+            .read_slice_f64(off, ctx.chunk_levels, &mut scratch.v0);
         let q_col = ctx
             .q_chunk
-            .map(|s| s.row_as_f64(off, ctx.chunk_levels, &mut scratch.v1));
+            .map(|s| s.read_slice_f64(off, ctx.chunk_levels, &mut scratch.v1));
         let phi_col = ctx
             .phi_chunk
-            .map(|s| s.row_as_f64(off, ctx.chunk_levels, &mut scratch.v2));
+            .map(|s| s.read_slice_f64(off, ctx.chunk_levels, &mut scratch.v2));
         let u_col = ctx
             .u_chunk
-            .map(|s| s.row_as_f64(off, ctx.chunk_levels, &mut scratch.v3));
+            .map(|s| s.read_slice_f64(off, ctx.chunk_levels, &mut scratch.v3));
         let v_col = ctx
             .v_chunk
-            .map(|s| s.row_as_f64(off, ctx.chunk_levels, &mut scratch.v4));
+            .map(|s| s.read_slice_f64(off, ctx.chunk_levels, &mut scratch.v4));
         let p_col = ctx.p_nd_chunk.map(|s| {
-            s.row_as_f64(
+            s.read_slice_f64(
                 j * (ctx.chunk_levels + 1),
                 ctx.chunk_levels + 1,
                 &mut scratch.p0,
@@ -3304,19 +3110,21 @@ fn run_energy_tile_strided(
             ctx.top_pressure,
             scratch,
         );
-        let t_row = ctx.t_chunk.row_as_f64(row_off, tile_cols, &mut scratch.v0);
+        let t_row = ctx
+            .t_chunk
+            .read_slice_f64(row_off, tile_cols, &mut scratch.v0);
         let q_row = ctx
             .q_chunk
-            .map(|s| s.row_as_f64(row_off, tile_cols, &mut scratch.v1));
+            .map(|s| s.read_slice_f64(row_off, tile_cols, &mut scratch.v1));
         let phi_row = ctx
             .phi_chunk
-            .map(|s| s.row_as_f64(row_off, tile_cols, &mut scratch.v2));
+            .map(|s| s.read_slice_f64(row_off, tile_cols, &mut scratch.v2));
         let u_row = ctx
             .u_chunk
-            .map(|s| s.row_as_f64(row_off, tile_cols, &mut scratch.v3));
+            .map(|s| s.read_slice_f64(row_off, tile_cols, &mut scratch.v3));
         let v_row = ctx
             .v_chunk
-            .map(|s| s.row_as_f64(row_off, tile_cols, &mut scratch.v4));
+            .map(|s| s.read_slice_f64(row_off, tile_cols, &mut scratch.v4));
 
         for lj in 0..tile_cols {
             let w_opt = if any_err && scratch.bound_err[lj] != 0 {
@@ -3386,14 +3194,7 @@ fn step_full_pressure_col(
             *nan0 = 1;
             return;
         };
-        if w > 0.0 {
-            if v_curr.is_finite() {
-                *acc0 += v_curr * w;
-                *any0 = 1;
-            } else if !skipna {
-                *nan0 = 1;
-            }
-        }
+        step_scalar_layer(v_curr, w, skipna, acc0, any0, nan0);
     }
 }
 
@@ -3445,32 +3246,15 @@ fn energy_step_col(
 ) {
     let phi_k = match phi_explicit {
         Some(pk) => pk,
-        None => {
-            if !tk.is_finite() || (has_q && !qk.is_finite()) {
-                f64::NAN
-            } else {
-                let r_moist = if has_q {
-                    thermo.r_moist(qk)
-                } else {
-                    thermo.rd()
-                };
-                let rt = r_moist * tk;
-                match phi_b_reg {
-                    Some(phi_b) => {
-                        let pk = *phi_b + alph * rt;
-                        *phi_b += rt * lnpr;
-                        pk
-                    }
-                    None => {
-                        let ph = tile.phi_half.as_deref_mut().expect("phi_half");
-                        let phi_b = ph[lj];
-                        let pk = phi_b + alph * rt;
-                        ph[lj] = phi_b + rt * lnpr;
-                        pk
-                    }
-                }
+        None => match phi_b_reg {
+            Some(phi_b) => {
+                step_hydrostatic_phi_layer(tk, qk, has_q, lnpr, alph, skipna, thermo, phi_b)
             }
-        }
+            None => {
+                let ph = tile.phi_half.as_deref_mut().expect("phi_half");
+                step_hydrostatic_phi_layer(tk, qk, has_q, lnpr, alph, skipna, thermo, &mut ph[lj])
+            }
+        },
     };
 
     let Some(w) = w_opt else {
@@ -3484,45 +3268,25 @@ fn energy_step_col(
         return;
     };
 
-    if w > 0.0 {
-        if tk.is_finite() && phi_k.is_finite() {
-            let dse_k = thermo.cp_dry() * tk + phi_k;
-            tile.acc0[lj] += dse_k * w;
-            tile.any0[lj] = 1;
-            if has_q {
-                if qk.is_finite() {
-                    if let (Some(a1), Some(y1)) =
-                        (tile.acc1.as_deref_mut(), tile.any1.as_deref_mut())
-                    {
-                        a1[lj] += (dse_k + thermo.lv() * qk) * w;
-                        y1[lj] = 1;
-                    }
-                } else if !skipna {
-                    if let Some(n1) = tile.nan1.as_deref_mut() {
-                        n1[lj] = 1;
-                    }
-                }
-            }
-        } else if !skipna {
-            tile.nan0[lj] = 1;
-            if let Some(n1) = tile.nan1.as_deref_mut() {
-                n1[lj] = 1;
-            }
-        }
-        if let Some((uk, vk)) = uv {
-            let ke_k = 0.5 * (uk * uk + vk * vk);
-            if ke_k.is_finite() {
-                if let (Some(a2), Some(y2)) = (tile.acc2.as_deref_mut(), tile.any2.as_deref_mut()) {
-                    a2[lj] += ke_k * w;
-                    y2[lj] = 1;
-                }
-            } else if !skipna {
-                if let Some(n2) = tile.nan2.as_deref_mut() {
-                    n2[lj] = 1;
-                }
-            }
-        }
-    }
+    step_energy_layer(
+        w,
+        tk,
+        qk,
+        phi_k,
+        has_q,
+        uv,
+        skipna,
+        thermo,
+        &mut tile.acc0[lj],
+        &mut tile.any0[lj],
+        &mut tile.nan0[lj],
+        tile.acc1.as_deref_mut().map(|a| &mut a[lj]),
+        tile.any1.as_deref_mut().map(|y| &mut y[lj]),
+        tile.nan1.as_deref_mut().map(|n| &mut n[lj]),
+        tile.acc2.as_deref_mut().map(|a| &mut a[lj]),
+        tile.any2.as_deref_mut().map(|y| &mut y[lj]),
+        tile.nan2.as_deref_mut().map(|n| &mut n[lj]),
+    );
 }
 
 impl MergeableAccumulator for StreamingColumnIntegralAccumulator {

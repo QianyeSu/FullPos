@@ -30,7 +30,7 @@ use crate::fast_math::{
 };
 use crate::hydrostatic::{
     compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point_with,
-    validate_hybrid_ab, HybridTopPrefix,
+    prepare_gphpre_batch, validate_hybrid_ab, HybridTopPrefix,
 };
 use crate::pp_chain::{
     foeewm_cy49r1_with_tc, ppflev_point, ppintp_point, should_parallelize, validate_batch_common,
@@ -43,6 +43,88 @@ fn default_custom_thermo() -> CustomThermo {
     ThermodynamicConstants::default()
         .into_custom()
         .expect("default ThermodynamicConstants must be valid")
+}
+
+#[inline]
+fn resolve_fast_custom_thermo(constants: &ThermodynamicConstants) -> Result<CustomThermo> {
+    if constants.is_default() {
+        Ok(default_custom_thermo())
+    } else {
+        constants.into_custom()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PressureCoordMode<'a> {
+    Pres1D(&'a [f64]),
+    Pres2D(&'a [f64]),
+    Hybrid {
+        ak: &'a [f64],
+        bk: &'a [f64],
+        ps: &'a [f64],
+    },
+}
+
+impl<'a> PressureCoordMode<'a> {
+    #[inline]
+    fn from_flag(pressure: &'a [f64], pressure_is_1d: bool) -> Self {
+        if pressure_is_1d {
+            Self::Pres1D(pressure)
+        } else {
+            Self::Pres2D(pressure)
+        }
+    }
+}
+
+#[inline]
+fn validate_pressure_mode_dims(
+    p_mode: PressureCoordMode<'_>,
+    ncol: usize,
+    nlev: usize,
+    caller: &str,
+    check_positive: bool,
+) -> Result<()> {
+    let total = ncol * nlev;
+    match p_mode {
+        PressureCoordMode::Pres1D(p) | PressureCoordMode::Pres2D(p) => {
+            let expected_p = if matches!(p_mode, PressureCoordMode::Pres1D(_)) {
+                nlev
+            } else {
+                total
+            };
+            if p.len() != expected_p {
+                return Err(FullposError::dim_mismatch(
+                    format!("pressure length {expected_p}"),
+                    p.len().to_string(),
+                ));
+            }
+            if check_positive {
+                for &pv in p {
+                    if !pv.is_finite() || pv <= 0.0 {
+                        return Err(FullposError::InvalidArgument(format!(
+                            "{caller}: pressure must be positive and finite, got {pv}"
+                        )));
+                    }
+                }
+            }
+        }
+        PressureCoordMode::Hybrid { ak, bk, ps } => {
+            let ab_nlev = validate_hybrid_ab(ak, bk, 1)?;
+            if ab_nlev != nlev {
+                return Err(FullposError::dim_mismatch(
+                    format!("ak/bk half levels = {}", nlev + 1),
+                    ak.len().to_string(),
+                ));
+            }
+            if ps.len() != ncol {
+                return Err(FullposError::dim_mismatch(
+                    format!("ps length {ncol}"),
+                    ps.len().to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[inline(always)]
@@ -1379,6 +1461,88 @@ struct TropopauseHybridCtx<'a> {
     thermo: &'a CustomThermo,
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_tropopause_col_into(
+    t_col: &[f64],
+    q_col: Option<&[f64]>,
+    p_col: &[f64],
+    phi_col: &[f64],
+    mode: u8,
+    config: &TropopauseConfig,
+    thermo: &CustomThermo,
+    z_buf: &mut [f64],
+    local_j: usize,
+    lvl_c: &mut [i32],
+    p_c: &mut FloatSliceOut<'_>,
+    t_c: &mut FloatSliceOut<'_>,
+    z_c: &mut Option<FloatSliceOut<'_>>,
+) {
+    let nlev = t_col.len();
+    if mode == 2 {
+        let (k_idx, p_tr, t_tr, z_tr) =
+            wmo_tropopause_col_with_tc(t_col, p_col, phi_col, config, thermo, z_buf);
+        lvl_c[local_j] = k_idx as i32;
+        p_c.set_f64(local_j, p_tr);
+        t_c.set_f64(local_j, t_tr);
+        if let Some(ref mut zc) = z_c {
+            zc.set_f64(local_j, z_tr);
+        }
+    } else {
+        let kltrop = troplev_col_with_tc(t_col, q_col, p_col, mode == 1, config, thermo);
+        let idx = kltrop.clamp(1, nlev) - 1;
+        lvl_c[local_j] = kltrop as i32;
+        p_c.set_f64(local_j, p_col[idx]);
+        t_c.set_f64(local_j, t_col[idx]);
+        if let Some(ref mut zc) = z_c {
+            zc.set_f64(local_j, phi_col[idx]);
+        }
+    }
+}
+
+fn validate_tropopause_common(
+    temperature: FloatSliceIn<'_>,
+    specific_humidity: Option<FloatSliceIn<'_>>,
+    ncol: usize,
+    nlev: usize,
+    mode: u8,
+    config: &TropopauseConfig,
+    caller: &str,
+) -> Result<usize> {
+    config.validate()?;
+    if ncol == 0 || nlev < 3 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{caller} requires ncol >= 1 and nlev >= 3, got ({ncol}, {nlev})"
+        )));
+    }
+    let total = ncol * nlev;
+    if temperature.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature length {total}"),
+            temperature.len().to_string(),
+        ));
+    }
+    if mode == 1 && specific_humidity.is_none() {
+        return Err(FullposError::InvalidArgument(
+            "humidity tropopause (mode=1) requires specific_humidity".to_string(),
+        ));
+    }
+    if let Some(q) = specific_humidity {
+        if q.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("specific_humidity length {total}"),
+                q.len().to_string(),
+            ));
+        }
+    }
+    if mode > 2 {
+        return Err(FullposError::InvalidArgument(format!(
+            "unsupported tropopause mode {mode} (expected 0=troplev, 1=humidity, 2=wmo)"
+        )));
+    }
+    Ok(total)
+}
+
 #[inline(never)]
 fn diagnose_tropopause_hybrid_tile(
     ctx: &TropopauseHybridCtx<'_>,
@@ -1444,32 +1608,21 @@ fn diagnose_tropopause_hybrid_tile(
             gpgeo_col(t_col, &r_col, &lnpr, &alph, orog_j, &mut phi_h, &mut phi_f);
         }
 
-        if ctx.mode == 2 {
-            let (k_idx, p_tr, t_tr, z_tr) = wmo_tropopause_col_with_tc(
-                t_col,
-                &presf,
-                &phi_f,
-                ctx.config,
-                ctx.thermo,
-                z_buf.as_mut_slice(nlev),
-            );
-            lvl_c[local_j] = k_idx as i32;
-            p_c.set_f64(local_j, p_tr);
-            t_c.set_f64(local_j, t_tr);
-            if let Some(ref mut zc) = z_c {
-                zc.set_f64(local_j, z_tr);
-            }
-        } else {
-            let kltrop =
-                troplev_col_with_tc(t_col, q_col, &presf, ctx.mode == 1, ctx.config, ctx.thermo);
-            let idx = kltrop.clamp(1, nlev) - 1;
-            lvl_c[local_j] = kltrop as i32;
-            p_c.set_f64(local_j, presf[idx]);
-            t_c.set_f64(local_j, t_col[idx]);
-            if let Some(ref mut zc) = z_c {
-                zc.set_f64(local_j, phi_f[idx]);
-            }
-        }
+        eval_tropopause_col_into(
+            t_col,
+            q_col,
+            &presf,
+            &phi_f,
+            ctx.mode,
+            ctx.config,
+            ctx.thermo,
+            z_buf.as_mut_slice(nlev),
+            local_j,
+            lvl_c,
+            &mut p_c,
+            &mut t_c,
+            &mut z_c,
+        );
     }
     Ok(())
 }
@@ -1489,38 +1642,21 @@ fn diagnose_tropopause_hybrid_impl(
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<TropopauseResultErased> {
-    config.validate()?;
+    let total = validate_tropopause_common(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        mode,
+        config,
+        "diagnose_tropopause_hybrid",
+    )?;
     validate_hybrid_ab(ak, bk, 3)?;
-    if ncol == 0 || nlev < 3 {
-        return Err(FullposError::InvalidArgument(format!(
-            "diagnose_tropopause_hybrid requires ncol >= 1 and nlev >= 3, got ({ncol}, {nlev})"
-        )));
-    }
-    let total = ncol * nlev;
-    if temperature.len() != total {
-        return Err(FullposError::dim_mismatch(
-            format!("temperature length {total}"),
-            temperature.len().to_string(),
-        ));
-    }
     if ps.len() != ncol {
         return Err(FullposError::dim_mismatch(
             format!("ps length {ncol}"),
             ps.len().to_string(),
         ));
-    }
-    if mode == 1 && specific_humidity.is_none() {
-        return Err(FullposError::InvalidArgument(
-            "humidity tropopause (mode=1) requires specific_humidity".to_string(),
-        ));
-    }
-    if let Some(q) = specific_humidity {
-        if q.len() != total {
-            return Err(FullposError::dim_mismatch(
-                format!("specific_humidity length {total}"),
-                q.len().to_string(),
-            ));
-        }
     }
     if let Some(orog) = orography_geopotential {
         if orog.len() != ncol {
@@ -1530,29 +1666,9 @@ fn diagnose_tropopause_hybrid_impl(
             ));
         }
     }
-    if mode > 2 {
-        return Err(FullposError::InvalidArgument(format!(
-            "unsupported tropopause mode {mode} (expected 0=troplev, 1=humidity, 2=wmo)"
-        )));
-    }
 
-    let mut vdelb = vec![0.0_f64; nlev];
-    let mut vc = vec![0.0_f64; nlev];
-    for k in 0..nlev {
-        vdelb[k] = bk[k + 1] - bk[k];
-        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
-    }
-    for &p_s in ps {
-        if !p_s.is_finite() || p_s <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "surface pressure must be positive and finite, got {p_s}"
-            )));
-        }
-    }
     let top_pressure = thermo.top_pressure();
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
-    let prefix =
-        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, true)?;
+    let (vdelb, vc, has_zero_top, prefix) = prepare_gphpre_batch(ak, bk, ps, true, top_pressure)?;
     let want_geop = orography_geopotential.is_some();
     let need_gpgeo = want_geop || mode == 2;
 
@@ -1752,32 +1868,21 @@ fn diagnose_tropopause_pressure_tile(
             &[]
         };
 
-        if ctx.mode == 2 {
-            let (k_idx, p_tr, t_tr, z_tr) = wmo_tropopause_col_with_tc(
-                t_col,
-                p_slice,
-                phi_col,
-                ctx.config,
-                ctx.thermo,
-                z_buf.as_mut_slice(nlev),
-            );
-            lvl_c[local_j] = k_idx as i32;
-            p_c.set_f64(local_j, p_tr);
-            t_c.set_f64(local_j, t_tr);
-            if let Some(ref mut zc) = z_c {
-                zc.set_f64(local_j, z_tr);
-            }
-        } else {
-            let kltrop =
-                troplev_col_with_tc(t_col, q_col, p_slice, ctx.mode == 1, ctx.config, ctx.thermo);
-            let idx = kltrop.clamp(1, nlev) - 1;
-            lvl_c[local_j] = kltrop as i32;
-            p_c.set_f64(local_j, p_slice[idx]);
-            t_c.set_f64(local_j, t_col[idx]);
-            if let Some(ref mut zc) = z_c {
-                zc.set_f64(local_j, phi_col[idx]);
-            }
-        }
+        eval_tropopause_col_into(
+            t_col,
+            q_col,
+            p_slice,
+            phi_col,
+            ctx.mode,
+            ctx.config,
+            ctx.thermo,
+            z_buf.as_mut_slice(nlev),
+            local_j,
+            lvl_c,
+            &mut p_c,
+            &mut t_c,
+            &mut z_c,
+        );
     }
     Ok(())
 }
@@ -1796,32 +1901,15 @@ fn diagnose_tropopause_pressure_impl(
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<TropopauseResultErased> {
-    config.validate()?;
-    if ncol == 0 || nlev < 3 {
-        return Err(FullposError::InvalidArgument(format!(
-            "diagnose_tropopause_pressure requires ncol >= 1 and nlev >= 3, got ({ncol}, {nlev})"
-        )));
-    }
-    let total = ncol * nlev;
-    if temperature.len() != total {
-        return Err(FullposError::dim_mismatch(
-            format!("temperature length {total}"),
-            temperature.len().to_string(),
-        ));
-    }
-    if mode == 1 && specific_humidity.is_none() {
-        return Err(FullposError::InvalidArgument(
-            "humidity tropopause (mode=1) requires specific_humidity".to_string(),
-        ));
-    }
-    if let Some(q) = specific_humidity {
-        if q.len() != total {
-            return Err(FullposError::dim_mismatch(
-                format!("specific_humidity length {total}"),
-                q.len().to_string(),
-            ));
-        }
-    }
+    let total = validate_tropopause_common(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        mode,
+        config,
+        "diagnose_tropopause_pressure",
+    )?;
     let expected_p = if pressure_is_1d { nlev } else { total };
     if pressure.len() != expected_p {
         return Err(FullposError::dim_mismatch(
@@ -1836,11 +1924,6 @@ fn diagnose_tropopause_pressure_impl(
                 g.len().to_string(),
             ));
         }
-    }
-    if mode > 2 {
-        return Err(FullposError::InvalidArgument(format!(
-            "unsupported tropopause mode {mode}"
-        )));
     }
 
     let want_geop = geopotential.is_some();
@@ -2112,14 +2195,13 @@ pub fn convert_vertical_velocity<T: FullposFloat>(
     to_geometric_w: bool,
 ) -> Result<Vec<T>> {
     let thermo = default_custom_thermo();
-    convert_vertical_velocity_impl(
+    convert_vertical_velocity_unified_impl(
         FloatSliceIn::from_slice(vvel),
         FloatSliceIn::from_slice(temperature),
         specific_humidity.map(FloatSliceIn::from_slice),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         ncol,
         nlev,
-        pressure_is_1d,
         to_geometric_w,
         &thermo,
         is_f32_type::<T>(),
@@ -2141,14 +2223,74 @@ pub fn convert_vertical_velocity_with_constants<T: FullposFloat>(
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
     let thermo = constants.into_custom()?;
-    convert_vertical_velocity_impl(
+    convert_vertical_velocity_unified_impl(
         FloatSliceIn::from_slice(vvel),
         FloatSliceIn::from_slice(temperature),
         specific_humidity.map(FloatSliceIn::from_slice),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         ncol,
         nlev,
-        pressure_is_1d,
+        to_geometric_w,
+        &thermo,
+        is_f32_type::<T>(),
+    )
+    .map(FloatVecOut::into_vec)
+}
+
+/// Convert `omega <-> w` directly on hybrid model levels `(ak, bk, ps)` in 256-col tiles
+/// (zero 3D pressure allocation).
+///
+/// Note: this converts an *already-diagnosed* vertical motion field (companion to legacy
+/// `PPVVEL`); to compute `omega`/`w`/`sigma_dot` from continuity divergence, use `vertical_velocity`.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_vertical_velocity_hybrid<T: FullposFloat>(
+    vvel: &[T],
+    temperature: &[T],
+    specific_humidity: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    to_geometric_w: bool,
+) -> Result<Vec<T>> {
+    let thermo = default_custom_thermo();
+    convert_vertical_velocity_unified_impl(
+        FloatSliceIn::from_slice(vvel),
+        FloatSliceIn::from_slice(temperature),
+        specific_humidity.map(FloatSliceIn::from_slice),
+        PressureCoordMode::Hybrid { ak, bk, ps },
+        ncol,
+        nlev,
+        to_geometric_w,
+        &thermo,
+        is_f32_type::<T>(),
+    )
+    .map(FloatVecOut::into_vec)
+}
+
+/// Convert `omega <-> w` on hybrid model levels with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn convert_vertical_velocity_hybrid_with_constants<T: FullposFloat>(
+    vvel: &[T],
+    temperature: &[T],
+    specific_humidity: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    to_geometric_w: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    let thermo = constants.into_custom()?;
+    convert_vertical_velocity_unified_impl(
+        FloatSliceIn::from_slice(vvel),
+        FloatSliceIn::from_slice(temperature),
+        specific_humidity.map(FloatSliceIn::from_slice),
+        PressureCoordMode::Hybrid { ak, bk, ps },
+        ncol,
+        nlev,
         to_geometric_w,
         &thermo,
         is_f32_type::<T>(),
@@ -2201,15 +2343,17 @@ fn convert_vertical_velocity_tile(
     vvel: FloatSliceIn<'_>,
     temperature: FloatSliceIn<'_>,
     specific_humidity: Option<FloatSliceIn<'_>>,
-    pressure: &[f64],
+    p_mode: PressureCoordMode<'_>,
     nlev: usize,
-    pressure_is_1d: bool,
     to_geometric_w: bool,
     thermo: &CustomThermo,
     col_start: usize,
     mut out_chunk: FloatSliceOut<'_>,
 ) {
     let tile_cols = out_chunk.len() / nlev;
+    let is_hybrid = matches!(p_mode, PressureCoordMode::Hybrid { .. });
+    let mut presh = vec![0.0_f64; if is_hybrid { nlev + 1 } else { 0 }];
+    let mut presf = vec![0.0_f64; if is_hybrid { nlev } else { 0 }];
     let mut vv_buf = ColBuf::for_slice(vvel, nlev);
     let mut t_buf = ColBuf::for_slice(temperature, nlev);
     let mut q_buf = ColBuf::for_opt_slice(specific_humidity, nlev);
@@ -2218,10 +2362,13 @@ fn convert_vertical_velocity_tile(
     for local_j in 0..tile_cols {
         let j = col_start + local_j;
         let base = j * nlev;
-        let p_slice = if pressure_is_1d {
-            pressure
-        } else {
-            &pressure[base..base + nlev]
+        let p_slice: &[f64] = match p_mode {
+            PressureCoordMode::Pres1D(p) => p,
+            PressureCoordMode::Pres2D(p) => &p[base..base + nlev],
+            PressureCoordMode::Hybrid { ak, bk, ps } => {
+                gphpre_presf_col(ak, bk, ps[j], &mut presh, &mut presf);
+                &presf
+            }
         };
         let vv_col = vvel.read_col_into(base, nlev, &mut vv_buf);
         let t_col = temperature.read_col_into(base, nlev, &mut t_buf);
@@ -2233,21 +2380,25 @@ fn convert_vertical_velocity_tile(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn convert_vertical_velocity_impl(
+fn convert_vertical_velocity_unified_impl(
     vvel: FloatSliceIn<'_>,
     temperature: FloatSliceIn<'_>,
     specific_humidity: Option<FloatSliceIn<'_>>,
-    pressure: &[f64],
+    p_mode: PressureCoordMode<'_>,
     ncol: usize,
     nlev: usize,
-    pressure_is_1d: bool,
     to_geometric_w: bool,
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<FloatVecOut> {
+    let caller = if matches!(p_mode, PressureCoordMode::Hybrid { .. }) {
+        "convert_vertical_velocity_hybrid"
+    } else {
+        "convert_vertical_velocity"
+    };
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(format!(
-            "convert_vertical_velocity requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
+            "{caller} requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
         )));
     }
     let total = ncol * nlev;
@@ -2265,13 +2416,7 @@ fn convert_vertical_velocity_impl(
             ));
         }
     }
-    let expected_p = if pressure_is_1d { nlev } else { total };
-    if pressure.len() != expected_p {
-        return Err(FullposError::dim_mismatch(
-            format!("pressure length {expected_p}"),
-            pressure.len().to_string(),
-        ));
-    }
+    validate_pressure_mode_dims(p_mode, ncol, nlev, caller, false)?;
 
     let mut out = FloatVecOut::zeroed(total, is_f32);
     let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
@@ -2286,174 +2431,8 @@ fn convert_vertical_velocity_impl(
                 vvel,
                 temperature,
                 specific_humidity,
-                pressure,
+                p_mode,
                 nlev,
-                pressure_is_1d,
-                to_geometric_w,
-                thermo,
-                col_start,
-                chunk,
-            );
-        },
-    );
-    Ok(out)
-}
-
-/// Convert `omega <-> w` directly on hybrid model levels `(ak, bk, ps)` in 256-col tiles
-/// (zero 3D pressure allocation).
-///
-/// Note: this converts an *already-diagnosed* vertical motion field (companion to legacy
-/// `PPVVEL`); to compute `omega`/`w`/`sigma_dot` from continuity divergence, use `vertical_velocity`.
-#[allow(clippy::too_many_arguments)]
-pub fn convert_vertical_velocity_hybrid<T: FullposFloat>(
-    vvel: &[T],
-    temperature: &[T],
-    specific_humidity: Option<&[T]>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    to_geometric_w: bool,
-) -> Result<Vec<T>> {
-    let thermo = default_custom_thermo();
-    convert_vertical_velocity_hybrid_impl(
-        FloatSliceIn::from_slice(vvel),
-        FloatSliceIn::from_slice(temperature),
-        specific_humidity.map(FloatSliceIn::from_slice),
-        ncol,
-        nlev,
-        ak,
-        bk,
-        ps,
-        to_geometric_w,
-        &thermo,
-        is_f32_type::<T>(),
-    )
-    .map(FloatVecOut::into_vec)
-}
-
-/// Convert `omega <-> w` on hybrid model levels with custom [`ThermodynamicConstants`].
-#[allow(clippy::too_many_arguments)]
-pub fn convert_vertical_velocity_hybrid_with_constants<T: FullposFloat>(
-    vvel: &[T],
-    temperature: &[T],
-    specific_humidity: Option<&[T]>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    to_geometric_w: bool,
-    constants: &ThermodynamicConstants,
-) -> Result<Vec<T>> {
-    let thermo = constants.into_custom()?;
-    convert_vertical_velocity_hybrid_impl(
-        FloatSliceIn::from_slice(vvel),
-        FloatSliceIn::from_slice(temperature),
-        specific_humidity.map(FloatSliceIn::from_slice),
-        ncol,
-        nlev,
-        ak,
-        bk,
-        ps,
-        to_geometric_w,
-        &thermo,
-        is_f32_type::<T>(),
-    )
-    .map(FloatVecOut::into_vec)
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn convert_vertical_velocity_hybrid_tile(
-    vvel: FloatSliceIn<'_>,
-    temperature: FloatSliceIn<'_>,
-    specific_humidity: Option<FloatSliceIn<'_>>,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    to_geometric_w: bool,
-    thermo: &CustomThermo,
-    col_start: usize,
-    mut out_chunk: FloatSliceOut<'_>,
-) {
-    let tile_cols = out_chunk.len() / nlev;
-    let mut presh = vec![0.0_f64; nlev + 1];
-    let mut presf = vec![0.0_f64; nlev];
-    let mut vv_buf = ColBuf::for_slice(vvel, nlev);
-    let mut t_buf = ColBuf::for_slice(temperature, nlev);
-    let mut q_buf = ColBuf::for_opt_slice(specific_humidity, nlev);
-    let mut out_buf = ColBuf::for_f64_out(nlev, out_chunk.is_f32());
-
-    for local_j in 0..tile_cols {
-        let j = col_start + local_j;
-        gphpre_presf_col(ak, bk, ps[j], &mut presh, &mut presf);
-        let base = j * nlev;
-        let vv_col = vvel.read_col_into(base, nlev, &mut vv_buf);
-        let t_col = temperature.read_col_into(base, nlev, &mut t_buf);
-        let q_col = specific_humidity.map(|q| q.read_col_into(base, nlev, &mut q_buf));
-        let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut out_buf);
-        convert_vertical_velocity_col(vv_col, t_col, q_col, &presf, to_geometric_w, thermo, dst);
-        out_chunk.commit_f64_out(local_j * nlev, nlev, &out_buf);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn convert_vertical_velocity_hybrid_impl(
-    vvel: FloatSliceIn<'_>,
-    temperature: FloatSliceIn<'_>,
-    specific_humidity: Option<FloatSliceIn<'_>>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    to_geometric_w: bool,
-    thermo: &CustomThermo,
-    is_f32: bool,
-) -> Result<FloatVecOut> {
-    validate_hybrid_ab(ak, bk, 1)?;
-    if ncol == 0 || nlev == 0 || ak.len() != nlev + 1 {
-        return Err(FullposError::InvalidArgument(format!(
-            "convert_vertical_velocity_hybrid dimension mismatch: ncol={ncol}, nlev={nlev}, ak.len()={}",
-            ak.len()
-        )));
-    }
-    let total = ncol * nlev;
-    if vvel.len() != total || temperature.len() != total || ps.len() != ncol {
-        return Err(FullposError::dim_mismatch(
-            format!("vvel/temperature length {total}, ps length {ncol}"),
-            format!("({}, {}, {})", vvel.len(), temperature.len(), ps.len()),
-        ));
-    }
-    if let Some(q) = specific_humidity {
-        if q.len() != total {
-            return Err(FullposError::dim_mismatch(
-                format!("specific_humidity length {total}"),
-                q.len().to_string(),
-            ));
-        }
-    }
-
-    let mut out = FloatVecOut::zeroed(total, is_f32);
-    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-    dispatch_out_tiles(
-        &mut out,
-        should_parallelize(total),
-        tile_cols * nlev,
-        tile_cols,
-        || (),
-        |(), col_start, chunk| {
-            convert_vertical_velocity_hybrid_tile(
-                vvel,
-                temperature,
-                specific_humidity,
-                nlev,
-                ak,
-                bk,
-                ps,
                 to_geometric_w,
                 thermo,
                 col_start,
@@ -2695,15 +2674,14 @@ pub fn ppthpw<T: FullposFloat>(
     nbiter: usize,
 ) -> Result<Vec<T>> {
     let thermo = default_custom_thermo();
-    ppthpw_impl(
+    ppthpw_unified_impl(
         FloatSliceIn::from_slice(temperature),
         FloatSliceIn::from_slice(qv),
         ql.map(FloatSliceIn::from_slice),
         qi.map(FloatSliceIn::from_slice),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         ncol,
         nlev,
-        pressure_is_1d,
         lneige,
         nbiter,
         &thermo,
@@ -2728,15 +2706,80 @@ pub fn ppthpw_with_constants<T: FullposFloat>(
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
     let thermo = constants.into_custom()?;
-    ppthpw_impl(
+    ppthpw_unified_impl(
         FloatSliceIn::from_slice(temperature),
         FloatSliceIn::from_slice(qv),
         ql.map(FloatSliceIn::from_slice),
         qi.map(FloatSliceIn::from_slice),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         ncol,
         nlev,
-        pressure_is_1d,
+        lneige,
+        nbiter,
+        &thermo,
+        is_f32_type::<T>(),
+    )
+    .map(FloatVecOut::into_vec)
+}
+
+/// Batched OpenIFS CY49R1 `PPTHPW` directly on hybrid model levels `(ak, bk, ps)` in 256-col tiles
+/// (zero 3D pressure allocation).
+#[allow(clippy::too_many_arguments)]
+pub fn ppthpw_hybrid<T: FullposFloat>(
+    temperature: &[T],
+    qv: &[T],
+    ql: Option<&[T]>,
+    qi: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    lneige: bool,
+    nbiter: usize,
+) -> Result<Vec<T>> {
+    let thermo = default_custom_thermo();
+    ppthpw_unified_impl(
+        FloatSliceIn::from_slice(temperature),
+        FloatSliceIn::from_slice(qv),
+        ql.map(FloatSliceIn::from_slice),
+        qi.map(FloatSliceIn::from_slice),
+        PressureCoordMode::Hybrid { ak, bk, ps },
+        ncol,
+        nlev,
+        lneige,
+        nbiter,
+        &thermo,
+        is_f32_type::<T>(),
+    )
+    .map(FloatVecOut::into_vec)
+}
+
+/// Batched OpenIFS CY49R1 `PPTHPW` on hybrid levels with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn ppthpw_hybrid_with_constants<T: FullposFloat>(
+    temperature: &[T],
+    qv: &[T],
+    ql: Option<&[T]>,
+    qi: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    lneige: bool,
+    nbiter: usize,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    let thermo = constants.into_custom()?;
+    ppthpw_unified_impl(
+        FloatSliceIn::from_slice(temperature),
+        FloatSliceIn::from_slice(qv),
+        ql.map(FloatSliceIn::from_slice),
+        qi.map(FloatSliceIn::from_slice),
+        PressureCoordMode::Hybrid { ak, bk, ps },
+        ncol,
+        nlev,
         lneige,
         nbiter,
         &thermo,
@@ -2781,9 +2824,8 @@ fn ppthpw_tile(
     qv: FloatSliceIn<'_>,
     ql: Option<FloatSliceIn<'_>>,
     qi: Option<FloatSliceIn<'_>>,
-    pressure: &[f64],
+    p_mode: PressureCoordMode<'_>,
     nlev: usize,
-    pressure_is_1d: bool,
     lneige: bool,
     nbiter: usize,
     consts: &PpThpwConsts,
@@ -2792,6 +2834,9 @@ fn ppthpw_tile(
     mut out_chunk: FloatSliceOut<'_>,
 ) {
     let tile_cols = out_chunk.len() / nlev;
+    let is_hybrid = matches!(p_mode, PressureCoordMode::Hybrid { .. });
+    let mut presh = vec![0.0_f64; if is_hybrid { nlev + 1 } else { 0 }];
+    let mut presf = vec![0.0_f64; if is_hybrid { nlev } else { 0 }];
     let mut t_buf = ColBuf::for_slice(temperature, nlev);
     let mut qv_buf = ColBuf::for_slice(qv, nlev);
     let mut ql_buf = ColBuf::for_opt_slice(ql, nlev);
@@ -2801,10 +2846,13 @@ fn ppthpw_tile(
     for local_j in 0..tile_cols {
         let j = col_start + local_j;
         let base = j * nlev;
-        let p_slice = if pressure_is_1d {
-            pressure
-        } else {
-            &pressure[base..base + nlev]
+        let p_slice: &[f64] = match p_mode {
+            PressureCoordMode::Pres1D(p) => p,
+            PressureCoordMode::Pres2D(p) => &p[base..base + nlev],
+            PressureCoordMode::Hybrid { ak, bk, ps } => {
+                gphpre_presf_col(ak, bk, ps[j], &mut presh, &mut presf);
+                &presf
+            }
         };
         let t_col = temperature.read_col_into(base, nlev, &mut t_buf);
         let qv_col = qv.read_col_into(base, nlev, &mut qv_buf);
@@ -2819,29 +2867,28 @@ fn ppthpw_tile(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ppthpw_impl(
+fn ppthpw_unified_impl(
     temperature: FloatSliceIn<'_>,
     qv: FloatSliceIn<'_>,
     ql: Option<FloatSliceIn<'_>>,
     qi: Option<FloatSliceIn<'_>>,
-    pressure: &[f64],
+    p_mode: PressureCoordMode<'_>,
     ncol: usize,
     nlev: usize,
-    pressure_is_1d: bool,
     lneige: bool,
     nbiter: usize,
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<FloatVecOut> {
-    if ncol == 0 || nlev == 0 {
+    let caller = if matches!(p_mode, PressureCoordMode::Hybrid { .. }) {
+        "ppthpw_hybrid"
+    } else {
+        "ppthpw"
+    };
+    if ncol == 0 || nlev == 0 || nbiter == 0 {
         return Err(FullposError::InvalidArgument(format!(
-            "ppthpw requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
+            "{caller} requires ncol >= 1, nlev >= 1, nbiter >= 1, got ({ncol}, {nlev}, {nbiter})"
         )));
-    }
-    if nbiter == 0 {
-        return Err(FullposError::InvalidArgument(
-            "ppthpw requires nbiter >= 1".to_string(),
-        ));
     }
     let total = ncol * nlev;
     if temperature.len() != total || qv.len() != total {
@@ -2866,13 +2913,7 @@ fn ppthpw_impl(
             ));
         }
     }
-    let expected_p = if pressure_is_1d { nlev } else { total };
-    if pressure.len() != expected_p {
-        return Err(FullposError::dim_mismatch(
-            format!("pressure length {expected_p}"),
-            pressure.len().to_string(),
-        ));
-    }
+    validate_pressure_mode_dims(p_mode, ncol, nlev, caller, false)?;
 
     let consts = PpThpwConsts::from_thermo(thermo);
     let mut out = FloatVecOut::zeroed(total, is_f32);
@@ -2889,200 +2930,8 @@ fn ppthpw_impl(
                 qv,
                 ql,
                 qi,
-                pressure,
+                p_mode,
                 nlev,
-                pressure_is_1d,
-                lneige,
-                nbiter,
-                &consts,
-                thermo,
-                col_start,
-                chunk,
-            );
-        },
-    );
-    Ok(out)
-}
-
-/// Batched OpenIFS CY49R1 `PPTHPW` directly on hybrid model levels `(ak, bk, ps)` in 256-col tiles
-/// (zero 3D pressure allocation).
-#[allow(clippy::too_many_arguments)]
-pub fn ppthpw_hybrid<T: FullposFloat>(
-    temperature: &[T],
-    qv: &[T],
-    ql: Option<&[T]>,
-    qi: Option<&[T]>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    lneige: bool,
-    nbiter: usize,
-) -> Result<Vec<T>> {
-    let thermo = default_custom_thermo();
-    ppthpw_hybrid_impl(
-        FloatSliceIn::from_slice(temperature),
-        FloatSliceIn::from_slice(qv),
-        ql.map(FloatSliceIn::from_slice),
-        qi.map(FloatSliceIn::from_slice),
-        ncol,
-        nlev,
-        ak,
-        bk,
-        ps,
-        lneige,
-        nbiter,
-        &thermo,
-        is_f32_type::<T>(),
-    )
-    .map(FloatVecOut::into_vec)
-}
-
-/// Batched OpenIFS CY49R1 `PPTHPW` on hybrid levels with custom [`ThermodynamicConstants`].
-#[allow(clippy::too_many_arguments)]
-pub fn ppthpw_hybrid_with_constants<T: FullposFloat>(
-    temperature: &[T],
-    qv: &[T],
-    ql: Option<&[T]>,
-    qi: Option<&[T]>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    lneige: bool,
-    nbiter: usize,
-    constants: &ThermodynamicConstants,
-) -> Result<Vec<T>> {
-    let thermo = constants.into_custom()?;
-    ppthpw_hybrid_impl(
-        FloatSliceIn::from_slice(temperature),
-        FloatSliceIn::from_slice(qv),
-        ql.map(FloatSliceIn::from_slice),
-        qi.map(FloatSliceIn::from_slice),
-        ncol,
-        nlev,
-        ak,
-        bk,
-        ps,
-        lneige,
-        nbiter,
-        &thermo,
-        is_f32_type::<T>(),
-    )
-    .map(FloatVecOut::into_vec)
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn ppthpw_hybrid_tile(
-    temperature: FloatSliceIn<'_>,
-    qv: FloatSliceIn<'_>,
-    ql: Option<FloatSliceIn<'_>>,
-    qi: Option<FloatSliceIn<'_>>,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    lneige: bool,
-    nbiter: usize,
-    consts: &PpThpwConsts,
-    thermo: &CustomThermo,
-    col_start: usize,
-    mut out_chunk: FloatSliceOut<'_>,
-) {
-    let tile_cols = out_chunk.len() / nlev;
-    let mut presh = vec![0.0_f64; nlev + 1];
-    let mut presf = vec![0.0_f64; nlev];
-    let mut t_buf = ColBuf::for_slice(temperature, nlev);
-    let mut qv_buf = ColBuf::for_slice(qv, nlev);
-    let mut ql_buf = ColBuf::for_opt_slice(ql, nlev);
-    let mut qi_buf = ColBuf::for_opt_slice(qi, nlev);
-    let mut out_buf = ColBuf::for_f64_out(nlev, out_chunk.is_f32());
-
-    for local_j in 0..tile_cols {
-        let j = col_start + local_j;
-        gphpre_presf_col(ak, bk, ps[j], &mut presh, &mut presf);
-        let base = j * nlev;
-        let t_col = temperature.read_col_into(base, nlev, &mut t_buf);
-        let qv_col = qv.read_col_into(base, nlev, &mut qv_buf);
-        let ql_col = ql.map(|a| a.read_col_into(base, nlev, &mut ql_buf));
-        let qi_col = qi.map(|a| a.read_col_into(base, nlev, &mut qi_buf));
-        let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut out_buf);
-        ppthpw_eval_col(
-            &presf, t_col, qv_col, ql_col, qi_col, lneige, nbiter, consts, thermo, dst,
-        );
-        out_chunk.commit_f64_out(local_j * nlev, nlev, &out_buf);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ppthpw_hybrid_impl(
-    temperature: FloatSliceIn<'_>,
-    qv: FloatSliceIn<'_>,
-    ql: Option<FloatSliceIn<'_>>,
-    qi: Option<FloatSliceIn<'_>>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    lneige: bool,
-    nbiter: usize,
-    thermo: &CustomThermo,
-    is_f32: bool,
-) -> Result<FloatVecOut> {
-    validate_hybrid_ab(ak, bk, 1)?;
-    if ncol == 0 || nlev == 0 || ak.len() != nlev + 1 || nbiter == 0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "ppthpw_hybrid invalid dimensions/nbiter: ncol={ncol}, nlev={nlev}, ak.len()={}, nbiter={nbiter}",
-            ak.len()
-        )));
-    }
-    let total = ncol * nlev;
-    if temperature.len() != total || qv.len() != total || ps.len() != ncol {
-        return Err(FullposError::dim_mismatch(
-            format!("temperature/qv length {total}, ps length {ncol}"),
-            format!("({}, {}, {})", temperature.len(), qv.len(), ps.len()),
-        ));
-    }
-    if let Some(c) = ql {
-        if c.len() != total {
-            return Err(FullposError::dim_mismatch(
-                format!("ql length {total}"),
-                c.len().to_string(),
-            ));
-        }
-    }
-    if let Some(c) = qi {
-        if c.len() != total {
-            return Err(FullposError::dim_mismatch(
-                format!("qi length {total}"),
-                c.len().to_string(),
-            ));
-        }
-    }
-
-    let consts = PpThpwConsts::from_thermo(thermo);
-    let mut out = FloatVecOut::zeroed(total, is_f32);
-    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-    dispatch_out_tiles(
-        &mut out,
-        should_parallelize(total),
-        tile_cols * nlev,
-        tile_cols,
-        || (),
-        |(), col_start, chunk| {
-            ppthpw_hybrid_tile(
-                temperature,
-                qv,
-                ql,
-                qi,
-                nlev,
-                ak,
-                bk,
-                ps,
                 lneige,
                 nbiter,
                 &consts,
@@ -3780,26 +3629,23 @@ fn fpcincape_ascent_scalar_undiluted(
     );
 }
 
-/// Shared single-level undiluted `FPCINCAPE` buoyancy + ascent update across monolithic and streaming paths.
+/// Shared buoyancy, saturation check, supersaturation Newton, and LCL/LFC/LNB update
+/// for both undiluted (`fpcincape_step_point_undiluted`) and entraining (`fpcincape_col`) ascent.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fpcincape_step_point_undiluted(
+fn fpcincape_buoyancy_step(
     st: &mut CapeParcelState,
     jlev: usize,
     is_launch: bool,
-    do_ascent: bool,
     inv_p_k: f64,
     ztv2_k: f64,
     zrt_env_zdlog_k: f64,
     zqsenv_k: f64,
-    inv_p_up: f64,
-    zlog_up: f64,
-    foew_tmin: f64,
     gcapemin: f64,
     ncapeiter: usize,
     bounds: &CapeBounds,
     thermo: &CustomThermo,
-) {
+) -> bool {
     let zt_clamped = st.zt.clamp(bounds.t_min, bounds.t_max);
     let zqs = match st.cached_zqs {
         Some(qs) if zt_clamped == st.zt => qs,
@@ -3848,6 +3694,42 @@ pub(crate) fn fpcincape_step_point_undiluted(
         }
         st.iprevious_null_zrt = jlev_i;
     }
+    is_sat
+}
+
+/// Shared single-level undiluted `FPCINCAPE` buoyancy + ascent update across monolithic and streaming paths.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fpcincape_step_point_undiluted(
+    st: &mut CapeParcelState,
+    jlev: usize,
+    is_launch: bool,
+    do_ascent: bool,
+    inv_p_k: f64,
+    ztv2_k: f64,
+    zrt_env_zdlog_k: f64,
+    zqsenv_k: f64,
+    inv_p_up: f64,
+    zlog_up: f64,
+    foew_tmin: f64,
+    gcapemin: f64,
+    ncapeiter: usize,
+    bounds: &CapeBounds,
+    thermo: &CustomThermo,
+) {
+    let is_sat = fpcincape_buoyancy_step(
+        st,
+        jlev,
+        is_launch,
+        inv_p_k,
+        ztv2_k,
+        zrt_env_zdlog_k,
+        zqsenv_k,
+        gcapemin,
+        ncapeiter,
+        bounds,
+        thermo,
+    );
 
     if do_ascent {
         fpcincape_ascent_point_undiluted(
@@ -3989,55 +3871,19 @@ fn fpcincape_col(
     // Entraining ascent path (`cfg.pentra > 0.0`, optional Tiedtke-Bechtold `LADAE`)
     for jlev in (ntcvim + 1..=ilevst).rev() {
         let k = jlev - 1;
-        let zt_clamped = st.zt.clamp(bounds.t_min, bounds.t_max);
-        let inv_p = scratch.inv_prp[k];
-        let zqs = match st.cached_zqs {
-            Some(qs) if zt_clamped == st.zt => qs,
-            _ => foqs_with_tc(
-                fast_foew_f64_with_tc(
-                    zt_clamped,
-                    fortran_step(thermo.t_ref() - zt_clamped),
-                    thermo,
-                ) * inv_p,
-                *thermo,
-            ),
-        };
-        st.zt = zt_clamped;
-        st.zqv = st.zqv.clamp(bounds.q_min, bounds.q_max);
-        let is_sat = st.zqv >= zqs;
-
-        if is_sat && st.zqv > zqs {
-            fpcincape_supersat_newton_scalar(&mut st, inv_p, cfg.ncapeiter, bounds, thermo);
-        }
-
-        let zrt = if jlev < ilevst {
-            let ztv1 = st.zt * (1.0 + thermo.retv() * st.zqv);
-            (ztv1 / scratch.ztv2[k] - 1.0) * scratch.zrt_env_zdlog[k]
-        } else {
-            0.0
-        };
-
-        if is_sat && zrt > 0.0 {
-            st.pcape += zrt;
-        }
-        if st.pcape < cfg.gcapemin && zrt < 0.0 {
-            st.pcin += zrt;
-        }
-
-        let jlev_i = jlev as i32;
-        if is_sat && st.klcl == -1 {
-            st.klcl = jlev_i;
-            st.zqscl = scratch.zqsenv[k];
-        }
-        if st.pcape > 0.0 && st.kfcl == -1 {
-            st.kfcl = jlev_i;
-        }
-        if zrt <= 0.0 {
-            if jlev_i < st.kfcl && jlev_i < st.iprevious_null_zrt - 1 {
-                st.klnb = jlev_i;
-            }
-            st.iprevious_null_zrt = jlev_i;
-        }
+        let is_sat = fpcincape_buoyancy_step(
+            &mut st,
+            jlev,
+            jlev == ilevst,
+            scratch.inv_prp[k],
+            scratch.ztv2[k],
+            scratch.zrt_env_zdlog[k],
+            scratch.zqsenv[k],
+            cfg.gcapemin,
+            cfg.ncapeiter,
+            bounds,
+            thermo,
+        );
 
         if jlev == ntcvim + 1 {
             break;
@@ -4527,6 +4373,141 @@ fn resolve_ncapepsd_col(prp: &[f64], cfg: &CapeConfig) -> usize {
     kpara.clamp(cfg.ntcvim.clamp(1, klev), klev)
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_cls_parcel_col(
+    pt: &[f64],
+    prp: &[f64],
+    pqv: &[f64],
+    cls_state: Option<(f64, f64, f64)>,
+    cfg: &CapeConfig,
+    top_prefix: Option<&CapeTopPrefix>,
+    scratch: &mut CapeColScratch,
+    ext_t: &mut [f64],
+    ext_p: &mut [f64],
+    ext_q: &mut [f64],
+    bounds: &CapeBounds,
+    thermo: &CustomThermo,
+) -> (f64, f64, i32, i32, i32) {
+    let klev = pt.len();
+    let (t_cls, p_cls, q_cls) = cls_state.unwrap_or((pt[klev - 1], prp[klev - 1], pqv[klev - 1]));
+    ext_t[..klev].copy_from_slice(pt);
+    ext_p[..klev].copy_from_slice(prp);
+    ext_q[..klev].copy_from_slice(pqv);
+    ext_t[klev] = t_cls;
+    ext_p[klev] = p_cls;
+    ext_q[klev] = q_cls;
+    prepare_cape_col_env(
+        &ext_t[..=klev],
+        &ext_p[..=klev],
+        &ext_q[..=klev],
+        cfg,
+        false,
+        top_prefix,
+        scratch,
+        bounds,
+        thermo,
+    );
+    fpcincape_col(
+        &ext_t[..=klev],
+        &ext_p[..=klev],
+        &ext_q[..=klev],
+        (klev + 1) as i32,
+        cfg,
+        scratch,
+        bounds,
+        thermo,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn scan_cape_launch_levels(
+    pt: &[f64],
+    prp: &[f64],
+    pqv: &[f64],
+    ilev: usize,
+    ntcvim: usize,
+    is_mixed_layer: bool,
+    cfg: &CapeConfig,
+    scratch: &mut CapeColScratch,
+    bounds: &CapeBounds,
+    thermo: &CustomThermo,
+) -> (f64, f64, i32, i32, i32, f64) {
+    let klev = pt.len();
+    let mut best_cape = f64::NEG_INFINITY;
+    let mut best_cin = 0.0;
+    let mut best_lcl = -1_i32;
+    let mut best_lfc = -1_i32;
+    let mut best_el = -1_i32;
+    let mut pmlcape = 0.0_f64;
+
+    let mut update_best = |j_lvl: usize, (c, ci, lcl, lfc, el): (f64, f64, i32, i32, i32)| {
+        if is_mixed_layer && j_lvl == klev {
+            pmlcape = c;
+        }
+        if c > best_cape {
+            best_cape = c;
+            best_cin = ci;
+            best_lcl = lcl;
+            best_lfc = lfc;
+            best_el = el;
+        }
+    };
+
+    // Scan top-to-bottom (jlev = ilev..=klev) so strict `>` matches Fortran MAXLOC(ZCAPE(ilev:klev))!
+    let mut jlev = ilev;
+    while jlev <= ntcvim && jlev <= klev {
+        let klevst = if is_mixed_layer {
+            -(jlev as i32)
+        } else {
+            jlev as i32
+        };
+        update_best(
+            jlev,
+            fpcincape_col(pt, prp, pqv, klevst, cfg, scratch, bounds, thermo),
+        );
+        jlev += 1;
+    }
+    if cfg.pentra == 0.0 {
+        while jlev + 3 <= klev {
+            let klevsts = if is_mixed_layer {
+                [
+                    -(jlev as i32),
+                    -((jlev + 1) as i32),
+                    -((jlev + 2) as i32),
+                    -((jlev + 3) as i32),
+                ]
+            } else {
+                [
+                    jlev as i32,
+                    (jlev + 1) as i32,
+                    (jlev + 2) as i32,
+                    (jlev + 3) as i32,
+                ]
+            };
+            let res4 = fpcincape_col_4(prp, klevsts, cfg, scratch, bounds, thermo);
+            for (offset, &r) in res4.iter().enumerate() {
+                update_best(jlev + offset, r);
+            }
+            jlev += 4;
+        }
+    }
+    while jlev <= klev {
+        let klevst = if is_mixed_layer {
+            -(jlev as i32)
+        } else {
+            jlev as i32
+        };
+        update_best(
+            jlev,
+            fpcincape_col(pt, prp, pqv, klevst, cfg, scratch, bounds, thermo),
+        );
+        jlev += 1;
+    }
+    (best_cape, best_cin, best_lcl, best_lfc, best_el, pmlcape)
+}
+
 /// Single-column verbatim OpenIFS CY49R1 `FPCICA` (`fpcica.F90:156-369`).
 #[allow(clippy::too_many_arguments)]
 fn fpcica_col(
@@ -4546,7 +4527,6 @@ fn fpcica_col(
     let klev = pt.len();
     let ntcvim = cfg.ntcvim.clamp(1, klev);
     let mut ptcvs = 0.0_f64;
-    let mut pmlcape = 0.0_f64;
 
     // Convective temperature at screen level (fpcica.F90:176-191); break once first crossing found.
     let cls_state = cls.map(|(t_raw, p_cls, rh_cls)| {
@@ -4580,6 +4560,20 @@ fn fpcica_col(
             f64::NAN
         }
     };
+    let pack = |(c, ci, lcl, lfc, el): (f64, f64, i32, i32, i32), p_arr: &[f64], ml: f64| {
+        (
+            c,
+            ci,
+            lcl,
+            lfc,
+            el,
+            level_to_pressure(lcl, p_arr),
+            level_to_pressure(lfc, p_arr),
+            level_to_pressure(el, p_arr),
+            ptcvs,
+            ml,
+        )
+    };
 
     match cfg.cape_type {
         1 => {
@@ -4587,20 +4581,8 @@ fn fpcica_col(
             prepare_cape_col_env(
                 pt, prp, pqv, cfg, false, top_prefix, scratch, bounds, thermo,
             );
-            let (cape, cin, lcl, lfc, el) =
-                fpcincape_col(pt, prp, pqv, klev as i32, cfg, scratch, bounds, thermo);
-            (
-                cape,
-                cin,
-                lcl,
-                lfc,
-                el,
-                level_to_pressure(lcl, prp),
-                level_to_pressure(lfc, prp),
-                level_to_pressure(el, prp),
-                ptcvs,
-                pmlcape,
-            )
+            let res = fpcincape_col(pt, prp, pqv, klev as i32, cfg, scratch, bounds, thermo);
+            pack(res, prp, 0.0)
         }
         2 | 6 => {
             // MUCAPE (2) or MLCAPE / MUMLCAPE (6) (fpcica.F90:202-248)
@@ -4620,178 +4602,41 @@ fn fpcica_col(
             } else {
                 klev
             };
-            // Store per-level results to match Fortran MAXLOC tie-breaking (lowest index wins ties)
-            let mut best_cape = f64::NEG_INFINITY;
-            let mut best_cin = 0.0;
-            let mut best_lcl = -1_i32;
-            let mut best_lfc = -1_i32;
-            let mut best_el = -1_i32;
-
-            // Scan top-to-bottom (jlev = ilev..=klev) so strict `>` matches Fortran MAXLOC(ZCAPE(ilev:klev))!
-            let mut jlev = ilev;
-            while jlev <= ntcvim && jlev <= klev {
-                let klevst = if cfg.cape_type == 6 {
-                    -(jlev as i32)
-                } else {
-                    jlev as i32
-                };
-                let (c, ci, lcl, lfc, el) =
-                    fpcincape_col(pt, prp, pqv, klevst, cfg, scratch, bounds, thermo);
-                if cfg.cape_type == 6 && jlev == klev {
-                    pmlcape = c;
-                }
-                if c > best_cape {
-                    best_cape = c;
-                    best_cin = ci;
-                    best_lcl = lcl;
-                    best_lfc = lfc;
-                    best_el = el;
-                }
-                jlev += 1;
-            }
-            if cfg.pentra == 0.0 {
-                while jlev + 3 <= klev {
-                    let klevsts = if cfg.cape_type == 6 {
-                        [
-                            -(jlev as i32),
-                            -((jlev + 1) as i32),
-                            -((jlev + 2) as i32),
-                            -((jlev + 3) as i32),
-                        ]
-                    } else {
-                        [
-                            jlev as i32,
-                            (jlev + 1) as i32,
-                            (jlev + 2) as i32,
-                            (jlev + 3) as i32,
-                        ]
-                    };
-                    let res4 = fpcincape_col_4(prp, klevsts, cfg, scratch, bounds, thermo);
-                    for (offset, &(c, ci, lcl, lfc, el)) in res4.iter().enumerate() {
-                        if cfg.cape_type == 6 && jlev + offset == klev {
-                            pmlcape = c;
-                        }
-                        if c > best_cape {
-                            best_cape = c;
-                            best_cin = ci;
-                            best_lcl = lcl;
-                            best_lfc = lfc;
-                            best_el = el;
-                        }
-                    }
-                    jlev += 4;
-                }
-            }
-            while jlev <= klev {
-                let klevst = if cfg.cape_type == 6 {
-                    -(jlev as i32)
-                } else {
-                    jlev as i32
-                };
-                let (c, ci, lcl, lfc, el) =
-                    fpcincape_col(pt, prp, pqv, klevst, cfg, scratch, bounds, thermo);
-                if cfg.cape_type == 6 && jlev == klev {
-                    pmlcape = c;
-                }
-                if c > best_cape {
-                    best_cape = c;
-                    best_cin = ci;
-                    best_lcl = lcl;
-                    best_lfc = lfc;
-                    best_el = el;
-                }
-                jlev += 1;
-            }
+            let (mut best_cape, best_cin, best_lcl, best_lfc, best_el, pmlcape) =
+                scan_cape_launch_levels(
+                    pt,
+                    prp,
+                    pqv,
+                    ilev,
+                    ntcvim,
+                    cfg.cape_type == 6,
+                    cfg,
+                    scratch,
+                    bounds,
+                    thermo,
+                );
             if !cfg.ldmul && cfg.cape_type == 6 {
                 // When LDMUL=false, return the lowest-layer mixed-layer parcel directly
                 best_cape = pmlcape;
             }
-            (
-                best_cape,
-                best_cin,
-                best_lcl,
-                best_lfc,
-                best_el,
-                level_to_pressure(best_lcl, prp),
-                level_to_pressure(best_lfc, prp),
-                level_to_pressure(best_el, prp),
-                ptcvs,
+            pack(
+                (best_cape, best_cin, best_lcl, best_lfc, best_el),
+                prp,
                 pmlcape,
             )
         }
         3 => {
             // CLS screen-level parcel appended at KLEV+1 (fpcica.F90:250-276)
-            let (t_cls, p_cls, q_cls) =
-                cls_state.unwrap_or((pt[klev - 1], prp[klev - 1], pqv[klev - 1]));
-            ext_t[..klev].copy_from_slice(pt);
-            ext_p[..klev].copy_from_slice(prp);
-            ext_q[..klev].copy_from_slice(pqv);
-            ext_t[klev] = t_cls;
-            ext_p[klev] = p_cls;
-            ext_q[klev] = q_cls;
-            prepare_cape_col_env(
-                &ext_t[..=klev],
-                &ext_p[..=klev],
-                &ext_q[..=klev],
-                cfg,
-                false,
-                top_prefix,
-                scratch,
-                bounds,
+            let res = eval_cls_parcel_col(
+                pt, prp, pqv, cls_state, cfg, top_prefix, scratch, ext_t, ext_p, ext_q, bounds,
                 thermo,
             );
-            let (cape, cin, lcl, lfc, el) = fpcincape_col(
-                &ext_t[..=klev],
-                &ext_p[..=klev],
-                &ext_q[..=klev],
-                (klev + 1) as i32,
-                cfg,
-                scratch,
-                bounds,
-                thermo,
-            );
-            (
-                cape,
-                cin,
-                lcl,
-                lfc,
-                el,
-                level_to_pressure(lcl, &ext_p[..=klev]),
-                level_to_pressure(lfc, &ext_p[..=klev]),
-                level_to_pressure(el, &ext_p[..=klev]),
-                ptcvs,
-                pmlcape,
-            )
+            pack(res, &ext_p[..=klev], 0.0)
         }
         5 => {
             // Maximum of CLS parcel (3) and upper-air MUCAPE (2) (fpcica.F90:278-356)
-            let (t_cls, p_cls, q_cls) =
-                cls_state.unwrap_or((pt[klev - 1], prp[klev - 1], pqv[klev - 1]));
-            ext_t[..klev].copy_from_slice(pt);
-            ext_p[..klev].copy_from_slice(prp);
-            ext_q[..klev].copy_from_slice(pqv);
-            ext_t[klev] = t_cls;
-            ext_p[klev] = p_cls;
-            ext_q[klev] = q_cls;
-            prepare_cape_col_env(
-                &ext_t[..=klev],
-                &ext_p[..=klev],
-                &ext_q[..=klev],
-                cfg,
-                false,
-                top_prefix,
-                scratch,
-                bounds,
-                thermo,
-            );
-            let (z2cape, z2cin, i2lcl, i2fcl, i2el) = fpcincape_col(
-                &ext_t[..=klev],
-                &ext_p[..=klev],
-                &ext_q[..=klev],
-                (klev + 1) as i32,
-                cfg,
-                scratch,
-                bounds,
+            let cls_res = eval_cls_parcel_col(
+                pt, prp, pqv, cls_state, cfg, top_prefix, scratch, ext_t, ext_p, ext_q, bounds,
                 thermo,
             );
 
@@ -4800,84 +4645,14 @@ fn fpcica_col(
             scratch.zrt_env_zdlog[klev - 1] = 0.0;
 
             let ilev = resolve_ncapepsd_col(prp, cfg);
-            let mut best_cape = f64::NEG_INFINITY;
-            let mut best_cin = 0.0;
-            let mut best_lcl = -1_i32;
-            let mut best_lfc = -1_i32;
-            let mut best_el = -1_i32;
-            let mut jlev = ilev;
-            while jlev <= ntcvim && jlev <= klev {
-                let (c, ci, lcl, lfc, el) =
-                    fpcincape_col(pt, prp, pqv, jlev as i32, cfg, scratch, bounds, thermo);
-                if c > best_cape {
-                    best_cape = c;
-                    best_cin = ci;
-                    best_lcl = lcl;
-                    best_lfc = lfc;
-                    best_el = el;
-                }
-                jlev += 1;
-            }
-            if cfg.pentra == 0.0 {
-                while jlev + 3 <= klev {
-                    let klevsts = [
-                        jlev as i32,
-                        (jlev + 1) as i32,
-                        (jlev + 2) as i32,
-                        (jlev + 3) as i32,
-                    ];
-                    let res4 = fpcincape_col_4(prp, klevsts, cfg, scratch, bounds, thermo);
-                    for &(c, ci, lcl, lfc, el) in &res4 {
-                        if c > best_cape {
-                            best_cape = c;
-                            best_cin = ci;
-                            best_lcl = lcl;
-                            best_lfc = lfc;
-                            best_el = el;
-                        }
-                    }
-                    jlev += 4;
-                }
-            }
-            while jlev <= klev {
-                let (c, ci, lcl, lfc, el) =
-                    fpcincape_col(pt, prp, pqv, jlev as i32, cfg, scratch, bounds, thermo);
-                if c > best_cape {
-                    best_cape = c;
-                    best_cin = ci;
-                    best_lcl = lcl;
-                    best_lfc = lfc;
-                    best_el = el;
-                }
-                jlev += 1;
-            }
+            let (best_cape, best_cin, best_lcl, best_lfc, best_el, _) = scan_cape_launch_levels(
+                pt, prp, pqv, ilev, ntcvim, false, cfg, scratch, bounds, thermo,
+            );
 
-            if z2cape >= best_cape {
-                (
-                    z2cape,
-                    z2cin,
-                    i2lcl,
-                    i2fcl,
-                    i2el,
-                    level_to_pressure(i2lcl, &ext_p[..=klev]),
-                    level_to_pressure(i2fcl, &ext_p[..=klev]),
-                    level_to_pressure(i2el, &ext_p[..=klev]),
-                    ptcvs,
-                    pmlcape,
-                )
+            if cls_res.0 >= best_cape {
+                pack(cls_res, &ext_p[..=klev], 0.0)
             } else {
-                (
-                    best_cape,
-                    best_cin,
-                    best_lcl,
-                    best_lfc,
-                    best_el,
-                    level_to_pressure(best_lcl, prp),
-                    level_to_pressure(best_lfc, prp),
-                    level_to_pressure(best_el, prp),
-                    ptcvs,
-                    pmlcape,
-                )
+                pack((best_cape, best_cin, best_lcl, best_lfc, best_el), prp, 0.0)
             }
         }
         _ => (
@@ -5108,6 +4883,30 @@ fn fpcincape_run_tile(
     }
 }
 
+fn validate_cape_inputs(
+    temperature: FloatSliceIn<'_>,
+    qv: FloatSliceIn<'_>,
+    ncol: usize,
+    nlev: usize,
+    cfg: &CapeConfig,
+    caller: &str,
+) -> Result<usize> {
+    validate_cape_config(cfg, nlev)?;
+    if ncol == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{caller} requires ncol >= 1"
+        )));
+    }
+    let total = ncol * nlev;
+    if temperature.len() != total || qv.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("temperature and qv length {total}"),
+            format!("({}, {})", temperature.len(), qv.len()),
+        ));
+    }
+    Ok(total)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fpcincape_impl(
     temperature: FloatSliceIn<'_>,
@@ -5122,19 +4921,7 @@ fn fpcincape_impl(
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<CapeCinResultErased> {
-    validate_cape_config(cfg, nlev)?;
-    if ncol == 0 {
-        return Err(FullposError::InvalidArgument(
-            "fpcincape requires ncol >= 1".to_string(),
-        ));
-    }
-    let total = ncol * nlev;
-    if temperature.len() != total || qv.len() != total {
-        return Err(FullposError::dim_mismatch(
-            format!("temperature and qv length {total}"),
-            format!("({}, {})", temperature.len(), qv.len()),
-        ));
-    }
+    let total = validate_cape_inputs(temperature, qv, ncol, nlev, cfg, "fpcincape")?;
     let expected_p = if pressure_is_1d { nlev } else { total };
     if pressure.len() != expected_p {
         return Err(FullposError::dim_mismatch(
@@ -5207,6 +4994,36 @@ fn fpcincape_impl(
 
     if should_parallelize(total) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        macro_rules! run_par {
+            ($var:ident, $c:expr, $ci:expr, $lp:expr, $fp:expr, $ep:expr) => {
+                $c.par_chunks_mut(tile_cols)
+                    .zip($ci.par_chunks_mut(tile_cols))
+                    .zip(lcl_level.par_chunks_mut(tile_cols))
+                    .zip(lfc_level.par_chunks_mut(tile_cols))
+                    .zip(el_level.par_chunks_mut(tile_cols))
+                    .zip($lp.par_chunks_mut(tile_cols))
+                    .zip($fp.par_chunks_mut(tile_cols))
+                    .zip($ep.par_chunks_mut(tile_cols))
+                    .enumerate()
+                    .for_each_init(
+                        make_scratch,
+                        |worker, (ti, (((((((c, ci), ll), fl), el), lp), fp), ep))| {
+                            invoke(
+                                worker,
+                                ti * tile_cols,
+                                FloatSliceOut::$var(c),
+                                FloatSliceOut::$var(ci),
+                                ll,
+                                fl,
+                                el,
+                                FloatSliceOut::$var(lp),
+                                FloatSliceOut::$var(fp),
+                                FloatSliceOut::$var(ep),
+                            );
+                        },
+                    )
+            };
+        }
         match (
             &mut cape,
             &mut cin,
@@ -5220,68 +5037,14 @@ fn fpcincape_impl(
                 FloatVecOut::F32(lp),
                 FloatVecOut::F32(fp),
                 FloatVecOut::F32(ep),
-            ) => {
-                c.par_chunks_mut(tile_cols)
-                    .zip(ci.par_chunks_mut(tile_cols))
-                    .zip(lcl_level.par_chunks_mut(tile_cols))
-                    .zip(lfc_level.par_chunks_mut(tile_cols))
-                    .zip(el_level.par_chunks_mut(tile_cols))
-                    .zip(lp.par_chunks_mut(tile_cols))
-                    .zip(fp.par_chunks_mut(tile_cols))
-                    .zip(ep.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each_init(
-                        make_scratch,
-                        |worker, (ti, (((((((c, ci), ll), fl), el), lp), fp), ep))| {
-                            invoke(
-                                worker,
-                                ti * tile_cols,
-                                FloatSliceOut::F32(c),
-                                FloatSliceOut::F32(ci),
-                                ll,
-                                fl,
-                                el,
-                                FloatSliceOut::F32(lp),
-                                FloatSliceOut::F32(fp),
-                                FloatSliceOut::F32(ep),
-                            );
-                        },
-                    );
-            }
+            ) => run_par!(F32, c, ci, lp, fp, ep),
             (
                 FloatVecOut::F64(c),
                 FloatVecOut::F64(ci),
                 FloatVecOut::F64(lp),
                 FloatVecOut::F64(fp),
                 FloatVecOut::F64(ep),
-            ) => {
-                c.par_chunks_mut(tile_cols)
-                    .zip(ci.par_chunks_mut(tile_cols))
-                    .zip(lcl_level.par_chunks_mut(tile_cols))
-                    .zip(lfc_level.par_chunks_mut(tile_cols))
-                    .zip(el_level.par_chunks_mut(tile_cols))
-                    .zip(lp.par_chunks_mut(tile_cols))
-                    .zip(fp.par_chunks_mut(tile_cols))
-                    .zip(ep.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each_init(
-                        make_scratch,
-                        |worker, (ti, (((((((c, ci), ll), fl), el), lp), fp), ep))| {
-                            invoke(
-                                worker,
-                                ti * tile_cols,
-                                FloatSliceOut::F64(c),
-                                FloatSliceOut::F64(ci),
-                                ll,
-                                fl,
-                                el,
-                                FloatSliceOut::F64(lp),
-                                FloatSliceOut::F64(fp),
-                                FloatSliceOut::F64(ep),
-                            );
-                        },
-                    );
-            }
+            ) => run_par!(F64, c, ci, lp, fp, ep),
             _ => unreachable!("mismatched fpcincape output precisions"),
         }
     } else {
@@ -5433,19 +5196,7 @@ fn fpcica_tiled_impl(
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<CapeCinResultErased> {
-    validate_cape_config(cfg, nlev)?;
-    if ncol == 0 {
-        return Err(FullposError::InvalidArgument(
-            "fpcica requires ncol >= 1".to_string(),
-        ));
-    }
-    let total = ncol * nlev;
-    if temperature.len() != total || qv.len() != total {
-        return Err(FullposError::dim_mismatch(
-            format!("temperature and qv length {total}"),
-            format!("({}, {})", temperature.len(), qv.len()),
-        ));
-    }
+    let total = validate_cape_inputs(temperature, qv, ncol, nlev, cfg, "fpcica")?;
     let (hybrid_ab, top_prefix) = match (pressure, hybrid) {
         (Some((p, is_1d)), None) => {
             let expected = if is_1d { nlev } else { total };
@@ -5561,6 +5312,41 @@ fn fpcica_tiled_impl(
 
     if should_parallelize(total) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+        macro_rules! run_par {
+            ($var:ident, $c:expr, $ci:expr, $lp:expr, $fp:expr, $ep:expr, $tc:expr, $ml:expr) => {
+                $c.par_chunks_mut(tile_cols)
+                    .zip($ci.par_chunks_mut(tile_cols))
+                    .zip(lcl_level.par_chunks_mut(tile_cols))
+                    .zip(lfc_level.par_chunks_mut(tile_cols))
+                    .zip(el_level.par_chunks_mut(tile_cols))
+                    .zip($lp.par_chunks_mut(tile_cols))
+                    .zip($fp.par_chunks_mut(tile_cols))
+                    .zip($ep.par_chunks_mut(tile_cols))
+                    .zip($tc.par_chunks_mut(tile_cols))
+                    .zip($ml.par_chunks_mut(tile_cols))
+                    .enumerate()
+                    .for_each_init(
+                        make_scratch,
+                        |worker, (ti, (((((((((c, ci), ll), fl), el), lp), fp), ep), tc), ml))| {
+                            fpcica_run_tile(
+                                &ctx,
+                                worker,
+                                ti * tile_cols,
+                                FloatSliceOut::$var(c),
+                                FloatSliceOut::$var(ci),
+                                ll,
+                                fl,
+                                el,
+                                FloatSliceOut::$var(lp),
+                                FloatSliceOut::$var(fp),
+                                FloatSliceOut::$var(ep),
+                                FloatSliceOut::$var(tc),
+                                FloatSliceOut::$var(ml),
+                            );
+                        },
+                    )
+            };
+        }
         match (
             &mut cape,
             &mut cin,
@@ -5578,39 +5364,7 @@ fn fpcica_tiled_impl(
                 FloatVecOut::F32(ep),
                 FloatVecOut::F32(tc),
                 FloatVecOut::F32(ml),
-            ) => {
-                c.par_chunks_mut(tile_cols)
-                    .zip(ci.par_chunks_mut(tile_cols))
-                    .zip(lcl_level.par_chunks_mut(tile_cols))
-                    .zip(lfc_level.par_chunks_mut(tile_cols))
-                    .zip(el_level.par_chunks_mut(tile_cols))
-                    .zip(lp.par_chunks_mut(tile_cols))
-                    .zip(fp.par_chunks_mut(tile_cols))
-                    .zip(ep.par_chunks_mut(tile_cols))
-                    .zip(tc.par_chunks_mut(tile_cols))
-                    .zip(ml.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each_init(
-                        make_scratch,
-                        |worker, (ti, (((((((((c, ci), ll), fl), el), lp), fp), ep), tc), ml))| {
-                            fpcica_run_tile(
-                                &ctx,
-                                worker,
-                                ti * tile_cols,
-                                FloatSliceOut::F32(c),
-                                FloatSliceOut::F32(ci),
-                                ll,
-                                fl,
-                                el,
-                                FloatSliceOut::F32(lp),
-                                FloatSliceOut::F32(fp),
-                                FloatSliceOut::F32(ep),
-                                FloatSliceOut::F32(tc),
-                                FloatSliceOut::F32(ml),
-                            );
-                        },
-                    );
-            }
+            ) => run_par!(F32, c, ci, lp, fp, ep, tc, ml),
             (
                 FloatVecOut::F64(c),
                 FloatVecOut::F64(ci),
@@ -5619,39 +5373,7 @@ fn fpcica_tiled_impl(
                 FloatVecOut::F64(ep),
                 FloatVecOut::F64(tc),
                 FloatVecOut::F64(ml),
-            ) => {
-                c.par_chunks_mut(tile_cols)
-                    .zip(ci.par_chunks_mut(tile_cols))
-                    .zip(lcl_level.par_chunks_mut(tile_cols))
-                    .zip(lfc_level.par_chunks_mut(tile_cols))
-                    .zip(el_level.par_chunks_mut(tile_cols))
-                    .zip(lp.par_chunks_mut(tile_cols))
-                    .zip(fp.par_chunks_mut(tile_cols))
-                    .zip(ep.par_chunks_mut(tile_cols))
-                    .zip(tc.par_chunks_mut(tile_cols))
-                    .zip(ml.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each_init(
-                        make_scratch,
-                        |worker, (ti, (((((((((c, ci), ll), fl), el), lp), fp), ep), tc), ml))| {
-                            fpcica_run_tile(
-                                &ctx,
-                                worker,
-                                ti * tile_cols,
-                                FloatSliceOut::F64(c),
-                                FloatSliceOut::F64(ci),
-                                ll,
-                                fl,
-                                el,
-                                FloatSliceOut::F64(lp),
-                                FloatSliceOut::F64(fp),
-                                FloatSliceOut::F64(ep),
-                                FloatSliceOut::F64(tc),
-                                FloatSliceOut::F64(ml),
-                            );
-                        },
-                    );
-            }
+            ) => run_par!(F64, c, ci, lp, fp, ep, tc, ml),
             _ => unreachable!("mismatched fpcica output precisions"),
         }
     } else {
@@ -6584,6 +6306,108 @@ struct SrhHybridCtx<'a> {
     thermo: &'a CustomThermo,
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_srh_col_into(
+    u_col: &[f64],
+    v_col: &[f64],
+    delp_neg: Option<&[f64]>,
+    presf: Option<&[f64]>,
+    orog_j: f64,
+    phi_f: &[f64],
+    top_height_m: f64,
+    mode: StormMotionMode,
+    explicit_storm_u: Option<&[f64]>,
+    explicit_storm_v: Option<&[f64]>,
+    storm_deviation: f64,
+    thermo: &CustomThermo,
+    j: usize,
+    local_j: usize,
+    srh_c: &mut FloatSliceOut<'_>,
+    su_c: &mut FloatSliceOut<'_>,
+    sv_c: &mut FloatSliceOut<'_>,
+) {
+    let (cu, cv) = match mode {
+        StormMotionMode::Fpstrmm { top_height_m: h } => fpstrmm_col_with_tc(
+            u_col,
+            v_col,
+            delp_neg.unwrap(),
+            presf.unwrap(),
+            orog_j,
+            phi_f,
+            h,
+            thermo,
+        ),
+        StormMotionMode::BunkersRight => bunkers_storm_motion_col_with_tc(
+            u_col,
+            v_col,
+            orog_j,
+            phi_f,
+            true,
+            storm_deviation,
+            thermo,
+        ),
+        StormMotionMode::BunkersLeft => bunkers_storm_motion_col_with_tc(
+            u_col,
+            v_col,
+            orog_j,
+            phi_f,
+            false,
+            storm_deviation,
+            thermo,
+        ),
+        StormMotionMode::Explicit => (explicit_storm_u.unwrap()[j], explicit_storm_v.unwrap()[j]),
+    };
+    let val = fpsrh_col_with_tc(u_col, v_col, orog_j, phi_f, cu, cv, top_height_m, thermo);
+    srh_c.set_f64(local_j, val);
+    su_c.set_f64(local_j, cu);
+    sv_c.set_f64(local_j, cv);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_srh_common(
+    u: FloatSliceIn<'_>,
+    v: FloatSliceIn<'_>,
+    orog: &[f64],
+    ncol: usize,
+    nlev: usize,
+    mode: StormMotionMode,
+    explicit_storm_u: Option<&[f64]>,
+    explicit_storm_v: Option<&[f64]>,
+    storm_deviation: f64,
+    caller: &str,
+) -> Result<usize> {
+    if !storm_deviation.is_finite() || storm_deviation < 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "storm_deviation must be non-negative and finite, got {storm_deviation}"
+        )));
+    }
+    if ncol == 0 || nlev < 2 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{caller} requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev})"
+        )));
+    }
+    let total = ncol * nlev;
+    if u.len() != total || v.len() != total || orog.len() != ncol {
+        return Err(FullposError::dim_mismatch(
+            format!("2D arrays length {total}, orog length {ncol}"),
+            format!("u={}, v={}, orog={}", u.len(), v.len(), orog.len()),
+        ));
+    }
+    if mode == StormMotionMode::Explicit {
+        match (explicit_storm_u, explicit_storm_v) {
+            (Some(su), Some(sv)) if su.len() == ncol && sv.len() == ncol => {}
+            _ => {
+                return Err(FullposError::InvalidArgument(
+                    "StormMotionMode::Explicit requires storm_u and storm_v of length ncol"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(total)
+}
+
 #[inline(never)]
 fn diagnose_srh_hybrid_tile(
     ctx: &SrhHybridCtx<'_>,
@@ -6653,53 +6477,25 @@ fn diagnose_srh_hybrid_tile(
             &mut phi_f,
         );
 
-        let (cu, cv) = match ctx.mode {
-            StormMotionMode::Fpstrmm { top_height_m: h } => fpstrmm_col_with_tc(
-                u_col,
-                v_col,
-                &delp_neg,
-                &presf,
-                ctx.orog[j],
-                &phi_f,
-                h,
-                ctx.thermo,
-            ),
-            StormMotionMode::BunkersRight => bunkers_storm_motion_col_with_tc(
-                u_col,
-                v_col,
-                ctx.orog[j],
-                &phi_f,
-                true,
-                ctx.storm_deviation,
-                ctx.thermo,
-            ),
-            StormMotionMode::BunkersLeft => bunkers_storm_motion_col_with_tc(
-                u_col,
-                v_col,
-                ctx.orog[j],
-                &phi_f,
-                false,
-                ctx.storm_deviation,
-                ctx.thermo,
-            ),
-            StormMotionMode::Explicit => (
-                ctx.explicit_storm_u.unwrap()[j],
-                ctx.explicit_storm_v.unwrap()[j],
-            ),
-        };
-        let val = fpsrh_col_with_tc(
+        eval_srh_col_into(
             u_col,
             v_col,
+            Some(&delp_neg),
+            Some(&presf),
             ctx.orog[j],
             &phi_f,
-            cu,
-            cv,
             ctx.top_height_m,
+            ctx.mode,
+            ctx.explicit_storm_u,
+            ctx.explicit_storm_v,
+            ctx.storm_deviation,
             ctx.thermo,
+            j,
+            local_j,
+            &mut srh_c,
+            &mut su_c,
+            &mut sv_c,
         );
-        srh_c.set_f64(local_j, val);
-        su_c.set_f64(local_j, cu);
-        sv_c.set_f64(local_j, cv);
     }
     Ok(())
 }
@@ -6724,35 +6520,29 @@ fn diagnose_srh_hybrid_impl(
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<SrhResultErased> {
-    if !storm_deviation.is_finite() || storm_deviation < 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "storm_deviation must be non-negative and finite, got {storm_deviation}"
-        )));
-    }
+    let total = validate_srh_common(
+        u,
+        v,
+        orog,
+        ncol,
+        nlev,
+        mode,
+        explicit_storm_u,
+        explicit_storm_v,
+        storm_deviation,
+        "diagnose_srh_hybrid",
+    )?;
     validate_hybrid_ab(ak, bk, 2)?;
-    if ncol == 0 || nlev < 2 || ak.len() != nlev + 1 {
+    if ak.len() != nlev + 1 {
         return Err(FullposError::InvalidArgument(format!(
-            "diagnose_srh_hybrid invalid dimensions: ncol={ncol}, nlev={nlev}, ak.len()={}",
+            "diagnose_srh_hybrid invalid ak.len()={} for nlev={nlev}",
             ak.len()
         )));
     }
-    let total = ncol * nlev;
-    if u.len() != total
-        || v.len() != total
-        || temperature.len() != total
-        || ps.len() != ncol
-        || orog.len() != ncol
-    {
+    if temperature.len() != total || ps.len() != ncol {
         return Err(FullposError::dim_mismatch(
-            format!("2D arrays length {total}, 1D arrays length {ncol}"),
-            format!(
-                "u={}, v={}, t={}, ps={}, orog={}",
-                u.len(),
-                v.len(),
-                temperature.len(),
-                ps.len(),
-                orog.len()
-            ),
+            format!("temperature length {total}, ps length {ncol}"),
+            format!("t={}, ps={}", temperature.len(), ps.len()),
         ));
     }
     if let Some(q) = specific_humidity {
@@ -6763,40 +6553,14 @@ fn diagnose_srh_hybrid_impl(
             ));
         }
     }
-    if mode == StormMotionMode::Explicit {
-        match (explicit_storm_u, explicit_storm_v) {
-            (Some(su), Some(sv)) if su.len() == ncol && sv.len() == ncol => {}
-            _ => {
-                return Err(FullposError::InvalidArgument(
-                    "StormMotionMode::Explicit requires storm_u and storm_v of length ncol"
-                        .to_string(),
-                ));
-            }
-        }
-    }
     if !top_height_m.is_finite() || top_height_m <= 0.0 {
         return Err(FullposError::InvalidArgument(format!(
             "top_height_m must be positive and finite, got {top_height_m}"
         )));
     }
 
-    let mut vdelb = vec![0.0_f64; nlev];
-    let mut vc = vec![0.0_f64; nlev];
-    for k in 0..nlev {
-        vdelb[k] = bk[k + 1] - bk[k];
-        vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
-    }
-    for &p_s in ps {
-        if !p_s.is_finite() || p_s <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "surface pressure must be positive and finite, got {p_s}"
-            )));
-        }
-    }
     let top_pressure = thermo.top_pressure();
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
-    let prefix =
-        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, true)?;
+    let (vdelb, vc, has_zero_top, prefix) = prepare_gphpre_batch(ak, bk, ps, true, top_pressure)?;
 
     let mut srh = FloatVecOut::zeroed(ncol, is_f32);
     let mut storm_u = FloatVecOut::zeroed(ncol, is_f32);
@@ -6979,43 +6743,25 @@ fn diagnose_srh_geopotential_tile(
         let u_col = u.read_col_into(base, nlev, &mut u_buf);
         let v_col = v.read_col_into(base, nlev, &mut v_buf);
         let gf = &geop_full[base..base + nlev];
-        let (cu, cv) = match mode {
-            StormMotionMode::Fpstrmm { top_height_m: h } => fpstrmm_col_with_tc(
-                u_col,
-                v_col,
-                &delp_neg.unwrap()[base..base + nlev],
-                &presf.unwrap()[base..base + nlev],
-                orog[j],
-                gf,
-                h,
-                thermo,
-            ),
-            StormMotionMode::BunkersRight => bunkers_storm_motion_col_with_tc(
-                u_col,
-                v_col,
-                orog[j],
-                gf,
-                true,
-                storm_deviation,
-                thermo,
-            ),
-            StormMotionMode::BunkersLeft => bunkers_storm_motion_col_with_tc(
-                u_col,
-                v_col,
-                orog[j],
-                gf,
-                false,
-                storm_deviation,
-                thermo,
-            ),
-            StormMotionMode::Explicit => {
-                (explicit_storm_u.unwrap()[j], explicit_storm_v.unwrap()[j])
-            }
-        };
-        let val = fpsrh_col_with_tc(u_col, v_col, orog[j], gf, cu, cv, top_height_m, thermo);
-        srh_c.set_f64(local_j, val);
-        su_c.set_f64(local_j, cu);
-        sv_c.set_f64(local_j, cv);
+        eval_srh_col_into(
+            u_col,
+            v_col,
+            delp_neg.map(|d| &d[base..base + nlev]),
+            presf.map(|p| &p[base..base + nlev]),
+            orog[j],
+            gf,
+            top_height_m,
+            mode,
+            explicit_storm_u,
+            explicit_storm_v,
+            storm_deviation,
+            thermo,
+            j,
+            local_j,
+            &mut srh_c,
+            &mut su_c,
+            &mut sv_c,
+        );
     }
     Ok(())
 }
@@ -7038,44 +6784,28 @@ fn diagnose_srh_geopotential_impl(
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<SrhResultErased> {
-    if !storm_deviation.is_finite() || storm_deviation < 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "storm_deviation must be non-negative and finite, got {storm_deviation}"
-        )));
-    }
-    if ncol == 0 || nlev < 2 {
-        return Err(FullposError::InvalidArgument(format!(
-            "diagnose_srh_geopotential requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev})"
-        )));
-    }
-    let total = ncol * nlev;
-    if u.len() != total || v.len() != total || geop_full.len() != total || orog.len() != ncol {
+    let total = validate_srh_common(
+        u,
+        v,
+        orog,
+        ncol,
+        nlev,
+        mode,
+        explicit_storm_u,
+        explicit_storm_v,
+        storm_deviation,
+        "diagnose_srh_geopotential",
+    )?;
+    if geop_full.len() != total {
         return Err(FullposError::dim_mismatch(
-            format!("2D arrays length {total}, orog length {ncol}"),
-            format!(
-                "({}, {}, {}, {})",
-                u.len(),
-                v.len(),
-                geop_full.len(),
-                orog.len()
-            ),
+            format!("geop_full length {total}"),
+            geop_full.len().to_string(),
         ));
     }
     if matches!(mode, StormMotionMode::Fpstrmm { .. }) && (presf.is_none() || delp_neg.is_none()) {
         return Err(FullposError::InvalidArgument(
             "StormMotionMode::Fpstrmm requires presf and delp_neg".to_string(),
         ));
-    }
-    if mode == StormMotionMode::Explicit {
-        match (explicit_storm_u, explicit_storm_v) {
-            (Some(su), Some(sv)) if su.len() == ncol && sv.len() == ncol => {}
-            _ => {
-                return Err(FullposError::InvalidArgument(
-                    "StormMotionMode::Explicit requires storm_u and storm_v of length ncol"
-                        .to_string(),
-                ));
-            }
-        }
     }
 
     let mut srh = FloatVecOut::zeroed(ncol, is_f32);
@@ -7211,11 +6941,7 @@ pub fn fpsaturcap_point_with_constants(
     constants: &ThermodynamicConstants,
 ) -> Result<f64> {
     let q_max = fullpos_core::runtime_config::saturation_q_max();
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
+    let thermo = resolve_fast_custom_thermo(constants)?;
     Ok(fpsaturcap_point_with_tc(
         temperature,
         specific_humidity,
@@ -7238,6 +6964,19 @@ fn fpsaturcap_point_with_tc(
     specific_humidity.min(zqs).max(0.0)
 }
 
+#[inline(always)]
+fn fpsaturcap_point_inv_p(
+    temperature: f64,
+    specific_humidity: f64,
+    inv_p: f64,
+    q_max: f64,
+    thermo: &CustomThermo,
+) -> f64 {
+    let zqs_raw = (foeewm_cy49r1_with_tc(temperature, *thermo) * inv_p).min(q_max);
+    let zqs = zqs_raw / (1.0 - thermo.retv() * zqs_raw);
+    specific_humidity.min(zqs).max(0.0)
+}
+
 struct SaturCapScratch {
     t: ColBuf,
     q: ColBuf,
@@ -7252,84 +6991,47 @@ fn cap_saturation_humidity_tile(
     mut out_chunk: FloatSliceOut<'_>,
     temperature: FloatSliceIn<'_>,
     specific_humidity: FloatSliceIn<'_>,
-    pressure: &[f64],
-    inv_p_1d: &[f64],
-    pressure_is_1d: bool,
+    p_mode: PressureCoordMode<'_>,
+    inv_p_pre: &[f64],
+    hybrid_ab: Option<(&[f64], &[f64], usize)>,
     nlev: usize,
     q_max: f64,
     thermo: &CustomThermo,
 ) {
     let tile_cols = out_chunk.len() / nlev;
-    let retv = thermo.retv();
-    let tc = *thermo;
-    if pressure_is_1d {
-        for local_j in 0..tile_cols {
-            let base = (col_start + local_j) * nlev;
-            let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-            let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
-            {
-                let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
-                for k in 0..nlev {
-                    let zqs_raw = (foeewm_cy49r1_with_tc(t_col[k], tc) * inv_p_1d[k]).min(q_max);
-                    let zqs = zqs_raw / (1.0 - retv * zqs_raw);
-                    dst[k] = q_col[k].min(zqs).max(0.0);
-                }
-            }
-            out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-        }
-    } else {
-        for local_j in 0..tile_cols {
-            let base = (col_start + local_j) * nlev;
-            let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-            let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
-            let p_col = &pressure[base..base + nlev];
-            {
-                let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
-                for k in 0..nlev {
-                    dst[k] = fpsaturcap_point_with_tc(t_col[k], q_col[k], p_col[k], q_max, thermo);
-                }
-            }
-            out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-        }
-    }
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn cap_saturation_humidity_hybrid_tile(
-    scratch: &mut SaturCapScratch,
-    col_start: usize,
-    mut out_chunk: FloatSliceOut<'_>,
-    temperature: FloatSliceIn<'_>,
-    specific_humidity: FloatSliceIn<'_>,
-    af: &[f64],
-    bf: &[f64],
-    ps: &[f64],
-    inv_p_top: &[f64],
-    n_pure_p: usize,
-    nlev: usize,
-    q_max: f64,
-    thermo: &CustomThermo,
-) {
-    let tile_cols = out_chunk.len() / nlev;
-    let retv = thermo.retv();
-    let tc = *thermo;
     for local_j in 0..tile_cols {
         let j = col_start + local_j;
-        let ps_j = ps[j];
         let base = j * nlev;
         let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
         let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
         {
             let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
-            for k in 0..n_pure_p {
-                let zqs_raw = (foeewm_cy49r1_with_tc(t_col[k], tc) * inv_p_top[k]).min(q_max);
-                let zqs = zqs_raw / (1.0 - retv * zqs_raw);
-                dst[k] = q_col[k].min(zqs).max(0.0);
-            }
-            for k in n_pure_p..nlev {
-                let p = af[k] + bf[k] * ps_j;
-                dst[k] = fpsaturcap_point_with_tc(t_col[k], q_col[k], p, q_max, thermo);
+            match p_mode {
+                PressureCoordMode::Pres1D(_) => {
+                    for k in 0..nlev {
+                        dst[k] =
+                            fpsaturcap_point_inv_p(t_col[k], q_col[k], inv_p_pre[k], q_max, thermo);
+                    }
+                }
+                PressureCoordMode::Pres2D(p) => {
+                    let p_col = &p[base..base + nlev];
+                    for k in 0..nlev {
+                        dst[k] =
+                            fpsaturcap_point_with_tc(t_col[k], q_col[k], p_col[k], q_max, thermo);
+                    }
+                }
+                PressureCoordMode::Hybrid { ps, .. } => {
+                    let (af, bf, n_pure_p) = hybrid_ab.unwrap();
+                    let ps_j = ps[j];
+                    for k in 0..n_pure_p {
+                        dst[k] =
+                            fpsaturcap_point_inv_p(t_col[k], q_col[k], inv_p_pre[k], q_max, thermo);
+                    }
+                    for k in n_pure_p..nlev {
+                        let p = af[k] + bf[k] * ps_j;
+                        dst[k] = fpsaturcap_point_with_tc(t_col[k], q_col[k], p, q_max, thermo);
+                    }
+                }
             }
         }
         out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
@@ -7349,13 +7051,12 @@ pub fn cap_saturation_humidity<T: FullposFloat>(
     nlev: usize,
     pressure_is_1d: bool,
 ) -> Result<Vec<T>> {
-    cap_saturation_humidity_impl(
+    cap_saturation_humidity_unified_impl(
         FloatSliceIn::from_slice(temperature),
         FloatSliceIn::from_slice(specific_humidity),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         ncol,
         nlev,
-        pressure_is_1d,
         &default_custom_thermo(),
         is_f32_type::<T>(),
     )
@@ -7373,18 +7074,62 @@ pub fn cap_saturation_humidity_with_constants<T: FullposFloat>(
     pressure_is_1d: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
-    cap_saturation_humidity_impl(
+    let thermo = resolve_fast_custom_thermo(constants)?;
+    cap_saturation_humidity_unified_impl(
         FloatSliceIn::from_slice(temperature),
         FloatSliceIn::from_slice(specific_humidity),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         ncol,
         nlev,
-        pressure_is_1d,
+        &thermo,
+        is_f32_type::<T>(),
+    )
+    .map(FloatVecOut::into_vec)
+}
+
+/// Cap specific humidity `q` `(ncol, nlev)` directly on hybrid model levels `(ak, bk, ps)`
+/// via OpenIFS CY49R1 `GPHPRE` + `FPSATURCAP` with zero full-3D pressure allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn cap_saturation_humidity_hybrid<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+) -> Result<Vec<T>> {
+    cap_saturation_humidity_unified_impl(
+        FloatSliceIn::from_slice(temperature),
+        FloatSliceIn::from_slice(specific_humidity),
+        PressureCoordMode::Hybrid { ak, bk, ps },
+        ncol,
+        nlev,
+        &default_custom_thermo(),
+        is_f32_type::<T>(),
+    )
+    .map(FloatVecOut::into_vec)
+}
+
+/// Cap specific humidity `q` on hybrid levels with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn cap_saturation_humidity_hybrid_with_constants<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    let thermo = resolve_fast_custom_thermo(constants)?;
+    cap_saturation_humidity_unified_impl(
+        FloatSliceIn::from_slice(temperature),
+        FloatSliceIn::from_slice(specific_humidity),
+        PressureCoordMode::Hybrid { ak, bk, ps },
+        ncol,
+        nlev,
         &thermo,
         is_f32_type::<T>(),
     )
@@ -7393,19 +7138,23 @@ pub fn cap_saturation_humidity_with_constants<T: FullposFloat>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn cap_saturation_humidity_impl(
+fn cap_saturation_humidity_unified_impl(
     temperature: FloatSliceIn<'_>,
     specific_humidity: FloatSliceIn<'_>,
-    pressure: &[f64],
+    p_mode: PressureCoordMode<'_>,
     ncol: usize,
     nlev: usize,
-    pressure_is_1d: bool,
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<FloatVecOut> {
+    let caller = if matches!(p_mode, PressureCoordMode::Hybrid { .. }) {
+        "cap_saturation_humidity_hybrid"
+    } else {
+        "cap_saturation_humidity"
+    };
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(format!(
-            "cap_saturation_humidity requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
+            "{caller} requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
         )));
     }
     let total = ncol * nlev;
@@ -7415,26 +7164,27 @@ fn cap_saturation_humidity_impl(
             format!("({}, {})", temperature.len(), specific_humidity.len()),
         ));
     }
-    let expected_p = if pressure_is_1d { nlev } else { total };
-    if pressure.len() != expected_p {
-        return Err(FullposError::dim_mismatch(
-            format!("pressure length {expected_p}"),
-            pressure.len().to_string(),
-        ));
-    }
-    for &p in pressure {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "cap_saturation_humidity: pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
+    validate_pressure_mode_dims(p_mode, ncol, nlev, caller, true)?;
 
-    let inv_p_1d: Vec<f64> = if pressure_is_1d {
-        pressure.iter().map(|&p| 1.0 / p).collect()
-    } else {
-        Vec::new()
+    let (af, bf, n_pure_p, inv_p_pre): (Vec<f64>, Vec<f64>, usize, Vec<f64>) = match p_mode {
+        PressureCoordMode::Pres1D(p) => (
+            Vec::new(),
+            Vec::new(),
+            0,
+            p.iter().map(|&v| 1.0 / v).collect(),
+        ),
+        PressureCoordMode::Pres2D(_) => (Vec::new(), Vec::new(), 0, Vec::new()),
+        PressureCoordMode::Hybrid { ak, bk, ps } => {
+            let (af, bf, n_pure_p) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, caller)?;
+            let inv_p_top = af[..n_pure_p].iter().map(|&p| 1.0 / p).collect();
+            (af, bf, n_pure_p, inv_p_top)
+        }
     };
+    let hybrid_ab = matches!(p_mode, PressureCoordMode::Hybrid { .. }).then_some((
+        af.as_slice(),
+        bf.as_slice(),
+        n_pure_p,
+    ));
 
     let q_max = fullpos_core::runtime_config::saturation_q_max();
     let mut out = FloatVecOut::zeroed(total, is_f32);
@@ -7456,136 +7206,9 @@ fn cap_saturation_humidity_impl(
                 out_chunk,
                 temperature,
                 specific_humidity,
-                pressure,
-                &inv_p_1d,
-                pressure_is_1d,
-                nlev,
-                q_max,
-                thermo,
-            );
-        },
-    );
-    Ok(out)
-}
-
-/// Cap specific humidity `q` `(ncol, nlev)` directly on hybrid model levels `(ak, bk, ps)`
-/// via OpenIFS CY49R1 `GPHPRE` + `FPSATURCAP` with zero full-3D pressure allocation.
-#[allow(clippy::too_many_arguments)]
-pub fn cap_saturation_humidity_hybrid<T: FullposFloat>(
-    temperature: &[T],
-    specific_humidity: &[T],
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-) -> Result<Vec<T>> {
-    cap_saturation_humidity_hybrid_impl(
-        FloatSliceIn::from_slice(temperature),
-        FloatSliceIn::from_slice(specific_humidity),
-        ncol,
-        nlev,
-        ak,
-        bk,
-        ps,
-        &default_custom_thermo(),
-        is_f32_type::<T>(),
-    )
-    .map(FloatVecOut::into_vec)
-}
-
-/// Cap specific humidity `q` on hybrid levels with custom [`ThermodynamicConstants`].
-#[allow(clippy::too_many_arguments)]
-pub fn cap_saturation_humidity_hybrid_with_constants<T: FullposFloat>(
-    temperature: &[T],
-    specific_humidity: &[T],
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    constants: &ThermodynamicConstants,
-) -> Result<Vec<T>> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
-    cap_saturation_humidity_hybrid_impl(
-        FloatSliceIn::from_slice(temperature),
-        FloatSliceIn::from_slice(specific_humidity),
-        ncol,
-        nlev,
-        ak,
-        bk,
-        ps,
-        &thermo,
-        is_f32_type::<T>(),
-    )
-    .map(FloatVecOut::into_vec)
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn cap_saturation_humidity_hybrid_impl(
-    temperature: FloatSliceIn<'_>,
-    specific_humidity: FloatSliceIn<'_>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    thermo: &CustomThermo,
-    is_f32: bool,
-) -> Result<FloatVecOut> {
-    if ncol == 0 || nlev == 0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "cap_saturation_humidity_hybrid requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
-        )));
-    }
-    let total = ncol * nlev;
-    if temperature.len() != total || specific_humidity.len() != total {
-        return Err(FullposError::dim_mismatch(
-            format!("temperature and specific_humidity length {total} ({ncol}x{nlev})"),
-            format!("({}, {})", temperature.len(), specific_humidity.len()),
-        ));
-    }
-    if ps.len() != ncol {
-        return Err(FullposError::dim_mismatch(
-            format!("ps length {ncol}"),
-            ps.len().to_string(),
-        ));
-    }
-
-    let (af, bf, n_pure_p) =
-        prepare_hybrid_full_pressures(ak, bk, ps, nlev, "cap_saturation_humidity_hybrid")?;
-    let inv_p_top: Vec<f64> = af[..n_pure_p].iter().map(|&p| 1.0 / p).collect();
-
-    let q_max = fullpos_core::runtime_config::saturation_q_max();
-    let mut out = FloatVecOut::zeroed(total, is_f32);
-    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-    dispatch_out_tiles(
-        &mut out,
-        should_parallelize(total),
-        tile_cols * nlev,
-        tile_cols,
-        || SaturCapScratch {
-            t: ColBuf::for_slice(temperature, nlev),
-            q: ColBuf::for_slice(specific_humidity, nlev),
-            out: ColBuf::for_f64_out(nlev, is_f32),
-        },
-        |scratch, col_start, out_chunk| {
-            cap_saturation_humidity_hybrid_tile(
-                scratch,
-                col_start,
-                out_chunk,
-                temperature,
-                specific_humidity,
-                &af,
-                &bf,
-                ps,
-                &inv_p_top,
-                n_pure_p,
+                p_mode,
+                &inv_p_pre,
+                hybrid_ab,
                 nlev,
                 q_max,
                 thermo,
@@ -7630,11 +7253,7 @@ pub fn gpept_point_with_constants(
     lneige: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<f64> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
+    let thermo = resolve_fast_custom_thermo(constants)?;
     Ok(gpept_point_with_tc(
         temperature,
         pressure,
@@ -7667,6 +7286,53 @@ fn gpept_point_with_tc(
     pteta * fast_exp_f64(zlh * zqs / (zcps * temperature))
 }
 
+#[inline(always)]
+fn gpept_eval_with_theta<const INV_P: bool>(
+    t: f64,
+    p_or_inv_p: f64,
+    theta_val: f64,
+    lneige: bool,
+    thermo: &CustomThermo,
+) -> f64 {
+    let d = if lneige {
+        fortran_step(thermo.t_ref() - t)
+    } else {
+        0.0
+    };
+    let ew = fast_foew_f64_with_tc(t, d, thermo);
+    let pesp = if INV_P {
+        ew * p_or_inv_p
+    } else {
+        ew / p_or_inv_p
+    };
+    let zqs = foqs_with_tc(pesp, *thermo);
+    let zlh = thermo.folh(t, d);
+    let zcps = thermo.cp_dry() * (1.0 - zqs) + thermo.cp_vapor() * zqs;
+    theta_val * fast_exp_f64(zlh * zqs / (zcps * t))
+}
+
+#[inline(always)]
+fn gpept_eval_fused(
+    t: f64,
+    p: f64,
+    lneige: bool,
+    rkappa: f64,
+    ln_ratm: f64,
+    thermo: &CustomThermo,
+) -> f64 {
+    let d = if lneige {
+        fortran_step(thermo.t_ref() - t)
+    } else {
+        0.0
+    };
+    let zqs = foqs_with_tc(fast_foew_f64_with_tc(t, d, thermo) / p, *thermo);
+    let zlh = thermo.folh(t, d);
+    let zcps = thermo.cp_dry() * (1.0 - zqs) + thermo.cp_vapor() * zqs;
+    // Fuse Exner `(RATM / p)^RKAPPA * exp(...)` into a single `fast_exp_f64`
+    let expo = rkappa * (ln_ratm - fast_ln_f64(p)) + zlh * zqs / (zcps * t);
+    t * fast_exp_f64(expo)
+}
+
 struct GpeptScratch {
     t: ColBuf,
     th: ColBuf,
@@ -7680,195 +7346,103 @@ fn gpept_tile(
     col_start: usize,
     mut out_chunk: FloatSliceOut<'_>,
     temperature: FloatSliceIn<'_>,
-    pressure: &[f64],
+    p_mode: PressureCoordMode<'_>,
     theta: Option<FloatSliceIn<'_>>,
-    inv_p_1d: &[f64],
-    exner_inv_1d: &[f64],
-    pressure_is_1d: bool,
+    inv_p_pre: &[f64],
+    exner_inv_pre: &[f64],
+    hybrid_ab: Option<(&[f64], &[f64], usize)>,
     nlev: usize,
     lneige: bool,
     ln_ratm: f64,
     thermo: &CustomThermo,
 ) {
     let tile_cols = out_chunk.len() / nlev;
-    let t_ref = thermo.t_ref();
-    let cp_dry = thermo.cp_dry();
-    let cp_vapor = thermo.cp_vapor();
     let rkappa = thermo.rkappa();
-    let tc = *thermo;
-    match (pressure_is_1d, theta) {
-        (true, Some(th)) => {
-            for local_j in 0..tile_cols {
-                let base = (col_start + local_j) * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let th_col = th.read_col_into(base, nlev, &mut scratch.th);
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+    for local_j in 0..tile_cols {
+        let j = col_start + local_j;
+        let base = j * nlev;
+        let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
+        let th_col = theta.map(|th| th.read_col_into(base, nlev, &mut scratch.th));
+        {
+            let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+            match (p_mode, th_col) {
+                (PressureCoordMode::Pres1D(_), Some(th_c)) => {
                     for k in 0..nlev {
-                        let t = t_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zqs =
-                            foqs_with_tc(fast_foew_f64_with_tc(t, d, thermo) * inv_p_1d[k], tc);
-                        let zlh = thermo.folh(t, d);
-                        let zcps = cp_dry * (1.0 - zqs) + cp_vapor * zqs;
-                        dst[k] = th_col[k] * fast_exp_f64(zlh * zqs / (zcps * t));
+                        dst[k] = gpept_eval_with_theta::<true>(
+                            t_col[k],
+                            inv_p_pre[k],
+                            th_c[k],
+                            lneige,
+                            thermo,
+                        );
                     }
                 }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
-        (true, None) => {
-            for local_j in 0..tile_cols {
-                let base = (col_start + local_j) * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+                (PressureCoordMode::Pres1D(_), None) => {
                     for k in 0..nlev {
                         let t = t_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zqs =
-                            foqs_with_tc(fast_foew_f64_with_tc(t, d, thermo) * inv_p_1d[k], tc);
-                        let zlh = thermo.folh(t, d);
-                        let zcps = cp_dry * (1.0 - zqs) + cp_vapor * zqs;
-                        dst[k] = (t * exner_inv_1d[k]) * fast_exp_f64(zlh * zqs / (zcps * t));
+                        dst[k] = gpept_eval_with_theta::<true>(
+                            t,
+                            inv_p_pre[k],
+                            t * exner_inv_pre[k],
+                            lneige,
+                            thermo,
+                        );
                     }
                 }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
-        (false, Some(th)) => {
-            for local_j in 0..tile_cols {
-                let base = (col_start + local_j) * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let th_col = th.read_col_into(base, nlev, &mut scratch.th);
-                let p_col = &pressure[base..base + nlev];
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+                (PressureCoordMode::Pres2D(p), Some(th_c)) => {
+                    let p_col = &p[base..base + nlev];
                     for k in 0..nlev {
-                        let t = t_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zqs = foqs_with_tc(fast_foew_f64_with_tc(t, d, thermo) / p_col[k], tc);
-                        let zlh = thermo.folh(t, d);
-                        let zcps = cp_dry * (1.0 - zqs) + cp_vapor * zqs;
-                        dst[k] = th_col[k] * fast_exp_f64(zlh * zqs / (zcps * t));
+                        dst[k] = gpept_eval_with_theta::<false>(
+                            t_col[k], p_col[k], th_c[k], lneige, thermo,
+                        );
                     }
                 }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
-        (false, None) => {
-            for local_j in 0..tile_cols {
-                let base = (col_start + local_j) * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let p_col = &pressure[base..base + nlev];
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+                (PressureCoordMode::Pres2D(p), None) => {
+                    let p_col = &p[base..base + nlev];
                     for k in 0..nlev {
-                        let t = t_col[k];
-                        let p = p_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zqs = foqs_with_tc(fast_foew_f64_with_tc(t, d, thermo) / p, tc);
-                        let zlh = thermo.folh(t, d);
-                        let zcps = cp_dry * (1.0 - zqs) + cp_vapor * zqs;
-                        // Fuse Exner `(RATM / p)^RKAPPA * exp(...)` into a single `fast_exp_f64`
-                        let expo = rkappa * (ln_ratm - fast_ln_f64(p)) + zlh * zqs / (zcps * t);
-                        dst[k] = t * fast_exp_f64(expo);
+                        dst[k] =
+                            gpept_eval_fused(t_col[k], p_col[k], lneige, rkappa, ln_ratm, thermo);
                     }
                 }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
-    }
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn gpept_hybrid_tile(
-    scratch: &mut GpeptScratch,
-    col_start: usize,
-    mut out_chunk: FloatSliceOut<'_>,
-    temperature: FloatSliceIn<'_>,
-    theta: Option<FloatSliceIn<'_>>,
-    af: &[f64],
-    bf: &[f64],
-    ps: &[f64],
-    inv_p_top: &[f64],
-    exner_inv_top: &[f64],
-    n_pure_p: usize,
-    nlev: usize,
-    lneige: bool,
-    ln_ratm: f64,
-    thermo: &CustomThermo,
-) {
-    let tile_cols = out_chunk.len() / nlev;
-    let t_ref = thermo.t_ref();
-    let cp_dry = thermo.cp_dry();
-    let cp_vapor = thermo.cp_vapor();
-    let rkappa = thermo.rkappa();
-    let tc = *thermo;
-    match theta {
-        Some(th) => {
-            for local_j in 0..tile_cols {
-                let j = col_start + local_j;
-                let ps_j = ps[j];
-                let base = j * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let th_col = th.read_col_into(base, nlev, &mut scratch.th);
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+                (PressureCoordMode::Hybrid { ps, .. }, Some(th_c)) => {
+                    let (af, bf, n_pure_p) = hybrid_ab.unwrap();
+                    let ps_j = ps[j];
                     for k in 0..n_pure_p {
-                        let t = t_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zqs =
-                            foqs_with_tc(fast_foew_f64_with_tc(t, d, thermo) * inv_p_top[k], tc);
-                        let zlh = thermo.folh(t, d);
-                        let zcps = cp_dry * (1.0 - zqs) + cp_vapor * zqs;
-                        dst[k] = th_col[k] * fast_exp_f64(zlh * zqs / (zcps * t));
+                        dst[k] = gpept_eval_with_theta::<true>(
+                            t_col[k],
+                            inv_p_pre[k],
+                            th_c[k],
+                            lneige,
+                            thermo,
+                        );
                     }
                     for k in n_pure_p..nlev {
                         let p = af[k] + bf[k] * ps_j;
-                        let t = t_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zqs = foqs_with_tc(fast_foew_f64_with_tc(t, d, thermo) / p, tc);
-                        let zlh = thermo.folh(t, d);
-                        let zcps = cp_dry * (1.0 - zqs) + cp_vapor * zqs;
-                        dst[k] = th_col[k] * fast_exp_f64(zlh * zqs / (zcps * t));
+                        dst[k] =
+                            gpept_eval_with_theta::<false>(t_col[k], p, th_c[k], lneige, thermo);
                     }
                 }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
-        None => {
-            for local_j in 0..tile_cols {
-                let j = col_start + local_j;
-                let ps_j = ps[j];
-                let base = j * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+                (PressureCoordMode::Hybrid { ps, .. }, None) => {
+                    let (af, bf, n_pure_p) = hybrid_ab.unwrap();
+                    let ps_j = ps[j];
                     for k in 0..n_pure_p {
                         let t = t_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zqs =
-                            foqs_with_tc(fast_foew_f64_with_tc(t, d, thermo) * inv_p_top[k], tc);
-                        let zlh = thermo.folh(t, d);
-                        let zcps = cp_dry * (1.0 - zqs) + cp_vapor * zqs;
-                        dst[k] = (t * exner_inv_top[k]) * fast_exp_f64(zlh * zqs / (zcps * t));
+                        dst[k] = gpept_eval_with_theta::<true>(
+                            t,
+                            inv_p_pre[k],
+                            t * exner_inv_pre[k],
+                            lneige,
+                            thermo,
+                        );
                     }
                     for k in n_pure_p..nlev {
                         let p = af[k] + bf[k] * ps_j;
-                        let t = t_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zqs = foqs_with_tc(fast_foew_f64_with_tc(t, d, thermo) / p, tc);
-                        let zlh = thermo.folh(t, d);
-                        let zcps = cp_dry * (1.0 - zqs) + cp_vapor * zqs;
-                        let expo = rkappa * (ln_ratm - fast_ln_f64(p)) + zlh * zqs / (zcps * t);
-                        dst[k] = t * fast_exp_f64(expo);
+                        dst[k] = gpept_eval_fused(t_col[k], p, lneige, rkappa, ln_ratm, thermo);
                     }
                 }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
             }
         }
+        out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
     }
 }
 
@@ -7888,13 +7462,12 @@ pub fn gpept<T: FullposFloat>(
     pressure_is_1d: bool,
     lneige: bool,
 ) -> Result<Vec<T>> {
-    gpept_impl(
+    gpept_unified_impl(
         FloatSliceIn::from_slice(temperature),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         theta.map(FloatSliceIn::from_slice),
         ncol,
         nlev,
-        pressure_is_1d,
         lneige,
         &default_custom_thermo(),
         is_f32_type::<T>(),
@@ -7914,119 +7487,18 @@ pub fn gpept_with_constants<T: FullposFloat>(
     lneige: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
-    gpept_impl(
+    let thermo = resolve_fast_custom_thermo(constants)?;
+    gpept_unified_impl(
         FloatSliceIn::from_slice(temperature),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         theta.map(FloatSliceIn::from_slice),
         ncol,
         nlev,
-        pressure_is_1d,
         lneige,
         &thermo,
         is_f32_type::<T>(),
     )
     .map(FloatVecOut::into_vec)
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn gpept_impl(
-    temperature: FloatSliceIn<'_>,
-    pressure: &[f64],
-    theta: Option<FloatSliceIn<'_>>,
-    ncol: usize,
-    nlev: usize,
-    pressure_is_1d: bool,
-    lneige: bool,
-    thermo: &CustomThermo,
-    is_f32: bool,
-) -> Result<FloatVecOut> {
-    if ncol == 0 || nlev == 0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "gpept requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
-        )));
-    }
-    let total = ncol * nlev;
-    if temperature.len() != total {
-        return Err(FullposError::dim_mismatch(
-            format!("temperature length {total} ({ncol}x{nlev})"),
-            temperature.len().to_string(),
-        ));
-    }
-    if let Some(th) = theta {
-        if th.len() != total {
-            return Err(FullposError::dim_mismatch(
-                format!("theta length {total} ({ncol}x{nlev})"),
-                th.len().to_string(),
-            ));
-        }
-    }
-    let expected_p = if pressure_is_1d { nlev } else { total };
-    if pressure.len() != expected_p {
-        return Err(FullposError::dim_mismatch(
-            format!("pressure length {expected_p}"),
-            pressure.len().to_string(),
-        ));
-    }
-    for &p in pressure {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "gpept: pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
-
-    let inv_p_1d: Vec<f64> = if pressure_is_1d {
-        pressure.iter().map(|&p| 1.0 / p).collect()
-    } else {
-        Vec::new()
-    };
-    let exner_inv_1d: Vec<f64> = if pressure_is_1d && theta.is_none() {
-        pressure
-            .iter()
-            .map(|&p| (RATM / p).powf(thermo.rkappa()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let ln_ratm = RATM.ln();
-
-    let mut out = FloatVecOut::zeroed(total, is_f32);
-    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-    dispatch_out_tiles(
-        &mut out,
-        should_parallelize(total),
-        tile_cols * nlev,
-        tile_cols,
-        || GpeptScratch {
-            t: ColBuf::for_slice(temperature, nlev),
-            th: ColBuf::for_opt_slice(theta, nlev),
-            out: ColBuf::for_f64_out(nlev, is_f32),
-        },
-        |scratch, col_start, out_chunk| {
-            gpept_tile(
-                scratch,
-                col_start,
-                out_chunk,
-                temperature,
-                pressure,
-                theta,
-                &inv_p_1d,
-                &exner_inv_1d,
-                pressure_is_1d,
-                nlev,
-                lneige,
-                ln_ratm,
-                thermo,
-            );
-        },
-    );
-    Ok(out)
 }
 
 /// Batched OpenIFS CY49R1 `GPEPT` (`gpept.F90`) directly on hybrid model levels `(ak, bk, ps)`
@@ -8042,14 +7514,12 @@ pub fn gpept_hybrid<T: FullposFloat>(
     ps: &[f64],
     lneige: bool,
 ) -> Result<Vec<T>> {
-    gpept_hybrid_impl(
+    gpept_unified_impl(
         FloatSliceIn::from_slice(temperature),
+        PressureCoordMode::Hybrid { ak, bk, ps },
         theta.map(FloatSliceIn::from_slice),
         ncol,
         nlev,
-        ak,
-        bk,
-        ps,
         lneige,
         &default_custom_thermo(),
         is_f32_type::<T>(),
@@ -8070,19 +7540,13 @@ pub fn gpept_hybrid_with_constants<T: FullposFloat>(
     lneige: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
-    gpept_hybrid_impl(
+    let thermo = resolve_fast_custom_thermo(constants)?;
+    gpept_unified_impl(
         FloatSliceIn::from_slice(temperature),
+        PressureCoordMode::Hybrid { ak, bk, ps },
         theta.map(FloatSliceIn::from_slice),
         ncol,
         nlev,
-        ak,
-        bk,
-        ps,
         lneige,
         &thermo,
         is_f32_type::<T>(),
@@ -8092,21 +7556,24 @@ pub fn gpept_hybrid_with_constants<T: FullposFloat>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn gpept_hybrid_impl(
+fn gpept_unified_impl(
     temperature: FloatSliceIn<'_>,
+    p_mode: PressureCoordMode<'_>,
     theta: Option<FloatSliceIn<'_>>,
     ncol: usize,
     nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
     lneige: bool,
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<FloatVecOut> {
+    let caller = if matches!(p_mode, PressureCoordMode::Hybrid { .. }) {
+        "gpept_hybrid"
+    } else {
+        "gpept"
+    };
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(format!(
-            "gpept_hybrid requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
+            "{caller} requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
         )));
     }
     let total = ncol * nlev;
@@ -8124,23 +7591,46 @@ fn gpept_hybrid_impl(
             ));
         }
     }
-    if ps.len() != ncol {
-        return Err(FullposError::dim_mismatch(
-            format!("ps length {ncol}"),
-            ps.len().to_string(),
-        ));
-    }
+    validate_pressure_mode_dims(p_mode, ncol, nlev, caller, true)?;
 
-    let (af, bf, n_pure_p) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, "gpept_hybrid")?;
-    let inv_p_top: Vec<f64> = af[..n_pure_p].iter().map(|&p| 1.0 / p).collect();
-    let exner_inv_top: Vec<f64> = if theta.is_none() {
-        af[..n_pure_p]
-            .iter()
-            .map(|&p| (RATM / p).powf(thermo.rkappa()))
-            .collect()
-    } else {
-        Vec::new()
+    let (af, bf, n_pure_p, inv_p_pre, exner_inv_pre): (
+        Vec<f64>,
+        Vec<f64>,
+        usize,
+        Vec<f64>,
+        Vec<f64>,
+    ) = match p_mode {
+        PressureCoordMode::Pres1D(p) => {
+            let inv_p = p.iter().map(|&v| 1.0 / v).collect();
+            let exner = if theta.is_none() {
+                p.iter()
+                    .map(|&v| (RATM / v).powf(thermo.rkappa()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (Vec::new(), Vec::new(), 0, inv_p, exner)
+        }
+        PressureCoordMode::Pres2D(_) => (Vec::new(), Vec::new(), 0, Vec::new(), Vec::new()),
+        PressureCoordMode::Hybrid { ak, bk, ps } => {
+            let (af, bf, n_pure_p) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, caller)?;
+            let inv_p_top = af[..n_pure_p].iter().map(|&p| 1.0 / p).collect();
+            let exner_inv_top = if theta.is_none() {
+                af[..n_pure_p]
+                    .iter()
+                    .map(|&p| (RATM / p).powf(thermo.rkappa()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (af, bf, n_pure_p, inv_p_top, exner_inv_top)
+        }
     };
+    let hybrid_ab = matches!(p_mode, PressureCoordMode::Hybrid { .. }).then_some((
+        af.as_slice(),
+        bf.as_slice(),
+        n_pure_p,
+    ));
     let ln_ratm = RATM.ln();
 
     let mut out = FloatVecOut::zeroed(total, is_f32);
@@ -8156,18 +7646,16 @@ fn gpept_hybrid_impl(
             out: ColBuf::for_f64_out(nlev, is_f32),
         },
         |scratch, col_start, out_chunk| {
-            gpept_hybrid_tile(
+            gpept_tile(
                 scratch,
                 col_start,
                 out_chunk,
                 temperature,
+                p_mode,
                 theta,
-                &af,
-                &bf,
-                ps,
-                &inv_p_top,
-                &exner_inv_top,
-                n_pure_p,
+                &inv_p_pre,
+                &exner_inv_pre,
+                hybrid_ab,
                 nlev,
                 lneige,
                 ln_ratm,
@@ -8219,11 +7707,7 @@ pub fn gpiet_point_with_constants(
     lneige: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<f64> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
+    let thermo = resolve_fast_custom_thermo(constants)?;
     Ok(gpiet_point_with_tc(
         temperature,
         specific_humidity,
@@ -8253,6 +7737,25 @@ fn gpiet_point_with_tc(
     (temperature + zlh * specific_humidity / cp_val) * (pressure / RATM).powf(-thermo.rkappa())
 }
 
+#[inline(always)]
+fn gpiet_eval_level(
+    t: f64,
+    q: f64,
+    cp_opt: Option<f64>,
+    exner: f64,
+    lneige: bool,
+    thermo: &CustomThermo,
+) -> f64 {
+    let d = if lneige {
+        fortran_step(thermo.t_ref() - t)
+    } else {
+        0.0
+    };
+    let zlh = thermo.folh(t, d);
+    let cp_v = cp_opt.unwrap_or_else(|| gprcp_point_with(q, *thermo).1);
+    (t + zlh * q / cp_v) * exner
+}
+
 struct GpietScratch {
     t: ColBuf,
     q: ColBuf,
@@ -8268,10 +7771,10 @@ fn gpiet_tile(
     mut out_chunk: FloatSliceOut<'_>,
     temperature: FloatSliceIn<'_>,
     specific_humidity: FloatSliceIn<'_>,
-    pressure: &[f64],
+    p_mode: PressureCoordMode<'_>,
     cp: Option<FloatSliceIn<'_>>,
-    exner_inv_1d: &[f64],
-    pressure_is_1d: bool,
+    exner_inv_pre: &[f64],
+    hybrid_ab: Option<(&[f64], &[f64], usize)>,
     nlev: usize,
     lneige: bool,
     rkappa: f64,
@@ -8279,177 +7782,70 @@ fn gpiet_tile(
     thermo: &CustomThermo,
 ) {
     let tile_cols = out_chunk.len() / nlev;
-    let t_ref = thermo.t_ref();
-    let tc = *thermo;
-    match (pressure_is_1d, cp) {
-        (true, Some(cp_arr)) => {
-            for local_j in 0..tile_cols {
-                let base = (col_start + local_j) * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
-                let cp_col = cp_arr.read_col_into(base, nlev, &mut scratch.cp);
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+    for local_j in 0..tile_cols {
+        let j = col_start + local_j;
+        let base = j * nlev;
+        let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
+        let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
+        let cp_col = cp.map(|c| c.read_col_into(base, nlev, &mut scratch.cp));
+        {
+            let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+            match p_mode {
+                PressureCoordMode::Pres1D(_) => {
                     for k in 0..nlev {
-                        let t = t_col[k];
-                        let q = q_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zlh = thermo.folh(t, d);
-                        dst[k] = (t + zlh * q / cp_col[k]) * exner_inv_1d[k];
+                        dst[k] = gpiet_eval_level(
+                            t_col[k],
+                            q_col[k],
+                            cp_col.map(|c| c[k]),
+                            exner_inv_pre[k],
+                            lneige,
+                            thermo,
+                        );
                     }
                 }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
-        (true, None) => {
-            for local_j in 0..tile_cols {
-                let base = (col_start + local_j) * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+                PressureCoordMode::Pres2D(p) => {
+                    let p_col = &p[base..base + nlev];
                     for k in 0..nlev {
-                        let t = t_col[k];
-                        let q = q_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zlh = thermo.folh(t, d);
-                        let cp_v = gprcp_point_with(q, tc).1;
-                        dst[k] = (t + zlh * q / cp_v) * exner_inv_1d[k];
-                    }
-                }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
-        (false, Some(cp_arr)) => {
-            for local_j in 0..tile_cols {
-                let base = (col_start + local_j) * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
-                let cp_col = cp_arr.read_col_into(base, nlev, &mut scratch.cp);
-                let p_col = &pressure[base..base + nlev];
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
-                    for k in 0..nlev {
-                        let t = t_col[k];
-                        let q = q_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zlh = thermo.folh(t, d);
                         let exner = fast_exp_f64(rkappa * (ln_ratm - fast_ln_f64(p_col[k])));
-                        dst[k] = (t + zlh * q / cp_col[k]) * exner;
+                        dst[k] = gpiet_eval_level(
+                            t_col[k],
+                            q_col[k],
+                            cp_col.map(|c| c[k]),
+                            exner,
+                            lneige,
+                            thermo,
+                        );
                     }
                 }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
-        (false, None) => {
-            for local_j in 0..tile_cols {
-                let base = (col_start + local_j) * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
-                let p_col = &pressure[base..base + nlev];
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
-                    for k in 0..nlev {
-                        let t = t_col[k];
-                        let q = q_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zlh = thermo.folh(t, d);
-                        let cp_v = gprcp_point_with(q, tc).1;
-                        let exner = fast_exp_f64(rkappa * (ln_ratm - fast_ln_f64(p_col[k])));
-                        dst[k] = (t + zlh * q / cp_v) * exner;
-                    }
-                }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
-    }
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn gpiet_hybrid_tile(
-    scratch: &mut GpietScratch,
-    col_start: usize,
-    mut out_chunk: FloatSliceOut<'_>,
-    temperature: FloatSliceIn<'_>,
-    specific_humidity: FloatSliceIn<'_>,
-    cp: Option<FloatSliceIn<'_>>,
-    af: &[f64],
-    bf: &[f64],
-    ps: &[f64],
-    exner_inv_top: &[f64],
-    n_pure_p: usize,
-    nlev: usize,
-    lneige: bool,
-    rkappa: f64,
-    ln_ratm: f64,
-    thermo: &CustomThermo,
-) {
-    let tile_cols = out_chunk.len() / nlev;
-    let t_ref = thermo.t_ref();
-    let tc = *thermo;
-    match cp {
-        Some(cp_arr) => {
-            for local_j in 0..tile_cols {
-                let j = col_start + local_j;
-                let ps_j = ps[j];
-                let base = j * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
-                let cp_col = cp_arr.read_col_into(base, nlev, &mut scratch.cp);
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
+                PressureCoordMode::Hybrid { ps, .. } => {
+                    let (af, bf, n_pure_p) = hybrid_ab.unwrap();
+                    let ps_j = ps[j];
                     for k in 0..n_pure_p {
-                        let t = t_col[k];
-                        let q = q_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zlh = thermo.folh(t, d);
-                        dst[k] = (t + zlh * q / cp_col[k]) * exner_inv_top[k];
+                        dst[k] = gpiet_eval_level(
+                            t_col[k],
+                            q_col[k],
+                            cp_col.map(|c| c[k]),
+                            exner_inv_pre[k],
+                            lneige,
+                            thermo,
+                        );
                     }
                     for k in n_pure_p..nlev {
                         let p = af[k] + bf[k] * ps_j;
-                        let t = t_col[k];
-                        let q = q_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zlh = thermo.folh(t, d);
                         let exner = fast_exp_f64(rkappa * (ln_ratm - fast_ln_f64(p)));
-                        dst[k] = (t + zlh * q / cp_col[k]) * exner;
+                        dst[k] = gpiet_eval_level(
+                            t_col[k],
+                            q_col[k],
+                            cp_col.map(|c| c[k]),
+                            exner,
+                            lneige,
+                            thermo,
+                        );
                     }
                 }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
             }
         }
-        None => {
-            for local_j in 0..tile_cols {
-                let j = col_start + local_j;
-                let ps_j = ps[j];
-                let base = j * nlev;
-                let t_col = temperature.read_col_into(base, nlev, &mut scratch.t);
-                let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
-                {
-                    let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
-                    for k in 0..n_pure_p {
-                        let t = t_col[k];
-                        let q = q_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zlh = thermo.folh(t, d);
-                        let cp_v = gprcp_point_with(q, tc).1;
-                        dst[k] = (t + zlh * q / cp_v) * exner_inv_top[k];
-                    }
-                    for k in n_pure_p..nlev {
-                        let p = af[k] + bf[k] * ps_j;
-                        let t = t_col[k];
-                        let q = q_col[k];
-                        let d = if lneige { fortran_step(t_ref - t) } else { 0.0 };
-                        let zlh = thermo.folh(t, d);
-                        let cp_v = gprcp_point_with(q, tc).1;
-                        let exner = fast_exp_f64(rkappa * (ln_ratm - fast_ln_f64(p)));
-                        dst[k] = (t + zlh * q / cp_v) * exner;
-                    }
-                }
-                out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
-            }
-        }
+        out_chunk.commit_f64_out(local_j * nlev, nlev, &scratch.out);
     }
 }
 
@@ -8466,14 +7862,13 @@ pub fn gpiet<T: FullposFloat>(
     pressure_is_1d: bool,
     lneige: bool,
 ) -> Result<Vec<T>> {
-    gpiet_impl(
+    gpiet_unified_impl(
         FloatSliceIn::from_slice(temperature),
         FloatSliceIn::from_slice(specific_humidity),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         cp.map(FloatSliceIn::from_slice),
         ncol,
         nlev,
-        pressure_is_1d,
         lneige,
         &default_custom_thermo(),
         is_f32_type::<T>(),
@@ -8494,19 +7889,71 @@ pub fn gpiet_with_constants<T: FullposFloat>(
     lneige: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
-    gpiet_impl(
+    let thermo = resolve_fast_custom_thermo(constants)?;
+    gpiet_unified_impl(
         FloatSliceIn::from_slice(temperature),
         FloatSliceIn::from_slice(specific_humidity),
-        pressure,
+        PressureCoordMode::from_flag(pressure, pressure_is_1d),
         cp.map(FloatSliceIn::from_slice),
         ncol,
         nlev,
-        pressure_is_1d,
+        lneige,
+        &thermo,
+        is_f32_type::<T>(),
+    )
+    .map(FloatVecOut::into_vec)
+}
+
+/// Batched OpenIFS CY49R1 `GPIET` (`gpiet.F90`) directly on hybrid model levels `(ak, bk, ps)`
+/// with zero full-3D pressure allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn gpiet_hybrid<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    cp: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    lneige: bool,
+) -> Result<Vec<T>> {
+    gpiet_unified_impl(
+        FloatSliceIn::from_slice(temperature),
+        FloatSliceIn::from_slice(specific_humidity),
+        PressureCoordMode::Hybrid { ak, bk, ps },
+        cp.map(FloatSliceIn::from_slice),
+        ncol,
+        nlev,
+        lneige,
+        &default_custom_thermo(),
+        is_f32_type::<T>(),
+    )
+    .map(FloatVecOut::into_vec)
+}
+
+/// Batched OpenIFS CY49R1 `GPIET` on hybrid levels with custom [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn gpiet_hybrid_with_constants<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: &[T],
+    cp: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    lneige: bool,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    let thermo = resolve_fast_custom_thermo(constants)?;
+    gpiet_unified_impl(
+        FloatSliceIn::from_slice(temperature),
+        FloatSliceIn::from_slice(specific_humidity),
+        PressureCoordMode::Hybrid { ak, bk, ps },
+        cp.map(FloatSliceIn::from_slice),
+        ncol,
+        nlev,
         lneige,
         &thermo,
         is_f32_type::<T>(),
@@ -8516,21 +7963,25 @@ pub fn gpiet_with_constants<T: FullposFloat>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn gpiet_impl(
+fn gpiet_unified_impl(
     temperature: FloatSliceIn<'_>,
     specific_humidity: FloatSliceIn<'_>,
-    pressure: &[f64],
+    p_mode: PressureCoordMode<'_>,
     cp: Option<FloatSliceIn<'_>>,
     ncol: usize,
     nlev: usize,
-    pressure_is_1d: bool,
     lneige: bool,
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<FloatVecOut> {
+    let caller = if matches!(p_mode, PressureCoordMode::Hybrid { .. }) {
+        "gpiet_hybrid"
+    } else {
+        "gpiet"
+    };
     if ncol == 0 || nlev == 0 {
         return Err(FullposError::InvalidArgument(format!(
-            "gpiet requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
+            "{caller} requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
         )));
     }
     let total = ncol * nlev;
@@ -8548,27 +7999,31 @@ fn gpiet_impl(
             ));
         }
     }
-    let expected_p = if pressure_is_1d { nlev } else { total };
-    if pressure.len() != expected_p {
-        return Err(FullposError::dim_mismatch(
-            format!("pressure length {expected_p}"),
-            pressure.len().to_string(),
-        ));
-    }
-    for &p in pressure {
-        if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "gpiet: pressure must be positive and finite, got {p}"
-            )));
-        }
-    }
+    validate_pressure_mode_dims(p_mode, ncol, nlev, caller, true)?;
 
     let rkappa = thermo.rkappa();
-    let exner_inv_1d: Vec<f64> = if pressure_is_1d {
-        pressure.iter().map(|&p| (p / RATM).powf(-rkappa)).collect()
-    } else {
-        Vec::new()
+    let (af, bf, n_pure_p, exner_inv_pre): (Vec<f64>, Vec<f64>, usize, Vec<f64>) = match p_mode {
+        PressureCoordMode::Pres1D(p) => (
+            Vec::new(),
+            Vec::new(),
+            0,
+            p.iter().map(|&v| (v / RATM).powf(-rkappa)).collect(),
+        ),
+        PressureCoordMode::Pres2D(_) => (Vec::new(), Vec::new(), 0, Vec::new()),
+        PressureCoordMode::Hybrid { ak, bk, ps } => {
+            let (af, bf, n_pure_p) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, caller)?;
+            let exner_inv_top = af[..n_pure_p]
+                .iter()
+                .map(|&p| (p / RATM).powf(-rkappa))
+                .collect();
+            (af, bf, n_pure_p, exner_inv_top)
+        }
     };
+    let hybrid_ab = matches!(p_mode, PressureCoordMode::Hybrid { .. }).then_some((
+        af.as_slice(),
+        bf.as_slice(),
+        n_pure_p,
+    ));
     let ln_ratm = RATM.ln();
 
     let mut out = FloatVecOut::zeroed(total, is_f32);
@@ -8591,162 +8046,10 @@ fn gpiet_impl(
                 out_chunk,
                 temperature,
                 specific_humidity,
-                pressure,
+                p_mode,
                 cp,
-                &exner_inv_1d,
-                pressure_is_1d,
-                nlev,
-                lneige,
-                rkappa,
-                ln_ratm,
-                thermo,
-            );
-        },
-    );
-    Ok(out)
-}
-
-/// Batched OpenIFS CY49R1 `GPIET` (`gpiet.F90`) directly on hybrid model levels `(ak, bk, ps)`
-/// with zero full-3D pressure allocation.
-#[allow(clippy::too_many_arguments)]
-pub fn gpiet_hybrid<T: FullposFloat>(
-    temperature: &[T],
-    specific_humidity: &[T],
-    cp: Option<&[T]>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    lneige: bool,
-) -> Result<Vec<T>> {
-    gpiet_hybrid_impl(
-        FloatSliceIn::from_slice(temperature),
-        FloatSliceIn::from_slice(specific_humidity),
-        cp.map(FloatSliceIn::from_slice),
-        ncol,
-        nlev,
-        ak,
-        bk,
-        ps,
-        lneige,
-        &default_custom_thermo(),
-        is_f32_type::<T>(),
-    )
-    .map(FloatVecOut::into_vec)
-}
-
-/// Batched OpenIFS CY49R1 `GPIET` on hybrid levels with custom [`ThermodynamicConstants`].
-#[allow(clippy::too_many_arguments)]
-pub fn gpiet_hybrid_with_constants<T: FullposFloat>(
-    temperature: &[T],
-    specific_humidity: &[T],
-    cp: Option<&[T]>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    lneige: bool,
-    constants: &ThermodynamicConstants,
-) -> Result<Vec<T>> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
-    gpiet_hybrid_impl(
-        FloatSliceIn::from_slice(temperature),
-        FloatSliceIn::from_slice(specific_humidity),
-        cp.map(FloatSliceIn::from_slice),
-        ncol,
-        nlev,
-        ak,
-        bk,
-        ps,
-        lneige,
-        &thermo,
-        is_f32_type::<T>(),
-    )
-    .map(FloatVecOut::into_vec)
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn gpiet_hybrid_impl(
-    temperature: FloatSliceIn<'_>,
-    specific_humidity: FloatSliceIn<'_>,
-    cp: Option<FloatSliceIn<'_>>,
-    ncol: usize,
-    nlev: usize,
-    ak: &[f64],
-    bk: &[f64],
-    ps: &[f64],
-    lneige: bool,
-    thermo: &CustomThermo,
-    is_f32: bool,
-) -> Result<FloatVecOut> {
-    if ncol == 0 || nlev == 0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "gpiet_hybrid requires non-empty (ncol, nlev), got ({ncol}, {nlev})"
-        )));
-    }
-    let total = ncol * nlev;
-    if temperature.len() != total || specific_humidity.len() != total {
-        return Err(FullposError::dim_mismatch(
-            format!("temperature and specific_humidity length {total} ({ncol}x{nlev})"),
-            format!("({}, {})", temperature.len(), specific_humidity.len()),
-        ));
-    }
-    if let Some(cp_arr) = cp {
-        if cp_arr.len() != total {
-            return Err(FullposError::dim_mismatch(
-                format!("cp length {total} ({ncol}x{nlev})"),
-                cp_arr.len().to_string(),
-            ));
-        }
-    }
-    if ps.len() != ncol {
-        return Err(FullposError::dim_mismatch(
-            format!("ps length {ncol}"),
-            ps.len().to_string(),
-        ));
-    }
-
-    let (af, bf, n_pure_p) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, "gpiet_hybrid")?;
-    let rkappa = thermo.rkappa();
-    let exner_inv_top: Vec<f64> = af[..n_pure_p]
-        .iter()
-        .map(|&p| (p / RATM).powf(-rkappa))
-        .collect();
-    let ln_ratm = RATM.ln();
-
-    let mut out = FloatVecOut::zeroed(total, is_f32);
-    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-    dispatch_out_tiles(
-        &mut out,
-        should_parallelize(total),
-        tile_cols * nlev,
-        tile_cols,
-        || GpietScratch {
-            t: ColBuf::for_slice(temperature, nlev),
-            q: ColBuf::for_slice(specific_humidity, nlev),
-            cp: ColBuf::for_opt_slice(cp, nlev),
-            out: ColBuf::for_f64_out(nlev, is_f32),
-        },
-        |scratch, col_start, out_chunk| {
-            gpiet_hybrid_tile(
-                scratch,
-                col_start,
-                out_chunk,
-                temperature,
-                specific_humidity,
-                cp,
-                &af,
-                &bf,
-                ps,
-                &exner_inv_top,
-                n_pure_p,
+                &exner_inv_pre,
+                hybrid_ab,
                 nlev,
                 lneige,
                 rkappa,
@@ -8784,11 +8087,7 @@ pub fn ctvtot_point_with_constants(
     to_virtual: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<f64> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
+    let thermo = resolve_fast_custom_thermo(constants)?;
     Ok(ctvtot_point_with_tc(
         temperature,
         specific_humidity,
@@ -8877,11 +8176,7 @@ pub fn ctvtot_with_constants<T: FullposFloat>(
     to_virtual: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    let thermo = if constants.is_default() {
-        default_custom_thermo()
-    } else {
-        constants.into_custom()?
-    };
+    let thermo = resolve_fast_custom_thermo(constants)?;
     ctvtot_impl(
         FloatSliceIn::from_slice(temperature),
         FloatSliceIn::from_slice(specific_humidity),

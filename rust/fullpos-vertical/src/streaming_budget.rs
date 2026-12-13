@@ -590,115 +590,43 @@ impl StreamingBudgetAccumulator {
                 stream_tile,
                 num_tiles,
             );
-
-            let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
-                let col_start = t_idx * stream_tile;
-                let tile_cols = tile.m_dry.len();
-                for lj in 0..tile_cols {
-                    if !skipna && tile.nan_hit[lj] != 0 {
-                        continue;
-                    }
-                    let j = col_start + lj;
-                    let ps_j = ps[j];
-                    let off = j * chunk_levels;
-                    let u_col = &u_chunk[off..off + chunk_levels];
-                    let v_col = &v_chunk[off..off + chunk_levels];
-                    let q_col = &q_chunk[off..off + chunk_levels];
-                    let t_col = &t_chunk[off..off + chunk_levels];
-                    let phi_col = phi_chunk.map(|s| &s[off..off + chunk_levels]);
-
-                    let mut phi_b = tile.phi_half[lj];
-                    let mut step_k = |lk: usize| -> bool {
-                        let k_glob = k_start + lk;
-                        let u0 = u_col[lk].to_f64();
-                        let v0 = v_col[lk].to_f64();
-                        let q0 = q_col[lk].to_f64();
-                        let t0 = t_col[lk].to_f64();
-
-                        let (dp, lnpr, alph) = if !reversed && k_glob < n_pure_p {
-                            (prefix_dp[k_glob], prefix_lnpr[k_glob], prefix_alph[k_glob])
-                        } else if phi_col.is_some() {
-                            (da[k_glob] + db[k_glob] * ps_j, 0.0, 0.0)
-                        } else {
-                            let p0 = ak[k_glob] + bk[k_glob] * ps_j;
-                            let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                            let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                            let is_top = if !reversed {
-                                k_glob == 0
-                            } else {
-                                k_glob == nlev - 1
-                            };
-                            let (lp, al) =
-                                eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
-                            (pb - pt, lp, al)
-                        };
-
-                        let phi_k = match phi_col {
-                            Some(pc) => pc[lk].to_f64(),
-                            None => {
-                                if !t0.is_finite() || !q0.is_finite() {
-                                    f64::NAN
-                                } else {
-                                    let rt = thermo.r_moist(q0) * t0;
-                                    let pk = phi_b + alph * rt;
-                                    phi_b += rt * lnpr;
-                                    pk
-                                }
-                            }
-                        };
-
-                        if !(u0.is_finite()
-                            && v0.is_finite()
-                            && q0.is_finite()
-                            && t0.is_finite()
-                            && phi_k.is_finite())
-                        {
-                            if !skipna {
-                                tile.nan_hit[lj] = 1;
-                                return false;
-                            }
-                            return true;
-                        }
-                        accumulate_layer_moments(
-                            &mut tile,
-                            lj,
-                            u0,
-                            v0,
-                            q0,
-                            t0,
-                            phi_k,
-                            dp,
-                            t_ref_h,
-                            thermo,
-                            formulation,
-                        );
-                        true
-                    };
-
-                    if !reversed {
-                        for lk in (0..chunk_levels).rev() {
-                            if !step_k(lk) {
-                                break;
-                            }
-                        }
+            run_budget_1d_tiles(
+                tile_refs,
+                self.ncol,
+                chunk_levels,
+                stream_tile,
+                reversed,
+                skipna,
+                t_ref_h,
+                thermo,
+                formulation,
+                u_chunk,
+                v_chunk,
+                q_chunk,
+                t_chunk,
+                phi_chunk,
+                |j, lk, need_phi| {
+                    let k_glob = k_start + lk;
+                    if !reversed && k_glob < n_pure_p {
+                        (prefix_dp[k_glob], prefix_lnpr[k_glob], prefix_alph[k_glob])
+                    } else if !need_phi {
+                        (da[k_glob] + db[k_glob] * ps[j], 0.0, 0.0)
                     } else {
-                        for lk in 0..chunk_levels {
-                            if !step_k(lk) {
-                                break;
-                            }
-                        }
+                        let ps_j = ps[j];
+                        let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                        let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                        let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                        let is_top = if !reversed {
+                            k_glob == 0
+                        } else {
+                            k_glob == nlev - 1
+                        };
+                        let (lp, al) =
+                            eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
+                        (pb - pt, lp, al)
                     }
-                    if phi_col.is_none() {
-                        tile.phi_half[lj] = phi_b;
-                    }
-                }
-            };
-
-            if should_parallelize(self.ncol * chunk_levels) {
-                tile_refs.into_par_iter().enumerate().for_each(run_tile);
-            } else {
-                tile_refs.into_iter().enumerate().for_each(run_tile);
-            }
+                },
+            );
             return;
         }
 
@@ -751,47 +679,28 @@ impl StreamingBudgetAccumulator {
                         if !skipna && tile.nan_hit[lj] != 0 {
                             continue;
                         }
-                        let u0 = u_row[lj].to_f64();
-                        let v0 = v_row[lj].to_f64();
-                        let q0 = q_row[lj].to_f64();
-                        let t0 = t_row[lj].to_f64();
-                        let phi_k = match phi_row {
-                            Some(pr) => pr[lj].to_f64(),
-                            None => {
-                                if !t0.is_finite() || !q0.is_finite() {
-                                    f64::NAN
-                                } else {
-                                    let rt = thermo.r_moist(q0) * t0;
-                                    let pk = tile.phi_half[lj] + alph * rt;
-                                    tile.phi_half[lj] += rt * lnpr;
-                                    pk
-                                }
-                            }
-                        };
-                        if !(u0.is_finite()
-                            && v0.is_finite()
-                            && q0.is_finite()
-                            && t0.is_finite()
-                            && phi_k.is_finite())
-                        {
-                            if !skipna {
-                                tile.nan_hit[lj] = 1;
-                            }
-                            continue;
-                        }
-                        accumulate_layer_moments(
+                        let mut phi_b = tile.phi_half[lj];
+                        let ok = step_budget_layer(
                             &mut tile,
                             lj,
-                            u0,
-                            v0,
-                            q0,
-                            t0,
-                            phi_k,
+                            u_row[lj].to_f64(),
+                            v_row[lj].to_f64(),
+                            q_row[lj].to_f64(),
+                            t_row[lj].to_f64(),
                             dp,
+                            lnpr,
+                            alph,
+                            phi_row.map(|pr| pr[lj].to_f64()),
+                            &mut phi_b,
+                            skipna,
                             t_ref_h,
                             thermo,
                             formulation,
                         );
+                        if phi_row.is_none() {
+                            tile.phi_half[lj] = phi_b;
+                        }
+                        let _ = ok;
                     }
                 } else {
                     let a0 = ak[k_glob];
@@ -810,57 +719,38 @@ impl StreamingBudgetAccumulator {
                             continue;
                         }
                         let ps_j = ps_row[lj];
-                        let u0 = u_row[lj].to_f64();
-                        let v0 = v_row[lj].to_f64();
-                        let q0 = q_row[lj].to_f64();
-                        let t0 = t_row[lj].to_f64();
-                        let (dp, phi_k) = match phi_row {
-                            Some(pr) => (da_k + db_k * ps_j, pr[lj].to_f64()),
-                            None => {
-                                if !t0.is_finite() || !q0.is_finite() {
-                                    (0.0, f64::NAN)
-                                } else {
-                                    let p0 = a0 + b0 * ps_j;
-                                    let p1 = a1 + b1 * ps_j;
-                                    let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                                    let (lnpr, alph) = eval_gphpre_layer_fast(
-                                        pt,
-                                        pb,
-                                        is_top,
-                                        has_zero_top,
-                                        top_pressure,
-                                    );
-                                    let rt = thermo.r_moist(q0) * t0;
-                                    let pk = tile.phi_half[lj] + alph * rt;
-                                    tile.phi_half[lj] += rt * lnpr;
-                                    (pb - pt, pk)
-                                }
-                            }
+                        let (dp, lnpr, alph) = if phi_row.is_some() {
+                            (da_k + db_k * ps_j, 0.0, 0.0)
+                        } else {
+                            let p0 = a0 + b0 * ps_j;
+                            let p1 = a1 + b1 * ps_j;
+                            let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                            let (lp, al) =
+                                eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
+                            (pb - pt, lp, al)
                         };
-                        if !(u0.is_finite()
-                            && v0.is_finite()
-                            && q0.is_finite()
-                            && t0.is_finite()
-                            && phi_k.is_finite())
-                        {
-                            if !skipna {
-                                tile.nan_hit[lj] = 1;
-                            }
-                            continue;
-                        }
-                        accumulate_layer_moments(
+                        let mut phi_b = tile.phi_half[lj];
+                        let ok = step_budget_layer(
                             &mut tile,
                             lj,
-                            u0,
-                            v0,
-                            q0,
-                            t0,
-                            phi_k,
+                            u_row[lj].to_f64(),
+                            v_row[lj].to_f64(),
+                            q_row[lj].to_f64(),
+                            t_row[lj].to_f64(),
                             dp,
+                            lnpr,
+                            alph,
+                            phi_row.map(|pr| pr[lj].to_f64()),
+                            &mut phi_b,
+                            skipna,
                             t_ref_h,
                             thermo,
                             formulation,
                         );
+                        if phi_row.is_none() {
+                            tile.phi_half[lj] = phi_b;
+                        }
+                        let _ = ok;
                     }
                 }
             };
@@ -939,123 +829,53 @@ impl StreamingBudgetAccumulator {
                 stream_tile,
                 num_tiles,
             );
-
-            let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
-                let col_start = t_idx * stream_tile;
-                let tile_cols = tile.m_dry.len();
-                for lj in 0..tile_cols {
-                    if !skipna && tile.nan_hit[lj] != 0 {
-                        continue;
-                    }
-                    let j = col_start + lj;
-                    let off = j * chunk_levels;
+            run_budget_1d_tiles(
+                tile_refs,
+                self.ncol,
+                chunk_levels,
+                stream_tile,
+                reversed,
+                skipna,
+                t_ref_h,
+                thermo,
+                formulation,
+                u_chunk,
+                v_chunk,
+                q_chunk,
+                t_chunk,
+                phi_chunk,
+                |j, lk, need_phi| {
                     let p_off = j * (chunk_levels + 1);
-                    let u_col = &u_chunk[off..off + chunk_levels];
-                    let v_col = &v_chunk[off..off + chunk_levels];
-                    let q_col = &q_chunk[off..off + chunk_levels];
-                    let t_col = &t_chunk[off..off + chunk_levels];
-                    let phi_col = phi_chunk.map(|s| &s[off..off + chunk_levels]);
-                    let mut phi_b = tile.phi_half[lj];
-
-                    let mut step_k = |lk: usize| -> bool {
-                        let (p0, p1) = if p_is_1d {
-                            (p_half_chunk[lk].to_f64(), p_half_chunk[lk + 1].to_f64())
-                        } else {
-                            (
-                                p_half_chunk[p_off + lk].to_f64(),
-                                p_half_chunk[p_off + lk + 1].to_f64(),
-                            )
-                        };
-                        let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                        let dp = pb - pt;
-                        let u0 = u_col[lk].to_f64();
-                        let v0 = v_col[lk].to_f64();
-                        let q0 = q_col[lk].to_f64();
-                        let t0 = t_col[lk].to_f64();
-                        let phi_k = match phi_col {
-                            Some(pc) => pc[lk].to_f64(),
-                            None => {
-                                if !pt.is_finite()
-                                    || !pb.is_finite()
-                                    || !t0.is_finite()
-                                    || !q0.is_finite()
-                                {
-                                    f64::NAN
-                                } else {
-                                    let k_glob = k_start + lk;
-                                    let is_top = if !reversed {
-                                        k_glob == 0
-                                    } else {
-                                        k_glob == nlev - 1
-                                    };
-                                    let (lnpr, alph) = eval_gphpre_layer_fast(
-                                        pt,
-                                        pb,
-                                        is_top,
-                                        pt <= top_pressure,
-                                        top_pressure,
-                                    );
-                                    let rt = thermo.r_moist(q0) * t0;
-                                    let pk = phi_b + alph * rt;
-                                    phi_b += rt * lnpr;
-                                    pk
-                                }
-                            }
-                        };
-                        if !(dp.is_finite()
-                            && dp >= 0.0
-                            && u0.is_finite()
-                            && v0.is_finite()
-                            && q0.is_finite()
-                            && t0.is_finite()
-                            && phi_k.is_finite())
-                        {
-                            if !skipna {
-                                tile.nan_hit[lj] = 1;
-                                return false;
-                            }
-                            return true;
-                        }
-                        accumulate_layer_moments(
-                            &mut tile,
-                            lj,
-                            u0,
-                            v0,
-                            q0,
-                            t0,
-                            phi_k,
-                            dp,
-                            t_ref_h,
-                            thermo,
-                            formulation,
-                        );
-                        true
-                    };
-
-                    if !reversed {
-                        for lk in (0..chunk_levels).rev() {
-                            if !step_k(lk) {
-                                break;
-                            }
-                        }
+                    let (p0, p1) = if p_is_1d {
+                        (p_half_chunk[lk].to_f64(), p_half_chunk[lk + 1].to_f64())
                     } else {
-                        for lk in 0..chunk_levels {
-                            if !step_k(lk) {
-                                break;
-                            }
-                        }
+                        (
+                            p_half_chunk[p_off + lk].to_f64(),
+                            p_half_chunk[p_off + lk + 1].to_f64(),
+                        )
+                    };
+                    let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                    let dp = pb - pt;
+                    if !need_phi || !pt.is_finite() || !pb.is_finite() {
+                        (dp, 0.0, 0.0)
+                    } else {
+                        let k_glob = k_start + lk;
+                        let is_top = if !reversed {
+                            k_glob == 0
+                        } else {
+                            k_glob == nlev - 1
+                        };
+                        let (lp, al) = eval_gphpre_layer_fast(
+                            pt,
+                            pb,
+                            is_top,
+                            pt <= top_pressure,
+                            top_pressure,
+                        );
+                        (dp, lp, al)
                     }
-                    if phi_col.is_none() {
-                        tile.phi_half[lj] = phi_b;
-                    }
-                }
-            };
-
-            if should_parallelize(self.ncol * chunk_levels) {
-                tile_refs.into_par_iter().enumerate().for_each(run_tile);
-            } else {
-                tile_refs.into_iter().enumerate().for_each(run_tile);
-            }
+                },
+            );
             return;
         }
 
@@ -1118,60 +938,33 @@ impl StreamingBudgetAccumulator {
                     };
                     let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
                     let dp = pb - pt;
-                    let u0 = u_row[lj].to_f64();
-                    let v0 = v_row[lj].to_f64();
-                    let q0 = q_row[lj].to_f64();
-                    let t0 = t_row[lj].to_f64();
-                    let phi_k = match phi_row {
-                        Some(pr) => pr[lj].to_f64(),
-                        None => {
-                            if !pt.is_finite()
-                                || !pb.is_finite()
-                                || !t0.is_finite()
-                                || !q0.is_finite()
-                            {
-                                f64::NAN
-                            } else {
-                                let (lnpr, alph) = eval_gphpre_layer_fast(
-                                    pt,
-                                    pb,
-                                    is_top,
-                                    pt <= top_pressure,
-                                    top_pressure,
-                                );
-                                let rt = thermo.r_moist(q0) * t0;
-                                let pk = tile.phi_half[lj] + alph * rt;
-                                tile.phi_half[lj] += rt * lnpr;
-                                pk
-                            }
-                        }
+                    let (lnpr, alph) = if phi_row.is_some() || !pt.is_finite() || !pb.is_finite() {
+                        (0.0, 0.0)
+                    } else {
+                        eval_gphpre_layer_fast(pt, pb, is_top, pt <= top_pressure, top_pressure)
                     };
-                    if !(dp.is_finite()
-                        && dp >= 0.0
-                        && u0.is_finite()
-                        && v0.is_finite()
-                        && q0.is_finite()
-                        && t0.is_finite()
-                        && phi_k.is_finite())
-                    {
-                        if !skipna {
-                            tile.nan_hit[lj] = 1;
-                        }
-                        continue;
-                    }
-                    accumulate_layer_moments(
+                    let mut phi_b = tile.phi_half[lj];
+                    let ok = step_budget_layer(
                         &mut tile,
                         lj,
-                        u0,
-                        v0,
-                        q0,
-                        t0,
-                        phi_k,
+                        u_row[lj].to_f64(),
+                        v_row[lj].to_f64(),
+                        q_row[lj].to_f64(),
+                        t_row[lj].to_f64(),
                         dp,
+                        lnpr,
+                        alph,
+                        phi_row.map(|pr| pr[lj].to_f64()),
+                        &mut phi_b,
+                        skipna,
                         t_ref_h,
                         thermo,
                         formulation,
                     );
+                    if phi_row.is_none() {
+                        tile.phi_half[lj] = phi_b;
+                    }
+                    let _ = ok;
                 }
             };
 
@@ -1720,6 +1513,151 @@ fn accumulate_layer_moments<C: ThermoConstSource>(
     tile.f_ku[lj] += ke_dp * u0;
     tile.f_kv[lj] += ke_dp * v0;
     tile.any_finite[lj] = 1;
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn step_budget_layer<C: ThermoConstSource>(
+    tile: &mut BudgetTile<'_>,
+    lj: usize,
+    u0: f64,
+    v0: f64,
+    q0: f64,
+    t0: f64,
+    dp: f64,
+    lnpr: f64,
+    alph: f64,
+    phi_explicit: Option<f64>,
+    phi_b: &mut f64,
+    skipna: bool,
+    t_ref_h: f64,
+    thermo: C,
+    formulation: BudgetFormulation,
+) -> bool {
+    let phi_k = match phi_explicit {
+        Some(pk) => pk,
+        None => {
+            if !dp.is_finite() || dp < 0.0 || !t0.is_finite() || !q0.is_finite() {
+                f64::NAN
+            } else {
+                let rt = thermo.r_moist(q0) * t0;
+                let pk = *phi_b + alph * rt;
+                *phi_b += rt * lnpr;
+                pk
+            }
+        }
+    };
+    if !(dp.is_finite()
+        && dp >= 0.0
+        && u0.is_finite()
+        && v0.is_finite()
+        && q0.is_finite()
+        && t0.is_finite()
+        && phi_k.is_finite())
+    {
+        if !skipna {
+            tile.nan_hit[lj] = 1;
+            return false;
+        }
+        return true;
+    }
+    accumulate_layer_moments(
+        tile,
+        lj,
+        u0,
+        v0,
+        q0,
+        t0,
+        phi_k,
+        dp,
+        t_ref_h,
+        thermo,
+        formulation,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F>(
+    tile_refs: Vec<BudgetTile<'_>>,
+    ncol: usize,
+    chunk_levels: usize,
+    stream_tile: usize,
+    reversed: bool,
+    skipna: bool,
+    t_ref_h: f64,
+    thermo: C,
+    formulation: BudgetFormulation,
+    u_chunk: &[T],
+    v_chunk: &[T],
+    q_chunk: &[T],
+    t_chunk: &[T],
+    phi_chunk: Option<&[Q]>,
+    layer_geom: F,
+) where
+    F: Fn(usize, usize, bool) -> (f64, f64, f64) + Sync,
+{
+    let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
+        let col_start = t_idx * stream_tile;
+        let tile_cols = tile.m_dry.len();
+        for lj in 0..tile_cols {
+            if !skipna && tile.nan_hit[lj] != 0 {
+                continue;
+            }
+            let j = col_start + lj;
+            let off = j * chunk_levels;
+            let u_col = &u_chunk[off..off + chunk_levels];
+            let v_col = &v_chunk[off..off + chunk_levels];
+            let q_col = &q_chunk[off..off + chunk_levels];
+            let t_col = &t_chunk[off..off + chunk_levels];
+            let phi_col = phi_chunk.map(|s| &s[off..off + chunk_levels]);
+            let mut phi_b = tile.phi_half[lj];
+
+            let mut step_k = |lk: usize| -> bool {
+                let (dp, lnpr, alph) = layer_geom(j, lk, phi_col.is_none());
+                step_budget_layer(
+                    &mut tile,
+                    lj,
+                    u_col[lk].to_f64(),
+                    v_col[lk].to_f64(),
+                    q_col[lk].to_f64(),
+                    t_col[lk].to_f64(),
+                    dp,
+                    lnpr,
+                    alph,
+                    phi_col.map(|pc| pc[lk].to_f64()),
+                    &mut phi_b,
+                    skipna,
+                    t_ref_h,
+                    thermo,
+                    formulation,
+                )
+            };
+
+            if !reversed {
+                for lk in (0..chunk_levels).rev() {
+                    if !step_k(lk) {
+                        break;
+                    }
+                }
+            } else {
+                for lk in 0..chunk_levels {
+                    if !step_k(lk) {
+                        break;
+                    }
+                }
+            }
+            if phi_col.is_none() {
+                tile.phi_half[lj] = phi_b;
+            }
+        }
+    };
+
+    if should_parallelize(ncol * chunk_levels) {
+        tile_refs.into_par_iter().enumerate().for_each(run_tile);
+    } else {
+        tile_refs.into_iter().enumerate().for_each(run_tile);
+    }
 }
 
 struct BudgetTile<'a> {
