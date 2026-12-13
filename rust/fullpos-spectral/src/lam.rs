@@ -29,7 +29,7 @@ use rayon::prelude::*;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::{Fft, FftPlanner};
 
-use crate::engine::should_parallelize;
+use crate::engine::{impl_plan_cache_common, should_parallelize};
 
 const TWO_PI: f64 = 2.0 * PI;
 
@@ -2156,7 +2156,7 @@ impl LamSpectralPlan {
 /// Bounded thread-safe LRU cache of [`LamSpectralPlan`] instances.
 #[derive(Debug)]
 pub struct LamSpectralPlanCache {
-    cache: crate::ByteLruCache<LamSpectralPlanKey, LamSpectralPlan>,
+    pub(crate) cache: crate::ByteLruCache<LamSpectralPlanKey, LamSpectralPlan>,
 }
 
 impl Default for LamSpectralPlanCache {
@@ -2168,57 +2168,9 @@ impl Default for LamSpectralPlanCache {
     }
 }
 
+impl_plan_cache_common!(LamSpectralPlanCache, cache);
+
 impl LamSpectralPlanCache {
-    /// Create an empty cache with default capacity and byte budget from runtime configuration.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
-    pub fn with_capacity(max_entries: usize) -> Self {
-        Self::new_with_limits(
-            max_entries,
-            fullpos_core::runtime_config::spectral_cache_max_bytes(),
-        )
-    }
-
-    /// Create an empty cache bounded by both `max_entries` and `max_bytes`.
-    pub fn new_with_limits(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            cache: crate::ByteLruCache::new(max_entries, max_bytes),
-        }
-    }
-
-    /// Update the maximum number of cached plans, evicting oldest entries immediately.
-    pub fn set_max_entries(&self, max_entries: usize) {
-        self.cache.set_max_entries(max_entries);
-    }
-
-    /// Update the byte budget for cached plans, evicting oldest entries while `len > 1 && total_bytes > max_bytes`.
-    pub fn set_max_bytes(&self, max_bytes: usize) {
-        self.cache.set_max_bytes(max_bytes);
-    }
-
-    /// Update both entry and byte limits atomically.
-    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
-        self.cache.set_limits(max_entries, max_bytes);
-    }
-
-    /// Return the current number of cached plans.
-    pub fn len(&self) -> usize {
-        self.cache.len()
-    }
-
-    /// Return the estimated total bytes currently retained in this cache.
-    pub fn total_bytes(&self) -> usize {
-        self.cache.total_bytes()
-    }
-
-    /// Return `true` when the cache contains no plans.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Retrieve a cached [`LamSpectralPlan`] (promoting it to MRU) or build it outside the
     /// cache lock on miss, evicting the least-recently-used entry at `max_entries` or `max_bytes`.
     pub fn get_or_build(
@@ -2237,11 +2189,6 @@ impl LamSpectralPlanCache {
         let plan = Arc::new(LamSpectralPlan::build(nx, ny, dx, dy, nmsmax, nsmax)?);
         let bytes = plan.estimated_bytes();
         Ok(self.cache.insert_or_get(key, plan, bytes, |a, b| a == b))
-    }
-
-    /// Remove all cached LAM spectral plans immediately.
-    pub fn clear(&self) {
-        self.cache.clear();
     }
 }
 

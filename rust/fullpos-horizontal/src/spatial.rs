@@ -307,6 +307,54 @@ impl KdScratch {
     }
 }
 
+/// Pop the next unpruned branch from the KD traversal stack, updating `node_idx` and `off2`.
+#[inline]
+fn pop_unpruned_kd_node(
+    stack: &mut Vec<KdStackEntry>,
+    prune_limit: f64,
+    node_idx: &mut usize,
+    off2: &mut [f64; 3],
+) -> bool {
+    while let Some(entry) = stack.pop() {
+        if entry.box_d2 <= prune_limit {
+            *node_idx = entry.node_idx as usize;
+            *off2 = entry.off2;
+            return true;
+        }
+    }
+    false
+}
+
+/// Advance an internal KD node by pushing its far child when unpruned and returning the near child.
+#[inline]
+fn step_internal_kd_node(
+    node: KdNode,
+    node_idx: usize,
+    q: [f64; 3],
+    off2: [f64; 3],
+    prune_limit: f64,
+    stack: &mut Vec<KdStackEntry>,
+) -> usize {
+    let axis = node.axis();
+    let diff = q[axis] - node.split_val;
+    let (near_idx, far_idx) = if diff <= 0.0 {
+        (node_idx + 1, node.payload)
+    } else {
+        (node.payload as usize, (node_idx + 1) as u32)
+    };
+    let mut far_off2 = off2;
+    far_off2[axis] = diff * diff;
+    let far_d2 = far_off2[0] + far_off2[1] + far_off2[2];
+    if far_d2 <= prune_limit {
+        stack.push(KdStackEntry {
+            node_idx: far_idx,
+            box_d2: far_d2,
+            off2: far_off2,
+        });
+    }
+    near_idx
+}
+
 /// Temporary build item pairing unit-sphere coordinates with original point index so
 /// `select_nth_unstable_by` operates sequentially in L1/L2 cache with zero random gathers.
 #[derive(Clone, Copy)]
@@ -532,37 +580,11 @@ impl SphereKdTree {
                     }
                 }
                 // Pop next unpruned branch
-                let mut found = false;
-                while let Some(entry) = stack.pop() {
-                    if entry.box_d2 <= prune_limit {
-                        node_idx = entry.node_idx as usize;
-                        off2 = entry.off2;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
+                if !pop_unpruned_kd_node(stack, prune_limit, &mut node_idx, &mut off2) {
                     break;
                 }
             } else {
-                let axis = node.axis();
-                let diff = q[axis] - node.split_val;
-                let (near_idx, far_idx) = if diff <= 0.0 {
-                    (node_idx + 1, node.payload)
-                } else {
-                    (node.payload as usize, (node_idx + 1) as u32)
-                };
-                let mut far_off2 = off2;
-                far_off2[axis] = diff * diff;
-                let far_d2 = far_off2[0] + far_off2[1] + far_off2[2];
-                if far_d2 <= prune_limit {
-                    stack.push(KdStackEntry {
-                        node_idx: far_idx,
-                        box_d2: far_d2,
-                        off2: far_off2,
-                    });
-                }
-                node_idx = near_idx;
+                node_idx = step_internal_kd_node(node, node_idx, q, off2, prune_limit, stack);
             }
         }
 
@@ -651,37 +673,11 @@ impl SphereKdTree {
                     }
                 }
 
-                let mut found = false;
-                while let Some(entry) = stack.pop() {
-                    if entry.box_d2 <= prune_limit {
-                        node_idx = entry.node_idx as usize;
-                        off2 = entry.off2;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
+                if !pop_unpruned_kd_node(stack, prune_limit, &mut node_idx, &mut off2) {
                     break;
                 }
             } else {
-                let axis = node.axis();
-                let diff = q[axis] - node.split_val;
-                let (near_idx, far_idx) = if diff <= 0.0 {
-                    (node_idx + 1, node.payload)
-                } else {
-                    (node.payload as usize, (node_idx + 1) as u32)
-                };
-                let mut far_off2 = off2;
-                far_off2[axis] = diff * diff;
-                let far_d2 = far_off2[0] + far_off2[1] + far_off2[2];
-                if far_d2 <= prune_limit {
-                    stack.push(KdStackEntry {
-                        node_idx: far_idx,
-                        box_d2: far_d2,
-                        off2: far_off2,
-                    });
-                }
-                node_idx = near_idx;
+                node_idx = step_internal_kd_node(node, node_idx, q, off2, prune_limit, stack);
             }
         }
 
@@ -734,24 +730,7 @@ impl SphereKdTree {
                     break;
                 }
             } else {
-                let axis = node.axis();
-                let diff = q[axis] - node.split_val;
-                let (near_idx, far_idx) = if diff <= 0.0 {
-                    (node_idx + 1, node.payload)
-                } else {
-                    (node.payload as usize, (node_idx + 1) as u32)
-                };
-                let mut far_off2 = off2;
-                far_off2[axis] = diff * diff;
-                let far_d2 = far_off2[0] + far_off2[1] + far_off2[2];
-                if far_d2 <= prune_limit {
-                    stack.push(KdStackEntry {
-                        node_idx: far_idx,
-                        box_d2: far_d2,
-                        off2: far_off2,
-                    });
-                }
-                node_idx = near_idx;
+                node_idx = step_internal_kd_node(node, node_idx, q, off2, prune_limit, stack);
             }
         }
     }

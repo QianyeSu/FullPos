@@ -1953,401 +1953,228 @@ fn rotate_tensor_field<'py>(
     )
 }
 
-/// Evaluate 2D `(ny, nx)` geographic coordinates `(lats_deg, lons_deg)`, local rotation cosines
-/// `(cos_alpha, sin_alpha)`, and conformal `map_factor` for a regional projection grid.
-#[pyfunction]
-#[pyo3(signature = (
-    projection,
-    nx,
-    ny,
-    dx=0.0,
-    dy=0.0,
-    x0=0.0,
-    y0=0.0,
-    lat1=None,
-    lat2=None,
-    lat0=0.0,
-    lon0=0.0,
-    lat_ts=0.0,
-    north_pole=true,
-    south_pole_lat=-90.0,
-    south_pole_lon=0.0,
-    angle_of_rotation=0.0,
-    rlat_start=0.0,
-    rlon_start=0.0,
-    dlat=0.0,
-    dlon=0.0,
-    earth_radius=RA,
-    altitude=35_785_831.0,
-    sweep_axis="y",
-    semi_major_axis=None,
-    semi_minor_axis=None
-))]
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn projected_grid_latlon_and_rotation<'py>(
+/// Borrow two contiguous `float64` ND arrays, run a scoped projection transform, and wrap the pair.
+fn run_projection_nd_pair<'py>(
     py: Python<'py>,
-    projection: &str,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    x0: f64,
-    y0: f64,
-    lat1: Option<f64>,
-    lat2: Option<f64>,
-    lat0: f64,
-    lon0: f64,
-    lat_ts: f64,
-    north_pole: bool,
-    south_pole_lat: f64,
-    south_pole_lon: f64,
-    angle_of_rotation: f64,
-    rlat_start: f64,
-    rlon_start: f64,
-    dlat: f64,
-    dlon: f64,
-    earth_radius: f64,
-    altitude: f64,
-    sweep_axis: &str,
-    semi_major_axis: Option<f64>,
-    semi_minor_axis: Option<f64>,
-) -> PyResult<(
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-    Bound<'py, PyAny>,
-)> {
-    let spec = build_projection_spec(
-        projection,
-        nx,
-        ny,
-        dx,
-        dy,
-        x0,
-        y0,
-        lat1,
-        lat2,
-        lat0,
-        lon0,
-        lat_ts,
-        north_pole,
-        south_pole_lat,
-        south_pole_lon,
-        angle_of_rotation,
-        rlat_start,
-        rlon_start,
-        dlat,
-        dlon,
-        earth_radius,
-        altitude,
-        sweep_axis,
-        semi_major_axis,
-        semi_minor_axis,
-    )?;
-    let geom = detach_scoped(py, move || spec.grid_latlon_and_rotation()).map_err(error_to_py)?;
+    first: &Bound<'py, PyAny>,
+    second: &Bound<'py, PyAny>,
+    op: impl FnOnce(&[f64], &[f64]) -> fullpos_core::Result<(Vec<f64>, Vec<f64>)> + Send,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let first_b = borrow_nd_c::<f64>(py, first, "values", "float64")?;
+    let second_b = borrow_nd_c::<f64>(py, second, "values", "float64")?;
+    let shape = first_b.shape();
+    let first_s = first_b.as_slice();
+    let second_s = second_b.as_slice();
+    let (out_a, out_b) = detach_scoped(py, move || op(first_s, second_s)).map_err(error_to_py)?;
     Ok((
-        into_c_pyarray2(py, geom.lats_deg, geom.ny, geom.nx)?,
-        into_c_pyarray2(py, geom.lons_deg, geom.ny, geom.nx)?,
-        into_c_pyarray2(py, geom.cos_alpha, geom.ny, geom.nx)?,
-        into_c_pyarray2(py, geom.sin_alpha, geom.ny, geom.nx)?,
-        into_c_pyarray2(py, geom.map_factor, geom.ny, geom.nx)?,
+        into_c_pyarray_nd(py, out_a, shape)?,
+        into_c_pyarray_nd(py, out_b, shape)?,
     ))
 }
 
-/// Forward map geographic `(lats_deg, lons_deg)` to regional projection coordinates `(x, y)`.
-#[pyfunction]
-#[pyo3(signature = (
-    projection,
-    lats_deg,
-    lons_deg,
-    nx=1,
-    ny=1,
-    dx=0.0,
-    dy=0.0,
-    x0=0.0,
-    y0=0.0,
-    lat1=None,
-    lat2=None,
-    lat0=0.0,
-    lon0=0.0,
-    lat_ts=0.0,
-    north_pole=true,
-    south_pole_lat=-90.0,
-    south_pole_lon=0.0,
-    angle_of_rotation=0.0,
-    rlat_start=0.0,
-    rlon_start=0.0,
-    dlat=0.0,
-    dlon=0.0,
-    earth_radius=RA,
-    altitude=35_785_831.0,
-    sweep_axis="y",
-    semi_major_axis=None,
-    semi_minor_axis=None
-))]
-#[allow(clippy::too_many_arguments)]
-fn projected_grid_forward<'py>(
-    py: Python<'py>,
-    projection: &str,
-    lats_deg: &Bound<'py, PyAny>,
-    lons_deg: &Bound<'py, PyAny>,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    x0: f64,
-    y0: f64,
-    lat1: Option<f64>,
-    lat2: Option<f64>,
-    lat0: f64,
-    lon0: f64,
-    lat_ts: f64,
-    north_pole: bool,
-    south_pole_lat: f64,
-    south_pole_lon: f64,
-    angle_of_rotation: f64,
-    rlat_start: f64,
-    rlon_start: f64,
-    dlat: f64,
-    dlon: f64,
-    earth_radius: f64,
-    altitude: f64,
-    sweep_axis: &str,
-    semi_major_axis: Option<f64>,
-    semi_minor_axis: Option<f64>,
-) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let spec = build_projection_spec(
-        projection,
-        nx,
-        ny,
-        dx,
-        dy,
-        x0,
-        y0,
-        lat1,
-        lat2,
-        lat0,
-        lon0,
-        lat_ts,
-        north_pole,
-        south_pole_lat,
-        south_pole_lon,
-        angle_of_rotation,
-        rlat_start,
-        rlon_start,
-        dlat,
-        dlon,
-        earth_radius,
-        altitude,
-        sweep_axis,
-        semi_major_axis,
-        semi_minor_axis,
-    )?;
-    let lat_b = borrow_nd_c::<f64>(py, lats_deg, "values", "float64")?;
-    let lon_b = borrow_nd_c::<f64>(py, lons_deg, "values", "float64")?;
-    let shape = lat_b.shape();
-    let lat_s = lat_b.as_slice();
-    let lon_s = lon_b.as_slice();
-    let (xs, ys) = detach_scoped(py, move || spec.forward(lat_s, lon_s)).map_err(error_to_py)?;
-    Ok((
-        into_c_pyarray_nd(py, xs, shape)?,
-        into_c_pyarray_nd(py, ys, shape)?,
-    ))
+/// Generate regional projection `#[pyfunction]` wrappers sharing `build_projection_spec` parameters.
+macro_rules! define_projected_grid_pyfn {
+    (
+        $(#[$meta:meta])*
+        $fn_name:ident <$lt:lifetime> ($arg1:ident, $arg2:ident) -> $ret:ty
+        |$py:ident, $spec:ident, $a:ident, $b:ident| $body:block
+    ) => {
+        define_projected_grid_pyfn!(
+            @emit
+            $(#[$meta])*
+            fn_name: $fn_name,
+            lt: $lt,
+            ret: $ret,
+            sig_mid: ($arg1, $arg2, nx=1, ny=1,),
+            fn_mid: ($arg1: &Bound<$lt, PyAny>, $arg2: &Bound<$lt, PyAny>, nx: usize, ny: usize,),
+            nx_ident: nx,
+            ny_ident: ny,
+            py: $py,
+            spec: $spec,
+            body: {
+                let ($a, $b) = ($arg1, $arg2);
+                $body
+            }
+        );
+    };
+    (
+        $(#[$meta:meta])*
+        $fn_name:ident <$lt:lifetime> () -> $ret:ty
+        |$py:ident, $spec:ident, $nx:ident, $ny:ident| $body:block
+    ) => {
+        define_projected_grid_pyfn!(
+            @emit
+            $(#[$meta])*
+            fn_name: $fn_name,
+            lt: $lt,
+            ret: $ret,
+            sig_mid: (nx, ny,),
+            fn_mid: (nx: usize, ny: usize,),
+            nx_ident: nx,
+            ny_ident: ny,
+            py: $py,
+            spec: $spec,
+            body: {
+                let ($nx, $ny) = (nx, ny);
+                $body
+            }
+        );
+    };
+    (
+        @emit
+        $(#[$meta:meta])*
+        fn_name: $fn_name:ident,
+        lt: $lt:lifetime,
+        ret: $ret:ty,
+        sig_mid: ($($sig_mid:tt)*),
+        fn_mid: ($($fn_mid:tt)*),
+        nx_ident: $nx_id:ident,
+        ny_ident: $ny_id:ident,
+        py: $py:ident,
+        spec: $spec:ident,
+        body: $body:block
+    ) => {
+        $(#[$meta])*
+        #[pyfunction]
+        #[pyo3(signature = (
+            projection,
+            $($sig_mid)*
+            dx=0.0,
+            dy=0.0,
+            x0=0.0,
+            y0=0.0,
+            lat1=None,
+            lat2=None,
+            lat0=0.0,
+            lon0=0.0,
+            lat_ts=0.0,
+            north_pole=true,
+            south_pole_lat=-90.0,
+            south_pole_lon=0.0,
+            angle_of_rotation=0.0,
+            rlat_start=0.0,
+            rlon_start=0.0,
+            dlat=0.0,
+            dlon=0.0,
+            earth_radius=RA,
+            altitude=35_785_831.0,
+            sweep_axis="y",
+            semi_major_axis=None,
+            semi_minor_axis=None
+        ))]
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn $fn_name<$lt>(
+            $py: Python<$lt>,
+            projection: &str,
+            $($fn_mid)*
+            dx: f64,
+            dy: f64,
+            x0: f64,
+            y0: f64,
+            lat1: Option<f64>,
+            lat2: Option<f64>,
+            lat0: f64,
+            lon0: f64,
+            lat_ts: f64,
+            north_pole: bool,
+            south_pole_lat: f64,
+            south_pole_lon: f64,
+            angle_of_rotation: f64,
+            rlat_start: f64,
+            rlon_start: f64,
+            dlat: f64,
+            dlon: f64,
+            earth_radius: f64,
+            altitude: f64,
+            sweep_axis: &str,
+            semi_major_axis: Option<f64>,
+            semi_minor_axis: Option<f64>,
+        ) -> PyResult<$ret> {
+            let $spec = build_projection_spec(
+                projection,
+                $nx_id,
+                $ny_id,
+                dx,
+                dy,
+                x0,
+                y0,
+                lat1,
+                lat2,
+                lat0,
+                lon0,
+                lat_ts,
+                north_pole,
+                south_pole_lat,
+                south_pole_lon,
+                angle_of_rotation,
+                rlat_start,
+                rlon_start,
+                dlat,
+                dlon,
+                earth_radius,
+                altitude,
+                sweep_axis,
+                semi_major_axis,
+                semi_minor_axis,
+            )?;
+            $body
+        }
+    };
 }
 
-/// Inverse map regional projection coordinates `(x, y)` to geographic `(lats_deg, lons_deg)`.
-#[pyfunction]
-#[pyo3(signature = (
-    projection,
-    xs,
-    ys,
-    nx=1,
-    ny=1,
-    dx=0.0,
-    dy=0.0,
-    x0=0.0,
-    y0=0.0,
-    lat1=None,
-    lat2=None,
-    lat0=0.0,
-    lon0=0.0,
-    lat_ts=0.0,
-    north_pole=true,
-    south_pole_lat=-90.0,
-    south_pole_lon=0.0,
-    angle_of_rotation=0.0,
-    rlat_start=0.0,
-    rlon_start=0.0,
-    dlat=0.0,
-    dlon=0.0,
-    earth_radius=RA,
-    altitude=35_785_831.0,
-    sweep_axis="y",
-    semi_major_axis=None,
-    semi_minor_axis=None
-))]
-#[allow(clippy::too_many_arguments)]
-fn projected_grid_inverse<'py>(
-    py: Python<'py>,
-    projection: &str,
-    xs: &Bound<'py, PyAny>,
-    ys: &Bound<'py, PyAny>,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    x0: f64,
-    y0: f64,
-    lat1: Option<f64>,
-    lat2: Option<f64>,
-    lat0: f64,
-    lon0: f64,
-    lat_ts: f64,
-    north_pole: bool,
-    south_pole_lat: f64,
-    south_pole_lon: f64,
-    angle_of_rotation: f64,
-    rlat_start: f64,
-    rlon_start: f64,
-    dlat: f64,
-    dlon: f64,
-    earth_radius: f64,
-    altitude: f64,
-    sweep_axis: &str,
-    semi_major_axis: Option<f64>,
-    semi_minor_axis: Option<f64>,
-) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let spec = build_projection_spec(
-        projection,
-        nx,
-        ny,
-        dx,
-        dy,
-        x0,
-        y0,
-        lat1,
-        lat2,
-        lat0,
-        lon0,
-        lat_ts,
-        north_pole,
-        south_pole_lat,
-        south_pole_lon,
-        angle_of_rotation,
-        rlat_start,
-        rlon_start,
-        dlat,
-        dlon,
-        earth_radius,
-        altitude,
-        sweep_axis,
-        semi_major_axis,
-        semi_minor_axis,
-    )?;
-    let x_b = borrow_nd_c::<f64>(py, xs, "values", "float64")?;
-    let y_b = borrow_nd_c::<f64>(py, ys, "values", "float64")?;
-    let shape = x_b.shape();
-    let x_s = x_b.as_slice();
-    let y_s = y_b.as_slice();
-    let (lats, lons) = detach_scoped(py, move || spec.inverse(x_s, y_s)).map_err(error_to_py)?;
-    Ok((
-        into_c_pyarray_nd(py, lats, shape)?,
-        into_c_pyarray_nd(py, lons, shape)?,
-    ))
-}
+define_projected_grid_pyfn!(
+    /// Evaluate 2D `(ny, nx)` geographic coordinates `(lats_deg, lons_deg)`, local rotation cosines
+    /// `(cos_alpha, sin_alpha)`, and conformal `map_factor` for a regional projection grid.
+    projected_grid_latlon_and_rotation<'py>() -> (
+        Bound<'py, PyAny>,
+        Bound<'py, PyAny>,
+        Bound<'py, PyAny>,
+        Bound<'py, PyAny>,
+        Bound<'py, PyAny>,
+    )
+    |py, spec, _nx, _ny| {
+        let geom = detach_scoped(py, move || spec.grid_latlon_and_rotation()).map_err(error_to_py)?;
+        Ok((
+            into_c_pyarray2(py, geom.lats_deg, geom.ny, geom.nx)?,
+            into_c_pyarray2(py, geom.lons_deg, geom.ny, geom.nx)?,
+            into_c_pyarray2(py, geom.cos_alpha, geom.ny, geom.nx)?,
+            into_c_pyarray2(py, geom.sin_alpha, geom.ny, geom.nx)?,
+            into_c_pyarray2(py, geom.map_factor, geom.ny, geom.nx)?,
+        ))
+    }
+);
 
-/// Evaluate 2D `(ny, nx)` principal map scale factors `(h, k)` for a regional projection grid.
-#[pyfunction]
-#[pyo3(signature = (
-    projection,
-    nx,
-    ny,
-    dx=0.0,
-    dy=0.0,
-    x0=0.0,
-    y0=0.0,
-    lat1=None,
-    lat2=None,
-    lat0=0.0,
-    lon0=0.0,
-    lat_ts=0.0,
-    north_pole=true,
-    south_pole_lat=-90.0,
-    south_pole_lon=0.0,
-    angle_of_rotation=0.0,
-    rlat_start=0.0,
-    rlon_start=0.0,
-    dlat=0.0,
-    dlon=0.0,
-    earth_radius=RA,
-    altitude=35_785_831.0,
-    sweep_axis="y",
-    semi_major_axis=None,
-    semi_minor_axis=None
-))]
-#[allow(clippy::too_many_arguments)]
-fn projected_grid_scale_factors<'py>(
-    py: Python<'py>,
-    projection: &str,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    x0: f64,
-    y0: f64,
-    lat1: Option<f64>,
-    lat2: Option<f64>,
-    lat0: f64,
-    lon0: f64,
-    lat_ts: f64,
-    north_pole: bool,
-    south_pole_lat: f64,
-    south_pole_lon: f64,
-    angle_of_rotation: f64,
-    rlat_start: f64,
-    rlon_start: f64,
-    dlat: f64,
-    dlon: f64,
-    earth_radius: f64,
-    altitude: f64,
-    sweep_axis: &str,
-    semi_major_axis: Option<f64>,
-    semi_minor_axis: Option<f64>,
-) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let spec = build_projection_spec(
-        projection,
-        nx,
-        ny,
-        dx,
-        dy,
-        x0,
-        y0,
-        lat1,
-        lat2,
-        lat0,
-        lon0,
-        lat_ts,
-        north_pole,
-        south_pole_lat,
-        south_pole_lon,
-        angle_of_rotation,
-        rlat_start,
-        rlon_start,
-        dlat,
-        dlon,
-        earth_radius,
-        altitude,
-        sweep_axis,
-        semi_major_axis,
-        semi_minor_axis,
-    )?;
-    let (h, k) = detach_scoped(py, move || spec.grid_scale_factors()).map_err(error_to_py)?;
-    Ok((
-        into_c_pyarray2(py, h, ny, nx)?,
-        into_c_pyarray2(py, k, ny, nx)?,
-    ))
-}
+define_projected_grid_pyfn!(
+    /// Forward map geographic `(lats_deg, lons_deg)` to regional projection coordinates `(x, y)`.
+    projected_grid_forward<'py>(lats_deg, lons_deg) -> (Bound<'py, PyAny>, Bound<'py, PyAny>)
+    |py, spec, lat_obj, lon_obj| {
+        run_projection_nd_pair(py, lat_obj, lon_obj, move |lats, lons| {
+            spec.forward(lats, lons)
+        })
+    }
+);
+
+define_projected_grid_pyfn!(
+    /// Inverse map regional projection coordinates `(x, y)` to geographic `(lats_deg, lons_deg)`.
+    projected_grid_inverse<'py>(xs, ys) -> (Bound<'py, PyAny>, Bound<'py, PyAny>)
+    |py, spec, x_obj, y_obj| {
+        run_projection_nd_pair(py, x_obj, y_obj, move |xs_s, ys_s| {
+            spec.inverse(xs_s, ys_s)
+        })
+    }
+);
+
+define_projected_grid_pyfn!(
+    /// Evaluate 2D `(ny, nx)` principal map scale factors `(h, k)` for a regional projection grid.
+    projected_grid_scale_factors<'py>() -> (Bound<'py, PyAny>, Bound<'py, PyAny>)
+    |py, spec, nx, ny| {
+        let (h, k) = detach_scoped(py, move || spec.grid_scale_factors()).map_err(error_to_py)?;
+        Ok((
+            into_c_pyarray2(py, h, ny, nx)?,
+            into_c_pyarray2(py, k, ny, nx)?,
+        ))
+    }
+);
 
 // ---------------------------------------------------------------------------
 // Phase 6: FPMODPREC, MIR Conservative Gridbox & HEALPix Horizontal Bindings
@@ -4001,36 +3828,16 @@ fn voronoi_dispatch_typed<'py, T: FfiFloat>(
     )
 }
 
-/// ECMWF `MIR 1.30.2` `VoronoiMethod` source-to-target cell aggregation (`WeightedMean` / `Mean`).
-#[pyfunction]
-#[pyo3(signature = (
-    values,
-    src_lats_rad,
-    src_lons_rad,
-    tgt_lats_rad,
-    tgt_lons_rad,
-    *,
-    src_areas=None,
-    src_weights=None,
-    src_lsm=None,
-    tgt_lsm=None,
-    src_mask=None,
-    missing_mode="renormalize",
-    max_distance_m=None,
-    fill_unassigned_nearest=None,
-    mir_tie_tolerance_m=None,
-    lsm_weight_adjustment=None,
-    disambiguate_max=None,
-    mir_default=false
-))]
+/// Shared execution path for `voronoi_interpolate_batch` and `voronoi_stats_batch`.
 #[allow(clippy::too_many_arguments)]
-fn voronoi_interpolate_batch<'py>(
+fn execute_voronoi_batch<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_lats_rad: &Bound<'py, PyAny>,
     src_lons_rad: &Bound<'py, PyAny>,
     tgt_lats_rad: &Bound<'py, PyAny>,
     tgt_lons_rad: &Bound<'py, PyAny>,
+    stat: Option<&str>,
     src_areas: Option<&Bound<'py, PyAny>>,
     src_weights: Option<&Bound<'py, PyAny>>,
     src_lsm: Option<&Bound<'py, PyAny>>,
@@ -4045,6 +3852,9 @@ fn voronoi_interpolate_batch<'py>(
     mir_default: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let miss_enum = parse_missing_value_mode(missing_mode)?;
+    let parsed_stat = stat
+        .map(|s| VoronoiStat::parse(s).map_err(error_to_py))
+        .transpose()?;
     let prep = prepare_voronoi_inputs(
         py,
         src_lats_rad,
@@ -4077,96 +3887,132 @@ fn voronoi_interpolate_batch<'py>(
             prep.t_lsm.as_ref().map(BufBoolMask::as_slice),
             src_mask,
             &prep.cfg,
-            None,
+            parsed_stat,
             miss_enum,
         )
     )
 }
 
-/// ECMWF `MIR 1.30.2` `VoronoiStatistics`: all 13 cell-level statistical reductions.
-#[pyfunction]
-#[pyo3(signature = (
-    values,
-    src_lats_rad,
-    src_lons_rad,
-    tgt_lats_rad,
-    tgt_lons_rad,
-    *,
-    stat="mean",
-    src_areas=None,
-    src_weights=None,
-    src_lsm=None,
-    tgt_lsm=None,
-    src_mask=None,
-    missing_mode="renormalize",
-    max_distance_m=None,
-    fill_unassigned_nearest=None,
-    mir_tie_tolerance_m=None,
-    lsm_weight_adjustment=None,
-    disambiguate_max=None,
-    mir_default=false
-))]
-#[allow(clippy::too_many_arguments)]
-fn voronoi_stats_batch<'py>(
-    py: Python<'py>,
-    values: &Bound<'py, PyAny>,
-    src_lats_rad: &Bound<'py, PyAny>,
-    src_lons_rad: &Bound<'py, PyAny>,
-    tgt_lats_rad: &Bound<'py, PyAny>,
-    tgt_lons_rad: &Bound<'py, PyAny>,
-    stat: &str,
-    src_areas: Option<&Bound<'py, PyAny>>,
-    src_weights: Option<&Bound<'py, PyAny>>,
-    src_lsm: Option<&Bound<'py, PyAny>>,
-    tgt_lsm: Option<&Bound<'py, PyAny>>,
-    src_mask: Option<&Bound<'py, PyAny>>,
-    missing_mode: &str,
-    max_distance_m: Option<f64>,
-    fill_unassigned_nearest: Option<bool>,
-    mir_tie_tolerance_m: Option<f64>,
-    lsm_weight_adjustment: Option<f64>,
-    disambiguate_max: Option<bool>,
-    mir_default: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    let miss_enum = parse_missing_value_mode(missing_mode)?;
-    let parsed_stat = VoronoiStat::parse(stat).map_err(error_to_py)?;
-    let prep = prepare_voronoi_inputs(
-        py,
-        src_lats_rad,
-        src_lons_rad,
-        tgt_lats_rad,
-        tgt_lons_rad,
-        src_areas,
-        src_weights,
-        src_lsm,
-        tgt_lsm,
-        max_distance_m,
-        fill_unassigned_nearest,
-        mir_tie_tolerance_m,
-        lsm_weight_adjustment,
-        disambiguate_max,
-        mir_default,
-    )?;
-    dispatch_f32_f64!(
-        is_f32_ndarray(py, values),
-        voronoi_dispatch_typed,
-        (
-            py,
+/// Generate Voronoi batch `#[pyfunction]` wrappers sharing `execute_voronoi_batch`.
+macro_rules! define_voronoi_batch_pyfn {
+    (
+        $(#[$meta:meta])*
+        $fn_name:ident <$lt:lifetime>
+    ) => {
+        define_voronoi_batch_pyfn!(
+            @emit
+            $(#[$meta])*
+            fn_name: $fn_name,
+            lt: $lt,
+            sig_stat: (),
+            param_stat: (),
+            stat_expr: None
+        );
+    };
+    (
+        $(#[$meta:meta])*
+        $fn_name:ident <$lt:lifetime>,
+        stat = $stat_default:literal
+    ) => {
+        define_voronoi_batch_pyfn!(
+            @emit
+            $(#[$meta])*
+            fn_name: $fn_name,
+            lt: $lt,
+            sig_stat: (stat = $stat_default,),
+            param_stat: (stat: &str,),
+            stat_expr: Some(stat)
+        );
+    };
+    (
+        @emit
+        $(#[$meta:meta])*
+        fn_name: $fn_name:ident,
+        lt: $lt:lifetime,
+        sig_stat: ($($sig_stat:tt)*),
+        param_stat: ($($param_stat:tt)*),
+        stat_expr: $stat_expr:expr
+    ) => {
+        $(#[$meta])*
+        #[pyfunction]
+        #[pyo3(signature = (
             values,
-            prep.s_lats.as_slice(),
-            prep.s_lons.as_slice(),
-            prep.t_lats.as_slice(),
-            prep.t_lons.as_slice(),
-            prep.weights.as_ref().map(Buf1D::as_slice),
-            prep.s_lsm.as_ref().map(BufBoolMask::as_slice),
-            prep.t_lsm.as_ref().map(BufBoolMask::as_slice),
-            src_mask,
-            &prep.cfg,
-            Some(parsed_stat),
-            miss_enum,
-        )
-    )
+            src_lats_rad,
+            src_lons_rad,
+            tgt_lats_rad,
+            tgt_lons_rad,
+            *,
+            $($sig_stat)*
+            src_areas=None,
+            src_weights=None,
+            src_lsm=None,
+            tgt_lsm=None,
+            src_mask=None,
+            missing_mode="renormalize",
+            max_distance_m=None,
+            fill_unassigned_nearest=None,
+            mir_tie_tolerance_m=None,
+            lsm_weight_adjustment=None,
+            disambiguate_max=None,
+            mir_default=false
+        ))]
+        #[allow(clippy::too_many_arguments)]
+        fn $fn_name<$lt>(
+            py: Python<$lt>,
+            values: &Bound<$lt, PyAny>,
+            src_lats_rad: &Bound<$lt, PyAny>,
+            src_lons_rad: &Bound<$lt, PyAny>,
+            tgt_lats_rad: &Bound<$lt, PyAny>,
+            tgt_lons_rad: &Bound<$lt, PyAny>,
+            $($param_stat)*
+            src_areas: Option<&Bound<$lt, PyAny>>,
+            src_weights: Option<&Bound<$lt, PyAny>>,
+            src_lsm: Option<&Bound<$lt, PyAny>>,
+            tgt_lsm: Option<&Bound<$lt, PyAny>>,
+            src_mask: Option<&Bound<$lt, PyAny>>,
+            missing_mode: &str,
+            max_distance_m: Option<f64>,
+            fill_unassigned_nearest: Option<bool>,
+            mir_tie_tolerance_m: Option<f64>,
+            lsm_weight_adjustment: Option<f64>,
+            disambiguate_max: Option<bool>,
+            mir_default: bool,
+        ) -> PyResult<Bound<$lt, PyAny>> {
+            execute_voronoi_batch(
+                py,
+                values,
+                src_lats_rad,
+                src_lons_rad,
+                tgt_lats_rad,
+                tgt_lons_rad,
+                $stat_expr,
+                src_areas,
+                src_weights,
+                src_lsm,
+                tgt_lsm,
+                src_mask,
+                missing_mode,
+                max_distance_m,
+                fill_unassigned_nearest,
+                mir_tie_tolerance_m,
+                lsm_weight_adjustment,
+                disambiguate_max,
+                mir_default,
+            )
+        }
+    };
 }
+
+define_voronoi_batch_pyfn!(
+    /// ECMWF `MIR 1.30.2` `VoronoiMethod` source-to-target cell aggregation (`WeightedMean` / `Mean`).
+    voronoi_interpolate_batch<'py>
+);
+
+define_voronoi_batch_pyfn!(
+    /// ECMWF `MIR 1.30.2` `VoronoiStatistics`: all 13 cell-level statistical reductions.
+    voronoi_stats_batch<'py>,
+    stat = "mean"
+);
 
 #[inline]
 fn fe_mix64(mut x: u64) -> u64 {

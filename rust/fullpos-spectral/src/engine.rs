@@ -166,6 +166,140 @@ pub(crate) fn assemble_nh_sh_fourier_m(
     fourier_m
 }
 
+/// Unpack symmetric (`c_sym`) and optional antisymmetric (`c_asym`) LEDIR output matrices
+/// into per-wavenumber triangular spectral buffer `spec_m[f * 2 * n_deg + ...]`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unpack_sym_asym_to_spec_m(
+    m: usize,
+    chunk_nfld: usize,
+    n_deg: usize,
+    n_sym: usize,
+    n_asym: usize,
+    c_sym: MatRef<'_, f64>,
+    c_asym: Option<MatRef<'_, f64>>,
+    spec_m: &mut [f64],
+) {
+    for f in 0..chunk_nfld {
+        let f_off = f * 2 * n_deg;
+        if m == 0 {
+            for k in 0..n_sym {
+                spec_m[f_off + 4 * k] = c_sym[(k, f)];
+            }
+            if let Some(ca) = c_asym {
+                for k in 0..n_asym {
+                    spec_m[f_off + 2 * (2 * k + 1)] = ca[(k, f)];
+                }
+            }
+        } else {
+            for k in 0..n_sym {
+                spec_m[f_off + 4 * k] = c_sym[(k, 2 * f)];
+                spec_m[f_off + 4 * k + 1] = c_sym[(k, 2 * f + 1)];
+            }
+            if let Some(ca) = c_asym {
+                for k in 0..n_asym {
+                    spec_m[f_off + 2 * (2 * k + 1)] = ca[(k, 2 * f)];
+                    spec_m[f_off + 2 * (2 * k + 1) + 1] = ca[(k, 2 * f + 1)];
+                }
+            }
+        }
+    }
+}
+
+/// Pack a per-wavenumber `(a_m, b_m)` pair (`(U, V)` or `(VOR, DIV)`) for field slot `(fu, fv)`
+/// into symmetric/antisymmetric `(out_sym, out_asym)` Legendre matrices.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_pair_m_to_sym_asym(
+    m: usize,
+    n_sym: usize,
+    n_asym: usize,
+    fu: usize,
+    fv: usize,
+    a_m: &[f64],
+    b_m: &[f64],
+    out_sym: &mut MatMut<'_, f64>,
+    mut out_asym: Option<&mut MatMut<'_, f64>>,
+) {
+    if m == 0 {
+        for k in 0..n_sym {
+            out_sym[(k, fu)] = a_m[4 * k];
+            out_sym[(k, fv)] = b_m[4 * k];
+        }
+        if let Some(oa) = out_asym.as_mut() {
+            for k in 0..n_asym {
+                oa[(k, fu)] = a_m[2 * (2 * k + 1)];
+                oa[(k, fv)] = b_m[2 * (2 * k + 1)];
+            }
+        }
+    } else {
+        for k in 0..n_sym {
+            out_sym[(k, 2 * fu)] = a_m[4 * k];
+            out_sym[(k, 2 * fu + 1)] = a_m[4 * k + 1];
+            out_sym[(k, 2 * fv)] = b_m[4 * k];
+            out_sym[(k, 2 * fv + 1)] = b_m[4 * k + 1];
+        }
+        if let Some(oa) = out_asym.as_mut() {
+            for k in 0..n_asym {
+                oa[(k, 2 * fu)] = a_m[2 * (2 * k + 1)];
+                oa[(k, 2 * fu + 1)] = a_m[2 * (2 * k + 1) + 1];
+                oa[(k, 2 * fv)] = b_m[2 * (2 * k + 1)];
+                oa[(k, 2 * fv + 1)] = b_m[2 * (2 * k + 1) + 1];
+            }
+        }
+    }
+}
+
+/// Unpack one extended `(U, V)` field pair `lp` (`fu = lp`, `fv = cnt + lp`) from
+/// `(uv_sym, uv_asym)` into `(u_m, v_m)` and evaluate `UVTVD` into `(vor_m, div_m)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn uv_sym_asym_pair_to_vordiv_m(
+    geometry: &SpectralGeometry,
+    m: usize,
+    lp: usize,
+    cnt: usize,
+    n_sym_ext: usize,
+    n_asym_ext: usize,
+    uv_sym: MatRef<'_, f64>,
+    uv_asym: MatRef<'_, f64>,
+    u_m: &mut [f64],
+    v_m: &mut [f64],
+    vor_m: &mut [f64],
+    div_m: &mut [f64],
+) {
+    let fu = lp;
+    let fv = cnt + lp;
+    if m == 0 {
+        for k in 0..n_sym_ext {
+            u_m[4 * k] = uv_sym[(k, fu)];
+            u_m[4 * k + 1] = 0.0_f64;
+            v_m[4 * k] = uv_sym[(k, fv)];
+            v_m[4 * k + 1] = 0.0_f64;
+        }
+        for k in 0..n_asym_ext {
+            u_m[2 * (2 * k + 1)] = uv_asym[(k, fu)];
+            u_m[2 * (2 * k + 1) + 1] = 0.0_f64;
+            v_m[2 * (2 * k + 1)] = uv_asym[(k, fv)];
+            v_m[2 * (2 * k + 1) + 1] = 0.0_f64;
+        }
+    } else {
+        for k in 0..n_sym_ext {
+            u_m[4 * k] = uv_sym[(k, 2 * fu)];
+            u_m[4 * k + 1] = uv_sym[(k, 2 * fu + 1)];
+            v_m[4 * k] = uv_sym[(k, 2 * fv)];
+            v_m[4 * k + 1] = uv_sym[(k, 2 * fv + 1)];
+        }
+        for k in 0..n_asym_ext {
+            u_m[2 * (2 * k + 1)] = uv_asym[(k, 2 * fu)];
+            u_m[2 * (2 * k + 1) + 1] = uv_asym[(k, 2 * fu + 1)];
+            v_m[2 * (2 * k + 1)] = uv_asym[(k, 2 * fv)];
+            v_m[2 * (2 * k + 1) + 1] = uv_asym[(k, 2 * fv + 1)];
+        }
+    }
+    uvtvd_m(geometry, m, u_m, v_m, geometry.trunc + 1, vor_m, div_m);
+}
+
 /// Execute a per-wavenumber kernel `f(&mut scratch, m) -> R` over `0..=trunc` with exact
 /// symmetric pair scheduling `(k, trunc - k)` when `use_par` is true.
 ///
@@ -487,6 +621,220 @@ impl SpectralPlan {
         nfld.min(max_by_mem.min(cap)).max(1)
     }
 
+    /// Fold N/S scalar Fourier modes with IFS quadrature weights (`PRFI2B`) into
+    /// `(kifc, idglu)` column-major symmetric/antisymmetric LEDIR input matrices.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn pack_scalar_fourier_to_sym_asym(
+        &self,
+        fourier_by_lat: &[Vec<Complex64>],
+        m: usize,
+        nfld: usize,
+        idglu: usize,
+        isl: usize,
+        n_asym: usize,
+        b_sym: &mut ScratchMat,
+        b_asym: &mut ScratchMat,
+    ) {
+        let nlat = self.geometry.grid.nlat;
+        let kifc = if m == 0 { nfld } else { 2 * nfld };
+        let mut b_sym_t = b_sym.as_mut_sub(kifc, idglu);
+        let mut b_asym_t = if n_asym > 0 {
+            Some(b_asym.as_mut_sub(kifc, idglu))
+        } else {
+            None
+        };
+        let m_base = m * nfld;
+
+        for j in 0..idglu {
+            let jgl_n = isl + j;
+            let jgl_s = nlat - 1 - jgl_n;
+            let w = self.quadrature.weights[jgl_n];
+            let fn_m = &fourier_by_lat[jgl_n][m_base..m_base + nfld];
+            let fs_m = &fourier_by_lat[jgl_s][m_base..m_base + nfld];
+
+            if m == 0 {
+                for f in 0..nfld {
+                    let fn_r = fn_m[f].re;
+                    let fs_r = fs_m[f].re;
+                    b_sym_t[(f, j)] = (fn_r + fs_r) * w;
+                    if let Some(ba) = b_asym_t.as_mut() {
+                        ba[(f, j)] = (fn_r - fs_r) * w;
+                    }
+                }
+            } else {
+                for f in 0..nfld {
+                    let fn_c = fn_m[f];
+                    let fs_c = fs_m[f];
+                    b_sym_t[(2 * f, j)] = (fn_c.re + fs_c.re) * w;
+                    b_sym_t[(2 * f + 1, j)] = (fn_c.im + fs_c.im) * w;
+                    if let Some(ba) = b_asym_t.as_mut() {
+                        ba[(2 * f, j)] = (fn_c.re - fs_c.re) * w;
+                        ba[(2 * f + 1, j)] = (fn_c.im - fs_c.im) * w;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Direct Legendre transform (`LEDIR`) for scalar symmetric/antisymmetric blocks.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn legendre_direct_scalar_blocks(
+        &self,
+        m: usize,
+        idglu: usize,
+        kifc: usize,
+        n_sym: usize,
+        n_asym: usize,
+        b_sym: &ScratchMat,
+        b_asym: &ScratchMat,
+        c_sym: &mut ScratchMat,
+        c_asym: &mut ScratchMat,
+    ) {
+        let p_sym = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym);
+        matmul(
+            c_sym.as_mut_sub(n_sym, kifc),
+            Accum::Replace,
+            p_sym.transpose(),
+            b_sym.as_ref_sub(kifc, idglu).transpose(),
+            1.0_f64,
+            Par::Seq,
+        );
+        if n_asym > 0 {
+            let p_asym = self.legendre.asym_blocks[m].as_ref().subcols(0, n_asym);
+            matmul(
+                c_asym.as_mut_sub(n_asym, kifc),
+                Accum::Replace,
+                p_asym.transpose(),
+                b_asym.as_ref_sub(kifc, idglu).transpose(),
+                1.0_f64,
+                Par::Seq,
+            );
+        }
+    }
+
+    /// Fold N/S `(fourier_u, fourier_v)` pairs with `racthe * weights` (`PRFI2B` + `LDFOU2`)
+    /// into `(kifc, idglu)` column-major symmetric/antisymmetric LEDIR input matrices up to `n = trunc + 1`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pack_uv_fourier_to_sym_asym(
+        &self,
+        fourier_u: &[Vec<Complex64>],
+        fourier_v: &[Vec<Complex64>],
+        m: usize,
+        cnt: usize,
+        idglu: usize,
+        isl: usize,
+        b_sym: &mut ScratchMat,
+        b_asym: &mut ScratchMat,
+    ) {
+        let nlat = self.geometry.grid.nlat;
+        let kifc = if m == 0 { 2 * cnt } else { 4 * cnt };
+        let mut b_sym_t = b_sym.as_mut_sub(kifc, idglu);
+        let mut b_asym_t = b_asym.as_mut_sub(kifc, idglu);
+        let m_base = m * cnt;
+        for j in 0..idglu {
+            let jgl_n = isl + j;
+            let jgl_s = nlat - 1 - jgl_n;
+            let rw = self.quadrature.racthe[jgl_n] * self.quadrature.weights[jgl_n];
+            let un = &fourier_u[jgl_n][m_base..m_base + cnt];
+            let us = &fourier_u[jgl_s][m_base..m_base + cnt];
+            let vn = &fourier_v[jgl_n][m_base..m_base + cnt];
+            let vs = &fourier_v[jgl_s][m_base..m_base + cnt];
+
+            if m == 0 {
+                for lp in 0..cnt {
+                    let fu = lp;
+                    let fv = cnt + lp;
+                    let unr = un[lp].re;
+                    let usr = us[lp].re;
+                    let vnr = vn[lp].re;
+                    let vsr = vs[lp].re;
+                    b_sym_t[(fu, j)] = (unr + usr) * rw;
+                    b_asym_t[(fu, j)] = (unr - usr) * rw;
+                    b_sym_t[(fv, j)] = (vnr + vsr) * rw;
+                    b_asym_t[(fv, j)] = (vnr - vsr) * rw;
+                }
+            } else {
+                for lp in 0..cnt {
+                    let fu = lp;
+                    let fv = cnt + lp;
+                    let unc = un[lp];
+                    let usc = us[lp];
+                    let vnc = vn[lp];
+                    let vsc = vs[lp];
+                    b_sym_t[(2 * fu, j)] = (unc.re + usc.re) * rw;
+                    b_sym_t[(2 * fu + 1, j)] = (unc.im + usc.im) * rw;
+                    b_asym_t[(2 * fu, j)] = (unc.re - usc.re) * rw;
+                    b_asym_t[(2 * fu + 1, j)] = (unc.im - usc.im) * rw;
+                    b_sym_t[(2 * fv, j)] = (vnc.re + vsc.re) * rw;
+                    b_sym_t[(2 * fv + 1, j)] = (vnc.im + vsc.im) * rw;
+                    b_asym_t[(2 * fv, j)] = (vnc.re - vsc.re) * rw;
+                    b_asym_t[(2 * fv + 1, j)] = (vnc.im - vsc.im) * rw;
+                }
+            }
+        }
+    }
+
+    /// Direct Legendre transform (`LEDIR`) for extended UV blocks up to `n = trunc + 1`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn legendre_direct_uv_blocks(
+        &self,
+        m: usize,
+        idglu: usize,
+        kifc: usize,
+        n_sym_ext: usize,
+        n_asym_ext: usize,
+        b_sym: &ScratchMat,
+        b_asym: &ScratchMat,
+        uv_sym: &mut ScratchMat,
+        uv_asym: &mut ScratchMat,
+    ) {
+        matmul(
+            uv_sym.as_mut_sub(n_sym_ext, kifc),
+            Accum::Replace,
+            self.legendre.sym_blocks[m].as_ref().transpose(),
+            b_sym.as_ref_sub(kifc, idglu).transpose(),
+            1.0_f64,
+            Par::Seq,
+        );
+        matmul(
+            uv_asym.as_mut_sub(n_asym_ext, kifc),
+            Accum::Replace,
+            self.legendre.asym_blocks[m].as_ref().transpose(),
+            b_asym.as_ref_sub(kifc, idglu).transpose(),
+            1.0_f64,
+            Par::Seq,
+        );
+    }
+
+    /// Fold `(fourier_u, fourier_v)` with `racthe * weights` and run `LEDIR` up to `n = trunc + 1`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fourier_uv_to_legendre_ext(
+        &self,
+        fourier_u: &[Vec<Complex64>],
+        fourier_v: &[Vec<Complex64>],
+        m: usize,
+        cnt: usize,
+        idglu: usize,
+        isl: usize,
+        b_sym: &mut ScratchMat,
+        b_asym: &mut ScratchMat,
+        uv_sym: &mut ScratchMat,
+        uv_asym: &mut ScratchMat,
+    ) {
+        let kifc = if m == 0 { 2 * cnt } else { 4 * cnt };
+        let n_sym_ext = self.legendre.n_sym_ext(m);
+        let n_asym_ext = self.legendre.n_asym_ext(m);
+        self.pack_uv_fourier_to_sym_asym(fourier_u, fourier_v, m, cnt, idglu, isl, b_sym, b_asym);
+        self.legendre_direct_uv_blocks(
+            m, idglu, kifc, n_sym_ext, n_asym_ext, b_sym, b_asym, uv_sym, uv_asym,
+        );
+    }
+
     /// Direct zonal FFT (`FTDIR`) for a single latitude ring `jgl` across `chunk_nfld` fields,
     /// reusing caller-provided scratch buffers with zero `ring_f64 -> real_scratch` copy and
     /// O(1) FFT plan lookup.
@@ -683,7 +1031,6 @@ impl SpectralPlan {
         out_spec: &mut [T],
     ) {
         let trunc = self.geometry.trunc;
-        let nlat = self.geometry.grid.nlat;
         let nspec2 = self.geometry.nspec2;
         let use_par = should_parallelize(
             chunk_nfld
@@ -703,67 +1050,28 @@ impl SpectralPlan {
             let n_asym = self.legendre.n_asym_scalar(m);
             let kifc = if m == 0 { chunk_nfld } else { 2 * chunk_nfld };
 
-            {
-                let mut b_sym_t = s.b_sym.as_mut_sub(kifc, idglu);
-                let mut b_asym_t = if n_asym > 0 {
-                    Some(s.b_asym.as_mut_sub(kifc, idglu))
-                } else {
-                    None
-                };
-                let m_base = m * chunk_nfld;
-
-                for j in 0..idglu {
-                    let jgl_n = isl + j;
-                    let jgl_s = nlat - 1 - jgl_n;
-                    let w = self.quadrature.weights[jgl_n];
-                    let fn_m = &fourier_by_lat[jgl_n][m_base..m_base + chunk_nfld];
-                    let fs_m = &fourier_by_lat[jgl_s][m_base..m_base + chunk_nfld];
-
-                    if m == 0 {
-                        for f in 0..chunk_nfld {
-                            let fn_r = fn_m[f].re;
-                            let fs_r = fs_m[f].re;
-                            b_sym_t[(f, j)] = (fn_r + fs_r) * w;
-                            if let Some(ba) = b_asym_t.as_mut() {
-                                ba[(f, j)] = (fn_r - fs_r) * w;
-                            }
-                        }
-                    } else {
-                        for f in 0..chunk_nfld {
-                            let fn_c = fn_m[f];
-                            let fs_c = fs_m[f];
-                            b_sym_t[(2 * f, j)] = (fn_c.re + fs_c.re) * w;
-                            b_sym_t[(2 * f + 1, j)] = (fn_c.im + fs_c.im) * w;
-                            if let Some(ba) = b_asym_t.as_mut() {
-                                ba[(2 * f, j)] = (fn_c.re - fs_c.re) * w;
-                                ba[(2 * f + 1, j)] = (fn_c.im - fs_c.im) * w;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let p_sym = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym);
-            matmul(
-                s.c_sym.as_mut_sub(n_sym, kifc),
-                Accum::Replace,
-                p_sym.transpose(),
-                s.b_sym.as_ref_sub(kifc, idglu).transpose(),
-                1.0_f64,
-                Par::Seq,
+            self.pack_scalar_fourier_to_sym_asym(
+                fourier_by_lat,
+                m,
+                chunk_nfld,
+                idglu,
+                isl,
+                n_asym,
+                &mut s.b_sym,
+                &mut s.b_asym,
             );
 
-            if n_asym > 0 {
-                let p_asym = self.legendre.asym_blocks[m].as_ref().subcols(0, n_asym);
-                matmul(
-                    s.c_asym.as_mut_sub(n_asym, kifc),
-                    Accum::Replace,
-                    p_asym.transpose(),
-                    s.b_asym.as_ref_sub(kifc, idglu).transpose(),
-                    1.0_f64,
-                    Par::Seq,
-                );
-            }
+            self.legendre_direct_scalar_blocks(
+                m,
+                idglu,
+                kifc,
+                n_sym,
+                n_asym,
+                &s.b_sym,
+                &s.b_asym,
+                &mut s.c_sym,
+                &mut s.c_asym,
+            );
 
             let c_sym = s.c_sym.as_ref_sub(n_sym, kifc);
             let c_asym = if n_asym > 0 {
@@ -771,30 +1079,16 @@ impl SpectralPlan {
             } else {
                 None
             };
-            for f in 0..chunk_nfld {
-                let f_off = f * 2 * n_deg;
-                if m == 0 {
-                    for k in 0..n_sym {
-                        spec_m[f_off + 4 * k] = c_sym[(k, f)];
-                    }
-                    if let Some(ca) = c_asym {
-                        for k in 0..n_asym {
-                            spec_m[f_off + 2 * (2 * k + 1)] = ca[(k, f)];
-                        }
-                    }
-                } else {
-                    for k in 0..n_sym {
-                        spec_m[f_off + 4 * k] = c_sym[(k, 2 * f)];
-                        spec_m[f_off + 4 * k + 1] = c_sym[(k, 2 * f + 1)];
-                    }
-                    if let Some(ca) = c_asym {
-                        for k in 0..n_asym {
-                            spec_m[f_off + 2 * (2 * k + 1)] = ca[(k, 2 * f)];
-                            spec_m[f_off + 2 * (2 * k + 1) + 1] = ca[(k, 2 * f + 1)];
-                        }
-                    }
-                }
-            }
+            unpack_sym_asym_to_spec_m(
+                m,
+                chunk_nfld,
+                n_deg,
+                n_sym,
+                n_asym,
+                c_sym,
+                c_asym,
+                &mut spec_m,
+            );
             spec_m
         };
 
@@ -1618,7 +1912,6 @@ impl SpectralPlan {
         profiles: Option<(&[f64], usize)>,
     ) -> Vec<Vec<Complex64>> {
         let trunc = self.geometry.trunc;
-        let nlat = self.geometry.grid.nlat;
         let nspec2 = self.geometry.nspec2;
         let stride_w = trunc + 1;
         let use_par = should_parallelize(
@@ -1656,45 +1949,16 @@ impl SpectralPlan {
             let kifc = if m == 0 { chunk_nfld } else { 2 * chunk_nfld };
 
             // 1. N/S hemispheric fold weighted by IFS quadrature weights (PRFI2B) with stride-1 reads & writes.
-            {
-                let mut b_sym_t = s.b_sym.as_mut_sub(kifc, idglu);
-                let mut b_asym_t = if n_asym > 0 {
-                    Some(s.b_asym.as_mut_sub(kifc, idglu))
-                } else {
-                    None
-                };
-                let m_base = m * chunk_nfld;
-
-                for j in 0..idglu {
-                    let jgl_n = isl + j;
-                    let jgl_s = nlat - 1 - jgl_n;
-                    let w = self.quadrature.weights[jgl_n];
-                    let fn_m = &fourier_by_lat[jgl_n][m_base..m_base + chunk_nfld];
-                    let fs_m = &fourier_by_lat[jgl_s][m_base..m_base + chunk_nfld];
-
-                    if m == 0 {
-                        for f in 0..chunk_nfld {
-                            let fn_r = fn_m[f].re;
-                            let fs_r = fs_m[f].re;
-                            b_sym_t[(f, j)] = (fn_r + fs_r) * w;
-                            if let Some(ba) = b_asym_t.as_mut() {
-                                ba[(f, j)] = (fn_r - fs_r) * w;
-                            }
-                        }
-                    } else {
-                        for f in 0..chunk_nfld {
-                            let fn_c = fn_m[f];
-                            let fs_c = fs_m[f];
-                            b_sym_t[(2 * f, j)] = (fn_c.re + fs_c.re) * w;
-                            b_sym_t[(2 * f + 1, j)] = (fn_c.im + fs_c.im) * w;
-                            if let Some(ba) = b_asym_t.as_mut() {
-                                ba[(2 * f, j)] = (fn_c.re - fs_c.re) * w;
-                                ba[(2 * f + 1, j)] = (fn_c.im - fs_c.im) * w;
-                            }
-                        }
-                    }
-                }
-            }
+            self.pack_scalar_fourier_to_sym_asym(
+                fourier_by_lat,
+                m,
+                chunk_nfld,
+                idglu,
+                isl,
+                n_asym,
+                &mut s.b_sym,
+                &mut s.b_asym,
+            );
 
             // 2. LEDIR + in-place diagonal spectral weighting + LEINV while P_sym stays hot in cache.
             let p_sym = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym);
@@ -2306,7 +2570,6 @@ impl SpectralPlan {
         filter: &StretchedFilterMatrix,
     ) -> Vec<Vec<Complex64>> {
         let trunc = self.geometry.trunc;
-        let nlat = self.geometry.grid.nlat;
         let nspec2 = self.geometry.nspec2;
         let use_par = should_parallelize(
             chunk_nfld
@@ -2325,67 +2588,29 @@ impl SpectralPlan {
             let n_deg = trunc + 1 - m;
             let kifc = if m == 0 { chunk_nfld } else { 2 * chunk_nfld };
 
-            {
-                let mut b_sym_t = s.b_sym.as_mut_sub(kifc, idglu);
-                let mut b_asym_t = if n_asym > 0 {
-                    Some(s.b_asym.as_mut_sub(kifc, idglu))
-                } else {
-                    None
-                };
-                let m_base = m * chunk_nfld;
-
-                for j in 0..idglu {
-                    let jgl_n = isl + j;
-                    let jgl_s = nlat - 1 - jgl_n;
-                    let w = self.quadrature.weights[jgl_n];
-                    let fn_m = &fourier_by_lat[jgl_n][m_base..m_base + chunk_nfld];
-                    let fs_m = &fourier_by_lat[jgl_s][m_base..m_base + chunk_nfld];
-
-                    if m == 0 {
-                        for f in 0..chunk_nfld {
-                            let fn_r = fn_m[f].re;
-                            let fs_r = fs_m[f].re;
-                            b_sym_t[(f, j)] = (fn_r + fs_r) * w;
-                            if let Some(ba) = b_asym_t.as_mut() {
-                                ba[(f, j)] = (fn_r - fs_r) * w;
-                            }
-                        }
-                    } else {
-                        for f in 0..chunk_nfld {
-                            let fn_c = fn_m[f];
-                            let fs_c = fs_m[f];
-                            b_sym_t[(2 * f, j)] = (fn_c.re + fs_c.re) * w;
-                            b_sym_t[(2 * f + 1, j)] = (fn_c.im + fs_c.im) * w;
-                            if let Some(ba) = b_asym_t.as_mut() {
-                                ba[(2 * f, j)] = (fn_c.re - fs_c.re) * w;
-                                ba[(2 * f + 1, j)] = (fn_c.im - fs_c.im) * w;
-                            }
-                        }
-                    }
-                }
-            }
+            self.pack_scalar_fourier_to_sym_asym(
+                fourier_by_lat,
+                m,
+                chunk_nfld,
+                idglu,
+                isl,
+                n_asym,
+                &mut s.b_sym,
+                &mut s.b_asym,
+            );
 
             // 1. LEDIR -> c_sym, c_asym
-            let p_sym = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym);
-            matmul(
-                s.c_sym.as_mut_sub(n_sym, kifc),
-                Accum::Replace,
-                p_sym.transpose(),
-                s.b_sym.as_ref_sub(kifc, idglu).transpose(),
-                1.0_f64,
-                Par::Seq,
+            self.legendre_direct_scalar_blocks(
+                m,
+                idglu,
+                kifc,
+                n_sym,
+                n_asym,
+                &s.b_sym,
+                &s.b_asym,
+                &mut s.c_sym,
+                &mut s.c_asym,
             );
-            if n_asym > 0 {
-                let p_asym = self.legendre.asym_blocks[m].as_ref().subcols(0, n_asym);
-                matmul(
-                    s.c_asym.as_mut_sub(n_asym, kifc),
-                    Accum::Replace,
-                    p_asym.transpose(),
-                    s.b_asym.as_ref_sub(kifc, idglu).transpose(),
-                    1.0_f64,
-                    Par::Seq,
-                );
-            }
 
             // 2. Interleave (c_sym, c_asym) -> x_m(n_deg, kifc), apply y_m = F^(m) * x_m, split back.
             {
@@ -2440,6 +2665,7 @@ impl SpectralPlan {
             }
 
             // 3. LEINV with cache-hot P_sym, P_asym reusing b_sym, b_asym.
+            let p_sym = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym);
             matmul(
                 s.b_sym.as_mut_sub(idglu, kifc),
                 Accum::Replace,
@@ -2644,31 +2870,17 @@ impl SpectralPlan {
                         vdtuv_m(&self.geometry, m, vor_m, div_m, u_m, v_m, trunc + 1);
 
                         // Field slot `local_p` = U, slot `cnt + local_p` = V.
-                        let fu = local_p;
-                        let fv = cnt + local_p;
-                        if m == 0 {
-                            for k in 0..n_sym {
-                                b_sym[(k, fu)] = u_m[4 * k];
-                                b_sym[(k, fv)] = v_m[4 * k];
-                            }
-                            for k in 0..n_asym {
-                                b_asym[(k, fu)] = u_m[2 * (2 * k + 1)];
-                                b_asym[(k, fv)] = v_m[2 * (2 * k + 1)];
-                            }
-                        } else {
-                            for k in 0..n_sym {
-                                b_sym[(k, 2 * fu)] = u_m[4 * k];
-                                b_sym[(k, 2 * fu + 1)] = u_m[4 * k + 1];
-                                b_sym[(k, 2 * fv)] = v_m[4 * k];
-                                b_sym[(k, 2 * fv + 1)] = v_m[4 * k + 1];
-                            }
-                            for k in 0..n_asym {
-                                b_asym[(k, 2 * fu)] = u_m[2 * (2 * k + 1)];
-                                b_asym[(k, 2 * fu + 1)] = u_m[2 * (2 * k + 1) + 1];
-                                b_asym[(k, 2 * fv)] = v_m[2 * (2 * k + 1)];
-                                b_asym[(k, 2 * fv + 1)] = v_m[2 * (2 * k + 1) + 1];
-                            }
-                        }
+                        pack_pair_m_to_sym_asym(
+                            m,
+                            n_sym,
+                            n_asym,
+                            local_p,
+                            cnt + local_p,
+                            u_m,
+                            v_m,
+                            &mut b_sym,
+                            Some(&mut b_asym),
+                        );
                     }
                 }
 
@@ -2764,7 +2976,6 @@ impl SpectralPlan {
         out_ew: &mut [T],
     ) -> Result<()> {
         let npoints = self.geometry.grid.npoints;
-        let nlat = self.geometry.grid.nlat;
         let trunc = self.geometry.trunc;
         let nspec2 = self.geometry.nspec2;
 
@@ -2836,68 +3047,17 @@ impl SpectralPlan {
                     let kifc = if m == 0 { nfld_uv } else { 2 * nfld_uv };
 
                     // PRFI2B + LDFOU2 (* racthe) + IFS weights -> LEDIR up to n = trunc + 1.
-                    {
-                        let mut b_sym_t = s.b_sym.as_mut_sub(kifc, idglu);
-                        let mut b_asym_t = s.b_asym.as_mut_sub(kifc, idglu);
-                        let m_base = m * cnt;
-                        for j in 0..idglu {
-                            let jgl_n = isl + j;
-                            let jgl_s = nlat - 1 - jgl_n;
-                            let rw = self.quadrature.racthe[jgl_n] * self.quadrature.weights[jgl_n];
-                            let un = &fourier_u[jgl_n][m_base..m_base + cnt];
-                            let us = &fourier_u[jgl_s][m_base..m_base + cnt];
-                            let vn = &fourier_v[jgl_n][m_base..m_base + cnt];
-                            let vs = &fourier_v[jgl_s][m_base..m_base + cnt];
-
-                            if m == 0 {
-                                for lp in 0..cnt {
-                                    let fu = lp;
-                                    let fv = cnt + lp;
-                                    let unr = un[lp].re;
-                                    let usr = us[lp].re;
-                                    let vnr = vn[lp].re;
-                                    let vsr = vs[lp].re;
-                                    b_sym_t[(fu, j)] = (unr + usr) * rw;
-                                    b_asym_t[(fu, j)] = (unr - usr) * rw;
-                                    b_sym_t[(fv, j)] = (vnr + vsr) * rw;
-                                    b_asym_t[(fv, j)] = (vnr - vsr) * rw;
-                                }
-                            } else {
-                                for lp in 0..cnt {
-                                    let fu = lp;
-                                    let fv = cnt + lp;
-                                    let unc = un[lp];
-                                    let usc = us[lp];
-                                    let vnc = vn[lp];
-                                    let vsc = vs[lp];
-                                    b_sym_t[(2 * fu, j)] = (unc.re + usc.re) * rw;
-                                    b_sym_t[(2 * fu + 1, j)] = (unc.im + usc.im) * rw;
-                                    b_asym_t[(2 * fu, j)] = (unc.re - usc.re) * rw;
-                                    b_asym_t[(2 * fu + 1, j)] = (unc.im - usc.im) * rw;
-                                    b_sym_t[(2 * fv, j)] = (vnc.re + vsc.re) * rw;
-                                    b_sym_t[(2 * fv + 1, j)] = (vnc.im + vsc.im) * rw;
-                                    b_asym_t[(2 * fv, j)] = (vnc.re - vsc.re) * rw;
-                                    b_asym_t[(2 * fv + 1, j)] = (vnc.im - vsc.im) * rw;
-                                }
-                            }
-                        }
-                    }
-
-                    matmul(
-                        s.uv_sym.as_mut_sub(n_sym_ext, kifc),
-                        Accum::Replace,
-                        self.legendre.sym_blocks[m].as_ref().transpose(),
-                        s.b_sym.as_ref_sub(kifc, idglu).transpose(),
-                        1.0_f64,
-                        Par::Seq,
-                    );
-                    matmul(
-                        s.uv_asym.as_mut_sub(n_asym_ext, kifc),
-                        Accum::Replace,
-                        self.legendre.asym_blocks[m].as_ref().transpose(),
-                        s.b_asym.as_ref_sub(kifc, idglu).transpose(),
-                        1.0_f64,
-                        Par::Seq,
+                    self.fourier_uv_to_legendre_ext(
+                        &fourier_u,
+                        &fourier_v,
+                        m,
+                        cnt,
+                        idglu,
+                        isl,
+                        &mut s.b_sym,
+                        &mut s.b_asym,
+                        &mut s.uv_sym,
+                        &mut s.uv_asym,
                     );
 
                     // UVTVD per pair -> pack VOR (0..cnt) and DIV (cnt..2*cnt) for LEINV.
@@ -2931,65 +3091,32 @@ impl SpectralPlan {
                         let div_m = &mut s.div_m[..std_len];
 
                         for lp in 0..cnt {
-                            let fu = lp;
-                            let fv = cnt + lp;
-                            if m == 0 {
-                                for k in 0..n_sym_ext {
-                                    u_m[4 * k] = u_v_sym[(k, fu)];
-                                    u_m[4 * k + 1] = 0.0_f64;
-                                    v_m[4 * k] = u_v_sym[(k, fv)];
-                                    v_m[4 * k + 1] = 0.0_f64;
-                                }
-                                for k in 0..n_asym_ext {
-                                    u_m[2 * (2 * k + 1)] = u_v_asym[(k, fu)];
-                                    u_m[2 * (2 * k + 1) + 1] = 0.0_f64;
-                                    v_m[2 * (2 * k + 1)] = u_v_asym[(k, fv)];
-                                    v_m[2 * (2 * k + 1) + 1] = 0.0_f64;
-                                }
-                            } else {
-                                for k in 0..n_sym_ext {
-                                    u_m[4 * k] = u_v_sym[(k, 2 * fu)];
-                                    u_m[4 * k + 1] = u_v_sym[(k, 2 * fu + 1)];
-                                    v_m[4 * k] = u_v_sym[(k, 2 * fv)];
-                                    v_m[4 * k + 1] = u_v_sym[(k, 2 * fv + 1)];
-                                }
-                                for k in 0..n_asym_ext {
-                                    u_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fu)];
-                                    u_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fu + 1)];
-                                    v_m[2 * (2 * k + 1)] = u_v_asym[(k, 2 * fv)];
-                                    v_m[2 * (2 * k + 1) + 1] = u_v_asym[(k, 2 * fv + 1)];
-                                }
-                            }
+                            uv_sym_asym_pair_to_vordiv_m(
+                                &self.geometry,
+                                m,
+                                lp,
+                                cnt,
+                                n_sym_ext,
+                                n_asym_ext,
+                                u_v_sym,
+                                u_v_asym,
+                                u_m,
+                                v_m,
+                                vor_m,
+                                div_m,
+                            );
 
-                            uvtvd_m(&self.geometry, m, u_m, v_m, trunc + 1, vor_m, div_m);
-
-                            if m == 0 {
-                                for k in 0..n_sym_sc {
-                                    inv_sym[(k, fu)] = vor_m[4 * k];
-                                    inv_sym[(k, fv)] = div_m[4 * k];
-                                }
-                                if let Some(ia) = inv_asym.as_mut() {
-                                    for k in 0..n_asym_sc {
-                                        ia[(k, fu)] = vor_m[2 * (2 * k + 1)];
-                                        ia[(k, fv)] = div_m[2 * (2 * k + 1)];
-                                    }
-                                }
-                            } else {
-                                for k in 0..n_sym_sc {
-                                    inv_sym[(k, 2 * fu)] = vor_m[4 * k];
-                                    inv_sym[(k, 2 * fu + 1)] = vor_m[4 * k + 1];
-                                    inv_sym[(k, 2 * fv)] = div_m[4 * k];
-                                    inv_sym[(k, 2 * fv + 1)] = div_m[4 * k + 1];
-                                }
-                                if let Some(ia) = inv_asym.as_mut() {
-                                    for k in 0..n_asym_sc {
-                                        ia[(k, 2 * fu)] = vor_m[2 * (2 * k + 1)];
-                                        ia[(k, 2 * fu + 1)] = vor_m[2 * (2 * k + 1) + 1];
-                                        ia[(k, 2 * fv)] = div_m[2 * (2 * k + 1)];
-                                        ia[(k, 2 * fv + 1)] = div_m[2 * (2 * k + 1) + 1];
-                                    }
-                                }
-                            }
+                            pack_pair_m_to_sym_asym(
+                                m,
+                                n_sym_sc,
+                                n_asym_sc,
+                                lp,
+                                cnt + lp,
+                                vor_m,
+                                div_m,
+                                &mut inv_sym,
+                                inv_asym.as_mut(),
+                            );
                         }
                     }
 
@@ -3090,65 +3217,28 @@ impl SpectralPlan {
                     let kifc_out = if m == 0 { nfld_both } else { 2 * nfld_both };
 
                     // PRFI2B + weights -> LEDIR (n = m..=trunc).
-                    {
-                        let mut b_sym_t = s.b_sym.as_mut_sub(kifc_in, idglu);
-                        let mut b_asym_t = if n_asym_sc > 0 {
-                            Some(s.b_asym.as_mut_sub(kifc_in, idglu))
-                        } else {
-                            None
-                        };
-                        let m_base = m * cnt;
-                        for j in 0..idglu {
-                            let jgl_n = isl + j;
-                            let jgl_s = nlat - 1 - jgl_n;
-                            let w = self.quadrature.weights[jgl_n];
-                            let sn = &fourier_s_lat[jgl_n][m_base..m_base + cnt];
-                            let ss = &fourier_s_lat[jgl_s][m_base..m_base + cnt];
-
-                            if m == 0 {
-                                for f in 0..cnt {
-                                    let snr = sn[f].re;
-                                    let ssr = ss[f].re;
-                                    b_sym_t[(f, j)] = (snr + ssr) * w;
-                                    if let Some(ba) = b_asym_t.as_mut() {
-                                        ba[(f, j)] = (snr - ssr) * w;
-                                    }
-                                }
-                            } else {
-                                for f in 0..cnt {
-                                    let snc = sn[f];
-                                    let ssc = ss[f];
-                                    b_sym_t[(2 * f, j)] = (snc.re + ssc.re) * w;
-                                    b_sym_t[(2 * f + 1, j)] = (snc.im + ssc.im) * w;
-                                    if let Some(ba) = b_asym_t.as_mut() {
-                                        ba[(2 * f, j)] = (snc.re - ssc.re) * w;
-                                        ba[(2 * f + 1, j)] = (snc.im - ssc.im) * w;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let p_sym_sc = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym_sc);
-                    matmul(
-                        s.s_sym.as_mut_sub(n_sym_sc, kifc_in),
-                        Accum::Replace,
-                        p_sym_sc.transpose(),
-                        s.b_sym.as_ref_sub(kifc_in, idglu).transpose(),
-                        1.0_f64,
-                        Par::Seq,
+                    self.pack_scalar_fourier_to_sym_asym(
+                        &fourier_s_lat,
+                        m,
+                        cnt,
+                        idglu,
+                        isl,
+                        n_asym_sc,
+                        &mut s.b_sym,
+                        &mut s.b_asym,
                     );
-                    if n_asym_sc > 0 {
-                        let p_asym_sc = self.legendre.asym_blocks[m].as_ref().subcols(0, n_asym_sc);
-                        matmul(
-                            s.s_asym.as_mut_sub(n_asym_sc, kifc_in),
-                            Accum::Replace,
-                            p_asym_sc.transpose(),
-                            s.b_asym.as_ref_sub(kifc_in, idglu).transpose(),
-                            1.0_f64,
-                            Par::Seq,
-                        );
-                    }
+
+                    self.legendre_direct_scalar_blocks(
+                        m,
+                        idglu,
+                        kifc_in,
+                        n_sym_sc,
+                        n_asym_sc,
+                        &s.b_sym,
+                        &s.b_asym,
+                        &mut s.s_sym,
+                        &mut s.s_asym,
+                    );
 
                     // Pack [S_ns (0..cnt), S (cnt..2*cnt)] up to n = trunc + 1 into one batched DGEMM.
                     let std_len = 2 * (trunc + 1 - m);
@@ -3374,6 +3464,69 @@ pub struct VectorScalarDiagnostics<T: FullposFloat> {
     pub scalar_ew: Vec<T>,
 }
 
+/// Generate shared constructors, limit setters, and size accessors for `ByteLruCache` wrappers.
+macro_rules! impl_plan_cache_common {
+    ($cache_ty:ident, $field:ident) => {
+        impl $cache_ty {
+            /// Create an empty cache with default capacity and byte budget from runtime configuration.
+            pub fn new() -> Self {
+                Self::default()
+            }
+
+            /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
+            pub fn with_capacity(max_entries: usize) -> Self {
+                Self::new_with_limits(
+                    max_entries,
+                    fullpos_core::runtime_config::spectral_cache_max_bytes(),
+                )
+            }
+
+            /// Create an empty cache bounded by both `max_entries` and `max_bytes`.
+            pub fn new_with_limits(max_entries: usize, max_bytes: usize) -> Self {
+                Self {
+                    $field: crate::ByteLruCache::new(max_entries, max_bytes),
+                }
+            }
+
+            /// Update the maximum number of cached plans, evicting oldest entries immediately.
+            pub fn set_max_entries(&self, max_entries: usize) {
+                self.$field.set_max_entries(max_entries);
+            }
+
+            /// Update the byte budget for cached plans, evicting oldest entries while `len > 1 && total_bytes > max_bytes`.
+            pub fn set_max_bytes(&self, max_bytes: usize) {
+                self.$field.set_max_bytes(max_bytes);
+            }
+
+            /// Update both entry and byte limits atomically.
+            pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+                self.$field.set_limits(max_entries, max_bytes);
+            }
+
+            /// Return the current number of cached plans.
+            pub fn len(&self) -> usize {
+                self.$field.len()
+            }
+
+            /// Return the estimated total bytes currently retained in this cache.
+            pub fn total_bytes(&self) -> usize {
+                self.$field.total_bytes()
+            }
+
+            /// Return `true` when the cache contains no plans.
+            pub fn is_empty(&self) -> bool {
+                self.len() == 0
+            }
+
+            /// Remove all cached plans immediately.
+            pub fn clear(&self) {
+                self.$field.clear();
+            }
+        }
+    };
+}
+pub(crate) use impl_plan_cache_common;
+
 /// Thread-safe bounded LRU cache of [`SpectralPlan`] instances keyed by `(nloen, trunc)`.
 ///
 /// Retaining at most `max_entries` plans (default [`DEFAULT_MAX_CACHED_PLANS`] = 4) and
@@ -3381,7 +3534,7 @@ pub struct VectorScalarDiagnostics<T: FullposFloat> {
 /// multi-resolution workflows while providing instant cache hits.
 #[derive(Debug)]
 pub struct SpectralPlanCache {
-    cache: crate::ByteLruCache<SpectralPlanKey, SpectralPlan>,
+    pub(crate) cache: crate::ByteLruCache<SpectralPlanKey, SpectralPlan>,
 }
 
 impl Default for SpectralPlanCache {
@@ -3393,57 +3546,9 @@ impl Default for SpectralPlanCache {
     }
 }
 
+impl_plan_cache_common!(SpectralPlanCache, cache);
+
 impl SpectralPlanCache {
-    /// Create an empty cache with default capacity and byte budget from runtime configuration.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create an empty cache bounded to at most `max_entries` plans (minimum 1).
-    pub fn with_capacity(max_entries: usize) -> Self {
-        Self::new_with_limits(
-            max_entries,
-            fullpos_core::runtime_config::spectral_cache_max_bytes(),
-        )
-    }
-
-    /// Create an empty cache bounded by both `max_entries` and `max_bytes`.
-    pub fn new_with_limits(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            cache: crate::ByteLruCache::new(max_entries, max_bytes),
-        }
-    }
-
-    /// Update the maximum number of cached plans, evicting oldest entries immediately.
-    pub fn set_max_entries(&self, max_entries: usize) {
-        self.cache.set_max_entries(max_entries);
-    }
-
-    /// Update the byte budget for cached plans, evicting oldest entries while `len > 1 && total_bytes > max_bytes`.
-    pub fn set_max_bytes(&self, max_bytes: usize) {
-        self.cache.set_max_bytes(max_bytes);
-    }
-
-    /// Update both entry and byte limits atomically.
-    pub fn set_limits(&self, max_entries: usize, max_bytes: usize) {
-        self.cache.set_limits(max_entries, max_bytes);
-    }
-
-    /// Return the current number of cached plans.
-    pub fn len(&self) -> usize {
-        self.cache.len()
-    }
-
-    /// Return the estimated total bytes currently retained in this cache.
-    pub fn total_bytes(&self) -> usize {
-        self.cache.total_bytes()
-    }
-
-    /// Return `true` when the cache contains no plans.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Retrieve a cached [`SpectralPlan`] (promoting it to MRU) or build one outside the
     /// cache lock on miss so concurrent callers never serialize on Legendre/FFT setup.
     /// Evicts the least-recently-used entry once `max_entries` or `max_bytes` is exceeded.
@@ -3460,11 +3565,6 @@ impl SpectralPlanCache {
         let plan = Arc::new(SpectralPlan::build(grid, trunc)?);
         let bytes = plan.estimated_bytes();
         Ok(self.cache.insert_or_get(key, plan, bytes, |a, b| a == b))
-    }
-
-    /// Remove all cached spectral plans immediately, releasing their Legendre tables.
-    pub fn clear(&self) {
-        self.cache.clear();
     }
 }
 

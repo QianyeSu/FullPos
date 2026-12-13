@@ -415,6 +415,42 @@ pub(crate) struct RingLonTable {
     pub(crate) zdlo: Vec<f64>,
 }
 
+/// Build per-ring longitude base-column and fractional-offset lookup tables.
+pub(crate) fn build_ring_lon_tables(
+    ring_keys: &[(usize, bool)],
+    norm_lons: &[f64],
+) -> Vec<RingLonTable> {
+    let n_tlon = norm_lons.len();
+    let build_ring = |&(nloen, shift_pi): &(usize, bool)| -> RingLonTable {
+        let zlsdepi = (nloen as f64) / TWO_PI;
+        let mut col_base = Vec::with_capacity(n_tlon);
+        let mut zdlo = Vec::with_capacity(n_tlon);
+        for &zloo_base in norm_lons {
+            let zloo = if shift_pi {
+                let s = zloo_base + core::f64::consts::PI;
+                if s >= TWO_PI {
+                    s - TWO_PI
+                } else {
+                    s
+                }
+            } else {
+                zloo_base
+            };
+            let zlo = zloo * zlsdepi;
+            let ilo = zlo as usize;
+            col_base.push((ilo % nloen) as u32);
+            zdlo.push(zlo - (ilo as f64));
+        }
+        RingLonTable { col_base, zdlo }
+    };
+
+    if should_parallelize(ring_keys.len().saturating_mul(n_tlon)) {
+        ring_keys.par_iter().map(build_ring).collect()
+    } else {
+        ring_keys.iter().map(build_ring).collect()
+    }
+}
+
 /// Compact per-latitude-row descriptor for separable regular horizontal interpolation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SeparableLatRow {
@@ -825,35 +861,7 @@ impl RegularHorizontalPlan {
             }));
         }
 
-        let build_ring = |&(nloen, shift_pi): &(usize, bool)| -> RingLonTable {
-            let zlsdepi = (nloen as f64) / TWO_PI;
-            let mut col_base = Vec::with_capacity(n_tlon);
-            let mut zdlo = Vec::with_capacity(n_tlon);
-            for &zloo_base in &norm_lons {
-                let zloo = if shift_pi {
-                    let s = zloo_base + core::f64::consts::PI;
-                    if s >= TWO_PI {
-                        s - TWO_PI
-                    } else {
-                        s
-                    }
-                } else {
-                    zloo_base
-                };
-                let zlo = zloo * zlsdepi;
-                let ilo = zlo as usize;
-                col_base.push((ilo % nloen) as u32);
-                zdlo.push(zlo - (ilo as f64));
-            }
-            RingLonTable { col_base, zdlo }
-        };
-
-        let ring_tables: Vec<RingLonTable> =
-            if should_parallelize(ring_keys.len().saturating_mul(n_tlon)) {
-                ring_keys.par_iter().map(build_ring).collect()
-            } else {
-                ring_keys.iter().map(build_ring).collect()
-            };
+        let ring_tables = build_ring_lon_tables(&ring_keys, &norm_lons);
 
         let polar_lon_tables: Vec<Vec<u32>> = polar_keys
             .iter()
@@ -941,35 +949,7 @@ impl RegularHorizontalPlan {
             });
         }
 
-        let build_ring = |&(nloen, shift_pi): &(usize, bool)| -> RingLonTable {
-            let zlsdepi = (nloen as f64) / TWO_PI;
-            let mut col_base = Vec::with_capacity(n_tlon);
-            let mut zdlo = Vec::with_capacity(n_tlon);
-            for &zloo_base in &norm_lons {
-                let zloo = if shift_pi {
-                    let s = zloo_base + core::f64::consts::PI;
-                    if s >= TWO_PI {
-                        s - TWO_PI
-                    } else {
-                        s
-                    }
-                } else {
-                    zloo_base
-                };
-                let zlo = zloo * zlsdepi;
-                let ilo = zlo as usize;
-                col_base.push((ilo % nloen) as u32);
-                zdlo.push(zlo - (ilo as f64));
-            }
-            RingLonTable { col_base, zdlo }
-        };
-
-        let ring_tables: Vec<RingLonTable> =
-            if should_parallelize(ring_keys.len().saturating_mul(n_tlon)) {
-                ring_keys.par_iter().map(build_ring).collect()
-            } else {
-                ring_keys.iter().map(build_ring).collect()
-            };
+        let ring_tables = build_ring_lon_tables(&ring_keys, &norm_lons);
 
         RegularPlanKernel::SeparableWeno {
             n_tlon,
