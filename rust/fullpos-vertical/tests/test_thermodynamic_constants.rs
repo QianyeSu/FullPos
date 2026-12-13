@@ -1,6 +1,6 @@
 //! Integration tests for validated `ThermodynamicConstants` across `fullpos-vertical`.
 
-use fullpos_core::constants::{RCPD, RCPV, RCW, RD, RETV, RG, RKAPPA, RLVTT, RTT, RV};
+use fullpos_core::constants::{RCPD, RCPV, RCW, RD, RETV, RG, RKAPPA, RLVTT, RPSUR, RTT, RV};
 use fullpos_vertical::{
     apache_pressure_interpolate, apache_pressure_interpolate_with_constants, column_integral,
     column_integral_with_constants, column_pressure_ppt, column_pressure_ppt_with_constants,
@@ -11,11 +11,11 @@ use fullpos_vertical::{
     diagnose_potential_vorticity_with_constants, diagnose_tcwv, diagnose_tcwv_with_constants,
     diagnose_wind_gust, diagnose_wind_gust_with_constants, folh, folh_with_constants, gpept_point,
     gpept_point_with_constants, gpiet_point, gpiet_point_with_constants, gprcp_kappa,
-    gprcp_kappa_with_constants, gprh, gprh_with_constants, ocean::StridedLayout, ppthpw_point,
-    ppthpw_point_with_constants, pressure_ppgeop, pressure_ppgeop_with_constants,
-    temperature_pressures, temperature_pressures_with_constants, theta_pressures,
-    theta_pressures_with_constants, BoundSpec, ColumnIntegralConfig, FreezingCrossingMode,
-    SubfreezingMode, ThermodynamicConstants, VerticalCoord,
+    gprcp_kappa_with_constants, gprh, gprh_with_constants, ocean::StridedLayout, ppsta_full,
+    ppsta_full_with_constants, ppthpw_point, ppthpw_point_with_constants, pressure_ppgeop,
+    pressure_ppgeop_with_constants, temperature_pressures, temperature_pressures_with_constants,
+    theta_pressures, theta_pressures_with_constants, BoundSpec, ColumnIntegralConfig,
+    FreezingCrossingMode, SubfreezingMode, ThermodynamicConstants, VerticalCoord,
 };
 
 fn ifs_like_ab(nlev: usize) -> (Vec<f64>, Vec<f64>) {
@@ -47,6 +47,7 @@ fn test_constants_defaults_validation_and_retv_derivation() {
     assert_eq!(def.c_liquid.to_bits(), RCW.to_bits());
     assert_eq!(def.lv.to_bits(), RLVTT.to_bits());
     assert_eq!(def.t_ref.to_bits(), RTT.to_bits());
+    assert_eq!(def.standard_surface_pressure.to_bits(), RPSUR.to_bits());
     assert!((def.rkappa() - RKAPPA).abs() < 1e-15);
 
     let derived = ThermodynamicConstants::from_overrides(
@@ -864,4 +865,162 @@ fn test_column_integrals_diagnostics_weather_and_apache_constants() {
         .iter()
         .zip(apc.temperature.iter())
         .any(|(a, b)| (a - b).abs() > 1e-6));
+}
+
+#[test]
+fn test_standard_surface_pressure_override_across_ppsta_kernels() {
+    let def = ThermodynamicConstants::default();
+    assert!(def
+        .with_standard_surface_pressure(RPSUR)
+        .unwrap()
+        .is_default());
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(def.with_standard_surface_pressure(bad).is_err());
+    }
+
+    let p0_100k = def.with_standard_surface_pressure(100_000.0).unwrap();
+    assert!(!p0_100k.is_default());
+    assert_eq!(p0_100k.standard_surface_pressure, 100_000.0);
+
+    let (t_def, phi_def) = ppsta_full(&[100_000.0, 50_000.0]).unwrap();
+    let (t_same, phi_same) = ppsta_full_with_constants(&[100_000.0, 50_000.0], &def).unwrap();
+    let (t_100k, phi_100k) = ppsta_full_with_constants(&[100_000.0, 50_000.0], &p0_100k).unwrap();
+    for (a, b) in t_def.iter().zip(t_same.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    for (a, b) in phi_def.iter().zip(phi_same.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    assert!((t_100k[0] - 288.15).abs() < 1e-12);
+    assert!(phi_100k[0].abs() < 1e-12);
+    assert!((t_100k[0] - t_def[0]).abs() > 0.5);
+    assert!((phi_100k[1] - phi_def[1]).abs() > 500.0);
+
+    let ncol = 2;
+    let nlev = 4;
+    let (ak, bk) = ifs_like_ab(nlev);
+    let ps = [101_000.0, 96_000.0];
+    let orog = [0.0, 400.0 * RG];
+    let t_f64: [f64; 8] = [225.0, 250.0, 275.0, 290.0, 224.0, 248.0, 273.0, 286.0];
+    let q_f64: [f64; 8] = [1e-4, 1e-3, 5e-3, 1.1e-2, 1e-4, 9e-4, 4e-3, 9.5e-3];
+    let u_f64: [f64; 8] = [15.0, 12.0, 8.0, 4.0, 14.0, 10.0, 6.0, 3.0];
+    let v_f64: [f64; 8] = [2.0; 8];
+    let levels = [30_000.0, 70_000.0];
+    let targets = [30_000.0, 70_000.0, 30_000.0, 70_000.0];
+
+    let ppt0 = column_pressure_ppt(&t_f64, ncol, nlev, 2, &ak, &bk, &ps, &targets).unwrap();
+    let ppt_same =
+        column_pressure_ppt_with_constants(&t_f64, ncol, nlev, 2, &ak, &bk, &ps, &targets, &def)
+            .unwrap();
+    let ppt_100k = column_pressure_ppt_with_constants(
+        &t_f64, ncol, nlev, 2, &ak, &bk, &ps, &targets, &p0_100k,
+    )
+    .unwrap();
+    assert_eq!(ppt0, ppt_same);
+    assert!(ppt0
+        .iter()
+        .zip(ppt_100k.iter())
+        .any(|(a, b)| (a - b).abs() > 1e-3));
+
+    let ap0 = apache_pressure_interpolate(
+        ncol, nlev, 2, &t_f64, &u_f64, &v_f64, &q_f64, &ak, &bk, &ps, &targets, None, false,
+    )
+    .unwrap();
+    let ap_same = apache_pressure_interpolate_with_constants(
+        ncol, nlev, 2, &t_f64, &u_f64, &v_f64, &q_f64, &ak, &bk, &ps, &targets, None, false, &def,
+    )
+    .unwrap();
+    let ap_100k = apache_pressure_interpolate_with_constants(
+        ncol, nlev, 2, &t_f64, &u_f64, &v_f64, &q_f64, &ak, &bk, &ps, &targets, None, false,
+        &p0_100k,
+    )
+    .unwrap();
+    assert_eq!(ap0.temperature, ap_same.temperature);
+    assert!(ap0
+        .temperature
+        .iter()
+        .zip(ap_100k.temperature.iter())
+        .any(|(a, b)| (a - b).abs() > 1e-3));
+
+    let pg0 = pressure_ppgeop(
+        &t_f64,
+        Some(&q_f64),
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &levels,
+        false,
+    )
+    .unwrap();
+    let pg_same = pressure_ppgeop_with_constants(
+        &t_f64,
+        Some(&q_f64),
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &levels,
+        false,
+        &def,
+    )
+    .unwrap();
+    let pg_100k = pressure_ppgeop_with_constants(
+        &t_f64,
+        Some(&q_f64),
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &levels,
+        false,
+        &p0_100k,
+    )
+    .unwrap();
+    assert_eq!(pg0, pg_same);
+    assert!(pg0
+        .iter()
+        .zip(pg_100k.iter())
+        .any(|(a, b)| (a - b).abs() > 0.1));
+
+    let ak_tp = [0.0, 25_000.0, 60_000.0, 97_400.0, 99_000.0, 0.0];
+    let bk_tp = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let ps_tp = [101_000.0, 100_500.0];
+    let t_tp: [f64; 10] = [
+        225.0, 260.0, 282.0, 287.5, 288.0, 224.0, 258.0, 281.0, 287.6, 288.1,
+    ];
+    let tp0 = temperature_pressures(&t_tp, ncol, 5, &ak_tp, &bk_tp, &ps_tp, &[288.3]).unwrap();
+    let tp_same = temperature_pressures_with_constants(
+        &t_tp,
+        ncol,
+        5,
+        &ak_tp,
+        &bk_tp,
+        &ps_tp,
+        &[288.3],
+        &def,
+    )
+    .unwrap();
+    let tp_100k = temperature_pressures_with_constants(
+        &t_tp,
+        ncol,
+        5,
+        &ak_tp,
+        &bk_tp,
+        &ps_tp,
+        &[288.3],
+        &p0_100k,
+    )
+    .unwrap();
+    assert_eq!(tp0, tp_same);
+    assert!(tp0
+        .iter()
+        .zip(tp_100k.iter())
+        .any(|(a, b)| (a - b).abs() > 10.0));
 }

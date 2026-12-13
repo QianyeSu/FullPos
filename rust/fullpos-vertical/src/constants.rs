@@ -12,7 +12,7 @@
 
 use fullpos_core::constants::{
     RALPD, RALPW, RBETD, RBETW, RCPD, RCPV, RCS, RCW, RD, RESTT, RETV, RG, RGAMD, RGAMW, RKAPPA,
-    RLMLT, RLSTT, RLVTT, RTT, RV, TOPPRES,
+    RLMLT, RLSTT, RLVTT, RPSUR, RTT, RV, TOPPRES,
 };
 use fullpos_core::{FullposError, Result};
 
@@ -41,6 +41,8 @@ pub struct ThermodynamicConstants {
     pub t_ref: f64,
     /// Top pressure threshold for vertical coordinate `TOPPRES` [Pa] (`0.1`).
     pub top_pressure: f64,
+    /// ICAO standard-atmosphere sea-level reference pressure `P0_std` [Pa] (`SUSTA` / `RPSUR = 101325.0`).
+    pub standard_surface_pressure: f64,
 }
 
 impl Default for ThermodynamicConstants {
@@ -57,6 +59,7 @@ impl Default for ThermodynamicConstants {
             lv: RLVTT,
             t_ref: RTT,
             top_pressure: TOPPRES,
+            standard_surface_pressure: RPSUR,
         }
     }
 }
@@ -126,6 +129,7 @@ impl ThermodynamicConstants {
             lv: lv.unwrap_or(RLVTT),
             t_ref: t_ref.unwrap_or(RTT),
             top_pressure: top_pressure.unwrap_or(TOPPRES),
+            standard_surface_pressure: RPSUR,
         };
         out.validate()?;
         Ok(out)
@@ -134,6 +138,16 @@ impl ThermodynamicConstants {
     /// Return a validated copy with `top_pressure` overridden.
     pub fn with_top_pressure(mut self, top_pressure: f64) -> Result<Self> {
         self.top_pressure = top_pressure;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Return a validated copy with `standard_surface_pressure` overridden.
+    pub fn with_standard_surface_pressure(
+        mut self,
+        standard_surface_pressure: f64,
+    ) -> Result<Self> {
+        self.standard_surface_pressure = standard_surface_pressure;
         self.validate()?;
         Ok(self)
     }
@@ -154,6 +168,7 @@ impl ThermodynamicConstants {
             ("lv", self.lv),
             ("t_ref", self.t_ref),
             ("top_pressure", self.top_pressure),
+            ("standard_surface_pressure", self.standard_surface_pressure),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -177,6 +192,7 @@ impl ThermodynamicConstants {
             && self.lv == RLVTT
             && self.t_ref == RTT
             && self.top_pressure == TOPPRES
+            && self.standard_surface_pressure == RPSUR
     }
 
     /// Resolve effective top pressure threshold (`self.top_pressure` if explicitly overridden,
@@ -254,6 +270,7 @@ pub(crate) trait ThermoConstSource: Copy + Sync {
     fn lv(self) -> f64;
     fn t_ref(self) -> f64;
     fn top_pressure(self) -> f64;
+    fn standard_surface_pressure(self) -> f64;
 
     fn rkappa(self) -> f64;
     fn r2es(self) -> f64;
@@ -363,6 +380,10 @@ impl ThermoConstSource for DefaultThermo {
     #[inline(always)]
     fn top_pressure(self) -> f64 {
         TOPPRES
+    }
+    #[inline(always)]
+    fn standard_surface_pressure(self) -> f64 {
+        RPSUR
     }
     #[inline(always)]
     fn rkappa(self) -> f64 {
@@ -508,6 +529,10 @@ impl ThermoConstSource for CustomThermo {
     #[inline(always)]
     fn top_pressure(self) -> f64 {
         self.c.top_pressure
+    }
+    #[inline(always)]
+    fn standard_surface_pressure(self) -> f64 {
+        self.c.standard_surface_pressure
     }
     #[inline(always)]
     fn rkappa(self) -> f64 {
