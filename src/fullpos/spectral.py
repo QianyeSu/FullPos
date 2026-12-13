@@ -80,17 +80,22 @@ def _slab_ranges(nlev: int, chunk_size: int, *, bottom_up: bool = False) -> list
     return ranges
 
 
-def _normalize_spectral_axis(arr: np.ndarray, axis: int) -> tuple[np.ndarray, tuple[int, ...], int]:
+def _normalize_spectral_axis(
+    arr: np.ndarray,
+    axis: int | tuple[int, ...],
+    *,
+    label: str = "coefficients",
+) -> tuple[np.ndarray, tuple[int, ...], int, int]:
     """Move ``axis`` to the trailing dimension without copying contiguous data."""
     if arr.ndim == 0:
-        raise ValueError("coefficients must have at least one dimension")
-    coeff_axis = int(axis)
-    if coeff_axis < 0:
-        coeff_axis += arr.ndim
+        raise ValueError(f"{label} must have at least one dimension")
+    if isinstance(axis, tuple):
+        raise ValueError("spectral axis must be an integer")
+    coeff_axis = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
     if coeff_axis < 0 or coeff_axis >= arr.ndim:
         raise ValueError("axis is out of bounds")
     moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
-    return moved, moved.shape[:-1], moved.shape[-1]
+    return moved, moved.shape[:-1], moved.shape[-1], coeff_axis
 
 
 def _ensure_work_contiguous(arr: np.ndarray, work_dtype: np.dtype[Any]) -> np.ndarray:
@@ -447,6 +452,20 @@ def _prepare_spectral_slab_buffer(
     return out
 
 
+def _call_ectrans_tracked(fn: Callable[..., Any], *args: Any, err_msg: str) -> Any:
+    """Invoke a native ECTRANS kernel while updating ``_NATIVE_FAILURE`` / ``_NATIVE_LAST_OK``."""
+    global _NATIVE_FAILURE, _NATIVE_LAST_OK
+    try:
+        res = fn(*args)
+    except Exception as exc:
+        _NATIVE_FAILURE = exc
+        _NATIVE_LAST_OK = False
+        raise FullposBackendError(err_msg) from exc
+    _NATIVE_FAILURE = None
+    _NATIVE_LAST_OK = True
+    return res
+
+
 def _invoke_ectrans_synthesis_into(
     _ectrans: Any,
     chunk: np.ndarray,
@@ -456,23 +475,20 @@ def _invoke_ectrans_synthesis_into(
     out_buf: np.ndarray,
 ) -> np.ndarray:
     """Run native scalar synthesis directly into ``out_buf`` with safe fallback."""
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
     into_fn = _resolve_spectral_native_fn(_ectrans, "synthesis_into")
     if into_fn is None:
         out_chunk = _invoke_ectrans_synthesis(_ectrans, chunk, pl, ntrunc, work_dtype)
         out_buf[...] = out_chunk.reshape(out_buf.shape)
         return out_buf
     chunk_c = _ensure_work_contiguous(chunk, work_dtype)
-    try:
-        into_fn(chunk_c, pl, int(ntrunc), out_buf)
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during spectral synthesis"
-        ) from exc
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
+    _call_ectrans_tracked(
+        into_fn,
+        chunk_c,
+        pl,
+        int(ntrunc),
+        out_buf,
+        err_msg="native FULLPOS/ECTRANS backend failed during spectral synthesis",
+    )
     return out_buf
 
 
@@ -487,7 +503,6 @@ def _invoke_ectrans_vordiv_into(
     v_buf: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run native vorticity/divergence wind synthesis directly into ``(u_buf, v_buf)``."""
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
     into_fn = _resolve_spectral_native_fn(_ectrans, "vordiv_synthesis_into")
     if into_fn is None:
         u_chunk, v_chunk = _invoke_ectrans_vordiv(_ectrans, vor_chunk, div_chunk, pl, ntrunc, work_dtype)
@@ -496,16 +511,16 @@ def _invoke_ectrans_vordiv_into(
         return u_buf, v_buf
     vor_c = _ensure_work_contiguous(vor_chunk, work_dtype)
     div_c = _ensure_work_contiguous(div_chunk, work_dtype)
-    try:
-        into_fn(vor_c, div_c, pl, int(ntrunc), u_buf, v_buf)
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during wind synthesis"
-        ) from exc
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
+    _call_ectrans_tracked(
+        into_fn,
+        vor_c,
+        div_c,
+        pl,
+        int(ntrunc),
+        u_buf,
+        v_buf,
+        err_msg="native FULLPOS/ECTRANS backend failed during wind synthesis",
+    )
     return u_buf, v_buf
 
 
@@ -517,18 +532,14 @@ def _invoke_ectrans_synthesis(
     work_dtype: np.dtype[Any],
 ) -> np.ndarray:
     """Run one native scalar synthesis chunk with unified error/state tracking."""
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
     chunk_c = _ensure_work_contiguous(chunk, work_dtype)
-    try:
-        native = _ectrans.synthesis(chunk_c, pl, int(ntrunc))
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during spectral synthesis"
-        ) from exc
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
+    native = _call_ectrans_tracked(
+        _ectrans.synthesis,
+        chunk_c,
+        pl,
+        int(ntrunc),
+        err_msg="native FULLPOS/ECTRANS backend failed during spectral synthesis",
+    )
     out_arr = np.asarray(native, dtype=work_dtype)
     if out_arr.ndim > 2:
         out_arr = out_arr.reshape((out_arr.shape[0], -1))
@@ -544,19 +555,16 @@ def _invoke_ectrans_vordiv(
     work_dtype: np.dtype[Any],
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run one native vorticity/divergence wind synthesis chunk."""
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
     vor_c = _ensure_work_contiguous(vor_chunk, work_dtype)
     div_c = _ensure_work_contiguous(div_chunk, work_dtype)
-    try:
-        native = _ectrans.vordiv_synthesis(vor_c, div_c, pl, int(ntrunc))
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during wind synthesis"
-        ) from exc
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
+    native = _call_ectrans_tracked(
+        _ectrans.vordiv_synthesis,
+        vor_c,
+        div_c,
+        pl,
+        int(ntrunc),
+        err_msg="native FULLPOS/ECTRANS backend failed during wind synthesis",
+    )
     out = np.asarray(native, dtype=work_dtype)
     n_chunk = vor_c.shape[0]
     return out[:n_chunk], out[n_chunk:]
@@ -571,18 +579,15 @@ def _invoke_ectrans_regrid(
     work_dtype: np.dtype[Any],
 ) -> np.ndarray:
     """Run one native spectral regrid chunk returning a 2D ``float32`` array."""
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
     chunk_c = _ensure_work_contiguous(chunk, work_dtype)
-    try:
-        native = _ectrans.regrid(chunk_c, src_pl, tgt_pl, int(ntrunc))
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during spectral regridding"
-        ) from exc
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
+    native = _call_ectrans_tracked(
+        _ectrans.regrid,
+        chunk_c,
+        src_pl,
+        tgt_pl,
+        int(ntrunc),
+        err_msg="native FULLPOS/ECTRANS backend failed during spectral regridding",
+    )
     out_arr = np.asarray(native, dtype=np.float32)
     if out_arr.ndim > 2:
         out_arr = out_arr.reshape((out_arr.shape[0], -1))
@@ -597,18 +602,14 @@ def _invoke_ectrans_fit(
     work_dtype: np.dtype[Any],
 ) -> np.ndarray:
     """Run one native spectral forward fit chunk."""
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
     chunk_c = _ensure_work_contiguous(chunk, work_dtype)
-    try:
-        out_chunk = _ectrans.fit(chunk_c, pl, int(ntrunc))
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during spectral fitting"
-        ) from exc
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
+    out_chunk = _call_ectrans_tracked(
+        _ectrans.fit,
+        chunk_c,
+        pl,
+        int(ntrunc),
+        err_msg="native FULLPOS/ECTRANS backend failed during spectral fitting",
+    )
     return np.asarray(out_chunk, dtype=work_dtype)
 
 
@@ -883,7 +884,7 @@ def spectral_synthesis(
     with scoped_threads(num_threads):
         target_grid = _ensure_grid(grid)
         arr = np.asarray(coefficients)
-        moved, leading_shape, coeff_count = _normalize_spectral_axis(arr, axis)
+        moved, leading_shape, coeff_count, _ = _normalize_spectral_axis(arr, axis)
         ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
         work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
         moved_c = _ensure_work_contiguous(moved, work_dtype)
@@ -960,27 +961,9 @@ def spectral_fit_batch(
     ntrunc = _default_fit_ntrunc(source_grid, ntrunc)
     _validate_batch(values, source_grid, missing_policy=missing_policy)
     _ectrans = _import_native_backend()
-
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
     arr = np.asarray(values)
-    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
-    arr_c = arr if (arr.dtype == work_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=work_dtype)
-    try:
-        out = _ectrans.fit(
-            arr_c,
-            _native_pl(source_grid),
-            int(ntrunc),
-        )
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during spectral fitting"
-        ) from exc
-
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
-    return np.asarray(out, dtype=work_dtype)
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    return _invoke_ectrans_fit(_ectrans, arr, _native_pl(source_grid), int(ntrunc), work_dtype)
 
 
 def spectral_synthesis_batch(
@@ -1003,26 +986,10 @@ def spectral_synthesis_batch(
         raise ValueError("cannot synthesize an empty field batch")
     ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, arr.shape[1])
     _ectrans = _import_native_backend()
-
-    global _NATIVE_FAILURE, _NATIVE_LAST_OK
-    work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
-    arr_c = arr if (arr.dtype == work_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=work_dtype)
-    try:
-        out = _ectrans.synthesis(
-            arr_c,
-            _native_pl(target_grid),
-            int(ntrunc),
-        )
-    except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(
-            "native FULLPOS/ECTRANS backend failed during spectral synthesis"
-        ) from exc
-
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
-    out_arr = np.asarray(out, dtype=work_dtype)
+    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    out_arr = _invoke_ectrans_synthesis(
+        _ectrans, arr, _native_pl(target_grid), int(ntrunc), work_dtype
+    )
     if target_grid.is_reduced:
         return out_arr
     return out_arr.reshape((arr.shape[0], target_grid.nlat, target_grid.work_nlon))
@@ -1209,6 +1176,47 @@ def spectral_synthesis_chunks(
     return out
 
 
+def _resolve_iter_slab_plan(
+    target_grid: GaussianGrid,
+    *,
+    leading_shape: tuple[int, ...],
+    coeff_count: int,
+    ntrunc: int | None,
+    work_dtype: np.dtype[Any],
+    chunk_size: int | Literal["auto"] | None,
+    bottom_up: bool,
+    op_name: str,
+    n_active_fields: int,
+) -> tuple[Any, np.ndarray, int, tuple[int, ...], tuple[int, ...], list[tuple[int, int]], int]:
+    resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
+    _ectrans = _import_native_backend()
+    pl = _native_pl(target_grid)
+    target_shape = _horizontal_shape(target_grid)
+    nlev = leading_shape[0] if leading_shape else 1
+    inner_leading = leading_shape[1:]
+    inner_planes = math.prod(inner_leading) if inner_leading else 1
+    op_profile = _spectral_operator_cost_profile(
+        _ectrans,
+        target_grid,
+        pl,
+        resolved_ntrunc,
+        name=op_name,
+        n_active_fields=n_active_fields,
+        inner_planes=inner_planes,
+    )
+    eff_chunk_size = resolve_slab_chunk_size(
+        nlev,
+        inner_planes * target_grid.size,
+        work_dtype.itemsize,
+        n_active_fields=n_active_fields,
+        chunk_size=chunk_size,
+        operator=op_profile,
+    )
+    ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
+    max_k = max((k_stop - k_start for k_start, k_stop in ranges), default=1)
+    return _ectrans, pl, resolved_ntrunc, target_shape, inner_leading, ranges, max_k
+
+
 def iter_spectral_synthesis_slabs(
     coefficients: np.ndarray,
     *,
@@ -1231,39 +1239,25 @@ def iter_spectral_synthesis_slabs(
     """
     target_grid = _ensure_grid(grid)
     arr = np.asarray(coefficients)
-    moved, leading_shape, coeff_count = _normalize_spectral_axis(arr, axis)
+    moved, leading_shape, coeff_count, _ = _normalize_spectral_axis(arr, axis)
     if 0 in moved.shape:
         raise ValueError("cannot synthesize an empty coefficient batch")
 
-    resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
-    _ectrans = _import_native_backend()
-    pl = _native_pl(target_grid)
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    target_shape = _horizontal_shape(target_grid)
-    nlev = leading_shape[0] if leading_shape else 1
-    inner_leading = leading_shape[1:]
-    inner_planes = math.prod(inner_leading) if inner_leading else 1
-    ncol_per_slab_level = inner_planes * target_grid.size
-    op_profile = _spectral_operator_cost_profile(
-        _ectrans,
-        target_grid,
-        pl,
-        resolved_ntrunc,
-        name="iter_spectral_synthesis_slabs",
-        n_active_fields=1,
-        inner_planes=inner_planes,
+    _ectrans, pl, resolved_ntrunc, target_shape, inner_leading, ranges, max_k = (
+        _resolve_iter_slab_plan(
+            target_grid,
+            leading_shape=leading_shape,
+            coeff_count=coeff_count,
+            ntrunc=ntrunc,
+            work_dtype=work_dtype,
+            chunk_size=chunk_size,
+            bottom_up=bottom_up,
+            op_name="iter_spectral_synthesis_slabs",
+            n_active_fields=1,
+        )
     )
-    eff_chunk_size = resolve_slab_chunk_size(
-        nlev,
-        ncol_per_slab_level,
-        work_dtype.itemsize,
-        n_active_fields=1,
-        chunk_size=chunk_size,
-        operator=op_profile,
-    )
-    ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
     use_buf = bool(reuse_buffer or out is not None)
-    max_k = max((k_stop - k_start for k_start, k_stop in ranges), default=1)
     shared_buf = (
         _prepare_spectral_slab_buffer(
             out,
@@ -1341,42 +1335,28 @@ def iter_spectral_wind_synthesis_slabs(
     div = np.asarray(divergence)
     if vor.shape != div.shape:
         raise ValueError("vorticity and divergence must have the same shape")
-    vor_moved, leading_shape, coeff_count = _normalize_spectral_axis(vor, axis)
-    div_moved, _, _ = _normalize_spectral_axis(div, axis)
+    vor_moved, leading_shape, coeff_count, _ = _normalize_spectral_axis(vor, axis)
+    div_moved, _, _, _ = _normalize_spectral_axis(div, axis)
     if 0 in vor_moved.shape:
         raise ValueError("cannot synthesize an empty vorticity/divergence batch")
 
-    resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
-    _ectrans = _import_native_backend()
-    pl = _native_pl(target_grid)
     work_dtype = np.dtype(
         np.float32 if (vor.dtype == np.float32 and div.dtype == np.float32) else np.float64
     )
-    target_shape = _horizontal_shape(target_grid)
-    nlev = leading_shape[0] if leading_shape else 1
-    inner_leading = leading_shape[1:]
-    inner_planes = math.prod(inner_leading) if inner_leading else 1
-    ncol_per_slab_level = inner_planes * target_grid.size
-    op_profile = _spectral_operator_cost_profile(
-        _ectrans,
-        target_grid,
-        pl,
-        resolved_ntrunc,
-        name="iter_spectral_wind_synthesis_slabs",
-        n_active_fields=2,
-        inner_planes=inner_planes,
+    _ectrans, pl, resolved_ntrunc, target_shape, inner_leading, ranges, max_k = (
+        _resolve_iter_slab_plan(
+            target_grid,
+            leading_shape=leading_shape,
+            coeff_count=coeff_count,
+            ntrunc=ntrunc,
+            work_dtype=work_dtype,
+            chunk_size=chunk_size,
+            bottom_up=bottom_up,
+            op_name="iter_spectral_wind_synthesis_slabs",
+            n_active_fields=2,
+        )
     )
-    eff_chunk_size = resolve_slab_chunk_size(
-        nlev,
-        ncol_per_slab_level,
-        work_dtype.itemsize,
-        n_active_fields=2,
-        chunk_size=chunk_size,
-        operator=op_profile,
-    )
-    ranges = _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up)
     use_buf = bool(reuse_buffer or out is not None)
-    max_k = max((k_stop - k_start for k_start, k_stop in ranges), default=1)
     u_out_arg: np.ndarray | None = None
     v_out_arg: np.ndarray | None = None
     if out is not None:
@@ -1776,21 +1756,14 @@ def _prepare_spectral_pair(
     div_arr = np.asarray(v_or_div)
     if vor_arr.ndim == 0 or vor_arr.shape != div_arr.shape:
         raise ValueError("spectral vorticity and divergence must have identical non-scalar shapes")
-    if isinstance(axis, tuple):
-        raise ValueError("spectral axis must be an integer")
-    coeff_axis = int(axis) + vor_arr.ndim if int(axis) < 0 else int(axis)
-    if coeff_axis < 0 or coeff_axis >= vor_arr.ndim:
-        raise ValueError("axis is out of bounds")
-    nspec2 = vor_arr.shape[coeff_axis]
+    vor_moved, leading_shape, nspec2, coeff_axis = _normalize_spectral_axis(vor_arr, axis)
+    div_moved, _, _, _ = _normalize_spectral_axis(div_arr, axis)
     resolved_ntrunc = _default_coefficient_ntrunc(ntrunc, nspec2)
     work_dtype = (
         np.dtype(np.float32)
         if (vor_arr.dtype == np.float32 and div_arr.dtype == np.float32)
         else np.dtype(np.float64)
     )
-    vor_moved = vor_arr if coeff_axis == vor_arr.ndim - 1 else np.moveaxis(vor_arr, coeff_axis, -1)
-    div_moved = div_arr if coeff_axis == div_arr.ndim - 1 else np.moveaxis(div_arr, coeff_axis, -1)
-    leading_shape = vor_moved.shape[:-1]
     return vor_moved, div_moved, coeff_axis, leading_shape, nspec2, resolved_ntrunc, work_dtype
 
 
@@ -2130,18 +2103,10 @@ def spectral_norms(
     for wind KE), and ``zero_below_eps=True`` clamps sub-``1e-14`` noise.
     """
     arr = np.asarray(coefficients)
-    if arr.ndim == 0:
-        raise ValueError("coefficients must have at least one dimension")
-    coeff_axis = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
-    if coeff_axis < 0 or coeff_axis >= arr.ndim:
-        raise ValueError("axis is out of bounds")
-    nspec2 = arr.shape[coeff_axis]
+    moved, leading_shape, nspec2, _ = _normalize_spectral_axis(arr, axis)
     resolved_ntrunc = _default_coefficient_ntrunc(ntrunc, nspec2)
     metric_arg = None if metric is None else np.ascontiguousarray(metric, dtype=np.float64)
     backend = _import_helmholtz_backend()
-
-    moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
-    leading_shape = moved.shape[:-1]
     work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
 
     if arr.ndim == 1:
@@ -2196,6 +2161,20 @@ def spectral_norms(
         "energy_by_n": raw_merged["energy_by_n"].reshape(leading_shape + (stride,)),
         "rms_by_n": raw_merged["rms_by_n"].reshape(leading_shape + (stride,)),
         "energy_by_m": raw_merged["energy_by_m"].reshape(leading_shape + (stride,)),
+    }
+
+
+def _format_ke_spectrum(
+    raw_merged: dict[str, np.ndarray],
+    leading_shape: tuple[int, ...],
+    resolved_ntrunc: int,
+) -> dict[str, np.ndarray]:
+    out_shape = leading_shape + (resolved_ntrunc + 1,)
+    return {
+        "wavenumber": raw_merged["wavenumber"],
+        "total": raw_merged["total"].reshape(out_shape),
+        "rotational": raw_merged["rotational"].reshape(out_shape),
+        "divergent": raw_merged["divergent"].reshape(out_shape),
     }
 
 
@@ -2269,14 +2248,7 @@ def kinetic_energy_spectrum(
                 ).items()
             },
         )
-        stride = resolved_ntrunc + 1
-        out_shape = leading_shape + (stride,)
-        return {
-            "wavenumber": raw_merged["wavenumber"],
-            "total": raw_merged["total"].reshape(out_shape),
-            "rotational": raw_merged["rotational"].reshape(out_shape),
-            "divergent": raw_merged["divergent"].reshape(out_shape),
-        }
+        return _format_ke_spectrum(raw_merged, leading_shape, resolved_ntrunc)
 
     raw_merged, leading_shape, _inv_perm, _grid, resolved_ntrunc, _dtype = _run_wind_pair_kernel(
         u_or_vor,
@@ -2299,14 +2271,7 @@ def kinetic_energy_spectrum(
             ).items()
         },
     )
-    stride = resolved_ntrunc + 1
-    out_shape = leading_shape + (stride,)
-    return {
-        "wavenumber": raw_merged["wavenumber"],
-        "total": raw_merged["total"].reshape(out_shape),
-        "rotational": raw_merged["rotational"].reshape(out_shape),
-        "divergent": raw_merged["divergent"].reshape(out_shape),
-    }
+    return _format_ke_spectrum(raw_merged, leading_shape, resolved_ntrunc)
 
 
 # ---------------------------------------------------------------------------
@@ -3412,6 +3377,85 @@ class LamSpectralTransform:
             return tuple(np.asarray(item, dtype=work_dtype).reshape(out_shape) for item in res)
         return np.asarray(res, dtype=work_dtype).reshape(out_shape)
 
+    @staticmethod
+    def _prepare_ci_da(
+        da: Any,
+        dims: tuple[str, str] | None,
+    ) -> tuple[Any, tuple[str, ...], tuple[str, ...]]:
+        from .lam_ezone import _detect_spatial_dims
+
+        y_dim, x_dim = _detect_spatial_dims(da, dims=dims, attrs_hint=False)
+        orig_dims = tuple(da.dims)
+        lead_dims = tuple(d for d in orig_dims if d not in (y_dim, x_dim))
+        ordered_dims = lead_dims + (y_dim, x_dim)
+        da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
+        return da_ord, orig_dims, ordered_dims
+
+    @staticmethod
+    def _wrap_ci_da(
+        data: Any,
+        *,
+        da_ord: Any,
+        ordered_dims: tuple[str, ...],
+        orig_dims: tuple[str, ...],
+        name: Any,
+        attrs: dict[str, Any],
+    ) -> Any:
+        from ._xarray_compat import import_xarray
+
+        xr = import_xarray()
+        out_da = xr.DataArray(data, dims=ordered_dims, coords=da_ord.coords, name=name, attrs=attrs)
+        return out_da if ordered_dims == orig_dims else out_da.transpose(*orig_dims)
+
+    def _map_ci_lazy(
+        self,
+        arrays: tuple[Any, ...],
+        *,
+        chunk_size: int | Literal["auto"] | None,
+        op_name: str,
+        n_active_fields: int,
+        err_msg: str,
+        blk_fn: Callable[..., np.ndarray],
+        n_outputs: int,
+    ) -> Any:
+        import dask.array as dask_da
+
+        if len(arrays) == 1:
+            d0 = arrays[0]
+            if d0.ndim < 2:
+                raise ValueError(err_msg)
+            d_in, out_dtype = self._rechunk_ci(
+                d0, chunk_size=chunk_size, op_name=op_name, n_active_fields=n_active_fields
+            )
+            map_args: tuple[Any, ...] = (d_in,)
+        else:
+            u_d_in = arrays[0] if is_dask_array(arrays[0]) else dask_da.from_array(np.asarray(arrays[0]))
+            v_d_in = arrays[1] if is_dask_array(arrays[1]) else dask_da.from_array(np.asarray(arrays[1]))
+            if u_d_in.ndim < 2 or u_d_in.shape != v_d_in.shape:
+                raise ValueError(err_msg)
+            d_in, u_dt = self._rechunk_ci(
+                u_d_in, chunk_size=chunk_size, op_name=op_name, n_active_fields=n_active_fields
+            )
+            v_d = v_d_in.rechunk(d_in.chunks)
+            out_dtype = (
+                np.dtype(np.float32) if (u_dt == np.float32 and v_d.dtype == np.float32) else np.dtype(np.float64)
+            )
+            map_args = (d_in, v_d)
+
+        if n_outputs == 1:
+            return dask_da.map_blocks(
+                blk_fn, d_in, chunks=d_in.chunks, dtype=out_dtype, meta=np.empty((), dtype=out_dtype)
+            )
+        stacked = dask_da.map_blocks(
+            blk_fn,
+            *map_args,
+            new_axis=0,
+            chunks=((n_outputs,), *d_in.chunks),
+            dtype=out_dtype,
+            meta=np.empty((), dtype=out_dtype),
+        )
+        return tuple(stacked[idx] for idx in range(n_outputs))
+
     def filter_ci(
         self,
         values,
@@ -3434,21 +3478,15 @@ class LamSpectralTransform:
         planner leading-chunk sizing), and ``xarray.DataArray`` (preserving
         dimension order, coordinates, and appending CF ``history``).
         """
-        from ._xarray_compat import import_xarray, is_dataarray
-        from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
+        from ._xarray_compat import is_dataarray
+        from .lam_ezone import lam_crop_ci_domain, lam_extend_ezone
         from .metadata import append_history
 
         use_method = self.ezone_method if method is None else method
         use_scale = self.boyd_scale if boyd_scale is None else boyd_scale
 
         if is_dataarray(values):
-            xr = import_xarray()
-            da = values
-            y_dim, x_dim = _detect_spatial_dims(da, dims=dims, attrs_hint=False)
-            orig_dims = tuple(da.dims)
-            lead_dims = tuple(d for d in orig_dims if d not in (y_dim, x_dim))
-            ordered_dims = lead_dims + (y_dim, x_dim)
-            da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
+            da_ord, orig_dims, ordered_dims = self._prepare_ci_da(values, dims)
             ci_out = self.filter_ci(
                 da_ord.data,
                 kind=kind,
@@ -3463,29 +3501,22 @@ class LamSpectralTransform:
                 num_threads=num_threads,
             )
             attrs = append_history(
-                da.attrs,
+                values.attrs,
                 f"fullpos LamSpectralTransform.filter_ci kind={kind} ezone={use_method}",
             )
-            out_da = xr.DataArray(
-                ci_out,
-                dims=ordered_dims,
-                coords=da_ord.coords,
-                name=da.name,
-                attrs=attrs,
+            return self._wrap_ci_da(
+                ci_out, da_ord=da_ord, ordered_dims=ordered_dims, orig_dims=orig_dims, name=values.name, attrs=attrs
             )
-            return out_da if ordered_dims == orig_dims else out_da.transpose(*orig_dims)
 
         if is_dask_array(values):
-            import dask.array as dask_da
-
-            if values.ndim < 2:
-                raise ValueError("filter_ci expects at least a 2D array (..., ny, nx)")
-            d_in, out_dtype = self._rechunk_ci(
-                values, chunk_size=chunk_size, op_name="lam_filter_ci", n_active_fields=3
-            )
-
-            def _filter_ci_blk(blk: np.ndarray) -> np.ndarray:
-                return self.filter_ci(
+            return self._map_ci_lazy(
+                (values,),
+                chunk_size=chunk_size,
+                op_name="lam_filter_ci",
+                n_active_fields=3,
+                err_msg="filter_ci expects at least a 2D array (..., ny, nx)",
+                n_outputs=1,
+                blk_fn=lambda blk: self.filter_ci(
                     np.asarray(blk),
                     kind=kind,
                     cutoff=cutoff,
@@ -3497,14 +3528,7 @@ class LamSpectralTransform:
                     boyd_scale=use_scale,
                     chunk_size=chunk_size,
                     num_threads=num_threads,
-                )
-
-            return dask_da.map_blocks(
-                _filter_ci_blk,
-                d_in,
-                chunks=d_in.chunks,
-                dtype=out_dtype,
-                meta=np.empty((), dtype=out_dtype),
+                ),
             )
 
         arr = np.asarray(values)
@@ -3559,21 +3583,15 @@ class LamSpectralTransform:
         ``xarray.DataArray`` inputs using the same E-zone and coordinate-preservation
         contract as :meth:`filter_ci`.
         """
-        from ._xarray_compat import import_xarray, is_dataarray
-        from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
+        from ._xarray_compat import is_dataarray
+        from .lam_ezone import lam_crop_ci_domain, lam_extend_ezone
         from .metadata import append_history
 
         use_method = self.ezone_method if method is None else method
         use_scale = self.boyd_scale if boyd_scale is None else boyd_scale
 
         if is_dataarray(values):
-            xr = import_xarray()
-            da = values
-            y_dim, x_dim = _detect_spatial_dims(da, dims=dims, attrs_hint=False)
-            orig_dims = tuple(da.dims)
-            lead_dims = tuple(d for d in orig_dims if d not in (y_dim, x_dim))
-            ordered_dims = lead_dims + (y_dim, x_dim)
-            da_ord = da if ordered_dims == orig_dims else da.transpose(*ordered_dims)
+            da_ord, orig_dims, ordered_dims = self._prepare_ci_da(values, dims)
             dx_ci, dy_ci = self.derivatives_ci(
                 da_ord.data,
                 method=use_method,
@@ -3582,56 +3600,47 @@ class LamSpectralTransform:
                 num_threads=num_threads,
             )
             attrs = append_history(
-                da.attrs,
+                values.attrs,
                 f"fullpos LamSpectralTransform.derivatives_ci ezone={use_method}",
             )
-            out_dx = xr.DataArray(
-                dx_ci,
-                dims=ordered_dims,
-                coords=da_ord.coords,
-                name=None if da.name is None else f"d{da.name}_dx",
-                attrs=attrs,
+            return (
+                self._wrap_ci_da(
+                    dx_ci,
+                    da_ord=da_ord,
+                    ordered_dims=ordered_dims,
+                    orig_dims=orig_dims,
+                    name=None if values.name is None else f"d{values.name}_dx",
+                    attrs=attrs,
+                ),
+                self._wrap_ci_da(
+                    dy_ci,
+                    da_ord=da_ord,
+                    ordered_dims=ordered_dims,
+                    orig_dims=orig_dims,
+                    name=None if values.name is None else f"d{values.name}_dy",
+                    attrs=attrs,
+                ),
             )
-            out_dy = xr.DataArray(
-                dy_ci,
-                dims=ordered_dims,
-                coords=da_ord.coords,
-                name=None if da.name is None else f"d{da.name}_dy",
-                attrs=attrs,
-            )
-            if ordered_dims != orig_dims:
-                out_dx = out_dx.transpose(*orig_dims)
-                out_dy = out_dy.transpose(*orig_dims)
-            return out_dx, out_dy
 
         if is_dask_array(values):
-            import dask.array as dask_da
-
-            if values.ndim < 2:
-                raise ValueError("derivatives_ci expects at least a 2D array (..., ny, nx)")
-            d_in, out_dtype = self._rechunk_ci(
-                values, chunk_size=chunk_size, op_name="lam_derivatives_ci", n_active_fields=4
+            return self._map_ci_lazy(
+                (values,),
+                chunk_size=chunk_size,
+                op_name="lam_derivatives_ci",
+                n_active_fields=4,
+                err_msg="derivatives_ci expects at least a 2D array (..., ny, nx)",
+                n_outputs=2,
+                blk_fn=lambda blk: np.stack(
+                    self.derivatives_ci(
+                        np.asarray(blk),
+                        method=use_method,
+                        boyd_scale=use_scale,
+                        chunk_size=chunk_size,
+                        num_threads=num_threads,
+                    ),
+                    axis=0,
+                ),
             )
-
-            def _deriv_ci_blk(blk: np.ndarray) -> np.ndarray:
-                dx_b, dy_b = self.derivatives_ci(
-                    np.asarray(blk),
-                    method=use_method,
-                    boyd_scale=use_scale,
-                    chunk_size=chunk_size,
-                    num_threads=num_threads,
-                )
-                return np.stack([dx_b, dy_b], axis=0)
-
-            stacked = dask_da.map_blocks(
-                _deriv_ci_blk,
-                d_in,
-                new_axis=0,
-                chunks=((2,), *d_in.chunks),
-                dtype=out_dtype,
-                meta=np.empty((), dtype=out_dtype),
-            )
-            return stacked[0], stacked[1]
 
         arr = np.asarray(values)
         if arr.ndim < 2:
@@ -3682,8 +3691,8 @@ class LamSpectralTransform:
         domain using positive-cyclonic Cartesian vorticity; for ``xarray.DataArray``
         inputs, sets CF ``units="s-1"`` and ``standard_name`` attributes alongside ``history``.
         """
-        from ._xarray_compat import import_xarray, is_dataarray
-        from .lam_ezone import _detect_spatial_dims, lam_crop_ci_domain, lam_extend_ezone
+        from ._xarray_compat import is_dataarray
+        from .lam_ezone import lam_crop_ci_domain, lam_extend_ezone
         from .metadata import append_history
 
         use_method = self.ezone_method if method is None else method
@@ -3692,14 +3701,9 @@ class LamSpectralTransform:
         if is_dataarray(u) or is_dataarray(v):
             if not (is_dataarray(u) and is_dataarray(v)):
                 raise ValueError("u and v must both be xarray.DataArray or both be NumPy arrays")
-            xr = import_xarray()
-            y_dim, x_dim = _detect_spatial_dims(u, dims=dims, attrs_hint=False)
-            orig_dims = tuple(u.dims)
+            u_ord, orig_dims, ordered_dims = self._prepare_ci_da(u, dims)
             if tuple(v.dims) != orig_dims or u.shape != v.shape:
                 raise ValueError("u and v DataArrays must have identical dims and shape")
-            lead_dims = tuple(d for d in orig_dims if d not in (y_dim, x_dim))
-            ordered_dims = lead_dims + (y_dim, x_dim)
-            u_ord = u if ordered_dims == orig_dims else u.transpose(*ordered_dims)
             v_ord = v if ordered_dims == orig_dims else v.transpose(*ordered_dims)
             vor_ci, div_ci = self.vordiv_ci(
                 u_ord.data,
@@ -3713,63 +3717,45 @@ class LamSpectralTransform:
                 u.attrs,
                 f"fullpos LamSpectralTransform.vordiv_ci ezone={use_method}",
             )
-            vor_da = xr.DataArray(
-                vor_ci,
-                dims=ordered_dims,
-                coords=u_ord.coords,
-                name="vorticity",
-                attrs={**base_attrs, "units": "s-1", "standard_name": "atmosphere_relative_vorticity"},
+            return (
+                self._wrap_ci_da(
+                    vor_ci,
+                    da_ord=u_ord,
+                    ordered_dims=ordered_dims,
+                    orig_dims=orig_dims,
+                    name="vorticity",
+                    attrs={**base_attrs, "units": "s-1", "standard_name": "atmosphere_relative_vorticity"},
+                ),
+                self._wrap_ci_da(
+                    div_ci,
+                    da_ord=u_ord,
+                    ordered_dims=ordered_dims,
+                    orig_dims=orig_dims,
+                    name="divergence",
+                    attrs={**base_attrs, "units": "s-1", "standard_name": "divergence_of_wind"},
+                ),
             )
-            div_da = xr.DataArray(
-                div_ci,
-                dims=ordered_dims,
-                coords=u_ord.coords,
-                name="divergence",
-                attrs={**base_attrs, "units": "s-1", "standard_name": "divergence_of_wind"},
-            )
-            if ordered_dims != orig_dims:
-                vor_da = vor_da.transpose(*orig_dims)
-                div_da = div_da.transpose(*orig_dims)
-            return vor_da, div_da
 
         if is_dask_array(u) or is_dask_array(v):
-            import dask.array as dask_da
-
-            u_d_in = u if is_dask_array(u) else dask_da.from_array(np.asarray(u))
-            v_d_in = v if is_dask_array(v) else dask_da.from_array(np.asarray(v))
-            if u_d_in.ndim < 2 or u_d_in.shape != v_d_in.shape:
-                raise ValueError("vordiv_ci expects u and v with identical >=2D shapes (..., ny, nx)")
-            u_d, u_dt = self._rechunk_ci(
-                u_d_in, chunk_size=chunk_size, op_name="lam_vordiv_ci", n_active_fields=8
+            return self._map_ci_lazy(
+                (u, v),
+                chunk_size=chunk_size,
+                op_name="lam_vordiv_ci",
+                n_active_fields=8,
+                err_msg="vordiv_ci expects u and v with identical >=2D shapes (..., ny, nx)",
+                n_outputs=2,
+                blk_fn=lambda ub, vb: np.stack(
+                    self.vordiv_ci(
+                        np.asarray(ub),
+                        np.asarray(vb),
+                        method=use_method,
+                        boyd_scale=use_scale,
+                        chunk_size=chunk_size,
+                        num_threads=num_threads,
+                    ),
+                    axis=0,
+                ),
             )
-            v_d = v_d_in.rechunk(u_d.chunks)
-            out_dtype = (
-                np.dtype(np.float32)
-                if (u_dt == np.float32 and v_d.dtype == np.float32)
-                else np.dtype(np.float64)
-            )
-
-            def _vordiv_ci_blk(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
-                vor_b, div_b = self.vordiv_ci(
-                    np.asarray(ub),
-                    np.asarray(vb),
-                    method=use_method,
-                    boyd_scale=use_scale,
-                    chunk_size=chunk_size,
-                    num_threads=num_threads,
-                )
-                return np.stack([vor_b, div_b], axis=0)
-
-            stacked = dask_da.map_blocks(
-                _vordiv_ci_blk,
-                u_d,
-                v_d,
-                new_axis=0,
-                chunks=((2,), *u_d.chunks),
-                dtype=out_dtype,
-                meta=np.empty((), dtype=out_dtype),
-            )
-            return stacked[0], stacked[1]
 
         u_arr = np.asarray(u)
         v_arr = np.asarray(v)
@@ -3844,14 +3830,8 @@ def healpix_synthesis(
     """
     hp = _resolve_healpix_grid(target_grid)
     arr = np.asarray(coefficients)
-    if arr.ndim == 0:
-        raise ValueError("coefficients must have at least one dimension")
-    ax = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
-    if ax < 0 or ax >= arr.ndim:
-        raise ValueError("axis is out of bounds")
-    moved = np.moveaxis(arr, ax, -1) if ax != arr.ndim - 1 else arr
+    moved, lead_shape, nspec2, ax = _normalize_spectral_axis(arr, axis)
     work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
-    lead_shape, nspec2 = moved.shape[:-1], moved.shape[-1]
     trunc = _default_coefficient_ntrunc(ntrunc, nspec2)
     nfield = math.prod(lead_shape) if lead_shape else 1
     backend = _import_helmholtz_backend()
@@ -3905,17 +3885,13 @@ def healpix_vordiv_synthesis(
     div_arr = np.asarray(divergence)
     if vor_arr.shape != div_arr.shape or vor_arr.ndim == 0:
         raise ValueError("vorticity and divergence must have identical >=1D shapes")
-    ax = int(axis) + vor_arr.ndim if int(axis) < 0 else int(axis)
-    if ax < 0 or ax >= vor_arr.ndim:
-        raise ValueError("axis is out of bounds")
-    vor_m = np.moveaxis(vor_arr, ax, -1) if ax != vor_arr.ndim - 1 else vor_arr
-    div_m = np.moveaxis(div_arr, ax, -1) if ax != div_arr.ndim - 1 else div_arr
+    vor_m, lead_shape, nspec2, ax = _normalize_spectral_axis(vor_arr, axis)
+    div_m, _, _, _ = _normalize_spectral_axis(div_arr, axis)
     work_dtype = (
         np.dtype(np.float32)
         if vor_m.dtype == np.float32 and div_m.dtype == np.float32
         else np.dtype(np.float64)
     )
-    lead_shape, nspec2 = vor_m.shape[:-1], vor_m.shape[-1]
     trunc = _default_coefficient_ntrunc(ntrunc, nspec2)
     nfield = 1 if not lead_shape else math.prod(lead_shape)
     backend = _import_helmholtz_backend()
@@ -3980,14 +3956,8 @@ def healpix_fit(
     """
     hp = _resolve_healpix_grid(source_grid)
     arr = np.asarray(values)
-    if arr.ndim == 0:
-        raise ValueError("values must have at least one dimension")
-    ax = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
-    if ax < 0 or ax >= arr.ndim:
-        raise ValueError("axis is out of bounds")
-    moved = np.moveaxis(arr, ax, -1) if ax != arr.ndim - 1 else arr
+    moved, lead_shape, npix, ax = _normalize_spectral_axis(arr, axis, label="values")
     work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
-    lead_shape, npix = moved.shape[:-1], moved.shape[-1]
     if npix != hp.npoints:
         raise ValueError(f"values axis length {npix} does not match {hp.name} npix {hp.npoints}")
     trunc = 2 * hp.nside if ntrunc is None else int(ntrunc)

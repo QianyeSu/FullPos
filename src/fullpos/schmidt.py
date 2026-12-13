@@ -44,14 +44,16 @@ from ._resource_budget import (
     scoped_threads,
 )
 from ._spectral_common import (
+    _default_fit_ntrunc,
     _ensure_grid as _ensure_spectral_grid,
     _infer_ntrunc_from_nspec2,
+    _max_gaussian_ntrunc,
     _normalize_missing_policy,
 )
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from .grids import GaussianGrid
 from .metadata import append_history
-from .native import add_native_runtime_dir
+from .native import load_native_fn
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -75,15 +77,23 @@ _PREFERRED_2D_DIMS: tuple[tuple[str, str], ...] = (
 
 _PREFERRED_1D_DIMS: tuple[str, ...] = ("values", "point", "cell", "ncells")
 
+_LAT_ATTRS: dict[str, str] = {
+    "units": "degrees_north",
+    "standard_name": "latitude",
+    "long_name": "latitude",
+}
+_LON_ATTRS: dict[str, str] = {
+    "units": "degrees_east",
+    "standard_name": "longitude",
+    "long_name": "longitude",
+}
+
 
 def _load_native_fn(name: str):
     cached = _NATIVE_FN_CACHE.get(name)
     if cached is not None:
         return cached
-    add_native_runtime_dir()
-    from . import _fullpos_rs
-
-    fn = getattr(_fullpos_rs, name)
+    fn = load_native_fn(name)
     _NATIVE_FN_CACHE[name] = fn
     return fn
 
@@ -267,6 +277,76 @@ def _resolve_schmidt_chunk_size(
     return resolved
 
 
+def _resolve_view_chunk_size(
+    moved: Any,
+    *others: Any,
+    ncol: int,
+    work_dtype: np.dtype,
+    hndim: int,
+    n_active_fields: int,
+    chunk_size: int | Literal["auto"] | None,
+    operator: OperatorCostProfile,
+    is_dask: bool,
+    leading_shape: tuple[int, ...],
+) -> int:
+    nfields = math.prod(leading_shape) if leading_shape else 1
+    storage_chunk = (
+        int(max(moved.chunks[0])) if (is_dask and moved.ndim == hndim + 1) else None
+    )
+    arrays = (moved, *others)
+    already_contiguous = not is_dask and all(
+        a.dtype == work_dtype and a.flags.c_contiguous for a in arrays
+    )
+    return _resolve_schmidt_chunk_size(
+        nfields,
+        ncol,
+        work_dtype.itemsize,
+        n_active_fields=n_active_fields,
+        chunk_size=chunk_size,
+        operator=operator,
+        storage_chunk_levels=storage_chunk,
+        already_contiguous=already_contiguous,
+    )
+
+
+def _resolve_regrid_ntrunc(
+    src_g: GaussianGrid,
+    tgt_g: GaussianGrid,
+    ntrunc: int | None,
+    *,
+    same_cfg: bool,
+) -> int:
+    if ntrunc is None:
+        return min(src_g.n - 1, tgt_g.n - 1) if same_cfg else (src_g.n - 1)
+    trunc = int(ntrunc)
+    src_max = _max_gaussian_ntrunc(src_g)
+    tgt_max = _max_gaussian_ntrunc(tgt_g)
+    max_allowed = min(src_max, tgt_max) if same_cfg else src_max
+    if trunc < 0 or trunc > max_allowed:
+        raise ValueError(f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}")
+    return trunc
+
+
+def _splice_replaced_dims(
+    src_dims: list[str],
+    orig_axes: tuple[int, ...],
+    new_dims: tuple[str, ...],
+) -> list[str]:
+    src_axes_set = set(orig_axes)
+    insert_at = min(orig_axes)
+    out_dims: list[str] = []
+    inserted = False
+    for idx, dname in enumerate(src_dims):
+        if idx == insert_at:
+            out_dims.extend(new_dims)
+            inserted = True
+        if idx not in src_axes_set:
+            out_dims.append(dname)
+    if not inserted:
+        out_dims.extend(new_dims)
+    return out_dims
+
+
 def _resolve_horizontal_use_axis(
     da: Any | None,
     grid: GaussianGrid,
@@ -369,6 +449,61 @@ def _extract_slab(
     return buf, scratch
 
 
+def _ensure_contiguous_2d(
+    arr: np.ndarray,
+    nfields: int,
+    cols: int,
+    work_dtype: np.dtype,
+) -> np.ndarray:
+    c = arr if (arr.dtype == work_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=work_dtype)
+    return c.reshape((nfields, cols))
+
+
+def _run_slabbed_fields(
+    inputs: tuple[np.ndarray, ...],
+    leading_shape: tuple[int, ...],
+    in_cols: int,
+    out_cols: int,
+    work_dtype: np.dtype,
+    eff_chunk: int,
+    num_threads: int | None,
+    missing_policy: str | None,
+    n_outputs: int,
+    kernel_fn: Callable[..., Any],
+) -> tuple[np.ndarray, ...]:
+    nfields = math.prod(leading_shape) if leading_shape else 1
+    out_shape = leading_shape + (out_cols,)
+    with scoped_threads(num_threads):
+        if nfields == 0:
+            return tuple(np.empty(out_shape, dtype=work_dtype) for _ in range(n_outputs))
+        if eff_chunk >= nfields or nfields <= 1:
+            flat_ins = tuple(_ensure_contiguous_2d(a, nfields, in_cols, work_dtype) for a in inputs)
+            if missing_policy is not None:
+                for arr_in in flat_ins:
+                    _check_missing(arr_in, missing_policy)
+            raw_outs = kernel_fn(*flat_ins)
+            outs = raw_outs if n_outputs > 1 else (raw_outs,)
+            return tuple(np.asarray(o, dtype=work_dtype).reshape(out_shape) for o in outs)
+
+        out_flats = tuple(np.empty((nfields, out_cols), dtype=work_dtype) for _ in range(n_outputs))
+        scratches: list[np.ndarray | None] = [None] * len(inputs)
+        for start, stop in _chunk_slices(nfields, eff_chunk):
+            slabs: list[np.ndarray] = []
+            for idx, arr in enumerate(inputs):
+                slab, scratches[idx] = _extract_slab(
+                    arr, leading_shape, in_cols, start, stop, work_dtype, scratches[idx]
+                )
+                if missing_policy is not None:
+                    _check_missing(slab, missing_policy)
+                slabs.append(slab)
+            raw_outs = kernel_fn(*slabs)
+            outs = raw_outs if n_outputs > 1 else (raw_outs,)
+            cnt = stop - start
+            for out_flat, out_c in zip(out_flats, outs, strict=True):
+                out_flat[start:stop] = np.asarray(out_c, dtype=work_dtype).reshape((cnt, out_cols))
+        return tuple(o.reshape(out_shape) for o in out_flats)
+
+
 def _run_slabbed_single(
     moved: np.ndarray,
     leading_shape: tuple[int, ...],
@@ -380,33 +515,18 @@ def _run_slabbed_single(
     missing_policy: str | None,
     kernel_fn: Callable[[np.ndarray], np.ndarray],
 ) -> np.ndarray:
-    nfields = math.prod(leading_shape) if leading_shape else 1
-    with scoped_threads(num_threads):
-        if nfields == 0:
-            return np.empty(leading_shape + (out_cols,), dtype=work_dtype)
-        if eff_chunk >= nfields or nfields <= 1:
-            flat_in = (
-                moved
-                if (moved.dtype == work_dtype and moved.flags.c_contiguous)
-                else np.ascontiguousarray(moved, dtype=work_dtype)
-            ).reshape((nfields, in_cols))
-            if missing_policy is not None:
-                _check_missing(flat_in, missing_policy)
-            out_flat = np.asarray(kernel_fn(flat_in), dtype=work_dtype)
-            return out_flat.reshape(leading_shape + (out_cols,))
-
-        out_flat = np.empty((nfields, out_cols), dtype=work_dtype)
-        scratch: np.ndarray | None = None
-        for start, stop in _chunk_slices(nfields, eff_chunk):
-            slab, scratch = _extract_slab(
-                moved, leading_shape, in_cols, start, stop, work_dtype, scratch
-            )
-            if missing_policy is not None:
-                _check_missing(slab, missing_policy)
-            out_flat[start:stop] = np.asarray(kernel_fn(slab), dtype=work_dtype).reshape(
-                (stop - start, out_cols)
-            )
-        return out_flat.reshape(leading_shape + (out_cols,))
+    return _run_slabbed_fields(
+        (moved,),
+        leading_shape,
+        in_cols,
+        out_cols,
+        work_dtype,
+        eff_chunk,
+        num_threads,
+        missing_policy,
+        1,
+        kernel_fn,
+    )[0]
 
 
 def _run_slabbed_pair(
@@ -421,51 +541,19 @@ def _run_slabbed_pair(
     missing_policy: str | None,
     kernel_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]],
 ) -> tuple[np.ndarray, np.ndarray]:
-    nfields = math.prod(leading_shape) if leading_shape else 1
-    with scoped_threads(num_threads):
-        if nfields == 0:
-            empty_shape = leading_shape + (out_cols,)
-            return np.empty(empty_shape, dtype=work_dtype), np.empty(empty_shape, dtype=work_dtype)
-        if eff_chunk >= nfields or nfields <= 1:
-            u_in = (
-                u_moved
-                if (u_moved.dtype == work_dtype and u_moved.flags.c_contiguous)
-                else np.ascontiguousarray(u_moved, dtype=work_dtype)
-            ).reshape((nfields, in_cols))
-            v_in = (
-                v_moved
-                if (v_moved.dtype == work_dtype and v_moved.flags.c_contiguous)
-                else np.ascontiguousarray(v_moved, dtype=work_dtype)
-            ).reshape((nfields, in_cols))
-            if missing_policy is not None:
-                _check_missing(u_in, missing_policy)
-                _check_missing(v_in, missing_policy)
-            uo, vo = kernel_fn(u_in, v_in)
-            return (
-                np.asarray(uo, dtype=work_dtype).reshape(leading_shape + (out_cols,)),
-                np.asarray(vo, dtype=work_dtype).reshape(leading_shape + (out_cols,)),
-            )
-
-        uo_flat = np.empty((nfields, out_cols), dtype=work_dtype)
-        vo_flat = np.empty((nfields, out_cols), dtype=work_dtype)
-        u_scratch: np.ndarray | None = None
-        v_scratch: np.ndarray | None = None
-        for start, stop in _chunk_slices(nfields, eff_chunk):
-            u_slab, u_scratch = _extract_slab(
-                u_moved, leading_shape, in_cols, start, stop, work_dtype, u_scratch
-            )
-            v_slab, v_scratch = _extract_slab(
-                v_moved, leading_shape, in_cols, start, stop, work_dtype, v_scratch
-            )
-            if missing_policy is not None:
-                _check_missing(u_slab, missing_policy)
-                _check_missing(v_slab, missing_policy)
-            uo_c, vo_c = kernel_fn(u_slab, v_slab)
-            cnt = stop - start
-            uo_flat[start:stop] = np.asarray(uo_c, dtype=work_dtype).reshape((cnt, out_cols))
-            vo_flat[start:stop] = np.asarray(vo_c, dtype=work_dtype).reshape((cnt, out_cols))
-        out_shape = leading_shape + (out_cols,)
-        return uo_flat.reshape(out_shape), vo_flat.reshape(out_shape)
+    uo, vo = _run_slabbed_fields(
+        (u_moved, v_moved),
+        leading_shape,
+        in_cols,
+        out_cols,
+        work_dtype,
+        eff_chunk,
+        num_threads,
+        missing_policy,
+        2,
+        kernel_fn,
+    )
+    return uo, vo
 
 
 def _rechunk_for_schmidt(d_in: Any, src_hndim: int, eff_chunk: int) -> Any:
@@ -554,17 +642,7 @@ def _build_schmidt_fit_da(
     leading_dims = [d for i, d in enumerate(src_dims) if i not in src_axes_set]
     coords = _leading_coords(da, leading_dims)
     out_arr = _move_horizontal_from_end(out_nd, (nspec2,), orig_axes, source_horizontal_ndim)
-    insert_at = min(orig_axes)
-    out_dims: list[str] = []
-    inserted = False
-    for idx, dname in enumerate(src_dims):
-        if idx == insert_at:
-            out_dims.append("spectral")
-            inserted = True
-        if idx not in src_axes_set:
-            out_dims.append(dname)
-    if not inserted:
-        out_dims.append("spectral")
+    out_dims = _splice_replaced_dims(src_dims, orig_axes, ("spectral",))
     attrs = dict(da.attrs)
     attrs["fullpos_grid"] = grid.name
     attrs["fullpos_ntrunc"] = trunc
@@ -624,30 +702,14 @@ def _build_schmidt_target_da(
             pdim = "values"
         target_dims = (pdim,)
         coords[pdim] = np.arange(target_grid.size, dtype=np.int64)
-        coords["latitude"] = (
-            (pdim,),
-            lat_geo,
-            {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
-        )
-        coords["longitude"] = (
-            (pdim,),
-            lon_geo,
-            {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
-        )
+        coords["latitude"] = ((pdim,), lat_geo, dict(_LAT_ATTRS))
+        coords["longitude"] = ((pdim,), lon_geo, dict(_LON_ATTRS))
     elif untilted:
         target_dims = ("latitude", "longitude")
         lat_1d = lat_geo.reshape(target_grid.nlat, target_grid.work_nlon)[:, 0].copy()
         lon_1d = lon_geo.reshape(target_grid.nlat, target_grid.work_nlon)[0, :].copy()
-        coords["latitude"] = (
-            ("latitude",),
-            lat_1d,
-            {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
-        )
-        coords["longitude"] = (
-            ("longitude",),
-            lon_1d,
-            {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
-        )
+        coords["latitude"] = (("latitude",), lat_1d, dict(_LAT_ATTRS))
+        coords["longitude"] = (("longitude",), lon_1d, dict(_LON_ATTRS))
     else:
         target_dims = ("y", "x")
         lat_comp = np.asarray(coords_native["lat_comp"], dtype=np.float64).reshape(
@@ -669,26 +731,16 @@ def _build_schmidt_target_da(
         coords["latitude"] = (
             ("y", "x"),
             lat_geo.reshape(target_grid.nlat, target_grid.work_nlon),
-            {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
+            dict(_LAT_ATTRS),
         )
         coords["longitude"] = (
             ("y", "x"),
             lon_geo.reshape(target_grid.nlat, target_grid.work_nlon),
-            {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
+            dict(_LON_ATTRS),
         )
 
     # Reconstruct dim list matching `_move_horizontal_from_end` ordering.
-    insert_at = min(orig_axes)
-    out_dims: list[str] = []
-    inserted = False
-    for idx, dname in enumerate(src_dims):
-        if idx == insert_at:
-            out_dims.extend(target_dims)
-            inserted = True
-        if idx not in src_axes_set:
-            out_dims.append(dname)
-    if not inserted:
-        out_dims.extend(target_dims)
+    out_dims = _splice_replaced_dims(src_dims, orig_axes, target_dims)
 
     attrs = {k: v for k, v in template.attrs.items() if k not in _SCHMIDT_ATTR_KEYS}
     attrs["fullpos_grid"] = target_grid.name
@@ -926,29 +978,19 @@ def schmidt_rotate_winds(
         work_dtype = (
             np.dtype(np.float32) if (u_dt == np.float32 and v_dt == np.float32) else np.dtype(np.float64)
         )
-        nfields = math.prod(u_lead) if u_lead else 1
-        storage_chunk = (
-            int(max(u_moved.chunks[0]))
-            if (u_is_dask and u_moved.ndim == len(u_hshape) + 1)
-            else None
-        )
-        eff_chunk = _resolve_schmidt_chunk_size(
-            nfields,
-            g.size,
-            work_dtype.itemsize,
+        eff_chunk = _resolve_view_chunk_size(
+            u_moved,
+            v_moved,
+            ncol=g.size,
+            work_dtype=work_dtype,
+            hndim=len(u_hshape),
             n_active_fields=2,
             chunk_size=chunk_size,
             operator=_schmidt_rotate_cost_profile(
                 g.size, work_dtype.itemsize, has_map_factor=bool(scale_by_map_factor)
             ),
-            storage_chunk_levels=storage_chunk,
-            already_contiguous=(
-                not (u_is_dask or v_is_dask)
-                and u_moved.dtype == work_dtype
-                and v_moved.dtype == work_dtype
-                and u_moved.flags.c_contiguous
-                and v_moved.flags.c_contiguous
-            ),
+            is_dask=(u_is_dask or v_is_dask),
+            leading_shape=u_lead,
         )
 
         if u_is_dask or v_is_dask:
@@ -1044,29 +1086,19 @@ def schmidt_rotate_winds(
         np.dtype(np.float32) if (u_obj.dtype == np.float32 and v_obj.dtype == np.float32) else np.dtype(np.float64)
     )
     u_lead = tuple(int(s) for s in u_obj.shape[: u_obj.ndim - pt_ndim])
-    nfields = math.prod(u_lead) if u_lead else 1
-    storage_chunk = (
-        int(max(u_obj.chunks[0]))
-        if (u_is_dask and u_obj.ndim == pt_ndim + 1)
-        else None
-    )
-    eff_chunk = _resolve_schmidt_chunk_size(
-        nfields,
-        ca.size,
-        work_dtype.itemsize,
+    eff_chunk = _resolve_view_chunk_size(
+        u_obj,
+        v_obj,
+        ncol=ca.size,
+        work_dtype=work_dtype,
+        hndim=pt_ndim,
         n_active_fields=2,
         chunk_size=chunk_size,
         operator=_schmidt_rotate_cost_profile(
             ca.size, work_dtype.itemsize, has_map_factor=bool(scale_by_map_factor)
         ),
-        storage_chunk_levels=storage_chunk,
-        already_contiguous=(
-            not (u_is_dask or v_is_dask)
-            and u_obj.dtype == work_dtype
-            and v_obj.dtype == work_dtype
-            and u_obj.flags.c_contiguous
-            and v_obj.flags.c_contiguous
-        ),
+        is_dask=(u_is_dask or v_is_dask),
+        leading_shape=u_lead,
     )
 
     if u_is_dask or v_is_dask:
@@ -1196,8 +1228,6 @@ def schmidt_spectral_fit(
     and records ``fullpos_schmidt_*`` and CF ``history`` attributes.
     """
     g = _ensure_grid(grid)
-    from .spectral import _default_fit_ntrunc
-
     c, lp, latp = _resolve_schmidt_from_attrs(values, rstret, lon_p, lat_p)
     trunc = _default_fit_ntrunc(g, ntrunc)
     nspec2 = (trunc + 1) * (trunc + 2)
@@ -1208,23 +1238,16 @@ def schmidt_spectral_fit(
     moved, leading_shape, orig_axes, work_dtype, hshape, da, is_dask = _prepare_grid_view(
         values, g, axis=axis
     )
-    nfields = math.prod(leading_shape) if leading_shape else 1
-    storage_chunk = (
-        int(max(moved.chunks[0]))
-        if (is_dask and moved.ndim == len(hshape) + 1)
-        else None
-    )
-    eff_chunk = _resolve_schmidt_chunk_size(
-        nfields,
-        g.size,
-        work_dtype.itemsize,
+    eff_chunk = _resolve_view_chunk_size(
+        moved,
+        ncol=g.size,
+        work_dtype=work_dtype,
+        hndim=len(hshape),
         n_active_fields=1,
         chunk_size=chunk_size,
         operator=_schmidt_spectral_cost_profile(g, trunc, name="schmidt_spectral_fit"),
-        storage_chunk_levels=storage_chunk,
-        already_contiguous=(
-            not is_dask and moved.dtype == work_dtype and moved.flags.c_contiguous
-        ),
+        is_dask=is_dask,
+        leading_shape=leading_shape,
     )
 
     if is_dask:
@@ -1345,8 +1368,6 @@ def schmidt_spectral_synthesis(
         coefficients, axis=axis
     )
     coeff_count = int(moved.shape[-1])
-    from .spectral import _max_gaussian_ntrunc
-
     trunc = _infer_ntrunc_from_nspec2(coeff_count) if ntrunc is None else int(ntrunc)
     max_trunc = _max_gaussian_ntrunc(g)
     if trunc < 0 or trunc > max_trunc:
@@ -1360,19 +1381,16 @@ def schmidt_spectral_synthesis(
         raise ValueError(f"map_factor_power out of range: {map_factor_power}")
 
     hshape = _horizontal_shape(g)
-    nfields = math.prod(lead_shape) if lead_shape else 1
-    storage_chunk = int(max(moved.chunks[0])) if (is_dask and moved.ndim == 2) else None
-    eff_chunk = _resolve_schmidt_chunk_size(
-        nfields,
-        g.size,
-        work_dtype.itemsize,
+    eff_chunk = _resolve_view_chunk_size(
+        moved,
+        ncol=g.size,
+        work_dtype=work_dtype,
+        hndim=1,
         n_active_fields=1,
         chunk_size=chunk_size,
         operator=_schmidt_spectral_cost_profile(g, trunc, name="schmidt_spectral_synthesis"),
-        storage_chunk_levels=storage_chunk,
-        already_contiguous=(
-            not is_dask and moved.dtype == work_dtype and moved.flags.c_contiguous
-        ),
+        is_dask=is_dask,
+        leading_shape=lead_shape,
     )
 
     if is_dask:
@@ -1511,42 +1529,25 @@ def schmidt_spectral_regrid(
     c1, lp1, latp1 = _resolve_schmidt_from_attrs(values, src_rstret, src_lon_p, src_lat_p)
     c2, lp2, latp2 = _validate_schmidt_params(tgt_rstret, tgt_lon_p, tgt_lat_p)
 
-    from .spectral import _max_gaussian_ntrunc
-
     same_cfg = _is_same_schmidt(c1, lp1, latp1, c2, lp2, latp2)
-    if ntrunc is None:
-        trunc = min(src_g.n - 1, tgt_g.n - 1) if same_cfg else (src_g.n - 1)
-    else:
-        trunc = int(ntrunc)
-        src_max = _max_gaussian_ntrunc(src_g)
-        tgt_max = _max_gaussian_ntrunc(tgt_g)
-        max_allowed = min(src_max, tgt_max) if same_cfg else src_max
-        if trunc < 0 or trunc > max_allowed:
-            raise ValueError(f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}")
+    trunc = _resolve_regrid_ntrunc(src_g, tgt_g, ntrunc, same_cfg=same_cfg)
 
     moved, lead_shape, orig_axes, work_dtype, src_hshape, da, is_dask = _prepare_grid_view(
         values, src_g, axis=axis
     )
     tgt_hshape = _horizontal_shape(tgt_g)
-    nfields = math.prod(lead_shape) if lead_shape else 1
-    storage_chunk = (
-        int(max(moved.chunks[0]))
-        if (is_dask and moved.ndim == len(src_hshape) + 1)
-        else None
-    )
-    eff_chunk = _resolve_schmidt_chunk_size(
-        nfields,
-        max(src_g.size, tgt_g.size),
-        work_dtype.itemsize,
+    eff_chunk = _resolve_view_chunk_size(
+        moved,
+        ncol=max(src_g.size, tgt_g.size),
+        work_dtype=work_dtype,
+        hndim=len(src_hshape),
         n_active_fields=1,
         chunk_size=chunk_size,
         operator=_schmidt_spectral_cost_profile(
             src_g, trunc, name="schmidt_spectral_regrid", tgt_grid=tgt_g
         ),
-        storage_chunk_levels=storage_chunk,
-        already_contiguous=(
-            not is_dask and moved.dtype == work_dtype and moved.flags.c_contiguous
-        ),
+        is_dask=is_dask,
+        leading_shape=lead_shape,
     )
 
     if is_dask:
@@ -1701,18 +1702,8 @@ def schmidt_spectral_regrid_vector(
     c1, lp1, latp1 = _resolve_schmidt_from_attrs(u, src_rstret, src_lon_p, src_lat_p)
     c2, lp2, latp2 = _validate_schmidt_params(tgt_rstret, tgt_lon_p, tgt_lat_p)
 
-    from .spectral import _max_gaussian_ntrunc
-
     same_cfg = _is_same_schmidt(c1, lp1, latp1, c2, lp2, latp2)
-    if ntrunc is None:
-        trunc = min(src_g.n - 1, tgt_g.n - 1) if same_cfg else (src_g.n - 1)
-    else:
-        trunc = int(ntrunc)
-        src_max = _max_gaussian_ntrunc(src_g)
-        tgt_max = _max_gaussian_ntrunc(tgt_g)
-        max_allowed = min(src_max, tgt_max) if same_cfg else src_max
-        if trunc < 0 or trunc > max_allowed:
-            raise ValueError(f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}")
+    trunc = _resolve_regrid_ntrunc(src_g, tgt_g, ntrunc, same_cfg=same_cfg)
 
     u_moved, u_lead, u_axes, u_dt, u_hshape, u_da, u_is_dask = _prepare_grid_view(
         u, src_g, axis=axis
@@ -1726,29 +1717,19 @@ def schmidt_spectral_regrid_vector(
         np.dtype(np.float32) if (u_dt == np.float32 and v_dt == np.float32) else np.dtype(np.float64)
     )
     tgt_hshape = _horizontal_shape(tgt_g)
-    nfields = math.prod(u_lead) if u_lead else 1
-    storage_chunk = (
-        int(max(u_moved.chunks[0]))
-        if (u_is_dask and u_moved.ndim == len(u_hshape) + 1)
-        else None
-    )
-    eff_chunk = _resolve_schmidt_chunk_size(
-        nfields,
-        max(src_g.size, tgt_g.size),
-        work_dtype.itemsize,
+    eff_chunk = _resolve_view_chunk_size(
+        u_moved,
+        v_moved,
+        ncol=max(src_g.size, tgt_g.size),
+        work_dtype=work_dtype,
+        hndim=len(u_hshape),
         n_active_fields=2,
         chunk_size=chunk_size,
         operator=_schmidt_spectral_cost_profile(
             src_g, trunc, name="schmidt_spectral_regrid_vector", n_active_fields=2, tgt_grid=tgt_g
         ),
-        storage_chunk_levels=storage_chunk,
-        already_contiguous=(
-            not (u_is_dask or v_is_dask)
-            and u_moved.dtype == work_dtype
-            and v_moved.dtype == work_dtype
-            and u_moved.flags.c_contiguous
-            and v_moved.flags.c_contiguous
-        ),
+        is_dask=(u_is_dask or v_is_dask),
+        leading_shape=u_lead,
     )
 
     if u_is_dask or v_is_dask:

@@ -478,6 +478,25 @@ def masked_regrid_data_array(
     )
 
 
+def _orient_regular_slab(
+    arr: np.ndarray,
+    batch_shape: tuple[int, ...],
+    flip_lat: bool,
+    flip_lon: bool,
+    drop_seam: bool,
+    dtype: Any,
+) -> np.ndarray:
+    """Apply latitude/longitude reversal and periodic-seam trimming on a 2D or 3D regular slab."""
+    m = arr.reshape(batch_shape)
+    if flip_lat:
+        m = m[..., ::-1, :]
+    if flip_lon:
+        m = m[..., :, ::-1]
+    if drop_seam:
+        m = m[..., :, :-1]
+    return np.ascontiguousarray(m, dtype=dtype)
+
+
 def masked_regrid_chunks(
     values: np.ndarray,
     *,
@@ -585,14 +604,9 @@ def masked_regrid_chunks(
     flat_static_mask: np.ndarray | None = None
     if src_mask_arr is not None and not per_field_mask:
         if not src_grid.is_reduced and (flip_lat or flip_lon or drop_seam):
-            m = src_mask_arr.reshape((src_grid.nlat, src_grid.work_nlon))
-            if flip_lat:
-                m = m[::-1, :]
-            if flip_lon:
-                m = m[:, ::-1]
-            if drop_seam:
-                m = m[:, :-1]
-            flat_static_mask = np.ascontiguousarray(m, dtype=bool).reshape(-1)
+            flat_static_mask = _orient_regular_slab(
+                src_mask_arr, (src_grid.nlat, src_grid.work_nlon), flip_lat, flip_lon, drop_seam, bool
+            ).reshape(-1)
         else:
             flat_static_mask = np.ascontiguousarray(src_mask_arr, dtype=bool).reshape(-1)
 
@@ -612,28 +626,15 @@ def masked_regrid_chunks(
             block_mask: np.ndarray | None
             chunk_view = arr[start:stop]
             if not src_grid.is_reduced and (flip_lat or flip_lon or drop_seam):
-                reg = chunk_view.reshape((stop - start, src_grid.nlat, src_grid.work_nlon))
-                if flip_lat:
-                    reg = reg[:, ::-1, :]
-                if flip_lon:
-                    reg = reg[:, :, ::-1]
-                if drop_seam:
-                    reg = reg[:, :, :-1]
-                block_in = np.ascontiguousarray(reg, dtype=val_dtype).reshape((stop - start, nsrc_n))
+                bshape = (stop - start, src_grid.nlat, src_grid.work_nlon)
+                block_in = _orient_regular_slab(
+                    chunk_view, bshape, flip_lat, flip_lon, drop_seam, val_dtype
+                ).reshape((stop - start, nsrc_n))
                 if per_field_mask:
                     assert src_mask_arr is not None
-                    mreg = src_mask_arr[start:stop].reshape(
-                        (stop - start, src_grid.nlat, src_grid.work_nlon)
-                    )
-                    if flip_lat:
-                        mreg = mreg[:, ::-1, :]
-                    if flip_lon:
-                        mreg = mreg[:, :, ::-1]
-                    if drop_seam:
-                        mreg = mreg[:, :, :-1]
-                    block_mask = np.ascontiguousarray(mreg, dtype=bool).reshape(
-                        (stop - start, nsrc_n)
-                    )
+                    block_mask = _orient_regular_slab(
+                        src_mask_arr[start:stop], bshape, flip_lat, flip_lon, drop_seam, bool
+                    ).reshape((stop - start, nsrc_n))
                 else:
                     block_mask = flat_static_mask
             else:
@@ -770,15 +771,74 @@ def _lazy_map_aligned_arrays(
     fn: Callable[..., np.ndarray],
     *,
     out_dtype: np.dtype[Any],
+    target_chunks: Any = None,
+    broadcast_shape: tuple[int, ...] | None = None,
+    out_keys_len: int | None = None,
 ) -> Any:
     import dask.array as dask_da
 
     d_primary = next(a for a in arrays if is_dask_array(a))
-    aligned = [
-        a.rechunk(d_primary.chunks) if is_dask_array(a) else dask_da.from_array(a, chunks=d_primary.chunks)
-        for a in arrays
-    ]
-    return dask_da.map_blocks(fn, *aligned, dtype=out_dtype, chunks=d_primary.chunks)
+    eff_chunks = d_primary.chunks if target_chunks is None else target_chunks
+    aligned: list[Any] = []
+    for a in arrays:
+        da_item = a if is_dask_array(a) else dask_da.from_array(a, chunks=eff_chunks)
+        if broadcast_shape is not None and da_item.ndim != len(broadcast_shape):
+            da_item = dask_da.broadcast_to(da_item, broadcast_shape)
+        if da_item.chunks != eff_chunks:
+            da_item = da_item.rechunk(eff_chunks)
+        aligned.append(da_item)
+    if out_keys_len is not None:
+        return dask_da.map_blocks(
+            fn,
+            *aligned,
+            dtype=out_dtype,
+            chunks=((out_keys_len,), *eff_chunks),
+            new_axis=0,
+        )
+    return dask_da.map_blocks(fn, *aligned, dtype=out_dtype, chunks=eff_chunks)
+
+
+def _run_dict_slabbed(
+    inputs: list[Any],
+    *,
+    lead_shape: tuple[int, ...],
+    itemsize: int,
+    op_name: str,
+    scratch_mult: int,
+    kernel_fn: Callable[[list[Any]], dict[str, np.ndarray]],
+    chunk_size: int | Literal["auto"] | None,
+    budget: ResourceBudget | None,
+) -> dict[str, np.ndarray]:
+    with scoped_threads(budget.num_threads if budget is not None else None):
+        if len(lead_shape) >= 2 and lead_shape[0] > 1:
+            n_units = int(lead_shape[0])
+            cols = max(1, math.prod(lead_shape[1:]))
+            op = OperatorCostProfile(
+                name=op_name,
+                fixed_table_bytes=0,
+                scratch_bytes_per_unit=cols * max(1, itemsize) * max(1, scratch_mult),
+                output_state_bytes=0,
+                optimal_min_batch=16,
+                optimal_max_batch=64,
+                batch_axis_kind="level",
+            )
+            slab_k = resolve_slab_chunk_size(
+                n_units, cols, max(1, itemsize), chunk_size=chunk_size, budget=budget, operator=op
+            )
+            if slab_k < n_units:
+                raw_out: dict[str, np.ndarray] = {}
+                for start, stop in _chunk_slices(n_units, slab_k):
+                    s_in = [
+                        (a[start:stop] if a is not None and a.shape == lead_shape else a)
+                        for a in inputs
+                    ]
+                    part = kernel_fn(s_in)
+                    for k, arr_p in part.items():
+                        if k not in raw_out:
+                            raw_out[k] = np.empty((n_units,) + arr_p.shape[1:], dtype=arr_p.dtype)
+                        raw_out[k][start:stop] = arr_p
+                return raw_out
+        return kernel_fn(inputs)
 
 
 def correct_surface_orography(
@@ -814,32 +874,13 @@ def correct_surface_orography(
     opt_inputs = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
     opt_raw = {k: _as_raw(v) for k, v in opt_inputs.items()}
     active_keys = [k for k, v in opt_raw.items() if v is not None]
-    templates = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
+    templates = opt_inputs
 
     if is_dask_array(src_o) or is_dask_array(tgt_o) or any(is_dask_array(opt_raw[k]) for k in active_keys):
-        import dask.array as dask_da
-
         if not active_keys:
             return {}
         d_first = next(a for a in [src_o, tgt_o, *(opt_raw[k] for k in active_keys)] if is_dask_array(a))
-        target_chunks = d_first.chunks
-        d_src_o = src_o if is_dask_array(src_o) else dask_da.from_array(src_o, chunks=target_chunks)
-        d_tgt_o = tgt_o if is_dask_array(tgt_o) else dask_da.from_array(tgt_o, chunks=target_chunks)
-        d_opts = [
-            opt_raw[k].rechunk(target_chunks)
-            if is_dask_array(opt_raw[k])
-            else dask_da.from_array(opt_raw[k], chunks=target_chunks)
-            for k in active_keys
-        ]
-        # Note: d_src_o and d_tgt_o may be 2D while fields are 3D/4D; broadcast/align via map_blocks per output key
-        if d_src_o.ndim != d_opts[0].ndim:
-            d_src_o = dask_da.broadcast_to(d_src_o, d_opts[0].shape).rechunk(target_chunks)
-        else:
-            d_src_o = d_src_o.rechunk(target_chunks)
-        if d_tgt_o.ndim != d_opts[0].ndim:
-            d_tgt_o = dask_da.broadcast_to(d_tgt_o, d_opts[0].shape).rechunk(target_chunks)
-        else:
-            d_tgt_o = d_tgt_o.rechunk(target_chunks)
+        first_active = opt_raw[active_keys[0]]
 
         def _blk_stack(b_so: np.ndarray, b_to: np.ndarray, *b_opts: np.ndarray) -> np.ndarray:
             kw: dict[str, Any] = {k: b_opts[i] for i, k in enumerate(active_keys)}
@@ -855,78 +896,50 @@ def correct_surface_orography(
             )
             return np.stack([res[k] for k in active_keys], axis=0)
 
-        sample_dtype = np.dtype(np.float32) if np.dtype(d_opts[0].dtype) == np.float32 else np.dtype(np.float64)
-        stacked = dask_da.map_blocks(
+        sample_dtype = np.dtype(np.float32) if np.dtype(first_active.dtype) == np.float32 else np.dtype(np.float64)
+        stacked = _lazy_map_aligned_arrays(
+            [src_o, tgt_o, *(opt_raw[k] for k in active_keys)],
             _blk_stack,
-            d_src_o,
-            d_tgt_o,
-            *d_opts,
-            dtype=sample_dtype,
-            chunks=((len(active_keys),), *target_chunks),
-            new_axis=0,
+            out_dtype=sample_dtype,
+            target_chunks=d_first.chunks,
+            broadcast_shape=first_active.shape,
+            out_keys_len=len(active_keys),
         )
         return {
             k: _wrap_like(stacked[i], templates.get(k), name=k)
             for i, k in enumerate(active_keys)
         }
 
-    with scoped_threads(budget.num_threads if budget is not None else None):
-        lead_shape = opt_raw[active_keys[0]].shape if active_keys else src_o.shape
-        if active_keys and len(lead_shape) >= 2 and lead_shape[0] > 1:
-            n_units = int(lead_shape[0])
-            cols = max(1, math.prod(lead_shape[1:]))
-            op = OperatorCostProfile(
-                name="correct_surface_orography",
-                fixed_table_bytes=0,
-                scratch_bytes_per_unit=cols * 8 * max(2, len(active_keys)),
-                output_state_bytes=0,
-                optimal_min_batch=16,
-                optimal_max_batch=64,
-                batch_axis_kind="level",
-            )
-            slab_k = resolve_slab_chunk_size(
-                n_units, cols, 8, chunk_size=chunk_size, budget=budget, operator=op
-            )
-            if slab_k < n_units:
-                raw_out: dict[str, np.ndarray] = {}
-                for start, stop in _chunk_slices(n_units, slab_k):
-                    so_s = src_o[start:stop] if src_o.shape == lead_shape else src_o
-                    to_s = tgt_o[start:stop] if tgt_o.shape == lead_shape else tgt_o
-                    kw_s = {
-                        k: (opt_raw[k][start:stop] if opt_raw[k].shape == lead_shape else opt_raw[k])
-                        for k in active_keys
-                    }
-                    part = correct_surface_orography_kernel(
-                        so_s,
-                        to_s,
-                        lapse_rate=lapse_rate,
-                        orography_is_geopotential=orography_is_geopotential,
-                        water_only=water_only,
-                        clip_humidity=clip_humidity,
-                        rh_percent=rh_percent,
-                        **kw_s,
-                    )
-                    for k, arr_p in part.items():
-                        if k not in raw_out:
-                            raw_out[k] = np.empty((n_units,) + arr_p.shape[1:], dtype=arr_p.dtype)
-                        raw_out[k][start:stop] = arr_p
-                return {k: _wrap_like(v, templates.get(k), name=k) for k, v in raw_out.items()}
+    if not active_keys:
+        with scoped_threads(budget.num_threads if budget is not None else None):
+            return {}
 
-        raw = correct_surface_orography_kernel(
-            src_o,
-            tgt_o,
-            sp=opt_raw["sp"],
-            t2m=opt_raw["t2m"],
-            ts=opt_raw["ts"],
-            q2m=opt_raw["q2m"],
-            rh2m=opt_raw["rh2m"],
+    lead_shape = opt_raw[active_keys[0]].shape
+
+    def _run_orog(s_in: list[Any]) -> dict[str, np.ndarray]:
+        kw_s = {k: s_in[2 + i] for i, k in enumerate(active_keys)}
+        return correct_surface_orography_kernel(
+            s_in[0],
+            s_in[1],
             lapse_rate=lapse_rate,
             orography_is_geopotential=orography_is_geopotential,
             water_only=water_only,
             clip_humidity=clip_humidity,
             rh_percent=rh_percent,
+            **kw_s,
         )
-        return {k: _wrap_like(v, templates.get(k), name=k) for k, v in raw.items()}
+
+    raw = _run_dict_slabbed(
+        [src_o, tgt_o, *(opt_raw[k] for k in active_keys)],
+        lead_shape=lead_shape,
+        itemsize=8,
+        op_name="correct_surface_orography",
+        scratch_mult=max(2, len(active_keys)),
+        kernel_fn=_run_orog,
+        chunk_size=chunk_size,
+        budget=budget,
+    )
+    return {k: _wrap_like(v, templates.get(k), name=k) for k, v in raw.items()}
 
 
 def clip_physical_fields(
@@ -1025,18 +1038,19 @@ def clip_physical_fields(
 
     if is_dataset(fields):
         xr = import_xarray()
-        out_ds = xr.Dataset(attrs=dict(fields.attrs))
-        for name, da in fields.data_vars.items():
-            kind = (field_kinds or {}).get(str(name), field_kind or str(name))
-            out_ds[name] = _clip_one(da, kind, da)
-        return out_ds
+        return xr.Dataset(
+            {
+                name: _clip_one(da, (field_kinds or {}).get(str(name), field_kind or str(name)), da)
+                for name, da in fields.data_vars.items()
+            },
+            attrs=dict(fields.attrs),
+        )
 
     if isinstance(fields, dict):
-        out_dict = {}
-        for name, val in fields.items():
-            kind = (field_kinds or {}).get(str(name), field_kind or str(name))
-            out_dict[name] = _clip_one(val, kind, val)
-        return out_dict
+        return {
+            name: _clip_one(val, (field_kinds or {}).get(str(name), field_kind or str(name)), val)
+            for name, val in fields.items()
+        }
 
     if field_kind is None:
         if is_dataarray(fields) and fields.name:
@@ -1081,18 +1095,9 @@ def diagnose_surface_achmt(
     out_names = ("t2m", "q2m", "rh2m", "u10m", "v10m", "wind_speed_10m")
 
     if any(is_dask_array(a) for a in inputs if a is not None):
-        import dask.array as dask_da
-
         primary = inputs[0]
         d_primary = primary if is_dask_array(primary) else next(a for a in inputs if is_dask_array(a))
-        target_chunks = d_primary.chunks
         active_pos = [i for i, a in enumerate(inputs) if a is not None]
-        d_aligned = [
-            inputs[i].rechunk(target_chunks)
-            if is_dask_array(inputs[i])
-            else dask_da.from_array(inputs[i], chunks=target_chunks)
-            for i in active_pos
-        ]
 
         def _blk_achmt(*blocks: np.ndarray) -> np.ndarray:
             full: list[np.ndarray | None] = [None] * 10
@@ -1118,96 +1123,46 @@ def diagnose_surface_achmt(
             return np.stack([res[k] for k in out_names], axis=0)
 
         out_dtype = np.dtype(np.float32) if np.dtype(d_primary.dtype) == np.float32 else np.dtype(np.float64)
-        stacked = dask_da.map_blocks(
+        stacked = _lazy_map_aligned_arrays(
+            [inputs[i] for i in active_pos],
             _blk_achmt,
-            *d_aligned,
-            dtype=out_dtype,
-            chunks=((len(out_names),), *target_chunks),
-            new_axis=0,
+            out_dtype=out_dtype,
+            target_chunks=d_primary.chunks,
+            out_keys_len=len(out_names),
         )
         raw = {k: stacked[i] for i, k in enumerate(out_names)}
     else:
-        with scoped_threads(budget.num_threads if budget is not None else None):
-            t_arr = inputs[0]
-            if t_arr.ndim >= 2 and t_arr.shape[0] > 1:
-                n_units = int(t_arr.shape[0])
-                cols = max(1, math.prod(t_arr.shape[1:]))
-                op = OperatorCostProfile(
-                    name="diagnose_surface_achmt",
-                    fixed_table_bytes=0,
-                    scratch_bytes_per_unit=cols * t_arr.dtype.itemsize * 14,
-                    output_state_bytes=0,
-                    optimal_min_batch=16,
-                    optimal_max_batch=64,
-                    batch_axis_kind="level",
-                )
-                slab_k = resolve_slab_chunk_size(
-                    n_units, cols, t_arr.dtype.itemsize, chunk_size=chunk_size, budget=budget, operator=op
-                )
-                if slab_k < n_units:
-                    raw = {}
-                    for start, stop in _chunk_slices(n_units, slab_k):
-                        s_in = [
-                            (a[start:stop] if a is not None and a.shape == t_arr.shape else a)
-                            for a in inputs
-                        ]
-                        part = diagnose_surface_achmt_kernel(
-                            s_in[0],
-                            s_in[1],
-                            s_in[2],
-                            s_in[3],
-                            s_in[4],
-                            s_in[5],
-                            s_in[6],
-                            s_in[7],
-                            z_low=s_in[8],
-                            p_surf=s_in[9],
-                            screen_height_t=screen_height_t,
-                            screen_height_u=screen_height_u,
-                            default_z_low=default_z_low,
-                            default_p_surf=default_p_surf,
-                            water_only=water_only,
-                        )
-                        for k, arr_p in part.items():
-                            if k not in raw:
-                                raw[k] = np.empty((n_units,) + arr_p.shape[1:], dtype=arr_p.dtype)
-                            raw[k][start:stop] = arr_p
-                else:
-                    raw = diagnose_surface_achmt_kernel(
-                        inputs[0],
-                        inputs[1],
-                        inputs[2],
-                        inputs[3],
-                        inputs[4],
-                        inputs[5],
-                        inputs[6],
-                        inputs[7],
-                        z_low=inputs[8],
-                        p_surf=inputs[9],
-                        screen_height_t=screen_height_t,
-                        screen_height_u=screen_height_u,
-                        default_z_low=default_z_low,
-                        default_p_surf=default_p_surf,
-                        water_only=water_only,
-                    )
-            else:
-                raw = diagnose_surface_achmt_kernel(
-                    inputs[0],
-                    inputs[1],
-                    inputs[2],
-                    inputs[3],
-                    inputs[4],
-                    inputs[5],
-                    inputs[6],
-                    inputs[7],
-                    z_low=inputs[8],
-                    p_surf=inputs[9],
-                    screen_height_t=screen_height_t,
-                    screen_height_u=screen_height_u,
-                    default_z_low=default_z_low,
-                    default_p_surf=default_p_surf,
-                    water_only=water_only,
-                )
+        t_arr = inputs[0]
+
+        def _run_achmt(s_in: list[Any]) -> dict[str, np.ndarray]:
+            return diagnose_surface_achmt_kernel(
+                s_in[0],
+                s_in[1],
+                s_in[2],
+                s_in[3],
+                s_in[4],
+                s_in[5],
+                s_in[6],
+                s_in[7],
+                z_low=s_in[8],
+                p_surf=s_in[9],
+                screen_height_t=screen_height_t,
+                screen_height_u=screen_height_u,
+                default_z_low=default_z_low,
+                default_p_surf=default_p_surf,
+                water_only=water_only,
+            )
+
+        raw = _run_dict_slabbed(
+            inputs,
+            lead_shape=t_arr.shape,
+            itemsize=t_arr.dtype.itemsize,
+            op_name="diagnose_surface_achmt",
+            scratch_mult=14,
+            kernel_fn=_run_achmt,
+            chunk_size=chunk_size,
+            budget=budget,
+        )
 
     if is_dataarray(t_low):
         xr = import_xarray()
@@ -1218,6 +1173,40 @@ def diagnose_surface_achmt(
             }
         )
     return raw
+
+
+def _call_modify_precip(ectrans_mod: Any, arr: np.ndarray, pl_arr: np.ndarray | None) -> np.ndarray:
+    return np.asarray(
+        ectrans_mod.modify_precipitation_field(arr, source_pl=pl_arr)
+        if pl_arr is not None
+        else ectrans_mod.modify_precipitation_field(arr)
+    )
+
+
+def _resolve_precip_pl(
+    source_grid: str | GaussianGrid | RegularLatLonGrid | None,
+    source_pl: Any,
+    values_da: Any = None,
+) -> np.ndarray | None:
+    if source_pl is not None:
+        return np.asarray(source_pl, dtype=np.int32).reshape(-1)
+    grid: GaussianGrid | RegularLatLonGrid | None = None
+    if source_grid is not None:
+        grid = _ensure_surface_grid(source_grid)
+    elif values_da is not None:
+        from .metadata import infer_source_grid
+
+        try:
+            inferred = infer_source_grid(values_da)
+            if isinstance(inferred, (GaussianGrid, RegularLatLonGrid)):
+                grid = inferred
+            elif isinstance(inferred, str):
+                grid = _ensure_surface_grid(inferred)
+        except ValueError:
+            grid = None
+    if isinstance(grid, GaussianGrid) and grid.is_reduced and grid.pl is not None:
+        return np.asarray(grid.pl, dtype=np.int32)
+    return None
 
 
 def _run_modify_precip_slabbed(
@@ -1238,13 +1227,8 @@ def _run_modify_precip_slabbed(
         else np.ascontiguousarray(arr, dtype=work_dtype)
     )
     if not lead_shape:
-        flat = arr_c.reshape(tail_shape)
         with scoped_threads(budget.num_threads if budget is not None else None):
-            res = (
-                np.asarray(_ectrans.modify_precipitation_field(flat, source_pl=pl_arr))
-                if pl_arr is not None
-                else np.asarray(_ectrans.modify_precipitation_field(flat))
-            )
+            res = _call_modify_precip(_ectrans, arr_c.reshape(tail_shape), pl_arr)
         return res.reshape(tail_shape)
 
     n_fields = max(1, math.prod(lead_shape))
@@ -1269,21 +1253,10 @@ def _run_modify_precip_slabbed(
     )
     with scoped_threads(budget.num_threads if budget is not None else None):
         if slab_k >= n_fields:
-            res = (
-                np.asarray(_ectrans.modify_precipitation_field(flat, source_pl=pl_arr))
-                if pl_arr is not None
-                else np.asarray(_ectrans.modify_precipitation_field(flat))
-            )
-            return res.reshape(lead_shape + tail_shape)
+            return _call_modify_precip(_ectrans, flat, pl_arr).reshape(lead_shape + tail_shape)
         out = np.empty((n_fields, *tail_shape), dtype=work_dtype)
         for start, stop in _chunk_slices(n_fields, slab_k):
-            sub = flat[start:stop]
-            part = (
-                np.asarray(_ectrans.modify_precipitation_field(sub, source_pl=pl_arr))
-                if pl_arr is not None
-                else np.asarray(_ectrans.modify_precipitation_field(sub))
-            )
-            out[start:stop] = part
+            out[start:stop] = _call_modify_precip(_ectrans, flat[start:stop], pl_arr)
         return out.reshape(lead_shape + tail_shape)
 
 
@@ -1338,8 +1311,6 @@ def modify_precipitation_field(
     arrays (with ``source_grid`` / ``source_pl`` / ``GRIB_pl``), and ``xarray.DataArray``
     / ``xarray.Dataset`` inputs while preserving native ``float32`` / ``float64`` dtype.
     """
-    from .metadata import infer_source_grid
-
     if is_dataset(values):
         xr = import_xarray()
         out = xr.Dataset(attrs=dict(values.attrs) if keep_attrs else {})
@@ -1355,24 +1326,7 @@ def modify_precipitation_field(
         return out
 
     if is_dataarray(values):
-        pl_arr = None
-        if source_pl is not None:
-            pl_arr = np.asarray(source_pl, dtype=np.int32).reshape(-1)
-        else:
-            grid = None
-            if source_grid is not None:
-                grid = _ensure_surface_grid(source_grid)
-            else:
-                try:
-                    inferred = infer_source_grid(values)
-                    if isinstance(inferred, (GaussianGrid, RegularLatLonGrid)):
-                        grid = inferred
-                    elif isinstance(inferred, str):
-                        grid = _ensure_surface_grid(inferred)
-                except ValueError:
-                    grid = None
-            if isinstance(grid, GaussianGrid) and grid.is_reduced and grid.pl is not None:
-                pl_arr = np.asarray(grid.pl, dtype=np.int32)
+        pl_arr = _resolve_precip_pl(source_grid, source_pl, values_da=values)
 
         if pl_arr is not None:
             npts = int(pl_arr.sum())
@@ -1427,13 +1381,7 @@ def modify_precipitation_field(
         return out_da if out_da.dims == values.dims else out_da.transpose(*values.dims)
 
     # NumPy / Dask array path
-    pl_arr = None
-    if source_pl is not None:
-        pl_arr = np.asarray(source_pl, dtype=np.int32).reshape(-1)
-    elif source_grid is not None:
-        grid = _ensure_surface_grid(source_grid)
-        if isinstance(grid, GaussianGrid) and grid.is_reduced and grid.pl is not None:
-            pl_arr = np.asarray(grid.pl, dtype=np.int32)
+    pl_arr = _resolve_precip_pl(source_grid, source_pl)
 
     if is_dask_array(values):
         import dask.array as dask_da

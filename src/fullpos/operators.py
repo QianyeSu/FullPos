@@ -53,14 +53,13 @@ from .grids import (
     unstructured_grid,
 )
 from .metadata import append_history, infer_source_grid
-from .native import add_native_runtime_dir
+from .native import load_native_fn
 
 if TYPE_CHECKING:
     import xarray as xr
 
 EARTH_RADIUS: float = EARTH_RADIUS_ECMWF
 
-_NATIVE_FN_CACHE: dict[str, object] = {}
 _GRID_SPEC_CACHE_MAX = 8
 _GRID_SPEC_CACHE: dict[int, tuple[weakref.ReferenceType[object], dict[str, object]]] = {}
 
@@ -70,19 +69,7 @@ def _evict_grid_spec(gid: int) -> None:
 
 
 def _load_native_fn(name: str):
-    cached = _NATIVE_FN_CACHE.get(name)
-    if cached is not None:
-        return cached
-    add_native_runtime_dir()
-    from . import _ectrans
-
-    fn = getattr(_ectrans, name, None)
-    if fn is None:
-        from . import _fullpos_rs
-
-        fn = getattr(_fullpos_rs, name)
-    _NATIVE_FN_CACHE[name] = fn
-    return fn
+    return load_native_fn(name)
 
 
 def _grid_label(grid) -> str:
@@ -338,14 +325,21 @@ def _resolve_axes(
 
 
 def _move_to_end(
-    arr: np.ndarray,
+    arr: Any,
     axes: tuple[int, ...],
-) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
+    *,
+    is_dask: bool = False,
+) -> tuple[Any, tuple[int, ...], tuple[int, ...] | None]:
     leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
     perm = leading_axes + axes
     if perm == tuple(range(arr.ndim)):
         return arr, arr.shape[: len(leading_axes)], None
-    moved = np.transpose(arr, perm)
+    if is_dask:
+        import dask.array as dask_da
+
+        moved: Any = dask_da.transpose(arr, perm)
+    else:
+        moved = np.transpose(arr, perm)
     inv_perm = tuple(int(v) for v in np.argsort(perm))
     return moved, moved.shape[: len(leading_axes)], inv_perm
 
@@ -382,33 +376,19 @@ def _prepare_mask(
     else:
         m = np.asarray(raw_mask)
 
+    bool_dt = np.dtype(bool)
     if m.shape == horiz_shape or m.shape == (npoints,):
-        mc = (
-            m
-            if (m.dtype == np.bool_ and m.flags.c_contiguous)
-            else np.ascontiguousarray(m, dtype=bool)
-        )
-        return mc.reshape((npoints,))
+        return _ensure_contiguous_dtype(m, bool_dt).reshape((npoints,))
 
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))
     full_expected = leading_shape + horiz_shape
     if leading_shape and (m.shape == full_expected or m.shape == (nfields, npoints)):
-        mc = (
-            m
-            if (m.dtype == np.bool_ and m.flags.c_contiguous)
-            else np.ascontiguousarray(m, dtype=bool)
-        )
-        return mc.reshape((nfields, npoints))
+        return _ensure_contiguous_dtype(m, bool_dt).reshape((nfields, npoints))
 
     if leading_shape and axes is not None and m.ndim == len(full_expected):
         moved_m, moved_lead, _ = _move_to_end(m, axes)
         if moved_lead == leading_shape:
-            mc = (
-                moved_m
-                if (moved_m.dtype == np.bool_ and moved_m.flags.c_contiguous)
-                else np.ascontiguousarray(moved_m, dtype=bool)
-            )
-            return mc.reshape((nfields, npoints))
+            return _ensure_contiguous_dtype(moved_m, bool_dt).reshape((nfields, npoints))
 
     raise ValueError(
         f"mask shape {m.shape} does not match horizontal shape {horiz_shape} "
@@ -528,27 +508,12 @@ def _extract_slab_flat(
         return _ensure_contiguous_dtype(arr[start:stop], work_dtype).reshape((-1, npoints))
     if arr.flags.c_contiguous:
         slab = arr.reshape((-1, npoints))[start:stop]
-        return slab if slab.dtype == work_dtype else np.ascontiguousarray(slab, dtype=work_dtype)
+        return _ensure_contiguous_dtype(slab, work_dtype)
     cnt = stop - start
     buf = np.empty((cnt, *eff_shape), dtype=work_dtype)
     for idx_i, flat_idx in enumerate(range(start, stop)):
         buf[idx_i] = arr[np.unravel_index(flat_idx, lead_shape)]
     return buf.reshape((cnt, npoints))
-
-
-def _lazy_move_to_end(
-    darr: Any,
-    axes: tuple[int, ...],
-) -> tuple[Any, tuple[int, ...], tuple[int, ...] | None]:
-    leading_axes = tuple(i for i in range(darr.ndim) if i not in axes)
-    perm = leading_axes + axes
-    if perm == tuple(range(darr.ndim)):
-        return darr, darr.shape[: len(leading_axes)], None
-    import dask.array as dask_da
-
-    moved = dask_da.transpose(darr, perm)
-    inv_perm = tuple(int(v) for v in np.argsort(perm))
-    return moved, moved.shape[: len(leading_axes)], inv_perm
 
 
 def _run_nabla_slabs(
@@ -710,10 +675,7 @@ def _run_nabla_operator(
         moved_list: list[Any] = []
         leading_shape = ()
         for idx, raw in enumerate(raw_list):
-            if is_dask_array(raw):
-                mv, lshape, iperm = _lazy_move_to_end(raw, axes)
-            else:
-                mv, lshape, iperm = _move_to_end(raw, axes)
+            mv, lshape, iperm = _move_to_end(raw, axes, is_dask=is_dask_array(raw))
             if idx == 0:
                 leading_shape = lshape
                 inv_perm = iperm
