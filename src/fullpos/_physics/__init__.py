@@ -6,14 +6,38 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
+    "MoistThermoConstants": (".moist_thermo", "MoistThermoConstants"),
+    "SurfaceLayerConstants": (".surface_layer", "SurfaceLayerConstants"),
     "ThermodynamicConstants": (".._vertical.constants", "ThermodynamicConstants"),
+    "clip_supersaturation": (".moist_thermo", "clip_supersaturation"),
+    "diagnose_cuadjtq": (".moist_thermo", "diagnose_cuadjtq"),
+    "diagnose_lcl": (".moist_thermo", "diagnose_lcl"),
+    "diagnose_monin_obukhov_from_fluxes": (
+        ".surface_layer",
+        "diagnose_monin_obukhov_from_fluxes",
+    ),
+    "diagnose_monin_obukhov_from_profile": (
+        ".surface_layer",
+        "diagnose_monin_obukhov_from_profile",
+    ),
+    "diagnose_ocean_skin_temperature": (
+        ".surface_layer",
+        "diagnose_ocean_skin_temperature",
+    ),
+    "diagnose_satur": (".moist_thermo", "diagnose_satur"),
+    "diagnose_screen_level": (".surface_layer", "diagnose_screen_level"),
+    "diagnose_sea_roughness": (".surface_layer", "diagnose_sea_roughness"),
+    "diagnose_wet_bulb_temperature": (
+        ".moist_thermo",
+        "diagnose_wet_bulb_temperature",
+    ),
     "physics_capabilities": ("._dispatch", "physics_capabilities"),
     "preserve_coords": ("._dispatch", "preserve_coords"),
     "run_column_streamed": ("._dispatch", "run_column_streamed"),
     "run_pointwise_slabbed": ("._dispatch", "run_pointwise_slabbed"),
 }
 
-_LAZY_SUBMODULES: frozenset[str] = frozenset({"_dispatch"})
+_LAZY_SUBMODULES: frozenset[str] = frozenset({"_dispatch", "moist_thermo", "surface_layer"})
 
 __all__ = sorted(_OBJECT_EXPORTS)
 
@@ -26,6 +50,22 @@ if TYPE_CHECKING:
         preserve_coords as preserve_coords,
         run_column_streamed as run_column_streamed,
         run_pointwise_slabbed as run_pointwise_slabbed,
+    )
+    from .moist_thermo import (
+        MoistThermoConstants as MoistThermoConstants,
+        clip_supersaturation as clip_supersaturation,
+        diagnose_cuadjtq as diagnose_cuadjtq,
+        diagnose_lcl as diagnose_lcl,
+        diagnose_satur as diagnose_satur,
+        diagnose_wet_bulb_temperature as diagnose_wet_bulb_temperature,
+    )
+    from .surface_layer import (
+        SurfaceLayerConstants as SurfaceLayerConstants,
+        diagnose_monin_obukhov_from_fluxes as diagnose_monin_obukhov_from_fluxes,
+        diagnose_monin_obukhov_from_profile as diagnose_monin_obukhov_from_profile,
+        diagnose_ocean_skin_temperature as diagnose_ocean_skin_temperature,
+        diagnose_screen_level as diagnose_screen_level,
+        diagnose_sea_roughness as diagnose_sea_roughness,
     )
 
 
