@@ -257,11 +257,7 @@ pub(crate) fn foeewm_cy49r1(t: f64) -> f64 {
     saturation_vapor_pressure_scaled(t, RTT, 611.21 * RD / RV, false)
 }
 
-/// Return `true` when `work_items` exceeds [`PAR_WORK_THRESHOLD`] and Rayon has >1 worker thread.
-#[inline]
-pub fn should_parallelize(work_items: usize) -> bool {
-    work_items >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1
-}
+pub use fullpos_core::streaming::should_parallelize;
 
 /// Fortran `SIGN(a, b)`: returns `|a|` with the sign of `b` (treating `+0.0` as positive).
 #[inline]

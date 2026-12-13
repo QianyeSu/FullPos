@@ -1425,6 +1425,9 @@ def regrid_cgrid_vector(
     tgt_mask: Any | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 
+# --- physics.rs ---
+def physics_capabilities() -> dict[str, Any]: ...
+
 # --- remap_927.rs ---
 def apache_remap_927(
     t: Any,

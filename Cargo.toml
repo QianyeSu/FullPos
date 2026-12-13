@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "rust/fullpos-core",
     "rust/fullpos-horizontal",
+    "rust/fullpos-physics",
     "rust/fullpos-spectral",
     "rust/fullpos-vertical",
     "rust/fullpos-py",
@@ -17,6 +18,7 @@ authors = ["Qianye Su"]
 [workspace.dependencies]
 fullpos-core = { path = "rust/fullpos-core" }
 fullpos-horizontal = { path = "rust/fullpos-horizontal" }
+fullpos-physics = { path = "rust/fullpos-physics" }
 fullpos-spectral = { path = "rust/fullpos-spectral" }
 fullpos-vertical = { path = "rust/fullpos-vertical" }
 

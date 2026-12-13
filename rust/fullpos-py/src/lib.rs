@@ -21,6 +21,8 @@ mod lam_ezone;
 mod nabla;
 mod ocean;
 mod ocean_cgrid;
+#[cfg(feature = "physics")]
+mod physics;
 mod planner;
 mod remap_927;
 mod runtime_config;
@@ -98,6 +100,7 @@ fn backend_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     dict.set_item("version", env!("CARGO_PKG_VERSION"))?;
     dict.set_item("openifs_cycle", "CY49R1")?;
     dict.set_item("standalone", true)?;
+    dict.set_item("physics", cfg!(feature = "physics"))?;
     dict.set_item("precisions", vec!["float32", "float64"])?;
     dict.set_item("phase", "pure-rust-cy49r1")?;
     Ok(dict)
@@ -187,6 +190,8 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     nabla::register(m)?;
     ocean::register(m)?;
     ocean_cgrid::register(m)?;
+    #[cfg(feature = "physics")]
+    physics::register(m)?;
     planner::register(m)?;
     remap_927::register(m)?;
     runtime_config::register(m)?;

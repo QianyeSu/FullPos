@@ -16,7 +16,8 @@
 //! - Pure-pressure top levels (`bk[k] == bk[k + 1] == 0`, capped at `nlev - 1`) are factored
 //!   into `HybridTopPrefix` once per batch instead of recomputing per column.
 
-use fullpos_core::constants::{RATM, RHYDR0, RTT};
+use fullpos_core::constants::{RATM, RHYDR0};
+use fullpos_core::thermo::ES_TRIPLE_POINT;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
@@ -26,14 +27,6 @@ use crate::constants::{
 use crate::fast_math::saturation_vapor_pressure_scaled;
 pub(crate) use crate::pp_chain::should_parallelize;
 use crate::pp_chain::{FloatOutBuf, FloatOutSlice, FloatSlice};
-
-/// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure constants (`suethf.F90`).
-///
-/// Note `(RETV + 1.0) * R2ES == (RV / RD) * (611.21 * RD / RV) == 611.21 Pa`.
-const ES_TRIPLE_POINT: f64 = 611.21;
-const RTWAT: f64 = RTT;
-const RTICE: f64 = RTT - 23.0;
-const RTWAT_RTICE_R: f64 = 1.0 / (RTWAT - RTICE);
 
 /// Minimum half/full level pressure floor used by legacy PP-chain column wrappers [Pa].
 pub(crate) const PP_PRESSURE_FLOOR: f64 = 0.1;
@@ -1835,43 +1828,10 @@ pub fn diagnose_potential_vorticity_with_constants<T: FullposFloat>(
 // OpenIFS CY49R1 Relative Humidity (`GPRH`, `gprh.F90` + `fcttre.func.h`)
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn foealfa_with_tref(temperature: f64, rtwat: f64) -> f64 {
-    let rtice = rtwat - 23.0;
-    let x = (temperature.clamp(rtice, rtwat) - rtice) * RTWAT_RTICE_R;
-    (x * x).min(1.0)
-}
-
-/// ECMWF liquid-phase fraction `FOEALFA(T)` (`fcttre.func.h`, `RTWAT = RTT`, `RTICE = RTT - 23 K`).
-#[inline]
-pub fn foealfa(temperature: f64) -> f64 {
-    foealfa_with_tref(temperature, RTT)
-}
-
-/// ECMWF liquid-phase fraction `FOEALFA(T)` with custom [`ThermodynamicConstants`].
-#[inline]
-pub fn foealfa_with_constants(temperature: f64, constants: &ThermodynamicConstants) -> f64 {
-    foealfa_with_tref(temperature, constants.t_ref)
-}
-
-/// ECMWF saturation vapor pressure `e_s(T)` [Pa] (`(RETV + 1) * FOEEWM(T)` / `FOEEWMO(T)`).
-///
-/// - `water_only = false`: mixed water/ice phase (`FOEEWM`, default in OpenIFS `GPRH`).
-/// - `water_only = true`: WMO liquid-water-only (`FOEEWMO`, `LDWMORH = .TRUE.`).
-#[inline]
-pub fn saturation_vapor_pressure(temperature: f64, water_only: bool) -> f64 {
-    saturation_vapor_pressure_scaled(temperature, RTT, ES_TRIPLE_POINT, water_only)
-}
-
-/// ECMWF saturation vapor pressure `e_s(T)` [Pa] with custom [`ThermodynamicConstants`].
-#[inline]
-pub fn saturation_vapor_pressure_with_constants(
-    temperature: f64,
-    water_only: bool,
-    constants: &ThermodynamicConstants,
-) -> f64 {
-    saturation_vapor_pressure_scaled(temperature, constants.t_ref, ES_TRIPLE_POINT, water_only)
-}
+pub use fullpos_core::thermo::{
+    foealfa, foealfa_with_constants, saturation_vapor_pressure,
+    saturation_vapor_pressure_with_constants,
+};
 
 /// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure [Pa].
 #[inline]
