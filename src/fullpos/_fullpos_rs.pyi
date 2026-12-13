@@ -2117,6 +2117,551 @@ def physics_diagnose_tofd(
     pbl_constants: PblConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 
+# --- physics_clouds_fog.rs & physics_aerosol.rs ---
+class CloudFogConstants:
+    def __new__(
+        cls,
+        *,
+        retahb: float | None = None,
+        retamb: float | None = None,
+        repsec: float | None = None,
+        repclc: float | None = None,
+        rdecorr_cf_km: float | None = None,
+        rbase0_m: float | None = None,
+        cbase_cc_min: float | None = None,
+        cbase_cwc_min: float | None = None,
+        ceiling_cc_min: float | None = None,
+        twetb_p_min_pa: float | None = None,
+        precip_min_flux: float | None = None,
+        contrast_threshold: float | None = None,
+        rayleigh_vis_max_m: float | None = None,
+        obsfit_nd_liq_cm3: float | None = None,
+        obsfit_gultepe_scale: float | None = None,
+        obsfit_gultepe_exp: float | None = None,
+        obsfit_ice_coeff: float | None = None,
+        obsfit_snow_coeff: float | None = None,
+        obsfit_snow_exp: float | None = None,
+        obsfit_rain_coeff: float | None = None,
+        obsfit_rain_exp: float | None = None,
+        ifsrad_re_liq_um: float | None = None,
+        ifsrad_de_ice_um: float | None = None,
+        ifsrad_re_rain_um: float | None = None,
+        ifsrad_de_snow_um: float | None = None,
+        ifsrad_rsaswa: float | None = None,
+        ifsrad_rsaswb: float | None = None,
+        ifsrad_rsfua0: float | None = None,
+        ifsrad_rsfua1: float | None = None,
+        dense_fog_vis_m: float | None = None,
+        fog_vis_m: float | None = None,
+        mist_vis_m: float | None = None,
+        fog_ql_min_kg_kg: float | None = None,
+        fog_cc_min: float | None = None,
+        fog_top_max_z_m: float | None = None,
+        fog_rh_min: float | None = None,
+        fog_t_td_max_k: float | None = None,
+        fog_sst_inversion_k: float | None = None,
+        lifted_stratus_max_base_m: float | None = None,
+    ) -> CloudFogConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> CloudFogConstants: ...
+    @property
+    def retahb(self) -> float: ...
+    @property
+    def retamb(self) -> float: ...
+    @property
+    def repsec(self) -> float: ...
+    @property
+    def repclc(self) -> float: ...
+    @property
+    def rdecorr_cf_km(self) -> float: ...
+    @property
+    def rbase0_m(self) -> float: ...
+    @property
+    def cbase_cc_min(self) -> float: ...
+    @property
+    def cbase_cwc_min(self) -> float: ...
+    @property
+    def ceiling_cc_min(self) -> float: ...
+    @property
+    def twetb_p_min_pa(self) -> float: ...
+    @property
+    def precip_min_flux(self) -> float: ...
+    @property
+    def contrast_threshold(self) -> float: ...
+    @property
+    def rayleigh_vis_max_m(self) -> float: ...
+    @property
+    def obsfit_nd_liq_cm3(self) -> float: ...
+    @property
+    def obsfit_gultepe_scale(self) -> float: ...
+    @property
+    def obsfit_gultepe_exp(self) -> float: ...
+    @property
+    def obsfit_ice_coeff(self) -> float: ...
+    @property
+    def obsfit_snow_coeff(self) -> float: ...
+    @property
+    def obsfit_snow_exp(self) -> float: ...
+    @property
+    def obsfit_rain_coeff(self) -> float: ...
+    @property
+    def obsfit_rain_exp(self) -> float: ...
+    @property
+    def ifsrad_re_liq_um(self) -> float: ...
+    @property
+    def ifsrad_de_ice_um(self) -> float: ...
+    @property
+    def ifsrad_re_rain_um(self) -> float: ...
+    @property
+    def ifsrad_de_snow_um(self) -> float: ...
+    @property
+    def ifsrad_rsaswa(self) -> float: ...
+    @property
+    def ifsrad_rsaswb(self) -> float: ...
+    @property
+    def ifsrad_rsfua0(self) -> float: ...
+    @property
+    def ifsrad_rsfua1(self) -> float: ...
+    @property
+    def dense_fog_vis_m(self) -> float: ...
+    @property
+    def fog_vis_m(self) -> float: ...
+    @property
+    def mist_vis_m(self) -> float: ...
+    @property
+    def fog_ql_min_kg_kg(self) -> float: ...
+    @property
+    def fog_cc_min(self) -> float: ...
+    @property
+    def fog_top_max_z_m(self) -> float: ...
+    @property
+    def fog_rh_min(self) -> float: ...
+    @property
+    def fog_t_td_max_k(self) -> float: ...
+    @property
+    def fog_sst_inversion_k(self) -> float: ...
+    @property
+    def lifted_stratus_max_base_m(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(self, **kwargs: float | None) -> CloudFogConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+class VisibilityThresholds:
+    def __new__(
+        cls,
+        *,
+        dense_fog_m: float | None = None,
+        fog_m: float | None = None,
+        mist_m: float | None = None,
+        contrast_threshold: float | None = None,
+    ) -> VisibilityThresholds: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> VisibilityThresholds: ...
+    @property
+    def dense_fog_m(self) -> float: ...
+    @property
+    def fog_m(self) -> float: ...
+    @property
+    def mist_m(self) -> float: ...
+    @property
+    def contrast_threshold(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_cloud_fog_constants(self) -> CloudFogConstants: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(
+        self,
+        *,
+        dense_fog_m: float | None = None,
+        fog_m: float | None = None,
+        mist_m: float | None = None,
+        contrast_threshold: float | None = None,
+    ) -> VisibilityThresholds: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+class AerosolConstants:
+    def __new__(
+        cls,
+        *,
+        rssflx_bin1: float | None = None,
+        rssflx_bin2: float | None = None,
+        rssflx_bin3: float | None = None,
+        rss_rh80_massfac: float | None = None,
+        rss_dry_massfac: float | None = None,
+        ssalt_wind_exp: float | None = None,
+        ssalt_grythe_rho: float | None = None,
+        ssalt_albert_scale: float | None = None,
+        lake_threshold: float | None = None,
+        dust_u_thresh_base: float | None = None,
+        dust_c_saltation: float | None = None,
+        dust_clay_moisture_weight: float | None = None,
+        dust_snow_max: float | None = None,
+        opt_scale_ss: float | None = None,
+        opt_scale_dd: float | None = None,
+        opt_scale_om: float | None = None,
+        opt_scale_bc: float | None = None,
+        opt_scale_su: float | None = None,
+        epstau: float | None = None,
+        om_hydrophobic_rh_idx: int | None = None,
+    ) -> AerosolConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float | int]) -> AerosolConstants: ...
+    @property
+    def rssflx_bin1(self) -> float: ...
+    @property
+    def rssflx_bin2(self) -> float: ...
+    @property
+    def rssflx_bin3(self) -> float: ...
+    @property
+    def rss_rh80_massfac(self) -> float: ...
+    @property
+    def rss_dry_massfac(self) -> float: ...
+    @property
+    def ssalt_wind_exp(self) -> float: ...
+    @property
+    def ssalt_grythe_rho(self) -> float: ...
+    @property
+    def ssalt_albert_scale(self) -> float: ...
+    @property
+    def lake_threshold(self) -> float: ...
+    @property
+    def dust_u_thresh_base(self) -> float: ...
+    @property
+    def dust_c_saltation(self) -> float: ...
+    @property
+    def dust_clay_moisture_weight(self) -> float: ...
+    @property
+    def dust_snow_max(self) -> float: ...
+    @property
+    def opt_scale_ss(self) -> float: ...
+    @property
+    def opt_scale_dd(self) -> float: ...
+    @property
+    def opt_scale_om(self) -> float: ...
+    @property
+    def opt_scale_bc(self) -> float: ...
+    @property
+    def opt_scale_su(self) -> float: ...
+    @property
+    def epstau(self) -> float: ...
+    @property
+    def om_hydrophobic_rh_idx(self) -> int: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float | int]: ...
+    def overrides(self) -> dict[str, float | int]: ...
+    def replace(self, **kwargs: float | int | None) -> AerosolConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float | int]]]: ...
+
+class CamsHygroscopicExtinction:
+    def __new__(
+        cls,
+        *,
+        species_fractions: Sequence[float] | None = None,
+        ss_rh80_flag: bool = True,
+        aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+    ) -> CamsHygroscopicExtinction: ...
+    @classmethod
+    def cams_tropospheric_mix(
+        cls,
+        *,
+        ss_rh80_flag: bool = True,
+        aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+    ) -> CamsHygroscopicExtinction: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> CamsHygroscopicExtinction: ...
+    @property
+    def species_fractions(self) -> list[float]: ...
+    @property
+    def ss_rh80_flag(self) -> bool: ...
+    @property
+    def aerosol_constants(self) -> AerosolConstants: ...
+    def extinction_coeff(self, rh: float, mass_conc: float) -> float: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
+
+class StreamingCloudCoverAccumulator:
+    def __init__(
+        self,
+        nlev: int,
+        ncol: int,
+        p_sfc: Any,
+        *,
+        scheme: str | int | None = None,
+        decorr_lat_mode: str | int | None = None,
+        lat_rad: Any | None = None,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+        cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
+        dtype: Any | None = None,
+    ) -> None: ...
+    @property
+    def direction(self) -> str: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def ncol(self) -> int: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> dict[str, int]: ...
+    def reset(self) -> None: ...
+    def feed_chunk(
+        self,
+        p_half_top: Any,
+        cc: Any,
+        k_start: int,
+        k_stop: int,
+        *,
+        p_mid: Any | None = None,
+        t: Any | None = None,
+    ) -> bool: ...
+    def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
+
+class StreamingCloudBaseLevelsAccumulator:
+    def __init__(
+        self,
+        nlev: int,
+        ncol: int,
+        *,
+        cbase_conv_m: Any | None = None,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+        cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
+        dtype: Any | None = None,
+    ) -> None: ...
+    @property
+    def direction(self) -> str: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def ncol(self) -> int: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> dict[str, int]: ...
+    def reset(self) -> None: ...
+    def set_convective_base(self, cbase_conv_m: Any) -> None: ...
+    def feed_chunk(
+        self,
+        p: Any,
+        t: Any,
+        q: Any,
+        ql: Any,
+        qi: Any,
+        cc: Any,
+        geom: Any,
+        k_start: int,
+        k_stop: int,
+    ) -> bool: ...
+    def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
+
+class StreamingSeaFogAccumulator:
+    def __init__(
+        self,
+        nlev: int,
+        ncol: int,
+        *,
+        algorithm: str | int | None = None,
+        sst: Any | None = None,
+        aer_ext_sfc: Any | None = None,
+        eis: Any | None = None,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+        moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+        cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
+        dtype: Any | None = None,
+    ) -> None: ...
+    @property
+    def direction(self) -> str: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def ncol(self) -> int: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> dict[str, int]: ...
+    def reset(self) -> None: ...
+    def set_surface_context(
+        self,
+        *,
+        sst: Any | None = None,
+        aer_ext_sfc: Any | None = None,
+        eis: Any | None = None,
+    ) -> None: ...
+    def feed_chunk(
+        self,
+        t: Any,
+        q: Any,
+        p: Any,
+        geom: Any,
+        ql: Any,
+        qi: Any,
+        qr: Any,
+        qs: Any,
+        cc: Any,
+        k_start: int,
+        k_stop: int,
+        *,
+        dp: Any | None = None,
+    ) -> bool: ...
+    def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
+
+def physics_diagnose_cloud_cover(
+    p_half: Any,
+    cc: Any,
+    *,
+    scheme: str | int | None = None,
+    decorr_lat_mode: str | int | None = None,
+    p_mid: Any | None = None,
+    t: Any | None = None,
+    lat_rad: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_cloud_base_and_levels(
+    p: Any,
+    t: Any,
+    q: Any,
+    ql: Any,
+    qi: Any,
+    cc: Any,
+    geom: Any,
+    *,
+    cbase_conv_m: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_precip_type(
+    fplcl: Any,
+    fplcn: Any,
+    fplsl: Any,
+    fplsn: Any,
+    rainfrac_toprfz: Any,
+    t2m: Any,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_visibility(
+    p: Any,
+    t: Any,
+    ql: Any,
+    qi: Any,
+    qr: Any,
+    qs: Any,
+    *,
+    aer_ext: Any | None = None,
+    algorithm: str | int | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_visibility_with_aerosol_model(
+    p: Any,
+    t: Any,
+    ql: Any,
+    qi: Any,
+    qr: Any,
+    qs: Any,
+    rh: Any,
+    aer_mass_conc: Any,
+    *,
+    algorithm: str | int | None = None,
+    aerosol_model: CamsHygroscopicExtinction | str | Mapping[str, Any] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_sea_fog(
+    t: Any,
+    q: Any,
+    p: Any,
+    geom: Any,
+    ql: Any,
+    qi: Any,
+    qr: Any,
+    qs: Any,
+    cc: Any,
+    *,
+    p_half_or_dp: Any | None = None,
+    sst: Any | None = None,
+    aer_ext_sfc: Any | None = None,
+    eis: Any | None = None,
+    algorithm: str | int | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+    cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_sea_salt_emission(
+    wind10: Any,
+    lsm: Any,
+    lake_cover: Any,
+    sea_ice: Any,
+    sst: Any,
+    rh: Any,
+    *,
+    scheme: str | int | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_dust_emission_potential(
+    u_star: Any,
+    wind_gust: Any,
+    bare_soil_frac: Any,
+    clay_frac: Any,
+    soil_moisture: Any,
+    snow_depth: Any,
+    z0m: Any,
+    rho_air: Any,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_aerosol_optics_550nm(
+    p: Any,
+    dp: Any,
+    t: Any,
+    q: Any,
+    ss1: Any,
+    ss2: Any,
+    ss3: Any,
+    dd1: Any,
+    dd2: Any,
+    dd3: Any,
+    om_phil: Any,
+    om_phob: Any,
+    bc_phil: Any,
+    bc_phob: Any,
+    su: Any,
+    *,
+    ss_rh80_flag: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+    aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_aerosol_lidar_532nm(
+    p: Any,
+    dp: Any,
+    dz: Any,
+    t: Any,
+    ss1: Any,
+    ss2: Any,
+    ss3: Any,
+    dd1: Any,
+    dd2: Any,
+    dd3: Any,
+    om_phil: Any,
+    om_phob: Any,
+    bc_phil: Any,
+    bc_phob: Any,
+    su: Any,
+    rh: Any,
+    *,
+    ss_rh80_flag: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+
 # --- remap_927.rs ---
 def apache_remap_927(
     t: Any,

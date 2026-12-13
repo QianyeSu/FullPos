@@ -59,7 +59,7 @@ pub const DEFAULT_EDR_ZB: [f64; 5] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Stage 0 config + Stage 1B validated CY49R1 PBL constants
+// PBL height configuration and validated CY49R1 PBL constants
 // ---------------------------------------------------------------------------
 
 /// Configuration for bulk-Richardson / parcel-excess PBL height diagnostics.
@@ -82,7 +82,7 @@ impl Default for PblHeightConfig {
 }
 
 impl PblHeightConfig {
-    /// Convert this Stage 0 configuration into a full [`PblConstants`] overriding `ri_crit`.
+    /// Convert this configuration into a full [`PblConstants`] overriding `ri_crit`.
     #[inline]
     pub fn to_pbl_constants(&self) -> PblConstants {
         PblConstants {
@@ -108,7 +108,7 @@ pub struct PblConstants {
     pub sv_eps: f64,
     /// Minimum squared wind speed / shear security constant `REPDU2` [m2 s-2] (`0.01`).
     pub repdu2: f64,
-    /// Layer Richardson overshoot cap `ZRICRI` [1] (`VDFHGHTN`, default `50.0`, reserved for Stage 3 EDMF/`CUBASEN` integration).
+    /// Layer Richardson overshoot cap `ZRICRI` [1] (`VDFHGHTN`, default `50.0`, reserved for EDMF/`CUBASEN` integration).
     pub pbl_ri_cap: f64,
 
     // --- VDFEIS / Marine BL Inversion (8) ---
@@ -388,7 +388,7 @@ pub struct CustomPbl(pub ResolvedPblConstants);
 
 macro_rules! define_pbl_const_source {
     ($($f:ident),+ $(,)?) => {
-        /// Zero-overhead constant provider trait for Stage 1B PBL diagnostics.
+        /// Zero-overhead constant provider trait for CY49R1 PBL diagnostics.
         pub trait PblConstSource: Copy + Sync {
             $(fn $f(self) -> f64;)+
             fn tofd_zfact2(self) -> f64;

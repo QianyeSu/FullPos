@@ -71,6 +71,10 @@ STREAMING_CONTRACT_ALLOWLIST_RE = re.compile(
 STREAMING_REQUIRE_VALUE_RE = re.compile(r"parity|streaming|chunk|budget|zarr|dask")
 METADATA_ATTR_ONLY_RE = re.compile(r"\.(?:shape|dtype|dims|ndim)\b")
 TEST_ISSUE_SUFFIX_RE = re.compile(r"^test_.*_[0-9]+\.py$")
+ROADMAP_STAGE_FILENAME_RE = re.compile(
+    r"(?:^|[_-])(?:stage|phase)[_-]?\d+[a-z]?(?:[_.-]|$)",
+    re.IGNORECASE,
+)
 
 CPD_SKIP_DIRS = {"tests", "target", "extern", "archive"}
 PYTHON_TOKEN_RE = re.compile(
@@ -910,11 +914,31 @@ def check_test_filename_issue_suffix(name: str) -> str | None:
     return None
 
 
+def check_roadmap_stage_filename(name: str) -> str | None:
+    """Flag source, test, fixture, or tool filenames encoding roadmap stage/phase labels."""
+    if ROADMAP_STAGE_FILENAME_RE.search(name):
+        return (
+            "filename must use semantic domain naming instead of a roadmap "
+            f"stage/phase label: {name}"
+        )
+    return None
+
+
 def scan_test_filename_issue_suffixes(root: pathlib.Path) -> list[str]:
     """Ensure tests/test_*.py filenames do not regress to _<issue>.py suffixes."""
     errors: list[str] = []
     for path in _iter_tracked_files(root, ("tests",)):
         msg = check_test_filename_issue_suffix(path.name)
+        if msg is not None:
+            errors.append(f"{msg} ({path.relative_to(root).as_posix()})")
+    return errors
+
+
+def scan_roadmap_stage_filenames(root: pathlib.Path) -> list[str]:
+    """Ensure tracked files under rust/, src/, tests/, and tools/ avoid stage/phase labels."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("rust", "src", "tests", "tools")):
+        msg = check_roadmap_stage_filename(path.name)
         if msg is not None:
             errors.append(f"{msg} ({path.relative_to(root).as_posix()})")
     return errors
@@ -930,6 +954,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_api_doc_coverage(root))
     errors.extend(scan_streaming_value_assertions(root))
     errors.extend(scan_test_filename_issue_suffixes(root))
+    errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_golden_fixtures(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))

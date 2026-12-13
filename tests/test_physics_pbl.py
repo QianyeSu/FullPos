@@ -1,4 +1,4 @@
-"""Tests for Stage 1B ``fullpos.physics`` PBL, inversion, EDR, ducting, and TOFD diagnostics."""
+"""Tests for ``fullpos.physics`` PBL, inversion, EDR, ducting, and TOFD diagnostics."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-STAGE1B_PUBLIC_EXPORTS: tuple[str, ...] = (
+PBL_PUBLIC_EXPORTS: tuple[str, ...] = (
     "PblConstants",
     "diagnose_cat_ellrod",
     "diagnose_convective_velocity_scale",
@@ -39,7 +39,7 @@ STAGE1B_PUBLIC_EXPORTS: tuple[str, ...] = (
 )
 
 
-def _has_stage1b_native() -> bool:
+def _has_pbl_native() -> bool:
     try:
         import fullpos._fullpos_rs as rs
     except ImportError:
@@ -52,7 +52,7 @@ def _has_stage1b_native() -> bool:
     )
 
 
-def test_stage1b_lazy_import_and_exports() -> None:
+def test_pbl_lazy_import_and_exports() -> None:
     repo_src = REPO_ROOT / "src"
     code = f"""
 import sys
@@ -78,7 +78,7 @@ blocked = sorted(
 )
 assert not blocked, f"Unexpected eager imports on import fullpos.physics: {{blocked}}"
 
-expected = {STAGE1B_PUBLIC_EXPORTS!r}
+expected = {PBL_PUBLIC_EXPORTS!r}
 for sym in expected:
     assert sym in phys.__all__
     assert sym in dir(phys)
@@ -98,7 +98,7 @@ assert not blocked_after, f"Unexpected heavy imports after resolving functions: 
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_stage1b_argument_validation_contracts() -> None:
+def test_pbl_argument_validation_contracts() -> None:
     arr3 = np.ones((4, 3), dtype=np.float64)
     arr2 = np.ones((3,), dtype=np.float64)
 
@@ -136,13 +136,13 @@ def test_stage1b_argument_validation_contracts() -> None:
         fp_physics.diagnose_tofd(ds, arr3, arr3, arr2)
 
 
-def _install_mock_stage1b_native(
+def _install_mock_pbl_native(
     monkeypatch: pytest.MonkeyPatch,
     *,
     stream_log: list[tuple[str, int, int]] | None = None,
     conv_pbl_log: list[Any] | None = None,
 ) -> None:
-    if not _has_stage1b_native():
+    if not _has_pbl_native():
         monkeypatch.setattr(rb_mod, "_set_rust_scoped_threads", lambda _n: None)
     monkeypatch.setattr(xa, "_FN_CACHE", {})
     monkeypatch.setattr(pbl_mod, "coerce_constants", lambda c: None)
@@ -302,11 +302,11 @@ def _install_mock_stage1b_native(
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_stage1b_mocked_streaming_layouts_and_dtypes(
+def test_pbl_mocked_streaming_layouts_and_dtypes(
     monkeypatch: pytest.MonkeyPatch, dtype: Any
 ) -> None:
     stream_log: list[tuple[str, int, int]] = []
-    _install_mock_stage1b_native(monkeypatch, stream_log=stream_log)
+    _install_mock_pbl_native(monkeypatch, stream_log=stream_log)
     fullpos.register_xarray_accessor()
 
     # Non-default vertical axis (time, level, lat, lon) with chunks along level & lat.
@@ -369,11 +369,11 @@ def test_stage1b_mocked_streaming_layouts_and_dtypes(
     assert duct_full["refractivity"].shape == shape
 
 
-def test_stage1b_mocked_pointwise_3d_dataset_and_dask(
+def test_pbl_mocked_pointwise_3d_dataset_and_dask(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conv_pbl_log: list[Any] = []
-    _install_mock_stage1b_native(monkeypatch, conv_pbl_log=conv_pbl_log)
+    _install_mock_pbl_native(monkeypatch, conv_pbl_log=conv_pbl_log)
     fullpos.register_xarray_accessor()
 
     # Check __slots__ preserved on accessors
@@ -503,11 +503,11 @@ def test_stage1b_mocked_pointwise_3d_dataset_and_dask(
 
 
 @pytest.mark.skipif(
-    not _has_stage1b_native(),
-    reason="compiled Stage 1B fullpos._fullpos_rs PBL bindings not available",
+    not _has_pbl_native(),
+    reason="compiled fullpos._fullpos_rs PBL bindings not available",
 )
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_native_stage1b_end_to_end(dtype: Any) -> None:
+def test_native_pbl_end_to_end(dtype: Any) -> None:
     import pickle
 
     pc_def = fp_physics.PblConstants()

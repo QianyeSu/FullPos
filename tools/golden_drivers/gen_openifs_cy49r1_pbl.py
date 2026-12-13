@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Generate version-pinned official OpenIFS CY49R1 Stage 1B PBL Golden fixtures.
+"""Generate version-pinned official OpenIFS CY49R1 PBL Golden fixtures.
 
 Compiles unmodified ECMWF OpenIFS CY49R1 PBL routines (VDFDPBL, VDFEIS,
 VDFTOFDC, DUCTDIA, DIAG_TURB) plus VDFHGHTN PRI/PKHVFL reference formulas
 together with ``openifs_cy49r1_pbl_shim.F90`` inside a temporary build
 directory, executes all diagnostic cases, and emits
-``tests/fixtures/golden/openifs_cy49r1_physics_stage1b_v1.json``.
+``tests/fixtures/golden/openifs_cy49r1_physics_pbl_v1.json``.
 """
 
 from __future__ import annotations
@@ -763,7 +763,7 @@ def main() -> None:
         }
 
         write_golden_fixture(
-            args.out_dir / "openifs_cy49r1_physics_stage1b_v1.json",
+            args.out_dir / "openifs_cy49r1_physics_pbl_v1.json",
             payload,
             repo_root=REPO_ROOT,
         )

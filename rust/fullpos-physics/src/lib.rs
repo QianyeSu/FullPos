@@ -37,7 +37,7 @@ mod tests {
     use super::ThermodynamicConstants;
 
     #[test]
-    fn capabilities_reports_stage0_modules_and_precisions() {
+    fn capabilities_reports_physics_modules_and_precisions() {
         let caps = capabilities();
         assert_eq!(caps.crate_name, "fullpos-physics");
         assert_eq!(caps.openifs_cycle, "CY49R1");

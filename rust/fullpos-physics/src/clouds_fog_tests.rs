@@ -1,0 +1,684 @@
+use fullpos_core::constants::RG;
+use fullpos_core::streaming::{StreamDirection, StreamingAccumulator};
+use fullpos_core::PAR_WORK_THRESHOLD;
+
+use super::*;
+use crate::aerosol::ZeroAerosolExtinction;
+
+struct ConstAerosolExt(f64);
+
+impl AerosolExtinctionModel for ConstAerosolExt {
+    fn extinction_coeff(&self, rh: f64, mass_conc: f64) -> f64 {
+        self.0 * (1.0 + rh.clamp(0.0, 1.0)) * mass_conc.max(0.0)
+    }
+}
+
+#[test]
+fn configs_and_cloud_fog_constants_validation() {
+    assert_eq!(
+        CloudOverlapScheme::default(),
+        CloudOverlapScheme::MaximumRandom
+    );
+    let vt = VisibilityThresholds {
+        dense_fog_m: 150.0,
+        fog_m: 900.0,
+        mist_m: 8000.0,
+        contrast_threshold: 0.05,
+    };
+    let cfc = vt.to_cloud_fog_constants();
+    assert_eq!(cfc.dense_fog_vis_m, 150.0);
+    assert_eq!(cfc.fog_vis_m, 900.0);
+    assert_eq!(cfc.mist_vis_m, 8000.0);
+    assert_eq!(cfc.contrast_threshold, 0.05);
+    assert!(!cfc.is_default());
+    assert!(cfc.validate().is_ok());
+
+    let def = CloudFogConstants::default();
+    assert!(def.is_default());
+    assert!(def.validate().is_ok());
+    assert!(use_default_cloud_fog(None));
+    assert!(use_default_cloud_fog(Some(&def)));
+    assert_eq!(def.rbase0_m, 25_000.0);
+    assert_eq!(def.ifsrad_rsaswa, 2.672e-2);
+    assert_eq!(def.ifsrad_rsaswb, 1.320);
+    assert_eq!(def.ifsrad_rsfua0, -9.45458e-5);
+    assert_eq!(def.ifsrad_rsfua1, 2.52061);
+
+    let resolved = resolve_custom_cloud_fog(None).unwrap();
+    assert_eq!(resolved.zlogneta(), 3.912023_f64);
+    assert_eq!(resolved.zrayext(), DefaultCloudFog.zrayext());
+    assert_eq!(resolved.ifsrad_k_liq(), DefaultCloudFog.ifsrad_k_liq());
+    assert_eq!(resolved.ifsrad_k_ice(), DefaultCloudFog.ifsrad_k_ice());
+
+    assert!(CloudFogConstants {
+        retahb: 0.85,
+        retamb: 0.80,
+        ..def
+    }
+    .validate()
+    .is_err());
+    assert!(CloudFogConstants {
+        contrast_threshold: 1.0,
+        ..def
+    }
+    .validate()
+    .is_err());
+    assert!(CloudFogConstants {
+        dense_fog_vis_m: 1200.0,
+        fog_vis_m: 1000.0,
+        ..def
+    }
+    .validate()
+    .is_err());
+    assert!(CloudFogConstants {
+        ifsrad_rsfua0: f64::NAN,
+        ..def
+    }
+    .validate()
+    .is_err());
+}
+
+#[test]
+fn cloud_cover_schemes_and_streaming_parity() {
+    let nlev = 6usize;
+    let ncol = 3usize;
+    // Half-level pressures (7, 3) with surface pressure 100000 Pa
+    let p_half: Vec<f64> = vec![
+        0.0, 0.0, 0.0, // k=0
+        15_000.0, 15_000.0, 15_000.0, // k=1 (eta=0.15 < 0.45, high)
+        35_000.0, 35_000.0, 35_000.0, // k=2 (eta=0.35 < 0.45, high)
+        55_000.0, 55_000.0, 55_000.0, // k=3 (eta=0.55 in [0.45, 0.80], mid)
+        75_000.0, 75_000.0, 75_000.0, // k=4 (eta=0.75 in [0.45, 0.80], mid)
+        88_000.0, 88_000.0, 88_000.0, // k=5 (eta=0.88 > 0.80, low)
+        100_000.0, 100_000.0, 100_000.0, // surface
+    ];
+    let p_mid: Vec<f64> = vec![
+        7_500.0, 7_500.0, 7_500.0, 25_000.0, 25_000.0, 25_000.0, 45_000.0, 45_000.0, 45_000.0,
+        65_000.0, 65_000.0, 65_000.0, 81_500.0, 81_500.0, 81_500.0, 94_000.0, 94_000.0, 94_000.0,
+    ];
+    let t: Vec<f64> = vec![
+        215.0, 215.0, 215.0, 230.0, 230.0, 230.0, 250.0, 250.0, 250.0, 265.0, 265.0, 265.0, 278.0,
+        278.0, 278.0, 288.0, 288.0, 288.0,
+    ];
+    let cc: Vec<f64> = vec![
+        0.0, 0.2, 0.4, // k=0
+        0.3, 0.5, 0.4, // k=1
+        0.0, 0.2, 0.0, // k=2
+        0.4, 0.6, 0.3, // k=3
+        0.4, 0.0, 0.7, // k=4
+        0.5, 0.8, 0.2, // k=5
+    ];
+    let lat_rad = vec![0.0_f64, 0.5, -1.0];
+
+    for &(scheme, mode) in &[
+        (CloudOverlapScheme::MaximumRandom, DecorrLatMode::Constant),
+        (CloudOverlapScheme::Maximum, DecorrLatMode::Constant),
+        (CloudOverlapScheme::Random, DecorrLatMode::Constant),
+        (
+            CloudOverlapScheme::GeneralizedExponential,
+            DecorrLatMode::Constant,
+        ),
+        (
+            CloudOverlapScheme::GeneralizedExponential,
+            DecorrLatMode::LinearLat,
+        ),
+        (
+            CloudOverlapScheme::GeneralizedExponential,
+            DecorrLatMode::CosineSqLat,
+        ),
+    ] {
+        let batch = diagnose_cloud_cover_batch_with_constants(
+            &p_half,
+            &cc,
+            nlev,
+            ncol,
+            scheme,
+            mode,
+            Some(&p_mid),
+            Some(&t),
+            Some(&lat_rad),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let p_sfc = &p_half[nlev * ncol..];
+        let mut acc = StreamingCloudCoverAccumulator::new(
+            nlev,
+            ncol,
+            p_sfc,
+            scheme,
+            mode,
+            Some(&lat_rad),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(acc.direction(), StreamDirection::TopDown);
+        assert!(acc.estimate_memory_bytes(2).unwrap().peak_bytes > 0);
+        for (ks, ke) in [(0, 2), (2, 4), (4, 6)] {
+            acc.feed_chunk(
+                &p_half[ks * ncol..ke * ncol],
+                &cc[ks * ncol..ke * ncol],
+                Some(&p_mid[ks * ncol..ke * ncol]),
+                Some(&t[ks * ncol..ke * ncol]),
+                ks,
+                ke,
+            )
+            .unwrap();
+        }
+        let streamed = acc.finalize_with_consume(true).unwrap();
+        assert_eq!(batch, streamed);
+        assert!(acc.finalize().is_err());
+        acc.reset();
+
+        for j in 0..ncol {
+            assert!((0.0..=1.0).contains(&batch.tcc[j]));
+            assert!(batch.tcc[j] + 1.0e-12 >= batch.hcc[j]);
+            assert!(batch.tcc[j] + 1.0e-12 >= batch.mcc[j]);
+            assert!(batch.tcc[j] + 1.0e-12 >= batch.lcc[j]);
+        }
+    }
+
+    // Verify Maximum overlap analytical expectations on col 0
+    let max_b = diagnose_cloud_cover_batch_with_constants(
+        &p_half,
+        &cc,
+        nlev,
+        ncol,
+        CloudOverlapScheme::Maximum,
+        DecorrLatMode::Constant,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!((max_b.tcc[0] - 0.5).abs() < 1e-14);
+    assert!((max_b.hcc[0] - 0.3).abs() < 1e-14);
+    assert!((max_b.mcc[0] - 0.4).abs() < 1e-14);
+    assert!((max_b.lcc[0] - 0.5).abs() < 1e-14);
+}
+
+#[test]
+fn cloud_base_levels_and_wet_bulb_streaming_parity() {
+    let nlev = 6usize;
+    let ncol = 2usize;
+    let p = vec![
+        10_000.0, 10_000.0, 30_000.0, 30_000.0, 50_000.0, 50_000.0, 70_000.0, 70_000.0, 85_000.0,
+        85_000.0, 99_000.0, 99_000.0,
+    ];
+    let z = [16_000.0, 9_000.0, 5_500.0, 3_000.0, 1_500.0, 100.0];
+    let mut geom = vec![0.0; nlev * ncol];
+    for k in 0..nlev {
+        geom[k * ncol] = z[k] * RG;
+        geom[k * ncol + 1] = z[k] * RG;
+    }
+    // Col 0: warm surface (285 K) cooling monotonically through 273.16 and 263.16
+    // Col 1: clear sky and cold everywhere (<= 260 K)
+    let t = vec![
+        220.0, 215.0, 245.0, 235.0, 260.0, 245.0, 270.0, 250.0, 278.0, 255.0, 285.0, 260.0,
+    ];
+    let q = vec![
+        1.0e-5, 1.0e-5, 2.0e-4, 1.0e-4, 1.0e-3, 2.0e-4, 3.0e-3, 4.0e-4, 5.5e-3, 6.0e-4, 8.5e-3,
+        8.0e-4,
+    ];
+    let ql = vec![
+        0.0, 0.0, 0.0, 0.0, 1.0e-4, 0.0, 2.0e-4, 0.0, 5.0e-5, 0.0, 0.0, 0.0,
+    ];
+    let qi = vec![0.0; nlev * ncol];
+    let cc = vec![0.0, 0.0, 0.0, 0.0, 0.7, 0.0, 0.3, 0.0, 0.2, 0.0, 0.0, 0.0];
+    let conv_base = vec![1200.0, 25_000.0];
+
+    let batch = diagnose_cloud_base_and_levels_batch_with_constants(
+        &p,
+        &t,
+        &q,
+        &ql,
+        &qi,
+        &cc,
+        &geom,
+        nlev,
+        ncol,
+        Some(&conv_base),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Col 0: stratiform base at k=4 (1500m), convective 1200m -> min = 1200m; ceiling (>0.5) at k=2 (5500m)
+    assert!((batch.cbase_m[0] - 1200.0).abs() < 1e-12);
+    assert!((batch.ceiling_m[0] - 5500.0).abs() < 1e-12);
+    assert!(batch.zero_deg_level_m[0] > 1500.0 && batch.zero_deg_level_m[0] < 3000.0);
+    assert!(batch.minus10_deg_level_m[0] > 3000.0 && batch.minus10_deg_level_m[0] < 5500.0);
+    assert!(
+        batch.twetb_0c_level_m[0] > 0.0 && batch.twetb_0c_level_m[0] < batch.zero_deg_level_m[0]
+    );
+    assert!(
+        batch.twetb_1c_level_m[0] > 0.0 && batch.twetb_1c_level_m[0] < batch.twetb_0c_level_m[0]
+    );
+
+    // Col 1: clear sky -> 25000 m, all level crossings 0.0 m
+    assert_eq!(batch.cbase_m[1], 25_000.0);
+    assert_eq!(batch.ceiling_m[1], 25_000.0);
+    assert_eq!(batch.zero_deg_level_m[1], 0.0);
+    assert_eq!(batch.minus10_deg_level_m[1], 0.0);
+
+    // Bottom-up streaming chunked parity
+    let mut acc = StreamingCloudBaseAccumulator::new(nlev, ncol, None, None)
+        .unwrap()
+        .with_convective_base(&conv_base)
+        .unwrap();
+    assert_eq!(acc.direction(), StreamDirection::BottomUp);
+    for (ks, ke) in [(3, 6), (0, 3)] {
+        acc.feed_chunk(
+            &p[ks * ncol..ke * ncol],
+            &t[ks * ncol..ke * ncol],
+            &q[ks * ncol..ke * ncol],
+            &ql[ks * ncol..ke * ncol],
+            &qi[ks * ncol..ke * ncol],
+            &cc[ks * ncol..ke * ncol],
+            &geom[ks * ncol..ke * ncol],
+            ks,
+            ke,
+        )
+        .unwrap();
+    }
+    let streamed = acc.finalize_with_consume(true).unwrap();
+    assert_eq!(batch, streamed);
+}
+
+#[test]
+fn precip_type_wmo_codes_match_diag_clouds() {
+    let fplcl = [0.0, 1.0e-4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let fplcn = [0.0; 8];
+    let fplsl = [0.0, 1.0e-4, 5.0e-5, 1.0e-5, 0.0, 8.0e-5, 3.0e-5, 8.0e-5];
+    let fplsn = [0.0, 0.0, 5.0e-5, 9.0e-5, 1.0e-4, 2.0e-5, 7.0e-5, 2.0e-5];
+    let rf_top = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.9];
+    let t2m = [280.0, 280.0, 275.0, 275.0, 270.0, 270.0, 270.0, 270.0];
+    let res = diagnose_precip_type_batch_with_constants(
+        &fplcl, &fplcn, &fplsl, &fplsn, &rf_top, &t2m, None, None,
+    )
+    .unwrap();
+    assert_eq!(res.precip_type, vec![0, 1, 7, 6, 5, 12, 8, 3]);
+    assert_eq!(res.freezing_rain_flux[0], 0.0);
+    assert_eq!(res.freezing_rain_flux[1], 0.0);
+    assert!((res.freezing_rain_flux[5] - 8.0e-5).abs() < 1e-15);
+    assert!((res.freezing_rain_flux[7] - 8.0e-5).abs() < 1e-15);
+}
+
+#[test]
+fn radvis_obsfit_ifsrad_and_aerosol_model_consistency() {
+    let p = vec![101_325.0_f64; 5];
+    let t = vec![283.15_f64; 5];
+    // clear, mist-ish aerosol, fog liquid, dense liquid fog, snow/rain
+    let ql = vec![0.0, 0.0, 8.0e-5, 5.0e-4, 0.0];
+    let qi = vec![0.0, 0.0, 0.0, 0.0, 0.0];
+    let qr = vec![0.0, 0.0, 0.0, 0.0, 2.0e-4];
+    let qs = vec![0.0, 0.0, 0.0, 0.0, 1.5e-4];
+    let aer = vec![0.0, 6.0e-4, 0.0, 0.0, 0.0];
+
+    let obs = diagnose_visibility_batch_with_constants(
+        &p,
+        &t,
+        &ql,
+        &qi,
+        &qr,
+        &qs,
+        Some(&aer),
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!((obs.vis_all[0] - 1.0e5).abs() < 1e-9);
+    assert_eq!(obs.vis_regime[0], 0);
+    assert_eq!(obs.vis_regime[1], 1); // Rayleigh + 6e-4 -> ~6121 m -> mist_haze
+    assert!(obs.vis_all[2] < 1000.0 && obs.vis_all[2] > 200.0);
+    assert_eq!(obs.vis_regime[2], 2);
+    assert!(obs.vis_all[3] < 200.0);
+    assert_eq!(obs.vis_regime[3], 3);
+    assert!(obs.ext_hydrometeor[4] > 0.0);
+
+    let ifs = diagnose_visibility_batch_with_constants(
+        &p,
+        &t,
+        &ql,
+        &qi,
+        &qr,
+        &qs,
+        Some(&aer),
+        VisibilityAlgorithm::IfsRad,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!((ifs.vis_all[0] - 1.0e5).abs() < 1e-9);
+    assert!(ifs.vis_all[3] < 500.0);
+    assert!((ifs.vis_aer[1] - obs.vis_aer[1]).abs() < 1e-12);
+
+    // ZeroAerosolExtinction matches aer_ext = None
+    let rh = vec![0.8; 5];
+    let mass = vec![1.0e-6; 5];
+    let zero_mod = diagnose_visibility_with_aerosol_model_batch_with_constants(
+        &p,
+        &t,
+        &ql,
+        &qi,
+        &qr,
+        &qs,
+        &rh,
+        &mass,
+        VisibilityAlgorithm::ObsFit,
+        &ZeroAerosolExtinction,
+        None,
+        None,
+    )
+    .unwrap();
+    let none_aer = diagnose_visibility_batch_with_constants(
+        &p,
+        &t,
+        &ql,
+        &qi,
+        &qr,
+        &qs,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(zero_mod.vis_all, none_aer.vis_all);
+
+    let custom_aer = ConstAerosolExt(400.0);
+    let mod_res = diagnose_visibility_with_aerosol_model_batch_with_constants(
+        &p,
+        &t,
+        &ql,
+        &qi,
+        &qr,
+        &qs,
+        &rh,
+        &mass,
+        VisibilityAlgorithm::ObsFit,
+        &custom_aer,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(mod_res.vis_aer[0] < 1.0e5);
+    let concrete_res = diagnose_visibility_with_concrete_aerosol_model_batch_with_constants(
+        &p,
+        &t,
+        &ql,
+        &qi,
+        &qr,
+        &qs,
+        &rh,
+        &mass,
+        VisibilityAlgorithm::ObsFit,
+        &custom_aer,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(concrete_res, mod_res);
+}
+
+#[test]
+fn sea_fog_four_layer_regimes_and_streaming_parity() {
+    let nlev = 5usize;
+    let ncol = 5usize;
+    // Regimes:
+    // col 0: none (clear, dry, vis = 100 km)
+    // col 1: mist_haze (vis ~ 5 km via aerosol, dry, no BL stratus)
+    // col 2: advection_cooling_sea_fog (dense sfc fog, T_sfc > SST)
+    // col 3: steam_evaporation_sea_fog (dense sfc fog, T_sfc < SST)
+    // col 4: lifted_marine_stratus (clear sfc, cloud base at 250 m <= 500 m, EIS > 0)
+    let z = [2_500.0, 1_200.0, 500.0, 250.0, 20.0];
+    let p_col = [75_000.0, 88_000.0, 95_500.0, 98_400.0, 101_000.0];
+    let ph_col = [70_000.0, 81_500.0, 91_750.0, 96_950.0, 99_700.0, 101_200.0];
+
+    let mut t = vec![0.0_f64; nlev * ncol];
+    let mut q = vec![0.0_f64; nlev * ncol];
+    let mut p = vec![0.0_f64; nlev * ncol];
+    let mut geom = vec![0.0_f64; nlev * ncol];
+    let mut ql = vec![0.0_f64; nlev * ncol];
+    let qi = vec![0.0_f64; nlev * ncol];
+    let qr = vec![0.0_f64; nlev * ncol];
+    let qs = vec![0.0_f64; nlev * ncol];
+    let mut cc = vec![0.0_f64; nlev * ncol];
+    let mut p_half = vec![0.0_f64; (nlev + 1) * ncol];
+
+    for k in 0..nlev {
+        for j in 0..ncol {
+            let idx = k * ncol + j;
+            p[idx] = p_col[k];
+            geom[idx] = z[k] * RG;
+            t[idx] = 286.0 - 0.005 * z[k];
+            q[idx] = 5.0e-3;
+        }
+    }
+    for k in 0..=nlev {
+        for j in 0..ncol {
+            p_half[k * ncol + j] = ph_col[k];
+        }
+    }
+
+    // Col 2 & 3: surface fog
+    for j in [2usize, 3usize] {
+        for k in [3usize, 4usize] {
+            ql[k * ncol + j] = 3.5e-4;
+            cc[k * ncol + j] = 0.95;
+            q[k * ncol + j] = 9.5e-3;
+        }
+    }
+    // Col 4: lifted marine stratus at k=2..=3 (250..500 m), clear at k=4 (20 m)
+    for k in [2usize, 3usize] {
+        ql[k * ncol + 4] = 2.0e-4;
+        cc[k * ncol + 4] = 0.8;
+    }
+
+    let sst = vec![286.0, 286.0, 282.0, 291.0, 285.0];
+    let aer_ext_sfc = vec![0.0, 7.0e-4, 0.0, 0.0, 0.0];
+    let eis = vec![2.0, 2.0, 6.0, -1.0, 7.5];
+
+    let batch = diagnose_sea_fog_batch_with_constants(
+        &t,
+        &q,
+        &p,
+        &geom,
+        &ql,
+        &qi,
+        &qr,
+        &qs,
+        &cc,
+        nlev,
+        ncol,
+        Some(&p_half),
+        Some(&sst),
+        Some(&aer_ext_sfc),
+        Some(&eis),
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(batch.sea_fog_regime, vec![0, 1, 2, 3, 4]);
+    assert!(batch.fog_lwp_kg_m2[2] > 0.0);
+    assert!((batch.fog_base_z_m[2] - 20.0).abs() < 1e-12);
+    assert!((batch.fog_top_z_m[2] - 250.0).abs() < 1e-12);
+    assert!((batch.fog_depth_m[2] - 230.0).abs() < 1e-12);
+    assert!((batch.fog_base_z_m[4] - 250.0).abs() < 1e-12);
+    assert!((batch.fog_top_z_m[4] - 500.0).abs() < 1e-12);
+    assert!(batch.t_sfc_minus_sst_k[2] > 0.0);
+    assert!(batch.t_sfc_minus_sst_k[3] < 0.0);
+    assert!(batch.fog_base_z_m[0].is_nan());
+    assert_eq!(batch.fog_depth_m[0], 0.0);
+
+    // Build explicit dp slice for streaming parity
+    let mut dp = vec![0.0_f64; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            dp[k * ncol + j] = p_half[(k + 1) * ncol + j] - p_half[k * ncol + j];
+        }
+    }
+    let mut acc =
+        StreamingSeaFogAccumulator::new(nlev, ncol, VisibilityAlgorithm::ObsFit, None, None, None)
+            .unwrap()
+            .with_surface_context(Some(&sst), Some(&aer_ext_sfc), Some(&eis))
+            .unwrap();
+    assert_eq!(acc.direction(), StreamDirection::BottomUp);
+    acc.feed_chunk(
+        &t[3 * ncol..5 * ncol],
+        &q[3 * ncol..5 * ncol],
+        &p[3 * ncol..5 * ncol],
+        &geom[3 * ncol..5 * ncol],
+        &ql[3 * ncol..5 * ncol],
+        &qi[3 * ncol..5 * ncol],
+        &qr[3 * ncol..5 * ncol],
+        &qs[3 * ncol..5 * ncol],
+        &cc[3 * ncol..5 * ncol],
+        Some(&dp[3 * ncol..5 * ncol]),
+        3,
+        5,
+    )
+    .unwrap();
+    let early_done = acc
+        .feed_chunk(
+            &t[0..3 * ncol],
+            &q[0..3 * ncol],
+            &p[0..3 * ncol],
+            &geom[0..3 * ncol],
+            &ql[0..3 * ncol],
+            &qi[0..3 * ncol],
+            &qr[0..3 * ncol],
+            &qs[0..3 * ncol],
+            &cc[0..3 * ncol],
+            Some(&dp[0..3 * ncol]),
+            0,
+            3,
+        )
+        .unwrap();
+    assert!(early_done);
+    let streamed = acc.finalize_with_consume(true).unwrap();
+    let assert_nan_eq = |a: &[f64], b: &[f64]| {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!((x.is_nan() && y.is_nan()) || x == y, "{x} != {y}");
+        }
+    };
+    assert_nan_eq(&batch.vis_all_sfc, &streamed.vis_all_sfc);
+    assert_nan_eq(&batch.vis_cld_sfc, &streamed.vis_cld_sfc);
+    assert_nan_eq(&batch.ql_sfc, &streamed.ql_sfc);
+    assert_nan_eq(&batch.cc_sfc, &streamed.cc_sfc);
+    assert_nan_eq(&batch.fog_base_z_m, &streamed.fog_base_z_m);
+    assert_nan_eq(&batch.fog_top_z_m, &streamed.fog_top_z_m);
+    assert_nan_eq(&batch.fog_depth_m, &streamed.fog_depth_m);
+    assert_nan_eq(&batch.fog_lwp_kg_m2, &streamed.fog_lwp_kg_m2);
+    assert_nan_eq(&batch.rh_sfc, &streamed.rh_sfc);
+    assert_nan_eq(&batch.t_td_sfc_k, &streamed.t_td_sfc_k);
+    assert_nan_eq(&batch.t_sfc_minus_sst_k, &streamed.t_sfc_minus_sst_k);
+    assert_eq!(batch.sea_fog_regime, streamed.sea_fog_regime);
+}
+
+#[test]
+fn f32_and_parallel_threshold_tiled_consistency() {
+    let ncol = PAR_WORK_THRESHOLD + 64;
+    let p_f32 = vec![101_325.0_f32; ncol];
+    let t_f32 = vec![280.0_f32; ncol];
+    let ql_f32 = vec![2.5e-4_f32; ncol];
+    let zero_f32 = vec![0.0_f32; ncol];
+    let res = diagnose_visibility_batch_with_constants(
+        &p_f32,
+        &t_f32,
+        &ql_f32,
+        &zero_f32,
+        &zero_f32,
+        &zero_f32,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.vis_all.len(), ncol);
+    assert_eq!(res.vis_all[0], res.vis_all[ncol - 1]);
+    assert!(res.vis_all[0] < 200.0);
+    assert_eq!(res.vis_regime[0], 3);
+
+    // Dimension mismatch rejects cleanly
+    assert!(diagnose_precip_type_batch_with_constants(
+        &zero_f32,
+        &zero_f32[..10],
+        &zero_f32,
+        &zero_f32,
+        &zero_f32,
+        &t_f32,
+        None,
+        None,
+    )
+    .is_err());
+}
+
+#[test]
+fn custom_cloud_fog_constants_contrast_and_inversion_crossing() {
+    let custom_cf = CloudFogConstants {
+        contrast_threshold: 0.05,
+        rbase0_m: 18_000.0,
+        ..CloudFogConstants::default()
+    };
+    let p = [101_325.0_f64];
+    let t = [285.0_f64];
+    let z = [0.0_f64];
+    let vis_custom = diagnose_visibility_batch_with_constants(
+        &p,
+        &t,
+        &z,
+        &z,
+        &z,
+        &z,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        Some(&custom_cf),
+    )
+    .unwrap();
+    // Clean air with custom contrast threshold still hits rayleigh_vis_max_m = 100_000 m
+    assert!((vis_custom.vis_all[0] - 1.0e5).abs() < 1e-8);
+
+    // Double 0C crossing (inversion: warm near sfc, cold layer, warm aloft, cold aloft)
+    let p_col = [20_000.0, 50_000.0, 70_000.0, 85_000.0, 95_000.0, 100_000.0];
+    let t_col = [240.0, 265.0, 276.0, 270.0, 275.0, 280.0];
+    let q_col = [1.0e-4, 5.0e-4, 2.0e-3, 2.0e-3, 3.0e-3, 4.0e-3];
+    let zero_col = [0.0; 6];
+    let geom_col = [
+        12_000.0 * RG,
+        5_500.0 * RG,
+        3_000.0 * RG,
+        1_500.0 * RG,
+        500.0 * RG,
+        10.0 * RG,
+    ];
+    let cb = diagnose_cloud_base_and_levels_batch_with_constants(
+        &p_col,
+        &t_col,
+        &q_col,
+        &zero_col,
+        &zero_col,
+        &zero_col,
+        &geom_col,
+        6,
+        1,
+        None,
+        None,
+        Some(&custom_cf),
+    )
+    .unwrap();
+    assert_eq!(cb.cbase_m[0], 18_000.0);
+    // Second 0C crossing is between k=2 (3000 m, 276 K) and k=1 (5500 m, 265 K)
+    assert!(cb.zero_deg_level_m[0] > 3000.0 && cb.zero_deg_level_m[0] < 5500.0);
+}

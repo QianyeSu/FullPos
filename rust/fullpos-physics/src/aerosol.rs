@@ -1,4 +1,35 @@
-//! Aerosol optical extinction trait and zero-aerosol baseline model.
+//! Pure-Rust ECMWF OpenIFS CY49R1 aerosol emissions, 550 nm hygroscopic optics (`AER_RAD`),
+//! and 532 nm lidar backscatter (`AER_LIDSIM`) diagnostics.
+//!
+//! Implements:
+//! - Hygroscopic extinction models ([`AerosolExtinctionModel`], [`ZeroAerosolExtinction`],
+//!   and CY49R1 [`CamsHygroscopicExtinction`])
+//! - Validated runtime constants [`AerosolConstants`] (`su_aerp.F90`, `su_aerw.F90`,
+//!   `aer_ssalt*.F90`, `aer_dustemis.F90`, `aer_rad.F90`, `aer_lidsim.F90`) with
+//!   two-way zero-overhead monomorphization (`DefaultAerosol` vs `CustomAerosol`)
+//! - Sea-salt emissions ([`SeaSaltScheme::Gong`], [`SeaSaltScheme::Grythe2014`],
+//!   [`SeaSaltScheme::Albert2016`])
+//! - Desert dust emission potential (`diagnose_dust_emission_potential_batch*`)
+//! - 550 nm hygroscopic optical properties (`diagnose_aerosol_optics_550nm_batch*`)
+//! - 532 nm Rayleigh + aerosol lidar backscatter (`diagnose_aerosol_lidar_532nm_batch*`)
+
+use core::f64::consts::PI;
+
+use fullpos_core::constants::{RMD, RNAVO, RPI};
+use fullpos_core::error::{FullposError, Result};
+use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::precision::FullposFloat;
+use fullpos_core::streaming::{for_each_col_tile, STREAM_TILE_COLS};
+use fullpos_core::thermo_constants::{
+    resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
+    ThermodynamicConstants,
+};
+
+use crate::moist_thermo::{satur_qsat_with_moist_opt, MoistThermoConstants};
+
+// ---------------------------------------------------------------------------
+// Hygroscopic extinction trait + models
+// ---------------------------------------------------------------------------
 
 /// Hygroscopic aerosol optical extinction coefficient parameterization [m-1].
 pub trait AerosolExtinctionModel: Sync {
@@ -12,8 +43,2100 @@ pub trait AerosolExtinctionModel: Sync {
 pub struct ZeroAerosolExtinction;
 
 impl AerosolExtinctionModel for ZeroAerosolExtinction {
-    #[inline]
+    #[inline(always)]
     fn extinction_coeff(&self, _rh: f64, _mass_conc: f64) -> f64 {
         0.0
     }
 }
+
+/// Number of relative-humidity lookup bins in OpenIFS CY49R1 `SU_AERP::RRHTAB`.
+pub const NUM_RH_BINS: usize = 12;
+
+/// Number of standard IFS prognostic aerosol species (`ss1..3`, `dd1..3`, `om_phil`, `om_phob`, `bc_phil`, `bc_phob`, `su`).
+pub const NUM_AERO_SPECIES: usize = 11;
+
+/// OpenIFS CY49R1 relative-humidity bin thresholds [%] (`su_aerp.F90::RRHTAB`).
+pub const RRHTAB: [f64; NUM_RH_BINS] = [
+    0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 85.0, 90.0, 95.0,
+];
+
+/// Tang et al. (1997) sea-salt hygroscopic growth factors across [`RRHTAB`] (`su_aerp.F90::RSSGROWTH_RHTAB`).
+pub const RSSGROWTH_RHTAB: [f64; NUM_RH_BINS] = [
+    1.0, 1.0, 1.0, 1.0, 1.442, 1.555, 1.666, 1.799, 1.988, 2.131, 2.361, 2.876,
+];
+
+/// Sea-salt particle density [kg m-3] across [`RRHTAB`] (`su_aerp.F90::RSSDENS_RHTAB`).
+pub const RSSDENS_RHTAB: [f64; NUM_RH_BINS] = [
+    2160.0, 2160.0, 2160.0, 2160.0, 1451.6, 1367.9, 1302.9, 1243.2, 1182.7, 1149.5, 1111.6, 1063.1,
+];
+
+// ---------------------------------------------------------------------------
+// CY49R1 `su_aerp.F90` / `su_aerw.F90` / `aer_rad.F90` / `aer_lidsim.F90` constants
+// ---------------------------------------------------------------------------
+
+const DEFAULT_RSSFLX_BIN1: f64 = 1.218_37e-8;
+const DEFAULT_RSSFLX_BIN2: f64 = 3.225_6e-7;
+const DEFAULT_RSSFLX_BIN3: f64 = 1.189_44e-6;
+/// Default `RSS_RH80_MASSFAC` when `LSEASALT_RH80 = .TRUE.` (`su_aerw.F90:849`).
+const DEFAULT_RSS_RH80_MASSFAC: f64 = 1.0;
+/// Exact `RSS_DRY_MASSFAC = (RSSDENS_RHTAB[0]/RSSDENS_RHTAB[8]) * (1/RSSGROWTH_RHTAB[8])**3` (`su_aerw.F90:844-846`).
+const DEFAULT_RSS_DRY_MASSFAC: f64 = (RSSDENS_RHTAB[0] / RSSDENS_RHTAB[8])
+    / (RSSGROWTH_RHTAB[8] * RSSGROWTH_RHTAB[8] * RSSGROWTH_RHTAB[8]);
+const DEFAULT_SSALT_WIND_EXP: f64 = 3.41;
+const DEFAULT_SSALT_GRYTHE_RHO: f64 = 2160.0;
+const DEFAULT_SSALT_ALBERT_SCALE: f64 = 0.26;
+const DEFAULT_LAKE_THRESHOLD: f64 = 0.5;
+const DEFAULT_DUST_U_THRESH_BASE: f64 = 6.0;
+const DEFAULT_DUST_C_SALTATION: f64 = 1.0e-9;
+const DEFAULT_DUST_CLAY_MOISTURE_WEIGHT: f64 = 1.2;
+const DEFAULT_DUST_SNOW_MAX: f64 = 0.05;
+const DEFAULT_OPT_SCALE: f64 = 1.0;
+const DEFAULT_EPSTAU: f64 = 1.0e-20;
+const DEFAULT_ZEPSAER_LIDAR: f64 = 1.0e-16;
+const DEFAULT_OM_HYDROPHOBIC_RH_IDX: usize = 2;
+
+// Grythe (2014) dry diameters [um], bin widths [um], and precomputed lognormal mode kernels.
+const GRYTHE_D_UM: [f64; 3] = [0.3, 2.0, 7.0];
+const GRYTHE_DLIM_UM: [f64; 3] = [0.5 - 0.03, 5.0 - 0.5, 20.0 - 5.0];
+// Precomputed exp(-0.55 * ln(d/0.1)^2), exp(-1.5 * ln(d/3)^2), exp(-ln(d/30)^2) for d = [0.3, 2.0, 7.0].
+const GRYTHE_MODE1_EXP: [f64; 3] = [
+    0.514_879_735_728_227_4,
+    0.007_183_801_924_298_12,
+    4.882_141_536_385_243_6e-5,
+];
+const GRYTHE_MODE2_EXP: [f64; 3] = [
+    0.000_351_659_505_049_547_37,
+    0.781_450_921_997_597_8,
+    0.340_659_955_790_717_1,
+];
+const GRYTHE_MODE3_EXP: [f64; 3] = [
+    6.161_119_438_269_435e-10,
+    0.000_653_259_643_265_256_6,
+    0.120_288_659_446_111_29,
+];
+
+// Dust smooth roughness length z0s [m] and normalized CY49R1 `RDDUSRC` bin weights (`[0.3, 1.0, 7.0] / 8.3`).
+const DUST_Z0S_M: f64 = 3.0e-5;
+const DUST_BIN_WEIGHTS: [f64; 3] = [0.3 / 8.3, 1.0 / 8.3, 7.0 / 8.3];
+
+// CY49R1 `aer_lidsim.F90` & `su_aerop.F90` 532 nm (`JWL = 2`, `IWAVL = 8`) lidar constants.
+// `su_aerop.F90:190` writes `0.532E-06` without `_JPRB` (single-precision literal promoted to `JPRB`).
+const LIDAR_WL_532_M: f64 = 0.532e-6_f32 as f64;
+const LIDAR_WL_532_UM: f64 = LIDAR_WL_532_M * 1.0e6;
+const LIDAR_WL_532_CM: f64 = LIDAR_WL_532_M * 1.0e2;
+const LIDAR_RLIDELT: f64 = 0.0279;
+const LIDAR_RLINS: f64 = 2.547_43e19;
+const LIDAR_ZBOLTZ: f64 = 1.38e-23;
+const LIDAR_RLICLS: f64 = 1.0;
+const LIDAR_MAX_TWO_WAY_TAU: f64 = 200.0;
+
+// ---------------------------------------------------------------------------
+// CY49R1 `aerosol_ifs_49R1_20230725.nc` optical lookup tables (550 nm & 532 nm)
+// Preferred CY49R1 models (`suecrad.F90`):
+// - SS (bins 1..3): OPAC (hydrophilic)
+// - DD (bins 1..3): CompositePhiSca (hydrophilic)
+// - OM (phil & phob): Brown2018 (hydrophilic table; phob uses `om_hydrophobic_rh_idx`)
+// - BC (phil & phob): Bond2006 (hydrophobic scalar)
+// - SU: GACP-NewPSD (hydrophilic)
+// ---------------------------------------------------------------------------
+
+#[rustfmt::skip]
+const ALF_550_SS: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        0.730_892_829_415_732_7, 0.662_792_858_221_216_3, 0.596_626_457_252_338_4,
+        0.532_897_722_977_805_7, 1.992_145_830_745_946, 2.365_932_392_954_48,
+        2.945_481_917_634_609, 3.731_246_831_247_309_3, 5.024_822_384_631_235,
+        6.122_967_671_063_23, 8.136_283_397_985_084, 13.215_578_824_018_598,
+    ],
+    [
+        0.144_256_347_392_815_6, 0.144_321_706_564_286_33, 0.144_621_535_790_757_7,
+        0.144_160_626_657_950_85, 0.288_811_145_047_807_2, 0.334_319_229_343_767_6,
+        0.379_897_926_019_359_1, 0.439_152_071_217_262_4, 0.526_102_250_230_204_1,
+        0.598_316_614_613_385_9, 0.720_215_278_173_918_3, 1.037_938_957_891_472_2,
+    ],
+    [
+        0.038_977_437_921_443_29, 0.038_930_844_578_552_93, 0.038_723_650_151_754_91,
+        0.038_748_911_167_682_91, 0.079_251_722_122_291_49, 0.092_296_233_313_443_55,
+        0.105_866_036_789_229_86, 0.122_683_554_897_002_18, 0.149_799_705_194_290_92,
+        0.171_438_035_919_966_15, 0.210_273_825_942_505_77, 0.309_647_953_544_312_24,
+    ],
+];
+
+#[rustfmt::skip]
+const OMG_550_SS: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        0.999_999_940_395_355_2, 0.999_999_940_395_355_2, 0.999_999_940_395_355_2,
+        0.999_999_940_395_355_2, 0.999_999_998_153_363_8, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    ],
+    [
+        0.999_999_638_678_858_9, 0.999_999_698_283_503_7, 0.999_999_757_888_148_4,
+        0.999_999_761_581_420_9, 0.999_999_759_734_784_7, 0.999_999_815_646_156_9,
+        0.999_999_821_186_065_7, 0.999_999_819_339_429_4, 0.999_999_821_186_065_7,
+        0.999_999_821_186_065_7, 0.999_999_821_186_065_7, 0.999_999_763_428_057_2,
+    ],
+    [
+        0.999_998_742_762_551_1, 0.999_998_921_576_485_4, 0.999_999_100_390_419_6,
+        0.999_999_277_357_717_8, 0.999_999_221_446_345_5, 0.999_999_342_502_271_2,
+        0.999_999_402_106_916_1, 0.999_999_402_106_916_1, 0.999_999_403_953_552_2,
+        0.999_999_403_953_552_2, 0.999_999_403_953_552_2, 0.999_999_288_437_535_2,
+    ],
+];
+
+#[rustfmt::skip]
+const ASY_550_SS: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        0.637_156_644_096_980_6, 0.640_514_115_125_443_5, 0.643_469_168_473_881,
+        0.646_081_022_220_536_5, 0.743_650_340_226_918_4, 0.765_070_197_920_020_5,
+        0.777_991_458_005_619_4, 0.790_028_699_125_331_1, 0.803_982_657_026_471_5,
+        0.811_365_114_549_614_1, 0.819_379_216_788_141_6, 0.822_566_819_066_644_9,
+    ],
+    [
+        0.732_846_954_881_308_8, 0.742_888_169_844_207_9, 0.753_665_850_032_867_8,
+        0.763_182_517_218_191_7, 0.787_594_954_169_128_2, 0.800_664_678_911_092,
+        0.804_387_166_685_726_1, 0.809_453_437_833_681_1, 0.813_190_204_108_306_3,
+        0.816_688_582_643_760_1, 0.819_767_528_706_946_5, 0.826_461_803_062_196_2,
+    ],
+    [
+        0.793_369_930_518_056_4, 0.800_261_235_090_339_3, 0.807_062_849_846_983_6,
+        0.815_084_230_823_899_1, 0.833_236_419_310_927_1, 0.843_265_225_861_463_4,
+        0.847_030_936_873_683, 0.849_926_126_356_451_7, 0.854_812_803_052_706_6,
+        0.857_205_121_227_172_7, 0.860_619_531_033_003_1, 0.865_286_249_043_205_6,
+    ],
+];
+
+#[rustfmt::skip]
+const ALF_550_DD: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        2.628_413_119_167_867_7, 2.665_006_718_281_494, 2.701_764_702_014_361,
+        2.738_994_711_415_632, 2.776_861_169_901_113_4, 2.805_579_718_695_21,
+        2.843_955_613_019_39, 2.882_102_970_686_029_5, 2.919_905_448_025_341_2,
+        2.938_689_118_295_812_4, 2.957_406_840_781_642, 2.976_065_772_468_033_3,
+    ],
+    [
+        0.964_171_226_302_713, 0.985_447_474_623_323_7, 1.006_214_762_712_519,
+        1.027_573_405_049_713_6, 1.050_012_376_255_556_9, 1.066_635_233_615_698_6,
+        1.087_887_345_849_989_4, 1.108_843_456_495_176_3, 1.130_349_554_139_723_3,
+        1.141_816_506_097_739_2, 1.153_580_386_879_013_8, 1.164_916_455_232_676_5,
+    ],
+    [
+        0.264_060_676_869_958_27, 0.267_971_165_665_836, 0.271_923_145_594_764_66,
+        0.275_884_632_825_902_14, 0.279_810_101_849_118_7, 0.282_780_085_142_742_33,
+        0.286_810_542_344_805_6, 0.290_892_280_868_842_45, 0.295_011_664_847_597_05,
+        0.297_065_865_237_689_3, 0.299_118_449_830_972_6, 0.301_196_287_216_87,
+    ],
+];
+
+#[rustfmt::skip]
+const OMG_550_DD: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        0.980_681_516_791_962_8, 0.980_478_666_256_769_8, 0.980_263_106_398_269_7,
+        0.980_032_525_561_769_9, 0.979_788_889_878_482_4, 0.979_601_797_463_012,
+        0.979_353_662_504_746_6, 0.979_111_962_691_701, 0.978_877_663_802_579_3,
+        0.978_762_976_972_212, 0.978_649_565_023_590_7, 0.978_537_290_281_063_3,
+    ],
+    [
+        0.942_856_321_737_997_4, 0.942_719_341_210_658, 0.942_707_971_138_641_7,
+        0.942_677_674_797_792_7, 0.942_601_463_617_243_4, 0.942_579_526_737_000_9,
+        0.942_631_474_632_494_9, 0.942_697_830_172_080_4, 0.942_635_636_411_949_4,
+        0.942_458_641_545_671, 0.942_233_344_066_786_3, 0.942_096_603_673_300_7,
+    ],
+    [
+        0.870_369_250_920_018_6, 0.869_543_657_310_912, 0.868_740_164_825_397_8,
+        0.867_907_953_587_951_9, 0.867_099_540_496_663_2, 0.866_479_904_655_833_6,
+        0.865_643_623_170_531_5, 0.864_837_220_636_998_7, 0.864_037_081_821_296_2,
+        0.863_651_103_979_542, 0.863_281_393_380_693_8, 0.862_909_280_749_252_1,
+    ],
+];
+
+#[rustfmt::skip]
+const ASY_550_DD: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        0.677_216_660_102_892_5, 0.675_690_931_452_837_3, 0.674_049_701_177_857,
+        0.672_307_680_223_570_1, 0.670_521_838_192_126_7, 0.669_204_794_459_310_4,
+        0.667_529_327_696_504_6, 0.665_955_161_511_197_6, 0.664_460_210_279_720_7,
+        0.663_734_416_124_437_2, 0.663_020_040_815_559_7, 0.662_315_680_719_091_5,
+    ],
+    [
+        0.626_271_221_783_648_9, 0.631_677_616_851_918_6, 0.637_275_271_593_686_7,
+        0.642_538_338_168_680_7, 0.647_386_666_883_696_8, 0.651_194_428_515_275,
+        0.656_512_903_664_127_4, 0.661_638_434_667_785_4, 0.666_181_675_366_498_9,
+        0.668_068_805_145_335_6, 0.669_879_190_352_563, 0.671_864_150_224_849_5,
+    ],
+    [
+        0.797_653_885_076_513_4, 0.798_009_007_179_119_8, 0.798_351_652_348_891_5,
+        0.798_776_474_774_742_2, 0.799_296_084_001_405_3, 0.799_634_336_535_871_6,
+        0.799_974_158_544_758_5, 0.800_275_463_396_664_3, 0.800_615_446_194_264_8,
+        0.800_836_338_231_826_3, 0.801_064_155_070_944_6, 0.801_253_361_860_811,
+    ],
+];
+
+#[rustfmt::skip]
+const ALF_550_OM: [f64; NUM_RH_BINS] = [
+    7.749_880_013_544_108, 7.749_880_013_544_108, 7.749_880_013_544_108, 7.749_880_013_544_108,
+    7.116_107_908_155_572, 8.367_952_746_425_445, 9.040_613_154_441_427, 9.774_009_665_918_639,
+    10.573_407_327_688_76, 11.443_338_963_026_765, 12.387_754_442_830_266, 14.513_336_810_985_4,
+];
+
+#[rustfmt::skip]
+const OMG_550_OM: [f64; NUM_RH_BINS] = [
+    0.909_766_275_306_140_3, 0.909_766_275_306_140_3, 0.909_766_275_306_140_3, 0.909_766_275_306_140_3,
+    0.917_847_826_730_939_2, 0.917_895_274_302_797_3, 0.925_098_172_832_560_7, 0.931_536_330_521_578_8,
+    0.937_323_768_493_879_7, 0.942_544_700_523_480_7, 0.947_264_692_029_414_5, 0.955_406_302_024_473_3,
+];
+
+#[rustfmt::skip]
+const ASY_550_OM: [f64; NUM_RH_BINS] = [
+    0.586_407_010_940_790_1, 0.586_407_010_940_790_1, 0.586_407_010_940_790_1, 0.586_407_010_940_790_1,
+    0.601_136_601_996_016_3, 0.607_353_103_233_069_8, 0.626_184_969_189_637_5, 0.643_135_700_321_344,
+    0.658_412_604_358_694_4, 0.672_200_358_758_112, 0.684_662_638_493_709_9, 0.706_172_585_207_508_4,
+];
+
+const ALF_550_BC: f64 = 13.508_198_760_498_235;
+const OMG_550_BC: f64 = 0.211_277_625_636_986_2;
+const ASY_550_BC: f64 = 0.281_238_029_907_536_9;
+
+#[rustfmt::skip]
+const ALF_550_SU: [f64; NUM_RH_BINS] = [
+    4.396_194_328_498_275, 4.396_194_328_498_275, 4.396_194_328_498_275, 4.396_194_328_498_275,
+    5.864_417_026_048_482, 6.551_233_472_321_186, 7.467_342_105_414_654, 8.807_489_170_759_126,
+    11.144_344_670_970_721, 12.842_185_467_470_38, 16.023_873_438_558_212, 25.650_721_285_260_094,
+];
+
+#[rustfmt::skip]
+const OMG_550_SU: [f64; NUM_RH_BINS] = [
+    0.999_999_463_558_197, 0.999_999_463_558_197, 0.999_999_463_558_197, 0.999_999_463_558_197,
+    0.999_999_642_372_131_3, 0.999_999_701_976_776_1, 0.999_999_701_976_776_1, 0.999_999_701_976_776_1,
+    0.999_999_761_581_420_9, 0.999_999_821_186_065_7, 0.999_999_821_186_065_7, 0.999_999_880_790_710_4,
+];
+
+#[rustfmt::skip]
+const ASY_550_SU: [f64; NUM_RH_BINS] = [
+    0.657_433_315_445_258_3, 0.657_433_315_445_258_3, 0.657_433_315_445_258_3, 0.657_433_315_445_258_3,
+    0.713_998_793_606_955_1, 0.723_318_686_875_640_6, 0.733_194_674_836_267_2, 0.743_906_379_890_169_9,
+    0.756_065_496_866_235_3, 0.769_821_854_640_508_3, 0.785_073_557_443_886_3, 0.802_918_864_565_874_1,
+];
+
+// 532 nm (`IWAVL = 8`) extinction and lidar ratio tables (`aer_lidsim.F90`).
+#[rustfmt::skip]
+const ALF_532_SS: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        0.782_791_993_959_736_2, 0.712_250_873_089_784_6, 0.643_004_380_656_843_7,
+        0.575_711_756_389_154_3, 2.101_593_101_231_654, 2.497_063_775_169_741,
+        3.095_488_446_396_574, 3.900_488_128_807_779, 5.219_465_593_780_63,
+        6.330_834_266_176_901, 8.334_863_951_004_506, 13.295_375_847_730_101,
+    ],
+    [
+        0.144_036_671_232_878_5, 0.143_775_148_137_685_22, 0.143_930_879_582_284_87,
+        0.144_021_583_586_195_96, 0.286_973_168_754_770_1, 0.332_209_620_197_261_1,
+        0.378_407_326_144_462, 0.436_150_674_651_881_45, 0.522_957_581_815_977,
+        0.594_486_840_260_618_3, 0.716_362_333_646_671_6, 1.033_539_708_223_752_3,
+    ],
+    [
+        0.038_809_085_239_718_88, 0.038_925_630_188_051_11, 0.038_803_586_703_085_54,
+        0.038_662_675_500_476_79, 0.079_319_564_261_016_81, 0.092_289_460_662_633_37,
+        0.105_487_687_882_628_73, 0.122_689_936_606_180_23, 0.149_508_404_122_371_1,
+        0.171_215_210_202_091_3, 0.209_810_477_515_126_88, 0.309_795_211_896_562_06,
+    ],
+];
+
+#[rustfmt::skip]
+const RALI_532_SS: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        75.591_717_809_790_45, 75.675_546_043_051_61, 75.616_084_603_731_85,
+        75.519_199_466_926_38, 86.208_519_956_183_5, 88.123_815_129_142_87,
+        89.264_065_177_185_76, 95.719_879_899_434_56, 97.627_228_329_135_16,
+        103.649_849_908_364_59, 110.500_329_618_539_87, 133.127_075_967_275_97,
+    ],
+    [
+        14.348_633_072_228_512, 15.173_549_823_409_3, 17.663_813_288_926_956,
+        19.962_124_669_956_154, 16.398_452_077_906_94, 18.436_275_295_515_138,
+        18.532_939_017_811_366, 19.911_382_121_874_16, 19.857_200_150_831_076,
+        19.467_786_337_270_283, 20.301_375_859_467_203, 18.882_983_969_519_444,
+    ],
+    [
+        15.001_182_159_536_798, 13.871_510_125_509_197, 10.749_905_636_393_835,
+        9.087_964_014_957_295, 9.787_712_103_043_422, 14.459_400_650_290_672,
+        16.172_883_078_267_535, 16.724_269_277_510_945, 18.908_053_174_749_135,
+        19.486_331_554_763_453, 19.360_772_132_160_79, 19.743_748_731_451_976,
+    ],
+];
+
+#[rustfmt::skip]
+const ALF_532_DD: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        2.609_299_046_715_509_3, 2.645_826_571_187_084_8, 2.682_144_938_301_509_5,
+        2.718_374_665_721_66, 2.754_591_901_141_561_4, 2.781_719_020_156_991,
+        2.817_732_790_077_629, 2.853_472_035_389_858, 2.888_931_065_424_447_6,
+        2.906_582_480_628_741_5, 2.924_207_064_236_488, 2.941_830_826_530_756,
+    ],
+    [
+        0.987_276_207_134_919_4, 1.007_570_057_677_524, 1.028_363_291_076_164_4,
+        1.050_311_979_966_869_6, 1.071_565_307_795_759, 1.087_313_601_193_721,
+        1.108_691_695_745_521_3, 1.131_537_276_854_783_1, 1.154_811_972_418_214_4,
+        1.166_333_722_279_371_3, 1.177_792_514_413_417_8, 1.189_043_478_628_119_4,
+    ],
+    [
+        0.263_065_592_760_678_26, 0.266_984_539_110_738_5, 0.270_925_484_574_444_7,
+        0.274_875_606_967_149_47, 0.278_884_087_765_662_1, 0.281_930_431_320_615_4,
+        0.286_020_619_999_092_34, 0.290_104_781_260_004_4, 0.294_226_279_627_304_5,
+        0.296_313_208_990_092_45, 0.298_412_067_857_691_7, 0.300_527_281_466_109,
+    ],
+];
+
+#[rustfmt::skip]
+const RALI_532_DD: [[f64; NUM_RH_BINS]; 3] = [
+    [
+        26.528_575_614_229_97, 25.963_649_572_184_114, 25.453_045_551_163_495,
+        24.981_299_573_394_192, 24.540_434_088_504_714, 24.230_715_182_857_825,
+        23.847_755_033_809_05, 23.494_845_971_981_39, 23.159_352_310_271_835,
+        22.992_672_827_170_14, 22.823_307_446_136_475, 22.648_390_421_580_643,
+    ],
+    [
+        6.602_054_791_199_589, 6.684_268_028_260_123, 6.717_001_856_358_724,
+        6.669_431_729_067_24, 6.663_522_575_575_527, 6.669_071_035_625_772,
+        6.664_270_511_077_971, 6.678_425_614_670_178, 6.752_950_338_179_802,
+        6.786_174_310_222_612, 6.812_590_151_362_992, 6.840_663_916_161_678,
+    ],
+    [
+        27.535_131_206_089_268, 27.726_155_555_232_655, 28.067_465_121_108_13,
+        28.581_369_701_288_235, 29.019_789_489_464_05, 29.301_458_763_850_473,
+        29.709_172_449_979_608, 30.094_863_765_748_915, 30.268_812_331_391_324,
+        30.345_237_127_546_707, 30.455_155_926_091_187, 30.576_555_229_221_395,
+    ],
+];
+
+#[rustfmt::skip]
+const ALF_532_OM: [f64; NUM_RH_BINS] = [
+    8.078_731_216_441_678, 8.078_731_216_441_678, 8.078_731_216_441_678, 8.078_731_216_441_678,
+    7.445_069_764_053_698, 8.726_422_656_468_08, 9.429_731_831_248_931, 10.194_954_823_910_921,
+    11.027_434_208_865_731, 11.931_739_458_789_796, 12.911_790_138_344_91, 15.112_156_314_969_896,
+];
+
+#[rustfmt::skip]
+const RALI_532_OM: [f64; NUM_RH_BINS] = [
+    52.374_771_634_841_74, 52.374_771_634_841_74, 52.374_771_634_841_74, 52.374_771_634_841_74,
+    57.027_337_565_658_53, 55.307_830_607_517_786, 58.075_655_208_947_28, 60.712_936_124_555_824,
+    63.239_179_420_971_524, 65.663_960_202_691_78, 67.991_526_419_154_64, 72.361_853_079_026_96,
+];
+
+const ALF_532_BC: f64 = 14.085_011_708_499_971;
+const RALI_532_BC: f64 = 82.523_427_443_028_91;
+
+#[rustfmt::skip]
+const ALF_532_SU: [f64; NUM_RH_BINS] = [
+    4.598_762_618_314_726, 4.598_762_618_314_726, 4.598_762_618_314_726, 4.598_762_618_314_726,
+    6.126_531_783_280_812, 6.833_618_520_142_234, 7.774_517_654_136_854, 9.146_560_975_488_11,
+    11.527_777_756_979_068, 13.263_404_086_381_227, 16.498_358_438_506_37, 26.189_067_162_451_458,
+];
+
+#[rustfmt::skip]
+const RALI_532_SU: [f64; NUM_RH_BINS] = [
+    49.466_945_000_031_73, 49.466_945_000_031_73, 49.466_945_000_031_73, 49.466_945_000_031_73,
+    66.055_798_048_253_59, 68.240_734_299_121_36, 70.608_354_739_244_83, 73.134_925_150_732_58,
+    75.677_595_691_142_67, 82.409_316_728_547_98, 90.054_594_430_942_81, 96.862_955_928_457_1,
+];
+
+// ---------------------------------------------------------------------------
+// Validated, immutable `AerosolConstants` + `AerosolConstSource` dispatch
+// ---------------------------------------------------------------------------
+
+/// Validated, immutable runtime constants for CY49R1 aerosol emissions, 550 nm optics,
+/// and 532 nm lidar diagnostics.
+///
+/// Defaults match ECMWF OpenIFS CY49R1 (`cd4484bf` `su_aerp.F90`, `su_aerw.F90`,
+/// `aer_ssalt*.F90`, `aer_dustemis.F90`, `aer_rad.F90`, `aer_lidsim.F90`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AerosolConstants {
+    /// Sea-salt 80% RH reference emission flux for bin 1 (0.03–0.5 um) [mg m-2 s-1].
+    pub rssflx_bin1: f64,
+    /// Sea-salt 80% RH reference emission flux for bin 2 (0.5–5.0 um) [mg m-2 s-1].
+    pub rssflx_bin2: f64,
+    /// Sea-salt 80% RH reference emission flux for bin 3 (5.0–20.0 um) [mg m-2 s-1].
+    pub rssflx_bin3: f64,
+    /// Conversion factor for sea-salt mass to 80% RH basis (`YDEAERATM::RSS_RH80_MASSFAC`, `1.0` when `LSEASALT_RH80=true`).
+    pub rss_rh80_massfac: f64,
+    /// Conversion factor for sea-salt mass to dry basis (`YDEAERATM::RSS_DRY_MASSFAC`).
+    pub rss_dry_massfac: f64,
+    /// Gong (2003) 10 m wind-speed exponent (`3.41`, `aer_ssalt.F90`).
+    pub ssalt_wind_exp: f64,
+    /// Dry sea-salt particle density [kg m-3] (`2160.0`, `aer_ssalt_grythe.F90`).
+    pub ssalt_grythe_rho: f64,
+    /// Albert et al. (2016) bin flux scaling factor (`0.26`, `aer_ssalt_albert.F90`).
+    pub ssalt_albert_scale: f64,
+    /// Minimum lake cover fraction blocking ocean sea-salt emission (`0.5`, `aer_ssalt*.F90`).
+    pub lake_threshold: f64,
+    /// Base threshold lifting wind speed for dust emission potential [m s-1] (`6.0`).
+    pub dust_u_thresh_base: f64,
+    /// Dust saltation proportionality constant [kg s2 m-5] (`1.0e-9`).
+    pub dust_c_saltation: f64,
+    /// Soil-moisture inhibition coefficient in Fecan-style dust threshold (`1.2`).
+    pub dust_clay_moisture_weight: f64,
+    /// Maximum snow depth [m] above which dust emission vanishes (`0.05`).
+    pub dust_snow_max: f64,
+    /// Optical extinction scaling factor for sea salt [1] (`1.0`).
+    pub opt_scale_ss: f64,
+    /// Optical extinction scaling factor for desert dust [1] (`1.0`).
+    pub opt_scale_dd: f64,
+    /// Optical extinction scaling factor for organic matter [1] (`1.0`).
+    pub opt_scale_om: f64,
+    /// Optical extinction scaling factor for black carbon [1] (`1.0`).
+    pub opt_scale_bc: f64,
+    /// Optical extinction scaling factor for sulfate [1] (`1.0`).
+    pub opt_scale_su: f64,
+    /// Minimum aerosol mixing ratio floor [kg kg-1] (`aer_rad.F90::ZEPSTAU`, `1.0e-20`).
+    pub epstau: f64,
+    /// 0-based `RRHTAB` index used for hydrophobic organic matter (`2` = 20% RH, `IEFRH=3`).
+    pub om_hydrophobic_rh_idx: usize,
+}
+
+const DEFAULT_AEROSOL_CONSTANTS: AerosolConstants = AerosolConstants {
+    rssflx_bin1: DEFAULT_RSSFLX_BIN1,
+    rssflx_bin2: DEFAULT_RSSFLX_BIN2,
+    rssflx_bin3: DEFAULT_RSSFLX_BIN3,
+    rss_rh80_massfac: DEFAULT_RSS_RH80_MASSFAC,
+    rss_dry_massfac: DEFAULT_RSS_DRY_MASSFAC,
+    ssalt_wind_exp: DEFAULT_SSALT_WIND_EXP,
+    ssalt_grythe_rho: DEFAULT_SSALT_GRYTHE_RHO,
+    ssalt_albert_scale: DEFAULT_SSALT_ALBERT_SCALE,
+    lake_threshold: DEFAULT_LAKE_THRESHOLD,
+    dust_u_thresh_base: DEFAULT_DUST_U_THRESH_BASE,
+    dust_c_saltation: DEFAULT_DUST_C_SALTATION,
+    dust_clay_moisture_weight: DEFAULT_DUST_CLAY_MOISTURE_WEIGHT,
+    dust_snow_max: DEFAULT_DUST_SNOW_MAX,
+    opt_scale_ss: DEFAULT_OPT_SCALE,
+    opt_scale_dd: DEFAULT_OPT_SCALE,
+    opt_scale_om: DEFAULT_OPT_SCALE,
+    opt_scale_bc: DEFAULT_OPT_SCALE,
+    opt_scale_su: DEFAULT_OPT_SCALE,
+    epstau: DEFAULT_EPSTAU,
+    om_hydrophobic_rh_idx: DEFAULT_OM_HYDROPHOBIC_RH_IDX,
+};
+
+impl Default for AerosolConstants {
+    #[inline]
+    fn default() -> Self {
+        DEFAULT_AEROSOL_CONSTANTS
+    }
+}
+
+impl AerosolConstants {
+    /// Validate that all aerosol constants are finite and satisfy physical bounds.
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("rss_rh80_massfac", self.rss_rh80_massfac),
+            ("rss_dry_massfac", self.rss_dry_massfac),
+            ("ssalt_grythe_rho", self.ssalt_grythe_rho),
+            ("dust_snow_max", self.dust_snow_max),
+            ("epstau", self.epstau),
+        ] {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "AerosolConstants.{name} must be finite and positive, got {val}"
+                )));
+            }
+        }
+        for (name, val) in [
+            ("rssflx_bin1", self.rssflx_bin1),
+            ("rssflx_bin2", self.rssflx_bin2),
+            ("rssflx_bin3", self.rssflx_bin3),
+            ("ssalt_wind_exp", self.ssalt_wind_exp),
+            ("ssalt_albert_scale", self.ssalt_albert_scale),
+            ("dust_u_thresh_base", self.dust_u_thresh_base),
+            ("dust_c_saltation", self.dust_c_saltation),
+            ("dust_clay_moisture_weight", self.dust_clay_moisture_weight),
+            ("opt_scale_ss", self.opt_scale_ss),
+            ("opt_scale_dd", self.opt_scale_dd),
+            ("opt_scale_om", self.opt_scale_om),
+            ("opt_scale_bc", self.opt_scale_bc),
+            ("opt_scale_su", self.opt_scale_su),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "AerosolConstants.{name} must be finite and non-negative, got {val}"
+                )));
+            }
+        }
+        if !self.lake_threshold.is_finite() || !(0.0..=1.0).contains(&self.lake_threshold) {
+            return Err(FullposError::InvalidArgument(format!(
+                "AerosolConstants.lake_threshold must be finite and in [0.0, 1.0], got {}",
+                self.lake_threshold
+            )));
+        }
+        if self.om_hydrophobic_rh_idx >= NUM_RH_BINS {
+            return Err(FullposError::InvalidArgument(format!(
+                "AerosolConstants.om_hydrophobic_rh_idx must be < {NUM_RH_BINS}, got {}",
+                self.om_hydrophobic_rh_idx
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return `true` when every field equals the CY49R1 default bit-for-bit.
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        *self == DEFAULT_AEROSOL_CONSTANTS
+    }
+}
+
+/// Resolved custom aerosol constants with precomputed reciprocals.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedAerosolConstants {
+    c: AerosolConstants,
+    inv_rss_rh80_massfac: f64,
+    inv_rss_dry_massfac: f64,
+    zepsaer_lidar: f64,
+}
+
+impl ResolvedAerosolConstants {
+    fn from_constants(c: AerosolConstants) -> Result<Self> {
+        c.validate()?;
+        let zepsaer_lidar = if c.epstau == DEFAULT_EPSTAU {
+            DEFAULT_ZEPSAER_LIDAR
+        } else {
+            c.epstau
+        };
+        Ok(Self {
+            c,
+            inv_rss_rh80_massfac: 1.0 / c.rss_rh80_massfac,
+            inv_rss_dry_massfac: 1.0 / c.rss_dry_massfac,
+            zepsaer_lidar,
+        })
+    }
+}
+
+/// Zero-overhead compile-time vs runtime aerosol constant dispatch trait.
+pub trait AerosolConstSource: Copy + Sync {
+    fn rssflx(&self) -> [f64; 3];
+    fn rss_rh80_massfac(&self) -> f64;
+    fn inv_rss_rh80_massfac(&self) -> f64;
+    fn inv_rss_dry_massfac(&self) -> f64;
+    fn ssalt_wind_exp(&self) -> f64;
+    fn ssalt_grythe_rho(&self) -> f64;
+    fn ssalt_albert_scale(&self) -> f64;
+    fn lake_threshold(&self) -> f64;
+    fn dust_u_thresh_base(&self) -> f64;
+    fn dust_c_saltation(&self) -> f64;
+    fn dust_clay_moisture_weight(&self) -> f64;
+    fn dust_snow_max(&self) -> f64;
+    fn opt_scale_ss(&self) -> f64;
+    fn opt_scale_dd(&self) -> f64;
+    fn opt_scale_om(&self) -> f64;
+    fn opt_scale_bc(&self) -> f64;
+    fn opt_scale_su(&self) -> f64;
+    fn epstau(&self) -> f64;
+    fn zepsaer_lidar(&self) -> f64;
+    fn om_hydrophobic_rh_idx(&self) -> usize;
+}
+
+/// Zero-sized compile-time default CY49R1 aerosol constant source.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultAerosol;
+
+impl AerosolConstSource for DefaultAerosol {
+    #[inline(always)]
+    fn rssflx(&self) -> [f64; 3] {
+        [
+            DEFAULT_RSSFLX_BIN1,
+            DEFAULT_RSSFLX_BIN2,
+            DEFAULT_RSSFLX_BIN3,
+        ]
+    }
+    #[inline(always)]
+    fn rss_rh80_massfac(&self) -> f64 {
+        DEFAULT_RSS_RH80_MASSFAC
+    }
+    #[inline(always)]
+    fn inv_rss_rh80_massfac(&self) -> f64 {
+        1.0 / DEFAULT_RSS_RH80_MASSFAC
+    }
+    #[inline(always)]
+    fn inv_rss_dry_massfac(&self) -> f64 {
+        1.0 / DEFAULT_RSS_DRY_MASSFAC
+    }
+    #[inline(always)]
+    fn ssalt_wind_exp(&self) -> f64 {
+        DEFAULT_SSALT_WIND_EXP
+    }
+    #[inline(always)]
+    fn ssalt_grythe_rho(&self) -> f64 {
+        DEFAULT_SSALT_GRYTHE_RHO
+    }
+    #[inline(always)]
+    fn ssalt_albert_scale(&self) -> f64 {
+        DEFAULT_SSALT_ALBERT_SCALE
+    }
+    #[inline(always)]
+    fn lake_threshold(&self) -> f64 {
+        DEFAULT_LAKE_THRESHOLD
+    }
+    #[inline(always)]
+    fn dust_u_thresh_base(&self) -> f64 {
+        DEFAULT_DUST_U_THRESH_BASE
+    }
+    #[inline(always)]
+    fn dust_c_saltation(&self) -> f64 {
+        DEFAULT_DUST_C_SALTATION
+    }
+    #[inline(always)]
+    fn dust_clay_moisture_weight(&self) -> f64 {
+        DEFAULT_DUST_CLAY_MOISTURE_WEIGHT
+    }
+    #[inline(always)]
+    fn dust_snow_max(&self) -> f64 {
+        DEFAULT_DUST_SNOW_MAX
+    }
+    #[inline(always)]
+    fn opt_scale_ss(&self) -> f64 {
+        DEFAULT_OPT_SCALE
+    }
+    #[inline(always)]
+    fn opt_scale_dd(&self) -> f64 {
+        DEFAULT_OPT_SCALE
+    }
+    #[inline(always)]
+    fn opt_scale_om(&self) -> f64 {
+        DEFAULT_OPT_SCALE
+    }
+    #[inline(always)]
+    fn opt_scale_bc(&self) -> f64 {
+        DEFAULT_OPT_SCALE
+    }
+    #[inline(always)]
+    fn opt_scale_su(&self) -> f64 {
+        DEFAULT_OPT_SCALE
+    }
+    #[inline(always)]
+    fn epstau(&self) -> f64 {
+        DEFAULT_EPSTAU
+    }
+    #[inline(always)]
+    fn zepsaer_lidar(&self) -> f64 {
+        DEFAULT_ZEPSAER_LIDAR
+    }
+    #[inline(always)]
+    fn om_hydrophobic_rh_idx(&self) -> usize {
+        DEFAULT_OM_HYDROPHOBIC_RH_IDX
+    }
+}
+
+/// Runtime-overridden CY49R1 aerosol constant source.
+#[derive(Debug, Clone, Copy)]
+pub struct CustomAerosol(ResolvedAerosolConstants);
+
+impl AerosolConstSource for CustomAerosol {
+    #[inline(always)]
+    fn rssflx(&self) -> [f64; 3] {
+        [
+            self.0.c.rssflx_bin1,
+            self.0.c.rssflx_bin2,
+            self.0.c.rssflx_bin3,
+        ]
+    }
+    #[inline(always)]
+    fn rss_rh80_massfac(&self) -> f64 {
+        self.0.c.rss_rh80_massfac
+    }
+    #[inline(always)]
+    fn inv_rss_rh80_massfac(&self) -> f64 {
+        self.0.inv_rss_rh80_massfac
+    }
+    #[inline(always)]
+    fn inv_rss_dry_massfac(&self) -> f64 {
+        self.0.inv_rss_dry_massfac
+    }
+    #[inline(always)]
+    fn ssalt_wind_exp(&self) -> f64 {
+        self.0.c.ssalt_wind_exp
+    }
+    #[inline(always)]
+    fn ssalt_grythe_rho(&self) -> f64 {
+        self.0.c.ssalt_grythe_rho
+    }
+    #[inline(always)]
+    fn ssalt_albert_scale(&self) -> f64 {
+        self.0.c.ssalt_albert_scale
+    }
+    #[inline(always)]
+    fn lake_threshold(&self) -> f64 {
+        self.0.c.lake_threshold
+    }
+    #[inline(always)]
+    fn dust_u_thresh_base(&self) -> f64 {
+        self.0.c.dust_u_thresh_base
+    }
+    #[inline(always)]
+    fn dust_c_saltation(&self) -> f64 {
+        self.0.c.dust_c_saltation
+    }
+    #[inline(always)]
+    fn dust_clay_moisture_weight(&self) -> f64 {
+        self.0.c.dust_clay_moisture_weight
+    }
+    #[inline(always)]
+    fn dust_snow_max(&self) -> f64 {
+        self.0.c.dust_snow_max
+    }
+    #[inline(always)]
+    fn opt_scale_ss(&self) -> f64 {
+        self.0.c.opt_scale_ss
+    }
+    #[inline(always)]
+    fn opt_scale_dd(&self) -> f64 {
+        self.0.c.opt_scale_dd
+    }
+    #[inline(always)]
+    fn opt_scale_om(&self) -> f64 {
+        self.0.c.opt_scale_om
+    }
+    #[inline(always)]
+    fn opt_scale_bc(&self) -> f64 {
+        self.0.c.opt_scale_bc
+    }
+    #[inline(always)]
+    fn opt_scale_su(&self) -> f64 {
+        self.0.c.opt_scale_su
+    }
+    #[inline(always)]
+    fn epstau(&self) -> f64 {
+        self.0.c.epstau
+    }
+    #[inline(always)]
+    fn zepsaer_lidar(&self) -> f64 {
+        self.0.zepsaer_lidar
+    }
+    #[inline(always)]
+    fn om_hydrophobic_rh_idx(&self) -> usize {
+        self.0.c.om_hydrophobic_rh_idx
+    }
+}
+
+#[inline]
+fn use_default_aerosol(constants: Option<&AerosolConstants>) -> bool {
+    match constants {
+        None => true,
+        Some(c) => c.is_default(),
+    }
+}
+
+fn resolve_custom_aerosol(constants: Option<&AerosolConstants>) -> Result<CustomAerosol> {
+    let c = constants.copied().unwrap_or_default();
+    Ok(CustomAerosol(ResolvedAerosolConstants::from_constants(c)?))
+}
+
+trait AerosolDispatch {
+    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()>;
+}
+
+fn dispatch_aerosol<K: AerosolDispatch>(
+    constants: Option<&ThermodynamicConstants>,
+    aerosol_constants: Option<&AerosolConstants>,
+    kernel: K,
+) -> Result<()> {
+    if use_default_thermo(constants) && use_default_aerosol(aerosol_constants) {
+        kernel.run(DefaultThermo, DefaultAerosol)
+    } else {
+        let tc = resolve_custom_thermo(constants)?;
+        let ac = resolve_custom_aerosol(aerosol_constants)?;
+        kernel.run(tc, ac)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `CamsHygroscopicExtinction` implementing `AerosolExtinctionModel`
+// ---------------------------------------------------------------------------
+
+/// CAMS CY49R1 550 nm hygroscopic aerosol mass-extinction model implementing
+/// [`AerosolExtinctionModel`].
+///
+/// Maps fractional relative humidity `rh` onto [`RRHTAB`] and evaluates the
+/// species-weighted mass-extinction coefficient [m-1] (`mass_conc * 1000.0 * sum(w_i * alpha_i)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CamsHygroscopicExtinction {
+    /// Species mass fractions `[ss1, ss2, ss3, dd1, dd2, dd3, om_phil, om_phob, bc_phil, bc_phob, su]`.
+    pub species_fractions: [f64; NUM_AERO_SPECIES],
+    /// Whether sea-salt mass concentration uses an 80% RH basis (`LSEASALT_RH80`).
+    pub ss_rh80_flag: bool,
+    /// Aerosol optical & physical constants.
+    pub constants: AerosolConstants,
+}
+
+impl Default for CamsHygroscopicExtinction {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            // Pure sulfate (`su`) default guarantees strictly non-decreasing hygroscopic growth.
+            species_fractions: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ss_rh80_flag: true,
+            constants: AerosolConstants::default(),
+        }
+    }
+}
+
+impl CamsHygroscopicExtinction {
+    /// Construct a validated [`CamsHygroscopicExtinction`] with explicit species fractions,
+    /// sea-salt 80% RH flag, and [`AerosolConstants`].
+    pub fn new(
+        species_fractions: [f64; NUM_AERO_SPECIES],
+        ss_rh80_flag: bool,
+        constants: AerosolConstants,
+    ) -> Result<Self> {
+        constants.validate()?;
+        for (idx, &w) in species_fractions.iter().enumerate() {
+            if !w.is_finite() || w < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "CamsHygroscopicExtinction.species_fractions[{idx}] must be finite and non-negative, got {w}"
+                )));
+            }
+        }
+        Ok(Self {
+            species_fractions,
+            ss_rh80_flag,
+            constants,
+        })
+    }
+
+    /// Construct a representative CAMS tropospheric multi-species mixture.
+    #[inline]
+    pub fn cams_tropospheric_mix() -> Self {
+        Self {
+            species_fractions: [
+                0.05, 0.15, 0.05, 0.10, 0.10, 0.05, 0.15, 0.05, 0.03, 0.02, 0.25,
+            ],
+            ss_rh80_flag: true,
+            constants: AerosolConstants::default(),
+        }
+    }
+}
+
+impl AerosolExtinctionModel for CamsHygroscopicExtinction {
+    #[inline(always)]
+    fn extinction_coeff(&self, rh: f64, mass_conc: f64) -> f64 {
+        if !rh.is_finite() || !mass_conc.is_finite() {
+            return f64::NAN;
+        }
+        if mass_conc <= 0.0 {
+            return 0.0;
+        }
+        let irh = rh_table_index(rh);
+        let c = &self.constants;
+        let ss_fac = if self.ss_rh80_flag {
+            c.rss_rh80_massfac
+        } else if c.rss_rh80_massfac == DEFAULT_RSS_RH80_MASSFAC {
+            1.0 / c.rss_dry_massfac
+        } else {
+            c.rss_rh80_massfac
+        };
+        let om_phob_idx = c.om_hydrophobic_rh_idx.min(NUM_RH_BINS - 1);
+        let w = &self.species_fractions;
+        let ss_alf =
+            w[0] * ALF_550_SS[0][irh] + w[1] * ALF_550_SS[1][irh] + w[2] * ALF_550_SS[2][irh];
+        let dd_alf =
+            w[3] * ALF_550_DD[0][irh] + w[4] * ALF_550_DD[1][irh] + w[5] * ALF_550_DD[2][irh];
+        let om_alf = w[6] * ALF_550_OM[irh] + w[7] * ALF_550_OM[om_phob_idx];
+        let bc_alf = (w[8] + w[9]) * ALF_550_BC;
+        let su_alf = w[10] * ALF_550_SU[irh];
+        let alpha_m2_g = ss_alf * ss_fac * c.opt_scale_ss
+            + dd_alf * c.opt_scale_dd
+            + om_alf * c.opt_scale_om
+            + bc_alf * c.opt_scale_bc
+            + su_alf * c.opt_scale_su;
+        mass_conc * 1000.0 * alpha_m2_g
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public batch types & helpers
+// ---------------------------------------------------------------------------
+
+/// Sea-salt aerosol emission parameterization selector (`aer_ssalt*.F90`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeaSaltScheme {
+    /// Gong (2003) / Monahan-type 3-bin emission (`aer_ssalt.F90`).
+    #[default]
+    Gong,
+    /// Grythe et al. (2014) SST-dependent 3-bin emission (`aer_ssalt_grythe.F90`, CY49R1 `NSSALT=3`).
+    Grythe2014,
+    /// Albert et al. (2016) SST-dependent whitecap emission (`aer_ssalt_albert.F90`).
+    Albert2016,
+}
+
+/// Borrowed 3D `(nlev, ncol)` mass mixing ratio slices [kg kg-1] for the 11 standard
+/// ECMWF OpenIFS CY49R1 prognostic aerosol species (`NTYPAER(1..5)`).
+#[derive(Debug, Clone, Copy)]
+pub struct AerosolSpeciesSlices<'a, T> {
+    /// Fine sea-salt bin 1 (0.03–0.5 um) mixing ratio [kg kg-1].
+    pub ss1: &'a [T],
+    /// Medium sea-salt bin 2 (0.5–5.0 um) mixing ratio [kg kg-1].
+    pub ss2: &'a [T],
+    /// Coarse sea-salt bin 3 (5.0–20.0 um) mixing ratio [kg kg-1].
+    pub ss3: &'a [T],
+    /// Fine desert dust bin 1 (0.03–0.55 um) mixing ratio [kg kg-1].
+    pub dd1: &'a [T],
+    /// Medium desert dust bin 2 (0.55–0.9 um) mixing ratio [kg kg-1].
+    pub dd2: &'a [T],
+    /// Coarse desert dust bin 3 (0.9–20.0 um) mixing ratio [kg kg-1].
+    pub dd3: &'a [T],
+    /// Hydrophilic organic matter mixing ratio [kg kg-1].
+    pub om_phil: &'a [T],
+    /// Hydrophobic organic matter mixing ratio [kg kg-1].
+    pub om_phob: &'a [T],
+    /// Hydrophilic black carbon mixing ratio [kg kg-1].
+    pub bc_phil: &'a [T],
+    /// Hydrophobic black carbon mixing ratio [kg kg-1].
+    pub bc_phob: &'a [T],
+    /// Sulfate (`SO4`) mixing ratio [kg kg-1].
+    pub su: &'a [T],
+}
+
+impl<T> AerosolSpeciesSlices<'_, T> {
+    #[inline]
+    fn validate_len(&self, expected: usize) -> Result<()> {
+        check_lens(
+            &[
+                ("species.ss1", self.ss1),
+                ("species.ss2", self.ss2),
+                ("species.ss3", self.ss3),
+                ("species.dd1", self.dd1),
+                ("species.dd2", self.dd2),
+                ("species.dd3", self.dd3),
+                ("species.om_phil", self.om_phil),
+                ("species.om_phob", self.om_phob),
+                ("species.bc_phil", self.bc_phil),
+                ("species.bc_phob", self.bc_phob),
+                ("species.su", self.su),
+            ],
+            expected,
+        )
+    }
+}
+
+/// Batch output for CY49R1 `AER_RAD` 550 nm aerosol optical diagnostics.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AerosolOpticsBatch<T> {
+    /// 3D layer aerosol extinction coefficient [m-1] (`(nlev, ncol)`), feeding `radvis`.
+    pub extinction_m1: Vec<T>,
+    /// 3D layer 550 nm aerosol optical depth [1] (`(nlev, ncol)`).
+    pub aod_550: Vec<T>,
+    /// 3D layer 550 nm single-scattering albedo [1] (`(nlev, ncol)`).
+    pub ssa_550: Vec<T>,
+    /// 3D layer 550 nm asymmetry factor [1] (`(nlev, ncol)`).
+    pub asymmetry_550: Vec<T>,
+    /// 2D column-integrated total 550 nm aerosol optical depth [1] (`(ncol,)`).
+    pub total_aod_550: Vec<T>,
+}
+
+/// Batch output for CY49R1 `AER_LIDSIM` 532 nm lidar backscatter diagnostics (`(nlev, ncol)`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AerosolLidarBatch<T> {
+    /// Unattenuated molecular (Rayleigh) backscatter coefficient [m-1 sr-1].
+    pub backscatter_mol: Vec<T>,
+    /// Unattenuated aerosol backscatter coefficient [m-1 sr-1].
+    pub backscatter_aer: Vec<T>,
+    /// Two-way attenuated backscatter signal from surface lidar [m-1 sr-1].
+    pub attenuated_surface: Vec<T>,
+    /// Two-way attenuated backscatter signal from satellite lidar [m-1 sr-1].
+    pub attenuated_satellite: Vec<T>,
+}
+
+#[derive(Clone, Copy)]
+struct TilePtr<T>(*mut T);
+
+unsafe impl<T: Send> Send for TilePtr<T> {}
+unsafe impl<T: Send> Sync for TilePtr<T> {}
+
+impl<T> TilePtr<T> {
+    #[inline(always)]
+    fn from_slice(buf: &mut [T]) -> Self {
+        Self(buf.as_mut_ptr())
+    }
+
+    #[inline(always)]
+    unsafe fn write_at(self, idx: usize, val: T) {
+        unsafe { self.0.add(idx).write(val) };
+    }
+
+    #[inline(always)]
+    unsafe fn read_at(self, idx: usize) -> T
+    where
+        T: Copy,
+    {
+        unsafe { self.0.add(idx).read() }
+    }
+}
+
+#[inline]
+fn check_positive_nlev(caller: &str, nlev: usize) -> Result<()> {
+    if nlev == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{caller} requires nlev >= 1, got 0"
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn checked_n_total(caller: &str, nlev: usize, ncol: usize) -> Result<usize> {
+    nlev.checked_mul(ncol).ok_or_else(|| {
+        FullposError::InvalidArgument(format!("{caller}: nlev * ncol overflows usize"))
+    })
+}
+
+fn check_lens<T>(fields: &[(&str, &[T])], expected: usize) -> Result<()> {
+    for &(name, slice) in fields {
+        if slice.len() != expected {
+            return Err(FullposError::dim_mismatch(
+                format!("{name}.len() == {expected}"),
+                slice.len().to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn rh_table_index(rh_frac: f64) -> usize {
+    let rh_pct = rh_frac * 100.0;
+    let mut irh = 0_usize;
+    for (jtab, &thr) in RRHTAB.iter().enumerate() {
+        if rh_pct > thr {
+            irh = jtab;
+        }
+    }
+    irh
+}
+
+#[inline(always)]
+fn resolve_ss_mass_factor<A: AerosolConstSource>(ss_rh80_flag: bool, ac: A) -> f64 {
+    if ss_rh80_flag {
+        ac.rss_rh80_massfac()
+    } else if ac.rss_rh80_massfac() == DEFAULT_RSS_RH80_MASSFAC {
+        ac.inv_rss_dry_massfac()
+    } else {
+        ac.rss_rh80_massfac()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Sea-Salt Emissions (`aer_ssalt.F90`, `aer_ssalt_grythe.F90`, `aer_ssalt_albert.F90`)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn open_ocean_fraction(lsm: f64, lake_cover: f64, sea_ice: f64, lake_threshold: f64) -> (f64, f64) {
+    let zocea = if lsm == 0.0 {
+        if lake_cover >= lake_threshold {
+            0.0
+        } else {
+            1.0
+        }
+    } else {
+        (1.0 - lsm - lake_cover).max(0.0)
+    };
+    let zfroc = zocea * (1.0 - sea_ice);
+    (zocea, zfroc)
+}
+
+#[inline(always)]
+fn eval_sea_salt_point<A: AerosolConstSource>(
+    wind10: f64,
+    lsm: f64,
+    lake_cover: f64,
+    sea_ice: f64,
+    sst: f64,
+    scheme: SeaSaltScheme,
+    ac: A,
+) -> [f64; 3] {
+    if !wind10.is_finite()
+        || !lsm.is_finite()
+        || !lake_cover.is_finite()
+        || !sea_ice.is_finite()
+        || (scheme != SeaSaltScheme::Gong && !sst.is_finite())
+    {
+        return [f64::NAN; 3];
+    }
+    let (zocea, zfroc) = open_ocean_fraction(lsm, lake_cover, sea_ice, ac.lake_threshold());
+    if zocea != 1.0 {
+        return [0.0; 3];
+    }
+    let w = wind10.max(0.0);
+    match scheme {
+        SeaSaltScheme::Gong => {
+            let rssflx = ac.rssflx();
+            let scale = zfroc * w.powf(ac.ssalt_wind_exp()) * 1.0e-6 * ac.inv_rss_rh80_massfac();
+            [scale * rssflx[0], scale * rssflx[1], scale * rssflx[2]]
+        }
+        SeaSaltScheme::Grythe2014 => {
+            let ztsc = sst - 273.15;
+            let ztsc2 = ztsc * ztsc;
+            let zcoefsst = 0.3 + 0.1 * ztsc - 0.0076 * ztsc2 + 0.00021 * (ztsc2 * ztsc);
+            let w3 = w * w * w;
+            let w35 = w3 * w.sqrt();
+            let rho = ac.ssalt_grythe_rho();
+            let common = zfroc * zcoefsst * ac.inv_rss_dry_massfac();
+            let mut out = [0.0; 3];
+            for i in 0..3 {
+                let zemsalt = 235.0 * w35 * GRYTHE_MODE1_EXP[i]
+                    + 0.2 * w35 * GRYTHE_MODE2_EXP[i]
+                    + 6.8 * w3 * GRYTHE_MODE3_EXP[i];
+                let r_m = (GRYTHE_D_UM[i] * 0.5) * 1.0e-6;
+                let zsaltmas =
+                    (4.0 / 3.0) * PI * zemsalt * rho * (r_m * r_m * r_m) * GRYTHE_DLIM_UM[i];
+                out[i] = common * zsaltmas;
+            }
+            out
+        }
+        SeaSaltScheme::Albert2016 => {
+            let rssflx = ac.rssflx();
+            let ztsc = (sst - 273.15).max(0.0);
+            let za = 8.46e-5 + 1.63e-6 * ztsc - 3.35e-8 * (ztsc * ztsc);
+            let zb = 3.354 - 6.2e-2 * ztsc;
+            let wb = wind10 + zb;
+            let common =
+                zfroc * za * (wb * wb) * ac.ssalt_albert_scale() * ac.inv_rss_rh80_massfac();
+            [common * rssflx[0], common * rssflx[1], common * rssflx[2]]
+        }
+    }
+}
+
+struct SeaSaltKernel<'a, T> {
+    wind10: &'a [T],
+    lsm: &'a [T],
+    lake_cover: &'a [T],
+    sea_ice: &'a [T],
+    sst: &'a [T],
+    scheme: SeaSaltScheme,
+    ncol: usize,
+    out: TilePtr<T>,
+}
+
+impl<T: FullposFloat> AerosolDispatch for SeaSaltKernel<'_, T> {
+    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, _tc: C, ac: A) -> Result<()> {
+        let ncol = self.ncol;
+        let out = self.out;
+        for_each_col_tile(ncol, |start, end| {
+            for j in start..end {
+                let flx = eval_sea_salt_point(
+                    self.wind10[j].to_f64(),
+                    self.lsm[j].to_f64(),
+                    self.lake_cover[j].to_f64(),
+                    self.sea_ice[j].to_f64(),
+                    self.sst[j].to_f64(),
+                    self.scheme,
+                    ac,
+                );
+                unsafe {
+                    out.write_at(j, T::from_f64(flx[0]));
+                    out.write_at(ncol + j, T::from_f64(flx[1]));
+                    out.write_at(2 * ncol + j, T::from_f64(flx[2]));
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Diagnose 3-bin CY49R1 sea-salt surface emission fluxes `[kg m-2 s-1]` with shape `(3, ncol)`
+/// using optional [`ThermodynamicConstants`] and [`AerosolConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_sea_salt_emission_batch_with_constants<T: FullposFloat>(
+    wind10: &[T],
+    lsm: &[T],
+    lake_cover: &[T],
+    sea_ice: &[T],
+    sst: &[T],
+    rh: &[T],
+    scheme: SeaSaltScheme,
+    constants: Option<&ThermodynamicConstants>,
+    aerosol_constants: Option<&AerosolConstants>,
+) -> Result<Vec<T>> {
+    let ncol = wind10.len();
+    check_lens(
+        &[
+            ("lsm", lsm),
+            ("lake_cover", lake_cover),
+            ("sea_ice", sea_ice),
+            ("sst", sst),
+            ("rh", rh),
+        ],
+        ncol,
+    )?;
+    let mut out = vec![T::ZERO; 3 * ncol];
+    let kernel = SeaSaltKernel {
+        wind10,
+        lsm,
+        lake_cover,
+        sea_ice,
+        sst,
+        scheme,
+        ncol,
+        out: TilePtr::from_slice(&mut out),
+    };
+    dispatch_aerosol(constants, aerosol_constants, kernel)?;
+    Ok(out)
+}
+
+/// Diagnose 3-bin CY49R1 sea-salt surface emission fluxes `[kg m-2 s-1]` with default constants.
+pub fn diagnose_sea_salt_emission_batch<T: FullposFloat>(
+    wind10: &[T],
+    lsm: &[T],
+    lake_cover: &[T],
+    sea_ice: &[T],
+    sst: &[T],
+    rh: &[T],
+    scheme: SeaSaltScheme,
+) -> Result<Vec<T>> {
+    diagnose_sea_salt_emission_batch_with_constants(
+        wind10, lsm, lake_cover, sea_ice, sst, rh, scheme, None, None,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dust Emission Potential (`aer_dustemis.F90`)
+// ---------------------------------------------------------------------------
+
+// Precomputed Marticorena & Bergametti (1995) smooth-erodible roughness denominator:
+// ln(0.35 * (0.1 / 3.0e-5)^0.8).
+const DUST_FEFF_DENOM: f64 = 5.439_187_981_658_989;
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_dust_potential_point<C: ThermoConstSource, A: AerosolConstSource>(
+    u_star: f64,
+    wind_gust: f64,
+    bare_soil_frac: f64,
+    clay_frac: f64,
+    soil_moisture: f64,
+    snow_depth: f64,
+    z0m: f64,
+    rho_air: f64,
+    tc: C,
+    ac: A,
+) -> [f64; 3] {
+    if !u_star.is_finite()
+        || !wind_gust.is_finite()
+        || !bare_soil_frac.is_finite()
+        || !clay_frac.is_finite()
+        || !soil_moisture.is_finite()
+        || !snow_depth.is_finite()
+        || !z0m.is_finite()
+        || !rho_air.is_finite()
+        || rho_air < 0.0
+    {
+        return [f64::NAN; 3];
+    }
+    let bare = bare_soil_frac.clamp(0.0, 1.0);
+    let snow_max = ac.dust_snow_max();
+    if bare <= 0.0 || snow_depth >= snow_max || u_star <= 0.0 {
+        return [0.0; 3];
+    }
+    let snow_factor = (1.0 - snow_depth.max(0.0) / snow_max).clamp(0.0, 1.0);
+    let clay = clay_frac.clamp(0.0, 1.0);
+    let w_prime = 0.14 * clay * clay + 0.17 * clay;
+    let excess_w = (soil_moisture.max(0.0) - w_prime).max(0.0);
+    let f_wet = if excess_w > 0.0 {
+        (1.0 + ac.dust_clay_moisture_weight() * excess_w.powf(0.68)).sqrt()
+    } else {
+        1.0
+    };
+    let zz0m = z0m.clamp(DUST_Z0S_M, 0.5);
+    let f_eff = (1.0 - fast_ln_f64(zz0m / DUST_Z0S_M) / DUST_FEFF_DENOM).clamp(0.001, 1.0);
+    let u_thresh = ac.dust_u_thresh_base() * f_wet / f_eff;
+    let w_eff = wind_gust.max(0.0);
+    if w_eff <= u_thresh {
+        return [0.0; 3];
+    }
+    let flux_total = bare
+        * snow_factor
+        * ac.dust_c_saltation()
+        * (rho_air / tc.g())
+        * u_star
+        * (w_eff - u_thresh)
+        * w_eff;
+    [
+        flux_total * DUST_BIN_WEIGHTS[0],
+        flux_total * DUST_BIN_WEIGHTS[1],
+        flux_total * DUST_BIN_WEIGHTS[2],
+    ]
+}
+
+struct DustPotentialKernel<'a, T> {
+    u_star: &'a [T],
+    wind_gust: &'a [T],
+    bare_soil_frac: &'a [T],
+    clay_frac: &'a [T],
+    soil_moisture: &'a [T],
+    snow_depth: &'a [T],
+    z0m: &'a [T],
+    rho_air: &'a [T],
+    ncol: usize,
+    out: TilePtr<T>,
+}
+
+impl<T: FullposFloat> AerosolDispatch for DustPotentialKernel<'_, T> {
+    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()> {
+        let ncol = self.ncol;
+        let out = self.out;
+        for_each_col_tile(ncol, |start, end| {
+            for j in start..end {
+                let flx = eval_dust_potential_point(
+                    self.u_star[j].to_f64(),
+                    self.wind_gust[j].to_f64(),
+                    self.bare_soil_frac[j].to_f64(),
+                    self.clay_frac[j].to_f64(),
+                    self.soil_moisture[j].to_f64(),
+                    self.snow_depth[j].to_f64(),
+                    self.z0m[j].to_f64(),
+                    self.rho_air[j].to_f64(),
+                    tc,
+                    ac,
+                );
+                unsafe {
+                    out.write_at(j, T::from_f64(flx[0]));
+                    out.write_at(ncol + j, T::from_f64(flx[1]));
+                    out.write_at(2 * ncol + j, T::from_f64(flx[2]));
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Diagnose 3-bin CY49R1 desert dust surface emission potential `[kg m-2 s-1]` with shape `(3, ncol)`.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_dust_emission_potential_batch_with_constants<T: FullposFloat>(
+    u_star: &[T],
+    wind_gust: &[T],
+    bare_soil_frac: &[T],
+    clay_frac: &[T],
+    soil_moisture: &[T],
+    snow_depth: &[T],
+    z0m: &[T],
+    rho_air: &[T],
+    constants: Option<&ThermodynamicConstants>,
+    aerosol_constants: Option<&AerosolConstants>,
+) -> Result<Vec<T>> {
+    let ncol = u_star.len();
+    check_lens(
+        &[
+            ("wind_gust", wind_gust),
+            ("bare_soil_frac", bare_soil_frac),
+            ("clay_frac", clay_frac),
+            ("soil_moisture", soil_moisture),
+            ("snow_depth", snow_depth),
+            ("z0m", z0m),
+            ("rho_air", rho_air),
+        ],
+        ncol,
+    )?;
+    let mut out = vec![T::ZERO; 3 * ncol];
+    let kernel = DustPotentialKernel {
+        u_star,
+        wind_gust,
+        bare_soil_frac,
+        clay_frac,
+        soil_moisture,
+        snow_depth,
+        z0m,
+        rho_air,
+        ncol,
+        out: TilePtr::from_slice(&mut out),
+    };
+    dispatch_aerosol(constants, aerosol_constants, kernel)?;
+    Ok(out)
+}
+
+/// Diagnose 3-bin CY49R1 desert dust surface emission potential `[kg m-2 s-1]` with default constants.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_dust_emission_potential_batch<T: FullposFloat>(
+    u_star: &[T],
+    wind_gust: &[T],
+    bare_soil_frac: &[T],
+    clay_frac: &[T],
+    soil_moisture: &[T],
+    snow_depth: &[T],
+    z0m: &[T],
+    rho_air: &[T],
+) -> Result<Vec<T>> {
+    diagnose_dust_emission_potential_batch_with_constants(
+        u_star,
+        wind_gust,
+        bare_soil_frac,
+        clay_frac,
+        soil_moisture,
+        snow_depth,
+        z0m,
+        rho_air,
+        None,
+        None,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. 550 nm Hygroscopic Aerosol Optics (`aer_rad.F90`)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accum_550_term(
+    mmr: f64,
+    epstau: f64,
+    dp_over_g_kg_to_g: f64,
+    alf: f64,
+    omg: f64,
+    asy: f64,
+    scale: f64,
+    sum_tau: &mut f64,
+    sum_omg: &mut f64,
+    sum_asy: &mut f64,
+) {
+    let tau = mmr.max(epstau) * dp_over_g_kg_to_g * alf * scale;
+    let t_omg = tau * omg;
+    *sum_tau += tau;
+    *sum_omg += t_omg;
+    *sum_asy += t_omg * asy;
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_optics_550_cell<C: ThermoConstSource, A: AerosolConstSource>(
+    p: f64,
+    dp: f64,
+    t: f64,
+    q: f64,
+    mmr: [f64; NUM_AERO_SPECIES],
+    ss_fac: f64,
+    inv_g: f64,
+    tc: C,
+    mc_opt: Option<&MoistThermoConstants>,
+    ac: A,
+) -> (f64, f64, f64, f64) {
+    if !p.is_finite()
+        || !dp.is_finite()
+        || !t.is_finite()
+        || !q.is_finite()
+        || p <= 0.0
+        || dp < 0.0
+        || t <= 0.0
+        || mmr.iter().any(|v| !v.is_finite())
+    {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let qsat = satur_qsat_with_moist_opt(t, p, tc, mc_opt);
+    if !qsat.is_finite() || qsat <= 0.0 {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let irh = rh_table_index(q / qsat);
+    let om_phob_irh = ac.om_hydrophobic_rh_idx();
+    let epstau = ac.epstau();
+    let dp_over_g_kg_to_g = (dp * inv_g) * 1000.0;
+
+    let mut sum_tau = 0.0;
+    let mut sum_omg = 0.0;
+    let mut sum_asy = 0.0;
+
+    let scale_ss = ss_fac * ac.opt_scale_ss();
+    for b in 0..3 {
+        accum_550_term(
+            mmr[b],
+            epstau,
+            dp_over_g_kg_to_g,
+            ALF_550_SS[b][irh],
+            OMG_550_SS[b][irh],
+            ASY_550_SS[b][irh],
+            scale_ss,
+            &mut sum_tau,
+            &mut sum_omg,
+            &mut sum_asy,
+        );
+    }
+    let scale_dd = ac.opt_scale_dd();
+    for b in 0..3 {
+        accum_550_term(
+            mmr[3 + b],
+            epstau,
+            dp_over_g_kg_to_g,
+            ALF_550_DD[b][irh],
+            OMG_550_DD[b][irh],
+            ASY_550_DD[b][irh],
+            scale_dd,
+            &mut sum_tau,
+            &mut sum_omg,
+            &mut sum_asy,
+        );
+    }
+    let scale_om = ac.opt_scale_om();
+    accum_550_term(
+        mmr[6],
+        epstau,
+        dp_over_g_kg_to_g,
+        ALF_550_OM[irh],
+        OMG_550_OM[irh],
+        ASY_550_OM[irh],
+        scale_om,
+        &mut sum_tau,
+        &mut sum_omg,
+        &mut sum_asy,
+    );
+    accum_550_term(
+        mmr[7],
+        epstau,
+        dp_over_g_kg_to_g,
+        ALF_550_OM[om_phob_irh],
+        OMG_550_OM[om_phob_irh],
+        ASY_550_OM[om_phob_irh],
+        scale_om,
+        &mut sum_tau,
+        &mut sum_omg,
+        &mut sum_asy,
+    );
+    let scale_bc = ac.opt_scale_bc();
+    for idx in 8..=9 {
+        accum_550_term(
+            mmr[idx],
+            epstau,
+            dp_over_g_kg_to_g,
+            ALF_550_BC,
+            OMG_550_BC,
+            ASY_550_BC,
+            scale_bc,
+            &mut sum_tau,
+            &mut sum_omg,
+            &mut sum_asy,
+        );
+    }
+    accum_550_term(
+        mmr[10],
+        epstau,
+        dp_over_g_kg_to_g,
+        ALF_550_SU[irh],
+        OMG_550_SU[irh],
+        ASY_550_SU[irh],
+        ac.opt_scale_su(),
+        &mut sum_tau,
+        &mut sum_omg,
+        &mut sum_asy,
+    );
+
+    let (aod, ssa, asy) = if sum_tau > 0.0 && sum_omg > 0.0 {
+        (sum_tau, sum_omg / sum_tau, sum_asy / sum_omg)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let ext_m1 = if dp == 0.0 {
+        0.0
+    } else {
+        let dz = (dp * inv_g) * (tc.rd() * t / p);
+        aod / dz
+    };
+    (ext_m1, aod, ssa, asy)
+}
+
+#[inline(always)]
+fn read_species_at<T: FullposFloat>(
+    sp: &AerosolSpeciesSlices<'_, T>,
+    idx: usize,
+) -> [f64; NUM_AERO_SPECIES] {
+    [
+        sp.ss1[idx].to_f64(),
+        sp.ss2[idx].to_f64(),
+        sp.ss3[idx].to_f64(),
+        sp.dd1[idx].to_f64(),
+        sp.dd2[idx].to_f64(),
+        sp.dd3[idx].to_f64(),
+        sp.om_phil[idx].to_f64(),
+        sp.om_phob[idx].to_f64(),
+        sp.bc_phil[idx].to_f64(),
+        sp.bc_phob[idx].to_f64(),
+        sp.su[idx].to_f64(),
+    ]
+}
+
+struct Optics550Kernel<'a, T> {
+    p: &'a [T],
+    dp: &'a [T],
+    t: &'a [T],
+    q: &'a [T],
+    species: AerosolSpeciesSlices<'a, T>,
+    nlev: usize,
+    ncol: usize,
+    ss_rh80_flag: bool,
+    mc_opt: Option<&'a MoistThermoConstants>,
+    extinction_m1: TilePtr<T>,
+    aod_550: TilePtr<T>,
+    ssa_550: TilePtr<T>,
+    asymmetry_550: TilePtr<T>,
+    total_aod_550: TilePtr<T>,
+}
+
+impl<T: FullposFloat> AerosolDispatch for Optics550Kernel<'_, T> {
+    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()> {
+        let ncol = self.ncol;
+        let nlev = self.nlev;
+        let ss_fac = resolve_ss_mass_factor(self.ss_rh80_flag, ac);
+        let inv_g = 1.0 / tc.g();
+        for_each_col_tile(ncol, |start, end| {
+            let mut col_aod = [0.0_f64; STREAM_TILE_COLS];
+            for k in 0..nlev {
+                let row = k * ncol;
+                for (off, j) in (start..end).enumerate() {
+                    let idx = row + j;
+                    let mmr = read_species_at(&self.species, idx);
+                    let (ext, aod, ssa, asy) = eval_optics_550_cell(
+                        self.p[idx].to_f64(),
+                        self.dp[idx].to_f64(),
+                        self.t[idx].to_f64(),
+                        self.q[idx].to_f64(),
+                        mmr,
+                        ss_fac,
+                        inv_g,
+                        tc,
+                        self.mc_opt,
+                        ac,
+                    );
+                    col_aod[off] += aod;
+                    unsafe {
+                        self.extinction_m1.write_at(idx, T::from_f64(ext));
+                        self.aod_550.write_at(idx, T::from_f64(aod));
+                        self.ssa_550.write_at(idx, T::from_f64(ssa));
+                        self.asymmetry_550.write_at(idx, T::from_f64(asy));
+                    }
+                }
+            }
+            for (off, j) in (start..end).enumerate() {
+                unsafe {
+                    self.total_aod_550.write_at(j, T::from_f64(col_aod[off]));
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Diagnose CY49R1 `AER_RAD` 550 nm hygroscopic aerosol optical properties across `(nlev, ncol)`
+/// layers (`extinction_m1` [m-1] for `radvis`, `aod_550`, `ssa_550`, `asymmetry_550`, `total_aod_550`).
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_aerosol_optics_550nm_batch_with_constants<T: FullposFloat>(
+    p: &[T],
+    dp: &[T],
+    t: &[T],
+    q: &[T],
+    species: AerosolSpeciesSlices<'_, T>,
+    nlev: usize,
+    ncol: usize,
+    ss_rh80_flag: bool,
+    constants: Option<&ThermodynamicConstants>,
+    moist_constants: Option<&MoistThermoConstants>,
+    aerosol_constants: Option<&AerosolConstants>,
+) -> Result<AerosolOpticsBatch<T>> {
+    check_positive_nlev("diagnose_aerosol_optics_550nm_batch_with_constants", nlev)?;
+    if let Some(mc) = moist_constants {
+        mc.validate()?;
+    }
+    let n_total = checked_n_total(
+        "diagnose_aerosol_optics_550nm_batch_with_constants",
+        nlev,
+        ncol,
+    )?;
+    check_lens(&[("p", p), ("dp", dp), ("t", t), ("q", q)], n_total)?;
+    species.validate_len(n_total)?;
+
+    let mut extinction_m1 = vec![T::ZERO; n_total];
+    let mut aod_550 = vec![T::ZERO; n_total];
+    let mut ssa_550 = vec![T::ZERO; n_total];
+    let mut asymmetry_550 = vec![T::ZERO; n_total];
+    let mut total_aod_550 = vec![T::ZERO; ncol];
+
+    let mc_opt = moist_constants.filter(|m| !m.is_default());
+    let kernel = Optics550Kernel {
+        p,
+        dp,
+        t,
+        q,
+        species,
+        nlev,
+        ncol,
+        ss_rh80_flag,
+        mc_opt,
+        extinction_m1: TilePtr::from_slice(&mut extinction_m1),
+        aod_550: TilePtr::from_slice(&mut aod_550),
+        ssa_550: TilePtr::from_slice(&mut ssa_550),
+        asymmetry_550: TilePtr::from_slice(&mut asymmetry_550),
+        total_aod_550: TilePtr::from_slice(&mut total_aod_550),
+    };
+    dispatch_aerosol(constants, aerosol_constants, kernel)?;
+
+    Ok(AerosolOpticsBatch {
+        extinction_m1,
+        aod_550,
+        ssa_550,
+        asymmetry_550,
+        total_aod_550,
+    })
+}
+
+/// Diagnose CY49R1 `AER_RAD` 550 nm aerosol optical properties using default constants.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_aerosol_optics_550nm_batch<T: FullposFloat>(
+    p: &[T],
+    dp: &[T],
+    t: &[T],
+    q: &[T],
+    species: AerosolSpeciesSlices<'_, T>,
+    nlev: usize,
+    ncol: usize,
+    ss_rh80_flag: bool,
+) -> Result<AerosolOpticsBatch<T>> {
+    diagnose_aerosol_optics_550nm_batch_with_constants(
+        p,
+        dp,
+        t,
+        q,
+        species,
+        nlev,
+        ncol,
+        ss_rh80_flag,
+        None,
+        None,
+        None,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. 532 nm Lidar Backscatter (`aer_lidsim.F90`)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn rayleigh_532_sigma_cm2() -> f64 {
+    let zwl2cm = LIDAR_WL_532_CM * LIDAR_WL_532_CM;
+    let zwl4cm = zwl2cm * zwl2cm;
+    let zwn = 1.0 / LIDAR_WL_532_UM;
+    let zwn2 = zwn * zwn;
+    let za1 = 130.0 - zwn2;
+    let za2 = 38.9 - zwn2;
+    let za3 = 2_406_030.0 / za1;
+    let za4 = 15_997.0 / za2;
+    let zan = 1.0 + (8342.13 + za3 + za4) * 1.0e-8;
+    let zan2 = zan * zan;
+    let nr_ratio = (zan2 - 1.0) / (zan2 + 2.0);
+    let zaa = (24.0 * (RPI * RPI * RPI)) * (nr_ratio * nr_ratio) * (6.0 + 3.0 * LIDAR_RLIDELT)
+        / (6.0 - 7.0 * LIDAR_RLIDELT);
+    zaa / (zwl4cm * LIDAR_RLINS * LIDAR_RLINS)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accum_532_term(
+    mmr: f64,
+    zepsaer: f64,
+    dp_over_g_kg_to_g: f64,
+    alf: f64,
+    rali: f64,
+    scale: f64,
+    sum_od: &mut f64,
+    sum_bsc: &mut f64,
+) {
+    let od = mmr.max(zepsaer) * dp_over_g_kg_to_g * alf * scale;
+    let zlidrat = if rali != 0.0 { 1.0 / rali } else { 0.0 };
+    *sum_od += od;
+    *sum_bsc += od * zlidrat;
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_lidar_532_cell<A: AerosolConstSource>(
+    p: f64,
+    dp: f64,
+    dz: f64,
+    t: f64,
+    rh: f64,
+    mmr: [f64; NUM_AERO_SPECIES],
+    ss_fac: f64,
+    inv_g: f64,
+    ray_dp_fac: f64,
+    mol_bsc_fac: f64,
+    ac: A,
+) -> (f64, f64, f64) {
+    if !p.is_finite()
+        || !dp.is_finite()
+        || !dz.is_finite()
+        || !t.is_finite()
+        || !rh.is_finite()
+        || p <= 0.0
+        || dp < 0.0
+        || dz <= 0.0
+        || t <= 0.0
+        || mmr.iter().any(|v| !v.is_finite())
+    {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+
+    let irh = rh_table_index(rh);
+    let om_phob_irh = ac.om_hydrophobic_rh_idx();
+    let zepsaer = ac.zepsaer_lidar();
+    let dp_over_g_kg_to_g = (dp * inv_g) * 1000.0;
+
+    let mut zaerod = 0.0;
+    let mut zbsc = 0.0;
+
+    let scale_ss = ss_fac * ac.opt_scale_ss();
+    for b in 0..3 {
+        accum_532_term(
+            mmr[b],
+            zepsaer,
+            dp_over_g_kg_to_g,
+            ALF_532_SS[b][irh],
+            RALI_532_SS[b][irh],
+            scale_ss,
+            &mut zaerod,
+            &mut zbsc,
+        );
+    }
+    let scale_dd = ac.opt_scale_dd();
+    for b in 0..3 {
+        accum_532_term(
+            mmr[3 + b],
+            zepsaer,
+            dp_over_g_kg_to_g,
+            ALF_532_DD[b][irh],
+            RALI_532_DD[b][irh],
+            scale_dd,
+            &mut zaerod,
+            &mut zbsc,
+        );
+    }
+    let scale_om = ac.opt_scale_om();
+    accum_532_term(
+        mmr[6],
+        zepsaer,
+        dp_over_g_kg_to_g,
+        ALF_532_OM[irh],
+        RALI_532_OM[irh],
+        scale_om,
+        &mut zaerod,
+        &mut zbsc,
+    );
+    accum_532_term(
+        mmr[7],
+        zepsaer,
+        dp_over_g_kg_to_g,
+        ALF_532_OM[om_phob_irh],
+        RALI_532_OM[om_phob_irh],
+        scale_om,
+        &mut zaerod,
+        &mut zbsc,
+    );
+    let scale_bc = ac.opt_scale_bc();
+    for idx in 8..=9 {
+        accum_532_term(
+            mmr[idx],
+            zepsaer,
+            dp_over_g_kg_to_g,
+            ALF_532_BC,
+            RALI_532_BC,
+            scale_bc,
+            &mut zaerod,
+            &mut zbsc,
+        );
+    }
+    accum_532_term(
+        mmr[10],
+        zepsaer,
+        dp_over_g_kg_to_g,
+        ALF_532_SU[irh],
+        RALI_532_SU[irh],
+        ac.opt_scale_su(),
+        &mut zaerod,
+        &mut zbsc,
+    );
+
+    let zotray = dp * ray_dp_fac;
+    let zbscmol = mol_bsc_fac * (p / t);
+    let zbsc_aer = zbsc / dz;
+    let two_way_layer_tau = 2.0 * (zaerod + zotray);
+    (zbscmol, zbsc_aer, two_way_layer_tau)
+}
+
+struct Lidar532Kernel<'a, T> {
+    p: &'a [T],
+    dp: &'a [T],
+    dz: &'a [T],
+    t: &'a [T],
+    species: AerosolSpeciesSlices<'a, T>,
+    rh: &'a [T],
+    nlev: usize,
+    ncol: usize,
+    ss_rh80_flag: bool,
+    backscatter_mol: TilePtr<T>,
+    backscatter_aer: TilePtr<T>,
+    attenuated_surface: TilePtr<T>,
+    attenuated_satellite: TilePtr<T>,
+}
+
+impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
+    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()> {
+        let ncol = self.ncol;
+        let nlev = self.nlev;
+        let ss_fac = resolve_ss_mass_factor(self.ss_rh80_flag, ac);
+        let inv_g = 1.0 / tc.g();
+        let sigma_ray = rayleigh_532_sigma_cm2();
+        let ray_dp_fac = sigma_ray * RNAVO / (RMD * tc.g()) / 10.0;
+        let wl_ratio_mol = (LIDAR_WL_532_UM / 0.55).powf(-4.09);
+        let mol_bsc_fac = 5.45e-32 * wl_ratio_mol / LIDAR_ZBOLTZ;
+
+        for_each_col_tile(ncol, |start, end| {
+            let mut path_top = [0.0_f64; STREAM_TILE_COLS];
+            for k in 0..nlev {
+                let row = k * ncol;
+                for (off, j) in (start..end).enumerate() {
+                    let idx = row + j;
+                    let mmr = read_species_at(&self.species, idx);
+                    let (bsc_mol, bsc_aer, two_way_tau) = eval_lidar_532_cell(
+                        self.p[idx].to_f64(),
+                        self.dp[idx].to_f64(),
+                        self.dz[idx].to_f64(),
+                        self.t[idx].to_f64(),
+                        self.rh[idx].to_f64(),
+                        mmr,
+                        ss_fac,
+                        inv_g,
+                        ray_dp_fac,
+                        mol_bsc_fac,
+                        ac,
+                    );
+                    path_top[off] += two_way_tau;
+                    let clamped_top = if path_top[off] > LIDAR_MAX_TWO_WAY_TAU {
+                        LIDAR_MAX_TWO_WAY_TAU
+                    } else {
+                        path_top[off]
+                    };
+                    let tr_top = fast_exp_f64(-clamped_top);
+                    let sat = LIDAR_RLICLS * (bsc_aer + bsc_mol) * tr_top;
+                    unsafe {
+                        self.backscatter_mol.write_at(idx, T::from_f64(bsc_mol));
+                        self.backscatter_aer.write_at(idx, T::from_f64(bsc_aer));
+                        self.attenuated_satellite.write_at(idx, T::from_f64(sat));
+                        // Temporarily stage per-layer two-way optical depth for bottom-up pass.
+                        self.attenuated_surface
+                            .write_at(idx, T::from_f64(two_way_tau));
+                    }
+                }
+            }
+
+            let mut path_sfc = [0.0_f64; STREAM_TILE_COLS];
+            for k in (0..nlev).rev() {
+                let row = k * ncol;
+                for (off, j) in (start..end).enumerate() {
+                    let idx = row + j;
+                    let (two_way_tau, bsc_aer, bsc_mol) = unsafe {
+                        (
+                            self.attenuated_surface.read_at(idx).to_f64(),
+                            self.backscatter_aer.read_at(idx).to_f64(),
+                            self.backscatter_mol.read_at(idx).to_f64(),
+                        )
+                    };
+                    path_sfc[off] += two_way_tau;
+                    let clamped_sfc = if path_sfc[off] > LIDAR_MAX_TWO_WAY_TAU {
+                        LIDAR_MAX_TWO_WAY_TAU
+                    } else {
+                        path_sfc[off]
+                    };
+                    let tr_sfc = fast_exp_f64(-clamped_sfc);
+                    let sfc = LIDAR_RLICLS * (bsc_aer + bsc_mol) * tr_sfc;
+                    unsafe {
+                        self.attenuated_surface.write_at(idx, T::from_f64(sfc));
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Diagnose CY49R1 `AER_LIDSIM` 532 nm molecular/aerosol backscatter and surface/satellite
+/// two-way attenuated lidar signals across `(nlev, ncol)`.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_aerosol_lidar_532nm_batch_with_constants<T: FullposFloat>(
+    p: &[T],
+    dp: &[T],
+    dz: &[T],
+    t: &[T],
+    species: AerosolSpeciesSlices<'_, T>,
+    rh: &[T],
+    nlev: usize,
+    ncol: usize,
+    ss_rh80_flag: bool,
+    constants: Option<&ThermodynamicConstants>,
+    aerosol_constants: Option<&AerosolConstants>,
+) -> Result<AerosolLidarBatch<T>> {
+    check_positive_nlev("diagnose_aerosol_lidar_532nm_batch_with_constants", nlev)?;
+    let n_total = checked_n_total(
+        "diagnose_aerosol_lidar_532nm_batch_with_constants",
+        nlev,
+        ncol,
+    )?;
+    check_lens(
+        &[("p", p), ("dp", dp), ("dz", dz), ("t", t), ("rh", rh)],
+        n_total,
+    )?;
+    species.validate_len(n_total)?;
+
+    let mut backscatter_mol = vec![T::ZERO; n_total];
+    let mut backscatter_aer = vec![T::ZERO; n_total];
+    let mut attenuated_surface = vec![T::ZERO; n_total];
+    let mut attenuated_satellite = vec![T::ZERO; n_total];
+
+    let kernel = Lidar532Kernel {
+        p,
+        dp,
+        dz,
+        t,
+        species,
+        rh,
+        nlev,
+        ncol,
+        ss_rh80_flag,
+        backscatter_mol: TilePtr::from_slice(&mut backscatter_mol),
+        backscatter_aer: TilePtr::from_slice(&mut backscatter_aer),
+        attenuated_surface: TilePtr::from_slice(&mut attenuated_surface),
+        attenuated_satellite: TilePtr::from_slice(&mut attenuated_satellite),
+    };
+    dispatch_aerosol(constants, aerosol_constants, kernel)?;
+
+    Ok(AerosolLidarBatch {
+        backscatter_mol,
+        backscatter_aer,
+        attenuated_surface,
+        attenuated_satellite,
+    })
+}
+
+/// Diagnose CY49R1 `AER_LIDSIM` 532 nm lidar backscatter using default constants.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_aerosol_lidar_532nm_batch<T: FullposFloat>(
+    p: &[T],
+    dp: &[T],
+    dz: &[T],
+    t: &[T],
+    species: AerosolSpeciesSlices<'_, T>,
+    rh: &[T],
+    nlev: usize,
+    ncol: usize,
+    ss_rh80_flag: bool,
+) -> Result<AerosolLidarBatch<T>> {
+    diagnose_aerosol_lidar_532nm_batch_with_constants(
+        p,
+        dp,
+        dz,
+        t,
+        species,
+        rh,
+        nlev,
+        ncol,
+        ss_rh80_flag,
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[path = "aerosol_tests.rs"]
+mod tests;

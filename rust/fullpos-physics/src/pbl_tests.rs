@@ -3,7 +3,7 @@ use fullpos_core::streaming::{StreamDirection, StreamingAccumulator};
 use super::*;
 
 #[test]
-fn stage0_pbl_height_config_and_to_pbl_constants() {
+fn pbl_height_config_and_to_pbl_constants() {
     let cfg = PblHeightConfig::default();
     assert_eq!(cfg.ri_crit, 0.25);
     assert_eq!(cfg.parcel_excess_k, 0.5);

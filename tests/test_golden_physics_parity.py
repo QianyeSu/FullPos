@@ -1,4 +1,4 @@
-"""Offline parity gates against compiled official OpenIFS CY49R1 Stage 1A physics Golden fixtures."""
+"""Offline parity gates against compiled official OpenIFS CY49R1 thermo & surface-layer Golden fixtures."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 GOLDEN_DIR = REPO_ROOT / "tests" / "fixtures" / "golden"
-PHYSICS_FIXTURE_PATH = GOLDEN_DIR / "openifs_cy49r1_physics_stage1a_v1.json"
+PHYSICS_FIXTURE_PATH = GOLDEN_DIR / "openifs_cy49r1_physics_thermo_surface_v1.json"
 EXPECTED_COMMIT = "cd4484bf471c6fb55c4c58e22846e837df9e9190"
 
 

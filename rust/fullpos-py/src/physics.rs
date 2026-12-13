@@ -211,6 +211,69 @@ macro_rules! define_py_constants {
     };
 }
 
+pub(crate) enum DualStreamAcc<A32, A64> {
+    F32(A32),
+    F64(A64),
+}
+
+macro_rules! match_dual {
+    ($inner:expr, |$acc:ident| $body:expr) => {
+        match $inner {
+            $crate::physics::DualStreamAcc::F32($acc) => $body,
+            $crate::physics::DualStreamAcc::F64($acc) => $body,
+        }
+    };
+}
+
+macro_rules! impl_dual_stream_acc_common {
+    ($PyAcc:ident, $dir:literal, |$self_:ident, $py:ident, $consume:ident| $fin:expr, { $($extra:tt)* }) => {
+        #[pymethods]
+        impl $PyAcc {
+            $($extra)*
+
+            #[getter]
+            fn direction(&self) -> &'static str {
+                $dir
+            }
+            #[getter]
+            fn nlev(&self) -> usize {
+                self.nlev
+            }
+            #[getter]
+            fn ncol(&self) -> usize {
+                self.ncol
+            }
+
+            fn estimate_memory_bytes<'py>(
+                &self,
+                py: Python<'py>,
+                chunk_levels: usize,
+            ) -> PyResult<Bound<'py, PyDict>> {
+                let est = match_dual!(&self.inner, |acc| acc.estimate_memory_bytes(chunk_levels))
+                    .map_err($crate::error_to_py)?;
+                $crate::ffi::mem_est_to_pydict(py, est)
+            }
+
+            fn reset(&mut self) {
+                match_dual!(&mut self.inner, |acc| acc.reset());
+            }
+
+            #[pyo3(signature = (consume=false))]
+            fn finalize<'py>(
+                &mut $self_,
+                $py: Python<'py>,
+                $consume: bool,
+            ) -> PyResult<Bound<'py, PyDict>> {
+                $fin
+            }
+        }
+    };
+}
+
+#[path = "physics_aerosol.rs"]
+mod physics_aerosol;
+#[path = "physics_clouds_fog.rs"]
+mod physics_clouds_fog;
 #[path = "physics_pbl.rs"]
 mod physics_pbl;
 
@@ -344,6 +407,53 @@ pub(crate) fn opt_slices_of<'a, T: Element>(
     bufs.iter()
         .map(|opt| opt.as_ref().map(BufND::as_slice))
         .collect()
+}
+
+pub(crate) fn borrow_2d_cols<'py, T: FfiFloat>(
+    py: Python<'py>,
+    items: &[(&str, &Bound<'py, PyAny>)],
+) -> PyResult<(usize, usize, Vec<BufND<'py, T>>)> {
+    let (shape, bufs) = borrow_req_typed::<T>(py, items)?;
+    if shape.len() != 2 {
+        return Err(value_err(format!(
+            "expected 2D (nlev, ncol) arrays, got shape {shape:?}"
+        )));
+    }
+    Ok((shape[0], shape[1], bufs))
+}
+
+pub(crate) fn parse_enum_arg<E: Copy>(
+    obj: Option<&Bound<'_, PyAny>>,
+    name: &str,
+    default_val: E,
+    codes: &[(isize, E)],
+    aliases: &[(&str, E)],
+) -> PyResult<E> {
+    let Some(obj) = obj.filter(|v| !v.is_none()) else {
+        return Ok(default_val);
+    };
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a string or integer, got bool"
+        )));
+    }
+    if let Ok(code) = obj.extract::<isize>() {
+        if let Some(&(_, val)) = codes.iter().find(|&&(k, _)| k == code) {
+            return Ok(val);
+        }
+        return Err(PyValueError::new_err(format!("unknown {name} code {code}")));
+    }
+    if let Ok(s) = obj.extract::<&str>() {
+        let norm = s.trim().to_ascii_lowercase().replace('-', "_");
+        if let Some(&(_, val)) = aliases.iter().find(|&&(k, _)| k == norm.as_str()) {
+            return Ok(val);
+        }
+        return Err(PyValueError::new_err(format!("unknown {name} {norm:?}")));
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} must be str or int, got {}",
+        type_name_str(obj)
+    )))
 }
 
 fn box_tuple2<'py, T: Element>(
@@ -1494,5 +1604,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(physics_screen_level, m)?)?;
     m.add_function(wrap_pyfunction!(physics_ocean_skin_temperature, m)?)?;
     physics_pbl::register_physics_pbl(m)?;
+    physics_clouds_fog::register_physics_clouds_fog(m)?;
+    physics_aerosol::register_physics_aerosol(m)?;
     Ok(())
 }
