@@ -14,21 +14,48 @@ use fullpos_vertical::{
     fpps_terrain_ps_strided_with_constants, ApacheConfig, ApacheTarget, ThermodynamicConstants,
     ZeroAllocFloat,
 };
-use numpy::Element;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d as extract_1d, borrow_1d_or_2d as extract_1d_or_2d,
-    borrow_2d_or_3d as extract_2d_or_3d, into_c_pyarray2, into_pyarray1,
-    into_pyarray_2d_or_3d as vec_to_py_values, is_f32_ndim_range, Buf1Or2D, Buf2Or3D,
+    borrow_2d_or_3d as extract_2d_or_3d, dispatch_f32_f64, extract_opt_1d_f64, into_c_pyarray2,
+    into_pyarray1, into_pyarray_2d_or_3d as vec_to_py_values, Buf1Or2D, Buf2Or3D, FfiFloat,
 };
+use crate::vertical_io::is_f32_values;
 use crate::{detach_scoped, error_to_py};
 
-#[inline]
-fn is_f32_values(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
-    is_f32_ndim_range(py, obj, 2, 3)
+fn extract_2d_or_3d_checked<'py, T: FfiFloat>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected: (bool, usize, usize, usize),
+) -> PyResult<Buf2Or3D<'py, T>> {
+    let (b3, bo, bl, bi, buf) = extract_2d_or_3d::<T>(py, obj, name, T::DTYPE_NAME)?;
+    check_layout_match(expected, (b3, bo, bl, bi), name)?;
+    Ok(buf)
+}
+
+fn extract_opt_2d_or_3d_checked<'py, T: FfiFloat>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    name: &str,
+    expected: (bool, usize, usize, usize),
+) -> PyResult<Option<Buf2Or3D<'py, T>>> {
+    obj.filter(|o| !o.is_none())
+        .map(|o| extract_2d_or_3d_checked::<T>(py, o, name, expected))
+        .transpose()
+}
+
+fn extract_opt_1d_or_2d_f64<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    name: &str,
+) -> PyResult<Option<Buf1Or2D<'py, f64>>> {
+    obj.filter(|o| !o.is_none())
+        .map(|o| Ok(extract_1d_or_2d::<f64>(py, o, name, "float64")?.3))
+        .transpose()
 }
 
 fn check_layout_match(
@@ -54,9 +81,8 @@ type Apache927PyReturn<'py> = (
 );
 
 #[allow(clippy::too_many_arguments)]
-fn run_apache_927_typed<'py, T: Element + Copy + ZeroAllocFloat>(
+fn run_apache_927_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     py: Python<'py>,
-    dtype_name: &str,
     t: &Bound<'py, PyAny>,
     u: Option<&Bound<'py, PyAny>>,
     v: Option<&Bound<'py, PyAny>>,
@@ -75,40 +101,21 @@ fn run_apache_927_typed<'py, T: Element + Copy + ZeroAllocFloat>(
     config: ApacheConfig,
     tc_opt: Option<ThermodynamicConstants>,
 ) -> PyResult<Apache927PyReturn<'py>> {
-    let (is_3d, n_outer, nlev, n_inner, t_b) = extract_2d_or_3d::<T>(py, t, "t", dtype_name)?;
+    let (is_3d, n_outer, nlev, n_inner, t_b) = extract_2d_or_3d::<T>(py, t, "t", T::DTYPE_NAME)?;
     let expected = (is_3d, n_outer, nlev, n_inner);
 
-    let u_b = match u {
-        Some(obj) => {
-            let (u3, uo, ul, ui, buf) = extract_2d_or_3d::<T>(py, obj, "u", dtype_name)?;
-            check_layout_match(expected, (u3, uo, ul, ui), "u")?;
-            Some(buf)
-        }
-        None => None,
-    };
-    let v_b = match v {
-        Some(obj) => {
-            let (v3, vo, vl, vi, buf) = extract_2d_or_3d::<T>(py, obj, "v", dtype_name)?;
-            check_layout_match(expected, (v3, vo, vl, vi), "v")?;
-            Some(buf)
-        }
-        None => None,
-    };
-    let q_b = match q {
-        Some(obj) => {
-            let (q3, qo, ql, qi, buf) = extract_2d_or_3d::<T>(py, obj, "q", dtype_name)?;
-            check_layout_match(expected, (q3, qo, ql, qi), "q")?;
-            Some(buf)
-        }
-        None => None,
-    };
+    let u_b = extract_opt_2d_or_3d_checked::<T>(py, u, "u", expected)?;
+    let v_b = extract_opt_2d_or_3d_checked::<T>(py, v, "v", expected)?;
+    let q_b = extract_opt_2d_or_3d_checked::<T>(py, q, "q", expected)?;
 
     let mut tr_bufs: Vec<Buf2Or3D<'py, T>> = Vec::with_capacity(tracer_objs.len());
     for (idx, obj) in tracer_objs.iter().enumerate() {
-        let (tr3, tro, trl, tri, buf) =
-            extract_2d_or_3d::<T>(py, obj, &format!("tracers[{idx}]"), dtype_name)?;
-        check_layout_match(expected, (tr3, tro, trl, tri), &format!("tracers[{idx}]"))?;
-        tr_bufs.push(buf);
+        tr_bufs.push(extract_2d_or_3d_checked::<T>(
+            py,
+            obj,
+            &format!("tracers[{idx}]"),
+            expected,
+        )?);
     }
 
     let t_s = t_b.as_slice();
@@ -129,24 +136,44 @@ fn run_apache_927_typed<'py, T: Element + Copy + ZeroAllocFloat>(
     })
     .map_err(error_to_py)?;
 
-    let t_out = vec_to_py_values(py, res.temperature, is_3d, n_outer, nout, n_inner)?;
-    let u_out = res
-        .u
-        .map(|buf| vec_to_py_values(py, buf, is_3d, n_outer, nout, n_inner))
-        .transpose()?;
-    let v_out = res
-        .v
-        .map(|buf| vec_to_py_values(py, buf, is_3d, n_outer, nout, n_inner))
-        .transpose()?;
-    let q_out = res
-        .q
-        .map(|buf| vec_to_py_values(py, buf, is_3d, n_outer, nout, n_inner))
-        .transpose()?;
-    let mut tr_outs = Vec::with_capacity(res.tracers.len());
-    for buf in res.tracers {
-        tr_outs.push(vec_to_py_values(py, buf, is_3d, n_outer, nout, n_inner)?);
-    }
+    let pack = |buf| vec_to_py_values(py, buf, is_3d, n_outer, nout, n_inner);
+    let t_out = pack(res.temperature)?;
+    let u_out = res.u.map(&pack).transpose()?;
+    let v_out = res.v.map(&pack).transpose()?;
+    let q_out = res.q.map(&pack).transpose()?;
+    let tr_outs = res
+        .tracers
+        .into_iter()
+        .map(&pack)
+        .collect::<PyResult<Vec<_>>>()?;
     Ok((t_out, u_out, v_out, q_out, tr_outs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fpps_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    t: &Bound<'py, PyAny>,
+    q: Option<&Bound<'py, PyAny>>,
+    ak_s: &[f64],
+    bk_s: &[f64],
+    ps_s: &[f64],
+    oro1_s: &[f64],
+    oro2_s: &[f64],
+    tc_opt: Option<&ThermodynamicConstants>,
+) -> PyResult<Vec<f64>> {
+    let (is_3d, n_outer, nlev, n_inner, t_b) = extract_2d_or_3d::<T>(py, t, "t", T::DTYPE_NAME)?;
+    let q_b = extract_opt_2d_or_3d_checked::<T>(py, q, "q", (is_3d, n_outer, nlev, n_inner))?;
+    let t_s = t_b.as_slice();
+    let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
+    detach_scoped(py, || match tc_opt {
+        Some(tc) => fpps_terrain_ps_strided_with_constants(
+            t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc,
+        ),
+        None => fpps_terrain_ps_strided(
+            t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s,
+        ),
+    })
+    .map_err(error_to_py)
 }
 
 /// General OpenIFS CY49R1 `APACHE` `927` coupled vertical interpolation (`PORO1 != PORO2`).
@@ -209,26 +236,11 @@ fn apache_remap_927<'py>(
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let (_, _, _, ps_b) = extract_1d_or_2d::<f64>(py, ps, "ps", "float64")?;
-    let tps_b = match target_ps {
-        Some(obj) => Some(extract_1d_or_2d::<f64>(py, obj, "target_ps", "float64")?.3),
-        None => None,
-    };
-    let oro1_b = match source_orography {
-        Some(obj) => Some(extract_1d_or_2d::<f64>(py, obj, "source_orography", "float64")?.3),
-        None => None,
-    };
-    let oro2_b = match target_orography {
-        Some(obj) => Some(extract_1d_or_2d::<f64>(py, obj, "target_orography", "float64")?.3),
-        None => None,
-    };
-    let pts1_b = match pts1 {
-        Some(obj) => Some(extract_1d_or_2d::<f64>(py, obj, "pts1", "float64")?.3),
-        None => None,
-    };
-    let pts2_b = match pts2 {
-        Some(obj) => Some(extract_1d_or_2d::<f64>(py, obj, "pts2", "float64")?.3),
-        None => None,
-    };
+    let tps_b = extract_opt_1d_or_2d_f64(py, target_ps, "target_ps")?;
+    let oro1_b = extract_opt_1d_or_2d_f64(py, source_orography, "source_orography")?;
+    let oro2_b = extract_opt_1d_or_2d_f64(py, target_orography, "target_orography")?;
+    let pts1_b = extract_opt_1d_or_2d_f64(py, pts1, "pts1")?;
+    let pts2_b = extract_opt_1d_or_2d_f64(py, pts2, "pts2")?;
 
     let mode_count = usize::from(target_levels.is_some())
         + usize::from(target_pressures.is_some())
@@ -239,19 +251,10 @@ fn apache_remap_927<'py>(
         ));
     }
 
-    let tlv_b = match target_levels {
-        Some(obj) => Some(extract_1d::<f64>(py, obj, "target_levels", "float64")?),
-        None => None,
-    };
-    let tp_b = match target_pressures {
-        Some(obj) => Some(extract_2d_or_3d::<f64>(
-            py,
-            obj,
-            "target_pressures",
-            "float64",
-        )?),
-        None => None,
-    };
+    let tlv_b = extract_opt_1d_f64(py, target_levels, "target_levels")?;
+    let tp_b = target_pressures
+        .map(|obj| extract_2d_or_3d::<f64>(py, obj, "target_pressures", "float64"))
+        .transpose()?;
     let tak_b = match (target_ak, target_bk) {
         (Some(a), Some(b)) => Some((
             extract_1d::<f64>(py, a, "target_ak", "float64")?,
@@ -291,9 +294,10 @@ fn apache_remap_927<'py>(
     }
 
     let all_f32 = is_f32_values(py, t)
-        && u.is_none_or(|x| is_f32_values(py, x))
-        && v.is_none_or(|x| is_f32_values(py, x))
-        && q.is_none_or(|x| is_f32_values(py, x))
+        && [u, v, q]
+            .into_iter()
+            .flatten()
+            .all(|x| is_f32_values(py, x))
         && tracer_objs.iter().all(|x| is_f32_values(py, x));
 
     let config = ApacheConfig {
@@ -311,10 +315,11 @@ fn apache_remap_927<'py>(
     let pts1_s = pts1_b.as_ref().map(Buf1Or2D::as_slice);
     let pts2_s = pts2_b.as_ref().map(Buf1Or2D::as_slice);
 
-    if all_f32 {
-        run_apache_927_typed::<f32>(
+    dispatch_f32_f64!(
+        all_f32,
+        run_apache_927_typed,
+        (
             py,
-            "float32",
             t,
             u,
             v,
@@ -333,29 +338,7 @@ fn apache_remap_927<'py>(
             config,
             tc_opt,
         )
-    } else {
-        run_apache_927_typed::<f64>(
-            py,
-            "float64",
-            t,
-            u,
-            v,
-            q,
-            &tracer_objs,
-            ak_s,
-            bk_s,
-            ps_s,
-            target,
-            nout,
-            tps_s,
-            oro1_s,
-            oro2_s,
-            pts1_s,
-            pts2_s,
-            config,
-            tc_opt,
-        )
-    }
+    )
 }
 
 /// Compute target surface pressure (`PEPS2`) via OpenIFS CY49R1 `GPHPRE` + `GPGEO` + `CTSTAR` + `FPPS`.
@@ -389,49 +372,11 @@ fn fpps_terrain_ps<'py>(
     let oro2_s = oro2_b.as_slice();
 
     let all_f32 = is_f32_values(py, t) && q.is_none_or(|x| is_f32_values(py, x));
-    let out_vec = if all_f32 {
-        let (is_3d, n_outer, nlev, n_inner, t_b) = extract_2d_or_3d::<f32>(py, t, "t", "float32")?;
-        let q_b = match q {
-            Some(obj) => {
-                let (q3, qo, ql, qi, buf) = extract_2d_or_3d::<f32>(py, obj, "q", "float32")?;
-                check_layout_match((is_3d, n_outer, nlev, n_inner), (q3, qo, ql, qi), "q")?;
-                Some(buf)
-            }
-            None => None,
-        };
-        let t_s = t_b.as_slice();
-        let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
-        detach_scoped(py, || match tc_opt.as_ref() {
-            Some(tc) => fpps_terrain_ps_strided_with_constants(
-                t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc,
-            ),
-            None => fpps_terrain_ps_strided(
-                t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s,
-            ),
-        })
-        .map_err(error_to_py)?
-    } else {
-        let (is_3d, n_outer, nlev, n_inner, t_b) = extract_2d_or_3d::<f64>(py, t, "t", "float64")?;
-        let q_b = match q {
-            Some(obj) => {
-                let (q3, qo, ql, qi, buf) = extract_2d_or_3d::<f64>(py, obj, "q", "float64")?;
-                check_layout_match((is_3d, n_outer, nlev, n_inner), (q3, qo, ql, qi), "q")?;
-                Some(buf)
-            }
-            None => None,
-        };
-        let t_s = t_b.as_slice();
-        let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
-        detach_scoped(py, || match tc_opt.as_ref() {
-            Some(tc) => fpps_terrain_ps_strided_with_constants(
-                t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc,
-            ),
-            None => fpps_terrain_ps_strided(
-                t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s,
-            ),
-        })
-        .map_err(error_to_py)?
-    };
+    let out_vec = dispatch_f32_f64!(
+        all_f32,
+        run_fpps_typed,
+        (py, t, q, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc_opt.as_ref())
+    )?;
 
     if ps_2d {
         into_c_pyarray2(py, out_vec, ps_d0, ps_d1)

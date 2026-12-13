@@ -6,7 +6,6 @@
 //! - `Sl3dPlan` (`from_pressure`, `from_hybrid`, `apply`) for zero-redundant-weight
 //!   multi-variable Dataset interpolation.
 
-use fullpos_core::FullposFloat;
 use fullpos_vertical::{
     sl3d_interpolate_hybrid as rs_sl3d_interpolate_hybrid,
     sl3d_interpolate_hybrid_many as rs_sl3d_interpolate_hybrid_many,
@@ -14,29 +13,51 @@ use fullpos_vertical::{
     sl3d_interpolate_pressure_many as rs_sl3d_interpolate_pressure_many, Sl3dBounds,
     Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan, Sl3dStencil,
 };
-use numpy::ndarray::{Array1, Array2};
-use numpy::{Element, IntoPyArray, PyArray1};
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::ffi::{borrow_1d as extract_1d, borrow_nd_c as ffi_extract_nd, is_f32_ndarray, BufND};
+use crate::ffi::{
+    borrow_1d, borrow_nd_c, dispatch_f32_f64, into_c_pyarray2, into_pyarray1,
+    into_pyarray_1d_or_2d, is_f32_ndarray, value_err, Buf1D, BufND, FfiFloat,
+};
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
-#[inline]
-fn is_f32_nd(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
-    is_f32_ndarray(py, obj)
+struct Sl3dSetup {
+    grid: Sl3dHorizontalGrid,
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    bounds: Sl3dBounds,
 }
 
-#[inline]
-fn extract_nd<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    dtype_name: &str,
-) -> PyResult<(Vec<usize>, BufND<'py, T>)> {
-    let buf = ffi_extract_nd::<T>(py, obj, name, dtype_name)?;
-    let shape = buf.shape().to_vec();
-    Ok((shape, buf))
+impl Sl3dSetup {
+    fn target<'a>(
+        &'a self,
+        qlat: &'a [f64],
+        qlon: &'a [f64],
+        qlev: &'a [f64],
+        log_p: bool,
+    ) -> Sl3dTarget<'a> {
+        Sl3dTarget {
+            grid: &self.grid,
+            qlat,
+            qlon,
+            qlev,
+            method: self.method,
+            stencil: self.stencil,
+            log_p,
+            bounds: self.bounds,
+        }
+    }
+}
+
+struct Sl3dTarget<'a> {
+    grid: &'a Sl3dHorizontalGrid,
+    qlat: &'a [f64],
+    qlon: &'a [f64],
+    qlev: &'a [f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
 }
 
 fn parse_data_shape(
@@ -48,7 +69,7 @@ fn parse_data_shape(
         match shape.len() {
             3 => {
                 if shape[2] != npts_horiz {
-                    return Err(PyValueError::new_err(format!(
+                    return Err(value_err(format!(
                         "batched packed data trailing dim {} does not match npts_horiz {npts_horiz}",
                         shape[2]
                     )));
@@ -57,14 +78,14 @@ fn parse_data_shape(
             }
             4 => {
                 if shape[2] * shape[3] != npts_horiz {
-                    return Err(PyValueError::new_err(format!(
+                    return Err(value_err(format!(
                         "batched regular data horizontal shape ({}, {}) does not match npts_horiz {npts_horiz}",
                         shape[2], shape[3]
                     )));
                 }
                 Ok((shape[0], shape[1]))
             }
-            d => Err(PyValueError::new_err(format!(
+            d => Err(value_err(format!(
                 "batched data must be 3D (nbatch, nlev, npts) or 4D (nbatch, nlev, nlat, nlon), got {d}D"
             ))),
         }
@@ -72,7 +93,7 @@ fn parse_data_shape(
         match shape.len() {
             2 => {
                 if shape[1] != npts_horiz {
-                    return Err(PyValueError::new_err(format!(
+                    return Err(value_err(format!(
                         "packed data trailing dim {} does not match npts_horiz {npts_horiz}",
                         shape[1]
                     )));
@@ -81,14 +102,14 @@ fn parse_data_shape(
             }
             3 => {
                 if shape[1] * shape[2] != npts_horiz {
-                    return Err(PyValueError::new_err(format!(
+                    return Err(value_err(format!(
                         "regular data horizontal shape ({}, {}) does not match npts_horiz {npts_horiz}",
                         shape[1], shape[2]
                     )));
                 }
                 Ok((1, shape[0]))
             }
-            d => Err(PyValueError::new_err(format!(
+            d => Err(value_err(format!(
                 "data must be 2D (nlev, npts) or 3D (nlev, nlat, nlon), got {d}D"
             ))),
         }
@@ -99,7 +120,7 @@ fn parse_sp_shape(shape: &[usize], nbatch: usize, npts_horiz: usize) -> PyResult
     match shape.len() {
         1 => {
             if shape[0] != npts_horiz {
-                return Err(PyValueError::new_err(format!(
+                return Err(value_err(format!(
                     "1D sp length {} does not match npts_horiz {npts_horiz}",
                     shape[0]
                 )));
@@ -112,9 +133,8 @@ fn parse_sp_shape(shape: &[usize], nbatch: usize, npts_horiz: usize) -> PyResult
             } else if shape[0] == nbatch && shape[1] == npts_horiz {
                 Ok(false)
             } else {
-                Err(PyValueError::new_err(format!(
-                    "2D sp shape {:?} does not match npts_horiz {npts_horiz} or (nbatch={nbatch}, npts_horiz={npts_horiz})",
-                    shape
+                Err(value_err(format!(
+                    "2D sp shape {shape:?} does not match npts_horiz {npts_horiz} or (nbatch={nbatch}, npts_horiz={npts_horiz})"
                 )))
             }
         }
@@ -122,15 +142,12 @@ fn parse_sp_shape(shape: &[usize], nbatch: usize, npts_horiz: usize) -> PyResult
             if shape[0] == nbatch && shape[1] * shape[2] == npts_horiz {
                 Ok(false)
             } else {
-                Err(PyValueError::new_err(format!(
-                    "3D sp shape {:?} does not match (nbatch={nbatch}, npts_horiz={npts_horiz})",
-                    shape
+                Err(value_err(format!(
+                    "3D sp shape {shape:?} does not match (nbatch={nbatch}, npts_horiz={npts_horiz})"
                 )))
             }
         }
-        d => Err(PyValueError::new_err(format!(
-            "sp must be 1D, 2D, or 3D, got {d}D"
-        ))),
+        d => Err(value_err(format!("sp must be 1D, 2D, or 3D, got {d}D"))),
     }
 }
 
@@ -141,17 +158,15 @@ fn build_horiz_grid(
     lon0_rad: f64,
     lat_reversed: bool,
 ) -> PyResult<Sl3dHorizontalGrid> {
-    let nloen_b = extract_1d::<i32>(py, nloen, "nloen", "int32")?;
-    let lats_b = extract_1d::<f64>(py, src_lats_rad, "src_lats_rad", "float64")?;
+    let nloen_b = borrow_1d::<i32>(py, nloen, "nloen", "int32")?;
+    let lats_b = borrow_1d::<f64>(py, src_lats_rad, "src_lats_rad", "float64")?;
     let nloen_usize: Vec<usize> = nloen_b
         .as_slice()
         .iter()
         .enumerate()
         .map(|(i, &v)| {
             if v <= 0 {
-                Err(PyValueError::new_err(format!(
-                    "nloen[{i}] must be positive, got {v}"
-                )))
+                Err(value_err(format!("nloen[{i}] must be positive, got {v}")))
             } else {
                 Ok(v as usize)
             }
@@ -161,38 +176,134 @@ fn build_horiz_grid(
         .map_err(error_to_py)
 }
 
-fn out_to_py<'py, T: FullposFloat + Element>(
+fn out_to_py<'py, T: FfiFloat>(
     py: Python<'py>,
     out: Vec<T>,
     batch_fields: bool,
     nbatch: usize,
     n_pts: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if batch_fields {
-        let arr = Array2::from_shape_vec((nbatch, n_pts), out)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(arr.into_pyarray(py).into_any())
-    } else {
-        Ok(Array1::from_vec(out).into_pyarray(py).into_any())
-    }
+    let ndim = if batch_fields { 2 } else { 1 };
+    into_pyarray_1d_or_2d(py, out, ndim, nbatch, n_pts)
 }
 
-fn resolve_method_and_stencil(
+#[allow(clippy::too_many_arguments)]
+fn prepare_sl3d_setup(
+    py: Python<'_>,
+    nloen: &Bound<'_, PyAny>,
+    src_lats_rad: &Bound<'_, PyAny>,
+    lon0_rad: f64,
+    lat_reversed: bool,
     method: &str,
     stencil: Option<&str>,
-) -> PyResult<(Sl3dMethod, Sl3dStencil)> {
-    let (m, default_s) = Sl3dMethod::parse_with_default_stencil(method).map_err(error_to_py)?;
-    let s = match stencil {
+    bounds: &str,
+) -> PyResult<Sl3dSetup> {
+    let (method, default_s) =
+        Sl3dMethod::parse_with_default_stencil(method).map_err(error_to_py)?;
+    let stencil = match stencil {
         Some(st) => Sl3dStencil::parse(st).map_err(error_to_py)?,
         None => default_s,
     };
-    Ok((m, s))
+    let bounds = Sl3dBounds::parse(bounds).map_err(error_to_py)?;
+    let grid = build_horiz_grid(py, nloen, src_lats_rad, lon0_rad, lat_reversed)?;
+    Ok(Sl3dSetup {
+        grid,
+        method,
+        stencil,
+        bounds,
+    })
+}
+
+fn borrow_target_coords<'py>(
+    py: Python<'py>,
+    target_lats_rad: &Bound<'py, PyAny>,
+    target_lons_rad: &Bound<'py, PyAny>,
+    target_levels: &Bound<'py, PyAny>,
+) -> PyResult<(Buf1D<'py, f64>, Buf1D<'py, f64>, Buf1D<'py, f64>)> {
+    Ok((
+        borrow_1d::<f64>(py, target_lats_rad, "target_lats_rad", "float64")?,
+        borrow_1d::<f64>(py, target_lons_rad, "target_lons_rad", "float64")?,
+        borrow_1d::<f64>(py, target_levels, "target_levels", "float64")?,
+    ))
+}
+
+fn borrow_many_fields<'py, T: FfiFloat>(
+    py: Python<'py>,
+    fields: &[Bound<'py, PyAny>],
+    batched: bool,
+    npts_horiz: usize,
+    expected_nlev: Option<usize>,
+) -> PyResult<(Vec<BufND<'py, T>>, usize, usize)> {
+    let mut bufs = Vec::with_capacity(fields.len());
+    let mut common_nbatch: Option<usize> = None;
+    let mut common_nlev: Option<usize> = expected_nlev;
+    for f in fields {
+        let buf = borrow_nd_c::<T>(py, f, "fields", T::DTYPE_NAME)?;
+        let (nbatch, nlev) = parse_data_shape(buf.shape(), batched, npts_horiz)?;
+        if let Some(prev_l) = common_nlev {
+            if prev_l != nlev {
+                return Err(value_err(match expected_nlev {
+                    Some(exp) => format!("data nlev {nlev} does not match levels length {exp}"),
+                    None => format!("all fields must have identical nlev ({prev_l} vs {nlev})"),
+                }));
+            }
+        } else {
+            common_nlev = Some(nlev);
+        }
+        if let Some(prev_b) = common_nbatch {
+            if prev_b != nbatch {
+                return Err(value_err(format!(
+                    "all fields must have identical batch count ({prev_b} vs {nbatch})"
+                )));
+            }
+        } else {
+            common_nbatch = Some(nbatch);
+        }
+        bufs.push(buf);
+    }
+    Ok((bufs, common_nbatch.unwrap_or(1), common_nlev.unwrap_or(0)))
+}
+
+fn collect_field_slices<'a, T: FfiFloat>(
+    bufs: &'a [BufND<'_, T>],
+    nbatch: usize,
+    field_len: usize,
+) -> Vec<&'a [T]> {
+    let mut slices = Vec::with_capacity(bufs.len() * nbatch);
+    for b in bufs {
+        let s = b.as_slice();
+        for bi in 0..nbatch {
+            slices.push(&s[bi * field_len..(bi + 1) * field_len]);
+        }
+    }
+    slices
 }
 
 /// Reusable precomputed 3D Semi-Lagrangian stencil plan shared across Dataset variables.
 #[pyclass(name = "Sl3dPlan", frozen)]
 pub(crate) struct PySl3dPlan {
     inner: Sl3dPlan,
+}
+
+impl PySl3dPlan {
+    fn apply_typed<'py, T: FfiFloat>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'py, PyAny>,
+        batched: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let buf = borrow_nd_c::<T>(py, data, "data", T::DTYPE_NAME)?;
+        let (nbatch, nlev) = parse_data_shape(buf.shape(), batched, self.inner.npts_horiz())?;
+        if nlev != self.inner.nlev() {
+            return Err(value_err(format!(
+                "data nlev {nlev} does not match plan nlev {}",
+                self.inner.nlev()
+            )));
+        }
+        let s = buf.as_slice();
+        let out = detach_scoped(py, || self.inner.apply_batch(s, nbatch)).map_err(error_to_py)?;
+        out_to_py(py, out, batched, nbatch, self.inner.n_pts())
+    }
 }
 
 #[pymethods]
@@ -228,13 +339,19 @@ impl PySl3dPlan {
         bounds: &str,
         stencil: Option<&str>,
     ) -> PyResult<Self> {
-        let (method_e, stencil_e) = resolve_method_and_stencil(method, stencil)?;
-        let bounds_e = Sl3dBounds::parse(bounds).map_err(error_to_py)?;
-        let grid = build_horiz_grid(py, nloen, src_lats_rad, lon0_rad, lat_reversed)?;
-        let levels_b = extract_1d::<f64>(py, levels, "levels", "float64")?;
-        let qlat_b = extract_1d::<f64>(py, target_lats_rad, "target_lats_rad", "float64")?;
-        let qlon_b = extract_1d::<f64>(py, target_lons_rad, "target_lons_rad", "float64")?;
-        let qlev_b = extract_1d::<f64>(py, target_levels, "target_levels", "float64")?;
+        let s = prepare_sl3d_setup(
+            py,
+            nloen,
+            src_lats_rad,
+            lon0_rad,
+            lat_reversed,
+            method,
+            stencil,
+            bounds,
+        )?;
+        let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
+        let (qlat_b, qlon_b, qlev_b) =
+            borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
         let (lev_s, qlat_s, qlon_s, qlev_s) = (
             levels_b.as_slice(),
             qlat_b.as_slice(),
@@ -243,7 +360,7 @@ impl PySl3dPlan {
         );
         let inner = detach_scoped(py, || {
             Sl3dPlan::from_pressure(
-                &grid, lev_s, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p, bounds_e,
+                &s.grid, lev_s, qlat_s, qlon_s, qlev_s, s.method, s.stencil, log_p, s.bounds,
             )
         })
         .map_err(error_to_py)?;
@@ -287,20 +404,26 @@ impl PySl3dPlan {
         bounds: &str,
         stencil: Option<&str>,
     ) -> PyResult<Self> {
-        let (method_e, stencil_e) = resolve_method_and_stencil(method, stencil)?;
-        let bounds_e = Sl3dBounds::parse(bounds).map_err(error_to_py)?;
-        let grid = build_horiz_grid(py, nloen, src_lats_rad, lon0_rad, lat_reversed)?;
-        let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
-        let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
-        let qlat_b = extract_1d::<f64>(py, target_lats_rad, "target_lats_rad", "float64")?;
-        let qlon_b = extract_1d::<f64>(py, target_lons_rad, "target_lons_rad", "float64")?;
-        let qlev_b = extract_1d::<f64>(py, target_levels, "target_levels", "float64")?;
+        let s = prepare_sl3d_setup(
+            py,
+            nloen,
+            src_lats_rad,
+            lon0_rad,
+            lat_reversed,
+            method,
+            stencil,
+            bounds,
+        )?;
+        let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
+        let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
+        let (qlat_b, qlon_b, qlev_b) =
+            borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
 
-        let (sp_shape, sp_b) = extract_nd::<f64>(py, sp, "sp", "float64")?;
-        let sp_shared = parse_sp_shape(&sp_shape, 1, grid.npts_horiz)?;
+        let sp_b = borrow_nd_c::<f64>(py, sp, "sp", "float64")?;
+        let sp_shared = parse_sp_shape(sp_b.shape(), 1, s.grid.npts_horiz)?;
         if !sp_shared {
-            return Err(PyValueError::new_err(
-                "Sl3dPlan.from_hybrid requires a single 2D/1D surface pressure field",
+            return Err(value_err(
+                "Sl3dPlan.from_hybrid requires a single 2D/1D surface pressure field".to_string(),
             ));
         }
         let (ak_s, bk_s, sp_s, qlat_s, qlon_s, qlev_s) = (
@@ -313,8 +436,8 @@ impl PySl3dPlan {
         );
         let inner = detach_scoped(py, || {
             Sl3dPlan::from_hybrid(
-                &grid, ak_s, bk_s, sp_s, nlev, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p,
-                bounds_e,
+                &s.grid, ak_s, bk_s, sp_s, nlev, qlat_s, qlon_s, qlev_s, s.method, s.stencil,
+                log_p, s.bounds,
             )
         })
         .map_err(error_to_py)?;
@@ -329,35 +452,9 @@ impl PySl3dPlan {
         batch_fields: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let batched = extract_truthy(batch_fields, false)?;
-        let npts_horiz = self.inner.npts_horiz();
-        let n_pts = self.inner.n_pts();
-        if is_f32_nd(py, data) {
-            let (shape, buf) = extract_nd::<f32>(py, data, "data", "float32")?;
-            let (nbatch, nlev) = parse_data_shape(&shape, batched, npts_horiz)?;
-            if nlev != self.inner.nlev() {
-                return Err(PyValueError::new_err(format!(
-                    "data nlev {nlev} does not match plan nlev {}",
-                    self.inner.nlev()
-                )));
-            }
-            let s = buf.as_slice();
-            let out =
-                detach_scoped(py, || self.inner.apply_batch(s, nbatch)).map_err(error_to_py)?;
-            out_to_py(py, out, batched, nbatch, n_pts)
-        } else {
-            let (shape, buf) = extract_nd::<f64>(py, data, "data", "float64")?;
-            let (nbatch, nlev) = parse_data_shape(&shape, batched, npts_horiz)?;
-            if nlev != self.inner.nlev() {
-                return Err(PyValueError::new_err(format!(
-                    "data nlev {nlev} does not match plan nlev {}",
-                    self.inner.nlev()
-                )));
-            }
-            let s = buf.as_slice();
-            let out =
-                detach_scoped(py, || self.inner.apply_batch(s, nbatch)).map_err(error_to_py)?;
-            out_to_py(py, out, batched, nbatch, n_pts)
-        }
+        dispatch_f32_f64!(is_f32_ndarray(py, data), |T| {
+            self.apply_typed::<T>(py, data, batched)
+        })
     }
 
     #[getter]
@@ -374,6 +471,41 @@ impl PySl3dPlan {
     fn npts_horiz(&self) -> usize {
         self.inner.npts_horiz()
     }
+}
+
+fn sl3d_pressure_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    batched: bool,
+    lev_s: &[f64],
+    tgt: &Sl3dTarget<'_>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let buf = borrow_nd_c::<T>(py, data, "data", T::DTYPE_NAME)?;
+    let (nbatch, nlev) = parse_data_shape(buf.shape(), batched, tgt.grid.npts_horiz)?;
+    if nlev != lev_s.len() {
+        return Err(value_err(format!(
+            "data nlev {nlev} does not match levels length {}",
+            lev_s.len()
+        )));
+    }
+    let d_s = buf.as_slice();
+    let out = detach_scoped(py, || {
+        rs_sl3d_interpolate_pressure(
+            d_s,
+            nbatch,
+            tgt.grid,
+            lev_s,
+            tgt.qlat,
+            tgt.qlon,
+            tgt.qlev,
+            tgt.method,
+            tgt.stencil,
+            tgt.log_p,
+            tgt.bounds,
+        )
+    })
+    .map_err(error_to_py)?;
+    out_to_py(py, out, batched, nbatch, tgt.qlat.len())
 }
 
 /// 3D Semi-Lagrangian point/trajectory interpolation on pressure levels.
@@ -398,66 +530,48 @@ impl PySl3dPlan {
 fn sl3d_interpolate_pressure<'py>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
-    nloen: &Bound<'py, PyAny>,
-    src_lats_rad: &Bound<'py, PyAny>,
+    nloen: &Bound<'_, PyAny>,
+    src_lats_rad: &Bound<'_, PyAny>,
     lon0_rad: f64,
     lat_reversed: bool,
-    levels: &Bound<'py, PyAny>,
-    target_lats_rad: &Bound<'py, PyAny>,
-    target_lons_rad: &Bound<'py, PyAny>,
-    target_levels: &Bound<'py, PyAny>,
+    levels: &Bound<'_, PyAny>,
+    target_lats_rad: &Bound<'_, PyAny>,
+    target_lons_rad: &Bound<'_, PyAny>,
+    target_levels: &Bound<'_, PyAny>,
     method: &str,
     log_p: bool,
     bounds: &str,
-    batch_fields: Option<&Bound<'py, PyAny>>,
+    batch_fields: Option<&Bound<'_, PyAny>>,
     stencil: Option<&str>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let batched = extract_truthy(batch_fields, false)?;
-    let (method_e, stencil_e) = resolve_method_and_stencil(method, stencil)?;
-    let bounds_e = Sl3dBounds::parse(bounds).map_err(error_to_py)?;
-    let grid = build_horiz_grid(py, nloen, src_lats_rad, lon0_rad, lat_reversed)?;
-    let levels_b = extract_1d::<f64>(py, levels, "levels", "float64")?;
-    let qlat_b = extract_1d::<f64>(py, target_lats_rad, "target_lats_rad", "float64")?;
-    let qlon_b = extract_1d::<f64>(py, target_lons_rad, "target_lons_rad", "float64")?;
-    let qlev_b = extract_1d::<f64>(py, target_levels, "target_levels", "float64")?;
-    let (lev_s, qlat_s, qlon_s, qlev_s) = (
-        levels_b.as_slice(),
+    let s = prepare_sl3d_setup(
+        py,
+        nloen,
+        src_lats_rad,
+        lon0_rad,
+        lat_reversed,
+        method,
+        stencil,
+        bounds,
+    )?;
+    let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
+    let (qlat_b, qlon_b, qlev_b) =
+        borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
+    let tgt = s.target(
         qlat_b.as_slice(),
         qlon_b.as_slice(),
         qlev_b.as_slice(),
+        log_p,
     );
-    let n_pts = qlat_s.len();
-
-    macro_rules! run_typed {
-        ($t:ty, $dname:expr) => {{
-            let (shape, buf) = extract_nd::<$t>(py, data, "data", $dname)?;
-            let (nbatch, nlev) = parse_data_shape(&shape, batched, grid.npts_horiz)?;
-            if nlev != lev_s.len() {
-                return Err(PyValueError::new_err(format!(
-                    "data nlev {nlev} does not match levels length {}",
-                    lev_s.len()
-                )));
-            }
-            let d_s = buf.as_slice();
-            let out = detach_scoped(py, || {
-                rs_sl3d_interpolate_pressure(
-                    d_s, nbatch, &grid, lev_s, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p,
-                    bounds_e,
-                )
-            })
-            .map_err(error_to_py)?;
-            out_to_py(py, out, batched, nbatch, n_pts)
-        }};
-    }
-
-    if is_f32_nd(py, data) {
-        run_typed!(f32, "float32")
-    } else {
-        run_typed!(f64, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, data),
+        sl3d_pressure_typed,
+        (py, data, batched, levels_b.as_slice(), &tgt)
+    )
 }
 
-fn many_outs_to_py<'py, T: Element + Copy>(
+fn many_outs_to_py<'py, T: FfiFloat>(
     py: Python<'py>,
     outs: Vec<Vec<T>>,
     n_fields: usize,
@@ -466,10 +580,7 @@ fn many_outs_to_py<'py, T: Element + Copy>(
     n_pts: usize,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
     if !batched {
-        return Ok(outs
-            .into_iter()
-            .map(|v| PyArray1::from_vec(py, v).into_any())
-            .collect());
+        return Ok(outs.into_iter().map(|v| into_pyarray1(py, v)).collect());
     }
     let mut result = Vec::with_capacity(n_fields);
     let mut iter = outs.into_iter();
@@ -478,11 +589,37 @@ fn many_outs_to_py<'py, T: Element + Copy>(
         for _ in 0..nbatch {
             flat.extend_from_slice(&iter.next().expect("matching field slice count"));
         }
-        let arr = Array2::from_shape_vec((nbatch, n_pts), flat)
-            .map_err(|e| PyValueError::new_err(format!("output shape error: {e}")))?;
-        result.push(arr.into_pyarray(py).into_any());
+        result.push(into_c_pyarray2(py, flat, nbatch, n_pts)?);
     }
     Ok(result)
+}
+
+fn sl3d_pressure_many_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    fields: &[Bound<'py, PyAny>],
+    batched: bool,
+    lev_s: &[f64],
+    tgt: &Sl3dTarget<'_>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let (bufs, nbatch, nlev) =
+        borrow_many_fields::<T>(py, fields, batched, tgt.grid.npts_horiz, Some(lev_s.len()))?;
+    let slices = collect_field_slices(&bufs, nbatch, nlev * tgt.grid.npts_horiz);
+    let outs = detach_scoped(py, || {
+        rs_sl3d_interpolate_pressure_many(
+            &slices,
+            tgt.grid,
+            lev_s,
+            tgt.qlat,
+            tgt.qlon,
+            tgt.qlev,
+            tgt.method,
+            tgt.stencil,
+            tgt.log_p,
+            tgt.bounds,
+        )
+    })
+    .map_err(error_to_py)?;
+    many_outs_to_py(py, outs, fields.len(), batched, nbatch, tgt.qlat.len())
 }
 
 /// Zero-plan fused multi-variable 3D interpolation on pressure levels.
@@ -507,89 +644,89 @@ fn many_outs_to_py<'py, T: Element + Copy>(
 fn sl3d_interpolate_pressure_many<'py>(
     py: Python<'py>,
     fields: Vec<Bound<'py, PyAny>>,
-    nloen: &Bound<'py, PyAny>,
-    src_lats_rad: &Bound<'py, PyAny>,
+    nloen: &Bound<'_, PyAny>,
+    src_lats_rad: &Bound<'_, PyAny>,
     lon0_rad: f64,
     lat_reversed: bool,
-    levels: &Bound<'py, PyAny>,
-    target_lats_rad: &Bound<'py, PyAny>,
-    target_lons_rad: &Bound<'py, PyAny>,
-    target_levels: &Bound<'py, PyAny>,
+    levels: &Bound<'_, PyAny>,
+    target_lats_rad: &Bound<'_, PyAny>,
+    target_lons_rad: &Bound<'_, PyAny>,
+    target_levels: &Bound<'_, PyAny>,
     method: &str,
     log_p: bool,
     bounds: &str,
-    batch_fields: Option<&Bound<'py, PyAny>>,
+    batch_fields: Option<&Bound<'_, PyAny>>,
     stencil: Option<&str>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
     let batched = extract_truthy(batch_fields, false)?;
-    let (method_e, stencil_e) = resolve_method_and_stencil(method, stencil)?;
-    let bounds_e = Sl3dBounds::parse(bounds).map_err(error_to_py)?;
-    let grid = build_horiz_grid(py, nloen, src_lats_rad, lon0_rad, lat_reversed)?;
-    let levels_b = extract_1d::<f64>(py, levels, "levels", "float64")?;
-    let qlat_b = extract_1d::<f64>(py, target_lats_rad, "target_lats_rad", "float64")?;
-    let qlon_b = extract_1d::<f64>(py, target_lons_rad, "target_lons_rad", "float64")?;
-    let qlev_b = extract_1d::<f64>(py, target_levels, "target_levels", "float64")?;
+    let s = prepare_sl3d_setup(
+        py,
+        nloen,
+        src_lats_rad,
+        lon0_rad,
+        lat_reversed,
+        method,
+        stencil,
+        bounds,
+    )?;
+    let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
+    let (qlat_b, qlon_b, qlev_b) =
+        borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
     if fields.is_empty() {
         return Ok(Vec::new());
     }
-    let (lev_s, qlat_s, qlon_s, qlev_s) = (
-        levels_b.as_slice(),
+    let tgt = s.target(
         qlat_b.as_slice(),
         qlon_b.as_slice(),
         qlev_b.as_slice(),
+        log_p,
     );
-    let n_pts = qlat_s.len();
-    let n_fields = fields.len();
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, &fields[0]),
+        sl3d_pressure_many_typed,
+        (py, &fields, batched, levels_b.as_slice(), &tgt)
+    )
+}
 
-    macro_rules! run_typed_many {
-        ($t:ty, $dname:expr) => {{
-            let mut bufs = Vec::with_capacity(n_fields);
-            let mut common_nbatch: Option<usize> = None;
-            for f in &fields {
-                let (shape, buf) = extract_nd::<$t>(py, f, "fields", $dname)?;
-                let (nbatch, nlev) = parse_data_shape(&shape, batched, grid.npts_horiz)?;
-                if nlev != lev_s.len() {
-                    return Err(PyValueError::new_err(format!(
-                        "data nlev {nlev} does not match levels length {}",
-                        lev_s.len()
-                    )));
-                }
-                if let Some(prev) = common_nbatch {
-                    if prev != nbatch {
-                        return Err(PyValueError::new_err(format!(
-                            "all fields must have identical batch count ({prev} vs {nbatch})"
-                        )));
-                    }
-                } else {
-                    common_nbatch = Some(nbatch);
-                }
-                bufs.push(buf);
-            }
-            let nbatch = common_nbatch.unwrap_or(1);
-            let field_len = lev_s.len() * grid.npts_horiz;
-            let mut slices: Vec<&[$t]> = Vec::with_capacity(n_fields * nbatch);
-            for b in &bufs {
-                let s = b.as_slice();
-                for bi in 0..nbatch {
-                    slices.push(&s[bi * field_len..(bi + 1) * field_len]);
-                }
-            }
-            let outs = detach_scoped(py, || {
-                rs_sl3d_interpolate_pressure_many(
-                    &slices, &grid, lev_s, qlat_s, qlon_s, qlev_s, method_e, stencil_e, log_p,
-                    bounds_e,
-                )
-            })
-            .map_err(error_to_py)?;
-            many_outs_to_py(py, outs, n_fields, batched, nbatch, n_pts)
-        }};
+fn sl3d_hybrid_many_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    fields: &[Bound<'py, PyAny>],
+    sp: &Bound<'py, PyAny>,
+    batched: bool,
+    ak_s: &[f64],
+    bk_s: &[f64],
+    tgt: &Sl3dTarget<'_>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let (bufs, nbatch, nlev) =
+        borrow_many_fields::<T>(py, fields, batched, tgt.grid.npts_horiz, None)?;
+    let sp_b = borrow_nd_c::<T>(py, sp, "sp", T::DTYPE_NAME)?;
+    let sp_shared = parse_sp_shape(sp_b.shape(), nbatch, tgt.grid.npts_horiz)?;
+    if !sp_shared {
+        return Err(value_err(
+            "sl3d_interpolate_hybrid_many requires shared 2D/1D surface pressure `sp`".to_string(),
+        ));
     }
-
-    if is_f32_nd(py, &fields[0]) {
-        run_typed_many!(f32, "float32")
-    } else {
-        run_typed_many!(f64, "float64")
-    }
+    let sp_s = sp_b.as_slice();
+    let slices = collect_field_slices(&bufs, nbatch, nlev * tgt.grid.npts_horiz);
+    let outs = detach_scoped(py, || {
+        rs_sl3d_interpolate_hybrid_many(
+            &slices,
+            nlev,
+            tgt.grid,
+            ak_s,
+            bk_s,
+            sp_s,
+            tgt.qlat,
+            tgt.qlon,
+            tgt.qlev,
+            tgt.method,
+            tgt.stencil,
+            tgt.log_p,
+            tgt.bounds,
+        )
+    })
+    .map_err(error_to_py)?;
+    many_outs_to_py(py, outs, fields.len(), batched, nbatch, tgt.qlat.len())
 }
 
 /// Zero-plan fused multi-variable 3D interpolation on hybrid `(ak, bk, sp)` model levels.
@@ -616,106 +753,96 @@ fn sl3d_interpolate_pressure_many<'py>(
 fn sl3d_interpolate_hybrid_many<'py>(
     py: Python<'py>,
     fields: Vec<Bound<'py, PyAny>>,
-    nloen: &Bound<'py, PyAny>,
-    src_lats_rad: &Bound<'py, PyAny>,
+    nloen: &Bound<'_, PyAny>,
+    src_lats_rad: &Bound<'_, PyAny>,
     lon0_rad: f64,
     lat_reversed: bool,
-    ak: &Bound<'py, PyAny>,
-    bk: &Bound<'py, PyAny>,
+    ak: &Bound<'_, PyAny>,
+    bk: &Bound<'_, PyAny>,
     sp: &Bound<'py, PyAny>,
-    target_lats_rad: &Bound<'py, PyAny>,
-    target_lons_rad: &Bound<'py, PyAny>,
-    target_levels: &Bound<'py, PyAny>,
+    target_lats_rad: &Bound<'_, PyAny>,
+    target_lons_rad: &Bound<'_, PyAny>,
+    target_levels: &Bound<'_, PyAny>,
     method: &str,
     log_p: bool,
     bounds: &str,
-    batch_fields: Option<&Bound<'py, PyAny>>,
+    batch_fields: Option<&Bound<'_, PyAny>>,
     stencil: Option<&str>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
     let batched = extract_truthy(batch_fields, false)?;
-    let (method_e, stencil_e) = resolve_method_and_stencil(method, stencil)?;
-    let bounds_e = Sl3dBounds::parse(bounds).map_err(error_to_py)?;
-    let grid = build_horiz_grid(py, nloen, src_lats_rad, lon0_rad, lat_reversed)?;
-    let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
-    let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
-    let qlat_b = extract_1d::<f64>(py, target_lats_rad, "target_lats_rad", "float64")?;
-    let qlon_b = extract_1d::<f64>(py, target_lons_rad, "target_lons_rad", "float64")?;
-    let qlev_b = extract_1d::<f64>(py, target_levels, "target_levels", "float64")?;
+    let s = prepare_sl3d_setup(
+        py,
+        nloen,
+        src_lats_rad,
+        lon0_rad,
+        lat_reversed,
+        method,
+        stencil,
+        bounds,
+    )?;
+    let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
+    let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
+    let (qlat_b, qlon_b, qlev_b) =
+        borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
     if fields.is_empty() {
         return Ok(Vec::new());
     }
-    let (ak_s, bk_s, qlat_s, qlon_s, qlev_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
+    let tgt = s.target(
         qlat_b.as_slice(),
         qlon_b.as_slice(),
         qlev_b.as_slice(),
+        log_p,
     );
-    let n_pts = qlat_s.len();
-    let n_fields = fields.len();
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, &fields[0]),
+        sl3d_hybrid_many_typed,
+        (
+            py,
+            &fields,
+            sp,
+            batched,
+            ak_b.as_slice(),
+            bk_b.as_slice(),
+            &tgt,
+        )
+    )
+}
 
-    macro_rules! run_typed_many {
-        ($t:ty, $dname:expr) => {{
-            let mut bufs = Vec::with_capacity(n_fields);
-            let mut common_nbatch: Option<usize> = None;
-            let mut common_nlev: Option<usize> = None;
-            for f in &fields {
-                let (shape, buf) = extract_nd::<$t>(py, f, "fields", $dname)?;
-                let (nbatch, nlev) = parse_data_shape(&shape, batched, grid.npts_horiz)?;
-                if let Some(prev_l) = common_nlev {
-                    if prev_l != nlev {
-                        return Err(PyValueError::new_err(format!(
-                            "all fields must have identical nlev ({prev_l} vs {nlev})"
-                        )));
-                    }
-                } else {
-                    common_nlev = Some(nlev);
-                }
-                if let Some(prev_b) = common_nbatch {
-                    if prev_b != nbatch {
-                        return Err(PyValueError::new_err(format!(
-                            "all fields must have identical batch count ({prev_b} vs {nbatch})"
-                        )));
-                    }
-                } else {
-                    common_nbatch = Some(nbatch);
-                }
-                bufs.push(buf);
-            }
-            let nbatch = common_nbatch.unwrap_or(1);
-            let nlev = common_nlev.unwrap_or(0);
-            let (sp_shape, sp_b) = extract_nd::<$t>(py, sp, "sp", $dname)?;
-            let sp_shared = parse_sp_shape(&sp_shape, nbatch, grid.npts_horiz)?;
-            if !sp_shared {
-                return Err(PyValueError::new_err(
-                    "sl3d_interpolate_hybrid_many requires shared 2D/1D surface pressure `sp`",
-                ));
-            }
-            let sp_s = sp_b.as_slice();
-            let field_len = nlev * grid.npts_horiz;
-            let mut slices: Vec<&[$t]> = Vec::with_capacity(n_fields * nbatch);
-            for b in &bufs {
-                let s = b.as_slice();
-                for bi in 0..nbatch {
-                    slices.push(&s[bi * field_len..(bi + 1) * field_len]);
-                }
-            }
-            let outs = detach_scoped(py, || {
-                rs_sl3d_interpolate_hybrid_many(
-                    &slices, nlev, &grid, ak_s, bk_s, sp_s, qlat_s, qlon_s, qlev_s, method_e,
-                    stencil_e, log_p, bounds_e,
-                )
-            })
-            .map_err(error_to_py)?;
-            many_outs_to_py(py, outs, n_fields, batched, nbatch, n_pts)
-        }};
-    }
-
-    if is_f32_nd(py, &fields[0]) {
-        run_typed_many!(f32, "float32")
-    } else {
-        run_typed_many!(f64, "float64")
-    }
+fn sl3d_hybrid_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    sp: &Bound<'py, PyAny>,
+    batched: bool,
+    ak_s: &[f64],
+    bk_s: &[f64],
+    tgt: &Sl3dTarget<'_>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let buf = borrow_nd_c::<T>(py, data, "data", T::DTYPE_NAME)?;
+    let (nbatch, nlev) = parse_data_shape(buf.shape(), batched, tgt.grid.npts_horiz)?;
+    let sp_b = borrow_nd_c::<T>(py, sp, "sp", T::DTYPE_NAME)?;
+    let sp_shared = parse_sp_shape(sp_b.shape(), nbatch, tgt.grid.npts_horiz)?;
+    let (d_s, sp_s) = (buf.as_slice(), sp_b.as_slice());
+    let out = detach_scoped(py, || {
+        rs_sl3d_interpolate_hybrid(
+            d_s,
+            nbatch,
+            nlev,
+            tgt.grid,
+            ak_s,
+            bk_s,
+            sp_s,
+            sp_shared,
+            tgt.qlat,
+            tgt.qlon,
+            tgt.qlev,
+            tgt.method,
+            tgt.stencil,
+            tgt.log_p,
+            tgt.bounds,
+        )
+    })
+    .map_err(error_to_py)?;
+    out_to_py(py, out, batched, nbatch, tgt.qlat.len())
 }
 
 /// 3D Semi-Lagrangian point/trajectory interpolation on hybrid `(ak, bk, sp)` model levels.
@@ -742,63 +869,56 @@ fn sl3d_interpolate_hybrid_many<'py>(
 fn sl3d_interpolate_hybrid<'py>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
-    nloen: &Bound<'py, PyAny>,
-    src_lats_rad: &Bound<'py, PyAny>,
+    nloen: &Bound<'_, PyAny>,
+    src_lats_rad: &Bound<'_, PyAny>,
     lon0_rad: f64,
     lat_reversed: bool,
-    ak: &Bound<'py, PyAny>,
-    bk: &Bound<'py, PyAny>,
+    ak: &Bound<'_, PyAny>,
+    bk: &Bound<'_, PyAny>,
     sp: &Bound<'py, PyAny>,
-    target_lats_rad: &Bound<'py, PyAny>,
-    target_lons_rad: &Bound<'py, PyAny>,
-    target_levels: &Bound<'py, PyAny>,
+    target_lats_rad: &Bound<'_, PyAny>,
+    target_lons_rad: &Bound<'_, PyAny>,
+    target_levels: &Bound<'_, PyAny>,
     method: &str,
     log_p: bool,
     bounds: &str,
-    batch_fields: Option<&Bound<'py, PyAny>>,
+    batch_fields: Option<&Bound<'_, PyAny>>,
     stencil: Option<&str>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let batched = extract_truthy(batch_fields, false)?;
-    let (method_e, stencil_e) = resolve_method_and_stencil(method, stencil)?;
-    let bounds_e = Sl3dBounds::parse(bounds).map_err(error_to_py)?;
-    let grid = build_horiz_grid(py, nloen, src_lats_rad, lon0_rad, lat_reversed)?;
-    let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
-    let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
-    let qlat_b = extract_1d::<f64>(py, target_lats_rad, "target_lats_rad", "float64")?;
-    let qlon_b = extract_1d::<f64>(py, target_lons_rad, "target_lons_rad", "float64")?;
-    let qlev_b = extract_1d::<f64>(py, target_levels, "target_levels", "float64")?;
-    let (ak_s, bk_s, qlat_s, qlon_s, qlev_s) = (
-        ak_b.as_slice(),
-        bk_b.as_slice(),
+    let s = prepare_sl3d_setup(
+        py,
+        nloen,
+        src_lats_rad,
+        lon0_rad,
+        lat_reversed,
+        method,
+        stencil,
+        bounds,
+    )?;
+    let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
+    let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
+    let (qlat_b, qlon_b, qlev_b) =
+        borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
+    let tgt = s.target(
         qlat_b.as_slice(),
         qlon_b.as_slice(),
         qlev_b.as_slice(),
+        log_p,
     );
-    let n_pts = qlat_s.len();
-
-    macro_rules! run_typed {
-        ($t:ty, $dname:expr) => {{
-            let (shape, buf) = extract_nd::<$t>(py, data, "data", $dname)?;
-            let (nbatch, nlev) = parse_data_shape(&shape, batched, grid.npts_horiz)?;
-            let (sp_shape, sp_b) = extract_nd::<$t>(py, sp, "sp", $dname)?;
-            let sp_shared = parse_sp_shape(&sp_shape, nbatch, grid.npts_horiz)?;
-            let (d_s, sp_s) = (buf.as_slice(), sp_b.as_slice());
-            let out = detach_scoped(py, || {
-                rs_sl3d_interpolate_hybrid(
-                    d_s, nbatch, nlev, &grid, ak_s, bk_s, sp_s, sp_shared, qlat_s, qlon_s, qlev_s,
-                    method_e, stencil_e, log_p, bounds_e,
-                )
-            })
-            .map_err(error_to_py)?;
-            out_to_py(py, out, batched, nbatch, n_pts)
-        }};
-    }
-
-    if is_f32_nd(py, data) {
-        run_typed!(f32, "float32")
-    } else {
-        run_typed!(f64, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, data),
+        sl3d_hybrid_typed,
+        (
+            py,
+            data,
+            sp,
+            batched,
+            ak_b.as_slice(),
+            bk_b.as_slice(),
+            &tgt,
+        )
+    )
 }
 
 /// Register 3D Semi-Lagrangian bindings on `fullpos._fullpos_rs`.

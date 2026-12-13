@@ -8,44 +8,19 @@ use fullpos_horizontal::{
     curvilinear_rotation_angles as rs_curvilinear_rotation_angles,
     uv_to_cartesian_3d as rs_uv_to_cartesian_3d, MissingValueMode,
 };
-use numpy::{Element, PyArray1};
+use numpy::PyArray2;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::ffi::{
-    borrow_1d as ffi_borrow_1d, borrow_2d_c as ffi_borrow_2d_c, borrow_nd_c as ffi_borrow_nd_c,
-    borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch, into_c_pyarray2,
-    into_pyarray_dyn as into_c_pyarray_nd, is_f32_array, BufBoolMask,
+    borrow_1d, borrow_2d_c, borrow_nd_c, borrow_optional_bool_mask_1d,
+    borrow_optional_bool_mask_batch, dispatch_f32_f64, extract_opt_1d_f64, into_c_pyarray2,
+    into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_array, Buf1D, Buf1Or2D,
+    Buf2D, BufBoolMask, FfiFloat,
 };
+use crate::horizontal::parse_missing_value_mode;
 use crate::{detach_scoped, error_to_py};
-
-#[inline]
-fn borrow_1d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<crate::ffi::Buf1D<'py, T>> {
-    ffi_borrow_1d(py, obj, "array", dtype_name)
-}
-
-#[inline]
-fn borrow_2d_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<crate::ffi::Buf2D<'py, T>> {
-    ffi_borrow_2d_c(py, obj, "array", dtype_name)
-}
-
-#[inline]
-fn borrow_nd_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<crate::ffi::BufND<'py, T>> {
-    ffi_borrow_nd_c(py, obj, "values", dtype_name)
-}
 
 fn borrow_optional_bool_mask<'py>(
     py: Python<'py>,
@@ -55,7 +30,7 @@ fn borrow_optional_bool_mask<'py>(
 ) -> PyResult<Option<BufBoolMask<'py>>> {
     if nfields == 1 {
         if let Some(val) = obj.filter(|v| !v.is_none()) {
-            if let Ok(arr2) = val.cast::<numpy::PyArray2<bool>>() {
+            if let Ok(arr2) = val.cast::<PyArray2<bool>>() {
                 let _ = arr2;
                 return borrow_optional_bool_mask_batch(py, obj, nfields, n_src, "src_mask");
             }
@@ -66,32 +41,15 @@ fn borrow_optional_bool_mask<'py>(
     borrow_optional_bool_mask_batch(py, obj, nfields, n_src, "src_mask")
 }
 
-fn parse_missing_value_mode(mode: &str) -> PyResult<MissingValueMode> {
-    let key = mode.trim().to_ascii_lowercase().replace('-', "_");
-    match key.as_str() {
-        "renormalize" => Ok(MissingValueMode::Renormalize),
-        "missing_if_any" | "missing_if_any_missing" => Ok(MissingValueMode::MissingIfAny),
-        "missing_if_heaviest" | "missing_if_heaviest_missing" => {
-            Ok(MissingValueMode::MissingIfHeaviest)
-        }
-        "missing_if_all" | "missing_if_all_missing" => Ok(MissingValueMode::MissingIfAll),
-        "heaviest" => Ok(MissingValueMode::Heaviest),
-        other => Err(PyValueError::new_err(format!(
-            "unknown missing_mode {other:?}; expected 'renormalize', 'missing_if_all_missing', 'missing_if_any_missing', 'missing_if_heaviest_missing', or 'heaviest'"
-        ))),
-    }
-}
-
-fn uv_to_cart_typed<'py, T: Element + ZeroAllocFloat>(
+fn uv_to_cart_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
     lats_rad: &[f64],
     lons_rad: &[f64],
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let u_b = borrow_nd_c::<T>(py, u, dtype_name)?;
-    let v_b = borrow_nd_c::<T>(py, v, dtype_name)?;
+    let u_b = borrow_nd_c::<T>(py, u, "u", T::DTYPE_NAME)?;
+    let v_b = borrow_nd_c::<T>(py, v, "v", T::DTYPE_NAME)?;
     let shape = u_b.shape().to_vec();
     if v_b.shape() != shape.as_slice() {
         return Err(PyValueError::new_err(format!(
@@ -138,27 +96,26 @@ fn uv_to_cartesian_3d<'py>(
     lats_rad: &Bound<'py, PyAny>,
     lons_rad: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let lat_b = borrow_1d::<f64>(py, lats_rad, "float64")?;
-    let lon_b = borrow_1d::<f64>(py, lons_rad, "float64")?;
-    if is_f32_array(py, u) && is_f32_array(py, v) {
-        uv_to_cart_typed::<f32>(py, u, v, lat_b.as_slice(), lon_b.as_slice(), "float32")
-    } else {
-        uv_to_cart_typed::<f64>(py, u, v, lat_b.as_slice(), lon_b.as_slice(), "float64")
-    }
+    let lat_b = borrow_1d::<f64>(py, lats_rad, "lats_rad", "float64")?;
+    let lon_b = borrow_1d::<f64>(py, lons_rad, "lons_rad", "float64")?;
+    dispatch_f32_f64!(
+        is_f32_array(py, u) && is_f32_array(py, v),
+        uv_to_cart_typed,
+        (py, u, v, lat_b.as_slice(), lon_b.as_slice())
+    )
 }
 
-fn cart_to_uv_typed<'py, T: Element + ZeroAllocFloat>(
+fn cart_to_uv_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     py: Python<'py>,
     vx: &Bound<'py, PyAny>,
     vy: &Bound<'py, PyAny>,
     vz: &Bound<'py, PyAny>,
     lats_rad: &[f64],
     lons_rad: &[f64],
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let vx_b = borrow_nd_c::<T>(py, vx, dtype_name)?;
-    let vy_b = borrow_nd_c::<T>(py, vy, dtype_name)?;
-    let vz_b = borrow_nd_c::<T>(py, vz, dtype_name)?;
+    let vx_b = borrow_nd_c::<T>(py, vx, "vx", T::DTYPE_NAME)?;
+    let vy_b = borrow_nd_c::<T>(py, vy, "vy", T::DTYPE_NAME)?;
+    let vz_b = borrow_nd_c::<T>(py, vz, "vz", T::DTYPE_NAME)?;
     let shape = vx_b.shape().to_vec();
     if vy_b.shape() != shape.as_slice() || vz_b.shape() != shape.as_slice() {
         return Err(PyValueError::new_err(format!(
@@ -207,29 +164,13 @@ fn cartesian_3d_to_uv<'py>(
     lats_rad: &Bound<'py, PyAny>,
     lons_rad: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let lat_b = borrow_1d::<f64>(py, lats_rad, "float64")?;
-    let lon_b = borrow_1d::<f64>(py, lons_rad, "float64")?;
-    if is_f32_array(py, vx) && is_f32_array(py, vy) && is_f32_array(py, vz) {
-        cart_to_uv_typed::<f32>(
-            py,
-            vx,
-            vy,
-            vz,
-            lat_b.as_slice(),
-            lon_b.as_slice(),
-            "float32",
-        )
-    } else {
-        cart_to_uv_typed::<f64>(
-            py,
-            vx,
-            vy,
-            vz,
-            lat_b.as_slice(),
-            lon_b.as_slice(),
-            "float64",
-        )
-    }
+    let lat_b = borrow_1d::<f64>(py, lats_rad, "lats_rad", "float64")?;
+    let lon_b = borrow_1d::<f64>(py, lons_rad, "lons_rad", "float64")?;
+    dispatch_f32_f64!(
+        is_f32_array(py, vx) && is_f32_array(py, vy) && is_f32_array(py, vz),
+        cart_to_uv_typed,
+        (py, vx, vy, vz, lat_b.as_slice(), lon_b.as_slice())
+    )
 }
 
 /// Compute `(cos_alpha, sin_alpha)` grid-azimuth rotation cosines for a 2D `(ny, nx)`
@@ -242,8 +183,8 @@ fn curvilinear_rotation_angles<'py>(
     lons_rad: &Bound<'py, PyAny>,
     periodic_x: bool,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let lat_b = borrow_2d_c::<f64>(py, lats_rad, "float64")?;
-    let lon_b = borrow_2d_c::<f64>(py, lons_rad, "float64")?;
+    let lat_b = borrow_2d_c::<f64>(py, lats_rad, "lats_rad", "float64")?;
+    let lon_b = borrow_2d_c::<f64>(py, lons_rad, "lons_rad", "float64")?;
     let (ny, nx) = lat_b.shape();
     if lon_b.shape() != (ny, nx) {
         return Err(PyValueError::new_err(format!(
@@ -267,7 +208,7 @@ fn curvilinear_rotation_angles<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn csr_vector_apply_typed<'py, T: Element + ZeroAllocFloat>(
+fn csr_vector_apply_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -283,7 +224,6 @@ fn csr_vector_apply_typed<'py, T: Element + ZeroAllocFloat>(
     missing_mode: MissingValueMode,
     src_rot: Option<(&[f64], &[f64])>,
     tgt_rot: Option<(&[f64], &[f64])>,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let u_ndim: usize = u.getattr("ndim")?.extract()?;
     let v_ndim: usize = v.getattr("ndim")?.extract()?;
@@ -294,100 +234,82 @@ fn csr_vector_apply_typed<'py, T: Element + ZeroAllocFloat>(
     }
     let n_tgt = row_ptr.len().saturating_sub(1);
 
-    if u_ndim == 1 {
-        let u_b = borrow_1d::<T>(py, u, dtype_name)?;
-        let v_b = borrow_1d::<T>(py, v, dtype_name)?;
-        let u_s = u_b.as_slice();
-        let v_s = v_b.as_slice();
-        if u_s.len() != n_src || v_s.len() != n_src {
+    let (nfields, u_buf, v_buf) = match u_ndim {
+        1 => {
+            let u_b = borrow_1d::<T>(py, u, "u", T::DTYPE_NAME)?;
+            let v_b = borrow_1d::<T>(py, v, "v", T::DTYPE_NAME)?;
+            if u_b.len() != n_src || v_b.len() != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "expected length {n_src}, got u={} and v={}",
+                    u_b.len(),
+                    v_b.len()
+                )));
+            }
+            let to_buf = |b: Buf1D<'py, T>| match b {
+                Buf1D::Borrowed(ro) => Buf1Or2D::Borrowed1(ro),
+                Buf1D::Owned(v) => Buf1Or2D::Owned(v),
+            };
+            (1_usize, to_buf(u_b), to_buf(v_b))
+        }
+        2 => {
+            let u_b = borrow_2d_c::<T>(py, u, "u", T::DTYPE_NAME)?;
+            let v_b = borrow_2d_c::<T>(py, v, "v", T::DTYPE_NAME)?;
+            let (nfields, cols_u) = u_b.shape();
+            let (nfields_v, cols_v) = v_b.shape();
+            if (nfields, cols_u) != (nfields_v, cols_v) {
+                return Err(PyValueError::new_err(format!(
+                    "u shape ({nfields}, {cols_u}) does not match v shape ({nfields_v}, {cols_v})"
+                )));
+            }
+            if cols_u != n_src {
+                return Err(PyValueError::new_err(format!(
+                    "expected trailing source dimension {n_src}, got {cols_u}"
+                )));
+            }
+            let to_buf = |b: Buf2D<'py, T>| match b {
+                Buf2D::Borrowed { arr, .. } => Buf1Or2D::Borrowed2(arr),
+                Buf2D::Owned { data, .. } => Buf1Or2D::Owned(data),
+            };
+            (nfields, to_buf(u_b), to_buf(v_b))
+        }
+        _ => {
             return Err(PyValueError::new_err(format!(
-                "expected length {n_src}, got u={} and v={}",
-                u_s.len(),
-                v_s.len()
+                "apply_weights_csr_vector expects 1D or 2D arrays, got {u_ndim}D"
             )));
         }
-        let mask_b = borrow_optional_bool_mask(py, src_mask, 1, n_src)?;
-        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
-        let (u_out, v_out) = detach_scoped(py, || {
-            rs_apply_weights_csr_vector(
-                row_ptr,
-                col_idx,
-                weights,
-                n_src,
-                src_lats_rad,
-                src_lons_rad,
-                tgt_lats_rad,
-                tgt_lons_rad,
-                u_s,
-                v_s,
-                1,
-                mask_s,
-                missing_mode,
-                src_rot,
-                tgt_rot,
-            )
-        })
-        .map_err(error_to_py)?;
-        return PyTuple::new(
-            py,
-            [
-                PyArray1::from_vec(py, u_out).into_any(),
-                PyArray1::from_vec(py, v_out).into_any(),
-            ],
-        );
-    }
+    };
 
-    if u_ndim == 2 {
-        let u_b = borrow_2d_c::<T>(py, u, dtype_name)?;
-        let v_b = borrow_2d_c::<T>(py, v, dtype_name)?;
-        let (nfields, cols_u) = u_b.shape();
-        let (nfields_v, cols_v) = v_b.shape();
-        if (nfields, cols_u) != (nfields_v, cols_v) {
-            return Err(PyValueError::new_err(format!(
-                "u shape ({nfields}, {cols_u}) does not match v shape ({nfields_v}, {cols_v})"
-            )));
-        }
-        if cols_u != n_src {
-            return Err(PyValueError::new_err(format!(
-                "expected trailing source dimension {n_src}, got {cols_u}"
-            )));
-        }
-        let mask_b = borrow_optional_bool_mask(py, src_mask, nfields, n_src)?;
-        let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
-        let u_s = u_b.as_slice();
-        let v_s = v_b.as_slice();
-        let (u_out, v_out) = detach_scoped(py, || {
-            rs_apply_weights_csr_vector(
-                row_ptr,
-                col_idx,
-                weights,
-                n_src,
-                src_lats_rad,
-                src_lons_rad,
-                tgt_lats_rad,
-                tgt_lons_rad,
-                u_s,
-                v_s,
-                nfields,
-                mask_s,
-                missing_mode,
-                src_rot,
-                tgt_rot,
-            )
-        })
-        .map_err(error_to_py)?;
-        return PyTuple::new(
-            py,
-            [
-                into_c_pyarray2(py, u_out, nfields, n_tgt)?,
-                into_c_pyarray2(py, v_out, nfields, n_tgt)?,
-            ],
-        );
-    }
-
-    Err(PyValueError::new_err(format!(
-        "apply_weights_csr_vector expects 1D or 2D arrays, got {u_ndim}D"
-    )))
+    let mask_b = borrow_optional_bool_mask(py, src_mask, nfields, n_src)?;
+    let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
+    let u_s = u_buf.as_slice();
+    let v_s = v_buf.as_slice();
+    let (u_out, v_out) = detach_scoped(py, || {
+        rs_apply_weights_csr_vector(
+            row_ptr,
+            col_idx,
+            weights,
+            n_src,
+            src_lats_rad,
+            src_lons_rad,
+            tgt_lats_rad,
+            tgt_lons_rad,
+            u_s,
+            v_s,
+            nfields,
+            mask_s,
+            missing_mode,
+            src_rot,
+            tgt_rot,
+        )
+    })
+    .map_err(error_to_py)?;
+    PyTuple::new(
+        py,
+        [
+            into_pyarray_1d_or_2d(py, u_out, u_ndim, nfields, n_tgt)?,
+            into_pyarray_1d_or_2d(py, v_out, u_ndim, nfields, n_tgt)?,
+        ],
+    )
 }
 
 /// Fused target-row-tiled CSR 3D spherical vector regridding over in-memory or `mmap`
@@ -414,23 +336,17 @@ fn apply_weights_csr_vector<'py>(
     tgt_cos_alpha: Option<&Bound<'py, PyAny>>,
     tgt_sin_alpha: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let rp_b = borrow_1d::<u64>(py, row_ptr, "uint64")?;
-    let ci_b = borrow_1d::<u32>(py, col_idx, "uint32")?;
-    let w_b = borrow_1d::<f64>(py, weights, "float64")?;
-    let slat_b = borrow_1d::<f64>(py, src_lats_rad, "float64")?;
-    let slon_b = borrow_1d::<f64>(py, src_lons_rad, "float64")?;
-    let tlat_b = borrow_1d::<f64>(py, tgt_lats_rad, "float64")?;
-    let tlon_b = borrow_1d::<f64>(py, tgt_lons_rad, "float64")?;
+    let rp_b = borrow_1d::<u64>(py, row_ptr, "row_ptr", "uint64")?;
+    let ci_b = borrow_1d::<u32>(py, col_idx, "col_idx", "uint32")?;
+    let w_b = borrow_1d::<f64>(py, weights, "weights", "float64")?;
+    let slat_b = borrow_1d::<f64>(py, src_lats_rad, "src_lats_rad", "float64")?;
+    let slon_b = borrow_1d::<f64>(py, src_lons_rad, "src_lons_rad", "float64")?;
+    let tlat_b = borrow_1d::<f64>(py, tgt_lats_rad, "tgt_lats_rad", "float64")?;
+    let tlon_b = borrow_1d::<f64>(py, tgt_lons_rad, "tgt_lons_rad", "float64")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
 
-    let src_ca = match src_cos_alpha {
-        Some(obj) if !obj.is_none() => Some(borrow_1d::<f64>(py, obj, "float64")?),
-        _ => None,
-    };
-    let src_sa = match src_sin_alpha {
-        Some(obj) if !obj.is_none() => Some(borrow_1d::<f64>(py, obj, "float64")?),
-        _ => None,
-    };
+    let src_ca = extract_opt_1d_f64(py, src_cos_alpha, "src_cos_alpha")?;
+    let src_sa = extract_opt_1d_f64(py, src_sin_alpha, "src_sin_alpha")?;
     if src_ca.is_some() != src_sa.is_some() {
         return Err(PyValueError::new_err(
             "src_cos_alpha and src_sin_alpha must both be provided or both None",
@@ -441,14 +357,8 @@ fn apply_weights_csr_vector<'py>(
         _ => None,
     };
 
-    let tgt_ca = match tgt_cos_alpha {
-        Some(obj) if !obj.is_none() => Some(borrow_1d::<f64>(py, obj, "float64")?),
-        _ => None,
-    };
-    let tgt_sa = match tgt_sin_alpha {
-        Some(obj) if !obj.is_none() => Some(borrow_1d::<f64>(py, obj, "float64")?),
-        _ => None,
-    };
+    let tgt_ca = extract_opt_1d_f64(py, tgt_cos_alpha, "tgt_cos_alpha")?;
+    let tgt_sa = extract_opt_1d_f64(py, tgt_sin_alpha, "tgt_sin_alpha")?;
     if tgt_ca.is_some() != tgt_sa.is_some() {
         return Err(PyValueError::new_err(
             "tgt_cos_alpha and tgt_sin_alpha must both be provided or both None",
@@ -459,8 +369,10 @@ fn apply_weights_csr_vector<'py>(
         _ => None,
     };
 
-    if is_f32_array(py, u) && is_f32_array(py, v) {
-        csr_vector_apply_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_array(py, u) && is_f32_array(py, v),
+        csr_vector_apply_typed,
+        (
             py,
             u,
             v,
@@ -476,28 +388,8 @@ fn apply_weights_csr_vector<'py>(
             miss_enum,
             src_rot,
             tgt_rot,
-            "float32",
         )
-    } else {
-        csr_vector_apply_typed::<f64>(
-            py,
-            u,
-            v,
-            rp_b.as_slice(),
-            ci_b.as_slice(),
-            w_b.as_slice(),
-            n_src,
-            slat_b.as_slice(),
-            slon_b.as_slice(),
-            tlat_b.as_slice(),
-            tlon_b.as_slice(),
-            src_mask,
-            miss_enum,
-            src_rot,
-            tgt_rot,
-            "float64",
-        )
-    }
+    )
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

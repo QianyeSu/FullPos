@@ -14,8 +14,8 @@ use pyo3::types::PyTuple;
 
 use crate::ffi::{
     borrow_float_nd_c, borrow_nd_c_min_ndim, borrow_optional_bool_mask_nd,
-    check_optional_matching_shape, into_pyarray_float_dyn, is_f32_ndarray, leading_count, BufND,
-    FloatBufND, FloatSlice, OwnedFloatVec,
+    check_optional_matching_shape, dispatch_float_vec, into_pyarray_float_dyn, is_f32_ndarray,
+    leading_count, BufND, FloatBufND, FloatSlice, OwnedFloatVec,
 };
 use crate::horizontal::parse_conservative_grid;
 use crate::{detach_scoped, error_to_py};
@@ -151,17 +151,11 @@ fn apply_conservative_fct_batch<'py>(
     let mut out_shape = leading.to_vec();
     out_shape.push(n_tgt);
 
-    let out = detach_scoped(py, || match val_s {
-        FloatSlice::F32(s) => rs_apply_conservative_fct_batch(
+    let out = dispatch_float_vec!(py, val_s, |s| {
+        rs_apply_conservative_fct_batch(
             s, nfields, &src, &tgt, order, lim_enum, mask_s, miss_enum, &opts,
         )
-        .map(OwnedFloatVec::F32),
-        FloatSlice::F64(s) => rs_apply_conservative_fct_batch(
-            s, nfields, &src, &tgt, order, lim_enum, mask_s, miss_enum, &opts,
-        )
-        .map(OwnedFloatVec::F64),
-    })
-    .map_err(error_to_py)?;
+    });
     into_pyarray_float_dyn(py, out, &out_shape)
 }
 
@@ -463,17 +457,11 @@ fn caas_filter_batch<'py>(
     let lo_s = lo_b.as_ref().map(BufND::as_slice);
     let hi_s = hi_b.as_ref().map(BufND::as_slice);
 
-    let out = detach_scoped(py, || match val_s {
-        FloatSlice::F32(s) => rs_apply_caas_filter_batch(
+    let out = dispatch_float_vec!(py, val_s, |s| {
+        rs_apply_caas_filter_batch(
             s, nfields, n_pts, w_s, lo_s, hi_s, use_global, min_val, max_val,
         )
-        .map(OwnedFloatVec::F32),
-        FloatSlice::F64(s) => rs_apply_caas_filter_batch(
-            s, nfields, n_pts, w_s, lo_s, hi_s, use_global, min_val, max_val,
-        )
-        .map(OwnedFloatVec::F64),
-    })
-    .map_err(error_to_py)?;
+    });
     into_pyarray_float_dyn(py, out, &shape)
 }
 

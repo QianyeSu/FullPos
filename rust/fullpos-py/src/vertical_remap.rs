@@ -11,27 +11,17 @@
 use fullpos_vertical::{
     conservative_remap_hybrid_to_hybrid_strided, conservative_remap_hybrid_to_pressures_strided,
     conservative_remap_pressures_strided, conservative_remap_pressures_to_hybrid_strided,
-    ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy,
+    ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy, ZeroAllocFloat,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::ffi::{
-    borrow_1_2_3d as extract_pressures_1_2_3d, borrow_1d as extract_1d,
-    borrow_2d_or_3d as extract_values_2d_or_3d, into_pyarray_2d_or_3d as vec_to_pyarray_out,
-    is_f32_ndim_range, Buf1D,
+use crate::ffi::{dispatch_f32_f64, extract_opt_1d_f64, FfiFloat};
+use crate::vertical_io::{
+    extract_1d, extract_pressures_1_2_3d, extract_values_2d_or_3d, is_f32_pressures, is_f32_values,
+    vec_to_vertical_pyarray as vec_to_pyarray_out, Buf1D,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
-
-#[inline]
-fn is_f32_values(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
-    is_f32_ndim_range(py, obj, 2, 3)
-}
-
-#[inline]
-fn is_f32_pressures(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
-    is_f32_ndim_range(py, obj, 1, 3)
-}
 
 fn parse_config(
     method: &str,
@@ -111,6 +101,138 @@ fn validate_pressure_layout(
     Ok((false, p_n_if - 1))
 }
 
+fn validate_ak_tgt(ak_t: &[f64]) -> PyResult<usize> {
+    if ak_t.len() < 2 {
+        return Err(PyValueError::new_err(
+            "ak_tgt must contain at least 2 half-level interfaces",
+        ));
+    }
+    Ok(ak_t.len() - 1)
+}
+
+fn run_remap_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    p_half_src: &Bound<'py, PyAny>,
+    p_half_tgt: &Bound<'py, PyAny>,
+    cfg: ConservativeRemapConfig,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (is_3d, n_outer, nlev, n_inner, v_b) =
+        extract_values_2d_or_3d::<V>(py, values, "values", V::DTYPE_NAME)?;
+    let (sd, so, sn, si, s_b) =
+        extract_pressures_1_2_3d::<P>(py, p_half_src, "p_half_src", P::DTYPE_NAME)?;
+    let (td, to, tn, ti, t_b) =
+        extract_pressures_1_2_3d::<P>(py, p_half_tgt, "p_half_tgt", P::DTYPE_NAME)?;
+    let (s_1d, _) = validate_pressure_layout(
+        sd,
+        so,
+        sn,
+        si,
+        is_3d,
+        n_outer,
+        n_inner,
+        Some(nlev + 1),
+        "p_half_src",
+    )?;
+    let (t_1d, nout) =
+        validate_pressure_layout(td, to, tn, ti, is_3d, n_outer, n_inner, None, "p_half_tgt")?;
+    let (v_s, s_s, t_s) = (v_b.as_slice(), s_b.as_slice(), t_b.as_slice());
+    let out = detach_scoped(py, || {
+        conservative_remap_pressures_strided(
+            v_s, n_outer, nlev, n_inner, s_s, s_1d, t_s, nout, t_1d, cfg,
+        )
+    })
+    .map_err(error_to_py)?;
+    vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_remap_hybrid<'py, V: FfiFloat + ZeroAllocFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    ak_s: &[f64],
+    bk_s: &[f64],
+    ps_s: &[f64],
+    ak_t: &[f64],
+    bk_t: &[f64],
+    ps_t: Option<&[f64]>,
+    nout: usize,
+    cfg: ConservativeRemapConfig,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (is_3d, n_outer, nlev, n_inner, v_b) =
+        extract_values_2d_or_3d::<V>(py, values, "values", V::DTYPE_NAME)?;
+    let v_s = v_b.as_slice();
+    let out = detach_scoped(py, || {
+        conservative_remap_hybrid_to_hybrid_strided(
+            v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, ak_t, bk_t, ps_t, cfg,
+        )
+    })
+    .map_err(error_to_py)?;
+    vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_remap_hybrid_to_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    ak_s: &[f64],
+    bk_s: &[f64],
+    ps_s: &[f64],
+    p_half_tgt: &Bound<'py, PyAny>,
+    cfg: ConservativeRemapConfig,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (is_3d, n_outer, nlev, n_inner, v_b) =
+        extract_values_2d_or_3d::<V>(py, values, "values", V::DTYPE_NAME)?;
+    let (td, to, tn, ti, t_b) =
+        extract_pressures_1_2_3d::<P>(py, p_half_tgt, "p_half_tgt", P::DTYPE_NAME)?;
+    let (t_1d, nout) =
+        validate_pressure_layout(td, to, tn, ti, is_3d, n_outer, n_inner, None, "p_half_tgt")?;
+    let (v_s, t_s) = (v_b.as_slice(), t_b.as_slice());
+    let out = detach_scoped(py, || {
+        conservative_remap_hybrid_to_pressures_strided(
+            v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, t_s, nout, t_1d, cfg,
+        )
+    })
+    .map_err(error_to_py)?;
+    vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_remap_pressures_to_hybrid<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    p_half_src: &Bound<'py, PyAny>,
+    ak_t: &[f64],
+    bk_t: &[f64],
+    ps_t: &[f64],
+    nout: usize,
+    cfg: ConservativeRemapConfig,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (is_3d, n_outer, nlev, n_inner, v_b) =
+        extract_values_2d_or_3d::<V>(py, values, "values", V::DTYPE_NAME)?;
+    let (sd, so, sn, si, s_b) =
+        extract_pressures_1_2_3d::<P>(py, p_half_src, "p_half_src", P::DTYPE_NAME)?;
+    let (s_1d, _) = validate_pressure_layout(
+        sd,
+        so,
+        sn,
+        si,
+        is_3d,
+        n_outer,
+        n_inner,
+        Some(nlev + 1),
+        "p_half_src",
+    )?;
+    let (v_s, s_s) = (v_b.as_slice(), s_b.as_slice());
+    let out = detach_scoped(py, || {
+        conservative_remap_pressures_to_hybrid_strided(
+            v_s, n_outer, nlev, n_inner, s_s, s_1d, ak_t, bk_t, ps_t, cfg,
+        )
+    })
+    .map_err(error_to_py)?;
+    vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
+}
+
 /// Conservatively remap `(ncol, nlev)` or `(n_outer, nlev, n_inner)` profiles between explicit
 /// half-level pressure interfaces.
 #[pyfunction]
@@ -135,54 +257,11 @@ fn vertical_conservative_remap_pressures<'py>(
     let cfg = parse_config(method, out_of_bounds, pos_def)?;
     let val_is_f32 = is_f32_values(py, values);
     let pres_both_f32 = is_f32_pressures(py, p_half_src) && is_f32_pressures(py, p_half_tgt);
-
-    macro_rules! dispatch {
-        ($vt:ty, $vname:expr, $pt:ty, $pname:expr) => {{
-            let (is_3d, n_outer, nlev, n_inner, v_b) =
-                extract_values_2d_or_3d::<$vt>(py, values, "values", $vname)?;
-            let (sd, so, sn, si, s_b) =
-                extract_pressures_1_2_3d::<$pt>(py, p_half_src, "p_half_src", $pname)?;
-            let (td, to, tn, ti, t_b) =
-                extract_pressures_1_2_3d::<$pt>(py, p_half_tgt, "p_half_tgt", $pname)?;
-            let (s_1d, _) = validate_pressure_layout(
-                sd,
-                so,
-                sn,
-                si,
-                is_3d,
-                n_outer,
-                n_inner,
-                Some(nlev + 1),
-                "p_half_src",
-            )?;
-            let (t_1d, nout) = validate_pressure_layout(
-                td,
-                to,
-                tn,
-                ti,
-                is_3d,
-                n_outer,
-                n_inner,
-                None,
-                "p_half_tgt",
-            )?;
-            let (v_s, s_s, t_s) = (v_b.as_slice(), s_b.as_slice(), t_b.as_slice());
-            let out = detach_scoped(py, || {
-                conservative_remap_pressures_strided(
-                    v_s, n_outer, nlev, n_inner, s_s, s_1d, t_s, nout, t_1d, cfg,
-                )
-            })
-            .map_err(error_to_py)?;
-            vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
-        }};
-    }
-
-    match (val_is_f32, pres_both_f32) {
-        (true, true) => dispatch!(f32, "float32", f32, "float32"),
-        (true, false) => dispatch!(f32, "float32", f64, "float64"),
-        (false, true) => dispatch!(f64, "float64", f32, "float32"),
-        (false, false) => dispatch!(f64, "float64", f64, "float64"),
-    }
+    dispatch_f32_f64!(val_is_f32, |V| {
+        dispatch_f32_f64!(pres_both_f32, |P| {
+            run_remap_pressures::<V, P>(py, values, p_half_src, p_half_tgt, cfg)
+        })
+    })
 }
 
 /// Conservatively remap hybrid `(ak_src, bk_src, ps_src)` directly to hybrid `(ak_tgt, bk_tgt, ps_tgt)`.
@@ -220,44 +299,18 @@ fn vertical_conservative_remap_hybrid<'py>(
     let ps_s_b = extract_1d::<f64>(py, ps_src, "ps_src", "float64")?;
     let ak_t_b = extract_1d::<f64>(py, ak_tgt, "ak_tgt", "float64")?;
     let bk_t_b = extract_1d::<f64>(py, bk_tgt, "bk_tgt", "float64")?;
-    let ps_t_b = match ps_tgt {
-        Some(obj) => Some(extract_1d::<f64>(py, obj, "ps_tgt", "float64")?),
-        None => None,
-    };
+    let ps_t_b = extract_opt_1d_f64(py, ps_tgt, "ps_tgt")?;
 
     let (ak_s, bk_s, ps_s) = (ak_s_b.as_slice(), bk_s_b.as_slice(), ps_s_b.as_slice());
     let (ak_t, bk_t) = (ak_t_b.as_slice(), bk_t_b.as_slice());
     let ps_t = ps_t_b.as_ref().map(Buf1D::as_slice);
-    if ak_t.len() < 2 {
-        return Err(PyValueError::new_err(
-            "ak_tgt must contain at least 2 half-level interfaces",
-        ));
-    }
-    let nout = ak_t.len() - 1;
+    let nout = validate_ak_tgt(ak_t)?;
 
-    if is_f32_values(py, values) {
-        let (is_3d, n_outer, nlev, n_inner, v_b) =
-            extract_values_2d_or_3d::<f32>(py, values, "values", "float32")?;
-        let v_s = v_b.as_slice();
-        let out = detach_scoped(py, || {
-            conservative_remap_hybrid_to_hybrid_strided(
-                v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, ak_t, bk_t, ps_t, cfg,
-            )
-        })
-        .map_err(error_to_py)?;
-        vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
-    } else {
-        let (is_3d, n_outer, nlev, n_inner, v_b) =
-            extract_values_2d_or_3d::<f64>(py, values, "values", "float64")?;
-        let v_s = v_b.as_slice();
-        let out = detach_scoped(py, || {
-            conservative_remap_hybrid_to_hybrid_strided(
-                v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, ak_t, bk_t, ps_t, cfg,
-            )
-        })
-        .map_err(error_to_py)?;
-        vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
-    }
+    dispatch_f32_f64!(
+        is_f32_values(py, values),
+        run_remap_hybrid,
+        (py, values, ak_s, bk_s, ps_s, ak_t, bk_t, ps_t, nout, cfg)
+    )
 }
 
 /// Conservatively remap hybrid `(ak_src, bk_src, ps_src)` directly to pressure-layer interfaces.
@@ -293,41 +346,11 @@ fn vertical_conservative_remap_hybrid_to_pressures<'py>(
 
     let val_is_f32 = is_f32_values(py, values);
     let tgt_is_f32 = is_f32_pressures(py, p_half_tgt);
-
-    macro_rules! dispatch {
-        ($vt:ty, $vname:expr, $pt:ty, $pname:expr) => {{
-            let (is_3d, n_outer, nlev, n_inner, v_b) =
-                extract_values_2d_or_3d::<$vt>(py, values, "values", $vname)?;
-            let (td, to, tn, ti, t_b) =
-                extract_pressures_1_2_3d::<$pt>(py, p_half_tgt, "p_half_tgt", $pname)?;
-            let (t_1d, nout) = validate_pressure_layout(
-                td,
-                to,
-                tn,
-                ti,
-                is_3d,
-                n_outer,
-                n_inner,
-                None,
-                "p_half_tgt",
-            )?;
-            let (v_s, t_s) = (v_b.as_slice(), t_b.as_slice());
-            let out = detach_scoped(py, || {
-                conservative_remap_hybrid_to_pressures_strided(
-                    v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, t_s, nout, t_1d, cfg,
-                )
-            })
-            .map_err(error_to_py)?;
-            vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
-        }};
-    }
-
-    match (val_is_f32, tgt_is_f32) {
-        (true, true) => dispatch!(f32, "float32", f32, "float32"),
-        (true, false) => dispatch!(f32, "float32", f64, "float64"),
-        (false, true) => dispatch!(f64, "float64", f32, "float32"),
-        (false, false) => dispatch!(f64, "float64", f64, "float64"),
-    }
+    dispatch_f32_f64!(val_is_f32, |V| {
+        dispatch_f32_f64!(tgt_is_f32, |P| {
+            run_remap_hybrid_to_pressures::<V, P>(py, values, ak_s, bk_s, ps_s, p_half_tgt, cfg)
+        })
+    })
 }
 
 /// Conservatively remap explicit source pressure-layer interfaces directly to hybrid
@@ -361,50 +384,17 @@ fn vertical_conservative_remap_pressures_to_hybrid<'py>(
     let bk_t_b = extract_1d::<f64>(py, bk_tgt, "bk_tgt", "float64")?;
     let ps_t_b = extract_1d::<f64>(py, ps_tgt, "ps_tgt", "float64")?;
     let (ak_t, bk_t, ps_t) = (ak_t_b.as_slice(), bk_t_b.as_slice(), ps_t_b.as_slice());
-    if ak_t.len() < 2 {
-        return Err(PyValueError::new_err(
-            "ak_tgt must contain at least 2 half-level interfaces",
-        ));
-    }
-    let nout = ak_t.len() - 1;
+    let nout = validate_ak_tgt(ak_t)?;
 
     let val_is_f32 = is_f32_values(py, values);
     let src_is_f32 = is_f32_pressures(py, p_half_src);
-
-    macro_rules! dispatch {
-        ($vt:ty, $vname:expr, $pt:ty, $pname:expr) => {{
-            let (is_3d, n_outer, nlev, n_inner, v_b) =
-                extract_values_2d_or_3d::<$vt>(py, values, "values", $vname)?;
-            let (sd, so, sn, si, s_b) =
-                extract_pressures_1_2_3d::<$pt>(py, p_half_src, "p_half_src", $pname)?;
-            let (s_1d, _) = validate_pressure_layout(
-                sd,
-                so,
-                sn,
-                si,
-                is_3d,
-                n_outer,
-                n_inner,
-                Some(nlev + 1),
-                "p_half_src",
-            )?;
-            let (v_s, s_s) = (v_b.as_slice(), s_b.as_slice());
-            let out = detach_scoped(py, || {
-                conservative_remap_pressures_to_hybrid_strided(
-                    v_s, n_outer, nlev, n_inner, s_s, s_1d, ak_t, bk_t, ps_t, cfg,
-                )
-            })
-            .map_err(error_to_py)?;
-            vec_to_pyarray_out(py, out, is_3d, n_outer, nout, n_inner)
-        }};
-    }
-
-    match (val_is_f32, src_is_f32) {
-        (true, true) => dispatch!(f32, "float32", f32, "float32"),
-        (true, false) => dispatch!(f32, "float32", f64, "float64"),
-        (false, true) => dispatch!(f64, "float64", f32, "float32"),
-        (false, false) => dispatch!(f64, "float64", f64, "float64"),
-    }
+    dispatch_f32_f64!(val_is_f32, |V| {
+        dispatch_f32_f64!(src_is_f32, |P| {
+            run_remap_pressures_to_hybrid::<V, P>(
+                py, values, p_half_src, ak_t, bk_t, ps_t, nout, cfg,
+            )
+        })
+    })
 }
 
 /// Register conservative vertical remapping bindings on `fullpos._fullpos_rs`.

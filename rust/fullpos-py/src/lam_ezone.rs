@@ -1,30 +1,29 @@
 //! PyO3 bindings for Pure-Rust OpenIFS/ALADIN LAM bi-periodic extension zone
 //! (`E-zone`, `FPGELZ0` / `EBI_GRID` / Boyd & Davies blending).
 
-use fullpos_core::FullposFloat;
 use fullpos_spectral::{
     auto_ezone_total_dim, lam_crop_ci_domain_into as rs_lam_crop_ci_domain_into, next_fft_smooth,
     EzoneMethod, LamEzonePlan, DEFAULT_MIN_EZONE_WIDTH,
 };
-use numpy::{Element, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::ffi::{
-    borrow_nd_c_min_ndim, is_f32_ndarray, leading_count, parse_nonneg_usize as parse_nonneg,
-    parse_opt_nonneg_usize as parse_opt_nonneg, BufND,
+    borrow_nd_c_min_ndim, dispatch_f32_f64, is_f32_ndarray, leading_count,
+    parse_nonneg_usize as parse_nonneg, parse_opt_nonneg_usize as parse_opt_nonneg, value_err,
+    BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
 type NdLamExtract<'py, T> = (BufND<'py, T>, Vec<usize>, usize, usize, usize);
 
-fn extract_nd_lam<'py, T: Element + FullposFloat>(
+fn extract_nd_lam<'py, T: FfiFloat>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
     fn_name: &str,
 ) -> PyResult<NdLamExtract<'py, T>> {
-    let buf = borrow_nd_c_min_ndim::<T>(py, obj, dtype_name, 2, fn_name)?;
+    let buf = borrow_nd_c_min_ndim::<T>(py, obj, T::DTYPE_NAME, 2, fn_name)?;
     let shape = buf.shape();
     let ndim = shape.len();
     let ny = shape[ndim - 2];
@@ -32,6 +31,32 @@ fn extract_nd_lam<'py, T: Element + FullposFloat>(
     let leading = shape[..ndim - 2].to_vec();
     let nfields = leading_count(&leading, fn_name)?;
     Ok((buf, leading, nfields, ny, nx))
+}
+
+fn run_lam_out<'py, T: FfiFloat>(
+    py: Python<'py>,
+    leading: Vec<usize>,
+    out_ny: usize,
+    out_nx: usize,
+    run_kernel: bool,
+    op: impl FnOnce(&mut [T]) -> fullpos_core::Result<()> + Send,
+) -> PyResult<Bound<'py, PyAny>> {
+    let mut out_shape = leading;
+    out_shape.push(out_ny);
+    out_shape.push(out_nx);
+
+    let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
+    if !out.is_c_contiguous() {
+        return Err(value_err("output buffer must be C-contiguous".to_string()));
+    }
+    if run_kernel {
+        let mut rw = out.readwrite();
+        let out_slice = rw
+            .as_slice_mut()
+            .map_err(|e| value_err(format!("output buffer error: {e}")))?;
+        detach_scoped(py, || op(out_slice)).map_err(error_to_py)?;
+    }
+    Ok(out.into_any())
 }
 
 fn resolve_axis_ezone(n_ci: usize, e_opt: Option<usize>, fft_friendly: bool) -> PyResult<usize> {
@@ -58,40 +83,28 @@ fn resolve_axis_ezone(n_ci: usize, e_opt: Option<usize>, fft_friendly: bool) -> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lam_extend_ezone_typed<'py, T: Element + FullposFloat>(
+fn lam_extend_ezone_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     ey: Option<usize>,
     ex: Option<usize>,
     method: EzoneMethod,
     fft_friendly: bool,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (arr, leading, nfields, ny_ci, nx_ci) =
-        extract_nd_lam::<T>(py, values, dtype_name, "lam_extend_ezone")?;
+        extract_nd_lam::<T>(py, values, "lam_extend_ezone")?;
     let ey_res = resolve_axis_ezone(ny_ci, ey, fft_friendly)?;
     let ex_res = resolve_axis_ezone(nx_ci, ex, fft_friendly)?;
     let plan = LamEzonePlan::new(ny_ci, nx_ci, ey_res, ex_res, method).map_err(error_to_py)?;
-
-    let mut out_shape = leading;
-    out_shape.push(plan.geometry.ny_ext);
-    out_shape.push(plan.geometry.nx_ext);
-
-    let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
-    if !out.is_c_contiguous() {
-        return Err(PyValueError::new_err("output buffer must be C-contiguous"));
-    }
-    if nfields > 0 {
-        let in_slice = arr.as_slice();
-        let mut rw = out.readwrite();
-        let out_slice = rw
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        detach_scoped(py, || plan.extend_into(in_slice, nfields, out_slice))
-            .map_err(error_to_py)?;
-    }
-    Ok(out.into_any())
+    let in_slice = arr.as_slice();
+    run_lam_out::<T>(
+        py,
+        leading,
+        plan.geometry.ny_ext,
+        plan.geometry.nx_ext,
+        nfields > 0,
+        |out_slice| plan.extend_into(in_slice, nfields, out_slice),
+    )
 }
 
 /// Extend regional LAM `C+I` field(s) `(..., ny, nx)` into a bi-periodic `C+I+E` domain
@@ -111,46 +124,29 @@ fn lam_extend_ezone<'py>(
     let ey_u = parse_opt_nonneg(ey, "ey")?;
     let ex_u = parse_opt_nonneg(ex, "ex")?;
     let ez_method = EzoneMethod::parse(method, boyd_scale).map_err(error_to_py)?;
-    if is_f32_ndarray(py, values) {
-        lam_extend_ezone_typed::<f32>(py, values, ey_u, ex_u, ez_method, fft_friendly, "float32")
-    } else {
-        lam_extend_ezone_typed::<f64>(py, values, ey_u, ex_u, ez_method, fft_friendly, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        lam_extend_ezone_typed,
+        (py, values, ey_u, ex_u, ez_method, fft_friendly)
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lam_crop_ci_domain_typed<'py, T: Element + FullposFloat>(
+fn lam_crop_ci_domain_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     ny_ci: usize,
     nx_ci: usize,
     offset_y: usize,
     offset_x: usize,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (arr, leading, nfields, ny_ext, nx_ext) =
-        extract_nd_lam::<T>(py, values, dtype_name, "lam_crop_ci_domain")?;
-
-    let mut out_shape = leading;
-    out_shape.push(ny_ci);
-    out_shape.push(nx_ci);
-
-    let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
-    if !out.is_c_contiguous() {
-        return Err(PyValueError::new_err("output buffer must be C-contiguous"));
-    }
+        extract_nd_lam::<T>(py, values, "lam_crop_ci_domain")?;
     let in_slice = arr.as_slice();
-    let mut rw = out.readwrite();
-    let out_slice = rw
-        .as_slice_mut()
-        .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-    detach_scoped(py, || {
+    run_lam_out::<T>(py, leading, ny_ci, nx_ci, true, |out_slice| {
         rs_lam_crop_ci_domain_into(
             in_slice, nfields, ny_ext, nx_ext, ny_ci, nx_ci, offset_y, offset_x, out_slice,
         )
     })
-    .map_err(error_to_py)?;
-    Ok(out.into_any())
 }
 
 /// Crop bi-periodic LAM `C+I+E` field(s) `(..., ny_ext, nx_ext)` back to the physical `C+I`
@@ -169,11 +165,11 @@ fn lam_crop_ci_domain<'py>(
     let nx_u = parse_nonneg(nx_ci, "nx_ci")?;
     let oy_u = parse_nonneg(offset_y, "offset_y")?;
     let ox_u = parse_nonneg(offset_x, "offset_x")?;
-    if is_f32_ndarray(py, values) {
-        lam_crop_ci_domain_typed::<f32>(py, values, ny_u, nx_u, oy_u, ox_u, "float32")
-    } else {
-        lam_crop_ci_domain_typed::<f64>(py, values, ny_u, nx_u, oy_u, ox_u, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        lam_crop_ci_domain_typed,
+        (py, values, ny_u, nx_u, oy_u, ox_u)
+    )
 }
 
 /// Return the smallest even 5-smooth (`2^a * 3^b * 5^c`) FFT-friendly dimension `>= n`.
