@@ -28,8 +28,8 @@ use crate::hydrostatic::{
 };
 use crate::pp_chain::{
     ctstar_point_with_tc, ppflev_point, ppq_col, ppq_col_blend_masked,
-    ppt_col_blend_masked_with_tc, ppt_col_with_tc, ppuv_col, ppuv_col_blend_masked, PpBracketPoint,
-    PpColTables,
+    ppt_col_blend_masked_with_tc, ppt_col_with_tc, ppuv_col, ppuv_col_blend_masked,
+    resolve_icao_zp, PpBracketPoint, PpColTables,
 };
 use crate::targets::{fpps_col_with_tc, fpview_col, fpview_weights, is_identity_hybrid_grid};
 
@@ -685,6 +685,7 @@ struct ApacheCtx<'a> {
     prefix_e: &'a HybridTopPrefix,
     has_uv: bool,
     has_q: bool,
+    icao_zp: &'a [f64; 9],
 }
 
 /// Prepare System 1 & optional System ESCALE column geometry/brackets/temperatures for column `j`,
@@ -813,6 +814,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
         &mut s.t2_col,
         &mut s.buf_a,
         &mut s.buf_b,
+        ctx.icao_zp,
         thermo,
     );
     if ctx.has_q {
@@ -918,6 +920,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
             &mut s.t2_col,
             &mut s.buf_a,
             &mut s.buf_b,
+            ctx.icao_zp,
             thermo,
         );
 
@@ -1406,6 +1409,14 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         || pts1.is_some()
         || pts2.is_some();
 
+    let mut custom_zp = [0.0_f64; 9];
+    let icao_zp = resolve_icao_zp(
+        thermo.rd(),
+        thermo.g(),
+        thermo.standard_surface_pressure(),
+        &mut custom_zp,
+    );
+
     let ctx = ApacheCtx {
         nlev,
         nout,
@@ -1428,6 +1439,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         prefix_e,
         has_uv,
         has_q,
+        icao_zp,
     };
 
     let mut t_out = T::alloc_zeroed(total_out);

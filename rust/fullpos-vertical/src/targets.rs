@@ -1388,7 +1388,7 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
     let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_p);
     let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_p, false)?;
 
-    // Official CY49R1 SUSTA standard-atmosphere heights (PPSTA('ICAO') / RG at VP00 = 101325 Pa).
+    // Official CY49R1 SUSTA standard-atmosphere heights (PPSTA('ICAO') / RG, default P0 = 101325 Pa).
     let icao_zp = ppsta_icao_zp_with_tc(tc);
     let stz: Vec<f64> = {
         let mut p_prev = ak[0] + bk[0] * icao_zp[0];

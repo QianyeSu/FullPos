@@ -95,9 +95,12 @@ def test_thermodynamic_constants_exports_immutability_and_lazy_import() -> None:
     assert default.retv == pytest.approx(default.rv / default.rd - 1.0, rel=0.0, abs=1e-14)
     assert default.g == 9.80665
     assert default.t_ref == 273.16
+    assert default.top_pressure == 0.1
+    assert default.standard_surface_pressure == 101_325.0
     assert default.rkappa == pytest.approx(default.rd / default.cp_dry, rel=0.0, abs=1e-15)
     assert default.overrides() == {}
     assert repr(default) == "ThermodynamicConstants()"
+    assert tc_cls(standard_surface_pressure=101_325.0).is_default
 
     with pytest.raises(AttributeError):
         default.g = 9.81  # type: ignore[misc]
@@ -149,7 +152,19 @@ def test_thermodynamic_constants_exports_immutability_and_lazy_import() -> None:
 def test_thermodynamic_constants_validation_errors() -> None:
     from fullpos import ThermodynamicConstants, column_integral, diagnose_tcwv, vertical_interpolate
 
-    fields = ("rd", "rv", "retv", "g", "cp_dry", "cp_vapor", "c_liquid", "lv", "t_ref")
+    fields = (
+        "rd",
+        "rv",
+        "retv",
+        "g",
+        "cp_dry",
+        "cp_vapor",
+        "c_liquid",
+        "lv",
+        "t_ref",
+        "top_pressure",
+        "standard_surface_pressure",
+    )
     for field in fields:
         for bad in (0.0, -1.5, float("nan"), float("inf"), float("-inf")):
             with pytest.raises(ValueError):
@@ -681,3 +696,113 @@ def test_diagnose_seapre_constants_uniformity_and_validation() -> None:
         diagnose_seapre(targets, standard_pressures=pstpre, constants="invalid")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         rs.seapre_level_search(targets, pstpre, None, None, None, {"rd": -1.0})
+
+
+def test_standard_surface_pressure_python_override_and_streaming_parity() -> None:
+    import fullpos._fullpos_rs as rs
+    from fullpos import (
+        StreamingVerticalInterpAccumulator,
+        ThermodynamicConstants,
+        apache_pressure_interpolate,
+    )
+
+    tc_same = ThermodynamicConstants(standard_surface_pressure=101_325.0)
+    tc_100k = ThermodynamicConstants(standard_surface_pressure=100_000.0)
+    assert tc_same.is_default
+    assert not tc_100k.is_default
+    assert tc_100k.overrides() == {"standard_surface_pressure": 100_000.0}
+    assert tc_100k.to_dict()["standard_surface_pressure"] == 100_000.0
+    assert repr(tc_100k) == "ThermodynamicConstants(standard_surface_pressure=100000.0)"
+    assert ThermodynamicConstants.from_mapping({"standard_surface_pressure": 100_000.0}) == tc_100k
+    assert pickle.loads(pickle.dumps(tc_100k)) == tc_100k
+
+    # Replacing an unrelated constant preserves custom standard_surface_pressure.
+    tc_replaced = tc_100k.replace(g=9.81)
+    assert tc_replaced.standard_surface_pressure == 100_000.0
+    assert tc_replaced.g == 9.81
+    assert tc_replaced.replace(standard_surface_pressure=95_000.0).standard_surface_pressure == 95_000.0
+
+    nlev = 6
+    ak, bk = _ifs_ab(nlev)
+    ps = np.array([101_200.0, 96_500.0], dtype=np.float64)
+    orog = np.array([0.0, 4_500.0], dtype=np.float64)
+    t_prof = np.array(
+        [
+            [218.0, 232.0, 250.0, 268.0, 280.0, 291.0],
+            [216.0, 230.0, 248.0, 265.0, 277.0, 287.0],
+        ],
+        dtype=np.float64,
+    )
+    q_prof = np.full((2, nlev), 2e-3, dtype=np.float64)
+    u_prof = np.linspace(20.0, 4.0, nlev)[None, :].repeat(2, axis=0)
+    v_prof = np.linspace(-3.0, 3.0, nlev)[None, :].repeat(2, axis=0)
+    levels = np.array([30_000.0, 70_000.0], dtype=np.float64)
+    targets = np.broadcast_to(levels, (ps.size, levels.size)).copy()
+
+    # 1. pressure_ppt
+    ppt0 = rs.pressure_ppt(t_prof, ak, bk, ps, levels)
+    ppt_same = rs.pressure_ppt(t_prof, ak, bk, ps, levels, constants=tc_same)
+    ppt_100k = rs.pressure_ppt(t_prof, ak, bk, ps, levels, constants=tc_100k)
+    np.testing.assert_array_equal(ppt0, ppt_same)
+    assert np.max(np.abs(ppt0 - ppt_100k)) > 1e-3
+
+    # 2. pressure_ppgeop
+    pg0 = rs.pressure_ppgeop(t_prof, ak, bk, ps, orog, levels, specific_humidity=q_prof)
+    pg_same = rs.pressure_ppgeop(
+        t_prof, ak, bk, ps, orog, levels, specific_humidity=q_prof, constants=tc_same
+    )
+    pg_100k = rs.pressure_ppgeop(
+        t_prof, ak, bk, ps, orog, levels, specific_humidity=q_prof, constants=tc_100k
+    )
+    np.testing.assert_array_equal(pg0, pg_same)
+    assert np.max(np.abs(pg0 - pg_100k)) > 0.1
+
+    # 3. apache_pressure_interpolate
+    ap0 = apache_pressure_interpolate(t_prof, u_prof, v_prof, q_prof, ak, bk, ps, targets)
+    ap_same = apache_pressure_interpolate(
+        t_prof, u_prof, v_prof, q_prof, ak, bk, ps, targets, constants=tc_same
+    )
+    ap_100k = apache_pressure_interpolate(
+        t_prof, u_prof, v_prof, q_prof, ak, bk, ps, targets, constants=tc_100k
+    )
+    np.testing.assert_array_equal(ap0[0], ap_same[0])
+    assert np.max(np.abs(ap0[0] - ap_100k[0])) > 1e-3
+
+    # 4. temperature_pressures (nlextrap crossing between 101325 Pa and 100000 Pa)
+    ak_tp = np.array([0.0, 25_000.0, 60_000.0, 97_400.0, 99_000.0, 0.0], dtype=np.float64)
+    bk_tp = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    ps_tp = np.array([101_000.0, 100_500.0], dtype=np.float64)
+    t_tp = np.array(
+        [
+            [225.0, 260.0, 282.0, 287.5, 288.0],
+            [224.0, 258.0, 281.0, 287.6, 288.1],
+        ],
+        dtype=np.float64,
+    )
+    t_isotherm = np.array([288.3], dtype=np.float64)
+    tp0 = rs.temperature_pressures(t_tp, ak_tp, bk_tp, ps_tp, t_isotherm)
+    tp_same = rs.temperature_pressures(t_tp, ak_tp, bk_tp, ps_tp, t_isotherm, constants=tc_same)
+    tp_100k = rs.temperature_pressures(t_tp, ak_tp, bk_tp, ps_tp, t_isotherm, constants=tc_100k)
+    np.testing.assert_array_equal(tp0, tp_same)
+    assert np.max(np.abs(tp0 - tp_100k)) > 10.0
+
+    # 5. StreamingVerticalInterpAccumulator (ppt & ppgeop) matches monolithic under custom P0
+    for mode, mono_ref in (("ppt", ppt_100k), ("ppgeop", pg_100k)):
+        acc = StreamingVerticalInterpAccumulator.hybrid(
+            mode,
+            ak,
+            bk,
+            ps,
+            levels,
+            orog=orog if mode == "ppgeop" else None,
+            constants=tc_100k,
+        )
+        for k_start, k_stop in ((4, 6), (2, 4), (0, 2)):
+            acc.update(
+                k_start,
+                k_stop,
+                t_prof[:, k_start:k_stop],
+                q_prof[:, k_start:k_stop] if mode == "ppgeop" else None,
+            )
+        stream_out = acc.finalize()
+        np.testing.assert_allclose(stream_out, mono_ref, rtol=1e-12, atol=1e-10)

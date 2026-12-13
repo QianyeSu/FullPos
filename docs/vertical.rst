@@ -531,7 +531,7 @@ All vertical kernels and streaming accumulators accept an optional
 mapping of field overrides). It defaults bit-for-bit to OpenIFS CY49R1
 ``YOMCST`` (``rd``, ``rv``, ``retv = rv/rd - 1``, ``g = 9.80665``, ``cp_dry``,
 ``cp_vapor``, ``c_liquid``, ``lv``, ``t_ref = 273.16``, ``top_pressure = 0.1``,
-derived ``rkappa = rd / cp_dry``) with zero overhead on the default fast path,
+``standard_surface_pressure = 101325.0``, derived ``rkappa = rd / cp_dry``) with zero overhead on the default fast path,
 and supports ``.replace(...)``, ``.to_dict()``, ``.overrides()``,
 ``.is_default``, and automatic CF ``history`` provenance when overrides are
 active. Diagnostic criteria are also configurable via

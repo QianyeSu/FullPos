@@ -203,6 +203,8 @@ pub const RTMEPO: f64 = 186.946;
 /// Standard atmosphere above-mesopause temperature [K].
 pub const RTABOV: f64 = 186.946;
 
+/// Standard atmosphere sea-level surface pressure [Pa] (`SUSTA` / ICAO `P0`).
+pub const RPSUR: f64 = 101_325.0;
 /// Standard atmosphere tropopause pressure [Pa].
 pub const RPTROP: f64 = 22_632.06;
 /// Standard atmosphere bottom-of-stratosphere pressure [Pa].
