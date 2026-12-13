@@ -11,8 +11,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::ffi::{
-    borrow_nd_c_min_ndim, borrow_optional_bool_mask_nd, into_pyarray_dyn, is_f32_ndarray,
-    leading_count, BufND,
+    borrow_nd_c_min_ndim, borrow_optional_bool_mask_nd, dispatch_f32_f64, into_pyarray_dyn,
+    is_f32_ndarray, leading_count, value_err, BufND, FfiFloat,
 };
 use crate::horizontal::parse_conservative_grid;
 use crate::{detach_scoped, error_to_py};
@@ -34,7 +34,7 @@ fn parse_missing_mode(mode: &str) -> PyResult<MissingValueMode> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gridbox_statistics_typed<'py, T: numpy::Element + ZeroAllocFloat>(
+fn gridbox_statistics_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &ConservativeGrid,
@@ -43,16 +43,16 @@ fn gridbox_statistics_typed<'py, T: numpy::Element + ZeroAllocFloat>(
     stat: GridBoxStat,
     options: &GridBoxStatsOptions,
     missing_mode: MissingValueMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c_min_ndim::<T>(py, values, dtype_name, 1, "gridbox_statistics_batch")?;
+    let val_b =
+        borrow_nd_c_min_ndim::<T>(py, values, T::DTYPE_NAME, 1, "gridbox_statistics_batch")?;
     let shape = val_b.shape().to_vec();
     let n_src = src.npoints();
     let n_tgt = tgt.npoints();
     let ndim = shape.len();
     let np = shape[ndim - 1];
     if np != n_src {
-        return Err(PyValueError::new_err(format!(
+        return Err(value_err(format!(
             "values trailing dimension {np} does not match source grid npoints {n_src}"
         )));
     }
@@ -138,8 +138,10 @@ fn gridbox_statistics_batch<'py>(
     let src = parse_conservative_grid(py, source_grid)?;
     let tgt = parse_conservative_grid(py, target_grid)?;
 
-    if is_f32_ndarray(py, values) {
-        gridbox_statistics_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        gridbox_statistics_typed,
+        (
             py,
             values,
             &src,
@@ -148,21 +150,8 @@ fn gridbox_statistics_batch<'py>(
             parsed_stat,
             &options,
             miss_enum,
-            "float32",
         )
-    } else {
-        gridbox_statistics_typed::<f64>(
-            py,
-            values,
-            &src,
-            &tgt,
-            src_mask,
-            parsed_stat,
-            &options,
-            miss_enum,
-            "float64",
-        )
-    }
+    )
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

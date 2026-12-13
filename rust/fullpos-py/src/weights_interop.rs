@@ -13,7 +13,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::ffi::{borrow_1d, is_f32_ndim, Buf1D};
+use crate::ffi::{borrow_1d, dispatch_f32_f64, is_f32_ndim, Buf1D, FfiFloat};
 use crate::{detach_scoped, error_to_py};
 
 enum BorrowedIndex1D<'py> {
@@ -70,10 +70,6 @@ fn borrow_index_1d<'py>(
     )?))
 }
 
-fn is_f32_1d(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
-    is_f32_ndim(py, obj, 1)
-}
-
 fn csr_to_py_tuple<'py>(py: Python<'py>, csr: CsrWeights) -> PyResult<Bound<'py, PyTuple>> {
     let row_ptr = csr.row_ptr.into_pyarray(py);
     let col_idx = csr.col_idx.into_pyarray(py);
@@ -90,7 +86,7 @@ fn csr_to_py_tuple<'py>(py: Python<'py>, csr: CsrWeights) -> PyResult<Bound<'py,
     )
 }
 
-fn coo_to_csr_with_col_and_weight<'py, R: OneBasedIndex, W: Element + ZeroAllocFloat>(
+fn coo_to_csr_with_col_and_weight<'py, R: OneBasedIndex, W: FfiFloat + ZeroAllocFloat>(
     py: Python<'py>,
     row_slice: &[R],
     col_b: &BorrowedIndex1D<'py>,
@@ -127,16 +123,15 @@ fn coo_to_csr_with_col_and_weight<'py, R: OneBasedIndex, W: Element + ZeroAllocF
     res.map_err(error_to_py)
 }
 
-fn coo_to_csr_typed<'py, W: Element + ZeroAllocFloat>(
+fn coo_to_csr_typed<'py, W: FfiFloat + ZeroAllocFloat>(
     py: Python<'py>,
     row_b: &BorrowedIndex1D<'py>,
     col_b: &BorrowedIndex1D<'py>,
     weights_obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
     n_tgt: usize,
     n_src: usize,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let w_b = borrow_1d::<W>(py, weights_obj, "weights", dtype_name)?;
+    let w_b = borrow_1d::<W>(py, weights_obj, "weights", W::DTYPE_NAME)?;
     let w_s = w_b.as_slice();
     let csr = match row_b {
         BorrowedIndex1D::I32(r) => {
@@ -169,11 +164,11 @@ fn coo_1based_to_csr<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let row_b = borrow_index_1d(py, row_1based, "row_1based")?;
     let col_b = borrow_index_1d(py, col_1based, "col_1based")?;
-    if is_f32_1d(py, weights) {
-        coo_to_csr_typed::<f32>(py, &row_b, &col_b, weights, "float32", n_tgt, n_src)
-    } else {
-        coo_to_csr_typed::<f64>(py, &row_b, &col_b, weights, "float64", n_tgt, n_src)
-    }
+    dispatch_f32_f64!(
+        is_f32_ndim(py, weights, 1),
+        coo_to_csr_typed,
+        (py, &row_b, &col_b, weights, n_tgt, n_src)
+    )
 }
 
 fn csr_to_coo_typed<'py, I: OneBasedIndex + Element>(

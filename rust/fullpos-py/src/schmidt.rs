@@ -1,7 +1,7 @@
 //! PyO3 bindings for Pure-Rust OpenIFS/ARPEGE full tilted & stretched Schmidt
 //! conformal spherical harmonic transforms (`RSTRET` / `RLOCEN` / `RMUCEN`).
 
-use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec};
+use fullpos_core::{nspec2_for_truncation, FullposError, GaussianGridSpec};
 use fullpos_spectral::{
     geographic_to_schmidt, schmidt_grid_coordinates, schmidt_map_factor_at_mu_comp,
     schmidt_map_factor_geo, schmidt_map_factor_per_lat, schmidt_rotate_winds_grid_into,
@@ -9,14 +9,14 @@ use fullpos_spectral::{
     schmidt_spectral_regrid_vector_into, schmidt_spectral_synthesis_into, schmidt_to_geographic,
     stretched_map_factor_grid, sugaw, SchmidtParams, WindFrame,
 };
-use numpy::{Element, IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::ffi::{
-    borrow_nd_c, borrow_nd_c_min_ndim, borrow_nonneg_usize_1d, into_pyarray_dyn, is_f32_ndarray,
-    leading_count, BufND,
+    borrow_nd_c, borrow_nd_c_min_ndim, borrow_opt_nd_c, dispatch_f32_f64, extract_grid_spec,
+    into_pyarray_dyn, is_f32_ndarray, leading_count, BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -33,38 +33,64 @@ fn parse_trunc(trunc: i64) -> PyResult<usize> {
     })
 }
 
-fn extract_grid_spec(
-    py: Python<'_>,
-    pl_obj: &Bound<'_, PyAny>,
-    name: &str,
-) -> PyResult<GaussianGridSpec> {
-    if let Ok(arr32) = pl_obj.cast::<PyArray1<i32>>() {
-        if arr32.is_c_contiguous() {
-            let ro = arr32.readonly();
-            let slice = ro
-                .as_slice()
-                .map_err(|e| PyValueError::new_err(format!("{name} must be contiguous: {e}")))?;
-            return GaussianGridSpec::from_nloen_i32(slice).map_err(error_to_py);
-        }
-    }
-    let nloen = borrow_nonneg_usize_1d(py, pl_obj, name, false)?;
-    GaussianGridSpec::from_nloen(nloen).map_err(error_to_py)
-}
-
 type NdExtract<'py, T> = (BufND<'py, T>, Vec<usize>, usize, usize);
 
-fn extract_nd_trailing<'py, T: Element + FullposFloat>(
+fn extract_nd_trailing<'py, T: FfiFloat>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
     name: &str,
 ) -> PyResult<NdExtract<'py, T>> {
-    let buf = borrow_nd_c_min_ndim::<T>(py, obj, dtype_name, 1, name)?;
+    let buf = borrow_nd_c_min_ndim::<T>(py, obj, T::DTYPE_NAME, 1, name)?;
     let shape = buf.shape();
     let last = shape[shape.len() - 1];
     let leading = shape[..shape.len() - 1].to_vec();
     let nfields = leading_count(&leading, name)?;
     Ok((buf, leading, nfields, last))
+}
+
+fn run_dyn_into<'py, T: FfiFloat, F>(
+    py: Python<'py>,
+    out_shape: &[usize],
+    nfld: usize,
+    op: F,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    F: FnOnce(&mut [T]) -> fullpos_core::Result<()> + Send,
+{
+    let out = PyArrayDyn::<T>::zeros(py, out_shape, false);
+    if nfld > 0 {
+        let mut rw = out.readwrite();
+        let out_s = rw
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
+        detach_scoped(py, || op(out_s)).map_err(error_to_py)?;
+    }
+    Ok(out.into_any())
+}
+
+fn run_dyn_pair_into<'py, T: FfiFloat, F>(
+    py: Python<'py>,
+    out_shape: &[usize],
+    nfld: usize,
+    op: F,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>
+where
+    F: FnOnce(&mut [T], &mut [T]) -> fullpos_core::Result<()> + Send,
+{
+    let out_u = PyArrayDyn::<T>::zeros(py, out_shape, false);
+    let out_v = PyArrayDyn::<T>::zeros(py, out_shape, false);
+    if nfld > 0 {
+        let mut rw_u = out_u.readwrite();
+        let mut rw_v = out_v.readwrite();
+        let out_u_s = rw_u
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("out_u buffer error: {e}")))?;
+        let out_v_s = rw_v
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("out_v buffer error: {e}")))?;
+        detach_scoped(py, || op(out_u_s, out_v_s)).map_err(error_to_py)?;
+    }
+    Ok((out_u.into_any(), out_v.into_any()))
 }
 
 // ---------------------------------------------------------------------------
@@ -225,7 +251,7 @@ fn schmidt_map_factor_points<'py>(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn schmidt_rotate_winds_typed<'py, T: Element + FullposFloat>(
+fn schmidt_rotate_winds_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -236,11 +262,10 @@ fn schmidt_rotate_winds_typed<'py, T: Element + FullposFloat>(
     map_factor: Option<&Bound<'py, PyAny>>,
     inverse: bool,
     scale_by_map_factor: bool,
-    dtype_name: &str,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let (u_arr, leading, nfld, npts_u) = extract_nd_trailing::<T>(py, u, dtype_name, "u")?;
-    let (v_arr, v_leading, v_nfld, npts_v) = extract_nd_trailing::<T>(py, v, dtype_name, "v")?;
-    if v_leading != leading || v_nfld != nfld || npts_v != npts_u {
+    let (u_arr, mut out_shape, nfld, npts_u) = extract_nd_trailing::<T>(py, u, "u")?;
+    let (v_arr, v_leading, v_nfld, npts_v) = extract_nd_trailing::<T>(py, v, "v")?;
+    if v_leading != out_shape || v_nfld != nfld || npts_v != npts_u {
         return Err(PyValueError::new_err(format!(
             "u shape {:?} does not match v shape {:?}",
             u_arr.shape(),
@@ -248,37 +273,22 @@ fn schmidt_rotate_winds_typed<'py, T: Element + FullposFloat>(
         )));
     }
 
-    let mut out_shape = leading;
     out_shape.push(npts_u);
-    let out_u = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
-    let out_v = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
-
     if nfld == 0 || npts_u == 0 {
-        return Ok((out_u.into_any(), out_v.into_any()));
+        return run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), 0, |_, _| Ok(()));
     }
 
     let u_s = u_arr.as_slice();
     let v_s = v_arr.as_slice();
-    let mut rw_u = out_u.readwrite();
-    let mut rw_v = out_v.readwrite();
-    let out_u_s = rw_u
-        .as_slice_mut()
-        .map_err(|e| PyValueError::new_err(format!("out_u buffer error: {e}")))?;
-    let out_v_s = rw_v
-        .as_slice_mut()
-        .map_err(|e| PyValueError::new_err(format!("out_v buffer error: {e}")))?;
 
     if let (Some(ca_obj), Some(sa_obj)) = (cos_alpha, sin_alpha) {
         let ca_arr = borrow_nd_c::<f64>(py, ca_obj, "cos_alpha", "float64")?;
         let sa_arr = borrow_nd_c::<f64>(py, sa_obj, "sin_alpha", "float64")?;
         let ca_s = ca_arr.as_slice();
         let sa_s = sa_arr.as_slice();
-        let mf_arr = match map_factor {
-            Some(mf_obj) => Some(borrow_nd_c::<f64>(py, mf_obj, "map_factor", "float64")?),
-            None => None,
-        };
+        let mf_arr = borrow_opt_nd_c::<f64>(py, map_factor, "map_factor", "float64")?;
         let mf_s = mf_arr.as_ref().map(BufND::as_slice);
-        detach_scoped(py, || {
+        run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), nfld, |out_u_s, out_v_s| {
             schmidt_rotate_winds_into(
                 u_s,
                 v_s,
@@ -292,10 +302,9 @@ fn schmidt_rotate_winds_typed<'py, T: Element + FullposFloat>(
                 out_v_s,
             )
         })
-        .map_err(error_to_py)?;
     } else if let Some(pl_obj) = pl {
         let grid = extract_grid_spec(py, pl_obj, "pl")?;
-        detach_scoped(py, || {
+        run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), nfld, |out_u_s, out_v_s| {
             schmidt_rotate_winds_grid_into(
                 u_s,
                 v_s,
@@ -308,16 +317,11 @@ fn schmidt_rotate_winds_typed<'py, T: Element + FullposFloat>(
                 out_v_s,
             )
         })
-        .map_err(error_to_py)?;
     } else {
-        return Err(PyValueError::new_err(
+        Err(PyValueError::new_err(
             "provide either pl or (cos_alpha, sin_alpha)",
-        ));
+        ))
     }
-
-    drop(rw_u);
-    drop(rw_v);
-    Ok((out_u.into_any(), out_v.into_any()))
 }
 
 #[pyfunction]
@@ -338,8 +342,10 @@ fn schmidt_rotate_winds<'py>(
     scale_by_map_factor: bool,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
-    if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) {
-        schmidt_rotate_winds_typed::<f32>(
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, u) && is_f32_ndarray(py, v),
+        schmidt_rotate_winds_typed,
+        (
             py,
             u,
             v,
@@ -350,39 +356,23 @@ fn schmidt_rotate_winds<'py>(
             map_factor,
             inverse,
             scale_by_map_factor,
-            "float32",
         )
-    } else {
-        schmidt_rotate_winds_typed::<f64>(
-            py,
-            u,
-            v,
-            pl,
-            params,
-            cos_alpha,
-            sin_alpha,
-            map_factor,
-            inverse,
-            scale_by_map_factor,
-            "float64",
-        )
-    }
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Spectral Fit / Synthesis / Regrid Bindings
 // ---------------------------------------------------------------------------
 
-fn schmidt_fit_typed<'py, T: Element + FullposFloat>(
+fn schmidt_fit_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: GaussianGridSpec,
     trunc: usize,
     params: SchmidtParams,
     map_factor_power: i8,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (arr, leading, nfld, npts) = extract_nd_trailing::<T>(py, values, dtype_name, "values")?;
+    let (arr, mut out_shape, nfld, npts) = extract_nd_trailing::<T>(py, values, "values")?;
     if npts != grid.npoints {
         return Err(PyValueError::new_err(format!(
             "values has {npts} points per field, grid expects {}",
@@ -390,21 +380,11 @@ fn schmidt_fit_typed<'py, T: Element + FullposFloat>(
         )));
     }
     let nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
-    let mut out_shape = leading;
     out_shape.push(nspec2);
-    let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
-    if nfld > 0 {
-        let in_s = arr.as_slice();
-        let mut rw = out.readwrite();
-        let out_s = rw
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        detach_scoped(py, || {
-            schmidt_spectral_fit_into(in_s, nfld, &grid, trunc, &params, map_factor_power, out_s)
-        })
-        .map_err(error_to_py)?;
-    }
-    Ok(out.into_any())
+    let in_s = arr.as_slice();
+    run_dyn_into::<T, _>(py, out_shape.as_slice(), nfld, |out_s| {
+        schmidt_spectral_fit_into(in_s, nfld, &grid, trunc, &params, map_factor_power, out_s)
+    })
 }
 
 #[pyfunction]
@@ -423,53 +403,34 @@ fn schmidt_spectral_fit<'py>(
     let grid = extract_grid_spec(py, pl, "pl")?;
     let trunc = parse_trunc(trunc)?;
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
-    if is_f32_ndarray(py, values) {
-        schmidt_fit_typed::<f32>(py, values, grid, trunc, params, map_factor_power, "float32")
-    } else {
-        schmidt_fit_typed::<f64>(py, values, grid, trunc, params, map_factor_power, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        schmidt_fit_typed,
+        (py, values, grid, trunc, params, map_factor_power)
+    )
 }
 
-fn schmidt_synthesis_typed<'py, T: Element + FullposFloat>(
+fn schmidt_synthesis_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
     grid: GaussianGridSpec,
     trunc: usize,
     params: SchmidtParams,
     map_factor_power: i8,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (arr, leading, nfld, cols) =
-        extract_nd_trailing::<T>(py, coefficients, dtype_name, "coefficients")?;
+    let (arr, mut out_shape, nfld, cols) =
+        extract_nd_trailing::<T>(py, coefficients, "coefficients")?;
     let nspec2 = nspec2_for_truncation(trunc).map_err(error_to_py)?;
     if cols != nspec2 {
         return Err(PyValueError::new_err(format!(
             "coefficients has {cols} values per field, truncation T{trunc} expects {nspec2}"
         )));
     }
-    let mut out_shape = leading;
     out_shape.push(grid.npoints);
-    let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
-    if nfld > 0 {
-        let in_s = arr.as_slice();
-        let mut rw = out.readwrite();
-        let out_s = rw
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        detach_scoped(py, || {
-            schmidt_spectral_synthesis_into(
-                in_s,
-                nfld,
-                &grid,
-                trunc,
-                &params,
-                map_factor_power,
-                out_s,
-            )
-        })
-        .map_err(error_to_py)?;
-    }
-    Ok(out.into_any())
+    let in_s = arr.as_slice();
+    run_dyn_into::<T, _>(py, out_shape.as_slice(), nfld, |out_s| {
+        schmidt_spectral_synthesis_into(in_s, nfld, &grid, trunc, &params, map_factor_power, out_s)
+    })
 }
 
 #[pyfunction]
@@ -488,31 +449,15 @@ fn schmidt_spectral_synthesis<'py>(
     let grid = extract_grid_spec(py, pl, "pl")?;
     let trunc = parse_trunc(trunc)?;
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
-    if is_f32_ndarray(py, coefficients) {
-        schmidt_synthesis_typed::<f32>(
-            py,
-            coefficients,
-            grid,
-            trunc,
-            params,
-            map_factor_power,
-            "float32",
-        )
-    } else {
-        schmidt_synthesis_typed::<f64>(
-            py,
-            coefficients,
-            grid,
-            trunc,
-            params,
-            map_factor_power,
-            "float64",
-        )
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, coefficients),
+        schmidt_synthesis_typed,
+        (py, coefficients, grid, trunc, params, map_factor_power)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn schmidt_regrid_typed<'py, T: Element + FullposFloat>(
+fn schmidt_regrid_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_grid: GaussianGridSpec,
@@ -520,39 +465,28 @@ fn schmidt_regrid_typed<'py, T: Element + FullposFloat>(
     trunc: usize,
     src_params: SchmidtParams,
     tgt_params: SchmidtParams,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (arr, leading, nfld, npts) = extract_nd_trailing::<T>(py, values, dtype_name, "values")?;
+    let (arr, mut out_shape, nfld, npts) = extract_nd_trailing::<T>(py, values, "values")?;
     if npts != src_grid.npoints {
         return Err(PyValueError::new_err(format!(
             "values has {npts} points per field, source grid expects {}",
             src_grid.npoints
         )));
     }
-    let mut out_shape = leading;
     out_shape.push(tgt_grid.npoints);
-    let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
-    if nfld > 0 {
-        let in_s = arr.as_slice();
-        let mut rw = out.readwrite();
-        let out_s = rw
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(format!("output buffer error: {e}")))?;
-        detach_scoped(py, || {
-            schmidt_spectral_regrid_into(
-                in_s,
-                nfld,
-                &src_grid,
-                &src_params,
-                &tgt_grid,
-                &tgt_params,
-                trunc,
-                out_s,
-            )
-        })
-        .map_err(error_to_py)?;
-    }
-    Ok(out.into_any())
+    let in_s = arr.as_slice();
+    run_dyn_into::<T, _>(py, out_shape.as_slice(), nfld, |out_s| {
+        schmidt_spectral_regrid_into(
+            in_s,
+            nfld,
+            &src_grid,
+            &src_params,
+            &tgt_grid,
+            &tgt_params,
+            trunc,
+            out_s,
+        )
+    })
 }
 
 #[pyfunction]
@@ -576,19 +510,15 @@ fn schmidt_spectral_regrid<'py>(
     let trunc = parse_trunc(trunc)?;
     let src_params = SchmidtParams::new(src_rstret, src_lon_p, src_lat_p).map_err(error_to_py)?;
     let tgt_params = SchmidtParams::new(tgt_rstret, tgt_lon_p, tgt_lat_p).map_err(error_to_py)?;
-    if is_f32_ndarray(py, values) {
-        schmidt_regrid_typed::<f32>(
-            py, values, src_grid, tgt_grid, trunc, src_params, tgt_params, "float32",
-        )
-    } else {
-        schmidt_regrid_typed::<f64>(
-            py, values, src_grid, tgt_grid, trunc, src_params, tgt_params, "float64",
-        )
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        schmidt_regrid_typed,
+        (py, values, src_grid, tgt_grid, trunc, src_params, tgt_params)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn schmidt_regrid_vector_typed<'py, T: Element + FullposFloat>(
+fn schmidt_regrid_vector_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -599,11 +529,10 @@ fn schmidt_regrid_vector_typed<'py, T: Element + FullposFloat>(
     tgt_params: SchmidtParams,
     src_frame: WindFrame,
     tgt_frame: WindFrame,
-    dtype_name: &str,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let (u_arr, leading, nfld, npts_u) = extract_nd_trailing::<T>(py, u, dtype_name, "u")?;
-    let (v_arr, v_leading, v_nfld, npts_v) = extract_nd_trailing::<T>(py, v, dtype_name, "v")?;
-    if v_leading != leading || v_nfld != nfld || npts_v != npts_u {
+    let (u_arr, mut out_shape, nfld, npts_u) = extract_nd_trailing::<T>(py, u, "u")?;
+    let (v_arr, v_leading, v_nfld, npts_v) = extract_nd_trailing::<T>(py, v, "v")?;
+    if v_leading != out_shape || v_nfld != nfld || npts_v != npts_u {
         return Err(PyValueError::new_err(format!(
             "u shape {:?} does not match v shape {:?}",
             u_arr.shape(),
@@ -617,40 +546,25 @@ fn schmidt_regrid_vector_typed<'py, T: Element + FullposFloat>(
         )));
     }
 
-    let mut out_shape = leading;
     out_shape.push(tgt_grid.npoints);
-    let out_u = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
-    let out_v = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
-    if nfld > 0 {
-        let u_s = u_arr.as_slice();
-        let v_s = v_arr.as_slice();
-        let mut rw_u = out_u.readwrite();
-        let mut rw_v = out_v.readwrite();
-        let out_u_s = rw_u
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(format!("out_u buffer error: {e}")))?;
-        let out_v_s = rw_v
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(format!("out_v buffer error: {e}")))?;
-        detach_scoped(py, || {
-            schmidt_spectral_regrid_vector_into(
-                u_s,
-                v_s,
-                nfld,
-                &src_grid,
-                &src_params,
-                &tgt_grid,
-                &tgt_params,
-                trunc,
-                src_frame,
-                tgt_frame,
-                out_u_s,
-                out_v_s,
-            )
-        })
-        .map_err(error_to_py)?;
-    }
-    Ok((out_u.into_any(), out_v.into_any()))
+    let u_s = u_arr.as_slice();
+    let v_s = v_arr.as_slice();
+    run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), nfld, |out_u_s, out_v_s| {
+        schmidt_spectral_regrid_vector_into(
+            u_s,
+            v_s,
+            nfld,
+            &src_grid,
+            &src_params,
+            &tgt_grid,
+            &tgt_params,
+            trunc,
+            src_frame,
+            tgt_frame,
+            out_u_s,
+            out_v_s,
+        )
+    })
 }
 
 #[pyfunction]
@@ -679,15 +593,11 @@ fn schmidt_spectral_regrid_vector<'py>(
     let tgt_params = SchmidtParams::new(tgt_rstret, tgt_lon_p, tgt_lat_p).map_err(error_to_py)?;
     let sf = WindFrame::parse(src_frame).map_err(error_to_py)?;
     let tf = WindFrame::parse(tgt_frame).map_err(error_to_py)?;
-    if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) {
-        schmidt_regrid_vector_typed::<f32>(
-            py, u, v, src_grid, tgt_grid, trunc, src_params, tgt_params, sf, tf, "float32",
-        )
-    } else {
-        schmidt_regrid_vector_typed::<f64>(
-            py, u, v, src_grid, tgt_grid, trunc, src_params, tgt_params, sf, tf, "float64",
-        )
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, u) && is_f32_ndarray(py, v),
+        schmidt_regrid_vector_typed,
+        (py, u, v, src_grid, tgt_grid, trunc, src_params, tgt_params, sf, tf,)
+    )
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

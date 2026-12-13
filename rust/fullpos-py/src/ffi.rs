@@ -41,30 +41,12 @@ macro_rules! dispatch_f32_f64 {
             $($func)::+::<f64>($($arg),*)
         }
     };
-    ($is_f32:expr, with_dtype $($func:ident)::+, ($($arg:expr),* $(,)?)) => {
-        if $is_f32 {
-            $($func)::+::<f32>($($arg,)* "float32")
-        } else {
-            $($func)::+::<f64>($($arg,)* "float64")
-        }
-    };
     ($is_f32:expr, |$T:ident| $body:expr) => {
         if $is_f32 {
             type $T = f32;
             $body
         } else {
             type $T = f64;
-            $body
-        }
-    };
-    ($is_f32:expr, |$T:ident, $dt:ident| $body:expr) => {
-        if $is_f32 {
-            type $T = f32;
-            let $dt = "float32";
-            $body
-        } else {
-            type $T = f64;
-            let $dt = "float64";
             $body
         }
     };
@@ -1453,22 +1435,6 @@ pub(crate) fn borrow_opt_float_2d_c_checked<'py>(
 }
 
 #[inline(never)]
-pub(crate) fn borrow_float_2d_or_3d<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    use_f32: bool,
-) -> PyResult<(bool, usize, usize, usize, FloatBuf2Or3D<'py>)> {
-    if use_f32 {
-        let (is_3d, no, nl, ni, b) = borrow_2d_or_3d::<f32>(py, obj, name, "float32")?;
-        Ok((is_3d, no, nl, ni, FloatBuf2Or3D::F32(b)))
-    } else {
-        let (is_3d, no, nl, ni, b) = borrow_2d_or_3d::<f64>(py, obj, name, "float64")?;
-        Ok((is_3d, no, nl, ni, FloatBuf2Or3D::F64(b)))
-    }
-}
-
-#[inline(never)]
 pub(crate) fn borrow_float_nd_c<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -1860,20 +1826,6 @@ pub(crate) fn into_pyarray_float_dyn<'py>(
     match data {
         OwnedFloatVec::F32(v) => into_pyarray_dyn(py, v, shape),
         OwnedFloatVec::F64(v) => into_pyarray_dyn(py, v, shape),
-    }
-}
-
-#[inline(never)]
-pub(crate) fn into_pyarray_float_collapsed<'py>(
-    py: Python<'py>,
-    data: OwnedFloatVec,
-    is_3d: bool,
-    n_outer: usize,
-    n_inner: usize,
-) -> PyResult<Bound<'py, PyAny>> {
-    match data {
-        OwnedFloatVec::F32(v) => into_pyarray_collapsed(py, v, is_3d, n_outer, n_inner),
-        OwnedFloatVec::F64(v) => into_pyarray_collapsed(py, v, is_3d, n_outer, n_inner),
     }
 }
 

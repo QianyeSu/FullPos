@@ -6,36 +6,19 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use fullpos_core::constants::RA;
-use fullpos_core::{FullposFloat, HealpixGridSpec, HealpixOrder};
+use fullpos_core::{HealpixGridSpec, HealpixOrder};
 use fullpos_horizontal::{global_nabla_cache, FeMesh, NablaGrid, NablaOptions};
-use numpy::{Element, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::ffi::{
-    borrow_1d as ffi_borrow_1d, borrow_nd_c as ffi_borrow_nd_c, borrow_nonneg_usize_1d,
-    coerce_contiguous, into_c_pyarray2, into_pyarray1, is_f32_ndarray, BufBoolMask,
+    borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, borrow_optional_bool_mask_batch,
+    coerce_contiguous, dispatch_f32_f64, into_pyarray_1d_or_2d, is_f32_ndarray, BufBoolMask,
+    FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
-
-#[inline]
-fn borrow_1d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<crate::ffi::Buf1D<'py, T>> {
-    ffi_borrow_1d(py, obj, "array", dtype_name)
-}
-
-#[inline]
-fn borrow_nd_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<crate::ffi::BufND<'py, T>> {
-    ffi_borrow_nd_c(py, obj, "values", dtype_name)
-}
 
 fn borrow_optional_mask<'py>(
     py: Python<'py>,
@@ -43,7 +26,7 @@ fn borrow_optional_mask<'py>(
     nfields: usize,
     npoints: usize,
 ) -> PyResult<Option<BufBoolMask<'py>>> {
-    crate::ffi::borrow_optional_bool_mask_batch(py, raw, nfields, npoints, "src_mask")
+    borrow_optional_bool_mask_batch(py, raw, nfields, npoints, "src_mask")
 }
 
 fn gauss_weights_cache() -> &'static Mutex<HashMap<usize, Vec<f64>>> {
@@ -105,7 +88,7 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
             let nlon_obj = spec
                 .get_item("nlon")?
                 .ok_or_else(|| PyValueError::new_err("regular_gaussian requires 'nlon'"))?;
-            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "float64")?
+            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?
                 .as_slice()
                 .to_vec();
             let nlon: usize = nlon_obj.extract()?;
@@ -114,7 +97,11 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
                 None => 0.0,
             };
             let lat_bounds_rad = match spec.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => Some(borrow_1d::<f64>(py, &v, "float64")?.as_slice().to_vec()),
+                Some(v) => Some(
+                    borrow_1d::<f64>(py, &v, "lat_bounds_rad", "float64")?
+                        .as_slice()
+                        .to_vec(),
+                ),
                 None => None,
             };
             if lat_bounds_rad.is_none() {
@@ -148,7 +135,7 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
             let nloen_obj = spec
                 .get_item("nloen")?
                 .ok_or_else(|| PyValueError::new_err("reduced_gaussian requires 'nloen'"))?;
-            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "float64")?
+            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?
                 .as_slice()
                 .to_vec();
             let nloen = borrow_nonneg_usize_1d(py, &nloen_obj, "nloen", false)?;
@@ -157,7 +144,11 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
                 None => 0.0,
             };
             let lat_bounds_rad = match spec.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => Some(borrow_1d::<f64>(py, &v, "float64")?.as_slice().to_vec()),
+                Some(v) => Some(
+                    borrow_1d::<f64>(py, &v, "lat_bounds_rad", "float64")?
+                        .as_slice()
+                        .to_vec(),
+                ),
                 None => None,
             };
             if lat_bounds_rad.is_none() {
@@ -190,18 +181,26 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
             let lons_obj = spec
                 .get_item("lons_rad")?
                 .ok_or_else(|| PyValueError::new_err("regular_ll requires 'lons_rad'"))?;
-            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "float64")?
+            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?
                 .as_slice()
                 .to_vec();
-            let lons_rad = borrow_1d::<f64>(py, &lons_obj, "float64")?
+            let lons_rad = borrow_1d::<f64>(py, &lons_obj, "lons_rad", "float64")?
                 .as_slice()
                 .to_vec();
             let lat_bounds_rad = match spec.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => Some(borrow_1d::<f64>(py, &v, "float64")?.as_slice().to_vec()),
+                Some(v) => Some(
+                    borrow_1d::<f64>(py, &v, "lat_bounds_rad", "float64")?
+                        .as_slice()
+                        .to_vec(),
+                ),
                 None => None,
             };
             let lon_bounds_rad = match spec.get_item("lon_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => Some(borrow_1d::<f64>(py, &v, "float64")?.as_slice().to_vec()),
+                Some(v) => Some(
+                    borrow_1d::<f64>(py, &v, "lon_bounds_rad", "float64")?
+                        .as_slice()
+                        .to_vec(),
+                ),
                 None => None,
             };
             Ok(NablaGrid::RegularLatLon {
@@ -247,10 +246,10 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
                 Some(v) => v.is_truthy()?,
                 None => false,
             };
-            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "float64")?
+            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?
                 .as_slice()
                 .to_vec();
-            let lons_rad = borrow_1d::<f64>(py, &lons_obj, "float64")?
+            let lons_rad = borrow_1d::<f64>(py, &lons_obj, "lons_rad", "float64")?
                 .as_slice()
                 .to_vec();
             Ok(NablaGrid::Curvilinear {
@@ -269,10 +268,10 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
             let lons_obj = spec
                 .get_item("lons_rad")?
                 .ok_or_else(|| PyValueError::new_err("unstructured requires 'lons_rad'"))?;
-            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "float64")?
+            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?
                 .as_slice()
                 .to_vec();
-            let lons_rad = borrow_1d::<f64>(py, &lons_obj, "float64")?
+            let lons_rad = borrow_1d::<f64>(py, &lons_obj, "lons_rad", "float64")?
                 .as_slice()
                 .to_vec();
 
@@ -282,8 +281,12 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
             let vert_opt = spec.get_item("cell_vertices")?.filter(|v| !v.is_none());
 
             if let (Some(off), Some(vert)) = (off_opt, vert_opt) {
-                let offsets = borrow_1d::<u32>(py, &off, "uint32")?.as_slice().to_vec();
-                let vertices = borrow_1d::<u32>(py, &vert, "uint32")?.as_slice().to_vec();
+                let offsets = borrow_1d::<u32>(py, &off, "cell_offsets", "uint32")?
+                    .as_slice()
+                    .to_vec();
+                let vertices = borrow_1d::<u32>(py, &vert, "cell_vertices", "uint32")?
+                    .as_slice()
+                    .to_vec();
                 let mesh = FeMesh::from_mixed(lats_rad, lons_rad, offsets, vertices)
                     .map_err(error_to_py)?;
                 return Ok(NablaGrid::UnstructuredMesh(mesh));
@@ -341,27 +344,41 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
     }
 }
 
-fn validate_batch_shape(shape: &[usize], npoints: usize, label: &str) -> PyResult<(usize, bool)> {
+fn parse_nabla_args(
+    py: Python<'_>,
+    grid_spec: &Bound<'_, PyDict>,
+    poles_missing_values: bool,
+    radius: f64,
+) -> PyResult<(NablaGrid, NablaOptions)> {
+    let options = NablaOptions {
+        radius,
+        poles_missing_values,
+    };
+    options.validate().map_err(error_to_py)?;
+    let grid = parse_nabla_grid(py, grid_spec)?;
+    Ok((grid, options))
+}
+
+fn validate_batch_shape(shape: &[usize], npoints: usize, label: &str) -> PyResult<(usize, usize)> {
     match shape {
-        [np] if *np == npoints => Ok((1_usize, true)),
-        [nf, np] if *np == npoints => Ok((*nf, false)),
+        [np] if *np == npoints => Ok((1_usize, 1)),
+        [nf, np] if *np == npoints => Ok((*nf, 2)),
         _ => Err(PyValueError::new_err(format!(
             "{label} shape {shape:?} does not match grid npoints {npoints}"
         ))),
     }
 }
 
-fn gradient_typed<'py, T: Element + FullposFloat>(
+fn gradient_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: NablaGrid,
     src_mask: Option<&Bound<'py, PyAny>>,
     options: NablaOptions,
-    dtype_name: &str,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let npoints = grid.npoints();
-    let (nfields, is_1d) = validate_batch_shape(val_b.shape(), npoints, "values")?;
+    let (nfields, ndim) = validate_batch_shape(val_b.shape(), npoints, "values")?;
     let mask_b = borrow_optional_mask(py, src_mask, nfields, npoints)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let val_s = val_b.as_slice();
@@ -370,18 +387,14 @@ fn gradient_typed<'py, T: Element + FullposFloat>(
         plan.gradient_batch(val_s, nfields, mask_s, options)
     })
     .map_err(error_to_py)?;
-    if is_1d {
-        Ok((into_pyarray1(py, gx), into_pyarray1(py, gy)))
-    } else {
-        Ok((
-            into_c_pyarray2(py, gx, nfields, npoints)?,
-            into_c_pyarray2(py, gy, nfields, npoints)?,
-        ))
-    }
+    Ok((
+        into_pyarray_1d_or_2d(py, gx, ndim, nfields, npoints)?,
+        into_pyarray_1d_or_2d(py, gy, ndim, nfields, npoints)?,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn div_or_curl_typed<'py, T: Element + FullposFloat>(
+fn div_or_curl_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -389,10 +402,9 @@ fn div_or_curl_typed<'py, T: Element + FullposFloat>(
     src_mask: Option<&Bound<'py, PyAny>>,
     options: NablaOptions,
     curl_mode: bool,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let u_b = borrow_nd_c::<T>(py, u, dtype_name)?;
-    let v_b = borrow_nd_c::<T>(py, v, dtype_name)?;
+    let u_b = borrow_nd_c::<T>(py, u, "u", T::DTYPE_NAME)?;
+    let v_b = borrow_nd_c::<T>(py, v, "v", T::DTYPE_NAME)?;
     if v_b.shape() != u_b.shape() {
         return Err(PyValueError::new_err(format!(
             "u shape {:?} must match v shape {:?}",
@@ -401,7 +413,7 @@ fn div_or_curl_typed<'py, T: Element + FullposFloat>(
         )));
     }
     let npoints = grid.npoints();
-    let (nfields, is_1d) = validate_batch_shape(u_b.shape(), npoints, "vector component")?;
+    let (nfields, ndim) = validate_batch_shape(u_b.shape(), npoints, "vector component")?;
     let mask_b = borrow_optional_mask(py, src_mask, nfields, npoints)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let u_s = u_b.as_slice();
@@ -415,24 +427,19 @@ fn div_or_curl_typed<'py, T: Element + FullposFloat>(
         }
     })
     .map_err(error_to_py)?;
-    if is_1d {
-        Ok(into_pyarray1(py, out))
-    } else {
-        into_c_pyarray2(py, out, nfields, npoints)
-    }
+    into_pyarray_1d_or_2d(py, out, ndim, nfields, npoints)
 }
 
-fn laplacian_typed<'py, T: Element + FullposFloat>(
+fn laplacian_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: NablaGrid,
     src_mask: Option<&Bound<'py, PyAny>>,
     options: NablaOptions,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let npoints = grid.npoints();
-    let (nfields, is_1d) = validate_batch_shape(val_b.shape(), npoints, "values")?;
+    let (nfields, ndim) = validate_batch_shape(val_b.shape(), npoints, "values")?;
     let mask_b = borrow_optional_mask(py, src_mask, nfields, npoints)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let val_s = val_b.as_slice();
@@ -441,11 +448,7 @@ fn laplacian_typed<'py, T: Element + FullposFloat>(
         plan.laplacian_batch(val_s, nfields, mask_s, options)
     })
     .map_err(error_to_py)?;
-    if is_1d {
-        Ok(into_pyarray1(py, out))
-    } else {
-        into_c_pyarray2(py, out, nfields, npoints)
-    }
+    into_pyarray_1d_or_2d(py, out, ndim, nfields, npoints)
 }
 
 /// Spherical finite-volume horizontal gradient `(df_dx, df_dy)` on any supported grid.
@@ -466,17 +469,12 @@ fn nabla_gradient_batch<'py>(
     poles_missing_values: bool,
     radius: f64,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let options = NablaOptions {
-        radius,
-        poles_missing_values,
-    };
-    options.validate().map_err(error_to_py)?;
-    let grid = parse_nabla_grid(py, grid_spec)?;
-    if is_f32_ndarray(py, values) {
-        gradient_typed::<f32>(py, values, grid, src_mask, options, "float32")
-    } else {
-        gradient_typed::<f64>(py, values, grid, src_mask, options, "float64")
-    }
+    let (grid, options) = parse_nabla_args(py, grid_spec, poles_missing_values, radius)?;
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        gradient_typed,
+        (py, values, grid, src_mask, options)
+    )
 }
 
 /// Spherical finite-volume horizontal divergence `div(u, v)` on any supported grid.
@@ -499,17 +497,12 @@ fn nabla_divergence_batch<'py>(
     poles_missing_values: bool,
     radius: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let options = NablaOptions {
-        radius,
-        poles_missing_values,
-    };
-    options.validate().map_err(error_to_py)?;
-    let grid = parse_nabla_grid(py, grid_spec)?;
-    if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) {
-        div_or_curl_typed::<f32>(py, u, v, grid, src_mask, options, false, "float32")
-    } else {
-        div_or_curl_typed::<f64>(py, u, v, grid, src_mask, options, false, "float64")
-    }
+    let (grid, options) = parse_nabla_args(py, grid_spec, poles_missing_values, radius)?;
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, u) && is_f32_ndarray(py, v),
+        div_or_curl_typed,
+        (py, u, v, grid, src_mask, options, false)
+    )
 }
 
 /// Spherical finite-volume vertical curl / relative vorticity `curl(u, v)` on any supported grid.
@@ -532,17 +525,12 @@ fn nabla_curl_batch<'py>(
     poles_missing_values: bool,
     radius: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let options = NablaOptions {
-        radius,
-        poles_missing_values,
-    };
-    options.validate().map_err(error_to_py)?;
-    let grid = parse_nabla_grid(py, grid_spec)?;
-    if is_f32_ndarray(py, u) && is_f32_ndarray(py, v) {
-        div_or_curl_typed::<f32>(py, u, v, grid, src_mask, options, true, "float32")
-    } else {
-        div_or_curl_typed::<f64>(py, u, v, grid, src_mask, options, true, "float64")
-    }
+    let (grid, options) = parse_nabla_args(py, grid_spec, poles_missing_values, radius)?;
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, u) && is_f32_ndarray(py, v),
+        div_or_curl_typed,
+        (py, u, v, grid, src_mask, options, true)
+    )
 }
 
 /// Spherical finite-volume scalar Laplacian `nabla^2 f` on any supported grid.
@@ -563,17 +551,12 @@ fn nabla_laplacian_batch<'py>(
     poles_missing_values: bool,
     radius: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let options = NablaOptions {
-        radius,
-        poles_missing_values,
-    };
-    options.validate().map_err(error_to_py)?;
-    let grid = parse_nabla_grid(py, grid_spec)?;
-    if is_f32_ndarray(py, values) {
-        laplacian_typed::<f32>(py, values, grid, src_mask, options, "float32")
-    } else {
-        laplacian_typed::<f64>(py, values, grid, src_mask, options, "float64")
-    }
+    let (grid, options) = parse_nabla_args(py, grid_spec, poles_missing_values, radius)?;
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        laplacian_typed,
+        (py, values, grid, src_mask, options)
+    )
 }
 
 /// Register the 4 spherical finite-volume Nabla operators onto `fullpos._fullpos_rs`.

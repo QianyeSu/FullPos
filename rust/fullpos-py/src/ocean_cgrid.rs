@@ -15,9 +15,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::ffi::{
-    borrow_1d, borrow_2d_c, borrow_2d_c_checked, borrow_float_nd_c, borrow_nd_c,
-    borrow_nonneg_usize_1d, borrow_opt_2d_c_checked, into_c_pyarray2, into_pyarray_float_dyn,
-    is_f32_array, Buf2D, BufND, FloatSlice, OwnedFloatVec,
+    borrow_1d, borrow_2d_c, borrow_2d_c_checked, borrow_float_nd_c, borrow_nonneg_usize_1d,
+    borrow_opt_2d_c_checked, borrow_opt_nd_c, dispatch_float_2pair, dispatch_float_2vec,
+    extract_opt_1d_f64, into_c_pyarray2, into_pyarray_float_dyn, is_f32_array, Buf2D, BufND,
+    FloatBufND, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -30,10 +31,9 @@ fn borrow_opt_e3<'py>(
     nx: usize,
     name: &str,
 ) -> PyResult<Option<BufND<'py, f64>>> {
-    let Some(val) = obj.filter(|v| !v.is_none()) else {
+    let Some(b) = borrow_opt_nd_c::<f64>(py, obj, name, "float64")? else {
         return Ok(None);
     };
-    let b = borrow_nd_c::<f64>(py, val, name, "float64")?;
     let s = b.shape();
     if s != [ny, nx] && s != shape_uv {
         return Err(PyValueError::new_err(format!(
@@ -81,12 +81,7 @@ fn borrow_uv_float<'py>(
     v: &Bound<'py, PyAny>,
     ny: usize,
     nx: usize,
-) -> PyResult<(
-    crate::ffi::FloatBufND<'py>,
-    crate::ffi::FloatBufND<'py>,
-    Vec<usize>,
-    usize,
-)> {
+) -> PyResult<(FloatBufND<'py>, FloatBufND<'py>, Vec<usize>, usize)> {
     let use_f32 = is_f32_array(py, u) && is_f32_array(py, v);
     let ub = borrow_float_nd_c(py, u, "u", use_f32)?;
     let vb = borrow_float_nd_c(py, v, "v", use_f32)?;
@@ -122,21 +117,89 @@ fn borrow_cgrid_req<'py, T: Element + Copy>(
     borrow_2d_c_checked::<T>(py, obj, name, dtype_name, expected)
 }
 
+fn try_map_named_batch<In, Out, const N: usize>(
+    items: [(&str, In); N],
+    mut f: impl FnMut(&str, In) -> PyResult<Out>,
+) -> PyResult<[Out; N]> {
+    let mut out = Vec::with_capacity(N);
+    for (name, item) in items {
+        out.push(f(name, item)?);
+    }
+    Ok(out
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("exact batch length")))
+}
+
 fn borrow_2d_batch<'py, T: Element + Copy, const N: usize>(
     py: Python<'py>,
     dtype_name: &str,
     expected: (usize, usize),
     items: [(&str, &Bound<'py, PyAny>); N],
 ) -> PyResult<[Buf2D<'py, T>; N]> {
-    let mut out = Vec::with_capacity(N);
-    for (name, obj) in items {
-        out.push(borrow_2d_c_checked::<T>(
-            py, obj, name, dtype_name, expected,
-        )?);
+    try_map_named_batch(items, |name, obj| {
+        borrow_2d_c_checked::<T>(py, obj, name, dtype_name, expected)
+    })
+}
+
+fn borrow_opt_2d_batch<'py, T: Element + Copy, const N: usize>(
+    py: Python<'py>,
+    dtype_name: &str,
+    expected: (usize, usize),
+    items: [(&str, Option<&Bound<'py, PyAny>>); N],
+) -> PyResult<[Option<Buf2D<'py, T>>; N]> {
+    try_map_named_batch(items, |name, opt| {
+        borrow_opt_2d_c_checked::<T>(py, opt, name, dtype_name, expected)
+    })
+}
+
+fn borrow_cgrid_req_batch<'py, T: Element + Copy, const N: usize>(
+    py: Python<'py>,
+    dtype_name: &str,
+    expected: (usize, usize),
+    items: [(&str, Option<&Bound<'py, PyAny>>); N],
+) -> PyResult<[Buf2D<'py, T>; N]> {
+    try_map_named_batch(items, |name, opt| {
+        borrow_cgrid_req::<T>(py, opt, dtype_name, name, expected)
+    })
+}
+
+fn base_cgrid_view<'a>(
+    ny: usize,
+    nx: usize,
+    periodic_x: bool,
+    north_fold: NorthFold,
+) -> CGridView<'a> {
+    CGridView {
+        ny,
+        nx,
+        periodic_x,
+        north_fold,
+        t_lat_rad: &[],
+        t_lon_rad: &[],
+        u_lat_rad: &[],
+        u_lon_rad: &[],
+        v_lat_rad: &[],
+        v_lon_rad: &[],
+        f_lat_rad: &[],
+        f_lon_rad: &[],
+        e1t: &[],
+        e2t: &[],
+        e1u: &[],
+        e2u: &[],
+        e1v: &[],
+        e2v: &[],
+        e1f: &[],
+        e2f: &[],
+        tmask: &[],
+        umask: &[],
+        vmask: &[],
+        fmask: &[],
     }
-    Ok(out
-        .try_into()
-        .unwrap_or_else(|_| unreachable!("exact batch length")))
+}
+
+#[inline]
+fn opt_buf2d_slice<'a, T: Element>(b: &'a Option<Buf2D<'_, T>>) -> Option<&'a [T]> {
+    b.as_ref().map(Buf2D::as_slice)
 }
 
 fn parse_missing_mode(mode: &str) -> PyResult<MissingValueMode> {
@@ -156,6 +219,20 @@ fn parse_missing_mode(mode: &str) -> PyResult<MissingValueMode> {
     }
 }
 
+fn dict_req<'py>(dict: &Bound<'py, PyDict>, key: &str, kind: &str) -> PyResult<Bound<'py, PyAny>> {
+    dict.get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("{kind} tgt_spec requires '{key}'")))
+}
+
+fn dict_opt_vec_f64(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    key: &str,
+) -> PyResult<Option<Vec<f64>>> {
+    let item = dict.get_item(key)?;
+    Ok(extract_opt_1d_f64(py, item.as_ref(), key)?.map(|b| b.as_slice().to_vec()))
+}
+
 fn parse_conservative_spec(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<ConservativeGrid> {
     let dict = obj.cast::<PyDict>().map_err(|_| {
         PyValueError::new_err("tgt_spec must be a dict describing ConservativeGrid")
@@ -166,10 +243,7 @@ fn parse_conservative_spec(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<C
         .extract()?;
     match kind.trim().to_ascii_lowercase().as_str() {
         "healpix" => {
-            let nside: usize = dict
-                .get_item("nside")?
-                .ok_or_else(|| PyValueError::new_err("healpix tgt_spec requires 'nside'"))?
-                .extract()?;
+            let nside: usize = dict_req(dict, "nside", "healpix")?.extract()?;
             let order_str: String = match dict.get_item("order")? {
                 Some(v) if !v.is_none() => v.extract()?,
                 _ => "ring".to_string(),
@@ -187,26 +261,15 @@ fn parse_conservative_spec(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<C
             Ok(ConservativeGrid::Healpix(hp))
         }
         "gaussian" | "gaussian_rings" => {
-            let lats_obj = dict
-                .get_item("lats_rad")?
-                .ok_or_else(|| PyValueError::new_err("gaussian tgt_spec requires 'lats_rad'"))?;
-            let nloen_obj = dict
-                .get_item("nloen")?
-                .ok_or_else(|| PyValueError::new_err("gaussian tgt_spec requires 'nloen'"))?;
+            let lats_obj = dict_req(dict, "lats_rad", "gaussian")?;
+            let nloen_obj = dict_req(dict, "nloen", "gaussian")?;
             let lats_b = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?;
             let nloen = borrow_nonneg_usize_1d(py, &nloen_obj, "nloen", false)?;
             let lon0_rad: f64 = match dict.get_item("lon0_rad")? {
                 Some(v) if !v.is_none() => v.extract()?,
                 _ => 0.0,
             };
-            let lat_bounds_rad = match dict.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(b) => Some(
-                    borrow_1d::<f64>(py, &b, "lat_bounds_rad", "float64")?
-                        .as_slice()
-                        .to_vec(),
-                ),
-                None => None,
-            };
+            let lat_bounds_rad = dict_opt_vec_f64(py, dict, "lat_bounds_rad")?;
             Ok(ConservativeGrid::GaussianRings {
                 lats_rad: lats_b.as_slice().to_vec(),
                 nloen,
@@ -215,30 +278,12 @@ fn parse_conservative_spec(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<C
             })
         }
         "regular_ll" | "ll" | "regular_latlon" => {
-            let lats_obj = dict
-                .get_item("lats_rad")?
-                .ok_or_else(|| PyValueError::new_err("regular_ll tgt_spec requires 'lats_rad'"))?;
-            let lons_obj = dict
-                .get_item("lons_rad")?
-                .ok_or_else(|| PyValueError::new_err("regular_ll tgt_spec requires 'lons_rad'"))?;
+            let lats_obj = dict_req(dict, "lats_rad", "regular_ll")?;
+            let lons_obj = dict_req(dict, "lons_rad", "regular_ll")?;
             let lats_b = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?;
             let lons_b = borrow_1d::<f64>(py, &lons_obj, "lons_rad", "float64")?;
-            let lat_bounds_rad = match dict.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(b) => Some(
-                    borrow_1d::<f64>(py, &b, "lat_bounds_rad", "float64")?
-                        .as_slice()
-                        .to_vec(),
-                ),
-                None => None,
-            };
-            let lon_bounds_rad = match dict.get_item("lon_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(b) => Some(
-                    borrow_1d::<f64>(py, &b, "lon_bounds_rad", "float64")?
-                        .as_slice()
-                        .to_vec(),
-                ),
-                None => None,
-            };
+            let lat_bounds_rad = dict_opt_vec_f64(py, dict, "lat_bounds_rad")?;
+            let lon_bounds_rad = dict_opt_vec_f64(py, dict, "lon_bounds_rad")?;
             Ok(ConservativeGrid::RegularLatLon {
                 lats_rad: lats_b.as_slice().to_vec(),
                 lons_rad: lons_b.as_slice().to_vec(),
@@ -322,49 +367,62 @@ fn cgrid_infer_geometry<'py>(
     let t_la = borrow_2d_c::<f64>(py, t_lat_rad, "t_lat_rad", "float64")?;
     let (ny, nx) = t_la.shape();
     let t_lo = borrow_2d_c_checked::<f64>(py, t_lon_rad, "t_lon_rad", "float64", (ny, nx))?;
-    let u_la = borrow_opt_2d_c_checked::<f64>(py, u_lat_rad, "u_lat_rad", "float64", (ny, nx))?;
-    let u_lo = borrow_opt_2d_c_checked::<f64>(py, u_lon_rad, "u_lon_rad", "float64", (ny, nx))?;
-    let v_la = borrow_opt_2d_c_checked::<f64>(py, v_lat_rad, "v_lat_rad", "float64", (ny, nx))?;
-    let v_lo = borrow_opt_2d_c_checked::<f64>(py, v_lon_rad, "v_lon_rad", "float64", (ny, nx))?;
-    let f_la = borrow_opt_2d_c_checked::<f64>(py, f_lat_rad, "f_lat_rad", "float64", (ny, nx))?;
-    let f_lo = borrow_opt_2d_c_checked::<f64>(py, f_lon_rad, "f_lon_rad", "float64", (ny, nx))?;
-
-    let b_e1t = borrow_opt_2d_c_checked::<f64>(py, e1t, "e1t", "float64", (ny, nx))?;
-    let b_e2t = borrow_opt_2d_c_checked::<f64>(py, e2t, "e2t", "float64", (ny, nx))?;
-    let b_e1u = borrow_opt_2d_c_checked::<f64>(py, e1u, "e1u", "float64", (ny, nx))?;
-    let b_e2u = borrow_opt_2d_c_checked::<f64>(py, e2u, "e2u", "float64", (ny, nx))?;
-    let b_e1v = borrow_opt_2d_c_checked::<f64>(py, e1v, "e1v", "float64", (ny, nx))?;
-    let b_e2v = borrow_opt_2d_c_checked::<f64>(py, e2v, "e2v", "float64", (ny, nx))?;
-    let b_e1f = borrow_opt_2d_c_checked::<f64>(py, e1f, "e1f", "float64", (ny, nx))?;
-    let b_e2f = borrow_opt_2d_c_checked::<f64>(py, e2f, "e2f", "float64", (ny, nx))?;
-
-    let b_tm = borrow_opt_2d_c_checked::<bool>(py, tmask, "tmask", "bool", (ny, nx))?;
-    let b_um = borrow_opt_2d_c_checked::<bool>(py, umask, "umask", "bool", (ny, nx))?;
-    let b_vm = borrow_opt_2d_c_checked::<bool>(py, vmask, "vmask", "bool", (ny, nx))?;
-    let b_fm = borrow_opt_2d_c_checked::<bool>(py, fmask, "fmask", "bool", (ny, nx))?;
+    let [u_la, u_lo, v_la, v_lo, f_la, f_lo, b_e1t, b_e2t, b_e1u, b_e2u, b_e1v, b_e2v, b_e1f, b_e2f] =
+        borrow_opt_2d_batch::<f64, 14>(
+            py,
+            "float64",
+            (ny, nx),
+            [
+                ("u_lat_rad", u_lat_rad),
+                ("u_lon_rad", u_lon_rad),
+                ("v_lat_rad", v_lat_rad),
+                ("v_lon_rad", v_lon_rad),
+                ("f_lat_rad", f_lat_rad),
+                ("f_lon_rad", f_lon_rad),
+                ("e1t", e1t),
+                ("e2t", e2t),
+                ("e1u", e1u),
+                ("e2u", e2u),
+                ("e1v", e1v),
+                ("e2v", e2v),
+                ("e1f", e1f),
+                ("e2f", e2f),
+            ],
+        )?;
+    let [b_tm, b_um, b_vm, b_fm] = borrow_opt_2d_batch::<bool, 4>(
+        py,
+        "bool",
+        (ny, nx),
+        [
+            ("tmask", tmask),
+            ("umask", umask),
+            ("vmask", vmask),
+            ("fmask", fmask),
+        ],
+    )?;
 
     let fold_enum = NorthFold::parse(north_fold).map_err(error_to_py)?;
 
     let s_t_la = t_la.as_slice();
     let s_t_lo = t_lo.as_slice();
-    let s_u_la = u_la.as_ref().map(Buf2D::as_slice);
-    let s_u_lo = u_lo.as_ref().map(Buf2D::as_slice);
-    let s_v_la = v_la.as_ref().map(Buf2D::as_slice);
-    let s_v_lo = v_lo.as_ref().map(Buf2D::as_slice);
-    let s_f_la = f_la.as_ref().map(Buf2D::as_slice);
-    let s_f_lo = f_lo.as_ref().map(Buf2D::as_slice);
-    let s_e1t = b_e1t.as_ref().map(Buf2D::as_slice);
-    let s_e2t = b_e2t.as_ref().map(Buf2D::as_slice);
-    let s_e1u = b_e1u.as_ref().map(Buf2D::as_slice);
-    let s_e2u = b_e2u.as_ref().map(Buf2D::as_slice);
-    let s_e1v = b_e1v.as_ref().map(Buf2D::as_slice);
-    let s_e2v = b_e2v.as_ref().map(Buf2D::as_slice);
-    let s_e1f = b_e1f.as_ref().map(Buf2D::as_slice);
-    let s_e2f = b_e2f.as_ref().map(Buf2D::as_slice);
-    let s_tm = b_tm.as_ref().map(Buf2D::as_slice);
-    let s_um = b_um.as_ref().map(Buf2D::as_slice);
-    let s_vm = b_vm.as_ref().map(Buf2D::as_slice);
-    let s_fm = b_fm.as_ref().map(Buf2D::as_slice);
+    let s_u_la = opt_buf2d_slice(&u_la);
+    let s_u_lo = opt_buf2d_slice(&u_lo);
+    let s_v_la = opt_buf2d_slice(&v_la);
+    let s_v_lo = opt_buf2d_slice(&v_lo);
+    let s_f_la = opt_buf2d_slice(&f_la);
+    let s_f_lo = opt_buf2d_slice(&f_lo);
+    let s_e1t = opt_buf2d_slice(&b_e1t);
+    let s_e2t = opt_buf2d_slice(&b_e2t);
+    let s_e1u = opt_buf2d_slice(&b_e1u);
+    let s_e2u = opt_buf2d_slice(&b_e2u);
+    let s_e1v = opt_buf2d_slice(&b_e1v);
+    let s_e2v = opt_buf2d_slice(&b_e2v);
+    let s_e1f = opt_buf2d_slice(&b_e1f);
+    let s_e2f = opt_buf2d_slice(&b_e2f);
+    let s_tm = opt_buf2d_slice(&b_tm);
+    let s_um = opt_buf2d_slice(&b_um);
+    let s_vm = opt_buf2d_slice(&b_vm);
+    let s_fm = opt_buf2d_slice(&b_fm);
 
     let geom = detach_scoped(py, || {
         rs_infer_cgrid_geometry(
@@ -456,46 +514,22 @@ fn cgrid_divergence<'py>(
     let b_e3t = borrow_opt_e3(py, e3t, &shape, ny, nx, "e3t")?;
 
     let view = CGridView {
-        ny,
-        nx,
-        periodic_x,
-        north_fold: fold,
-        t_lat_rad: &[],
-        t_lon_rad: &[],
-        u_lat_rad: &[],
-        u_lon_rad: &[],
-        v_lat_rad: &[],
-        v_lon_rad: &[],
-        f_lat_rad: &[],
-        f_lon_rad: &[],
         e1t: b_e1t.as_slice(),
         e2t: b_e2t.as_slice(),
-        e1u: &[],
         e2u: b_e2u.as_slice(),
         e1v: b_e1v.as_slice(),
-        e2v: &[],
-        e1f: &[],
-        e2f: &[],
         tmask: b_tm.as_slice(),
         umask: b_um.as_slice(),
         vmask: b_vm.as_slice(),
-        fmask: &[],
+        ..base_cgrid_view(ny, nx, periodic_x, fold)
     };
     let e3u_s = as_e3_slice(&b_e3u, ny, nx);
     let e3v_s = as_e3_slice(&b_e3v, ny, nx);
     let e3t_s = as_e3_slice(&b_e3t, ny, nx);
 
-    let (u_sl, v_sl) = (ub.as_slice(), vb.as_slice());
-    let out = detach_scoped(py, || match (u_sl, v_sl) {
-        (FloatSlice::F32(us), FloatSlice::F32(vs)) => {
-            rs_cgrid_divergence(us, vs, n_outer, &view, e3u_s, e3v_s, e3t_s).map(OwnedFloatVec::F32)
-        }
-        (FloatSlice::F64(us), FloatSlice::F64(vs)) => {
-            rs_cgrid_divergence(us, vs, n_outer, &view, e3u_s, e3v_s, e3t_s).map(OwnedFloatVec::F64)
-        }
-        _ => unreachable!("borrow_uv_float ensures matching dtype"),
-    })
-    .map_err(error_to_py)?;
+    let out = dispatch_float_2vec!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
+        rs_cgrid_divergence(us, vs, n_outer, &view, e3u_s, e3v_s, e3t_s)
+    });
     into_pyarray_float_dyn(py, out, &shape)
 }
 
@@ -537,43 +571,19 @@ fn cgrid_vorticity<'py>(
 
     let (ub, vb, shape, n_outer) = borrow_uv_float(py, u, v, ny, nx)?;
     let view = CGridView {
-        ny,
-        nx,
-        periodic_x,
-        north_fold: fold,
-        t_lat_rad: &[],
-        t_lon_rad: &[],
-        u_lat_rad: &[],
-        u_lon_rad: &[],
-        v_lat_rad: &[],
-        v_lon_rad: &[],
-        f_lat_rad: &[],
-        f_lon_rad: &[],
-        e1t: &[],
-        e2t: &[],
         e1u: b_e1u.as_slice(),
-        e2u: &[],
-        e1v: &[],
         e2v: b_e2v.as_slice(),
         e1f: b_e1f.as_slice(),
         e2f: b_e2f.as_slice(),
-        tmask: &[],
         umask: b_um.as_slice(),
         vmask: b_vm.as_slice(),
         fmask: b_fm.as_slice(),
+        ..base_cgrid_view(ny, nx, periodic_x, fold)
     };
 
-    let (u_sl, v_sl) = (ub.as_slice(), vb.as_slice());
-    let out = detach_scoped(py, || match (u_sl, v_sl) {
-        (FloatSlice::F32(us), FloatSlice::F32(vs)) => {
-            rs_cgrid_vorticity(us, vs, n_outer, &view, slip).map(OwnedFloatVec::F32)
-        }
-        (FloatSlice::F64(us), FloatSlice::F64(vs)) => {
-            rs_cgrid_vorticity(us, vs, n_outer, &view, slip).map(OwnedFloatVec::F64)
-        }
-        _ => unreachable!("borrow_uv_float ensures matching dtype"),
-    })
-    .map_err(error_to_py)?;
+    let out = dispatch_float_2vec!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
+        rs_cgrid_vorticity(us, vs, n_outer, &view, slip)
+    });
     into_pyarray_float_dyn(py, out, &shape)
 }
 
@@ -643,10 +653,17 @@ fn cgrid_to_agrid<'py>(
             ("e2v", e2v),
         ],
     )?;
-    let b_ula = borrow_opt_2d_c_checked::<f64>(py, u_lat_rad, "u_lat_rad", "float64", (ny, nx))?;
-    let b_ulo = borrow_opt_2d_c_checked::<f64>(py, u_lon_rad, "u_lon_rad", "float64", (ny, nx))?;
-    let b_vla = borrow_opt_2d_c_checked::<f64>(py, v_lat_rad, "v_lat_rad", "float64", (ny, nx))?;
-    let b_vlo = borrow_opt_2d_c_checked::<f64>(py, v_lon_rad, "v_lon_rad", "float64", (ny, nx))?;
+    let [b_ula, b_ulo, b_vla, b_vlo] = borrow_opt_2d_batch::<f64, 4>(
+        py,
+        "float64",
+        (ny, nx),
+        [
+            ("u_lat_rad", u_lat_rad),
+            ("u_lon_rad", u_lon_rad),
+            ("v_lat_rad", v_lat_rad),
+            ("v_lon_rad", v_lon_rad),
+        ],
+    )?;
     let [b_tm, b_um, b_vm] = borrow_2d_batch::<bool, 3>(
         py,
         "bool",
@@ -662,37 +679,26 @@ fn cgrid_to_agrid<'py>(
     let b_e3v = borrow_opt_e3(py, e3v, &shape, ny, nx, "e3v")?;
 
     let view = CGridView {
-        ny,
-        nx,
-        periodic_x,
-        north_fold: fold,
         t_lat_rad: b_tla.as_slice(),
         t_lon_rad: b_tlo.as_slice(),
-        u_lat_rad: b_ula.as_ref().map_or(&[][..], Buf2D::as_slice),
-        u_lon_rad: b_ulo.as_ref().map_or(&[][..], Buf2D::as_slice),
-        v_lat_rad: b_vla.as_ref().map_or(&[][..], Buf2D::as_slice),
-        v_lon_rad: b_vlo.as_ref().map_or(&[][..], Buf2D::as_slice),
-        f_lat_rad: &[],
-        f_lon_rad: &[],
-        e1t: &[],
-        e2t: &[],
+        u_lat_rad: opt_buf2d_slice(&b_ula).unwrap_or(&[]),
+        u_lon_rad: opt_buf2d_slice(&b_ulo).unwrap_or(&[]),
+        v_lat_rad: opt_buf2d_slice(&b_vla).unwrap_or(&[]),
+        v_lon_rad: opt_buf2d_slice(&b_vlo).unwrap_or(&[]),
         e1u: b_e1u.as_slice(),
         e2u: b_e2u.as_slice(),
         e1v: b_e1v.as_slice(),
         e2v: b_e2v.as_slice(),
-        e1f: &[],
-        e2f: &[],
         tmask: b_tm.as_slice(),
         umask: b_um.as_slice(),
         vmask: b_vm.as_slice(),
-        fmask: &[],
+        ..base_cgrid_view(ny, nx, periodic_x, fold)
     };
     let e3u_s = as_e3_slice(&b_e3u, ny, nx);
     let e3v_s = as_e3_slice(&b_e3v, ny, nx);
 
-    let (u_sl, v_sl) = (ub.as_slice(), vb.as_slice());
-    let (uo, vo) = detach_scoped(py, || match (u_sl, v_sl) {
-        (FloatSlice::F32(us), FloatSlice::F32(vs)) => rs_cgrid_to_agrid(
+    let (uo, vo) = dispatch_float_2pair!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
+        rs_cgrid_to_agrid(
             us,
             vs,
             n_outer,
@@ -703,22 +709,7 @@ fn cgrid_to_agrid<'py>(
             e3u_s,
             e3v_s,
         )
-        .map(|(uo, vo)| (OwnedFloatVec::F32(uo), OwnedFloatVec::F32(vo))),
-        (FloatSlice::F64(us), FloatSlice::F64(vs)) => rs_cgrid_to_agrid(
-            us,
-            vs,
-            n_outer,
-            &view,
-            wt,
-            cm,
-            rotate_to_geographic,
-            e3u_s,
-            e3v_s,
-        )
-        .map(|(uo, vo)| (OwnedFloatVec::F64(uo), OwnedFloatVec::F64(vo))),
-        _ => unreachable!("borrow_uv_float ensures matching dtype"),
-    })
-    .map_err(error_to_py)?;
+    });
     into_float_pair_tuple(py, uo, vo, &shape)
 }
 
@@ -793,60 +784,24 @@ fn agrid_to_cgrid<'py>(
 
     let (ub, vb, shape, n_outer) = borrow_uv_float(py, u, v, ny, nx)?;
     let view = CGridView {
-        ny,
-        nx,
-        periodic_x,
-        north_fold: fold,
         t_lat_rad: b_tla.as_slice(),
         t_lon_rad: b_tlo.as_slice(),
         u_lat_rad: b_ula.as_slice(),
         u_lon_rad: b_ulo.as_slice(),
         v_lat_rad: b_vla.as_slice(),
         v_lon_rad: b_vlo.as_slice(),
-        f_lat_rad: &[],
-        f_lon_rad: &[],
         e1t: b_e1t.as_slice(),
         e2t: b_e2t.as_slice(),
-        e1u: &[],
-        e2u: &[],
-        e1v: &[],
-        e2v: &[],
-        e1f: &[],
-        e2f: &[],
         tmask: b_tm.as_slice(),
         umask: b_um.as_slice(),
         vmask: b_vm.as_slice(),
-        fmask: &[],
+        ..base_cgrid_view(ny, nx, periodic_x, fold)
     };
 
-    let (u_sl, v_sl) = (ub.as_slice(), vb.as_slice());
-    let (uo, vo) = detach_scoped(py, || match (u_sl, v_sl) {
-        (FloatSlice::F32(us), FloatSlice::F32(vs)) => {
-            rs_agrid_to_cgrid(us, vs, n_outer, &view, geographic, wt, dry_value)
-                .map(|(uo, vo)| (OwnedFloatVec::F32(uo), OwnedFloatVec::F32(vo)))
-        }
-        (FloatSlice::F64(us), FloatSlice::F64(vs)) => {
-            rs_agrid_to_cgrid(us, vs, n_outer, &view, geographic, wt, dry_value)
-                .map(|(uo, vo)| (OwnedFloatVec::F64(uo), OwnedFloatVec::F64(vo)))
-        }
-        _ => unreachable!("borrow_uv_float ensures matching dtype"),
-    })
-    .map_err(error_to_py)?;
+    let (uo, vo) = dispatch_float_2pair!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
+        rs_agrid_to_cgrid(us, vs, n_outer, &view, geographic, wt, dry_value)
+    });
     into_float_pair_tuple(py, uo, vo, &shape)
-}
-
-struct TargetCGridBufs<'py> {
-    ula: Buf2D<'py, f64>,
-    ulo: Buf2D<'py, f64>,
-    vla: Buf2D<'py, f64>,
-    vlo: Buf2D<'py, f64>,
-    fla: Buf2D<'py, f64>,
-    flo: Buf2D<'py, f64>,
-    e1t: Buf2D<'py, f64>,
-    e2t: Buf2D<'py, f64>,
-    tm: Buf2D<'py, bool>,
-    um: Buf2D<'py, bool>,
-    vm: Buf2D<'py, bool>,
 }
 
 /// Flux-conservative / 3D-Cartesian staggered vector remapping (`C -> A` or `C -> C`).
@@ -1017,9 +972,8 @@ fn regrid_cgrid_vector<'py>(
     let twt_enum = StaggerWeighting::parse(target_weighting).map_err(error_to_py)?;
     let t_fold = NorthFold::parse(tgt_north_fold).map_err(error_to_py)?;
 
-    let b_tmask_a = match tgt_mask.filter(|o| !o.is_none()) {
-        Some(obj) => {
-            let b = borrow_nd_c::<bool>(py, obj, "tgt_mask", "bool")?;
+    let b_tmask_a = match borrow_opt_nd_c::<bool>(py, tgt_mask, "tgt_mask", "bool")? {
+        Some(b) => {
             if b.as_slice().len() != n_tgt {
                 return Err(PyValueError::new_err(format!(
                     "target_mask size {} does not match target grid size {n_tgt}",
@@ -1031,14 +985,8 @@ fn regrid_cgrid_vector<'py>(
         None => None,
     };
 
-    let b_tca = tgt_cos_alpha
-        .filter(|o| !o.is_none())
-        .map(|o| borrow_1d::<f64>(py, o, "tgt_cos_alpha", "float64"))
-        .transpose()?;
-    let b_tsa = tgt_sin_alpha
-        .filter(|o| !o.is_none())
-        .map(|o| borrow_1d::<f64>(py, o, "tgt_sin_alpha", "float64"))
-        .transpose()?;
+    let b_tca = extract_opt_1d_f64(py, tgt_cos_alpha, "tgt_cos_alpha")?;
+    let b_tsa = extract_opt_1d_f64(py, tgt_sin_alpha, "tgt_sin_alpha")?;
     if b_tca.is_some() != b_tsa.is_some() {
         return Err(PyValueError::new_err(
             "tgt_cos_alpha and tgt_sin_alpha must both be provided or both None",
@@ -1058,52 +1006,56 @@ fn regrid_cgrid_vector<'py>(
     };
 
     let tgt_cg_bufs = if tk_norm == "cgrid" {
-        Some(TargetCGridBufs {
-            ula: borrow_cgrid_req::<f64>(py, tgt_u_lat_rad, "float64", "tgt_u_lat_rad", (ty, tx))?,
-            ulo: borrow_cgrid_req::<f64>(py, tgt_u_lon_rad, "float64", "tgt_u_lon_rad", (ty, tx))?,
-            vla: borrow_cgrid_req::<f64>(py, tgt_v_lat_rad, "float64", "tgt_v_lat_rad", (ty, tx))?,
-            vlo: borrow_cgrid_req::<f64>(py, tgt_v_lon_rad, "float64", "tgt_v_lon_rad", (ty, tx))?,
-            fla: borrow_cgrid_req::<f64>(py, tgt_f_lat_rad, "float64", "tgt_f_lat_rad", (ty, tx))?,
-            flo: borrow_cgrid_req::<f64>(py, tgt_f_lon_rad, "float64", "tgt_f_lon_rad", (ty, tx))?,
-            e1t: borrow_cgrid_req::<f64>(py, tgt_e1t, "float64", "tgt_e1t", (ty, tx))?,
-            e2t: borrow_cgrid_req::<f64>(py, tgt_e2t, "float64", "tgt_e2t", (ty, tx))?,
-            tm: borrow_cgrid_req::<bool>(py, tgt_tmask, "bool", "tgt_tmask", (ty, tx))?,
-            um: borrow_cgrid_req::<bool>(py, tgt_umask, "bool", "tgt_umask", (ty, tx))?,
-            vm: borrow_cgrid_req::<bool>(py, tgt_vmask, "bool", "tgt_vmask", (ty, tx))?,
-        })
+        let f64_bufs = borrow_cgrid_req_batch::<f64, 8>(
+            py,
+            "float64",
+            (ty, tx),
+            [
+                ("tgt_u_lat_rad", tgt_u_lat_rad),
+                ("tgt_u_lon_rad", tgt_u_lon_rad),
+                ("tgt_v_lat_rad", tgt_v_lat_rad),
+                ("tgt_v_lon_rad", tgt_v_lon_rad),
+                ("tgt_f_lat_rad", tgt_f_lat_rad),
+                ("tgt_f_lon_rad", tgt_f_lon_rad),
+                ("tgt_e1t", tgt_e1t),
+                ("tgt_e2t", tgt_e2t),
+            ],
+        )?;
+        let mask_bufs = borrow_cgrid_req_batch::<bool, 3>(
+            py,
+            "bool",
+            (ty, tx),
+            [
+                ("tgt_tmask", tgt_tmask),
+                ("tgt_umask", tgt_umask),
+                ("tgt_vmask", tgt_vmask),
+            ],
+        )?;
+        Some((f64_bufs, mask_bufs))
     } else {
         None
     };
 
     let tgt_target = match tk_norm.as_str() {
         "cgrid" => {
-            let tg = tgt_cg_bufs.as_ref().unwrap();
+            let ([t_ula, t_ulo, t_vla, t_vlo, t_fla, t_flo, t_e1t, t_e2t], [t_tm, t_um, t_vm]) =
+                tgt_cg_bufs.as_ref().unwrap();
             CGridTarget::CGrid {
                 grid: CGridView {
-                    ny: ty,
-                    nx: tx,
-                    periodic_x: tgt_periodic_x,
-                    north_fold: t_fold,
                     t_lat_rad: t_la_1d.as_slice(),
                     t_lon_rad: t_lo_1d.as_slice(),
-                    u_lat_rad: tg.ula.as_slice(),
-                    u_lon_rad: tg.ulo.as_slice(),
-                    v_lat_rad: tg.vla.as_slice(),
-                    v_lon_rad: tg.vlo.as_slice(),
-                    f_lat_rad: tg.fla.as_slice(),
-                    f_lon_rad: tg.flo.as_slice(),
-                    e1t: tg.e1t.as_slice(),
-                    e2t: tg.e2t.as_slice(),
-                    e1u: &[],
-                    e2u: &[],
-                    e1v: &[],
-                    e2v: &[],
-                    e1f: &[],
-                    e2f: &[],
-                    tmask: tg.tm.as_slice(),
-                    umask: tg.um.as_slice(),
-                    vmask: tg.vm.as_slice(),
-                    fmask: &[],
+                    u_lat_rad: t_ula.as_slice(),
+                    u_lon_rad: t_ulo.as_slice(),
+                    v_lat_rad: t_vla.as_slice(),
+                    v_lon_rad: t_vlo.as_slice(),
+                    f_lat_rad: t_fla.as_slice(),
+                    f_lon_rad: t_flo.as_slice(),
+                    e1t: t_e1t.as_slice(),
+                    e2t: t_e2t.as_slice(),
+                    tmask: t_tm.as_slice(),
+                    umask: t_um.as_slice(),
+                    vmask: t_vm.as_slice(),
+                    ..base_cgrid_view(ty, tx, tgt_periodic_x, t_fold)
                 },
                 weighting: twt_enum,
                 dry_value,
@@ -1147,10 +1099,6 @@ fn regrid_cgrid_vector<'py>(
     };
 
     let src_view = CGridView {
-        ny: sy,
-        nx: sx,
-        periodic_x: src_periodic_x,
-        north_fold: s_fold,
         t_lat_rad: s_tla.as_slice(),
         t_lon_rad: s_tlo.as_slice(),
         u_lat_rad: s_ula.as_slice(),
@@ -1165,12 +1113,10 @@ fn regrid_cgrid_vector<'py>(
         e2u: s_e2u.as_slice(),
         e1v: s_e1v.as_slice(),
         e2v: s_e2v.as_slice(),
-        e1f: &[],
-        e2f: &[],
         tmask: s_tm.as_slice(),
         umask: s_um.as_slice(),
         vmask: s_vm.as_slice(),
-        fmask: &[],
+        ..base_cgrid_view(sy, sx, src_periodic_x, s_fold)
     };
 
     let tgt_mask_s = b_tmask_a.as_ref().map(BufND::as_slice);
@@ -1180,9 +1126,8 @@ fn regrid_cgrid_vector<'py>(
     let e3u_s = as_e3_slice(&b_e3u, sy, sx);
     let e3v_s = as_e3_slice(&b_e3v, sy, sx);
 
-    let (u_sl, v_sl) = (ub.as_slice(), vb.as_slice());
-    let (uo, vo) = detach_scoped(py, || match (u_sl, v_sl) {
-        (FloatSlice::F32(us), FloatSlice::F32(vs)) => rs_regrid_cgrid_vector(
+    let (uo, vo) = dispatch_float_2pair!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
+        rs_regrid_cgrid_vector(
             us,
             vs,
             n_outer,
@@ -1196,25 +1141,7 @@ fn regrid_cgrid_vector<'py>(
             e3v_s,
             tgt_mask_s,
         )
-        .map(|(uo, vo)| (OwnedFloatVec::F32(uo), OwnedFloatVec::F32(vo))),
-        (FloatSlice::F64(us), FloatSlice::F64(vs)) => rs_regrid_cgrid_vector(
-            us,
-            vs,
-            n_outer,
-            &src_view,
-            &tgt_target,
-            method_enum,
-            miss_enum,
-            wt_enum,
-            cm_enum,
-            e3u_s,
-            e3v_s,
-            tgt_mask_s,
-        )
-        .map(|(uo, vo)| (OwnedFloatVec::F64(uo), OwnedFloatVec::F64(vo))),
-        _ => unreachable!("borrow_uv_float ensures matching dtype"),
-    })
-    .map_err(error_to_py)?;
+    });
 
     let mut out_shape = in_shape[..in_shape.len() - 2].to_vec();
     out_shape.extend_from_slice(&tgt_shape);

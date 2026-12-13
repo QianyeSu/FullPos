@@ -11,7 +11,6 @@
 //! - Python GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled kernels.
 //! - Zero-copy NumPy output transfer (`ArrayD::from_shape_vec(...).into_pyarray(py)`).
 
-use fullpos_core::FullposFloat;
 use fullpos_vertical::ocean::{StridedLayout, SurfaceLayout};
 use fullpos_vertical::weather::{
     diagnose_cloud_base_hybrid, diagnose_cloud_base_hybrid_with_constants,
@@ -30,9 +29,9 @@ use pyo3::prelude::*;
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_1d, borrow_nd_c as ffi_borrow_nd_c, extract_mapping_items, extract_opt_f64,
-    into_pyarray_dyn, is_auto_str, is_f32_ndarray, normalize_axis as ffi_normalize_axis,
-    unknown_key_err, value_err, Buf1D, BufND,
+    borrow_1d, borrow_nd_c, borrow_opt_nd_c, dispatch_f32_f64, extract_mapping_items,
+    extract_opt_f64, into_pyarray_dyn, is_auto_str, is_f32_ndarray, normalize_axis,
+    unknown_key_err, value_err, Buf1D, BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -63,81 +62,48 @@ pub(crate) fn ptype_thresholds_from_opt(
     }
     let items = extract_mapping_items(py, val, "PtypeThresholds")?;
     let mut pt = def;
+    macro_rules! set_threshold_fields {
+        ($key:expr, $val:expr, $pt:expr, $def:expr, [$($field:ident),+ $(,)?]) => {
+            match $key {
+                $(
+                    stringify!($field) => {
+                        $pt.$field = extract_opt_f64(Some($val), stringify!($field))?
+                            .unwrap_or($def.$field);
+                    }
+                )+
+                other => {
+                    return Err(unknown_key_err(
+                        "PtypeThresholds",
+                        other,
+                        &PTYPE_THRESHOLDS_FIELDS,
+                    ));
+                }
+            }
+        };
+    }
+
     for (k, v) in items {
-        match k.as_str() {
-            "t_melt" => pt.t_melt = extract_opt_f64(Some(&v), "t_melt")?.unwrap_or(def.t_melt),
-            "pa_complete_melt" => {
-                pt.pa_complete_melt =
-                    extract_opt_f64(Some(&v), "pa_complete_melt")?.unwrap_or(def.pa_complete_melt);
-            }
-            "t_warm_complete_offset" => {
-                pt.t_warm_complete_offset = extract_opt_f64(Some(&v), "t_warm_complete_offset")?
-                    .unwrap_or(def.t_warm_complete_offset);
-            }
-            "na_refreeze_base" => {
-                pt.na_refreeze_base =
-                    extract_opt_f64(Some(&v), "na_refreeze_base")?.unwrap_or(def.na_refreeze_base);
-            }
-            "na_refreeze_slope" => {
-                pt.na_refreeze_slope = extract_opt_f64(Some(&v), "na_refreeze_slope")?
-                    .unwrap_or(def.na_refreeze_slope);
-            }
-            "pa_weak_nose_min" => {
-                pt.pa_weak_nose_min =
-                    extract_opt_f64(Some(&v), "pa_weak_nose_min")?.unwrap_or(def.pa_weak_nose_min);
-            }
-            "pa_weak_nose_frzr" => {
-                pt.pa_weak_nose_frzr = extract_opt_f64(Some(&v), "pa_weak_nose_frzr")?
-                    .unwrap_or(def.pa_weak_nose_frzr);
-            }
-            "na_weak_nose_pellets" => {
-                pt.na_weak_nose_pellets = extract_opt_f64(Some(&v), "na_weak_nose_pellets")?
-                    .unwrap_or(def.na_weak_nose_pellets);
-            }
-            "t_sfc_rain_offset" => {
-                pt.t_sfc_rain_offset = extract_opt_f64(Some(&v), "t_sfc_rain_offset")?
-                    .unwrap_or(def.t_sfc_rain_offset);
-            }
-            "t_sfc_sleet_offset" => {
-                pt.t_sfc_sleet_offset = extract_opt_f64(Some(&v), "t_sfc_sleet_offset")?
-                    .unwrap_or(def.t_sfc_sleet_offset);
-            }
-            _ => {
-                return Err(unknown_key_err(
-                    "PtypeThresholds",
-                    &k,
-                    &PTYPE_THRESHOLDS_FIELDS,
-                ));
-            }
-        }
+        set_threshold_fields!(
+            k.as_str(),
+            &v,
+            pt,
+            def,
+            [
+                t_melt,
+                pa_complete_melt,
+                t_warm_complete_offset,
+                na_refreeze_base,
+                na_refreeze_slope,
+                pa_weak_nose_min,
+                pa_weak_nose_frzr,
+                na_weak_nose_pellets,
+                t_sfc_rain_offset,
+                t_sfc_sleet_offset,
+            ]
+        );
     }
     pt.validate().map_err(error_to_py)?;
     Ok(pt)
-}
-
-type BorrowedNdC<'py, T> = BufND<'py, T>;
-
-#[inline]
-fn borrow_1d_f64<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-) -> PyResult<Buf1D<'py, f64>> {
-    borrow_1d::<f64>(py, obj, name, "float64")
-}
-
-#[inline]
-fn borrow_nd_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<BufND<'py, T>> {
-    ffi_borrow_nd_c(py, obj, "array", dtype_name)
-}
-
-#[inline]
-fn normalize_axis(axis: isize, ndim: usize) -> PyResult<usize> {
-    ffi_normalize_axis(axis, ndim, "vertical diagnostic")
 }
 
 #[inline]
@@ -145,8 +111,106 @@ fn prod(dims: &[usize]) -> usize {
     dims.iter().copied().product::<usize>()
 }
 
+struct VerticalAxes<'a> {
+    leading: &'a [usize],
+    nlev: usize,
+    trailing: &'a [usize],
+    n_outer: usize,
+    n_inner: usize,
+    out_shape: Vec<usize>,
+}
+
+impl<'a> VerticalAxes<'a> {
+    fn from_shape(shape: &'a [usize], axis: isize) -> PyResult<Self> {
+        let ax = normalize_axis(axis, shape.len(), "vertical diagnostic")?;
+        let leading = &shape[..ax];
+        let nlev = shape[ax];
+        let trailing = &shape[ax + 1..];
+        let mut out_shape = Vec::with_capacity(shape.len() - 1);
+        out_shape.extend_from_slice(leading);
+        out_shape.extend_from_slice(trailing);
+        Ok(Self {
+            leading,
+            nlev,
+            trailing,
+            n_outer: prod(leading),
+            n_inner: prod(trailing),
+            out_shape,
+        })
+    }
+
+    fn strided<'b, T: Element + Copy>(
+        &self,
+        buf: &'b BufND<'_, T>,
+        name: &str,
+    ) -> PyResult<StridedLayout<'b, T>> {
+        classify_strided(buf, self.leading, self.nlev, self.trailing, name)
+    }
+
+    fn surface<'b, T: Element + Copy>(
+        &self,
+        buf: &'b BufND<'_, T>,
+        name: &str,
+    ) -> PyResult<SurfaceLayout<'b, T>> {
+        classify_surface(buf, self.leading, self.trailing, name)
+    }
+
+    fn opt_strided<'b, T: Element + Copy>(
+        &self,
+        buf: &'b Option<BufND<'_, T>>,
+        name: &str,
+    ) -> PyResult<Option<StridedLayout<'b, T>>> {
+        buf.as_ref().map(|b| self.strided(b, name)).transpose()
+    }
+
+    fn opt_surface<'b, T: Element + Copy>(
+        &self,
+        buf: &'b Option<BufND<'_, T>>,
+        name: &str,
+    ) -> PyResult<Option<SurfaceLayout<'b, T>>> {
+        buf.as_ref().map(|b| self.surface(b, name)).transpose()
+    }
+}
+
+struct HybridInputs<'py, T: Element> {
+    ak: Buf1D<'py, f64>,
+    bk: Buf1D<'py, f64>,
+    sp: BufND<'py, T>,
+}
+
+fn borrow_hybrid_inputs<'py, T: FfiFloat>(
+    py: Python<'py>,
+    ak_obj: &Bound<'py, PyAny>,
+    bk_obj: &Bound<'py, PyAny>,
+    sp_obj: &Bound<'py, PyAny>,
+) -> PyResult<HybridInputs<'py, T>> {
+    Ok(HybridInputs {
+        ak: borrow_1d::<f64>(py, ak_obj, "ak", "float64")?,
+        bk: borrow_1d::<f64>(py, bk_obj, "bk", "float64")?,
+        sp: borrow_nd_c::<T>(py, sp_obj, "array", T::DTYPE_NAME)?,
+    })
+}
+
+fn borrow_opt_matching<'py, T: FfiFloat>(
+    py: Python<'py>,
+    arg: Option<&Bound<'py, PyAny>>,
+    shape: &[usize],
+    name: &str,
+) -> PyResult<Option<BufND<'py, T>>> {
+    let Some(b) = borrow_opt_nd_c::<T>(py, arg, "array", T::DTYPE_NAME)? else {
+        return Ok(None);
+    };
+    if b.shape() != shape {
+        return Err(PyValueError::new_err(format!(
+            "{name} shape {:?} must match u10 shape {shape:?}",
+            b.shape()
+        )));
+    }
+    Ok(Some(b))
+}
+
 fn classify_strided<'a, T: Element + Copy>(
-    buf: &'a BorrowedNdC<'_, T>,
+    buf: &'a BufND<'_, T>,
     leading: &[usize],
     nlev_expected: usize,
     trailing: &[usize],
@@ -178,7 +242,7 @@ fn classify_strided<'a, T: Element + Copy>(
 }
 
 fn classify_surface<'a, T: Element + Copy>(
-    buf: &'a BorrowedNdC<'_, T>,
+    buf: &'a BufND<'_, T>,
     leading: &[usize],
     trailing: &[usize],
     name: &str,
@@ -268,7 +332,7 @@ fn diagnose_freezing_level<'py>(
     let use_f32 = is_f32_ndarray(py, temperature);
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         temperature: &Bound<'py, PyAny>,
         pressure: Option<&Bound<'py, PyAny>>,
@@ -283,45 +347,20 @@ fn diagnose_freezing_level<'py>(
         c_mode: FreezingCrossingMode,
         s_mode: SubfreezingMode,
         tc_opt: Option<ThermodynamicConstants>,
-        dtype_name: &str,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-        let t_buf = borrow_nd_c::<T>(py, temperature, dtype_name)?;
-        let t_shape = t_buf.shape();
-        let ax = normalize_axis(axis, t_shape.len())?;
-        let leading = &t_shape[..ax];
-        let nlev = t_shape[ax];
-        let trailing = &t_shape[ax + 1..];
-        let n_outer = prod(leading);
-        let n_inner = prod(trailing);
+        let t_buf = borrow_nd_c::<T>(py, temperature, "array", T::DTYPE_NAME)?;
+        let axes = VerticalAxes::from_shape(t_buf.shape(), axis)?;
 
-        let mut out_shape = Vec::with_capacity(t_shape.len() - 1);
-        out_shape.extend_from_slice(leading);
-        out_shape.extend_from_slice(trailing);
-
-        let q_buf = specific_humidity
-            .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-            .transpose()?;
-        let q_layout = q_buf
-            .as_ref()
-            .map(|b| classify_strided(b, leading, nlev, trailing, "specific_humidity"))
-            .transpose()?;
-        let zs_buf = z_sfc
-            .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-            .transpose()?;
-        let zs_layout = zs_buf
-            .as_ref()
-            .map(|b| classify_surface(b, leading, trailing, "z_sfc"))
-            .transpose()?;
-
+        let q_buf = borrow_opt_nd_c::<T>(py, specific_humidity, "array", T::DTYPE_NAME)?;
+        let q_layout = axes.opt_strided(&q_buf, "specific_humidity")?;
+        let zs_buf = borrow_opt_nd_c::<T>(py, z_sfc, "array", T::DTYPE_NAME)?;
+        let zs_layout = axes.opt_surface(&zs_buf, "z_sfc")?;
         let t_layout = StridedLayout::Full3D(t_buf.as_slice());
 
         let res = if let (Some(ak_obj), Some(bk_obj), Some(sp_obj)) = (ak, bk, surface_pressure) {
-            let ak_b = borrow_1d_f64(py, ak_obj, "ak")?;
-            let bk_b = borrow_1d_f64(py, bk_obj, "bk")?;
-            let sp_b = borrow_nd_c::<T>(py, sp_obj, dtype_name)?;
-            let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
-            let ak_s = ak_b.as_slice();
-            let bk_s = bk_b.as_slice();
+            let hyb = borrow_hybrid_inputs::<T>(py, ak_obj, bk_obj, sp_obj)?;
+            let sp_layout = axes.surface(&hyb.sp, "surface_pressure")?;
+            let (ak_s, bk_s) = (hyb.ak.as_slice(), hyb.bk.as_slice());
             detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_freezing_level_hybrid_with_constants(
                     t_layout,
@@ -330,9 +369,9 @@ fn diagnose_freezing_level<'py>(
                     bk_s,
                     sp_layout,
                     zs_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     target_temp,
                     c_mode,
                     s_mode,
@@ -345,9 +384,9 @@ fn diagnose_freezing_level<'py>(
                     bk_s,
                     sp_layout,
                     zs_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     target_temp,
                     c_mode,
                     s_mode,
@@ -355,15 +394,10 @@ fn diagnose_freezing_level<'py>(
             })
             .map_err(error_to_py)?
         } else if let Some(p_obj) = pressure {
-            let p_b = borrow_nd_c::<T>(py, p_obj, dtype_name)?;
-            let p_layout = classify_strided(&p_b, leading, nlev, trailing, "pressure")?;
-            let gh_b = geopotential_height
-                .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-                .transpose()?;
-            let gh_layout = gh_b
-                .as_ref()
-                .map(|b| classify_strided(b, leading, nlev, trailing, "geopotential_height"))
-                .transpose()?;
+            let p_b = borrow_nd_c::<T>(py, p_obj, "array", T::DTYPE_NAME)?;
+            let p_layout = axes.strided(&p_b, "pressure")?;
+            let gh_b = borrow_opt_nd_c::<T>(py, geopotential_height, "array", T::DTYPE_NAME)?;
+            let gh_layout = axes.opt_strided(&gh_b, "geopotential_height")?;
             detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_freezing_level_pressure_with_constants(
                     t_layout,
@@ -371,9 +405,9 @@ fn diagnose_freezing_level<'py>(
                     gh_layout,
                     q_layout,
                     zs_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     target_temp,
                     c_mode,
                     s_mode,
@@ -385,9 +419,9 @@ fn diagnose_freezing_level<'py>(
                     gh_layout,
                     q_layout,
                     zs_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     target_temp,
                     c_mode,
                     s_mode,
@@ -401,14 +435,16 @@ fn diagnose_freezing_level<'py>(
         };
 
         Ok((
-            into_pyarray_dyn(py, res.height, &out_shape)?,
-            into_pyarray_dyn(py, res.height_above_orography, &out_shape)?,
-            into_pyarray_dyn(py, res.pressure, &out_shape)?,
+            into_pyarray_dyn(py, res.height, &axes.out_shape)?,
+            into_pyarray_dyn(py, res.height_above_orography, &axes.out_shape)?,
+            into_pyarray_dyn(py, res.pressure, &axes.out_shape)?,
         ))
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             temperature,
             pressure,
@@ -423,27 +459,8 @@ fn diagnose_freezing_level<'py>(
             c_mode,
             s_mode,
             tc_opt,
-            "float32",
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            temperature,
-            pressure,
-            geopotential_height,
-            specific_humidity,
-            ak,
-            bk,
-            surface_pressure,
-            z_sfc,
-            axis,
-            target_temp,
-            c_mode,
-            s_mode,
-            tc_opt,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Diagnose 10 m wind gust [m s-1] (`FPGUST` / `FG10`).
@@ -504,7 +521,7 @@ fn diagnose_wind_gust<'py>(
     let use_f32 = is_f32_ndarray(py, u10);
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         u10: &Bound<'py, PyAny>,
         v10: Option<&Bound<'py, PyAny>>,
@@ -526,51 +543,31 @@ fn diagnose_wind_gust<'py>(
         conv_precip_scale: f64,
         tc_opt: Option<ThermodynamicConstants>,
         von_karman: f64,
-        dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let u_b = borrow_nd_c::<T>(py, u10, dtype_name)?;
+        let u_b = borrow_nd_c::<T>(py, u10, "array", T::DTYPE_NAME)?;
         let shape = u_b.shape().to_vec();
-        let opt = |arg: Option<&Bound<'py, PyAny>>,
-                   name: &str|
-         -> PyResult<Option<BorrowedNdC<'py, T>>> {
-            let Some(o) = arg else {
-                return Ok(None);
-            };
-            let b = borrow_nd_c::<T>(py, o, dtype_name)?;
-            if b.shape() != shape.as_slice() {
-                return Err(PyValueError::new_err(format!(
-                    "{name} shape {:?} must match u10 shape {:?}",
-                    b.shape(),
-                    shape
-                )));
-            }
-            Ok(Some(b))
-        };
-
-        let v10_b = opt(v10, "v10")?;
-        let ust_b = opt(u_star, "u_star")?;
-        let z0_b = opt(roughness_length, "roughness_length")?;
-        let ob_b = opt(obukhov_length, "obukhov_length")?;
-        let t2_b = opt(t2m, "t2m")?;
-        let ts_b = opt(t_skin, "t_skin")?;
-        let u8_b = opt(u850, "u850")?;
-        let v8_b = opt(v850, "v850")?;
-        let u9_b = opt(u950, "u950")?;
-        let v9_b = opt(v950, "v950")?;
-        let cp_b = opt(convective_precip, "convective_precip")?;
+        let opt_bufs: [Option<BufND<'py, T>>; 11] = [
+            (v10, "v10"),
+            (u_star, "u_star"),
+            (roughness_length, "roughness_length"),
+            (obukhov_length, "obukhov_length"),
+            (t2m, "t2m"),
+            (t_skin, "t_skin"),
+            (u850, "u850"),
+            (v850, "v850"),
+            (u950, "u950"),
+            (v950, "v950"),
+            (convective_precip, "convective_precip"),
+        ]
+        .into_iter()
+        .map(|(arg, name)| borrow_opt_matching(py, arg, &shape, name))
+        .collect::<PyResult<Vec<_>>>()?
+        .try_into()
+        .unwrap_or_else(|_| unreachable!());
 
         let u_s = u_b.as_slice();
-        let v10_s = v10_b.as_ref().map(|b| b.as_slice());
-        let ust_s = ust_b.as_ref().map(|b| b.as_slice());
-        let z0_s = z0_b.as_ref().map(|b| b.as_slice());
-        let ob_s = ob_b.as_ref().map(|b| b.as_slice());
-        let t2_s = t2_b.as_ref().map(|b| b.as_slice());
-        let ts_s = ts_b.as_ref().map(|b| b.as_slice());
-        let u8_s = u8_b.as_ref().map(|b| b.as_slice());
-        let v8_s = v8_b.as_ref().map(|b| b.as_slice());
-        let u9_s = u9_b.as_ref().map(|b| b.as_slice());
-        let v9_s = v9_b.as_ref().map(|b| b.as_slice());
-        let cp_s = cp_b.as_ref().map(|b| b.as_slice());
+        let [v10_s, ust_s, z0_s, ob_s, t2_s, ts_s, u8_s, v8_s, u9_s, v9_s, cp_s] =
+            opt_bufs.each_ref().map(|b| b.as_ref().map(BufND::as_slice));
 
         let out = detach_scoped(py, || {
             rust_diagnose_wind_gust_with_options(
@@ -600,8 +597,10 @@ fn diagnose_wind_gust<'py>(
         into_pyarray_dyn(py, out, &shape)
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             u10,
             v10,
@@ -623,34 +622,8 @@ fn diagnose_wind_gust<'py>(
             conv_precip_scale,
             tc_opt,
             von_karman,
-            "float32",
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            u10,
-            v10,
-            u_star,
-            roughness_length,
-            obukhov_length,
-            t2m,
-            t_skin,
-            u850,
-            v850,
-            u950,
-            v950,
-            convective_precip,
-            c_ugn,
-            c_conv,
-            pbl_height,
-            default_roughness,
-            conv_precip_threshold,
-            conv_precip_scale,
-            tc_opt,
-            von_karman,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Diagnose OpenIFS `PTYPE` (WMO code-table 4.201) precipitation type (`int32`).
@@ -693,7 +666,7 @@ fn diagnose_precipitation_type<'py>(
     let use_f32 = is_f32_ndarray(py, temperature);
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         temperature: &Bound<'py, PyAny>,
         pressure: Option<&Bound<'py, PyAny>>,
@@ -708,52 +681,22 @@ fn diagnose_precipitation_type<'py>(
         precip_threshold: f64,
         tc_opt: Option<ThermodynamicConstants>,
         thresholds: &PtypeThresholds,
-        dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let t_buf = borrow_nd_c::<T>(py, temperature, dtype_name)?;
-        let t_shape = t_buf.shape();
-        let ax = normalize_axis(axis, t_shape.len())?;
-        let leading = &t_shape[..ax];
-        let nlev = t_shape[ax];
-        let trailing = &t_shape[ax + 1..];
-        let n_outer = prod(leading);
-        let n_inner = prod(trailing);
+        let t_buf = borrow_nd_c::<T>(py, temperature, "array", T::DTYPE_NAME)?;
+        let axes = VerticalAxes::from_shape(t_buf.shape(), axis)?;
 
-        let mut out_shape = Vec::with_capacity(t_shape.len() - 1);
-        out_shape.extend_from_slice(leading);
-        out_shape.extend_from_slice(trailing);
-
-        let q_buf = specific_humidity
-            .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-            .transpose()?;
-        let q_layout = q_buf
-            .as_ref()
-            .map(|b| classify_strided(b, leading, nlev, trailing, "specific_humidity"))
-            .transpose()?;
-        let ts_buf = t_sfc
-            .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-            .transpose()?;
-        let ts_layout = ts_buf
-            .as_ref()
-            .map(|b| classify_surface(b, leading, trailing, "t_sfc"))
-            .transpose()?;
-        let pr_buf = precip
-            .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-            .transpose()?;
-        let pr_layout = pr_buf
-            .as_ref()
-            .map(|b| classify_surface(b, leading, trailing, "precip"))
-            .transpose()?;
-
+        let q_buf = borrow_opt_nd_c::<T>(py, specific_humidity, "array", T::DTYPE_NAME)?;
+        let q_layout = axes.opt_strided(&q_buf, "specific_humidity")?;
+        let ts_buf = borrow_opt_nd_c::<T>(py, t_sfc, "array", T::DTYPE_NAME)?;
+        let ts_layout = axes.opt_surface(&ts_buf, "t_sfc")?;
+        let pr_buf = borrow_opt_nd_c::<T>(py, precip, "array", T::DTYPE_NAME)?;
+        let pr_layout = axes.opt_surface(&pr_buf, "precip")?;
         let t_layout = StridedLayout::Full3D(t_buf.as_slice());
 
         let out = if let (Some(ak_obj), Some(bk_obj), Some(sp_obj)) = (ak, bk, surface_pressure) {
-            let ak_b = borrow_1d_f64(py, ak_obj, "ak")?;
-            let bk_b = borrow_1d_f64(py, bk_obj, "bk")?;
-            let sp_b = borrow_nd_c::<T>(py, sp_obj, dtype_name)?;
-            let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
-            let ak_s = ak_b.as_slice();
-            let bk_s = bk_b.as_slice();
+            let hyb = borrow_hybrid_inputs::<T>(py, ak_obj, bk_obj, sp_obj)?;
+            let sp_layout = axes.surface(&hyb.sp, "surface_pressure")?;
+            let (ak_s, bk_s) = (hyb.ak.as_slice(), hyb.bk.as_slice());
             detach_scoped(py, || {
                 diagnose_precipitation_type_hybrid_with_thresholds(
                     t_layout,
@@ -763,9 +706,9 @@ fn diagnose_precipitation_type<'py>(
                     sp_layout,
                     ts_layout,
                     pr_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     use_wet_bulb,
                     precip_threshold,
                     tc_opt.as_ref(),
@@ -774,8 +717,8 @@ fn diagnose_precipitation_type<'py>(
             })
             .map_err(error_to_py)?
         } else if let Some(p_obj) = pressure {
-            let p_b = borrow_nd_c::<T>(py, p_obj, dtype_name)?;
-            let p_layout = classify_strided(&p_b, leading, nlev, trailing, "pressure")?;
+            let p_b = borrow_nd_c::<T>(py, p_obj, "array", T::DTYPE_NAME)?;
+            let p_layout = axes.strided(&p_b, "pressure")?;
             detach_scoped(py, || {
                 diagnose_precipitation_type_pressure_with_thresholds(
                     t_layout,
@@ -783,9 +726,9 @@ fn diagnose_precipitation_type<'py>(
                     q_layout,
                     ts_layout,
                     pr_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     use_wet_bulb,
                     precip_threshold,
                     tc_opt.as_ref(),
@@ -799,11 +742,13 @@ fn diagnose_precipitation_type<'py>(
             ));
         };
 
-        into_pyarray_dyn(py, out, &out_shape)
+        into_pyarray_dyn(py, out, &axes.out_shape)
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             temperature,
             pressure,
@@ -818,27 +763,8 @@ fn diagnose_precipitation_type<'py>(
             precip_threshold,
             tc_opt,
             &ptype_thresholds,
-            "float32",
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            temperature,
-            pressure,
-            specific_humidity,
-            ak,
-            bk,
-            surface_pressure,
-            t_sfc,
-            precip,
-            axis,
-            use_wet_bulb,
-            precip_threshold,
-            tc_opt,
-            &ptype_thresholds,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Diagnose cloud base and BKN ceiling height [m] (and pressure [Pa] when available).
@@ -890,8 +816,8 @@ fn diagnose_cloud_base<'py>(
     let tc_opt = extract_constants(py, constants)?;
     let use_f32 = is_f32_ndarray(py, cloud_cover);
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         cloud_cover: &Bound<'py, PyAny>,
         pressure: Option<&Bound<'py, PyAny>>,
@@ -908,7 +834,6 @@ fn diagnose_cloud_base<'py>(
         lcl_fallback: bool,
         interpolate: bool,
         tc_opt: Option<ThermodynamicConstants>,
-        dtype_name: &str,
     ) -> PyResult<(
         Bound<'py, PyAny>,
         Bound<'py, PyAny>,
@@ -917,50 +842,21 @@ fn diagnose_cloud_base<'py>(
         Option<Bound<'py, PyAny>>,
         Option<Bound<'py, PyAny>>,
     )> {
-        let cc_buf = borrow_nd_c::<T>(py, cloud_cover, dtype_name)?;
-        let cc_shape = cc_buf.shape();
-        let ax = normalize_axis(axis, cc_shape.len())?;
-        let leading = &cc_shape[..ax];
-        let nlev = cc_shape[ax];
-        let trailing = &cc_shape[ax + 1..];
-        let n_outer = prod(leading);
-        let n_inner = prod(trailing);
+        let cc_buf = borrow_nd_c::<T>(py, cloud_cover, "array", T::DTYPE_NAME)?;
+        let axes = VerticalAxes::from_shape(cc_buf.shape(), axis)?;
 
-        let mut out_shape = Vec::with_capacity(cc_shape.len() - 1);
-        out_shape.extend_from_slice(leading);
-        out_shape.extend_from_slice(trailing);
-
-        let t_buf = temperature
-            .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-            .transpose()?;
-        let t_layout = t_buf
-            .as_ref()
-            .map(|b| classify_strided(b, leading, nlev, trailing, "temperature"))
-            .transpose()?;
-        let q_buf = specific_humidity
-            .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-            .transpose()?;
-        let q_layout = q_buf
-            .as_ref()
-            .map(|b| classify_strided(b, leading, nlev, trailing, "specific_humidity"))
-            .transpose()?;
-        let zs_buf = z_sfc
-            .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-            .transpose()?;
-        let zs_layout = zs_buf
-            .as_ref()
-            .map(|b| classify_surface(b, leading, trailing, "z_sfc"))
-            .transpose()?;
-
+        let t_buf = borrow_opt_nd_c::<T>(py, temperature, "array", T::DTYPE_NAME)?;
+        let t_layout = axes.opt_strided(&t_buf, "temperature")?;
+        let q_buf = borrow_opt_nd_c::<T>(py, specific_humidity, "array", T::DTYPE_NAME)?;
+        let q_layout = axes.opt_strided(&q_buf, "specific_humidity")?;
+        let zs_buf = borrow_opt_nd_c::<T>(py, z_sfc, "array", T::DTYPE_NAME)?;
+        let zs_layout = axes.opt_surface(&zs_buf, "z_sfc")?;
         let cc_layout = StridedLayout::Full3D(cc_buf.as_slice());
 
         let res = if let (Some(ak_obj), Some(bk_obj), Some(sp_obj)) = (ak, bk, surface_pressure) {
-            let ak_b = borrow_1d_f64(py, ak_obj, "ak")?;
-            let bk_b = borrow_1d_f64(py, bk_obj, "bk")?;
-            let sp_b = borrow_nd_c::<T>(py, sp_obj, dtype_name)?;
-            let sp_layout = classify_surface(&sp_b, leading, trailing, "surface_pressure")?;
-            let ak_s = ak_b.as_slice();
-            let bk_s = bk_b.as_slice();
+            let hyb = borrow_hybrid_inputs::<T>(py, ak_obj, bk_obj, sp_obj)?;
+            let sp_layout = axes.surface(&hyb.sp, "surface_pressure")?;
+            let (ak_s, bk_s) = (hyb.ak.as_slice(), hyb.bk.as_slice());
             detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_cloud_base_hybrid_with_constants(
                     cc_layout,
@@ -970,9 +866,9 @@ fn diagnose_cloud_base<'py>(
                     t_layout,
                     q_layout,
                     zs_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     base_threshold,
                     ceiling_threshold,
                     lcl_fallback,
@@ -987,9 +883,9 @@ fn diagnose_cloud_base<'py>(
                     t_layout,
                     q_layout,
                     zs_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     base_threshold,
                     ceiling_threshold,
                     lcl_fallback,
@@ -998,20 +894,10 @@ fn diagnose_cloud_base<'py>(
             })
             .map_err(error_to_py)?
         } else {
-            let p_b = pressure
-                .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-                .transpose()?;
-            let p_layout = p_b
-                .as_ref()
-                .map(|b| classify_strided(b, leading, nlev, trailing, "pressure"))
-                .transpose()?;
-            let h_b = height
-                .map(|o| borrow_nd_c::<T>(py, o, dtype_name))
-                .transpose()?;
-            let h_layout = h_b
-                .as_ref()
-                .map(|b| classify_strided(b, leading, nlev, trailing, "height"))
-                .transpose()?;
+            let p_b = borrow_opt_nd_c::<T>(py, pressure, "array", T::DTYPE_NAME)?;
+            let p_layout = axes.opt_strided(&p_b, "pressure")?;
+            let h_b = borrow_opt_nd_c::<T>(py, height, "array", T::DTYPE_NAME)?;
+            let h_layout = axes.opt_strided(&h_b, "height")?;
             detach_scoped(py, || match tc_opt.as_ref() {
                 Some(tc) => diagnose_cloud_base_pressure_with_constants(
                     cc_layout,
@@ -1020,9 +906,9 @@ fn diagnose_cloud_base<'py>(
                     t_layout,
                     q_layout,
                     zs_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     base_threshold,
                     ceiling_threshold,
                     lcl_fallback,
@@ -1036,9 +922,9 @@ fn diagnose_cloud_base<'py>(
                     t_layout,
                     q_layout,
                     zs_layout,
-                    n_outer,
-                    nlev,
-                    n_inner,
+                    axes.n_outer,
+                    axes.nlev,
+                    axes.n_inner,
                     base_threshold,
                     ceiling_threshold,
                     lcl_fallback,
@@ -1050,24 +936,26 @@ fn diagnose_cloud_base<'py>(
 
         let pb_py = res
             .cloud_base_pressure
-            .map(|v| into_pyarray_dyn(py, v, &out_shape))
+            .map(|v| into_pyarray_dyn(py, v, &axes.out_shape))
             .transpose()?;
         let pc_py = res
             .ceiling_pressure
-            .map(|v| into_pyarray_dyn(py, v, &out_shape))
+            .map(|v| into_pyarray_dyn(py, v, &axes.out_shape))
             .transpose()?;
         Ok((
-            into_pyarray_dyn(py, res.cloud_base, &out_shape)?,
-            into_pyarray_dyn(py, res.ceiling, &out_shape)?,
-            into_pyarray_dyn(py, res.cloud_base_above_orography, &out_shape)?,
-            into_pyarray_dyn(py, res.ceiling_above_orography, &out_shape)?,
+            into_pyarray_dyn(py, res.cloud_base, &axes.out_shape)?,
+            into_pyarray_dyn(py, res.ceiling, &axes.out_shape)?,
+            into_pyarray_dyn(py, res.cloud_base_above_orography, &axes.out_shape)?,
+            into_pyarray_dyn(py, res.ceiling_above_orography, &axes.out_shape)?,
             pb_py,
             pc_py,
         ))
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             cloud_cover,
             pressure,
@@ -1084,29 +972,8 @@ fn diagnose_cloud_base<'py>(
             lcl_fallback,
             interpolate,
             tc_opt,
-            "float32",
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            cloud_cover,
-            pressure,
-            height,
-            temperature,
-            specific_humidity,
-            ak,
-            bk,
-            surface_pressure,
-            z_sfc,
-            axis,
-            base_threshold,
-            ceiling_threshold,
-            lcl_fallback,
-            interpolate,
-            tc_opt,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Register OpenIFS weather diagnostic bindings into `fullpos._fullpos_rs`.

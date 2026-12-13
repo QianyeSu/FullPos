@@ -8,7 +8,6 @@
 //! - Python GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled ocean kernels.
 //! - Zero-copy NumPy output transfer (`ArrayD::from_shape_vec(...).into_pyarray(py)`).
 
-use fullpos_core::FullposFloat;
 use fullpos_vertical::ocean::{
     ocean_conservative_remap_depth_strided, ocean_potential_density_typed,
     ocean_sigma_to_depth_strided, ocean_vertical_interp_depth_strided,
@@ -21,37 +20,10 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::ffi::{
-    borrow_1d as ffi_borrow_1d, borrow_nd_c as ffi_borrow_nd_c, into_pyarray_dyn, is_f32_ndarray,
-    normalize_axis as ffi_normalize_axis, Buf1D, BufND,
+    borrow_1d, borrow_nd_c, borrow_opt_nd_c, dispatch_f32_f64, into_pyarray_dyn, is_f32_ndarray,
+    normalize_axis, BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
-
-type Borrowed1D<'py, T> = Buf1D<'py, T>;
-type BorrowedNdC<'py, T> = BufND<'py, T>;
-
-#[inline]
-fn borrow_1d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-    name: &str,
-) -> PyResult<Borrowed1D<'py, T>> {
-    ffi_borrow_1d(py, obj, name, dtype_name)
-}
-
-#[inline]
-fn borrow_nd_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<BorrowedNdC<'py, T>> {
-    ffi_borrow_nd_c(py, obj, "array", dtype_name)
-}
-
-#[inline]
-fn normalize_axis(axis: isize, ndim: usize) -> PyResult<usize> {
-    ffi_normalize_axis(axis, ndim, "vertical interpolation")
-}
 
 fn parse_eos(eos: &str) -> PyResult<OceanEos> {
     match eos.trim().to_ascii_lowercase().as_str() {
@@ -102,7 +74,7 @@ fn parse_inversion_mode(mode: &str) -> PyResult<IsopycnalInversionMode> {
 /// Classify a coordinate/field array against `(leading, nlev_expected, trailing)` into
 /// [`StridedLayout`] without copying.
 fn classify_strided_layout<'a, T: Element + Copy>(
-    buf: &'a BorrowedNdC<'_, T>,
+    buf: &'a BufND<'_, T>,
     leading: &[usize],
     nlev_expected: Option<usize>,
     trailing: &[usize],
@@ -161,7 +133,7 @@ fn classify_strided_layout<'a, T: Element + Copy>(
 
 /// Classify a 2D horizontal surface array (`bathymetry` or `ssh`) against `(leading, trailing)`.
 fn classify_surface_layout<'a, T: Element + Copy>(
-    buf: &'a BorrowedNdC<'_, T>,
+    buf: &'a BufND<'_, T>,
     leading: &[usize],
     trailing: &[usize],
     name: &str,
@@ -191,6 +163,28 @@ fn prod(dims: &[usize]) -> usize {
     dims.iter().copied().product::<usize>()
 }
 
+fn split_vertical_axis(
+    shape: &[usize],
+    axis: isize,
+) -> PyResult<(usize, &[usize], usize, &[usize], usize, usize)> {
+    let ax = normalize_axis(axis, shape.len(), "vertical interpolation")?;
+    let leading = &shape[..ax];
+    let nlev = shape[ax];
+    let trailing = &shape[ax + 1..];
+    Ok((ax, leading, nlev, trailing, prod(leading), prod(trailing)))
+}
+
+fn classify_opt_surface<'b, T: Element + Copy>(
+    buf: &'b Option<BufND<'_, T>>,
+    leading: &[usize],
+    trailing: &[usize],
+    name: &str,
+) -> PyResult<Option<SurfaceLayout<'b, T>>> {
+    buf.as_ref()
+        .map(|b| classify_surface_layout(b, leading, trailing, name))
+        .transpose()
+}
+
 // ============================================================================
 // PyO3 Entry Points
 // ============================================================================
@@ -212,7 +206,7 @@ fn ocean_potential_density<'py>(
         && is_f32_ndarray(py, salinity)
         && pressure.is_none_or(|o| is_f32_ndarray(py, o));
 
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         temperature: &Bound<'py, PyAny>,
         salinity: &Bound<'py, PyAny>,
@@ -220,10 +214,9 @@ fn ocean_potential_density<'py>(
         p_ref: f64,
         eos: OceanEos,
         anomaly: bool,
-        dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let t_buf = borrow_nd_c::<T>(py, temperature, dtype_name)?;
-        let s_buf = borrow_nd_c::<T>(py, salinity, dtype_name)?;
+        let t_buf = borrow_nd_c::<T>(py, temperature, "array", T::DTYPE_NAME)?;
+        let s_buf = borrow_nd_c::<T>(py, salinity, "array", T::DTYPE_NAME)?;
         if t_buf.shape() != s_buf.shape() {
             return Err(PyValueError::new_err(format!(
                 "temperature shape {:?} must match salinity shape {:?}",
@@ -231,20 +224,16 @@ fn ocean_potential_density<'py>(
                 s_buf.shape()
             )));
         }
-        let p_buf = match pressure {
-            Some(p_obj) => {
-                let pb = borrow_nd_c::<T>(py, p_obj, dtype_name)?;
-                if pb.shape() != t_buf.shape() {
-                    return Err(PyValueError::new_err(format!(
-                        "pressure shape {:?} must match temperature shape {:?}",
-                        pb.shape(),
-                        t_buf.shape()
-                    )));
-                }
-                Some(pb)
+        let p_buf = borrow_opt_nd_c::<T>(py, pressure, "array", T::DTYPE_NAME)?;
+        if let Some(ref pb) = p_buf {
+            if pb.shape() != t_buf.shape() {
+                return Err(PyValueError::new_err(format!(
+                    "pressure shape {:?} must match temperature shape {:?}",
+                    pb.shape(),
+                    t_buf.shape()
+                )));
             }
-            None => None,
-        };
+        }
         let out_shape = t_buf.shape().to_vec();
         let t_sl = t_buf.as_slice();
         let s_sl = s_buf.as_slice();
@@ -257,29 +246,19 @@ fn ocean_potential_density<'py>(
         into_pyarray_dyn(py, out, &out_shape)
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             temperature,
             salinity,
             pressure,
             p_ref,
             eos_kind,
-            anomaly,
-            "float32",
+            anomaly
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            temperature,
-            salinity,
-            pressure,
-            p_ref,
-            eos_kind,
-            anomaly,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Interpolate ocean fields along depth (`z` / `z*` / precomputed `sigma` depth) columns
@@ -303,7 +282,7 @@ fn ocean_vertical_interp_depth<'py>(
     let use_f32 = is_f32_ndarray(py, values);
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         values: &Bound<'py, PyAny>,
         src_z: &Bound<'py, PyAny>,
@@ -313,36 +292,19 @@ fn ocean_vertical_interp_depth<'py>(
         extrapolate: OceanExtrapolateMode,
         bottom_depth: Option<&Bound<'py, PyAny>>,
         positive_down: Option<bool>,
-        dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let v_buf = borrow_nd_c::<T>(py, values, dtype_name)?;
+        let v_buf = borrow_nd_c::<T>(py, values, "array", T::DTYPE_NAME)?;
         let v_shape = v_buf.shape();
-        let ax = normalize_axis(axis, v_shape.len())?;
-        let leading = &v_shape[..ax];
-        let nlev = v_shape[ax];
-        let trailing = &v_shape[ax + 1..];
-        let n_outer = prod(leading);
-        let n_inner = prod(trailing);
+        let (ax, leading, nlev, trailing, n_outer, n_inner) = split_vertical_axis(v_shape, axis)?;
 
-        let sz_buf = borrow_nd_c::<T>(py, src_z, dtype_name)?;
-        let dz_buf = borrow_nd_c::<T>(py, dst_z, dtype_name)?;
+        let sz_buf = borrow_nd_c::<T>(py, src_z, "array", T::DTYPE_NAME)?;
+        let dz_buf = borrow_nd_c::<T>(py, dst_z, "array", T::DTYPE_NAME)?;
         let (sz_layout, _) =
             classify_strided_layout(&sz_buf, leading, Some(nlev), trailing, "src_z")?;
         let (dz_layout, nout) = classify_strided_layout(&dz_buf, leading, None, trailing, "dst_z")?;
 
-        let bd_buf = match bottom_depth {
-            Some(obj) => Some(borrow_nd_c::<T>(py, obj, dtype_name)?),
-            None => None,
-        };
-        let bd_layout = match bd_buf.as_ref() {
-            Some(b) => Some(classify_surface_layout(
-                b,
-                leading,
-                trailing,
-                "bottom_depth",
-            )?),
-            None => None,
-        };
+        let bd_buf = borrow_opt_nd_c::<T>(py, bottom_depth, "array", T::DTYPE_NAME)?;
+        let bd_layout = classify_opt_surface(&bd_buf, leading, trailing, "bottom_depth")?;
 
         let mut out_shape = v_shape.to_vec();
         out_shape[ax] = nout;
@@ -367,8 +329,10 @@ fn ocean_vertical_interp_depth<'py>(
         into_pyarray_dyn(py, out, &out_shape)
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             values,
             src_z,
@@ -378,22 +342,8 @@ fn ocean_vertical_interp_depth<'py>(
             extrap_mode,
             bottom_depth,
             positive_down,
-            "float32",
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            values,
-            src_z,
-            dst_z,
-            axis,
-            depth_method,
-            extrap_mode,
-            bottom_depth,
-            positive_down,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Conservative layer-thickness remapping over ocean cell interfaces `[z_{k-1/2}, z_{k+1/2}]`.
@@ -410,8 +360,7 @@ fn ocean_conservative_remap_depth<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let use_f32 = is_f32_ndarray(py, values);
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         values: &Bound<'py, PyAny>,
         src_edges: &Bound<'py, PyAny>,
@@ -419,19 +368,13 @@ fn ocean_conservative_remap_depth<'py>(
         axis: isize,
         bottom_depth: Option<&Bound<'py, PyAny>>,
         positive_down: Option<bool>,
-        dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let v_buf = borrow_nd_c::<T>(py, values, dtype_name)?;
+        let v_buf = borrow_nd_c::<T>(py, values, "array", T::DTYPE_NAME)?;
         let v_shape = v_buf.shape();
-        let ax = normalize_axis(axis, v_shape.len())?;
-        let leading = &v_shape[..ax];
-        let nlev = v_shape[ax];
-        let trailing = &v_shape[ax + 1..];
-        let n_outer = prod(leading);
-        let n_inner = prod(trailing);
+        let (ax, leading, nlev, trailing, n_outer, n_inner) = split_vertical_axis(v_shape, axis)?;
 
-        let se_buf = borrow_nd_c::<T>(py, src_edges, dtype_name)?;
-        let de_buf = borrow_nd_c::<T>(py, dst_edges, dtype_name)?;
+        let se_buf = borrow_nd_c::<T>(py, src_edges, "array", T::DTYPE_NAME)?;
+        let de_buf = borrow_nd_c::<T>(py, dst_edges, "array", T::DTYPE_NAME)?;
         let (se_layout, _) =
             classify_strided_layout(&se_buf, leading, Some(nlev + 1), trailing, "src_edges")?;
         let (de_layout, nout_edges) =
@@ -443,19 +386,8 @@ fn ocean_conservative_remap_depth<'py>(
         }
         let nout = nout_edges - 1;
 
-        let bd_buf = match bottom_depth {
-            Some(obj) => Some(borrow_nd_c::<T>(py, obj, dtype_name)?),
-            None => None,
-        };
-        let bd_layout = match bd_buf.as_ref() {
-            Some(b) => Some(classify_surface_layout(
-                b,
-                leading,
-                trailing,
-                "bottom_depth",
-            )?),
-            None => None,
-        };
+        let bd_buf = borrow_opt_nd_c::<T>(py, bottom_depth, "array", T::DTYPE_NAME)?;
+        let bd_layout = classify_opt_surface(&bd_buf, leading, trailing, "bottom_depth")?;
 
         let mut out_shape = v_shape.to_vec();
         out_shape[ax] = nout;
@@ -478,8 +410,10 @@ fn ocean_conservative_remap_depth<'py>(
         into_pyarray_dyn(py, out, &out_shape)
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             values,
             src_edges,
@@ -487,20 +421,8 @@ fn ocean_conservative_remap_depth<'py>(
             axis,
             bottom_depth,
             positive_down,
-            "float32",
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            values,
-            src_edges,
-            dst_edges,
-            axis,
-            bottom_depth,
-            positive_down,
-            "float64",
-        )
-    }
+    )
 }
 
 /// On-the-fly ocean interpolation from depth (`z` / `z*`) to terrain-following (`sigma` / `s`)
@@ -532,7 +454,7 @@ fn ocean_vertical_interp_sigma<'py>(
     let use_f32 = is_f32_ndarray(py, values);
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         values: &Bound<'py, PyAny>,
         src_z: &Bound<'py, PyAny>,
@@ -547,23 +469,17 @@ fn ocean_vertical_interp_sigma<'py>(
         hc: f64,
         vtransform: u8,
         positive_down: Option<bool>,
-        dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let v_buf = borrow_nd_c::<T>(py, values, dtype_name)?;
+        let v_buf = borrow_nd_c::<T>(py, values, "array", T::DTYPE_NAME)?;
         let v_shape = v_buf.shape();
-        let ax = normalize_axis(axis, v_shape.len())?;
-        let leading = &v_shape[..ax];
-        let nlev = v_shape[ax];
-        let trailing = &v_shape[ax + 1..];
-        let n_outer = prod(leading);
-        let n_inner = prod(trailing);
+        let (ax, leading, nlev, trailing, n_outer, n_inner) = split_vertical_axis(v_shape, axis)?;
 
         let expected_sz = if conservative { nlev + 1 } else { nlev };
-        let sz_buf = borrow_nd_c::<T>(py, src_z, dtype_name)?;
+        let sz_buf = borrow_nd_c::<T>(py, src_z, "array", T::DTYPE_NAME)?;
         let (sz_layout, _) =
             classify_strided_layout(&sz_buf, leading, Some(expected_sz), trailing, "src_z")?;
 
-        let s_buf = borrow_1d::<T>(py, s_levels, dtype_name, "s_levels")?;
+        let s_buf = borrow_1d::<T>(py, s_levels, "s_levels", T::DTYPE_NAME)?;
         let s_sl = s_buf.as_slice();
         let nout = if conservative {
             if s_sl.len() < 2 {
@@ -576,22 +492,15 @@ fn ocean_vertical_interp_sigma<'py>(
             s_sl.len()
         };
 
-        let bathy_buf = borrow_nd_c::<T>(py, bathymetry, dtype_name)?;
+        let bathy_buf = borrow_nd_c::<T>(py, bathymetry, "array", T::DTYPE_NAME)?;
         let bathy_layout = classify_surface_layout(&bathy_buf, leading, trailing, "bathymetry")?;
 
-        let ssh_buf = match ssh {
-            Some(obj) => Some(borrow_nd_c::<T>(py, obj, dtype_name)?),
-            None => None,
-        };
-        let ssh_layout = match ssh_buf.as_ref() {
-            Some(b) => Some(classify_surface_layout(b, leading, trailing, "ssh")?),
-            None => None,
-        };
+        let ssh_buf = borrow_opt_nd_c::<T>(py, ssh, "array", T::DTYPE_NAME)?;
+        let ssh_layout = classify_opt_surface(&ssh_buf, leading, trailing, "ssh")?;
 
-        let cs_buf = match cs {
-            Some(obj) => Some(borrow_1d::<T>(py, obj, dtype_name, "cs")?),
-            None => None,
-        };
+        let cs_buf = cs
+            .map(|obj| borrow_1d::<T>(py, obj, "cs", T::DTYPE_NAME))
+            .transpose()?;
         let cs_sl = cs_buf.as_ref().map(|b| b.as_slice());
 
         let mut out_shape = v_shape.to_vec();
@@ -621,8 +530,10 @@ fn ocean_vertical_interp_sigma<'py>(
         into_pyarray_dyn(py, out, &out_shape)
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             values,
             src_z,
@@ -637,27 +548,8 @@ fn ocean_vertical_interp_sigma<'py>(
             hc,
             vtransform,
             positive_down,
-            "float32",
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            values,
-            src_z,
-            s_levels,
-            bathymetry,
-            axis,
-            depth_method,
-            conservative,
-            extrap_mode,
-            ssh,
-            cs,
-            hc,
-            vtransform,
-            positive_down,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Remap ocean tracers (or 1D/ND depth `z`) onto target potential-density (`isopycnal`) surfaces.
@@ -680,7 +572,7 @@ fn ocean_vertical_interp_isopycnal<'py>(
     let use_f32 = is_f32_ndarray(py, values) && is_f32_ndarray(py, density);
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         values: &Bound<'py, PyAny>,
         density: &Bound<'py, PyAny>,
@@ -689,11 +581,10 @@ fn ocean_vertical_interp_isopycnal<'py>(
         method: OceanDepthMethod,
         inversion_mode: IsopycnalInversionMode,
         extrapolate: OceanExtrapolateMode,
-        dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let v_buf = borrow_nd_c::<T>(py, values, dtype_name)?;
-        let d_buf = borrow_nd_c::<T>(py, density, dtype_name)?;
-        let ts_buf = borrow_nd_c::<T>(py, target_sigma, dtype_name)?;
+        let v_buf = borrow_nd_c::<T>(py, values, "array", T::DTYPE_NAME)?;
+        let d_buf = borrow_nd_c::<T>(py, density, "array", T::DTYPE_NAME)?;
+        let ts_buf = borrow_nd_c::<T>(py, target_sigma, "array", T::DTYPE_NAME)?;
 
         // Anchor the full multidimensional shape on whichever of `values` / `density` has higher rank.
         // This allows zero-copy remapping of 1D `deptht(nlev,)` against 3D/4D `density(...)`!
@@ -702,12 +593,8 @@ fn ocean_vertical_interp_isopycnal<'py>(
         } else {
             v_buf.shape()
         };
-        let ax = normalize_axis(axis, base_shape.len())?;
-        let leading = &base_shape[..ax];
-        let nlev = base_shape[ax];
-        let trailing = &base_shape[ax + 1..];
-        let n_outer = prod(leading);
-        let n_inner = prod(trailing);
+        let (ax, leading, nlev, trailing, n_outer, n_inner) =
+            split_vertical_axis(base_shape, axis)?;
 
         let (v_layout, _) =
             classify_strided_layout(&v_buf, leading, Some(nlev), trailing, "values")?;
@@ -737,8 +624,10 @@ fn ocean_vertical_interp_isopycnal<'py>(
         into_pyarray_dyn(py, out, &out_shape)
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             values,
             density,
@@ -747,21 +636,8 @@ fn ocean_vertical_interp_isopycnal<'py>(
             depth_method,
             inv_mode,
             extrap_mode,
-            "float32",
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            values,
-            density,
-            target_sigma,
-            axis,
-            depth_method,
-            inv_mode,
-            extrap_mode,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Compute physical depth array from ROMS / NEMO terrain-following `s_levels` and `bathymetry`.
@@ -782,7 +658,7 @@ fn ocean_sigma_to_depth<'py>(
     let use_f32 = is_f32_ndarray(py, bathymetry) && ssh.is_none_or(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: Element + Copy + FullposFloat>(
+    fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
         s_levels: &Bound<'py, PyAny>,
         bathymetry: &Bound<'py, PyAny>,
@@ -792,35 +668,27 @@ fn ocean_sigma_to_depth<'py>(
         vtransform: u8,
         positive_down: bool,
         axis: isize,
-        dtype_name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let s_buf = borrow_1d::<T>(py, s_levels, dtype_name, "s_levels")?;
-        let bathy_buf = borrow_nd_c::<T>(py, bathymetry, dtype_name)?;
-        let ssh_buf = match ssh {
-            Some(obj) => Some(borrow_nd_c::<T>(py, obj, dtype_name)?),
-            None => None,
-        };
-        let cs_buf = match cs {
-            Some(obj) => Some(borrow_1d::<T>(py, obj, dtype_name, "cs")?),
-            None => None,
-        };
+        let s_buf = borrow_1d::<T>(py, s_levels, "s_levels", T::DTYPE_NAME)?;
+        let bathy_buf = borrow_nd_c::<T>(py, bathymetry, "array", T::DTYPE_NAME)?;
+        let ssh_buf = borrow_opt_nd_c::<T>(py, ssh, "array", T::DTYPE_NAME)?;
+        let cs_buf = cs
+            .map(|obj| borrow_1d::<T>(py, obj, "cs", T::DTYPE_NAME))
+            .transpose()?;
 
         let horiz_shape = match ssh_buf.as_ref() {
             Some(z) if z.shape().len() > bathy_buf.shape().len() => z.shape(),
             _ => bathy_buf.shape(),
         };
         let out_ndim = horiz_shape.len() + 1;
-        let ax = normalize_axis(axis, out_ndim)?;
+        let ax = normalize_axis(axis, out_ndim, "vertical interpolation")?;
         let leading = &horiz_shape[..ax];
         let trailing = &horiz_shape[ax..];
         let n_outer = prod(leading);
         let n_inner = prod(trailing);
 
         let bathy_layout = classify_surface_layout(&bathy_buf, leading, trailing, "bathymetry")?;
-        let ssh_layout = match ssh_buf.as_ref() {
-            Some(b) => Some(classify_surface_layout(b, leading, trailing, "ssh")?),
-            None => None,
-        };
+        let ssh_layout = classify_opt_surface(&ssh_buf, leading, trailing, "ssh")?;
 
         let s_sl = s_buf.as_slice();
         let cs_sl = cs_buf.as_ref().map(|b| b.as_slice());
@@ -847,8 +715,10 @@ fn ocean_sigma_to_depth<'py>(
         into_pyarray_dyn(py, out, &out_shape)
     }
 
-    if use_f32 {
-        run_typed::<f32>(
+    dispatch_f32_f64!(
+        use_f32,
+        run_typed,
+        (
             py,
             s_levels,
             bathymetry,
@@ -858,22 +728,8 @@ fn ocean_sigma_to_depth<'py>(
             vtransform,
             positive_down,
             axis,
-            "float32",
         )
-    } else {
-        run_typed::<f64>(
-            py,
-            s_levels,
-            bathymetry,
-            ssh,
-            cs,
-            hc,
-            vtransform,
-            positive_down,
-            axis,
-            "float64",
-        )
-    }
+    )
 }
 
 /// Register ocean vertical interpolation and density bindings into `fullpos._fullpos_rs`.

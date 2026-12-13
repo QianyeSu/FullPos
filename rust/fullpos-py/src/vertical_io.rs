@@ -9,6 +9,7 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::ffi::FfiFloat;
 pub(crate) use crate::ffi::{
     borrow_1_2_3d as extract_pressures_1_2_3d, borrow_1d as extract_1d,
     borrow_2d_or_3d as extract_values_2d_or_3d, copy_2d_row_major,
@@ -53,6 +54,57 @@ impl BoundBuf<'_> {
     }
 }
 
+#[inline]
+fn finish_bound_0d<'py>(arr0: &Bound<'py, PyArray0<f64>>) -> BoundBuf<'py> {
+    let v = *arr0.readonly().as_array().first().unwrap();
+    BoundBuf::Scalar(v)
+}
+
+#[inline]
+fn finish_bound_1d<'py>(
+    arr1: &Bound<'py, PyArray1<f64>>,
+    n_outer: usize,
+    n_inner: usize,
+    name: &str,
+) -> PyResult<BoundBuf<'py>> {
+    let expected = n_outer * n_inner;
+    if arr1.shape()[0] != expected {
+        return Err(PyValueError::new_err(format!(
+            "{name} length {} does not match ncol ({expected})",
+            arr1.shape()[0]
+        )));
+    }
+    let ro = arr1.readonly();
+    if arr1.is_c_contiguous() && ro.as_slice().is_ok() {
+        Ok(BoundBuf::Borrowed1(ro))
+    } else {
+        Ok(BoundBuf::Owned(ro.as_array().iter().copied().collect()))
+    }
+}
+
+#[inline]
+fn finish_bound_2d<'py>(
+    arr2: &Bound<'py, PyArray2<f64>>,
+    is_3d: bool,
+    n_outer: usize,
+    n_inner: usize,
+    name: &str,
+) -> PyResult<BoundBuf<'py>> {
+    let s = arr2.shape();
+    if !is_3d || s[0] != n_outer || s[1] != n_inner {
+        return Err(PyValueError::new_err(format!(
+            "{name} shape ({}, {}) does not match ({n_outer}, {n_inner})",
+            s[0], s[1]
+        )));
+    }
+    let ro = arr2.readonly();
+    if arr2.is_c_contiguous() && ro.as_slice().is_ok() {
+        Ok(BoundBuf::Borrowed2(ro))
+    } else {
+        Ok(BoundBuf::Owned(copy_2d_row_major(&ro, s[0], s[1])))
+    }
+}
+
 #[inline(never)]
 pub(crate) fn extract_bound_arg<'py>(
     py: Python<'py>,
@@ -69,77 +121,20 @@ pub(crate) fn extract_bound_arg<'py>(
         return Ok(BoundBuf::Scalar(scalar));
     }
     if let Ok(arr0) = val.cast::<PyArray0<f64>>() {
-        let v = *arr0.readonly().as_array().first().unwrap();
-        return Ok(BoundBuf::Scalar(v));
+        return Ok(finish_bound_0d(arr0));
     }
     if let Ok(arr1) = val.cast::<PyArray1<f64>>() {
-        let expected = n_outer * n_inner;
-        if arr1.shape()[0] != expected {
-            return Err(PyValueError::new_err(format!(
-                "{name} length {} does not match ncol ({expected})",
-                arr1.shape()[0]
-            )));
-        }
-        let ro = arr1.readonly();
-        if arr1.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(BoundBuf::Borrowed1(ro));
-        }
-        return Ok(BoundBuf::Owned(ro.as_array().iter().copied().collect()));
+        return finish_bound_1d(arr1, n_outer, n_inner, name);
     }
     if let Ok(arr2) = val.cast::<PyArray2<f64>>() {
-        let s = arr2.shape();
-        if !is_3d || s[0] != n_outer || s[1] != n_inner {
-            return Err(PyValueError::new_err(format!(
-                "{name} shape ({}, {}) does not match ({n_outer}, {n_inner})",
-                s[0], s[1]
-            )));
-        }
-        let ro = arr2.readonly();
-        if arr2.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(BoundBuf::Borrowed2(ro));
-        }
-        return Ok(BoundBuf::Owned(copy_2d_row_major(&ro, s[0], s[1])));
+        return finish_bound_2d(arr2, is_3d, n_outer, n_inner, name);
     }
     let conv = crate::ffi::coerce_contiguous(py, val, "float64", false)?;
     let untyped = conv.cast::<PyUntypedArray>()?;
     match untyped.ndim() {
-        0 => {
-            let arr0 = conv.cast::<PyArray0<f64>>()?;
-            let v = *arr0.readonly().as_array().first().unwrap();
-            Ok(BoundBuf::Scalar(v))
-        }
-        1 => {
-            let arr1 = conv.cast::<PyArray1<f64>>()?;
-            let expected = n_outer * n_inner;
-            if arr1.shape()[0] != expected {
-                return Err(PyValueError::new_err(format!(
-                    "{name} length {} does not match ncol ({expected})",
-                    arr1.shape()[0]
-                )));
-            }
-            let ro = arr1.readonly();
-            if arr1.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok(BoundBuf::Borrowed1(ro))
-            } else {
-                Ok(BoundBuf::Owned(ro.as_array().iter().copied().collect()))
-            }
-        }
-        2 => {
-            let arr2 = conv.cast::<PyArray2<f64>>()?;
-            let s = arr2.shape();
-            if !is_3d || s[0] != n_outer || s[1] != n_inner {
-                return Err(PyValueError::new_err(format!(
-                    "{name} shape ({}, {}) does not match ({n_outer}, {n_inner})",
-                    s[0], s[1]
-                )));
-            }
-            let ro = arr2.readonly();
-            if arr2.is_c_contiguous() && ro.as_slice().is_ok() {
-                Ok(BoundBuf::Borrowed2(ro))
-            } else {
-                Ok(BoundBuf::Owned(copy_2d_row_major(&ro, s[0], s[1])))
-            }
-        }
+        0 => Ok(finish_bound_0d(conv.cast::<PyArray0<f64>>()?)),
+        1 => finish_bound_1d(conv.cast::<PyArray1<f64>>()?, n_outer, n_inner, name),
+        2 => finish_bound_2d(conv.cast::<PyArray2<f64>>()?, is_3d, n_outer, n_inner, name),
         ndim => Err(PyValueError::new_err(format!(
             "{name} must be a scalar, 1D, or 2D array, got {ndim}D"
         ))),
@@ -147,14 +142,11 @@ pub(crate) fn extract_bound_arg<'py>(
 }
 
 #[inline(never)]
-pub(crate) fn extract_ps_required<'py>(
+fn extract_ps_checked<'py>(
     py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
+    ps_obj: &Bound<'py, PyAny>,
     ncol: usize,
 ) -> PyResult<Buf1D<'py, f64>> {
-    let ps_obj = obj.filter(|o| !o.is_none()).ok_or_else(|| {
-        PyValueError::new_err("surface_pressure (ps) is required for hybrid coordinates")
-    })?;
     let buf = extract_1d::<f64>(py, ps_obj, "ps", "float64")?;
     if buf.as_slice().len() != ncol {
         return Err(PyValueError::new_err(format!(
@@ -166,24 +158,26 @@ pub(crate) fn extract_ps_required<'py>(
 }
 
 #[inline(never)]
+pub(crate) fn extract_ps_required<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    ncol: usize,
+) -> PyResult<Buf1D<'py, f64>> {
+    let ps_obj = obj.filter(|o| !o.is_none()).ok_or_else(|| {
+        PyValueError::new_err("surface_pressure (ps) is required for hybrid coordinates")
+    })?;
+    extract_ps_checked(py, ps_obj, ncol)
+}
+
+#[inline(never)]
 pub(crate) fn extract_ps_optional<'py>(
     py: Python<'py>,
     obj: Option<&Bound<'py, PyAny>>,
     ncol: usize,
 ) -> PyResult<Option<Buf1D<'py, f64>>> {
-    match obj.filter(|o| !o.is_none()) {
-        None => Ok(None),
-        Some(ps_obj) => {
-            let buf = extract_1d::<f64>(py, ps_obj, "ps", "float64")?;
-            if buf.as_slice().len() != ncol {
-                return Err(PyValueError::new_err(format!(
-                    "ps length {} must equal ncol ({ncol})",
-                    buf.as_slice().len()
-                )));
-            }
-            Ok(Some(buf))
-        }
-    }
+    obj.filter(|o| !o.is_none())
+        .map(|ps_obj| extract_ps_checked(py, ps_obj, ncol))
+        .transpose()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -302,6 +296,22 @@ pub(crate) enum ExtractedCoord<'py> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn extract_pressure_typed<'py, P: FfiFloat>(
+    py: Python<'py>,
+    p_obj: &Bound<'py, PyAny>,
+    is_3d: bool,
+    n_outer: usize,
+    n_inner: usize,
+    expected_p: usize,
+    pname: &str,
+) -> PyResult<(bool, Buf1Or2Or3D<'py, P>)> {
+    let (pn, po, pl, pi, pb) = extract_pressures_1_2_3d::<P>(py, p_obj, pname, P::DTYPE_NAME)?;
+    let is_1d =
+        validate_nd_pressure_layout(pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, pname)?;
+    Ok((is_1d, pb))
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn extract_vertical_coord<'py>(
     py: Python<'py>,
@@ -344,33 +354,110 @@ pub(crate) fn extract_vertical_coord<'py>(
             let expected_p = nlev + usize::from(!is_full);
             let ps_opt = extract_ps_optional(py, ps, ncol)?;
             if allow_f32_pressure && is_f32_pressures(py, p_obj) {
-                let (pn, po, pl, pi, pb) =
-                    extract_pressures_1_2_3d::<f32>(py, p_obj, pname, "float32")?;
-                let is_1d = validate_nd_pressure_layout(
-                    pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, pname,
+                let (is_1d, p) = extract_pressure_typed::<f32>(
+                    py, p_obj, is_3d, n_outer, n_inner, expected_p, pname,
                 )?;
                 Ok(ExtractedCoord::PressuresF32 {
                     is_full,
                     is_1d,
-                    p: pb,
+                    p,
                     ps: ps_opt,
                 })
             } else {
-                let (pn, po, pl, pi, pb) =
-                    extract_pressures_1_2_3d::<f64>(py, p_obj, pname, "float64")?;
-                let is_1d = validate_nd_pressure_layout(
-                    pn, po, pl, pi, is_3d, n_outer, n_inner, expected_p, pname,
+                let (is_1d, p) = extract_pressure_typed::<f64>(
+                    py, p_obj, is_3d, n_outer, n_inner, expected_p, pname,
                 )?;
                 Ok(ExtractedCoord::PressuresF64 {
                     is_full,
                     is_1d,
-                    p: pb,
+                    p,
                     ps: ps_opt,
                 })
             }
         }
     }
 }
+
+macro_rules! run_coord {
+    ($py:expr, $coord:expr, |$c:ident| $call:expr) => {
+        match $coord {
+            $crate::vertical_io::ExtractedCoord::Hybrid { ak, bk, ps } => {
+                let (ak_s, bk_s, ps_s) = (ak.as_slice(), bk.as_slice(), ps.as_slice());
+                $crate::detach_scoped($py, || {
+                    let $c = fullpos_vertical::VerticalCoord::<f64>::Hybrid {
+                        ak: ak_s,
+                        bk: bk_s,
+                        ps: ps_s,
+                    };
+                    $call
+                })
+                .map_err($crate::error_to_py)
+            }
+            $crate::vertical_io::ExtractedCoord::PressuresF32 {
+                is_full,
+                is_1d,
+                p,
+                ps,
+            } => {
+                let p_s = p.as_slice();
+                let ps_s = ps.as_ref().map($crate::vertical_io::Buf1D::as_slice);
+                $crate::detach_scoped($py, || {
+                    let $c = $crate::vertical_io::build_pressure_coord(*is_full, p_s, *is_1d, ps_s);
+                    $call
+                })
+                .map_err($crate::error_to_py)
+            }
+            $crate::vertical_io::ExtractedCoord::PressuresF64 {
+                is_full,
+                is_1d,
+                p,
+                ps,
+            } => {
+                let p_s = p.as_slice();
+                let ps_s = ps.as_ref().map($crate::vertical_io::Buf1D::as_slice);
+                $crate::detach_scoped($py, || {
+                    let $c = $crate::vertical_io::build_pressure_coord(*is_full, p_s, *is_1d, ps_s);
+                    $call
+                })
+                .map_err($crate::error_to_py)
+            }
+        }
+    };
+    (f64_only, $py:expr, $coord:expr, |$c:ident| $call:expr) => {
+        match $coord {
+            $crate::vertical_io::ExtractedCoord::Hybrid { ak, bk, ps } => {
+                let (ak_s, bk_s, ps_s) = (ak.as_slice(), bk.as_slice(), ps.as_slice());
+                $crate::detach_scoped($py, || {
+                    let $c = fullpos_vertical::VerticalCoord::<f64>::Hybrid {
+                        ak: ak_s,
+                        bk: bk_s,
+                        ps: ps_s,
+                    };
+                    $call
+                })
+                .map_err($crate::error_to_py)
+            }
+            $crate::vertical_io::ExtractedCoord::PressuresF64 {
+                is_full,
+                is_1d,
+                p,
+                ps,
+            } => {
+                let p_s = p.as_slice();
+                let ps_s = ps.as_ref().map($crate::vertical_io::Buf1D::as_slice);
+                $crate::detach_scoped($py, || {
+                    let $c = $crate::vertical_io::build_pressure_coord(*is_full, p_s, *is_1d, ps_s);
+                    $call
+                })
+                .map_err($crate::error_to_py)
+            }
+            $crate::vertical_io::ExtractedCoord::PressuresF32 { .. } => {
+                unreachable!("allow_f32_pressure=false")
+            }
+        }
+    };
+}
+pub(crate) use run_coord;
 
 #[inline]
 pub(crate) fn build_pressure_coord<'a, P: FullposFloat>(

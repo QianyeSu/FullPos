@@ -5,43 +5,22 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use fullpos_core::constants::RA;
-use fullpos_core::{FullposFloat, HealpixGridSpec, HealpixOrder};
+use fullpos_core::{HealpixGridSpec, HealpixOrder};
 use fullpos_horizontal::{
     apply_csr_batch, global_cubed_sphere_conservative_cache, ConservativeGrid, CubedSphereLayout,
     CubedSphereOrConservative, CubedSphereSpec, MissingValueMode,
 };
-use numpy::ndarray::Array1;
-use numpy::{Element, IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::ffi::{
-    borrow_1d as ffi_borrow_1d, borrow_nd_c as ffi_borrow_nd_c, borrow_nonneg_usize_1d,
-    into_c_pyarray3, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, BufND,
+    borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, borrow_opt_nd_c, dispatch_f32_f64,
+    extract_opt_1d_f64, into_c_pyarray3, into_pyarray1, into_pyarray_dyn, is_f32_ndarray,
+    value_err, BufND, FfiFloat,
 };
 use crate::horizontal::parse_missing_value_mode;
 use crate::{detach_scoped, error_to_py};
-
-type BorrowedNdC<'py, T> = BufND<'py, T>;
-
-#[inline]
-fn borrow_1d<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<crate::ffi::Buf1D<'py, T>> {
-    ffi_borrow_1d(py, obj, "array", dtype_name)
-}
-
-#[inline]
-fn borrow_nd_c<'py, T: Element + Copy>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    dtype_name: &str,
-) -> PyResult<BufND<'py, T>> {
-    ffi_borrow_nd_c(py, obj, "values", dtype_name)
-}
 
 fn gauss_weights_cache() -> &'static Mutex<HashMap<usize, Vec<f64>>> {
     static CACHE: OnceLock<Mutex<HashMap<usize, Vec<f64>>>> = OnceLock::new();
@@ -119,7 +98,7 @@ fn parse_cs_or_conservative_grid(
             let nloen_obj = spec
                 .get_item("nloen")?
                 .ok_or_else(|| PyValueError::new_err("gaussian requires 'nloen'"))?;
-            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "float64")?
+            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?
                 .as_slice()
                 .to_vec();
             let nloen = borrow_nonneg_usize_1d(py, &nloen_obj, "nloen", false)?;
@@ -127,10 +106,12 @@ fn parse_cs_or_conservative_grid(
                 Some(v) => v.extract()?,
                 None => 0.0,
             };
-            let lat_bounds_rad = match spec.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => Some(borrow_1d::<f64>(py, &v, "float64")?.as_slice().to_vec()),
-                None => None,
-            };
+            let lat_bounds_rad = extract_opt_1d_f64(
+                py,
+                spec.get_item("lat_bounds_rad")?.as_ref(),
+                "lat_bounds_rad",
+            )?
+            .map(|b| b.as_slice().to_vec());
             if lat_bounds_rad.is_none() {
                 let use_weights: bool = match spec
                     .get_item("use_gaussian_weights")?
@@ -163,20 +144,24 @@ fn parse_cs_or_conservative_grid(
             let lons_obj = spec
                 .get_item("lons_rad")?
                 .ok_or_else(|| PyValueError::new_err("regular_ll requires 'lons_rad'"))?;
-            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "float64")?
+            let lats_rad = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?
                 .as_slice()
                 .to_vec();
-            let lons_rad = borrow_1d::<f64>(py, &lons_obj, "float64")?
+            let lons_rad = borrow_1d::<f64>(py, &lons_obj, "lons_rad", "float64")?
                 .as_slice()
                 .to_vec();
-            let lat_bounds_rad = match spec.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => Some(borrow_1d::<f64>(py, &v, "float64")?.as_slice().to_vec()),
-                None => None,
-            };
-            let lon_bounds_rad = match spec.get_item("lon_bounds_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => Some(borrow_1d::<f64>(py, &v, "float64")?.as_slice().to_vec()),
-                None => None,
-            };
+            let lat_bounds_rad = extract_opt_1d_f64(
+                py,
+                spec.get_item("lat_bounds_rad")?.as_ref(),
+                "lat_bounds_rad",
+            )?
+            .map(|b| b.as_slice().to_vec());
+            let lon_bounds_rad = extract_opt_1d_f64(
+                py,
+                spec.get_item("lon_bounds_rad")?.as_ref(),
+                "lon_bounds_rad",
+            )?
+            .map(|b| b.as_slice().to_vec());
             Ok(CubedSphereOrConservative::Conservative(
                 ConservativeGrid::RegularLatLon {
                     lats_rad,
@@ -206,26 +191,18 @@ fn cubed_sphere_geometry<'py>(
     let geom = detach_scoped(py, move || spec.geometry()).map_err(error_to_py)?;
     let np = n + 1;
     let dict = PyDict::new(py);
-    dict.set_item("lats_deg", into_c_pyarray3(py, geom.lats_deg, 6, n, n)?)?;
-    dict.set_item("lons_deg", into_c_pyarray3(py, geom.lons_deg, 6, n, n)?)?;
-    dict.set_item("lats_rad", into_c_pyarray3(py, geom.lats_rad, 6, n, n)?)?;
-    dict.set_item("lons_rad", into_c_pyarray3(py, geom.lons_rad, 6, n, n)?)?;
-    dict.set_item(
-        "corner_lats_deg",
-        into_c_pyarray3(py, geom.corner_lats_deg, 6, np, np)?,
-    )?;
-    dict.set_item(
-        "corner_lons_deg",
-        into_c_pyarray3(py, geom.corner_lons_deg, 6, np, np)?,
-    )?;
-    dict.set_item(
-        "cell_areas_sr",
-        into_c_pyarray3(py, geom.cell_areas_sr, 6, n, n)?,
-    )?;
-    dict.set_item(
-        "cell_areas_m2",
-        into_c_pyarray3(py, geom.cell_areas_m2, 6, n, n)?,
-    )?;
+    for (key, buf, dim) in [
+        ("lats_deg", geom.lats_deg, n),
+        ("lons_deg", geom.lons_deg, n),
+        ("lats_rad", geom.lats_rad, n),
+        ("lons_rad", geom.lons_rad, n),
+        ("corner_lats_deg", geom.corner_lats_deg, np),
+        ("corner_lons_deg", geom.corner_lons_deg, np),
+        ("cell_areas_sr", geom.cell_areas_sr, n),
+        ("cell_areas_m2", geom.cell_areas_m2, n),
+    ] {
+        dict.set_item(key, into_c_pyarray3(py, buf, 6, dim, dim)?)?;
+    }
     Ok(dict)
 }
 
@@ -257,10 +234,7 @@ fn cubed_sphere_dual_connectivity<'py>(
     let spec = CubedSphereSpec::new(n, layout_enum, earth_radius).map_err(error_to_py)?;
     let (offsets, vertices) =
         detach_scoped(py, move || spec.dual_connectivity()).map_err(error_to_py)?;
-    Ok((
-        PyArray1::from_vec(py, offsets).into_any(),
-        PyArray1::from_vec(py, vertices).into_any(),
-    ))
+    Ok((into_pyarray1(py, offsets), into_pyarray1(py, vertices)))
 }
 
 /// Extract exact conservative CSR buffers `(row_ptr, col_idx, weights, (n_tgt, n_src))`
@@ -283,28 +257,21 @@ fn csr_extract_cubed_sphere_conservative<'py>(
         global_cubed_sphere_conservative_cache().get_or_build(&src, &tgt)
     })
     .map_err(error_to_py)?;
-    let rp = Array1::from_vec(csr.row_ptr.clone())
-        .into_pyarray(py)
-        .into_any();
-    let ci = Array1::from_vec(csr.col_idx.clone())
-        .into_pyarray(py)
-        .into_any();
-    let ws = Array1::from_vec(csr.weights.clone())
-        .into_pyarray(py)
-        .into_any();
+    let rp = into_pyarray1(py, csr.row_ptr.clone());
+    let ci = into_pyarray1(py, csr.col_idx.clone());
+    let ws = into_pyarray1(py, csr.weights.clone());
     Ok((rp, ci, ws, (csr.n_tgt, csr.n_src)))
 }
 
-fn apply_cs_cons_typed<'py, T: Element + FullposFloat>(
+fn apply_cs_cons_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &CubedSphereOrConservative,
     tgt: &CubedSphereOrConservative,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: MissingValueMode,
-    dtype_name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let val_b = borrow_nd_c::<T>(py, values, dtype_name)?;
+    let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let n_src = src.npoints();
     let n_tgt = tgt.npoints();
     let shape = val_b.shape().to_vec();
@@ -312,37 +279,33 @@ fn apply_cs_cons_typed<'py, T: Element + FullposFloat>(
         [ns] if *ns == n_src => (1, vec![n_tgt]),
         [nf, ns] if *ns == n_src => (*nf, vec![*nf, n_tgt]),
         _ => {
-            return Err(PyValueError::new_err(format!(
+            return Err(value_err(format!(
                 "apply_cubed_sphere_conservative_batch expects (n_src={n_src},) or (nfields, {n_src}), got {shape:?}"
             )));
         }
     };
 
-    let mask_b = match src_mask.filter(|o| !o.is_none()) {
-        Some(obj) => {
-            let mb = borrow_nd_c::<bool>(py, obj, "bool")?;
-            let mshape = mb.shape();
-            let ok = match mshape {
-                [ns] => *ns == n_src,
-                [nf, ns] => *nf == nfields && *ns == n_src,
-                _ => false,
-            };
-            if !ok {
-                return Err(PyValueError::new_err(format!(
-                    "src_mask shape {mshape:?} must match ({n_src},) or ({nfields}, {n_src})"
-                )));
-            }
-            Some(mb)
+    let mask_b = borrow_opt_nd_c::<bool>(py, src_mask, "src_mask", "bool")?;
+    if let Some(mb) = &mask_b {
+        let mshape = mb.shape();
+        let ok = match mshape {
+            [ns] => *ns == n_src,
+            [nf, ns] => *nf == nfields && *ns == n_src,
+            _ => false,
+        };
+        if !ok {
+            return Err(value_err(format!(
+                "src_mask shape {mshape:?} must match ({n_src},) or ({nfields}, {n_src})"
+            )));
         }
-        None => None,
-    };
+    }
 
     if nfields == 0 {
-        return into_c_pyarray_nd(py, Vec::<T>::new(), &out_shape);
+        return into_pyarray_dyn(py, Vec::<T>::new(), &out_shape);
     }
 
     let val_s = val_b.as_slice();
-    let mask_s = mask_b.as_ref().map(BorrowedNdC::as_slice);
+    let mask_s = mask_b.as_ref().map(BufND::as_slice);
     let out = detach_scoped(py, || {
         let csr = global_cubed_sphere_conservative_cache().get_or_build(src, tgt)?;
         apply_csr_batch(
@@ -357,7 +320,7 @@ fn apply_cs_cons_typed<'py, T: Element + FullposFloat>(
         )
     })
     .map_err(error_to_py)?;
-    into_c_pyarray_nd(py, out, &out_shape)
+    into_pyarray_dyn(py, out, &out_shape)
 }
 
 /// Apply cached exact conservative CSR regridding involving a `CubedSphereGrid`.
@@ -374,11 +337,11 @@ fn apply_cubed_sphere_conservative_batch<'py>(
     let src = parse_cs_or_conservative_grid(py, source_spec)?;
     let tgt = parse_cs_or_conservative_grid(py, target_spec)?;
     let mode = parse_missing_value_mode(missing_mode)?;
-    if is_f32_ndarray(py, values) {
-        apply_cs_cons_typed::<f32>(py, values, &src, &tgt, src_mask, mode, "float32")
-    } else {
-        apply_cs_cons_typed::<f64>(py, values, &src, &tgt, src_mask, mode, "float64")
-    }
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, values),
+        apply_cs_cons_typed,
+        (py, values, &src, &tgt, src_mask, mode)
+    )
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
