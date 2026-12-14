@@ -1,6 +1,6 @@
 # fullpos
 
-Standalone Pure-Rust ECMWF OpenIFS CY49R1 `FULLPOS`, `ecTrans` & `MIR` engine for Python.
+Standalone Pure-Rust ECMWF OpenIFS CY49R1 `FULLPOS`, `ecTrans`, `MIR` & atmospheric physics engine for Python.
 
 - **Documentation**: https://fullpos.readthedocs.io/en/latest/
 - **Source & Benchmarks**: https://github.com/QianyeSu/FullPos

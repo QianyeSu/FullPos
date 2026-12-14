@@ -4,7 +4,9 @@ All notable changes to `fullpos` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.6.0] - Unreleased
+## [Unreleased]
+
+## [0.6.0] - 2026-12-14
 
 ### Added
 - **Pure-Rust CY49R1 atmospheric physics (`fullpos-physics` &amp; `fullpos.physics`) (`#152`–`#157`)**: added the standalone `fullpos-physics` workspace crate, PEP 562 lazy `fullpos.physics` facade, and `.fp` xarray/Dask accessors covering all 7 OpenIFS CY49R1 physics modules:
@@ -114,7 +116,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial standalone pure-Rust OpenIFS CY49R1 `FULLPOS` & `ecTrans` release**: shipped zero-dependency binary wheels (`fullpos-core`, `fullpos-horizontal`, `fullpos-spectral`, `fullpos-vertical`, `fullpos-py`) eliminating `gfortran`, `libopenblas`, `libfftw`, `FIAT`, `ecTrans`, and MPI runtime linkage while delivering 10×–62× speedups and up to 94.8% peak `VmHWM` reduction against legacy Fortran baselines.
 
-[0.6.0]: https://github.com/QianyeSu/FullPos/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/QianyeSu/FullPos/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/QianyeSu/FullPos/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/QianyeSu/FullPos/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/QianyeSu/FullPos/compare/v0.3.0...v0.4.0

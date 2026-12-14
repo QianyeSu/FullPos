@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FullPOS — Pure-Rust ECMWF OpenIFS CY49R1 Post-Processing Engine</title>
   <meta name="description" content="Standalone Pure-Rust ECMWF OpenIFS CY49R1 FULLPOS, ecTrans &amp; MIR engine for Python: spectral harmonics, terrain-following eta-to-pressure, Gaussian, and HEALPix grids." />
-  <link rel="icon" type="image/svg+xml" href="assets/fullpos-logo.svg?v=0.4.1" />
+  <link rel="icon" type="image/svg+xml" href="assets/fullpos-logo.svg?v=0.6.0" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=0.4.1" />
+  <link rel="stylesheet" href="styles.css?v=0.6.0" />
   <script>
     (function () {
       try {
@@ -29,7 +29,7 @@
     <div class="rail topbar-inner">
       <div class="topbar-left">
         <a href="#fullpos" class="brand-cell" aria-label="FullPOS home">
-          <img src="assets/fullpos-logo.svg?v=0.4.1" alt="FullPOS" width="26" height="26" />
+          <img src="assets/fullpos-logo.svg?v=0.6.0" alt="FullPOS" width="26" height="26" />
         </a>
         <nav class="topbar-nav" aria-label="Primary navigation">
           <a href="#fullpos" class="nav-link hud-label is-active" data-section="fullpos" data-i18n="nav.fullpos">FULLPOS</a>
@@ -68,11 +68,11 @@
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.fullpos">01 / FULLPOS</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.fullposMeta">PURE RUST · OPENIFS CY49R1 · V0.4.1</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.fullposMeta">PURE RUST · OPENIFS CY49R1 · V0.6.0</span>
         </div>
 
         <div class="section-body section-body--hero">
-          <img id="hero-banner" class="hero-banner" src="assets/fullpos-banner.svg?v=0.4.1" alt="FullPOS spectral, eta-to-pressure, and HEALPix post-processing engine" />
+          <img id="hero-banner" class="hero-banner" src="assets/fullpos-banner.svg?v=0.6.0" alt="FullPOS spectral, eta-to-pressure, and HEALPix post-processing engine" />
 
           <h1 class="display-title display-title--hero" data-i18n="hero.title">
             Atmospheric post-processing, <span class="accent">compiled to Rust.</span>
@@ -100,12 +100,12 @@
               controls
               playsinline
               preload="metadata"
-              poster="assets/fullpos-promo-poster.jpg?v=0.4.1c"
+              poster="assets/fullpos-promo-poster.jpg?v=0.6.0"
             >
-              <source src="assets/fullpos-promo.mp4?v=0.4.1c" type="video/mp4" />
+              <source src="assets/fullpos-promo.mp4?v=0.6.0" type="video/mp4" />
             </video>
             <p class="promo-stage__cap" data-i18n="promo.cap">
-              30-second visual tour of FullPos v0.4.1: from OpenIFS CY49R1 / ecTrans spectral &amp; vertical APACHE physics to MIR conservative remapping, real 1979-01 ERA5 137L benchmarks (95.7× speedup, −94.8% peak RSS), and O(1) Zarr v3 streaming.
+              30-second visual tour of FullPos: from OpenIFS CY49R1 / ecTrans spectral &amp; vertical APACHE physics to MIR conservative remapping, real 1979-01 ERA5 137L benchmarks (95.7× speedup, −94.8% peak RSS), and O(1) Zarr v3 streaming.
             </p>
           </div>
         </div>
@@ -153,7 +153,7 @@
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">05</span>
-              <h3 class="cell-title" data-i18n="hl.c5Title">v0.4.1 Open Governance</h3>
+              <h3 class="cell-title" data-i18n="hl.c5Title">Open Governance &amp; Physics</h3>
               <p class="cell-desc" data-i18n="hl.c5Desc">Tune PlannerPolicy headroom (0.70), low-RAM clamping, RSS governor hysteresis, RuntimeConfig LRU/tile caps, ThermodynamicConstants.top_pressure, TropopauseConfig, CapeBounds, and FE Newton tolerances without recompiling wheels.</p>
             </article>
             <article class="hairline-cell" data-reveal>
@@ -318,7 +318,7 @@
                 <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="horizontal" data-i18n="tab.horizontal">Horizontal &amp; LSM</button>
                 <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="vertical" data-i18n="tab.vertical">Vertical &amp; Weather</button>
                 <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="msf" data-i18n="tab.msf">MSF &amp; Continuity</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="streaming" data-i18n="tab.streaming">Streaming &amp; v0.4.1</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="streaming" data-i18n="tab.streaming">Streaming &amp; Config</button>
                 <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="gribx" data-i18n="tab.gribx">gribx I/O</button>
               </div>
               <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
@@ -465,7 +465,7 @@
                 <a href="tutorials.html" class="invert-block invert-block--primary hud-label" data-i18n="get.tutBtn">TUTORIALS GALLERY →</a>
                 <a href="atlas.html" class="invert-block hud-label" data-i18n="get.atlasBtn">ARCHITECTURE ATLAS ↗</a>
                 <a href="https://github.com/QianyeSu/FullPos" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
-                <a href="https://pypi.org/project/fullpos/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">PYPI V0.4.1 ↗</a>
+                <a href="https://pypi.org/project/fullpos/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">PYPI V0.6.0 ↗</a>
                 <a href="https://github.com/QianyeSu/FullPos/blob/main/CHANGELOG.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">CHANGELOG ↗</a>
               </div>
             </div>
@@ -519,6 +519,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=0.4.1"></script>
+  <script src="app.js?v=0.6.0"></script>
 </body>
 </html>
