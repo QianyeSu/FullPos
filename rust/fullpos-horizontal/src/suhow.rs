@@ -515,17 +515,7 @@ impl PolarExtendedRows {
             return max_vkla;
         }
         // Binary search in vlat[min_vkla..=max_vkla+1] (strictly decreasing).
-        let mut lo = min_vkla;
-        let mut hi = max_vkla;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if self.vlat[mid] >= plat {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        lo
+        bsearch_decreasing_bracket(&self.vlat, plat, min_vkla, max_vkla)
     }
 
     /// Compute normalized longitude in `[0, 2*pi)` for a virtual row, applying the
@@ -1237,17 +1227,97 @@ pub(crate) fn fpnear_spiral_coords(kslwide: usize) -> Vec<(usize, usize)> {
     coords
 }
 
+/// Clamp `val` to `[lo, hi]` while propagating `NaN` (and non-finite values or invalid bounds)
+/// instead of panicking in `f64::clamp` or swallowing `NaN` via IEEE-754 `min`/`max`.
+#[inline(always)]
+pub(crate) fn clamp_nan_preserving(val: f64, lo: f64, hi: f64) -> f64 {
+    if !val.is_finite() || !lo.is_finite() || !hi.is_finite() || lo > hi {
+        f64::NAN
+    } else if val < lo {
+        lo
+    } else if val > hi {
+        hi
+    } else {
+        val
+    }
+}
+
+/// Accumulate NaN-propagating `[zmn, zmx]` monotonicity bounds across stencil entries.
+#[inline(always)]
+pub(crate) fn update_bounds_nan_preserving(init: &mut bool, zmn: &mut f64, zmx: &mut f64, v: f64) {
+    if !v.is_finite() {
+        *zmn = f64::NAN;
+        *zmx = f64::NAN;
+        *init = true;
+    } else if !*init {
+        *zmn = v;
+        *zmx = v;
+        *init = true;
+    } else {
+        if v < *zmn {
+            *zmn = v;
+        }
+        if v > *zmx {
+            *zmx = v;
+        }
+    }
+}
+
+/// Binary-search a strictly decreasing slice `lats` over `lo..=hi` (requiring
+/// `lats[lo] >= plat > lats[hi + 1]`) for the unique index `idx` satisfying
+/// `lats[idx] >= plat > lats[idx + 1]`.
+#[inline]
+fn bsearch_decreasing_bracket(lats: &[f64], plat: f64, mut lo: usize, mut hi: usize) -> usize {
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if lats[mid] >= plat {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 #[inline]
 pub(crate) fn suhox1_ila_kla(plat: f64, source_lats: &[f64], p4jp: f64) -> (isize, isize) {
-    let nlat = source_lats.len() as isize;
+    let nlat = source_lats.len();
+    if nlat == 0 {
+        return (0, 1);
+    }
+    if nlat == 1 {
+        return if plat > source_lats[0] {
+            (-1, 0)
+        } else {
+            (0, 1)
+        };
+    }
+
+    let nlat_i = nlat as isize;
+    // Fast O(1) OpenIFS SUHOX1 P4JP guess:
     let izlat_raw = (p4jp * (FRAC_PI_2 - plat) + 0.75) as isize;
-    let izlat = izlat_raw.clamp(1, nlat);
+    let izlat = izlat_raw.clamp(1, nlat_i);
     let diff = source_lats[(izlat - 1) as usize] - plat;
     let sign_term = if diff >= 0.0 { 0.5_f64 } else { -0.5_f64 };
     let nint_term = (sign_term - 1.5_f64).round() as isize;
     let ila = izlat + nint_term;
     let kla = ila + 1;
-    (ila, kla)
+    if kla >= 1 && kla < nlat_i {
+        let k0 = (kla - 1) as usize;
+        if source_lats[k0] >= plat && plat > source_lats[k0 + 1] {
+            return (ila, kla);
+        }
+    }
+
+    // Exact fallback for regional, non-uniform, or extreme polar latitudes:
+    if plat > source_lats[0] {
+        return (-1, 0);
+    }
+    if plat <= source_lats[nlat - 1] {
+        return (nlat_i - 1, nlat_i);
+    }
+    let k0 = bsearch_decreasing_bracket(source_lats, plat, 0, nlat - 2);
+    (k0 as isize, (k0 + 1) as isize)
 }
 
 /// Compute direct 0-based flat source halo indices for a single target point matching
@@ -1787,7 +1857,7 @@ pub(crate) fn weno_nonuniform_lat_weights(y: f64, ys: [f64; 6]) -> ([[f64; 4]; 3
 #[inline]
 fn weno_smoothness_beta(k: usize, y0: f64, y1: f64, y2: f64, y3: f64) -> f64 {
     let c = &WENO_ZC[k];
-    (c[0] * y3 * y3
+    let beta = c[0] * y3 * y3
         + c[1] * y2 * y2
         + c[2] * y1 * y1
         + c[3] * y0 * y0
@@ -1796,8 +1866,13 @@ fn weno_smoothness_beta(k: usize, y0: f64, y1: f64, y2: f64, y3: f64) -> f64 {
         + c[6] * y3 * y0
         + c[7] * y2 * y1
         + c[8] * y2 * y0
-        + c[9] * y1 * y0)
-        .max(0.0)
+        + c[9] * y1 * y0;
+    // Preserve NaN (`NaN <= 0.0` is false) instead of IEEE f64::max(0.0) swallowing NaN.
+    if beta <= 0.0 {
+        0.0
+    } else {
+        beta
+    }
 }
 
 /// Combine 3 overlapping cubic sub-stencils via verbatim OpenIFS `LAITRI_WENO` (`laitri_weno.F90:512-540`)
@@ -1812,9 +1887,24 @@ fn weno_combine(u: [f64; 6], p: [f64; 3], pcw: [f64; 3]) -> f64 {
     let s0 = b0 + weno_eps;
     let s1 = b1 + weno_eps;
     let s2 = b2 + weno_eps;
-    let d0 = (s0 * s0).max(WENO_EPS_MAX);
-    let d1 = (s1 * s1).max(WENO_EPS_MAX);
-    let d2 = (s2 * s2).max(WENO_EPS_MAX);
+    let sq0 = s0 * s0;
+    let sq1 = s1 * s1;
+    let sq2 = s2 * s2;
+    let d0 = if sq0 <= WENO_EPS_MAX {
+        WENO_EPS_MAX
+    } else {
+        sq0
+    };
+    let d1 = if sq1 <= WENO_EPS_MAX {
+        WENO_EPS_MAX
+    } else {
+        sq1
+    };
+    let d2 = if sq2 <= WENO_EPS_MAX {
+        WENO_EPS_MAX
+    } else {
+        sq2
+    };
 
     let ww0 = pcw[0] / d0;
     let ww1 = pcw[1] / d1;
@@ -1826,9 +1916,12 @@ fn weno_combine(u: [f64; 6], p: [f64; 3], pcw: [f64; 3]) -> f64 {
 
     let val = w0 * (p[0] - p[2]) + w1 * (p[1] - p[2]) + p[2];
     // OpenIFS LAITRI_WENO KQM = 2 monotonicity safeguard (laitri_weno.F90:535-540)
-    let lo = u[2].min(u[3]);
-    let hi = u[2].max(u[3]);
-    val.clamp(lo, hi)
+    let (lo, hi) = if u[2] <= u[3] {
+        (u[2], u[3])
+    } else {
+        (u[3], u[2])
+    };
+    clamp_nan_preserving(val, lo, hi)
 }
 
 /// 1D uniform-spacing OpenIFS `LAITRI_WENO` evaluation on 6 consecutive values `u[0..6]`
@@ -1936,4 +2029,91 @@ pub(crate) fn compute_cubic_qm_point(
         weights[base + 3] = wx[3] * wy;
     }
     (indices, weights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suhox1_ila_kla_handles_regional_and_stretched_grids() {
+        // Regional 60°N down to 30°N (1° spacing, nlat = 31)
+        let reg_lats: Vec<f64> = (0..31).map(|k| (60.0 - k as f64).to_radians()).collect();
+        let p4jp = (reg_lats.len() as f64) / PI;
+
+        // Target at 45°N (exact row 15): 1-based kla = 16, ila = 15
+        assert_eq!(
+            suhox1_ila_kla(45.0_f64.to_radians(), &reg_lats, p4jp),
+            (15, 16)
+        );
+        // Target at 44.3°N (between row 15 = 45°N and row 16 = 44°N)
+        assert_eq!(
+            suhox1_ila_kla(44.3_f64.to_radians(), &reg_lats, p4jp),
+            (15, 16)
+        );
+        // North of northernmost row (65°N > 60°N)
+        assert_eq!(
+            suhox1_ila_kla(65.0_f64.to_radians(), &reg_lats, p4jp),
+            (-1, 0)
+        );
+        // At northernmost row (60°N)
+        assert_eq!(
+            suhox1_ila_kla(60.0_f64.to_radians(), &reg_lats, p4jp),
+            (0, 1)
+        );
+        // At and south of southernmost row (30°N, 20°N)
+        assert_eq!(
+            suhox1_ila_kla(30.0_f64.to_radians(), &reg_lats, p4jp),
+            (30, 31)
+        );
+        assert_eq!(
+            suhox1_ila_kla(20.0_f64.to_radians(), &reg_lats, p4jp),
+            (30, 31)
+        );
+
+        // Strongly stretched grid clustered toward North Pole
+        let stretched_deg = [89.0_f64, 88.0, 86.0, 82.0, 74.0, 58.0, 26.0, -30.0, -85.0];
+        let stretched_lats: Vec<f64> = stretched_deg.iter().map(|d| d.to_radians()).collect();
+        let p4jp_s = (stretched_lats.len() as f64) / PI;
+        for (k0, pair) in stretched_lats.windows(2).enumerate() {
+            let mid = 0.5 * (pair[0] + pair[1]);
+            assert_eq!(
+                suhox1_ila_kla(mid, &stretched_lats, p4jp_s),
+                (k0 as isize, (k0 + 1) as isize)
+            );
+        }
+
+        // Verify suhox1_for_grid maps regional rows to exact latitude bands
+        let grid = SourceRowGrid::from_nloen(vec![36; reg_lats.len()]).unwrap();
+        let t_lats = [45.0_f64.to_radians(), 35.0_f64.to_radians()];
+        let t_lons = [0.0, 0.0];
+        let halo = suhox1_for_grid(&grid, &reg_lats, &t_lats, &t_lons, 1).unwrap();
+        // kslwide=1 -> first near_order entry is row0 = kla - 1, lon0 = 0
+        assert_eq!(halo.near_order[0], 15 * 36);
+        assert_eq!(halo.near_order[4], 25 * 36);
+    }
+
+    #[test]
+    fn weno_1d_and_smoothness_propagate_nan_without_panic() {
+        for k in 0..3 {
+            assert!(weno_smoothness_beta(k, f64::NAN, 280.0, 280.0, 280.0).is_nan());
+            assert!(weno_smoothness_beta(k, 280.0, f64::NAN, 280.0, 280.0).is_nan());
+        }
+
+        // Single NaN in every stencil slot, 2 adjacent NaNs in [2, 3], and all-NaN
+        for pos in 0..6 {
+            let mut u = [280.0_f64; 6];
+            u[pos] = f64::NAN;
+            assert!(eval_weno_1d_uniform(u, 0.35).is_nan());
+            assert!(eval_weno_1d_uniform(u, 0.0).is_nan());
+        }
+        let u_pair = [280.0, 280.0, f64::NAN, f64::NAN, 280.0, 280.0];
+        assert!(eval_weno_1d_uniform(u_pair, 0.5).is_nan());
+        assert!(eval_weno_1d_uniform([f64::NAN; 6], 0.5).is_nan());
+
+        // Finite values continue to clamp cleanly
+        assert_eq!(clamp_nan_preserving(295.0, 280.0, 290.0), 290.0);
+        assert!(clamp_nan_preserving(285.0, f64::NAN, f64::NAN).is_nan());
+        assert!(clamp_nan_preserving(285.0, 290.0, 280.0).is_nan());
+    }
 }

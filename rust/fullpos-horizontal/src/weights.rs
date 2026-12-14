@@ -27,7 +27,9 @@ use crate::plan::{
     should_parallelize, validate_batch_and_mask, HaloHorizontalPlan, HaloPlanKernel,
     RegularHorizontalPlan, RegularPlanKernel, RingLonTable, SeparableLatRow, SeparableRowKind,
 };
-use crate::suhow::{InterpolationMethod, MonotonicMode};
+use crate::suhow::{
+    clamp_nan_preserving, update_bounds_nan_preserving, InterpolationMethod, MonotonicMode,
+};
 use crate::voronoi::VoronoiPlan;
 
 /// Extracted Compressed Sparse Row (CSR) weight matrix of shape `(n_tgt, n_src)`.
@@ -1136,7 +1138,7 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
                 }
                 return nan;
             };
-            if w <= 0.0 {
+            if w == 0.0 {
                 continue;
             }
             if mask.is_some_and(|m| !m[c]) {
@@ -1890,38 +1892,34 @@ fn eval_quad12_renormalized_clamped<T: FullposFloat>(
     let mut sum_wv = 0.0_f64;
     let mut sum_w = 0.0_f64;
     let mut init = false;
-    let mut zmn = nan;
-    let mut zmx = nan;
+    let mut zmn = 0.0_f64;
+    let mut zmx = 0.0_f64;
     for k in 0..12 {
         let w = w_s[k];
         if w == 0.0 {
             continue;
         }
         let c = idx_s[k] as usize;
-        if !mask_row.is_some_and(|m| m[c]) && src[c].is_finite() {
-            let v = src[c];
-            sum_wv += w * v.to_f64();
+        if mask_row.is_none_or(|m| m[c]) && src[c].is_finite() {
+            let v = src[c].to_f64();
+            sum_wv += w * v;
             sum_w += w;
             if k < 4 && w >= ze {
-                if !init {
-                    zmn = v;
-                    zmx = v;
-                    init = true;
-                } else {
-                    zmn = zmn.min_val(v);
-                    zmx = zmx.max_val(v);
-                }
+                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, v);
             }
         }
     }
     if sum_w == 0.0 {
         return nan;
     }
-    let mut val = T::from_f64(sum_wv / sum_w);
+    let val = sum_wv / sum_w;
     if init {
-        val = val.max_val(zmn).min_val(zmx);
+        T::from_f64(clamp_nan_preserving(val, zmn, zmx))
+    } else if !val.is_finite() {
+        nan
+    } else {
+        T::from_f64(val)
     }
-    val
 }
 
 #[inline(never)]
@@ -2023,7 +2021,7 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
                 max_abs_w = aw;
                 heaviest_k = k;
             }
-            if w != 0.0 && (mask_row.is_some_and(|m| m[c]) || !src[c].is_finite()) {
+            if w != 0.0 && (mask_row.is_some_and(|m| !m[c]) || !src[c].is_finite()) {
                 all_valid = false;
             }
         }
@@ -2039,34 +2037,28 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
                     sum += w * src[idx_s[k] as usize].to_f64();
                 }
             }
-            let mut val = T::from_f64(sum);
+            let val_t = T::from_f64(sum);
             let mut init = false;
-            let mut zmn = val;
-            let mut zmx = val;
+            let mut zmn = 0.0_f64;
+            let mut zmx = 0.0_f64;
             for k in 0..4 {
                 if w_s[k] >= ZE {
-                    let v = src[idx_s[k] as usize];
-                    if !init {
-                        zmn = v;
-                        zmx = v;
-                        init = true;
-                    } else {
-                        zmn = zmn.min_val(v);
-                        zmx = zmx.max_val(v);
-                    }
+                    let v = src[idx_s[k] as usize].to_f64();
+                    update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, v);
                 }
             }
-            if init {
-                val = val.max_val(zmn).min_val(zmx);
-            }
-            return val;
+            return if init {
+                T::from_f64(clamp_nan_preserving(val_t.to_f64(), zmn, zmx))
+            } else {
+                val_t
+            };
         }
 
         match missing_mode {
             MissingValueMode::MissingIfAny => nan,
             MissingValueMode::Heaviest | MissingValueMode::MissingIfHeaviest => {
                 let hc = idx_s[heaviest_k] as usize;
-                let h_valid = !mask_row.is_some_and(|m| m[hc]) && src[hc].is_finite();
+                let h_valid = mask_row.is_none_or(|m| m[hc]) && src[hc].is_finite();
                 if !h_valid {
                     nan
                 } else if missing_mode == MissingValueMode::Heaviest {
@@ -2574,9 +2566,32 @@ mod tests {
             assert!((a - b).abs() <= 1.0e-5, "f32 expected {a}, got {b}");
         }
 
-        // Verify masked source points do not panic and respect MissingIfAny
-        let mut mask = vec![false; n_src];
-        mask[col_idx[0] as usize] = true;
+        // All-true src_mask (true = valid) must reproduce unmasked output identically
+        let all_valid_mask = vec![true; n_src];
+        let got_masked_all_valid = apply_quadratic12_monotonic_stencil_batch(
+            &col_idx,
+            &weights,
+            n_src,
+            &values[..n_src],
+            1,
+            Some(&all_valid_mask),
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        for (a, b) in expected[..n_tgt].iter().zip(got_masked_all_valid.iter()) {
+            assert!(
+                (a - b).abs() <= 1.0e-13,
+                "all-valid mask mismatch: {a} vs {b}"
+            );
+        }
+
+        // Verify false-masked source points respect MissingIfAny and do not bleed under Renormalize
+        let t_int = (0..n_tgt)
+            .find(|&t| (0..4).all(|k| weights[t * 12 + k] > 0.0))
+            .expect("expected an interior target row with 4 positive core weights");
+        let masked_col = col_idx[t_int * 12] as usize;
+        let mut mask = vec![true; n_src];
+        mask[masked_col] = false;
         let masked = apply_quadratic12_monotonic_stencil_batch(
             &col_idx,
             &weights,
@@ -2587,7 +2602,119 @@ mod tests {
             MissingValueMode::MissingIfAny,
         )
         .unwrap();
-        assert!(masked[0].is_nan());
+        assert!(masked[t_int].is_nan());
+        for t in 0..n_tgt {
+            let row_touches_masked = (0..12)
+                .any(|k| weights[t * 12 + k] != 0.0 && col_idx[t * 12 + k] as usize == masked_col);
+            if !row_touches_masked {
+                assert!((masked[t] - expected[t]).abs() <= 1.0e-13);
+            }
+        }
+
+        let mut poisoned = values[..n_src].to_vec();
+        poisoned[masked_col] = 1.0e9;
+        let renorm = apply_quadratic12_monotonic_stencil_batch(
+            &col_idx,
+            &weights,
+            n_src,
+            &poisoned,
+            1,
+            Some(&mask),
+            MissingValueMode::Renormalize,
+        )
+        .unwrap();
+        assert!(renorm[t_int].is_finite());
+        assert!(
+            renorm[t_int].abs() < 10.0,
+            "false-masked poison leaked: {}",
+            renorm[t_int]
+        );
+    }
+
+    #[test]
+    fn signed_quadratic12_csr_respects_negative_weights_under_mask_and_nan() {
+        let grid = GaussianGridSpec::regular(8, 16).unwrap();
+        let src_lats = synth_lats_rad(8);
+        let mut flat_lats = Vec::with_capacity(48);
+        let mut flat_lons = Vec::with_capacity(48);
+        for iy in 0..6 {
+            let lat = (55.0 - 22.0 * (iy as f64)).to_radians();
+            for ix in 0..8 {
+                flat_lats.push(lat);
+                flat_lons.push((ix as f64 * 45.0 + 7.5).to_radians());
+            }
+        }
+        let plan = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            SourceRowGrid::from(&grid),
+            &src_lats,
+            &flat_lats,
+            &flat_lons,
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Off,
+            PolarMode::Legacy,
+        )
+        .unwrap();
+        let csr = plan.to_csr().unwrap();
+        assert!(csr.weights.iter().any(|&w| w < 0.0));
+
+        // 1. All-true src_mask must preserve constant fields to machine precision
+        let const_src = vec![100.0_f64; csr.n_src];
+        let all_valid = vec![true; csr.n_src];
+        let out_masked = apply_csr_batch(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            csr.n_src,
+            &const_src,
+            1,
+            Some(&all_valid),
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        let max_err = out_masked
+            .iter()
+            .map(|&v| (v - 100.0).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_err < 1.0e-12,
+            "constant field corrupted with src_mask: max_err={max_err}"
+        );
+
+        // 2. NaN at a negative-weight column must return NaN under MissingIfAny (with and without mask)
+        let (neg_row, neg_col) = (0..csr.n_tgt)
+            .find_map(|r| {
+                let s = csr.row_ptr[r] as usize;
+                let e = csr.row_ptr[r + 1] as usize;
+                (s..e).find_map(|p| (csr.weights[p] < 0.0).then_some((r, csr.col_idx[p] as usize)))
+            })
+            .expect("expected at least one negative weight in Quadratic12 CSR");
+        let mut src_nan = const_src.clone();
+        src_nan[neg_col] = f64::NAN;
+        let out_nan_unmasked = apply_csr_batch(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            csr.n_src,
+            &src_nan,
+            1,
+            None,
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        assert!(out_nan_unmasked[neg_row].is_nan());
+
+        let out_nan_masked = apply_csr_batch(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            csr.n_src,
+            &src_nan,
+            1,
+            Some(&all_valid),
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        assert!(out_nan_masked[neg_row].is_nan());
     }
 
     #[test]
