@@ -697,7 +697,10 @@ fn test_targets_height_above_orography_height_above_sea_and_flight_level() {
     let h = gphpre(&ak, &bk, &ps).unwrap();
     let geo = gpgeo(&temp, &[RD; 20], &h, &orog).unwrap();
     let out_geop: Vec<f64> = [0.0, 1000.0 * RG, 0.0, 1000.0 * RG].to_vec();
-    let pst = [temp[9], temp[19]];
+    let pst = [
+        ctstar_point(temp[9], ps[0], h.presf[9], orog[0]).0,
+        ctstar_point(temp[19], ps[1], h.presf[19], orog[1]).0,
+    ];
     let raw = fpps_raw(
         &geo.phi_half,
         &out_geop,

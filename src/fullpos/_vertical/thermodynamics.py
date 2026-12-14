@@ -1471,6 +1471,10 @@ def diagnose_srh(
         ps = resolve_surface_pressure(u, surface_pressure=surface_pressure)
     else:
         _validate_matching_field(geopotential, u, name="geopotential", ref_label="u/v")
+        if pressure is not None:
+            _validate_matching_field(pressure, u, name="pressure", ref_label="u/v")
+        if delp_neg is not None:
+            _validate_matching_field(delp_neg, u, name="delp_neg", ref_label="u/v")
         vert_dim = hybrid_dim or next((d for d in _PRESSURE_DIM_NAMES if d in u.dims), None) or str(u.dims[0])
         ak = bk = ps = None
 

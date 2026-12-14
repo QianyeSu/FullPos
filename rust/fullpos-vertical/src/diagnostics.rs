@@ -1692,7 +1692,13 @@ fn diagnose_tropopause_hybrid_impl(
         config,
         "diagnose_tropopause_hybrid",
     )?;
-    validate_hybrid_ab(ak, bk, 3)?;
+    let ab_nlev = validate_hybrid_ab(ak, bk, 3)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("ak/bk length {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
     if ps.len() != ncol {
         return Err(FullposError::dim_mismatch(
             format!("ps length {ncol}"),
@@ -2557,6 +2563,9 @@ fn ppthpw_point_with_consts(
     c: &PpThpwConsts,
     thermo: &CustomThermo,
 ) -> f64 {
+    if p.is_nan() || t.is_nan() || qv.is_nan() || ql.is_nan() || qi.is_nan() {
+        return f64::NAN;
+    }
     let zepsp = 10.0;
     let zepsrh = 0.001;
     let ztmin = 155.0;
@@ -2593,6 +2602,9 @@ fn ppthpw_point_with_consts(
     let mut ztiter = ztin;
 
     for _ in 0..nbiter {
+        if ztiter.is_nan() {
+            return f64::NAN;
+        }
         zdelta = if lneige {
             fortran_step(thermo.t_ref() - ztiter)
         } else {
@@ -2604,6 +2616,9 @@ fn ppthpw_point_with_consts(
         let zf = zcons1 + zrrt * ln_ew - zcpt * ln_t;
         let zdf = zrrt * zdlew - zcpt / ztiter;
         ztiter -= zf / zdf;
+    }
+    if ztiter.is_nan() {
+        return f64::NAN;
     }
 
     // III - Triple-point pressure along the irreversible moist adiabat (ppthpw.F90:336-374)
@@ -2625,8 +2640,11 @@ fn ppthpw_point_with_consts(
     let zkappa = thermo.rkappa() * (1.0 + zrt * lh_t / (thermo.rd() * ztiter))
         / (1.0
             + thermo.rkappa() * zrt * lh_t * lh_t / (thermo.rd() * thermo.rv() * ztiter * ztiter));
-    let mut zpiter =
-        ((c.zrdsv / zrt) * fast_exp_f64(ln_ew3 + (c.ln_rtt - ln_t3) / zkappa) - RESTT).max(zepsp);
+    let zpiter_raw = (c.zrdsv / zrt) * fast_exp_f64(ln_ew3 + (c.ln_rtt - ln_t3) / zkappa) - RESTT;
+    if zpiter_raw.is_nan() {
+        return f64::NAN;
+    }
+    let mut zpiter = zpiter_raw.max(zepsp);
 
     for _ in 0..(nbiter + 1) {
         let zf = zcons2 + thermo.rd() * fast_ln_f64(zpiter) - zfunct / zpiter;
@@ -2651,6 +2669,9 @@ fn ppthpw_point_with_consts(
     let zcws2 = thermo.c_liquid() + zdel * (RCS - thermo.c_liquid());
     let zlhz = c.zlhzw + zdel * (c.zlhzi - c.zlhzw);
     for _ in 0..nbiter {
+        if ztiter.is_nan() {
+            return f64::NAN;
+        }
         let ln_t = fast_ln_f64(ztiter.max(1.0));
         let zew2 = fast_exp_f64(ln_foew_from_lnt_with_tc(ztiter, ln_t, zdel, thermo));
         let zlh = thermo.folh(ztiter, zdel);
@@ -6412,12 +6433,25 @@ fn validate_srh_common(
     orog: &[f64],
     ncol: usize,
     nlev: usize,
+    top_height_m: f64,
     mode: StormMotionMode,
     explicit_storm_u: Option<&[f64]>,
     explicit_storm_v: Option<&[f64]>,
     storm_deviation: f64,
     caller: &str,
 ) -> Result<usize> {
+    if !top_height_m.is_finite() || top_height_m <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "top_height_m must be positive and finite, got {top_height_m}"
+        )));
+    }
+    if let StormMotionMode::Fpstrmm { top_height_m: sm_h } = mode {
+        if !sm_h.is_finite() || sm_h <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "storm_motion_height_m must be positive and finite, got {sm_h}"
+            )));
+        }
+    }
     if !storm_deviation.is_finite() || storm_deviation < 0.0 {
         return Err(FullposError::InvalidArgument(format!(
             "storm_deviation must be non-negative and finite, got {storm_deviation}"
@@ -6567,6 +6601,7 @@ fn diagnose_srh_hybrid_impl(
         orog,
         ncol,
         nlev,
+        top_height_m,
         mode,
         explicit_storm_u,
         explicit_storm_v,
@@ -6593,11 +6628,6 @@ fn diagnose_srh_hybrid_impl(
                 q.len().to_string(),
             ));
         }
-    }
-    if !top_height_m.is_finite() || top_height_m <= 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "top_height_m must be positive and finite, got {top_height_m}"
-        )));
     }
 
     let top_pressure = thermo.top_pressure();
@@ -6831,6 +6861,7 @@ fn diagnose_srh_geopotential_impl(
         orog,
         ncol,
         nlev,
+        top_height_m,
         mode,
         explicit_storm_u,
         explicit_storm_v,
@@ -6842,6 +6873,22 @@ fn diagnose_srh_geopotential_impl(
             format!("geop_full length {total}"),
             geop_full.len().to_string(),
         ));
+    }
+    if let Some(p) = presf {
+        if p.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("presf length {total}"),
+                p.len().to_string(),
+            ));
+        }
+    }
+    if let Some(d) = delp_neg {
+        if d.len() != total {
+            return Err(FullposError::dim_mismatch(
+                format!("delp_neg length {total}"),
+                d.len().to_string(),
+            ));
+        }
     }
     if matches!(mode, StormMotionMode::Fpstrmm { .. }) && (presf.is_none() || delp_neg.is_none()) {
         return Err(FullposError::InvalidArgument(
@@ -7000,7 +7047,14 @@ fn fpsaturcap_point_with_tc(
     q_max: f64,
     thermo: &CustomThermo,
 ) -> f64 {
-    let zqs_raw = (foeewm_cy49r1_with_tc(temperature, *thermo) / pressure).min(q_max);
+    if temperature.is_nan() || specific_humidity.is_nan() || pressure.is_nan() {
+        return f64::NAN;
+    }
+    let es_over_p = foeewm_cy49r1_with_tc(temperature, *thermo) / pressure;
+    if es_over_p.is_nan() {
+        return f64::NAN;
+    }
+    let zqs_raw = es_over_p.min(q_max);
     let zqs = zqs_raw / (1.0 - thermo.retv() * zqs_raw);
     specific_humidity.min(zqs).max(0.0)
 }
@@ -7013,7 +7067,14 @@ fn fpsaturcap_point_inv_p(
     q_max: f64,
     thermo: &CustomThermo,
 ) -> f64 {
-    let zqs_raw = (foeewm_cy49r1_with_tc(temperature, *thermo) * inv_p).min(q_max);
+    if temperature.is_nan() || specific_humidity.is_nan() || inv_p.is_nan() {
+        return f64::NAN;
+    }
+    let es_over_p = foeewm_cy49r1_with_tc(temperature, *thermo) * inv_p;
+    if es_over_p.is_nan() {
+        return f64::NAN;
+    }
+    let zqs_raw = es_over_p.min(q_max);
     let zqs = zqs_raw / (1.0 - thermo.retv() * zqs_raw);
     specific_humidity.min(zqs).max(0.0)
 }
@@ -9925,5 +9986,149 @@ mod tier1_parity_tests {
             );
             assert_eq!(r_hi.pressure[0], p_hi[0]);
         }
+    }
+
+    #[test]
+    fn test_tropopause_hybrid_rejects_mismatched_ak_bk_len() {
+        let t_6 = [250.0_f64; 12]; // ncol=2, nlev=6
+        let ps = [101325.0, 100000.0];
+        let ak_short = [0.0, 10000.0, 20000.0, 10000.0, 0.0];
+        let bk_short = [0.0, 0.0, 0.2, 0.6, 1.0];
+        let err_short =
+            diagnose_tropopause_hybrid(&t_6, None, 2, 6, &ak_short, &bk_short, &ps, None, 0)
+                .unwrap_err();
+        assert!(matches!(err_short, FullposError::DimensionMismatch { .. }));
+
+        let ak_long = [0.0; 9];
+        let bk_long = [0.0, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 1.0];
+        let err_long =
+            diagnose_tropopause_hybrid(&t_6, None, 2, 6, &ak_long, &bk_long, &ps, None, 0)
+                .unwrap_err();
+        assert!(matches!(err_long, FullposError::DimensionMismatch { .. }));
+    }
+
+    #[test]
+    fn test_srh_geopotential_validates_lengths_and_heights() {
+        let u = [5.0_f64; 6];
+        let v = [10.0_f64; 6];
+        let g = [29419.95, 14709.975, 4903.325, 29419.95, 14709.975, 4903.325];
+        let orog = [0.0, 0.0];
+        let short_p = [70000.0, 85000.0, 95000.0];
+        let valid_d = [-10000.0; 6];
+
+        let err_p = diagnose_srh_geopotential(
+            &u,
+            &v,
+            &g,
+            &orog,
+            Some(&short_p),
+            Some(&valid_d),
+            2,
+            3,
+            3000.0,
+            StormMotionMode::Fpstrmm {
+                top_height_m: 6000.0,
+            },
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_p, FullposError::DimensionMismatch { .. }));
+
+        let valid_p = [70000.0, 85000.0, 95000.0, 70000.0, 85000.0, 95000.0];
+        let err_d = diagnose_srh_geopotential(
+            &u,
+            &v,
+            &g,
+            &orog,
+            Some(&valid_p),
+            Some(&short_p),
+            2,
+            3,
+            3000.0,
+            StormMotionMode::Fpstrmm {
+                top_height_m: 6000.0,
+            },
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_d, FullposError::DimensionMismatch { .. }));
+
+        let err_h = diagnose_srh_geopotential(
+            &u,
+            &v,
+            &g,
+            &orog,
+            None,
+            None,
+            2,
+            3,
+            0.0,
+            StormMotionMode::BunkersRight,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_h, FullposError::InvalidArgument(_)));
+
+        let err_sm_h = diagnose_srh_geopotential(
+            &u,
+            &v,
+            &g,
+            &orog,
+            Some(&valid_p),
+            Some(&valid_d),
+            2,
+            3,
+            3000.0,
+            StormMotionMode::Fpstrmm {
+                top_height_m: -100.0,
+            },
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_sm_h, FullposError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn test_fpsaturcap_and_ppthpw_nan_propagation_f64_and_f32() {
+        assert!(fpsaturcap_point(f64::NAN, 0.005, 85000.0).is_nan());
+        assert!(fpsaturcap_point(280.0, f64::NAN, 85000.0).is_nan());
+        assert!(fpsaturcap_point(280.0, 0.005, f64::NAN).is_nan());
+        assert!(fpsaturcap_point(f64::NAN, f64::NAN, f64::NAN).is_nan());
+
+        let q_f32 = cap_saturation_humidity(
+            &[280.0_f32, f32::NAN, 280.0],
+            &[f32::NAN, 0.005_f32, 0.005],
+            &[85000.0],
+            3,
+            1,
+            true,
+        )
+        .unwrap();
+        assert!(q_f32[0].is_nan() && q_f32[1].is_nan() && q_f32[2].is_finite());
+
+        assert!(ppthpw_point(f64::NAN, 285.0, 0.005, 0.0, 0.0, true, 3).is_nan());
+        assert!(ppthpw_point(85000.0, f64::NAN, 0.005, 0.0, 0.0, true, 3).is_nan());
+        assert!(ppthpw_point(85000.0, 285.0, f64::NAN, 0.0, 0.0, true, 3).is_nan());
+        assert!(ppthpw_point(85000.0, 285.0, 0.005, f64::NAN, 0.0, true, 3).is_nan());
+        assert!(ppthpw_point(85000.0, 285.0, 0.005, 0.0, f64::NAN, true, 3).is_nan());
+
+        let thw_f32 = ppthpw(
+            &[285.0_f32, 285.0, 285.0, f32::NAN],
+            &[f32::NAN, 0.005, 0.005, f32::NAN],
+            Some(&[0.0_f32, f32::NAN, 0.0, f32::NAN]),
+            None,
+            &[85000.0, 85000.0, f64::NAN, f64::NAN],
+            1,
+            4,
+            false,
+            true,
+            3,
+        )
+        .unwrap();
+        assert!(thw_f32.iter().all(|v| v.is_nan()));
     }
 }
