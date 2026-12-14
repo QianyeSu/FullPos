@@ -786,20 +786,10 @@ def infer_grid_from_attrs(
         lon_step = _float_attr(attrs, "GRIB_iDirectionIncrementInDegrees", "iDirectionIncrementInDegrees")
         lat_step = _float_attr(attrs, "GRIB_jDirectionIncrementInDegrees", "jDirectionIncrementInDegrees")
         if lon_step is not None and lat_step is not None and lon_step > 0.0 and lat_step > 0.0:
-            npts = _int_attr(attrs, "GRIB_numberOfPoints", "numberOfPoints")
-            n_lat_int = int(round(180.0 / lat_step))
-            n_lon = int(round(360.0 / lon_step))
-            include_poles = bool(npts is not None and int(npts) == (n_lat_int + 1) * n_lon)
-            lon_first = _float_attr(
+            return _infer_regular_ll_from_grib_attrs(
                 attrs,
-                "GRIB_longitudeOfFirstGridPointInDegrees",
-                "longitudeOfFirstGridPointInDegrees",
-            )
-            return regular_latlon_grid(
-                lat_step=lat_step,
                 lon_step=lon_step,
-                include_poles=include_poles,
-                lon_start=0.0 if lon_first is None else lon_first,
+                lat_step=lat_step,
             )
         raise ValueError(
             "regular_ll source grid requires GRIB_iDirectionIncrementInDegrees and "
@@ -859,6 +849,181 @@ def _infer_reduced_grid_from_pl(pl: np.ndarray, n: int | None) -> str | Gaussian
     if np.array_equal(pl.astype(np.int64), octahedral_pl(inferred_n)):
         return f"O{inferred_n}"
     return classic_reduced_grid_from_pl(inferred_n, pl)
+
+
+def _infer_regular_ll_from_grib_attrs(
+    attrs: Mapping[str, Any],
+    *,
+    lon_step: float,
+    lat_step: float,
+) -> RegularLatLonGrid:
+    ni = _int_attr(attrs, "GRIB_Ni", "Ni", "GRIB_Nx", "Nx")
+    nj = _int_attr(attrs, "GRIB_Nj", "Nj", "GRIB_Ny", "Ny")
+    npts = _int_attr(attrs, "GRIB_numberOfPoints", "numberOfPoints")
+    lat_first = _float_attr(
+        attrs,
+        "GRIB_latitudeOfFirstGridPointInDegrees",
+        "latitudeOfFirstGridPointInDegrees",
+    )
+    lat_last = _float_attr(
+        attrs,
+        "GRIB_latitudeOfLastGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+    )
+    lon_first = _float_attr(
+        attrs,
+        "GRIB_longitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+    )
+    lon_last = _float_attr(
+        attrs,
+        "GRIB_longitudeOfLastGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+    )
+    j_scans_pos = _int_attr(attrs, "GRIB_jScansPositively", "jScansPositively")
+    i_scans_neg = _int_attr(attrs, "GRIB_iScansNegatively", "iScansNegatively")
+
+    if ni is not None and ni < 2:
+        raise ValueError(f"regular_ll GRIB_Ni must be >= 2, got {ni}")
+    if nj is not None and nj < 2:
+        raise ValueError(f"regular_ll GRIB_Nj must be >= 2, got {nj}")
+    if ni is not None and nj is not None and npts is not None and int(npts) != int(ni) * int(nj):
+        raise ValueError(
+            f"regular_ll GRIB_numberOfPoints={npts} is inconsistent with Ni={ni}, Nj={nj}"
+        )
+    if j_scans_pos is not None and j_scans_pos not in (0, 1):
+        raise ValueError(f"regular_ll GRIB_jScansPositively must be 0 or 1, got {j_scans_pos}")
+    if i_scans_neg is not None and i_scans_neg not in (0, 1):
+        raise ValueError(f"regular_ll GRIB_iScansNegatively must be 0 or 1, got {i_scans_neg}")
+
+    n_lat_div = int(round(180.0 / lat_step))
+    n_lon_div = int(round(360.0 / lon_step))
+    divides_sphere = bool(
+        n_lat_div > 0
+        and n_lon_div > 0
+        and np.isclose(n_lat_div * lat_step, 180.0, rtol=0.0, atol=1.0e-10)
+        and np.isclose(n_lon_div * lon_step, 360.0, rtol=0.0, atol=1.0e-10)
+    )
+
+    if ni is not None and nj is not None:
+        nlat, nlon = int(nj), int(ni)
+    elif nj is not None and npts is not None and int(npts) % int(nj) == 0:
+        nlat, nlon = int(nj), int(npts) // int(nj)
+    elif ni is not None and npts is not None and int(npts) % int(ni) == 0:
+        nlon, nlat = int(ni), int(npts) // int(ni)
+    else:
+        include_poles_glob = bool(
+            divides_sphere and npts is not None and int(npts) == (n_lat_div + 1) * n_lon_div
+        )
+        nlat = (n_lat_div + 1) if include_poles_glob else n_lat_div
+        nlon = n_lon_div
+        if npts is not None and int(npts) != nlat * nlon:
+            if lat_first is not None and lat_last is not None:
+                nj_est = int(round(abs(lat_last - lat_first) / lat_step)) + 1
+                if nj_est >= 2 and int(npts) % nj_est == 0:
+                    nlat, nlon = nj_est, int(npts) // nj_est
+            if int(npts) != nlat * nlon:
+                raise ValueError(
+                    f"regular_ll GRIB_numberOfPoints={npts} is inconsistent with grid steps "
+                    f"({lat_step}, {lon_step})"
+                )
+        if nj is not None:
+            nlat = int(nj)
+        if ni is not None:
+            nlon = int(ni)
+
+    if nlat < 2 or nlon < 2:
+        raise ValueError(f"regular_ll grid requires at least 2x2 points, got {nlat}x{nlon}")
+
+    if j_scans_pos is not None:
+        j_pos = bool(j_scans_pos == 1)
+        if lat_first is not None and lat_last is not None:
+            if (j_pos and lat_last < lat_first - 1.0e-5) or (
+                not j_pos and lat_last > lat_first + 1.0e-5
+            ):
+                raise ValueError(
+                    f"regular_ll GRIB_jScansPositively={j_scans_pos} conflicts with "
+                    f"latitude bounds ({lat_first}, {lat_last})"
+                )
+    elif lat_first is not None and lat_last is not None:
+        j_pos = bool(lat_last > lat_first)
+    elif lat_first is not None:
+        j_pos = bool(lat_first < 0.0)
+    elif lat_last is not None:
+        j_pos = bool(lat_last > 0.0)
+    else:
+        j_pos = False
+
+    if i_scans_neg is not None:
+        i_neg = bool(i_scans_neg == 1)
+    elif lon_first is not None and lon_last is not None:
+        fwd_err = abs(((lon_first + (nlon - 1) * lon_step - lon_last + 180.0) % 360.0) - 180.0)
+        bwd_err = abs(((lon_first - (nlon - 1) * lon_step - lon_last + 180.0) % 360.0) - 180.0)
+        i_neg = bool(bwd_err < fwd_err and bwd_err <= max(1.0e-4, 1.0e-3 * lon_step))
+    else:
+        i_neg = False
+
+    lon_tol = max(1.0e-3, 1.0e-2 * lon_step)
+    lat_tol = max(1.0e-3, 1.0e-2 * lat_step)
+
+    if divides_sphere and nlon == n_lon_div and nlat in (n_lat_div, n_lat_div + 1) and not j_pos and not i_neg:
+        include_poles = nlat == n_lat_div + 1
+        exp_lat_first = 90.0 if include_poles else 90.0 - 0.5 * lat_step
+        exp_lat_last = -exp_lat_first
+        if (lat_first is None or abs(lat_first - exp_lat_first) <= 1.0e-5) and (
+            lat_last is None or abs(lat_last - exp_lat_last) <= 1.0e-5
+        ):
+            eff_lon_start = 0.0 if lon_first is None else lon_first
+            if lon_last is not None:
+                end_err = abs(
+                    ((eff_lon_start + (nlon - 1) * lon_step - lon_last + 180.0) % 360.0) - 180.0
+                )
+                if end_err > lon_tol:
+                    raise ValueError(
+                        f"regular_ll longitude bounds ({eff_lon_start}, {lon_last}) conflict "
+                        f"with Ni={nlon}, dlon={lon_step}"
+                    )
+            return regular_latlon_grid(
+                lat_step=lat_step,
+                lon_step=lon_step,
+                include_poles=include_poles,
+                lon_start=eff_lon_start,
+            )
+
+    lat_step_signed = lat_step if j_pos else -lat_step
+    if lat_first is not None:
+        lat_arr = lat_first + np.arange(nlat, dtype=np.float64) * lat_step_signed
+        if lat_last is not None and abs(lat_arr[-1] - lat_last) > lat_tol:
+            raise ValueError(
+                f"regular_ll latitude bounds ({lat_first}, {lat_last}) conflict with "
+                f"Nj={nlat}, dlat={lat_step}, jScansPositively={int(j_pos)}"
+            )
+    elif lat_last is not None:
+        lat_arr = lat_last - np.arange(nlat - 1, -1, -1, dtype=np.float64) * lat_step_signed
+    else:
+        if divides_sphere and nlat == n_lat_div + 1:
+            lat_arr = 90.0 - np.arange(nlat, dtype=np.float64) * lat_step
+            lat_arr[-1] = -90.0
+        else:
+            lat_arr = 90.0 - (np.arange(nlat, dtype=np.float64) + 0.5) * lat_step
+        if j_pos:
+            lat_arr = lat_arr[::-1].copy()
+
+    lon_step_signed = -lon_step if i_neg else lon_step
+    if lon_first is None and lon_last is not None:
+        lon_arr = lon_last - np.arange(nlon - 1, -1, -1, dtype=np.float64) * lon_step_signed
+    else:
+        eff_lon_first = 0.0 if lon_first is None else float(lon_first)
+        lon_arr = eff_lon_first + np.arange(nlon, dtype=np.float64) * lon_step_signed
+        if lon_last is not None:
+            end_err = abs(((lon_arr[-1] - lon_last + 180.0) % 360.0) - 180.0)
+            if end_err > lon_tol:
+                raise ValueError(
+                    f"regular_ll longitude bounds ({eff_lon_first}, {lon_last}) conflict "
+                    f"with Ni={nlon}, dlon={lon_step}, iScansNegatively={int(i_neg)}"
+                )
+
+    return regular_latlon_grid(latitudes=lat_arr, longitudes=lon_arr)
 
 
 def _validate_regular_point_count(attrs: Mapping, n: int) -> None:

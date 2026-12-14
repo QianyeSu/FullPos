@@ -273,7 +273,7 @@ def _run_kinetic_energy_spectrum(
             parse_grid = _get_fn(".grids", "parse_grid")
             extract_dims = _get_fn(".interpolation._grid_utils", "_extract_da_horiz_dims")
 
-            resolved_grid = resolve_source_grid(u_da, grid) if grid is None else parse_grid(grid)
+            resolved_grid = parse_grid(resolve_source_grid(u_da, grid))
             hdims, leading_dims = extract_dims(u_da, resolved_grid)
             target_dims = (*leading_dims, *hdims)
             u_view = u_da if u_da.dims == target_dims else u_da.transpose(*target_dims)

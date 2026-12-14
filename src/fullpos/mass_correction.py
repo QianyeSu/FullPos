@@ -13,8 +13,7 @@ import numpy as np
 from ._grid_utils import (
     _chunk_slices,
     _horizontal_shape,
-    _move_horizontal_from_end,
-    _move_horizontal_to_end,
+    _move_horizontal_to_end_inv_perm,
     _native_pl,
 )
 from ._physics._dispatch import _extract_eager_array, _has_lazy_storage, _resolve_work_dtype
@@ -81,9 +80,13 @@ def _resolve_spectral_grid(primary: Any, grid: Any) -> GaussianGrid | RegularLat
     if grid is None:
         if not is_dataarray(primary):
             raise ValueError("grid is required for non-DataArray inputs")
-        resolved = resolve_source_grid(primary, None)
+        resolved = parse_grid(resolve_source_grid(primary, None))
+    elif isinstance(grid, (GaussianGrid, RegularLatLonGrid)):
+        resolved = grid
+    elif is_dataarray(primary) and isinstance(grid, str):
+        resolved = parse_grid(resolve_source_grid(primary, grid))
     else:
-        resolved = grid if isinstance(grid, (GaussianGrid, RegularLatLonGrid)) else parse_grid(grid)
+        resolved = parse_grid(grid)
     if isinstance(resolved, GaussianGrid):
         return resolved
     if isinstance(resolved, RegularLatLonGrid):
@@ -297,72 +300,41 @@ def _run_horiz_batch_op(
                 for name, val in extra_items
             ],
         ]
-        moved_back: tuple[int, ...] | None = None
+        inv_perm: tuple[int, ...] | None = None
         leading_shape: tuple[Any, ...] = tuple(int(primary_view.sizes[d]) for d in leading_dims)
     else:
         raw_prim = primary.data if is_dataarray(primary) else primary
         p_arr = raw_prim if _has_lazy_storage(raw_prim) else _extract_eager_array(raw_prim)
-        aligned_items = [("primary", p_arr)]
-        if is_dask_array(p_arr):
-            if isinstance(axis, tuple):
-                norm_axes = tuple(ax + p_arr.ndim if ax < 0 else ax for ax in axis)
-                if len(norm_axes) != horiz_ndim:
-                    raise ValueError("axis tuple length must match horizontal dimensions")
-                perm = [i for i in range(p_arr.ndim) if i not in norm_axes] + list(norm_axes)
-                inv = tuple(perm.index(i) for i in range(p_arr.ndim))
-                p_moved = p_arr.transpose(*perm) if perm != list(range(p_arr.ndim)) else p_arr
-                moved_back = inv if perm != list(range(p_arr.ndim)) else None
+        p_moved, raw_lead, inv_perm = _move_horizontal_to_end_inv_perm(p_arr, horiz_shape, axis)
+        leading_shape = tuple(
+            s if (isinstance(s, float) and math.isnan(s)) else int(s) for s in raw_lead
+        )
+        aligned_items = [("primary", p_moved)]
+        for name, val in extra_items:
+            if val is None:
+                aligned_items.append((name, None))
             else:
-                ax_norm = axis + p_arr.ndim if axis < 0 else axis
-                if ax_norm < 0 or ax_norm > p_arr.ndim - horiz_ndim:
-                    raise ValueError("axis out of bounds for horizontal grid")
-                if ax_norm != p_arr.ndim - horiz_ndim:
-                    perm = (
-                        list(range(ax_norm))
-                        + list(range(ax_norm + horiz_ndim, p_arr.ndim))
-                        + list(range(ax_norm, ax_norm + horiz_ndim))
-                    )
-                    p_moved = p_arr.transpose(*perm)
-                    moved_back = tuple(perm.index(i) for i in range(p_arr.ndim))
-                else:
-                    p_moved = p_arr
-                    moved_back = None
-            aligned_items[0] = ("primary", p_moved)
-            leading_shape = tuple(
-                int(x) if not (isinstance(x, float) and math.isnan(x)) else x
-                for x in p_moved.shape[:-horiz_ndim]
-            )
-            for name, val in extra_items:
-                if val is None:
-                    aligned_items.append((name, None))
-                else:
-                    v_raw = val.data if is_dataarray(val) else val
-                    v_arr = v_raw if _has_lazy_storage(v_raw) else _extract_eager_array(v_raw)
-                    if moved_back is not None and v_arr.ndim == p_arr.ndim:
-                        inv_perm = [moved_back.index(i) for i in range(p_arr.ndim)]
-                        v_arr = v_arr.transpose(*inv_perm)
+                v_raw = val.data if is_dataarray(val) else val
+                v_arr = v_raw if _has_lazy_storage(v_raw) else _extract_eager_array(v_raw)
+                if (
+                    name in allow_spatial_only_names
+                    and tuple(v_arr.shape) == horiz_shape
+                    and leading_shape
+                ):
                     aligned_items.append((name, v_arr))
-        else:
-            p_moved, leading_shape, moved_back = _move_horizontal_to_end(p_arr, horiz_shape, axis)
-            aligned_items[0] = ("primary", p_moved)
-            for name, val in extra_items:
-                if val is None:
-                    aligned_items.append((name, None))
                 else:
-                    v_arr = _extract_eager_array(val)
-                    if (
-                        name in allow_spatial_only_names
-                        and v_arr.shape == horiz_shape
-                        and leading_shape
-                    ):
-                        aligned_items.append((name, v_arr))
-                    else:
-                        v_moved, v_lead, _ = _move_horizontal_to_end(v_arr, horiz_shape, axis)
-                        if v_lead != leading_shape:
-                            raise ValueError(
-                                f"{name} leading shape {v_lead!r} does not match {leading_shape!r}"
-                            )
-                        aligned_items.append((name, v_moved))
+                    v_moved, raw_v_lead, _ = _move_horizontal_to_end_inv_perm(
+                        v_arr, horiz_shape, axis
+                    )
+                    v_lead = tuple(
+                        s if (isinstance(s, float) and math.isnan(s)) else int(s)
+                        for s in raw_v_lead
+                    )
+                    if v_lead != leading_shape:
+                        raise ValueError(
+                            f"{name} leading shape {v_lead!r} does not match {leading_shape!r}"
+                        )
+                    aligned_items.append((name, v_moved))
         leading_dims = []
         hdims = ()
 
@@ -410,26 +382,43 @@ def _run_horiz_batch_op(
     if has_lazy:
         import dask.array as lazy_da
 
-        p_raw_dask: tuple[tuple[Any, ...], ...] | None = None
-        for _, cand in aligned_items:
-            if cand is None:
-                continue
-            rc = (
-                cand.data.chunks
-                if (is_dataarray(cand) and is_dask_array(cand.data))
-                else (cand.chunks if is_dask_array(cand) else None)
+        full_ndim = len(leading_shape) + horiz_ndim
+        n_lead = len(leading_shape)
+
+        def _norm_chunks(rc: tuple[tuple[Any, ...], ...]) -> tuple[tuple[Any, ...], ...]:
+            return tuple(
+                tuple(x if (isinstance(x, float) and math.isnan(x)) else int(x) for x in c)
+                for c in rc
             )
-            if rc is not None:
-                cand_chunks: tuple[tuple[Any, ...], ...] = tuple(
-                    tuple(x if math.isnan(x) else int(x) for x in c) for c in rc
-                )
-                p_raw_dask = cand_chunks
-                if any(isinstance(sz, float) and math.isnan(sz) for dc in cand_chunks for sz in dc):
-                    break
-        assert p_raw_dask is not None
-        sp_chunks = p_raw_dask
-        lead_chunks = sp_chunks[:-horiz_ndim]
-        n_lead = len(lead_chunks)
+
+        def _has_unknown_chunks(chunk_tuple: tuple[tuple[Any, ...], ...]) -> bool:
+            return any(isinstance(sz, float) and math.isnan(sz) for dc in chunk_tuple for sz in dc)
+
+        def _lazy_backing(val: Any) -> Any:
+            if is_dataarray(val):
+                return val.data if is_dask_array(val.data) else None
+            return val if is_dask_array(val) else None
+
+        lead_chunks_opt: tuple[tuple[Any, ...], ...] | None = None
+        for _, cand in aligned_items:
+            d_cand = _lazy_backing(cand)
+            if d_cand is None or d_cand.ndim != full_ndim:
+                continue
+            cand_lead = _norm_chunks(d_cand.chunks[:n_lead])
+            if lead_chunks_opt is None or (
+                _has_unknown_chunks(lead_chunks_opt) and not _has_unknown_chunks(cand_lead)
+            ):
+                lead_chunks_opt = cand_lead
+            if not _has_unknown_chunks(lead_chunks_opt):
+                break
+        lead_chunks: tuple[tuple[Any, ...], ...] = (
+            lead_chunks_opt
+            if lead_chunks_opt is not None
+            else tuple((int(s),) for s in leading_shape)
+        )
+        horiz_chunks = tuple((int(s),) for s in horiz_shape)
+        target_chunks_full = (*lead_chunks, *horiz_chunks)
+        sp_chunks = target_chunks_full
 
         lazy_inputs: list[Any] = []
         dask_slots: list[int] = []
@@ -438,18 +427,34 @@ def _run_horiz_batch_op(
             if val is None:
                 dask_slots.append(-1)
                 captured[idx] = None
-            elif is_dask_array(val) or (is_dataarray(val) and is_dask_array(val.data)):
-                d_arr = val.data if is_dataarray(val) else val
-                h_start = max(0, d_arr.ndim - horiz_ndim)
-                if any(len(d_arr.chunks[ax]) > 1 for ax in range(h_start, d_arr.ndim)):
-                    d_arr = d_arr.rechunk({ax: -1 for ax in range(h_start, d_arr.ndim)})
+                continue
+            d_arr = _lazy_backing(val)
+            if d_arr is not None:
+                rechunk_spec: dict[int, Any] = {}
+                if d_arr.ndim == full_ndim:
+                    for ax in range(n_lead):
+                        if d_arr.chunks[ax] != lead_chunks[ax] and not _has_unknown_chunks(
+                            (lead_chunks[ax],)
+                        ):
+                            rechunk_spec[ax] = lead_chunks[ax]
+                    h_start = n_lead
+                else:
+                    h_start = max(0, d_arr.ndim - horiz_ndim)
+                for ax in range(h_start, d_arr.ndim):
+                    if len(d_arr.chunks[ax]) > 1:
+                        rechunk_spec[ax] = -1
+                if rechunk_spec:
+                    d_arr = d_arr.rechunk(rechunk_spec)
                 dask_slots.append(len(lazy_inputs))
                 lazy_inputs.append(d_arr)
+            elif idx == 0:
+                p_eager = _extract_eager_array(val)
+                p_dask = lazy_da.from_array(p_eager, chunks=target_chunks_full)
+                dask_slots.append(len(lazy_inputs))
+                lazy_inputs.append(p_dask)
             else:
                 dask_slots.append(-1)
                 captured[idx] = _extract_eager_array(val)
-
-        target_chunks_full = (*lead_chunks, *tuple((int(s),) for s in horiz_shape))
 
         def _slice_captured_block(
             arr_c: np.ndarray,
@@ -488,24 +493,47 @@ def _run_horiz_batch_op(
         ) -> np.ndarray:
             if s_arr.size <= 1 or not n_lead:
                 return s_arr.reshape(-1)
+            s_work = s_arr
+            if (
+                s_work.ndim == 1
+                and n_lead >= 2
+                and all(isinstance(d, int) for d in leading_shape)
+                and s_work.size == math.prod(leading_shape)
+            ):
+                s_work = s_work.reshape(leading_shape)
             lead_locs = locs[:n_lead] if locs and len(locs) >= n_lead else None
             if lead_locs and not any(
                 (isinstance(lo, float) and math.isnan(lo)) or (isinstance(hi, float) and math.isnan(hi))
                 for lo, hi in lead_locs
             ):
-                if s_arr.ndim == n_lead:
+                if s_work.ndim == n_lead:
                     return np.asarray(
-                        s_arr[tuple(slice(int(lo), int(hi)) for lo, hi in lead_locs)],
+                        s_work[tuple(slice(int(lo), int(hi)) for lo, hi in lead_locs)],
                         dtype=np.float64,
                     ).reshape(-1)
-                if s_arr.ndim == 1 and n_lead == 1:
-                    return np.asarray(s_arr[int(lead_locs[0][0]) : int(lead_locs[0][1])], dtype=np.float64)
-            if chunk_loc is not None and len(chunk_loc) >= n_lead and s_arr.ndim == 1 and n_lead == 1:
-                step = int(blk_lead[0])
-                c0 = int(chunk_loc[0])
-                if s_arr.shape[0] % len(lead_chunks[0]) == 0 and (s_arr.shape[0] // len(lead_chunks[0])) == step:
-                    return np.asarray(s_arr[c0 * step : (c0 + 1) * step], dtype=np.float64)
-            return s_arr.reshape(-1)
+                if s_work.ndim == 1 and n_lead == 1:
+                    return np.asarray(s_work[int(lead_locs[0][0]) : int(lead_locs[0][1])], dtype=np.float64)
+            if chunk_loc is not None and len(chunk_loc) >= n_lead:
+                if s_work.ndim == n_lead:
+                    slices: list[slice] = []
+                    for ax in range(n_lead):
+                        d_len, b_len, n_chk = int(s_work.shape[ax]), int(blk_lead[ax]), len(lead_chunks[ax])
+                        if n_chk == 1 or d_len == b_len:
+                            slices.append(slice(None))
+                        elif d_len % n_chk == 0 and (d_len // n_chk) == b_len:
+                            step = d_len // n_chk
+                            slices.append(slice(int(chunk_loc[ax]) * step, (int(chunk_loc[ax]) + 1) * step))
+                        else:
+                            raise ValueError(
+                                f"cannot align scalar array length {d_len} across {n_chk} unknown chunks on axis {ax}"
+                            )
+                    return np.asarray(s_work[tuple(slices)], dtype=np.float64).reshape(-1)
+                if s_work.ndim == 1 and n_lead == 1:
+                    step = int(blk_lead[0])
+                    c0 = int(chunk_loc[0])
+                    if s_work.shape[0] % len(lead_chunks[0]) == 0 and (s_work.shape[0] // len(lead_chunks[0])) == step:
+                        return np.asarray(s_work[c0 * step : (c0 + 1) * step], dtype=np.float64)
+            return s_work.reshape(-1)
 
         def _pack_horiz(*blocks: np.ndarray, block_info: dict[Any, Any] | None = None) -> np.ndarray:
             bi = block_info or {}
@@ -621,12 +649,10 @@ def _run_horiz_batch_op(
             }
 
     if not is_da:
-        if moved_back is not None:
+        if inv_perm is not None:
             for k in horiz_outputs:
                 if k in res_map:
-                    res_map[k] = _move_horizontal_from_end(
-                        res_map[k], horiz_shape, moved_back, horiz_ndim
-                    )
+                    res_map[k] = res_map[k].transpose(*inv_perm)
         return res_map
 
     xr_mod = import_xarray()
