@@ -1536,6 +1536,34 @@ pub fn apply_csr_batch<T: FullposFloat>(
     )
 }
 
+/// Apply a precomputed CSR weight matrix `(row_ptr, col_idx, weights)` directly into a
+/// caller-provided C-contiguous output buffer `out` of length `nfields * n_tgt`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_csr_into_slice<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    values: &[T],
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+    out: &mut [T],
+) -> Result<()> {
+    apply_csr_slabs_into_core(
+        row_ptr,
+        col_idx,
+        weights,
+        n_src,
+        values,
+        nfields,
+        src_mask,
+        missing_mode,
+        None,
+        out,
+    )
+}
+
 /// Apply a precomputed CSR weight matrix in bounded field slabs of at most `slab_fields` fields
 /// per tile wave, capping temporary tile-pointer scratch and keeping active field slices L2/L3-resident.
 #[allow(clippy::too_many_arguments)]
@@ -1580,6 +1608,43 @@ fn apply_csr_slabs_core<T: FullposFloat>(
     missing_mode: MissingValueMode,
     slab_fields_override: Option<usize>,
 ) -> Result<Vec<T>> {
+    let n_tgt = row_ptr.len().saturating_sub(1);
+    let out_len = if nfields > 0 {
+        n_tgt.checked_mul(nfields).ok_or_else(|| {
+            FullposError::InvalidArgument("CSR batch output size overflows usize".to_string())
+        })?
+    } else {
+        0
+    };
+    let mut out = vec![T::ZERO; out_len];
+    apply_csr_slabs_into_core(
+        row_ptr,
+        col_idx,
+        weights,
+        n_src,
+        values,
+        nfields,
+        src_mask,
+        missing_mode,
+        slab_fields_override,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_csr_slabs_into_core<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    values: &[T],
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+    slab_fields_override: Option<usize>,
+    out: &mut [T],
+) -> Result<()> {
     if row_ptr.is_empty() {
         return Err(FullposError::InvalidArgument(
             "row_ptr must have length >= 1".to_string(),
@@ -1603,9 +1668,14 @@ fn apply_csr_slabs_core<T: FullposFloat>(
     }
     let (out_len, per_field_mask) =
         validate_batch_and_mask("CSR", values.len(), n_src, n_tgt, nfields, src_mask, false)?;
-    let mut out = vec![T::ZERO; out_len];
+    if out.len() != out_len {
+        return Err(FullposError::dim_mismatch(
+            format!("{out_len} output elements"),
+            format!("{} output elements", out.len()),
+        ));
+    }
     if n_tgt == 0 {
-        return Ok(out);
+        return Ok(());
     }
 
     let oob = AtomicBool::new(false);
@@ -1615,7 +1685,24 @@ fn apply_csr_slabs_core<T: FullposFloat>(
 
     // Target-row-tiled SpMM fast path: streams in bounded field slabs and bounded waves of
     // `tile_size` target rows with a single reusable flat slice buffer (zero `Vec<Vec<...>>`).
-    if nfields >= 2 && src_mask.is_none() && missing_mode != MissingValueMode::Heaviest {
+    if n_src == 0 {
+        let mask_f = src_mask.map(|_| &[][..]);
+        for out_f in out.chunks_exact_mut(n_tgt) {
+            eval_csr_field(
+                row_ptr,
+                col_idx,
+                weights,
+                nnz_u64,
+                &[],
+                mask_f,
+                out_f,
+                missing_mode,
+                nfields == 1,
+                &oob,
+                &bad_rp,
+            );
+        }
+    } else if nfields >= 2 && src_mask.is_none() && missing_mode != MissingValueMode::Heaviest {
         let eff_slab_fields = match slab_fields_override {
             Some(s) => s.min(nfields).max(1),
             None => {
@@ -1788,7 +1875,7 @@ fn apply_csr_slabs_core<T: FullposFloat>(
             "CSR column index out of bounds for n_src={n_src}"
         )));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[inline]
@@ -2599,5 +2686,50 @@ mod tests {
             0,
         )
         .is_err());
+
+        let mut into_buf = vec![0.0_f64; nfields * n_tgt];
+        apply_csr_into_slice(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &vals,
+            nfields,
+            None,
+            MissingValueMode::MissingIfAny,
+            &mut into_buf,
+        )
+        .unwrap();
+        assert_eq!(baseline, into_buf);
+
+        let mut short_buf = vec![0.0_f64; nfields * n_tgt - 1];
+        assert!(apply_csr_into_slice(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &vals,
+            nfields,
+            None,
+            MissingValueMode::MissingIfAny,
+            &mut short_buf,
+        )
+        .is_err());
+
+        let empty_rp = [0_u64, 0, 0];
+        let mut empty_out = vec![0.0_f32; 4];
+        apply_csr_into_slice(
+            &empty_rp,
+            &[],
+            &[],
+            0,
+            &[] as &[f32],
+            2,
+            None,
+            MissingValueMode::MissingIfAny,
+            &mut empty_out,
+        )
+        .unwrap();
+        assert!(empty_out.iter().all(|v| v.is_nan()));
     }
 }

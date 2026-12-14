@@ -325,7 +325,6 @@ dependencies = [
  "fullpos-vertical",
  "numpy",
  "pyo3",
- "rayon",
 ]
 
 [[package]]
