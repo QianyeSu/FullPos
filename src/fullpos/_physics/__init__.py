@@ -15,6 +15,9 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "ConvectionConstants": (".convection", "ConvectionConstants"),
     "ConvectionDiagConfig": (".convection", "ConvectionDiagConfig"),
     "DECORR_LAT_MODES": (".clouds_fog", "DECORR_LAT_MODES"),
+    "GravityWaveConfig": (".gravity_wave", "GravityWaveConfig"),
+    "GravityWaveConstants": (".gravity_wave", "GravityWaveConstants"),
+    "GwdLevels": (".gravity_wave", "GwdLevels"),
     "LIGHTNING_MODES": (".convection", "LIGHTNING_MODES"),
     "LINOX_PROFILE_MODES": (".convection", "LINOX_PROFILE_MODES"),
     "MoistThermoConstants": (".moist_thermo", "MoistThermoConstants"),
@@ -30,6 +33,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "RSSGROWTH_RHTAB": (".aerosol", "RSSGROWTH_RHTAB"),
     "SEA_FOG_REGIME_CODES": (".clouds_fog", "SEA_FOG_REGIME_CODES"),
     "SEA_SALT_SCHEMES": (".aerosol", "SEA_SALT_SCHEMES"),
+    "SPECTRAL_BINS_OPERATIONAL": (".gravity_wave", "SPECTRAL_BINS_OPERATIONAL"),
+    "SPECTRAL_BINS_SIMPLIFIED": (".gravity_wave", "SPECTRAL_BINS_SIMPLIFIED"),
     "SurfaceLayerConstants": (".surface_layer", "SurfaceLayerConstants"),
     "ThermodynamicConstants": (".._vertical.constants", "ThermodynamicConstants"),
     "VISIBILITY_ALGORITHMS": (".clouds_fog", "VISIBILITY_ALGORITHMS"),
@@ -37,6 +42,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "VisibilityThresholds": (".clouds_fog", "VisibilityThresholds"),
     "cell_area_km2": (".convection", "cell_area_km2"),
     "clip_supersaturation": (".moist_thermo", "clip_supersaturation"),
+    "compute_gwd_levels_from_pressure": (".gravity_wave", "compute_gwd_levels_from_pressure"),
     "compute_njkt_from_pressure": (".convection", "compute_njkt_from_pressure"),
     "diagnose_aerosol_lidar_532nm": (".aerosol", "diagnose_aerosol_lidar_532nm"),
     "diagnose_aerosol_optics_550nm": (".aerosol", "diagnose_aerosol_optics_550nm"),
@@ -79,6 +85,14 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "diagnose_sea_fog": (".clouds_fog", "diagnose_sea_fog"),
     "diagnose_sea_roughness": (".surface_layer", "diagnose_sea_roughness"),
     "diagnose_sea_salt_emission": (".aerosol", "diagnose_sea_salt_emission"),
+    "diagnose_spectral_gwd": (".gravity_wave", "diagnose_spectral_gwd"),
+    "diagnose_spectral_gwd_simplified": (
+        ".gravity_wave",
+        "diagnose_spectral_gwd_simplified",
+    ),
+    "diagnose_sso_drag": (".gravity_wave", "diagnose_sso_drag"),
+    "diagnose_sso_profile": (".gravity_wave", "diagnose_sso_profile"),
+    "diagnose_sso_setup": (".gravity_wave", "diagnose_sso_setup"),
     "diagnose_tofd": (".pbl", "diagnose_tofd"),
     "diagnose_turbulence_edr": (".pbl", "diagnose_turbulence_edr"),
     "diagnose_visibility": (".clouds_fog", "diagnose_visibility"),
@@ -97,7 +111,16 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"_dispatch", "aerosol", "clouds_fog", "convection", "moist_thermo", "pbl", "surface_layer"}
+    {
+        "_dispatch",
+        "aerosol",
+        "clouds_fog",
+        "convection",
+        "gravity_wave",
+        "moist_thermo",
+        "pbl",
+        "surface_layer",
+    }
 )
 
 __all__ = sorted(_OBJECT_EXPORTS)
@@ -163,6 +186,19 @@ if TYPE_CHECKING:
         diagnose_lightning as diagnose_lightning,
         diagnose_lightning_and_nox as diagnose_lightning_and_nox,
         diagnose_lightning_nox as diagnose_lightning_nox,
+    )
+    from .gravity_wave import (
+        SPECTRAL_BINS_OPERATIONAL as SPECTRAL_BINS_OPERATIONAL,
+        SPECTRAL_BINS_SIMPLIFIED as SPECTRAL_BINS_SIMPLIFIED,
+        GravityWaveConfig as GravityWaveConfig,
+        GravityWaveConstants as GravityWaveConstants,
+        GwdLevels as GwdLevels,
+        compute_gwd_levels_from_pressure as compute_gwd_levels_from_pressure,
+        diagnose_spectral_gwd as diagnose_spectral_gwd,
+        diagnose_spectral_gwd_simplified as diagnose_spectral_gwd_simplified,
+        diagnose_sso_drag as diagnose_sso_drag,
+        diagnose_sso_profile as diagnose_sso_profile,
+        diagnose_sso_setup as diagnose_sso_setup,
     )
     from .moist_thermo import (
         MoistThermoConstants as MoistThermoConstants,

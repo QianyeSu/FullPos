@@ -3198,6 +3198,299 @@ def physics_diagnose_lightning_and_nox(
     conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 
+# --- physics_gravity_wave.rs ---
+class GravityWaveConstants:
+    def __new__(
+        cls,
+        *,
+        gkdrag: float | None = None,
+        gkwake: float | None = None,
+        grcrit: float | None = None,
+        gfrcrit: float | None = None,
+        gvsec: float | None = None,
+        gssec: float | None = None,
+        gtsec: float | None = None,
+        grfplm: float | None = None,
+        gtenlim: float | None = None,
+        rlpdrag: float | None = None,
+        gfluxlaun: float | None = None,
+        gfluxlaun2: float | None = None,
+        gfluxlaun3: float | None = None,
+        gcstar: float | None = None,
+        gmstar_l1: float | None = None,
+        gmstar_l2: float | None = None,
+        gmstar_l3: float | None = None,
+        gptwo: float | None = None,
+        gtphygwwms: float | None = None,
+        ggaussa: float | None = None,
+        ggaussb1: float | None = None,
+        ggaussb2: float | None = None,
+        ggaussb3: float | None = None,
+        gcoeff: float | None = None,
+        zlaunchp1: float | None = None,
+        zlaunchp2: float | None = None,
+        zlaunchp3: float | None = None,
+        rplrg: float | None = None,
+        ndiff_strato: int | None = None,
+        nlaunchlev: int | None = None,
+        nslope: int | None = None,
+        ngauss: int | None = None,
+        lrdiff_strato: bool | None = None,
+        ldiag_strato: bool | None = None,
+        lphylin: bool | None = None,
+        lozpr: bool | None = None,
+        lgacalc: bool | None = None,
+        lgsatl: bool | None = None,
+        lgindl: bool | None = None,
+    ) -> GravityWaveConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float | int | bool]) -> GravityWaveConstants: ...
+    @property
+    def gkdrag(self) -> float: ...
+    @property
+    def gkwake(self) -> float: ...
+    @property
+    def grcrit(self) -> float: ...
+    @property
+    def gfrcrit(self) -> float: ...
+    @property
+    def gvsec(self) -> float: ...
+    @property
+    def gssec(self) -> float: ...
+    @property
+    def gtsec(self) -> float: ...
+    @property
+    def grfplm(self) -> float: ...
+    @property
+    def gtenlim(self) -> float: ...
+    @property
+    def rlpdrag(self) -> float: ...
+    @property
+    def gfluxlaun(self) -> float: ...
+    @property
+    def gfluxlaun2(self) -> float: ...
+    @property
+    def gfluxlaun3(self) -> float: ...
+    @property
+    def gcstar(self) -> float: ...
+    @property
+    def gmstar_l1(self) -> float: ...
+    @property
+    def gmstar_l2(self) -> float: ...
+    @property
+    def gmstar_l3(self) -> float: ...
+    @property
+    def gptwo(self) -> float: ...
+    @property
+    def gtphygwwms(self) -> float: ...
+    @property
+    def ggaussa(self) -> float: ...
+    @property
+    def ggaussb1(self) -> float: ...
+    @property
+    def ggaussb2(self) -> float: ...
+    @property
+    def ggaussb3(self) -> float: ...
+    @property
+    def gcoeff(self) -> float: ...
+    @property
+    def zlaunchp1(self) -> float: ...
+    @property
+    def zlaunchp2(self) -> float: ...
+    @property
+    def zlaunchp3(self) -> float: ...
+    @property
+    def rplrg(self) -> float: ...
+    @property
+    def ndiff_strato(self) -> int: ...
+    @property
+    def nlaunchlev(self) -> int: ...
+    @property
+    def nslope(self) -> int: ...
+    @property
+    def ngauss(self) -> int: ...
+    @property
+    def lrdiff_strato(self) -> bool: ...
+    @property
+    def ldiag_strato(self) -> bool: ...
+    @property
+    def lphylin(self) -> bool: ...
+    @property
+    def lozpr(self) -> bool: ...
+    @property
+    def lgacalc(self) -> bool: ...
+    @property
+    def lgsatl(self) -> bool: ...
+    @property
+    def lgindl(self) -> bool: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float | int | bool]: ...
+    def overrides(self) -> dict[str, float | int | bool]: ...
+    def replace(self, **kwargs: float | int | bool | None) -> GravityWaveConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float | int | bool]]]: ...
+
+class GravityWaveConfig:
+    def __new__(
+        cls,
+        *,
+        include_non_orographic: bool | None = None,
+        critical_froude: float | None = None,
+    ) -> GravityWaveConfig: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float | bool]) -> GravityWaveConfig: ...
+    @property
+    def include_non_orographic(self) -> bool: ...
+    @property
+    def critical_froude(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_gwd_constants(self) -> GravityWaveConstants: ...
+    def to_dict(self) -> dict[str, float | bool]: ...
+    def overrides(self) -> dict[str, float | bool]: ...
+    def replace(
+        self,
+        *,
+        include_non_orographic: bool | None = None,
+        critical_froude: float | None = None,
+    ) -> GravityWaveConfig: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float | bool]]]: ...
+
+class GwdLevels:
+    def __new__(
+        cls,
+        *,
+        nktopg: int | None = None,
+        ngwdtop: int | None = None,
+        ngwdlim: int | None = None,
+        nlaunch: int | None = None,
+        nlaunchl: Sequence[int] | None = None,
+    ) -> GwdLevels: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> GwdLevels: ...
+    @property
+    def nktopg(self) -> int: ...
+    @property
+    def ngwdtop(self) -> int: ...
+    @property
+    def ngwdlim(self) -> int: ...
+    @property
+    def nlaunch(self) -> int: ...
+    @property
+    def nlaunchl(self) -> tuple[int, int, int]: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def replace(
+        self,
+        *,
+        nktopg: int | None = None,
+        ngwdtop: int | None = None,
+        ngwdlim: int | None = None,
+        nlaunch: int | None = None,
+        nlaunchl: Sequence[int] | None = None,
+    ) -> GwdLevels: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
+
+def physics_compute_gwd_levels_from_pressure(
+    p_ref: Any,
+    *,
+    pvah: Any | None = None,
+    pvbh: Any | None = None,
+    gwd_constants: GravityWaveConstants | GravityWaveConfig | Mapping[str, float | int | bool] | None = None,
+) -> GwdLevels: ...
+def physics_diagnose_sso_setup(
+    t: Any,
+    u: Any,
+    v: Any,
+    p: Any,
+    p_h: Any,
+    geom: Any,
+    phstd: Any,
+    pgamma: Any,
+    ptheta: Any,
+    psig: Any | None = None,
+    *,
+    ld_gwd: Any | None = None,
+    levels: GwdLevels | Mapping[str, Any] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    gwd_constants: GravityWaveConstants | GravityWaveConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_sso_profile(
+    p_h: Any,
+    rho: Any,
+    stab: Any,
+    vph: Any,
+    ri: Any,
+    tau_init: Any,
+    dmod: Any,
+    psig: Any,
+    phstd: Any,
+    kkcrith: Any,
+    kcrit: Any,
+    kkenvh: Any,
+    kknu: Any,
+    kknu2: Any,
+    *,
+    ld_gwd: Any | None = None,
+    gwd_constants: GravityWaveConstants | GravityWaveConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_sso_drag(
+    p_h: Any,
+    p: Any,
+    geom: Any,
+    t: Any,
+    u: Any,
+    v: Any,
+    phstd: Any,
+    pgamma: Any,
+    ptheta: Any,
+    psig: Any,
+    *,
+    levels: GwdLevels | Mapping[str, Any] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    gwd_constants: GravityWaveConstants | GravityWaveConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_spectral_gwd(
+    t: Any,
+    u: Any,
+    v: Any,
+    p: Any,
+    p_h: Any,
+    geom: Any,
+    lat: Any,
+    gaw: Any,
+    *,
+    precip: Any | None = None,
+    stpreh: Any | None = None,
+    stphi: Any | None = None,
+    sttem: Any | None = None,
+    levels: GwdLevels | Mapping[str, Any] | None = None,
+    klaunch: int | None = None,
+    ptstep: float | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    gwd_constants: GravityWaveConstants | GravityWaveConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_spectral_gwd_simplified(
+    t: Any,
+    u: Any,
+    v: Any,
+    p: Any,
+    p_h: Any,
+    geom: Any,
+    lat: Any,
+    gaw: Any,
+    *,
+    levels: GwdLevels | Mapping[str, Any] | None = None,
+    ptstep: float | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    gwd_constants: GravityWaveConstants | GravityWaveConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+
 # --- remap_927.rs ---
 def apache_remap_927(
     t: Any,
