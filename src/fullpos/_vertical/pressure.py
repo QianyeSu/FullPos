@@ -50,6 +50,11 @@ from .constants import (
     coerce_constants,
     gravity_for_constants,
 )
+from .model_level import (
+    _align_surface_to_target,
+    _compute_fpps_target_ps_da,
+    _resolve_optional_orography,
+)
 
 _TP_CACHE_MAX_BYTES = 128 * 1024 * 1024
 
@@ -179,22 +184,22 @@ def interpolate_to_pressure(
         )
         has_orography_diff = source_orography is not None or target_orography is not None
         can_apache = _can_use_apache_coupled(values, source_selected)
-        if (lescale or has_orography_diff) and not can_apache and not (
-            has_orography_diff and t_name is not None
-        ):
+        coupled = can_apache or (has_orography_diff and t_name is not None)
+        if (lescale or has_orography_diff) and not coupled:
             raise ValueError(
                 "lescale=True requires Dataset input containing t, u, v, and q for native FULLPOS APACHE"
             )
 
+        surface_ref = values[t_name] if (coupled and t_name is not None) else reference
         oro1_da = _resolve_optional_orography(
-            reference,
+            surface_ref,
             source_orography,
             orography_is_geopotential=orography_is_geopotential,
             name="source_orography",
             g_val=g_val,
         )
         oro2_da = _resolve_optional_orography(
-            reference,
+            surface_ref,
             target_orography,
             orography_is_geopotential=orography_is_geopotential,
             name="target_orography",
@@ -207,7 +212,7 @@ def interpolate_to_pressure(
 
         if target_surface_pressure is not None:
             target_ps = _resolve_target_surface_pressure(
-                reference,
+                surface_ref,
                 request.surface_pressure,
                 target_surface_pressure=target_surface_pressure,
             )
@@ -227,7 +232,7 @@ def interpolate_to_pressure(
             target_ps = request.surface_pressure
 
         precomputed_outputs: dict[str, xr.DataArray] | None = None
-        if can_apache or (has_orography_diff and t_name is not None):
+        if coupled:
             precomputed_outputs = _interpolate_pressure_coupled(
                 values,
                 selected=source_selected,
@@ -409,13 +414,6 @@ def _interpolate_pressure_coupled(
         assert u_n is not None and v_n is not None and q_n is not None
         has_uv = True
         has_q = True
-        for name in (u_n, v_n, q_n):
-            candidate = obj[name]
-            if t.dims != candidate.dims or t.shape != candidate.shape:
-                raise ValueError(
-                    f"{t_n} and {name} variables must have matching dimensions and shapes for FULLPOS APACHE"
-                )
-            _validate_same_coords(t, candidate)
     else:
         has_uv = (
             u_n is not None
@@ -423,6 +421,19 @@ def _interpolate_pressure_coupled(
             and (u_n in selected or v_n in selected)
         )
         has_q = q_n is not None and q_n in selected
+
+    active_core: list[str] = []
+    if has_uv and u_n is not None and v_n is not None:
+        active_core.extend((u_n, v_n))
+    if has_q and q_n is not None:
+        active_core.append(q_n)
+    for name in active_core:
+        candidate = obj[name]
+        if t.dims != candidate.dims or t.shape != candidate.shape:
+            raise ValueError(
+                f"{t_n} and {name} variables must have matching dimensions and shapes for FULLPOS APACHE"
+            )
+        _validate_same_coords(t, candidate)
 
     core = (
         {t_n}
@@ -467,30 +478,47 @@ def _interpolate_pressure_coupled(
         if single_chunk
         else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
     )
+    t_sfc_dims = tuple(str(d) for d in t.dims if d != hybrid_dim)
     same_target_ps = target_surface_pressure is request.surface_pressure
+    source_ps_da = _align_surface_to_target(request.surface_pressure, t_sfc_dims, "surface_pressure")
+    target_ps_da = (
+        source_ps_da
+        if same_target_ps
+        else _align_surface_to_target(target_surface_pressure, t_sfc_dims, "target_surface_pressure")
+    )
     use_927_orog = (
         source_orography is not None
         or target_orography is not None
         or float(pdpblc) != 0.0
     )
+    oro1_aligned = (
+        None
+        if (not use_927_orog or source_orography is None)
+        else _align_surface_to_target(source_orography, t_sfc_dims, "source_orography")
+    )
+    oro2_aligned = (
+        None
+        if (not use_927_orog or target_orography is None)
+        else _align_surface_to_target(target_orography, t_sfc_dims, "target_orography")
+    )
     for selection in selections:
         t_block = t.isel(selection) if selection else t
-        ps_flat = _flatten_surface_columns(_surface_block(request.surface_pressure, selection))
+        ps_flat = _flatten_surface_columns(_surface_block(source_ps_da, selection))
         target_ps_flat = (
             ps_flat
             if same_target_ps
-            else _flatten_surface_columns(_surface_block(target_surface_pressure, selection))
+            else _flatten_surface_columns(_surface_block(target_ps_da, selection))
         )
         if use_927_orog:
             oro1_flat = (
                 None
-                if source_orography is None
-                else _flatten_surface_columns(_surface_block(source_orography, selection))
+                if oro1_aligned is None
+                else _flatten_surface_columns(_surface_block(oro1_aligned, selection))
             )
             oro2_flat = (
                 None
-                if target_orography is None
-                else _flatten_surface_columns(_surface_block(target_orography, selection))
+                if oro2_aligned is None
+                else _flatten_surface_columns(_surface_block(oro2_aligned, selection))
             )
             use_ctstar = oro1_flat is not None or oro2_flat is not None
             eff_pdpblc = float(pdpblc)
@@ -593,66 +621,6 @@ def _interpolate_pressure_coupled(
         for name, values in output_values.items()
         if name in selected
     }
-
-
-def _resolve_optional_orography(
-    reference: xr.DataArray,
-    orography,
-    *,
-    orography_is_geopotential: bool,
-    name: str,
-    g_val: float = 9.80665,
-) -> xr.DataArray | None:
-    if orography is None:
-        return None
-    hybrid_dim = _find_hybrid_dim(reference)
-    target_dims = tuple(dim for dim in reference.dims if dim != hybrid_dim)
-    if is_dataarray(orography):
-        da = orography
-    else:
-        xr = import_xarray()
-        arr = np.asarray(orography, dtype=np.float64)
-        if arr.shape == tuple(reference.sizes[d] for d in target_dims):
-            da = xr.DataArray(arr, dims=target_dims)
-        else:
-            spatial_dims = tuple(d for d in target_dims if d != "time")
-            if arr.shape == tuple(reference.sizes[d] for d in spatial_dims):
-                da = xr.DataArray(arr, dims=spatial_dims)
-            else:
-                raise ValueError(
-                    f"{name} shape {arr.shape} must match {target_dims} or {spatial_dims}"
-                )
-    if "time" in target_dims and "time" not in da.dims:
-        da = da.expand_dims({"time": reference.sizes["time"]})
-    da = _align_surface_pressure(reference, da)
-    if not orography_is_geopotential:
-        da = da * g_val
-    return da
-
-
-def _compute_fpps_target_ps_da(
-    *,
-    t_da: xr.DataArray,
-    q_da: xr.DataArray | None,
-    request_ak: np.ndarray,
-    request_bk: np.ndarray,
-    hybrid_dim: str,
-    source_ps: xr.DataArray,
-    oro1: xr.DataArray,
-    oro2: xr.DataArray,
-    constants=None,
-) -> xr.DataArray:
-    _vertical_native = _get_vertical_native()
-    t_flat = _flatten_hybrid_columns(t_da, hybrid_dim)
-    q_flat = None if q_da is None else _flatten_hybrid_columns(q_da, hybrid_dim)
-    ps_flat = _flatten_surface_columns(source_ps)
-    o1_flat = _flatten_surface_columns(oro1)
-    o2_flat = _flatten_surface_columns(oro2)
-    ps_out = _vertical_native.fpps_terrain_ps(
-        t_flat, request_ak, request_bk, ps_flat, o1_flat, o2_flat, q=q_flat, constants=constants
-    ).reshape(source_ps.shape)
-    xr = import_xarray()
-    return xr.DataArray(ps_out, dims=source_ps.dims, coords=source_ps.coords, name="sp")
 
 
 def _resolve_target_surface_pressure(

@@ -362,6 +362,16 @@ def _resolve_optional_orography(
     target_dims = tuple(dim for dim in reference.dims if dim != hybrid_dim)
     if is_dataarray(orography):
         da = orography
+        if set(da.dims) != set(target_dims):
+            if not set(da.dims).issubset(set(target_dims)):
+                raise ValueError(
+                    f"{name} dims {da.dims} must match non-vertical dims {target_dims}"
+                )
+            for d in da.dims:
+                if d != "time" and da.sizes[d] != reference.sizes[d]:
+                    raise ValueError(
+                        f"{name} dimension {d!r} has size {da.sizes[d]}, expected {reference.sizes[d]}"
+                    )
     else:
         xr_mod = import_xarray()
         arr = np.asarray(orography, dtype=np.float64)
@@ -371,12 +381,20 @@ def _resolve_optional_orography(
             spatial_dims = tuple(d for d in target_dims if d != "time")
             if arr.shape == tuple(reference.sizes[d] for d in spatial_dims):
                 da = xr_mod.DataArray(arr, dims=spatial_dims)
+            elif (
+                1 <= arr.ndim < len(target_dims)
+                and arr.shape == tuple(reference.sizes[d] for d in target_dims[-arr.ndim:])
+            ):
+                da = xr_mod.DataArray(arr, dims=target_dims[-arr.ndim:])
             else:
                 raise ValueError(
                     f"{name} shape {arr.shape} must match {target_dims} or {spatial_dims}"
                 )
-    if "time" in target_dims and "time" not in da.dims:
-        da = da.expand_dims({"time": reference.sizes["time"]})
+    missing_dims = {d: reference.sizes[d] for d in target_dims if d not in da.dims}
+    if missing_dims:
+        da = da.expand_dims(missing_dims)
+    if da.dims != target_dims and set(da.dims) == set(target_dims):
+        da = da.transpose(*target_dims)
     da = align_surface_pressure(reference, da)
     return da if orography_is_geopotential else (da * g_val)
 

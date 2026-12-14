@@ -420,6 +420,7 @@ def _column_cumsum_impl(
                 name=reference.name,
             )
 
+        out_nlev = reference.sizes[vdim] + (1 if eff_loc == "half" else 0)
         out_vdim = vdim if eff_loc == "full" else f"{vdim}_half"
         all_out_dims = list(
             dict.fromkeys(
@@ -432,6 +433,10 @@ def _column_cumsum_impl(
         if eff_loc == "full" and vdim in values.coords and values.coords[vdim].ndim == 1:
             c = values.coords[vdim]
             shared_coords[vdim] = xr_mod.IndexVariable(c.dims, c.values, dict(c.attrs))
+        elif eff_loc == "half" and coord_mode == "p_half" and p_1d and p_obj is not None:
+            arr = np.asarray(p_obj)
+            if arr.size == out_nlev:
+                shared_coords[out_vdim] = xr_mod.IndexVariable((out_vdim,), arr, {"units": "Pa"})
         data_vars: dict[str, Any] = {}
         for name in selected:
             da = values[name]

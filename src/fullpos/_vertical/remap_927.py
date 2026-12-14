@@ -1868,11 +1868,18 @@ def _remap_mapping_3d(
     )
     v_ax = (0 if t_in.ndim == h_ndim + 1 else 1) if vertical_axis is None else vertical_axis
     norm_v_ax = v_ax + t_in.ndim if v_ax < 0 else v_ax
+    if norm_v_ax < 0 or norm_v_ax >= t_in.ndim:
+        raise ValueError(f"vertical_axis {vertical_axis} out of bounds for shape {t_in.shape}")
     h_axes = (
         tuple(range(t_in.ndim - h_ndim, t_in.ndim))
         if axis is None
         else ((axis,) if isinstance(axis, int) else tuple(axis))
     )
+    norm_h_axes = tuple(a + t_in.ndim if a < 0 else a for a in h_axes)
+    if norm_v_ax in norm_h_axes:
+        raise ValueError(
+            f"vertical_axis {norm_v_ax} cannot overlap horizontal axes {norm_h_axes}"
+        )
 
     ak_src, bk_src = _extract_hybrid_ab(None, hybrid_coefficients, t_in.shape[norm_v_ax])
     ak_tgt, bk_tgt, tgt_p, nout, *_ = _resolve_target_vertical_spec(
@@ -1886,19 +1893,26 @@ def _remap_mapping_3d(
         q_in,
         tr_ins,
         regridder=active_regridder,
-        h_axes=h_axes,
+        h_axes=norm_h_axes,
         chunk_size=chunk_size,
         vector_3d=vector_3d,
         rotate_from_grid=rotate_from_grid,
         rotate_to_grid=rotate_to_grid,
     )
     work_dtype = _resolve_work_dtype(t_h, u_h, v_h, q_h, extra=tr_hs)
+    if active_regridder is not None:
+        n_non_h_before = sum(1 for i in range(norm_v_ax) if i not in norm_h_axes)
+        post_v_ax = n_non_h_before + (
+            len(active_regridder.target_shape) if min(norm_h_axes) < norm_v_ax else 0
+        )
+    else:
+        post_v_ax = norm_v_ax
 
-    t_3d, outer_shape, inner_shape, _ = view_nd_strided_3d(t_h, norm_v_ax, work_dtype)
-    u_3d = None if u_h is None else view_nd_strided_3d(u_h, norm_v_ax, work_dtype)[0]
-    v_3d = None if v_h is None else view_nd_strided_3d(v_h, norm_v_ax, work_dtype)[0]
-    q_3d = None if q_h is None else view_nd_strided_3d(q_h, norm_v_ax, work_dtype)[0]
-    tr_3ds = [view_nd_strided_3d(tr, norm_v_ax, work_dtype)[0] for tr in tr_hs]
+    t_3d, outer_shape, inner_shape, _ = view_nd_strided_3d(t_h, post_v_ax, work_dtype)
+    u_3d = None if u_h is None else view_nd_strided_3d(u_h, post_v_ax, work_dtype)[0]
+    v_3d = None if v_h is None else view_nd_strided_3d(v_h, post_v_ax, work_dtype)[0]
+    q_3d = None if q_h is None else view_nd_strided_3d(q_h, post_v_ax, work_dtype)[0]
+    tr_3ds = [view_nd_strided_3d(tr, post_v_ax, work_dtype)[0] for tr in tr_hs]
 
     sp_raw = surface_pressure if surface_pressure is not None else values.get("sp", values.get("ps"))
     if sp_raw is None:

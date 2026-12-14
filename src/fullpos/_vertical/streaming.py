@@ -89,10 +89,8 @@ def _flatten_opt_pressure_bound(val: Any) -> Any:
     if val is None:
         return None
     norm = normalize_surface_pressure_to_pa(val, allow_lnsp=False, update_attrs=True)
-    if is_dataarray(norm) and norm.ndim == 0:
-        return float(norm.values)
-    if np.isscalar(norm):
-        return norm
+    if np.ndim(norm) == 0:
+        return float(norm.values if is_dataarray(norm) else norm)
     return _flatten_surface(norm)[0]
 
 
@@ -292,7 +290,8 @@ class HydrostaticStreamState:
         constants : ThermodynamicConstantsLike, optional
             Custom thermodynamic constants; defaults to OpenIFS CY49R1 values.
         """
-        ps_flat, _, _, _ = _flatten_surface(ps)
+        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+        ps_flat, _, _, _ = _flatten_surface(ps_norm)
         phis_flat, _, _, _ = _flatten_surface(phis)
         return _native_sym("HydrostaticStreamState").new_hybrid(
             np.ascontiguousarray(_as_array(ak), dtype=np.float64),
@@ -1596,6 +1595,7 @@ class StreamingFreezingLevelAccumulator(_EarlyExitHybridAccumulatorMixin[dict[st
         subfreezing_mode: str = "nan",
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
+        vertical_axis: int | None = None,
     ) -> StreamingFreezingLevelAccumulator:
         """Construct a bottom-up hybrid freezing-level (``FPZ0``) accumulator.
 
@@ -1614,6 +1614,7 @@ class StreamingFreezingLevelAccumulator(_EarlyExitHybridAccumulatorMixin[dict[st
             str(subfreezing_mode),
             _coerce_const_dict(constants),
             int(input_itemsize),
+            vertical_axis=vertical_axis,
         )
 
     def update(self, k_start: int, k_stop: int, t: Any, q: Any = None) -> bool:
@@ -1642,6 +1643,7 @@ class StreamingCloudBaseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, n
         ceiling_threshold: float = 0.5,
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
+        vertical_axis: int | None = None,
     ) -> StreamingCloudBaseAccumulator:
         """Construct a bottom-up hybrid cloud-base & BKN ceiling accumulator from cloud-fraction thresholds."""
         zs_flat, _, _, _ = _flatten_surface(z_sfc)
@@ -1654,6 +1656,7 @@ class StreamingCloudBaseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, n
             float(ceiling_threshold),
             _coerce_const_dict(constants),
             int(input_itemsize),
+            vertical_axis=vertical_axis,
         )
 
     def update(self, k_start: int, k_stop: int, cc: Any, t: Any, q: Any = None) -> bool:
@@ -1684,6 +1687,7 @@ class StreamingSrhAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndar
         top_height_m: float = 3000.0,
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
+        vertical_axis: int | None = None,
     ) -> StreamingSrhAccumulator:
         """Construct a bottom-up Storm-Relative Helicity (``FPSRH``) accumulator up to ``top_height_m`` [m] AGL using storm motion ``(storm_u, storm_v)``."""
         su_flat, _, _, _ = _flatten_surface(storm_u)
@@ -1699,6 +1703,7 @@ class StreamingSrhAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndar
             float(top_height_m),
             _coerce_const_dict(constants),
             int(input_itemsize),
+            vertical_axis=vertical_axis,
         )
 
     def update(self, k_start: int, k_stop: int, u: Any, v: Any, t: Any, q: Any = None) -> bool:
@@ -1750,9 +1755,11 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
         conv_precip_scale: float = 0.0,
         constants: ThermodynamicConstantsLike | None = None,
         von_karman: float = 0.4,
+        vertical_axis: int | None = None,
     ) -> StreamingWindGustAccumulator:
         """Construct a bottom-up OpenIFS ``SPPGUST`` accumulator (10 m speed + turbulence + ``c_conv * max(0, |V850| - |V950|)``)."""
-        ps_flat, _, _, _ = _flatten_surface(ps)
+        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+        ps_flat, _, _, _ = _flatten_surface(ps_norm)
         ncol = len(ps_flat)
         return cls._from_hybrid(
             ak,
@@ -1775,6 +1782,7 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
             conv_precip_scale=float(conv_precip_scale),
             constants=_coerce_const_dict(constants),
             von_karman=float(von_karman),
+            vertical_axis=vertical_axis,
         )
 
     def update(self, k_start: int, k_stop: int, u: Any, v: Any) -> bool:
@@ -1807,6 +1815,7 @@ class StreamingPrecipitationTypeAccumulator(_EarlyExitHybridAccumulatorMixin[np.
         use_wet_bulb: bool = False,
         precip_threshold: float = 0.0,
         thresholds: Any = None,
+        vertical_axis: int | None = None,
     ) -> StreamingPrecipitationTypeAccumulator:
         """Construct a bottom-up WMO 4.201 precipitation-type accumulator stopping above ``top_pressure_pa`` [Pa]."""
         from .config import coerce_ptype_thresholds
@@ -1827,6 +1836,7 @@ class StreamingPrecipitationTypeAccumulator(_EarlyExitHybridAccumulatorMixin[np.
             bool(use_wet_bulb),
             float(precip_threshold),
             thresh_dict,
+            vertical_axis=vertical_axis,
         )
 
     def update(
@@ -1862,6 +1872,7 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
         top_pressure_pa: float = 10000.0,
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
+        vertical_axis: int | None = None,
     ) -> StreamingCapeCinAccumulator:
         """Construct a bottom-up surface-parcel CAPE/CIN accumulator integrated from surface up to ``top_pressure_pa`` [Pa]."""
         orog_flat, _, _, _ = _flatten_surface(orog)
@@ -1873,6 +1884,7 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
             float(top_pressure_pa),
             _coerce_const_dict(constants),
             int(input_itemsize),
+            vertical_axis=vertical_axis,
         )
 
     def update(self, k_start: int, k_stop: int, t: Any, q: Any) -> bool:
@@ -1916,6 +1928,7 @@ class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, 
         mode: int | str = 2,
         orog: Any = None,
         config: Any = None,
+        vertical_axis: int | None = None,
     ) -> StreamingTropopauseAccumulator:
         """Construct a bottom-up tropopause accumulator (``wmo``, ``troplev``, ``humidity``, ``troplev_layer``, or ``troplev_wmo``) with early exit."""
         from .config import coerce_tropopause_config
@@ -1945,6 +1958,7 @@ class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, 
             mode_id,
             orog_flat,
             cfg_dict,
+            vertical_axis=vertical_axis,
         )
 
     def update(self, k_start: int, k_stop: int, t: Any, q: Any = None) -> bool:

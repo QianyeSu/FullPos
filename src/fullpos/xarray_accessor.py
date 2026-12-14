@@ -2689,24 +2689,34 @@ class FullposDatasetAccessor(
         v_da = col_mod._align_matching_da(ds[v_var], u_da, lev_dim, v_var, xr)
         q_da = col_mod._align_matching_da(ds[q_var], u_da, lev_dim, q_var, xr)
         t_da = col_mod._align_matching_da(ds[t_var], u_da, lev_dim, t_var, xr)
+        if phi_var is not None and phi_var not in ds:
+            raise KeyError(phi_var)
         phi_da = (
             col_mod._align_matching_da(ds[phi_var], u_da, lev_dim, phi_var, xr)
-            if phi_var is not None and phi_var in ds
+            if phi_var is not None
             else None
         )
+        if (du is None) != (dv is None):
+            raise ValueError("du and dv must be supplied together for streaming_budget")
+
+        sp_in = self._resolve_opt_ds(surface_pressure, "surface_pressure")
+        p_in = self._resolve_opt_ds(pressure, "pressure")
+        ph_in = self._resolve_opt_ds(half_pressures, "half_pressures")
+        du_in = self._resolve_opt_ds(du, "du")
+        dv_in = self._resolve_opt_ds(dv, "dv")
 
         coord_mode, ak_r, bk_r, ps_da, p_1d, p_obj, p_vdim = col_mod._resolve_da_coord_mode(
             u_da,
             vertical_dim=lev_dim,
-            pressure=pressure,
-            half_pressures=half_pressures,
+            pressure=p_in,
+            half_pressures=ph_in,
             hybrid_coefficients=hybrid_coefficients,
-            surface_pressure=surface_pressure,
+            surface_pressure=sp_in,
             ds_context=ds,
             xr_mod=xr,
         )
-        du_da = col_mod._normalize_da_surface_field(du, u_da, lev_dim, "du", xr)
-        dv_da = col_mod._normalize_da_surface_field(dv, u_da, lev_dim, "dv", xr)
+        du_da = col_mod._normalize_da_surface_field(du_in, u_da, lev_dim, "du", xr)
+        dv_da = col_mod._normalize_da_surface_field(dv_in, u_da, lev_dim, "dv", xr)
 
         _, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
             col_mod._resolve_vertical_streaming_plan(
@@ -2814,7 +2824,27 @@ class FullposDatasetAccessor(
                     )
                     ph_c: np.ndarray | None = None
                     if p_half_1d_full is not None:
-                        ph_c = np.ascontiguousarray(p_half_1d_full[ks : ke + 1], dtype=np.float64)
+                        if coord_mode == "p_full" and ps_arg is not None:
+                            high_iface = 0 if is_rev else nlev
+                            if ks <= high_iface <= ke:
+                                n_outer = col_mod._prod(outer_shape)
+                                n_inner = col_mod._prod(inner_shape)
+                                ph_buf = np.broadcast_to(
+                                    p_half_1d_full[ks : ke + 1][None, :, None],
+                                    (n_outer, ke - ks + 1, n_inner),
+                                ).copy()
+                                ph_buf[:, high_iface - ks, :] = np.asarray(
+                                    ps_arg, dtype=np.float64
+                                ).reshape(n_outer, n_inner)
+                                ph_c = ph_buf
+                            else:
+                                ph_c = np.ascontiguousarray(
+                                    p_half_1d_full[ks : ke + 1], dtype=np.float64
+                                )
+                        else:
+                            ph_c = np.ascontiguousarray(
+                                p_half_1d_full[ks : ke + 1], dtype=np.float64
+                            )
                     elif p_blk_base is not None:
                         assert p_vdim is not None
                         if coord_mode == "p_half":
