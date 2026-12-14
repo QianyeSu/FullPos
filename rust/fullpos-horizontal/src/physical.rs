@@ -19,18 +19,10 @@ use rayon::prelude::*;
 
 use crate::conservative_fct::{FloatSliceIn, OwnedFloatVec};
 use crate::plan::should_parallelize;
-use crate::suhow::SourceRowGrid;
+use crate::suhow::{clamp_nan_preserving, SourceRowGrid};
 use crate::vector::ZeroAllocFloat;
 
-/// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure constants (`suethf.F90`).
-const ES_TRIPLE_POINT: f64 = 611.21;
-const R3LES: f64 = 17.502;
-const R4LES: f64 = 32.19;
-const R3IES: f64 = 22.587;
-const R4IES: f64 = -0.7;
-const RTWAT: f64 = RTT;
-const RTICE: f64 = RTT - 23.0;
-const RTWAT_RTICE_R: f64 = 1.0 / (RTWAT - RTICE);
+pub use fullpos_core::thermo::{foealfa, saturation_vapor_pressure};
 
 /// Default ECMWF land-sea mask threshold (`YOMCLI::SMASK = 0.5`).
 pub const DEFAULT_SMASK: f64 = 0.5;
@@ -41,34 +33,41 @@ const LOUIS_B: f64 = 5.0;
 const LOUIS_C: f64 = 5.0;
 const LOUIS_D: f64 = 5.0;
 
-/// ECMWF liquid-phase fraction `FOEALFA(T)` (`fcttre.func.h`).
-#[inline]
-pub fn foealfa(temperature: f64) -> f64 {
-    let x = (temperature.clamp(RTICE, RTWAT) - RTICE) * RTWAT_RTICE_R;
-    (x * x).min(1.0)
+/// Clamp `x` from below at `lo` while strictly propagating non-finite values (`NaN`, `±inf`).
+#[inline(always)]
+fn max_nan(x: f64, lo: f64) -> f64 {
+    if !x.is_finite() || !lo.is_finite() {
+        f64::NAN
+    } else if x < lo {
+        lo
+    } else {
+        x
+    }
 }
 
-/// ECMWF saturation vapor pressure `e_s(T)` [Pa] (`(RETV + 1) * FOEEWM(T)` / `FOEEWMO(T)`).
-#[inline]
-pub fn saturation_vapor_pressure(temperature: f64, water_only: bool) -> f64 {
-    let t = temperature.max(R4LES + 1.0);
-    let ew = ES_TRIPLE_POINT * (R3LES * (t - RTT) / (t - R4LES)).exp();
-    if water_only {
-        return ew;
+/// Clamp `x` from above at `hi` while strictly propagating non-finite values (`NaN`, `±inf`).
+#[inline(always)]
+fn min_nan(x: f64, hi: f64) -> f64 {
+    if !x.is_finite() || !hi.is_finite() {
+        f64::NAN
+    } else if x > hi {
+        hi
+    } else {
+        x
     }
-    let ei = ES_TRIPLE_POINT * (R3IES * (t - RTT) / (t - R4IES)).exp();
-    let alpha = foealfa(t);
-    alpha * ew + (1.0 - alpha) * ei
 }
 
 /// ECMWF `FPSATURCAP` saturation specific humidity `q_sat(T, P)` [kg kg-1] (`fpsaturcap.F90:95-97`).
 #[inline]
 pub fn saturation_specific_humidity(temperature: f64, pressure: f64, water_only: bool) -> f64 {
-    if pressure <= 0.0 || !pressure.is_finite() || !temperature.is_finite() {
+    if !temperature.is_finite() || !pressure.is_finite() {
+        return f64::NAN;
+    }
+    if pressure <= 0.0 {
         return 0.0;
     }
     let es = saturation_vapor_pressure(temperature, water_only);
-    let zqs = (es / ((RETV + 1.0) * pressure)).min(0.5);
+    let zqs = min_nan(es / ((RETV + 1.0) * pressure), 0.5);
     zqs / (1.0 - RETV * zqs)
 }
 
@@ -80,7 +79,13 @@ pub fn relative_humidity_from_q(
     pressure: f64,
     water_only: bool,
 ) -> f64 {
+    if !temperature.is_finite() || !specific_humidity.is_finite() || !pressure.is_finite() {
+        return f64::NAN;
+    }
     let es = saturation_vapor_pressure(temperature, water_only);
+    if !es.is_finite() {
+        return f64::NAN;
+    }
     if es <= 0.0 {
         return 0.0;
     }
@@ -95,12 +100,15 @@ pub fn specific_humidity_from_rh(
     pressure: f64,
     water_only: bool,
 ) -> f64 {
+    if !temperature.is_finite() || !relative_humidity.is_finite() || !pressure.is_finite() {
+        return f64::NAN;
+    }
     if pressure <= 0.0 || relative_humidity <= 0.0 {
         return 0.0;
     }
     let es = saturation_vapor_pressure(temperature, water_only);
-    let ratio = ((relative_humidity * es) / ((RETV + 1.0) * pressure)).min(0.5);
-    (ratio / (1.0 - RETV * ratio)).max(0.0)
+    let ratio = min_nan((relative_humidity * es) / ((RETV + 1.0) * pressure), 0.5);
+    max_nan(ratio / (1.0 - RETV * ratio), 0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -160,11 +168,14 @@ pub struct OrographyCorrectionOutput<T: FullposFloat> {
 /// - Matches OpenIFS `PPPMER`/`FPPS` Taylor series through `O((gamma * dz / T_ref)^3)`.
 #[inline]
 fn adjust_pressure_hydrostatic(sp: f64, t_ref: f64, delta_z: f64, lapse_rate: f64) -> f64 {
-    if delta_z == 0.0 || !sp.is_finite() || sp <= 0.0 {
+    if !sp.is_finite() || !t_ref.is_finite() || !delta_z.is_finite() || !lapse_rate.is_finite() {
+        return f64::NAN;
+    }
+    if delta_z == 0.0 || sp <= 0.0 {
         return sp;
     }
-    let t0 = t_ref.max(100.0);
-    let t_new = (t0 + lapse_rate * delta_z).max(1.0);
+    let t0 = max_nan(t_ref, 100.0);
+    let t_new = max_nan(t0 + lapse_rate * delta_z, 1.0);
     if lapse_rate.abs() > 1.0e-12 {
         let ratio_m1 = (t_new - t0) / t0;
         let exponent = -RG / (RD * lapse_rate);
@@ -242,7 +253,6 @@ pub fn correct_surface_orography<T: FullposFloat>(
     let compute_point = |i: usize| -> (f64, f64, f64, f64, f64) {
         let o_src = source_orography[i].to_f64();
         let o_tgt = target_orography[i].to_f64();
-        let diff = o_tgt - o_src;
 
         let sp_in = sp.map_or(101_325.0, |s| s[i].to_f64());
         let t2m_in = t2m.map_or(f64::NAN, |s| s[i].to_f64());
@@ -250,6 +260,21 @@ pub fn correct_surface_orography<T: FullposFloat>(
         let q2m_in = q2m.map_or(f64::NAN, |s| s[i].to_f64());
         let rh2m_in = rh2m.map_or(f64::NAN, |s| s[i].to_f64());
 
+        let rh2m_adj = if rh2m.is_some() && rh2m_in.is_finite() {
+            if options.clip_humidity {
+                rh2m_in.clamp(0.0, rh_scale)
+            } else {
+                rh2m_in
+            }
+        } else {
+            f64::NAN
+        };
+
+        if !o_src.is_finite() || !o_tgt.is_finite() {
+            return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, rh2m_adj);
+        }
+
+        let diff = o_tgt - o_src;
         // Exact identity when target and source orographies coincide (delta_z == 0).
         if diff == 0.0 {
             return (sp_in, t2m_in, ts_in, q2m_in, rh2m_in);
@@ -258,9 +283,9 @@ pub fn correct_surface_orography<T: FullposFloat>(
         let dz = diff * inv_scale;
         let dt = gamma * dz;
 
-        let t_ref = if t2m.is_some() && t2m_in.is_finite() {
+        let t_ref = if t2m.is_some() {
             t2m_in
-        } else if ts.is_some() && ts_in.is_finite() {
+        } else if ts.is_some() {
             ts_in
         } else {
             RTSUR
@@ -272,69 +297,44 @@ pub fn correct_surface_orography<T: FullposFloat>(
             adjust_pressure_hydrostatic(101_325.0, t_ref, dz, gamma)
         };
         let t2m_adj = if t2m.is_some() {
-            if t2m_in.is_finite() {
-                (t2m_in + dt).max(0.0)
-            } else {
-                t2m_in
-            }
+            max_nan(t2m_in + dt, 0.0)
         } else {
             f64::NAN
         };
         let ts_adj = if ts.is_some() {
-            if ts_in.is_finite() {
-                (ts_in + dt).max(0.0)
-            } else {
-                ts_in
-            }
-        } else {
-            f64::NAN
-        };
-
-        let rh2m_adj = if rh2m.is_some() {
-            if rh2m_in.is_finite() && options.clip_humidity {
-                rh2m_in.clamp(0.0, rh_scale)
-            } else {
-                rh2m_in
-            }
+            max_nan(ts_in + dt, 0.0)
         } else {
             f64::NAN
         };
 
         let q2m_adj = if q2m.is_some() {
             if !q2m_in.is_finite() {
-                q2m_in
+                f64::NAN
             } else {
-                let t_old = if t2m.is_some() && t2m_in.is_finite() {
-                    t2m_in
-                } else {
-                    t_ref
-                };
-                let t_new = if t2m.is_some() && t2m_adj.is_finite() {
+                let t_old = t_ref;
+                let t_new = if t2m.is_some() {
                     t2m_adj
+                } else if ts.is_some() {
+                    ts_adj
                 } else {
-                    (t_old + dt).max(1.0)
+                    max_nan(t_old + dt, 1.0)
                 };
-                let rh_frac = if rh2m.is_some() && rh2m_in.is_finite() {
-                    let raw = rh2m_in / rh_scale;
-                    if options.clip_humidity {
-                        raw.clamp(0.0, 1.0)
-                    } else {
-                        raw.max(0.0)
-                    }
+                let rh_raw = if rh2m.is_some() {
+                    rh2m_in / rh_scale
                 } else {
-                    let raw = relative_humidity_from_q(t_old, q2m_in, sp_in, options.water_only);
-                    if options.clip_humidity {
-                        raw.clamp(0.0, 1.0)
-                    } else {
-                        raw.max(0.0)
-                    }
+                    relative_humidity_from_q(t_old, q2m_in, sp_in, options.water_only)
+                };
+                let rh_frac = if options.clip_humidity {
+                    clamp_nan_preserving(rh_raw, 0.0, 1.0)
+                } else {
+                    max_nan(rh_raw, 0.0)
                 };
                 let q_new = specific_humidity_from_rh(t_new, rh_frac, sp_adj, options.water_only);
                 if options.clip_humidity {
                     let q_sat = saturation_specific_humidity(t_new, sp_adj, options.water_only);
-                    q_new.clamp(0.0, q_sat)
+                    clamp_nan_preserving(q_new, 0.0, q_sat)
                 } else {
-                    q_new.max(0.0)
+                    max_nan(q_new, 0.0)
                 }
             }
         } else {
@@ -1087,7 +1087,7 @@ fn geleyn_pbl_weight(z_target: f64, z_low: f64, z0: f64, bn: f64, b_stab: f64, r
         return 0.0;
     }
     let ratio = z_target / z_low;
-    let b_eff = b_stab.max(1.0e-12);
+    let b_eff = max_nan(b_stab, 1.0e-12);
     let w = if ri >= 0.0 {
         // Stable / neutral boundary layer: logarithmic + linear Monin–Obukhov correction
         ((1.0 + z_target / z0).ln() + ratio * (b_eff - bn)) / b_eff
@@ -1095,13 +1095,13 @@ fn geleyn_pbl_weight(z_target: f64, z_low: f64, z0: f64, bn: f64, b_stab: f64, r
         // Unstable boundary layer (Geleyn 1988 eq. 14): smooth match to neutral at Ri -> 0-
         let term1 = (1.0 + ratio * (bn.exp() - 1.0)).ln();
         let exp_diff = (bn - b_eff).exp();
-        let inner = (1.0 + ratio * (exp_diff - 1.0)).max(1.0e-12);
+        let inner = max_nan(1.0 + ratio * (exp_diff - 1.0), 1.0e-12);
         (term1 - inner.ln()) / b_eff
     };
     if z_target <= z_low {
-        w.clamp(0.0, 1.0)
+        clamp_nan_preserving(w, 0.0, 1.0)
     } else {
-        w.max(0.0)
+        max_nan(w, 0.0)
     }
 }
 
@@ -1156,9 +1156,13 @@ pub fn diagnose_surface_achmt<T: FullposFloat>(
             ));
         }
     }
-    if options.screen_height_t < 0.0 || options.screen_height_u < 0.0 {
+    if !options.screen_height_t.is_finite()
+        || !options.screen_height_u.is_finite()
+        || options.screen_height_t < 0.0
+        || options.screen_height_u < 0.0
+    {
         return Err(FullposError::InvalidArgument(
-            "screen heights must be non-negative".to_string(),
+            "screen heights must be finite and non-negative".to_string(),
         ));
     }
 
@@ -1167,29 +1171,36 @@ pub fn diagnose_surface_achmt<T: FullposFloat>(
 
     let compute_point = |i: usize| -> (f64, f64, f64, f64, f64, f64) {
         let tl = t_low[i].to_f64();
-        let ql = q_low[i].to_f64().max(0.0);
+        let ql_raw = q_low[i].to_f64();
         let ul = u_low[i].to_f64();
         let vl = v_low[i].to_f64();
         let tsurf = ts[i].to_f64();
-        let qsurf = qs[i].to_f64().max(0.0);
-        let zm = z0m[i].to_f64().max(1.0e-5);
-        let zh = z0h[i].to_f64().max(1.0e-6);
-        let zl = z_low
-            .map_or(options.default_z_low, |s| s[i].to_f64())
-            .max(2.0 * zm);
-        let ps = p_surf
-            .map_or(options.default_p_surf, |s| s[i].to_f64())
-            .max(100.0);
+        let qsurf_raw = qs[i].to_f64();
+        let zm_raw = z0m[i].to_f64();
+        let zh_raw = z0h[i].to_f64();
+        let zl_raw = z_low.map_or(options.default_z_low, |s| s[i].to_f64());
+        let ps_raw = p_surf.map_or(options.default_p_surf, |s| s[i].to_f64());
 
         if !(tl.is_finite()
-            && ql.is_finite()
+            && ql_raw.is_finite()
             && ul.is_finite()
             && vl.is_finite()
             && tsurf.is_finite()
-            && qsurf.is_finite())
+            && qsurf_raw.is_finite()
+            && zm_raw.is_finite()
+            && zh_raw.is_finite()
+            && zl_raw.is_finite()
+            && ps_raw.is_finite())
         {
             return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
         }
+
+        let ql = ql_raw.max(0.0);
+        let qsurf = qsurf_raw.max(0.0);
+        let zm = zm_raw.max(1.0e-5);
+        let zh = zh_raw.max(1.0e-6);
+        let zl = zl_raw.max(2.0 * zm);
+        let ps = ps_raw.max(100.0);
 
         // Virtual dry static energies at lowest full level and surface
         let sv_low = RCPD * tl * (1.0 + RETV * ql) + RG * zl;
@@ -1229,11 +1240,18 @@ pub fn diagnose_surface_achmt<T: FullposFloat>(
         let wt = geleyn_pbl_weight(z_t, zl, zh, bnh, bh, ri);
 
         // Dry static energy interpolation -> T2m
-        let t2m = (tsurf + wt * (tl - tsurf + (RG / RCPD) * zl) - (RG / RCPD) * z_t).max(1.0);
+        let t2m = max_nan(
+            tsurf + wt * (tl - tsurf + (RG / RCPD) * zl) - (RG / RCPD) * z_t,
+            1.0,
+        );
         let p2m = ps * (-RG * z_t / (RD * t2m)).exp();
         let q_sat_2m = saturation_specific_humidity(t2m, p2m, options.water_only);
-        let q2m = (qsurf + wt * (ql - qsurf)).clamp(0.0, q_sat_2m);
-        let rh2m = relative_humidity_from_q(t2m, q2m, p2m, options.water_only).clamp(0.0, 1.0);
+        let q2m = clamp_nan_preserving(qsurf + wt * (ql - qsurf), 0.0, q_sat_2m);
+        let rh2m = clamp_nan_preserving(
+            relative_humidity_from_q(t2m, q2m, p2m, options.water_only),
+            0.0,
+            1.0,
+        );
 
         let u10m = wu * ul;
         let v10m = wu * vl;
@@ -2377,4 +2395,129 @@ pub fn diagnose_simulated_reflectivity<T: ZeroAllocFloat>(
         mmh.map(|v| v.into_typed::<T>()),
         dbz.map(|v| v.into_typed::<T>()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thermo_helpers_propagate_nan_and_preserve_finite_parity() {
+        let nan = f64::NAN;
+        assert!(foealfa(nan).is_nan());
+        assert!(saturation_vapor_pressure(nan, false).is_nan());
+        assert!(saturation_vapor_pressure(nan, true).is_nan());
+
+        assert!(saturation_specific_humidity(nan, 101_325.0, false).is_nan());
+        assert!(saturation_specific_humidity(288.0, nan, true).is_nan());
+        assert_eq!(saturation_specific_humidity(288.0, 0.0, false), 0.0);
+
+        assert!(relative_humidity_from_q(nan, 0.008, 101_325.0, false).is_nan());
+        assert!(relative_humidity_from_q(288.0, nan, 101_325.0, false).is_nan());
+        assert!(relative_humidity_from_q(288.0, 0.008, nan, true).is_nan());
+
+        assert!(specific_humidity_from_rh(nan, 0.5, 101_325.0, false).is_nan());
+        assert!(specific_humidity_from_rh(288.0, nan, 101_325.0, false).is_nan());
+        assert!(specific_humidity_from_rh(288.0, 0.5, nan, false).is_nan());
+        assert_eq!(specific_humidity_from_rh(288.0, 0.0, 101_325.0, false), 0.0);
+
+        // Finite OpenIFS fcttre/GPRH round-trip check
+        let es_w = saturation_vapor_pressure(288.15, true);
+        let es_w_ref = 611.21 * (17.502 * (288.15 - RTT) / (288.15 - 32.19)).exp();
+        let es_m = saturation_vapor_pressure(260.0, false);
+        assert!((es_w - es_w_ref).abs() < 1.0e-11 * es_w_ref);
+        assert!(es_m < saturation_vapor_pressure(260.0, true));
+        let q = specific_humidity_from_rh(288.15, 0.65, 101_325.0, false);
+        let rh = relative_humidity_from_q(288.15, q, 101_325.0, false);
+        assert!((rh - 0.65).abs() < 1.0e-13);
+    }
+
+    #[test]
+    fn correct_surface_orography_propagates_non_finite_inputs() {
+        let nan = f64::NAN;
+        for clip_humidity in [true, false] {
+            let opts = OrographyCorrectionOptions {
+                clip_humidity,
+                ..Default::default()
+            };
+            let res = correct_surface_orography(
+                &[nan, 0.0, 0.0, 0.0, 0.0, 0.0],
+                &[1000.0, nan, 1000.0, 1000.0, 1000.0, 1000.0],
+                Some(&[101_325.0, 101_325.0, nan, 101_325.0, 101_325.0, 101_325.0]),
+                Some(&[288.15, 288.15, 288.15, nan, 288.15, 288.15]),
+                Some(&[290.0, 290.0, 290.0, 290.0, nan, 290.0]),
+                Some(&[0.008; 6]),
+                None,
+                opts,
+            )
+            .unwrap();
+            let sp = res.sp.unwrap();
+            let t2m = res.t2m.unwrap();
+            let ts = res.ts.unwrap();
+            let q2m = res.q2m.unwrap();
+            for idx in [0, 1] {
+                assert!(sp[idx].is_nan());
+                assert!(t2m[idx].is_nan());
+                assert!(ts[idx].is_nan());
+                assert!(q2m[idx].is_nan());
+            }
+            // Non-finite sp (idx=2) and non-finite t2m (idx=3) propagate NaN to q2m
+            assert!(sp[2].is_nan() && q2m[2].is_nan());
+            assert!(t2m[3].is_nan() && sp[3].is_nan() && q2m[3].is_nan());
+            // Non-finite ts alone does not corrupt independent t2m/sp/q2m when t2m is finite
+            assert!(ts[4].is_nan() && t2m[4].is_finite() && q2m[4].is_finite());
+            // All-finite point (idx=5)
+            assert!(sp[5].is_finite() && q2m[5].is_finite());
+
+            // Non-finite ts with t2m=None propagates NaN to sp and q2m; non-finite rh2m propagates NaN to q2m
+            let res_ts_rh = correct_surface_orography(
+                &[0.0, 0.0],
+                &[1000.0, 1000.0],
+                Some(&[101_325.0, 101_325.0]),
+                None,
+                Some(&[nan, 290.0]),
+                Some(&[0.008, 0.008]),
+                Some(&[0.6, nan]),
+                opts,
+            )
+            .unwrap();
+            assert!(res_ts_rh.sp.as_ref().unwrap()[0].is_nan());
+            assert!(res_ts_rh.q2m.as_ref().unwrap()[0].is_nan());
+            assert!(res_ts_rh.rh2m.as_ref().unwrap()[1].is_nan());
+            assert!(res_ts_rh.q2m.as_ref().unwrap()[1].is_nan());
+        }
+    }
+
+    #[test]
+    fn diagnose_surface_achmt_propagates_all_ten_non_finite_inputs() {
+        let base = [
+            288.0, 0.006, 5.0, 2.0, 290.0, 0.01, 0.01, 0.001, 10.0, 101_325.0,
+        ];
+        for bad_col in 0..10 {
+            let mut inputs = [[0.0_f64; 1]; 10];
+            for k in 0..10 {
+                inputs[k][0] = if k == bad_col { f64::NAN } else { base[k] };
+            }
+            let out = diagnose_surface_achmt(
+                &inputs[0],
+                &inputs[1],
+                &inputs[2],
+                &inputs[3],
+                &inputs[4],
+                &inputs[5],
+                &inputs[6],
+                &inputs[7],
+                Some(&inputs[8]),
+                Some(&inputs[9]),
+                AchmtOptions::default(),
+            )
+            .unwrap();
+            assert!(out.t2m[0].is_nan(), "bad_col={bad_col}");
+            assert!(out.q2m[0].is_nan(), "bad_col={bad_col}");
+            assert!(out.rh2m[0].is_nan(), "bad_col={bad_col}");
+            assert!(out.u10m[0].is_nan(), "bad_col={bad_col}");
+            assert!(out.v10m[0].is_nan(), "bad_col={bad_col}");
+            assert!(out.wind_speed_10m[0].is_nan(), "bad_col={bad_col}");
+        }
+    }
 }
