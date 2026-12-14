@@ -61,7 +61,7 @@ pub fn should_parallelize(work_items: usize) -> bool {
 #[inline]
 pub fn is_regular_stencil_safe_lat(plat: f64, source_lats: &[f64]) -> bool {
     let nlat = source_lats.len();
-    if nlat < 5 {
+    if nlat < 5 || !plat.is_finite() {
         return false;
     }
     let a = source_lats[2];
@@ -783,7 +783,10 @@ impl RegularHorizontalPlan {
 
         for ty in 0..n_tlat {
             let plat = target_lats[ty * n_tlon];
-            if polar_mode == PolarMode::Legacy && !is_regular_stencil_safe_lat(plat, source_lats) {
+            if polar_mode == PolarMode::Legacy
+                && plat.is_finite()
+                && !is_regular_stencil_safe_lat(plat, source_lats)
+            {
                 let (src_off, polar_lon_table_idx) = if monotonic == MonotonicMode::Clamp4Point {
                     let r = nearest_row_index(plat, source_lats);
                     let n = source_grid.nloen[r];
@@ -980,6 +983,9 @@ impl RegularHorizontalPlan {
                 let fill_pt = |j: usize| -> ([u32; 4], [f64; 4]) {
                     let plat = target_lats[j];
                     let plon = target_lons[j];
+                    if !plat.is_finite() || !plon.is_finite() {
+                        return ([0, 0, 0, 0], [f64::NAN, 0.0, 0.0, 0.0]);
+                    }
                     if polar_mode == PolarMode::Slextpol
                         || is_regular_stencil_safe_lat(plat, source_lats)
                     {
@@ -1024,6 +1030,11 @@ impl RegularHorizontalPlan {
                 let fill_pt = |j: usize| -> ([u32; 12], [f64; 12]) {
                     let plat = target_lats[j];
                     let plon = target_lons[j];
+                    if !plat.is_finite() || !plon.is_finite() {
+                        let mut w = [0.0_f64; 12];
+                        w[0] = f64::NAN;
+                        return ([0; 12], w);
+                    }
                     if polar_mode == PolarMode::Slextpol
                         || is_regular_stencil_safe_lat(plat, source_lats)
                     {
@@ -1068,7 +1079,12 @@ impl RegularHorizontalPlan {
                 let mut indices = vec![[0_u32; 16]; n_targets];
                 let mut weights = vec![[0.0_f64; 16]; n_targets];
                 let fill_pt = |j: usize| -> ([u32; 16], [f64; 16]) {
-                    compute_cubic_qm_point(ext, target_lats[j], target_lons[j], p4jp)
+                    let plat = target_lats[j];
+                    let plon = target_lons[j];
+                    if !plat.is_finite() || !plon.is_finite() {
+                        return ([0; 16], [f64::NAN; 16]);
+                    }
+                    compute_cubic_qm_point(ext, plat, plon, p4jp)
                 };
                 if use_par {
                     indices
@@ -1095,7 +1111,18 @@ impl RegularHorizontalPlan {
             InterpolationMethod::Weno => {
                 let build_pt = |j: usize| -> UnstructuredWenoPoint {
                     let plat = target_lats[j];
-                    let zloo_base = normalize_lon_rad(target_lons[j]);
+                    let plon = target_lons[j];
+                    if !plat.is_finite() || !plon.is_finite() {
+                        return UnstructuredWenoPoint {
+                            src_off: [0; 6],
+                            src_n: [1; 6],
+                            col_base: [0; 6],
+                            zdlo: [f64::NAN; 6],
+                            w_sub: [[f64::NAN; 4]; 3],
+                            pcw: [f64::NAN; 3],
+                        };
+                    }
+                    let zloo_base = normalize_lon_rad(plon);
                     let v_kla = ext.locate_vkla(plat, p4jp);
                     let r = [v_kla - 2, v_kla - 1, v_kla, v_kla + 1, v_kla + 2, v_kla + 3];
                     let ys = [
