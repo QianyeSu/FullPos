@@ -9,7 +9,13 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
-from .._resource_budget import ResourceBudget, resource_budget, scoped_threads
+from .._resource_budget import (
+    PlannerPolicy,
+    ResourceBudget,
+    coerce_planner_policy,
+    resource_budget,
+    scoped_threads,
+)
 from .._vertical._stream_dispatch import (
     leading_chunk_selections,
     parse_chunks_arg,
@@ -114,10 +120,12 @@ RSSDENS_RHTAB: tuple[float, ...] = (
     1111.6,
     1063.1,
 )
-SEA_SALT_SCHEMES: tuple[str, ...] = ("gong", "grythe2014", "albert2016")
+SEA_SALT_SCHEMES: tuple[str, ...] = ("gong", "grythe2014", "albert2016", "tactic", "tactic_nosst")
+DUST_EMISSION_SCHEMES: tuple[str, ...] = ("cy49r1", "tactic")
 
 __all__ = [
     "AERO_SPECIES_NAMES",
+    "DUST_EMISSION_SCHEMES",
     "NUM_AERO_SPECIES",
     "NUM_RH_BINS",
     "RRHTAB",
@@ -145,6 +153,24 @@ _SEA_SALT_ALIASES: dict[str, str] = {
     "2": "albert2016",
     "albert2016": "albert2016",
     "albert": "albert2016",
+    "3": "tactic",
+    "tactic": "tactic",
+    "tactic_sst": "tactic",
+    "4": "tactic_nosst",
+    "tactic_nosst": "tactic_nosst",
+    "tactic_no_sst": "tactic_nosst",
+}
+
+_DUST_EMISSION_ALIASES: dict[str, str] = {
+    "0": "cy49r1",
+    "cy49r1": "cy49r1",
+    "ifs": "cy49r1",
+    "default": "cy49r1",
+    "aer_dustemis": "cy49r1",
+    "1": "tactic",
+    "tactic": "tactic",
+    "tactic_cmip6": "tactic",
+    "nddust2": "tactic",
 }
 
 _AERO_FIELD_ATTRS: dict[str, dict[str, str]] = {
@@ -227,6 +253,7 @@ def _run_3bin_surface_emission(
     num_threads: int | None,
     keep_attrs: bool,
     budget: ResourceBudget | None,
+    policy: PlannerPolicy | None = None,
 ) -> Any:
     prim, prepared = _prepare_pointwise_inputs(primary, extras)
 
@@ -245,6 +272,7 @@ def _run_3bin_surface_emission(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        policy=policy,
         output_names=bin_names,
         n_outputs=3,
     )
@@ -278,10 +306,14 @@ def diagnose_sea_salt_emission(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
 ) -> Any:
-    """Diagnose 3-bin CY49R1 sea-salt surface emission fluxes ``[kg m-2 s-1]`` with shape ``(3, *shape)``."""
+    """Diagnose 3-bin OpenIFS sea-salt surface emission fluxes ``[kg m-2 s-1]`` with shape ``(3, *shape)``."""
     eff_scheme = _normalize_enum(
-        scheme, "scheme", _SEA_SALT_ALIASES, "'gong', 'grythe2014', or 'albert2016'"
+        scheme,
+        "scheme",
+        _SEA_SALT_ALIASES,
+        "'gong', 'grythe2014', 'albert2016', 'tactic', or 'tactic_nosst'",
     )
     resolved_constants = coerce_constants(constants)
     resolved_aero = coerce_aerosol_constants(aerosol_constants)
@@ -307,6 +339,7 @@ def diagnose_sea_salt_emission(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        policy=policy,
     )
 
 
@@ -320,23 +353,50 @@ def diagnose_dust_emission_potential(
     z0m: Any,
     rho_air: Any,
     *,
+    sand_frac: Any = None,
+    lsm: Any = None,
+    scheme: str | int = "cy49r1",
     constants: ThermodynamicConstantsLike = None,
     aerosol_constants: AerosolConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
 ) -> Any:
-    """Diagnose 3-bin CY49R1 desert dust surface emission potential ``[kg m-2 s-1]`` with shape ``(3, *shape)``."""
+    """Diagnose 3-bin OpenIFS desert dust surface emission ``[kg m-2 s-1]`` with shape ``(3, *shape)``."""
+    eff_scheme = _normalize_enum(
+        scheme, "scheme", _DUST_EMISSION_ALIASES, "'cy49r1' or 'tactic'"
+    )
     resolved_constants = coerce_constants(constants)
     resolved_aero = coerce_aerosol_constants(aerosol_constants)
     native_fn = load_native_fn("physics_diagnose_dust_emission_potential")
 
     return _run_3bin_surface_emission(
         u_star,
-        (wind_gust, bare_soil_frac, clay_frac, soil_moisture, snow_depth, z0m, rho_air),
-        kernel=lambda *args: native_fn(
-            *args,
+        (
+            wind_gust,
+            bare_soil_frac,
+            clay_frac,
+            soil_moisture,
+            snow_depth,
+            z0m,
+            rho_air,
+            sand_frac,
+            lsm,
+        ),
+        kernel=lambda u_st, wg, bare, clay, sw, sn, z0, rho, sand, lm: native_fn(
+            u_st,
+            wg,
+            bare,
+            clay,
+            sw,
+            sn,
+            z0,
+            rho,
+            sand_frac=sand,
+            lsm=lm,
+            scheme=eff_scheme,
             constants=resolved_constants,
             aerosol_constants=resolved_aero,
         ),
@@ -344,13 +404,14 @@ def diagnose_dust_emission_potential(
         out_name="dust_emission_potential",
         operator="diagnose_dust_emission_potential",
         history_op=_format_aero_history(
-            "fullpos diagnose_dust_emission_potential", resolved_aero
+            f"fullpos diagnose_dust_emission_potential(scheme={eff_scheme})", resolved_aero
         ),
         resolved_constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        policy=policy,
     )
 
 
@@ -405,10 +466,12 @@ def _run_aerosol_column_op(
     num_threads: int | None,
     keep_attrs: bool,
     budget: ResourceBudget | None,
+    policy: PlannerPolicy | None = None,
 ) -> dict[str, Any]:
     if is_dataset(primary):
         raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
 
+    eff_policy = coerce_planner_policy(policy)
     is_da = is_dataarray(primary)
     primary_shape = tuple(int(s) for s in primary.shape)
     if not primary_shape:
@@ -429,7 +492,11 @@ def _run_aerosol_column_op(
         blk_arrays: Sequence[Any], blk_v_axis: int, blk_spatial: tuple[int, ...]
     ) -> tuple[np.ndarray, ...]:
         req_2d = [_chunk_to_2d(np.asarray(arr), blk_v_axis, work_dtype) for arr in blk_arrays]
-        budget_ctx = resource_budget(budget) if budget is not None else nullcontext()
+        budget_ctx = (
+            resource_budget(budget, policy=eff_policy)
+            if (budget is not None or eff_policy is not None)
+            else nullcontext()
+        )
         with budget_ctx, scoped_threads(num_threads):
             raw_res = kernel(req_2d)
         return tuple(
@@ -628,6 +695,7 @@ def diagnose_aerosol_optics_550nm(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
 ) -> dict[str, Any]:
     """Diagnose CY49R1 ``AER_RAD`` 550 nm hygroscopic aerosol optical properties."""
     sp_pairs = _resolve_species_list(
@@ -683,6 +751,7 @@ def diagnose_aerosol_optics_550nm(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        policy=policy,
     )
 
 
@@ -714,6 +783,7 @@ def diagnose_aerosol_lidar_532nm(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
 ) -> dict[str, Any]:
     """Diagnose CY49R1 ``AER_LIDSIM`` 532 nm molecular/aerosol lidar backscatter and attenuated signals."""
     sp_pairs = _resolve_species_list(
@@ -765,6 +835,7 @@ def diagnose_aerosol_lidar_532nm(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        policy=policy,
     )
 
 
@@ -791,8 +862,9 @@ class _AerosolDataArrayMixin:
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
         keep_attrs: bool = True,
+        policy: PlannerPolicy | None = None,
     ) -> Any:
-        """Diagnose 3-bin CY49R1 sea-salt emissions via :func:`fullpos.physics.diagnose_sea_salt_emission`."""
+        """Diagnose 3-bin OpenIFS sea-salt emissions via :func:`fullpos.physics.diagnose_sea_salt_emission`."""
         return self._call_physics(
             "diagnose_sea_salt_emission",
             self._obj,
@@ -809,6 +881,7 @@ class _AerosolDataArrayMixin:
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
             keep_attrs=keep_attrs,
+            policy=policy,
         )
 
     def diagnose_dust_emission_potential(
@@ -821,6 +894,9 @@ class _AerosolDataArrayMixin:
         z0m: Any,
         rho_air: Any,
         *,
+        sand_frac: Any = None,
+        lsm: Any = None,
+        scheme: str | int = "cy49r1",
         constants: ThermodynamicConstantsLike = None,
         aerosol_constants: AerosolConstantsLike = None,
         chunks: Any = None,
@@ -828,8 +904,9 @@ class _AerosolDataArrayMixin:
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
         keep_attrs: bool = True,
+        policy: PlannerPolicy | None = None,
     ) -> Any:
-        """Diagnose 3-bin CY49R1 dust emission potential via :func:`fullpos.physics.diagnose_dust_emission_potential`."""
+        """Diagnose 3-bin OpenIFS dust emission via :func:`fullpos.physics.diagnose_dust_emission_potential`."""
         return self._call_physics(
             "diagnose_dust_emission_potential",
             self._obj,
@@ -840,6 +917,9 @@ class _AerosolDataArrayMixin:
             snow_depth,
             z0m,
             rho_air,
+            sand_frac=sand_frac,
+            lsm=lsm,
+            scheme=scheme,
             constants=constants,
             aerosol_constants=aerosol_constants,
             chunks=chunks,
@@ -847,6 +927,7 @@ class _AerosolDataArrayMixin:
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
             keep_attrs=keep_attrs,
+            policy=policy,
         )
 
     def diagnose_aerosol_optics_550nm(
@@ -878,6 +959,7 @@ class _AerosolDataArrayMixin:
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
         keep_attrs: bool = True,
+        policy: PlannerPolicy | None = None,
     ) -> dict[str, Any]:
         """Diagnose 550 nm aerosol optics via :func:`fullpos.physics.diagnose_aerosol_optics_550nm`."""
         return self._call_physics(
@@ -909,6 +991,7 @@ class _AerosolDataArrayMixin:
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
             keep_attrs=keep_attrs,
+            policy=policy,
         )
 
     def diagnose_aerosol_lidar_532nm(
@@ -940,6 +1023,7 @@ class _AerosolDataArrayMixin:
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
         keep_attrs: bool = True,
+        policy: PlannerPolicy | None = None,
     ) -> dict[str, Any]:
         """Diagnose 532 nm lidar backscatter via :func:`fullpos.physics.diagnose_aerosol_lidar_532nm`."""
         return self._call_physics(
@@ -971,6 +1055,7 @@ class _AerosolDataArrayMixin:
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
             keep_attrs=keep_attrs,
+            policy=policy,
         )
 
 
@@ -981,6 +1066,20 @@ class _AerosolDatasetMixin:
     _obj: Any
     _call_physics: Callable[..., Any]
     _resolve_ds: Callable[..., list[Any]]
+    _resolve_opt_ds: Callable[..., Any]
+
+    def _resolve_optional_ds_candidates(
+        self,
+        val: Any,
+        candidates: tuple[str, ...],
+        label: str,
+    ) -> Any:
+        if val is not None:
+            return self._resolve_opt_ds(val, label)
+        for name in candidates:
+            if name in self._obj.data_vars:
+                return self._obj[name]
+        return None
 
     def _resolve_ds_species(
         self,
@@ -1013,8 +1112,9 @@ class _AerosolDatasetMixin:
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
         keep_attrs: bool = True,
+        policy: PlannerPolicy | None = None,
     ) -> Any:
-        """Diagnose 3-bin CY49R1 sea-salt emissions from variables in this ``Dataset``."""
+        """Diagnose 3-bin OpenIFS sea-salt emissions from variables in this ``Dataset``."""
         req = self._resolve_ds((
             (wind10, ("wind10", "si10", "u10"), "wind10"),
             (lsm, ("lsm", "land_sea_mask"), "lsm"),
@@ -1034,6 +1134,7 @@ class _AerosolDatasetMixin:
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
             keep_attrs=keep_attrs,
+            policy=policy,
         )
 
     def diagnose_dust_emission_potential(
@@ -1047,6 +1148,9 @@ class _AerosolDatasetMixin:
         snow_depth: Any = None,
         z0m: Any = None,
         rho_air: Any = None,
+        sand_frac: Any = None,
+        lsm: Any = None,
+        scheme: str | int = "cy49r1",
         constants: ThermodynamicConstantsLike = None,
         aerosol_constants: AerosolConstantsLike = None,
         chunks: Any = None,
@@ -1054,8 +1158,12 @@ class _AerosolDatasetMixin:
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
         keep_attrs: bool = True,
+        policy: PlannerPolicy | None = None,
     ) -> Any:
-        """Diagnose 3-bin CY49R1 dust emission potential from variables in this ``Dataset``."""
+        """Diagnose 3-bin OpenIFS dust emission from variables in this ``Dataset``."""
+        eff_scheme = _normalize_enum(
+            scheme, "scheme", _DUST_EMISSION_ALIASES, "'cy49r1' or 'tactic'"
+        )
         req = self._resolve_ds((
             (u_star, ("u_star", "ustar"), "u_star"),
             (wind_gust, ("wind_gust", "fg10", "wind10"), "wind_gust"),
@@ -1066,9 +1174,24 @@ class _AerosolDatasetMixin:
             (z0m, ("z0m", "fsr"), "z0m"),
             (rho_air, ("rho_air", "rho"), "rho_air"),
         ))
+        resolved_sand = (
+            self._resolve_optional_ds_candidates(
+                sand_frac, ("sand_frac", "sand", "paerdep"), "sand_frac"
+            )
+            if eff_scheme == "tactic" or sand_frac is not None
+            else None
+        )
+        resolved_lsm = (
+            self._resolve_optional_ds_candidates(lsm, ("lsm", "land_sea_mask"), "lsm")
+            if eff_scheme == "tactic" or lsm is not None
+            else None
+        )
         return self._call_physics(
             "diagnose_dust_emission_potential",
             *req,
+            sand_frac=resolved_sand,
+            lsm=resolved_lsm,
+            scheme=eff_scheme,
             constants=constants,
             aerosol_constants=aerosol_constants,
             chunks=chunks,
@@ -1076,6 +1199,7 @@ class _AerosolDatasetMixin:
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
             keep_attrs=keep_attrs,
+            policy=policy,
         )
 
     def diagnose_aerosol_optics_550nm(
@@ -1108,6 +1232,7 @@ class _AerosolDatasetMixin:
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
         keep_attrs: bool = True,
+        policy: PlannerPolicy | None = None,
     ) -> dict[str, Any]:
         """Diagnose 550 nm aerosol optics from variables in this ``Dataset``."""
         req = self._resolve_ds((
@@ -1147,6 +1272,7 @@ class _AerosolDatasetMixin:
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
             keep_attrs=keep_attrs,
+            policy=policy,
         )
 
     def diagnose_aerosol_lidar_532nm(
@@ -1179,6 +1305,7 @@ class _AerosolDatasetMixin:
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
         keep_attrs: bool = True,
+        policy: PlannerPolicy | None = None,
     ) -> dict[str, Any]:
         """Diagnose 532 nm lidar backscatter from variables in this ``Dataset``."""
         req = self._resolve_ds((
@@ -1218,4 +1345,5 @@ class _AerosolDatasetMixin:
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
             keep_attrs=keep_attrs,
+            policy=policy,
         )

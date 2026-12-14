@@ -13,7 +13,9 @@ import numpy as np
 
 from .._resource_budget import (
     OperatorCostProfile,
+    PlannerPolicy,
     ResourceBudget,
+    coerce_planner_policy,
     resolve_slab_chunk_size,
     resource_budget,
     scoped_threads,
@@ -218,6 +220,7 @@ def _execute_slabbed_arrays(
     num_threads: int | None,
     cost_profile: OperatorCostProfile | None,
     budget: ResourceBudget | None,
+    policy: PlannerPolicy | None = None,
     output_dtypes: Sequence[np.dtype[Any] | None] | None = None,
 ) -> Any:
     primary_arr = arrays[0]
@@ -265,6 +268,7 @@ def _execute_slabbed_arrays(
         n_active_fields=n_active,
         chunk_size=slab_chunk_arg,
         budget=budget,
+        policy=policy,
         operator=eff_profile,
     )
 
@@ -373,6 +377,7 @@ def run_pointwise_slabbed(
     cost_profile: OperatorCostProfile | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
     extra_attrs: Mapping[str, Any] | None = None,
     output_names: Sequence[str | None] | None = None,
     n_outputs: int | None = None,
@@ -382,6 +387,7 @@ def run_pointwise_slabbed(
     if is_dataset(primary):
         raise TypeError("run_pointwise_slabbed expects an array or xarray.DataArray, not Dataset")
 
+    eff_policy = coerce_planner_policy(policy)
     expected_outputs = n_outputs if n_outputs is not None else (
         len(output_names) if output_names is not None else 1
     )
@@ -438,7 +444,11 @@ def run_pointwise_slabbed(
 
         def _block_single(*blocks: np.ndarray) -> np.ndarray:
             rebuilt = _reconstruct_block(blocks)
-            with resource_budget(budget) if budget is not None else nullcontext():
+            with (
+                resource_budget(budget, policy=eff_policy)
+                if (budget is not None or eff_policy is not None)
+                else nullcontext()
+            ):
                 return _coerce_output_array(
                     _execute_slabbed_arrays(
                         rebuilt,
@@ -449,6 +459,7 @@ def run_pointwise_slabbed(
                         num_threads=num_threads,
                         cost_profile=cost_profile,
                         budget=budget,
+                        policy=eff_policy,
                         output_dtypes=output_dtypes,
                     ),
                     work_dtype,
@@ -467,7 +478,11 @@ def run_pointwise_slabbed(
                     _dt: np.dtype[Any] = meta_dt,
                 ) -> np.ndarray:
                     rebuilt = _reconstruct_block(blocks)
-                    with resource_budget(budget) if budget is not None else nullcontext():
+                    with (
+                        resource_budget(budget, policy=eff_policy)
+                        if (budget is not None or eff_policy is not None)
+                        else nullcontext()
+                    ):
                         res = _execute_slabbed_arrays(
                             rebuilt,
                             work_dtype=work_dtype,
@@ -477,6 +492,7 @@ def run_pointwise_slabbed(
                             num_threads=num_threads,
                             cost_profile=cost_profile,
                             budget=budget,
+                            policy=eff_policy,
                             output_dtypes=output_dtypes,
                         )
                     return _coerce_output_array(res[_idx], work_dtype, _dt)
@@ -513,7 +529,11 @@ def run_pointwise_slabbed(
             )
         eager_arrays.append(arr)
 
-    budget_ctx = resource_budget(budget) if budget is not None else nullcontext()
+    budget_ctx = (
+        resource_budget(budget, policy=eff_policy)
+        if (budget is not None or eff_policy is not None)
+        else nullcontext()
+    )
     with budget_ctx:
         if lead_chunks is not None and template is not None:
             selections = list(leading_chunk_selections(template, chunks=lead_chunks))
@@ -542,6 +562,7 @@ def run_pointwise_slabbed(
                         num_threads=num_threads,
                         cost_profile=cost_profile,
                         budget=budget,
+                        policy=eff_policy,
                         output_dtypes=output_dtypes,
                     )
                     target = tuple(selection.get(str(d), slice(None)) for d in template.dims)
@@ -580,6 +601,7 @@ def run_pointwise_slabbed(
             num_threads=num_threads,
             cost_profile=cost_profile,
             budget=budget,
+            policy=eff_policy,
             output_dtypes=output_dtypes,
         )
 

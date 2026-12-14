@@ -119,6 +119,7 @@ def test_clouds_fog_aerosol_lazy_facade_and_exports_without_heavy_imports() -> N
         "CamsHygroscopicExtinction",
         "CloudFogConstants",
         "DECORR_LAT_MODES",
+        "DUST_EMISSION_SCHEMES",
         "NUM_AERO_SPECIES",
         "NUM_RH_BINS",
         "PRECIP_TYPE_CODES",
@@ -183,7 +184,14 @@ def test_clouds_fog_aerosol_lazy_facade_and_exports_without_heavy_imports() -> N
     )
     assert cf_mod.DECORR_LAT_MODES == ("constant", "linear_lat", "cosine_sq_lat")
     assert cf_mod.VISIBILITY_ALGORITHMS == ("obs_fit", "ifs_rad")
-    assert aero_mod.SEA_SALT_SCHEMES == ("gong", "grythe2014", "albert2016")
+    assert aero_mod.SEA_SALT_SCHEMES == (
+        "gong",
+        "grythe2014",
+        "albert2016",
+        "tactic",
+        "tactic_nosst",
+    )
+    assert aero_mod.DUST_EMISSION_SCHEMES == ("cy49r1", "tactic")
 
 
 def test_clouds_fog_aerosol_validation_errors_without_native() -> None:
@@ -205,6 +213,10 @@ def test_clouds_fog_aerosol_validation_errors_without_native() -> None:
     with pytest.raises(ValueError, match="unknown scheme"):
         fp_physics.diagnose_sea_salt_emission(
             arr2d, arr2d, arr2d, arr2d, arr2d, arr2d, scheme="bogus"
+        )
+    with pytest.raises(ValueError, match="unknown scheme"):
+        fp_physics.diagnose_dust_emission_potential(
+            arr2d, arr2d, arr2d, arr2d, arr2d, arr2d, arr2d, arr2d, scheme="bogus"
         )
 
     with pytest.raises(ValueError, match="specify at most one of p_half or dp"):
@@ -548,19 +560,55 @@ def test_clouds_fog_aerosol_mocked_dispatch_xarray_dask_and_streaming(
     )
     assert vis_aer["vis_regime"].dtype == np.uint8
 
-    # 5) Sea-salt & dust return stacked 3-bin DataArrays
+    # 5) Sea-salt & dust return stacked 3-bin DataArrays (including TACTIC, policy, Dask lazy)
+    from fullpos._resource_budget import PlannerPolicy
+    from fullpos._xarray_compat import is_dask_xarray
+
+    pol = PlannerPolicy(slab_target_bytes=1 << 20)
     ss_da = sfc_da.fp.diagnose_sea_salt_emission(
-        sfc_da, sfc_da, sfc_da, da2(290.0), da2(0.8), aerosol_constants={"lake_threshold": 0.4}
+        sfc_da,
+        sfc_da,
+        sfc_da,
+        da2(290.0),
+        da2(0.8),
+        scheme="tactic",
+        aerosol_constants={"lake_threshold": 0.4},
+        policy=pol,
     )
     assert ss_da.dims == ("bin", "y", "x")
     assert list(ss_da.coords["bin"].values) == ["ss1", "ss2", "ss3"]
     assert forwarded_aero[-1].overrides() == {"lake_threshold": 0.4}
 
     dd_da = sfc_da.fp.diagnose_dust_emission_potential(
-        sfc_da, sfc_da, sfc_da, sfc_da, sfc_da, sfc_da, sfc_da
+        sfc_da,
+        sfc_da,
+        sfc_da,
+        sfc_da,
+        sfc_da,
+        sfc_da,
+        sfc_da,
+        sand_frac=da2(0.7),
+        lsm=da2(1.0),
+        scheme="tactic",
+        policy=pol,
     )
     assert dd_da.dims == ("bin", "y", "x")
     assert list(dd_da.coords["bin"].values) == ["dd1", "dd2", "dd3"]
+
+    dd_lazy = sfc_da.chunk({"y": 1}).fp.diagnose_dust_emission_potential(
+        sfc_da.chunk({"y": 1}),
+        sfc_da.chunk({"y": 1}),
+        sfc_da.chunk({"y": 1}),
+        sfc_da.chunk({"y": 1}),
+        sfc_da.chunk({"y": 1}),
+        sfc_da.chunk({"y": 1}),
+        sfc_da.chunk({"y": 1}),
+        sand_frac=da2(0.7).chunk({"y": 1}),
+        lsm=da2(1.0).chunk({"y": 1}),
+        scheme="tactic",
+    )
+    assert is_dask_xarray(dd_lazy)
+    np.testing.assert_allclose(dd_lazy.compute().values, dd_da.values, rtol=1e-6)
 
     # 6) Aerosol optics & lidar (mapping, sequence, explicit kwargs)
     species_map = {name: aero3d for name in aero_mod.AERO_SPECIES_NAMES}
@@ -591,8 +639,6 @@ def test_clouds_fog_aerosol_mocked_dispatch_xarray_dask_and_streaming(
         np.testing.assert_allclose(opt_slab[k].values, arr.values, rtol=1e-6)
 
     # Verify Dask laziness preservation (zero upfront compute) for 3D column aerosol ops
-    from fullpos._xarray_compat import is_dask_xarray
-
     species_dask = {name: aero3d.chunk({"y": 1}) for name in aero_mod.AERO_SPECIES_NAMES}
     opt_lazy = p_da.chunk({"y": 1}).fp.diagnose_aerosol_optics_550nm(
         dp_da.chunk({"y": 1}),
@@ -664,7 +710,9 @@ def test_clouds_fog_aerosol_mocked_dispatch_xarray_dask_and_streaming(
     assert set(ds.fp.diagnose_visibility_with_aerosol_model()) == set(cf_mod._VISIBILITY_FIELDS)
     assert set(ds.fp.diagnose_sea_fog(p_half="p_half")) == set(cf_mod._SEA_FOG_FIELDS)
     assert ds.fp.diagnose_sea_salt_emission(rh="rh_sfc").dims == ("bin", "y", "x")
+    assert ds.fp.diagnose_sea_salt_emission(rh="rh_sfc", scheme="tactic_nosst").dims == ("bin", "y", "x")
     assert ds.fp.diagnose_dust_emission_potential().dims == ("bin", "y", "x")
+    assert ds.fp.diagnose_dust_emission_potential(scheme="tactic").dims == ("bin", "y", "x")
     assert set(ds.fp.diagnose_aerosol_optics_550nm()) == set(opt_res)
     assert set(ds.fp.diagnose_aerosol_lidar_532nm()) == set(lid_res)
 
@@ -695,8 +743,16 @@ def test_native_clouds_fog_aerosol_end_to_end(dtype: Any) -> None:
 
     ac_def = fp_physics.AerosolConstants()
     assert ac_def.is_default is True and ac_def.om_hydrophobic_rh_idx == 2
-    ac_alt = fp_physics.AerosolConstants(epstau=1e-15, om_hydrophobic_rh_idx=3)
-    assert ac_alt.overrides() == {"epstau": 1e-15, "om_hydrophobic_rh_idx": 3}
+    assert ac_def.ssalt_tactic_rmmd_bin1 == 0.15
+    assert ac_def.dust_tactic_rcoefdust == 1.0
+    ac_alt = fp_physics.AerosolConstants(
+        epstau=1e-15, om_hydrophobic_rh_idx=3, dust_tactic_rcoefdust=2.0
+    )
+    assert ac_alt.overrides() == {
+        "epstau": 1e-15,
+        "om_hydrophobic_rh_idx": 3,
+        "dust_tactic_rcoefdust": 2.0,
+    }
     assert pickle.loads(pickle.dumps(ac_alt)) == ac_alt
 
     mix = fp_physics.CamsHygroscopicExtinction.cams_tropospheric_mix(ss_rh80_flag=True)
@@ -847,7 +903,7 @@ def test_native_clouds_fog_aerosol_end_to_end(dtype: Any) -> None:
     sea_ice = np.array([0.0, 1.0], dtype=dtype)
     sst2 = np.array([290.0, 271.5], dtype=dtype)
     rh2 = np.array([0.8, 0.8], dtype=dtype)
-    for scheme in ("gong", "grythe2014", "albert2016"):
+    for scheme in ("gong", "grythe2014", "albert2016", "tactic", "tactic_nosst"):
         ss = fp_physics.diagnose_sea_salt_emission(
             wind10, lsm, lake, sea_ice, sst2, rh2, scheme=scheme
         )
@@ -866,6 +922,22 @@ def test_native_clouds_fog_aerosol_end_to_end(dtype: Any) -> None:
     )
     assert dust.shape == (3, 2) and dust.dtype == np.dtype(dtype)
     assert np.all(dust[:, 0] > 0.0) and np.all(dust[:, 1] == 0.0)
+
+    dust_tactic = fp_physics.diagnose_dust_emission_potential(
+        u_star=np.array([0.0, 0.0], dtype=dtype),
+        wind_gust=np.array([18.0, 18.0], dtype=dtype),
+        bare_soil_frac=np.array([0.95, 0.95], dtype=dtype),
+        clay_frac=np.array([0.12, 0.12], dtype=dtype),
+        soil_moisture=np.array([0.05, 0.05], dtype=dtype),
+        snow_depth=np.array([0.0, 0.1], dtype=dtype),
+        z0m=np.array([0.001, 0.001], dtype=dtype),
+        rho_air=np.array([1.2, 1.2], dtype=dtype),
+        sand_frac=np.array([0.75, 0.75], dtype=dtype),
+        lsm=np.array([1.0, 1.0], dtype=dtype),
+        scheme="tactic",
+    )
+    assert dust_tactic.shape == (3, 2) and dust_tactic.dtype == np.dtype(dtype)
+    assert np.all(dust_tactic[:, 0] > 0.0) and np.all(dust_tactic[:, 1] == 0.0)
 
     # 8) Aerosol 550 nm optics & 532 nm lidar + .fp parity
     species = {

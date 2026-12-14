@@ -17,6 +17,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "ConvectionConstants": (".convection", "ConvectionConstants"),
     "ConvectionDiagConfig": (".convection", "ConvectionDiagConfig"),
     "DECORR_LAT_MODES": (".clouds_fog", "DECORR_LAT_MODES"),
+    "DUST_EMISSION_SCHEMES": (".aerosol", "DUST_EMISSION_SCHEMES"),
     "EddyDiffusivityConstants": (".eddy_diffusivity", "EddyDiffusivityConstants"),
     "EddyDiffusivityConstantsLike": (".eddy_diffusivity", "EddyDiffusivityConstantsLike"),
     "GravityWaveConfig": (".gravity_wave", "GravityWaveConfig"),
@@ -200,6 +201,7 @@ if TYPE_CHECKING:
     )
     from .aerosol import (
         AERO_SPECIES_NAMES as AERO_SPECIES_NAMES,
+        DUST_EMISSION_SCHEMES as DUST_EMISSION_SCHEMES,
         NUM_AERO_SPECIES as NUM_AERO_SPECIES,
         NUM_RH_BINS as NUM_RH_BINS,
         RRHTAB as RRHTAB,

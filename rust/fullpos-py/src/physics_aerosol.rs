@@ -7,10 +7,10 @@ use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::aerosol::{
     diagnose_aerosol_lidar_532nm_batch_with_constants,
     diagnose_aerosol_optics_550nm_batch_with_constants,
-    diagnose_dust_emission_potential_batch_with_constants,
+    diagnose_dust_emission_potential_batch_with_scheme,
     diagnose_sea_salt_emission_batch_with_constants, AerosolConstants as RustAerosolConstants,
     AerosolExtinctionModel, AerosolSpeciesSlices,
-    CamsHygroscopicExtinction as RustCamsHygroscopicExtinction, SeaSaltScheme,
+    CamsHygroscopicExtinction as RustCamsHygroscopicExtinction, DustEmissionScheme, SeaSaltScheme,
     ZeroAerosolExtinction, NUM_AERO_SPECIES,
 };
 use fullpos_physics::moist_thermo::MoistThermoConstants as RustMoistThermoConstants;
@@ -26,8 +26,8 @@ use crate::ffi::{
 use crate::{detach_scoped, error_to_py};
 
 use super::{
-    all_f32, borrow_2d_cols, borrow_req_typed, box_dict, extract_moist_constants, parse_enum_arg,
-    slices_of,
+    all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_typed, box_dict, extract_moist_constants,
+    opt_slices_of, parse_enum_arg, slices_of,
 };
 
 /// Immutable, validated OpenIFS CY49R1 aerosol emission, 550 nm optics, and 532 nm lidar constants.
@@ -35,106 +35,6 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AerosolConstants {
     pub(crate) inner: RustAerosolConstants,
-}
-
-const AEROSOL_F64_FIELDS: &[&str] = &[
-    "rssflx_bin1",
-    "rssflx_bin2",
-    "rssflx_bin3",
-    "rss_rh80_massfac",
-    "rss_dry_massfac",
-    "ssalt_wind_exp",
-    "ssalt_grythe_rho",
-    "ssalt_albert_scale",
-    "lake_threshold",
-    "dust_u_thresh_base",
-    "dust_c_saltation",
-    "dust_clay_moisture_weight",
-    "dust_snow_max",
-    "opt_scale_ss",
-    "opt_scale_dd",
-    "opt_scale_om",
-    "opt_scale_bc",
-    "opt_scale_su",
-    "epstau",
-];
-
-const AEROSOL_ALL_FIELDS: &[&str] = &[
-    "rssflx_bin1",
-    "rssflx_bin2",
-    "rssflx_bin3",
-    "rss_rh80_massfac",
-    "rss_dry_massfac",
-    "ssalt_wind_exp",
-    "ssalt_grythe_rho",
-    "ssalt_albert_scale",
-    "lake_threshold",
-    "dust_u_thresh_base",
-    "dust_c_saltation",
-    "dust_clay_moisture_weight",
-    "dust_snow_max",
-    "opt_scale_ss",
-    "opt_scale_dd",
-    "opt_scale_om",
-    "opt_scale_bc",
-    "opt_scale_su",
-    "epstau",
-    "om_hydrophobic_rh_idx",
-];
-
-fn aerosol_f64_mut<'a>(
-    c: &'a mut RustAerosolConstants,
-    key: &str,
-) -> Option<(&'static str, &'a mut f64)> {
-    match key {
-        "rssflx_bin1" => Some(("rssflx_bin1", &mut c.rssflx_bin1)),
-        "rssflx_bin2" => Some(("rssflx_bin2", &mut c.rssflx_bin2)),
-        "rssflx_bin3" => Some(("rssflx_bin3", &mut c.rssflx_bin3)),
-        "rss_rh80_massfac" => Some(("rss_rh80_massfac", &mut c.rss_rh80_massfac)),
-        "rss_dry_massfac" => Some(("rss_dry_massfac", &mut c.rss_dry_massfac)),
-        "ssalt_wind_exp" => Some(("ssalt_wind_exp", &mut c.ssalt_wind_exp)),
-        "ssalt_grythe_rho" => Some(("ssalt_grythe_rho", &mut c.ssalt_grythe_rho)),
-        "ssalt_albert_scale" => Some(("ssalt_albert_scale", &mut c.ssalt_albert_scale)),
-        "lake_threshold" => Some(("lake_threshold", &mut c.lake_threshold)),
-        "dust_u_thresh_base" => Some(("dust_u_thresh_base", &mut c.dust_u_thresh_base)),
-        "dust_c_saltation" => Some(("dust_c_saltation", &mut c.dust_c_saltation)),
-        "dust_clay_moisture_weight" => Some((
-            "dust_clay_moisture_weight",
-            &mut c.dust_clay_moisture_weight,
-        )),
-        "dust_snow_max" => Some(("dust_snow_max", &mut c.dust_snow_max)),
-        "opt_scale_ss" => Some(("opt_scale_ss", &mut c.opt_scale_ss)),
-        "opt_scale_dd" => Some(("opt_scale_dd", &mut c.opt_scale_dd)),
-        "opt_scale_om" => Some(("opt_scale_om", &mut c.opt_scale_om)),
-        "opt_scale_bc" => Some(("opt_scale_bc", &mut c.opt_scale_bc)),
-        "opt_scale_su" => Some(("opt_scale_su", &mut c.opt_scale_su)),
-        "epstau" => Some(("epstau", &mut c.epstau)),
-        _ => None,
-    }
-}
-
-fn aerosol_f64_values(c: &RustAerosolConstants) -> [f64; 19] {
-    [
-        c.rssflx_bin1,
-        c.rssflx_bin2,
-        c.rssflx_bin3,
-        c.rss_rh80_massfac,
-        c.rss_dry_massfac,
-        c.ssalt_wind_exp,
-        c.ssalt_grythe_rho,
-        c.ssalt_albert_scale,
-        c.lake_threshold,
-        c.dust_u_thresh_base,
-        c.dust_c_saltation,
-        c.dust_clay_moisture_weight,
-        c.dust_snow_max,
-        c.opt_scale_ss,
-        c.opt_scale_dd,
-        c.opt_scale_om,
-        c.opt_scale_bc,
-        c.opt_scale_su,
-        c.epstau,
-    ]
 }
 
 fn parse_aerosol_constants_mapping(
@@ -188,31 +88,44 @@ fn extract_aerosol_constants(
     Ok((!parsed.is_default()).then_some(parsed))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_aerosol_kwargs(
-    mut inner: RustAerosolConstants,
-    vals: [(&str, Option<&Bound<'_, PyAny>>); 19],
-    om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
-) -> PyResult<AerosolConstants> {
-    for (name, opt) in vals {
-        if let Some(v) = extract_opt_f64(opt, name)? {
-            let (_, slot) = aerosol_f64_mut(&mut inner, name).expect("valid field");
-            *slot = v;
-        }
-    }
-    if let Some(idx) = extract_opt_u64(om_hydrophobic_rh_idx, "om_hydrophobic_rh_idx")? {
-        inner.om_hydrophobic_rh_idx = usize::try_from(idx)
-            .map_err(|_| PyValueError::new_err("om_hydrophobic_rh_idx exceeds usize::MAX"))?;
-    }
-    inner.validate().map_err(error_to_py)?;
-    Ok(AerosolConstants { inner })
-}
+macro_rules! define_aerosol_constants_bindings {
+    ($($field:ident),+ $(,)?) => {
+        const AEROSOL_F64_FIELDS: &[&str] = &[$(stringify!($field)),+];
+        const AEROSOL_ALL_FIELDS: &[&str] = &[$(stringify!($field)),+, "om_hydrophobic_rh_idx"];
 
-macro_rules! impl_aerosol_constants {
-    (
-        getters => [$($field:ident),+ $(,)?],
-        methods => { $($methods:tt)* }
-    ) => {
+        fn aerosol_f64_mut<'a>(
+            c: &'a mut RustAerosolConstants,
+            key: &str,
+        ) -> Option<(&'static str, &'a mut f64)> {
+            match key {
+                $(stringify!($field) => Some((stringify!($field), &mut c.$field)),)+
+                _ => None,
+            }
+        }
+
+        fn aerosol_f64_values(c: &RustAerosolConstants) -> Vec<f64> {
+            vec![$(c.$field),+]
+        }
+
+        fn apply_aerosol_kwargs(
+            mut inner: RustAerosolConstants,
+            vals: Vec<(&'static str, Option<&Bound<'_, PyAny>>)>,
+            om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<AerosolConstants> {
+            for (name, opt) in vals {
+                if let Some(v) = extract_opt_f64(opt, name)? {
+                    let (_, slot) = aerosol_f64_mut(&mut inner, name).expect("valid field");
+                    *slot = v;
+                }
+            }
+            if let Some(idx) = extract_opt_u64(om_hydrophobic_rh_idx, "om_hydrophobic_rh_idx")? {
+                inner.om_hydrophobic_rh_idx = usize::try_from(idx)
+                    .map_err(|_| PyValueError::new_err("om_hydrophobic_rh_idx exceeds usize::MAX"))?;
+            }
+            inner.validate().map_err(error_to_py)?;
+            Ok(AerosolConstants { inner })
+        }
+
         #[pymethods]
         impl AerosolConstants {
             $(
@@ -221,250 +134,176 @@ macro_rules! impl_aerosol_constants {
                     self.inner.$field
                 }
             )+
-            $($methods)*
+
+            #[new]
+            #[pyo3(signature = (*, $($field = None),+, om_hydrophobic_rh_idx = None))]
+            #[allow(clippy::too_many_arguments)]
+            fn new(
+                $($field: Option<&Bound<'_, PyAny>>),+,
+                om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Self> {
+                apply_aerosol_kwargs(
+                    RustAerosolConstants::default(),
+                    vec![$((stringify!($field), $field)),+],
+                    om_hydrophobic_rh_idx,
+                )
+            }
+
+            #[classmethod]
+            fn from_mapping(
+                cls: &Bound<'_, pyo3::types::PyType>,
+                mapping: &Bound<'_, PyAny>,
+            ) -> PyResult<Self> {
+                Ok(Self {
+                    inner: parse_aerosol_constants_mapping(cls.py(), mapping)?,
+                })
+            }
+
+            #[getter]
+            fn om_hydrophobic_rh_idx(&self) -> usize {
+                self.inner.om_hydrophobic_rh_idx
+            }
+
+            #[getter]
+            fn is_default(&self) -> bool {
+                self.inner.is_default()
+            }
+
+            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                let d = PyDict::new(py);
+                for (&name, val) in AEROSOL_F64_FIELDS
+                    .iter()
+                    .zip(aerosol_f64_values(&self.inner))
+                {
+                    d.set_item(name, val)?;
+                }
+                d.set_item("om_hydrophobic_rh_idx", self.inner.om_hydrophobic_rh_idx)?;
+                Ok(d)
+            }
+
+            fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                let def = RustAerosolConstants::default();
+                let d = PyDict::new(py);
+                for ((&name, val), dval) in AEROSOL_F64_FIELDS
+                    .iter()
+                    .zip(aerosol_f64_values(&self.inner))
+                    .zip(aerosol_f64_values(&def))
+                {
+                    if val != dval {
+                        d.set_item(name, val)?;
+                    }
+                }
+                if self.inner.om_hydrophobic_rh_idx != def.om_hydrophobic_rh_idx {
+                    d.set_item("om_hydrophobic_rh_idx", self.inner.om_hydrophobic_rh_idx)?;
+                }
+                Ok(d)
+            }
+
+            #[pyo3(signature = (*, $($field = None),+, om_hydrophobic_rh_idx = None))]
+            #[allow(clippy::too_many_arguments)]
+            fn replace(
+                &self,
+                $($field: Option<&Bound<'_, PyAny>>),+,
+                om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Self> {
+                apply_aerosol_kwargs(
+                    self.inner,
+                    vec![$((stringify!($field), $field)),+],
+                    om_hydrophobic_rh_idx,
+                )
+            }
+
+            fn __repr__(&self) -> String {
+                if self.inner.is_default() {
+                    return "AerosolConstants()".to_string();
+                }
+                let def = RustAerosolConstants::default();
+                let mut parts = Vec::new();
+                for ((&name, val), dval) in AEROSOL_F64_FIELDS
+                    .iter()
+                    .zip(aerosol_f64_values(&self.inner))
+                    .zip(aerosol_f64_values(&def))
+                {
+                    if val != dval {
+                        parts.push(format!("{name}={val:?}"));
+                    }
+                }
+                if self.inner.om_hydrophobic_rh_idx != def.om_hydrophobic_rh_idx {
+                    parts.push(format!(
+                        "om_hydrophobic_rh_idx={}",
+                        self.inner.om_hydrophobic_rh_idx
+                    ));
+                }
+                format!("AerosolConstants({})", parts.join(", "))
+            }
+
+            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+                let py = other.py();
+                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
+                    Ok((self.inner == rhs.inner)
+                        .into_pyobject(py)?
+                        .to_owned()
+                        .into_any()
+                        .unbind())
+                } else {
+                    Ok(py.NotImplemented())
+                }
+            }
+
+            fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+                let py = slf.py();
+                let from_mapping = slf.get_type().getattr("from_mapping")?;
+                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
+                PyTuple::new(py, [from_mapping, args.into_any()])
+            }
         }
     };
 }
 
-impl_aerosol_constants!(
-    getters => [
-        rssflx_bin1,
-        rssflx_bin2,
-        rssflx_bin3,
-        rss_rh80_massfac,
-        rss_dry_massfac,
-        ssalt_wind_exp,
-        ssalt_grythe_rho,
-        ssalt_albert_scale,
-        lake_threshold,
-        dust_u_thresh_base,
-        dust_c_saltation,
-        dust_clay_moisture_weight,
-        dust_snow_max,
-        opt_scale_ss,
-        opt_scale_dd,
-        opt_scale_om,
-        opt_scale_bc,
-        opt_scale_su,
-        epstau,
-    ],
-    methods => {
-    #[new]
-    #[pyo3(signature = (
-        *,
-        rssflx_bin1=None, rssflx_bin2=None, rssflx_bin3=None,
-        rss_rh80_massfac=None, rss_dry_massfac=None,
-        ssalt_wind_exp=None, ssalt_grythe_rho=None, ssalt_albert_scale=None,
-        lake_threshold=None, dust_u_thresh_base=None, dust_c_saltation=None,
-        dust_clay_moisture_weight=None, dust_snow_max=None,
-        opt_scale_ss=None, opt_scale_dd=None, opt_scale_om=None,
-        opt_scale_bc=None, opt_scale_su=None, epstau=None, om_hydrophobic_rh_idx=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        rssflx_bin1: Option<&Bound<'_, PyAny>>,
-        rssflx_bin2: Option<&Bound<'_, PyAny>>,
-        rssflx_bin3: Option<&Bound<'_, PyAny>>,
-        rss_rh80_massfac: Option<&Bound<'_, PyAny>>,
-        rss_dry_massfac: Option<&Bound<'_, PyAny>>,
-        ssalt_wind_exp: Option<&Bound<'_, PyAny>>,
-        ssalt_grythe_rho: Option<&Bound<'_, PyAny>>,
-        ssalt_albert_scale: Option<&Bound<'_, PyAny>>,
-        lake_threshold: Option<&Bound<'_, PyAny>>,
-        dust_u_thresh_base: Option<&Bound<'_, PyAny>>,
-        dust_c_saltation: Option<&Bound<'_, PyAny>>,
-        dust_clay_moisture_weight: Option<&Bound<'_, PyAny>>,
-        dust_snow_max: Option<&Bound<'_, PyAny>>,
-        opt_scale_ss: Option<&Bound<'_, PyAny>>,
-        opt_scale_dd: Option<&Bound<'_, PyAny>>,
-        opt_scale_om: Option<&Bound<'_, PyAny>>,
-        opt_scale_bc: Option<&Bound<'_, PyAny>>,
-        opt_scale_su: Option<&Bound<'_, PyAny>>,
-        epstau: Option<&Bound<'_, PyAny>>,
-        om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        apply_aerosol_kwargs(
-            RustAerosolConstants::default(),
-            [
-                ("rssflx_bin1", rssflx_bin1),
-                ("rssflx_bin2", rssflx_bin2),
-                ("rssflx_bin3", rssflx_bin3),
-                ("rss_rh80_massfac", rss_rh80_massfac),
-                ("rss_dry_massfac", rss_dry_massfac),
-                ("ssalt_wind_exp", ssalt_wind_exp),
-                ("ssalt_grythe_rho", ssalt_grythe_rho),
-                ("ssalt_albert_scale", ssalt_albert_scale),
-                ("lake_threshold", lake_threshold),
-                ("dust_u_thresh_base", dust_u_thresh_base),
-                ("dust_c_saltation", dust_c_saltation),
-                ("dust_clay_moisture_weight", dust_clay_moisture_weight),
-                ("dust_snow_max", dust_snow_max),
-                ("opt_scale_ss", opt_scale_ss),
-                ("opt_scale_dd", opt_scale_dd),
-                ("opt_scale_om", opt_scale_om),
-                ("opt_scale_bc", opt_scale_bc),
-                ("opt_scale_su", opt_scale_su),
-                ("epstau", epstau),
-            ],
-            om_hydrophobic_rh_idx,
-        )
-    }
-
-    #[classmethod]
-    fn from_mapping(
-        cls: &Bound<'_, pyo3::types::PyType>,
-        mapping: &Bound<'_, PyAny>,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            inner: parse_aerosol_constants_mapping(cls.py(), mapping)?,
-        })
-    }
-
-    #[getter]
-    fn om_hydrophobic_rh_idx(&self) -> usize {
-        self.inner.om_hydrophobic_rh_idx
-    }
-
-    #[getter]
-    fn is_default(&self) -> bool {
-        self.inner.is_default()
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (&name, val) in AEROSOL_F64_FIELDS
-            .iter()
-            .zip(aerosol_f64_values(&self.inner))
-        {
-            d.set_item(name, val)?;
-        }
-        d.set_item("om_hydrophobic_rh_idx", self.inner.om_hydrophobic_rh_idx)?;
-        Ok(d)
-    }
-
-    fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let def = RustAerosolConstants::default();
-        let d = PyDict::new(py);
-        for ((&name, val), dval) in AEROSOL_F64_FIELDS
-            .iter()
-            .zip(aerosol_f64_values(&self.inner))
-            .zip(aerosol_f64_values(&def))
-        {
-            if val != dval {
-                d.set_item(name, val)?;
-            }
-        }
-        if self.inner.om_hydrophobic_rh_idx != def.om_hydrophobic_rh_idx {
-            d.set_item("om_hydrophobic_rh_idx", self.inner.om_hydrophobic_rh_idx)?;
-        }
-        Ok(d)
-    }
-
-    #[pyo3(signature = (
-        *,
-        rssflx_bin1=None, rssflx_bin2=None, rssflx_bin3=None,
-        rss_rh80_massfac=None, rss_dry_massfac=None,
-        ssalt_wind_exp=None, ssalt_grythe_rho=None, ssalt_albert_scale=None,
-        lake_threshold=None, dust_u_thresh_base=None, dust_c_saltation=None,
-        dust_clay_moisture_weight=None, dust_snow_max=None,
-        opt_scale_ss=None, opt_scale_dd=None, opt_scale_om=None,
-        opt_scale_bc=None, opt_scale_su=None, epstau=None, om_hydrophobic_rh_idx=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn replace(
-        &self,
-        rssflx_bin1: Option<&Bound<'_, PyAny>>,
-        rssflx_bin2: Option<&Bound<'_, PyAny>>,
-        rssflx_bin3: Option<&Bound<'_, PyAny>>,
-        rss_rh80_massfac: Option<&Bound<'_, PyAny>>,
-        rss_dry_massfac: Option<&Bound<'_, PyAny>>,
-        ssalt_wind_exp: Option<&Bound<'_, PyAny>>,
-        ssalt_grythe_rho: Option<&Bound<'_, PyAny>>,
-        ssalt_albert_scale: Option<&Bound<'_, PyAny>>,
-        lake_threshold: Option<&Bound<'_, PyAny>>,
-        dust_u_thresh_base: Option<&Bound<'_, PyAny>>,
-        dust_c_saltation: Option<&Bound<'_, PyAny>>,
-        dust_clay_moisture_weight: Option<&Bound<'_, PyAny>>,
-        dust_snow_max: Option<&Bound<'_, PyAny>>,
-        opt_scale_ss: Option<&Bound<'_, PyAny>>,
-        opt_scale_dd: Option<&Bound<'_, PyAny>>,
-        opt_scale_om: Option<&Bound<'_, PyAny>>,
-        opt_scale_bc: Option<&Bound<'_, PyAny>>,
-        opt_scale_su: Option<&Bound<'_, PyAny>>,
-        epstau: Option<&Bound<'_, PyAny>>,
-        om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        apply_aerosol_kwargs(
-            self.inner,
-            [
-                ("rssflx_bin1", rssflx_bin1),
-                ("rssflx_bin2", rssflx_bin2),
-                ("rssflx_bin3", rssflx_bin3),
-                ("rss_rh80_massfac", rss_rh80_massfac),
-                ("rss_dry_massfac", rss_dry_massfac),
-                ("ssalt_wind_exp", ssalt_wind_exp),
-                ("ssalt_grythe_rho", ssalt_grythe_rho),
-                ("ssalt_albert_scale", ssalt_albert_scale),
-                ("lake_threshold", lake_threshold),
-                ("dust_u_thresh_base", dust_u_thresh_base),
-                ("dust_c_saltation", dust_c_saltation),
-                ("dust_clay_moisture_weight", dust_clay_moisture_weight),
-                ("dust_snow_max", dust_snow_max),
-                ("opt_scale_ss", opt_scale_ss),
-                ("opt_scale_dd", opt_scale_dd),
-                ("opt_scale_om", opt_scale_om),
-                ("opt_scale_bc", opt_scale_bc),
-                ("opt_scale_su", opt_scale_su),
-                ("epstau", epstau),
-            ],
-            om_hydrophobic_rh_idx,
-        )
-    }
-
-    fn __repr__(&self) -> String {
-        if self.inner.is_default() {
-            return "AerosolConstants()".to_string();
-        }
-        let def = RustAerosolConstants::default();
-        let mut parts = Vec::new();
-        for ((&name, val), dval) in AEROSOL_F64_FIELDS
-            .iter()
-            .zip(aerosol_f64_values(&self.inner))
-            .zip(aerosol_f64_values(&def))
-        {
-            if val != dval {
-                parts.push(format!("{name}={val:?}"));
-            }
-        }
-        if self.inner.om_hydrophobic_rh_idx != def.om_hydrophobic_rh_idx {
-            parts.push(format!(
-                "om_hydrophobic_rh_idx={}",
-                self.inner.om_hydrophobic_rh_idx
-            ));
-        }
-        format!("AerosolConstants({})", parts.join(", "))
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let py = other.py();
-        if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-            Ok((self.inner == rhs.inner)
-                .into_pyobject(py)?
-                .to_owned()
-                .into_any()
-                .unbind())
-        } else {
-            Ok(py.NotImplemented())
-        }
-    }
-
-    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-        let py = slf.py();
-        let from_mapping = slf.get_type().getattr("from_mapping")?;
-        let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-        PyTuple::new(py, [from_mapping, args.into_any()])
-    }
-    }
+define_aerosol_constants_bindings!(
+    rssflx_bin1,
+    rssflx_bin2,
+    rssflx_bin3,
+    rss_rh80_massfac,
+    rss_dry_massfac,
+    ssalt_wind_exp,
+    ssalt_grythe_rho,
+    ssalt_albert_scale,
+    lake_threshold,
+    dust_u_thresh_base,
+    dust_c_saltation,
+    dust_clay_moisture_weight,
+    dust_snow_max,
+    opt_scale_ss,
+    opt_scale_dd,
+    opt_scale_om,
+    opt_scale_bc,
+    opt_scale_su,
+    epstau,
+    ssalt_tactic_rmmd_bin1,
+    ssalt_tactic_rmmd_bin2,
+    ssalt_tactic_rmmd_bin3,
+    ssalt_tactic_rho,
+    ssalt_tactic_c1,
+    ssalt_tactic_c2,
+    ssalt_tactic_c3,
+    ssalt_tactic_c4,
+    ssalt_tactic_lim1,
+    ssalt_tactic_lim2,
+    ssalt_tactic_lim3,
+    ssalt_tactic_lim4,
+    dust_tactic_rcoefdust,
+    dust_tactic_rho,
+    dust_tactic_z0sal,
+    dust_tactic_repsdd,
+    dust_tactic_rcv_kok,
+    dust_tactic_lambda_kok,
+    dust_tactic_ds_kok,
+    dust_tactic_sigmas_kok,
+    dust_tactic_rwpwp,
+    dust_tactic_rwsat,
+    dust_tactic_lsm_min,
+    dust_tactic_bare_min,
 );
 
 /// CAMS CY49R1 550 nm hygroscopic aerosol mass-extinction model.
@@ -638,6 +477,8 @@ fn parse_sea_salt_scheme(obj: Option<&Bound<'_, PyAny>>) -> PyResult<SeaSaltSche
             (0, SeaSaltScheme::Gong),
             (1, SeaSaltScheme::Grythe2014),
             (2, SeaSaltScheme::Albert2016),
+            (3, SeaSaltScheme::Tactic),
+            (4, SeaSaltScheme::TacticNoSst),
         ],
         &[
             ("0", SeaSaltScheme::Gong),
@@ -649,6 +490,35 @@ fn parse_sea_salt_scheme(obj: Option<&Bound<'_, PyAny>>) -> PyResult<SeaSaltSche
             ("2", SeaSaltScheme::Albert2016),
             ("albert2016", SeaSaltScheme::Albert2016),
             ("albert", SeaSaltScheme::Albert2016),
+            ("3", SeaSaltScheme::Tactic),
+            ("tactic", SeaSaltScheme::Tactic),
+            ("tactic_sst", SeaSaltScheme::Tactic),
+            ("4", SeaSaltScheme::TacticNoSst),
+            ("tactic_nosst", SeaSaltScheme::TacticNoSst),
+            ("tactic_no_sst", SeaSaltScheme::TacticNoSst),
+        ],
+    )
+}
+
+fn parse_dust_emission_scheme(obj: Option<&Bound<'_, PyAny>>) -> PyResult<DustEmissionScheme> {
+    parse_enum_arg(
+        obj,
+        "scheme",
+        DustEmissionScheme::Cy49r1,
+        &[
+            (0, DustEmissionScheme::Cy49r1),
+            (1, DustEmissionScheme::Tactic),
+        ],
+        &[
+            ("0", DustEmissionScheme::Cy49r1),
+            ("cy49r1", DustEmissionScheme::Cy49r1),
+            ("ifs", DustEmissionScheme::Cy49r1),
+            ("default", DustEmissionScheme::Cy49r1),
+            ("aer_dustemis", DustEmissionScheme::Cy49r1),
+            ("1", DustEmissionScheme::Tactic),
+            ("tactic", DustEmissionScheme::Tactic),
+            ("tactic_cmip6", DustEmissionScheme::Tactic),
+            ("nddust2", DustEmissionScheme::Tactic),
         ],
     )
 }
@@ -759,6 +629,9 @@ fn run_dust_potential_typed<'py, T: FfiFloat>(
     snow_depth: &Bound<'py, PyAny>,
     z0m: &Bound<'py, PyAny>,
     rho_air: &Bound<'py, PyAny>,
+    sand_frac: Option<&Bound<'py, PyAny>>,
+    lsm: Option<&Bound<'py, PyAny>>,
+    scheme: DustEmissionScheme,
     tc: Option<ThermodynamicConstants>,
     ac: Option<RustAerosolConstants>,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -775,9 +648,11 @@ fn run_dust_potential_typed<'py, T: FfiFloat>(
             ("rho_air", rho_air),
         ],
     )?;
+    let opt_bufs = borrow_opt_typed::<T>(py, &[("sand_frac", sand_frac), ("lsm", lsm)], &shape)?;
     let s = slices_of(&bufs);
+    let opt_s = opt_slices_of(&opt_bufs);
     let out = detach_scoped(py, || {
-        diagnose_dust_emission_potential_batch_with_constants(
+        diagnose_dust_emission_potential_batch_with_scheme(
             s[0],
             s[1],
             s[2],
@@ -786,6 +661,9 @@ fn run_dust_potential_typed<'py, T: FfiFloat>(
             s[5],
             s[6],
             s[7],
+            opt_s[0],
+            opt_s[1],
+            scheme,
             tc.as_ref(),
             ac.as_ref(),
         )
@@ -973,9 +851,9 @@ fn physics_diagnose_sea_salt_emission<'py>(
     )
 }
 
-/// Diagnose 3-bin CY49R1 desert dust surface emission potential `[kg m-2 s-1]` with shape `(3, *shape)`.
+/// Diagnose 3-bin OpenIFS desert dust surface emission `[kg m-2 s-1]` with shape `(3, *shape)`.
 #[pyfunction]
-#[pyo3(signature = (u_star, wind_gust, bare_soil_frac, clay_frac, soil_moisture, snow_depth, z0m, rho_air, *, constants=None, aerosol_constants=None))]
+#[pyo3(signature = (u_star, wind_gust, bare_soil_frac, clay_frac, soil_moisture, snow_depth, z0m, rho_air, *, sand_frac=None, lsm=None, scheme=None, constants=None, aerosol_constants=None))]
 #[allow(clippy::too_many_arguments)]
 fn physics_diagnose_dust_emission_potential<'py>(
     py: Python<'py>,
@@ -987,9 +865,13 @@ fn physics_diagnose_dust_emission_potential<'py>(
     snow_depth: &Bound<'py, PyAny>,
     z0m: &Bound<'py, PyAny>,
     rho_air: &Bound<'py, PyAny>,
+    sand_frac: Option<&Bound<'py, PyAny>>,
+    lsm: Option<&Bound<'py, PyAny>>,
+    scheme: Option<&Bound<'py, PyAny>>,
     constants: Option<&Bound<'py, PyAny>>,
     aerosol_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let scheme_e = parse_dust_emission_scheme(scheme)?;
     let tc = extract_constants(py, constants)?;
     let ac = extract_aerosol_constants(py, aerosol_constants)?;
     let use_f32 = all_f32(
@@ -1004,7 +886,7 @@ fn physics_diagnose_dust_emission_potential<'py>(
             z0m,
             rho_air,
         ],
-        &[],
+        &[sand_frac, lsm],
     );
     dispatch_f32_f64!(
         use_f32,
@@ -1019,6 +901,9 @@ fn physics_diagnose_dust_emission_potential<'py>(
             snow_depth,
             z0m,
             rho_air,
+            sand_frac,
+            lsm,
+            scheme_e,
             tc,
             ac
         )
