@@ -90,6 +90,17 @@ def _extract_sfc_flat(
     raw: Any, dtype: np.dtype[Any], blk_spatial: tuple[int, ...] = ()
 ) -> np.ndarray:
     arr = np.asarray(raw)
+    if dtype.kind == "u" and arr.dtype != dtype:
+        if arr.dtype.kind == "b" or arr.dtype.kind not in ("i", "u"):
+            raise TypeError(f"expected integer values for {dtype}, got dtype {arr.dtype}")
+        if arr.size > 0:
+            arr_min = int(np.min(arr))
+            arr_max = int(np.max(arr))
+            dtype_max = int(np.iinfo(dtype).max)
+            if arr_min < 0 or arr_max > dtype_max:
+                raise ValueError(
+                    f"{dtype} values must be in 0..={dtype_max}, got range {arr_min}..={arr_max}"
+                )
     if blk_spatial and (arr.ndim == 0 or (arr.size == 1 and math.prod(blk_spatial) > 1)):
         arr = np.broadcast_to(arr.reshape(()), blk_spatial)
     if arr.dtype != dtype or not arr.flags.c_contiguous:

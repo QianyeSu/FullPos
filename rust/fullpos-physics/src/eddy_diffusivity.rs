@@ -585,7 +585,9 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
         let mut sc = ExcuColScratch::new(nlev);
         for j in start..end {
             let pbl_type_j = pbl_type[j];
-            let iinv = k_inv[j] as usize;
+            let k_inv_j = k_inv[j];
+            let has_inv = k_inv_j != NO_LEVEL_U32;
+            let iinv = k_inv_j as usize;
             let k_cb = k_cbase[j];
             let k_ct = k_ctop[j];
 
@@ -600,7 +602,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
 
             // Stratocumulus cloud-top radiative flux jump [K m s-1] (`KPBLTYPE == 2`).
             let mut zdradflx = 0.0_f64;
-            if pbl_type_j == 2 && iinv >= 2 && iinv <= nlev {
+            if has_inv && pbl_type_j == 2 && iinv >= 2 && iinv <= nlev {
                 let k_cur = (iinv - 1) * ncol + j;
                 let k_above = (iinv - 2) * ncol + j;
                 let rad_cur = phr_lw.map_or(0.0, |a| a[k_cur].to_f64())
@@ -670,7 +672,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
             let z0m_j = z0m[j].to_f64();
             let shf = cpd * khfl[j].to_f64();
             let lhf = rlvtt * kqfl[j].to_f64();
-            let zml = if iinv < nlev {
+            let zml = if has_inv && iinv < nlev {
                 geom_half[iinv * ncol + j].to_f64() * zrg
             } else {
                 0.0
@@ -744,7 +746,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 };
 
                 // Mixed layer parametrization (Fortran `JK = k + 1 > IINV && IINV < KLEV - 1`).
-                if (k + 1) > iinv && iinv < (nlev - 1) {
+                if has_inv && (k + 1) > iinv && iinv < (nlev - 1) {
                     let zz = geom_half[i1].to_f64() * zrg;
                     let zdh = zz / zml.max(ZEPSILON);
                     let zdl = zz / zl;
@@ -781,7 +783,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 }
 
                 // Entrainment at inversion interface (`JK = k + 1 == IINV`).
-                if (k + 1) == iinv && iinv < (nlev - 1) && k > 0 {
+                if has_inv && (k + 1) == iinv && iinv < (nlev - 1) && k > 0 {
                     let mut zwtventr = -ed.zentrsfc * khvfl_j;
                     if pbl_type_j == 2 {
                         zwtventr += ed.zentrrad * zdradflx;
@@ -921,7 +923,7 @@ pub fn diagnose_eddy_diffusivity_batch_with_constants<T: FullposFloat>(
     let sfc = SurfaceParams::from_opt(surface_constants)?;
 
     for j in 0..ncol {
-        if (k_inv[j] as usize) > nlev {
+        if k_inv[j] != NO_LEVEL_U32 && (k_inv[j] as usize) > nlev {
             return Err(FullposError::InvalidArgument(format!(
                 "diagnose_eddy_diffusivity_batch_with_constants: k_inv[{j}]={} exceeds nlev={nlev}",
                 k_inv[j]
@@ -1347,5 +1349,139 @@ mod tests {
         // Mixed layer and entrainment at inversion produce positive diffusivity.
         assert!(res_inline.kh[nlev - 3] > 0.0);
         assert!(res_inline.kh[nlev - 5] > 0.0);
+    }
+
+    #[test]
+    fn vdfexcu_accepts_no_level_sentinel_and_rejects_out_of_range_kinv() {
+        let nlev = 24;
+        let ncol = 3;
+        let (u1, v1, t1, q1, p_full1, geom_full1, cptgz1, p_half1, geom_half1) =
+            synthetic_column(nlev);
+
+        let tile_full = |src: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0_f64; nlev * ncol];
+            for k in 0..nlev {
+                for j in 0..ncol {
+                    out[k * ncol + j] = src[k];
+                }
+            }
+            out
+        };
+        let tile_half = |src: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0_f64; (nlev + 1) * ncol];
+            for k in 0..=nlev {
+                for j in 0..ncol {
+                    out[k * ncol + j] = src[k];
+                }
+            }
+            out
+        };
+
+        let u = tile_full(&u1);
+        let v = tile_full(&v1);
+        let t = tile_full(&t1);
+        let q = tile_full(&q1);
+        let p_full = tile_full(&p_full1);
+        let geom_full = tile_full(&geom_full1);
+        let cptgz = tile_full(&cptgz1);
+        let p_half = tile_half(&p_half1);
+        let geom_half = tile_half(&geom_half1);
+        let phr_lw = vec![-1.0e-4_f64; nlev * ncol];
+        let phr_sw = vec![0.2e-4_f64; nlev * ncol];
+
+        let z0m = [0.05_f64; 3];
+        let kmfl = [0.25_f64; 3];
+        let khfl = [-0.08_f64; 3];
+        let kqfl = [-5.0e-5_f64; 3];
+        let khvfl = [-0.08_f64; 3];
+        // Column 0: pbl_type=0, no inversion; Column 1: pbl_type=2, no inversion;
+        // Column 2: pbl_type=2, active inversion at nlev - 4.
+        let k_cbase = [NO_LEVEL_U32, (nlev - 3) as u32, (nlev - 3) as u32];
+        let k_ctop = [NO_LEVEL_U32, (nlev - 5) as u32, (nlev - 5) as u32];
+        let pbl_type = [0_u8, 2_u8, 2_u8];
+
+        let k_inv_sentinel = [NO_LEVEL_U32, NO_LEVEL_U32, (nlev - 4) as u32];
+        let k_inv_nlev = [nlev as u32, nlev as u32, (nlev - 4) as u32];
+
+        let res_sentinel = diagnose_eddy_diffusivity_batch(
+            &u,
+            &v,
+            &t,
+            &q,
+            &p_full,
+            &geom_full,
+            &cptgz,
+            Some(&phr_lw),
+            Some(&phr_sw),
+            None,
+            &p_half,
+            &geom_half,
+            &z0m,
+            &kmfl,
+            &khfl,
+            &kqfl,
+            &khvfl,
+            None,
+            &k_inv_sentinel,
+            &k_cbase,
+            &k_ctop,
+            &pbl_type,
+            nlev,
+            ncol,
+        )
+        .unwrap();
+
+        let res_nlev = diagnose_eddy_diffusivity_batch(
+            &u,
+            &v,
+            &t,
+            &q,
+            &p_full,
+            &geom_full,
+            &cptgz,
+            Some(&phr_lw),
+            Some(&phr_sw),
+            None,
+            &p_half,
+            &geom_half,
+            &z0m,
+            &kmfl,
+            &khfl,
+            &kqfl,
+            &khvfl,
+            None,
+            &k_inv_nlev,
+            &k_cbase,
+            &k_ctop,
+            &pbl_type,
+            nlev,
+            ncol,
+        )
+        .unwrap();
+
+        assert_eq!(res_sentinel.k_trop, res_nlev.k_trop);
+        for (a, b) in [
+            (&res_sentinel.km, &res_nlev.km),
+            (&res_sentinel.kh, &res_nlev.kh),
+            (&res_sentinel.cfm, &res_nlev.cfm),
+            (&res_sentinel.cfh, &res_nlev.cfh),
+        ] {
+            for (&va, &vb) in a.iter().zip(b.iter()) {
+                assert!(va.is_finite() && vb.is_finite());
+                assert!((va - vb).abs() <= 1e-12 + 1e-11 * vb.abs());
+            }
+        }
+
+        // Invalid k_inv values (!= NO_LEVEL_U32 and > nlev) must still be rejected.
+        for bad_val in [(nlev + 1) as u32, NO_LEVEL_U32 - 1] {
+            let bad_kinv = [NO_LEVEL_U32, bad_val, (nlev - 4) as u32];
+            let err = diagnose_eddy_diffusivity_batch(
+                &u, &v, &t, &q, &p_full, &geom_full, &cptgz, None, None, None, &p_half, &geom_half,
+                &z0m, &kmfl, &khfl, &kqfl, &khvfl, None, &bad_kinv, &k_cbase, &k_ctop, &pbl_type,
+                nlev, ncol,
+            )
+            .unwrap_err();
+            assert!(matches!(err, FullposError::InvalidArgument(_)));
+        }
     }
 }
