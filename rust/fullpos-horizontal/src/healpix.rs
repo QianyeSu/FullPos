@@ -324,6 +324,12 @@ impl HealpixPlan {
         let kernel = match method {
             HealpixInterpMethod::Nearest => {
                 let mut indices = vec![0_u32; n_targets];
+                let eval_idx = |i: usize| -> u32 {
+                    match source.try_ang2pix(target_lats_rad[i], target_lons_rad[i]) {
+                        Some(pix) => pix as u32,
+                        None => u32::MAX,
+                    }
+                };
                 if use_par {
                     let target_tile = runtime_config::horizontal_target_tile_size();
                     indices
@@ -332,14 +338,12 @@ impl HealpixPlan {
                         .for_each(|(c_idx, chunk)| {
                             let base = c_idx * target_tile;
                             for (k, dst) in chunk.iter_mut().enumerate() {
-                                let i = base + k;
-                                *dst =
-                                    source.ang2pix(target_lats_rad[i], target_lons_rad[i]) as u32;
+                                *dst = eval_idx(base + k);
                             }
                         });
                 } else {
-                    for i in 0..n_targets {
-                        indices[i] = source.ang2pix(target_lats_rad[i], target_lons_rad[i]) as u32;
+                    for (i, dst) in indices.iter_mut().enumerate() {
+                        *dst = eval_idx(i);
                     }
                 }
                 HealpixPlanKernel::Nearest { indices }
@@ -408,6 +412,20 @@ impl HealpixPlan {
 
         for ty in 0..n_tlat {
             let lat_rad = target_lats_rad[ty * n_tlon];
+            if !lat_rad.is_finite() {
+                let tab_0 = get_ring_idx(0);
+                rows.push(SepHpLatRow {
+                    off_n: source.ring_offset(0),
+                    n_n: source.ring_nlon(0),
+                    tab_n: tab_0,
+                    off_s: source.ring_offset(0),
+                    n_s: source.ring_nlon(0),
+                    tab_s: tab_0,
+                    w_n: f64::NAN,
+                    w_s: f64::NAN,
+                });
+                continue;
+            }
             let z = lat_rad.sin().clamp(-1.0, 1.0);
             let lat_clamped = z.asin();
             let (j_n, j_s, w_s) = if lat_clamped >= lat_n || nrings == 1 {
@@ -463,6 +481,12 @@ impl HealpixPlan {
             let mut col1 = Vec::with_capacity(n_tlon);
             let mut frac = Vec::with_capacity(n_tlon);
             for &phi in &norm_lons {
+                if !phi.is_finite() {
+                    col0.push(0);
+                    col1.push(0);
+                    frac.push(f64::NAN);
+                    continue;
+                }
                 let rel = (phi - lon0).rem_euclid(TWO_PI) / dlon;
                 let k0_f = rel.floor();
                 let f = (rel - k0_f).clamp(0.0, 1.0);
@@ -519,8 +543,12 @@ impl HealpixPlan {
         let mut weights = vec![[0.0_f64; 4]; n_targets];
 
         let fill_pt = |i: usize| -> ([u32; 4], [f64; 4]) {
-            let (pix_ring, w) =
-                source.ring_bilinear_weights(target_lats_rad[i], target_lons_rad[i]);
+            let lat = target_lats_rad[i];
+            let lon = target_lons_rad[i];
+            if !lat.is_finite() || !lon.is_finite() {
+                return ([0_u32; 4], [f64::NAN; 4]);
+            }
+            let (pix_ring, w) = source.ring_bilinear_weights(lat, lon);
             let idx = if is_nested {
                 [
                     source.ring_to_nest(pix_ring[0]) as u32,
@@ -675,19 +703,22 @@ impl HealpixPlan {
                 }
             }
             HealpixPlanKernel::Nearest { indices } => {
+                let eval_chunk = |o_c: &mut [T], i_c: &[u32]| {
+                    for (o, &idx) in o_c.iter_mut().zip(i_c.iter()) {
+                        *o = if idx == u32::MAX {
+                            T::from_f64(f64::NAN)
+                        } else {
+                            src[idx as usize]
+                        };
+                    }
+                };
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     let target_tile = runtime_config::horizontal_target_tile_size();
                     out.par_chunks_mut(target_tile)
                         .zip(indices.par_chunks(target_tile))
-                        .for_each(|(o_c, i_c)| {
-                            for (o, &idx) in o_c.iter_mut().zip(i_c.iter()) {
-                                *o = src[idx as usize];
-                            }
-                        });
+                        .for_each(|(o_c, i_c)| eval_chunk(o_c, i_c));
                 } else {
-                    for (o, &idx) in out.iter_mut().zip(indices.iter()) {
-                        *o = src[idx as usize];
-                    }
+                    eval_chunk(out, indices);
                 }
             }
         }
@@ -1100,6 +1131,67 @@ pub fn grid_to_healpix_batch<T: FullposFloat>(
             )?;
             // HaloHorizontalPlan::apply_batch handles contiguous field-major `(nfields, nsrc)` identically!
             plan.apply_batch(values, nfields)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn healpix_plan_emits_nan_on_non_finite_targets_for_nearest_and_bilinear() {
+        for order in [HealpixOrder::Ring, HealpixOrder::Nested] {
+            let hp = HealpixGridSpec::new(8, order).unwrap();
+            let vals64: Vec<f64> = (0..hp.npoints).map(|i| 10.0 + i as f64).collect();
+            let vals32: Vec<f32> = vals64.iter().map(|&v| v as f32).collect();
+
+            // Unstructured target list mixing finite and non-finite (NaN / Inf) coordinates
+            let tlats = [0.2_f64, f64::NAN, 0.0, f64::INFINITY, -0.3];
+            let tlons = [0.5_f64, f64::NAN, f64::NAN, 1.0, f64::NEG_INFINITY];
+
+            for method in [HealpixInterpMethod::Nearest, HealpixInterpMethod::Bilinear] {
+                let plan = HealpixPlan::build(hp, &tlats, &tlons, method).unwrap();
+                let out64 = plan.apply_single(&vals64).unwrap();
+                assert!(out64[0].is_finite());
+                for &v in &out64[1..] {
+                    assert!(v.is_nan(), "order={order:?} method={method:?} got {v}");
+                }
+
+                let mut vals64_b = vals64.clone();
+                vals64_b.extend(vals64.iter().map(|v| v * 2.0));
+                let out64_b = plan.apply_batch(&vals64_b, 2).unwrap();
+                assert!(out64_b[0].is_finite() && out64_b[5].is_finite());
+                for &v in &out64_b[1..5] {
+                    assert!(v.is_nan());
+                }
+                for &v in &out64_b[6..10] {
+                    assert!(v.is_nan());
+                }
+
+                let out32 = plan.apply_single(&vals32).unwrap();
+                assert!(out32[0].is_finite());
+                for &v in &out32[1..] {
+                    assert!(v.is_nan(), "f32 order={order:?} method={method:?} got {v}");
+                }
+            }
+
+            // Separable 2x2 lat-lon target containing a NaN latitude row & NaN longitude col
+            let sep_lats = [0.1_f64, 0.1, f64::NAN, f64::NAN];
+            let sep_lons = [0.2_f64, f64::NAN, 0.2, f64::NAN];
+            let sep_plan = HealpixPlan::build_with_hint(
+                hp,
+                &sep_lats,
+                &sep_lons,
+                HealpixInterpMethod::Bilinear,
+                Some((2, 2)),
+            )
+            .unwrap();
+            let sep_out = sep_plan.apply_single(&vals64).unwrap();
+            assert!(sep_out[0].is_finite());
+            assert!(sep_out[1].is_nan());
+            assert!(sep_out[2].is_nan());
+            assert!(sep_out[3].is_nan());
         }
     }
 }

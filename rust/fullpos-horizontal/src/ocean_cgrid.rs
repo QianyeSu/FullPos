@@ -2328,10 +2328,10 @@ struct CellQuadGeom {
     areas: Vec<f64>,
 }
 
-/// Exact spherical triangle area on unit sphere via van Oosterom & Strackee (1983).
+/// Signed spherical triangle area on unit sphere via van Oosterom & Strackee (1983).
 #[inline]
-fn spherical_tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    let det = dot3(a, cross3(b, c)).abs();
+fn signed_spherical_tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let det = dot3(a, cross3(b, c));
     let den = 1.0 + dot3(a, b) + dot3(b, c) + dot3(c, a);
     if den > 0.0 && det.is_finite() {
         2.0 * det.atan2(den)
@@ -2340,9 +2340,26 @@ fn spherical_tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
     }
 }
 
+/// Exact spherical triangle area on unit sphere via van Oosterom & Strackee (1983).
+#[inline]
+fn spherical_tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    signed_spherical_tri_area(a, b, c).abs()
+}
+
 #[inline]
 fn spherical_quad_area(q: &[[f64; 3]; 4]) -> f64 {
-    spherical_tri_area(q[0], q[1], q[2]) + spherical_tri_area(q[0], q[2], q[3])
+    let d0 = dot3(q[0], cross3(q[1], q[2]));
+    let d1 = dot3(q[1], cross3(q[2], q[3]));
+    let d2 = dot3(q[2], cross3(q[3], q[0]));
+    let d3 = dot3(q[3], cross3(q[0], q[1]));
+    if d0 * d2 >= 0.0 {
+        spherical_tri_area(q[0], q[1], q[2]) + spherical_tri_area(q[0], q[2], q[3])
+    } else if d1 * d3 >= 0.0 {
+        spherical_tri_area(q[1], q[2], q[3]) + spherical_tri_area(q[1], q[3], q[0])
+    } else {
+        (signed_spherical_tri_area(q[0], q[1], q[2]) + signed_spherical_tri_area(q[0], q[2], q[3]))
+            .abs()
+    }
 }
 
 #[inline]
@@ -2431,8 +2448,8 @@ fn ensure_ccw_and_split(
         raw[..n].reverse();
     }
 
-    // Check convexity; if convex keep as 1 Poly2D, else split into 2 triangles
-    let mut convex = true;
+    // Check convexity; if convex keep as 1 Poly2D, else split along the reflex vertex diagonal
+    let mut reflex_idx: Option<usize> = None;
     if n == 4 {
         for i in 0..4 {
             let a = raw[i];
@@ -2440,23 +2457,30 @@ fn ensure_ccw_and_split(
             let d = raw[(i + 2) % 4];
             let cross = (b.0 - a.0) * (d.1 - b.1) - (b.1 - a.1) * (d.0 - b.0);
             if cross <= 0.0 {
-                convex = false;
+                reflex_idx = Some((i + 1) % 4);
                 break;
             }
         }
     }
 
     let mut out = [Poly2D::empty(), Poly2D::empty()];
-    if convex {
+    if let Some(r_idx) = reflex_idx {
+        if r_idx == 1 || r_idx == 3 {
+            out[0].pts[..3].copy_from_slice(&[raw[1], raw[2], raw[3]]);
+            out[0].len = 3;
+            out[1].pts[..3].copy_from_slice(&[raw[1], raw[3], raw[0]]);
+            out[1].len = 3;
+        } else {
+            out[0].pts[..3].copy_from_slice(&[raw[0], raw[1], raw[2]]);
+            out[0].len = 3;
+            out[1].pts[..3].copy_from_slice(&[raw[0], raw[2], raw[3]]);
+            out[1].len = 3;
+        }
+        Some((out, 2, (x_min, x_max, y_min, y_max)))
+    } else {
         out[0].pts[..n].copy_from_slice(&raw[..n]);
         out[0].len = n;
         Some((out, 1, (x_min, x_max, y_min, y_max)))
-    } else {
-        out[0].pts[..3].copy_from_slice(&[raw[0], raw[1], raw[2]]);
-        out[0].len = 3;
-        out[1].pts[..3].copy_from_slice(&[raw[0], raw[2], raw[3]]);
-        out[1].len = 3;
-        Some((out, 2, (x_min, x_max, y_min, y_max)))
     }
 }
 
@@ -3882,6 +3906,91 @@ mod tests {
             if u32[idx].is_finite() {
                 assert!((u32[idx] as f64 - u_a[idx]).abs() < 1.0e-4);
                 assert!((v32[idx] as f64 - v_a[idx]).abs() < 1.0e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn test_concave_quad_reflex_all_four_vertices_area_and_clip() {
+        let to_xyz = |lat_deg: f64, lon_deg: f64| -> [f64; 3] {
+            let la = lat_deg.to_radians();
+            let lo = lon_deg.to_radians();
+            [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()]
+        };
+
+        // Base concave chevron with reflex vertex at index 2:
+        // (0,0), (2,0), (0.6,0.6), (0,2) degrees
+        let base = [
+            to_xyz(0.0, 0.0),
+            to_xyz(0.0, 2.0),
+            to_xyz(0.6, 0.6),
+            to_xyz(2.0, 0.0),
+        ];
+        // Analytical exact area = (0,1,2) + (0,2,3) since index 2 is reflex
+        let analytical_area = spherical_tri_area(base[0], base[1], base[2])
+            + spherical_tri_area(base[0], base[2], base[3]);
+
+        // Enclosing convex box covering [-1, 3] deg x [-1, 3] deg
+        let enclosing = [
+            to_xyz(-1.0, -1.0),
+            to_xyz(-1.0, 3.0),
+            to_xyz(3.0, 3.0),
+            to_xyz(3.0, -1.0),
+        ];
+        let center = to_xyz(1.0, 1.0);
+        let (e1, e2) = tangent_basis_at(center);
+        let (enc_pieces, enc_n, _) = ensure_ccw_and_split(&enclosing, center, e1, e2).unwrap();
+        assert_eq!(enc_n, 1);
+
+        // Rotate vertices to place the reflex vertex at each of indices 0, 1, 2, 3,
+        // and also test reversed (CW) vertex orderings.
+        for shift in 0..4 {
+            let mut q = [
+                base[shift],
+                base[(shift + 1) % 4],
+                base[(shift + 2) % 4],
+                base[(shift + 3) % 4],
+            ];
+            for rev in [false, true] {
+                if rev {
+                    q.reverse();
+                }
+                let q_area = spherical_quad_area(&q);
+                assert!(
+                    (q_area - analytical_area).abs() <= 1.0e-13,
+                    "shift={shift} rev={rev}: q_area={q_area}, expected={analytical_area}"
+                );
+
+                let (pieces, np, _) = ensure_ccw_and_split(&q, center, e1, e2).unwrap();
+                assert_eq!(np, 2);
+
+                let mut split_tri_sum = 0.0_f64;
+                let mut clip_sum = 0.0_f64;
+                for p in &pieces[..np] {
+                    assert_eq!(p.len, 3);
+                    let a = p.pts[0];
+                    let b = p.pts[1];
+                    let d = p.pts[2];
+                    let cross = (b.0 - a.0) * (d.1 - b.1) - (b.1 - a.1) * (d.0 - b.0);
+                    assert!(
+                        cross > 0.0,
+                        "shift={shift} rev={rev}: split triangle is not strictly CCW (cross={cross})"
+                    );
+                    let ua = gnomonic_unproject(a.0, a.1, center, e1, e2);
+                    let ub = gnomonic_unproject(b.0, b.1, center, e1, e2);
+                    let ud = gnomonic_unproject(d.0, d.1, center, e1, e2);
+                    split_tri_sum += spherical_tri_area(ua, ub, ud);
+                    clip_sum +=
+                        clip_convex_pieces_spherical_area(p, &enc_pieces[0], center, e1, e2);
+                }
+                assert!(
+                    (split_tri_sum - analytical_area).abs() <= 1.0e-13,
+                    "shift={shift} rev={rev}: split_tri_sum={split_tri_sum}, expected={analytical_area}"
+                );
+                assert!(
+                    (clip_sum - analytical_area).abs() <= 1.0e-13,
+                    "shift={shift} rev={rev}: clip_sum={clip_sum}, expected={analytical_area}"
+                );
             }
         }
     }

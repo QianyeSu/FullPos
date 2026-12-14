@@ -33,8 +33,7 @@ use rayon::prelude::*;
 use crate::nonlinear::MissingValueMode;
 use crate::plan::{mix64, should_parallelize, validate_batch_and_mask, BoundedLruCache};
 use crate::spatial::{
-    approx_eq_d2, arc_m_to_unit_chord2, chord_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch,
-    SphereKdTree, EARTH_RADIUS_M,
+    approx_eq_d2, arc_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch, SphereKdTree, EARTH_RADIUS_M,
 };
 use crate::stats_kernels::{eval_stats_range_with_mode, StatKind, StatScratch};
 
@@ -271,25 +270,27 @@ fn pick_nearest_or_mir_ties(
     tree: &SphereKdTree,
     q: [f64; 3],
     max_chord2: f64,
-    mir_tol_unit: Option<(f64, f64)>, // (tol_unit, tol2_unit)
+    mir_tol_unit: Option<f64>,
     scratch: &mut KdScratch,
     buf: &mut Vec<(u32, f64)>,
 ) {
     buf.clear();
-    if let Some((tol_u, tol2_u)) = mir_tol_unit {
+    if let Some(tol_u) = mir_tol_unit {
         let k_req = if tree.len() >= 2 { 2 } else { 1 };
         tree.k_nearest(q, k_req, scratch, buf);
         if buf.is_empty() || buf[0].1 > max_chord2 {
             buf.clear();
             return;
         }
-        if buf.len() == 2
-            && ((buf[1].1 - buf[0].1).abs() <= tol2_u || approx_eq_d2(buf[0].1, buf[1].1))
-        {
-            let rad = buf[1].1.sqrt() + tol_u;
-            let rad2 = (rad * rad).max(buf[1].1).min(max_chord2);
-            tree.within_chord2_unsorted(q, rad2, scratch, buf);
-            return;
+        if buf.len() == 2 {
+            let d0 = buf[0].1.max(0.0).sqrt();
+            let d1 = buf[1].1.max(0.0).sqrt();
+            if (d1 - d0).abs() <= tol_u || approx_eq_d2(buf[0].1, buf[1].1) {
+                let rad = d0 + tol_u;
+                let rad2 = (rad * rad).max(buf[1].1).min(max_chord2);
+                tree.within_chord2_unsorted(q, rad2, scratch, buf);
+                return;
+            }
         }
         buf.truncate(1);
     } else if let Some((idx, d2)) = tree.nearest(q, scratch) {
@@ -342,7 +343,7 @@ fn assign_pass1_unified(
     src_lons: &[f64],
     tgt_tree: &SphereKdTree,
     max_chord2: f64,
-    mir_tol_unit: Option<(f64, f64)>,
+    mir_tol_unit: Option<f64>,
 ) -> Pass1Assignment {
     let n_src = src_lats.len();
     let mut assigned_tgt = vec![u32::MAX; n_src];
@@ -447,7 +448,7 @@ fn assign_pass1_strict_lsm(
     tgt_lons: &[f64],
     tgt_lsm: &[bool],
     max_chord2: f64,
-    mir_tol_unit: Option<(f64, f64)>,
+    mir_tol_unit: Option<f64>,
 ) -> Result<Pass1Assignment> {
     let need_land = src_lsm.iter().any(|&b| b);
     let need_sea = src_lsm.iter().any(|&b| !b);
@@ -537,7 +538,7 @@ fn assign_pass2_unassigned(
     tgt_lons: &[f64],
     strict_lsm: Option<(&[bool], &[bool])>,
     max_chord2: f64,
-    mir_tol_unit: Option<(f64, f64)>,
+    mir_tol_unit: Option<f64>,
 ) -> Result<Vec<(u32, u32)>> {
     if unassigned_tgts.is_empty() {
         return Ok(Vec::new());
@@ -743,7 +744,7 @@ impl VoronoiPlan {
             .map_or(f64::INFINITY, arc_m_to_unit_chord2);
         let mir_tol_unit = config
             .mir_tie_tolerance_m
-            .map(|tol_m| (tol_m / EARTH_RADIUS_M, chord_m_to_unit_chord2(tol_m)));
+            .map(|tol_m| tol_m / EARTH_RADIUS_M);
 
         // Strict LSM separation when LSM provided without MIR weight adjustment;
         // unified Voronoi + `MethodWeighted::applyMasks` when `lsm_weight_adjustment.is_some()`.
@@ -2594,5 +2595,56 @@ mod tests {
             .apply_stats_batch_with_mode(&b32, 2, VoronoiStat::Sum, MissingValueMode::MissingIfAny)
             .unwrap();
         assert!(stats_any[0].is_nan() && (stats_any[1] - 70.0).abs() <= 1e-5);
+    }
+
+    #[test]
+    fn test_mir_voronoi_linear_tie_tolerance_100km() {
+        let d0_rad = 100_000.0_f64 / EARTH_RADIUS_M;
+        let slat = [0.0_f64];
+        let slon = [0.0_f64];
+        let cfg = VoronoiConfig {
+            mir_tie_tolerance_m: Some(1.0),
+            fill_unassigned_nearest: false,
+            ..VoronoiConfig::default()
+        };
+
+        // Target 1 at d0 + 0.5 m -> tied within 1.0 m -> both targets receive source 0
+        let tlat_tie = [0.0_f64, 0.0_f64];
+        let tlon_tie = [-d0_rad, 100_000.5_f64 / EARTH_RADIUS_M];
+        let plan_tie =
+            VoronoiPlan::build(&slat, &slon, &tlat_tie, &tlon_tie, None, None, None, &cfg).unwrap();
+        assert_eq!(plan_tie.cell_sources(0), &[0]);
+        assert_eq!(plan_tie.cell_sources(1), &[0]);
+
+        // Search radius must be near + tol (1.0 m), NOT far + tol (1.8 m):
+        // Target 2 at d0 + 1.5 m must NOT be pulled in when target 1 is at d0 + 0.8 m.
+        let tlat_lim = [0.0_f64, 0.0_f64, 1.0e-5];
+        let tlon_lim = [
+            -d0_rad,
+            100_000.8_f64 / EARTH_RADIUS_M,
+            100_001.5_f64 / EARTH_RADIUS_M,
+        ];
+        let plan_lim =
+            VoronoiPlan::build(&slat, &slon, &tlat_lim, &tlon_lim, None, None, None, &cfg).unwrap();
+        assert_eq!(plan_lim.cell_sources(0), &[0]);
+        assert_eq!(plan_lim.cell_sources(1), &[0]);
+        assert!(plan_lim.cell_sources(2).is_empty());
+
+        // Target 1 at d0 + 2.0 m -> NOT tied within 1.0 m -> target 1 unassigned
+        let tlat_notie = [0.0_f64, 0.0_f64];
+        let tlon_notie = [-d0_rad, 100_002.0_f64 / EARTH_RADIUS_M];
+        let plan_notie = VoronoiPlan::build(
+            &slat,
+            &slon,
+            &tlat_notie,
+            &tlon_notie,
+            None,
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(plan_notie.cell_sources(0), &[0]);
+        assert!(plan_notie.cell_sources(1).is_empty());
     }
 }

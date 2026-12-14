@@ -798,6 +798,11 @@ fn clip_lune_poly_z_band(poly: &SpherePoly, z_lo: f64, z_hi: f64) -> f64 {
     if poly.len < 3 || z_hi <= z_lo {
         return 0.0;
     }
+    // Split equator-crossing bands at `z = 0.0` so Southern-Hemisphere portions always reflect
+    // `z -> -z` and never omit the South Pole winding term.
+    if z_lo < 0.0 && z_hi > 0.0 {
+        return clip_lune_poly_z_band(poly, z_lo, 0.0) + clip_lune_poly_z_band(poly, 0.0, z_hi);
+    }
     // If entirely in Southern hemisphere, reflect z -> -z so `(1 + z_vert) >= 1` (zero pole singularity).
     let (p_work, zl, zh) = if z_hi <= 0.0 {
         let mut flipped = *poly;
@@ -807,6 +812,13 @@ fn clip_lune_poly_z_band(poly: &SpherePoly, z_lo: f64, z_hi: f64) -> f64 {
         // Flipping z reverses polygon orientation in (lambda, z) -> negate by reversing vertex order
         flipped.verts[..flipped.len].reverse();
         (flipped, -z_hi, -z_lo)
+    } else if poly.verts[..poly.len].iter().any(|v| v[2] < -1.0 + 1.0e-9) {
+        // Guard arbitrary polygons that touch the South Pole and extend into `z > 0`.
+        let clipped = poly.clip_halfspace([0.0, 0.0, 1.0]);
+        if clipped.len < 3 {
+            return 0.0;
+        }
+        (clipped, z_lo, z_hi)
     } else {
         (*poly, z_lo, z_hi)
     };
@@ -2055,5 +2067,118 @@ mod tests {
         let div =
             nabla_divergence(&gx, &gy, 1, &nabla_grid, None, NablaOptions::default()).unwrap();
         assert!(div.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_equator_crossing_band_preserves_south_pole_panel5_conservation() {
+        // Direct clip_lune_poly_z_band test on a South-Pole-touching lune polygon with z_lo < 0 < z_hi
+        let z_cap = -(1.0 / 3.0_f64).sqrt();
+        let r_cap = (1.0 - z_cap * z_cap).sqrt();
+        let sp_quad = [
+            [0.0, 0.0, -1.0],
+            [0.0, r_cap, z_cap],
+            [r_cap, 0.0, z_cap],
+            [0.5 * r_cap, 0.5 * r_cap, z_cap],
+        ];
+        // Build an exact convex South-Pole-touching polygon inside lune [0, pi/3]
+        let p_sp = SpherePoly::from_quad([
+            [0.0, 0.0, -1.0],
+            [r_cap * (PI / 3.0).cos(), r_cap * (PI / 3.0).sin(), z_cap],
+            [r_cap, 0.0, z_cap],
+            [r_cap, 0.0, z_cap],
+        ])
+        .clip_halfspace([-(0.0_f64).sin(), (0.0_f64).cos(), 0.0])
+        .clip_halfspace([(PI / 3.0).sin(), -(PI / 3.0).cos(), 0.0]);
+        let _ = sp_quad;
+        let area_exact = p_sp.area_sr();
+        let area_cross = clip_lune_poly_z_band(&p_sp, -1.0, 0.35);
+        let area_split =
+            clip_lune_poly_z_band(&p_sp, -1.0, 0.0) + clip_lune_poly_z_band(&p_sp, 0.0, 0.35);
+        assert!(area_exact > 0.1);
+        assert!((area_cross - area_exact).abs() < 1.0e-12);
+        assert!((area_split - area_exact).abs() < 1.0e-12);
+
+        // Asymmetric equator-crossing global lat-lon grid: row 0 [+20, +90], row 1 [-90, +20]
+        let ll_lats = [60.0_f64 * PI / 180.0, -20.0_f64 * PI / 180.0];
+        let ll_lons = [0.0, 0.5 * PI, PI, 1.5 * PI];
+        let ll_lat_edges = [HALF_PI, 20.0_f64 * PI / 180.0, -HALF_PI];
+        let ll_lon_edges = [-0.25 * PI, 0.25 * PI, 0.75 * PI, 1.25 * PI, 1.75 * PI];
+        let mut ll_areas = Vec::with_capacity(8);
+        for r in 0..2 {
+            let dz = ll_lat_edges[r].sin() - ll_lat_edges[r + 1].sin();
+            for _ in 0..4 {
+                ll_areas.push(dz * 0.5 * PI);
+            }
+        }
+        let ll_cg = ConservativeGrid::RegularLatLon {
+            lats_rad: ll_lats.to_vec(),
+            lons_rad: ll_lons.to_vec(),
+            lat_bounds_rad: Some(ll_lat_edges.to_vec()),
+            lon_bounds_rad: Some(ll_lon_edges.to_vec()),
+        };
+
+        for layout in [
+            CubedSphereLayout::Equiangular,
+            CubedSphereLayout::Equidistant,
+        ] {
+            for n in [1_usize, 2, 3, 4] {
+                let cs = CubedSphereSpec::new(n, layout, RA).unwrap();
+                let cs_areas = cs.cell_areas_sr();
+
+                // LL -> CubedSphere
+                let csr_to_cs = build_cubed_sphere_conservative_csr(
+                    &CubedSphereOrConservative::Conservative(ll_cg.clone()),
+                    &CubedSphereOrConservative::CubedSphere(cs),
+                )
+                .unwrap();
+                let ones_ll = vec![1.0_f64; 8];
+                let out_cs = apply_csr_batch(
+                    &csr_to_cs.row_ptr,
+                    &csr_to_cs.col_idx,
+                    &csr_to_cs.weights,
+                    8,
+                    &ones_ll,
+                    1,
+                    None,
+                    MissingValueMode::MissingIfAll,
+                )
+                .unwrap();
+                for (idx, &v) in out_cs.iter().enumerate() {
+                    assert!(
+                        (v - 1.0).abs() < 1.0e-12,
+                        "n={n} layout={layout:?} cell={idx}: v={v}"
+                    );
+                }
+
+                // CubedSphere -> LL with localized Panel-5 South Pole pulse
+                let csr_to_ll = build_cubed_sphere_conservative_csr(
+                    &CubedSphereOrConservative::CubedSphere(cs),
+                    &CubedSphereOrConservative::Conservative(ll_cg.clone()),
+                )
+                .unwrap();
+                let mut pulse = vec![0.0_f64; cs.npoints()];
+                let p5_start = 5 * n * n;
+                for v in &mut pulse[p5_start..p5_start + n * n] {
+                    *v = 1.0;
+                }
+                let out_ll = apply_csr_batch(
+                    &csr_to_ll.row_ptr,
+                    &csr_to_ll.col_idx,
+                    &csr_to_ll.weights,
+                    cs.npoints(),
+                    &pulse,
+                    1,
+                    None,
+                    MissingValueMode::MissingIfAll,
+                )
+                .unwrap();
+                let mass_src: f64 = pulse.iter().zip(cs_areas.iter()).map(|(v, a)| v * a).sum();
+                let mass_tgt: f64 = out_ll.iter().zip(ll_areas.iter()).map(|(v, a)| v * a).sum();
+                assert!(
+                    (mass_src - mass_tgt).abs() < 1.0e-12,
+                    "n={n} layout={layout:?}: mass_src={mass_src}, mass_tgt={mass_tgt}"
+                );
+            }
+        }
     }
 }

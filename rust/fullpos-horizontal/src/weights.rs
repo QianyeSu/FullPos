@@ -238,13 +238,15 @@ impl RegularHorizontalPlan {
                 let mut col_idx = Vec::with_capacity(n_tgt * 4);
                 let mut weights = Vec::with_capacity(n_tgt * 4);
                 for (idx, w) in indices.iter().zip(ws.iter()) {
-                    let pairs = [
-                        (idx[0], w[0]),
-                        (idx[1], w[1]),
-                        (idx[2], w[2]),
-                        (idx[3], w[3]),
-                    ];
-                    push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                    if w.iter().all(|v| v.is_finite()) {
+                        let pairs = [
+                            (idx[0], w[0]),
+                            (idx[1], w[1]),
+                            (idx[2], w[2]),
+                            (idx[3], w[3]),
+                        ];
+                        push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                    }
                     row_ptr.push(col_idx.len() as u64);
                 }
                 Ok(CsrWeights {
@@ -509,22 +511,28 @@ impl HealpixPlan {
                     let off_s = row.off_s;
                     for tx in 0..n_tlon {
                         let fn_hi = t_n.frac[tx];
-                        let fn_lo = 1.0 - fn_hi;
                         let fs_hi = t_s.frac[tx];
-                        let fs_lo = 1.0 - fs_hi;
-                        let map_col = |ring_idx: usize| -> u32 {
-                            match lut {
-                                Some(l) => l[ring_idx],
-                                None => ring_idx as u32,
-                            }
-                        };
-                        let pairs = [
-                            (map_col(off_n + t_n.col0[tx] as usize), wn * fn_lo),
-                            (map_col(off_n + t_n.col1[tx] as usize), wn * fn_hi),
-                            (map_col(off_s + t_s.col0[tx] as usize), ws * fs_lo),
-                            (map_col(off_s + t_s.col1[tx] as usize), ws * fs_hi),
-                        ];
-                        push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                        if wn.is_finite()
+                            && ws.is_finite()
+                            && fn_hi.is_finite()
+                            && fs_hi.is_finite()
+                        {
+                            let fn_lo = 1.0 - fn_hi;
+                            let fs_lo = 1.0 - fs_hi;
+                            let map_col = |ring_idx: usize| -> u32 {
+                                match lut {
+                                    Some(l) => l[ring_idx],
+                                    None => ring_idx as u32,
+                                }
+                            };
+                            let pairs = [
+                                (map_col(off_n + t_n.col0[tx] as usize), wn * fn_lo),
+                                (map_col(off_n + t_n.col1[tx] as usize), wn * fn_hi),
+                                (map_col(off_s + t_s.col0[tx] as usize), ws * fs_lo),
+                                (map_col(off_s + t_s.col1[tx] as usize), ws * fs_hi),
+                            ];
+                            push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                        }
                         row_ptr.push(col_idx.len() as u64);
                     }
                 }
@@ -543,13 +551,15 @@ impl HealpixPlan {
                 let mut col_idx = Vec::with_capacity(n_tgt * 4);
                 let mut weights = Vec::with_capacity(n_tgt * 4);
                 for (idx, w) in indices.iter().zip(ws.iter()) {
-                    let pairs = [
-                        (idx[0], w[0]),
-                        (idx[1], w[1]),
-                        (idx[2], w[2]),
-                        (idx[3], w[3]),
-                    ];
-                    push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                    if w.iter().all(|v| v.is_finite()) {
+                        let pairs = [
+                            (idx[0], w[0]),
+                            (idx[1], w[1]),
+                            (idx[2], w[2]),
+                            (idx[3], w[3]),
+                        ];
+                        push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
+                    }
                     row_ptr.push(col_idx.len() as u64);
                 }
                 Ok(CsrWeights {
@@ -564,8 +574,10 @@ impl HealpixPlan {
                 let mut col_idx = Vec::with_capacity(n_tgt);
                 let mut weights = Vec::with_capacity(n_tgt);
                 for &c in indices {
-                    col_idx.push(c);
-                    weights.push(1.0);
+                    if c != u32::MAX {
+                        col_idx.push(c);
+                        weights.push(1.0);
+                    }
                     row_ptr.push(col_idx.len() as u64);
                 }
                 Ok(CsrWeights {
@@ -2731,5 +2743,78 @@ mod tests {
         )
         .unwrap();
         assert!(empty_out.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn healpix_to_csr_emits_empty_rows_on_non_finite_targets() {
+        for order in [HealpixOrder::Ring, HealpixOrder::Nested] {
+            let hp = HealpixGridSpec::new(8, order).unwrap();
+            let src: Vec<f64> = (0..hp.npoints).map(|i| 1.0 + i as f64).collect();
+            let tlats = [0.2_f64, f64::NAN, 0.0, f64::INFINITY, -0.3];
+            let tlons = [0.5_f64, f64::NAN, f64::NAN, 1.0, f64::NEG_INFINITY];
+
+            for method in [
+                crate::healpix::HealpixInterpMethod::Nearest,
+                crate::healpix::HealpixInterpMethod::Bilinear,
+            ] {
+                let plan = HealpixPlan::build(hp, &tlats, &tlons, method).unwrap();
+                let csr = plan.to_csr().unwrap();
+                assert_eq!(csr.n_src, hp.npoints);
+                assert_eq!(csr.n_tgt, tlats.len());
+                assert!(csr.col_idx.iter().all(|&c| (c as usize) < hp.npoints));
+                assert!(csr.weights.iter().all(|w| w.is_finite()));
+                assert!(csr.row_ptr[1] > csr.row_ptr[0]);
+                for r in 1..tlats.len() {
+                    assert_eq!(csr.row_ptr[r], csr.row_ptr[r + 1]);
+                }
+
+                let direct = plan.apply_single(&src).unwrap();
+                let from_csr = apply_csr_batch(
+                    &csr.row_ptr,
+                    &csr.col_idx,
+                    &csr.weights,
+                    hp.npoints,
+                    &src,
+                    1,
+                    None,
+                    MissingValueMode::MissingIfAll,
+                )
+                .unwrap();
+                assert!((from_csr[0] - direct[0]).abs() <= 1.0e-12);
+                assert!(from_csr[1..].iter().all(|v| v.is_nan()));
+            }
+
+            // Separable 2x2 grid with NaN latitude row & NaN longitude column
+            let sep_lats = [0.1_f64, 0.1, f64::NAN, f64::NAN];
+            let sep_lons = [0.2_f64, f64::NAN, 0.2, f64::NAN];
+            let sep_plan = HealpixPlan::build(
+                hp,
+                &sep_lats,
+                &sep_lons,
+                crate::healpix::HealpixInterpMethod::Bilinear,
+            )
+            .unwrap();
+            assert!(sep_plan.is_separable());
+            let sep_csr = sep_plan.to_csr().unwrap();
+            assert!(sep_csr.col_idx.iter().all(|&c| (c as usize) < hp.npoints));
+            assert!(sep_csr.weights.iter().all(|w| w.is_finite()));
+            assert!(sep_csr.row_ptr[1] > sep_csr.row_ptr[0]);
+            for r in 1..4 {
+                assert_eq!(sep_csr.row_ptr[r], sep_csr.row_ptr[r + 1]);
+            }
+            let sep_out = apply_csr_batch(
+                &sep_csr.row_ptr,
+                &sep_csr.col_idx,
+                &sep_csr.weights,
+                hp.npoints,
+                &src,
+                1,
+                None,
+                MissingValueMode::MissingIfAll,
+            )
+            .unwrap();
+            assert!(sep_out[0].is_finite());
+            assert!(sep_out[1..].iter().all(|v| v.is_nan()));
+        }
     }
 }
