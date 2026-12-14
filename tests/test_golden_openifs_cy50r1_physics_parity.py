@@ -374,6 +374,12 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
     np.testing.assert_array_equal(up["klab"], np.asarray(cup_gold["klab"], dtype=np.uint8))
     np.testing.assert_array_equal(up["ldcum"], np.asarray(cup_gold["ldcum"], dtype=bool))
     np.testing.assert_array_equal(up["ldsc"], np.asarray(cup_gold["ldsc"], dtype=bool))
+    for py_k, f_k in (("kcbot", "kcbot_1idx"), ("kctop", "kctop_1idx")):
+        expected_idx = np.array(
+            [np.iinfo(np.uint32).max if v < 0 else v - 1 for v in cup_gold[f_k]],
+            dtype=np.uint32,
+        )
+        np.testing.assert_array_equal(up[py_k], expected_idx, err_msg=f"cupdra.{py_k}")
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["f64", "f32"])
