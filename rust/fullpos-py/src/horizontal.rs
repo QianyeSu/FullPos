@@ -33,6 +33,8 @@ use fullpos_horizontal::{
     calculate_cell_longest_diagonal as rs_calculate_cell_longest_diagonal,
     clip_physical_field as rs_clip_physical_field,
     correct_surface_orography as rs_correct_surface_orography,
+    diagnose_sim_ref_max as rs_diagnose_sim_ref_max,
+    diagnose_simulated_reflectivity as rs_diagnose_simulated_reflectivity,
     diagnose_surface_achmt as rs_diagnose_surface_achmt,
     extract_healpix_same_nside_csr as rs_extract_healpix_same_nside_csr,
     fpavg_kernel as rs_fpavg_kernel, fphor12_clip as rs_fphor12_clip,
@@ -57,9 +59,9 @@ use fullpos_horizontal::{
     FeOptions, FePlan, FeProjectionFail, FeQuadMode, Fphor12Mode, Fpint12Inputs, Fpint4Inputs,
     Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod, InterpolationMethod, KnnPick,
     LsmWeightConfig, MaskedApplyOptions, MassWeightDpInput, MissingValueMode, MonotonicMode,
-    OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SlopeLimiter,
-    SourceRowGrid, SpaceViewSweep, VoronoiConfig, VoronoiStat, DEFAULT_CLIMATE_FILTER_DELTA_M,
-    DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+    OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SimRefMaxOptions,
+    SimReflectivityConfig, SlopeLimiter, SourceRowGrid, SpaceViewSweep, VoronoiConfig, VoronoiStat,
+    ZeroAllocFloat, DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 use numpy::{
     PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
@@ -71,10 +73,10 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::ffi::{
     borrow_1d, borrow_2d_c, borrow_2d_fortran, borrow_3d_fortran, borrow_mut_c_array, borrow_nd_c,
     borrow_opt_nd_c, borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch,
-    coerce_contiguous_ndim, dispatch_f32_f64, extract_opt_1d_f64, extract_opt_f64,
-    extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
+    coerce_contiguous_ndim, dispatch_f32_f64, extract_mapping_items, extract_opt_1d_f64,
+    extract_opt_f64, extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
     into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim,
-    value_err, Buf1D, Buf2D, BufBoolMask, FfiFloat,
+    normalize_axis, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -1852,6 +1854,363 @@ fn diagnose_surface_achmt<'py>(
         run_diagnose_surface_achmt_typed,
         (py, t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf, opts)
     )
+}
+
+#[inline(never)]
+fn sim_ref_max_output_shape(
+    shape: &[usize],
+    axis: isize,
+) -> PyResult<(usize, usize, usize, Vec<usize>)> {
+    if shape.is_empty() {
+        return Err(PyValueError::new_err(
+            "diagnose_sim_ref_max expects at least a 1D reflectivity array",
+        ));
+    }
+    let ax = normalize_axis(axis, shape.len(), "diagnose_sim_ref_max")?;
+    let n_outer: usize = shape[..ax].iter().copied().product();
+    let nlev = shape[ax];
+    let n_inner: usize = shape[ax + 1..].iter().copied().product();
+    let mut out_shape = Vec::with_capacity(shape.len() - 1);
+    out_shape.extend_from_slice(&shape[..ax]);
+    out_shape.extend_from_slice(&shape[ax + 1..]);
+    Ok((n_outer, nlev, n_inner, out_shape))
+}
+
+#[inline(never)]
+fn run_diagnose_sim_ref_max_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+    py: Python<'py>,
+    reflectivity: &Bound<'py, PyAny>,
+    geopotential: &Bound<'py, PyAny>,
+    orography: Option<&Bound<'py, PyAny>>,
+    axis: isize,
+    opts: SimRefMaxOptions,
+) -> PyResult<Bound<'py, PyAny>> {
+    let refl_b = borrow_nd_c::<T>(py, reflectivity, "reflectivity", T::DTYPE_NAME)?;
+    let geo_b = borrow_nd_c::<T>(py, geopotential, "geopotential", T::DTYPE_NAME)?;
+    if geo_b.shape() != refl_b.shape() {
+        return Err(PyValueError::new_err(format!(
+            "geopotential shape {:?} must match reflectivity shape {:?}",
+            geo_b.shape(),
+            refl_b.shape()
+        )));
+    }
+    let orog_b = borrow_opt_nd_c::<T>(py, orography, "orography", T::DTYPE_NAME)?;
+    let (n_outer, nlev, n_inner, out_shape) = sim_ref_max_output_shape(refl_b.shape(), axis)?;
+    if let Some(ref b) = orog_b {
+        let o_shape = b.shape();
+        let ok = b.as_slice().len() == 1
+            || o_shape == out_shape.as_slice()
+            || (o_shape.len() <= out_shape.len() && out_shape.ends_with(o_shape));
+        if !ok {
+            return Err(PyValueError::new_err(format!(
+                "orography shape {:?} must match or be a trailing suffix of output shape {:?}",
+                o_shape, out_shape
+            )));
+        }
+    }
+    let refl_s = refl_b.as_slice();
+    let geo_s = geo_b.as_slice();
+    let orog_s = orog_b.as_ref().map(|b| b.as_slice());
+
+    let out = detach_scoped(py, move || {
+        rs_diagnose_sim_ref_max(refl_s, geo_s, orog_s, n_outer, nlev, n_inner, opts)
+    })
+    .map_err(error_to_py)?;
+    into_c_pyarray_nd(py, out, &out_shape)
+}
+
+/// Diagnose column-wise simulated maximum radar reflectivity (`GPPSIMRX` + `FPCORDYN` `SREX` clamping).
+#[pyfunction]
+#[pyo3(signature = (
+    reflectivity,
+    geopotential,
+    orography=None,
+    max_height_m=3000.0,
+    gravity=9.80665,
+    geopotential_is_geopotential=true,
+    orography_is_geopotential=true,
+    clip_non_negative=true,
+    min_val=0.0,
+    axis=-1
+))]
+#[allow(clippy::too_many_arguments)]
+fn diagnose_sim_ref_max<'py>(
+    py: Python<'py>,
+    reflectivity: &Bound<'py, PyAny>,
+    geopotential: &Bound<'py, PyAny>,
+    orography: Option<&Bound<'py, PyAny>>,
+    max_height_m: f64,
+    gravity: f64,
+    geopotential_is_geopotential: bool,
+    orography_is_geopotential: bool,
+    clip_non_negative: bool,
+    min_val: f64,
+    axis: isize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let opts = SimRefMaxOptions {
+        max_height_m,
+        gravity,
+        geopotential_is_geopotential,
+        orography_is_geopotential,
+        clip_non_negative,
+        min_val,
+    };
+    dispatch_f32_f64!(
+        is_f32_ndarray(py, reflectivity),
+        run_diagnose_sim_ref_max_typed,
+        (py, reflectivity, geopotential, orography, axis, opts)
+    )
+}
+
+const SIM_REFL_FIELDS: &[&str] = &[
+    "rd",
+    "rv",
+    "rtt",
+    "rho_liq",
+    "eq_ice",
+    "graupel_water_frac",
+    "ice_conc_fixed",
+    "rain_c0",
+    "rain_exp_x",
+    "rain_b",
+    "rain_alpha",
+    "rain_nu",
+    "ice_a",
+    "ice_b",
+    "ice_alpha",
+    "ice_nu",
+    "snow_a",
+    "snow_b",
+    "snow_c0",
+    "snow_cx",
+    "snow_alpha",
+    "snow_nu",
+    "graupel_a",
+    "graupel_b",
+    "graupel_c0",
+    "graupel_cx",
+    "graupel_alpha",
+    "graupel_nu",
+    "q_min_rain",
+    "q_min_ice",
+    "q_min_snow",
+    "q_min_graupel",
+    "lambda_thresh",
+    "mmh_scale",
+    "mmh_exp",
+    "dbz_floor_refl",
+    "ze_scale_mm6",
+];
+
+#[inline(never)]
+fn parse_sim_reflectivity_config(
+    py: Python<'_>,
+    config: Option<&Bound<'_, PyAny>>,
+) -> PyResult<SimReflectivityConfig> {
+    let mut cfg = SimReflectivityConfig::default();
+    let Some(obj) = config.filter(|v| !v.is_none()) else {
+        return Ok(cfg);
+    };
+    let items = extract_mapping_items(py, obj, "SimReflectivityConfig")?;
+    for (k, v) in items {
+        let val = extract_opt_f64(Some(&v), &k)?.ok_or_else(|| {
+            PyValueError::new_err(format!("SimReflectivityConfig.{k} must not be None"))
+        })?;
+        match k.as_str() {
+            "rd" => cfg.rd = val,
+            "rv" => cfg.rv = val,
+            "rtt" => cfg.rtt = val,
+            "rho_liq" => cfg.rho_liq = val,
+            "eq_ice" => cfg.eq_ice = val,
+            "graupel_water_frac" => cfg.graupel_water_frac = val,
+            "ice_conc_fixed" => cfg.ice_conc_fixed = val,
+            "rain_c0" => cfg.rain_c0 = val,
+            "rain_exp_x" => cfg.rain_exp_x = val,
+            "rain_b" => cfg.rain_b = val,
+            "rain_alpha" => cfg.rain_alpha = val,
+            "rain_nu" => cfg.rain_nu = val,
+            "ice_a" => cfg.ice_a = val,
+            "ice_b" => cfg.ice_b = val,
+            "ice_alpha" => cfg.ice_alpha = val,
+            "ice_nu" => cfg.ice_nu = val,
+            "snow_a" => cfg.snow_a = val,
+            "snow_b" => cfg.snow_b = val,
+            "snow_c0" => cfg.snow_c0 = val,
+            "snow_cx" => cfg.snow_cx = val,
+            "snow_alpha" => cfg.snow_alpha = val,
+            "snow_nu" => cfg.snow_nu = val,
+            "graupel_a" => cfg.graupel_a = val,
+            "graupel_b" => cfg.graupel_b = val,
+            "graupel_c0" => cfg.graupel_c0 = val,
+            "graupel_cx" => cfg.graupel_cx = val,
+            "graupel_alpha" => cfg.graupel_alpha = val,
+            "graupel_nu" => cfg.graupel_nu = val,
+            "q_min_rain" => cfg.q_min_rain = val,
+            "q_min_ice" => cfg.q_min_ice = val,
+            "q_min_snow" => cfg.q_min_snow = val,
+            "q_min_graupel" => cfg.q_min_graupel = val,
+            "lambda_thresh" => cfg.lambda_thresh = val,
+            "mmh_scale" => cfg.mmh_scale = val,
+            "mmh_exp" => cfg.mmh_exp = val,
+            "dbz_floor_refl" => cfg.dbz_floor_refl = val,
+            "ze_scale_mm6" => cfg.ze_scale_mm6 = val,
+            _ => {
+                return Err(unknown_key_err(
+                    "SimReflectivityConfig",
+                    &k,
+                    SIM_REFL_FIELDS,
+                ))
+            }
+        }
+    }
+    cfg.validate().map_err(error_to_py)?;
+    Ok(cfg)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_diagnose_simulated_reflectivity_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+    py: Python<'py>,
+    temperature: &Bound<'py, PyAny>,
+    pressure: &Bound<'py, PyAny>,
+    specific_humidity: Option<&Bound<'py, PyAny>>,
+    cloud_liquid: Option<&Bound<'py, PyAny>>,
+    rain: Option<&Bound<'py, PyAny>>,
+    cloud_ice: Option<&Bound<'py, PyAny>>,
+    snow: Option<&Bound<'py, PyAny>>,
+    graupel: Option<&Bound<'py, PyAny>>,
+    r_moist: Option<&Bound<'py, PyAny>>,
+    compute_mmh: bool,
+    compute_dbz: bool,
+    config: SimReflectivityConfig,
+) -> PyResult<Bound<'py, PyDict>> {
+    let t_b = borrow_nd_c::<T>(py, temperature, "temperature", T::DTYPE_NAME)?;
+    let shape = t_b.shape();
+    let p_b = borrow_nd_c::<T>(py, pressure, "pressure", T::DTYPE_NAME)?;
+    let q_b = borrow_opt_nd_c::<T>(py, specific_humidity, "specific_humidity", T::DTYPE_NAME)?;
+    let ql_b = borrow_opt_nd_c::<T>(py, cloud_liquid, "cloud_liquid", T::DTYPE_NAME)?;
+    let qr_b = borrow_opt_nd_c::<T>(py, rain, "rain", T::DTYPE_NAME)?;
+    let qi_b = borrow_opt_nd_c::<T>(py, cloud_ice, "cloud_ice", T::DTYPE_NAME)?;
+    let qs_b = borrow_opt_nd_c::<T>(py, snow, "snow", T::DTYPE_NAME)?;
+    let qg_b = borrow_opt_nd_c::<T>(py, graupel, "graupel", T::DTYPE_NAME)?;
+    let rm_b = borrow_opt_nd_c::<T>(py, r_moist, "r_moist", T::DTYPE_NAME)?;
+
+    if p_b.shape() != shape {
+        return Err(PyValueError::new_err(format!(
+            "pressure shape {:?} must match temperature shape {shape:?}",
+            p_b.shape()
+        )));
+    }
+    for (name, opt) in [
+        ("specific_humidity", &q_b),
+        ("cloud_liquid", &ql_b),
+        ("rain", &qr_b),
+        ("cloud_ice", &qi_b),
+        ("snow", &qs_b),
+        ("graupel", &qg_b),
+        ("r_moist", &rm_b),
+    ] {
+        if let Some(b) = opt {
+            if b.shape() != shape {
+                return Err(PyValueError::new_err(format!(
+                    "{name} shape {:?} must match temperature shape {shape:?}",
+                    b.shape()
+                )));
+            }
+        }
+    }
+
+    let t_s = t_b.as_slice();
+    let p_s = p_b.as_slice();
+    let q_s = q_b.as_ref().map(|b| b.as_slice());
+    let ql_s = ql_b.as_ref().map(|b| b.as_slice());
+    let qr_s = qr_b.as_ref().map(|b| b.as_slice());
+    let qi_s = qi_b.as_ref().map(|b| b.as_slice());
+    let qs_s = qs_b.as_ref().map(|b| b.as_slice());
+    let qg_s = qg_b.as_ref().map(|b| b.as_slice());
+    let rm_s = rm_b.as_ref().map(|b| b.as_slice());
+
+    let (mmh_out, dbz_out) = detach_scoped(py, move || {
+        rs_diagnose_simulated_reflectivity(
+            t_s,
+            p_s,
+            q_s,
+            ql_s,
+            qr_s,
+            qi_s,
+            qs_s,
+            qg_s,
+            rm_s,
+            compute_mmh,
+            compute_dbz,
+            config,
+        )
+    })
+    .map_err(error_to_py)?;
+
+    let dict = PyDict::new(py);
+    if let Some(v) = mmh_out {
+        dict.set_item("simr", into_c_pyarray_nd(py, v, shape)?)?;
+    }
+    if let Some(v) = dbz_out {
+        dict.set_item("sredb", into_c_pyarray_nd(py, v, shape)?)?;
+    }
+    Ok(dict)
+}
+
+/// Diagnose 3D OpenIFS CY50R1 `GPPRS0D` density-corrected simulated radar reflectivities (`mm/h` and `dBZ`).
+#[pyfunction]
+#[pyo3(signature = (
+    temperature,
+    pressure,
+    specific_humidity=None,
+    cloud_liquid=None,
+    rain=None,
+    cloud_ice=None,
+    snow=None,
+    graupel=None,
+    r_moist=None,
+    compute_mmh=true,
+    compute_dbz=true,
+    config=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn diagnose_simulated_reflectivity<'py>(
+    py: Python<'py>,
+    temperature: &Bound<'py, PyAny>,
+    pressure: &Bound<'py, PyAny>,
+    specific_humidity: Option<&Bound<'py, PyAny>>,
+    cloud_liquid: Option<&Bound<'py, PyAny>>,
+    rain: Option<&Bound<'py, PyAny>>,
+    cloud_ice: Option<&Bound<'py, PyAny>>,
+    snow: Option<&Bound<'py, PyAny>>,
+    graupel: Option<&Bound<'py, PyAny>>,
+    r_moist: Option<&Bound<'py, PyAny>>,
+    compute_mmh: bool,
+    compute_dbz: bool,
+    config: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let cfg = parse_sim_reflectivity_config(py, config)?;
+    let dict = dispatch_f32_f64!(
+        is_f32_ndarray(py, temperature),
+        run_diagnose_simulated_reflectivity_typed,
+        (
+            py,
+            temperature,
+            pressure,
+            specific_humidity,
+            cloud_liquid,
+            rain,
+            cloud_ice,
+            snow,
+            graupel,
+            r_moist,
+            compute_mmh,
+            compute_dbz,
+            cfg,
+        )
+    )?;
+    Ok(dict.into_any())
 }
 
 fn run_rotate_vector_field_typed<'py, T: FfiFloat>(
@@ -6104,6 +6463,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(correct_surface_orography, m)?)?;
     m.add_function(wrap_pyfunction!(clip_physical_field, m)?)?;
     m.add_function(wrap_pyfunction!(fphor12_clip, m)?)?;
+    m.add_function(wrap_pyfunction!(diagnose_sim_ref_max, m)?)?;
+    m.add_function(wrap_pyfunction!(diagnose_simulated_reflectivity, m)?)?;
     m.add_function(wrap_pyfunction!(diagnose_surface_achmt, m)?)?;
     m.add_function(wrap_pyfunction!(rotate_vector_field, m)?)?;
     m.add_function(wrap_pyfunction!(rotate_tensor_field, m)?)?;

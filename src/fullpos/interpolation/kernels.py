@@ -1397,6 +1397,68 @@ def diagnose_surface_achmt_kernel(
     )
 
 
+def diagnose_sim_ref_max_kernel(
+    reflectivity,
+    geopotential,
+    *,
+    orography=None,
+    max_height_m: float = 3000.0,
+    gravity: float = 9.80665,
+    geopotential_is_geopotential: bool = True,
+    orography_is_geopotential: bool = True,
+    clip_non_negative: bool = True,
+    min_val: float = 0.0,
+    axis: int = -1,
+) -> np.ndarray:
+    """Call native OpenIFS CY50R1 ``GPPSIMRX`` + ``FPCORDYN`` ``SREX`` max reflectivity kernel."""
+    fn = _load_native_fn("diagnose_sim_ref_max")
+    return fn(
+        reflectivity,
+        geopotential,
+        orography=orography,
+        max_height_m=float(max_height_m),
+        gravity=float(gravity),
+        geopotential_is_geopotential=bool(geopotential_is_geopotential),
+        orography_is_geopotential=bool(orography_is_geopotential),
+        clip_non_negative=bool(clip_non_negative),
+        min_val=float(min_val),
+        axis=int(axis),
+    )
+
+
+def diagnose_simulated_reflectivity_kernel(
+    temperature,
+    pressure,
+    *,
+    specific_humidity=None,
+    cloud_liquid=None,
+    rain=None,
+    cloud_ice=None,
+    snow=None,
+    graupel=None,
+    r_moist=None,
+    compute_mmh: bool = True,
+    compute_dbz: bool = True,
+    config=None,
+) -> dict[str, np.ndarray]:
+    """Call native OpenIFS CY50R1 ``GPPRS0D`` density-corrected simulated reflectivity kernel."""
+    fn = _load_native_fn("diagnose_simulated_reflectivity")
+    return fn(
+        temperature,
+        pressure,
+        specific_humidity=specific_humidity,
+        cloud_liquid=cloud_liquid,
+        rain=rain,
+        cloud_ice=cloud_ice,
+        snow=snow,
+        graupel=graupel,
+        r_moist=r_moist,
+        compute_mmh=bool(compute_mmh),
+        compute_dbz=bool(compute_dbz),
+        config=config,
+    )
+
+
 def rotate_vector_field_kernel(
     u,
     v,

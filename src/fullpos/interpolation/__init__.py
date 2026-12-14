@@ -19,6 +19,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "clip_physical_field_kernel": (".kernels", "clip_physical_field_kernel"),
     "conservative_interpolate": (".conservative", "conservative_interpolate"),
     "correct_surface_orography_kernel": (".kernels", "correct_surface_orography_kernel"),
+    "diagnose_sim_ref_max_kernel": (".kernels", "diagnose_sim_ref_max_kernel"),
+    "diagnose_simulated_reflectivity_kernel": (".kernels", "diagnose_simulated_reflectivity_kernel"),
     "diagnose_surface_achmt_kernel": (".kernels", "diagnose_surface_achmt_kernel"),
     "fe_interpolate": (".unstructured", "fe_interpolate"),
     "fe_longest_diagonal": (".unstructured", "fe_longest_diagonal"),
@@ -163,6 +165,8 @@ if TYPE_CHECKING:
     from .kernels import (
         clip_physical_field_kernel as clip_physical_field_kernel,
         correct_surface_orography_kernel as correct_surface_orography_kernel,
+        diagnose_sim_ref_max_kernel as diagnose_sim_ref_max_kernel,
+        diagnose_simulated_reflectivity_kernel as diagnose_simulated_reflectivity_kernel,
         diagnose_surface_achmt_kernel as diagnose_surface_achmt_kernel,
         fpavg_kernel as fpavg_kernel,
         fphor12_clip_kernel as fphor12_clip_kernel,

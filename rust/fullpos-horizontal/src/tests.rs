@@ -2077,6 +2077,228 @@ fn clip_physical_fields_and_fphor12_modes() {
 }
 
 #[test]
+fn clip_physical_fields_reflectivity_and_pbl_presets() {
+    use crate::{clip_physical_field, ClipFieldOptions, PhysicalFieldKind};
+
+    for kind_name in [
+        "srex",
+        "sim_ref_max",
+        "xclph",
+        "xclphmf",
+        "xvein",
+        "xvmaxth",
+    ] {
+        let parsed = PhysicalFieldKind::parse(kind_name).unwrap();
+        assert_eq!(parsed, PhysicalFieldKind::NonNegative);
+        let out = clip_physical_field(
+            &[-0.25_f64, 0.0, 12.5, f64::NAN],
+            parsed,
+            ClipFieldOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        assert_eq!(out[2], 12.5);
+        assert!(out[3].is_nan());
+    }
+}
+
+#[test]
+fn diagnose_sim_ref_max_interpolation_strided_and_f32_parity() {
+    use crate::{diagnose_sim_ref_max, SimRefMaxOptions};
+    use fullpos_core::constants::RG;
+
+    // 2 columns x 4 levels (top-to-bottom):
+    // Col 0: orog = 500 m, target height = 500 + 3000 = 3500 m.
+    // Levels at [5000, 4000, 2000, 600] m -> ilev = 2 (2000 m), level above = 1 (4000 m).
+    // At 3500 m (75% of way from 2000 -> 4000): 0.25 * 4.0 + 0.75 * 20.0 = 16.0 > max(4.0, 1.0) = 16.0.
+    // Col 1: orog = 0 m, target height = 3000 m, all levels <= 2500 m (ilev = 0 top level), max = 12.0.
+    let nlev = 4;
+    let ncol = 2;
+    let heights = [
+        5000.0_f64, 4000.0, 2000.0, 600.0, // col 0
+        2500.0, 1800.0, 900.0, 100.0, // col 1
+    ];
+    let geopotential: Vec<f64> = heights.iter().map(|&h| h * RG).collect();
+    let reflectivity = vec![
+        2.0_f64, 20.0, 4.0, 1.0, // col 0
+        12.0, 8.0, 5.0, 3.0, // col 1
+    ];
+    let orography = vec![500.0 * RG, 0.0];
+
+    let out = diagnose_sim_ref_max(
+        &reflectivity,
+        &geopotential,
+        Some(&orography),
+        ncol,
+        nlev,
+        1,
+        SimRefMaxOptions::default(),
+    )
+    .unwrap();
+    assert!((out[0] - 16.0).abs() < 1.0e-12);
+    assert!((out[1] - 12.0).abs() < 1.0e-12);
+
+    // Ascending (bottom-to-top) height order gives identical output, with geopotential_is_geopotential=false
+    let heights_asc = [
+        600.0_f64, 2000.0, 4000.0, 5000.0, // col 0
+        100.0, 900.0, 1800.0, 2500.0, // col 1
+    ];
+    let refl_asc = [
+        1.0_f64, 4.0, 20.0, 2.0, // col 0
+        3.0, 5.0, 8.0, 12.0, // col 1
+    ];
+    let orog_m = [500.0_f64, 0.0];
+    let out_asc = diagnose_sim_ref_max(
+        &refl_asc,
+        &heights_asc,
+        Some(&orog_m),
+        ncol,
+        nlev,
+        1,
+        SimRefMaxOptions {
+            geopotential_is_geopotential: false,
+            orography_is_geopotential: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((out_asc[0] - out[0]).abs() < 1.0e-12);
+    assert!((out_asc[1] - out[1]).abs() < 1.0e-12);
+
+    // Strided layout (n_outer=1, nlev=4, n_inner=2)
+    let mut refl_strided = vec![0.0_f64; nlev * ncol];
+    let mut geo_strided = vec![0.0_f64; nlev * ncol];
+    for c in 0..ncol {
+        for k in 0..nlev {
+            refl_strided[k * ncol + c] = reflectivity[c * nlev + k];
+            geo_strided[k * ncol + c] = geopotential[c * nlev + k];
+        }
+    }
+    let out_strided = diagnose_sim_ref_max(
+        &refl_strided,
+        &geo_strided,
+        Some(&orography),
+        1,
+        nlev,
+        ncol,
+        SimRefMaxOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(out_strided, out);
+
+    // f32 parity
+    let refl32: Vec<f32> = reflectivity.iter().map(|&v| v as f32).collect();
+    let geo32: Vec<f32> = geopotential.iter().map(|&v| v as f32).collect();
+    let orog32: Vec<f32> = orography.iter().map(|&v| v as f32).collect();
+    let out32 = diagnose_sim_ref_max(
+        &refl32,
+        &geo32,
+        Some(&orog32),
+        ncol,
+        nlev,
+        1,
+        SimRefMaxOptions::default(),
+    )
+    .unwrap();
+    assert!((f64::from(out32[0]) - out[0]).abs() < 1.0e-4);
+    assert!((f64::from(out32[1]) - out[1]).abs() < 1.0e-4);
+
+    // Negative dBZ preserved when clip_non_negative = false, clamped when true
+    let neg_refl = vec![-20.0_f64, -15.0, -10.0, -5.0];
+    let out_unclamped = diagnose_sim_ref_max(
+        &neg_refl,
+        &geopotential[..nlev],
+        Some(&[orography[0]]),
+        1,
+        nlev,
+        1,
+        SimRefMaxOptions {
+            clip_non_negative: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((out_unclamped[0] - (-5.0)).abs() < 1.0e-12);
+    let out_clamped = diagnose_sim_ref_max(
+        &neg_refl,
+        &geopotential[..nlev],
+        Some(&[orography[0]]),
+        1,
+        nlev,
+        1,
+        SimRefMaxOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(out_clamped[0], 0.0);
+}
+
+#[test]
+fn diagnose_simulated_reflectivity_density_corrected_and_f32_parity() {
+    use crate::{diagnose_simulated_reflectivity, SimReflectivityConfig};
+
+    let t = vec![265.0_f64, 282.0, 290.0];
+    let p = vec![60_000.0_f64, 85_000.0, 95_000.0];
+    let q = vec![0.004_f64, 0.010, 0.012];
+    let qr = vec![2.0e-4_f64, 5.0e-4, 0.0];
+    let qi = vec![5.0e-5_f64, 0.0, 0.0];
+    let qs = vec![1.0e-4_f64, 0.0, 0.0];
+    let qg = vec![8.0e-5_f64, 2.0e-4, 0.0]; // col 0 cold (< RTT), col 1 warm (>= RTT)
+
+    let (mmh_opt, dbz_opt) = diagnose_simulated_reflectivity(
+        &t,
+        &p,
+        Some(&q),
+        None,
+        Some(&qr),
+        Some(&qi),
+        Some(&qs),
+        Some(&qg),
+        None,
+        true,
+        true,
+        SimReflectivityConfig::default(),
+    )
+    .unwrap();
+    let mmh = mmh_opt.unwrap();
+    let dbz = dbz_opt.unwrap();
+    assert!(mmh[0] > 0.0 && dbz[0] > 10.0);
+    assert!(mmh[1] > mmh[0] && dbz[1] > dbz[0]);
+    assert_eq!(mmh[2], 0.0);
+    assert_eq!(dbz[2], 0.0); // 10 * log10(1e18 * 1e-18) = 0 dBZ
+
+    // f32 parity
+    let t32: Vec<f32> = t.iter().map(|&v| v as f32).collect();
+    let p32: Vec<f32> = p.iter().map(|&v| v as f32).collect();
+    let q32: Vec<f32> = q.iter().map(|&v| v as f32).collect();
+    let qr32: Vec<f32> = qr.iter().map(|&v| v as f32).collect();
+    let qi32: Vec<f32> = qi.iter().map(|&v| v as f32).collect();
+    let qs32: Vec<f32> = qs.iter().map(|&v| v as f32).collect();
+    let qg32: Vec<f32> = qg.iter().map(|&v| v as f32).collect();
+    let (mmh32_opt, dbz32_opt) = diagnose_simulated_reflectivity(
+        &t32,
+        &p32,
+        Some(&q32),
+        None,
+        Some(&qr32),
+        Some(&qi32),
+        Some(&qs32),
+        Some(&qg32),
+        None,
+        true,
+        true,
+        SimReflectivityConfig::default(),
+    )
+    .unwrap();
+    let mmh32 = mmh32_opt.unwrap();
+    let dbz32 = dbz32_opt.unwrap();
+    for i in 0..3 {
+        assert!((f64::from(mmh32[i]) - mmh[i]).abs() < 1.0e-3);
+        assert!((f64::from(dbz32[i]) - dbz[i]).abs() < 1.0e-3);
+    }
+}
+
+#[test]
 fn diagnose_surface_achmt_neutral_stable_unstable_and_f32_parity() {
     use crate::{diagnose_surface_achmt, AchmtOptions};
 

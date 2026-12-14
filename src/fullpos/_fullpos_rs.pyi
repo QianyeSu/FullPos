@@ -651,6 +651,32 @@ def diagnose_surface_achmt(
     default_p_surf: float = 101325.0,
     water_only: bool = False,
 ) -> dict[str, Any]: ...
+def diagnose_sim_ref_max(
+    reflectivity: Any,
+    geopotential: Any,
+    orography: Any | None = None,
+    max_height_m: float = 3000.0,
+    gravity: float = 9.80665,
+    geopotential_is_geopotential: bool = True,
+    orography_is_geopotential: bool = True,
+    clip_non_negative: bool = True,
+    min_val: float = 0.0,
+    axis: int = -1,
+) -> NDArray[Any]: ...
+def diagnose_simulated_reflectivity(
+    temperature: Any,
+    pressure: Any,
+    specific_humidity: Any | None = None,
+    cloud_liquid: Any | None = None,
+    rain: Any | None = None,
+    cloud_ice: Any | None = None,
+    snow: Any | None = None,
+    graupel: Any | None = None,
+    r_moist: Any | None = None,
+    compute_mmh: bool = True,
+    compute_dbz: bool = True,
+    config: Mapping[str, float] | None = None,
+) -> dict[str, Any]: ...
 def rotate_vector_field(
     u: Any,
     v: Any,

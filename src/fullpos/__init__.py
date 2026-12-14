@@ -55,6 +55,8 @@ _OBJECT_EXPORTS = {
         "fullpos.vertical",
         "StreamingColumnTracerAccumulator",
     ),
+    "SimRefMaxConfig": ("fullpos.surface", "SimRefMaxConfig"),
+    "SimReflectivityConfig": ("fullpos.surface", "SimReflectivityConfig"),
     "StreamingConservativeRemapAccumulator": ("fullpos.vertical", "StreamingConservativeRemapAccumulator"),
     "StreamingFreezingLevelAccumulator": ("fullpos.vertical", "StreamingFreezingLevelAccumulator"),
     "StreamingMassStreamfunctionAccumulator": (
@@ -135,6 +137,8 @@ _OBJECT_EXPORTS = {
     ),
     "diagnose_relative_humidity": ("fullpos.vertical", "diagnose_relative_humidity"),
     "diagnose_seapre": ("fullpos.vertical", "diagnose_seapre"),
+    "diagnose_sim_ref_max": ("fullpos.surface", "diagnose_sim_ref_max"),
+    "diagnose_simulated_reflectivity": ("fullpos.surface", "diagnose_simulated_reflectivity"),
     "diagnose_srh": ("fullpos.vertical", "diagnose_srh"),
     "diagnose_surface_achmt": ("fullpos.surface", "diagnose_surface_achmt"),
     "diagnose_tcwv": ("fullpos.vertical", "diagnose_tcwv"),
@@ -583,8 +587,12 @@ if TYPE_CHECKING:
         stretched_map_factor as stretched_map_factor,
     )
     from .surface import (
+        SimRefMaxConfig as SimRefMaxConfig,
+        SimReflectivityConfig as SimReflectivityConfig,
         clip_physical_fields as clip_physical_fields,
         correct_surface_orography as correct_surface_orography,
+        diagnose_sim_ref_max as diagnose_sim_ref_max,
+        diagnose_simulated_reflectivity as diagnose_simulated_reflectivity,
         diagnose_surface_achmt as diagnose_surface_achmt,
         modify_precipitation_field as modify_precipitation_field,
     )

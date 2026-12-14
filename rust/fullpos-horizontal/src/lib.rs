@@ -127,11 +127,13 @@ pub use ocean_cgrid::{
     CGridView, CoastlineMode, CoastlineSlip, E3Slice, NorthFold, StaggerWeighting,
 };
 pub use physical::{
-    clip_physical_field, correct_surface_orography, diagnose_surface_achmt, foealfa, fphor12_clip,
+    clip_physical_field, correct_surface_orography, diagnose_sim_ref_max,
+    diagnose_simulated_reflectivity, diagnose_surface_achmt, foealfa, fphor12_clip,
     modify_precipitation_field, modify_precipitation_field_batch, relative_humidity_from_q,
     saturation_specific_humidity, saturation_vapor_pressure, specific_humidity_from_rh,
     AchmtDiagnostics, AchmtOptions, ClipFieldOptions, Fphor12Mode, OrographyCorrectionOptions,
-    OrographyCorrectionOutput, PhysicalFieldKind, DEFAULT_SMASK,
+    OrographyCorrectionOutput, PhysicalFieldKind, SimRefMaxOptions, SimReflectivityConfig,
+    DEFAULT_SMASK,
 };
 pub use plan::{
     clear_caches, global_horizontal_cache, horizontal_halo_kernel, horizontal_halo_kernel_batch,
@@ -163,6 +165,7 @@ pub use suhow::{
 };
 pub use vector::{
     apply_weights_csr_vector, cartesian_3d_to_uv, curvilinear_rotation_angles, uv_to_cartesian_3d,
+    ZeroAllocFloat,
 };
 pub use voronoi::{
     apply_voronoi_batch, apply_voronoi_batch_with_mode, apply_voronoi_single,

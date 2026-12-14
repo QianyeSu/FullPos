@@ -38,6 +38,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "StreamingCloudBaseAccumulator": (".vertical", "StreamingCloudBaseAccumulator"),
     "StreamingColumnCumsumAccumulator": (".vertical", "StreamingColumnCumsumAccumulator"),
     "StreamingColumnIntegralAccumulator": (".vertical", "StreamingColumnIntegralAccumulator"),
+    "SimRefMaxConfig": (".surface", "SimRefMaxConfig"),
+    "SimReflectivityConfig": (".surface", "SimReflectivityConfig"),
     "StreamingColumnTracerAccumulator": (".vertical", "StreamingColumnTracerAccumulator"),
     "StreamingConservativeRemapAccumulator": (
         ".vertical",
@@ -119,6 +121,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "diagnose_pressure_gradient_force": (".vertical", "diagnose_pressure_gradient_force"),
     "diagnose_relative_humidity": (".vertical", "diagnose_relative_humidity"),
     "diagnose_seapre": (".vertical", "diagnose_seapre"),
+    "diagnose_sim_ref_max": (".surface", "diagnose_sim_ref_max"),
+    "diagnose_simulated_reflectivity": (".surface", "diagnose_simulated_reflectivity"),
     "diagnose_srh": (".vertical", "diagnose_srh"),
     "diagnose_surface_achmt": (".surface", "diagnose_surface_achmt"),
     "diagnose_tcwv": (".vertical", "diagnose_tcwv"),
@@ -523,8 +527,12 @@ if TYPE_CHECKING:
         stretched_map_factor as stretched_map_factor,
     )
     from .surface import (
+        SimRefMaxConfig as SimRefMaxConfig,
+        SimReflectivityConfig as SimReflectivityConfig,
         clip_physical_fields as clip_physical_fields,
         correct_surface_orography as correct_surface_orography,
+        diagnose_sim_ref_max as diagnose_sim_ref_max,
+        diagnose_simulated_reflectivity as diagnose_simulated_reflectivity,
         diagnose_surface_achmt as diagnose_surface_achmt,
         modify_precipitation_field as modify_precipitation_field,
     )
