@@ -680,24 +680,54 @@ def test_mixed_f32_f64_pyo3_dispatch_promotion_255_283() -> None:
     np.testing.assert_array_equal(ptype_mix, ptype_f64)
     assert rs.diagnose_cloud_base(cc32, ak=ak, bk=bk, surface_pressure=ps32, z_sfc=z64, axis=0)[0].dtype == np.float64
 
-    # ocean.rs entry points: f64 ND/bottom_depth/ssh promotes to f64, while 1D f64 dst_z preserves f32 values
+    # ocean.rs entry points: 1D f64 coordinate vectors preserve f32 values;
+    # ND f64 coordinates, bottom_depth, and ssh promote to f64.
     vals32 = np.array([[18.0], [12.0], [4.0]], dtype=np.float32)
     src_z32 = np.array([10.0, 50.0, 100.0], dtype=np.float32)
+    src_z1d_64 = np.array([10.0, 50.0, 100.0], dtype=np.float64)
+    src_z2d_64 = np.array([[10.0], [50.0], [100.0]], dtype=np.float64)
     dst_z1d_64 = np.array([20.0, 80.0], dtype=np.float64)
-    assert rs.ocean_vertical_interp_depth(vals32, src_z32, dst_z1d_64, axis=0).dtype == np.float32
+    src_e1d_64 = np.array([0.0, 30.0, 70.0, 100.0], dtype=np.float64)
+    src_e2d_64 = np.array([[0.0], [30.0], [70.0], [100.0]], dtype=np.float64)
+    dst_e1d_64 = np.array([0.0, 50.0, 100.0], dtype=np.float64)
+
+    assert rs.ocean_vertical_interp_depth(vals32, src_z1d_64, dst_z1d_64, axis=0).dtype == np.float32
+    assert rs.ocean_vertical_interp_depth(vals32, src_z2d_64, dst_z1d_64, axis=0).dtype == np.float64
     assert (
         rs.ocean_vertical_interp_depth(
             vals32, src_z32, dst_z1d_64, axis=0, bottom_depth=np.array([100.0], dtype=np.float64)
         ).dtype
         == np.float64
     )
+    assert rs.ocean_conservative_remap_depth(vals32, src_e1d_64, dst_e1d_64, axis=0).dtype == np.float32
+    assert rs.ocean_conservative_remap_depth(vals32, src_e2d_64, dst_e1d_64, axis=0).dtype == np.float64
     assert (
         rs.ocean_conservative_remap_depth(
             vals32,
             np.array([0.0, 30.0, 70.0, 100.0], dtype=np.float32),
-            np.array([0.0, 50.0, 100.0], dtype=np.float64),
+            dst_e1d_64,
             axis=0,
             bottom_depth=np.array([100.0], dtype=np.float64),
+        ).dtype
+        == np.float64
+    )
+    assert (
+        rs.ocean_vertical_interp_sigma(
+            vals32,
+            src_z1d_64,
+            np.array([-0.8, -0.2], dtype=np.float32),
+            np.array([100.0], dtype=np.float32),
+            axis=0,
+        ).dtype
+        == np.float32
+    )
+    assert (
+        rs.ocean_vertical_interp_sigma(
+            vals32,
+            src_z2d_64,
+            np.array([-0.8, -0.2], dtype=np.float32),
+            np.array([100.0], dtype=np.float32),
+            axis=0,
         ).dtype
         == np.float64
     )

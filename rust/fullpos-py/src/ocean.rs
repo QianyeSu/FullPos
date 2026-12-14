@@ -284,7 +284,7 @@ fn ocean_vertical_interp_depth<'py>(
     let depth_method = parse_depth_method(method)?;
     let extrap_mode = parse_extrapolate(extrapolate)?;
     let use_f32 = is_f32_ndarray(py, values)
-        && is_f32_ndarray(py, src_z)
+        && (is_1d_ndarray(src_z) || is_f32_ndarray(py, src_z))
         && (is_1d_ndarray(dst_z) || is_f32_ndarray(py, dst_z))
         && bottom_depth.is_none_or(|o| is_f32_ndarray(py, o));
 
@@ -366,7 +366,7 @@ fn ocean_conservative_remap_depth<'py>(
     positive_down: Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let use_f32 = is_f32_ndarray(py, values)
-        && is_f32_ndarray(py, src_edges)
+        && (is_1d_ndarray(src_edges) || is_f32_ndarray(py, src_edges))
         && (is_1d_ndarray(dst_edges) || is_f32_ndarray(py, dst_edges))
         && bottom_depth.is_none_or(|o| is_f32_ndarray(py, o));
 
@@ -462,7 +462,7 @@ fn ocean_vertical_interp_sigma<'py>(
     };
     let extrap_mode = parse_extrapolate(extrapolate)?;
     let use_f32 = is_f32_ndarray(py, values)
-        && is_f32_ndarray(py, src_z)
+        && (is_1d_ndarray(src_z) || is_f32_ndarray(py, src_z))
         && is_f32_ndarray(py, bathymetry)
         && ssh.is_none_or(|o| is_f32_ndarray(py, o));
 
