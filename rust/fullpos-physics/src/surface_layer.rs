@@ -1175,7 +1175,7 @@ fn monin_obukhov_from_fluxes_with_thermo<C: ThermoConstSource, S: SurfaceConstSo
     };
     let (w_star, w_star2) = if buoyancy_flux > 0.0 && pbl_h > 0.0 {
         let c = (buoyancy_flux * pbl_h).cbrt();
-        (c * c.sqrt(), c * c)
+        (c, c * c)
     } else {
         (0.0, 0.0)
     };

@@ -211,6 +211,12 @@ def test_golden_vupdz0_and_sea_roughness_parity(dtype: type[np.floating[Any]]) -
             atol=atol,
         )
         np.testing.assert_allclose(
+            res["w_star"],
+            np.cbrt(np.maximum(np.asarray(diff_gold["pbuomti"][idx_slice], dtype=np.float64), 0.0) * 1000.0),
+            rtol=rtol,
+            atol=atol,
+        )
+        np.testing.assert_allclose(
             res["zeta"],
             np.asarray(diff_gold["pzdlti"][idx_slice], dtype=np.float64),
             rtol=rtol,
