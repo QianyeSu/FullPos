@@ -1680,10 +1680,21 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
 
 
 class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndarray]]):
-    """Bottom-up cross-chunk tropopause accumulator (``wmo``, ``troplev``, ``humidity``) with early exit."""
+    """Bottom-up cross-chunk tropopause accumulator (``wmo``, ``troplev``, ``humidity``, ``troplev_layer``, ``troplev_wmo``) with early exit."""
 
     _rs_cls_name = "StreamingTropopauseAccumulator"
-    _MODE_MAP: dict[str, int] = {"troplev": 0, "simmons": 0, "humidity": 1, "wmo": 2}
+    _MODE_MAP: dict[str, int] = {
+        "troplev": 0,
+        "simmons": 0,
+        "humidity": 1,
+        "wmo": 2,
+        "tropopause_layer": 3,
+        "troplev_layer": 3,
+        "stability_humidity": 3,
+        "troplev_wmo": 4,
+        "openifs_wmo": 4,
+        "wmo_discrete": 4,
+    }
 
     @classmethod
     def hybrid(
@@ -1701,14 +1712,14 @@ class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, 
         orog: Any = None,
         config: Any = None,
     ) -> StreamingTropopauseAccumulator:
-        """Construct a bottom-up tropopause accumulator (``wmo``, ``troplev``, or ``humidity``) with early exit."""
+        """Construct a bottom-up tropopause accumulator (``wmo``, ``troplev``, ``humidity``, ``troplev_layer``, or ``troplev_wmo``) with early exit."""
         from .config import coerce_tropopause_config
 
         if isinstance(mode, str):
             norm = mode.strip().lower()
             if norm not in cls._MODE_MAP:
                 raise ValueError(
-                    f"unsupported tropopause mode {mode!r}; expected 'wmo', 'troplev', or 'humidity'"
+                    f"unsupported tropopause mode {mode!r}; expected 'wmo', 'troplev', 'humidity', 'tropopause_layer', or 'troplev_wmo'"
                 )
             mode_id = cls._MODE_MAP[norm]
         else:

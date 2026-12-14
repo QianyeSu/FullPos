@@ -21,7 +21,7 @@ pub struct PhysicsCapabilities {
 
 const PHYSICS_PRECISIONS: [&str; 2] = ["float32", "float64"];
 
-const PHYSICS_MODULES: [&str; 7] = [
+const PHYSICS_MODULES: [&str; 8] = [
     "moist_thermo",
     "surface_layer",
     "pbl",
@@ -29,6 +29,7 @@ const PHYSICS_MODULES: [&str; 7] = [
     "aerosol",
     "convection",
     "gravity_wave",
+    "eddy_diffusivity",
 ];
 
 /// Return static capability metadata for `fullpos-physics`.

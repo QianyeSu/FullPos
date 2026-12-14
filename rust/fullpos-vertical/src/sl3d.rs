@@ -1626,15 +1626,315 @@ fn eval_horiz_4_level<T: FullposFloat>(
     (z1 + pdlat * (z2 - z1), true)
 }
 
+#[inline(always)]
+fn qm_bounds_8(
+    f111: f64,
+    f211: f64,
+    f121: f64,
+    f221: f64,
+    f112: f64,
+    f212: f64,
+    f122: f64,
+    f222: f64,
+) -> (f64, f64) {
+    let zmin = f111
+        .min(f211)
+        .min(f121)
+        .min(f221)
+        .min(f112)
+        .min(f212)
+        .min(f122)
+        .min(f222);
+    let zmax = f111
+        .max(f211)
+        .max(f121)
+        .max(f221)
+        .max(f112)
+        .max(f212)
+        .max(f122)
+        .max(f222);
+    (zmin, zmax)
+}
+
+const QM_TILE_COLS: usize = 128;
+
+/// Compute OpenIFS CY50R1 `LAQMLIMITER` vertical layer-thickness ratios `ZRVETA`
+/// from half-level hybrid/eta coordinates `vetah` (`len == nlev + 1`).
+///
+/// Returns `zrveta[k] = (vetah[k + 1] - vetah[k]) / (vetah[k + 2] - vetah[k + 1])`
+/// for `k in 0..nlev - 1` and `1.0` for `k == nlev - 1`.
+pub fn compute_vetah_ratios(vetah: &[f64], nlev: usize) -> Result<Vec<f64>> {
+    if nlev == 0 {
+        return Err(FullposError::InvalidArgument(
+            "nlev must be at least 1".to_string(),
+        ));
+    }
+    let expected_len = nlev + 1;
+    if vetah.len() != expected_len {
+        return Err(FullposError::dim_mismatch(
+            format!("vetah length {expected_len} (nlev + 1)"),
+            format!("vetah length {}", vetah.len()),
+        ));
+    }
+    for (i, &v) in vetah.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "vetah[{i}] must be finite, got {v}"
+            )));
+        }
+    }
+    for k in 0..nlev {
+        let dk = vetah[k + 1] - vetah[k];
+        if !dk.is_finite() || dk == 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "vetah[{k} + 1] - vetah[{k}] must be finite and non-zero, got {dk}"
+            )));
+        }
+    }
+    let mut zrveta = Vec::with_capacity(nlev);
+    for k in 0..nlev - 1 {
+        let ratio = (vetah[k + 1] - vetah[k]) / (vetah[k + 2] - vetah[k + 1]);
+        if !ratio.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "vetah ratio at level {k} is not finite"
+            )));
+        }
+        zrveta.push(ratio);
+    }
+    zrveta.push(1.0);
+    Ok(zrveta)
+}
+
+#[inline(always)]
+fn ilmc_limit_step(
+    raw_val: f64,
+    zmin: f64,
+    zmax: f64,
+    zrveta_k: f64,
+    zsurpl: &mut f64,
+    conserve_vertical: bool,
+) -> f64 {
+    let zxf = if conserve_vertical {
+        raw_val + *zsurpl
+    } else {
+        raw_val
+    };
+    if !zxf.is_finite() || !zmin.is_finite() || !zmax.is_finite() {
+        *zsurpl = 0.0;
+        return f64::NAN;
+    }
+    let (lo, hi) = if zmin <= zmax {
+        (zmin, zmax)
+    } else {
+        (zmax, zmin)
+    };
+    let limited = zxf.min(hi).max(lo);
+    if conserve_vertical {
+        let zdmax = zxf.max(hi) - hi;
+        let zdmin = zxf.min(lo) - lo;
+        let surplus = if zdmax.abs() >= zdmin.abs() {
+            zdmax
+        } else {
+            zdmin
+        };
+        *zsurpl = surplus * zrveta_k;
+    }
+    limited
+}
+
+#[inline(always)]
+fn ilmc_apply_raw_step(
+    raw_val: f64,
+    zmin: f64,
+    zmax: f64,
+    has_bounds: bool,
+    zrveta_k: f64,
+    zsurpl: &mut f64,
+    conserve_vertical: bool,
+) -> f64 {
+    if has_bounds {
+        ilmc_limit_step(raw_val, zmin, zmax, zrveta_k, zsurpl, conserve_vertical)
+    } else if !raw_val.is_finite() {
+        *zsurpl = 0.0;
+        f64::NAN
+    } else if conserve_vertical {
+        let out = raw_val + *zsurpl;
+        *zsurpl = 0.0;
+        out
+    } else {
+        raw_val
+    }
+}
+
+fn split_level_col_tiles_mut<T>(
+    buf: &mut [T],
+    nlev: usize,
+    ncol: usize,
+    tile_cols: usize,
+) -> Vec<(usize, Vec<&mut [T]>)> {
+    let n_tiles = ncol.div_ceil(tile_cols);
+    let mut tiles: Vec<(usize, Vec<&mut [T]>)> = (0..n_tiles)
+        .map(|ti| (ti * tile_cols, Vec::with_capacity(nlev)))
+        .collect();
+    for row in buf.chunks_exact_mut(ncol) {
+        for (ti, chunk) in row.chunks_mut(tile_cols).enumerate() {
+            tiles[ti].1.push(chunk);
+        }
+    }
+    tiles
+}
+
+fn split_multi_level_col_tiles_mut<'a, 'b, T>(
+    out_slices: &'b mut [&'a mut [T]],
+    nlev: usize,
+    ncol: usize,
+    tile_cols: usize,
+) -> Vec<(usize, Vec<Vec<&'b mut [T]>>)>
+where
+    'a: 'b,
+{
+    let n_fields = out_slices.len();
+    let n_tiles = ncol.div_ceil(tile_cols);
+    let mut tiles: Vec<(usize, Vec<Vec<&'b mut [T]>>)> = (0..n_tiles)
+        .map(|ti| {
+            (
+                ti * tile_cols,
+                (0..n_fields).map(|_| Vec::with_capacity(nlev)).collect(),
+            )
+        })
+        .collect();
+    for (f_idx, slice) in out_slices.iter_mut().enumerate() {
+        for row in slice.chunks_exact_mut(ncol) {
+            for (ti, chunk) in row.chunks_mut(tile_cols).enumerate() {
+                tiles[ti].1[f_idx].push(chunk);
+            }
+        }
+    }
+    tiles
+}
+
+/// Apply the OpenIFS CY50R1 `LAQMLIMITER` (`LDQM3DCONS`) vertical ILMC mass-conserving
+/// Bermejo–Staniforth quasi-monotone limiter on C-contiguous `(nlev, ncol)` arrays.
+///
+/// Sweeps top-down (`k = 0..nlev`) inside L1-cache-resident column tiles (`TILE_COLS = 128`)
+/// with stack-allocated `zsurpl`, clamping each value into `[zmin, zmax]` (ordered `(min, max)`
+/// if `zmin > zmax`) and propagating overshoot/undershoot excess downward weighted by
+/// `compute_vetah_ratios` when `conserve_vertical == true`.
+pub fn apply_qm_limiter<T: FullposFloat>(
+    pxf: &[T],
+    zmin: &[T],
+    zmax: &[T],
+    vetah: Option<&[f64]>,
+    nlev: usize,
+    ncol: usize,
+    conserve_vertical: bool,
+) -> Result<Vec<T>> {
+    if nlev == 0 {
+        return Err(FullposError::InvalidArgument(
+            "nlev must be at least 1".to_string(),
+        ));
+    }
+    if ncol == 0 {
+        return Err(FullposError::InvalidArgument(
+            "ncol must be at least 1".to_string(),
+        ));
+    }
+    let total = nlev
+        .checked_mul(ncol)
+        .ok_or_else(|| FullposError::InvalidArgument("nlev * ncol overflows usize".to_string()))?;
+    if pxf.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} elements ({nlev} x {ncol}) for pxf"),
+            format!("{} elements", pxf.len()),
+        ));
+    }
+    if zmin.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} elements ({nlev} x {ncol}) for zmin"),
+            format!("{} elements", zmin.len()),
+        ));
+    }
+    if zmax.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("{total} elements ({nlev} x {ncol}) for zmax"),
+            format!("{} elements", zmax.len()),
+        ));
+    }
+    let zrveta = match vetah {
+        Some(vh) => compute_vetah_ratios(vh, nlev)?,
+        None if conserve_vertical => vec![1.0_f64; nlev],
+        None => Vec::new(),
+    };
+
+    let mut out = vec![T::zero(); total];
+    let run_tile = |t0: usize, out_rows: &mut [&mut [T]]| {
+        let tile_len = out_rows[0].len();
+        let mut zsurpl = [0.0_f64; QM_TILE_COLS];
+        for (k, out_row) in out_rows.iter_mut().enumerate() {
+            let row_off = k * ncol + t0;
+            let r_k = if conserve_vertical { zrveta[k] } else { 0.0 };
+            let pxf_row = &pxf[row_off..row_off + tile_len];
+            let zmin_row = &zmin[row_off..row_off + tile_len];
+            let zmax_row = &zmax[row_off..row_off + tile_len];
+            for lj in 0..tile_len {
+                let v = ilmc_limit_step(
+                    pxf_row[lj].to_f64(),
+                    zmin_row[lj].to_f64(),
+                    zmax_row[lj].to_f64(),
+                    r_k,
+                    &mut zsurpl[lj],
+                    conserve_vertical,
+                );
+                out_row[lj] = T::from_f64(v);
+            }
+        }
+    };
+
+    let par =
+        total >= PAR_WORK_THRESHOLD && ncol > QM_TILE_COLS && rayon::current_num_threads() > 1;
+    if par {
+        let mut tiles = split_level_col_tiles_mut(&mut out, nlev, ncol, QM_TILE_COLS);
+        tiles.par_iter_mut().for_each(|(t0, out_rows)| {
+            run_tile(*t0, out_rows);
+        });
+    } else {
+        for t0 in (0..ncol).step_by(QM_TILE_COLS) {
+            let t1 = (t0 + QM_TILE_COLS).min(ncol);
+            let tile_len = t1 - t0;
+            let mut zsurpl = [0.0_f64; QM_TILE_COLS];
+            for k in 0..nlev {
+                let row_off = k * ncol + t0;
+                let r_k = if conserve_vertical { zrveta[k] } else { 0.0 };
+                let pxf_row = &pxf[row_off..row_off + tile_len];
+                let zmin_row = &zmin[row_off..row_off + tile_len];
+                let zmax_row = &zmax[row_off..row_off + tile_len];
+                let out_row = &mut out[row_off..row_off + tile_len];
+                for lj in 0..tile_len {
+                    let v = ilmc_limit_step(
+                        pxf_row[lj].to_f64(),
+                        zmin_row[lj].to_f64(),
+                        zmax_row[lj].to_f64(),
+                        r_k,
+                        &mut zsurpl[lj],
+                        conserve_vertical,
+                    );
+                    out_row[lj] = T::from_f64(v);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[inline]
-fn eval_cubic_point<T: FullposFloat>(
+fn eval_cubic_point_raw<T: FullposFloat>(
     field: &[T],
     npts_horiz: usize,
     hs: &HorizStencil,
     vq: &VerticalQuery,
     qm3d: bool,
     stencil: Sl3dStencil,
-) -> f64 {
+) -> (f64, f64, f64, bool) {
     let h_idx = &hs.h_idx;
     let pdlo = &hs.pdlo;
     let pcla = &hs.pcla;
@@ -1727,7 +2027,7 @@ fn eval_cubic_point<T: FullposFloat>(
         };
 
     if !(ok0 && ok1 && ok2 && ok3) {
-        return f64::NAN;
+        return (f64::NAN, 0.0, 0.0, false);
     }
 
     let val = if vq.is_linear_vert {
@@ -1737,39 +2037,24 @@ fn eval_cubic_point<T: FullposFloat>(
     };
 
     if !val.is_finite() {
-        return f64::NAN;
+        return (f64::NAN, 0.0, 0.0, false);
     }
     if qm3d && !vq.is_extrap {
-        let zmin = f111
-            .min(f211)
-            .min(f121)
-            .min(f221)
-            .min(f112)
-            .min(f212)
-            .min(f122)
-            .min(f222);
-        let zmax = f111
-            .max(f211)
-            .max(f121)
-            .max(f221)
-            .max(f112)
-            .max(f212)
-            .max(f122)
-            .max(f222);
-        val.clamp(zmin, zmax)
+        let (zmin, zmax) = qm_bounds_8(f111, f211, f121, f221, f112, f212, f122, f222);
+        (val, zmin, zmax, true)
     } else {
-        val
+        (val, 0.0, 0.0, false)
     }
 }
 
 #[inline]
-fn eval_weno_point<T: FullposFloat>(
+fn eval_weno_point_raw<T: FullposFloat>(
     field: &[T],
     npts_horiz: usize,
     hs: &HorizStencil,
     vq: &VerticalQuery,
     stencil: Sl3dStencil,
-) -> f64 {
+) -> (f64, f64, f64, bool) {
     let h_idx = &hs.h_idx;
     let pdlo = &hs.pdlo;
     let pcla = &hs.pcla;
@@ -1809,7 +2094,7 @@ fn eval_weno_point<T: FullposFloat>(
         ),
     };
     if !(ok2 && ok3) {
-        return f64::NAN;
+        return (f64::NAN, 0.0, 0.0, false);
     }
 
     let val = if vq.weno_full {
@@ -1874,7 +2159,7 @@ fn eval_weno_point<T: FullposFloat>(
             ),
         };
         if !(ok0 && ok1 && ok4 && ok5) {
-            return f64::NAN;
+            return (f64::NAN, 0.0, 0.0, false);
         }
         let z = [z0, z1, z2, z3, z4, z5];
         let p0 =
@@ -1916,7 +2201,7 @@ fn eval_weno_point<T: FullposFloat>(
             ),
         };
         if !(ok1 && ok4) {
-            return f64::NAN;
+            return (f64::NAN, 0.0, 0.0, false);
         }
         let p = z1 + vq.pvintw[0] * (z2 - z1) + vq.pvintw[1] * (z3 - z1) + vq.pvintw[2] * (z4 - z1);
         if qm_1d {
@@ -1934,34 +2219,19 @@ fn eval_weno_point<T: FullposFloat>(
     };
 
     if !val.is_finite() {
-        return f64::NAN;
+        return (f64::NAN, 0.0, 0.0, false);
     }
     if vq.is_extrap {
-        val
+        (val, 0.0, 0.0, false)
     } else {
-        let zmin = f111
-            .min(f211)
-            .min(f121)
-            .min(f221)
-            .min(f112)
-            .min(f212)
-            .min(f122)
-            .min(f222);
-        let zmax = f111
-            .max(f211)
-            .max(f121)
-            .max(f221)
-            .max(f112)
-            .max(f212)
-            .max(f122)
-            .max(f222);
-        val.clamp(zmin, zmax)
+        let (zmin, zmax) = qm_bounds_8(f111, f211, f121, f221, f112, f212, f122, f222);
+        (val, zmin, zmax, true)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn eval_vspcqm_point<T: FullposFloat>(
+fn eval_vspcqm_point_raw<T: FullposFloat>(
     field: &[T],
     npts_horiz: usize,
     spline: &SplineThomas,
@@ -1970,7 +2240,7 @@ fn eval_vspcqm_point<T: FullposFloat>(
     hs: &HorizStencil,
     vq: &VerticalQuery,
     stencil: Sl3dStencil,
-) -> f64 {
+) -> (f64, f64, f64, bool) {
     let h_idx = &hs.h_idx;
     let pdlo = &hs.pdlo;
     let pcla = &hs.pcla;
@@ -2042,7 +2312,7 @@ fn eval_vspcqm_point<T: FullposFloat>(
                 let (v2, b1, b2, ok2) = vert_col(b + 2);
                 let (v3, _, _, ok3) = vert_col(b + 3);
                 if !(ok0 && ok1 && ok2 && ok3) {
-                    return f64::NAN;
+                    return (f64::NAN, 0.0, 0.0, false);
                 }
                 if m == 1 {
                     c_inner[0] = a1;
@@ -2079,7 +2349,7 @@ fn eval_vspcqm_point<T: FullposFloat>(
 
             if !(ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11)
             {
-                return f64::NAN;
+                return (f64::NAN, 0.0, 0.0, false);
             }
             let pclo1 = &hs.pclo[1];
             let pclo2 = &hs.pclo[2];
@@ -2097,28 +2367,13 @@ fn eval_vspcqm_point<T: FullposFloat>(
 
     let pxf = zla0 + pcla[0] * (zla1 - zla0) + pcla[1] * (zla2 - zla0) + pcla[2] * (zla3 - zla0);
     if !pxf.is_finite() {
-        return f64::NAN;
+        return (f64::NAN, 0.0, 0.0, false);
     }
     if vq.is_extrap {
-        pxf
+        (pxf, 0.0, 0.0, false)
     } else {
-        let zmin = f111
-            .min(f211)
-            .min(f121)
-            .min(f221)
-            .min(f112)
-            .min(f212)
-            .min(f122)
-            .min(f222);
-        let zmax = f111
-            .max(f211)
-            .max(f121)
-            .max(f221)
-            .max(f112)
-            .max(f212)
-            .max(f122)
-            .max(f222);
-        pxf.clamp(zmin, zmax)
+        let (zmin, zmax) = qm_bounds_8(f111, f211, f121, f221, f112, f212, f122, f222);
+        (pxf, zmin, zmax, true)
     }
 }
 
@@ -2610,6 +2865,19 @@ impl Sl3dPlan {
     /// Gathers across the `SLEXTPOL` virtual polar halo in native `T` (`f32`/`f64`) with
     /// `f64` accumulation where required by OpenIFS parity.
     pub fn apply_batch<T: FullposFloat>(&self, data: &[T], nbatch: usize) -> Result<Vec<T>> {
+        self.apply_batch_with_conservation(data, nbatch, false, None, None)
+    }
+
+    /// Apply this precomputed 3D stencil plan with optional CY50R1 `LDQM3DCONS` vertical ILMC
+    /// mass-conserving post-limiting over `(nlev_out, ncol_out)` target columns.
+    pub fn apply_batch_with_conservation<T: FullposFloat>(
+        &self,
+        data: &[T],
+        nbatch: usize,
+        conserve_vertical: bool,
+        vetah: Option<&[f64]>,
+        nlev_out: Option<usize>,
+    ) -> Result<Vec<T>> {
         let field_len = self.nlev * self.npts_horiz;
         let expected = nbatch * field_len;
         if data.len() != expected {
@@ -2621,6 +2889,13 @@ impl Sl3dPlan {
                 format!("{} elements", data.len()),
             ));
         }
+        let cons = validate_conserve_vertical(
+            self.method,
+            self.n_pts,
+            conserve_vertical,
+            vetah,
+            nlev_out,
+        )?;
         let mut out = vec![T::zero(); nbatch * self.n_pts];
         if self.n_pts == 0 || nbatch == 0 {
             return Ok(out);
@@ -2642,9 +2917,247 @@ impl Sl3dPlan {
             } else {
                 None
             };
-            self.apply_single_into(field, dst, pre_c);
+            if let Some((nl, ncol, ref zrveta)) = cons {
+                self.apply_single_into_conserving(field, dst, pre_c, nl, ncol, zrveta);
+            } else {
+                self.apply_single_into(field, dst, pre_c);
+            }
         }
         Ok(out)
+    }
+
+    #[inline]
+    fn eval_cubic_plan_raw<T: FullposFloat>(
+        pt: &CubicPlanPoint,
+        field: &[T],
+        npts_horiz: usize,
+        qm3d: bool,
+        stencil: Sl3dStencil,
+    ) -> (f64, f64, f64, bool) {
+        if (pt.flags & FLAG_NAN) != 0 {
+            return (f64::NAN, 0.0, 0.0, false);
+        }
+        let hs = horiz_stencil_from_parts(pt.h_idx, pt.pdlat, pt.pdlo, pt.pcla, stencil);
+        let vq = VerticalQuery {
+            k: [
+                pt.v_k[0] as usize,
+                pt.v_k[1] as usize,
+                pt.v_k[2] as usize,
+                pt.v_k[3] as usize,
+                0,
+                0,
+            ],
+            pdver: pt.pdver,
+            pvintw: pt.pvintw,
+            weno_vw: [0.0; 9],
+            weno_pcw: [0.0; 3],
+            pvintws: [0.0; 4],
+            k_asc: 0,
+            is_linear_vert: (pt.flags & FLAG_LINEAR_VERT) != 0,
+            is_extrap: (pt.flags & FLAG_EXTRAP) != 0,
+            weno_full: false,
+            weno_cubic_fallback: false,
+            out_of_bounds_nan: false,
+        };
+        eval_cubic_point_raw(field, npts_horiz, &hs, &vq, qm3d, stencil)
+    }
+
+    #[inline]
+    fn eval_weno_plan_raw<T: FullposFloat>(
+        pt: &WenoPlanPoint,
+        field: &[T],
+        npts_horiz: usize,
+        stencil: Sl3dStencil,
+    ) -> (f64, f64, f64, bool) {
+        if (pt.flags & FLAG_NAN) != 0 {
+            return (f64::NAN, 0.0, 0.0, false);
+        }
+        let hs = horiz_stencil_from_parts(pt.h_idx, pt.pdlat, pt.pdlo, pt.pcla, stencil);
+        let vq = VerticalQuery {
+            k: [
+                pt.v_k[0] as usize,
+                pt.v_k[1] as usize,
+                pt.v_k[2] as usize,
+                pt.v_k[3] as usize,
+                pt.v_k[4] as usize,
+                pt.v_k[5] as usize,
+            ],
+            pdver: pt.pdver,
+            pvintw: pt.pvintw,
+            weno_vw: pt.weno_vw,
+            weno_pcw: pt.weno_pcw,
+            pvintws: [0.0; 4],
+            k_asc: 0,
+            is_linear_vert: (pt.flags & FLAG_LINEAR_VERT) != 0,
+            is_extrap: (pt.flags & FLAG_EXTRAP) != 0,
+            weno_full: (pt.flags & FLAG_WENO_FULL) != 0,
+            weno_cubic_fallback: (pt.flags & FLAG_WENO_CUBIC_FALLBACK) != 0,
+            out_of_bounds_nan: false,
+        };
+        eval_weno_point_raw(field, npts_horiz, &hs, &vq, stencil)
+    }
+
+    #[inline]
+    fn eval_vspcqm_plan_raw<T: FullposFloat>(
+        pt: &VspcqmPlanPoint,
+        field: &[T],
+        npts_horiz: usize,
+        sp_th: &SplineThomas,
+        precomputed_c: Option<&[T]>,
+        scratch: &mut [f64],
+        stencil: Sl3dStencil,
+    ) -> (f64, f64, f64, bool) {
+        if (pt.flags & FLAG_NAN) != 0 {
+            return (f64::NAN, 0.0, 0.0, false);
+        }
+        let hs = horiz_stencil_from_parts(pt.h_idx, 0.0, pt.pdlo, pt.pcla, stencil);
+        let vq = VerticalQuery {
+            k: [0, pt.k1 as usize, pt.k2 as usize, 0, 0, 0],
+            pdver: pt.pdver,
+            pvintw: [0.0; 3],
+            weno_vw: [0.0; 9],
+            weno_pcw: [0.0; 3],
+            pvintws: pt.pvintws,
+            k_asc: pt.k_asc as usize,
+            is_linear_vert: (pt.flags & FLAG_LINEAR_VERT) != 0,
+            is_extrap: (pt.flags & FLAG_EXTRAP) != 0,
+            weno_full: false,
+            weno_cubic_fallback: false,
+            out_of_bounds_nan: false,
+        };
+        eval_vspcqm_point_raw(
+            field,
+            npts_horiz,
+            sp_th,
+            precomputed_c,
+            scratch,
+            &hs,
+            &vq,
+            stencil,
+        )
+    }
+
+    fn apply_single_into_conserving<T: FullposFloat>(
+        &self,
+        field: &[T],
+        dst: &mut [T],
+        precomputed_c: Option<&[T]>,
+        nlev_out: usize,
+        ncol_out: usize,
+        zrveta: &[f64],
+    ) {
+        let npts_horiz = self.npts_horiz;
+        let stencil = self.stencil;
+        let par = self.n_pts >= PAR_WORK_THRESHOLD
+            && ncol_out > QM_TILE_COLS
+            && rayon::current_num_threads() > 1;
+        let scratch_len =
+            if matches!(&self.storage, Sl3dPlanStorage::Vspcqm(_)) && precomputed_c.is_none() {
+                self.nlev + 2
+            } else {
+                0
+            };
+        let run_tile = |t0: usize, out_rows: &mut [&mut [T]], scratch: &mut [f64]| {
+            let tile_len = out_rows[0].len();
+            let mut zsurpl = [0.0_f64; QM_TILE_COLS];
+            for (k, out_row) in out_rows.iter_mut().enumerate() {
+                let r_k = zrveta[k];
+                let row_base = k * ncol_out + t0;
+                for lj in 0..tile_len {
+                    let i = row_base + lj;
+                    let (val, zmin, zmax, has_bounds) = match &self.storage {
+                        Sl3dPlanStorage::Cubic(pts) => Self::eval_cubic_plan_raw(
+                            &pts[i],
+                            field,
+                            npts_horiz,
+                            self.method == Sl3dMethod::CubicQm,
+                            stencil,
+                        ),
+                        Sl3dPlanStorage::Weno(pts) => {
+                            Self::eval_weno_plan_raw(&pts[i], field, npts_horiz, stencil)
+                        }
+                        Sl3dPlanStorage::Vspcqm(pts) => {
+                            let sp_th = self.spline.as_ref().expect("Vspcqm requires spline");
+                            Self::eval_vspcqm_plan_raw(
+                                &pts[i],
+                                field,
+                                npts_horiz,
+                                sp_th,
+                                precomputed_c,
+                                scratch,
+                                stencil,
+                            )
+                        }
+                        Sl3dPlanStorage::Linear(_) => unreachable!("validated QM method"),
+                    };
+                    out_row[lj] = T::from_f64(ilmc_apply_raw_step(
+                        val,
+                        zmin,
+                        zmax,
+                        has_bounds,
+                        r_k,
+                        &mut zsurpl[lj],
+                        true,
+                    ));
+                }
+            }
+        };
+        if par {
+            let mut tiles = split_level_col_tiles_mut(dst, nlev_out, ncol_out, QM_TILE_COLS);
+            tiles.par_iter_mut().for_each_init(
+                || vec![0.0_f64; scratch_len],
+                |scratch, (t0, out_rows)| {
+                    run_tile(*t0, out_rows, scratch);
+                },
+            );
+        } else {
+            let mut scratch = vec![0.0_f64; scratch_len];
+            for t0 in (0..ncol_out).step_by(QM_TILE_COLS) {
+                let t1 = (t0 + QM_TILE_COLS).min(ncol_out);
+                let tile_len = t1 - t0;
+                let mut zsurpl = [0.0_f64; QM_TILE_COLS];
+                for (k, &r_k) in zrveta.iter().enumerate() {
+                    let row_base = k * ncol_out + t0;
+                    for lj in 0..tile_len {
+                        let i = row_base + lj;
+                        let (val, zmin, zmax, has_bounds) = match &self.storage {
+                            Sl3dPlanStorage::Cubic(pts) => Self::eval_cubic_plan_raw(
+                                &pts[i],
+                                field,
+                                npts_horiz,
+                                self.method == Sl3dMethod::CubicQm,
+                                stencil,
+                            ),
+                            Sl3dPlanStorage::Weno(pts) => {
+                                Self::eval_weno_plan_raw(&pts[i], field, npts_horiz, stencil)
+                            }
+                            Sl3dPlanStorage::Vspcqm(pts) => {
+                                let sp_th = self.spline.as_ref().expect("Vspcqm requires spline");
+                                Self::eval_vspcqm_plan_raw(
+                                    &pts[i],
+                                    field,
+                                    npts_horiz,
+                                    sp_th,
+                                    precomputed_c,
+                                    &mut scratch,
+                                    stencil,
+                                )
+                            }
+                            Sl3dPlanStorage::Linear(_) => unreachable!("validated QM method"),
+                        };
+                        dst[i] = T::from_f64(ilmc_apply_raw_step(
+                            val,
+                            zmin,
+                            zmax,
+                            has_bounds,
+                            r_k,
+                            &mut zsurpl[lj],
+                            true,
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     fn apply_single_into<T: FullposFloat>(
@@ -2693,33 +3206,13 @@ impl Sl3dPlan {
                 let qm3d = self.method == Sl3dMethod::CubicQm;
                 let stencil = self.stencil;
                 let eval_c = |pt: &CubicPlanPoint| -> T {
-                    if (pt.flags & FLAG_NAN) != 0 {
-                        return T::from_f64(f64::NAN);
-                    }
-                    let hs =
-                        horiz_stencil_from_parts(pt.h_idx, pt.pdlat, pt.pdlo, pt.pcla, stencil);
-                    let vq = VerticalQuery {
-                        k: [
-                            pt.v_k[0] as usize,
-                            pt.v_k[1] as usize,
-                            pt.v_k[2] as usize,
-                            pt.v_k[3] as usize,
-                            0,
-                            0,
-                        ],
-                        pdver: pt.pdver,
-                        pvintw: pt.pvintw,
-                        weno_vw: [0.0; 9],
-                        weno_pcw: [0.0; 3],
-                        pvintws: [0.0; 4],
-                        k_asc: 0,
-                        is_linear_vert: (pt.flags & FLAG_LINEAR_VERT) != 0,
-                        is_extrap: (pt.flags & FLAG_EXTRAP) != 0,
-                        weno_full: false,
-                        weno_cubic_fallback: false,
-                        out_of_bounds_nan: false,
-                    };
-                    T::from_f64(eval_cubic_point(field, npts_horiz, &hs, &vq, qm3d, stencil))
+                    let (val, zmin, zmax, has_bounds) =
+                        Self::eval_cubic_plan_raw(pt, field, npts_horiz, qm3d, stencil);
+                    T::from_f64(if has_bounds {
+                        val.clamp(zmin, zmax)
+                    } else {
+                        val
+                    })
                 };
                 if par {
                     dst.par_chunks_mut(256)
@@ -2738,33 +3231,13 @@ impl Sl3dPlan {
             Sl3dPlanStorage::Weno(pts) => {
                 let stencil = self.stencil;
                 let eval_w = |pt: &WenoPlanPoint| -> T {
-                    if (pt.flags & FLAG_NAN) != 0 {
-                        return T::from_f64(f64::NAN);
-                    }
-                    let hs =
-                        horiz_stencil_from_parts(pt.h_idx, pt.pdlat, pt.pdlo, pt.pcla, stencil);
-                    let vq = VerticalQuery {
-                        k: [
-                            pt.v_k[0] as usize,
-                            pt.v_k[1] as usize,
-                            pt.v_k[2] as usize,
-                            pt.v_k[3] as usize,
-                            pt.v_k[4] as usize,
-                            pt.v_k[5] as usize,
-                        ],
-                        pdver: pt.pdver,
-                        pvintw: pt.pvintw,
-                        weno_vw: pt.weno_vw,
-                        weno_pcw: pt.weno_pcw,
-                        pvintws: [0.0; 4],
-                        k_asc: 0,
-                        is_linear_vert: (pt.flags & FLAG_LINEAR_VERT) != 0,
-                        is_extrap: (pt.flags & FLAG_EXTRAP) != 0,
-                        weno_full: (pt.flags & FLAG_WENO_FULL) != 0,
-                        weno_cubic_fallback: (pt.flags & FLAG_WENO_CUBIC_FALLBACK) != 0,
-                        out_of_bounds_nan: false,
-                    };
-                    T::from_f64(eval_weno_point(field, npts_horiz, &hs, &vq, stencil))
+                    let (val, zmin, zmax, has_bounds) =
+                        Self::eval_weno_plan_raw(pt, field, npts_horiz, stencil);
+                    T::from_f64(if has_bounds {
+                        val.clamp(zmin, zmax)
+                    } else {
+                        val
+                    })
                 };
                 if par {
                     dst.par_chunks_mut(256)
@@ -2789,34 +3262,20 @@ impl Sl3dPlan {
                     0
                 };
                 let eval_v = |pt: &VspcqmPlanPoint, scratch: &mut [f64]| -> T {
-                    if (pt.flags & FLAG_NAN) != 0 {
-                        return T::from_f64(f64::NAN);
-                    }
-                    let hs = horiz_stencil_from_parts(pt.h_idx, 0.0, pt.pdlo, pt.pcla, stencil);
-                    let vq = VerticalQuery {
-                        k: [0, pt.k1 as usize, pt.k2 as usize, 0, 0, 0],
-                        pdver: pt.pdver,
-                        pvintw: [0.0; 3],
-                        weno_vw: [0.0; 9],
-                        weno_pcw: [0.0; 3],
-                        pvintws: pt.pvintws,
-                        k_asc: pt.k_asc as usize,
-                        is_linear_vert: (pt.flags & FLAG_LINEAR_VERT) != 0,
-                        is_extrap: (pt.flags & FLAG_EXTRAP) != 0,
-                        weno_full: false,
-                        weno_cubic_fallback: false,
-                        out_of_bounds_nan: false,
-                    };
-                    T::from_f64(eval_vspcqm_point(
+                    let (val, zmin, zmax, has_bounds) = Self::eval_vspcqm_plan_raw(
+                        pt,
                         field,
                         npts_horiz,
                         sp_th,
                         precomputed_c,
                         scratch,
-                        &hs,
-                        &vq,
                         stencil,
-                    ))
+                    );
+                    T::from_f64(if has_bounds {
+                        val.clamp(zmin, zmax)
+                    } else {
+                        val
+                    })
                 };
                 if par {
                     dst.par_chunks_mut(256)
@@ -3019,6 +3478,90 @@ fn build_plan_storage<T: FullposFloat>(
     }
 }
 
+fn validate_conserve_vertical(
+    method: Sl3dMethod,
+    n_pts: usize,
+    conserve_vertical: bool,
+    vetah: Option<&[f64]>,
+    nlev_out: Option<usize>,
+) -> Result<Option<(usize, usize, Vec<f64>)>> {
+    if !conserve_vertical {
+        if let Some(nl) = nlev_out {
+            if nl == 0 {
+                return Err(FullposError::InvalidArgument(
+                    "nlev_out must be at least 1".to_string(),
+                ));
+            }
+            if n_pts % nl != 0 {
+                return Err(FullposError::dim_mismatch(
+                    format!("n_pts divisible by nlev_out={nl}"),
+                    format!("n_pts={n_pts}"),
+                ));
+            }
+            if let Some(vh) = vetah {
+                let _ = compute_vetah_ratios(vh, nl)?;
+            }
+        }
+        return Ok(None);
+    }
+
+    if !matches!(
+        method,
+        Sl3dMethod::CubicQm | Sl3dMethod::Vspcqm | Sl3dMethod::Weno
+    ) {
+        return Err(FullposError::InvalidArgument(format!(
+            "conserve_vertical=True requires a quasi-monotone method ('cubic_qm', 'vspcqm', or 'weno'), got {method:?}"
+        )));
+    }
+    let nl = nlev_out.ok_or_else(|| {
+        FullposError::InvalidArgument(
+            "conserve_vertical=True requires nlev_out >= 1 describing the (nlev_out, ncol_out) target layout"
+                .to_string(),
+        )
+    })?;
+    if nl == 0 {
+        return Err(FullposError::InvalidArgument(
+            "nlev_out must be at least 1".to_string(),
+        ));
+    }
+    if n_pts % nl != 0 {
+        return Err(FullposError::dim_mismatch(
+            format!("n_pts divisible by nlev_out={nl}"),
+            format!("n_pts={n_pts}"),
+        ));
+    }
+    let ncol_out = n_pts / nl;
+    let zrveta = match vetah {
+        Some(vh) => compute_vetah_ratios(vh, nl)?,
+        None => vec![1.0_f64; nl],
+    };
+    Ok(Some((nl, ncol_out, zrveta)))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_point_raw<T: FullposFloat>(
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    field: &[T],
+    npts_horiz: usize,
+    spline: Option<&SplineThomas>,
+    scratch: &mut [f64],
+    hs: &HorizStencil,
+    vq: &VerticalQuery,
+) -> (f64, f64, f64, bool) {
+    match method {
+        Sl3dMethod::Linear => unreachable!("validated non-linear method"),
+        Sl3dMethod::Cubic => eval_cubic_point_raw(field, npts_horiz, hs, vq, false, stencil),
+        Sl3dMethod::CubicQm => eval_cubic_point_raw(field, npts_horiz, hs, vq, true, stencil),
+        Sl3dMethod::Weno => eval_weno_point_raw(field, npts_horiz, hs, vq, stencil),
+        Sl3dMethod::Vspcqm => {
+            let sp_th = spline.expect("Vspcqm requires spline");
+            eval_vspcqm_point_raw(field, npts_horiz, sp_th, None, scratch, hs, vq, stencil)
+        }
+    }
+}
+
 /// Zero-plan-allocation fused multi-field evaluation sharing per-point geometry & weights
 /// in registers across all `fields` simultaneously.
 #[allow(clippy::too_many_arguments)]
@@ -3034,6 +3577,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
     method: Sl3dMethod,
     stencil: Sl3dStencil,
     bounds: Sl3dBounds,
+    conserving: Option<(usize, usize, &[f64])>,
 ) {
     let n_pts = target_lats_rad.len();
     let n_fields = fields.len();
@@ -3050,20 +3594,20 @@ fn interpolate_many_fused_into<T: FullposFloat>(
         for (f_idx, &field) in fields.iter().enumerate() {
             sp_th.solve_all_into(field, npts_horiz, &mut c_buf);
             let dst: &mut [T] = out_slices[f_idx];
-            let eval_one = |i: usize| -> T {
+            let eval_one_raw = |i: usize| -> (f64, f64, f64, bool) {
                 let plat = target_lats_rad[i];
                 let plon = target_lons_rad[i];
                 let level = target_levels[i];
                 if !(plat.is_finite() && plon.is_finite() && level.is_finite()) {
-                    return T::from_f64(f64::NAN);
+                    return (f64::NAN, 0.0, 0.0, false);
                 }
                 let hs = build_horiz_stencil(grid, plat, plon);
                 let ps_q = vspec.eval_ps_horiz(&hs);
                 let vq = vspec.locate_with_ps(ps_q, level, bounds, method, spline);
                 if vq.out_of_bounds_nan {
-                    return T::from_f64(f64::NAN);
+                    return (f64::NAN, 0.0, 0.0, false);
                 }
-                T::from_f64(eval_vspcqm_point(
+                eval_vspcqm_point_raw(
                     field,
                     npts_horiz,
                     sp_th,
@@ -3072,21 +3616,79 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                     &hs,
                     &vq,
                     stencil,
-                ))
+                )
             };
-            if par {
+            if let Some((nlev_out, ncol_out, zrveta)) = conserving {
+                let par_tiles = par && ncol_out > QM_TILE_COLS;
+                if par_tiles {
+                    let mut tiles =
+                        split_level_col_tiles_mut(dst, nlev_out, ncol_out, QM_TILE_COLS);
+                    tiles.par_iter_mut().for_each(|(t0, out_rows)| {
+                        let tile_len = out_rows[0].len();
+                        let mut zsurpl = [0.0_f64; QM_TILE_COLS];
+                        for (k, out_row) in out_rows.iter_mut().enumerate() {
+                            let r_k = zrveta[k];
+                            let row_base = k * ncol_out + *t0;
+                            for lj in 0..tile_len {
+                                let (val, zmin, zmax, has_bounds) = eval_one_raw(row_base + lj);
+                                out_row[lj] = T::from_f64(ilmc_apply_raw_step(
+                                    val,
+                                    zmin,
+                                    zmax,
+                                    has_bounds,
+                                    r_k,
+                                    &mut zsurpl[lj],
+                                    true,
+                                ));
+                            }
+                        }
+                    });
+                } else {
+                    for t0 in (0..ncol_out).step_by(QM_TILE_COLS) {
+                        let t1 = (t0 + QM_TILE_COLS).min(ncol_out);
+                        let tile_len = t1 - t0;
+                        let mut zsurpl = [0.0_f64; QM_TILE_COLS];
+                        for (k, &r_k) in zrveta.iter().enumerate() {
+                            let row_base = k * ncol_out + t0;
+                            for lj in 0..tile_len {
+                                let gi = row_base + lj;
+                                let (val, zmin, zmax, has_bounds) = eval_one_raw(gi);
+                                dst[gi] = T::from_f64(ilmc_apply_raw_step(
+                                    val,
+                                    zmin,
+                                    zmax,
+                                    has_bounds,
+                                    r_k,
+                                    &mut zsurpl[lj],
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if par {
                 const CHUNK: usize = 256;
                 dst.par_chunks_mut(CHUNK)
                     .enumerate()
                     .for_each(|(chunk_idx, out_chunk)| {
                         let base = chunk_idx * CHUNK;
                         for (local_i, o) in out_chunk.iter_mut().enumerate() {
-                            *o = eval_one(base + local_i);
+                            let (val, zmin, zmax, has_bounds) = eval_one_raw(base + local_i);
+                            *o = T::from_f64(if has_bounds {
+                                val.clamp(zmin, zmax)
+                            } else {
+                                val
+                            });
                         }
                     });
             } else {
                 for (i, o) in dst.iter_mut().enumerate() {
-                    *o = eval_one(i);
+                    let (val, zmin, zmax, has_bounds) = eval_one_raw(i);
+                    *o = T::from_f64(if has_bounds {
+                        val.clamp(zmin, zmax)
+                    } else {
+                        val
+                    });
                 }
             }
         }
@@ -3102,60 +3704,119 @@ fn interpolate_many_fused_into<T: FullposFloat>(
     if n_fields == 1 {
         let field = fields[0];
         let dst: &mut [T] = out_slices[0];
-        let eval_one = |i: usize, scratch: &mut [f64]| -> T {
+        let eval_one_raw = |i: usize, scratch: &mut [f64]| -> (f64, f64, f64, bool) {
             let plat = target_lats_rad[i];
             let plon = target_lons_rad[i];
             let level = target_levels[i];
             if !(plat.is_finite() && plon.is_finite() && level.is_finite()) {
-                return T::from_f64(f64::NAN);
+                return (f64::NAN, 0.0, 0.0, false);
             }
             if method == Sl3dMethod::Linear {
                 let hs = build_bilinear_stencil(grid, plat, plon);
                 let ps_q = vspec.eval_ps_bilinear(&hs);
                 let vq = vspec.locate_with_ps(ps_q, level, bounds, Sl3dMethod::Linear, None);
                 if vq.out_of_bounds_nan {
-                    return T::from_f64(f64::NAN);
+                    return (f64::NAN, 0.0, 0.0, false);
                 }
-                return T::from_f64(eval_trilinear_with_stencil(
-                    field,
-                    npts_horiz,
-                    &hs,
-                    (vq.k[1], vq.k[2]),
-                    vq.pdver,
-                ));
+                return (
+                    eval_trilinear_with_stencil(
+                        field,
+                        npts_horiz,
+                        &hs,
+                        (vq.k[1], vq.k[2]),
+                        vq.pdver,
+                    ),
+                    0.0,
+                    0.0,
+                    false,
+                );
             }
             let hs = build_horiz_stencil(grid, plat, plon);
             let ps_q = vspec.eval_ps_horiz(&hs);
             let vq = vspec.locate_with_ps(ps_q, level, bounds, method, spline);
             if vq.out_of_bounds_nan {
-                return T::from_f64(f64::NAN);
+                return (f64::NAN, 0.0, 0.0, false);
             }
-            let v = match method {
-                Sl3dMethod::Linear => unreachable!(),
-                Sl3dMethod::Cubic => eval_cubic_point(field, npts_horiz, &hs, &vq, false, stencil),
-                Sl3dMethod::CubicQm => eval_cubic_point(field, npts_horiz, &hs, &vq, true, stencil),
-                Sl3dMethod::Weno => eval_weno_point(field, npts_horiz, &hs, &vq, stencil),
-                Sl3dMethod::Vspcqm => {
-                    let sp_th = spline.expect("Vspcqm requires spline");
-                    eval_vspcqm_point(field, npts_horiz, sp_th, None, scratch, &hs, &vq, stencil)
-                }
-            };
-            T::from_f64(v)
+            eval_point_raw(
+                method, stencil, field, npts_horiz, spline, scratch, &hs, &vq,
+            )
         };
-        if par {
+        if let Some((nlev_out, ncol_out, zrveta)) = conserving {
+            let par_tiles = par && ncol_out > QM_TILE_COLS;
+            if par_tiles {
+                let mut tiles = split_level_col_tiles_mut(dst, nlev_out, ncol_out, QM_TILE_COLS);
+                tiles.par_iter_mut().for_each_init(
+                    || vec![0.0_f64; scratch_len],
+                    |scratch, (t0, out_rows)| {
+                        let tile_len = out_rows[0].len();
+                        let mut zsurpl = [0.0_f64; QM_TILE_COLS];
+                        for (k, out_row) in out_rows.iter_mut().enumerate() {
+                            let r_k = zrveta[k];
+                            let row_base = k * ncol_out + *t0;
+                            for lj in 0..tile_len {
+                                let (val, zmin, zmax, has_bounds) =
+                                    eval_one_raw(row_base + lj, scratch);
+                                out_row[lj] = T::from_f64(ilmc_apply_raw_step(
+                                    val,
+                                    zmin,
+                                    zmax,
+                                    has_bounds,
+                                    r_k,
+                                    &mut zsurpl[lj],
+                                    true,
+                                ));
+                            }
+                        }
+                    },
+                );
+            } else {
+                let mut scratch = vec![0.0_f64; scratch_len];
+                for t0 in (0..ncol_out).step_by(QM_TILE_COLS) {
+                    let t1 = (t0 + QM_TILE_COLS).min(ncol_out);
+                    let tile_len = t1 - t0;
+                    let mut zsurpl = [0.0_f64; QM_TILE_COLS];
+                    for (k, &r_k) in zrveta.iter().enumerate() {
+                        let row_base = k * ncol_out + t0;
+                        for lj in 0..tile_len {
+                            let gi = row_base + lj;
+                            let (val, zmin, zmax, has_bounds) = eval_one_raw(gi, &mut scratch);
+                            dst[gi] = T::from_f64(ilmc_apply_raw_step(
+                                val,
+                                zmin,
+                                zmax,
+                                has_bounds,
+                                r_k,
+                                &mut zsurpl[lj],
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if par {
             dst.par_chunks_mut(256).enumerate().for_each_init(
                 || vec![0.0_f64; scratch_len],
                 |scratch, (chunk_idx, out_chunk)| {
                     let base = chunk_idx * 256;
                     for (local_i, o) in out_chunk.iter_mut().enumerate() {
-                        *o = eval_one(base + local_i, scratch);
+                        let (val, zmin, zmax, has_bounds) = eval_one_raw(base + local_i, scratch);
+                        *o = T::from_f64(if has_bounds {
+                            val.clamp(zmin, zmax)
+                        } else {
+                            val
+                        });
                     }
                 },
             );
         } else {
             let mut scratch = vec![0.0_f64; scratch_len];
             for (i, o) in dst.iter_mut().enumerate() {
-                *o = eval_one(i, &mut scratch);
+                let (val, zmin, zmax, has_bounds) = eval_one_raw(i, &mut scratch);
+                *o = T::from_f64(if has_bounds {
+                    val.clamp(zmin, zmax)
+                } else {
+                    val
+                });
             }
         }
         return;
@@ -3167,7 +3828,13 @@ fn interpolate_many_fused_into<T: FullposFloat>(
         hs: Vec<HorizStencil>,
         vq: Vec<VerticalQuery>,
         scratch: Vec<f64>,
+        zsurpl: Vec<f64>,
     }
+    let zsurpl_cap = if conserving.is_some() {
+        n_fields * QM_TILE_COLS
+    } else {
+        0
+    };
     let init_tile = || FusedTile {
         lin: if method == Sl3dMethod::Linear {
             Vec::with_capacity(TILE)
@@ -3185,7 +3852,113 @@ fn interpolate_many_fused_into<T: FullposFloat>(
             Vec::new()
         },
         scratch: vec![0.0_f64; scratch_len],
+        zsurpl: vec![0.0_f64; zsurpl_cap],
     };
+
+    let build_nonlin_subtile = |gi_start: usize, sub_len: usize, tile: &mut FusedTile| {
+        tile.hs.clear();
+        tile.vq.clear();
+        for local_i in 0..sub_len {
+            let gi = gi_start + local_i;
+            let plat = target_lats_rad[gi];
+            let plon = target_lons_rad[gi];
+            let level = target_levels[gi];
+            if !(plat.is_finite() && plon.is_finite() && level.is_finite()) {
+                tile.hs.push(HorizStencil {
+                    h_idx: [0; 16],
+                    pdlat: 0.0,
+                    pdlo: [0.0; 4],
+                    pcla: [0.0; 3],
+                    pclo: [[0.0; 4]; 4],
+                });
+                tile.vq.push(VerticalQuery {
+                    k: [0; 6],
+                    pdver: 0.0,
+                    pvintw: [0.0; 3],
+                    weno_vw: [0.0; 9],
+                    weno_pcw: [0.0; 3],
+                    pvintws: [0.0; 4],
+                    k_asc: 0,
+                    is_linear_vert: true,
+                    is_extrap: false,
+                    weno_full: false,
+                    weno_cubic_fallback: false,
+                    out_of_bounds_nan: true,
+                });
+            } else {
+                let hs = build_horiz_stencil(grid, plat, plon);
+                let ps_q = vspec.eval_ps_horiz(&hs);
+                let vq = vspec.locate_with_ps(ps_q, level, bounds, method, spline);
+                tile.hs.push(hs);
+                tile.vq.push(vq);
+            }
+        }
+    };
+
+    if let Some((nlev_out, ncol_out, zrveta)) = conserving {
+        let eval_multi_tile =
+            |t0: usize, out_rows_per_field: &mut [Vec<&mut [T]>], tile: &mut FusedTile| {
+                let tile_len = out_rows_per_field[0][0].len();
+                tile.zsurpl[..n_fields * QM_TILE_COLS].fill(0.0);
+                for k in 0..nlev_out {
+                    let r_k = zrveta[k];
+                    let row_base = k * ncol_out + t0;
+                    for sub_start in (0..tile_len).step_by(TILE) {
+                        let sub_end = (sub_start + TILE).min(tile_len);
+                        let sub_len = sub_end - sub_start;
+                        build_nonlin_subtile(row_base + sub_start, sub_len, tile);
+                        for (f_idx, &field) in fields.iter().enumerate() {
+                            let zsurpl_f =
+                                &mut tile.zsurpl[f_idx * QM_TILE_COLS..(f_idx + 1) * QM_TILE_COLS];
+                            let dst_row = &mut out_rows_per_field[f_idx][k][sub_start..sub_end];
+                            for t in 0..sub_len {
+                                let vq = &tile.vq[t];
+                                dst_row[t] = if vq.out_of_bounds_nan {
+                                    zsurpl_f[sub_start + t] = 0.0;
+                                    T::from_f64(f64::NAN)
+                                } else {
+                                    let (val, zmin, zmax, has_bounds) = eval_point_raw(
+                                        method,
+                                        stencil,
+                                        field,
+                                        npts_horiz,
+                                        spline,
+                                        &mut tile.scratch,
+                                        &tile.hs[t],
+                                        vq,
+                                    );
+                                    T::from_f64(ilmc_apply_raw_step(
+                                        val,
+                                        zmin,
+                                        zmax,
+                                        has_bounds,
+                                        r_k,
+                                        &mut zsurpl_f[sub_start + t],
+                                        true,
+                                    ))
+                                };
+                            }
+                        }
+                    }
+                }
+            };
+        let mut tiles =
+            split_multi_level_col_tiles_mut(out_slices, nlev_out, ncol_out, QM_TILE_COLS);
+        let par_tiles = par && ncol_out > QM_TILE_COLS;
+        if par_tiles {
+            tiles
+                .par_iter_mut()
+                .for_each_init(init_tile, |tile, (t0, out_rows_per_field)| {
+                    eval_multi_tile(*t0, out_rows_per_field, tile);
+                });
+        } else {
+            let mut tile = init_tile();
+            for (t0, out_rows_per_field) in &mut tiles {
+                eval_multi_tile(*t0, out_rows_per_field, &mut tile);
+            }
+        }
+        return;
+    }
 
     let eval_chunk_tiled =
         |base: usize, len: usize, bundle: &mut [&mut [T]], tile: &mut FusedTile| {
@@ -3226,117 +3999,30 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                         }
                     }
                 } else {
-                    tile.hs.clear();
-                    tile.vq.clear();
-                    for local_i in sub_start..sub_end {
-                        let gi = base + local_i;
-                        let plat = target_lats_rad[gi];
-                        let plon = target_lons_rad[gi];
-                        let level = target_levels[gi];
-                        if !(plat.is_finite() && plon.is_finite() && level.is_finite()) {
-                            tile.hs.push(HorizStencil {
-                                h_idx: [0; 16],
-                                pdlat: 0.0,
-                                pdlo: [0.0; 4],
-                                pcla: [0.0; 3],
-                                pclo: [[0.0; 4]; 4],
-                            });
-                            tile.vq.push(VerticalQuery {
-                                k: [0; 6],
-                                pdver: 0.0,
-                                pvintw: [0.0; 3],
-                                weno_vw: [0.0; 9],
-                                weno_pcw: [0.0; 3],
-                                pvintws: [0.0; 4],
-                                k_asc: 0,
-                                is_linear_vert: true,
-                                is_extrap: false,
-                                weno_full: false,
-                                weno_cubic_fallback: false,
-                                out_of_bounds_nan: true,
-                            });
-                        } else {
-                            let hs = build_horiz_stencil(grid, plat, plon);
-                            let ps_q = vspec.eval_ps_horiz(&hs);
-                            let vq = vspec.locate_with_ps(ps_q, level, bounds, method, spline);
-                            tile.hs.push(hs);
-                            tile.vq.push(vq);
-                        }
-                    }
+                    build_nonlin_subtile(base + sub_start, sub_len, tile);
                     for (f_idx, &field) in fields.iter().enumerate() {
                         let dst = &mut bundle[f_idx][sub_start..sub_end];
-                        match method {
-                            Sl3dMethod::Linear => unreachable!(),
-                            Sl3dMethod::Cubic => {
-                                for t in 0..sub_len {
-                                    let vq = &tile.vq[t];
-                                    dst[t] = if vq.out_of_bounds_nan {
-                                        T::from_f64(f64::NAN)
-                                    } else {
-                                        T::from_f64(eval_cubic_point(
-                                            field,
-                                            npts_horiz,
-                                            &tile.hs[t],
-                                            vq,
-                                            false,
-                                            stencil,
-                                        ))
-                                    };
-                                }
-                            }
-                            Sl3dMethod::CubicQm => {
-                                for t in 0..sub_len {
-                                    let vq = &tile.vq[t];
-                                    dst[t] = if vq.out_of_bounds_nan {
-                                        T::from_f64(f64::NAN)
-                                    } else {
-                                        T::from_f64(eval_cubic_point(
-                                            field,
-                                            npts_horiz,
-                                            &tile.hs[t],
-                                            vq,
-                                            true,
-                                            stencil,
-                                        ))
-                                    };
-                                }
-                            }
-                            Sl3dMethod::Weno => {
-                                for t in 0..sub_len {
-                                    let vq = &tile.vq[t];
-                                    dst[t] = if vq.out_of_bounds_nan {
-                                        T::from_f64(f64::NAN)
-                                    } else {
-                                        T::from_f64(eval_weno_point(
-                                            field,
-                                            npts_horiz,
-                                            &tile.hs[t],
-                                            vq,
-                                            stencil,
-                                        ))
-                                    };
-                                }
-                            }
-                            Sl3dMethod::Vspcqm => {
-                                let sp_th = spline.expect("Vspcqm requires spline");
-                                for t in 0..sub_len {
-                                    let vq = &tile.vq[t];
-                                    dst[t] = if vq.out_of_bounds_nan {
-                                        T::from_f64(f64::NAN)
-                                    } else {
-                                        T::from_f64(eval_vspcqm_point(
-                                            field,
-                                            npts_horiz,
-                                            sp_th,
-                                            None,
-                                            &mut tile.scratch,
-                                            &tile.hs[t],
-                                            vq,
-                                            stencil,
-                                        ))
-                                    };
-                                }
-                            }
+                        for t in 0..sub_len {
+                            let vq = &tile.vq[t];
+                            dst[t] = if vq.out_of_bounds_nan {
+                                T::from_f64(f64::NAN)
+                            } else {
+                                let (val, zmin, zmax, has_bounds) = eval_point_raw(
+                                    method,
+                                    stencil,
+                                    field,
+                                    npts_horiz,
+                                    spline,
+                                    &mut tile.scratch,
+                                    &tile.hs[t],
+                                    vq,
+                                );
+                                T::from_f64(if has_bounds {
+                                    val.clamp(zmin, zmax)
+                                } else {
+                                    val
+                                })
+                            };
                         }
                     }
                 }
@@ -3383,6 +4069,43 @@ pub fn sl3d_interpolate_pressure<T: FullposFloat>(
     log_p: bool,
     bounds: Sl3dBounds,
 ) -> Result<Vec<T>> {
+    sl3d_interpolate_pressure_with_conservation(
+        data,
+        nbatch,
+        grid,
+        levels,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        false,
+        None,
+        None,
+    )
+}
+
+/// 3D Semi-Lagrangian point interpolation on pressure levels with optional CY50R1 `LDQM3DCONS`
+/// vertical ILMC mass-conserving post-limiting over `(nlev_out, ncol_out)` target columns.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_pressure_with_conservation<T: FullposFloat>(
+    data: &[T],
+    nbatch: usize,
+    grid: &Sl3dHorizontalGrid,
+    levels: &[f64],
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    conserve_vertical: bool,
+    vetah: Option<&[f64]>,
+    nlev_out: Option<usize>,
+) -> Result<Vec<T>> {
     let nlev = levels.len();
     let field_len = nlev * grid.npts_horiz;
     let expected = nbatch * field_len;
@@ -3396,6 +4119,7 @@ pub fn sl3d_interpolate_pressure<T: FullposFloat>(
         ));
     }
     let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    let cons = validate_conserve_vertical(method, n_pts, conserve_vertical, vetah, nlev_out)?;
     let (vspec, spline) = prepare_pressure_spec::<T>(levels, log_p, method)?;
     let mut out = vec![T::zero(); nbatch * n_pts];
     if nbatch == 0 || n_pts == 0 {
@@ -3405,6 +4129,7 @@ pub fn sl3d_interpolate_pressure<T: FullposFloat>(
         .map(|b| &data[b * field_len..(b + 1) * field_len])
         .collect();
     let mut out_slices: Vec<&mut [T]> = out.chunks_mut(n_pts).collect();
+    let cons_ref = cons.as_ref().map(|(nl, nc, zv)| (*nl, *nc, zv.as_slice()));
     interpolate_many_fused_into(
         &fields,
         &mut out_slices,
@@ -3417,6 +4142,7 @@ pub fn sl3d_interpolate_pressure<T: FullposFloat>(
         method,
         stencil,
         bounds,
+        cons_ref,
     );
     Ok(out)
 }
@@ -3438,6 +4164,41 @@ pub fn sl3d_interpolate_pressure_many<T: FullposFloat>(
     log_p: bool,
     bounds: Sl3dBounds,
 ) -> Result<Vec<Vec<T>>> {
+    sl3d_interpolate_pressure_many_with_conservation(
+        fields,
+        grid,
+        levels,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        false,
+        None,
+        None,
+    )
+}
+
+/// Zero-plan fused multi-variable 3D interpolation on fixed pressure levels with optional
+/// CY50R1 `LDQM3DCONS` vertical ILMC mass-conserving post-limiting.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_pressure_many_with_conservation<T: FullposFloat>(
+    fields: &[&[T]],
+    grid: &Sl3dHorizontalGrid,
+    levels: &[f64],
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    conserve_vertical: bool,
+    vetah: Option<&[f64]>,
+    nlev_out: Option<usize>,
+) -> Result<Vec<Vec<T>>> {
     let nlev = levels.len();
     let field_len = nlev * grid.npts_horiz;
     for (idx, &f) in fields.iter().enumerate() {
@@ -3452,12 +4213,14 @@ pub fn sl3d_interpolate_pressure_many<T: FullposFloat>(
         }
     }
     let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    let cons = validate_conserve_vertical(method, n_pts, conserve_vertical, vetah, nlev_out)?;
     let (vspec, spline) = prepare_pressure_spec::<T>(levels, log_p, method)?;
     let mut outs: Vec<Vec<T>> = (0..fields.len()).map(|_| vec![T::zero(); n_pts]).collect();
     if fields.is_empty() || n_pts == 0 {
         return Ok(outs);
     }
     let mut out_slices: Vec<&mut [T]> = outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+    let cons_ref = cons.as_ref().map(|(nl, nc, zv)| (*nl, *nc, zv.as_slice()));
     interpolate_many_fused_into(
         fields,
         &mut out_slices,
@@ -3470,6 +4233,7 @@ pub fn sl3d_interpolate_pressure_many<T: FullposFloat>(
         method,
         stencil,
         bounds,
+        cons_ref,
     );
     Ok(outs)
 }
@@ -3496,6 +4260,51 @@ pub fn sl3d_interpolate_hybrid<T: FullposFloat>(
     log_p: bool,
     bounds: Sl3dBounds,
 ) -> Result<Vec<T>> {
+    sl3d_interpolate_hybrid_with_conservation(
+        data,
+        nbatch,
+        nlev,
+        grid,
+        ak,
+        bk,
+        sp,
+        sp_shared,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        false,
+        None,
+        None,
+    )
+}
+
+/// 3D Semi-Lagrangian point interpolation on hybrid `(ak, bk, sp)` model levels with optional
+/// CY50R1 `LDQM3DCONS` vertical ILMC mass-conserving post-limiting.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_hybrid_with_conservation<T: FullposFloat>(
+    data: &[T],
+    nbatch: usize,
+    nlev: usize,
+    grid: &Sl3dHorizontalGrid,
+    ak: &[f64],
+    bk: &[f64],
+    sp: &[T],
+    sp_shared: bool,
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    conserve_vertical: bool,
+    vetah: Option<&[f64]>,
+    nlev_out: Option<usize>,
+) -> Result<Vec<T>> {
     let field_len = nlev * grid.npts_horiz;
     let expected = nbatch * field_len;
     if data.len() != expected {
@@ -3519,11 +4328,13 @@ pub fn sl3d_interpolate_hybrid<T: FullposFloat>(
         ));
     }
     let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    let cons = validate_conserve_vertical(method, n_pts, conserve_vertical, vetah, nlev_out)?;
     if nbatch == 0 || n_pts == 0 {
         let _ = build_mid_hybrid_ab(ak, bk, nlev)?;
         return Ok(vec![T::zero(); nbatch * n_pts]);
     }
     let mut out = vec![T::zero(); nbatch * n_pts];
+    let cons_ref = cons.as_ref().map(|(nl, nc, zv)| (*nl, *nc, zv.as_slice()));
     if sp_shared {
         let (vspec, spline) =
             prepare_hybrid_spec(ak, bk, &sp[..grid.npts_horiz], grid, nlev, log_p, method)?;
@@ -3543,6 +4354,7 @@ pub fn sl3d_interpolate_hybrid<T: FullposFloat>(
             method,
             stencil,
             bounds,
+            cons_ref,
         );
         return Ok(out);
     }
@@ -3564,6 +4376,7 @@ pub fn sl3d_interpolate_hybrid<T: FullposFloat>(
             method,
             stencil,
             bounds,
+            cons_ref,
         );
     }
     Ok(out)
@@ -3589,6 +4402,47 @@ pub fn sl3d_interpolate_hybrid_many<T: FullposFloat>(
     log_p: bool,
     bounds: Sl3dBounds,
 ) -> Result<Vec<Vec<T>>> {
+    sl3d_interpolate_hybrid_many_with_conservation(
+        fields,
+        nlev,
+        grid,
+        ak,
+        bk,
+        sp,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        false,
+        None,
+        None,
+    )
+}
+
+/// Zero-plan fused multi-variable 3D interpolation on hybrid `(ak, bk, sp)` model levels with
+/// optional CY50R1 `LDQM3DCONS` vertical ILMC mass-conserving post-limiting.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_hybrid_many_with_conservation<T: FullposFloat>(
+    fields: &[&[T]],
+    nlev: usize,
+    grid: &Sl3dHorizontalGrid,
+    ak: &[f64],
+    bk: &[f64],
+    sp: &[T],
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    conserve_vertical: bool,
+    vetah: Option<&[f64]>,
+    nlev_out: Option<usize>,
+) -> Result<Vec<Vec<T>>> {
     let field_len = nlev * grid.npts_horiz;
     for (idx, &f) in fields.iter().enumerate() {
         if f.len() != field_len {
@@ -3602,12 +4456,14 @@ pub fn sl3d_interpolate_hybrid_many<T: FullposFloat>(
         }
     }
     let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    let cons = validate_conserve_vertical(method, n_pts, conserve_vertical, vetah, nlev_out)?;
     let (vspec, spline) = prepare_hybrid_spec(ak, bk, sp, grid, nlev, log_p, method)?;
     let mut outs: Vec<Vec<T>> = (0..fields.len()).map(|_| vec![T::zero(); n_pts]).collect();
     if fields.is_empty() || n_pts == 0 {
         return Ok(outs);
     }
     let mut out_slices: Vec<&mut [T]> = outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+    let cons_ref = cons.as_ref().map(|(nl, nc, zv)| (*nl, *nc, zv.as_slice()));
     interpolate_many_fused_into(
         fields,
         &mut out_slices,
@@ -3620,6 +4476,7 @@ pub fn sl3d_interpolate_hybrid_many<T: FullposFloat>(
         method,
         stencil,
         bounds,
+        cons_ref,
     );
     Ok(outs)
 }
@@ -3907,5 +4764,351 @@ mod tests {
             assert!((out_p[i] - out_h[i]).abs() < 1.0e-12);
             assert!((out_p[i] - out_rev[i]).abs() < 1.0e-12);
         }
+    }
+
+    #[test]
+    fn compute_vetah_ratios_matches_fortran_and_validates() {
+        let vetah = [0.0, 0.1, 0.35, 0.75, 1.0];
+        let ratios = compute_vetah_ratios(&vetah, 4).unwrap();
+        assert_eq!(ratios.len(), 4);
+        assert!((ratios[0] - 0.1 / 0.25).abs() < 1.0e-15);
+        assert!((ratios[1] - 0.25 / 0.40).abs() < 1.0e-15);
+        assert!((ratios[2] - 0.40 / 0.25).abs() < 1.0e-15);
+        assert_eq!(ratios[3], 1.0);
+
+        let one = compute_vetah_ratios(&[0.0, 1.0], 1).unwrap();
+        assert_eq!(one, vec![1.0]);
+
+        assert!(compute_vetah_ratios(&[0.0, 1.0], 0).is_err());
+        assert!(compute_vetah_ratios(&[0.0, 0.5, 1.0], 3).is_err());
+        assert!(compute_vetah_ratios(&[0.0, f64::NAN, 1.0], 2).is_err());
+        assert!(compute_vetah_ratios(&[0.0, 0.5, 0.5], 2).is_err());
+    }
+
+    #[test]
+    fn apply_qm_limiter_conserves_vertical_mass_f64_and_f32() {
+        let nlev = 4_usize;
+        let ncol = 3_usize;
+        let vetah = [0.0, 0.15, 0.45, 0.8, 1.0];
+        let d_eta: Vec<f64> = (0..nlev).map(|k| vetah[k + 1] - vetah[k]).collect();
+
+        // Column 0: overshoot at k=0 absorbed at k=1; Column 1: undershoot at k=0 absorbed at k=1..2;
+        // Column 2: non-finite level resets surplus cleanly.
+        let pxf = vec![
+            1.6,
+            -0.4,
+            0.5, // k=0
+            0.5,
+            0.25,
+            f64::NAN, // k=1
+            0.4,
+            0.5,
+            0.9, // k=2
+            0.3,
+            0.4,
+            0.2, // k=3
+        ];
+        let zmin = vec![
+            0.0, 0.0, 0.0, // k=0
+            0.0, 0.1, 0.0, // k=1
+            0.0, 0.0, 0.0, // k=2
+            0.0, 0.0, 0.0, // k=3
+        ];
+        let zmax = vec![
+            1.0, 1.0, 1.0, // k=0
+            1.0, 1.0, 1.0, // k=1
+            1.0, 1.0, 1.0, // k=2
+            1.0, 1.0, 1.0, // k=3
+        ];
+
+        let out_cons =
+            apply_qm_limiter(&pxf, &zmin, &zmax, Some(&vetah), nlev, ncol, true).unwrap();
+        let out_nocons =
+            apply_qm_limiter(&pxf, &zmin, &zmax, Some(&vetah), nlev, ncol, false).unwrap();
+
+        for idx in 0..pxf.len() {
+            if pxf[idx].is_finite() {
+                assert!(
+                    out_cons[idx] >= zmin[idx] && out_cons[idx] <= zmax[idx],
+                    "idx={idx}: {} not in [{}, {}]",
+                    out_cons[idx],
+                    zmin[idx],
+                    zmax[idx]
+                );
+                assert_eq!(out_nocons[idx], pxf[idx].clamp(zmin[idx], zmax[idx]));
+            } else {
+                assert!(out_cons[idx].is_nan());
+            }
+        }
+
+        // Exact vertical mass conservation on columns 0 and 1
+        for j in 0..2 {
+            let mut mass_raw = 0.0_f64;
+            let mut mass_lim = 0.0_f64;
+            for k in 0..nlev {
+                let idx = k * ncol + j;
+                mass_raw += d_eta[k] * pxf[idx];
+                mass_lim += d_eta[k] * out_cons[idx];
+            }
+            assert!(
+                (mass_lim - mass_raw).abs() < 1.0e-14,
+                "col {j}: mass_lim={mass_lim} vs mass_raw={mass_raw}"
+            );
+        }
+        // Col 2 after NaN at k=1 has zero carried surplus into k=2
+        assert_eq!(out_cons[2 * ncol + 2], 0.9);
+
+        // f32 path + uniform default vetah (None) + parallel multi-tile path (ncol > 128)
+        let ncol_big = 260_usize;
+        let nlev_big = 70_usize; // 70 * 260 = 18200 >= PAR_WORK_THRESHOLD
+        let mut pxf32 = vec![0.5_f32; nlev_big * ncol_big];
+        let zmin32 = vec![0.0_f32; nlev_big * ncol_big];
+        let zmax32 = vec![1.0_f32; nlev_big * ncol_big];
+        for j in 0..ncol_big {
+            pxf32[j] = 1.4_f32; // overshoot at top level, absorbed at k=1
+        }
+        let out32 =
+            apply_qm_limiter(&pxf32, &zmin32, &zmax32, None, nlev_big, ncol_big, true).unwrap();
+        for j in 0..ncol_big {
+            assert_eq!(out32[j], 1.0_f32);
+            assert!((out32[ncol_big + j] - 0.9_f32).abs() < 1.0e-6);
+            let sum_raw: f64 = (0..nlev_big).map(|k| pxf32[k * ncol_big + j] as f64).sum();
+            let sum_lim: f64 = (0..nlev_big).map(|k| out32[k * ncol_big + j] as f64).sum();
+            assert!((sum_lim - sum_raw).abs() < 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn sl3d_conserve_vertical_ilmc_integration() {
+        let nlev_src = 8_usize;
+        let (grid, lats, lons) = regular_ll_grid(12, 24);
+        let levels_src: Vec<f64> = (0..nlev_src).map(|k| 100.0 + (k as f64) * 120.0).collect();
+
+        // Sharp step in level/lon/lat so unconstrained cubic overshoots at k=0 and k=1 absorbs it.
+        let mut data = Vec::with_capacity(nlev_src * grid.npts_horiz);
+        for (k, _) in levels_src.iter().enumerate() {
+            for &lat in &lats {
+                for &lon in &lons {
+                    let val = if k >= 3 {
+                        2.0 + 1.0 * lat.cos() * lon.sin()
+                    } else {
+                        0.0
+                    };
+                    data.push(val);
+                }
+            }
+        }
+
+        // Columnar target layout: (nlev_out = 4, ncol_out = 3)
+        let nlev_out = 4_usize;
+        let ncol_out = 3_usize;
+        let col_lats = [-0.2, 0.05, 0.25];
+        let col_lons = [1.1, 2.5, 4.2];
+        let out_levels = [280.0, 580.0, 700.0, 820.0];
+        let vetah = [0.0, 0.15, 0.45, 0.75, 1.0];
+        let d_eta: Vec<f64> = (0..nlev_out).map(|k| vetah[k + 1] - vetah[k]).collect();
+
+        let mut qlat = Vec::with_capacity(nlev_out * ncol_out);
+        let mut qlon = Vec::with_capacity(nlev_out * ncol_out);
+        let mut qlev = Vec::with_capacity(nlev_out * ncol_out);
+        for &p in &out_levels {
+            for j in 0..ncol_out {
+                qlat.push(col_lats[j]);
+                qlon.push(col_lons[j]);
+                qlev.push(p);
+            }
+        }
+
+        // Unconstrained Cubic vs conserving CubicQm: mass must match when bounds allow absorbing excess.
+        let out_raw = sl3d_interpolate_pressure(
+            &data,
+            1,
+            &grid,
+            &levels_src,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Cubic,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+        )
+        .unwrap();
+        let out_cons = sl3d_interpolate_pressure_with_conservation(
+            &data,
+            1,
+            &grid,
+            &levels_src,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::CubicQm,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+            true,
+            Some(&vetah),
+            Some(nlev_out),
+        )
+        .unwrap();
+
+        let plan = Sl3dPlan::from_pressure(
+            &grid,
+            &levels_src,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::CubicQm,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+        )
+        .unwrap();
+        let out_plan = plan
+            .apply_batch_with_conservation(&data, 1, true, Some(&vetah), Some(nlev_out))
+            .unwrap();
+        assert_eq!(out_cons, out_plan);
+
+        let out_many = sl3d_interpolate_pressure_many_with_conservation(
+            &[&data, &data],
+            &grid,
+            &levels_src,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::CubicQm,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+            true,
+            Some(&vetah),
+            Some(nlev_out),
+        )
+        .unwrap();
+        assert_eq!(out_many[0], out_cons);
+        assert_eq!(out_many[1], out_cons);
+
+        for j in 0..ncol_out {
+            let mut mass_raw = 0.0_f64;
+            let mut mass_cons = 0.0_f64;
+            for k in 0..nlev_out {
+                let idx = k * ncol_out + j;
+                mass_raw += d_eta[k] * out_raw[idx];
+                mass_cons += d_eta[k] * out_cons[idx];
+            }
+            assert!(
+                (mass_cons - mass_raw).abs() < 1.0e-12,
+                "col {j}: mass_cons={mass_cons} vs mass_raw={mass_raw}"
+            );
+        }
+
+        // Weno and Vspcqm also run cleanly with conserve_vertical=true
+        for method in [Sl3dMethod::Weno, Sl3dMethod::Vspcqm] {
+            let out_m = sl3d_interpolate_pressure_with_conservation(
+                &data,
+                1,
+                &grid,
+                &levels_src,
+                &qlat,
+                &qlon,
+                &qlev,
+                method,
+                Sl3dStencil::Compact,
+                false,
+                Sl3dBounds::Clamp,
+                true,
+                Some(&vetah),
+                Some(nlev_out),
+            )
+            .unwrap();
+            assert_eq!(out_m.len(), nlev_out * ncol_out);
+            for &v in &out_m {
+                assert!(v.is_finite());
+            }
+        }
+
+        // Hybrid conserving check (pressure == hybrid when bk=0)
+        let ak_src = vec![
+            40.0, 160.0, 280.0, 400.0, 520.0, 640.0, 760.0, 880.0, 1000.0,
+        ];
+        let bk_src = vec![0.0; nlev_src + 1];
+        let sp = vec![101325.0_f64; grid.npts_horiz];
+        let out_hyb = sl3d_interpolate_hybrid_with_conservation(
+            &data,
+            1,
+            nlev_src,
+            &grid,
+            &ak_src,
+            &bk_src,
+            &sp,
+            true,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::CubicQm,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+            true,
+            Some(&vetah),
+            Some(nlev_out),
+        )
+        .unwrap();
+        for i in 0..out_cons.len() {
+            assert!((out_hyb[i] - out_cons[i]).abs() < 1.0e-12);
+        }
+
+        // Validation checks: non-QM method, non-divisible n_pts, bad vetah length
+        assert!(sl3d_interpolate_pressure_with_conservation(
+            &data,
+            1,
+            &grid,
+            &levels_src,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Cubic,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+            true,
+            Some(&vetah),
+            Some(nlev_out),
+        )
+        .is_err());
+        assert!(sl3d_interpolate_pressure_with_conservation(
+            &data,
+            1,
+            &grid,
+            &levels_src,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::CubicQm,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+            true,
+            Some(&vetah),
+            Some(5), // 12 % 5 != 0
+        )
+        .is_err());
+        assert!(sl3d_interpolate_pressure_with_conservation(
+            &data,
+            1,
+            &grid,
+            &levels_src,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::CubicQm,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+            true,
+            Some(&[0.0, 0.5, 1.0]), // len 3 != nlev_out + 1
+            Some(nlev_out),
+        )
+        .is_err());
     }
 }

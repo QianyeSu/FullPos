@@ -113,7 +113,14 @@ class Sl3dPlan:
         bounds: str = "clamp",
         stencil: str | None = None,
     ) -> Sl3dPlan: ...
-    def apply(self, data: Any, batch_fields: Any = None) -> NDArray[Any]: ...
+    def apply(
+        self,
+        data: Any,
+        batch_fields: Any = None,
+        conserve_vertical: bool = False,
+        vetah: Any | None = None,
+        nlev_out: int | None = None,
+    ) -> NDArray[Any]: ...
 
 # --- area.rs ---
 def crop_regular_2d(
@@ -2251,6 +2258,76 @@ class CloudFogConstants:
     def __eq__(self, other: object) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+class IcingConstants:
+    def __new__(
+        cls,
+        *,
+        t_zero_c_k: float | None = None,
+        t1_c: float | None = None,
+        t2_c: float | None = None,
+        t3_c: float | None = None,
+        t4_c: float | None = None,
+        rh_min_pct: float | None = None,
+        eps_c: float | None = None,
+        alpha1: float | None = None,
+        alpha2: float | None = None,
+        alpha3: float | None = None,
+        beta1: float | None = None,
+        beta2: float | None = None,
+        beta3: float | None = None,
+        gamma1: float | None = None,
+        gamma2: float | None = None,
+        gamma3: float | None = None,
+        max_raw_index: float | None = None,
+        output_scale: float | None = None,
+    ) -> IcingConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> IcingConstants: ...
+    @property
+    def t_zero_c_k(self) -> float: ...
+    @property
+    def t1_c(self) -> float: ...
+    @property
+    def t2_c(self) -> float: ...
+    @property
+    def t3_c(self) -> float: ...
+    @property
+    def t4_c(self) -> float: ...
+    @property
+    def rh_min_pct(self) -> float: ...
+    @property
+    def eps_c(self) -> float: ...
+    @property
+    def alpha1(self) -> float: ...
+    @property
+    def alpha2(self) -> float: ...
+    @property
+    def alpha3(self) -> float: ...
+    @property
+    def beta1(self) -> float: ...
+    @property
+    def beta2(self) -> float: ...
+    @property
+    def beta3(self) -> float: ...
+    @property
+    def gamma1(self) -> float: ...
+    @property
+    def gamma2(self) -> float: ...
+    @property
+    def gamma3(self) -> float: ...
+    @property
+    def max_raw_index(self) -> float: ...
+    @property
+    def output_scale(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(self, **kwargs: float | None) -> IcingConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
 class VisibilityThresholds:
     def __new__(
         cls,
@@ -2592,6 +2669,12 @@ def physics_diagnose_sea_fog(
     moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
     cloud_fog_constants: CloudFogConstants | VisibilityThresholds | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_icing(
+    temperature: Any,
+    relative_humidity: Any,
+    rh_in_percent: bool = False,
+    icing_constants: IcingConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
 def physics_diagnose_sea_salt_emission(
     wind10: Any,
     lsm: Any,
@@ -3491,6 +3574,179 @@ def physics_diagnose_spectral_gwd_simplified(
     gwd_constants: GravityWaveConstants | GravityWaveConfig | Mapping[str, float | int | bool] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 
+# --- physics_eddy_diffusivity.rs ---
+class LowLevelEdrConfig:
+    def __new__(
+        cls,
+        *,
+        max_height_m: float | None = None,
+        wnd_delta: float | None = None,
+        wnd_ratio: float | None = None,
+        combine_wind: bool | None = None,
+        edr_delta: float | None = None,
+        edr_ratio: float | None = None,
+        combine_edr: bool | None = None,
+        tke_delta: float | None = None,
+        tke_ratio: float | None = None,
+        combine_tke: bool | None = None,
+        edrdc_delta: float | None = None,
+        edrdc_ratio: float | None = None,
+        convert_edrdc: bool | None = None,
+    ) -> LowLevelEdrConfig: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float | bool]) -> LowLevelEdrConfig: ...
+    @property
+    def max_height_m(self) -> float: ...
+    @property
+    def wnd_delta(self) -> float: ...
+    @property
+    def wnd_ratio(self) -> float: ...
+    @property
+    def combine_wind(self) -> bool: ...
+    @property
+    def edr_delta(self) -> float: ...
+    @property
+    def edr_ratio(self) -> float: ...
+    @property
+    def combine_edr(self) -> bool: ...
+    @property
+    def tke_delta(self) -> float: ...
+    @property
+    def tke_ratio(self) -> float: ...
+    @property
+    def combine_tke(self) -> bool: ...
+    @property
+    def edrdc_delta(self) -> float: ...
+    @property
+    def edrdc_ratio(self) -> float: ...
+    @property
+    def convert_edrdc(self) -> bool: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float | bool]: ...
+    def overrides(self) -> dict[str, float | bool]: ...
+    def replace(self, **kwargs: float | bool | None) -> LowLevelEdrConfig: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float | bool]]]: ...
+
+class EddyDiffusivityConstants:
+    def __new__(
+        cls,
+        *,
+        lrdiff_strato: bool | None = None,
+        ndiff_strato: int | None = None,
+        truncate_ptrop_pa: bool | None = None,
+        trop_press_diff_pa: float | None = None,
+        rdiff_strato_upper_pa: float | None = None,
+        strato_ri_crit: float | None = None,
+        strato_min_factor: float | None = None,
+        plam: float | None = None,
+        lmin_m: float | None = None,
+        lmax_stable_m: float | None = None,
+        zcb: float | None = None,
+        zcd: float | None = None,
+        zricri: float | None = None,
+        zentrsfc: float | None = None,
+        zentrrad: float | None = None,
+        k_max_m2_s: float | None = None,
+        rplrg: float | None = None,
+        rpldare: float | None = None,
+        troplev_n2_threshold: float | None = None,
+        troplev_p_min_pa: float | None = None,
+        troplev_p_max_pa: float | None = None,
+    ) -> EddyDiffusivityConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float | int | bool]) -> EddyDiffusivityConstants: ...
+    @property
+    def lrdiff_strato(self) -> bool: ...
+    @property
+    def ndiff_strato(self) -> int: ...
+    @property
+    def truncate_ptrop_pa(self) -> bool: ...
+    @property
+    def trop_press_diff_pa(self) -> float: ...
+    @property
+    def rdiff_strato_upper_pa(self) -> float: ...
+    @property
+    def strato_ri_crit(self) -> float: ...
+    @property
+    def strato_min_factor(self) -> float: ...
+    @property
+    def plam(self) -> float: ...
+    @property
+    def lmin_m(self) -> float: ...
+    @property
+    def lmax_stable_m(self) -> float: ...
+    @property
+    def zcb(self) -> float: ...
+    @property
+    def zcd(self) -> float: ...
+    @property
+    def zricri(self) -> float: ...
+    @property
+    def zentrsfc(self) -> float: ...
+    @property
+    def zentrrad(self) -> float: ...
+    @property
+    def k_max_m2_s(self) -> float: ...
+    @property
+    def rplrg(self) -> float: ...
+    @property
+    def rpldare(self) -> float: ...
+    @property
+    def troplev_n2_threshold(self) -> float: ...
+    @property
+    def troplev_p_min_pa(self) -> float: ...
+    @property
+    def troplev_p_max_pa(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float | int | bool]: ...
+    def overrides(self) -> dict[str, float | int | bool]: ...
+    def replace(self, **kwargs: float | int | bool | None) -> EddyDiffusivityConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float | int | bool]]]: ...
+
+def physics_diagnose_low_level_edr(
+    height_levels: Any,
+    *,
+    wind_speed: Any | None = None,
+    edr: Any | None = None,
+    tke: Any | None = None,
+    height_level_mode: bool = True,
+    config: LowLevelEdrConfig | Mapping[str, float | bool] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_eddy_diffusivity(
+    u: Any,
+    v: Any,
+    t: Any,
+    q: Any,
+    p_full: Any,
+    geom_full: Any,
+    cptgz: Any,
+    p_half: Any,
+    geom_half: Any,
+    z0m: Any,
+    kmfl: Any,
+    khfl: Any,
+    kqfl: Any,
+    khvfl: Any,
+    k_inv: Any | None = None,
+    k_cbase: Any | None = None,
+    k_ctop: Any | None = None,
+    pbl_type: Any | None = None,
+    *,
+    phr_lw: Any | None = None,
+    phr_sw: Any | None = None,
+    pri: Any | None = None,
+    zinv: Any | None = None,
+    eddy_constants: EddyDiffusivityConstants | Mapping[str, float | int | bool] | None = None,
+    surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+
 # --- remap_927.rs ---
 def apache_remap_927(
     t: Any,
@@ -3627,6 +3883,13 @@ def schmidt_spectral_regrid_vector(
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 
 # --- sl3d.rs ---
+def sl3d_apply_qm_limiter(
+    field: Any,
+    field_min: Any,
+    field_max: Any,
+    vetah: Any | None = None,
+    conserve_vertical: bool = True,
+) -> NDArray[Any]: ...
 def sl3d_interpolate_pressure(
     data: Any,
     nloen: Any,
@@ -3642,6 +3905,9 @@ def sl3d_interpolate_pressure(
     bounds: str = "clamp",
     batch_fields: Any | None = None,
     stencil: str | None = None,
+    conserve_vertical: bool = False,
+    vetah: Any | None = None,
+    nlev_out: int | None = None,
 ) -> NDArray[Any]: ...
 def sl3d_interpolate_pressure_many(
     fields: Sequence[Any],
@@ -3658,6 +3924,9 @@ def sl3d_interpolate_pressure_many(
     bounds: str = "clamp",
     batch_fields: Any | None = None,
     stencil: str | None = None,
+    conserve_vertical: bool = False,
+    vetah: Any | None = None,
+    nlev_out: int | None = None,
 ) -> list[NDArray[Any]]: ...
 def sl3d_interpolate_hybrid_many(
     fields: Sequence[Any],
@@ -3676,6 +3945,9 @@ def sl3d_interpolate_hybrid_many(
     bounds: str = "clamp",
     batch_fields: Any | None = None,
     stencil: str | None = None,
+    conserve_vertical: bool = False,
+    vetah: Any | None = None,
+    nlev_out: int | None = None,
 ) -> list[NDArray[Any]]: ...
 def sl3d_interpolate_hybrid(
     data: Any,
@@ -3694,6 +3966,9 @@ def sl3d_interpolate_hybrid(
     bounds: str = "clamp",
     batch_fields: Any | None = None,
     stencil: str | None = None,
+    conserve_vertical: bool = False,
+    vetah: Any | None = None,
+    nlev_out: int | None = None,
 ) -> NDArray[Any]: ...
 
 # --- spectral.rs ---

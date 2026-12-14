@@ -47,6 +47,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "TropopauseConfig": (".config", "TropopauseConfig"),
     "adjust_vertical_chunk_levels": (".streaming", "adjust_vertical_chunk_levels"),
     "apache_pressure_interpolate": (".remap_927", "apache_pressure_interpolate"),
+    "apply_qm_limiter": (".sl3d", "apply_qm_limiter"),
     "cap_saturation_humidity": (".thermodynamics", "cap_saturation_humidity"),
     "column_cumsum": (".column_cumsum", "column_cumsum"),
     "column_integral": (".column_integral", "column_integral"),
@@ -231,6 +232,7 @@ if TYPE_CHECKING:
         remap_model_levels_3d as remap_model_levels_3d,
     )
     from .sl3d import (
+        apply_qm_limiter as apply_qm_limiter,
         interpolate_3d_points as interpolate_3d_points,
         sample_trajectories as sample_trajectories,
     )

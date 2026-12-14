@@ -18,7 +18,7 @@
 
 use fullpos_core::constants::{RATM, RCS, RESTT, RLMLT, VP00};
 use fullpos_core::error::{FullposError, Result};
-use fullpos_core::FullposFloat;
+use fullpos_core::{eval_troplev_stability_hit, troplev_stability_col, FullposFloat};
 use rayon::prelude::*;
 
 use crate::constants::{
@@ -517,6 +517,7 @@ pub struct TropopauseConfig {
     pub troplev_p_max_pa: f64,
     pub troplev_q_min: f64,
     pub troplev_q_lower: f64,
+    pub troplev_layer_depth_m: f64,
 }
 
 impl Default for TropopauseConfig {
@@ -531,6 +532,7 @@ impl Default for TropopauseConfig {
             troplev_p_max_pa: 50_000.0,
             troplev_q_min: 3.0e-6,
             troplev_q_lower: 5.0e-6,
+            troplev_layer_depth_m: 600.0,
         }
     }
 }
@@ -592,6 +594,12 @@ impl TropopauseConfig {
                 self.troplev_q_lower
             )));
         }
+        if !self.troplev_layer_depth_m.is_finite() || self.troplev_layer_depth_m <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "troplev_layer_depth_m must be positive and finite, got {}",
+                self.troplev_layer_depth_m
+            )));
+        }
         Ok(())
     }
 
@@ -615,26 +623,48 @@ impl TropopauseConfig {
     }
 }
 
-/// Evaluate the OpenIFS `TROPLEV` stability criterion on a 3-level centered stencil `(0=upper, 1=mid, 2=lower)`.
+/// Compute `(ztm, zdtdz)` from precomputed `(zpmk, zpm)` on a `(k_up, k_lo)` layer (`KTROPTYPE = 4`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_troplev_stability_hit(
-    p0: f64,
-    p1: f64,
-    p2: f64,
-    t0: f64,
-    t1: f64,
-    t2: f64,
-    stab_coeff: f64,
+pub(crate) fn eval_troplev_wmo_layer_from_zpm(
+    pk_up: f64,
+    pk_lo: f64,
+    t_up: f64,
+    t_lo: f64,
+    zpmk: f64,
+    zpm: f64,
     rkappa: f64,
-) -> bool {
-    let dp = p2 - p0;
-    let zstab = if dp != 0.0 && t1 != 0.0 {
-        p1 * (t2 - t0) / (t1 * dp) + t1 * stab_coeff
-    } else {
-        0.0
-    };
-    zstab > rkappa
+    rg: f64,
+    rd: f64,
+) -> (f64, f64) {
+    let za = (t_up - t_lo) / (pk_up - pk_lo);
+    let zb = t_lo - za * pk_lo;
+    let ztm = za * zpmk + zb;
+    let zdtdp = za * rkappa * if zpm > 0.0 { zpmk / zpm } else { 0.0 };
+    let zdtdz = -rg * zdtdp * zpm / (rd * ztm);
+    (ztm, zdtdz)
+}
+
+/// Evaluate one layer `(k_up, k_lo)` for CY50R1 `TROPLEV` (`KTROPTYPE = 4`) WMO tropopause.
+///
+/// Returns `(zpmk, zpm, ztm, zdtdz)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_troplev_wmo_layer(
+    pk_up: f64,
+    pk_lo: f64,
+    t_up: f64,
+    t_lo: f64,
+    rkappa: f64,
+    inv_rkappa: f64,
+    rg: f64,
+    rd: f64,
+) -> (f64, f64, f64, f64) {
+    let zpmk = 0.5 * (pk_up + pk_lo);
+    let zpm = zpmk.powf(inv_rkappa);
+    let (ztm, zdtdz) =
+        eval_troplev_wmo_layer_from_zpm(pk_up, pk_lo, t_up, t_lo, zpmk, zpm, rkappa, rg, rd);
+    (zpmk, zpm, ztm, zdtdz)
 }
 
 /// Compute Reichler et al. (2003) continuous WMO tropopause crossing candidate `(z_cand, p_cand, t_cand)`.
@@ -710,39 +740,30 @@ fn troplev_col_with_tc(
     config: &TropopauseConfig,
     thermo: &CustomThermo,
 ) -> usize {
+    if !humidity_mode {
+        return troplev_stability_col(
+            pt,
+            presf,
+            thermo.rd(),
+            thermo.g(),
+            thermo.rkappa(),
+            config.troplev_n2_threshold,
+            config.troplev_p_min_pa,
+            config.troplev_p_max_pa,
+        );
+    }
     let nlev = pt.len();
     debug_assert!(nlev >= 3);
     let ilevm2 = nlev - 2;
     let mut kltrop = ilevm2; // 1-based Fortran index
-    let rg = thermo.g();
-    let stab_coeff = thermo.rd() * config.troplev_n2_threshold / (rg * rg);
-    let rkappa = thermo.rkappa();
-
     for jlev in 1..=ilevm2 {
         let k = jlev - 1;
         let pk = presf[k];
         if (config.troplev_p_min_pa..=config.troplev_p_max_pa).contains(&pk) {
-            if humidity_mode {
-                if let Some(q) = pq {
-                    if kltrop == ilevm2
-                        && q[k] > config.troplev_q_min
-                        && q[k + 2] > config.troplev_q_lower
-                    {
-                        kltrop = jlev;
-                    }
-                }
-            } else {
+            if let Some(q) = pq {
                 if kltrop == ilevm2
-                    && eval_troplev_stability_hit(
-                        presf[k],
-                        presf[k + 1],
-                        presf[k + 2],
-                        pt[k],
-                        pt[k + 1],
-                        pt[k + 2],
-                        stab_coeff,
-                        rkappa,
-                    )
+                    && q[k] > config.troplev_q_min
+                    && q[k + 2] > config.troplev_q_lower
                 {
                     kltrop = jlev;
                 }
@@ -751,6 +772,192 @@ fn troplev_col_with_tc(
             kltrop = jlev - 1;
         }
     }
+    kltrop
+}
+
+/// OpenIFS CY50R1 `TROPLEV` (`KTROPTYPE = 3`) tropopause layer lower boundary (`troplev.F90:199-236`).
+#[inline]
+fn troplev_layer_col_with_tc(
+    pt: &[f64],
+    pq: &[f64],
+    presf: &[f64],
+    config: &TropopauseConfig,
+    thermo: &CustomThermo,
+    p_pow_k: &mut [f64],
+) -> usize {
+    let nlev = pt.len();
+    debug_assert!(nlev >= 3 && pq.len() >= nlev && presf.len() >= nlev && p_pow_k.len() >= nlev);
+    let ilevm2 = nlev - 2;
+    let mut kltrop = ilevm2;
+    let rd = thermo.rd();
+    let rg = thermo.g();
+    let rkappa = thermo.rkappa();
+    let inv_rkappa = 1.0 / rkappa;
+    let stab_coeff = rd * config.troplev_n2_threshold / (rg * rg);
+
+    let p_pow = &mut p_pow_k[..nlev];
+    for k in 0..nlev {
+        p_pow[k] = presf[k].powf(rkappa);
+    }
+
+    for jlev in 1..=ilevm2 {
+        let k = jlev - 1;
+        let pk = presf[k];
+        if (config.troplev_p_min_pa..=config.troplev_p_max_pa).contains(&pk) {
+            if kltrop == ilevm2
+                && pq[k] > config.troplev_q_min
+                && eval_troplev_stability_hit(
+                    presf[k],
+                    presf[k + 1],
+                    presf[k + 2],
+                    pt[k],
+                    pt[k + 1],
+                    pt[k + 2],
+                    stab_coeff,
+                    rkappa,
+                )
+            {
+                let pk0 = p_pow[k];
+                let pk1 = p_pow[k + 1];
+                let za = (pt[k + 1] - pt[k]) / (pk1 - pk0);
+                let zb = pt[k] - za * pk0;
+                let zpmk = 0.5 * (pk1 + pk0);
+                let ztm = zpmk * za + zb;
+                let mut zpm = zpmk.powf(inv_rkappa);
+                let zp600m = zpm + config.troplev_layer_depth_m * rg * zpm / (rd * ztm);
+
+                let mut jjlev = jlev;
+                while jjlev <= ilevm2 && zpm <= zp600m {
+                    let jj = jjlev - 1;
+                    zpm = (0.5 * (p_pow[jj + 2] + p_pow[jj + 1])).powf(inv_rkappa);
+                    jjlev += 1;
+                }
+                if pq[jjlev - 1] > config.troplev_q_lower {
+                    kltrop = jlev;
+                }
+            }
+        } else if pk > config.troplev_p_max_pa && kltrop == ilevm2 {
+            kltrop = jlev - 1;
+        }
+    }
+    kltrop
+}
+
+/// OpenIFS CY50R1 `TROPLEV` (`KTROPTYPE = 4`) discrete WMO tropopause (`troplev.F90:81-171`).
+#[inline]
+fn troplev_wmo_col_with_tc(
+    pt: &[f64],
+    presf: &[f64],
+    config: &TropopauseConfig,
+    thermo: &CustomThermo,
+    p_pow_k: &mut [f64],
+) -> usize {
+    let nlev = pt.len();
+    debug_assert!(nlev >= 3 && presf.len() >= nlev && p_pow_k.len() >= nlev);
+    let rd = thermo.rd();
+    let rg = thermo.g();
+    let rkappa = thermo.rkappa();
+    let inv_rkappa = 1.0 / rkappa;
+
+    let mut kltrop = troplev_stability_col(
+        pt,
+        presf,
+        rd,
+        rg,
+        rkappa,
+        config.troplev_n2_threshold,
+        config.troplev_p_min_pa,
+        config.troplev_p_max_pa,
+    );
+
+    let p_pow = &mut p_pow_k[..nlev];
+    for k in 0..nlev {
+        p_pow[k] = presf[k].powf(rkappa);
+    }
+
+    let dt_dz_thresh = -config.wmo_lapse_rate;
+    let p_min = config.troplev_p_min_pa;
+    let p_max = config.troplev_p_max_pa;
+    let check_depth = config.wmo_check_depth_m;
+
+    let mut zpmk0 = 0.0_f64;
+    let mut zdtdz0 = 0.0_f64;
+
+    for jlev in (2..=nlev).rev() {
+        let k_up = jlev - 2;
+        let k_lo = jlev - 1;
+        let (zpmk, zpm, ztm, zdtdz) = eval_troplev_wmo_layer(
+            p_pow[k_up],
+            p_pow[k_lo],
+            pt[k_up],
+            pt[k_lo],
+            rkappa,
+            inv_rkappa,
+            rg,
+            rd,
+        );
+
+        let mut accepted = false;
+        if jlev != nlev && zdtdz > dt_dz_thresh && zpm <= p_max {
+            let zptph = if zdtdz0 < dt_dz_thresh {
+                let zag = (zdtdz - zdtdz0) / (zpmk - zpmk0);
+                let zbg = zdtdz0 - zag * zpmk0;
+                (((dt_dz_thresh - zbg) / zag).ln() / rkappa).exp()
+            } else {
+                zpm
+            };
+
+            if (p_min..=p_max).contains(&zptph) {
+                let zp2km = zptph - check_depth * rg * zpm / (rd * ztm);
+                let mut zasum = 0.0_f64;
+                let mut icount = 0_u32;
+                let mut valid = true;
+
+                for jjlev in (2..=jlev).rev() {
+                    let jj_up = jjlev - 2;
+                    let jj_lo = jjlev - 1;
+                    let zpmk2 = 0.5 * (p_pow[jj_up] + p_pow[jj_lo]);
+                    let zpm2 = zpmk2.powf(inv_rkappa);
+                    if zpm2 > zptph {
+                        continue;
+                    }
+                    if zpm2 < zp2km {
+                        break;
+                    }
+                    let (_, zdtdz2) = eval_troplev_wmo_layer_from_zpm(
+                        p_pow[jj_up],
+                        p_pow[jj_lo],
+                        pt[jj_up],
+                        pt[jj_lo],
+                        zpmk2,
+                        zpm2,
+                        rkappa,
+                        rg,
+                        rd,
+                    );
+                    zasum += zdtdz2;
+                    icount += 1;
+                    let zaquer = zasum / f64::from(icount);
+                    if !(zaquer > dt_dz_thresh) {
+                        valid = false;
+                        break;
+                    }
+                }
+
+                if valid {
+                    accepted = true;
+                }
+            }
+        }
+
+        if accepted {
+            kltrop = jlev;
+            break;
+        }
+        zpmk0 = zpmk;
+        zdtdz0 = zdtdz;
+    }
+
     kltrop
 }
 
@@ -1158,12 +1365,14 @@ fn dispatch_tropopause_tiles(
     Ok(())
 }
 
-/// Diagnose tropopause on hybrid model levels (`troplev`, `humidity`, or `wmo` method)
+/// Diagnose tropopause on hybrid model levels (`troplev`, `humidity`, `wmo`, `troplev_layer`, or `troplev_wmo`)
 /// in cache-resident 256-column tiles.
 ///
-/// - `mode == 0`: verbatim OpenIFS CY49R1 `TROPLEV` lapse-rate / $N^2$ (`LDTROPHUM = false`)
-/// - `mode == 1`: verbatim OpenIFS CY49R1 `TROPLEV` humidity (`LDTROPHUM = true`, requires `q`)
+/// - `mode == 0`: verbatim OpenIFS CY49R1/50R1 `TROPLEV` lapse-rate / $N^2$ (`KTROPTYPE = 1`)
+/// - `mode == 1`: verbatim OpenIFS CY49R1/50R1 `TROPLEV` humidity (`KTROPTYPE = 2`, requires `q`)
 /// - `mode == 2`: WMO (1957) 2 K/km thermal tropopause with continuous `ln(p)` interpolation
+/// - `mode == 3`: verbatim OpenIFS CY50R1 `TROPLEV` tropopause layer lower boundary (`KTROPTYPE = 3`, requires `q`)
+/// - `mode == 4`: verbatim OpenIFS CY50R1 `TROPLEV` discrete WMO tropopause (`KTROPTYPE = 4`)
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_tropopause_hybrid<T: FullposFloat>(
     temperature: &[T],
@@ -1291,23 +1500,38 @@ fn eval_tropopause_col_into(
     z_c: &mut Option<FloatSliceOut<'_>>,
 ) {
     let nlev = t_col.len();
-    if mode == 2 {
-        let (k_idx, p_tr, t_tr, z_tr) =
-            wmo_tropopause_col_with_tc(t_col, p_col, phi_col, config, thermo, z_buf);
-        lvl_c[local_j] = k_idx as i32;
-        p_c.set_f64(local_j, p_tr);
-        t_c.set_f64(local_j, t_tr);
-        if let Some(ref mut zc) = z_c {
-            zc.set_f64(local_j, z_tr);
+    match mode {
+        2 => {
+            let (k_idx, p_tr, t_tr, z_tr) =
+                wmo_tropopause_col_with_tc(t_col, p_col, phi_col, config, thermo, z_buf);
+            lvl_c[local_j] = k_idx as i32;
+            p_c.set_f64(local_j, p_tr);
+            t_c.set_f64(local_j, t_tr);
+            if let Some(ref mut zc) = z_c {
+                zc.set_f64(local_j, z_tr);
+            }
         }
-    } else {
-        let kltrop = troplev_col_with_tc(t_col, q_col, p_col, mode == 1, config, thermo);
-        let idx = kltrop.clamp(1, nlev) - 1;
-        lvl_c[local_j] = kltrop as i32;
-        p_c.set_f64(local_j, p_col[idx]);
-        t_c.set_f64(local_j, t_col[idx]);
-        if let Some(ref mut zc) = z_c {
-            zc.set_f64(local_j, phi_col[idx]);
+        _ => {
+            let kltrop = match mode {
+                0 | 1 => troplev_col_with_tc(t_col, q_col, p_col, mode == 1, config, thermo),
+                3 => troplev_layer_col_with_tc(
+                    t_col,
+                    q_col.expect("validated specific_humidity for mode=3"),
+                    p_col,
+                    config,
+                    thermo,
+                    z_buf,
+                ),
+                4 => troplev_wmo_col_with_tc(t_col, p_col, config, thermo, z_buf),
+                _ => unreachable!("validated tropopause mode 0..=4"),
+            };
+            let idx = kltrop.clamp(1, nlev) - 1;
+            lvl_c[local_j] = kltrop as i32;
+            p_c.set_f64(local_j, p_col[idx]);
+            t_c.set_f64(local_j, t_col[idx]);
+            if let Some(ref mut zc) = z_c {
+                zc.set_f64(local_j, phi_col[idx]);
+            }
         }
     }
 }
@@ -1334,10 +1558,15 @@ fn validate_tropopause_common(
             temperature.len().to_string(),
         ));
     }
-    if mode == 1 && specific_humidity.is_none() {
-        return Err(FullposError::InvalidArgument(
-            "humidity tropopause (mode=1) requires specific_humidity".to_string(),
-        ));
+    if (mode == 1 || mode == 3) && specific_humidity.is_none() {
+        let label = if mode == 1 {
+            "humidity tropopause (mode=1)"
+        } else {
+            "tropopause layer lower boundary (mode=3)"
+        };
+        return Err(FullposError::InvalidArgument(format!(
+            "{label} requires specific_humidity"
+        )));
     }
     if let Some(q) = specific_humidity {
         if q.len() != total {
@@ -1347,9 +1576,9 @@ fn validate_tropopause_common(
             ));
         }
     }
-    if mode > 2 {
+    if mode > 4 {
         return Err(FullposError::InvalidArgument(format!(
-            "unsupported tropopause mode {mode} (expected 0=troplev, 1=humidity, 2=wmo)"
+            "unsupported tropopause mode {mode} (expected 0=troplev, 1=humidity, 2=wmo, 3=troplev_layer, 4=troplev_wmo)"
         )));
     }
     Ok(total)
@@ -1374,7 +1603,7 @@ fn diagnose_tropopause_hybrid_tile(
     let mut rtgr = vec![0.0_f64; nlev];
     let mut t_buf = ColBuf::for_slice(ctx.temperature, nlev);
     let mut q_buf = ColBuf::for_opt_slice(ctx.specific_humidity, nlev);
-    let mut z_buf = if ctx.mode == 2 {
+    let mut z_buf = if matches!(ctx.mode, 2..=4) {
         ColBuf::for_f64(nlev)
     } else {
         ColBuf::Empty
@@ -1527,7 +1756,7 @@ fn diagnose_tropopause_hybrid_impl(
     })
 }
 
-/// Diagnose tropopause on explicit 1D or 2D pressures (`mode = 0` troplev, `1` humidity, `2` WMO).
+/// Diagnose tropopause on explicit 1D or 2D pressures (`mode = 0` troplev, `1` humidity, `2` WMO, `3` troplev_layer, `4` troplev_wmo).
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_tropopause_pressure<T: FullposFloat>(
     temperature: &[T],
@@ -1636,7 +1865,7 @@ fn diagnose_tropopause_pressure_tile(
     let nlev = ctx.nlev;
     let mut t_buf = ColBuf::for_slice(ctx.temperature, nlev);
     let mut q_buf = ColBuf::for_opt_slice(ctx.specific_humidity, nlev);
-    let mut z_buf = if ctx.mode == 2 {
+    let mut z_buf = if matches!(ctx.mode, 2..=4) {
         ColBuf::for_f64(nlev)
     } else {
         ColBuf::Empty
@@ -9261,6 +9490,440 @@ mod tier1_parity_tests {
         let back32 = ctvtot(&tv32, &q32, false).unwrap();
         for i in 0..n {
             assert!((back32[i] as f64 - t[i]).abs() <= 1e-4);
+        }
+    }
+
+    /// Verbatim CY50R1 `troplev_50r1.F90` (`KTROPTYPE = 1..4`) reference using direct `powf` calls.
+    fn troplev_cy50r1_naive_ref(
+        ktroptype: u8,
+        pt: &[f64],
+        pq: Option<&[f64]>,
+        presf: &[f64],
+        cfg: &TropopauseConfig,
+    ) -> usize {
+        let kflev = pt.len();
+        let ilevm2 = kflev - 2;
+        let mut kltrop = ilevm2;
+
+        if ktroptype == 4 {
+            for jlev in 1..=ilevm2 {
+                let j = jlev - 1;
+                if presf[j] >= cfg.troplev_p_min_pa && presf[j] <= cfg.troplev_p_max_pa {
+                    let zstab = presf[j + 1] * (pt[j + 2] - pt[j])
+                        / (pt[j + 1] * (presf[j + 2] - presf[j]))
+                        + RD * pt[j + 1] * cfg.troplev_n2_threshold / (RG * RG);
+                    if kltrop == ilevm2 && zstab > RKAPPA {
+                        kltrop = jlev;
+                    }
+                } else if presf[j] > cfg.troplev_p_max_pa && kltrop == ilevm2 {
+                    kltrop = jlev - 1;
+                }
+            }
+
+            let mut zpmk0 = 0.0_f64;
+            let mut zdtdz0 = 0.0_f64;
+            let dt_dz_thresh = -cfg.wmo_lapse_rate;
+
+            'outer: for jlev in (2..=kflev).rev() {
+                let u = jlev - 2;
+                let l = jlev - 1;
+                let zpmk = 0.5 * (presf[u].powf(RKAPPA) + presf[l].powf(RKAPPA));
+                let zpm = zpmk.powf(1.0 / RKAPPA);
+                let za = (pt[u] - pt[l]) / (presf[u].powf(RKAPPA) - presf[l].powf(RKAPPA));
+                let zb = pt[l] - za * presf[l].powf(RKAPPA);
+                let ztm = za * zpmk + zb;
+                let zdtdp = za * RKAPPA * zpm.powf(RKAPPA - 1.0);
+                let zdtdz = -RG * zdtdp * zpm / (RD * ztm);
+
+                if jlev == kflev || zdtdz <= dt_dz_thresh || zpm > cfg.troplev_p_max_pa {
+                    zpmk0 = zpmk;
+                    zdtdz0 = zdtdz;
+                    continue;
+                }
+
+                let zptph = if zdtdz0 < dt_dz_thresh {
+                    let zag = (zdtdz - zdtdz0) / (zpmk - zpmk0);
+                    let zbg = zdtdz0 - zag * zpmk0;
+                    (((dt_dz_thresh - zbg) / zag).ln() / RKAPPA).exp()
+                } else {
+                    zpm
+                };
+
+                if zptph < cfg.troplev_p_min_pa || zptph > cfg.troplev_p_max_pa {
+                    zpmk0 = zpmk;
+                    zdtdz0 = zdtdz;
+                    continue;
+                }
+
+                let zp2km = zptph - cfg.wmo_check_depth_m * RG * zpm / (RD * ztm);
+                let mut zasum = 0.0_f64;
+                let mut icount = 0_usize;
+
+                for jjlev in (2..=jlev).rev() {
+                    let ju = jjlev - 2;
+                    let jl = jjlev - 1;
+                    let zpmk2 = 0.5 * (presf[ju].powf(RKAPPA) + presf[jl].powf(RKAPPA));
+                    let zpm2 = zpmk2.powf(1.0 / RKAPPA);
+                    if zpm2 > zptph {
+                        continue;
+                    }
+                    if zpm2 < zp2km {
+                        kltrop = jlev;
+                        break 'outer;
+                    }
+                    let za2 = (pt[ju] - pt[jl]) / (presf[ju].powf(RKAPPA) - presf[jl].powf(RKAPPA));
+                    let zb2 = pt[jl] - za2 * presf[jl].powf(RKAPPA);
+                    let ztm2 = za2 * zpmk2 + zb2;
+                    let zdtdp2 = za2 * RKAPPA * zpm2.powf(RKAPPA - 1.0);
+                    let zdtdz2 = -RG * zdtdp2 * zpm2 / (RD * ztm2);
+                    zasum += zdtdz2;
+                    icount += 1;
+                    let zaquer = zasum / (icount as f64);
+                    if zaquer <= dt_dz_thresh {
+                        zpmk0 = zpmk;
+                        zdtdz0 = zdtdz;
+                        continue 'outer;
+                    }
+                }
+
+                kltrop = jlev;
+                break 'outer;
+            }
+            return kltrop;
+        }
+
+        for jlev in 1..=ilevm2 {
+            let j = jlev - 1;
+            if presf[j] >= cfg.troplev_p_min_pa && presf[j] <= cfg.troplev_p_max_pa {
+                match ktroptype {
+                    1 => {
+                        let zstab = presf[j + 1] * (pt[j + 2] - pt[j])
+                            / (pt[j + 1] * (presf[j + 2] - presf[j]))
+                            + RD * pt[j + 1] * cfg.troplev_n2_threshold / (RG * RG);
+                        if kltrop == ilevm2 && zstab > RKAPPA {
+                            kltrop = jlev;
+                        }
+                    }
+                    2 => {
+                        let q = pq.unwrap();
+                        if kltrop == ilevm2
+                            && q[j] > cfg.troplev_q_min
+                            && q[j + 2] > cfg.troplev_q_lower
+                        {
+                            kltrop = jlev;
+                        }
+                    }
+                    3 => {
+                        let q = pq.unwrap();
+                        let zstab = presf[j + 1] * (pt[j + 2] - pt[j])
+                            / (pt[j + 1] * (presf[j + 2] - presf[j]))
+                            + RD * pt[j + 1] * cfg.troplev_n2_threshold / (RG * RG);
+                        if kltrop == ilevm2 && q[j] > cfg.troplev_q_min && zstab > RKAPPA {
+                            let za = (pt[j + 1] - pt[j])
+                                / (presf[j + 1].powf(RKAPPA) - presf[j].powf(RKAPPA));
+                            let zb = pt[j] - za * presf[j].powf(RKAPPA);
+                            let ztm =
+                                0.5 * (presf[j + 1].powf(RKAPPA) + presf[j].powf(RKAPPA)) * za + zb;
+                            let mut zpm = (0.5
+                                * (presf[j + 1].powf(RKAPPA) + presf[j].powf(RKAPPA)))
+                            .powf(1.0 / RKAPPA);
+                            let zp600m = zpm + cfg.troplev_layer_depth_m * RG * zpm / (RD * ztm);
+                            let mut jjlev = jlev;
+                            while jjlev <= ilevm2 && zpm <= zp600m {
+                                let jj = jjlev - 1;
+                                zpm = (0.5
+                                    * (presf[jj + 2].powf(RKAPPA) + presf[jj + 1].powf(RKAPPA)))
+                                .powf(1.0 / RKAPPA);
+                                jjlev += 1;
+                            }
+                            if q[jjlev - 1] > cfg.troplev_q_lower {
+                                kltrop = jlev;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            } else if presf[j] > cfg.troplev_p_max_pa && kltrop == ilevm2 {
+                kltrop = jlev - 1;
+            }
+        }
+        kltrop
+    }
+
+    #[test]
+    fn test_troplev_cy50r1_modes_3_and_4_and_layer_depth_parity() {
+        let def = TropopauseConfig::default();
+        assert_eq!(def.troplev_layer_depth_m, 600.0);
+        assert!(def.validate().is_ok());
+        for bad_depth in [0.0, -50.0, f64::NAN, f64::INFINITY] {
+            let mut bad = def;
+            bad.troplev_layer_depth_m = bad_depth;
+            assert!(bad.validate().is_err());
+        }
+
+        let (ak, bk) = make_synthetic_l137_hybrid();
+        let nlev = 137;
+        let ncol = 5;
+        let ps = [101_325.0, 100_000.0, 96_000.0, 98_500.0, 102_000.0];
+        let orog = [0.0, 1200.0, 4500.0, 300.0, 800.0];
+        let mut ph = vec![0.0; nlev + 1];
+        let mut pf = vec![0.0; nlev];
+        let mut p_2d = vec![0.0; ncol * nlev];
+        let mut t_all = vec![0.0; ncol * nlev];
+        let mut q_all = vec![0.0; ncol * nlev];
+
+        for j in 0..ncol {
+            gphpre_presf_col(&ak, &bk, ps[j], &mut ph, &mut pf);
+            for k in 0..nlev {
+                let p = pf[k];
+                p_2d[j * nlev + k] = p;
+                let (tk, qk) = match j {
+                    // Col 0: Classic tropical tropopause near 95 hPa; shallow dry buffer just below,
+                    // becoming moist (>5e-6) deeper than 600 m so layer depth separates jlev hits.
+                    0 => {
+                        let t = if p >= 9_500.0 {
+                            198.0 + 0.00085 * (p - 9_500.0)
+                        } else {
+                            198.0 + 0.0035 * (9_500.0 - p)
+                        };
+                        let q = if p >= 13_000.0 {
+                            2.5e-5
+                        } else if p >= 9_000.0 {
+                            3.6e-6
+                        } else {
+                            1.5e-6
+                        };
+                        (t, q)
+                    }
+                    // Col 1: Shallow mid-tropospheric inversion (~400-375 hPa) failing 2 km check,
+                    // permanent tropopause around 210 hPa.
+                    1 => {
+                        let t = if p > 41_000.0 {
+                            248.0 + 0.0007 * (p - 41_000.0)
+                        } else if p > 37_500.0 {
+                            248.0 + 0.0001 * (41_000.0 - p)
+                        } else if p > 21_000.0 {
+                            248.35 - 0.0014 * (37_500.0 - p)
+                        } else {
+                            225.25 + 0.0008 * (21_000.0 - p)
+                        };
+                        let q = if p > 24_000.0 {
+                            8.0e-5
+                        } else if p > 20_000.0 {
+                            4.0e-6
+                        } else {
+                            1.2e-6
+                        };
+                        (t, q)
+                    }
+                    // Col 2: Steep dry adiabat everywhere (mode=4 falls back to stability troplev).
+                    2 => (185.0 + 115.0 * (p / 100_000.0).powf(0.286), 2.0e-6),
+                    // Col 3: Polar low tropopause (~330 hPa) with moist lower troposphere.
+                    3 => {
+                        let t = if p > 33_000.0 {
+                            220.0 + 0.0006 * (p - 33_000.0)
+                        } else {
+                            220.0 + 0.0003 * (33_000.0 - p)
+                        };
+                        let q = if p > 36_000.0 { 1.0e-4 } else { 3.5e-6 };
+                        (t, q)
+                    }
+                    // Col 4: Very high isothermal layer near 75 hPa so 2 km depth reaches top/above 70 hPa.
+                    _ => {
+                        let t = if p > 7_500.0 {
+                            202.0 + 0.0009 * (p - 7_500.0)
+                        } else {
+                            202.0
+                        };
+                        (t, if p > 9_000.0 { 1.2e-5 } else { 2.0e-6 })
+                    }
+                };
+                t_all[j * nlev + k] = tk;
+                q_all[j * nlev + k] = qk;
+            }
+        }
+
+        // Verify missing specific_humidity rejected for mode=3
+        assert!(
+            diagnose_tropopause_hybrid(&t_all, None, ncol, nlev, &ak, &bk, &ps, None, 3).is_err()
+        );
+        assert!(
+            diagnose_tropopause_pressure(&t_all, None, &p_2d, None, ncol, nlev, false, 3).is_err()
+        );
+
+        // Verify troplev_stability_col matches mode=0 and handles p > p_max fallback cleanly
+        for j in 0..ncol {
+            let off = j * nlev;
+            let k_shared = troplev_stability_col(
+                &t_all[off..off + nlev],
+                &p_2d[off..off + nlev],
+                RD,
+                RG,
+                RKAPPA,
+                def.troplev_n2_threshold,
+                def.troplev_p_min_pa,
+                def.troplev_p_max_pa,
+            );
+            let k_ref = troplev_cy50r1_naive_ref(
+                1,
+                &t_all[off..off + nlev],
+                None,
+                &p_2d[off..off + nlev],
+                &def,
+            );
+            assert_eq!(k_shared, k_ref, "stability col {j}");
+        }
+
+        // Verify mode=3 & mode=4 match verbatim Fortran CY50R1 reference across hybrid, 2D, and 1D
+        for mode in [3_u8, 4_u8] {
+            let res_hyb = diagnose_tropopause_hybrid_with_config(
+                &t_all,
+                Some(&q_all),
+                ncol,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                mode,
+                None,
+                &def,
+            )
+            .unwrap();
+            let res_2d = diagnose_tropopause_pressure_with_config(
+                &t_all,
+                Some(&q_all),
+                &p_2d,
+                None,
+                ncol,
+                nlev,
+                false,
+                mode,
+                None,
+                &def,
+            )
+            .unwrap();
+            let res_1d = diagnose_tropopause_pressure_with_config(
+                &t_all[..nlev],
+                Some(&q_all[..nlev]),
+                &p_2d[..nlev],
+                None,
+                1,
+                nlev,
+                true,
+                mode,
+                None,
+                &def,
+            )
+            .unwrap();
+
+            for j in 0..ncol {
+                let off = j * nlev;
+                let k_ref = troplev_cy50r1_naive_ref(
+                    mode,
+                    &t_all[off..off + nlev],
+                    Some(&q_all[off..off + nlev]),
+                    &p_2d[off..off + nlev],
+                    &def,
+                );
+                assert_eq!(res_hyb.level_index[j], k_ref as i32, "mode={mode} col={j}");
+                assert_eq!(
+                    res_2d.level_index[j], k_ref as i32,
+                    "2d mode={mode} col={j}"
+                );
+                let idx = k_ref.clamp(1, nlev) - 1;
+                assert!((res_hyb.pressure[j] - p_2d[off + idx]).abs() <= 1e-13 * p_2d[off + idx]);
+                assert!((res_2d.pressure[j] - p_2d[off + idx]).abs() <= 1e-13 * p_2d[off + idx]);
+                assert!((res_hyb.temperature[j] - t_all[off + idx]).abs() <= 1e-13);
+            }
+            assert_eq!(res_1d.level_index[0], res_hyb.level_index[0]);
+            assert!(res_hyb.geopotential.is_some());
+
+            // Native f32 parity
+            let t32: Vec<f32> = t_all.iter().map(|&v| v as f32).collect();
+            let q32: Vec<f32> = q_all.iter().map(|&v| v as f32).collect();
+            let res32 = diagnose_tropopause_hybrid_with_config(
+                &t32,
+                Some(&q32),
+                ncol,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                None,
+                mode,
+                None,
+                &def,
+            )
+            .unwrap();
+            assert_eq!(res32.level_index, res_hyb.level_index, "f32 mode={mode}");
+        }
+
+        // Verify custom troplev_layer_depth_m alters mode=3 level selection cleanly
+        let p_depth = [10_000.0, 12_000.0, 14_000.0, 16_000.0, 20_000.0, 30_000.0];
+        let t_depth = [215.0, 210.0, 208.0, 212.0, 224.0, 248.0];
+        let q_depth = [1.0e-6, 1.0e-6, 4.0e-6, 4.0e-6, 2.0e-5, 1.0e-4];
+        let mut deep_cfg = def;
+        deep_cfg.troplev_layer_depth_m = 2_000.0;
+        let r3_default = diagnose_tropopause_pressure_with_config(
+            &t_depth,
+            Some(&q_depth),
+            &p_depth,
+            None,
+            1,
+            6,
+            true,
+            3,
+            None,
+            &def,
+        )
+        .unwrap();
+        let r3_deep = diagnose_tropopause_pressure_with_config(
+            &t_depth,
+            Some(&q_depth),
+            &p_depth,
+            None,
+            1,
+            6,
+            true,
+            3,
+            None,
+            &deep_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            r3_default.level_index[0],
+            troplev_cy50r1_naive_ref(3, &t_depth, Some(&q_depth), &p_depth, &def) as i32
+        );
+        assert_eq!(
+            r3_deep.level_index[0],
+            troplev_cy50r1_naive_ref(3, &t_depth, Some(&q_depth), &p_depth, &deep_cfg) as i32
+        );
+        assert_ne!(r3_default.level_index[0], r3_deep.level_index[0]);
+
+        // Verify mode=3 & mode=4 PK > p_max fallback when no tropopause criterion hits
+        let p_hi = [55_000.0, 70_000.0, 85_000.0, 100_000.0];
+        let t_hi = [255.0, 270.0, 285.0, 300.0];
+        let q_hi = [1.0e-7; 4];
+        for mode in [3_u8, 4_u8] {
+            let r_hi = diagnose_tropopause_pressure_with_config(
+                &t_hi,
+                Some(&q_hi),
+                &p_hi,
+                None,
+                1,
+                4,
+                true,
+                mode,
+                None,
+                &def,
+            )
+            .unwrap();
+            assert_eq!(
+                r_hi.level_index[0], 0,
+                "p > p_max at jlev=1 => KLTROP=0 (mode={mode})"
+            );
+            assert_eq!(r_hi.pressure[0], p_hi[0]);
         }
     }
 }

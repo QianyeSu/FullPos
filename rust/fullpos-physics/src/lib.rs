@@ -5,6 +5,7 @@
 pub mod aerosol;
 pub mod clouds_fog;
 pub mod convection;
+pub mod eddy_diffusivity;
 pub mod execution;
 pub mod gravity_wave;
 pub mod moist_thermo;
@@ -53,6 +54,7 @@ mod tests {
                 "aerosol",
                 "convection",
                 "gravity_wave",
+                "eddy_diffusivity",
             ]
         );
     }

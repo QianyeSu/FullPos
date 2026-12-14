@@ -1458,7 +1458,7 @@ fn seapre_level_search<'py>(
     }
 }
 
-const TROPOPAUSE_CONFIG_FIELDS: [&str; 9] = [
+const TROPOPAUSE_CONFIG_FIELDS: [&str; 10] = [
     "wmo_lapse_rate",
     "wmo_p_min_pa",
     "wmo_p_max_pa",
@@ -1468,6 +1468,7 @@ const TROPOPAUSE_CONFIG_FIELDS: [&str; 9] = [
     "troplev_p_max_pa",
     "troplev_q_min",
     "troplev_q_lower",
+    "troplev_layer_depth_m",
 ];
 
 #[inline]
@@ -1518,6 +1519,14 @@ pub(crate) fn tropopause_config_from_opt(
             "troplev_q_lower" => {
                 set_opt_f64(&mut cfg.troplev_q_lower, def.troplev_q_lower, &v, &k)?;
             }
+            "troplev_layer_depth_m" => {
+                set_opt_f64(
+                    &mut cfg.troplev_layer_depth_m,
+                    def.troplev_layer_depth_m,
+                    &v,
+                    &k,
+                )?;
+            }
             _ => {
                 return Err(unknown_key_err(
                     "TropopauseConfig",
@@ -1565,7 +1574,7 @@ fn cape_bounds_from_opt(
     Ok(bounds)
 }
 
-/// Diagnose tropopause (`mode=0` OpenIFS `TROPLEV` thermal, `mode=1` `TROPLEV` humidity, `mode=2` WMO 2 K/km).
+/// Diagnose tropopause (`mode=0` OpenIFS `TROPLEV` thermal, `mode=1` `TROPLEV` humidity, `mode=2` WMO 2 K/km, `mode=3` `TROPLEV` layer lower boundary, `mode=4` `TROPLEV` discrete WMO).
 ///
 /// Returns `(level_index [int32], pressure, temperature, geopotential_or_None)`.
 #[pyfunction]

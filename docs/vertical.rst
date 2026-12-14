@@ -241,9 +241,13 @@ Phase 4A — Thermodynamic & Severe-Weather Diagnostics (``TROPLEV``, ``PPVVEL``
 All Phase 4A vertical diagnostics run in 256-column cache-resident tiles with
 native ``f32``/``f64`` support, GIL release, and Rayon parallelism:
 
-* **``diagnose_tropopause``** (PyO3 ``diagnose_tropopause_pressure``): WMO
-  thermal tropopause (``TROPLEV``) returning pressure, temperature, and
-  optional geopotential/height, plus optional dynamical PV tropopause.
+* **``diagnose_tropopause``** (PyO3 ``diagnose_tropopause_pressure``): OpenIFS
+  CY50R1 ``TROPLEV`` (``KTROPTYPE=1`` stability ``"troplev"``,
+  ``KTROPTYPE=2`` humidity ``"humidity"``, ``KTROPTYPE=3`` tropopause layer
+  lower boundary ``"tropopause_layer"`` with ``troplev_layer_depth_m = 600 m``,
+  ``KTROPTYPE=4`` discrete WMO ``"troplev_wmo"``) and continuous WMO (1957)
+  ``"wmo"`` returning pressure, temperature, and optional geopotential/height,
+  plus optional dynamical PV tropopause.
 * **``diagnose_vertical_velocity``** (PyO3 ``pressure_ppvvel``,
   ``column_pressure_ppvvel``, ``convert_vertical_velocity``): OpenIFS ``PPVVEL``
   pressure vertical velocity interpolation and hydrostatic
@@ -571,6 +575,11 @@ per-point heap allocations, periodic longitude wrapping, and across-pole
   12-point cubic Lagrange, and 8-point 3D limiter.
 * **``method="weno"``** (OpenIFS ``LAITRI_WENO``): 56-point 3D WENO
   (``NEDER=1``, ``alpha=2.0``) with ``KQM=2`` monotonicity safeguard.
+* **``apply_qm_limiter`` & ``conserve_vertical`` (CY50R1 ``LAQMLIMITER``)**:
+  standalone Bermejo–Staniforth quasi-monotone limiter :func:`~fullpos.apply_qm_limiter`
+  and ``conserve_vertical=True`` / ``vetah=`` options on ``interpolate_3d_points``
+  and ``sample_trajectories`` perform top-down vertical ILMC excess/deficit
+  redistribution (``LDQM3DCONS``) over ``YDVETA%VETAH`` half-level coordinates.
 * **Coordinates & Dataset Sharing**: supports regular lat-lon (``LL*``) and
   regular/reduced Gaussian (``F*`` / ``N*`` / ``O*``) grids, ascending or
   descending pressure levels (linear-``p`` or ``log_p=True`` via

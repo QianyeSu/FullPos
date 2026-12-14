@@ -1,4 +1,4 @@
-"""Pure-Rust OpenIFS CY49R1 cloud overlap, cloud base/levels, precip type, visibility, and sea-fog diagnostics."""
+"""Pure-Rust OpenIFS CY49R1/CY50R1 cloud overlap, cloud base/levels, precip type, visibility, sea-fog, and aviation icing diagnostics."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
-from .._resource_budget import ResourceBudget
+from .._resource_budget import ResourceBudget, resource_budget
 from .._vertical._stream_dispatch import detect_vertical_dim, slice_aligned
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from .._xarray_compat import is_dataarray, is_dataset
@@ -39,10 +39,12 @@ from .pbl import (
 if TYPE_CHECKING:
     from .._fullpos_rs import (
         CloudFogConstants as CloudFogConstants,
+        IcingConstants as IcingConstants,
         VisibilityThresholds as VisibilityThresholds,
     )
 
 CloudFogConstantsLike = Union["CloudFogConstants", "VisibilityThresholds", Mapping[str, float], None]
+IcingConstantsLike = Union["IcingConstants", Mapping[str, float], None]
 VisibilityThresholdsLike = Union["VisibilityThresholds", Mapping[str, float], None]
 
 __all__ = [
@@ -54,12 +56,16 @@ __all__ = [
     "VISIBILITY_REGIME_CODES",
     "CloudFogConstants",
     "CloudFogConstantsLike",
+    "IcingConstants",
+    "IcingConstantsLike",
     "VisibilityThresholds",
     "VisibilityThresholdsLike",
     "coerce_cloud_fog_constants",
+    "coerce_icing_constants",
     "coerce_visibility_thresholds",
     "diagnose_cloud_base_and_levels",
     "diagnose_cloud_cover",
+    "diagnose_icing",
     "diagnose_precip_type",
     "diagnose_sea_fog",
     "diagnose_visibility",
@@ -163,6 +169,7 @@ _CLOUD_FOG_ATTRS: dict[str, dict[str, str]] = {
     "t_td_sfc_k": {"units": "K", "long_name": "Surface dewpoint depression"},
     "t_sfc_minus_sst_k": {"units": "K", "long_name": "Air-sea surface temperature contrast"},
     "sea_fog_regime": {"units": "1", "long_name": "Coupled 4-layer marine sea-fog regime code"},
+    "icing_index": {"units": "%", "long_name": "Aviation icing index"},
 }
 
 _OVERLAP_ALIASES: dict[str, str] = {
@@ -210,11 +217,18 @@ _VIS_ALG_ALIASES: dict[str, str] = {
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("CloudFogConstants", "VisibilityThresholds"):
+    if name in ("CloudFogConstants", "IcingConstants", "VisibilityThresholds"):
         val = load_native_fn(name)
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def coerce_icing_constants(
+    icing_constants: IcingConstantsLike,
+) -> IcingConstants | None:
+    """Normalize ``icing_constants`` to a validated :class:`IcingConstants` or ``None``."""
+    return _coerce_domain_constants(icing_constants, "IcingConstants", "icing_constants")
 
 
 def coerce_visibility_thresholds(
@@ -970,6 +984,52 @@ def diagnose_sea_fog(
     return _apply_cf_attrs(res)
 
 
+def diagnose_icing(
+    temperature: Any,
+    relative_humidity: Any,
+    *,
+    rh_in_percent: bool = False,
+    icing_constants: IcingConstantsLike = None,
+    chunks: Any = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: ResourceBudget | None = None,
+) -> Any:
+    """Diagnose OpenIFS CY50R1 ``FPICING`` aviation icing index (``[0, 100]`` %)."""
+    eff_rh_pct = bool(rh_in_percent)
+    resolved_icing = coerce_icing_constants(icing_constants)
+    eff_budget = (
+        resource_budget(budget, max_mem=max_mem).budget
+        if (budget is not None or max_mem is not None)
+        else None
+    )
+    native_fn = load_native_fn("physics_diagnose_icing")
+    prim, extras = _prepare_pointwise_inputs(temperature, (relative_humidity,))
+    return run_pointwise_slabbed(
+        prim,
+        extra_inputs=extras,
+        kernel=lambda t_arr, rh_arr: native_fn(
+            t_arr,
+            rh_arr,
+            rh_in_percent=eff_rh_pct,
+            icing_constants=resolved_icing,
+        ),
+        operator="diagnose_icing",
+        history_op=_append_domain_history(
+            f"fullpos diagnose_icing(rh_in_percent={eff_rh_pct})",
+            "icing_constants",
+            resolved_icing,
+        ),
+        chunks=chunks,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=eff_budget,
+        extra_attrs=_CLOUD_FOG_ATTRS["icing_index"],
+        output_names=("icing_index",),
+    )
+
+
 class _CloudsFogDataArrayMixin:
     """Clouds, precipitation type, visibility, and sea-fog ``.fp`` methods for ``xarray.DataArray``."""
 
@@ -1235,6 +1295,32 @@ class _CloudsFogDataArrayMixin:
             constants=constants,
             moist_constants=moist_constants,
             cloud_fog_constants=cloud_fog_constants,
+            max_mem=max_mem,
+            clamp_low_ram=clamp_low_ram,
+            num_threads=num_threads,
+            keep_attrs=keep_attrs,
+        )
+
+    def diagnose_icing(
+        self,
+        relative_humidity: Any,
+        *,
+        rh_in_percent: bool = False,
+        icing_constants: IcingConstantsLike = None,
+        chunks: Any = None,
+        max_mem: int | float | str | None = None,
+        clamp_low_ram: bool | None = None,
+        num_threads: int | None = None,
+        keep_attrs: bool = True,
+    ) -> Any:
+        """Diagnose OpenIFS CY50R1 ``FPICING`` aviation icing index via :func:`fullpos.physics.diagnose_icing`."""
+        return self._call_physics(
+            "diagnose_icing",
+            self._obj,
+            relative_humidity,
+            rh_in_percent=rh_in_percent,
+            icing_constants=icing_constants,
+            chunks=chunks,
             max_mem=max_mem,
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
@@ -1534,6 +1620,37 @@ class _CloudsFogDatasetMixin:
             constants=constants,
             moist_constants=moist_constants,
             cloud_fog_constants=cloud_fog_constants,
+            max_mem=max_mem,
+            clamp_low_ram=clamp_low_ram,
+            num_threads=num_threads,
+            keep_attrs=keep_attrs,
+        )
+
+    def diagnose_icing(
+        self,
+        *,
+        temperature: Any = None,
+        relative_humidity: Any = None,
+        rh_in_percent: bool = False,
+        icing_constants: IcingConstantsLike = None,
+        chunks: Any = None,
+        max_mem: int | float | str | None = None,
+        clamp_low_ram: bool | None = None,
+        num_threads: int | None = None,
+        keep_attrs: bool = True,
+    ) -> Any:
+        """Diagnose OpenIFS CY50R1 ``FPICING`` aviation icing index from variables in this ``Dataset``."""
+        t_da, rh_da = self._resolve_ds((
+            (temperature, ("t", "temperature", "temp"), "temperature"),
+            (relative_humidity, ("rh", "r", "relative_humidity", "hur"), "relative_humidity"),
+        ))
+        return self._call_physics(
+            "diagnose_icing",
+            t_da,
+            rh_da,
+            rh_in_percent=rh_in_percent,
+            icing_constants=icing_constants,
+            chunks=chunks,
             max_mem=max_mem,
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,

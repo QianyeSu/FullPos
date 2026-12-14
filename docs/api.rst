@@ -165,6 +165,7 @@ Common imports:
        vertical_interpolate,
        interpolate_3d_points,
        sample_trajectories,
+       apply_qm_limiter,
        # Additional top-level exports across grids, interpolation, filters, spectral, surface, vertical, and budgets
        resolve_slab_chunk_size,
        StretchedSpectralFilter,
@@ -392,10 +393,11 @@ Arakawa-C Staggered Ocean Grid
 Atmospheric Physics
 -------------------
 
-See :doc:`physics` for the user guide across all seven OpenIFS CY49R1 physics
-submodules (``moist_thermo``, ``surface_layer``, ``pbl``, ``clouds_fog``,
-``aerosol``, ``convection``, and ``gravity_wave``), runtime-configurable
-domain constants, and the marine sea-fog and visibility workflow.
+See :doc:`physics` for the user guide across all eight OpenIFS CY49R1/CY50R1
+physics submodules (``moist_thermo``, ``surface_layer``, ``pbl``,
+``clouds_fog``, ``aerosol``, ``convection``, ``gravity_wave``, and
+``eddy_diffusivity``), runtime-configurable domain constants, and the marine
+sea-fog, aviation icing, and turbulent eddy diffusivity workflows.
 
 Common imports:
 
@@ -408,6 +410,8 @@ Common imports:
        SurfaceLayerConstants,
        PblConstants,
        CloudFogConstants,
+       IcingConstants,
+       IcingConstantsLike,
        VisibilityThresholds,
        AerosolConstants,
        CamsHygroscopicExtinction,
@@ -417,6 +421,10 @@ Common imports:
        GravityWaveConstants,
        GravityWaveConfig,
        GwdLevels,
+       LowLevelEdrConfig,
+       LowLevelEdrConfigLike,
+       EddyDiffusivityConstants,
+       EddyDiffusivityConstantsLike,
        HybridDynamicsConstants,
        StreamingColumnTracerAccumulator,
        AERO_SPECIES_NAMES,
@@ -456,6 +464,9 @@ Common imports:
        diagnose_visibility,
        diagnose_visibility_with_aerosol_model,
        diagnose_sea_fog,
+       diagnose_icing,
+       diagnose_low_level_edr,
+       diagnose_eddy_diffusivity,
        diagnose_sea_salt_emission,
        diagnose_dust_emission_potential,
        diagnose_aerosol_optics_550nm,

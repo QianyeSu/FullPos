@@ -7,10 +7,11 @@ use fullpos_core::streaming::StreamingAccumulator;
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::clouds_fog::{
     diagnose_cloud_base_and_levels_batch_with_constants, diagnose_cloud_cover_batch_with_constants,
-    diagnose_precip_type_batch_with_constants, diagnose_sea_fog_batch_with_constants,
-    diagnose_visibility_batch_with_constants,
+    diagnose_icing_batch_with_constants, diagnose_precip_type_batch_with_constants,
+    diagnose_sea_fog_batch_with_constants, diagnose_visibility_batch_with_constants,
     diagnose_visibility_with_concrete_aerosol_model_batch_with_constants,
-    CloudFogConstants as RustCloudFogConstants, CloudOverlapScheme, DecorrLatMode, SeaFogBatch,
+    CloudFogConstants as RustCloudFogConstants, CloudOverlapScheme, DecorrLatMode,
+    IcingConstants as RustIcingConstants, SeaFogBatch,
     StreamingCloudBaseAccumulator as RsStreamingCloudBaseAccumulator,
     StreamingCloudCoverAccumulator as RsStreamingCloudCoverAccumulator,
     StreamingSeaFogAccumulator as RsStreamingSeaFogAccumulator, VisibilityAlgorithm,
@@ -81,6 +82,34 @@ define_py_constants!(
         fog_t_td_max_k,
         fog_sst_inversion_k,
         lifted_stratus_max_base_m
+    ]
+);
+
+define_py_constants!(
+    IcingConstants,
+    RustIcingConstants,
+    parse_icing_constants_mapping,
+    extract_icing_constants,
+    "Immutable, validated OpenIFS CY50R1 `FPICING` aviation icing index constants.",
+    [
+        t_zero_c_k,
+        t1_c,
+        t2_c,
+        t3_c,
+        t4_c,
+        rh_min_pct,
+        eps_c,
+        alpha1,
+        alpha2,
+        alpha3,
+        beta1,
+        beta2,
+        beta3,
+        gamma1,
+        gamma2,
+        gamma3,
+        max_raw_index,
+        output_scale
     ]
 );
 
@@ -1589,8 +1618,52 @@ fn physics_diagnose_sea_fog<'py>(
     )
 }
 
+#[inline(never)]
+fn run_icing_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    temperature: &Bound<'py, PyAny>,
+    relative_humidity: &Bound<'py, PyAny>,
+    rh_in_percent: bool,
+    ic: Option<RustIcingConstants>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (shape, bufs) = borrow_req_typed::<T>(
+        py,
+        &[
+            ("temperature", temperature),
+            ("relative_humidity", relative_humidity),
+        ],
+    )?;
+    let s = slices_of(&bufs);
+    let out = detach_scoped(py, || {
+        diagnose_icing_batch_with_constants(s[0], s[1], rh_in_percent, ic.as_ref())
+    })
+    .map_err(error_to_py)?;
+    into_pyarray_dyn(py, out, &shape)
+}
+
+/// Diagnose OpenIFS CY50R1 `FPICING` aviation icing index (`[0, 100]`).
+#[pyfunction]
+#[pyo3(signature = (temperature, relative_humidity, rh_in_percent=false, icing_constants=None))]
+#[inline(never)]
+fn physics_diagnose_icing<'py>(
+    py: Python<'py>,
+    temperature: &Bound<'py, PyAny>,
+    relative_humidity: &Bound<'py, PyAny>,
+    rh_in_percent: bool,
+    icing_constants: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let ic = extract_icing_constants(py, icing_constants)?;
+    let use_f32 = all_f32(py, &[temperature, relative_humidity], &[]);
+    dispatch_f32_f64!(
+        use_f32,
+        run_icing_typed,
+        (py, temperature, relative_humidity, rh_in_percent, ic)
+    )
+}
+
 pub(crate) fn register_physics_clouds_fog(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CloudFogConstants>()?;
+    m.add_class::<IcingConstants>()?;
     m.add_class::<VisibilityThresholds>()?;
     m.add_class::<StreamingCloudCoverAccumulator>()?;
     m.add_class::<StreamingCloudBaseLevelsAccumulator>()?;
@@ -1604,5 +1677,6 @@ pub(crate) fn register_physics_clouds_fog(m: &Bound<'_, PyModule>) -> PyResult<(
         m
     )?)?;
     m.add_function(wrap_pyfunction!(physics_diagnose_sea_fog, m)?)?;
+    m.add_function(wrap_pyfunction!(physics_diagnose_icing, m)?)?;
     Ok(())
 }

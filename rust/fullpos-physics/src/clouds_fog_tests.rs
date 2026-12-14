@@ -682,3 +682,177 @@ fn custom_cloud_fog_constants_contrast_and_inversion_crossing() {
     // Second 0C crossing is between k=2 (3000 m, 276 K) and k=1 (5500 m, 265 K)
     assert!(cb.zero_deg_level_m[0] > 3000.0 && cb.zero_deg_level_m[0] < 5500.0);
 }
+
+#[test]
+fn fpicing_constants_validation_and_defaults() {
+    let def = IcingConstants::default();
+    assert!(def.is_default());
+    assert!(def.validate().is_ok());
+    assert_eq!(def.t_zero_c_k, 273.15);
+    assert_eq!(def.t1_c, 0.0);
+    assert_eq!(def.t2_c, -5.0);
+    assert_eq!(def.t3_c, -15.0);
+    assert_eq!(def.t4_c, -21.0);
+    assert_eq!(def.rh_min_pct, 80.0);
+    assert_eq!(def.eps_c, 1.0e-6);
+    assert_eq!(def.max_raw_index, 10.0);
+    assert_eq!(def.output_scale, 10.0);
+
+    let modified = IcingConstants {
+        rh_min_pct: 75.0,
+        ..def
+    };
+    assert!(!modified.is_default());
+    assert!(modified.validate().is_ok());
+
+    for invalid in [
+        IcingConstants {
+            t_zero_c_k: 0.0,
+            ..def
+        },
+        IcingConstants {
+            t_zero_c_k: f64::NAN,
+            ..def
+        },
+        IcingConstants {
+            t1_c: -5.0,
+            t2_c: -5.0,
+            ..def
+        },
+        IcingConstants {
+            t2_c: -16.0,
+            t3_c: -15.0,
+            ..def
+        },
+        IcingConstants {
+            t3_c: -22.0,
+            t4_c: -21.0,
+            ..def
+        },
+        IcingConstants {
+            eps_c: -1.0e-9,
+            ..def
+        },
+        IcingConstants {
+            max_raw_index: 0.0,
+            ..def
+        },
+        IcingConstants {
+            output_scale: -1.0,
+            ..def
+        },
+        IcingConstants {
+            gamma1: f64::INFINITY,
+            ..def
+        },
+    ] {
+        assert!(invalid.validate().is_err());
+    }
+}
+
+#[test]
+fn fpicing_three_bands_boundaries_rh_percent_nan_and_custom() {
+    let c = IcingConstants::default();
+
+    // All 3 temperature bands (interior points, rh in fraction [0, 1])
+    assert!((icing_index_point_with(270.65, 0.90, false, &c) - 50.0).abs() < 1e-12); // -2.5 C, RH 90%
+    assert!((icing_index_point_with(263.15, 0.90, false, &c) - 50.0).abs() < 1e-12); // -10 C, RH 90%
+    assert!((icing_index_point_with(255.15, 1.00, false, &c) - 40.0).abs() < 1e-12); // -18 C, RH 100%
+
+    // Exact boundaries: 0 C, -5 C, -5 - 1e-6 C, -15 C, -21 C, RH=80%
+    assert!((icing_index_point_with(273.15, 1.00, false, &c) - 80.0).abs() < 1e-12); // 0 C
+    assert_eq!(
+        icing_index_point_with(273.15 + 1.0e-6, 1.00, false, &c),
+        0.0
+    ); // > 0 C
+    assert!((icing_index_point_with(268.15, 0.90, false, &c) - 60.0).abs() < 1e-12); // -5 C (band 1)
+    assert_eq!(
+        icing_index_point_with(268.15 - 0.5e-6, 0.90, false, &c),
+        0.0
+    ); // inside eps_c guard gap
+       // At -5 - 1e-6 C (accounting for 273.15 f64 representation via next_down and small t_zero_c_k)
+    let t_b2_edge = (273.15_f64 - 5.0 - 1.0e-6).next_down();
+    assert!((icing_index_point_with(t_b2_edge, 0.90, false, &c) - 60.0).abs() < 1e-4);
+    let exact_edge_c = IcingConstants {
+        t_zero_c_k: 1.0e-12,
+        ..c
+    };
+    let t_exact_b2 = 1.0e-12 - 5.0 - 1.0e-6;
+    assert!((icing_index_point_with(t_exact_b2, 0.90, false, &exact_edge_c) - 60.0).abs() < 1e-4);
+
+    assert!((icing_index_point_with(258.15, 1.00, false, &c) - 80.0).abs() < 1e-12); // -15 C (band 2)
+    let t_b3_edge = (273.15_f64 - 15.0 - 1.0e-6).next_down();
+    assert!((icing_index_point_with(t_b3_edge, 1.00, false, &c) - 80.0).abs() < 1e-3);
+    assert!((icing_index_point_with(273.15 - 21.0, 1.05, false, &c) - 40.0).abs() < 1e-12); // -21 C (band 3)
+    assert_eq!(icing_index_point_with(273.15 - 21.1, 1.05, false, &c), 0.0); // < -21 C
+
+    // Exact RH=80% boundary and sub-threshold cutoff
+    assert!((icing_index_point_with(268.15, 0.80, false, &c) - 20.0).abs() < 1e-12);
+    assert!((icing_index_point_with(268.15, 80.0, true, &c) - 20.0).abs() < 1e-12);
+    assert_eq!(icing_index_point_with(268.15, 79.9999, true, &c), 0.0);
+
+    // Clamping to [0, 100]
+    assert_eq!(icing_index_point_with(268.15, 1.10, false, &c), 100.0);
+    assert_eq!(icing_index_point_with(253.15, 0.80, false, &c), 0.0);
+
+    // Non-finite inputs propagate as NaN
+    assert!(icing_index_point_with(f64::NAN, 0.90, false, &c).is_nan());
+    assert!(icing_index_point_with(268.15, f64::NAN, false, &c).is_nan());
+    assert!(icing_index_point_with(f64::INFINITY, 0.90, false, &c).is_nan());
+    assert!(icing_index_point_with(268.15, f64::NEG_INFINITY, true, &c).is_nan());
+
+    // Batch API: rh_in_percent parity, NaN propagation, and tiled parallel consistency
+    let n = PAR_WORK_THRESHOLD + 64;
+    let mut temps = vec![268.15_f64; n];
+    let mut rhs_frac = vec![0.90_f64; n];
+    temps[1] = 263.15;
+    temps[2] = 255.15;
+    rhs_frac[2] = 1.00;
+    temps[3] = f64::NAN;
+    let rhs_pct: Vec<f64> = rhs_frac.iter().map(|&r| r * 100.0).collect();
+
+    let out_frac = diagnose_icing_batch_with_constants(&temps, &rhs_frac, false, None).unwrap();
+    let out_pct = diagnose_icing_batch_with_constants(&temps, &rhs_pct, true, None).unwrap();
+    assert_eq!(out_frac.len(), n);
+    assert!((out_frac[0] - 60.0).abs() < 1e-12);
+    assert!((out_frac[1] - 50.0).abs() < 1e-12);
+    assert!((out_frac[2] - 40.0).abs() < 1e-12);
+    assert!(out_frac[3].is_nan());
+    assert!((out_frac[n - 1] - 60.0).abs() < 1e-12);
+    for (a, b) in out_frac.iter().zip(out_pct.iter()) {
+        assert!((a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-12);
+    }
+
+    // f32 batch & length mismatch
+    let temps_f32 = vec![268.15_f32, 263.15_f32];
+    let rhs_f32 = vec![0.90_f32, 0.90_f32];
+    let out_f32 = diagnose_icing_batch_with_constants(&temps_f32, &rhs_f32, false, None).unwrap();
+    assert!((out_f32[0] - 60.0_f32).abs() < 1e-3);
+    assert!((out_f32[1] - 50.0_f32).abs() < 1e-3);
+    assert!(diagnose_icing_batch_with_constants(&temps_f32, &rhs_f32[..1], false, None).is_err());
+
+    // Custom IcingConstants
+    let custom = IcingConstants {
+        rh_min_pct: 70.0,
+        eps_c: 0.0,
+        max_raw_index: 5.0,
+        output_scale: 20.0,
+        ..c
+    };
+    let custom_out =
+        diagnose_icing_batch_with_constants(&[268.15, 270.65], &[0.90, 0.75], false, Some(&custom))
+            .unwrap();
+    // At -5 C, 90%: raw=6.0 -> clamped to max_raw_index=5.0 -> * 20.0 = 100.0
+    assert!((custom_out[0] - 100.0).abs() < 1e-12);
+    // At -2.5 C, 75%: raw = -0.4*(-2.5) + 0.4*75 - 32 = 1 + 30 - 32 = -1.0 -> clamped to 0.0
+    assert_eq!(custom_out[1], 0.0);
+
+    // Invalid custom IcingConstants rejected
+    let invalid = IcingConstants {
+        max_raw_index: -1.0,
+        ..c
+    };
+    assert!(
+        diagnose_icing_batch_with_constants(&[268.15], &[0.90], false, Some(&invalid)).is_err()
+    );
+}

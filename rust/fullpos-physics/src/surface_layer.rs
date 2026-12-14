@@ -579,14 +579,24 @@ pub struct MoninObukhovState {
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-fn phi_m_stable_raw(zeta: f64, rcheta: f64) -> f64 {
+pub(crate) fn phi_m_stable_raw(zeta: f64, rcheta: f64) -> f64 {
     1.0 + rcheta * zeta
 }
 
 #[inline(always)]
-fn phi_h_stable_raw(zeta: f64, rchetb: f64) -> f64 {
+pub(crate) fn phi_h_stable_raw(zeta: f64, rchetb: f64) -> f64 {
     let t = 1.0 + rchetb * zeta;
     t * t
+}
+
+#[inline(always)]
+pub(crate) fn phi_m_unstable_raw(zeta: f64, rcdhalf: f64) -> f64 {
+    1.0 / (1.0 - rcdhalf * zeta).sqrt().sqrt()
+}
+
+#[inline(always)]
+pub(crate) fn phi_h_unstable_raw(zeta: f64, rcdhalf: f64) -> f64 {
+    1.0 / (1.0 - rcdhalf * zeta).sqrt()
 }
 
 #[inline(always)]
