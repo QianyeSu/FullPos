@@ -49,6 +49,14 @@ def _has_downdraft_native() -> bool:
     )
 
 
+def _has_tactic_native() -> bool:
+    try:
+        from fullpos.physics import DUST_EMISSION_SCHEMES, SEA_SALT_SCHEMES
+    except ImportError:
+        return False
+    return "tactic" in SEA_SALT_SCHEMES and "tactic" in DUST_EMISSION_SCHEMES
+
+
 @functools.lru_cache(maxsize=None)
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(PHYSICS_FIXTURE_PATH)["cases"]
@@ -366,3 +374,58 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
     np.testing.assert_array_equal(up["klab"], np.asarray(cup_gold["klab"], dtype=np.uint8))
     np.testing.assert_array_equal(up["ldcum"], np.asarray(cup_gold["ldcum"], dtype=bool))
     np.testing.assert_array_equal(up["ldsc"], np.asarray(cup_gold["ldsc"], dtype=bool))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["f64", "f32"])
+def test_tactic_cy50r1_golden_parity(dtype: Any) -> None:
+    if not _has_tactic_native():
+        pytest.skip("native extension does not expose CY50R1 TACTIC schemes")
+    from fullpos.physics import diagnose_dust_emission_potential, diagnose_sea_salt_emission
+
+    tactic = _load_cases()["tactic"]
+    dt = np.dtype(dtype)
+    rtol, atol = (1e-11, 1e-16) if dt == np.float64 else (1e-5, 1e-16)
+
+    ss = tactic["ssalt"]
+    for scheme, label in (("tactic", "sst_dry"), ("tactic_nosst", "no_sst_dry")):
+        got_ss = diagnose_sea_salt_emission(
+            _arr(ss["pwind"], dt),
+            _arr(ss["plsm"], dt),
+            _arr(ss["pclk"], dt),
+            _arr(ss["pci"], dt),
+            _arr(ss["psst"], dt),
+            _arr(ss["prh"], dt),
+            scheme=scheme,
+        )
+        assert got_ss.dtype == dt
+        np.testing.assert_allclose(
+            got_ss,
+            _arr(ss["golden"][label], np.dtype(np.float64)),
+            rtol=rtol,
+            atol=atol,
+            err_msg=f"tactic.{label}",
+        )
+
+    du = tactic["dust"]
+    pfrti = _arr(du["pfrti"], dt)
+    got_du = diagnose_dust_emission_potential(
+        np.zeros_like(_arr(du["pwind"], dt)),
+        _arr(du["pwind"], dt),
+        pfrti[7],
+        _arr(du["paerscc"], dt),
+        _arr(du["pws1"], dt),
+        _arr(du["psns"], dt),
+        _arr(du["pz0m"], dt),
+        _arr(du["prhos"], dt),
+        sand_frac=_arr(du["paerdep"], dt),
+        lsm=_arr(du["plsm"], dt),
+        scheme="tactic",
+    )
+    assert got_du.dtype == dt
+    np.testing.assert_allclose(
+        got_du,
+        _arr(du["golden"]["nddust2"], np.dtype(np.float64)),
+        rtol=rtol,
+        atol=atol,
+        err_msg="tactic.nddust2",
+    )

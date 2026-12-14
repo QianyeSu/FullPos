@@ -831,9 +831,10 @@ def _build_tactic_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
     ssalt_gold: dict[str, list[list[float]]] = {}
     for ldsst, rh80, label in (
+        (0, 0, "no_sst_dry"),
         (0, 1, "no_sst_rh80"),
-        (1, 1, "sst_rh80"),
         (1, 0, "sst_dry"),
+        (1, 1, "sst_rh80"),
     ):
         pflxss = _f64(np.zeros((3, ncol_ss)))
         lib.cy50r1_aer_ssalt_tactic_c(
@@ -850,9 +851,9 @@ def _build_tactic_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     pfrti = _f64(pfrti)
     plsm_dd = _f64([1.0, 1.0, 1.0, 1.0, 0.0])
     psns = _f64([0.0, 0.0, 0.05, 0.0, 0.0])
-    # Sand (%) and Clay (%)
-    paerdep = _f64([85.0, 40.0, 15.0, 50.0, 80.0])
-    paerscc = _f64([5.0, 32.0, 45.0, 15.0, 10.0])
+    # Sand and Clay fractions [0, 1] matching OpenIFS CY50R1 AER_DUST_TACTIC
+    paerdep = _f64([0.85, 0.40, 0.15, 0.50, 0.80])
+    paerscc = _f64([0.05, 0.32, 0.45, 0.15, 0.10])
     pz0m = _f64([0.001, 0.005, 0.015, 0.002, 0.001])
     pwind_dd = _f64([14.0, 12.0, 9.5, 4.0, 16.0])
     prhos = _f64([1.18, 1.20, 1.22, 1.21, 1.20])

@@ -302,9 +302,11 @@ Submodule Overview
 
 * :func:`~fullpos.physics.diagnose_sea_salt_emission`: 3-bin (``ss1``, ``ss2``,
   ``ss3``) marine sea-salt emission flux ``[kg m-2 s-1]`` across
-  ``SEA_SALT_SCHEMES`` (``"gong"``, ``"grythe2014"``, ``"albert2016"``).
+  ``SEA_SALT_SCHEMES`` (``"gong"``, ``"grythe2014"``, ``"albert2016"``,
+  ``"tactic"``, ``"tactic_nosst"``).
 * :func:`~fullpos.physics.diagnose_dust_emission_potential`: 3-bin (``dd1``,
-  ``dd2``, ``dd3``) dust saltation emission potential ``[kg m-2 s-1]``.
+  ``dd2``, ``dd3``) dust saltation emission potential ``[kg m-2 s-1]`` across
+  ``DUST_EMISSION_SCHEMES`` (``"cy49r1"``, ``"tactic"``).
 * :func:`~fullpos.physics.diagnose_aerosol_optics_550nm`: ``AER_RAD`` 550 nm
   hygroscopic optical diagnostics across the 11 CAMS species
   (``AERO_SPECIES_NAMES``) and 12 RH lookup bins (``RRHTAB``), returning
@@ -549,11 +551,18 @@ building blocks:
     ``DIAG_CLOUDS`` (:func:`diagnose_cloud_base_and_levels`,
     :func:`diagnose_precip_type`), and CY50R1 ``FPICING``
     (:func:`diagnose_icing`).
-  * ``aerosol``: ``AER_SSALT`` / ``AER_SSALT_GRYTHE`` / ``AER_SSALT_ALBERT``
-    (:func:`diagnose_sea_salt_emission`) and ``AER_RAD``
-    (:func:`diagnose_aerosol_optics_550nm`).
+  * ``aerosol``: ``AER_SSALT`` / ``AER_SSALT_GRYTHE`` / ``AER_SSALT_ALBERT`` /
+    CY50R1 ``AER_SSALT_TACTIC`` (:func:`diagnose_sea_salt_emission`),
+    CY50R1 ``AER_DUST_TACTIC`` (:func:`diagnose_dust_emission_potential`), and
+    ``AER_RAD`` (:func:`diagnose_aerosol_optics_550nm`).
+  * ``radiation_microphysics``: CY50R1 ``COS_SZA`` (:func:`diagnose_cos_sza`),
+    ``LIQUID_EFFECTIVE_RADIUS`` (:func:`diagnose_liquid_effective_radius`),
+    ``ICE_EFFECTIVE_RADIUS`` (:func:`diagnose_ice_effective_radius`),
+    ``AER_CLD`` (:func:`diagnose_cdnc_activation`), and ``AER_CLCLD``
+    (:func:`diagnose_cdnc_activation_climatology`).
   * ``convection``: ``CUANCAPE2``, ``CUININ``, ``CUBASEN``, ``VDFHGHTN`` EDMF,
-    ``CUASCN``, ``CUCCDIA``, ``CULIGHT`` (all 8 modes), and ``CULINOX``.
+    ``CUASCN``, ``CUCCDIA``, CY50R1 ``CUDLFSN``, ``CUDDRAFN``, ``CUPDRA``,
+    ``CULIGHT`` (all 8 modes), and ``CULINOX``.
   * ``gravity_wave``: ``SUGWD`` / ``GWSETUP``, ``GWPROFIL``, ``GWDRAG``,
     ``GWDRAG_WMS``, and ``GWDRAG_WMSS``.
   * ``eddy_diffusivity``: CY50R1 ``FPEDRD_LL``
