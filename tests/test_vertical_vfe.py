@@ -404,3 +404,178 @@ def test_vfe_error_handling() -> None:
         verints(np.ones((2, 3)), np.ones((2, 3)), config=VfeConfig(pinte_row=2))
     with pytest.raises(RuntimeError):
         verints(np.array([[1.0, np.nan, 2.0]]), np.ones((1, 3)))
+
+
+@pytest.mark.skipif(not _has_native_vfe(), reason="compiled VFE bindings required")
+def test_vfe_zero_columns_and_zero_length_chunks() -> None:
+    dask = pytest.importorskip("dask")
+    da = pytest.importorskip("dask.array")
+    xr = pytest.importorskip("xarray")
+    from fullpos.vertical import verderfe, verints
+
+    rng = np.random.default_rng(7)
+    nlev, nh = 5, 6
+    deta_ratio = np.linspace(0.8, 1.3, nlev)
+    delph_1d = np.linspace(100.0, 200.0, nlev)
+    rdelpf_1d = 1.0 / np.linspace(100.0, 210.0, nh)
+    pinte = rng.uniform(0.1, 1.0, size=(1, nh))
+
+    for sp_shape in ((0,), (2, 0)):
+        pin_empty = np.empty((*sp_shape, nh), dtype=np.float64)
+        out_fe = verderfe(pin_empty, delph_1d, rdelpf_1d, deta_ratio, axis=-1)
+        assert out_fe.shape == (*sp_shape, nh)
+        assert out_fe.dtype == np.float64
+
+        delph_nd = np.empty((*sp_shape, nlev), dtype=np.float64)
+        rdelpf_nd = np.empty((*sp_shape, nh), dtype=np.float64)
+        pcorr_nd = np.empty(sp_shape, dtype=np.float64)
+        out_fe_nd = verderfe(pin_empty, delph_nd, rdelpf_nd, deta_ratio, pcorr=pcorr_nd, axis=-1)
+        assert out_fe_nd.shape == (*sp_shape, nh)
+
+        out_in = verints(pin_empty, pinte, axis=-1)
+        assert out_in.shape == sp_shape
+        assert out_in.dtype == np.float64
+
+    pin_da_empty = xr.DataArray(
+        np.empty((0, nh), dtype=np.float32),
+        dims=("lat", "half_level"),
+    )
+    out_da_fe = verderfe(
+        pin_da_empty,
+        delph_1d.astype(np.float32),
+        rdelpf_1d.astype(np.float32),
+        deta_ratio,
+    )
+    assert out_da_fe.shape == (0, nh)
+    assert out_da_fe.dtype == np.float32
+    out_da_in = verints(pin_da_empty, pinte)
+    assert out_da_in.shape == (0,)
+    assert out_da_in.dtype == np.float32
+
+    # Zero-length Dask chunk followed by non-empty Dask chunk
+    pin_2 = rng.normal(size=(2, nh))
+    delph_2 = np.broadcast_to(delph_1d, (2, nlev)).copy()
+    rdelpf_2 = np.broadcast_to(rdelpf_1d, (2, nh)).copy()
+    pcorr_2 = np.array([1.0, 0.75], dtype=np.float64)
+
+    ref_fe = verderfe(pin_2, delph_2, rdelpf_2, deta_ratio, pcorr=pcorr_2, axis=-1)
+    ref_in = verints(pin_2, pinte, axis=-1)
+
+    pin_d = da.from_array(pin_2, chunks=((0, 2), (nh,)))
+    delph_d = da.from_array(delph_2, chunks=((0, 2), (nlev,)))
+    rdelpf_d = da.from_array(rdelpf_2, chunks=((0, 2), (nh,)))
+    pcorr_d = da.from_array(pcorr_2, chunks=((0, 2),))
+
+    lazy_fe = verderfe(pin_d, delph_d, rdelpf_d, deta_ratio, pcorr=pcorr_d, axis=-1)
+    lazy_in = verints(pin_d, pinte, axis=-1)
+    assert dask.is_dask_collection(lazy_fe)
+    assert dask.is_dask_collection(lazy_in)
+    np.testing.assert_allclose(lazy_fe.compute(), ref_fe, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(lazy_in.compute(), ref_in, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.skipif(not _has_native_vfe(), reason="compiled VFE bindings required")
+def test_vfe_unknown_chunk_dask() -> None:
+    dask = pytest.importorskip("dask")
+    da = pytest.importorskip("dask.array")
+    from fullpos.vertical import verderfe, verints
+
+    rng = np.random.default_rng(11)
+    nlev, nh = 5, 6
+    deta_ratio = np.linspace(0.9, 1.2, nlev)
+    delph_1d = np.linspace(90.0, 180.0, nlev)
+    rdelpf_1d = 1.0 / np.linspace(80.0, 170.0, nh)
+    pinte = rng.uniform(0.2, 0.9, size=(1, nh))
+
+    pin_full = rng.normal(size=(4, nh))
+    mask_np = np.array([True, False, True, True])
+    mask_d = da.from_array(mask_np, chunks=4)
+
+    pin_unknown = da.from_array(pin_full, chunks=(4, nh))[mask_d]
+    assert np.isnan(pin_unknown.shape[0])
+
+    ref_fe_shared = verderfe(pin_full[mask_np], delph_1d, rdelpf_1d, deta_ratio, pcorr=0.85, axis=-1)
+    ref_in = verints(pin_full[mask_np], pinte, axis=-1)
+
+    lazy_fe_shared = verderfe(pin_unknown, delph_1d, rdelpf_1d, deta_ratio, pcorr=0.85, axis=-1)
+    lazy_in = verints(pin_unknown, pinte, axis=-1)
+    assert dask.is_dask_collection(lazy_fe_shared)
+    assert dask.is_dask_collection(lazy_in)
+    np.testing.assert_allclose(lazy_fe_shared.compute(), ref_fe_shared, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(lazy_in.compute(), ref_in, rtol=1e-12, atol=1e-12)
+
+    # Also test N-D unknown-chunk aux fields + pcorr
+    delph_full = np.broadcast_to(delph_1d, (4, nlev)).copy()
+    rdelpf_full = np.broadcast_to(rdelpf_1d, (4, nh)).copy()
+    pcorr_full = np.array([0.8, 0.9, 1.0, 0.7], dtype=np.float64)
+    delph_unknown = da.from_array(delph_full, chunks=(4, nlev))[mask_d]
+    rdelpf_unknown = da.from_array(rdelpf_full, chunks=(4, nh))[mask_d]
+    pcorr_unknown = da.from_array(pcorr_full, chunks=4)[mask_d]
+
+    ref_fe_nd = verderfe(
+        pin_full[mask_np],
+        delph_full[mask_np],
+        rdelpf_full[mask_np],
+        deta_ratio,
+        pcorr=pcorr_full[mask_np],
+        axis=-1,
+    )
+    lazy_fe_nd = verderfe(
+        pin_unknown,
+        delph_unknown,
+        rdelpf_unknown,
+        deta_ratio,
+        pcorr=pcorr_unknown,
+        axis=-1,
+    )
+    assert dask.is_dask_collection(lazy_fe_nd)
+    np.testing.assert_allclose(lazy_fe_nd.compute(), ref_fe_nd, rtol=1e-12, atol=1e-12)
+
+    # Unknown vertical dimension size must raise ValueError cleanly
+    with pytest.raises(ValueError, match="known vertical dimension size"):
+        verints(pin_unknown, pinte, axis=0)
+    with pytest.raises(ValueError, match="known vertical dimension size"):
+        verderfe(pin_unknown, delph_1d, rdelpf_1d, deta_ratio, axis=0)
+
+
+@pytest.mark.skipif(not _has_native_vfe(), reason="compiled VFE bindings required")
+def test_vfe_pcorr_bool_and_dim_validation() -> None:
+    xr = pytest.importorskip("xarray")
+    from fullpos.vertical import verderfe
+
+    nlev, nh = 4, 5
+    pin = xr.DataArray(
+        np.ones((2, 3, nh), dtype=np.float64),
+        dims=("x", "y", "half_level"),
+    )
+    delph_1d = np.ones((nlev,), dtype=np.float64)
+    rdelpf_1d = np.ones((nh,), dtype=np.float64)
+    deta = np.ones((nlev,), dtype=np.float64)
+
+    for bad_pcorr in (
+        True,
+        np.bool_(False),
+        np.array(True),
+        np.ones((2, 3), dtype=bool),
+        xr.DataArray(np.ones((2, 3), dtype=bool), dims=("x", "y")),
+    ):
+        with pytest.raises(TypeError, match="bool"):
+            verderfe(pin, delph_1d, rdelpf_1d, deta, pcorr=bad_pcorr)
+
+    bad_pcorr_dims = xr.DataArray(np.ones((2, 3), dtype=np.float64), dims=("a", "b"))
+    with pytest.raises(ValueError, match="dims"):
+        verderfe(pin, delph_1d, rdelpf_1d, deta, pcorr=bad_pcorr_dims)
+
+    bad_delph_nd = xr.DataArray(np.ones((2, 3, nlev), dtype=np.float64), dims=("a", "b", "full_level"))
+    with pytest.raises(ValueError, match="dims"):
+        verderfe(pin, bad_delph_nd, rdelpf_1d, deta)
+
+    bad_rdelpf_nd = xr.DataArray(np.ones((2, 3, nh), dtype=np.float64), dims=("x", "z", "half_level"))
+    with pytest.raises(ValueError, match="dims"):
+        verderfe(pin, delph_1d, bad_rdelpf_nd, deta)
+
+    # 1D DataArray whose dim collides with a spatial dim name of matching length
+    pin_collide = xr.DataArray(np.ones((nlev, nh), dtype=np.float64), dims=("x", "half_level"))
+    delph_collide = xr.DataArray(np.ones((nlev,), dtype=np.float64), dims=("x",))
+    with pytest.raises(ValueError, match="collides with spatial dims"):
+        verderfe(pin_collide, delph_collide, rdelpf_1d, deta)
