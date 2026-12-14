@@ -12,7 +12,7 @@
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
-use crate::suhow::fpnear_spiral_coords;
+use crate::suhow::{clamp_nan_preserving, fpnear_spiral_coords, update_bounds_nan_preserving};
 
 /// Inputs for the low-level OpenIFS `FPINT4` 4-point bilinear interpolation kernel.
 #[derive(Debug, Clone, Copy)]
@@ -559,28 +559,28 @@ pub fn fpint12_kernel<T: FullposFloat>(inputs: &Fpint12Inputs<'_, T>) -> Result<
 
             let mut out_val = T::from_f64(val);
             if mono && imax0_2[ji] > 0 {
-                let seed = pbuf_get(inputs.pbuf, base, inrst_2[ji], 0)?;
+                let seed = pbuf_get(inputs.pbuf, base, inrst_2[ji], 0)?.to_f64();
                 let mut zmx = seed;
                 let mut zmn = seed;
+                let mut init = false;
+                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, seed);
                 let core_addrs = [k2 + 1, k2 + 2, k3 + 1, k3 + 2];
                 for k in 0..4 {
                     if w[k] >= ze {
-                        let vk = pbuf_get(inputs.pbuf, base, core_addrs[k], 0)?;
-                        zmx = zmx.max_val(vk);
-                        zmn = zmn.min_val(vk);
+                        let vk = pbuf_get(inputs.pbuf, base, core_addrs[k], 0)?.to_f64();
+                        update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, vk);
                     }
                 }
                 if imax0_2[ji] > 4 {
                     let outer_addrs = [k1 + 1, k1 + 2, k2, k2 + 3, k3, k3 + 3, k4 + 1, k4 + 2];
                     for k in 0..8 {
                         if w[k + 4] >= ze {
-                            let vk = pbuf_get(inputs.pbuf, base, outer_addrs[k], 0)?;
-                            zmx = zmx.max_val(vk);
-                            zmn = zmn.min_val(vk);
+                            let vk = pbuf_get(inputs.pbuf, base, outer_addrs[k], 0)?.to_f64();
+                            update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, vk);
                         }
                     }
                 }
-                out_val = zmx.min_val(zmn.max_val(out_val));
+                out_val = T::from_f64(clamp_nan_preserving(out_val.to_f64(), zmn, zmx));
             }
             out_col[ji] = out_val;
         }
@@ -866,4 +866,84 @@ pub fn fpnear_kernel<T: FullposFloat>(inputs: &HaloKernelInputs<'_, T>) -> Resul
     }
 
     Ok(prow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fpint12_kernel_monotonic_propagates_nan_from_core_and_outer_stencil() {
+        // 4 rows x 4 cols (1-based addresses: row0=1..4, row1=5..8, row2=9..12, row3=13..16)
+        let kl0 = [1_i32, 5, 9, 13];
+        // Realistic signed 12-point weights summing to 1.0 (core positive, outer negative)
+        let pwxx = [
+            0.35_f64, 0.35, 0.25, 0.25, // core slots 0..3
+            -0.02, -0.02, -0.03, -0.03, -0.03, -0.03, -0.02, -0.02, // outer slots 4..11
+        ];
+        let pwxy = [0.0_f64; 12];
+        let kbox = [0_i32];
+        let kder = [0_i32];
+        let kdmp = [1_i32];
+        let ldnrst = [0_i32];
+        let ldmono = [1_i32];
+        let ldmask = [0_i32];
+
+        let run_f64 = |pbuf: &[f64]| {
+            fpint12_kernel(&Fpint12Inputs {
+                pbuf,
+                kl0: &kl0,
+                kfproma: 1,
+                kfprow: 4,
+                pwxx: &pwxx,
+                pwxy: &pwxy,
+                kbox: &kbox,
+                kder: &kder,
+                kdmp: &kdmp,
+                ldnrst: &ldnrst,
+                ldmono: &ldmono,
+                ldmask: &ldmask,
+                ldml: false,
+                pundef: 1.0e20,
+            })
+            .unwrap()[0]
+        };
+
+        assert!((run_f64(&vec![280.0_f64; 16]) - 280.0).abs() < 1.0e-12);
+
+        let pwxx_f32: Vec<f32> = pwxx.iter().map(|&v| v as f32).collect();
+        let pwxy_f32 = [0.0_f32; 12];
+        // NaN in outer-8 slot (k1+1 => 0-based index 1) and in core slot (k2+1 => 0-based index 5)
+        for &nan_idx in &[1_usize, 5_usize] {
+            let mut pbuf = vec![280.0_f64; 16];
+            pbuf[nan_idx] = f64::NAN;
+            assert!(
+                run_f64(&pbuf).is_nan(),
+                "fpint12_kernel swallowed NaN at pbuf[{nan_idx}]"
+            );
+
+            let pbuf_f32: Vec<f32> = pbuf.iter().map(|&v| v as f32).collect();
+            let out_f32 = fpint12_kernel(&Fpint12Inputs {
+                pbuf: &pbuf_f32,
+                kl0: &kl0,
+                kfproma: 1,
+                kfprow: 4,
+                pwxx: &pwxx_f32,
+                pwxy: &pwxy_f32,
+                kbox: &kbox,
+                kder: &kder,
+                kdmp: &kdmp,
+                ldnrst: &ldnrst,
+                ldmono: &ldmono,
+                ldmask: &ldmask,
+                ldml: false,
+                pundef: 1.0e20_f32,
+            })
+            .unwrap();
+            assert!(
+                out_f32[0].is_nan(),
+                "f32 fpint12_kernel swallowed NaN at pbuf[{nan_idx}]"
+            );
+        }
+    }
 }

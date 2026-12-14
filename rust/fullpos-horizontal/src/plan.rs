@@ -25,11 +25,11 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use crate::suhow::{
-    compute_bilinear_point, compute_cubic_qm_point, compute_halo_point_rows,
+    clamp_nan_preserving, compute_bilinear_point, compute_cubic_qm_point, compute_halo_point_rows,
     compute_quadratic12_point, cubic_lagrange_nonuniform_weights, cubic_lagrange_uniform_weights,
     eval_weno_1d_nonuniform, eval_weno_1d_uniform, fpnear_spiral_coords, normalize_lon_rad,
-    suhox1_ila_kla, weno_nonuniform_lat_weights, InterpolationMethod, MonotonicMode,
-    PolarExtendedRows, PolarMode, SourceRowGrid,
+    suhox1_ila_kla, update_bounds_nan_preserving, weno_nonuniform_lat_weights, InterpolationMethod,
+    MonotonicMode, PolarExtendedRows, PolarMode, SourceRowGrid,
 };
 
 /// Default OpenIFS missing/undefined fill value (`PUNDEF = 1.0e20`).
@@ -1609,39 +1609,27 @@ pub(crate) fn clamp_fpint12_mono<T: FullposFloat>(
     w: &[f64; 12],
 ) -> T {
     const ZE: f64 = f64::EPSILON * 10.0;
+    let val_f = val.to_f64();
+    if !val_f.is_finite() {
+        return T::from_f64(f64::NAN);
+    }
     let mut init = false;
-    let mut zmn = val;
-    let mut zmx = val;
+    let mut zmn = val_f;
+    let mut zmx = val_f;
     for k in 0..4 {
         if w[k] >= ZE {
-            let vk = core[k];
-            if !init {
-                zmn = vk;
-                zmx = vk;
-                init = true;
-            } else {
-                zmn = zmn.min_val(vk);
-                zmx = zmx.max_val(vk);
-            }
+            update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, core[k].to_f64());
         }
     }
     if !init {
         for k in 0..8 {
             if w[k + 4] >= ZE {
-                let vk = outer[k];
-                if !init {
-                    zmn = vk;
-                    zmx = vk;
-                    init = true;
-                } else {
-                    zmn = zmn.min_val(vk);
-                    zmx = zmx.max_val(vk);
-                }
+                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, outer[k].to_f64());
             }
         }
     }
     if init {
-        zmx.min_val(zmn.max_val(val))
+        T::from_f64(clamp_nan_preserving(val_f, zmn, zmx))
     } else {
         val
     }
@@ -1661,7 +1649,7 @@ fn eval_cubic_qm_stencil<T: FullposFloat>(src: &[T], idx: &[u32; 16], w: &[f64; 
     let f22 = src[idx[10] as usize].to_f64();
     let zmin = f11.min(f21).min(f12).min(f22);
     let zmax = f11.max(f21).max(f12).max(f22);
-    T::from_f64(sum.clamp(zmin, zmax))
+    T::from_f64(clamp_nan_preserving(sum, zmin, zmax))
 }
 
 /// Copy periodic source latitude ring `ring` (`n >= 1`) into `pad` with length `n + 6`:
@@ -1933,7 +1921,7 @@ impl CubicQmRowCache {
             let f22 = pad2[c2 + 3];
             let zmin = f11.min(f21).min(f12).min(f22);
             let zmax = f11.max(f21).max(f12).max(f22);
-            out_row[tx] = T::from_f64(z_cubic.clamp(zmin, zmax));
+            out_row[tx] = T::from_f64(clamp_nan_preserving(z_cubic, zmin, zmax));
         }
     }
 }
@@ -2053,7 +2041,8 @@ impl Quad12RowCache {
 
         for tx in 0..n_tlon {
             let sum = zwy0 * z0[tx] + zwy1 * z1[tx] + zwy2 * z2[tx] + zwy3 * z3[tx];
-            let mut val = T::from_f64(sum);
+            let val_t = T::from_f64(sum);
+            let val_f = val_t.to_f64();
 
             let d1 = d1_slice[tx];
             let d2 = d2_slice[tx];
@@ -2071,53 +2060,25 @@ impl Quad12RowCache {
             let c2 = c2_slice[tx] as usize;
 
             let mut init = false;
-            let mut zmn = val;
-            let mut zmx = val;
+            let mut zmn = val_f;
+            let mut zmx = val_f;
             if w0 >= ZE {
-                let v = T::from_f64(pad1[c1 + 2]);
-                zmn = v;
-                zmx = v;
-                init = true;
+                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, pad1[c1 + 2]);
             }
             if w1 >= ZE {
-                let v = T::from_f64(pad1[c1 + 3]);
-                if !init {
-                    zmn = v;
-                    zmx = v;
-                    init = true;
-                } else {
-                    zmn = zmn.min_val(v);
-                    zmx = zmx.max_val(v);
-                }
+                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, pad1[c1 + 3]);
             }
             if w2 >= ZE {
-                let v = T::from_f64(pad2[c2 + 2]);
-                if !init {
-                    zmn = v;
-                    zmx = v;
-                    init = true;
-                } else {
-                    zmn = zmn.min_val(v);
-                    zmx = zmx.max_val(v);
-                }
+                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, pad2[c2 + 2]);
             }
             if w3 >= ZE {
-                let v = T::from_f64(pad2[c2 + 3]);
-                if !init {
-                    zmn = v;
-                    zmx = v;
-                    init = true;
-                } else {
-                    zmn = zmn.min_val(v);
-                    zmx = zmx.max_val(v);
-                }
+                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, pad2[c2 + 3]);
             }
-            if !init {
-                val = clamp_fpint12_outer_fallback(val, src, row, ring_tables, tx);
+            out_row[tx] = if !init {
+                clamp_fpint12_outer_fallback(val_t, src, row, ring_tables, tx)
             } else {
-                val = zmx.min_val(zmn.max_val(val));
-            }
-            out_row[tx] = val;
+                T::from_f64(clamp_nan_preserving(val_f, zmn, zmx))
+            };
         }
     }
 }
@@ -2186,24 +2147,20 @@ fn clamp_fpint12_outer_fallback<T: FullposFloat>(
         s3[c3],
         s3[wrap_next(c3, n3)],
     ];
+    let val_f = val.to_f64();
+    if !val_f.is_finite() {
+        return T::from_f64(f64::NAN);
+    }
     let mut init = false;
-    let mut zmn = val;
-    let mut zmx = val;
+    let mut zmn = val_f;
+    let mut zmx = val_f;
     for k in 0..8 {
         if outer_w[k] >= ZE {
-            let vk = outer_v[k];
-            if !init {
-                zmn = vk;
-                zmx = vk;
-                init = true;
-            } else {
-                zmn = zmn.min_val(vk);
-                zmx = zmx.max_val(vk);
-            }
+            update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, outer_v[k].to_f64());
         }
     }
     if init {
-        zmx.min_val(zmn.max_val(val))
+        T::from_f64(clamp_nan_preserving(val_f, zmn, zmx))
     } else {
         val
     }
@@ -3813,5 +3770,250 @@ mod tests {
         assert_eq!(v_big.len(), 250);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.total_bytes(), 250);
+    }
+
+    #[test]
+    fn quad12_mono_cubic_qm_and_weno_propagate_nan_without_panic() {
+        let spec = GaussianGridSpec::regular(32, 64).unwrap();
+        let grid = SourceRowGrid::from(&spec);
+        let src_lats: Vec<f64> = (0..spec.nlat)
+            .map(|k| (90.0 - 180.0 * (k as f64 + 0.5) / (spec.nlat as f64)).to_radians())
+            .collect();
+
+        // Separable target grid + unstructured single-point target grid
+        let sep_lats_1d: Vec<f64> = (-6..=6).map(|i| (i as f64 * -8.0).to_radians()).collect();
+        let sep_lons_1d: Vec<f64> = (0..16).map(|i| (i as f64 * 22.5).to_radians()).collect();
+        let mut sep_lats = Vec::with_capacity(sep_lats_1d.len() * sep_lons_1d.len());
+        let mut sep_lons = Vec::with_capacity(sep_lats_1d.len() * sep_lons_1d.len());
+        for &la in &sep_lats_1d {
+            for &lo in &sep_lons_1d {
+                sep_lats.push(la);
+                sep_lons.push(lo);
+            }
+        }
+        // Pick an exact target point bracketed cleanly by rows 8..9 and cols 10..11 of F16
+        let mid_lat = 0.5 * (src_lats[8] + src_lats[9]);
+        let dlon = 2.0 * core::f64::consts::PI / (spec.nloen[8] as f64);
+        let mid_lon = 10.5 * dlon;
+
+        // 1. Quadratic12 monotonic: NaN in an outer-8 point and in 1 of 4 core points must return NaN
+        for &mode in &[InterpolationMethod::Quadratic12] {
+            let plan_sep = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+                grid.clone(),
+                &src_lats,
+                &sep_lats,
+                &sep_lons,
+                mode,
+                MonotonicMode::Clamp4Point,
+                PolarMode::Slextpol,
+            )
+            .unwrap();
+            let plan_uns = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+                grid.clone(),
+                &src_lats,
+                &[mid_lat],
+                &[mid_lon],
+                mode,
+                MonotonicMode::Clamp4Point,
+                PolarMode::Slextpol,
+            )
+            .unwrap();
+
+            // Outer-8 slot: row 7 col 10 (north outer row for target between rows 8..9)
+            let mut f_outer = vec![280.0_f64; grid.npoints];
+            f_outer[7 * spec.nloen[7] + 10] = f64::NAN;
+            let out_uns = plan_uns.apply_single(&f_outer).unwrap();
+            assert!(
+                out_uns[0].is_nan(),
+                "outer-8 NaN was swallowed in unstructured Quadratic12 mono"
+            );
+
+            // Single core slot: row 8 col 10
+            let mut f_core1 = vec![280.0_f64; grid.npoints];
+            f_core1[8 * spec.nloen[8] + 10] = f64::NAN;
+            assert!(plan_uns.apply_single(&f_core1).unwrap()[0].is_nan());
+
+            // Separable path with NaN patch + f32 parity + all-NaN
+            let mut f_sep = vec![280.0_f64; grid.npoints];
+            f_sep[16 * spec.nloen[16] + 5] = f64::NAN;
+            let out_sep = plan_sep.apply_single(&f_sep).unwrap();
+            assert!(out_sep.iter().any(|v| v.is_nan()));
+            let out_all_nan = plan_sep
+                .apply_single(&vec![f64::NAN; grid.npoints])
+                .unwrap();
+            assert!(out_all_nan.iter().all(|v| v.is_nan()));
+            let f_sep_f32: Vec<f32> = f_sep.iter().map(|&v| v as f32).collect();
+            assert!(plan_sep
+                .apply_single(&f_sep_f32)
+                .unwrap()
+                .iter()
+                .any(|v| v.is_nan()));
+        }
+
+        // 2. CubicQm & Weno: single NaN, 2x1 longitudinal NaN, 2x2 NaN patch, polar NaN, all-NaN
+        for &method in &[InterpolationMethod::CubicQm, InterpolationMethod::Weno] {
+            let plan_sep = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+                grid.clone(),
+                &src_lats,
+                &sep_lats,
+                &sep_lons,
+                method,
+                MonotonicMode::Off,
+                PolarMode::Slextpol,
+            )
+            .unwrap();
+            let plan_uns = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+                grid.clone(),
+                &src_lats,
+                &[mid_lat, src_lats[0] + 0.01],
+                &[mid_lon, 0.01],
+                method,
+                MonotonicMode::Off,
+                PolarMode::Slextpol,
+            )
+            .unwrap();
+
+            // 2x1 adjacent longitudinal NaNs (triggers WENO u[2]=NaN, u[3]=NaN)
+            let mut f_2x1 = vec![280.0_f64; grid.npoints];
+            f_2x1[8 * spec.nloen[8] + 10] = f64::NAN;
+            f_2x1[8 * spec.nloen[8] + 11] = f64::NAN;
+            assert!(plan_uns.apply_single(&f_2x1).unwrap()[0].is_nan());
+            assert!(plan_sep
+                .apply_single(&f_2x1)
+                .unwrap()
+                .iter()
+                .any(|v| v.is_nan()));
+
+            // 2x2 NaN patch (triggers CubicQm 4-corner NaN bounds)
+            let mut f_2x2 = f_2x1.clone();
+            f_2x2[9 * spec.nloen[9] + 10] = f64::NAN;
+            f_2x2[9 * spec.nloen[9] + 11] = f64::NAN;
+            assert!(plan_uns.apply_single(&f_2x2).unwrap()[0].is_nan());
+            assert!(plan_sep
+                .apply_single(&f_2x2)
+                .unwrap()
+                .iter()
+                .any(|v| v.is_nan()));
+
+            // Single polar NaN (direct and mirrored via SLEXTPOL +pi shift)
+            let mut f_polar = vec![280.0_f64; grid.npoints];
+            f_polar[0] = f64::NAN;
+            assert!(plan_uns.apply_single(&f_polar).unwrap()[1].is_nan());
+            let mut f_polar_mirror = vec![280.0_f64; grid.npoints];
+            f_polar_mirror[spec.nloen[0] / 2] = f64::NAN;
+            assert!(plan_uns.apply_single(&f_polar_mirror).unwrap()[1].is_nan());
+
+            // All-NaN in f64 & f32
+            assert!(plan_sep
+                .apply_single(&vec![f64::NAN; grid.npoints])
+                .unwrap()
+                .iter()
+                .all(|v| v.is_nan()));
+            assert!(plan_uns
+                .apply_single(&vec![f32::NAN; grid.npoints])
+                .unwrap()
+                .iter()
+                .all(|v| v.is_nan()));
+        }
+    }
+
+    #[test]
+    fn halo_horizontal_plan_and_healpix_nearest_select_exact_regional_and_stretched_rows() {
+        use crate::healpix::{
+            grid_to_healpix_batch, healpix_pixel_latlon_rad, HealpixInterpMethod,
+        };
+        use fullpos_core::{HealpixGridSpec, HealpixOrder};
+
+        // Regional 60°N..30°N (1° spacing, nlat = 31)
+        let nlat = 31_usize;
+        let nlon = 36_usize;
+        let src_lats: Vec<f64> = (0..nlat).map(|k| (60.0 - k as f64).to_radians()).collect();
+        let grid = SourceRowGrid::from_nloen(vec![nlon; nlat]).unwrap();
+        let mut src_vals = vec![0.0_f64; grid.npoints];
+        for r in 0..nlat {
+            let row_val = 60.0 - r as f64;
+            for c in 0..nlon {
+                src_vals[r * nlon + c] = row_val;
+            }
+        }
+
+        // Separable target grid inside 33°N..58°N
+        let t_lats_1d: Vec<f64> = vec![55.0, 45.0, 35.0]
+            .into_iter()
+            .map(f64::to_radians)
+            .collect();
+        let t_lons_1d: Vec<f64> = (0..4).map(|c| (c as f64 * 10.0).to_radians()).collect();
+        let mut t_lats_sep = Vec::new();
+        let mut t_lons_sep = Vec::new();
+        for &la in &t_lats_1d {
+            for &lo in &t_lons_1d {
+                t_lats_sep.push(la);
+                t_lons_sep.push(lo);
+            }
+        }
+
+        for &method in &[InterpolationMethod::Nearest, InterpolationMethod::Average] {
+            let sep = HaloHorizontalPlan::build_for_grid(
+                grid.clone(),
+                &src_lats,
+                &t_lats_sep,
+                &t_lons_sep,
+                method,
+                1,
+            )
+            .unwrap();
+            let uns = HaloHorizontalPlan::build_for_grid(
+                grid.clone(),
+                &src_lats,
+                &[45.0_f64.to_radians(), 35.0_f64.to_radians()],
+                &[5.0_f64.to_radians(), 15.0_f64.to_radians()],
+                method,
+                1,
+            )
+            .unwrap();
+            let out_sep = sep.apply_single(&src_vals).unwrap();
+            let out_uns = uns.apply_single(&src_vals).unwrap();
+            let expected_45 = if method == InterpolationMethod::Nearest {
+                45.0
+            } else {
+                44.5
+            };
+            let expected_35 = if method == InterpolationMethod::Nearest {
+                35.0
+            } else {
+                34.5
+            };
+            assert!((out_sep[4] - expected_45).abs() < 1.0e-12);
+            assert!((out_sep[8] - expected_35).abs() < 1.0e-12);
+            assert!((out_uns[0] - expected_45).abs() < 1.0e-12);
+            assert!((out_uns[1] - expected_35).abs() < 1.0e-12);
+        }
+
+        // Strongly stretched grid -> grid_to_healpix_batch(Nearest)
+        let stretched_deg = [85.0_f64, 80.0, 72.0, 60.0, 40.0, 10.0, -30.0, -75.0];
+        let s_lats: Vec<f64> = stretched_deg.iter().map(|d| d.to_radians()).collect();
+        let s_grid = SourceRowGrid::from_nloen(vec![32; s_lats.len()]).unwrap();
+        let mut s_vals = vec![0.0_f64; s_grid.npoints];
+        for (r, &lat_d) in stretched_deg.iter().enumerate() {
+            s_vals[r * 32..(r + 1) * 32].fill(lat_d);
+        }
+        let hp = HealpixGridSpec::new(4, HealpixOrder::Ring).unwrap();
+        let hp_out = grid_to_healpix_batch(
+            &s_vals,
+            1,
+            s_grid,
+            &s_lats,
+            hp,
+            HealpixInterpMethod::Nearest,
+            PolarMode::Legacy,
+        )
+        .unwrap();
+        let (hp_lats, _) = healpix_pixel_latlon_rad(hp);
+        for (p, &plat) in hp_lats.iter().enumerate().take(hp.npoints) {
+            let (_, kla) =
+                suhox1_ila_kla(plat, &s_lats, (s_lats.len() as f64) / core::f64::consts::PI);
+            let row0 = (kla.clamp(1, s_lats.len() as isize) - 1) as usize;
+            assert!((hp_out[p] - stretched_deg[row0]).abs() < 1.0e-12);
+        }
     }
 }
