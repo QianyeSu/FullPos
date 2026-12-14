@@ -305,8 +305,8 @@ bounded-memory cross-chunk vertical streaming, see :func:`fullpos.plan_worker_po
 :class:`fullpos.ResourceBudget`, :func:`fullpos.plan_vertical_chunk_levels`,
 :class:`fullpos.WorkerPoolPlan`, :class:`fullpos.PlannerPolicy`,
 :class:`fullpos.RuntimeConfig`, :class:`fullpos.ThermodynamicConstants`, and the
-``Streaming*Accumulator`` classes in :doc:`vertical`, :doc:`horizontal`, and
-:doc:`spectral`.
+``Streaming*Accumulator`` classes in :doc:`vertical`, :doc:`physics`,
+:doc:`horizontal`, and :doc:`spectral`.
 
 Spectral Module
 ---------------
@@ -318,6 +318,12 @@ Spectral Module
    :members:
 
 .. automodule:: fullpos.schmidt
+   :members:
+
+Mass Correction & Spherical Spectral Operators
+----------------------------------------------
+
+.. automodule:: fullpos.mass_correction
    :members:
 
 Filters
@@ -381,6 +387,101 @@ Arakawa-C Staggered Ocean Grid
 ------------------------------
 
 .. automodule:: fullpos.ocean_cgrid
+   :members:
+
+Atmospheric Physics
+-------------------
+
+See :doc:`physics` for the user guide across all seven OpenIFS CY49R1 physics
+submodules (``moist_thermo``, ``surface_layer``, ``pbl``, ``clouds_fog``,
+``aerosol``, ``convection``, and ``gravity_wave``), runtime-configurable
+domain constants, and the marine sea-fog and visibility workflow.
+
+Common imports:
+
+.. code-block:: python
+
+   from fullpos.physics import (
+       physics_capabilities,
+       ThermodynamicConstants,
+       MoistThermoConstants,
+       SurfaceLayerConstants,
+       PblConstants,
+       CloudFogConstants,
+       VisibilityThresholds,
+       AerosolConstants,
+       CamsHygroscopicExtinction,
+       ConvectionConstants,
+       ConvectionDiagConfig,
+       NjktLevels,
+       GravityWaveConstants,
+       GravityWaveConfig,
+       GwdLevels,
+       HybridDynamicsConstants,
+       StreamingColumnTracerAccumulator,
+       AERO_SPECIES_NAMES,
+       CLOUD_OVERLAP_SCHEMES,
+       CONVECTION_TYPE_CODES,
+       DECORR_LAT_MODES,
+       LIGHTNING_MODES,
+       LINOX_PROFILE_MODES,
+       PBL_TYPE_CODES,
+       PRECIP_TYPE_CODES,
+       SEA_FOG_REGIME_CODES,
+       SEA_SALT_SCHEMES,
+       VISIBILITY_ALGORITHMS,
+       VISIBILITY_REGIME_CODES,
+       diagnose_satur,
+       diagnose_cuadjtq,
+       diagnose_wet_bulb_temperature,
+       diagnose_lcl,
+       clip_supersaturation,
+       diagnose_monin_obukhov_from_fluxes,
+       diagnose_monin_obukhov_from_profile,
+       diagnose_sea_roughness,
+       diagnose_screen_level,
+       diagnose_ocean_skin_temperature,
+       diagnose_pbl_height,
+       diagnose_eis,
+       diagnose_inversion_strength,
+       diagnose_convective_velocity_scale,
+       diagnose_layer_richardson,
+       diagnose_turbulence_edr,
+       diagnose_cat_ellrod,
+       diagnose_refractivity_ducting,
+       diagnose_tofd,
+       diagnose_cloud_cover,
+       diagnose_cloud_base_and_levels,
+       diagnose_precip_type,
+       diagnose_visibility,
+       diagnose_visibility_with_aerosol_model,
+       diagnose_sea_fog,
+       diagnose_sea_salt_emission,
+       diagnose_dust_emission_potential,
+       diagnose_aerosol_optics_550nm,
+       diagnose_aerosol_lidar_532nm,
+       compute_njkt_from_pressure,
+       cell_area_km2,
+       diagnose_cape_cin,
+       diagnose_convective_env_init,
+       diagnose_convective_base,
+       diagnose_edmf_pbl,
+       diagnose_convective_ascent,
+       diagnose_convective_cloud_diag,
+       diagnose_lightning,
+       diagnose_lightning_nox,
+       diagnose_lightning_and_nox,
+       compute_gwd_levels_from_pressure,
+       diagnose_sso_setup,
+       diagnose_sso_profile,
+       diagnose_sso_drag,
+       diagnose_spectral_gwd,
+       diagnose_spectral_gwd_simplified,
+       run_column_streamed,
+       run_pointwise_slabbed,
+   )
+
+.. automodule:: fullpos.physics
    :members:
 
 GRIB Interoperability

@@ -4,7 +4,29 @@ All notable changes to `fullpos` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - Unreleased
+
+### Added
+- **Pure-Rust CY49R1 atmospheric physics (`fullpos-physics` &amp; `fullpos.physics`) (`#152`–`#157`)**: added the standalone `fullpos-physics` workspace crate, PEP 562 lazy `fullpos.physics` facade, and `.fp` xarray/Dask accessors covering all 7 OpenIFS CY49R1 physics modules:
+  - `moist_thermo`: `diagnose_satur`, `diagnose_cuadjtq`, `diagnose_wet_bulb_temperature`, `diagnose_lcl`, `clip_supersaturation`, and `MoistThermoConstants`.
+  - `surface_layer`: `diagnose_monin_obukhov_from_fluxes`, `diagnose_monin_obukhov_from_profile`, `diagnose_sea_roughness`, `diagnose_screen_level`, `diagnose_ocean_skin_temperature`, and `SurfaceLayerConstants`.
+  - `pbl`: `diagnose_pbl_height`, `diagnose_eis`, `diagnose_inversion_strength`, `diagnose_convective_velocity_scale`, `diagnose_layer_richardson`, `diagnose_turbulence_edr`, `diagnose_cat_ellrod`, `diagnose_refractivity_ducting`, `diagnose_tofd`, `PblConstants`, and `O(ncol)` streaming accumulators (`StreamingPblHeightAccumulator`, `StreamingInversionAccumulator`, `StreamingDuctingAccumulator`).
+  - `clouds_fog`: `diagnose_cloud_cover`, `diagnose_cloud_base_and_levels`, `diagnose_precip_type`, `RADVIS` `diagnose_visibility`, `diagnose_visibility_with_aerosol_model`, 4-layer marine `diagnose_sea_fog`, `CloudFogConstants`, `VisibilityThresholds`, and `StreamingCloudCoverAccumulator` / `StreamingCloudBaseLevelsAccumulator` / `StreamingSeaFogAccumulator`.
+  - `aerosol`: `diagnose_sea_salt_emission`, `diagnose_dust_emission_potential`, `diagnose_aerosol_optics_550nm`, `diagnose_aerosol_lidar_532nm`, `CamsHygroscopicExtinction`, and `AerosolConstants`.
+  - `convection`: `diagnose_cape_cin`, `diagnose_convective_env_init`, `diagnose_convective_base`, `diagnose_edmf_pbl`, `diagnose_convective_ascent`, `diagnose_convective_cloud_diag`, `diagnose_lightning`, `diagnose_lightning_nox`, `diagnose_lightning_and_nox`, `ConvectionConstants`, `ConvectionDiagConfig`, `NjktLevels`, and `StreamingLightningAccumulator`.
+  - `gravity_wave`: `diagnose_sso_setup`, `diagnose_sso_profile`, `diagnose_sso_drag`, `diagnose_spectral_gwd`, `diagnose_spectral_gwd_simplified`, `GravityWaveConstants`, `GravityWaveConfig`, and `GwdLevels`.
+- **CY49R1 `arpifs/adiab` hybrid dynamics, `GPMASSCOR`, &amp; spherical spectral operators (`#158`)**: added `diagnose_gphpre_extended` (`GPHPRE_EXTENDED`), `diagnose_gpgrxyb` (`GPGRXYB`), `diagnose_gpgrgeo` (`GPGRGEO`), `diagnose_gpgrp` (`GPGRP`), fused `diagnose_geopotential_gradient` and `diagnose_pressure_gradient_force`, `diagnose_gpcty` (`GPCTY`), `diagnose_gppwc` (`GPPWC`), `diagnose_gptco3` (`GPTCO3`), `HybridDynamicsConstants`, and `O(ncol)` `StreamingColumnTracerAccumulator` in `fullpos-vertical`; added `diagnose_gpmasscor` (`GPMASSCOR` proportional and weighted surface-pressure mass conservation), `solve_spherical_poisson`, `spectral_flux_divergence`, Rust `SpectralPlan::grid_area_mean`, and `MassCorrectionConstants` in `fullpos-spectral` and `fullpos.mass_correction`, with `.fp` DataArray/Dataset accessors.
+- **CF hybrid-sigma coordinates &amp; `standard_surface_pressure` (`#136`, `#143`)**: added CF-convention hybrid-sigma coordinate resolution (`hyai * P0 + hybi * PS`, `lev`/`ilev`, `formula_terms`) and exposed `ThermodynamicConstants.standard_surface_pressure`.
+
+### Changed &amp; Performance
+- **Cross-layer Rust, PyO3 &amp; Python deduplication (`#118`, `#119`, `#146`–`#151`)**: consolidated PyO3 FFI marshaling across `fullpos-py`, unified monolithic and streaming kernels across `fullpos-vertical`, `fullpos-spectral`, and `fullpos-horizontal`, unified Python dispatch/streaming wrappers, and normalized internal helper names (`da`/`labeled`/`lazy`), keeping the Linux `x86_64` `cp312` `--release` wheel at **`7.91 MiB`** (**`8,291,029` bytes**, below the `<= 8 MiB` CI ceiling).
+
+### Fixed
+- **CY49R1 parity &amp; streaming fixes (`#127`, `#131`–`#135`, `#141`)**: aligned `StreamingWindGustAccumulator` and 3D wind gust with CY49R1 `SPPGUST` (`#131`), aligned `StreamingPrecipitationTypeAccumulator` and 3D `ptype` with OpenIFS `PA`/`NA` and wet-bulb parity while specializing wet-bulb tiles and wiring planner auto-streaming (`#132`, `#133`, `#134`), rewrote `StreamingTropopauseAccumulator` for full WMO/`TROPLEV` parity and planner integration (`#135`), aligned `PPLTW`, `PPSTA`/`PPT` `VP00`, and streaming `PPGEOP` exact-level brackets with official OpenIFS CY49R1 (`#141`), and resolved a `runtime_config` test race plus cross-chunk `f64` Helmholtz parity (`#127`).
+
+### Testing &amp; CI
+- **Compiled Golden Reference parity gates &amp; workspace verification (`#137`, `#139`, `#145`, `#153`–`#158`)**: added compiled official OpenIFS CY49R1 Fortran, `ecTrans`, `gsw`/`xgcm`, `ESMF`/`xESMF`, and `pyproj` Golden Reference parity suites — passing **`124` Golden parity tests across `10` suites**, **`389` Rust workspace `--release` tests**, and **`1,367` Python suite tests** (`14 skipped`, `0 failed`).
+- **Diff-aware verification &amp; CI guardrails (`#128`, `#129`, `#130`, `#138`)**: added diff-aware `fast_verify` with 5-crate test selection, `nextest`, and rolling cache (`#128`), alongside `api.rst` export sync checks, streaming memory regression tests, internal naming/oversized-file/new-export doc guardrails, and issue-suffix-free test filename enforcement (`#129`, `#130`, `#138`).
 
 ## [0.5.0] - 2026-12-10
 
@@ -92,7 +114,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial standalone pure-Rust OpenIFS CY49R1 `FULLPOS` & `ecTrans` release**: shipped zero-dependency binary wheels (`fullpos-core`, `fullpos-horizontal`, `fullpos-spectral`, `fullpos-vertical`, `fullpos-py`) eliminating `gfortran`, `libopenblas`, `libfftw`, `FIAT`, `ecTrans`, and MPI runtime linkage while delivering 10×–62× speedups and up to 94.8% peak `VmHWM` reduction against legacy Fortran baselines.
 
-[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.5.0...HEAD
+[0.6.0]: https://github.com/QianyeSu/FullPos/compare/v0.5.0...HEAD
 [0.5.0]: https://github.com/QianyeSu/FullPos/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/QianyeSu/FullPos/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/QianyeSu/FullPos/compare/v0.3.0...v0.4.0

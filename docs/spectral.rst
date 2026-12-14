@@ -290,3 +290,84 @@ lat_p=90.0``):
        tgt_lon_p=2.0,
        tgt_lat_p=46.0,
    )
+
+CY49R1 ``GPMASSCOR`` Global Mass Conservation & Spherical Poisson Operators
+---------------------------------------------------------------------------
+
+``fullpos-spectral`` (and ``fullpos.mass_correction``, re-exported at top level
+and on ``.fp`` accessors) implements Pure-Rust global spherical Poisson
+inversion, horizontal spectral flux divergence, and the OpenIFS CY49R1
+``GPMASSCOR`` surface-pressure mass fixer across ``GaussianGrid`` (``O*``,
+``F*``, ``N*``) and global ``RegularLatLonGrid`` inputs in native
+``float32`` / ``float64`` (including lazy Dask-chunked ``xarray`` workflows):
+
+* **``MassCorrectionConstants``**: runtime-configurable constants defaulting
+  to OpenIFS CY49R1 values: ``earth_radius_m = 6371229.0`` (``RA``),
+  ``g = 9.80665`` (``RG``), ``r_dry = 287.0597...`` (``RD``),
+  ``rcmslp0 = 1.0`` (``sudyn.F90``), and ``rtsur_k = 288.15`` (``susta.F90``),
+  supporting ``.from_mapping()``, ``.replace()``, ``.to_dict()``,
+  ``.overrides()``, and ``.is_default``. Custom ``earth_radius_m`` rescales
+  gradient, divergence, and Laplacian operators consistently via
+  ``s = earth_radius_m / RA``.
+* **``diagnose_gpmasscor`` (OpenIFS CY49R1 ``GPMASSCOR``)**: restores global
+  mean surface pressure to ``mass_target`` while updating ``lnsp_corrected``,
+  ``ps_corrected``, ``delta_ps``, and scalar imbalance diagnostics
+  (``mass_current``, ``mass_target``, ``dm``, ``dm_ratio_pct``,
+  ``max_diff_pct``, ``rms_diff_pct``):
+
+  * **``mode="proportional"`` (``0``, ``KGPMASCOR = 0``)**: uniform
+    multiplicative pressure rescaling
+    ``lnsp_corrected = lnsp - ln(mass_current / mass_target)``.
+  * **``mode="weighted"`` (``1``, ``KGPMASCOR = 1``, default)**: Laplacian-weighted
+    mass fixer preserving smooth synoptic structures via
+    ``weights = sqrt(|nabla^2 (zcmslp * orog + lnsp)|)`` (with
+    ``zcmslp = rcmslp0 / (r_dry * rtsur_k)`` and optional surface geopotential
+    ``orog = g * z_s`` in ``m2 s-2``), updating
+    ``ps_corrected = ps - (dm / mean(weights)) * weights``.
+  * **Verified ``spcmascor.F90`` / ``gpmasscor.F90`` sign convention**:
+    in OpenIFS CY49R1 ``spcmascor.F90``, ``GMASSI`` denotes the **initial**
+    (target reference) global mean mass (``mass_target``), whereas ``GMASS0``
+    denotes the **current** (drifted) global mean mass (``mass_current``;
+    computed automatically via Gauss-Legendre global area mean of
+    ``exp(lnsp)`` when ``mass_current=None``). Accordingly,
+    ``dm = mass_current - mass_target`` and
+    ``gmassinc = ln(mass_current / mass_target)``, so positive ``dm``
+    subtracts excess mass to restore the post-correction global mean to
+    ``mass_target`` (``GMASSI``).
+
+* **Generic Spherical Operators & ``grid_area_mean``**:
+
+  * :func:`~fullpos.solve_spherical_poisson`: solves
+    ``nabla^2 chi = rhs - mean(rhs)`` globally on the sphere and synthesizes
+    ``(grad_chi_u, grad_chi_v)`` (plus ``chi`` when ``include_chi=True``)
+    alongside ``global_mean_rhs`` extracted from the normalized ``P_0^0 = 1``
+    spectral coefficient.
+  * :func:`~fullpos.spectral_flux_divergence`: computes horizontal spherical
+    flux divergence ``nabla . (fx, fy)`` via ``UVTVD -> synthesis``.
+  * ``SpectralPlan::grid_area_mean`` (Rust-level primitive in
+    ``fullpos-spectral``): computes the exact Gauss-Legendre global area mean
+    ``sum_j (w_j / nloen_j) sum_i g_{j, i}`` (with ``sum_j w_j = 1.0``),
+    used internally by ``diagnose_gpmasscor(..., mass_current=None)``.
+
+.. code-block:: python
+
+   from fullpos import (
+       MassCorrectionConstants,
+       diagnose_gpmasscor,
+       solve_spherical_poisson,
+       spectral_flux_divergence,
+   )
+
+   mc = MassCorrectionConstants(rcmslp0=1.0, rtsur_k=288.15)
+   corr = diagnose_gpmasscor(
+       lnsp,
+       grid="O320",
+       orog=orog_geopotential,
+       mass_target=98550.0,   # GMASSI (target initial global mean mass [Pa])
+       mode="weighted",
+       constants=mc,
+   )
+
+   # Spherical Poisson inversion and horizontal flux divergence roundtrip
+   pois = solve_spherical_poisson(rhs, grid="F160", include_chi=True)
+   div_back = spectral_flux_divergence(pois["grad_chi_u"], pois["grad_chi_v"], grid="F160")

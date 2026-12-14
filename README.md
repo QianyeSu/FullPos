@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>Standalone Pure-Rust ECMWF OpenIFS CY49R1 <code>FULLPOS</code>, <code>ecTrans</code> &amp; <code>MIR</code> engine for Python.</strong><br />
-  <sub>Spectral spherical harmonics (<code>T<sub>L</sub></code>), terrain-following <code>η</code> vertical post-processing, regular Gaussian &amp; nested HEALPix grids in a single ~4.6–6.5 MiB extension (<code>fullpos._fullpos_rs</code>, CI ceiling &le; 8 MiB) — zero Fortran, C, FIAT, <code>ecTrans</code>, OpenBLAS, or MPI runtime dependencies.</sub>
+  <sub>Spectral spherical harmonics (<code>T<sub>L</sub></code>), terrain-following <code>η</code> vertical post-processing, CY49R1 atmospheric physics, regular Gaussian &amp; nested HEALPix grids in a single &le; 8 MiB extension (<code>7.91 MiB</code> Linux <code>x86_64</code> <code>cp312</code>, <code>fullpos._fullpos_rs</code>) — zero Fortran, C, FIAT, <code>ecTrans</code>, OpenBLAS, or MPI runtime dependencies.</sub>
 </p>
 
 <p align="center">
@@ -28,16 +28,17 @@
   <a href="https://fullpos.readthedocs.io/en/latest/tutorials.html">Tutorials Gallery</a> ·
   <a href="https://fullpos.readthedocs.io/en/latest/atlas.html">Architecture Atlas</a> ·
   <a href="#why-fullpos">Why FullPos</a> ·
-  <a href="#whats-new-in-v041">v0.4.1 Highlights</a> ·
   <a href="#verified-performance-memory--parity">Benchmarks</a> ·
   <a href="#capabilities">Capabilities</a> ·
+  <a href="#architecture">Architecture</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#development--validation">Development</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
   <a href="#license--attribution">License</a>
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/fullpos-demo.gif" alt="FullPos v0.4.1 overview — pure-Rust ECMWF OpenIFS CY49R1 post-processor" width="100%" />
+  <img src="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/fullpos-demo.gif" alt="FullPos overview — pure-Rust ECMWF OpenIFS CY49R1 post-processor" width="100%" />
 </p>
 <p align="center">
   <sub><i>30.00 s showcase film — <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/assets/fullpos-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
@@ -48,32 +49,12 @@
 <a id="why-fullpos"></a>
 ## Why FullPos
 
-- **Standalone ~4.6–6.5 MiB Binary Wheel**: Prebuilt **30** binary wheels for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` &amp; `aarch64`, `glibc >= 2.17`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x86_64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI runtime dependencies.
-- **Authentic OpenIFS CY49R1 Numerics**: Direct Pure-Rust port verified across **375** golden and unmodified `gfortran` oracle checks (`0` outliers, `0.0` bit-exact to `<= 2.7e-13` rel in `float64`), resolving 5 legacy C/Fortran wrapper bugs (`RA = 6,371,229 m`, `RKAPPA = 2/7`, `APACHE` moist `GPRCP`, `SLEXTPOL` North Pole clamping, zero-initialized masked columns).
+- **Standalone Binary Wheel (&le; 8 MiB CI Ceiling)**: Prebuilt **30** binary wheels for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` &amp; `aarch64`, `glibc >= 2.17`, `7.91 MiB` `cp312` `x86_64` `--release`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x86_64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI runtime dependencies.
+- **Authentic OpenIFS CY49R1 Numerics**: Direct Pure-Rust port verified across **389** Rust workspace release tests, **124** compiled CY49R1 Golden Reference parity tests across **10** suites (plus **375** unmodified `gfortran` oracle checks, `0` outliers), resolving 5 legacy C/Fortran wrapper bugs (`RA = 6,371,229 m`, `RKAPPA = 2/7`, `APACHE` moist `GPRCP`, `SLEXTPOL` North Pole clamping, zero-initialized masked columns).
 - **Up to 95.7× Faster &amp; −94.8% Peak Memory**: Zero-copy NumPy borrowing, GIL release (`detach_scoped` + `scoped_threads`), adaptive `rayon` multithreading, `faer` DGEMM Legendre transforms, `realfft` per-ring FFTs, rolling L2 zonal caches, and cache-resident column tiling.
-- **Unified Grid &amp; Coordinate Ecosystem**: Spectral spherical harmonics (up to explicit transform limit `T_L` + Schmidt stretched / LAM E-zone), Gaussian grids (`F`/`N`/`O`), nested **HEALPix** (`quadtree` + SH), ORCA / Cubed-Sphere / LAEA / geostationary projections, xarray `.fp` accessor, Zarr v3 / Icechunk `O(1)` streaming, and companion [`gribx>=0.5.0`](https://github.com/skyborn-org/gribx) I/O.
-- **Native `float32` &amp; `float64` End-to-End**: Full `f64` internal Legendre quadrature and thermodynamic recurrences with native `f32` I/O buffers (`~1e-8` relative accuracy at ~50% peak RSS).
-
----
-
-<a id="whats-new-in-v041"></a>
-## What's New in `v0.4.1`
-
-- **Zero-Recompile Runtime Governance**:
-  - `PlannerPolicy`: immutable policy controlling dynamic OS/cgroup/Slurm/PBS headroom (`0.70`), low-RAM host clamping (`32 GiB`), worker min budget (`64 MiB`), live RSS governor backoff/growth hysteresis, and shared-storage sizing — with zero-config `None` / `"auto"` defaults.
-  - `RuntimeConfig`: process-wide &amp; context-managed `runtime_config()` control (plus `FULLPOS_*` env vars) over internal plan/thread-pool LRU capacities, FCT/tile/scratch limits, and numerical geometry tolerances.
-- **Open Physical &amp; Diagnostic Parameters**:
-  - `ThermodynamicConstants(..., top_pressure=0.1)`, `TropopauseConfig(lapse_rate=...)`, `CapeBounds`, `PtypeThresholds`, `storm_deviation`, `von_karman`, and finite-element Newton tolerances (`epsilon`, `max_epsilon_attempts`, `quad_newton_max_iters`) — keeping zero-config default hot paths bit-identical (`[-1.93%, +0.67%]` vs prior release).
-
-```python
-from fullpos import PlannerPolicy, ThermodynamicConstants, plan_stream_regrid, runtime_config
-
-policy = PlannerPolicy(headroom_fraction=0.75, low_ram_ceiling_bytes=16 * 1024**3)
-plan = plan_stream_regrid("era5_o320.zarr", target_grid="F480", max_mem="auto", policy=policy)
-
-with runtime_config(plan_cache_capacity=64):
-    thermo = ThermodynamicConstants(g=9.81, top_pressure=0.1)
-```
+- **Unified Grid, Physics &amp; Dynamics Ecosystem**: Spectral spherical harmonics (up to explicit transform limit `T_L` + Schmidt stretched / LAM E-zone), `GPMASSCOR` &amp; global spherical Poisson/flux-divergence, CY49R1 `arpifs/adiab` hybrid dynamics (`GPGRXYB`/`GPGRGEO`/`GPGRP`/`GPCTY`/`GPPWC`/`GPTCO3`), all 7 `fullpos.physics` modules (incl. `RADVIS` visibility &amp; 4-layer marine sea-fog), Gaussian (`F`/`N`/`O`) &amp; nested **HEALPix** (`quadtree` + SH), ORCA / Cubed-Sphere / LAEA / geostationary projections, xarray `.fp` accessor, Zarr v3 / Icechunk `O(1)` streaming, and companion [`gribx>=0.5.0`](https://github.com/skyborn-org/gribx) I/O.
+- **Runtime Governance &amp; Open Domain Constants**: Zero-recompile `PlannerPolicy` &amp; `RuntimeConfig` resource/cache governance alongside immutable, validated domain constant bundles (`ThermodynamicConstants`, `HybridDynamicsConstants`, `MassCorrectionConstants`, `MoistThermoConstants`, `SurfaceLayerConstants`, `PblConstants`, `CloudFogConstants`, `VisibilityThresholds`, `AerosolConstants`, `ConvectionConstants`, `GravityWaveConstants`).
+- **Native `float32` &amp; `float64` End-to-End**: Full `f64` internal Legendre quadrature, physics, and thermodynamic recurrences with native `f32` I/O buffers (`~1e-8` relative accuracy at ~50% peak RSS).
 
 ---
 
@@ -104,6 +85,10 @@ Measured on real **1979-01 ERA5 137-level** model data (`sh T639`, `reduced_gg N
 <a id="capabilities"></a>
 ## Capabilities
 
+- **Atmospheric Physics (`fullpos.physics`, 7 CY49R1 Modules)**: `moist_thermo` (`SATUR`/`CUADJTQ`/wet-bulb/LCL), `surface_layer` (`VEXCS`/`VUPDZ0`/`SPPCFL`/`VOSKIN`), `pbl` (PBL height, `VDFEIS`, Richardson, EDR, Ellrod CAT, microwave refractivity ducting, TOFD), `clouds_fog` (`CLDPP`, `RADVIS` visibility, 4-layer marine sea-fog), `aerosol` (CAMS 550 nm optics, 532 nm lidar, sea-salt &amp; dust), `convection` (`FPCINCAPE`, EDMF PBL, updraft plume, `CULIGHT`/`CULINOX`), and `gravity_wave` (SSO drag &amp; Scinocca non-orographic spectral GWD) — all with `O(ncol)` streaming and runtime `*Constants`.
+- **CY49R1 `arpifs/adiab` Hybrid Dynamics &amp; `GPMASSCOR`**: `diagnose_gphpre_extended`, `diagnose_gpgrxyb`, `diagnose_gpgrgeo`, `diagnose_gpgrp`, fused `diagnose_geopotential_gradient` / `diagnose_pressure_gradient_force`, `diagnose_gpcty`, `diagnose_gppwc`, `diagnose_gptco3`, `StreamingColumnTracerAccumulator`, `diagnose_gpmasscor`, `solve_spherical_poisson`, and `spectral_flux_divergence`.
+- **Spectral, Horizontal, Vertical, Ocean &amp; Streaming**: `ecTrans` global/LAM/Schmidt/HEALPix transforms, `MIR` conservative (`FCT`/`CAAS`) &amp; unstructured (`KNN`/`Voronoi`/`FE`/`Restructure`) regridding, spherical FVM `nabla_*`, `APACHE`/`LESCALE`/`927`/PPM/SL3D vertical remapping, ocean `z`/`sigma`/`isopycnal` &amp; Arakawa-C staggered operators, and `PlannerPolicy` / `RuntimeConfig` zero-swap Zarr v3 streaming.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QianyeSu/FullPos/main/docs/assets/capabilities-dark.svg" />
@@ -121,9 +106,11 @@ Measured on real **1979-01 ERA5 137-level** model data (`sh T639`, `reduced_gg N
 flowchart LR
     PY["Python API (xarray / NumPy / Zarr / gribx)"] --> RS["fullpos._fullpos_rs (PyO3, GIL-free)"]
     RS --> H["fullpos-horizontal (SUHOW, FPINT, WENO, Masks, MIR, HEALPix, Projections)"]
-    RS --> S["fullpos-spectral (SUGAW/SULEG, faer DGEMM, realfft, FPFILTER, HEALPix SH)"]
-    RS --> V["fullpos-vertical (APACHE/LESCALE, PP-chain, CAPE/CIN, SRH, MSF, PPTHPW)"]
+    RS --> P["fullpos-physics (Moist Thermo, Surface Layer, PBL, Clouds/Sea-Fog, Aerosol, Convection, GWD)"]
+    RS --> S["fullpos-spectral (SUGAW/SULEG, faer DGEMM, realfft, FPFILTER, HEALPix SH, GPMASSCOR, Poisson)"]
+    RS --> V["fullpos-vertical (APACHE/LESCALE, adiab GPHPRE/GPCTY/GPGRP, PP-chain, CAPE/SRH, MSF)"]
     H --> C["fullpos-core (CY49R1 YOMCST/YOMSTA, PlannerPolicy, RuntimeConfig, Grids)"]
+    P --> C
     S --> C
     V --> C
 ```
@@ -132,11 +119,14 @@ flowchart LR
 rust/
   fullpos-core/        OpenIFS CY49R1 YOMCST/YOMSTA constants, FullposFloat (f32/f64), grids, PlannerPolicy & worker-pool planner
   fullpos-horizontal/  SUHOW/FPINT/WENO/LSM, 1st/2nd/FCT conservative, GridBoxStats, KNN/Voronoi/FE, Nabla, Arakawa-C, Cubed-Sphere, .fpw mmap, ESMF/SCRIP
-  fullpos-spectral/    SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched, explicit ntrunc
-  fullpos-vertical/    GPHPRE/GPGEO/GPRCP, APACHE/LESCALE (incl. 927 PORO1!=PORO2), PPM conservative, SL3D, ocean z/sigma/isopycnal, CAPE/SRH, MSF/vvel, open constants
+  fullpos-physics/     CY49R1 moist_thermo, surface_layer, pbl, clouds_fog (RADVIS/sea-fog), aerosol (CAMS/lidar), convection (EDMF/CAPE/lightning), gravity_wave (SSO/spectral GWD)
+  fullpos-spectral/    SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched, GPMASSCOR, spherical Poisson/flux-div
+  fullpos-vertical/    GPHPRE/GPGEO/GPRCP, adiab (GPGRXYB/GPGRGEO/GPGRP/GPCTY/GPPWC/GPTCO3), APACHE/LESCALE (927), PPM conservative, SL3D, ocean, CAPE/SRH, MSF/vvel, open constants
   fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (GIL-free native exports)
 src/fullpos/
   api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs (+ .fp accessor, Zarr streaming & planners)
+  physics.py           PEP 562 lazy public facade for all 7 CY49R1 atmospheric physics modules, sea-fog/visibility, and domain constants
+  mass_correction.py   CY49R1 GPMASSCOR surface-pressure mass conservation, solve_spherical_poisson, spectral_flux_divergence & MassCorrectionConstants
   _fullpos_rs.pyi      PEP 561 static type stubs (py.typed)
   _ectrans.py          Thin shim forwarding spectral & horizontal kernels to fullpos._fullpos_rs
   _vertical_native.py  Thin shim forwarding vertical kernels to fullpos._fullpos_rs
@@ -367,7 +357,7 @@ PYTHONDONTWRITEBYTECODE=1 python -B -m pytest --noconftest -p no:cacheprovider -
 
 - **Web Portal &amp; Architecture Atlas**: [Read the Docs](https://fullpos.readthedocs.io/en/latest/) · [Tutorials Gallery](https://fullpos.readthedocs.io/en/latest/tutorials.html) · [Interactive Atlas](https://fullpos.readthedocs.io/en/latest/atlas.html) · [`CHANGELOG.md`](CHANGELOG.md) · [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt)
 - **Validation &amp; Parity Audit**: [`VALIDATION.md`](VALIDATION.md)
-- **Domain Guides**: [`docs/horizontal.rst`](docs/horizontal.rst) · [`docs/spectral.rst`](docs/spectral.rst) · [`docs/filtering.rst`](docs/filtering.rst) · [`docs/vertical.rst`](docs/vertical.rst) · [`docs/xarray.rst`](docs/xarray.rst) · [`docs/grib.rst`](docs/grib.rst) · [`docs/implementation_status.rst`](docs/implementation_status.rst)
+- **Domain Guides**: [`docs/horizontal.rst`](docs/horizontal.rst) · [`docs/spectral.rst`](docs/spectral.rst) · [`docs/filtering.rst`](docs/filtering.rst) · [`docs/vertical.rst`](docs/vertical.rst) · [`docs/physics.rst`](docs/physics.rst) · [`docs/xarray.rst`](docs/xarray.rst) · [`docs/grib.rst`](docs/grib.rst) · [`docs/implementation_status.rst`](docs/implementation_status.rst)
 
 ---
 
