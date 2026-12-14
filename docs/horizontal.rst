@@ -153,7 +153,10 @@ Phase 4C — Physical Corrections, Rotation, Bicubic QM / WENO & Projected Grids
   geographic winds and 2x2 tensors to projected grid axes.
 * **Physical Surface Orography Correction, Clipping & ``FPACHMT``**:
   ``correct_surface_orography`` (``FPCORPHY``/``FPPS``/``FPSATURCAP``),
-  ``clip_physical_fields`` (``FPCLIPHY``/``FPCORDYN``/``FPHOR12``), and
+  ``clip_physical_fields`` (``FPCLIPHY``/``FPCORDYN``/``FPHOR12`` including
+  CY50R1 ``srex``, ``xclph``, ``xclphmf``, ``xvein``, ``xvmaxth`` presets),
+  ``diagnose_simulated_reflectivity`` (CY50R1 ``GPPRS0D``),
+  ``diagnose_sim_ref_max`` (CY50R1 ``GPPSIMRX``), and
   ``diagnose_surface_achmt`` (Louis 1979 / Geleyn 1988 ``FPACHMT`` 2m/10m
   surface diagnostics).
 

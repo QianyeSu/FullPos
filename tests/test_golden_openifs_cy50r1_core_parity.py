@@ -25,6 +25,17 @@ def _has_vfe_native() -> bool:
     return all(hasattr(rs, name) for name in ("VfeConfig", "vfe_verderfe", "vfe_verints"))
 
 
+def _has_pos_refl_native() -> bool:
+    try:
+        import fullpos._fullpos_rs as rs
+    except ImportError:
+        return False
+    return all(
+        hasattr(rs, name)
+        for name in ("diagnose_sim_ref_max", "diagnose_simulated_reflectivity", "clip_physical_fields")
+    )
+
+
 @functools.lru_cache(maxsize=None)
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(CORE_FIXTURE_PATH)["cases"]
@@ -186,3 +197,66 @@ def test_verints_xarray_and_dask_cy50r1_golden_parity() -> None:
     out_da = pin_da.fp.verints(pinte, vertical_dim="level")
     assert hasattr(out_da.data, "dask")
     np.testing.assert_allclose(out_da.compute().values, gold, rtol=1e-11, atol=1e-12)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["f64", "f32"])
+def test_reflectivity_gpprs0d_and_sim_ref_max_cy50r1_golden_parity(dtype: Any) -> None:
+    if not _has_pos_refl_native():
+        pytest.skip("native extension does not expose CY50R1 reflectivity/clipping symbols")
+    from fullpos import clip_physical_fields, diagnose_sim_ref_max, diagnose_simulated_reflectivity
+
+    case = _load_cases()["reflectivity_fphor12"]
+    dt = np.dtype(dtype)
+    rtol, atol = (1e-11, 1e-12) if dt == np.float64 else (1e-4, 1e-4)
+
+    res = diagnose_simulated_reflectivity(
+        _arr(case["t"], dt),
+        _arr(case["presf"], dt),
+        specific_humidity=_arr(case["q"], dt),
+        cloud_liquid=_arr(case["qclc"], dt),
+        rain=_arr(case["qclr"], dt),
+        cloud_ice=_arr(case["qcli"], dt),
+        snow=_arr(case["qcls"], dt),
+        graupel=_arr(case["qclg"], dt),
+        r_moist=_arr(case["r_moist"], dt),
+        units="both",
+    )
+    assert res["simr"].dtype == dt
+    assert res["sredb"].dtype == dt
+    np.testing.assert_allclose(
+        res["simr"], _arr(case["golden_sim_mmh"], np.dtype(np.float64)), rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        res["sredb"], _arr(case["golden_sim_dbz"], np.dtype(np.float64)), rtol=rtol, atol=atol
+    )
+
+    nlev, ncol = int(case["nlev"]), int(case["ncol"])
+    z_top = np.linspace(12000.0, 500.0, nlev, dtype=dt)
+    geop = np.repeat(z_top[:, None] * dt.type(9.80665), ncol, axis=1)
+    orog = np.zeros(ncol, dtype=dt)
+    rmax_mmh = diagnose_sim_ref_max(
+        res["simr"], geopotential=geop, orography=orog, max_height_m=50000.0, axis=0
+    )
+    np.testing.assert_allclose(
+        rmax_mmh,
+        _arr(case["golden_sim_ref_max_mmh"], np.dtype(np.float64)),
+        rtol=rtol,
+        atol=atol,
+    )
+    rmax_dbz = diagnose_sim_ref_max(
+        res["sredb"], geopotential=geop, orography=orog, max_height_m=50000.0, axis=0
+    )
+    np.testing.assert_allclose(
+        rmax_dbz,
+        _arr(case["golden_sim_ref_max_dbz"], np.dtype(np.float64)),
+        rtol=rtol,
+        atol=atol,
+    )
+
+    # FPHOR12 KORR=4 positivity clamp parity (srex / xclph)
+    raw = _arr(case["fphor12_raw"], dt)
+    gold_clamped = _arr(case["fphor12_korr4_clamped"], np.dtype(np.float64))
+    for kind in ("srex", "xclph"):
+        clamped = clip_physical_fields(raw, kind)
+        assert clamped.dtype == dt
+        np.testing.assert_allclose(clamped, gold_clamped, rtol=rtol, atol=atol)
