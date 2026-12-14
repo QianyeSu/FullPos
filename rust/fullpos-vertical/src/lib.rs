@@ -21,6 +21,7 @@ pub mod mass_streamfunction;
 pub mod pp_chain;
 pub mod targets;
 pub mod vertical_velocity;
+pub mod vfe;
 
 pub use constants::ThermodynamicConstants;
 
@@ -173,6 +174,10 @@ pub use streaming_weather::{
 pub use vertical_velocity::{
     vertical_velocity_strided, StreamingVerticalVelocityState, VerticalVelocityConfig,
     VerticalVelocityOutput,
+};
+pub use vfe::{
+    verderfe_batch, verderfe_col_f64, verderfe_f32, verderfe_f64, verints_batch, verints_col_f64,
+    verints_f32, verints_f64, VerderfeScratch, VfeConfig, VfeSlice, VfeSliceMut,
 };
 pub use weather::{
     diagnose_cloud_base_hybrid, diagnose_cloud_base_hybrid_with_constants,

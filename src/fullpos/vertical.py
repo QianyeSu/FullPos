@@ -44,12 +44,15 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "StreamingWindGustAccumulator": ("._vertical.streaming", "StreamingWindGustAccumulator"),
     "ThermodynamicConstants": ("._vertical.constants", "ThermodynamicConstants"),
     "TropopauseConfig": ("._vertical.config", "TropopauseConfig"),
+    "VfeConfig": ("._vertical.vfe", "VfeConfig"),
+    "VfeConfigLike": ("._vertical.vfe", "VfeConfigLike"),
     "adjust_vertical_chunk_levels": ("._vertical.streaming", "adjust_vertical_chunk_levels"),
     "apache_pressure_interpolate": ("._vertical.remap_927", "apache_pressure_interpolate"),
     "apply_qm_limiter": ("._vertical.sl3d", "apply_qm_limiter"),
     "cap_saturation_humidity": ("._vertical.thermodynamics", "cap_saturation_humidity"),
     "column_cumsum": ("._vertical.column_cumsum", "column_cumsum"),
     "column_integral": ("._vertical.column_integral", "column_integral"),
+    "coerce_vfe_config": ("._vertical.vfe", "coerce_vfe_config"),
     "ctvtot": ("._vertical.thermodynamics", "ctvtot"),
     "diagnose_cape_cin": ("._vertical.thermodynamics", "diagnose_cape_cin"),
     "diagnose_cloud_base": ("._vertical.weather", "diagnose_cloud_base"),
@@ -102,6 +105,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "vertical_conservative_remap": ("._vertical.conservative", "vertical_conservative_remap"),
     "vertical_interpolate": ("._vertical.api", "vertical_interpolate"),
     "vertical_velocity": ("._vertical.vertical_velocity", "vertical_velocity"),
+    "verderfe": ("._vertical.vfe", "verderfe"),
+    "verints": ("._vertical.vfe", "verints"),
 }
 
 __all__ = sorted(_OBJECT_EXPORTS)
@@ -128,6 +133,13 @@ if TYPE_CHECKING:
     from ._vertical.vertical_velocity import (
         StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
         vertical_velocity as vertical_velocity,
+    )
+    from ._vertical.vfe import (
+        VfeConfig as VfeConfig,
+        VfeConfigLike as VfeConfigLike,
+        coerce_vfe_config as coerce_vfe_config,
+        verderfe as verderfe,
+        verints as verints,
     )
     from ._vertical.common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,

@@ -1,0 +1,794 @@
+"""OpenIFS CY50R1 Vertical Finite Element (VFE) operators (``VERDERFE`` / ``VERINTS``).
+
+Supports ``float32`` / ``float64`` NumPy arrays, ``xarray.DataArray`` objects,
+lazy Dask arrays, and dynamic planner budgeting (``budget`` / ``policy``) via
+:mod:`fullpos._vertical._stream_dispatch` without eagerly importing ``xarray``
+or ``dask``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+import math
+from typing import TYPE_CHECKING, Any, Literal, Union
+
+import numpy as np
+
+from .._resource_budget import (
+    PlannerPolicy,
+    ResourceBudget,
+    coerce_planner_policy,
+    resource_budget,
+    scoped_threads,
+)
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
+from ..metadata import append_history
+from ..native import load_native_fn
+from ._stream_dispatch import resolve_column_slab_size
+
+if TYPE_CHECKING:
+    import xarray as xr
+
+    from .._fullpos_rs import VfeConfig as VfeConfig
+
+VfeConfigLike = Union["VfeConfig", Mapping[str, Any], None]
+
+__all__ = [
+    "VfeConfig",
+    "VfeConfigLike",
+    "coerce_vfe_config",
+    "verderfe",
+    "verints",
+]
+
+_VFE_HALF_DIM_CANDIDATES: tuple[str, ...] = (
+    "half_level",
+    "level_half",
+    "p_half",
+    "p_h",
+    "ilev",
+    "ph_lev",
+    "level",
+    "lev",
+    "hybrid",
+    "eta",
+)
+_VFE_FULL_DIM_CANDIDATES: tuple[str, ...] = (
+    "level",
+    "lev",
+    "hybrid",
+    "eta",
+    "full_level",
+    "half_level",
+    "ilev",
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "VfeConfig":
+        val = load_native_fn("VfeConfig")
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def coerce_vfe_config(config: VfeConfigLike) -> VfeConfig | None:
+    """Normalize ``config`` to a validated native :class:`VfeConfig` or ``None`` for defaults."""
+    if config is None:
+        return None
+    cls = load_native_fn("VfeConfig")
+    if isinstance(config, cls):
+        return None if config.is_default else config
+    if isinstance(config, Mapping):
+        resolved = cls.from_mapping(config)
+        return None if resolved.is_default else resolved
+    raise TypeError(
+        f"config must be a VfeConfig instance, a mapping, or None; got {type(config).__name__!r}"
+    )
+
+
+def _format_vfe_history(base_op: str, resolved_cfg: Any) -> str:
+    if resolved_cfg is None or resolved_cfg.is_default:
+        return base_op
+    ov = resolved_cfg.overrides()
+    if not ov:
+        return base_op
+    items = ", ".join(f"{k}={v!r}" for k, v in ov.items())
+    return f"{base_op} config({items})"
+
+
+def _resolve_vfe_axis(
+    obj: Any,
+    *,
+    vertical_dim: str | None,
+    half_level_dim: str | None,
+    axis: int,
+    prefer_half: bool,
+    op_name: str,
+) -> tuple[str | None, int, tuple[str, ...], tuple[int, ...]]:
+    if is_dataset(obj):
+        raise TypeError(f"{op_name} expects an array or xarray.DataArray, not Dataset")
+    if getattr(obj, "ndim", 0) < 1:
+        raise ValueError(f"{op_name} requires at least 1D input")
+    if is_dataarray(obj):
+        vdim: str | None = half_level_dim if (prefer_half and half_level_dim is not None) else vertical_dim
+        if vdim is None:
+            cands = _VFE_HALF_DIM_CANDIDATES if prefer_half else _VFE_FULL_DIM_CANDIDATES
+            for cand in cands:
+                if cand in obj.dims:
+                    vdim = cand
+                    break
+        if vdim is None:
+            v_axis = axis if axis >= 0 else axis + obj.ndim
+            if v_axis < 0 or v_axis >= obj.ndim:
+                raise ValueError(f"axis {axis} out of bounds for {obj.ndim}D DataArray")
+            vdim = str(obj.dims[v_axis])
+        else:
+            if vdim not in obj.dims:
+                raise ValueError(f"vertical dim {vdim!r} not found in DataArray dims {obj.dims!r}")
+            v_axis = obj.dims.index(vdim)
+        spatial_dims = tuple(str(d) for d in obj.dims if str(d) != vdim)
+        spatial_shape = tuple(int(obj.sizes[d]) for d in spatial_dims)
+        return vdim, v_axis, spatial_dims, spatial_shape
+
+    ndim = int(obj.ndim)
+    v_axis = axis if axis >= 0 else axis + ndim
+    if v_axis < 0 or v_axis >= ndim:
+        raise ValueError(f"axis {axis} out of bounds for {ndim}D array")
+    shape = tuple(int(s) for s in obj.shape)
+    return None, v_axis, (), shape[:v_axis] + shape[v_axis + 1 :]
+
+
+def _raw_array(obj: Any) -> Any:
+    return obj.data if is_dataarray(obj) else np.asarray(obj)
+
+
+def _is_lazy_any(obj: Any) -> bool:
+    if obj is None:
+        return False
+    if is_dataarray(obj):
+        return getattr(obj, "chunks", None) is not None or is_dask_array(obj.data)
+    return is_dask_array(obj)
+
+
+def _resolve_work_dtype(arrays: Sequence[Any]) -> np.dtype[Any]:
+    dtypes = [np.dtype(getattr(a, "dtype", np.float64)) for a in arrays if a is not None]
+    if dtypes and all(dt == np.dtype(np.float32) for dt in dtypes):
+        return np.dtype(np.float32)
+    return np.dtype(np.float64)
+
+
+def _to_col_lev(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
+    ax = v_axis + arr.ndim if v_axis < 0 else v_axis
+    moved = arr if ax == arr.ndim - 1 else np.moveaxis(arr, ax, -1)
+    n_v = moved.shape[-1]
+    ncol = moved.size // max(1, n_v)
+    contig = (
+        moved
+        if (moved.dtype == dtype and moved.flags.c_contiguous)
+        else np.ascontiguousarray(moved, dtype=dtype)
+    )
+    return contig.reshape((ncol, n_v))
+
+
+def _from_col_lev(arr_2d: np.ndarray, spatial_shape: tuple[int, ...], v_axis: int) -> np.ndarray:
+    reshaped = arr_2d.reshape((*spatial_shape, arr_2d.shape[1]))
+    ax = v_axis + reshaped.ndim if v_axis < 0 else v_axis
+    return reshaped if ax == reshaped.ndim - 1 else np.moveaxis(reshaped, -1, ax)
+
+
+def _align_verderfe_aux(
+    val: Any,
+    *,
+    is_primary_da: bool,
+    primary: Any,
+    vdim: str | None,
+    v_axis: int,
+    expected_vlen: int,
+    spatial_shape: tuple[int, ...],
+    spatial_dims: tuple[str, ...],
+    name: str,
+) -> tuple[Any, bool]:
+    """Validate and align ``delph`` / ``rdelpf`` (shared 1D profile or matching N-D field)."""
+    if is_primary_da and is_dataarray(val) and val.ndim == primary.ndim and vdim is not None:
+        other_vdims = [str(d) for d in val.dims if str(d) not in spatial_dims]
+        if len(other_vdims) == 1 and set(str(d) for d in val.dims) == set(
+            (*spatial_dims, other_vdims[0])
+        ):
+            target_dims = tuple(
+                other_vdims[0] if str(d) == vdim else str(d) for d in primary.dims
+            )
+            if tuple(str(d) for d in val.dims) != target_dims:
+                val = val.transpose(*target_dims)
+
+    raw = _raw_array(val)
+    if getattr(raw, "ndim", -1) == 1 and int(raw.shape[0]) == expected_vlen:
+        return (np.asarray(raw), True)
+    expected_shape = (*spatial_shape[:v_axis], expected_vlen, *spatial_shape[v_axis:])
+    if tuple(int(s) for s in raw.shape) != expected_shape:
+        raise ValueError(
+            f"{name} shape {tuple(raw.shape)!r} does not match expected {expected_shape!r} "
+            f"or 1D profile ({expected_vlen},)"
+        )
+    return (raw, False)
+
+
+def _align_pcorr(
+    pcorr: Any,
+    *,
+    is_primary_da: bool,
+    spatial_dims: tuple[str, ...],
+    spatial_shape: tuple[int, ...],
+    work_dtype: np.dtype[Any],
+) -> tuple[Any, bool]:
+    """Return ``(normalized_pcorr_or_None, is_scalar)``."""
+    if pcorr is None:
+        return None, False
+    if isinstance(pcorr, (int, float, np.number)) and not isinstance(pcorr, bool):
+        return np.asarray([float(pcorr)], dtype=work_dtype), True
+    if (
+        is_primary_da
+        and is_dataarray(pcorr)
+        and spatial_dims
+        and set(str(d) for d in pcorr.dims) == set(spatial_dims)
+        and tuple(str(d) for d in pcorr.dims) != spatial_dims
+    ):
+        pcorr = pcorr.transpose(*spatial_dims)
+    raw = _raw_array(pcorr)
+    if getattr(raw, "ndim", 0) == 0:
+        return np.asarray([float(np.asarray(raw).item())], dtype=work_dtype), True
+    if tuple(int(s) for s in raw.shape) != spatial_shape:
+        raise ValueError(
+            f"pcorr shape {tuple(raw.shape)!r} does not match spatial shape {spatial_shape!r}"
+        )
+    return raw, False
+
+
+def _wrap_da_output(
+    template: xr.DataArray,
+    data: Any,
+    *,
+    drop_vdim: str | None,
+    out_name: str,
+    long_name: str,
+    units: str | None,
+    keep_attrs: bool,
+    history_entry: str,
+) -> xr.DataArray:
+    xr_mod = import_xarray()
+    if drop_vdim is not None:
+        dims = tuple(str(d) for d in template.dims if str(d) != drop_vdim)
+        coords = {
+            k: v
+            for k, v in template.coords.items()
+            if drop_vdim not in v.dims and all(str(cd) in dims for cd in v.dims)
+        }
+    else:
+        dims = tuple(str(d) for d in template.dims)
+        coords = dict(template.coords)
+
+    attrs: dict[str, Any] = {}
+    if keep_attrs:
+        attrs = dict(template.attrs)
+        attrs["long_name"] = long_name
+        if units is not None:
+            attrs["units"] = units
+        attrs = append_history(attrs, history_entry)
+    return xr_mod.DataArray(data, dims=dims, coords=coords, name=out_name, attrs=attrs)
+
+
+def _resolve_explicit_col_chunk(chunks: Any, vdim: str | None) -> int | Literal["auto"]:
+    if chunks is None:
+        return "auto"
+    if isinstance(chunks, bool):
+        raise ValueError("chunks must be a positive integer, mapping, or None, not bool")
+    if isinstance(chunks, int):
+        if chunks <= 0:
+            raise ValueError(f"chunks must be positive, got {chunks}")
+        return int(chunks)
+    if isinstance(chunks, Mapping):
+        prod = 1
+        found = False
+        for k, v in chunks.items():
+            if v is None or v == -1:
+                continue
+            if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) <= 0:
+                raise ValueError(f"chunk size for {k!r} must be a positive integer, got {v!r}")
+            if vdim is None or str(k) != vdim:
+                prod *= int(v)
+                found = True
+        return prod if found else "auto"
+    raise TypeError(f"chunks must be an int, mapping, or None; got {type(chunks).__name__!r}")
+
+
+def _resolve_planner_args(
+    budget: ResourceBudget | None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None,
+) -> tuple[ResourceBudget | None, PlannerPolicy | None]:
+    eff_policy = coerce_planner_policy(policy)
+    if budget is None and eff_policy is not None:
+        eff_budget: ResourceBudget | None = ResourceBudget(policy=eff_policy)
+    else:
+        eff_budget = budget
+    return eff_budget, eff_policy
+
+
+def _enter_planner_ctx(
+    eff_budget: ResourceBudget | None,
+    num_threads: int | None,
+) -> tuple[Any, Any]:
+    b_ctx = resource_budget(eff_budget) if eff_budget is not None else nullcontext()
+    t_ctx = scoped_threads(num_threads) if num_threads is not None else nullcontext()
+    return b_ctx, t_ctx
+
+
+def _run_verderfe_block(
+    native_fn: Any,
+    deta_arr: np.ndarray,
+    delph_blk: np.ndarray,
+    delph_shared: bool,
+    rdelpf_blk: np.ndarray,
+    rdelpf_shared: bool,
+    pin_blk: np.ndarray,
+    pcorr_blk: np.ndarray | None,
+    pcorr_scalar: bool,
+    v_axis: int,
+    nlev: int,
+    work_dtype: np.dtype[Any],
+    resolved_cfg: Any,
+    batch_cols: int,
+) -> np.ndarray:
+    ax = v_axis + pin_blk.ndim if v_axis < 0 else v_axis
+    spatial_shape = pin_blk.shape[:ax] + pin_blk.shape[ax + 1 :]
+    pin_2d = _to_col_lev(pin_blk, ax, work_dtype)
+    ncol = pin_2d.shape[0]
+    nh = nlev + 1
+
+    delph_in = (
+        np.ascontiguousarray(delph_blk, dtype=work_dtype).reshape(-1)
+        if delph_shared
+        else _to_col_lev(delph_blk, ax, work_dtype)
+    )
+    rdelpf_in = (
+        np.ascontiguousarray(rdelpf_blk, dtype=work_dtype).reshape(-1)
+        if rdelpf_shared
+        else _to_col_lev(rdelpf_blk, ax, work_dtype)
+    )
+    if pcorr_blk is None:
+        pcorr_in = None
+    elif pcorr_scalar:
+        val = float(np.asarray(pcorr_blk, dtype=work_dtype).reshape(-1)[0])
+        pcorr_in = np.full(min(ncol, batch_cols), val, dtype=work_dtype)
+    else:
+        pcorr_in = np.ascontiguousarray(pcorr_blk, dtype=work_dtype).reshape(-1)
+
+    if batch_cols >= ncol:
+        out_2d = native_fn(
+            deta_arr,
+            delph_in,
+            rdelpf_in,
+            pin_2d,
+            pcorr=pcorr_in,
+            config=resolved_cfg,
+        )
+        return _from_col_lev(out_2d, spatial_shape, ax)
+
+    out_2d = np.empty((ncol, nh), dtype=work_dtype)
+    for c0 in range(0, ncol, batch_cols):
+        c1 = min(ncol, c0 + batch_cols)
+        dp_c = delph_in if delph_shared else delph_in[c0:c1]
+        rd_c = rdelpf_in if rdelpf_shared else rdelpf_in[c0:c1]
+        if pcorr_in is None:
+            pc_c = None
+        elif pcorr_scalar:
+            pc_c = pcorr_in[: c1 - c0]
+        else:
+            pc_c = pcorr_in[c0:c1]
+        out_2d[c0:c1] = native_fn(
+            deta_arr,
+            dp_c,
+            rd_c,
+            pin_2d[c0:c1],
+            pcorr=pc_c,
+            config=resolved_cfg,
+        )
+    return _from_col_lev(out_2d, spatial_shape, ax)
+
+
+def _run_verints_block(
+    native_fn: Any,
+    pinte_arr: np.ndarray,
+    pin_blk: np.ndarray,
+    v_axis: int,
+    work_dtype: np.dtype[Any],
+    resolved_cfg: Any,
+    batch_cols: int,
+) -> np.ndarray:
+    ax = v_axis + pin_blk.ndim if v_axis < 0 else v_axis
+    spatial_shape = pin_blk.shape[:ax] + pin_blk.shape[ax + 1 :]
+    pin_2d = _to_col_lev(pin_blk, ax, work_dtype)
+    ncol = pin_2d.shape[0]
+    if batch_cols >= ncol:
+        out_1d = native_fn(pinte_arr, pin_2d, config=resolved_cfg)
+    else:
+        out_1d = np.empty((ncol,), dtype=work_dtype)
+        for c0 in range(0, ncol, batch_cols):
+            c1 = min(ncol, c0 + batch_cols)
+            out_1d[c0:c1] = native_fn(pinte_arr, pin_2d[c0:c1], config=resolved_cfg)
+    return np.asarray(out_1d, dtype=work_dtype).reshape(spatial_shape)
+
+
+def verderfe(
+    pin: Any,
+    delph: Any,
+    rdelpf: Any,
+    deta_ratio: Any,
+    *,
+    pcorr: Any = None,
+    config: VfeConfigLike = None,
+    vertical_dim: str | None = None,
+    half_level_dim: str | None = None,
+    axis: int = -1,
+    chunks: Any = None,
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+) -> Any:
+    """Compute OpenIFS CY50R1 ``VERDERFE`` compatible finite-element vertical derivative.
+
+    Parameters
+    ----------
+    pin:
+        Input half-level field of length ``nlev + 1`` along ``axis`` / ``half_level_dim``.
+    delph:
+        Full-level hydrostatic pressure thickness ``delta_prehyd`` of length ``nlev`` along
+        the vertical axis (either matching ``pin`` spatial shape or 1D ``(nlev,)``).
+    rdelpf:
+        Half-level reciprocal pressure spacing ``1 / delta_prehyd`` of length ``nlev + 1``
+        (either matching ``pin`` spatial shape or 1D ``(nlev + 1,)``).
+    deta_ratio:
+        1D ``delta_eta_d / delta_eta_i`` ratios at full levels (length ``nlev``).
+    pcorr:
+        Optional bottom sub-diagonal correction factor (scalar or spatial array matching
+        non-vertical dimensions of ``pin``).
+    config:
+        Optional :class:`VfeConfig` or mapping overriding VFE knobs.
+    vertical_dim, half_level_dim, axis:
+        Vertical axis selector for ``xarray.DataArray`` and NumPy/Dask inputs.
+    chunks:
+        Optional explicit column slab size or chunk mapping.
+    budget, policy:
+        Optional :class:`ResourceBudget` and :class:`PlannerPolicy` routed through
+        :func:`fullpos._vertical._stream_dispatch.resolve_column_slab_size`.
+    num_threads:
+        Optional scoped Rayon thread count.
+    keep_attrs:
+        Preserve CF attributes and append history when ``pin`` is an ``xarray.DataArray``.
+    """
+    resolved_cfg = coerce_vfe_config(config)
+    is_da = is_dataarray(pin)
+    vdim, v_axis, spatial_dims, spatial_shape = _resolve_vfe_axis(
+        pin,
+        vertical_dim=vertical_dim,
+        half_level_dim=half_level_dim,
+        axis=axis,
+        prefer_half=True,
+        op_name="verderfe",
+    )
+    nh = int(pin.shape[v_axis])
+    if nh < 2:
+        raise ValueError(f"verderfe requires at least 2 half levels (nlev >= 1), got {nh}")
+    nlev = nh - 1
+
+    deta_arr = np.ascontiguousarray(np.asarray(_raw_array(deta_ratio)), dtype=np.float64).reshape(-1)
+    if deta_arr.shape != (nlev,):
+        raise ValueError(f"deta_ratio must be 1D of length {nlev}, got shape {deta_arr.shape!r}")
+
+    delph_raw, delph_shared = _align_verderfe_aux(
+        delph,
+        is_primary_da=is_da,
+        primary=pin,
+        vdim=vdim,
+        v_axis=v_axis,
+        expected_vlen=nlev,
+        spatial_shape=spatial_shape,
+        spatial_dims=spatial_dims,
+        name="delph",
+    )
+    rdelpf_raw, rdelpf_shared = _align_verderfe_aux(
+        rdelpf,
+        is_primary_da=is_da,
+        primary=pin,
+        vdim=vdim,
+        v_axis=v_axis,
+        expected_vlen=nh,
+        spatial_shape=spatial_shape,
+        spatial_dims=spatial_dims,
+        name="rdelpf",
+    )
+
+    pin_raw = _raw_array(pin)
+    float_check = [pin_raw, delph_raw, rdelpf_raw]
+    if pcorr is not None and not isinstance(pcorr, (int, float, np.number, bool)):
+        pcorr_check = _raw_array(pcorr)
+        if getattr(pcorr_check, "ndim", 0) > 0:
+            float_check.append(pcorr_check)
+    work_dtype = _resolve_work_dtype(float_check)
+    pcorr_raw, pcorr_scalar = _align_pcorr(
+        pcorr,
+        is_primary_da=is_da,
+        spatial_dims=spatial_dims,
+        spatial_shape=spatial_shape,
+        work_dtype=work_dtype,
+    )
+
+    ncol = max(1, math.prod(spatial_shape))
+    chunk_arg = _resolve_explicit_col_chunk(chunks, vdim)
+    eff_budget, eff_policy = _resolve_planner_args(budget, policy)
+    batch_cols = resolve_column_slab_size(
+        ncol,
+        nh,
+        work_dtype.itemsize,
+        name="vfe_verderfe",
+        n_fields=3,
+        fixed_table_bytes=(nh + nlev) * 8,
+        scratch_per_col_bytes=nh * 16 + nlev * 8,
+        output_state_bytes=0,
+        chunk_size=chunk_arg,
+        budget=eff_budget,
+        policy=eff_policy,
+    )
+    native_fn = load_native_fn("vfe_verderfe")
+
+    has_lazy = _is_lazy_any(pin) or _is_lazy_any(delph) or _is_lazy_any(rdelpf) or _is_lazy_any(pcorr)
+    if has_lazy:
+        import dask
+        import dask.array as lazy_da
+
+        pin_d = pin_raw if is_dask_array(pin_raw) else lazy_da.from_array(np.asarray(pin_raw), chunks=pin_raw.shape)
+        if len(pin_d.chunks[v_axis]) > 1:
+            pin_d = pin_d.rechunk({v_axis: -1})
+        sp_chunks = pin_d.chunks[:v_axis] + pin_d.chunks[v_axis + 1 :]
+        if any(math.isnan(c) for dc in sp_chunks for c in dc):
+            pin_d = pin_d.rechunk({i: -1 for i in range(pin_d.ndim)})
+            sp_chunks = pin_d.chunks[:v_axis] + pin_d.chunks[v_axis + 1 :]
+
+        full_chunks = (*sp_chunks[:v_axis], (nlev,), *sp_chunks[v_axis:])
+        half_chunks = (*sp_chunks[:v_axis], (nh,), *sp_chunks[v_axis:])
+
+        def _prep_nd(arr: Any, shared: bool, target_chunks: tuple[tuple[int, ...], ...]) -> Any:
+            if shared:
+                return None
+            da_arr = arr if is_dask_array(arr) else lazy_da.from_array(np.asarray(arr), chunks=target_chunks)
+            if da_arr.chunks != target_chunks:
+                da_arr = da_arr.rechunk(target_chunks)
+            return da_arr.to_delayed()
+
+        d_pin = pin_d.to_delayed()
+        d_delph = _prep_nd(delph_raw, delph_shared, full_chunks)
+        d_rdelpf = _prep_nd(rdelpf_raw, rdelpf_shared, half_chunks)
+        d_pcorr = (
+            None
+            if (pcorr_raw is None or pcorr_scalar)
+            else (
+                pcorr_raw
+                if is_dask_array(pcorr_raw)
+                else lazy_da.from_array(np.asarray(pcorr_raw), chunks=sp_chunks)
+            ).rechunk(sp_chunks).to_delayed()
+        )
+
+        sp_grid = tuple(len(c) for c in sp_chunks)
+        out_grid = np.empty((*sp_grid[:v_axis], 1, *sp_grid[v_axis:]), dtype=object)
+
+        def _run_delayed(
+            p_blk: Any,
+            dp_blk: Any,
+            rd_blk: Any,
+            pc_blk: Any,
+        ) -> np.ndarray:
+            b_ctx, t_ctx = _enter_planner_ctx(eff_budget, num_threads)
+            with b_ctx, t_ctx:
+                return _run_verderfe_block(
+                    native_fn,
+                    deta_arr,
+                    delph_raw if delph_shared else np.asarray(dp_blk),
+                    delph_shared,
+                    rdelpf_raw if rdelpf_shared else np.asarray(rd_blk),
+                    rdelpf_shared,
+                    np.asarray(p_blk),
+                    (pcorr_raw if pcorr_scalar else np.asarray(pc_blk)) if pcorr_raw is not None else None,
+                    pcorr_scalar,
+                    v_axis,
+                    nlev,
+                    work_dtype,
+                    resolved_cfg,
+                    batch_cols,
+                )
+
+        for sp_idx in np.ndindex(*sp_grid):
+            idx_3d = (*sp_idx[:v_axis], 0, *sp_idx[v_axis:])
+            blk_sp = tuple(int(sp_chunks[i][sp_idx[i]]) for i in range(len(sp_grid)))
+            blk_shape = (*blk_sp[:v_axis], nh, *blk_sp[v_axis:])
+            delayed_tile = dask.delayed(_run_delayed)(
+                d_pin[idx_3d],
+                None if d_delph is None else d_delph[idx_3d],
+                None if d_rdelpf is None else d_rdelpf[idx_3d],
+                None if d_pcorr is None else (d_pcorr[()] if d_pcorr.ndim == 0 else d_pcorr[sp_idx]),
+            )
+            out_grid[idx_3d] = lazy_da.from_delayed(delayed_tile, shape=blk_shape, dtype=work_dtype)
+
+        out_arr: Any = out_grid.item() if out_grid.ndim == 0 else lazy_da.block(out_grid.tolist())
+    else:
+        b_ctx, t_ctx = _enter_planner_ctx(eff_budget, num_threads)
+        with b_ctx, t_ctx:
+            out_arr = _run_verderfe_block(
+                native_fn,
+                deta_arr,
+                np.asarray(delph_raw),
+                delph_shared,
+                np.asarray(rdelpf_raw),
+                rdelpf_shared,
+                np.asarray(pin_raw),
+                None if pcorr_raw is None else np.asarray(pcorr_raw),
+                pcorr_scalar,
+                v_axis,
+                nlev,
+                work_dtype,
+                resolved_cfg,
+                batch_cols,
+            )
+
+    if not is_da:
+        return out_arr
+    return _wrap_da_output(
+        pin,
+        out_arr,
+        drop_vdim=None,
+        out_name=str(pin.name or "verderfe"),
+        long_name="Compatible VFE vertical derivative (VERDERFE)",
+        units=pin.attrs.get("units") if keep_attrs else None,
+        keep_attrs=keep_attrs,
+        history_entry=_format_vfe_history("fullpos verderfe", resolved_cfg),
+    )
+
+
+def verints(
+    pin: Any,
+    pinte: Any,
+    *,
+    config: VfeConfigLike = None,
+    vertical_dim: str | None = None,
+    axis: int = -1,
+    chunks: Any = None,
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+) -> Any:
+    """Compute OpenIFS CY50R1 ``VERINTS`` full vertical integral in VFE discretization.
+
+    Parameters
+    ----------
+    pin:
+        Input vertical field of length ``klevin`` along ``axis`` / ``vertical_dim``.
+    pinte:
+        2D ``(klevout, klevin)`` VFE integration matrix (or 1D ``(klevin,)`` weight vector).
+    config:
+        Optional :class:`VfeConfig` or mapping (``pinte_row`` selects row of ``pinte``,
+        defaulting to the terminal row ``klevout - 1``).
+    vertical_dim, axis:
+        Vertical axis selector for ``xarray.DataArray`` and NumPy/Dask inputs.
+    chunks:
+        Optional explicit column slab size or chunk mapping.
+    budget, policy:
+        Optional :class:`ResourceBudget` and :class:`PlannerPolicy` routed through
+        :func:`fullpos._vertical._stream_dispatch.resolve_column_slab_size`.
+    num_threads:
+        Optional scoped Rayon thread count.
+    keep_attrs:
+        Preserve CF attributes and append history when ``pin`` is an ``xarray.DataArray``.
+    """
+    resolved_cfg = coerce_vfe_config(config)
+    is_da = is_dataarray(pin)
+    vdim, v_axis, _spatial_dims, spatial_shape = _resolve_vfe_axis(
+        pin,
+        vertical_dim=vertical_dim,
+        half_level_dim=None,
+        axis=axis,
+        prefer_half=False,
+        op_name="verints",
+    )
+    klevin = int(pin.shape[v_axis])
+    if klevin < 1:
+        raise ValueError(f"verints requires klevin >= 1, got {klevin}")
+
+    pinte_raw = np.ascontiguousarray(np.asarray(_raw_array(pinte)), dtype=np.float64)
+    if pinte_raw.ndim == 1:
+        pinte_arr: np.ndarray = pinte_raw.reshape((1, int(pinte_raw.shape[0])))
+    elif pinte_raw.ndim == 2:
+        pinte_arr = pinte_raw
+    else:
+        raise ValueError(f"pinte must be 1D or 2D, got {pinte_raw.ndim}D")
+    pinte_shape = tuple(int(s) for s in pinte_arr.shape)
+    if len(pinte_shape) != 2 or pinte_shape[1] != klevin or pinte_shape[0] < 1:
+        raise ValueError(
+            f"pinte shape {pinte_shape!r} incompatible with klevin={klevin}"
+        )
+
+    pin_raw = _raw_array(pin)
+    work_dtype = _resolve_work_dtype([pin_raw])
+    ncol = max(1, math.prod(spatial_shape))
+    chunk_arg = _resolve_explicit_col_chunk(chunks, vdim)
+    eff_budget, eff_policy = _resolve_planner_args(budget, policy)
+    batch_cols = resolve_column_slab_size(
+        ncol,
+        klevin,
+        work_dtype.itemsize,
+        name="vfe_verints",
+        n_fields=1,
+        fixed_table_bytes=pinte_arr.size * 8,
+        scratch_per_col_bytes=klevin * 8,
+        output_state_bytes=0,
+        chunk_size=chunk_arg,
+        budget=eff_budget,
+        policy=eff_policy,
+    )
+    native_fn = load_native_fn("vfe_verints")
+
+    if _is_lazy_any(pin):
+        import dask.array as lazy_da
+
+        pin_d = pin_raw if is_dask_array(pin_raw) else lazy_da.from_array(np.asarray(pin_raw), chunks=pin_raw.shape)
+        if len(pin_d.chunks[v_axis]) > 1:
+            pin_d = pin_d.rechunk({v_axis: -1})
+        out_chunks = pin_d.chunks[:v_axis] + pin_d.chunks[v_axis + 1 :]
+        out_meta = np.empty((0,) * len(spatial_shape), dtype=work_dtype)
+
+        def _map_fn(blk: np.ndarray) -> np.ndarray:
+            b_ctx, t_ctx = _enter_planner_ctx(eff_budget, num_threads)
+            with b_ctx, t_ctx:
+                return _run_verints_block(
+                    native_fn,
+                    pinte_arr,
+                    np.asarray(blk),
+                    v_axis,
+                    work_dtype,
+                    resolved_cfg,
+                    batch_cols,
+                )
+
+        out_arr: Any = lazy_da.map_blocks(
+            _map_fn,
+            pin_d,
+            dtype=work_dtype,
+            drop_axis=[v_axis],
+            chunks=out_chunks,
+            meta=out_meta,
+        )
+    else:
+        b_ctx, t_ctx = _enter_planner_ctx(eff_budget, num_threads)
+        with b_ctx, t_ctx:
+            out_arr = _run_verints_block(
+                native_fn,
+                pinte_arr,
+                np.asarray(pin_raw),
+                v_axis,
+                work_dtype,
+                resolved_cfg,
+                batch_cols,
+            )
+
+    if not is_da:
+        return out_arr
+    return _wrap_da_output(
+        pin,
+        out_arr,
+        drop_vdim=vdim,
+        out_name=f"{pin.name}_verints" if pin.name else "verints",
+        long_name="Full VFE vertical integral (VERINTS)",
+        units=pin.attrs.get("units") if keep_attrs else None,
+        keep_attrs=keep_attrs,
+        history_entry=_format_vfe_history("fullpos verints", resolved_cfg),
+    )

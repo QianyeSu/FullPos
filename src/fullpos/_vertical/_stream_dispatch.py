@@ -10,15 +10,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from .._resource_budget import (
     _DEFAULT_PLANNER_POLICY,
     OperatorCostProfile,
+    PlannerPolicy,
+    ResourceBudget,
     _resolve_per_worker_budget_bytes,
+    coerce_planner_policy,
     get_active_resource_budget,
     resolve_budget_value,
     resolve_planner_policy_dict,
@@ -217,6 +220,62 @@ def estimate_vertical_interp_memory(
     }
 
 
+def resolve_column_slab_size(
+    ncol: int,
+    nlev: int,
+    itemsize: int,
+    *,
+    name: str,
+    n_fields: int = 1,
+    fixed_table_bytes: int = 0,
+    scratch_per_col_bytes: int = 0,
+    output_state_bytes: int = 0,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+) -> int:
+    """Resolve dynamic column slab size using ``OperatorCostProfile`` and ``resolve_slab_chunk_size``."""
+    eff_ncol = max(1, int(ncol))
+    eff_nlev = max(1, int(nlev))
+    eff_item = max(1, int(itemsize))
+    eff_fields = max(1, int(n_fields))
+    eff_budget = budget if budget is not None else get_active_resource_budget()
+    explicit_policy = coerce_planner_policy(policy)
+    base_policy = (
+        explicit_policy
+        or (eff_budget.policy if eff_budget is not None else None)
+        or _DEFAULT_PLANNER_POLICY
+    )
+    eff_policy: PlannerPolicy = base_policy
+    if (
+        (eff_budget is None or eff_budget.slab_max_levels is None)
+        and base_policy.slab_max_levels == _DEFAULT_PLANNER_POLICY.slab_max_levels
+    ):
+        eff_policy = replace(base_policy, slab_min_levels=1, slab_max_levels=max(64, eff_ncol))
+
+    op = OperatorCostProfile(
+        name=name,
+        fixed_table_bytes=max(0, int(fixed_table_bytes)),
+        scratch_bytes_per_unit=max(0, int(scratch_per_col_bytes)),
+        output_state_bytes=max(0, int(output_state_bytes)),
+        optimal_min_batch=1,
+        optimal_max_batch=eff_ncol,
+        batch_axis_kind="point",
+    )
+    return int(
+        resolve_slab_chunk_size(
+            eff_ncol,
+            eff_nlev,
+            eff_item,
+            n_active_fields=eff_fields,
+            chunk_size=chunk_size,
+            budget=eff_budget,
+            policy=eff_policy,
+            operator=op,
+        )
+    )
+
+
 def resolve_leading_slab_chunks(
     obj: Any,
     *,
@@ -228,6 +287,8 @@ def resolve_leading_slab_chunks(
     bk0: float | None = None,
     vertical_streaming_supported: bool = True,
     explicit_chunks: dict[str, int] | None = None,
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
 ) -> dict[str, int] | None:
     """Choose budget-bounded leading-dimension chunks without splitting excluded dims."""
     if explicit_chunks is not None:
@@ -237,10 +298,11 @@ def resolve_leading_slab_chunks(
     if not leading_dims:
         return None
 
-    budget = get_active_resource_budget()
-    policy_obj, _ = resolve_planner_policy_dict(None, budget)
+    eff_budget = budget if budget is not None else get_active_resource_budget()
+    explicit_policy = coerce_planner_policy(policy)
+    policy_obj, _ = resolve_planner_policy_dict(explicit_policy, eff_budget)
     eff_policy = policy_obj if policy_obj is not None else _DEFAULT_PLANNER_POLICY
-    per_worker_budget = _resolve_per_worker_budget_bytes(budget)
+    per_worker_budget = _resolve_per_worker_budget_bytes(eff_budget)
 
     nlev = max(1, int(obj.sizes[vdim])) if (vdim is not None and vdim in obj.dims) else 1
     eff_nout = max(1, int(nout)) if nout is not None else nlev
@@ -280,40 +342,50 @@ def resolve_leading_slab_chunks(
             budget_cols = max(1, allowed_bytes // bytes_per_col)
             target_cols = budget_cols if target_cols is None else min(target_cols, budget_cols)
 
-    if budget is not None:
-        if budget.vertical_chunk_levels is not None and not vertical_streaming_supported:
-            v_levels = max(1, int(budget.vertical_chunk_levels))
+    if eff_budget is not None or explicit_policy is not None:
+        if eff_budget is not None and eff_budget.vertical_chunk_levels is not None and not vertical_streaming_supported:
+            v_levels = max(1, int(eff_budget.vertical_chunk_levels))
             if v_levels < nlev:
                 v_cols = max(1, (ncol * v_levels) // nlev)
                 target_cols = v_cols if target_cols is None else min(target_cols, v_cols)
 
         eff_min_bytes = int(
             resolve_budget_value(
-                None,
-                budget,
+                explicit_policy,
+                eff_budget,
                 "slab_min_chunk_bytes",
                 eff_policy.slab_min_chunk_bytes,
             )
         )
         eff_target_bytes = int(
             resolve_budget_value(
-                None,
-                budget,
+                explicit_policy,
+                eff_budget,
                 "slab_target_bytes",
                 eff_policy.slab_target_bytes,
             )
         )
         if (
-            budget.policy is not None
-            or budget.slab_min_chunk_bytes is not None
-            or budget.slab_target_bytes is not None
+            explicit_policy is not None
+            or (
+                eff_budget is not None
+                and (
+                    eff_budget.policy is not None
+                    or eff_budget.slab_min_chunk_bytes is not None
+                    or eff_budget.slab_target_bytes is not None
+                )
+            )
         ) and full_working_bytes > eff_min_bytes:
             p_cols = max(1, eff_target_bytes // bytes_per_col)
             target_cols = p_cols if target_cols is None else min(target_cols, p_cols)
 
-        clamp_low = True if budget.clamp_low_ram is None else bool(budget.clamp_low_ram)
+        clamp_low = (
+            True
+            if (eff_budget is None or eff_budget.clamp_low_ram is None)
+            else bool(eff_budget.clamp_low_ram)
+        )
         if clamp_low and eff_policy.low_ram_ceiling_bytes > 0:
-            if budget.policy is not None:
+            if explicit_policy is not None or (eff_budget is not None and eff_budget.policy is not None):
                 low_cap = max(
                     bytes_per_col,
                     int(eff_policy.low_ram_ceiling_bytes * float(eff_policy.slab_budget_fraction)),

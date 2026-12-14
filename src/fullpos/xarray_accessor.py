@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     import xarray as xr
 
     from ._vertical.constants import ThermodynamicConstantsLike
+    from ._vertical.vfe import VfeConfigLike
     from .interpolation.zarr_io import StreamRegridPlan, WorkerPoolPlan
 
 _ObjT = TypeVar("_ObjT", bound="xr.DataArray | xr.Dataset")
@@ -1210,6 +1211,39 @@ class FullposDataArrayAccessor(
             num_threads=num_threads,
         )
 
+    def verderfe(
+        self, delph: Any, rdelpf: Any, deta_ratio: Any, *,
+        pcorr: Any = None, config: VfeConfigLike = None,
+        vertical_dim: str | None = None, half_level_dim: str | None = None,
+        axis: int = -1, chunks: dict[str, int] | int | None = None,
+        budget: Any = None, policy: Any = None,
+        max_mem: int | float | str | None = None, num_threads: int | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute OpenIFS CY50R1 ``VERDERFE`` vertical derivative via :func:`fullpos.vertical.verderfe`."""
+        return _call_op(
+            "._vertical.vfe", "verderfe", self._obj, delph, rdelpf, deta_ratio,
+            pcorr=pcorr, config=config, vertical_dim=vertical_dim,
+            half_level_dim=half_level_dim, axis=axis, chunks=chunks,
+            budget=budget, policy=policy, max_mem=max_mem, num_threads=num_threads,
+            keep_attrs=keep_attrs,
+        )
+
+    def verints(
+        self, pinte: Any, *, config: VfeConfigLike = None,
+        vertical_dim: str | None = None, axis: int = -1,
+        chunks: dict[str, int] | int | None = None, budget: Any = None,
+        policy: Any = None, max_mem: int | float | str | None = None,
+        num_threads: int | None = None, keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute OpenIFS CY50R1 ``VERINTS`` full vertical integral via :func:`fullpos.vertical.verints`."""
+        return _call_op(
+            "._vertical.vfe", "verints", self._obj, pinte,
+            config=config, vertical_dim=vertical_dim, axis=axis, chunks=chunks,
+            budget=budget, policy=policy, max_mem=max_mem, num_threads=num_threads,
+            keep_attrs=keep_attrs,
+        )
+
     def ocean_vertical_interpolate(
         self, target: str = "depth", *, levels: Any = None,
         source_depth: Any = None, target_depth: Any = None,
@@ -2102,6 +2136,57 @@ class FullposDatasetAccessor(
             vertical_dim=vertical_dim, chunks=chunks, auto_stream=auto_stream,
             max_mem=max_mem, keep_attrs=keep_attrs, constants=constants,
             num_threads=num_threads,
+        )
+
+    def verderfe(
+        self, *, pin: Any = None, delph: Any = None, rdelpf: Any = None,
+        deta_ratio: Any = None, pcorr: Any = None, config: VfeConfigLike = None,
+        vertical_dim: str | None = None, half_level_dim: str | None = None,
+        axis: int = -1, chunks: dict[str, int] | int | None = None,
+        budget: Any = None, policy: Any = None,
+        max_mem: int | float | str | None = None, num_threads: int | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute OpenIFS CY50R1 ``VERDERFE`` vertical derivative from Dataset variables."""
+        pin_da = self._resolve_ds_var(pin, ("pin", "field", "x"), "pin")
+        delph_da = self._resolve_ds_var(delph, ("delph", "delp", "dp"), "delph")
+        rdelpf_da = self._resolve_ds_var(rdelpf, ("rdelpf", "rdelp"), "rdelpf")
+        if deta_ratio is None or isinstance(deta_ratio, str):
+            deta_arg = self._resolve_ds_var(
+                deta_ratio, ("deta_ratio", "veta_ratio"), "deta_ratio"
+            )
+        else:
+            deta_arg = deta_ratio
+        if pcorr is None and ("pcorr" in self._obj.data_vars or "pcorr" in self._obj.coords):
+            pcorr_arg: Any = self._obj["pcorr"]
+        else:
+            pcorr_arg = self._resolve_opt_ds(pcorr, "pcorr")
+        return _call_op(
+            "._vertical.vfe", "verderfe", pin_da, delph_da, rdelpf_da, deta_arg,
+            pcorr=pcorr_arg, config=config, vertical_dim=vertical_dim,
+            half_level_dim=half_level_dim, axis=axis, chunks=chunks,
+            budget=budget, policy=policy, max_mem=max_mem, num_threads=num_threads,
+            keep_attrs=keep_attrs,
+        )
+
+    def verints(
+        self, pinte: Any = None, *, pin: Any = None, config: VfeConfigLike = None,
+        vertical_dim: str | None = None, axis: int = -1,
+        chunks: dict[str, int] | int | None = None, budget: Any = None,
+        policy: Any = None, max_mem: int | float | str | None = None,
+        num_threads: int | None = None, keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute OpenIFS CY50R1 ``VERINTS`` full vertical integral from Dataset variables."""
+        pin_da = self._resolve_ds_var(pin, ("pin", "field", "x"), "pin")
+        if pinte is None or isinstance(pinte, str):
+            pinte_arg = self._resolve_ds_var(pinte, ("pinte", "vfe_inte"), "pinte")
+        else:
+            pinte_arg = pinte
+        return _call_op(
+            "._vertical.vfe", "verints", pin_da, pinte_arg,
+            config=config, vertical_dim=vertical_dim, axis=axis, chunks=chunks,
+            budget=budget, policy=policy, max_mem=max_mem, num_threads=num_threads,
+            keep_attrs=keep_attrs,
         )
 
     def ocean_vertical_interpolate(

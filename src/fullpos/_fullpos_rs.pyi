@@ -5871,3 +5871,46 @@ def gpmasscor_surface_pressure(
     mode: str | int | None = "weighted",
     constants: MassCorrectionConstants | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
+
+# --- vfe.rs ---
+class VfeConfig:
+    def __init__(
+        self,
+        *,
+        default_pcorr: float | None = None,
+        apply_pcorr: bool | None = None,
+        pinte_row: int | None = None,
+        validate_inputs: bool | None = None,
+    ) -> None: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> VfeConfig: ...
+    @property
+    def default_pcorr(self) -> float: ...
+    @property
+    def apply_pcorr(self) -> bool: ...
+    @property
+    def pinte_row(self) -> int | None: ...
+    @property
+    def validate_inputs(self) -> bool: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def overrides(self) -> dict[str, Any]: ...
+    def replace(self, **kwargs: Any) -> VfeConfig: ...
+
+def vfe_verderfe(
+    deta_ratio: Any,
+    delph: Any,
+    rdelpf: Any,
+    pin: Any,
+    *,
+    pcorr: Any | None = None,
+    config: VfeConfig | Mapping[str, Any] | None = None,
+) -> NDArray[Any]: ...
+
+def vfe_verints(
+    pinte: Any,
+    pin: Any,
+    *,
+    config: VfeConfig | Mapping[str, Any] | None = None,
+) -> NDArray[Any]: ...
