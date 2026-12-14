@@ -3488,7 +3488,7 @@ impl CloudOutBufs {
     }
 }
 
-fn validate_cloud_thresholds(base_threshold: f64, ceiling_threshold: f64) -> Result<()> {
+pub(crate) fn validate_cloud_thresholds(base_threshold: f64, ceiling_threshold: f64) -> Result<()> {
     if !base_threshold.is_finite() || !(0.0..=1.0).contains(&base_threshold) {
         return Err(FullposError::InvalidArgument(format!(
             "base_threshold must be in [0, 1], got {base_threshold}"
@@ -3518,8 +3518,10 @@ fn find_cloud_indices(
         if k_base.is_none() && hit_base {
             k_base = Some(k);
         }
-        if hit_ceil {
+        if k_ceil.is_none() && hit_ceil {
             k_ceil = Some(k);
+        }
+        if k_base.is_some() && k_ceil.is_some() {
             break;
         }
     }
@@ -3833,7 +3835,7 @@ fn run_cloud_base_hybrid_chunk(
             let mut p_below_base = f64::NAN;
             let mut z_below_ceil = f64::NAN;
             let mut p_below_ceil = f64::NAN;
-            let mut t_bot = f64::NAN;
+            let mut t_bot_raw = f64::NAN;
             let mut p_bot_full = f64::NAN;
             let mut z_bot_full = f64::NAN;
 
@@ -3849,16 +3851,14 @@ fn run_cloud_base_hybrid_chunk(
                     ctx.top_pressure,
                     ctx.prefix,
                 )?;
-                let t_k = match ctx.temperature {
-                    Some(ref tl) => {
-                        let tv = tl.get_at(outer, k, col, nlev, n_inner);
-                        if tv.is_finite() {
-                            tv
-                        } else {
-                            ppsta_t_fast_with_tc(pf_k, fast_ln_f64(pf_k), ctx.thermo)
-                        }
-                    }
-                    None => ppsta_t_fast_with_tc(pf_k, fast_ln_f64(pf_k), ctx.thermo),
+                let t_raw = match ctx.temperature {
+                    Some(ref tl) => tl.get_at(outer, k, col, nlev, n_inner),
+                    None => f64::NAN,
+                };
+                let t_k = if t_raw.is_finite() {
+                    t_raw
+                } else {
+                    ppsta_t_fast_with_tc(pf_k, fast_ln_f64(pf_k), ctx.thermo)
                 };
                 let r_k = if let Some(ref ql) = ctx.specific_humidity {
                     let qv = ql.get_at(outer, k, col, nlev, n_inner);
@@ -3874,7 +3874,7 @@ fn run_cloud_base_hybrid_chunk(
                 let z_k = phi_f * ctx.inv_rg;
 
                 if k == nlev - 1 {
-                    t_bot = t_k;
+                    t_bot_raw = t_raw;
                     p_bot_full = pf_k;
                     z_bot_full = z_k;
                 }
@@ -3938,7 +3938,7 @@ fn run_cloud_base_hybrid_chunk(
                 if let Some(ref ql) = ctx.specific_humidity {
                     let q0 = ql.get_at(outer, nlev - 1, col, nlev, n_inner);
                     let (zl, pl) =
-                        lcl_from_state_with_tc(p_bot_full, t_bot, q0, z_bot_full, ctx.thermo);
+                        lcl_from_state_with_tc(p_bot_full, t_bot_raw, q0, z_bot_full, ctx.thermo);
                     zb = zl;
                     pb = pl;
                 }

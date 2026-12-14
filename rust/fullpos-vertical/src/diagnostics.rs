@@ -769,7 +769,7 @@ fn troplev_col_with_tc(
                 }
             }
         } else if pk > config.troplev_p_max_pa && kltrop == ilevm2 {
-            kltrop = jlev - 1;
+            kltrop = (jlev - 1).max(1);
         }
     }
     kltrop
@@ -837,7 +837,7 @@ fn troplev_layer_col_with_tc(
                 }
             }
         } else if pk > config.troplev_p_max_pa && kltrop == ilevm2 {
-            kltrop = jlev - 1;
+            kltrop = (jlev - 1).max(1);
         }
     }
     kltrop
@@ -1186,7 +1186,8 @@ fn wmo_tropopause_col_with_tc(
     let satisfies_2km_check = |k_start: usize, z_c: f64, t_c: f64| -> bool {
         let z_top = z_c + check_depth_m;
         let mut checked_any = false;
-        for m in (0..=k_start).rev() {
+        let m_start = (k_start + 1).min(nlev - 1);
+        for m in (0..=m_start).rev() {
             let dz = z[m] - z_c;
             if dz <= 1.0 {
                 continue;
@@ -1197,7 +1198,7 @@ fn wmo_tropopause_col_with_tc(
                 if mean_gamma > gamma_wmo {
                     return false;
                 }
-            } else {
+            } else if m + 1 < nlev {
                 // Interpolate T at exact z_top between level m+1 (below z_top) and m (above z_top)
                 let denom = z[m] - z[m + 1];
                 if denom > 0.0 {
@@ -1209,6 +1210,8 @@ fn wmo_tropopause_col_with_tc(
                     }
                     checked_any = true;
                 }
+                break;
+            } else {
                 break;
             }
         }
@@ -1524,8 +1527,9 @@ fn eval_tropopause_col_into(
                 ),
                 4 => troplev_wmo_col_with_tc(t_col, p_col, config, thermo, z_buf),
                 _ => unreachable!("validated tropopause mode 0..=4"),
-            };
-            let idx = kltrop.clamp(1, nlev) - 1;
+            }
+            .clamp(1, nlev);
+            let idx = kltrop - 1;
             lvl_c[local_j] = kltrop as i32;
             p_c.set_f64(local_j, p_col[idx]);
             t_c.set_f64(local_j, t_col[idx]);
@@ -3294,7 +3298,11 @@ impl CapeColScratch {
             } else {
                 Vec::new()
             },
-            foew_tmin: fast_foew_f64_with_tc(bounds.t_min, 1.0, thermo),
+            foew_tmin: fast_foew_f64_with_tc(
+                bounds.t_min,
+                fortran_step(thermo.t_ref() - bounds.t_min),
+                thermo,
+            ),
             zbin_dirty: false,
         }
     }
@@ -3439,6 +3447,9 @@ impl CapeParcelState {
 
     #[inline(always)]
     pub(crate) fn finalize(self, cfg: &CapeConfig) -> (f64, f64, i32, i32, i32) {
+        if !self.pcape.is_finite() || !self.pcin.is_finite() {
+            return (f64::NAN, f64::NAN, -1, -1, -1);
+        }
         let zbincape = fortran_step(self.pcape - cfg.gcapemin);
         let pcin = zbincape * cfg.gcinmax.min(self.pcin) + (1.0 - zbincape) * cfg.gmiscinv;
         (self.pcape, pcin, self.klcl, self.kfcl, self.klnb)
@@ -3562,6 +3573,12 @@ pub(crate) fn fpcincape_ascent_point_undiluted(
 ) {
     let zt1 = st.zt;
     let zqv1 = st.zqv;
+    if !zt1.is_finite() || !zqv1.is_finite() || !inv_p_prev.is_finite() || !zlog.is_finite() {
+        st.zt = f64::NAN;
+        st.zqv = f64::NAN;
+        st.cached_zqs = None;
+        return;
+    }
     let mut zzt = zt1;
 
     if is_sat {
@@ -3708,6 +3725,22 @@ fn fpcincape_buoyancy_step(
     bounds: &CapeBounds,
     thermo: &CustomThermo,
 ) -> bool {
+    if !st.pcape.is_finite()
+        || !st.pcin.is_finite()
+        || !st.zt.is_finite()
+        || !st.zqv.is_finite()
+        || !inv_p_k.is_finite()
+        || !ztv2_k.is_finite()
+        || (!is_launch && !zrt_env_zdlog_k.is_finite())
+        || !zqsenv_k.is_finite()
+    {
+        st.pcape = f64::NAN;
+        st.pcin = f64::NAN;
+        st.klcl = -1;
+        st.kfcl = -1;
+        st.klnb = -1;
+        return false;
+    }
     let zt_clamped = st.zt.clamp(bounds.t_min, bounds.t_max);
     let zqs = match st.cached_zqs {
         Some(qs) if zt_clamped == st.zt => qs,
@@ -3947,7 +3980,7 @@ fn fpcincape_col(
             thermo,
         );
 
-        if jlev == ntcvim + 1 {
+        if !st.pcape.is_finite() || jlev == ntcvim + 1 {
             break;
         }
 
@@ -4170,6 +4203,22 @@ fn fpcincape_col_4(
         }
         for i in 0..4 {
             let st = &mut states[i];
+            if !st.pcape.is_finite()
+                || !st.pcin.is_finite()
+                || !st.zt.is_finite()
+                || !st.zqv.is_finite()
+                || !inv_p.is_finite()
+                || !ztv2.is_finite()
+                || !zrt_env_zdlog.is_finite()
+                || !zqsenv_k.is_finite()
+            {
+                st.pcape = f64::NAN;
+                st.pcin = f64::NAN;
+                st.klcl = -1;
+                st.kfcl = -1;
+                st.klnb = -1;
+                continue;
+            }
             let sat = is_sat[i];
             let ztv1 = st.zt * (1.0 + thermo.retv() * st.zqv);
             let zrt = (ztv1 / ztv2 - 1.0) * zrt_env_zdlog;
@@ -4194,7 +4243,7 @@ fn fpcincape_col_4(
             }
         }
 
-        if jlev == ntcvim + 1 {
+        if states.iter().all(|st| !st.pcape.is_finite()) || jlev == ntcvim + 1 {
             break;
         }
 
@@ -4324,7 +4373,7 @@ fn fpcincape_col_4(
                     states[i].cached_zqs = Some(qs_next);
                 }
             }
-        } else if n_sat == 0 {
+        } else if n_sat == 0 && states.iter().all(|s| s.zt.is_finite() && s.zqv.is_finite()) {
             // All 4 parcels dry: branchless 4-wide dry Newton loop
             let zt1 = [states[0].zt, states[1].zt, states[2].zt, states[3].zt];
             if zlog < 0.0
@@ -4508,7 +4557,13 @@ fn scan_cape_launch_levels(
         if is_mixed_layer && j_lvl == klev {
             pmlcape = c;
         }
-        if c > best_cape {
+        if !c.is_finite() || !ci.is_finite() {
+            best_cape = f64::NAN;
+            best_cin = f64::NAN;
+            best_lcl = -1;
+            best_lfc = -1;
+            best_el = -1;
+        } else if !best_cape.is_nan() && c > best_cape {
             best_cape = c;
             best_cin = ci;
             best_lcl = lcl;
@@ -4711,7 +4766,9 @@ fn fpcica_col(
                 pt, prp, pqv, ilev, ntcvim, false, cfg, scratch, bounds, thermo,
             );
 
-            if cls_res.0 >= best_cape {
+            if cls_res.0.is_nan() || cls_res.1.is_nan() || best_cape.is_nan() || best_cin.is_nan() {
+                pack((f64::NAN, f64::NAN, -1, -1, -1), prp, 0.0)
+            } else if cls_res.0 >= best_cape {
                 pack(cls_res, &ext_p[..=klev], 0.0)
             } else {
                 pack((best_cape, best_cin, best_lcl, best_lfc, best_el), prp, 0.0)
@@ -9577,7 +9634,7 @@ mod tier1_parity_tests {
                         kltrop = jlev;
                     }
                 } else if presf[j] > cfg.troplev_p_max_pa && kltrop == ilevm2 {
-                    kltrop = jlev - 1;
+                    kltrop = (jlev - 1).max(1);
                 }
             }
 
@@ -9705,7 +9762,7 @@ mod tier1_parity_tests {
                     _ => unreachable!(),
                 }
             } else if presf[j] > cfg.troplev_p_max_pa && kltrop == ilevm2 {
-                kltrop = jlev - 1;
+                kltrop = (jlev - 1).max(1);
             }
         }
         kltrop
@@ -9981,8 +10038,8 @@ mod tier1_parity_tests {
             )
             .unwrap();
             assert_eq!(
-                r_hi.level_index[0], 0,
-                "p > p_max at jlev=1 => KLTROP=0 (mode={mode})"
+                r_hi.level_index[0], 1,
+                "p > p_max at jlev=1 => clamped 1-based KLTROP=1 (mode={mode})"
             );
             assert_eq!(r_hi.pressure[0], p_hi[0]);
         }

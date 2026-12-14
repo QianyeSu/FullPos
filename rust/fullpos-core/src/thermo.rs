@@ -399,7 +399,7 @@ pub fn troplev_stability_col(
                 kltrop = jlev;
             }
         } else if pk > p_max_pa && kltrop == ilevm2 {
-            kltrop = jlev - 1;
+            kltrop = (jlev - 1).max(1);
         }
     }
     kltrop

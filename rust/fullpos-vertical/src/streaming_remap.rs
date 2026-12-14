@@ -18,8 +18,9 @@ use crate::conservative_remap::{
 use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::hydrostatic::{LN_TOP_FLOOR, PP_PRESSURE_FLOOR};
 use crate::ocean::{
-    eval_hermite, is_below_seafloor, ocean_potential_density_point, pchip_edge_slope,
-    pchip_interior_slope, IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
+    eval_hermite, is_below_seafloor, is_land_bathymetry, ocean_potential_density_point,
+    pchip_edge_slope, pchip_interior_slope, IsopycnalInversionMode, OceanDepthMethod, OceanEos,
+    OceanExtrapolateMode,
 };
 use crate::pp_chain::{
     ctstar_point_with_tc, pp_lnp_zgam, ppgeop_below_full_dep, ppgeop_extrap_below_surface,
@@ -3674,7 +3675,7 @@ fn process_ocean_tile_1d(
         let j = col_start + lj;
         let b_depth = ctx.bottom_depth.map(|b| b[j]);
         if let Some(h) = b_depth {
-            if !h.is_finite() || (ctx.positive_down && h <= 0.0) {
+            if is_land_bathymetry(h, ctx.positive_down) {
                 continue;
             }
         }
@@ -3783,7 +3784,7 @@ fn process_ocean_tile_strided(
             let j = row_col_start + lj;
             let b_depth = ctx.bottom_depth.map(|b| b[j]);
             if let Some(h) = b_depth {
-                if !h.is_finite() || (ctx.positive_down && h <= 0.0) {
+                if is_land_bathymetry(h, ctx.positive_down) {
                     continue;
                 }
             }

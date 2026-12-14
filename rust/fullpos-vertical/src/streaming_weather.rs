@@ -752,6 +752,7 @@ impl StreamingCloudBaseAccumulator {
         constants: ThermodynamicConstants,
         input_itemsize: usize,
     ) -> Result<Self> {
+        crate::weather::validate_cloud_thresholds(base_threshold, ceiling_threshold)?;
         let ncol = ps.len();
         let zs = match z_sfc {
             Some(z) => z.to_vec(),
@@ -1025,13 +1026,13 @@ impl CloudBaseTile<'_> {
             cloud_threshold_hits(cc, ctx.base_threshold, ctx.ceiling_threshold);
         if hit_base && self.found_base[lj] == 0 {
             self.cloud_base[lj] = z_k;
-            self.cloud_base_agl[lj] = (z_k - zs_j).max(0.0);
+            self.cloud_base_agl[lj] = z_k - zs_j;
             self.cloud_base_p[lj] = pf_k;
             self.found_base[lj] = 1;
         }
         if hit_ceil && self.found_ceil[lj] == 0 {
             self.ceiling[lj] = z_k;
-            self.ceiling_agl[lj] = (z_k - zs_j).max(0.0);
+            self.ceiling_agl[lj] = z_k - zs_j;
             self.ceiling_p[lj] = pf_k;
             self.found_ceil[lj] = 1;
         }
@@ -1149,6 +1150,11 @@ impl StreamingSrhAccumulator {
         constants: ThermodynamicConstants,
         input_itemsize: usize,
     ) -> Result<Self> {
+        if !top_height_m.is_finite() || top_height_m <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "top_height_m must be positive and finite, got {top_height_m}"
+            )));
+        }
         let ncol = ps.len();
         if storm_u.len() != ncol || storm_v.len() != ncol {
             return Err(FullposError::DimensionMismatch {
@@ -1451,6 +1457,11 @@ impl SrhTile<'_> {
         self.phi_half[lj] += rt * lnpr;
 
         if can_pair {
+            if !self.prev_phi[lj].is_finite() || !phi_f.is_finite() || !z_thresh.is_finite() {
+                self.srh[lj] = f64::NAN;
+                self.done[lj] = 1;
+                return true;
+            }
             // Exact match to `fpsrh_col_with_tc`: `mask = 1 if prev_phi <= z_thresh else 0`
             if self.prev_phi[lj] <= z_thresh {
                 let dz = (phi_f - self.prev_phi[lj]) / ctx.rg;
@@ -1598,6 +1609,32 @@ impl Default for WindGustOptions<'_> {
     }
 }
 
+fn validate_ascending_hybrid_half_pressures(ak: &[f64], bk: &[f64], ps: &[f64]) -> Result<()> {
+    let nlev = ak.len().saturating_sub(1);
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let (ps_min, ps_max) = validate_surface_pressures(ps, ps.len())?;
+    if !ps.is_empty() {
+        for p_s in [ps_min, ps_max] {
+            let mut prev = ak[0] + bk[0] * p_s;
+            if !prev.is_finite() || prev < 0.0 {
+                return Err(FullposError::InvalidArgument(
+                    "hybrid half-level pressures must be finite and non-negative".to_string(),
+                ));
+            }
+            for k in 1..=nlev {
+                let v = ak[k] + bk[k] * p_s;
+                if !v.is_finite() || v <= prev {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "hybrid half-level pressures must be strictly ascending (index {k}: {prev} -> {v})"
+                    )));
+                }
+                prev = v;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Bottom-up PBL & 850/950 hPa wind-gust accumulator (`SPPGUST`) with early exit above 850 hPa.
 #[derive(Debug, Clone)]
 pub struct StreamingWindGustAccumulator {
@@ -1652,8 +1689,7 @@ impl StreamingWindGustAccumulator {
                 "invalid dimensions for StreamingWindGustAccumulator".to_string(),
             ));
         }
-        validate_hybrid_coeffs(ak, bk, nlev)?;
-        let _ = validate_surface_pressures(ps, ncol)?;
+        validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
         for (opt, name) in [
             (options.u_star, "u_star"),
             (options.roughness_length, "roughness_length"),
@@ -2116,7 +2152,7 @@ impl StreamingPrecipitationTypeAccumulator {
                 "invalid ak/bk for StreamingPrecipitationTypeAccumulator".to_string(),
             ));
         }
-        validate_hybrid_coeffs(ak, bk, nlev)?;
+        validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
         let t_sfc_opt = if let Some(ts) = options.t_sfc {
             if ts.len() != ncol {
                 return Err(FullposError::DimensionMismatch {
@@ -2785,6 +2821,30 @@ impl StreamingCapeCinAccumulator {
         constants: ThermodynamicConstants,
         input_itemsize: usize,
     ) -> Result<Self> {
+        let def = CapeConfig::default();
+        if config.cape_type != 1 {
+            return Err(FullposError::InvalidArgument(format!(
+                "StreamingCapeCinAccumulator only supports surface-parcel CAPE (cape_type=1), got {}",
+                config.cape_type
+            )));
+        }
+        if config.pentra != 0.0
+            || config.ladae
+            || !config.ldmul
+            || !config.lneige
+            || config.pmldep != def.pmldep
+            || config.gcapepsd != def.gcapepsd
+            || config.ncapepsd.is_some()
+        {
+            return Err(FullposError::InvalidArgument(
+                "StreamingCapeCinAccumulator does not support entrainment (pentra/ladae), mixed-layer (pmldep/ldmul), or screen-level (lneige/gcapepsd/ncapepsd) CapeConfig overrides".to_string(),
+            ));
+        }
+        if config.ncapeiter == 0 {
+            return Err(FullposError::InvalidArgument(
+                "ncapeiter must be >= 1".to_string(),
+            ));
+        }
         let bounds = CapeBounds::from_runtime_config();
         bounds.validate()?;
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, orog, constants)?;
@@ -2892,7 +2952,11 @@ impl StreamingCapeCinAccumulator {
 
         let hparts = hydro.update_parts_mut();
         let thermo = hparts.constants.into_effective_custom()?;
-        let foew_tmin = fast_foew_f64_with_tc(bounds.t_min, 1.0, &thermo);
+        let foew_tmin = fast_foew_f64_with_tc(
+            bounds.t_min,
+            fortran_step(thermo.t_ref() - bounds.t_min),
+            &thermo,
+        );
         let ak = hparts.ak;
         let bk = hparts.bk;
         let ps = hparts.ps;
@@ -3160,6 +3224,9 @@ impl StreamingCapeCinAccumulator {
             .iter()
             .zip(cape.iter())
             .map(|(&ci, &ca)| {
+                if !ca.is_finite() || !ci.is_finite() {
+                    return f64::NAN;
+                }
                 let zbincape = fortran_step(ca - gcapemin);
                 zbincape * gcinmax.min(ci) + (1.0 - zbincape) * gmiscinv
             })
@@ -3311,7 +3378,10 @@ mod capecin_parity_tests {
             }
         }
         let tc = ThermodynamicConstants::default();
-        let cfg = CapeConfig::default();
+        let cfg = CapeConfig {
+            cape_type: 1,
+            ..CapeConfig::default()
+        };
         let mono = crate::diagnostics::fpcincape_with_config_and_bounds(
             &t,
             &q,
@@ -3825,9 +3895,8 @@ impl StreamingTropopauseAccumulator {
                 "invalid ak/bk for StreamingTropopauseAccumulator (requires nlev >= 3)".to_string(),
             ));
         }
-        validate_hybrid_coeffs(ak, bk, nlev)?;
+        validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
         let ncol = ps.len();
-        let _ = validate_surface_pressures(ps, ncol)?;
         if let Some(orog) = options.orography_geopotential {
             if orog.len() != ncol {
                 return Err(FullposError::dim_mismatch(
@@ -4479,15 +4548,27 @@ impl<'a> TropopauseTile<'a> {
                     k_cand: k_glob as u32,
                     flags: 0,
                 };
-                match test_wmo_cand_at_level(
+                let step = match test_wmo_cand_at_level(
                     &mut cand,
-                    z_k,
-                    tk,
                     wmo.z1,
                     h.t1,
+                    wmo.z2,
+                    h.t2,
                     gamma_wmo,
                     check_depth,
                 ) {
+                    CandStep::Pending => test_wmo_cand_at_level(
+                        &mut cand,
+                        z_k,
+                        tk,
+                        wmo.z1,
+                        h.t1,
+                        gamma_wmo,
+                        check_depth,
+                    ),
+                    other => other,
+                };
+                match step {
                     CandStep::Confirmed if wmo.queue.is_empty() => {
                         wmo.confirmed = 1;
                         wmo.queue.clear();
@@ -4817,7 +4898,7 @@ impl<'a> TropopauseTile<'a> {
                 self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
             }
         } else if k_glob == 0 && pf > ctx.config.troplev_p_max_pa {
-            self.record_output(lj, i32::from(MODE == 2), pf, tk, phi_f);
+            self.record_output(lj, 1, pf, tk, phi_f);
         }
 
         let can_exit = if MODE == 2 {
@@ -5987,7 +6068,7 @@ mod tests {
             &bk_rev,
             &ps,
             Some(&orog),
-            CapeConfig::default(),
+            cape_cfg,
             0.0,
             tc,
             8,
@@ -6005,7 +6086,7 @@ mod tests {
                 &bk_rev,
                 &ps,
                 Some(&orog),
-                CapeConfig::default(),
+                cape_cfg,
                 0.0,
                 tc,
                 8,

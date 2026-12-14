@@ -318,6 +318,12 @@ impl StreamingBudgetAccumulator {
                     .to_string(),
             ));
         }
+        if self.levels_accumulated > 0 && phi_chunk.is_some() != self.has_explicit_phi {
+            return Err(FullposError::InvalidArgument(
+                "cannot mix explicit phi chunks and hydrostatic (phi=None) chunks in StreamingBudgetAccumulator"
+                    .to_string(),
+            ));
+        }
         if phi_chunk.is_none() {
             self.hydrostatic.validate_chunk_range(k_start, k_stop)?;
         } else if k_start >= k_stop || k_stop > self.nlev {
@@ -325,8 +331,6 @@ impl StreamingBudgetAccumulator {
                 "invalid chunk range [{k_start}, {k_stop}) for nlev={}",
                 self.nlev
             )));
-        } else {
-            self.has_explicit_phi = true;
         }
         let chunk_levels = k_stop - k_start;
         self.validate_chunk_inputs(
@@ -339,16 +343,26 @@ impl StreamingBudgetAccumulator {
             n_outer,
             n_inner,
         )?;
+        let custom_opt = if use_default_thermo(Some(self.hydrostatic.constants())) {
+            None
+        } else {
+            Some(self.hydrostatic.constants().into_effective_custom()?)
+        };
         if self.ncol == 0 {
             if phi_chunk.is_none() {
                 self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
             }
+            self.has_explicit_phi = phi_chunk.is_some();
             self.levels_accumulated += chunk_levels;
             return Ok(());
         }
 
-        let constants = *self.hydrostatic.constants();
-        if use_default_thermo(Some(&constants)) {
+        if let Some(custom) = custom_opt {
+            self.update_hybrid_chunk_impl(
+                k_start, k_stop, u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk, n_outer, n_inner,
+                custom,
+            );
+        } else {
             self.update_hybrid_chunk_impl(
                 k_start,
                 k_stop,
@@ -361,16 +375,11 @@ impl StreamingBudgetAccumulator {
                 n_inner,
                 DefaultThermo,
             );
-        } else {
-            let custom = constants.into_effective_custom()?;
-            self.update_hybrid_chunk_impl(
-                k_start, k_stop, u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk, n_outer, n_inner,
-                custom,
-            );
         }
         if phi_chunk.is_none() {
             self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
         }
+        self.has_explicit_phi = phi_chunk.is_some();
         self.levels_accumulated += chunk_levels;
         Ok(())
     }
@@ -401,6 +410,12 @@ impl StreamingBudgetAccumulator {
                     .to_string(),
             ));
         }
+        if self.levels_accumulated > 0 && phi_chunk.is_some() != self.has_explicit_phi {
+            return Err(FullposError::InvalidArgument(
+                "cannot mix explicit phi chunks and hydrostatic (phi=None) chunks in StreamingBudgetAccumulator"
+                    .to_string(),
+            ));
+        }
         if phi_chunk.is_none() {
             self.hydrostatic.validate_chunk_range(k_start, k_stop)?;
         } else if k_start >= k_stop || k_stop > self.nlev {
@@ -408,8 +423,6 @@ impl StreamingBudgetAccumulator {
                 "invalid chunk range [{k_start}, {k_stop}) for nlev={}",
                 self.nlev
             )));
-        } else {
-            self.has_explicit_phi = true;
         }
         let chunk_levels = k_stop - k_start;
         self.validate_chunk_inputs(
@@ -433,32 +446,21 @@ impl StreamingBudgetAccumulator {
                 actual: p_half_chunk.len().to_string(),
             });
         }
+        let custom_opt = if use_default_thermo(Some(self.hydrostatic.constants())) {
+            None
+        } else {
+            Some(self.hydrostatic.constants().into_effective_custom()?)
+        };
         if self.ncol == 0 {
             if phi_chunk.is_none() {
                 self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
             }
+            self.has_explicit_phi = phi_chunk.is_some();
             self.levels_accumulated += chunk_levels;
             return Ok(());
         }
 
-        let constants = *self.hydrostatic.constants();
-        if use_default_thermo(Some(&constants)) {
-            self.update_pressure_chunk_impl(
-                k_start,
-                k_stop,
-                u_chunk,
-                v_chunk,
-                q_chunk,
-                t_chunk,
-                p_half_chunk,
-                p_is_1d,
-                phi_chunk,
-                n_outer,
-                n_inner,
-                DefaultThermo,
-            );
-        } else {
-            let custom = constants.into_effective_custom()?;
+        if let Some(custom) = custom_opt {
             self.update_pressure_chunk_impl(
                 k_start,
                 k_stop,
@@ -473,10 +475,26 @@ impl StreamingBudgetAccumulator {
                 n_inner,
                 custom,
             );
+        } else {
+            self.update_pressure_chunk_impl(
+                k_start,
+                k_stop,
+                u_chunk,
+                v_chunk,
+                q_chunk,
+                t_chunk,
+                p_half_chunk,
+                p_is_1d,
+                phi_chunk,
+                n_outer,
+                n_inner,
+                DefaultThermo,
+            );
         }
         if phi_chunk.is_none() {
             self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
         }
+        self.has_explicit_phi = phi_chunk.is_some();
         self.levels_accumulated += chunk_levels;
         Ok(())
     }
@@ -1537,10 +1555,15 @@ fn step_budget_layer<C: ThermoConstSource>(
     let phi_k = match phi_explicit {
         Some(pk) => pk,
         None => {
-            if !dp.is_finite() || dp < 0.0 || !t0.is_finite() || !q0.is_finite() {
+            if !dp.is_finite() || dp < 0.0 || !t0.is_finite() || (!skipna && !q0.is_finite()) {
                 f64::NAN
             } else {
-                let rt = thermo.r_moist(q0) * t0;
+                let r_moist = if q0.is_finite() {
+                    thermo.r_moist(q0)
+                } else {
+                    thermo.rd()
+                };
+                let rt = r_moist * t0;
                 let pk = *phi_b + alph * rt;
                 *phi_b += rt * lnpr;
                 pk

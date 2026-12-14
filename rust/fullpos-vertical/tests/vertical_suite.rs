@@ -16,16 +16,17 @@ use fullpos_vertical::{
     column_pressure_ppvvel, convert_vertical_velocity, convert_vertical_velocity_hybrid,
     ctstar_point, diagnose_msl, diagnose_potential_vorticity, diagnose_srh_geopotential,
     diagnose_srh_hybrid, diagnose_tropopause_hybrid, diagnose_tropopause_pressure, eta_pressures,
-    foealfa, foew, folh, foqs, fpcica, fpcica_hybrid, fpps_raw, fpps_terrain_ps_strided, fpsrh,
-    fpstrmm, fpview, fpview_weights, gpgeo, gphpre, gphpre_with_laprxpk, gppvo_with_gradients,
-    gprcp, gprcp_kappa, gprh, gprh_hybrid, gptet, height_above_orography_pressures,
-    height_above_sea_pressures, hybrid_pressure_ppq, hybrid_pressure_ppt, hybrid_pressure_ppuv,
-    is_identity_hybrid_grid, isrchflt, lescale, model_level, potential_vorticity_pressures,
-    pp2dint, ppflev, ppgeop, ppinit, ppleta, pplteta, ppltp_full, ppltw, pppmer, pppmer_batch,
-    ppsta_full, ppt_old, ppthpw, ppthpw_hybrid, ppthpw_point, pressure_ppgeop, pressure_ppq,
-    pressure_ppt, pressure_ppuv, pressure_ppvvel, saturation_vapor_pressure, seapre, seapre_batch,
-    seapre_hybrid, temperature_pressures, theta_pressures, troplev, ApacheConfig, ApacheTarget,
-    CapeConfig, StormMotionMode,
+    foealfa, foew, folh, foqs, fpcica, fpcica_hybrid, fpcincape_with_config_and_bounds, fpps_raw,
+    fpps_terrain_ps_strided, fpsrh, fpstrmm, fpview, fpview_weights, gpgeo, gphpre,
+    gphpre_with_laprxpk, gppvo_with_gradients, gprcp, gprcp_kappa, gprh, gprh_hybrid, gptet,
+    height_above_orography_pressures, height_above_sea_pressures, hybrid_pressure_ppq,
+    hybrid_pressure_ppt, hybrid_pressure_ppuv, is_identity_hybrid_grid, isrchflt, lescale,
+    model_level, potential_vorticity_pressures, pp2dint, ppflev, ppgeop, ppinit, ppleta, pplteta,
+    ppltp_full, ppltw, pppmer, pppmer_batch, ppsta_full, ppt_old, ppthpw, ppthpw_hybrid,
+    ppthpw_point, pressure_ppgeop, pressure_ppq, pressure_ppt, pressure_ppuv, pressure_ppvvel,
+    saturation_vapor_pressure, seapre, seapre_batch, seapre_hybrid, temperature_pressures,
+    theta_pressures, troplev, ApacheConfig, ApacheTarget, CapeBounds, CapeConfig, StormMotionMode,
+    StreamingCapeCinAccumulator, ThermodynamicConstants,
 };
 
 fn assert_close(actual: f64, expected: f64, tol: f64, ctx: &str) {
@@ -3283,4 +3284,191 @@ fn apache_927_poro_diff_hybrid_and_empty_batch() {
     for (a, b) in f32_out.temperature.iter().zip(out_hyb.temperature.iter()) {
         assert!(((*a as f64) - b).abs() < 5.0e-3);
     }
+}
+
+#[test]
+fn test_ppltw_multicolumn_orography_independence_210() {
+    // Issue #210: col 0 has elevated orography (orog > 150 * g) while col 1 is at sea level.
+    // Col 0 must not contaminate col 1's ilevtop or nlextrap.
+    let col0_z = [16_000.0, 11_500.0, 8_000.0, 2_500.0, 2_000.0];
+    let col1_z = [14_000.0, 10_500.0, 6_000.0, 150.0, 20.0];
+    let mut pgeo = Vec::with_capacity(10);
+    pgeo.extend(col0_z.iter().map(|&z| z * RG));
+    pgeo.extend(col1_z.iter().map(|&z| z * RG));
+
+    // 1. Subfreezing extrapolation uses col 1's own NLEXTRAP (k=3 at 150 m, NOT col 0's k=4)
+    let pt_subf = [
+        215.0, 230.0, 245.0, 260.0, 265.0, // col 0
+        210.0, 225.0, 240.0, 268.0, 255.0, // col 1: T[k=3]=268, T[k=4]=255
+    ];
+    let out_multi = ppltw(&pgeo, &pt_subf, 2, 5, 273.15).unwrap();
+    let out_col1_solo = ppltw(&pgeo[5..10], &pt_subf[5..10], 1, 5, 273.15).unwrap();
+    assert_close(
+        out_multi[1],
+        out_col1_solo[0],
+        1e-12,
+        "ppltw col1 nlextrap matches standalone col1",
+    );
+
+    // 2. Tropopause bound (RZTROP=11000 m): col 0 has ilevtop=1 (z=11500), col 1 has ilevtop=0 (z=14000)
+    // Crossing between k=0 and k=1 in col 1 must be found rather than clipped by col 0's ilevtop=1.
+    let pt_trop = [
+        220.0, 230.0, 250.0, 265.0, 270.0, // col 0
+        270.0, 276.0, 280.0, 285.0, 290.0, // col 1: crosses 273 K between k=0 and k=1
+    ];
+    let out_trop_multi = ppltw(&pgeo, &pt_trop, 2, 5, 273.0).unwrap();
+    let out_trop_col1 = ppltw(&pgeo[5..10], &pt_trop[5..10], 1, 5, 273.0).unwrap();
+    assert_close(
+        out_trop_multi[1],
+        out_trop_col1[0],
+        1e-12,
+        "ppltw col1 ilevtop matches standalone col1",
+    );
+    assert_close(
+        out_trop_multi[1],
+        12_250.0 * RG,
+        1e-9,
+        "col1 crossing at 12.25 km",
+    );
+}
+
+#[test]
+fn test_streaming_capecin_config_validation_and_foew_tmin_255_283() {
+    let (ak, bk) = ifs_like_ab(6);
+    let ps = [101_325.0];
+    let tc = ThermodynamicConstants::default();
+
+    // Issue #255 item 3: reject unsupported CapeConfig overrides in StreamingCapeCinAccumulator
+    let unsupported = [
+        CapeConfig::default(), // cape_type = 2
+        CapeConfig {
+            cape_type: 1,
+            pentra: 1.0e-4,
+            ..CapeConfig::default()
+        },
+        CapeConfig {
+            cape_type: 1,
+            ladae: true,
+            ..CapeConfig::default()
+        },
+        CapeConfig {
+            cape_type: 1,
+            ldmul: false,
+            ..CapeConfig::default()
+        },
+        CapeConfig {
+            cape_type: 1,
+            lneige: false,
+            ..CapeConfig::default()
+        },
+        CapeConfig {
+            cape_type: 1,
+            pmldep: 10_000.0,
+            ..CapeConfig::default()
+        },
+        CapeConfig {
+            cape_type: 1,
+            gcapepsd: 0.7,
+            ..CapeConfig::default()
+        },
+        CapeConfig {
+            cape_type: 1,
+            ncapepsd: Some(2),
+            ..CapeConfig::default()
+        },
+    ];
+    for cfg in unsupported {
+        assert!(
+            StreamingCapeCinAccumulator::new_hybrid(&ak, &bk, &ps, None, cfg, 0.0, tc, 8).is_err(),
+            "expected InvalidArgument for unsupported CapeConfig: {cfg:?}"
+        );
+    }
+
+    // Supported surface-parcel config succeeds
+    let ok_cfg = CapeConfig {
+        cape_type: 1,
+        ..CapeConfig::default()
+    };
+    assert!(
+        StreamingCapeCinAccumulator::new_hybrid(&ak, &bk, &ps, None, ok_cfg, 0.0, tc, 8).is_ok()
+    );
+
+    // Issue #283 item 4: CapeBounds::t_min > thermo.t_ref() uses liquid branch (delta = 0.0)
+    // and t_min == thermo.t_ref() uses fortran_step(0.0) = 1.0 matching OpenIFS FCTTRE.
+    let p = [85_000.0_f64, 90_000.0, 95_000.0, 100_000.0];
+    let q_sat_1000 = foqs(foew(280.0, 0.0) / 100_000.0) * 1.001;
+    let t = [280.0_f64, 280.0, 280.0, 280.0];
+    let q = [0.001_f64, 0.001, 0.001, q_sat_1000];
+    let warm_bounds = CapeBounds {
+        t_min: 280.0,
+        ..CapeBounds::default()
+    };
+    let res =
+        fpcincape_with_config_and_bounds(&t, &q, &p, 1, 4, false, 4, &ok_cfg, None, &warm_bounds)
+            .unwrap();
+    let expected_cape: f64 = [1_usize, 2]
+        .iter()
+        .map(|&k| {
+            let qsat_liq = foqs(foew(280.0, 0.0) / p[k]);
+            let ztv1 = 280.0 * (1.0 + RETV * qsat_liq);
+            let ztv2 = 280.0 * (1.0 + RETV * q[k]);
+            let zrt_env_zdlog = RD * (1.0 + RETV * q[k]) * 280.0 * (p[k + 1] / p[k]).ln();
+            (ztv1 / ztv2 - 1.0) * zrt_env_zdlog
+        })
+        .sum();
+    let wrong_ice_cape: f64 = [1_usize, 2]
+        .iter()
+        .map(|&k| {
+            let qsat_ice = foqs(foew(280.0, 1.0) / p[k]);
+            let ztv1 = 280.0 * (1.0 + RETV * qsat_ice);
+            let ztv2 = 280.0 * (1.0 + RETV * q[k]);
+            let zrt_env_zdlog = RD * (1.0 + RETV * q[k]) * 280.0 * (p[k + 1] / p[k]).ln();
+            (ztv1 / ztv2 - 1.0) * zrt_env_zdlog
+        })
+        .sum();
+    assert_close(
+        res.cape[0],
+        expected_cape,
+        1e-11,
+        "warm t_min=280 uses delta=0.0 liquid foew_tmin",
+    );
+    assert!((res.cape[0] - wrong_ice_cape).abs() > 1.0);
+
+    // Exact t_min == thermo.t_ref() uses fortran_step(0.0) == 1.0
+    let q_sat_tref = foqs(foew(RTT, 1.0) / 100_000.0) * 1.001;
+    let t_ref_arr = [RTT; 4];
+    let q_ref_arr = [0.001_f64, 0.001, 0.001, q_sat_tref];
+    let tref_bounds = CapeBounds {
+        t_min: RTT,
+        ..CapeBounds::default()
+    };
+    let res_tref = fpcincape_with_config_and_bounds(
+        &t_ref_arr,
+        &q_ref_arr,
+        &p,
+        1,
+        4,
+        false,
+        4,
+        &ok_cfg,
+        None,
+        &tref_bounds,
+    )
+    .unwrap();
+    let expected_tref_cape: f64 = [1_usize, 2]
+        .iter()
+        .map(|&k| {
+            let qsat_ice = foqs(foew(RTT, 1.0) / p[k]);
+            let ztv1 = RTT * (1.0 + RETV * qsat_ice);
+            let ztv2 = RTT * (1.0 + RETV * q_ref_arr[k]);
+            let zrt_env_zdlog = RD * (1.0 + RETV * q_ref_arr[k]) * RTT * (p[k + 1] / p[k]).ln();
+            (ztv1 / ztv2 - 1.0) * zrt_env_zdlog
+        })
+        .sum();
+    assert_close(
+        res_tref.cape[0],
+        expected_tref_cape,
+        1e-11,
+        "exact t_min == t_ref uses fortran_step(0)=1.0",
+    );
 }

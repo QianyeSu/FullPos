@@ -2789,7 +2789,10 @@ define_bottom_up_accumulator!(
                 &bk_v,
                 &ps_v,
                 orog_v.as_deref(),
-                CapeConfig::default(),
+                CapeConfig {
+                    cape_type: 1,
+                    ..CapeConfig::default()
+                },
                 top_pressure_pa,
                 tc,
                 input_itemsize,

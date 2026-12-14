@@ -2325,43 +2325,48 @@ pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
                     );
                 };
 
+                if !poisoned && dp > 0.0 {
+                    let v_raw = w_plane[k * npoints + j].to_f64();
+                    if !v_raw.is_finite() {
+                        if !skipna {
+                            poisoned = true;
+                        } else if is_above {
+                            // skipna=True: skip masked above-ground point
+                            return;
+                        }
+                    } else {
+                        let v_eff = v_raw + bw_j;
+                        let s_next = s_acc + v_eff * dp * inv_g;
+                        if is_above {
+                            let s_full = 0.5 * (s_acc + s_next);
+                            s_acc = s_next;
+                            emit_row(s_full, out_plane, cnt_plane);
+                            return;
+                        }
+                        s_acc = s_next;
+                    }
+                }
+
                 if !is_above {
-                    // Below topography
+                    // Below topography (or above p_mid when p_lo < ps_j < p_mid after integrating partial layer)
                     match below_surface {
-                        BelowSurfacePolicy::Mask => return,
+                        BelowSurfacePolicy::Mask => {}
                         BelowSurfacePolicy::Clamp => {
                             emit_row(
                                 if poisoned { f64::NAN } else { s_acc },
                                 out_plane,
                                 cnt_plane,
                             );
-                            return;
                         }
                         BelowSurfacePolicy::Zero => {
-                            emit_row(0.0, out_plane, cnt_plane);
-                            return;
+                            emit_row(if poisoned { f64::NAN } else { 0.0 }, out_plane, cnt_plane);
                         }
                     }
-                }
-                if poisoned {
+                } else if poisoned {
                     emit_row(f64::NAN, out_plane, cnt_plane);
-                    return;
+                } else {
+                    emit_row(s_acc, out_plane, cnt_plane);
                 }
-                let v_raw = w_plane[k * npoints + j].to_f64();
-                if !v_raw.is_finite() {
-                    if !skipna {
-                        poisoned = true;
-                        emit_row(f64::NAN, out_plane, cnt_plane);
-                        return;
-                    }
-                    // skipna=True: skip masked point
-                    return;
-                }
-                let v_eff = v_raw + bw_j;
-                let s_next = s_acc + v_eff * dp * inv_g;
-                let s_full = 0.5 * (s_acc + s_next);
-                s_acc = s_next;
-                emit_row(s_full, out_plane, cnt_plane);
             };
             if !rev {
                 for k in 0..nlev {
