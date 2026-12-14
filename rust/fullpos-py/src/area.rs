@@ -3,9 +3,9 @@
 
 use fullpos_core::HealpixOrder;
 use fullpos_horizontal::area::{
-    crop_2d_bbox_batch, crop_indexed_1d_batch, crop_reduced_gaussian_batch, crop_regular_2d_batch,
-    materialize_reduced_gaussian_crop_coords, plan_2d_bbox_crop, plan_healpix_crop,
-    plan_indexed_1d_crop, plan_reduced_gaussian_crop, plan_reduced_subgrid_crop,
+    checked_col_runs_width, crop_2d_bbox_batch, crop_indexed_1d_batch, crop_reduced_gaussian_batch,
+    crop_regular_2d_batch, materialize_reduced_gaussian_crop_coords, plan_2d_bbox_crop,
+    plan_healpix_crop, plan_indexed_1d_crop, plan_reduced_gaussian_crop, plan_reduced_subgrid_crop,
     plan_regular_2d_crop, roll_regular_longitude_batch, shift_reduced_gaussian_longitude_batch,
     wrap_longitudes_into, AreaBox, Bbox2DCropPlan, ZeroAllocFloat,
 };
@@ -523,13 +523,34 @@ fn gather_2d_bbox<'py>(
     inside_mask: Option<&Bound<'py, PyAny>>,
     mask_outside: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out_ny = row_end.saturating_sub(row_start);
-    let out_nx: usize = col_runs.iter().map(|&(_, c)| c).sum();
+    if row_start > row_end || row_end > ny {
+        return Err(PyValueError::new_err(format!(
+            "gather_2d_bbox invalid row range [{row_start}, {row_end}) for ny={ny}"
+        )));
+    }
+    let out_ny = row_end - row_start;
+    let out_nx = checked_col_runs_width(&col_runs, nx, "gather_2d_bbox").map_err(error_to_py)?;
+    let out_frame_len = out_ny
+        .checked_mul(out_nx)
+        .ok_or_else(|| PyValueError::new_err("gather_2d_bbox output frame size overflows usize"))?;
+    let mut effective_mask_outside = false;
     let mask_vec = if let Some(m_obj) = inside_mask.filter(|o| !o.is_none()) {
         let arr = m_obj.extract::<PyReadonlyArray1<'py, bool>>()?;
-        arr.as_array().iter().copied().collect()
+        let arr_view = arr.as_array();
+        if mask_outside {
+            if arr_view.len() != out_frame_len {
+                return Err(PyValueError::new_err(format!(
+                    "gather_2d_bbox inside_mask length {} does not match out_ny * out_nx ({out_frame_len})",
+                    arr_view.len()
+                )));
+            }
+            effective_mask_outside = true;
+            arr_view.iter().copied().collect()
+        } else {
+            Vec::new()
+        }
     } else {
-        vec![true; out_ny * out_nx]
+        Vec::new()
     };
     let plan = Bbox2DCropPlan {
         row_start,
@@ -541,7 +562,8 @@ fn gather_2d_bbox<'py>(
     };
     dispatch_f32_f64!(is_f32_array(py, values), |T| {
         run_tail_2d::<T, _>(py, values, ny, nx, |vals_slice, n_outer| {
-            let out_vals = crop_2d_bbox_batch(vals_slice, n_outer, ny, nx, &plan, mask_outside)?;
+            let out_vals =
+                crop_2d_bbox_batch(vals_slice, n_outer, ny, nx, &plan, effective_mask_outside)?;
             Ok((out_vals, plan.out_ny, plan.out_nx, ()))
         })
         .map(|(arr_py, ())| arr_py)
