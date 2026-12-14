@@ -193,6 +193,132 @@ def test_ocean_conservative_dask_per_column_numpy_targets_250() -> None:
         )
 
 
+@pytest.mark.parametrize("target_dask", [False, True])
+def test_ocean_1d_dataarray_targets_distinct_dim_names(target_dask: bool) -> None:
+    nz, ny, nx = 4, 4, 4
+    z_src = np.array([25.0, 100.0, 200.0, 325.0], dtype=np.float64)
+    src_edges = np.array([0.0, 50.0, 150.0, 250.0, 400.0], dtype=np.float64)
+    dst_edges = np.array([0.0, 110.0, 290.0], dtype=np.float64)
+    dst_z = np.array([40.0, 180.0, 260.0], dtype=np.float64)
+
+    vals_np = np.broadcast_to(z_src[:, None, None], (nz, ny, nx)).copy()
+    vals_np += np.arange(nx, dtype=np.float64)[None, None, :]
+    vals_da = xr.DataArray(
+        da.from_array(vals_np, chunks=(2, 2, 2)),
+        dims=("depth", "y", "x"),
+        coords={"depth": z_src},
+    )
+
+    def _mk_1d(arr: np.ndarray, dim_name: str) -> xr.DataArray:
+        return xr.DataArray(
+            da.from_array(arr, chunks=(2,)) if target_dask else arr,
+            dims=(dim_name,),
+        )
+
+    # 1. Conservative with 1D DataArray target_edges / target_thickness / source_edges
+    src_e_da = _mk_1d(src_edges, "src_edges")
+    dst_e_da = _mk_1d(dst_edges, "target_edges")
+    dst_th_da = _mk_1d(np.diff(dst_edges), "target_thickness")
+    for kw in ({"target_edges": dst_e_da}, {"target_thickness": dst_th_da}):
+        eager = fp.ocean_vertical_interpolate(
+            vals_da.compute(), source_edges=src_edges, method="conservative", **{
+                k: v.compute() for k, v in kw.items()
+            }
+        )
+        lazy = fp.ocean_vertical_interpolate(
+            vals_da, source_edges=src_e_da, method="conservative", auto_stream=True, **kw
+        )
+        assert is_dask_array(lazy.data)
+        np.testing.assert_allclose(
+            lazy.compute().values, eager.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+    # 2. Linear & PCHIP with 1D DataArray target_depth / source_depth
+    src_z_da = _mk_1d(z_src, "src_depth")
+    dst_z_da = _mk_1d(dst_z, "target_depth")
+    for method in ("linear", "pchip"):
+        eager = fp.ocean_vertical_interpolate(
+            vals_da.compute(), source_depth=z_src, target_depth=dst_z, method=method
+        )
+        lazy = fp.ocean_vertical_interpolate(
+            vals_da, source_depth=src_z_da, target_depth=dst_z_da, method=method, auto_stream=True
+        )
+        assert is_dask_array(lazy.data)
+        np.testing.assert_allclose(
+            lazy.compute().values, eager.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+
+def test_ocean_singleton_horizontal_numpy_aux_slicing() -> None:
+    nz, ny, nx = 4, 4, 4
+    z_src = np.array([25.0, 100.0, 200.0, 325.0], dtype=np.float64)
+    src_edges = np.array([0.0, 50.0, 150.0, 250.0, 400.0], dtype=np.float64)
+    vals_np = np.broadcast_to(z_src[:, None, None], (nz, ny, nx)).copy()
+    vals_np += np.arange(nx, dtype=np.float64)[None, None, :]
+
+    vals_da = xr.DataArray(
+        da.from_array(vals_np, chunks=(2, 2, 2)),
+        dims=("depth", "y", "x"),
+        coords={"depth": z_src},
+    )
+
+    # Size-1 broadcast along y (shape (3, 1, nx)) and along x (shape (3, ny, 1))
+    dst_edges_y1 = np.broadcast_to(
+        np.array([0.0, 100.0, 300.0], dtype=np.float64)[:, None, None], (3, 1, nx)
+    ).copy()
+    dst_edges_y1[1, 0, :] += np.arange(nx, dtype=np.float64) * 10.0
+
+    dst_edges_x1 = np.broadcast_to(
+        np.array([0.0, 120.0, 320.0], dtype=np.float64)[:, None, None], (3, ny, 1)
+    ).copy()
+    dst_edges_x1[1, :, 0] += np.arange(ny, dtype=np.float64) * 10.0
+
+    for dst_e_singleton, full_shape in (
+        (dst_edges_y1, (3, ny, nx)),
+        (dst_edges_x1, (3, ny, nx)),
+    ):
+        eager = fp.ocean_vertical_interpolate(
+            vals_da.compute(),
+            source_edges=src_edges,
+            target_edges=np.broadcast_to(dst_e_singleton, full_shape).copy(),
+            method="conservative",
+        )
+        lazy = fp.ocean_vertical_interpolate(
+            vals_da,
+            source_edges=src_edges,
+            target_edges=dst_e_singleton,
+            method="conservative",
+            auto_stream=True,
+        )
+        assert is_dask_array(lazy.data)
+        np.testing.assert_allclose(
+            lazy.compute().values, eager.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+    # Also singleton-y bathymetry and linear target_depth
+    bathy_y1 = np.full((1, nx), 280.0, dtype=np.float64)
+    dst_z_y1 = np.array([50.0, 220.0], dtype=np.float64)[:, None, None] + np.arange(nx)[None, None, :] * 5.0
+    eager_lin = fp.ocean_vertical_interpolate(
+        vals_da.compute(),
+        source_depth=z_src,
+        target_depth=np.broadcast_to(dst_z_y1, (2, ny, nx)).copy(),
+        bathymetry=np.broadcast_to(bathy_y1, (ny, nx)).copy(),
+        method="linear",
+    )
+    lazy_lin = fp.ocean_vertical_interpolate(
+        vals_da,
+        source_depth=z_src,
+        target_depth=dst_z_y1,
+        bathymetry=bathy_y1,
+        method="linear",
+        auto_stream=True,
+    )
+    assert is_dask_array(lazy_lin.data)
+    np.testing.assert_allclose(
+        lazy_lin.compute().values, eager_lin.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+
 @pytest.mark.parametrize("use_dask", [False, True])
 def test_ocean_sigma_to_depth_aligns_ssh_dims_250(use_dask: bool) -> None:
     s = np.array([-1.0, -0.5, 0.0], dtype=np.float64)

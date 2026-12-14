@@ -373,8 +373,8 @@ def _slice_aux_for_block(
     """Slice a NumPy auxiliary array along a Dask block's non-vertical ``array-location``."""
     base_map = {d: i for i, d in enumerate(base_dims)}
     sl: list[slice] = []
-    for d in arr_dims:
-        if d == vdim:
+    for idx, d in enumerate(arr_dims):
+        if d == vdim or arr.shape[idx] == 1:
             sl.append(slice(None))
         elif d in base_map:
             start, stop = loc[base_map[d]]
@@ -1621,7 +1621,7 @@ def _extract_acc_slab(
     cl = int(k_stop) - int(k_start)
     n_outer = max(1, math.prod(outer_shape))
     n_inner = max(1, math.prod(inner_shape))
-    if arr.ndim == 1 and vdim is not None and arr_dims == (vdim,):
+    if arr.ndim == 1 and vdim is not None and (arr_dims == (vdim,) or arr_dims[0] not in base_dims):
         sl_1d = np.asarray(arr[k_start:k_stop])
         if not broadcast_1d:
             return sl_1d
@@ -2287,16 +2287,16 @@ def _stream_ocean_lazy_vertical(
     dst_ax = axis
 
     if method_kind == "conservative":
-        if dst_e is not None and any(d != vdim for d in dst_e[1]):
+        if dst_e is not None and dst_e[0].ndim > 1 and any(d != vdim for d in dst_e[1]):
             if is_dask_array(dst_e[0]):
                 dst_dask_aligned, dst_sq_axes = _align_non_v_only(dst_e[0], dst_e[1], v_target=-1)
             else:
                 dst_np_entry = (np.asarray(dst_e[0]), dst_e[1])
-        elif dst_th is not None and any(d != vdim for d in dst_th[1]):
+        elif dst_th is not None and dst_th[0].ndim > 1 and any(d != vdim for d in dst_th[1]):
             dth_np = np.asarray(dst_th[0].compute() if is_dask_array(dst_th[0]) else dst_th[0])
             d_ax_i = dst_th[1].index(vdim) if (vdim and vdim in dst_th[1]) else -1
             dst_np_entry = (_edges_from_thickness(dth_np, axis=d_ax_i, positive_down=eff_pos_down), dst_th[1])
-        elif dst_e is None and dst_th is None and dst_z is not None and any(d != vdim for d in dst_z[1]):
+        elif dst_e is None and dst_th is None and dst_z is not None and dst_z[0].ndim > 1 and any(d != vdim for d in dst_z[1]):
             dz_np = np.asarray(dst_z[0].compute() if is_dask_array(dst_z[0]) else dst_z[0])
             dz_ax_i = dst_z[1].index(vdim) if (vdim and vdim in dst_z[1]) else -1
             dst_np_entry = (_edges_from_centers(dz_np, axis=dz_ax_i, positive_down=eff_pos_down), dst_z[1])
@@ -2314,7 +2314,7 @@ def _stream_ocean_lazy_vertical(
                 eff_pos_down=eff_pos_down,
             )
     else:
-        if dst_z is not None and is_dask_array(dst_z[0]) and any(d != vdim for d in dst_z[1]):
+        if dst_z is not None and dst_z[0].ndim > 1 and is_dask_array(dst_z[0]) and any(d != vdim for d in dst_z[1]):
             dst_dask_aligned, dst_sq_axes = _align_non_v_only(dst_z[0], dst_z[1], v_target=-1)
         else:
             dst_entry: tuple[Any, tuple[str, ...]] | None = dst_z if dst_z is not None else (
@@ -2323,7 +2323,7 @@ def _stream_ocean_lazy_vertical(
             assert dst_entry is not None
             d_raw_any: Any = dst_entry[0]
             d_raw = np.asarray(d_raw_any.compute() if is_dask_array(d_raw_any) else d_raw_any)
-            if d_raw.ndim == 1 and (vdim is None or dst_entry[1] == (vdim,)):
+            if d_raw.ndim == 1:
                 dst_coords_fixed = np.ascontiguousarray(d_raw, dtype=np.float64)
             else:
                 dst_np_entry = (d_raw, dst_entry[1])
@@ -2369,7 +2369,7 @@ def _stream_ocean_lazy_vertical(
         if entry is None:
             return None, (), None, None, None
         arr, dims = entry
-        if not any(d != vdim for d in dims):
+        if arr.ndim == 1 and (not any(d != vdim for d in dims) or dims[0] not in base_dims):
             return None, (), None, np.asarray(arr.compute() if is_dask_array(arr) else arr), dims
         if is_dask_array(arr):
             v_tgt = None if is_edges else v_chunks
@@ -2491,7 +2491,7 @@ def _stream_ocean_lazy_vertical(
                 sub = darr[full_sl].rechunk({axis: -1})
                 return sub.to_delayed().ravel()[0]
             if np_arr is not None and np_dims is not None:
-                if not any(d != vdim for d in np_dims):
+                if np_arr.ndim == 1 and (not any(d != vdim for d in np_dims) or np_dims[0] not in base_dims):
                     return np.asarray(np_arr[ks : ke + extra])
                 loc = full_loc_prefix + ((ks, ke + extra),) + full_loc_suffix
                 sl_np = _slice_aux_for_block(np_arr, np_dims, base_dims, loc, vdim)
@@ -2950,7 +2950,7 @@ def _interpolate_chunked(
         ):
             continue
         arr, dims = entry
-        has_non_vert = any(d != vdim for d in dims)
+        has_non_vert = any(d != vdim for d in dims) and (arr.ndim > 1 or dims[0] in base_dims)
         if not has_non_vert:
             np_fixed[key] = np.asarray(arr.compute() if is_dask_array(arr) else arr)
         elif is_dask_array(arr):
