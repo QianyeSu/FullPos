@@ -26,6 +26,10 @@ from ._physics._thermo_surface_accessor import (
 )
 from ._physics.aerosol import _AerosolDataArrayMixin, _AerosolDatasetMixin
 from ._physics.clouds_fog import _CloudsFogDataArrayMixin, _CloudsFogDatasetMixin
+from ._physics.gravity_wave import (
+    _GravityWaveDataArrayMixin,
+    _GravityWaveDatasetMixin,
+)
 from ._physics.pbl import _PblDataArrayMixin, _PblDatasetMixin
 from ._xarray_compat import (
     import_xarray,
@@ -730,6 +734,7 @@ class FullposDataArrayAccessor(
     _CloudsFogDataArrayMixin,
     _AerosolDataArrayMixin,
     _ConvectionDataArrayMixin,
+    _GravityWaveDataArrayMixin,
     _FullposAccessorBase["xr.DataArray"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects."""
@@ -1507,6 +1512,7 @@ class FullposDatasetAccessor(
     _CloudsFogDatasetMixin,
     _AerosolDatasetMixin,
     _ConvectionDatasetMixin,
+    _GravityWaveDatasetMixin,
     _FullposAccessorBase["xr.Dataset"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.Dataset`` objects."""

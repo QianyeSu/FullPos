@@ -1,0 +1,1084 @@
+//! Pure-Rust ECMWF OpenIFS CY49R1 subgrid-scale orographic (SSO) gravity wave drag
+//! and low-level flow blocking kernels (`gwsetup.F90`, `gwprofil.F90`, `gwdrag.F90`).
+
+use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
+use fullpos_core::{FullposError, FullposFloat, Result};
+
+use super::{
+    column_has_finite_levels, column_has_finite_scalars, dispatch_gwd,
+    dry_brunt_vaisala_sq_from_dp, gwd_levels_from_strided, half_level_rho, verify_all_lens,
+    verify_len, verify_nlev_min, ColTilePtr, GravityWaveConstSource, GravityWaveConstants,
+    GwdLevels,
+};
+
+/// Minimum vertical levels required by `GWSETUP` (`ILEVH = nlev / 3`, `k in 1..nlev - 1`).
+const MIN_SSO_NLEV: usize = 3;
+/// Minimum subgrid orographic standard deviation `PHSTD` [m] for active SSO (`gwdrag.F90:1392`).
+const SSO_ACTIVE_HSTD_MIN_M: f64 = 50.0;
+/// Default unperturbed Richardson number fill value in `GWSETUP` (`gwsetup.F90:640`).
+const DEFAULT_RI_FILL: f64 = 9999.0;
+/// Dynamical wave-breaking mixing threshold `ZNUP > 1.5` (`gwsetup.F90:913`).
+const BREAKING_NU_CRIT: f64 = 1.5;
+
+/// Batch output of OpenIFS CY49R1 `GWSETUP` (`gwsetup.F90`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SsoSetupBatch<T> {
+    /// 0-based maximum level for wave breaking `KKCRITH - 1`, shape `(ncol,)`.
+    pub kkcrith: Vec<u32>,
+    /// 0-based critical level `KCRIT - 1`, shape `(ncol,)`.
+    pub kcrit: Vec<u32>,
+    /// 0-based blocking level (top of envelope layer) `KKENVH - 1`, shape `(ncol,)`.
+    pub kkenvh: Vec<u32>,
+    /// 0-based level at `4 * hstd` height `KKNU - 1`, shape `(ncol,)`.
+    pub kknu: Vec<u32>,
+    /// 0-based level at `3 * hstd` height `KKNU2 - 1`, shape `(ncol,)`.
+    pub kknu2: Vec<u32>,
+    /// Half-level and low-level mean air density `PRHO` [kg m-3], shape `(nlev + 1, ncol)`.
+    pub rho: Vec<T>,
+    /// Mean-flow Richardson number `PRI` [1], shape `(nlev + 1, ncol)`.
+    pub ri: Vec<T>,
+    /// Squared Brunt-Vaisala frequency `PSTAB` [s-2], shape `(nlev + 1, ncol)`.
+    pub stab: Vec<T>,
+    /// Gravity-wave stress array `PTAU` (zero-initialized by `GWSETUP`), shape `(nlev + 1, ncol)`.
+    pub tau: Vec<T>,
+    /// Wind projection along surface stress at half levels `PVPH` [m s-1], shape `(nlev + 1, ncol)`.
+    pub vph: Vec<T>,
+    /// Angle between wind direction and principal axis of topography `PPSI` [rad], shape `(nlev + 1, ncol)`.
+    pub psi: Vec<T>,
+    /// Vertical leakiness factor in blocked layer `PZDEP` [1], shape `(nlev, ncol)`.
+    pub zdep: Vec<T>,
+    /// Low-level blocked-layer zonal wind `PULOW` [m s-1], shape `(ncol,)`.
+    pub ulow: Vec<T>,
+    /// Low-level blocked-layer meridional wind `PVLOW` [m s-1], shape `(ncol,)`.
+    pub vlow: Vec<T>,
+    /// Non-dimensional mountain height integral `PNU` [1], shape `(ncol,)`.
+    pub nu: Vec<T>,
+    /// Surface stress directional projection `PD1` [1], shape `(ncol,)`.
+    pub d1: Vec<T>,
+    /// Surface stress cross-projection `PD2` [1], shape `(ncol,)`.
+    pub d2: Vec<T>,
+    /// Modulus of surface stress directional factor `PDMOD` [1], shape `(ncol,)`.
+    pub dmod: Vec<T>,
+    /// Clamped anisotropy `max(gamma, gtsec)` [1], shape `(ncol,)`.
+    pub gamma_eff: Vec<T>,
+}
+
+/// Batch output of OpenIFS CY49R1 `GWPROFIL` (`gwprofil.F90`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SsoProfileBatch<T> {
+    /// Gravity-wave stress profile `PTAU` [Pa], shape `(nlev + 1, ncol)`.
+    pub tau: Vec<T>,
+}
+
+/// Batch output of OpenIFS CY49R1 `GWDRAG` (`gwdrag.F90`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SsoDragBatch<T> {
+    /// Explicit gravity-wave zonal wind tendency coefficient `PSOTEU` [m s-2], shape `(nlev, ncol)`.
+    pub soteu: Vec<T>,
+    /// Explicit gravity-wave meridional wind tendency coefficient `PSOTEV` [m s-2], shape `(nlev, ncol)`.
+    pub sotev: Vec<T>,
+    /// Implicit low-level blocking drag coefficient `PSOBETA` [s-1], shape `(nlev, ncol)`.
+    pub sobeta: Vec<T>,
+    /// Gravity-wave stress profile `ZTAU` [Pa], shape `(nlev + 1, ncol)`.
+    pub tau: Vec<T>,
+    /// 0-based blocking level `IKENVH - 1`, shape `(ncol,)`.
+    pub kkenvh: Vec<u32>,
+    /// 0-based maximum wave-breaking level `IKCRITH - 1`, shape `(ncol,)`.
+    pub kkcrith: Vec<u32>,
+    /// 0-based critical level `ICRIT - 1`, shape `(ncol,)`.
+    pub kcrit: Vec<u32>,
+    /// Active SSO mask (`hstd > 50 m`), shape `(ncol,)`.
+    pub ldgwd: Vec<bool>,
+}
+
+/// Reusable per-tile column workspace so `for_each_col_tile` performs zero per-column heap allocations.
+struct SsoColScratch {
+    dp: Vec<f64>,
+    sqst: Vec<f64>,
+    zvpf: Vec<f64>,
+    rho: Vec<f64>,
+    ri: Vec<f64>,
+    stab: Vec<f64>,
+    tau: Vec<f64>,
+    vph: Vec<f64>,
+    psi: Vec<f64>,
+    zdep: Vec<f64>,
+}
+
+impl SsoColScratch {
+    fn new(nlev: usize) -> Self {
+        Self {
+            dp: vec![0.0; nlev],
+            sqst: vec![0.0; nlev],
+            zvpf: vec![0.0; nlev],
+            rho: vec![0.0; nlev + 1],
+            ri: vec![DEFAULT_RI_FILL; nlev + 1],
+            stab: vec![0.0; nlev + 1],
+            tau: vec![0.0; nlev + 1],
+            vph: vec![0.0; nlev + 1],
+            psi: vec![0.0; nlev + 1],
+            zdep: vec![0.0; nlev],
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.dp.fill(0.0);
+        self.sqst.fill(0.0);
+        self.zvpf.fill(0.0);
+        self.rho.fill(0.0);
+        self.ri.fill(DEFAULT_RI_FILL);
+        self.stab.fill(0.0);
+        self.tau.fill(0.0);
+        self.vph.fill(0.0);
+        self.psi.fill(0.0);
+        self.zdep.fill(0.0);
+    }
+}
+
+struct SsoSetupScalars {
+    kkcrith: usize,
+    kcrit: usize,
+    kkenvh: usize,
+    kknu: usize,
+    kknu2: usize,
+    ulow: f64,
+    vlow: f64,
+    nu: f64,
+    d1: f64,
+    d2: f64,
+    dmod: f64,
+    gamma_eff: f64,
+}
+
+#[inline(always)]
+fn anisotropy_coeffs(gamma: f64) -> (f64, f64) {
+    let g2 = gamma * gamma;
+    (1.0 - 0.18 * gamma - 0.04 * g2, 0.48 * gamma + 0.3 * g2)
+}
+
+#[inline(always)]
+fn oro_relative_angle(u_val: f64, v_val: f64, theta: f64, gvsec: f64) -> f64 {
+    let zu = if u_val < gvsec && u_val >= -gvsec {
+        u_val + 2.0 * gvsec
+    } else {
+        u_val
+    };
+    theta - (v_val / zu).atan()
+}
+
+#[inline(always)]
+fn projected_wind_abs(ulow: f64, vlow: f64, znorm: f64, uk: f64, vk: f64, gvsec: f64) -> f64 {
+    ((ulow * uk + vlow * vk) / znorm).abs().max(gvsec)
+}
+
+#[inline]
+fn find_orog_level<T: FullposFloat>(
+    geom: &[T],
+    nlev: usize,
+    ncol: usize,
+    j: usize,
+    ilevh: usize,
+    h_thresh: f64,
+    inv_2rg: f64,
+) -> usize {
+    let mut out = nlev - 1;
+    let mut ll1_prev = false;
+    for k in (ilevh..nlev).rev() {
+        let zhgeo = (geom[k * ncol + j].to_f64() + geom[(k - 1) * ncol + j].to_f64()) * inv_2rg;
+        let ll1_curr = zhgeo > h_thresh;
+        if ll1_curr != ll1_prev {
+            out = k;
+        }
+        ll1_prev = ll1_curr;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gwsetup_col<C: ThermoConstSource, G: GravityWaveConstSource, T: FullposFloat>(
+    p_h: &[T],
+    p: &[T],
+    u: &[T],
+    v: &[T],
+    t: &[T],
+    geom: &[T],
+    hstd: f64,
+    theta: f64,
+    gamma: f64,
+    ldgwd: bool,
+    nktopg: usize,
+    nlev: usize,
+    ncol: usize,
+    j: usize,
+    tc: C,
+    gc: G,
+    sc: &mut SsoColScratch,
+) -> SsoSetupScalars {
+    sc.reset();
+    let gtsec = gc.gtsec();
+    let gamma_eff = gamma.max(gtsec);
+    let mut out = SsoSetupScalars {
+        kkcrith: nlev - 1,
+        kcrit: 0,
+        kkenvh: nlev - 1,
+        kknu: (nlev - 1).min(nktopg),
+        kknu2: nlev - 1,
+        ulow: 0.0,
+        vlow: 0.0,
+        nu: 0.0,
+        d1: 0.0,
+        d2: 0.0,
+        dmod: 0.0,
+        gamma_eff,
+    };
+    if !ldgwd {
+        return out;
+    }
+
+    let rg = tc.g();
+    let inv_rd = 1.0 / tc.rd();
+    let cpd = tc.cp_dry();
+    let g2_over_cpd = (rg * rg) / cpd;
+    let inv_2rg = 0.5 / rg;
+    let gvsec = gc.gvsec();
+    let gssec = gc.gssec();
+    let grcrit = gc.grcrit();
+    let gfrcrit = gc.gfrcrit();
+    let ilevh = (nlev / 3).saturating_sub(1).max(1);
+
+    let kknu = find_orog_level(geom, nlev, ncol, j, ilevh, 4.0 * hstd, inv_2rg).min(nktopg);
+    let kknu2 = find_orog_level(geom, nlev, ncol, j, ilevh, 3.0 * hstd, inv_2rg);
+    let iknub = find_orog_level(geom, nlev, ncol, j, ilevh, 2.0 * hstd, inv_2rg).min(nktopg);
+    let mut iknul = find_orog_level(geom, nlev, ncol, j, ilevh, 1.0 * hstd, inv_2rg);
+    if iknub == nktopg {
+        iknul = nlev - 1;
+    }
+    if iknub == iknul {
+        iknul = (iknul + 1).min(nlev - 1);
+    }
+    out.kknu = kknu;
+    out.kknu2 = kknu2;
+
+    for k in (1..nlev).rev() {
+        let cur = k * ncol + j;
+        let prev = (k - 1) * ncol + j;
+        let dp = p[cur].to_f64() - p[prev].to_f64();
+        let t_cur = t[cur].to_f64();
+        let t_prev = t[prev].to_f64();
+        let rho_k = half_level_rho(p_h[cur].to_f64(), 0.5 * (t_cur + t_prev), inv_rd);
+        let stab_k =
+            dry_brunt_vaisala_sq_from_dp(t_prev, t_cur, dp, rho_k, cpd, g2_over_cpd, gssec);
+        sc.dp[k] = dp;
+        sc.rho[k] = rho_k;
+        sc.stab[k] = stab_k;
+        sc.sqst[k] = stab_k.sqrt();
+    }
+
+    let mut stab_sfc = 0.0_f64;
+    let mut rho_sfc = 0.0_f64;
+    for k in ilevh..nlev {
+        if k >= iknub + 1 && k <= iknul {
+            let cur = k * ncol + j;
+            let prev = (k - 1) * ncol + j;
+            let t_cur = t[cur].to_f64();
+            let t_prev = t[prev].to_f64();
+            let zst = (g2_over_cpd / t_cur) * (1.0 - cpd * sc.rho[k] * (t_cur - t_prev) / sc.dp[k]);
+            stab_sfc = (stab_sfc + zst * sc.dp[k]).max(gssec);
+            rho_sfc += p_h[cur].to_f64() * 2.0 * sc.dp[k] * inv_rd / (t_cur + t_prev);
+        }
+    }
+    let dp_low_full = p[iknul * ncol + j].to_f64() - p[iknub * ncol + j].to_f64();
+    if dp_low_full != 0.0 {
+        sc.stab[nlev] = stab_sfc / dp_low_full;
+        sc.rho[nlev] = rho_sfc / dp_low_full;
+    }
+
+    let mut ulow = 0.0_f64;
+    let mut vlow = 0.0_f64;
+    for k in (ilevh..nlev).rev() {
+        if k >= iknub && k <= iknul {
+            let dp_h = p_h[(k + 1) * ncol + j].to_f64() - p_h[k * ncol + j].to_f64();
+            ulow += u[k * ncol + j].to_f64() * dp_h;
+            vlow += v[k * ncol + j].to_f64() * dp_h;
+        }
+    }
+    let dp_low_half = p_h[(iknul + 1) * ncol + j].to_f64() - p_h[iknub * ncol + j].to_f64();
+    if dp_low_half != 0.0 {
+        ulow /= dp_low_half;
+        vlow /= dp_low_half;
+    }
+    out.ulow = ulow;
+    out.vlow = vlow;
+
+    let znorm = (ulow * ulow + vlow * vlow).sqrt().max(gvsec);
+    sc.vph[nlev] = znorm;
+
+    let psi_low = oro_relative_angle(ulow, vlow, theta, gvsec);
+    sc.psi[nlev] = psi_low;
+    let (zb, zc) = anisotropy_coeffs(gamma_eff);
+    let sin_psi = psi_low.sin();
+    let cos_psi = psi_low.cos();
+    let d1 = zb - (zb - zc) * (sin_psi * sin_psi);
+    let d2 = (zb - zc) * sin_psi * cos_psi;
+    let dmod = (d1 * d1 + d2 * d2).sqrt();
+    out.d1 = d1;
+    out.d2 = d2;
+    out.dmod = dmod;
+
+    let norm_dmod = znorm * dmod;
+    for k in 0..nlev {
+        let idx = k * ncol + j;
+        let uk = u[idx].to_f64();
+        let vk = v[idx].to_f64();
+        let zvt1 = ulow * uk + vlow * vk;
+        let zvt2 = -vlow * uk + ulow * vk;
+        sc.zvpf[k] = (zvt1 * d1 + zvt2 * d2) / norm_dmod;
+    }
+
+    for k in 1..nlev {
+        let cur = k * ncol + j;
+        let prev = (k - 1) * ncol + j;
+        let ph_iface = p_h[cur].to_f64();
+        let p_cur = p[cur].to_f64();
+        let p_prev = p[prev].to_f64();
+        let mut vph_k =
+            ((ph_iface - p_prev) * sc.zvpf[k] + (p_cur - ph_iface) * sc.zvpf[k - 1]) / sc.dp[k];
+        if vph_k < gvsec {
+            vph_k = gvsec;
+            if k <= iknul {
+                out.kcrit = k;
+            }
+        }
+        sc.vph[k] = vph_k;
+
+        let zdwind = (sc.zvpf[k] - sc.zvpf[k - 1]).abs().max(gvsec);
+        let ri_k = sc.stab[k] * (sc.dp[k] / (rg * sc.rho[k] * zdwind)).powi(2);
+        sc.ri[k] = ri_k.max(grcrit);
+    }
+
+    let inv_rg = 1.0 / rg;
+    for k in 1..(nlev - 1) {
+        if k < kknu2 {
+            continue;
+        }
+        let idx = k * ncol + j;
+        let znum = out.nu;
+        let zwind = projected_wind_abs(ulow, vlow, znorm, u[idx].to_f64(), v[idx].to_f64(), gvsec);
+        let (zdelp, n_over_rho) = if k == kknu2 {
+            (
+                p_h[(k + 1) * ncol + j].to_f64() - p[idx].to_f64(),
+                sc.sqst[k + 1] / sc.rho[k + 1],
+            )
+        } else {
+            (
+                p_h[(k + 1) * ncol + j].to_f64() - p_h[idx].to_f64(),
+                0.5 * (sc.sqst[k + 1] / sc.rho[k + 1] + sc.sqst[k] / sc.rho[k]),
+            )
+        };
+        out.nu += zdelp * inv_rg * n_over_rho / zwind;
+        if znum <= gfrcrit && out.nu > gfrcrit && out.kkenvh == nlev - 1 {
+            out.kkenvh = k;
+        }
+    }
+
+    let mut znup = 0.0_f64;
+    for k in (1..(nlev - 1)).rev() {
+        if k < out.kkenvh {
+            let idx = k * ncol + j;
+            let znum = znup;
+            let zwind =
+                projected_wind_abs(ulow, vlow, znorm, u[idx].to_f64(), v[idx].to_f64(), gvsec);
+            let zdelp = p_h[(k + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
+            let n_over_rho = 0.5 * (sc.sqst[k + 1] / sc.rho[k + 1] + sc.sqst[k] / sc.rho[k]);
+            znup += zdelp * inv_rg * n_over_rho / zwind;
+            if znum <= BREAKING_NU_CRIT && znup > BREAKING_NU_CRIT && out.kkcrith == nlev - 1 {
+                out.kkcrith = k;
+            }
+        }
+    }
+    out.kkcrith = out.kkcrith.min(kknu);
+
+    let zggeenv = (0.5
+        * (geom[out.kkenvh * ncol + j].to_f64() + geom[(out.kkenvh - 1) * ncol + j].to_f64()))
+    .max(1.0);
+    let zgvar = (hstd * rg).max(1.0);
+    for k in ilevh..nlev {
+        if k >= out.kkenvh {
+            let idx = k * ncol + j;
+            sc.psi[k] = oro_relative_angle(u[idx].to_f64(), v[idx].to_f64(), theta, gvsec);
+            let zggeom1 = geom[idx].to_f64().max(1.0);
+            sc.zdep[k] = ((zggeenv - zggeom1) / (zggeom1 + zgvar)).sqrt();
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gwprofil_col<G: GravityWaveConstSource, T: FullposFloat>(
+    p_h: &[T],
+    rho: &[f64],
+    stab: &[f64],
+    vph: &[f64],
+    ri: &[f64],
+    tau: &mut [f64],
+    dmod: f64,
+    sig: f64,
+    hstd: f64,
+    kkcrith: usize,
+    kcrit: usize,
+    kkenvh: usize,
+    kknu2: usize,
+    nlev: usize,
+    ncol: usize,
+    j: usize,
+    gc: G,
+) {
+    let zkdrag = gc.zkdrag();
+    let grcrit = gc.grcrit();
+    let gssec = gc.gssec();
+    let gtsec = gc.gtsec();
+
+    let zoro = sig * dmod / 4.0 / hstd.max(1.0);
+    let tau_sfc = tau[nlev];
+
+    for k in (1..nlev).rev() {
+        if k >= kknu2 {
+            tau[k] = tau_sfc;
+        } else {
+            let znorm = zkdrag * rho[k] * stab[k].sqrt() * vph[k] * zoro;
+            let zdz2 = tau[k + 1] / znorm.max(gssec);
+            if tau[k + 1] < gtsec || k <= kcrit {
+                tau[k] = 0.0;
+            } else {
+                let zsqr = ri[k].sqrt();
+                let zalfa = (stab[k] * zdz2).sqrt() / vph[k];
+                let zriw = ri[k] * (1.0 - zalfa) / (1.0 + zalfa * zsqr).powi(2);
+                let tau_cand = if zriw < grcrit {
+                    let zdel = 4.0 / zsqr / grcrit + 1.0 / (grcrit * grcrit) + 4.0 / grcrit;
+                    let zb = 1.0 / grcrit + 2.0 / zsqr;
+                    let zalpha = 0.5 * (-zb + zdel.sqrt());
+                    let zdz2n = (vph[k] * zalpha).powi(2) / stab[k];
+                    znorm * zdz2n
+                } else {
+                    znorm * zdz2
+                };
+                tau[k] = tau_cand.min(tau[k + 1]);
+            }
+        }
+    }
+
+    let tau_envh = tau[kkenvh];
+    let tau_crith = tau[kkcrith];
+    let zdelpt = p_h[kkcrith * ncol + j].to_f64() - p_h[kkenvh * ncol + j].to_f64();
+    if zdelpt != 0.0 {
+        for k in (kkcrith + 1)..kkenvh {
+            let zdelp = p_h[k * ncol + j].to_f64() - p_h[kkenvh * ncol + j].to_f64();
+            tau[k] = tau_envh + (tau_crith - tau_envh) * zdelp / zdelpt;
+        }
+    }
+}
+
+/// Diagnose subgrid-scale orographic basic-state, critical, and blocking-layer parameters
+/// following OpenIFS CY49R1 `GWSETUP` (`gwsetup.F90`).
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
+    p_h: &[T],
+    p: &[T],
+    u: &[T],
+    v: &[T],
+    t: &[T],
+    geom: &[T],
+    hstd: &[T],
+    theta: &[T],
+    gamma: &[T],
+    ld_gwd: Option<&[bool]>,
+    levels: Option<GwdLevels>,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+    gwd_constants: Option<&GravityWaveConstants>,
+) -> Result<SsoSetupBatch<T>> {
+    verify_nlev_min(
+        "diagnose_sso_setup_batch_with_constants",
+        nlev,
+        MIN_SSO_NLEV,
+    )?;
+    let n_full = nlev * ncol;
+    let n_half = (nlev + 1) * ncol;
+    verify_len("p_h", p_h, n_half)?;
+    verify_all_lens(
+        &[("p", p), ("u", u), ("v", v), ("t", t), ("geom", geom)],
+        n_full,
+    )?;
+    verify_all_lens(&[("hstd", hstd), ("theta", theta), ("gamma", gamma)], ncol)?;
+    if let Some(mask) = ld_gwd {
+        verify_len("ld_gwd", mask, ncol)?;
+    }
+
+    let mut out = SsoSetupBatch {
+        kkcrith: vec![0; ncol],
+        kcrit: vec![0; ncol],
+        kkenvh: vec![0; ncol],
+        kknu: vec![0; ncol],
+        kknu2: vec![0; ncol],
+        rho: vec![T::ZERO; n_half],
+        ri: vec![T::from_f64(DEFAULT_RI_FILL); n_half],
+        stab: vec![T::ZERO; n_half],
+        tau: vec![T::ZERO; n_half],
+        vph: vec![T::ZERO; n_half],
+        psi: vec![T::ZERO; n_half],
+        zdep: vec![T::ZERO; n_full],
+        ulow: vec![T::ZERO; ncol],
+        vlow: vec![T::ZERO; ncol],
+        nu: vec![T::ZERO; ncol],
+        d1: vec![T::ZERO; ncol],
+        d2: vec![T::ZERO; ncol],
+        dmod: vec![T::ZERO; ncol],
+        gamma_eff: vec![T::ZERO; ncol],
+    };
+    if ncol == 0 {
+        return Ok(out);
+    }
+
+    let fixed_nktopg = levels.map(|l| l.clamp_for_nlev(nlev).nktopg);
+    let p_kkcrith = ColTilePtr::new(&mut out.kkcrith);
+    let p_kcrit = ColTilePtr::new(&mut out.kcrit);
+    let p_kkenvh = ColTilePtr::new(&mut out.kkenvh);
+    let p_kknu = ColTilePtr::new(&mut out.kknu);
+    let p_kknu2 = ColTilePtr::new(&mut out.kknu2);
+    let p_rho = ColTilePtr::new(&mut out.rho);
+    let p_ri = ColTilePtr::new(&mut out.ri);
+    let p_stab = ColTilePtr::new(&mut out.stab);
+    let p_tau = ColTilePtr::new(&mut out.tau);
+    let p_vph = ColTilePtr::new(&mut out.vph);
+    let p_psi = ColTilePtr::new(&mut out.psi);
+    let p_zdep = ColTilePtr::new(&mut out.zdep);
+    let p_ulow = ColTilePtr::new(&mut out.ulow);
+    let p_vlow = ColTilePtr::new(&mut out.vlow);
+    let p_nu = ColTilePtr::new(&mut out.nu);
+    let p_d1 = ColTilePtr::new(&mut out.d1);
+    let p_d2 = ColTilePtr::new(&mut out.d2);
+    let p_dmod = ColTilePtr::new(&mut out.dmod);
+    let p_gamma = ColTilePtr::new(&mut out.gamma_eff);
+
+    dispatch_gwd!(constants, gwd_constants, |tc, gc| {
+        for_each_col_tile(ncol, |start, end| {
+            let mut sc = SsoColScratch::new(nlev);
+            for j in start..end {
+                let finite_ok = column_has_finite_levels(&[p, u, v, t, geom], nlev, ncol, j)
+                    && column_has_finite_levels(&[p_h], nlev + 1, ncol, j)
+                    && column_has_finite_scalars(&[hstd, theta, gamma], j);
+                if !finite_ok {
+                    let nan = T::from_f64(f64::NAN);
+                    for k in 0..=nlev {
+                        let idx = k * ncol + j;
+                        unsafe {
+                            p_rho.write(idx, nan);
+                            p_ri.write(idx, nan);
+                            p_stab.write(idx, nan);
+                            p_tau.write(idx, nan);
+                            p_vph.write(idx, nan);
+                            p_psi.write(idx, nan);
+                        }
+                    }
+                    for k in 0..nlev {
+                        unsafe { p_zdep.write(k * ncol + j, nan) };
+                    }
+                    unsafe {
+                        p_ulow.write(j, nan);
+                        p_vlow.write(j, nan);
+                        p_nu.write(j, nan);
+                        p_d1.write(j, nan);
+                        p_d2.write(j, nan);
+                        p_dmod.write(j, nan);
+                        p_gamma.write(j, nan);
+                    }
+                    continue;
+                }
+
+                let hstd_j = hstd[j].to_f64();
+                let active = ld_gwd.map_or(hstd_j > SSO_ACTIVE_HSTD_MIN_M, |m| m[j]);
+                let nktopg = fixed_nktopg
+                    .unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc).nktopg);
+                let s = gwsetup_col(
+                    p_h,
+                    p,
+                    u,
+                    v,
+                    t,
+                    geom,
+                    hstd_j,
+                    theta[j].to_f64(),
+                    gamma[j].to_f64(),
+                    active,
+                    nktopg,
+                    nlev,
+                    ncol,
+                    j,
+                    tc,
+                    gc,
+                    &mut sc,
+                );
+
+                unsafe {
+                    p_kkcrith.write(j, s.kkcrith as u32);
+                    p_kcrit.write(j, s.kcrit as u32);
+                    p_kkenvh.write(j, s.kkenvh as u32);
+                    p_kknu.write(j, s.kknu as u32);
+                    p_kknu2.write(j, s.kknu2 as u32);
+                    p_ulow.write(j, T::from_f64(s.ulow));
+                    p_vlow.write(j, T::from_f64(s.vlow));
+                    p_nu.write(j, T::from_f64(s.nu));
+                    p_d1.write(j, T::from_f64(s.d1));
+                    p_d2.write(j, T::from_f64(s.d2));
+                    p_dmod.write(j, T::from_f64(s.dmod));
+                    p_gamma.write(j, T::from_f64(s.gamma_eff));
+                    for k in 0..=nlev {
+                        let idx = k * ncol + j;
+                        p_rho.write(idx, T::from_f64(sc.rho[k]));
+                        p_ri.write(idx, T::from_f64(sc.ri[k]));
+                        p_stab.write(idx, T::from_f64(sc.stab[k]));
+                        p_tau.write(idx, T::from_f64(sc.tau[k]));
+                        p_vph.write(idx, T::from_f64(sc.vph[k]));
+                        p_psi.write(idx, T::from_f64(sc.psi[k]));
+                    }
+                    for k in 0..nlev {
+                        p_zdep.write(k * ncol + j, T::from_f64(sc.zdep[k]));
+                    }
+                }
+            }
+        });
+        Ok(out)
+    })
+}
+
+/// Diagnose subgrid-scale orographic setup (`GWSETUP`) with default [`GravityWaveConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_sso_setup_batch<T: FullposFloat>(
+    p_h: &[T],
+    p: &[T],
+    u: &[T],
+    v: &[T],
+    t: &[T],
+    geom: &[T],
+    hstd: &[T],
+    theta: &[T],
+    gamma: &[T],
+    ld_gwd: Option<&[bool]>,
+    levels: Option<GwdLevels>,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<SsoSetupBatch<T>> {
+    diagnose_sso_setup_batch_with_constants(
+        p_h, p, u, v, t, geom, hstd, theta, gamma, ld_gwd, levels, nlev, ncol, constants, None,
+    )
+}
+
+/// Diagnose the vertical gravity-wave stress profile following OpenIFS CY49R1 `GWPROFIL`
+/// (`gwprofil.F90`).
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
+    p_h: &[T],
+    rho: &[T],
+    stab: &[T],
+    vph: &[T],
+    ri: &[T],
+    tau_init: &[T],
+    dmod: &[T],
+    sig: &[T],
+    hstd: &[T],
+    kkcrith: &[u32],
+    kcrit: &[u32],
+    kkenvh: &[u32],
+    kknu: &[u32],
+    kknu2: &[u32],
+    ld_gwd: Option<&[bool]>,
+    nlev: usize,
+    ncol: usize,
+    gwd_constants: Option<&GravityWaveConstants>,
+) -> Result<SsoProfileBatch<T>> {
+    verify_nlev_min(
+        "diagnose_sso_profile_batch_with_constants",
+        nlev,
+        MIN_SSO_NLEV,
+    )?;
+    let n_half = (nlev + 1) * ncol;
+    verify_all_lens(
+        &[
+            ("p_h", p_h),
+            ("rho", rho),
+            ("stab", stab),
+            ("vph", vph),
+            ("ri", ri),
+            ("tau_init", tau_init),
+        ],
+        n_half,
+    )?;
+    verify_all_lens(&[("dmod", dmod), ("sig", sig), ("hstd", hstd)], ncol)?;
+    verify_all_lens(
+        &[
+            ("kkcrith", kkcrith),
+            ("kcrit", kcrit),
+            ("kkenvh", kkenvh),
+            ("kknu", kknu),
+            ("kknu2", kknu2),
+        ],
+        ncol,
+    )?;
+    if let Some(mask) = ld_gwd {
+        verify_len("ld_gwd", mask, ncol)?;
+    }
+
+    for j in 0..ncol {
+        let active = ld_gwd.map_or_else(|| hstd[j].to_f64() > SSO_ACTIVE_HSTD_MIN_M, |m| m[j]);
+        if active {
+            for (name, val) in [
+                ("kkcrith", kkcrith[j]),
+                ("kcrit", kcrit[j]),
+                ("kkenvh", kkenvh[j]),
+                ("kknu", kknu[j]),
+                ("kknu2", kknu2[j]),
+            ] {
+                if (val as usize) >= nlev {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "diagnose_sso_profile_batch_with_constants: {name}[{j}]={val} out of bounds for nlev={nlev}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut out = SsoProfileBatch {
+        tau: vec![T::ZERO; n_half],
+    };
+    if ncol == 0 {
+        return Ok(out);
+    }
+
+    let p_tau = ColTilePtr::new(&mut out.tau);
+
+    dispatch_gwd!(None, gwd_constants, |_tc, gc| {
+        for_each_col_tile(ncol, |start, end| {
+            let mut rho_col = vec![0.0_f64; nlev + 1];
+            let mut stab_col = vec![0.0_f64; nlev + 1];
+            let mut vph_col = vec![0.0_f64; nlev + 1];
+            let mut ri_col = vec![0.0_f64; nlev + 1];
+            let mut tau_col = vec![0.0_f64; nlev + 1];
+            for j in start..end {
+                let finite_ok = column_has_finite_levels(
+                    &[p_h, rho, stab, vph, ri, tau_init],
+                    nlev + 1,
+                    ncol,
+                    j,
+                ) && column_has_finite_scalars(&[dmod, sig, hstd], j);
+                if !finite_ok {
+                    let nan = T::from_f64(f64::NAN);
+                    for k in 0..=nlev {
+                        unsafe { p_tau.write(k * ncol + j, nan) };
+                    }
+                    continue;
+                }
+
+                for k in 0..=nlev {
+                    let idx = k * ncol + j;
+                    rho_col[k] = rho[idx].to_f64();
+                    stab_col[k] = stab[idx].to_f64();
+                    vph_col[k] = vph[idx].to_f64();
+                    ri_col[k] = ri[idx].to_f64();
+                    tau_col[k] = tau_init[idx].to_f64();
+                }
+
+                let hstd_j = hstd[j].to_f64();
+                let active = ld_gwd.map_or(hstd_j > SSO_ACTIVE_HSTD_MIN_M, |m| m[j]);
+                if active {
+                    gwprofil_col(
+                        p_h,
+                        &rho_col,
+                        &stab_col,
+                        &vph_col,
+                        &ri_col,
+                        &mut tau_col,
+                        dmod[j].to_f64(),
+                        sig[j].to_f64(),
+                        hstd_j,
+                        kkcrith[j] as usize,
+                        kcrit[j] as usize,
+                        kkenvh[j] as usize,
+                        kknu2[j] as usize,
+                        nlev,
+                        ncol,
+                        j,
+                        gc,
+                    );
+                }
+
+                for k in 0..=nlev {
+                    unsafe { p_tau.write(k * ncol + j, T::from_f64(tau_col[k])) };
+                }
+            }
+        });
+        Ok(out)
+    })
+}
+
+/// Diagnose the vertical gravity-wave stress profile (`GWPROFIL`) with default [`GravityWaveConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_sso_profile_batch<T: FullposFloat>(
+    p_h: &[T],
+    rho: &[T],
+    stab: &[T],
+    vph: &[T],
+    ri: &[T],
+    tau_init: &[T],
+    dmod: &[T],
+    sig: &[T],
+    hstd: &[T],
+    kkcrith: &[u32],
+    kcrit: &[u32],
+    kkenvh: &[u32],
+    kknu: &[u32],
+    kknu2: &[u32],
+    ld_gwd: Option<&[bool]>,
+    nlev: usize,
+    ncol: usize,
+) -> Result<SsoProfileBatch<T>> {
+    diagnose_sso_profile_batch_with_constants(
+        p_h, rho, stab, vph, ri, tau_init, dmod, sig, hstd, kkcrith, kcrit, kkenvh, kknu, kknu2,
+        ld_gwd, nlev, ncol, None,
+    )
+}
+
+/// Diagnose subgrid-scale orographic gravity-wave drag tendency coefficients `(soteu, sotev)` and
+/// low-level blocked-flow implicit drag `sobeta` following OpenIFS CY49R1 `GWDRAG` (`gwdrag.F90`).
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
+    p_h: &[T],
+    p: &[T],
+    geom: &[T],
+    t: &[T],
+    u: &[T],
+    v: &[T],
+    hstd: &[T],
+    gamma: &[T],
+    theta: &[T],
+    sig: &[T],
+    levels: Option<GwdLevels>,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+    gwd_constants: Option<&GravityWaveConstants>,
+) -> Result<SsoDragBatch<T>> {
+    verify_nlev_min("diagnose_sso_drag_batch_with_constants", nlev, MIN_SSO_NLEV)?;
+    let n_full = nlev * ncol;
+    let n_half = (nlev + 1) * ncol;
+    verify_len("p_h", p_h, n_half)?;
+    verify_all_lens(
+        &[("p", p), ("geom", geom), ("t", t), ("u", u), ("v", v)],
+        n_full,
+    )?;
+    verify_all_lens(
+        &[
+            ("hstd", hstd),
+            ("gamma", gamma),
+            ("theta", theta),
+            ("sig", sig),
+        ],
+        ncol,
+    )?;
+
+    let mut out = SsoDragBatch {
+        soteu: vec![T::ZERO; n_full],
+        sotev: vec![T::ZERO; n_full],
+        sobeta: vec![T::ZERO; n_full],
+        tau: vec![T::ZERO; n_half],
+        kkenvh: vec![0; ncol],
+        kkcrith: vec![0; ncol],
+        kcrit: vec![0; ncol],
+        ldgwd: vec![false; ncol],
+    };
+    if ncol == 0 {
+        return Ok(out);
+    }
+
+    let fixed_levels = levels.map(|l| l.clamp_for_nlev(nlev));
+    let p_soteu = ColTilePtr::new(&mut out.soteu);
+    let p_sotev = ColTilePtr::new(&mut out.sotev);
+    let p_sobeta = ColTilePtr::new(&mut out.sobeta);
+    let p_tau = ColTilePtr::new(&mut out.tau);
+    let p_kkenvh = ColTilePtr::new(&mut out.kkenvh);
+    let p_kkcrith = ColTilePtr::new(&mut out.kkcrith);
+    let p_kcrit = ColTilePtr::new(&mut out.kcrit);
+    let p_ldgwd = ColTilePtr::new(&mut out.ldgwd);
+
+    dispatch_gwd!(constants, gwd_constants, |tc, gc| {
+        let rg = tc.g();
+        let zkdrag = gc.zkdrag();
+        let gkwake = gc.gkwake();
+        let grfplm = gc.grfplm();
+        let gtenlim = gc.gtenlim();
+
+        for_each_col_tile(ncol, |start, end| {
+            let mut sc = SsoColScratch::new(nlev);
+            for j in start..end {
+                let finite_ok = column_has_finite_levels(&[p, geom, t, u, v], nlev, ncol, j)
+                    && column_has_finite_levels(&[p_h], nlev + 1, ncol, j)
+                    && column_has_finite_scalars(&[hstd, gamma, theta, sig], j);
+                if !finite_ok {
+                    let nan = T::from_f64(f64::NAN);
+                    for k in 0..nlev {
+                        let idx = k * ncol + j;
+                        unsafe {
+                            p_soteu.write(idx, nan);
+                            p_sotev.write(idx, nan);
+                            p_sobeta.write(idx, nan);
+                        }
+                    }
+                    for k in 0..=nlev {
+                        unsafe { p_tau.write(k * ncol + j, nan) };
+                    }
+                    continue;
+                }
+
+                let hstd_j = hstd[j].to_f64();
+                let active = hstd_j > SSO_ACTIVE_HSTD_MIN_M;
+                let lvl =
+                    fixed_levels.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
+                let s = gwsetup_col(
+                    p_h,
+                    p,
+                    u,
+                    v,
+                    t,
+                    geom,
+                    hstd_j,
+                    theta[j].to_f64(),
+                    gamma[j].to_f64(),
+                    active,
+                    lvl.nktopg,
+                    nlev,
+                    ncol,
+                    j,
+                    tc,
+                    gc,
+                    &mut sc,
+                );
+
+                unsafe {
+                    p_kkenvh.write(j, s.kkenvh as u32);
+                    p_kkcrith.write(j, s.kkcrith as u32);
+                    p_kcrit.write(j, s.kcrit as u32);
+                    p_ldgwd.write(j, active);
+                }
+
+                if !active {
+                    continue;
+                }
+
+                let sig_j = sig[j].to_f64();
+                let zblock = geom[s.kkenvh * ncol + j].to_f64() / rg;
+                let zeff = (3.0 * hstd_j - zblock).max(0.0) * 2.0;
+                sc.tau[nlev] = zkdrag * sc.rho[nlev] * sig_j * (zeff * zeff) / 9.0 / hstd_j
+                    * sc.vph[nlev]
+                    * s.dmod
+                    * sc.stab[nlev].sqrt();
+
+                gwprofil_col(
+                    p_h,
+                    &sc.rho,
+                    &sc.stab,
+                    &sc.vph,
+                    &sc.ri,
+                    &mut sc.tau,
+                    s.dmod,
+                    sig_j,
+                    hstd_j,
+                    s.kkcrith,
+                    s.kcrit,
+                    s.kkenvh,
+                    s.kknu2,
+                    nlev,
+                    ncol,
+                    j,
+                    gc,
+                );
+
+                for k in 0..=nlev {
+                    unsafe { p_tau.write(k * ncol + j, T::from_f64(sc.tau[k])) };
+                }
+
+                let iktop = lvl.ngwdtop;
+                let vph_sfc = sc.vph[nlev];
+                let zdelp0 = p_h[(iktop + 1) * ncol + j].to_f64() - p_h[j].to_f64();
+                let (zb, zc) = anisotropy_coeffs(s.gamma_eff);
+                let zconb = gkwake * sig_j / (2.0 * hstd_j);
+                let gamma_sq = s.gamma_eff * s.gamma_eff;
+
+                for k in 0..nlev {
+                    let idx = k * ncol + j;
+                    if k >= s.kkenvh {
+                        let zcs = sc.psi[k].cos().powi(2);
+                        let zss = 1.0 - zcs;
+                        let uk = u[idx].to_f64();
+                        let vk = v[idx].to_f64();
+                        let zabsv = 0.5 * (uk * uk + vk * vk).sqrt();
+                        let zzd1 = zb * zcs + zc * zss;
+                        let zratio = ((zcs + gamma_sq * zss) / (gamma_sq * zcs + zss)).sqrt();
+                        let sobeta =
+                            (2.0 - 1.0 / zratio).max(0.0) * zconb * sc.zdep[k] * zzd1 * zabsv;
+                        unsafe { p_sobeta.write(idx, T::from_f64(sobeta)) };
+                    } else {
+                        let zdelp = p_h[(k + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
+                        let ztemp = if p[idx].to_f64() < grfplm {
+                            if zdelp0 != 0.0 {
+                                -rg * (sc.tau[iktop + 1] - sc.tau[0]) * zdelp
+                                    / (vph_sfc * zdelp0 * zdelp0)
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            -rg * (sc.tau[k + 1] - sc.tau[k]) / (zdelp * vph_sfc)
+                        };
+                        let mut soteu = (s.ulow * s.d1 - s.vlow * s.d2) * ztemp / s.dmod;
+                        let mut sotev = (s.vlow * s.d1 + s.ulow * s.d2) * ztemp / s.dmod;
+                        if k < lvl.ngwdlim {
+                            soteu = soteu.abs().min(gtenlim).copysign(soteu);
+                            sotev = sotev.abs().min(gtenlim).copysign(sotev);
+                        }
+                        unsafe {
+                            p_soteu.write(idx, T::from_f64(soteu));
+                            p_sotev.write(idx, T::from_f64(sotev));
+                        }
+                    }
+                }
+            }
+        });
+        Ok(out)
+    })
+}
+
+/// Diagnose subgrid-scale orographic gravity-wave drag (`GWDRAG`) with default [`GravityWaveConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_sso_drag_batch<T: FullposFloat>(
+    p_h: &[T],
+    p: &[T],
+    geom: &[T],
+    t: &[T],
+    u: &[T],
+    v: &[T],
+    hstd: &[T],
+    gamma: &[T],
+    theta: &[T],
+    sig: &[T],
+    levels: Option<GwdLevels>,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<SsoDragBatch<T>> {
+    diagnose_sso_drag_batch_with_constants(
+        p_h, p, geom, t, u, v, hstd, gamma, theta, sig, levels, nlev, ncol, constants, None,
+    )
+}

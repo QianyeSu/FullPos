@@ -276,6 +276,8 @@ mod physics_aerosol;
 mod physics_clouds_fog;
 #[path = "physics_convection.rs"]
 mod physics_convection;
+#[path = "physics_gravity_wave.rs"]
+mod physics_gravity_wave;
 #[path = "physics_pbl.rs"]
 mod physics_pbl;
 
@@ -455,6 +457,29 @@ pub(crate) fn parse_enum_arg<E: Copy>(
     Err(PyTypeError::new_err(format!(
         "{name} must be str or int, got {}",
         type_name_str(obj)
+    )))
+}
+
+pub(crate) fn extract_opt_bool(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<bool>> {
+    let Some(val) = obj.filter(|v| !v.is_none()) else {
+        return Ok(None);
+    };
+    if val.is_instance_of::<PyBool>() {
+        return val.extract::<bool>().map(Some);
+    }
+    if val
+        .get_type()
+        .name()
+        .is_ok_and(|name| name.to_string_lossy() == "bool_")
+    {
+        return val.is_truthy().map(Some);
+    }
+    Err(PyTypeError::new_err(format!(
+        "{field} must be a bool, got {}",
+        type_name_str(val)
     )))
 }
 
@@ -1609,5 +1634,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     physics_clouds_fog::register_physics_clouds_fog(m)?;
     physics_aerosol::register_physics_aerosol(m)?;
     physics_convection::register_physics_convection(m)?;
+    physics_gravity_wave::register_physics_gravity_wave(m)?;
     Ok(())
 }

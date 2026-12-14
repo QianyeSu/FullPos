@@ -33,30 +33,9 @@ use crate::ffi::{
 };
 use crate::{detach_scoped, error_to_py};
 
-use super::{all_f32, borrow_2d_cols, borrow_opt_typed, opt_slices_of, slices_of};
-
-fn extract_opt_bool(obj: Option<&Bound<'_, PyAny>>, field: &str) -> PyResult<Option<bool>> {
-    let Some(val) = obj else {
-        return Ok(None);
-    };
-    if val.is_none() {
-        return Ok(None);
-    }
-    if val.is_instance_of::<PyBool>() {
-        return val.extract::<bool>().map(Some);
-    }
-    if val
-        .get_type()
-        .name()
-        .is_ok_and(|name| name.to_string_lossy() == "bool_")
-    {
-        return val.is_truthy().map(Some);
-    }
-    Err(PyTypeError::new_err(format!(
-        "{field} must be a bool, got {}",
-        type_name_str(val)
-    )))
-}
+use super::{
+    all_f32, borrow_2d_cols, borrow_opt_typed, extract_opt_bool, opt_slices_of, slices_of,
+};
 
 macro_rules! define_convection_constants {
     (
