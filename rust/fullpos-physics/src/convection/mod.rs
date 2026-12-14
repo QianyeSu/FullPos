@@ -6,9 +6,11 @@
 //! - `cuinin.F90` half-level convective environment initialization (`diagnose_convective_env_init_batch*`)
 //! - `cuancape2.F90`, `cubasen.F90`, and `vdfhghtn.F90` (`cape_plume`)
 //! - `cuascn.F90`, `cuentr.F90`, `cubasmcn.F90`, and `cuccdia.F90` (`updraft`)
+//! - `cudlfsn.F90`, `cuddrafn.F90`, and `cupdra.F90` (`downdraft`)
 //! - `culight.F90` and `culinox.F90` (`lightning`)
 
 pub mod cape_plume;
+pub mod downdraft;
 pub mod lightning;
 pub mod updraft;
 
@@ -138,6 +140,30 @@ define_convection_constants!(
         entrdd: 3.0e-4,
         /// `RMFDEPS` [1] (`0.30`).
         rmfdeps: 0.30,
+        /// CY50R1 `RMFDEPSS` [1] (`0.30`): fractional shallow downdraft mass flux at LFS.
+        rmfdepss: 0.30,
+        /// `CUDLFSN` LFS precipitation flux threshold factor [1] (`10.0`).
+        dd_precip_flux_factor: 10.0,
+        /// `CUDLFSN` cloud/wet-bulb environmental mixing fraction [1] (`0.5`).
+        dd_lfs_mix_frac: 0.5,
+        /// `CUDDRAFN` maximum fractional downdraft entrainment per level [1] (`0.3`).
+        dd_max_entr_frac: 0.3,
+        /// `CUDDRAFN` maximum downdraft mass flux relative to updraft [1] (`0.75`).
+        dd_max_mf_up_frac: 0.75,
+        /// `CUDDRAFN` minimum downdraft temperature clamp [K] (`100.0`).
+        dd_t_min_k: 100.0,
+        /// `CUDDRAFN` maximum downdraft temperature clamp [K] (`400.0`).
+        dd_t_max_k: 400.0,
+        /// `CUPDRA` deep-convection organized entrainment scaling factor [1] (`0.4`).
+        cupdra_entr_org_factor: 0.4,
+        /// `CUPDRA` shallow-convection cloud liquid cap [kg kg-1] (`5.0e-3`).
+        cupdra_cldmax: 5.0e-3,
+        /// `CUPDRA` deep-convection liquid retention fraction [1] (`0.5`).
+        cupdra_precip_frac: 0.5,
+        /// `CUPDRA` buoyancy acceleration weight `ZAW` [1] (`1.0`).
+        cupdra_buo_weight: 1.0,
+        /// `CUPDRA` vertical velocity drag weight `ZBW` [1] (`1.0`).
+        cupdra_drag_weight: 1.0,
         /// `RPRCON` [m-1] (`1.4e-3`).
         rprcon: 1.4e-3,
         /// `RMFCMIN` [kg m-2 s-1] (`1.0e-8`).
@@ -304,7 +330,8 @@ impl ConvectionConstants {
         }
         check_conv!(
             pos: entrorg, entshalp, detrpen, entstpc1, entstpc2, entstpc3, entrdd,
-            rmfdeps, rprcon, rmfcmin, rmfcfl, rmflia, rdepths, rcucov, rcpecons,
+            rmfdeps, rmfdepss, dd_precip_flux_factor, dd_t_min_k, dd_t_max_k,
+            cupdra_cldmax, rprcon, rmfcmin, rmfcfl, rmflia, rdepths, rcucov, rcpecons,
             rcvrfactor, rtaumel, rtaua, rtaulim, rtaufac, rxmin, rbase0, rlmin,
             rplrg, rpldare, cuancape_p_low_pa, cuancape_ml50_pa, cuancape_ml100_pa,
             cuancape_max_dp_pa, vdf_ri_cap, vdf_repdu2, vdf_cm, ligh_cdepth_min,
@@ -314,11 +341,15 @@ impl ConvectionConstants {
             ligh_no_molar_mass_kg
         );
         check_conv!(
-            nonneg: entr_rh, rmincape, rcapdcycl, rcapqadv, vdf_parcel_excess_k,
-            vdf_parcel_q_excess, ligh_cape_min, ligh_precmx_min,
+            nonneg: entr_rh, dd_max_mf_up_frac, cupdra_entr_org_factor,
+            cupdra_buo_weight, cupdra_drag_weight, rmincape, rcapdcycl, rcapqadv,
+            vdf_parcel_excess_k, vdf_parcel_q_excess, ligh_cape_min, ligh_precmx_min,
             ligh_linox_scaling, ligh_area_exp
         );
-        check_conv!(unit: rhebc, ligh_land_beta, ligh_sea_beta);
+        check_conv!(
+            unit: rhebc, dd_lfs_mix_frac, dd_max_entr_frac, cupdra_precip_frac,
+            ligh_land_beta, ligh_sea_beta
+        );
         if !self.rmincin.is_finite() || self.rmincin > 0.0 {
             return Err(FullposError::InvalidArgument(format!(
                 "ConvectionConstants.rmincin must be finite and <= 0, got {}",
@@ -331,10 +362,16 @@ impl ConvectionConstants {
                 self.vdf_eis_sc_threshold_k
             )));
         }
-        if self.rcucov > 1.0 || self.rmfdeps > 1.0 {
+        if self.rcucov > 1.0 || self.rmfdeps > 1.0 || self.rmfdepss > 1.0 {
             return Err(FullposError::InvalidArgument(
-                "ConvectionConstants.rcucov and rmfdeps must be <= 1.0".to_string(),
+                "ConvectionConstants.rcucov, rmfdeps, and rmfdepss must be <= 1.0".to_string(),
             ));
+        }
+        if self.dd_t_min_k >= self.dd_t_max_k {
+            return Err(FullposError::InvalidArgument(format!(
+                "ConvectionConstants requires dd_t_min_k < dd_t_max_k, got ({}, {})",
+                self.dd_t_min_k, self.dd_t_max_k
+            )));
         }
         if self.cuancape_ml50_pa > self.cuancape_ml100_pa {
             return Err(FullposError::InvalidArgument(format!(
