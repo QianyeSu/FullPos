@@ -337,6 +337,43 @@ def test_vfe_xarray_dask_and_fp_accessors() -> None:
     assert dask.is_dask_collection(lazy_int) and isinstance(lazy_int.data, da.Array)
     np.testing.assert_allclose(lazy_int.compute().values, exp_int, rtol=1e-12, atol=1e-12)
 
+    # Shared 1D Dask delph/rdelpf + 0D Dask pcorr must stay lazy with zero nested .compute()
+    from dask.callbacks import Callback
+
+    delph_1d_vals = prob["delph"][0, 0]
+    rdelpf_1d_vals = prob["rdelpf"][0, 0]
+    mat_shared = _dense_p1_mass_matrix(
+        prob["deta_ratio"], delph_1d_vals, rdelpf_1d_vals, pcorr=1.12
+    )
+    pin_shared_vals = np.empty_like(prob["pin"])
+    for idx in np.ndindex(4, 6):
+        pin_shared_vals[idx] = mat_shared @ prob["x_true"][idx]
+
+    pin_shared_d = da.from_array(pin_shared_vals, chunks=(2, 3, 6))
+    delph_shared_d = da.from_array(delph_1d_vals, chunks=(2,))
+    rdelpf_shared_d = da.from_array(rdelpf_1d_vals, chunks=(3,))
+    pcorr_0d_d = da.from_array(np.array(1.12, dtype=np.float64), chunks=())
+
+    exec_starts: list[int] = []
+
+    class _NoNestedCompute(Callback):
+        def _start(self, dsk: Any) -> None:
+            exec_starts.append(len(dsk))
+
+    with _NoNestedCompute():
+        lazy_shared = verderfe(
+            pin_shared_d,
+            delph_shared_d,
+            rdelpf_shared_d,
+            prob["deta_ratio"],
+            pcorr=pcorr_0d_d,
+        )
+        assert len(exec_starts) == 0, "verderfe eagerly computed Dask inputs while building graph"
+        assert dask.is_dask_collection(lazy_shared)
+        res_shared = lazy_shared.compute()
+        assert len(exec_starts) == 1, "expected exactly 1 top-level Dask compute (no nested compute)"
+    np.testing.assert_allclose(res_shared, prob["x_true"], rtol=1e-12, atol=1e-12)
+
 
 @pytest.mark.skipif(not _has_native_vfe(), reason="compiled VFE bindings required")
 def test_vfe_error_handling() -> None:
@@ -355,6 +392,13 @@ def test_vfe_error_handling() -> None:
             np.ones((2, 4)),
             np.ones((2, 3)),
             np.array([1.0, 1.0]),
+        )
+    with pytest.raises(ValueError, match="1D"):
+        verderfe(
+            np.ones((2, 7)),
+            np.ones((2, 6)),
+            np.ones((2, 7)),
+            np.ones((2, 3)),
         )
     with pytest.raises(ValueError):
         verints(np.ones((2, 3)), np.ones((2, 3)), config=VfeConfig(pinte_row=2))

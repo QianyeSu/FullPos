@@ -141,7 +141,11 @@ def _resolve_vfe_axis(
 
 
 def _raw_array(obj: Any) -> Any:
-    return obj.data if is_dataarray(obj) else np.asarray(obj)
+    if is_dataarray(obj):
+        return obj.data
+    if is_dask_array(obj):
+        return obj
+    return np.asarray(obj)
 
 
 def _is_lazy_any(obj: Any) -> bool:
@@ -204,7 +208,7 @@ def _align_verderfe_aux(
 
     raw = _raw_array(val)
     if getattr(raw, "ndim", -1) == 1 and int(raw.shape[0]) == expected_vlen:
-        return (np.asarray(raw), True)
+        return (raw, True)
     expected_shape = (*spatial_shape[:v_axis], expected_vlen, *spatial_shape[v_axis:])
     if tuple(int(s) for s in raw.shape) != expected_shape:
         raise ValueError(
@@ -237,6 +241,8 @@ def _align_pcorr(
         pcorr = pcorr.transpose(*spatial_dims)
     raw = _raw_array(pcorr)
     if getattr(raw, "ndim", 0) == 0:
+        if is_dask_array(raw):
+            return raw, True
         return np.asarray([float(np.asarray(raw).item())], dtype=work_dtype), True
     if tuple(int(s) for s in raw.shape) != spatial_shape:
         raise ValueError(
@@ -482,9 +488,11 @@ def verderfe(
         raise ValueError(f"verderfe requires at least 2 half levels (nlev >= 1), got {nh}")
     nlev = nh - 1
 
-    deta_arr = np.ascontiguousarray(np.asarray(_raw_array(deta_ratio)), dtype=np.float64).reshape(-1)
-    if deta_arr.shape != (nlev,):
-        raise ValueError(f"deta_ratio must be 1D of length {nlev}, got shape {deta_arr.shape!r}")
+    deta_raw = _raw_array(deta_ratio)
+    if getattr(deta_raw, "ndim", -1) != 1 or tuple(int(s) for s in deta_raw.shape) != (nlev,):
+        raise ValueError(
+            f"deta_ratio must be 1D of length {nlev}, got shape {tuple(deta_raw.shape)!r}"
+        )
 
     delph_raw, delph_shared = _align_verderfe_aux(
         delph,
@@ -542,7 +550,13 @@ def verderfe(
     )
     native_fn = load_native_fn("vfe_verderfe")
 
-    has_lazy = _is_lazy_any(pin) or _is_lazy_any(delph) or _is_lazy_any(rdelpf) or _is_lazy_any(pcorr)
+    has_lazy = (
+        _is_lazy_any(pin)
+        or _is_lazy_any(delph)
+        or _is_lazy_any(rdelpf)
+        or _is_lazy_any(deta_ratio)
+        or _is_lazy_any(pcorr)
+    )
     if has_lazy:
         import dask
         import dask.array as lazy_da
@@ -566,18 +580,33 @@ def verderfe(
                 da_arr = da_arr.rechunk(target_chunks)
             return da_arr.to_delayed()
 
+        def _prep_shared_1d(arr: Any) -> Any:
+            if is_dask_array(arr):
+                arr_1d = arr.rechunk({0: -1}) if len(arr.chunks[0]) > 1 else arr
+                return arr_1d.to_delayed()[0]
+            return np.asarray(arr)
+
         d_pin = pin_d.to_delayed()
+        d_deta = _prep_shared_1d(deta_raw)
         d_delph = _prep_nd(delph_raw, delph_shared, full_chunks)
+        d_delph_shared = _prep_shared_1d(delph_raw) if delph_shared else None
         d_rdelpf = _prep_nd(rdelpf_raw, rdelpf_shared, half_chunks)
-        d_pcorr = (
-            None
-            if (pcorr_raw is None or pcorr_scalar)
-            else (
+        d_rdelpf_shared = _prep_shared_1d(rdelpf_raw) if rdelpf_shared else None
+
+        pcorr_shared_arg: Any = None
+        if pcorr_raw is None:
+            d_pcorr = None
+        elif pcorr_scalar:
+            d_pcorr = None
+            pcorr_shared_arg = (
+                pcorr_raw.to_delayed()[()] if is_dask_array(pcorr_raw) else np.asarray(pcorr_raw)
+            )
+        else:
+            d_pcorr = (
                 pcorr_raw
                 if is_dask_array(pcorr_raw)
                 else lazy_da.from_array(np.asarray(pcorr_raw), chunks=sp_chunks)
             ).rechunk(sp_chunks).to_delayed()
-        )
 
         sp_grid = tuple(len(c) for c in sp_chunks)
         out_grid = np.empty((*sp_grid[:v_axis], 1, *sp_grid[v_axis:]), dtype=object)
@@ -586,19 +615,21 @@ def verderfe(
             p_blk: Any,
             dp_blk: Any,
             rd_blk: Any,
+            dr_blk: Any,
             pc_blk: Any,
         ) -> np.ndarray:
+            deta_local = np.ascontiguousarray(np.asarray(dr_blk), dtype=np.float64)
             b_ctx, t_ctx = _enter_planner_ctx(eff_budget, num_threads)
             with b_ctx, t_ctx:
                 return _run_verderfe_block(
                     native_fn,
-                    deta_arr,
-                    delph_raw if delph_shared else np.asarray(dp_blk),
+                    deta_local,
+                    np.asarray(dp_blk),
                     delph_shared,
-                    rdelpf_raw if rdelpf_shared else np.asarray(rd_blk),
+                    np.asarray(rd_blk),
                     rdelpf_shared,
                     np.asarray(p_blk),
-                    (pcorr_raw if pcorr_scalar else np.asarray(pc_blk)) if pcorr_raw is not None else None,
+                    None if pc_blk is None else np.asarray(pc_blk),
                     pcorr_scalar,
                     v_axis,
                     nlev,
@@ -611,16 +642,24 @@ def verderfe(
             idx_3d = (*sp_idx[:v_axis], 0, *sp_idx[v_axis:])
             blk_sp = tuple(int(sp_chunks[i][sp_idx[i]]) for i in range(len(sp_grid)))
             blk_shape = (*blk_sp[:v_axis], nh, *blk_sp[v_axis:])
+            dp_arg = d_delph_shared if delph_shared else d_delph[idx_3d]
+            rd_arg = d_rdelpf_shared if rdelpf_shared else d_rdelpf[idx_3d]
+            if d_pcorr is None:
+                pc_arg = pcorr_shared_arg
+            else:
+                pc_arg = d_pcorr[()] if d_pcorr.ndim == 0 else d_pcorr[sp_idx]
             delayed_tile = dask.delayed(_run_delayed)(
                 d_pin[idx_3d],
-                None if d_delph is None else d_delph[idx_3d],
-                None if d_rdelpf is None else d_rdelpf[idx_3d],
-                None if d_pcorr is None else (d_pcorr[()] if d_pcorr.ndim == 0 else d_pcorr[sp_idx]),
+                dp_arg,
+                rd_arg,
+                d_deta,
+                pc_arg,
             )
             out_grid[idx_3d] = lazy_da.from_delayed(delayed_tile, shape=blk_shape, dtype=work_dtype)
 
         out_arr: Any = out_grid.item() if out_grid.ndim == 0 else lazy_da.block(out_grid.tolist())
     else:
+        deta_arr = np.ascontiguousarray(np.asarray(deta_raw), dtype=np.float64)
         b_ctx, t_ctx = _enter_planner_ctx(eff_budget, num_threads)
         with b_ctx, t_ctx:
             out_arr = _run_verderfe_block(
