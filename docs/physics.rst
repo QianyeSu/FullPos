@@ -315,6 +315,25 @@ Submodule Overview
   backscatter (``backscatter_aer``), and two-way attenuated surface and
   satellite lidar signals (``attenuated_surface``, ``attenuated_satellite``).
 
+``radiation_microphysics`` (Solar Geometry, Effective Radii & CDNC Activation)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* :func:`~fullpos.physics.diagnose_cos_sza` (CY50R1 ``COS_SZA``): solar zenith
+  angle cosine and sunlit daytime mask configured by
+  :class:`~fullpos.physics.SolarZenithConstants`.
+* :func:`~fullpos.physics.diagnose_liquid_effective_radius`
+  (``LIQUID_EFFECTIVE_RADIUS``) and
+  :func:`~fullpos.physics.diagnose_ice_effective_radius`
+  (``ICE_EFFECTIVE_RADIUS``): cloud liquid and ice effective radii [um] across
+  ``LIQUID_EFFECTIVE_RADIUS_SCHEMES`` / ``ICE_EFFECTIVE_RADIUS_SCHEMES`` with
+  :class:`~fullpos.physics.LiquidEffectiveRadiusConstants` and
+  :class:`~fullpos.physics.IceEffectiveRadiusConstants`.
+* :func:`~fullpos.physics.diagnose_cdnc_activation` (``AER_CLD``) and
+  :func:`~fullpos.physics.diagnose_cdnc_activation_climatology` (``AER_CLCLD``):
+  cloud droplet number concentration activation with configurable
+  :class:`~fullpos.physics.CdncActivationConstants` and Tegen climatological
+  aerosol inputs (``TEGEN_AEROSOL_TYPES``).
+
 ``convection`` (CAPE/CIN, EDMF, Plume Ascent & Lightning)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -329,8 +348,11 @@ Submodule Overview
   :func:`~fullpos.physics.diagnose_edmf_pbl` (``VDFHGHTN`` EDMF;
   ``PBL_TYPE_CODES``),
   :func:`~fullpos.physics.diagnose_convective_ascent` (``CUASCN``;
-  ``CONVECTION_TYPE_CODES``), and
-  :func:`~fullpos.physics.diagnose_convective_cloud_diag` (``CUCCDIA``).
+  ``CONVECTION_TYPE_CODES``),
+  :func:`~fullpos.physics.diagnose_convective_cloud_diag` (``CUCCDIA``),
+  :func:`~fullpos.physics.diagnose_convective_lfs` (CY50R1 ``CUDLFSN``),
+  :func:`~fullpos.physics.diagnose_convective_downdraft` (CY50R1 ``CUDDRAFN``),
+  and :func:`~fullpos.physics.diagnose_simplified_updraft` (CY50R1 ``CUPDRA``).
 * :func:`~fullpos.physics.diagnose_lightning` (``CULIGHT`` across all 8
   ``LIGHTNING_MODES``), :func:`~fullpos.physics.diagnose_lightning_nox`
   (``CULINOX`` across ``LINOX_PROFILE_MODES`` ``"ott2010"`` and

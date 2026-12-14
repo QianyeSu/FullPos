@@ -77,7 +77,9 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "diagnose_convective_ascent": (".convection", "diagnose_convective_ascent"),
     "diagnose_convective_base": (".convection", "diagnose_convective_base"),
     "diagnose_convective_cloud_diag": (".convection", "diagnose_convective_cloud_diag"),
+    "diagnose_convective_downdraft": (".convection", "diagnose_convective_downdraft"),
     "diagnose_convective_env_init": (".convection", "diagnose_convective_env_init"),
+    "diagnose_convective_lfs": (".convection", "diagnose_convective_lfs"),
     "diagnose_convective_velocity_scale": (".pbl", "diagnose_convective_velocity_scale"),
     "diagnose_cos_sza": (".radiation_microphysics", "diagnose_cos_sza"),
     "diagnose_cuadjtq": (".moist_thermo", "diagnose_cuadjtq"),
@@ -130,6 +132,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "diagnose_sea_fog": (".clouds_fog", "diagnose_sea_fog"),
     "diagnose_sea_roughness": (".surface_layer", "diagnose_sea_roughness"),
     "diagnose_sea_salt_emission": (".aerosol", "diagnose_sea_salt_emission"),
+    "diagnose_simplified_updraft": (".convection", "diagnose_simplified_updraft"),
     "diagnose_spectral_gwd": (".gravity_wave", "diagnose_spectral_gwd"),
     "diagnose_spectral_gwd_simplified": (
         ".gravity_wave",
@@ -252,11 +255,14 @@ if TYPE_CHECKING:
         diagnose_convective_ascent as diagnose_convective_ascent,
         diagnose_convective_base as diagnose_convective_base,
         diagnose_convective_cloud_diag as diagnose_convective_cloud_diag,
+        diagnose_convective_downdraft as diagnose_convective_downdraft,
         diagnose_convective_env_init as diagnose_convective_env_init,
+        diagnose_convective_lfs as diagnose_convective_lfs,
         diagnose_edmf_pbl as diagnose_edmf_pbl,
         diagnose_lightning as diagnose_lightning,
         diagnose_lightning_and_nox as diagnose_lightning_and_nox,
         diagnose_lightning_nox as diagnose_lightning_nox,
+        diagnose_simplified_updraft as diagnose_simplified_updraft,
     )
     from .gravity_wave import (
         SPECTRAL_BINS_OPERATIONAL as SPECTRAL_BINS_OPERATIONAL,

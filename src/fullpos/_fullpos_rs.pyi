@@ -2802,6 +2802,18 @@ class ConvectionConstants:
         entstpc3: float | None = None,
         entrdd: float | None = None,
         rmfdeps: float | None = None,
+        rmfdepss: float | None = None,
+        dd_precip_flux_factor: float | None = None,
+        dd_lfs_mix_frac: float | None = None,
+        dd_max_entr_frac: float | None = None,
+        dd_max_mf_up_frac: float | None = None,
+        dd_t_min_k: float | None = None,
+        dd_t_max_k: float | None = None,
+        cupdra_entr_org_factor: float | None = None,
+        cupdra_cldmax: float | None = None,
+        cupdra_precip_frac: float | None = None,
+        cupdra_buo_weight: float | None = None,
+        cupdra_drag_weight: float | None = None,
         rprcon: float | None = None,
         rmfcmin: float | None = None,
         rmfcfl: float | None = None,
@@ -2883,6 +2895,30 @@ class ConvectionConstants:
     def entrdd(self) -> float: ...
     @property
     def rmfdeps(self) -> float: ...
+    @property
+    def rmfdepss(self) -> float: ...
+    @property
+    def dd_precip_flux_factor(self) -> float: ...
+    @property
+    def dd_lfs_mix_frac(self) -> float: ...
+    @property
+    def dd_max_entr_frac(self) -> float: ...
+    @property
+    def dd_max_mf_up_frac(self) -> float: ...
+    @property
+    def dd_t_min_k(self) -> float: ...
+    @property
+    def dd_t_max_k(self) -> float: ...
+    @property
+    def cupdra_entr_org_factor(self) -> float: ...
+    @property
+    def cupdra_cldmax(self) -> float: ...
+    @property
+    def cupdra_precip_frac(self) -> float: ...
+    @property
+    def cupdra_buo_weight(self) -> float: ...
+    @property
+    def cupdra_drag_weight(self) -> float: ...
     @property
     def rprcon(self) -> float: ...
     @property
@@ -3320,6 +3356,81 @@ def physics_diagnose_lightning_and_nox(
     pqpfroz: Any | None = None,
     mode: str | int | None = None,
     profile_mode: str | int | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_convective_lfs(
+    t_enh: Any,
+    q_enh: Any,
+    t_en: Any,
+    q_sen: Any,
+    geom: Any,
+    geom_h: Any,
+    p_h: Any,
+    t_u: Any,
+    q_u: Any,
+    mfub: Any,
+    prfl: Any,
+    kcbot: Any,
+    kctop: Any,
+    ktype: Any,
+    ldcum: Any,
+    *,
+    ldphylin: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_convective_downdraft(
+    t_enh: Any,
+    q_enh: Any,
+    geom: Any,
+    geom_h: Any,
+    p_h: Any,
+    t_d: Any,
+    q_d: Any,
+    mfu: Any,
+    mfd: Any,
+    mfd_s: Any,
+    mfd_q: Any,
+    prfl: Any,
+    lddraf: Any,
+    *,
+    dmf_dp_in: Any | None = None,
+    njkt3: int | None = None,
+    ldphylin: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_simplified_updraft(
+    q_enh: Any,
+    geom: Any,
+    geom_h: Any,
+    p_h: Any,
+    q_sen: Any,
+    s_enh: Any,
+    t_u: Any,
+    q_u: Any,
+    l_u: Any,
+    wu2_h: Any,
+    s_uh: Any,
+    buo_h: Any,
+    klab: Any,
+    llgo_on: Any,
+    *,
+    l_glac_in: Any | None = None,
+    q_prcv_in: Any | None = None,
+    ldcum_in: Any | None = None,
+    ldsc_in: Any | None = None,
+    kcbot_in: Any | None = None,
+    kbotsc_in: Any | None = None,
+    kctop_in: Any | None = None,
+    kstup_in: Any | None = None,
+    kindex: int | None = None,
+    k_jkstart: int | None = None,
+    njkt2: int | None = None,
+    ldrain1d: bool = False,
+    ldmixs: bool = True,
+    ldphylin: bool = False,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     conv_constants: ConvectionConstants | ConvectionDiagConfig | Mapping[str, float | int | bool] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
