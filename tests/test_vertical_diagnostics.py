@@ -170,6 +170,9 @@ def test_tropopause_wmo_troplev_humidity_pressure_and_pv():
     np.testing.assert_allclose(wmo["pressure"].values, 22632.06, atol=1500.0)
     np.testing.assert_allclose(wmo["temperature"].values, 216.65, atol=2.5)
     np.testing.assert_allclose(wmo["height"].values, 11000.0, atol=700.0)
+    np.testing.assert_allclose(wmo["geopotential"].values, wmo["height"].values * _RG, rtol=1e-12)
+    assert wmo["level_index"].dtype == np.int32
+    assert np.all((wmo["level_index"].values >= 1) & (wmo["level_index"].values <= 64))
 
     # Chunked execution matches unchunked bit-for-bit
     wmo_chunked = diagnose_tropopause(
@@ -230,6 +233,10 @@ def test_tropopause_wmo_troplev_humidity_pressure_and_pv():
     assert pv_trop.attrs["vertical_native_path"] == "PPLTP"
     assert {"pressure", "temperature", "geopotential", "height"} <= set(pv_trop.data_vars)
     assert np.all(np.isfinite(pv_trop["pressure"].values))
+    assert np.all(np.isfinite(pv_trop["temperature"].values))
+    assert np.all(np.isfinite(pv_trop["geopotential"].values))
+    assert np.all(np.isfinite(pv_trop["height"].values))
+    np.testing.assert_allclose(pv_trop["geopotential"].values, pv_trop["height"].values * _RG, rtol=1e-12)
 
     # float32 parity
     wmo_f32 = diagnose_tropopause(
@@ -240,7 +247,14 @@ def test_tropopause_wmo_troplev_humidity_pressure_and_pv():
         method="wmo",
     )
     assert wmo_f32["pressure"].dtype == np.float32
+    assert wmo_f32["temperature"].dtype == np.float32
+    assert wmo_f32["geopotential"].dtype == np.float32
+    assert wmo_f32["height"].dtype == np.float32
     np.testing.assert_allclose(wmo_f32["pressure"].values, wmo["pressure"].values, atol=5.0)
+    np.testing.assert_allclose(wmo_f32["temperature"].values, wmo["temperature"].values, atol=1e-2)
+    np.testing.assert_allclose(wmo_f32["geopotential"].values, wmo["geopotential"].values, rtol=1e-5)
+    np.testing.assert_allclose(wmo_f32["height"].values, wmo["height"].values, rtol=1e-5)
+    np.testing.assert_array_equal(wmo_f32["level_index"].values, wmo["level_index"].values)
 
 
 # ---------------------------------------------------------------------------
@@ -410,8 +424,12 @@ def test_cape_cin_all_parcel_modes_entrainment_and_chunks():
     )
     np.testing.assert_array_equal(res_stab["cape"].values, 0.0)
     np.testing.assert_array_equal(res_stab["cin"].values, -999.0)
+    assert np.all(res_stab["lcl_level"].values >= 1)
     np.testing.assert_array_equal(res_stab["lfc_level"].values, -1)
+    np.testing.assert_array_equal(res_stab["el_level"].values, -1)
+    assert np.all(np.isfinite(res_stab["lcl_pressure"].values))
     assert np.all(np.isnan(res_stab["lfc_pressure"].values))
+    assert np.all(np.isnan(res_stab["el_pressure"].values))
 
     # Unstable SBCAPE, MUCAPE, MLCAPE, MUMLCAPE, CLS, MU+CLS
     res_sb = diagnose_cape_cin(
@@ -432,6 +450,11 @@ def test_cape_cin_all_parcel_modes_entrainment_and_chunks():
     )
     assert np.all(res_sb["cape"].values > 1500.0)
     assert np.all(res_sb["cin"].values <= 0.0)
+    assert np.all(res_sb["lcl_level"].values >= 1)
+    assert np.all(res_sb["lfc_level"].values >= 1)
+    assert np.all(res_sb["el_level"].values >= 1)
+    assert np.all(res_sb["lcl_level"].values >= res_sb["lfc_level"].values)
+    assert np.all(res_sb["lfc_level"].values > res_sb["el_level"].values)
     assert np.all(res_sb["lcl_pressure"].values >= res_sb["lfc_pressure"].values)
     assert np.all(res_sb["lfc_pressure"].values > res_sb["el_pressure"].values)
     assert np.all(res_mu["cape"].values + 1e-6 >= res_sb["cape"].values)
@@ -487,6 +510,13 @@ def test_cape_cin_all_parcel_modes_entrainment_and_chunks():
     )
     assert res_f32["cape"].dtype == np.float32
     np.testing.assert_allclose(res_f32["cape"].values, res_mu["cape"].values, atol=5.0)
+    np.testing.assert_allclose(res_f32["cin"].values, res_mu["cin"].values, atol=5.0)
+    np.testing.assert_allclose(res_f32["lcl_pressure"].values, res_mu["lcl_pressure"].values, rtol=1e-4)
+    np.testing.assert_allclose(res_f32["lfc_pressure"].values, res_mu["lfc_pressure"].values, rtol=1e-4)
+    np.testing.assert_allclose(res_f32["el_pressure"].values, res_mu["el_pressure"].values, rtol=1e-4)
+    np.testing.assert_array_equal(res_f32["lcl_level"].values, res_mu["lcl_level"].values)
+    np.testing.assert_array_equal(res_f32["lfc_level"].values, res_mu["lfc_level"].values)
+    np.testing.assert_array_equal(res_f32["el_level"].values, res_mu["el_level"].values)
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +547,8 @@ def test_srh_analytic_spiral_fpstrmm_bunkers_and_depths():
     )
     analytic = 0.5 * np.pi * v_mag * v_mag
     np.testing.assert_allclose(res_zero["srh"].values, analytic, atol=12.0)
+    np.testing.assert_array_equal(res_zero["storm_u"].values, 0.0)
+    np.testing.assert_array_equal(res_zero["storm_v"].values, 0.0)
 
     # Bunkers right vs left mover (|c_right - c_left| == 15 m/s, right > left on CW veering)
     res_br = diagnose_srh(
@@ -551,6 +583,9 @@ def test_srh_analytic_spiral_fpstrmm_bunkers_and_depths():
     )
     assert srh_fp.attrs["vertical_native_path"] == "FPSTRMM/FPSRH"
     assert np.all(np.isfinite(srh_fp["srh"].values))
+    assert np.all(np.isfinite(srh_fp["storm_u"].values))
+    assert np.all(np.isfinite(srh_fp["storm_v"].values))
+    assert np.all(np.hypot(srh_fp["storm_u"].values, srh_fp["storm_v"].values) > 0.0)
 
     srh_fp_ch = diagnose_srh(
         u_hyb,
@@ -589,6 +624,10 @@ def test_srh_analytic_spiral_fpstrmm_bunkers_and_depths():
     )
     assert np.all(srh_3km["srh"].values > srh_1km["srh"].values)
     assert np.all(srh_1km["srh"].values > 0.0)
+    np.testing.assert_array_equal(srh_1km["storm_u"].values, 0.0)
+    np.testing.assert_array_equal(srh_1km["storm_v"].values, 0.0)
+    np.testing.assert_array_equal(srh_3km["storm_u"].values, 0.0)
+    np.testing.assert_array_equal(srh_3km["storm_v"].values, 0.0)
 
     srh_f32 = diagnose_srh(
         u_hyb.astype(np.float32),
@@ -601,7 +640,11 @@ def test_srh_analytic_spiral_fpstrmm_bunkers_and_depths():
         top_height=3000.0,
     )
     assert srh_f32["srh"].dtype == np.float32
+    assert srh_f32["storm_u"].dtype == np.float32
+    assert srh_f32["storm_v"].dtype == np.float32
     np.testing.assert_allclose(srh_f32["srh"].values, srh_fp["srh"].values, atol=1e-2)
+    np.testing.assert_allclose(srh_f32["storm_u"].values, srh_fp["storm_u"].values, atol=1e-4)
+    np.testing.assert_allclose(srh_f32["storm_v"].values, srh_fp["storm_v"].values, atol=1e-4)
 
 
 # ---------------------------------------------------------------------------

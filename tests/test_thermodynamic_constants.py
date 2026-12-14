@@ -401,7 +401,9 @@ def test_hydrostatic_diagnostics_and_thermo_constants(dtype) -> None:
         specific_humidity=ds["q"], hybrid_coefficients=hc, constants=custom,
     )
     np.testing.assert_array_equal(pv0.potential_vorticity.values, pvd.potential_vorticity.values)
+    np.testing.assert_array_equal(pv0.potential_temperature.values, pvd.potential_temperature.values)
     assert not np.allclose(pv0.potential_vorticity.values, pvc.potential_vorticity.values, rtol=1e-6, atol=0.0)
+    assert not np.allclose(pv0.potential_temperature.values, pvc.potential_temperature.values, rtol=1e-6, atol=0.0)
 
     # Thermodynamic point/column diagnostics
     ctv0 = ctvtot(ds["t"], ds["q"])
@@ -472,7 +474,10 @@ def test_hydrostatic_diagnostics_and_thermo_constants(dtype) -> None:
         surface_pressure=ds["sp"], hybrid_coefficients=hc, constants=srh_custom,
     )
     np.testing.assert_array_equal(srh0["srh"].values, srhd["srh"].values)
+    np.testing.assert_array_equal(srh0["storm_u"].values, srhd["storm_u"].values)
+    np.testing.assert_array_equal(srh0["storm_v"].values, srhd["storm_v"].values)
     assert not np.allclose(srh0["srh"].values, srhc["srh"].values, rtol=1e-6, atol=0.0)
+    assert not np.allclose(srh0["storm_u"].values, srhc["storm_u"].values, rtol=1e-6, atol=0.0)
     assert "constants(" in srhc.attrs["history"]
 
     trop0 = diagnose_tropopause(
@@ -511,7 +516,15 @@ def test_weather_diagnostics_constants_parity_and_response() -> None:
     fld = diagnose_freezing_level(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=hc, z_sfc=ds["z_sfc"] / 9.80665, constants=default)
     flc = diagnose_freezing_level(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=hc, z_sfc=ds["z_sfc"] / 9.80665, constants=custom)
     np.testing.assert_array_equal(fl0["height"].values, fld["height"].values)
+    np.testing.assert_array_equal(
+        fl0["height_above_orography"].values, fld["height_above_orography"].values
+    )
+    np.testing.assert_array_equal(fl0["pressure"].values, fld["pressure"].values)
     assert not np.allclose(fl0["height"].values, flc["height"].values, rtol=1e-6, atol=0.0)
+    assert not np.allclose(
+        fl0["height_above_orography"].values, flc["height_above_orography"].values, rtol=1e-6, atol=0.0
+    )
+    np.testing.assert_array_equal(fl0["pressure"].values, flc["pressure"].values)
     assert "constants(" in flc.attrs["history"]
 
     t2m = ds["t"].isel(hybrid=-1)
@@ -540,7 +553,27 @@ def test_weather_diagnostics_constants_parity_and_response() -> None:
         surface_pressure=ds["sp"], hybrid_coefficients=hc, lcl_fallback=True, constants=custom,
     )
     np.testing.assert_array_equal(cb0["cloud_base"].values, cbd["cloud_base"].values)
+    np.testing.assert_array_equal(
+        cb0["cloud_base_above_orography"].values, cbd["cloud_base_above_orography"].values
+    )
+    np.testing.assert_array_equal(cb0["ceiling"].values, cbd["ceiling"].values)
+    np.testing.assert_array_equal(
+        cb0["ceiling_above_orography"].values, cbd["ceiling_above_orography"].values
+    )
+    np.testing.assert_array_equal(
+        cb0["cloud_base_pressure"].values, cbd["cloud_base_pressure"].values
+    )
+    np.testing.assert_array_equal(
+        cb0["ceiling_pressure"].values, cbd["ceiling_pressure"].values
+    )
     assert not np.allclose(cb0["cloud_base"].values, cbc["cloud_base"].values, rtol=1e-6, atol=0.0)
+    assert not np.allclose(
+        cb0["cloud_base_above_orography"].values, cbc["cloud_base_above_orography"].values, rtol=1e-6, atol=0.0
+    )
+    assert not np.allclose(cb0["ceiling"].values, cbc["ceiling"].values, rtol=1e-6, atol=0.0)
+    assert not np.allclose(
+        cb0["ceiling_above_orography"].values, cbc["ceiling_above_orography"].values, rtol=1e-6, atol=0.0
+    )
 
 
 def test_vertical_interpolate_apache_and_remap_927_constants() -> None:

@@ -356,6 +356,24 @@ def test_golden_gpcty_parity(dtype: type[np.floating[Any]]) -> None:
                 atol=atol,
                 err_msg=f"gpcty {vname}:{key}",
             )
+        assert res["omega"].dtype == dt
+        assert res["dps_dt"].dtype == dt
+        exp_omega = np.asarray(var["vvel"], dtype=np.float64) * np.asarray(c["presf"], dtype=np.float64)
+        exp_dps_dt = -np.asarray(var["psdvbc"], dtype=np.float64)[-1]
+        np.testing.assert_allclose(
+            res["omega"],
+            exp_omega,
+            rtol=rtol,
+            atol=atol,
+            err_msg=f"gpcty {vname}:omega",
+        )
+        np.testing.assert_allclose(
+            res["dps_dt"],
+            exp_dps_dt,
+            rtol=rtol,
+            atol=atol,
+            err_msg=f"gpcty {vname}:dps_dt",
+        )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -501,6 +519,20 @@ def test_golden_hybrid_dynamics_xarray_chunked_parity() -> None:
             rtol=1e-11,
             atol=1e-12,
         )
+    exp_omega = np.asarray(gold_rubc["vvel"], dtype=np.float64) * np.asarray(c_cty["presf"], dtype=np.float64)
+    exp_dps_dt = -np.asarray(gold_rubc["psdvbc"], dtype=np.float64)[-1]
+    np.testing.assert_allclose(
+        cty_res["omega"].compute().values,
+        exp_omega,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        cty_res["dps_dt"].compute().values,
+        exp_dps_dt,
+        rtol=1e-11,
+        atol=1e-12,
+    )
 
     c_pwc = cases["gppwc_gptco3"]
     pwch_da = fp.diagnose_gppwc(

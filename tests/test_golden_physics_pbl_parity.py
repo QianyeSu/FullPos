@@ -83,6 +83,9 @@ def _arr(values: Any, dt: np.dtype[Any]) -> np.ndarray:
 def test_golden_vdfdpbl_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_pbl_native():
         pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
+    from fullpos import ThermodynamicConstants
+
+    tc = ThermodynamicConstants()
     _, diagnose_pbl_height, *_ = _import_pbl_api()
 
     case = _load_pbl_cases()["vdfdpbl"]
@@ -110,6 +113,16 @@ def test_golden_vdfdpbl_parity(dtype: type[np.floating[Any]]) -> None:
     assert res_flux["blh"].dtype == dt
     assert res_flux["w_star"].dtype == dt
     np.testing.assert_allclose(res_flux["blh"], exp_blh, rtol=rtol, atol=atol)
+    t_bot = t[-1].astype(np.float64)
+    q_bot = q[-1].astype(np.float64)
+    khvfl = khfl.astype(np.float64) + tc.retv * t_bot * kqfl.astype(np.float64)
+    tv_bot = t_bot * (1.0 + tc.retv * q_bot)
+    exp_w_star = np.where(
+        (khvfl < 0.0) & (tv_bot > 0.0) & (exp_blh > 0.0),
+        np.cbrt(np.maximum((-tc.g / tv_bot) * khvfl * exp_blh, 0.0)),
+        0.0,
+    )
+    np.testing.assert_allclose(res_flux["w_star"], exp_w_star, rtol=rtol, atol=atol)
     assert float(res_flux["w_star"][2]) > 0.0
     assert float(res_flux["w_star"][0]) == 0.0
 
@@ -118,6 +131,12 @@ def test_golden_vdfdpbl_parity(dtype: type[np.floating[Any]]) -> None:
 def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_pbl_native():
         pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
+    from fullpos import ThermodynamicConstants
+    from fullpos import physics as fp_phys
+
+    tc = ThermodynamicConstants()
+    pc = fp_phys.PblConstants()
+    mc = fp_phys.MoistThermoConstants()
     _, _, diagnose_eis, diagnose_inversion_strength, *_ = _import_pbl_api()
 
     case = _load_pbl_cases()["vdfeis"]
@@ -151,6 +170,34 @@ def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
         np.testing.assert_allclose(res_2d["eis"], exp, rtol=rtol, atol=atol)
         np.testing.assert_array_equal(res_2d["is_stratocumulus"], exp > 5.0)
 
+        t_sfc_64 = t[-1].astype(np.float64)
+        q_sfc_64 = q[-1].astype(np.float64)
+        p_sfc_64 = p[-1].astype(np.float64)
+        t_up_64 = t[k_upper].astype(np.float64)
+        p_up_64 = p[k_upper].astype(np.float64)
+        geom_up_64 = geom[k_upper].astype(np.float64)
+        p_mid_64 = p[k_mid].astype(np.float64)
+
+        exp_lts = t_up_64 * (pc.eis_p_ref_pa / p_up_64) ** tc.rkappa - t_sfc_64 * (
+            pc.eis_p_ref_pa / p_sfc_64
+        ) ** tc.rkappa
+        if lcl_arg is None:
+            za = np.log(np.maximum(q_sfc_64, pc.eis_q_min) * p_sfc_64 / pc.eis_e0_pa)
+            td = (mc.r4les * za - mc.r3les * tc.t_ref) / (za - mc.r3les)
+            exp_lcl = pc.eis_espy_coeff * (t_sfc_64 - td)
+        else:
+            exp_lcl = lcl_arg.astype(np.float64)
+        t_bar = 0.5 * (t_sfc_64 + t_up_64)
+        qs_850 = fp_phys.diagnose_satur(p_mid_64, t_bar, flag="cloud")
+        exp_gamma_m = (tc.g / tc.cp_dry) * (
+            1.0
+            - (1.0 + tc.lv * qs_850 / (tc.rd * t_bar))
+            / (1.0 + (tc.lv ** 2) * qs_850 / (tc.cp_dry * tc.rv * t_bar ** 2))
+        )
+        np.testing.assert_allclose(res_2d["lts"], exp_lts, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res_2d["lcl_m"], exp_lcl, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res_2d["gamma_m_850"], exp_gamma_m, rtol=rtol, atol=atol)
+
         res_3d = diagnose_inversion_strength(
             t,
             q,
@@ -163,10 +210,23 @@ def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
         )
         assert res_3d["eis"].dtype == dt
         np.testing.assert_allclose(res_3d["eis"], exp, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(res_3d["lts"], res_2d["lts"], rtol=rtol, atol=atol)
-        np.testing.assert_allclose(res_3d["lcl_m"], res_2d["lcl_m"], rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res_3d["lts"], exp_lts, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res_3d["lcl_m"], exp_lcl, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res_3d["gamma_m_850"], exp_gamma_m, rtol=rtol, atol=atol)
+        np.testing.assert_array_equal(res_3d["is_stratocumulus"], exp > 5.0)
+        z_4 = float(geom[4, 0]) / tc.g
+        z_3 = float(geom[3, 0]) / tc.g
+        exp_inv_base = np.array([z_4, z_4, np.nan, np.nan, np.nan, np.nan], dtype=np.float64)
+        exp_inv_top = np.array([z_3, z_3, np.nan, np.nan, np.nan, np.nan], dtype=np.float64)
+        exp_inv_str = np.array([2.5, 2.5, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
         np.testing.assert_allclose(
-            res_3d["gamma_m_850"], res_2d["gamma_m_850"], rtol=rtol, atol=atol
+            res_3d["inversion_base_m"], exp_inv_base, rtol=rtol, atol=atol, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            res_3d["inversion_top_m"], exp_inv_top, rtol=rtol, atol=atol, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            res_3d["inversion_strength_k"], exp_inv_str, rtol=rtol, atol=atol
         )
 
 
@@ -174,6 +234,9 @@ def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
 def test_golden_vdfhghtn_layer_richardson_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_pbl_native():
         pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
+    from fullpos import ThermodynamicConstants
+
+    tc = ThermodynamicConstants()
     _, _, _, _, diagnose_layer_richardson, *_ = _import_pbl_api()
 
     case = _load_pbl_cases()["vdfhghtn"]
@@ -203,8 +266,20 @@ def test_golden_vdfhghtn_layer_richardson_parity(dtype: type[np.floating[Any]]) 
         u, v, t, q, geom, khfl=khfl, kqfl=kqfl, blh=blh, axis=0
     )
     assert res["khvfl"].dtype == dt
+    assert res["w_star"].dtype == dt
     np.testing.assert_allclose(res["pri"], exp_pri, rtol=rtol, atol=atol)
     np.testing.assert_allclose(res["khvfl"], exp_khvfl, rtol=rtol, atol=atol)
+    t_bot = t[-1].astype(np.float64)
+    q_bot = q[-1].astype(np.float64)
+    khvfl = khfl.astype(np.float64) + tc.retv * t_bot * kqfl.astype(np.float64)
+    tv_bot = t_bot * (1.0 + tc.retv * q_bot)
+    blh_64 = blh.astype(np.float64)
+    exp_w_star = np.where(
+        (khvfl < 0.0) & (tv_bot > 0.0) & (blh_64 > 0.0),
+        np.cbrt(np.maximum((-tc.g / tv_bot) * khvfl * blh_64, 0.0)),
+        0.0,
+    )
+    np.testing.assert_allclose(res["w_star"], exp_w_star, rtol=rtol, atol=atol)
     assert float(res["w_star"][0]) > 0.0
     assert float(res["w_star"][4]) > 0.0
     assert float(res["w_star"][2]) == 0.0

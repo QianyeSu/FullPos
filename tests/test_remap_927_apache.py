@@ -389,7 +389,7 @@ def test_apache_927_bit_exact_legacy_and_f32_and_empty_batch() -> None:
     assert f32_u.dtype == np.float32
     assert f32_v.dtype == np.float32
     assert f32_q.dtype == np.float32
-    f64_t, _, _, _ = apache_pressure_interpolate(
+    f64_t, f64_u, f64_v, f64_q = apache_pressure_interpolate(
         t,
         u,
         v,
@@ -407,11 +407,14 @@ def test_apache_927_bit_exact_legacy_and_f32_and_empty_batch() -> None:
         pdpblc=17500.0,
     )
     np.testing.assert_allclose(f32_t, f64_t, rtol=1e-4, atol=1e-2)
+    np.testing.assert_allclose(f32_u, f64_u, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(f32_v, f64_v, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(f32_q, f64_q, rtol=1e-4, atol=1e-6)
 
     # Equal non-zero orography => bit-identical lescale=True vs False and ps2 == ps1
     ps_same = fpps_terrain_ps(t, ak, bk, ps, oro1, oro1, q=q)
     assert np.array_equal(ps_same, ps)
-    t_eq_on, _, _, _ = apache_pressure_interpolate(
+    t_eq_on, u_eq_on, v_eq_on, q_eq_on = apache_pressure_interpolate(
         t, u, v, q, ak, bk, ps, None,
         target_ps=ps_same,
         target_ak=ak_tgt,
@@ -421,7 +424,7 @@ def test_apache_927_bit_exact_legacy_and_f32_and_empty_batch() -> None:
         lescale=True,
         pdpblc=17500.0,
     )
-    t_eq_off, _, _, _ = apache_pressure_interpolate(
+    t_eq_off, u_eq_off, v_eq_off, q_eq_off = apache_pressure_interpolate(
         t, u, v, q, ak, bk, ps, None,
         target_ps=ps_same,
         target_ak=ak_tgt,
@@ -432,6 +435,9 @@ def test_apache_927_bit_exact_legacy_and_f32_and_empty_batch() -> None:
         pdpblc=17500.0,
     )
     assert np.array_equal(t_eq_on, t_eq_off)
+    assert np.array_equal(u_eq_on, u_eq_off)
+    assert np.array_equal(v_eq_on, v_eq_off)
+    assert np.array_equal(q_eq_on, q_eq_off)
 
     # Empty batch ncol == 0
     e_t = np.empty((0, nlev), dtype=np.float64)

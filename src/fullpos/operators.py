@@ -377,18 +377,22 @@ def _prepare_mask(
         m = np.asarray(raw_mask)
 
     bool_dt = np.dtype(bool)
+    nfields = 1 if not leading_shape else int(np.prod(leading_shape))
+    full_expected = leading_shape + horiz_shape
+
+    if axes is not None:
+        canonical_axes = tuple(range(len(leading_shape), len(leading_shape) + len(axes)))
+        if axes != canonical_axes and m.ndim == len(full_expected):
+            moved_m, _, _ = _move_to_end(m, axes)
+            if moved_m.shape == full_expected:
+                out_shape = (npoints,) if not leading_shape else (nfields, npoints)
+                return _ensure_contiguous_dtype(moved_m, bool_dt).reshape(out_shape)
+
     if m.shape == horiz_shape or m.shape == (npoints,):
         return _ensure_contiguous_dtype(m, bool_dt).reshape((npoints,))
 
-    nfields = 1 if not leading_shape else int(np.prod(leading_shape))
-    full_expected = leading_shape + horiz_shape
     if leading_shape and (m.shape == full_expected or m.shape == (nfields, npoints)):
         return _ensure_contiguous_dtype(m, bool_dt).reshape((nfields, npoints))
-
-    if leading_shape and axes is not None and m.ndim == len(full_expected):
-        moved_m, moved_lead, _ = _move_to_end(m, axes)
-        if moved_lead == leading_shape:
-            return _ensure_contiguous_dtype(moved_m, bool_dt).reshape((nfields, npoints))
 
     raise ValueError(
         f"mask shape {m.shape} does not match horizontal shape {horiz_shape} "

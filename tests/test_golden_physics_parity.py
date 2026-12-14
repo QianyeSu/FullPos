@@ -114,8 +114,11 @@ def test_golden_cuadjtq_parity(dtype: type[np.floating[Any]]) -> None:
 def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_native_backend():
         pytest.skip("compiled fullpos._fullpos_rs extension not available")
+    from fullpos import ThermodynamicConstants
     from fullpos import physics as fp_phys
 
+    tc = ThermodynamicConstants()
+    sc = fp_phys.SurfaceLayerConstants()
     case = _load_physics_cases()["vexcs"]
     dt = np.dtype(dtype)
     is_f32 = dt == np.float32
@@ -173,13 +176,73 @@ def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
                 res[py_key], np.asarray(exp[fort_key], dtype=np.float64), rtol=rtol, atol=atol
             )
 
+        u_64 = u.astype(np.float64)
+        v_64 = v.astype(np.float64)
+        t_64 = t.astype(np.float64)
+        q_64 = q.astype(np.float64)
+        ps_64 = ps.astype(np.float64)
+        geom_64 = geomlev.astype(np.float64)
+        z0m_64 = z0m.astype(np.float64)
+        z0q_64 = z0q.astype(np.float64)
+        buom_64 = buom.astype(np.float64)
+        uc_64 = ucurr.astype(np.float64)
+        vc_64 = vcurr.astype(np.float64)
+        pbl_h = float(case["pbl_height_m"])
+
+        w_star_exp = np.where((buom_64 > 0.0) & (pbl_h > 0.0), np.cbrt(buom_64 * pbl_h), 0.0)
+        zdu2 = np.maximum(sc.repdu2, (u_64 - uc_64) ** 2 + (v_64 - vc_64) ** 2 + w_star_exp ** 2)
+        zuabs = np.sqrt(zdu2)
+        rho_64 = ps_64 / (t_64 * tc.rd * (1.0 + tc.retv * q_64))
+        cd_exp = np.asarray(exp["pcfm"], dtype=np.float64) / (zuabs * rho_64)
+        ch_exp = np.asarray(exp["pcfh"], dtype=np.float64) / (zuabs * rho_64)
+        cq_exp = np.asarray(exp["pcfq"], dtype=np.float64) / (zuabs * rho_64)
+        u_star_exp = np.sqrt(cd_exp) * zuabs
+
+        zeta_gold = np.asarray(exp["pzdl"], dtype=np.float64)
+        znlev_orig = geom_64 / tc.g + z0m_64
+        obukhov_exp = np.where(zeta_gold == 0.0, np.inf, znlev_orig / np.where(zeta_gold == 0.0, 1.0, zeta_gold))
+
+        zl = znlev_orig / np.where(zeta_gold == 0.0, 1.0, zeta_gold)
+        zeta_eff = np.where(
+            zeta_gold > sc.rchbhdl,
+            (sc.rchbhdl * zl + np.maximum(z0m_64, z0q_64)) / zl,
+            zeta_gold,
+        )
+        z_neg = np.minimum(zeta_eff, 0.0)
+        sq = np.sqrt(1.0 - sc.rcdhalf * z_neg)
+        x_u = np.sqrt(sq)
+        psi_m_unst = np.log(((1.0 + x_u) ** 2) * (1.0 + sq) * 0.125) - 2.0 * np.arctan(x_u) + 0.5 * np.pi
+        psi_h_unst = 2.0 * np.log(0.5 * (1.0 + sq))
+
+        z_pos = np.maximum(zeta_eff, 0.0)
+        rchbcd = sc.rchbc / sc.rchbd
+        rchbbcd = sc.rchbb * rchbcd
+        rchb23a = (2.0 / 3.0) * sc.rchba
+        exp_term = sc.rchbb * (z_pos - rchbcd) * np.exp(-sc.rchbd * z_pos)
+        psi_m_stab = -exp_term - sc.rchba * z_pos - rchbbcd
+        psi_h_stab = -exp_term - (1.0 + rchb23a * z_pos) ** 1.5 - rchbbcd + 1.0
+        psi_m_exp = np.where(zeta_eff > 0.0, psi_m_stab, psi_m_unst)
+        psi_h_exp = np.where(zeta_eff > 0.0, psi_h_stab, psi_h_unst)
+
+        np.testing.assert_allclose(res["w_star"], w_star_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["u_star"], u_star_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["cd"], cd_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["ch"], ch_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["cq"], cq_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["obukhov_length"], obukhov_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["psi_m"], psi_m_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["psi_h"], psi_h_exp, rtol=rtol, atol=atol)
+
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_vupdz0_and_sea_roughness_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_native_backend():
         pytest.skip("compiled fullpos._fullpos_rs extension not available")
+    from fullpos import ThermodynamicConstants
     from fullpos import physics as fp_phys
 
+    tc = ThermodynamicConstants()
+    sc = fp_phys.SurfaceLayerConstants()
     case = _load_physics_cases()["vupdz0_sea"]
     dt = np.dtype(dtype)
     is_f32 = dt == np.float32
@@ -240,6 +303,26 @@ def test_golden_vupdz0_and_sea_roughness_parity(dtype: type[np.floating[Any]]) -
             rtol=rtol,
             atol=atol,
         )
+        t_sl = _arr(case["t"][idx_slice], dt).astype(np.float64)
+        q_sl = _arr(case["q"][idx_slice], dt).astype(np.float64)
+        ps_sl = _arr(case["ps"][idx_slice], dt).astype(np.float64)
+        ewss_sl = _arr(case["ewss"][idx_slice], dt).astype(np.float64)
+        nsss_sl = _arr(case["nsss"][idx_slice], dt).astype(np.float64)
+        buoy_gold = np.asarray(diff_gold["pbuomti"][idx_slice], dtype=np.float64)
+        rho_exp = ps_sl / (t_sl * tc.rd * (1.0 + tc.retv * q_sl))
+        w_star_gold = np.cbrt(np.maximum(buoy_gold, 0.0) * sc.pbl_height_m)
+        ust2_exp = np.hypot(ewss_sl, nsss_sl) / rho_exp + np.where(
+            buoy_gold > 0.0, sc.zcdfc * (w_star_gold ** 2), 0.0
+        )
+        u_star_exp = np.maximum(np.sqrt(ust2_exp), sc.repust)
+        obukhov_exp = np.where(
+            buoy_gold == 0.0,
+            np.inf,
+            -(u_star_exp ** 3) / (sc.kappa * np.where(buoy_gold == 0.0, 1.0, buoy_gold)),
+        )
+        np.testing.assert_allclose(res["rho"], rho_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["u_star"], u_star_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["obukhov_length"], obukhov_exp, rtol=rtol, atol=atol)
 
         u_star = np.ascontiguousarray(res["u_star"], dtype=dt)
         z0m_s, z0h_s, z0q_s = fp_phys.diagnose_sea_roughness(

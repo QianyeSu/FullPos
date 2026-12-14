@@ -198,12 +198,20 @@ def _is_grid_object(obj: Any) -> bool:
     )
 
 
+def _area_output_dtype(dtype: Any) -> np.dtype[Any]:
+    return np.dtype(np.float32) if np.dtype(dtype) == np.float32 else np.dtype(np.float64)
+
+
 def _wrap_array_ready(arr: np.ndarray) -> np.ndarray:
     if arr.dtype == np.float32:
         return arr if arr.flags.c_contiguous else np.ascontiguousarray(arr, dtype=np.float32)
     if arr.dtype == np.float64:
         return arr if arr.flags.c_contiguous else np.ascontiguousarray(arr, dtype=np.float64)
     return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _copy_shift_output(arr: np.ndarray) -> np.ndarray:
+    return np.array(arr, dtype=_area_output_dtype(arr.dtype), copy=True)
 
 
 def _detect_2d_dims_from_da(
@@ -1221,8 +1229,9 @@ def _crop_array_with_budget(
         moved, lead_shape, inv_perm = _area_lazy_move_to_end(arr, spatial_shape, axis)
         rechunk_spec = {moved.ndim - spatial_ndim + i: -1 for i in range(spatial_ndim)}
         d_ready = moved.rechunk(rechunk_spec)
+        out_dtype = _area_output_dtype(d_ready.dtype)
         if cached_plan is None:
-            dummy = np.empty((0, *spatial_shape), dtype=np.dtype(d_ready.dtype))
+            dummy = np.empty((0, *spatial_shape), dtype=out_dtype)
             _, out_spec = _crop_core(
                 dummy,
                 area_tuple,
@@ -1254,7 +1263,7 @@ def _crop_array_with_budget(
         out_d = dask_da.map_blocks(
             _blk_crop,
             d_ready,
-            dtype=np.dtype(d_ready.dtype),
+            dtype=out_dtype,
             chunks=out_chunks,
             drop_axis=drop_axis,
             new_axis=new_axis,
@@ -1987,7 +1996,7 @@ def _shift_core(
             )
             return out_arr, out_lons, target_west, kind
         # Partial regional regular slice: wrap longitude coordinates without breaking geographic contiguity
-        out_arr = arr.copy()
+        out_arr = _copy_shift_output(arr)
         out_lons = (
             _load_native_fn("wrap_longitudes")(lons_1d, target_west) if compute_coords else None
         )
@@ -2014,7 +2023,7 @@ def _shift_core(
             return out_arr, out_lons, target_west, "reduced_gg"
 
         # Partial regional reduced_gg: preserve ordering, wrap coordinates if requested
-        out_arr = arr.copy()
+        out_arr = _copy_shift_output(arr)
         out_lons = (
             _load_native_fn("wrap_longitudes")(spec["lons_1d"], target_west)
             if (compute_coords and spec.get("lons_1d") is not None)
@@ -2027,19 +2036,19 @@ def _shift_core(
         cur_lons = grid.lon_values()
         target_west = _resolve_target_west(cur_lons, convention=convention, west=west, shift=shift)
         out_lons = _load_native_fn("wrap_longitudes")(cur_lons, target_west) if compute_coords else None
-        return arr.copy(), out_lons, target_west, "healpix"
+        return _copy_shift_output(arr), out_lons, target_west, "healpix"
 
     if kind == "unstructured":
         lons_1d = spec["lons_1d"]
         target_west = _resolve_target_west(lons_1d, convention=convention, west=west, shift=shift)
         out_lons = _load_native_fn("wrap_longitudes")(lons_1d, target_west) if compute_coords else None
-        return arr.copy(), out_lons, target_west, "unstructured"
+        return _copy_shift_output(arr), out_lons, target_west, "unstructured"
 
     # ProjectedGrid / CurvilinearGrid
     lons_2d = spec["lons_2d"]
     target_west = _resolve_target_west(lons_2d, convention=convention, west=west, shift=shift)
     out_lons = _load_native_fn("wrap_longitudes")(lons_2d, target_west) if compute_coords else None
-    return arr.copy(), out_lons, target_west, kind
+    return _copy_shift_output(arr), out_lons, target_west, kind
 
 
 def _shift_array_with_budget(
@@ -2063,7 +2072,8 @@ def _shift_array_with_budget(
         moved, lead_shape, inv_perm = _area_lazy_move_to_end(arr, spatial_shape, axis)
         rechunk_spec = {moved.ndim - spatial_ndim + i: -1 for i in range(spatial_ndim)}
         d_ready = moved.rechunk(rechunk_spec)
-        dummy = np.empty((0, *spatial_shape), dtype=np.dtype(d_ready.dtype))
+        out_dtype = _area_output_dtype(d_ready.dtype)
+        dummy = np.empty((0, *spatial_shape), dtype=out_dtype)
         _, out_lons, target_west, out_kind = _shift_core(
             dummy,
             spec,
@@ -2089,7 +2099,7 @@ def _shift_array_with_budget(
         out_d = dask_da.map_blocks(
             _blk_shift,
             d_ready,
-            dtype=np.dtype(d_ready.dtype),
+            dtype=out_dtype,
             chunks=d_ready.chunks,
         )
         if inv_perm is not None:
@@ -2114,7 +2124,7 @@ def _shift_array_with_budget(
             )
             if slab_k < n_fields:
                 flat = arr_np.reshape((n_fields, *spatial_shape))
-                out_arr = np.empty_like(flat)
+                out_arr: np.ndarray | None = None
                 slab_out_lons: np.ndarray | None = None
                 target_west = 0.0
                 out_kind = spec["kind"]
@@ -2131,7 +2141,10 @@ def _shift_array_with_budget(
                         )
                         if slab_out_lons is None and slab_lons is not None:
                             slab_out_lons = slab_lons
+                        if out_arr is None:
+                            out_arr = np.empty((n_fields, *spatial_shape), dtype=part.dtype)
                         out_arr[s:e] = part
+                assert out_arr is not None
                 return out_arr.reshape(lead_shape + spatial_shape), slab_out_lons, target_west, out_kind
 
     with scoped_threads(budget.num_threads if budget is not None else None):

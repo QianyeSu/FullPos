@@ -21,8 +21,8 @@ use fullpos_vertical::{
     StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
     StreamingVerticalInterpAccumulator, StreamingVerticalVelocityState,
     StreamingWindGustAccumulator, StridedLayout, SubfreezingMode, SurfaceLayout,
-    ThermodynamicConstants, TropopauseConfig, VerticalCoord, VerticalStreamInterpMode,
-    VerticalVelocityConfig, VerticalVelocityOutput,
+    ThermodynamicConstants, TropopauseConfig, TropopauseOptions, VerticalCoord,
+    VerticalStreamInterpMode, VerticalVelocityConfig, VerticalVelocityOutput,
 };
 
 fn build_l20_hybrid() -> (Vec<f64>, Vec<f64>) {
@@ -1084,6 +1084,10 @@ fn test_weather_early_exit_and_chunk_invariance() {
     .into_iter()
     .map(|code| code as f64)
     .collect();
+    let cape_cfg = CapeConfig {
+        cape_type: 1,
+        ..CapeConfig::default()
+    };
     let ref_cape = fpcincape(
         &t,
         &q,
@@ -1092,7 +1096,7 @@ fn test_weather_early_exit_and_chunk_invariance() {
         nlev,
         false,
         nlev as i32,
-        &CapeConfig::default(),
+        &cape_cfg,
     )
     .unwrap();
     let mut trop_cfg = TropopauseConfig::default();
@@ -1100,7 +1104,17 @@ fn test_weather_early_exit_and_chunk_invariance() {
         .apply_legacy_overrides(Some(5_000.0), Some(50_000.0), Some(0.002))
         .unwrap();
     let ref_trop = diagnose_tropopause_hybrid_with_config(
-        &t, None, ncol, nlev, &ak, &bk, &ps, None, 2, None, &trop_cfg,
+        &t,
+        None,
+        ncol,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        Some(&orog),
+        2,
+        None,
+        &trop_cfg,
     )
     .unwrap();
 
@@ -1141,15 +1155,25 @@ fn test_weather_early_exit_and_chunk_invariance() {
             &bk,
             &ps,
             Some(&orog),
-            CapeConfig::default(),
+            cape_cfg,
             0.0,
             tc,
             8,
         )
         .unwrap();
-        let mut trop =
-            StreamingTropopauseAccumulator::new_hybrid(&ak, &bk, &ps, 5_000.0, 50_000.0, tc, 8)
-                .unwrap();
+        let mut trop = StreamingTropopauseAccumulator::new_hybrid_with_options(
+            &ak,
+            &bk,
+            &ps,
+            TropopauseOptions {
+                mode: 2,
+                config: Some(trop_cfg),
+                orography_geopotential: Some(&orog),
+                constants: Some(&tc),
+            },
+            8,
+        )
+        .unwrap();
 
         let mut fz_done = false;
         let mut cb_done = false;
@@ -1207,13 +1231,63 @@ fn test_weather_early_exit_and_chunk_invariance() {
 
         let got_fz = fz.finalize().unwrap();
         assert_close_slice(&got_fz.height, &ref_fz.height, 1e-12, 1e-6, "fz height");
+        assert_close_slice(
+            &got_fz.height_above_orography,
+            &ref_fz.height_above_orography,
+            1e-12,
+            1e-6,
+            "fz height_agl",
+        );
         assert_close_slice(&got_fz.pressure, &ref_fz.pressure, 1e-12, 1e-4, "fz p");
 
         let got_cb = cb.finalize().unwrap();
         assert_close_slice(&got_cb.cloud_base, &ref_cb.cloud_base, 1e-12, 1e-6, "cb h");
+        assert_close_slice(&got_cb.ceiling, &ref_cb.ceiling, 1e-12, 1e-6, "cb ceil");
+        assert_close_slice(
+            &got_cb.cloud_base_above_orography,
+            &ref_cb.cloud_base_above_orography,
+            1e-12,
+            1e-6,
+            "cb h_agl",
+        );
+        assert_close_slice(
+            &got_cb.ceiling_above_orography,
+            &ref_cb.ceiling_above_orography,
+            1e-12,
+            1e-6,
+            "cb ceil_agl",
+        );
+        assert_close_slice(
+            got_cb.cloud_base_pressure.as_ref().unwrap(),
+            ref_cb.cloud_base_pressure.as_ref().unwrap(),
+            1e-12,
+            1e-4,
+            "cb p",
+        );
+        assert_close_slice(
+            got_cb.ceiling_pressure.as_ref().unwrap(),
+            ref_cb.ceiling_pressure.as_ref().unwrap(),
+            1e-12,
+            1e-4,
+            "cb ceil_p",
+        );
 
         let got_srh = srh.finalize().unwrap();
         assert_close_slice(&got_srh.srh, &ref_srh.srh, 1e-12, 1e-6, "srh");
+        assert_close_slice(
+            &got_srh.storm_u,
+            &ref_srh.storm_u,
+            1e-12,
+            1e-12,
+            "srh storm_u",
+        );
+        assert_close_slice(
+            &got_srh.storm_v,
+            &ref_srh.storm_v,
+            1e-12,
+            1e-12,
+            "srh storm_v",
+        );
 
         let g_gust = gust.finalize().unwrap();
         let g_ptype = ptype.finalize().unwrap();
@@ -1247,6 +1321,54 @@ fn test_weather_early_exit_and_chunk_invariance() {
             1e-8,
             &format!("cin vs mono cl={cl}"),
         );
+        assert_eq!(
+            g_cape.lcl_level, ref_cape.lcl_level,
+            "cape lcl_level cl={cl}"
+        );
+        assert_eq!(
+            g_cape.lfc_level, ref_cape.lfc_level,
+            "cape lfc_level cl={cl}"
+        );
+        assert_eq!(g_cape.el_level, ref_cape.el_level, "cape el_level cl={cl}");
+        assert_close_slice(
+            &g_cape.lcl_pressure,
+            &ref_cape.lcl_pressure,
+            1e-10,
+            1e-6,
+            &format!("cape lcl_p cl={cl}"),
+        );
+        assert_close_slice(
+            &g_cape.lfc_pressure,
+            &ref_cape.lfc_pressure,
+            1e-10,
+            1e-6,
+            &format!("cape lfc_p cl={cl}"),
+        );
+        assert_close_slice(
+            &g_cape.el_pressure,
+            &ref_cape.el_pressure,
+            1e-10,
+            1e-6,
+            &format!("cape el_p cl={cl}"),
+        );
+        assert_close_slice(
+            &g_cape.tcvs,
+            &ref_cape.tcvs,
+            1e-10,
+            1e-8,
+            &format!("cape tcvs cl={cl}"),
+        );
+        assert_close_slice(
+            &g_cape.mlcape,
+            &ref_cape.mlcape,
+            1e-10,
+            1e-8,
+            &format!("cape mlcape cl={cl}"),
+        );
+        assert_eq!(
+            g_trop.level_index, ref_trop.level_index,
+            "trop level cl={cl}"
+        );
         assert_close_slice(
             &g_trop.pressure,
             &ref_trop.pressure,
@@ -1260,6 +1382,19 @@ fn test_weather_early_exit_and_chunk_invariance() {
             1e-12,
             1e-9,
             &format!("trop t vs mono cl={cl}"),
+        );
+        assert_close_slice(
+            g_trop
+                .geopotential
+                .as_ref()
+                .expect("streaming trop geopotential"),
+            ref_trop
+                .geopotential
+                .as_ref()
+                .expect("ref trop geopotential"),
+            1e-11,
+            1e-7,
+            &format!("trop geopot vs mono cl={cl}"),
         );
     }
 }
@@ -3067,6 +3202,10 @@ fn test_multitile_strided_weather_parity() {
         .into_iter()
         .map(|code| code as f64)
         .collect();
+        let cape_cfg = CapeConfig {
+            cape_type: 1,
+            ..CapeConfig::default()
+        };
         let ref_cape = fpcincape(
             &t_flat,
             &q_flat,
@@ -3075,7 +3214,7 @@ fn test_multitile_strided_weather_parity() {
             nlev,
             false,
             nlev as i32,
-            &CapeConfig::default(),
+            &cape_cfg,
         )
         .unwrap();
         let mut trop_cfg = TropopauseConfig::default();
@@ -3083,7 +3222,17 @@ fn test_multitile_strided_weather_parity() {
             .apply_legacy_overrides(Some(5_000.0), Some(50_000.0), Some(0.002))
             .unwrap();
         let ref_trop = diagnose_tropopause_hybrid_with_config(
-            &t_flat, None, ncol, nlev, &ak, &bk, &ps, None, 2, None, &trop_cfg,
+            &t_flat,
+            None,
+            ncol,
+            nlev,
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            2,
+            None,
+            &trop_cfg,
         )
         .unwrap();
 
@@ -3135,15 +3284,25 @@ fn test_multitile_strided_weather_parity() {
                 &bk,
                 &ps,
                 Some(&orog),
-                CapeConfig::default(),
+                cape_cfg,
                 0.0,
                 tc,
                 8,
             )
             .unwrap();
-            let mut trop =
-                StreamingTropopauseAccumulator::new_hybrid(&ak, &bk, &ps, 5_000.0, 50_000.0, tc, 8)
-                    .unwrap();
+            let mut trop = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                &ak,
+                &bk,
+                &ps,
+                TropopauseOptions {
+                    mode: 2,
+                    config: Some(trop_cfg),
+                    orography_geopotential: Some(&orog),
+                    constants: Some(&tc),
+                },
+                8,
+            )
+            .unwrap();
 
             let mut fz_done = false;
             let mut cb_done = false;
@@ -3205,6 +3364,13 @@ fn test_multitile_strided_weather_parity() {
                 &format!("fz_h {ctx}"),
             );
             assert_close_slice(
+                &got_fz.height_above_orography,
+                &ref_fz.height_above_orography,
+                1e-12,
+                1e-6,
+                &format!("fz_h_agl {ctx}"),
+            );
+            assert_close_slice(
                 &got_fz.pressure,
                 &ref_fz.pressure,
                 1e-12,
@@ -3220,6 +3386,41 @@ fn test_multitile_strided_weather_parity() {
                 1e-6,
                 &format!("cb {ctx}"),
             );
+            assert_close_slice(
+                &got_cb.ceiling,
+                &ref_cb.ceiling,
+                1e-12,
+                1e-6,
+                &format!("cb_ceil {ctx}"),
+            );
+            assert_close_slice(
+                &got_cb.cloud_base_above_orography,
+                &ref_cb.cloud_base_above_orography,
+                1e-12,
+                1e-6,
+                &format!("cb_agl {ctx}"),
+            );
+            assert_close_slice(
+                &got_cb.ceiling_above_orography,
+                &ref_cb.ceiling_above_orography,
+                1e-12,
+                1e-6,
+                &format!("cb_ceil_agl {ctx}"),
+            );
+            assert_close_slice(
+                got_cb.cloud_base_pressure.as_ref().unwrap(),
+                ref_cb.cloud_base_pressure.as_ref().unwrap(),
+                1e-12,
+                1e-4,
+                &format!("cb_p {ctx}"),
+            );
+            assert_close_slice(
+                got_cb.ceiling_pressure.as_ref().unwrap(),
+                ref_cb.ceiling_pressure.as_ref().unwrap(),
+                1e-12,
+                1e-4,
+                &format!("cb_ceil_p {ctx}"),
+            );
 
             let got_srh = srh.finalize().unwrap();
             assert_close_slice(
@@ -3228,6 +3429,20 @@ fn test_multitile_strided_weather_parity() {
                 1e-12,
                 1e-6,
                 &format!("srh {ctx}"),
+            );
+            assert_close_slice(
+                &got_srh.storm_u,
+                &ref_srh.storm_u,
+                1e-12,
+                1e-12,
+                &format!("srh_u {ctx}"),
+            );
+            assert_close_slice(
+                &got_srh.storm_v,
+                &ref_srh.storm_v,
+                1e-12,
+                1e-12,
+                &format!("srh_v {ctx}"),
             );
 
             let g_gust = gust.finalize().unwrap();
@@ -3262,6 +3477,45 @@ fn test_multitile_strided_weather_parity() {
                 1e-8,
                 &format!("cin vs mono {ctx}"),
             );
+            assert_eq!(g_cape.lcl_level, ref_cape.lcl_level, "lcl_lvl {ctx}");
+            assert_eq!(g_cape.lfc_level, ref_cape.lfc_level, "lfc_lvl {ctx}");
+            assert_eq!(g_cape.el_level, ref_cape.el_level, "el_lvl {ctx}");
+            assert_close_slice(
+                &g_cape.lcl_pressure,
+                &ref_cape.lcl_pressure,
+                1e-10,
+                1e-6,
+                &format!("lcl_p {ctx}"),
+            );
+            assert_close_slice(
+                &g_cape.lfc_pressure,
+                &ref_cape.lfc_pressure,
+                1e-10,
+                1e-6,
+                &format!("lfc_p {ctx}"),
+            );
+            assert_close_slice(
+                &g_cape.el_pressure,
+                &ref_cape.el_pressure,
+                1e-10,
+                1e-6,
+                &format!("el_p {ctx}"),
+            );
+            assert_close_slice(
+                &g_cape.tcvs,
+                &ref_cape.tcvs,
+                1e-10,
+                1e-8,
+                &format!("tcvs {ctx}"),
+            );
+            assert_close_slice(
+                &g_cape.mlcape,
+                &ref_cape.mlcape,
+                1e-10,
+                1e-8,
+                &format!("mlcape {ctx}"),
+            );
+            assert_eq!(g_trop.level_index, ref_trop.level_index, "trop_lvl {ctx}");
             assert_close_slice(
                 &g_trop.pressure,
                 &ref_trop.pressure,
@@ -3275,6 +3529,19 @@ fn test_multitile_strided_weather_parity() {
                 1e-12,
                 1e-9,
                 &format!("trop t vs mono {ctx}"),
+            );
+            assert_close_slice(
+                g_trop
+                    .geopotential
+                    .as_ref()
+                    .expect("streaming trop geopotential"),
+                ref_trop
+                    .geopotential
+                    .as_ref()
+                    .expect("ref trop geopotential"),
+                1e-11,
+                1e-7,
+                &format!("trop geopot vs mono {ctx}"),
             );
         }
     }

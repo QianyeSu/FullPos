@@ -201,15 +201,27 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
     )
     rtol = 1e-4 if dtype == np.float32 else 1e-7
 
-    # 1. Tropopause streaming & tight budget
-    tr_ref = diagnose_tropopause(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk))
+    # 1. Tropopause streaming & tight budget (including geopotential & height with orography)
+    orog_da = xr.DataArray(st["orog"], dims=("y", "x"))
+    tr_ref = diagnose_tropopause(
+        ds["t"], surface_pressure=ds["sp"], orography_geopotential=orog_da, hybrid_coefficients=(ak, bk)
+    )
     tr_str = diagnose_tropopause(
-        ds_lazy["t"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), chunks={"time": 1, "hybrid": 4}, auto_stream=True
+        ds_lazy["t"],
+        surface_pressure=ds_lazy["sp"],
+        orography_geopotential=orog_da,
+        hybrid_coefficients=(ak, bk),
+        chunks={"time": 1, "hybrid": 4},
+        auto_stream=True,
     )
     tr_mem = diagnose_tropopause(
-        ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), max_mem=512
+        ds["t"],
+        surface_pressure=ds["sp"],
+        orography_geopotential=orog_da,
+        hybrid_coefficients=(ak, bk),
+        max_mem=512,
     )
-    for var_f in ("pressure", "temperature"):
+    for var_f in ("pressure", "temperature", "geopotential", "height"):
         np.testing.assert_allclose(tr_mem[var_f].values, tr_ref[var_f].values, rtol=rtol, atol=1e-4, err_msg=var_f)
         np.testing.assert_allclose(tr_str[var_f].values, tr_ref[var_f].values, rtol=rtol, atol=1e-4, err_msg=var_f)
     np.testing.assert_array_equal(tr_mem["level_index"].values, tr_ref["level_index"].values)
@@ -255,7 +267,10 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
             parcel=parcel_mode,
             max_mem=512,
         )
-        for var_f in ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure"):
+        float_keys = ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure")
+        if parcel_mode == "mixed_layer":
+            float_keys = (*float_keys, "mlcape")
+        for var_f in float_keys:
             np.testing.assert_allclose(
                 p_mem[var_f].values,
                 p_ref[var_f].values,
@@ -270,6 +285,43 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
                 p_ref[var_i].values,
                 err_msg=f"{parcel_mode}:{var_i}",
             )
+
+    # CLS parcel mode streaming parity (asserts tcvs)
+    t_cls_da = ds["t"].isel(hybrid=-1)
+    rh_cls_da = xr.full_like(ds["sp"], 0.75)
+    cls_ref = diagnose_cape_cin(
+        ds["t"],
+        ds["q"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        parcel="cls",
+        t_cls=t_cls_da,
+        p_cls=ds["sp"],
+        rh_cls=rh_cls_da,
+        auto_stream=False,
+    )
+    cls_str = diagnose_cape_cin(
+        ds_lazy["t"],
+        ds_lazy["q"],
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        parcel="cls",
+        t_cls=ds_lazy["t"].isel(hybrid=-1),
+        p_cls=ds_lazy["sp"],
+        rh_cls=xr.DataArray(da.from_array(np.full(st["sp"].shape, 0.75, dtype=dtype), chunks=(1, 3, 4)), dims=("time", "y", "x")),
+        max_mem=512,
+    )
+    for var_f in ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure", "tcvs"):
+        np.testing.assert_allclose(
+            cls_str[var_f].values,
+            cls_ref[var_f].values,
+            rtol=rtol,
+            atol=1e-4,
+            equal_nan=True,
+            err_msg=f"cls:{var_f}",
+        )
+    for var_i in ("lcl_level", "lfc_level", "el_level"):
+        np.testing.assert_array_equal(cls_str[var_i].values, cls_ref[var_i].values, err_msg=f"cls:{var_i}")
 
     from fullpos import StreamingCapeCinAccumulator
 
@@ -294,7 +346,6 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
         np.testing.assert_array_equal(got_i, cc_ref[var_i].values, err_msg=var_i)
 
     # 3. SRH exact early-exit streaming
-    orog_da = xr.DataArray(st["orog"], dims=("y", "x"))
     su = xr.DataArray(np.full((3, 3, 4), 4.0, dtype=dtype), dims=("time", "y", "x"))
     sv = xr.DataArray(np.full((3, 3, 4), 2.0, dtype=dtype), dims=("time", "y", "x"))
     srh_ref = diagnose_srh(
@@ -320,7 +371,32 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
         storm_v=sv,
         auto_stream=True,
     )
-    np.testing.assert_allclose(srh_str["srh"].values, srh_ref["srh"].values, rtol=rtol, atol=1e-4)
+    for k in ("srh", "storm_u", "storm_v"):
+        np.testing.assert_allclose(srh_str[k].values, srh_ref[k].values, rtol=rtol, atol=1e-4, err_msg=k)
+    srh_br_ref = diagnose_srh(
+        ds["u"],
+        ds["v"],
+        orography_geopotential=orog_da,
+        temperature=ds["t"],
+        specific_humidity=ds["q"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        storm_motion="bunkers_right",
+        auto_stream=False,
+    )
+    srh_br_str = diagnose_srh(
+        ds_lazy["u"],
+        ds_lazy["v"],
+        orography_geopotential=orog_da,
+        temperature=ds_lazy["t"],
+        specific_humidity=ds_lazy["q"],
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        storm_motion="bunkers_right",
+        auto_stream=True,
+    )
+    for k in ("srh", "storm_u", "storm_v"):
+        np.testing.assert_allclose(srh_br_str[k].values, srh_br_ref[k].values, rtol=rtol, atol=1e-4, err_msg=f"bunkers:{k}")
 
     # 4. Per-column thermodynamic kernels under tight resource_budget(max_mem=512)
     p3d = xr.DataArray(
@@ -393,13 +469,23 @@ def test_weather_streaming_and_lazy_slabbing(dtype) -> None:
     assert len(t_calls) >= 3
     assert all(shape[0] <= 1 and shape[1] <= 4 for shape in t_calls)
     np.testing.assert_allclose(fz_xr["height"].values, fz_ref["height"], rtol=rtol, atol=1e-3, equal_nan=True)
+    np.testing.assert_allclose(
+        fz_xr["height_above_orography"].values, fz_ref["height_above_orography"], rtol=rtol, atol=1e-3, equal_nan=True
+    )
     np.testing.assert_allclose(fz_xr["pressure"].values, fz_ref["pressure"], rtol=rtol, atol=1.0, equal_nan=True)
 
     # 2. Cloud base
     cb_ref = diagnose_cloud_base(st["cc"], temperature=st["t"], specific_humidity=st["q"], ak=ak, bk=bk, surface_pressure=st["sp"], z_sfc=st["orog"] / 9.80665, axis=1)
     cb_xr = diagnose_cloud_base(ds_lazy, auto_stream=True, chunks={"time": 1, "hybrid": 4})
-    for key in ("cloud_base", "ceiling", "cloud_base_pressure"):
-        np.testing.assert_allclose(cb_xr[key].values, cb_ref[key], rtol=rtol, atol=1e-2, equal_nan=True)
+    for key in (
+        "cloud_base",
+        "ceiling",
+        "cloud_base_above_orography",
+        "ceiling_above_orography",
+        "cloud_base_pressure",
+        "ceiling_pressure",
+    ):
+        np.testing.assert_allclose(cb_xr[key].values, cb_ref[key], rtol=rtol, atol=1e-2, equal_nan=True, err_msg=key)
 
     # 3. Wind gust (2D lazy + tight max_mem AND 3D hybrid StreamingWindGustAccumulator)
     wg2_ref = diagnose_wind_gust(u10, v10)
