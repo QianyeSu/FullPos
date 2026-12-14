@@ -31,6 +31,10 @@ from ._physics.gravity_wave import (
     _GravityWaveDatasetMixin,
 )
 from ._physics.pbl import _PblDataArrayMixin, _PblDatasetMixin
+from ._physics.radiation_microphysics import (
+    _RadiationMicrophysicsDataArrayMixin,
+    _RadiationMicrophysicsDatasetMixin,
+)
 from ._vertical._hybrid_dynamics_accessor import (
     _HybridDynamicsDataArrayMixin,
     _HybridDynamicsDatasetMixin,
@@ -920,6 +924,7 @@ class FullposDataArrayAccessor(
     _AerosolDataArrayMixin,
     _ConvectionDataArrayMixin,
     _GravityWaveDataArrayMixin,
+    _RadiationMicrophysicsDataArrayMixin,
     _HybridDynamicsDataArrayMixin,
     _FullposAccessorBase["xr.DataArray"],
 ):
@@ -1754,6 +1759,7 @@ class FullposDatasetAccessor(
     _AerosolDatasetMixin,
     _ConvectionDatasetMixin,
     _GravityWaveDatasetMixin,
+    _RadiationMicrophysicsDatasetMixin,
     _HybridDynamicsDatasetMixin,
     _FullposAccessorBase["xr.Dataset"],
 ):

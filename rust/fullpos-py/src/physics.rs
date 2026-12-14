@@ -282,6 +282,8 @@ mod physics_eddy_diffusivity;
 mod physics_gravity_wave;
 #[path = "physics_pbl.rs"]
 mod physics_pbl;
+#[path = "physics_rad_micro.rs"]
+mod physics_rad_micro;
 
 define_py_constants!(
     MoistThermoConstants,
@@ -1638,5 +1640,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     physics_convection::register_physics_convection(m)?;
     physics_eddy_diffusivity::register(m)?;
     physics_gravity_wave::register_physics_gravity_wave(m)?;
+    physics_rad_micro::register(m)?;
     Ok(())
 }

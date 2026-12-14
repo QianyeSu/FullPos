@@ -10,6 +10,7 @@ pub mod execution;
 pub mod gravity_wave;
 pub mod moist_thermo;
 pub mod pbl;
+pub mod radiation_microphysics;
 pub mod surface_layer;
 
 pub use execution::{capabilities, eval_pointwise_tiled, PhysicsCapabilities};
@@ -55,6 +56,7 @@ mod tests {
                 "convection",
                 "gravity_wave",
                 "eddy_diffusivity",
+                "radiation_microphysics",
             ]
         );
     }
