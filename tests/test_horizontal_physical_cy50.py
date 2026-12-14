@@ -57,6 +57,8 @@ def test_lazy_import_and_reflectivity_configs() -> None:
 
     with pytest.raises(ValueError, match="graupel_water_frac"):
         SimReflectivityConfig(graupel_water_frac=1.5)
+    with pytest.raises(ValueError, match="rain_exp_x"):
+        SimReflectivityConfig(rain_exp_x=3.0, rain_b=3.0)
     with pytest.raises(ValueError, match="snow_cx"):
         SimReflectivityConfig(snow_cx=1.9, snow_b=1.9)
 
@@ -181,6 +183,23 @@ def test_diagnose_sim_ref_max_parity_layouts_dask_and_slabbing(
         axis=-1,
     )
     assert out_bcast.shape == (2, 2, 2)
+
+    # Trailing-suffix 2D orography when axis splits spatial dims: (2, 3, 4, 5) axis=2 with (3, 5) orography
+    r_split = np.broadcast_to(refl_last[:, :1, :, :], (2, 3, 2, 4)).transpose(0, 1, 3, 2)
+    r_split = np.concatenate([r_split, r_split, r_split[..., :1]], axis=-1).copy()
+    g_split = np.broadcast_to(
+        np.array([600.0, 2000.0, 4000.0, 5000.0], dtype=dt)[None, None, :, None] * dt.type(rg),
+        (2, 3, 4, 5),
+    ).copy()
+    o_split = np.broadcast_to(np.array([500.0, 0.0, 200.0], dtype=dt)[:, None] * dt.type(rg), (3, 5)).copy()
+    out_split = diagnose_sim_ref_max(r_split, geopotential=g_split, orography=o_split, axis=2)
+    out_split_full = diagnose_sim_ref_max(
+        r_split,
+        geopotential=g_split,
+        orography=np.broadcast_to(o_split[None, :, :], (2, 3, 5)).copy(),
+        axis=2,
+    )
+    np.testing.assert_allclose(out_split, out_split_full, rtol=tol, atol=tol)
 
     # Dynamic slabbing parity (chunk_size=1 + ResourceBudget + PlannerPolicy)
     budget = ResourceBudget(max_mem="64MiB", threads_per_worker=1)
@@ -361,6 +380,27 @@ def test_diagnose_simulated_reflectivity_and_end_to_end_pipeline(
     np.testing.assert_allclose(
         custom_mmh, default_mmh * (2.0**0.625), rtol=rtol, atol=atol
     )
+
+    # rain_exp_x override propagates into both rxlbexr and zlbda^(rain_exp_x - 6)
+    rx_cfg = SimReflectivityConfig(rain_exp_x=0.0)
+    rx_mmh = diagnose_simulated_reflectivity(
+        t[:1, 1:2],
+        p[:1, 1:2],
+        specific_humidity=q[:1, 1:2],
+        rain=qr[:1, 1:2],
+        units="mm/h",
+        config=rx_cfg,
+    )
+    rho_pt = float(p[0, 1]) / (
+        (rx_cfg.rd + (rx_cfg.rv - rx_cfg.rd) * float(q[0, 1]) - rx_cfg.rd * float(qr[0, 1]))
+        * float(t[0, 1])
+    )
+    rxlbexr = 1.0 / (rx_cfg.rain_exp_x - rx_cfg.rain_b)
+    rxlbr = ((math.pi / 6.0) * rx_cfg.rho_liq * rx_cfg.rain_c0 * 6.0) ** (-rxlbexr)
+    zlbda = rxlbr * (float(qr[0, 1]) * rho_pt) ** rxlbexr
+    zrefl = rx_cfg.rain_c0 * (zlbda ** (rx_cfg.rain_exp_x - 6.0)) * 720.0
+    exp_rx = (rx_cfg.mmh_scale * rx_cfg.ze_scale_mm6 * zrefl) ** rx_cfg.mmh_exp
+    np.testing.assert_allclose(rx_mmh, np.array([[exp_rx]], dtype=dt), rtol=rtol, atol=atol)
 
     # Dask + xarray + .fp + ResourceBudget + PlannerPolicy + GPPSIMRX end-to-end
     budget = ResourceBudget(max_mem="64MiB", threads_per_worker=1)

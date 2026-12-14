@@ -2231,6 +2231,48 @@ fn diagnose_sim_ref_max_interpolation_strided_and_f32_parity() {
     )
     .unwrap();
     assert_eq!(out_clamped[0], 0.0);
+
+    // Trailing-suffix 2D orography when axis splits outer and inner dims:
+    // shape (T=2, Y=3, LEV=4, X=5) with axis=2 (n_outer=6, nlev=4, n_inner=5, ncol=30)
+    // and (Y=3, X=5) trailing orography (len=15, ncol % 15 == 0, n_inner % 15 != 0).
+    let (nt, ny, nz, nx) = (2_usize, 3_usize, 4_usize, 5_usize);
+    let mut r4 = vec![0.0_f64; nt * ny * nz * nx];
+    let mut g4 = vec![0.0_f64; nt * ny * nz * nx];
+    let mut o2 = vec![0.0_f64; ny * nx];
+    for t in 0..nt {
+        for y in 0..ny {
+            for x in 0..nx {
+                o2[y * nx + x] = ((y * nx + x) as f64) * 50.0 * 9.80665;
+                for k in 0..nz {
+                    let idx = ((t * ny + y) * nz + k) * nx + x;
+                    g4[idx] = ((3 - k) as f64) * 1500.0 * 9.80665;
+                    r4[idx] = (t * 10 + y * 2 + x + k) as f64;
+                }
+            }
+        }
+    }
+    let out_split = diagnose_sim_ref_max(
+        &r4,
+        &g4,
+        Some(&o2),
+        nt * ny,
+        nz,
+        nx,
+        SimRefMaxOptions::default(),
+    )
+    .unwrap();
+    let o2_full: Vec<f64> = (0..nt).flat_map(|_| o2.iter().copied()).collect();
+    let out_split_full = diagnose_sim_ref_max(
+        &r4,
+        &g4,
+        Some(&o2_full),
+        nt * ny,
+        nz,
+        nx,
+        SimRefMaxOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(out_split, out_split_full);
 }
 
 #[test]
@@ -2296,6 +2338,58 @@ fn diagnose_simulated_reflectivity_density_corrected_and_f32_parity() {
         assert!((f64::from(mmh32[i]) - mmh[i]).abs() < 1.0e-3);
         assert!((f64::from(dbz32[i]) - dbz[i]).abs() < 1.0e-3);
     }
+
+    // rain_exp_x override propagates into both rxlbexr (1 / (rain_exp_x - rain_b)) and zlbda^(rain_exp_x - 6)
+    let rain_cfg = SimReflectivityConfig {
+        rain_exp_x: 0.0,
+        ..Default::default()
+    };
+    let (mmh_rx, _) = diagnose_simulated_reflectivity(
+        &[285.0_f64],
+        &[85_000.0_f64],
+        Some(&[0.010_f64]),
+        None,
+        Some(&[4.0e-4_f64]),
+        None,
+        None,
+        None,
+        None,
+        true,
+        false,
+        rain_cfg,
+    )
+    .unwrap();
+    let mmh_rx = mmh_rx.unwrap();
+    let rho = 85_000.0
+        / ((rain_cfg.rd + (rain_cfg.rv - rain_cfg.rd) * 0.010 - rain_cfg.rd * 4.0e-4) * 285.0);
+    let rxar = (std::f64::consts::PI / 6.0) * rain_cfg.rho_liq;
+    let rxlbexr = 1.0 / (rain_cfg.rain_exp_x - rain_cfg.rain_b);
+    let rxlbr = (rxar * rain_cfg.rain_c0 * 6.0).powf(-rxlbexr); // Gamma(1+3)/Gamma(1) = 6
+    let zlbda = rxlbr * (4.0e-4 * rho).powf(rxlbexr);
+    let zrefl = rain_cfg.rain_c0 * zlbda.powf(rain_cfg.rain_exp_x - 6.0) * 720.0; // Gamma(1+6)/Gamma(1) = 720
+    let exp_mmh_rx = (rain_cfg.mmh_scale * rain_cfg.ze_scale_mm6 * zrefl).powf(rain_cfg.mmh_exp);
+    assert!((mmh_rx[0] - exp_mmh_rx).abs() < 1.0e-11);
+
+    let bad_rain_cfg = SimReflectivityConfig {
+        rain_exp_x: 3.0,
+        rain_b: 3.0,
+        ..Default::default()
+    };
+    assert!(diagnose_simulated_reflectivity(
+        &[285.0_f64],
+        &[85_000.0_f64],
+        Some(&[0.010_f64]),
+        None,
+        Some(&[4.0e-4_f64]),
+        None,
+        None,
+        None,
+        None,
+        true,
+        false,
+        bad_rain_cfg,
+    )
+    .is_err());
 }
 
 #[test]

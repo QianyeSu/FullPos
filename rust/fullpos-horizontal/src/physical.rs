@@ -1696,9 +1696,7 @@ pub(crate) fn diagnose_sim_ref_max_slices(
         let valid = if ncol == 0 {
             len == 0 || len == 1
         } else {
-            len == 1
-                || len == ncol
-                || (len > 0 && ncol % len == 0 && (n_inner == 1 || n_inner % len == 0))
+            len == 1 || len == ncol || (len > 0 && ncol % len == 0)
         };
         if !valid {
             return Err(FullposError::dim_mismatch(
@@ -2004,6 +2002,11 @@ impl SimReflectivityConfig {
                 self.graupel_water_frac
             )));
         }
+        if (self.rain_exp_x - self.rain_b).abs() <= 1.0e-12 {
+            return Err(FullposError::InvalidArgument(
+                "rain_exp_x must differ from rain_b".to_string(),
+            ));
+        }
         if (self.snow_cx - self.snow_b).abs() <= 1.0e-12 {
             return Err(FullposError::InvalidArgument(
                 "snow_cx must differ from snow_b".to_string(),
@@ -2076,7 +2079,7 @@ impl PreparedSimRefl {
         cfg.validate()?;
         let pi = std::f64::consts::PI;
         let rxar = (pi / 6.0) * cfg.rho_liq;
-        let rxlbexr = 1.0 / (-1.0 - cfg.rain_b);
+        let rxlbexr = 1.0 / (cfg.rain_exp_x - cfg.rain_b);
         let rxlbr =
             (rxar * cfg.rain_c0 * momg_f64(cfg.rain_alpha, cfg.rain_nu, cfg.rain_b)).powf(-rxlbexr);
         let momg_r6 = momg_f64(cfg.rain_alpha, cfg.rain_nu, 6.0);

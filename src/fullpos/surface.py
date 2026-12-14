@@ -1612,6 +1612,8 @@ class SimReflectivityConfig:
             raise ValueError(
                 f"SimReflectivityConfig.graupel_water_frac must be in [0, 1], got {fw}"
             )
+        if abs(self.rain_exp_x - self.rain_b) <= 1.0e-12:
+            raise ValueError("SimReflectivityConfig.rain_exp_x must differ from rain_b")
         if abs(self.snow_cx - self.snow_b) <= 1.0e-12:
             raise ValueError("SimReflectivityConfig.snow_cx must differ from snow_b")
         if abs(self.graupel_cx - self.graupel_b) <= 1.0e-12:
