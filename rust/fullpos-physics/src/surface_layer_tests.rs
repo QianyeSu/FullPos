@@ -127,6 +127,23 @@ fn monin_obukhov_from_fluxes_sign_conventions_and_batch() {
     assert_eq!(r_down, r_up);
     assert!(r_down.buoyancy_flux > 0.0);
     assert!(r_down.w_star > 0.0);
+    assert!((r_down.w_star - (r_down.buoyancy_flux * RPARZI).cbrt()).abs() < 1.0e-14);
+    let r_custom_h = monin_obukhov_from_fluxes_point(
+        -120.0,
+        -80.0,
+        -0.12,
+        0.05,
+        295.0,
+        0.014,
+        101325.0,
+        10.0,
+        &MoninObukhovFluxConfig {
+            pbl_height_m: 1500.0,
+            ..cfg_down
+        },
+        None,
+    );
+    assert!((r_custom_h.w_star - (r_custom_h.buoyancy_flux * 1500.0).cbrt()).abs() < 1.0e-14);
     assert!(r_down.obukhov_length < 0.0);
     assert!(r_down.zeta < 0.0);
     assert!((10.0 / r_down.obukhov_length - r_down.zeta).abs() < 1.0e-12);
