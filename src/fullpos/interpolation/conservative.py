@@ -11,6 +11,8 @@ import numpy as np
 
 from .._grid_utils import (
     _leading_coords,
+    _move_horizontal_axes_to_end,
+    _move_horizontal_to_end_inv_perm,
     _referenced_grid_mapping_names,
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
@@ -355,21 +357,16 @@ def _run_horiz_lazy_array(
     num_threads: int | None = None,
     out_dtype_override: np.dtype[Any] | None = None,
     aux_leading_arrays: tuple[Any, ...] = (),
+    preserve_axis_order: bool = False,
     run_block: Callable[..., np.ndarray],
 ) -> Any:
     """Lazily map a horizontal kernel over a Dask array via ``dask.array.map_blocks``."""
     import dask.array as da
 
     _validate_chunk_size_arg(chunk_size, 1)
-    axes = _resolve_horizontal_axes(arr, horiz_shape, axis)
+    moved, _, axes, inv_perm = _move_horizontal_axes_to_end(arr, horiz_shape, axis)
     leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
     perm = leading_axes + axes
-    if perm != tuple(range(arr.ndim)):
-        moved = arr.transpose(perm)
-        moved_back: tuple[int, ...] | None = axes
-    else:
-        moved = arr
-        moved_back = None
 
     horiz_ndim = len(horiz_shape)
     horiz_start = moved.ndim - horiz_ndim
@@ -398,9 +395,13 @@ def _run_horiz_lazy_array(
     for aux in aux_leading_arrays:
         if aux is None:
             continue
-        aux_da = aux if is_dask_array(aux) else da.from_array(np.asarray(aux), chunks=moved.chunks)
-        if perm != tuple(range(aux_da.ndim)):
-            aux_da = aux_da.transpose(perm)
+        if is_dask_array(aux):
+            aux_da = aux if inv_perm is None else aux.transpose(perm)
+        else:
+            aux_np = np.asarray(aux)
+            if inv_perm is not None:
+                aux_np = aux_np.transpose(perm)
+            aux_da = da.from_array(aux_np, chunks=moved.chunks)
         if aux_da.chunks != moved.chunks:
             aux_da = aux_da.rechunk(moved.chunks)
         aligned_aux.append(aux_da)
@@ -426,10 +427,12 @@ def _run_horiz_lazy_array(
         new_axis=new_axis,
         meta=np.empty((), dtype=out_dtype),
     )
-    if moved_back is None:
+    if inv_perm is None:
         return out
+    if preserve_axis_order:
+        return out.transpose(inv_perm)
     output_order = _restore_horizontal_order(
-        len(leading_axes), target_ndim, moved_back, horiz_ndim
+        len(leading_axes), target_ndim, axes, horiz_ndim
     )
     return out.transpose(output_order)
 
@@ -912,14 +915,39 @@ def _dispatch_horiz_masked_values(
         return wrap_da(out_arr, values, leading_dims)
 
     if is_dask_array(values):
+        if raw_mask is not None and (is_dask_xarray(raw_mask) or is_dask_array(raw_mask)):
+            raise ValueError("Dask-backed src_mask is not supported; pass NumPy/eager mask")
         eff_src_shape = _resolve_input_horiz_shape(values.shape, src_shape, src_parsed, axis)
+        axes = _resolve_horizontal_axes(values, eff_src_shape, axis)
+        leading_axes = tuple(i for i in range(values.ndim) if i not in axes)
+        leading_shape = tuple(int(values.shape[i]) for i in leading_axes)
         mask_arg = _prepare_conservative_mask(
             raw_mask,
             src_shape=eff_src_shape,
-            leading_shape=(),
+            leading_shape=leading_shape,
             n_src=n_src,
             axis=axis,
         )
+        aux_lead: tuple[Any, ...] = ()
+        if mask_arg is not None and mask_arg.ndim >= 2:
+            perm = leading_axes + axes
+            mask_moved = mask_arg.reshape((*leading_shape, *eff_src_shape))
+            if perm != tuple(range(values.ndim)):
+                inv_perm = tuple(perm.index(i) for i in range(values.ndim))
+                mask_aux = mask_moved.transpose(inv_perm)
+            else:
+                mask_aux = mask_moved
+            aux_lead = (mask_aux,)
+
+        def _lazy_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+            blk_lead = blk.shape[: blk.ndim - len(eff_src_shape)]
+            blk_mask = (
+                aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False)
+                if aux_blks
+                else mask_arg
+            )
+            return run_moved(blk, blk_lead, eff_src_shape, blk_mask)
+
         return _run_horiz_lazy_array(
             values,
             horiz_shape=eff_src_shape,
@@ -928,9 +956,8 @@ def _dispatch_horiz_masked_values(
             chunk_size=chunk_size,
             chunks=chunks,
             num_threads=num_threads,
-            run_block=lambda blk: run_moved(
-                blk, blk.shape[: blk.ndim - len(eff_src_shape)], eff_src_shape, mask_arg
-            ),
+            aux_leading_arrays=aux_lead,
+            run_block=_lazy_block,
         )
 
     arr = np.asarray(values)
@@ -1533,13 +1560,46 @@ def _resolve_hybrid_sp_layout(
         )
         outer_inner_shape = leading_shape[:lev_pos] + leading_shape[lev_pos + 1 :]
 
-    if sp_vals.shape == src_shape:
+    if sp_vals.shape == src_shape or sp_vals.shape == (n_src,):
         sp_flat = sp_vals.reshape((n_src,))
     else:
         expected_shape = outer_inner_shape + src_shape
         sp_b = sp_vals if sp_vals.shape == expected_shape else np.broadcast_to(sp_vals, expected_shape)
         sp_flat = sp_b.reshape((-1, n_src))
     return sp_flat, da, db, nlev, inner_stride
+
+
+def _resolve_level_axis_in_leading(
+    ndim: int,
+    leading_axes: list[int] | tuple[int, ...],
+    leading_shape: tuple[int, ...],
+    level_axis: int | None,
+) -> tuple[int | None, int | None, int]:
+    """Resolve hybrid level axis in original and leading-only coordinates."""
+    if level_axis is None:
+        if not leading_shape:
+            return None, None, 1
+        return int(leading_axes[-1]), len(leading_shape) - 1, int(leading_shape[-1])
+    ax = int(level_axis) + ndim if int(level_axis) < 0 else int(level_axis)
+    if ax < 0 or ax >= ndim:
+        raise ValueError(f"level_axis={level_axis!r} is out of bounds for ndim={ndim}")
+    if ax not in leading_axes:
+        raise ValueError(f"level_axis={level_axis!r} overlaps horizontal axis")
+    mapped_ax = list(leading_axes).index(ax)
+    return ax, mapped_ax, int(leading_shape[mapped_ax])
+
+
+def _block_hybrid_layout(
+    blk_lead: tuple[int, ...],
+    lev_ax: int | None,
+    has_dp: bool,
+) -> tuple[int, int]:
+    """Compute ``(nlev, inner_stride)`` for a Dask block with leading shape ``blk_lead``."""
+    if has_dp or lev_ax is None:
+        return 1, 1
+    blk_nlev = int(blk_lead[lev_ax])
+    blk_inner_stride = math.prod(blk_lead[lev_ax + 1 :]) if lev_ax + 1 < len(blk_lead) else 1
+    return blk_nlev, blk_inner_stride
 
 
 @overload
@@ -1862,7 +1922,7 @@ def mass_weighted_conservative_interpolate(
             aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
             if dp is None:
                 hdim = _find_hybrid_dim(aligned)
-                if hdim is None and leading_dims:
+                if (hdim is None or hdim not in leading_dims) and leading_dims:
                     hdim = leading_dims[-1]
                 if hdim is not None and aligned.chunks is not None and len(aligned.chunksizes[hdim]) > 1:
                     aligned = aligned.chunk({hdim: -1})
@@ -1895,7 +1955,7 @@ def mass_weighted_conservative_interpolate(
                         "dp or surface_pressure/sp is required for mass_weighted_conservative_interpolate"
                     )
                 hdim = _find_hybrid_dim(transposed)
-                if hdim is None and leading_dims:
+                if (hdim is None or hdim not in leading_dims) and leading_dims:
                     hdim = leading_dims[-1]
                 nlev_da = int(transposed.sizes[hdim]) if hdim is not None else 1
                 ak, bk = _resolve_hybrid_ab_for_mass_weighted(
@@ -1908,6 +1968,8 @@ def mass_weighted_conservative_interpolate(
                 )
                 if is_dataarray(sp_obj):
                     sp_norm = _normalize_surface_pressure(sp_obj)
+                    if set(sp_norm.dims) == set(hdims) and sp_norm.dims != hdims:
+                        sp_norm = sp_norm.transpose(*hdims)
                     sp_vals = np.asarray(sp_norm.values)
                 else:
                     sp_vals = np.asarray(sp_obj)
@@ -1942,9 +2004,13 @@ def mass_weighted_conservative_interpolate(
             if mask_arg_d is not None and mask_arg_d.ndim >= 2:
                 raise ValueError("Dask mass_weighted_conservative_interpolate requires 2D spatial src_mask")
 
+            lev_ax_d = lev_ax if dp is None else None
+
             def _lazy_mw_block(blk: np.ndarray) -> np.ndarray:
                 blk_lead = blk.shape[: blk.ndim - len(hdims)]
-                blk_nlev = blk_lead[-1] if (dp is None and blk_lead) else 1
+                blk_nlev, blk_inner_stride = _block_hybrid_layout(
+                    blk_lead, lev_ax_d, dp is not None
+                )
                 q_b, _ = _run_mw_moved(
                     blk,
                     blk_lead,
@@ -1955,8 +2021,8 @@ def mass_weighted_conservative_interpolate(
                     sp_flat=sp_flat_d,
                     da_c=da_d,
                     db_c=db_d,
-                    nlev=blk_nlev if dp is None else 1,
-                    inner_stride=1 if dp is None else inner_stride_d,
+                    nlev=blk_nlev,
+                    inner_stride=blk_inner_stride,
                     mask_arg=mask_arg_d,
                 )
                 return q_b
@@ -2334,6 +2400,8 @@ def mass_weighted_conservative_interpolate(
         sp_flat_d = None
         da_d = None
         db_d = None
+        mapped_lev_ax: int | None = None
+        eff_chunks: Any = chunks
         if dp is None:
             if raw_sp is None:
                 raise ValueError(
@@ -2341,11 +2409,24 @@ def mass_weighted_conservative_interpolate(
                 )
             axes = _resolve_horizontal_axes(values, src_shape, axis)
             leading_axes = [i for i in range(values.ndim) if i not in axes]
-            nlev_in = int(values.shape[leading_axes[-1]]) if leading_axes else 1
+            leading_shape = tuple(int(values.shape[i]) for i in leading_axes)
+            orig_lev_ax, mapped_lev_ax, nlev_in = _resolve_level_axis_in_leading(
+                values.ndim, leading_axes, leading_shape, level_axis
+            )
+            if orig_lev_ax is not None:
+                if len(values.chunks[orig_lev_ax]) > 1:
+                    values = values.rechunk({orig_lev_ax: -1})
+                if isinstance(chunks, Mapping) and orig_lev_ax in chunks:
+                    eff_chunks = {k: v for k, v in chunks.items() if k != orig_lev_ax}
             ak, bk = _resolve_hybrid_ab_for_mass_weighted(
                 nlev=nlev_in, hybrid_coefficients=hybrid_coefficients, a=a, b=b
             )
-            sp_val = np.asarray(raw_sp.values if is_dataarray(raw_sp) else raw_sp)
+            if is_dataarray(raw_sp):
+                from .._vertical.pressure import _normalize_surface_pressure
+
+                sp_val = np.asarray(_normalize_surface_pressure(raw_sp).values)
+            else:
+                sp_val = np.asarray(raw_sp)
             if sp_val.shape != src_shape and sp_val.shape != (n_src,):
                 raise ValueError(
                     "Dask mass_weighted_conservative_interpolate requires 2D spatial surface_pressure"
@@ -2354,9 +2435,9 @@ def mass_weighted_conservative_interpolate(
                 sp_val,
                 ak=ak,
                 bk=bk,
-                leading_shape=(nlev_in,) if leading_axes else (),
+                leading_shape=leading_shape,
                 horiz_ndim=len(src_shape),
-                lev_pos=0 if leading_axes else None,
+                lev_pos=mapped_lev_ax,
                 src_shape=src_shape,
                 n_src=n_src,
             )
@@ -2366,6 +2447,9 @@ def mass_weighted_conservative_interpolate(
 
         def _lazy_mw_eval_block(blk: np.ndarray) -> np.ndarray:
             blk_lead = blk.shape[: blk.ndim - len(src_shape)]
+            blk_nlev, blk_inner_stride = _block_hybrid_layout(
+                blk_lead, mapped_lev_ax, dp is not None
+            )
             q_b, _ = _run_mw_moved(
                 blk,
                 blk_lead,
@@ -2376,8 +2460,8 @@ def mass_weighted_conservative_interpolate(
                 sp_flat=sp_flat_d,
                 da_c=da_d,
                 db_c=db_d,
-                nlev=blk_lead[-1] if (dp is None and blk_lead) else 1,
-                inner_stride=1,
+                nlev=blk_nlev,
+                inner_stride=blk_inner_stride,
                 mask_arg=mask_arg_d,
             )
             return q_b
@@ -2388,7 +2472,7 @@ def mass_weighted_conservative_interpolate(
             tgt_shape=tgt_shape,
             axis=axis,
             chunk_size=chunk_size,
-            chunks=chunks,
+            chunks=eff_chunks,
             num_threads=num_threads,
             run_block=_lazy_mw_eval_block,
         )
@@ -2422,19 +2506,12 @@ def mass_weighted_conservative_interpolate(
             raise ValueError(
                 "dp or surface_pressure/sp is required for mass_weighted_conservative_interpolate"
             )
-        if level_axis is None:
-            nlev_in = int(leading_shape[-1]) if leading_shape else 1
-        else:
-            ax = level_axis + arr.ndim if level_axis < 0 else level_axis
-            if orig_axes is None:
-                mapped_ax = ax
-            else:
-                lead_orig = [i for i in range(arr.ndim) if i not in orig_axes]
-                if ax not in lead_orig:
-                    raise ValueError(f"level_axis={level_axis!r} overlaps horizontal axis")
-                mapped_ax = lead_orig.index(ax)
-            nlev_in = int(leading_shape[mapped_ax])
-            level_axis = mapped_ax
+        axes_resolved = _resolve_horizontal_axes(arr, src_shape, axis)
+        lead_orig = [i for i in range(arr.ndim) if i not in axes_resolved]
+        orig_lev_ax, mapped_ax, nlev_in = _resolve_level_axis_in_leading(
+            arr.ndim, lead_orig, leading_shape, level_axis
+        )
+        level_axis = mapped_ax
         ak, bk = _resolve_hybrid_ab_for_mass_weighted(
             nlev=nlev_in,
             hybrid_coefficients=hybrid_coefficients,
@@ -2447,8 +2524,20 @@ def mass_weighted_conservative_interpolate(
             sp_val = np.asarray(_normalize_surface_pressure(raw_sp).values)
         else:
             sp_val = np.asarray(raw_sp)
-        if sp_val.shape == arr.shape[: len(sp_val.shape)] and orig_axes is not None and sp_val.shape != src_shape:
-            sp_moved, _, _ = _move_horiz_to_end(sp_val, src_shape, axis if len(src_shape) == 1 else tuple(a - (arr.ndim - sp_val.ndim) for a in orig_axes))
+        arr_no_lev_shape = tuple(
+            arr.shape[i] for i in range(arr.ndim) if i != orig_lev_ax
+        )
+        if (
+            orig_axes is not None
+            and sp_val.shape != src_shape
+            and sp_val.shape != (n_src,)
+            and sp_val.shape == arr_no_lev_shape
+        ):
+            sp_axes = tuple(
+                a - 1 if (orig_lev_ax is not None and orig_lev_ax < a) else a
+                for a in orig_axes
+            )
+            sp_moved, _, _ = _move_horiz_to_end(sp_val, src_shape, sp_axes)
         else:
             sp_moved = sp_val
         sp_flat, da_c, db_c, nlev, inner_stride = _resolve_hybrid_sp_layout(
@@ -2882,13 +2971,14 @@ def caas_filter(
             chunk_size=chunk_size,
             chunks=chunks,
             num_threads=num_threads,
+            preserve_axis_order=True,
             run_block=lambda blk: _run_caas_moved(
                 blk, blk.shape[: blk.ndim - len(horiz_shape)], horiz_shape, w_arg_d, lo_arg_d, hi_arg_d
             ),
         )
 
     arr = np.asarray(values)
-    moved, leading_shape, orig_axes = _move_horiz_to_end(arr, horiz_shape, eff_axis)
+    moved, leading_shape, inv_perm = _move_horizontal_to_end_inv_perm(arr, horiz_shape, eff_axis)
     w_arg = (
         grid_cell_areas(parsed_grid)
         if (weights is None and parsed_grid is not None)
@@ -2907,16 +2997,9 @@ def caas_filter(
         hi, horiz_shape=horiz_shape, leading_shape=leading_shape, n_pts=n_pts, name="hi"
     )
     result = _run_caas_moved(moved, leading_shape, horiz_shape, w_arg, lo_arg, hi_arg)
-    if orig_axes is None:
+    if inv_perm is None:
         return result
-    leading_count = len(leading_shape)
-    input_ndim = leading_count + len(horiz_shape)
-    src_axes = tuple(a if a >= 0 else a + input_ndim for a in orig_axes)
-    leading_src = [i for i in range(input_ndim) if i not in src_axes]
-    map_lead = dict(zip(leading_src, range(leading_count)))
-    map_tgt = dict(zip(src_axes, range(leading_count, result.ndim)))
-    order = [map_tgt[i] if i in map_tgt else map_lead[i] for i in range(input_ndim)]
-    return np.transpose(result, order)
+    return np.transpose(result, inv_perm)
 
 
 @overload
