@@ -408,8 +408,11 @@ def test_two_stage_zarr_datetime_cf_and_per_field_mask_parity(
     np.testing.assert_array_equal(out["valid_time"].values, times)
     np.testing.assert_array_equal(out["lead_time"].values, deltas)
     np.testing.assert_array_equal(out["step_id"].values, np.array([10, 20, 30, 40], dtype=np.int32))
-    out_raw = xr.open_dataset(dst_store, engine="zarr", decode_timedelta=False)
-    assert out_raw["lead_time"].dtype.kind in ("i", "u")
+    assert z_grp["lead_time"].dtype.kind in ("i", "u")
+    with xr.open_dataset(
+        dst_store, engine="zarr", decode_timedelta=False, mask_and_scale=False
+    ) as out_raw:
+        assert out_raw["lead_time"].dtype.kind in ("i", "u")
 
     reg = Regridder(src_grid, tgt_grid, method="bilinear")
     ref_t = Regridder(src_grid, tgt_grid, method="bilinear", src_mask=mask_3d).regrid_data_array(ds["t"])
