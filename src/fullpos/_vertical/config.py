@@ -43,6 +43,7 @@ class TropopauseConfig:
     troplev_p_max_pa: float = 50_000.0
     troplev_q_min: float = 3.0e-6
     troplev_q_lower: float = 5.0e-6
+    troplev_layer_depth_m: float = 600.0
 
     def __post_init__(self) -> None:
         _check_finite_real(self.wmo_lapse_rate, "TropopauseConfig.wmo_lapse_rate")
@@ -60,6 +61,7 @@ class TropopauseConfig:
             )
         _check_nonneg(self.troplev_q_min, "TropopauseConfig.troplev_q_min")
         _check_nonneg(self.troplev_q_lower, "TropopauseConfig.troplev_q_lower")
+        _check_pos(self.troplev_layer_depth_m, "TropopauseConfig.troplev_layer_depth_m")
 
     def to_dict(self) -> dict[str, float]:
         """Return a plain dictionary representation matching native Rust fields."""

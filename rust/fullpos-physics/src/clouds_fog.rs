@@ -11,6 +11,8 @@
 //!   `diagnose_visibility_with_aerosol_model_batch_with_constants`)
 //! - Coupled 4-layer sea-fog diagnostics (`diagnose_sea_fog_batch*`,
 //!   `StreamingSeaFogAccumulator`)
+//! - OpenIFS CY50R1 `fpicing.F90` aviation icing index (`IcingConstants`,
+//!   `icing_index_point_with`, `diagnose_icing_batch_with_constants`)
 
 use core::f64::consts::PI;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -2723,6 +2725,208 @@ pub fn diagnose_sea_fog_batch_with_constants<T: FullposFloat>(
         nlev,
     )?;
     acc.finalize_with_consume(true)
+}
+
+// ---------------------------------------------------------------------------
+// 5. OpenIFS CY50R1 `FPICING` Aviation Icing Index
+// ---------------------------------------------------------------------------
+
+/// Validated, immutable runtime constants for OpenIFS CY50R1 `fpicing.F90` aviation icing index.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IcingConstants {
+    /// Freezing reference temperature [K] (`273.15`).
+    pub t_zero_c_k: f64,
+    /// Upper temperature bound for class 1 [C] (`0.0`).
+    pub t1_c: f64,
+    /// Boundary between class 1 and class 2 [C] (`-5.0`).
+    pub t2_c: f64,
+    /// Boundary between class 2 and class 3 [C] (`-15.0`).
+    pub t3_c: f64,
+    /// Lower temperature bound for class 3 [C] (`-21.0`).
+    pub t4_c: f64,
+    /// Minimum relative humidity threshold [%] (`80.0`).
+    pub rh_min_pct: f64,
+    /// Guard epsilon separating adjacent temperature classes [C] (`1.0e-6`).
+    pub eps_c: f64,
+    /// Temperature coefficient for class 1 (`-2.0 / 5.0`).
+    pub alpha1: f64,
+    /// Temperature coefficient for class 2 (`1.0 / 5.0`).
+    pub alpha2: f64,
+    /// Temperature coefficient for class 3 (`4.0 / 3.0`).
+    pub alpha3: f64,
+    /// Relative-humidity (%) coefficient for class 1 (`2.0 / 5.0`).
+    pub beta1: f64,
+    /// Relative-humidity (%) coefficient for class 2 (`2.0 / 5.0`).
+    pub beta2: f64,
+    /// Relative-humidity (%) coefficient for class 3 (`4.0 / 5.0`).
+    pub beta3: f64,
+    /// Constant offset for class 1 (`-32.0`).
+    pub gamma1: f64,
+    /// Constant offset for class 2 (`-29.0`).
+    pub gamma2: f64,
+    /// Constant offset for class 3 (`-52.0`).
+    pub gamma3: f64,
+    /// Upper clamp for unscaled icing index (`10.0`).
+    pub max_raw_index: f64,
+    /// Final output multiplier converting `[0, max_raw_index]` to `[0, 100]` (`10.0`).
+    pub output_scale: f64,
+}
+
+const DEFAULT_ICING_CONSTANTS: IcingConstants = IcingConstants {
+    t_zero_c_k: 273.15,
+    t1_c: 0.0,
+    t2_c: -5.0,
+    t3_c: -15.0,
+    t4_c: -21.0,
+    rh_min_pct: 80.0,
+    eps_c: 1.0e-6,
+    alpha1: -2.0 / 5.0,
+    alpha2: 1.0 / 5.0,
+    alpha3: 4.0 / 3.0,
+    beta1: 2.0 / 5.0,
+    beta2: 2.0 / 5.0,
+    beta3: 4.0 / 5.0,
+    gamma1: -32.0,
+    gamma2: -29.0,
+    gamma3: -52.0,
+    max_raw_index: 10.0,
+    output_scale: 10.0,
+};
+
+impl Default for IcingConstants {
+    #[inline]
+    fn default() -> Self {
+        DEFAULT_ICING_CONSTANTS
+    }
+}
+
+impl IcingConstants {
+    /// Validate that all 18 fields are finite and satisfy physical ordering/positivity bounds.
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("t_zero_c_k", self.t_zero_c_k),
+            ("t1_c", self.t1_c),
+            ("t2_c", self.t2_c),
+            ("t3_c", self.t3_c),
+            ("t4_c", self.t4_c),
+            ("rh_min_pct", self.rh_min_pct),
+            ("eps_c", self.eps_c),
+            ("alpha1", self.alpha1),
+            ("alpha2", self.alpha2),
+            ("alpha3", self.alpha3),
+            ("beta1", self.beta1),
+            ("beta2", self.beta2),
+            ("beta3", self.beta3),
+            ("gamma1", self.gamma1),
+            ("gamma2", self.gamma2),
+            ("gamma3", self.gamma3),
+            ("max_raw_index", self.max_raw_index),
+            ("output_scale", self.output_scale),
+        ] {
+            if !val.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "IcingConstants.{name} must be finite, got {val}"
+                )));
+            }
+        }
+        if self.t_zero_c_k <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "IcingConstants.t_zero_c_k must be positive, got {}",
+                self.t_zero_c_k
+            )));
+        }
+        if !(self.t1_c > self.t2_c && self.t2_c > self.t3_c && self.t3_c > self.t4_c) {
+            return Err(FullposError::InvalidArgument(format!(
+                "IcingConstants requires t1_c > t2_c > t3_c > t4_c, got ({}, {}, {}, {})",
+                self.t1_c, self.t2_c, self.t3_c, self.t4_c
+            )));
+        }
+        if self.eps_c < 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "IcingConstants.eps_c must be non-negative, got {}",
+                self.eps_c
+            )));
+        }
+        if self.max_raw_index <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "IcingConstants.max_raw_index must be positive, got {}",
+                self.max_raw_index
+            )));
+        }
+        if self.output_scale <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "IcingConstants.output_scale must be positive, got {}",
+                self.output_scale
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return `true` when every field equals the CY50R1 `fpicing.F90` default bit-for-bit.
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        *self == DEFAULT_ICING_CONSTANTS
+    }
+}
+
+#[inline(always)]
+fn fortran_step(x: f64) -> f64 {
+    // Matches Fortran `MAX(0._JPRB, SIGN(1._JPRB, x))` where `SIGN(1.0, 0.0) == +1.0`.
+    if x >= 0.0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Evaluate OpenIFS CY50R1 `fpicing.F90` aviation icing index (`[0, 100]` by default) at a point.
+#[inline(always)]
+pub fn icing_index_point_with(t_k: f64, rh: f64, rh_in_percent: bool, c: &IcingConstants) -> f64 {
+    if !t_k.is_finite() || !rh.is_finite() {
+        return f64::NAN;
+    }
+    let zt = t_k - c.t_zero_c_k;
+    let zrhfp = if rh_in_percent { rh } else { rh * 100.0 };
+    let rh_mask = fortran_step(zrhfp - c.rh_min_pct);
+    let band1 = fortran_step(c.t1_c - zt)
+        * fortran_step(zt - c.t2_c)
+        * rh_mask
+        * (c.alpha1 * zt + c.beta1 * zrhfp + c.gamma1);
+    let band2 = fortran_step(c.t2_c - zt - c.eps_c)
+        * fortran_step(zt - c.t3_c)
+        * rh_mask
+        * (c.alpha2 * zt + c.beta2 * zrhfp + c.gamma2);
+    let band3 = fortran_step(c.t3_c - zt - c.eps_c)
+        * fortran_step(zt - c.t4_c)
+        * rh_mask
+        * (c.alpha3 * zt + c.beta3 * zrhfp + c.gamma3);
+    let zice = band1 + band2 + band3;
+    zice.min(c.max_raw_index).max(0.0) * c.output_scale
+}
+
+/// Diagnose OpenIFS CY50R1 `fpicing.F90` aviation icing index over aligned slices.
+pub fn diagnose_icing_batch_with_constants<T: FullposFloat>(
+    temperature: &[T],
+    relative_humidity: &[T],
+    rh_in_percent: bool,
+    icing_constants: Option<&IcingConstants>,
+) -> Result<Vec<T>> {
+    verify_len("relative_humidity", relative_humidity, temperature.len())?;
+    let c = match icing_constants {
+        Some(custom) => {
+            custom.validate()?;
+            *custom
+        }
+        None => DEFAULT_ICING_CONSTANTS,
+    };
+    crate::execution::eval_pointwise_tiled(temperature.len(), |i| {
+        icing_index_point_with(
+            temperature[i].to_f64(),
+            relative_humidity[i].to_f64(),
+            rh_in_percent,
+            &c,
+        )
+    })
 }
 
 #[cfg(test)]

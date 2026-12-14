@@ -101,6 +101,7 @@ _VALID_BOUNDS: dict[str, str] = {
     "nan": "nan",
     "mask": "nan",
 }
+_QM_METHODS = frozenset({"cubic_qm", "laitriqm3d", "vspcqm", "laitvspcqm", "weno", "laitri_weno"})
 
 
 def _native_sl3d(name: str):
@@ -682,6 +683,236 @@ def _resolve_sl3d_batches(
     return selections, max(1, q_batch)
 
 
+def _normalize_vetah(vetah) -> np.ndarray | None:
+    if vetah is None:
+        return None
+    raw = vetah.values if is_dataarray(vetah) else vetah
+    arr = np.asarray(raw, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"vetah must be a 1D array of half-level coordinates, got shape {arr.shape}")
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _resolve_conserving_target(
+    lat,
+    lon,
+    level,
+    q_shape: tuple[int, ...],
+    method: str,
+    conserve_vertical: bool,
+    vetah_arr: np.ndarray | None,
+) -> tuple[int | None, int | None, np.ndarray | None]:
+    if not conserve_vertical:
+        return None, None, None
+    if method not in _QM_METHODS:
+        raise ValueError(
+            "conserve_vertical=True requires a quasi-monotone method "
+            f"('cubic_qm', 'vspcqm', or 'weno'), got {method!r}"
+        )
+    if len(q_shape) == 0:
+        raise ValueError(
+            "conserve_vertical=True requires columnar target points with a vertical axis, got scalar target"
+        )
+    lat_raw = lat.values if is_dataarray(lat) else np.asarray(lat)
+    lon_raw = lon.values if is_dataarray(lon) else np.asarray(lon)
+    lev_raw = level.values if is_dataarray(level) else np.asarray(level)
+
+    if len(q_shape) == 1:
+        if np.ndim(lat_raw) == 0 and np.ndim(lon_raw) == 0:
+            v_axis = 0
+        else:
+            raise ValueError(
+                "conserve_vertical=True requires columnar target points (at least 2D `(nlev_out, ...)` "
+                f"or a 1D vertical profile with scalar lat/lon), got 1D query shape {q_shape}"
+            )
+    else:
+        v_axis_opt: int | None = None
+        if is_dataarray(level) and level.ndim == len(q_shape):
+            v_dim = _find_first_dim(tuple(str(d) for d in level.dims), _VERTICAL_DIM_CANDIDATES)
+            if v_dim is not None:
+                v_axis_opt = level.dims.index(v_dim)
+        if v_axis_opt is None:
+            ndim = len(q_shape)
+            lat_pad = (1,) * (ndim - np.ndim(lat_raw)) + np.shape(lat_raw)
+            lon_pad = (1,) * (ndim - np.ndim(lon_raw)) + np.shape(lon_raw)
+            lev_pad = (1,) * (ndim - np.ndim(lev_raw)) + np.shape(lev_raw)
+            vert_axes = [
+                ax
+                for ax in range(ndim)
+                if lat_pad[ax] == 1 and lon_pad[ax] == 1 and lev_pad[ax] == q_shape[ax]
+            ]
+            v_axis = vert_axes[0] if vert_axes else 0
+        else:
+            v_axis = v_axis_opt
+
+    nlev_out = int(q_shape[v_axis])
+    if nlev_out < 1:
+        raise ValueError(f"conserve_vertical=True requires nlev_out >= 1, got {nlev_out}")
+    if vetah_arr is not None and vetah_arr.size != nlev_out + 1:
+        raise ValueError(
+            f"vetah length {vetah_arr.size} does not match nlev_out + 1 ({nlev_out + 1})"
+        )
+    return v_axis, nlev_out, vetah_arr
+
+
+def _reorder_query_for_vertical(
+    qlat_rad: np.ndarray,
+    qlon_rad: np.ndarray,
+    qlev_flat: np.ndarray,
+    q_shape: tuple[int, ...],
+    v_axis: int | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, ...]]:
+    if v_axis is None or v_axis == 0:
+        return qlat_rad, qlon_rad, qlev_flat, q_shape
+    moved_shape = (q_shape[v_axis],) + q_shape[:v_axis] + q_shape[v_axis + 1 :]
+    la = np.ascontiguousarray(np.moveaxis(qlat_rad.reshape(q_shape), v_axis, 0)).reshape(-1)
+    lo = np.ascontiguousarray(np.moveaxis(qlon_rad.reshape(q_shape), v_axis, 0)).reshape(-1)
+    lv = np.ascontiguousarray(np.moveaxis(qlev_flat.reshape(q_shape), v_axis, 0)).reshape(-1)
+    return la, lo, lv, moved_shape
+
+
+def _restore_vertical_axis(
+    arr: np.ndarray,
+    *,
+    batch_shape: tuple[int, ...],
+    moved_q_shape: tuple[int, ...],
+    v_axis: int | None,
+) -> np.ndarray:
+    reshaped = arr.reshape(batch_shape + moved_q_shape)
+    if v_axis is None or v_axis == 0:
+        return reshaped
+    offset = len(batch_shape)
+    return np.ascontiguousarray(np.moveaxis(reshaped, offset, offset + v_axis))
+
+
+def apply_qm_limiter(
+    field,
+    field_min,
+    field_max,
+    *,
+    vetah=None,
+    conserve_vertical: bool = True,
+    dim: str | None = None,
+    axis: int = 0,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+):
+    """Apply the OpenIFS CY50R1 ``LAQMLIMITER`` (``LDQM3DCONS``) vertical ILMC mass-conserving
+    Bermejo–Staniforth quasi-monotone limiter along the vertical dimension.
+
+    Parameters
+    ----------
+    field, field_min, field_max : array-like or xarray.DataArray
+        Pre-limited interpolated field and matching 8-point lower/upper bounds.
+    vetah : array-like, optional
+        1D half-level hybrid/eta coordinates of length ``nlev + 1``. When ``None``,
+        uniform layer thickness ratios (``zrveta = 1.0``) are used.
+    conserve_vertical : bool, default True
+        When ``True``, propagate clamping overshoot/undershoot top-down along the
+        vertical axis using ILMC excess redistribution.
+    dim : str, optional
+        Vertical dimension name for ``xarray.DataArray`` inputs. If omitted, inferred
+        from standard vertical dimension names or ``axis``.
+    axis : int, default 0
+        Vertical axis index for NumPy inputs (or fallback when ``dim`` is omitted).
+    num_threads : int, optional
+        Scoped Rayon thread override for this call.
+    keep_attrs : bool, default True
+        Preserve ``xarray.DataArray`` metadata and append provenance to ``history``.
+    """
+    vetah_arr = _normalize_vetah(vetah)
+    is_xr = is_dataarray(field)
+
+    if is_xr:
+        if field.ndim < 1:
+            raise ValueError("field must be at least 1D")
+        orig_dims = tuple(field.dims)
+        orig_shape = field.shape
+        if dim is not None:
+            if dim not in orig_dims:
+                raise ValueError(f"vertical dim {dim!r} not found in DataArray dims {orig_dims}")
+            v_dim = dim
+        else:
+            inferred = _find_first_dim(tuple(str(d) for d in orig_dims), _VERTICAL_DIM_CANDIDATES)
+            if inferred is not None:
+                v_dim = inferred
+            else:
+                if axis < -field.ndim or axis >= field.ndim:
+                    raise ValueError(f"axis {axis} out of bounds for {field.ndim}D DataArray")
+                v_dim = str(orig_dims[axis])
+        v_axis = orig_dims.index(v_dim)
+        f_arr = np.asarray(field.values)
+
+        def _extract_bound(b, name: str) -> np.ndarray:
+            if is_dataarray(b):
+                if set(b.dims) == set(orig_dims) and tuple(b.dims) != orig_dims:
+                    b = b.transpose(*orig_dims)
+                arr = np.asarray(b.values)
+            else:
+                arr = np.asarray(b)
+            if arr.shape != orig_shape:
+                raise ValueError(f"{name} shape {arr.shape} does not match field shape {orig_shape}")
+            return arr
+
+        min_arr = _extract_bound(field_min, "field_min")
+        max_arr = _extract_bound(field_max, "field_max")
+    else:
+        if dim is not None:
+            raise ValueError("dim is only supported for xarray.DataArray inputs")
+        f_arr = np.asarray(field)
+        min_arr = np.asarray(field_min)
+        max_arr = np.asarray(field_max)
+        if f_arr.ndim < 1:
+            raise ValueError("field must be at least 1D")
+        if axis < -f_arr.ndim or axis >= f_arr.ndim:
+            raise ValueError(f"axis {axis} out of bounds for {f_arr.ndim}D array")
+        v_axis = axis % f_arr.ndim
+        if min_arr.shape != f_arr.shape:
+            raise ValueError(f"field_min shape {min_arr.shape} does not match field shape {f_arr.shape}")
+        if max_arr.shape != f_arr.shape:
+            raise ValueError(f"field_max shape {max_arr.shape} does not match field shape {f_arr.shape}")
+
+    target_dtype = (
+        np.float32
+        if (f_arr.dtype == np.float32 and min_arr.dtype == np.float32 and max_arr.dtype == np.float32)
+        else np.float64
+    )
+
+    f_moved = np.moveaxis(f_arr, v_axis, 0) if v_axis != 0 else f_arr
+    min_moved = np.moveaxis(min_arr, v_axis, 0) if v_axis != 0 else min_arr
+    max_moved = np.moveaxis(max_arr, v_axis, 0) if v_axis != 0 else max_arr
+
+    moved_shape = f_moved.shape
+    nlev = int(moved_shape[0])
+    ncol = _prod(moved_shape[1:]) if len(moved_shape) > 1 else 1
+    if nlev < 1 or ncol < 1:
+        raise ValueError(f"field vertical and horizontal dimensions must be non-empty, got shape {f_arr.shape}")
+
+    f_2d = np.ascontiguousarray(f_moved, dtype=target_dtype).reshape(nlev, ncol)
+    min_2d = np.ascontiguousarray(min_moved, dtype=target_dtype).reshape(nlev, ncol)
+    max_2d = np.ascontiguousarray(max_moved, dtype=target_dtype).reshape(nlev, ncol)
+
+    with scoped_threads(num_threads):
+        fn = _native_sl3d("sl3d_apply_qm_limiter")
+        limited_2d = np.asarray(fn(f_2d, min_2d, max_2d, vetah_arr, bool(conserve_vertical)))
+
+    limited_moved = limited_2d.reshape(moved_shape)
+    out_arr = (
+        np.ascontiguousarray(np.moveaxis(limited_moved, 0, v_axis))
+        if v_axis != 0
+        else limited_moved
+    )
+
+    if not is_xr:
+        return out_arr
+
+    xr = import_xarray()
+    attrs = dict(field.attrs) if keep_attrs else {}
+    if keep_attrs:
+        attrs = append_history(attrs, f"fullpos apply_qm_limiter conserve_vertical={bool(conserve_vertical)}")
+    return xr.DataArray(out_arr, dims=field.dims, coords=field.coords, name=field.name, attrs=attrs)
+
+
 def _eval_query_chunks_single(
     q_size: int,
     q_batch: int,
@@ -689,9 +920,32 @@ def _eval_query_chunks_single(
     qlon_rad: np.ndarray,
     qlev_flat: np.ndarray,
     run_fn: Any,
+    *,
+    nlev_out: int | None = None,
 ) -> np.ndarray:
     if q_batch >= q_size or q_size == 0:
         return np.asarray(run_fn(qlat_rad, qlon_rad, qlev_flat))
+    if nlev_out is not None:
+        ncol_out = q_size // nlev_out
+        col_batch = max(1, q_batch // nlev_out)
+        if col_batch >= ncol_out or ncol_out <= 1:
+            return np.asarray(run_fn(qlat_rad, qlon_rad, qlev_flat))
+        la_2d = qlat_rad.reshape(nlev_out, ncol_out)
+        lo_2d = qlon_rad.reshape(nlev_out, ncol_out)
+        lv_2d = qlev_flat.reshape(nlev_out, ncol_out)
+        parts = []
+        for c0 in range(0, ncol_out, col_batch):
+            c1 = min(ncol_out, c0 + col_batch)
+            res = np.asarray(
+                run_fn(
+                    np.ascontiguousarray(la_2d[:, c0:c1]).reshape(-1),
+                    np.ascontiguousarray(lo_2d[:, c0:c1]).reshape(-1),
+                    np.ascontiguousarray(lv_2d[:, c0:c1]).reshape(-1),
+                )
+            )
+            parts.append(res.reshape(res.shape[:-1] + (nlev_out, c1 - c0)))
+        merged = np.concatenate(parts, axis=-1)
+        return merged.reshape(merged.shape[:-2] + (q_size,))
     parts = [
         np.asarray(run_fn(qlat_rad[q0:q1], qlon_rad[q0:q1], qlev_flat[q0:q1]))
         for q0 in range(0, q_size, q_batch)
@@ -708,10 +962,36 @@ def _eval_query_chunks_many(
     qlon_rad: np.ndarray,
     qlev_flat: np.ndarray,
     run_fn: Any,
+    *,
+    nlev_out: int | None = None,
 ) -> list[np.ndarray]:
     if q_batch >= q_size or q_size == 0:
         return [np.asarray(r) for r in run_fn(qlat_rad, qlon_rad, qlev_flat)]
-    per_var: list[list[np.ndarray]] = [[] for _ in range(n_vars)]
+    if nlev_out is not None:
+        ncol_out = q_size // nlev_out
+        col_batch = max(1, q_batch // nlev_out)
+        if col_batch >= ncol_out or ncol_out <= 1:
+            return [np.asarray(r) for r in run_fn(qlat_rad, qlon_rad, qlev_flat)]
+        la_2d = qlat_rad.reshape(nlev_out, ncol_out)
+        lo_2d = qlon_rad.reshape(nlev_out, ncol_out)
+        lv_2d = qlev_flat.reshape(nlev_out, ncol_out)
+        per_var: list[list[np.ndarray]] = [[] for _ in range(n_vars)]
+        for c0 in range(0, ncol_out, col_batch):
+            c1 = min(ncol_out, c0 + col_batch)
+            res_list = run_fn(
+                np.ascontiguousarray(la_2d[:, c0:c1]).reshape(-1),
+                np.ascontiguousarray(lo_2d[:, c0:c1]).reshape(-1),
+                np.ascontiguousarray(lv_2d[:, c0:c1]).reshape(-1),
+            )
+            for vi, arr_chunk in enumerate(res_list):
+                arr = np.asarray(arr_chunk)
+                per_var[vi].append(arr.reshape(arr.shape[:-1] + (nlev_out, c1 - c0)))
+        out = []
+        for parts in per_var:
+            merged = np.concatenate(parts, axis=-1)
+            out.append(merged.reshape(merged.shape[:-2] + (q_size,)))
+        return out
+    per_var = [[] for _ in range(n_vars)]
     for q0 in range(0, q_size, q_batch):
         q1 = min(q_size, q0 + q_batch)
         for vi, arr_chunk in enumerate(run_fn(qlat_rad[q0:q1], qlon_rad[q0:q1], qlev_flat[q0:q1])):
@@ -747,6 +1027,8 @@ def interpolate_3d_points(
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    conserve_vertical: bool = False,
+    vetah=None,
 ):
     """Interpolate 3D or batched 4D atmospheric fields at arbitrary ``(lat, lon, level)`` points.
 
@@ -766,6 +1048,10 @@ def interpolate_3d_points(
       ``stencil="compact"`` or ``method="laitri_weno"`` selects 56-point OpenIFS
       ``LAITRI_WENO``).
 
+    When ``conserve_vertical=True`` (supported for QM methods on columnar targets),
+    applies OpenIFS CY50R1 ``LAQMLIMITER`` (``LDQM3DCONS``) vertical ILMC
+    mass-conserving limiting using optional half-level ``vetah`` ratios.
+
     Supports NumPy arrays (single 3D ``(nlev, ...)`` or batched 4D ``(nbatch, nlev, ...)``,
     or packed reduced Gaussian ``(nlev, npoints)`` / ``(nbatch, nlev, npoints)``) and
     ``xarray.DataArray`` / ``xarray.Dataset`` (Dataset variables share precomputed 3D
@@ -773,7 +1059,20 @@ def interpolate_3d_points(
     """
     norm_method, norm_stencil = _normalize_method(method, stencil)
     norm_bounds = _normalize_bounds(bounds)
+    vetah_arr = _normalize_vetah(vetah)
     q_shape, qlat_rad, qlon_rad, qlev_flat = _broadcast_query_coords(lat, lon, level)
+    v_axis, nlev_out, vetah_arr = _resolve_conserving_target(
+        lat,
+        lon,
+        level,
+        q_shape,
+        norm_method,
+        bool(conserve_vertical),
+        vetah_arr,
+    )
+    qlat_rad, qlon_rad, qlev_flat, moved_q_shape = _reorder_query_for_vertical(
+        qlat_rad, qlon_rad, qlev_flat, q_shape, v_axis
+    )
 
     with _budget_ctx(max_mem), scoped_threads(num_threads):
         if is_dataset(data):
@@ -783,6 +1082,11 @@ def interpolate_3d_points(
                 lon=lon,
                 level=level,
                 q_shape=q_shape,
+                moved_q_shape=moved_q_shape,
+                v_axis=v_axis,
+                nlev_out=nlev_out,
+                conserve_vertical=bool(conserve_vertical),
+                vetah_arr=vetah_arr,
                 qlat_rad=qlat_rad,
                 qlon_rad=qlon_rad,
                 qlev_flat=qlev_flat,
@@ -814,6 +1118,11 @@ def interpolate_3d_points(
                 lon=lon,
                 level=level,
                 q_shape=q_shape,
+                moved_q_shape=moved_q_shape,
+                v_axis=v_axis,
+                nlev_out=nlev_out,
+                conserve_vertical=bool(conserve_vertical),
+                vetah_arr=vetah_arr,
                 qlat_rad=qlat_rad,
                 qlon_rad=qlon_rad,
                 qlev_flat=qlev_flat,
@@ -921,7 +1230,11 @@ def interpolate_3d_points(
                     norm_bounds,
                     batched,
                     norm_stencil,
+                    bool(conserve_vertical),
+                    vetah_arr,
+                    nlev_out,
                 ),
+                nlev_out=nlev_out,
             )
         else:
             assert sp_info is not None
@@ -954,11 +1267,20 @@ def interpolate_3d_points(
                     norm_bounds,
                     batched,
                     norm_stencil,
+                    bool(conserve_vertical),
+                    vetah_arr,
+                    nlev_out,
                 ),
+                nlev_out=nlev_out,
             )
 
-        out_shape = ((arr.shape[0],) + q_shape) if batched else q_shape
-        return np.asarray(raw).reshape(out_shape)
+        batch_shape = (arr.shape[0],) if batched else ()
+        return _restore_vertical_axis(
+            np.asarray(raw),
+            batch_shape=batch_shape,
+            moved_q_shape=moved_q_shape,
+            v_axis=v_axis,
+        )
 
 
 def _prepare_da_values(
@@ -999,6 +1321,11 @@ def _interpolate_3d_dataarray(
     lon,
     level,
     q_shape: tuple[int, ...],
+    moved_q_shape: tuple[int, ...],
+    v_axis: int | None,
+    nlev_out: int | None,
+    conserve_vertical: bool,
+    vetah_arr: np.ndarray | None,
     qlat_rad: np.ndarray,
     qlon_rad: np.ndarray,
     qlev_flat: np.ndarray,
@@ -1100,7 +1427,11 @@ def _interpolate_3d_dataarray(
                     bounds,
                     _bat,
                     stencil,
+                    conserve_vertical,
+                    vetah_arr,
+                    nlev_out,
                 ),
+                nlev_out=nlev_out,
             )
         else:
             assert sp_info is not None
@@ -1137,9 +1468,18 @@ def _interpolate_3d_dataarray(
                     bounds,
                     _bat,
                     stencil,
+                    conserve_vertical,
+                    vetah_arr,
+                    nlev_out,
                 ),
+                nlev_out=nlev_out,
             )
-        blk_out = np.asarray(raw_b).reshape(blk_batch_shape + q_shape)
+        blk_out = _restore_vertical_axis(
+            np.asarray(raw_b),
+            batch_shape=blk_batch_shape,
+            moved_q_shape=moved_q_shape,
+            v_axis=v_axis,
+        )
         if single_selection:
             out_arr = blk_out
         else:
@@ -1169,7 +1509,10 @@ def _interpolate_3d_dataarray(
     attrs = _strip_spatial_grid_attrs(da.attrs) if keep_attrs else {}
     if keep_attrs:
         attrs["sl3d_method"] = method
-        attrs = append_history(attrs, f"fullpos interpolate_3d_points method={method} bounds={bounds}")
+        hist = f"fullpos interpolate_3d_points method={method} bounds={bounds}"
+        if conserve_vertical:
+            hist += " conserve_vertical=True"
+        attrs = append_history(attrs, hist)
     return xr.DataArray(out_arr, dims=out_dims, coords=coords, name=da.name, attrs=attrs)
 
 
@@ -1180,6 +1523,11 @@ def _interpolate_3d_dataset(
     lon,
     level,
     q_shape: tuple[int, ...],
+    moved_q_shape: tuple[int, ...],
+    v_axis: int | None,
+    nlev_out: int | None,
+    conserve_vertical: bool,
+    vetah_arr: np.ndarray | None,
     qlat_rad: np.ndarray,
     qlon_rad: np.ndarray,
     qlev_flat: np.ndarray,
@@ -1325,7 +1673,11 @@ def _interpolate_3d_dataset(
                             bounds,
                             batched_flag,
                             stencil,
+                            conserve_vertical,
+                            vetah_arr,
+                            nlev_out,
                         ),
+                        nlev_out=nlev_out,
                     )
                 else:
                     assert sp_vals is not None
@@ -1355,7 +1707,11 @@ def _interpolate_3d_dataset(
                                 bounds,
                                 batched_flag,
                                 stencil,
+                                conserve_vertical,
+                                vetah_arr,
+                                nlev_out,
                             ),
+                            nlev_out=nlev_out,
                         )
                     else:
                         sp_flat = sp_vals.reshape((blk_nbatch,) + sp_vals.shape[len(batch_dims) :])
@@ -1386,7 +1742,11 @@ def _interpolate_3d_dataset(
                                     bounds,
                                     False,
                                     stencil,
+                                    conserve_vertical,
+                                    vetah_arr,
+                                    nlev_out,
                                 ),
+                                nlev_out=nlev_out,
                             )
                             for vi, arr_b in enumerate(res_b):
                                 per_var_slices[vi].append(np.asarray(arr_b))
@@ -1397,7 +1757,12 @@ def _interpolate_3d_dataset(
                     + (slice(None),) * len(q_shape)
                 )
                 for idx_orig, res_arr in zip(idx_group, res_list):
-                    blk_arr = np.asarray(res_arr).reshape(blk_batch_shape + q_shape)
+                    blk_arr = _restore_vertical_axis(
+                        np.asarray(res_arr),
+                        batch_shape=blk_batch_shape,
+                        moved_q_shape=moved_q_shape,
+                        v_axis=v_axis,
+                    )
                     if single_selection:
                         raw_results[idx_orig] = blk_arr
                     else:
@@ -1437,7 +1802,10 @@ def _interpolate_3d_dataset(
     ds_attrs = _strip_spatial_grid_attrs(ds.attrs) if keep_attrs else {}
     if keep_attrs:
         ds_attrs["sl3d_method"] = method
-        ds_attrs = append_history(ds_attrs, f"fullpos interpolate_3d_points method={method} bounds={bounds}")
+        hist = f"fullpos interpolate_3d_points method={method} bounds={bounds}"
+        if conserve_vertical:
+            hist += " conserve_vertical=True"
+        ds_attrs = append_history(ds_attrs, hist)
     return xr_mod.Dataset(out_vars, coords=shared_coords, attrs=ds_attrs)
 
 
@@ -1537,6 +1905,8 @@ def sample_trajectories(
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    conserve_vertical: bool = False,
+    vetah=None,
 ):
     """Sample 3D or 4D atmospheric fields along Lagrangian trajectories or tracks.
 
@@ -1553,6 +1923,7 @@ def sample_trajectories(
     """
     norm_method, norm_stencil = _normalize_method(method, stencil)
     norm_bounds = _normalize_bounds(bounds)
+    vetah_arr = _normalize_vetah(vetah)
     q_shape, _, _, _ = _broadcast_query_coords(lats, lons, levels)
     t_ax = _resolve_trajectory_time_axis(
         time_axis=time_axis,
@@ -1566,6 +1937,19 @@ def sample_trajectories(
 
     is_xr_data = is_dataarray(data) or is_dataset(data)
     is_xr_traj = is_dataarray(lats) or is_dataarray(lons) or is_dataarray(levels)
+
+    if conserve_vertical and t_ax is not None:
+        if norm_method not in _QM_METHODS:
+            raise ValueError(
+                "conserve_vertical=True requires a quasi-monotone method "
+                f"('cubic_qm', 'vspcqm', or 'weno'), got {method!r}"
+            )
+        slice_shape = q_shape[:t_ax] + q_shape[t_ax + 1 :]
+        if len(slice_shape) < 2:
+            raise ValueError(
+                "conserve_vertical=True requires columnar per-time trajectory targets "
+                f"(at least 2D `(nlev_out, ...)`), got per-time shape {slice_shape}"
+            )
 
     with _budget_ctx(max_mem), scoped_threads(num_threads):
         # Static 3D (or broadcast batch) case: delegate directly to interpolate_3d_points.
@@ -1594,6 +1978,8 @@ def sample_trajectories(
                 chunks=chunks,
                 chunk_size=chunk_size,
                 keep_attrs=keep_attrs,
+                conserve_vertical=conserve_vertical,
+                vetah=vetah_arr,
             )
             if not is_xr_data:
                 return out
@@ -1669,6 +2055,8 @@ def sample_trajectories(
                     chunks=chunks,
                     chunk_size=chunk_size,
                     keep_attrs=False,
+                    conserve_vertical=conserve_vertical,
+                    vetah=vetah_arr,
                 )
                 slices.append(out_t)
             return np.stack(slices, axis=t_ax)
@@ -1731,6 +2119,8 @@ def sample_trajectories(
                     chunks=chunks,
                     chunk_size=chunk_size,
                     keep_attrs=keep_attrs,
+                    conserve_vertical=conserve_vertical,
+                    vetah=vetah_arr,
                 )
                 for name in selected:
                     var_lists[name].append(out_ds_t[name].values)
@@ -1760,9 +2150,10 @@ def sample_trajectories(
             ds_attrs = _strip_spatial_grid_attrs(data.attrs) if keep_attrs else {}
             if keep_attrs:
                 ds_attrs["sl3d_method"] = norm_method
-                ds_attrs = append_history(
-                    ds_attrs, f"fullpos sample_trajectories method={norm_method} bounds={norm_bounds}"
-                )
+                hist = f"fullpos sample_trajectories method={norm_method} bounds={norm_bounds}"
+                if conserve_vertical:
+                    hist += " conserve_vertical=True"
+                ds_attrs = append_history(ds_attrs, hist)
             return xr.Dataset(out_vars, coords=coords, attrs=ds_attrs)
 
         if n_time == 0:
@@ -1796,6 +2187,8 @@ def sample_trajectories(
                     chunks=chunks,
                     chunk_size=chunk_size,
                     keep_attrs=keep_attrs,
+                    conserve_vertical=conserve_vertical,
+                    vetah=vetah_arr,
                 )
                 slices.append(out_t.values)
             stacked = np.stack(slices, axis=t_ax)
@@ -1809,9 +2202,10 @@ def sample_trajectories(
         attrs = _strip_spatial_grid_attrs(data.attrs) if keep_attrs else {}
         if keep_attrs:
             attrs["sl3d_method"] = norm_method
-            attrs = append_history(
-                attrs, f"fullpos sample_trajectories method={norm_method} bounds={norm_bounds}"
-            )
+            hist = f"fullpos sample_trajectories method={norm_method} bounds={norm_bounds}"
+            if conserve_vertical:
+                hist += " conserve_vertical=True"
+            attrs = append_history(attrs, hist)
         return xr.DataArray(stacked, dims=out_dims, coords=coords, name=data.name, attrs=attrs)
 
 

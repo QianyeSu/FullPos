@@ -412,8 +412,12 @@ def diagnose_tropopause(
 
     Supported ``method`` values:
     - ``"wmo"`` (default): WMO (1957) 2 K/km thermal tropopause with continuous ``ln(p)`` crossing.
-    - ``"troplev"`` / ``"simmons"``: Verbatim OpenIFS CY49R1 ``TROPLEV`` ($N^2 = 2.5 \\times 10^{-4}$).
-    - ``"humidity"``: Verbatim OpenIFS CY49R1 ``TROPLEV`` humidity tropopause (``LDTROPHUM=.TRUE.``).
+    - ``"troplev"`` / ``"simmons"``: Verbatim OpenIFS CY49R1/CY50R1 ``TROPLEV`` ($N^2 = 2.5 \\times 10^{-4}$).
+    - ``"humidity"``: Verbatim OpenIFS CY49R1/CY50R1 ``TROPLEV`` humidity tropopause (``KTROPTYPE=2``).
+    - ``"tropopause_layer"`` / ``"troplev_layer"`` / ``"stability_humidity"``: Verbatim OpenIFS CY50R1 ``TROPLEV``
+      tropopause layer lower boundary (``KTROPTYPE=3``, requires ``specific_humidity``).
+    - ``"troplev_wmo"`` / ``"openifs_wmo"`` / ``"wmo_discrete"``: Verbatim OpenIFS CY50R1 ``TROPLEV``
+      discrete WMO tropopause (``KTROPTYPE=4``).
     - ``"pv"`` / ``"dynamical"``: Dynamical PV tropopause via native OpenIFS ``PPLTP`` at ``pv_threshold``
       (default ``2.0e-6`` = 2 PVU), returning tropopause pressure, temperature, and optional geopotential/height.
     """
@@ -443,10 +447,21 @@ def diagnose_tropopause(
                 constants=tc,
             )
 
-    mode_map = {"troplev": 0, "simmons": 0, "humidity": 1, "wmo": 2}
+    mode_map = {
+        "troplev": 0,
+        "simmons": 0,
+        "humidity": 1,
+        "wmo": 2,
+        "tropopause_layer": 3,
+        "troplev_layer": 3,
+        "stability_humidity": 3,
+        "troplev_wmo": 4,
+        "openifs_wmo": 4,
+        "wmo_discrete": 4,
+    }
     if norm_method not in mode_map:
         raise ValueError(
-            f"unsupported tropopause method {method!r}; expected 'wmo', 'troplev', 'humidity', or 'pv'"
+            f"unsupported tropopause method {method!r}; expected 'wmo', 'troplev', 'humidity', 'tropopause_layer', 'troplev_wmo', or 'pv'"
         )
     mode = mode_map[norm_method]
 
@@ -604,7 +619,15 @@ def diagnose_tropopause(
             block_fn=_run_tropo_block,
         )
 
-    native_path = "WMO_TROPOPAUSE" if mode == 2 else "TROPLEV"
+    native_path = (
+        "WMO_TROPOPAUSE"
+        if mode == 2
+        else "TROPLEV_WMO"
+        if mode == 4
+        else "TROPLEV_LAYER"
+        if mode == 3
+        else "TROPLEV"
+    )
     z_out = out_arrays.get("geopotential")
     if z_out is not None:
         g_val = gravity_for_constants(tc)

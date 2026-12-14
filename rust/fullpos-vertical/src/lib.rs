@@ -143,9 +143,11 @@ pub use mass_streamfunction::{
     MsfHorizontalMap, StreamingMassStreamfunctionState, DEFAULT_EARTH_RADIUS,
 };
 pub use sl3d::{
-    sl3d_interpolate_hybrid, sl3d_interpolate_hybrid_many, sl3d_interpolate_pressure,
-    sl3d_interpolate_pressure_many, Sl3dBounds, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan,
-    Sl3dStencil,
+    apply_qm_limiter, compute_vetah_ratios, sl3d_interpolate_hybrid, sl3d_interpolate_hybrid_many,
+    sl3d_interpolate_hybrid_many_with_conservation, sl3d_interpolate_hybrid_with_conservation,
+    sl3d_interpolate_pressure, sl3d_interpolate_pressure_many,
+    sl3d_interpolate_pressure_many_with_conservation, sl3d_interpolate_pressure_with_conservation,
+    Sl3dBounds, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan, Sl3dStencil,
 };
 pub use stream_state::{
     ChunkSeamState, HydrostaticStreamState, MergeableAccumulator, StreamDirection,

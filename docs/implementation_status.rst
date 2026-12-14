@@ -529,3 +529,15 @@ v0.6.0 Atmospheric Physics, CY49R1 ``adiab`` Hybrid Dynamics & ``GPMASSCOR``
   ``SpectralPlan::grid_area_mean``, and
   :class:`~fullpos.MassCorrectionConstants` across ``GaussianGrid`` and global
   ``RegularLatLonGrid``.
+* **OpenIFS CY50R1 Tier-A Upgrades (``tests/test_golden_openifs_cy50r1_parity.py``)**:
+  added ``TROPLEV`` ``KTROPTYPE = 3, 4`` (``"tropopause_layer"``,
+  ``"troplev_wmo"``, ``TropopauseConfig.troplev_layer_depth_m`` + streaming
+  support), ``LAQMLIMITER`` ``LDQM3DCONS`` vertical ILMC conservation
+  (:func:`~fullpos.apply_qm_limiter` and ``conserve_vertical`` / ``vetah`` on
+  SL3D), ``FPICING`` (:func:`~fullpos.physics.diagnose_icing` and
+  :class:`~fullpos.physics.IcingConstants`), ``FPEDRD_LL``
+  (:func:`~fullpos.physics.diagnose_low_level_edr` and
+  :class:`~fullpos.physics.LowLevelEdrConfig`), and ``VDFEXCU``
+  (:func:`~fullpos.physics.diagnose_eddy_diffusivity` and
+  :class:`~fullpos.physics.EddyDiffusivityConstants` with stratospheric
+  short-tail blending ``NDIFF_STRATO = 0 | 1 | 2``).

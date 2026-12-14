@@ -288,6 +288,10 @@ Submodule Overview
   ``1=rain``, ``3=freezing_rain``, ``5=dry_snow``, ``6=wet_snow``,
   ``7=melting_snow_sleet``, ``8=ice_pellets``, ``12=freezing_drizzle``) and
   ``freezing_rain_flux``.
+* :func:`~fullpos.physics.diagnose_icing`: OpenIFS CY50R1 ``FPICING``
+  aviation icing index (``[0, 100]`` %) across three temperature-humidity
+  classes with optional ``rh_in_percent=False | True`` (``LDFPRH100``) and
+  configurable :class:`~fullpos.physics.IcingConstants` (``18`` parameters).
 * :func:`~fullpos.physics.diagnose_visibility`,
   :func:`~fullpos.physics.diagnose_visibility_with_aerosol_model`, and
   :func:`~fullpos.physics.diagnose_sea_fog`: documented in the dedicated
@@ -346,6 +350,21 @@ Submodule Overview
   :func:`~fullpos.physics.diagnose_spectral_gwd_simplified` (``GWDRAG_WMSS``,
   ``SPECTRAL_BINS_SIMPLIFIED = 20``), returning ``tenu``, ``tenv``,
   ``flux_u``, and ``flux_v``.
+
+``eddy_diffusivity`` (CY50R1 Low-Level EDR & Stratospheric Eddy Diffusivity)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* :func:`~fullpos.physics.diagnose_low_level_edr`: OpenIFS CY50R1 ``FPEDRD_LL``
+  low-level clear-air turbulence EDR (``EDRDC``) combining wind speed, TKE, and
+  subgrid EDR below ``max_height_m`` (default ``3010.0 m``) when
+  ``height_level_mode=True`` (``CDCONF='H'``), configurable via
+  :class:`~fullpos.physics.LowLevelEdrConfig` (``SUEDRD`` defaults).
+* :func:`~fullpos.physics.diagnose_eddy_diffusivity`: OpenIFS CY50R1
+  ``VDFEXCU`` upper-level and PBL vertical eddy diffusivity returning ``km``,
+  ``kh``, ``cfm``, ``cfh``, and 1-based ``k_trop`` (``TROPLEV`` stability
+  tropopause), supporting ``NDIFF_STRATO = 0 | 1 | 2`` stratospheric short-tail
+  blending above ``ptrop`` and optional ``truncate_ptrop_pa``
+  (:class:`~fullpos.physics.EddyDiffusivityConstants`).
 
 Marine Sea-Fog & Visibility Diagnostics Workflow
 ------------------------------------------------
@@ -504,9 +523,10 @@ building blocks:
     (:func:`diagnose_refractivity_ducting`), and ``VDFTOFDC``
     (:func:`diagnose_tofd`).
   * ``clouds_fog``: ``RADVIS`` (:func:`diagnose_visibility`), ``CLDPP`` +
-    ``CLOUD_OVERLAP_DECORR_LEN`` (:func:`diagnose_cloud_cover`), and
+    ``CLOUD_OVERLAP_DECORR_LEN`` (:func:`diagnose_cloud_cover`),
     ``DIAG_CLOUDS`` (:func:`diagnose_cloud_base_and_levels`,
-    :func:`diagnose_precip_type`).
+    :func:`diagnose_precip_type`), and CY50R1 ``FPICING``
+    (:func:`diagnose_icing`).
   * ``aerosol``: ``AER_SSALT`` / ``AER_SSALT_GRYTHE`` / ``AER_SSALT_ALBERT``
     (:func:`diagnose_sea_salt_emission`) and ``AER_RAD``
     (:func:`diagnose_aerosol_optics_550nm`).
@@ -514,6 +534,9 @@ building blocks:
     ``CUASCN``, ``CUCCDIA``, ``CULIGHT`` (all 8 modes), and ``CULINOX``.
   * ``gravity_wave``: ``SUGWD`` / ``GWSETUP``, ``GWPROFIL``, ``GWDRAG``,
     ``GWDRAG_WMS``, and ``GWDRAG_WMSS``.
+  * ``eddy_diffusivity``: CY50R1 ``FPEDRD_LL``
+    (:func:`diagnose_low_level_edr`) and ``VDFEXCU``
+    (:func:`diagnose_eddy_diffusivity`).
 
 * **Composite & extended diagnostics** (validated by Rust unit/streaming tests
   and Python API / Dask / ``xarray`` parity tests):

@@ -301,3 +301,73 @@ pub fn fodqs_with_tc(pqs: f64, pesp: f64, pdlew: f64, thermo: &CustomThermo) -> 
         pqs * pdlew
     }
 }
+
+/// Evaluate the OpenIFS `TROPLEV` stability criterion on a 3-level centered stencil `(0=upper, 1=mid, 2=lower)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_troplev_stability_hit(
+    p0: f64,
+    p1: f64,
+    p2: f64,
+    t0: f64,
+    t1: f64,
+    t2: f64,
+    stab_coeff: f64,
+    rkappa: f64,
+) -> bool {
+    let dp = p2 - p0;
+    let zstab = if dp != 0.0 && t1 != 0.0 {
+        p1 * (t2 - t0) / (t1 * dp) + t1 * stab_coeff
+    } else {
+        0.0
+    };
+    zstab > rkappa
+}
+
+/// Single-column OpenIFS `TROPLEV` (`KTROPTYPE = 1`) stability tropopause search (`troplev.F90:86-102`).
+///
+/// Returns the 1-based Fortran level index `KLTROP` (`1..=nlev`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn troplev_stability_col(
+    pt: &[f64],
+    presf: &[f64],
+    rd: f64,
+    rg: f64,
+    rkappa: f64,
+    n2_threshold: f64,
+    p_min_pa: f64,
+    p_max_pa: f64,
+) -> usize {
+    let nlev = pt.len();
+    debug_assert!(nlev >= 3 && presf.len() >= nlev);
+    if nlev < 3 || presf.len() < nlev {
+        return nlev.min(presf.len());
+    }
+    let ilevm2 = nlev - 2;
+    let mut kltrop = ilevm2;
+    let stab_coeff = rd * n2_threshold / (rg * rg);
+    for jlev in 1..=ilevm2 {
+        let k = jlev - 1;
+        let pk = presf[k];
+        if (p_min_pa..=p_max_pa).contains(&pk) {
+            if kltrop == ilevm2
+                && eval_troplev_stability_hit(
+                    presf[k],
+                    presf[k + 1],
+                    presf[k + 2],
+                    pt[k],
+                    pt[k + 1],
+                    pt[k + 2],
+                    stab_coeff,
+                    rkappa,
+                )
+            {
+                kltrop = jlev;
+            }
+        } else if pk > p_max_pa && kltrop == ilevm2 {
+            kltrop = jlev - 1;
+        }
+    }
+    kltrop
+}

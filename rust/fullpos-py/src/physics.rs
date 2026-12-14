@@ -276,6 +276,8 @@ mod physics_aerosol;
 mod physics_clouds_fog;
 #[path = "physics_convection.rs"]
 mod physics_convection;
+#[path = "physics_eddy_diffusivity.rs"]
+mod physics_eddy_diffusivity;
 #[path = "physics_gravity_wave.rs"]
 mod physics_gravity_wave;
 #[path = "physics_pbl.rs"]
@@ -1634,6 +1636,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     physics_clouds_fog::register_physics_clouds_fog(m)?;
     physics_aerosol::register_physics_aerosol(m)?;
     physics_convection::register_physics_convection(m)?;
+    physics_eddy_diffusivity::register(m)?;
     physics_gravity_wave::register_physics_gravity_wave(m)?;
     Ok(())
 }
