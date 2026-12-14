@@ -1,6 +1,9 @@
-//! PyO3 bindings for Pure-Rust ECMWF OpenIFS CY49R1 convection (`CUININ`, `CUANCAPE2`,
-//! `CUBASEN`, `VDFHGHTN`, `CUASCN`, `CUCCDIA`), lightning (`CULIGHT`), and lightning NOx (`CULINOX`).
+//! PyO3 bindings for Pure-Rust ECMWF OpenIFS CY49R1/CY50R1 convection (`CUININ`, `CUANCAPE2`,
+//! `CUBASEN`, `VDFHGHTN`, `CUASCN`, `CUCCDIA`, `CUDLFSN`, `CUDDRAFN`, `CUPDRA`), lightning (`CULIGHT`),
+//! and lightning NOx (`CULINOX`).
 
+#[path = "physics_convection_downdraft.rs"]
+mod downdraft;
 #[path = "physics_convection_lightning.rs"]
 mod lightning;
 
@@ -240,6 +243,18 @@ define_convection_constants!(
         entstpc3,
         entrdd,
         rmfdeps,
+        rmfdepss,
+        dd_precip_flux_factor,
+        dd_lfs_mix_frac,
+        dd_max_entr_frac,
+        dd_max_mf_up_frac,
+        dd_t_min_k,
+        dd_t_max_k,
+        cupdra_entr_org_factor,
+        cupdra_cldmax,
+        cupdra_precip_frac,
+        cupdra_buo_weight,
+        cupdra_drag_weight,
         rprcon,
         rmfcmin,
         rmfcfl,
@@ -505,7 +520,10 @@ pub(super) fn parse_idx_arg(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<usiz
     usize::try_from(val).map_err(|_| PyValueError::new_err(format!("{name} exceeds usize::MAX")))
 }
 
-fn parse_opt_idx_arg(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<usize>> {
+pub(super) fn parse_opt_idx_arg(
+    obj: Option<&Bound<'_, PyAny>>,
+    name: &str,
+) -> PyResult<Option<usize>> {
     obj.filter(|v| !v.is_none())
         .map(|v| parse_idx_arg(v, name))
         .transpose()
@@ -770,7 +788,7 @@ pub(super) fn borrow_req_elem<'py, E: Element + Copy>(
     Ok(out)
 }
 
-fn borrow_opt_elem<'py, E: Element + Copy>(
+pub(super) fn borrow_opt_elem<'py, E: Element + Copy>(
     py: Python<'py>,
     items: &[(&str, Option<&Bound<'py, PyAny>>)],
     dtype_name: &str,
@@ -1693,6 +1711,7 @@ pub(crate) fn register_physics_convection(m: &Bound<'_, PyModule>) -> PyResult<(
     m.add_function(wrap_pyfunction!(physics_diagnose_edmf_pbl, m)?)?;
     m.add_function(wrap_pyfunction!(physics_diagnose_convective_ascent, m)?)?;
     m.add_function(wrap_pyfunction!(physics_diagnose_convective_cloud_diag, m)?)?;
+    downdraft::register_convection_downdraft(m)?;
     lightning::register_convection_lightning(m)?;
     Ok(())
 }

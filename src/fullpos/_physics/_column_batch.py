@@ -4,12 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
+from dataclasses import replace as _dc_replace
 import math
 from typing import Any
 
 import numpy as np
 
-from .._resource_budget import ResourceBudget, resource_budget, scoped_threads
+from .._resource_budget import (
+    PlannerPolicy,
+    ResourceBudget,
+    coerce_planner_policy,
+    get_active_resource_budget,
+    resource_budget,
+    scoped_threads,
+)
 from .._vertical._stream_dispatch import (
     leading_chunk_selections,
     parse_chunks_arg,
@@ -749,6 +757,7 @@ def run_multi_field_column_op(
     num_threads: int | None,
     keep_attrs: bool,
     budget: ResourceBudget | None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     min_nlev: int = 1,
     primary_is_half: bool = False,
     layout: str = "lev_col",
@@ -758,6 +767,17 @@ def run_multi_field_column_op(
         raise ValueError(f"unsupported column layout {layout!r}; expected 'lev_col' or 'col_lev'")
     if is_dataset(primary):
         raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
+
+    eff_policy = coerce_planner_policy(policy)
+    if eff_policy is not None:
+        base_budget = budget if budget is not None else get_active_resource_budget()
+        eff_budget: ResourceBudget | None = (
+            ResourceBudget(policy=eff_policy)
+            if base_budget is None
+            else _dc_replace(base_budget, policy=eff_policy)
+        )
+    else:
+        eff_budget = budget
 
     is_da = is_dataarray(primary)
     raw_shape = tuple(primary.shape)
@@ -888,7 +908,7 @@ def run_multi_field_column_op(
             for (name, _, dkind), arr in zip(aligned_sfc, blk_sfc)
             if arr is not None
         }
-        budget_ctx = resource_budget(budget) if budget is not None else nullcontext()
+        budget_ctx = resource_budget(eff_budget) if eff_budget is not None else nullcontext()
         with budget_ctx, scoped_threads(num_threads):
             raw_res = (
                 kernel(full_2d, half_2d, sfc_1d, refs_typed)
@@ -922,15 +942,17 @@ def run_multi_field_column_op(
         selections: list[dict[str, slice]] = [{}]
         if is_da and vdim is not None:
             _, explicit_lead = parse_chunks_arg(chunks, vdim)
-            lead_chunks = resolve_leading_slab_chunks(
-                primary,
-                exclude_dims=(vdim,),
-                vdim=vdim,
-                n_fields=n_fields,
-                itemsize=work_dtype.itemsize,
-                vertical_streaming_supported=False,
-                explicit_chunks=explicit_lead,
-            )
+            slab_ctx = resource_budget(eff_budget) if eff_budget is not None else nullcontext()
+            with slab_ctx:
+                lead_chunks = resolve_leading_slab_chunks(
+                    primary,
+                    exclude_dims=(vdim,),
+                    vdim=vdim,
+                    n_fields=n_fields,
+                    itemsize=work_dtype.itemsize,
+                    vertical_streaming_supported=False,
+                    explicit_chunks=explicit_lead,
+                )
             selections = list(
                 leading_chunk_selections(primary, vertical_dim=vdim, chunks=lead_chunks)
             )

@@ -705,3 +705,476 @@ fn test_rayon_parallel_consistency_across_aerosol_kernels() {
         );
     }
 }
+
+#[test]
+fn test_tactic_aerosol_constants_and_erf() {
+    let def = AerosolConstants::default();
+    assert_eq!(def.ssalt_tactic_rmmd_bin1, 0.15);
+    assert_eq!(def.ssalt_tactic_rmmd_bin2, 1.90);
+    assert_eq!(def.ssalt_tactic_rmmd_bin3, 19.10);
+    assert_eq!(def.ssalt_tactic_c4, -1.424);
+    assert_eq!(def.dust_tactic_rcoefdust, 1.0);
+    assert_eq!(def.dust_tactic_rho, 2600.0);
+    assert_eq!(def.dust_tactic_rcv_kok, 12.62);
+    assert_eq!(def.dust_tactic_rwpwp, 0.1715);
+    assert_eq!(def.dust_tactic_rwsat, 0.47225);
+
+    let mut bad = def;
+    bad.ssalt_tactic_lim2 = 20.0;
+    assert!(matches!(
+        bad.validate(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    bad = def;
+    bad.dust_tactic_sigmas_kok = 1.0;
+    assert!(matches!(
+        bad.validate(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    bad = def;
+    bad.dust_tactic_rwpwp = def.dust_tactic_rwsat;
+    assert!(matches!(
+        bad.validate(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    bad = def;
+    bad.dust_tactic_lsm_min = 1.1;
+    assert!(matches!(
+        bad.validate(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    assert!(erf_f64(0.0).abs() <= 1.0e-15);
+    assert!((erf_f64(1.0) - 0.842_700_792_949_714_9).abs() <= 1.0e-14);
+    assert!((erf_f64(-1.0) + 0.842_700_792_949_714_9).abs() <= 1.0e-14);
+    assert!((erf_f64(3.0) - 0.999_977_909_503_001_4).abs() <= 1.0e-14);
+    assert!(erf_f64(f64::NAN).is_nan());
+}
+
+#[test]
+fn test_sea_salt_tactic_schemes_rh_sst_and_masks() {
+    let wind10 = [12.0_f64, 12.0, 12.0, 12.0, 12.0];
+    // Col 0: open ocean RH=0.80; Col 1: open ocean RH=0.95 (larger ZRAYM); Col 2: land; Col 3: lake; Col 4: sea ice
+    let lsm = [0.0, 0.0, 0.8, 0.0, 0.0];
+    let lake_cover = [0.0, 0.0, 0.0, 0.7, 0.0];
+    let sea_ice = [0.0, 0.0, 0.0, 0.0, 1.0];
+    let sst = [298.15, 298.15, 298.15, 298.15, 271.35];
+    let rh = [0.80, 0.95, 0.80, 0.80, 0.80];
+
+    let out_sst = diagnose_sea_salt_emission_batch(
+        &wind10,
+        &lsm,
+        &lake_cover,
+        &sea_ice,
+        &sst,
+        &rh,
+        SeaSaltScheme::Tactic,
+    )
+    .expect("tactic sea salt ok");
+    let out_nosst = diagnose_sea_salt_emission_batch(
+        &wind10,
+        &lsm,
+        &lake_cover,
+        &sea_ice,
+        &sst,
+        &rh,
+        SeaSaltScheme::TacticNoSst,
+    )
+    .expect("tactic_nosst sea salt ok");
+
+    for bin in 0..3 {
+        let base = bin * wind10.len();
+        assert!(out_sst[base] > 0.0);
+        assert!(out_nosst[base] > 0.0);
+        // At 25 C (298.15 K), zcoefsst = 0.3 + 2.5 - 4.75 + 3.28125 = 1.33125 > 1.0
+        assert!(out_sst[base] > out_nosst[base]);
+        // Non-ocean / sea-ice cells emit 0
+        assert_eq!(out_sst[base + 2], 0.0);
+        assert_eq!(out_sst[base + 3], 0.0);
+        assert_eq!(out_sst[base + 4], 0.0);
+    }
+    // RH sensitivity: changing RH alters ZRAYM and thus fluxes between col 0 and col 1.
+    assert!((out_sst[0] - out_sst[1]).abs() > 0.0);
+
+    // AerosolConstants override scales TACTIC rho linearly.
+    let mut custom = AerosolConstants::default();
+    custom.ssalt_tactic_rho *= 2.0;
+    let out_2x = diagnose_sea_salt_emission_batch_with_constants(
+        &wind10,
+        &lsm,
+        &lake_cover,
+        &sea_ice,
+        &sst,
+        &rh,
+        SeaSaltScheme::Tactic,
+        None,
+        Some(&custom),
+    )
+    .expect("custom tactic sea salt ok");
+    assert!((out_2x[0] - 2.0 * out_sst[0]).abs() <= 1.0e-18);
+
+    // f32 parity.
+    let w32: Vec<f32> = wind10.iter().map(|&x| x as f32).collect();
+    let l32: Vec<f32> = lsm.iter().map(|&x| x as f32).collect();
+    let lk32: Vec<f32> = lake_cover.iter().map(|&x| x as f32).collect();
+    let si32: Vec<f32> = sea_ice.iter().map(|&x| x as f32).collect();
+    let sst32: Vec<f32> = sst.iter().map(|&x| x as f32).collect();
+    let rh32: Vec<f32> = rh.iter().map(|&x| x as f32).collect();
+    let out32 = diagnose_sea_salt_emission_batch(
+        &w32,
+        &l32,
+        &lk32,
+        &si32,
+        &sst32,
+        &rh32,
+        SeaSaltScheme::Tactic,
+    )
+    .expect("f32 tactic sea salt ok");
+    assert!((out32[0] as f64 - out_sst[0]).abs() <= 1.0e-6 * out_sst[0].abs() + 1.0e-16);
+}
+
+#[test]
+fn test_dust_tactic_scheme_textures_masks_and_constants() {
+    // Verify all 12 texture classifications fire without panics across realistic desert points.
+    let clay_samples = [
+        0.04, 0.08, 0.10, 0.15, 0.22, 0.24, 0.32, 0.32, 0.42, 0.45, 0.55, 0.05,
+    ];
+    let sand_samples = [
+        0.92, 0.82, 0.65, 0.25, 0.40, 0.55, 0.10, 0.30, 0.50, 0.10, 0.10, 0.05,
+    ];
+    for (&c, &s) in clay_samples.iter().zip(sand_samples.iter()) {
+        let ftex = classify_tactic_soil_textures(c, s);
+        assert!(ftex.iter().sum::<f64>() >= 1.0);
+    }
+
+    // Col 0: dry bare sand active; Col 1: snow; Col 2: wet (> 2*rwpwp); Col 3: low bare (< 0.70); Col 4: ocean
+    let u_star = [0.0_f64; 5];
+    let wind_gust = [18.0, 18.0, 18.0, 18.0, 18.0];
+    let bare_soil = [0.95, 0.95, 0.95, 0.50, 0.95];
+    let clay = [0.12, 0.12, 0.12, 0.12, 0.12];
+    let sand = [0.75, 0.75, 0.75, 0.75, 0.75];
+    let lsm = [1.0, 1.0, 1.0, 1.0, 0.0];
+    let soil_moisture = [0.05, 0.05, 0.40, 0.05, 0.05];
+    let snow_depth = [0.0, 0.05, 0.0, 0.0, 0.0];
+    let z0m = [0.001, 0.001, 0.001, 0.001, 0.001];
+    let rho_air = [1.2, 1.2, 1.2, 1.2, 1.2];
+
+    let out = diagnose_dust_emission_potential_batch_with_scheme(
+        &u_star,
+        &wind_gust,
+        &bare_soil,
+        &clay,
+        &soil_moisture,
+        &snow_depth,
+        &z0m,
+        &rho_air,
+        Some(&sand),
+        Some(&lsm),
+        DustEmissionScheme::Tactic,
+        None,
+        None,
+    )
+    .expect("tactic dust ok");
+    assert_eq!(out.len(), 3 * wind_gust.len());
+
+    assert!(out[0] > 0.0);
+    assert!(out[wind_gust.len()] > 0.0);
+    assert!(out[2 * wind_gust.len()] > 0.0);
+    for bin in 0..3 {
+        let base = bin * wind_gust.len();
+        assert_eq!(out[base + 1], 0.0);
+        assert_eq!(out[base + 2], 0.0);
+        assert_eq!(out[base + 3], 0.0);
+        assert_eq!(out[base + 4], 0.0);
+    }
+
+    // Optional sand_frac=None / lsm=None fallback succeeds and produces finite positive flux on active land.
+    let out_opt = diagnose_dust_emission_potential_batch_with_scheme(
+        &u_star[..1],
+        &wind_gust[..1],
+        &bare_soil[..1],
+        &clay[..1],
+        &soil_moisture[..1],
+        &snow_depth[..1],
+        &z0m[..1],
+        &rho_air[..1],
+        None,
+        None,
+        DustEmissionScheme::Tactic,
+        None,
+        None,
+    )
+    .expect("tactic dust optional fallback ok");
+    assert!(out_opt[0] > 0.0 && out_opt[1] > 0.0 && out_opt[2] > 0.0);
+
+    // Custom `dust_tactic_rcoefdust` scales flux linearly.
+    let mut custom = AerosolConstants::default();
+    custom.dust_tactic_rcoefdust = 2.5;
+    let out_custom = diagnose_dust_emission_potential_batch_with_scheme(
+        &u_star,
+        &wind_gust,
+        &bare_soil,
+        &clay,
+        &soil_moisture,
+        &snow_depth,
+        &z0m,
+        &rho_air,
+        Some(&sand),
+        Some(&lsm),
+        DustEmissionScheme::Tactic,
+        None,
+        Some(&custom),
+    )
+    .expect("custom tactic dust ok");
+    assert!((out_custom[0] - 2.5 * out[0]).abs() <= 1.0e-18);
+
+    // Dimension mismatch on optional sand_frac rejected cleanly.
+    assert!(matches!(
+        diagnose_dust_emission_potential_batch_with_scheme(
+            &u_star,
+            &wind_gust,
+            &bare_soil,
+            &clay,
+            &soil_moisture,
+            &snow_depth,
+            &z0m,
+            &rho_air,
+            Some(&sand[..2]),
+            Some(&lsm),
+            DustEmissionScheme::Tactic,
+            None,
+            None,
+        ),
+        Err(FullposError::DimensionMismatch { .. })
+    ));
+
+    // f32 parity.
+    let to32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
+    let out32 = diagnose_dust_emission_potential_batch_with_scheme(
+        &to32(&u_star),
+        &to32(&wind_gust),
+        &to32(&bare_soil),
+        &to32(&clay),
+        &to32(&soil_moisture),
+        &to32(&snow_depth),
+        &to32(&z0m),
+        &to32(&rho_air),
+        Some(&to32(&sand)),
+        Some(&to32(&lsm)),
+        DustEmissionScheme::Tactic,
+        None,
+        None,
+    )
+    .expect("f32 tactic dust ok");
+    assert!((out32[0] as f64 - out[0]).abs() <= 1.0e-5 * out[0].abs() + 1.0e-16);
+}
+
+#[test]
+fn test_tactic_cy50r1_fortran_golden_parity() {
+    let assert_close = |actual: f64, expected: f64, rtol: f64, atol: f64, label: &str| {
+        let tol = atol + rtol * expected.abs();
+        let diff = (actual - expected).abs();
+        assert!(
+            diff <= tol,
+            "{label}: actual={actual:.16e}, expected={expected:.16e}, diff={diff:.3e} > tol={tol:.3e}"
+        );
+    };
+
+    // Unmodified OpenIFS CY50R1 (19586bc) gfortran -O2 JPRB outputs for aer_ssalt_tactic.
+    let sea_ice = [0.0, 0.25, 1.0];
+    let lsm = [0.0, 0.0, 0.0];
+    let lake_cover = [0.0, 0.0, 0.0];
+    let wind10 = [12.0, 8.5, 15.0];
+    let sst = [298.15, 285.0, 275.0];
+    let rh = [0.80, 0.92, 0.70];
+    let ncols = wind10.len();
+
+    let ss_sst_ref = [
+        [
+            0.1829875636803552e-10,
+            0.1135244379202244e-08,
+            0.3001160038764170e-08,
+        ],
+        [
+            0.1734776270992000e-11,
+            0.9049985526296769e-10,
+            0.2342120524761560e-10,
+        ],
+        [0.0, 0.0, 0.0],
+    ];
+    let ss_no_ref = [
+        [
+            0.1374554468960415e-10,
+            0.8527657308561461e-09,
+            0.2254392517381536e-08,
+        ],
+        [
+            0.2261089094979199e-11,
+            0.1179565568505725e-09,
+            0.3052695189701349e-10,
+        ],
+        [0.0, 0.0, 0.0],
+    ];
+
+    let ss_sst = diagnose_sea_salt_emission_batch(
+        &wind10,
+        &lsm,
+        &lake_cover,
+        &sea_ice,
+        &sst,
+        &rh,
+        SeaSaltScheme::Tactic,
+    )
+    .expect("tactic ssalt f64 ok");
+    let ss_no = diagnose_sea_salt_emission_batch(
+        &wind10,
+        &lsm,
+        &lake_cover,
+        &sea_ice,
+        &sst,
+        &rh,
+        SeaSaltScheme::TacticNoSst,
+    )
+    .expect("tactic_nosst ssalt f64 ok");
+
+    for col in 0..ncols {
+        for bin in 0..3 {
+            assert_close(
+                ss_sst[bin * ncols + col],
+                ss_sst_ref[col][bin],
+                1.0e-11,
+                1.0e-16,
+                "ss_sst f64",
+            );
+            assert_close(
+                ss_no[bin * ncols + col],
+                ss_no_ref[col][bin],
+                1.0e-11,
+                1.0e-16,
+                "ss_nosst f64",
+            );
+        }
+    }
+
+    let to32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
+    let ss_sst32 = diagnose_sea_salt_emission_batch(
+        &to32(&wind10),
+        &to32(&lsm),
+        &to32(&lake_cover),
+        &to32(&sea_ice),
+        &to32(&sst),
+        &to32(&rh),
+        SeaSaltScheme::Tactic,
+    )
+    .expect("tactic ssalt f32 ok");
+    let ss_no32 = diagnose_sea_salt_emission_batch(
+        &to32(&wind10),
+        &to32(&lsm),
+        &to32(&lake_cover),
+        &to32(&sea_ice),
+        &to32(&sst),
+        &to32(&rh),
+        SeaSaltScheme::TacticNoSst,
+    )
+    .expect("tactic_nosst ssalt f32 ok");
+    for col in 0..ncols {
+        for bin in 0..3 {
+            assert_close(
+                ss_sst32[bin * ncols + col] as f64,
+                ss_sst_ref[col][bin],
+                1.0e-5,
+                1.0e-16,
+                "ss_sst f32",
+            );
+            assert_close(
+                ss_no32[bin * ncols + col] as f64,
+                ss_no_ref[col][bin],
+                1.0e-5,
+                1.0e-16,
+                "ss_nosst f32",
+            );
+        }
+    }
+
+    // Unmodified OpenIFS CY50R1 (19586bc) gfortran -O2 JPRB outputs for aer_dust_tactic
+    // (NDDUST = 2, LDUST_SFXSOIL = .FALSE.).
+    let u_star = [0.0_f64; 3];
+    let bare_soil = [0.95, 0.80, 0.50];
+    let dust_lsm = [1.0, 1.0, 1.0];
+    let snow_depth = [0.0, 0.0, 0.0];
+    let sand = [0.75, 0.25, 0.75];
+    let clay = [0.12, 0.35, 0.12];
+    let z0m = [0.001, 0.00004, 0.001];
+    let wind_gust = [18.0, 22.0, 18.0];
+    let rho_air = [1.2, 1.15, 1.2];
+    let soil_moisture = [0.05, 0.25, 0.05];
+
+    let dust_ref = [
+        [
+            0.4791159341050721e-08,
+            0.1975968919894286e-07,
+            0.2846065500359141e-06,
+        ],
+        [
+            0.7914355849072902e-09,
+            0.3264036961735030e-08,
+            0.4701320397887703e-07,
+        ],
+        [0.0, 0.0, 0.0],
+    ];
+
+    let dust = diagnose_dust_emission_potential_batch_with_scheme(
+        &u_star,
+        &wind_gust,
+        &bare_soil,
+        &clay,
+        &soil_moisture,
+        &snow_depth,
+        &z0m,
+        &rho_air,
+        Some(&sand),
+        Some(&dust_lsm),
+        DustEmissionScheme::Tactic,
+        None,
+        None,
+    )
+    .expect("tactic dust f64 ok");
+    let dust32 = diagnose_dust_emission_potential_batch_with_scheme(
+        &to32(&u_star),
+        &to32(&wind_gust),
+        &to32(&bare_soil),
+        &to32(&clay),
+        &to32(&soil_moisture),
+        &to32(&snow_depth),
+        &to32(&z0m),
+        &to32(&rho_air),
+        Some(&to32(&sand)),
+        Some(&to32(&dust_lsm)),
+        DustEmissionScheme::Tactic,
+        None,
+        None,
+    )
+    .expect("tactic dust f32 ok");
+
+    for col in 0..ncols {
+        for bin in 0..3 {
+            assert_close(
+                dust[bin * ncols + col],
+                dust_ref[col][bin],
+                1.0e-11,
+                1.0e-16,
+                "dust f64",
+            );
+            assert_close(
+                dust32[bin * ncols + col] as f64,
+                dust_ref[col][bin],
+                1.0e-5,
+                1.0e-16,
+                "dust f32",
+            );
+        }
+    }
+}

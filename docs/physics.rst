@@ -302,9 +302,11 @@ Submodule Overview
 
 * :func:`~fullpos.physics.diagnose_sea_salt_emission`: 3-bin (``ss1``, ``ss2``,
   ``ss3``) marine sea-salt emission flux ``[kg m-2 s-1]`` across
-  ``SEA_SALT_SCHEMES`` (``"gong"``, ``"grythe2014"``, ``"albert2016"``).
+  ``SEA_SALT_SCHEMES`` (``"gong"``, ``"grythe2014"``, ``"albert2016"``,
+  ``"tactic"``, ``"tactic_nosst"``).
 * :func:`~fullpos.physics.diagnose_dust_emission_potential`: 3-bin (``dd1``,
-  ``dd2``, ``dd3``) dust saltation emission potential ``[kg m-2 s-1]``.
+  ``dd2``, ``dd3``) dust saltation emission potential ``[kg m-2 s-1]`` across
+  ``DUST_EMISSION_SCHEMES`` (``"cy49r1"``, ``"tactic"``).
 * :func:`~fullpos.physics.diagnose_aerosol_optics_550nm`: ``AER_RAD`` 550 nm
   hygroscopic optical diagnostics across the 11 CAMS species
   (``AERO_SPECIES_NAMES``) and 12 RH lookup bins (``RRHTAB``), returning
@@ -314,6 +316,25 @@ Submodule Overview
   Rayleigh molecular backscatter (``backscatter_mol``), unattenuated aerosol
   backscatter (``backscatter_aer``), and two-way attenuated surface and
   satellite lidar signals (``attenuated_surface``, ``attenuated_satellite``).
+
+``radiation_microphysics`` (Solar Geometry, Effective Radii & CDNC Activation)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* :func:`~fullpos.physics.diagnose_cos_sza` (CY50R1 ``COS_SZA``): solar zenith
+  angle cosine and sunlit daytime mask configured by
+  :class:`~fullpos.physics.SolarZenithConstants`.
+* :func:`~fullpos.physics.diagnose_liquid_effective_radius`
+  (``LIQUID_EFFECTIVE_RADIUS``) and
+  :func:`~fullpos.physics.diagnose_ice_effective_radius`
+  (``ICE_EFFECTIVE_RADIUS``): cloud liquid and ice effective radii [um] across
+  ``LIQUID_EFFECTIVE_RADIUS_SCHEMES`` / ``ICE_EFFECTIVE_RADIUS_SCHEMES`` with
+  :class:`~fullpos.physics.LiquidEffectiveRadiusConstants` and
+  :class:`~fullpos.physics.IceEffectiveRadiusConstants`.
+* :func:`~fullpos.physics.diagnose_cdnc_activation` (``AER_CLD``) and
+  :func:`~fullpos.physics.diagnose_cdnc_activation_climatology` (``AER_CLCLD``):
+  cloud droplet number concentration activation with configurable
+  :class:`~fullpos.physics.CdncActivationConstants` and Tegen climatological
+  aerosol inputs (``TEGEN_AEROSOL_TYPES``).
 
 ``convection`` (CAPE/CIN, EDMF, Plume Ascent & Lightning)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -329,8 +350,11 @@ Submodule Overview
   :func:`~fullpos.physics.diagnose_edmf_pbl` (``VDFHGHTN`` EDMF;
   ``PBL_TYPE_CODES``),
   :func:`~fullpos.physics.diagnose_convective_ascent` (``CUASCN``;
-  ``CONVECTION_TYPE_CODES``), and
-  :func:`~fullpos.physics.diagnose_convective_cloud_diag` (``CUCCDIA``).
+  ``CONVECTION_TYPE_CODES``),
+  :func:`~fullpos.physics.diagnose_convective_cloud_diag` (``CUCCDIA``),
+  :func:`~fullpos.physics.diagnose_convective_lfs` (CY50R1 ``CUDLFSN``),
+  :func:`~fullpos.physics.diagnose_convective_downdraft` (CY50R1 ``CUDDRAFN``),
+  and :func:`~fullpos.physics.diagnose_simplified_updraft` (CY50R1 ``CUPDRA``).
 * :func:`~fullpos.physics.diagnose_lightning` (``CULIGHT`` across all 8
   ``LIGHTNING_MODES``), :func:`~fullpos.physics.diagnose_lightning_nox`
   (``CULINOX`` across ``LINOX_PROFILE_MODES`` ``"ott2010"`` and
@@ -527,11 +551,18 @@ building blocks:
     ``DIAG_CLOUDS`` (:func:`diagnose_cloud_base_and_levels`,
     :func:`diagnose_precip_type`), and CY50R1 ``FPICING``
     (:func:`diagnose_icing`).
-  * ``aerosol``: ``AER_SSALT`` / ``AER_SSALT_GRYTHE`` / ``AER_SSALT_ALBERT``
-    (:func:`diagnose_sea_salt_emission`) and ``AER_RAD``
-    (:func:`diagnose_aerosol_optics_550nm`).
+  * ``aerosol``: ``AER_SSALT`` / ``AER_SSALT_GRYTHE`` / ``AER_SSALT_ALBERT`` /
+    CY50R1 ``AER_SSALT_TACTIC`` (:func:`diagnose_sea_salt_emission`),
+    CY50R1 ``AER_DUST_TACTIC`` (:func:`diagnose_dust_emission_potential`), and
+    ``AER_RAD`` (:func:`diagnose_aerosol_optics_550nm`).
+  * ``radiation_microphysics``: CY50R1 ``COS_SZA`` (:func:`diagnose_cos_sza`),
+    ``LIQUID_EFFECTIVE_RADIUS`` (:func:`diagnose_liquid_effective_radius`),
+    ``ICE_EFFECTIVE_RADIUS`` (:func:`diagnose_ice_effective_radius`),
+    ``AER_CLD`` (:func:`diagnose_cdnc_activation`), and ``AER_CLCLD``
+    (:func:`diagnose_cdnc_activation_climatology`).
   * ``convection``: ``CUANCAPE2``, ``CUININ``, ``CUBASEN``, ``VDFHGHTN`` EDMF,
-    ``CUASCN``, ``CUCCDIA``, ``CULIGHT`` (all 8 modes), and ``CULINOX``.
+    ``CUASCN``, ``CUCCDIA``, CY50R1 ``CUDLFSN``, ``CUDDRAFN``, ``CUPDRA``,
+    ``CULIGHT`` (all 8 modes), and ``CULINOX``.
   * ``gravity_wave``: ``SUGWD`` / ``GWSETUP``, ``GWPROFIL``, ``GWDRAG``,
     ``GWDRAG_WMS``, and ``GWDRAG_WMSS``.
   * ``eddy_diffusivity``: CY50R1 ``FPEDRD_LL``

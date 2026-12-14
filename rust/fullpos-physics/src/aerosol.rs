@@ -13,9 +13,11 @@
 //! - 550 nm hygroscopic optical properties (`diagnose_aerosol_optics_550nm_batch*`)
 //! - 532 nm Rayleigh + aerosol lidar backscatter (`diagnose_aerosol_lidar_532nm_batch*`)
 
-use core::f64::consts::PI;
+use std::sync::OnceLock;
 
-use fullpos_core::constants::{RMD, RNAVO, RPI};
+use core::f64::consts::{PI, SQRT_2};
+
+use fullpos_core::constants::{RG, RMD, RNAVO, RPI};
 use fullpos_core::error::{FullposError, Result};
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::precision::FullposFloat;
@@ -95,6 +97,92 @@ const DEFAULT_EPSTAU: f64 = 1.0e-20;
 const DEFAULT_ZEPSAER_LIDAR: f64 = 1.0e-16;
 const DEFAULT_OM_HYDROPHOBIC_RH_IDX: usize = 2;
 
+// CY50R1 TACTIC sea-salt constants (`su_aerp.F90`, `aer_ssalt_tactic.F90`).
+const DEFAULT_SSALT_TACTIC_RMMD_BIN1: f64 = 0.15;
+const DEFAULT_SSALT_TACTIC_RMMD_BIN2: f64 = 1.90;
+const DEFAULT_SSALT_TACTIC_RMMD_BIN3: f64 = 19.10;
+const DEFAULT_SSALT_TACTIC_RHO: f64 = 2160.0;
+const DEFAULT_SSALT_TACTIC_C1: f64 = 0.7674;
+const DEFAULT_SSALT_TACTIC_C2: f64 = 3.079;
+const DEFAULT_SSALT_TACTIC_C3: f64 = 2.573e-11;
+const DEFAULT_SSALT_TACTIC_C4: f64 = -1.424;
+const DEFAULT_SSALT_TACTIC_LIM1: f64 = 0.01;
+const DEFAULT_SSALT_TACTIC_LIM2: f64 = 1.0;
+const DEFAULT_SSALT_TACTIC_LIM3: f64 = 10.0;
+const DEFAULT_SSALT_TACTIC_LIM4: f64 = 100.0;
+
+// CY50R1 TACTIC dust constants (`su_aerp.F90`, `su_aerw.F90`, `aer_dust_tactic.F90`, `NDDUST = 2`).
+const DEFAULT_DUST_TACTIC_RCOEFDUST: f64 = 1.0;
+const DEFAULT_DUST_TACTIC_RHO: f64 = 2600.0;
+const DEFAULT_DUST_TACTIC_Z0SAL: f64 = 3.0e-5;
+const DEFAULT_DUST_TACTIC_REPSDD: f64 = 1.0e-7;
+const DEFAULT_DUST_TACTIC_RCV_KOK: f64 = 12.62;
+const DEFAULT_DUST_TACTIC_LAMBDA_KOK: f64 = 12.0;
+const DEFAULT_DUST_TACTIC_DS_KOK: f64 = 3.4;
+const DEFAULT_DUST_TACTIC_SIGMAS_KOK: f64 = 3.0;
+const DEFAULT_DUST_TACTIC_RWPWP: f64 = 0.1715;
+const DEFAULT_DUST_TACTIC_RWSAT: f64 = 0.47225;
+const DEFAULT_DUST_TACTIC_LSM_MIN: f64 = 0.99;
+const DEFAULT_DUST_TACTIC_BARE_MIN: f64 = 0.70;
+
+const TACTIC_DUST_ISIZE: usize = 12;
+const TACTIC_DUST_INATS: usize = 12;
+const TACTIC_DUST_INSOIL: usize = 152;
+const TACTIC_DUST_INSOILMODE: usize = 3;
+const TACTIC_DUST_RVONKAR: f64 = 0.4;
+const TACTIC_DUST_DP0_CM: f64 = 0.0001;
+const TACTIC_DUST_DELDP: f64 = 0.046_051_701_859_880_7;
+
+const TACTIC_RAEROSIZE_DD: [f64; TACTIC_DUST_ISIZE + 1] = [
+    1.0e-8, 2.0e-8, 4.0e-8, 8.0e-8, 1.6e-7, 3.2e-7, 6.4e-7, 1.28e-6, 2.56e-6, 5.12e-6, 1.024e-5,
+    2.048e-5, 4.096e-5,
+];
+const TACTIC_RTRSIZE_DD: [f64; 4] = [0.01, 1.0, 2.5, 20.0];
+
+// CMIP6 Marticorena soil mode mass median diameters [um] (`su_aerp.F90`, `NDDUST = 2`).
+const TACTIC_RMMD_SOIL: [[f64; TACTIC_DUST_INSOILMODE]; TACTIC_DUST_INATS] = [
+    [690.0, 210.0, 10.0],
+    [690.0, 210.0, 0.0],
+    [690.0, 210.0, 0.0],
+    [520.0, 100.0, 5.0],
+    [520.0, 75.0, 2.5],
+    [520.0, 75.0, 2.5],
+    [210.0, 75.0, 2.5],
+    [210.0, 50.0, 2.5],
+    [125.0, 50.0, 1.0],
+    [100.0, 10.0, 1.0],
+    [100.0, 10.0, 0.5],
+    [100.0, 10.0, 0.5],
+];
+const TACTIC_RSIGMA_SOIL: [[f64; TACTIC_DUST_INSOILMODE]; TACTIC_DUST_INATS] = [
+    [1.6, 1.8, 1.8],
+    [1.6, 1.8, 1.8],
+    [1.6, 1.8, 1.8],
+    [1.6, 1.7, 1.8],
+    [1.6, 1.7, 1.8],
+    [1.6, 1.7, 1.8],
+    [1.7, 1.7, 1.8],
+    [1.7, 1.7, 1.8],
+    [1.7, 1.7, 1.8],
+    [1.8, 1.8, 1.8],
+    [1.8, 1.8, 1.8],
+    [1.8, 1.8, 1.8],
+];
+const TACTIC_RPCENT_SOIL: [[f64; TACTIC_DUST_INSOILMODE]; TACTIC_DUST_INATS] = [
+    [1.00, 0.00, 0.00],
+    [0.90, 0.10, 0.00],
+    [0.80, 0.20, 0.00],
+    [0.50, 0.35, 0.15],
+    [0.45, 0.40, 0.15],
+    [0.35, 0.50, 0.15],
+    [0.30, 0.50, 0.20],
+    [0.30, 0.50, 0.20],
+    [0.20, 0.50, 0.30],
+    [0.65, 0.00, 0.35],
+    [0.60, 0.00, 0.40],
+    [0.50, 0.00, 0.50],
+];
+
 // Grythe (2014) dry diameters [um], bin widths [um], and precomputed lognormal mode kernels.
 const GRYTHE_D_UM: [f64; 3] = [0.3, 2.0, 7.0];
 const GRYTHE_DLIM_UM: [f64; 3] = [0.5 - 0.03, 5.0 - 0.5, 20.0 - 5.0];
@@ -141,7 +229,7 @@ const LIDAR_MAX_TWO_WAY_TAU: f64 = 200.0;
 // ---------------------------------------------------------------------------
 
 #[rustfmt::skip]
-const ALF_550_SS: [[f64; NUM_RH_BINS]; 3] = [
+pub(crate) const ALF_550_SS: [[f64; NUM_RH_BINS]; 3] = [
     [
         0.730_892_829_415_732_7, 0.662_792_858_221_216_3, 0.596_626_457_252_338_4,
         0.532_897_722_977_805_7, 1.992_145_830_745_946, 2.365_932_392_954_48,
@@ -205,7 +293,7 @@ const ASY_550_SS: [[f64; NUM_RH_BINS]; 3] = [
 ];
 
 #[rustfmt::skip]
-const ALF_550_DD: [[f64; NUM_RH_BINS]; 3] = [
+pub(crate) const ALF_550_DD: [[f64; NUM_RH_BINS]; 3] = [
     [
         2.628_413_119_167_867_7, 2.665_006_718_281_494, 2.701_764_702_014_361,
         2.738_994_711_415_632, 2.776_861_169_901_113_4, 2.805_579_718_695_21,
@@ -291,12 +379,12 @@ const ASY_550_OM: [f64; NUM_RH_BINS] = [
     0.658_412_604_358_694_4, 0.672_200_358_758_112, 0.684_662_638_493_709_9, 0.706_172_585_207_508_4,
 ];
 
-const ALF_550_BC: f64 = 13.508_198_760_498_235;
+pub(crate) const ALF_550_BC: f64 = 13.508_198_760_498_235;
 const OMG_550_BC: f64 = 0.211_277_625_636_986_2;
 const ASY_550_BC: f64 = 0.281_238_029_907_536_9;
 
 #[rustfmt::skip]
-const ALF_550_SU: [f64; NUM_RH_BINS] = [
+pub(crate) const ALF_550_SU: [f64; NUM_RH_BINS] = [
     4.396_194_328_498_275, 4.396_194_328_498_275, 4.396_194_328_498_275, 4.396_194_328_498_275,
     5.864_417_026_048_482, 6.551_233_472_321_186, 7.467_342_105_414_654, 8.807_489_170_759_126,
     11.144_344_670_970_721, 12.842_185_467_470_38, 16.023_873_438_558_212, 25.650_721_285_260_094,
@@ -318,7 +406,7 @@ const ASY_550_SU: [f64; NUM_RH_BINS] = [
 
 // 532 nm (`IWAVL = 8`) extinction and lidar ratio tables (`aer_lidsim.F90`).
 #[rustfmt::skip]
-const ALF_532_SS: [[f64; NUM_RH_BINS]; 3] = [
+pub(crate) const ALF_532_SS: [[f64; NUM_RH_BINS]; 3] = [
     [
         0.782_791_993_959_736_2, 0.712_250_873_089_784_6, 0.643_004_380_656_843_7,
         0.575_711_756_389_154_3, 2.101_593_101_231_654, 2.497_063_775_169_741,
@@ -362,7 +450,7 @@ const RALI_532_SS: [[f64; NUM_RH_BINS]; 3] = [
 ];
 
 #[rustfmt::skip]
-const ALF_532_DD: [[f64; NUM_RH_BINS]; 3] = [
+pub(crate) const ALF_532_DD: [[f64; NUM_RH_BINS]; 3] = [
     [
         2.609_299_046_715_509_3, 2.645_826_571_187_084_8, 2.682_144_938_301_509_5,
         2.718_374_665_721_66, 2.754_591_901_141_561_4, 2.781_719_020_156_991,
@@ -419,11 +507,11 @@ const RALI_532_OM: [f64; NUM_RH_BINS] = [
     63.239_179_420_971_524, 65.663_960_202_691_78, 67.991_526_419_154_64, 72.361_853_079_026_96,
 ];
 
-const ALF_532_BC: f64 = 14.085_011_708_499_971;
+pub(crate) const ALF_532_BC: f64 = 14.085_011_708_499_971;
 const RALI_532_BC: f64 = 82.523_427_443_028_91;
 
 #[rustfmt::skip]
-const ALF_532_SU: [f64; NUM_RH_BINS] = [
+pub(crate) const ALF_532_SU: [f64; NUM_RH_BINS] = [
     4.598_762_618_314_726, 4.598_762_618_314_726, 4.598_762_618_314_726, 4.598_762_618_314_726,
     6.126_531_783_280_812, 6.833_618_520_142_234, 7.774_517_654_136_854, 9.146_560_975_488_11,
     11.527_777_756_979_068, 13.263_404_086_381_227, 16.498_358_438_506_37, 26.189_067_162_451_458,
@@ -487,6 +575,54 @@ pub struct AerosolConstants {
     pub epstau: f64,
     /// 0-based `RRHTAB` index used for hydrophobic organic matter (`2` = 20% RH, `IEFRH=3`).
     pub om_hydrophobic_rh_idx: usize,
+    /// TACTIC sea-salt bin 1 dry median diameter [um] (`su_aerp.F90::RMMD_SS(1)`, `0.15`).
+    pub ssalt_tactic_rmmd_bin1: f64,
+    /// TACTIC sea-salt bin 2 dry median diameter [um] (`su_aerp.F90::RMMD_SS(2)`, `1.90`).
+    pub ssalt_tactic_rmmd_bin2: f64,
+    /// TACTIC sea-salt bin 3 dry median diameter [um] (`su_aerp.F90::RMMD_SS(3)`, `19.10`).
+    pub ssalt_tactic_rmmd_bin3: f64,
+    /// TACTIC sea-salt dry particle density [kg m-3] (`su_aerp.F90::RRHO_SS`, `2160.0`).
+    pub ssalt_tactic_rho: f64,
+    /// TACTIC sea-salt Gerber (1985) hygroscopic growth constant `C1` (`0.7674`).
+    pub ssalt_tactic_c1: f64,
+    /// TACTIC sea-salt Gerber (1985) hygroscopic growth constant `C2` (`3.079`).
+    pub ssalt_tactic_c2: f64,
+    /// TACTIC sea-salt Gerber (1985) hygroscopic growth constant `C3` (`2.573e-11`).
+    pub ssalt_tactic_c3: f64,
+    /// TACTIC sea-salt Gerber (1985) hygroscopic growth constant `C4` (`-1.424`).
+    pub ssalt_tactic_c4: f64,
+    /// TACTIC sea-salt bin 1 lower dry diameter limit [um] (`0.01`).
+    pub ssalt_tactic_lim1: f64,
+    /// TACTIC sea-salt bin 1/2 dry diameter boundary [um] (`1.0`).
+    pub ssalt_tactic_lim2: f64,
+    /// TACTIC sea-salt bin 2/3 dry diameter boundary [um] (`10.0`).
+    pub ssalt_tactic_lim3: f64,
+    /// TACTIC sea-salt bin 3 upper dry diameter limit [um] (`100.0`).
+    pub ssalt_tactic_lim4: f64,
+    /// TACTIC dust sandblasting tuning multiplier (`su_aerw.F90::RCOEFDUST`, `1.0`).
+    pub dust_tactic_rcoefdust: f64,
+    /// TACTIC dust particle density [kg m-3] (`su_aerp.F90::RRHO_DD`, `2600.0`).
+    pub dust_tactic_rho: f64,
+    /// TACTIC dust smooth-erodible roughness length [m] (`su_aerp.F90::RZ0SAL`, `3.0e-5`).
+    pub dust_tactic_z0sal: f64,
+    /// TACTIC dust soil-mode weight floor (`su_aerp.F90::REPSDD`, `1.0e-7`).
+    pub dust_tactic_repsdd: f64,
+    /// TACTIC Kok (2011) normalization constant (`su_aerp.F90::RCV_KOK`, `12.62`).
+    pub dust_tactic_rcv_kok: f64,
+    /// TACTIC Kok (2011) cutoff diameter [um] (`su_aerp.F90::RLAMBDA_KOK`, `12.0`).
+    pub dust_tactic_lambda_kok: f64,
+    /// TACTIC Kok (2011) median diameter [um] (`su_aerp.F90::RDS_KOK`, `3.4`).
+    pub dust_tactic_ds_kok: f64,
+    /// TACTIC Kok (2011) geometric standard deviation (`su_aerp.F90::RSIGMAS_KOK`, `3.0`).
+    pub dust_tactic_sigmas_kok: f64,
+    /// TACTIC soil wilting point volumetric moisture (`aer_dust_tactic.F90::ZRWPWP`, `0.1715`).
+    pub dust_tactic_rwpwp: f64,
+    /// TACTIC soil saturation volumetric moisture (`aer_dust_tactic.F90::ZRWSAT`, `0.47225`).
+    pub dust_tactic_rwsat: f64,
+    /// TACTIC minimum land-sea mask threshold for dust activation (`0.99`).
+    pub dust_tactic_lsm_min: f64,
+    /// TACTIC minimum bare-soil tile fraction for dust activation (`0.70`).
+    pub dust_tactic_bare_min: f64,
 }
 
 const DEFAULT_AEROSOL_CONSTANTS: AerosolConstants = AerosolConstants {
@@ -510,6 +646,30 @@ const DEFAULT_AEROSOL_CONSTANTS: AerosolConstants = AerosolConstants {
     opt_scale_su: DEFAULT_OPT_SCALE,
     epstau: DEFAULT_EPSTAU,
     om_hydrophobic_rh_idx: DEFAULT_OM_HYDROPHOBIC_RH_IDX,
+    ssalt_tactic_rmmd_bin1: DEFAULT_SSALT_TACTIC_RMMD_BIN1,
+    ssalt_tactic_rmmd_bin2: DEFAULT_SSALT_TACTIC_RMMD_BIN2,
+    ssalt_tactic_rmmd_bin3: DEFAULT_SSALT_TACTIC_RMMD_BIN3,
+    ssalt_tactic_rho: DEFAULT_SSALT_TACTIC_RHO,
+    ssalt_tactic_c1: DEFAULT_SSALT_TACTIC_C1,
+    ssalt_tactic_c2: DEFAULT_SSALT_TACTIC_C2,
+    ssalt_tactic_c3: DEFAULT_SSALT_TACTIC_C3,
+    ssalt_tactic_c4: DEFAULT_SSALT_TACTIC_C4,
+    ssalt_tactic_lim1: DEFAULT_SSALT_TACTIC_LIM1,
+    ssalt_tactic_lim2: DEFAULT_SSALT_TACTIC_LIM2,
+    ssalt_tactic_lim3: DEFAULT_SSALT_TACTIC_LIM3,
+    ssalt_tactic_lim4: DEFAULT_SSALT_TACTIC_LIM4,
+    dust_tactic_rcoefdust: DEFAULT_DUST_TACTIC_RCOEFDUST,
+    dust_tactic_rho: DEFAULT_DUST_TACTIC_RHO,
+    dust_tactic_z0sal: DEFAULT_DUST_TACTIC_Z0SAL,
+    dust_tactic_repsdd: DEFAULT_DUST_TACTIC_REPSDD,
+    dust_tactic_rcv_kok: DEFAULT_DUST_TACTIC_RCV_KOK,
+    dust_tactic_lambda_kok: DEFAULT_DUST_TACTIC_LAMBDA_KOK,
+    dust_tactic_ds_kok: DEFAULT_DUST_TACTIC_DS_KOK,
+    dust_tactic_sigmas_kok: DEFAULT_DUST_TACTIC_SIGMAS_KOK,
+    dust_tactic_rwpwp: DEFAULT_DUST_TACTIC_RWPWP,
+    dust_tactic_rwsat: DEFAULT_DUST_TACTIC_RWSAT,
+    dust_tactic_lsm_min: DEFAULT_DUST_TACTIC_LSM_MIN,
+    dust_tactic_bare_min: DEFAULT_DUST_TACTIC_BARE_MIN,
 };
 
 impl Default for AerosolConstants {
@@ -528,6 +688,17 @@ impl AerosolConstants {
             ("ssalt_grythe_rho", self.ssalt_grythe_rho),
             ("dust_snow_max", self.dust_snow_max),
             ("epstau", self.epstau),
+            ("ssalt_tactic_rmmd_bin1", self.ssalt_tactic_rmmd_bin1),
+            ("ssalt_tactic_rmmd_bin2", self.ssalt_tactic_rmmd_bin2),
+            ("ssalt_tactic_rmmd_bin3", self.ssalt_tactic_rmmd_bin3),
+            ("ssalt_tactic_rho", self.ssalt_tactic_rho),
+            ("ssalt_tactic_c3", self.ssalt_tactic_c3),
+            ("dust_tactic_rho", self.dust_tactic_rho),
+            ("dust_tactic_z0sal", self.dust_tactic_z0sal),
+            ("dust_tactic_rcv_kok", self.dust_tactic_rcv_kok),
+            ("dust_tactic_lambda_kok", self.dust_tactic_lambda_kok),
+            ("dust_tactic_ds_kok", self.dust_tactic_ds_kok),
+            ("dust_tactic_rwsat", self.dust_tactic_rwsat),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -549,6 +720,14 @@ impl AerosolConstants {
             ("opt_scale_om", self.opt_scale_om),
             ("opt_scale_bc", self.opt_scale_bc),
             ("opt_scale_su", self.opt_scale_su),
+            ("ssalt_tactic_c1", self.ssalt_tactic_c1),
+            ("ssalt_tactic_c2", self.ssalt_tactic_c2),
+            ("ssalt_tactic_lim1", self.ssalt_tactic_lim1),
+            ("ssalt_tactic_lim2", self.ssalt_tactic_lim2),
+            ("ssalt_tactic_lim3", self.ssalt_tactic_lim3),
+            ("ssalt_tactic_lim4", self.ssalt_tactic_lim4),
+            ("dust_tactic_rcoefdust", self.dust_tactic_rcoefdust),
+            ("dust_tactic_repsdd", self.dust_tactic_repsdd),
         ] {
             if !val.is_finite() || val < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -556,11 +735,45 @@ impl AerosolConstants {
                 )));
             }
         }
-        if !self.lake_threshold.is_finite() || !(0.0..=1.0).contains(&self.lake_threshold) {
+        if !self.ssalt_tactic_c4.is_finite() {
             return Err(FullposError::InvalidArgument(format!(
-                "AerosolConstants.lake_threshold must be finite and in [0.0, 1.0], got {}",
-                self.lake_threshold
+                "AerosolConstants.ssalt_tactic_c4 must be finite, got {}",
+                self.ssalt_tactic_c4
             )));
+        }
+        if self.ssalt_tactic_lim1 > self.ssalt_tactic_lim2
+            || self.ssalt_tactic_lim2 > self.ssalt_tactic_lim3
+            || self.ssalt_tactic_lim3 > self.ssalt_tactic_lim4
+        {
+            return Err(FullposError::InvalidArgument(
+                "AerosolConstants.ssalt_tactic_lim1..lim4 must be non-decreasing".to_string(),
+            ));
+        }
+        if !self.dust_tactic_sigmas_kok.is_finite() || self.dust_tactic_sigmas_kok <= 1.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "AerosolConstants.dust_tactic_sigmas_kok must be finite and > 1.0, got {}",
+                self.dust_tactic_sigmas_kok
+            )));
+        }
+        if !self.dust_tactic_rwpwp.is_finite()
+            || self.dust_tactic_rwpwp < 0.0
+            || self.dust_tactic_rwpwp >= self.dust_tactic_rwsat
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "AerosolConstants.dust_tactic_rwpwp ({}) must be finite in [0.0, dust_tactic_rwsat ({}))",
+                self.dust_tactic_rwpwp, self.dust_tactic_rwsat
+            )));
+        }
+        for (name, val) in [
+            ("lake_threshold", self.lake_threshold),
+            ("dust_tactic_lsm_min", self.dust_tactic_lsm_min),
+            ("dust_tactic_bare_min", self.dust_tactic_bare_min),
+        ] {
+            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                return Err(FullposError::InvalidArgument(format!(
+                    "AerosolConstants.{name} must be finite and in [0.0, 1.0], got {val}"
+                )));
+            }
         }
         if self.om_hydrophobic_rh_idx >= NUM_RH_BINS {
             return Err(FullposError::InvalidArgument(format!(
@@ -948,16 +1161,30 @@ impl AerosolExtinctionModel for CamsHygroscopicExtinction {
 // Public batch types & helpers
 // ---------------------------------------------------------------------------
 
-/// Sea-salt aerosol emission parameterization selector (`aer_ssalt*.F90`).
+/// Sea-salt aerosol emission parameterization selector (`aer_ssalt*.F90`, `aer_ssalt_tactic.F90`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SeaSaltScheme {
     /// Gong (2003) / Monahan-type 3-bin emission (`aer_ssalt.F90`).
     #[default]
     Gong,
-    /// Grythe et al. (2014) SST-dependent 3-bin emission (`aer_ssalt_grythe.F90`, CY49R1 `NSSALT=3`).
+    /// Grythe et al. (2014) SST-dependent 3-bin emission (`aer_ssalt_grythe.F90`, `NSSALT=3`).
     Grythe2014,
-    /// Albert et al. (2016) SST-dependent whitecap emission (`aer_ssalt_albert.F90`).
+    /// Albert et al. (2016) SST-dependent whitecap emission (`aer_ssalt_albert.F90`, `NSSALT=4`).
     Albert2016,
+    /// CY50R1 TACTIC SST- and RH-dependent 3-bin emission (`aer_ssalt_tactic.F90`, `NSSALT=5`).
+    Tactic,
+    /// CY50R1 TACTIC RH-dependent emission without polynomial SST scaling (`aer_ssalt_tactic.F90`, `NSSALT=6`).
+    TacticNoSst,
+}
+
+/// Desert dust emission parameterization selector (`aer_dustemis.F90`, `aer_dust_tactic.F90`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DustEmissionScheme {
+    /// CY49R1 ECMWF desert dust emission potential (`aer_dustemis.F90`).
+    #[default]
+    Cy49r1,
+    /// CY50R1 TACTIC CMIP6 Marticorena–Bergametti + Kok (2011) emission (`aer_dust_tactic.F90`, `NDDUST=2`).
+    Tactic,
 }
 
 /// Borrowed 3D `(nlev, ncol)` mass mixing ratio slices [kg kg-1] for the 11 standard
@@ -1094,7 +1321,7 @@ fn check_lens<T>(fields: &[(&str, &[T])], expected: usize) -> Result<()> {
 }
 
 #[inline(always)]
-fn rh_table_index(rh_frac: f64) -> usize {
+pub(crate) fn rh_table_index(rh_frac: f64) -> usize {
     let rh_pct = rh_frac * 100.0;
     let mut irh = 0_usize;
     for (jtab, &thr) in RRHTAB.iter().enumerate() {
@@ -1117,8 +1344,27 @@ fn resolve_ss_mass_factor<A: AerosolConstSource>(ss_rh80_flag: bool, ac: A) -> f
 }
 
 // ---------------------------------------------------------------------------
-// 1. Sea-Salt Emissions (`aer_ssalt.F90`, `aer_ssalt_grythe.F90`, `aer_ssalt_albert.F90`)
+// 1. Sea-Salt Emissions (`aer_ssalt*.F90`, `aer_ssalt_tactic.F90`)
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn resolve_g_and_aerosol(
+    constants: Option<&ThermodynamicConstants>,
+    aerosol_constants: Option<&AerosolConstants>,
+) -> Result<(f64, ResolvedAerosolConstants)> {
+    let g = if let Some(tc) = constants {
+        tc.validate()?;
+        tc.g
+    } else {
+        RG
+    };
+    let c = match aerosol_constants {
+        Some(ac) => *ac,
+        None => DEFAULT_AEROSOL_CONSTANTS,
+    };
+    let resolved = ResolvedAerosolConstants::from_constants(c)?;
+    Ok((g, resolved))
+}
 
 #[inline(always)]
 fn open_ocean_fraction(lsm: f64, lake_cover: f64, sea_ice: f64, lake_threshold: f64) -> (f64, f64) {
@@ -1135,34 +1381,144 @@ fn open_ocean_fraction(lsm: f64, lake_cover: f64, sea_ice: f64, lake_threshold: 
     (zocea, zfroc)
 }
 
+struct SeaSaltTacticPrepared {
+    rmmd: [f64; 3],
+    d_cm_c4: [f64; 3],
+    c1_d_cm_c2: [f64; 3],
+    d_cm3: [f64; 3],
+    mass_fac: [f64; 3],
+    c3: f64,
+}
+
+impl SeaSaltTacticPrepared {
+    fn new(c: &AerosolConstants) -> Self {
+        let rmmd = [
+            c.ssalt_tactic_rmmd_bin1,
+            c.ssalt_tactic_rmmd_bin2,
+            c.ssalt_tactic_rmmd_bin3,
+        ];
+        let dlim = [
+            c.ssalt_tactic_lim2 - c.ssalt_tactic_lim1,
+            c.ssalt_tactic_lim3 - c.ssalt_tactic_lim2,
+            c.ssalt_tactic_lim4 - c.ssalt_tactic_lim3,
+        ];
+        let mut d_cm_c4 = [0.0; 3];
+        let mut c1_d_cm_c2 = [0.0; 3];
+        let mut d_cm3 = [0.0; 3];
+        let mut mass_fac = [0.0; 3];
+        for i in 0..3 {
+            let d_cm = rmmd[i] * 1.0e-4;
+            d_cm_c4[i] = d_cm.powf(c.ssalt_tactic_c4);
+            c1_d_cm_c2[i] = c.ssalt_tactic_c1 * d_cm.powf(c.ssalt_tactic_c2);
+            d_cm3[i] = d_cm * d_cm * d_cm;
+            let r_m = rmmd[i] * 1.0e-6;
+            mass_fac[i] =
+                (4.0 / 3.0) * RPI * c.ssalt_tactic_rho * (r_m * r_m * r_m) * (dlim[i] * 0.5);
+        }
+        Self {
+            rmmd,
+            d_cm_c4,
+            c1_d_cm_c2,
+            d_cm3,
+            mass_fac,
+            c3: c.ssalt_tactic_c3,
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_sea_salt_tactic_point(
+    wind10: f64,
+    sst: f64,
+    rh: f64,
+    zfroc: f64,
+    ldsst: bool,
+    prep: &SeaSaltTacticPrepared,
+) -> [f64; 3] {
+    if !rh.is_finite() || rh < 0.0 {
+        return [f64::NAN; 3];
+    }
+    let w = wind10.max(0.0);
+    let zcoefsst = if ldsst {
+        let ztsc = sst - 273.15;
+        let ztsc2 = ztsc * ztsc;
+        0.3 + 0.1 * ztsc - 0.0076 * ztsc2 + 0.00021 * (ztsc2 * ztsc)
+    } else {
+        1.0
+    };
+    let zssc3 = prep.c3 * (1.0 + 0.004 * (298.15 - sst));
+    let log10_rh = if rh == 0.0 { 0.0 } else { rh.log10() };
+    let w3 = w * w * w;
+    let w_sqrt = w.sqrt();
+    let w35 = w3 * w_sqrt;
+    let out_scale = zfroc * zcoefsst;
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        let zraym = if rh == 0.0 {
+            prep.rmmd[i]
+        } else {
+            let denom = zssc3 * prep.d_cm_c4[i] - log10_rh;
+            if !denom.is_finite() || denom <= 0.0 {
+                return [f64::NAN; 3];
+            }
+            (prep.c1_d_cm_c2[i] / denom + prep.d_cm3[i]).cbrt() * 1.0e4
+        };
+        let zemsalt = if i < 2 {
+            let ln1 = (zraym / 0.1).ln();
+            let ln2 = (zraym / 3.0).ln();
+            let ln3 = (zraym / 30.0).ln();
+            235.0 * w35 * (-0.55 * ln1 * ln1).exp()
+                + 0.2 * w35 * (-1.5 * ln2 * ln2).exp()
+                + 6.8 * w3 * (-(ln3 * ln3)).exp()
+        } else {
+            let ln1 = (zraym / 2.1).ln();
+            let ln2 = (zraym / 9.2).ln();
+            3.5 * (10.0_f64.powf(0.0676 * w + 2.43) * (-3.1 * ln1 * ln1).exp()
+                + 10.0_f64.powf(0.959 * w_sqrt - 1.476) * (-3.3 * ln2 * ln2).exp())
+        };
+        out[i] = out_scale * prep.mass_fac[i] * zemsalt;
+    }
+    out
+}
+
 #[inline(always)]
-fn eval_sea_salt_point<A: AerosolConstSource>(
+#[allow(clippy::too_many_arguments)]
+fn eval_sea_salt_point_f64(
     wind10: f64,
     lsm: f64,
     lake_cover: f64,
     sea_ice: f64,
     sst: f64,
+    rh: f64,
     scheme: SeaSaltScheme,
-    ac: A,
+    ac: &ResolvedAerosolConstants,
+    tactic_prep: Option<&SeaSaltTacticPrepared>,
 ) -> [f64; 3] {
+    let needs_sst = scheme != SeaSaltScheme::Gong;
+    let needs_rh = matches!(scheme, SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst);
     if !wind10.is_finite()
         || !lsm.is_finite()
         || !lake_cover.is_finite()
         || !sea_ice.is_finite()
-        || (scheme != SeaSaltScheme::Gong && !sst.is_finite())
+        || (needs_sst && !sst.is_finite())
+        || (needs_rh && !rh.is_finite())
     {
         return [f64::NAN; 3];
     }
-    let (zocea, zfroc) = open_ocean_fraction(lsm, lake_cover, sea_ice, ac.lake_threshold());
+    let (zocea, zfroc) = open_ocean_fraction(lsm, lake_cover, sea_ice, ac.c.lake_threshold);
     if zocea != 1.0 {
         return [0.0; 3];
     }
     let w = wind10.max(0.0);
     match scheme {
         SeaSaltScheme::Gong => {
-            let rssflx = ac.rssflx();
-            let scale = zfroc * w.powf(ac.ssalt_wind_exp()) * 1.0e-6 * ac.inv_rss_rh80_massfac();
-            [scale * rssflx[0], scale * rssflx[1], scale * rssflx[2]]
+            let scale = zfroc * w.powf(ac.c.ssalt_wind_exp) * 1.0e-6 * ac.inv_rss_rh80_massfac;
+            [
+                scale * ac.c.rssflx_bin1,
+                scale * ac.c.rssflx_bin2,
+                scale * ac.c.rssflx_bin3,
+            ]
         }
         SeaSaltScheme::Grythe2014 => {
             let ztsc = sst - 273.15;
@@ -1170,8 +1526,8 @@ fn eval_sea_salt_point<A: AerosolConstSource>(
             let zcoefsst = 0.3 + 0.1 * ztsc - 0.0076 * ztsc2 + 0.00021 * (ztsc2 * ztsc);
             let w3 = w * w * w;
             let w35 = w3 * w.sqrt();
-            let rho = ac.ssalt_grythe_rho();
-            let common = zfroc * zcoefsst * ac.inv_rss_dry_massfac();
+            let rho = ac.c.ssalt_grythe_rho;
+            let common = zfroc * zcoefsst * ac.inv_rss_dry_massfac;
             let mut out = [0.0; 3];
             for i in 0..3 {
                 let zemsalt = 235.0 * w35 * GRYTHE_MODE1_EXP[i]
@@ -1185,56 +1541,34 @@ fn eval_sea_salt_point<A: AerosolConstSource>(
             out
         }
         SeaSaltScheme::Albert2016 => {
-            let rssflx = ac.rssflx();
             let ztsc = (sst - 273.15).max(0.0);
             let za = 8.46e-5 + 1.63e-6 * ztsc - 3.35e-8 * (ztsc * ztsc);
             let zb = 3.354 - 6.2e-2 * ztsc;
             let wb = wind10 + zb;
-            let common =
-                zfroc * za * (wb * wb) * ac.ssalt_albert_scale() * ac.inv_rss_rh80_massfac();
-            [common * rssflx[0], common * rssflx[1], common * rssflx[2]]
+            let common = zfroc * za * (wb * wb) * ac.c.ssalt_albert_scale * ac.inv_rss_rh80_massfac;
+            [
+                common * ac.c.rssflx_bin1,
+                common * ac.c.rssflx_bin2,
+                common * ac.c.rssflx_bin3,
+            ]
+        }
+        SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst => {
+            let Some(prep) = tactic_prep else {
+                return [f64::NAN; 3];
+            };
+            eval_sea_salt_tactic_point(
+                wind10,
+                sst,
+                rh,
+                zfroc,
+                scheme == SeaSaltScheme::Tactic,
+                prep,
+            )
         }
     }
 }
 
-struct SeaSaltKernel<'a, T> {
-    wind10: &'a [T],
-    lsm: &'a [T],
-    lake_cover: &'a [T],
-    sea_ice: &'a [T],
-    sst: &'a [T],
-    scheme: SeaSaltScheme,
-    ncol: usize,
-    out: TilePtr<T>,
-}
-
-impl<T: FullposFloat> AerosolDispatch for SeaSaltKernel<'_, T> {
-    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, _tc: C, ac: A) -> Result<()> {
-        let ncol = self.ncol;
-        let out = self.out;
-        for_each_col_tile(ncol, |start, end| {
-            for j in start..end {
-                let flx = eval_sea_salt_point(
-                    self.wind10[j].to_f64(),
-                    self.lsm[j].to_f64(),
-                    self.lake_cover[j].to_f64(),
-                    self.sea_ice[j].to_f64(),
-                    self.sst[j].to_f64(),
-                    self.scheme,
-                    ac,
-                );
-                unsafe {
-                    out.write_at(j, T::from_f64(flx[0]));
-                    out.write_at(ncol + j, T::from_f64(flx[1]));
-                    out.write_at(2 * ncol + j, T::from_f64(flx[2]));
-                }
-            }
-        });
-        Ok(())
-    }
-}
-
-/// Diagnose 3-bin CY49R1 sea-salt surface emission fluxes `[kg m-2 s-1]` with shape `(3, ncol)`
+/// Diagnose 3-bin OpenIFS sea-salt surface emission fluxes `[kg m-2 s-1]` with shape `(3, ncol)`
 /// using optional [`ThermodynamicConstants`] and [`AerosolConstants`].
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_sea_salt_emission_batch_with_constants<T: FullposFloat>(
@@ -1259,22 +1593,46 @@ pub fn diagnose_sea_salt_emission_batch_with_constants<T: FullposFloat>(
         ],
         ncol,
     )?;
+    let (_, ac) = resolve_g_and_aerosol(constants, aerosol_constants)?;
+    let tactic_prep = matches!(scheme, SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst)
+        .then(|| SeaSaltTacticPrepared::new(&ac.c));
     let mut out = vec![T::ZERO; 3 * ncol];
-    let kernel = SeaSaltKernel {
-        wind10,
-        lsm,
-        lake_cover,
-        sea_ice,
-        sst,
-        scheme,
-        ncol,
-        out: TilePtr::from_slice(&mut out),
-    };
-    dispatch_aerosol(constants, aerosol_constants, kernel)?;
+    let out_ptr = TilePtr::from_slice(&mut out);
+    for_each_col_tile(ncol, |start, end| {
+        let tactic_ref = tactic_prep.as_ref();
+        macro_rules! eval_loop {
+            ($sch:expr) => {
+                for j in start..end {
+                    let flx = eval_sea_salt_point_f64(
+                        wind10[j].to_f64(),
+                        lsm[j].to_f64(),
+                        lake_cover[j].to_f64(),
+                        sea_ice[j].to_f64(),
+                        sst[j].to_f64(),
+                        rh[j].to_f64(),
+                        $sch,
+                        &ac,
+                        tactic_ref,
+                    );
+                    unsafe {
+                        out_ptr.write_at(j, T::from_f64(flx[0]));
+                        out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
+                        out_ptr.write_at(2 * ncol + j, T::from_f64(flx[2]));
+                    }
+                }
+            };
+        }
+        match scheme {
+            SeaSaltScheme::Gong => eval_loop!(SeaSaltScheme::Gong),
+            SeaSaltScheme::Grythe2014 => eval_loop!(SeaSaltScheme::Grythe2014),
+            SeaSaltScheme::Albert2016 => eval_loop!(SeaSaltScheme::Albert2016),
+            SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst => eval_loop!(scheme),
+        }
+    });
     Ok(out)
 }
 
-/// Diagnose 3-bin CY49R1 sea-salt surface emission fluxes `[kg m-2 s-1]` with default constants.
+/// Diagnose 3-bin OpenIFS sea-salt surface emission fluxes `[kg m-2 s-1]` with default constants.
 pub fn diagnose_sea_salt_emission_batch<T: FullposFloat>(
     wind10: &[T],
     lsm: &[T],
@@ -1290,16 +1648,212 @@ pub fn diagnose_sea_salt_emission_batch<T: FullposFloat>(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Dust Emission Potential (`aer_dustemis.F90`)
+// 2. Dust Emissions (`aer_dustemis.F90`, `aer_dust_tactic.F90`)
 // ---------------------------------------------------------------------------
 
 // Precomputed Marticorena & Bergametti (1995) smooth-erodible roughness denominator:
 // ln(0.35 * (0.1 / 3.0e-5)^0.8).
 const DUST_FEFF_DENOM: f64 = 5.439_187_981_658_989;
 
-#[inline(always)]
+/// Pure-Rust double-precision Gauss error function `erf(x)` (`<= 4 ULP` vs `libm::erf`).
+fn erf_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    let ax = x.abs();
+    let val = if ax <= 2.5 {
+        let x2 = x * x;
+        let mut term = ax;
+        let mut sum = term;
+        for k in 1..50 {
+            term *= 2.0 * x2 / (2 * k + 1) as f64;
+            sum += term;
+            if term <= sum * 1.0e-17 {
+                break;
+            }
+        }
+        (2.0 / PI.sqrt()) * (-x2).exp() * sum
+    } else {
+        let mut cf = 0.0;
+        for k in (1..=40).rev() {
+            cf = (0.5 * k as f64) / (ax + cf);
+        }
+        let erfc_val = (-ax * ax).exp() / (PI.sqrt() * (ax + cf));
+        1.0 - erfc_val
+    };
+    if x >= 0.0 {
+        val
+    } else {
+        -val
+    }
+}
+
+struct DustTacticTables {
+    base_ustarts: [f64; TACTIC_DUST_INSOIL],
+    zsrel: [[f64; TACTIC_DUST_INSOIL]; TACTIC_DUST_INATS],
+    bin_frac: [f64; 3],
+    feff_denom: f64,
+}
+
+impl DustTacticTables {
+    fn new(g: f64, ac: &AerosolConstants) -> Self {
+        let step_exp = TACTIC_DUST_DELDP.exp();
+        let mut zdp = [0.0_f64; TACTIC_DUST_INSOIL];
+        zdp[0] = TACTIC_DUST_DP0_CM;
+        for js in 1..TACTIC_DUST_INSOIL {
+            zdp[js] = zdp[js - 1] * step_exp;
+        }
+
+        let mut base_ustarts = [0.0_f64; TACTIC_DUST_INSOIL];
+        let rho_dd = ac.dust_tactic_rho;
+        for (js, &dp_cm) in zdp.iter().enumerate() {
+            let zre = 1331.647 * dp_cm.powf(1.561_228) + 0.381_94;
+            let zkk = (2.0
+                * g
+                * rho_dd
+                * 100.0
+                * dp_cm
+                * (1.0 + 0.006 / (rho_dd * g * (2.0 * 100.0 * dp_cm).powf(2.5))))
+            .sqrt();
+            base_ustarts[js] = if zre > 10.0 {
+                0.129 * zkk * (1.0 - 0.0858 * (-0.0617 * (zre - 10.0)).exp())
+            } else {
+                0.129 * zkk / (1.928 * zre.powf(0.092) - 1.0).powf(0.5)
+            };
+        }
+
+        let mut zsrel = [[0.0_f64; TACTIC_DUST_INSOIL]; TACTIC_DUST_INATS];
+        let sqrt_2pi = (2.0 * RPI).sqrt();
+        for jnt in 0..TACTIC_DUST_INATS {
+            let mut zss = [0.0_f64; TACTIC_DUST_INSOIL];
+            let mut zstotal = 0.0_f64;
+            for (js, &dp_cm) in zdp.iter().enumerate() {
+                let ln_dp = dp_cm.ln();
+                let zxn = rho_dd * (2.0 / 3.0) * (dp_cm * 0.5);
+                let mut ss_js = 0.0_f64;
+                for jnm in 0..TACTIC_DUST_INSOILMODE {
+                    let pcent = TACTIC_RPCENT_SOIL[jnt][jnm];
+                    let sigma = TACTIC_RSIGMA_SOIL[jnt][jnm];
+                    let zxm = if pcent > ac.dust_tactic_repsdd && sigma != 0.0 {
+                        let ln_sig = sigma.ln();
+                        let zxk = pcent / (sqrt_2pi * ln_sig);
+                        let diff = ln_dp - (TACTIC_RMMD_SOIL[jnt][jnm] * 1.0e-4).ln();
+                        let zxl = (diff * diff) / (2.0 * ln_sig * ln_sig);
+                        zxk * (-zxl).exp()
+                    } else {
+                        0.0
+                    };
+                    ss_js += zxm * TACTIC_DUST_DELDP / zxn;
+                }
+                zss[js] = ss_js;
+                zstotal += ss_js;
+            }
+            if zstotal > 0.0 {
+                for js in 0..TACTIC_DUST_INSOIL {
+                    zsrel[jnt][js] = zss[js] / zstotal;
+                }
+            }
+        }
+
+        let mut zfrac = [0.0_f64; TACTIC_DUST_ISIZE];
+        let mut ztotv = 0.0_f64;
+        let denom_kok = SQRT_2 * ac.dust_tactic_sigmas_kok.ln();
+        for jn in 0..TACTIC_DUST_ISIZE {
+            let zrwi = (TACTIC_RAEROSIZE_DD[jn] + TACTIC_RAEROSIZE_DD[jn + 1]) * 0.5 * 1.0e6;
+            let arg = (zrwi / ac.dust_tactic_ds_kok).ln() / denom_kok;
+            let r_ratio = zrwi / ac.dust_tactic_lambda_kok;
+            let f = (zrwi / ac.dust_tactic_rcv_kok)
+                * (1.0 + erf_f64(arg))
+                * (-(r_ratio * r_ratio * r_ratio)).exp();
+            zfrac[jn] = f;
+            ztotv += f;
+        }
+        let mut bin_frac = [0.0_f64; 3];
+        if ztotv > 0.0 {
+            for jn in 0..TACTIC_DUST_ISIZE {
+                let norm = zfrac[jn] / ztotv;
+                if norm >= 1.0e-9 {
+                    let zrwi =
+                        (TACTIC_RAEROSIZE_DD[jn] + TACTIC_RAEROSIZE_DD[jn + 1]) * 0.5 * 1.0e6;
+                    for jaer in 0..3 {
+                        if zrwi >= TACTIC_RTRSIZE_DD[jaer] && zrwi < TACTIC_RTRSIZE_DD[jaer + 1] {
+                            bin_frac[jaer] += norm;
+                        }
+                    }
+                }
+            }
+        }
+
+        let feff_denom = (0.35 * (0.001 / ac.dust_tactic_z0sal).powf(0.8)).ln();
+        Self {
+            base_ustarts,
+            zsrel,
+            bin_frac,
+            feff_denom,
+        }
+    }
+}
+
+static DEFAULT_DUST_TACTIC_TABLES: OnceLock<Box<DustTacticTables>> = OnceLock::new();
+
+#[inline]
+fn classify_tactic_soil_textures(zclay: f64, zsand: f64) -> [f64; TACTIC_DUST_INATS] {
+    let zsilt = (1.0 - zclay - zsand).max(0.0);
+    let mut ftex = [0.0_f64; TACTIC_DUST_INATS];
+
+    if zclay >= 0.28 {
+        if zsand >= 0.45 {
+            if zclay >= 0.36 {
+                ftex[8] = 1.0;
+            } else {
+                ftex[5] = 1.0;
+            }
+        } else if zclay >= 0.40 {
+            if zsilt >= 0.40 {
+                ftex[9] = 1.0;
+            } else {
+                ftex[10] = 1.0;
+            }
+        } else if zsand >= 0.20 {
+            ftex[7] = 1.0;
+        } else {
+            ftex[6] = 1.0;
+        }
+    }
+
+    if zsilt >= 0.8 && zclay < 0.12 {
+        ftex[11] = 1.0;
+    } else if zclay < 0.28 {
+        if zsilt >= 0.5 {
+            ftex[3] = 1.0;
+        } else if zclay >= 0.20 {
+            if zsilt >= 0.28 {
+                ftex[4] = 1.0;
+            } else {
+                ftex[5] = 1.0;
+            }
+        }
+    }
+
+    if zsand >= 0.3 * zclay + 0.87 {
+        ftex[0] = 1.0;
+    } else if zsand >= zclay + 0.7 {
+        ftex[1] = 1.0;
+    } else if zsand >= 0.52 && zclay < 0.20 {
+        ftex[2] = 1.0;
+    } else if zsand >= 0.5 - zclay {
+        if zclay < 0.07 {
+            ftex[2] = 1.0;
+        } else if zclay < 0.20 {
+            ftex[4] = 1.0;
+        }
+    }
+
+    ftex
+}
+
 #[allow(clippy::too_many_arguments)]
-fn eval_dust_potential_point<C: ThermoConstSource, A: AerosolConstSource>(
+fn eval_dust_cy49r1_point(
     u_star: f64,
     wind_gust: f64,
     bare_soil_frac: f64,
@@ -1308,8 +1862,8 @@ fn eval_dust_potential_point<C: ThermoConstSource, A: AerosolConstSource>(
     snow_depth: f64,
     z0m: f64,
     rho_air: f64,
-    tc: C,
-    ac: A,
+    g: f64,
+    ac: &AerosolConstants,
 ) -> [f64; 3] {
     if !u_star.is_finite()
         || !wind_gust.is_finite()
@@ -1324,7 +1878,7 @@ fn eval_dust_potential_point<C: ThermoConstSource, A: AerosolConstSource>(
         return [f64::NAN; 3];
     }
     let bare = bare_soil_frac.clamp(0.0, 1.0);
-    let snow_max = ac.dust_snow_max();
+    let snow_max = ac.dust_snow_max;
     if bare <= 0.0 || snow_depth >= snow_max || u_star <= 0.0 {
         return [0.0; 3];
     }
@@ -1333,21 +1887,21 @@ fn eval_dust_potential_point<C: ThermoConstSource, A: AerosolConstSource>(
     let w_prime = 0.14 * clay * clay + 0.17 * clay;
     let excess_w = (soil_moisture.max(0.0) - w_prime).max(0.0);
     let f_wet = if excess_w > 0.0 {
-        (1.0 + ac.dust_clay_moisture_weight() * excess_w.powf(0.68)).sqrt()
+        (1.0 + ac.dust_clay_moisture_weight * excess_w.powf(0.68)).sqrt()
     } else {
         1.0
     };
     let zz0m = z0m.clamp(DUST_Z0S_M, 0.5);
     let f_eff = (1.0 - fast_ln_f64(zz0m / DUST_Z0S_M) / DUST_FEFF_DENOM).clamp(0.001, 1.0);
-    let u_thresh = ac.dust_u_thresh_base() * f_wet / f_eff;
+    let u_thresh = ac.dust_u_thresh_base * f_wet / f_eff;
     let w_eff = wind_gust.max(0.0);
     if w_eff <= u_thresh {
         return [0.0; 3];
     }
     let flux_total = bare
         * snow_factor
-        * ac.dust_c_saltation()
-        * (rho_air / tc.g())
+        * ac.dust_c_saltation
+        * (rho_air / g)
         * u_star
         * (w_eff - u_thresh)
         * w_eff;
@@ -1358,51 +1912,116 @@ fn eval_dust_potential_point<C: ThermoConstSource, A: AerosolConstSource>(
     ]
 }
 
-struct DustPotentialKernel<'a, T> {
-    u_star: &'a [T],
-    wind_gust: &'a [T],
-    bare_soil_frac: &'a [T],
-    clay_frac: &'a [T],
-    soil_moisture: &'a [T],
-    snow_depth: &'a [T],
-    z0m: &'a [T],
-    rho_air: &'a [T],
-    ncol: usize,
-    out: TilePtr<T>,
-}
-
-impl<T: FullposFloat> AerosolDispatch for DustPotentialKernel<'_, T> {
-    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()> {
-        let ncol = self.ncol;
-        let out = self.out;
-        for_each_col_tile(ncol, |start, end| {
-            for j in start..end {
-                let flx = eval_dust_potential_point(
-                    self.u_star[j].to_f64(),
-                    self.wind_gust[j].to_f64(),
-                    self.bare_soil_frac[j].to_f64(),
-                    self.clay_frac[j].to_f64(),
-                    self.soil_moisture[j].to_f64(),
-                    self.snow_depth[j].to_f64(),
-                    self.z0m[j].to_f64(),
-                    self.rho_air[j].to_f64(),
-                    tc,
-                    ac,
-                );
-                unsafe {
-                    out.write_at(j, T::from_f64(flx[0]));
-                    out.write_at(ncol + j, T::from_f64(flx[1]));
-                    out.write_at(2 * ncol + j, T::from_f64(flx[2]));
-                }
-            }
-        });
-        Ok(())
-    }
-}
-
-/// Diagnose 3-bin CY49R1 desert dust surface emission potential `[kg m-2 s-1]` with shape `(3, ncol)`.
 #[allow(clippy::too_many_arguments)]
-pub fn diagnose_dust_emission_potential_batch_with_constants<T: FullposFloat>(
+fn eval_dust_tactic_point(
+    wind_gust: f64,
+    bare_soil_frac: f64,
+    clay_frac: f64,
+    sand_frac: Option<f64>,
+    lsm: Option<f64>,
+    soil_moisture: f64,
+    snow_depth: f64,
+    z0m: f64,
+    rho_air: f64,
+    g: f64,
+    ac: &AerosolConstants,
+    tables: &DustTacticTables,
+) -> [f64; 3] {
+    if !wind_gust.is_finite()
+        || !bare_soil_frac.is_finite()
+        || !clay_frac.is_finite()
+        || sand_frac.is_some_and(|v| !v.is_finite())
+        || lsm.is_some_and(|v| !v.is_finite())
+        || !soil_moisture.is_finite()
+        || !snow_depth.is_finite()
+        || !z0m.is_finite()
+        || !rho_air.is_finite()
+    {
+        return [f64::NAN; 3];
+    }
+
+    let zclay = clay_frac.clamp(0.0, 1.0);
+    let zsand = sand_frac
+        .map(|s| s.clamp(0.0, 1.0))
+        .unwrap_or_else(|| (1.0 - zclay) * 0.5);
+    let plsm = lsm.unwrap_or(1.0);
+    if plsm < ac.dust_tactic_lsm_min
+        || snow_depth != 0.0
+        || bare_soil_frac < ac.dust_tactic_bare_min
+        || soil_moisture > 2.0 * ac.dust_tactic_rwpwp
+    {
+        return [0.0; 3];
+    }
+    if z0m <= 0.0 || rho_air <= 0.0 {
+        return [f64::NAN; 3];
+    }
+
+    let ftex = classify_tactic_soil_textures(zclay, zsand);
+    let zfeff = 1.0 - ((z0m.min(0.5e-4) / ac.dust_tactic_z0sal).ln() / tables.feff_denom);
+    let zswetn = ((soil_moisture - ac.dust_tactic_rwpwp)
+        / (ac.dust_tactic_rwsat - ac.dust_tactic_rwpwp))
+        .clamp(0.001, 1.0);
+    let clay_pct = zclay * 100.0;
+    let zswetn2 = 0.0015 * clay_pct * clay_pct + 0.17 * clay_pct;
+    let zfw = if zswetn <= zswetn2 {
+        1.0
+    } else {
+        (1.0 + 1.21 * (zswetn - zswetn2).powf(0.68)).powf(0.5)
+    };
+
+    let pwind = wind_gust.max(0.0);
+    let zutmin = (15.0 / (100.0 * TACTIC_DUST_RVONKAR * zfeff)) * (10.0 / z0m).ln();
+    let zustar = if pwind >= zutmin {
+        let dw = pwind - zutmin;
+        100.0 * pwind + 0.3 * dw * dw
+    } else {
+        100.0 * pwind
+    };
+    if zustar == 0.0 {
+        return [0.0; 3];
+    }
+
+    let zalphaprop = if clay_pct <= 17.0 {
+        ac.dust_tactic_rcoefdust * 1.0e-6 * 10.0_f64.powf(0.134 * clay_pct - 6.0)
+    } else {
+        ac.dust_tactic_rcoefdust * 1.0e-6 * 10.0_f64.powf(-0.09 * clay_pct - 2.19)
+    };
+
+    let zustar3 = zustar * zustar * zustar;
+    let inv_zustar = 1.0 / zustar;
+    let scale_ustart = (zfw / zfeff) / rho_air.sqrt();
+    let fdp2_const = zalphaprop * 1.0e-5 * rho_air / g;
+
+    let mut total_soil_flux = 0.0_f64;
+    for jnt in 0..TACTIC_DUST_INATS {
+        let w_tex = ftex[jnt];
+        if w_tex == 0.0 {
+            continue;
+        }
+        let mut fsoil = 0.0_f64;
+        for js in 0..TACTIC_DUST_INSOIL {
+            let zustart = tables.base_ustarts[js] * scale_ustart;
+            let zuth = zustart * inv_zustar;
+            let rem = (1.0 - zuth * zuth).max(0.0);
+            if rem > 0.0 {
+                fsoil += tables.zsrel[jnt][js] * zustar3 * rem * (1.0 + zuth);
+            }
+        }
+        total_soil_flux += w_tex * fsoil * fdp2_const;
+    }
+
+    let surf_factor = bare_soil_frac * plsm;
+    [
+        total_soil_flux * tables.bin_frac[0] * surf_factor,
+        total_soil_flux * tables.bin_frac[1] * surf_factor,
+        total_soil_flux * tables.bin_frac[2] * surf_factor,
+    ]
+}
+
+/// Diagnose 3-bin desert dust surface emission `[kg m-2 s-1]` with shape `(3, ncol)`
+/// using the selected [`DustEmissionScheme`] (`Cy49r1` or `Tactic`).
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_dust_emission_potential_batch_with_scheme<T: FullposFloat>(
     u_star: &[T],
     wind_gust: &[T],
     bare_soil_frac: &[T],
@@ -1411,6 +2030,9 @@ pub fn diagnose_dust_emission_potential_batch_with_constants<T: FullposFloat>(
     snow_depth: &[T],
     z0m: &[T],
     rho_air: &[T],
+    sand_frac: Option<&[T]>,
+    lsm: Option<&[T]>,
+    scheme: DustEmissionScheme,
     constants: Option<&ThermodynamicConstants>,
     aerosol_constants: Option<&AerosolConstants>,
 ) -> Result<Vec<T>> {
@@ -1427,8 +2049,92 @@ pub fn diagnose_dust_emission_potential_batch_with_constants<T: FullposFloat>(
         ],
         ncol,
     )?;
+    if let Some(s) = sand_frac {
+        check_lens(&[("sand_frac", s)], ncol)?;
+    }
+    if let Some(m) = lsm {
+        check_lens(&[("lsm", m)], ncol)?;
+    }
+    let (g, ac) = resolve_g_and_aerosol(constants, aerosol_constants)?;
     let mut out = vec![T::ZERO; 3 * ncol];
-    let kernel = DustPotentialKernel {
+    let out_ptr = TilePtr::from_slice(&mut out);
+
+    match scheme {
+        DustEmissionScheme::Cy49r1 => {
+            for_each_col_tile(ncol, |start, end| {
+                for j in start..end {
+                    let flx = eval_dust_cy49r1_point(
+                        u_star[j].to_f64(),
+                        wind_gust[j].to_f64(),
+                        bare_soil_frac[j].to_f64(),
+                        clay_frac[j].to_f64(),
+                        soil_moisture[j].to_f64(),
+                        snow_depth[j].to_f64(),
+                        z0m[j].to_f64(),
+                        rho_air[j].to_f64(),
+                        g,
+                        &ac.c,
+                    );
+                    unsafe {
+                        out_ptr.write_at(j, T::from_f64(flx[0]));
+                        out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
+                        out_ptr.write_at(2 * ncol + j, T::from_f64(flx[2]));
+                    }
+                }
+            });
+        }
+        DustEmissionScheme::Tactic => {
+            let owned_tables;
+            let tables: &DustTacticTables = if g == RG && ac.c.is_default() {
+                DEFAULT_DUST_TACTIC_TABLES
+                    .get_or_init(|| Box::new(DustTacticTables::new(RG, &DEFAULT_AEROSOL_CONSTANTS)))
+            } else {
+                owned_tables = Box::new(DustTacticTables::new(g, &ac.c));
+                &owned_tables
+            };
+            for_each_col_tile(ncol, |start, end| {
+                for j in start..end {
+                    let flx = eval_dust_tactic_point(
+                        wind_gust[j].to_f64(),
+                        bare_soil_frac[j].to_f64(),
+                        clay_frac[j].to_f64(),
+                        sand_frac.map(|s| s[j].to_f64()),
+                        lsm.map(|m| m[j].to_f64()),
+                        soil_moisture[j].to_f64(),
+                        snow_depth[j].to_f64(),
+                        z0m[j].to_f64(),
+                        rho_air[j].to_f64(),
+                        g,
+                        &ac.c,
+                        tables,
+                    );
+                    unsafe {
+                        out_ptr.write_at(j, T::from_f64(flx[0]));
+                        out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
+                        out_ptr.write_at(2 * ncol + j, T::from_f64(flx[2]));
+                    }
+                }
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Diagnose 3-bin CY49R1 desert dust surface emission potential `[kg m-2 s-1]` with shape `(3, ncol)`.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_dust_emission_potential_batch_with_constants<T: FullposFloat>(
+    u_star: &[T],
+    wind_gust: &[T],
+    bare_soil_frac: &[T],
+    clay_frac: &[T],
+    soil_moisture: &[T],
+    snow_depth: &[T],
+    z0m: &[T],
+    rho_air: &[T],
+    constants: Option<&ThermodynamicConstants>,
+    aerosol_constants: Option<&AerosolConstants>,
+) -> Result<Vec<T>> {
+    diagnose_dust_emission_potential_batch_with_scheme(
         u_star,
         wind_gust,
         bare_soil_frac,
@@ -1437,11 +2143,12 @@ pub fn diagnose_dust_emission_potential_batch_with_constants<T: FullposFloat>(
         snow_depth,
         z0m,
         rho_air,
-        ncol,
-        out: TilePtr::from_slice(&mut out),
-    };
-    dispatch_aerosol(constants, aerosol_constants, kernel)?;
-    Ok(out)
+        None,
+        None,
+        DustEmissionScheme::Cy49r1,
+        constants,
+        aerosol_constants,
+    )
 }
 
 /// Diagnose 3-bin CY49R1 desert dust surface emission potential `[kg m-2 s-1]` with default constants.
