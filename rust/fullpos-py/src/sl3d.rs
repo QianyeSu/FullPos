@@ -1089,7 +1089,7 @@ define_sl3d_interp_fn! {
         }
         let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
         dispatch_f32_f64!(
-            is_f32_ndarray(py, &fields[0]),
+            fields.iter().all(|f| is_f32_ndarray(py, f)),
             sl3d_pressure_many_typed,
             (py, &fields, batched, levels_b.as_slice(), &tgt, out)
         )
@@ -1184,7 +1184,7 @@ define_sl3d_interp_fn! {
         let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
         let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
         dispatch_f32_f64!(
-            is_f32_ndarray(py, &fields[0]),
+            fields.iter().all(|f| is_f32_ndarray(py, f)),
             sl3d_hybrid_many_typed,
             (
                 py,

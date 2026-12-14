@@ -2476,8 +2476,42 @@ impl StreamingColumnTracerAccumulator {
                     "delp-mode StreamingColumnTracerAccumulator requires delp_chunk".to_string(),
                 ));
             }
-            (TracerCoord::Delp, Some(dp)) => check_len_and_finite(dp, expected, "delp_chunk")?,
-            _ => {}
+            (TracerCoord::Delp, Some(dp)) => {
+                check_len_and_finite(dp, expected, "delp_chunk")?;
+                for j in 0..self.ncol {
+                    let dp_col = &dp[j * chunk_nlev..(j + 1) * chunk_nlev];
+                    for (lk, &v) in dp_col.iter().enumerate() {
+                        let d = v.to_f64();
+                        if !d.is_finite() || d < 0.0 {
+                            return Err(FullposError::NumericalError(format!(
+                                "StreamingColumnTracerAccumulator: invalid dp at level {}: {d}",
+                                k_start + lk
+                            )));
+                        }
+                    }
+                }
+            }
+            (TracerCoord::Hybrid { ak, bk, ps }, None) => {
+                for &p_s in ps {
+                    let mut p_prev = ak[k_start] + bk[k_start] * p_s;
+                    for lk in 0..chunk_nlev {
+                        let kg = k_start + lk;
+                        let p_next = if kg + 1 == self.nlev {
+                            p_s
+                        } else {
+                            ak[kg + 1] + bk[kg + 1] * p_s
+                        };
+                        let d = p_next - p_prev;
+                        if !d.is_finite() || d < 0.0 {
+                            return Err(FullposError::NumericalError(format!(
+                                "StreamingColumnTracerAccumulator: invalid dp at level {}: {d}",
+                                kg
+                            )));
+                        }
+                        p_prev = p_next;
+                    }
+                }
+            }
         }
 
         let include_top = emit_pwch && k_start == 0;

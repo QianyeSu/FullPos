@@ -329,7 +329,17 @@ fn diagnose_freezing_level<'py>(
     let tc_opt = extract_constants(py, constants)?;
     let c_mode = parse_crossing_mode(crossing_mode)?;
     let s_mode = parse_subfreezing_mode(subfreezing_mode)?;
-    let use_f32 = is_f32_ndarray(py, temperature);
+    let use_f32 = [
+        Some(temperature),
+        pressure,
+        geopotential_height,
+        specific_humidity,
+        surface_pressure,
+        z_sfc,
+    ]
+    .into_iter()
+    .flatten()
+    .all(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: FfiFloat>(
@@ -518,7 +528,23 @@ fn diagnose_wind_gust<'py>(
         )));
     }
     let tc_opt = extract_constants(py, constants)?;
-    let use_f32 = is_f32_ndarray(py, u10);
+    let use_f32 = [
+        Some(u10),
+        v10,
+        u_star,
+        roughness_length,
+        obukhov_length,
+        t2m,
+        t_skin,
+        u850,
+        v850,
+        u950,
+        v950,
+        convective_precip,
+    ]
+    .into_iter()
+    .flatten()
+    .all(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: FfiFloat>(
@@ -663,7 +689,17 @@ fn diagnose_precipitation_type<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
     let ptype_thresholds = ptype_thresholds_from_opt(py, thresholds)?;
-    let use_f32 = is_f32_ndarray(py, temperature);
+    let use_f32 = [
+        Some(temperature),
+        pressure,
+        specific_humidity,
+        surface_pressure,
+        t_sfc,
+        precip,
+    ]
+    .into_iter()
+    .flatten()
+    .all(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: FfiFloat>(
@@ -814,8 +850,18 @@ fn diagnose_cloud_base<'py>(
     Option<Bound<'py, PyAny>>,
 )> {
     let tc_opt = extract_constants(py, constants)?;
-    let use_f32 = is_f32_ndarray(py, cloud_cover);
-
+    let use_f32 = [
+        Some(cloud_cover),
+        pressure,
+        height,
+        temperature,
+        specific_humidity,
+        surface_pressure,
+        z_sfc,
+    ]
+    .into_iter()
+    .flatten()
+    .all(|o| is_f32_ndarray(py, o));
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,

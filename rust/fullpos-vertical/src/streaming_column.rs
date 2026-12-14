@@ -607,13 +607,18 @@ impl StreamingColumnIntegralAccumulator {
                 u_chunk.is_some()
             )));
         }
+        if self.levels_accumulated > 0 && phi_chunk.is_some() != self.has_explicit_phi {
+            return Err(FullposError::InvalidArgument(
+                "cannot mix explicit phi chunks and hydrostatic (phi=None) chunks in StreamingColumnIntegralAccumulator"
+                    .to_string(),
+            ));
+        }
         let mut checks = vec![("t", t_chunk.len())];
         if let Some(qs) = q_chunk {
             checks.push(("q", qs.len()));
         }
         if let Some(ps) = phi_chunk {
             checks.push(("phi", ps.len()));
-            self.has_explicit_phi = true;
         }
         if let Some(us) = u_chunk {
             checks.push(("u", us.len()));
@@ -1187,6 +1192,7 @@ impl StreamingColumnIntegralAccumulator {
                     ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
                 }
             }
+            self.has_explicit_phi = phi_chunk.is_some();
             self.levels_accumulated += chunk_levels;
             return Ok(());
         }
@@ -1394,6 +1400,7 @@ impl StreamingColumnIntegralAccumulator {
                 ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
             }
         }
+        self.has_explicit_phi = phi_chunk.is_some();
         self.levels_accumulated += chunk_levels;
         Ok(())
     }

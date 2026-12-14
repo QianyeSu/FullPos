@@ -15,7 +15,7 @@ use fullpos_vertical::ocean::{
     IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode, StridedLayout,
     SurfaceLayout,
 };
-use numpy::Element;
+use numpy::{Element, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -24,6 +24,10 @@ use crate::ffi::{
     normalize_axis, BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
+
+fn is_1d_ndarray(obj: &Bound<'_, PyAny>) -> bool {
+    obj.cast::<PyUntypedArray>().is_ok_and(|a| a.ndim() == 1)
+}
 
 fn parse_eos(eos: &str) -> PyResult<OceanEos> {
     match eos.trim().to_ascii_lowercase().as_str() {
@@ -279,7 +283,10 @@ fn ocean_vertical_interp_depth<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let depth_method = parse_depth_method(method)?;
     let extrap_mode = parse_extrapolate(extrapolate)?;
-    let use_f32 = is_f32_ndarray(py, values);
+    let use_f32 = is_f32_ndarray(py, values)
+        && (is_1d_ndarray(src_z) || is_f32_ndarray(py, src_z))
+        && (is_1d_ndarray(dst_z) || is_f32_ndarray(py, dst_z))
+        && bottom_depth.is_none_or(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: FfiFloat>(
@@ -358,7 +365,10 @@ fn ocean_conservative_remap_depth<'py>(
     bottom_depth: Option<&Bound<'py, PyAny>>,
     positive_down: Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let use_f32 = is_f32_ndarray(py, values);
+    let use_f32 = is_f32_ndarray(py, values)
+        && (is_1d_ndarray(src_edges) || is_f32_ndarray(py, src_edges))
+        && (is_1d_ndarray(dst_edges) || is_f32_ndarray(py, dst_edges))
+        && bottom_depth.is_none_or(|o| is_f32_ndarray(py, o));
 
     fn run_typed<'py, T: FfiFloat>(
         py: Python<'py>,
@@ -451,7 +461,10 @@ fn ocean_vertical_interp_sigma<'py>(
         other => (parse_depth_method(other)?, false),
     };
     let extrap_mode = parse_extrapolate(extrapolate)?;
-    let use_f32 = is_f32_ndarray(py, values);
+    let use_f32 = is_f32_ndarray(py, values)
+        && (is_1d_ndarray(src_z) || is_f32_ndarray(py, src_z))
+        && is_f32_ndarray(py, bathymetry)
+        && ssh.is_none_or(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: FfiFloat>(
@@ -569,7 +582,9 @@ fn ocean_vertical_interp_isopycnal<'py>(
     let depth_method = parse_depth_method(method)?;
     let inv_mode = parse_inversion_mode(inversion_mode)?;
     let extrap_mode = parse_extrapolate(extrapolate)?;
-    let use_f32 = is_f32_ndarray(py, values) && is_f32_ndarray(py, density);
+    let use_f32 = is_f32_ndarray(py, values)
+        && is_f32_ndarray(py, density)
+        && (is_1d_ndarray(target_sigma) || is_f32_ndarray(py, target_sigma));
 
     #[allow(clippy::too_many_arguments)]
     fn run_typed<'py, T: FfiFloat>(

@@ -663,6 +663,30 @@ pub(crate) fn ppltw_nlextrap(stz: &[f64]) -> usize {
     nlextrap
 }
 
+/// Find per-column `(ilevtop, nlextrap)` from geopotential `pgeo_col` when ICAO `STZ` is absent.
+#[inline]
+fn ppltw_col_bounds<T: FullposFloat>(pgeo_col: &[T], rg: f64) -> (usize, usize) {
+    const HEXTRAP: f64 = 150.0;
+    let nlev = pgeo_col.len();
+    let mut ilevtop = 0usize;
+    for (jlev, &g) in pgeo_col.iter().enumerate().skip(1) {
+        if g.to_f64() / rg < RZTROP {
+            ilevtop = jlev - 1;
+            break;
+        }
+    }
+    let mut nlextrap = nlev - 1;
+    let mut zmin = 1.0e12_f64;
+    for k in (0..nlev).rev() {
+        let dz = (pgeo_col[k].to_f64() / rg - HEXTRAP).abs();
+        if dz < zmin {
+            nlextrap = k;
+        }
+        zmin = zmin.min(dz);
+    }
+    (ilevtop, nlextrap)
+}
+
 /// Compute geopotential of a target temperature/wet-bulb temperature (`PPLTW`, CY49R1).
 ///
 /// Implements the CY49R1 single-precision-safe guard `ZSECUR = T::EPSILON * 1000`
@@ -717,20 +741,17 @@ fn ppltw_impl<T: FullposFloat, C: ThermoConstSource>(
     }
 
     let rg = tc.g();
-    // Standard altitude profile STZ (SUSTA: STPHI / RG) and near-surface NLEXTRAP (HEXTRAP = 150 m).
-    let stz: Vec<f64> = (0..nlev).map(|k| pgeo[k].to_f64() / rg).collect();
-    let ilevtop = ppltw_ilevtop(&stz);
-    let nlextrap = ppltw_nlextrap(&stz);
-
     let mut out = vec![T::ZERO; ncol];
     if should_parallelize(total) {
         out.par_iter_mut().enumerate().for_each(|(j, dst)| {
             let r = j * nlev..(j + 1) * nlev;
+            let (ilevtop, nlextrap) = ppltw_col_bounds(&pgeo[r.clone()], rg);
             *dst = ppltw_col_with_tc(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp, tc);
         });
     } else {
         for (j, dst) in out.iter_mut().enumerate() {
             let r = j * nlev..(j + 1) * nlev;
+            let (ilevtop, nlextrap) = ppltw_col_bounds(&pgeo[r.clone()], rg);
             *dst = ppltw_col_with_tc(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp, tc);
         }
     }

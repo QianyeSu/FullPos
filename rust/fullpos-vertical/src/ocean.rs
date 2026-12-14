@@ -789,12 +789,20 @@ impl DepthColScratch {
     }
 }
 
+/// Check whether `h` represents a land/dry bathymetry mask (`NaN`, `0.0`, or `< 0.0` on
+/// positive-downward grids).
+#[inline(always)]
+pub(crate) fn is_land_bathymetry(h: f64, positive_down: bool) -> bool {
+    !h.is_finite() || h == 0.0 || (positive_down && h < 0.0)
+}
+
 /// Check whether `z_val` lies strictly below the seafloor `bottom_depth` (accounting for
-/// coordinate sign: positive-downward `z > H` or positive-upward `z < -|H|`).
+/// coordinate sign: positive-downward `z > H` or positive-upward `z < -|H|`, with 4-ULP guard).
 #[inline]
 pub(crate) fn is_below_seafloor(z_val: f64, bottom_depth: f64, positive_down: bool) -> bool {
     if positive_down {
-        z_val > bottom_depth
+        let tol = 4.0 * f64::EPSILON * bottom_depth.abs();
+        z_val > bottom_depth + tol
     } else {
         // Accept both positive depth H (> 0 -> seafloor at -H) and negative elevation (-H)
         let floor_z = if bottom_depth > 0.0 {
@@ -802,7 +810,8 @@ pub(crate) fn is_below_seafloor(z_val: f64, bottom_depth: f64, positive_down: bo
         } else {
             bottom_depth
         };
-        z_val < floor_z
+        let tol = 4.0 * f64::EPSILON * floor_z.abs();
+        z_val < floor_z - tol
     }
 }
 
@@ -824,10 +833,8 @@ fn interp_depth_column(
     let nlev = src_z.len();
     let nout = dst_z.len();
 
-    // If an explicit bathymetry mask marks land (`NaN` or non-positive depth on downward grids),
-    // short-circuit immediately to all `NaN`.
     if let Some(h) = bottom_depth {
-        if !h.is_finite() || (positive_down && h <= 0.0) {
+        if is_land_bathymetry(h, positive_down) {
             out.fill(f64::NAN);
             return Ok(());
         }
@@ -1364,7 +1371,7 @@ fn conservative_remap_column(
     let nout = out.len();
 
     if let Some(h) = bottom_depth {
-        if !h.is_finite() || (positive_down && h <= 0.0) {
+        if is_land_bathymetry(h, positive_down) {
             out.fill(f64::NAN);
             return Ok(());
         }
@@ -1824,7 +1831,10 @@ fn fill_sigma_depth_col(
         None => {
             let depth_total = zeta + h;
             for k in 0..ns {
-                let z_up = zeta + depth_total * s_up[k];
+                let mut z_up = zeta + depth_total * s_up[k];
+                if s_up[k] <= -1.0 {
+                    z_up = z_up.max(-h);
+                }
                 dst[k] = sign * z_up;
             }
         }
@@ -1833,7 +1843,10 @@ fn fill_sigma_depth_col(
                 let inv_h = 1.0 / h;
                 for k in 0..ns {
                     let z0 = hc * s_up[k] + (h - hc) * cs[k];
-                    let z_up = z0 + zeta * (1.0 + z0 * inv_h);
+                    let mut z_up = z0 + zeta * (1.0 + z0 * inv_h);
+                    if s_up[k] <= -1.0 && cs[k] <= -1.0 {
+                        z_up = z_up.max(-h);
+                    }
                     dst[k] = sign * z_up;
                 }
             } else {
@@ -1841,7 +1854,10 @@ fn fill_sigma_depth_col(
                 let depth_total = zeta + h;
                 for k in 0..ns {
                     let s_stretch = (hc * s_up[k] + h * cs[k]) * inv_hc_h;
-                    let z_up = zeta + depth_total * s_stretch;
+                    let mut z_up = zeta + depth_total * s_stretch;
+                    if s_up[k] <= -1.0 && cs[k] <= -1.0 {
+                        z_up = z_up.max(-h);
+                    }
                     dst[k] = sign * z_up;
                 }
             }
