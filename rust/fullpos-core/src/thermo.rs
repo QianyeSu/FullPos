@@ -17,12 +17,38 @@ const RTWAT: f64 = RTT;
 const RTICE: f64 = RTT - 23.0;
 const RTWAT_RTICE_R: f64 = 1.0 / (RTWAT - RTICE);
 
+/// Clamp `x` from below at `lo` while strictly propagating `NaN` (unlike `f64::max`).
+#[inline(always)]
+fn clamp_min_nan(x: f64, lo: f64) -> f64 {
+    if x <= lo {
+        lo
+    } else {
+        x
+    }
+}
+
+/// Clamp `x` from above at `hi` while strictly propagating `NaN` (unlike `f64::min`).
+#[inline(always)]
+fn clamp_max_nan(x: f64, hi: f64) -> f64 {
+    if x >= hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[inline(always)]
+fn foealfa_fraction(temperature: f64, rtwat: f64, inv_span: f64) -> f64 {
+    let rtice = rtwat - 23.0;
+    let clamped = clamp_min_nan(clamp_max_nan(temperature, rtwat), rtice);
+    let x = (clamped - rtice) * inv_span;
+    clamp_max_nan(x * x, 1.0)
+}
+
 /// Compute ECMWF liquid-phase fraction `FOEALFA(T)` parameterized by triple-point `rtwat`.
 #[inline]
 pub fn foealfa_with_tref(temperature: f64, rtwat: f64) -> f64 {
-    let rtice = rtwat - 23.0;
-    let x = (temperature.clamp(rtice, rtwat) - rtice) * RTWAT_RTICE_R;
-    (x * x).min(1.0)
+    foealfa_fraction(temperature, rtwat, RTWAT_RTICE_R)
 }
 
 /// ECMWF liquid-phase fraction `FOEALFA(T)` (`fcttre.func.h`, `RTWAT = RTT`, `RTICE = RTT - 23 K`).
@@ -50,13 +76,11 @@ pub fn saturation_vapor_pressure_scaled(
     const R4LES: f64 = 32.19;
     const R3IES: f64 = 22.587;
     const R4IES: f64 = -0.7;
-    let t = temperature.max(R4LES + 1.0);
+    let t = clamp_min_nan(temperature, R4LES + 1.0);
     if water_only {
         return scale * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES));
     }
-    let rtice = t_ref - 23.0;
-    let x = (t.clamp(rtice, t_ref) - rtice) * (1.0 / 23.0);
-    let alpha = (x * x).min(1.0);
+    let alpha = foealfa_fraction(t, t_ref, 1.0 / 23.0);
     if alpha >= 1.0 {
         scale * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES))
     } else if alpha <= 0.0 {
@@ -124,11 +148,16 @@ pub fn ln_foew_from_lnt_with_constants(
 }
 
 #[inline(always)]
-pub fn ln_foew_from_lnt_with_tc(t: f64, ln_t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
-    let t_safe = t.max(1.0);
+fn ln_foew_safe(t_safe: f64, ln_t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
     (thermo.ralpw() + delta * thermo.ralpd())
         - (thermo.rbetw() + delta * thermo.rbetd()) / t_safe
         - (thermo.rgamw() + delta * thermo.rgamd()) * ln_t
+}
+
+#[inline(always)]
+pub fn ln_foew_from_lnt_with_tc(t: f64, ln_t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
+    let t_safe = clamp_min_nan(t, 1.0);
+    ln_foew_safe(t_safe, ln_t, delta, thermo)
 }
 
 /// Saturation vapour pressure over liquid water (`delta = 0`) or ice (`delta = 1`) [Pa]
@@ -148,16 +177,16 @@ pub fn foew_with_constants(t: f64, delta: f64, constants: &ThermodynamicConstant
 
 #[inline(always)]
 pub fn foew_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
-    let t_safe = t.max(1.0);
-    ln_foew_from_lnt_with_tc(t_safe, t_safe.ln(), delta, thermo).exp()
+    let t_safe = clamp_min_nan(t, 1.0);
+    ln_foew_safe(t_safe, t_safe.ln(), delta, thermo).exp()
 }
 
 /// Inlineable `<= 2 ULP` `FOEW(t, delta)` using [`fast_ln_f64`] and [`fast_exp_f64`] (zero `libm` calls).
 #[inline(always)]
 pub fn fast_foew_f64_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
-    let t_safe = t.max(1.0);
+    let t_safe = clamp_min_nan(t, 1.0);
     let ln_t = fast_ln_f64(t_safe);
-    fast_exp_f64(ln_foew_from_lnt_with_tc(t_safe, ln_t, delta, thermo))
+    fast_exp_f64(ln_foew_safe(t_safe, ln_t, delta, thermo))
 }
 
 /// Inlineable `<= 2 ULP` `FOEW(t, delta)` using default CY49R1 `YOMCST` constants.
@@ -172,17 +201,30 @@ pub fn fast_foew_f64(t: f64, delta: f64) -> f64 {
 pub fn fast_foew_f64x4_with_tc(t: [f64; 4], delta: [f64; 4], thermo: &CustomThermo) -> [f64; 4] {
     let mut t_safe = [0.0_f64; 4];
     for i in 0..4 {
-        t_safe[i] = t[i].max(1.0);
+        t_safe[i] = clamp_min_nan(t[i], 1.0);
     }
     let ln_t = fast_ln_f64x4(t_safe);
     let mut arg = [0.0_f64; 4];
     for i in 0..4 {
-        let d = delta[i];
-        arg[i] = (thermo.ralpw() + d * thermo.ralpd())
-            - (thermo.rbetw() + d * thermo.rbetd()) / t_safe[i]
-            - (thermo.rgamw() + d * thermo.rgamd()) * ln_t[i];
+        arg[i] = ln_foew_safe(t_safe[i], ln_t[i], delta[i], thermo);
     }
     fast_exp_f64x4(arg)
+}
+
+#[inline(always)]
+fn foew_arg_and_dlew<C: ThermoConstSource>(
+    t_safe: f64,
+    ln_t: f64,
+    delta: f64,
+    thermo: C,
+) -> (f64, f64) {
+    let inv_t = 1.0 / t_safe;
+    let b = thermo.rbetw() + delta * thermo.rbetd();
+    let g = thermo.rgamw() + delta * thermo.rgamd();
+    let b_inv_t = b * inv_t;
+    let arg = (thermo.ralpw() + delta * thermo.ralpd()) - b_inv_t - g * ln_t;
+    let dlew = (b_inv_t - g) * inv_t;
+    (arg, dlew)
 }
 
 /// Fused inline `FOEW(t, delta)` and `FODLEW(t, delta)` using fast `ln`/`exp` (`<= 2 ULP`).
@@ -192,15 +234,10 @@ pub fn fast_foew_and_fodlew_f64_with_tc<C: ThermoConstSource>(
     delta: f64,
     thermo: C,
 ) -> (f64, f64) {
-    let t_safe = t.max(1.0);
-    let inv_t = 1.0 / t_safe;
+    let t_safe = clamp_min_nan(t, 1.0);
     let ln_t = fast_ln_f64(t_safe);
-    let b = thermo.rbetw() + delta * thermo.rbetd();
-    let g = thermo.rgamw() + delta * thermo.rgamd();
-    let b_inv_t = b * inv_t;
-    let ew = fast_exp_f64((thermo.ralpw() + delta * thermo.ralpd()) - b_inv_t - g * ln_t);
-    let dlew = (b_inv_t - g) * inv_t;
-    (ew, dlew)
+    let (arg, dlew) = foew_arg_and_dlew(t_safe, ln_t, delta, thermo);
+    (fast_exp_f64(arg), dlew)
 }
 
 /// Fused 4-lane lockstep `(FOEW, FODLEW)` for the saturated moist-ascent Newton loop:
@@ -213,19 +250,15 @@ pub fn fast_foew_and_fodlew_f64x4_with_tc(
 ) -> ([f64; 4], [f64; 4]) {
     let mut t_safe = [0.0_f64; 4];
     for i in 0..4 {
-        t_safe[i] = t[i].max(1.0);
+        t_safe[i] = clamp_min_nan(t[i], 1.0);
     }
     let ln_t = fast_ln_f64x4(t_safe);
     let mut arg = [0.0_f64; 4];
     let mut dlew = [0.0_f64; 4];
     for i in 0..4 {
-        let d = delta[i];
-        let inv_t = 1.0 / t_safe[i];
-        let b = thermo.rbetw() + d * thermo.rbetd();
-        let g = thermo.rgamw() + d * thermo.rgamd();
-        let b_inv_t = b * inv_t;
-        arg[i] = (thermo.ralpw() + d * thermo.ralpd()) - b_inv_t - g * ln_t[i];
-        dlew[i] = (b_inv_t - g) * inv_t;
+        let (a, d) = foew_arg_and_dlew(t_safe[i], ln_t[i], delta[i], *thermo);
+        arg[i] = a;
+        dlew[i] = d;
     }
     (fast_exp_f64x4(arg), dlew)
 }
@@ -250,7 +283,7 @@ pub fn fodlew_with_constants(
 
 #[inline(always)]
 pub fn fodlew_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
-    let t_safe = t.max(1.0);
+    let t_safe = clamp_min_nan(t, 1.0);
     ((thermo.rbetw() + delta * thermo.rbetd()) - (thermo.rgamw() + delta * thermo.rgamd()) * t_safe)
         / (t_safe * t_safe)
 }
@@ -258,7 +291,7 @@ pub fn fodlew_with_tc(t: f64, delta: f64, thermo: &CustomThermo) -> f64 {
 /// Saturation specific humidity from `pesp = es / p` (`fcttrm.func.h::FOQS`).
 #[inline(always)]
 pub fn foqs_with_tc<C: ThermoConstSource>(pesp: f64, thermo: C) -> f64 {
-    pesp / (1.0 + thermo.retv() * (1.0 - pesp).max(0.0))
+    pesp / (1.0 + thermo.retv() * clamp_min_nan(1.0 - pesp, 0.0))
 }
 
 /// Saturation specific humidity from `pesp = es / p` (`fcttrm.func.h::FOQS`).
@@ -370,4 +403,138 @@ pub fn troplev_stability_col(
         }
     }
     kltrop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(got: f64, expected: f64, label: &str) {
+        let tol = 1.0e-12 + 1.0e-11 * expected.abs();
+        assert!(
+            (got - expected).abs() <= tol,
+            "{label}: got={got:.17e}, expected={expected:.17e}, diff={:.3e} > tol={tol:.3e}",
+            (got - expected).abs()
+        );
+    }
+
+    #[test]
+    fn test_thermo_nan_propagation() {
+        let tc = default_custom_thermo();
+        let nan = f64::NAN;
+
+        assert!(foealfa(nan).is_nan());
+        assert!(foealfa_with_tref(nan, RTT).is_nan());
+        assert!(foealfa_with_tref(260.0, nan).is_nan());
+
+        assert!(saturation_vapor_pressure(nan, false).is_nan());
+        assert!(saturation_vapor_pressure(nan, true).is_nan());
+        assert!(saturation_vapor_pressure_scaled(nan, RTT, ES_TRIPLE_POINT, false).is_nan());
+        assert!(saturation_vapor_pressure_scaled(nan, RTT, ES_TRIPLE_POINT, true).is_nan());
+        assert!(saturation_vapor_pressure_scaled(280.0, nan, ES_TRIPLE_POINT, false).is_nan());
+        assert!(saturation_vapor_pressure_scaled(280.0, RTT, nan, true).is_nan());
+
+        assert!(ln_foew_from_lnt(nan, 5.0, 0.0).is_nan());
+        assert!(ln_foew_from_lnt_with_tc(nan, 5.0, 1.0, &tc).is_nan());
+        assert!(ln_foew_from_lnt_with_tc(280.0, nan, 0.0, &tc).is_nan());
+        assert!(ln_foew_from_lnt_with_tc(280.0, 5.6, nan, &tc).is_nan());
+
+        assert!(foew(nan, 0.0).is_nan());
+        assert!(foew(nan, 1.0).is_nan());
+        assert!(foew_with_tc(nan, 0.0, &tc).is_nan());
+        assert!(foew_with_tc(280.0, nan, &tc).is_nan());
+
+        assert!(fast_foew_f64(nan, 0.0).is_nan());
+        assert!(fast_foew_f64_with_tc(nan, 1.0, &tc).is_nan());
+        assert!(fast_foew_f64_with_tc(280.0, nan, &tc).is_nan());
+
+        assert!(fodlew(nan, 0.0).is_nan());
+        assert!(fodlew_with_tc(nan, 1.0, &tc).is_nan());
+        assert!(fodlew_with_tc(280.0, nan, &tc).is_nan());
+
+        let (ew_s, dlew_s) = fast_foew_and_fodlew_f64_with_tc(nan, 0.0, tc);
+        assert!(ew_s.is_nan() && dlew_s.is_nan());
+        let (ew_sd, dlew_sd) = fast_foew_and_fodlew_f64_with_tc(280.0, nan, tc);
+        assert!(ew_sd.is_nan() && dlew_sd.is_nan());
+
+        assert!(foqs(nan).is_nan());
+        assert!(foqs_with_tc(nan, tc).is_nan());
+
+        let t4 = [nan, 1.0, 5.0, 288.15];
+        let d4 = [0.0, 1.0, 1.0, 0.0];
+        let ew4 = fast_foew_f64x4_with_tc(t4, d4, &tc);
+        assert!(ew4[0].is_nan());
+        assert_eq!(ew4[1], 0.0);
+        assert_eq!(ew4[2], 0.0);
+        assert_close(ew4[3], foew_with_tc(288.15, 0.0, &tc), "ew4[3]");
+
+        let (ew4_f, dlew4_f) = fast_foew_and_fodlew_f64x4_with_tc(t4, d4, &tc);
+        assert!(ew4_f[0].is_nan() && dlew4_f[0].is_nan());
+        assert_eq!(ew4_f[1], 0.0);
+        assert_eq!(ew4_f[2], 0.0);
+        assert_close(ew4_f[3], foew_with_tc(288.15, 0.0, &tc), "ew4_f[3]");
+        assert_close(dlew4_f[3], fodlew_with_tc(288.15, 0.0, &tc), "dlew4_f[3]");
+    }
+
+    #[test]
+    fn test_thermo_openifs_cy49r1_finite_parity() {
+        let tc = default_custom_thermo();
+        const R3LES: f64 = 17.502;
+        const R4LES: f64 = 32.19;
+        const R3IES: f64 = 22.587;
+        const R4IES: f64 = -0.7;
+
+        let temps: [f64; 13] = [
+            1.0, 5.0, 33.19, 180.0, 220.0, 250.16, 255.0, 263.16, 273.15, 273.16, 288.15, 310.0,
+            340.0,
+        ];
+        for &t in &temps {
+            let x = ((t.clamp(RTT - 23.0, RTT) - (RTT - 23.0)) / 23.0).min(1.0);
+            let expected_alpha = (x * x).min(1.0);
+            assert_close(foealfa(t), expected_alpha, &format!("foealfa({t})"));
+
+            let t_es = t.max(R4LES + 1.0);
+            let ew_ref = ES_TRIPLE_POINT * (R3LES * (t_es - RTT) / (t_es - R4LES)).exp();
+            let ei_ref = ES_TRIPLE_POINT * (R3IES * (t_es - RTT) / (t_es - R4IES)).exp();
+            let es_mixed_ref = expected_alpha * ew_ref + (1.0 - expected_alpha) * ei_ref;
+            assert_close(
+                saturation_vapor_pressure(t, true),
+                ew_ref,
+                &format!("es_water({t})"),
+            );
+            assert_close(
+                saturation_vapor_pressure(t, false),
+                es_mixed_ref,
+                &format!("es_mixed({t})"),
+            );
+
+            for delta in [0.0, 1.0] {
+                let ref_foew = foew_with_tc(t, delta, &tc);
+                let ref_fodlew = fodlew_with_tc(t, delta, &tc);
+                assert_close(
+                    fast_foew_f64_with_tc(t, delta, &tc),
+                    ref_foew,
+                    &format!("fast_foew({t}, {delta})"),
+                );
+                let (ew_pair, dlew_pair) = fast_foew_and_fodlew_f64_with_tc(t, delta, tc);
+                assert_close(ew_pair, ref_foew, &format!("fused_ew({t}, {delta})"));
+                assert_close(dlew_pair, ref_fodlew, &format!("fused_dlew({t}, {delta})"));
+            }
+        }
+
+        // 4-lane parity against scalar
+        let t4 = [210.0, 255.0, 273.16, 305.0];
+        let d4 = [1.0, 1.0, 0.0, 0.0];
+        let ew4 = fast_foew_f64x4_with_tc(t4, d4, &tc);
+        let (ew4_f, dlew4_f) = fast_foew_and_fodlew_f64x4_with_tc(t4, d4, &tc);
+        for i in 0..4 {
+            assert_close(ew4[i], foew_with_tc(t4[i], d4[i], &tc), "x4 ew");
+            assert_close(ew4_f[i], foew_with_tc(t4[i], d4[i], &tc), "x4 fused ew");
+            assert_close(
+                dlew4_f[i],
+                fodlew_with_tc(t4[i], d4[i], &tc),
+                "x4 fused dlew",
+            );
+        }
+    }
 }
