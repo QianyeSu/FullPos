@@ -1300,6 +1300,47 @@ struct ColP1dFastCtx<'a> {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_scalar_p1d_exact(
+    values: FloatSlice<'_>,
+    weights: &[f64],
+    nlev: usize,
+    n_inner: usize,
+    o: usize,
+    col_start: usize,
+    lj: usize,
+    k_start: usize,
+    k_end: usize,
+    skipna: bool,
+) -> f64 {
+    let mut s2 = 0.0_f64;
+    let mut any = false;
+    let mut any_pos = false;
+    let col_base = if n_inner == 1 {
+        (col_start + lj) * nlev
+    } else {
+        o * nlev * n_inner + col_start + lj
+    };
+    for (k, &wk) in weights.iter().enumerate().take(k_end).skip(k_start) {
+        if wk > 0.0 {
+            any_pos = true;
+            let v = values.get_f64(col_base + k * n_inner);
+            if v.is_finite() {
+                s2 += v * wk;
+                any = true;
+            } else if !skipna {
+                return f64::NAN;
+            }
+        }
+    }
+    if skipna && any_pos && !any {
+        f64::NAN
+    } else {
+        s2
+    }
+}
+
+#[inline(never)]
 fn run_col_p1d_fast_1d_tile(
     ctx: &ColP1dFastCtx<'_>,
     sc: &mut IntegralScratch,
@@ -1315,19 +1356,19 @@ fn run_col_p1d_fast_1d_tile(
         for k in ctx.k_start..ctx.k_end {
             sum += col[k] * weights[k];
         }
-        if ctx.skipna && !sum.is_finite() {
-            let mut s2 = 0.0_f64;
-            let mut any = false;
-            for k in ctx.k_start..ctx.k_end {
-                if weights[k] > 0.0 {
-                    let v = col[k];
-                    if v.is_finite() {
-                        s2 += v * weights[k];
-                        any = true;
-                    }
-                }
-            }
-            sum = if any { s2 } else { f64::NAN };
+        if !sum.is_finite() {
+            sum = eval_scalar_p1d_exact(
+                ctx.values,
+                weights,
+                nlev,
+                1,
+                0,
+                col_start,
+                lj,
+                ctx.k_start,
+                ctx.k_end,
+                ctx.skipna,
+            );
         }
         out_chunk.set_f64(lj, finalize_scalar(sum, ctx.divide_by_g, ctx.rg));
     }
@@ -1348,8 +1389,10 @@ fn run_col_p1d_fast_strided_tile(
     let tile_cols = out_seg.len();
     sc.acc0[..tile_cols].fill(0.0);
     let v_base = o * nlev * n_inner + col_start;
-    for k in ctx.k_start..ctx.k_end {
-        let wk = weights[k];
+    for (k, &wk) in weights.iter().enumerate().take(ctx.k_end).skip(ctx.k_start) {
+        if wk == 0.0 {
+            continue;
+        }
         let row = ctx
             .values
             .read_slice_f64(v_base + k * n_inner, tile_cols, &mut sc.buf0);
@@ -1357,24 +1400,20 @@ fn run_col_p1d_fast_strided_tile(
             sc.acc0[lj] += row[lj] * wk;
         }
     }
-    if ctx.skipna {
-        for lj in 0..tile_cols {
-            if !sc.acc0[lj].is_finite() {
-                let mut s2 = 0.0_f64;
-                let mut any = false;
-                for k in ctx.k_start..ctx.k_end {
-                    if weights[k] > 0.0 {
-                        let v = ctx
-                            .values
-                            .get_f64((o * nlev + k) * n_inner + col_start + lj);
-                        if v.is_finite() {
-                            s2 += v * weights[k];
-                            any = true;
-                        }
-                    }
-                }
-                sc.acc0[lj] = if any { s2 } else { f64::NAN };
-            }
+    for lj in 0..tile_cols {
+        if !sc.acc0[lj].is_finite() {
+            sc.acc0[lj] = eval_scalar_p1d_exact(
+                ctx.values,
+                weights,
+                nlev,
+                n_inner,
+                o,
+                col_start,
+                lj,
+                ctx.k_start,
+                ctx.k_end,
+                ctx.skipna,
+            );
         }
     }
     write_scalar_tile(out_seg, &sc.acc0[..tile_cols], ctx.divide_by_g, ctx.rg);
@@ -2119,6 +2158,59 @@ struct IvtHybCtx<'a> {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_ivt_coupled_col(
+    q: FloatSlice<'_>,
+    u: FloatSlice<'_>,
+    v: FloatSlice<'_>,
+    nlev: usize,
+    n_inner: usize,
+    o: usize,
+    col_start: usize,
+    lj: usize,
+    k_start: usize,
+    k_end: usize,
+    skipna: bool,
+    weight_at: impl Fn(usize) -> f64,
+) -> (f64, f64) {
+    let mut su = 0.0_f64;
+    let mut sv = 0.0_f64;
+    let mut any = false;
+    let mut any_pos = false;
+    let mut nan_hit = false;
+    let col_base = if n_inner == 1 {
+        (col_start + lj) * nlev
+    } else {
+        o * nlev * n_inner + col_start + lj
+    };
+    for k in k_start..k_end {
+        let w = weight_at(k);
+        if w > 0.0 {
+            any_pos = true;
+            let idx = col_base + k * n_inner;
+            if !step_ivt_coupled_layer(
+                q.get_f64(idx),
+                u.get_f64(idx),
+                v.get_f64(idx),
+                w,
+                skipna,
+                &mut su,
+                &mut sv,
+                &mut any,
+                &mut nan_hit,
+            ) {
+                break;
+            }
+        }
+    }
+    if nan_hit || (skipna && any_pos && !any) {
+        (f64::NAN, f64::NAN)
+    } else {
+        (su, sv)
+    }
+}
+
+#[inline(never)]
 fn run_ivt_hyb_1d_tile(
     ctx: &IvtHybCtx<'_>,
     sc: &mut IntegralScratch,
@@ -2147,28 +2239,21 @@ fn run_ivt_hyb_1d_tile(
                 su += wq * uf[k];
                 sv += wq * vf[k];
             }
-            if ctx.skipna && (!su.is_finite() || !sv.is_finite()) {
-                let mut s2u = 0.0_f64;
-                let mut s2v = 0.0_f64;
-                let mut any = false;
-                for k in 0..nlev {
-                    let qk = qf[k];
-                    let uk = uf[k];
-                    let vk = vf[k];
-                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                        let wq = qk * (da[k] + db[k] * ps_j);
-                        s2u += wq * uk;
-                        s2v += wq * vk;
-                        any = true;
-                    }
-                }
-                if any {
-                    su = s2u;
-                    sv = s2v;
-                } else {
-                    su = f64::NAN;
-                    sv = f64::NAN;
-                }
+            if !su.is_finite() || !sv.is_finite() {
+                (su, sv) = eval_ivt_coupled_col(
+                    ctx.q,
+                    ctx.u,
+                    ctx.v,
+                    nlev,
+                    1,
+                    0,
+                    col_start,
+                    lj,
+                    0,
+                    nlev,
+                    ctx.skipna,
+                    |k| da[k] + db[k] * ps_j,
+                );
             }
             write_ivt_col(cu, cv, cm, lj, su, sv, ctx.rg);
         } else {
@@ -2245,33 +2330,23 @@ fn run_ivt_hyb_strided_tile(
                 sc.acc1[lj] += wq * vf[lj];
             }
         }
-        if ctx.skipna {
-            for lj in 0..tile_cols {
-                if !sc.acc0[lj].is_finite() || !sc.acc1[lj].is_finite() {
-                    let ps_j = ps_row[lj];
-                    let mut s2u = 0.0_f64;
-                    let mut s2v = 0.0_f64;
-                    let mut any = false;
-                    for k in 0..nlev {
-                        let idx = (o * nlev + k) * n_inner + col_start + lj;
-                        let qk = ctx.q.get_f64(idx);
-                        let uk = ctx.u.get_f64(idx);
-                        let vk = ctx.v.get_f64(idx);
-                        if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                            let wq = qk * (da[k] + db[k] * ps_j);
-                            s2u += wq * uk;
-                            s2v += wq * vk;
-                            any = true;
-                        }
-                    }
-                    if any {
-                        sc.acc0[lj] = s2u;
-                        sc.acc1[lj] = s2v;
-                    } else {
-                        sc.acc0[lj] = f64::NAN;
-                        sc.acc1[lj] = f64::NAN;
-                    }
-                }
+        for lj in 0..tile_cols {
+            if !sc.acc0[lj].is_finite() || !sc.acc1[lj].is_finite() {
+                let ps_j = ps_row[lj];
+                (sc.acc0[lj], sc.acc1[lj]) = eval_ivt_coupled_col(
+                    ctx.q,
+                    ctx.u,
+                    ctx.v,
+                    nlev,
+                    n_inner,
+                    o,
+                    col_start,
+                    lj,
+                    0,
+                    nlev,
+                    ctx.skipna,
+                    |k| da[k] + db[k] * ps_j,
+                );
             }
         }
         write_ivt_tile(
@@ -2391,30 +2466,21 @@ fn run_ivt_p1d_fast_1d_tile(
             su += wq * uf[k];
             sv += wq * vf[k];
         }
-        if ctx.skipna && (!su.is_finite() || !sv.is_finite()) {
-            let mut s2u = 0.0_f64;
-            let mut s2v = 0.0_f64;
-            let mut any = false;
-            for k in ctx.k_start..ctx.k_end {
-                if weights[k] > 0.0 {
-                    let qk = qf[k];
-                    let uk = uf[k];
-                    let vk = vf[k];
-                    if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                        let wq = qk * weights[k];
-                        s2u += wq * uk;
-                        s2v += wq * vk;
-                        any = true;
-                    }
-                }
-            }
-            if any {
-                su = s2u;
-                sv = s2v;
-            } else {
-                su = f64::NAN;
-                sv = f64::NAN;
-            }
+        if !su.is_finite() || !sv.is_finite() {
+            (su, sv) = eval_ivt_coupled_col(
+                ctx.q,
+                ctx.u,
+                ctx.v,
+                nlev,
+                1,
+                0,
+                col_start,
+                lj,
+                ctx.k_start,
+                ctx.k_end,
+                ctx.skipna,
+                |k| weights[k],
+            );
         }
         write_ivt_col(cu, cv, cm, lj, su, sv, ctx.rg);
     }
@@ -2439,6 +2505,9 @@ fn run_ivt_p1d_fast_strided_tile(
     sc.acc1[..tile_cols].fill(0.0);
     let base = o * nlev * n_inner + col_start;
     for (k, &wk) in weights.iter().enumerate().take(ctx.k_end).skip(ctx.k_start) {
+        if wk == 0.0 {
+            continue;
+        }
         let off = base + k * n_inner;
         let qf = ctx.q.read_slice_f64(off, tile_cols, &mut sc.buf0);
         let uf = ctx.u.read_slice_f64(off, tile_cols, &mut sc.buf1);
@@ -2449,34 +2518,22 @@ fn run_ivt_p1d_fast_strided_tile(
             sc.acc1[lj] += wq * vf[lj];
         }
     }
-    if ctx.skipna {
-        for lj in 0..tile_cols {
-            if !sc.acc0[lj].is_finite() || !sc.acc1[lj].is_finite() {
-                let mut s2u = 0.0_f64;
-                let mut s2v = 0.0_f64;
-                let mut any = false;
-                for (k, &wk) in weights.iter().enumerate().take(ctx.k_end).skip(ctx.k_start) {
-                    if wk > 0.0 {
-                        let idx = (o * nlev + k) * n_inner + col_start + lj;
-                        let qk = ctx.q.get_f64(idx);
-                        let uk = ctx.u.get_f64(idx);
-                        let vk = ctx.v.get_f64(idx);
-                        if qk.is_finite() && uk.is_finite() && vk.is_finite() {
-                            let wq = qk * wk;
-                            s2u += wq * uk;
-                            s2v += wq * vk;
-                            any = true;
-                        }
-                    }
-                }
-                if any {
-                    sc.acc0[lj] = s2u;
-                    sc.acc1[lj] = s2v;
-                } else {
-                    sc.acc0[lj] = f64::NAN;
-                    sc.acc1[lj] = f64::NAN;
-                }
-            }
+    for lj in 0..tile_cols {
+        if !sc.acc0[lj].is_finite() || !sc.acc1[lj].is_finite() {
+            (sc.acc0[lj], sc.acc1[lj]) = eval_ivt_coupled_col(
+                ctx.q,
+                ctx.u,
+                ctx.v,
+                nlev,
+                n_inner,
+                o,
+                col_start,
+                lj,
+                ctx.k_start,
+                ctx.k_end,
+                ctx.skipna,
+                |k| weights[k],
+            );
         }
     }
     write_ivt_tile(
@@ -5990,6 +6047,185 @@ mod tests {
             assert!((ke_h[j] - ke_e[j]).abs() < 1.0e-12);
             let expected_mse = res_hydro.dse[j] + RLVTT * tcwv[j];
             assert!((mse_h[j] - expected_mse).abs() / expected_mse < 1.0e-14);
+        }
+    }
+
+    #[test]
+    fn test_diagnose_ivt_fast_vs_general_partial_nan_and_bounds() {
+        let p_full = [20_000.0, 50_000.0, 85_000.0];
+        let p_half = [10_000.0, 40_000.0, 70_000.0, 100_000.0];
+        let ak = [0.0, 20_000.0, 50_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.0, 1.0];
+        let ps_noop = [102_500.0, 102_500.0];
+        let ps = [100_000.0, 100_000.0];
+
+        // 2 columns x 3 levels; col 0 has v[1]=NaN, col 1 is all-finite.
+        let q = [1e-3, 5e-3, 1e-2, 1e-3, 5e-3, 1e-2];
+        let u = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0];
+        let v = [5.0, f64::NAN, 5.0, 5.0, 5.0, 5.0];
+
+        for skipna in [false, true] {
+            let (u_fast, v_fast, m_fast) = diagnose_ivt(
+                &q,
+                &u,
+                &v,
+                2,
+                3,
+                VerticalCoord::<f64>::FullPressures {
+                    p_full: &p_full,
+                    is_1d: true,
+                    ps: None,
+                },
+                BoundSpec::None,
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+            let (u_fast_b, v_fast_b, m_fast_b) = diagnose_ivt(
+                &q,
+                &u,
+                &v,
+                2,
+                3,
+                VerticalCoord::<f64>::FullPressures {
+                    p_full: &p_full,
+                    is_1d: true,
+                    ps: None,
+                },
+                BoundSpec::Scalar(0.0),
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+            let (u_gen, v_gen, m_gen) = diagnose_ivt(
+                &q,
+                &u,
+                &v,
+                2,
+                3,
+                VerticalCoord::<f64>::FullPressures {
+                    p_full: &p_full,
+                    is_1d: true,
+                    ps: Some(&ps_noop),
+                },
+                BoundSpec::None,
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+            let (u_clip, v_clip, m_clip) = diagnose_ivt(
+                &q,
+                &u,
+                &v,
+                2,
+                3,
+                VerticalCoord::<f64>::FullPressures {
+                    p_full: &p_full,
+                    is_1d: true,
+                    ps: Some(&ps),
+                },
+                BoundSpec::None,
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+            let (u_hyb, v_hyb, m_hyb) = diagnose_ivt(
+                &q,
+                &u,
+                &v,
+                2,
+                3,
+                VerticalCoord::<f64>::Hybrid {
+                    ak: &ak,
+                    bk: &bk,
+                    ps: &ps,
+                },
+                BoundSpec::None,
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+            let (u_hyb_b, v_hyb_b, m_hyb_b) = diagnose_ivt(
+                &q,
+                &u,
+                &v,
+                2,
+                3,
+                VerticalCoord::<f64>::Hybrid {
+                    ak: &ak,
+                    bk: &bk,
+                    ps: &ps,
+                },
+                BoundSpec::Scalar(0.0),
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+
+            for j in 0..2 {
+                if !skipna && j == 0 {
+                    assert!(u_fast[j].is_nan() && v_fast[j].is_nan() && m_fast[j].is_nan());
+                    assert!(u_fast_b[j].is_nan() && v_fast_b[j].is_nan() && m_fast_b[j].is_nan());
+                    assert!(u_gen[j].is_nan() && v_gen[j].is_nan() && m_gen[j].is_nan());
+                    assert!(u_clip[j].is_nan() && v_clip[j].is_nan() && m_clip[j].is_nan());
+                    assert!(u_hyb[j].is_nan() && v_hyb[j].is_nan() && m_hyb[j].is_nan());
+                    assert!(u_hyb_b[j].is_nan() && v_hyb_b[j].is_nan() && m_hyb_b[j].is_nan());
+                } else {
+                    assert!((u_fast[j] - u_fast_b[j]).abs() < 1.0e-12);
+                    assert!((v_fast[j] - v_fast_b[j]).abs() < 1.0e-12);
+                    assert!((m_fast[j] - m_fast_b[j]).abs() < 1.0e-12);
+                    assert!((u_fast[j] - u_gen[j]).abs() < 1.0e-12);
+                    assert!((v_fast[j] - v_gen[j]).abs() < 1.0e-12);
+                    assert!((m_fast[j] - m_gen[j]).abs() < 1.0e-12);
+                    assert!(
+                        u_clip[j].is_finite() && v_clip[j].is_finite() && m_clip[j].is_finite()
+                    );
+                    assert!((u_hyb[j] - u_hyb_b[j]).abs() < 1.0e-12);
+                    assert!((v_hyb[j] - v_hyb_b[j]).abs() < 1.0e-12);
+                    assert!((m_hyb[j] - m_hyb_b[j]).abs() < 1.0e-12);
+                }
+            }
+        }
+
+        // Strided layout partial-NaN + outside-bounds NaN * 0.0 guard
+        let q3 = [f64::NAN, 5e-3, 1e-2, f64::NAN, 5e-3, 1e-2];
+        let (u_ob_fast, v_ob_fast, m_ob_fast) = diagnose_ivt(
+            &q3,
+            &u,
+            &[5.0; 6],
+            2,
+            3,
+            VerticalCoord::<f64>::HalfPressures {
+                p_half: &p_half,
+                is_1d: true,
+                ps: None,
+            },
+            BoundSpec::Scalar(40_000.0),
+            BoundSpec::None,
+            false,
+        )
+        .unwrap();
+        let (u_ob_gen, v_ob_gen, m_ob_gen) = diagnose_ivt(
+            &q3,
+            &u,
+            &[5.0; 6],
+            2,
+            3,
+            VerticalCoord::<f64>::HalfPressures {
+                p_half: &p_half,
+                is_1d: true,
+                ps: Some(&ps),
+            },
+            BoundSpec::Scalar(40_000.0),
+            BoundSpec::None,
+            false,
+        )
+        .unwrap();
+        for j in 0..2 {
+            assert!(u_ob_fast[j].is_finite());
+            assert!((u_ob_fast[j] - u_ob_gen[j]).abs() < 1.0e-12);
+            assert!((v_ob_fast[j] - v_ob_gen[j]).abs() < 1.0e-12);
+            assert!((m_ob_fast[j] - m_ob_gen[j]).abs() < 1.0e-12);
         }
     }
 }
