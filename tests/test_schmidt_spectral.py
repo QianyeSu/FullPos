@@ -608,3 +608,149 @@ def test_vector_regrid_trunc_zero_pole_hit_no_panic() -> None:
     assert u_out.shape == c_tgt["lon_geo"].shape
     np.testing.assert_allclose(u_out, 0.0, atol=1e-12)
     np.testing.assert_allclose(v_out, 0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "src_rstret,src_lon_p,src_lat_p",
+    [
+        (2.4, 2.0, -46.0),
+        (1.0, 0.0, -90.0),
+        (2.4, 37.5, -90.0),
+    ],
+)
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_vector_regrid_computational_src_frame_south_hemisphere_pole(
+    src_rstret: float, src_lon_p: float, src_lat_p: float, dtype
+) -> None:
+    c_src = schmidt_coordinates("F64", rstret=src_rstret, lon_p=src_lon_p, lat_p=src_lat_p)
+    c_tgt = schmidt_coordinates("F32")
+
+    u_geo_src, v_geo_src, _, _ = _analytic_geographic_winds_and_vordiv(
+        c_src["lon_geo"], c_src["lat_geo"]
+    )
+    u_geo_tgt, v_geo_tgt, _, _ = _analytic_geographic_winds_and_vordiv(
+        c_tgt["lon_geo"], c_tgt["lat_geo"]
+    )
+    u_comp_src, v_comp_src = schmidt_rotate_winds(
+        u_geo_src,
+        v_geo_src,
+        grid="F64",
+        rstret=src_rstret,
+        lon_p=src_lon_p,
+        lat_p=src_lat_p,
+    )
+    u_comp_b = np.stack([u_comp_src, 1.25 * u_comp_src], axis=0).astype(dtype)
+    v_comp_b = np.stack([v_comp_src, 1.25 * v_comp_src], axis=0).astype(dtype)
+    u_tgt_ex = np.stack([u_geo_tgt, 1.25 * u_geo_tgt], axis=0).astype(dtype)
+    v_tgt_ex = np.stack([v_geo_tgt, 1.25 * v_geo_tgt], axis=0).astype(dtype)
+
+    tol = 1e-11 if dtype == np.float64 else 5e-5
+    u_out, v_out = schmidt_spectral_regrid_vector(
+        u_comp_b,
+        v_comp_b,
+        source_grid="F64",
+        target_grid="F32",
+        src_rstret=src_rstret,
+        src_lon_p=src_lon_p,
+        src_lat_p=src_lat_p,
+        src_frame="computational",
+        tgt_frame="geographic",
+    )
+    assert u_out.dtype == dtype and v_out.dtype == dtype
+    np.testing.assert_allclose(u_out, u_tgt_ex, rtol=tol, atol=tol)
+    np.testing.assert_allclose(v_out, v_tgt_ex, rtol=tol, atol=tol)
+
+    # Same-config (Tier 0) computational -> geographic at negative src_lat_p.
+    u_t0, v_t0 = schmidt_spectral_regrid_vector(
+        u_comp_b,
+        v_comp_b,
+        source_grid="F64",
+        target_grid="F64",
+        src_rstret=src_rstret,
+        src_lon_p=src_lon_p,
+        src_lat_p=src_lat_p,
+        tgt_rstret=src_rstret,
+        tgt_lon_p=src_lon_p,
+        tgt_lat_p=src_lat_p,
+        src_frame="computational",
+        tgt_frame="geographic",
+    )
+    u_src_ex = np.stack([u_geo_src, 1.25 * u_geo_src], axis=0).astype(dtype)
+    v_src_ex = np.stack([v_geo_src, 1.25 * v_geo_src], axis=0).astype(dtype)
+    np.testing.assert_allclose(u_t0, u_src_ex, rtol=tol, atol=tol)
+    np.testing.assert_allclose(v_t0, v_src_ex, rtol=tol, atol=tol)
+
+
+def test_tier3_point_eval_mixed_latitude_tile_invariance() -> None:
+    from fullpos._runtime_config import runtime_config
+
+    # Focus pole on equator (lat_p=0) places near-polar (~84.5 deg) and equatorial (~0 deg)
+    # computational latitudes inside the same 16-point Tier-3 evaluation strip on F8.
+    src_rstret, src_lon_p, src_lat_p = 1.6, 0.0, 0.0
+    c_src = schmidt_coordinates("F128", rstret=src_rstret, lon_p=src_lon_p, lat_p=src_lat_p)
+    c_tgt = schmidt_coordinates("F8")
+
+    # Band-limited high-m geographic field + analytic winds resolved cleanly by F128 (T=255).
+    lon_s = np.deg2rad(c_src["lon_geo"])
+    lat_s = np.deg2rad(c_src["lat_geo"])
+    lon_t = np.deg2rad(c_tgt["lon_geo"])
+    lat_t = np.deg2rad(c_tgt["lat_geo"])
+
+    s_src = _analytic_geographic_field(c_src["lon_geo"], c_src["lat_geo"]) + 0.4 * (
+        np.cos(lat_s) ** 24
+    ) * np.cos(24.0 * lon_s - 0.3)
+    s_ref_t = _analytic_geographic_field(c_tgt["lon_geo"], c_tgt["lat_geo"]) + 0.4 * (
+        np.cos(lat_t) ** 24
+    ) * np.cos(24.0 * lon_t - 0.3)
+
+    u_src, v_src, _, _ = _analytic_geographic_winds_and_vordiv(
+        c_src["lon_geo"], c_src["lat_geo"]
+    )
+    u_ref_t, v_ref_t, _, _ = _analytic_geographic_winds_and_vordiv(
+        c_tgt["lon_geo"], c_tgt["lat_geo"]
+    )
+
+    with runtime_config(schmidt_tier3_max_trunc=0, schmidt_point_tile=1):
+        s_tile1 = schmidt_spectral_regrid(
+            s_src,
+            source_grid="F128",
+            target_grid="F8",
+            src_rstret=src_rstret,
+            src_lon_p=src_lon_p,
+            src_lat_p=src_lat_p,
+        )
+        u_tile1, v_tile1 = schmidt_spectral_regrid_vector(
+            u_src,
+            v_src,
+            source_grid="F128",
+            target_grid="F8",
+            src_rstret=src_rstret,
+            src_lon_p=src_lon_p,
+            src_lat_p=src_lat_p,
+        )
+
+    with runtime_config(schmidt_tier3_max_trunc=0, schmidt_point_tile=16):
+        s_tile16 = schmidt_spectral_regrid(
+            s_src,
+            source_grid="F128",
+            target_grid="F8",
+            src_rstret=src_rstret,
+            src_lon_p=src_lon_p,
+            src_lat_p=src_lat_p,
+        )
+        u_tile16, v_tile16 = schmidt_spectral_regrid_vector(
+            u_src,
+            v_src,
+            source_grid="F128",
+            target_grid="F8",
+            src_rstret=src_rstret,
+            src_lon_p=src_lon_p,
+            src_lat_p=src_lat_p,
+        )
+
+    np.testing.assert_allclose(s_tile1, s_ref_t, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(u_tile1, u_ref_t, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(v_tile1, v_ref_t, rtol=1e-11, atol=1e-11)
+    np.testing.assert_array_equal(s_tile1, s_tile16)
+    np.testing.assert_array_equal(u_tile1, u_tile16)
+    np.testing.assert_array_equal(v_tile1, v_tile16)
