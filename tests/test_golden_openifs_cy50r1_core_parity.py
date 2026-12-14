@@ -283,8 +283,12 @@ def test_laitlif_openifs_cy50r1_golden_parity(dtype: Any) -> None:
     dt = np.dtype(dtype)
     rtol, atol = (1e-11, 1e-12) if dt == np.float64 else (1e-4, 1e-4)
 
-    grid = regular_latlon_grid(lat_step=float(case["lat_step"]), lon_step=float(case["lon_step"]))
-    grid_field = _arr(case["grid_field"], dt)
+    grid = regular_latlon_grid(
+        lat_step=float(case["lat_step"]),
+        lon_step=float(case["lon_step"]),
+        include_poles=True,
+    )
+    grid_field = _arr(case["grid_field"], dt)[:, ::-1, :]
     levels = _arr(case["levels"], np.dtype(np.float64))
     qlat = _arr(case["qlat_deg"], dt)
     qlon = _arr(case["qlon_deg"], dt)
@@ -317,5 +321,7 @@ def test_laitlif_openifs_cy50r1_golden_parity(dtype: Any) -> None:
                     out=out_buf,
                     two_dimensional=two_d,
                 )
+                if add:
+                    assert got is out_buf
                 assert got.dtype == dt
                 np.testing.assert_allclose(got, expected, rtol=rtol, atol=atol, err_msg=label)
