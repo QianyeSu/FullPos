@@ -29,6 +29,7 @@ from ..grids import (
 )
 from ..interpolation.conservative import grid_cell_areas
 from ..metadata import append_history, infer_source_grid
+from ._common import normalize_surface_pressure_to_pa, pressure_coord_in_pa as _pressure_coord_in_pa
 from ._hybrid import (
     _dataset_has_hybrid_coeffs,
     _find_hybrid_dim,
@@ -44,7 +45,6 @@ from .column_integral import (
     _iter_adaptive_vertical_ranges,
     _leading_chunk_selections,
     _native_col_fn,
-    _pressure_coord_in_pa,
     _prod,
     _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
@@ -60,7 +60,29 @@ from .constants import (
 if TYPE_CHECKING:
     import xarray as xr
 
-_HPA_UNITS = frozenset({"hpa", "mb", "millibar", "millibars", "hectopascal", "hectopascals"})
+
+def _prepare_msf_stream_pressure_1d(
+    p_vals: np.ndarray,
+    *,
+    is_half: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Return ``(ascending_stream_pressures, out_coord, default_stream_targets, is_descending)``."""
+    is_desc = bool(p_vals.size >= 2 and p_vals[-1] < p_vals[0])
+    p_stream = p_vals[::-1] if is_desc else p_vals
+    if is_half:
+        p_out_coord = 0.5 * (p_vals[:-1] + p_vals[1:])
+        return p_stream, p_out_coord, p_out_coord, is_desc
+    p_out_coord = p_vals
+    if p_stream.size >= 2:
+        edges = np.empty(p_stream.size + 1, dtype=np.float64)
+        edges[0] = max(0.0, float(p_stream[0]) - 0.5 * float(p_stream[1] - p_stream[0]))
+        edges[1:-1] = 0.5 * (p_stream[:-1] + p_stream[1:])
+        edges[-1] = float(p_stream[-1]) + 0.5 * float(p_stream[-1] - p_stream[-2])
+        p_mid_asc = 0.5 * (edges[:-1] + edges[1:])
+        default_targets = p_mid_asc[::-1] if is_desc else p_mid_asc
+    else:
+        default_targets = p_vals
+    return p_stream, p_out_coord, default_targets, is_desc
 
 
 def _normalize_msf_axis(axis: str) -> str:
@@ -440,6 +462,8 @@ def _reshape_wind_to_3d(
 def _flatten_surface_for_msf(val, lead_shape: tuple[int, ...], expected_horiz_shape: tuple[int, ...], name: str) -> np.ndarray | None:
     if val is None:
         return None
+    if name == "surface_pressure":
+        val = normalize_surface_pressure_to_pa(val)
     raw = val.values if is_dataarray(val) else np.asarray(val)
     npoints = _prod(expected_horiz_shape)
     n_outer = _prod(lead_shape) if lead_shape else 1
@@ -488,10 +512,12 @@ def _run_msf_da_branch(
     native_coord_kw: dict[str, Any],
     native_targets: np.ndarray | None,
     tc: Any,
+    reverse_v: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     if should_stream:
+        da_stream = da_ord.isel({vdim: slice(None, None, -1)}) if reverse_v else da_ord
         acc = StreamingMassStreamfunctionAccumulator(
-            da_ord.shape,
+            da_stream.shape,
             _resolved_grid_spec=(grid_spec, horiz_shape, eff_n_bins, eff_bin_edges),
             target_pressures=stream_targets,
             axis=eff_axis,
@@ -519,7 +545,7 @@ def _run_msf_da_branch(
             explicit_chunk_levels=v_chunk_explicit,
             storage_chunk_levels=storage_chunk_levels,
         ):
-            acc.update(da_ord.isel({vdim: slice(k_start, k_stop)}), k_start=k_start, k_stop=k_stop)
+            acc.update(da_stream.isel({vdim: slice(k_start, k_stop)}), k_start=k_start, k_stop=k_stop)
         return acc.finalize(_pre_flattened_bw=bw_flat)
 
     raw_vals = np.asarray(da_ord.values)
@@ -734,6 +760,7 @@ def _mass_streamfunction_impl(
                 val = val.transpose(*s_lead, *s_tail)
             return val
 
+        reverse_stream_v = False
         if use_hybrid:
             resolved = _resolve_hybrid_coeffs_from_context(
                 da,
@@ -769,21 +796,26 @@ def _mass_streamfunction_impl(
                 if target_pressures is None
                 else np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
             )
-            if half_pressures is not None:
+            is_half_xr = half_pressures is not None
+            if is_half_xr:
                 p_vals = np.ascontiguousarray(np.asarray(half_pressures, dtype=np.float64)).reshape(-1)
                 native_coord_kw = {"p_half": p_vals}
-                p_in_coord = p_vals[:-1]
-                stream_coord_kw = {"half_pressures": p_vals}
             else:
                 p_vals = (
                     auto_p
                     if auto_p is not None
-                    else np.ascontiguousarray(np.asarray(pressure, dtype=np.float64)).reshape(-1)
+                    else (
+                        _pressure_coord_in_pa(pressure, vdim)
+                        if is_dataarray(pressure)
+                        else np.ascontiguousarray(np.asarray(pressure, dtype=np.float64)).reshape(-1)
+                    )
                 )
                 native_coord_kw = {"p_full": p_vals}
-                p_in_coord = p_vals
-                stream_coord_kw = {"pressure": p_vals}
-            stream_targets = tgt_pa_opt if tgt_pa_opt is not None else p_in_coord
+            p_stream, p_in_coord, default_stream_targets, reverse_stream_v = (
+                _prepare_msf_stream_pressure_1d(p_vals, is_half=is_half_xr)
+            )
+            stream_coord_kw = {"half_pressures" if is_half_xr else "pressure": p_stream}
+            stream_targets = tgt_pa_opt if tgt_pa_opt is not None else default_stream_targets
             native_targets = tgt_pa_opt
             p_out_coord = tgt_pa_opt if tgt_pa_opt is not None else p_in_coord
 
@@ -831,6 +863,7 @@ def _mass_streamfunction_impl(
                 native_coord_kw=native_coord_kw,
                 native_targets=native_targets,
                 tc=tc,
+                reverse_v=reverse_stream_v,
             )
             n_ax = int(np.asarray(ax_coords).size)
             sub_psi = np.asarray(psi_sub).reshape(sub_lead_shape + (p_out_coord.size, n_ax))
@@ -940,20 +973,22 @@ def _mass_streamfunction_impl(
             raise ValueError(
                 "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
             )
+        is_desc_np = False
         if hybrid_coefficients is not None:
             ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
             if tgt_pa_np is None:
                 raise ValueError("target_pressures is required for hybrid mass_streamfunction")
             stream_coord_kw_np: dict[str, Any] = {"hybrid_coefficients": (ak, bk)}
             stream_targets_np = tgt_pa_np
-        elif half_pressures is not None:
-            p_vals_np = np.ascontiguousarray(np.asarray(half_pressures, dtype=np.float64)).reshape(-1)
-            stream_coord_kw_np = {"half_pressures": p_vals_np}
-            stream_targets_np = tgt_pa_np if tgt_pa_np is not None else p_vals_np[:-1]
         else:
-            p_vals_np = np.ascontiguousarray(np.asarray(pressure, dtype=np.float64)).reshape(-1)
-            stream_coord_kw_np = {"pressure": p_vals_np}
-            stream_targets_np = tgt_pa_np if tgt_pa_np is not None else p_vals_np
+            is_half_np = half_pressures is not None
+            p_raw_np = half_pressures if is_half_np else pressure
+            p_vals_np = np.ascontiguousarray(np.asarray(p_raw_np, dtype=np.float64)).reshape(-1)
+            p_stream_np, _, default_tgt_np, is_desc_np = _prepare_msf_stream_pressure_1d(
+                p_vals_np, is_half=is_half_np
+            )
+            stream_coord_kw_np = {"half_pressures" if is_half_np else "pressure": p_stream_np}
+            stream_targets_np = tgt_pa_np if tgt_pa_np is not None else default_tgt_np
 
         acc = StreamingMassStreamfunctionAccumulator(
             (*lead_shape, nlev, *tail_shape),
@@ -990,8 +1025,12 @@ def _mass_streamfunction_impl(
             direction="top_down",
             explicit_chunk_levels=v_chunk_explicit,
         ):
-            v_sl = (slice(None),) * norm_v + (slice(k_start, k_stop),)
-            slab = arr[v_sl]
+            if is_desc_np:
+                v_sl = (slice(None),) * norm_v + (slice(nlev - k_stop, nlev - k_start),)
+                slab = arr[v_sl][(slice(None),) * norm_v + (slice(None, None, -1),)]
+            else:
+                v_sl = (slice(None),) * norm_v + (slice(k_start, k_stop),)
+                slab = arr[v_sl]
             if perm_slab is not None:
                 slab = np.transpose(slab, perm_slab)
             acc.update(slab, k_start=k_start, k_stop=k_stop)

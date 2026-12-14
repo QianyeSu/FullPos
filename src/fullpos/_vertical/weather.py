@@ -17,10 +17,14 @@ from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
+from ._common import (
+    normalize_surface_pressure_to_pa,
+    pressure_to_pa_obj,
+    pressure_unit_scale_to_pa,
+)
 from ._hybrid import (
     _coefficients_from_source,
     _find_surface_pressure_in_dataset,
-    _normalize_surface_pressure,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
@@ -181,15 +185,7 @@ def _resolve_surface_z_sfc_obj(
     return None
 
 
-def _pressure_to_pa_obj(p_da: Any) -> Any:
-    units = str(p_da.attrs.get("units", "")).strip().lower()
-    is_hpa = units in {"hpa", "mb", "mbar", "millibar", "millibars"}
-    if getattr(p_da, "ndim", 0) <= 1:
-        vals = np.asarray(p_da.values)
-        if is_hpa:
-            return vals * np.asarray(100.0, dtype=vals.dtype if vals.dtype == np.float32 else np.float64)
-        return vals
-    return p_da * 100.0 if is_hpa else p_da
+_pressure_to_pa_obj = pressure_to_pa_obj
 
 
 def _resolve_da_hybrid(
@@ -224,11 +220,8 @@ def _resolve_da_hybrid(
     if sp_obj is None:
         raise ValueError("surface_pressure is required for hybrid model-level diagnostics")
     if is_dataarray(sp_obj):
-        sp_obj = _normalize_surface_pressure(sp_obj)
-        expected_dims = tuple(d for d in template.dims if d != vert_dim)
-        if tuple(sp_obj.dims) != expected_dims and set(sp_obj.dims) == set(expected_dims):
-            sp_obj = sp_obj.transpose(*expected_dims)
-        return ak, bk, sp_obj
+        sp_obj = normalize_surface_pressure_to_pa(sp_obj)
+        return ak, bk, _align_labeled_obj(sp_obj, tuple(str(d) for d in template.dims), vert_dim)
     return ak, bk, np.asarray(sp_obj)
 
 
@@ -240,16 +233,23 @@ def _align_labeled_obj(
     if val is None:
         return None
     if is_dataarray(val):
-        if tuple(val.dims) == template_dims:
+        val_dims = tuple(str(d) for d in val.dims)
+        if val_dims == template_dims:
             return val
-        if set(val.dims) == set(template_dims):
+        if set(val_dims) == set(template_dims):
             return val.transpose(*template_dims)
         if vert_dim is not None:
             surf_dims = tuple(d for d in template_dims if d != vert_dim)
-            if tuple(val.dims) == surf_dims:
+            if val_dims == surf_dims:
                 return val
-            if set(val.dims) == set(surf_dims):
+            if set(val_dims) == set(surf_dims):
                 return val.transpose(*surf_dims)
+            if vert_dim not in val_dims and set(val_dims).issubset(surf_dims):
+                ordered = tuple(d for d in surf_dims if d in val_dims)
+                return val if val_dims == ordered else val.transpose(*ordered)
+        elif set(val_dims).issubset(template_dims):
+            ordered = tuple(d for d in template_dims if d in val_dims)
+            return val if val_dims == ordered else val.transpose(*ordered)
         return val
     return np.asarray(val)
 
@@ -447,32 +447,34 @@ def _resolve_weather_da_coords(
     """Resolve weather coordinate mode without materializing lazy 3D arrays."""
     t_dims = tuple(str(d) for d in da.dims)
     if ak is not None and bk is not None and surface_pressure is not None:
+        sp_norm = normalize_surface_pressure_to_pa(surface_pressure)
         return (
             "hybrid",
             np.asarray(ak, dtype=np.float64),
             np.asarray(bk, dtype=np.float64),
-            _align_labeled_obj(surface_pressure, t_dims, vdim),
+            _align_labeled_obj(sp_norm, t_dims, vdim),
             None,
             height_obj,
         )
     if pressure is not None:
-        p_obj = _pressure_to_pa_obj(pressure) if is_dataarray(pressure) else np.asarray(pressure)
+        p_obj = pressure_to_pa_obj(pressure, dim_name=vdim) if is_dataarray(pressure) else np.asarray(pressure)
         if is_dataarray(p_obj):
             p_obj = _align_labeled_obj(p_obj, t_dims, vdim)
         return ("pressure", None, None, None, p_obj, height_obj)
     if height_obj is not None:
         return ("height", None, None, None, None, height_obj)
-    if vdim in _PRESSURE_DIM_CANDIDATES or (
-        vdim in da.coords
-        and str(da.coords[vdim].attrs.get("units", "")).strip().lower() in {"pa", "hpa", "mb"}
+    if vdim in da.coords and (
+        vdim in _PRESSURE_DIM_CANDIDATES
+        or pressure_unit_scale_to_pa(da.coords[vdim].attrs.get("units")) is not None
     ):
-        return ("pressure", None, None, None, _pressure_to_pa_obj(da.coords[vdim]), None)
+        return ("pressure", None, None, None, pressure_to_pa_obj(da.coords[vdim], dim_name=vdim), None)
     if allow_height_coord and vdim in _HEIGHT_DIM_CANDIDATES and vdim in da.coords:
         return ("height", None, None, None, None, np.asarray(da.coords[vdim].values))
+    eff_hc = (ak, bk) if (hybrid_coefficients is None and ak is not None and bk is not None) else hybrid_coefficients
     ak_np, bk_np, sp_obj = _resolve_da_hybrid(
         da,
         vdim,
-        hybrid_coefficients=hybrid_coefficients,
+        hybrid_coefficients=eff_hc,
         surface_pressure=surface_pressure,
         ds=ds,
     )
@@ -611,10 +613,10 @@ def diagnose_freezing_level(
             )
 
     t_arr = np.asarray(temperature)
-    p_np = _as_array_or_none(pressure)
+    p_np = _as_array_or_none(pressure_to_pa_obj(pressure) if is_dataarray(pressure) else pressure)
     q_np = _as_array_or_none(specific_humidity)
     gh_np = _as_array_or_none(geopotential_height)
-    sp_np = _as_array_or_none(surface_pressure)
+    sp_np = _as_array_or_none(normalize_surface_pressure_to_pa(surface_pressure))
     zs_arr = _as_array_or_none(
         _resolve_surface_z_sfc_obj(
             z_sfc=z_sfc,
@@ -719,6 +721,7 @@ def _freezing_level(
     ax = t_dims.index(vdim)
     q_obj = _align_labeled_obj(specific_humidity, t_dims, vdim)
     gh_obj = _align_labeled_obj(geopotential_height, t_dims, vdim)
+    zs_aligned = _align_labeled_obj(zs_obj, t_dims, vdim)
     coord_mode, ak_np, bk_np, sp_obj, p_obj, _ = _resolve_weather_da_coords(
         t_da,
         vdim=vdim,
@@ -754,7 +757,7 @@ def _freezing_level(
 
     def _run_block(selection: dict[str, slice], t_blk: Any, block_surf_shape: tuple[int, ...]) -> dict[str, np.ndarray]:
         q_blk = slice_aligned(q_obj, selection)
-        zs_blk = _slice_weather_obj(zs_obj, selection, t_dims, vdim)
+        zs_blk = _slice_weather_obj(zs_aligned, selection, t_dims, vdim)
         if use_streaming_acc:
             from .streaming import StreamingFreezingLevelAccumulator
 
@@ -762,8 +765,8 @@ def _freezing_level(
             acc = StreamingFreezingLevelAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                _flatten_surface(sp_blk),
-                z_sfc=_flatten_surface(zs_blk),
+                _flatten_surface(sp_blk, target_shape=block_surf_shape),
+                z_sfc=_flatten_surface(zs_blk, target_shape=block_surf_shape),
                 target_temp=float(target_temp),
                 crossing_mode=str(crossing_mode),
                 subfreezing_mode=str(subfreezing_mode),
@@ -1192,7 +1195,7 @@ def diagnose_wind_gust(
                 bk=bk,
                 hybrid_coefficients=hybrid_coefficients,
             )
-            sp_np = _as_array_or_none(surface_pressure)
+            sp_np = _as_array_or_none(normalize_surface_pressure_to_pa(surface_pressure))
             if ak_np is None or bk_np is None or sp_np is None:
                 raise ValueError(
                     "3D wind gust streaming requires hybrid level coordinates (ak, bk, surface_pressure)"
@@ -1478,9 +1481,9 @@ def diagnose_precipitation_type(
             )
 
         t_arr = np.asarray(temperature)
-        p_np = _as_array_or_none(pressure)
+        p_np = _as_array_or_none(pressure_to_pa_obj(pressure) if is_dataarray(pressure) else pressure)
         q_np = _as_array_or_none(specific_humidity)
-        sp_np = _as_array_or_none(surface_pressure)
+        sp_np = _as_array_or_none(normalize_surface_pressure_to_pa(surface_pressure))
         ts_np = _as_array_or_none(t_sfc)
         pr_np = _as_array_or_none(precip)
         ak_np, bk_np, ax, norm_ax, other_shape = _resolve_array_hybrid_and_axis(
@@ -1888,11 +1891,11 @@ def diagnose_cloud_base(
             )
 
         cc_arr = np.asarray(cloud_cover)
-        p_np = _as_array_or_none(pressure)
+        p_np = _as_array_or_none(pressure_to_pa_obj(pressure) if is_dataarray(pressure) else pressure)
         h_np = _as_array_or_none(height)
         t_np = _as_array_or_none(temperature)
         q_np = _as_array_or_none(specific_humidity)
-        sp_np = _as_array_or_none(surface_pressure)
+        sp_np = _as_array_or_none(normalize_surface_pressure_to_pa(surface_pressure))
         ak_np, bk_np, ax, norm_ax, other_shape = _resolve_array_hybrid_and_axis(
             cc_arr,
             axis=axis,
@@ -2084,6 +2087,7 @@ def _cloud_base(
     h_obj = _align_labeled_obj(height, cc_dims, vdim)
     t_obj = _align_labeled_obj(temperature, cc_dims, vdim)
     q_obj = _align_labeled_obj(specific_humidity, cc_dims, vdim)
+    zs_aligned = _align_labeled_obj(zs_obj, cc_dims, vdim)
     coord_mode, ak_np, bk_np, sp_obj, p_obj, coord_h_obj = _resolve_weather_da_coords(
         cc_da,
         vdim=vdim,
@@ -2128,7 +2132,7 @@ def _cloud_base(
     )
 
     def _run_block(selection: dict[str, slice], cc_blk: Any, block_surf_shape: tuple[int, ...]) -> dict[str, np.ndarray | None]:
-        zs_blk = _slice_weather_obj(zs_obj, selection, cc_dims, vdim)
+        zs_blk = _slice_weather_obj(zs_aligned, selection, cc_dims, vdim)
         if use_streaming_acc:
             from .streaming import StreamingCloudBaseAccumulator
 
@@ -2138,8 +2142,8 @@ def _cloud_base(
             acc = StreamingCloudBaseAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                _flatten_surface(sp_blk),
-                z_sfc=None if zs_blk is None else _flatten_surface(zs_blk),
+                _flatten_surface(sp_blk, target_shape=block_surf_shape),
+                z_sfc=_flatten_surface(zs_blk, target_shape=block_surf_shape),
                 base_threshold=float(base_threshold),
                 ceiling_threshold=float(ceiling_threshold),
                 constants=constants,
