@@ -32,7 +32,7 @@ def _has_pos_refl_native() -> bool:
         return False
     return all(
         hasattr(rs, name)
-        for name in ("diagnose_sim_ref_max", "diagnose_simulated_reflectivity", "clip_physical_fields")
+        for name in ("diagnose_sim_ref_max", "diagnose_simulated_reflectivity")
     )
 
 
