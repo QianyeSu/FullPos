@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import numpy as np
 import pytest
 
@@ -131,6 +133,84 @@ def test_ocean_streaming_isopycnal_clamp_and_nan_gap_parity() -> None:
         for ks, ke in [(0, 3), (3, 6)]:
             acc.update(ks, ke, z_2col[:, ks:ke], z[ks:ke], temp=temp[:, ks:ke], sal=sal[:, ks:ke])
         np.testing.assert_allclose(acc.finalize(), mono, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+def test_ocean_streaming_default_inversion_mode_matches_first_crossing() -> None:
+    """Verify StreamingOceanVerticalAccumulator.create defaults inversion_mode to first_crossing (#185)."""
+    assert (
+        inspect.signature(StreamingOceanVerticalAccumulator.create)
+        .parameters["inversion_mode"]
+        .default
+        == "first_crossing"
+    )
+    assert (
+        inspect.signature(rs.StreamingOceanVerticalAccumulator.create)
+        .parameters["inversion_mode"]
+        .default
+        == "first_crossing"
+    )
+    assert (
+        inspect.signature(fp.ocean_vertical_interpolate)
+        .parameters["inversion_mode"]
+        .default
+        == "first_crossing"
+    )
+
+    # Profile with a surface density inversion: first_crossing intersects at z=5 m,
+    # whereas monotone_envelope clamps the running max density and outcrops target_sig[0].
+    z = np.array([0.0, 10.0, 20.0, 30.0], dtype=np.float64)
+    vals = z[None, :].copy()
+    temp = np.array([[20.0, 22.0, 18.0, 15.0]], dtype=np.float64)
+    sal = np.full_like(temp, 35.0)
+    rho = fp.ocean_potential_density(temp, sal, p_ref=0.0, eos="teos10")
+    target_sig = np.array(
+        [0.5 * (rho[0, 0] + rho[0, 1]), 0.5 * (rho[0, 2] + rho[0, 3])],
+        dtype=np.float64,
+    )
+
+    mono_default = fp.ocean_vertical_interpolate(
+        vals,
+        target="isopycnal",
+        density=rho,
+        levels=target_sig,
+        method="linear",
+        extrapolate="nan",
+        axis=1,
+        auto_stream=False,
+    )
+    acc_default = StreamingOceanVerticalAccumulator.create(
+        "isopycnal",
+        ncol=1,
+        nlev=z.size,
+        dst_coords=target_sig,
+        positive_down=True,
+        method="linear",
+        extrapolate="nan",
+        eos="teos10",
+        p_ref=0.0,
+    )
+    acc_default.update(0, 2, vals[:, :2], z[:2], temp=temp[:, :2], sal=sal[:, :2])
+    acc_default.update(2, 4, vals[:, 2:], z[2:], temp=temp[:, 2:], sal=sal[:, 2:])
+    got_default = acc_default.finalize()
+    np.testing.assert_allclose(got_default, mono_default, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    acc_env = StreamingOceanVerticalAccumulator.create(
+        "isopycnal",
+        ncol=1,
+        nlev=z.size,
+        dst_coords=target_sig,
+        positive_down=True,
+        method="linear",
+        extrapolate="nan",
+        eos="teos10",
+        p_ref=0.0,
+        inversion_mode="monotone_envelope",
+    )
+    acc_env.update(0, 2, vals[:, :2], z[:2], temp=temp[:, :2], sal=sal[:, :2])
+    acc_env.update(2, 4, vals[:, 2:], z[2:], temp=temp[:, 2:], sal=sal[:, 2:])
+    got_env = acc_env.finalize()
+    np.testing.assert_allclose(got_default[0, 0], 5.0, rtol=1e-12, atol=1e-12)
+    assert np.isnan(got_env[0, 0])
 
 
 # ---------------------------------------------------------------------------

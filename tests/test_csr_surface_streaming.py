@@ -228,9 +228,12 @@ def test_surface_masks_and_area_budget_slab_parity() -> None:
     so = np.full((6, 8, 16), 2000.0)
     to = np.full((6, 8, 16), 500.0)
     t2m = np.full((6, 8, 16), 288.0)
-    oro_ref = correct_surface_orography(so, to, t2m=t2m)
-    oro_slab = correct_surface_orography(so, to, t2m=t2m, chunk_size=2, budget=budget)
-    np.testing.assert_allclose(oro_ref["t2m"], oro_slab["t2m"])
+    rh2m = np.linspace(-0.1, 1.1, 6 * 8 * 16).reshape((6, 8, 16))
+    oro_ref = correct_surface_orography(so, to, t2m=t2m, rh2m=rh2m)
+    oro_slab = correct_surface_orography(so, to, t2m=t2m, rh2m=rh2m, chunk_size=2, budget=budget)
+    for k in ("t2m", "rh2m"):
+        np.testing.assert_allclose(oro_ref[k], oro_slab[k])
+    np.testing.assert_array_equal(oro_ref["rh2m"], np.clip(rh2m, 0.0, 1.0))
 
     ach_ref = diagnose_surface_achmt(t2m, np.full_like(t2m, 0.01), np.full_like(t2m, 3.0), np.full_like(t2m, 1.0), t2m + 1.0, np.full_like(t2m, 0.011), np.full_like(t2m, 0.01), np.full_like(t2m, 0.005))
     ach_slab = diagnose_surface_achmt(t2m, np.full_like(t2m, 0.01), np.full_like(t2m, 3.0), np.full_like(t2m, 1.0), t2m + 1.0, np.full_like(t2m, 0.011), np.full_like(t2m, 0.01), np.full_like(t2m, 0.005), chunk_size=2, budget=budget)
@@ -285,7 +288,17 @@ def test_dask_lazy_preservation_for_area_and_surface() -> None:
 
     so_d = xr.DataArray(dask_da.full((4, 8, 16), 2000.0, chunks=(2, 4, 8)), dims=da_np.dims, coords=da_np.coords)
     to_d = xr.DataArray(dask_da.full((4, 8, 16), 500.0, chunks=(2, 4, 8)), dims=da_np.dims, coords=da_np.coords)
-    oro_d = correct_surface_orography(so_d, to_d, t2m=da_dask)
+    rh_np = xr.DataArray(
+        np.linspace(-0.1, 1.1, 4 * 8 * 16).reshape((4, 8, 16)),
+        dims=da_np.dims,
+        coords=da_np.coords,
+        name="rh2m",
+    )
+    rh_d = rh_np.chunk({"time": 2, "latitude": 4, "longitude": 8})
+    oro_d = correct_surface_orography(so_d, to_d, t2m=da_dask, rh2m=rh_d)
     assert isinstance(oro_d["t2m"].data, dask_da.Array)
-    oro_np = correct_surface_orography(so_d.values, to_d.values, t2m=da_np.values)
+    assert isinstance(oro_d["rh2m"].data, dask_da.Array)
+    oro_np = correct_surface_orography(so_d.values, to_d.values, t2m=da_np.values, rh2m=rh_np.values)
     np.testing.assert_allclose(oro_d["t2m"].compute().values, oro_np["t2m"])
+    np.testing.assert_allclose(oro_d["rh2m"].compute().values, oro_np["rh2m"])
+    np.testing.assert_array_equal(oro_np["rh2m"], np.clip(rh_np.values, 0.0, 1.0))

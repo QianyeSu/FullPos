@@ -453,26 +453,103 @@ def test_golden_gpmasscor_f8_parity(dtype: type[np.floating[Any]]) -> None:
         rtsur_k=float(mc["rtsur"]),
     )
 
+    ps_in_f64 = np.exp(np.asarray(mc["lnsp_in"], dtype=np.float64).reshape(nlat, nlon))
+    rms_ps_in_f64 = float(np.sqrt(np.mean(ps_in_f64 ** 2)))
+    _, gauss_w = np.polynomial.legendre.leggauss(nlat)
+    area_w = (gauss_w[:, None] / (2.0 * nlon)) * np.ones((1, nlon), dtype=np.float64)
+    exp_mass_current = float(mc["pgmass0"])
+    exp_mass_target = float(mc["pgmassi"])
+    exp_dm = exp_mass_current - exp_mass_target
+    exp_dm_ratio_pct = 100.0 * exp_dm / exp_mass_target
+
     for mode_name in ("proportional", "weighted"):
         gold = mc["modes"][mode_name]
+        lnsp_gold = np.asarray(gold["lnsp_out"], dtype=np.float64).reshape(nlat, nlon)
+        ps_gold = np.exp(lnsp_gold)
+        delta_gold = ps_gold - ps_in_f64
+        exp_max_diff_pct = 100.0 * float(np.max(np.abs(delta_gold))) / rms_ps_in_f64
+        exp_rms_diff_pct = 100.0 * float(np.sqrt(np.mean(delta_gold ** 2))) / rms_ps_in_f64
         res = fp.diagnose_gpmasscor(
             lnsp_in,
             grid=grid,
             orog=orog_in if mode_name == "weighted" else None,
-            mass_target=float(mc["pgmassi"]),
-            mass_current=float(mc["pgmass0"]),
+            mass_target=exp_mass_target,
+            mass_current=exp_mass_current,
             mode=mode_name,
             ntrunc=int(mc["trunc"]),
             constants=mc_const,
             axis=(-2, -1),
         )
         assert res["lnsp_corrected"].dtype == dt
+        assert res["ps_corrected"].dtype == dt
+        assert res["delta_ps"].dtype == dt
         np.testing.assert_allclose(
             res["lnsp_corrected"],
-            np.asarray(gold["lnsp_out"], dtype=np.float64).reshape(nlat, nlon),
+            lnsp_gold,
             rtol=rtol,
             atol=atol,
             err_msg=f"gpmasscor {mode_name}:lnsp_corrected",
+        )
+        np.testing.assert_allclose(
+            res["ps_corrected"],
+            ps_gold,
+            rtol=rtol,
+            atol=10.0 if is_f32 else atol,
+            err_msg=f"gpmasscor {mode_name}:ps_corrected",
+        )
+        np.testing.assert_allclose(
+            res["delta_ps"],
+            delta_gold,
+            rtol=5e-4 if is_f32 else 1e-8,
+            atol=5e-2 if is_f32 else 1e-6,
+            err_msg=f"gpmasscor {mode_name}:delta_ps",
+        )
+        np.testing.assert_allclose(res["mass_current"], exp_mass_current, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(res["mass_target"], exp_mass_target, rtol=1e-12, atol=1e-12)
+        if not is_f32:
+            np.testing.assert_allclose(res["dm"], exp_dm, rtol=1e-11, atol=1e-11)
+            np.testing.assert_allclose(res["dm_ratio_pct"], exp_dm_ratio_pct, rtol=1e-11, atol=1e-11)
+            np.testing.assert_allclose(res["max_diff_pct"], exp_max_diff_pct, rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(res["rms_diff_pct"], exp_rms_diff_pct, rtol=1e-10, atol=1e-10)
+        else:
+            np.testing.assert_allclose(res["dm"], exp_dm, rtol=1e-4, atol=1e-2)
+            np.testing.assert_allclose(res["dm_ratio_pct"], exp_dm_ratio_pct, rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(res["max_diff_pct"], exp_max_diff_pct, rtol=5e-4, atol=5e-4)
+            np.testing.assert_allclose(res["rms_diff_pct"], exp_rms_diff_pct, rtol=5e-4, atol=5e-4)
+
+        if mode_name == "proportional":
+            assert "weights" not in res
+        else:
+            assert "weights" in res
+            assert res["weights"].dtype == dt
+            assert np.all(res["weights"] >= 0.0)
+            w_mean = float(np.sum(area_w * np.asarray(res["weights"], dtype=np.float64)))
+            assert w_mean > 0.0
+            lam = float(res["dm"]) / w_mean
+            np.testing.assert_allclose(
+                res["delta_ps"],
+                -lam * np.asarray(res["weights"], dtype=np.float64),
+                rtol=1e-5 if is_f32 else 1e-12,
+                atol=1e-3 if is_f32 else 1e-10,
+                err_msg=f"gpmasscor {mode_name}:weights",
+            )
+
+    if not is_f32:
+        res_auto_mc = fp.diagnose_gpmasscor(
+            lnsp_in,
+            grid=grid,
+            orog=orog_in,
+            mass_target=exp_mass_target,
+            mode="weighted",
+            ntrunc=int(mc["trunc"]),
+            constants=mc_const,
+            axis=(-2, -1),
+        )
+        np.testing.assert_allclose(
+            res_auto_mc["mass_current"],
+            float(mc["modes"]["weighted"]["ps_mean_before"]),
+            rtol=1e-12,
+            atol=1e-10,
         )
 
 
@@ -566,10 +643,55 @@ def test_golden_hybrid_dynamics_xarray_chunked_parity() -> None:
         ntrunc=int(mc["trunc"]),
         axis=(-2, -1),
     )
-    assert hasattr(mc_res["lnsp_corrected"].data, "__dask_graph__")
+    w_gold_lnsp = np.asarray(mc["modes"]["weighted"]["lnsp_out"], dtype=np.float64).reshape(nlat, nlon)
+    w_gold_ps = np.exp(w_gold_lnsp)
+    ps_in_mc = np.exp(np.asarray(mc["lnsp_in"], dtype=np.float64).reshape(nlat, nlon))
+    w_gold_delta = w_gold_ps - ps_in_mc
+    rms_ps_mc = float(np.sqrt(np.mean(ps_in_mc ** 2)))
+    _, gauss_w_mc = np.polynomial.legendre.leggauss(nlat)
+    area_w_mc = (gauss_w_mc[:, None] / (2.0 * nlon)) * np.ones((1, nlon), dtype=np.float64)
+    exp_mc_cur = float(mc["pgmass0"])
+    exp_mc_tgt = float(mc["pgmassi"])
+    exp_mc_dm = exp_mc_cur - exp_mc_tgt
+    for key in (
+        "lnsp_corrected",
+        "ps_corrected",
+        "delta_ps",
+        "weights",
+        "mass_current",
+        "mass_target",
+        "dm",
+        "dm_ratio_pct",
+        "max_diff_pct",
+        "rms_diff_pct",
+    ):
+        assert hasattr(mc_res[key].data, "__dask_graph__")
+    np.testing.assert_allclose(mc_res["lnsp_corrected"].compute().values[0], w_gold_lnsp, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(mc_res["ps_corrected"].compute().values[0], w_gold_ps, rtol=1e-11, atol=1e-11)
+    w_delta_got = mc_res["delta_ps"].compute().values[0]
+    w_weights_got = mc_res["weights"].compute().values[0]
+    np.testing.assert_allclose(w_delta_got, w_gold_delta, rtol=1e-8, atol=1e-6)
+    assert np.all(w_weights_got >= 0.0)
+    lam_mc = exp_mc_dm / float(np.sum(area_w_mc * w_weights_got))
+    np.testing.assert_allclose(w_delta_got, -lam_mc * w_weights_got, rtol=1e-12, atol=1e-10)
+    np.testing.assert_allclose(mc_res["mass_current"].compute().values[0], exp_mc_cur, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(mc_res["mass_target"].compute().values[0], exp_mc_tgt, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(mc_res["dm"].compute().values[0], exp_mc_dm, rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(
-        mc_res["lnsp_corrected"].compute().values[0],
-        np.asarray(mc["modes"]["weighted"]["lnsp_out"], dtype=np.float64).reshape(nlat, nlon),
+        mc_res["dm_ratio_pct"].compute().values[0],
+        100.0 * exp_mc_dm / exp_mc_tgt,
         rtol=1e-11,
         atol=1e-11,
+    )
+    np.testing.assert_allclose(
+        mc_res["max_diff_pct"].compute().values[0],
+        100.0 * float(np.max(np.abs(w_gold_delta))) / rms_ps_mc,
+        rtol=1e-10,
+        atol=1e-10,
+    )
+    np.testing.assert_allclose(
+        mc_res["rms_diff_pct"].compute().values[0],
+        100.0 * float(np.sqrt(np.mean(w_gold_delta ** 2))) / rms_ps_mc,
+        rtol=1e-10,
+        atol=1e-10,
     )

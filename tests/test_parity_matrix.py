@@ -383,9 +383,12 @@ def test_horizontal_surface_weights_and_zarr_parity_matrix(dtype) -> None:
 
     oro_s = np.full((3, ny, nx), 500.0, dtype=dtype)
     oro_t = np.full((3, ny, nx), 800.0, dtype=dtype)
-    cor_ref = fp.correct_surface_orography(oro_s, oro_t, t2m=t2m)
-    cor_chk = fp.correct_surface_orography(oro_s, oro_t, t2m=t2m, chunk_size=1)
-    np.testing.assert_allclose(cor_chk["t2m"], cor_ref["t2m"], rtol=rtol, atol=atol)
+    rh2m_in = np.linspace(-0.1, 1.1, 3 * ny * nx, dtype=dtype).reshape(3, ny, nx)
+    cor_ref = fp.correct_surface_orography(oro_s, oro_t, t2m=t2m, rh2m=rh2m_in)
+    cor_chk = fp.correct_surface_orography(oro_s, oro_t, t2m=t2m, rh2m=rh2m_in, chunk_size=1)
+    for k in ("t2m", "rh2m"):
+        np.testing.assert_allclose(cor_chk[k], cor_ref[k], rtol=rtol, atol=atol)
+    np.testing.assert_allclose(cor_ref["rh2m"], np.clip(rh2m_in, 0.0, 1.0), rtol=rtol, atol=atol)
 
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)

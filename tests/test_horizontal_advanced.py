@@ -71,14 +71,20 @@ def test_correct_surface_orography_identity_lapse_hydrostatic_and_xarray() -> No
         dims=("y", "x"),
         name="q2m",
     )
+    rh2m = xr.DataArray(
+        np.array([[0.75, 0.65], [0.55, 0.45]], dtype=np.float64),
+        dims=("y", "x"),
+        name="rh2m",
+    )
 
     # Exact identity when delta_z == 0
-    ident = correct_surface_orography(phi_src, phi_src, sp=sp, t2m=t2m, ts=ts, q2m=q2m)
+    ident = correct_surface_orography(phi_src, phi_src, sp=sp, t2m=t2m, ts=ts, q2m=q2m, rh2m=rh2m)
     assert isinstance(ident["sp"], xr.DataArray)
     np.testing.assert_array_equal(ident["sp"].values, sp.values)
     np.testing.assert_array_equal(ident["t2m"].values, t2m.values)
     np.testing.assert_array_equal(ident["ts"].values, ts.values)
     np.testing.assert_array_equal(ident["q2m"].values, q2m.values)
+    np.testing.assert_array_equal(ident["rh2m"].values, rh2m.values)
 
     # Non-zero delta_z: exact RDTDZ1 lapse rate, hydrostatic sp, exact round-trip
     adj = correct_surface_orography(phi_src, phi_tgt, sp=sp, t2m=t2m, ts=ts, q2m=q2m)
@@ -101,17 +107,49 @@ def test_correct_surface_orography_identity_lapse_hydrostatic_and_xarray() -> No
     np.testing.assert_allclose(back["t2m"].values, t2m.values, atol=1.0e-12)
     np.testing.assert_allclose(back["q2m"].values, q2m.values, atol=1.0e-14)
 
+    # rh2m clamping on non-zero delta_z (clip_humidity=True vs False, fractional vs percent)
+    # Note: [0, 0] has dz == 0 (exact identity); [0, 1], [1, 0], [1, 1] have dz != 0.
+    rh_oob = xr.DataArray(
+        np.array([[0.75, -0.15], [0.55, 1.25]], dtype=np.float64),
+        dims=("y", "x"),
+        name="rh2m",
+    )
+    adj_rh_clip = correct_surface_orography(
+        phi_src, phi_tgt, sp=sp, t2m=t2m, q2m=q2m, rh2m=rh_oob, clip_humidity=True
+    )
+    np.testing.assert_array_equal(adj_rh_clip["rh2m"].values, [[0.75, 0.0], [0.55, 1.0]])
+    assert adj_rh_clip["q2m"].values[0, 1] == 0.0
+    assert adj_rh_clip["q2m"].values[1, 1] > 0.0
+
+    adj_rh_noclip = correct_surface_orography(
+        phi_src, phi_tgt, sp=sp, t2m=t2m, rh2m=rh_oob, clip_humidity=False
+    )
+    np.testing.assert_array_equal(adj_rh_noclip["rh2m"].values, rh_oob.values)
+
+    rh_pct = xr.DataArray(
+        np.array([[75.0, -5.0], [55.0, 115.0]], dtype=np.float64),
+        dims=("y", "x"),
+        name="rh2m",
+    )
+    adj_rh_pct = correct_surface_orography(
+        phi_src, phi_tgt, sp=sp, t2m=t2m, rh2m=rh_pct, clip_humidity=True, rh_percent=True
+    )
+    np.testing.assert_array_equal(adj_rh_pct["rh2m"].values, [[75.0, 0.0], [55.0, 100.0]])
+
     # f32 dtype preservation & parity
     adj32 = correct_surface_orography(
         phi_src.astype(np.float32),
         phi_tgt.astype(np.float32),
         sp=sp.values.astype(np.float32),
         t2m=t2m.values.astype(np.float32),
+        rh2m=rh_oob.values.astype(np.float32),
     )
     assert adj32["sp"].dtype == np.float32
     assert adj32["t2m"].dtype == np.float32
+    assert adj32["rh2m"].dtype == np.float32
     np.testing.assert_allclose(adj32["sp"], adj["sp"].values, rtol=1.0e-5)
     np.testing.assert_allclose(adj32["t2m"], adj["t2m"].values, atol=1.0e-4)
+    np.testing.assert_allclose(adj32["rh2m"], adj_rh_clip["rh2m"].values, atol=1.0e-6)
 
 
 def test_clip_physical_fields_and_fphor12_dataset_and_numpy() -> None:
@@ -142,6 +180,106 @@ def test_clip_physical_fields_and_fphor12_dataset_and_numpy() -> None:
     np.testing.assert_array_equal(bin_mask, np.array([0.0, 1.0, 1.0], dtype=np.float32))
 
 
+def _achmt_analytical_ref(
+    t_low: np.ndarray,
+    q_low: np.ndarray,
+    u_low: np.ndarray,
+    v_low: np.ndarray,
+    ts: np.ndarray,
+    qs: np.ndarray,
+    z0m: np.ndarray,
+    z0h: np.ndarray,
+    *,
+    z_low: np.ndarray | float = 10.0,
+    p_surf: np.ndarray | float = 101_325.0,
+    z_t: float = 2.0,
+    z_u: float = 10.0,
+) -> dict[str, np.ndarray]:
+    rkbol = 1.380_658e-23
+    rnavo = 6.022_136_7e23
+    r_univ = rnavo * rkbol
+    rd = 1_000.0 * r_univ / 28.9644
+    rv = 1_000.0 * r_univ / 18.0153
+    rcpd = 3.5 * rd
+    retv = rv / rd - 1.0
+    rg = 9.806_65
+    rtt = 273.16
+    vkarmn = 0.4
+    b_louis = c_louis = d_louis = 5.0
+
+    def _es(temp: np.ndarray) -> np.ndarray:
+        t_c = np.maximum(temp, 32.19 + 1.0)
+        rtice = rtt - 23.0
+        alpha = np.minimum((np.maximum(np.minimum(t_c, rtt), rtice) - rtice) / 23.0, 1.0) ** 2
+        ew = np.exp(17.502 * (t_c - rtt) / (t_c - 32.19))
+        ei = np.exp(22.587 * (t_c - rtt) / (t_c + 0.7))
+        return 611.21 * (alpha * ew + (1.0 - alpha) * ei)
+
+    def _geleyn_weight(z_target: float, zl: np.ndarray, z0: np.ndarray, bn: np.ndarray, b_stab: np.ndarray, ri: np.ndarray) -> np.ndarray:
+        ratio = z_target / zl
+        b_eff = np.maximum(b_stab, 1.0e-12)
+        w_pos = (np.log1p(z_target / z0) + ratio * (b_eff - bn)) / b_eff
+        term1 = np.log1p(ratio * np.expm1(bn))
+        inner = np.maximum(1.0 + ratio * np.expm1(bn - b_eff), 1.0e-12)
+        w_neg = (term1 - np.log(inner)) / b_eff
+        w = np.where(ri >= 0.0, w_pos, w_neg)
+        return np.clip(w, 0.0, 1.0) if z_target <= np.min(zl) else np.maximum(w, 0.0)
+
+    ql = np.maximum(q_low, 0.0)
+    qsurf = np.maximum(qs, 0.0)
+    zm = np.maximum(z0m, 1.0e-5)
+    zh = np.maximum(z0h, 1.0e-6)
+    zl = np.maximum(np.asarray(z_low, dtype=np.float64), 2.0 * zm)
+    ps = np.maximum(np.asarray(p_surf, dtype=np.float64), 100.0)
+
+    sv_low = rcpd * t_low * (1.0 + retv * ql) + rg * zl
+    sv_surf = rcpd * ts * (1.0 + retv * qsurf)
+    u2 = np.maximum(u_low ** 2 + v_low ** 2, 1.0e-4)
+    ri = (rg * zl * 2.0 * (sv_low - sv_surf)) / (np.maximum(sv_low + sv_surf, 1.0) * u2)
+
+    bnm = np.log1p(zl / zm)
+    bnh = np.log1p(zl / zh)
+    cdn = (vkarmn / bnm) ** 2
+    chn = (vkarmn ** 2) / (bnm * bnh)
+
+    root = np.sqrt(np.maximum(1.0 + d_louis * ri, 1.0e-30))
+    fm_pos = 1.0 / (1.0 + 2.0 * b_louis * ri / root)
+    fh_pos = 1.0 / (1.0 + 3.0 * b_louis * ri * root)
+    neg_ri = np.maximum(-ri, 0.0)
+    fm_neg = 1.0 - (2.0 * b_louis * ri) / (1.0 + 3.0 * b_louis * c_louis * cdn * np.sqrt(neg_ri * (1.0 + zl / zm)))
+    fh_neg = 1.0 - (3.0 * b_louis * ri) / (1.0 + 3.0 * b_louis * c_louis * chn * np.sqrt(neg_ri * (1.0 + zl / zh)))
+
+    fm = np.where(ri >= 0.0, fm_pos, fm_neg)
+    fh = np.where(ri >= 0.0, fh_pos, fh_neg)
+    cd = np.maximum(cdn * fm, 1.0e-12)
+    ch = np.maximum(chn * fh, 1.0e-12)
+    sqrt_cd = np.sqrt(cd)
+    bm = vkarmn / sqrt_cd
+    bh = (vkarmn * sqrt_cd) / ch
+
+    wu = _geleyn_weight(z_u, zl, zm, bnm, bm, ri)
+    wt = _geleyn_weight(z_t, zl, zh, bnh, bh, ri)
+
+    t2m = np.maximum(ts + wt * (t_low - ts + (rg / rcpd) * zl) - (rg / rcpd) * z_t, 1.0)
+    p2m = ps * np.exp(-rg * z_t / (rd * t2m))
+    es_2m = _es(t2m)
+    zqs = np.minimum(es_2m / ((retv + 1.0) * p2m), 0.5)
+    q_sat_2m = zqs / (1.0 - retv * zqs)
+    q2m = np.clip(qsurf + wt * (ql - qsurf), 0.0, q_sat_2m)
+    rh2m = np.clip((p2m * q2m * (retv + 1.0)) / ((1.0 + retv * q2m) * es_2m), 0.0, 1.0)
+    u10m = wu * u_low
+    v10m = wu * v_low
+    wind_speed_10m = np.hypot(u10m, v10m)
+    return {
+        "t2m": t2m,
+        "q2m": q2m,
+        "rh2m": rh2m,
+        "u10m": u10m,
+        "v10m": v10m,
+        "wind_speed_10m": wind_speed_10m,
+    }
+
+
 def test_diagnose_surface_achmt_xarray_and_f32_parity() -> None:
     t_low = xr.DataArray(np.array([[288.0, 286.0], [290.0, 284.0]]), dims=("y", "x"))
     q_low = np.array([[0.006, 0.005], [0.007, 0.004]], dtype=np.float64)
@@ -156,12 +294,25 @@ def test_diagnose_surface_achmt_xarray_and_f32_parity() -> None:
     ds = diagnose_surface_achmt(t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low=z_low)
     assert isinstance(ds, xr.Dataset)
     assert set(ds.data_vars) == {"t2m", "q2m", "rh2m", "u10m", "v10m", "wind_speed_10m"}
+    ref = _achmt_analytical_ref(
+        t_low.values, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low=z_low
+    )
+    for k, exp in ref.items():
+        np.testing.assert_allclose(ds[k].values, exp, rtol=1.0e-12, atol=1.0e-12)
     assert np.all((ds["rh2m"].values >= 0.0) & (ds["rh2m"].values <= 1.0))
     np.testing.assert_allclose(
         ds["wind_speed_10m"].values,
         np.hypot(ds["u10m"].values, ds["v10m"].values),
         atol=1.0e-14,
     )
+
+    # Exact identity at z_low == 10 m: u10m == u_low and v10m == v_low across all regimes
+    at_10m = diagnose_surface_achmt(
+        t_low.values, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low=np.full((2, 2), 10.0)
+    )
+    np.testing.assert_allclose(at_10m["u10m"], u_low, atol=1.0e-13)
+    np.testing.assert_allclose(at_10m["v10m"], v_low, atol=1.0e-13)
+    np.testing.assert_allclose(at_10m["wind_speed_10m"], np.hypot(u_low, v_low), atol=1.0e-13)
 
     out32 = diagnose_surface_achmt(
         t_low.values.astype(np.float32),
@@ -174,9 +325,17 @@ def test_diagnose_surface_achmt_xarray_and_f32_parity() -> None:
         z0h.astype(np.float32),
         z_low=z_low.astype(np.float32),
     )
-    assert out32["t2m"].dtype == np.float32
-    np.testing.assert_allclose(out32["t2m"], ds["t2m"].values, atol=1.0e-4)
-    np.testing.assert_allclose(out32["wind_speed_10m"], ds["wind_speed_10m"].values, atol=1.0e-5)
+    f32_atol = {
+        "t2m": 1.0e-4,
+        "q2m": 1.0e-6,
+        "rh2m": 1.0e-5,
+        "u10m": 1.0e-5,
+        "v10m": 1.0e-5,
+        "wind_speed_10m": 1.0e-5,
+    }
+    for k, atol32 in f32_atol.items():
+        assert out32[k].dtype == np.float32
+        np.testing.assert_allclose(out32[k], ds[k].values, rtol=1.0e-5, atol=atol32)
 
 
 def test_rotate_vector_and_tensor_field_orthogonality_broadcast_and_inverse() -> None:

@@ -501,12 +501,57 @@ def test_gpmasscor_grids_dask_f32_and_accessors(grid_spec: str) -> None:
     lnsp = np.log(ps_init + 250.0)
     orog = 4000.0 * (np.cos(lat_r) ** 2) * np.cos(2.0 * lon_r)
 
+    ps_in = np.exp(lnsp)
+    rms_ps_in = float(np.sqrt(np.mean(ps_in ** 2)))
+
     mc_prop = fp.diagnose_gpmasscor(lnsp, grid=g, mass_target=101_000.0, mode="proportional")
     mc_wght = fp.diagnose_gpmasscor(lnsp, grid=g, orog=orog, mass_target=101_000.0, mode="weighted")
     assert "weights" not in mc_prop
     assert "weights" in mc_wght
     assert np.all(mc_wght["ps_corrected"] > 0.0)
-    np.testing.assert_allclose(np.exp(mc_wght["lnsp_corrected"]), mc_wght["ps_corrected"], rtol=1e-12)
+    assert np.all(mc_wght["weights"] >= 0.0)
+    assert np.any(mc_wght["weights"] > 0.0)
+    for res in (mc_prop, mc_wght):
+        np.testing.assert_allclose(np.exp(res["lnsp_corrected"]), res["ps_corrected"], rtol=1e-12)
+        np.testing.assert_allclose(res["ps_corrected"], ps_in + res["delta_ps"], rtol=1e-12, atol=1e-9)
+        np.testing.assert_allclose(res["mass_target"], 101_000.0, rtol=1e-14)
+        np.testing.assert_allclose(res["dm"], res["mass_current"] - res["mass_target"], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            res["dm_ratio_pct"],
+            100.0 * res["dm"] / res["mass_target"],
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        assert 0.0 < float(res["rms_diff_pct"]) <= float(res["max_diff_pct"])
+
+    if grid_spec in ("F16", "O16"):
+        # Direct Gaussian grid: verify exact proportional/weighted delta_ps, weights, and diff %
+        np.testing.assert_allclose(mc_prop["mass_current"], mc_wght["mass_current"], rtol=1e-14)
+        np.testing.assert_allclose(
+            mc_prop["delta_ps"],
+            ps_in * (mc_prop["mass_target"] / mc_prop["mass_current"] - 1.0),
+            rtol=1e-12,
+            atol=1e-9,
+        )
+        lam = float(
+            -np.sum(mc_wght["delta_ps"] * mc_wght["weights"])
+            / np.sum(mc_wght["weights"] ** 2)
+        )
+        assert lam > 0.0
+        np.testing.assert_allclose(mc_wght["delta_ps"], -lam * mc_wght["weights"], rtol=1e-12, atol=1e-9)
+        for res in (mc_prop, mc_wght):
+            np.testing.assert_allclose(
+                res["max_diff_pct"],
+                100.0 * float(np.max(np.abs(res["delta_ps"]))) / rms_ps_in,
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                res["rms_diff_pct"],
+                100.0 * float(np.sqrt(np.mean(res["delta_ps"] ** 2))) / rms_ps_in,
+                rtol=1e-12,
+                atol=1e-12,
+            )
 
     # Batched (nt=2) float32 with spatial-only orog, per-timestep mass_target, chunk_size=1 & Dask
     nt = 2
@@ -516,14 +561,39 @@ def test_gpmasscor_grids_dask_f32_and_accessors(grid_spec: str) -> None:
         lnsp_2, grid=g, orog=orog.astype(np.float32), mass_target=targets, mode="weighted", chunk_size=1
     )
     assert mc_batched["ps_corrected"].dtype == np.float32
+    assert mc_batched["delta_ps"].dtype == np.float32
+    assert mc_batched["weights"].dtype == np.float32
     assert mc_batched["mass_target"].shape == (nt,)
     np.testing.assert_allclose(mc_batched["mass_target"], targets, rtol=1e-12)
+    np.testing.assert_allclose(
+        mc_batched["dm"],
+        mc_batched["mass_current"] - mc_batched["mass_target"],
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        mc_batched["dm_ratio_pct"],
+        100.0 * mc_batched["dm"] / mc_batched["mass_target"],
+        rtol=1e-12,
+        atol=1e-12,
+    )
 
     fp.register_xarray_accessor()
     hdims = ("y", "x") if lnsp.ndim == 2 else ("cell",)
     lnsp_da = xr.DataArray(da.from_array(lnsp_2, chunks=(1, *lnsp.shape)), dims=("time", *hdims), name="lnsp")
     orog_da = xr.DataArray(orog.astype(np.float32), dims=hdims, name="orog")
     mc_da = lnsp_da.fp.diagnose_gpmasscor(grid=g, orog=orog_da, mass_target=targets, mode="weighted")
-    assert da.core.is_dask_collection(mc_da["ps_corrected"].data)
-    np.testing.assert_allclose(mc_da["ps_corrected"].compute().values, mc_batched["ps_corrected"], rtol=1e-6)
-    assert math.isfinite(float(mc_da["rms_diff_pct"].compute().values[0]))
+    for k in (
+        "lnsp_corrected",
+        "ps_corrected",
+        "delta_ps",
+        "weights",
+        "mass_current",
+        "mass_target",
+        "dm",
+        "dm_ratio_pct",
+        "max_diff_pct",
+        "rms_diff_pct",
+    ):
+        assert da.core.is_dask_collection(mc_da[k].data)
+        np.testing.assert_allclose(mc_da[k].compute().values, mc_batched[k], rtol=1e-6, atol=1e-6)

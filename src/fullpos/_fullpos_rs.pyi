@@ -1804,10 +1804,10 @@ def physics_ocean_skin_temperature(
     *,
     u_stokes: Any | None = None,
     v_stokes: Any | None = None,
-    dt_seconds: float = 3600.0,
+    dt_seconds: float = 900.0,
     cool_skin: bool = True,
     warm_layer: bool = True,
-    langmuir: bool = False,
+    langmuir: bool = True,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
@@ -5831,7 +5831,7 @@ class StreamingOceanVerticalAccumulator:
         extrapolate: str = "nan",
         eos: str = "teos10",
         p_ref: float = 0.0,
-        inversion_mode: str = "monotone_envelope",
+        inversion_mode: str = "first_crossing",
         input_itemsize: int = 8,
     ) -> StreamingOceanVerticalAccumulator: ...
     @property

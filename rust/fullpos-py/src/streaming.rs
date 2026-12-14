@@ -2200,7 +2200,7 @@ impl_streaming_pymethods!(
     finalize_2d: finalize,
     {
         #[staticmethod]
-        #[pyo3(signature = (mode, ncol, nlev, dst_coords, bottom_depth=None, positive_down=true, method="linear", extrapolate="nan", eos="teos10", p_ref=0.0, inversion_mode="monotone_envelope", input_itemsize=8))]
+        #[pyo3(signature = (mode, ncol, nlev, dst_coords, bottom_depth=None, positive_down=true, method="linear", extrapolate="nan", eos="teos10", p_ref=0.0, inversion_mode="first_crossing", input_itemsize=8))]
         #[allow(clippy::too_many_arguments)]
         fn create(
             mode: &str,

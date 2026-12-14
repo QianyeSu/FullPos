@@ -1554,10 +1554,10 @@ fn physics_screen_level<'py>(
     *,
     u_stokes=None,
     v_stokes=None,
-    dt_seconds=3600.0,
+    dt_seconds=900.0,
     cool_skin=true,
     warm_layer=true,
-    langmuir=false,
+    langmuir=true,
     constants=None,
     surface_constants=None
 ))]
