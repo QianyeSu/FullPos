@@ -347,7 +347,7 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
     up = diagnose_simplified_updraft(
         pqenh, pgeo, pgeoh, paph, pqsen, psenh,
         ptu_c, pqu_c, plu_c, pwu2h_c, psuh_c, pbuoh_c, klab_c, llgo_on,
-        kindex=nlev - 1, k_jkstart=nlev - 1, ldrain1d=False, ldmixs=True, axis=0,
+        kindex=nlev - 2, k_jkstart=nlev - 2, ldrain1d=False, ldmixs=True, axis=0,
     )
     cup_gold = c["cupdra_golden"]
     for py_k, f_k in (

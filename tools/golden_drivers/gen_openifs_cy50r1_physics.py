@@ -759,7 +759,7 @@ def _build_downdraft_and_cupdra_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     kstup_c = _i32(np.full(ncol, nlev))
 
     lib.cy50r1_cupdra_c(
-        ncol, nlev, nlev, nlev, _ptr_i32(ldgo), 0, 1,
+        ncol, nlev, nlev - 1, nlev - 1, _ptr_i32(ldgo), 0, 1,
         _ptr_f64(pqenh), _ptr_f64(pgeo), _ptr_f64(pgeoh), _ptr_f64(paph),
         _ptr_f64(pqsen), _ptr_f64(psenh),
         _ptr_f64(ptu_c), _ptr_f64(pqu_c), _ptr_f64(plu_c),
