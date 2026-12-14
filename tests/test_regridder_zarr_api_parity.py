@@ -345,7 +345,7 @@ def test_two_stage_zarr_datetime_cf_and_per_field_mask_parity(
         ["2020-01-01T00:00", "2020-01-01T06:00", "2020-01-01T12:00", "2020-01-01T18:00"],
         dtype="datetime64[ns]",
     )
-    deltas = np.array([0, 6, 12, 18], dtype="timedelta64[h]").astype("timedelta64[ns]")
+    deltas = np.array([0, 6, 12, 24], dtype="timedelta64[h]").astype("timedelta64[ns]")
     rng = np.random.default_rng(606)
     t_vals = rng.normal(280.0, 2.0, size=(4, 18, 36)).astype(np.float64)
     u_vals = rng.normal(5.0, 1.0, size=(4, 18, 36)).astype(np.float64)
@@ -400,10 +400,16 @@ def test_two_stage_zarr_datetime_cf_and_per_field_mask_parity(
     assert plan.strategy == "two_stage_temp_store"
     out = plan.execute()
 
-    assert zarr.open_group(dst_store, mode="r")["t"].dtype == np.int16
+    z_grp = zarr.open_group(dst_store, mode="r")
+    assert z_grp["t"].dtype == np.int16
+    assert z_grp["lead_time"].attrs.get("dtype") == str(deltas.dtype)
+    assert "units" in z_grp["lead_time"].attrs
+    assert out["lead_time"].dtype == deltas.dtype
     np.testing.assert_array_equal(out["valid_time"].values, times)
     np.testing.assert_array_equal(out["lead_time"].values, deltas)
     np.testing.assert_array_equal(out["step_id"].values, np.array([10, 20, 30, 40], dtype=np.int32))
+    out_raw = xr.open_dataset(dst_store, engine="zarr", decode_timedelta=False)
+    assert out_raw["lead_time"].dtype.kind in ("i", "u")
 
     reg = Regridder(src_grid, tgt_grid, method="bilinear")
     ref_t = Regridder(src_grid, tgt_grid, method="bilinear", src_mask=mask_3d).regrid_data_array(ds["t"])

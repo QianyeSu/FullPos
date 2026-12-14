@@ -1832,14 +1832,18 @@ def _merge_cf_time_encoding(
             "calendar": da_enc.get("calendar", "proleptic_gregorian"),
             "dtype": da_enc.get("dtype", np.dtype("int64")),
         }
+        for k, v in defaults.items():
+            merged.setdefault(k, v)
     else:
         default_units = "nanoseconds" if fine_unit else "seconds"
-        defaults = {
-            "units": da_enc.get("units", default_units),
-            "dtype": da_enc.get("dtype", np.dtype("int64")),
-        }
-    for k, v in defaults.items():
-        merged.setdefault(k, v)
+        if "units" in merged and "dtype" not in merged:
+            merged["dtype"] = da_enc.get("dtype", np.dtype("int64"))
+        elif "dtype" in merged and "units" not in merged:
+            merged["units"] = da_enc.get("units", default_units)
+        merged["_fullpos_timedelta_units"] = str(merged.get("units") or da_enc.get("units", default_units))
+        merged["_fullpos_timedelta_dtype"] = np.dtype(
+            merged.get("dtype") or da_enc.get("dtype", np.dtype("int64"))
+        )
     return merged
 
 
@@ -2182,13 +2186,20 @@ def _initialize_zarr_store(
         for name in streamed_vars:
             meta = clean_encoding.get(name, {})
             shape = meta["_fullpos_shape"]
-            target_dtype = np.dtype(meta.get("dtype", meta["_fullpos_dtype"]))
+            orig_dtype = np.dtype(meta["_fullpos_dtype"])
+            target_dtype = np.dtype(
+                meta.get("dtype", meta.get("_fullpos_timedelta_dtype", orig_dtype))
+            )
             dims = meta["_fullpos_dims"]
             chunks = meta["chunks"]
             attrs = _sanitize_zarr_attrs(meta.get("_fullpos_attrs", {}))
             for cf_k in ("scale_factor", "add_offset", "calendar", "units"):
                 if cf_k in meta and cf_k not in attrs:
                     attrs[cf_k] = _sanitize_zarr_attrs({cf_k: meta[cf_k]})[cf_k]
+            if orig_dtype.kind == "m":
+                if "units" not in attrs and "_fullpos_timedelta_units" in meta:
+                    attrs["units"] = str(meta["_fullpos_timedelta_units"])
+                attrs.setdefault("dtype", str(orig_dtype))
             if (
                 eff_format == 3
                 and "_FillValue" in meta
