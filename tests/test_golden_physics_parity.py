@@ -399,6 +399,45 @@ def test_golden_voskin_parity(dtype: type[np.floating[Any]]) -> None:
     is_f32 = dt == np.float32
     rtol = 5e-4 if is_f32 else 1e-11
     atol = 2e-2 if is_f32 else 1e-12
+    delta_rtol = 1e-4 if is_f32 else 1e-11
+    delta_atol = 5e-4 if is_f32 else 1e-12
+    ustar_rtol = 1e-5 if is_f32 else 1e-11
+    ustar_atol = 1e-5 if is_f32 else 1e-12
+
+    tc = fp_phys.ThermodynamicConstants()
+    sc = fp_phys.SurfaceLayerConstants()
+    retv_exact = (tc.rv - tc.rd) / tc.rd
+    ssr_f64 = np.asarray(case["ssr"], dtype=np.float64)
+    slr_f64 = np.asarray(case["slr"], dtype=np.float64)
+    sshf_f64 = np.asarray(case["sshf"], dtype=np.float64)
+    slhf_f64 = np.asarray(case["slhf"], dtype=np.float64)
+    ewss_f64 = np.asarray(case["ewss"], dtype=np.float64)
+    nsss_f64 = np.asarray(case["nsss"], dtype=np.float64)
+    u_f64 = np.asarray(case["u"], dtype=np.float64)
+    v_f64 = np.asarray(case["v"], dtype=np.float64)
+    t_prev_f64 = np.asarray(case["t_skin_prev"], dtype=np.float64)
+    sst_f64 = np.asarray(case["sst"], dtype=np.float64)
+    if is_f32:
+        ssr_in = _arr(case["ssr"], dt).astype(np.float64)
+        slr_in = _arr(case["slr"], dt).astype(np.float64)
+        sshf_in = _arr(case["sshf"], dt).astype(np.float64)
+        slhf_in = _arr(case["slhf"], dt).astype(np.float64)
+        ewss_in = _arr(case["ewss"], dt).astype(np.float64)
+        nsss_in = _arr(case["nsss"], dt).astype(np.float64)
+        u_in = _arr(case["u"], dt).astype(np.float64)
+        v_in = _arr(case["v"], dt).astype(np.float64)
+        t_prev_in = _arr(case["t_skin_prev"], dt).astype(np.float64)
+    else:
+        ssr_in, slr_in, sshf_in, slhf_in = ssr_f64, slr_f64, sshf_f64, slhf_f64
+        ewss_in, nsss_in, u_in, v_in, t_prev_in = ewss_f64, nsss_f64, u_f64, v_f64, t_prev_f64
+    zrowq = slhf_in / tc.lv
+    zrowt = sshf_in / tc.cp_dry
+    zbuo = tc.g * (-retv_exact * zrowq - zrowt / t_prev_in) / sc.ocean_rho_a
+    zwst2 = np.where((zbuo < 0.0) | (sc.pbl_height_m <= 0.0), 0.0, np.cbrt(np.maximum(zbuo * sc.pbl_height_m, 0.0)) ** 2)
+    zdu2 = np.maximum(sc.repdu2, u_in ** 2 + v_in ** 2)
+    zust2 = (np.hypot(ewss_in, nsss_in) / sc.ocean_rho_a) * ((zdu2 + zwst2) / zdu2)
+    u_star_air_exp = np.maximum(np.sqrt(zust2), sc.repust)
+    delta_cool_exp = np.asarray(case["golden"]["cool_skin_only"], dtype=np.float64) - sst_f64
 
     for warm_layer, cool_skin, langmuir, label in (
         (True, True, False, "warm_and_cool_no_langmuir"),
@@ -423,12 +462,60 @@ def test_golden_voskin_parity(dtype: type[np.floating[Any]]) -> None:
             warm_layer=warm_layer,
             langmuir=langmuir,
         )
+        gold_t_skin = np.asarray(case["golden"][label], dtype=np.float64)
+        delta_warm_exp = (
+            np.zeros_like(gold_t_skin)
+            if not warm_layer
+            else gold_t_skin - sst_f64 - delta_cool_exp
+        )
+        np.testing.assert_allclose(res["t_skin"], gold_t_skin, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(res["delta_cool"], delta_cool_exp, rtol=delta_rtol, atol=delta_atol)
+        np.testing.assert_allclose(res["delta_warm"], delta_warm_exp, rtol=delta_rtol, atol=delta_atol)
+        np.testing.assert_allclose(res["u_star_air"], u_star_air_exp, rtol=ustar_rtol, atol=ustar_atol)
         np.testing.assert_allclose(
             res["t_skin"],
-            np.asarray(case["golden"][label], dtype=np.float64),
-            rtol=rtol,
-            atol=atol,
+            _arr(case["sst"], dt) + res["delta_warm"] + res["delta_cool"],
+            rtol=1e-5 if is_f32 else 1e-12,
+            atol=1e-4 if is_f32 else 1e-12,
         )
+
+
+def test_voskin_default_config_matches_rust_domain_default() -> None:
+    if not _has_native_backend():
+        pytest.skip("compiled fullpos._fullpos_rs extension not available")
+    from fullpos import physics as fp_phys
+
+    case = _load_physics_cases()["voskin"]
+    dt = np.dtype(np.float64)
+    args = (
+        _arr(case["ssr"], dt),
+        _arr(case["slr"], dt),
+        _arr(case["sshf"], dt),
+        _arr(case["slhf"], dt),
+        _arr(case["ewss"], dt),
+        _arr(case["nsss"], dt),
+        _arr(case["u"], dt),
+        _arr(case["v"], dt),
+        _arr(case["t_skin_prev"], dt),
+        _arr(case["sst"], dt),
+    )
+    kw_stokes = {
+        "u_stokes": _arr(case["u_stokes"], dt),
+        "v_stokes": _arr(case["v_stokes"], dt),
+    }
+    res_default = fp_phys.diagnose_ocean_skin_temperature(*args, **kw_stokes)
+    res_rust_default = fp_phys.diagnose_ocean_skin_temperature(
+        *args,
+        **kw_stokes,
+        dt_seconds=900.0,
+        cool_skin=True,
+        warm_layer=True,
+        langmuir=True,
+    )
+    for key in ("t_skin", "delta_cool", "delta_warm", "u_star_air"):
+        np.testing.assert_array_equal(res_default[key], res_rust_default[key])
+    # Confirm defaults are not the legacy 3600s / langmuir=False mismatch.
+    assert not np.allclose(res_default["delta_warm"], np.asarray(case["golden"]["warm_and_cool_no_langmuir"], dtype=np.float64) - _arr(case["sst"], dt) - res_default["delta_cool"])
 
 
 def test_golden_physics_xarray_chunked_parity() -> None:

@@ -1455,7 +1455,7 @@ class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
         extrapolate: str = "nan",
         eos: str = "teos10",
         p_ref: float = 0.0,
-        inversion_mode: str = "monotone_envelope",
+        inversion_mode: str = "first_crossing",
         input_itemsize: int = 8,
         vertical_axis: int | None = None,
     ) -> StreamingOceanVerticalAccumulator:

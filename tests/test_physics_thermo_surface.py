@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import pathlib
 import subprocess
 import sys
@@ -506,15 +507,69 @@ def test_native_surface_layer_end_to_end(dtype: Any) -> None:
     sst = np.array([298.0, 298.0], dtype=dtype)
     t_prev = np.array([297.9, 297.8], dtype=dtype)
 
-    skin = fp_physics.diagnose_ocean_skin_temperature(
+    u_stokes_o = np.array([0.05, 0.10], dtype=dtype)
+    v_stokes_o = np.array([0.01, -0.02], dtype=dtype)
+
+    skin_default = fp_physics.diagnose_ocean_skin_temperature(
         ssr, slr, sshf_o, slhf_o, ewss_o, nsss_o, u_o, v_o, t_prev, sst,
-        langmuir=True,
-        u_stokes=np.array([0.05, 0.10], dtype=dtype),
-        v_stokes=np.array([0.01, -0.02], dtype=dtype),
+        u_stokes=u_stokes_o,
+        v_stokes=v_stokes_o,
     )
-    assert skin["t_skin"].dtype == np.dtype(dtype)
-    assert skin["delta_warm"][0] > 0.0
-    assert skin["delta_cool"][1] < 0.0
+    skin_explicit_rust_default = fp_physics.diagnose_ocean_skin_temperature(
+        ssr, slr, sshf_o, slhf_o, ewss_o, nsss_o, u_o, v_o, t_prev, sst,
+        u_stokes=u_stokes_o,
+        v_stokes=v_stokes_o,
+        dt_seconds=900.0,
+        cool_skin=True,
+        warm_layer=True,
+        langmuir=True,
+    )
+    skin_nolang = fp_physics.diagnose_ocean_skin_temperature(
+        ssr, slr, sshf_o, slhf_o, ewss_o, nsss_o, u_o, v_o, t_prev, sst,
+        u_stokes=u_stokes_o,
+        v_stokes=v_stokes_o,
+        dt_seconds=900.0,
+        cool_skin=True,
+        warm_layer=True,
+        langmuir=False,
+    )
+    assert skin_default["t_skin"].dtype == np.dtype(dtype)
+    for k in sl_mod._OCEAN_SKIN_FIELDS:
+        assert skin_default[k].dtype == np.dtype(dtype)
+        np.testing.assert_array_equal(skin_default[k], skin_explicit_rust_default[k])
+    assert skin_default["delta_warm"][0] > 0.0
+    assert skin_default["delta_warm"][0] < skin_nolang["delta_warm"][0]
+    assert skin_default["delta_cool"][1] < 0.0
+    assert np.all(skin_default["u_star_air"] > 1.0e-4)
+    np.testing.assert_allclose(
+        skin_default["t_skin"],
+        sst + skin_default["delta_warm"] + skin_default["delta_cool"],
+        rtol=1e-6 if dtype == np.float32 else 1e-14,
+        atol=1e-5 if dtype == np.float32 else 1e-14,
+    )
+
+
+def test_ocean_skin_defaults_match_rust_ocean_skin_config() -> None:
+    expected = {
+        "dt_seconds": 900.0,
+        "cool_skin": True,
+        "warm_layer": True,
+        "langmuir": True,
+    }
+    fullpos.register_xarray_accessor()
+    da_sig = inspect.signature(xa.FullposDataArrayAccessor.diagnose_ocean_skin_temperature)
+    ds_sig = inspect.signature(xa.FullposDatasetAccessor.diagnose_ocean_skin_temperature)
+    py_sig = inspect.signature(fp_physics.diagnose_ocean_skin_temperature)
+    for sig in (py_sig, da_sig, ds_sig):
+        for param_name, exp_val in expected.items():
+            assert sig.parameters[param_name].default == exp_val
+
+    if _has_thermo_surface_native():
+        import fullpos._fullpos_rs as rs
+
+        rs_sig = inspect.signature(rs.physics_ocean_skin_temperature)
+        for param_name, exp_val in expected.items():
+            assert rs_sig.parameters[param_name].default == exp_val
 
 
 @pytest.mark.skipif(
