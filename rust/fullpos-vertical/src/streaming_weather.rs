@@ -67,6 +67,39 @@ fn validate_weather_chunk(
     Ok(chunk_levels)
 }
 
+#[inline]
+fn weather_seam_dir(hydro: &HydrostaticStreamState) -> StreamDirection {
+    if hydro.is_reversed() {
+        StreamDirection::TopDown
+    } else {
+        StreamDirection::BottomUp
+    }
+}
+
+#[inline(always)]
+fn chunk_level_index(step: usize, chunk_levels: usize, reversed: bool) -> usize {
+    if reversed {
+        step
+    } else {
+        chunk_levels - 1 - step
+    }
+}
+
+#[inline(always)]
+fn ordered_hybrid_layer_pressures(
+    p0: f64,
+    p1: f64,
+    k_glob: usize,
+    nlev: usize,
+    reversed: bool,
+) -> ((f64, f64), bool) {
+    if reversed {
+        ((p1, p0), k_glob == nlev - 1)
+    } else {
+        ((p0, p1), k_glob == 0)
+    }
+}
+
 /// Generate a disjoint horizontal tile struct + 1D / strided parallel dispatcher for a
 /// streaming weather accumulator. Every tile owns non-overlapping `&mut [...]` slices of width
 /// `stream_tile_cols()`, preventing locks and false sharing across Rayon workers.
@@ -240,8 +273,8 @@ impl StreamingFreezingLevelAccumulator {
         let phis: Vec<f64> = zs.iter().map(|&z| z * constants.g).collect();
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, Some(&phis), constants)?;
         let nlev = hydro.nlev();
-        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?
-            .with_half_seam();
+        let mut seam =
+            ChunkSeamState::new(ncol, nlev, 1, 1, weather_seam_dir(&hydro), true)?.with_half_seam();
         seam.fill_nan();
         Ok(Self {
             ncol,
@@ -330,6 +363,7 @@ impl StreamingFreezingLevelAccumulator {
         let ak = hparts.ak;
         let bk = hparts.bk;
         let ps = hparts.ps;
+        let reversed = hparts.reversed;
         let has_zero_top = hparts.has_zero_top;
 
         let sm = seam.split_mut();
@@ -342,6 +376,7 @@ impl StreamingFreezingLevelAccumulator {
         );
         let ctx = FreezingStepCtx {
             nlev,
+            reversed,
             target_temp,
             crossing_mode,
             can_early_exit,
@@ -381,7 +416,8 @@ impl StreamingFreezingLevelAccumulator {
                     let ps_j = ps[j];
                     let zs_j = z_sfc[j];
                     let off = j * chunk_levels;
-                    for lk in (0..chunk_levels).rev() {
+                    for step in 0..chunk_levels {
+                        let lk = chunk_level_index(step, chunk_levels, reversed);
                         let k_glob = k_start + lk;
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
@@ -411,10 +447,11 @@ impl StreamingFreezingLevelAccumulator {
                 let mut t_scratch = RowBuf::new();
                 let mut q_scratch = RowBuf::new();
                 let mut tile_done = 0usize;
-                for lk in (0..chunk_levels).rev() {
+                for step in 0..chunk_levels {
                     if can_early_exit && active_cols == 0 {
                         break;
                     }
+                    let lk = chunk_level_index(step, chunk_levels, reversed);
                     let k_glob = k_start + lk;
                     let a0 = ak[k_glob];
                     let b0 = bk[k_glob];
@@ -502,6 +539,7 @@ define_weather_tile!(FreezingTile, {
 
 struct FreezingStepCtx {
     nlev: usize,
+    reversed: bool,
     target_temp: f64,
     crossing_mode: FreezingCrossingMode,
     can_early_exit: bool,
@@ -526,9 +564,11 @@ impl FreezingTile<'_> {
         let (p0, p1) = p_pair;
         let (ps_j, zs_j) = sfc;
         let (t_k, q_k) = tq;
-        let pf_k = 0.5 * (p0 + p1);
+        let ((pt, pb), is_top) =
+            ordered_hybrid_layer_pressures(p0, p1, k_glob, ctx.nlev, ctx.reversed);
+        let pf_k = 0.5 * (pt + pb);
         let (lnpr, alph) =
-            eval_gphpre_layer_fast(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+            eval_gphpre_layer_fast(pt, pb, is_top, ctx.has_zero_top, ctx.top_pressure);
         let r_moist = if ctx.has_q {
             ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k
         } else {
@@ -538,7 +578,12 @@ impl FreezingTile<'_> {
         let z_k = (self.phi_half[lj] + alph * rt) * ctx.inv_g;
         self.phi_half[lj] += rt * lnpr;
 
-        if k_glob == ctx.nlev - 1 {
+        let is_surface = if ctx.reversed {
+            k_glob == 0
+        } else {
+            k_glob == ctx.nlev - 1
+        };
+        if is_surface {
             self.t_bot[lj] = t_k;
             if is_freezing_surface_zero(ctx.crossing_mode, t_k, ctx.target_temp) {
                 self.out_h[lj] = zs_j;
@@ -715,7 +760,7 @@ impl StreamingCloudBaseAccumulator {
         let phis: Vec<f64> = zs.iter().map(|&z| z * constants.g).collect();
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, Some(&phis), constants)?;
         let nlev = hydro.nlev();
-        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, weather_seam_dir(&hydro), true)?;
         seam.fill_nan();
         Ok(Self {
             ncol,
@@ -786,6 +831,7 @@ impl StreamingCloudBaseAccumulator {
             &[Some(t_chunk.len()), q_chunk.map(FloatSlice::len)],
         )?;
         let ncol = self.ncol;
+        let nlev = self.nlev;
         let base_threshold = self.base_threshold;
         let ceiling_threshold = self.ceiling_threshold;
         let Self {
@@ -810,9 +856,12 @@ impl StreamingCloudBaseAccumulator {
         let ak = hparts.ak;
         let bk = hparts.bk;
         let ps = hparts.ps;
+        let reversed = hparts.reversed;
         let has_zero_top = hparts.has_zero_top;
         let sm = seam.split_mut();
         let ctx = CloudBaseStepCtx {
+            nlev,
+            reversed,
             base_threshold,
             ceiling_threshold,
             has_q: q_chunk.is_some(),
@@ -850,7 +899,8 @@ impl StreamingCloudBaseAccumulator {
                     let ps_j = ps[j];
                     let zs_j = z_sfc[j];
                     let off = j * chunk_levels;
-                    for lk in (0..chunk_levels).rev() {
+                    for step in 0..chunk_levels {
+                        let lk = chunk_level_index(step, chunk_levels, reversed);
                         let k_glob = k_start + lk;
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
@@ -878,10 +928,11 @@ impl StreamingCloudBaseAccumulator {
                 let mut t_scratch = RowBuf::new();
                 let mut q_scratch = RowBuf::new();
                 let mut tile_done = 0usize;
-                for lk in (0..chunk_levels).rev() {
+                for step in 0..chunk_levels {
                     if active_cols == 0 {
                         break;
                     }
+                    let lk = chunk_level_index(step, chunk_levels, reversed);
                     let k_glob = k_start + lk;
                     let a0 = ak[k_glob];
                     let b0 = bk[k_glob];
@@ -932,6 +983,8 @@ define_weather_tile!(CloudBaseTile, {
 });
 
 struct CloudBaseStepCtx {
+    nlev: usize,
+    reversed: bool,
     base_threshold: f64,
     ceiling_threshold: f64,
     has_q: bool,
@@ -954,9 +1007,11 @@ impl CloudBaseTile<'_> {
     ) -> bool {
         let (p0, p1) = p_pair;
         let (cc, t_k, q_k) = cctq;
-        let pf_k = 0.5 * (p0 + p1);
+        let ((pt, pb), is_top) =
+            ordered_hybrid_layer_pressures(p0, p1, k_glob, ctx.nlev, ctx.reversed);
+        let pf_k = 0.5 * (pt + pb);
         let (lnpr, alph) =
-            eval_gphpre_layer_fast(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+            eval_gphpre_layer_fast(pt, pb, is_top, ctx.has_zero_top, ctx.top_pressure);
         let r_moist = if ctx.has_q {
             ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k
         } else {
@@ -1107,8 +1162,8 @@ impl StreamingSrhAccumulator {
         };
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, Some(&orog_v), constants)?;
         let nlev = hydro.nlev();
-        let seam = ChunkSeamState::new(ncol, nlev, 1, 2, StreamDirection::BottomUp, true)?
-            .with_half_seam();
+        let seam =
+            ChunkSeamState::new(ncol, nlev, 1, 2, weather_seam_dir(&hydro), true)?.with_half_seam();
         Ok(Self {
             ncol,
             nlev,
@@ -1202,6 +1257,7 @@ impl StreamingSrhAccumulator {
         let ak = hparts.ak;
         let bk = hparts.bk;
         let ps = hparts.ps;
+        let reversed = hparts.reversed;
         let has_zero_top = hparts.has_zero_top;
 
         let sm = seam.split_mut();
@@ -1209,6 +1265,8 @@ impl StreamingSrhAccumulator {
         let prev_v = &mut prev_v[..ncol];
         let prev_phi = &mut sm.half_seam[..ncol];
         let ctx = SrhStepCtx {
+            nlev,
+            reversed,
             has_q: q_chunk.is_some(),
             has_zero_top,
             top_pressure,
@@ -1242,9 +1300,15 @@ impl StreamingSrhAccumulator {
                     let cu = storm_u[j];
                     let cv = storm_v[j];
                     let off = j * chunk_levels;
-                    for lk in (0..chunk_levels).rev() {
+                    for step in 0..chunk_levels {
+                        let lk = chunk_level_index(step, chunk_levels, reversed);
                         let k_glob = k_start + lk;
-                        let can_pair = k_glob < nlev - 1 && (has_prev || lk < chunk_levels - 1);
+                        let can_pair = (has_prev || step > 0)
+                            && if reversed {
+                                k_glob > 0
+                            } else {
+                                k_glob < nlev - 1
+                            };
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                         let uk = u_chunk.get_f64(off + lk);
@@ -1282,12 +1346,18 @@ impl StreamingSrhAccumulator {
                 let mut t_scratch = RowBuf::new();
                 let mut q_scratch = RowBuf::new();
                 let mut tile_done = 0usize;
-                for lk in (0..chunk_levels).rev() {
+                for step in 0..chunk_levels {
                     if active_cols == 0 {
                         break;
                     }
+                    let lk = chunk_level_index(step, chunk_levels, reversed);
                     let k_glob = k_start + lk;
-                    let can_pair = k_glob < nlev - 1 && (has_prev || lk < chunk_levels - 1);
+                    let can_pair = (has_prev || step > 0)
+                        && if reversed {
+                            k_glob > 0
+                        } else {
+                            k_glob < nlev - 1
+                        };
                     let a0 = ak[k_glob];
                     let b0 = bk[k_glob];
                     let a1 = ak[k_glob + 1];
@@ -1343,6 +1413,8 @@ define_weather_tile!(SrhTile, {
 });
 
 struct SrhStepCtx {
+    nlev: usize,
+    reversed: bool,
     has_q: bool,
     has_zero_top: bool,
     top_pressure: f64,
@@ -1365,8 +1437,10 @@ impl SrhTile<'_> {
         let (p0, p1) = p_pair;
         let (z_thresh, cu, cv) = storm;
         let (uk, vk, tk, qk) = uvtq;
+        let ((pt, pb), is_top) =
+            ordered_hybrid_layer_pressures(p0, p1, k_glob, ctx.nlev, ctx.reversed);
         let (lnpr, alph) =
-            eval_gphpre_layer_fast(p0, p1, k_glob == 0, ctx.has_zero_top, ctx.top_pressure);
+            eval_gphpre_layer_fast(pt, pb, is_top, ctx.has_zero_top, ctx.top_pressure);
         let r_moist = if ctx.has_q {
             ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k_safe(qk)
         } else {
@@ -2716,7 +2790,7 @@ impl StreamingCapeCinAccumulator {
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, orog, constants)?;
         let ncol = hydro.ncol();
         let nlev = hydro.nlev();
-        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, StreamDirection::BottomUp, true)?;
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, weather_seam_dir(&hydro), true)?;
         seam.fill_nan();
         Ok(Self {
             ncol,
@@ -2790,6 +2864,7 @@ impl StreamingCapeCinAccumulator {
             &[Some(q_chunk.len())],
         )?;
         let ncol = self.ncol;
+        let nlev = self.nlev;
         let top_pressure_pa = self.top_pressure_pa;
         let ntcvim = self.config.ntcvim.clamp(1, self.nlev);
         let ncapeiter = self.config.ncapeiter;
@@ -2821,8 +2896,11 @@ impl StreamingCapeCinAccumulator {
         let ak = hparts.ak;
         let bk = hparts.bk;
         let ps = hparts.ps;
+        let reversed = hparts.reversed;
         let sm = seam.split_mut();
         let ctx = CapeCinStepCtx {
+            nlev,
+            reversed,
             top_pressure_pa,
             ntcvim,
             ncapeiter,
@@ -2866,7 +2944,8 @@ impl StreamingCapeCinAccumulator {
                     let j = col_start + lj;
                     let ps_j = ps[j];
                     let off = j * chunk_levels;
-                    for lk in (0..chunk_levels).rev() {
+                    for step in 0..chunk_levels {
+                        let lk = chunk_level_index(step, chunk_levels, reversed);
                         let k_glob = k_start + lk;
                         let tk = t_chunk.get_f64(off + lk);
                         let qk = q_chunk.get_f64(off + lk);
@@ -2889,10 +2968,11 @@ impl StreamingCapeCinAccumulator {
                 let mut t_scratch = RowBuf::new();
                 let mut q_scratch = RowBuf::new();
                 let mut tile_done = 0usize;
-                for lk in (0..chunk_levels).rev() {
+                for step in 0..chunk_levels {
                     if active_cols == 0 {
                         break;
                     }
+                    let lk = chunk_level_index(step, chunk_levels, reversed);
                     let k_glob = k_start + lk;
                     let row_off = (o * chunk_levels + lk) * n_inner + col_start;
                     let t_row = t_chunk.read_slice_f64(row_off, tile_cols, &mut t_scratch);
@@ -2936,6 +3016,8 @@ define_weather_tile!(CapeCinTile, {
 });
 
 struct CapeCinStepCtx<'a> {
+    nlev: usize,
+    reversed: bool,
     top_pressure_pa: f64,
     ntcvim: usize,
     ncapeiter: usize,
@@ -2958,7 +3040,12 @@ impl CapeCinTile<'_> {
         tk: f64,
         qk: f64,
     ) -> bool {
-        if k_glob < ctx.ntcvim {
+        let k_top = if ctx.reversed {
+            ctx.nlev - 1 - k_glob
+        } else {
+            k_glob
+        };
+        if k_top < ctx.ntcvim {
             self.done[lj] = 1;
             return true;
         }
@@ -3005,9 +3092,13 @@ impl CapeCinTile<'_> {
             ctx.thermo.r_moist(qk_cl) * tk_cl * (-self.prev_zlog[lj])
         };
         let stop_here =
-            (k_glob == ctx.ntcvim) || (ctx.top_pressure_pa > 0.0 && pf < ctx.top_pressure_pa);
+            (k_top == ctx.ntcvim) || (ctx.top_pressure_pa > 0.0 && pf < ctx.top_pressure_pa);
         let (inv_p_up, zlog_up) = if !stop_here {
-            let pf_up = 0.5 * ((ctx.ak[k_glob - 1] + ctx.bk[k_glob - 1] * ps_j) + p0);
+            let pf_up = if ctx.reversed {
+                0.5 * (p1 + (ctx.ak[k_glob + 2] + ctx.bk[k_glob + 2] * ps_j))
+            } else {
+                0.5 * ((ctx.ak[k_glob - 1] + ctx.bk[k_glob - 1] * ps_j) + p0)
+            };
             (1.0 / pf_up, fast_ln_f64(pf_up / pf))
         } else {
             (0.0, 0.0)
@@ -3018,7 +3109,7 @@ impl CapeCinTile<'_> {
         let prev_klnb = st.klnb;
         fpcincape_step_point_undiluted(
             &mut st,
-            k_glob + 1,
+            k_top + 1,
             is_launch,
             !stop_here,
             inv_p,
@@ -4873,7 +4964,9 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{diagnose_srh_hybrid_with_options, fpcica_hybrid, StormMotionMode};
     use crate::weather::{
+        diagnose_cloud_base_hybrid, diagnose_freezing_level_hybrid,
         diagnose_precipitation_type_hybrid_with_thresholds, diagnose_wind_gust_with_options,
         PtypeThresholds,
     };
@@ -5539,6 +5632,415 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn assert_close_nan(actual: &[f64], expected: &[f64], label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: len mismatch");
+        for (idx, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+            if e.is_nan() {
+                assert!(a.is_nan(), "{label}[{idx}]: expected NaN, got {a}");
+            } else {
+                let tol = 1e-12 + 1e-11 * e.abs();
+                assert!(
+                    (a - e).abs() <= tol,
+                    "{label}[{idx}]: got={a}, ref={e}, diff={}",
+                    (a - e).abs()
+                );
+            }
+        }
+    }
+
+    fn u_slice_strided(
+        arr: &[f64],
+        n_outer: usize,
+        n_inner: usize,
+        nlev: usize,
+        ks: usize,
+        ke: usize,
+    ) -> Vec<f64> {
+        let cl = ke - ks;
+        let mut out = Vec::with_capacity(n_outer * cl * n_inner);
+        for o in 0..n_outer {
+            for lk in 0..cl {
+                for i in 0..n_inner {
+                    let j = o * n_inner + i;
+                    out.push(arr[j * nlev + ks + lk]);
+                }
+            }
+        }
+        out
+    }
+
+    fn reverse_columns(arr: &[f64], ncol: usize, nlev: usize) -> Vec<f64> {
+        let mut out = Vec::with_capacity(arr.len());
+        for j in 0..ncol {
+            for k in (0..nlev).rev() {
+                out.push(arr[j * nlev + k]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn reversed_hybrid_weather_accumulators_match_monolithic_and_ascending() {
+        let nlev = 12_usize;
+        let n_outer = 2_usize;
+        let n_inner = 3_usize;
+        let ncol = n_outer * n_inner;
+
+        let mut ak_top = Vec::with_capacity(nlev + 1);
+        let mut bk_top = Vec::with_capacity(nlev + 1);
+        for k in 0..=nlev {
+            let eta = k as f64 / nlev as f64;
+            let bk = ((eta - 0.15) / 0.85).max(0.0).powf(1.4);
+            let ak = if k == 0 {
+                0.0
+            } else {
+                500.0 * (1.0 - bk) + 85_000.0 * (eta - bk)
+            };
+            ak_top.push(ak);
+            bk_top.push(bk);
+        }
+        ak_top[nlev] = 0.0;
+        bk_top[nlev] = 1.0;
+
+        let ak_rev: Vec<f64> = ak_top.iter().copied().rev().collect();
+        let bk_rev: Vec<f64> = bk_top.iter().copied().rev().collect();
+
+        let ps = [
+            101_325.0, 100_200.0, 99_500.0, 100_800.0, 98_500.0, 101_000.0,
+        ];
+        let zs = [0.0, 150.0, 400.0, 50.0, 300.0, 10.0];
+        let tc = ThermodynamicConstants::default();
+        let orog: Vec<f64> = zs.iter().map(|&z| z * tc.g).collect();
+        let storm_u = [4.0, 5.0, 3.5, 4.5, 5.5, 3.0];
+        let storm_v = [2.0, 1.5, 2.5, 1.0, 2.0, 3.0];
+
+        let mut t_top = vec![0.0_f64; ncol * nlev];
+        let mut q_top = vec![0.0_f64; ncol * nlev];
+        let mut cc_top = vec![0.0_f64; ncol * nlev];
+        let mut u_top = vec![0.0_f64; ncol * nlev];
+        let mut v_top = vec![0.0_f64; ncol * nlev];
+        for j in 0..ncol {
+            for k in 0..nlev {
+                let eta = (k as f64 + 0.5) / nlev as f64;
+                let idx = j * nlev + k;
+                // Columns 0..4 warm & moist at surface for CAPE/CIN and freezing crossing;
+                // column 5 cold everywhere for subfreezing surface handling.
+                let base_t = if j == 5 {
+                    268.0
+                } else {
+                    298.0 - 2.0 * (j as f64)
+                };
+                t_top[idx] = 212.0 + (base_t - 212.0) * eta.powf(0.95);
+                q_top[idx] = if j == 5 {
+                    1.5e-3 * eta
+                } else {
+                    0.017 * eta.powf(2.4) + 1.0e-5
+                };
+                cc_top[idx] = if k == nlev - 3 {
+                    0.35
+                } else if k == nlev - 5 {
+                    0.85
+                } else {
+                    0.02
+                };
+                u_top[idx] = 3.0 + 18.0 * (1.0 - eta) + 0.4 * j as f64;
+                v_top[idx] = -4.0 + 14.0 * eta.sin() + 0.3 * j as f64;
+            }
+        }
+
+        let t_rev = reverse_columns(&t_top, ncol, nlev);
+        let q_rev = reverse_columns(&q_top, ncol, nlev);
+        let cc_rev = reverse_columns(&cc_top, ncol, nlev);
+        let u_rev = reverse_columns(&u_top, ncol, nlev);
+        let v_rev = reverse_columns(&v_top, ncol, nlev);
+
+        // 1. StreamingFreezingLevelAccumulator (all crossing/subfreezing modes)
+        for &(cm, sm) in &[
+            (FreezingCrossingMode::Highest, SubfreezingMode::Nan),
+            (FreezingCrossingMode::Lowest, SubfreezingMode::Surface),
+            (FreezingCrossingMode::SurfaceZero, SubfreezingMode::Surface),
+        ] {
+            let mono = diagnose_freezing_level_hybrid(
+                StridedLayout::Full3D(&t_top),
+                Some(StridedLayout::Full3D(&q_top)),
+                &ak_top,
+                &bk_top,
+                SurfaceLayout::Full2D(&ps),
+                Some(SurfaceLayout::Full2D(&zs)),
+                ncol,
+                nlev,
+                1,
+                273.15,
+                cm,
+                sm,
+            )
+            .unwrap();
+
+            for &cl in &[nlev, 2, 1] {
+                for &strided in &[false, true] {
+                    let (no, ni) = if strided {
+                        (n_outer, n_inner)
+                    } else {
+                        (ncol, 1)
+                    };
+                    let mut acc = StreamingFreezingLevelAccumulator::new_hybrid(
+                        &ak_rev,
+                        &bk_rev,
+                        &ps,
+                        Some(&zs),
+                        273.15,
+                        cm,
+                        sm,
+                        tc,
+                        8,
+                    )
+                    .unwrap();
+                    let mut ks = 0usize;
+                    while ks < nlev {
+                        let ke = (ks + cl).min(nlev);
+                        let tc_c = if strided {
+                            u_slice_strided(&t_rev, n_outer, n_inner, nlev, ks, ke)
+                        } else {
+                            u_slice_cols(&t_rev, ncol, nlev, ks, ke)
+                        };
+                        let qc_c = if strided {
+                            u_slice_strided(&q_rev, n_outer, n_inner, nlev, ks, ke)
+                        } else {
+                            u_slice_cols(&q_rev, ncol, nlev, ks, ke)
+                        };
+                        if acc
+                            .update_chunk(ks, ke, &tc_c, Some(&qc_c), no, ni)
+                            .unwrap()
+                        {
+                            break;
+                        }
+                        ks = ke;
+                    }
+                    let got = acc.finalize_with_consume(true).unwrap();
+                    assert_close_nan(&got.height, &mono.height, "fz.height");
+                    assert_close_nan(
+                        &got.height_above_orography,
+                        &mono.height_above_orography,
+                        "fz.height_agl",
+                    );
+                    assert_close_nan(&got.pressure, &mono.pressure, "fz.pressure");
+                }
+            }
+        }
+
+        // 2. StreamingCloudBaseAccumulator
+        let mono_cb = diagnose_cloud_base_hybrid(
+            StridedLayout::Full3D(&cc_top),
+            &ak_top,
+            &bk_top,
+            SurfaceLayout::Full2D(&ps),
+            Some(StridedLayout::Full3D(&t_top)),
+            Some(StridedLayout::Full3D(&q_top)),
+            Some(SurfaceLayout::Full2D(&zs)),
+            ncol,
+            nlev,
+            1,
+            0.2,
+            0.5,
+            false,
+            false,
+        )
+        .unwrap();
+        for &cl in &[nlev, 2, 1] {
+            let mut acc_cb = StreamingCloudBaseAccumulator::new_hybrid(
+                &ak_rev,
+                &bk_rev,
+                &ps,
+                Some(&zs),
+                0.2,
+                0.5,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut ks = 0usize;
+            while ks < nlev {
+                let ke = (ks + cl).min(nlev);
+                let ccc = u_slice_strided(&cc_rev, n_outer, n_inner, nlev, ks, ke);
+                let tc_c = u_slice_strided(&t_rev, n_outer, n_inner, nlev, ks, ke);
+                let qc_c = u_slice_strided(&q_rev, n_outer, n_inner, nlev, ks, ke);
+                if acc_cb
+                    .update_chunk(ks, ke, &ccc, &tc_c, Some(&qc_c), n_outer, n_inner)
+                    .unwrap()
+                {
+                    break;
+                }
+                ks = ke;
+            }
+            let got_cb = acc_cb.finalize().unwrap();
+            assert_close_nan(&got_cb.cloud_base, &mono_cb.cloud_base, "cb.base");
+            assert_close_nan(&got_cb.ceiling, &mono_cb.ceiling, "cb.ceiling");
+            assert_close_nan(
+                &got_cb.cloud_base_above_orography,
+                &mono_cb.cloud_base_above_orography,
+                "cb.base_agl",
+            );
+            assert_close_nan(
+                &got_cb.ceiling_above_orography,
+                &mono_cb.ceiling_above_orography,
+                "cb.ceiling_agl",
+            );
+            assert_close_nan(
+                got_cb.cloud_base_pressure.as_deref().unwrap(),
+                mono_cb.cloud_base_pressure.as_deref().unwrap(),
+                "cb.base_p",
+            );
+            assert_close_nan(
+                got_cb.ceiling_pressure.as_deref().unwrap(),
+                mono_cb.ceiling_pressure.as_deref().unwrap(),
+                "cb.ceiling_p",
+            );
+        }
+
+        // 3. StreamingSrhAccumulator
+        let mono_srh = diagnose_srh_hybrid_with_options(
+            &u_top,
+            &v_top,
+            &t_top,
+            Some(&q_top),
+            ncol,
+            nlev,
+            &ak_top,
+            &bk_top,
+            &ps,
+            &orog,
+            3000.0,
+            StormMotionMode::Explicit,
+            Some(&storm_u),
+            Some(&storm_v),
+            Some(&tc),
+            7.5,
+        )
+        .unwrap();
+        for &cl in &[nlev, 2, 1] {
+            let mut acc_srh = StreamingSrhAccumulator::new_hybrid(
+                &ak_rev,
+                &bk_rev,
+                &ps,
+                Some(&orog),
+                3000.0,
+                &storm_u,
+                &storm_v,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut ks = 0usize;
+            while ks < nlev {
+                let ke = (ks + cl).min(nlev);
+                let uc = u_slice_cols(&u_rev, ncol, nlev, ks, ke);
+                let vc = u_slice_cols(&v_rev, ncol, nlev, ks, ke);
+                let tc_c = u_slice_cols(&t_rev, ncol, nlev, ks, ke);
+                let qc_c = u_slice_cols(&q_rev, ncol, nlev, ks, ke);
+                if acc_srh
+                    .update_chunk(ks, ke, &uc, &vc, &tc_c, Some(&qc_c), ncol, 1)
+                    .unwrap()
+                {
+                    break;
+                }
+                ks = ke;
+            }
+            let got_srh = acc_srh.finalize().unwrap();
+            assert_close_nan(&got_srh.srh, &mono_srh.srh, "srh.srh");
+            // Also verify reset() + strided reversed reuse
+            acc_srh.reset();
+            let mut ks2 = 0usize;
+            while ks2 < nlev {
+                let ke2 = (ks2 + cl).min(nlev);
+                let uc = u_slice_strided(&u_rev, n_outer, n_inner, nlev, ks2, ke2);
+                let vc = u_slice_strided(&v_rev, n_outer, n_inner, nlev, ks2, ke2);
+                let tc_c = u_slice_strided(&t_rev, n_outer, n_inner, nlev, ks2, ke2);
+                let qc_c = u_slice_strided(&q_rev, n_outer, n_inner, nlev, ks2, ke2);
+                if acc_srh
+                    .update_chunk(ks2, ke2, &uc, &vc, &tc_c, Some(&qc_c), n_outer, n_inner)
+                    .unwrap()
+                {
+                    break;
+                }
+                ks2 = ke2;
+            }
+            let reused_srh = acc_srh.finalize().unwrap();
+            assert_close_nan(&reused_srh.srh, &mono_srh.srh, "srh.reused");
+        }
+
+        // 4. StreamingCapeCinAccumulator (including out-of-order range rejection)
+        let cape_cfg = CapeConfig {
+            cape_type: 1,
+            ..CapeConfig::default()
+        };
+        let mono_cape = fpcica_hybrid(
+            &t_top, &q_top, ncol, nlev, &ak_top, &bk_top, &ps, None, &cape_cfg,
+        )
+        .unwrap();
+        assert!(mono_cape.cape[0] > 0.0, "expected positive CAPE on col 0");
+
+        let mut bad_acc = StreamingCapeCinAccumulator::new_hybrid(
+            &ak_rev,
+            &bk_rev,
+            &ps,
+            Some(&orog),
+            CapeConfig::default(),
+            0.0,
+            tc,
+            8,
+        )
+        .unwrap();
+        let bad_t = u_slice_cols(&t_rev, ncol, nlev, nlev - 2, nlev);
+        let bad_q = u_slice_cols(&q_rev, ncol, nlev, nlev - 2, nlev);
+        assert!(bad_acc
+            .update_chunk(nlev - 2, nlev, &bad_t, &bad_q, ncol, 1)
+            .is_err());
+
+        for &cl in &[nlev, 2, 1] {
+            let mut acc_cape = StreamingCapeCinAccumulator::new_hybrid(
+                &ak_rev,
+                &bk_rev,
+                &ps,
+                Some(&orog),
+                CapeConfig::default(),
+                0.0,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut ks = 0usize;
+            while ks < nlev {
+                let ke = (ks + cl).min(nlev);
+                let tc_c = u_slice_strided(&t_rev, n_outer, n_inner, nlev, ks, ke);
+                let qc_c = u_slice_strided(&q_rev, n_outer, n_inner, nlev, ks, ke);
+                if acc_cape
+                    .update_chunk(ks, ke, &tc_c, &qc_c, n_outer, n_inner)
+                    .unwrap()
+                {
+                    break;
+                }
+                ks = ke;
+            }
+            let got_cape = acc_cape.finalize().unwrap();
+            assert_close_nan(&got_cape.cape, &mono_cape.cape, "cape.cape");
+            assert_close_nan(&got_cape.cin, &mono_cape.cin, "cape.cin");
+            assert_close_nan(
+                &got_cape.lcl_pressure,
+                &mono_cape.lcl_pressure,
+                "cape.lcl_p",
+            );
+            assert_close_nan(
+                &got_cape.lfc_pressure,
+                &mono_cape.lfc_pressure,
+                "cape.lfc_p",
+            );
+            assert_close_nan(&got_cape.el_pressure, &mono_cape.el_pressure, "cape.el_p");
+            assert_eq!(got_cape.lcl_level, mono_cape.lcl_level, "cape.lcl_level");
+            assert_eq!(got_cape.lfc_level, mono_cape.lfc_level, "cape.lfc_level");
+            assert_eq!(got_cape.el_level, mono_cape.el_level, "cape.el_level");
         }
     }
 }
