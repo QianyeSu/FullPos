@@ -2414,9 +2414,16 @@ pub fn lam_spectral_norms<T: FullposFloat>(
             };
             let mag2 = re * re + im * im;
             energy += geom.mode_weight[idx] * mag2;
-            max_amp2 = max_amp2.max(mag2);
+            if mag2.is_nan() || mag2 > max_amp2 {
+                max_amp2 = mag2;
+            }
         }
-        (energy.max(0.0_f64).sqrt(), energy, mean, max_amp2.sqrt())
+        (
+            crate::helmholtz::nonneg_sqrt_preserving_nan(energy),
+            energy,
+            mean,
+            max_amp2.sqrt(),
+        )
     };
 
     let use_par = nfields > 1
@@ -3006,5 +3013,22 @@ mod tests {
                 .fold(0.0_f32, f32::max);
             assert!(err32 < 1e-4, "({nx}x{ny}) f32 err={err32:e}");
         }
+    }
+
+    #[test]
+    fn lam_spectral_norms_propagates_nan() {
+        let geom = LamSpectralGeometry::new(16, 16, 10_000.0, 10_000.0, 4, 4).unwrap();
+        let nspec2 = geom.nspec2;
+        let mut coeffs = vec![0.0_f64; 2 * nspec2];
+        coeffs[0] = 3.0_f64;
+        coeffs[nspec2] = 1.0_f64;
+        // Contaminate a non-(0, 0) mode in field 1
+        coeffs[nspec2 + 2] = f64::NAN;
+        let norms = lam_spectral_norms(&coeffs, 2, &geom).unwrap();
+        assert!((norms.rms[0] - 3.0_f64).abs() < 1e-13);
+        assert!(norms.rms[1].is_nan());
+        assert!(norms.total_energy[1].is_nan());
+        assert!(norms.max_amp[1].is_nan());
+        assert!((norms.mean[1] - 1.0_f64).abs() < 1e-13);
     }
 }

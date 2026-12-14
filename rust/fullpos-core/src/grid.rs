@@ -196,10 +196,18 @@ impl GaussianGridSpec {
     /// Validate that a spectral truncation `trunc` is compatible with this Gaussian grid.
     ///
     /// Enforces north-south symmetry via [`Self::validate_symmetric_ns`] (required by
-    /// hemispheric even/odd Legendre splitting) and checks `trunc <= max_nloen` so
-    /// FFT transforms along the equatorial ring remain alias-free.
+    /// hemispheric even/odd Legendre splitting), pole-to-equator non-decreasing ring widths
+    /// (required so per-wavenumber active latitude ranges remain contiguous equatorial
+    /// suffixes and FFT Nyquist bounds hold), and `trunc <= max_nloen` so FFT transforms
+    /// along the equatorial ring remain alias-free.
     pub fn validate_spectral_truncation(&self, trunc: usize) -> Result<()> {
         self.validate_symmetric_ns()?;
+        let half = self.n_hemisphere();
+        if !self.nloen[..half].windows(2).all(|w| w[0] <= w[1]) {
+            return Err(FullposError::InvalidGrid(
+                "Gaussian grid nloen must be non-decreasing from pole to equator".to_string(),
+            ));
+        }
         let _ = nspec2_for_truncation(trunc)?;
         let max_nlon = self.max_nloen();
         if trunc > max_nlon {
@@ -208,5 +216,28 @@ impl GaussianGridSpec {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_spectral_truncation_rejects_non_monotonic_symmetric_pl() {
+        let non_mono_lin = GaussianGridSpec::from_nloen(vec![20, 12, 12, 20]).unwrap();
+        assert!(matches!(
+            non_mono_lin.validate_spectral_truncation(7),
+            Err(FullposError::InvalidGrid(_))
+        ));
+
+        let non_mono_cub = GaussianGridSpec::from_nloen(vec![32, 6, 6, 6, 6, 6, 6, 32]).unwrap();
+        assert!(matches!(
+            non_mono_cub.validate_spectral_truncation(4),
+            Err(FullposError::InvalidGrid(_))
+        ));
+
+        let mono = GaussianGridSpec::from_nloen(vec![12, 20, 20, 12]).unwrap();
+        assert!(mono.validate_spectral_truncation(7).is_ok());
     }
 }

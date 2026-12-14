@@ -13,6 +13,7 @@ from .._grid_utils import (
     _leading_coords,
     _move_horizontal_to_end_inv_perm as _move_horizontal_to_end,
     _native_pl,
+    _normalize_horizontal_axes,
     _resolve_horizontal_axes,
 )
 from .._resource_budget import (
@@ -269,8 +270,13 @@ def _fused_diagonal_chunks(
     """Run fused Rust `spectral_filter_fused` over a grid batch in bounded slabs."""
     backend = _import_native_filter_backend()
     pl = _native_pl(grid)
+    nfields = 1 if not lead_shape else int(np.prod(lead_shape))
     per_field_weights = weights is not None and weights.ndim == 2 and weights.shape[0] > 1
     weights_c = np.ascontiguousarray(weights, dtype=np.float64) if weights is not None else None
+    if weights_c is not None and weights_c.ndim == 2 and weights_c.shape[0] not in {1, nfields}:
+        raise ValueError(
+            f"weights has {weights_c.shape[0]} profiles, expected 1 or nfield ({nfields})"
+        )
 
     def _diag_kernel(chunk_in: np.ndarray, start: int, stop: int) -> np.ndarray:
         chunk_w = weights_c[start:stop] if (weights_c is not None and per_field_weights) else weights_c
@@ -292,19 +298,16 @@ def _fused_diagonal_chunks(
     )
 
 
-def _lazy_resolve_axes(ndim: int, shape: tuple[int, ...], expected_shape: tuple[int, ...], axis: int | tuple[int, ...]) -> tuple[int, ...]:
-    axes: tuple[int, ...]
-    if isinstance(axis, int):
-        if len(expected_shape) == 1:
-            axes = (axis % ndim,)
-        elif len(expected_shape) == 2 and axis == -1 and ndim >= 2 and shape[-2:] == expected_shape:
-            axes = (ndim - 2, ndim - 1)
-        else:
-            axes = _resolve_horizontal_axes(np.empty(shape, dtype=np.uint8), expected_shape, axis)
-    else:
-        axes = tuple(int(a) % ndim for a in axis)
-    if len(set(axes)) != len(axes) or tuple(shape[a] for a in axes) != expected_shape:
-        raise ValueError(f"horizontal axes {axes} on shape {shape} do not match expected {expected_shape}")
+def _lazy_resolve_axes(
+    ndim: int,
+    shape: tuple[int, ...],
+    expected_shape: tuple[int, ...],
+    axis: int | tuple[int, ...] | None,
+) -> tuple[int, ...]:
+    axes = _normalize_horizontal_axes(ndim, len(expected_shape), axis)
+    actual_shape = tuple(shape[a] for a in axes)
+    if actual_shape != expected_shape:
+        raise ValueError(f"horizontal shape must be {expected_shape}, got {actual_shape}")
     return axes
 
 
@@ -556,6 +559,7 @@ def spectral_filter(
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")
         out = xr.Dataset(attrs=dict(obj.attrs) if keep_attrs else {})
+        explicit_grid = _ensure_grid(grid) if grid is not None else None
         for name, data_array in obj.data_vars.items():
             if name not in selected:
                 da_keep = data_array if keep_attrs else data_array.copy(deep=False)
@@ -564,18 +568,12 @@ def spectral_filter(
                 out[name] = da_keep
                 continue
             try:
-                resolved_grid = _ensure_grid(resolve_source_grid(data_array, grid))
-                resolved_ntrunc = _default_ntrunc(resolved_grid, ntrunc)
-                out[name] = _filter_data_array_fused(
-                    data_array,
-                    grid=resolved_grid,
-                    ntrunc=resolved_ntrunc,
-                    weights=None,
-                    chunk_size=chunk_size,
-                    missing_policy=missing_policy,
-                    keep_attrs=keep_attrs,
-                    num_threads=num_threads,
+                resolved_grid = (
+                    explicit_grid
+                    if explicit_grid is not None
+                    else _ensure_grid(resolve_source_grid(data_array, None))
                 )
+                _extract_da_horiz_dims(data_array, resolved_grid)
             except ValueError:
                 if variables is None and skip_non_horizontal:
                     da_skip = data_array if keep_attrs else data_array.copy(deep=False)
@@ -584,6 +582,17 @@ def spectral_filter(
                     out[name] = da_skip
                     continue
                 raise
+            resolved_ntrunc = _default_ntrunc(resolved_grid, ntrunc)
+            out[name] = _filter_data_array_fused(
+                data_array,
+                grid=resolved_grid,
+                ntrunc=resolved_ntrunc,
+                weights=None,
+                chunk_size=chunk_size,
+                missing_policy=missing_policy,
+                keep_attrs=keep_attrs,
+                num_threads=num_threads,
+            )
         if keep_attrs:
             out.attrs = append_history(
                 out.attrs,
@@ -677,13 +686,14 @@ def spectral_filter_fused(
         axis=axis,
         chunk_size=chunk_size,
         op_name="spectral_filter_fused",
-        chunk_fn=lambda arr_m, lead_s, eff_k: _fused_diagonal_chunks(
+        weights=profile_arr,
+        chunk_fn=lambda arr_m, lead_s, eff_k, blk_w=profile_arr: _fused_diagonal_chunks(
             arr_m,
             lead_shape=lead_s,
             horiz_shape=expected_shape,
             grid=source_grid,
             ntrunc=resolved_ntrunc,
-            weights=profile_arr,
+            weights=blk_w,
             eff_chunk_size=eff_k,
             missing_policy=missing_policy,
         ),
@@ -1727,6 +1737,7 @@ def _filter_grid_array(
     num_threads: int | None,
     op_name: str = "spectral_filter",
     extra_fixed_bytes: int = 0,
+    weights: np.ndarray | None = None,
 ):
     expected_shape = _horizontal_shape(source_grid)
     is_dask = is_dask_array(values_or_coeffs)
@@ -1738,6 +1749,13 @@ def _filter_grid_array(
     )
     lead_shape = tuple(s for i, s in enumerate(arr_or_dask.shape) if i not in h_axes)
     nfields = 1 if not lead_shape else int(np.prod(lead_shape))
+    if weights is not None and weights.ndim == 2:
+        if nfields == 0:
+            raise ValueError("cannot filter an empty field batch")
+        if weights.shape[0] not in {1, nfields}:
+            raise ValueError(
+                f"weights has {weights.shape[0]} profiles, expected 1 or nfield ({nfields})"
+            )
     work_dtype = (
         np.dtype(np.float32) if np.dtype(arr_or_dask.dtype) == np.float32 else np.dtype(np.float64)
     )
@@ -1756,13 +1774,43 @@ def _filter_grid_array(
     )
 
     if is_dask:
-        def _grid_block(blk: np.ndarray) -> np.ndarray:
-            b_arr = np.asarray(blk)
-            lead_b = b_arr.shape[: b_arr.ndim - len(expected_shape)]
-            with scoped_threads(num_threads):
-                return chunk_fn(b_arr, lead_b, eff_chunk_size)
+        per_field_2d = weights is not None and weights.ndim == 2 and weights.shape[0] > 1
+        if per_field_2d and weights is not None:
+            weights_nd = np.ascontiguousarray(weights, dtype=np.float64).reshape(
+                lead_shape + (weights.shape[1],)
+            )
+            n_lead = len(lead_shape)
 
-        return _lazy_map_horizontal(arr_or_dask, expected_shape, axis, _grid_block)
+            def _grid_block_weighted(blk: np.ndarray, block_info: Any = None) -> np.ndarray:
+                b_arr = np.asarray(blk)
+                lead_b = b_arr.shape[: b_arr.ndim - len(expected_shape)]
+                if b_arr.size == 0:
+                    return np.empty(b_arr.shape, dtype=work_dtype)
+                if block_info is not None and 0 in block_info:
+                    locs = block_info[0]["array-location"][:n_lead]
+                    blk_w = np.ascontiguousarray(
+                        weights_nd[tuple(slice(lo, hi) for lo, hi in locs)].reshape(
+                            (-1, weights_nd.shape[-1])
+                        ),
+                        dtype=np.float64,
+                    )
+                else:
+                    blk_w = weights
+                with scoped_threads(num_threads):
+                    return chunk_fn(b_arr, lead_b, eff_chunk_size, blk_w)
+
+            block_fn: Any = _grid_block_weighted
+        else:
+
+            def _grid_block_plain(blk: np.ndarray) -> np.ndarray:
+                b_arr = np.asarray(blk)
+                lead_b = b_arr.shape[: b_arr.ndim - len(expected_shape)]
+                with scoped_threads(num_threads):
+                    return chunk_fn(b_arr, lead_b, eff_chunk_size)
+
+            block_fn = _grid_block_plain
+
+        return _lazy_map_horizontal(arr_or_dask, expected_shape, axis, block_fn)
 
     moved, leading_shape, inv_perm = _move_horizontal_to_end(arr_or_dask, expected_shape, axis)
     with scoped_threads(num_threads):

@@ -448,14 +448,14 @@ pub fn spectral_norms<T: FullposFloat>(
         }
 
         let tot: f64 = em.iter().sum();
-        let mut r = tot.max(0.0_f64).sqrt();
+        let mut r = nonneg_sqrt_preserving_nan(tot);
         if zero_below_eps && r < f64::EPSILON {
             r = 0.0_f64;
         }
         let rn: Vec<f64> = en
             .iter()
             .map(|&v| {
-                let rv = v.max(0.0_f64).sqrt();
+                let rv = nonneg_sqrt_preserving_nan(v);
                 if zero_below_eps && rv < f64::EPSILON {
                     0.0_f64
                 } else {
@@ -489,6 +489,20 @@ pub fn spectral_norms<T: FullposFloat>(
         rms_by_n,
         energy_by_m,
     })
+}
+
+/// Clamp tiny negative roundoff to `0.0` before `sqrt`, explicitly preserving `NaN`.
+///
+/// Rust's `f64::max(0.0)` implements IEEE-754 `maxNum`, which silently turns `NaN` into `0.0`.
+#[inline]
+pub(crate) fn nonneg_sqrt_preserving_nan(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::NAN
+    } else if x < 0.0_f64 {
+        0.0_f64
+    } else {
+        x.sqrt()
+    }
 }
 
 /// Compute 2D total-wavenumber kinetic energy spectra `(total, rotational, divergent)` in `f64`
@@ -702,7 +716,7 @@ impl SpectralPlan {
                 }
                 sum += ring_w * ring_sq;
             }
-            out.push(sum.max(0.0_f64).sqrt());
+            out.push(nonneg_sqrt_preserving_nan(sum));
         }
         Ok(out)
     }
@@ -2513,5 +2527,42 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn spectral_norms_and_grid_area_rms_propagate_nan() {
+        let grid = GaussianGridSpec::regular(8, 16).unwrap();
+        let plan = SpectralPlan::build(grid, 7).unwrap();
+        let nspec2 = plan.geometry.nspec2;
+
+        // Clean field alongside a NaN-contaminated field (m > 0 mode)
+        let mut coeffs = vec![0.0_f64; 2 * nspec2];
+        coeffs[0] = 2.0_f64;
+        let m1_n2 = plan.geometry.m_offsets[1] + 2 * (2 - 1);
+        coeffs[nspec2 + m1_n2] = f64::NAN;
+        let norms = spectral_norms(&coeffs, 2, 7, None, true).unwrap();
+        assert!((norms.rms[0] - 2.0_f64).abs() < 1e-13);
+        assert!(norms.total_energy[1].is_nan());
+        assert!(norms.rms[1].is_nan());
+        let stride = 8;
+        assert!(norms.energy_by_n[stride + 2].is_nan());
+        assert!(norms.rms_by_n[stride + 2].is_nan());
+        assert!(norms.energy_by_m[stride + 1].is_nan());
+
+        // Also test m = 0 NaN with zero metric weight at n = 0
+        let mut coeffs_m0 = vec![0.0_f64; nspec2];
+        coeffs_m0[0] = f64::NAN;
+        let zero_metric = vec![0.0_f64; stride];
+        let norms_m0 = spectral_norms(&coeffs_m0, 1, 7, Some(&zero_metric), true).unwrap();
+        assert!(norms_m0.total_energy[0].is_nan());
+        assert!(norms_m0.rms[0].is_nan());
+        assert!(norms_m0.rms_by_n[0].is_nan());
+
+        // grid_area_rms propagates NaN
+        let mut gp = vec![1.0_f64; 2 * plan.geometry.grid.npoints];
+        gp[plan.geometry.grid.npoints + 5] = f64::NAN;
+        let g_rms = plan.grid_area_rms(&gp, 2).unwrap();
+        assert!((g_rms[0] - 1.0_f64).abs() < 1e-13);
+        assert!(g_rms[1].is_nan());
     }
 }
