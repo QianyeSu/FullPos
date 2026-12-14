@@ -31,9 +31,10 @@ import numpy as np
 
 from ._grid_utils import (
     _leading_coords,
-    _move_horizontal_from_end,
     _move_horizontal_to_end,
+    _normalize_horizontal_axes,
     _referenced_grid_mapping_names,
+    _resolve_horizontal_axes,
     _restore_horizontal_order,
     is_grid_mapping_coord,
 )
@@ -583,14 +584,6 @@ def _extract_cgrid_da_dims(da: xr.DataArray, shape: tuple[int, int]) -> tuple[tu
     return hdims, leading
 
 
-def _resolve_axis_tuple(ndim: int, axis: int | tuple[int, ...], expected_len: int) -> tuple[int, ...]:
-    axes = (axis,) if isinstance(axis, int) else tuple(axis)
-    norm = tuple(a % ndim for a in axes)
-    if len(norm) != expected_len:
-        raise ValueError(f"expected {expected_len} horizontal axes, got {len(norm)}")
-    return norm
-
-
 def _prepare_uv_data(
     u: Any,
     v: Any,
@@ -608,9 +601,7 @@ def _prepare_uv_data(
     v_d = v if is_dask_array(v) else dask_da.from_array(np.asarray(v))
     if u_d.shape != v_d.shape:
         raise ValueError(f"u shape {u_d.shape} does not match v shape {v_d.shape}")
-    h_axes = _resolve_axis_tuple(u_d.ndim, axis, 2)
-    if tuple(u_d.shape[a] for a in h_axes) != tuple(shape):
-        raise ValueError(f"horizontal axes {h_axes} shape does not match grid shape {shape}")
+    h_axes = _resolve_horizontal_axes(u_d, shape, axis)
     if h_axes != (u_d.ndim - 2, u_d.ndim - 1):
         u_m = dask_da.moveaxis(u_d, h_axes, (-2, -1))
         v_m = dask_da.moveaxis(v_d, h_axes, (-2, -1))
@@ -666,6 +657,43 @@ def _transpose_e3_da(
     return e3
 
 
+def _prepare_e3_array(
+    arr: Any,
+    *,
+    is_dask: bool,
+    shape: tuple[int, int],
+    leading_shape: tuple[int, ...],
+    axis: int | tuple[int, ...],
+    da_shape: tuple[int, ...] | None = None,
+    da_haxis: tuple[int, int] | None = None,
+    name: str = "e3",
+) -> Any:
+    if arr.ndim == 2 and leading_shape:
+        if arr.shape == shape:
+            return arr
+        raise ValueError(f"{name} shape {arr.shape} must match {shape} or {leading_shape + shape}")
+
+    expected_ndim = len(leading_shape) + 2
+    if arr.ndim == expected_ndim:
+        if da_shape is not None and arr.shape != da_shape and arr.shape == leading_shape + shape:
+            return arr
+        eff_axis = da_haxis if (da_haxis is not None and (da_shape is None or arr.shape == da_shape)) else axis
+        norm_axis = _normalize_horizontal_axes(arr.ndim, 2, eff_axis)
+        if norm_axis != (arr.ndim - 2, arr.ndim - 1):
+            if is_dask:
+                import dask.array as dask_da
+
+                moved = dask_da.moveaxis(arr, norm_axis, (-2, -1))
+            else:
+                moved = np.moveaxis(arr, norm_axis, (-2, -1))
+        else:
+            moved = arr
+        if moved.shape == leading_shape + shape:
+            return moved
+
+    raise ValueError(f"{name} shape {arr.shape} must match {shape} or {leading_shape + shape}")
+
+
 def _prepare_e3_data(
     e3: Any,
     *,
@@ -680,24 +708,34 @@ def _prepare_e3_data(
 ) -> Any | None:
     if e3 is None:
         return None
-    if is_dataarray(e3) and is_dask_array(e3.data):
-        return _transpose_e3_da(e3, da_leading_dims, da_hdims).data.astype(np.float64)
+    if is_dataarray(e3):
+        if da_hdims is not None:
+            transposed = _transpose_e3_da(e3, da_leading_dims, da_hdims)
+            if is_dask_array(transposed.data):
+                return transposed.data.astype(np.float64)
+            return np.asarray(transposed.values)
+        if is_dask_array(e3.data):
+            return _prepare_e3_array(
+                e3.data.astype(np.float64),
+                is_dask=True,
+                shape=shape,
+                leading_shape=leading_shape,
+                axis=axis,
+                da_shape=da_shape,
+                da_haxis=da_haxis,
+                name=name,
+            )
     if is_dask_array(e3):
-        arr_d = e3.astype(np.float64)
-        if arr_d.shape == shape or arr_d.shape == leading_shape + shape:
-            return arr_d
-        if (
-            da_shape is not None
-            and da_haxis is not None
-            and arr_d.shape == da_shape
-            and da_haxis != (arr_d.ndim - 2, arr_d.ndim - 1)
-        ):
-            import dask.array as dask_da
-
-            moved = dask_da.moveaxis(arr_d, da_haxis, (-2, -1))
-            if moved.shape == leading_shape + shape:
-                return moved
-        raise ValueError(f"{name} shape {arr_d.shape} must match {shape} or {leading_shape + shape}")
+        return _prepare_e3_array(
+            e3.astype(np.float64),
+            is_dask=True,
+            shape=shape,
+            leading_shape=leading_shape,
+            axis=axis,
+            da_shape=da_shape,
+            da_haxis=da_haxis,
+            name=name,
+        )
     return _prepare_e3(
         e3,
         shape=shape,
@@ -815,16 +853,19 @@ def _lazy_map_cgrid_vector(
 def _move_lazy_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tuple[int, ...] | None, n_h: int) -> Any:
     if moved_back is None:
         return arr
+    mod: Any
     if is_dask_array(arr):
         import dask.array as dask_da
 
-        if len(tgt_shape) == n_h:
-            return dask_da.moveaxis(arr, (-2, -1), moved_back)
-        target_ndim = len(tgt_shape)
-        leading_count = arr.ndim - target_ndim
-        output_order = _restore_horizontal_order(leading_count, target_ndim, moved_back, n_h)
-        return dask_da.transpose(arr, output_order)
-    return _move_horizontal_from_end(arr, tgt_shape, moved_back, n_h)
+        mod = dask_da
+    else:
+        mod = np
+    if len(tgt_shape) == n_h:
+        return mod.moveaxis(arr, (-2, -1), moved_back)
+    target_ndim = len(tgt_shape)
+    leading_count = arr.ndim - target_ndim
+    output_order = _restore_horizontal_order(leading_count, target_ndim, moved_back, n_h)
+    return mod.transpose(arr, output_order)
 
 
 def _prepare_e3(
@@ -842,29 +883,20 @@ def _prepare_e3(
     if e3 is None:
         return None
     if is_dataarray(e3):
-        return np.asarray(_transpose_e3_da(e3, da_leading_dims, da_hdims).values)
-
-    arr = np.asarray(e3)
-    if arr.shape == shape:
-        return arr
-    if (
-        da_shape is not None
-        and da_haxis is not None
-        and arr.shape == da_shape
-        and da_haxis != (arr.ndim - 2, arr.ndim - 1)
-    ):
-        moved = np.moveaxis(arr, da_haxis, (-2, -1))
-        if moved.shape == leading_shape + shape:
-            return moved
-    if arr.shape == leading_shape + shape:
-        return arr
-    if leading_shape and arr.ndim == len(leading_shape) + 2:
-        eff_axis = da_haxis if da_haxis is not None else axis
-        moved, m_lead, _ = _move_horizontal_to_end(arr, shape, eff_axis)
-        if m_lead == leading_shape:
-            return moved
-    raise ValueError(
-        f"{name} shape {arr.shape} must match {shape} or {leading_shape + shape}"
+        if da_hdims is not None:
+            return np.asarray(_transpose_e3_da(e3, da_leading_dims, da_hdims).values)
+        arr = np.asarray(e3.values)
+    else:
+        arr = np.asarray(e3)
+    return _prepare_e3_array(
+        arr,
+        is_dask=False,
+        shape=shape,
+        leading_shape=leading_shape,
+        axis=axis,
+        da_shape=da_shape,
+        da_haxis=da_haxis,
+        name=name,
     )
 
 
@@ -1102,10 +1134,10 @@ def _dispatch_cgrid_op(
         return res
     if n_outputs == 2:
         return (
-            _move_horizontal_from_end(res[0], tgt_shape, moved_back, 2),
-            _move_horizontal_from_end(res[1], tgt_shape, moved_back, 2),
+            _move_lazy_h_from_end(res[0], tgt_shape, moved_back, 2),
+            _move_lazy_h_from_end(res[1], tgt_shape, moved_back, 2),
         )
-    return _move_horizontal_from_end(res, tgt_shape, moved_back, 2)
+    return _move_lazy_h_from_end(res, tgt_shape, moved_back, 2)
 
 
 def _cgrid_coords_and_gm(
