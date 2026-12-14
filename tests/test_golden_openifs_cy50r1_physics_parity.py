@@ -353,10 +353,12 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
     klab_c = np.zeros((nlev, ncol), dtype=np.uint8)
     klab_c[-1, :2] = 1
     llgo_on = np.array([True, True, True, False], dtype=bool)
+    k_init = np.full(ncol, nlev - 1, dtype=np.uint32)
 
     up = diagnose_simplified_updraft(
         pqenh, pgeo, pgeoh, paph, pqsen, psenh,
         ptu_c, pqu_c, plu_c, pwu2h_c, psuh_c, pbuoh_c, klab_c, llgo_on,
+        kcbot_in=k_init.copy(), kctop_in=k_init.copy(),
         kindex=nlev - 2, k_jkstart=nlev - 2, ldrain1d=False, ldmixs=True, axis=0,
     )
     cup_gold = c["cupdra_golden"]
