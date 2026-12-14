@@ -24,7 +24,7 @@ use fullpos_spectral::{
 use numpy::{Element, IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict};
 
 use crate::ffi::{
     borrow_1d, borrow_1d_or_2d, borrow_2d_or_3d, borrow_mut_c_array, dispatch_f32_f64,
@@ -1979,6 +1979,11 @@ fn extract_optional_mean_vec(
     let Some(val) = obj.filter(|o| !o.is_none()) else {
         return Ok(None);
     };
+    if val.is_instance_of::<PyBool>() {
+        return Err(value_err(format!(
+            "{name} must be a numeric scalar or 1D float64 array, got bool"
+        )));
+    }
     if let Ok(scalar) = val.extract::<f64>() {
         return Ok(Some(vec![scalar; nfields]));
     }

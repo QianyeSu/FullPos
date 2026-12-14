@@ -5248,4 +5248,28 @@ mod tests {
         );
         assert!(max_leak < 1.0e-6, "parity leakage={max_leak:e}");
     }
+
+    #[test]
+    fn spectral_plan_rejects_non_monotonic_symmetric_pl_without_panic() {
+        // Linear mode (nsmax >= ndgl - 1): previously panicked with OOB/underflow.
+        let g_lin = GaussianGridSpec::from_nloen(vec![20, 12, 12, 20]).unwrap();
+        assert!(matches!(
+            SpectralPlan::build(g_lin, 7),
+            Err(FullposError::InvalidGrid(_))
+        ));
+
+        // Quadratic mode: previously clamped nmen above FFT Nyquist limit.
+        let g_quad = GaussianGridSpec::from_nloen(vec![24, 10, 10, 10, 10, 10, 10, 24]).unwrap();
+        assert!(matches!(
+            SpectralPlan::build(g_quad, 5),
+            Err(FullposError::InvalidGrid(_))
+        ));
+
+        // Cubic mode: previously clamped nmen above FFT Nyquist limit.
+        let g_cub = GaussianGridSpec::from_nloen(vec![32, 6, 6, 6, 6, 6, 6, 32]).unwrap();
+        assert!(matches!(
+            SpectralPlan::build(g_cub, 4),
+            Err(FullposError::InvalidGrid(_))
+        ));
+    }
 }

@@ -578,7 +578,7 @@ def _invoke_ectrans_regrid(
     ntrunc: int,
     work_dtype: np.dtype[Any],
 ) -> np.ndarray:
-    """Run one native spectral regrid chunk returning a 2D ``float32`` array."""
+    """Run one native spectral regrid chunk returning a 2D ``work_dtype`` array."""
     chunk_c = _ensure_work_contiguous(chunk, work_dtype)
     native = _call_ectrans_tracked(
         _ectrans.regrid,
@@ -588,7 +588,7 @@ def _invoke_ectrans_regrid(
         int(ntrunc),
         err_msg="native FULLPOS/ECTRANS backend failed during spectral regridding",
     )
-    out_arr = np.asarray(native, dtype=np.float32)
+    out_arr = np.asarray(native, dtype=work_dtype)
     if out_arr.ndim > 2:
         out_arr = out_arr.reshape((out_arr.shape[0], -1))
     return out_arr
@@ -675,9 +675,8 @@ def spectral_regrid_batch(
     values:
         C-contiguous or strided 2D batch of shape ``(nfield, source_grid.size)``.
         ``float32`` inputs execute in native ``float32``; all other dtypes promote
-        to ``float64``. Note that the returned array is ``float32`` for this
-        legacy batch helper (use :func:`fullpos.spectral_regrid` for dtype
-        preservation and arbitrary leading dimensions).
+        to ``float64``. Preserves ``work_dtype`` (``float32`` for ``float32``
+        inputs, ``float64`` otherwise).
     source_grid, target_grid:
         Source and target Gaussian grids (regular ``F*`` or reduced ``O*``/``N*``).
     ntrunc:
@@ -731,8 +730,8 @@ def spectral_regrid_chunks(
     """Chunk a ``(nfield, npoints)`` batch along axis 0 for bounded-memory spectral regridding.
 
     Flattens each chunk of at most ``chunk_size`` fields through the same native
-    fit/synthesis path as :func:`spectral_regrid_batch`, always returning a 2D
-    ``float32`` array of shape ``(nfield, target_grid.size)``.
+    fit/synthesis path as :func:`spectral_regrid_batch`, returning a 2D array of
+    shape ``(nfield, target_grid.size)`` preserving ``float32``/``float64``.
     """
     arr = np.asarray(values)
     if arr.ndim != 2:
@@ -2663,20 +2662,35 @@ def lam_vordiv_to_uv(
         cols_per_unit=nspec2,
     )
 
-    def _prep_mean_vec(m_val: Any) -> float | np.ndarray | None:
+    def _prep_mean_vec(m_val: Any, name: str) -> float | np.ndarray | None:
         if m_val is None:
             return None
-        if not lead_shape or np.ndim(m_val) == 0:
-            return float(m_val)
-        return np.ascontiguousarray(m_val, dtype=np.float64).reshape(-1)
+        if isinstance(m_val, (bool, np.bool_)):
+            raise ValueError(
+                f"{name} must be a numeric scalar or array of shape {lead_shape}, got bool"
+            )
+        m_arr = np.asarray(m_val)
+        if m_arr.dtype == np.bool_:
+            raise ValueError(
+                f"{name} must be a numeric scalar or array of shape {lead_shape}, got bool"
+            )
+        if m_arr.ndim == 0:
+            return float(m_arr.item())
+        if not lead_shape:
+            raise ValueError(
+                f"{name} must be a scalar for 1D vor_spec/div_spec, got shape {m_arr.shape}"
+            )
+        if m_arr.shape != lead_shape:
+            raise ValueError(
+                f"{name} shape {m_arr.shape} must match leading batch shape {lead_shape}"
+            )
+        return np.ascontiguousarray(m_arr, dtype=np.float64).reshape(-1)
 
-    mu_prepped = _prep_mean_vec(mean_u)
-    mv_prepped = _prep_mean_vec(mean_v)
+    mu_prepped = _prep_mean_vec(mean_u, "mean_u")
+    mv_prepped = _prep_mean_vec(mean_v, "mean_v")
 
     def _slice_mean(m_prep: float | np.ndarray | None, start: int, stop: int) -> float | np.ndarray | None:
         if m_prep is None or isinstance(m_prep, float):
-            return m_prep
-        if m_prep.size != nfield:
             return m_prep
         return m_prep[start:stop]
 
