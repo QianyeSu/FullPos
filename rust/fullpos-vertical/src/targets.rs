@@ -395,7 +395,11 @@ pub fn ppltp_full(
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
             compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            let sign_cor = fortran_sign(1.0, coriolis[j]);
+            let sign_cor = if coriolis[j].is_nan() {
+                f64::NAN
+            } else {
+                fortran_sign(1.0, coriolis[j])
+            };
             let pv_col = &pv[j * nlev..(j + 1) * nlev];
             for k in 0..nlev {
                 zpvplus[k] = sign_cor * pv_col[k];
@@ -420,25 +424,37 @@ pub fn ppltp_full(
                     let ilevi = ilev.max(ilevsec);
                     let prpres = if ilevi <= 1 || ilevi > nlev {
                         let idx = ilevi.clamp(1, nlev) - 1;
-                        presf[idx]
+                        if zpvplus[..ilevi.min(nlev)].iter().any(|v| v.is_nan()) {
+                            f64::NAN
+                        } else {
+                            presf[idx]
+                        }
                     } else {
                         let diff = zpvplus[ilevi - 2] - zpvplus[ilevi - 1];
-                        let zqnn = if ldisopv {
-                            if diff >= 0.0 {
-                                diff.max(ZSECUR)
-                            } else {
-                                diff.min(-ZSECUR)
-                            }
+                        if diff.is_nan() || zpvplus[ilevi - 1].is_nan() {
+                            f64::NAN
                         } else {
-                            diff.max(ZSECUR)
-                        };
-                        let ilev_idx = ilev.clamp(2, nlev);
-                        let p_interp = (presf[ilev_idx - 2] - presf[ilev_idx - 1])
-                            * (pxtoup - zpvplus[ilevi - 1])
-                            / zqnn
-                            + presf[ilevi - 1];
-                        let cap_idx = ilevsec.clamp(1, nlev) - 1;
-                        p_interp.max(presf[cap_idx])
+                            let zqnn = if ldisopv {
+                                if diff >= 0.0 {
+                                    diff.max(ZSECUR)
+                                } else {
+                                    diff.min(-ZSECUR)
+                                }
+                            } else {
+                                diff.max(ZSECUR)
+                            };
+                            let ilev_idx = ilev.clamp(2, nlev);
+                            let p_interp = (presf[ilev_idx - 2] - presf[ilev_idx - 1])
+                                * (pxtoup - zpvplus[ilevi - 1])
+                                / zqnn
+                                + presf[ilevi - 1];
+                            let cap_idx = ilevsec.clamp(1, nlev) - 1;
+                            if p_interp.is_nan() {
+                                f64::NAN
+                            } else {
+                                p_interp.max(presf[cap_idx])
+                            }
+                        }
                     };
                     p_dst[lev] = prpres;
 
@@ -459,14 +475,30 @@ pub fn ppltp_full(
                     let ilev = (ilev_rel + ilevsec_clamped - 1).max(ilevsec_clamped);
                     let prpres = if ilev == ilevsec_clamped || ilev > nlev {
                         let idx = ilev.min(nlev) - 1;
-                        presf[idx]
+                        if zpvplus[ilevsec_clamped - 1..ilev.min(nlev)]
+                            .iter()
+                            .any(|v| v.is_nan())
+                        {
+                            f64::NAN
+                        } else {
+                            presf[idx]
+                        }
                     } else {
                         let i = ilev; // 1-based in 2..=nlev
-                        let zqnn = (zpvplus[i - 2] - zpvplus[i - 1]).max(ZSECUR);
-                        let p_interp = (presf[i - 2] - presf[i - 1]) * (pxtoup - zpvplus[i - 1])
-                            / zqnn
-                            + presf[i - 1];
-                        p_interp.max(presf[ilevsec_clamped - 1])
+                        let diff = zpvplus[i - 2] - zpvplus[i - 1];
+                        if diff.is_nan() || zpvplus[i - 1].is_nan() {
+                            f64::NAN
+                        } else {
+                            let zqnn = diff.max(ZSECUR);
+                            let p_interp =
+                                (presf[i - 2] - presf[i - 1]) * (pxtoup - zpvplus[i - 1]) / zqnn
+                                    + presf[i - 1];
+                            if p_interp.is_nan() {
+                                f64::NAN
+                            } else {
+                                p_interp.max(presf[ilevsec_clamped - 1])
+                            }
+                        }
                     };
                     p_dst[lev] = prpres;
                     cp_dst[lev] = 0.0;
@@ -524,6 +556,9 @@ pub(crate) fn ppltw_col_with_tc<T: FullposFloat, C: ThermoConstSource>(
     target_temp: T,
     tc: C,
 ) -> T {
+    if target_temp.to_f64().is_nan() {
+        return target_temp;
+    }
     let nlev = pgeo_col.len();
     let zsecur = T::from_f64(T::EPSILON.to_f64() * 1000.0);
     let neg_zsecur = T::from_f64(-zsecur.to_f64());
@@ -554,23 +589,31 @@ pub(crate) fn ppltw_col_with_tc<T: FullposFloat, C: ThermoConstSource>(
         }
     }
 
-    let mut pxgeo = T::ZERO;
-    if inlev == 0 {
+    let pxgeo = if inlev == 0 {
         let slice = &pt_col[ilevtop..nlev];
         let mut t_max = slice[0];
         let mut t_min = slice[0];
+        let mut has_nan = t_max.to_f64().is_nan();
         for &v in &slice[1..] {
+            if v.to_f64().is_nan() {
+                has_nan = true;
+                break;
+            }
             t_max = t_max.max_val(v);
             t_min = t_min.min_val(v);
         }
-        if t_max < target_temp {
+        if has_nan {
+            T::from_f64(f64::NAN)
+        } else if t_max < target_temp {
             let idx = nlextrap.min(nlev - 1);
-            pxgeo = T::from_f64(
+            T::from_f64(
                 pgeo_col[idx].to_f64()
                     + (target_temp.to_f64() - pt_col[idx].to_f64()) * tc.g() / RDTDZ1,
-            );
+            )
         } else if t_min > target_temp {
-            pxgeo = pgeo_col[ilevtop];
+            pgeo_col[ilevtop]
+        } else {
+            T::from_f64(f64::NAN)
         }
     } else {
         let it = ilevt[inlev - 1];
@@ -582,10 +625,14 @@ pub(crate) fn ppltw_col_with_tc<T: FullposFloat, C: ThermoConstSource>(
             zinct = T::ZERO;
             zdt = T::ONE;
         }
-        pxgeo = T::from_f64(pgeo_col[ib].to_f64() + zinct.to_f64() * zdp.to_f64() / zdt.to_f64());
-    }
+        T::from_f64(pgeo_col[ib].to_f64() + zinct.to_f64() * zdp.to_f64() / zdt.to_f64())
+    };
 
-    pxgeo.max_val(T::ZERO)
+    if pxgeo.to_f64().is_nan() {
+        pxgeo
+    } else {
+        pxgeo.max_val(T::ZERO)
+    }
 }
 
 /// Find `ILEVTOP` from standard altitude profile `stz` (`ppltw.F90` lines 102-107).
@@ -1071,18 +1118,11 @@ fn fpps_impl<C: ThermoConstSource>(
             }
 
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            fpps_col_with_tc(
-                &geoph,
-                &target_geop,
-                t_col,
-                &rgas,
-                &presh,
-                t_col[nlev - 1],
-                dst,
-                tc,
-            );
+            let (tstar, _) =
+                ctstar_point_with_tc(t_col[nlev - 1], ps[j], presf[nlev - 1], orog, tc);
+            fpps_col_with_tc(&geoph, &target_geop, t_col, &rgas, &presh, tstar, dst, tc);
             for (lev, &p) in dst.iter().enumerate() {
-                if !p.is_finite() || p <= 0.0 {
+                if !p.is_nan() && (!p.is_finite() || p <= 0.0) {
                     return Err(FullposError::NumericalError(format!(
                         "fpps: non-positive output pressure {p} at col {j}, level {lev}"
                     )));
@@ -1110,6 +1150,10 @@ fn fpps_impl<C: ThermoConstSource>(
 /// (`pres2 >= zpbot`), smooth `3x^2 - 2x^3` transition across `[zptop, zpbot]`.
 #[inline]
 pub(crate) fn fpview_col(psp1: f64, psp2: f64, pres2: &[f64], pdpblc: f64, out_w: &mut [f64]) {
+    if psp1.is_nan() || psp2.is_nan() || pdpblc.is_nan() {
+        out_w.fill(f64::NAN);
+        return;
+    }
     let zalt = if (psp1 - psp2).abs() - pdpblc >= 0.0 {
         1.0
     } else {
@@ -1122,6 +1166,10 @@ pub(crate) fn fpview_col(psp1: f64, psp2: f64, pres2: &[f64], pdpblc: f64, out_w
     let denom = (zpbot - zptop).max(0.001);
 
     for (lev, &p2) in pres2.iter().enumerate() {
+        if p2.is_nan() {
+            out_w[lev] = f64::NAN;
+            continue;
+        }
         let zxx = (zpbot - p2) / denom;
         let zfxx = 3.0 * zxx * zxx - 2.0 * zxx * zxx * zxx;
         let s_bot = if zpbot - p2 >= 0.0 { 1.0 } else { 0.0 };
@@ -1448,7 +1496,7 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
             fpps_col_with_tc(&geoph, &out_geop, t_col, &rgas, &presh, tstar, dst, tc);
             for (lev, &p) in dst.iter().enumerate() {
-                if !p.is_finite() || p <= 0.0 {
+                if !p.is_nan() && (!p.is_finite() || p <= 0.0) {
                     return Err(FullposError::NumericalError(format!(
                         "temperature_pressures: non-positive pressure {p} at col {j}, level {lev}"
                     )));
@@ -1595,4 +1643,153 @@ pub fn potential_vorticity_pressures(
     levels: &[f64],
 ) -> Result<Vec<f64>> {
     ppltp(pv, ncol, nlev, ak, bk, ps, coriolis, levels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::DefaultThermo;
+    use fullpos_core::constants::{RD, RG};
+
+    #[test]
+    fn fpps_uses_ctstar_surface_temp_below_orography() {
+        let ak = [0.0, 5000.0, 10000.0, 0.0];
+        let bk = [0.0, 0.2, 0.6, 1.0];
+        let t = [220.0, 250.0, 280.0];
+        let ps = [95000.0];
+        let orog = [1500.0 * RG];
+        let levels = [0.0];
+
+        let p_sea =
+            height_above_sea_pressures(&t, None, 1, 3, &ak, &bk, &ps, &orog, &levels).unwrap();
+
+        let (vdelb, vc) = build_vdelb_vc(&ak, &bk);
+        let prefix = HybridTopPrefix::build_gphpre(
+            &ak,
+            &bk,
+            &vdelb,
+            &vc,
+            true,
+            DefaultThermo.top_pressure(),
+            true,
+        )
+        .unwrap();
+        let (mut presh, mut presf) = ([0.0; 4], [0.0; 3]);
+        let (mut delp, mut rdelp, mut lnpr, mut alph, mut rtgr) =
+            ([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]);
+        gphpre_col_with_prefix(
+            &ak,
+            &bk,
+            &vdelb,
+            &vc,
+            ps[0],
+            true,
+            DefaultThermo.top_pressure(),
+            true,
+            &prefix,
+            &mut presh,
+            &mut presf,
+            &mut delp,
+            &mut rdelp,
+            &mut lnpr,
+            &mut alph,
+            &mut rtgr,
+        )
+        .unwrap();
+        let rgas = [RD; 3];
+        let (mut geoph, mut geopf) = ([0.0; 4], [0.0; 3]);
+        gpgeo_col(&t, &rgas, &lnpr, &alph, orog[0], &mut geoph, &mut geopf);
+        let (tstar, _) = ctstar_point_with_tc(t[2], ps[0], presf[2], orog[0], DefaultThermo);
+        assert!((tstar - t[2]).abs() > 1.0);
+
+        let p_ref = fpps_raw(&geoph, &[0.0], &t, &rgas, &presh, &[tstar], 1, 3, 1).unwrap();
+        assert!((p_sea[0] - p_ref[0]).abs() < 1.0e-12);
+
+        let p_agl =
+            height_above_orography_pressures(&t, None, 1, 3, &ak, &bk, &ps, &orog, &[0.0, 500.0])
+                .unwrap();
+        assert!((p_agl[0] - ps[0]).abs() < 1.0e-12);
+        assert!(p_agl[1] < ps[0]);
+    }
+
+    #[test]
+    fn ppltw_ppltp_fpview_propagate_nan_f64_and_f32() {
+        // 1. PPLTW f64 and f32 NaN propagation
+        let pgeo_f64 = [150000.0, 80000.0, 40000.0, 10000.0];
+        let pt_all_nan_f64 = [f64::NAN; 4];
+        let pt_one_nan_f64 = [290.0, 285.0, f64::NAN, 280.0];
+        assert!(ppltw(&pgeo_f64, &pt_all_nan_f64, 1, 4, 273.15).unwrap()[0].is_nan());
+        assert!(ppltw(&pgeo_f64, &pt_one_nan_f64, 1, 4, 273.15).unwrap()[0].is_nan());
+        assert!(
+            ppltw(&[f64::NAN; 4], &[220.0, 240.0, 260.0, 270.0], 1, 4, 275.0).unwrap()[0].is_nan()
+        );
+
+        let pgeo_f32 = [150000.0_f32, 80000.0, 40000.0, 10000.0];
+        let pt_all_nan_f32 = [f32::NAN; 4];
+        assert!(ppltw(&pgeo_f32, &pt_all_nan_f32, 1, 4, 273.15_f32).unwrap()[0].is_nan());
+
+        let ak = [0.0, 10000.0, 0.0];
+        let bk = [0.0, 0.5, 1.0];
+        let ps = [100000.0];
+        let tp_nan =
+            temperature_pressures(&[f64::NAN, f64::NAN], 1, 2, &ak, &bk, &ps, &[273.15]).unwrap();
+        assert!(tp_nan[0].is_nan());
+
+        // 2. PPLTP NaN propagation (both ldcp=true and ldcp=false)
+        let ak4 = [0.0, 10000.0, 30000.0, 60000.0, 0.0];
+        let bk4 = [0.0, 0.0, 0.2, 0.6, 1.0];
+        let cor = [1.0e-4];
+        let pv_bracket_nan = [3.0, f64::NAN, 1.0, 0.5];
+        let pv_all_nan = [f64::NAN; 4];
+        for ldcp in [true, false] {
+            let (p_b, _) = ppltp_full(
+                &pv_bracket_nan,
+                1,
+                4,
+                &ak4,
+                &bk4,
+                &ps,
+                &cor,
+                &[2.0],
+                10000.0,
+                1,
+                false,
+                ldcp,
+            )
+            .unwrap();
+            assert!(p_b[0].is_nan(), "ldcp={ldcp} bracketing NaN must propagate");
+            let (p_a, _) = ppltp_full(
+                &pv_all_nan,
+                1,
+                4,
+                &ak4,
+                &bk4,
+                &ps,
+                &cor,
+                &[2.0],
+                10000.0,
+                1,
+                false,
+                ldcp,
+            )
+            .unwrap();
+            assert!(p_a[0].is_nan(), "ldcp={ldcp} all-NaN PV must propagate");
+        }
+
+        // 3. FPVIEW NaN propagation
+        let mut w = [0.0; 3];
+        let pres2 = [50000.0, 85000.0, 99000.0];
+        fpview_col(f64::NAN, 100000.0, &pres2, 5000.0, &mut w);
+        assert!(w.iter().all(|v| v.is_nan()));
+        fpview_col(100000.0, f64::NAN, &pres2, 5000.0, &mut w);
+        assert!(w.iter().all(|v| v.is_nan()));
+        fpview_col(
+            100000.0,
+            98000.0,
+            &[50000.0, f64::NAN, 99000.0],
+            5000.0,
+            &mut w,
+        );
+        assert!(w[0].is_finite() && w[1].is_nan() && w[2].is_finite());
+    }
 }

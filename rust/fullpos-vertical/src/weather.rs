@@ -1409,10 +1409,11 @@ fn run_freezing_pressure_chunk(
             } else {
                 zs_val
             };
+            let z_sfc_agl = if ctx.z_sfc.is_none() { z_bot } else { zs_val };
 
             if is_freezing_surface_zero(ctx.crossing_mode, t_col[kb], ctx.target_temp) {
                 h_chunk.set_f64(idx, z_bot);
-                agl_chunk.set_f64(idx, z_bot - zs_val);
+                agl_chunk.set_f64(idx, z_bot - z_sfc_agl);
                 p_chunk.set_f64(idx, p_col[kb]);
                 continue;
             }
@@ -1427,7 +1428,7 @@ fn run_freezing_pressure_chunk(
                 if is_subfreezing_surface_fallback(ctx.subfreezing_mode, t_col[kb], ctx.target_temp)
                 {
                     h_chunk.set_f64(idx, z_bot);
-                    agl_chunk.set_f64(idx, z_bot - zs_val);
+                    agl_chunk.set_f64(idx, z_bot - z_sfc_agl);
                     p_chunk.set_f64(idx, p_col[kb]);
                 } else {
                     write_nan_freezing(h_chunk, agl_chunk, p_chunk, idx);
@@ -1478,7 +1479,7 @@ fn run_freezing_pressure_chunk(
                 p_col[k_iso + 1],
                 z_hi,
                 z_lo,
-                if ctx.z_sfc.is_none() { z_bot } else { zs_val },
+                z_sfc_agl,
                 ctx.target_temp,
             );
             h_chunk.set_f64(idx, z_iso);
@@ -2164,9 +2165,10 @@ pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(
     p: f64,
     thermo: C,
 ) -> f64 {
-    if !t.is_finite() || !p.is_finite() || p <= 0.0 {
+    if !t.is_finite() || t <= 0.0 || !p.is_finite() || p <= 0.0 {
         return f64::NAN;
     }
+    let tw_min = if t > 150.0 { 150.0 } else { 1.0_f64.min(t) };
     let t_ref = thermo.t_ref();
     let retv = thermo.retv();
     let q_clamped = if q.is_finite() { q.max(0.0) } else { 0.0 };
@@ -2190,7 +2192,7 @@ pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(
     let f0 = -lh_t * (qs_t - q_clamped);
     let df0 = -cpm - lh_t * dqs_t;
     let mut tw = if df0.abs() > 1.0e-12 {
-        (t - (f0 / df0).clamp(-15.0, 15.0)).clamp(150.0, t)
+        (t - (f0 / df0).clamp(-15.0, 15.0)).clamp(tw_min, t)
     } else {
         t
     };
@@ -2215,7 +2217,7 @@ pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(
             break;
         }
         let step = (f / df).clamp(-15.0, 15.0);
-        tw = (tw - step).clamp(150.0, t);
+        tw = (tw - step).clamp(tw_min, t);
         if step.abs() < 1.0e-4 {
             break;
         }
@@ -3343,19 +3345,28 @@ pub(crate) fn lcl_from_state_with_tc(
     }
     let eps = thermo.rd() / thermo.rv();
     let (es0, _) = fast_foew_and_fodlew_f64_with_tc(t0, 0.0, thermo);
-    let e = (p0 * q0 / (eps + (1.0 - eps) * q0)).clamp(1.0e-3, es0);
+    if !es0.is_finite() || es0 <= f64::MIN_POSITIVE {
+        return (z0, p0);
+    }
+    let e_min = if es0 > 1.0e-3 {
+        1.0e-3
+    } else {
+        (es0 * 1.0e-3).max(f64::MIN_POSITIVE)
+    };
+    let e = (p0 * q0 / (eps + (1.0 - eps) * q0)).clamp(e_min, es0);
     let td = if e >= es0 {
         t0
     } else {
         let ln_e = fast_ln_f64(e);
-        let mut td_est = t0 - 15.0 * (1.0 - (e / es0)).clamp(0.0, 1.0);
+        let td_min = if t0 > 130.0 { 130.0 } else { 1.0_f64.min(t0) };
+        let mut td_est = (t0 - 15.0 * (1.0 - (e / es0)).clamp(0.0, 1.0)).clamp(td_min, t0);
         for _ in 0..5 {
             let (ew, df) = fast_foew_and_fodlew_f64_with_tc(td_est, 0.0, thermo);
             let f = fast_ln_f64(ew) - ln_e;
             if df.abs() < 1.0e-12 {
                 break;
             }
-            td_est = (td_est - f / df).clamp(130.0, t0);
+            td_est = (td_est - f / df).clamp(td_min, t0);
         }
         td_est
     };
@@ -4265,7 +4276,7 @@ fn run_cloud_base_pressure_chunk(
                 let rd_over_g = ctx.thermo.rd() / ctx.thermo.g();
                 for k in (kn..kb).rev() {
                     if !(p_col[k].is_finite() && p_col[k] > 0.0) {
-                        sc.z_buf[k] = f64::NAN;
+                        sc.z_buf[kn..=k].fill(f64::NAN);
                         break;
                     }
                     let t_lo = if ctx.has_t && sc.t_tile[local_j * nlev + k + 1].is_finite() {
@@ -4842,6 +4853,127 @@ mod tests {
         assert_eq!(fz.pressure.len(), ncol);
         for &pv in &fz.pressure {
             assert!((pv - 75000.0).abs() < 1.0e-9);
+        }
+    }
+
+    #[test]
+    fn test_cloud_base_pressure_invalid_interior_no_zbuf_bleed() {
+        // Column 0 valid cloud; Column 1 has invalid interior pressures (NaN and <= 0) at k=2,
+        // below both cloud base (k=1) and ceiling (k=0) so kn=0 < k=2 < kb=4.
+        let cc = [
+            0.0_f64, 0.8, // k=0
+            0.8, 0.2, // k=1
+            0.0, 0.0, // k=2 (invalid p on col 1)
+            0.0, 0.0, // k=3
+            0.0, 0.0, // k=4
+        ];
+        let p_nan = [
+            30000.0_f64,
+            30000.0,
+            50000.0,
+            50000.0,
+            70000.0,
+            f64::NAN,
+            85000.0,
+            85000.0,
+            100000.0,
+            100000.0,
+        ];
+        let p_neg = [
+            30000.0_f64,
+            30000.0,
+            50000.0,
+            50000.0,
+            70000.0,
+            -50.0,
+            85000.0,
+            85000.0,
+            100000.0,
+            100000.0,
+        ];
+        let t = [265.0_f64; 10];
+        for p in [p_nan, p_neg] {
+            let res_pair = diagnose_cloud_base_pressure(
+                StridedLayout::Full3D(&cc),
+                Some(StridedLayout::Full3D(&p)),
+                None,
+                Some(StridedLayout::Full3D(&t)),
+                None,
+                None,
+                1,
+                5,
+                2,
+                0.01,
+                0.5,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(res_pair.cloud_base[0].is_finite());
+            assert!(res_pair.cloud_base[1].is_nan());
+            assert!(res_pair.ceiling[1].is_nan());
+            assert!(res_pair.cloud_base_above_orography[1].is_nan());
+        }
+    }
+
+    #[test]
+    fn test_freezing_level_agl_consistent_with_geopotential_height_and_no_zsfc() {
+        let p = [50000.0_f64, 70000.0, 85000.0];
+        let h = [5500.0_f64, 3000.0, 1500.0];
+        let t_sub = [250.0_f64, 260.0, 270.0];
+
+        let res_sz = diagnose_freezing_level_pressure(
+            StridedLayout::Full3D(&t_sub),
+            StridedLayout::Uniform1D(&p),
+            Some(StridedLayout::Uniform1D(&h)),
+            None,
+            None,
+            1,
+            3,
+            1,
+            273.15,
+            FreezingCrossingMode::SurfaceZero,
+            SubfreezingMode::Nan,
+        )
+        .unwrap();
+        assert!((res_sz.height[0] - 1500.0).abs() < 1.0e-12);
+        assert!((res_sz.height_above_orography[0] - 0.0).abs() < 1.0e-12);
+
+        let res_sf = diagnose_freezing_level_pressure(
+            StridedLayout::Full3D(&t_sub),
+            StridedLayout::Uniform1D(&p),
+            Some(StridedLayout::Uniform1D(&h)),
+            None,
+            None,
+            1,
+            3,
+            1,
+            273.15,
+            FreezingCrossingMode::Lowest,
+            SubfreezingMode::Surface,
+        )
+        .unwrap();
+        assert!((res_sf.height[0] - 1500.0).abs() < 1.0e-12);
+        assert!((res_sf.height_above_orography[0] - 0.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn test_cold_temperature_wet_bulb_and_lcl_no_panic() {
+        use crate::constants::default_custom_thermo;
+
+        let tc = default_custom_thermo();
+        for t in [120.0_f64, 140.0, 149.9] {
+            for q in [0.0, 1.0e-12, 1.0e-7] {
+                let tw = wet_bulb_temperature_with_tc(t, q, 50000.0, DefaultThermo);
+                assert!(tw.is_finite() && tw > 0.0 && tw <= t);
+            }
+        }
+        for t0 in [120.0_f64, 140.0, 165.0, 173.0] {
+            for q0 in [1.0e-14, 1.0e-7] {
+                let (z_lcl, p_lcl) = lcl_from_state_with_tc(100000.0, t0, q0, 250.0, tc);
+                assert!(z_lcl.is_finite() && z_lcl >= 250.0);
+                assert!(p_lcl.is_finite() && p_lcl > 0.0 && p_lcl <= 100000.0);
+            }
         }
     }
 }
