@@ -9,20 +9,123 @@
 
 use fullpos_vertical::sl3d::{
     apply_qm_limiter as rs_apply_qm_limiter,
-    sl3d_interpolate_hybrid_many_with_conservation as rs_sl3d_interpolate_hybrid_many,
-    sl3d_interpolate_hybrid_with_conservation as rs_sl3d_interpolate_hybrid,
-    sl3d_interpolate_pressure_many_with_conservation as rs_sl3d_interpolate_pressure_many,
-    sl3d_interpolate_pressure_with_conservation as rs_sl3d_interpolate_pressure,
+    sl3d_interpolate_hybrid_into_with_options as rs_sl3d_interpolate_hybrid_into,
+    sl3d_interpolate_hybrid_many_into_with_options as rs_sl3d_interpolate_hybrid_many_into,
+    sl3d_interpolate_hybrid_many_with_options as rs_sl3d_interpolate_hybrid_many,
+    sl3d_interpolate_hybrid_with_options as rs_sl3d_interpolate_hybrid,
+    sl3d_interpolate_pressure_into_with_options as rs_sl3d_interpolate_pressure_into,
+    sl3d_interpolate_pressure_many_into_with_options as rs_sl3d_interpolate_pressure_many_into,
+    sl3d_interpolate_pressure_many_with_options as rs_sl3d_interpolate_pressure_many,
+    sl3d_interpolate_pressure_with_options as rs_sl3d_interpolate_pressure,
 };
-use fullpos_vertical::{Sl3dBounds, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan, Sl3dStencil};
+use fullpos_vertical::{
+    Sl3dApplyOptions, Sl3dBounds, Sl3dComadWeights, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan,
+    Sl3dStencil,
+};
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 
 use crate::ffi::{
-    borrow_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_nd_c, dispatch_f32_f64,
-    into_c_pyarray2, into_pyarray1, into_pyarray_1d_or_2d, into_pyarray_float_2d, is_f32_ndarray,
-    value_err, Buf1D, BufND, FfiFloat, FloatSlice, OwnedFloatVec,
+    borrow_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_mut_c_array, borrow_nd_c,
+    dispatch_f32_f64, into_c_pyarray2, into_pyarray1, into_pyarray_1d_or_2d, into_pyarray_float_2d,
+    is_f32_ndarray, value_err, Buf1D, BufND, FfiFloat, FloatSlice, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
+
+enum ComadInput<'py> {
+    None,
+    Scalar(f64),
+    Array(Buf1D<'py, f64>),
+}
+
+impl ComadInput<'_> {
+    fn as_slice(&self) -> Option<&[f64]> {
+        match self {
+            Self::None => None,
+            Self::Scalar(v) => Some(core::slice::from_ref(v)),
+            Self::Array(b) => Some(b.as_slice()),
+        }
+    }
+}
+
+struct ComadBuffers<'py> {
+    enabled: bool,
+    horiz: bool,
+    vert: bool,
+    stddis_u: ComadInput<'py>,
+    stddis_v: ComadInput<'py>,
+    stddis_w: ComadInput<'py>,
+}
+
+impl ComadBuffers<'_> {
+    fn as_weights(&self) -> Sl3dComadWeights<'_> {
+        Sl3dComadWeights {
+            enabled: self.enabled,
+            horiz: self.horiz,
+            vert: self.vert,
+            stddis_u: self.stddis_u.as_slice(),
+            stddis_v: self.stddis_v.as_slice(),
+            stddis_w: self.stddis_w.as_slice(),
+        }
+    }
+}
+
+fn borrow_opt_stddis<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    name: &str,
+) -> PyResult<ComadInput<'py>> {
+    let Some(v) = obj.filter(|x| !x.is_none()) else {
+        return Ok(ComadInput::None);
+    };
+    if !v.is_instance_of::<PyBool>() && !v.is_instance_of::<numpy::PyUntypedArray>() {
+        if let Ok(scalar) = v.extract::<f64>() {
+            return Ok(ComadInput::Scalar(scalar));
+        }
+    }
+    borrow_1d::<f64>(py, v, name, "float64").map(ComadInput::Array)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn borrow_comad_buffers<'py>(
+    py: Python<'py>,
+    comad: bool,
+    comad_horiz: bool,
+    comad_vert: bool,
+    stddis_u: Option<&Bound<'py, PyAny>>,
+    stddis_v: Option<&Bound<'py, PyAny>>,
+    stddis_w: Option<&Bound<'py, PyAny>>,
+) -> PyResult<ComadBuffers<'py>> {
+    Ok(ComadBuffers {
+        enabled: comad,
+        horiz: comad_horiz,
+        vert: comad_vert,
+        stddis_u: borrow_opt_stddis(py, stddis_u, "stddis_u")?,
+        stddis_v: borrow_opt_stddis(py, stddis_v, "stddis_v")?,
+        stddis_w: borrow_opt_stddis(py, stddis_w, "stddis_w")?,
+    })
+}
+
+#[allow(clippy::manual_is_multiple_of)]
+fn expected_out_pts(
+    n_pts: usize,
+    two_dimensional: bool,
+    nlev_out: Option<usize>,
+) -> PyResult<usize> {
+    if !two_dimensional {
+        return Ok(n_pts);
+    }
+    let nl = nlev_out.unwrap_or(1);
+    if nl == 0 {
+        return Err(value_err("nlev_out must be at least 1".to_string()));
+    }
+    if n_pts % nl != 0 {
+        return Err(value_err(format!(
+            "n_pts ({n_pts}) must be divisible by nlev_out ({nl})"
+        )));
+    }
+    Ok(n_pts / nl)
+}
 
 struct Sl3dSetup {
     grid: Sl3dHorizontalGrid,
@@ -39,9 +142,8 @@ impl Sl3dSetup {
         qlon: &'a [f64],
         qlev: &'a [f64],
         log_p: bool,
-        conserve_vertical: bool,
-        vetah: Option<&'a [f64]>,
-        nlev_out: Option<usize>,
+        comad: Sl3dComadWeights<'a>,
+        opts: Sl3dApplyOptions<'a>,
     ) -> Sl3dTarget<'a> {
         Sl3dTarget {
             grid: &self.grid,
@@ -52,9 +154,8 @@ impl Sl3dSetup {
             stencil: self.stencil,
             log_p,
             bounds: self.bounds,
-            conserve_vertical,
-            vetah,
-            nlev_out,
+            comad,
+            opts,
         }
     }
 }
@@ -68,9 +169,8 @@ struct Sl3dTarget<'a> {
     stencil: Sl3dStencil,
     log_p: bool,
     bounds: Sl3dBounds,
-    conserve_vertical: bool,
-    vetah: Option<&'a [f64]>,
-    nlev_out: Option<usize>,
+    comad: Sl3dComadWeights<'a>,
+    opts: Sl3dApplyOptions<'a>,
 }
 
 fn borrow_opt_vetah<'py>(
@@ -309,14 +409,14 @@ pub(crate) struct PySl3dPlan {
 }
 
 impl PySl3dPlan {
+    #[allow(clippy::too_many_arguments)]
     fn apply_typed<'py, T: FfiFloat>(
         &self,
         py: Python<'py>,
         data: &Bound<'py, PyAny>,
         batched: bool,
-        conserve_vertical: bool,
-        vetah: Option<&[f64]>,
-        nlev_out: Option<usize>,
+        out: Option<&Bound<'py, PyAny>>,
+        opts: Sl3dApplyOptions<'_>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let buf = borrow_nd_c::<T>(py, data, "data", T::DTYPE_NAME)?;
         let (nbatch, nlev) = parse_data_shape(buf.shape(), batched, self.inner.npts_horiz())?;
@@ -326,13 +426,26 @@ impl PySl3dPlan {
                 self.inner.nlev()
             )));
         }
+        let out_pts = expected_out_pts(self.inner.n_pts(), opts.two_dimensional, opts.nlev_out)?;
         let s = buf.as_slice();
-        let out = detach_scoped(py, || {
-            self.inner
-                .apply_batch_with_conservation(s, nbatch, conserve_vertical, vetah, nlev_out)
-        })
-        .map_err(error_to_py)?;
-        out_to_py(py, out, batched, nbatch, self.inner.n_pts())
+        if let Some(out_arr) = out.filter(|v| !v.is_none()) {
+            let expected_len = nbatch
+                .checked_mul(out_pts)
+                .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
+            let mut out_rw = borrow_mut_c_array::<T>(out_arr, T::DTYPE_NAME, "out", expected_len)?;
+            let out_slice = out_rw
+                .as_slice_mut()
+                .map_err(|e| value_err(format!("out buffer error: {e}")))?;
+            detach_scoped(py, || {
+                self.inner
+                    .apply_batch_into_with_options(s, nbatch, out_slice, opts)
+            })
+            .map_err(error_to_py)?;
+            return Ok(out_arr.clone());
+        }
+        let out_vec = detach_scoped(py, || self.inner.apply_batch_with_options(s, nbatch, opts))
+            .map_err(error_to_py)?;
+        out_to_py(py, out_vec, batched, nbatch, out_pts)
     }
 }
 
@@ -352,6 +465,12 @@ impl PySl3dPlan {
         log_p = false,
         bounds = "clamp",
         stencil = None,
+        comad = false,
+        comad_horiz = true,
+        comad_vert = true,
+        stddis_u = None,
+        stddis_v = None,
+        stddis_w = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn from_pressure(
@@ -368,6 +487,12 @@ impl PySl3dPlan {
         log_p: bool,
         bounds: &str,
         stencil: Option<&str>,
+        comad: bool,
+        comad_horiz: bool,
+        comad_vert: bool,
+        stddis_u: Option<&Bound<'_, PyAny>>,
+        stddis_v: Option<&Bound<'_, PyAny>>,
+        stddis_w: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let s = prepare_sl3d_setup(
             py,
@@ -382,15 +507,26 @@ impl PySl3dPlan {
         let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
         let (qlat_b, qlon_b, qlev_b) =
             borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
+        let comad_buf = borrow_comad_buffers(
+            py,
+            comad,
+            comad_horiz,
+            comad_vert,
+            stddis_u,
+            stddis_v,
+            stddis_w,
+        )?;
         let (lev_s, qlat_s, qlon_s, qlev_s) = (
             levels_b.as_slice(),
             qlat_b.as_slice(),
             qlon_b.as_slice(),
             qlev_b.as_slice(),
         );
+        let comad_w = comad_buf.as_weights();
         let inner = detach_scoped(py, || {
-            Sl3dPlan::from_pressure(
+            Sl3dPlan::from_pressure_with_comad(
                 &s.grid, lev_s, qlat_s, qlon_s, qlev_s, s.method, s.stencil, log_p, s.bounds,
+                comad_w,
             )
         })
         .map_err(error_to_py)?;
@@ -414,6 +550,12 @@ impl PySl3dPlan {
         log_p = false,
         bounds = "clamp",
         stencil = None,
+        comad = false,
+        comad_horiz = true,
+        comad_vert = true,
+        stddis_u = None,
+        stddis_v = None,
+        stddis_w = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn from_hybrid(
@@ -433,6 +575,12 @@ impl PySl3dPlan {
         log_p: bool,
         bounds: &str,
         stencil: Option<&str>,
+        comad: bool,
+        comad_horiz: bool,
+        comad_vert: bool,
+        stddis_u: Option<&Bound<'_, PyAny>>,
+        stddis_v: Option<&Bound<'_, PyAny>>,
+        stddis_w: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let s = prepare_sl3d_setup(
             py,
@@ -448,6 +596,15 @@ impl PySl3dPlan {
         let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
         let (qlat_b, qlon_b, qlev_b) =
             borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
+        let comad_buf = borrow_comad_buffers(
+            py,
+            comad,
+            comad_horiz,
+            comad_vert,
+            stddis_u,
+            stddis_v,
+            stddis_w,
+        )?;
 
         let sp_b = borrow_nd_c::<f64>(py, sp, "sp", "float64")?;
         let sp_shared = parse_sp_shape(sp_b.shape(), 1, s.grid.npts_horiz)?;
@@ -464,17 +621,28 @@ impl PySl3dPlan {
             qlon_b.as_slice(),
             qlev_b.as_slice(),
         );
+        let comad_w = comad_buf.as_weights();
         let inner = detach_scoped(py, || {
-            Sl3dPlan::from_hybrid(
+            Sl3dPlan::from_hybrid_with_comad(
                 &s.grid, ak_s, bk_s, sp_s, nlev, qlat_s, qlon_s, qlev_s, s.method, s.stencil,
-                log_p, s.bounds,
+                log_p, s.bounds, comad_w,
             )
         })
         .map_err(error_to_py)?;
         Ok(Self { inner })
     }
 
-    #[pyo3(signature = (data, batch_fields = None, conserve_vertical = false, vetah = None, nlev_out = None))]
+    #[pyo3(signature = (
+        data,
+        batch_fields = None,
+        conserve_vertical = false,
+        vetah = None,
+        nlev_out = None,
+        out = None,
+        add = false,
+        two_dimensional = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn apply<'py>(
         &self,
         py: Python<'py>,
@@ -483,12 +651,21 @@ impl PySl3dPlan {
         conserve_vertical: bool,
         vetah: Option<&Bound<'py, PyAny>>,
         nlev_out: Option<usize>,
+        out: Option<&Bound<'py, PyAny>>,
+        add: bool,
+        two_dimensional: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let batched = extract_truthy(batch_fields, false)?;
         let vetah_b = borrow_opt_vetah(py, vetah)?;
-        let vetah_s = vetah_b.as_ref().map(|b| b.as_slice());
+        let opts = Sl3dApplyOptions {
+            add,
+            two_dimensional,
+            conserve_vertical,
+            vetah: vetah_b.as_ref().map(|b| b.as_slice()),
+            nlev_out,
+        };
         dispatch_f32_f64!(is_f32_ndarray(py, data), |T| {
-            self.apply_typed::<T>(py, data, batched, conserve_vertical, vetah_s, nlev_out)
+            self.apply_typed::<T>(py, data, batched, out, opts)
         })
     }
 
@@ -554,6 +731,7 @@ fn sl3d_pressure_typed<'py, T: FfiFloat>(
     batched: bool,
     lev_s: &[f64],
     tgt: &Sl3dTarget<'_>,
+    out: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let buf = borrow_nd_c::<T>(py, data, "data", T::DTYPE_NAME)?;
     let (nbatch, nlev) = parse_data_shape(buf.shape(), batched, tgt.grid.npts_horiz)?;
@@ -563,8 +741,38 @@ fn sl3d_pressure_typed<'py, T: FfiFloat>(
             lev_s.len()
         )));
     }
+    let out_pts = expected_out_pts(tgt.qlat.len(), tgt.opts.two_dimensional, tgt.opts.nlev_out)?;
     let d_s = buf.as_slice();
-    let out = detach_scoped(py, || {
+    if let Some(out_arr) = out.filter(|v| !v.is_none()) {
+        let expected_len = nbatch
+            .checked_mul(out_pts)
+            .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
+        let mut out_rw = borrow_mut_c_array::<T>(out_arr, T::DTYPE_NAME, "out", expected_len)?;
+        let out_slice = out_rw
+            .as_slice_mut()
+            .map_err(|e| value_err(format!("out buffer error: {e}")))?;
+        detach_scoped(py, || {
+            rs_sl3d_interpolate_pressure_into(
+                d_s,
+                nbatch,
+                tgt.grid,
+                lev_s,
+                tgt.qlat,
+                tgt.qlon,
+                tgt.qlev,
+                tgt.method,
+                tgt.stencil,
+                tgt.log_p,
+                tgt.bounds,
+                tgt.comad,
+                tgt.opts,
+                out_slice,
+            )
+        })
+        .map_err(error_to_py)?;
+        return Ok(out_arr.clone());
+    }
+    let out_vec = detach_scoped(py, || {
         rs_sl3d_interpolate_pressure(
             d_s,
             nbatch,
@@ -577,86 +785,147 @@ fn sl3d_pressure_typed<'py, T: FfiFloat>(
             tgt.stencil,
             tgt.log_p,
             tgt.bounds,
-            tgt.conserve_vertical,
-            tgt.vetah,
-            tgt.nlev_out,
+            tgt.comad,
+            tgt.opts,
         )
     })
     .map_err(error_to_py)?;
-    out_to_py(py, out, batched, nbatch, tgt.qlat.len())
+    out_to_py(py, out_vec, batched, nbatch, out_pts)
 }
 
-/// 3D Semi-Lagrangian point/trajectory interpolation on pressure levels.
-#[pyfunction]
-#[pyo3(signature = (
-    data,
-    nloen,
-    src_lats_rad,
-    lon0_rad,
-    lat_reversed,
-    levels,
-    target_lats_rad,
-    target_lons_rad,
-    target_levels,
-    method = "cubic_qm",
-    log_p = false,
-    bounds = "clamp",
-    batch_fields = None,
-    stencil = None,
-    conserve_vertical = false,
-    vetah = None,
-    nlev_out = None,
-))]
-#[allow(clippy::too_many_arguments)]
-fn sl3d_interpolate_pressure<'py>(
-    py: Python<'py>,
-    data: &Bound<'py, PyAny>,
-    nloen: &Bound<'_, PyAny>,
-    src_lats_rad: &Bound<'_, PyAny>,
-    lon0_rad: f64,
-    lat_reversed: bool,
-    levels: &Bound<'_, PyAny>,
-    target_lats_rad: &Bound<'_, PyAny>,
-    target_lons_rad: &Bound<'_, PyAny>,
-    target_levels: &Bound<'_, PyAny>,
-    method: &str,
-    log_p: bool,
-    bounds: &str,
-    batch_fields: Option<&Bound<'_, PyAny>>,
-    stencil: Option<&str>,
-    conserve_vertical: bool,
-    vetah: Option<&Bound<'_, PyAny>>,
-    nlev_out: Option<usize>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let batched = extract_truthy(batch_fields, false)?;
-    let s = prepare_sl3d_setup(
-        py,
-        nloen,
-        src_lats_rad,
-        lon0_rad,
-        lat_reversed,
-        method,
-        stencil,
-        bounds,
-    )?;
-    let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
-    let (qlat_b, qlon_b, qlev_b) =
-        borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
-    let vetah_b = borrow_opt_vetah(py, vetah)?;
-    let tgt = s.target(
-        qlat_b.as_slice(),
-        qlon_b.as_slice(),
-        qlev_b.as_slice(),
-        log_p,
-        conserve_vertical,
-        vetah_b.as_ref().map(|b| b.as_slice()),
-        nlev_out,
-    );
-    dispatch_f32_f64!(
-        is_f32_ndarray(py, data),
-        sl3d_pressure_typed,
-        (py, data, batched, levels_b.as_slice(), &tgt)
-    )
+macro_rules! define_sl3d_interp_fn {
+    (
+        $(#[$doc:meta])*
+        fn $fn_name:ident(
+            $in_arg:ident : $in_ty:ty,
+            coords = [$($coord_arg:ident : $coord_ty:ty),+],
+            out_ty = $out_ty:ty,
+            ret_ty = $ret_ty:ty
+        ) |$py:ident, $in_v:ident, $($c_v:ident),+; $batched:ident, $tgt:ident, $out_v:ident|
+            $dispatch_body:block
+    ) => {
+        $(#[$doc])*
+        #[pyfunction]
+        #[pyo3(signature = (
+            $in_arg,
+            nloen,
+            src_lats_rad,
+            lon0_rad,
+            lat_reversed,
+            $($coord_arg,)+
+            target_lats_rad,
+            target_lons_rad,
+            target_levels,
+            method = "cubic_qm",
+            log_p = false,
+            bounds = "clamp",
+            batch_fields = None,
+            stencil = None,
+            conserve_vertical = false,
+            vetah = None,
+            nlev_out = None,
+            comad = false,
+            comad_horiz = true,
+            comad_vert = true,
+            stddis_u = None,
+            stddis_v = None,
+            stddis_w = None,
+            out = None,
+            add = false,
+            two_dimensional = false,
+        ))]
+        #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
+        fn $fn_name<'py>(
+            $py: Python<'py>,
+            $in_arg: $in_ty,
+            nloen: &Bound<'_, PyAny>,
+            src_lats_rad: &Bound<'_, PyAny>,
+            lon0_rad: f64,
+            lat_reversed: bool,
+            $($coord_arg: $coord_ty,)+
+            target_lats_rad: &Bound<'_, PyAny>,
+            target_lons_rad: &Bound<'_, PyAny>,
+            target_levels: &Bound<'_, PyAny>,
+            method: &str,
+            log_p: bool,
+            bounds: &str,
+            batch_fields: Option<&Bound<'_, PyAny>>,
+            stencil: Option<&str>,
+            conserve_vertical: bool,
+            vetah: Option<&Bound<'_, PyAny>>,
+            nlev_out: Option<usize>,
+            comad: bool,
+            comad_horiz: bool,
+            comad_vert: bool,
+            stddis_u: Option<&Bound<'_, PyAny>>,
+            stddis_v: Option<&Bound<'_, PyAny>>,
+            stddis_w: Option<&Bound<'_, PyAny>>,
+            out: $out_ty,
+            add: bool,
+            two_dimensional: bool,
+        ) -> PyResult<$ret_ty> {
+            let $batched = extract_truthy(batch_fields, false)?;
+            let s = prepare_sl3d_setup(
+                $py,
+                nloen,
+                src_lats_rad,
+                lon0_rad,
+                lat_reversed,
+                method,
+                stencil,
+                bounds,
+            )?;
+            let (qlat_b, qlon_b, qlev_b) =
+                borrow_target_coords($py, target_lats_rad, target_lons_rad, target_levels)?;
+            let vetah_b = borrow_opt_vetah($py, vetah)?;
+            let comad_buf = borrow_comad_buffers(
+                $py,
+                comad,
+                comad_horiz,
+                comad_vert,
+                stddis_u,
+                stddis_v,
+                stddis_w,
+            )?;
+            let opts = Sl3dApplyOptions {
+                add,
+                two_dimensional,
+                conserve_vertical,
+                vetah: vetah_b.as_ref().map(|b| b.as_slice()),
+                nlev_out,
+            };
+            let $tgt = s.target(
+                qlat_b.as_slice(),
+                qlon_b.as_slice(),
+                qlev_b.as_slice(),
+                log_p,
+                comad_buf.as_weights(),
+                opts,
+            );
+            let $in_v = $in_arg;
+            $(let $c_v = $coord_arg;)+
+            let $out_v = out;
+            $dispatch_body
+        }
+    };
+}
+
+define_sl3d_interp_fn! {
+    /// 3D Semi-Lagrangian point/trajectory interpolation on pressure levels.
+    fn sl3d_interpolate_pressure(
+        data: &Bound<'py, PyAny>,
+        coords = [levels: &Bound<'_, PyAny>],
+        out_ty = Option<&Bound<'py, PyAny>>,
+        ret_ty = Bound<'py, PyAny>
+    ) |py, data, levels; batched, tgt, out| {
+        let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
+        dispatch_f32_f64!(
+            is_f32_ndarray(py, data),
+            sl3d_pressure_typed,
+            (py, data, batched, levels_b.as_slice(), &tgt, out)
+        )
+    }
 }
 
 fn many_outs_to_py<'py, T: FfiFloat>(
@@ -682,16 +951,96 @@ fn many_outs_to_py<'py, T: FfiFloat>(
     Ok(result)
 }
 
+fn borrow_many_outs<'py, T: FfiFloat>(
+    outs: &'py [Bound<'py, PyAny>],
+    n_fields: usize,
+    nbatch: usize,
+    out_pts: usize,
+) -> PyResult<Vec<numpy::PyReadwriteArrayDyn<'py, T>>> {
+    if outs.len() != n_fields {
+        return Err(value_err(format!(
+            "out sequence length {} does not match fields length {n_fields}",
+            outs.len()
+        )));
+    }
+    let expected_len = nbatch
+        .checked_mul(out_pts)
+        .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
+    let mut rws = Vec::with_capacity(n_fields);
+    for (idx, arr) in outs.iter().enumerate() {
+        rws.push(borrow_mut_c_array::<T>(
+            arr,
+            T::DTYPE_NAME,
+            &format!("out[{idx}]"),
+            expected_len,
+        )?);
+    }
+    Ok(rws)
+}
+
+fn collect_mut_out_slices<'a, T: FfiFloat>(
+    rws: &'a mut [numpy::PyReadwriteArrayDyn<'_, T>],
+    nbatch: usize,
+    out_pts: usize,
+) -> PyResult<Vec<&'a mut [T]>> {
+    let mut slices = Vec::with_capacity(rws.len() * nbatch);
+    for rw in rws {
+        let s = rw
+            .as_slice_mut()
+            .map_err(|e| value_err(format!("out buffer error: {e}")))?;
+        if out_pts == 0 {
+            let mut rest = s;
+            for _ in 0..nbatch {
+                let (head, tail) = rest.split_at_mut(0);
+                slices.push(head);
+                rest = tail;
+            }
+        } else {
+            for chunk in s.chunks_mut(out_pts) {
+                slices.push(chunk);
+            }
+        }
+    }
+    Ok(slices)
+}
+
 fn sl3d_pressure_many_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     fields: &[Bound<'py, PyAny>],
     batched: bool,
     lev_s: &[f64],
     tgt: &Sl3dTarget<'_>,
+    out: Option<Vec<Bound<'py, PyAny>>>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
     let (bufs, nbatch, nlev) =
         borrow_many_fields::<T>(py, fields, batched, tgt.grid.npts_horiz, Some(lev_s.len()))?;
+    let out_pts = expected_out_pts(tgt.qlat.len(), tgt.opts.two_dimensional, tgt.opts.nlev_out)?;
     let slices = collect_field_slices(&bufs, nbatch, nlev * tgt.grid.npts_horiz);
+    if let Some(out_list) = out {
+        {
+            let mut rws = borrow_many_outs::<T>(&out_list, fields.len(), nbatch, out_pts)?;
+            let mut out_slices = collect_mut_out_slices(&mut rws, nbatch, out_pts)?;
+            detach_scoped(py, || {
+                rs_sl3d_interpolate_pressure_many_into(
+                    &slices,
+                    tgt.grid,
+                    lev_s,
+                    tgt.qlat,
+                    tgt.qlon,
+                    tgt.qlev,
+                    tgt.method,
+                    tgt.stencil,
+                    tgt.log_p,
+                    tgt.bounds,
+                    tgt.comad,
+                    tgt.opts,
+                    &mut out_slices,
+                )
+            })
+            .map_err(error_to_py)?;
+        }
+        return Ok(out_list);
+    }
     let outs = detach_scoped(py, || {
         rs_sl3d_interpolate_pressure_many(
             &slices,
@@ -704,91 +1053,50 @@ fn sl3d_pressure_many_typed<'py, T: FfiFloat>(
             tgt.stencil,
             tgt.log_p,
             tgt.bounds,
-            tgt.conserve_vertical,
-            tgt.vetah,
-            tgt.nlev_out,
+            tgt.comad,
+            tgt.opts,
         )
     })
     .map_err(error_to_py)?;
-    many_outs_to_py(py, outs, fields.len(), batched, nbatch, tgt.qlat.len())
+    many_outs_to_py(py, outs, fields.len(), batched, nbatch, out_pts)
 }
 
-/// Zero-plan fused multi-variable 3D interpolation on pressure levels.
-#[pyfunction]
-#[pyo3(signature = (
-    fields,
-    nloen,
-    src_lats_rad,
-    lon0_rad,
-    lat_reversed,
-    levels,
-    target_lats_rad,
-    target_lons_rad,
-    target_levels,
-    method = "cubic_qm",
-    log_p = false,
-    bounds = "clamp",
-    batch_fields = None,
-    stencil = None,
-    conserve_vertical = false,
-    vetah = None,
-    nlev_out = None,
-))]
-#[allow(clippy::too_many_arguments)]
-fn sl3d_interpolate_pressure_many<'py>(
-    py: Python<'py>,
-    fields: Vec<Bound<'py, PyAny>>,
-    nloen: &Bound<'_, PyAny>,
-    src_lats_rad: &Bound<'_, PyAny>,
-    lon0_rad: f64,
-    lat_reversed: bool,
-    levels: &Bound<'_, PyAny>,
-    target_lats_rad: &Bound<'_, PyAny>,
-    target_lons_rad: &Bound<'_, PyAny>,
-    target_levels: &Bound<'_, PyAny>,
-    method: &str,
-    log_p: bool,
-    bounds: &str,
-    batch_fields: Option<&Bound<'_, PyAny>>,
-    stencil: Option<&str>,
-    conserve_vertical: bool,
-    vetah: Option<&Bound<'_, PyAny>>,
-    nlev_out: Option<usize>,
+fn handle_empty_many_outs<'py>(
+    out: Option<Vec<Bound<'py, PyAny>>>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let batched = extract_truthy(batch_fields, false)?;
-    let s = prepare_sl3d_setup(
-        py,
-        nloen,
-        src_lats_rad,
-        lon0_rad,
-        lat_reversed,
-        method,
-        stencil,
-        bounds,
-    )?;
-    let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
-    let (qlat_b, qlon_b, qlev_b) =
-        borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
-    let vetah_b = borrow_opt_vetah(py, vetah)?;
-    if fields.is_empty() {
-        return Ok(Vec::new());
+    if let Some(out_list) = out {
+        if !out_list.is_empty() {
+            return Err(value_err(format!(
+                "out sequence length {} does not match empty fields",
+                out_list.len()
+            )));
+        }
+        return Ok(out_list);
     }
-    let tgt = s.target(
-        qlat_b.as_slice(),
-        qlon_b.as_slice(),
-        qlev_b.as_slice(),
-        log_p,
-        conserve_vertical,
-        vetah_b.as_ref().map(|b| b.as_slice()),
-        nlev_out,
-    );
-    dispatch_f32_f64!(
-        is_f32_ndarray(py, &fields[0]),
-        sl3d_pressure_many_typed,
-        (py, &fields, batched, levels_b.as_slice(), &tgt)
-    )
+    Ok(Vec::new())
 }
 
+define_sl3d_interp_fn! {
+    /// Zero-plan fused multi-variable 3D interpolation on pressure levels.
+    fn sl3d_interpolate_pressure_many(
+        fields: Vec<Bound<'py, PyAny>>,
+        coords = [levels: &Bound<'_, PyAny>],
+        out_ty = Option<Vec<Bound<'py, PyAny>>>,
+        ret_ty = Vec<Bound<'py, PyAny>>
+    ) |py, fields, levels; batched, tgt, out| {
+        if fields.is_empty() {
+            return handle_empty_many_outs(out);
+        }
+        let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
+        dispatch_f32_f64!(
+            is_f32_ndarray(py, &fields[0]),
+            sl3d_pressure_many_typed,
+            (py, &fields, batched, levels_b.as_slice(), &tgt, out)
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sl3d_hybrid_many_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     fields: &[Bound<'py, PyAny>],
@@ -797,6 +1105,7 @@ fn sl3d_hybrid_many_typed<'py, T: FfiFloat>(
     ak_s: &[f64],
     bk_s: &[f64],
     tgt: &Sl3dTarget<'_>,
+    out: Option<Vec<Bound<'py, PyAny>>>,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
     let (bufs, nbatch, nlev) =
         borrow_many_fields::<T>(py, fields, batched, tgt.grid.npts_horiz, None)?;
@@ -807,8 +1116,37 @@ fn sl3d_hybrid_many_typed<'py, T: FfiFloat>(
             "sl3d_interpolate_hybrid_many requires shared 2D/1D surface pressure `sp`".to_string(),
         ));
     }
+    let out_pts = expected_out_pts(tgt.qlat.len(), tgt.opts.two_dimensional, tgt.opts.nlev_out)?;
     let sp_s = sp_b.as_slice();
     let slices = collect_field_slices(&bufs, nbatch, nlev * tgt.grid.npts_horiz);
+    if let Some(out_list) = out {
+        {
+            let mut rws = borrow_many_outs::<T>(&out_list, fields.len(), nbatch, out_pts)?;
+            let mut out_slices = collect_mut_out_slices(&mut rws, nbatch, out_pts)?;
+            detach_scoped(py, || {
+                rs_sl3d_interpolate_hybrid_many_into(
+                    &slices,
+                    nlev,
+                    tgt.grid,
+                    ak_s,
+                    bk_s,
+                    sp_s,
+                    tgt.qlat,
+                    tgt.qlon,
+                    tgt.qlev,
+                    tgt.method,
+                    tgt.stencil,
+                    tgt.log_p,
+                    tgt.bounds,
+                    tgt.comad,
+                    tgt.opts,
+                    &mut out_slices,
+                )
+            })
+            .map_err(error_to_py)?;
+        }
+        return Ok(out_list);
+    }
     let outs = detach_scoped(py, || {
         rs_sl3d_interpolate_hybrid_many(
             &slices,
@@ -824,104 +1162,45 @@ fn sl3d_hybrid_many_typed<'py, T: FfiFloat>(
             tgt.stencil,
             tgt.log_p,
             tgt.bounds,
-            tgt.conserve_vertical,
-            tgt.vetah,
-            tgt.nlev_out,
+            tgt.comad,
+            tgt.opts,
         )
     })
     .map_err(error_to_py)?;
-    many_outs_to_py(py, outs, fields.len(), batched, nbatch, tgt.qlat.len())
+    many_outs_to_py(py, outs, fields.len(), batched, nbatch, out_pts)
 }
 
-/// Zero-plan fused multi-variable 3D interpolation on hybrid `(ak, bk, sp)` model levels.
-#[pyfunction]
-#[pyo3(signature = (
-    fields,
-    nloen,
-    src_lats_rad,
-    lon0_rad,
-    lat_reversed,
-    ak,
-    bk,
-    sp,
-    target_lats_rad,
-    target_lons_rad,
-    target_levels,
-    method = "cubic_qm",
-    log_p = false,
-    bounds = "clamp",
-    batch_fields = None,
-    stencil = None,
-    conserve_vertical = false,
-    vetah = None,
-    nlev_out = None,
-))]
-#[allow(clippy::too_many_arguments)]
-fn sl3d_interpolate_hybrid_many<'py>(
-    py: Python<'py>,
-    fields: Vec<Bound<'py, PyAny>>,
-    nloen: &Bound<'_, PyAny>,
-    src_lats_rad: &Bound<'_, PyAny>,
-    lon0_rad: f64,
-    lat_reversed: bool,
-    ak: &Bound<'_, PyAny>,
-    bk: &Bound<'_, PyAny>,
-    sp: &Bound<'py, PyAny>,
-    target_lats_rad: &Bound<'_, PyAny>,
-    target_lons_rad: &Bound<'_, PyAny>,
-    target_levels: &Bound<'_, PyAny>,
-    method: &str,
-    log_p: bool,
-    bounds: &str,
-    batch_fields: Option<&Bound<'_, PyAny>>,
-    stencil: Option<&str>,
-    conserve_vertical: bool,
-    vetah: Option<&Bound<'_, PyAny>>,
-    nlev_out: Option<usize>,
-) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let batched = extract_truthy(batch_fields, false)?;
-    let s = prepare_sl3d_setup(
-        py,
-        nloen,
-        src_lats_rad,
-        lon0_rad,
-        lat_reversed,
-        method,
-        stencil,
-        bounds,
-    )?;
-    let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
-    let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
-    let (qlat_b, qlon_b, qlev_b) =
-        borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
-    let vetah_b = borrow_opt_vetah(py, vetah)?;
-    if fields.is_empty() {
-        return Ok(Vec::new());
-    }
-    let tgt = s.target(
-        qlat_b.as_slice(),
-        qlon_b.as_slice(),
-        qlev_b.as_slice(),
-        log_p,
-        conserve_vertical,
-        vetah_b.as_ref().map(|b| b.as_slice()),
-        nlev_out,
-    );
-    dispatch_f32_f64!(
-        is_f32_ndarray(py, &fields[0]),
-        sl3d_hybrid_many_typed,
-        (
-            py,
-            &fields,
-            sp,
-            batched,
-            ak_b.as_slice(),
-            bk_b.as_slice(),
-            &tgt,
+define_sl3d_interp_fn! {
+    /// Zero-plan fused multi-variable 3D interpolation on hybrid `(ak, bk, sp)` model levels.
+    fn sl3d_interpolate_hybrid_many(
+        fields: Vec<Bound<'py, PyAny>>,
+        coords = [ak: &Bound<'_, PyAny>, bk: &Bound<'_, PyAny>, sp: &Bound<'py, PyAny>],
+        out_ty = Option<Vec<Bound<'py, PyAny>>>,
+        ret_ty = Vec<Bound<'py, PyAny>>
+    ) |py, fields, ak, bk, sp; batched, tgt, out| {
+        if fields.is_empty() {
+            return handle_empty_many_outs(out);
+        }
+        let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
+        let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
+        dispatch_f32_f64!(
+            is_f32_ndarray(py, &fields[0]),
+            sl3d_hybrid_many_typed,
+            (
+                py,
+                &fields,
+                sp,
+                batched,
+                ak_b.as_slice(),
+                bk_b.as_slice(),
+                &tgt,
+                out,
+            )
         )
-    )
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sl3d_hybrid_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
@@ -930,13 +1209,48 @@ fn sl3d_hybrid_typed<'py, T: FfiFloat>(
     ak_s: &[f64],
     bk_s: &[f64],
     tgt: &Sl3dTarget<'_>,
+    out: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let buf = borrow_nd_c::<T>(py, data, "data", T::DTYPE_NAME)?;
     let (nbatch, nlev) = parse_data_shape(buf.shape(), batched, tgt.grid.npts_horiz)?;
     let sp_b = borrow_nd_c::<T>(py, sp, "sp", T::DTYPE_NAME)?;
     let sp_shared = parse_sp_shape(sp_b.shape(), nbatch, tgt.grid.npts_horiz)?;
+    let out_pts = expected_out_pts(tgt.qlat.len(), tgt.opts.two_dimensional, tgt.opts.nlev_out)?;
     let (d_s, sp_s) = (buf.as_slice(), sp_b.as_slice());
-    let out = detach_scoped(py, || {
+    if let Some(out_arr) = out.filter(|v| !v.is_none()) {
+        let expected_len = nbatch
+            .checked_mul(out_pts)
+            .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
+        let mut out_rw = borrow_mut_c_array::<T>(out_arr, T::DTYPE_NAME, "out", expected_len)?;
+        let out_slice = out_rw
+            .as_slice_mut()
+            .map_err(|e| value_err(format!("out buffer error: {e}")))?;
+        detach_scoped(py, || {
+            rs_sl3d_interpolate_hybrid_into(
+                d_s,
+                nbatch,
+                nlev,
+                tgt.grid,
+                ak_s,
+                bk_s,
+                sp_s,
+                sp_shared,
+                tgt.qlat,
+                tgt.qlon,
+                tgt.qlev,
+                tgt.method,
+                tgt.stencil,
+                tgt.log_p,
+                tgt.bounds,
+                tgt.comad,
+                tgt.opts,
+                out_slice,
+            )
+        })
+        .map_err(error_to_py)?;
+        return Ok(out_arr.clone());
+    }
+    let out_vec = detach_scoped(py, || {
         rs_sl3d_interpolate_hybrid(
             d_s,
             nbatch,
@@ -953,99 +1267,39 @@ fn sl3d_hybrid_typed<'py, T: FfiFloat>(
             tgt.stencil,
             tgt.log_p,
             tgt.bounds,
-            tgt.conserve_vertical,
-            tgt.vetah,
-            tgt.nlev_out,
+            tgt.comad,
+            tgt.opts,
         )
     })
     .map_err(error_to_py)?;
-    out_to_py(py, out, batched, nbatch, tgt.qlat.len())
+    out_to_py(py, out_vec, batched, nbatch, out_pts)
 }
 
-/// 3D Semi-Lagrangian point/trajectory interpolation on hybrid `(ak, bk, sp)` model levels.
-#[pyfunction]
-#[pyo3(signature = (
-    data,
-    nloen,
-    src_lats_rad,
-    lon0_rad,
-    lat_reversed,
-    ak,
-    bk,
-    sp,
-    target_lats_rad,
-    target_lons_rad,
-    target_levels,
-    method = "cubic_qm",
-    log_p = false,
-    bounds = "clamp",
-    batch_fields = None,
-    stencil = None,
-    conserve_vertical = false,
-    vetah = None,
-    nlev_out = None,
-))]
-#[allow(clippy::too_many_arguments)]
-fn sl3d_interpolate_hybrid<'py>(
-    py: Python<'py>,
-    data: &Bound<'py, PyAny>,
-    nloen: &Bound<'_, PyAny>,
-    src_lats_rad: &Bound<'_, PyAny>,
-    lon0_rad: f64,
-    lat_reversed: bool,
-    ak: &Bound<'_, PyAny>,
-    bk: &Bound<'_, PyAny>,
-    sp: &Bound<'py, PyAny>,
-    target_lats_rad: &Bound<'_, PyAny>,
-    target_lons_rad: &Bound<'_, PyAny>,
-    target_levels: &Bound<'_, PyAny>,
-    method: &str,
-    log_p: bool,
-    bounds: &str,
-    batch_fields: Option<&Bound<'_, PyAny>>,
-    stencil: Option<&str>,
-    conserve_vertical: bool,
-    vetah: Option<&Bound<'_, PyAny>>,
-    nlev_out: Option<usize>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let batched = extract_truthy(batch_fields, false)?;
-    let s = prepare_sl3d_setup(
-        py,
-        nloen,
-        src_lats_rad,
-        lon0_rad,
-        lat_reversed,
-        method,
-        stencil,
-        bounds,
-    )?;
-    let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
-    let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
-    let (qlat_b, qlon_b, qlev_b) =
-        borrow_target_coords(py, target_lats_rad, target_lons_rad, target_levels)?;
-    let vetah_b = borrow_opt_vetah(py, vetah)?;
-    let tgt = s.target(
-        qlat_b.as_slice(),
-        qlon_b.as_slice(),
-        qlev_b.as_slice(),
-        log_p,
-        conserve_vertical,
-        vetah_b.as_ref().map(|b| b.as_slice()),
-        nlev_out,
-    );
-    dispatch_f32_f64!(
-        is_f32_ndarray(py, data),
-        sl3d_hybrid_typed,
-        (
-            py,
-            data,
-            sp,
-            batched,
-            ak_b.as_slice(),
-            bk_b.as_slice(),
-            &tgt,
+define_sl3d_interp_fn! {
+    /// 3D Semi-Lagrangian point/trajectory interpolation on hybrid `(ak, bk, sp)` model levels.
+    fn sl3d_interpolate_hybrid(
+        data: &Bound<'py, PyAny>,
+        coords = [ak: &Bound<'_, PyAny>, bk: &Bound<'_, PyAny>, sp: &Bound<'py, PyAny>],
+        out_ty = Option<&Bound<'py, PyAny>>,
+        ret_ty = Bound<'py, PyAny>
+    ) |py, data, ak, bk, sp; batched, tgt, out| {
+        let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
+        let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
+        dispatch_f32_f64!(
+            is_f32_ndarray(py, data),
+            sl3d_hybrid_typed,
+            (
+                py,
+                data,
+                sp,
+                batched,
+                ak_b.as_slice(),
+                bk_b.as_slice(),
+                &tgt,
+                out,
+            )
         )
-    )
+    }
 }
 
 /// Register 3D Semi-Lagrangian bindings on `fullpos._fullpos_rs`.

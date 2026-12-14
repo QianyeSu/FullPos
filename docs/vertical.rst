@@ -566,7 +566,11 @@ parcel trajectories in native ``f32`` / ``f64`` with Rayon parallelism, zero
 per-point heap allocations, periodic longitude wrapping, and across-pole
 ``SLEXTPOL`` virtual rows:
 
-* **``method="linear"``** (OpenIFS ``LAITLI``): 8-point trilinear.
+* **``method="linear" | "laitlif"``** (OpenIFS ``LAITLI`` / CY50R1 ``LAITLIF``):
+  8-point trilinear interpolation supporting ``comad=True`` (``comad_horiz``,
+  ``comad_vert``, ``stddis_u``, ``stddis_v``, ``stddis_w``), additive
+  accumulation (``add=True``, ``out=...``), and lowest-level/2D surface mode
+  (``two_dimensional=True``).
 * **``method="cubic"``** (OpenIFS ``LAITRI``): 32-point compact SL tricubic.
 * **``method="cubic_qm"``** (OpenIFS ``LAITRIQM3D``, default): 32-point
   tricubic with 8-point Bermejo–Staniforth 3D quasi-monotone limiter.
@@ -693,6 +697,23 @@ operators, supporting NumPy arrays (any ``axis``), lazy Dask-backed
    pwch_top = acc.update(0, mid, q_top_slab, emit_pwch=True)
    pwch_bot = acc.update(mid, acc.nlev, q_bot_slab, emit_pwch=True)
    total_tcwv = acc.finalize(consume=True, as_xarray=True)
+
+Vertical Finite Element (VFE) Operators (CY50R1)
+------------------------------------------------
+
+FullPos provides OpenIFS CY50R1 finite-element vertical derivative and integral
+operators supporting ``float32`` / ``float64`` NumPy arrays, lazy Dask-backed
+``xarray.DataArray`` inputs, ``budget`` / ``policy`` column slabbing, and
+``.fp`` accessors:
+
+* **``VfeConfig``**: runtime configuration (:class:`~fullpos.VfeConfig`, also
+  exposed via ``fullpos.vertical``) controlling ``default_pcorr``,
+  ``apply_pcorr``, ``pinte_row``, and ``validate_inputs``.
+* **``verderfe``**: CY50R1 ``VERDERFE`` tridiagonal P1 finite-element vertical
+  derivative on half levels (``nlev + 1``) from ``(pin, delph, rdelpf,
+  deta_ratio)`` with optional bottom correction ``pcorr``.
+* **``verints``**: CY50R1 ``VERINTS`` VFE quadrature vertical integral
+  accumulating across ``(pin, pinte)``.
 
 Validation Helpers
 ------------------

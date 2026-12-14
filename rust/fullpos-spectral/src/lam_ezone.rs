@@ -224,6 +224,54 @@ pub fn auto_ezone_total_dim(n_ci: usize, min_e: Option<usize>) -> usize {
     next_fft_smooth(n_ci.saturating_add(e_min))
 }
 
+/// Evaluate `0.5 * (1 + erf(z))` using `erfc_f64` without catastrophic cancellation.
+#[inline]
+fn erf_window_f64(z: f64) -> f64 {
+    if z <= 0.0_f64 {
+        0.5_f64 * erfc_f64(-z)
+    } else {
+        1.0_f64 - 0.5_f64 * erfc_f64(z)
+    }
+}
+
+/// Evaluate the `ESEAM` inner mixing weight at step `dist` (`1..=e_width`) for mixing zone
+/// size `mixing_width` and scale `mix_scale`.
+#[inline]
+fn seam_mixing_weight(
+    dist: usize,
+    e_width: usize,
+    mixing_width: Option<usize>,
+    mix_scale: f64,
+) -> f64 {
+    let eff_mix = mixing_width.map_or(e_width, |w| w.min(e_width));
+    let t = (dist as f64) / ((eff_mix + 1) as f64);
+    if t < 1.0_f64 {
+        let z = mix_scale * (1.0_f64 - 2.0_f64 * t) / (4.0_f64 * t * (1.0_f64 - t)).sqrt();
+        erf_window_f64(z)
+    } else {
+        0.0_f64
+    }
+}
+
+/// Fold reflection distance `d >= 1` into `[0, n_ci - 1]`. Matches `1 + d` / `n_ci - 1 - d`
+/// verbatim when `d < n_ci`, and reflects smoothly across the opposite boundary when `d >= n_ci`.
+#[inline]
+fn seam_mirror_offset(d: usize, n_ci: usize) -> usize {
+    if n_ci <= 1 {
+        return 0;
+    }
+    if d < n_ci {
+        return d;
+    }
+    let period = 2 * (n_ci - 1);
+    let rem = d % period;
+    if rem < n_ci {
+        rem
+    } else {
+        period - rem
+    }
+}
+
 /// Bi-periodic LAM extension-zone (`E-zone`) blending method.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EzoneMethod {
@@ -245,6 +293,17 @@ pub enum EzoneMethod {
     /// Davies (1976) / cosine-bell (`sin^2(pi*t/2)` / `cos^2(pi*t/2)`) `C^1`-smooth
     /// periodic blending matching boundary values and normal derivatives at both `C+I` edges.
     Cosine,
+    /// `ecTrans` `ESEAM` (Symmetric Extension And Mixing): blends antisymmetric and
+    /// symmetric reflections of interior `C+I` values via an inner `erf` mixing window
+    /// (`mixing_width`, `mix_scale`) and an outer Boyd `erf` window (`boyd_scale`).
+    Seam {
+        /// Mixing zone width (`KDSEAM`; `None` uses the full axis E-zone width).
+        mixing_width: Option<usize>,
+        /// Inner antisymmetric/symmetric mixing scale `L_mix > 0` (`PLSEAM(1)`).
+        mix_scale: f64,
+        /// Outer Boyd blending scale `L_boyd > 0` (`PLSEAM(2)`).
+        boyd_scale: f64,
+    },
 }
 
 impl Default for EzoneMethod {
@@ -259,6 +318,16 @@ impl Default for EzoneMethod {
 impl EzoneMethod {
     /// Parse a case-insensitive method string and optional `boyd_scale`.
     pub fn parse(name: &str, boyd_scale: Option<f64>) -> Result<Self> {
+        Self::parse_with_seam(name, boyd_scale, None, None)
+    }
+
+    /// Parse a case-insensitive method string with optional Boyd and SEAM parameters.
+    pub fn parse_with_seam(
+        name: &str,
+        boyd_scale: Option<f64>,
+        mixing_width: Option<usize>,
+        mix_scale: Option<f64>,
+    ) -> Result<Self> {
         if let Some(s) = boyd_scale {
             if !s.is_finite() || s <= 0.0_f64 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -266,15 +335,28 @@ impl EzoneMethod {
                 )));
             }
         }
+        if let Some(s) = mix_scale {
+            if !s.is_finite() || s <= 0.0_f64 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "seam_mix_scale must be finite and > 0, got {s}"
+                )));
+            }
+        }
         let scale = boyd_scale.unwrap_or(DEFAULT_BOYD_SCALE);
+        let m_scale = mix_scale.unwrap_or(scale);
         let norm = name.trim().to_ascii_lowercase().replace('-', "_");
         match norm.as_str() {
             "boyd" | "boyd_erf" | "erf" => Ok(Self::Boyd { scale }),
             "boyd_tanh" | "tanh" => Ok(Self::BoydTanh { scale }),
             "spline" | "hermite" | "cubic_hermite" | "cubic" | "fpgelz0" => Ok(Self::Spline),
             "cosine" | "davies" | "cos" | "davies_cosine" => Ok(Self::Cosine),
+            "seam" | "eseam" => Ok(Self::Seam {
+                mixing_width,
+                mix_scale: m_scale,
+                boyd_scale: scale,
+            }),
             _ => Err(FullposError::InvalidArgument(format!(
-                "unknown LAM E-zone method {name:?}; expected 'boyd', 'boyd_tanh', 'spline', 'cosine', or 'davies'"
+                "unknown LAM E-zone method {name:?}; expected 'boyd', 'boyd_tanh', 'spline', 'cosine', 'davies', or 'seam'"
             ))),
         }
     }
@@ -287,6 +369,7 @@ impl EzoneMethod {
             Self::BoydTanh { .. } => "boyd_tanh",
             Self::Spline => "spline",
             Self::Cosine => "cosine",
+            Self::Seam { .. } => "seam",
         }
     }
 
@@ -298,6 +381,23 @@ impl EzoneMethod {
                 if !scale.is_finite() || scale <= 0.0_f64 {
                     return Err(FullposError::InvalidArgument(format!(
                         "boyd_scale must be finite and > 0, got {scale}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Seam {
+                mix_scale,
+                boyd_scale,
+                ..
+            } => {
+                if !mix_scale.is_finite() || mix_scale <= 0.0_f64 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "seam_mix_scale must be finite and > 0, got {mix_scale}"
+                    )));
+                }
+                if !boyd_scale.is_finite() || boyd_scale <= 0.0_f64 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "boyd_scale must be finite and > 0, got {boyd_scale}"
                     )));
                 }
                 Ok(())
@@ -328,30 +428,39 @@ pub struct LamEzoneGeometry {
 
 /// Precomputed 1D E-zone blending weights for a single axis.
 ///
-/// Each E-zone index `k in 0..e_width` evaluates:
-/// `E(k) = r0 + b0[k] * (l0 - r0) + a1[k] * m_r + b1[k] * m_l`,
-/// where `r0 = y[n - 1]`, `l0 = y[0]`, and `(m_r, m_l)` are the boundary normal
-/// derivatives per grid step. Writing the convex blend as `r0 + b0 * (l0 - r0)`
-/// guarantees exact `0.0` error on constant fields regardless of DC magnitude.
+/// For tangent-based methods (`Boyd`, `BoydTanh`, `Spline`, `Cosine`), `iw_r`/`iw_l` are empty
+/// and each E-zone index `k in 0..e_width` evaluates:
+/// `E(k) = r0 + b0[k] * (l0 - r0) + a1[k] * m_r + b1[k] * m_l`.
+/// For `Seam`, `iw_r`/`iw_l` hold precomputed interior reflection indices and each `k` evaluates:
+/// `E(k) = r0 + b0[k] * (l0 - r0) + a1[k] * (y[iw_r[k]] - r0) + b1[k] * (y[iw_l[k]] - l0)`.
+/// Writing the convex blend as `r0 + b0 * (l0 - r0)` guarantees exact `0.0` error on constant
+/// fields regardless of DC magnitude.
 #[derive(Debug, Clone)]
 struct EzoneAxisCoeffs {
     b0: Vec<f64>,
     a1: Vec<f64>,
     b1: Vec<f64>,
+    iw_r: Vec<usize>,
+    iw_l: Vec<usize>,
 }
 
 impl EzoneAxisCoeffs {
-    fn build(e_width: usize, method: EzoneMethod) -> Self {
+    fn build(e_width: usize, n_ci: usize, method: EzoneMethod) -> Self {
         if e_width == 0 {
             return Self {
                 b0: Vec::new(),
                 a1: Vec::new(),
                 b1: Vec::new(),
+                iw_r: Vec::new(),
+                iw_l: Vec::new(),
             };
         }
         let mut b0 = Vec::with_capacity(e_width);
         let mut a1 = Vec::with_capacity(e_width);
         let mut b1 = Vec::with_capacity(e_width);
+        let is_seam = matches!(method, EzoneMethod::Seam { .. });
+        let mut iw_r = Vec::with_capacity(if is_seam { e_width } else { 0 });
+        let mut iw_l = Vec::with_capacity(if is_seam { e_width } else { 0 });
 
         let span = (e_width + 1) as f64;
         for k in 0..e_width {
@@ -361,11 +470,7 @@ impl EzoneAxisCoeffs {
                 EzoneMethod::Boyd { scale } => {
                     let u = 2.0_f64 * t - 1.0_f64;
                     let z = scale * u / (4.0_f64 * t * om_t).sqrt();
-                    let w = if z <= 0.0_f64 {
-                        0.5_f64 * erfc_f64(-z)
-                    } else {
-                        1.0_f64 - 0.5_f64 * erfc_f64(z)
-                    };
+                    let w = erf_window_f64(z);
                     let om_w = 1.0_f64 - w;
                     b0.push(w);
                     a1.push(om_w * span * t);
@@ -408,10 +513,35 @@ impl EzoneAxisCoeffs {
                     a1.push(om_w * span * t);
                     b1.push(-w * span * om_t);
                 }
+                EzoneMethod::Seam {
+                    mixing_width,
+                    mix_scale,
+                    boyd_scale,
+                } => {
+                    let d_r = k + 1;
+                    let d_l = e_width - k;
+                    let u = 2.0_f64 * t - 1.0_f64;
+                    let z_boyd = boyd_scale * u / (4.0_f64 * t * om_t).sqrt();
+                    let w_l = erf_window_f64(z_boyd);
+                    let w_r = 1.0_f64 - w_l;
+                    let mix_r = seam_mixing_weight(d_r, e_width, mixing_width, mix_scale);
+                    let mix_l = seam_mixing_weight(d_l, e_width, mixing_width, mix_scale);
+                    b0.push(w_l);
+                    a1.push(w_r * (1.0_f64 - 2.0_f64 * mix_r));
+                    b1.push(w_l * (1.0_f64 - 2.0_f64 * mix_l));
+                    iw_r.push((n_ci - 1) - seam_mirror_offset(d_r, n_ci));
+                    iw_l.push(seam_mirror_offset(d_l, n_ci));
+                }
             }
         }
 
-        Self { b0, a1, b1 }
+        Self {
+            b0,
+            a1,
+            b1,
+            iw_r,
+            iw_l,
+        }
     }
 }
 
@@ -452,8 +582,8 @@ impl LamEzonePlan {
             ))
         })?;
 
-        let wx = EzoneAxisCoeffs::build(ex, method);
-        let wy = EzoneAxisCoeffs::build(ey, method);
+        let wx = EzoneAxisCoeffs::build(ex, nx_ci, method);
+        let wy = EzoneAxisCoeffs::build(ey, ny_ci, method);
         Ok(Self {
             geometry: LamEzoneGeometry {
                 ny_ci,
@@ -535,28 +665,39 @@ impl LamEzonePlan {
                     let r0 = src_row[nx - 1].to_f64();
                     let l0 = src_row[0].to_f64();
                     let diff = l0 - r0;
-                    let (m_r, m_l) = if nx >= 3 {
-                        let r1 = src_row[nx - 2].to_f64();
-                        let r2 = src_row[nx - 3].to_f64();
-                        let l1 = src_row[1].to_f64();
-                        let l2 = src_row[2].to_f64();
-                        (
-                            1.5_f64 * (r0 - r1) - 0.5_f64 * (r1 - r2),
-                            1.5_f64 * (l1 - l0) - 0.5_f64 * (l2 - l1),
-                        )
-                    } else if nx == 2 {
-                        let s = r0 - l0;
-                        (s, s)
-                    } else {
-                        (0.0_f64, 0.0_f64)
-                    };
                     let ext_slice = &mut dst_row[nx..nx_ext];
                     let b0 = &wx.b0[..ex];
                     let a1 = &wx.a1[..ex];
                     let b1 = &wx.b1[..ex];
-                    for k in 0..ex {
-                        let v = r0 + b0[k] * diff + a1[k] * m_r + b1[k] * m_l;
-                        ext_slice[k] = T::from_f64(v);
+                    if wx.iw_r.is_empty() {
+                        let (m_r, m_l) = if nx >= 3 {
+                            let r1 = src_row[nx - 2].to_f64();
+                            let r2 = src_row[nx - 3].to_f64();
+                            let l1 = src_row[1].to_f64();
+                            let l2 = src_row[2].to_f64();
+                            (
+                                1.5_f64 * (r0 - r1) - 0.5_f64 * (r1 - r2),
+                                1.5_f64 * (l1 - l0) - 0.5_f64 * (l2 - l1),
+                            )
+                        } else if nx == 2 {
+                            let s = r0 - l0;
+                            (s, s)
+                        } else {
+                            (0.0_f64, 0.0_f64)
+                        };
+                        for k in 0..ex {
+                            let v = r0 + b0[k] * diff + a1[k] * m_r + b1[k] * m_l;
+                            ext_slice[k] = T::from_f64(v);
+                        }
+                    } else {
+                        let iw_r = &wx.iw_r[..ex];
+                        let iw_l = &wx.iw_l[..ex];
+                        for k in 0..ex {
+                            let fr = src_row[iw_r[k]].to_f64();
+                            let fl = src_row[iw_l[k]].to_f64();
+                            let v = r0 + b0[k] * diff + a1[k] * (fr - r0) + b1[k] * (fl - l0);
+                            ext_slice[k] = T::from_f64(v);
+                        }
                     }
                 }
             }
@@ -587,7 +728,19 @@ impl LamEzonePlan {
             let b0 = wy.b0[k];
             let a1 = wy.a1[k];
             let b1 = wy.b1[k];
-            if ny >= 3 {
+            if !wy.iw_r.is_empty() {
+                let row_r0 = &ci_rows[(ny - 1) * nx_ext..ny * nx_ext];
+                let row_l0 = &ci_rows[0..nx_ext];
+                let row_ir = &ci_rows[wy.iw_r[k] * nx_ext..(wy.iw_r[k] + 1) * nx_ext];
+                let row_il = &ci_rows[wy.iw_l[k] * nx_ext..(wy.iw_l[k] + 1) * nx_ext];
+                for i in 0..nx_ext {
+                    let r0 = row_r0[i].to_f64();
+                    let l0 = row_l0[i].to_f64();
+                    let fr = row_ir[i].to_f64();
+                    let fl = row_il[i].to_f64();
+                    dst_row[i] = T::from_f64(r0 + b0 * (l0 - r0) + a1 * (fr - r0) + b1 * (fl - l0));
+                }
+            } else if ny >= 3 {
                 let row_r0 = &ci_rows[(ny - 1) * nx_ext..ny * nx_ext];
                 let row_r1 = &ci_rows[(ny - 2) * nx_ext..(ny - 1) * nx_ext];
                 let row_r2 = &ci_rows[(ny - 3) * nx_ext..(ny - 2) * nx_ext];
@@ -999,6 +1152,11 @@ mod tests {
             EzoneMethod::BoydTanh { scale: 2.0 },
             EzoneMethod::Spline,
             EzoneMethod::Cosine,
+            EzoneMethod::Seam {
+                mixing_width: Some(8),
+                mix_scale: 2.0,
+                boyd_scale: 2.0,
+            },
         ];
         for method in methods {
             let plan = LamEzonePlan::auto(ny, nx, method).unwrap();
@@ -1089,6 +1247,11 @@ mod tests {
             EzoneMethod::BoydTanh { scale: 2.0 },
             EzoneMethod::Spline,
             EzoneMethod::Cosine,
+            EzoneMethod::Seam {
+                mixing_width: Some(12),
+                mix_scale: 2.0,
+                boyd_scale: 2.0,
+            },
         ] {
             let ez = LamEzonePlan::new(ny, nx, 16, 16, method).unwrap();
             let g = ez.geometry;
@@ -1157,7 +1320,7 @@ mod tests {
 
     #[test]
     fn edge_dimensions_offsets_and_validation() {
-        // Tiny domains 1x1, 2x2, 3x3 and single-axis / zero E-zone
+        // Tiny domains 1x1, 2x2, 3x3 and single-axis / zero E-zone across default & SEAM
         for (ny, nx, ey, ex) in [
             (1, 1, 4, 4),
             (2, 2, 6, 8),
@@ -1167,10 +1330,19 @@ mod tests {
             (8, 10, 0, 0),
         ] {
             let inp: Vec<f64> = (0..(ny * nx)).map(|k| 10.0 + 0.5 * k as f64).collect();
-            let ext = lam_extend_ezone(&inp, 1, ny, nx, ey, ex, EzoneMethod::default()).unwrap();
-            assert_eq!(ext.len(), (ny + ey) * (nx + ex));
-            let cropped = lam_crop_ci_domain(&ext, 1, ny + ey, nx + ex, ny, nx, 0, 0).unwrap();
-            assert_eq!(cropped, inp);
+            for method in [
+                EzoneMethod::default(),
+                EzoneMethod::Seam {
+                    mixing_width: Some(4),
+                    mix_scale: 2.0,
+                    boyd_scale: 2.0,
+                },
+            ] {
+                let ext = lam_extend_ezone(&inp, 1, ny, nx, ey, ex, method).unwrap();
+                assert_eq!(ext.len(), (ny + ey) * (nx + ex));
+                let cropped = lam_crop_ci_domain(&ext, 1, ny + ey, nx + ex, ny, nx, 0, 0).unwrap();
+                assert_eq!(cropped, inp);
+            }
         }
 
         // Non-zero crop offset
@@ -1190,6 +1362,96 @@ mod tests {
         assert!(LamEzonePlan::for_target_shape(16, 16, 12, 20, EzoneMethod::Spline).is_err());
         assert!(EzoneMethod::parse("unknown_method", None).is_err());
         assert!(EzoneMethod::parse("boyd", Some(-1.0)).is_err());
+        assert!(EzoneMethod::parse_with_seam("seam", Some(2.0), Some(4), Some(0.0)).is_err());
+        assert!(EzoneMethod::parse_with_seam("seam", Some(f64::NAN), None, None).is_err());
         assert!(lam_crop_ci_domain(&full, 1, 6, 8, 5, 4, 2, 0).is_err());
+    }
+
+    #[test]
+    fn seam_extension_matches_eseam_formula_and_handles_mixing_bounds() {
+        // Direct 1D comparison against upstream ESEAM mixing + Boyd erf formula
+        let nx = 24_usize;
+        let ex = 10_usize;
+        let k_seam = 6_usize;
+        let l_mix = 1.8_f64;
+        let l_boyd = 2.2_f64;
+        let row: Vec<f64> = (0..nx)
+            .map(|i| 285.0 + 3.5 * ((i as f64) * 0.23).sin() + 0.4 * (i as f64))
+            .collect();
+        let method = EzoneMethod::Seam {
+            mixing_width: Some(k_seam),
+            mix_scale: l_mix,
+            boyd_scale: l_boyd,
+        };
+        let ext = lam_extend_ezone(&row, 1, 1, nx, 0, ex, method).unwrap();
+        assert_eq!(&ext[..nx], &row[..]);
+
+        let erf_win = |x: f64| -> f64 {
+            if x <= 0.0 {
+                0.5 * erfc_f64(-x)
+            } else {
+                1.0 - 0.5 * erfc_f64(x)
+            }
+        };
+        let mix_w = |d: usize| -> f64 {
+            let zx = (d as f64) / ((ex.min(k_seam) + 1) as f64);
+            if zx < 1.0 {
+                erf_win(l_mix * (1.0 - 2.0 * zx) / (4.0 * zx * (1.0 - zx)).sqrt())
+            } else {
+                0.0
+            }
+        };
+        let boyd_w = |d: usize| -> f64 {
+            let zx = (d as f64) / ((ex + 1) as f64);
+            erf_win(l_boyd * (1.0 - 2.0 * zx) / (4.0 * zx * (1.0 - zx)).sqrt())
+        };
+        for k in 0..ex {
+            let d_left = ex - k;
+            let d_right = k + 1;
+            let sym_l = row[d_left];
+            let asym_l = 2.0 * row[0] - row[d_left];
+            let sym_r = row[nx - 1 - d_right];
+            let asym_r = 2.0 * row[nx - 1] - row[nx - 1 - d_right];
+            let expected = (asym_l * mix_w(d_left) + sym_l * (1.0 - mix_w(d_left)))
+                * boyd_w(d_left)
+                + (asym_r * mix_w(d_right) + sym_r * (1.0 - mix_w(d_right))) * boyd_w(d_right);
+            assert!(
+                (ext[nx + k] - expected).abs() < 1.0e-12,
+                "k={k}: got={}, expected={expected}",
+                ext[nx + k]
+            );
+        }
+
+        // k_seam == 0 reduces strictly to pure symmetric reflection weighted by Boyd envelope
+        let pure_sym = EzoneMethod::Seam {
+            mixing_width: Some(0),
+            mix_scale: 2.0,
+            boyd_scale: l_boyd,
+        };
+        let ext_sym = lam_extend_ezone(&row, 1, 1, nx, 0, ex, pure_sym).unwrap();
+        for k in 0..ex {
+            let d_left = ex - k;
+            let d_right = k + 1;
+            let expected = row[d_left] * boyd_w(d_left) + row[nx - 1 - d_right] * boyd_w(d_right);
+            assert!((ext_sym[nx + k] - expected).abs() < 1.0e-12);
+        }
+
+        // f32 finite & C+I bit-exactness with 2D corner extension
+        let f32_2d: Vec<f32> = (0..12 * 16)
+            .map(|k| 1000.0_f32 + 0.1_f32 * k as f32)
+            .collect();
+        let ext32 = lam_extend_ezone(
+            &f32_2d,
+            1,
+            12,
+            16,
+            8,
+            8,
+            EzoneMethod::parse("seam", Some(2.0)).unwrap(),
+        )
+        .unwrap();
+        assert!(ext32.iter().all(|v| v.is_finite()));
+        let back32 = lam_crop_ci_domain(&ext32, 1, 20, 24, 12, 16, 0, 0).unwrap();
+        assert_eq!(back32, f32_2d);
     }
 }

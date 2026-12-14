@@ -45,12 +45,15 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "StreamingWindGustAccumulator": (".streaming", "StreamingWindGustAccumulator"),
     "ThermodynamicConstants": (".constants", "ThermodynamicConstants"),
     "TropopauseConfig": (".config", "TropopauseConfig"),
+    "VfeConfig": (".vfe", "VfeConfig"),
+    "VfeConfigLike": (".vfe", "VfeConfigLike"),
     "adjust_vertical_chunk_levels": (".streaming", "adjust_vertical_chunk_levels"),
     "apache_pressure_interpolate": (".remap_927", "apache_pressure_interpolate"),
     "apply_qm_limiter": (".sl3d", "apply_qm_limiter"),
     "cap_saturation_humidity": (".thermodynamics", "cap_saturation_humidity"),
     "column_cumsum": (".column_cumsum", "column_cumsum"),
     "column_integral": (".column_integral", "column_integral"),
+    "coerce_vfe_config": (".vfe", "coerce_vfe_config"),
     "ctvtot": (".thermodynamics", "ctvtot"),
     "diagnose_cape_cin": (".thermodynamics", "diagnose_cape_cin"),
     "diagnose_cloud_base": (".weather", "diagnose_cloud_base"),
@@ -104,6 +107,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "vertical_conservative_remap": (".conservative", "vertical_conservative_remap"),
     "vertical_interpolate": (".api", "vertical_interpolate"),
     "vertical_velocity": (".vertical_velocity", "vertical_velocity"),
+    "verderfe": (".vfe", "verderfe"),
+    "verints": (".vfe", "verints"),
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
@@ -132,6 +137,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "thermodynamics",
         "validation",
         "vertical_velocity",
+        "vfe",
         "weather",
     }
 )
@@ -163,6 +169,7 @@ if TYPE_CHECKING:
         thermodynamics as thermodynamics,
         validation as validation,
         vertical_velocity as vertical_velocity_mod,
+        vfe as vfe_mod,
         weather as weather,
     )
     from .api import (
@@ -186,6 +193,13 @@ if TYPE_CHECKING:
     from .vertical_velocity import (
         StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
         vertical_velocity as vertical_velocity,
+    )
+    from .vfe import (
+        VfeConfig as VfeConfig,
+        VfeConfigLike as VfeConfigLike,
+        coerce_vfe_config as coerce_vfe_config,
+        verderfe as verderfe,
+        verints as verints,
     )
     from .common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,

@@ -11,13 +11,16 @@
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpachmt.F90`
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpmodprec.F90`
 //! - `extern/fullpos/upstream/arpifs/pp_obs/pppmer.F90`
+//! - OpenIFS CY50R1 (`19586bc`) `pos.F90`, `fpcordyn.F90`, `fpcorphy.F90`, `gppsimrx.F90`, `gpprs0d.F90`
 
-use fullpos_core::constants::{RCPD, RD, RDTDZ1, RETV, RG, RTSUR, RTT};
+use fullpos_core::constants::{RCPD, RD, RDTDZ1, RETV, RG, RTSUR, RTT, RV};
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::conservative_fct::{FloatSliceIn, OwnedFloatVec};
 use crate::plan::should_parallelize;
 use crate::suhow::SourceRowGrid;
+use crate::vector::ZeroAllocFloat;
 
 /// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure constants (`suethf.F90`).
 const ES_TRIPLE_POINT: f64 = 611.21;
@@ -577,9 +580,44 @@ impl PhysicalFieldKind {
     pub fn parse(name: &str) -> Result<Self> {
         let lower = name.trim().to_ascii_lowercase().replace('-', "_");
         match lower.as_str() {
-            "q" | "q2m" | "specific_humidity" | "o3" | "o3mx" | "clwc" | "ciwc" | "crwc"
-            | "cswc" | "rain" | "precip" | "tp" | "cp" | "lsp" | "cape" | "cin" | "pblh" | "z0"
-            | "z0m" | "z0h" | "non_negative" | "positive" => Ok(Self::NonNegative),
+            "q"
+            | "q2m"
+            | "specific_humidity"
+            | "o3"
+            | "o3mx"
+            | "clwc"
+            | "ciwc"
+            | "crwc"
+            | "cswc"
+            | "rain"
+            | "precip"
+            | "tp"
+            | "cp"
+            | "lsp"
+            | "cape"
+            | "cin"
+            | "pblh"
+            | "pblh_mf"
+            | "mf_pbl_height"
+            | "xclph"
+            | "xclphmf"
+            | "xvein"
+            | "ventilation_index"
+            | "xvmaxth"
+            | "vmax_thermal"
+            | "thermal_vertical_velocity"
+            | "srex"
+            | "sim_ref_max"
+            | "simr_max"
+            | "sre"
+            | "simr"
+            | "sim_ref"
+            | "simulated_reflectivity"
+            | "z0"
+            | "z0m"
+            | "z0h"
+            | "non_negative"
+            | "positive" => Ok(Self::NonNegative),
             "tke" | "edr" => Ok(Self::Tke),
             "rh" | "rh2m" | "hu" | "relative_humidity" => Ok(Self::RelativeHumidity),
             "rh_percent" | "hu100" | "icing" => Ok(Self::RelativeHumidityPercent),
@@ -1490,4 +1528,853 @@ pub fn modify_precipitation_field_batch<T: FullposFloat>(
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 5. OpenIFS CY50R1 Simulated Radar Reflectivity (GPPRS0D) & Max (GPPSIMRX)
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`diagnose_sim_ref_max`] matching OpenIFS CY50R1
+/// `GPPSIMRX` (`pos.F90` / `gppsimrx.F90`) and `FPCORDYN` `SREX` positivity clamping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimRefMaxOptions {
+    /// Upper height bound above surface orography `[m]` (`YOMFPC::RHSIMRX`, default `3000.0`).
+    pub max_height_m: f64,
+    /// Gravitational acceleration `[m s-2]` (`YOMCST::RG`, default `9.80665`).
+    pub gravity: f64,
+    /// When `true` (default), `geopotential` is in `[m2 s-2]` (`PGEO`); when `false`, geometric height `[m]`.
+    pub geopotential_is_geopotential: bool,
+    /// When `true` (default), `orography` is surface geopotential `[m2 s-2]` (`POROG`); when `false`, elevation `[m]`.
+    pub orography_is_geopotential: bool,
+    /// Apply `FPCORDYN` positivity clamping (`SREX >= min_val`, `ICOR = 4`) to the output (default `true`).
+    pub clip_non_negative: bool,
+    /// Lower clamp bound when `clip_non_negative` is `true` (default `0.0`).
+    pub min_val: f64,
+}
+
+impl Default for SimRefMaxOptions {
+    fn default() -> Self {
+        Self {
+            max_height_m: 3000.0,
+            gravity: RG,
+            geopotential_is_geopotential: true,
+            orography_is_geopotential: true,
+            clip_non_negative: true,
+            min_val: 0.0,
+        }
+    }
+}
+
+impl SimRefMaxOptions {
+    /// Validate all numerical parameters.
+    pub fn validate(&self) -> Result<()> {
+        if !self.max_height_m.is_finite() || self.max_height_m < 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "max_height_m must be finite and non-negative, got {}",
+                self.max_height_m
+            )));
+        }
+        if !self.gravity.is_finite() || self.gravity <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "gravity must be finite and positive, got {}",
+                self.gravity
+            )));
+        }
+        if !self.min_val.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "min_val must be finite, got {}",
+                self.min_val
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Single non-generic `f64` column kernel for OpenIFS CY50R1 `GPPSIMRX` + `FPCORDYN` `SREX`.
+#[inline]
+fn gppsimrx_col_f64(simr: &[f64], geo: &[f64], orog: f64, opts: &SimRefMaxOptions) -> f64 {
+    let nlev = simr.len();
+    debug_assert_eq!(geo.len(), nlev);
+    if nlev == 0 || !orog.is_finite() {
+        return f64::NAN;
+    }
+    for k in 0..nlev {
+        if !simr[k].is_finite() || !geo[k].is_finite() {
+            return f64::NAN;
+        }
+    }
+
+    let g = opts.gravity;
+    let geo_scale = if opts.geopotential_is_geopotential {
+        1.0
+    } else {
+        g
+    };
+    let orog_geo = if opts.orography_is_geopotential {
+        orog
+    } else {
+        orog * g
+    };
+    let z_lim = orog_geo + g * opts.max_height_m;
+    let ascending = nlev > 1 && geo[0] < geo[nlev - 1];
+    let idx = |step: usize| if ascending { step } else { nlev - 1 - step };
+
+    let mut max_val = simr[idx(0)];
+    let mut ilev_step = 0_usize;
+    for step in 1..nlev {
+        let k = idx(step);
+        if geo[k] * geo_scale <= z_lim {
+            max_val = max_val.max(simr[k]);
+            ilev_step = step;
+        }
+    }
+    if ilev_step + 1 < nlev {
+        let k_lo = idx(ilev_step);
+        let k_hi = idx(ilev_step + 1);
+        let g_lo = geo[k_lo] * geo_scale;
+        let g_hi = geo[k_hi] * geo_scale;
+        let zd = g_hi - g_lo;
+        if g_lo <= z_lim && z_lim < g_hi && zd.abs() > 0.0 {
+            let zd1 = z_lim - g_lo;
+            let zd2 = g_hi - z_lim;
+            let interp = simr[k_lo] * (zd2 / zd) + simr[k_hi] * (zd1 / zd);
+            max_val = max_val.max(interp);
+        }
+    }
+
+    if opts.clip_non_negative {
+        max_val.max(opts.min_val)
+    } else {
+        max_val
+    }
+}
+
+#[inline]
+fn resolve_orog_col(orog: Option<FloatSliceIn<'_>>, col: usize) -> f64 {
+    match orog {
+        None => 0.0,
+        Some(s) => s.get_f64(col % s.len()),
+    }
+}
+
+/// Non-generic `f64` inner strided/batch runner for [`diagnose_sim_ref_max`].
+pub(crate) fn diagnose_sim_ref_max_slices(
+    reflectivity: FloatSliceIn<'_>,
+    geopotential: FloatSliceIn<'_>,
+    orography: Option<FloatSliceIn<'_>>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    out_f32: bool,
+    opts: SimRefMaxOptions,
+) -> Result<OwnedFloatVec> {
+    opts.validate()?;
+    if nlev == 0 {
+        return Err(FullposError::InvalidArgument(
+            "reflectivity vertical dimension nlev must be positive".to_string(),
+        ));
+    }
+    let expected = n_outer
+        .checked_mul(nlev)
+        .and_then(|v| v.checked_mul(n_inner))
+        .ok_or_else(|| FullposError::InvalidArgument("input shape overflows usize".to_string()))?;
+    if reflectivity.len() != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected} elements ({n_outer} x {nlev} x {n_inner})"),
+            format!("{} elements", reflectivity.len()),
+        ));
+    }
+    if geopotential.len() != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("geopotential length {expected}"),
+            format!("{}", geopotential.len()),
+        ));
+    }
+    let ncol = n_outer * n_inner;
+    if let Some(orog_s) = orography {
+        let len = orog_s.len();
+        let valid =
+            (ncol == 0 && len == 0) || len == 1 || len == ncol || (len > 0 && ncol % len == 0);
+        if !valid {
+            return Err(FullposError::dim_mismatch(
+                format!("orography length {ncol}, {n_inner}, or 1"),
+                format!("{len}"),
+            ));
+        }
+    }
+
+    let mut out_f64 = vec![0.0_f64; ncol];
+    if ncol > 0 {
+        if n_inner == 1 && reflectivity.is_f64() && geopotential.is_f64() {
+            let simr_s = match reflectivity {
+                FloatSliceIn::F64(s) => s,
+                FloatSliceIn::F32(_) => unreachable!(),
+            };
+            let geo_s = match geopotential {
+                FloatSliceIn::F64(s) => s,
+                FloatSliceIn::F32(_) => unreachable!(),
+            };
+            let eval_direct = |col: usize| -> f64 {
+                let off = col * nlev;
+                let o = resolve_orog_col(orography, col);
+                gppsimrx_col_f64(&simr_s[off..off + nlev], &geo_s[off..off + nlev], o, &opts)
+            };
+            if should_parallelize(expected) {
+                out_f64
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(cidx, chunk)| {
+                        let c0 = cidx * 64;
+                        for (local, dst) in chunk.iter_mut().enumerate() {
+                            *dst = eval_direct(c0 + local);
+                        }
+                    });
+            } else {
+                for (col, dst) in out_f64.iter_mut().enumerate() {
+                    *dst = eval_direct(col);
+                }
+            }
+        } else {
+            let plane = nlev * n_inner;
+            let eval_strided = |col: usize, simr_buf: &mut [f64], geo_buf: &mut [f64]| -> f64 {
+                let outer = col / n_inner;
+                let inner = col % n_inner;
+                let base = outer * plane + inner;
+                for k in 0..nlev {
+                    let idx = base + k * n_inner;
+                    simr_buf[k] = reflectivity.get_f64(idx);
+                    geo_buf[k] = geopotential.get_f64(idx);
+                }
+                let o = resolve_orog_col(orography, col);
+                gppsimrx_col_f64(simr_buf, geo_buf, o, &opts)
+            };
+            if should_parallelize(expected) {
+                out_f64.par_chunks_mut(64).enumerate().for_each_init(
+                    || (vec![0.0_f64; nlev], vec![0.0_f64; nlev]),
+                    |(simr_buf, geo_buf), (cidx, chunk)| {
+                        let c0 = cidx * 64;
+                        for (local, dst) in chunk.iter_mut().enumerate() {
+                            *dst = eval_strided(c0 + local, simr_buf, geo_buf);
+                        }
+                    },
+                );
+            } else {
+                let mut simr_buf = vec![0.0_f64; nlev];
+                let mut geo_buf = vec![0.0_f64; nlev];
+                for (col, dst) in out_f64.iter_mut().enumerate() {
+                    *dst = eval_strided(col, &mut simr_buf, &mut geo_buf);
+                }
+            }
+        }
+    }
+
+    if out_f32 {
+        Ok(OwnedFloatVec::F32(
+            out_f64.into_iter().map(|v| v as f32).collect(),
+        ))
+    } else {
+        Ok(OwnedFloatVec::F64(out_f64))
+    }
+}
+
+/// Compute column-wise simulated maximum radar reflectivity below height `max_height_m` above
+/// surface orography (`OpenIFS CY50R1 GPPSIMRX` + `FPCORDYN` `SREX` positivity clamping).
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_sim_ref_max<T: ZeroAllocFloat>(
+    reflectivity: &[T],
+    geopotential: &[T],
+    orography: Option<&[T]>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    options: SimRefMaxOptions,
+) -> Result<Vec<T>> {
+    let out_f32 = T::as_f32_slice(reflectivity).is_some();
+    let res = diagnose_sim_ref_max_slices(
+        FloatSliceIn::from_slice(reflectivity),
+        FloatSliceIn::from_slice(geopotential),
+        orography.map(FloatSliceIn::from_slice),
+        n_outer,
+        nlev,
+        n_inner,
+        out_f32,
+        options,
+    )?;
+    Ok(res.into_typed::<T>())
+}
+
+/// Configurable microphysical and conversion constants for OpenIFS CY50R1 `GPPRS0D`
+/// density-corrected simulated radar reflectivity (`pos.F90` / `gpprs0d.F90` / `yomclmicst.F90`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimReflectivityConfig {
+    /// Dry-air specific gas constant `[J kg-1 K-1]` (`YOMCST::RD`).
+    pub rd: f64,
+    /// Water-vapor specific gas constant `[J kg-1 K-1]` (`YOMCST::RV`).
+    pub rv: f64,
+    /// Triple-point temperature `[K]` (`YOMCST::RTT`).
+    pub rtt: f64,
+    /// Liquid-water density `[kg m-3]` (`ZRHOLW`, default `1000.0`).
+    pub rho_liq: f64,
+    /// Ice dielectric factor ratio `|K_i|^2 / |K_w|^2` (`ZEQICE`, default `0.224`).
+    pub eq_ice: f64,
+    /// Liquid-water mass fraction of melting graupel (`ZFRAC_WATER`, default `0.14`).
+    pub graupel_water_frac: f64,
+    /// Fixed pristine ice crystal number concentration `[m-3]` (default `800.0`).
+    pub ice_conc_fixed: f64,
+    /// Rain intercept parameter `C_r` (`RXCCR`, default `8.0e6`).
+    pub rain_c0: f64,
+    /// Rain concentration slope exponent `x_r` (`ZXR`, default `-1.0`).
+    pub rain_exp_x: f64,
+    /// Rain mass-diameter exponent `b_r` (`RXBR`, default `3.0`).
+    pub rain_b: f64,
+    /// Rain generalized-gamma shape `alpha_r` (`RXALPHAR`, default `1.0`).
+    pub rain_alpha: f64,
+    /// Rain generalized-gamma `nu_r` (`RXNUR`, default `1.0`).
+    pub rain_nu: f64,
+    /// Ice mass-diameter prefactor `a_i` (`RXAI`, default `0.82`).
+    pub ice_a: f64,
+    /// Ice mass-diameter exponent `b_i` (`RXBI`, default `2.5`).
+    pub ice_b: f64,
+    /// Ice generalized-gamma shape `alpha_i` (`RXALPHAI`, default `3.0`).
+    pub ice_alpha: f64,
+    /// Ice generalized-gamma `nu_i` (`RXNUI`, default `3.0`).
+    pub ice_nu: f64,
+    /// Snow mass-diameter prefactor `a_s` (`RXAS`, default `0.02`).
+    pub snow_a: f64,
+    /// Snow mass-diameter exponent `b_s` (`RXBS`, default `1.9`).
+    pub snow_b: f64,
+    /// Snow intercept parameter `C_s` (`RXCCS`, default `5.0`).
+    pub snow_c0: f64,
+    /// Snow concentration slope exponent `x_s` (`RXCXS`, default `1.0`).
+    pub snow_cx: f64,
+    /// Snow generalized-gamma shape `alpha_s` (`RXALPHAS`, default `1.0`).
+    pub snow_alpha: f64,
+    /// Snow generalized-gamma `nu_s` (`RXNUS`, default `1.0`).
+    pub snow_nu: f64,
+    /// Graupel mass-diameter prefactor `a_g` (`RXAG`, default `19.6`).
+    pub graupel_a: f64,
+    /// Graupel mass-diameter exponent `b_g` (`RXBG`, default `2.8`).
+    pub graupel_b: f64,
+    /// Graupel intercept parameter `C_g` (`RXCCG`, default `5.0e5`).
+    pub graupel_c0: f64,
+    /// Graupel concentration slope exponent `x_g` (`RXCXG`, default `-0.5`).
+    pub graupel_cx: f64,
+    /// Graupel generalized-gamma shape `alpha_g` (`RXALPHAG`, default `1.0`).
+    pub graupel_alpha: f64,
+    /// Graupel generalized-gamma `nu_g` (`RXNUG`, default `1.0`).
+    pub graupel_nu: f64,
+    /// Minimum rain density mixing mass `[kg m-3]` (`RXRTMIN(3)`, default `1.0e-10`).
+    pub q_min_rain: f64,
+    /// Minimum ice density mixing mass `[kg m-3]` (`RXRTMIN(4)`, default `1.0e-10`).
+    pub q_min_ice: f64,
+    /// Minimum snow density mixing mass `[kg m-3]` (`RXRTMIN(5)`, default `1.0e-15`).
+    pub q_min_snow: f64,
+    /// Minimum graupel density mixing mass `[kg m-3]` (`RXRTMIN(6)`, default `1.0e-15`).
+    pub q_min_graupel: f64,
+    /// Slope overflow guard `ZTRESH` (default `1.0e120`).
+    pub lambda_thresh: f64,
+    /// Z-to-rain-rate prefactor (`0.005` in `(0.005 * 1e18 * ZREFL)^0.625`).
+    pub mmh_scale: f64,
+    /// Z-to-rain-rate exponent (`0.625`).
+    pub mmh_exp: f64,
+    /// Floor for reflectivity factor `[m6 m-3]` before `10 * log10` (`1.0e-18` -> `0.0 dBZ`).
+    pub dbz_floor_refl: f64,
+    /// Unit conversion factor from `m6 m-3` to `mm6 m-3` (`1.0e18`).
+    pub ze_scale_mm6: f64,
+}
+
+impl Default for SimReflectivityConfig {
+    fn default() -> Self {
+        Self {
+            rd: RD,
+            rv: RV,
+            rtt: RTT,
+            rho_liq: 1000.0,
+            eq_ice: 0.224,
+            graupel_water_frac: 0.14,
+            ice_conc_fixed: 800.0,
+            rain_c0: 8.0e6,
+            rain_exp_x: -1.0,
+            rain_b: 3.0,
+            rain_alpha: 1.0,
+            rain_nu: 1.0,
+            ice_a: 0.82,
+            ice_b: 2.5,
+            ice_alpha: 3.0,
+            ice_nu: 3.0,
+            snow_a: 0.02,
+            snow_b: 1.9,
+            snow_c0: 5.0,
+            snow_cx: 1.0,
+            snow_alpha: 1.0,
+            snow_nu: 1.0,
+            graupel_a: 19.6,
+            graupel_b: 2.8,
+            graupel_c0: 5.0e5,
+            graupel_cx: -0.5,
+            graupel_alpha: 1.0,
+            graupel_nu: 1.0,
+            q_min_rain: 1.0e-10,
+            q_min_ice: 1.0e-10,
+            q_min_snow: 1.0e-15,
+            q_min_graupel: 1.0e-15,
+            lambda_thresh: 1.0e120,
+            mmh_scale: 0.005,
+            mmh_exp: 0.625,
+            dbz_floor_refl: 1.0e-18,
+            ze_scale_mm6: 1.0e18,
+        }
+    }
+}
+
+impl SimReflectivityConfig {
+    /// Validate all physical and microphysical constants.
+    pub fn validate(&self) -> Result<()> {
+        for (name, v) in [
+            ("rd", self.rd),
+            ("rv", self.rv),
+            ("rtt", self.rtt),
+            ("rho_liq", self.rho_liq),
+            ("ice_conc_fixed", self.ice_conc_fixed),
+            ("rain_c0", self.rain_c0),
+            ("rain_b", self.rain_b),
+            ("rain_alpha", self.rain_alpha),
+            ("rain_nu", self.rain_nu),
+            ("ice_a", self.ice_a),
+            ("ice_b", self.ice_b),
+            ("ice_alpha", self.ice_alpha),
+            ("ice_nu", self.ice_nu),
+            ("snow_a", self.snow_a),
+            ("snow_b", self.snow_b),
+            ("snow_c0", self.snow_c0),
+            ("snow_alpha", self.snow_alpha),
+            ("snow_nu", self.snow_nu),
+            ("graupel_a", self.graupel_a),
+            ("graupel_b", self.graupel_b),
+            ("graupel_c0", self.graupel_c0),
+            ("graupel_alpha", self.graupel_alpha),
+            ("graupel_nu", self.graupel_nu),
+            ("lambda_thresh", self.lambda_thresh),
+            ("mmh_scale", self.mmh_scale),
+            ("mmh_exp", self.mmh_exp),
+            ("dbz_floor_refl", self.dbz_floor_refl),
+            ("ze_scale_mm6", self.ze_scale_mm6),
+        ] {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "SimReflectivityConfig.{name} must be finite and positive, got {v}"
+                )));
+            }
+        }
+        for (name, v) in [
+            ("eq_ice", self.eq_ice),
+            ("q_min_rain", self.q_min_rain),
+            ("q_min_ice", self.q_min_ice),
+            ("q_min_snow", self.q_min_snow),
+            ("q_min_graupel", self.q_min_graupel),
+        ] {
+            if !v.is_finite() || v < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "SimReflectivityConfig.{name} must be finite and non-negative, got {v}"
+                )));
+            }
+        }
+        for (name, v) in [
+            ("rain_exp_x", self.rain_exp_x),
+            ("snow_cx", self.snow_cx),
+            ("graupel_cx", self.graupel_cx),
+        ] {
+            if !v.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "SimReflectivityConfig.{name} must be finite, got {v}"
+                )));
+            }
+        }
+        if !self.graupel_water_frac.is_finite()
+            || self.graupel_water_frac < 0.0
+            || self.graupel_water_frac > 1.0
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "SimReflectivityConfig.graupel_water_frac must be in [0, 1], got {}",
+                self.graupel_water_frac
+            )));
+        }
+        if (self.rain_exp_x - self.rain_b).abs() <= 1.0e-12 {
+            return Err(FullposError::InvalidArgument(
+                "rain_exp_x must differ from rain_b".to_string(),
+            ));
+        }
+        if (self.snow_cx - self.snow_b).abs() <= 1.0e-12 {
+            return Err(FullposError::InvalidArgument(
+                "snow_cx must differ from snow_b".to_string(),
+            ));
+        }
+        if (self.graupel_cx - self.graupel_b).abs() <= 1.0e-12 {
+            return Err(FullposError::InvalidArgument(
+                "graupel_cx must differ from graupel_b".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn gamma_f64(z: f64) -> f64 {
+    const G: f64 = 7.0;
+    const P: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    if z < 0.5 {
+        return std::f64::consts::PI / ((std::f64::consts::PI * z).sin() * gamma_f64(1.0 - z));
+    }
+    let zm1 = z - 1.0;
+    let mut x = P[0];
+    for (i, &c) in P.iter().enumerate().skip(1) {
+        x += c / (zm1 + i as f64);
+    }
+    let t = zm1 + G + 0.5;
+    (2.0 * std::f64::consts::PI).sqrt() * t.powf(zm1 + 0.5) * (-t).exp() * x
+}
+
+#[inline]
+fn momg_f64(alpha: f64, nu: f64, p: f64) -> f64 {
+    gamma_f64(nu + p / alpha) / gamma_f64(nu)
+}
+
+struct PreparedSimRefl {
+    cfg: SimReflectivityConfig,
+    rxlbexr: f64,
+    rxlbr: f64,
+    momg_r6: f64,
+    rxlbexi: f64,
+    rxlbi: f64,
+    zdmelt_i: f64,
+    zexp_i: f64,
+    momg_i: f64,
+    rxlbexs: f64,
+    rxlbs: f64,
+    zdmelt_s: f64,
+    zexp_s: f64,
+    momg_s: f64,
+    rxlbexg: f64,
+    rxlbg: f64,
+    zdmelt_g_ice: f64,
+    zdmelt_g_wat: f64,
+    zexp_g: f64,
+    momg_g: f64,
+}
+
+impl PreparedSimRefl {
+    fn new(cfg: SimReflectivityConfig) -> Result<Self> {
+        cfg.validate()?;
+        let pi = std::f64::consts::PI;
+        let rxar = (pi / 6.0) * cfg.rho_liq;
+        let rxlbexr = 1.0 / (cfg.rain_exp_x - cfg.rain_b);
+        let rxlbr =
+            (rxar * cfg.rain_c0 * momg_f64(cfg.rain_alpha, cfg.rain_nu, cfg.rain_b)).powf(-rxlbexr);
+        let momg_r6 = momg_f64(cfg.rain_alpha, cfg.rain_nu, 6.0);
+
+        let rxlbexi = 1.0 / (-cfg.ice_b);
+        let rxlbi = (cfg.ice_a * momg_f64(cfg.ice_alpha, cfg.ice_nu, cfg.ice_b)).powf(-rxlbexi);
+        let zdmelt_i = ((6.0 * cfg.ice_a) / (pi * cfg.rho_liq)).powi(2);
+        let zexp_i = 2.0 * cfg.ice_b;
+        let momg_i = momg_f64(cfg.ice_alpha, cfg.ice_nu, zexp_i);
+
+        let rxlbexs = 1.0 / (cfg.snow_cx - cfg.snow_b);
+        let rxlbs = (cfg.snow_a * cfg.snow_c0 * momg_f64(cfg.snow_alpha, cfg.snow_nu, cfg.snow_b))
+            .powf(-rxlbexs);
+        let zdmelt_s = ((6.0 * cfg.snow_a) / (pi * cfg.rho_liq)).powi(2);
+        let zexp_s = 2.0 * cfg.snow_b;
+        let momg_s = momg_f64(cfg.snow_alpha, cfg.snow_nu, zexp_s);
+
+        let rxlbexg = 1.0 / (cfg.graupel_cx - cfg.graupel_b);
+        let rxlbg = (cfg.graupel_a
+            * cfg.graupel_c0
+            * momg_f64(cfg.graupel_alpha, cfg.graupel_nu, cfg.graupel_b))
+        .powf(-rxlbexg);
+        let zdmelt_g = ((6.0 * cfg.graupel_a) / (pi * cfg.rho_liq)).powi(2);
+        let zeqwat = 1.0 / ((1.0 - cfg.graupel_water_frac) * 0.92 + cfg.graupel_water_frac).powi(2);
+        let zexp_g = 2.0 * cfg.graupel_b;
+        let momg_g = momg_f64(cfg.graupel_alpha, cfg.graupel_nu, zexp_g);
+
+        Ok(Self {
+            cfg,
+            rxlbexr,
+            rxlbr,
+            momg_r6,
+            rxlbexi,
+            rxlbi,
+            zdmelt_i,
+            zexp_i,
+            momg_i,
+            rxlbexs,
+            rxlbs,
+            zdmelt_s,
+            zexp_s,
+            momg_s,
+            rxlbexg,
+            rxlbg,
+            zdmelt_g_ice: zdmelt_g * cfg.eq_ice,
+            zdmelt_g_wat: zdmelt_g * zeqwat,
+            zexp_g,
+            momg_g,
+        })
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_point(
+        &self,
+        t: f64,
+        p: f64,
+        q: f64,
+        ql: f64,
+        qr: f64,
+        qi: f64,
+        qs: f64,
+        qg: f64,
+        r_moist_opt: Option<f64>,
+    ) -> (f64, f64) {
+        let c = &self.cfg;
+        if !(t.is_finite()
+            && p.is_finite()
+            && q.is_finite()
+            && ql.is_finite()
+            && qr.is_finite()
+            && qi.is_finite()
+            && qs.is_finite()
+            && qg.is_finite())
+        {
+            return (f64::NAN, f64::NAN);
+        }
+        let r_moist = match r_moist_opt {
+            Some(rm) => {
+                if !rm.is_finite() {
+                    return (f64::NAN, f64::NAN);
+                }
+                rm
+            }
+            None => c.rd + (c.rv - c.rd) * q - c.rd * (ql + qr + qi + qs + qg),
+        };
+        if t <= 0.0 || p < 0.0 || r_moist <= 0.0 {
+            return (f64::NAN, f64::NAN);
+        }
+
+        let rho = p / (r_moist * t);
+        let zrclr = qr * rho;
+        let zrcli = qi * rho;
+        let zrcls = qs * rho;
+        let zrclg = qg * rho;
+
+        let mut zrefl = 0.0_f64;
+        if zrclr > c.q_min_rain {
+            let zlbda = self.rxlbr * zrclr.powf(self.rxlbexr);
+            if zlbda < c.lambda_thresh {
+                zrefl += c.rain_c0 * zlbda.powf(c.rain_exp_x - 6.0) * self.momg_r6;
+            }
+        }
+        if zrcli > c.q_min_ice {
+            let zlbda = self.rxlbi * (zrcli / c.ice_conc_fixed).powf(self.rxlbexi);
+            if zlbda < c.lambda_thresh {
+                zrefl += c.eq_ice
+                    * self.zdmelt_i
+                    * c.ice_conc_fixed
+                    * zlbda.powf(-self.zexp_i)
+                    * self.momg_i;
+            }
+        }
+        if zrcls > c.q_min_snow {
+            let zlbda = self.rxlbs * zrcls.powf(self.rxlbexs);
+            if zlbda < c.lambda_thresh {
+                zrefl += c.eq_ice
+                    * self.zdmelt_s
+                    * c.snow_c0
+                    * zlbda.powf(c.snow_cx - self.zexp_s)
+                    * self.momg_s;
+            }
+        }
+        if zrclg > c.q_min_graupel {
+            let zlbda = self.rxlbg * zrclg.powf(self.rxlbexg);
+            if zlbda < c.lambda_thresh {
+                let zmelt = if t >= c.rtt {
+                    self.zdmelt_g_wat
+                } else {
+                    self.zdmelt_g_ice
+                };
+                zrefl +=
+                    zmelt * c.graupel_c0 * zlbda.powf(c.graupel_cx - self.zexp_g) * self.momg_g;
+            }
+        }
+
+        let mmh = (c.mmh_scale * c.ze_scale_mm6 * zrefl).powf(c.mmh_exp);
+        let dbz = 10.0 * (c.ze_scale_mm6 * zrefl.max(c.dbz_floor_refl)).log10();
+        (mmh, dbz)
+    }
+}
+
+/// Non-generic `f64` pointwise runner for OpenIFS CY50R1 `GPPRS0D` simulated reflectivity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diagnose_simulated_reflectivity_slices(
+    temperature: FloatSliceIn<'_>,
+    pressure: FloatSliceIn<'_>,
+    specific_humidity: Option<FloatSliceIn<'_>>,
+    cloud_liquid: Option<FloatSliceIn<'_>>,
+    rain: Option<FloatSliceIn<'_>>,
+    cloud_ice: Option<FloatSliceIn<'_>>,
+    snow: Option<FloatSliceIn<'_>>,
+    graupel: Option<FloatSliceIn<'_>>,
+    r_moist: Option<FloatSliceIn<'_>>,
+    compute_mmh: bool,
+    compute_dbz: bool,
+    out_f32: bool,
+    config: SimReflectivityConfig,
+) -> Result<(Option<OwnedFloatVec>, Option<OwnedFloatVec>)> {
+    let n = temperature.len();
+    if pressure.len() != n {
+        return Err(FullposError::dim_mismatch(
+            format!("pressure length {n}"),
+            format!("{}", pressure.len()),
+        ));
+    }
+    for (name, opt_s) in [
+        ("specific_humidity", specific_humidity),
+        ("cloud_liquid", cloud_liquid),
+        ("rain", rain),
+        ("cloud_ice", cloud_ice),
+        ("snow", snow),
+        ("graupel", graupel),
+        ("r_moist", r_moist),
+    ] {
+        if let Some(s) = opt_s {
+            if s.len() != n {
+                return Err(FullposError::dim_mismatch(
+                    format!("{name} length {n}"),
+                    format!("{}", s.len()),
+                ));
+            }
+        }
+    }
+
+    let prep = PreparedSimRefl::new(config)?;
+    let mut mmh_out = compute_mmh.then(|| vec![0.0_f64; n]);
+    let mut dbz_out = compute_dbz.then(|| vec![0.0_f64; n]);
+
+    let eval_at = |i: usize| -> (f64, f64) {
+        prep.eval_point(
+            temperature.get_f64(i),
+            pressure.get_f64(i),
+            specific_humidity.map_or(0.0, |s| s.get_f64(i)),
+            cloud_liquid.map_or(0.0, |s| s.get_f64(i)),
+            rain.map_or(0.0, |s| s.get_f64(i)),
+            cloud_ice.map_or(0.0, |s| s.get_f64(i)),
+            snow.map_or(0.0, |s| s.get_f64(i)),
+            graupel.map_or(0.0, |s| s.get_f64(i)),
+            r_moist.map(|s| s.get_f64(i)),
+        )
+    };
+
+    const CHUNK: usize = 2048;
+    if should_parallelize(n) && (compute_mmh || compute_dbz) {
+        match (mmh_out.as_mut(), dbz_out.as_mut()) {
+            (Some(m_vec), Some(d_vec)) => {
+                m_vec
+                    .par_chunks_mut(CHUNK)
+                    .zip(d_vec.par_chunks_mut(CHUNK))
+                    .enumerate()
+                    .for_each(|(c, (mc, dc))| {
+                        let base = c * CHUNK;
+                        for (off, (mo, do_)) in mc.iter_mut().zip(dc.iter_mut()).enumerate() {
+                            let (m, d) = eval_at(base + off);
+                            *mo = m;
+                            *do_ = d;
+                        }
+                    });
+            }
+            (Some(m_vec), None) => {
+                m_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, mc)| {
+                    let base = c * CHUNK;
+                    for (off, mo) in mc.iter_mut().enumerate() {
+                        *mo = eval_at(base + off).0;
+                    }
+                });
+            }
+            (None, Some(d_vec)) => {
+                d_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, dc)| {
+                    let base = c * CHUNK;
+                    for (off, do_) in dc.iter_mut().enumerate() {
+                        *do_ = eval_at(base + off).1;
+                    }
+                });
+            }
+            (None, None) => {}
+        }
+    } else {
+        for i in 0..n {
+            let (m, d) = eval_at(i);
+            if let Some(v) = mmh_out.as_mut() {
+                v[i] = m;
+            }
+            if let Some(v) = dbz_out.as_mut() {
+                v[i] = d;
+            }
+        }
+    }
+
+    let box_vec = |opt: Option<Vec<f64>>| -> Option<OwnedFloatVec> {
+        opt.map(|v| {
+            if out_f32 {
+                OwnedFloatVec::F32(v.into_iter().map(|x| x as f32).collect())
+            } else {
+                OwnedFloatVec::F64(v)
+            }
+        })
+    };
+
+    Ok((box_vec(mmh_out), box_vec(dbz_out)))
+}
+
+/// Compute OpenIFS CY50R1 `GPPRS0D` density-corrected simulated radar reflectivities
+/// in `mm/h` and/or `dBZ`.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_simulated_reflectivity<T: ZeroAllocFloat>(
+    temperature: &[T],
+    pressure: &[T],
+    specific_humidity: Option<&[T]>,
+    cloud_liquid: Option<&[T]>,
+    rain: Option<&[T]>,
+    cloud_ice: Option<&[T]>,
+    snow: Option<&[T]>,
+    graupel: Option<&[T]>,
+    r_moist: Option<&[T]>,
+    compute_mmh: bool,
+    compute_dbz: bool,
+    config: SimReflectivityConfig,
+) -> Result<(Option<Vec<T>>, Option<Vec<T>>)> {
+    let out_f32 = T::as_f32_slice(temperature).is_some();
+    let (mmh, dbz) = diagnose_simulated_reflectivity_slices(
+        FloatSliceIn::from_slice(temperature),
+        FloatSliceIn::from_slice(pressure),
+        specific_humidity.map(FloatSliceIn::from_slice),
+        cloud_liquid.map(FloatSliceIn::from_slice),
+        rain.map(FloatSliceIn::from_slice),
+        cloud_ice.map(FloatSliceIn::from_slice),
+        snow.map(FloatSliceIn::from_slice),
+        graupel.map(FloatSliceIn::from_slice),
+        r_moist.map(FloatSliceIn::from_slice),
+        compute_mmh,
+        compute_dbz,
+        out_f32,
+        config,
+    )?;
+    Ok((
+        mmh.map(|v| v.into_typed::<T>()),
+        dbz.map(|v| v.into_typed::<T>()),
+    ))
 }

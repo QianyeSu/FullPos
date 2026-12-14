@@ -36,6 +36,7 @@ mod vector;
 mod vertical;
 mod vertical_io;
 mod vertical_remap;
+mod vfe;
 mod weather;
 mod weights_interop;
 
@@ -206,6 +207,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vector::register(m)?;
     vertical::register(m)?;
     vertical_remap::register(m)?;
+    vfe::register(m)?;
     weather::register(m)?;
     weights_interop::register(m)?;
     Ok(())

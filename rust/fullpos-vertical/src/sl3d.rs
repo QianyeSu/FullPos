@@ -1,7 +1,9 @@
-//! OpenIFS CY49R1 3D Semi-Lagrangian point and trajectory interpolation.
+//! OpenIFS CY49R1/CY50R1 3D Semi-Lagrangian point and trajectory interpolation.
 //!
-//! Reference upstream OpenIFS CY49R1 routines:
+//! Reference upstream OpenIFS routines:
 //! - `LAITLI` (`laitli.F90`): 8-point trilinear interpolation.
+//! - `LAITLIF` (`laitlif.F90`, CY50R1): linear 3D/2D (`LD2D`) trilinear wrapper with
+//!   optional COMAD deformation weights (`LDCOMAD` / `LASCAW`) and additive output (`LDADD`).
 //! - `LAITRI` (`laitri.F90`): 32-point compact SL tricubic interpolation (`KQM=0`).
 //! - `LAITRIQM3D` (`laitriqm3d.F90`): 32-point tricubic with 8-point Bermejo–Staniforth
 //!   3D quasi-monotone limiter (`KQM=2`).
@@ -107,7 +109,9 @@ impl Sl3dMethod {
     pub fn parse_with_default_stencil(method: &str) -> Result<(Self, Sl3dStencil)> {
         let lower = method.trim().to_ascii_lowercase().replace('-', "_");
         match lower.as_str() {
-            "linear" | "trilinear" | "laitli" => Ok((Self::Linear, Sl3dStencil::Compact)),
+            "linear" | "trilinear" | "laitli" | "laitlif" => {
+                Ok((Self::Linear, Sl3dStencil::Compact))
+            }
             "cubic" | "tricubic" => Ok((Self::Cubic, Sl3dStencil::Full)),
             "laitri" => Ok((Self::Cubic, Sl3dStencil::Compact)),
             "cubic_qm" | "tricubic_qm" | "qm3d" => Ok((Self::CubicQm, Sl3dStencil::Full)),
@@ -2703,12 +2707,205 @@ fn validate_query_coords(
     Ok(n)
 }
 
+/// OpenIFS CY50R1 `LAITLIF` / `LASCAW` COMAD deformation-aware linear weight parameters.
+#[derive(Debug, Clone, Copy)]
+pub struct Sl3dComadWeights<'a> {
+    /// Master COMAD enable switch (`LDCOMAD`).
+    pub enabled: bool,
+    /// Horizontal COMAD switch (`LDCOMADH`: scales zonal `stddis_u` & meridional `stddis_v`).
+    pub horiz: bool,
+    /// Vertical COMAD switch (`LDCOMADV`: scales vertical `stddis_w`).
+    pub vert: bool,
+    /// Zonal deformation factor `PSTDDISU` (`len == 1` broadcast or `len == n_pts`).
+    pub stddis_u: Option<&'a [f64]>,
+    /// Meridional deformation factor `PSTDDISV` (`len == 1` broadcast or `len == n_pts`).
+    pub stddis_v: Option<&'a [f64]>,
+    /// Vertical deformation factor `PSTDDISW` (`len == 1` broadcast or `len == n_pts`).
+    pub stddis_w: Option<&'a [f64]>,
+}
+
+impl Default for Sl3dComadWeights<'_> {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            horiz: true,
+            vert: true,
+            stddis_u: None,
+            stddis_v: None,
+            stddis_w: None,
+        }
+    }
+}
+
+/// Execution options for 3D Semi-Lagrangian evaluation (`LAITLIF` / `LAQMLIMITER`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sl3dApplyOptions<'a> {
+    /// Accumulate into `out` (`out += interpolated`, OpenIFS `LDADD = .TRUE.`).
+    pub add: bool,
+    /// Evaluate only the lowest target vertical level (`KFLEV`, OpenIFS `LD2D = .TRUE.`).
+    pub two_dimensional: bool,
+    /// Enable CY50R1 `LAQMLIMITER` (`LDQM3DCONS`) vertical ILMC mass conservation.
+    pub conserve_vertical: bool,
+    /// Optional half-level coordinates `vetah` (`len == nlev_out + 1`) for ILMC ratios.
+    pub vetah: Option<&'a [f64]>,
+    /// Number of output vertical levels when target points are laid out as `(nlev_out, ncol_out)`.
+    pub nlev_out: Option<usize>,
+}
+
+fn validate_comad_slice(name: &str, slice: Option<&[f64]>, n_pts: usize) -> Result<()> {
+    if let Some(s) = slice {
+        if s.len() != 1 && s.len() != n_pts {
+            return Err(FullposError::dim_mismatch(
+                format!("{name} length 1 or {n_pts}"),
+                format!("{name} length {}", s.len()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_comad_weights(
+    method: Sl3dMethod,
+    n_pts: usize,
+    comad: Sl3dComadWeights<'_>,
+) -> Result<()> {
+    validate_comad_slice("stddis_u", comad.stddis_u, n_pts)?;
+    validate_comad_slice("stddis_v", comad.stddis_v, n_pts)?;
+    validate_comad_slice("stddis_w", comad.stddis_w, n_pts)?;
+    if comad.enabled && method != Sl3dMethod::Linear {
+        return Err(FullposError::InvalidArgument(
+            "comad=True is only supported with linear ('linear', 'laitli', or 'laitlif') interpolation"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn comad_scale_at(slice: Option<&[f64]>, pt_idx: usize) -> f64 {
+    match slice {
+        None => 1.0,
+        Some([v]) => *v,
+        Some(s) => s[pt_idx],
+    }
+}
+
+#[inline]
+fn slice_comad_range(slice: Option<&[f64]>, start_pt: usize, out_pts: usize) -> Option<&[f64]> {
+    match slice {
+        None => None,
+        Some(s) if s.len() <= 1 => Some(s),
+        Some(s) => Some(&s[start_pt..start_pt + out_pts]),
+    }
+}
+
+#[inline]
+fn slice_comad_weights<'a>(
+    comad: Sl3dComadWeights<'a>,
+    start_pt: usize,
+    out_pts: usize,
+) -> Sl3dComadWeights<'a> {
+    Sl3dComadWeights {
+        enabled: comad.enabled,
+        horiz: comad.horiz,
+        vert: comad.vert,
+        stddis_u: slice_comad_range(comad.stddis_u, start_pt, out_pts),
+        stddis_v: slice_comad_range(comad.stddis_v, start_pt, out_pts),
+        stddis_w: slice_comad_range(comad.stddis_w, start_pt, out_pts),
+    }
+}
+
+#[inline]
+fn apply_comad_linear_weights(
+    pdlat: f64,
+    d1: f64,
+    d2: f64,
+    pdver: f64,
+    su: f64,
+    sv: f64,
+    sw: f64,
+) -> (f64, f64, f64, f64, bool) {
+    if !(su.is_finite() && sv.is_finite() && sw.is_finite()) {
+        return (0.0, 0.0, 0.0, 0.0, true);
+    }
+    let pdlat_mad = pdlat * sv + 0.5 * (1.0 - sv);
+    let d1_mad = d1 * su + 0.5 * (1.0 - su);
+    let d2_mad = d2 * su + 0.5 * (1.0 - su);
+    let pdver_mad = 0.5 + (pdver - 0.5) * sw;
+    (pdlat_mad, d1_mad, d2_mad, pdver_mad, false)
+}
+
+#[inline(always)]
+fn write_sl3d_out<T: FullposFloat>(dst: &mut T, val: f64, add: bool) {
+    *dst = if add {
+        T::from_f64(dst.to_f64() + val)
+    } else {
+        T::from_f64(val)
+    };
+}
+
+fn validate_out_slice_len(nbatch: usize, out_pts: usize, out_len: usize) -> Result<()> {
+    let expected = nbatch.checked_mul(out_pts).ok_or_else(|| {
+        FullposError::InvalidArgument("output element count overflows usize".to_string())
+    })?;
+    if out_len != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected} output elements ({nbatch} x {out_pts})"),
+            format!("{out_len} output elements"),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::type_complexity, clippy::manual_is_multiple_of)]
+fn resolve_apply_plan(
+    method: Sl3dMethod,
+    n_pts: usize,
+    opts: Sl3dApplyOptions<'_>,
+) -> Result<(usize, usize, Option<(usize, usize, Vec<f64>)>)> {
+    if opts.two_dimensional {
+        if opts.conserve_vertical {
+            return Err(FullposError::InvalidArgument(
+                "two_dimensional=True cannot be combined with conserve_vertical=True".to_string(),
+            ));
+        }
+        let nl = opts.nlev_out.unwrap_or(1);
+        if nl == 0 {
+            return Err(FullposError::InvalidArgument(
+                "nlev_out must be at least 1".to_string(),
+            ));
+        }
+        if n_pts % nl != 0 {
+            return Err(FullposError::dim_mismatch(
+                format!("n_pts divisible by nlev_out={nl}"),
+                format!("n_pts={n_pts}"),
+            ));
+        }
+        if let Some(vh) = opts.vetah {
+            let _ = compute_vetah_ratios(vh, nl)?;
+        }
+        let ncol_out = n_pts / nl;
+        let start_pt = (nl - 1) * ncol_out;
+        return Ok((start_pt, ncol_out, None));
+    }
+    let cons = validate_conserve_vertical(
+        method,
+        n_pts,
+        opts.conserve_vertical,
+        opts.vetah,
+        opts.nlev_out,
+    )?;
+    Ok((0, n_pts, cons))
+}
+
 #[inline]
 fn build_linear_plan_point<T: FullposFloat>(
     grid: &Sl3dHorizontalGrid,
     vspec: &VerticalSpec<'_, T>,
     pt: (f64, f64, f64),
     bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    pt_idx: usize,
 ) -> LinearPlanPoint {
     let (plat, plon, level) = pt;
     if !(plat.is_finite() && plon.is_finite() && level.is_finite()) {
@@ -2726,15 +2923,35 @@ fn build_linear_plan_point<T: FullposFloat>(
     let hs = build_bilinear_stencil(grid, plat, plon);
     let ps_q = vspec.eval_ps_bilinear(&hs);
     let vq = vspec.locate_with_ps(ps_q, level, bounds, Sl3dMethod::Linear, None);
+    let (pdlat, d1, d2, pdver, comad_nan) = if comad.enabled {
+        let su = if comad.horiz {
+            comad_scale_at(comad.stddis_u, pt_idx)
+        } else {
+            1.0
+        };
+        let sv = if comad.horiz {
+            comad_scale_at(comad.stddis_v, pt_idx)
+        } else {
+            1.0
+        };
+        let sw = if comad.vert {
+            comad_scale_at(comad.stddis_w, pt_idx)
+        } else {
+            1.0
+        };
+        apply_comad_linear_weights(hs.pdlat, hs.d1, hs.d2, vq.pdver, su, sv, sw)
+    } else {
+        (hs.pdlat, hs.d1, hs.d2, vq.pdver, false)
+    };
     LinearPlanPoint {
         h4: hs.h4,
         k1: vq.k[1] as u32,
         k2: vq.k[2] as u32,
-        pdlat: hs.pdlat,
-        d1: hs.d1,
-        d2: hs.d2,
-        pdver: vq.pdver,
-        is_nan: vq.out_of_bounds_nan,
+        pdlat,
+        d1,
+        d2,
+        pdver,
+        is_nan: vq.out_of_bounds_nan || comad_nan,
     }
 }
 
@@ -2775,7 +2992,37 @@ impl Sl3dPlan {
         log_p: bool,
         bounds: Sl3dBounds,
     ) -> Result<Self> {
+        Self::from_pressure_with_comad(
+            grid,
+            levels,
+            target_lats_rad,
+            target_lons_rad,
+            target_levels,
+            method,
+            stencil,
+            log_p,
+            bounds,
+            Sl3dComadWeights::default(),
+        )
+    }
+
+    /// Precompute a reusable 3D Semi-Lagrangian stencil plan for fixed pressure levels
+    /// with optional OpenIFS CY50R1 `LAITLIF` COMAD deformation weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_pressure_with_comad(
+        grid: &Sl3dHorizontalGrid,
+        levels: &[f64],
+        target_lats_rad: &[f64],
+        target_lons_rad: &[f64],
+        target_levels: &[f64],
+        method: Sl3dMethod,
+        stencil: Sl3dStencil,
+        log_p: bool,
+        bounds: Sl3dBounds,
+        comad: Sl3dComadWeights<'_>,
+    ) -> Result<Self> {
         let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+        validate_comad_weights(method, n_pts, comad)?;
         let (vspec, spline) = prepare_pressure_spec::<f64>(levels, log_p, method)?;
         let storage = build_plan_storage(
             grid,
@@ -2786,6 +3033,7 @@ impl Sl3dPlan {
             target_levels,
             bounds,
             method,
+            comad,
             n_pts,
         );
         Ok(Self {
@@ -2818,7 +3066,43 @@ impl Sl3dPlan {
         log_p: bool,
         bounds: Sl3dBounds,
     ) -> Result<Self> {
+        Self::from_hybrid_with_comad(
+            grid,
+            ak,
+            bk,
+            sp,
+            nlev,
+            target_lats_rad,
+            target_lons_rad,
+            target_levels,
+            method,
+            stencil,
+            log_p,
+            bounds,
+            Sl3dComadWeights::default(),
+        )
+    }
+
+    /// Precompute a reusable 3D Semi-Lagrangian stencil plan for hybrid `(ak, bk, sp)` levels
+    /// with optional OpenIFS CY50R1 `LAITLIF` COMAD deformation weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hybrid_with_comad<T: FullposFloat>(
+        grid: &Sl3dHorizontalGrid,
+        ak: &[f64],
+        bk: &[f64],
+        sp: &[T],
+        nlev: usize,
+        target_lats_rad: &[f64],
+        target_lons_rad: &[f64],
+        target_levels: &[f64],
+        method: Sl3dMethod,
+        stencil: Sl3dStencil,
+        log_p: bool,
+        bounds: Sl3dBounds,
+        comad: Sl3dComadWeights<'_>,
+    ) -> Result<Self> {
         let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+        validate_comad_weights(method, n_pts, comad)?;
         let (vspec, spline) = prepare_hybrid_spec(ak, bk, sp, grid, nlev, log_p, method)?;
         let storage = build_plan_storage(
             grid,
@@ -2829,6 +3113,7 @@ impl Sl3dPlan {
             target_levels,
             bounds,
             method,
+            comad,
             n_pts,
         );
         Ok(Self {
@@ -2878,6 +3163,49 @@ impl Sl3dPlan {
         vetah: Option<&[f64]>,
         nlev_out: Option<usize>,
     ) -> Result<Vec<T>> {
+        self.apply_batch_with_options(
+            data,
+            nbatch,
+            Sl3dApplyOptions {
+                add: false,
+                two_dimensional: false,
+                conserve_vertical,
+                vetah,
+                nlev_out,
+            },
+        )
+    }
+
+    /// Apply this precomputed 3D stencil plan with full CY50R1 `LAITLIF`/`LAQMLIMITER` options,
+    /// allocating a fresh output buffer.
+    pub fn apply_batch_with_options<T: FullposFloat>(
+        &self,
+        data: &[T],
+        nbatch: usize,
+        opts: Sl3dApplyOptions<'_>,
+    ) -> Result<Vec<T>> {
+        if opts.add {
+            return Err(FullposError::InvalidArgument(
+                "add=True requires a pre-existing output buffer via apply_batch_into_with_options"
+                    .to_string(),
+            ));
+        }
+        let (_, out_pts, _) = resolve_apply_plan(self.method, self.n_pts, opts)?;
+        let mut out = vec![T::zero(); nbatch * out_pts];
+        self.apply_batch_into_with_options(data, nbatch, &mut out, opts)?;
+        Ok(out)
+    }
+
+    /// Apply this precomputed 3D stencil plan into a caller-provided `out` slice (`add=True`
+    /// accumulates `out += interpolated`, `two_dimensional=True` evaluates only the bottom target
+    /// level `nlev_out - 1`).
+    pub fn apply_batch_into_with_options<T: FullposFloat>(
+        &self,
+        data: &[T],
+        nbatch: usize,
+        out: &mut [T],
+        opts: Sl3dApplyOptions<'_>,
+    ) -> Result<()> {
         let field_len = self.nlev * self.npts_horiz;
         let expected = nbatch * field_len;
         if data.len() != expected {
@@ -2889,19 +3217,13 @@ impl Sl3dPlan {
                 format!("{} elements", data.len()),
             ));
         }
-        let cons = validate_conserve_vertical(
-            self.method,
-            self.n_pts,
-            conserve_vertical,
-            vetah,
-            nlev_out,
-        )?;
-        let mut out = vec![T::zero(); nbatch * self.n_pts];
-        if self.n_pts == 0 || nbatch == 0 {
-            return Ok(out);
+        let (start_pt, out_pts, cons) = resolve_apply_plan(self.method, self.n_pts, opts)?;
+        validate_out_slice_len(nbatch, out_pts, out.len())?;
+        if out_pts == 0 || nbatch == 0 {
+            return Ok(());
         }
         let use_pre_c = matches!((&self.spline, self.method), (Some(_), Sl3dMethod::Vspcqm))
-            && self.n_pts * 12 >= self.npts_horiz;
+            && out_pts * 12 >= self.npts_horiz;
         let mut c_buf = if use_pre_c {
             vec![T::zero(); (self.nlev + 2) * self.npts_horiz]
         } else {
@@ -2909,7 +3231,7 @@ impl Sl3dPlan {
         };
         for b in 0..nbatch {
             let field = &data[b * field_len..(b + 1) * field_len];
-            let dst = &mut out[b * self.n_pts..(b + 1) * self.n_pts];
+            let dst = &mut out[b * out_pts..(b + 1) * out_pts];
             let pre_c = if use_pre_c {
                 let sp_th = self.spline.as_ref().expect("Vspcqm requires spline");
                 sp_th.solve_all_into(field, self.npts_horiz, &mut c_buf);
@@ -2918,12 +3240,12 @@ impl Sl3dPlan {
                 None
             };
             if let Some((nl, ncol, ref zrveta)) = cons {
-                self.apply_single_into_conserving(field, dst, pre_c, nl, ncol, zrveta);
+                self.apply_single_into_conserving(field, dst, pre_c, nl, ncol, zrveta, opts.add);
             } else {
-                self.apply_single_into(field, dst, pre_c);
+                self.apply_single_into(field, dst, pre_c, start_pt, out_pts, opts.add);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     #[inline]
@@ -3037,6 +3359,7 @@ impl Sl3dPlan {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_single_into_conserving<T: FullposFloat>(
         &self,
         field: &[T],
@@ -3045,6 +3368,7 @@ impl Sl3dPlan {
         nlev_out: usize,
         ncol_out: usize,
         zrveta: &[f64],
+        add: bool,
     ) {
         let npts_horiz = self.npts_horiz;
         let stencil = self.stencil;
@@ -3090,7 +3414,7 @@ impl Sl3dPlan {
                         }
                         Sl3dPlanStorage::Linear(_) => unreachable!("validated QM method"),
                     };
-                    out_row[lj] = T::from_f64(ilmc_apply_raw_step(
+                    let limited = ilmc_apply_raw_step(
                         val,
                         zmin,
                         zmax,
@@ -3098,7 +3422,8 @@ impl Sl3dPlan {
                         r_k,
                         &mut zsurpl[lj],
                         true,
-                    ));
+                    );
+                    write_sl3d_out(&mut out_row[lj], limited, add);
                 }
             }
         };
@@ -3145,7 +3470,7 @@ impl Sl3dPlan {
                             }
                             Sl3dPlanStorage::Linear(_) => unreachable!("validated QM method"),
                         };
-                        dst[i] = T::from_f64(ilmc_apply_raw_step(
+                        let limited = ilmc_apply_raw_step(
                             val,
                             zmin,
                             zmax,
@@ -3153,7 +3478,8 @@ impl Sl3dPlan {
                             r_k,
                             &mut zsurpl[lj],
                             true,
-                        ));
+                        );
+                        write_sl3d_out(&mut dst[i], limited, add);
                     }
                 }
             }
@@ -3165,14 +3491,19 @@ impl Sl3dPlan {
         field: &[T],
         dst: &mut [T],
         precomputed_c: Option<&[T]>,
+        pt_start: usize,
+        pt_len: usize,
+        add: bool,
     ) {
         let npts_horiz = self.npts_horiz;
-        let par = self.n_pts >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+        let par = pt_len >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+        let pt_end = pt_start + pt_len;
         match &self.storage {
             Sl3dPlanStorage::Linear(pts) => {
-                let eval_lin = |pt: &LinearPlanPoint| -> T {
+                let pts = &pts[pt_start..pt_end];
+                let eval_lin = |pt: &LinearPlanPoint| -> f64 {
                     if pt.is_nan {
-                        return T::from_f64(f64::NAN);
+                        return f64::NAN;
                     }
                     let hs = BilinearStencil {
                         h4: pt.h4,
@@ -3180,80 +3511,83 @@ impl Sl3dPlan {
                         d1: pt.d1,
                         d2: pt.d2,
                     };
-                    T::from_f64(eval_trilinear_with_stencil(
+                    eval_trilinear_with_stencil(
                         field,
                         npts_horiz,
                         &hs,
                         (pt.k1 as usize, pt.k2 as usize),
                         pt.pdver,
-                    ))
+                    )
                 };
                 if par {
                     dst.par_chunks_mut(256)
                         .zip(pts.par_chunks(256))
                         .for_each(|(oc, pc)| {
                             for (o, pt) in oc.iter_mut().zip(pc.iter()) {
-                                *o = eval_lin(pt);
+                                write_sl3d_out(o, eval_lin(pt), add);
                             }
                         });
                 } else {
                     for (o, pt) in dst.iter_mut().zip(pts.iter()) {
-                        *o = eval_lin(pt);
+                        write_sl3d_out(o, eval_lin(pt), add);
                     }
                 }
             }
             Sl3dPlanStorage::Cubic(pts) => {
+                let pts = &pts[pt_start..pt_end];
                 let qm3d = self.method == Sl3dMethod::CubicQm;
                 let stencil = self.stencil;
-                let eval_c = |pt: &CubicPlanPoint| -> T {
+                let eval_c = |pt: &CubicPlanPoint| -> f64 {
                     let (val, zmin, zmax, has_bounds) =
                         Self::eval_cubic_plan_raw(pt, field, npts_horiz, qm3d, stencil);
-                    T::from_f64(if has_bounds {
+                    if has_bounds {
                         val.clamp(zmin, zmax)
                     } else {
                         val
-                    })
+                    }
                 };
                 if par {
                     dst.par_chunks_mut(256)
                         .zip(pts.par_chunks(256))
                         .for_each(|(oc, pc)| {
                             for (o, pt) in oc.iter_mut().zip(pc.iter()) {
-                                *o = eval_c(pt);
+                                write_sl3d_out(o, eval_c(pt), add);
                             }
                         });
                 } else {
                     for (o, pt) in dst.iter_mut().zip(pts.iter()) {
-                        *o = eval_c(pt);
+                        write_sl3d_out(o, eval_c(pt), add);
                     }
                 }
             }
             Sl3dPlanStorage::Weno(pts) => {
+                let pts = &pts[pt_start..pt_end];
                 let stencil = self.stencil;
-                let eval_w = |pt: &WenoPlanPoint| -> T {
+                let eval_w = |pt: &WenoPlanPoint| -> f64 {
                     let (val, zmin, zmax, has_bounds) =
                         Self::eval_weno_plan_raw(pt, field, npts_horiz, stencil);
-                    T::from_f64(if has_bounds {
+                    if has_bounds {
                         val.clamp(zmin, zmax)
                     } else {
                         val
-                    })
+                    }
                 };
                 if par {
                     dst.par_chunks_mut(256)
                         .zip(pts.par_chunks(256))
                         .for_each(|(oc, pc)| {
                             for (o, pt) in oc.iter_mut().zip(pc.iter()) {
-                                *o = eval_w(pt);
+                                write_sl3d_out(o, eval_w(pt), add);
                             }
                         });
                 } else {
                     for (o, pt) in dst.iter_mut().zip(pts.iter()) {
-                        *o = eval_w(pt);
+                        write_sl3d_out(o, eval_w(pt), add);
                     }
                 }
             }
             Sl3dPlanStorage::Vspcqm(pts) => {
+                let pts = &pts[pt_start..pt_end];
                 let stencil = self.stencil;
                 let sp_th = self.spline.as_ref().expect("Vspcqm requires spline");
                 let scratch_len = if precomputed_c.is_none() {
@@ -3261,7 +3595,7 @@ impl Sl3dPlan {
                 } else {
                     0
                 };
-                let eval_v = |pt: &VspcqmPlanPoint, scratch: &mut [f64]| -> T {
+                let eval_v = |pt: &VspcqmPlanPoint, scratch: &mut [f64]| -> f64 {
                     let (val, zmin, zmax, has_bounds) = Self::eval_vspcqm_plan_raw(
                         pt,
                         field,
@@ -3271,11 +3605,11 @@ impl Sl3dPlan {
                         scratch,
                         stencil,
                     );
-                    T::from_f64(if has_bounds {
+                    if has_bounds {
                         val.clamp(zmin, zmax)
                     } else {
                         val
-                    })
+                    }
                 };
                 if par {
                     dst.par_chunks_mut(256)
@@ -3284,14 +3618,14 @@ impl Sl3dPlan {
                             || vec![0.0_f64; scratch_len],
                             |scratch, (oc, pc)| {
                                 for (o, pt) in oc.iter_mut().zip(pc.iter()) {
-                                    *o = eval_v(pt, scratch);
+                                    write_sl3d_out(o, eval_v(pt, scratch), add);
                                 }
                             },
                         );
                 } else {
                     let mut scratch = vec![0.0_f64; scratch_len];
                     for (o, pt) in dst.iter_mut().zip(pts.iter()) {
-                        *o = eval_v(pt, &mut scratch);
+                        write_sl3d_out(o, eval_v(pt, &mut scratch), add);
                     }
                 }
             }
@@ -3309,6 +3643,7 @@ fn build_plan_storage<T: FullposFloat>(
     target_levels: &[f64],
     bounds: Sl3dBounds,
     method: Sl3dMethod,
+    comad: Sl3dComadWeights<'_>,
     n_pts: usize,
 ) -> Sl3dPlanStorage {
     let par = n_pts >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
@@ -3323,6 +3658,8 @@ fn build_plan_storage<T: FullposFloat>(
                             vspec,
                             (target_lats_rad[i], target_lons_rad[i], target_levels[i]),
                             bounds,
+                            comad,
+                            i,
                         )
                     })
                     .collect()
@@ -3334,6 +3671,8 @@ fn build_plan_storage<T: FullposFloat>(
                             vspec,
                             (target_lats_rad[i], target_lons_rad[i], target_levels[i]),
                             bounds,
+                            comad,
+                            i,
                         )
                     })
                     .collect()
@@ -3577,6 +3916,8 @@ fn interpolate_many_fused_into<T: FullposFloat>(
     method: Sl3dMethod,
     stencil: Sl3dStencil,
     bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    add: bool,
     conserving: Option<(usize, usize, &[f64])>,
 ) {
     let n_pts = target_lats_rad.len();
@@ -3631,7 +3972,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                             let row_base = k * ncol_out + *t0;
                             for lj in 0..tile_len {
                                 let (val, zmin, zmax, has_bounds) = eval_one_raw(row_base + lj);
-                                out_row[lj] = T::from_f64(ilmc_apply_raw_step(
+                                let limited = ilmc_apply_raw_step(
                                     val,
                                     zmin,
                                     zmax,
@@ -3639,7 +3980,8 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                                     r_k,
                                     &mut zsurpl[lj],
                                     true,
-                                ));
+                                );
+                                write_sl3d_out(&mut out_row[lj], limited, add);
                             }
                         }
                     });
@@ -3653,7 +3995,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                             for lj in 0..tile_len {
                                 let gi = row_base + lj;
                                 let (val, zmin, zmax, has_bounds) = eval_one_raw(gi);
-                                dst[gi] = T::from_f64(ilmc_apply_raw_step(
+                                let limited = ilmc_apply_raw_step(
                                     val,
                                     zmin,
                                     zmax,
@@ -3661,7 +4003,8 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                                     r_k,
                                     &mut zsurpl[lj],
                                     true,
-                                ));
+                                );
+                                write_sl3d_out(&mut dst[gi], limited, add);
                             }
                         }
                     }
@@ -3674,21 +4017,23 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                         let base = chunk_idx * CHUNK;
                         for (local_i, o) in out_chunk.iter_mut().enumerate() {
                             let (val, zmin, zmax, has_bounds) = eval_one_raw(base + local_i);
-                            *o = T::from_f64(if has_bounds {
+                            let v = if has_bounds {
                                 val.clamp(zmin, zmax)
                             } else {
                                 val
-                            });
+                            };
+                            write_sl3d_out(o, v, add);
                         }
                     });
             } else {
                 for (i, o) in dst.iter_mut().enumerate() {
                     let (val, zmin, zmax, has_bounds) = eval_one_raw(i);
-                    *o = T::from_f64(if has_bounds {
+                    let v = if has_bounds {
                         val.clamp(zmin, zmax)
                     } else {
                         val
-                    });
+                    };
+                    write_sl3d_out(o, v, add);
                 }
             }
         }
@@ -3712,19 +4057,24 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                 return (f64::NAN, 0.0, 0.0, false);
             }
             if method == Sl3dMethod::Linear {
-                let hs = build_bilinear_stencil(grid, plat, plon);
-                let ps_q = vspec.eval_ps_bilinear(&hs);
-                let vq = vspec.locate_with_ps(ps_q, level, bounds, Sl3dMethod::Linear, None);
-                if vq.out_of_bounds_nan {
+                let pt =
+                    build_linear_plan_point(grid, vspec, (plat, plon, level), bounds, comad, i);
+                if pt.is_nan {
                     return (f64::NAN, 0.0, 0.0, false);
                 }
+                let hs = BilinearStencil {
+                    h4: pt.h4,
+                    pdlat: pt.pdlat,
+                    d1: pt.d1,
+                    d2: pt.d2,
+                };
                 return (
                     eval_trilinear_with_stencil(
                         field,
                         npts_horiz,
                         &hs,
-                        (vq.k[1], vq.k[2]),
-                        vq.pdver,
+                        (pt.k1 as usize, pt.k2 as usize),
+                        pt.pdver,
                     ),
                     0.0,
                     0.0,
@@ -3756,7 +4106,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                             for lj in 0..tile_len {
                                 let (val, zmin, zmax, has_bounds) =
                                     eval_one_raw(row_base + lj, scratch);
-                                out_row[lj] = T::from_f64(ilmc_apply_raw_step(
+                                let limited = ilmc_apply_raw_step(
                                     val,
                                     zmin,
                                     zmax,
@@ -3764,7 +4114,8 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                                     r_k,
                                     &mut zsurpl[lj],
                                     true,
-                                ));
+                                );
+                                write_sl3d_out(&mut out_row[lj], limited, add);
                             }
                         }
                     },
@@ -3780,7 +4131,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                         for lj in 0..tile_len {
                             let gi = row_base + lj;
                             let (val, zmin, zmax, has_bounds) = eval_one_raw(gi, &mut scratch);
-                            dst[gi] = T::from_f64(ilmc_apply_raw_step(
+                            let limited = ilmc_apply_raw_step(
                                 val,
                                 zmin,
                                 zmax,
@@ -3788,7 +4139,8 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                                 r_k,
                                 &mut zsurpl[lj],
                                 true,
-                            ));
+                            );
+                            write_sl3d_out(&mut dst[gi], limited, add);
                         }
                     }
                 }
@@ -3800,11 +4152,12 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                     let base = chunk_idx * 256;
                     for (local_i, o) in out_chunk.iter_mut().enumerate() {
                         let (val, zmin, zmax, has_bounds) = eval_one_raw(base + local_i, scratch);
-                        *o = T::from_f64(if has_bounds {
+                        let v = if has_bounds {
                             val.clamp(zmin, zmax)
                         } else {
                             val
-                        });
+                        };
+                        write_sl3d_out(o, v, add);
                     }
                 },
             );
@@ -3812,11 +4165,12 @@ fn interpolate_many_fused_into<T: FullposFloat>(
             let mut scratch = vec![0.0_f64; scratch_len];
             for (i, o) in dst.iter_mut().enumerate() {
                 let (val, zmin, zmax, has_bounds) = eval_one_raw(i, &mut scratch);
-                *o = T::from_f64(if has_bounds {
+                let v = if has_bounds {
                     val.clamp(zmin, zmax)
                 } else {
                     val
-                });
+                };
+                write_sl3d_out(o, v, add);
             }
         }
         return;
@@ -3913,9 +4267,9 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                             let dst_row = &mut out_rows_per_field[f_idx][k][sub_start..sub_end];
                             for t in 0..sub_len {
                                 let vq = &tile.vq[t];
-                                dst_row[t] = if vq.out_of_bounds_nan {
+                                let out_v = if vq.out_of_bounds_nan {
                                     zsurpl_f[sub_start + t] = 0.0;
-                                    T::from_f64(f64::NAN)
+                                    f64::NAN
                                 } else {
                                     let (val, zmin, zmax, has_bounds) = eval_point_raw(
                                         method,
@@ -3927,7 +4281,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                                         &tile.hs[t],
                                         vq,
                                     );
-                                    T::from_f64(ilmc_apply_raw_step(
+                                    ilmc_apply_raw_step(
                                         val,
                                         zmin,
                                         zmax,
@@ -3935,8 +4289,9 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                                         r_k,
                                         &mut zsurpl_f[sub_start + t],
                                         true,
-                                    ))
+                                    )
                                 };
+                                write_sl3d_out(&mut dst_row[t], out_v, add);
                             }
                         }
                     }
@@ -3974,13 +4329,15 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                             vspec,
                             (target_lats_rad[gi], target_lons_rad[gi], target_levels[gi]),
                             bounds,
+                            comad,
+                            gi,
                         ));
                     }
                     for (f_idx, &field) in fields.iter().enumerate() {
                         let dst = &mut bundle[f_idx][sub_start..sub_end];
                         for (t, pt) in tile.lin.iter().enumerate() {
-                            dst[t] = if pt.is_nan {
-                                T::from_f64(f64::NAN)
+                            let val = if pt.is_nan {
+                                f64::NAN
                             } else {
                                 let hs = BilinearStencil {
                                     h4: pt.h4,
@@ -3988,14 +4345,15 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                                     d1: pt.d1,
                                     d2: pt.d2,
                                 };
-                                T::from_f64(eval_trilinear_with_stencil(
+                                eval_trilinear_with_stencil(
                                     field,
                                     npts_horiz,
                                     &hs,
                                     (pt.k1 as usize, pt.k2 as usize),
                                     pt.pdver,
-                                ))
+                                )
                             };
+                            write_sl3d_out(&mut dst[t], val, add);
                         }
                     }
                 } else {
@@ -4004,8 +4362,8 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                         let dst = &mut bundle[f_idx][sub_start..sub_end];
                         for t in 0..sub_len {
                             let vq = &tile.vq[t];
-                            dst[t] = if vq.out_of_bounds_nan {
-                                T::from_f64(f64::NAN)
+                            let out_v = if vq.out_of_bounds_nan {
+                                f64::NAN
                             } else {
                                 let (val, zmin, zmax, has_bounds) = eval_point_raw(
                                     method,
@@ -4017,12 +4375,13 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                                     &tile.hs[t],
                                     vq,
                                 );
-                                T::from_f64(if has_bounds {
+                                if has_bounds {
                                     val.clamp(zmin, zmax)
                                 } else {
                                     val
-                                })
+                                }
                             };
+                            write_sl3d_out(&mut dst[t], out_v, add);
                         }
                     }
                 }
@@ -4069,7 +4428,7 @@ pub fn sl3d_interpolate_pressure<T: FullposFloat>(
     log_p: bool,
     bounds: Sl3dBounds,
 ) -> Result<Vec<T>> {
-    sl3d_interpolate_pressure_with_conservation(
+    sl3d_interpolate_pressure_with_options(
         data,
         nbatch,
         grid,
@@ -4081,9 +4440,8 @@ pub fn sl3d_interpolate_pressure<T: FullposFloat>(
         stencil,
         log_p,
         bounds,
-        false,
-        None,
-        None,
+        Sl3dComadWeights::default(),
+        Sl3dApplyOptions::default(),
     )
 }
 
@@ -4106,6 +4464,94 @@ pub fn sl3d_interpolate_pressure_with_conservation<T: FullposFloat>(
     vetah: Option<&[f64]>,
     nlev_out: Option<usize>,
 ) -> Result<Vec<T>> {
+    sl3d_interpolate_pressure_with_options(
+        data,
+        nbatch,
+        grid,
+        levels,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        Sl3dComadWeights::default(),
+        Sl3dApplyOptions {
+            add: false,
+            two_dimensional: false,
+            conserve_vertical,
+            vetah,
+            nlev_out,
+        },
+    )
+}
+
+/// 3D Semi-Lagrangian point interpolation on pressure levels with full CY50R1 `LAITLIF` /
+/// `LAQMLIMITER` options, allocating a fresh output buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_pressure_with_options<T: FullposFloat>(
+    data: &[T],
+    nbatch: usize,
+    grid: &Sl3dHorizontalGrid,
+    levels: &[f64],
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    opts: Sl3dApplyOptions<'_>,
+) -> Result<Vec<T>> {
+    if opts.add {
+        return Err(FullposError::InvalidArgument(
+            "add=True requires a pre-existing output buffer via sl3d_interpolate_pressure_into_with_options"
+                .to_string(),
+        ));
+    }
+    let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    let (_, out_pts, _) = resolve_apply_plan(method, n_pts, opts)?;
+    let mut out = vec![T::zero(); nbatch * out_pts];
+    sl3d_interpolate_pressure_into_with_options(
+        data,
+        nbatch,
+        grid,
+        levels,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        comad,
+        opts,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// 3D Semi-Lagrangian point interpolation on pressure levels writing or accumulating (`add=True`)
+/// directly into caller-provided `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_pressure_into_with_options<T: FullposFloat>(
+    data: &[T],
+    nbatch: usize,
+    grid: &Sl3dHorizontalGrid,
+    levels: &[f64],
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    opts: Sl3dApplyOptions<'_>,
+    out: &mut [T],
+) -> Result<()> {
     let nlev = levels.len();
     let field_len = nlev * grid.npts_horiz;
     let expected = nbatch * field_len;
@@ -4119,32 +4565,36 @@ pub fn sl3d_interpolate_pressure_with_conservation<T: FullposFloat>(
         ));
     }
     let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
-    let cons = validate_conserve_vertical(method, n_pts, conserve_vertical, vetah, nlev_out)?;
+    validate_comad_weights(method, n_pts, comad)?;
+    let (start_pt, out_pts, cons) = resolve_apply_plan(method, n_pts, opts)?;
+    validate_out_slice_len(nbatch, out_pts, out.len())?;
     let (vspec, spline) = prepare_pressure_spec::<T>(levels, log_p, method)?;
-    let mut out = vec![T::zero(); nbatch * n_pts];
-    if nbatch == 0 || n_pts == 0 {
-        return Ok(out);
+    if nbatch == 0 || out_pts == 0 {
+        return Ok(());
     }
     let fields: Vec<&[T]> = (0..nbatch)
         .map(|b| &data[b * field_len..(b + 1) * field_len])
         .collect();
-    let mut out_slices: Vec<&mut [T]> = out.chunks_mut(n_pts).collect();
+    let mut out_slices: Vec<&mut [T]> = out.chunks_mut(out_pts).collect();
     let cons_ref = cons.as_ref().map(|(nl, nc, zv)| (*nl, *nc, zv.as_slice()));
+    let eff_comad = slice_comad_weights(comad, start_pt, out_pts);
     interpolate_many_fused_into(
         &fields,
         &mut out_slices,
         grid,
         &vspec,
         spline.as_ref(),
-        target_lats_rad,
-        target_lons_rad,
-        target_levels,
+        &target_lats_rad[start_pt..start_pt + out_pts],
+        &target_lons_rad[start_pt..start_pt + out_pts],
+        &target_levels[start_pt..start_pt + out_pts],
         method,
         stencil,
         bounds,
+        eff_comad,
+        opts.add,
         cons_ref,
     );
-    Ok(out)
+    Ok(())
 }
 
 /// Zero-plan fused multi-variable 3D interpolation on fixed pressure levels.
@@ -4164,7 +4614,7 @@ pub fn sl3d_interpolate_pressure_many<T: FullposFloat>(
     log_p: bool,
     bounds: Sl3dBounds,
 ) -> Result<Vec<Vec<T>>> {
-    sl3d_interpolate_pressure_many_with_conservation(
+    sl3d_interpolate_pressure_many_with_options(
         fields,
         grid,
         levels,
@@ -4175,9 +4625,8 @@ pub fn sl3d_interpolate_pressure_many<T: FullposFloat>(
         stencil,
         log_p,
         bounds,
-        false,
-        None,
-        None,
+        Sl3dComadWeights::default(),
+        Sl3dApplyOptions::default(),
     )
 }
 
@@ -4199,6 +4648,93 @@ pub fn sl3d_interpolate_pressure_many_with_conservation<T: FullposFloat>(
     vetah: Option<&[f64]>,
     nlev_out: Option<usize>,
 ) -> Result<Vec<Vec<T>>> {
+    sl3d_interpolate_pressure_many_with_options(
+        fields,
+        grid,
+        levels,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        Sl3dComadWeights::default(),
+        Sl3dApplyOptions {
+            add: false,
+            two_dimensional: false,
+            conserve_vertical,
+            vetah,
+            nlev_out,
+        },
+    )
+}
+
+/// Zero-plan fused multi-variable 3D interpolation on fixed pressure levels with full CY50R1
+/// `LAITLIF` / `LAQMLIMITER` options, allocating fresh output buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_pressure_many_with_options<T: FullposFloat>(
+    fields: &[&[T]],
+    grid: &Sl3dHorizontalGrid,
+    levels: &[f64],
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    opts: Sl3dApplyOptions<'_>,
+) -> Result<Vec<Vec<T>>> {
+    if opts.add {
+        return Err(FullposError::InvalidArgument(
+            "add=True requires pre-existing output buffers via sl3d_interpolate_pressure_many_into_with_options"
+                .to_string(),
+        ));
+    }
+    let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    let (_, out_pts, _) = resolve_apply_plan(method, n_pts, opts)?;
+    let mut outs: Vec<Vec<T>> = (0..fields.len())
+        .map(|_| vec![T::zero(); out_pts])
+        .collect();
+    let mut out_slices: Vec<&mut [T]> = outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+    sl3d_interpolate_pressure_many_into_with_options(
+        fields,
+        grid,
+        levels,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        comad,
+        opts,
+        &mut out_slices,
+    )?;
+    Ok(outs)
+}
+
+/// Zero-plan fused multi-variable 3D interpolation on fixed pressure levels writing or
+/// accumulating (`add=True`) directly into `out_slices`.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_pressure_many_into_with_options<T: FullposFloat>(
+    fields: &[&[T]],
+    grid: &Sl3dHorizontalGrid,
+    levels: &[f64],
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    opts: Sl3dApplyOptions<'_>,
+    out_slices: &mut [&mut [T]],
+) -> Result<()> {
     let nlev = levels.len();
     let field_len = nlev * grid.npts_horiz;
     for (idx, &f) in fields.iter().enumerate() {
@@ -4212,30 +4748,41 @@ pub fn sl3d_interpolate_pressure_many_with_conservation<T: FullposFloat>(
             ));
         }
     }
-    let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
-    let cons = validate_conserve_vertical(method, n_pts, conserve_vertical, vetah, nlev_out)?;
-    let (vspec, spline) = prepare_pressure_spec::<T>(levels, log_p, method)?;
-    let mut outs: Vec<Vec<T>> = (0..fields.len()).map(|_| vec![T::zero(); n_pts]).collect();
-    if fields.is_empty() || n_pts == 0 {
-        return Ok(outs);
+    if out_slices.len() != fields.len() {
+        return Err(FullposError::dim_mismatch(
+            format!("{} output buffers", fields.len()),
+            format!("{} output buffers", out_slices.len()),
+        ));
     }
-    let mut out_slices: Vec<&mut [T]> = outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+    let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    validate_comad_weights(method, n_pts, comad)?;
+    let (start_pt, out_pts, cons) = resolve_apply_plan(method, n_pts, opts)?;
+    for slice in out_slices.iter() {
+        validate_out_slice_len(1, out_pts, slice.len())?;
+    }
+    let (vspec, spline) = prepare_pressure_spec::<T>(levels, log_p, method)?;
+    if fields.is_empty() || out_pts == 0 {
+        return Ok(());
+    }
     let cons_ref = cons.as_ref().map(|(nl, nc, zv)| (*nl, *nc, zv.as_slice()));
+    let eff_comad = slice_comad_weights(comad, start_pt, out_pts);
     interpolate_many_fused_into(
         fields,
-        &mut out_slices,
+        out_slices,
         grid,
         &vspec,
         spline.as_ref(),
-        target_lats_rad,
-        target_lons_rad,
-        target_levels,
+        &target_lats_rad[start_pt..start_pt + out_pts],
+        &target_lons_rad[start_pt..start_pt + out_pts],
+        &target_levels[start_pt..start_pt + out_pts],
         method,
         stencil,
         bounds,
+        eff_comad,
+        opts.add,
         cons_ref,
     );
-    Ok(outs)
+    Ok(())
 }
 
 /// 3D Semi-Lagrangian point interpolation on hybrid `(ak, bk, sp)` model levels.
@@ -4260,7 +4807,7 @@ pub fn sl3d_interpolate_hybrid<T: FullposFloat>(
     log_p: bool,
     bounds: Sl3dBounds,
 ) -> Result<Vec<T>> {
-    sl3d_interpolate_hybrid_with_conservation(
+    sl3d_interpolate_hybrid_with_options(
         data,
         nbatch,
         nlev,
@@ -4276,9 +4823,8 @@ pub fn sl3d_interpolate_hybrid<T: FullposFloat>(
         stencil,
         log_p,
         bounds,
-        false,
-        None,
-        None,
+        Sl3dComadWeights::default(),
+        Sl3dApplyOptions::default(),
     )
 }
 
@@ -4305,6 +4851,110 @@ pub fn sl3d_interpolate_hybrid_with_conservation<T: FullposFloat>(
     vetah: Option<&[f64]>,
     nlev_out: Option<usize>,
 ) -> Result<Vec<T>> {
+    sl3d_interpolate_hybrid_with_options(
+        data,
+        nbatch,
+        nlev,
+        grid,
+        ak,
+        bk,
+        sp,
+        sp_shared,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        Sl3dComadWeights::default(),
+        Sl3dApplyOptions {
+            add: false,
+            two_dimensional: false,
+            conserve_vertical,
+            vetah,
+            nlev_out,
+        },
+    )
+}
+
+/// 3D Semi-Lagrangian point interpolation on hybrid `(ak, bk, sp)` model levels with full CY50R1
+/// `LAITLIF` / `LAQMLIMITER` options, allocating a fresh output buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_hybrid_with_options<T: FullposFloat>(
+    data: &[T],
+    nbatch: usize,
+    nlev: usize,
+    grid: &Sl3dHorizontalGrid,
+    ak: &[f64],
+    bk: &[f64],
+    sp: &[T],
+    sp_shared: bool,
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    opts: Sl3dApplyOptions<'_>,
+) -> Result<Vec<T>> {
+    if opts.add {
+        return Err(FullposError::InvalidArgument(
+            "add=True requires a pre-existing output buffer via sl3d_interpolate_hybrid_into_with_options"
+                .to_string(),
+        ));
+    }
+    let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    let (_, out_pts, _) = resolve_apply_plan(method, n_pts, opts)?;
+    let mut out = vec![T::zero(); nbatch * out_pts];
+    sl3d_interpolate_hybrid_into_with_options(
+        data,
+        nbatch,
+        nlev,
+        grid,
+        ak,
+        bk,
+        sp,
+        sp_shared,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        comad,
+        opts,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// 3D Semi-Lagrangian point interpolation on hybrid `(ak, bk, sp)` model levels writing or
+/// accumulating (`add=True`) directly into caller-provided `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_hybrid_into_with_options<T: FullposFloat>(
+    data: &[T],
+    nbatch: usize,
+    nlev: usize,
+    grid: &Sl3dHorizontalGrid,
+    ak: &[f64],
+    bk: &[f64],
+    sp: &[T],
+    sp_shared: bool,
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    opts: Sl3dApplyOptions<'_>,
+    out: &mut [T],
+) -> Result<()> {
     let field_len = nlev * grid.npts_horiz;
     let expected = nbatch * field_len;
     if data.len() != expected {
@@ -4328,41 +4978,48 @@ pub fn sl3d_interpolate_hybrid_with_conservation<T: FullposFloat>(
         ));
     }
     let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
-    let cons = validate_conserve_vertical(method, n_pts, conserve_vertical, vetah, nlev_out)?;
-    if nbatch == 0 || n_pts == 0 {
+    validate_comad_weights(method, n_pts, comad)?;
+    let (start_pt, out_pts, cons) = resolve_apply_plan(method, n_pts, opts)?;
+    validate_out_slice_len(nbatch, out_pts, out.len())?;
+    if nbatch == 0 || out_pts == 0 {
         let _ = build_mid_hybrid_ab(ak, bk, nlev)?;
-        return Ok(vec![T::zero(); nbatch * n_pts]);
+        return Ok(());
     }
-    let mut out = vec![T::zero(); nbatch * n_pts];
     let cons_ref = cons.as_ref().map(|(nl, nc, zv)| (*nl, *nc, zv.as_slice()));
+    let eff_comad = slice_comad_weights(comad, start_pt, out_pts);
+    let q_lat = &target_lats_rad[start_pt..start_pt + out_pts];
+    let q_lon = &target_lons_rad[start_pt..start_pt + out_pts];
+    let q_lev = &target_levels[start_pt..start_pt + out_pts];
     if sp_shared {
         let (vspec, spline) =
             prepare_hybrid_spec(ak, bk, &sp[..grid.npts_horiz], grid, nlev, log_p, method)?;
         let fields: Vec<&[T]> = (0..nbatch)
             .map(|b| &data[b * field_len..(b + 1) * field_len])
             .collect();
-        let mut out_slices: Vec<&mut [T]> = out.chunks_mut(n_pts).collect();
+        let mut out_slices: Vec<&mut [T]> = out.chunks_mut(out_pts).collect();
         interpolate_many_fused_into(
             &fields,
             &mut out_slices,
             grid,
             &vspec,
             spline.as_ref(),
-            target_lats_rad,
-            target_lons_rad,
-            target_levels,
+            q_lat,
+            q_lon,
+            q_lev,
             method,
             stencil,
             bounds,
+            eff_comad,
+            opts.add,
             cons_ref,
         );
-        return Ok(out);
+        return Ok(());
     }
     for b in 0..nbatch {
         let field = &data[b * field_len..(b + 1) * field_len];
         let sp_b = &sp[b * grid.npts_horiz..(b + 1) * grid.npts_horiz];
         let (vspec, spline) = prepare_hybrid_spec(ak, bk, sp_b, grid, nlev, log_p, method)?;
-        let dst = &mut out[b * n_pts..(b + 1) * n_pts];
+        let dst = &mut out[b * out_pts..(b + 1) * out_pts];
         let mut out_slices = [dst];
         interpolate_many_fused_into(
             &[field],
@@ -4370,16 +5027,18 @@ pub fn sl3d_interpolate_hybrid_with_conservation<T: FullposFloat>(
             grid,
             &vspec,
             spline.as_ref(),
-            target_lats_rad,
-            target_lons_rad,
-            target_levels,
+            q_lat,
+            q_lon,
+            q_lev,
             method,
             stencil,
             bounds,
+            eff_comad,
+            opts.add,
             cons_ref,
         );
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Zero-plan fused multi-variable 3D interpolation on hybrid `(ak, bk, sp)` model levels.
@@ -4402,7 +5061,7 @@ pub fn sl3d_interpolate_hybrid_many<T: FullposFloat>(
     log_p: bool,
     bounds: Sl3dBounds,
 ) -> Result<Vec<Vec<T>>> {
-    sl3d_interpolate_hybrid_many_with_conservation(
+    sl3d_interpolate_hybrid_many_with_options(
         fields,
         nlev,
         grid,
@@ -4416,9 +5075,8 @@ pub fn sl3d_interpolate_hybrid_many<T: FullposFloat>(
         stencil,
         log_p,
         bounds,
-        false,
-        None,
-        None,
+        Sl3dComadWeights::default(),
+        Sl3dApplyOptions::default(),
     )
 }
 
@@ -4443,6 +5101,105 @@ pub fn sl3d_interpolate_hybrid_many_with_conservation<T: FullposFloat>(
     vetah: Option<&[f64]>,
     nlev_out: Option<usize>,
 ) -> Result<Vec<Vec<T>>> {
+    sl3d_interpolate_hybrid_many_with_options(
+        fields,
+        nlev,
+        grid,
+        ak,
+        bk,
+        sp,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        Sl3dComadWeights::default(),
+        Sl3dApplyOptions {
+            add: false,
+            two_dimensional: false,
+            conserve_vertical,
+            vetah,
+            nlev_out,
+        },
+    )
+}
+
+/// Zero-plan fused multi-variable 3D interpolation on hybrid `(ak, bk, sp)` model levels with full
+/// CY50R1 `LAITLIF` / `LAQMLIMITER` options, allocating fresh output buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_hybrid_many_with_options<T: FullposFloat>(
+    fields: &[&[T]],
+    nlev: usize,
+    grid: &Sl3dHorizontalGrid,
+    ak: &[f64],
+    bk: &[f64],
+    sp: &[T],
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    opts: Sl3dApplyOptions<'_>,
+) -> Result<Vec<Vec<T>>> {
+    if opts.add {
+        return Err(FullposError::InvalidArgument(
+            "add=True requires pre-existing output buffers via sl3d_interpolate_hybrid_many_into_with_options"
+                .to_string(),
+        ));
+    }
+    let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    let (_, out_pts, _) = resolve_apply_plan(method, n_pts, opts)?;
+    let mut outs: Vec<Vec<T>> = (0..fields.len())
+        .map(|_| vec![T::zero(); out_pts])
+        .collect();
+    let mut out_slices: Vec<&mut [T]> = outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+    sl3d_interpolate_hybrid_many_into_with_options(
+        fields,
+        nlev,
+        grid,
+        ak,
+        bk,
+        sp,
+        target_lats_rad,
+        target_lons_rad,
+        target_levels,
+        method,
+        stencil,
+        log_p,
+        bounds,
+        comad,
+        opts,
+        &mut out_slices,
+    )?;
+    Ok(outs)
+}
+
+/// Zero-plan fused multi-variable 3D interpolation on hybrid `(ak, bk, sp)` model levels writing
+/// or accumulating (`add=True`) directly into `out_slices`.
+#[allow(clippy::too_many_arguments)]
+pub fn sl3d_interpolate_hybrid_many_into_with_options<T: FullposFloat>(
+    fields: &[&[T]],
+    nlev: usize,
+    grid: &Sl3dHorizontalGrid,
+    ak: &[f64],
+    bk: &[f64],
+    sp: &[T],
+    target_lats_rad: &[f64],
+    target_lons_rad: &[f64],
+    target_levels: &[f64],
+    method: Sl3dMethod,
+    stencil: Sl3dStencil,
+    log_p: bool,
+    bounds: Sl3dBounds,
+    comad: Sl3dComadWeights<'_>,
+    opts: Sl3dApplyOptions<'_>,
+    out_slices: &mut [&mut [T]],
+) -> Result<()> {
     let field_len = nlev * grid.npts_horiz;
     for (idx, &f) in fields.iter().enumerate() {
         if f.len() != field_len {
@@ -4455,30 +5212,41 @@ pub fn sl3d_interpolate_hybrid_many_with_conservation<T: FullposFloat>(
             ));
         }
     }
-    let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
-    let cons = validate_conserve_vertical(method, n_pts, conserve_vertical, vetah, nlev_out)?;
-    let (vspec, spline) = prepare_hybrid_spec(ak, bk, sp, grid, nlev, log_p, method)?;
-    let mut outs: Vec<Vec<T>> = (0..fields.len()).map(|_| vec![T::zero(); n_pts]).collect();
-    if fields.is_empty() || n_pts == 0 {
-        return Ok(outs);
+    if out_slices.len() != fields.len() {
+        return Err(FullposError::dim_mismatch(
+            format!("{} output buffers", fields.len()),
+            format!("{} output buffers", out_slices.len()),
+        ));
     }
-    let mut out_slices: Vec<&mut [T]> = outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+    let n_pts = validate_query_coords(target_lats_rad, target_lons_rad, target_levels)?;
+    validate_comad_weights(method, n_pts, comad)?;
+    let (start_pt, out_pts, cons) = resolve_apply_plan(method, n_pts, opts)?;
+    for slice in out_slices.iter() {
+        validate_out_slice_len(1, out_pts, slice.len())?;
+    }
+    let (vspec, spline) = prepare_hybrid_spec(ak, bk, sp, grid, nlev, log_p, method)?;
+    if fields.is_empty() || out_pts == 0 {
+        return Ok(());
+    }
     let cons_ref = cons.as_ref().map(|(nl, nc, zv)| (*nl, *nc, zv.as_slice()));
+    let eff_comad = slice_comad_weights(comad, start_pt, out_pts);
     interpolate_many_fused_into(
         fields,
-        &mut out_slices,
+        out_slices,
         grid,
         &vspec,
         spline.as_ref(),
-        target_lats_rad,
-        target_lons_rad,
-        target_levels,
+        &target_lats_rad[start_pt..start_pt + out_pts],
+        &target_lons_rad[start_pt..start_pt + out_pts],
+        &target_levels[start_pt..start_pt + out_pts],
         method,
         stencil,
         bounds,
+        eff_comad,
+        opts.add,
         cons_ref,
     );
-    Ok(outs)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5108,6 +5876,430 @@ mod tests {
             true,
             Some(&[0.0, 0.5, 1.0]), // len 3 != nlev_out + 1
             Some(nlev_out),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn laitlif_comad_add_and_two_dimensional_parity() {
+        let (method, stencil) = Sl3dMethod::parse_with_default_stencil("laitlif").unwrap();
+        assert_eq!(method, Sl3dMethod::Linear);
+        assert_eq!(stencil, Sl3dStencil::Compact);
+
+        let nlev = 4_usize;
+        let nlat = 8_usize;
+        let nlon = 16_usize;
+        let (grid, lats, lons) = regular_ll_grid(nlat, nlon);
+        let levels = vec![200.0, 400.0, 600.0, 800.0];
+        let mut data = Vec::with_capacity(nlev * grid.npts_horiz);
+        for &p in &levels {
+            for &lat in &lats {
+                for &lon in &lons {
+                    data.push(
+                        250.0
+                            + 12.0 * (2.0 * lat).sin()
+                            + 7.0 * (3.0 * lon).cos()
+                            + 0.03 * p
+                            + 1.0e-4 * (p - 400.0).powi(2),
+                    );
+                }
+            }
+        }
+
+        // Un-COMAD vs COMAD(horiz+vert): compute exact trilinear reference by inverting
+        // the affine weight formula when departure cell brackets match.
+        let qlat = vec![0.12, -0.25, 0.31, -0.14];
+        let qlon = vec![1.10, 2.75, 4.20, 5.15];
+        let qlev = vec![330.0, 540.0, 460.0, 710.0];
+        let stddis_u = vec![0.80, 1.25, 0.90, 1.10];
+        let stddis_v = vec![0.75, 1.20, 0.85, 1.15];
+        let stddis_w = vec![0.70, 1.30, 0.95, 0.80];
+
+        // 1) comad=false ignores stddis_* and matches default Linear
+        let baseline = sl3d_interpolate_pressure(
+            &data,
+            1,
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+        )
+        .unwrap();
+        let comad_off = sl3d_interpolate_pressure_with_options(
+            &data,
+            1,
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            Sl3dComadWeights {
+                enabled: false,
+                horiz: true,
+                vert: true,
+                stddis_u: Some(&stddis_u),
+                stddis_v: Some(&stddis_v),
+                stddis_w: Some(&stddis_w),
+            },
+            Sl3dApplyOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(baseline, comad_off);
+
+        // 2) Full COMAD parity against explicit CY50R1 LASCAW weight scaling:
+        //    w_mad = 0.5 + (w - 0.5) * stddis
+        let comad_full = Sl3dComadWeights {
+            enabled: true,
+            horiz: true,
+            vert: true,
+            stddis_u: Some(&stddis_u),
+            stddis_v: Some(&stddis_v),
+            stddis_w: Some(&stddis_w),
+        };
+        let out_comad = sl3d_interpolate_pressure_with_options(
+            &data,
+            1,
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            comad_full,
+            Sl3dApplyOptions::default(),
+        )
+        .unwrap();
+
+        let plan_base = Sl3dPlan::from_pressure(
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+        )
+        .unwrap();
+        let plan_comad = Sl3dPlan::from_pressure_with_comad(
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            comad_full,
+        )
+        .unwrap();
+        let out_plan_comad = plan_comad
+            .apply_batch_with_options(&data, 1, Sl3dApplyOptions::default())
+            .unwrap();
+        for i in 0..4 {
+            assert!((out_comad[i] - out_plan_comad[i]).abs() < 1.0e-13);
+            assert!((out_comad[i] - baseline[i]).abs() > 1.0e-5);
+        }
+
+        // Verify exact formula by checking weight transform on an explicit point stencil
+        let (Sl3dPlanStorage::Linear(base_pts), Sl3dPlanStorage::Linear(mad_pts)) =
+            (&plan_base.storage, &plan_comad.storage)
+        else {
+            panic!("expected Sl3dPlanStorage::Linear");
+        };
+        let bs = &base_pts[0];
+        let ms = &mad_pts[0];
+        assert_eq!(bs.k1, ms.k1);
+        assert_eq!(bs.k2, ms.k2);
+        assert_eq!(bs.h4, ms.h4);
+        assert!((ms.pdlat - (bs.pdlat * stddis_v[0] + 0.5 * (1.0 - stddis_v[0]))).abs() < 1.0e-14);
+        assert!((ms.d1 - (bs.d1 * stddis_u[0] + 0.5 * (1.0 - stddis_u[0]))).abs() < 1.0e-14);
+        assert!((ms.d2 - (bs.d2 * stddis_u[0] + 0.5 * (1.0 - stddis_u[0]))).abs() < 1.0e-14);
+        assert!((ms.pdver - (0.5 + (bs.pdver - 0.5) * stddis_w[0])).abs() < 1.0e-14);
+
+        // 3) Scalar broadcast stddis + horiz/vert switches + hybrid parity + f32
+        let ak = vec![200.0, 200.0, 400.0, 600.0, 800.0];
+        let bk = vec![0.0; nlev + 1];
+        let sp = vec![101325.0_f64; grid.npts_horiz];
+        let p_mid: Vec<f64> = (0..nlev).map(|k| 0.5 * (ak[k] + ak[k + 1])).collect();
+        let mut data_hyb = Vec::with_capacity(data.len());
+        for &p in &p_mid {
+            for &lat in &lats {
+                for &lon in &lons {
+                    data_hyb.push(
+                        250.0 + 12.0 * (2.0 * lat).sin() + 7.0 * (3.0 * lon).cos() + 0.03 * p,
+                    );
+                }
+            }
+        }
+        let comad_scalar = Sl3dComadWeights {
+            enabled: true,
+            horiz: true,
+            vert: false,
+            stddis_u: Some(&[0.85]),
+            stddis_v: Some(&[1.15]),
+            stddis_w: Some(&[0.25]), // ignored because vert=false
+        };
+        let out_p_scalar = sl3d_interpolate_pressure_with_options(
+            &data_hyb,
+            1,
+            &grid,
+            &p_mid,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            comad_scalar,
+            Sl3dApplyOptions::default(),
+        )
+        .unwrap();
+        let out_h_scalar = sl3d_interpolate_hybrid_with_options(
+            &data_hyb,
+            1,
+            nlev,
+            &grid,
+            &ak,
+            &bk,
+            &sp,
+            true,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            comad_scalar,
+            Sl3dApplyOptions::default(),
+        )
+        .unwrap();
+        for i in 0..4 {
+            assert!((out_p_scalar[i] - out_h_scalar[i]).abs() < 1.0e-12);
+        }
+
+        let data_f32: Vec<f32> = data.iter().map(|&v| v as f32).collect();
+        let out_f32 = sl3d_interpolate_pressure_with_options(
+            &data_f32,
+            1,
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            comad_full,
+            Sl3dApplyOptions::default(),
+        )
+        .unwrap();
+        for i in 0..4 {
+            assert!(((out_f32[i] as f64) - out_comad[i]).abs() < 1.0e-4);
+        }
+
+        // Non-finite stddis propagates NaN gracefully
+        let nan_comad = sl3d_interpolate_pressure_with_options(
+            &data,
+            1,
+            &grid,
+            &levels,
+            &qlat[..1],
+            &qlon[..1],
+            &qlev[..1],
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            Sl3dComadWeights {
+                enabled: true,
+                horiz: true,
+                vert: true,
+                stddis_u: Some(&[f64::NAN]),
+                stddis_v: None,
+                stddis_w: None,
+            },
+            Sl3dApplyOptions::default(),
+        )
+        .unwrap();
+        assert!(nan_comad[0].is_nan());
+
+        // 4) LDADD (add=true) accumulates onto pre-existing buffer (including many + conserve_vertical)
+        let mut acc_buf = vec![10.0, -5.0, 2.5, 1.0];
+        let opts_add = Sl3dApplyOptions {
+            add: true,
+            ..Default::default()
+        };
+        sl3d_interpolate_pressure_into_with_options(
+            &data,
+            1,
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            comad_full,
+            opts_add,
+            &mut acc_buf,
+        )
+        .unwrap();
+        let expected_seed = [10.0, -5.0, 2.5, 1.0];
+        for i in 0..4 {
+            assert!((acc_buf[i] - (expected_seed[i] + out_comad[i])).abs() < 1.0e-12);
+        }
+
+        // Many hybrid with add=true
+        let sp_f32 = vec![101325.0_f32; grid.npts_horiz];
+        let data_hyb_f32: Vec<f32> = data_hyb.iter().map(|&v| v as f32).collect();
+        let mut out_m0 = vec![1.0_f32; 4];
+        let mut out_m1 = vec![-2.0_f32; 4];
+        let mut out_slices: [&mut [f32]; 2] = [&mut out_m0, &mut out_m1];
+        sl3d_interpolate_hybrid_many_into_with_options(
+            &[&data_hyb_f32, &data_hyb_f32],
+            nlev,
+            &grid,
+            &ak,
+            &bk,
+            &sp_f32,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            comad_scalar,
+            opts_add,
+            &mut out_slices,
+        )
+        .unwrap();
+        for i in 0..4 {
+            assert!((out_m0[i] as f64 - (1.0 + out_h_scalar[i])).abs() < 1.0e-4);
+            assert!((out_m1[i] as f64 - (-2.0 + out_h_scalar[i])).abs() < 1.0e-4);
+        }
+
+        // 5) LD2D (two_dimensional=true): slices lowest target vertical level (nlev_out - 1)
+        //    Layout: (nlev_out=2, ncol=2) -> points [2..4]
+        let opts_2d_add = Sl3dApplyOptions {
+            add: true,
+            two_dimensional: true,
+            conserve_vertical: false,
+            vetah: None,
+            nlev_out: Some(2),
+        };
+        let mut out_2d = vec![3.0, -4.0];
+        plan_comad
+            .apply_batch_into_with_options(&data, 1, &mut out_2d, opts_2d_add)
+            .unwrap();
+        assert!((out_2d[0] - (3.0 + out_comad[2])).abs() < 1.0e-12);
+        assert!((out_2d[1] - (-4.0 + out_comad[3])).abs() < 1.0e-12);
+
+        // Single-level source surface field (nlev=1) with two_dimensional=true
+        let surf_data = &data[..grid.npts_horiz];
+        let out_surf_2d = sl3d_interpolate_pressure_with_options(
+            surf_data,
+            1,
+            &grid,
+            &[1000.0],
+            &qlat,
+            &qlon,
+            &[1000.0; 4],
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            Sl3dComadWeights {
+                enabled: true,
+                horiz: true,
+                vert: true,
+                stddis_u: Some(&stddis_u),
+                stddis_v: Some(&stddis_v),
+                stddis_w: Some(&stddis_w),
+            },
+            Sl3dApplyOptions {
+                two_dimensional: true,
+                nlev_out: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out_surf_2d.len(), 2);
+
+        // Validation guards
+        // - COMAD enabled on non-linear method must fail
+        assert!(sl3d_interpolate_pressure_with_options(
+            &data,
+            1,
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Cubic,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+            comad_full,
+            Sl3dApplyOptions::default(),
+        )
+        .is_err());
+        // - add=true without out buffer fails
+        assert!(sl3d_interpolate_pressure_with_options(
+            &data,
+            1,
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::Linear,
+            Sl3dStencil::Compact,
+            false,
+            Sl3dBounds::Clamp,
+            comad_full,
+            opts_add,
+        )
+        .is_err());
+        // - two_dimensional + conserve_vertical rejected
+        assert!(sl3d_interpolate_pressure_with_options(
+            &data,
+            1,
+            &grid,
+            &levels,
+            &qlat,
+            &qlon,
+            &qlev,
+            Sl3dMethod::CubicQm,
+            Sl3dStencil::Full,
+            false,
+            Sl3dBounds::Clamp,
+            Sl3dComadWeights::default(),
+            Sl3dApplyOptions {
+                two_dimensional: true,
+                conserve_vertical: true,
+                ..Default::default()
+            },
         )
         .is_err());
     }

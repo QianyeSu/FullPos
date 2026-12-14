@@ -86,7 +86,11 @@ fn cpledn(kn: usize, kodd: usize, pfn: &[f64], px: f64, kflag: u8, pxn_in: f64) 
             ik += 1;
             jn += 2;
         }
-        let zdlmod = -zdlk / zdlldn;
+        let zdlmod = if zdlldn == 0.0_f64 || !zdlldn.is_finite() {
+            f64::NAN
+        } else {
+            -zdlk / zdlldn
+        };
         let zdlxn = zdlx + zdlmod;
         (0.0_f64, zdlxn, zdlmod)
     } else {
@@ -98,7 +102,11 @@ fn cpledn(kn: usize, kodd: usize, pfn: &[f64], px: f64, kflag: u8, pxn_in: f64) 
             ik += 1;
             jn += 2;
         }
-        let pw = ((2 * kn + 1) as f64) / (zdlldn * zdlldn);
+        let pw = if zdlldn == 0.0_f64 || !zdlldn.is_finite() {
+            f64::NAN
+        } else {
+            ((2 * kn + 1) as f64) / (zdlldn * zdlldn)
+        };
         (pw, pxn_in, 0.0_f64)
     }
 }
@@ -120,6 +128,12 @@ fn gawl(pfn: &[f64], colat_init: f64, kn: usize) -> Result<(f64, f64)> {
 
     for _jter in 1..=(ITEMAX + 1) {
         let (w_new, xn_new, pmod) = cpledn(kn, iodd, pfn, zx, iflag, zxn);
+        if !xn_new.is_finite()
+            || (iflag == 0 && !pmod.is_finite())
+            || (iflag == 1 && !w_new.is_finite())
+        {
+            break;
+        }
         zx = xn_new;
         zxn = xn_new;
         if iflag == 1 {
@@ -248,4 +262,67 @@ pub fn sugaw(nlat: usize) -> Result<GaussianQuadrature> {
 /// Convenience wrapper around [`sugaw`]; rejects `nlat == 0`.
 pub fn gaussian_latitudes_ecmwf(nlat: usize) -> Result<Vec<f64>> {
     Ok(sugaw(nlat)?.latitudes_deg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sugaw_odd_even_and_high_resolution_quadrature_invariants() {
+        assert!(sugaw(0).is_err());
+        assert!(gaussian_latitudes_ecmwf(0).is_err());
+
+        // nlat == 1 (equatorial single ring)
+        let q1 = sugaw(1).unwrap();
+        assert_eq!(q1.mu, vec![0.0_f64]);
+        assert!((q1.weights[0] - 1.0_f64).abs() < 1.0e-15);
+        assert!((q1.cos_lat[0] - 1.0_f64).abs() < 1.0e-15);
+
+        // Odd and even Gaussian latitude counts (including nlat=3, 5, ..., and large TCo639 nlat=1280)
+        for &nlat in &[2_usize, 3, 5, 16, 64, 1280] {
+            let q = sugaw(nlat).unwrap();
+            assert_eq!(q.mu.len(), nlat);
+            assert_eq!(q.weights.len(), nlat);
+            assert!(q.mu.iter().all(|v| v.is_finite()));
+            assert!(q.weights.iter().all(|v| v.is_finite() && *v > 0.0));
+            assert!(q.racthe.iter().all(|v| v.is_finite() && *v > 0.0));
+
+            let sum_w: f64 = q.weights.iter().sum();
+            assert!(
+                (sum_w - 1.0_f64).abs() < 1.0e-13,
+                "nlat={nlat}: weight sum={sum_w}"
+            );
+            if nlat % 2 == 1 {
+                let mid = nlat / 2;
+                assert_eq!(q.mu[mid], 0.0_f64);
+            }
+            for j in 0..(nlat / 2) {
+                let sym = nlat - 1 - j;
+                assert_eq!(q.mu[sym], -q.mu[j]);
+                assert_eq!(q.weights[sym], q.weights[j]);
+            }
+            if nlat >= 4 {
+                // Exact integration of P_2^0(mu)^2 -> 0.5 * int (1.5*mu^2 - 0.5)^2 * 5 dmu = 1
+                let norm2: f64 =
+                    q.mu.iter()
+                        .zip(&q.weights)
+                        .map(|(&m, &w)| {
+                            let p2 = 5.0_f64.sqrt() * (1.5_f64 * m * m - 0.5_f64);
+                            p2 * p2 * w
+                        })
+                        .sum();
+                assert!(
+                    (norm2 - 1.0_f64).abs() < 1.0e-13,
+                    "nlat={nlat}: norm2={norm2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gawl_rejects_degenerate_zero_derivative_without_nan_leak() {
+        let zero_pfn = vec![0.0_f64; 4];
+        assert!(gawl(&zero_pfn, 0.5_f64, 4).is_err());
+    }
 }

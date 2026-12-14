@@ -94,6 +94,12 @@ class Sl3dPlan:
         log_p: bool = False,
         bounds: str = "clamp",
         stencil: str | None = None,
+        comad: bool = False,
+        comad_horiz: bool = True,
+        comad_vert: bool = True,
+        stddis_u: Any | None = None,
+        stddis_v: Any | None = None,
+        stddis_w: Any | None = None,
     ) -> Sl3dPlan: ...
     @staticmethod
     def from_hybrid(
@@ -112,6 +118,12 @@ class Sl3dPlan:
         log_p: bool = False,
         bounds: str = "clamp",
         stencil: str | None = None,
+        comad: bool = False,
+        comad_horiz: bool = True,
+        comad_vert: bool = True,
+        stddis_u: Any | None = None,
+        stddis_v: Any | None = None,
+        stddis_w: Any | None = None,
     ) -> Sl3dPlan: ...
     def apply(
         self,
@@ -120,6 +132,9 @@ class Sl3dPlan:
         conserve_vertical: bool = False,
         vetah: Any | None = None,
         nlev_out: int | None = None,
+        out: Any | None = None,
+        add: bool = False,
+        two_dimensional: bool = False,
     ) -> NDArray[Any]: ...
 
 # --- area.rs ---
@@ -651,6 +666,32 @@ def diagnose_surface_achmt(
     default_p_surf: float = 101325.0,
     water_only: bool = False,
 ) -> dict[str, Any]: ...
+def diagnose_sim_ref_max(
+    reflectivity: Any,
+    geopotential: Any,
+    orography: Any | None = None,
+    max_height_m: float = 3000.0,
+    gravity: float = 9.80665,
+    geopotential_is_geopotential: bool = True,
+    orography_is_geopotential: bool = True,
+    clip_non_negative: bool = True,
+    min_val: float = 0.0,
+    axis: int = -1,
+) -> NDArray[Any]: ...
+def diagnose_simulated_reflectivity(
+    temperature: Any,
+    pressure: Any,
+    specific_humidity: Any | None = None,
+    cloud_liquid: Any | None = None,
+    rain: Any | None = None,
+    cloud_ice: Any | None = None,
+    snow: Any | None = None,
+    graupel: Any | None = None,
+    r_moist: Any | None = None,
+    compute_mmh: bool = True,
+    compute_dbz: bool = True,
+    config: Mapping[str, float] | None = None,
+) -> dict[str, Any]: ...
 def rotate_vector_field(
     u: Any,
     v: Any,
@@ -1162,6 +1203,8 @@ def lam_extend_ezone(
     ex: int | None = None,
     method: str = "boyd",
     boyd_scale: float | None = None,
+    seam_width: int | None = None,
+    seam_mix_scale: float | None = None,
     fft_friendly: bool = False,
 ) -> NDArray[Any]: ...
 def lam_crop_ci_domain(
@@ -3908,6 +3951,15 @@ def sl3d_interpolate_pressure(
     conserve_vertical: bool = False,
     vetah: Any | None = None,
     nlev_out: int | None = None,
+    comad: bool = False,
+    comad_horiz: bool = True,
+    comad_vert: bool = True,
+    stddis_u: Any | None = None,
+    stddis_v: Any | None = None,
+    stddis_w: Any | None = None,
+    out: Any | None = None,
+    add: bool = False,
+    two_dimensional: bool = False,
 ) -> NDArray[Any]: ...
 def sl3d_interpolate_pressure_many(
     fields: Sequence[Any],
@@ -3927,6 +3979,15 @@ def sl3d_interpolate_pressure_many(
     conserve_vertical: bool = False,
     vetah: Any | None = None,
     nlev_out: int | None = None,
+    comad: bool = False,
+    comad_horiz: bool = True,
+    comad_vert: bool = True,
+    stddis_u: Any | None = None,
+    stddis_v: Any | None = None,
+    stddis_w: Any | None = None,
+    out: Sequence[Any] | None = None,
+    add: bool = False,
+    two_dimensional: bool = False,
 ) -> list[NDArray[Any]]: ...
 def sl3d_interpolate_hybrid_many(
     fields: Sequence[Any],
@@ -3948,6 +4009,15 @@ def sl3d_interpolate_hybrid_many(
     conserve_vertical: bool = False,
     vetah: Any | None = None,
     nlev_out: int | None = None,
+    comad: bool = False,
+    comad_horiz: bool = True,
+    comad_vert: bool = True,
+    stddis_u: Any | None = None,
+    stddis_v: Any | None = None,
+    stddis_w: Any | None = None,
+    out: Sequence[Any] | None = None,
+    add: bool = False,
+    two_dimensional: bool = False,
 ) -> list[NDArray[Any]]: ...
 def sl3d_interpolate_hybrid(
     data: Any,
@@ -3969,6 +4039,15 @@ def sl3d_interpolate_hybrid(
     conserve_vertical: bool = False,
     vetah: Any | None = None,
     nlev_out: int | None = None,
+    comad: bool = False,
+    comad_horiz: bool = True,
+    comad_vert: bool = True,
+    stddis_u: Any | None = None,
+    stddis_v: Any | None = None,
+    stddis_w: Any | None = None,
+    out: Any | None = None,
+    add: bool = False,
+    two_dimensional: bool = False,
 ) -> NDArray[Any]: ...
 
 # --- spectral.rs ---
@@ -5869,3 +5948,46 @@ def gpmasscor_surface_pressure(
     mode: str | int | None = "weighted",
     constants: MassCorrectionConstants | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
+
+# --- vfe.rs ---
+class VfeConfig:
+    def __init__(
+        self,
+        *,
+        default_pcorr: float | None = None,
+        apply_pcorr: bool | None = None,
+        pinte_row: int | None = None,
+        validate_inputs: bool | None = None,
+    ) -> None: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> VfeConfig: ...
+    @property
+    def default_pcorr(self) -> float: ...
+    @property
+    def apply_pcorr(self) -> bool: ...
+    @property
+    def pinte_row(self) -> int | None: ...
+    @property
+    def validate_inputs(self) -> bool: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def overrides(self) -> dict[str, Any]: ...
+    def replace(self, **kwargs: Any) -> VfeConfig: ...
+
+def vfe_verderfe(
+    deta_ratio: Any,
+    delph: Any,
+    rdelpf: Any,
+    pin: Any,
+    *,
+    pcorr: Any | None = None,
+    config: VfeConfig | Mapping[str, Any] | None = None,
+) -> NDArray[Any]: ...
+
+def vfe_verints(
+    pinte: Any,
+    pin: Any,
+    *,
+    config: VfeConfig | Mapping[str, Any] | None = None,
+) -> NDArray[Any]: ...

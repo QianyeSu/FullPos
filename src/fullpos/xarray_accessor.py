@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     import xarray as xr
 
     from ._vertical.constants import ThermodynamicConstantsLike
+    from ._vertical.vfe import VfeConfigLike
     from .interpolation.zarr_io import StreamRegridPlan, WorkerPoolPlan
 
 _ObjT = TypeVar("_ObjT", bound="xr.DataArray | xr.Dataset")
@@ -98,6 +99,52 @@ def _budget_and_threads_ctx(
         else nullcontext()
     )
     return budget_ctx, thread_ctx
+
+
+def _sl3d_extra_kwargs(
+    *,
+    conserve_vertical: bool,
+    vetah: Any,
+    comad: bool,
+    comad_horiz: bool,
+    comad_vert: bool,
+    stddis_u: Any,
+    stddis_v: Any,
+    stddis_w: Any,
+    add: bool,
+    out: Any,
+    two_dimensional: bool,
+    budget: Any,
+    policy: Any,
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    if conserve_vertical:
+        extra["conserve_vertical"] = True
+    if vetah is not None:
+        extra["vetah"] = vetah
+    if comad:
+        extra["comad"] = True
+    if not comad_horiz:
+        extra["comad_horiz"] = False
+    if not comad_vert:
+        extra["comad_vert"] = False
+    if stddis_u is not None:
+        extra["stddis_u"] = stddis_u
+    if stddis_v is not None:
+        extra["stddis_v"] = stddis_v
+    if stddis_w is not None:
+        extra["stddis_w"] = stddis_w
+    if add:
+        extra["add"] = True
+    if out is not None:
+        extra["out"] = out
+    if two_dimensional:
+        extra["two_dimensional"] = True
+    if budget is not None:
+        extra["budget"] = budget
+    if policy is not None:
+        extra["policy"] = policy
+    return extra
 
 
 def _call_op(
@@ -713,6 +760,134 @@ class _FullposAccessorBase(Generic[_ObjT]):
     def _call_mass_corr(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
         return _call_op(".mass_correction", op_name, *args, **kwargs)
 
+    def clip_physical_fields(
+        self,
+        field_kind: str | None = None,
+        *,
+        lsm: Any = None,
+        surface_temperature: Any = None,
+        min_val: float | None = None,
+        max_val: float | None = None,
+        sea_val: float | None = None,
+        threshold: float | None = None,
+        field_kinds: dict[str, str] | None = None,
+        chunk_size: Any = "auto",
+        budget: Any = None,
+        policy: Any = None,
+        max_mem: int | float | str | None = None,
+        num_threads: int | None = None,
+    ) -> _ObjT:
+        """Apply physical bounds & land/sea clipping via :func:`fullpos.clip_physical_fields`."""
+        return _call_op(
+            ".surface",
+            "clip_physical_fields",
+            self._obj,
+            field_kind=field_kind,
+            lsm=lsm,
+            surface_temperature=surface_temperature,
+            min_val=min_val,
+            max_val=max_val,
+            sea_val=sea_val,
+            threshold=threshold,
+            field_kinds=field_kinds,
+            chunk_size=chunk_size,
+            forward_chunk_size=True,
+            budget=budget,
+            policy=policy,
+            max_mem=max_mem,
+            num_threads=num_threads,
+        )
+
+    def diagnose_sim_ref_max(
+        self,
+        *,
+        geopotential: Any = None,
+        orography: Any = None,
+        max_height_m: float | None = None,
+        gravity: float | None = None,
+        geopotential_is_geopotential: bool | None = None,
+        orography_is_geopotential: bool | None = None,
+        clip_non_negative: bool | None = None,
+        min_val: float | None = None,
+        config: Any = None,
+        axis: int = -1,
+        vertical_dim: str | None = None,
+        keep_attrs: bool = True,
+        chunk_size: Any = "auto",
+        budget: Any = None,
+        policy: Any = None,
+        max_mem: int | float | str | None = None,
+        num_threads: int | None = None,
+    ) -> xr.DataArray:
+        """Diagnose simulated max radar reflectivity via :func:`fullpos.diagnose_sim_ref_max`."""
+        return _call_op(
+            ".surface",
+            "diagnose_sim_ref_max",
+            self._obj,
+            geopotential=geopotential,
+            orography=orography,
+            max_height_m=max_height_m,
+            gravity=gravity,
+            geopotential_is_geopotential=geopotential_is_geopotential,
+            orography_is_geopotential=orography_is_geopotential,
+            clip_non_negative=clip_non_negative,
+            min_val=min_val,
+            config=config,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            forward_chunk_size=True,
+            budget=budget,
+            policy=policy,
+            max_mem=max_mem,
+            num_threads=num_threads,
+        )
+
+    def diagnose_simulated_reflectivity(
+        self,
+        pressure: Any = None,
+        *,
+        specific_humidity: Any = None,
+        cloud_liquid: Any = None,
+        rain: Any = None,
+        cloud_ice: Any = None,
+        snow: Any = None,
+        graupel: Any = None,
+        r_moist: Any = None,
+        units: str = "both",
+        config: Any = None,
+        keep_attrs: bool = True,
+        chunk_size: Any = "auto",
+        budget: Any = None,
+        policy: Any = None,
+        max_mem: int | float | str | None = None,
+        num_threads: int | None = None,
+    ) -> Any:
+        """Diagnose 3D simulated radar reflectivity via :func:`fullpos.diagnose_simulated_reflectivity`."""
+        return _call_op(
+            ".surface",
+            "diagnose_simulated_reflectivity",
+            self._obj,
+            pressure=pressure,
+            specific_humidity=specific_humidity,
+            cloud_liquid=cloud_liquid,
+            rain=rain,
+            cloud_ice=cloud_ice,
+            snow=snow,
+            graupel=graupel,
+            r_moist=r_moist,
+            units=units,
+            config=config,
+            keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            forward_chunk_size=True,
+            budget=budget,
+            policy=policy,
+            max_mem=max_mem,
+            num_threads=num_threads,
+        )
+
     def plan_worker_pool(
         self, task_count: int | None = None, *, level_dim: str | None = None,
         per_worker_base_bytes: int = 0, extra_private_bytes: int = 0,
@@ -1077,7 +1252,7 @@ class FullposDataArrayAccessor(
         )
 
     def interpolate_3d_points(
-        self, lat: Any, lon: Any, level: Any, *, source_grid: Any = None,
+        self, lat: Any, lon: Any, level: Any = None, *, source_grid: Any = None,
         levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
@@ -1086,7 +1261,11 @@ class FullposDataArrayAccessor(
         hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
-        keep_attrs: bool = True,
+        keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
+        comad: bool = False, comad_horiz: bool = True, comad_vert: bool = True,
+        stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
+        add: bool = False, out: Any = None, two_dimensional: bool = False,
+        budget: Any = None, policy: Any = None,
     ) -> xr.DataArray:
         """Interpolate 3D/4D fields at ``(lat, lon, level)`` via :func:`fullpos.interpolate_3d_points`."""
         return _call_op(
@@ -1098,10 +1277,17 @@ class FullposDataArrayAccessor(
             hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
             chunks=chunks, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads, keep_attrs=keep_attrs,
+            extra_kwargs=_sl3d_extra_kwargs(
+                conserve_vertical=conserve_vertical, vetah=vetah, comad=comad,
+                comad_horiz=comad_horiz, comad_vert=comad_vert,
+                stddis_u=stddis_u, stddis_v=stddis_v, stddis_w=stddis_w,
+                add=add, out=out, two_dimensional=two_dimensional,
+                budget=budget, policy=policy,
+            ),
         )
 
     def sample_trajectories(
-        self, lats: Any, lons: Any, levels: Any, *, source_grid: Any = None,
+        self, lats: Any, lons: Any, levels: Any = None, *, source_grid: Any = None,
         source_levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
@@ -1110,7 +1296,11 @@ class FullposDataArrayAccessor(
         hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
-        keep_attrs: bool = True,
+        keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
+        comad: bool = False, comad_horiz: bool = True, comad_vert: bool = True,
+        stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
+        add: bool = False, out: Any = None, two_dimensional: bool = False,
+        budget: Any = None, policy: Any = None,
     ) -> xr.DataArray:
         """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
         return _call_op(
@@ -1122,6 +1312,13 @@ class FullposDataArrayAccessor(
             hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
             chunks=chunks, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads, keep_attrs=keep_attrs,
+            extra_kwargs=_sl3d_extra_kwargs(
+                conserve_vertical=conserve_vertical, vetah=vetah, comad=comad,
+                comad_horiz=comad_horiz, comad_vert=comad_vert,
+                stddis_u=stddis_u, stddis_v=stddis_v, stddis_w=stddis_w,
+                add=add, out=out, two_dimensional=two_dimensional,
+                budget=budget, policy=policy,
+            ),
         )
 
     def column_integral(
@@ -1208,6 +1405,39 @@ class FullposDataArrayAccessor(
             vertical_dim=vertical_dim, chunks=chunks, auto_stream=auto_stream,
             max_mem=max_mem, keep_attrs=keep_attrs, constants=constants,
             num_threads=num_threads,
+        )
+
+    def verderfe(
+        self, delph: Any, rdelpf: Any, deta_ratio: Any, *,
+        pcorr: Any = None, config: VfeConfigLike = None,
+        vertical_dim: str | None = None, half_level_dim: str | None = None,
+        axis: int = -1, chunks: dict[str, int] | int | None = None,
+        budget: Any = None, policy: Any = None,
+        max_mem: int | float | str | None = None, num_threads: int | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute OpenIFS CY50R1 ``VERDERFE`` vertical derivative via :func:`fullpos.vertical.verderfe`."""
+        return _call_op(
+            "._vertical.vfe", "verderfe", self._obj, delph, rdelpf, deta_ratio,
+            pcorr=pcorr, config=config, vertical_dim=vertical_dim,
+            half_level_dim=half_level_dim, axis=axis, chunks=chunks,
+            budget=budget, policy=policy, max_mem=max_mem, num_threads=num_threads,
+            keep_attrs=keep_attrs,
+        )
+
+    def verints(
+        self, pinte: Any, *, config: VfeConfigLike = None,
+        vertical_dim: str | None = None, axis: int = -1,
+        chunks: dict[str, int] | int | None = None, budget: Any = None,
+        policy: Any = None, max_mem: int | float | str | None = None,
+        num_threads: int | None = None, keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute OpenIFS CY50R1 ``VERINTS`` full vertical integral via :func:`fullpos.vertical.verints`."""
+        return _call_op(
+            "._vertical.vfe", "verints", self._obj, pinte,
+            config=config, vertical_dim=vertical_dim, axis=axis, chunks=chunks,
+            budget=budget, policy=policy, max_mem=max_mem, num_threads=num_threads,
+            keep_attrs=keep_attrs,
         )
 
     def ocean_vertical_interpolate(
@@ -1965,7 +2195,7 @@ class FullposDatasetAccessor(
         )
 
     def interpolate_3d_points(
-        self, lat: Any, lon: Any, level: Any, *, source_grid: Any = None,
+        self, lat: Any, lon: Any, level: Any = None, *, source_grid: Any = None,
         levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
@@ -1974,7 +2204,11 @@ class FullposDatasetAccessor(
         hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
-        keep_attrs: bool = True,
+        keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
+        comad: bool = False, comad_horiz: bool = True, comad_vert: bool = True,
+        stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
+        add: bool = False, out: Any = None, two_dimensional: bool = False,
+        budget: Any = None, policy: Any = None,
     ) -> xr.Dataset:
         """Interpolate 3D/4D fields at ``(lat, lon, level)`` via :func:`fullpos.interpolate_3d_points`."""
         return _call_op(
@@ -1987,10 +2221,17 @@ class FullposDatasetAccessor(
             surface_pressure=surface_pressure, chunks=chunks, chunk_size=chunk_size,
             forward_chunk_size=True, max_mem=max_mem, num_threads=num_threads,
             keep_attrs=keep_attrs,
+            extra_kwargs=_sl3d_extra_kwargs(
+                conserve_vertical=conserve_vertical, vetah=vetah, comad=comad,
+                comad_horiz=comad_horiz, comad_vert=comad_vert,
+                stddis_u=stddis_u, stddis_v=stddis_v, stddis_w=stddis_w,
+                add=add, out=out, two_dimensional=two_dimensional,
+                budget=budget, policy=policy,
+            ),
         )
 
     def sample_trajectories(
-        self, lats: Any, lons: Any, levels: Any, *, source_grid: Any = None,
+        self, lats: Any, lons: Any, levels: Any = None, *, source_grid: Any = None,
         source_levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
@@ -2000,7 +2241,11 @@ class FullposDatasetAccessor(
         hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
-        keep_attrs: bool = True,
+        keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
+        comad: bool = False, comad_horiz: bool = True, comad_vert: bool = True,
+        stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
+        add: bool = False, out: Any = None, two_dimensional: bool = False,
+        budget: Any = None, policy: Any = None,
     ) -> xr.Dataset:
         """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
         return _call_op(
@@ -2013,6 +2258,13 @@ class FullposDatasetAccessor(
             surface_pressure=surface_pressure, chunks=chunks, chunk_size=chunk_size,
             forward_chunk_size=True, max_mem=max_mem, num_threads=num_threads,
             keep_attrs=keep_attrs,
+            extra_kwargs=_sl3d_extra_kwargs(
+                conserve_vertical=conserve_vertical, vetah=vetah, comad=comad,
+                comad_horiz=comad_horiz, comad_vert=comad_vert,
+                stddis_u=stddis_u, stddis_v=stddis_v, stddis_w=stddis_w,
+                add=add, out=out, two_dimensional=two_dimensional,
+                budget=budget, policy=policy,
+            ),
         )
 
     def column_integral(
@@ -2102,6 +2354,57 @@ class FullposDatasetAccessor(
             vertical_dim=vertical_dim, chunks=chunks, auto_stream=auto_stream,
             max_mem=max_mem, keep_attrs=keep_attrs, constants=constants,
             num_threads=num_threads,
+        )
+
+    def verderfe(
+        self, *, pin: Any = None, delph: Any = None, rdelpf: Any = None,
+        deta_ratio: Any = None, pcorr: Any = None, config: VfeConfigLike = None,
+        vertical_dim: str | None = None, half_level_dim: str | None = None,
+        axis: int = -1, chunks: dict[str, int] | int | None = None,
+        budget: Any = None, policy: Any = None,
+        max_mem: int | float | str | None = None, num_threads: int | None = None,
+        keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute OpenIFS CY50R1 ``VERDERFE`` vertical derivative from Dataset variables."""
+        pin_da = self._resolve_ds_var(pin, ("pin", "field", "x"), "pin")
+        delph_da = self._resolve_ds_var(delph, ("delph", "delp", "dp"), "delph")
+        rdelpf_da = self._resolve_ds_var(rdelpf, ("rdelpf", "rdelp"), "rdelpf")
+        if deta_ratio is None or isinstance(deta_ratio, str):
+            deta_arg = self._resolve_ds_var(
+                deta_ratio, ("deta_ratio", "veta_ratio"), "deta_ratio"
+            )
+        else:
+            deta_arg = deta_ratio
+        if pcorr is None and ("pcorr" in self._obj.data_vars or "pcorr" in self._obj.coords):
+            pcorr_arg: Any = self._obj["pcorr"]
+        else:
+            pcorr_arg = self._resolve_opt_ds(pcorr, "pcorr")
+        return _call_op(
+            "._vertical.vfe", "verderfe", pin_da, delph_da, rdelpf_da, deta_arg,
+            pcorr=pcorr_arg, config=config, vertical_dim=vertical_dim,
+            half_level_dim=half_level_dim, axis=axis, chunks=chunks,
+            budget=budget, policy=policy, max_mem=max_mem, num_threads=num_threads,
+            keep_attrs=keep_attrs,
+        )
+
+    def verints(
+        self, pinte: Any = None, *, pin: Any = None, config: VfeConfigLike = None,
+        vertical_dim: str | None = None, axis: int = -1,
+        chunks: dict[str, int] | int | None = None, budget: Any = None,
+        policy: Any = None, max_mem: int | float | str | None = None,
+        num_threads: int | None = None, keep_attrs: bool = True,
+    ) -> xr.DataArray:
+        """Compute OpenIFS CY50R1 ``VERINTS`` full vertical integral from Dataset variables."""
+        pin_da = self._resolve_ds_var(pin, ("pin", "field", "x"), "pin")
+        if pinte is None or isinstance(pinte, str):
+            pinte_arg = self._resolve_ds_var(pinte, ("pinte", "vfe_inte"), "pinte")
+        else:
+            pinte_arg = pinte
+        return _call_op(
+            "._vertical.vfe", "verints", pin_da, pinte_arg,
+            config=config, vertical_dim=vertical_dim, axis=axis, chunks=chunks,
+            budget=budget, policy=policy, max_mem=max_mem, num_threads=num_threads,
+            keep_attrs=keep_attrs,
         )
 
     def ocean_vertical_interpolate(

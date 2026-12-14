@@ -2913,6 +2913,8 @@ class LamSpectralTransform:
         self.ey = 0
         self.ezone_method = "boyd"
         self.boyd_scale: float | None = None
+        self.seam_width: int | None = None
+        self.seam_mix_scale: float | None = None
 
     @classmethod
     def with_ezone(
@@ -2926,6 +2928,8 @@ class LamSpectralTransform:
         target_shape: tuple[int, int] | None = None,
         method: str = "boyd",
         boyd_scale: float | None = None,
+        seam_width: int | None = None,
+        seam_mix_scale: float | None = None,
         fft_friendly: bool | None = None,
         nmsmax: int | None = None,
         nsmax: int | None = None,
@@ -2935,16 +2939,20 @@ class LamSpectralTransform:
         Resolves extended shape ``(ny, nx)`` from ``e_width``, ``target_shape``, or
         automatic FFT-smooth sizing (``2^a * 3^b * 5^c >= 11`` / ``10%`` of
         ``C+I``), and stores ``ci_shape`` and ``ezone_method`` (``"boyd"``,
-        ``"boyd_tanh"``, ``"spline"``/``"fpgelz0"``, or ``"cosine"``/``"davies"``)
-        for seamless :meth:`filter_ci`, :meth:`derivatives_ci`, and
-        :meth:`vordiv_ci` workflows.
+        ``"boyd_tanh"``, ``"spline"``/``"fpgelz0"``, ``"cosine"``/``"davies"``,
+        or ``"seam"``/``"eseam"``) for seamless :meth:`filter_ci`,
+        :meth:`derivatives_ci`, and :meth:`vordiv_ci` workflows.
         """
-        from .lam_ezone import _canonical_method, _resolve_ezone_dims
+        from .lam_ezone import _canonical_method, _parse_int_nonneg, _resolve_ezone_dims
 
         canon = _canonical_method(method)
         scale_arg = None if boyd_scale is None else float(boyd_scale)
         if scale_arg is not None and (not np.isfinite(scale_arg) or scale_arg <= 0.0):
             raise ValueError(f"boyd_scale must be finite and > 0, got {boyd_scale!r}")
+        seam_w_arg = None if seam_width is None else _parse_int_nonneg(seam_width, "seam_width")
+        seam_mix_arg = None if seam_mix_scale is None else float(seam_mix_scale)
+        if seam_mix_arg is not None and (not np.isfinite(seam_mix_arg) or seam_mix_arg <= 0.0):
+            raise ValueError(f"seam_mix_scale must be finite and > 0, got {seam_mix_scale!r}")
         ey, ex, ny_ext, nx_ext = _resolve_ezone_dims(
             int(ny_ci),
             int(nx_ci),
@@ -2959,6 +2967,8 @@ class LamSpectralTransform:
         obj.ey = int(ey)
         obj.ezone_method = canon
         obj.boyd_scale = scale_arg
+        obj.seam_width = seam_w_arg
+        obj.seam_mix_scale = seam_mix_arg
         return obj
 
     @property
@@ -3230,12 +3240,28 @@ class LamSpectralTransform:
             num_threads=num_threads,
         )
 
+    def _resolve_ezone_overrides(
+        self,
+        method: str | None,
+        boyd_scale: float | None,
+        seam_width: int | None,
+        seam_mix_scale: float | None,
+    ) -> tuple[str, float | None, int | None, float | None]:
+        return (
+            self.ezone_method if method is None else method,
+            self.boyd_scale if boyd_scale is None else boyd_scale,
+            self.seam_width if seam_width is None else seam_width,
+            self.seam_mix_scale if seam_mix_scale is None else seam_mix_scale,
+        )
+
     def extend_ezone(
         self,
         values,
         *,
         method: str | None = None,
         boyd_scale: float | None = None,
+        seam_width: int | None = None,
+        seam_mix_scale: float | None = None,
         dims: tuple[str, str] | None = None,
         chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
@@ -3244,15 +3270,21 @@ class LamSpectralTransform:
 
         Preserves interior ``C+I`` values and constant fields bit-for-bit; delegates
         to :func:`fullpos.lam_ezone.lam_extend_ezone` with this handle's configured
-        ``ezone_method`` and ``boyd_scale`` unless overridden.
+        ``ezone_method``, ``boyd_scale``, ``seam_width``, and ``seam_mix_scale``
+        unless overridden per call.
         """
         from .lam_ezone import lam_extend_ezone
 
+        use_method, use_scale, use_seam_w, use_seam_mix = self._resolve_ezone_overrides(
+            method, boyd_scale, seam_width, seam_mix_scale
+        )
         return lam_extend_ezone(
             values,
             target_shape=(self.ny, self.nx),
-            method=self.ezone_method if method is None else method,
-            boyd_scale=self.boyd_scale if boyd_scale is None else boyd_scale,
+            method=use_method,
+            boyd_scale=use_scale,
+            seam_width=use_seam_w,
+            seam_mix_scale=use_seam_mix,
             fft_friendly=False,
             dims=dims,
             chunk_size=chunk_size,
@@ -3468,6 +3500,8 @@ class LamSpectralTransform:
         weights: np.ndarray | None = None,
         method: str | None = None,
         boyd_scale: float | None = None,
+        seam_width: int | None = None,
+        seam_mix_scale: float | None = None,
         dims: tuple[str, str] | None = None,
         chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
@@ -3482,8 +3516,9 @@ class LamSpectralTransform:
         from .lam_ezone import lam_crop_ci_domain, lam_extend_ezone
         from .metadata import append_history
 
-        use_method = self.ezone_method if method is None else method
-        use_scale = self.boyd_scale if boyd_scale is None else boyd_scale
+        use_method, use_scale, use_seam_w, use_seam_mix = self._resolve_ezone_overrides(
+            method, boyd_scale, seam_width, seam_mix_scale
+        )
 
         if is_dataarray(values):
             da_ord, orig_dims, ordered_dims = self._prepare_ci_da(values, dims)
@@ -3497,6 +3532,8 @@ class LamSpectralTransform:
                 weights=weights,
                 method=use_method,
                 boyd_scale=use_scale,
+                seam_width=use_seam_w,
+                seam_mix_scale=use_seam_mix,
                 chunk_size=chunk_size,
                 num_threads=num_threads,
             )
@@ -3526,6 +3563,8 @@ class LamSpectralTransform:
                     weights=weights,
                     method=use_method,
                     boyd_scale=use_scale,
+                    seam_width=use_seam_w,
+                    seam_mix_scale=use_seam_mix,
                     chunk_size=chunk_size,
                     num_threads=num_threads,
                 ),
@@ -3542,6 +3581,8 @@ class LamSpectralTransform:
                 target_shape=(self.ny, self.nx),
                 method=use_method,
                 boyd_scale=use_scale,
+                seam_width=use_seam_w,
+                seam_mix_scale=use_seam_mix,
                 fft_friendly=False,
                 chunk_size=None,
             )
@@ -3573,6 +3614,8 @@ class LamSpectralTransform:
         *,
         method: str | None = None,
         boyd_scale: float | None = None,
+        seam_width: int | None = None,
+        seam_mix_scale: float | None = None,
         dims: tuple[str, str] | None = None,
         chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
@@ -3587,8 +3630,9 @@ class LamSpectralTransform:
         from .lam_ezone import lam_crop_ci_domain, lam_extend_ezone
         from .metadata import append_history
 
-        use_method = self.ezone_method if method is None else method
-        use_scale = self.boyd_scale if boyd_scale is None else boyd_scale
+        use_method, use_scale, use_seam_w, use_seam_mix = self._resolve_ezone_overrides(
+            method, boyd_scale, seam_width, seam_mix_scale
+        )
 
         if is_dataarray(values):
             da_ord, orig_dims, ordered_dims = self._prepare_ci_da(values, dims)
@@ -3596,6 +3640,8 @@ class LamSpectralTransform:
                 da_ord.data,
                 method=use_method,
                 boyd_scale=use_scale,
+                seam_width=use_seam_w,
+                seam_mix_scale=use_seam_mix,
                 chunk_size=chunk_size,
                 num_threads=num_threads,
             )
@@ -3635,6 +3681,8 @@ class LamSpectralTransform:
                         np.asarray(blk),
                         method=use_method,
                         boyd_scale=use_scale,
+                        seam_width=use_seam_w,
+                        seam_mix_scale=use_seam_mix,
                         chunk_size=chunk_size,
                         num_threads=num_threads,
                     ),
@@ -3653,6 +3701,8 @@ class LamSpectralTransform:
                 target_shape=(self.ny, self.nx),
                 method=use_method,
                 boyd_scale=use_scale,
+                seam_width=use_seam_w,
+                seam_mix_scale=use_seam_mix,
                 fft_friendly=False,
                 chunk_size=None,
             )
@@ -3679,6 +3729,8 @@ class LamSpectralTransform:
         *,
         method: str | None = None,
         boyd_scale: float | None = None,
+        seam_width: int | None = None,
+        seam_mix_scale: float | None = None,
         dims: tuple[str, str] | None = None,
         chunk_size: int | Literal["auto"] | None = "auto",
         num_threads: int | None = None,
@@ -3695,8 +3747,9 @@ class LamSpectralTransform:
         from .lam_ezone import lam_crop_ci_domain, lam_extend_ezone
         from .metadata import append_history
 
-        use_method = self.ezone_method if method is None else method
-        use_scale = self.boyd_scale if boyd_scale is None else boyd_scale
+        use_method, use_scale, use_seam_w, use_seam_mix = self._resolve_ezone_overrides(
+            method, boyd_scale, seam_width, seam_mix_scale
+        )
 
         if is_dataarray(u) or is_dataarray(v):
             if not (is_dataarray(u) and is_dataarray(v)):
@@ -3710,6 +3763,8 @@ class LamSpectralTransform:
                 v_ord.data,
                 method=use_method,
                 boyd_scale=use_scale,
+                seam_width=use_seam_w,
+                seam_mix_scale=use_seam_mix,
                 chunk_size=chunk_size,
                 num_threads=num_threads,
             )
@@ -3750,6 +3805,8 @@ class LamSpectralTransform:
                         np.asarray(vb),
                         method=use_method,
                         boyd_scale=use_scale,
+                        seam_width=use_seam_w,
+                        seam_mix_scale=use_seam_mix,
                         chunk_size=chunk_size,
                         num_threads=num_threads,
                     ),
@@ -3769,6 +3826,8 @@ class LamSpectralTransform:
                 target_shape=(self.ny, self.nx),
                 method=use_method,
                 boyd_scale=use_scale,
+                seam_width=use_seam_w,
+                seam_mix_scale=use_seam_mix,
                 fft_friendly=False,
                 chunk_size=None,
             )
@@ -3777,6 +3836,8 @@ class LamSpectralTransform:
                 target_shape=(self.ny, self.nx),
                 method=use_method,
                 boyd_scale=use_scale,
+                seam_width=use_seam_w,
+                seam_mix_scale=use_seam_mix,
                 fft_friendly=False,
                 chunk_size=None,
             )

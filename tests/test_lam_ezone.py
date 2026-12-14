@@ -123,7 +123,10 @@ def test_fft_smooth_dimensions_and_auto_sizing() -> None:
     assert ext_tgt_smooth.shape == (64, 80)
 
 
-@pytest.mark.parametrize("method", ["boyd", "boyd_tanh", "spline", "cosine", "davies", "hermite", "fpgelz0"])
+@pytest.mark.parametrize(
+    "method",
+    ["boyd", "boyd_tanh", "spline", "cosine", "davies", "hermite", "fpgelz0", "seam", "eseam"],
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_exact_ci_and_constant_preservation_and_crop_roundtrip(method: str, dtype) -> None:
     ny, nx = 24, 32
@@ -155,7 +158,7 @@ def test_exact_ci_and_constant_preservation_and_crop_roundtrip(method: str, dtyp
     assert np.array_equal(ext_const, np.full((ny + 12, nx + 12), const_val, dtype=dtype))
 
 
-@pytest.mark.parametrize("method", ["boyd", "boyd_tanh", "spline", "cosine", "davies"])
+@pytest.mark.parametrize("method", ["boyd", "boyd_tanh", "spline", "cosine", "davies", "seam"])
 def test_periodic_seam_c0_c1_smoothness_and_symmetry(method: str) -> None:
     ny, nx = 40, 48
     ey, ex = 16, 16
@@ -224,7 +227,7 @@ def test_boyd_erf_matches_analytical_math_erfc() -> None:
     np.testing.assert_allclose(ext[0, n:], expected, rtol=1e-13, atol=1e-13)
 
 
-@pytest.mark.parametrize("method", ["boyd", "boyd_tanh", "spline", "cosine", "davies"])
+@pytest.mark.parametrize("method", ["boyd", "boyd_tanh", "spline", "cosine", "davies", "seam"])
 def test_gibbs_ringing_suppression_filter_derivatives_and_vordiv(method: str) -> None:
     ny, nx = 48, 64
     dx, dy = 2500.0, 2500.0
@@ -449,6 +452,10 @@ def test_validation_errors() -> None:
         lam_extend_ezone(arr, method="boyd", boyd_scale=0.0)
     with pytest.raises(ValueError, match="boyd_scale"):
         lam_extend_ezone(arr, method="boyd", boyd_scale=float("nan"))
+    with pytest.raises(ValueError, match="seam_mix_scale"):
+        lam_extend_ezone(arr, method="seam", seam_mix_scale=0.0)
+    with pytest.raises(ValueError, match="seam_width"):
+        lam_extend_ezone(arr, method="seam", seam_width=-1)
     with pytest.raises(ValueError, match="required"):
         lam_crop_ci_domain(arr)
     with pytest.raises(ValueError, match="at most one"):
@@ -457,3 +464,83 @@ def test_validation_errors() -> None:
         lam_crop_ci_domain(arr, (12, 12), offset=(8, 0))
     with pytest.raises(ValueError, match="non-negative"):
         lam_next_fft_size(-1)
+
+
+def test_seam_extension_api_and_xarray_attrs() -> None:
+    arr = np.linspace(270.0, 305.0, 20 * 24, dtype=np.float32).reshape(20, 24)
+    ext = lam_extend_ezone(
+        arr, e_width=(8, 10), method="seam", boyd_scale=2.0, seam_width=6, seam_mix_scale=1.5
+    )
+    assert ext.dtype == np.float32
+    assert ext.shape == (28, 34)
+    assert np.array_equal(lam_crop_ci_domain(ext, arr.shape), arr)
+
+    xr = pytest.importorskip("xarray")
+    da = xr.DataArray(arr.astype(np.float64), dims=("y", "x"))
+    ext_da = lam_extend_ezone(da, e_width=8, method="seam", seam_width=5, seam_mix_scale=1.8)
+    assert ext_da.attrs["fullpos_ezone_method"] == "seam"
+    assert ext_da.attrs["fullpos_ezone_seam_width"] == 5
+    assert ext_da.attrs["fullpos_ezone_seam_mix_scale"] == 1.8
+    back_da = lam_crop_ci_domain(ext_da)
+    assert np.array_equal(back_da.values, da.values)
+    assert not any(k.startswith("fullpos_ezone_") for k in back_da.attrs)
+
+
+def test_lam_transform_per_call_seam_overrides() -> None:
+    ny, nx = 24, 32
+    dx, dy = 2500.0, 2500.0
+    field, _, _ = _nonperiodic_front_2d(ny, nx, dx=dx, dy=dy)
+    u = 5.0 + 0.5 * field
+    v = -3.0 + 0.25 * field[::-1, ::-1]
+
+    lam_default = LamSpectralTransform.with_ezone(
+        nx_ci=nx,
+        ny_ci=ny,
+        dx=dx,
+        dy=dy,
+        e_width=12,
+        method="boyd",
+        boyd_scale=2.0,
+    )
+    lam_seam_cfg = LamSpectralTransform.with_ezone(
+        nx_ci=nx,
+        ny_ci=ny,
+        dx=dx,
+        dy=dy,
+        e_width=12,
+        method="seam",
+        boyd_scale=1.75,
+        seam_width=4,
+        seam_mix_scale=1.4,
+    )
+
+    ext_ovr = lam_default.extend_ezone(
+        field, method="seam", boyd_scale=1.75, seam_width=4, seam_mix_scale=1.4
+    )
+    np.testing.assert_array_equal(ext_ovr, lam_seam_cfg.extend_ezone(field))
+
+    filt_ovr = lam_default.filter_ci(
+        field, kind="elliptic", method="seam", boyd_scale=1.75, seam_width=4, seam_mix_scale=1.4
+    )
+    np.testing.assert_array_equal(filt_ovr, lam_seam_cfg.filter_ci(field, kind="elliptic"))
+
+    dx_ovr, dy_ovr = lam_default.derivatives_ci(
+        field, method="seam", boyd_scale=1.75, seam_width=4, seam_mix_scale=1.4
+    )
+    dx_cfg, dy_cfg = lam_seam_cfg.derivatives_ci(field)
+    np.testing.assert_array_equal(dx_ovr, dx_cfg)
+    np.testing.assert_array_equal(dy_ovr, dy_cfg)
+
+    vor_ovr, div_ovr = lam_default.vordiv_ci(
+        u, v, method="seam", boyd_scale=1.75, seam_width=4, seam_mix_scale=1.4
+    )
+    vor_cfg, div_cfg = lam_seam_cfg.vordiv_ci(u, v)
+    np.testing.assert_array_equal(vor_ovr, vor_cfg)
+    np.testing.assert_array_equal(div_ovr, div_cfg)
+
+    xr = pytest.importorskip("xarray")
+    da = xr.DataArray(field, dims=("y", "x"))
+    da_filt_ovr = lam_default.filter_ci(
+        da, kind="elliptic", method="seam", boyd_scale=1.75, seam_width=4, seam_mix_scale=1.4
+    )
+    np.testing.assert_array_equal(da_filt_ovr.values, filt_ovr)

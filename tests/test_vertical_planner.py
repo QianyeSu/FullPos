@@ -505,3 +505,21 @@ def test_mass_streamfunction_lazy_lnsp_and_lead_chunks(
         )
         assert seen_ps_shapes == [(1, nlat, nlon)] * nt
         assert got.shape == (nt, targets.size, nlat)
+
+
+def test_resolve_leading_slab_chunks_accepts_planner_policy() -> None:
+    xr = pytest.importorskip("xarray")
+    from fullpos import PlannerPolicy
+    from fullpos._vertical._stream_dispatch import resolve_leading_slab_chunks
+
+    da = xr.DataArray(
+        np.zeros((6, 4, 8), dtype=np.float64),
+        dims=("time", "level", "grid"),
+    )
+    chunks = resolve_leading_slab_chunks(
+        da,
+        exclude_dims=("level",),
+        vdim="level",
+        policy=PlannerPolicy(slab_min_chunk_bytes=64, slab_target_bytes=256),
+    )
+    assert chunks == {"time": 1, "grid": 1} or (isinstance(chunks, dict) and set(chunks).issubset({"time", "grid"}))

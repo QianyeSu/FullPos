@@ -2203,7 +2203,7 @@ impl<'a> FloatSliceIn<'a> {
     }
 
     #[inline]
-    fn slice(self, start: usize, end: usize) -> Self {
+    pub(crate) fn slice(self, start: usize, end: usize) -> Self {
         match self {
             Self::F32(s) => Self::F32(&s[start..end]),
             Self::F64(s) => Self::F64(&s[start..end]),
@@ -2211,7 +2211,7 @@ impl<'a> FloatSliceIn<'a> {
     }
 
     #[inline]
-    fn get_f64(self, idx: usize) -> f64 {
+    pub(crate) fn get_f64(self, idx: usize) -> f64 {
         match self {
             Self::F32(s) => s[idx] as f64,
             Self::F64(s) => s[idx],

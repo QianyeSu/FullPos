@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, fields
 import math
-from typing import TYPE_CHECKING, Any, Callable, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
 
@@ -17,10 +19,13 @@ from ._grid_utils import (
 )
 from ._resource_budget import (
     OperatorCostProfile,
+    PlannerPolicy,
     ResourceBudget,
+    coerce_planner_policy,
     resolve_slab_chunk_size,
     scoped_threads,
 )
+from ._vertical.config import _check_finite_real, _check_nonneg, _check_pos
 from ._xarray_compat import (
     import_xarray,
     is_dask_array,
@@ -730,7 +735,9 @@ def _surface_pointwise_slab_run(
     fn: Callable[[np.ndarray], np.ndarray],
     chunk_size: int | Literal["auto"] | None,
     budget: ResourceBudget | None,
+    policy: PlannerPolicy | None = None,
 ) -> np.ndarray:
+    eff_policy = coerce_planner_policy(policy)
     if arr.ndim < 2 or arr.shape[0] <= 1:
         with scoped_threads(budget.num_threads if budget is not None else None):
             return fn(arr)
@@ -751,6 +758,7 @@ def _surface_pointwise_slab_run(
         arr.dtype.itemsize,
         chunk_size=chunk_size,
         budget=budget,
+        policy=eff_policy,
         operator=op,
     )
     with scoped_threads(budget.num_threads if budget is not None else None):
@@ -808,7 +816,9 @@ def _run_dict_slabbed(
     kernel_fn: Callable[[list[Any]], dict[str, np.ndarray]],
     chunk_size: int | Literal["auto"] | None,
     budget: ResourceBudget | None,
+    policy: PlannerPolicy | None = None,
 ) -> dict[str, np.ndarray]:
+    eff_policy = coerce_planner_policy(policy)
     with scoped_threads(budget.num_threads if budget is not None else None):
         if len(lead_shape) >= 2 and lead_shape[0] > 1:
             n_units = int(lead_shape[0])
@@ -823,7 +833,13 @@ def _run_dict_slabbed(
                 batch_axis_kind="level",
             )
             slab_k = resolve_slab_chunk_size(
-                n_units, cols, max(1, itemsize), chunk_size=chunk_size, budget=budget, operator=op
+                n_units,
+                cols,
+                max(1, itemsize),
+                chunk_size=chunk_size,
+                budget=budget,
+                policy=eff_policy,
+                operator=op,
             )
             if slab_k < n_units:
                 raw_out: dict[str, np.ndarray] = {}
@@ -857,6 +873,7 @@ def correct_surface_orography(
     rh_percent: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
 ):
     """Apply OpenIFS CY49R1 surface/screen-level orography-difference corrections.
 
@@ -938,6 +955,7 @@ def correct_surface_orography(
         kernel_fn=_run_orog,
         chunk_size=chunk_size,
         budget=budget,
+        policy=policy,
     )
     return {k: _wrap_like(v, templates.get(k), name=k) for k, v in raw.items()}
 
@@ -955,6 +973,7 @@ def clip_physical_fields(
     field_kinds: dict[str, str] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
 ):
     """Apply authentic OpenIFS CY49R1 physical bounds & land/sea consistency clipping.
 
@@ -1021,6 +1040,7 @@ def clip_physical_fields(
                 fn=_run_chunk,
                 chunk_size=chunk_size,
                 budget=budget,
+                policy=policy,
             )
         else:
             with scoped_threads(budget.num_threads if budget is not None else None):
@@ -1079,6 +1099,7 @@ def diagnose_surface_achmt(
     water_only: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
 ):
     """Diagnose screen-level 2 m (``t2m``, ``q2m``, ``rh2m``) and 10 m (``u10m``, ``v10m``,
     ``wind_speed_10m``) fields via OpenIFS ``FPACHMT`` Monin–Obukhov surface-layer similarity.
@@ -1162,6 +1183,7 @@ def diagnose_surface_achmt(
             kernel_fn=_run_achmt,
             chunk_size=chunk_size,
             budget=budget,
+            policy=policy,
         )
 
     if is_dataarray(t_low):
@@ -1217,9 +1239,11 @@ def _run_modify_precip_slabbed(
     pl_arr: np.ndarray | None,
     chunk_size: int | Literal["auto"] | None,
     budget: ResourceBudget | None,
+    policy: PlannerPolicy | None = None,
 ) -> np.ndarray:
     from . import _ectrans
 
+    eff_policy = coerce_planner_policy(policy)
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     arr_c = (
         arr
@@ -1249,6 +1273,7 @@ def _run_modify_precip_slabbed(
         work_dtype.itemsize,
         chunk_size=chunk_size,
         budget=budget,
+        policy=eff_policy,
         operator=op,
     )
     with scoped_threads(budget.num_threads if budget is not None else None):
@@ -1269,6 +1294,7 @@ def _lazy_modify_precip(
     pl_arr: np.ndarray | None,
     chunk_size: int | Literal["auto"] | None,
     budget: ResourceBudget | None,
+    policy: PlannerPolicy | None = None,
 ) -> Any:
     import dask.array as dask_da
 
@@ -1285,6 +1311,7 @@ def _lazy_modify_precip(
             pl_arr=pl_arr,
             chunk_size=chunk_size,
             budget=budget,
+            policy=policy,
         )
 
     return dask_da.map_blocks(_blk, d_ready, dtype=work_dtype, chunks=d_ready.chunks)
@@ -1299,6 +1326,7 @@ def modify_precipitation_field(
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
 ):
     """Apply OpenIFS CY49R1 ``FPMODPREC`` precipitation pre-modification prior to horizontal interpolation.
 
@@ -1322,6 +1350,7 @@ def modify_precipitation_field(
                 keep_attrs=keep_attrs,
                 chunk_size=chunk_size,
                 budget=budget,
+                policy=policy,
             )
         return out
 
@@ -1359,6 +1388,7 @@ def modify_precipitation_field(
                 pl_arr=pl_arr,
                 chunk_size=chunk_size,
                 budget=budget,
+                policy=policy,
             )
         else:
             res = _run_modify_precip_slabbed(
@@ -1368,6 +1398,7 @@ def modify_precipitation_field(
                 pl_arr=pl_arr,
                 chunk_size=chunk_size,
                 budget=budget,
+                policy=policy,
             )
 
         xr = import_xarray()
@@ -1401,6 +1432,7 @@ def modify_precipitation_field(
                 pl_arr=pl_arr,
                 chunk_size=chunk_size,
                 budget=budget,
+                policy=policy,
             )
             return dask_da.moveaxis(out_d, -1, ax_norm) if ax_norm != values.ndim - 1 else out_d
         if values.ndim < 2:
@@ -1415,6 +1447,7 @@ def modify_precipitation_field(
             pl_arr=None,
             chunk_size=chunk_size,
             budget=budget,
+            policy=policy,
         )
         return dask_da.transpose(out_d, iperm) if iperm is not None else out_d
 
@@ -1432,6 +1465,7 @@ def modify_precipitation_field(
             pl_arr=pl_arr,
             chunk_size=chunk_size,
             budget=budget,
+            policy=policy,
         )
         return np.moveaxis(res, -1, ax) if ax not in (-1, arr.ndim - 1) else res
 
@@ -1461,8 +1495,686 @@ def modify_precipitation_field(
         pl_arr=None,
         chunk_size=chunk_size,
         budget=budget,
+        policy=policy,
     )
     if axes is not None:
         inv = np.argsort(lead_axes + axes)
         return np.transpose(res, inv)
     return res
+
+
+_CfgT = TypeVar("_CfgT", "SimRefMaxConfig", "SimReflectivityConfig")
+
+
+@dataclass(frozen=True, slots=True)
+class SimRefMaxConfig:
+    """Configuration thresholds for OpenIFS CY50R1 ``GPPSIMRX`` & ``FPCORDYN`` ``SREX``."""
+
+    max_height_m: float = 3000.0
+    gravity: float = 9.80665
+    geopotential_is_geopotential: bool = True
+    orography_is_geopotential: bool = True
+    clip_non_negative: bool = True
+    min_val: float = 0.0
+
+    def __post_init__(self) -> None:
+        _check_nonneg(self.max_height_m, "SimRefMaxConfig.max_height_m")
+        _check_pos(self.gravity, "SimRefMaxConfig.gravity")
+        _check_finite_real(self.min_val, "SimRefMaxConfig.min_val")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a plain dictionary representation of the configuration."""
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class SimReflectivityConfig:
+    """Microphysical and unit-conversion constants for OpenIFS CY50R1 ``GPPRS0D``."""
+
+    rd: float = 287.0596736665907
+    rv: float = 461.5249933083879
+    rtt: float = 273.16
+    rho_liq: float = 1000.0
+    eq_ice: float = 0.224
+    graupel_water_frac: float = 0.14
+    ice_conc_fixed: float = 800.0
+    rain_c0: float = 8.0e6
+    rain_exp_x: float = -1.0
+    rain_b: float = 3.0
+    rain_alpha: float = 1.0
+    rain_nu: float = 1.0
+    ice_a: float = 0.82
+    ice_b: float = 2.5
+    ice_alpha: float = 3.0
+    ice_nu: float = 3.0
+    snow_a: float = 0.02
+    snow_b: float = 1.9
+    snow_c0: float = 5.0
+    snow_cx: float = 1.0
+    snow_alpha: float = 1.0
+    snow_nu: float = 1.0
+    graupel_a: float = 19.6
+    graupel_b: float = 2.8
+    graupel_c0: float = 5.0e5
+    graupel_cx: float = -0.5
+    graupel_alpha: float = 1.0
+    graupel_nu: float = 1.0
+    q_min_rain: float = 1.0e-10
+    q_min_ice: float = 1.0e-10
+    q_min_snow: float = 1.0e-15
+    q_min_graupel: float = 1.0e-15
+    lambda_thresh: float = 1.0e120
+    mmh_scale: float = 0.005
+    mmh_exp: float = 0.625
+    dbz_floor_refl: float = 1.0e-18
+    ze_scale_mm6: float = 1.0e18
+
+    def __post_init__(self) -> None:
+        for attr in (
+            "rd",
+            "rv",
+            "rtt",
+            "rho_liq",
+            "ice_conc_fixed",
+            "rain_c0",
+            "rain_b",
+            "rain_alpha",
+            "rain_nu",
+            "ice_a",
+            "ice_b",
+            "ice_alpha",
+            "ice_nu",
+            "snow_a",
+            "snow_b",
+            "snow_c0",
+            "snow_alpha",
+            "snow_nu",
+            "graupel_a",
+            "graupel_b",
+            "graupel_c0",
+            "graupel_alpha",
+            "graupel_nu",
+            "lambda_thresh",
+            "mmh_scale",
+            "mmh_exp",
+            "dbz_floor_refl",
+            "ze_scale_mm6",
+        ):
+            _check_pos(getattr(self, attr), f"SimReflectivityConfig.{attr}")
+        for attr in ("eq_ice", "q_min_rain", "q_min_ice", "q_min_snow", "q_min_graupel"):
+            _check_nonneg(getattr(self, attr), f"SimReflectivityConfig.{attr}")
+        for attr in ("rain_exp_x", "snow_cx", "graupel_cx"):
+            _check_finite_real(getattr(self, attr), f"SimReflectivityConfig.{attr}")
+        fw = _check_finite_real(
+            self.graupel_water_frac, "SimReflectivityConfig.graupel_water_frac"
+        )
+        if fw < 0.0 or fw > 1.0:
+            raise ValueError(
+                f"SimReflectivityConfig.graupel_water_frac must be in [0, 1], got {fw}"
+            )
+        if abs(self.rain_exp_x - self.rain_b) <= 1.0e-12:
+            raise ValueError("SimReflectivityConfig.rain_exp_x must differ from rain_b")
+        if abs(self.snow_cx - self.snow_b) <= 1.0e-12:
+            raise ValueError("SimReflectivityConfig.snow_cx must differ from snow_b")
+        if abs(self.graupel_cx - self.graupel_b) <= 1.0e-12:
+            raise ValueError("SimReflectivityConfig.graupel_cx must differ from graupel_b")
+
+    def to_dict(self) -> dict[str, float]:
+        """Return a plain dictionary representation matching native Rust fields."""
+        return asdict(self)
+
+
+_DEFAULT_SIM_REF_MAX_CONFIG = SimRefMaxConfig()
+_DEFAULT_SIM_REFLECTIVITY_CONFIG = SimReflectivityConfig()
+
+_VERTICAL_DIM_CANDIDATES: tuple[str, ...] = (
+    "level",
+    "hybrid",
+    "model_level",
+    "isobaricInhPa",
+    "pressure",
+    "lev",
+    "z",
+    "height",
+)
+
+
+def _coerce_surface_config(
+    value: Any,
+    cls: type[_CfgT],
+    default_obj: _CfgT,
+    *,
+    name: str,
+) -> _CfgT:
+    if value is None:
+        return default_obj
+    if isinstance(value, cls):
+        return value
+    if isinstance(value, str):
+        if value.strip().lower() == "auto":
+            return default_obj
+        raise ValueError(f"{name} string must be 'auto', got {value!r}")
+    if isinstance(value, Mapping):
+        valid = {f.name for f in fields(cls)}
+        unknown = sorted(set(value) - valid)
+        if unknown:
+            raise ValueError(f"Unknown {name} keys: {unknown}")
+        return cls(**value)
+    raise TypeError(f"{name} must be a {cls.__name__}, mapping, 'auto', or None")
+
+
+def _resolve_sim_ref_ds_var(
+    ds: Any,
+    explicit: Any,
+    candidates: tuple[str, ...],
+    label: str,
+    *,
+    required: bool = True,
+) -> Any:
+    if explicit is not None:
+        return ds[explicit] if isinstance(explicit, str) else explicit
+    for cand in candidates:
+        if cand in ds.data_vars:
+            return ds[cand]
+    if required:
+        raise ValueError(f"Dataset is missing {label} variable (tried {candidates!r})")
+    return None
+
+
+def _detect_sim_ref_vertical_dim(da: Any, vertical_dim: str | None, axis: int) -> str:
+    if vertical_dim is not None:
+        if vertical_dim not in da.dims:
+            raise ValueError(f"vertical_dim {vertical_dim!r} not in DataArray dims {da.dims!r}")
+        return vertical_dim
+    for cand in _VERTICAL_DIM_CANDIDATES:
+        if cand in da.dims:
+            return cand
+    ax = axis + da.ndim if axis < 0 else axis
+    if ax < 0 or ax >= da.ndim:
+        raise ValueError(f"axis {axis} out of range for DataArray with {da.ndim} dims")
+    return str(da.dims[ax])
+
+
+def diagnose_sim_ref_max(
+    reflectivity,
+    *,
+    geopotential=None,
+    orography=None,
+    max_height_m: float | None = None,
+    gravity: float | None = None,
+    geopotential_is_geopotential: bool | None = None,
+    orography_is_geopotential: bool | None = None,
+    clip_non_negative: bool | None = None,
+    min_val: float | None = None,
+    config: SimRefMaxConfig | Mapping[str, Any] | str | None = None,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+):
+    """Compute column-wise simulated maximum radar reflectivity below ``max_height_m`` AGL.
+
+    Mirrors OpenIFS CY50R1 ``GPPSIMRX`` (``pos.F90`` / ``gppsimrx.F90``) and ``FPCORDYN``
+    ``SREX`` positivity clamping (``ICOR = 4``, ``ZMIN = 0.0``).
+
+    Supports ``float32`` / ``float64`` NumPy arrays, Dask arrays, ``xarray.DataArray``, and
+    ``xarray.Dataset`` with dynamic ``ResourceBudget`` / ``PlannerPolicy`` slabbing.
+    """
+    from .interpolation.kernels import diagnose_sim_ref_max_kernel
+
+    cfg = _coerce_surface_config(config, SimRefMaxConfig, _DEFAULT_SIM_REF_MAX_CONFIG, name="config")
+    eff_max_h = cfg.max_height_m if max_height_m is None else float(max_height_m)
+    eff_grav = cfg.gravity if gravity is None else float(gravity)
+    eff_geo_is = cfg.geopotential_is_geopotential if geopotential_is_geopotential is None else bool(geopotential_is_geopotential)
+    eff_orog_is = cfg.orography_is_geopotential if orography_is_geopotential is None else bool(orography_is_geopotential)
+    eff_clip = cfg.clip_non_negative if clip_non_negative is None else bool(clip_non_negative)
+    eff_min = cfg.min_val if min_val is None else float(min_val)
+    # Validate merged options via dataclass constructor
+    SimRefMaxConfig(
+        max_height_m=eff_max_h,
+        gravity=eff_grav,
+        geopotential_is_geopotential=eff_geo_is,
+        orography_is_geopotential=eff_orog_is,
+        clip_non_negative=eff_clip,
+        min_val=eff_min,
+    )
+
+    if is_dataset(reflectivity):
+        ds = reflectivity
+        refl_da = _resolve_sim_ref_ds_var(
+            ds, None, ("simr", "sre", "reflectivity", "sredb"), "reflectivity"
+        )
+        geo_obj = _resolve_sim_ref_ds_var(
+            ds, geopotential, ("z", "geopotential", "phi", "gh"), "geopotential"
+        )
+        orog_obj = _resolve_sim_ref_ds_var(
+            ds, orography, ("orog", "zs", "z_sfc", "surface_geopotential"), "orography", required=False
+        )
+        return diagnose_sim_ref_max(
+            refl_da,
+            geopotential=geo_obj,
+            orography=orog_obj,
+            max_height_m=eff_max_h,
+            gravity=eff_grav,
+            geopotential_is_geopotential=eff_geo_is,
+            orography_is_geopotential=eff_orog_is,
+            clip_non_negative=eff_clip,
+            min_val=eff_min,
+            axis=axis,
+            vertical_dim=vertical_dim,
+            keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            budget=budget,
+            policy=policy,
+        )
+
+    if geopotential is None:
+        raise ValueError("geopotential is required for diagnose_sim_ref_max")
+
+    if is_dataarray(reflectivity):
+        vdim = _detect_sim_ref_vertical_dim(reflectivity, vertical_dim, axis)
+        ax = reflectivity.dims.index(vdim)
+        out_dims = tuple(d for d in reflectivity.dims if d != vdim)
+        out_coords = {k: v for k, v in reflectivity.coords.items() if vdim not in v.dims}
+        geo_in = geopotential
+        if is_dataarray(geo_in) and set(geo_in.dims) == set(reflectivity.dims) and geo_in.dims != reflectivity.dims:
+            geo_in = geo_in.transpose(*reflectivity.dims)
+        orog_in = orography
+        if is_dataarray(orog_in) and set(orog_in.dims).issubset(set(out_dims)):
+            aligned_orog_dims = tuple(d for d in out_dims if d in orog_in.dims)
+            if orog_in.dims != aligned_orog_dims:
+                orog_in = orog_in.transpose(*aligned_orog_dims)
+            if (
+                aligned_orog_dims
+                and aligned_orog_dims != out_dims[len(out_dims) - len(aligned_orog_dims) :]
+            ):
+                missing_dims = {d: 1 for d in out_dims if d not in aligned_orog_dims}
+                orog_in = orog_in.expand_dims(missing_dims).transpose(*out_dims)
+        res = diagnose_sim_ref_max(
+            reflectivity.data if is_dask_xarray(reflectivity) else np.asarray(reflectivity.values),
+            geopotential=geo_in.data if is_dask_xarray(geo_in) else _as_raw(geo_in),
+            orography=(
+                None
+                if orog_in is None
+                else (orog_in.data if is_dask_xarray(orog_in) else _as_raw(orog_in))
+            ),
+            max_height_m=eff_max_h,
+            gravity=eff_grav,
+            geopotential_is_geopotential=eff_geo_is,
+            orography_is_geopotential=eff_orog_is,
+            clip_non_negative=eff_clip,
+            min_val=eff_min,
+            axis=ax,
+            chunk_size=chunk_size,
+            budget=budget,
+            policy=policy,
+        )
+        xr = import_xarray()
+        attrs = dict(reflectivity.attrs) if keep_attrs else {}
+        attrs["long_name"] = "Simulated maximum radar reflectivity"
+        attrs = append_history(
+            attrs,
+            f"fullpos diagnose_sim_ref_max max_height_m={eff_max_h} clip_non_negative={eff_clip}",
+        )
+        return xr.DataArray(
+            res,
+            dims=out_dims,
+            coords=out_coords,
+            name="srex" if eff_clip else "sredbx",
+            attrs=attrs,
+        )
+
+    refl_raw = _as_raw(reflectivity)
+    geo_raw = _as_raw(geopotential)
+    orog_raw = _as_raw(orography)
+    ax = axis + refl_raw.ndim if axis < 0 else axis
+    if ax < 0 or ax >= refl_raw.ndim:
+        raise ValueError(f"axis {axis} out of range for reflectivity shape {refl_raw.shape}")
+    if geo_raw.shape != refl_raw.shape:
+        raise ValueError(
+            f"geopotential shape {geo_raw.shape} must match reflectivity shape {refl_raw.shape}"
+        )
+
+    out_shape = refl_raw.shape[:ax] + refl_raw.shape[ax + 1 :]
+    work_dtype = np.dtype(np.float32) if np.dtype(refl_raw.dtype) == np.float32 else np.dtype(np.float64)
+    if orog_raw is not None and not is_dask_array(orog_raw):
+        if orog_raw.ndim > 0 and orog_raw.size != 1 and orog_raw.shape != out_shape:
+            try:
+                bcast_shape = np.broadcast_shapes(orog_raw.shape, out_shape)
+            except ValueError as exc:
+                raise ValueError(
+                    f"orography shape {orog_raw.shape} is not broadcastable to output shape {out_shape}"
+                ) from exc
+            if bcast_shape != out_shape:
+                raise ValueError(
+                    f"orography shape {orog_raw.shape} cannot expand reflectivity output shape {out_shape}"
+                )
+            is_suffix = (
+                len(orog_raw.shape) <= len(out_shape)
+                and out_shape[len(out_shape) - len(orog_raw.shape) :] == orog_raw.shape
+            )
+            if not is_suffix:
+                orog_raw = np.broadcast_to(orog_raw, out_shape)
+
+    def _run_kernel(r_blk: np.ndarray, g_blk: np.ndarray, o_blk: Any, blk_ax: int) -> np.ndarray:
+        return diagnose_sim_ref_max_kernel(
+            r_blk,
+            g_blk,
+            orography=o_blk,
+            max_height_m=eff_max_h,
+            gravity=eff_grav,
+            geopotential_is_geopotential=eff_geo_is,
+            orography_is_geopotential=eff_orog_is,
+            clip_non_negative=eff_clip,
+            min_val=eff_min,
+            axis=blk_ax,
+        )
+
+    if is_dask_array(refl_raw) or is_dask_array(geo_raw) or is_dask_array(orog_raw):
+        import dask.array as dask_da
+
+        r_d = refl_raw if is_dask_array(refl_raw) else dask_da.from_array(refl_raw, chunks="auto")
+        g_d = geo_raw if is_dask_array(geo_raw) else dask_da.from_array(geo_raw, chunks=r_d.chunks)
+        r_m = dask_da.moveaxis(r_d, ax, -1).rechunk({r_d.ndim - 1: -1})
+        g_m = dask_da.moveaxis(g_d, ax, -1).rechunk(r_m.chunks)
+        lead_chunks = r_m.chunks[:-1]
+        if orog_raw is not None:
+            o_d = orog_raw if is_dask_array(orog_raw) else dask_da.from_array(orog_raw, chunks="auto")
+            if o_d.shape != out_shape:
+                o_d = dask_da.broadcast_to(o_d, out_shape)
+            o_d = o_d.rechunk(lead_chunks)[..., None]
+
+            def _blk_with_o(rb: np.ndarray, gb: np.ndarray, ob: np.ndarray) -> np.ndarray:
+                return _run_kernel(rb, gb, ob[..., 0], -1)
+
+            return dask_da.map_blocks(
+                _blk_with_o,
+                r_m,
+                g_m,
+                o_d,
+                dtype=work_dtype,
+                chunks=lead_chunks,
+                drop_axis=r_m.ndim - 1,
+            )
+
+        def _blk_no_o(rb: np.ndarray, gb: np.ndarray) -> np.ndarray:
+            return _run_kernel(rb, gb, None, -1)
+
+        return dask_da.map_blocks(
+            _blk_no_o,
+            r_m,
+            g_m,
+            dtype=work_dtype,
+            chunks=lead_chunks,
+            drop_axis=r_m.ndim - 1,
+        )
+
+    eff_policy = coerce_planner_policy(policy)
+    with scoped_threads(budget.num_threads if budget is not None else None):
+        if refl_raw.ndim >= 2:
+            slab_ax = 0 if ax > 0 else 1
+            n_units = int(refl_raw.shape[slab_ax])
+            if n_units > 1:
+                cols_per_unit = max(1, math.prod(s for i, s in enumerate(refl_raw.shape) if i != slab_ax))
+                op = OperatorCostProfile(
+                    name="diagnose_sim_ref_max",
+                    fixed_table_bytes=0,
+                    scratch_bytes_per_unit=cols_per_unit * work_dtype.itemsize * 3,
+                    output_state_bytes=0,
+                    optimal_min_batch=8,
+                    optimal_max_batch=64,
+                    batch_axis_kind="level",
+                )
+                slab_k = resolve_slab_chunk_size(
+                    n_units,
+                    cols_per_unit,
+                    work_dtype.itemsize,
+                    chunk_size=chunk_size,
+                    budget=budget,
+                    policy=eff_policy,
+                    operator=op,
+                )
+                if slab_k < n_units:
+                    out = np.empty(out_shape, dtype=work_dtype)
+                    out_slab_ax = slab_ax if slab_ax < ax else slab_ax - 1
+                    for start, stop in _chunk_slices(n_units, slab_k):
+                        slc = [slice(None)] * refl_raw.ndim
+                        slc[slab_ax] = slice(start, stop)
+                        slc_t = tuple(slc)
+                        if orog_raw is None:
+                            o_sub = None
+                        elif orog_raw.shape == out_shape:
+                            oslc = [slice(None)] * len(out_shape)
+                            oslc[out_slab_ax] = slice(start, stop)
+                            o_sub = orog_raw[tuple(oslc)]
+                        else:
+                            o_sub = orog_raw
+                        out_slc = [slice(None)] * len(out_shape)
+                        out_slc[out_slab_ax] = slice(start, stop)
+                        out[tuple(out_slc)] = _run_kernel(
+                            refl_raw[slc_t], geo_raw[slc_t], o_sub, ax
+                        )
+                    return out
+        return _run_kernel(refl_raw, geo_raw, orog_raw, ax)
+
+
+def diagnose_simulated_reflectivity(
+    temperature,
+    pressure=None,
+    *,
+    specific_humidity=None,
+    cloud_liquid=None,
+    rain=None,
+    cloud_ice=None,
+    snow=None,
+    graupel=None,
+    r_moist=None,
+    units: Literal["mm/h", "dbz", "both"] = "both",
+    config: SimReflectivityConfig | Mapping[str, Any] | str | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+):
+    """Compute OpenIFS CY50R1 ``GPPRS0D`` density-corrected simulated radar reflectivities.
+
+    Uses ``rho * q_x = q_x * p / (R * T)`` (``GPRCP_QLIRSG`` moist gas constant when
+    ``r_moist`` is omitted) and returns ``simr`` (mm/h) and/or ``sredb`` (dBZ).
+    """
+    from .interpolation.kernels import diagnose_simulated_reflectivity_kernel
+
+    units_norm = units.strip().lower()
+    out_keys: tuple[str, ...]
+    if units_norm in {"mm/h", "mmh", "sre"}:
+        compute_mmh, compute_dbz, out_keys = True, False, ("simr",)
+    elif units_norm in {"dbz", "sredb"}:
+        compute_mmh, compute_dbz, out_keys = False, True, ("sredb",)
+    elif units_norm == "both":
+        compute_mmh, compute_dbz, out_keys = True, True, ("simr", "sredb")
+    else:
+        raise ValueError(f"units must be 'mm/h', 'dbz', or 'both', got {units!r}")
+
+    cfg = _coerce_surface_config(
+        config, SimReflectivityConfig, _DEFAULT_SIM_REFLECTIVITY_CONFIG, name="config"
+    )
+    cfg_dict = cfg.to_dict()
+
+    if is_dataset(temperature):
+        ds = temperature
+        t_da = _resolve_sim_ref_ds_var(ds, None, ("t", "temperature"), "temperature")
+        p_obj = _resolve_sim_ref_ds_var(ds, pressure, ("p", "pressure", "presf"), "pressure")
+        q_obj = _resolve_sim_ref_ds_var(ds, specific_humidity, ("q", "specific_humidity"), "specific_humidity", required=False)
+        ql_obj = _resolve_sim_ref_ds_var(ds, cloud_liquid, ("ql", "clwc", "cloud_liquid"), "cloud_liquid", required=False)
+        qr_obj = _resolve_sim_ref_ds_var(ds, rain, ("qr", "crwc", "rain"), "rain", required=False)
+        qi_obj = _resolve_sim_ref_ds_var(ds, cloud_ice, ("qi", "ciwc", "cloud_ice"), "cloud_ice", required=False)
+        qs_obj = _resolve_sim_ref_ds_var(ds, snow, ("qs", "cswc", "snow"), "snow", required=False)
+        qg_obj = _resolve_sim_ref_ds_var(ds, graupel, ("qg", "cgwc", "graupel"), "graupel", required=False)
+        rm_obj = _resolve_sim_ref_ds_var(ds, r_moist, ("r_moist",), "r_moist", required=False)
+        return diagnose_simulated_reflectivity(
+            t_da,
+            p_obj,
+            specific_humidity=q_obj,
+            cloud_liquid=ql_obj,
+            rain=qr_obj,
+            cloud_ice=qi_obj,
+            snow=qs_obj,
+            graupel=qg_obj,
+            r_moist=rm_obj,
+            units=units,
+            config=cfg,
+            keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            budget=budget,
+            policy=policy,
+        )
+
+    if pressure is None:
+        raise ValueError("pressure is required for diagnose_simulated_reflectivity")
+
+    raw_args = (
+        temperature,
+        pressure,
+        specific_humidity,
+        cloud_liquid,
+        rain,
+        cloud_ice,
+        snow,
+        graupel,
+        r_moist,
+    )
+    if is_dataarray(temperature):
+        aligned_args: list[Any] = [temperature]
+        t_dims = temperature.dims
+        for arg in raw_args[1:]:
+            if is_dataarray(arg) and arg.dims != t_dims:
+                if set(arg.dims) == set(t_dims):
+                    arg = arg.transpose(*t_dims)
+                elif set(arg.dims).issubset(set(t_dims)):
+                    sub_dims = tuple(d for d in t_dims if d in arg.dims)
+                    if arg.dims != sub_dims:
+                        arg = arg.transpose(*sub_dims)
+                    missing_dims = {d: temperature.sizes[d] for d in t_dims if d not in sub_dims}
+                    if missing_dims:
+                        arg = arg.expand_dims(missing_dims).transpose(*t_dims)
+                else:
+                    raise ValueError(
+                        f"DataArray input dims {arg.dims} are incompatible with temperature dims {t_dims}"
+                    )
+            aligned_args.append(arg)
+        inputs = [_as_raw(x) for x in aligned_args]
+    else:
+        inputs = [_as_raw(x) for x in raw_args]
+
+    if any(is_dask_array(a) for a in inputs if a is not None):
+        d_primary = next(a for a in inputs if is_dask_array(a))
+        active_pos = [i for i, a in enumerate(inputs) if a is not None]
+        out_dtype = (
+            np.dtype(np.float32)
+            if np.dtype(inputs[0].dtype) == np.float32
+            else np.dtype(np.float64)
+        )
+
+        def _blk_refl(*blocks: np.ndarray) -> np.ndarray:
+            full: list[np.ndarray | None] = [None] * 9
+            for idx, b in zip(active_pos, blocks):
+                full[idx] = b
+            res = diagnose_simulated_reflectivity_kernel(
+                full[0],
+                full[1],
+                specific_humidity=full[2],
+                cloud_liquid=full[3],
+                rain=full[4],
+                cloud_ice=full[5],
+                snow=full[6],
+                graupel=full[7],
+                r_moist=full[8],
+                compute_mmh=compute_mmh,
+                compute_dbz=compute_dbz,
+                config=cfg_dict,
+            )
+            if len(out_keys) == 1:
+                return res[out_keys[0]]
+            return np.stack([res[k] for k in out_keys], axis=0)
+
+        if len(out_keys) == 1:
+            out_d = _lazy_map_aligned_arrays(
+                [inputs[i] for i in active_pos],
+                _blk_refl,
+                out_dtype=out_dtype,
+                target_chunks=d_primary.chunks,
+            )
+            raw = {out_keys[0]: out_d}
+        else:
+            stacked = _lazy_map_aligned_arrays(
+                [inputs[i] for i in active_pos],
+                _blk_refl,
+                out_dtype=out_dtype,
+                target_chunks=d_primary.chunks,
+                out_keys_len=len(out_keys),
+            )
+            raw = {k: stacked[i] for i, k in enumerate(out_keys)}
+    else:
+        t_arr = inputs[0]
+
+        def _run_refl(s_in: list[Any]) -> dict[str, np.ndarray]:
+            return diagnose_simulated_reflectivity_kernel(
+                s_in[0],
+                s_in[1],
+                specific_humidity=s_in[2],
+                cloud_liquid=s_in[3],
+                rain=s_in[4],
+                cloud_ice=s_in[5],
+                snow=s_in[6],
+                graupel=s_in[7],
+                r_moist=s_in[8],
+                compute_mmh=compute_mmh,
+                compute_dbz=compute_dbz,
+                config=cfg_dict,
+            )
+
+        raw = _run_dict_slabbed(
+            inputs,
+            lead_shape=t_arr.shape,
+            itemsize=t_arr.dtype.itemsize,
+            op_name="diagnose_simulated_reflectivity",
+            scratch_mult=10,
+            kernel_fn=_run_refl,
+            chunk_size=chunk_size,
+            budget=budget,
+            policy=policy,
+        )
+
+    unit_attrs = {"simr": "mm h-1", "sredb": "dBZ"}
+    if is_dataarray(temperature):
+        xr = import_xarray()
+        base_attrs = dict(temperature.attrs) if keep_attrs else {}
+        if len(out_keys) == 1:
+            k = out_keys[0]
+            attrs = dict(base_attrs)
+            attrs["units"] = unit_attrs[k]
+            attrs = append_history(attrs, f"fullpos diagnose_simulated_reflectivity units={units_norm}")
+            return xr.DataArray(
+                raw[k],
+                dims=temperature.dims,
+                coords=temperature.coords,
+                name=k,
+                attrs=attrs,
+            )
+        return xr.Dataset(
+            {
+                k: xr.DataArray(
+                    raw[k],
+                    dims=temperature.dims,
+                    coords=temperature.coords,
+                    name=k,
+                    attrs={**base_attrs, "units": unit_attrs[k]},
+                )
+                for k in out_keys
+            },
+            attrs=append_history(base_attrs, "fullpos diagnose_simulated_reflectivity units=both"),
+        )
+    if len(out_keys) == 1:
+        return raw[out_keys[0]]
+    return raw
