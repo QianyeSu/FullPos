@@ -11,6 +11,7 @@ pub mod error;
 pub mod fast_math;
 pub mod grid;
 pub mod healpix;
+pub mod layout;
 pub mod planner;
 pub mod precision;
 pub mod runtime_config;
@@ -22,6 +23,7 @@ pub mod thread_pool;
 pub use error::{FullposError, Result};
 pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpec};
 pub use healpix::{fij_corner_to_z_lon, healpix_reorder_batch, HealpixGridSpec, HealpixOrder};
+pub use layout::{apply_optional_mask_to_nan, transpose_2d_row_to_col, transpose_3d_row_to_col};
 pub use planner::{
     adjust_batch_window, adjust_batch_window_capped, adjust_batch_window_multiprocess,
     adjust_batch_window_with_env, adjust_batch_window_with_policy_env,
