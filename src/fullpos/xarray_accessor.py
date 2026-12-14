@@ -31,6 +31,10 @@ from ._physics.gravity_wave import (
     _GravityWaveDatasetMixin,
 )
 from ._physics.pbl import _PblDataArrayMixin, _PblDatasetMixin
+from ._vertical._hybrid_dynamics_accessor import (
+    _HybridDynamicsDataArrayMixin,
+    _HybridDynamicsDatasetMixin,
+)
 from ._xarray_compat import (
     import_xarray,
     is_dataarray,
@@ -703,6 +707,12 @@ class _FullposAccessorBase(Generic[_ObjT]):
     def _call_physics(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
         return _call_op(".physics", op_name, *args, **kwargs)
 
+    def _call_hybrid_dyn(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
+        return _call_op("._vertical.hybrid_dynamics", op_name, *args, **kwargs)
+
+    def _call_mass_corr(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
+        return _call_op(".mass_correction", op_name, *args, **kwargs)
+
     def plan_worker_pool(
         self, task_count: int | None = None, *, level_dim: str | None = None,
         per_worker_base_bytes: int = 0, extra_private_bytes: int = 0,
@@ -735,6 +745,7 @@ class FullposDataArrayAccessor(
     _AerosolDataArrayMixin,
     _ConvectionDataArrayMixin,
     _GravityWaveDataArrayMixin,
+    _HybridDynamicsDataArrayMixin,
     _FullposAccessorBase["xr.DataArray"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects."""
@@ -1513,6 +1524,7 @@ class FullposDatasetAccessor(
     _AerosolDatasetMixin,
     _ConvectionDatasetMixin,
     _GravityWaveDatasetMixin,
+    _HybridDynamicsDatasetMixin,
     _FullposAccessorBase["xr.Dataset"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.Dataset`` objects."""

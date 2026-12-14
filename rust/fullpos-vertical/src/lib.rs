@@ -15,6 +15,7 @@ pub mod conservative_remap;
 pub mod constants;
 pub mod diagnostics;
 pub(crate) mod fast_math;
+pub mod hybrid_dynamics;
 pub mod hydrostatic;
 pub mod mass_streamfunction;
 pub mod pp_chain;
@@ -77,6 +78,18 @@ pub use diagnostics::{
     ppthpw_point, ppthpw_point_with_constants, ppthpw_with_constants, pressure_ppvvel, seapre,
     seapre_batch, seapre_hybrid, troplev, troplev_col, troplev_with_constants, CapeBounds,
     CapeCinResult, CapeConfig, SrhResult, StormMotionMode, TropopauseConfig, TropopauseResult,
+};
+pub use hybrid_dynamics::{
+    diagnose_geopotential_gradient_batch, diagnose_pressure_gradient_force_batch, gpcty,
+    gpcty_batch_with_constants, gpcty_col, gpgrgeo, gpgrgeo_batch_with_constants, gpgrgeo_col,
+    gpgrp, gpgrp_batch_with_constants, gpgrp_col, gpgrxyb, gpgrxyb_batch_with_constants,
+    gpgrxyb_col, gphpre_extended, gphpre_extended_col, gphpre_extended_with_constants,
+    gppwc_delp_col, gppwc_hybrid, gppwc_hybrid_batch_with_constants, gppwc_presh,
+    gppwc_presh_batch_with_constants, gppwc_presh_col, gptco3_delp,
+    gptco3_delp_batch_with_constants, gptco3_delp_col, gptco3_hybrid,
+    gptco3_hybrid_batch_with_constants, DiagnosedPressureGradientForce, GeopotentialGradientResult,
+    GpctyResult, GpgrxybResult, GphpreExtended, HybridDynamicsConstants,
+    PressureGradientForceResult, StreamingColumnTracerAccumulator,
 };
 pub use hydrostatic::{
     diagnose_potential_vorticity, diagnose_potential_vorticity_with_constants, foealfa,

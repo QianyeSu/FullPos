@@ -252,6 +252,21 @@ Common imports:
        gpiet,
        pressure_pp2dint,
        vertical_capabilities,
+       HybridDynamicsConstants,
+       StreamingColumnTracerAccumulator,
+       diagnose_gphpre_extended,
+       diagnose_gpgrxyb,
+       diagnose_gpgrgeo,
+       diagnose_gpgrp,
+       diagnose_geopotential_gradient,
+       diagnose_pressure_gradient_force,
+       diagnose_gpcty,
+       diagnose_gppwc,
+       diagnose_gptco3,
+       MassCorrectionConstants,
+       solve_spherical_poisson,
+       spectral_flux_divergence,
+       diagnose_gpmasscor,
    )
 
 Use ``capabilities()`` to inspect the current native feature boundary from

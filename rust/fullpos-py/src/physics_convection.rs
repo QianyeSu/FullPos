@@ -23,7 +23,7 @@ use fullpos_physics::convection::{
 use numpy::Element;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyTuple};
+use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
 use crate::ffi::{

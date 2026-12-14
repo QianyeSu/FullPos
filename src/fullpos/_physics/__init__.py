@@ -18,6 +18,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "GravityWaveConfig": (".gravity_wave", "GravityWaveConfig"),
     "GravityWaveConstants": (".gravity_wave", "GravityWaveConstants"),
     "GwdLevels": (".gravity_wave", "GwdLevels"),
+    "HybridDynamicsConstants": (".._vertical.hybrid_dynamics", "HybridDynamicsConstants"),
     "LIGHTNING_MODES": (".convection", "LIGHTNING_MODES"),
     "LINOX_PROFILE_MODES": (".convection", "LINOX_PROFILE_MODES"),
     "MoistThermoConstants": (".moist_thermo", "MoistThermoConstants"),
@@ -35,6 +36,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "SEA_SALT_SCHEMES": (".aerosol", "SEA_SALT_SCHEMES"),
     "SPECTRAL_BINS_OPERATIONAL": (".gravity_wave", "SPECTRAL_BINS_OPERATIONAL"),
     "SPECTRAL_BINS_SIMPLIFIED": (".gravity_wave", "SPECTRAL_BINS_SIMPLIFIED"),
+    "StreamingColumnTracerAccumulator": (
+        ".._vertical.hybrid_dynamics",
+        "StreamingColumnTracerAccumulator",
+    ),
     "SurfaceLayerConstants": (".surface_layer", "SurfaceLayerConstants"),
     "ThermodynamicConstants": (".._vertical.constants", "ThermodynamicConstants"),
     "VISIBILITY_ALGORITHMS": (".clouds_fog", "VISIBILITY_ALGORITHMS"),
@@ -59,6 +64,17 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "diagnose_dust_emission_potential": (".aerosol", "diagnose_dust_emission_potential"),
     "diagnose_edmf_pbl": (".convection", "diagnose_edmf_pbl"),
     "diagnose_eis": (".pbl", "diagnose_eis"),
+    "diagnose_geopotential_gradient": (
+        ".._vertical.hybrid_dynamics",
+        "diagnose_geopotential_gradient",
+    ),
+    "diagnose_gpcty": (".._vertical.hybrid_dynamics", "diagnose_gpcty"),
+    "diagnose_gpgrgeo": (".._vertical.hybrid_dynamics", "diagnose_gpgrgeo"),
+    "diagnose_gpgrp": (".._vertical.hybrid_dynamics", "diagnose_gpgrp"),
+    "diagnose_gpgrxyb": (".._vertical.hybrid_dynamics", "diagnose_gpgrxyb"),
+    "diagnose_gphpre_extended": (".._vertical.hybrid_dynamics", "diagnose_gphpre_extended"),
+    "diagnose_gppwc": (".._vertical.hybrid_dynamics", "diagnose_gppwc"),
+    "diagnose_gptco3": (".._vertical.hybrid_dynamics", "diagnose_gptco3"),
     "diagnose_inversion_strength": (".pbl", "diagnose_inversion_strength"),
     "diagnose_layer_richardson": (".pbl", "diagnose_layer_richardson"),
     "diagnose_lcl": (".moist_thermo", "diagnose_lcl"),
@@ -79,6 +95,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "diagnose_pbl_height": (".pbl", "diagnose_pbl_height"),
     "diagnose_precip_type": (".clouds_fog", "diagnose_precip_type"),
+    "diagnose_pressure_gradient_force": (
+        ".._vertical.hybrid_dynamics",
+        "diagnose_pressure_gradient_force",
+    ),
     "diagnose_refractivity_ducting": (".pbl", "diagnose_refractivity_ducting"),
     "diagnose_satur": (".moist_thermo", "diagnose_satur"),
     "diagnose_screen_level": (".surface_layer", "diagnose_screen_level"),
@@ -128,6 +148,19 @@ __all__ = sorted(_OBJECT_EXPORTS)
 if TYPE_CHECKING:
     from .._vertical.constants import (
         ThermodynamicConstants as ThermodynamicConstants,
+    )
+    from .._vertical.hybrid_dynamics import (
+        HybridDynamicsConstants as HybridDynamicsConstants,
+        StreamingColumnTracerAccumulator as StreamingColumnTracerAccumulator,
+        diagnose_geopotential_gradient as diagnose_geopotential_gradient,
+        diagnose_gpcty as diagnose_gpcty,
+        diagnose_gpgrgeo as diagnose_gpgrgeo,
+        diagnose_gpgrp as diagnose_gpgrp,
+        diagnose_gpgrxyb as diagnose_gpgrxyb,
+        diagnose_gphpre_extended as diagnose_gphpre_extended,
+        diagnose_gppwc as diagnose_gppwc,
+        diagnose_gptco3 as diagnose_gptco3,
+        diagnose_pressure_gradient_force as diagnose_pressure_gradient_force,
     )
     from ._dispatch import (
         physics_capabilities as physics_capabilities,

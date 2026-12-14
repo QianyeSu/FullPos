@@ -40,6 +40,7 @@ from .pbl import (
 _BOOL_DTYPE = np.dtype(np.bool_)
 _U8_DTYPE = np.dtype(np.uint8)
 _U32_DTYPE = np.dtype(np.uint32)
+_F64_DTYPE = np.dtype(np.float64)
 _HALF_DIM_CANDIDATES = ("half_level", "level_half", "p_half", "p_h", "ilev", "ph_lev")
 
 
@@ -50,6 +51,8 @@ def _is_nan_val(val: Any) -> bool:
 def _dtype_from_kind(kind: str, work_dtype: np.dtype[Any]) -> np.dtype[Any]:
     if kind == "float":
         return work_dtype
+    if kind == "f64":
+        return _F64_DTYPE
     if kind == "bool":
         return _BOOL_DTYPE
     if kind == "u8":
@@ -57,6 +60,30 @@ def _dtype_from_kind(kind: str, work_dtype: np.dtype[Any]) -> np.dtype[Any]:
     if kind == "u32":
         return _U32_DTYPE
     raise ValueError(f"unsupported physics dtype kind {kind!r}")
+
+
+def _chunk_to_col_lev(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
+    ax = v_axis + arr.ndim if v_axis < 0 else v_axis
+    moved = arr if ax == arr.ndim - 1 else np.moveaxis(arr, ax, -1)
+    nlev_c = moved.shape[-1]
+    ncol_c = moved.size // max(1, nlev_c)
+    contig = (
+        moved
+        if (moved.dtype == dtype and moved.flags.c_contiguous)
+        else np.ascontiguousarray(moved, dtype=dtype)
+    )
+    return contig.reshape((ncol_c, nlev_c))
+
+
+def _restore_3d_from_col_lev(
+    arr_2d: np.ndarray,
+    spatial_shape: tuple[int, ...],
+    v_axis: int,
+) -> np.ndarray:
+    nlev_c = arr_2d.shape[1]
+    reshaped = arr_2d.reshape((*spatial_shape, nlev_c))
+    ax = v_axis + reshaped.ndim if v_axis < 0 else v_axis
+    return reshaped if ax == reshaped.ndim - 1 else np.moveaxis(reshaped, -1, ax)
 
 
 def _extract_sfc_flat(
@@ -713,8 +740,11 @@ def run_multi_field_column_op(
     budget: ResourceBudget | None,
     min_nlev: int = 1,
     primary_is_half: bool = False,
+    layout: str = "lev_col",
 ) -> dict[str, Any]:
     """Run a multi-field 3D/2D column physics operator with lazy Dask or 1x slabbed execution."""
+    if layout not in ("lev_col", "col_lev"):
+        raise ValueError(f"unsupported column layout {layout!r}; expected 'lev_col' or 'col_lev'")
     if is_dataset(primary):
         raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
 
@@ -822,6 +852,9 @@ def run_multi_field_column_op(
     ]
     has_lazy = any(_has_lazy_storage(item) for item in all_inputs)
 
+    to_2d = _chunk_to_col_lev if layout == "col_lev" else _chunk_to_2d
+    restore_3d = _restore_3d_from_col_lev if layout == "col_lev" else _restore_3d_from_2d
+
     def _run_block(
         blk_full: Sequence[Any],
         blk_half: Sequence[Any],
@@ -830,12 +863,12 @@ def run_multi_field_column_op(
         blk_spatial: tuple[int, ...],
     ) -> tuple[np.ndarray, ...]:
         full_2d = {
-            name: _chunk_to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
+            name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
             for (name, _, dkind), arr in zip(aligned_full, blk_full)
             if arr is not None
         }
         half_2d = {
-            name: _chunk_to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
+            name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
             for (name, _, dkind), arr in zip(aligned_half, blk_half)
             if arr is not None
         }
@@ -856,7 +889,7 @@ def run_multi_field_column_op(
         for key, kind, _ in output_specs:
             val = np.asarray(raw_res[key])
             if kind in ("full", "half"):
-                outs.append(_restore_3d_from_2d(val, blk_spatial, blk_v_axis))
+                outs.append(restore_3d(val, blk_spatial, blk_v_axis))
             else:
                 outs.append(val.reshape(blk_spatial))
         return tuple(outs)
