@@ -27,6 +27,7 @@ from .._resource_budget import (
 )
 from .._xarray_compat import import_xarray, is_dataset
 from ..grids import (
+    CubedSphereGrid,
     CurvilinearGrid,
     GaussianGrid,
     HealpixGrid,
@@ -241,6 +242,8 @@ def _grid_kind_label(grid: Any) -> str:
         return "gaussian_reduced" if grid.is_reduced else "gaussian"
     if isinstance(grid, HealpixGrid):
         return "healpix"
+    if isinstance(grid, CubedSphereGrid):
+        return "cubed_sphere"
     if isinstance(grid, (CurvilinearGrid, ProjectedGrid)):
         return "curvilinear"
     return "unstructured"
@@ -864,7 +867,7 @@ def _grid_dims_array(grid: Any) -> np.ndarray:
     shape = _horizontal_shape(grid)
     if len(shape) == 2:
         return np.asarray([int(shape[1]), int(shape[0])], dtype=np.int32)
-    return np.asarray([int(shape[0])], dtype=np.int32)
+    return np.asarray([int(np.prod(shape))], dtype=np.int32)
 
 
 def _grid_coords_1d(
@@ -912,6 +915,21 @@ def _write_netcdf_dataset(
     return dest
 
 
+def _grid_cell_areas_1d(grid: Any) -> np.ndarray | None:
+    if isinstance(grid, CubedSphereGrid) or hasattr(grid, "cell_areas_sr"):
+        sr_attr = getattr(grid, "cell_areas_sr", None)
+        if sr_attr is not None:
+            raw = sr_attr() if callable(sr_attr) else sr_attr
+            if raw is not None:
+                return np.ascontiguousarray(np.asarray(raw, dtype=np.float64).reshape(-1))
+    areas_attr = getattr(grid, "cell_areas", None)
+    if areas_attr is not None:
+        raw = areas_attr() if callable(areas_attr) else areas_attr
+        if raw is not None:
+            return np.ascontiguousarray(np.asarray(raw, dtype=np.float64).reshape(-1))
+    return None
+
+
 def _collect_export_aux(regridder: Any, *, n_src: int, n_tgt: int) -> dict[str, np.ndarray]:
     meta = getattr(regridder, "_weight_metadata", None) or {}
     out: dict[str, np.ndarray] = {}
@@ -921,18 +939,14 @@ def _collect_export_aux(regridder: Any, *, n_src: int, n_tgt: int) -> dict[str, 
             expected = n_src if canonical.endswith("_a") else n_tgt
             if arr.size == expected:
                 out[canonical] = arr
-    if "area_a" not in out:
-        src_areas = getattr(regridder.source_grid, "cell_areas", None)
-        if src_areas is not None:
-            arr = np.ascontiguousarray(np.asarray(src_areas, dtype=np.float64).reshape(-1))
-            if arr.size == n_src:
-                out["area_a"] = arr
-    if "area_b" not in out:
-        tgt_areas = getattr(regridder.target_grid, "cell_areas", None)
-        if tgt_areas is not None:
-            arr = np.ascontiguousarray(np.asarray(tgt_areas, dtype=np.float64).reshape(-1))
-            if arr.size == n_tgt:
-                out["area_b"] = arr
+    for canonical, grid, expected_n in (
+        ("area_a", regridder.source_grid, n_src),
+        ("area_b", regridder.target_grid, n_tgt),
+    ):
+        if canonical not in out:
+            area_arr = _grid_cell_areas_1d(grid)
+            if area_arr is not None and area_arr.size == expected_n:
+                out[canonical] = area_arr
     return out
 
 
