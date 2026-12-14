@@ -792,7 +792,7 @@ impl DepthColScratch {
 /// Check whether `z_val` lies strictly below the seafloor `bottom_depth` (accounting for
 /// coordinate sign: positive-downward `z > H` or positive-upward `z < -|H|`).
 #[inline]
-fn is_below_seafloor(z_val: f64, bottom_depth: f64, positive_down: bool) -> bool {
+pub(crate) fn is_below_seafloor(z_val: f64, bottom_depth: f64, positive_down: bool) -> bool {
     if positive_down {
         z_val > bottom_depth
     } else {

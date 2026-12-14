@@ -8,20 +8,21 @@ use fullpos_vertical::{
     diagnose_tcwv_strided_with_constants, diagnose_tropopause_hybrid_with_config,
     diagnose_wind_gust_with_options, finalize_budget, folh_with_constants, fpcincape,
     ocean_conservative_remap_depth_strided, ocean_potential_density,
-    ocean_vertical_interp_depth_strided, ocean_vertical_interp_isopycnal_strided, ppflev, ppinit,
-    ppq, ppt, ppuv, pressure_ppgeop_with_constants, vertical_velocity_strided, BoundSpec,
-    BudgetConfig, BudgetFormulation, CapeConfig, ColumnIntegralConfig, ConservativeRemapConfig,
-    ConservativeRemapMethod, FreezingCrossingMode, IsopycnalInversionMode, LevelLocation,
-    MergeableAccumulator, OceanDepthMethod, OceanEos, OceanExtrapolateMode, OceanStreamMode,
-    OutOfBoundsPolicy, PtypeOptions, StormMotionMode, StreamingAccumulator,
-    StreamingBudgetAccumulator, StreamingCapeCinAccumulator, StreamingCloudBaseAccumulator,
-    StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode, StreamingColumnIntegralOutput,
-    StreamingConservativeRemapAccumulator, StreamingFreezingLevelAccumulator,
-    StreamingOceanVerticalAccumulator, StreamingPrecipitationTypeAccumulator,
-    StreamingSrhAccumulator, StreamingTropopauseAccumulator, StreamingVerticalInterpAccumulator,
-    StreamingVerticalVelocityState, StreamingWindGustAccumulator, StridedLayout, SubfreezingMode,
-    SurfaceLayout, ThermodynamicConstants, TropopauseConfig, VerticalCoord,
-    VerticalStreamInterpMode, VerticalVelocityConfig, VerticalVelocityOutput,
+    ocean_vertical_interp_depth_strided, ocean_vertical_interp_isopycnal_strided,
+    pressure_ppgeop_with_constants, pressure_ppq, pressure_ppt_with_constants, pressure_ppuv,
+    vertical_velocity_strided, BoundSpec, BudgetConfig, BudgetFormulation, CapeConfig,
+    ColumnIntegralConfig, ConservativeRemapConfig, ConservativeRemapMethod, FreezingCrossingMode,
+    IsopycnalInversionMode, LevelLocation, MergeableAccumulator, OceanDepthMethod, OceanEos,
+    OceanExtrapolateMode, OceanStreamMode, OutOfBoundsPolicy, PtypeOptions, StormMotionMode,
+    StreamingAccumulator, StreamingBudgetAccumulator, StreamingCapeCinAccumulator,
+    StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
+    StreamingColumnIntegralOutput, StreamingConservativeRemapAccumulator,
+    StreamingFreezingLevelAccumulator, StreamingOceanVerticalAccumulator,
+    StreamingPrecipitationTypeAccumulator, StreamingSrhAccumulator, StreamingTropopauseAccumulator,
+    StreamingVerticalInterpAccumulator, StreamingVerticalVelocityState,
+    StreamingWindGustAccumulator, StridedLayout, SubfreezingMode, SurfaceLayout,
+    ThermodynamicConstants, TropopauseConfig, VerticalCoord, VerticalStreamInterpMode,
+    VerticalVelocityConfig, VerticalVelocityOutput,
 };
 
 fn build_l20_hybrid() -> (Vec<f64>, Vec<f64>) {
@@ -663,33 +664,10 @@ fn test_conservative_pp_and_ocean_streaming_parity() {
     }
 
     // 2. Vertical interpolation: PPQ, PPT, PPUV, PPGEOP
-    let mut presh_all = Vec::with_capacity(ncol * (nlev + 1));
-    let mut presf_all = Vec::with_capacity(ncol * nlev);
-    for j in 0..ncol {
-        for k in 0..=nlev {
-            let ph = ak[k] + bk[k] * ps[j];
-            presh_all.push(if k == 0 && ph <= 0.1 { 0.1 } else { ph });
-        }
-        for k in 0..nlev {
-            let p0 = ak[k] + bk[k] * ps[j];
-            let p1 = ak[k + 1] + bk[k + 1] * ps[j];
-            presf_all.push(0.5 * (p0 + p1));
-        }
-    }
     let tgt_p = vec![25_000.0, 50_000.0, 85_000.0, 102_000.0];
     let n_p = tgt_p.len();
-    let tgt_p_2d: Vec<f64> = (0..ncol).flat_map(|_| tgt_p.iter().copied()).collect();
-    let init = ppinit(&presh_all, &presf_all, ncol, nlev).unwrap();
-    let brackets = ppflev(&init, &tgt_p_2d, n_p).unwrap();
-
-    let ref_ppq = ppq(&init, &brackets, &q, &tgt_p_2d).unwrap();
-    let ref_ppt = ppt(&init, &brackets, &t, &tgt_p_2d).unwrap();
-    let (ref_u, ref_v) = ppuv(&init, &brackets, &u, &v, &tgt_p_2d).unwrap();
-
-    let ref_geop = pressure_ppgeop_with_constants(
-        &t, None, ncol, nlev, &ak, &bk, &ps, &orog, &tgt_p, false, &tc,
-    )
-    .unwrap();
+    let (ref_ppq, ref_ppt, ref_u, ref_v, ref_geop) =
+        build_pp_reference(&ak, &bk, &ps, &orog, (&t, &q, &u, &v), &tgt_p, tc);
 
     for &cl in &[1usize, 4, 16, nlev] {
         let mut a_q = StreamingVerticalInterpAccumulator::new_hybrid(
@@ -1686,27 +1664,9 @@ fn build_pp_reference(
     let (t_flat, q_flat, u_flat, v_flat) = fields;
     let ncol = ps.len();
     let nlev = ak.len() - 1;
-    let n_p = tgt_p.len();
-    let mut presh_all = Vec::with_capacity(ncol * (nlev + 1));
-    let mut presf_all = Vec::with_capacity(ncol * nlev);
-    for &ps_j in ps {
-        for k in 0..=nlev {
-            let ph = ak[k] + bk[k] * ps_j;
-            presh_all.push(if k == 0 && ph <= 0.1 { 0.1 } else { ph });
-        }
-        for k in 0..nlev {
-            let p0 = ak[k] + bk[k] * ps_j;
-            let p1 = ak[k + 1] + bk[k + 1] * ps_j;
-            presf_all.push(0.5 * (p0 + p1));
-        }
-    }
-    let tgt_p_2d: Vec<f64> = (0..ncol).flat_map(|_| tgt_p.iter().copied()).collect();
-    let init = ppinit(&presh_all, &presf_all, ncol, nlev).unwrap();
-    let brackets = ppflev(&init, &tgt_p_2d, n_p).unwrap();
-
-    let ref_ppq = ppq(&init, &brackets, q_flat, &tgt_p_2d).unwrap();
-    let ref_ppt = ppt(&init, &brackets, t_flat, &tgt_p_2d).unwrap();
-    let (ref_u, ref_v) = ppuv(&init, &brackets, u_flat, v_flat, &tgt_p_2d).unwrap();
+    let ref_ppq = pressure_ppq(q_flat, ncol, nlev, ak, bk, ps, tgt_p).unwrap();
+    let ref_ppt = pressure_ppt_with_constants(t_flat, ncol, nlev, ak, bk, ps, tgt_p, &tc).unwrap();
+    let (ref_u, ref_v) = pressure_ppuv(u_flat, v_flat, ncol, nlev, ak, bk, ps, tgt_p).unwrap();
 
     let ref_geop = pressure_ppgeop_with_constants(
         t_flat, None, ncol, nlev, ak, bk, ps, orog, tgt_p, false, &tc,
