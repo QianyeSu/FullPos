@@ -52,10 +52,34 @@ fn extract_opt_1d_or_2d_f64<'py>(
     py: Python<'py>,
     obj: Option<&Bound<'py, PyAny>>,
     name: &str,
-) -> PyResult<Option<Buf1Or2D<'py, f64>>> {
+) -> PyResult<Option<(bool, usize, usize, Buf1Or2D<'py, f64>)>> {
     obj.filter(|o| !o.is_none())
-        .map(|o| Ok(extract_1d_or_2d::<f64>(py, o, name, "float64")?.3))
+        .map(|o| extract_1d_or_2d::<f64>(py, o, name, "float64"))
         .transpose()
+}
+
+fn check_surface_layout(
+    is_2d: bool,
+    d0: usize,
+    d1: usize,
+    t_is_3d: bool,
+    n_outer: usize,
+    n_inner: usize,
+    name: &str,
+) -> PyResult<()> {
+    if is_2d {
+        if !t_is_3d || d0 != n_outer || d1 != n_inner {
+            return Err(PyValueError::new_err(format!(
+                "{name} 2D shape ({d0}, {d1}) does not match t column layout (is_3d={t_is_3d}, {n_outer}, {n_inner})"
+            )));
+        }
+    } else if d0 != n_outer * n_inner {
+        return Err(PyValueError::new_err(format!(
+            "{name} length {d0} does not match ncol ({})",
+            n_outer * n_inner
+        )));
+    }
+    Ok(())
 }
 
 fn check_layout_match(
@@ -93,6 +117,8 @@ fn run_apache_927_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     ps_s: &[f64],
     target: ApacheTarget<'_>,
     nout: usize,
+    tp_layout: Option<(bool, usize, usize, usize)>,
+    surface_layouts: &[(&str, Option<(bool, usize, usize)>)],
     tps_s: Option<&[f64]>,
     oro1_s: Option<&[f64]>,
     oro2_s: Option<&[f64]>,
@@ -103,6 +129,15 @@ fn run_apache_927_typed<'py, T: FfiFloat + ZeroAllocFloat>(
 ) -> PyResult<Apache927PyReturn<'py>> {
     let (is_3d, n_outer, nlev, n_inner, t_b) = extract_2d_or_3d::<T>(py, t, "t", T::DTYPE_NAME)?;
     let expected = (is_3d, n_outer, nlev, n_inner);
+
+    if let Some(tp_l) = tp_layout {
+        check_layout_match((is_3d, n_outer, nout, n_inner), tp_l, "target_pressures")?;
+    }
+    for &(sname, slayout) in surface_layouts {
+        if let Some((is_2d, d0, d1)) = slayout {
+            check_surface_layout(is_2d, d0, d1, is_3d, n_outer, n_inner, sname)?;
+        }
+    }
 
     let u_b = extract_opt_2d_or_3d_checked::<T>(py, u, "u", expected)?;
     let v_b = extract_opt_2d_or_3d_checked::<T>(py, v, "v", expected)?;
@@ -159,9 +194,13 @@ fn run_fpps_typed<'py, T: FfiFloat>(
     ps_s: &[f64],
     oro1_s: &[f64],
     oro2_s: &[f64],
+    surface_layouts: &[(&str, (bool, usize, usize))],
     tc_opt: Option<&ThermodynamicConstants>,
 ) -> PyResult<Vec<f64>> {
     let (is_3d, n_outer, nlev, n_inner, t_b) = extract_2d_or_3d::<T>(py, t, "t", T::DTYPE_NAME)?;
+    for &(sname, (is_2d, d0, d1)) in surface_layouts {
+        check_surface_layout(is_2d, d0, d1, is_3d, n_outer, n_inner, sname)?;
+    }
     let q_b = extract_opt_2d_or_3d_checked::<T>(py, q, "q", (is_3d, n_outer, nlev, n_inner))?;
     let t_s = t_b.as_slice();
     let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
@@ -235,12 +274,12 @@ fn apache_remap_927<'py>(
     let tc_opt = extract_constants(py, constants)?;
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
-    let (_, _, _, ps_b) = extract_1d_or_2d::<f64>(py, ps, "ps", "float64")?;
-    let tps_b = extract_opt_1d_or_2d_f64(py, target_ps, "target_ps")?;
-    let oro1_b = extract_opt_1d_or_2d_f64(py, source_orography, "source_orography")?;
-    let oro2_b = extract_opt_1d_or_2d_f64(py, target_orography, "target_orography")?;
-    let pts1_b = extract_opt_1d_or_2d_f64(py, pts1, "pts1")?;
-    let pts2_b = extract_opt_1d_or_2d_f64(py, pts2, "pts2")?;
+    let (ps_2d, ps_d0, ps_d1, ps_b) = extract_1d_or_2d::<f64>(py, ps, "ps", "float64")?;
+    let tps_ex = extract_opt_1d_or_2d_f64(py, target_ps, "target_ps")?;
+    let oro1_ex = extract_opt_1d_or_2d_f64(py, source_orography, "source_orography")?;
+    let oro2_ex = extract_opt_1d_or_2d_f64(py, target_orography, "target_orography")?;
+    let pts1_ex = extract_opt_1d_or_2d_f64(py, pts1, "pts1")?;
+    let pts2_ex = extract_opt_1d_or_2d_f64(py, pts2, "pts2")?;
 
     let mode_count = usize::from(target_levels.is_some())
         + usize::from(target_pressures.is_some())
@@ -268,23 +307,32 @@ fn apache_remap_927<'py>(
         }
     };
 
-    let (target, nout): (ApacheTarget<'_>, usize) = if let Some(ref b) = tlv_b {
-        let s = b.as_slice();
-        (ApacheTarget::Constant(s), s.len())
-    } else if let Some((_, _, nout_tp, _, ref b)) = tp_b {
-        (ApacheTarget::PerColumn(b.as_slice()), nout_tp)
-    } else if let Some((ref ak_t, ref bk_t)) = tak_b {
-        let a_s = ak_t.as_slice();
-        let b_s = bk_t.as_slice();
-        if a_s.len() < 2 {
-            return Err(PyValueError::new_err(
-                "target_ak/target_bk must contain at least 2 half levels",
-            ));
-        }
-        (ApacheTarget::Hybrid { ak: a_s, bk: b_s }, a_s.len() - 1)
-    } else {
-        unreachable!("validated mode_count == 1");
-    };
+    let (target, nout, tp_layout): (ApacheTarget<'_>, usize, Option<(bool, usize, usize, usize)>) =
+        if let Some(ref b) = tlv_b {
+            let s = b.as_slice();
+            (ApacheTarget::Constant(s), s.len(), None)
+        } else if let Some((tp_is_3d, tp_outer, nout_tp, tp_inner, ref b)) = tp_b {
+            (
+                ApacheTarget::PerColumn(b.as_slice()),
+                nout_tp,
+                Some((tp_is_3d, tp_outer, nout_tp, tp_inner)),
+            )
+        } else if let Some((ref ak_t, ref bk_t)) = tak_b {
+            let a_s = ak_t.as_slice();
+            let b_s = bk_t.as_slice();
+            if a_s.len() < 2 {
+                return Err(PyValueError::new_err(
+                    "target_ak/target_bk must contain at least 2 half levels",
+                ));
+            }
+            (
+                ApacheTarget::Hybrid { ak: a_s, bk: b_s },
+                a_s.len() - 1,
+                None,
+            )
+        } else {
+            unreachable!("validated mode_count == 1");
+        };
 
     let mut tracer_objs: Vec<Bound<'py, PyAny>> = Vec::new();
     if let Some(seq) = tracers {
@@ -309,11 +357,25 @@ fn apache_remap_927<'py>(
     let ak_s = ak_b.as_slice();
     let bk_s = bk_b.as_slice();
     let ps_s = ps_b.as_slice();
-    let tps_s = tps_b.as_ref().map(Buf1Or2D::as_slice);
-    let oro1_s = oro1_b.as_ref().map(Buf1Or2D::as_slice);
-    let oro2_s = oro2_b.as_ref().map(Buf1Or2D::as_slice);
-    let pts1_s = pts1_b.as_ref().map(Buf1Or2D::as_slice);
-    let pts2_s = pts2_b.as_ref().map(Buf1Or2D::as_slice);
+    let tps_s = tps_ex.as_ref().map(|x| x.3.as_slice());
+    let oro1_s = oro1_ex.as_ref().map(|x| x.3.as_slice());
+    let oro2_s = oro2_ex.as_ref().map(|x| x.3.as_slice());
+    let pts1_s = pts1_ex.as_ref().map(|x| x.3.as_slice());
+    let pts2_s = pts2_ex.as_ref().map(|x| x.3.as_slice());
+    let surface_layouts = [
+        ("ps", Some((ps_2d, ps_d0, ps_d1))),
+        ("target_ps", tps_ex.as_ref().map(|x| (x.0, x.1, x.2))),
+        (
+            "source_orography",
+            oro1_ex.as_ref().map(|x| (x.0, x.1, x.2)),
+        ),
+        (
+            "target_orography",
+            oro2_ex.as_ref().map(|x| (x.0, x.1, x.2)),
+        ),
+        ("pts1", pts1_ex.as_ref().map(|x| (x.0, x.1, x.2))),
+        ("pts2", pts2_ex.as_ref().map(|x| (x.0, x.1, x.2))),
+    ];
 
     dispatch_f32_f64!(
         all_f32,
@@ -330,6 +392,8 @@ fn apache_remap_927<'py>(
             ps_s,
             target,
             nout,
+            tp_layout,
+            &surface_layouts,
             tps_s,
             oro1_s,
             oro2_s,
@@ -360,9 +424,9 @@ fn fpps_terrain_ps<'py>(
     let ak_b = extract_1d::<f64>(py, ak, "ak", "float64")?;
     let bk_b = extract_1d::<f64>(py, bk, "bk", "float64")?;
     let (ps_2d, ps_d0, ps_d1, ps_b) = extract_1d_or_2d::<f64>(py, ps, "ps", "float64")?;
-    let (_, _, _, oro1_b) =
+    let (oro1_2d, oro1_d0, oro1_d1, oro1_b) =
         extract_1d_or_2d::<f64>(py, source_orography, "source_orography", "float64")?;
-    let (_, _, _, oro2_b) =
+    let (oro2_2d, oro2_d0, oro2_d1, oro2_b) =
         extract_1d_or_2d::<f64>(py, target_orography, "target_orography", "float64")?;
 
     let ak_s = ak_b.as_slice();
@@ -370,12 +434,28 @@ fn fpps_terrain_ps<'py>(
     let ps_s = ps_b.as_slice();
     let oro1_s = oro1_b.as_slice();
     let oro2_s = oro2_b.as_slice();
+    let surface_layouts = [
+        ("ps", (ps_2d, ps_d0, ps_d1)),
+        ("source_orography", (oro1_2d, oro1_d0, oro1_d1)),
+        ("target_orography", (oro2_2d, oro2_d0, oro2_d1)),
+    ];
 
     let all_f32 = is_f32_values(py, t) && q.is_none_or(|x| is_f32_values(py, x));
     let out_vec = dispatch_f32_f64!(
         all_f32,
         run_fpps_typed,
-        (py, t, q, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc_opt.as_ref())
+        (
+            py,
+            t,
+            q,
+            ak_s,
+            bk_s,
+            ps_s,
+            oro1_s,
+            oro2_s,
+            &surface_layouts,
+            tc_opt.as_ref()
+        )
     )?;
 
     if ps_2d {
