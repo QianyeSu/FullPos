@@ -94,6 +94,12 @@ class Sl3dPlan:
         log_p: bool = False,
         bounds: str = "clamp",
         stencil: str | None = None,
+        comad: bool = False,
+        comad_horiz: bool = True,
+        comad_vert: bool = True,
+        stddis_u: Any | None = None,
+        stddis_v: Any | None = None,
+        stddis_w: Any | None = None,
     ) -> Sl3dPlan: ...
     @staticmethod
     def from_hybrid(
@@ -112,6 +118,12 @@ class Sl3dPlan:
         log_p: bool = False,
         bounds: str = "clamp",
         stencil: str | None = None,
+        comad: bool = False,
+        comad_horiz: bool = True,
+        comad_vert: bool = True,
+        stddis_u: Any | None = None,
+        stddis_v: Any | None = None,
+        stddis_w: Any | None = None,
     ) -> Sl3dPlan: ...
     def apply(
         self,
@@ -120,6 +132,9 @@ class Sl3dPlan:
         conserve_vertical: bool = False,
         vetah: Any | None = None,
         nlev_out: int | None = None,
+        out: Any | None = None,
+        add: bool = False,
+        two_dimensional: bool = False,
     ) -> NDArray[Any]: ...
 
 # --- area.rs ---
@@ -3936,6 +3951,15 @@ def sl3d_interpolate_pressure(
     conserve_vertical: bool = False,
     vetah: Any | None = None,
     nlev_out: int | None = None,
+    comad: bool = False,
+    comad_horiz: bool = True,
+    comad_vert: bool = True,
+    stddis_u: Any | None = None,
+    stddis_v: Any | None = None,
+    stddis_w: Any | None = None,
+    out: Any | None = None,
+    add: bool = False,
+    two_dimensional: bool = False,
 ) -> NDArray[Any]: ...
 def sl3d_interpolate_pressure_many(
     fields: Sequence[Any],
@@ -3955,6 +3979,15 @@ def sl3d_interpolate_pressure_many(
     conserve_vertical: bool = False,
     vetah: Any | None = None,
     nlev_out: int | None = None,
+    comad: bool = False,
+    comad_horiz: bool = True,
+    comad_vert: bool = True,
+    stddis_u: Any | None = None,
+    stddis_v: Any | None = None,
+    stddis_w: Any | None = None,
+    out: Sequence[Any] | None = None,
+    add: bool = False,
+    two_dimensional: bool = False,
 ) -> list[NDArray[Any]]: ...
 def sl3d_interpolate_hybrid_many(
     fields: Sequence[Any],
@@ -3976,6 +4009,15 @@ def sl3d_interpolate_hybrid_many(
     conserve_vertical: bool = False,
     vetah: Any | None = None,
     nlev_out: int | None = None,
+    comad: bool = False,
+    comad_horiz: bool = True,
+    comad_vert: bool = True,
+    stddis_u: Any | None = None,
+    stddis_v: Any | None = None,
+    stddis_w: Any | None = None,
+    out: Sequence[Any] | None = None,
+    add: bool = False,
+    two_dimensional: bool = False,
 ) -> list[NDArray[Any]]: ...
 def sl3d_interpolate_hybrid(
     data: Any,
@@ -3997,6 +4039,15 @@ def sl3d_interpolate_hybrid(
     conserve_vertical: bool = False,
     vetah: Any | None = None,
     nlev_out: int | None = None,
+    comad: bool = False,
+    comad_horiz: bool = True,
+    comad_vert: bool = True,
+    stddis_u: Any | None = None,
+    stddis_v: Any | None = None,
+    stddis_w: Any | None = None,
+    out: Any | None = None,
+    add: bool = False,
+    two_dimensional: bool = False,
 ) -> NDArray[Any]: ...
 
 # --- spectral.rs ---

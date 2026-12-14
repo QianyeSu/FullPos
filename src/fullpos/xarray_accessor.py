@@ -101,6 +101,52 @@ def _budget_and_threads_ctx(
     return budget_ctx, thread_ctx
 
 
+def _sl3d_extra_kwargs(
+    *,
+    conserve_vertical: bool,
+    vetah: Any,
+    comad: bool,
+    comad_horiz: bool,
+    comad_vert: bool,
+    stddis_u: Any,
+    stddis_v: Any,
+    stddis_w: Any,
+    add: bool,
+    out: Any,
+    two_dimensional: bool,
+    budget: Any,
+    policy: Any,
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    if conserve_vertical:
+        extra["conserve_vertical"] = True
+    if vetah is not None:
+        extra["vetah"] = vetah
+    if comad:
+        extra["comad"] = True
+    if not comad_horiz:
+        extra["comad_horiz"] = False
+    if not comad_vert:
+        extra["comad_vert"] = False
+    if stddis_u is not None:
+        extra["stddis_u"] = stddis_u
+    if stddis_v is not None:
+        extra["stddis_v"] = stddis_v
+    if stddis_w is not None:
+        extra["stddis_w"] = stddis_w
+    if add:
+        extra["add"] = True
+    if out is not None:
+        extra["out"] = out
+    if two_dimensional:
+        extra["two_dimensional"] = True
+    if budget is not None:
+        extra["budget"] = budget
+    if policy is not None:
+        extra["policy"] = policy
+    return extra
+
+
 def _call_op(
     module_path: str,
     attr_name: str,
@@ -1206,7 +1252,7 @@ class FullposDataArrayAccessor(
         )
 
     def interpolate_3d_points(
-        self, lat: Any, lon: Any, level: Any, *, source_grid: Any = None,
+        self, lat: Any, lon: Any, level: Any = None, *, source_grid: Any = None,
         levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
@@ -1215,7 +1261,11 @@ class FullposDataArrayAccessor(
         hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
-        keep_attrs: bool = True,
+        keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
+        comad: bool = False, comad_horiz: bool = True, comad_vert: bool = True,
+        stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
+        add: bool = False, out: Any = None, two_dimensional: bool = False,
+        budget: Any = None, policy: Any = None,
     ) -> xr.DataArray:
         """Interpolate 3D/4D fields at ``(lat, lon, level)`` via :func:`fullpos.interpolate_3d_points`."""
         return _call_op(
@@ -1227,10 +1277,17 @@ class FullposDataArrayAccessor(
             hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
             chunks=chunks, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads, keep_attrs=keep_attrs,
+            extra_kwargs=_sl3d_extra_kwargs(
+                conserve_vertical=conserve_vertical, vetah=vetah, comad=comad,
+                comad_horiz=comad_horiz, comad_vert=comad_vert,
+                stddis_u=stddis_u, stddis_v=stddis_v, stddis_w=stddis_w,
+                add=add, out=out, two_dimensional=two_dimensional,
+                budget=budget, policy=policy,
+            ),
         )
 
     def sample_trajectories(
-        self, lats: Any, lons: Any, levels: Any, *, source_grid: Any = None,
+        self, lats: Any, lons: Any, levels: Any = None, *, source_grid: Any = None,
         source_levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
@@ -1239,7 +1296,11 @@ class FullposDataArrayAccessor(
         hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
-        keep_attrs: bool = True,
+        keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
+        comad: bool = False, comad_horiz: bool = True, comad_vert: bool = True,
+        stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
+        add: bool = False, out: Any = None, two_dimensional: bool = False,
+        budget: Any = None, policy: Any = None,
     ) -> xr.DataArray:
         """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
         return _call_op(
@@ -1251,6 +1312,13 @@ class FullposDataArrayAccessor(
             hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
             chunks=chunks, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads, keep_attrs=keep_attrs,
+            extra_kwargs=_sl3d_extra_kwargs(
+                conserve_vertical=conserve_vertical, vetah=vetah, comad=comad,
+                comad_horiz=comad_horiz, comad_vert=comad_vert,
+                stddis_u=stddis_u, stddis_v=stddis_v, stddis_w=stddis_w,
+                add=add, out=out, two_dimensional=two_dimensional,
+                budget=budget, policy=policy,
+            ),
         )
 
     def column_integral(
@@ -2127,7 +2195,7 @@ class FullposDatasetAccessor(
         )
 
     def interpolate_3d_points(
-        self, lat: Any, lon: Any, level: Any, *, source_grid: Any = None,
+        self, lat: Any, lon: Any, level: Any = None, *, source_grid: Any = None,
         levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
@@ -2136,7 +2204,11 @@ class FullposDatasetAccessor(
         hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
-        keep_attrs: bool = True,
+        keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
+        comad: bool = False, comad_horiz: bool = True, comad_vert: bool = True,
+        stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
+        add: bool = False, out: Any = None, two_dimensional: bool = False,
+        budget: Any = None, policy: Any = None,
     ) -> xr.Dataset:
         """Interpolate 3D/4D fields at ``(lat, lon, level)`` via :func:`fullpos.interpolate_3d_points`."""
         return _call_op(
@@ -2149,10 +2221,17 @@ class FullposDatasetAccessor(
             surface_pressure=surface_pressure, chunks=chunks, chunk_size=chunk_size,
             forward_chunk_size=True, max_mem=max_mem, num_threads=num_threads,
             keep_attrs=keep_attrs,
+            extra_kwargs=_sl3d_extra_kwargs(
+                conserve_vertical=conserve_vertical, vetah=vetah, comad=comad,
+                comad_horiz=comad_horiz, comad_vert=comad_vert,
+                stddis_u=stddis_u, stddis_v=stddis_v, stddis_w=stddis_w,
+                add=add, out=out, two_dimensional=two_dimensional,
+                budget=budget, policy=policy,
+            ),
         )
 
     def sample_trajectories(
-        self, lats: Any, lons: Any, levels: Any, *, source_grid: Any = None,
+        self, lats: Any, lons: Any, levels: Any = None, *, source_grid: Any = None,
         source_levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
@@ -2162,7 +2241,11 @@ class FullposDatasetAccessor(
         hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
-        keep_attrs: bool = True,
+        keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
+        comad: bool = False, comad_horiz: bool = True, comad_vert: bool = True,
+        stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
+        add: bool = False, out: Any = None, two_dimensional: bool = False,
+        budget: Any = None, policy: Any = None,
     ) -> xr.Dataset:
         """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
         return _call_op(
@@ -2175,6 +2258,13 @@ class FullposDatasetAccessor(
             surface_pressure=surface_pressure, chunks=chunks, chunk_size=chunk_size,
             forward_chunk_size=True, max_mem=max_mem, num_threads=num_threads,
             keep_attrs=keep_attrs,
+            extra_kwargs=_sl3d_extra_kwargs(
+                conserve_vertical=conserve_vertical, vetah=vetah, comad=comad,
+                comad_horiz=comad_horiz, comad_vert=comad_vert,
+                stddis_u=stddis_u, stddis_v=stddis_v, stddis_w=stddis_w,
+                add=add, out=out, two_dimensional=two_dimensional,
+                budget=budget, policy=policy,
+            ),
         )
 
     def column_integral(
