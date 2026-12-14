@@ -13,6 +13,7 @@
 //! - [`lam`]: Biperiodic 2D LAM spectral engine (`EDIR_TRANS`, `EINV_TRANS`, `ESPNSDE`, `EUVTVD`, `EVDTUV`).
 //! - [`lam_ezone`]: Biperiodic LAM extension zone (`E-zone`, `FPGELZ0` / `EBI_GRID` / Boyd & Davies blending).
 //! - [`engine`]: [`SpectralPlan`], [`SpectralPlanCache`], and typed `f32`/`f64` entry points.
+//! - [`mass_correction`]: CY49R1 `GPMASSCOR` surface-pressure mass conservation and global spherical Poisson / flux-divergence operators.
 
 pub mod engine;
 pub mod fft;
@@ -24,6 +25,7 @@ pub mod helmholtz;
 pub mod lam;
 pub mod lam_ezone;
 pub mod legendre;
+pub mod mass_correction;
 pub mod schmidt;
 
 pub use engine::{
@@ -69,6 +71,10 @@ pub use lam_ezone::{
     LamEzonePlan, DEFAULT_BOYD_SCALE, DEFAULT_MIN_EZONE_WIDTH,
 };
 pub use legendre::{ledir, leinv, suleg, suleg_for_geometry, supol, LegendreTable};
+pub use mass_correction::{
+    gpmasscor_surface_pressure, solve_spherical_poisson, spectral_flux_divergence, GpmasscorMode,
+    GpmasscorResult, MassCorrectionConstants, SphericalPoissonResult,
+};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

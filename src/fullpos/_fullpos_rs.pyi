@@ -5353,3 +5353,244 @@ class StreamingVerticalVelocityAccumulator:
     def steps_done(self) -> int: ...
     @property
     def nlev(self) -> int: ...
+
+# --- hybrid_dynamics.rs ---
+class HybridDynamicsConstants:
+    def __init__(
+        self,
+        *,
+        top_pressure_pa: float | None = None,
+        ndlnpr: int | None = 0,
+    ) -> None: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> HybridDynamicsConstants: ...
+    @property
+    def top_pressure_pa(self) -> float | None: ...
+    @property
+    def ndlnpr(self) -> int: ...
+    @property
+    def is_default(self) -> bool: ...
+    def effective_top_pressure(self) -> float: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def overrides(self) -> dict[str, Any]: ...
+    def replace(
+        self,
+        *,
+        top_pressure_pa: float | None = None,
+        ndlnpr: int | None = None,
+    ) -> HybridDynamicsConstants: ...
+
+class StreamingColumnTracerAccumulator:
+    @classmethod
+    def hybrid(
+        cls,
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        *,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+        input_itemsize: int = 8,
+    ) -> StreamingColumnTracerAccumulator: ...
+    @classmethod
+    def delp(
+        cls,
+        ncol: int,
+        nlev: int,
+        *,
+        constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+        input_itemsize: int = 8,
+    ) -> StreamingColumnTracerAccumulator: ...
+    @property
+    def ncol(self) -> int: ...
+    @property
+    def nlev(self) -> int: ...
+    @property
+    def levels_accumulated(self) -> int: ...
+    def estimate_memory_bytes(self, chunk_levels: int) -> dict[str, int]: ...
+    def update(
+        self,
+        k_start: int,
+        k_stop: int,
+        tracer: Any,
+        delp: Any | None = None,
+        *,
+        emit_pwch: bool = False,
+    ) -> NDArray[Any] | None: ...
+    def finalize(self, consume: bool = False) -> NDArray[np.float64]: ...
+    def reset(self) -> None: ...
+
+def gphpre_extended(
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    *,
+    laprxpk: bool = True,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    hd_constants: HybridDynamicsConstants | Mapping[str, Any] | None = None,
+) -> dict[str, NDArray[np.float64]]: ...
+def gpgrxyb(
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    prel: Any,
+    prem: Any,
+    *,
+    hd_constants: HybridDynamicsConstants | Mapping[str, Any] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def gpgrgeo(
+    rt: Any,
+    rtl: Any,
+    rtm: Any,
+    lnpr: Any,
+    alph: Any,
+    lnprl_der: Any,
+    lnprm_der: Any,
+    alphl_der: Any,
+    alphm_der: Any,
+    orogl: Any,
+    orogm: Any,
+) -> dict[str, NDArray[Any]]: ...
+def gpgrp(
+    rt: Any,
+    rtl: Any,
+    rtm: Any,
+    alph: Any,
+    alphpll_der: Any,
+    alphplm_der: Any,
+    phihl: Any,
+    phihm: Any,
+) -> dict[str, NDArray[Any]]: ...
+def diagnose_geopotential_gradient(
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    prel: Any,
+    prem: Any,
+    t: Any,
+    tl: Any,
+    tm: Any,
+    orogl: Any,
+    orogm: Any,
+    q: Any | None = None,
+    ql: Any | None = None,
+    qm: Any | None = None,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    hd_constants: HybridDynamicsConstants | Mapping[str, Any] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def diagnose_pressure_gradient_force(
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    prel: Any,
+    prem: Any,
+    t: Any,
+    tl: Any,
+    tm: Any,
+    orogl: Any,
+    orogm: Any,
+    q: Any | None = None,
+    ql: Any | None = None,
+    qm: Any | None = None,
+    *,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    hd_constants: HybridDynamicsConstants | Mapping[str, Any] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def gpcty(
+    ak: Any,
+    bk: Any,
+    ps: Any,
+    u: Any,
+    v: Any,
+    div: Any,
+    prel: Any,
+    prem: Any,
+    pevt: Any | None = None,
+    dphycty: Any | None = None,
+    *,
+    ldrubc: bool = False,
+    hd_constants: HybridDynamicsConstants | Mapping[str, Any] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def gppwc(
+    q: Any,
+    *,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    presh: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def gptco3(
+    o3: Any,
+    *,
+    ak: Any | None = None,
+    bk: Any | None = None,
+    ps: Any | None = None,
+    delp: Any | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+
+# --- mass_correction.rs ---
+class MassCorrectionConstants:
+    def __init__(
+        self,
+        *,
+        earth_radius_m: float | None = None,
+        g: float | None = None,
+        r_dry: float | None = None,
+        rcmslp0: float | None = None,
+        rtsur_k: float | None = None,
+    ) -> None: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> MassCorrectionConstants: ...
+    @property
+    def earth_radius_m(self) -> float: ...
+    @property
+    def g(self) -> float: ...
+    @property
+    def r_dry(self) -> float: ...
+    @property
+    def rcmslp0(self) -> float: ...
+    @property
+    def rtsur_k(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(
+        self,
+        *,
+        earth_radius_m: float | None = None,
+        g: float | None = None,
+        r_dry: float | None = None,
+        rcmslp0: float | None = None,
+        rtsur_k: float | None = None,
+    ) -> MassCorrectionConstants: ...
+
+def solve_spherical_poisson(
+    rhs: Any,
+    pl: Any,
+    ntrunc: int,
+    *,
+    include_chi: bool = True,
+    constants: MassCorrectionConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def spectral_flux_divergence(
+    flux_u: Any,
+    flux_v: Any,
+    pl: Any,
+    ntrunc: int,
+    *,
+    constants: MassCorrectionConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def gpmasscor_surface_pressure(
+    lnsp: Any,
+    pl: Any,
+    ntrunc: int,
+    mass_target: Any,
+    *,
+    orog: Any | None = None,
+    mass_current: Any | None = None,
+    mode: str | int | None = "weighted",
+    constants: MassCorrectionConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
