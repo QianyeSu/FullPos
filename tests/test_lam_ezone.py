@@ -481,6 +481,6 @@ def test_seam_extension_api_and_xarray_attrs() -> None:
     with pytest.raises(ValueError, match="at most one"):
         lam_crop_ci_domain(arr, (8, 8), e_width=4)
     with pytest.raises(ValueError, match="exceeds extended shape"):
-        lam_crop_ci_domain(arr, (12, 12), offset=(8, 0))
+        lam_crop_ci_domain(arr, (12, 12), offset=(9, 0))
     with pytest.raises(ValueError, match="non-negative"):
         lam_next_fft_size(-1)

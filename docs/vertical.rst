@@ -694,6 +694,23 @@ operators, supporting NumPy arrays (any ``axis``), lazy Dask-backed
    pwch_bot = acc.update(mid, acc.nlev, q_bot_slab, emit_pwch=True)
    total_tcwv = acc.finalize(consume=True, as_xarray=True)
 
+Vertical Finite Element (VFE) Operators (CY50R1)
+------------------------------------------------
+
+FullPos provides OpenIFS CY50R1 finite-element vertical derivative and integral
+operators supporting ``float32`` / ``float64`` NumPy arrays, lazy Dask-backed
+``xarray.DataArray`` inputs, ``budget`` / ``policy`` column slabbing, and
+``.fp`` accessors:
+
+* **``VfeConfig``**: runtime configuration (:class:`~fullpos.VfeConfig`, also
+  exposed via ``fullpos.vertical``) controlling ``default_pcorr``,
+  ``apply_pcorr``, ``pinte_row``, and ``validate_inputs``.
+* **``verderfe``**: CY50R1 ``VERDERFE`` tridiagonal P1 finite-element vertical
+  derivative on half levels (``nlev + 1``) from ``(pin, delph, rdelpf,
+  deta_ratio)`` with optional bottom correction ``pcorr``.
+* **``verints``**: CY50R1 ``VERINTS`` VFE quadrature vertical integral
+  accumulating across ``(pin, pinte)``.
+
 Validation Helpers
 ------------------
 

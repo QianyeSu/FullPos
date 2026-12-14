@@ -205,6 +205,8 @@ extension builders prior to 2D Bi-Fourier spectral transforms
 * **``lam_extend_ezone``**: extends ``(..., ny, nx)`` NumPy arrays or
   ``xarray.DataArray`` objects using Boyd (2005) ``C^inf`` error-function
   (``method="boyd"``) or hyperbolic-tangent (``method="boyd_tanh"``) windowing,
+  ``ecTrans`` ``ESEAM`` symmetric/antisymmetric SEAM mixing (``method="seam"`` /
+  ``"eseam"``, with optional ``seam_width`` and ``seam_mix_scale``),
   authentic OpenIFS ``FPGELZ0`` ``C^1`` cubic Hermite spline
   (``method="spline"``), or Davies (1976) cosine-bell blending
   (``method="cosine"`` / ``"davies"``). Preserves the physical ``C+I`` interior

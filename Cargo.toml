@@ -52,10 +52,10 @@ strip = "symbols"
 opt-level = "z"
 
 [profile.release.package.pyo3]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package.numpy]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dist]
 inherits = "release"
