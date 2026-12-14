@@ -119,14 +119,14 @@ fn check_coord_3d_shape(
     name: &str,
     expected_ncol: usize,
     expected_lev: usize,
-) -> PyResult<()> {
+) -> PyResult<(usize, usize)> {
     if sh[0] * sh[2] != expected_ncol || sh[1] != expected_lev {
         return Err(value_err(format!(
             "{name} 3D shape ({}, {}, {}) != ncol={expected_ncol}, levels={expected_lev}",
             sh[0], sh[1], sh[2]
         )));
     }
-    Ok(())
+    Ok((sh[0], sh[2]))
 }
 
 fn finish_strided_2d<'py, T: Element + Copy>(
@@ -193,15 +193,53 @@ fn extract_strided_chunk<'py>(
     Ok((FloatBuf2Or3D::F64(buf), no, ni))
 }
 
-fn extract_opt_strided_chunk<'py>(
+fn ensure_chunk_layout(
+    got: (usize, usize),
+    expected: (usize, usize),
+    name: &str,
+    primary_name: &str,
+) -> PyResult<()> {
+    if got != expected {
+        return Err(value_err(format!(
+            "{name} chunk layout ({}, {}) must match {primary_name} chunk layout ({}, {})",
+            got.0, got.1, expected.0, expected.1
+        )));
+    }
+    Ok(())
+}
+
+fn extract_strided_chunk_matching<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_ncol: usize,
+    expected_cl: usize,
+    expected_layout: (usize, usize),
+    primary_name: &str,
+) -> PyResult<FloatBuf2Or3D<'py>> {
+    let (buf, no, ni) = extract_strided_chunk(obj, name, expected_ncol, expected_cl)?;
+    ensure_chunk_layout((no, ni), expected_layout, name, primary_name)?;
+    Ok(buf)
+}
+
+fn extract_opt_strided_chunk_matching<'py>(
     obj: Option<&Bound<'py, PyAny>>,
     name: &str,
     expected_ncol: usize,
     expected_cl: usize,
-) -> PyResult<Option<(FloatBuf2Or3D<'py>, usize, usize)>> {
-    obj.filter(|x| !x.is_none())
-        .map(|x| extract_strided_chunk(x, name, expected_ncol, expected_cl))
-        .transpose()
+    expected_layout: (usize, usize),
+    primary_name: &str,
+) -> PyResult<Option<FloatBuf2Or3D<'py>>> {
+    let Some(val) = obj.filter(|x| !x.is_none()) else {
+        return Ok(None);
+    };
+    Ok(Some(extract_strided_chunk_matching(
+        val,
+        name,
+        expected_ncol,
+        expected_cl,
+        expected_layout,
+        primary_name,
+    )?))
 }
 
 fn extract_t_and_checked_opt_q<'py>(
@@ -209,21 +247,9 @@ fn extract_t_and_checked_opt_q<'py>(
     q: Option<&Bound<'py, PyAny>>,
     ncol: usize,
     cl: usize,
-) -> PyResult<(
-    FloatBuf2Or3D<'py>,
-    Option<(FloatBuf2Or3D<'py>, usize, usize)>,
-    usize,
-    usize,
-)> {
+) -> PyResult<(FloatBuf2Or3D<'py>, Option<FloatBuf2Or3D<'py>>, usize, usize)> {
     let (tb, no, ni) = extract_strided_chunk(t, "t", ncol, cl)?;
-    let q_ext = extract_opt_strided_chunk(q, "q", ncol, cl)?;
-    if let Some((_, q_no, q_ni)) = &q_ext {
-        if *q_no != no || *q_ni != ni {
-            return Err(value_err(
-                "q chunk layout must match t chunk layout".to_string(),
-            ));
-        }
-    }
+    let q_ext = extract_opt_strided_chunk_matching(q, "q", ncol, cl, (no, ni), "t")?;
     Ok((tb, q_ext, no, ni))
 }
 
@@ -245,14 +271,15 @@ fn finish_coord_2d<'py, T: Element + Copy>(
     name: &str,
     expected_ncol: usize,
     expected_lev: usize,
-) -> PyResult<Buf1Or2Or3D<'py, T>> {
+) -> PyResult<(Buf1Or2Or3D<'py, T>, (usize, usize))> {
     let sh = ro.shape();
     check_coord_2d_shape(sh, name, expected_ncol, expected_lev)?;
-    if ro.is_c_contiguous() && ro.as_slice().is_ok() {
-        Ok(Buf1Or2Or3D::Borrowed2(ro))
+    let buf = if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf1Or2Or3D::Borrowed2(ro)
     } else {
-        Ok(Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, sh[0], sh[1])))
-    }
+        Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, sh[0], sh[1]))
+    };
+    Ok((buf, (expected_ncol, 1)))
 }
 
 fn finish_coord_3d<'py, T: Element + Copy>(
@@ -260,16 +287,15 @@ fn finish_coord_3d<'py, T: Element + Copy>(
     name: &str,
     expected_ncol: usize,
     expected_lev: usize,
-) -> PyResult<Buf1Or2Or3D<'py, T>> {
+) -> PyResult<(Buf1Or2Or3D<'py, T>, (usize, usize))> {
     let sh = ro.shape();
-    check_coord_3d_shape(sh, name, expected_ncol, expected_lev)?;
-    if ro.is_c_contiguous() && ro.as_slice().is_ok() {
-        Ok(Buf1Or2Or3D::Borrowed3(ro))
+    let (no, ni) = check_coord_3d_shape(sh, name, expected_ncol, expected_lev)?;
+    let buf = if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf1Or2Or3D::Borrowed3(ro)
     } else {
-        Ok(Buf1Or2Or3D::Owned(copy_3d_row_major(
-            &ro, sh[0], sh[1], sh[2],
-        )))
-    }
+        Buf1Or2Or3D::Owned(copy_3d_row_major(&ro, sh[0], sh[1], sh[2]))
+    };
+    Ok((buf, (no, ni)))
 }
 
 fn extract_coord_chunk<'py>(
@@ -277,43 +303,50 @@ fn extract_coord_chunk<'py>(
     name: &str,
     expected_ncol: usize,
     expected_lev: usize,
-) -> PyResult<(Vec1Or2<'py>, bool)> {
-    macro_rules! try_cast {
-        ($arr:ty, $variant:ident, $is_1d:expr, $finish:ident $(, $ncol:expr)?) => {
+) -> PyResult<(Vec1Or2<'py>, bool, Option<(usize, usize)>)> {
+    macro_rules! try_cast_1d {
+        ($arr:ty, $variant:ident) => {
             if obj.cast::<$arr>().is_ok() {
                 let ro = obj.extract()?;
                 return Ok((
-                    Vec1Or2::$variant($finish(ro, name, $($ncol,)? expected_lev)?),
-                    $is_1d,
+                    Vec1Or2::$variant(finish_coord_1d(ro, name, expected_lev)?),
+                    true,
+                    None,
                 ));
             }
         };
     }
-    try_cast!(PyArray1<f32>, F32, true, finish_coord_1d);
-    try_cast!(PyArray1<f64>, F64, true, finish_coord_1d);
-    try_cast!(PyArray2<f32>, F32, false, finish_coord_2d, expected_ncol);
-    try_cast!(PyArray3<f32>, F32, false, finish_coord_3d, expected_ncol);
-    try_cast!(PyArray2<f64>, F64, false, finish_coord_2d, expected_ncol);
-    try_cast!(PyArray3<f64>, F64, false, finish_coord_3d, expected_ncol);
+    macro_rules! try_cast_nd {
+        ($arr:ty, $variant:ident, $finish:ident) => {
+            if obj.cast::<$arr>().is_ok() {
+                let ro = obj.extract()?;
+                let (buf, layout) = $finish(ro, name, expected_ncol, expected_lev)?;
+                return Ok((Vec1Or2::$variant(buf), false, Some(layout)));
+            }
+        };
+    }
+    try_cast_1d!(PyArray1<f32>, F32);
+    try_cast_1d!(PyArray1<f64>, F64);
+    try_cast_nd!(PyArray2<f32>, F32, finish_coord_2d);
+    try_cast_nd!(PyArray3<f32>, F32, finish_coord_3d);
+    try_cast_nd!(PyArray2<f64>, F64, finish_coord_2d);
+    try_cast_nd!(PyArray3<f64>, F64, finish_coord_3d);
     if let Ok(ro1) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
         return Ok((
             Vec1Or2::F64(finish_coord_1d(ro1, name, expected_lev)?),
             true,
+            None,
         ));
     }
     if let Ok(ro2) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
-        return Ok((
-            Vec1Or2::F64(finish_coord_2d(ro2, name, expected_ncol, expected_lev)?),
-            false,
-        ));
+        let (buf, layout) = finish_coord_2d(ro2, name, expected_ncol, expected_lev)?;
+        return Ok((Vec1Or2::F64(buf), false, Some(layout)));
     }
     let ro3 = obj
         .extract::<PyReadonlyArray3<'py, f64>>()
         .map_err(|_| value_err(format!("{name} must be a 1D/2D/3D float32/float64 array")))?;
-    Ok((
-        Vec1Or2::F64(finish_coord_3d(ro3, name, expected_ncol, expected_lev)?),
-        false,
-    ))
+    let (buf, layout) = finish_coord_3d(ro3, name, expected_ncol, expected_lev)?;
+    Ok((Vec1Or2::F64(buf), false, Some(layout)))
 }
 
 #[inline(never)]
@@ -326,17 +359,52 @@ fn infer_shape_lev(obj: &Bound<'_, PyAny>, default_cl: usize) -> usize {
         .unwrap_or(default_cl)
 }
 
-fn extract_opt_coord_inferred<'py>(
+fn extract_coord_chunk_matching<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_ncol: usize,
+    expected_lev: usize,
+    expected_layout: (usize, usize),
+    primary_name: &str,
+) -> PyResult<(Vec1Or2<'py>, bool)> {
+    let (buf, is_1d, layout) = extract_coord_chunk(obj, name, expected_ncol, expected_lev)?;
+    if let Some(got) = layout {
+        ensure_chunk_layout(got, expected_layout, name, primary_name)?;
+    }
+    Ok((buf, is_1d))
+}
+
+fn extract_coord_inferred_matching<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    ncol: usize,
+    default_cl: usize,
+    expected_layout: (usize, usize),
+    primary_name: &str,
+) -> PyResult<(Vec1Or2<'py>, bool)> {
+    let sh_lev = infer_shape_lev(obj, default_cl);
+    extract_coord_chunk_matching(obj, name, ncol, sh_lev, expected_layout, primary_name)
+}
+
+fn extract_opt_coord_inferred_matching<'py>(
     obj: Option<&Bound<'py, PyAny>>,
     name: &str,
     ncol: usize,
     default_cl: usize,
+    expected_layout: (usize, usize),
+    primary_name: &str,
 ) -> PyResult<Option<(Vec1Or2<'py>, bool)>> {
     let Some(pc) = obj.filter(|x| !x.is_none()) else {
         return Ok(None);
     };
-    let sh_lev = infer_shape_lev(pc, default_cl);
-    Ok(Some(extract_coord_chunk(pc, name, ncol, sh_lev)?))
+    Ok(Some(extract_coord_inferred_matching(
+        pc,
+        name,
+        ncol,
+        default_cl,
+        expected_layout,
+        primary_name,
+    )?))
 }
 
 #[inline(never)]
@@ -1240,7 +1308,14 @@ impl_streaming_pymethods!(
             let cl = ke - ks;
             let ncol = self.inner.ncol();
             let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
-            let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
+            let p_parsed = extract_opt_coord_inferred_matching(
+                p_chunk,
+                "p_chunk",
+                ncol,
+                cl,
+                (n_outer, n_inner),
+                "values",
+            )?;
             let vr = vbuf.as_slice();
             let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
 
@@ -1265,12 +1340,16 @@ impl_streaming_pymethods!(
             let cl = ke - ks;
             let ncol = self.inner.ncol();
             let (qbuf, n_outer, n_inner) = extract_strided_chunk(q, "q", ncol, cl)?;
-            let (ubuf, uo, ui) = extract_strided_chunk(u, "u", ncol, cl)?;
-            let (vbuf, vo, vi) = extract_strided_chunk(v, "v", ncol, cl)?;
-            if (uo, ui) != (n_outer, n_inner) || (vo, vi) != (n_outer, n_inner) {
-                return Err(value_err("q, u, v layouts must match".to_owned()));
-            }
-            let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
+            let ubuf = extract_strided_chunk_matching(u, "u", ncol, cl, (n_outer, n_inner), "q")?;
+            let vbuf = extract_strided_chunk_matching(v, "v", ncol, cl, (n_outer, n_inner), "q")?;
+            let p_parsed = extract_opt_coord_inferred_matching(
+                p_chunk,
+                "p_chunk",
+                ncol,
+                cl,
+                (n_outer, n_inner),
+                "q",
+            )?;
             let (qr, ur, vr) = (qbuf.as_slice(), ubuf.as_slice(), vbuf.as_slice());
             let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
 
@@ -1298,17 +1377,28 @@ impl_streaming_pymethods!(
             let cl = ke - ks;
             let ncol = self.inner.ncol();
             let (tbuf, n_outer, n_inner) = extract_strided_chunk(t, "t", ncol, cl)?;
-            let qbuf = extract_opt_strided_chunk(q, "q", ncol, cl)?;
-            let phibuf = extract_opt_strided_chunk(phi, "phi", ncol, cl)?;
-            let ubuf = extract_opt_strided_chunk(u, "u", ncol, cl)?;
-            let vbuf = extract_opt_strided_chunk(v, "v", ncol, cl)?;
-            let p_parsed = extract_opt_coord_inferred(p_chunk, "p_chunk", ncol, cl)?;
+            let qbuf =
+                extract_opt_strided_chunk_matching(q, "q", ncol, cl, (n_outer, n_inner), "t")?;
+            let phibuf =
+                extract_opt_strided_chunk_matching(phi, "phi", ncol, cl, (n_outer, n_inner), "t")?;
+            let ubuf =
+                extract_opt_strided_chunk_matching(u, "u", ncol, cl, (n_outer, n_inner), "t")?;
+            let vbuf =
+                extract_opt_strided_chunk_matching(v, "v", ncol, cl, (n_outer, n_inner), "t")?;
+            let p_parsed = extract_opt_coord_inferred_matching(
+                p_chunk,
+                "p_chunk",
+                ncol,
+                cl,
+                (n_outer, n_inner),
+                "t",
+            )?;
 
             let tr = tbuf.as_slice();
-            let qr = qbuf.as_ref().map(|b| b.0.as_slice());
-            let phir = phibuf.as_ref().map(|b| b.0.as_slice());
-            let ur = ubuf.as_ref().map(|b| b.0.as_slice());
-            let vr = vbuf.as_ref().map(|b| b.0.as_slice());
+            let qr = qbuf.as_ref().map(|b| b.as_slice());
+            let phir = phibuf.as_ref().map(|b| b.as_slice());
+            let ur = ubuf.as_ref().map(|b| b.as_slice());
+            let vr = vbuf.as_ref().map(|b| b.as_slice());
             let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
 
             let all_t_f32 = tr.is_f32()
@@ -1573,21 +1663,16 @@ impl_streaming_pymethods!(
             let cl = ke - ks;
             let ncol = self.inner.ncol();
             let (ubuf, n_outer, n_inner) = extract_strided_chunk(u, "u", ncol, cl)?;
-            let (vbuf, vo, vi) = extract_strided_chunk(v, "v", ncol, cl)?;
-            let (qbuf, qo, qi) = extract_strided_chunk(q, "q", ncol, cl)?;
-            let (tbuf, to, ti) = extract_strided_chunk(t, "t", ncol, cl)?;
-            if (vo, vi) != (n_outer, n_inner)
-                || (qo, qi) != (n_outer, n_inner)
-                || (to, ti) != (n_outer, n_inner)
-            {
-                return Err(value_err(
-                    "u, v, q, t must share identical chunk shapes".to_owned(),
-                ));
-            }
-            let phibuf = extract_opt_strided_chunk(phi, "phi", ncol, cl)?;
+            let vbuf = extract_strided_chunk_matching(v, "v", ncol, cl, (n_outer, n_inner), "u")?;
+            let qbuf = extract_strided_chunk_matching(q, "q", ncol, cl, (n_outer, n_inner), "u")?;
+            let tbuf = extract_strided_chunk_matching(t, "t", ncol, cl, (n_outer, n_inner), "u")?;
+            let phibuf =
+                extract_opt_strided_chunk_matching(phi, "phi", ncol, cl, (n_outer, n_inner), "u")?;
             let p_parsed = p_half
                 .filter(|x| !x.is_none())
-                .map(|x| extract_coord_chunk(x, "p_half", ncol, cl + 1))
+                .map(|x| {
+                    extract_coord_chunk_matching(x, "p_half", ncol, cl + 1, (n_outer, n_inner), "u")
+                })
                 .transpose()?;
 
             let is_hyb = self.inner.hydrostatic().is_hybrid();
@@ -1608,7 +1693,7 @@ impl_streaming_pymethods!(
                 qbuf.as_slice(),
                 tbuf.as_slice(),
             );
-            let phir = phibuf.as_ref().map(|b| b.0.as_slice());
+            let phir = phibuf.as_ref().map(|b| b.as_slice());
             let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
             let all_f32 = ur.is_f32() && vr.is_f32() && qr.is_f32() && tr.is_f32();
 
@@ -1919,7 +2004,16 @@ impl_streaming_pymethods!(
             let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
             let p_parsed = src_p_half
                 .filter(|x| !x.is_none())
-                .map(|x| extract_coord_chunk(x, "src_p_half", ncol, cl + 1))
+                .map(|x| {
+                    extract_coord_chunk_matching(
+                        x,
+                        "src_p_half",
+                        ncol,
+                        cl + 1,
+                        (n_outer, n_inner),
+                        "values",
+                    )
+                })
                 .transpose()?;
             let vr = vbuf.as_slice();
             let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
@@ -2007,10 +2101,11 @@ impl_streaming_pymethods!(
             let cl = ke - ks;
             let ncol = self.inner.ncol();
             let (b0, n_outer, n_inner) = extract_strided_chunk(f0, "f0", ncol, cl)?;
-            let b1 = extract_opt_strided_chunk(f1, "f1", ncol, cl)?;
+            let b1 =
+                extract_opt_strided_chunk_matching(f1, "f1", ncol, cl, (n_outer, n_inner), "f0")?;
 
             let r0 = b0.as_slice();
-            let r1 = b1.as_ref().map(|x| x.0.as_slice());
+            let r1 = b1.as_ref().map(|x| x.as_slice());
 
             dispatch_strided_chunk_update!(py, req: [r0], opt: [r1], |T, (s0), (s1)| {
                 self.inner
@@ -2161,14 +2256,34 @@ impl_streaming_pymethods!(
             let cl = ke - ks;
             let ncol = self.inner.ncol();
             let (vbuf, n_outer, n_inner) = extract_strided_chunk(values, "values", ncol, cl)?;
-            let (cbuf, coord_1d) = extract_opt_coord_inferred(Some(coord), "coord", ncol, cl)?
-                .expect("coord is non-None");
-            let tbuf = extract_opt_strided_chunk(temp, "temp", ncol, cl)?;
-            let sbuf = extract_opt_strided_chunk(sal, "sal", ncol, cl)?;
+            let (cbuf, coord_1d) = extract_coord_inferred_matching(
+                coord,
+                "coord",
+                ncol,
+                cl,
+                (n_outer, n_inner),
+                "values",
+            )?;
+            let tbuf = extract_opt_strided_chunk_matching(
+                temp,
+                "temp",
+                ncol,
+                cl,
+                (n_outer, n_inner),
+                "values",
+            )?;
+            let sbuf = extract_opt_strided_chunk_matching(
+                sal,
+                "sal",
+                ncol,
+                cl,
+                (n_outer, n_inner),
+                "values",
+            )?;
 
             let (vr, cr) = (vbuf.as_slice(), cbuf.as_slice());
-            let tr = tbuf.as_ref().map(|x| x.0.as_slice());
-            let sr = sbuf.as_ref().map(|x| x.0.as_slice());
+            let tr = tbuf.as_ref().map(|x| x.as_slice());
+            let sr = sbuf.as_ref().map(|x| x.as_slice());
 
             dispatch_chunk_req_coord!(
                 py,
@@ -2249,10 +2364,9 @@ define_bottom_up_accumulator!(
         ) -> PyResult<bool> {
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
-            let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-            let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+            let (tb, qb, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;
             let tr = tb.as_slice();
-            let qr = qb.as_ref().map(|x| x.0.as_slice());
+            let qr = qb.as_ref().map(|x| x.as_slice());
             dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], |T, (ts), (qs)| {
                 self.inner.update_chunk::<T>(ks, ke, ts, qs, no, ni)
             })
@@ -2326,10 +2440,10 @@ define_bottom_up_accumulator!(
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (ccb, no, ni) = extract_strided_chunk(cc, "cc", self.ncol, cl)?;
-            let (tb, _, _) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-            let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+            let tb = extract_strided_chunk_matching(t, "t", self.ncol, cl, (no, ni), "cc")?;
+            let qb = extract_opt_strided_chunk_matching(q, "q", self.ncol, cl, (no, ni), "cc")?;
             let (ccr, tr) = (ccb.as_slice(), tb.as_slice());
-            let qr = qb.as_ref().map(|x| x.0.as_slice());
+            let qr = qb.as_ref().map(|x| x.as_slice());
             dispatch_strided_chunk_update!(py, req: [ccr, tr], opt: [qr], |T, (ccs, ts), (qs)| {
                 self.inner
                     .update_chunk::<T>(ks, ke, ccs, ts, qs, no, ni)
@@ -2413,11 +2527,11 @@ define_bottom_up_accumulator!(
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
-            let (vb, _, _) = extract_strided_chunk(v, "v", self.ncol, cl)?;
-            let (tb, _, _) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-            let qb = extract_opt_strided_chunk(q, "q", self.ncol, cl)?;
+            let vb = extract_strided_chunk_matching(v, "v", self.ncol, cl, (no, ni), "u")?;
+            let tb = extract_strided_chunk_matching(t, "t", self.ncol, cl, (no, ni), "u")?;
+            let qb = extract_opt_strided_chunk_matching(q, "q", self.ncol, cl, (no, ni), "u")?;
             let (ur, vr, tr) = (ub.as_slice(), vb.as_slice(), tb.as_slice());
-            let qr = qb.as_ref().map(|x| x.0.as_slice());
+            let qr = qb.as_ref().map(|x| x.as_slice());
             dispatch_strided_chunk_update!(
                 py,
                 req: [ur, vr, tr],
@@ -2554,7 +2668,7 @@ define_bottom_up_accumulator!(
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
-            let (vb, _, _) = extract_strided_chunk(v, "v", self.ncol, cl)?;
+            let vb = extract_strided_chunk_matching(v, "v", self.ncol, cl, (no, ni), "u")?;
             let (ur, vr) = (ub.as_slice(), vb.as_slice());
             dispatch_strided_chunk_update!(py, req: [ur, vr], opt: [], |T, (us, vs), ()| {
                 self.inner.update_chunk::<T>(ks, ke, us, vs, no, ni)
@@ -2640,7 +2754,7 @@ define_bottom_up_accumulator!(
             let (tb, q_ext, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;
             let pr_v = extract_opt_flat_f64(precip, "precip")?;
             let tr = tb.as_slice();
-            let qr = q_ext.as_ref().map(|(qb, _, _)| qb.as_slice());
+            let qr = q_ext.as_ref().map(|qb| qb.as_slice());
             dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], |T, (ts), (qs)| {
                 self.inner
                     .update_chunk_with_humidity::<T>(ks, ke, ts, qs, pr_v.as_deref(), no, ni)
@@ -2695,7 +2809,7 @@ define_bottom_up_accumulator!(
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
-            let (qb, _, _) = extract_strided_chunk(q, "q", self.ncol, cl)?;
+            let qb = extract_strided_chunk_matching(q, "q", self.ncol, cl, (no, ni), "t")?;
             let (tr, qr) = (tb.as_slice(), qb.as_slice());
             dispatch_strided_chunk_update!(py, req: [tr, qr], opt: [], |T, (ts, qs), ()| {
                 self.inner.update_chunk::<T>(ks, ke, ts, qs, no, ni)
@@ -2796,7 +2910,7 @@ define_bottom_up_accumulator!(
             let cl = ke - ks;
             let (tb, q_ext, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;
             let tr = tb.as_slice();
-            let qr = q_ext.as_ref().map(|(qb, _, _)| qb.as_slice());
+            let qr = q_ext.as_ref().map(|qb| qb.as_slice());
             dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], |T, (ts), (qs)| {
                 self.inner
                     .update_chunk_with_humidity::<T>(ks, ke, ts, qs, no, ni)
