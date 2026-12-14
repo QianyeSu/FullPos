@@ -368,6 +368,14 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
         c_dp, c_dp, c_dp, c_dp,
         c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
     ]
+    lib.cy50r1_cudlfsn_c.argtypes = [
+        c_i, c_i,
+        c_ip, c_ip, c_ip, c_ip,
+        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_dp, c_dp, c_dp,
+        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_ip, c_ip,
+    ]
     lib.cy50r1_downdraft_c.argtypes = [
         c_i, c_i,
         c_ip, c_ip, c_ip, c_ip,
@@ -707,6 +715,28 @@ def _build_downdraft_and_cupdra_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     pqsen = _f64(pqsen)
     pmfu = _f64(pmfu)
 
+    prfl_lfs = _f64(prfl_in.copy())
+    ptd_lfs = _f64(np.zeros((nlev, ncol)))
+    pqd_lfs = _f64(np.zeros((nlev, ncol)))
+    pmfd_lfs = _f64(np.zeros((nlev, ncol)))
+    pmfds_lfs = _f64(np.zeros((nlev, ncol)))
+    pmfdq_lfs = _f64(np.zeros((nlev, ncol)))
+    pdmfdep_lfs = _f64(np.zeros((nlev, ncol)))
+    kdtop_lfs = _i32(np.zeros(ncol))
+    lddraf_lfs = _i32(np.zeros(ncol))
+
+    lib.cy50r1_cudlfsn_c(
+        ncol, nlev,
+        _ptr_i32(kcbot), _ptr_i32(kctop), _ptr_i32(ktype), _ptr_i32(ldcum),
+        _ptr_f64(ptenh), _ptr_f64(pqenh), _ptr_f64(pten), _ptr_f64(pqsen),
+        _ptr_f64(pgeo), _ptr_f64(pgeoh), _ptr_f64(paph),
+        _ptr_f64(ptu), _ptr_f64(pqu), _ptr_f64(pmfub),
+        _ptr_f64(prfl_lfs),
+        _ptr_f64(ptd_lfs), _ptr_f64(pqd_lfs), _ptr_f64(pmfd_lfs),
+        _ptr_f64(pmfds_lfs), _ptr_f64(pmfdq_lfs), _ptr_f64(pdmfdep_lfs),
+        _ptr_i32(kdtop_lfs), _ptr_i32(lddraf_lfs),
+    )
+
     prfl_out = _f64(prfl_in.copy())
     ptd = _f64(np.zeros((nlev, ncol)))
     pqd = _f64(np.zeros((nlev, ncol)))
@@ -790,6 +820,17 @@ def _build_downdraft_and_cupdra_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         "kctop_1idx": kctop.tolist(),
         "ktype": ktype.tolist(),
         "ldcum": ldcum.tolist(),
+        "lfs_golden": {
+            "prfl_out": prfl_lfs.tolist(),
+            "ptd": ptd_lfs.tolist(),
+            "pqd": pqd_lfs.tolist(),
+            "pmfd": pmfd_lfs.tolist(),
+            "pmfds": pmfds_lfs.tolist(),
+            "pmfdq": pmfdq_lfs.tolist(),
+            "pdmfdep": pdmfdep_lfs.tolist(),
+            "kdtop_1idx": [int(k) if int(d) != 0 else -1 for k, d in zip(kdtop_lfs.tolist(), lddraf_lfs.tolist())],
+            "lddraf": lddraf_lfs.tolist(),
+        },
         "downdraft_golden": {
             "prfl_out": prfl_out.tolist(),
             "ptd": ptd.tolist(),
@@ -809,13 +850,19 @@ def _build_downdraft_and_cupdra_cases(lib: ctypes.CDLL) -> dict[str, Any]:
             "pqu": pqu_c.tolist(),
             "plu": plu_c.tolist(),
             "pwu2h": pwu2h_c.tolist(),
+            "psuh": psuh_c.tolist(),
             "pbuoh": pbuoh_c.tolist(),
+            "plglac": plglac_c.tolist(),
+            "pqprcv": pqprcv_c.tolist(),
             "pcape": pcape_c.tolist(),
             "klab": klab_c.tolist(),
+            "llgo_on": ldgo.tolist(),
             "ldcum": ldcum_c.tolist(),
             "ldsc": ldsc_c.tolist(),
             "kcbot_1idx": kcbot_c.tolist(),
+            "kbotsc_1idx": kbotsc_c.tolist(),
             "kctop_1idx": kctop_c.tolist(),
+            "kstup_1idx": kstup_c.tolist(),
         },
     }
 

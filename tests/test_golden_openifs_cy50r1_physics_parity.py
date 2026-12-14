@@ -271,7 +271,8 @@ def test_cdnc_activation_cy50r1_golden_parity(dtype: Any) -> None:
         )
 
 
-def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
+@pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["f64", "f32"])
+def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
     if not _has_downdraft_native():
         pytest.skip("native extension does not expose CY50R1 downdraft/cupdra symbols")
     from fullpos.physics import (
@@ -281,7 +282,8 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
     )
 
     c = _load_cases()["downdraft_cupdra"]
-    dt = np.dtype(np.float64)
+    dt = np.dtype(dtype)
+    rtol, atol = (1e-11, 1e-12) if dt == np.float64 else (1e-4, 1e-4)
     nlev, ncol = int(c["nlev"]), int(c["ncol"])
     paph = _arr(c["paph"], dt)
     pgeo = _arr(c["pgeo"], dt)
@@ -305,6 +307,27 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
         ptenh, pqenh, pten, pqsen, pgeo, pgeoh, paph, ptu, pqu, pmfub, prfl_in,
         kcbot, kctop, ktype, ldcum, axis=0,
     )
+    lfs_gold = c["lfs_golden"]
+    np.testing.assert_array_equal(lfs["lddraf"], np.asarray(lfs_gold["lddraf"], dtype=bool))
+    expected_kdtop = np.array(
+        [np.iinfo(np.uint32).max if v < 0 else v - 1 for v in lfs_gold["kdtop_1idx"]],
+        dtype=np.uint32,
+    )
+    np.testing.assert_array_equal(lfs["kdtop"], expected_kdtop, err_msg="lfs.kdtop")
+    for py_k, f_k in (
+        ("prfl", "prfl_out"),
+        ("t_d", "ptd"),
+        ("q_d", "pqd"),
+        ("mfd", "pmfd"),
+        ("mfd_s", "pmfds"),
+        ("mfd_q", "pmfdq"),
+        ("dmf_dp", "pdmfdep"),
+    ):
+        assert lfs[py_k].dtype == dt
+        np.testing.assert_allclose(
+            lfs[py_k], _arr(lfs_gold[f_k], dt), rtol=rtol, atol=atol, err_msg=f"lfs.{py_k}"
+        )
+
     dd_gold = c["downdraft_golden"]
     np.testing.assert_array_equal(lfs["lddraf"], np.asarray(dd_gold["lddraf"], dtype=bool))
     active = lfs["lddraf"]
@@ -329,27 +352,28 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
         ("mfd_de_rate", "pmfdde_rate"),
         ("kine_d", "pkined"),
     ):
+        assert dd[py_k].dtype == dt
         np.testing.assert_allclose(
-            dd[py_k], _arr(dd_gold[f_k], dt), rtol=1e-11, atol=1e-12, err_msg=f"dd.{py_k}"
+            dd[py_k], _arr(dd_gold[f_k], dt), rtol=rtol, atol=atol, err_msg=f"dd.{py_k}"
         )
 
     # CUPDRA simplified updraft case
     from fullpos.physics import ThermodynamicConstants
 
     cp_d = float(ThermodynamicConstants().cp_dry)
-    psenh = np.vstack([ptenh, pten[-1:, :] + 0.5]) * cp_d + np.vstack(
-        [pgeoh[:-1, :], np.zeros((1, ncol), dtype=np.float64)]
+    psenh = np.vstack([ptenh, pten[-1:, :] + dt.type(0.5)]) * dt.type(cp_d) + np.vstack(
+        [pgeoh[:-1, :], np.zeros((1, ncol), dtype=dt)]
     )
     ptu_c = ptenh.copy()
     pqu_c = pqenh.copy()
-    ptu_c[-1, :2] += 1.8
-    pqu_c[-1, :2] += 0.004
-    plu_c = np.zeros((nlev, ncol), dtype=np.float64)
-    pwu2h_c = np.zeros((nlev, ncol), dtype=np.float64)
-    pwu2h_c[-1, :2] = 1.2
+    ptu_c[-1, :2] += dt.type(1.8)
+    pqu_c[-1, :2] += dt.type(0.004)
+    plu_c = np.zeros((nlev, ncol), dtype=dt)
+    pwu2h_c = np.zeros((nlev, ncol), dtype=dt)
+    pwu2h_c[-1, :2] = dt.type(1.2)
     psuh_c = psenh[:nlev, :].copy()
-    psuh_c[-1, :2] += cp_d * 1.8
-    pbuoh_c = np.zeros((nlev, ncol), dtype=np.float64)
+    psuh_c[-1, :2] += dt.type(cp_d * 1.8)
+    pbuoh_c = np.zeros((nlev, ncol), dtype=dt)
     klab_c = np.zeros((nlev, ncol), dtype=np.uint8)
     klab_c[-1, :2] = 1
     llgo_on = np.array([True, True, True, False], dtype=bool)
@@ -358,7 +382,8 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
     up = diagnose_simplified_updraft(
         pqenh, pgeo, pgeoh, paph, pqsen, psenh,
         ptu_c, pqu_c, plu_c, pwu2h_c, psuh_c, pbuoh_c, klab_c, llgo_on,
-        kcbot_in=k_init.copy(), kctop_in=k_init.copy(),
+        kcbot_in=k_init.copy(), kbotsc_in=k_init.copy(),
+        kctop_in=k_init.copy(), kstup_in=k_init.copy(),
         kindex=nlev - 2, k_jkstart=nlev - 2, ldrain1d=False, ldmixs=True, axis=0,
     )
     cup_gold = c["cupdra_golden"]
@@ -367,16 +392,26 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
         ("q_u", "pqu"),
         ("l_u", "plu"),
         ("wu2_h", "pwu2h"),
+        ("s_uh", "psuh"),
         ("buo_h", "pbuoh"),
+        ("l_glac", "plglac"),
+        ("q_prcv", "pqprcv"),
         ("cape", "pcape"),
     ):
+        assert up[py_k].dtype == dt
         np.testing.assert_allclose(
-            up[py_k], _arr(cup_gold[f_k], dt), rtol=1e-11, atol=1e-12, err_msg=f"cupdra.{py_k}"
+            up[py_k], _arr(cup_gold[f_k], dt), rtol=rtol, atol=atol, err_msg=f"cupdra.{py_k}"
         )
     np.testing.assert_array_equal(up["klab"], np.asarray(cup_gold["klab"], dtype=np.uint8))
+    np.testing.assert_array_equal(up["llgo_on"], np.asarray(cup_gold["llgo_on"], dtype=bool))
     np.testing.assert_array_equal(up["ldcum"], np.asarray(cup_gold["ldcum"], dtype=bool))
     np.testing.assert_array_equal(up["ldsc"], np.asarray(cup_gold["ldsc"], dtype=bool))
-    for py_k, f_k in (("kcbot", "kcbot_1idx"), ("kctop", "kctop_1idx")):
+    for py_k, f_k in (
+        ("kcbot", "kcbot_1idx"),
+        ("kbotsc", "kbotsc_1idx"),
+        ("kctop", "kctop_1idx"),
+        ("kstup", "kstup_1idx"),
+    ):
         expected_idx = np.array(
             [np.iinfo(np.uint32).max if v < 0 else v - 1 for v in cup_gold[f_k]],
             dtype=np.uint32,
