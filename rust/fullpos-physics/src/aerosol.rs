@@ -1381,6 +1381,52 @@ fn open_ocean_fraction(lsm: f64, lake_cover: f64, sea_ice: f64, lake_threshold: 
     (zocea, zfroc)
 }
 
+struct SeaSaltTacticPrepared {
+    rmmd: [f64; 3],
+    d_cm_c4: [f64; 3],
+    c1_d_cm_c2: [f64; 3],
+    d_cm3: [f64; 3],
+    mass_fac: [f64; 3],
+    c3: f64,
+}
+
+impl SeaSaltTacticPrepared {
+    fn new(c: &AerosolConstants) -> Self {
+        let rmmd = [
+            c.ssalt_tactic_rmmd_bin1,
+            c.ssalt_tactic_rmmd_bin2,
+            c.ssalt_tactic_rmmd_bin3,
+        ];
+        let dlim = [
+            c.ssalt_tactic_lim2 - c.ssalt_tactic_lim1,
+            c.ssalt_tactic_lim3 - c.ssalt_tactic_lim2,
+            c.ssalt_tactic_lim4 - c.ssalt_tactic_lim3,
+        ];
+        let mut d_cm_c4 = [0.0; 3];
+        let mut c1_d_cm_c2 = [0.0; 3];
+        let mut d_cm3 = [0.0; 3];
+        let mut mass_fac = [0.0; 3];
+        for i in 0..3 {
+            let d_cm = rmmd[i] * 1.0e-4;
+            d_cm_c4[i] = d_cm.powf(c.ssalt_tactic_c4);
+            c1_d_cm_c2[i] = c.ssalt_tactic_c1 * d_cm.powf(c.ssalt_tactic_c2);
+            d_cm3[i] = d_cm * d_cm * d_cm;
+            let r_m = rmmd[i] * 1.0e-6;
+            mass_fac[i] =
+                (4.0 / 3.0) * RPI * c.ssalt_tactic_rho * (r_m * r_m * r_m) * (dlim[i] * 0.5);
+        }
+        Self {
+            rmmd,
+            d_cm_c4,
+            c1_d_cm_c2,
+            d_cm3,
+            mass_fac,
+            c3: c.ssalt_tactic_c3,
+        }
+    }
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_sea_salt_tactic_point(
     wind10: f64,
@@ -1388,7 +1434,7 @@ fn eval_sea_salt_tactic_point(
     rh: f64,
     zfroc: f64,
     ldsst: bool,
-    c: &AerosolConstants,
+    prep: &SeaSaltTacticPrepared,
 ) -> [f64; 3] {
     if !rh.is_finite() || rh < 0.0 {
         return [f64::NAN; 3];
@@ -1401,33 +1447,22 @@ fn eval_sea_salt_tactic_point(
     } else {
         1.0
     };
-    let zssc3 = c.ssalt_tactic_c3 * (1.0 + 0.004 * (298.15 - sst));
-    let rmmd = [
-        c.ssalt_tactic_rmmd_bin1,
-        c.ssalt_tactic_rmmd_bin2,
-        c.ssalt_tactic_rmmd_bin3,
-    ];
-    let dlim = [
-        c.ssalt_tactic_lim2 - c.ssalt_tactic_lim1,
-        c.ssalt_tactic_lim3 - c.ssalt_tactic_lim2,
-        c.ssalt_tactic_lim4 - c.ssalt_tactic_lim3,
-    ];
+    let zssc3 = prep.c3 * (1.0 + 0.004 * (298.15 - sst));
+    let log10_rh = if rh == 0.0 { 0.0 } else { rh.log10() };
     let w3 = w * w * w;
     let w_sqrt = w.sqrt();
     let w35 = w3 * w_sqrt;
+    let out_scale = zfroc * zcoefsst;
     let mut out = [0.0; 3];
     for i in 0..3 {
-        let d_cm = rmmd[i] * 1.0e-4;
         let zraym = if rh == 0.0 {
-            rmmd[i]
+            prep.rmmd[i]
         } else {
-            let denom = zssc3 * d_cm.powf(c.ssalt_tactic_c4) - rh.log10();
+            let denom = zssc3 * prep.d_cm_c4[i] - log10_rh;
             if !denom.is_finite() || denom <= 0.0 {
                 return [f64::NAN; 3];
             }
-            (c.ssalt_tactic_c1 * d_cm.powf(c.ssalt_tactic_c2) / denom + d_cm * d_cm * d_cm)
-                .powf(1.0 / 3.0)
-                * 1.0e4
+            (prep.c1_d_cm_c2[i] / denom + prep.d_cm3[i]).cbrt() * 1.0e4
         };
         let zemsalt = if i < 2 {
             let ln1 = (zraym / 0.1).ln();
@@ -1442,14 +1477,12 @@ fn eval_sea_salt_tactic_point(
             3.5 * (10.0_f64.powf(0.0676 * w + 2.43) * (-3.1 * ln1 * ln1).exp()
                 + 10.0_f64.powf(0.959 * w_sqrt - 1.476) * (-3.3 * ln2 * ln2).exp())
         };
-        let r_m = rmmd[i] * 1.0e-6;
-        let zsaltmas =
-            (4.0 / 3.0) * RPI * zemsalt * c.ssalt_tactic_rho * (r_m * r_m * r_m) * (dlim[i] * 0.5);
-        out[i] = zfroc * zsaltmas * zcoefsst;
+        out[i] = out_scale * prep.mass_fac[i] * zemsalt;
     }
     out
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn eval_sea_salt_point_f64(
     wind10: f64,
@@ -1460,6 +1493,7 @@ fn eval_sea_salt_point_f64(
     rh: f64,
     scheme: SeaSaltScheme,
     ac: &ResolvedAerosolConstants,
+    tactic_prep: Option<&SeaSaltTacticPrepared>,
 ) -> [f64; 3] {
     let needs_sst = scheme != SeaSaltScheme::Gong;
     let needs_rh = matches!(scheme, SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst);
@@ -1518,9 +1552,18 @@ fn eval_sea_salt_point_f64(
                 common * ac.c.rssflx_bin3,
             ]
         }
-        SeaSaltScheme::Tactic => eval_sea_salt_tactic_point(wind10, sst, rh, zfroc, true, &ac.c),
-        SeaSaltScheme::TacticNoSst => {
-            eval_sea_salt_tactic_point(wind10, sst, rh, zfroc, false, &ac.c)
+        SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst => {
+            let Some(prep) = tactic_prep else {
+                return [f64::NAN; 3];
+            };
+            eval_sea_salt_tactic_point(
+                wind10,
+                sst,
+                rh,
+                zfroc,
+                scheme == SeaSaltScheme::Tactic,
+                prep,
+            )
         }
     }
 }
@@ -1551,25 +1594,39 @@ pub fn diagnose_sea_salt_emission_batch_with_constants<T: FullposFloat>(
         ncol,
     )?;
     let (_, ac) = resolve_g_and_aerosol(constants, aerosol_constants)?;
+    let tactic_prep = matches!(scheme, SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst)
+        .then(|| SeaSaltTacticPrepared::new(&ac.c));
     let mut out = vec![T::ZERO; 3 * ncol];
     let out_ptr = TilePtr::from_slice(&mut out);
     for_each_col_tile(ncol, |start, end| {
-        for j in start..end {
-            let flx = eval_sea_salt_point_f64(
-                wind10[j].to_f64(),
-                lsm[j].to_f64(),
-                lake_cover[j].to_f64(),
-                sea_ice[j].to_f64(),
-                sst[j].to_f64(),
-                rh[j].to_f64(),
-                scheme,
-                &ac,
-            );
-            unsafe {
-                out_ptr.write_at(j, T::from_f64(flx[0]));
-                out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
-                out_ptr.write_at(2 * ncol + j, T::from_f64(flx[2]));
-            }
+        let tactic_ref = tactic_prep.as_ref();
+        macro_rules! eval_loop {
+            ($sch:expr) => {
+                for j in start..end {
+                    let flx = eval_sea_salt_point_f64(
+                        wind10[j].to_f64(),
+                        lsm[j].to_f64(),
+                        lake_cover[j].to_f64(),
+                        sea_ice[j].to_f64(),
+                        sst[j].to_f64(),
+                        rh[j].to_f64(),
+                        $sch,
+                        &ac,
+                        tactic_ref,
+                    );
+                    unsafe {
+                        out_ptr.write_at(j, T::from_f64(flx[0]));
+                        out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
+                        out_ptr.write_at(2 * ncol + j, T::from_f64(flx[2]));
+                    }
+                }
+            };
+        }
+        match scheme {
+            SeaSaltScheme::Gong => eval_loop!(SeaSaltScheme::Gong),
+            SeaSaltScheme::Grythe2014 => eval_loop!(SeaSaltScheme::Grythe2014),
+            SeaSaltScheme::Albert2016 => eval_loop!(SeaSaltScheme::Albert2016),
+            SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst => eval_loop!(scheme),
         }
     });
     Ok(out)
