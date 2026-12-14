@@ -444,6 +444,13 @@ def test_native_surface_layer_end_to_end(dtype: Any) -> None:
     for k in sl_mod._MO_FLUX_FIELDS:
         np.testing.assert_allclose(mo_down[k], mo_up[k], rtol=1e-6)
     assert mo_down["w_star"][0] > 0.0
+    w_tol = 1e-6 if dtype == np.float32 else 1e-12
+    np.testing.assert_allclose(
+        mo_down["w_star"],
+        np.cbrt(np.maximum(mo_down["buoyancy_flux"], 0.0) * 1000.0),
+        rtol=w_tol,
+        atol=1e-7 if dtype == np.float32 else 1e-14,
+    )
     assert mo_down["zeta"][0] < 0.0 and mo_down["zeta"][2] > 0.0
 
     z0m, z0h, z0q = fp_physics.diagnose_sea_roughness(mo_down["u_star"])
