@@ -326,7 +326,9 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity() -> None:
         )
 
     # CUPDRA simplified updraft case
-    cp_d = 1004.709
+    from fullpos.physics import ThermodynamicConstants
+
+    cp_d = float(ThermodynamicConstants().cp_dry)
     psenh = np.vstack([ptenh, pten[-1:, :] + 0.5]) * cp_d + np.vstack(
         [pgeoh[:-1, :], np.zeros((1, ncol), dtype=np.float64)]
     )
