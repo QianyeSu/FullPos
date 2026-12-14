@@ -897,12 +897,19 @@ pub(crate) fn copy_2d_row_major<T: Element + Copy>(
     rows: usize,
     cols: usize,
 ) -> Vec<T> {
-    if let Ok(slice) = ro.as_slice() {
+    let view = ro.as_array();
+    if let Some(slice) = view.as_slice() {
         if slice.len() == rows * cols {
             return slice.to_vec();
         }
     }
-    let view = ro.as_array();
+    if ro.is_fortran_contiguous() {
+        if let Ok(slice) = ro.as_slice() {
+            if slice.len() == rows * cols {
+                return fullpos_core::transpose_2d_row_to_col(slice, cols, rows);
+            }
+        }
+    }
     let mut v = Vec::with_capacity(rows * cols);
     for r in 0..rows {
         for c in 0..cols {
@@ -917,12 +924,19 @@ pub(crate) fn copy_2d_col_major<T: Element + Copy>(
     rows: usize,
     cols: usize,
 ) -> Vec<T> {
-    if let Ok(slice) = ro.as_slice() {
+    if ro.is_fortran_contiguous() {
+        if let Ok(slice) = ro.as_slice() {
+            if slice.len() == rows * cols {
+                return slice.to_vec();
+            }
+        }
+    }
+    let view = ro.as_array();
+    if let Some(slice) = view.as_slice() {
         if slice.len() == rows * cols {
             return fullpos_core::transpose_2d_row_to_col(slice, rows, cols);
         }
     }
-    let view = ro.as_array();
     let mut v = Vec::with_capacity(rows * cols);
     for c in 0..cols {
         for r in 0..rows {
@@ -938,12 +952,19 @@ pub(crate) fn copy_3d_row_major<T: Element + Copy>(
     d1: usize,
     d2: usize,
 ) -> Vec<T> {
-    if let Ok(slice) = ro.as_slice() {
+    let view = ro.as_array();
+    if let Some(slice) = view.as_slice() {
         if slice.len() == d0 * d1 * d2 {
             return slice.to_vec();
         }
     }
-    let view = ro.as_array();
+    if ro.is_fortran_contiguous() {
+        if let Ok(slice) = ro.as_slice() {
+            if slice.len() == d0 * d1 * d2 {
+                return fullpos_core::transpose_3d_row_to_col(slice, d2, d1, d0);
+            }
+        }
+    }
     let mut v = Vec::with_capacity(d0 * d1 * d2);
     for i0 in 0..d0 {
         for i1 in 0..d1 {
@@ -961,12 +982,19 @@ pub(crate) fn copy_3d_col_major<T: Element + Copy>(
     d1: usize,
     d2: usize,
 ) -> Vec<T> {
-    if let Ok(slice) = ro.as_slice() {
+    if ro.is_fortran_contiguous() {
+        if let Ok(slice) = ro.as_slice() {
+            if slice.len() == d0 * d1 * d2 {
+                return slice.to_vec();
+            }
+        }
+    }
+    let view = ro.as_array();
+    if let Some(slice) = view.as_slice() {
         if slice.len() == d0 * d1 * d2 {
             return fullpos_core::transpose_3d_row_to_col(slice, d0, d1, d2);
         }
     }
-    let view = ro.as_array();
     let mut v = Vec::with_capacity(d0 * d1 * d2);
     for k in 0..d2 {
         for j in 0..d1 {
