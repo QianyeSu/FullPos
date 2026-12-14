@@ -307,6 +307,7 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
         ptenh, pqenh, pten, pqsen, pgeo, pgeoh, paph, ptu, pqu, pmfub, prfl_in,
         kcbot, kctop, ktype, ldcum, axis=0,
     )
+    assert np.any(lfs["lddraf"]) and np.any(~lfs["lddraf"])
     lfs_gold = c["lfs_golden"]
     np.testing.assert_array_equal(lfs["lddraf"], np.asarray(lfs_gold["lddraf"], dtype=bool))
     expected_kdtop = np.array(
@@ -340,6 +341,7 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
         lfs["t_d"], lfs["q_d"], pmfu, lfs["mfd"], lfs["mfd_s"], lfs["mfd_q"],
         lfs["prfl"], lfs["lddraf"], dmf_dp_in=lfs["dmf_dp"], axis=0,
     )
+    assert np.any(np.abs(dd["mfd"]) > 0) and np.any(dd["kine_d"] > 0)
     for py_k, f_k in (
         ("prfl", "prfl_out"),
         ("t_d", "ptd"),
@@ -366,16 +368,25 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
     )
     ptu_c = ptenh.copy()
     pqu_c = pqenh.copy()
-    ptu_c[-1, :2] += dt.type(1.8)
-    pqu_c[-1, :2] += dt.type(0.004)
+    ptu_c[-1, 0] += dt.type(1.8)
+    pqu_c[-1, 0] += dt.type(0.008)
+    ptu_c[-1, 1] += dt.type(1.8)
+    pqu_c[-1, 1] += dt.type(0.004)
+    ptu_c[-1, 2] += dt.type(2.8)
+    pqu_c[-1, 2] = dt.type(float(c["pqsen"][-1][2]) * 1.40)
     plu_c = np.zeros((nlev, ncol), dtype=dt)
+    plu_c[-1, 2] = dt.type(6.5e-3)
     pwu2h_c = np.zeros((nlev, ncol), dtype=dt)
-    pwu2h_c[-1, :2] = dt.type(1.2)
+    pwu2h_c[-1, 0] = dt.type(1.2)
+    pwu2h_c[-1, 1] = dt.type(1.2)
+    pwu2h_c[-1, 2] = dt.type(8.0)
     psuh_c = psenh[:nlev, :].copy()
-    psuh_c[-1, :2] += dt.type(cp_d * 1.8)
+    psuh_c[-1, 0] += dt.type(cp_d * 1.8)
+    psuh_c[-1, 1] += dt.type(cp_d * 1.8)
+    psuh_c[-1, 2] += dt.type(cp_d * 2.8)
     pbuoh_c = np.zeros((nlev, ncol), dtype=dt)
     klab_c = np.zeros((nlev, ncol), dtype=np.uint8)
-    klab_c[-1, :2] = 1
+    klab_c[-1, :3] = 1
     llgo_on = np.array([True, True, True, False], dtype=bool)
     k_init = np.full(ncol, nlev - 1, dtype=np.uint32)
 
@@ -403,6 +414,7 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
             up[py_k], _arr(cup_gold[f_k], dt), rtol=rtol, atol=atol, err_msg=f"cupdra.{py_k}"
         )
     np.testing.assert_array_equal(up["klab"], np.asarray(cup_gold["klab"], dtype=np.uint8))
+    assert np.any(up["l_glac"] > 0) and np.any(up["q_prcv"] > 0)
     np.testing.assert_array_equal(up["llgo_on"], np.asarray(cup_gold["llgo_on"], dtype=bool))
     np.testing.assert_array_equal(up["ldcum"], np.asarray(cup_gold["ldcum"], dtype=bool))
     np.testing.assert_array_equal(up["ldsc"], np.asarray(cup_gold["ldsc"], dtype=bool))

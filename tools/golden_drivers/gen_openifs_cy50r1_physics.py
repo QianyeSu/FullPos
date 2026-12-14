@@ -678,10 +678,23 @@ def _build_downdraft_and_cupdra_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
     pten = np.zeros((nlev, ncol), dtype=np.float64)
     pqen = np.zeros((nlev, ncol), dtype=np.float64)
+    p_norm = p_full_1d / 100000.0
     for j in range(ncol):
-        pten[:, j] = 298.0 - 0.0068 * z_full - 1.5 * j
+        if j == 2:
+            # Sub-freezing column for CUPDRA glaciation (plglac) & precipitation fallout (pqprcv)
+            pten[:, j] = 215.0 + 62.0 * p_norm
+        else:
+            pten[:, j] = 298.0 - 0.0068 * z_full - 1.5 * j
         pqen[:, j] = 0.017 * np.exp(-z_full / 2400.0) * (1.0 - 0.1 * j)
 
+    p_full_2d = np.repeat(p_full_1d[:, None], ncol, axis=1)
+    es = 611.21 * np.exp(17.502 * (pten - 273.16) / (pten - 32.19))
+    pqsen = np.minimum(0.5, es / p_full_2d)
+    pqsen = pqsen / (1.0 - RETV * pqsen)
+
+    # Subsaturated environment (~50% RH) and cool/moist updraft so LFS wet-bulb mixture
+    # triggers genuine negative buoyancy (lddraf = True) on columns 0 and 1.
+    pqen = _f64(0.50 * pqsen)
     ptenh = np.zeros((nlev, ncol), dtype=np.float64)
     pqenh = np.zeros((nlev, ncol), dtype=np.float64)
     ptenh[0, :] = pten[0, :]
@@ -689,19 +702,13 @@ def _build_downdraft_and_cupdra_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     ptenh[1:, :] = 0.5 * (pten[:-1, :] + pten[1:, :])
     pqenh[1:, :] = 0.5 * (pqen[:-1, :] + pqen[1:, :])
 
-    # Approximate qsat on full levels
-    p_full_2d = np.repeat(p_full_1d[:, None], ncol, axis=1)
-    es = 611.21 * np.exp(17.502 * (pten - 273.16) / (pten - 32.19))
-    pqsen = np.minimum(0.5, es / p_full_2d)
-    pqsen = pqsen / (1.0 - RETV * pqsen)
-
-    ptu = _f64(pten + 2.2)
-    pqu = _f64(np.minimum(pqsen, pqen * 1.15))
+    ptu = _f64(ptenh - 3.5)
+    pqu = _f64(pqsen.copy())
     pmfu = np.zeros((nlev, ncol), dtype=np.float64)
     for k in range(2, nlev):
-        pmfu[k, :] = 0.18 * np.sin(np.pi * (k - 1) / float(nlev - 1))
-    pmfub = _f64([0.08, 0.06, 0.04, 0.0])
-    prfl_in = _f64([2.5e-3, 1.5e-3, 1.0e-5, 0.0])
+        pmfu[k, :] = 0.25 * np.sin(np.pi * (k - 1) / float(nlev - 1)) + 0.12
+    pmfub = _f64([0.20, 0.18, 0.10, 0.0])
+    prfl_in = _f64([5.0e-3, 5.0e-3, 0.0, 0.0])
 
     kcbot = _i32([11, 10, 11, 12])
     kctop = _i32([3, 4, 5, 12])
@@ -767,19 +774,28 @@ def _build_downdraft_and_cupdra_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     psenh = _f64(CP_D * np.vstack([ptenh, pten[-1:, :] + 0.5]) + np.vstack([pgeoh[:-1, :], np.zeros((1, ncol))]))
     ptu_c = _f64(ptenh.copy())
     pqu_c = _f64(pqenh.copy())
-    ptu_c[-1, :2] += 1.8
-    pqu_c[-1, :2] += 0.004
+    ptu_c[-1, 0] += 1.8
+    pqu_c[-1, 0] += 0.008
+    ptu_c[-1, 1] += 1.8
+    pqu_c[-1, 1] += 0.004
+    ptu_c[-1, 2] += 2.8
+    pqu_c[-1, 2] = float(pqsen[-1, 2]) * 1.40
     plu_c = _f64(np.zeros((nlev, ncol)))
+    plu_c[-1, 2] = 6.5e-3
     pwu2h_c = _f64(np.zeros((nlev, ncol)))
-    pwu2h_c[-1, :2] = 1.2
+    pwu2h_c[-1, 0] = 1.2
+    pwu2h_c[-1, 1] = 1.2
+    pwu2h_c[-1, 2] = 8.0
     psuh_c = _f64(psenh[:nlev, :].copy())
-    psuh_c[-1, :2] += CP_D * 1.8
+    psuh_c[-1, 0] += CP_D * 1.8
+    psuh_c[-1, 1] += CP_D * 1.8
+    psuh_c[-1, 2] += CP_D * 2.8
     pbuoh_c = _f64(np.zeros((nlev, ncol)))
     plglac_c = _f64(np.zeros((nlev, ncol)))
     pqprcv_c = _f64(np.zeros((nlev, ncol)))
     pcape_c = _f64(np.zeros(ncol))
     klab_c = _i32(np.zeros((nlev, ncol)))
-    klab_c[-1, :2] = 1
+    klab_c[-1, :3] = 1
     ldgo = _i32([1, 1, 1, 0])
     ldcum_c = _i32(np.zeros(ncol))
     ldsc_c = _i32(np.zeros(ncol))
