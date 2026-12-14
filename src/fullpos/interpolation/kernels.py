@@ -674,6 +674,8 @@ def _normalize_regular_axes_meta(
         raise ValueError("source_lats and source_lons must be 1D arrays")
     if lats.size < 1 or lons.size < 1:
         raise ValueError("source_lats and source_lons must be non-empty")
+    if not (np.all(np.isfinite(lats)) and np.all(np.isfinite(lons))):
+        raise ValueError("source_lats and source_lons must be finite")
 
     flip_lat = False
     if lats.size >= 2:

@@ -1685,6 +1685,62 @@ def _output_work_dtype(src_da: xr.DataArray, pair_da: xr.DataArray | None = None
     return np.dtype(np.float64)
 
 
+def _slice_src_mask_for_region(
+    src_mask: Any,
+    region_dict: Mapping[str, slice],
+    *,
+    src_ds: xr.Dataset,
+    outer_dims: Sequence[str],
+    source_shape: tuple[int, ...],
+) -> Any:
+    """Slice a per-field ``src_mask`` to match a streamed ``region_dict`` window."""
+    if src_mask is None or not region_dict:
+        return src_mask
+    n_src = int(math.prod(source_shape))
+    if is_dataarray(src_mask):
+        isel_map = {d: sl for d, sl in region_dict.items() if d in src_mask.dims}
+        return src_mask.isel(isel_map) if isel_map else src_mask
+
+    m_arr = src_mask if (_has_dask_array() and hasattr(src_mask, "chunks")) else np.asarray(src_mask)
+    m_shape = tuple(int(s) for s in m_arr.shape)
+    if m_shape == source_shape or m_shape == (n_src,):
+        return src_mask
+
+    matching_dim_orders = {
+        tuple(str(d) for d in v.dims)
+        for v in src_ds.data_vars.values()
+        if tuple(int(s) for s in v.shape) == m_shape
+        and not set(region_dict).isdisjoint(str(d) for d in v.dims)
+    }
+    if len(matching_dim_orders) == 1:
+        matched_dims = next(iter(matching_dim_orders))
+        return m_arr[tuple(region_dict.get(d, slice(None)) for d in matched_dims)]
+
+    hndim = len(source_shape)
+    if len(m_shape) > hndim and m_shape[-hndim:] == source_shape:
+        mask_lead = m_shape[:-hndim]
+        h_slices = (slice(None),) * hndim
+    elif len(m_shape) > 1 and m_shape[-1] == n_src:
+        mask_lead = m_shape[:-1]
+        h_slices = (slice(None),)
+    else:
+        return src_mask
+
+    outer_tuple = tuple(outer_dims)
+    if len(mask_lead) <= len(outer_tuple) and tuple(
+        int(src_ds.sizes[d]) for d in outer_tuple[: len(mask_lead)]
+    ) == mask_lead:
+        lead_slices = tuple(region_dict.get(d, slice(None)) for d in outer_tuple[: len(mask_lead)])
+        return m_arr[lead_slices + h_slices]
+
+    matching_dims = [
+        d for d in outer_tuple if d in region_dict and int(src_ds.sizes[d]) == mask_lead[0]
+    ]
+    if len(mask_lead) == 1 and len(matching_dims) == 1:
+        return m_arr[(region_dict[matching_dims[0]],) + h_slices]
+    return src_mask
+
+
 def _regrid_one_dataset_chunk(
     ds_chunk: xr.Dataset,
     regridder: Regridder,
@@ -1705,8 +1761,10 @@ def _regrid_one_dataset_chunk(
 
     for name in scalar_vars:
         if name in ds_chunk.data_vars:
-            out[name] = regridder.regrid_data_array(
-                ds_chunk[name],
+            da = ds_chunk[name]
+            eff_rg = regridder if src_mask is None else regridder._clone_with_src_mask(src_mask)
+            out[name] = eff_rg.regrid_data_array(
+                da,
                 keep_attrs=keep_attrs,
                 chunk_size=chunk_size,
             )
@@ -1751,6 +1809,44 @@ def _compute_var_shards(
     return tuple(shards_out)
 
 
+def _merge_cf_time_encoding(
+    da: Any,
+    user_enc: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Preserve or seed lossless CF encoding for datetime64/timedelta64 variables."""
+    dt = np.dtype(da.dtype)
+    merged = _strip_stale_zarr_encoding(user_enc)
+    if dt.kind not in ("M", "m"):
+        return merged
+    da_enc = getattr(da, "encoding", None) or {}
+    unit_code = np.datetime_data(dt)[0]
+    fine_unit = unit_code in ("ms", "us", "ns", "ps", "fs", "as")
+    if dt.kind == "M":
+        default_units = (
+            "nanoseconds since 1970-01-01 00:00:00"
+            if fine_unit
+            else "seconds since 1970-01-01 00:00:00"
+        )
+        defaults: dict[str, Any] = {
+            "units": da_enc.get("units", default_units),
+            "calendar": da_enc.get("calendar", "proleptic_gregorian"),
+            "dtype": da_enc.get("dtype", np.dtype("int64")),
+        }
+        for k, v in defaults.items():
+            merged.setdefault(k, v)
+    else:
+        default_units = "nanoseconds" if fine_unit else "seconds"
+        if "units" in merged and "dtype" not in merged:
+            merged["dtype"] = da_enc.get("dtype", np.dtype("int64"))
+        elif "dtype" in merged and "units" not in merged:
+            merged["units"] = da_enc.get("units", default_units)
+        merged["_fullpos_timedelta_units"] = str(merged.get("units") or da_enc.get("units", default_units))
+        merged["_fullpos_timedelta_dtype"] = np.dtype(
+            merged.get("dtype") or da_enc.get("dtype", np.dtype("int64"))
+        )
+    return merged
+
+
 def _attach_stream_template_var(
     tpl: xr.Dataset,
     clean_encoding: dict[str, dict[str, Any]],
@@ -1765,9 +1861,11 @@ def _attach_stream_template_var(
     user_encoding: Mapping[str, Any] | None,
     da_mod: Any,
     shards: tuple[int, ...] | None = None,
+    da: Any = None,
 ) -> None:
     streamed_vars.append(name)
-    var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
+    raw_user_enc = user_encoding.get(name) if user_encoding else None
+    var_enc = _merge_cf_time_encoding(da, raw_user_enc) if da is not None else _strip_stale_zarr_encoding(raw_user_enc)
     var_enc["chunks"] = chunks
     if shards is not None:
         var_enc["shards"] = shards
@@ -1798,6 +1896,7 @@ def _build_template_dataset(
     user_encoding: Mapping[str, Any] | None,
     write_chunk_map: Mapping[str, int] | None = None,
     shard_chunk_map: Mapping[str, int] | None = None,
+    src_mask: Any = None,
 ) -> tuple[xr.Dataset, dict[str, dict[str, Any]], list[str]]:
     """Build a zero-allocation template ``xr.Dataset`` for Zarr metadata initialization."""
     xr = import_xarray()
@@ -1907,7 +2006,8 @@ def _build_template_dataset(
                 if var_enc:
                     clean_encoding[name] = var_enc
                 continue
-            regridded_static = regridder.regrid_data_array(
+            eff_rg = regridder if src_mask is None else regridder._clone_with_src_mask(src_mask)
+            regridded_static = eff_rg.regrid_data_array(
                 src_da, keep_attrs=keep_attrs, chunk_size=chunk_size
             )
             tpl[name] = (out_dims, np.asarray(regridded_static.values), attrs)
@@ -1930,6 +2030,7 @@ def _build_template_dataset(
             user_encoding=user_encoding,
             da_mod=da_mod,
             shards=var_shards,
+            da=src_da,
         )
 
     for name in non_horiz_vars:
@@ -1951,10 +2052,11 @@ def _build_template_dataset(
                 attrs=nh_attrs,
                 user_encoding=user_encoding,
                 da_mod=da_mod,
+                da=da_nh,
             )
         else:
             tpl[name] = (nh_dims, np.asarray(da_nh.values), nh_attrs)
-            var_enc = _strip_stale_zarr_encoding(user_encoding.get(name) if user_encoding else None)
+            var_enc = _merge_cf_time_encoding(da_nh, user_encoding.get(name) if user_encoding else None)
             if var_enc:
                 clean_encoding[name] = var_enc
 
@@ -2026,6 +2128,7 @@ def _build_template_from_sample(
             user_encoding=user_encoding,
             da_mod=da_mod,
             shards=shards_out,
+            da=sda,
         )
 
     return tpl, clean_encoding, streamed_vars
@@ -2083,13 +2186,29 @@ def _initialize_zarr_store(
         for name in streamed_vars:
             meta = clean_encoding.get(name, {})
             shape = meta["_fullpos_shape"]
-            target_dtype = np.dtype(meta.get("dtype", meta["_fullpos_dtype"]))
+            orig_dtype = np.dtype(meta["_fullpos_dtype"])
+            target_dtype = np.dtype(
+                meta.get("dtype", meta.get("_fullpos_timedelta_dtype", orig_dtype))
+            )
             dims = meta["_fullpos_dims"]
             chunks = meta["chunks"]
             attrs = _sanitize_zarr_attrs(meta.get("_fullpos_attrs", {}))
-            for cf_k in ("scale_factor", "add_offset", "calendar"):
+            for cf_k in ("scale_factor", "add_offset", "calendar", "units"):
                 if cf_k in meta and cf_k not in attrs:
                     attrs[cf_k] = _sanitize_zarr_attrs({cf_k: meta[cf_k]})[cf_k]
+            if orig_dtype.kind == "m":
+                if "units" not in attrs and "_fullpos_timedelta_units" in meta:
+                    attrs["units"] = str(meta["_fullpos_timedelta_units"])
+                attrs.setdefault("dtype", str(orig_dtype))
+            if (
+                eff_format == 3
+                and "_FillValue" in meta
+                and meta["_FillValue"] is not None
+                and "_FillValue" not in attrs
+            ):
+                fv_clean = _sanitize_zarr_attrs({"_FillValue": meta["_FillValue"]})["_FillValue"]
+                if not (isinstance(fv_clean, float) and np.isnan(fv_clean)):
+                    attrs["_FillValue"] = fv_clean
             attrs["_ARRAY_DIMENSIONS"] = list(dims)
             if "fill_value" in meta:
                 fill_kw: dict[str, Any] = {"fill_value": meta["fill_value"]}
@@ -2469,6 +2588,13 @@ def _stream_in_memory(
         start = 0
         while start < dim_len:
             stop = min(start + max(1, step), dim_len)
+            sub_mask = _slice_src_mask_for_region(
+                src_mask,
+                {stream_dim: slice(start, stop)},
+                src_ds=src_ds,
+                outer_dims=outer_dims,
+                source_shape=regridder.source_shape,
+            )
             if vertical_fn is None:
                 if was_dataarray:
                     sub_da = src_obj.isel({stream_dim: slice(start, stop)})
@@ -2479,6 +2605,7 @@ def _stream_in_memory(
                         chunks=sub_chunks,
                         batch_size=None,
                         keep_attrs=keep_attrs,
+                        src_mask=sub_mask,
                         chunk_size=eff_cs,
                     )
                     del sub_da
@@ -2498,7 +2625,7 @@ def _stream_in_memory(
                         vector_pairs=dyn_pairs or None,
                         rotate_from_grid=rotate_from_grid,
                         rotate_to_grid=rotate_to_grid,
-                        src_mask=src_mask,
+                        src_mask=sub_mask,
                         chunk_size=eff_cs,
                     )
                     del sub_in
@@ -2515,7 +2642,7 @@ def _stream_in_memory(
                     keep_attrs=keep_attrs,
                     rotate_from_grid=rotate_from_grid,
                     rotate_to_grid=rotate_to_grid,
-                    src_mask=src_mask,
+                    src_mask=sub_mask,
                     chunk_size=eff_cs,
                 )
                 arg = regridded[src_obj.name or "data"] if was_dataarray else regridded
@@ -2997,6 +3124,7 @@ def _stream_to_zarr_direct(
                 user_encoding=eff_encoding,
                 write_chunk_map=write_chunk_map,
                 shard_chunk_map=shard_chunk_map,
+                src_mask=src_mask,
             )
             stream_set = set(stream_dims)
             for u_name, v_name in pairs:
@@ -3054,6 +3182,13 @@ def _stream_to_zarr_direct(
                     {d: sl for d, sl in region_dict.items() if d in src_ds[active_vars].dims}
                 )
                 sub_ds = sub_ds.load()
+                sub_mask = _slice_src_mask_for_region(
+                    src_mask,
+                    region_dict,
+                    src_ds=src_ds,
+                    outer_dims=stream_dims,
+                    source_shape=rg.source_shape,
+                )
                 chunk_out = _regrid_one_dataset_chunk(
                     sub_ds,
                     rg,
@@ -3063,7 +3198,7 @@ def _stream_to_zarr_direct(
                     keep_attrs=keep_attrs,
                     rotate_from_grid=rotate_from_grid,
                     rotate_to_grid=rotate_to_grid,
-                    src_mask=src_mask,
+                    src_mask=sub_mask,
                     chunk_size=eff_cs,
                 )
                 _write_zarr_region_chunk(chunk_out, region_dict, target_info)
@@ -3072,7 +3207,7 @@ def _stream_to_zarr_direct(
 
             _run_governed_loop(_process_region_no_vfn)
         else:
-            def _eval_vfn(sub_in: xr.Dataset) -> xr.Dataset:
+            def _eval_vfn(sub_in: xr.Dataset, sub_mask: Any) -> xr.Dataset:
                 regridded = _regrid_one_dataset_chunk(
                     sub_in,
                     rg,
@@ -3082,7 +3217,7 @@ def _stream_to_zarr_direct(
                     keep_attrs=keep_attrs,
                     rotate_from_grid=rotate_from_grid,
                     rotate_to_grid=rotate_to_grid,
-                    src_mask=src_mask,
+                    src_mask=sub_mask,
                     chunk_size=eff_cs,
                 )
                 arg = regridded[da_var_name] if was_dataarray else regridded
@@ -3104,7 +3239,7 @@ def _stream_to_zarr_direct(
                 _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
 
             if not nonempty_dims:
-                proc0 = _eval_vfn(src_ds.load() if opened_from_store else src_ds)
+                proc0 = _eval_vfn(src_ds.load() if opened_from_store else src_ds, src_mask)
                 _init_from_sample(proc0)
             else:
                 initialized = False
@@ -3114,7 +3249,14 @@ def _stream_to_zarr_direct(
                     sub_ds = src_ds.isel(
                         {d: sl for d, sl in region_dict.items() if d in src_ds.dims}
                     ).load()
-                    proc = _eval_vfn(sub_ds)
+                    sub_mask = _slice_src_mask_for_region(
+                        src_mask,
+                        region_dict,
+                        src_ds=src_ds,
+                        outer_dims=stream_dims,
+                        source_shape=rg.source_shape,
+                    )
+                    proc = _eval_vfn(sub_ds, sub_mask)
                     if not initialized:
                         _init_from_sample(proc)
                         initialized = True
@@ -3262,7 +3404,9 @@ def _execute_two_stage_rechunk(
                     )
                     if not needs_rechunk:
                         tpl[name_s] = (dims, np.asarray(da.values), attrs)
-                        var_enc = _strip_stale_zarr_encoding(cur_encoding.get(name_s) if cur_encoding else None)
+                        var_enc = _merge_cf_time_encoding(
+                            da, cur_encoding.get(name_s) if cur_encoding else None
+                        )
                         if var_enc:
                             clean_encoding[name_s] = var_enc
                         continue
@@ -3285,6 +3429,7 @@ def _execute_two_stage_rechunk(
                         attrs=attrs,
                         user_encoding=cur_encoding,
                         da_mod=da_mod,
+                        da=da,
                     )
 
                 _initialize_zarr_store(tpl, clean_encoding, streamed_vars, cur_dst_info)
@@ -3293,12 +3438,17 @@ def _execute_two_stage_rechunk(
                 write_grp = cur_dst_info.get("write_group")
                 for name_s in streamed_vars:
                     arr_in = cur_src_grp[name_s]
-                    var_dims = tuple(str(d) for d in cur_src_ds[name_s].dims)
+                    var_da = cur_src_ds[name_s]
+                    var_dims = tuple(str(d) for d in var_da.dims)
                     var_shape = tuple(int(s) for s in arr_in.shape)
                     if any(s == 0 for s in var_shape):
                         continue
                     var_chunks = clean_encoding[name_s]["chunks"]
-                    itemsize = max(1, int(np.dtype(arr_in.dtype).itemsize))
+                    itemsize = max(
+                        1,
+                        int(np.dtype(arr_in.dtype).itemsize),
+                        int(np.dtype(var_da.dtype).itemsize),
+                    )
 
                     planned_box = [
                         min(max(1, int(st_read_map.get(d, wc))), sz)
@@ -3316,15 +3466,24 @@ def _execute_two_stage_rechunk(
                         )
                     )
 
-                    direct_ok = write_grp is not None and _can_direct_zarr_write(
-                        name_s,
-                        arr_in.dtype,
-                        write_grp,
-                        encoding=cur_encoding,
-                        da=cur_src_ds[name_s],
+                    direct_ok = (
+                        write_grp is not None
+                        and np.dtype(arr_in.dtype) == np.dtype(var_da.dtype)
+                        and _can_direct_zarr_write(
+                            name_s,
+                            var_da.dtype,
+                            write_grp,
+                            encoding=cur_encoding,
+                            da=var_da,
+                        )
                     )
                     for box_slices in _iter_dim_slices(var_shape, read_box):
-                        block = np.asarray(arr_in[box_slices])
+                        if direct_ok:
+                            block = np.asarray(arr_in[box_slices])
+                        else:
+                            block = np.asarray(
+                                var_da.isel(dict(zip(var_dims, box_slices))).values
+                            )
                         _write_rechunk_block(
                             rs_planner,
                             xr_mod,
@@ -3387,6 +3546,7 @@ def _open_resolved_stream_source(
     variables: Sequence[str] | None,
     vector_pairs: Any,
     skip_non_horizontal: bool,
+    src_mask: Any = None,
     method_kwargs: dict[str, Any],
 ) -> Iterator[
     tuple[
@@ -3448,6 +3608,8 @@ def _open_resolved_stream_source(
             vector_pairs=vector_pairs,
             skip_non_horizontal=skip_non_horizontal,
         )
+        if src_mask is not None and scalar_vars:
+            rg._validate_src_mask_supported()
         yield (
             src_obj,
             src_ds,
@@ -3503,7 +3665,7 @@ def plan_stream_regrid(
         chunk_size=chunk_size, missing_policy=missing_policy, nonlinear=nonlinear,
         polar_mode=polar_mode, missing_value=missing_value, variables=variables,
         vector_pairs=vector_pairs, skip_non_horizontal=skip_non_horizontal,
-        method_kwargs=method_kwargs,
+        src_mask=src_mask, method_kwargs=method_kwargs,
     ) as (
         src_obj, src_ds, _, _, _, candidate_vars, rg, scalar_vars, pairs, _, horiz_specs,
     ):
@@ -3680,7 +3842,7 @@ def stream_regrid(
         chunk_size=chunk_size, missing_policy=missing_policy, nonlinear=nonlinear,
         polar_mode=polar_mode, missing_value=missing_value, variables=variables,
         vector_pairs=vector_pairs, skip_non_horizontal=skip_non_horizontal,
-        method_kwargs=method_kwargs,
+        src_mask=src_mask, method_kwargs=method_kwargs,
     ) as (
         src_obj, src_ds, was_dataarray, da_var_name, opened_from_store,
         candidate_vars, rg, scalar_vars, pairs, non_horiz_vars, horiz_specs,

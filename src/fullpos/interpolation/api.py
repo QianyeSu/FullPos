@@ -105,6 +105,12 @@ def _extract_horiz_pass_kwargs(normalized: str, method_kwargs: dict) -> dict:
         out["fallback_radius"] = int(method_kwargs.pop("fallback_radius"))
     if "source_mask" in method_kwargs:
         out["source_mask"] = method_kwargs.pop("source_mask")
+    if "src_mask" in method_kwargs:
+        sm = method_kwargs.pop("src_mask")
+        if sm is not None:
+            if out.get("source_mask") is not None:
+                raise ValueError("pass either src_mask or source_mask, not both")
+            out["source_mask"] = sm
     if "target_mask" in method_kwargs:
         out["target_mask"] = method_kwargs.pop("target_mask")
     return out
@@ -454,26 +460,21 @@ def _regrid_dataset_with_cache(
         cache_key = (_hashable_key(resolved_src), _hashable_key(resolved_tgt))
         cached_regridder = regridder_cache.get(cache_key)
         if cached_regridder is None:
-            try:
-                regridder = Regridder(
-                    resolved_src,
-                    resolved_tgt,
-                    ntrunc=ntrunc,
-                    chunk_size=chunk_size,
-                    missing_policy=missing_policy,
-                    nonlinear=nonlinear,
-                    method=method,
-                    **(
-                        {"polar_mode": polar_mode, **method_kwargs}
-                        if polar_mode is not None
-                        else method_kwargs
-                    ),
-                    missing_value=missing_value,
-                )
-            except ValueError as exc:
-                if variables is None and skip_non_horizontal:
-                    continue
-                raise ValueError(f"cannot infer source grid for variable {name!r}") from exc
+            regridder = Regridder(
+                resolved_src,
+                resolved_tgt,
+                ntrunc=ntrunc,
+                chunk_size=chunk_size,
+                missing_policy=missing_policy,
+                nonlinear=nonlinear,
+                method=method,
+                **(
+                    {"polar_mode": polar_mode, **method_kwargs}
+                    if polar_mode is not None
+                    else method_kwargs
+                ),
+                missing_value=missing_value,
+            )
             regridder_cache[cache_key] = regridder
         else:
             regridder = cached_regridder
@@ -611,6 +612,7 @@ def _regrid_impl(
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
             num_threads=num_threads,
+            **horiz_pass_kwargs,
         )
     if (
         is_projected_grid(target_grid)
@@ -665,6 +667,7 @@ def _regrid_impl(
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
             num_threads=num_threads,
+            **horiz_pass_kwargs,
         )
     ll_source = _detect_regular_latlon_source(obj, source_grid)
     if ll_source is not None:
@@ -687,6 +690,7 @@ def _regrid_impl(
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
             num_threads=num_threads,
+            **horiz_pass_kwargs,
         )
     if (
         normalized_top
@@ -749,7 +753,9 @@ def _regrid_impl(
             missing_policy=missing_policy,
             nonlinear=nonlinear,
             method=method,
+            polar_mode=polar_mode,
             missing_value=missing_value,
+            **horiz_pass_kwargs,
         )
         if chunks is not None:
             return regridder.apply_chunked(
@@ -774,11 +780,13 @@ def _regrid_impl(
             missing_policy=missing_policy,
             nonlinear=nonlinear,
             method=method,
+            polar_mode=polar_mode,
             missing_value=missing_value,
             variables=variables,
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
             num_threads=num_threads,
+            **horiz_pass_kwargs,
         )
 
     raise TypeError("obj must be an xarray DataArray or Dataset")
@@ -897,6 +905,7 @@ def _regrid_values_impl(
             axis=axis,
             chunk_size=chunk_size,
             num_threads=num_threads,
+            **horiz_pass_kwargs,
         )
     if (
         is_projected_grid(target_grid)
@@ -957,6 +966,7 @@ def _regrid_values_impl(
                 chunk_size=chunk_size,
                 missing_value=missing_value,
                 missing_policy=policy,
+                **horiz_pass_kwargs,
             )
         horiz_method = "bilinear" if normalized == "linear" else method
         return horizontal_interpolate(
@@ -1025,7 +1035,9 @@ def _regrid_values_impl(
         missing_policy=missing_policy,
         nonlinear=nonlinear,
         method=method,
+        polar_mode=polar_mode,
         missing_value=missing_value,
+        **horiz_pass_kwargs,
     )
     return regridder.regrid_values(values, axis=axis, num_threads=num_threads)
 
@@ -1195,6 +1207,7 @@ def _regrid_from_regular_latlon(
     keep_attrs: bool,
     skip_non_horizontal: bool,
     num_threads: int | None = None,
+    **horiz_pass_kwargs: Any,
 ):
     normalized = str(method).lower().replace("-", "_")
     if normalized == "spectral":
@@ -1227,6 +1240,7 @@ def _regrid_from_regular_latlon(
             keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal,
             num_threads=num_threads,
+            **horiz_pass_kwargs,
         )
         if keep_attrs:
             out.attrs["fullpos_regrid_method"] = "masked"
@@ -1246,6 +1260,7 @@ def _regrid_from_regular_latlon(
         keep_attrs=keep_attrs,
         skip_non_horizontal=skip_non_horizontal,
         num_threads=num_threads,
+        **horiz_pass_kwargs,
     )
 
 
@@ -1266,6 +1281,7 @@ def _regrid_regular_latlon(
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
     num_threads: int | None = None,
+    **horiz_pass_kwargs: Any,
 ):
     normalized = str(method).lower().replace("-", "_")
     if normalized == "spectral":
@@ -1313,6 +1329,7 @@ def _regrid_regular_latlon(
         and policy is None
         and str(polar_mode).lower() == "legacy"
         and horizontal_method not in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno"}
+        and not any(horiz_pass_kwargs.get(k) is not None for k in ("source_mask", "src_mask", "target_mask"))
         and isinstance(resolved_source_grid, GaussianGrid)
     ):
         obj, resolved_source_grid = _promote_source_if_regular_ll_needs_polar_coverage(
@@ -1343,6 +1360,7 @@ def _regrid_regular_latlon(
         keep_attrs=keep_attrs,
         skip_non_horizontal=skip_non_horizontal,
         num_threads=num_threads,
+        **horiz_pass_kwargs,
     )
     finalized = _finalize_regular_latlon_output(
         out,
@@ -1564,8 +1582,11 @@ def _regrid_chunked(
                 and policy is None
                 and str(polar_mode).lower() == "legacy"
                 and norm_m not in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno", "conservative", "conservative_2nd", "conservative2", "conservative2nd", "gridbox", "gridbox_2nd", "area_weighted", "area_weighted_2nd"}
+                and not any(method_kwargs.get(k) is not None for k in ("source_mask", "src_mask", "target_mask"))
             ):
                 resolved_src = resolve_source_grid(obj, source_grid)
+                if isinstance(resolved_src, str):
+                    resolved_src = parse_grid(resolved_src)
                 if isinstance(resolved_src, GaussianGrid):
                     eff_obj, eff_source_grid = _promote_source_if_regular_ll_needs_polar_coverage(
                         obj,
