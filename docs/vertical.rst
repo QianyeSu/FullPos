@@ -602,6 +602,89 @@ per-point heap allocations, periodic longitude wrapping, and across-pole
        log_p=True,
    )
 
+CY49R1 Hybrid-Level Adiabatic Dynamics (``arpifs/adiab``)
+---------------------------------------------------------
+
+``fullpos-vertical`` also implements Pure-Rust, column-tiled equivalents of
+the ECMWF OpenIFS CY49R1 ``arpifs/adiab`` hybrid-coordinate diagnostic
+operators, supporting NumPy arrays (any ``axis``), lazy Dask-backed
+``xarray.DataArray`` / ``xarray.Dataset`` inputs, native ``float32`` /
+``float64`` execution, and ``.fp`` accessors:
+
+* **``HybridDynamicsConstants``**: runtime-configurable hybrid discretization
+  settings (:class:`~fullpos.HybridDynamicsConstants`, also exposed via
+  ``fullpos.physics``): ``top_pressure_pa`` (optional ``TOPPRES`` override;
+  defaults to ``ThermodynamicConstants.top_pressure`` = ``0.1 Pa``) and
+  ``ndlnpr`` (``YDCVER%NDLNPR``: ``0`` hydrostatic ``ln(p_{k+1/2}/p_{k-1/2})``
+  with ``RHYDR0 = ln(2)``, ``1`` non-hydrostatic, or ``2`` NHQE top-level
+  formulation), supporting ``.from_mapping()``, ``.replace()``,
+  ``.to_dict()``, ``.overrides()``, ``.is_default``, and
+  ``.effective_top_pressure()``.
+* **Extended hydrostatic pressures & horizontal coordinate derivatives**:
+  :func:`~fullpos.diagnose_gphpre_extended` (``GPHPRE`` returning ``presh``,
+  ``presf``, ``delp``, ``rdelp``, ``lnpr``, ``alph``, ``rtgr``, ``rpre``,
+  ``rpp``) and :func:`~fullpos.diagnose_gpgrxyb` (``GPGRXYB`` given
+  ``surface_pressure`` and horizontal surface-pressure gradients ``(prel, prem)``,
+  returning ``coefd``, ``lnprl_der``, ``lnprm_der``, ``coefa``, ``coefapl``,
+  ``alphl_der``, ``alphm_der``, ``alphpll_der``, ``alphplm_der``).
+* **Geopotential gradient & cancellation-free pressure gradient force**:
+  low-level :func:`~fullpos.diagnose_gpgrgeo` (``GPGRGEO`` returning
+  ``phihl``, ``phihm``, ``phifl``, ``phifm``) and
+  :func:`~fullpos.diagnose_gpgrp` (``GPGRP`` returning ``psgrtl``, ``psgrtm``),
+  plus single-pass fused :func:`~fullpos.diagnose_geopotential_gradient`
+  (``GPHPRE + GPGRXYB + GPRCP + GPGRGEO``) and
+  :func:`~fullpos.diagnose_pressure_gradient_force`
+  (``GPHPRE + GPGRXYB + GPRCP + GPGRGEO + GPGRP``) accepting ``(t, tl, tm,
+  prel, prem, orogl, orogm)`` with optional moist ``(q, ql, qm)``,
+  ``constants=``, and ``hd_constants=``.
+* **Hybrid continuity vertical motion (``GPCTY``)**:
+  :func:`~fullpos.diagnose_gpcty` evaluates all 7 CY49R1 ``GPCTY`` fields
+  (``evel`` half-level ``[Pa s-1]``, ``vvel`` full-level ``omega / p [s-1]``,
+  ``omega`` ``[Pa s-1]``, ``psdiv``, ``psdvbc``, ``divdp``, and surface
+  ``dps_dt``) from ``(u, v, div, prel, prem)`` with optional upper-boundary
+  ``pevt`` (``ldrubc=True``) and physics mass tendency ``dphycty``.
+* **Cumulative & total column tracer mass (``GPPWC`` / ``GPTCO3``) & ``O(ncol)`` streaming**:
+  :func:`~fullpos.diagnose_gppwc` returns half-level top-down cumulative
+  tracer mass ``pwch`` (``[kg m-2]``, starting at ``0.0`` at model top) from
+  either hybrid ``(ak, bk, sp)`` or explicit ``presh`` / ``half_pressures``;
+  :func:`~fullpos.diagnose_gptco3` returns surface total column mass ``tco3``
+  (``[kg m-2]``) from either hybrid inputs or ``delp``. For memory-bounded
+  level-slab workflows, :class:`~fullpos.StreamingColumnTracerAccumulator`
+  streams top-down vertical chunks in ``O(ncol)`` state via ``.hybrid(...)`` or
+  ``.delp(...)`` -> ``.estimate_memory_bytes(chunk_levels)`` ->
+  ``.update(k_start, k_stop, tracer, delp=..., emit_pwch=...)`` ->
+  ``.finalize(consume=..., as_xarray=...)`` -> ``.reset()``.
+
+.. code-block:: python
+
+   from fullpos import (
+       HybridDynamicsConstants,
+       StreamingColumnTracerAccumulator,
+       diagnose_gpcty,
+       diagnose_gphpre_extended,
+       diagnose_pressure_gradient_force,
+   )
+
+   hd = HybridDynamicsConstants(top_pressure_pa=0.1, ndlnpr=0)
+   xyb = diagnose_gphpre_extended(sp, ak=ak, bk=bk, hd_constants=hd)
+
+   # Fused CY49R1 pressure gradient force (NumPy or xarray / .fp)
+   pgf = diagnose_pressure_gradient_force(
+       t, tl, tm, prel, prem, orogl, orogm,
+       ak=ak, bk=bk, surface_pressure=sp, q=q, ql=ql, qm=qm, hd_constants=hd,
+   )
+   pgf_ds = ds.fp.diagnose_pressure_gradient_force(ak=ak, bk=bk, hd_constants=hd)
+
+   # Full 7-field GPCTY continuity diagnostics via .fp accessor
+   cty = ds.fp.diagnose_gpcty(ak=ak, bk=bk, hd_constants=hd)
+
+   # Bounded-memory O(ncol) top-down streaming for GPPWC / GPTCO3
+   acc = StreamingColumnTracerAccumulator.hybrid(ak, bk, sp)
+   mid = acc.nlev // 2
+   pwch_top = acc.update(0, mid, q_top_slab, emit_pwch=True)
+   pwch_bot = acc.update(mid, acc.nlev, q_bot_slab, emit_pwch=True)
+   total_tcwv = acc.finalize(consume=True, as_xarray=True)
+
 Validation Helpers
 ------------------
 

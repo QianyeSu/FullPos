@@ -2,15 +2,18 @@ Implementation Status
 =====================
 
 This page tracks the implementation and verification boundary of the standalone
-Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.5.0``,
-including vertical/planner/runtime upgrades ``#65–#94`` and dynamic streaming /
-wheel-size / accessor parity upgrades ``#96–#106``).
+Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.6.0`` (unreleased),
+including vertical/planner/runtime upgrades ``#65–#94``, dynamic streaming /
+wheel-size / accessor parity upgrades ``#96–#106``, and full CY49R1
+``fullpos-physics``, ``arpifs/adiab`` hybrid dynamics, and ``GPMASSCOR``
+global mass conservation).
 
 Current Architecture
 --------------------
 
 All numerical kernels live in a single PyO3 compiled extension module
-``fullpos._fullpos_rs`` backed by four workspace crates:
+``fullpos._fullpos_rs`` (``fullpos-py``) backed by five pure-Rust domain
+workspace crates:
 
 * ``fullpos-core``: Bit-exact OpenIFS CY49R1 ``YOMCST`` / ``YOMSTA`` /
   ``YOMVERT`` constants, ``FullposFloat`` (native ``f32`` & ``f64``),
@@ -27,13 +30,23 @@ All numerical kernels live in a single PyO3 compiled extension module
   ``FiniteElement`` ``Triag3D``/``Quad3D``/tripolar ``ORCA`` meshes),
   projections, bounded LRU caching, and zero-copy GIL-released multi-threaded
   execution.
+* ``fullpos-physics``: Standalone Pure-Rust ECMWF OpenIFS CY49R1 atmospheric
+  physics crate (``execution`` tiled dispatch + all 7 domain modules:
+  ``moist_thermo``, ``surface_layer``, ``pbl``, ``clouds_fog``, ``aerosol``,
+  ``convection``, and ``gravity_wave``), supporting dual ``float32``/``float64``
+  inputs with internal ``f64`` promotion, ``O(ncol)`` cross-chunk streaming
+  accumulators, and runtime-configurable domain ``*Constants`` bundles.
 * ``fullpos-spectral``: Standalone ECMWF ``ecTrans`` port (``SUGAW``,
   ``SETUP_GEOM``, ``SUPOL``/``SULEG`` with half-sphere ``faer`` DGEMM,
   ``realfft`` per-ring ``FTINV``/``FTDIR``, ``VDTUV``/``UVTVD``/``SPNSDE``/``FSC``,
   ``FPFILTER``/Schmidt stretched, ``FPUV2KP``/Helmholtz/``SPECNORM``),
   Limited-Area Model bi-Fourier ``etrans`` (``ELFTINV``/``ELFTDIR``/``EVDTUV``/
-  ``EUVTVD``/``ESPNSDE``/``ESPFILTER``/``ESPNORM``), and ``HEALPix`` iso-latitude
-  spherical harmonic synthesis, wind synthesis, and Fourier-space Richardson fit.
+  ``EUVTVD``/``ESPNSDE``/``ESPFILTER``/``ESPNORM``), ``HEALPix`` iso-latitude
+  spherical harmonic synthesis, wind synthesis, and Fourier-space Richardson fit,
+  plus CY49R1 ``GPMASSCOR`` surface-pressure mass conservation
+  (``gpmasscor_surface_pressure``), ``solve_spherical_poisson``,
+  ``spectral_flux_divergence``, ``SpectralPlan::grid_area_mean``, and
+  ``MassCorrectionConstants``.
 * ``fullpos-vertical``: Cache-resident column-tiled OpenIFS CY49R1
   ``GPHPRE``, ``GPGEO``, ``GPRCP``, ``GPTET``, ``GPPVO``, PP-chain
   (``PPINIT``/``PPFLEV``/``PPQ``/``PPUV``/``PPT``/``PPSTA``/``PPGEOP``/``PPPMER``/
@@ -41,8 +54,11 @@ All numerical kernels live in a single PyO3 compiled extension module
   ``PPLTW``/``FPPS``), thermodynamic/severe-weather diagnostics (``GPRH``,
   ``TROPLEV``, ``PPVVEL``, ``PPTHPW``, accelerated ``FPCINCAPE``/``FPCICA``,
   ``FPSTRMM``/``FPSRH``, ``SEAPRE``, ``FPSATURCAP``, ``GPEPT``, ``GPIET``,
-  ``CTVTOT``), ``CDCONF='M'`` model-level identity, and coupled
-  ``APACHE``/``LESCALE``.
+  ``CTVTOT``), ``CDCONF='M'`` model-level identity, coupled
+  ``APACHE``/``LESCALE``, and CY49R1 ``arpifs/adiab`` hybrid-level column
+  dynamics (``GPHPRE_EXTENDED``, ``GPGRXYB``, ``GPGRGEO``, ``GPGRP``,
+  ``GPCTY``, ``GPPWC``, ``GPTCO3``, ``HybridDynamicsConstants``, and
+  ``StreamingColumnTracerAccumulator``).
 
 Compatibility shims ``src/fullpos/_ectrans.py`` and
 ``src/fullpos/_vertical_native.py`` forward seamlessly to ``fullpos._fullpos_rs``.
@@ -415,3 +431,101 @@ v0.5.0 Dynamic Planner, End-to-End Streaming & Wheel Governance (``#96–#106``)
   ``fullpos-horizontal``, streaming ``.fpw``/ESMF/SCRIP weights I/O, unified
   ``.fp`` accessors (including ``ocean_*``, ``cgrid_*``, ``regrid_zarr``,
   3D trajectories), and synced PEP 562 lazy ``fullpos.api`` exports.
+
+v0.6.0 Atmospheric Physics, CY49R1 ``adiab`` Hybrid Dynamics & ``GPMASSCOR``
+----------------------------------------------------------------------------
+
+* **Workspace release tests** (``RUSTFLAGS="-D warnings" cargo test --workspace --release --offline``):
+  **``389/389``** Pure-Rust release tests pass with zero warnings
+  (``38 fullpos-core + 108 fullpos-horizontal + 69 fullpos-physics + 71 fullpos-spectral + 103 fullpos-vertical``).
+* **Compiled CY49R1 Golden Reference parity**: **``124``** parity tests pass
+  across **``10``** Golden suites (``tests/test_golden_*.py``: ``124 passed, 0
+  skipped, 0 failed``) covering all 7 ``fullpos-physics`` modules,
+  ``arpifs/adiab`` hybrid dynamics, ``GPMASSCOR``, OpenIFS PP-chain/vertical,
+  ocean, horizontal regridding, and spectral transforms.
+* **Full Python test suite** (``pytest -p no:cacheprovider -q``):
+  **``1,367 passed, 14 skipped, 0 failed``**.
+* **Measured Linux ``x86_64`` ``cp312`` ``--release`` wheel**:
+  Linux ``x86_64`` ``cp312`` ``--release`` wheel (**``8,291,029`` bytes / ``7.91 MiB``**),
+  staying below the ``<= 8 MiB`` CI ceiling with zero Fortran, C, FIAT,
+  OpenBLAS, or MPI runtime dependencies.
+* **``fullpos-physics`` (all 7 CY49R1 modules + composite diagnostics)**:
+
+  * ``moist_thermo``: :func:`~fullpos.physics.diagnose_satur`,
+    :func:`~fullpos.physics.diagnose_cuadjtq`,
+    :func:`~fullpos.physics.diagnose_wet_bulb_temperature`,
+    :func:`~fullpos.physics.diagnose_lcl`,
+    :func:`~fullpos.physics.clip_supersaturation`, and
+    :class:`~fullpos.physics.MoistThermoConstants`.
+  * ``surface_layer``: :func:`~fullpos.physics.diagnose_monin_obukhov_from_fluxes`,
+    :func:`~fullpos.physics.diagnose_monin_obukhov_from_profile`,
+    :func:`~fullpos.physics.diagnose_sea_roughness`,
+    :func:`~fullpos.physics.diagnose_screen_level`,
+    :func:`~fullpos.physics.diagnose_ocean_skin_temperature`, and
+    :class:`~fullpos.physics.SurfaceLayerConstants`.
+  * ``pbl``: :func:`~fullpos.physics.diagnose_pbl_height`,
+    :func:`~fullpos.physics.diagnose_eis`,
+    :func:`~fullpos.physics.diagnose_inversion_strength`,
+    :func:`~fullpos.physics.diagnose_convective_velocity_scale`,
+    :func:`~fullpos.physics.diagnose_layer_richardson`,
+    :func:`~fullpos.physics.diagnose_turbulence_edr`,
+    :func:`~fullpos.physics.diagnose_cat_ellrod`,
+    :func:`~fullpos.physics.diagnose_refractivity_ducting`,
+    :func:`~fullpos.physics.diagnose_tofd`, and
+    :class:`~fullpos.physics.PblConstants`.
+  * ``clouds_fog``: :func:`~fullpos.physics.diagnose_cloud_cover`,
+    :func:`~fullpos.physics.diagnose_cloud_base_and_levels`,
+    :func:`~fullpos.physics.diagnose_precip_type`, ``RADVIS``
+    :func:`~fullpos.physics.diagnose_visibility`,
+    :func:`~fullpos.physics.diagnose_visibility_with_aerosol_model`, 4-layer
+    :func:`~fullpos.physics.diagnose_sea_fog`,
+    :class:`~fullpos.physics.CloudFogConstants`, and
+    :class:`~fullpos.physics.VisibilityThresholds`.
+  * ``aerosol``: :func:`~fullpos.physics.diagnose_sea_salt_emission`,
+    :func:`~fullpos.physics.diagnose_dust_emission_potential`,
+    :func:`~fullpos.physics.diagnose_aerosol_optics_550nm`,
+    :func:`~fullpos.physics.diagnose_aerosol_lidar_532nm`,
+    :class:`~fullpos.physics.CamsHygroscopicExtinction`, and
+    :class:`~fullpos.physics.AerosolConstants`.
+  * ``convection``: :func:`~fullpos.physics.diagnose_cape_cin`,
+    :func:`~fullpos.physics.diagnose_convective_env_init`,
+    :func:`~fullpos.physics.diagnose_convective_base`,
+    :func:`~fullpos.physics.diagnose_edmf_pbl`,
+    :func:`~fullpos.physics.diagnose_convective_ascent`,
+    :func:`~fullpos.physics.diagnose_convective_cloud_diag`,
+    :func:`~fullpos.physics.diagnose_lightning`,
+    :func:`~fullpos.physics.diagnose_lightning_nox`,
+    :func:`~fullpos.physics.diagnose_lightning_and_nox`,
+    :class:`~fullpos.physics.ConvectionConstants`,
+    :class:`~fullpos.physics.ConvectionDiagConfig`, and
+    :class:`~fullpos.physics.NjktLevels`.
+  * ``gravity_wave``: :func:`~fullpos.physics.diagnose_sso_setup`,
+    :func:`~fullpos.physics.diagnose_sso_profile`,
+    :func:`~fullpos.physics.diagnose_sso_drag`,
+    :func:`~fullpos.physics.diagnose_spectral_gwd`,
+    :func:`~fullpos.physics.diagnose_spectral_gwd_simplified`,
+    :class:`~fullpos.physics.GravityWaveConstants`,
+    :class:`~fullpos.physics.GravityWaveConfig`, and
+    :class:`~fullpos.physics.GwdLevels`.
+
+* **CY49R1 ``arpifs/adiab`` hybrid-level column dynamics (``fullpos-vertical``)**:
+  added :func:`~fullpos.diagnose_gphpre_extended` (``GPHPRE_EXTENDED``),
+  :func:`~fullpos.diagnose_gpgrxyb` (``GPGRXYB``),
+  :func:`~fullpos.diagnose_gpgrgeo` (``GPGRGEO``),
+  :func:`~fullpos.diagnose_gpgrp` (``GPGRP``), fused
+  :func:`~fullpos.diagnose_geopotential_gradient` and
+  :func:`~fullpos.diagnose_pressure_gradient_force`,
+  :func:`~fullpos.diagnose_gpcty` (``GPCTY``),
+  :func:`~fullpos.diagnose_gppwc` (``GPPWC``),
+  :func:`~fullpos.diagnose_gptco3` (``GPTCO3``),
+  :class:`~fullpos.HybridDynamicsConstants`, and
+  :class:`~fullpos.StreamingColumnTracerAccumulator` (plus ``.fp`` xarray/Dask
+  accessors).
+* **CY49R1 ``GPMASSCOR`` & global spherical operators (``fullpos-spectral``)**:
+  added :func:`~fullpos.diagnose_gpmasscor` (``GPMASSCOR`` proportional and
+  weighted surface-pressure mass conservation),
+  :func:`~fullpos.solve_spherical_poisson`,
+  :func:`~fullpos.spectral_flux_divergence`, Rust
+  ``SpectralPlan::grid_area_mean``, and
+  :class:`~fullpos.MassCorrectionConstants` across ``GaussianGrid`` and global
+  ``RegularLatLonGrid``.

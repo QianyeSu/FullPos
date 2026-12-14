@@ -3,7 +3,10 @@ FullPos Documentation
 
 FullPos is a standalone Pure-Rust ECMWF OpenIFS CY49R1 ``FULLPOS``,
 ``ecTrans``, and ``MIR`` atmospheric and oceanic post-processing engine for
-Python (``>= 3.10``), backed by a single PyO3 extension module
+Python (``>= 3.10``), organized across five Pure-Rust domain crates
+(``fullpos-core``, ``fullpos-horizontal``, ``fullpos-spectral``,
+``fullpos-vertical``, and ``fullpos-physics``, covering CY49R1 physics and
+``arpifs/adiab`` hybrid dynamics) and backed by a single PyO3 extension module
 (``fullpos._fullpos_rs``) with zero Fortran, C, FIAT, OpenBLAS, or MPI runtime
 dependencies.
 
@@ -25,6 +28,7 @@ repository root.
    operators
    vertical
    ocean
+   physics
    grib
    metadata_history
    validation
