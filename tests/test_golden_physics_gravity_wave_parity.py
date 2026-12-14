@@ -211,6 +211,9 @@ def test_golden_gwsetup_parity(dtype: type[np.floating[Any]]) -> None:
             rtol=rtol,
             atol=atol,
         )
+    assert res["tau"].dtype == dt
+    assert res["tau"].shape == _arr(case["paph"], dt).shape
+    np.testing.assert_array_equal(res["tau"], np.zeros_like(res["tau"]))
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -312,6 +315,22 @@ def test_golden_gwdrag_parity(dtype: type[np.floating[Any]]) -> None:
                 rtol=rtol,
                 atol=atol,
             )
+        assert res["tau"].dtype == dt
+        if label in ("lphylin_false", "lphylin_true_rlpdrag_015"):
+            np.testing.assert_allclose(
+                res["tau"],
+                np.asarray(case["gwprofil_golden"]["lphylin_false"], dtype=np.float64),
+                rtol=rtol,
+                atol=atol,
+            )
+            np.testing.assert_allclose(
+                res["tau"][-1],
+                np.asarray(case["gwsetup_golden"]["ptau_sfc"], dtype=np.float64),
+                rtol=rtol,
+                atol=atol,
+            )
+        else:
+            np.testing.assert_array_equal(res["tau"], np.zeros_like(res["tau"]))
 
     res_nl = diagnose_sso_drag(
         p_h, p, geom, t, u, v, phstd, pgamma, ptheta, psig,

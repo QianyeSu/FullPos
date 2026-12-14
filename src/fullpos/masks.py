@@ -174,6 +174,7 @@ def masked_surface_interpolate(
             nonlinear=nonlinear,
             source_mask=source_mask,
             target_mask=target_mask,
+            chunk_size=chunk_size,
             chunks=chunks,
             keep_attrs=keep_attrs,
         )

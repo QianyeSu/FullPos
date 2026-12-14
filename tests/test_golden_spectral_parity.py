@@ -115,17 +115,26 @@ def test_global_gaussian_ectrans_parity(case_key: str, dtype: Any) -> None:
     # 2. Spectral norms (unit metric & -RLAPIN KE metric)
     sn_mono = fp.spectral_norms(spec_mono, ntrunc=ntrunc, chunk_size=None)
     sn_str = fp.spectral_norms(spec_mono, ntrunc=ntrunc, chunk_size=1, num_threads=1)
-    np.testing.assert_allclose(
-        sn_mono["rms"], np.asarray(case["ec_specnorm_rms"], dtype=np.float64), rtol=rtol, atol=atol_gp
-    )
-    np.testing.assert_allclose(sn_str["rms"], sn_mono["rms"], rtol=rtol, atol=atol_gp)
+    exp_rms = np.asarray(case["ec_specnorm_rms"], dtype=np.float64)
+    np.testing.assert_allclose(sn_mono["rms"], exp_rms, rtol=rtol, atol=atol_gp)
+    np.testing.assert_allclose(sn_mono["total_energy"], exp_rms ** 2, rtol=rtol, atol=atol_gp)
+    np.testing.assert_allclose(sn_mono["rms_by_n"], np.sqrt(sn_mono["energy_by_n"]), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.sum(sn_mono["energy_by_n"], axis=-1), sn_mono["total_energy"], rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.sum(sn_mono["energy_by_m"], axis=-1), sn_mono["total_energy"], rtol=1e-13, atol=1e-13)
+    for k in ("rms", "total_energy", "energy_by_n", "rms_by_n", "energy_by_m"):
+        np.testing.assert_allclose(sn_str[k], sn_mono[k], rtol=rtol, atol=atol_gp)
 
     sn_ke_mono = fp.spectral_norms(spec_mono, ntrunc=ntrunc, metric=_rlapin_metric(ntrunc), chunk_size=None)
     sn_ke_str = fp.spectral_norms(spec_mono, ntrunc=ntrunc, metric=_rlapin_metric(ntrunc), chunk_size=1)
-    np.testing.assert_allclose(
-        sn_ke_mono["rms"], np.asarray(case["ec_specnorm_ke_metric"], dtype=np.float64), rtol=rtol, atol=1e-2 if is_f32 else 1e-6
-    )
-    np.testing.assert_allclose(sn_ke_str["rms"], sn_ke_mono["rms"], rtol=rtol, atol=1e-2 if is_f32 else 1e-6)
+    exp_ke_rms = np.asarray(case["ec_specnorm_ke_metric"], dtype=np.float64)
+    atol_ke = 1e-2 if is_f32 else 1e-6
+    np.testing.assert_allclose(sn_ke_mono["rms"], exp_ke_rms, rtol=rtol, atol=atol_ke)
+    np.testing.assert_allclose(sn_ke_mono["total_energy"], exp_ke_rms ** 2, rtol=rtol, atol=atol_ke)
+    np.testing.assert_allclose(sn_ke_mono["rms_by_n"], np.sqrt(sn_ke_mono["energy_by_n"]), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.sum(sn_ke_mono["energy_by_n"], axis=-1), sn_ke_mono["total_energy"], rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.sum(sn_ke_mono["energy_by_m"], axis=-1), sn_ke_mono["total_energy"], rtol=1e-13, atol=1e-13)
+    for k in ("rms", "total_energy", "energy_by_n", "rms_by_n", "energy_by_m"):
+        np.testing.assert_allclose(sn_ke_str[k], sn_ke_mono[k], rtol=rtol, atol=atol_ke)
 
     # 3. Wind transforms (spectral_vordiv & spectral_wind_synthesis & wind slab iterator)
     vor_mono, div_mono = fp.spectral_vordiv(u, v, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=None)
@@ -354,9 +363,18 @@ def test_lam_ezone_and_spectral_parity(dtype: Any) -> None:
     ln_m = fp.lam_spectral_norms(u_sp_mono, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax, chunk_size=None)
     ln_s = fp.lam_spectral_norms(u_sp_mono, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax, chunk_size=1)
     exp_rms_1 = np.asarray(case["ref_u_rms"], dtype=np.float64)
-    np.testing.assert_allclose(ln_m["rms"], np.concatenate([exp_rms_1, 0.5 * exp_rms_1], axis=0), rtol=rtol, atol=atol_gp)
+    exp_rms = np.concatenate([exp_rms_1, 0.5 * exp_rms_1], axis=0)
+    lam_info = fp.lam_geometry_info(nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax)
+    u_sp_f64 = np.asarray(u_sp_mono, dtype=np.float64)
+    mode_re = u_sp_f64[:, 0::2]
+    mode_im = np.where(lam_info["mode_weight"] == 1.0, 0.0, u_sp_f64[:, 1::2])
+    exp_max_amp = np.max(np.hypot(mode_re, mode_im), axis=-1)
+    np.testing.assert_allclose(ln_m["rms"], exp_rms, rtol=rtol, atol=atol_gp)
+    np.testing.assert_allclose(ln_m["total_energy"], exp_rms ** 2, rtol=rtol, atol=atol_gp)
     np.testing.assert_allclose(ln_m["mean"], _dup2("ref_u_mean"), rtol=rtol, atol=atol_gp)
-    np.testing.assert_allclose(ln_s["rms"], ln_m["rms"], rtol=rtol, atol=atol_gp)
+    np.testing.assert_allclose(ln_m["max_amp"], exp_max_amp, rtol=rtol, atol=atol_gp)
+    for k in ("rms", "total_energy", "mean", "max_amp"):
+        np.testing.assert_allclose(ln_s[k], ln_m[k], rtol=rtol, atol=atol_gp)
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])

@@ -215,6 +215,7 @@ def test_gaussian_helmholtz_fpuv2kp_vordiv_ke_norms_fit_regrid_parity(
 
     kp_s = fpuv2kp(vor_ref, div_ref, grid=None, chunk_size=2, num_threads=1)
     np.testing.assert_allclose(kp_s["psi"], psi_s_ref, rtol=tol, atol=tol)
+    np.testing.assert_allclose(kp_s["chi"], chi_s_ref, rtol=tol, atol=tol)
 
     # 4. spectral_norms & kinetic_energy_spectrum (grid & spectral)
     sn_ref = spectral_norms(vor_ref, chunk_size=None)
@@ -352,6 +353,8 @@ def test_lam_ezone_and_healpix_slab_parity(dtype: Any) -> None:
     ln_c = lam_spectral_norms(
         c_lam_ref, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1
     )
+    assert set(ln_r) == {"rms", "total_energy", "mean", "max_amp"}
+    np.testing.assert_allclose(ln_r["total_energy"], ln_r["rms"] ** 2, rtol=tol, atol=tol)
     for k in ln_r:
         np.testing.assert_allclose(ln_c[k], ln_r[k], rtol=tol, atol=tol)
 

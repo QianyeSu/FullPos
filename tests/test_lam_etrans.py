@@ -39,9 +39,47 @@ def test_lam_fit_synthesis_derivatives_and_parseval(dtype):
 
     lam = LamSpectralTransform(nx, ny, dx, dy, nmsmax, nsmax)
     info = lam_geometry_info(nx, ny, dx, dy, nmsmax, nsmax)
+    assert info["nx"] == nx
+    assert info["ny"] == ny
+    assert info["dx"] == dx
+    assert info["dy"] == dy
+    assert info["nmsmax"] == nmsmax
+    assert info["nsmax"] == nsmax
     assert info["nspec2"] == lam.nspec2
+    assert info["nspec2"] == 2 * info["n_modes"]
     assert np.isclose(info["exwn"], 2.0 * np.pi / lx)
     assert np.isclose(info["eywn"], 2.0 * np.pi / ly)
+
+    n_modes = info["n_modes"]
+    mode_m = info["mode_m"]
+    mode_n = info["mode_n"]
+    mode_kx = info["mode_kx"]
+    mode_ky = info["mode_ky"]
+    mode_weight = info["mode_weight"]
+    assert mode_m.shape == (n_modes,)
+    assert mode_n.shape == (n_modes,)
+    assert mode_kx.shape == (n_modes,)
+    assert mode_ky.shape == (n_modes,)
+    assert mode_weight.shape == (n_modes,)
+    assert mode_m[0] == 0 and mode_n[0] == 0
+    assert np.all((mode_m >= 0) & (mode_m <= nmsmax))
+    assert np.all(np.abs(mode_n) <= nsmax)
+    assert np.all((mode_m * nsmax) ** 2 + (mode_n * nmsmax) ** 2 <= (nmsmax * nsmax) ** 2)
+    expected_n_modes = sum(
+        1
+        + max(
+            n
+            for n in range(nsmax + 1)
+            if (m * nsmax) ** 2 + (n * nmsmax) ** 2 <= (nmsmax * nsmax) ** 2
+        )
+        * (1 if m == 0 else 2)
+        for m in range(nmsmax + 1)
+    )
+    assert n_modes == expected_n_modes
+    np.testing.assert_allclose(mode_kx, mode_m * info["exwn"], rtol=1.0e-14, atol=1.0e-14)
+    np.testing.assert_allclose(mode_ky, mode_n * info["eywn"], rtol=1.0e-14, atol=1.0e-14)
+    expected_weight = np.where((mode_m == 0) & (mode_n == 0), 1.0, 2.0)
+    np.testing.assert_array_equal(mode_weight, expected_weight)
 
     # Single + batched fit/synthesis round-trip
     spec_single = lam.fit(f0)
@@ -70,12 +108,19 @@ def test_lam_fit_synthesis_derivatives_and_parseval(dtype):
     np.testing.assert_allclose(lam.synthesis(sdx), expected_dx, rtol=tol, atol=tol)
     np.testing.assert_allclose(lam.synthesis(sdy), expected_dy, rtol=tol, atol=tol)
 
-    # Parseval energy & domain mean
+    # Parseval energy, domain mean, and max mode amplitude
     norms = lam_spectral_norms(spec_batch, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax)
     grid_rms = np.sqrt(np.mean(batch.astype(np.float64) ** 2, axis=(-2, -1)))
     grid_mean = np.mean(batch.astype(np.float64), axis=(-2, -1))
+    spec_f64 = spec_batch.astype(np.float64)
+    mode_re = spec_f64[:, 0::2]
+    mode_im = np.where(mode_weight == 1.0, 0.0, spec_f64[:, 1::2])
+    expected_max_amp = np.max(np.hypot(mode_re, mode_im), axis=-1)
     np.testing.assert_allclose(norms["rms"], grid_rms, rtol=tol, atol=tol)
+    np.testing.assert_allclose(norms["total_energy"], grid_rms ** 2, rtol=tol, atol=tol)
     np.testing.assert_allclose(norms["mean"], grid_mean, rtol=tol, atol=tol)
+    np.testing.assert_allclose(norms["max_amp"], expected_max_amp, rtol=tol, atol=tol)
+    np.testing.assert_allclose(norms["max_amp"], [1.75, 0.75], rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])

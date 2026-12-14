@@ -325,8 +325,22 @@ def test_f32_3d_with_f64_surface_pressure_keeps_f32_outputs() -> None:
     cty = fp.diagnose_gpcty(
         d["u"], d["v"], d["div"], d["prel"], d["prem"], ak=ak, bk=bk, surface_pressure=ps_f64
     )
+    cty_f64 = fp.diagnose_gpcty(
+        d["u"].astype(np.float64),
+        d["v"].astype(np.float64),
+        d["div"].astype(np.float64),
+        d["prel"].astype(np.float64),
+        d["prem"].astype(np.float64),
+        ak=ak,
+        bk=bk,
+        surface_pressure=ps_f64,
+    )
     assert cty["omega"].dtype == np.float32
     assert cty["evel"].dtype == np.float32
+    assert cty["dps_dt"].dtype == np.float32
+    np.testing.assert_allclose(cty["omega"], cty_f64["omega"], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(cty["dps_dt"], cty_f64["dps_dt"], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(cty["dps_dt"], -cty["psdvbc"][:, -1], rtol=1e-6, atol=1e-6)
 
     pwch = fp.diagnose_gppwc(d["q"], ak=ak, bk=bk, surface_pressure=ps_f64)
     tco3 = fp.diagnose_gptco3(d["q"], ak=ak, bk=bk, surface_pressure=ps_f64)

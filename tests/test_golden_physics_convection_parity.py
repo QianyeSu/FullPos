@@ -250,11 +250,17 @@ def test_golden_cuinin_and_cubasen_parity(dtype: type[np.floating[Any]]) -> None
         ("q_u", "pqu"),
         ("u_u", "puu"),
         ("v_u", "pvu"),
+        ("t_d", "ptu"),
+        ("q_d", "pqu"),
+        ("u_d", "puu"),
+        ("v_d", "pvu"),
     ):
         assert env[py_key].dtype == dt
         np.testing.assert_allclose(
             env[py_key], np.asarray(exp_ini[fort_key], dtype=np.float64), rtol=rtol, atol=atol
         )
+    assert env["l_u"].dtype == dt
+    np.testing.assert_array_equal(env["l_u"], np.zeros_like(env["l_u"]))
     np.testing.assert_array_equal(env["klab"], np.asarray(exp_ini["klab"], dtype=np.uint8))
 
     njkt = NjktLevels(

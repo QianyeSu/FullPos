@@ -137,8 +137,15 @@ def test_freezing_level_analytical_hydrostatic_and_pressure_modes() -> None:
         axis=0,
     )
     assert res_h32["height"].dtype == np.float32
+    expected_p_fz = p_sfc * (273.15 / t_sfc) ** (_RG / (_RD * gamma))
     np.testing.assert_allclose(res_h64["height_above_orography"], expected_z_agl, atol=15.0)
+    np.testing.assert_allclose(res_h64["height"] - z_sfc, res_h64["height_above_orography"], atol=1e-12)
+    np.testing.assert_allclose(res_h64["pressure"], expected_p_fz, rtol=2e-3)
     np.testing.assert_allclose(res_h32["height"], res_h64["height"], rtol=1.0e-5)
+    np.testing.assert_allclose(
+        res_h32["height_above_orography"], res_h64["height_above_orography"], rtol=1.0e-5
+    )
+    np.testing.assert_allclose(res_h32["pressure"], res_h64["pressure"], rtol=1.0e-5)
 
 
 def test_freezing_level_inversions_subfreezing_and_nan_masking() -> None:
@@ -166,28 +173,42 @@ def test_freezing_level_inversions_subfreezing_and_nan_masking() -> None:
         t_3d, pressure=p, geopotential_height=z_3d, axis=1, crossing_mode="highest", subfreezing_mode="nan"
     )
     # Highest crossing in [3000 (-4), 2000 (+3)] -> 2000 + (3/7)*1000 = 2428.5714 m
+    w_hi = (273.15 - t_inv[1]) / (t_inv[2] - t_inv[1])
+    p_hi_exp = np.exp(np.log(p[1]) + w_hi * (np.log(p[2]) - np.log(p[1])))
     assert res_hi["height"].shape == (2, 2)
     np.testing.assert_allclose(res_hi["height"][0, 0], 2000.0 + 3000.0 / 7.0, atol=1.0e-9)
-    assert np.isnan(res_hi["height"][0, 1])
+    np.testing.assert_allclose(res_hi["height_above_orography"][0, 0], 2000.0 + 3000.0 / 7.0, atol=1.0e-9)
+    np.testing.assert_allclose(res_hi["pressure"][0, 0], p_hi_exp, rtol=1.0e-12)
+    assert np.isnan(res_hi["height"][0, 1]) and np.isnan(res_hi["height_above_orography"][0, 1]) and np.isnan(res_hi["pressure"][0, 1])
     np.testing.assert_allclose(res_hi["height"][1, 0], 2000.0 + 3000.0 / 7.0, atol=1.0e-9)
-    assert np.isnan(res_hi["height"][1, 1])
+    np.testing.assert_allclose(res_hi["height_above_orography"][1, 0], 2000.0 + 3000.0 / 7.0, atol=1.0e-9)
+    np.testing.assert_allclose(res_hi["pressure"][1, 0], p_hi_exp, rtol=1.0e-12)
+    assert np.isnan(res_hi["height"][1, 1]) and np.isnan(res_hi["height_above_orography"][1, 1]) and np.isnan(res_hi["pressure"][1, 1])
 
     res_lo = diagnose_freezing_level(
         t_3d, pressure=p, geopotential_height=z_3d, axis=1, crossing_mode="lowest", subfreezing_mode="surface"
     )
     # Lowest crossing in [1000 (-2), 0 (+5)] -> 0 + (5/7)*1000 = 714.2857 m
+    w_lo = (273.15 - t_inv[3]) / (t_inv[4] - t_inv[3])
+    p_lo_exp = np.exp(np.log(p[3]) + w_lo * (np.log(p[4]) - np.log(p[3])))
     np.testing.assert_allclose(res_lo["height"][0, 0], 5000.0 / 7.0, atol=1.0e-9)
+    np.testing.assert_allclose(res_lo["height_above_orography"][0, 0], 5000.0 / 7.0, atol=1.0e-9)
+    np.testing.assert_allclose(res_lo["pressure"][0, 0], p_lo_exp, rtol=1.0e-12)
     # Entirely subfreezing clamps to surface (0 m, 101325 Pa)
     np.testing.assert_allclose(res_lo["height"][0, 1], 0.0)
+    np.testing.assert_allclose(res_lo["height_above_orography"][0, 1], 0.0)
     np.testing.assert_allclose(res_lo["pressure"][0, 1], 101325.0)
-    assert np.isnan(res_lo["height"][1, 1])
+    assert np.isnan(res_lo["height"][1, 1]) and np.isnan(res_lo["height_above_orography"][1, 1])
 
     res_sz = diagnose_freezing_level(
         t_3d, pressure=p, geopotential_height=z_3d, axis=1, crossing_mode="surface_zero"
     )
     # Warm surface falls back to lowest crossing; subfreezing surface immediately returns 0 m
     np.testing.assert_allclose(res_sz["height"][0, 0], 5000.0 / 7.0, atol=1.0e-9)
+    np.testing.assert_allclose(res_sz["height_above_orography"][0, 0], 5000.0 / 7.0, atol=1.0e-9)
+    np.testing.assert_allclose(res_sz["pressure"][0, 0], p_lo_exp, rtol=1.0e-12)
     np.testing.assert_allclose(res_sz["height"][1, 0], 0.0)
+    np.testing.assert_allclose(res_sz["height_above_orography"][1, 0], 0.0)
     np.testing.assert_allclose(res_sz["pressure"][1, 0], 101325.0)
 
 
@@ -389,13 +410,17 @@ def test_cloud_base_ceiling_and_lcl_fallback() -> None:
         dtype=np.float64,
     )
 
-    out = diagnose_cloud_base(cc, height=z, z_sfc=z_sfc, axis=-1)
+    out = diagnose_cloud_base(cc, pressure=p, height=z, z_sfc=z_sfc, axis=-1)
     np.testing.assert_allclose(out["cloud_base"][:2], [800.0, 1500.0])
     np.testing.assert_allclose(out["cloud_base_above_orography"][:2], [700.0, 1400.0])
     np.testing.assert_allclose(out["ceiling"][:2], [3000.0, 1500.0])
-    assert np.isnan(out["cloud_base"][2])
-    assert np.isnan(out["ceiling"][2])
-    assert np.isnan(out["cloud_base"][3])
+    np.testing.assert_allclose(out["ceiling_above_orography"][:2], [2900.0, 1400.0])
+    np.testing.assert_allclose(out["cloud_base_pressure"][:2], [92000.0, 84500.0])
+    np.testing.assert_allclose(out["ceiling_pressure"][:2], [70000.0, 84500.0])
+    assert np.isnan(out["cloud_base"][2]) and np.isnan(out["cloud_base_above_orography"][2])
+    assert np.isnan(out["ceiling"][2]) and np.isnan(out["ceiling_above_orography"][2])
+    assert np.isnan(out["cloud_base_pressure"][2]) and np.isnan(out["ceiling_pressure"][2])
+    assert np.isnan(out["cloud_base"][3]) and np.isnan(out["cloud_base_above_orography"][3])
 
     # LCL fallback when thermodynamic profile is provided
     t = np.broadcast_to(np.array([255.0, 270.0, 282.0, 288.0, 293.0]), cc.shape).copy()
@@ -412,7 +437,9 @@ def test_cloud_base_ceiling_and_lcl_fallback() -> None:
     )
     assert np.isfinite(out_lcl["cloud_base"][2])
     assert out_lcl["cloud_base"][2] > z[-1]
-    assert np.isnan(out_lcl["ceiling"][2])
+    np.testing.assert_allclose(out_lcl["cloud_base_above_orography"][2], out_lcl["cloud_base"][2] - 100.0)
+    assert np.isfinite(out_lcl["cloud_base_pressure"][2]) and out_lcl["cloud_base_pressure"][2] < p[-1]
+    assert np.isnan(out_lcl["ceiling"][2]) and np.isnan(out_lcl["ceiling_above_orography"][2]) and np.isnan(out_lcl["ceiling_pressure"][2])
 
     with pytest.raises(ValueError, match="lcl_fallback=True requires"):
         diagnose_cloud_base(cc, height=z, lcl_fallback=True, axis=-1)
@@ -457,6 +484,7 @@ def test_xarray_dataset_metadata_curvilinear_coords_and_grid_mapping() -> None:
     assert fz["height"].attrs["units"] == "m"
     assert fz["pressure"].attrs["units"] == "Pa"
     assert fz["height"].attrs["grid_mapping"] == "crs"
+    np.testing.assert_allclose(fz["height_above_orography"].values, fz["height"].values - 100.0)
     assert "crs" in fz.data_vars
     assert "lat" in fz.coords and fz.coords["lat"].dims == ("y", "x")
     assert "diagnose_freezing_level" in fz.attrs["history"]
@@ -479,7 +507,11 @@ def test_xarray_dataset_metadata_curvilinear_coords_and_grid_mapping() -> None:
     assert cb["cloud_base"].attrs["standard_name"] == "cloud_base_altitude"
     assert cb["ceiling"].attrs["standard_name"] == "cloud_ceiling_altitude"
     np.testing.assert_allclose(cb["cloud_base"].values, 1500.0)
+    np.testing.assert_allclose(cb["cloud_base_above_orography"].values, 1500.0)
     np.testing.assert_allclose(cb["ceiling"].values, 3000.0)
+    np.testing.assert_allclose(cb["ceiling_above_orography"].values, 3000.0)
+    np.testing.assert_allclose(cb["cloud_base_pressure"].values, 85000.0)
+    np.testing.assert_allclose(cb["ceiling_pressure"].values, 70000.0)
 
 
 def test_bottom_to_top_terrain_masked_nan_endpoints() -> None:
@@ -495,7 +527,11 @@ def test_bottom_to_top_terrain_masked_nan_endpoints() -> None:
 
     cb = diagnose_cloud_base(cc, pressure=p, height=z, axis=0)
     np.testing.assert_allclose(cb["cloud_base"], 1500.0)
+    np.testing.assert_allclose(cb["cloud_base_above_orography"], 1500.0)
     np.testing.assert_allclose(cb["ceiling"], 3000.0)
+    np.testing.assert_allclose(cb["ceiling_above_orography"], 3000.0)
+    np.testing.assert_allclose(cb["cloud_base_pressure"], 85000.0)
+    np.testing.assert_allclose(cb["ceiling_pressure"], 70000.0)
 
     fz_hi = diagnose_freezing_level(
         t_inv, pressure=p, geopotential_height=z, crossing_mode="highest", axis=0
@@ -503,8 +539,16 @@ def test_bottom_to_top_terrain_masked_nan_endpoints() -> None:
     fz_lo = diagnose_freezing_level(
         t_inv, pressure=p, geopotential_height=z, crossing_mode="lowest", axis=0
     )
+    w_hi = (273.15 - t_inv[3]) / (t_inv[4] - t_inv[3])
+    p_hi_exp = np.exp(np.log(p[3]) + w_hi * (np.log(p[4]) - np.log(p[3])))
+    w_lo = (273.15 - t_inv[1]) / (t_inv[2] - t_inv[1])
+    p_lo_exp = np.exp(np.log(p[1]) + w_lo * (np.log(p[2]) - np.log(p[1])))
     np.testing.assert_allclose(fz_hi["height"], 3750.0)
+    np.testing.assert_allclose(fz_hi["height_above_orography"], 3000.0)
+    np.testing.assert_allclose(fz_hi["pressure"], p_hi_exp)
     np.testing.assert_allclose(fz_lo["height"], 750.0 + 3750.0 / 7.0)
+    np.testing.assert_allclose(fz_lo["height_above_orography"], 3750.0 / 7.0)
+    np.testing.assert_allclose(fz_lo["pressure"], p_lo_exp)
 
 
 def test_precipitation_type_streaming_matches_monolithic_all_regimes_dry_and_wet_bulb() -> None:

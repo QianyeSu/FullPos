@@ -305,6 +305,9 @@ def test_golden_aer_ssalt_parity(dtype: type[np.floating[Any]]) -> None:
 def test_golden_aer_rad_550nm_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_clouds_aerosol_native():
         pytest.skip("compiled fullpos._fullpos_rs clouds/aerosol extension not available")
+    from fullpos import ThermodynamicConstants
+
+    tc = ThermodynamicConstants()
     AERO_SPECIES_NAMES, *_, diagnose_aerosol_optics_550nm = _import_clouds_aerosol_api()
 
     case = _load_cases()["aer_rad"]
@@ -336,6 +339,14 @@ def test_golden_aer_rad_550nm_parity(dtype: type[np.floating[Any]]) -> None:
             np.testing.assert_allclose(
                 res[py_key], np.asarray(exp[fort_key], dtype=np.float64), rtol=rtol, atol=atol
             )
+        assert res["extinction_m1"].dtype == dt
+        dz_64 = (dp.astype(np.float64) / tc.g) * (tc.rd * pt.astype(np.float64) / pap.astype(np.float64))
+        exp_ext = np.where(
+            dp.astype(np.float64) == 0.0,
+            0.0,
+            np.asarray(exp["layer_aod_550"], dtype=np.float64) / dz_64,
+        )
+        np.testing.assert_allclose(res["extinction_m1"], exp_ext, rtol=rtol, atol=atol)
 
 
 def test_golden_physics_clouds_aerosol_xarray_chunked_parity() -> None:

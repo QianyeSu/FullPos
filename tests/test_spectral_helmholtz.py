@@ -332,6 +332,9 @@ def test_spectral_norms_parseval_and_metric_and_nd_shapes() -> None:
 
     np.testing.assert_allclose(norms["rms"], gp_rms, rtol=1.0e-13, atol=1.0e-13)
     np.testing.assert_allclose(
+        norms["rms_by_n"], np.sqrt(norms["energy_by_n"]), rtol=1.0e-14, atol=1.0e-14
+    )
+    np.testing.assert_allclose(
         np.sum(norms["energy_by_n"], axis=-1), norms["total_energy"], rtol=1.0e-14
     )
     np.testing.assert_allclose(
@@ -344,7 +347,19 @@ def test_spectral_norms_parseval_and_metric_and_nd_shapes() -> None:
     assert isinstance(norms_1d["rms"], float)
     assert isinstance(norms_1d["total_energy"], float)
     assert norms_1d["energy_by_n"].shape == (ntrunc + 1,)
+    assert norms_1d["rms_by_n"].shape == (ntrunc + 1,)
+    assert norms_1d["energy_by_m"].shape == (ntrunc + 1,)
     np.testing.assert_allclose(norms_1d["rms"], gp_rms[0, 0], rtol=1.0e-13)
+    np.testing.assert_allclose(
+        norms_1d["rms_by_n"], np.sqrt(norms_1d["energy_by_n"]), rtol=1.0e-14, atol=1.0e-14
+    )
+    np.testing.assert_allclose(
+        np.sum(norms_1d["energy_by_n"]), norms_1d["total_energy"], rtol=1.0e-14
+    )
+    np.testing.assert_allclose(
+        np.sum(norms_1d["energy_by_m"]), norms_1d["total_energy"], rtol=1.0e-14
+    )
+    np.testing.assert_allclose(norms_1d["rms"] ** 2, norms_1d["total_energy"], rtol=1.0e-14)
 
     # 3. Kinetic energy metric `-rlapin[n]` matches global area-mean (u^2 + v^2).
     vor_s, div_s = _synthetic_vordiv(ntrunc, 2, dtype=np.float64)
@@ -361,8 +376,12 @@ def test_spectral_norms_parseval_and_metric_and_nd_shapes() -> None:
     # 4. zero_below_eps=True matches fpspnorms.F90:104.
     tiny = np.zeros(nspec2, dtype=np.float64)
     tiny[0] = 1.0e-18
-    assert spectral_norms(tiny, ntrunc=ntrunc, zero_below_eps=True)["rms"] == 0.0
-    assert spectral_norms(tiny, ntrunc=ntrunc, zero_below_eps=False)["rms"] > 0.0
+    tiny_zero = spectral_norms(tiny, ntrunc=ntrunc, zero_below_eps=True)
+    tiny_raw = spectral_norms(tiny, ntrunc=ntrunc, zero_below_eps=False)
+    assert tiny_zero["rms"] == 0.0
+    np.testing.assert_array_equal(tiny_zero["rms_by_n"], 0.0)
+    assert tiny_raw["rms"] > 0.0
+    assert tiny_raw["rms_by_n"][0] > 0.0
 
 
 def test_f32_f64_parity_and_fortran_contiguous_safety() -> None:

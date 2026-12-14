@@ -173,18 +173,30 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
         np.testing.assert_allclose(msl_str.values, msl_mono.values, rtol=rtol, atol=atol_p)
 
     # 3. Tropopause (TROPLEV thermal + humidity)
+    ps_grid = ds["sp"].values.astype(np.float64)
+    p_half_grid = ak[:, None, None] + bk[:, None, None] * ps_grid[None, :, :]
+    p_full_grid = 0.5 * (p_half_grid[:-1] + p_half_grid[1:])
+    t_grid = ds["t"].values.astype(np.float64)
     for method_name, gkey in (("troplev", "troplev_thermal_1idx"), ("humidity", "troplev_humidity_1idx")):
         exp_idx = np.asarray(golden[gkey], dtype=np.int32).reshape(ny, nx)
         tr_mono = fp.diagnose_tropopause(
             ds["t"], surface_pressure=ds["sp"], specific_humidity=ds["q"],
+            orography_geopotential=ds["z"],
             hybrid_coefficients=(ak, bk), method=method_name, auto_stream=False,
         )
         tr_str = fp.diagnose_tropopause(
             ds_lazy["t"], surface_pressure=ds_lazy["sp"], specific_humidity=ds_lazy["q"],
+            orography_geopotential=ds_lazy["z"],
             hybrid_coefficients=(ak, bk), method=method_name, chunks={"latitude": 1}, auto_stream=True,
         )
         np.testing.assert_array_equal(tr_mono["level_index"].values, exp_idx)
         np.testing.assert_array_equal(tr_str["level_index"].values, exp_idx)
+        exp_p = np.take_along_axis(p_full_grid, (exp_idx - 1)[None, :, :], axis=0)[0]
+        exp_t = np.take_along_axis(t_grid, (exp_idx - 1)[None, :, :], axis=0)[0]
+        np.testing.assert_allclose(tr_mono["pressure"].values, exp_p, rtol=rtol, atol=1e-6)
+        np.testing.assert_allclose(tr_mono["temperature"].values, exp_t, rtol=rtol, atol=1e-8)
+        for k in ("pressure", "temperature", "geopotential", "height"):
+            np.testing.assert_allclose(tr_str[k].values, tr_mono[k].values, rtol=rtol, atol=1e-6)
 
     # 4. CAPE / CIN (FPCINCAPE surface parcel, zero entrainment)
     cc_mono = fp.diagnose_cape_cin(
@@ -197,11 +209,22 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
     )
     exp_cape = np.asarray(golden["fpcincape"]["cape"], dtype=np.float64).reshape(ny, nx)
     exp_cin = np.asarray(golden["fpcincape"]["cin"], dtype=np.float64).reshape(ny, nx)
+    exp_lcl = np.asarray(golden["fpcincape"]["klcl_1idx"], dtype=np.int32).reshape(ny, nx)
+    exp_lfc = np.asarray(golden["fpcincape"]["kfcl_1idx"], dtype=np.int32).reshape(ny, nx)
+    exp_el = np.asarray(golden["fpcincape"]["klnb_1idx"], dtype=np.int32).reshape(ny, nx)
     atol_e = 5.0 if is_f32 else 1e-6
     np.testing.assert_allclose(cc_mono["cape"].values, exp_cape, rtol=rtol, atol=atol_e)
     np.testing.assert_allclose(cc_str["cape"].values, cc_mono["cape"].values, rtol=rtol, atol=atol_e)
     np.testing.assert_allclose(cc_mono["cin"].values, exp_cin, rtol=rtol, atol=atol_e)
     np.testing.assert_allclose(cc_str["cin"].values, cc_mono["cin"].values, rtol=rtol, atol=atol_e)
+    np.testing.assert_array_equal(cc_mono["lcl_level"].values, exp_lcl)
+    np.testing.assert_array_equal(cc_str["lcl_level"].values, exp_lcl)
+    np.testing.assert_array_equal(cc_mono["lfc_level"].values, exp_lfc)
+    np.testing.assert_array_equal(cc_str["lfc_level"].values, exp_lfc)
+    np.testing.assert_array_equal(cc_mono["el_level"].values, exp_el)
+    np.testing.assert_array_equal(cc_str["el_level"].values, exp_el)
+    for k in ("lcl_pressure", "lfc_pressure", "el_pressure"):
+        np.testing.assert_allclose(cc_str[k].values, cc_mono[k].values, rtol=rtol, atol=1e-2 if is_f32 else 1e-6, equal_nan=True)
 
     # 5. Wet-bulb potential temperature (PPTHPW)
     thpw_mono = fp.diagnose_wet_bulb_potential_temperature(
@@ -329,6 +352,10 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
     np.testing.assert_allclose(
         pv_str_diag.potential_vorticity.values, pv_mono_diag.potential_vorticity.values,
         rtol=rtol, atol=1e-11 if is_f32 else 1e-14,
+    )
+    np.testing.assert_allclose(
+        pv_str_diag.potential_temperature.values, pv_mono_diag.potential_temperature.values,
+        rtol=rtol, atol=2e-2 if is_f32 else 1e-8,
     )
 
 
