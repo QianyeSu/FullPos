@@ -368,6 +368,27 @@ impl HealpixGridSpec {
         }
     }
 
+    /// Checked variant of [`Self::ang2pix_ring`]: returns `None` when `lat_rad` or `lon_rad`
+    /// is non-finite (`NaN` or `+/-inf`) instead of aliasing to pixel `npoints - 4`.
+    #[inline]
+    pub fn try_ang2pix_ring(self, lat_rad: f64, lon_rad: f64) -> Option<usize> {
+        if !lat_rad.is_finite() || !lon_rad.is_finite() {
+            return None;
+        }
+        Some(self.ang2pix_ring(lat_rad, lon_rad))
+    }
+
+    /// Checked variant of [`Self::ang2pix`]: returns `None` when `lat_rad` or `lon_rad`
+    /// is non-finite (`NaN` or `+/-inf`).
+    #[inline]
+    pub fn try_ang2pix(self, lat_rad: f64, lon_rad: f64) -> Option<usize> {
+        let rpix = self.try_ang2pix_ring(lat_rad, lon_rad)?;
+        Some(match self.order {
+            HealpixOrder::Ring => rpix,
+            HealpixOrder::Nested => self.ring_to_nest(rpix),
+        })
+    }
+
     /// Exact 4-neighbor bilinear interpolation stencil on iso-latitude rings of a Ring-ordered
     /// HEALPix grid (`([p_nw, p_ne, p_sw, p_se], [w_nw, w_ne, w_sw, w_se])` with `sum(w) == 1`).
     ///
@@ -1188,5 +1209,20 @@ mod tests {
         }
         let p8_r = healpix_reorder_batch(&p8_n, 1, nest, HealpixOrder::Ring).unwrap();
         assert_eq!(p8_r, p8);
+    }
+
+    #[test]
+    fn try_ang2pix_rejects_non_finite_coordinates() {
+        for order in [HealpixOrder::Ring, HealpixOrder::Nested] {
+            let g = HealpixGridSpec::new(8, order).unwrap();
+            assert_eq!(g.try_ang2pix_ring(f64::NAN, 0.0), None);
+            assert_eq!(g.try_ang2pix_ring(0.0, f64::NAN), None);
+            assert_eq!(g.try_ang2pix_ring(f64::NAN, f64::NAN), None);
+            assert_eq!(g.try_ang2pix_ring(f64::INFINITY, 0.0), None);
+            assert_eq!(g.try_ang2pix_ring(0.0, f64::NEG_INFINITY), None);
+            assert_eq!(g.try_ang2pix(f64::NAN, f64::NAN), None);
+            assert_eq!(g.try_ang2pix(f64::INFINITY, 1.0), None);
+            assert!(g.try_ang2pix(0.25, 1.0).is_some());
+        }
     }
 }

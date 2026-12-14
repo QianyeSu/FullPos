@@ -3243,7 +3243,7 @@ def healpix_interpolate(
     if tgt_parsed is None and (target_lats is None or target_lons is None):
         raise ValueError("either target_grid or both target_lats and target_lons are required")
 
-    target_rad_cache: tuple[np.ndarray, np.ndarray, tuple[int, ...]] | None = None
+    target_rad_cache: tuple[np.ndarray, np.ndarray, tuple[int, ...], np.ndarray | None] | None = None
     hp_deg_cache: tuple[np.ndarray, np.ndarray] | None = None
 
     def _run_core(src_parsed, flat_in: np.ndarray, is_single: bool) -> tuple[np.ndarray, tuple[int, ...]]:
@@ -3268,12 +3268,19 @@ def healpix_interpolate(
                 if tgt_parsed is not None:
                     t_lats_rad, t_lons_rad = _grid_packed_latlon_rad(tgt_parsed)
                     t_shape = _grid_horiz_shape(tgt_parsed)
+                    disk_mask = (
+                        tgt_parsed.earth_disk_mask()
+                        if isinstance(tgt_parsed, ProjectedGrid)
+                        and tgt_parsed.projection == "space_view"
+                        else None
+                    )
                 else:
                     t_lats_rad = np.deg2rad(np.asarray(target_lats, dtype=np.float64))
                     t_lons_rad = np.deg2rad(np.asarray(target_lons, dtype=np.float64))
                     t_shape = t_lats_rad.shape
-                target_rad_cache = (t_lats_rad, t_lons_rad, t_shape)
-            t_lats_rad, t_lons_rad, t_shape = target_rad_cache
+                    disk_mask = None
+                target_rad_cache = (t_lats_rad, t_lons_rad, t_shape, disk_mask)
+            t_lats_rad, t_lons_rad, t_shape, disk_mask = target_rad_cache
             out = fn(
                 flat_in,
                 src_parsed.nside,
@@ -3282,7 +3289,10 @@ def healpix_interpolate(
                 order=src_parsed.order,
                 method=norm_method,
             )
-            return np.asarray(out), t_shape
+            out_arr = np.asarray(out)
+            if disk_mask is not None and not bool(disk_mask.all()):
+                out_arr = np.where(disk_mask, out_arr, out_arr.dtype.type(np.nan))
+            return out_arr, t_shape
 
         # Case 3: Gaussian / RegularLatLon -> HEALPix
         if isinstance(tgt_parsed, HealpixGrid):

@@ -507,9 +507,9 @@ fn polar_phi_from_delta_q(dq: f64, h: f64, qp: f64, e: f64, e2: f64) -> f64 {
         return h * FRAC_PI_2;
     }
     if e2 < 1.0e-15 {
-        let s = (1.0 - dq).clamp(-1.0, 1.0);
-        if dq < 0.5 {
-            let colat = 2.0 * (0.5 * dq).clamp(0.0, 1.0).sqrt().asin();
+        let s = (1.0 - 0.5 * dq).clamp(-1.0, 1.0);
+        if dq < 1.0 {
+            let colat = 2.0 * (0.25 * dq).clamp(0.0, 1.0).sqrt().asin();
             return h * (FRAC_PI_2 - colat);
         }
         return h * s.asin();
@@ -1444,7 +1444,7 @@ impl PreparedProjection {
                     let arg = if h * phi >= 0.0 {
                         let colat = (FRAC_PI_2 - h * phi).max(0.0);
                         if e2 < 1.0e-15 {
-                            2.0 * (0.5 * colat).sin().powi(2)
+                            4.0 * (0.5 * colat).sin().powi(2)
                         } else {
                             polar_delta_q(colat, e, e2)
                         }
@@ -1773,6 +1773,112 @@ impl PreparedProjection {
 
                 (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG), ca, sa, mf)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spherical_polar_laea_matches_snyder_and_roundtrips_across_equator() {
+        let r = 6_371_229.0_f64;
+        for lat0 in [90.0_f64, -90.0_f64] {
+            let h = lat0.signum();
+            let spec = ProjectionSpec::Laea {
+                lat0_deg: lat0,
+                lon0_deg: 25.0,
+                nx: 5,
+                ny: 5,
+                dx: 100_000.0,
+                dy: 100_000.0,
+                x0: -200_000.0,
+                y0: -200_000.0,
+                semi_major_axis: r,
+                semi_minor_axis: r,
+            };
+            let prep = spec.prepare().unwrap();
+
+            // Near-oblique (|lat0| = 89.99999) and near-spherical ellipsoid continuity
+            let spec_oblique = ProjectionSpec::Laea {
+                lat0_deg: h * 89.999_99,
+                lon0_deg: 25.0,
+                nx: 5,
+                ny: 5,
+                dx: 100_000.0,
+                dy: 100_000.0,
+                x0: -200_000.0,
+                y0: -200_000.0,
+                semi_major_axis: r,
+                semi_minor_axis: r,
+            };
+            let spec_near_sph = ProjectionSpec::Laea {
+                lat0_deg: lat0,
+                lon0_deg: 25.0,
+                nx: 5,
+                ny: 5,
+                dx: 100_000.0,
+                dy: 100_000.0,
+                x0: -200_000.0,
+                y0: -200_000.0,
+                semi_major_axis: r,
+                semi_minor_axis: r * (1.0 - 1.0e-12),
+            };
+
+            let test_lats = [80.0, 60.0, 30.0, 0.001, -0.001, -30.0, -60.0];
+            let test_lons = vec![70.0_f64; test_lats.len()];
+            let (xs, ys) = spec.forward(&test_lats, &test_lons).unwrap();
+            let (ox, oy) = spec_oblique.forward(&test_lats, &test_lons).unwrap();
+            let (ex, ey) = spec_near_sph.forward(&test_lats, &test_lons).unwrap();
+            let (rt_lats, rt_lons) = spec.inverse(&xs, &ys).unwrap();
+
+            for i in 0..test_lats.len() {
+                let phi = test_lats[i] * DEG2RAD;
+                let colat = FRAC_PI_2 - h * phi;
+                let rho_snyder = 2.0 * r * (0.5 * colat).sin();
+                let rho_got = xs[i].hypot(ys[i]);
+                assert!(
+                    (rho_got - rho_snyder).abs() <= 1.0e-7,
+                    "lat0={lat0}, lat={}: rho_got={rho_got}, rho_snyder={rho_snyder}",
+                    test_lats[i]
+                );
+                assert!(
+                    (xs[i] - ox[i]).abs() <= 10.0 && (ys[i] - oy[i]).abs() <= 10.0,
+                    "lat0={lat0} lat={}: ({}, {}) vs oblique ({}, {})",
+                    test_lats[i],
+                    xs[i],
+                    ys[i],
+                    ox[i],
+                    oy[i]
+                );
+                assert!((xs[i] - ex[i]).abs() <= 1.0e-3 && (ys[i] - ey[i]).abs() <= 1.0e-3);
+
+                assert!(
+                    (rt_lats[i] - test_lats[i]).abs() <= 1.0e-11,
+                    "lat0={lat0}, lat={}: rt_lat={}",
+                    test_lats[i],
+                    rt_lats[i]
+                );
+                let dlon = (rt_lons[i] - test_lons[i] + 180.0).rem_euclid(360.0) - 180.0;
+                assert!(dlon.abs() <= 1.0e-11, "dlon={dlon}");
+
+                let (scale_h, scale_k) = prep.scale_factors_at_xy(xs[i], ys[i]);
+                assert!(
+                    (scale_h * scale_k - 1.0).abs() <= 1.0e-12,
+                    "lat0={lat0}, lat={}: h*k={}",
+                    test_lats[i],
+                    scale_h * scale_k
+                );
+            }
+
+            // Equator continuity: +0.001 deg vs -0.001 deg (indices 3 and 4)
+            let rho_pos = xs[3].hypot(ys[3]);
+            let rho_neg = xs[4].hypot(ys[4]);
+            assert!(
+                (rho_pos - rho_neg).abs() < 500.0,
+                "equator jump detected: rho_pos={rho_pos}, rho_neg={rho_neg}"
+            );
         }
     }
 }

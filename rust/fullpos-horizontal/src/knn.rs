@@ -54,8 +54,8 @@ use crate::plan::{
 
 pub use crate::nonlinear::MissingValueMode;
 use crate::spatial::{
-    approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch, SphereKdTree,
-    EARTH_RADIUS_M,
+    approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, unit_chord2_to_chord_m, KdScratch,
+    SphereKdTree, EARTH_RADIUS_M,
 };
 use crate::weights::eval_csr_row_missing;
 
@@ -624,14 +624,13 @@ fn pick_neighbours(
             let n_query = if k == 1 { 2 } else { k };
             tree.k_nearest(q, n_query, scratch, out);
             if out.len() >= 2 {
-                let near_m2 = EARTH_RADIUS_M2 * out[0].1;
-                let far_m2 = EARTH_RADIUS_M2 * out[out.len() - 1].1;
+                let d_near_m = unit_chord2_to_chord_m(out[0].1);
+                let d_far_m = unit_chord2_to_chord_m(out[out.len() - 1].1);
                 let tol_m = runtime_config::knn_distance_tolerance_m();
-                let tol_m2 = tol_m * tol_m;
-                if (far_m2 - near_m2).abs() <= tol_m2
+                if (d_far_m - d_near_m).abs() <= tol_m
                     || approx_eq_d2(out[0].1, out[out.len() - 1].1)
                 {
-                    let radius_m = far_m2.max(0.0).sqrt() + tol_m;
+                    let radius_m = d_near_m + tol_m;
                     let rad_c2 = chord_m_to_unit_chord2(radius_m).max(out[out.len() - 1].1);
                     tree.within_chord2(q, rad_c2, scratch, out);
                     return;
@@ -3805,5 +3804,89 @@ mod tests {
         assert!((out_csr_inf[n / 2] - 42.25).abs() < 1.0e-13);
         assert!((out_uni_inf[0] - 42.25).abs() < 1.0e-13);
         assert!((out_csr_inf[0] - 42.25).abs() < 1.0e-13);
+    }
+
+    #[test]
+    fn test_n_closest_or_nearest_linear_tie_tolerance_100km() {
+        // At ~100 km spacing (~0.9 deg on equator) with default 1.0 m tie tolerance:
+        // - 0.5 m diff triggers tie expansion (average 10.0 and 20.0 -> 15.0)
+        // - 1.5 m point does NOT get pulled in when near=100 km, far=near+0.8 m (radius=near+1.0 m)
+        // - 2.0 m diff does NOT trigger tie expansion (picks only nearest 10.0)
+        let d0_rad = 100_000.0_f64 / EARTH_RADIUS_M;
+        let d_05_rad = 100_000.5_f64 / EARTH_RADIUS_M;
+        let d_20_rad = 100_002.0_f64 / EARTH_RADIUS_M;
+        let tlat = [0.0_f64];
+        let tlon = [0.0_f64];
+
+        let slat_tie = [0.0_f64, 0.0_f64];
+        let slon_tie = [-d0_rad, d_05_rad];
+        let plan_tie = KnnPlan::build(
+            &slat_tie,
+            &slon_tie,
+            &tlat,
+            &tlon,
+            KnnPick::NClosestOrNearest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        let out_tie = plan_tie
+            .apply_single(&[10.0_f64, 20.0], None, MissingValueMode::MissingIfAll)
+            .unwrap();
+        assert!((out_tie[0] - 15.0).abs() < 1.0e-12, "got {}", out_tie[0]);
+
+        // Search radius must be near + tol (1.0 m), NOT far + tol (1.8 m):
+        // 3rd point at +1.5 m from near (0.7 m past +0.8 m) must be excluded.
+        let slat_rad_lim = [0.0_f64, 0.0_f64, 0.0_f64];
+        let slon_rad_lim = [
+            -d0_rad,
+            100_000.8_f64 / EARTH_RADIUS_M,
+            100_001.5_f64 / EARTH_RADIUS_M,
+        ];
+        // Displace 3rd point slightly in lat so it doesn't collide with 2nd
+        let slat_rad_lim = [slat_rad_lim[0], slat_rad_lim[1], 1.0e-5];
+        let plan_lim = KnnPlan::build(
+            &slat_rad_lim,
+            &slon_rad_lim,
+            &tlat,
+            &tlon,
+            KnnPick::NClosestOrNearest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        let out_lim = plan_lim
+            .apply_single(
+                &[10.0_f64, 20.0, 1000.0],
+                None,
+                MissingValueMode::MissingIfAll,
+            )
+            .unwrap();
+        assert!(
+            (out_lim[0] - 15.0).abs() < 1.0e-12,
+            "3rd point at +1.5 m leaked into near+1.0m radius: got {}",
+            out_lim[0]
+        );
+
+        let slat_notie = [0.0_f64, 0.0_f64];
+        let slon_notie = [-d0_rad, d_20_rad];
+        let plan_notie = KnnPlan::build(
+            &slat_notie,
+            &slon_notie,
+            &tlat,
+            &tlon,
+            KnnPick::NClosestOrNearest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        let out_notie = plan_notie
+            .apply_single(&[10.0_f64, 20.0], None, MissingValueMode::MissingIfAll)
+            .unwrap();
+        assert!(
+            (out_notie[0] - 10.0).abs() < 1.0e-12,
+            "got {}",
+            out_notie[0]
+        );
     }
 }

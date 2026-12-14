@@ -1941,6 +1941,30 @@ impl RegularPlan {
         }
     }
 
+    #[inline]
+    fn extrap_north_boundary_df(&self, f0: f64, f1: f64, f2: f64) -> f64 {
+        let h1 = self.lats_desc[0] - self.lats_desc[1];
+        let h2 = self.lats_desc[1] - self.lats_desc[2];
+        let d_s = (f0 - f1) / h1;
+        let d_s2 = (f1 - f2) / h2;
+        let d2 = 2.0 * (d_s - d_s2) / (h1 + h2);
+        let delta_n = self.lat_edges_desc[0] - 0.5 * (self.lats_desc[0] + self.lats_desc[1]);
+        d_s + delta_n * d2
+    }
+
+    #[inline]
+    fn extrap_south_boundary_df(&self, f0: f64, f1: f64, f2: f64) -> f64 {
+        let nlat = self.nlat;
+        let h1 = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
+        let h2 = self.lats_desc[nlat - 3] - self.lats_desc[nlat - 2];
+        let d_n = (f1 - f0) / h1;
+        let d_n2 = (f2 - f1) / h2;
+        let d2 = 2.0 * (d_n2 - d_n) / (h1 + h2);
+        let delta_s =
+            0.5 * (self.lats_desc[nlat - 2] + self.lats_desc[nlat - 1]) - self.lat_edges_desc[nlat];
+        d_n - delta_s * d2
+    }
+
     #[inline(never)]
     fn eval_lap_boundary_row_f64(
         &self,
@@ -2029,25 +2053,14 @@ impl RegularPlan {
                 let gs = dlon_c * cos_s / (self.lats_desc[0] - self.lats_desc[1]);
                 flux += gs * (r1[c] - fc);
                 if !self.north_polar_boundary && nlat >= 3 {
-                    let h1 = self.lats_desc[0] - self.lats_desc[1];
-                    let h2 = self.lats_desc[1] - self.lats_desc[2];
-                    let d_s = (fc - r1[c]) / h1;
-                    let d_s2 = (r1[c] - r2[c]) / h2;
-                    let d2 = 2.0 * (d_s - d_s2) / (h1 + h2);
-                    let df_n = d_s + 0.5 * (self.lat_edges_desc[0] - self.lat_edges_desc[1]) * d2;
+                    let df_n = self.extrap_north_boundary_df(fc, r1[c], r2[c]);
                     flux += dlon_c * cos_n * df_n;
                 }
             } else {
                 let gn = dlon_c * cos_n / (self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1]);
                 flux += gn * (r1[c] - fc);
                 if !self.south_polar_boundary && nlat >= 3 {
-                    let h1 = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
-                    let h2 = self.lats_desc[nlat - 3] - self.lats_desc[nlat - 2];
-                    let d_n = (r1[c] - fc) / h1;
-                    let d_n2 = (r2[c] - r1[c]) / h2;
-                    let d2 = 2.0 * (d_n2 - d_n) / (h1 + h2);
-                    let df_s = d_n
-                        - 0.5 * (self.lat_edges_desc[nlat - 1] - self.lat_edges_desc[nlat]) * d2;
+                    let df_s = self.extrap_south_boundary_df(fc, r1[c], r2[c]);
                     flux -= dlon_c * cos_s * df_s;
                 }
             }
@@ -3120,13 +3133,7 @@ impl RegularPlan {
                             let i1 = self.user_idx(1, c);
                             let i2 = self.user_idx(2, c);
                             if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
-                                let h1 = self.lats_desc[0] - self.lats_desc[1];
-                                let h2 = self.lats_desc[1] - self.lats_desc[2];
-                                let d_s = (fc - f[i1]) / h1;
-                                let d_s2 = (f[i1] - f[i2]) / h2;
-                                let d2 = 2.0 * (d_s - d_s2) / (h1 + h2);
-                                let df_n = d_s
-                                    + 0.5 * (self.lat_edges_desc[0] - self.lat_edges_desc[1]) * d2;
+                                let df_n = self.extrap_north_boundary_df(fc, f[i1], f[i2]);
                                 flux += dlon_c * cos_n * df_n;
                                 valid_nbrs += 1;
                             }
@@ -3144,16 +3151,7 @@ impl RegularPlan {
                             let i1 = self.user_idx(nlat - 2, c);
                             let i2 = self.user_idx(nlat - 3, c);
                             if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
-                                let h1 = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
-                                let h2 = self.lats_desc[nlat - 3] - self.lats_desc[nlat - 2];
-                                let d_n = (f[i1] - fc) / h1;
-                                let d_n2 = (f[i2] - f[i1]) / h2;
-                                let d2 = 2.0 * (d_n2 - d_n) / (h1 + h2);
-                                let df_s = d_n
-                                    - 0.5
-                                        * (self.lat_edges_desc[nlat - 1]
-                                            - self.lat_edges_desc[nlat])
-                                        * d2;
+                                let df_s = self.extrap_south_boundary_df(fc, f[i1], f[i2]);
                                 flux -= dlon_c * cos_s * df_s;
                                 valid_nbrs += 1;
                             }
@@ -6454,5 +6452,67 @@ mod tests {
         assert!(curl_pm[nlon..(nlat - 1) * nlon]
             .iter()
             .all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn test_regional_regular_laplacian_boundary_rows_converge_first_order() {
+        let mut north_errs = Vec::new();
+        let mut south_errs = Vec::new();
+        for dlat_deg in [2.0_f64, 1.0, 0.5, 0.25] {
+            let nlat = (30.0 / dlat_deg).round() as usize + 1;
+            let nlon = (30.0 / dlat_deg).round() as usize + 1;
+            let lats_rad: Vec<f64> = (0..nlat)
+                .map(|r| (60.0 - (r as f64) * dlat_deg).to_radians())
+                .collect();
+            let lons_rad: Vec<f64> = (0..nlon)
+                .map(|c| (-15.0 + (c as f64) * dlat_deg).to_radians())
+                .collect();
+            let grid = NablaGrid::RegularLatLon {
+                lats_rad: lats_rad.clone(),
+                lons_rad: lons_rad.clone(),
+                lat_bounds_rad: None,
+                lon_bounds_rad: None,
+            };
+            let plan = NablaPlan::build(&grid).unwrap();
+            let mut f = Vec::with_capacity(nlat * nlon);
+            let mut lap_ref = Vec::with_capacity(nlat * nlon);
+            for &phi in &lats_rad {
+                for _ in 0..nlon {
+                    f.push(phi.sin());
+                    lap_ref.push(-2.0 * phi.sin());
+                }
+            }
+            let opts = NablaOptions {
+                radius: 1.0,
+                poles_missing_values: false,
+            };
+            let lap_unmasked = plan.laplacian_single(&f, None, opts).unwrap();
+            let mask = vec![true; nlat * nlon];
+            let lap_masked = plan.laplacian_single(&f, Some(&mask), opts).unwrap();
+
+            let mid_c = nlon / 2;
+            let n_err = ((lap_unmasked[mid_c] - lap_ref[mid_c]) / lap_ref[mid_c]).abs();
+            let s_idx = (nlat - 1) * nlon + mid_c;
+            let s_err = ((lap_unmasked[s_idx] - lap_ref[s_idx]) / lap_ref[s_idx]).abs();
+            assert!((lap_unmasked[mid_c] - lap_masked[mid_c]).abs() < 1.0e-13);
+            assert!((lap_unmasked[s_idx] - lap_masked[s_idx]).abs() < 1.0e-13);
+            north_errs.push(n_err);
+            south_errs.push(s_err);
+        }
+        // Assert clean O(h) convergence (~2x reduction per halving of dlat)
+        for k in 0..3 {
+            let r_n = north_errs[k] / north_errs[k + 1];
+            let r_s = south_errs[k] / south_errs[k + 1];
+            assert!(
+                r_n > 1.8,
+                "north boundary O(h) ratio[{k}]={r_n}, errs={north_errs:?}"
+            );
+            assert!(
+                r_s > 1.8,
+                "south boundary O(h) ratio[{k}]={r_s}, errs={south_errs:?}"
+            );
+        }
+        assert!(north_errs[3] < 2.0e-3, "north_errs={north_errs:?}");
+        assert!(south_errs[3] < 5.0e-3, "south_errs={south_errs:?}");
     }
 }
