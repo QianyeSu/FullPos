@@ -2044,7 +2044,28 @@ def diagnose_simulated_reflectivity(
         graupel,
         r_moist,
     )
-    inputs = [_as_raw(x) for x in raw_args]
+    if is_dataarray(temperature):
+        aligned_args: list[Any] = [temperature]
+        t_dims = temperature.dims
+        for arg in raw_args[1:]:
+            if is_dataarray(arg) and arg.dims != t_dims:
+                if set(arg.dims) == set(t_dims):
+                    arg = arg.transpose(*t_dims)
+                elif set(arg.dims).issubset(set(t_dims)):
+                    sub_dims = tuple(d for d in t_dims if d in arg.dims)
+                    if arg.dims != sub_dims:
+                        arg = arg.transpose(*sub_dims)
+                    missing_dims = {d: temperature.sizes[d] for d in t_dims if d not in sub_dims}
+                    if missing_dims:
+                        arg = arg.expand_dims(missing_dims).transpose(*t_dims)
+                else:
+                    raise ValueError(
+                        f"DataArray input dims {arg.dims} are incompatible with temperature dims {t_dims}"
+                    )
+            aligned_args.append(arg)
+        inputs = [_as_raw(x) for x in aligned_args]
+    else:
+        inputs = [_as_raw(x) for x in raw_args]
 
     if any(is_dask_array(a) for a in inputs if a is not None):
         d_primary = next(a for a in inputs if is_dask_array(a))

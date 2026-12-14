@@ -2273,6 +2273,38 @@ fn diagnose_sim_ref_max_interpolation_strided_and_f32_parity() {
     )
     .unwrap();
     assert_eq!(out_split, out_split_full);
+
+    // Column where all levels sit above orog + max_height_m: must clamp to lowest level
+    // without extrapolating downward past g_lo.
+    let refl_above = vec![0.0_f64, 1.0, 2.0, 5.0]; // top=5000m (0.0) .. bottom=600m (5.0)
+    let out_above = diagnose_sim_ref_max(
+        &refl_above,
+        &geopotential[..nlev],
+        Some(&[0.0]),
+        1,
+        nlev,
+        1,
+        SimRefMaxOptions {
+            max_height_m: 400.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out_above[0], 5.0);
+
+    // Empty column batch (ncol == 0) accepts non-empty suffix orography (len == 5)
+    let empty: [f64; 0] = [];
+    let out_empty = diagnose_sim_ref_max(
+        &empty,
+        &empty,
+        Some(&o2[..nx]),
+        0,
+        nz,
+        nx,
+        SimRefMaxOptions::default(),
+    )
+    .unwrap();
+    assert!(out_empty.is_empty());
 }
 
 #[test]

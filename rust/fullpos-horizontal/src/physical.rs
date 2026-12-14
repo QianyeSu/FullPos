@@ -1634,7 +1634,7 @@ fn gppsimrx_col_f64(simr: &[f64], geo: &[f64], orog: f64, opts: &SimRefMaxOption
         let g_lo = geo[k_lo] * geo_scale;
         let g_hi = geo[k_hi] * geo_scale;
         let zd = g_hi - g_lo;
-        if zd.abs() > 0.0 {
+        if g_lo <= z_lim && z_lim < g_hi && zd.abs() > 0.0 {
             let zd1 = z_lim - g_lo;
             let zd2 = g_hi - z_lim;
             let interp = simr[k_lo] * (zd2 / zd) + simr[k_hi] * (zd1 / zd);
@@ -1693,11 +1693,8 @@ pub(crate) fn diagnose_sim_ref_max_slices(
     let ncol = n_outer * n_inner;
     if let Some(orog_s) = orography {
         let len = orog_s.len();
-        let valid = if ncol == 0 {
-            len == 0 || len == 1
-        } else {
-            len == 1 || len == ncol || (len > 0 && ncol % len == 0)
-        };
+        let valid =
+            (ncol == 0 && len == 0) || len == 1 || len == ncol || (len > 0 && ncol % len == 0);
         if !valid {
             return Err(FullposError::dim_mismatch(
                 format!("orography length {ncol}, {n_inner}, or 1"),

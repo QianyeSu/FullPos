@@ -201,6 +201,27 @@ def test_diagnose_sim_ref_max_parity_layouts_dask_and_slabbing(
     )
     np.testing.assert_allclose(out_split, out_split_full, rtol=tol, atol=tol)
 
+    # Lowest model level already above orog + max_height_m: clamp to lowest model level (no downward overshoot)
+    refl_above = np.array([0.0, 1.0, 2.0, 5.0], dtype=dt)
+    geo_above = np.array([5000.0, 4000.0, 2000.0, 600.0], dtype=dt) * dt.type(rg)
+    out_above = diagnose_sim_ref_max(
+        refl_above,
+        geopotential=geo_above,
+        orography=np.array(0.0, dtype=dt),
+        max_height_m=400.0,
+        axis=0,
+    )
+    assert abs(float(out_above) - 5.0) < tol
+
+    # Empty column batch (ncol == 0) with non-empty suffix orography
+    out_empty = diagnose_sim_ref_max(
+        np.empty((0, 4, 5), dtype=dt),
+        geopotential=np.empty((0, 4, 5), dtype=dt),
+        orography=np.zeros((5,), dtype=dt),
+        axis=1,
+    )
+    assert out_empty.shape == (0, 5)
+
     # Dynamic slabbing parity (chunk_size=1 + ResourceBudget + PlannerPolicy)
     budget = ResourceBudget(max_mem="64MiB", threads_per_worker=1)
     policy = PlannerPolicy(slab_min_chunk_bytes=1, slab_target_bytes=64)
@@ -430,3 +451,20 @@ def test_diagnose_simulated_reflectivity_and_end_to_end_pipeline(
     assert hasattr(srex.data, "dask")
     srex_eager = diagnose_sim_ref_max(out["simr"], geopotential=geo, axis=-1)
     np.testing.assert_allclose(srex.compute().values, srex_eager, rtol=rtol, atol=atol)
+
+    # Transposed-dims DataArray alignment parity in diagnose_simulated_reflectivity
+    p_trans = xr.DataArray(p.T.copy(), dims=("level", "column"))
+    qr_trans = xr.DataArray(
+        da_mod.from_array(qr.T.copy(), chunks=(3, 1)), dims=("level", "column")
+    )
+    refl_trans = t_da.fp.diagnose_simulated_reflectivity(
+        p_trans,
+        specific_humidity=xr.DataArray(q.T.copy(), dims=("level", "column")),
+        rain=qr_trans,
+        cloud_ice=qi,
+        snow=qs,
+        graupel=qg,
+    )
+    assert hasattr(refl_trans["simr"].data, "dask")
+    np.testing.assert_allclose(refl_trans["simr"].compute().values, out["simr"], rtol=rtol, atol=atol)
+    np.testing.assert_allclose(refl_trans["sredb"].compute().values, out["sredb"], rtol=rtol, atol=atol)
