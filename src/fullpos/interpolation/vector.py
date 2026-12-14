@@ -31,11 +31,9 @@ import numpy as np
 
 from .._grid_utils import (
     _horizontal_shape,
-    _move_horizontal_from_end,
-    _move_horizontal_to_end,
+    _move_horizontal_to_end_inv_perm,
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
-    _restore_horizontal_order,
 )
 from .._resource_budget import _validate_chunk_size_arg, scoped_threads
 from .._types import GridLike
@@ -203,19 +201,17 @@ def _lazy_cartesian_transform(
     import dask.array as da
 
     horiz_ndim = len(expected_shape)
-    ref = arrays[0]
+    ref = next((a for a in arrays if is_dask_array(a)), arrays[0])
     axes = _resolve_horizontal_axes(ref, expected_shape, axis)
     leading_axes = tuple(i for i in range(ref.ndim) if i not in axes)
     perm = leading_axes + axes
+    inv_perm = None if perm == tuple(range(ref.ndim)) else tuple(perm.index(i) for i in range(ref.ndim))
     dask_inputs = [
         a if is_dask_array(a) else da.from_array(np.asarray(a), chunks=ref.chunks)
         for a in arrays
     ]
-    if perm != tuple(range(ref.ndim)):
+    if inv_perm is not None:
         dask_inputs = [a.transpose(perm) for a in dask_inputs]
-        moved_back: tuple[int, ...] | None = axes
-    else:
-        moved_back = None
 
     horiz_start = dask_inputs[0].ndim - horiz_ndim
     rechunk_spec: dict[int, int] = {
@@ -238,6 +234,10 @@ def _lazy_cartesian_transform(
 
     all_f32 = all(np.dtype(a.dtype) == np.float32 for a in dask_inputs)
     work_dtype = np.dtype(np.float32) if all_f32 else np.dtype(np.float64)
+    dask_inputs = [
+        a if np.dtype(a.dtype) == work_dtype else a.astype(work_dtype)
+        for a in dask_inputs
+    ]
     stacked = da.stack(dask_inputs, axis=0).rechunk({0: -1})
     out_chunks = ((n_out,),) + ref_chunks
     drop_axis = [0]
@@ -260,10 +260,9 @@ def _lazy_cartesian_transform(
         meta=np.empty((), dtype=work_dtype),
     )
     outs = tuple(out_stacked[i] for i in range(n_out))
-    if moved_back is None:
+    if inv_perm is None:
         return outs
-    order = _restore_horizontal_order(len(leading_axes), horiz_ndim, moved_back, horiz_ndim)
-    return tuple(o.transpose(order) for o in outs)
+    return tuple(o.transpose(inv_perm) for o in outs)
 
 
 @overload
@@ -425,16 +424,15 @@ def uv_to_cartesian_3d(
         raise ValueError(f"u shape {u_arr.shape} does not match v shape {v_arr.shape}")
 
     expected_shape = _resolve_input_horiz_shape(u_arr.shape, expected_shape, parsed, axis)
-    horiz_ndim = len(expected_shape)
-    u_m, leading_shape, moved_back = _move_horizontal_to_end(u_arr, expected_shape, axis)
-    v_m, _, _ = _move_horizontal_to_end(v_arr, expected_shape, axis)
+    u_m, leading_shape, inv_perm = _move_horizontal_to_end_inv_perm(u_arr, expected_shape, axis)
+    v_m, _, _ = _move_horizontal_to_end_inv_perm(v_arr, expected_shape, axis)
 
     work_dtype = np.dtype(np.float32) if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32) else np.dtype(np.float64)
     npts = int(lats_rad.size)
     if leading_shape and 0 in leading_shape:
         out_empty = np.empty(leading_shape + expected_shape, dtype=work_dtype)
-        if moved_back is not None:
-            out_empty = _move_horizontal_from_end(out_empty, expected_shape, moved_back, horiz_ndim)
+        if inv_perm is not None:
+            out_empty = np.transpose(out_empty, inv_perm)
         return out_empty, out_empty.copy(), out_empty.copy()
 
     ca, sa = (
@@ -496,10 +494,10 @@ def uv_to_cartesian_3d(
     vx = vx_a.reshape(out_shape)
     vy = vy_a.reshape(out_shape)
     vz = vz_a.reshape(out_shape)
-    if moved_back is not None:
-        vx = _move_horizontal_from_end(vx, expected_shape, moved_back, horiz_ndim)
-        vy = _move_horizontal_from_end(vy, expected_shape, moved_back, horiz_ndim)
-        vz = _move_horizontal_from_end(vz, expected_shape, moved_back, horiz_ndim)
+    if inv_perm is not None:
+        vx = np.transpose(vx, inv_perm)
+        vy = np.transpose(vy, inv_perm)
+        vz = np.transpose(vz, inv_perm)
     return vx, vy, vz
 
 
@@ -670,10 +668,9 @@ def cartesian_3d_to_uv(
         )
 
     expected_shape = _resolve_input_horiz_shape(vx_arr.shape, expected_shape, parsed, axis)
-    horiz_ndim = len(expected_shape)
-    vx_m, leading_shape, moved_back = _move_horizontal_to_end(vx_arr, expected_shape, axis)
-    vy_m, _, _ = _move_horizontal_to_end(vy_arr, expected_shape, axis)
-    vz_m, _, _ = _move_horizontal_to_end(vz_arr, expected_shape, axis)
+    vx_m, leading_shape, inv_perm = _move_horizontal_to_end_inv_perm(vx_arr, expected_shape, axis)
+    vy_m, _, _ = _move_horizontal_to_end_inv_perm(vy_arr, expected_shape, axis)
+    vz_m, _, _ = _move_horizontal_to_end_inv_perm(vz_arr, expected_shape, axis)
 
     work_dtype = (
         np.dtype(np.float32)
@@ -683,8 +680,8 @@ def cartesian_3d_to_uv(
     npts = int(lats_rad.size)
     if leading_shape and 0 in leading_shape:
         out_empty = np.empty(leading_shape + expected_shape, dtype=work_dtype)
-        if moved_back is not None:
-            out_empty = _move_horizontal_from_end(out_empty, expected_shape, moved_back, horiz_ndim)
+        if inv_perm is not None:
+            out_empty = np.transpose(out_empty, inv_perm)
         return out_empty, out_empty.copy()
 
     ca, sa = (
@@ -754,9 +751,9 @@ def cartesian_3d_to_uv(
     out_shape = leading_shape + expected_shape
     u_out = u_arr.reshape(out_shape)
     v_out = v_arr.reshape(out_shape)
-    if moved_back is not None:
-        u_out = _move_horizontal_from_end(u_out, expected_shape, moved_back, horiz_ndim)
-        v_out = _move_horizontal_from_end(v_out, expected_shape, moved_back, horiz_ndim)
+    if inv_perm is not None:
+        u_out = np.transpose(u_out, inv_perm)
+        v_out = np.transpose(v_out, inv_perm)
     return u_out, v_out
 
 

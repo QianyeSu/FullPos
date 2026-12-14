@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
@@ -1010,12 +1011,16 @@ def _horizontal_interpolate(
     if is_dask:
         if is_dask_xarray(source_mask) or is_dask_array(source_mask):
             raise ValueError("Dask-backed source_mask is not supported; pass NumPy mask")
+        axes = _normalize_axis(axis, values.ndim, len(source_shape))
+        lead_count = math.prod(
+            int(values.shape[i]) for i in range(values.ndim) if i not in axes
+        )
         static_mask = _prepare_source_mask(
             source_mask,
             values_shape=values.shape,
             source_shape=source_shape,
             axis=axis,
-            flat_count=1,
+            flat_count=lead_count,
         )
         if static_mask is not None and static_mask.ndim >= 2:
             raise ValueError("Dask horizontal_interpolate requires spatial source_mask")
@@ -1136,15 +1141,24 @@ def _horizontal_interpolate_data_array(
         if is_dask_xarray(source_mask) or is_dask_array(source_mask):
             raise ValueError("Dask-backed source_mask is not supported; pass NumPy/eager mask")
         aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, tuple(source["dims"]), chunks)
-        static_mask = (
-            None
-            if prepared_mask is None
-            else (
-                np.asarray(prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask, dtype=bool)
-                if prepared_mask.ndim == len(source["dims"])
-                else None
-            )
-        )
+        src_hdims = tuple(source["dims"])
+        n_src_pts = math.prod(source_shape)
+        if prepared_mask is None:
+            static_mask = None
+        elif prepared_mask.ndim == len(src_hdims):
+            if is_dataarray(prepared_mask) and tuple(str(d) for d in prepared_mask.dims) != src_hdims:
+                static_mask = None
+            elif prepared_mask.shape != source_shape:
+                raise ValueError(
+                    "source_mask must have horizontal source dimensions or the same shape as values"
+                )
+            else:
+                static_mask = np.ascontiguousarray(
+                    prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask,
+                    dtype=bool,
+                ).reshape((n_src_pts,))
+        else:
+            static_mask = None
         if prepared_mask is not None and static_mask is None:
             raise ValueError("Dask horizontal_interpolate requires spatial source_mask")
         out_values: Any = _run_horiz_lazy_array(
@@ -1914,9 +1928,36 @@ def _rotate_field_tuple(
 
     _validate_chunk_size_arg(chunk_size, 1)
     is_xr = all(is_dataarray(f) for f in fields)
+    aligned_fields: tuple[Any, ...]
+    if is_xr:
+        ref_da = fields[0]
+        aligned_list: list[Any] = [ref_da]
+        for f in fields[1:]:
+            if set(f.dims) != set(ref_da.dims):
+                raise ValueError(
+                    f"all fields must have matching dimensions, got {ref_da.dims} and {f.dims}"
+                )
+            f_aligned = f if f.dims == ref_da.dims else f.transpose(*ref_da.dims)
+            if f_aligned.shape != ref_da.shape:
+                raise ValueError(
+                    f"all fields must have matching shapes, got {ref_da.shape} and {f_aligned.shape}"
+                )
+            aligned_list.append(f_aligned)
+        aligned_fields = tuple(aligned_list)
+        if is_dataarray(cos_alpha) and set(cos_alpha.dims).issubset(ref_da.dims):
+            c_dims = [d for d in ref_da.dims if d in cos_alpha.dims]
+            if tuple(cos_alpha.dims) != tuple(c_dims):
+                cos_alpha = cos_alpha.transpose(*c_dims)
+        if is_dataarray(sin_alpha) and set(sin_alpha.dims).issubset(ref_da.dims):
+            s_dims = [d for d in ref_da.dims if d in sin_alpha.dims]
+            if tuple(sin_alpha.dims) != tuple(s_dims):
+                sin_alpha = sin_alpha.transpose(*s_dims)
+    else:
+        aligned_fields = fields
+
     c_arr = np.asarray(cos_alpha.data if is_dataarray(cos_alpha) else cos_alpha)
     s_arr = np.asarray(sin_alpha.data if is_dataarray(sin_alpha) else sin_alpha)
-    has_dask = any(is_dask_xarray(f) or is_dask_array(f) for f in fields)
+    has_dask = any(is_dask_xarray(f) or is_dask_array(f) for f in aligned_fields)
 
     def _wrap_out(raw_outs: tuple[Any, ...]) -> tuple[Any, ...]:
         if not is_xr:
@@ -1924,33 +1965,67 @@ def _rotate_field_tuple(
         xr = import_xarray()
         return tuple(
             xr.DataArray(r, dims=f.dims, coords=f.coords, name=f.name, attrs=dict(f.attrs))
-            for r, f in zip(raw_outs, fields)
+            for r, f in zip(raw_outs, aligned_fields)
         )
 
     if has_dask:
         import dask.array as da
 
-        raws = [f.data if is_dataarray(f) else f for f in fields]
-        ref = raws[0]
+        raws = [f.data if is_dataarray(f) else f for f in aligned_fields]
         if is_xr and chunks:
-            first_da = fields[0]
+            first_da = aligned_fields[0]
             rechunk_named = {k: v for k, v in chunks.items() if k in first_da.dims}
             if rechunk_named:
                 raws = [
-                    fields[i].chunk(rechunk_named).data if is_dataarray(fields[i]) else raws[i]
-                    for i in range(len(fields))
+                    aligned_fields[i].chunk(rechunk_named).data
+                    if is_dataarray(aligned_fields[i])
+                    else raws[i]
+                    for i in range(len(aligned_fields))
                 ]
-                ref = raws[0]
+        ref = next((r for r in raws if is_dask_array(r)), raws[0])
+        if any(r.shape != ref.shape for r in raws):
+            raise ValueError(f"all fields must have matching shapes, got {[r.shape for r in raws]}")
         dask_inputs = [
             r if is_dask_array(r) else da.from_array(np.asarray(r), chunks=ref.chunks)
             for r in raws
         ]
+        if c_arr.ndim >= 1 and ref.ndim >= c_arr.ndim and ref.shape[-c_arr.ndim :] == c_arr.shape:
+            eff_hndim = c_arr.ndim
+        else:
+            eff_hndim = next(
+                (k for k in range(1, ref.ndim + 1) if math.prod(ref.shape[-k:]) == c_arr.size),
+                c_arr.ndim,
+            )
+        if eff_hndim > 0:
+            horiz_start = max(0, ref.ndim - eff_hndim)
+            rechunk_spec: dict[int, int] = {
+                ax: -1
+                for ax in range(horiz_start, ref.ndim)
+                if any(len(inp.chunks[ax]) > 1 for inp in dask_inputs)
+            }
+            if rechunk_spec:
+                dask_inputs = [inp.rechunk(rechunk_spec) for inp in dask_inputs]
+        ref_chunks = dask_inputs[0].chunks
+        dask_inputs = [
+            inp if inp.chunks == ref_chunks else inp.rechunk(ref_chunks)
+            for inp in dask_inputs
+        ]
+        out_dtype = (
+            np.dtype(np.float32)
+            if all(np.dtype(inp.dtype) == np.float32 for inp in dask_inputs)
+            else np.dtype(np.float64)
+        )
+        dask_inputs = [
+            inp if np.dtype(inp.dtype) == out_dtype else inp.astype(out_dtype)
+            for inp in dask_inputs
+        ]
         stacked = da.stack(dask_inputs, axis=0).rechunk({0: -1})
-        out_dtype = np.dtype(np.float32) if np.dtype(ref.dtype) == np.float32 else np.dtype(np.float64)
 
         def _rot_block(blk: np.ndarray) -> np.ndarray:
+            if blk.size == 0:
+                return np.empty(blk.shape, dtype=out_dtype)
             with scoped_threads(num_threads):
-                res = kernel(*(blk[i] for i in range(len(fields))), c_arr, s_arr, inverse=inverse)
+                res = kernel(*(blk[i] for i in range(len(aligned_fields))), c_arr, s_arr, inverse=inverse)
                 return np.stack([np.asarray(x, dtype=out_dtype) for x in res], axis=0)
 
         mapped = da.map_blocks(
@@ -1960,15 +2035,20 @@ def _rotate_field_tuple(
             chunks=stacked.chunks,
             meta=np.empty((), dtype=out_dtype),
         )
-        return _wrap_out(tuple(mapped[i] for i in range(len(fields))))
+        return _wrap_out(tuple(mapped[i] for i in range(len(aligned_fields))))
 
-    arrs = [np.asarray(f.data if is_dataarray(f) else f) for f in fields]
+    arrs = [np.asarray(f.data if is_dataarray(f) else f) for f in aligned_fields]
     ref_arr = arrs[0]
+    work_dtype = (
+        np.dtype(np.float32)
+        if all(a.dtype == np.float32 for a in arrs)
+        else np.dtype(np.float64)
+    )
+    arrs = [a if a.dtype == work_dtype else np.asarray(a, dtype=work_dtype) for a in arrs]
     horiz_ndim = c_arr.ndim
     if ref_arr.ndim > horiz_ndim and ref_arr.shape[0] > 1:
         n_outer = int(ref_arr.shape[0])
         tail_pts = max(1, int(np.prod(ref_arr.shape[1:])))
-        work_dtype = np.dtype(np.float32) if ref_arr.dtype == np.float32 else np.dtype(np.float64)
         inputs_contig = all(a.flags.c_contiguous and a.dtype == work_dtype for a in arrs)
         eff_k = _resolve_horiz_slab_size(
             n_outer,
