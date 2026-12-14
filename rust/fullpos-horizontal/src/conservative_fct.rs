@@ -3119,6 +3119,13 @@ pub(crate) fn validate_mw_inputs(
                     format!("{nfields} fields"),
                 ));
             }
+            let expected_sp = nfields / *nlev;
+            if *n_sp_fields != 1 && *n_sp_fields != expected_sp {
+                return Err(FullposError::dim_mismatch(
+                    format!("1 or {expected_sp} surface_pressure fields"),
+                    format!("{n_sp_fields} fields"),
+                ));
+            }
         }
     }
     Ok((out_len, per_field_mask))
@@ -3910,5 +3917,131 @@ mod tests {
         .unwrap();
         assert!(out.iter().any(|v| v.is_nan()));
         assert!(out.iter().filter(|v| v.is_finite()).all(|&v| v >= 0.0));
+    }
+
+    #[test]
+    fn test_hybrid_sp_n_sp_fields_validation() {
+        let src = make_ll_grid(8, 16);
+        let tgt = make_ll_grid(8, 16);
+        let n_src = src.npoints();
+        let nlev = 2_usize;
+        let inner_stride = 1_usize;
+        let nfields = 8_usize; // expected_sp = 4
+        let vals = vec![1.5_f64; nfields * n_src];
+        let da = vec![5000.0_f64, 5000.0_f64];
+        let db = vec![0.4_f64, 0.6_f64];
+        let opts = PropertyPreservationOptions::default();
+
+        for bad_sp_fields in [2_usize, 5_usize] {
+            let sp = vec![101325.0_f64; bad_sp_fields * n_src];
+            let err_2nd = crate::conservative_2nd::apply_mass_weighted_conservative_batch(
+                &vals,
+                MassWeightDpInput::HybridSp {
+                    sp: &sp,
+                    n_sp_fields: bad_sp_fields,
+                    da: &da,
+                    db: &db,
+                    nlev,
+                    inner_stride,
+                },
+                nfields,
+                &src,
+                &tgt,
+                1,
+                SlopeLimiter::None,
+                None,
+                MissingValueMode::Renormalize,
+                false,
+                f64::NAN,
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err_2nd, FullposError::DimensionMismatch { .. }),
+                "expected DimensionMismatch for n_sp_fields={bad_sp_fields}, got {err_2nd:?}"
+            );
+
+            let err_fct = apply_mass_weighted_conservative_fct_batch(
+                &vals,
+                MassWeightDpInput::HybridSp {
+                    sp: &sp,
+                    n_sp_fields: bad_sp_fields,
+                    da: &da,
+                    db: &db,
+                    nlev,
+                    inner_stride,
+                },
+                nfields,
+                &src,
+                &tgt,
+                2,
+                SlopeLimiter::None,
+                None,
+                MissingValueMode::Renormalize,
+                false,
+                f64::NAN,
+                false,
+                &opts,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err_fct, FullposError::DimensionMismatch { .. }),
+                "expected DimensionMismatch for n_sp_fields={bad_sp_fields}, got {err_fct:?}"
+            );
+        }
+
+        for good_sp_fields in [1_usize, 4_usize] {
+            let sp = vec![101325.0_f64; good_sp_fields * n_src];
+            let (q_2nd, _) = crate::conservative_2nd::apply_mass_weighted_conservative_batch(
+                &vals,
+                MassWeightDpInput::HybridSp {
+                    sp: &sp,
+                    n_sp_fields: good_sp_fields,
+                    da: &da,
+                    db: &db,
+                    nlev,
+                    inner_stride,
+                },
+                nfields,
+                &src,
+                &tgt,
+                1,
+                SlopeLimiter::None,
+                None,
+                MissingValueMode::Renormalize,
+                false,
+                f64::NAN,
+                false,
+            )
+            .unwrap();
+            assert_eq!(q_2nd.len(), nfields * tgt.npoints());
+            assert!(q_2nd.iter().all(|v| (v - 1.5).abs() < 1e-12));
+
+            let (q_fct, _) = apply_mass_weighted_conservative_fct_batch(
+                &vals,
+                MassWeightDpInput::HybridSp {
+                    sp: &sp,
+                    n_sp_fields: good_sp_fields,
+                    da: &da,
+                    db: &db,
+                    nlev,
+                    inner_stride,
+                },
+                nfields,
+                &src,
+                &tgt,
+                2,
+                SlopeLimiter::None,
+                None,
+                MissingValueMode::Renormalize,
+                false,
+                f64::NAN,
+                false,
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(q_fct.len(), nfields * tgt.npoints());
+            assert!(q_fct.iter().all(|v| (v - 1.5).abs() < 1e-12));
+        }
     }
 }

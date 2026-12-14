@@ -211,6 +211,113 @@ fn validate_outer_batch<T>(values: &[T], n_outer: usize, n_pts: usize, label: &s
     validate_batch_and_mask(label, values.len(), n_pts, n_pts, n_outer, None, true).map(|_| ())
 }
 
+/// Validate contiguous column run slices `(c_start, c_len)` against `nx` and return total width.
+pub fn checked_col_runs_width(runs: &[(usize, usize)], nx: usize, ctx: &str) -> Result<usize> {
+    let mut sum_nx = 0usize;
+    for (idx, &(c_start, c_len)) in runs.iter().enumerate() {
+        let c_end = c_start.checked_add(c_len).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "{ctx} column run[{idx}] ({c_start}, {c_len}) overflows usize"
+            ))
+        })?;
+        if c_end > nx {
+            return Err(FullposError::InvalidArgument(format!(
+                "{ctx} column run[{idx}] [{c_start}, {c_end}) out of bounds for nx={nx}"
+            )));
+        }
+        sum_nx = sum_nx.checked_add(c_len).ok_or_else(|| {
+            FullposError::InvalidArgument(format!("{ctx} column runs total width overflows usize"))
+        })?;
+    }
+    Ok(sum_nx)
+}
+
+fn validate_col_runs(
+    runs: &[(usize, usize)],
+    nx: usize,
+    expected_out_nx: usize,
+    ctx: &str,
+) -> Result<()> {
+    let sum_nx = checked_col_runs_width(runs, nx, ctx)?;
+    if sum_nx != expected_out_nx {
+        return Err(FullposError::InvalidArgument(format!(
+            "{ctx} column runs total width {sum_nx} does not match expected out_nx={expected_out_nx}"
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn checked_2d_out_len(
+    n_outer: usize,
+    out_ny: usize,
+    out_nx: usize,
+    ctx: &str,
+) -> Result<(usize, usize)> {
+    let out_frame_len = out_ny.checked_mul(out_nx).ok_or_else(|| {
+        FullposError::InvalidArgument(format!("{ctx} output frame size overflows usize"))
+    })?;
+    let total_out = n_outer.checked_mul(out_frame_len).ok_or_else(|| {
+        FullposError::InvalidArgument(format!("{ctx} output total size overflows usize"))
+    })?;
+    Ok((out_frame_len, total_out))
+}
+
+fn validate_reduced_gaussian_plan(
+    n_outer: usize,
+    npts_in: usize,
+    plan: &ReducedGaussianCropPlan,
+) -> Result<(usize, bool)> {
+    let out_npts = plan.out_npts;
+    let total_out = n_outer.checked_mul(out_npts).ok_or_else(|| {
+        FullposError::InvalidArgument(
+            "crop_reduced_gaussian_batch output total size overflows usize".to_string(),
+        )
+    })?;
+    let mut sum_count = 0usize;
+    let mut contiguous = true;
+    for (idx, r) in plan.rows.iter().enumerate() {
+        if r.n_ring == 0 || r.k_start >= r.n_ring || r.count > r.n_ring {
+            return Err(FullposError::InvalidArgument(format!(
+                "crop_reduced_gaussian_batch row[{idx}] invalid ring parameters (k_start={}, count={}, n_ring={})",
+                r.k_start, r.count, r.n_ring
+            )));
+        }
+        if r.src_row_offset
+            .checked_add(r.n_ring)
+            .is_none_or(|e| e > npts_in)
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "crop_reduced_gaussian_batch row[{idx}] source range [{}, +{}) out of bounds for npts_in={npts_in}",
+                r.src_row_offset, r.n_ring
+            )));
+        }
+        if r.out_row_offset
+            .checked_add(r.count)
+            .is_none_or(|e| e > out_npts)
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "crop_reduced_gaussian_batch row[{idx}] output range [{}, +{}) out of bounds for out_npts={out_npts}",
+                r.out_row_offset, r.count
+            )));
+        }
+        if r.out_row_offset != sum_count {
+            contiguous = false;
+        }
+        sum_count = sum_count.checked_add(r.count).ok_or_else(|| {
+            FullposError::InvalidArgument(
+                "crop_reduced_gaussian_batch total row count overflows usize".to_string(),
+            )
+        })?;
+        if sum_count > out_npts {
+            return Err(FullposError::InvalidArgument(format!(
+                "crop_reduced_gaussian_batch total row count {sum_count} exceeds out_npts={out_npts}"
+            )));
+        }
+    }
+    Ok((total_out, contiguous))
+}
+
 // ---------------------------------------------------------------------------
 // 1. Regular 2D (LL / F*) Cropping & Longitude Shifting
 // ---------------------------------------------------------------------------
@@ -405,17 +512,38 @@ pub fn crop_regular_2d_batch<T: ZeroAllocFloat>(
     nlon: usize,
     plan: &Regular2DCropPlan,
 ) -> Result<Vec<T>> {
-    validate_outer_batch(values, n_outer, nlat * nlon, "crop_regular_2d_batch")?;
+    let in_frame_len = nlat.checked_mul(nlon).ok_or_else(|| {
+        FullposError::InvalidArgument(
+            "crop_regular_2d_batch input frame size overflows usize".to_string(),
+        )
+    })?;
+    validate_outer_batch(values, n_outer, in_frame_len, "crop_regular_2d_batch")?;
+    for (pos, &r_src) in plan.lat_indices.iter().enumerate() {
+        if r_src >= nlat {
+            return Err(FullposError::InvalidArgument(format!(
+                "crop_regular_2d_batch lat_indices[{pos}] = {r_src} out of bounds for nlat={nlat}"
+            )));
+        }
+    }
+    for (pos, &c_src) in plan.lon_indices.iter().enumerate() {
+        if c_src >= nlon {
+            return Err(FullposError::InvalidArgument(format!(
+                "crop_regular_2d_batch lon_indices[{pos}] = {c_src} out of bounds for nlon={nlon}"
+            )));
+        }
+    }
     let out_nlat = plan.lat_indices.len();
     let out_nlon = plan.lon_indices.len();
-    let out_frame_len = out_nlat * out_nlon;
-    let total_out = n_outer * out_frame_len;
+    if !plan.lon_runs.is_empty() {
+        validate_col_runs(&plan.lon_runs, nlon, out_nlon, "crop_regular_2d_batch")?;
+    }
+    let (out_frame_len, total_out) =
+        checked_2d_out_len(n_outer, out_nlat, out_nlon, "crop_regular_2d_batch")?;
     let mut out = T::vec_zeroed(total_out);
     if total_out == 0 {
         return Ok(out);
     }
 
-    let in_frame_len = nlat * nlon;
     let lat_indices = &plan.lat_indices;
     let lon_runs = &plan.lon_runs;
     let lon_indices = &plan.lon_indices;
@@ -885,8 +1013,8 @@ pub fn crop_reduced_gaussian_batch<T: ZeroAllocFloat>(
     plan: &ReducedGaussianCropPlan,
 ) -> Result<Vec<T>> {
     validate_outer_batch(values, n_outer, npts_in, "crop_reduced_gaussian_batch")?;
+    let (total_out, rows_contiguous) = validate_reduced_gaussian_plan(n_outer, npts_in, plan)?;
     let out_npts = plan.out_npts;
-    let total_out = n_outer * out_npts;
     let mut out = T::vec_zeroed(total_out);
     if total_out == 0 {
         return Ok(out);
@@ -904,7 +1032,7 @@ pub fn crop_reduced_gaussian_batch<T: ZeroAllocFloat>(
                     gather_reduced_row(src_ring, dst_ring, r.k_start, r.count);
                 }
             });
-    } else if should_parallelize(total_out) {
+    } else if rows_contiguous && should_parallelize(total_out) {
         for frame in 0..n_outer {
             let src_frame = &values[frame * npts_in..(frame + 1) * npts_in];
             let mut rest = &mut out[frame * out_npts..(frame + 1) * out_npts];
@@ -1563,17 +1691,42 @@ pub fn crop_2d_bbox_batch<T: ZeroAllocFloat>(
     plan: &Bbox2DCropPlan,
     mask_outside: bool,
 ) -> Result<Vec<T>> {
-    validate_outer_batch(values, n_outer, ny * nx, "crop_2d_bbox_batch")?;
+    let in_frame_len = ny.checked_mul(nx).ok_or_else(|| {
+        FullposError::InvalidArgument(
+            "crop_2d_bbox_batch input frame size overflows usize".to_string(),
+        )
+    })?;
+    validate_outer_batch(values, n_outer, in_frame_len, "crop_2d_bbox_batch")?;
+    if plan.row_start > plan.row_end || plan.row_end > ny {
+        return Err(FullposError::InvalidArgument(format!(
+            "crop_2d_bbox_batch invalid row range [{}, {}) for ny={ny}",
+            plan.row_start, plan.row_end
+        )));
+    }
+    let expected_ny = plan.row_end - plan.row_start;
+    if plan.out_ny != expected_ny {
+        return Err(FullposError::InvalidArgument(format!(
+            "crop_2d_bbox_batch out_ny={} does not match row_end - row_start ({expected_ny})",
+            plan.out_ny
+        )));
+    }
+    validate_col_runs(&plan.col_runs, nx, plan.out_nx, "crop_2d_bbox_batch")?;
+    let (out_frame_len, total_out) =
+        checked_2d_out_len(n_outer, plan.out_ny, plan.out_nx, "crop_2d_bbox_batch")?;
+    if mask_outside && plan.inside_mask.len() != out_frame_len {
+        return Err(FullposError::InvalidArgument(format!(
+            "crop_2d_bbox_batch inside_mask length {} does not match out_ny * out_nx ({out_frame_len})",
+            plan.inside_mask.len()
+        )));
+    }
+
     let out_ny = plan.out_ny;
     let out_nx = plan.out_nx;
-    let out_frame_len = out_ny * out_nx;
-    let total_out = n_outer * out_frame_len;
     let mut out = T::vec_zeroed(total_out);
     if total_out == 0 {
         return Ok(out);
     }
 
-    let in_frame_len = ny * nx;
     let nan_val = T::from_f64(f64::NAN);
     let col_runs = &plan.col_runs;
     let row_start = plan.row_start;
@@ -1737,5 +1890,240 @@ mod tests {
         assert_eq!(plan.col_runs, vec![(7, 1), (0, 2)]);
         let cropped = crop_2d_bbox_batch(&vals, 1, ny, nx, &plan, true).unwrap();
         assert_eq!(cropped, vec![15.0, 8.0, 9.0, 23.0, 16.0, 17.0]);
+    }
+
+    #[test]
+    fn crop_2d_bbox_batch_rejects_malformed_plans() {
+        let ny = 3_usize;
+        let nx = 4_usize;
+        let vals: Vec<f64> = (0..ny * nx).map(|k| k as f64).collect();
+
+        let bad_plans = [
+            // row_start > row_end
+            (
+                Bbox2DCropPlan {
+                    row_start: 2,
+                    row_end: 1,
+                    col_runs: vec![(0, 2)],
+                    out_ny: 0,
+                    out_nx: 2,
+                    inside_mask: vec![],
+                },
+                false,
+            ),
+            // row_end > ny
+            (
+                Bbox2DCropPlan {
+                    row_start: 0,
+                    row_end: 4,
+                    col_runs: vec![(0, 2)],
+                    out_ny: 4,
+                    out_nx: 2,
+                    inside_mask: vec![],
+                },
+                false,
+            ),
+            // out_ny != row_end - row_start
+            (
+                Bbox2DCropPlan {
+                    row_start: 0,
+                    row_end: 2,
+                    col_runs: vec![(0, 2)],
+                    out_ny: 3,
+                    out_nx: 2,
+                    inside_mask: vec![],
+                },
+                false,
+            ),
+            // col_runs c_start + c_len > nx
+            (
+                Bbox2DCropPlan {
+                    row_start: 0,
+                    row_end: 2,
+                    col_runs: vec![(2, 4)],
+                    out_ny: 2,
+                    out_nx: 4,
+                    inside_mask: vec![],
+                },
+                false,
+            ),
+            // col_runs overflow
+            (
+                Bbox2DCropPlan {
+                    row_start: 0,
+                    row_end: 2,
+                    col_runs: vec![(usize::MAX, 2)],
+                    out_ny: 2,
+                    out_nx: 2,
+                    inside_mask: vec![],
+                },
+                false,
+            ),
+            // sum(c_len) != out_nx
+            (
+                Bbox2DCropPlan {
+                    row_start: 0,
+                    row_end: 2,
+                    col_runs: vec![(0, 2)],
+                    out_ny: 2,
+                    out_nx: 3,
+                    inside_mask: vec![],
+                },
+                false,
+            ),
+            // short inside_mask when mask_outside == true
+            (
+                Bbox2DCropPlan {
+                    row_start: 0,
+                    row_end: 2,
+                    col_runs: vec![(0, 2)],
+                    out_ny: 2,
+                    out_nx: 2,
+                    inside_mask: vec![true],
+                },
+                true,
+            ),
+        ];
+
+        for (plan, mask_outside) in bad_plans {
+            let err = crop_2d_bbox_batch(&vals, 1, ny, nx, &plan, mask_outside).unwrap_err();
+            assert!(
+                matches!(err, FullposError::InvalidArgument(_)),
+                "expected InvalidArgument, got {err:?}"
+            );
+        }
+
+        // Valid baseline without mask_outside (empty inside_mask permitted)
+        let ok_plan = Bbox2DCropPlan {
+            row_start: 1,
+            row_end: 3,
+            col_runs: vec![(3, 1), (0, 2)],
+            out_ny: 2,
+            out_nx: 3,
+            inside_mask: vec![],
+        };
+        let out = crop_2d_bbox_batch(&vals, 1, ny, nx, &ok_plan, false).unwrap();
+        assert_eq!(out, vec![7.0, 4.0, 5.0, 11.0, 8.0, 9.0]);
+    }
+
+    #[test]
+    fn crop_regular_and_reduced_reject_malformed_plans() {
+        let reg_vals: Vec<f64> = (0..12).map(|k| k as f64).collect();
+        let bad_reg_plans = [
+            // lat index out of bounds
+            Regular2DCropPlan {
+                lat_indices: vec![0, 3],
+                lon_indices: vec![0, 1],
+                lon_runs: vec![(0, 2)],
+                out_lats: vec![],
+                out_lons: vec![],
+            },
+            // lon index out of bounds (irregular empty lon_runs)
+            Regular2DCropPlan {
+                lat_indices: vec![0, 1],
+                lon_indices: vec![0, 4],
+                lon_runs: vec![],
+                out_lats: vec![],
+                out_lons: vec![],
+            },
+            // lon_runs out of bounds
+            Regular2DCropPlan {
+                lat_indices: vec![0, 1],
+                lon_indices: vec![2, 3],
+                lon_runs: vec![(2, 3)],
+                out_lats: vec![],
+                out_lons: vec![],
+            },
+            // lon_runs sum != lon_indices.len()
+            Regular2DCropPlan {
+                lat_indices: vec![0, 1],
+                lon_indices: vec![0, 1, 2],
+                lon_runs: vec![(0, 2)],
+                out_lats: vec![],
+                out_lons: vec![],
+            },
+        ];
+        for plan in bad_reg_plans {
+            let err = crop_regular_2d_batch(&reg_vals, 1, 3, 4, &plan).unwrap_err();
+            assert!(matches!(err, FullposError::InvalidArgument(_)));
+        }
+
+        let ok_reg = Regular2DCropPlan {
+            lat_indices: vec![1],
+            lon_indices: vec![3, 0],
+            lon_runs: vec![(3, 1), (0, 1)],
+            out_lats: vec![],
+            out_lons: vec![],
+        };
+        assert_eq!(
+            crop_regular_2d_batch(&reg_vals, 1, 3, 4, &ok_reg).unwrap(),
+            vec![7.0, 4.0]
+        );
+
+        let rg_vals: Vec<f64> = (0..10).map(|k| k as f64).collect();
+        let make_row =
+            |src_row_offset, k_start, count, n_ring, out_row_offset| ReducedGaussianCropRow {
+                src_ring_idx: 0,
+                src_row_offset,
+                k_start,
+                count,
+                n_ring,
+                out_row_offset,
+                lat_deg: 0.0,
+                dlon_deg: 10.0,
+                out_lon_first: 0.0,
+            };
+        let bad_rg_plans = [
+            // src_row_offset + n_ring > npts_in
+            ReducedGaussianCropPlan {
+                rows: vec![make_row(6, 0, 2, 5, 0)],
+                pl_out: vec![2],
+                out_npts: 2,
+                west: 0.0,
+            },
+            // out_row_offset + count > out_npts
+            ReducedGaussianCropPlan {
+                rows: vec![make_row(0, 0, 3, 4, 2)],
+                pl_out: vec![3],
+                out_npts: 4,
+                west: 0.0,
+            },
+            // k_start >= n_ring
+            ReducedGaussianCropPlan {
+                rows: vec![make_row(0, 4, 2, 4, 0)],
+                pl_out: vec![2],
+                out_npts: 2,
+                west: 0.0,
+            },
+            // count > n_ring
+            ReducedGaussianCropPlan {
+                rows: vec![make_row(0, 0, 5, 4, 0)],
+                pl_out: vec![5],
+                out_npts: 5,
+                west: 0.0,
+            },
+            // n_ring == 0
+            ReducedGaussianCropPlan {
+                rows: vec![make_row(0, 0, 0, 0, 0)],
+                pl_out: vec![0],
+                out_npts: 0,
+                west: 0.0,
+            },
+        ];
+        for plan in bad_rg_plans {
+            let err = crop_reduced_gaussian_batch(&rg_vals, 1, 10, &plan).unwrap_err();
+            assert!(matches!(err, FullposError::InvalidArgument(_)));
+        }
+
+        let ok_rg = ReducedGaussianCropPlan {
+            rows: vec![make_row(4, 5, 3, 6, 0)],
+            pl_out: vec![3],
+            out_npts: 3,
+            west: 0.0,
+        };
+        assert_eq!(
+            crop_reduced_gaussian_batch(&rg_vals, 1, 10, &ok_rg).unwrap(),
+            vec![9.0, 4.0, 5.0]
+        );
     }
 }

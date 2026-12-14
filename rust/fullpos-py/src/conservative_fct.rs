@@ -301,6 +301,11 @@ fn conservative_mass_weighted_fct_batch<'py>(
         })
         .map_err(error_to_py)?
     } else if let (Some(sp_obj), Some(da_obj), Some(db_obj)) = (sp, da, db) {
+        if nlev == 0 || inner_stride == 0 {
+            return Err(PyValueError::new_err(
+                "hybrid mass-weighted dimensions must be positive",
+            ));
+        }
         let sp_b = borrow_float_nd(py, sp_obj, use_f32, "sp")?;
         let sp_shape = sp_b.shape();
         let n_sp_fields = match *sp_shape {
@@ -312,6 +317,20 @@ fn conservative_mass_weighted_fct_batch<'py>(
                 )));
             }
         };
+        let lev_group = nlev
+            .checked_mul(inner_stride)
+            .ok_or_else(|| PyValueError::new_err("level stride overflows usize"))?;
+        if !nfields.is_multiple_of(lev_group) {
+            return Err(PyValueError::new_err(format!(
+                "dimension mismatch: expected multiple of {lev_group} fields, got {nfields} fields"
+            )));
+        }
+        let expected_sp = nfields / nlev;
+        if n_sp_fields != 1 && n_sp_fields != expected_sp {
+            return Err(PyValueError::new_err(format!(
+                "dimension mismatch: expected 1 or {expected_sp} surface_pressure fields, got {n_sp_fields} fields"
+            )));
+        }
         let da_b = borrow_nd_c_min_ndim::<f64>(py, da_obj, "float64", 1, "da")?;
         if da_b.shape().len() != 1 {
             return Err(PyValueError::new_err("da must be 1D float64"));
