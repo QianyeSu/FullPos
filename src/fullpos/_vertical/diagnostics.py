@@ -19,6 +19,7 @@ from ..grids import (
 )
 from ..metadata import append_history, resolve_source_grid
 from ..native import add_native_runtime_dir, get_native_module, load_native_fn
+from ._common import pressure_to_pa_da
 from ._hybrid import (
     _find_hybrid_dim,
     _hybrid_aux_var_names,
@@ -44,6 +45,7 @@ from ._stream_dispatch import (
     slice_aligned,
     unflatten_output_columns,
     validate_hybrid_data_array,
+    validate_matching_field,
     validate_same_coords,
 )
 from .constants import (
@@ -141,13 +143,14 @@ def _validate_matching_field(
     chunks: Any = None,
 ) -> None:
     """Validate that ``field`` is a DataArray matching ``reference`` dims, shape, and coords."""
-    if not is_dataarray(field):
-        raise TypeError(f"{name} must be an xarray.DataArray")
-    if validate_hybrid:
-        validate_hybrid_data_array(field, chunks=chunks, variable_name=name)
-    if field.dims != reference.dims or field.shape != reference.shape:
-        raise ValueError(f"{name} must have the same dimensions and shape as {ref_label}")
-    validate_same_coords(reference, field)
+    validate_matching_field(
+        field,
+        reference,
+        name=name,
+        ref_label=ref_label,
+        validate_hybrid=validate_hybrid,
+        chunks=chunks,
+    )
 
 
 def _extract_1d_coords(template: xr.DataArray) -> dict[str, Any]:
@@ -1309,7 +1312,11 @@ def diagnose_relative_humidity(
                 if pressure.dims == temperature.dims and pressure.shape == temperature.shape:
                     vert_dim = hybrid_dim or pressure_dim or str(temperature.dims[0])
                     out_values = _run_rh_slabbed(
-                        temperature, specific_humidity, vert_dim=vert_dim, p_nd=pressure, **rh_kw
+                        temperature,
+                        specific_humidity,
+                        vert_dim=vert_dim,
+                        p_nd=pressure_to_pa_da(pressure, dim_name=vert_dim),
+                        **rh_kw,
                     )
                 elif pressure.ndim == 1 and pressure.dims[0] in temperature.dims:
                     vert_dim = str(pressure.dims[0])

@@ -31,6 +31,7 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
+from ._common import pressure_coord_in_pa
 from ._hybrid import (
     _HYBRID_DIM_CANDIDATES,
     _find_hybrid_dim,
@@ -62,9 +63,6 @@ _HEIGHT_DIM_CANDIDATES: tuple[str, ...] = (
     "z",
     "level",
     "lev",
-)
-_HPA_UNITS: frozenset[str] = frozenset(
-    {"hpa", "mb", "millibar", "millibars", "hectopascal", "hectopascals"}
 )
 
 
@@ -785,15 +783,6 @@ def detect_vertical_dim(
     )
 
 
-def pressure_coord_in_pa(coord: xr.DataArray, dim_name: str) -> np.ndarray:
-    """Extract 1-D pressure values in Pa (auto-converting hPa/mb coordinates)."""
-    vals = np.asarray(coord.values, dtype=np.float64).reshape(-1)
-    units = str(getattr(coord, "attrs", {}).get("units", "")).strip().lower()
-    if dim_name == "isobaricInhPa" or units in _HPA_UNITS:
-        vals = vals * 100.0
-    return np.ascontiguousarray(vals, dtype=np.float64)
-
-
 def flatten_hybrid_columns(
     obj: xr.DataArray,
     hybrid_dim: str,
@@ -861,6 +850,25 @@ def validate_same_coords(a: xr.DataArray, b: xr.DataArray, *, label: str = "u an
                 continue
             if not np.array_equal(av, bv):
                 raise ValueError(f"{label} coordinate {dim!r} must match")
+
+
+def validate_matching_field(
+    field: Any,
+    reference: xr.DataArray,
+    *,
+    name: str,
+    ref_label: str,
+    validate_hybrid: bool = False,
+    chunks: Any = None,
+) -> None:
+    """Validate that ``field`` is a DataArray matching ``reference`` dims, shape, and coords."""
+    if not is_dataarray(field):
+        raise TypeError(f"{name} must be an xarray.DataArray")
+    if validate_hybrid:
+        validate_hybrid_data_array(field, chunks=chunks, variable_name=name)
+    if field.dims != reference.dims or field.shape != reference.shape:
+        raise ValueError(f"{name} must match {ref_label} dimensions and shape")
+    validate_same_coords(reference, field, label=f"{ref_label} and {name}")
 
 
 def is_temperature_name(name: str, obj: xr.DataArray) -> bool:
@@ -1832,6 +1840,7 @@ __all__ = [
     "unflatten_strided_output",
     "validate_hybrid_data_array",
     "validate_hybrid_target_request",
+    "validate_matching_field",
     "validate_same_coords",
     "view_da_strided_3d",
     "view_nd_strided_3d",

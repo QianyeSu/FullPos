@@ -23,6 +23,7 @@ from ..grids import (
 )
 from ..metadata import append_history, clear_grid_grib_attrs
 from ..native import add_native_runtime_dir
+from ._common import normalize_surface_pressure_to_pa, pressure_unit_scale_to_pa
 from ._hybrid import (
     _HYBRID_DIM_CANDIDATES,
     _dataset_has_hybrid_coeffs,
@@ -32,7 +33,6 @@ from ._hybrid import (
     _is_cf_hybrid_coord,
     _is_lnsp_dataarray,
     _parse_hybrid_coeffs,
-    _pressure_unit_scale_to_pa,
     _resolve_hybrid_coeffs_from_context,
 )
 from .column_integral import (
@@ -566,13 +566,22 @@ def _align_sp_array(
             arr = sub_obj.transpose(*horiz_dims).values
         elif set(sp_dims) == set(expected_sp_order):
             arr = sub_obj.transpose(*expected_sp_order).values
+        elif set(horiz_dims).issubset(sp_dims) and set(sp_dims).issubset(expected_sp_order):
+            ordered = tuple(d for d in expected_sp_order if d in sp_dims)
+            arr_ordered = sub_obj.transpose(*ordered).values
+            horiz_shape = tuple(sub_obj.sizes[d] for d in horiz_dims)
+            expand_shape = tuple(
+                batch_shape[i] if batch_dims[i] in sp_dims else 1 for i in range(len(batch_dims))
+            ) + horiz_shape
+            arr = np.broadcast_to(arr_ordered.reshape(expand_shape), batch_shape + horiz_shape)
         else:
             arr = sub_obj.values
         sp_vals = np.exp(arr) if is_lnsp else np.asarray(arr)
         if not is_lnsp:
-            scale = _pressure_unit_scale_to_pa(getattr(sp_obj, "attrs", {}).get("units"))
+            scale = pressure_unit_scale_to_pa(getattr(sp_obj, "attrs", {}).get("units"))
             if scale is not None and scale != 1.0:
-                sp_vals = sp_vals * scale
+                scale_dt = np.float32 if sp_vals.dtype == np.float32 else np.float64
+                sp_vals = sp_vals * np.asarray(scale, dtype=scale_dt)
         if len(batch_dims) > 1 and sp_vals.ndim > len(horiz_dims):
             sp_vals = sp_vals.reshape((_prod(batch_shape),) + sp_vals.shape[len(batch_dims) :])
     assert sp_vals is not None
@@ -1713,8 +1722,12 @@ def _interpolate_3d_points_impl(
             assert sp_info is not None
             sp_raw_v = sp_info[0]
             if sp_raw_v is None:
-                raw_da = sp_info[2].values
-                sp_raw_v = np.exp(raw_da) if sp_info[3] else np.asarray(raw_da)
+                sp_norm = normalize_surface_pressure_to_pa(
+                    sp_info[2],
+                    allow_lnsp=bool(sp_info[3]),
+                    update_attrs=False,
+                )
+                sp_raw_v = np.asarray(sp_norm.values if is_dataarray(sp_norm) else sp_norm)
             sp_vals = _apply_lon_slice_if_needed(sp_raw_v, flip_lon, drop_seam)
             fn = _native_sl3d("sl3d_interpolate_hybrid")
             raw = _eval_query_chunks_single(
@@ -2741,7 +2754,8 @@ def sample_trajectories(
                     return buf
                 return empty_res
             sp_obj = sp if sp is not None else surface_pressure
-            sp_arr = None if sp_obj is None else np.asarray(sp_obj)
+            sp_norm = None if sp_obj is None else normalize_surface_pressure_to_pa(sp_obj, update_attrs=False)
+            sp_arr = None if sp_norm is None else np.asarray(sp_norm.values if is_dataarray(sp_norm) else sp_norm)
             sp_time_varying = sp_arr is not None and sp_arr.ndim == arr.ndim - 1 and sp_arr.shape[0] == n_time
             slices = []
             for t in range(n_time):

@@ -10,6 +10,7 @@ from .._xarray_compat import import_xarray, is_dataarray
 from ..grids import GaussianGrid
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
+from ._common import pressure_to_pa_da
 from ._hybrid import (
     _coefficients_from_source,
     _find_hybrid_dim,
@@ -24,6 +25,7 @@ from ._stream_dispatch import (
     resolve_surface_pressure,
     slice_aligned,
     validate_hybrid_data_array,
+    validate_matching_field,
     validate_same_coords,
     view_da_strided_3d,
 )
@@ -106,23 +108,7 @@ def _resolve_checked_hybrid_coefficients(
     return ak, bk
 
 
-def _validate_matching_field(
-    field: Any,
-    reference: xr.DataArray,
-    *,
-    name: str,
-    ref_label: str,
-    validate_hybrid: bool = False,
-    chunks: Any = None,
-) -> None:
-    """Validate that ``field`` is a DataArray matching ``reference`` dims, shape, and coords."""
-    if not is_dataarray(field):
-        raise TypeError(f"{name} must be an xarray.DataArray")
-    if validate_hybrid:
-        validate_hybrid_data_array(field, chunks=chunks, variable_name=name)
-    if field.dims != reference.dims or field.shape != reference.shape:
-        raise ValueError(f"{name} must match {ref_label} dimensions and shape")
-    validate_same_coords(reference, field)
+_validate_matching_field = validate_matching_field
 
 
 def _validate_chunks_for_dims(chunks: Any, dims: tuple[Any, ...], label: str) -> None:
@@ -305,7 +291,14 @@ def _resolve_vertical_axis_and_pressure(
         if is_dataarray(pressure):
             if pressure.dims == reference.dims and pressure.shape == reference.shape:
                 vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
-                return ("pressure_nd", vert_dim, pressure, None, None, None)
+                return (
+                    "pressure_nd",
+                    vert_dim,
+                    pressure_to_pa_da(pressure, dim_name=vert_dim),
+                    None,
+                    None,
+                    None,
+                )
             if pressure.ndim == 1 and pressure.dims[0] in reference.dims:
                 vert_dim = str(pressure.dims[0])
                 return ("pressure_1d", vert_dim, pressure_coord_in_pa(pressure, vert_dim), None, None, None)
@@ -679,6 +672,15 @@ def _diagnose_pv_tropopause(
         validate_hybrid=True,
         chunks=chunks,
     )
+    if specific_humidity is not None:
+        _validate_matching_field(
+            specific_humidity,
+            temperature,
+            name="specific_humidity",
+            ref_label="temperature",
+            validate_hybrid=True,
+            chunks=chunks,
+        )
     if pv_threshold <= 0.0 or not np.isfinite(pv_threshold):
         raise ValueError(f"pv_threshold must be positive and finite, got {pv_threshold}")
 
@@ -1243,6 +1245,8 @@ def diagnose_cape_cin(
             and float(gcapemin) == 1.0
             and float(gcinmax) == 0.0
             and float(gmiscinv) == 0.0
+            and bool(lneige)
+            and not bool(ladae)
             and should_stream
         )
         if not use_streaming_acc:
@@ -1473,6 +1477,7 @@ def diagnose_srh(
         _validate_matching_field(geopotential, u, name="geopotential", ref_label="u/v")
         if pressure is not None:
             _validate_matching_field(pressure, u, name="pressure", ref_label="u/v")
+            pressure = pressure_to_pa_da(pressure)
         if delp_neg is not None:
             _validate_matching_field(delp_neg, u, name="delp_neg", ref_label="u/v")
         vert_dim = hybrid_dim or next((d for d in _PRESSURE_DIM_NAMES if d in u.dims), None) or str(u.dims[0])
@@ -1840,7 +1845,12 @@ def cap_saturation_humidity(
     """
     tc = coerce_constants(constants)
     if is_dataarray(temperature) and is_dataarray(specific_humidity):
-        validate_same_coords(temperature, specific_humidity)
+        _validate_matching_field(
+            specific_humidity,
+            temperature,
+            name="specific_humidity",
+            ref_label="temperature",
+        )
         mode, vert_dim, p_spec, ak, bk, ps = _resolve_vertical_axis_and_pressure(
             temperature,
             pressure=pressure,
@@ -1999,14 +2009,43 @@ def pressure_pp2dint(
             )
 
         # Per-column target_pressures
-        tgt_da = target_pressures if is_dataarray(target_pressures) else xr_mod.DataArray(
-            np.asarray(target_pressures, dtype=np.float64),
-            dims=tuple(str(d) for d in values.dims if d != vert_dim) + ("target_level",),
-        )
-        tgt_vert_dim = str(next((d for d in tgt_da.dims if d not in values.dims), tgt_da.dims[-1]))
-        nout = tgt_da.sizes[tgt_vert_dim]
         lead_dims = [str(d) for d in values.dims if d != vert_dim]
-        out_dims = tuple(lead_dims) + (tgt_vert_dim,)
+        if is_dataarray(target_pressures):
+            tgt_da = target_pressures
+            extra_dims = [str(d) for d in tgt_da.dims if str(d) not in lead_dims]
+            if len(extra_dims) != 1:
+                raise ValueError(
+                    "target_pressures must share all non-vertical dimensions with values "
+                    "plus exactly one target vertical dimension"
+                )
+            tgt_vert_dim = extra_dims[0]
+            expected_tgt_dims = tuple(lead_dims) + (tgt_vert_dim,)
+            if set(str(d) for d in tgt_da.dims) != set(expected_tgt_dims):
+                raise ValueError(
+                    f"target_pressures dimensions {tgt_da.dims} must match {expected_tgt_dims}"
+                )
+            for d in lead_dims:
+                if tgt_da.sizes[d] != values.sizes[d]:
+                    raise ValueError(
+                        f"target_pressures dimension {d!r} has size {tgt_da.sizes[d]}, expected {values.sizes[d]}"
+                    )
+            validate_same_coords(
+                values.isel({vert_dim: 0}, drop=True),
+                tgt_da.isel({tgt_vert_dim: 0}, drop=True),
+                label="values and target_pressures",
+            )
+            if tuple(str(d) for d in tgt_da.dims) != expected_tgt_dims:
+                tgt_da = tgt_da.transpose(*expected_tgt_dims)
+            tgt_da = pressure_to_pa_da(tgt_da, dim_name=tgt_vert_dim)
+        else:
+            tgt_vert_dim = "target_level"
+            expected_tgt_dims = tuple(lead_dims) + (tgt_vert_dim,)
+            tgt_da = xr_mod.DataArray(
+                np.asarray(target_pressures, dtype=np.float64),
+                dims=expected_tgt_dims,
+            )
+        nout = tgt_da.sizes[tgt_vert_dim]
+        out_dims = expected_tgt_dims
         out_shape = tuple(values.sizes[d] for d in lead_dims) + (nout,)
         selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=chunks))
         single_chunk = len(selections) == 1
@@ -2096,7 +2135,7 @@ def gpept(
     if is_dataarray(temperature):
         xr_mod = import_xarray()
         if theta is not None and is_dataarray(theta):
-            validate_same_coords(temperature, theta)
+            _validate_matching_field(theta, temperature, name="theta", ref_label="temperature")
         mode, vert_dim, p_spec, ak, bk, ps = _resolve_vertical_axis_and_pressure(
             temperature,
             pressure=pressure,
@@ -2198,9 +2237,14 @@ def gpiet(
     tc = coerce_constants(constants)
     if is_dataarray(temperature) and is_dataarray(specific_humidity):
         xr_mod = import_xarray()
-        validate_same_coords(temperature, specific_humidity)
+        _validate_matching_field(
+            specific_humidity,
+            temperature,
+            name="specific_humidity",
+            ref_label="temperature",
+        )
         if cp is not None and is_dataarray(cp):
-            validate_same_coords(temperature, cp)
+            _validate_matching_field(cp, temperature, name="cp", ref_label="temperature")
         mode, vert_dim, p_spec, ak, bk, ps = _resolve_vertical_axis_and_pressure(
             temperature,
             pressure=pressure,
@@ -2304,7 +2348,12 @@ def ctvtot(
     tc = coerce_constants(constants)
     fn = _native_vertical_fn("ctvtot")
     if is_dataarray(temperature) and is_dataarray(specific_humidity):
-        validate_same_coords(temperature, specific_humidity)
+        _validate_matching_field(
+            specific_humidity,
+            temperature,
+            name="specific_humidity",
+            ref_label="temperature",
+        )
         out_dtype = (
             np.dtype(np.float32)
             if temperature.dtype == np.float32 and specific_humidity.dtype == np.float32
