@@ -24,6 +24,11 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
+from ._common import (
+    normalize_surface_pressure_to_pa,
+    pressure_to_pa_da,
+    pressure_to_pa_obj,
+)
 from ._hybrid import (
     _HYBRID_DIM_NAMES,
     _coefficients_from_grib_pv as _coefficients_from_grib_pv,
@@ -59,7 +64,6 @@ if TYPE_CHECKING:
 _PRESSURE_DIM_NAMES = frozenset(
     {"pressure", "plev", "isobaricInPa", "isobaricInhPa"}
 )
-_HPA_UNITS = frozenset({"hpa", "mb", "millibar", "millibars", "hectopascal", "hectopascals"})
 _STALE_VERTICAL_ATTRS = frozenset(
     {
         "GRIB_pv",
@@ -109,6 +113,14 @@ def _prepare_surface_field(
 ) -> np.ndarray | float | None:
     if val is None:
         return None
+    if is_dataarray(val):
+        if name in ("surface_pressure", "p_top", "p_bottom"):
+            val = normalize_surface_pressure_to_pa(
+                val,
+                allow_lnsp=(name == "surface_pressure"),
+                update_attrs=True,
+            )
+        val = val.values
     if np.ndim(val) == 0:
         if name == "surface_pressure":
             return np.full((ncol,), float(val), dtype=np.float64)
@@ -134,6 +146,8 @@ def _prepare_pressure(
     expected_n: int,
     name: str,
 ) -> np.ndarray:
+    if is_dataarray(p):
+        p = pressure_to_pa_obj(p, dim_name=str(p.dims[0]) if p.ndim == 1 else None)
     arr = np.asarray(p)
     p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     other_shape = outer_shape + inner_shape
@@ -264,8 +278,10 @@ def _normalize_da_surface_field(
             )
         return xr_mod.DataArray(arr, dims=other_dims)
 
-    if name == "surface_pressure":
-        val = _normalize_surface_pressure(val, allow_lnsp=allow_lnsp)
+    if name in ("surface_pressure", "p_top", "p_bottom"):
+        val = _normalize_surface_pressure(
+            val, allow_lnsp=(allow_lnsp and name == "surface_pressure"), update_attrs=True
+        )
     elif allow_lnsp and _is_lnsp_dataarray(val):
         val = xr_mod.apply_ufunc(np.exp, val, dask="allowed")
         val.name = "sp"
@@ -370,11 +386,7 @@ def _align_da_pressure(
         return False, xr_mod.DataArray(arr, dims=p_dims), p_vdim
 
     if p_obj.ndim == 1:
-        vdim_p = p_obj.dims[0]
-        arr = np.asarray(p_obj.values)
-        units = str(p_obj.attrs.get("units", "")).strip().lower()
-        if vdim_p == "isobaricInhPa" or units in _HPA_UNITS:
-            arr = arr.astype(np.float64) * 100.0
+        arr = pressure_to_pa_obj(p_obj, dim_name=str(p_obj.dims[0]))
         p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
         if arr.size != expected_n:
             raise ValueError(f"{name} length {arr.size} must equal {expected_n}")
@@ -403,9 +415,7 @@ def _align_da_pressure(
         )
     desired_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
     aligned = p_obj if p_obj.dims == desired_dims else p_obj.transpose(*desired_dims)
-    units = str(aligned.attrs.get("units", "")).strip().lower()
-    if units in _HPA_UNITS:
-        aligned = aligned * 100.0
+    aligned = pressure_to_pa_da(aligned, dim_name=p_vdim, update_attrs=True)
     return False, aligned, p_vdim
 
 
@@ -1131,6 +1141,7 @@ def _create_column_acc(
         "skipna": bool(skipna),
         "has_q": bool(has_q),
         "has_ke": bool(has_ke),
+        "vertical_axis": 1,
     }
     if coord_mode == "hybrid":
         return StreamingColumnIntegralAccumulator.hybrid(mode, ak, bk, ps_arg, **common_kw)

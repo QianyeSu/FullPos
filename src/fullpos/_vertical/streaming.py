@@ -39,6 +39,11 @@ from .._resource_budget import (
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..native import add_native_runtime_dir
+from ._common import (
+    normalize_surface_pressure_to_pa,
+    pressure_coord_in_pa,
+    pressure_to_pa_obj,
+)
 from .constants import ThermodynamicConstantsLike, coerce_constants
 
 _NATIVE_CACHE: dict[str, Any] = {}
@@ -80,6 +85,64 @@ def _flatten_surface(
     return flat, dims, coords, shape
 
 
+def _flatten_opt_pressure_bound(val: Any) -> Any:
+    if val is None:
+        return None
+    norm = normalize_surface_pressure_to_pa(val, allow_lnsp=False, update_attrs=True)
+    if is_dataarray(norm) and norm.ndim == 0:
+        return float(norm.values)
+    if np.isscalar(norm):
+        return norm
+    return _flatten_surface(norm)[0]
+
+
+def _resolve_vertical_axis(
+    chunk: Any,
+    ncol: int,
+    expected_levels: int,
+    vertical_axis: int | None = None,
+    *,
+    secondary: Any = None,
+    secondary_levels: int | None = None,
+) -> int:
+    """Resolve the vertical axis index for a chunk, disambiguating square shapes via paired coord arrays."""
+    raw = _as_array(chunk)
+    if vertical_axis is not None:
+        norm_ax = vertical_axis + raw.ndim if vertical_axis < 0 else vertical_axis
+        if raw.ndim < 2 or norm_ax < 0 or norm_ax >= raw.ndim or raw.shape[norm_ax] != expected_levels:
+            raise ValueError(
+                f"chunk shape {raw.shape} at axis {norm_ax} does not match expected levels {expected_levels}"
+            )
+        return norm_ax
+
+    if secondary is not None and secondary_levels is not None and secondary_levels != expected_levels:
+        sec = _as_array(secondary)
+        if sec.ndim == raw.ndim and raw.ndim >= 2:
+            sec_matches = [
+                ax
+                for ax, sz in enumerate(sec.shape)
+                if sz == secondary_levels and raw.shape[ax] == expected_levels
+            ]
+            if len(sec_matches) == 1:
+                return sec_matches[0]
+
+    if raw.ndim == 2 and raw.shape == (ncol, expected_levels):
+        return 1
+    if raw.ndim == 3 and raw.shape[1] == expected_levels and (raw.shape[0] * raw.shape[2]) == ncol:
+        return 1
+    if raw.ndim == 2 and raw.shape == (expected_levels, ncol):
+        return 0
+
+    matches = [ax for ax, sz in enumerate(raw.shape) if sz == expected_levels]
+    if len(matches) == 1:
+        return matches[0]
+    if raw.ndim >= 2:
+        return 0 if raw.shape[0] == expected_levels else 1
+    raise ValueError(
+        f"chunk shape {raw.shape} cannot be aligned to ncol={ncol}, levels={expected_levels}"
+    )
+
+
 def _reshape_chunk_Preserve_dtype(
     chunk: Any,
     ncol: int,
@@ -91,27 +154,13 @@ def _reshape_chunk_Preserve_dtype(
     while strictly preserving ``float32`` / ``float64`` native dtype."""
     raw = _as_array(chunk)
     work_dtype = np.dtype(np.float32) if raw.dtype == np.float32 else np.dtype(np.float64)
-    if raw.ndim == 2 and raw.shape == (ncol, expected_levels):
-        return raw if (raw.dtype == work_dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=work_dtype)
-    if raw.ndim == 3 and raw.shape[1] == expected_levels and (raw.shape[0] * raw.shape[2]) == ncol:
-        return raw if (raw.dtype == work_dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=work_dtype)
+    norm_ax = _resolve_vertical_axis(raw, ncol, expected_levels, vertical_axis)
+    if norm_ax == 1:
+        if raw.ndim == 2 and raw.shape == (ncol, expected_levels):
+            return raw if (raw.dtype == work_dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=work_dtype)
+        if raw.ndim == 3 and raw.shape[1] == expected_levels and (raw.shape[0] * raw.shape[2]) == ncol:
+            return raw if (raw.dtype == work_dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=work_dtype)
 
-    if vertical_axis is None:
-        if raw.ndim == 2 and raw.shape == (expected_levels, ncol):
-            vertical_axis = 0
-        else:
-            # Find matching axis if unique
-            matches = [ax for ax, sz in enumerate(raw.shape) if sz == expected_levels]
-            if len(matches) == 1:
-                vertical_axis = matches[0]
-            elif raw.ndim >= 2:
-                vertical_axis = 0 if raw.shape[0] == expected_levels else 1
-            else:
-                raise ValueError(
-                    f"chunk shape {raw.shape} cannot be aligned to ncol={ncol}, levels={expected_levels}"
-                )
-
-    norm_ax = vertical_axis + raw.ndim if vertical_axis < 0 else vertical_axis
     if raw.ndim < 2 or raw.shape[norm_ax] != expected_levels:
         raise ValueError(
             f"chunk shape {raw.shape} at axis {norm_ax} does not match expected levels {expected_levels}"
@@ -326,6 +375,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         spatial_coords: dict[str, Any] | None = None,
         mode: str = "generic",
         vertical_axis: int | None = None,
+        p_level_offset: int = 0,
     ) -> None:
         self._rs = rs_obj
         self._spatial_shape = spatial_shape
@@ -333,6 +383,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         self._spatial_coords = spatial_coords
         self._mode = mode
         self._vertical_axis = vertical_axis
+        self._p_level_offset = p_level_offset
 
     @classmethod
     def hybrid(
@@ -382,14 +433,11 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         vertical_axis : int, optional
             Explicit vertical axis index when chunk arrays are not ``(ncol, k)`` or ``(o, k, i)``.
         """
-        ps_flat, dims, coords, shape = _flatten_surface(ps)
+        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+        ps_flat, dims, coords, shape = _flatten_surface(ps_norm)
         phis_flat, _, _, _ = _flatten_surface(phis)
-        pt_arg = _flatten_surface(p_top)[0] if p_top is not None and not np.isscalar(p_top) else p_top
-        pb_arg = (
-            _flatten_surface(p_bottom)[0]
-            if p_bottom is not None and not np.isscalar(p_bottom)
-            else p_bottom
-        )
+        pt_arg = _flatten_opt_pressure_bound(p_top)
+        pb_arg = _flatten_opt_pressure_bound(p_bottom)
         rs_obj = _native_sym("StreamingColumnIntegralAccumulator").hybrid(
             mode,
             np.ascontiguousarray(_as_array(ak), dtype=np.float64),
@@ -432,10 +480,15 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         skipna: bool = False,
         has_q: bool = True,
         has_ke: bool = False,
+        vertical_axis: int | None = None,
+        p_level_offset: int = 0,
         **extra_rs_kw: Any,
     ) -> StreamingColumnIntegralAccumulator:
-        ps_flat, dims, coords, shape = _flatten_surface(ps)
+        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+        ps_flat, dims, coords, shape = _flatten_surface(ps_norm)
         phis_flat, _, _, _ = _flatten_surface(phis)
+        pt_arg = _flatten_opt_pressure_bound(p_top)
+        pb_arg = _flatten_opt_pressure_bound(p_bottom)
         rs_fn = getattr(_native_sym("StreamingColumnIntegralAccumulator"), rs_method)
         rs_obj = rs_fn(
             mode,
@@ -443,8 +496,8 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
             coord_arg,
             ps=ps_flat if ps is not None else None,
             phis=phis_flat if phis is not None else None,
-            p_top=p_top,
-            p_bottom=p_bottom,
+            p_top=pt_arg,
+            p_bottom=pb_arg,
             constants=_coerce_const_dict(constants),
             input_itemsize=int(input_itemsize),
             divide_by_g=bool(divide_by_g),
@@ -453,7 +506,15 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
             has_ke=bool(has_ke),
             **extra_rs_kw,
         )
-        return cls(rs_obj, spatial_shape=shape, spatial_dims=dims, spatial_coords=coords, mode=mode)
+        return cls(
+            rs_obj,
+            spatial_shape=shape,
+            spatial_dims=dims,
+            spatial_coords=coords,
+            mode=mode,
+            vertical_axis=vertical_axis,
+            p_level_offset=p_level_offset,
+        )
 
     @classmethod
     def half_pressure_1d(
@@ -472,13 +533,19 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         skipna: bool = False,
         has_q: bool = True,
         has_ke: bool = False,
+        vertical_axis: int | None = None,
     ) -> StreamingColumnIntegralAccumulator:
         """Build a column-integral accumulator from time-invariant 1D half-level pressures ``p_half_1d`` (length ``nlev + 1``)."""
+        p_arg = (
+            pressure_coord_in_pa(p_half_1d, str(p_half_1d.dims[0]) if p_half_1d.ndim == 1 else None)
+            if is_dataarray(p_half_1d)
+            else np.ascontiguousarray(_as_array(p_half_1d), dtype=np.float64)
+        )
         return cls._create_pressure(
             "half_pressure_1d",
             mode,
             ncol,
-            np.ascontiguousarray(_as_array(p_half_1d), dtype=np.float64),
+            p_arg,
             ps=ps,
             phis=phis,
             p_top=p_top,
@@ -489,6 +556,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
             skipna=skipna,
             has_q=has_q,
             has_ke=has_ke,
+            vertical_axis=vertical_axis,
         )
 
     @classmethod
@@ -509,6 +577,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         skipna: bool = False,
         has_q: bool = True,
         has_ke: bool = False,
+        vertical_axis: int | None = None,
     ) -> StreamingColumnIntegralAccumulator:
         """Build an accumulator expecting ``(cl + 1)`` half-level pressure chunks via ``p_chunk`` in ``update*``."""
         return cls._create_pressure(
@@ -527,6 +596,8 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
             skipna=skipna,
             has_q=has_q,
             has_ke=has_ke,
+            vertical_axis=vertical_axis,
+            p_level_offset=1,
         )
 
     @classmethod
@@ -546,13 +617,19 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         skipna: bool = False,
         has_q: bool = True,
         has_ke: bool = False,
+        vertical_axis: int | None = None,
     ) -> StreamingColumnIntegralAccumulator:
         """Build an accumulator from 1D full-level pressures ``p_full_1d`` (length ``nlev``), inferring half-level interfaces at midpoints."""
+        p_arg = (
+            pressure_coord_in_pa(p_full_1d, str(p_full_1d.dims[0]) if p_full_1d.ndim == 1 else None)
+            if is_dataarray(p_full_1d)
+            else np.ascontiguousarray(_as_array(p_full_1d), dtype=np.float64)
+        )
         return cls._create_pressure(
             "full_pressure_1d",
             mode,
             ncol,
-            np.ascontiguousarray(_as_array(p_full_1d), dtype=np.float64),
+            p_arg,
             ps=ps,
             phis=phis,
             p_top=p_top,
@@ -563,6 +640,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
             skipna=skipna,
             has_q=has_q,
             has_ke=has_ke,
+            vertical_axis=vertical_axis,
         )
 
     @classmethod
@@ -583,6 +661,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         skipna: bool = False,
         has_q: bool = True,
         has_ke: bool = False,
+        vertical_axis: int | None = None,
     ) -> StreamingColumnIntegralAccumulator:
         """Build an accumulator accepting chunked full-level pressures ``p_chunk`` streamed in ``direction`` (``"bottom_up"`` or ``"top_down"``) across chunk seams."""
         return cls._create_pressure(
@@ -601,6 +680,8 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
             skipna=skipna,
             has_q=has_q,
             has_ke=has_ke,
+            vertical_axis=vertical_axis,
+            p_level_offset=0,
         )
 
     @property
@@ -611,13 +692,28 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
     def is_complete(self) -> bool:
         return bool(self._rs.is_complete)
 
-    def _norm_p(self, p_chunk: Any) -> Any:
+    def _norm_p(
+        self,
+        p_chunk: Any,
+        *,
+        expected_levels: int | None = None,
+        vertical_axis: int | None = None,
+    ) -> Any:
         if p_chunk is None:
             return None
         arr = _as_array(p_chunk)
         if arr.ndim == 1:
             return arr
-        return _reshape_chunk_Preserve_dtype(arr, self.ncol, arr.shape[self._vertical_axis] if self._vertical_axis is not None else arr.shape[1] if arr.ndim == 3 else arr.shape[1], vertical_axis=self._vertical_axis)
+        eff_ax = self._vertical_axis if vertical_axis is None else vertical_axis
+        if expected_levels is None:
+            if eff_ax is not None:
+                norm_ax = eff_ax + arr.ndim if eff_ax < 0 else eff_ax
+                expected_levels = arr.shape[norm_ax]
+            elif arr.ndim == 2 and arr.shape[1] == self.ncol:
+                expected_levels = arr.shape[0]
+            else:
+                expected_levels = arr.shape[1] if arr.ndim >= 2 else arr.shape[0]
+        return _reshape_chunk_Preserve_dtype(arr, self.ncol, expected_levels, vertical_axis=eff_ax)
 
     def update_scalar(
         self,
@@ -629,8 +725,18 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
     ) -> None:
         """Accumulate a scalar chunk ``values`` over ``[k_start, k_stop)`` (``generic``/``tcwv`` modes), preserving native ``float32``/``float64`` dtype."""
         cl = int(k_stop) - int(k_start)
-        v_norm = _reshape_chunk_Preserve_dtype(values, self.ncol, cl, vertical_axis=self._vertical_axis)
-        self._rs.update_scalar(int(k_start), int(k_stop), v_norm, self._norm_p(p_chunk))
+        p_levels = cl + self._p_level_offset
+        eff_ax = _resolve_vertical_axis(
+            values,
+            self.ncol,
+            cl,
+            self._vertical_axis,
+            secondary=p_chunk if self._p_level_offset > 0 else None,
+            secondary_levels=p_levels if self._p_level_offset > 0 else None,
+        )
+        v_norm = _reshape_chunk_Preserve_dtype(values, self.ncol, cl, vertical_axis=eff_ax)
+        p_norm = self._norm_p(p_chunk, expected_levels=p_levels, vertical_axis=eff_ax)
+        self._rs.update_scalar(int(k_start), int(k_stop), v_norm, p_norm)
 
     def update_ivt(
         self,
@@ -644,10 +750,20 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
     ) -> None:
         """Accumulate specific humidity ``q`` and wind ``(u, v)`` over ``[k_start, k_stop)`` for ``ivt`` mode."""
         cl = int(k_stop) - int(k_start)
-        qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=self._vertical_axis)
-        un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=self._vertical_axis)
-        vn = _reshape_chunk_Preserve_dtype(v, self.ncol, cl, vertical_axis=self._vertical_axis)
-        self._rs.update_ivt(int(k_start), int(k_stop), qn, un, vn, self._norm_p(p_chunk))
+        p_levels = cl + self._p_level_offset
+        eff_ax = _resolve_vertical_axis(
+            q,
+            self.ncol,
+            cl,
+            self._vertical_axis,
+            secondary=p_chunk if self._p_level_offset > 0 else None,
+            secondary_levels=p_levels if self._p_level_offset > 0 else None,
+        )
+        qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=eff_ax)
+        un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=eff_ax)
+        vn = _reshape_chunk_Preserve_dtype(v, self.ncol, cl, vertical_axis=eff_ax)
+        p_norm = self._norm_p(p_chunk, expected_levels=p_levels, vertical_axis=eff_ax)
+        self._rs.update_ivt(int(k_start), int(k_stop), qn, un, vn, p_norm)
 
     def update_energy(
         self,
@@ -663,12 +779,22 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
     ) -> None:
         """Accumulate temperature ``t`` and optional ``q``, geopotential ``phi``, and ``(u, v)`` over ``[k_start, k_stop)`` for ``column_energy`` mode."""
         cl = int(k_stop) - int(k_start)
-        tn = _reshape_chunk_Preserve_dtype(t, self.ncol, cl, vertical_axis=self._vertical_axis)
-        qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=self._vertical_axis) if q is not None else None
-        pn = _reshape_chunk_Preserve_dtype(phi, self.ncol, cl, vertical_axis=self._vertical_axis) if phi is not None else None
-        un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=self._vertical_axis) if u is not None else None
-        vn = _reshape_chunk_Preserve_dtype(v, self.ncol, cl, vertical_axis=self._vertical_axis) if v is not None else None
-        self._rs.update_energy(int(k_start), int(k_stop), tn, qn, pn, un, vn, self._norm_p(p_chunk))
+        p_levels = cl + self._p_level_offset
+        eff_ax = _resolve_vertical_axis(
+            t,
+            self.ncol,
+            cl,
+            self._vertical_axis,
+            secondary=p_chunk if self._p_level_offset > 0 else None,
+            secondary_levels=p_levels if self._p_level_offset > 0 else None,
+        )
+        tn = _reshape_chunk_Preserve_dtype(t, self.ncol, cl, vertical_axis=eff_ax)
+        qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=eff_ax) if q is not None else None
+        pn = _reshape_chunk_Preserve_dtype(phi, self.ncol, cl, vertical_axis=eff_ax) if phi is not None else None
+        un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=eff_ax) if u is not None else None
+        vn = _reshape_chunk_Preserve_dtype(v, self.ncol, cl, vertical_axis=eff_ax) if v is not None else None
+        p_norm = self._norm_p(p_chunk, expected_levels=p_levels, vertical_axis=eff_ax)
+        self._rs.update_energy(int(k_start), int(k_stop), tn, qn, pn, un, vn, p_norm)
 
     def update(self, k_start: int, k_stop: int, *args: Any, **kwargs: Any) -> None:
         """Dispatch chunk ingestion over ``[k_start, k_stop)`` to ``update_scalar``, ``update_ivt``, or ``update_energy`` per ``mode``."""
@@ -887,7 +1013,8 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             If ``formulation`` is unrecognized, ``enthalpy_reference_temp`` is
             non-finite, or coordinate dimensions/constants are invalid.
         """
-        ps_flat, dims, coords, shape = _flatten_surface(ps)
+        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+        ps_flat, dims, coords, shape = _flatten_surface(ps_norm)
         phis_flat, _, _, _ = _flatten_surface(phis)
         rs_obj = _native_sym("StreamingBudgetAccumulator").hybrid(
             np.ascontiguousarray(_as_array(ak), dtype=np.float64),
@@ -1033,15 +1160,23 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         p_half: Any = None,
     ) -> None:
         cl = int(k_stop) - int(k_start)
-        un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=self._vertical_axis)
-        vn = _reshape_chunk_Preserve_dtype(v, self.ncol, cl, vertical_axis=self._vertical_axis)
-        qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=self._vertical_axis)
-        tn = _reshape_chunk_Preserve_dtype(t, self.ncol, cl, vertical_axis=self._vertical_axis)
-        pn = _reshape_chunk_Preserve_dtype(phi, self.ncol, cl, vertical_axis=self._vertical_axis) if phi is not None else None
+        eff_ax = _resolve_vertical_axis(
+            u,
+            self.ncol,
+            cl,
+            self._vertical_axis,
+            secondary=p_half,
+            secondary_levels=cl + 1,
+        )
+        un = _reshape_chunk_Preserve_dtype(u, self.ncol, cl, vertical_axis=eff_ax)
+        vn = _reshape_chunk_Preserve_dtype(v, self.ncol, cl, vertical_axis=eff_ax)
+        qn = _reshape_chunk_Preserve_dtype(q, self.ncol, cl, vertical_axis=eff_ax)
+        tn = _reshape_chunk_Preserve_dtype(t, self.ncol, cl, vertical_axis=eff_ax)
+        pn = _reshape_chunk_Preserve_dtype(phi, self.ncol, cl, vertical_axis=eff_ax) if phi is not None else None
         ph_norm = None
         if p_half is not None:
             pa = _as_array(p_half)
-            ph_norm = pa if pa.ndim == 1 else _reshape_chunk_Preserve_dtype(pa, self.ncol, cl + 1, vertical_axis=self._vertical_axis)
+            ph_norm = pa if pa.ndim == 1 else _reshape_chunk_Preserve_dtype(pa, self.ncol, cl + 1, vertical_axis=eff_ax)
         self._rs.update(int(k_start), int(k_stop), un, vn, qn, tn, pn, ph_norm)
 
     def merge(self, other: StreamingBudgetAccumulator) -> None:
@@ -1115,11 +1250,12 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
     mass-weighted integrals directly into target pressure bins ``(ncol, nout)``.
     """
 
-    def __init__(self, rs_obj: Any) -> None:
+    def __init__(self, rs_obj: Any, *, vertical_axis: int | None = None) -> None:
         self._rs = rs_obj
         self._spatial_shape = None
         self._spatial_dims = None
         self._spatial_coords = None
+        self._vertical_axis = vertical_axis
 
     @classmethod
     def hybrid_to_pressures(
@@ -1133,19 +1269,27 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
         out_of_bounds: str = "nan",
         positive_definite: bool = False,
         input_itemsize: int = 8,
+        vertical_axis: int | None = None,
     ) -> StreamingConservativeRemapAccumulator:
-        ps_flat, _, _, _ = _flatten_surface(ps)
+        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+        ps_flat, _, _, _ = _flatten_surface(ps_norm)
+        tgt_arr = (
+            pressure_to_pa_obj(tgt_p_half, dim_name=str(tgt_p_half.dims[0]) if tgt_p_half.ndim == 1 else None)
+            if is_dataarray(tgt_p_half)
+            else _as_array(tgt_p_half)
+        )
         return cls(
             _native_sym("StreamingConservativeRemapAccumulator").hybrid_to_pressures(
                 np.ascontiguousarray(_as_array(ak), dtype=np.float64),
                 np.ascontiguousarray(_as_array(bk), dtype=np.float64),
                 ps_flat,
-                np.ascontiguousarray(_as_array(tgt_p_half), dtype=np.float64),
+                np.ascontiguousarray(tgt_arr, dtype=np.float64),
                 str(method),
                 str(out_of_bounds),
                 bool(positive_definite),
                 int(input_itemsize),
-            )
+            ),
+            vertical_axis=vertical_axis,
         )
 
     @classmethod
@@ -1160,20 +1304,30 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
         out_of_bounds: str = "nan",
         positive_definite: bool = False,
         input_itemsize: int = 8,
+        vertical_axis: int | None = None,
     ) -> StreamingConservativeRemapAccumulator:
+        tgt_arr = (
+            pressure_to_pa_obj(tgt_p_half, dim_name=str(tgt_p_half.dims[0]) if tgt_p_half.ndim == 1 else None)
+            if is_dataarray(tgt_p_half)
+            else _as_array(tgt_p_half)
+        )
+        src_arr = (
+            pressure_coord_in_pa(src_p_half_1d, str(src_p_half_1d.dims[0]) if src_p_half_1d.ndim == 1 else None)
+            if is_dataarray(src_p_half_1d)
+            else (np.ascontiguousarray(_as_array(src_p_half_1d), dtype=np.float64) if src_p_half_1d is not None else None)
+        )
         return cls(
             _native_sym("StreamingConservativeRemapAccumulator").pressures(
                 int(ncol),
                 int(nlev),
-                np.ascontiguousarray(_as_array(tgt_p_half), dtype=np.float64),
-                np.ascontiguousarray(_as_array(src_p_half_1d), dtype=np.float64)
-                if src_p_half_1d is not None
-                else None,
+                np.ascontiguousarray(tgt_arr, dtype=np.float64),
+                src_arr,
                 str(method),
                 str(out_of_bounds),
                 bool(positive_definite),
                 int(input_itemsize),
-            )
+            ),
+            vertical_axis=vertical_axis,
         )
 
     @property
@@ -1182,11 +1336,19 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
 
     def update(self, k_start: int, k_stop: int, values: Any, *, src_p_half: Any = None) -> None:
         cl = int(k_stop) - int(k_start)
-        vn = _reshape_chunk_Preserve_dtype(values, self.ncol, cl)
+        eff_ax = _resolve_vertical_axis(
+            values,
+            self.ncol,
+            cl,
+            self._vertical_axis,
+            secondary=src_p_half,
+            secondary_levels=cl + 1,
+        )
+        vn = _reshape_chunk_Preserve_dtype(values, self.ncol, cl, vertical_axis=eff_ax)
         pn = None
         if src_p_half is not None:
             pa = _as_array(src_p_half)
-            pn = pa if pa.ndim == 1 else _reshape_chunk_Preserve_dtype(pa, self.ncol, cl + 1)
+            pn = pa if pa.ndim == 1 else _reshape_chunk_Preserve_dtype(pa, self.ncol, cl + 1, vertical_axis=eff_ax)
         self._rs.update(int(k_start), int(k_stop), vn, pn)
 
     def finalize(self, consume: bool = False) -> np.ndarray:
@@ -1201,11 +1363,12 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
     without materializing 3D pressure or geopotential arrays.
     """
 
-    def __init__(self, rs_obj: Any) -> None:
+    def __init__(self, rs_obj: Any, *, vertical_axis: int | None = None) -> None:
         self._rs = rs_obj
         self._spatial_shape = None
         self._spatial_dims = None
         self._spatial_coords = None
+        self._vertical_axis = vertical_axis
 
     @classmethod
     def hybrid(
@@ -1220,8 +1383,10 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
         extrapolate: bool = True,
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
+        vertical_axis: int | None = None,
     ) -> StreamingVerticalInterpAccumulator:
-        ps_flat, _, _, _ = _flatten_surface(ps)
+        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+        ps_flat, _, _, _ = _flatten_surface(ps_norm)
         orog_flat, _, _, _ = _flatten_surface(orog)
         return cls(
             _native_sym("StreamingVerticalInterpAccumulator").hybrid(
@@ -1234,7 +1399,8 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
                 bool(extrapolate),
                 _coerce_const_dict(constants),
                 int(input_itemsize),
-            )
+            ),
+            vertical_axis=vertical_axis,
         )
 
     @property
@@ -1243,8 +1409,9 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
 
     def update(self, k_start: int, k_stop: int, f0: Any, f1: Any = None) -> None:
         cl = int(k_stop) - int(k_start)
-        b0 = _reshape_chunk_Preserve_dtype(f0, self.ncol, cl)
-        b1 = _reshape_chunk_Preserve_dtype(f1, self.ncol, cl) if f1 is not None else None
+        eff_ax = _resolve_vertical_axis(f0, self.ncol, cl, self._vertical_axis)
+        b0 = _reshape_chunk_Preserve_dtype(f0, self.ncol, cl, vertical_axis=eff_ax)
+        b1 = _reshape_chunk_Preserve_dtype(f1, self.ncol, cl, vertical_axis=eff_ax) if f1 is not None else None
         self._rs.update(int(k_start), int(k_stop), b0, b1)
 
     def finalize(self, consume: bool = False) -> Any:
@@ -1259,11 +1426,21 @@ class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
     inversions, and bathymetry-masked cell averaging without 3D depth/sigma buffers.
     """
 
-    def __init__(self, rs_obj: Any) -> None:
+    def __init__(
+        self,
+        rs_obj: Any,
+        *,
+        mode: str = "depth",
+        vertical_axis: int | None = None,
+    ) -> None:
         self._rs = rs_obj
         self._spatial_shape = None
         self._spatial_dims = None
         self._spatial_coords = None
+        self._vertical_axis = vertical_axis
+        self._coord_level_offset = (
+            1 if str(mode).strip().lower() in {"conservative", "conservative_depth"} else 0
+        )
 
     @classmethod
     def create(
@@ -1281,6 +1458,7 @@ class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
         p_ref: float = 0.0,
         inversion_mode: str = "monotone_envelope",
         input_itemsize: int = 8,
+        vertical_axis: int | None = None,
     ) -> StreamingOceanVerticalAccumulator:
         bd_flat, _, _, _ = _flatten_surface(bottom_depth)
         return cls(
@@ -1297,7 +1475,9 @@ class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
                 float(p_ref),
                 str(inversion_mode),
                 int(input_itemsize),
-            )
+            ),
+            mode=str(mode),
+            vertical_axis=vertical_axis,
         )
 
     @property
@@ -1315,11 +1495,20 @@ class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
         sal: Any = None,
     ) -> None:
         cl = int(k_stop) - int(k_start)
-        vn = _reshape_chunk_Preserve_dtype(values, self.ncol, cl)
+        coord_levels = cl + self._coord_level_offset
+        eff_ax = _resolve_vertical_axis(
+            values,
+            self.ncol,
+            cl,
+            self._vertical_axis,
+            secondary=coord if self._coord_level_offset > 0 else None,
+            secondary_levels=coord_levels if self._coord_level_offset > 0 else None,
+        )
+        vn = _reshape_chunk_Preserve_dtype(values, self.ncol, cl, vertical_axis=eff_ax)
         ca = _as_array(coord)
-        cn = ca if ca.ndim == 1 else _reshape_chunk_Preserve_dtype(ca, self.ncol, ca.shape[1])
-        tn = _reshape_chunk_Preserve_dtype(temp, self.ncol, cl) if temp is not None else None
-        sn = _reshape_chunk_Preserve_dtype(sal, self.ncol, cl) if sal is not None else None
+        cn = ca if ca.ndim == 1 else _reshape_chunk_Preserve_dtype(ca, self.ncol, coord_levels, vertical_axis=eff_ax)
+        tn = _reshape_chunk_Preserve_dtype(temp, self.ncol, cl, vertical_axis=eff_ax) if temp is not None else None
+        sn = _reshape_chunk_Preserve_dtype(sal, self.ncol, cl, vertical_axis=eff_ax) if sal is not None else None
         self._rs.update(int(k_start), int(k_stop), vn, cn, tn, sn)
 
     def finalize(self, consume: bool = False) -> np.ndarray:
@@ -1333,10 +1522,18 @@ _SelfEarlyExit = TypeVar("_SelfEarlyExit", bound="_EarlyExitHybridAccumulatorMix
 class _EarlyExitHybridAccumulatorMixin(Generic[_FinalizeOut]):
     _rs_cls_name: str = ""
 
-    def __init__(self, rs_obj: Any, ncol: int, nlev: int) -> None:
+    def __init__(
+        self,
+        rs_obj: Any,
+        ncol: int,
+        nlev: int,
+        *,
+        vertical_axis: int | None = None,
+    ) -> None:
         self._rs = rs_obj
         self._ncol = ncol
         self._nlev = nlev
+        self._vertical_axis = vertical_axis
 
     @classmethod
     def _from_hybrid(
@@ -1347,7 +1544,9 @@ class _EarlyExitHybridAccumulatorMixin(Generic[_FinalizeOut]):
         *extra_args: Any,
         **extra_kwargs: Any,
     ) -> _SelfEarlyExit:
-        ps_flat, _, _, _ = _flatten_surface(ps)
+        vertical_axis = extra_kwargs.pop("vertical_axis", None)
+        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+        ps_flat, _, _, _ = _flatten_surface(ps_norm)
         ak_arr = np.ascontiguousarray(_as_array(ak), dtype=np.float64)
         rs_obj = _native_sym(cls._rs_cls_name).hybrid(
             ak_arr,
@@ -1356,7 +1555,7 @@ class _EarlyExitHybridAccumulatorMixin(Generic[_FinalizeOut]):
             *extra_args,
             **extra_kwargs,
         )
-        return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1))
+        return cls(rs_obj, len(ps_flat), max(0, len(ak_arr) - 1), vertical_axis=vertical_axis)
 
     @property
     def ncol(self) -> int:
@@ -1420,8 +1619,9 @@ class StreamingFreezingLevelAccumulator(_EarlyExitHybridAccumulatorMixin[dict[st
     def update(self, k_start: int, k_stop: int, t: Any, q: Any = None) -> bool:
         """Ingest bottom-up temperature ``t`` [K] (and optional ``q`` [kg kg^-1]) over ``[k_start, k_stop)``; returns ``True`` when all columns are done."""
         cl = int(k_stop) - int(k_start)
-        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
-        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        eff_ax = _resolve_vertical_axis(t, self._ncol, cl, self._vertical_axis)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl, vertical_axis=eff_ax)
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl, vertical_axis=eff_ax) if q is not None else None
         return bool(self._rs.update(int(k_start), int(k_stop), tn, qn))
 
 
@@ -1459,9 +1659,10 @@ class StreamingCloudBaseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, n
     def update(self, k_start: int, k_stop: int, cc: Any, t: Any, q: Any = None) -> bool:
         """Ingest bottom-up cloud cover ``cc`` [0–1], ``t`` [K], and optional ``q`` over ``[k_start, k_stop)``; returns ``True`` once base and ceiling resolve everywhere."""
         cl = int(k_stop) - int(k_start)
-        ccn = _reshape_chunk_Preserve_dtype(cc, self._ncol, cl)
-        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
-        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        eff_ax = _resolve_vertical_axis(cc, self._ncol, cl, self._vertical_axis)
+        ccn = _reshape_chunk_Preserve_dtype(cc, self._ncol, cl, vertical_axis=eff_ax)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl, vertical_axis=eff_ax)
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl, vertical_axis=eff_ax) if q is not None else None
         return bool(self._rs.update(int(k_start), int(k_stop), ccn, tn, qn))
 
 
@@ -1503,10 +1704,11 @@ class StreamingSrhAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndar
     def update(self, k_start: int, k_stop: int, u: Any, v: Any, t: Any, q: Any = None) -> bool:
         """Ingest bottom-up ``(u, v, t)`` and optional ``q`` over ``[k_start, k_stop)``; returns ``True`` once every column exceeds ``top_height_m`` AGL."""
         cl = int(k_stop) - int(k_start)
-        un = _reshape_chunk_Preserve_dtype(u, self._ncol, cl)
-        vn = _reshape_chunk_Preserve_dtype(v, self._ncol, cl)
-        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
-        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        eff_ax = _resolve_vertical_axis(u, self._ncol, cl, self._vertical_axis)
+        un = _reshape_chunk_Preserve_dtype(u, self._ncol, cl, vertical_axis=eff_ax)
+        vn = _reshape_chunk_Preserve_dtype(v, self._ncol, cl, vertical_axis=eff_ax)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl, vertical_axis=eff_ax)
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl, vertical_axis=eff_ax) if q is not None else None
         return bool(self._rs.update(int(k_start), int(k_stop), un, vn, tn, qn))
 
 
@@ -1578,8 +1780,9 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
     def update(self, k_start: int, k_stop: int, u: Any, v: Any) -> bool:
         """Ingest bottom-up ``(u, v)`` over ``[k_start, k_stop)``; returns ``True`` when all columns cross 850 hPa."""
         cl = int(k_stop) - int(k_start)
-        un = _reshape_chunk_Preserve_dtype(u, self._ncol, cl)
-        vn = _reshape_chunk_Preserve_dtype(v, self._ncol, cl)
+        eff_ax = _resolve_vertical_axis(u, self._ncol, cl, self._vertical_axis)
+        un = _reshape_chunk_Preserve_dtype(u, self._ncol, cl, vertical_axis=eff_ax)
+        vn = _reshape_chunk_Preserve_dtype(v, self._ncol, cl, vertical_axis=eff_ax)
         return bool(self._rs.update(int(k_start), int(k_stop), un, vn))
 
 
@@ -1636,9 +1839,10 @@ class StreamingPrecipitationTypeAccumulator(_EarlyExitHybridAccumulatorMixin[np.
     ) -> bool:
         """Ingest bottom-up ``t`` [K] and optional ``precip`` / ``q`` over ``[k_start, k_stop)``; returns ``True`` when done."""
         cl = int(k_stop) - int(k_start)
-        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
+        eff_ax = _resolve_vertical_axis(t, self._ncol, cl, self._vertical_axis)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl, vertical_axis=eff_ax)
         pr = _flatten_surface(precip)[0] if precip is not None else None
-        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl, vertical_axis=eff_ax) if q is not None else None
         return bool(self._rs.update(int(k_start), int(k_stop), tn, pr, qn))
 
 
@@ -1674,8 +1878,9 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
     def update(self, k_start: int, k_stop: int, t: Any, q: Any) -> bool:
         """Ingest bottom-up ``(t, q)`` over ``[k_start, k_stop)``; returns ``True`` once every column rises past ``top_pressure_pa``."""
         cl = int(k_stop) - int(k_start)
-        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
-        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl)
+        eff_ax = _resolve_vertical_axis(t, self._ncol, cl, self._vertical_axis)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl, vertical_axis=eff_ax)
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl, vertical_axis=eff_ax)
         return bool(self._rs.update(int(k_start), int(k_stop), tn, qn))
 
 
@@ -1745,8 +1950,9 @@ class StreamingTropopauseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, 
     def update(self, k_start: int, k_stop: int, t: Any, q: Any = None) -> bool:
         """Ingest bottom-up ``t`` [K] and optional ``q`` [kg kg-1] over ``[k_start, k_stop)``."""
         cl = int(k_stop) - int(k_start)
-        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl)
-        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl) if q is not None else None
+        eff_ax = _resolve_vertical_axis(t, self._ncol, cl, self._vertical_axis)
+        tn = _reshape_chunk_Preserve_dtype(t, self._ncol, cl, vertical_axis=eff_ax)
+        qn = _reshape_chunk_Preserve_dtype(q, self._ncol, cl, vertical_axis=eff_ax) if q is not None else None
         return bool(self._rs.update(int(k_start), int(k_stop), tn, qn))
 
 

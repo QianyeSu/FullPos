@@ -19,6 +19,7 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
+from ._common import normalize_surface_pressure_to_pa, pressure_to_pa_obj
 from ._stream_dispatch import (
     _prod,
     leading_chunk_selections,
@@ -749,16 +750,26 @@ class StreamingColumnCumsumAccumulator:
         other_shape = self._outer_shape + self._inner_shape
         ncol = self._n_outer * self._n_inner
 
-        def _unwrap(v):
+        def _unwrap_pressure_bound(v: Any, *, allow_lnsp: bool) -> Any:
             if v is not None and is_dataarray(v):
+                v = normalize_surface_pressure_to_pa(
+                    v, allow_lnsp=allow_lnsp, update_attrs=True
+                )
                 return np.asarray(v.values)
             return v
 
-        sp_val = _unwrap(surface_pressure)
-        pt_val = _unwrap(p_top)
-        pb_val = _unwrap(p_bottom)
-        p_val = _unwrap(pressure)
-        ph_val = _unwrap(half_pressures)
+        def _unwrap_coord(v: Any) -> Any:
+            if v is not None and is_dataarray(v):
+                return pressure_to_pa_obj(
+                    v, dim_name=str(v.dims[0]) if v.ndim == 1 else None
+                )
+            return v
+
+        sp_val = _unwrap_pressure_bound(surface_pressure, allow_lnsp=True)
+        pt_val = _unwrap_pressure_bound(p_top, allow_lnsp=False)
+        pb_val = _unwrap_pressure_bound(p_bottom, allow_lnsp=False)
+        p_val = _unwrap_coord(pressure)
+        ph_val = _unwrap_coord(half_pressures)
 
         mode_count = sum(x is not None for x in (p_val, ph_val, hybrid_coefficients))
         if mode_count != 1:
