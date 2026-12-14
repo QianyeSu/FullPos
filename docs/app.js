@@ -33,7 +33,7 @@
       'nav.getit': 'GET IT',
       'nav.atlas': 'ATLAS',
       'eye.fullpos': '01 / FULLPOS',
-      'eye.fullposMeta': 'PURE RUST · OPENIFS CY49R1 · V0.4.1',
+      'eye.fullposMeta': 'PURE RUST · OPENIFS CY49R1 · V0.6.0',
       'hero.title': 'Atmospheric post-processing, <span class="accent">compiled to Rust.</span>',
       'hero.sub': 'Standalone OpenIFS CY49R1 FULLPOS, ecTrans spectral transforms, and MIR horizontal/conservative remapping in one ~4.6–6.5 MiB Python wheel. Transform T<sub>L</sub> spherical harmonics, terrain-following η model columns, regular Gaussian, and nested HEALPix grids into pressure/isentropic/PV fields at up to 95.7× speedups and −94.8% peak memory—with zero Fortran, C, FIAT, OpenBLAS, or MPI installs.',
       'hero.ctaInstall': 'PIP INSTALL FULLPOS',
@@ -42,7 +42,7 @@
       'hero.meta': 'APACHE-2.0 · 30 BINARY WHEELS · PYTHON 3.10–3.15 · LINUX · MACOS · WINDOWS',
       'promo.label': 'OVERVIEW FILM · 8-ACT ARCHITECTURE WALKTHROUGH',
       'promo.meta': '1080P · 60 FPS · 00:30 · AUDIO',
-      'promo.cap': '30-second visual tour of FullPos v0.4.1: from OpenIFS CY49R1 / ecTrans spectral &amp; vertical APACHE physics to MIR conservative remapping, real 1979-01 ERA5 137L benchmarks (95.7× speedup, −94.8% peak RSS), and O(1) Zarr v3 streaming.',
+      'promo.cap': '30-second visual tour of FullPos: from OpenIFS CY49R1 / ecTrans spectral &amp; vertical APACHE physics to MIR conservative remapping, real 1979-01 ERA5 137L benchmarks (95.7× speedup, −94.8% peak RSS), and O(1) Zarr v3 streaming.',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO FORTRAN · BIT-EXACT PARITY',
       'hl.title': 'Model physics, <span class="accent">zero C glue.</span>',
@@ -55,7 +55,7 @@
       'hl.c3Desc': 'SUHOW/FPINT/WENO/LSM surface masking, 1st/2nd-order &amp; FCT/CAAS positive-definite conservative remapping, SphereKdTree KNN/Voronoi, FiniteElement, NablaFilter FVM, Arakawa-C, Cubed-Sphere, and .fpw mmap weights.',
       'hl.c4Title': 'APACHE / LESCALE &amp; Calculus',
       'hl.c4Desc': 'Exact OpenIFS CY49R1 moist GPRCP vertical interpolation (P, θ, H, PV), OpenIFS 927 PORO1!=PORO2, PPM conservative vertical remap, SL3D trajectories, CAPE/CIN/SRH/MSLP/tropopause, prefix-free column_cumsum, native 7-grid mass_streamfunction, and vertical_velocity.',
-      'hl.c5Title': 'v0.4.1 Open Governance',
+      'hl.c5Title': 'Open Governance &amp; Physics',
       'hl.c5Desc': 'Tune PlannerPolicy headroom (0.70), low-RAM clamping, RSS governor hysteresis, RuntimeConfig LRU/tile caps, ThermodynamicConstants.top_pressure, TropopauseConfig, CapeBounds, and FE Newton tolerances without recompiling wheels.',
       'hl.c6Title': 'O(1) Streaming &amp; gribx I/O',
       'hl.c6Desc': 'Zarr v3 / Icechunk chunk-aligned stream_regrid (~395 MiB flat RSS), cross-chunk StreamingBudgetAccumulator (17 moments), co-sized ProcessPoolExecutor plans, PEP 561 .pyi + .fp xarray accessor, and seamless gribx>=0.5.0 GRIB I/O.',
@@ -89,7 +89,7 @@
       'tab.horizontal': 'Horizontal &amp; LSM',
       'tab.vertical': 'Vertical &amp; Weather',
       'tab.msf': 'MSF &amp; Continuity',
-      'tab.streaming': 'Streaming &amp; v0.4.1',
+      'tab.streaming': 'Streaming &amp; Config',
       'tab.gribx': 'gribx I/O',
       'btn.copy': 'COPY',
       'btn.copied': 'COPIED',
@@ -123,9 +123,9 @@
       'foot.val': 'VALIDATION',
       'foot.issues': 'ISSUES',
       'tutpage.eye': '01 / TUTORIALS &amp; GALLERY',
-      'tutpage.eyeMeta': '14 EXECUTED NOTEBOOKS · ERA5 O320 · ORAS5 · V0.4.1',
+      'tutpage.eyeMeta': '14 EXECUTED NOTEBOOKS · ERA5 O320 · ORAS5 · V0.6.0',
       'tutpage.title': 'Applied <span class="accent">post-processing workflows.</span>',
-      'tutpage.lead': 'Fourteen focused click-to-explore Jupyter tutorials covering 100% of the FullPos v0.4.1 public API on real ERA5 137L and ORAS5 ocean fields.'
+      'tutpage.lead': 'Fourteen focused click-to-explore Jupyter tutorials covering FullPos core grids, spectral, vertical, ocean &amp; Zarr streaming workflows (v0.6.0) on real ERA5 137L and ORAS5 ocean fields.'
     },
     zh: {
       'nav.fullpos': 'FULLPOS',
@@ -137,7 +137,7 @@
       'nav.getit': '快速安装',
       'nav.atlas': '架构图谱',
       'eye.fullpos': '01 / FULLPOS',
-      'eye.fullposMeta': '纯 RUST 内核 · OPENIFS CY49R1 · V0.4.1',
+      'eye.fullposMeta': '纯 RUST 内核 · OPENIFS CY49R1 · V0.6.0',
       'hero.title': '大气模式后处理，<span class="accent">纯 Rust 原生加速</span>。',
       'hero.sub': '将完整的 ECMWF OpenIFS CY49R1 FULLPOS、ecTrans 球谐谱变换与 MIR 水平/守恒重网格封装为单个 ~4.6–6.5 MiB Python 轮子。支持 T<sub>L</sub> 球谐谱空间、地形追随 η 垂直坐标、高斯网格与嵌套 HEALPix，最高提速 95.7× 并降低 94.8% 峰值内存，零 Fortran / C / FIAT / OpenBLAS / MPI 依赖。',
       'hero.ctaInstall': 'PIP INSTALL FULLPOS',
@@ -146,7 +146,7 @@
       'hero.meta': 'APACHE-2.0 · 30 个预编译轮子 · PYTHON 3.10–3.15 · LINUX · MACOS · WINDOWS',
       'promo.label': '宣传演示片 · 八幕架构全景导览',
       'promo.meta': '1080P · 60 FPS · 00:30 · 含配乐',
-      'promo.cap': '30 秒纵览 FullPos v0.4.1 核心能力：涵盖 OpenIFS CY49R1 垂直 APACHE/LESCALE、ecTrans 球谐谱变换、MIR 守恒重网格化、真实 1979-01 ERA5 137 层性能基准（最高 95.7× 加速、−94.8% 峰值内存）以及 O(1) 常数内存 Zarr v3 流式处理。',
+      'promo.cap': '30 秒纵览 FullPos 核心能力：涵盖 OpenIFS CY49R1 垂直 APACHE/LESCALE、ecTrans 球谐谱变换、MIR 守恒重网格化、真实 1979-01 ERA5 137 层性能基准（最高 95.7× 加速、−94.8% 峰值内存）以及 O(1) 常数内存 Zarr v3 流式处理。',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 FORTRAN 依赖 · 比特级精度对齐',
       'hl.title': '模式物理内核，<span class="accent">告别 C 胶水。</span>',
@@ -159,7 +159,7 @@
       'hl.c3Desc': '内置 SUHOW/FPINT/WENO/LSM 海陆掩膜插值、一阶/二阶与 FCT/CAAS 正定守恒映射、SphereKdTree KNN/Voronoi、有限元、Nabla 有限体积算子、Arakawa-C、Cubed-Sphere 及 .fpw 内存映射权重缓存。',
       'hl.c4Title': 'APACHE / LESCALE 与垂直微积分',
       'hl.c4Desc': '严格对齐 OpenIFS CY49R1 湿气体 GPRCP 垂直插值（P/θ/H/PV）、927 地形重构 PORO1!=PORO2、PPM 守恒重映射、SL3D 三维轨迹、CAPE/CIN/SRH/MSLP、column_cumsum、7 网格质量流函数与连续方程垂直速度。',
-      'hl.c5Title': 'v0.4.1 全链路参数可调与治理',
+      'hl.c5Title': '全链路参数可调与治理',
       'hl.c5Desc': '无需重编二进制即可调节 PlannerPolicy 内存余量（0.70）、低内存主机限幅、RSS 迟滞反馈、RuntimeConfig 缓存容量、ThermodynamicConstants.top_pressure、TropopauseConfig、CapeBounds 与有限元牛顿迭代容差。',
       'hl.c6Title': 'O(1) 流式执行与 gribx 联动',
       'hl.c6Desc': '支持 Zarr v3 / Icechunk 块对齐流式重网格（~395 MiB 恒定峰值内存）、跨块 17 矩垂直流式累加器、协同进程池规划、PEP 561 .pyi + .fp xarray 访问器，并与纯 Rust GRIB 引擎 gribx>=0.5.0 无缝协同。',
@@ -193,7 +193,7 @@
       'tab.horizontal': '水平 &amp; 海陆掩膜',
       'tab.vertical': '垂直插值 &amp; 强对流',
       'tab.msf': '流函数 &amp; 垂直速度',
-      'tab.streaming': '流式计算 &amp; v0.4.1',
+      'tab.streaming': '流式计算 &amp; 参数治理',
       'tab.gribx': 'gribx 读写联动',
       'btn.copy': '复制',
       'btn.copied': '已复制',
@@ -227,9 +227,9 @@
       'foot.val': '验证报告',
       'foot.issues': '问题反馈',
       'tutpage.eye': '01 / 教程与绘图图库',
-      'tutpage.eyeMeta': '14 篇实测 NOTEBOOK · ERA5 O320 · ORAS5 · V0.4.1',
+      'tutpage.eyeMeta': '14 篇实测 NOTEBOOK · ERA5 O320 · ORAS5 · V0.6.0',
       'tutpage.title': '实战 <span class="accent">大气与海洋后处理工作流。</span>',
-      'tutpage.lead': '基于真实 ERA5 137 层与 ORAS5 海洋资料，100% 覆盖 FullPos v0.4.1 全部公开 API 的 14 篇专题交互教程。'
+      'tutpage.lead': '基于真实 ERA5 137 层与 ORAS5 海洋资料，覆盖 FullPos 核心网格、谱变换、垂直插值、海洋与 Zarr 流式工作流（v0.6.0）的 14 篇专题交互教程。'
     }
   };
 
@@ -331,7 +331,7 @@
         '    StreamingBudgetAccumulator, plan_stream_regrid, plan_vertical_chunk_levels',
         ')',
         '',
-        '# Configure dynamic memory planner & runtime caches without wheel recompilation (v0.4.1)',
+        '# Configure dynamic memory planner & runtime caches without wheel recompilation',
         'policy = PlannerPolicy(headroom_fraction=0.75, low_ram_ceiling_bytes=16 * 1024**3)',
         '',
         'with runtime_config(plan_cache_capacity=64):',
@@ -474,7 +474,7 @@
     var isDark = state.theme === 'dark';
     var heroBanner = document.getElementById('hero-banner');
     if (heroBanner) {
-      heroBanner.src = (isDark ? 'assets/fullpos-banner-dark.svg' : 'assets/fullpos-banner.svg') + '?v=0.4.1';
+      heroBanner.src = (isDark ? 'assets/fullpos-banner-dark.svg' : 'assets/fullpos-banner.svg') + '?v=0.6.0';
     }
     var capPlate = document.getElementById('cap-plate');
     if (capPlate) {
