@@ -118,21 +118,59 @@ impl PolCoeffs {
         let tri_len = (insmax + 1) * (insmax + 2) / 2;
         debug_assert_eq!(out_tri.len(), tri_len);
 
-        let mut zdlx = mu.clamp(-1.0_f64, 1.0_f64);
-        let zdlx1 = zdlx.acos();
-        let mut zdlsita = (1.0_f64 - zdlx * zdlx).max(0.0_f64).sqrt();
+        if !mu.is_finite() {
+            out_tri.fill(f64::NAN);
+            return;
+        }
+
+        let zdlx = mu.clamp(-1.0_f64, 1.0_f64);
+        let zdlsita = (1.0_f64 - zdlx * zdlx).max(0.0_f64).sqrt();
         let zdl1sita;
 
-        // Pole guard from supol_mod.F90 lines 95-101.
+        // Pole guard from supol_mod.F90 lines 95-101, snapping cos_k/sin_k cleanly at +-1
+        // so P_n^m(+-1) == 0.0 identically for all m >= 1 with zero acos/sin(k*pi) leakage.
         if zdlsita.abs() <= f64::EPSILON.sqrt() {
-            zdlx = if zdlx >= 0.0_f64 { 1.0_f64 } else { -1.0_f64 };
-            zdlsita = 0.0_f64;
-            zdl1sita = 0.0_f64;
+            let sign = if zdlx >= 0.0_f64 { 1.0_f64 } else { -1.0_f64 };
+            cos_k[0] = 1.0_f64;
+            sin_k[0] = 0.0_f64;
+            for k in 1..=insmax {
+                sin_k[k] = 0.0_f64;
+                cos_k[k] = if k.is_multiple_of(2) { 1.0_f64 } else { sign };
+            }
+            out_tri.fill(0.0_f64);
+            out_tri[tri_idx(0, 0)] = 1.0_f64;
+
+            let mut jn = 2_usize;
+            while jn <= insmax {
+                let zfn_row = tri_idx(jn, 0);
+                let mut zdlk = 0.5_f64 * self.zfn[zfn_row];
+                let mut jk = 2_usize;
+                while jk <= jn {
+                    zdlk += self.zfn[zfn_row + jk] * cos_k[jk];
+                    jk += 2;
+                }
+                out_tri[tri_idx(jn, 0)] = zdlk;
+                jn += 2;
+            }
+            let mut jn = 1_usize;
+            while jn <= insmax {
+                let zfn_row = tri_idx(jn, 0);
+                let mut zdlk = 0.0_f64;
+                let mut jk = 1_usize;
+                while jk <= jn {
+                    zdlk += self.zfn[zfn_row + jk] * cos_k[jk];
+                    jk += 2;
+                }
+                out_tri[tri_idx(jn, 0)] = zdlk;
+                jn += 2;
+            }
+            return;
         } else {
             zdl1sita = 1.0_f64 / zdlsita;
         }
 
         // Precompute sin(k * theta) and cos(k * theta) once for k = 0..=insmax.
+        let zdlx1 = zdlx.acos();
         cos_k[0] = 1.0_f64;
         sin_k[0] = 0.0_f64;
         for k in 1..=insmax {
@@ -265,6 +303,20 @@ impl LegendreTable {
     }
 }
 
+/// Compute packed lower-triangle size `(n + 1) * (n + 2) / 2` with overflow check.
+#[inline]
+fn checked_tri_len(max_deg: usize) -> Result<usize> {
+    let n1 = max_deg.checked_add(1).ok_or_else(|| {
+        FullposError::InvalidArgument(format!("Legendre truncation overflow for T{max_deg}"))
+    })?;
+    let n2 = max_deg.checked_add(2).ok_or_else(|| {
+        FullposError::InvalidArgument(format!("Legendre truncation overflow for T{max_deg}"))
+    })?;
+    n1.checked_mul(n2).map(|v| v / 2).ok_or_else(|| {
+        FullposError::InvalidArgument(format!("Legendre table overflow for T{max_deg}"))
+    })
+}
+
 /// Evaluate IFS-normalized associated Legendre polynomials `\bar{P}_n^m(mu)` for one latitude
 /// (`SUPOL`) up to degree `trunc`.
 ///
@@ -282,8 +334,8 @@ pub fn supol(trunc: usize, mu: f64, sin_theta: f64) -> Result<Vec<f64>> {
         )));
     }
 
+    let tri_len = checked_tri_len(trunc)?;
     let coeffs = PolCoeffs::build(trunc);
-    let tri_len = (trunc + 1) * (trunc + 2) / 2;
     let mut tri = vec![0.0_f64; tri_len];
     let mut cos_k = vec![0.0_f64; trunc + 1];
     let mut sin_k = vec![0.0_f64; trunc + 1];
@@ -306,16 +358,47 @@ fn suleg_core(
     lat_starts: Vec<usize>,
     ndglu: &[usize],
 ) -> Result<LegendreTable> {
-    if quad.nlat == 0 || quad.nlat % 2 != 0 {
+    if quad.nlat == 0 || !quad.nlat.is_multiple_of(2) {
         return Err(FullposError::InvalidGrid(format!(
             "SULEG requires a positive even latitude count, got {}",
             quad.nlat
         )));
     }
+    if quad.mu.len() != quad.nlat || quad.weights.len() != quad.nlat {
+        return Err(FullposError::dim_mismatch(
+            format!("{} quadrature entries", quad.nlat),
+            format!("mu={}, weights={}", quad.mu.len(), quad.weights.len()),
+        ));
+    }
+    if quad.mu.iter().any(|v| !v.is_finite()) || quad.weights.iter().any(|v| !v.is_finite()) {
+        return Err(FullposError::InvalidArgument(
+            "SULEG quadrature nodes and weights must be finite".to_string(),
+        ));
+    }
 
     let ndgnh = quad.nlat / 2;
-    let insmax = trunc + 1;
-    let tri_len = (insmax + 1) * (insmax + 2) / 2;
+    let insmax = trunc.checked_add(1).ok_or_else(|| {
+        FullposError::InvalidArgument(format!("SULEG truncation overflow for T{trunc}"))
+    })?;
+    if lat_starts.len() != insmax || ndglu.len() != insmax {
+        return Err(FullposError::dim_mismatch(
+            format!("{insmax} wavenumber entries"),
+            format!("lat_starts={}, ndglu={}", lat_starts.len(), ndglu.len()),
+        ));
+    }
+    for m in 0..=trunc {
+        let end = lat_starts[m].checked_add(ndglu[m]).ok_or_else(|| {
+            FullposError::InvalidGrid(format!("SULEG latitude range overflow at m={m}"))
+        })?;
+        if end > ndgnh {
+            return Err(FullposError::InvalidGrid(format!(
+                "SULEG active latitude slice [{}, {}) exceeds ndgnh={ndgnh} at m={m}",
+                lat_starts[m], end
+            )));
+        }
+    }
+
+    let tri_len = checked_tri_len(insmax)?;
     let coeffs = PolCoeffs::build(insmax);
 
     // Preallocate exact-size sym/asym blocks once (for reduced grids, only active `ndglu[m]` rows!).
@@ -885,4 +968,103 @@ pub fn ledir(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gauss::sugaw;
+
+    #[test]
+    fn supol_pole_near_pole_and_truncation_edge_cases() {
+        // Exact poles (+-1.0), near-pole epsilons, and slight clamping tolerances (+-1 + 1e-13)
+        let trunc = 31_usize;
+        let pole_mus = [
+            1.0_f64,
+            -1.0_f64,
+            1.0_f64 - 1.0e-16,
+            -1.0_f64 + 1.0e-16,
+            1.0_f64 + 1.0e-13,
+            -1.0_f64 - 1.0e-13,
+        ];
+        for &mu in &pole_mus {
+            let sin_t = (1.0_f64 - mu.clamp(-1.0, 1.0).powi(2)).max(0.0).sqrt();
+            let p = supol(trunc, mu, sin_t).unwrap();
+            assert_eq!(p.len(), (trunc + 1) * (trunc + 2) / 2);
+            assert!(
+                p.iter().all(|v| v.is_finite()),
+                "non-finite supol at mu={mu}"
+            );
+
+            let mut idx = 0_usize;
+            for m in 0..=trunc {
+                for n in m..=trunc {
+                    if m == 0 {
+                        let sign = if mu < 0.0 && n % 2 == 1 { -1.0 } else { 1.0 };
+                        let expected = sign * ((2 * n + 1) as f64).sqrt();
+                        assert!(
+                            (p[idx] - expected).abs() < 1.0e-13,
+                            "pole m=0 n={n} mu={mu}: got={}, expected={expected}",
+                            p[idx]
+                        );
+                    } else {
+                        assert_eq!(
+                            p[idx], 0.0_f64,
+                            "pole m={m} n={n} mu={mu} must vanish identically"
+                        );
+                    }
+                    idx += 1;
+                }
+            }
+        }
+
+        // Small truncations T0, T1, T2, T3
+        for t in 0..=3_usize {
+            let p = supol(t, 0.25_f64, (1.0_f64 - 0.0625_f64).sqrt()).unwrap();
+            assert_eq!(p.len(), (t + 1) * (t + 2) / 2);
+            assert!((p[0] - 1.0_f64).abs() < 1.0e-15);
+        }
+
+        // High-truncation recurrence stays finite and free of integer-overflow NaN/SIGFPE
+        let coeffs = PolCoeffs::build(640);
+        let tri_len = (640 + 1) * (640 + 2) / 2;
+        let mut tri = vec![0.0_f64; tri_len];
+        let mut cos_k = vec![0.0_f64; 641];
+        let mut sin_k = vec![0.0_f64; 641];
+        for &mu in &[0.999_999_f64, 0.5_f64, 0.0_f64, -0.999_999_f64] {
+            coeffs.eval_triangle(mu, &mut tri, &mut cos_k, &mut sin_k);
+            assert!(
+                tri.iter().all(|v| v.is_finite()),
+                "T640 non-finite at mu={mu}"
+            );
+        }
+
+        // Non-finite mu in eval_triangle propagates NaN instead of silently snapping to -1
+        coeffs.eval_triangle(f64::NAN, &mut tri, &mut cos_k, &mut sin_k);
+        assert!(tri.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn supol_and_suleg_reject_invalid_inputs() {
+        assert!(supol(4, f64::NAN, 0.0).is_err());
+        assert!(supol(4, f64::INFINITY, 0.0).is_err());
+        assert!(supol(4, 1.000_001, 0.0).is_err());
+        assert!(supol(4, -1.000_001, 0.0).is_err());
+        assert!(supol(4, 0.0, -1.0e-6).is_err());
+        assert!(supol(4, 0.0, f64::NAN).is_err());
+        assert!(supol(usize::MAX, 0.0, 1.0).is_err());
+
+        let mut bad_quad = sugaw(4).unwrap();
+        assert!(suleg(3, &bad_quad).is_ok());
+
+        let odd_quad = sugaw(3).unwrap();
+        assert!(suleg(1, &odd_quad).is_err());
+
+        bad_quad.weights[0] = f64::NAN;
+        assert!(suleg(3, &bad_quad).is_err());
+
+        bad_quad = sugaw(4).unwrap();
+        bad_quad.mu.pop();
+        assert!(suleg(3, &bad_quad).is_err());
+    }
 }

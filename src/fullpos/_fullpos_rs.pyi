@@ -1162,6 +1162,8 @@ def lam_extend_ezone(
     ex: int | None = None,
     method: str = "boyd",
     boyd_scale: float | None = None,
+    seam_width: int | None = None,
+    seam_mix_scale: float | None = None,
     fft_friendly: bool = False,
 ) -> NDArray[Any]: ...
 def lam_crop_ci_domain(

@@ -56,6 +56,8 @@ _CANONICAL_METHODS: dict[str, str] = {
     "davies": "cosine",
     "cos": "cosine",
     "davies_cosine": "cosine",
+    "seam": "seam",
+    "eseam": "seam",
 }
 
 _EZONE_ATTR_KEYS: frozenset[str] = frozenset(
@@ -70,6 +72,8 @@ _EZONE_ATTR_KEYS: frozenset[str] = frozenset(
         "fullpos_ezone_y_dim",
         "fullpos_ezone_x_dim",
         "fullpos_ezone_boyd_scale",
+        "fullpos_ezone_seam_width",
+        "fullpos_ezone_seam_mix_scale",
     }
 )
 
@@ -115,7 +119,7 @@ def _canonical_method(method: str) -> str:
     canon = _CANONICAL_METHODS.get(norm)
     if canon is None:
         raise ValueError(
-            f"unknown LAM E-zone method {method!r}; expected 'boyd', 'boyd_tanh', 'spline', 'cosine', or 'davies'"
+            f"unknown LAM E-zone method {method!r}; expected 'boyd', 'boyd_tanh', 'spline', 'cosine', 'davies', or 'seam'"
         )
     return canon
 
@@ -468,6 +472,8 @@ def lam_extend_ezone(
     target_shape: tuple[int, int] | None = None,
     method: str = "boyd",
     boyd_scale: float | None = None,
+    seam_width: int | None = None,
+    seam_mix_scale: float | None = None,
     fft_friendly: bool | None = None,
     dims: tuple[str, str] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -483,6 +489,8 @@ def lam_extend_ezone(
     target_shape: tuple[int, int] | None = None,
     method: str = "boyd",
     boyd_scale: float | None = None,
+    seam_width: int | None = None,
+    seam_mix_scale: float | None = None,
     fft_friendly: bool | None = None,
     dims: tuple[str, str] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -497,6 +505,8 @@ def lam_extend_ezone(
     target_shape: tuple[int, int] | None = None,
     method: str = "boyd",
     boyd_scale: float | None = None,
+    seam_width: int | None = None,
+    seam_mix_scale: float | None = None,
     fft_friendly: bool | None = None,
     dims: tuple[str, str] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -504,10 +514,10 @@ def lam_extend_ezone(
 ) -> Any:
     """Extend non-periodic regional LAM ``C+I`` field(s) into a bi-periodic ``C+I+E`` domain.
 
-    Implements Pure-Rust OpenIFS/ALADIN/HARMONIE ``FPGELZ0`` / ``EBI_GRID`` / ``EBOYD``
-    bi-periodicization with exact bit-for-bit ``C+I`` preservation (``max_abs == 0.0``),
-    native ``float32``/``float64`` precision, Rayon parallelism, and automatic ``xarray``
-    coordinate and metadata handling.
+    Implements Pure-Rust OpenIFS/ALADIN/HARMONIE ``FPGELZ0`` / ``EBI_GRID`` / ``EBOYD`` /
+    ``ESEAM`` bi-periodicization with exact bit-for-bit ``C+I`` preservation
+    (``max_abs == 0.0``), native ``float32``/``float64`` precision, Rayon parallelism,
+    and automatic ``xarray`` coordinate and metadata handling.
 
     Parameters
     ----------
@@ -521,7 +531,7 @@ def lam_extend_ezone(
     target_shape : tuple[int, int], optional
         Explicit target ``C+I+E`` spatial shape ``(ny_ext, nx_ext)``. Mutually exclusive
         with ``e_width``.
-    method : {"boyd", "boyd_tanh", "spline", "cosine", "davies"}, default "boyd"
+    method : {"boyd", "boyd_tanh", "spline", "cosine", "davies", "seam"}, default "boyd"
         Extension-zone blending formulation:
 
         - ``"boyd"`` (aliases ``"boyd_erf"``, ``"erf"``): Boyd (2005) infinitely-smooth
@@ -530,9 +540,17 @@ def lam_extend_ezone(
         - ``"spline"`` (aliases ``"hermite"``, ``"fpgelz0"``): OpenIFS ``FPGELZ0``
           ``C^1`` cubic Hermite spline matching boundary values and normal derivatives.
         - ``"cosine"`` / ``"davies"``: Davies (1976) cosine-bell ``C^1`` blending.
+        - ``"seam"`` (alias ``"eseam"``): ``ecTrans`` ``ESEAM`` symmetric/antisymmetric
+          reflection mixing via dual ``erf`` windows.
     boyd_scale : float, optional
-        Dimensionless Boyd width parameter ``L > 0`` (default ``2.0``) for ``"boyd"`` and
-        ``"boyd_tanh"``.
+        Dimensionless Boyd width parameter ``L > 0`` (default ``2.0``) for ``"boyd"``,
+        ``"boyd_tanh"``, and ``"seam"``.
+    seam_width : int, optional
+        Size of the inner SEAM mixing zone (``KDSEAM``, ``>= 0``) for ``method="seam"``.
+        Defaults to the axis E-zone width.
+    seam_mix_scale : float, optional
+        Dimensionless inner SEAM mixing scale ``L_mix > 0`` (``PLSEAM(1)``) for
+        ``method="seam"``. Defaults to ``boyd_scale`` (or ``2.0``).
     fft_friendly : bool, optional
         If ``True``, round total ``C+I+E`` dimensions up to the next even ``2^a 3^b 5^c``
         FFT-friendly size. Defaults to ``True`` when both ``e_width`` and ``target_shape``
@@ -551,6 +569,10 @@ def lam_extend_ezone(
     scale_arg = None if boyd_scale is None else float(boyd_scale)
     if scale_arg is not None and (not np.isfinite(scale_arg) or scale_arg <= 0.0):
         raise ValueError(f"boyd_scale must be finite and > 0, got {boyd_scale!r}")
+    seam_w_arg = None if seam_width is None else _parse_int_nonneg(seam_width, "seam_width")
+    seam_mix_arg = None if seam_mix_scale is None else float(seam_mix_scale)
+    if seam_mix_arg is not None and (not np.isfinite(seam_mix_arg) or seam_mix_arg <= 0.0):
+        raise ValueError(f"seam_mix_scale must be finite and > 0, got {seam_mix_scale!r}")
     _validate_chunk_size_arg(chunk_size, 1)
 
     fn = _load_native_fn("lam_extend_ezone")
@@ -564,7 +586,14 @@ def lam_extend_ezone(
             num_threads=num_threads,
             op_name="lam_extend_ezone",
             kernel_fn=lambda slab: fn(
-                slab, ey=int(ey), ex=int(ex), method=canon_method, boyd_scale=scale_arg, fft_friendly=False
+                slab,
+                ey=int(ey),
+                ex=int(ex),
+                method=canon_method,
+                boyd_scale=scale_arg,
+                seam_width=seam_w_arg,
+                seam_mix_scale=seam_mix_arg,
+                fft_friendly=False,
             ),
         )
 
@@ -604,12 +633,24 @@ def lam_extend_ezone(
         attrs["fullpos_ezone_offset_x"] = 0
         attrs["fullpos_ezone_y_dim"] = y_dim
         attrs["fullpos_ezone_x_dim"] = x_dim
-        if canon_method in ("boyd", "boyd_tanh"):
-            attrs["fullpos_ezone_boyd_scale"] = (
-                DEFAULT_BOYD_SCALE if scale_arg is None else scale_arg
-            )
+        if canon_method in ("boyd", "boyd_tanh", "seam"):
+            eff_boyd = DEFAULT_BOYD_SCALE if scale_arg is None else scale_arg
+            attrs["fullpos_ezone_boyd_scale"] = eff_boyd
+            if canon_method == "seam":
+                attrs["fullpos_ezone_seam_mix_scale"] = (
+                    eff_boyd if seam_mix_arg is None else seam_mix_arg
+                )
+                if seam_w_arg is not None:
+                    attrs["fullpos_ezone_seam_width"] = seam_w_arg
+                else:
+                    attrs.pop("fullpos_ezone_seam_width", None)
+            else:
+                attrs.pop("fullpos_ezone_seam_mix_scale", None)
+                attrs.pop("fullpos_ezone_seam_width", None)
         else:
             attrs.pop("fullpos_ezone_boyd_scale", None)
+            attrs.pop("fullpos_ezone_seam_mix_scale", None)
+            attrs.pop("fullpos_ezone_seam_width", None)
         attrs = append_history(
             attrs,
             f"fullpos lam_extend_ezone method={canon_method} ci=({ny_ci},{nx_ci}) ext=({ny_ext},{nx_ext})",

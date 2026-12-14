@@ -5177,4 +5177,75 @@ mod tests {
             assert!(max_abs_diff(&got, &reference) == 0.0, "tile={tile}");
         }
     }
+
+    #[test]
+    fn f32_symmetric_and_antisymmetric_gaussian_weight_parity() {
+        let grid = GaussianGridSpec::regular(32, 64).unwrap();
+        let trunc = 15_usize;
+        let plan = SpectralPlan::build(grid, trunc).unwrap();
+        let nspec2 = plan.geometry.nspec2;
+
+        // Build pure symmetric (even n-m) and pure antisymmetric (odd n-m) spectra
+        let base_spec = synthetic_spectrum(trunc, 77);
+        let mut sym_spec = vec![0.0_f64; nspec2];
+        let mut asym_spec = vec![0.0_f64; nspec2];
+        for m in 0..=trunc {
+            let m_off = plan.geometry.m_offsets[m];
+            for n in m..=trunc {
+                let idx = m_off + 2 * (n - m);
+                if (n - m) % 2 == 0 {
+                    sym_spec[idx] = base_spec[idx];
+                    sym_spec[idx + 1] = base_spec[idx + 1];
+                } else {
+                    asym_spec[idx] = base_spec[idx];
+                    asym_spec[idx + 1] = base_spec[idx + 1];
+                }
+            }
+        }
+
+        let mut two_specs = Vec::with_capacity(2 * nspec2);
+        two_specs.extend_from_slice(&sym_spec);
+        two_specs.extend_from_slice(&asym_spec);
+
+        let gp_f64 = plan.synthesis(&two_specs, 2).unwrap();
+        let gp_f32: Vec<f32> = gp_f64.iter().map(|&v| v as f32).collect();
+
+        let fit_f64 = plan.fit(&gp_f64, 2).unwrap();
+        let fit_f32 = plan.fit(&gp_f32, 2).unwrap();
+
+        // Both symmetric and antisymmetric paths apply Gaussian weights in f64 identically
+        // and achieve full f32 precision (~1e-6) with zero parity cross-leakage.
+        let mut max_sym_err = 0.0_f64;
+        let mut max_asym_err = 0.0_f64;
+        let mut max_leak = 0.0_f64;
+        for m in 0..=trunc {
+            let m_off = plan.geometry.m_offsets[m];
+            for n in m..=trunc {
+                let idx = m_off + 2 * (n - m);
+                if (n - m) % 2 == 0 {
+                    for c in 0..2 {
+                        max_sym_err =
+                            max_sym_err.max((fit_f32[idx + c] as f64 - fit_f64[idx + c]).abs());
+                        max_leak = max_leak.max((fit_f32[nspec2 + idx + c] as f64).abs());
+                    }
+                } else {
+                    for c in 0..2 {
+                        max_asym_err = max_asym_err.max(
+                            (fit_f32[nspec2 + idx + c] as f64 - fit_f64[nspec2 + idx + c]).abs(),
+                        );
+                        max_leak = max_leak.max((fit_f32[idx + c] as f64).abs());
+                    }
+                }
+            }
+        }
+        assert!(
+            max_sym_err < 1.0e-6,
+            "sym f32/f64 weight diff={max_sym_err:e}"
+        );
+        assert!(
+            max_asym_err < 1.0e-6,
+            "asym f32/f64 weight diff={max_asym_err:e}"
+        );
+        assert!(max_leak < 1.0e-6, "parity leakage={max_leak:e}");
+    }
 }

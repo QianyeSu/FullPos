@@ -108,10 +108,11 @@ fn lam_extend_ezone_typed<'py, T: FfiFloat>(
 }
 
 /// Extend regional LAM `C+I` field(s) `(..., ny, nx)` into a bi-periodic `C+I+E` domain
-/// `(..., ny_ext, nx_ext)` via Boyd (`erf`/`tanh`), OpenIFS `FPGELZ0` cubic Hermite spline,
-/// or Davies cosine-bell blending.
+/// `(..., ny_ext, nx_ext)` via Boyd (`erf`/`tanh`), `ESEAM` (`seam`), OpenIFS `FPGELZ0`
+/// cubic Hermite spline, or Davies cosine-bell blending.
 #[pyfunction]
-#[pyo3(signature = (values, *, ey=None, ex=None, method="boyd", boyd_scale=None, fft_friendly=false))]
+#[pyo3(signature = (values, *, ey=None, ex=None, method="boyd", boyd_scale=None, seam_width=None, seam_mix_scale=None, fft_friendly=false))]
+#[allow(clippy::too_many_arguments)]
 fn lam_extend_ezone<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
@@ -119,11 +120,15 @@ fn lam_extend_ezone<'py>(
     ex: Option<i64>,
     method: &str,
     boyd_scale: Option<f64>,
+    seam_width: Option<i64>,
+    seam_mix_scale: Option<f64>,
     fft_friendly: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ey_u = parse_opt_nonneg(ey, "ey")?;
     let ex_u = parse_opt_nonneg(ex, "ex")?;
-    let ez_method = EzoneMethod::parse(method, boyd_scale).map_err(error_to_py)?;
+    let seam_w = parse_opt_nonneg(seam_width, "seam_width")?;
+    let ez_method = EzoneMethod::parse_with_seam(method, boyd_scale, seam_w, seam_mix_scale)
+        .map_err(error_to_py)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, values),
         lam_extend_ezone_typed,

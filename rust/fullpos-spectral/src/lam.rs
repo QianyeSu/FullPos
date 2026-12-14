@@ -2985,4 +2985,26 @@ mod tests {
         assert!(max_abs_diff(&ref_dx, &chk_dx) < 1e-13);
         assert!(max_abs_diff(&ref_dy, &chk_dy) < 1e-13);
     }
+
+    #[test]
+    fn lam_degenerate_axis_1x1_and_1d_slices_f32_f64() {
+        for (nx, ny) in [(1_usize, 1_usize), (1, 12), (12, 1)] {
+            let npts = nx * ny;
+            let plan = LamSpectralPlan::build(nx, ny, 2000.0, 2000.0, nx / 2, ny / 2).unwrap();
+            let f64_in: Vec<f64> = (0..npts).map(|k| 275.0 + 0.5 * k as f64).collect();
+            let sp64 = plan.fit(&f64_in, 1).unwrap();
+            let gp64 = plan.synthesis(&sp64, 1).unwrap();
+            assert!(max_abs_diff(&gp64, &f64_in) < 1e-12, "({nx}x{ny})");
+
+            let f32_in: Vec<f32> = f64_in.iter().map(|&v| v as f32).collect();
+            let sp32 = plan.fit(&f32_in, 1).unwrap();
+            let gp32 = plan.synthesis(&sp32, 1).unwrap();
+            let err32 = f32_in
+                .iter()
+                .zip(&gp32)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(err32 < 1e-4, "({nx}x{ny}) f32 err={err32:e}");
+        }
+    }
 }
