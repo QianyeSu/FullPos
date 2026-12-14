@@ -12,10 +12,13 @@ from ._grid_utils import (
     _find_packed_dim,
     _horizontal_shape,
     _leading_coords,
-    _move_horizontal_from_end,
     _move_horizontal_to_end,
+    _move_horizontal_to_end_inv_perm,
+    _normalize_horizontal_axes,
     _packed_latitudes,
     _packed_longitudes,
+    _resolve_horizontal_axes,
+    _restore_horizontal_order,
 )
 from ._resource_budget import (
     OperatorCostProfile,
@@ -83,33 +86,71 @@ def _lazy_move_axes_to_end(
     darr: Any,
     expected_shape: tuple[int, ...],
     axis: int | tuple[int, ...],
-) -> tuple[Any, tuple[int, ...], tuple[int, ...] | None, int]:
+) -> tuple[Any, tuple[int, ...], tuple[int, ...] | None, tuple[int, ...]]:
     import dask.array as dask_da
 
     horiz_ndim = len(expected_shape)
-    axes_seq = (axis,) if isinstance(axis, int) else tuple(axis)
-    axes_norm: tuple[int, ...]
-    if len(axes_seq) == 1 and horiz_ndim == 2:
-        ax0 = int(axes_seq[0])
-        if ax0 < 0:
-            ax0 += darr.ndim
-        axes_norm = (ax0, ax0 + 1) if ax0 + 1 < darr.ndim else (ax0 - 1, ax0)
-    else:
-        axes_norm = tuple(int(a) + darr.ndim if int(a) < 0 else int(a) for a in axes_seq)
-    if len(axes_norm) != horiz_ndim:
-        raise ValueError(f"axis {axis!r} does not match horizontal ndim {horiz_ndim}")
-    if tuple(darr.shape[a] for a in axes_norm) != expected_shape:
-        raise ValueError(
-            f"horizontal slice shape {tuple(darr.shape[a] for a in axes_norm)} "
-            f"does not match expected {expected_shape}"
-        )
+    axes_norm = _resolve_horizontal_axes(darr, expected_shape, axis)
     lead_axes = tuple(i for i in range(darr.ndim) if i not in axes_norm)
     perm = lead_axes + axes_norm
     if perm == tuple(range(darr.ndim)):
-        return darr, darr.shape[: len(lead_axes)], None, horiz_ndim
+        return darr, darr.shape[: len(lead_axes)], None, axes_norm
     moved = dask_da.transpose(darr, perm)
     inv_perm = tuple(int(v) for v in np.argsort(perm))
-    return moved, moved.shape[: len(lead_axes)], inv_perm, horiz_ndim
+    return moved, moved.shape[: len(lead_axes)], inv_perm, axes_norm
+
+
+def _restore_regrid_axes(
+    arr: Any,
+    *,
+    target_shape: tuple[int, ...],
+    horiz_ndim: int,
+    inv_perm: tuple[int, ...] | None,
+    axes_norm: tuple[int, ...],
+) -> Any:
+    if inv_perm is None:
+        return arr
+    mod: Any
+    if is_dask_array(arr):
+        import dask.array as dask_da
+
+        mod = dask_da
+    else:
+        mod = np
+    if len(target_shape) == horiz_ndim:
+        return mod.transpose(arr, inv_perm)
+    target_ndim = len(target_shape)
+    leading_count = arr.ndim - target_ndim
+    output_order = _restore_horizontal_order(leading_count, target_ndim, axes_norm, horiz_ndim)
+    return mod.transpose(arr, output_order)
+
+
+def _align_target_mask_da(target_mask: Any, tgt_grid: GaussianGrid | RegularLatLonGrid) -> Any:
+    if target_mask is None or not is_dataarray(target_mask):
+        return target_mask
+    tgt_shape = _horizontal_shape(tgt_grid)
+    if tgt_grid.is_reduced:
+        assert isinstance(tgt_grid, GaussianGrid)
+        pdim = _find_packed_dim(target_mask, tgt_grid)
+        if tuple(str(d) for d in target_mask.dims) != (pdim,):
+            raise ValueError(
+                f"target_mask dims {tuple(target_mask.dims)} must be ({pdim!r},) for reduced target grid"
+            )
+        return np.asarray(target_mask.values, dtype=bool)
+    tm_dims = tuple(str(d) for d in target_mask.dims)
+    for expected_dims in (("latitude", "longitude"), ("lat", "lon")):
+        if set(tm_dims) == set(expected_dims) and target_mask.ndim == 2:
+            if tm_dims != expected_dims:
+                target_mask = target_mask.transpose(*expected_dims)
+            arr = np.asarray(target_mask.values, dtype=bool)
+            if arr.shape != tgt_shape:
+                raise ValueError(
+                    f"target_mask shape {arr.shape} does not match target shape {tgt_shape}"
+                )
+            return arr
+    raise ValueError(
+        f"target_mask dims {tm_dims} must be ('latitude', 'longitude') or ('lat', 'lon') for regular target grid"
+    )
 
 
 def _lazy_masked_regrid_array(
@@ -134,35 +175,70 @@ def _lazy_masked_regrid_array(
 
     expected_shape = _horizontal_shape(src_grid)
     target_shape = _horizontal_shape(tgt_grid)
-    moved, lead_shape, inv_perm, horiz_ndim = _lazy_move_axes_to_end(darr, expected_shape, axis)
+    horiz_ndim = len(expected_shape)
+    moved, lead_shape, inv_perm, axes_norm = _lazy_move_axes_to_end(darr, expected_shape, axis)
     rechunk_spec = {moved.ndim - horiz_ndim + i: -1 for i in range(horiz_ndim)}
     moved_r = moved.rechunk(rechunk_spec)
     val_dtype = np.dtype(np.float32) if np.dtype(moved_r.dtype) == np.float32 else np.dtype(np.float64)
     lead_chunks = moved_r.chunks[: len(lead_shape)]
     out_chunks = lead_chunks + tuple((int(s),) for s in target_shape)
 
+    eff_target_mask = _align_target_mask_da(target_mask, tgt_grid)
+
     static_src_mask = None
-    mask_is_full = False
+    sm_d: Any = None
+    mask_is_static_dask = False
     if source_mask is not None:
-        sm = np.asarray(source_mask, dtype=bool)
-        if sm.shape == expected_shape:
-            static_src_mask = sm.reshape((src_grid.size,))
-        elif sm.shape == darr.shape:
-            mask_is_full = True
-            sm_moved, _, _ = _move_horizontal_to_end(sm, expected_shape, axis)
-            sm_d = dask_da.from_array(sm_moved, chunks=moved_r.chunks)
+        sm_in = (
+            source_mask.data
+            if is_dask_xarray(source_mask)
+            else (source_mask.values if is_dataarray(source_mask) else source_mask)
+        )
+        if is_dask_array(sm_in):
+            sm_bool: Any = sm_in.astype(bool)
+            if sm_bool.shape == expected_shape:
+                mask_is_static_dask = True
+                if lead_shape:
+                    sm_exp = sm_bool[(None,) * len(lead_shape) + (slice(None),) * horiz_ndim]
+                    sm_d = sm_exp.rechunk({len(lead_shape) + i: -1 for i in range(horiz_ndim)})
+                else:
+                    sm_d = sm_bool.rechunk({i: -1 for i in range(horiz_ndim)})
+            elif sm_bool.shape == darr.shape:
+                sm_moved, _, _, _ = _lazy_move_axes_to_end(sm_bool, expected_shape, axis)
+                sm_d = sm_moved.rechunk(moved_r.chunks)
+            else:
+                raise ValueError(
+                    f"source_mask shape {sm_bool.shape} does not match source shape {expected_shape} or {darr.shape}"
+                )
         else:
-            raise ValueError(
-                f"source_mask shape {sm.shape} does not match source shape {expected_shape} or {darr.shape}"
-            )
+            sm = np.asarray(sm_in, dtype=bool)
+            if sm.shape == expected_shape:
+                static_src_mask = sm.reshape((src_grid.size,))
+            elif sm.shape == darr.shape:
+                sm_moved, _, _ = _move_horizontal_to_end(sm, expected_shape, axis)
+                sm_d = dask_da.from_array(sm_moved, chunks=moved_r.chunks)
+            else:
+                raise ValueError(
+                    f"source_mask shape {sm.shape} does not match source shape {expected_shape} or {darr.shape}"
+                )
 
     drop_axis = tuple(range(len(lead_shape), moved_r.ndim))
     new_axis = tuple(range(len(lead_shape), len(lead_shape) + len(target_shape)))
 
     def _run_block(block: np.ndarray, m_block: np.ndarray | None = None) -> np.ndarray:
         b_lead = block.shape[: len(lead_shape)]
+        if block.size == 0:
+            return np.empty(b_lead + target_shape, dtype=val_dtype)
         b_flat = block.reshape((-1, src_grid.size))
-        b_mask = m_block.reshape((-1, src_grid.size)) if m_block is not None else static_src_mask
+        b_mask: np.ndarray[Any, Any] | None
+        if m_block is not None:
+            b_mask = (
+                m_block.reshape((src_grid.size,))
+                if mask_is_static_dask
+                else m_block.reshape((-1, src_grid.size))
+            )
+        else:
+            b_mask = static_src_mask
         out_flat = masked_regrid_chunks(
             b_flat,
             source_grid=src_grid,
@@ -172,7 +248,7 @@ def _lazy_masked_regrid_array(
             method=method,
             shape_preserving=shape_preserving,
             source_mask=b_mask,
-            target_mask=target_mask,
+            target_mask=eff_target_mask,
             average_radius=average_radius,
             fallback_radius=fallback_radius,
             missing_policy=missing_policy,
@@ -181,7 +257,7 @@ def _lazy_masked_regrid_array(
         )
         return out_flat.reshape(b_lead + target_shape)
 
-    if mask_is_full:
+    if sm_d is not None:
         out_d = dask_da.map_blocks(
             _run_block,
             moved_r,
@@ -201,14 +277,13 @@ def _lazy_masked_regrid_array(
             new_axis=new_axis,
         )
 
-    if inv_perm is None:
-        return out_d
-    # Restore axis order when 2D->2D or 1D->1D; for 2D->1D (reduced Gaussian) place packed axis at min pos
-    if len(target_shape) == horiz_ndim:
-        return dask_da.transpose(out_d, inv_perm)
-    axes_seq = (axis,) if isinstance(axis, int) else tuple(axis)
-    pos = min(int(a) + darr.ndim if int(a) < 0 else int(a) for a in axes_seq)
-    return dask_da.moveaxis(out_d, -1, pos)
+    return _restore_regrid_axes(
+        out_d,
+        target_shape=target_shape,
+        horiz_ndim=horiz_ndim,
+        inv_perm=inv_perm,
+        axes_norm=axes_norm,
+    )
 
 
 @overload
@@ -301,9 +376,12 @@ def masked_regrid_values(
     """
     src_grid = _ensure_surface_grid(source_grid)
     tgt_grid = _ensure_surface_grid(target_grid)
-    if is_dask_array(values):
+    if is_dask_array(values) or is_dask_array(source_mask) or is_dask_xarray(source_mask):
+        import dask.array as dask_da
+
+        d_vals = values if is_dask_array(values) else dask_da.from_array(np.asarray(values))
         return _lazy_masked_regrid_array(
-            values,
+            d_vals,
             src_grid=src_grid,
             tgt_grid=tgt_grid,
             axis=axis,
@@ -322,7 +400,8 @@ def masked_regrid_values(
     arr = np.asarray(values)
     expected_shape = _horizontal_shape(src_grid)
     horizontal_ndim = len(expected_shape)
-    moved, leading_shape, original_axes = _move_horizontal_to_end(arr, expected_shape, axis)
+    axes_norm = _resolve_horizontal_axes(arr, expected_shape, axis)
+    moved, leading_shape, inv_perm = _move_horizontal_to_end_inv_perm(arr, expected_shape, axis)
     flat = moved.reshape((-1, src_grid.size))
 
     flat_src_mask: np.ndarray[Any, Any] | None = None
@@ -356,9 +435,13 @@ def masked_regrid_values(
     )
     target_shape = _horizontal_shape(tgt_grid)
     result = out.reshape(leading_shape + target_shape)
-    if original_axes is None:
-        return result
-    return _move_horizontal_from_end(result, target_shape, original_axes, horizontal_ndim)
+    return _restore_regrid_axes(
+        result,
+        target_shape=target_shape,
+        horiz_ndim=horizontal_ndim,
+        inv_perm=inv_perm,
+        axes_norm=axes_norm,
+    )
 
 
 def masked_regrid_data_array(
@@ -394,15 +477,53 @@ def masked_regrid_data_array(
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
     leading_shape = transposed.shape[: len(leading_dims)]
+    expected_hshape = _horizontal_shape(src_grid)
 
-    if is_dask_xarray(transposed):
-        sm_raw = source_mask.values if is_dataarray(source_mask) else source_mask
-        if sm_raw is not None:
-            sm_arr = np.asarray(sm_raw, dtype=bool)
-            if sm_arr.shape != _horizontal_shape(src_grid) and sm_arr.size == src_grid.size:
-                sm_raw = sm_arr.reshape(_horizontal_shape(src_grid))
+    aligned_source_mask: Any = source_mask
+    if is_dataarray(source_mask):
+        sm_dims = tuple(str(d) for d in source_mask.dims)
+        if not set(horizontal_dims).issubset(sm_dims) or not set(sm_dims).issubset(target_dims):
+            raise ValueError(
+                f"source_mask dims {sm_dims} must match {horizontal_dims} or a subset of {target_dims}"
+            )
+        aligned_dims = tuple(d for d in target_dims if d in sm_dims)
+        if sm_dims != aligned_dims:
+            source_mask = source_mask.transpose(*aligned_dims)
+        sm_raw = (
+            source_mask.data
+            if is_dask_xarray(source_mask)
+            else np.asarray(source_mask.values, dtype=bool)
+        )
+        if aligned_dims != horizontal_dims and aligned_dims != target_dims:
+            idx = tuple(slice(None) if d in aligned_dims else None for d in target_dims)
+            if is_dask_array(sm_raw):
+                import dask.array as dask_da
+
+                sm_raw = dask_da.broadcast_to(sm_raw[idx], transposed.shape)
+            else:
+                sm_raw = np.broadcast_to(sm_raw[idx], transposed.shape)
+        aligned_source_mask = sm_raw
+    elif source_mask is not None and not is_dask_array(source_mask):
+        sm_np = np.asarray(source_mask, dtype=bool)
+        if sm_np.shape != expected_hshape and sm_np.shape != transposed.shape:
+            if sm_np.ndim == 1 and sm_np.size == src_grid.size:
+                sm_np = sm_np.reshape(expected_hshape)
+            else:
+                raise ValueError(
+                    f"source_mask shape {sm_np.shape} does not match source shape {expected_hshape} or {transposed.shape}"
+                )
+        aligned_source_mask = sm_np
+
+    eff_target_mask = _align_target_mask_da(target_mask, tgt_grid)
+
+    if is_dask_xarray(transposed) or is_dask_array(aligned_source_mask):
+        d_vals = transposed.data
+        if not is_dask_array(d_vals):
+            import dask.array as dask_da
+
+            d_vals = dask_da.from_array(np.asarray(d_vals))
         stacked: Any = _lazy_masked_regrid_array(
-            transposed.data,
+            d_vals,
             src_grid=src_grid,
             tgt_grid=tgt_grid,
             axis=tuple(range(-len(horizontal_dims), 0)),
@@ -410,8 +531,8 @@ def masked_regrid_data_array(
             missing_value=missing_value,
             method=method,
             shape_preserving=shape_preserving,
-            source_mask=sm_raw,
-            target_mask=target_mask,
+            source_mask=aligned_source_mask,
+            target_mask=eff_target_mask,
             average_radius=average_radius,
             fallback_radius=fallback_radius,
             missing_policy=missing_policy,
@@ -426,14 +547,12 @@ def masked_regrid_data_array(
         flat = raw_vals.reshape((-1, src_grid.size))
 
         flat_src_mask: np.ndarray[Any, Any] | None = None
-        if source_mask is not None:
-            sm = np.asarray(source_mask.values if is_dataarray(source_mask) else source_mask, dtype=bool)
-            if sm.size == src_grid.size:
+        if aligned_source_mask is not None:
+            sm = np.asarray(aligned_source_mask, dtype=bool)
+            if sm.shape == expected_hshape:
                 flat_src_mask = sm.reshape((src_grid.size,))
-            elif sm.size == flat.size:
-                flat_src_mask = sm.reshape(flat.shape)
             else:
-                raise ValueError("source_mask size does not match source horizontal or full shape")
+                flat_src_mask = sm.reshape(flat.shape)
 
         out = masked_regrid_chunks(
             flat,
@@ -444,7 +563,7 @@ def masked_regrid_data_array(
             method=method,
             shape_preserving=shape_preserving,
             source_mask=flat_src_mask,
-            target_mask=target_mask,
+            target_mask=eff_target_mask,
             average_radius=average_radius,
             fallback_radius=fallback_radius,
             missing_policy=missing_policy,
@@ -600,7 +719,7 @@ def masked_regrid_chunks(
 
     flat_tgt_mask = None
     if target_mask is not None:
-        raw_tm = target_mask.values if is_dataarray(target_mask) else target_mask
+        raw_tm = _align_target_mask_da(target_mask, tgt_grid)
         tgt_mask_arr = np.asarray(raw_tm, dtype=bool).reshape(tgt_shape)
         flat_tgt_mask = np.ascontiguousarray(tgt_mask_arr.reshape(-1), dtype=bool)
 
@@ -706,12 +825,30 @@ def _output_attrs(
     return out
 
 
-def _as_raw(val: Any) -> Any:
+def _align_da_to_ref_raw(val: Any, ref_dims: tuple[str, ...] | None = None) -> Any:
     if val is None:
         return None
     if is_dataarray(val):
+        if ref_dims is not None:
+            v_dims = tuple(str(d) for d in val.dims)
+            if not set(v_dims).issubset(ref_dims):
+                raise ValueError(
+                    f"DataArray dims {v_dims} are not compatible with reference dims {ref_dims}"
+                )
+            present = tuple(d for d in ref_dims if d in v_dims)
+            if v_dims != present:
+                val = val.transpose(*present)
+            raw = val.data if is_dask_xarray(val) else np.asarray(val.values)
+            if len(present) < len(ref_dims):
+                idx = tuple(slice(None) if d in v_dims else None for d in ref_dims)
+                return raw[idx]
+            return raw
         return val.data if is_dask_xarray(val) else np.asarray(val.values)
     return val if is_dask_array(val) else np.asarray(val)
+
+
+def _as_raw(val: Any) -> Any:
+    return _align_da_to_ref_raw(val, None)
 
 
 def _wrap_like(arr: Any, template, name: str | None = None):
@@ -725,6 +862,35 @@ def _wrap_like(arr: Any, template, name: str | None = None):
             attrs=dict(template.attrs),
         )
     return arr
+
+
+def _wrap_surface_output(
+    arr: Any,
+    orig_template: Any,
+    *,
+    ref_da: Any | None,
+    ref_dims: tuple[str, ...] | None,
+    broadcast_shape: tuple[int, ...],
+    name: str,
+) -> Any:
+    if not is_dataarray(orig_template):
+        return arr
+    if ref_dims is not None and orig_template.shape == broadcast_shape:
+        orig_dims = tuple(str(d) for d in orig_template.dims)
+        if orig_dims != ref_dims:
+            aligned_tmpl = orig_template.transpose(*ref_dims)
+            return _wrap_like(arr, aligned_tmpl, name=name).transpose(*orig_dims)
+        return _wrap_like(arr, orig_template, name=name)
+    if ref_da is not None and ref_da.shape == broadcast_shape:
+        xr = import_xarray()
+        return xr.DataArray(
+            arr,
+            dims=ref_da.dims,
+            coords=ref_da.coords,
+            name=name,
+            attrs=dict(orig_template.attrs),
+        )
+    return _wrap_like(arr, orig_template, name=name)
 
 
 def _surface_pointwise_slab_run(
@@ -785,13 +951,31 @@ def _lazy_map_aligned_arrays(
 ) -> Any:
     import dask.array as dask_da
 
-    d_primary = next(a for a in arrays if is_dask_array(a))
-    eff_chunks = d_primary.chunks if target_chunks is None else target_chunks
+    eff_shape = (
+        np.broadcast_shapes(*(a.shape for a in arrays))
+        if broadcast_shape is None
+        else broadcast_shape
+    )
+    dask_items = [a for a in arrays if is_dask_array(a)]
+    d_primary = max(dask_items, key=lambda x: x.ndim)
+    raw_chunks = d_primary.chunks if target_chunks is None else target_chunks
+    if len(raw_chunks) < len(eff_shape):
+        n_pad = len(eff_shape) - len(raw_chunks)
+        raw_chunks = tuple((int(s),) for s in eff_shape[:n_pad]) + tuple(raw_chunks)
+    eff_chunks = tuple(
+        (int(eff_shape[i]),) if (sum(c) == 1 and eff_shape[i] != 1) else tuple(c)
+        for i, c in enumerate(raw_chunks)
+    )
     aligned: list[Any] = []
     for a in arrays:
-        da_item = a if is_dask_array(a) else dask_da.from_array(a, chunks=eff_chunks)
-        if broadcast_shape is not None and da_item.ndim != len(broadcast_shape):
-            da_item = dask_da.broadcast_to(da_item, broadcast_shape)
+        if is_dask_array(a):
+            da_item = a
+        elif a.shape == eff_shape:
+            da_item = dask_da.from_array(a, chunks=eff_chunks)
+        else:
+            da_item = dask_da.from_array(a, chunks="auto" if a.ndim == 0 else a.shape)
+        if da_item.shape != eff_shape:
+            da_item = dask_da.broadcast_to(da_item, eff_shape)
         if da_item.chunks != eff_chunks:
             da_item = da_item.rechunk(eff_chunks)
         aligned.append(da_item)
@@ -819,6 +1003,19 @@ def _run_dict_slabbed(
     policy: PlannerPolicy | None = None,
 ) -> dict[str, np.ndarray]:
     eff_policy = coerce_planner_policy(policy)
+
+    def _bcast_slice(start: int | None = None, stop: int | None = None) -> list[Any]:
+        res: list[Any] = []
+        for a in inputs:
+            if a is None:
+                res.append(None)
+            elif start is not None and stop is not None and a.shape == lead_shape:
+                res.append(a[start:stop])
+            else:
+                b = a if a.shape == lead_shape else np.broadcast_to(a, lead_shape)
+                res.append(b[start:stop] if (start is not None and stop is not None) else b)
+        return res
+
     with scoped_threads(budget.num_threads if budget is not None else None):
         if len(lead_shape) >= 2 and lead_shape[0] > 1:
             n_units = int(lead_shape[0])
@@ -844,17 +1041,13 @@ def _run_dict_slabbed(
             if slab_k < n_units:
                 raw_out: dict[str, np.ndarray] = {}
                 for start, stop in _chunk_slices(n_units, slab_k):
-                    s_in = [
-                        (a[start:stop] if a is not None and a.shape == lead_shape else a)
-                        for a in inputs
-                    ]
-                    part = kernel_fn(s_in)
+                    part = kernel_fn(_bcast_slice(start, stop))
                     for k, arr_p in part.items():
                         if k not in raw_out:
                             raw_out[k] = np.empty((n_units,) + arr_p.shape[1:], dtype=arr_p.dtype)
                         raw_out[k][start:stop] = arr_p
                 return raw_out
-        return kernel_fn(inputs)
+        return kernel_fn(_bcast_slice())
 
 
 def correct_surface_orography(
@@ -886,17 +1079,27 @@ def correct_surface_orography(
     """
     from .interpolation.kernels import correct_surface_orography_kernel
 
-    src_o = _as_raw(source_orography)
-    tgt_o = _as_raw(target_orography)
     opt_inputs = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
-    opt_raw = {k: _as_raw(v) for k, v in opt_inputs.items()}
-    active_keys = [k for k, v in opt_raw.items() if v is not None]
+    active_keys = [k for k, v in opt_inputs.items() if v is not None]
+    if not active_keys:
+        with scoped_threads(budget.num_threads if budget is not None else None):
+            return {}
+
+    da_candidates = [
+        v for v in (*(opt_inputs[k] for k in active_keys), source_orography, target_orography) if is_dataarray(v)
+    ]
+    ref_da = max(da_candidates, key=lambda x: x.ndim) if da_candidates else None
+    ref_dims = tuple(str(d) for d in ref_da.dims) if ref_da is not None else None
+
+    src_o = _align_da_to_ref_raw(source_orography, ref_dims)
+    tgt_o = _align_da_to_ref_raw(target_orography, ref_dims)
+    opt_raw = {k: _align_da_to_ref_raw(opt_inputs[k], ref_dims) for k in active_keys}
     templates = opt_inputs
+    broadcast_shape = np.broadcast_shapes(
+        src_o.shape, tgt_o.shape, *(opt_raw[k].shape for k in active_keys)
+    )
 
     if is_dask_array(src_o) or is_dask_array(tgt_o) or any(is_dask_array(opt_raw[k]) for k in active_keys):
-        if not active_keys:
-            return {}
-        d_first = next(a for a in [src_o, tgt_o, *(opt_raw[k] for k in active_keys)] if is_dask_array(a))
         first_active = opt_raw[active_keys[0]]
 
         def _blk_stack(b_so: np.ndarray, b_to: np.ndarray, *b_opts: np.ndarray) -> np.ndarray:
@@ -918,20 +1121,20 @@ def correct_surface_orography(
             [src_o, tgt_o, *(opt_raw[k] for k in active_keys)],
             _blk_stack,
             out_dtype=sample_dtype,
-            target_chunks=d_first.chunks,
-            broadcast_shape=first_active.shape,
+            broadcast_shape=broadcast_shape,
             out_keys_len=len(active_keys),
         )
         return {
-            k: _wrap_like(stacked[i], templates.get(k), name=k)
+            k: _wrap_surface_output(
+                stacked[i],
+                templates.get(k),
+                ref_da=ref_da,
+                ref_dims=ref_dims,
+                broadcast_shape=broadcast_shape,
+                name=k,
+            )
             for i, k in enumerate(active_keys)
         }
-
-    if not active_keys:
-        with scoped_threads(budget.num_threads if budget is not None else None):
-            return {}
-
-    lead_shape = opt_raw[active_keys[0]].shape
 
     def _run_orog(s_in: list[Any]) -> dict[str, np.ndarray]:
         kw_s = {k: s_in[2 + i] for i, k in enumerate(active_keys)}
@@ -948,7 +1151,7 @@ def correct_surface_orography(
 
     raw = _run_dict_slabbed(
         [src_o, tgt_o, *(opt_raw[k] for k in active_keys)],
-        lead_shape=lead_shape,
+        lead_shape=broadcast_shape,
         itemsize=8,
         op_name="correct_surface_orography",
         scratch_mult=max(2, len(active_keys)),
@@ -957,7 +1160,17 @@ def correct_surface_orography(
         budget=budget,
         policy=policy,
     )
-    return {k: _wrap_like(v, templates.get(k), name=k) for k, v in raw.items()}
+    return {
+        k: _wrap_surface_output(
+            v,
+            templates.get(k),
+            ref_da=ref_da,
+            ref_dims=ref_dims,
+            broadcast_shape=broadcast_shape,
+            name=k,
+        )
+        for k, v in raw.items()
+    }
 
 
 def clip_physical_fields(
@@ -986,11 +1199,11 @@ def clip_physical_fields(
     """
     from .interpolation.kernels import clip_physical_field_kernel
 
-    lsm_arr = _as_raw(lsm)
-    ts_arr = _as_raw(surface_temperature)
-
     def _clip_one(val: Any, kind: str, template: Any) -> Any:
-        raw = _as_raw(val)
+        ref_dims = tuple(str(d) for d in val.dims) if is_dataarray(val) else None
+        raw = _align_da_to_ref_raw(val, ref_dims)
+        lsm_arr = _align_da_to_ref_raw(lsm, ref_dims)
+        ts_arr = _align_da_to_ref_raw(surface_temperature, ref_dims)
         if is_dask_array(raw) or is_dask_array(lsm_arr) or is_dask_array(ts_arr):
             arrays: list[Any] = [raw]
             has_lsm = lsm_arr is not None
@@ -1017,15 +1230,18 @@ def clip_physical_fields(
                     threshold=threshold,
                 )
 
-            out_d = _lazy_map_aligned_arrays(arrays, _blk, out_dtype=np.dtype(raw.dtype))
+            out_dtype = np.dtype(np.float32) if np.dtype(raw.dtype) == np.float32 else np.dtype(np.float64)
+            out_d = _lazy_map_aligned_arrays(arrays, _blk, out_dtype=out_dtype)
             return _wrap_like(out_d, template)
 
         def _run_chunk(chunk_arr: np.ndarray) -> np.ndarray:
+            b_lsm = None if lsm_arr is None else np.broadcast_to(lsm_arr, chunk_arr.shape)
+            b_ts = None if ts_arr is None else np.broadcast_to(ts_arr, chunk_arr.shape)
             return clip_physical_field_kernel(
                 chunk_arr,
                 kind,
-                lsm=lsm_arr if (lsm_arr is None or lsm_arr.shape != raw.shape) else lsm_arr[: chunk_arr.shape[0]],
-                surface_temperature=ts_arr if (ts_arr is None or ts_arr.shape != raw.shape) else ts_arr[: chunk_arr.shape[0]],
+                lsm=b_lsm,
+                surface_temperature=b_ts,
                 min_val=min_val,
                 max_val=max_val,
                 sea_val=sea_val,
@@ -1047,8 +1263,8 @@ def clip_physical_fields(
                 clipped = clip_physical_field_kernel(
                     raw,
                     kind,
-                    lsm=lsm_arr,
-                    surface_temperature=ts_arr,
+                    lsm=None if lsm_arr is None else np.broadcast_to(lsm_arr, raw.shape),
+                    surface_temperature=None if ts_arr is None else np.broadcast_to(ts_arr, raw.shape),
                     min_val=min_val,
                     max_val=max_val,
                     sea_val=sea_val,
@@ -1109,15 +1325,15 @@ def diagnose_surface_achmt(
     """
     from .interpolation.kernels import diagnose_surface_achmt_kernel
 
+    ref_dims = tuple(str(d) for d in t_low.dims) if is_dataarray(t_low) else None
     inputs = [
-        _as_raw(x)
+        _align_da_to_ref_raw(x, ref_dims)
         for x in (t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf)
     ]
     out_names = ("t2m", "q2m", "rh2m", "u10m", "v10m", "wind_speed_10m")
+    broadcast_shape = np.broadcast_shapes(*(a.shape for a in inputs if a is not None))
 
     if any(is_dask_array(a) for a in inputs if a is not None):
-        primary = inputs[0]
-        d_primary = primary if is_dask_array(primary) else next(a for a in inputs if is_dask_array(a))
         active_pos = [i for i, a in enumerate(inputs) if a is not None]
 
         def _blk_achmt(*blocks: np.ndarray) -> np.ndarray:
@@ -1143,12 +1359,12 @@ def diagnose_surface_achmt(
             )
             return np.stack([res[k] for k in out_names], axis=0)
 
-        out_dtype = np.dtype(np.float32) if np.dtype(d_primary.dtype) == np.float32 else np.dtype(np.float64)
+        out_dtype = np.dtype(np.float32) if np.dtype(inputs[0].dtype) == np.float32 else np.dtype(np.float64)
         stacked = _lazy_map_aligned_arrays(
             [inputs[i] for i in active_pos],
             _blk_achmt,
             out_dtype=out_dtype,
-            target_chunks=d_primary.chunks,
+            broadcast_shape=broadcast_shape,
             out_keys_len=len(out_names),
         )
         raw = {k: stacked[i] for i, k in enumerate(out_names)}
@@ -1176,7 +1392,7 @@ def diagnose_surface_achmt(
 
         raw = _run_dict_slabbed(
             inputs,
-            lead_shape=t_arr.shape,
+            lead_shape=broadcast_shape,
             itemsize=t_arr.dtype.itemsize,
             op_name="diagnose_surface_achmt",
             scratch_mult=14,
@@ -1255,7 +1471,9 @@ def _run_modify_precip_slabbed(
             res = _call_modify_precip(_ectrans, arr_c.reshape(tail_shape), pl_arr)
         return res.reshape(tail_shape)
 
-    n_fields = max(1, math.prod(lead_shape))
+    n_fields = math.prod(lead_shape)
+    if n_fields == 0:
+        return np.empty(lead_shape + tail_shape, dtype=work_dtype)
     flat = arr_c.reshape((n_fields, *tail_shape))
     cols = max(1, math.prod(tail_shape))
     op = OperatorCostProfile(
@@ -1437,8 +1655,9 @@ def modify_precipitation_field(
             return dask_da.moveaxis(out_d, -1, ax_norm) if ax_norm != values.ndim - 1 else out_d
         if values.ndim < 2:
             raise ValueError("regular modify_precipitation_field requires at least 2D array (nlat, nlon) or source_pl")
-        ax_seq = (values.ndim - 2, values.ndim - 1) if axis is None else ((axis,) if isinstance(axis, int) else tuple(axis))
-        moved, lshape, iperm, _ = _lazy_move_axes_to_end(values, (values.shape[ax_seq[0]], values.shape[ax_seq[1]]), ax_seq)
+        axes_norm = _normalize_horizontal_axes(values.ndim, 2, axis)
+        tail_shape = (int(values.shape[axes_norm[0]]), int(values.shape[axes_norm[1]]))
+        moved, lshape, iperm, _ = _lazy_move_axes_to_end(values, tail_shape, axes_norm)
         out_d = _lazy_modify_precip(
             moved,
             tail_ndim=2,
@@ -1471,36 +1690,19 @@ def modify_precipitation_field(
 
     if arr.ndim < 2:
         raise ValueError("regular modify_precipitation_field requires at least 2D array (nlat, nlon) or source_pl")
-    axes: tuple[int, ...] | None
-    lead_axes: tuple[int, ...] = ()
-    if axis is not None:
-        axis_seq = (axis,) if isinstance(axis, int) else tuple(axis)
-        axes = tuple(int(a) + arr.ndim if int(a) < 0 else int(a) for a in axis_seq)
-        lead_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-        perm = lead_axes + axes
-        if perm == tuple(range(arr.ndim)):
-            moved = arr
-            axes = None
-        else:
-            moved = np.transpose(arr, perm)
-    else:
-        moved = arr
-        axes = None
-    lead_shape = moved.shape[:-2]
-    nlat, nlon = moved.shape[-2], moved.shape[-1]
+    axes_norm = _normalize_horizontal_axes(arr.ndim, 2, axis)
+    tail_shape = (int(arr.shape[axes_norm[0]]), int(arr.shape[axes_norm[1]]))
+    moved, lead_shape, inv_perm = _move_horizontal_to_end_inv_perm(arr, tail_shape, axes_norm)
     res = _run_modify_precip_slabbed(
         moved,
-        tail_shape=(nlat, nlon),
+        tail_shape=tail_shape,
         lead_shape=lead_shape,
         pl_arr=None,
         chunk_size=chunk_size,
         budget=budget,
         policy=policy,
     )
-    if axes is not None:
-        inv = np.argsort(lead_axes + axes)
-        return np.transpose(res, inv)
-    return res
+    return np.transpose(res, inv_perm) if inv_perm is not None else res
 
 
 _CfgT = TypeVar("_CfgT", "SimRefMaxConfig", "SimReflectivityConfig")
