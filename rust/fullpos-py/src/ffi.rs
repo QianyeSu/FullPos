@@ -644,6 +644,82 @@ pub(crate) fn extract_mapping_items<'py>(
     Ok(out)
 }
 
+fn unsigned_dtype_max(dtype_name: &str) -> Option<i128> {
+    match dtype_name {
+        "uint8" => Some(u8::MAX as i128),
+        "uint32" => Some(u32::MAX as i128),
+        _ => None,
+    }
+}
+
+fn is_matching_unsigned_dtype(
+    py: Python<'_>,
+    arr: &Bound<'_, PyUntypedArray>,
+    dtype_name: &str,
+) -> bool {
+    match dtype_name {
+        "uint8" => arr.dtype().is_equiv_to(&dtype::<u8>(py)),
+        "uint32" => arr.dtype().is_equiv_to(&dtype::<u32>(py)),
+        _ => false,
+    }
+}
+
+#[inline(never)]
+fn validate_and_coerce_unsigned<'py>(
+    py: Python<'py>,
+    np: &Bound<'py, PyModule>,
+    obj: &Bound<'py, PyAny>,
+    dtype_name: &str,
+    method: &str,
+    fortran: bool,
+    u_max: i128,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
+        if is_matching_unsigned_dtype(py, untyped, dtype_name) {
+            let is_ok = if fortran {
+                untyped.is_fortran_contiguous()
+            } else {
+                untyped.is_c_contiguous()
+            };
+            if is_ok {
+                return Ok(obj.clone());
+            }
+            return np.call_method1(method, (obj, dtype_name));
+        }
+    }
+    let arr_obj = np.call_method1("asarray", (obj,))?;
+    let arr = arr_obj
+        .cast::<PyUntypedArray>()
+        .map_err(|_| PyTypeError::new_err(format!("expected an integer array for {dtype_name}")))?;
+    if is_matching_unsigned_dtype(py, arr, dtype_name) {
+        return np.call_method1(method, (&arr_obj, dtype_name));
+    }
+    let dt = arr.dtype();
+    let kind: String = dt.getattr("kind")?.extract()?;
+    if kind != "i" && kind != "u" {
+        return Err(PyTypeError::new_err(format!(
+            "expected integer values for {dtype_name}, got dtype {dt}"
+        )));
+    }
+    let size: usize = arr.shape().iter().copied().product();
+    if size > 0 {
+        let min_val: i128 = arr_obj
+            .call_method0("min")?
+            .call_method0("item")?
+            .extract()?;
+        let max_val: i128 = arr_obj
+            .call_method0("max")?
+            .call_method0("item")?
+            .extract()?;
+        if min_val < 0 || max_val > u_max {
+            return Err(PyValueError::new_err(format!(
+                "{dtype_name} values must be in 0..={u_max}, got range {min_val}..={max_val}"
+            )));
+        }
+    }
+    np.call_method1(method, (&arr_obj, dtype_name))
+}
+
 #[inline(never)]
 pub(crate) fn coerce_contiguous<'py>(
     py: Python<'py>,
@@ -657,6 +733,9 @@ pub(crate) fn coerce_contiguous<'py>(
     } else {
         "ascontiguousarray"
     };
+    if let Some(u_max) = unsigned_dtype_max(dtype_name) {
+        return validate_and_coerce_unsigned(py, &np, obj, dtype_name, method, fortran, u_max);
+    }
     np.call_method1(method, (obj, dtype_name))
 }
 
