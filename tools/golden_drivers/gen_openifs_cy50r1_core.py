@@ -465,7 +465,7 @@ def _build_laitlif_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     stddis_w = _f64([[0.70, 1.30, 0.95], [0.85, 1.20, 0.80]])
 
     nlev, ncol = qlev.shape
-    kslb1 = 2 * nlev * ncol + 6
+    kslb1 = 4 * nlev * ncol + 8
     pxsl = np.zeros((nlev + 2, kslb1), dtype=np.float64)
     kl0 = np.zeros((4, nlev, ncol), dtype=np.int32)
     wdlat = np.zeros((nlev, ncol), dtype=np.float64)
@@ -507,7 +507,7 @@ def _build_laitlif_cases(lib: ctypes.CDLL) -> dict[str, Any]:
             wdlomad2[k, j] = wdlomad1[k, j]
             wdvermad[k, j] = 0.5 + (wver - 0.5) * float(stddis_w[k, j])
 
-            base1 = 2 * (k * ncol + j)
+            base1 = 4 * (k * ncol + j)
             kl0[1, k, j] = base1 + k * kslb1
             kl0[2, k, j] = base1 + k * kslb1 + 2
             pxsl[k + 1, base1] = grid_field[k0, j0, i0]
