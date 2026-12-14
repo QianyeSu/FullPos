@@ -288,7 +288,7 @@ def test_mass_correction_resolve_spectral_grid_none_and_explicit(grid_spec: str)
             )
 
     assert _resolve_spectral_grid(da_in, None) == g
-    rhs_da = da_in - da_in.mean()
+    rhs_da = (da_in - da_in.mean()).assign_attrs(da_in.attrs)
     res_auto = solve_spherical_poisson(rhs_da)
     res_expl = solve_spherical_poisson(rhs_da, grid=g)
     np.testing.assert_allclose(res_auto["chi"].values, res_expl["chi"].values, rtol=1e-12, atol=1e-12)
