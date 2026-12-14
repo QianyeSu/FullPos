@@ -57,6 +57,7 @@ UPSTREAM_CORE_SRCS: tuple[str, ...] = (
     "ifs-source/arpifs/utility/verderfe.F90",
     "ifs-source/arpifs/utility/verints.F90",
     "ifs-source/arpifs/adiab/gpprs0d.F90",
+    "ifs-source/arpifs/adiab/gppsimrx.F90",
     "ifs-source/arpifs/fullpos/fphor12.F90",
     "ifs-source/arpifs/interpol/laitli.F90",
     "ifs-source/arpifs/interpol/laitlif.F90",
@@ -230,6 +231,7 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
     c_dp = ctypes.POINTER(ctypes.c_double)
     c_ip = ctypes.POINTER(ctypes.c_int)
     c_i = ctypes.c_int
+    c_d = ctypes.c_double
 
     lib.cy50r1_core_init_c.argtypes = []
     lib.cy50r1_verderfe_c.argtypes = [
@@ -243,6 +245,10 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
     lib.cy50r1_gpprs0d_c.argtypes = [
         c_i, c_i, c_i, c_i, c_i,
         c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+    ]
+    lib.cy50r1_gppsimrx_c.argtypes = [
+        c_i, c_i, c_d,
+        c_dp, c_dp, c_dp, c_dp,
     ]
     lib.cy50r1_fphor12_c.argtypes = [
         c_i, c_i,
@@ -408,6 +414,19 @@ def _build_reflectivity_and_fphor12_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         _ptr_f64(sim_mmh), _ptr_f64(sim_dbz),
     )
 
+    # Straddling and above-top GPPSIMRX cases (POROG + RG * PHSIMR >= lowest model level)
+    pgeo = _f64(np.repeat((9.80665 * 7400.0 * np.log(100000.0 / presf_1d))[:, None], ncol, axis=1))
+    orog = _f64([0.0, 1200.0, 4000.0, 2500.0, 600.0, 120000.0])
+    phsimr = 3500.0
+    gppsimrx_mmh = _f64(np.zeros(ncol))
+    gppsimrx_dbz = _f64(np.zeros(ncol))
+    lib.cy50r1_gppsimrx_c(
+        ncol, nlev, phsimr, _ptr_f64(sim_mmh), _ptr_f64(pgeo), _ptr_f64(orog), _ptr_f64(gppsimrx_mmh),
+    )
+    lib.cy50r1_gppsimrx_c(
+        ncol, nlev, phsimr, _ptr_f64(sim_dbz), _ptr_f64(pgeo), _ptr_f64(orog), _ptr_f64(gppsimrx_dbz),
+    )
+
     # Also test FPHOR12 KORR=4 positivity clamping (Sim Ref Max / PBL height post-interp overshoot)
     raw_overshoot = _f64([-1.25, -1.0e-9, 0.0, 4.5, -0.3, 18.2])
     clamped = _f64(raw_overshoot.copy())
@@ -434,6 +453,11 @@ def _build_reflectivity_and_fphor12_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         "golden_sim_dbz": sim_dbz.tolist(),
         "golden_sim_ref_max_mmh": np.max(sim_mmh, axis=0).tolist(),
         "golden_sim_ref_max_dbz": np.max(sim_dbz, axis=0).tolist(),
+        "pgeo": pgeo.tolist(),
+        "orog": orog.tolist(),
+        "phsimr": phsimr,
+        "golden_gppsimrx_mmh": gppsimrx_mmh.tolist(),
+        "golden_gppsimrx_dbz": gppsimrx_dbz.tolist(),
         "fphor12_raw": raw_overshoot.tolist(),
         "fphor12_korr4_clamped": clamped.tolist(),
     }

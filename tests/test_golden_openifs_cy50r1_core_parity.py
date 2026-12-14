@@ -253,6 +253,28 @@ def test_reflectivity_gpprs0d_and_sim_ref_max_cy50r1_golden_parity(dtype: Any) -
         atol=atol,
     )
 
+    pgeo_g = _arr(case["pgeo"], dt)
+    orog_g = _arr(case["orog"], dt)
+    phsimr = float(case["phsimr"])
+    gppsimrx_mmh = diagnose_sim_ref_max(
+        res["simr"], geopotential=pgeo_g, orography=orog_g, max_height_m=phsimr, axis=0
+    )
+    np.testing.assert_allclose(
+        gppsimrx_mmh,
+        _arr(case["golden_gppsimrx_mmh"], np.dtype(np.float64)),
+        rtol=rtol,
+        atol=atol,
+    )
+    gppsimrx_dbz = diagnose_sim_ref_max(
+        res["sredb"], geopotential=pgeo_g, orography=orog_g, max_height_m=phsimr, axis=0
+    )
+    np.testing.assert_allclose(
+        gppsimrx_dbz,
+        _arr(case["golden_gppsimrx_dbz"], np.dtype(np.float64)),
+        rtol=rtol,
+        atol=atol,
+    )
+
     # FPHOR12 KORR=4 positivity clamp parity (srex / xclph)
     raw = _arr(case["fphor12_raw"], dt)
     gold_clamped = _arr(case["fphor12_korr4_clamped"], np.dtype(np.float64))
