@@ -723,17 +723,7 @@ class _ConvectionDataArrayMixin:
         ldrain1d: bool = False,
         ldmixs: bool = True,
         ldphylin: bool = False,
-        vertical_dim: str | None = None,
-        half_level_dim: str | None = None,
-        axis: int = -1,
-        chunks: Any = None,
-        constants: ThermodynamicConstantsLike = None,
-        conv_constants: ConvectionConstantsLike = None,
-        max_mem: int | float | str | None = None,
-        clamp_low_ram: bool | None = None,
-        num_threads: int | None = None,
-        keep_attrs: bool = True,
-        policy: Any = None,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Diagnose CY50R1 ``CUPDRA`` simplified updraft via :func:`fullpos.physics.diagnose_simplified_updraft`."""
         return self._call_physics(
@@ -766,17 +756,7 @@ class _ConvectionDataArrayMixin:
             ldrain1d=ldrain1d,
             ldmixs=ldmixs,
             ldphylin=ldphylin,
-            vertical_dim=vertical_dim,
-            half_level_dim=half_level_dim,
-            axis=axis,
-            chunks=chunks,
-            constants=constants,
-            conv_constants=conv_constants,
-            max_mem=max_mem,
-            clamp_low_ram=clamp_low_ram,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
-            policy=policy,
+            **kwargs,
         )
 
 

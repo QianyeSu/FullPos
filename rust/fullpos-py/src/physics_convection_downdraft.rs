@@ -5,6 +5,7 @@ use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::convection::downdraft::{
     diagnose_convective_downdraft_batch_with_constants,
     diagnose_convective_lfs_batch_with_constants, diagnose_simplified_updraft_batch_with_constants,
+    SimplifiedUpdraftOptions,
 };
 use fullpos_physics::convection::ConvectionConstants as RustConvectionConstants;
 use pyo3::prelude::*;
@@ -313,6 +314,22 @@ fn run_simplified_updraft_typed<'py, T: FfiFloat>(
     let llgo_s = llgo_b[0].as_slice();
 
     let res = detach_scoped(py, || {
+        let opts = SimplifiedUpdraftOptions {
+            l_glac_in: os[0],
+            q_prcv_in: os[1],
+            ldcum_in: bos[0],
+            ldsc_in: bos[1],
+            kcbot_in: u32os[0],
+            kbotsc_in: u32os[1],
+            kctop_in: u32os[2],
+            kstup_in: u32os[3],
+            kindex,
+            k_jkstart,
+            njkt2,
+            ldrain1d,
+            ldmixs,
+            ldphylin,
+        };
         diagnose_simplified_updraft_batch_with_constants(
             fs[0],
             fs[1],
@@ -328,20 +345,7 @@ fn run_simplified_updraft_typed<'py, T: FfiFloat>(
             fs[8],
             klab_s,
             llgo_s,
-            os[0],
-            os[1],
-            bos[0],
-            bos[1],
-            u32os[0],
-            u32os[1],
-            u32os[2],
-            u32os[3],
-            kindex,
-            k_jkstart,
-            njkt2,
-            ldrain1d,
-            ldmixs,
-            ldphylin,
+            opts,
             nlev,
             ncol,
             tc.as_ref(),

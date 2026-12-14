@@ -1071,6 +1071,40 @@ fn cupdra_col(
     (cape, st)
 }
 
+/// Optional initial states and control switches for OpenIFS CY50R1 `CUPDRA`
+/// ([`diagnose_simplified_updraft_batch`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SimplifiedUpdraftOptions<'a, T> {
+    /// Initial frozen cloud water increment `PLGLAC` [kg kg-1], `(nlev, ncol)`.
+    pub l_glac_in: Option<&'a [T]>,
+    /// Initial convective precipitation content `PQPRCV` [kg kg-1], `(nlev, ncol)`.
+    pub q_prcv_in: Option<&'a [T]>,
+    /// Initial active convection mask `LDCUM`, `(ncol,)`.
+    pub ldcum_in: Option<&'a [bool]>,
+    /// Initial boundary-layer cloud mask `LDSC`, `(ncol,)`.
+    pub ldsc_in: Option<&'a [bool]>,
+    /// Initial 0-based convective cloud base `KCBOT`, `(ncol,)`.
+    pub kcbot_in: Option<&'a [u32]>,
+    /// Initial 0-based boundary-layer cloud base `KBOTSC`, `(ncol,)`.
+    pub kbotsc_in: Option<&'a [u32]>,
+    /// Initial 0-based convective cloud top `KCTOP`, `(ncol,)`.
+    pub kctop_in: Option<&'a [u32]>,
+    /// Initial 0-based updraft start level `KSTUP`, `(ncol,)`.
+    pub kstup_in: Option<&'a [u32]>,
+    /// Outer vertical loop top index `KINDEX` (0-based, defaults to `nlev - 2`).
+    pub kindex: Option<usize>,
+    /// Ascending plume start level `K_JKSTART` (0-based, defaults to `nlev - 2`).
+    pub k_jkstart: Option<usize>,
+    /// Highest ascent level `NJKT22` (0-based, derived from `p_h` when `None`).
+    pub njkt2: Option<usize>,
+    /// Whether routine is called in 1D-Var simplified adjustment mode (`LDRAIN1D`).
+    pub ldrain1d: bool,
+    /// Strong cloud mixing switch for surface parcel (`LDMIXS`).
+    pub ldmixs: bool,
+    /// Regularized linearized physics switch (`LPHYLIN`).
+    pub ldphylin: bool,
+}
+
 /// Diagnose OpenIFS CY50R1 `CUPDRA` simplified convective updraft plume, cloud base, and
 /// cloud top across `(nlev, ncol)` top-down columns.
 #[allow(clippy::too_many_arguments)]
@@ -1089,20 +1123,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
     buo_h: &[T],
     klab: &[u8],
     llgo_on: &[bool],
-    l_glac_in: Option<&[T]>,
-    q_prcv_in: Option<&[T]>,
-    ldcum_in: Option<&[bool]>,
-    ldsc_in: Option<&[bool]>,
-    kcbot_in: Option<&[u32]>,
-    kbotsc_in: Option<&[u32]>,
-    kctop_in: Option<&[u32]>,
-    kstup_in: Option<&[u32]>,
-    kindex: Option<usize>,
-    k_jkstart: Option<usize>,
-    njkt2: Option<usize>,
-    ldrain1d: bool,
-    ldmixs: bool,
-    ldphylin: bool,
+    opts: SimplifiedUpdraftOptions<'_, T>,
     nlev: usize,
     ncol: usize,
     constants: Option<&ThermodynamicConstants>,
@@ -1131,22 +1152,22 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
     )?;
     verify_len("klab", klab, n_full)?;
     verify_len("llgo_on", llgo_on, ncol)?;
-    if let Some(lg) = l_glac_in {
+    if let Some(lg) = opts.l_glac_in {
         verify_len("l_glac_in", lg, n_full)?;
     }
-    if let Some(qp) = q_prcv_in {
+    if let Some(qp) = opts.q_prcv_in {
         verify_len("q_prcv_in", qp, n_full)?;
     }
-    for (name, opt) in [("ldcum_in", ldcum_in), ("ldsc_in", ldsc_in)] {
+    for (name, opt) in [("ldcum_in", opts.ldcum_in), ("ldsc_in", opts.ldsc_in)] {
         if let Some(b) = opt {
             verify_len(name, b, ncol)?;
         }
     }
     for (name, opt) in [
-        ("kcbot_in", kcbot_in),
-        ("kbotsc_in", kbotsc_in),
-        ("kctop_in", kctop_in),
-        ("kstup_in", kstup_in),
+        ("kcbot_in", opts.kcbot_in),
+        ("kbotsc_in", opts.kbotsc_in),
+        ("kctop_in", opts.kctop_in),
+        ("kstup_in", opts.kstup_in),
     ] {
         if let Some(idx) = opt {
             verify_len(name, idx, ncol)?;
@@ -1159,7 +1180,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
         }
     }
 
-    let eff_jkstart = k_jkstart.unwrap_or(nlev - 2);
+    let eff_jkstart = opts.k_jkstart.unwrap_or(nlev - 2);
     if eff_jkstart < 1 || eff_jkstart > nlev - 2 {
         return Err(FullposError::InvalidArgument(format!(
             "diagnose_simplified_updraft_batch_with_constants requires 1 <= k_jkstart <= {}, got {}",
@@ -1167,13 +1188,13 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             eff_jkstart
         )));
     }
-    let eff_kindex = kindex.unwrap_or(nlev - 2);
+    let eff_kindex = opts.kindex.unwrap_or(nlev - 2);
     if eff_kindex >= nlev {
         return Err(FullposError::InvalidArgument(format!(
             "diagnose_simplified_updraft_batch_with_constants requires kindex < nlev ({nlev}), got {eff_kindex}"
         )));
     }
-    if let Some(j2) = njkt2 {
+    if let Some(j2) = opts.njkt2 {
         if j2 >= nlev {
             return Err(FullposError::InvalidArgument(format!(
                 "diagnose_simplified_updraft_batch_with_constants requires njkt2 < nlev ({nlev}), got {j2}"
@@ -1241,12 +1262,12 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             copy_col_to_f64(wu2_h, nlev, ncol, j, &mut sc.wu2_h);
             copy_col_to_f64(s_uh, nlev, ncol, j, &mut sc.s_uh);
             copy_col_to_f64(buo_h, nlev, ncol, j, &mut sc.buo_h);
-            if let Some(lg) = l_glac_in {
+            if let Some(lg) = opts.l_glac_in {
                 copy_col_to_f64(lg, nlev, ncol, j, &mut sc.l_glac);
             } else {
                 sc.l_glac.fill(0.0);
             }
-            if let Some(qp) = q_prcv_in {
+            if let Some(qp) = opts.q_prcv_in {
                 copy_col_to_f64(qp, nlev, ncol, j, &mut sc.q_prcv);
             } else {
                 sc.q_prcv.fill(0.0);
@@ -1255,27 +1276,28 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
                 sc.klab[k] = klab[k * ncol + j];
             }
 
-            let jkt2 = njkt2
+            let jkt2 = opts
+                .njkt2
                 .unwrap_or_else(|| njkt_from_half_pressure(p_h, nlev, ncol, j).njkt2)
                 .clamp(1, nlev - 1);
 
             let init_state = CupdraColState {
                 llgo_on: llgo_on[j],
-                ldcum: ldcum_in.is_some_and(|s| s[j]),
-                ldsc: ldsc_in.is_some_and(|s| s[j]),
-                kcbot: kcbot_in.map_or(NO_LEVEL_U32, |s| s[j]),
-                kbotsc: kbotsc_in.map_or(NO_LEVEL_U32, |s| s[j]),
-                kctop: kctop_in.map_or(NO_LEVEL_U32, |s| s[j]),
-                kstup: kstup_in.map_or(NO_LEVEL_U32, |s| s[j]),
+                ldcum: opts.ldcum_in.is_some_and(|s| s[j]),
+                ldsc: opts.ldsc_in.is_some_and(|s| s[j]),
+                kcbot: opts.kcbot_in.map_or(NO_LEVEL_U32, |s| s[j]),
+                kbotsc: opts.kbotsc_in.map_or(NO_LEVEL_U32, |s| s[j]),
+                kctop: opts.kctop_in.map_or(NO_LEVEL_U32, |s| s[j]),
+                kstup: opts.kstup_in.map_or(NO_LEVEL_U32, |s| s[j]),
             };
 
             let (cape_out, st_out) = cupdra_col(
                 &mut sc,
                 tc,
                 &rcc,
-                ldrain1d,
-                ldmixs,
-                ldphylin,
+                opts.ldrain1d,
+                opts.ldmixs,
+                opts.ldphylin,
                 eff_kindex,
                 eff_jkstart,
                 jkt2,
@@ -1327,28 +1349,14 @@ pub fn diagnose_simplified_updraft_batch<T: FullposFloat>(
     buo_h: &[T],
     klab: &[u8],
     llgo_on: &[bool],
-    l_glac_in: Option<&[T]>,
-    q_prcv_in: Option<&[T]>,
-    ldcum_in: Option<&[bool]>,
-    ldsc_in: Option<&[bool]>,
-    kcbot_in: Option<&[u32]>,
-    kbotsc_in: Option<&[u32]>,
-    kctop_in: Option<&[u32]>,
-    kstup_in: Option<&[u32]>,
-    kindex: Option<usize>,
-    k_jkstart: Option<usize>,
-    njkt2: Option<usize>,
-    ldrain1d: bool,
-    ldmixs: bool,
-    ldphylin: bool,
+    opts: SimplifiedUpdraftOptions<'_, T>,
     nlev: usize,
     ncol: usize,
     constants: Option<&ThermodynamicConstants>,
 ) -> Result<SimplifiedUpdraftBatch<T>> {
     diagnose_simplified_updraft_batch_with_constants(
         q_enh, geom, geom_h, p_h, q_sen, s_enh, t_u, q_u, l_u, wu2_h, s_uh, buo_h, klab, llgo_on,
-        l_glac_in, q_prcv_in, ldcum_in, ldsc_in, kcbot_in, kbotsc_in, kctop_in, kstup_in, kindex,
-        k_jkstart, njkt2, ldrain1d, ldmixs, ldphylin, nlev, ncol, constants, None,
+        opts, nlev, ncol, constants, None,
     )
 }
 
@@ -1581,6 +1589,10 @@ mod tests {
         }
         let llgo_on = [true, false];
 
+        let opts64 = SimplifiedUpdraftOptions {
+            ldmixs: true,
+            ..Default::default()
+        };
         let out64 = diagnose_simplified_updraft_batch(
             &prof.q_enh,
             &prof.geom,
@@ -1596,20 +1608,7 @@ mod tests {
             &buo_h,
             &klab,
             &llgo_on,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            true,
-            false,
+            opts64,
             nlev,
             ncol,
             None,
@@ -1623,6 +1622,10 @@ mod tests {
 
         // Verify f32 boundary matches f64 closely.
         let to32 = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<f32>>();
+        let opts32 = SimplifiedUpdraftOptions {
+            ldrain1d: true,
+            ..Default::default()
+        };
         let out32 = diagnose_simplified_updraft_batch(
             &to32(&prof.q_enh),
             &to32(&prof.geom),
@@ -1638,20 +1641,7 @@ mod tests {
             &to32(&buo_h),
             &klab,
             &llgo_on,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            true,
-            false,
-            false,
+            opts32,
             nlev,
             ncol,
             None,
@@ -1717,20 +1707,11 @@ mod tests {
             &full,
             &vec![0_u8; nlev],
             &b_ok,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(nlev - 1),
-            None,
-            false,
-            true,
-            false,
+            SimplifiedUpdraftOptions {
+                k_jkstart: Some(nlev - 1),
+                ldmixs: true,
+                ..Default::default()
+            },
             nlev,
             ncol,
             None,

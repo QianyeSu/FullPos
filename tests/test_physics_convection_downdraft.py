@@ -334,6 +334,13 @@ def test_downdraft_policy_budget_dask_and_accessor_contract(
     )
     np.testing.assert_allclose(dd_ds["kine_d"].values, 0.5, rtol=1e-6)
 
+    up_da = da_full.fp.diagnose_simplified_updraft(
+        da_full, da_half, da_half, da_full, da_half, da_full, da_full, da_full * 0.0,
+        da_full, da_full, da_full, da_klab, da_sfc_b,
+        vertical_dim="level", half_level_dim="half_level", policy=policy,
+    )
+    np.testing.assert_allclose(up_da["cape"].values, 120.0, rtol=1e-6)
+
     up_ds = ds.fp.diagnose_simplified_updraft(
         vertical_dim="level", half_level_dim="half_level", policy=policy,
     )
