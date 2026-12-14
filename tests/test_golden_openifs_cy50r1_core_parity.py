@@ -306,7 +306,7 @@ def test_laitlif_openifs_cy50r1_golden_parity(dtype: Any) -> None:
                     qlat,
                     qlon,
                     qlev,
-                    grid=grid,
+                    source_grid=grid,
                     levels=levels,
                     method="laitlif",
                     comad=comad,
