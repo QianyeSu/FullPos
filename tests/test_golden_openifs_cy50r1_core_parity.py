@@ -260,3 +260,62 @@ def test_reflectivity_gpprs0d_and_sim_ref_max_cy50r1_golden_parity(dtype: Any) -
         clamped = clip_physical_fields(raw, kind)
         assert clamped.dtype == dt
         np.testing.assert_allclose(clamped, gold_clamped, rtol=rtol, atol=atol)
+
+
+def _has_laitlif_native() -> bool:
+    try:
+        import inspect
+        import fullpos._fullpos_rs as rs
+    except ImportError:
+        return False
+    return hasattr(rs, "sl3d_interpolate_pressure") and "two_dimensional" in str(
+        inspect.signature(rs.sl3d_interpolate_pressure)
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["f64", "f32"])
+def test_laitlif_openifs_cy50r1_golden_parity(dtype: Any) -> None:
+    if not _has_laitlif_native():
+        pytest.skip("native extension does not expose CY50R1 LAITLIF options")
+    from fullpos import interpolate_3d_points, regular_latlon_grid
+
+    case = _load_cases()["laitlif"]
+    dt = np.dtype(dtype)
+    rtol, atol = (1e-11, 1e-12) if dt == np.float64 else (1e-4, 1e-4)
+
+    grid = regular_latlon_grid(lat_step=float(case["lat_step"]), lon_step=float(case["lon_step"]))
+    grid_field = _arr(case["grid_field"], dt)
+    levels = _arr(case["levels"], np.dtype(np.float64))
+    qlat = _arr(case["qlat_deg"], dt)
+    qlon = _arr(case["qlon_deg"], dt)
+    qlev = _arr(case["qlev"], np.dtype(np.float64))
+    su = _arr(case["stddis_u"], np.dtype(np.float64))
+    sv = _arr(case["stddis_v"], np.dtype(np.float64))
+    sw = _arr(case["stddis_w"], np.dtype(np.float64))
+    pout_init = _arr(case["pout_init"], dt)
+
+    for comad in (False, True):
+        for add in (False, True):
+            for two_d in (False, True):
+                label = f"comad{int(comad)}_add{int(add)}_2d{int(two_d)}"
+                gold_full = _arr(case["golden"][label], np.dtype(np.float64))
+                expected = gold_full[0] if two_d else gold_full
+                out_buf = (pout_init[0].copy() if two_d else pout_init.copy()) if add else None
+                got = interpolate_3d_points(
+                    grid_field,
+                    qlat,
+                    qlon,
+                    qlev,
+                    grid=grid,
+                    levels=levels,
+                    method="laitlif",
+                    comad=comad,
+                    stddis_u=su,
+                    stddis_v=sv,
+                    stddis_w=sw,
+                    add=add,
+                    out=out_buf,
+                    two_dimensional=two_d,
+                )
+                assert got.dtype == dt
+                np.testing.assert_allclose(got, expected, rtol=rtol, atol=atol, err_msg=label)

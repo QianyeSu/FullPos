@@ -138,6 +138,8 @@ def _compile_unit(
     mod_dir: pathlib.Path,
 ) -> None:
     cmd: list[str] = [fc, "-O2", "-fPIC", f"-J{mod_dir}", f"-I{mod_dir}"]
+    if src.name == "yomclmicst.F90":
+        cmd.append("-fdefault-real-8")
     for inc in include_dirs:
         cmd.append(f"-I{inc}")
     if src.suffix == ".F":
@@ -438,40 +440,88 @@ def _build_reflectivity_and_fphor12_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
 
 def _build_laitlif_cases(lib: ctypes.CDLL) -> dict[str, Any]:
-    nlev, ncol = 4, 5
+    lat_step, lon_step = 30.0, 30.0
+    lats_deg = np.arange(-90.0, 90.0 + 1.0e-9, lat_step, dtype=np.float64)
+    lons_deg = np.arange(0.0, 360.0 - 1.0e-9, lon_step, dtype=np.float64)
+    nlat, nlon = int(lats_deg.size), int(lons_deg.size)
+    lats_rad = np.deg2rad(lats_deg)
+    lons_rad = np.deg2rad(lons_deg)
+    levels = np.array([200.0, 400.0, 600.0, 800.0], dtype=np.float64)
+    nlev_src = int(levels.size)
+
+    grid_field = _f64(
+        260.0
+        + 12.0 * np.sin(2.0 * lats_rad)[None, :, None]
+        + 7.0 * np.cos(3.0 * lons_rad)[None, None, :]
+        + 0.03 * levels[:, None, None]
+        + 1.0e-4 * (levels - 400.0)[:, None, None] ** 2
+    )
+
+    qlat_deg = _f64([[12.0, -41.0, 48.0], [-18.0, 37.0, -52.0]])
+    qlon_deg = _f64([[42.0, 165.0, 287.0], [95.0, 218.0, 341.0]])
+    qlev = _f64([[310.0, 520.0, 460.0], [630.0, 370.0, 740.0]])
+    stddis_u = _f64([[0.80, 1.25, 0.90], [1.10, 0.75, 1.30]])
+    stddis_v = _f64([[0.75, 1.20, 0.85], [1.15, 0.95, 1.05]])
+    stddis_w = _f64([[0.70, 1.30, 0.95], [0.85, 1.20, 0.80]])
+
+    nlev, ncol = qlev.shape
     kslb1 = 2 * nlev * ncol + 6
     pxsl = np.zeros((nlev + 2, kslb1), dtype=np.float64)
     kl0 = np.zeros((4, nlev, ncol), dtype=np.int32)
+    wdlat = np.zeros((nlev, ncol), dtype=np.float64)
+    wdlo1 = np.zeros((nlev, ncol), dtype=np.float64)
+    wdlo2 = np.zeros((nlev, ncol), dtype=np.float64)
+    wdver = np.zeros((nlev, ncol), dtype=np.float64)
+    wdlamad = np.zeros((nlev, ncol), dtype=np.float64)
+    wdlomad1 = np.zeros((nlev, ncol), dtype=np.float64)
+    wdlomad2 = np.zeros((nlev, ncol), dtype=np.float64)
+    wdvermad = np.zeros((nlev, ncol), dtype=np.float64)
 
-    rng = np.random.default_rng(5070)
-    stencil = rng.uniform(-5.0, 12.0, size=(nlev, ncol, 8))
+    lat0 = float(lats_rad[0])
+    dlat = float(lats_rad[1] - lats_rad[0])
+    lon0 = float(lons_rad[0])
+    dlon = float(lons_rad[1] - lons_rad[0])
+
     for k in range(nlev):
         for j in range(ncol):
+            j_real = (float(np.deg2rad(qlat_deg[k, j])) - lat0) / dlat
+            j0 = max(0, min(nlat - 2, int(np.floor(j_real))))
+            j1 = j0 + 1
+            wlat = j_real - j0
+
+            i_real = ((float(np.deg2rad(qlon_deg[k, j])) - lon0) % (2.0 * np.pi)) / dlon
+            i0 = int(np.floor(i_real)) % nlon
+            i1 = (i0 + 1) % nlon
+            wlon = i_real - np.floor(i_real)
+
+            k0 = max(0, min(nlev_src - 2, int(np.searchsorted(levels, qlev[k, j], side="right") - 1)))
+            k1 = k0 + 1
+            wver = (float(qlev[k, j]) - float(levels[k0])) / (float(levels[k1]) - float(levels[k0]))
+
+            wdlat[k, j] = wlat
+            wdlo1[k, j] = wlon
+            wdlo2[k, j] = wlon
+            wdver[k, j] = wver
+            wdlamad[k, j] = wlat * float(stddis_v[k, j]) + 0.5 * (1.0 - float(stddis_v[k, j]))
+            wdlomad1[k, j] = wlon * float(stddis_u[k, j]) + 0.5 * (1.0 - float(stddis_u[k, j]))
+            wdlomad2[k, j] = wdlomad1[k, j]
+            wdvermad[k, j] = 0.5 + (wver - 0.5) * float(stddis_w[k, j])
+
             base1 = 2 * (k * ncol + j)
             kl0[1, k, j] = base1 + k * kslb1
             kl0[2, k, j] = base1 + k * kslb1 + 2
-            s = stencil[k, j]
-            pxsl[k + 1, base1] = s[0]
-            pxsl[k + 1, base1 + 1] = s[1]
-            pxsl[k + 1, base1 + 2] = s[2]
-            pxsl[k + 1, base1 + 3] = s[3]
-            pxsl[k + 2, base1] = s[4]
-            pxsl[k + 2, base1 + 1] = s[5]
-            pxsl[k + 2, base1 + 2] = s[6]
-            pxsl[k + 2, base1 + 3] = s[7]
-
-    wdlat = _f64(rng.uniform(0.0, 1.0, size=(nlev, ncol)))
-    wdlo1 = _f64(rng.uniform(0.0, 1.0, size=(nlev, ncol)))
-    wdlo2 = _f64(rng.uniform(0.0, 1.0, size=(nlev, ncol)))
-    wdver = _f64(rng.uniform(0.0, 1.0, size=(nlev, ncol)))
-    wdlamad = _f64(rng.uniform(0.0, 1.0, size=(nlev, ncol)))
-    wdlomad1 = _f64(rng.uniform(0.0, 1.0, size=(nlev, ncol)))
-    wdlomad2 = _f64(rng.uniform(0.0, 1.0, size=(nlev, ncol)))
-    wdvermad = _f64(rng.uniform(0.0, 1.0, size=(nlev, ncol)))
+            pxsl[k + 1, base1] = grid_field[k0, j0, i0]
+            pxsl[k + 1, base1 + 1] = grid_field[k0, j0, i1]
+            pxsl[k + 1, base1 + 2] = grid_field[k0, j1, i0]
+            pxsl[k + 1, base1 + 3] = grid_field[k0, j1, i1]
+            pxsl[k + 2, base1] = grid_field[k1, j0, i0]
+            pxsl[k + 2, base1 + 1] = grid_field[k1, j0, i1]
+            pxsl[k + 2, base1 + 2] = grid_field[k1, j1, i0]
+            pxsl[k + 2, base1 + 3] = grid_field[k1, j1, i1]
 
     kl0 = _i32(kl0)
     pxsl = _f64(pxsl)
-    pout_init = _f64(rng.uniform(0.5, 2.0, size=(nlev, ncol)))
+    pout_init = _f64([[1.25, -0.75, 2.50], [-1.50, 0.85, 3.10]])
 
     golden: dict[str, list[list[float]]] = {}
     for ldcomad in (0, 1):
@@ -492,16 +542,16 @@ def _build_laitlif_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     return {
         "nlev": nlev,
         "ncol": ncol,
-        "kslb1": kslb1,
-        "stencil_8": stencil.tolist(),
-        "wdlat": wdlat.tolist(),
-        "wdlo1": wdlo1.tolist(),
-        "wdlo2": wdlo2.tolist(),
-        "wdver": wdver.tolist(),
-        "wdlamad": wdlamad.tolist(),
-        "wdlomad1": wdlomad1.tolist(),
-        "wdlomad2": wdlomad2.tolist(),
-        "wdvermad": wdvermad.tolist(),
+        "lat_step": lat_step,
+        "lon_step": lon_step,
+        "levels": levels.tolist(),
+        "grid_field": grid_field.tolist(),
+        "qlat_deg": qlat_deg.tolist(),
+        "qlon_deg": qlon_deg.tolist(),
+        "qlev": qlev.tolist(),
+        "stddis_u": stddis_u.tolist(),
+        "stddis_v": stddis_v.tolist(),
+        "stddis_w": stddis_w.tolist(),
         "pout_init": pout_init.tolist(),
         "golden": golden,
     }

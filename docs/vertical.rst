@@ -566,7 +566,11 @@ parcel trajectories in native ``f32`` / ``f64`` with Rayon parallelism, zero
 per-point heap allocations, periodic longitude wrapping, and across-pole
 ``SLEXTPOL`` virtual rows:
 
-* **``method="linear"``** (OpenIFS ``LAITLI``): 8-point trilinear.
+* **``method="linear" | "laitlif"``** (OpenIFS ``LAITLI`` / CY50R1 ``LAITLIF``):
+  8-point trilinear interpolation supporting ``comad=True`` (``comad_horiz``,
+  ``comad_vert``, ``stddis_u``, ``stddis_v``, ``stddis_w``), additive
+  accumulation (``add=True``, ``out=...``), and lowest-level/2D surface mode
+  (``two_dimensional=True``).
 * **``method="cubic"``** (OpenIFS ``LAITRI``): 32-point compact SL tricubic.
 * **``method="cubic_qm"``** (OpenIFS ``LAITRIQM3D``, default): 32-point
   tricubic with 8-point Bermejo–Staniforth 3D quasi-monotone limiter.
