@@ -337,7 +337,9 @@ def test_suhox1_halo_and_healpix_nearest_on_regional_and_stretched_grids() -> No
     np.testing.assert_allclose(out_avg, np.array([54.5, 44.5, 34.5]), atol=1.0e-12)
 
     # Strongly stretched latitude grid -> HealpixGrid(nside=4, "ring") nearest
-    stretched_lats = np.array([85.0, 80.0, 72.0, 60.0, 40.0, 10.0, -30.0, -75.0], dtype=np.float64)
+    # Use -31.0 (off exact nside=4 ring latitude -30.0 deg) and evaluate the bracket in radian space
+    # matching grid_to_healpix_batch so cross-platform rad<->deg trig rounding cannot flip rows.
+    stretched_lats = np.array([85.0, 80.0, 72.0, 60.0, 40.0, 10.0, -31.0, -75.0], dtype=np.float64)
     stretched_lons = np.linspace(0.0, 348.75, 32, dtype=np.float64)
     stretched_field = np.repeat(stretched_lats[:, None], stretched_lons.size, axis=1)
     src_reg = regular_latlon_grid(
@@ -351,15 +353,16 @@ def test_suhox1_halo_and_healpix_nearest_on_regional_and_stretched_grids() -> No
         target_grid=hp,
         method="nearest",
     )
-    hp_lats = hp.lat_values()
+    hp_lats_rad, _ = hp.latlon_rad()
+    src_lats_rad = np.deg2rad(stretched_lats)
     expected = np.empty(hp.npoints, dtype=np.float64)
-    for i, plat in enumerate(hp_lats):
-        if plat > stretched_lats[0]:
+    for i, plat in enumerate(hp_lats_rad):
+        if plat > src_lats_rad[0]:
             row0 = 0
-        elif plat <= stretched_lats[-1]:
-            row0 = stretched_lats.size - 1
+        elif plat <= src_lats_rad[-1]:
+            row0 = src_lats_rad.size - 1
         else:
-            # Find row0 with stretched_lats[row0] >= plat > stretched_lats[row0 + 1]
-            row0 = int(np.flatnonzero((stretched_lats[:-1] >= plat) & (plat > stretched_lats[1:]))[0])
+            # Find row0 with src_lats_rad[row0] >= plat > src_lats_rad[row0 + 1]
+            row0 = int(np.flatnonzero((src_lats_rad[:-1] >= plat) & (plat > src_lats_rad[1:]))[0])
         expected[i] = stretched_lats[row0]
     np.testing.assert_allclose(hp_out, expected, atol=1.0e-12)
