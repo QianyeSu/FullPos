@@ -1550,6 +1550,85 @@ fn aer_clcld_row_f64(
     }
 }
 
+struct CdncRowBufs {
+    plcrit: [f64; STREAM_TILE_COLS],
+    picrit: [f64; STREAM_TILE_COLS],
+    pre_liq: [f64; STREAM_TILE_COLS],
+    pre_ice: [f64; STREAM_TILE_COLS],
+    pccn: [f64; STREAM_TILE_COLS],
+    pnice: [f64; STREAM_TILE_COLS],
+}
+
+impl CdncRowBufs {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            plcrit: [0.0_f64; STREAM_TILE_COLS],
+            picrit: [0.0_f64; STREAM_TILE_COLS],
+            pre_liq: [0.0_f64; STREAM_TILE_COLS],
+            pre_ice: [0.0_f64; STREAM_TILE_COLS],
+            pccn: [0.0_f64; STREAM_TILE_COLS],
+            pnice: [0.0_f64; STREAM_TILE_COLS],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CdncOutputPtrs<T: FullposFloat> {
+    plcrit: ColTilePtr<T>,
+    picrit: ColTilePtr<T>,
+    pre_liq: ColTilePtr<T>,
+    pre_ice: ColTilePtr<T>,
+    pccn: ColTilePtr<T>,
+    pnice: ColTilePtr<T>,
+}
+
+impl<T: FullposFloat> CdncOutputPtrs<T> {
+    fn from_batch(batch: &mut CdncActivationBatch<T>) -> Self {
+        Self {
+            plcrit: ColTilePtr::new(&mut batch.plcrit_aer),
+            picrit: ColTilePtr::new(&mut batch.picrit_aer),
+            pre_liq: ColTilePtr::new(&mut batch.pre_liq),
+            pre_ice: ColTilePtr::new(&mut batch.pre_ice),
+            pccn: ColTilePtr::new(&mut batch.pccn),
+            pnice: ColTilePtr::new(&mut batch.pnice),
+        }
+    }
+}
+
+#[inline(always)]
+fn allocate_cdnc_batch<T: FullposFloat>(total: usize) -> CdncActivationBatch<T> {
+    CdncActivationBatch {
+        plcrit_aer: vec![T::ZERO; total],
+        picrit_aer: vec![T::ZERO; total],
+        pre_liq: vec![T::ZERO; total],
+        pre_ice: vec![T::ZERO; total],
+        pccn: vec![T::ZERO; total],
+        pnice: vec![T::ZERO; total],
+    }
+}
+
+#[inline(always)]
+fn store_cdnc_tile<T: FullposFloat>(
+    ptrs: CdncOutputPtrs<T>,
+    row: usize,
+    out: &CdncRowBufs,
+    len: usize,
+    warm_phase: bool,
+    ice_phase: bool,
+) {
+    if warm_phase {
+        store_tile(ptrs.plcrit, row, &out.plcrit, len);
+        store_tile(ptrs.pre_liq, row, &out.pre_liq, len);
+        store_tile(ptrs.pccn, row, &out.pccn, len);
+    }
+    if ice_phase {
+        store_tile(ptrs.picrit, row, &out.picrit, len);
+        store_tile(ptrs.pre_ice, row, &out.pre_ice, len);
+        store_tile(ptrs.pnice, row, &out.pnice, len);
+    }
+}
+
 /// Diagnose prognostic aerosol-cloud CDNC/IN activation following OpenIFS CY50R1 `aer_cld.F90`.
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
@@ -1593,19 +1672,8 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
         return Ok(CdncActivationBatch::default());
     }
 
-    let mut plcrit_aer = vec![T::ZERO; total];
-    let mut picrit_aer = vec![T::ZERO; total];
-    let mut pre_liq = vec![T::ZERO; total];
-    let mut pre_ice = vec![T::ZERO; total];
-    let mut pccn = vec![T::ZERO; total];
-    let mut pnice = vec![T::ZERO; total];
-
-    let plcrit_ptr = ColTilePtr::new(&mut plcrit_aer);
-    let picrit_ptr = ColTilePtr::new(&mut picrit_aer);
-    let pre_liq_ptr = ColTilePtr::new(&mut pre_liq);
-    let pre_ice_ptr = ColTilePtr::new(&mut pre_ice);
-    let pccn_ptr = ColTilePtr::new(&mut pccn);
-    let pnice_ptr = ColTilePtr::new(&mut pnice);
+    let mut batch = allocate_cdnc_batch(total);
+    let ptrs = CdncOutputPtrs::from_batch(&mut batch);
 
     for_each_col_tile(ncol, |col_start, col_end| {
         let len = col_end - col_start;
@@ -1619,13 +1687,7 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
         let mut pl_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut pi_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut pa_buf = [0.0_f64; STREAM_TILE_COLS];
-
-        let mut plcrit_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut picrit_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut pre_liq_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut pre_ice_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut pccn_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut pnice_buf = [0.0_f64; STREAM_TILE_COLS];
+        let mut out = CdncRowBufs::new();
 
         for k in 0..nlev {
             let row = k * ncol + col_start;
@@ -1652,40 +1714,23 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
                 &pl_buf,
                 &pi_buf,
                 &pa_buf,
-                &mut plcrit_buf,
-                &mut picrit_buf,
-                &mut pre_liq_buf,
-                &mut pre_ice_buf,
-                &mut pccn_buf,
-                &mut pnice_buf,
+                &mut out.plcrit,
+                &mut out.picrit,
+                &mut out.pre_liq,
+                &mut out.pre_ice,
+                &mut out.pccn,
+                &mut out.pnice,
                 len,
                 warm_phase,
                 ice_phase,
                 tc,
                 &c,
             );
-
-            if warm_phase {
-                store_tile(plcrit_ptr, row, &plcrit_buf, len);
-                store_tile(pre_liq_ptr, row, &pre_liq_buf, len);
-                store_tile(pccn_ptr, row, &pccn_buf, len);
-            }
-            if ice_phase {
-                store_tile(picrit_ptr, row, &picrit_buf, len);
-                store_tile(pre_ice_ptr, row, &pre_ice_buf, len);
-                store_tile(pnice_ptr, row, &pnice_buf, len);
-            }
+            store_cdnc_tile(ptrs, row, &out, len, warm_phase, ice_phase);
         }
     });
 
-    Ok(CdncActivationBatch {
-        plcrit_aer,
-        picrit_aer,
-        pre_liq,
-        pre_ice,
-        pccn,
-        pnice,
-    })
+    Ok(batch)
 }
 
 /// Diagnose prognostic aerosol-cloud CDNC/IN activation using default CY50R1 constants.
@@ -1766,19 +1811,8 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
         return Ok(CdncActivationBatch::default());
     }
 
-    let mut plcrit_aer = vec![T::ZERO; total];
-    let mut picrit_aer = vec![T::ZERO; total];
-    let mut pre_liq = vec![T::ZERO; total];
-    let mut pre_ice = vec![T::ZERO; total];
-    let mut pccn = vec![T::ZERO; total];
-    let mut pnice = vec![T::ZERO; total];
-
-    let plcrit_ptr = ColTilePtr::new(&mut plcrit_aer);
-    let picrit_ptr = ColTilePtr::new(&mut picrit_aer);
-    let pre_liq_ptr = ColTilePtr::new(&mut pre_liq);
-    let pre_ice_ptr = ColTilePtr::new(&mut pre_ice);
-    let pccn_ptr = ColTilePtr::new(&mut pccn);
-    let pnice_ptr = ColTilePtr::new(&mut pnice);
+    let mut batch = allocate_cdnc_batch(total);
+    let ptrs = CdncOutputPtrs::from_batch(&mut batch);
 
     for_each_col_tile(ncol, |col_start, col_end| {
         let len = col_end - col_start;
@@ -1795,13 +1829,7 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
         let mut pl_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut pi_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut pa_buf = [0.0_f64; STREAM_TILE_COLS];
-
-        let mut plcrit_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut picrit_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut pre_liq_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut pre_ice_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut pccn_buf = [0.0_f64; STREAM_TILE_COLS];
-        let mut pnice_buf = [0.0_f64; STREAM_TILE_COLS];
+        let mut out = CdncRowBufs::new();
 
         for k in 0..nlev {
             let row = k * ncol + col_start;
@@ -1838,40 +1866,23 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
                 &pl_buf,
                 &pi_buf,
                 &pa_buf,
-                &mut plcrit_buf,
-                &mut picrit_buf,
-                &mut pre_liq_buf,
-                &mut pre_ice_buf,
-                &mut pccn_buf,
-                &mut pnice_buf,
+                &mut out.plcrit,
+                &mut out.picrit,
+                &mut out.pre_liq,
+                &mut out.pre_ice,
+                &mut out.pccn,
+                &mut out.pnice,
                 len,
                 warm_phase,
                 ice_phase,
                 tc,
                 &c,
             );
-
-            if warm_phase {
-                store_tile(plcrit_ptr, row, &plcrit_buf, len);
-                store_tile(pre_liq_ptr, row, &pre_liq_buf, len);
-                store_tile(pccn_ptr, row, &pccn_buf, len);
-            }
-            if ice_phase {
-                store_tile(picrit_ptr, row, &picrit_buf, len);
-                store_tile(pre_ice_ptr, row, &pre_ice_buf, len);
-                store_tile(pnice_ptr, row, &pnice_buf, len);
-            }
+            store_cdnc_tile(ptrs, row, &out, len, warm_phase, ice_phase);
         }
     });
 
-    Ok(CdncActivationBatch {
-        plcrit_aer,
-        picrit_aer,
-        pre_liq,
-        pre_ice,
-        pccn,
-        pnice,
-    })
+    Ok(batch)
 }
 
 /// Diagnose climatological-AOD aerosol-cloud CDNC/IN activation using default CY50R1 constants.
