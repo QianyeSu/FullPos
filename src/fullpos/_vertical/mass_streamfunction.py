@@ -34,8 +34,6 @@ from ._hybrid import (
     _dataset_has_hybrid_coeffs,
     _find_hybrid_dim,
     _find_surface_pressure_in_dataset,
-    _is_lnsp_dataarray,
-    _normalize_surface_pressure,
     _parse_hybrid_coeffs,
     _resolve_hybrid_coeffs_from_context,
 )
@@ -749,13 +747,13 @@ def _mass_streamfunction_impl(
         def _prep_lazy_msf_surface(val: Any, *, allow_lnsp: bool) -> Any:
             if val is None or not is_dataarray(val):
                 return val
-            if allow_lnsp and _is_lnsp_dataarray(val):
-                val = xr_mod.apply_ufunc(np.exp, val, dask="allowed")
-                val.name = "sp"
-            elif allow_lnsp:
-                val = _normalize_surface_pressure(val)
+            if allow_lnsp:
+                val = normalize_surface_pressure_to_pa(val, allow_lnsp=True, update_attrs=True)
             s_lead = [d for d in lead_dims if d in val.dims]
-            s_tail = [d for d in val.dims if d not in s_lead]
+            h_set = set(hdims)
+            s_extra = [d for d in val.dims if d not in s_lead and d not in h_set]
+            s_horiz = [d for d in hdims if d in val.dims]
+            s_tail = s_extra + s_horiz
             if tuple(s_lead) + tuple(s_tail) != tuple(val.dims):
                 val = val.transpose(*s_lead, *s_tail)
             return val

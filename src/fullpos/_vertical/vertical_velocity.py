@@ -98,6 +98,18 @@ def _resolve_grid_for_vvel(grid: Any, reference_da: Any = None):
     raise ValueError("grid is required when computing divergence or gradients from (u, v)")
 
 
+def _resolve_vvel_work_dtype(*arrays: Any) -> np.dtype[Any]:
+    for arr in arrays:
+        if arr is None:
+            continue
+        dtype = getattr(arr, "dtype", None)
+        if dtype is None:
+            dtype = np.asarray(arr).dtype
+        if np.dtype(dtype) != np.float32:
+            return np.dtype(np.float64)
+    return np.dtype(np.float32)
+
+
 def _find_horiz_axes(
     shape: tuple[int, ...],
     v_axis: int,
@@ -114,6 +126,13 @@ def _find_horiz_axes(
         return tuple(range(v_axis - hndim, v_axis))
     if v_axis >= 1 and shape[v_axis - 1] == npoints:
         return (v_axis - 1,)
+    for start in range(0, ndim - hndim + 1):
+        axes = tuple(range(start, start + hndim))
+        if v_axis not in axes and shape[start : start + hndim] == horiz_shape:
+            return axes
+    for ax in range(ndim):
+        if ax != v_axis and shape[ax] == npoints:
+            return (ax,)
     raise ValueError(
         f"cannot locate horizontal axes for grid shape {horiz_shape} (npoints={npoints}) "
         f"in array shape {shape} with vertical axis {v_axis}"
@@ -132,6 +151,13 @@ def _find_horiz_dims_da(
         return tuple(non_v[-hndim:])
     if non_v and da.sizes[non_v[-1]] == npoints:
         return (non_v[-1],)
+    for start in range(0, len(non_v) - hndim + 1):
+        cand = tuple(non_v[start : start + hndim])
+        if tuple(da.sizes[d] for d in cand) == horiz_shape:
+            return cand
+    for d in non_v:
+        if da.sizes[d] == npoints:
+            return (d,)
     raise ValueError(
         f"DataArray dims {da.dims} shape {da.shape} do not match grid horizontal shape {horiz_shape}"
     )
@@ -243,22 +269,18 @@ def _compute_u_grad_lnps(
     hndim = len(h_axes)
     u_view = np.asarray(u_arr)
     v_view = np.asarray(v_arr)
-    work_dtype = (
-        np.dtype(np.float32)
-        if (u_view.dtype == np.float32 and v_view.dtype == np.float32)
-        else np.dtype(np.float64)
-    )
+    work_dtype = _resolve_vvel_work_dtype(u_view, v_view)
+    other_shape = u_view.shape[:v_axis] + u_view.shape[v_axis + 1 :]
     if grad_lnps_cached is None:
         ps_arr = np.asarray(ps_field, dtype=np.float64)
         if ps_arr.ndim == 0 or float(np.nanmax(ps_arr) - np.nanmin(ps_arr)) == 0.0:
             zeros = np.zeros(ps_arr.shape if ps_arr.ndim > 0 else horiz_shape, dtype=work_dtype)
             gx, gy = zeros, zeros
         else:
-            ps_h_axes = (
-                tuple(range(ps_arr.ndim - hndim, ps_arr.ndim))
-                if ps_arr.shape[-hndim:] == horiz_shape
-                else (ps_arr.ndim - 1,)
-            )
+            if ps_arr.shape == other_shape:
+                ps_h_axes = tuple(ax if ax < v_axis else ax - 1 for ax in h_axes)
+            else:
+                ps_h_axes = _find_horiz_axes(ps_arr.shape, ps_arr.ndim, horiz_shape)
             axis_arg: int | tuple[int, ...] = ps_h_axes[0] if len(ps_h_axes) == 1 else ps_h_axes
             gx_64, gy_64 = nabla_gradient(np.log(ps_arr), grid=grid_obj, axis=axis_arg)
             gx = np.asarray(gx_64, dtype=work_dtype)
@@ -287,7 +309,6 @@ def _compute_u_grad_lnps(
     if v_view.dtype != work_dtype:
         v_view = np.asarray(v_view, dtype=work_dtype)
     u_grad = np.multiply(u_view, gx_b)
-    other_shape = u_view.shape[:v_axis] + u_view.shape[v_axis + 1 :]
     if v_view.ndim >= 2 and v_view.shape[v_axis] > 1 and gy.shape == other_shape:
         buf = np.empty(gy.shape, dtype=work_dtype)
         for lk in range(v_view.shape[v_axis]):
@@ -530,17 +551,10 @@ def _vertical_velocity_impl(
                 coords=ps_da.coords,
             )
             horiz_shape = _grid_horiz_shape(grid_obj)
-            ps_hdims = tuple(
-                str(d) for d in lnps_da.dims[-len(horiz_shape) :]
-            ) if tuple(lnps_da.shape[-len(horiz_shape) :]) == horiz_shape else (str(lnps_da.dims[-1]),)
-            ps_haxes = tuple(lnps_da.dims.index(d) for d in ps_hdims)
+            ps_haxes = _find_horiz_axes(lnps_da.shape, lnps_da.ndim, horiz_shape)
             axis_arg: int | tuple[int, ...] = ps_haxes[0] if len(ps_haxes) == 1 else ps_haxes
             gx_da, gy_da = nabla_gradient(lnps_da, grid=grid_obj, axis=axis_arg, keep_attrs=False)
-            ug_dtype = (
-                np.dtype(np.float32)
-                if (div_da.dtype == np.float32 and u.dtype == np.float32 and v.dtype == np.float32)
-                else np.dtype(np.float64)
-            )
+            ug_dtype = _resolve_vvel_work_dtype(div_da, u, v)
             if ug_dtype == np.float32:
                 gx_da = gx_da.astype(np.float32, copy=False)
                 gy_da = gy_da.astype(np.float32, copy=False)
@@ -551,7 +565,13 @@ def _vertical_velocity_impl(
         t_da = _align_matching_da(temperature, div_da, vdim, "temperature", xr_mod) if temperature is not None else None
         q_da = _align_matching_da(specific_humidity, div_da, vdim, "specific_humidity", xr_mod) if specific_humidity is not None else None
 
-        out_dtype = np.dtype(np.float32) if div_da.dtype == np.float32 else np.dtype(np.float64)
+        out_dtype = _resolve_vvel_work_dtype(
+            div_da,
+            ug_da,
+            t_da,
+            q_da,
+            *(() if (ug_da is not None or u is None or v is None) else (u, v)),
+        )
         out_nlev = div_da.sizes[vdim] + (1 if eff_loc == "half" else 0)
         out_vdim = vdim if eff_loc == "full" else f"{vdim}_half"
         out_dims, out_coords = _build_cumsum_da_coords(
@@ -732,11 +752,23 @@ def _vertical_velocity_impl(
         if u_arr.shape != v_arr.shape:
             raise ValueError(f"u shape {u_arr.shape} must match v shape {v_arr.shape}")
         base_arr = u_arr
-        base_dtype = np.dtype(np.float32) if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32) else np.dtype(np.float64)
+        base_dtype = _resolve_vvel_work_dtype(
+            u_arr, v_arr, u_grad_lnps, temperature, specific_humidity
+        )
     else:
         div_arr = np.asarray(div)
         base_arr = div_arr
-        base_dtype = np.dtype(np.float32) if div_arr.dtype == np.float32 else np.dtype(np.float64)
+        base_dtype = _resolve_vvel_work_dtype(
+            div_arr,
+            u_grad_lnps,
+            temperature,
+            specific_humidity,
+            *(
+                (u, v)
+                if (u_grad_lnps is None and u is not None and v is not None)
+                else ()
+            ),
+        )
     if base_arr.ndim == 0:
         raise ValueError("input array must be at least 1D")
     norm_axis = axis + base_arr.ndim if axis < 0 else axis
@@ -804,7 +836,9 @@ def _vertical_velocity_impl(
                 u_arr, v_arr, surface_pressure, grid_obj=grid_obj, v_axis=norm_v, h_axes=h_axes
             )
 
-    work_dtype = np.dtype(np.float32) if div_arr.dtype == np.float32 else np.dtype(np.float64)
+    work_dtype = _resolve_vvel_work_dtype(
+        div_arr, u_grad_lnps, temperature, specific_humidity
+    )
     div_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(div_arr, axis, work_dtype)
     nlev = div_3d.shape[1]
     other_shape = outer_shape + inner_shape
