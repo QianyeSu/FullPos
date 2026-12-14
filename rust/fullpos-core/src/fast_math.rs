@@ -127,26 +127,51 @@ pub fn fast_ln_f64(x: f64) -> f64 {
     }
 }
 
-/// 4-lane lockstep `exp([f64; 4])` for atmospheric inputs (`|x[i]| <= 700.0`), structured so LLVM
-/// auto-vectorizes across all 4 lanes (AVX2 256-bit / NEON 2×128-bit) with zero `libm` calls.
+/// 4-lane lockstep `exp([f64; 4])` for atmospheric inputs, structured so LLVM auto-vectorizes
+/// across all 4 lanes (AVX2 256-bit / NEON 2×128-bit) with zero `libm` calls when all lanes
+/// satisfy `|x[i]| <= 700.0`, falling back lane-wise to [`fast_exp_f64`] for overflow,
+/// underflow, `±inf`, or `NaN`.
 #[inline(always)]
 pub fn fast_exp_f64x4(x: [f64; 4]) -> [f64; 4] {
-    let mut out = [0.0_f64; 4];
-    for i in 0..4 {
-        out[i] = fast_exp_core(x[i]);
+    if x[0].abs() <= 700.0 && x[1].abs() <= 700.0 && x[2].abs() <= 700.0 && x[3].abs() <= 700.0 {
+        let mut out = [0.0_f64; 4];
+        for i in 0..4 {
+            out[i] = fast_exp_core(x[i]);
+        }
+        out
+    } else {
+        [
+            fast_exp_f64(x[0]),
+            fast_exp_f64(x[1]),
+            fast_exp_f64(x[2]),
+            fast_exp_f64(x[3]),
+        ]
     }
-    out
 }
 
-/// 4-lane lockstep `ln([f64; 4])` for positive normal atmospheric inputs (`1e-300 <= x[i] <= 1e300`),
-/// structured for LLVM 4-lane SIMD vectorization with zero `libm` calls.
+/// 4-lane lockstep `ln([f64; 4])` for atmospheric inputs, structured for LLVM 4-lane SIMD
+/// vectorization with zero `libm` calls when all lanes satisfy `1e-300 <= x[i] <= 1e300`,
+/// falling back lane-wise to [`fast_ln_f64`] for subnormals, non-positive values, `+inf`, or `NaN`.
 #[inline(always)]
 pub fn fast_ln_f64x4(x: [f64; 4]) -> [f64; 4] {
-    let mut out = [0.0_f64; 4];
-    for i in 0..4 {
-        out[i] = fast_ln_core(x[i]);
+    if (1.0e-300..=1.0e300).contains(&x[0])
+        && (1.0e-300..=1.0e300).contains(&x[1])
+        && (1.0e-300..=1.0e300).contains(&x[2])
+        && (1.0e-300..=1.0e300).contains(&x[3])
+    {
+        let mut out = [0.0_f64; 4];
+        for i in 0..4 {
+            out[i] = fast_ln_core(x[i]);
+        }
+        out
+    } else {
+        [
+            fast_ln_f64(x[0]),
+            fast_ln_f64(x[1]),
+            fast_ln_f64(x[2]),
+            fast_ln_f64(x[3]),
+        ]
     }
-    out
 }
 
 #[cfg(test)]
@@ -283,5 +308,93 @@ mod tests {
             assert_eq!(v4[i], fast_ln_f64(xs[i]));
         }
         assert!(max_ulp <= 1);
+    }
+
+    fn assert_same_ieee(got: f64, expected: f64, label: &str) {
+        if expected.is_nan() {
+            assert!(got.is_nan(), "{label}: expected NaN, got {got:?}");
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "{label}: got={got:.17e} (0x{:016x}), expected={expected:.17e} (0x{:016x})",
+                got.to_bits(),
+                expected.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn test_fast_exp_f64x4_edge_domain_and_nan_parity() {
+        let cases: [[f64; 4]; 5] = [
+            [-700.0, 700.0, 0.0, -0.0],
+            [-6730.0, -800.0, -700.000_1, 1.5],
+            [700.000_1, 709.78, 800.0, -25.0],
+            [f64::NEG_INFINITY, f64::INFINITY, f64::NAN, 12.3],
+            [f64::NAN, -6730.0, f64::INFINITY, -745.2],
+        ];
+        for xs in cases {
+            let v4 = fast_exp_f64x4(xs);
+            for i in 0..4 {
+                let scalar = fast_exp_f64(xs[i]);
+                assert_same_ieee(
+                    v4[i],
+                    scalar,
+                    &format!("fast_exp_f64x4 lane {i} x={}", xs[i]),
+                );
+                if xs[i] < -745.2 || xs[i] == f64::NEG_INFINITY {
+                    assert_eq!(v4[i], 0.0);
+                }
+                if xs[i] > 709.8 || xs[i] == f64::INFINITY {
+                    assert_eq!(v4[i], f64::INFINITY);
+                }
+                if xs[i].is_nan() {
+                    assert!(v4[i].is_nan());
+                }
+            }
+        }
+        // Boundary checks on fast_exp_f64x4 finite range
+        let normal = [-700.0, -10.5, 10.5, 700.0];
+        let v_norm = fast_exp_f64x4(normal);
+        for i in 0..4 {
+            assert!(ulp_diff(v_norm[i], normal[i].exp()) <= 1);
+        }
+    }
+
+    #[test]
+    fn test_fast_ln_f64x4_edge_domain_and_nan_parity() {
+        let cases: [[f64; 4]; 5] = [
+            [1.0e-300, 1.0, 273.16, 1.0e300],
+            [0.0, -0.0, -1.0, 100.0],
+            [1.0e-310, 5.0e-324, 1.0e301, 2.5],
+            [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 101_325.0],
+            [f64::NAN, -42.0, 0.0, f64::INFINITY],
+        ];
+        for xs in cases {
+            let v4 = fast_ln_f64x4(xs);
+            for i in 0..4 {
+                let scalar = fast_ln_f64(xs[i]);
+                assert_same_ieee(
+                    v4[i],
+                    scalar,
+                    &format!("fast_ln_f64x4 lane {i} x={}", xs[i]),
+                );
+                if xs[i] == 0.0 {
+                    assert_eq!(v4[i], f64::NEG_INFINITY);
+                }
+                if xs[i] < 0.0 || xs[i].is_nan() {
+                    assert!(v4[i].is_nan());
+                }
+                if xs[i] == f64::INFINITY {
+                    assert_eq!(v4[i], f64::INFINITY);
+                }
+            }
+        }
+        // Subnormal ULP check vs std ln
+        let sub = [1.0e-310, 1.0e-315, 1.0e-320, 1.0e-305];
+        let v_sub = fast_ln_f64x4(sub);
+        for i in 0..4 {
+            assert!(ulp_diff(v_sub[i], sub[i].ln()) <= 1);
+        }
     }
 }
