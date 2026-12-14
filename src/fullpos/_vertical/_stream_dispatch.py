@@ -351,7 +351,7 @@ def resolve_leading_slab_chunks(
 
         eff_min_bytes = int(
             resolve_budget_value(
-                explicit_policy,
+                None if explicit_policy is None else explicit_policy.slab_min_chunk_bytes,
                 eff_budget,
                 "slab_min_chunk_bytes",
                 eff_policy.slab_min_chunk_bytes,
@@ -359,7 +359,7 @@ def resolve_leading_slab_chunks(
         )
         eff_target_bytes = int(
             resolve_budget_value(
-                explicit_policy,
+                None if explicit_policy is None else explicit_policy.slab_target_bytes,
                 eff_budget,
                 "slab_target_bytes",
                 eff_policy.slab_target_bytes,
