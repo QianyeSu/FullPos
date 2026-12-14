@@ -23,9 +23,9 @@ use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     bound_is_none, ensure_not_consumed, finalize_scalar, layer_overlap, prepare_hybrid_geom,
     prepare_nd_full_col, prepare_nd_half_col, reset_vec_with, resolve_col_bounds,
-    validate_bound_pair, validate_coord_empty, validate_strided_dims, validate_surface_pressures,
-    FloatSlice, NdColStatus, NdPressureScratch, StreamDirection, StreamingAccumulator,
-    StreamingMemoryEstimate,
+    validate_bound_pair, validate_coord_empty, validate_coord_empty_hybrid, validate_strided_dims,
+    validate_surface_pressures, FloatSlice, NdColStatus, NdPressureScratch, StreamDirection,
+    StreamingAccumulator, StreamingMemoryEstimate,
 };
 
 const FLAG_POISONED: u8 = 1 << 0;
@@ -129,6 +129,22 @@ impl HybridGeom {
         ps: &[f64],
         ncol: usize,
     ) -> Result<Self> {
+        if ncol == 0 {
+            validate_coord_empty_hybrid(ak.len(), bk.len(), ps.len(), nlev)?;
+            let mut da = Vec::with_capacity(nlev);
+            let mut db = Vec::with_capacity(nlev);
+            for k in 0..nlev {
+                da.push(ak[k + 1] - ak[k]);
+                db.push(bk[k + 1] - bk[k]);
+            }
+            return Ok(Self {
+                ak: ak.to_vec(),
+                bk: bk.to_vec(),
+                da,
+                db,
+                reversed: false,
+            });
+        }
         let core = prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
         Ok(Self {
             ak: ak.to_vec(),
@@ -1570,6 +1586,11 @@ impl StreamingColumnCumsumState {
             });
         }
         let (ks, ke) = self.resolve_chunk_bounds(chunk_levels, k_start, k_stop)?;
+        if self.ncol == 0 {
+            let _ = ke;
+            self.steps_done += chunk_levels;
+            return Ok(Vec::new());
+        }
         let include_boundary =
             self.config.level_location == LevelLocation::Half && self.steps_done == 0;
         let out_chunk_nlev = chunk_levels + usize::from(include_boundary);
@@ -1833,5 +1854,80 @@ impl StreamingAccumulator for StreamingColumnCumsumState {
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         self.finalize_f64_with_consume(consume)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_streaming_cumsum_empty_cols_hybrid_and_pressure() {
+        let ak = [0.0, 2000.0, 5000.0, 0.0, 0.0];
+        let bk = [0.0, 0.0, 0.2, 0.6, 1.0];
+        let p_full = [20_000.0, 50_000.0, 80_000.0, 100_000.0];
+
+        for (n_outer, n_inner) in [(2_usize, 0_usize), (0, 3), (0, 0)] {
+            for loc in [LevelLocation::Full, LevelLocation::Half] {
+                for dir in [CumsumDirection::TopDown, CumsumDirection::BottomUp] {
+                    let cfg = ColumnCumsumConfig {
+                        direction: dir,
+                        level_location: loc,
+                        divide_by_g: true,
+                        skipna: false,
+                    };
+                    let mut hyb = StreamingColumnCumsumState::new_hybrid(
+                        n_outer,
+                        4,
+                        n_inner,
+                        &ak,
+                        &bk,
+                        &[],
+                        BoundSpec::None,
+                        BoundSpec::None,
+                        cfg,
+                        ThermodynamicConstants::default(),
+                    )
+                    .unwrap();
+                    let mut p1d = StreamingColumnCumsumState::new_pressure_1d(
+                        n_outer,
+                        4,
+                        n_inner,
+                        &p_full,
+                        true,
+                        None,
+                        BoundSpec::None,
+                        BoundSpec::None,
+                        cfg,
+                        ThermodynamicConstants::default(),
+                    )
+                    .unwrap();
+
+                    for state in [&mut hyb, &mut p1d] {
+                        let (r0, r1) = if state.is_forward() {
+                            ((0, 2), (2, 4))
+                        } else {
+                            ((2, 4), (0, 2))
+                        };
+                        assert_eq!(
+                            state.next_chunk_output_levels(2),
+                            2 + usize::from(loc == LevelLocation::Half)
+                        );
+                        let c0 = state
+                            .update_chunk::<f64>(&[], 2, Some(r0.0), Some(r0.1))
+                            .unwrap();
+                        assert!(c0.is_empty());
+                        assert_eq!(state.steps_done(), 2);
+                        assert_eq!(state.next_chunk_output_levels(2), 2);
+                        let c1 = state
+                            .update_chunk::<f64>(&[], 2, Some(r1.0), Some(r1.1))
+                            .unwrap();
+                        assert!(c1.is_empty());
+                        assert_eq!(state.steps_done(), 4);
+                        assert!(state.finalize::<f64>().is_empty());
+                    }
+                }
+            }
+        }
     }
 }

@@ -20,7 +20,8 @@ use crate::ffi::{dispatch_f32_f64, extract_opt_1d_f64, mem_est_to_pydict, FfiFlo
 use crate::vertical_io::{
     extract_1d, extract_bound_arg, extract_ps_optional, extract_ps_required,
     extract_values_2d_or_3d, extract_vertical_coord, is_f32_values, resolve_coord_kind, run_coord,
-    vec_to_collapsed_pyarray, vec_to_vertical_pyarray, Buf1D, Buf2Or3D, CoordKind,
+    validate_matching_shape, vec_to_collapsed_pyarray, vec_to_vertical_pyarray, Buf1D, Buf2Or3D,
+    CoordKind,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -102,9 +103,17 @@ fn extract_opt_values<'py, T: FfiFloat>(
     py: Python<'py>,
     obj: Option<&Bound<'py, PyAny>>,
     name: &str,
+    expected: (bool, usize, usize, usize),
 ) -> PyResult<Option<Buf2Or3D<'py, T>>> {
     obj.filter(|v| !v.is_none())
-        .map(|o| Ok(extract_values_2d_or_3d::<T>(py, o, name, T::DTYPE_NAME)?.4))
+        .map(|o| {
+            let (is_3d, n_outer, nlev, n_inner, buf) =
+                extract_values_2d_or_3d::<T>(py, o, name, T::DTYPE_NAME)?;
+            validate_matching_shape(
+                name, expected.0, expected.1, expected.2, expected.3, is_3d, n_outer, nlev, n_inner,
+            )?;
+            Ok(buf)
+        })
         .transpose()
 }
 
@@ -553,14 +562,15 @@ fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let (is_3d, n_outer, nlev, n_inner, div_buf) =
         extract_values_2d_or_3d::<T>(py, div, "div", T::DTYPE_NAME)?;
+    let expected = (is_3d, n_outer, nlev, n_inner);
     let out_nlev = match cfg.level_location {
         LevelLocation::Full => nlev,
         LevelLocation::Half => nlev + 1,
     };
-    let ug_buf = extract_opt_values::<T>(py, u_grad_lnps, "u_grad_lnps")?;
+    let ug_buf = extract_opt_values::<T>(py, u_grad_lnps, "u_grad_lnps", expected)?;
     let dt_buf = extract_opt_1d_f64(py, dlnps_dt, "dlnps_dt")?;
-    let t_buf = extract_opt_values::<T>(py, temperature, "temperature")?;
-    let q_buf = extract_opt_values::<T>(py, specific_humidity, "specific_humidity")?;
+    let t_buf = extract_opt_values::<T>(py, temperature, "temperature", expected)?;
+    let q_buf = extract_opt_values::<T>(py, specific_humidity, "specific_humidity", expected)?;
     let div_s = div_buf.as_slice();
     let ug_s = ug_buf.as_ref().map(Buf2Or3D::as_slice);
     let dt_s = dt_buf.as_ref().map(Buf1D::as_slice);
@@ -704,13 +714,13 @@ impl PyStreamingColumnCumsumAccumulator {
                 self.inner.n_inner()
             )));
         }
+        let out_nlev = self.inner.next_chunk_output_levels(chunk_levels);
         let s = buf.as_slice();
         let out = detach_scoped(py, || {
             self.inner
                 .update_chunk::<T>(s, chunk_levels, k_start, k_stop)
         })
         .map_err(error_to_py)?;
-        let out_nlev = out.len() / self.inner.ncol().max(1);
         vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
     }
 
@@ -1113,10 +1123,16 @@ impl PyStreamingVerticalVelocityAccumulator {
                 "div_chunk shape does not match StreamingVerticalVelocityAccumulator",
             ));
         }
-        let ug_buf = extract_opt_values::<T>(py, u_grad_lnps_chunk, "u_grad_lnps_chunk")?;
-        let t_buf = extract_opt_values::<T>(py, temperature_chunk, "temperature_chunk")?;
-        let q_buf =
-            extract_opt_values::<T>(py, specific_humidity_chunk, "specific_humidity_chunk")?;
+        let expected = (in_3d, n_outer, chunk_levels, n_inner);
+        let ug_buf = extract_opt_values::<T>(py, u_grad_lnps_chunk, "u_grad_lnps_chunk", expected)?;
+        let t_buf = extract_opt_values::<T>(py, temperature_chunk, "temperature_chunk", expected)?;
+        let q_buf = extract_opt_values::<T>(
+            py,
+            specific_humidity_chunk,
+            "specific_humidity_chunk",
+            expected,
+        )?;
+        let out_nlev = self.inner.next_chunk_output_levels(chunk_levels);
         let div_s = div_buf.as_slice();
         let ug_s = ug_buf.as_ref().map(Buf2Or3D::as_slice);
         let t_s = t_buf.as_ref().map(Buf2Or3D::as_slice);
@@ -1126,7 +1142,6 @@ impl PyStreamingVerticalVelocityAccumulator {
                 .update_chunk::<T>(div_s, ug_s, t_s, q_s, chunk_levels, k_start, k_stop)
         })
         .map_err(error_to_py)?;
-        let out_nlev = out.len() / (n_outer * n_inner).max(1);
         vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
     }
 

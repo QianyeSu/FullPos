@@ -521,16 +521,28 @@ def apache_pressure_interpolate(
         q_3d = None if q_arr is None else view_nd_strided_3d(q_arr, axis, work_dtype)[0]
         tr_3ds = [view_nd_strided_3d(tr, axis, work_dtype)[0] for tr in tr_arrs]
 
-        ps_1d = np.ascontiguousarray(ps, dtype=np.float64).reshape(-1)
-        tps_1d = (
-            None
-            if eff_target_ps is None
-            else np.ascontiguousarray(eff_target_ps, dtype=np.float64).reshape(-1)
-        )
-        oro1_1d = None if oro1_arr is None else oro1_arr.reshape(-1)
-        oro2_1d = None if oro2_arr is None else oro2_arr.reshape(-1)
-        pts1_1d = None if pts1 is None else np.ascontiguousarray(pts1, dtype=np.float64).reshape(-1)
-        pts2_1d = None if pts2 is None else np.ascontiguousarray(pts2, dtype=np.float64).reshape(-1)
+        expected_surf_shape = outer_shape + inner_shape
+
+        def _surface_1d(arr_like: Any, label: str) -> np.ndarray | None:
+            if arr_like is None:
+                return None
+            arr = np.ascontiguousarray(arr_like, dtype=np.float64)
+            if arr.ndim == 1:
+                if arr.size != ncol:
+                    raise ValueError(f"{label} length {arr.size} must equal ncol ({ncol})")
+            elif arr.shape != expected_surf_shape:
+                raise ValueError(
+                    f"{label} shape {arr.shape} must match non-vertical shape {expected_surf_shape}"
+                )
+            return arr.reshape(-1)
+
+        ps_1d = _surface_1d(ps, "ps")
+        assert ps_1d is not None
+        tps_1d = _surface_1d(eff_target_ps, "target_ps")
+        oro1_1d = _surface_1d(oro1_arr, "source_orography")
+        oro2_1d = _surface_1d(oro2_arr, "target_orography")
+        pts1_1d = _surface_1d(pts1, "pts1")
+        pts2_1d = _surface_1d(pts2, "pts2")
 
         kw_targets: dict[str, Any] = {}
         if target_ak is not None:
@@ -549,7 +561,14 @@ def apache_pressure_interpolate(
                 kw_targets["target_levels"] = tgt_arr
                 nout = tgt_arr.size
             else:
-                tgt_3d, _, _, _ = view_nd_strided_3d(tgt_arr, axis, np.dtype(np.float64))
+                tgt_3d, tgt_outer, tgt_inner, _ = view_nd_strided_3d(
+                    tgt_arr, axis, np.dtype(np.float64)
+                )
+                if tgt_outer != outer_shape or tgt_inner != inner_shape:
+                    raise ValueError(
+                        f"targets non-vertical shape {tgt_outer + tgt_inner} must match "
+                        f"t non-vertical shape {outer_shape + inner_shape}"
+                    )
                 kw_targets["target_pressures"] = tgt_3d
                 nout = tgt_arr.shape[norm_axis]
 
