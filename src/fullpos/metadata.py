@@ -31,10 +31,70 @@ from .grids import (
 )
 
 
+_GRID_DESCRIPTOR_TYPES = (
+    GaussianGrid,
+    HealpixGrid,
+    RegularLatLonGrid,
+    ProjectedGrid,
+    UnstructuredGrid,
+    CurvilinearGrid,
+    CubedSphereGrid,
+)
+
+
+def _iter_attrs_mappings(obj):
+    attrs = getattr(obj, "attrs", None)
+    if attrs:
+        yield attrs
+    if is_dataset(obj):
+        for data_array in obj.data_vars.values():
+            if data_array.attrs:
+                yield data_array.attrs
+
+
+def _verify_regular_ll_coords(obj, grid: RegularLatLonGrid) -> None:
+    coords = getattr(obj, "coords", None)
+    if not coords:
+        return
+    for name in ("latitude", "lat"):
+        if name in coords:
+            coord = coords[name]
+            if getattr(coord, "ndim", 0) == 1:
+                if int(coord.size) != int(grid.nlat):
+                    raise ValueError(
+                        f"regular_ll GRIB attrs nlat={grid.nlat} contradicts "
+                        f"DataArray coordinate {name!r} size {coord.size}"
+                    )
+                lat_vals = np.asarray(coord.values, dtype=np.float64)
+                if not np.allclose(lat_vals, grid.lat_values(), rtol=0.0, atol=1.0e-3):
+                    raise ValueError(
+                        f"regular_ll GRIB attrs latitude order/extent contradicts "
+                        f"DataArray coordinate {name!r}"
+                    )
+            break
+    for name in ("longitude", "lon"):
+        if name in coords:
+            coord = coords[name]
+            if getattr(coord, "ndim", 0) == 1:
+                if int(coord.size) != int(grid.nlon):
+                    raise ValueError(
+                        f"regular_ll GRIB attrs nlon={grid.nlon} contradicts "
+                        f"DataArray coordinate {name!r} size {coord.size}"
+                    )
+                lon_vals = np.asarray(coord.values, dtype=np.float64)
+                dlon = ((lon_vals - grid.lon_values() + 180.0) % 360.0) - 180.0
+                if not np.allclose(dlon, 0.0, rtol=0.0, atol=1.0e-3):
+                    raise ValueError(
+                        f"regular_ll GRIB attrs longitude order/extent contradicts "
+                        f"DataArray coordinate {name!r}"
+                    )
+            break
+
+
 def infer_source_grid(obj) -> str | GaussianGrid | HealpixGrid | RegularLatLonGrid:
     """Infer the source grid from xarray GRIB attributes or dimension sizes.
 
-    Inspects ``obj.attrs`` (or the first data variable of an ``xarray.Dataset``) via
+    Inspects ``obj.attrs`` (or scans ``data_vars`` of an ``xarray.Dataset``) via
     :func:`infer_grid_from_attrs`. Only falls back to shape-based ``F<n>`` inference
     when no GRIB grid hints are present (:func:`has_grid_metadata` is ``False``),
     so malformed or unsupported GRIB metadata fails loudly rather than silently
@@ -42,7 +102,7 @@ def infer_source_grid(obj) -> str | GaussianGrid | HealpixGrid | RegularLatLonGr
     """
     if is_dataarray(obj):
         try:
-            return infer_grid_from_attrs(obj.attrs)
+            inferred = infer_grid_from_attrs(obj.attrs)
         except ValueError as exc:
             if has_grid_metadata(obj.attrs):
                 raise
@@ -53,9 +113,35 @@ def infer_source_grid(obj) -> str | GaussianGrid | HealpixGrid | RegularLatLonGr
                 )
             except ValueError:
                 raise exc
+        if isinstance(inferred, RegularLatLonGrid):
+            _verify_regular_ll_coords(obj, inferred)
+        return inferred
     if is_dataset(obj):
+        first_grid = None
+        first_canon = None
+        last_exc: ValueError | None = None
         for data_array in obj.data_vars.values():
-            return infer_source_grid(data_array)
+            try:
+                inferred = infer_source_grid(data_array)
+            except ValueError as exc:
+                if has_grid_metadata(data_array.attrs):
+                    raise
+                last_exc = exc
+                continue
+            canon = parse_grid(inferred) if isinstance(inferred, str) else inferred
+            if first_grid is None:
+                first_grid = inferred
+                first_canon = canon
+            elif canon != first_canon:
+                raise ValueError(
+                    f"Dataset variables have conflicting source grids: {first_canon!r} vs {canon!r}"
+                )
+        if first_grid is not None:
+            return first_grid
+        if has_grid_metadata(obj.attrs):
+            return infer_grid_from_attrs(obj.attrs)
+        if last_exc is not None:
+            raise last_exc
     raise ValueError("source_grid is required when it cannot be inferred from GRIB attrs")
 
 
@@ -65,30 +151,27 @@ def resolve_source_grid(obj, source_grid=None):
     Unlike octahedral ``O<n>`` grids whose row lengths are deterministic, classic
     reduced ``N<n>`` grids vary by IFS cycle and cannot be reconstructed from a bare
     ``"N320"`` string alone. When ``source_grid`` is an ``"N*"`` string, this helper
-    infers the exact ``GRIB_pl`` descriptor from ``obj`` first and only falls back to
-    :func:`parse_grid` (regular ``4*N`` layout) if metadata is absent.
+    recovers ``GRIB_pl`` from ``obj`` only when ``obj`` carries matching classic-reduced
+    metadata for that exact ``N``; otherwise it honors the explicit ``source_grid``.
     """
-    if isinstance(
-        source_grid,
-        (
-            GaussianGrid,
-            HealpixGrid,
-            RegularLatLonGrid,
-            ProjectedGrid,
-            UnstructuredGrid,
-            CurvilinearGrid,
-            CubedSphereGrid,
-        ),
-    ):
+    if isinstance(source_grid, _GRID_DESCRIPTOR_TYPES):
         return source_grid
     if source_grid is None:
         return infer_source_grid(obj)
     text = str(source_grid).strip()
     if text.upper().startswith("N"):
-        try:
-            return infer_source_grid(obj)
-        except ValueError:
-            pass
+        n = _resolution_from_name(text)
+        if n is not None:
+            try:
+                inferred = infer_source_grid(obj)
+            except ValueError:
+                inferred = None
+            if (
+                isinstance(inferred, GaussianGrid)
+                and inferred.kind == "classic_reduced"
+                and inferred.n == int(n)
+            ):
+                return inferred
     return parse_grid(text)
 
 
@@ -97,32 +180,23 @@ def resolve_target_grid(obj, target_grid):
 
     For ``"N*"`` string targets matching the source truncation, inspects both current
     ``GRIB_pl`` attributes and ``fullpos_source_GRIB_pl`` markers written by
-    :func:`preserve_source_grid_attrs` so round-trip spectral or horizontal
-    transforms back to a classic reduced grid recover the original ``pl`` table.
+    :func:`preserve_source_grid_attrs` (across both ``obj.attrs`` and ``Dataset``
+    variable attributes) so round-trip transforms recover the original ``pl`` table.
     """
-    if isinstance(
-        target_grid,
-        (
-            GaussianGrid,
-            HealpixGrid,
-            RegularLatLonGrid,
-            ProjectedGrid,
-            UnstructuredGrid,
-            CurvilinearGrid,
-            CubedSphereGrid,
-        ),
-    ):
+    if isinstance(target_grid, _GRID_DESCRIPTOR_TYPES):
         return target_grid
     text = str(target_grid).strip()
     if text.upper().startswith("N"):
         n = _resolution_from_name(text)
-        attrs = getattr(obj, "attrs", {})
-        grid = _classic_reduced_grid_from_current_attrs(attrs, n)
-        if grid is not None:
-            return grid
-        grid = _classic_reduced_grid_from_preserved_source_attrs(attrs, n)
-        if grid is not None:
-            return grid
+        if n is not None:
+            for attrs in _iter_attrs_mappings(obj):
+                grid = _classic_reduced_grid_from_current_attrs(attrs, n)
+                if grid is not None:
+                    return grid
+            for attrs in _iter_attrs_mappings(obj):
+                grid = _classic_reduced_grid_from_preserved_source_attrs(attrs, n)
+                if grid is not None:
+                    return grid
     return parse_grid(text)
 
 

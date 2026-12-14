@@ -7,7 +7,7 @@ time to preserve PEP 562 lazy startup and zero-xarray NumPy fast paths.
 from __future__ import annotations
 
 from collections.abc import Hashable, Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -269,37 +269,37 @@ def _resolve_horizontal_axes(
     return axes
 
 
+def _move_horizontal_axes_to_end(
+    arr: Any,
+    expected_shape: tuple[int, ...],
+    axis: int | tuple[int, ...] | None = -1,
+) -> tuple[Any, tuple[Any, ...], tuple[int, ...], tuple[int, ...] | None]:
+    """Move horizontal axes to trailing positions, returning ``(moved, leading_shape, axes, inv_perm)``."""
+    axes = _resolve_horizontal_axes(arr, expected_shape, axis)
+    leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
+    perm = leading_axes + axes
+    is_identity = perm == tuple(range(arr.ndim))
+    moved = arr if is_identity else arr.transpose(*perm)
+    leading_shape = moved.shape[: len(leading_axes)]
+    inv_perm = None if is_identity else tuple(perm.index(i) for i in range(arr.ndim))
+    return moved, leading_shape, axes, inv_perm
+
+
 def _move_horizontal_to_end(
     arr: np.ndarray,
     expected_shape: tuple[int, ...],
     axis: int | tuple[int, ...] | None = -1,
 ) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
-    axes = _resolve_horizontal_axes(arr, expected_shape, axis)
-    horizontal_ndim = len(expected_shape)
-    leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-    perm = leading_axes + axes
-    if perm == tuple(range(arr.ndim)):
-        leading_shape = arr.shape[: arr.ndim - horizontal_ndim]
-        return arr, leading_shape, None
-    moved = np.transpose(arr, perm)
-    leading_shape = moved.shape[: arr.ndim - horizontal_ndim]
-    return moved, leading_shape, axes
+    moved, leading_shape, axes, inv_perm = _move_horizontal_axes_to_end(arr, expected_shape, axis)
+    return moved, leading_shape, (None if inv_perm is None else axes)
 
 
 def _move_horizontal_to_end_inv_perm(
-    arr: np.ndarray,
+    arr: Any,
     expected_shape: tuple[int, ...],
     axis: int | tuple[int, ...] | None = -1,
-) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
-    axes = _resolve_horizontal_axes(arr, expected_shape, axis)
-    leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
-    perm = leading_axes + axes
-    if perm == tuple(range(arr.ndim)):
-        leading_shape = arr.shape[: len(leading_axes)]
-        return arr, leading_shape, None
-    moved = np.transpose(arr, perm)
-    leading_shape = moved.shape[: len(leading_axes)]
-    inv_perm = tuple(int(v) for v in np.argsort(perm))
+) -> tuple[Any, tuple[Any, ...], tuple[int, ...] | None]:
+    moved, leading_shape, _, inv_perm = _move_horizontal_axes_to_end(arr, expected_shape, axis)
     return moved, leading_shape, inv_perm
 
 
