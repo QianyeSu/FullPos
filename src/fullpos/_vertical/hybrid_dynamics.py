@@ -20,7 +20,8 @@ from .._resource_budget import ResourceBudget, resource_budget, scoped_threads
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from ..metadata import append_history
 from ..native import load_native_fn
-from ._hybrid import _is_lnsp_dataarray, _normalize_surface_pressure, _resolve_hybrid_coeffs_from_context
+from ._common import normalize_surface_pressure_to_pa
+from ._hybrid import _resolve_hybrid_coeffs_from_context
 from ._stream_dispatch import (
     leading_chunk_selections, parse_chunks_arg, resolve_leading_slab_chunks, slice_aligned,
 )
@@ -165,9 +166,7 @@ def _resolve_ps_arg(surface_pressure: Any, ps: Any = None) -> Any:
     chosen = surface_pressure if surface_pressure is not None else ps
     if chosen is None:
         raise ValueError("surface_pressure (or ps) is required for hybrid coordinates")
-    if is_dataarray(chosen) and _is_lnsp_dataarray(chosen):
-        return _normalize_surface_pressure(chosen, update_attrs=False, allow_lnsp=True)
-    return chosen
+    return normalize_surface_pressure_to_pa(chosen, allow_lnsp=True, update_attrs=True)
 
 
 def _normalize_surface_item(
@@ -270,11 +269,7 @@ def _run_surface_to_column_op(
     num_threads: int | None,
     keep_attrs: bool,
 ) -> dict[str, Any]:
-    ps_norm = (
-        _normalize_surface_pressure(ps_in, update_attrs=False, allow_lnsp=True)
-        if is_dataarray(ps_in) and _is_lnsp_dataarray(ps_in)
-        else ps_in
-    )
+    ps_norm = normalize_surface_pressure_to_pa(ps_in, allow_lnsp=True, update_attrs=True)
     is_da = is_dataarray(ps_norm)
     spatial_shape = tuple(
         x if (isinstance(x, float) and math.isnan(x)) else int(x)
@@ -1174,8 +1169,6 @@ def _reshape_chunk_to_2d(
 ) -> np.ndarray:
     arr = _extract_eager_array(chunk)
     dt = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    if arr.ndim == 2 and arr.shape == (ncol, chunk_nlev):
-        return arr if arr.flags.c_contiguous else np.ascontiguousarray(arr, dtype=dt)
     if vertical_axis is not None:
         ax = vertical_axis + arr.ndim if vertical_axis < 0 else vertical_axis
         if ax < 0 or ax >= arr.ndim or arr.shape[ax] != chunk_nlev:
@@ -1183,6 +1176,16 @@ def _reshape_chunk_to_2d(
                 f"vertical_axis={vertical_axis} incompatible with chunk shape {arr.shape!r} and chunk_nlev={chunk_nlev}"
             )
     else:
+        ax = None
+
+    if arr.ndim == 2 and arr.shape == (ncol, chunk_nlev) and (ax is None or ax == 1):
+        return (
+            arr
+            if (arr.dtype == dt and arr.flags.c_contiguous)
+            else np.ascontiguousarray(arr, dtype=dt)
+        )
+
+    if ax is None:
         matches = [i for i, s in enumerate(arr.shape) if s == chunk_nlev]
         if len(matches) == 1:
             ax = matches[0]
@@ -1231,7 +1234,7 @@ class StreamingColumnTracerAccumulator:
         input_itemsize: int = 8,
         vertical_axis: int | None = None,
     ) -> StreamingColumnTracerAccumulator:
-        ps_norm = _normalize_surface_pressure(ps, update_attrs=False) if is_dataarray(ps) and _is_lnsp_dataarray(ps) else ps
+        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
         ps_flat, dims, coords, shape = _flatten_sfc_meta(ps_norm)
         assert ps_flat is not None
         ak_arr = np.ascontiguousarray(_extract_eager_array(ak), dtype=np.float64).reshape(-1)

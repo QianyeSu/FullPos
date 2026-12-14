@@ -17,6 +17,7 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
+from ._common import pressure_coord_in_pa, pressure_to_pa_da, pressure_to_pa_obj
 from ._hybrid import (
     _dataset_has_hybrid_coeffs,
     _find_hybrid_dim,
@@ -606,7 +607,7 @@ def _align_da_half_pressures(
         return False, xr_mod.DataArray(arr, dims=p_dims), p_vdim, int(n_if - 1)
 
     if p_half.ndim == 1:
-        arr = np.asarray(p_half.values)
+        arr = pressure_to_pa_obj(p_half, dim_name=str(p_half.dims[0]))
         p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
         if arr.size < 2:
             raise ValueError(f"{name} must contain at least 2 half-level interfaces")
@@ -638,6 +639,7 @@ def _align_da_half_pressures(
         raise ValueError(f"{name} half-level dimension {p_vdim!r} has size {n_if}, expected {expected_n}")
     desired_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
     aligned = p_half if p_half.dims == desired_dims else p_half.transpose(*desired_dims)
+    aligned = pressure_to_pa_da(aligned, dim_name=p_vdim, update_attrs=True)
     return False, aligned, p_vdim, int(n_if - 1)
 
 
@@ -885,7 +887,14 @@ def _remap_field(
         )
 
     if target_levels is not None:
-        levels_arr = np.asarray(target_levels, dtype=np.float64).reshape(-1)
+        levels_arr = (
+            pressure_coord_in_pa(
+                target_levels,
+                str(target_levels.dims[0]) if target_levels.ndim == 1 else None,
+            )
+            if is_dataarray(target_levels)
+            else np.asarray(target_levels, dtype=np.float64).reshape(-1)
+        )
         target_half_pressures = pressure_half_levels_from_centers(levels_arr)
     else:
         levels_arr = None

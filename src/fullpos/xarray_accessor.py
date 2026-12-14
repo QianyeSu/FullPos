@@ -2763,7 +2763,9 @@ class FullposDatasetAccessor(
 
                 ps_sel = col_mod._slice_aligned(ps_da, selection)
                 ps_arg = col_mod._flatten_surface(ps_sel) if ps_sel is not None else None
+                p_blk_base = None if p_1d else col_mod._slice_aligned(p_obj, selection)
                 if coord_mode == "hybrid":
+                    stream_dir, is_rev = ("bottom_up", False)
                     acc = BudCls.hybrid(
                         ak_r,
                         bk_r,
@@ -2772,22 +2774,31 @@ class FullposDatasetAccessor(
                         skipna=skipna,
                         enthalpy_reference_temp=enthalpy_reference_temp,
                         formulation=formulation,
+                        vertical_axis=1,
                     )
                 else:
+                    stream_dir, is_rev = col_mod._resolve_column_stream_dir(
+                        coord_mode=coord_mode,
+                        p_1d=p_1d,
+                        p_obj=p_half_1d_full if p_1d else p_blk_base,
+                        p_vdim=p_vdim,
+                        need_bottom_up=True,
+                    )
                     acc = BudCls.pressure(
                         ncol,
                         nlev,
+                        reversed=is_rev,
                         constants=tc,
                         skipna=skipna,
                         enthalpy_reference_temp=enthalpy_reference_temp,
                         formulation=formulation,
+                        vertical_axis=1,
                     )
 
-                p_blk_base = None if p_1d else col_mod._slice_aligned(p_obj, selection)
                 for ks, ke in col_mod._iter_adaptive_vertical_ranges(
                     acc,
                     nlev=nlev,
-                    direction="bottom_up",
+                    direction=stream_dir,
                     explicit_chunk_levels=v_chunk_explicit,
                     storage_chunk_levels=storage_chunk_levels,
                 ):
@@ -2818,30 +2829,41 @@ class FullposDatasetAccessor(
                             p_win, _, _ = col_mod._view_da_strided_3d(
                                 p_sub, p_vdim, np.dtype(np.float64)
                             )
-                            p_2d = np.ascontiguousarray(np.moveaxis(p_win, 1, -1)).reshape(
-                                -1, hi - lo
+                            n_outer, win_lev, n_inner = p_win.shape
+                            ph_buf = np.empty((n_outer, ke - ks + 1, n_inner), dtype=np.float64)
+                            ps_view = (
+                                None
+                                if ps_arg is None
+                                else np.asarray(ps_arg, dtype=np.float64).reshape(n_outer, n_inner)
                             )
-                            ph_buf = np.empty((p_2d.shape[0], ke - ks + 1), dtype=np.float64)
+                            low_iface, high_iface = (nlev, 0) if is_rev else (0, nlev)
                             for off, k_iface in enumerate(range(ks, ke + 1)):
-                                idx_win = k_iface - lo
-                                if k_iface == 0:
-                                    ph_buf[:, off] = (
-                                        np.maximum(0.0, p_2d[:, 0] - 0.5 * (p_2d[:, 1] - p_2d[:, 0]))
-                                        if p_2d.shape[1] >= 2
-                                        else 0.0
-                                    )
-                                elif k_iface == nlev:
-                                    if ps_arg is not None:
-                                        ph_buf[:, off] = ps_arg
-                                    elif p_2d.shape[1] >= 2:
-                                        ph_buf[:, off] = p_2d[:, -1] + 0.5 * (
-                                            p_2d[:, -1] - p_2d[:, -2]
+                                if k_iface == low_iface:
+                                    if win_lev >= 2:
+                                        p0, p1 = (
+                                            (p_win[:, -1, :], p_win[:, -2, :])
+                                            if is_rev
+                                            else (p_win[:, 0, :], p_win[:, 1, :])
                                         )
+                                        ph_buf[:, off, :] = np.maximum(0.0, p0 - 0.5 * (p1 - p0))
                                     else:
-                                        ph_buf[:, off] = p_2d[:, -1]
+                                        ph_buf[:, off, :] = 0.0
+                                elif k_iface == high_iface:
+                                    if ps_view is not None:
+                                        ph_buf[:, off, :] = ps_view
+                                    elif win_lev >= 2:
+                                        p0, p1 = (
+                                            (p_win[:, 0, :], p_win[:, 1, :])
+                                            if is_rev
+                                            else (p_win[:, -1, :], p_win[:, -2, :])
+                                        )
+                                        ph_buf[:, off, :] = p0 + 0.5 * (p0 - p1)
+                                    else:
+                                        ph_buf[:, off, :] = p_win[:, 0 if is_rev else -1, :]
                                 else:
-                                    ph_buf[:, off] = 0.5 * (
-                                        p_2d[:, idx_win - 1] + p_2d[:, idx_win]
+                                    idx_win = k_iface - lo
+                                    ph_buf[:, off, :] = 0.5 * (
+                                        p_win[:, idx_win - 1, :] + p_win[:, idx_win, :]
                                     )
                             ph_c = ph_buf
                     acc.update(ks, ke, u_3d, v_3d, q_3d, t_3d, phi=phi_3d, p_half=ph_c)
