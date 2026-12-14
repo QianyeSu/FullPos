@@ -5,8 +5,8 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::column_integral::{
-    step_energy_layer, step_hydrostatic_phi_layer, step_scalar_layer, BoundSpec,
-    ColumnEnergyResult, ColumnIntegralConfig,
+    step_energy_layer, step_hydrostatic_phi_layer, step_ivt_coupled_layer, step_scalar_layer,
+    BoundSpec, ColumnEnergyResult, ColumnIntegralConfig,
 };
 use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::pp_chain::should_parallelize;
@@ -78,6 +78,9 @@ pub enum StreamingColumnIntegralOutput {
     ColumnEnergy(ColumnEnergyResult<f64>),
 }
 
+const COL_FLAG_ANY_W: u8 = 1 << 0;
+const COL_FLAG_ANY_VALID_P: u8 = 1 << 1;
+
 #[derive(Debug, Clone)]
 enum ColCoordKind {
     Hybrid {
@@ -103,8 +106,7 @@ enum ColCoordKind {
     FullPressuresChunked {
         seam: ChunkSeamState,
         hydro: Option<HydrostaticStreamState>,
-        reversed: Option<bool>,
-        deferred_is_first: bool,
+        col_state: Vec<u8>,
     },
 }
 
@@ -159,6 +161,7 @@ pub struct StreamingColumnIntegralAccumulator {
     nan0: Vec<u8>,
     nan1: Vec<u8>,
     nan2: Vec<u8>,
+    col_flags: Vec<u8>,
     consumed: bool,
 }
 
@@ -360,8 +363,7 @@ impl StreamingColumnIntegralAccumulator {
             ColCoordKind::FullPressuresChunked {
                 seam,
                 hydro,
-                reversed: None,
-                deferred_is_first: true,
+                col_state: vec![0_u8; ncol],
             },
             constants,
             p_top,
@@ -414,6 +416,14 @@ impl StreamingColumnIntegralAccumulator {
             mode,
             StreamingColumnIntegralMode::ColumnEnergy { has_ke: true, .. }
         );
+        let init_flag = if matches!(
+            coord,
+            ColCoordKind::HalfPressuresChunked { .. } | ColCoordKind::FullPressuresChunked { .. }
+        ) {
+            0
+        } else {
+            COL_FLAG_ANY_VALID_P
+        };
         Ok(Self {
             ncol,
             nlev,
@@ -435,6 +445,7 @@ impl StreamingColumnIntegralAccumulator {
             nan0: vec![0; ncol],
             nan1: if need_1 { vec![0; ncol] } else { Vec::new() },
             nan2: if need_2 { vec![0; ncol] } else { Vec::new() },
+            col_flags: vec![init_flag; ncol],
             consumed: false,
         })
     }
@@ -752,6 +763,7 @@ impl StreamingColumnIntegralAccumulator {
             acc0,
             any0,
             nan0,
+            col_flags,
             ..
         } = self;
 
@@ -769,6 +781,7 @@ impl StreamingColumnIntegralAccumulator {
                 nan0,
                 None,
                 None,
+                col_flags,
                 None,
                 stream_tile,
             );
@@ -805,6 +818,7 @@ impl StreamingColumnIntegralAccumulator {
                 nan0,
                 None,
                 None,
+                col_flags,
                 None,
                 n_outer,
                 n_inner,
@@ -860,6 +874,7 @@ impl StreamingColumnIntegralAccumulator {
             acc0,
             any0,
             nan0,
+            col_flags,
             ncol,
             ..
         } = self;
@@ -867,26 +882,14 @@ impl StreamingColumnIntegralAccumulator {
 
         if let ColCoordKind::FullPressuresChunked {
             ref mut seam,
-            ref mut deferred_is_first,
+            ref mut col_state,
             ..
         } = coord
         {
             seam.validate_chunk_range(k_start, k_stop)?;
-            let mut has_prev = seam.populated_levels >= 2;
-            let mut has_curr = seam.populated_levels >= 1;
-            let mut is_first_deferred = *deferred_is_first;
             let direction = seam.direction;
             if ncol == 0 {
-                for _ in 0..chunk_levels {
-                    if has_curr {
-                        has_prev = true;
-                        is_first_deferred = false;
-                    }
-                    has_curr = true;
-                }
-                let pop = usize::from(has_curr) + usize::from(has_prev);
-                seam.commit_chunk_range(k_start, k_stop, pop)?;
-                *deferred_is_first = is_first_deferred;
+                seam.commit_chunk_range(k_start, k_stop, 2)?;
                 return Ok(());
             }
 
@@ -908,8 +911,6 @@ impl StreamingColumnIntegralAccumulator {
                 chunk_levels,
                 n_inner,
                 direction,
-                has_curr,
-                is_first_deferred,
                 skipna,
                 p_is_1d,
                 values_chunk,
@@ -925,6 +926,8 @@ impl StreamingColumnIntegralAccumulator {
                     acc0,
                     any0,
                     nan0,
+                    col_flags,
+                    col_state,
                     p_prev_buf,
                     p_curr_buf,
                     v_curr_buf,
@@ -947,6 +950,8 @@ impl StreamingColumnIntegralAccumulator {
                     acc0,
                     any0,
                     nan0,
+                    col_flags,
+                    col_state,
                     p_prev_buf,
                     p_curr_buf,
                     v_curr_buf,
@@ -968,16 +973,8 @@ impl StreamingColumnIntegralAccumulator {
                 }
             }
 
-            for _ in 0..chunk_levels {
-                if has_curr {
-                    has_prev = true;
-                    is_first_deferred = false;
-                }
-                has_curr = true;
-            }
-            let pop = usize::from(has_curr) + usize::from(has_prev);
+            let pop = (self.levels_accumulated + chunk_levels).min(2);
             seam.commit_chunk_range(k_start, k_stop, pop)?;
-            *deferred_is_first = is_first_deferred;
         } else {
             unreachable!();
         }
@@ -1039,6 +1036,7 @@ impl StreamingColumnIntegralAccumulator {
             any1,
             nan0,
             nan1,
+            col_flags,
             ..
         } = self;
 
@@ -1071,6 +1069,7 @@ impl StreamingColumnIntegralAccumulator {
                 nan0,
                 Some(nan1),
                 None,
+                col_flags,
                 None,
                 stream_tile,
             );
@@ -1095,6 +1094,7 @@ impl StreamingColumnIntegralAccumulator {
                 nan0,
                 Some(nan1),
                 None,
+                col_flags,
                 None,
                 n_outer,
                 n_inner,
@@ -1219,6 +1219,7 @@ impl StreamingColumnIntegralAccumulator {
                 nan0,
                 nan1,
                 nan2,
+                col_flags,
                 ..
             } = self;
 
@@ -1246,8 +1247,20 @@ impl StreamingColumnIntegralAccumulator {
                     reversed,
                     hydro,
                     ..
-                }
-                | ColCoordKind::FullPressures1D {
+                } => (
+                    ColCoordView::Fixed1D {
+                        p_lo,
+                        p_hi,
+                        reversed: *reversed,
+                        is_full: false,
+                    },
+                    if need_hydro {
+                        hydro.as_mut().map(|h| h.update_parts_mut().phi_half)
+                    } else {
+                        None
+                    },
+                ),
+                ColCoordKind::FullPressures1D {
                     p_lo,
                     p_hi,
                     reversed,
@@ -1258,6 +1271,7 @@ impl StreamingColumnIntegralAccumulator {
                         p_lo,
                         p_hi,
                         reversed: *reversed,
+                        is_full: true,
                     },
                     if need_hydro {
                         hydro.as_mut().map(|h| h.update_parts_mut().phi_half)
@@ -1321,6 +1335,7 @@ impl StreamingColumnIntegralAccumulator {
                     nan0,
                     opt_nonempty(nan1),
                     opt_nonempty(nan2),
+                    col_flags,
                     phi_half_opt,
                     stream_tile,
                 );
@@ -1345,6 +1360,7 @@ impl StreamingColumnIntegralAccumulator {
                     nan0,
                     opt_nonempty(nan1),
                     opt_nonempty(nan2),
+                    col_flags,
                     phi_half_opt,
                     n_outer,
                     n_inner,
@@ -1387,10 +1403,11 @@ impl StreamingColumnIntegralAccumulator {
         acc0: &mut [f64],
         any0: &mut [u8],
         nan0: &mut [u8],
+        col_flags: &mut [u8],
     ) -> Result<()> {
         let ColCoordKind::FullPressuresChunked {
             ref seam,
-            deferred_is_first,
+            ref col_state,
             ..
         } = self.coord
         else {
@@ -1412,6 +1429,8 @@ impl StreamingColumnIntegralAccumulator {
                         a0_t: &mut [f64],
                         y0_t: &mut [u8],
                         n0_t: &mut [u8],
+                        f_t: &mut [u8],
+                        st_t: &[u8],
                         pp_t: &[f64],
                         pc_t: &[f64],
                         vc_t: &[f64]| {
@@ -1421,26 +1440,33 @@ impl StreamingColumnIntegralAccumulator {
                 if !skipna && n0_t[lj] != 0 {
                     continue;
                 }
+                if st_t[lj] < 2 {
+                    n0_t[lj] = 1;
+                    continue;
+                }
+                f_t[lj] |= COL_FLAG_ANY_VALID_P;
+                let pp = pp_t[lj];
                 let pc = pc_t[lj];
-                let (e0, e1) = if deferred_is_first {
-                    (pc, pc)
+                let e_mid = 0.5 * (pp + pc);
+                let e_end = pc + 0.5 * (pc - pp);
+                let e_end_clamped = if pc < pp {
+                    fmax_fast(0.0, e_end)
                 } else {
-                    let pp = pp_t[lj];
-                    let e_mid = 0.5 * (pp + pc);
-                    let e_end = pc + 0.5 * (pc - pp);
-                    let e_end_clamped = if pc < pp {
-                        fmax_fast(0.0, e_end)
-                    } else {
-                        e_end
-                    };
-                    (e_mid, e_end_clamped)
+                    e_end
                 };
-                let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
-                let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY) else {
+                let (lo, hi) = if e_mid <= e_end_clamped {
+                    (e_mid, e_end_clamped)
+                } else {
+                    (e_end_clamped, e_mid)
+                };
+                let is_bottom_layer = pc > pp;
+                let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, true, is_bottom_layer)
+                else {
                     n0_t[lj] = 1;
                     continue;
                 };
                 if w > 0.0 {
+                    f_t[lj] |= COL_FLAG_ANY_W;
                     step_scalar_layer(
                         vc_t[lj],
                         w,
@@ -1457,15 +1483,31 @@ impl StreamingColumnIntegralAccumulator {
             acc0.par_chunks_mut(tile_w)
                 .zip(any0.par_chunks_mut(tile_w))
                 .zip(nan0.par_chunks_mut(tile_w))
+                .zip(col_flags.par_chunks_mut(tile_w))
+                .zip(col_state.par_chunks(tile_w))
                 .zip(p_prev.par_chunks(tile_w))
                 .zip(p_curr.par_chunks(tile_w))
                 .zip(v_curr.par_chunks(tile_w))
                 .enumerate()
-                .for_each(|(t_idx, (((((a0_t, y0_t), n0_t), pp_t), pc_t), vc_t))| {
-                    run_tile(t_idx * tile_w, a0_t, y0_t, n0_t, pp_t, pc_t, vc_t);
-                });
+                .for_each(
+                    |(t_idx, (((((((a0_t, y0_t), n0_t), f_t), st_t), pp_t), pc_t), vc_t))| {
+                        run_tile(
+                            t_idx * tile_w,
+                            a0_t,
+                            y0_t,
+                            n0_t,
+                            f_t,
+                            st_t,
+                            pp_t,
+                            pc_t,
+                            vc_t,
+                        );
+                    },
+                );
         } else {
-            run_tile(0, acc0, any0, nan0, p_prev, p_curr, v_curr);
+            run_tile(
+                0, acc0, any0, nan0, col_flags, col_state, p_prev, p_curr, v_curr,
+            );
         }
         Ok(())
     }
@@ -1481,7 +1523,8 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
             + self.any2.len()
             + self.nan0.len()
             + self.nan1.len()
-            + self.nan2.len()) as u64;
+            + self.nan2.len()
+            + self.col_flags.len()) as u64;
         state_bytes += self.p_top.memory_bytes() + self.p_bottom.memory_bytes();
         if let Some(ref ps) = self.ps_optional {
             state_bytes += (ps.len() as u64) * 8;
@@ -1512,8 +1555,12 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                     state_bytes += h.memory_bytes();
                 }
             }
-            ColCoordKind::FullPressuresChunked { seam, hydro, .. } => {
-                state_bytes += seam.memory_bytes();
+            ColCoordKind::FullPressuresChunked {
+                seam,
+                hydro,
+                col_state,
+            } => {
+                state_bytes += seam.memory_bytes() + col_state.len() as u64;
                 if let Some(h) = hydro {
                     state_bytes += h.memory_bytes();
                 }
@@ -1555,6 +1602,14 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         } else {
             0
         };
+        let init_flag = if matches!(
+            self.coord,
+            ColCoordKind::HalfPressuresChunked { .. } | ColCoordKind::FullPressuresChunked { .. }
+        ) {
+            0
+        } else {
+            COL_FLAG_ANY_VALID_P
+        };
         reset_vec_with(&mut self.acc0, self.ncol, 0.0);
         reset_vec_with(&mut self.acc1, len1, 0.0);
         reset_vec_with(&mut self.acc2, len2, 0.0);
@@ -1564,6 +1619,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         reset_vec_with(&mut self.nan0, self.ncol, 0);
         reset_vec_with(&mut self.nan1, len1, 0);
         reset_vec_with(&mut self.nan2, len2, 0);
+        reset_vec_with(&mut self.col_flags, self.ncol, init_flag);
         self.levels_accumulated = 0;
         self.has_explicit_phi = false;
         self.consumed = false;
@@ -1579,15 +1635,13 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
             ColCoordKind::FullPressuresChunked {
                 seam,
                 hydro,
-                reversed,
-                deferred_is_first,
+                col_state,
             } => {
                 seam.reset();
                 if let Some(h) = hydro {
                     h.reset();
                 }
-                *reversed = None;
-                *deferred_is_first = true;
+                reset_vec_with(col_state, self.ncol, 0);
             }
         }
     }
@@ -1597,8 +1651,9 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         let mut a0 = self.acc0.clone();
         let mut any0 = self.any0.clone();
         let mut nan0 = self.nan0.clone();
+        let mut flags = self.col_flags.clone();
         if matches!(self.coord, ColCoordKind::FullPressuresChunked { .. }) {
-            self.finalize_full_pressure_tail(&mut a0, &mut any0, &mut nan0)?;
+            self.finalize_full_pressure_tail(&mut a0, &mut any0, &mut nan0, &mut flags)?;
         }
 
         let inv_g = if self.mode.divide_by_g() {
@@ -1611,18 +1666,19 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         match self.mode {
             StreamingColumnIntegralMode::Generic { .. } => {
                 Ok(StreamingColumnIntegralOutput::Generic(
-                    finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna),
+                    finish_col_vec_in_place(a0, &any0, &nan0, &flags, inv_g, skipna),
                 ))
             }
             StreamingColumnIntegralMode::Tcwv { .. } => Ok(StreamingColumnIntegralOutput::Tcwv(
-                finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna),
+                finish_col_vec_in_place(a0, &any0, &nan0, &flags, inv_g, skipna),
             )),
             StreamingColumnIntegralMode::Ivt { .. } => {
-                let u = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
+                let u = finish_col_vec_in_place(a0, &any0, &nan0, &flags, inv_g, skipna);
                 let v = finish_col_vec_in_place(
                     self.acc1.clone(),
                     &self.any1,
                     &self.nan1,
+                    &flags,
                     inv_g,
                     skipna,
                 );
@@ -1630,12 +1686,13 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                 Ok(StreamingColumnIntegralOutput::Ivt { u, v, magnitude })
             }
             StreamingColumnIntegralMode::ColumnEnergy { has_q, has_ke, .. } => {
-                let dse = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
+                let dse = finish_col_vec_in_place(a0, &any0, &nan0, &flags, inv_g, skipna);
                 let mse = if has_q {
                     Some(finish_col_vec_in_place(
                         self.acc1.clone(),
                         &self.any1,
                         &self.nan1,
+                        &flags,
                         inv_g,
                         skipna,
                     ))
@@ -1647,6 +1704,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                         self.acc2.clone(),
                         &self.any2,
                         &self.nan2,
+                        &flags,
                         inv_g,
                         skipna,
                     ))
@@ -1665,11 +1723,19 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         if !consume {
             return self.finalize();
         }
+        if let ColCoordKind::FullPressuresChunked { ref seam, .. } = self.coord {
+            if !seam.is_complete() {
+                return Err(FullposError::InvalidArgument(
+                    "finalize called before all vertical levels were ingested".to_string(),
+                ));
+            }
+        }
         let mut a0 = std::mem::take(&mut self.acc0);
         let mut any0 = std::mem::take(&mut self.any0);
         let mut nan0 = std::mem::take(&mut self.nan0);
+        let mut flags = std::mem::take(&mut self.col_flags);
         if matches!(self.coord, ColCoordKind::FullPressuresChunked { .. }) {
-            self.finalize_full_pressure_tail(&mut a0, &mut any0, &mut nan0)?;
+            self.finalize_full_pressure_tail(&mut a0, &mut any0, &mut nan0, &mut flags)?;
         }
         let inv_g = if self.mode.divide_by_g() {
             1.0 / self.constants.g
@@ -1681,23 +1747,23 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         let out = match self.mode {
             StreamingColumnIntegralMode::Generic { .. } => {
                 Ok(StreamingColumnIntegralOutput::Generic(
-                    finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna),
+                    finish_col_vec_in_place(a0, &any0, &nan0, &flags, inv_g, skipna),
                 ))
             }
             StreamingColumnIntegralMode::Tcwv { .. } => Ok(StreamingColumnIntegralOutput::Tcwv(
-                finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna),
+                finish_col_vec_in_place(a0, &any0, &nan0, &flags, inv_g, skipna),
             )),
             StreamingColumnIntegralMode::Ivt { .. } => {
                 let a1 = std::mem::take(&mut self.acc1);
                 let any1 = std::mem::take(&mut self.any1);
                 let nan1 = std::mem::take(&mut self.nan1);
-                let u = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
-                let v = finish_col_vec_in_place(a1, &any1, &nan1, inv_g, skipna);
+                let u = finish_col_vec_in_place(a0, &any0, &nan0, &flags, inv_g, skipna);
+                let v = finish_col_vec_in_place(a1, &any1, &nan1, &flags, inv_g, skipna);
                 let magnitude = compute_ivt_magnitude(&u, &v);
                 Ok(StreamingColumnIntegralOutput::Ivt { u, v, magnitude })
             }
             StreamingColumnIntegralMode::ColumnEnergy { has_q, has_ke, .. } => {
-                let dse = finish_col_vec_in_place(a0, &any0, &nan0, inv_g, skipna);
+                let dse = finish_col_vec_in_place(a0, &any0, &nan0, &flags, inv_g, skipna);
                 let a1 = std::mem::take(&mut self.acc1);
                 let any1 = std::mem::take(&mut self.any1);
                 let nan1 = std::mem::take(&mut self.nan1);
@@ -1705,12 +1771,16 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                 let any2 = std::mem::take(&mut self.any2);
                 let nan2 = std::mem::take(&mut self.nan2);
                 let mse = if has_q {
-                    Some(finish_col_vec_in_place(a1, &any1, &nan1, inv_g, skipna))
+                    Some(finish_col_vec_in_place(
+                        a1, &any1, &nan1, &flags, inv_g, skipna,
+                    ))
                 } else {
                     None
                 };
                 let ke = if has_ke {
-                    Some(finish_col_vec_in_place(a2, &any2, &nan2, inv_g, skipna))
+                    Some(finish_col_vec_in_place(
+                        a2, &any2, &nan2, &flags, inv_g, skipna,
+                    ))
                 } else {
                     None
                 };
@@ -1729,11 +1799,18 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
             ColCoordKind::Hybrid { hydro } => hydro.release_working_buffers(),
             ColCoordKind::HalfPressures1D { hydro, .. }
             | ColCoordKind::HalfPressuresChunked { hydro }
-            | ColCoordKind::FullPressures1D { hydro, .. }
-            | ColCoordKind::FullPressuresChunked { hydro, .. } => {
+            | ColCoordKind::FullPressures1D { hydro, .. } => {
                 if let Some(h) = hydro {
                     h.release_working_buffers();
                 }
+            }
+            ColCoordKind::FullPressuresChunked {
+                hydro, col_state, ..
+            } => {
+                if let Some(h) = hydro {
+                    h.release_working_buffers();
+                }
+                *col_state = Vec::new();
             }
         }
         self.consumed = true;
@@ -1746,24 +1823,37 @@ fn finish_col_vec_in_place(
     mut raw: Vec<f64>,
     any: &[u8],
     nan: &[u8],
+    col_flags: &[u8],
     inv_g: f64,
     skipna: bool,
 ) -> Vec<f64> {
     let tile_w = fullpos_core::runtime_config::stream_tile_cols();
+    let is_bad = |n: u8, a: u8, f: u8| -> bool {
+        n != 0
+            || (skipna
+                && ((f & COL_FLAG_ANY_VALID_P) == 0 || ((f & COL_FLAG_ANY_W) != 0 && a == 0)))
+    };
     if should_parallelize(raw.len()) {
         raw.par_chunks_mut(tile_w)
             .zip(any.par_chunks(tile_w))
             .zip(nan.par_chunks(tile_w))
-            .for_each(|((r_t, a_t), n_t)| {
+            .zip(col_flags.par_chunks(tile_w))
+            .for_each(|(((r_t, a_t), n_t), f_t)| {
                 for j in 0..r_t.len() {
-                    let bad = n_t[j] != 0 || (skipna && a_t[j] == 0);
-                    r_t[j] = if bad { f64::NAN } else { r_t[j] * inv_g };
+                    r_t[j] = if is_bad(n_t[j], a_t[j], f_t[j]) {
+                        f64::NAN
+                    } else {
+                        r_t[j] * inv_g
+                    };
                 }
             });
     } else {
         for j in 0..raw.len() {
-            let bad = nan[j] != 0 || (skipna && any[j] == 0);
-            raw[j] = if bad { f64::NAN } else { raw[j] * inv_g };
+            raw[j] = if is_bad(nan[j], any[j], col_flags[j]) {
+                f64::NAN
+            } else {
+                raw[j] * inv_g
+            };
         }
     }
     raw
@@ -1880,28 +1970,52 @@ impl<'a> TileBounds<'a> {
     }
 
     #[inline(always)]
-    fn weight(self, lj: usize, lo: f64, hi: f64, col_top: f64, col_bot: f64) -> Option<f64> {
+    fn weight(
+        self,
+        lj: usize,
+        lo: f64,
+        hi: f64,
+        col_top: f64,
+        col_bot: f64,
+        extend_to_ps: bool,
+        is_bottom_layer: bool,
+    ) -> Option<f64> {
+        let eff_hi = if extend_to_ps && is_bottom_layer {
+            if let Some(ps_s) = self.ps {
+                fmax_fast(hi, ps_s[lj])
+            } else {
+                hi
+            }
+        } else {
+            hi
+        };
         if !self.has_bounds {
-            return Some(hi - lo);
+            return Some(eff_hi - lo);
         }
         let mut et = col_top;
-        let mut eb = col_bot;
         if let Some(pt) = self.p_top.get(lj) {
             if !pt.is_finite() {
                 return None;
             }
             et = fmax_fast(et, pt);
         }
+        let mut eb = if let Some(ps_s) = self.ps {
+            let p_s = ps_s[lj];
+            if extend_to_ps && p_s > col_bot {
+                p_s
+            } else {
+                fmin_fast(col_bot, p_s)
+            }
+        } else {
+            col_bot
+        };
         if let Some(pb) = self.p_bottom.get(lj) {
             if !pb.is_finite() {
                 return None;
             }
             eb = fmin_fast(eb, pb);
         }
-        if let Some(ps_s) = self.ps {
-            eb = fmin_fast(eb, ps_s[lj]);
-        }
-        Some(layer_overlap(lo, hi, et, eb))
+        Some(layer_overlap(lo, eff_hi, et, eb))
     }
 }
 
@@ -1915,6 +2029,7 @@ struct ColumnTile<'a> {
     nan0: &'a mut [u8],
     nan1: Option<&'a mut [u8]>,
     nan2: Option<&'a mut [u8]>,
+    col_flags: &'a mut [u8],
     phi_half: Option<&'a mut [f64]>,
 }
 
@@ -1922,6 +2037,8 @@ struct SeamScalarTile<'a> {
     acc0: &'a mut [f64],
     any0: &'a mut [u8],
     nan0: &'a mut [u8],
+    col_flags: &'a mut [u8],
+    col_state: &'a mut [u8],
     p_prev: &'a mut [f64],
     p_curr: &'a mut [f64],
     v_curr: &'a mut [f64],
@@ -1947,6 +2064,7 @@ fn collect_tiles_1d<'a>(
     nan0: &'a mut [u8],
     nan1: Option<&'a mut [u8]>,
     nan2: Option<&'a mut [u8]>,
+    col_flags: &'a mut [u8],
     phi_half: Option<&'a mut [f64]>,
     tile_w: usize,
 ) -> Vec<(usize, ColumnTile<'a>)> {
@@ -1960,10 +2078,13 @@ fn collect_tiles_1d<'a>(
     let mut it_n0 = nan0.chunks_mut(tile_w);
     let mut it_n1 = nan1.map(|s| s.chunks_mut(tile_w));
     let mut it_n2 = nan2.map(|s| s.chunks_mut(tile_w));
+    let mut it_cf = col_flags.chunks_mut(tile_w);
     let mut it_ph = phi_half.map(|s| s.chunks_mut(tile_w));
 
     let mut col_start = 0;
-    while let (Some(a0), Some(y0), Some(n0)) = (it_a0.next(), it_y0.next(), it_n0.next()) {
+    while let (Some(a0), Some(y0), Some(n0), Some(cf)) =
+        (it_a0.next(), it_y0.next(), it_n0.next(), it_cf.next())
+    {
         let len = a0.len();
         out.push((
             col_start,
@@ -1977,6 +2098,7 @@ fn collect_tiles_1d<'a>(
                 nan0: n0,
                 nan1: it_n1.as_mut().and_then(Iterator::next),
                 nan2: it_n2.as_mut().and_then(Iterator::next),
+                col_flags: cf,
                 phi_half: it_ph.as_mut().and_then(Iterator::next),
             },
         ));
@@ -1996,6 +2118,7 @@ fn collect_tiles_strided<'a>(
     nan0: &'a mut [u8],
     nan1: Option<&'a mut [u8]>,
     nan2: Option<&'a mut [u8]>,
+    col_flags: &'a mut [u8],
     phi_half: Option<&'a mut [f64]>,
     n_outer: usize,
     n_inner: usize,
@@ -2012,6 +2135,7 @@ fn collect_tiles_strided<'a>(
     let mut r_n0 = nan0.chunks_exact_mut(n_inner);
     let mut r_n1 = nan1.map(|s| s.chunks_exact_mut(n_inner));
     let mut r_n2 = nan2.map(|s| s.chunks_exact_mut(n_inner));
+    let mut r_cf = col_flags.chunks_exact_mut(n_inner);
     let mut r_ph = phi_half.map(|s| s.chunks_exact_mut(n_inner));
 
     for o in 0..n_outer {
@@ -2025,6 +2149,7 @@ fn collect_tiles_strided<'a>(
             r_n0.next().unwrap(),
             r_n1.as_mut().and_then(Iterator::next),
             r_n2.as_mut().and_then(Iterator::next),
+            r_cf.next().unwrap(),
             r_ph.as_mut().and_then(Iterator::next),
             tile_w,
         );
@@ -2035,10 +2160,13 @@ fn collect_tiles_strided<'a>(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_seam_tiles_1d<'a>(
     acc0: &'a mut [f64],
     any0: &'a mut [u8],
     nan0: &'a mut [u8],
+    col_flags: &'a mut [u8],
+    col_state: &'a mut [u8],
     p_prev: &'a mut [f64],
     p_curr: &'a mut [f64],
     v_curr: &'a mut [f64],
@@ -2048,14 +2176,18 @@ fn collect_seam_tiles_1d<'a>(
     let mut it_a0 = acc0.chunks_mut(tile_w);
     let mut it_y0 = any0.chunks_mut(tile_w);
     let mut it_n0 = nan0.chunks_mut(tile_w);
+    let mut it_cf = col_flags.chunks_mut(tile_w);
+    let mut it_cs = col_state.chunks_mut(tile_w);
     let mut it_pp = p_prev.chunks_mut(tile_w);
     let mut it_pc = p_curr.chunks_mut(tile_w);
     let mut it_vc = v_curr.chunks_mut(tile_w);
     let mut col_start = 0;
-    while let (Some(a0), Some(y0), Some(n0), Some(pp), Some(pc), Some(vc)) = (
+    while let (Some(a0), Some(y0), Some(n0), Some(cf), Some(cs), Some(pp), Some(pc), Some(vc)) = (
         it_a0.next(),
         it_y0.next(),
         it_n0.next(),
+        it_cf.next(),
+        it_cs.next(),
         it_pp.next(),
         it_pc.next(),
         it_vc.next(),
@@ -2067,6 +2199,8 @@ fn collect_seam_tiles_1d<'a>(
                 acc0: a0,
                 any0: y0,
                 nan0: n0,
+                col_flags: cf,
+                col_state: cs,
                 p_prev: pp,
                 p_curr: pc,
                 v_curr: vc,
@@ -2082,6 +2216,8 @@ fn collect_seam_tiles_strided<'a>(
     acc0: &'a mut [f64],
     any0: &'a mut [u8],
     nan0: &'a mut [u8],
+    col_flags: &'a mut [u8],
+    col_state: &'a mut [u8],
     p_prev: &'a mut [f64],
     p_curr: &'a mut [f64],
     v_curr: &'a mut [f64],
@@ -2094,6 +2230,8 @@ fn collect_seam_tiles_strided<'a>(
     let mut r_a0 = acc0.chunks_exact_mut(n_inner);
     let mut r_y0 = any0.chunks_exact_mut(n_inner);
     let mut r_n0 = nan0.chunks_exact_mut(n_inner);
+    let mut r_cf = col_flags.chunks_exact_mut(n_inner);
+    let mut r_cs = col_state.chunks_exact_mut(n_inner);
     let mut r_pp = p_prev.chunks_exact_mut(n_inner);
     let mut r_pc = p_curr.chunks_exact_mut(n_inner);
     let mut r_vc = v_curr.chunks_exact_mut(n_inner);
@@ -2102,6 +2240,8 @@ fn collect_seam_tiles_strided<'a>(
             r_a0.next().unwrap(),
             r_y0.next().unwrap(),
             r_n0.next().unwrap(),
+            r_cf.next().unwrap(),
+            r_cs.next().unwrap(),
             r_pp.next().unwrap(),
             r_pc.next().unwrap(),
             r_vc.next().unwrap(),
@@ -2126,6 +2266,8 @@ struct TileScratch {
     lnpr: Vec<f64>,
     alph: Vec<f64>,
     bound_err: Vec<u8>,
+    p_valid: Vec<u8>,
+    hydro_valid: Vec<u8>,
 }
 
 impl TileScratch {
@@ -2142,7 +2284,44 @@ impl TileScratch {
             lnpr: Vec::new(),
             alph: Vec::new(),
             bound_err: Vec::new(),
+            p_valid: Vec::new(),
+            hydro_valid: Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LayerEval {
+    w: Option<f64>,
+    p_valid: bool,
+    hydro_valid: bool,
+    lnpr: f64,
+    alph: f64,
+}
+
+#[inline(always)]
+fn eval_pressure_hydro(
+    lo: f64,
+    eff_hi: f64,
+    ps_j: Option<f64>,
+    is_top: bool,
+    top_pressure: f64,
+) -> (bool, f64, f64) {
+    let (hydro_hi, hydro_valid) = if let Some(p_s) = ps_j {
+        if lo >= p_s {
+            (eff_hi, false)
+        } else {
+            (fmin_fast(eff_hi, p_s), true)
+        }
+    } else {
+        (eff_hi, true)
+    };
+    if hydro_valid {
+        let (lnpr, alph) =
+            eval_gphpre_layer_fast(lo, hydro_hi, is_top, lo <= top_pressure, top_pressure);
+        (true, lnpr, alph)
+    } else {
+        (false, 0.0, 0.0)
     }
 }
 
@@ -2163,6 +2342,7 @@ enum ColCoordView<'a> {
         p_lo: &'a [f64],
         p_hi: &'a [f64],
         reversed: bool,
+        is_full: bool,
     },
     ChunkedHalf {
         p_1d: &'a [f64],
@@ -2200,8 +2380,13 @@ impl<'a> ColCoordView<'a> {
                 p_hi,
                 reversed,
                 ..
-            }
-            | ColCoordKind::FullPressures1D {
+            } => Self::Fixed1D {
+                p_lo,
+                p_hi,
+                reversed: *reversed,
+                is_full: false,
+            },
+            ColCoordKind::FullPressures1D {
                 p_lo,
                 p_hi,
                 reversed,
@@ -2210,6 +2395,7 @@ impl<'a> ColCoordView<'a> {
                 p_lo,
                 p_hi,
                 reversed: *reversed,
+                is_full: true,
             },
             ColCoordKind::HalfPressuresChunked { hydro } => Self::ChunkedHalf {
                 p_1d,
@@ -2223,15 +2409,18 @@ impl<'a> ColCoordView<'a> {
         }
     }
 
-    fn bounds_and_hydro_at_col(
+    #[allow(clippy::too_many_arguments)]
+    fn eval_layer_at_col(
         self,
+        bounds: TileBounds<'_>,
+        lj: usize,
         k_glob: usize,
         lk: usize,
         col: usize,
         p_col: Option<&[f64]>,
         need_hydro: bool,
         top_pressure: f64,
-    ) -> (f64, f64, f64, f64, f64, f64) {
+    ) -> LayerEval {
         match self {
             Self::Hybrid {
                 ak,
@@ -2263,29 +2452,52 @@ impl<'a> ColCoordView<'a> {
                     };
                     eval_gphpre_layer_fast(lo, hi, is_top, has_zero_top, top_pressure)
                 };
-                (lo, hi, top, bot, lp, al)
+                let w = bounds.weight(lj, lo, hi, top, bot, false, false);
+                LayerEval {
+                    w,
+                    p_valid: true,
+                    hydro_valid: true,
+                    lnpr: lp,
+                    alph: al,
+                }
             }
             Self::Fixed1D {
                 p_lo,
                 p_hi,
                 reversed,
+                is_full,
             } => {
                 let nlev = p_lo.len();
                 let lo = p_lo[k_glob];
                 let hi = p_hi[k_glob];
                 let top = if !reversed { p_lo[0] } else { p_lo[nlev - 1] };
                 let bot = if !reversed { p_hi[nlev - 1] } else { p_hi[0] };
-                let (lp, al) = if !need_hydro {
-                    (0.0, 0.0)
+                let bottom_k = if !reversed { nlev - 1 } else { 0 };
+                let is_bottom = k_glob == bottom_k;
+                let ps_j = bounds.ps.map(|s| s[lj]);
+                let w = bounds.weight(lj, lo, hi, top, bot, is_full, is_bottom);
+                let (hydro_valid, lp, al) = if !need_hydro {
+                    (false, 0.0, 0.0)
                 } else {
                     let is_top = if !reversed {
                         k_glob == 0
                     } else {
                         k_glob == nlev - 1
                     };
-                    eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_pressure, top_pressure)
+                    let eff_hi = if is_full && is_bottom {
+                        ps_j.map_or(hi, |p_s| fmax_fast(hi, p_s))
+                    } else {
+                        hi
+                    };
+                    eval_pressure_hydro(lo, eff_hi, ps_j, is_top, top_pressure)
                 };
-                (lo, hi, top, bot, lp, al)
+                LayerEval {
+                    w,
+                    p_valid: true,
+                    hydro_valid,
+                    lnpr: lp,
+                    alph: al,
+                }
             }
             Self::ChunkedHalf {
                 p_1d,
@@ -2301,23 +2513,39 @@ impl<'a> ColCoordView<'a> {
                     let pc = p_col.expect("p_col validated");
                     (pc[lk], pc[lk + 1])
                 };
+                if !a.is_finite() || !b.is_finite() {
+                    return LayerEval {
+                        w: None,
+                        p_valid: false,
+                        hydro_valid: false,
+                        lnpr: 0.0,
+                        alph: 0.0,
+                    };
+                }
                 let rev = if infer_reversed {
                     reversed || b < a
                 } else {
                     reversed
                 };
                 let (lo, hi) = if !rev { (a, b) } else { (b, a) };
-                let (lp, al) = if !need_hydro {
-                    (0.0, 0.0)
+                let w = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false);
+                let (hydro_valid, lp, al) = if !need_hydro {
+                    (false, 0.0, 0.0)
                 } else {
                     let is_top = if !reversed {
                         k_glob == 0
                     } else {
                         k_glob == nlev - 1
                     };
-                    eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_pressure, top_pressure)
+                    eval_pressure_hydro(lo, hi, bounds.ps.map(|s| s[lj]), is_top, top_pressure)
                 };
-                (lo, hi, 0.0, f64::INFINITY, lp, al)
+                LayerEval {
+                    w,
+                    p_valid: true,
+                    hydro_valid,
+                    lnpr: lp,
+                    alph: al,
+                }
             }
         }
     }
@@ -2340,12 +2568,14 @@ fn eval_tile_level(
     scratch: &mut TileScratch,
 ) -> bool {
     scratch.w.resize(tile_cols, 0.0);
+    scratch.p_valid.resize(tile_cols, 1);
     if bounds.has_bounds {
         scratch.bound_err.resize(tile_cols, 0);
     }
     if need_hydro {
         scratch.lnpr.resize(tile_cols, 0.0);
         scratch.alph.resize(tile_cols, 0.0);
+        scratch.hydro_valid.resize(tile_cols, 1);
     }
     let mut any_err = false;
     match cview {
@@ -2360,6 +2590,10 @@ fn eval_tile_level(
             prefix_lnpr,
             prefix_alph,
         } => {
+            scratch.p_valid[..tile_cols].fill(1);
+            if need_hydro {
+                scratch.hydro_valid[..tile_cols].fill(1);
+            }
             let (top_idx, bot_idx) = if !reversed { (0, nlev) } else { (nlev, 0) };
             let a_top = ak[top_idx];
             let b_top = bk[top_idx];
@@ -2378,9 +2612,15 @@ fn eval_tile_level(
                 } else {
                     for lj in 0..tile_cols {
                         let ps_j = ps_row[lj];
-                        if let Some(w) =
-                            bounds.weight(lj, lo, hi, a_top + b_top * ps_j, a_bot + b_bot * ps_j)
-                        {
+                        if let Some(w) = bounds.weight(
+                            lj,
+                            lo,
+                            hi,
+                            a_top + b_top * ps_j,
+                            a_bot + b_bot * ps_j,
+                            false,
+                            false,
+                        ) {
                             scratch.w[lj] = w;
                             scratch.bound_err[lj] = 0;
                         } else {
@@ -2413,9 +2653,15 @@ fn eval_tile_level(
                     }
                     if !bounds.has_bounds {
                         scratch.w[lj] = hi - lo;
-                    } else if let Some(w) =
-                        bounds.weight(lj, lo, hi, a_top + b_top * ps_j, a_bot + b_bot * ps_j)
-                    {
+                    } else if let Some(w) = bounds.weight(
+                        lj,
+                        lo,
+                        hi,
+                        a_top + b_top * ps_j,
+                        a_bot + b_bot * ps_j,
+                        false,
+                        false,
+                    ) {
                         scratch.w[lj] = w;
                         scratch.bound_err[lj] = 0;
                     } else {
@@ -2430,28 +2676,49 @@ fn eval_tile_level(
             p_lo,
             p_hi,
             reversed,
+            is_full,
         } => {
+            scratch.p_valid[..tile_cols].fill(1);
             let nlev = p_lo.len();
             let lo = p_lo[k_glob];
             let hi = p_hi[k_glob];
             let col_top = if !reversed { p_lo[0] } else { p_lo[nlev - 1] };
             let col_bot = if !reversed { p_hi[nlev - 1] } else { p_hi[0] };
+            let bottom_k = if !reversed { nlev - 1 } else { 0 };
+            let is_bottom = k_glob == bottom_k;
             if need_hydro {
                 let is_top = if !reversed {
                     k_glob == 0
                 } else {
                     k_glob == nlev - 1
                 };
-                let (lnpr, alph) =
-                    eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_pressure, top_pressure);
-                scratch.lnpr[..tile_cols].fill(lnpr);
-                scratch.alph[..tile_cols].fill(alph);
+                if let Some(ps_s) = bounds.ps {
+                    for (lj, &p_s) in ps_s.iter().enumerate().take(tile_cols) {
+                        let eff_hi = if is_full && is_bottom {
+                            fmax_fast(hi, p_s)
+                        } else {
+                            hi
+                        };
+                        let (hv, lp, al) =
+                            eval_pressure_hydro(lo, eff_hi, Some(p_s), is_top, top_pressure);
+                        scratch.hydro_valid[lj] = u8::from(hv);
+                        scratch.lnpr[lj] = lp;
+                        scratch.alph[lj] = al;
+                    }
+                } else {
+                    let (lnpr, alph) =
+                        eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_pressure, top_pressure);
+                    scratch.hydro_valid[..tile_cols].fill(1);
+                    scratch.lnpr[..tile_cols].fill(lnpr);
+                    scratch.alph[..tile_cols].fill(alph);
+                }
             }
             if !bounds.has_bounds {
                 scratch.w[..tile_cols].fill(hi - lo);
             } else {
                 for lj in 0..tile_cols {
-                    if let Some(w) = bounds.weight(lj, lo, hi, col_top, col_bot) {
+                    if let Some(w) = bounds.weight(lj, lo, hi, col_top, col_bot, is_full, is_bottom)
+                    {
                         scratch.w[lj] = w;
                         scratch.bound_err[lj] = 0;
                     } else {
@@ -2478,29 +2745,59 @@ fn eval_tile_level(
             if p_is_1d {
                 let a = p_1d[lk];
                 let b = p_1d[lk + 1];
-                let rev = if infer_reversed {
-                    reversed || b < a
+                if !a.is_finite() || !b.is_finite() {
+                    scratch.p_valid[..tile_cols].fill(0);
+                    scratch.w[..tile_cols].fill(0.0);
+                    if bounds.has_bounds {
+                        scratch.bound_err[..tile_cols].fill(0);
+                    }
+                    if need_hydro {
+                        scratch.hydro_valid[..tile_cols].fill(0);
+                    }
                 } else {
-                    reversed
-                };
-                let (lo, hi) = if !rev { (a, b) } else { (b, a) };
-                if need_hydro {
-                    let (lnpr, alph) =
-                        eval_gphpre_layer_fast(lo, hi, is_top, lo <= top_pressure, top_pressure);
-                    scratch.lnpr[..tile_cols].fill(lnpr);
-                    scratch.alph[..tile_cols].fill(alph);
-                }
-                if !bounds.has_bounds {
-                    scratch.w[..tile_cols].fill(hi - lo);
-                } else {
-                    for lj in 0..tile_cols {
-                        if let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY) {
-                            scratch.w[lj] = w;
-                            scratch.bound_err[lj] = 0;
+                    scratch.p_valid[..tile_cols].fill(1);
+                    let rev = if infer_reversed {
+                        reversed || b < a
+                    } else {
+                        reversed
+                    };
+                    let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                    if need_hydro {
+                        if let Some(ps_s) = bounds.ps {
+                            for (lj, &p_s) in ps_s.iter().enumerate().take(tile_cols) {
+                                let (hv, lp, al) =
+                                    eval_pressure_hydro(lo, hi, Some(p_s), is_top, top_pressure);
+                                scratch.hydro_valid[lj] = u8::from(hv);
+                                scratch.lnpr[lj] = lp;
+                                scratch.alph[lj] = al;
+                            }
                         } else {
-                            scratch.w[lj] = 0.0;
-                            scratch.bound_err[lj] = 1;
-                            any_err = true;
+                            let (lnpr, alph) = eval_gphpre_layer_fast(
+                                lo,
+                                hi,
+                                is_top,
+                                lo <= top_pressure,
+                                top_pressure,
+                            );
+                            scratch.hydro_valid[..tile_cols].fill(1);
+                            scratch.lnpr[..tile_cols].fill(lnpr);
+                            scratch.alph[..tile_cols].fill(alph);
+                        }
+                    }
+                    if !bounds.has_bounds {
+                        scratch.w[..tile_cols].fill(hi - lo);
+                    } else {
+                        for lj in 0..tile_cols {
+                            if let Some(w) =
+                                bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false)
+                            {
+                                scratch.w[lj] = w;
+                                scratch.bound_err[lj] = 0;
+                            } else {
+                                scratch.w[lj] = 0.0;
+                                scratch.bound_err[lj] = 1;
+                                any_err = true;
+                            }
                         }
                     }
                 }
@@ -2513,6 +2810,18 @@ fn eval_tile_level(
                 for lj in 0..tile_cols {
                     let a = p0_row[lj];
                     let b = p1_row[lj];
+                    if !a.is_finite() || !b.is_finite() {
+                        scratch.p_valid[lj] = 0;
+                        scratch.w[lj] = 0.0;
+                        if bounds.has_bounds {
+                            scratch.bound_err[lj] = 0;
+                        }
+                        if need_hydro {
+                            scratch.hydro_valid[lj] = 0;
+                        }
+                        continue;
+                    }
+                    scratch.p_valid[lj] = 1;
                     let rev = if infer_reversed {
                         reversed || b < a
                     } else {
@@ -2520,19 +2829,22 @@ fn eval_tile_level(
                     };
                     let (lo, hi) = if !rev { (a, b) } else { (b, a) };
                     if need_hydro {
-                        let (lnpr, alph) = eval_gphpre_layer_fast(
+                        let (hv, lp, al) = eval_pressure_hydro(
                             lo,
                             hi,
+                            bounds.ps.map(|s| s[lj]),
                             is_top,
-                            lo <= top_pressure,
                             top_pressure,
                         );
-                        scratch.lnpr[lj] = lnpr;
-                        scratch.alph[lj] = alph;
+                        scratch.hydro_valid[lj] = u8::from(hv);
+                        scratch.lnpr[lj] = lp;
+                        scratch.alph[lj] = al;
                     }
                     if !bounds.has_bounds {
                         scratch.w[lj] = hi - lo;
-                    } else if let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY) {
+                    } else if let Some(w) =
+                        bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false)
+                    {
                         scratch.w[lj] = w;
                         scratch.bound_err[lj] = 0;
                     } else {
@@ -2587,13 +2899,24 @@ fn run_scalar_tile_1d(
         });
         for lk in 0..ctx.chunk_levels {
             let k_glob = ctx.k_start + lk;
-            let (lo, hi, col_top, col_bot, _, _) = ctx
+            let ev = ctx
                 .cview
-                .bounds_and_hydro_at_col(k_glob, lk, j, p_col, false, 0.0);
-            let Some(w) = bounds.weight(lj, lo, hi, col_top, col_bot) else {
+                .eval_layer_at_col(bounds, lj, k_glob, lk, j, p_col, false, 0.0);
+            if !ev.p_valid {
+                if !ctx.skipna {
+                    tile.nan0[lj] = 1;
+                    break;
+                }
+                continue;
+            }
+            tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
+            let Some(w) = ev.w else {
                 tile.nan0[lj] = 1;
                 break;
             };
+            if w > 0.0 {
+                tile.col_flags[lj] |= COL_FLAG_ANY_W;
+            }
             if !step_scalar_layer(
                 v_col[lk],
                 w,
@@ -2648,11 +2971,21 @@ fn run_scalar_tile_strided(
             if !ctx.skipna && tile.nan0[lj] != 0 {
                 continue;
             }
+            if scratch.p_valid[lj] == 0 {
+                if !ctx.skipna {
+                    tile.nan0[lj] = 1;
+                }
+                continue;
+            }
+            tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
             if any_err && scratch.bound_err[lj] != 0 {
                 tile.nan0[lj] = 1;
                 continue;
             }
             let w = w_row[lj];
+            if w > 0.0 {
+                tile.col_flags[lj] |= COL_FLAG_ANY_W;
+            }
             step_scalar_layer(
                 v_row[lj],
                 w,
@@ -2669,8 +3002,6 @@ struct SeamTileCtx<'a> {
     chunk_levels: usize,
     n_inner: usize,
     direction: StreamDirection,
-    has_curr: bool,
-    is_first_deferred: bool,
     skipna: bool,
     p_is_1d: bool,
     values_chunk: FloatSlice<'a>,
@@ -2701,49 +3032,44 @@ fn run_seam_scalar_tile_1d(
             ctx.p_chunk
                 .read_slice_f64(off, ctx.chunk_levels, &mut scratch.p0)
         };
-        let mut col_has_curr = ctx.has_curr;
-        let mut col_first_def = ctx.is_first_deferred;
+        let mut col_st = tile.col_state[lj];
         let mut p_prev = tile.p_prev[lj];
         let mut p_curr = tile.p_curr[lj];
         let mut v_curr = tile.v_curr[lj];
         let mut a0 = tile.acc0[lj];
         let mut y0 = tile.any0[lj];
         let mut n0 = tile.nan0[lj];
+        let mut cf = tile.col_flags[lj];
 
         for step_i in 0..ctx.chunk_levels {
             let lk = match ctx.direction {
                 StreamDirection::TopDown => step_i,
                 StreamDirection::BottomUp => ctx.chunk_levels - 1 - step_i,
             };
-            let p_next = p_col[lk];
-            let v_next = v_col[lk];
-            if col_has_curr {
-                step_full_pressure_col(
-                    p_prev,
-                    p_curr,
-                    v_curr,
-                    p_next,
-                    col_first_def,
-                    bounds,
-                    lj,
-                    ctx.skipna,
-                    &mut a0,
-                    &mut y0,
-                    &mut n0,
-                );
-                p_prev = p_curr;
-                col_first_def = false;
-            }
-            col_has_curr = true;
-            p_curr = p_next;
-            v_curr = v_next;
+            step_full_pressure_col(
+                p_col[lk],
+                v_col[lk],
+                &mut p_prev,
+                &mut p_curr,
+                &mut v_curr,
+                &mut col_st,
+                bounds,
+                lj,
+                ctx.skipna,
+                &mut a0,
+                &mut y0,
+                &mut n0,
+                &mut cf,
+            );
         }
+        tile.col_state[lj] = col_st;
         tile.p_prev[lj] = p_prev;
         tile.p_curr[lj] = p_curr;
         tile.v_curr[lj] = v_curr;
         tile.acc0[lj] = a0;
         tile.any0[lj] = y0;
         tile.nan0[lj] = n0;
+        tile.col_flags[lj] = cf;
     }
 }
 
@@ -2762,8 +3088,6 @@ fn run_seam_scalar_tile_strided(
         tile_cols,
     );
     let base = o * ctx.chunk_levels * ctx.n_inner + col_start;
-    let mut tile_has_curr = ctx.has_curr;
-    let mut tile_first_def = ctx.is_first_deferred;
 
     for step_i in 0..ctx.chunk_levels {
         let lk = match ctx.direction {
@@ -2788,31 +3112,22 @@ fn run_seam_scalar_tile_strided(
                 Some(pr) => pr[lj],
                 None => p_1d_val,
             };
-            let v_next = v_row[lj];
-            if tile_has_curr {
-                let p_c = tile.p_curr[lj];
-                step_full_pressure_col(
-                    tile.p_prev[lj],
-                    p_c,
-                    tile.v_curr[lj],
-                    p_next,
-                    tile_first_def,
-                    bounds,
-                    lj,
-                    ctx.skipna,
-                    &mut tile.acc0[lj],
-                    &mut tile.any0[lj],
-                    &mut tile.nan0[lj],
-                );
-                tile.p_prev[lj] = p_c;
-            }
-            tile.p_curr[lj] = p_next;
-            tile.v_curr[lj] = v_next;
+            step_full_pressure_col(
+                p_next,
+                v_row[lj],
+                &mut tile.p_prev[lj],
+                &mut tile.p_curr[lj],
+                &mut tile.v_curr[lj],
+                &mut tile.col_state[lj],
+                bounds,
+                lj,
+                ctx.skipna,
+                &mut tile.acc0[lj],
+                &mut tile.any0[lj],
+                &mut tile.nan0[lj],
+                &mut tile.col_flags[lj],
+            );
         }
-        if tile_has_curr {
-            tile_first_def = false;
-        }
-        tile_has_curr = true;
     }
 }
 
@@ -2866,16 +3181,26 @@ fn run_ivt_tile_1d(
         });
         for lk in 0..ctx.chunk_levels {
             let k_glob = ctx.k_start + lk;
-            let (lo, hi, col_top, col_bot, _, _) = ctx
+            let ev = ctx
                 .cview
-                .bounds_and_hydro_at_col(k_glob, lk, j, p_col, false, 0.0);
-            let Some(w) = bounds.weight(lj, lo, hi, col_top, col_bot) else {
+                .eval_layer_at_col(bounds, lj, k_glob, lk, j, p_col, false, 0.0);
+            if !ev.p_valid {
+                if !ctx.skipna {
+                    tile.nan0[lj] = 1;
+                    n1[lj] = 1;
+                    break;
+                }
+                continue;
+            }
+            tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
+            let Some(w) = ev.w else {
                 tile.nan0[lj] = 1;
                 n1[lj] = 1;
                 break;
             };
             if w > 0.0 {
-                ivt_step_col(
+                tile.col_flags[lj] |= COL_FLAG_ANY_W;
+                if !ivt_step_col(
                     q_col[lk],
                     u_col[lk],
                     v_col[lk],
@@ -2887,8 +3212,7 @@ fn run_ivt_tile_1d(
                     &mut a1[lj],
                     &mut y1[lj],
                     &mut n1[lj],
-                );
-                if !ctx.skipna && (tile.nan0[lj] != 0 || n1[lj] != 0) {
+                ) {
                     break;
                 }
             }
@@ -2945,6 +3269,14 @@ fn run_ivt_tile_strided(
             if !ctx.skipna && (tile.nan0[lj] != 0 || n1[lj] != 0) {
                 continue;
             }
+            if scratch.p_valid[lj] == 0 {
+                if !ctx.skipna {
+                    tile.nan0[lj] = 1;
+                    n1[lj] = 1;
+                }
+                continue;
+            }
+            tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
             if any_err && scratch.bound_err[lj] != 0 {
                 tile.nan0[lj] = 1;
                 n1[lj] = 1;
@@ -2952,6 +3284,7 @@ fn run_ivt_tile_strided(
             }
             let w = w_row[lj];
             if w > 0.0 {
+                tile.col_flags[lj] |= COL_FLAG_ANY_W;
                 ivt_step_col(
                     q_row[lj],
                     u_row[lj],
@@ -3034,7 +3367,9 @@ fn run_energy_tile_1d(
                 step_i
             };
             let k_glob = ctx.k_start + lk;
-            let (lo, hi, col_top, col_bot, lnpr, alph) = ctx.cview.bounds_and_hydro_at_col(
+            let ev = ctx.cview.eval_layer_at_col(
+                bounds,
+                lj,
                 k_glob,
                 lk,
                 j,
@@ -3042,7 +3377,6 @@ fn run_energy_tile_1d(
                 ctx.need_hydro,
                 ctx.top_pressure,
             );
-            let w_opt = bounds.weight(lj, lo, hi, col_top, col_bot);
             let tk = t_col[lk];
             let qk = q_col.map_or(0.0, |qs| qs[lk]);
             let phi_explicit = phi_col.map(|pc| pc[lk]);
@@ -3053,9 +3387,7 @@ fn run_energy_tile_1d(
             energy_step_col(
                 &mut tile,
                 lj,
-                w_opt,
-                lnpr,
-                alph,
+                ev,
                 tk,
                 qk,
                 ctx.has_q,
@@ -3127,15 +3459,27 @@ fn run_energy_tile_strided(
             .map(|s| s.read_slice_f64(row_off, tile_cols, &mut scratch.v4));
 
         for lj in 0..tile_cols {
-            let w_opt = if any_err && scratch.bound_err[lj] != 0 {
+            let p_valid = scratch.p_valid[lj] != 0;
+            let w_opt = if !p_valid || (any_err && scratch.bound_err[lj] != 0) {
                 None
             } else {
                 Some(scratch.w[lj])
             };
-            let (lnpr, alph) = if ctx.need_hydro {
-                (scratch.lnpr[lj], scratch.alph[lj])
+            let (hydro_valid, lnpr, alph) = if ctx.need_hydro {
+                (
+                    scratch.hydro_valid[lj] != 0,
+                    scratch.lnpr[lj],
+                    scratch.alph[lj],
+                )
             } else {
-                (0.0, 0.0)
+                (false, 0.0, 0.0)
+            };
+            let ev = LayerEval {
+                w: w_opt,
+                p_valid,
+                hydro_valid,
+                lnpr,
+                alph,
             };
             let tk = t_row[lj];
             let qk = q_row.map_or(0.0, |qs| qs[lj]);
@@ -3147,9 +3491,7 @@ fn run_energy_tile_strided(
             energy_step_col(
                 &mut tile,
                 lj,
-                w_opt,
-                lnpr,
-                alph,
+                ev,
                 tk,
                 qk,
                 ctx.has_q,
@@ -3165,36 +3507,64 @@ fn run_energy_tile_strided(
 
 #[allow(clippy::too_many_arguments)]
 fn step_full_pressure_col(
-    p_prev: f64,
-    p_curr: f64,
-    v_curr: f64,
     p_next: f64,
-    is_first_deferred: bool,
+    v_next: f64,
+    p_prev: &mut f64,
+    p_curr: &mut f64,
+    v_curr: &mut f64,
+    col_state: &mut u8,
     bounds: TileBounds<'_>,
     lj: usize,
     skipna: bool,
     acc0: &mut f64,
     any0: &mut u8,
     nan0: &mut u8,
+    col_flags: &mut u8,
 ) {
-    let (e0, e1) = if is_first_deferred {
-        let step_half = 0.5 * (p_next - p_curr);
-        let e_outer = if p_next > p_curr {
-            fmax_fast(0.0, p_curr - step_half)
-        } else {
-            p_curr - step_half
-        };
-        (e_outer, 0.5 * (p_curr + p_next))
-    } else {
-        (0.5 * (p_prev + p_curr), 0.5 * (p_curr + p_next))
-    };
-    let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
-    if skipna || *nan0 == 0 {
-        let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY) else {
+    if !skipna && *nan0 != 0 {
+        return;
+    }
+    if !p_next.is_finite() {
+        if !skipna {
             *nan0 = 1;
-            return;
-        };
-        step_scalar_layer(v_curr, w, skipna, acc0, any0, nan0);
+        }
+        return;
+    }
+    match *col_state {
+        0 => {
+            *p_curr = p_next;
+            *v_curr = v_next;
+            *col_state = 1;
+        }
+        state => {
+            let is_first_deferred = state == 1;
+            let pc = *p_curr;
+            let (e0, e1, is_bottom_layer) = if is_first_deferred {
+                let step_half = 0.5 * (p_next - pc);
+                let e_outer = if p_next > pc {
+                    fmax_fast(0.0, pc - step_half)
+                } else {
+                    pc - step_half
+                };
+                (e_outer, 0.5 * (pc + p_next), p_next < pc)
+            } else {
+                (0.5 * (*p_prev + pc), 0.5 * (pc + p_next), false)
+            };
+            let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
+            let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, true, is_bottom_layer)
+            else {
+                *nan0 = 1;
+                return;
+            };
+            if w > 0.0 {
+                *col_flags |= COL_FLAG_ANY_W;
+                step_scalar_layer(*v_curr, w, skipna, acc0, any0, nan0);
+            }
+            *p_prev = pc;
+            *p_curr = p_next;
+            *v_curr = v_next;
+            *col_state = 2;
+        }
     }
 }
 
@@ -3211,20 +3581,28 @@ fn ivt_step_col(
     acc1: &mut f64,
     any1: &mut u8,
     nan1: &mut u8,
-) {
-    let qu = qv * uv;
-    let q_v = qv * vv;
-    if qu.is_finite() {
-        *acc0 += qu * w;
-        *any0 = 1;
-    } else if !skipna {
-        *nan0 = 1;
+) -> bool {
+    let mut any = *any0 != 0;
+    let mut nan_hit = *nan0 != 0 || *nan1 != 0;
+    let keep_going =
+        step_ivt_coupled_layer(qv, uv, vv, w, skipna, acc0, acc1, &mut any, &mut nan_hit);
+    let any_u8 = u8::from(any);
+    let nan_u8 = u8::from(nan_hit);
+    *any0 |= any_u8;
+    *any1 |= any_u8;
+    *nan0 |= nan_u8;
+    *nan1 |= nan_u8;
+    keep_going
+}
+
+#[inline(always)]
+fn poison_energy_col(tile: &mut ColumnTile<'_>, lj: usize) {
+    tile.nan0[lj] = 1;
+    if let Some(n1) = tile.nan1.as_deref_mut() {
+        n1[lj] = 1;
     }
-    if q_v.is_finite() {
-        *acc1 += q_v * w;
-        *any1 = 1;
-    } else if !skipna {
-        *nan1 = 1;
+    if let Some(n2) = tile.nan2.as_deref_mut() {
+        n2[lj] = 1;
     }
 }
 
@@ -3232,9 +3610,7 @@ fn ivt_step_col(
 fn energy_step_col(
     tile: &mut ColumnTile<'_>,
     lj: usize,
-    w_opt: Option<f64>,
-    lnpr: f64,
-    alph: f64,
+    ev: LayerEval,
     tk: f64,
     qk: f64,
     has_q: bool,
@@ -3244,29 +3620,45 @@ fn energy_step_col(
     thermo: CustomThermo,
     skipna: bool,
 ) {
+    if !ev.p_valid {
+        if !skipna {
+            poison_energy_col(tile, lj);
+        }
+        return;
+    }
+    tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
+
     let phi_k = match phi_explicit {
         Some(pk) => pk,
-        None => match phi_b_reg {
+        None if ev.hydro_valid => match phi_b_reg {
             Some(phi_b) => {
-                step_hydrostatic_phi_layer(tk, qk, has_q, lnpr, alph, skipna, thermo, phi_b)
+                step_hydrostatic_phi_layer(tk, qk, has_q, ev.lnpr, ev.alph, skipna, thermo, phi_b)
             }
             None => {
                 let ph = tile.phi_half.as_deref_mut().expect("phi_half");
-                step_hydrostatic_phi_layer(tk, qk, has_q, lnpr, alph, skipna, thermo, &mut ph[lj])
+                step_hydrostatic_phi_layer(
+                    tk,
+                    qk,
+                    has_q,
+                    ev.lnpr,
+                    ev.alph,
+                    skipna,
+                    thermo,
+                    &mut ph[lj],
+                )
             }
         },
+        None => 0.0,
     };
 
-    let Some(w) = w_opt else {
-        tile.nan0[lj] = 1;
-        if let Some(n1) = tile.nan1.as_deref_mut() {
-            n1[lj] = 1;
-        }
-        if let Some(n2) = tile.nan2.as_deref_mut() {
-            n2[lj] = 1;
-        }
+    let Some(w) = ev.w else {
+        poison_energy_col(tile, lj);
         return;
     };
+
+    if w > 0.0 {
+        tile.col_flags[lj] |= COL_FLAG_ANY_W;
+    }
 
     step_energy_layer(
         w,
@@ -3334,6 +3726,9 @@ impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
             &other.any0,
             &other.nan0,
         );
+        for (df, &sf) in self.col_flags.iter_mut().zip(other.col_flags.iter()) {
+            *df |= sf;
+        }
         if !self.acc1.is_empty() {
             merge_channel(
                 &mut self.acc1,
@@ -3365,6 +3760,475 @@ impl From<ColumnIntegralConfig> for StreamingColumnIntegralMode {
         Self::Generic {
             divide_by_g: cfg.divide_by_g,
             skipna: cfg.skipna,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::column_integral::{
+        column_integral_strided, diagnose_column_energy_strided, diagnose_ivt_strided,
+        VerticalCoord,
+    };
+
+    fn assert_close_nan(got: &[f64], ref_vals: &[f64], rtol: f64, atol: f64) {
+        assert_eq!(got.len(), ref_vals.len());
+        for (i, (&g, &r)) in got.iter().zip(ref_vals.iter()).enumerate() {
+            if g.is_nan() && r.is_nan() {
+                continue;
+            }
+            assert!(
+                g.is_finite() && r.is_finite(),
+                "index {i}: finiteness mismatch got={g}, ref={r}"
+            );
+            let tol = atol + rtol * r.abs();
+            assert!((g - r).abs() <= tol, "index {i}: got={g}, ref={r}");
+        }
+    }
+
+    #[test]
+    fn test_issue_191_full_pressure_extends_to_surface_pressure() {
+        let p_asc = [10_000.0, 40_000.0, 70_000.0, 95_000.0];
+        let p_desc: Vec<f64> = p_asc.iter().copied().rev().collect();
+        let ps = [115_000.0, 112_000.0]; // > col_bot (107_500.0)
+        let ones = [1.0_f64; 8];
+        let tc = ThermodynamicConstants::default();
+
+        for (p_1d, dir) in [
+            (&p_asc[..], StreamDirection::TopDown),
+            (&p_asc[..], StreamDirection::BottomUp),
+            (&p_desc[..], StreamDirection::TopDown),
+            (&p_desc[..], StreamDirection::BottomUp),
+        ] {
+            let mono = column_integral_strided(
+                &ones,
+                2,
+                4,
+                1,
+                VerticalCoord::FullPressures {
+                    p_full: p_1d,
+                    is_1d: true,
+                    ps: Some(&ps),
+                },
+                BoundSpec::None,
+                BoundSpec::None,
+                ColumnIntegralConfig::default(),
+            )
+            .unwrap();
+
+            // FullPressures1D
+            let mut acc_1d = StreamingColumnIntegralAccumulator::new_full_pressure_1d(
+                StreamingColumnIntegralMode::Generic {
+                    divide_by_g: true,
+                    skipna: false,
+                },
+                2,
+                p_1d,
+                Some(&ps),
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            acc_1d
+                .update_scalar_chunk::<f64, f64>(0, 2, &ones[..4], None, false, 2, 1)
+                .unwrap();
+            acc_1d
+                .update_scalar_chunk::<f64, f64>(2, 4, &ones[4..], None, false, 2, 1)
+                .unwrap();
+            if let StreamingColumnIntegralOutput::Generic(got) = acc_1d.finalize().unwrap() {
+                assert_close_nan(&got, &mono, 1.0e-12, 1.0e-12);
+            } else {
+                panic!("expected Generic");
+            }
+
+            // FullPressuresChunked (1D and 3D strided)
+            let p_nd = [p_1d, p_1d].concat();
+            let mut acc_nd = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+                StreamingColumnIntegralMode::Generic {
+                    divide_by_g: true,
+                    skipna: false,
+                },
+                2,
+                4,
+                dir,
+                Some(&ps),
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            let chunks = match dir {
+                StreamDirection::TopDown => [(0, 2), (2, 4)],
+                StreamDirection::BottomUp => [(2, 4), (0, 2)],
+            };
+            for (ks, ke) in chunks {
+                let p_c = [&p_nd[ks..ke], &p_nd[4 + ks..4 + ke]].concat();
+                acc_nd
+                    .update_scalar_chunk(ks, ke, &ones[..4], Some(&p_c), false, 2, 1)
+                    .unwrap();
+            }
+            if let StreamingColumnIntegralOutput::Generic(got) = acc_nd.finalize().unwrap() {
+                assert_close_nan(&got, &mono, 1.0e-12, 1.0e-12);
+            } else {
+                panic!("expected Generic");
+            }
+        }
+    }
+
+    #[test]
+    fn test_issue_192_full_pressure_chunked_nan_parity() {
+        let p3d_cols = [
+            10_000.0,
+            30_000.0,
+            f64::NAN,
+            90_000.0,
+            f64::NAN,
+            30_000.0,
+            60_000.0,
+            90_000.0,
+        ];
+        let vals_cols = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let ps = [100_000.0, 100_000.0];
+        let tc = ThermodynamicConstants::default();
+
+        // Strided (n_outer=1, nlev=4, n_inner=2)
+        let mut p3d_strided = vec![0.0_f64; 8];
+        let mut vals_strided = vec![0.0_f64; 8];
+        for j in 0..2 {
+            for k in 0..4 {
+                p3d_strided[k * 2 + j] = p3d_cols[j * 4 + k];
+                vals_strided[k * 2 + j] = vals_cols[j * 4 + k];
+            }
+        }
+
+        for skipna in [false, true] {
+            for use_ps in [false, true] {
+                let ps_opt = if use_ps { Some(&ps[..]) } else { None };
+                let mono = column_integral_strided(
+                    &vals_strided,
+                    1,
+                    4,
+                    2,
+                    VerticalCoord::FullPressures {
+                        p_full: &p3d_strided,
+                        is_1d: false,
+                        ps: ps_opt,
+                    },
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    ColumnIntegralConfig {
+                        divide_by_g: true,
+                        skipna,
+                    },
+                )
+                .unwrap();
+
+                let mut acc = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+                    StreamingColumnIntegralMode::Generic {
+                        divide_by_g: true,
+                        skipna,
+                    },
+                    2,
+                    4,
+                    StreamDirection::TopDown,
+                    ps_opt,
+                    None,
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    tc,
+                    8,
+                )
+                .unwrap();
+                acc.update_scalar_chunk(
+                    0,
+                    2,
+                    &vals_strided[..4],
+                    Some(&p3d_strided[..4]),
+                    false,
+                    1,
+                    2,
+                )
+                .unwrap();
+                acc.update_scalar_chunk(
+                    2,
+                    4,
+                    &vals_strided[4..],
+                    Some(&p3d_strided[4..]),
+                    false,
+                    1,
+                    2,
+                )
+                .unwrap();
+                if let StreamingColumnIntegralOutput::Generic(got) = acc.finalize().unwrap() {
+                    assert_close_nan(&got, &mono, 1.0e-12, 1.0e-12);
+                } else {
+                    panic!("expected Generic");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_issue_275_ivt_half_chunked_consume_and_zero_overlap() {
+        let tc = ThermodynamicConstants::default();
+
+        // 1. IVT partial-NaN coupled parity
+        let ak = [0.0, 20_000.0, 50_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.0, 1.0];
+        let ps = [100_000.0];
+        let q = [0.01, 0.01, 0.01];
+        let u = [10.0, 10.0, 10.0];
+        let v = [f64::NAN, 5.0, 5.0];
+        for skipna in [false, true] {
+            let (ru, rv, rm) = diagnose_ivt_strided(
+                &q,
+                &u,
+                &v,
+                1,
+                3,
+                1,
+                VerticalCoord::<f64>::Hybrid {
+                    ak: &ak,
+                    bk: &bk,
+                    ps: &ps,
+                },
+                BoundSpec::None,
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+            let mut acc = StreamingColumnIntegralAccumulator::new_hybrid(
+                StreamingColumnIntegralMode::Ivt { skipna },
+                &ak,
+                &bk,
+                &ps,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            acc.update_ivt_chunk::<f64, f64>(0, 2, &q[..2], &u[..2], &v[..2], None, false, 1, 1)
+                .unwrap();
+            acc.update_ivt_chunk::<f64, f64>(2, 3, &q[2..], &u[2..], &v[2..], None, false, 1, 1)
+                .unwrap();
+            if let StreamingColumnIntegralOutput::Ivt {
+                u: su,
+                v: sv,
+                magnitude: sm,
+            } = acc.finalize().unwrap()
+            {
+                assert_close_nan(&su, &ru, 1.0e-12, 1.0e-12);
+                assert_close_nan(&sv, &rv, 1.0e-12, 1.0e-12);
+                assert_close_nan(&sm, &rm, 1.0e-12, 1.0e-12);
+            } else {
+                panic!("expected Ivt");
+            }
+        }
+
+        // 2. HalfPressuresChunked NaN swallowing
+        let ph = [0.0, f64::NAN, 70_000.0, 100_000.0];
+        let x = [1.0, 1.0, 1.0];
+        let mut acc_hp = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: false,
+                skipna: false,
+            },
+            1,
+            3,
+            false,
+            None,
+            None,
+            BoundSpec::Scalar(10_000.0),
+            BoundSpec::Scalar(90_000.0),
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_hp
+            .update_scalar_chunk(0, 3, &x, Some(&ph), false, 1, 1)
+            .unwrap();
+        if let StreamingColumnIntegralOutput::Generic(out_hp) = acc_hp.finalize().unwrap() {
+            assert!(out_hp[0].is_nan());
+        } else {
+            panic!("expected Generic");
+        }
+
+        // 3. finalize_with_consume(true) error atomicity
+        let mut acc_fp = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: true,
+                skipna: false,
+            },
+            4,
+            4,
+            StreamDirection::TopDown,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        let vals_top = [1.0_f64; 8];
+        let p_top_chunk = [
+            10_000.0, 10_000.0, 10_000.0, 10_000.0, 30_000.0, 30_000.0, 30_000.0, 30_000.0,
+        ];
+        acc_fp
+            .update_scalar_chunk(0, 2, &vals_top, Some(&p_top_chunk), false, 1, 4)
+            .unwrap();
+        assert!(acc_fp.finalize_with_consume(true).is_err());
+        let p_bot_chunk = [
+            60_000.0, 60_000.0, 60_000.0, 60_000.0, 90_000.0, 90_000.0, 90_000.0, 90_000.0,
+        ];
+        acc_fp
+            .update_scalar_chunk(2, 4, &vals_top, Some(&p_bot_chunk), false, 1, 4)
+            .unwrap();
+        assert!(acc_fp.finalize_with_consume(true).is_ok());
+
+        // 4. skipna=True zero-overlap returns 0.0
+        let ph1d = [10_000.0, 40_000.0, 70_000.0];
+        let vals = [2.0, 3.0];
+        let ref_zero = column_integral_strided(
+            &vals,
+            1,
+            2,
+            1,
+            VerticalCoord::HalfPressures {
+                p_half: &ph1d,
+                is_1d: true,
+                ps: None,
+            },
+            BoundSpec::Scalar(80_000.0),
+            BoundSpec::Scalar(90_000.0),
+            ColumnIntegralConfig {
+                divide_by_g: true,
+                skipna: true,
+            },
+        )
+        .unwrap();
+        let mut acc_zero = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: true,
+                skipna: true,
+            },
+            1,
+            &ph1d,
+            None,
+            None,
+            BoundSpec::Scalar(80_000.0),
+            BoundSpec::Scalar(90_000.0),
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_zero
+            .update_scalar_chunk::<f64, f64>(0, 2, &vals, None, false, 1, 1)
+            .unwrap();
+        if let StreamingColumnIntegralOutput::Generic(got_zero) = acc_zero.finalize().unwrap() {
+            assert_close_nan(&got_zero, &ref_zero, 1.0e-12, 1.0e-12);
+            assert_eq!(got_zero[0], 0.0);
+        } else {
+            panic!("expected Generic");
+        }
+    }
+
+    #[test]
+    fn test_issue_281_streaming_energy_surface_pressure_clipping() {
+        let p_half = [10_000.0, 40_000.0, 70_000.0, 100_000.0];
+        let ps = [70_000.0, 55_000.0];
+        let t = [220.0, 250.0, 280.0, 222.0, 255.0, 285.0];
+        let q = [1e-4, 2e-3, 1e-2, 1e-4, 2e-3, 1e-2];
+        let tc = ThermodynamicConstants::default();
+
+        let mono = diagnose_column_energy_strided(
+            &t,
+            Some(&q),
+            None,
+            None,
+            None,
+            BoundSpec::None,
+            2,
+            3,
+            1,
+            VerticalCoord::HalfPressures {
+                p_half: &p_half,
+                is_1d: true,
+                ps: Some(&ps),
+            },
+            BoundSpec::None,
+            BoundSpec::None,
+            false,
+        )
+        .unwrap();
+
+        let mut acc = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            StreamingColumnIntegralMode::ColumnEnergy {
+                has_q: true,
+                has_ke: false,
+                skipna: false,
+            },
+            2,
+            &p_half,
+            Some(&ps),
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        let t_c1 = [t[2], t[5]];
+        let q_c1 = [q[2], q[5]];
+        acc.update_energy_chunk::<f64, f64, f64>(
+            2,
+            3,
+            &t_c1,
+            Some(&q_c1),
+            None,
+            None,
+            None,
+            None,
+            false,
+            2,
+            1,
+        )
+        .unwrap();
+        let t_c0 = [t[0], t[1], t[3], t[4]];
+        let q_c0 = [q[0], q[1], q[3], q[4]];
+        acc.update_energy_chunk::<f64, f64, f64>(
+            0,
+            2,
+            &t_c0,
+            Some(&q_c0),
+            None,
+            None,
+            None,
+            None,
+            false,
+            2,
+            1,
+        )
+        .unwrap();
+
+        if let StreamingColumnIntegralOutput::ColumnEnergy(ce) = acc.finalize().unwrap() {
+            assert_close_nan(&ce.dse, &mono.dse, 1.0e-11, 1.0e-12);
+            assert_close_nan(
+                ce.mse.as_ref().unwrap(),
+                mono.mse.as_ref().unwrap(),
+                1.0e-11,
+                1.0e-12,
+            );
+        } else {
+            panic!("expected ColumnEnergy");
         }
     }
 }
