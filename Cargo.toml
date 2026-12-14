@@ -49,6 +49,12 @@ codegen-units = 1
 strip = "symbols"
 
 [profile.release.package.fullpos-py]
+opt-level = "z"
+
+[profile.release.package.pyo3]
+opt-level = "s"
+
+[profile.release.package.numpy]
 opt-level = "s"
 
 [profile.dist]
