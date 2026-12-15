@@ -816,26 +816,34 @@ impl RegularHorizontalPlan {
             let lat3 = ext.vlat[r3];
             let zdlat = (plat - lat1) / (lat2 - lat1);
 
-            let zwy = match method {
-                InterpolationMethod::Bilinear => [0.0, 1.0 - zdlat, zdlat, 0.0],
-                InterpolationMethod::Quadratic12 => {
-                    let zdy = zdlat * (lat2 - lat1);
-                    let zdy10 = lat1 - lat0;
-                    let zdy21 = lat2 - lat1;
-                    let zdy32 = lat3 - lat2;
-                    let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
-                        / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
-                    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
-                        / ((zdy10 + zdy21) * zdy21 * (-zdy32));
-                    let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
-                        / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
-                    let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
-                    [zwy0, zwy1, zwy2, zwy3]
+            let zwy = if ext.nlat == 1
+                && matches!(
+                    method,
+                    InterpolationMethod::Bilinear | InterpolationMethod::Quadratic12
+                ) {
+                [0.0, 1.0, 0.0, 0.0]
+            } else {
+                match method {
+                    InterpolationMethod::Bilinear => [0.0, 1.0 - zdlat, zdlat, 0.0],
+                    InterpolationMethod::Quadratic12 => {
+                        let zdy = zdlat * (lat2 - lat1);
+                        let zdy10 = lat1 - lat0;
+                        let zdy21 = lat2 - lat1;
+                        let zdy32 = lat3 - lat2;
+                        let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
+                            / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+                        let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
+                            / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+                        let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
+                            / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
+                        let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+                        [zwy0, zwy1, zwy2, zwy3]
+                    }
+                    InterpolationMethod::CubicQm => {
+                        cubic_lagrange_nonuniform_weights(plat, lat0, lat1, lat2, lat3)
+                    }
+                    _ => unreachable!(),
                 }
-                InterpolationMethod::CubicQm => {
-                    cubic_lagrange_nonuniform_weights(plat, lat0, lat1, lat2, lat3)
-                }
-                _ => unreachable!(),
             };
 
             let (i0, i1, i2, i3) = if method == InterpolationMethod::Bilinear {
@@ -2701,7 +2709,7 @@ impl HaloHorizontalPlan {
                                         lon_tables[row.lon_table_idx[jla] as usize][tx] as isize;
                                     let col = (lon0 + dlon).rem_euclid(n) as usize;
                                     let v = src[row.src_off[jla] + col];
-                                    if v.to_f64() != pundef_f64 {
+                                    if crate::kernels::is_defined_pundef(v.to_f64(), pundef_f64) {
                                         found = v;
                                         break;
                                     }
@@ -2719,7 +2727,7 @@ impl HaloHorizontalPlan {
                                         lon_tables[row.lon_table_idx[jla] as usize][tx] as isize;
                                     let col = (lon0 + dlon).rem_euclid(n) as usize;
                                     let v = src[row.src_off[jla] + col].to_f64();
-                                    if v != pundef_f64 {
+                                    if crate::kernels::is_defined_pundef(v, pundef_f64) {
                                         sum += v;
                                         cnt += 1;
                                     }
@@ -2755,7 +2763,7 @@ impl HaloHorizontalPlan {
                             let mut found = pundef;
                             for &idx in s {
                                 let v = src[idx as usize];
-                                if v.to_f64() != pundef_f64 {
+                                if crate::kernels::is_defined_pundef(v.to_f64(), pundef_f64) {
                                     found = v;
                                     break;
                                 }
@@ -2769,7 +2777,7 @@ impl HaloHorizontalPlan {
                             let mut cnt = 0_u32;
                             for &idx in s {
                                 let v = src[idx as usize].to_f64();
-                                if v != pundef_f64 {
+                                if crate::kernels::is_defined_pundef(v, pundef_f64) {
                                     sum += v;
                                     cnt += 1;
                                 }
@@ -4041,6 +4049,101 @@ mod tests {
                 suhox1_ila_kla(plat, &s_lats, (s_lats.len() as f64) / core::f64::consts::PI);
             let row0 = (kla.clamp(1, s_lats.len() as isize) - 1) as usize;
             assert!((hp_out[p] - stretched_deg[row0]).abs() < 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn nlat_one_quadratic12_slextpol_separable_matches_unstructured_and_halo_pundef_nan() {
+        let nlon = 12_usize;
+        let grid = SourceRowGrid::from_nloen(vec![nlon]).unwrap();
+        let src_lats = [0.25_f64];
+        let src: Vec<f64> = (0..nlon)
+            .map(|k| {
+                let x = (k as f64) * 2.0 * std::f64::consts::PI / (nlon as f64);
+                10.0 + 3.0 * x.sin() + 1.5 * (2.0 * x).cos()
+            })
+            .collect();
+        // Separable 2x3 target mesh with target latitudes != src_lats[0]
+        let t_lats_1d = [0.6_f64, -0.4_f64];
+        let t_lons_1d = [0.15_f64, 1.35_f64, 4.1_f64];
+        let mut t_lats_sep = Vec::new();
+        let mut t_lons_sep = Vec::new();
+        for &la in &t_lats_1d {
+            for &lo in &t_lons_1d {
+                t_lats_sep.push(la);
+                t_lons_sep.push(lo);
+            }
+        }
+        let mut t_lats_uns = t_lats_sep.clone();
+        let mut t_lons_uns = t_lons_sep.clone();
+        t_lats_uns.push(0.9_f64);
+        t_lons_uns.push(2.2_f64);
+
+        for mono in [MonotonicMode::Off, MonotonicMode::Clamp4Point] {
+            let plan_sep = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+                grid.clone(),
+                &src_lats,
+                &t_lats_sep,
+                &t_lons_sep,
+                InterpolationMethod::Quadratic12,
+                mono,
+                PolarMode::Slextpol,
+            )
+            .unwrap();
+            let plan_uns = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+                grid.clone(),
+                &src_lats,
+                &t_lats_uns,
+                &t_lons_uns,
+                InterpolationMethod::Quadratic12,
+                mono,
+                PolarMode::Slextpol,
+            )
+            .unwrap();
+            let out_sep = plan_sep.apply_single(&src).unwrap();
+            let out_uns = plan_uns.apply_single(&src).unwrap();
+            for j in 0..t_lats_sep.len() {
+                assert!(
+                    (out_sep[j] - out_uns[j]).abs() <= 1.0e-12,
+                    "nlat=1 Quadratic12 Slextpol mismatch (mono={mono:?}) at j={j}: sep={} vs uns={}",
+                    out_sep[j],
+                    out_uns[j]
+                );
+            }
+        }
+
+        // HaloHorizontalPlan with pundef = NaN must ignore NaN entries in both Nearest and Average
+        let rgrid = SourceRowGrid::from_nloen(vec![8, 8, 8]).unwrap();
+        let r_lats = [0.5_f64, 0.0, -0.5];
+        let mut r_src = vec![10.0_f64; rgrid.npoints];
+        r_src[8] = f64::NAN;
+        for method in [InterpolationMethod::Nearest, InterpolationMethod::Average] {
+            let sep = HaloHorizontalPlan::build_for_grid_with_hint(
+                rgrid.clone(),
+                &r_lats,
+                &[0.1, 0.1, -0.1, -0.1],
+                &[0.0, 0.5, 0.0, 0.5],
+                method,
+                1,
+                Some((2, 2)),
+            )
+            .unwrap();
+            let uns = HaloHorizontalPlan::build_for_grid_with_hint(
+                rgrid.clone(),
+                &r_lats,
+                &[0.0],
+                &[0.0],
+                method,
+                1,
+                None,
+            )
+            .unwrap();
+            let mut out_sep = vec![0.0_f64; 4];
+            let mut out_uns = vec![0.0_f64; 1];
+            sep.apply_field_into(&r_src, &mut out_sep, f64::NAN, false);
+            uns.apply_field_into(&r_src, &mut out_uns, f64::NAN, false);
+            assert!(out_sep.iter().all(|v| (*v - 10.0).abs() < 1e-14));
+            assert!((out_uns[0] - 10.0).abs() < 1e-14);
         }
     }
 }

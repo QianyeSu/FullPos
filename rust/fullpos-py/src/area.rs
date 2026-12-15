@@ -226,7 +226,11 @@ fn crop_reduced_gaussian_typed<'py, T: FfiFloat + ZeroAllocFloat>(
         run_tail_1d::<T, _>(py, values, npts_in, |vals_slice, n_outer| {
             let plan = match (ring_first_lons, ring_dlons) {
                 (Some(fl), Some(dl)) => plan_reduced_subgrid_crop(ring_lats, pl, fl, dl, area)?,
-                _ => plan_reduced_gaussian_crop(ring_lats, pl, ring_first_lons, area)?,
+                (None, Some(dl)) => {
+                    let zero_fl = vec![0.0_f64; ring_lats.len()];
+                    plan_reduced_subgrid_crop(ring_lats, pl, &zero_fl, dl, area)?
+                }
+                (_, None) => plan_reduced_gaussian_crop(ring_lats, pl, ring_first_lons, area)?,
             };
             let out_vals = crop_reduced_gaussian_batch(vals_slice, n_outer, npts_in, &plan)?;
             let coords_opt = return_coords.then(|| materialize_reduced_gaussian_crop_coords(&plan));

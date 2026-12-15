@@ -5589,3 +5589,39 @@ fn runtime_config_tile_invariance_and_sync_cache_limits() {
     assert_eq!(u_back_128, u_back_4096);
     assert_eq!(v_back_128, v_back_4096);
 }
+
+#[test]
+fn masked_across_pole_fallback_selects_true_closest_candidate() {
+    // Source grid: 2 rings at +89 deg and +87 deg, nlon = 8 (step = 45 deg).
+    let spec = GaussianGridSpec::regular(2, 8).unwrap();
+    let src_lats = [89.0_f64.to_radians(), 87.0_f64.to_radians()];
+    // Target point at (89.5 deg N, 0 deg E):
+    // - Across the North Pole (89 deg N, 180 deg E, col=4 on row 0): spherical distance = 1.5 deg!
+    // - Same-side equatorward (87 deg N, 0 deg E, col=0 on row 1): spherical distance = 2.5 deg!
+    // Previously `shift_pi` used `dlon = pi * cos(lat)` which inflated (89, 180) and picked (87, 0).
+    let mut src = vec![999.0_f64; 16];
+    src[4] = 111.0; // (89 N, 180 E) across pole -> closest (1.5 deg)
+    src[8] = 222.0; // (87 N, 0 E) same meridian -> farther (2.5 deg)
+    let mut mask = vec![false; 16];
+    mask[4] = true;
+    mask[8] = true;
+
+    let out = horizontal_masked_kernel_for_grid(
+        &src,
+        SourceRowGrid::from(spec),
+        &src_lats,
+        &[89.5_f64.to_radians()],
+        &[0.0_f64],
+        InterpolationMethod::Bilinear,
+        MonotonicMode::Off,
+        1,
+        MaskedApplyOptions {
+            source_mask: Some(&mask),
+            fallback_radius: 1,
+            missing_mode: MissingValueMode::MissingIfAny,
+            ..MaskedApplyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out[0], 111.0);
+}

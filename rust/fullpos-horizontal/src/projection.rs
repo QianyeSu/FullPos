@@ -584,6 +584,15 @@ fn singular_values_2x2(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
 }
 
 #[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -1300,6 +1309,7 @@ impl PreparedProjection {
                 );
                 (h, k)
             }
+            Self::SpaceView { .. } => self.space_view_scale_factors(x, y),
             _ => {
                 let (_, _, _, _, mf) = self.inverse_with_rotation(x, y);
                 (mf, mf)
@@ -1379,14 +1389,36 @@ impl PreparedProjection {
                 r,
                 ..
             } => {
+                if !lat_deg.is_finite() || !lon_deg.is_finite() {
+                    return (f64::NAN, f64::NAN);
+                }
                 let dlam = wrap_lon_rad_pm_pi(lam - lon0_rad);
                 let theta = n * dlam;
                 let t = (FRAC_PI_4 + 0.5 * phi).tan();
-                let rho = if t <= 1.0e-15 {
-                    0.0
+                let is_south_pole = lat_deg <= -90.0 || t <= 1.0e-15;
+                let is_north_pole = lat_deg >= 90.0 || !t.is_finite() || t >= 1.0e15;
+                let rho = if n > 0.0 {
+                    if is_south_pole {
+                        return (f64::NAN, f64::NAN);
+                    }
+                    if is_north_pole {
+                        0.0
+                    } else {
+                        r * f_scale / t.powf(n)
+                    }
                 } else {
-                    r * f_scale / t.powf(n)
+                    if is_north_pole {
+                        return (f64::NAN, f64::NAN);
+                    }
+                    if is_south_pole {
+                        0.0
+                    } else {
+                        r * f_scale / t.powf(n)
+                    }
                 };
+                if !rho.is_finite() {
+                    return (f64::NAN, f64::NAN);
+                }
                 let (st, ct) = theta.sin_cos();
                 (rho * st, rho0 - rho * ct)
             }
@@ -1664,96 +1696,24 @@ impl PreparedProjection {
                     1.0,
                 )
             }
-            Self::SpaceView {
-                a,
-                gamma,
-                altitude,
-                sat_pos,
-                u_sub,
-                e_east,
-                e_north,
-                sweep_axis,
-                ..
-            } => {
-                if !x.is_finite() || !y.is_finite() || x.abs() >= FRAC_PI_2 || y.abs() >= FRAC_PI_2
-                {
+            Self::SpaceView { .. } => {
+                let Some((phi, lam, wx, wy, t, sqrt_disc, altitude)) = self.space_view_solve(x, y)
+                else {
                     return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
-                }
-                let (sx, cx) = x.sin_cos();
-                let (sy, cy) = y.sin_cos();
-                let (d1, d2, d3, dd1_dx, dd2_dx, dd3_dx, dd1_dy, dd2_dy, dd3_dy) = match sweep_axis
-                {
-                    SpaceViewSweep::Y => (
-                        cy * cx,
-                        cy * sx,
-                        sy,
-                        -cy * sx,
-                        cy * cx,
-                        0.0,
-                        -sy * cx,
-                        -sy * sx,
-                        cy,
-                    ),
-                    SpaceViewSweep::X => (
-                        cx * cy,
-                        sx,
-                        cx * sy,
-                        -sx * cy,
-                        cx,
-                        -sx * sy,
-                        -cx * sy,
-                        0.0,
-                        cx * cy,
-                    ),
                 };
-                let to_ecef = |c1: f64, c2: f64, c3: f64| -> [f64; 3] {
-                    [
-                        -c1 * u_sub[0] + c2 * e_east[0] + c3 * e_north[0],
-                        -c1 * u_sub[1] + c2 * e_east[1] + c3 * e_north[1],
-                        -c1 * u_sub[2] + c2 * e_east[2] + c3 * e_north[2],
-                    ]
-                };
-                let d = to_ecef(d1, d2, d3);
-                let dd_dx = to_ecef(dd1_dx, dd2_dx, dd3_dx);
-                let dd_dy = to_ecef(dd1_dy, dd2_dy, dd3_dy);
-
-                let a_q = d[0] * d[0] + d[1] * d[1] + gamma * d[2] * d[2];
-                let b_h = sat_pos[0] * d[0] + sat_pos[1] * d[1] + gamma * sat_pos[2] * d[2];
-                let c_q = sat_pos[0] * sat_pos[0]
-                    + sat_pos[1] * sat_pos[1]
-                    + gamma * sat_pos[2] * sat_pos[2]
-                    - a * a;
-                let disc = b_h * b_h - a_q * c_q;
-                if disc < 0.0 || b_h >= 0.0 {
-                    return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
-                }
-                let sqrt_disc = disc.sqrt();
-                let t = c_q / (-b_h + sqrt_disc);
-                let px = sat_pos[0] + t * d[0];
-                let py = sat_pos[1] + t * d[1];
-                let pz = sat_pos[2] + t * d[2];
-                let rho = px.hypot(py);
-                let phi = (gamma * pz).atan2(rho);
-                let lam = py.atan2(px);
-
-                let g_vec = [px, py, gamma * pz];
-                let g_ddx = dot3(g_vec, dd_dx);
-                let g_ddy = dot3(g_vec, dd_dy);
-                let wx = [
-                    sqrt_disc * dd_dx[0] + g_ddx * d[0],
-                    sqrt_disc * dd_dx[1] + g_ddx * d[1],
-                    sqrt_disc * dd_dx[2] + g_ddx * d[2],
-                ];
-                let wy = [
-                    sqrt_disc * dd_dy[0] + g_ddy * d[0],
-                    sqrt_disc * dd_dy[1] + g_ddy * d[1],
-                    sqrt_disc * dd_dy[2] + g_ddy * d[2],
-                ];
-
                 let (sp, cp) = phi.sin_cos();
                 let (sl, cl) = lam.sin_cos();
-                let (ca, sa, mf) = if cp < 1.0e-12 {
-                    (1.0, 0.0, 1.0)
+                let det_m = {
+                    let c = cross3(wx, wy);
+                    (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()
+                };
+                let mf = if sqrt_disc > 1.0e-12 && det_m > 1.0e-12 && t > 0.0 {
+                    altitude / ((t / sqrt_disc) * det_m.sqrt())
+                } else {
+                    0.0
+                };
+                let (ca, sa) = if cp < 1.0e-12 {
+                    (1.0, 0.0)
                 } else {
                     let e_lon = [-sl, cl, 0.0];
                     let e_lat = [-sp * cl, -sp * sl, cp];
@@ -1761,18 +1721,125 @@ impl PreparedProjection {
                     let m01 = dot3(wy, e_lon);
                     let m10 = dot3(wx, e_lat);
                     let m11 = dot3(wy, e_lat);
-                    let (ca_val, sa_val) = polar_decomp_cos_sin(m00, m10, m01, m11);
-                    let det_m = (m00 * m11 - m01 * m10).abs();
-                    let mf_val = if sqrt_disc > 1.0e-12 && det_m > 1.0e-24 {
-                        altitude / ((t / sqrt_disc) * det_m.sqrt())
-                    } else {
-                        0.0
-                    };
-                    (ca_val, sa_val, mf_val)
+                    polar_decomp_cos_sin(m00, m10, m01, m11)
                 };
 
                 (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG), ca, sa, mf)
             }
+        }
+    }
+
+    #[inline]
+    fn space_view_solve(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> Option<(f64, f64, [f64; 3], [f64; 3], f64, f64, f64)> {
+        let Self::SpaceView {
+            a,
+            gamma,
+            altitude,
+            sat_pos,
+            u_sub,
+            e_east,
+            e_north,
+            sweep_axis,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        if !x.is_finite() || !y.is_finite() || x.abs() >= FRAC_PI_2 || y.abs() >= FRAC_PI_2 {
+            return None;
+        }
+        let (sx, cx) = x.sin_cos();
+        let (sy, cy) = y.sin_cos();
+        let (d1, d2, d3, dd1_dx, dd2_dx, dd3_dx, dd1_dy, dd2_dy, dd3_dy) = match sweep_axis {
+            SpaceViewSweep::Y => (
+                cy * cx,
+                cy * sx,
+                sy,
+                -cy * sx,
+                cy * cx,
+                0.0,
+                -sy * cx,
+                -sy * sx,
+                cy,
+            ),
+            SpaceViewSweep::X => (
+                cx * cy,
+                sx,
+                cx * sy,
+                -sx * cy,
+                cx,
+                -sx * sy,
+                -cx * sy,
+                0.0,
+                cx * cy,
+            ),
+        };
+        let to_ecef = |c1: f64, c2: f64, c3: f64| -> [f64; 3] {
+            [
+                -c1 * u_sub[0] + c2 * e_east[0] + c3 * e_north[0],
+                -c1 * u_sub[1] + c2 * e_east[1] + c3 * e_north[1],
+                -c1 * u_sub[2] + c2 * e_east[2] + c3 * e_north[2],
+            ]
+        };
+        let d = to_ecef(d1, d2, d3);
+        let dd_dx = to_ecef(dd1_dx, dd2_dx, dd3_dx);
+        let dd_dy = to_ecef(dd1_dy, dd2_dy, dd3_dy);
+
+        let a_q = d[0] * d[0] + d[1] * d[1] + gamma * d[2] * d[2];
+        let b_h = sat_pos[0] * d[0] + sat_pos[1] * d[1] + gamma * sat_pos[2] * d[2];
+        let c_q =
+            sat_pos[0] * sat_pos[0] + sat_pos[1] * sat_pos[1] + gamma * sat_pos[2] * sat_pos[2]
+                - a * a;
+        let disc = b_h * b_h - a_q * c_q;
+        if disc < 0.0 || b_h >= 0.0 {
+            return None;
+        }
+        let sqrt_disc = disc.sqrt();
+        let t = c_q / (-b_h + sqrt_disc);
+        let px = sat_pos[0] + t * d[0];
+        let py = sat_pos[1] + t * d[1];
+        let pz = sat_pos[2] + t * d[2];
+        let rho = px.hypot(py);
+        let phi = (gamma * pz).atan2(rho);
+        let lam = py.atan2(px);
+
+        let g_vec = [px, py, gamma * pz];
+        let g_ddx = dot3(g_vec, dd_dx);
+        let g_ddy = dot3(g_vec, dd_dy);
+        let wx = [
+            sqrt_disc * dd_dx[0] + g_ddx * d[0],
+            sqrt_disc * dd_dx[1] + g_ddx * d[1],
+            sqrt_disc * dd_dx[2] + g_ddx * d[2],
+        ];
+        let wy = [
+            sqrt_disc * dd_dy[0] + g_ddy * d[0],
+            sqrt_disc * dd_dy[1] + g_ddy * d[1],
+            sqrt_disc * dd_dy[2] + g_ddy * d[2],
+        ];
+        Some((phi, lam, wx, wy, t, sqrt_disc, altitude))
+    }
+
+    #[inline]
+    fn space_view_scale_factors(&self, x: f64, y: f64) -> (f64, f64) {
+        let Some((_, _, wx, wy, t, sqrt_disc, altitude)) = self.space_view_solve(x, y) else {
+            return (f64::NAN, f64::NAN);
+        };
+        let s1 = dot3(wx, wx) + dot3(wy, wy);
+        let c = cross3(wx, wy);
+        let det_m = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let sum_sig = (s1 + 2.0 * det_m).max(0.0).sqrt();
+        let diff_sig = (s1 - 2.0 * det_m).max(0.0).sqrt();
+        let sig_min = 0.5 * (sum_sig - diff_sig);
+        let sig_max = 0.5 * (sum_sig + diff_sig);
+        if sqrt_disc > 1.0e-12 && sig_min > 1.0e-12 && sig_max > 1.0e-12 && t > 0.0 {
+            let scale = altitude * sqrt_disc / t;
+            (scale / sig_max, scale / sig_min)
+        } else {
+            (0.0, 0.0)
         }
     }
 }
@@ -1880,5 +1947,127 @@ mod tests {
                 "equator jump detected: rho_pos={rho_pos}, rho_neg={rho_neg}"
             );
         }
+    }
+
+    #[test]
+    fn lcc_antipodal_pole_returns_nan_and_space_view_scale_factors_match_jacobian() {
+        // 1. Northern LCC (n > 0): +90 -> finite cone apex (0, rho0); -90 -> (NaN, NaN)
+        let lcc_n = ProjectionSpec::LambertConformal {
+            lat1_deg: 30.0,
+            lat2_deg: 60.0,
+            lat0_deg: 45.0,
+            lon0_deg: 0.0,
+            nx: 5,
+            ny: 5,
+            dx: 50_000.0,
+            dy: 50_000.0,
+            x0: -100_000.0,
+            y0: -100_000.0,
+            earth_radius: 6_371_229.0,
+        };
+        let (x_np, y_np) = lcc_n.forward(&[90.0], &[0.0]).unwrap();
+        let (x_sp, y_sp) = lcc_n.forward(&[-90.0], &[0.0]).unwrap();
+        assert!(x_np[0].abs() < 1e-12 && y_np[0].is_finite() && y_np[0] > 0.0);
+        assert!(x_sp[0].is_nan() && y_sp[0].is_nan());
+
+        // Southern LCC (n < 0): -90 -> finite cone apex (0, rho0); +90 -> (NaN, NaN)
+        let lcc_s = ProjectionSpec::LambertConformal {
+            lat1_deg: -30.0,
+            lat2_deg: -60.0,
+            lat0_deg: -45.0,
+            lon0_deg: 0.0,
+            nx: 5,
+            ny: 5,
+            dx: 50_000.0,
+            dy: 50_000.0,
+            x0: -100_000.0,
+            y0: -100_000.0,
+            earth_radius: 6_371_229.0,
+        };
+        let (xs_np, ys_np) = lcc_s.forward(&[90.0], &[0.0]).unwrap();
+        let (xs_sp, ys_sp) = lcc_s.forward(&[-90.0], &[0.0]).unwrap();
+        assert!(xs_np[0].is_nan() && ys_np[0].is_nan());
+        assert!(xs_sp[0].abs() < 1e-12 && ys_sp[0].is_finite() && ys_sp[0] < 0.0);
+
+        // 2. SpaceView principal scale factors (h, k) vs mf^2 and finite-difference surface Jacobian
+        let a = 6_378_169.0_f64;
+        let b = 6_356_583.8_f64;
+        let sv = ProjectionSpec::SpaceView {
+            sat_lon_deg: 0.0,
+            sat_lat_deg: 0.0,
+            altitude: 35_785_831.0,
+            sweep_axis: SpaceViewSweep::Y,
+            nx: 11,
+            ny: 11,
+            dx: 0.03,
+            dy: 0.03,
+            x0: -0.15,
+            y0: -0.15,
+            semi_major_axis: a,
+            semi_minor_axis: b,
+        };
+        let prep = sv.prepare().unwrap();
+        let (h_grid, k_grid) = sv.grid_scale_factors().unwrap();
+        let mf_grid = sv.grid_latlon_and_rotation().unwrap().map_factor;
+        for idx in 0..h_grid.len() {
+            if mf_grid[idx].is_nan() {
+                assert!(h_grid[idx].is_nan() && k_grid[idx].is_nan());
+            } else {
+                assert!(
+                    (h_grid[idx] * k_grid[idx] - mf_grid[idx] * mf_grid[idx]).abs()
+                        <= 1.0e-12 + 1.0e-11 * mf_grid[idx] * mf_grid[idx],
+                    "h*k != mf^2 at idx={idx}: h={} k={} mf={}",
+                    h_grid[idx],
+                    k_grid[idx],
+                    mf_grid[idx]
+                );
+            }
+        }
+        // Off-nadir point (0.10, 0.06): h < k, and matches centered finite-difference Jacobian
+        let x0 = 0.10_f64;
+        let y0 = 0.06_f64;
+        let (h_off, k_off) = prep.scale_factors_at_xy(x0, y0);
+        assert!(h_off < k_off);
+        let (_, _, _, _, mf_off) = prep.inverse_with_rotation(x0, y0);
+        assert!((h_off * k_off - mf_off * mf_off).abs() <= 1.0e-12);
+
+        let eps = 1.0e-6_f64;
+        let e2 = 1.0 - (b * b) / (a * a);
+        let to_ecef_pt = |lat_deg: f64, lon_deg: f64| -> [f64; 3] {
+            let phi = lat_deg * DEG2RAD;
+            let lam = lon_deg * DEG2RAD;
+            let (sp, cp) = phi.sin_cos();
+            let (sl, cl) = lam.sin_cos();
+            let nu = a / (1.0 - e2 * sp * sp).sqrt();
+            [nu * cp * cl, nu * cp * sl, nu * (1.0 - e2) * sp]
+        };
+        let (la_xp, lo_xp, _, _, _) = prep.inverse_with_rotation(x0 + eps, y0);
+        let (la_xm, lo_xm, _, _, _) = prep.inverse_with_rotation(x0 - eps, y0);
+        let (la_yp, lo_yp, _, _, _) = prep.inverse_with_rotation(x0, y0 + eps);
+        let (la_ym, lo_ym, _, _, _) = prep.inverse_with_rotation(x0, y0 - eps);
+        let p_xp = to_ecef_pt(la_xp, lo_xp);
+        let p_xm = to_ecef_pt(la_xm, lo_xm);
+        let p_yp = to_ecef_pt(la_yp, lo_yp);
+        let p_ym = to_ecef_pt(la_ym, lo_ym);
+        let alt = 35_785_831.0_f64;
+        let jx = [
+            (p_xp[0] - p_xm[0]) / (2.0 * eps * alt),
+            (p_xp[1] - p_xm[1]) / (2.0 * eps * alt),
+            (p_xp[2] - p_xm[2]) / (2.0 * eps * alt),
+        ];
+        let jy = [
+            (p_yp[0] - p_ym[0]) / (2.0 * eps * alt),
+            (p_yp[1] - p_ym[1]) / (2.0 * eps * alt),
+            (p_yp[2] - p_ym[2]) / (2.0 * eps * alt),
+        ];
+        let s1 = dot3(jx, jx) + dot3(jy, jy);
+        let c = cross3(jx, jy);
+        let det = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let sig_min_inv = 0.5 * ((s1 + 2.0 * det).sqrt() - (s1 - 2.0 * det).sqrt());
+        let sig_max_inv = 0.5 * ((s1 + 2.0 * det).sqrt() + (s1 - 2.0 * det).sqrt());
+        let fd_h = 1.0 / sig_max_inv;
+        let fd_k = 1.0 / sig_min_inv;
+        assert!((h_off - fd_h).abs() <= 1.0e-8, "h={h_off} vs fd={fd_h}");
+        assert!((k_off - fd_k).abs() <= 1.0e-8, "k={k_off} vs fd={fd_k}");
     }
 }

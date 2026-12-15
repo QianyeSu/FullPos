@@ -616,32 +616,74 @@ pub fn curvilinear_rotation_angles(
             } else {
                 (ix.saturating_sub(1), (ix + 1).min(nx - 1))
             };
-            let pl = pts[row_off + ix_l];
-            let pr = pts[row_off + ix_r];
-            let dpx = [pr[0] - pl[0], pr[1] - pl[1], pr[2] - pl[2]];
-            let dot_xp = dpx[0] * p[0] + dpx[1] * p[1] + dpx[2] * p[2];
-            let tx = [
-                dpx[0] - dot_xp * p[0],
-                dpx[1] - dot_xp * p[1],
-                dpx[2] - dot_xp * p[2],
-            ];
+            let tangent_x = |row: usize| -> [f64; 3] {
+                let p_r = pts[row * nx + ix];
+                let pl_r = pts[row * nx + ix_l];
+                let pr_r = pts[row * nx + ix_r];
+                let dpx_r = [pr_r[0] - pl_r[0], pr_r[1] - pl_r[1], pr_r[2] - pl_r[2]];
+                let dot_r = dpx_r[0] * p_r[0] + dpx_r[1] * p_r[1] + dpx_r[2] * p_r[2];
+                [
+                    dpx_r[0] - dot_r * p_r[0],
+                    dpx_r[1] - dot_r * p_r[1],
+                    dpx_r[2] - dot_r * p_r[2],
+                ]
+            };
+            let tangent_y = |row: usize| -> [f64; 3] {
+                let p_r = pts[row * nx + ix];
+                let pd_r = pts[row.saturating_sub(1) * nx + ix];
+                let pu_r = pts[(row + 1).min(ny - 1) * nx + ix];
+                let dpy_r = [pu_r[0] - pd_r[0], pu_r[1] - pd_r[1], pu_r[2] - pd_r[2]];
+                let dot_r = dpy_r[0] * p_r[0] + dpy_r[1] * p_r[1] + dpy_r[2] * p_r[2];
+                [
+                    dpy_r[0] - dot_r * p_r[0],
+                    dpy_r[1] - dot_r * p_r[1],
+                    dpy_r[2] - dot_r * p_r[2],
+                ]
+            };
+            let tx = tangent_x(iy);
             let norm_tx = (tx[0] * tx[0] + tx[1] * tx[1] + tx[2] * tx[2]).sqrt();
             let e_x = if norm_tx >= 1.0e-15 {
                 [tx[0] / norm_tx, tx[1] / norm_tx, tx[2] / norm_tx]
             } else {
-                let pd = pts[iy_d * nx + ix];
-                let pu = pts[iy_u * nx + ix];
-                let dpy = [pu[0] - pd[0], pu[1] - pd[1], pu[2] - pd[2]];
-                let dot_yp = dpy[0] * p[0] + dpy[1] * p[1] + dpy[2] * p[2];
-                let ty = [
-                    dpy[0] - dot_yp * p[0],
-                    dpy[1] - dot_yp * p[1],
-                    dpy[2] - dot_yp * p[2],
-                ];
+                let ty = tangent_y(iy);
+                // Infer (e_x, ty, p) handedness from an adjacent non-degenerate row so
+                // N-to-S grids preserve eastward e_x orientation at collapsed polar rows.
+                let mut orient = None;
+                for iy_adj in [iy_u, iy_d] {
+                    if iy_adj == iy {
+                        continue;
+                    }
+                    let tx_adj = tangent_x(iy_adj);
+                    let n_adj =
+                        (tx_adj[0] * tx_adj[0] + tx_adj[1] * tx_adj[1] + tx_adj[2] * tx_adj[2])
+                            .sqrt();
+                    if n_adj >= 1.0e-15 {
+                        let p_adj = pts[iy_adj * nx + ix];
+                        let ty_adj = tangent_y(iy_adj);
+                        let cx_adj = [
+                            ty_adj[1] * p_adj[2] - ty_adj[2] * p_adj[1],
+                            ty_adj[2] * p_adj[0] - ty_adj[0] * p_adj[2],
+                            ty_adj[0] * p_adj[1] - ty_adj[1] * p_adj[0],
+                        ];
+                        let det =
+                            cx_adj[0] * tx_adj[0] + cx_adj[1] * tx_adj[1] + cx_adj[2] * tx_adj[2];
+                        if det.abs() >= 1.0e-20 {
+                            orient = Some(if det < 0.0 { -1.0 } else { 1.0 });
+                            break;
+                        }
+                    }
+                }
+                let sign = orient.unwrap_or_else(|| {
+                    if lats_rad[iy_u * nx + ix] < lats_rad[iy_d * nx + ix] {
+                        -1.0
+                    } else {
+                        1.0
+                    }
+                });
                 let cx = [
-                    ty[1] * p[2] - ty[2] * p[1],
-                    ty[2] * p[0] - ty[0] * p[2],
-                    ty[0] * p[1] - ty[1] * p[0],
+                    sign * (ty[1] * p[2] - ty[2] * p[1]),
+                    sign * (ty[2] * p[0] - ty[0] * p[2]),
+                    sign * (ty[0] * p[1] - ty[1] * p[0]),
                 ];
                 let norm_cx = (cx[0] * cx[0] + cx[1] * cx[1] + cx[2] * cx[2]).sqrt();
                 if norm_cx >= 1.0e-15 {
@@ -1844,6 +1886,40 @@ mod tests {
         for i in 0..n {
             assert!((u_rt[i] - ug[i]).abs() <= 1.0e-14);
             assert!((v_rt[i] - vg[i]).abs() <= 1.0e-14);
+        }
+    }
+
+    #[test]
+    fn curvilinear_rotation_angles_polar_ns_and_sn_both_eastward() {
+        let nx = 4_usize;
+        let lons_deg = [0.0_f64, 90.0, 180.0, 270.0];
+        for lats_deg in [
+            [90.0_f64, 45.0, 0.0, -45.0, -90.0], // N-to-S
+            [-90.0_f64, -45.0, 0.0, 45.0, 90.0], // S-to-N
+        ] {
+            let ny = lats_deg.len();
+            let mut lats_rad = Vec::with_capacity(ny * nx);
+            let mut lons_rad = Vec::with_capacity(ny * nx);
+            for &la in &lats_deg {
+                for &lo in &lons_deg {
+                    lats_rad.push(la.to_radians());
+                    lons_rad.push(lo.to_radians());
+                }
+            }
+            let (ca, sa) = curvilinear_rotation_angles(&lats_rad, &lons_rad, ny, nx, true).unwrap();
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let i = iy * nx + ix;
+                    assert!(
+                        (ca[i] - 1.0).abs() <= 1.0e-14 && sa[i].abs() <= 1.0e-14,
+                        "lat={} lon={} got ({}, {})",
+                        lats_deg[iy],
+                        lons_deg[ix],
+                        ca[i],
+                        sa[i]
+                    );
+                }
+            }
         }
     }
 }

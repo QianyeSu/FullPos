@@ -3113,6 +3113,10 @@ impl CGridTarget<'_> {
                 if method == CGridRegridMethod::Conservative {
                     hash_slice(&mut h1, &mut h2, grid.f_lat_rad);
                     hash_slice(&mut h1, &mut h2, grid.f_lon_rad);
+                    hash_slice(&mut h1, &mut h2, grid.u_lat_rad);
+                    hash_slice(&mut h1, &mut h2, grid.u_lon_rad);
+                    hash_slice(&mut h1, &mut h2, grid.v_lat_rad);
+                    hash_slice(&mut h1, &mut h2, grid.v_lon_rad);
                 }
             }
             Self::CurvilinearA {
@@ -3181,6 +3185,10 @@ fn source_grid_fingerprint(src: &CGridView<'_>, method: CGridRegridMethod) -> Fi
     if method == CGridRegridMethod::Conservative {
         hash_slice(&mut h1, &mut h2, src.f_lat_rad);
         hash_slice(&mut h1, &mut h2, src.f_lon_rad);
+        hash_slice(&mut h1, &mut h2, src.u_lat_rad);
+        hash_slice(&mut h1, &mut h2, src.u_lon_rad);
+        hash_slice(&mut h1, &mut h2, src.v_lat_rad);
+        hash_slice(&mut h1, &mut h2, src.v_lon_rad);
     } else if method == CGridRegridMethod::Voronoi {
         hash_slice(&mut h1, &mut h2, src.e1t);
         hash_slice(&mut h1, &mut h2, src.e2t);
@@ -3993,5 +4001,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cgrid_conservative_fingerprint_tracks_staggered_uv_coordinates() {
+        let ny = 2_usize;
+        let nx = 2_usize;
+        let t_lat = vec![0.0_f64, 0.0, 0.2, 0.2];
+        let t_lon = vec![0.0_f64, 0.2, 0.0, 0.2];
+        let f_lat = vec![0.1_f64, 0.1, 0.3, 0.3];
+        let f_lon = vec![0.1_f64, 0.3, 0.1, 0.3];
+        let u_lat_a = vec![0.0_f64, 0.0, 0.2, 0.2];
+        let u_lon_a = vec![0.1_f64, 0.3, 0.1, 0.3];
+        let v_lat_a = vec![0.1_f64, 0.1, 0.3, 0.3];
+        let v_lon_a = vec![0.0_f64, 0.2, 0.0, 0.2];
+        let e = vec![1.0_f64; 4];
+        let mask = vec![true; 4];
+
+        let mut u_lat_b = u_lat_a.clone();
+        u_lat_b[0] = 0.03;
+        let mut v_lon_b = v_lon_a.clone();
+        v_lon_b[0] = 0.03;
+
+        let src_a = CGridView {
+            ny,
+            nx,
+            periodic_x: false,
+            north_fold: NorthFold::None,
+            t_lat_rad: &t_lat,
+            t_lon_rad: &t_lon,
+            u_lat_rad: &u_lat_a,
+            u_lon_rad: &u_lon_a,
+            v_lat_rad: &v_lat_a,
+            v_lon_rad: &v_lon_a,
+            f_lat_rad: &f_lat,
+            f_lon_rad: &f_lon,
+            e1t: &e,
+            e2t: &e,
+            e1u: &e,
+            e2u: &e,
+            e1v: &e,
+            e2v: &e,
+            e1f: &e,
+            e2f: &e,
+            tmask: &mask,
+            umask: &mask,
+            vmask: &mask,
+            fmask: &mask,
+        };
+        let src_b_u = CGridView {
+            u_lat_rad: &u_lat_b,
+            ..src_a
+        };
+        let src_b_v = CGridView {
+            v_lon_rad: &v_lon_b,
+            ..src_a
+        };
+
+        let fp_a = source_grid_fingerprint(&src_a, CGridRegridMethod::Conservative);
+        let fp_b_u = source_grid_fingerprint(&src_b_u, CGridRegridMethod::Conservative);
+        let fp_b_v = source_grid_fingerprint(&src_b_v, CGridRegridMethod::Conservative);
+        assert_ne!(fp_a, fp_b_u);
+        assert_ne!(fp_a, fp_b_v);
+
+        let tgt_a = CGridTarget::CGrid {
+            grid: src_a,
+            weighting: StaggerWeighting::Area,
+            dry_value: f64::NAN,
+        };
+        let tgt_b_u = CGridTarget::CGrid {
+            grid: src_b_u,
+            weighting: StaggerWeighting::Area,
+            dry_value: f64::NAN,
+        };
+        let tgt_b_v = CGridTarget::CGrid {
+            grid: src_b_v,
+            weighting: StaggerWeighting::Area,
+            dry_value: f64::NAN,
+        };
+        assert_ne!(
+            tgt_a.fingerprint(CGridRegridMethod::Conservative),
+            tgt_b_u.fingerprint(CGridRegridMethod::Conservative)
+        );
+        assert_ne!(
+            tgt_a.fingerprint(CGridRegridMethod::Conservative),
+            tgt_b_v.fingerprint(CGridRegridMethod::Conservative)
+        );
     }
 }

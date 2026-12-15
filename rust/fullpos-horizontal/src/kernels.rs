@@ -603,6 +603,15 @@ pub fn fpint12_kernel<T: FullposFloat>(inputs: &Fpint12Inputs<'_, T>) -> Result<
     Ok(prow)
 }
 
+#[inline(always)]
+pub(crate) fn is_defined_pundef(v: f64, pundef_f64: f64) -> bool {
+    if pundef_f64.is_nan() {
+        !v.is_nan()
+    } else {
+        v != pundef_f64
+    }
+}
+
 /// Execute the OpenIFS `FPINT4X` missing-value-aware 4-point interpolation kernel (`fpint4x.F90`).
 ///
 /// Returns output array of length `kfproma * kfields` in Fortran column-major layout `(kfproma, kfields)`.
@@ -656,10 +665,10 @@ pub fn fpint4x_kernel<T: FullposFloat>(inputs: &Fpint4xInputs<'_, T>) -> Result<
             let z3 = pbuf_get(inputs.pbuf, base, k3, 1)?.to_f64();
             let z4 = pbuf_get(inputs.pbuf, base, k3, 2)?.to_f64();
 
-            let i1 = usize::from(z1 != pundef_f64);
-            let i2 = usize::from(z2 != pundef_f64);
-            let i3 = usize::from(z3 != pundef_f64);
-            let i4 = usize::from(z4 != pundef_f64);
+            let i1 = usize::from(is_defined_pundef(z1, pundef_f64));
+            let i2 = usize::from(is_defined_pundef(z2, pundef_f64));
+            let i3 = usize::from(is_defined_pundef(z3, pundef_f64));
+            let i4 = usize::from(is_defined_pundef(z4, pundef_f64));
             let ipsl = inputs.kpsl[i1 + 2 * i2 + 4 * i3 + 8 * i4];
             if !(1..=16).contains(&ipsl) {
                 return Err(FullposError::InvalidArgument(format!(
@@ -673,7 +682,11 @@ pub fn fpint4x_kernel<T: FullposFloat>(inputs: &Fpint4xInputs<'_, T>) -> Result<
             let w4 = inputs.pwxx[p_off + ji + 3 * kfproma].to_f64();
 
             if w1 > 0.0 || w2 > 0.0 || w3 > 0.0 || w4 > 0.0 {
-                out_col[ji] = T::from_f64(w1 * z1 + w2 * z2 + w3 * z3 + w4 * z4);
+                let term1 = if i1 != 0 && w1 != 0.0 { w1 * z1 } else { 0.0 };
+                let term2 = if i2 != 0 && w2 != 0.0 { w2 * z2 } else { 0.0 };
+                let term3 = if i3 != 0 && w3 != 0.0 { w3 * z3 } else { 0.0 };
+                let term4 = if i4 != 0 && w4 != 0.0 { w4 * z4 } else { 0.0 };
+                out_col[ji] = T::from_f64(term1 + term2 + term3 + term4);
             } else {
                 out_col[ji] = inputs.pundef;
             }
@@ -772,7 +785,7 @@ pub fn fpavg_kernel<T: FullposFloat>(inputs: &HaloKernelInputs<'_, T>) -> Result
                 let row_inds = &jind[ji * halo_len..(ji + 1) * halo_len];
                 for &ind1 in row_inds {
                     let v = pbuf_get(inputs.pbuf, iadd, ind1, 0)?.to_f64();
-                    if v != pundef_f64 {
+                    if is_defined_pundef(v, pundef_f64) {
                         zval += v;
                         zwgt += 1.0;
                     }
@@ -842,7 +855,7 @@ pub fn fpnear_kernel<T: FullposFloat>(inputs: &HaloKernelInputs<'_, T>) -> Resul
                 let row_inds = &jind[ji * halo_len..(ji + 1) * halo_len];
                 for &ind1 in row_inds {
                     let v = pbuf_get(inputs.pbuf, iadd, ind1, 0)?;
-                    if v.to_f64() != pundef_f64 {
+                    if is_defined_pundef(v.to_f64(), pundef_f64) {
                         out_col[ji] = v;
                         break;
                     }
@@ -945,5 +958,78 @@ mod tests {
                 "f32 fpint12_kernel swallowed NaN at pbuf[{nan_idx}]"
             );
         }
+    }
+
+    #[test]
+    fn pundef_nan_matches_in_fpint4x_fpavg_and_fpnear() {
+        let pundef = f64::NAN;
+        let pbuf = [0.0_f64, 10.0, f64::NAN, 30.0, 50.0, 0.0];
+        let kl0 = [0_i32, 1, 3];
+        let mut pwxx = vec![0.0_f64; 4 * 16];
+        let mut kpsl = [1_i32; 16];
+        for (idx, slot) in kpsl.iter_mut().enumerate() {
+            *slot = (idx as i32) + 1;
+        }
+        // i1=1, i2=0 (NaN!), i3=1, i4=1 -> index 13
+        pwxx[13 * 4] = 0.2;
+        pwxx[13 * 4 + 2] = 0.3;
+        pwxx[13 * 4 + 3] = 0.5;
+        let out4x = fpint4x_kernel(&Fpint4xInputs {
+            pbuf: &pbuf,
+            kl0: &kl0,
+            kfproma: 1,
+            kfprow: 3,
+            kfldbuf: 1,
+            pwxx: &pwxx,
+            kpsl: &kpsl,
+            ldmask: &[0],
+            pundef,
+        })
+        .unwrap();
+        assert!((out4x[0] - (0.2 * 10.0 + 0.3 * 30.0 + 0.5 * 50.0)).abs() < 1.0e-13);
+
+        let halo_buf = [10.0_f64, f64::NAN, 30.0, 40.0, 50.0, 60.0];
+        let ks0 = [1_i32, 4];
+        let pmask = [1.0_f64];
+        let avg = fpavg_kernel(&HaloKernelInputs {
+            pbuf: &halo_buf,
+            ks0: &ks0,
+            kfproma: 1,
+            kslwide: 1,
+            pmask: &pmask,
+            kmasks: 1,
+            kmask: &[1],
+            ldmask: &[0],
+            pundef,
+        })
+        .unwrap();
+        let near = fpnear_kernel(&HaloKernelInputs {
+            pbuf: &halo_buf,
+            ks0: &ks0,
+            kfproma: 1,
+            kslwide: 1,
+            pmask: &pmask,
+            kmasks: 1,
+            kmask: &[1],
+            ldmask: &[0],
+            pundef,
+        })
+        .unwrap();
+        assert!((avg[0] - (10.0 + 40.0 + 50.0) / 3.0).abs() < 1.0e-14);
+        assert_eq!(near[0], 10.0);
+
+        let near_all_nan = fpnear_kernel(&HaloKernelInputs {
+            pbuf: &[f64::NAN; 6],
+            ks0: &ks0,
+            kfproma: 1,
+            kslwide: 1,
+            pmask: &pmask,
+            kmasks: 1,
+            kmask: &[1],
+            ldmask: &[0],
+            pundef,
+        })
+        .unwrap();
+        assert!(near_all_nan[0].is_nan());
     }
 }
