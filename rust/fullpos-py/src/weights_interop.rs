@@ -7,13 +7,14 @@ use fullpos_horizontal::{
     CsrWeights, OneBasedIndex,
 };
 use numpy::{
-    dtype, Element, IntoPyArray, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods,
+    dtype, Element, IntoPyArray, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::ffi::{borrow_1d, dispatch_f32_f64, is_f32_ndim, Buf1D, FfiFloat};
+use crate::ffi::{borrow_1d, dispatch_f32_f64, ensure_int_1d_obj, is_f32_ndim, Buf1D, FfiFloat};
 use crate::{detach_scoped, error_to_py};
 
 enum BorrowedIndex1D<'py> {
@@ -28,45 +29,34 @@ fn borrow_index_1d<'py>(
     obj: &Bound<'py, PyAny>,
     label: &str,
 ) -> PyResult<BorrowedIndex1D<'py>> {
-    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
-        if arr.ndim() != 1 {
-            return Err(PyValueError::new_err(format!(
-                "{label} must be a 1D array, got {}D",
-                arr.ndim()
-            )));
-        }
-        let dt = arr.dtype();
-        if dt.is_equiv_to(&dtype::<i32>(py)) {
-            return Ok(BorrowedIndex1D::I32(borrow_1d::<i32>(
-                py, obj, label, "int32",
-            )?));
-        }
-        if dt.is_equiv_to(&dtype::<i64>(py)) {
-            return Ok(BorrowedIndex1D::I64(borrow_1d::<i64>(
-                py, obj, label, "int64",
-            )?));
-        }
-        if dt.is_equiv_to(&dtype::<u32>(py)) {
-            return Ok(BorrowedIndex1D::U32(borrow_1d::<u32>(
-                py, obj, label, "uint32",
-            )?));
-        }
-        if dt.is_equiv_to(&dtype::<u64>(py)) {
-            return Ok(BorrowedIndex1D::U64(borrow_1d::<u64>(
-                py, obj, label, "uint64",
-            )?));
-        }
-        if dt.is_equiv_to(&dtype::<f32>(py))
-            || dt.is_equiv_to(&dtype::<f64>(py))
-            || dt.is_equiv_to(&dtype::<bool>(py))
-        {
-            return Err(PyValueError::new_err(format!(
-                "{label} must be an integer index array"
-            )));
-        }
+    let Some(checked) = ensure_int_1d_obj(py, obj, label)? else {
+        let empty = Vec::<i64>::new().into_pyarray(py);
+        return Ok(BorrowedIndex1D::I64(Buf1D::Borrowed(empty.readonly())));
+    };
+    let arr = checked.cast::<PyUntypedArray>()?;
+    let dt = arr.dtype();
+    if dt.is_equiv_to(&dtype::<i32>(py)) {
+        return Ok(BorrowedIndex1D::I32(borrow_1d::<i32>(
+            py, &checked, label, "int32",
+        )?));
+    }
+    if dt.is_equiv_to(&dtype::<i64>(py)) {
+        return Ok(BorrowedIndex1D::I64(borrow_1d::<i64>(
+            py, &checked, label, "int64",
+        )?));
+    }
+    if dt.is_equiv_to(&dtype::<u32>(py)) {
+        return Ok(BorrowedIndex1D::U32(borrow_1d::<u32>(
+            py, &checked, label, "uint32",
+        )?));
+    }
+    if dt.is_equiv_to(&dtype::<u64>(py)) {
+        return Ok(BorrowedIndex1D::U64(borrow_1d::<u64>(
+            py, &checked, label, "uint64",
+        )?));
     }
     Ok(BorrowedIndex1D::I64(borrow_1d::<i64>(
-        py, obj, label, "int64",
+        py, &checked, label, "int64",
     )?))
 }
 

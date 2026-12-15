@@ -81,9 +81,18 @@ def low_pass_filter_profile(
     """Return the FULLPOS ``FPFILTER`` low-pass/THX profile by total wave number."""
     ntrunc = _validate_ntrunc(ntrunc)
     cutoff = _validate_cutoff(cutoff, ntrunc)
+    sel = float(selectivity)
+    exp = float(exponent)
+    if not np.isfinite(sel):
+        raise ValueError(f"low-pass selectivity must be finite, got {selectivity!r}")
+    if not np.isfinite(exp):
+        raise ValueError(f"low-pass exponent must be finite, got {exponent!r}")
     n = np.arange(ntrunc + 1, dtype=np.float64)
-    z = np.exp(-float(exponent) * float(selectivity))
-    return 0.5 * (1.0 - np.tanh(z * (n - float(cutoff))))
+    with np.errstate(over="ignore", invalid="ignore"):
+        z = np.exp(-exp * sel)
+        profile = 0.5 * (1.0 - np.tanh(z * (n - float(cutoff))))
+    profile[cutoff] = 0.5
+    return profile
 
 
 def fpfilter_profile(

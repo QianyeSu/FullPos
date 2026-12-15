@@ -21,10 +21,13 @@ use fullpos_spectral::{
     HealpixSpectralPlan, HelmholtzOutputs, LamFilterKind, LamSpectralGeometry, LamSpectralPlan,
     MapFactor, SpectralPlan, StretchedFilterMatrix, DEFAULT_HEALPIX_FIT_ITERATIONS,
 };
-use numpy::{Element, IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{
+    Element, IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArray,
+    PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
 use crate::ffi::{
     borrow_1d, borrow_1d_or_2d, borrow_2d_or_3d, borrow_mut_c_array, dispatch_f32_f64,
@@ -1983,6 +1986,30 @@ fn extract_optional_mean_vec(
         return Err(value_err(format!(
             "{name} must be a numeric scalar or 1D float64 array, got bool"
         )));
+    }
+    if let Ok(arr) = val.cast::<PyUntypedArray>() {
+        let kind: String = arr.dtype().getattr("kind")?.extract()?;
+        if kind == "b" {
+            return Err(value_err(format!(
+                "{name} must be a numeric scalar or 1D float64 array, got bool"
+            )));
+        }
+    } else if let Ok(dt) = val.getattr("dtype") {
+        if let Ok(kind) = dt.getattr("kind").and_then(|k| k.extract::<String>()) {
+            if kind == "b" {
+                return Err(value_err(format!(
+                    "{name} must be a numeric scalar or 1D float64 array, got bool"
+                )));
+            }
+        }
+    } else if val.cast::<PyList>().is_ok() || val.cast::<PyTuple>().is_ok() {
+        for item in val.try_iter()? {
+            if item?.is_instance_of::<PyBool>() {
+                return Err(value_err(format!(
+                    "{name} must be a numeric scalar or 1D float64 array, got bool"
+                )));
+            }
+        }
     }
     if let Ok(scalar) = val.extract::<f64>() {
         return Ok(Some(vec![scalar; nfields]));

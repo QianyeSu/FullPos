@@ -166,8 +166,8 @@ class RegularLatLonGrid:
             "GRIB_Ny": int(self.nlat),
             "GRIB_latitudeOfFirstGridPointInDegrees": float(lats[0]),
             "GRIB_latitudeOfLastGridPointInDegrees": float(lats[-1]),
-            "GRIB_longitudeOfFirstGridPointInDegrees": float(lons[0]),
-            "GRIB_longitudeOfLastGridPointInDegrees": float(lons[-1]),
+            "GRIB_longitudeOfFirstGridPointInDegrees": _normalize_grib_lon(float(lons[0])),
+            "GRIB_longitudeOfLastGridPointInDegrees": _normalize_grib_lon(float(lons[-1])),
             "GRIB_iDirectionIncrementInDegrees": (
                 float(abs(lons[1] - lons[0])) if lons.size > 1 else 360.0
             ),
@@ -211,6 +211,14 @@ def regular_latlon_grid(
             raise ValueError("regular lat/lon grid requires at least 2 latitudes and 2 longitudes")
         if not (np.all(np.isfinite(lat_arr)) and np.all(np.isfinite(lon_arr))):
             raise ValueError("regular lat/lon coordinates must be finite")
+        if np.any(lat_arr < -90.0) or np.any(lat_arr > 90.0):
+            raise ValueError("regular lat/lon latitudes must lie in [-90, 90] degrees")
+        dlat = np.diff(lat_arr)
+        if not (np.all(dlat > 0.0) or np.all(dlat < 0.0)):
+            raise ValueError("regular lat/lon latitudes must be strictly monotonic")
+        dlon = np.diff(lon_arr)
+        if not (np.all(dlon > 0.0) or np.all(dlon < 0.0)):
+            raise ValueError("regular lat/lon longitudes must be strictly monotonic")
         inferred_lat_step = float(abs(lat_arr[1] - lat_arr[0]))
         inferred_lon_step = float(abs(lon_arr[1] - lon_arr[0]))
         grid_name = name or f"LL{lat_arr.size}x{lon_arr.size}"

@@ -16,7 +16,7 @@ use numpy::{
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
 // ============================================================================
 // Float Element Trait & Precision Dispatch Macros
@@ -501,6 +501,11 @@ pub(crate) fn extract_opt_f64(
             type_name_str(val)
         ))
     })?;
+    if !f.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "{field} must be a finite float, got {f}"
+        )));
+    }
     Ok(Some(f))
 }
 
@@ -1754,6 +1759,61 @@ pub(crate) fn borrow_optional_bool_mask_nd<'py>(
 }
 
 #[inline(never)]
+pub(crate) fn ensure_int_1d_obj<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    label: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Ok(arr) = obj.cast::<PyUntypedArray>() {
+        if arr.ndim() != 1 {
+            return Err(PyValueError::new_err(format!(
+                "{label} must be a 1D array, got {}D",
+                arr.ndim()
+            )));
+        }
+        let dt = arr.dtype();
+        let kind: String = dt.getattr("kind")?.extract()?;
+        if kind != "i" && kind != "u" {
+            return Err(PyValueError::new_err(format!(
+                "{label} must be an integer array, got dtype {dt}"
+            )));
+        }
+        return Ok(Some(obj.clone()));
+    }
+    if obj.cast::<PyList>().is_ok() || obj.cast::<PyTuple>().is_ok() {
+        if obj.len()? == 0 {
+            return Ok(None);
+        }
+        for item in obj.try_iter()? {
+            if item?.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(format!(
+                    "{label} must be an integer array, got bool"
+                )));
+            }
+        }
+    }
+    let np = py.import("numpy")?;
+    let arr_obj = np.call_method1("asarray", (obj,))?;
+    let arr = arr_obj
+        .cast::<PyUntypedArray>()
+        .map_err(|_| PyValueError::new_err(format!("{label} must be a 1D integer array")))?;
+    if arr.ndim() != 1 {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be a 1D array, got {}D",
+            arr.ndim()
+        )));
+    }
+    let dt = arr.dtype();
+    let kind: String = dt.getattr("kind")?.extract()?;
+    if kind != "i" && kind != "u" {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be an integer array, got dtype {dt}"
+        )));
+    }
+    Ok(Some(arr_obj))
+}
+
+#[inline(never)]
 pub(crate) fn borrow_nonneg_usize_1d(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
@@ -1796,7 +1856,26 @@ pub(crate) fn borrow_nonneg_usize_1d(
         }
         return Ok(out);
     }
-    let coerced = coerce_contiguous_ndim(py, obj, "int64", 1, label, false)?;
+    let Some(checked) = ensure_int_1d_obj(py, obj, label)? else {
+        return Ok(Vec::new());
+    };
+    if let Ok(arr) = checked.cast::<PyArray1<u64>>() {
+        let ro = arr.readonly();
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, &v) in ro.as_array().iter().enumerate() {
+            if !allow_zero && v == 0 {
+                return Err(PyValueError::new_err(format!(
+                    "{label}[{idx}] must be positive, got 0"
+                )));
+            }
+            let u = usize::try_from(v).map_err(|_| {
+                PyValueError::new_err(format!("{label}[{idx}]={v} overflows usize"))
+            })?;
+            out.push(u);
+        }
+        return Ok(out);
+    }
+    let coerced = coerce_contiguous_ndim(py, &checked, "int64", 1, label, false)?;
     let arr = coerced.cast::<PyArray1<i64>>()?;
     let ro = arr.readonly();
     let mut out = Vec::with_capacity(arr.len());

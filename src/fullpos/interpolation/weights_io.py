@@ -55,9 +55,9 @@ _AUX_FIELDS: tuple[tuple[str, str, str, Any], ...] = (
 
 
 def _load_interop_rs(name: str):
-    from .. import _fullpos_rs
+    from ..native import get_native_module
 
-    return getattr(_fullpos_rs, name)
+    return getattr(get_native_module(), name)
 
 
 def _pick_netcdf_engine(
@@ -619,6 +619,10 @@ def _stream_coo_1based_to_csr(
     total_nnz = int(row_ptr[-1])
     if total_nnz == 0:
         return row_ptr, np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.float64)
+    if n_src > int(np.iinfo(np.uint32).max):
+        raise ValueError(
+            f"source grid size {n_src} exceeds uint32 CSR index range [0, {np.iinfo(np.uint32).max}]"
+        )
 
     col_idx = np.empty(total_nnz, dtype=np.uint32)
     weights = np.empty(total_nnz, dtype=np.float64)

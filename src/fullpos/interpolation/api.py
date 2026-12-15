@@ -958,16 +958,17 @@ def _regrid_values_impl(
                 raise ValueError(
                     "masked_regrid_values requires Gaussian or RegularLatLon grids"
                 )
-            return masked_regrid_values(
-                values,
-                source_grid=src_parsed,
-                target_grid=tgt_parsed,
-                axis=axis,
-                chunk_size=chunk_size,
-                missing_value=missing_value,
-                missing_policy=policy,
-                **horiz_pass_kwargs,
-            )
+            with scoped_threads(num_threads):
+                return masked_regrid_values(
+                    values,
+                    source_grid=src_parsed,
+                    target_grid=tgt_parsed,
+                    axis=axis,
+                    chunk_size=chunk_size,
+                    missing_value=missing_value,
+                    missing_policy=policy,
+                    **horiz_pass_kwargs,
+                )
         horiz_method = "bilinear" if normalized == "linear" else method
         return horizontal_interpolate(
             values,
@@ -1411,7 +1412,7 @@ def _promote_source_if_regular_ll_needs_polar_coverage(
     promoted_grid = f"F{promoted_n}"
     promoted = regrid(
         obj,
-        source_grid=grid.name,
+        source_grid=grid,
         target_grid=promoted_grid,
         method="linear",
         variables=variables,

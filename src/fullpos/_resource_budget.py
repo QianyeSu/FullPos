@@ -627,6 +627,9 @@ class resource_budget:
 
 
 def _set_rust_scoped_threads(n: int | None) -> int | None:
+    from .native import add_native_runtime_dir
+
+    add_native_runtime_dir()
     from . import _fullpos_rs
 
     return _fullpos_rs.set_scoped_threads(n)
@@ -648,6 +651,9 @@ def active_num_threads(num_threads: int | None = None) -> int | None:
 
 def active_rayon_threads() -> int:
     """Return the effective Rayon thread count on the calling thread."""
+    from .native import add_native_runtime_dir
+
+    add_native_runtime_dir()
     from . import _fullpos_rs
 
     eff = active_num_threads()
@@ -707,6 +713,9 @@ class scoped_threads:
 
 def _probe_available_bytes() -> int:
     try:
+        from .native import add_native_runtime_dir
+
+        add_native_runtime_dir()
         from . import _fullpos_rs
 
         return int(_fullpos_rs.probe_system_memory()["available_bytes"])
@@ -944,6 +953,9 @@ def probe_hardware_snapshot(
     source = "python_fallback"
     info: Any = None
     try:
+        from .native import add_native_runtime_dir
+
+        add_native_runtime_dir()
         from . import _fullpos_rs
 
         info = _fullpos_rs.probe_system_memory()
@@ -1306,8 +1318,13 @@ def resolve_slab_chunk_size(
     )
     bytes_per_level = max(1, int(ncol)) * max(1, int(itemsize)) * max(1, int(n_active_fields))
     total_bytes = eff_nlev * bytes_per_level
+    per_worker_budget = _resolve_per_worker_budget_bytes(eff_budget)
+    eff_budget_fraction = float(
+        _resolve_slab_knob("slab_budget_fraction", explicit_policy, eff_budget, None)
+    )
     if total_bytes <= eff_min_chunk_bytes:
-        return eff_nlev
+        if per_worker_budget is None or total_bytes <= int(per_worker_budget * eff_budget_fraction):
+            return eff_nlev
 
     has_budget_levels = eff_budget is not None and (
         eff_budget.slab_min_levels is not None or eff_budget.slab_max_levels is not None
@@ -1332,11 +1349,7 @@ def resolve_slab_chunk_size(
             _read_env_memory_bytes("FULLPOS_SLAB_TARGET_BYTES"),
         )
     )
-    eff_budget_fraction = float(
-        _resolve_slab_knob("slab_budget_fraction", explicit_policy, eff_budget, None)
-    )
 
-    per_worker_budget = _resolve_per_worker_budget_bytes(eff_budget)
     if per_worker_budget is not None:
         eff_target = min(eff_target_bytes, int(per_worker_budget * eff_budget_fraction))
     else:

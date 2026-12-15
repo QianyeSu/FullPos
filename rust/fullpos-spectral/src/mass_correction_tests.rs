@@ -378,19 +378,21 @@ fn gpmasscor_rejects_degenerate_weights_and_negative_pressure() {
         )
         .is_err());
 
-    // Empty nfld == 0 returns empty result cleanly.
+    // Empty nfld == 0 with 1D spatial orog returns empty result cleanly.
     let empty: Vec<f64> = Vec::new();
+    let orog_1d = vec![100.0_f64; npoints];
     let res_empty = plan
         .gpmasscor_surface_pressure(
             &empty,
             0,
-            None,
+            Some(&orog_1d),
             &[],
             None,
-            GpmasscorMode::Proportional,
+            GpmasscorMode::Weighted,
             &constants,
         )
         .unwrap();
     assert_eq!(res_empty.nfld, 0);
     assert!(res_empty.ps_corrected.is_empty());
+    assert!(res_empty.weights.as_ref().is_some_and(Vec::is_empty));
 }

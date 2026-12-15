@@ -204,6 +204,9 @@ def _runtime_config_from_mapping(raw: Mapping[str, Any]) -> RuntimeConfig:
 
 def get_runtime_config() -> RuntimeConfig:
     """Return a snapshot of the active process-wide :class:`RuntimeConfig`."""
+    from .native import add_native_runtime_dir
+
+    add_native_runtime_dir()
     from . import _fullpos_rs
 
     return _runtime_config_from_mapping(_fullpos_rs.get_runtime_config())
@@ -222,6 +225,9 @@ def set_runtime_config(
     and ``horizontal_cache_max_bytes``.
     """
     updates = _normalize_runtime_updates(config, kwargs)
+    from .native import add_native_runtime_dir
+
+    add_native_runtime_dir()
     from . import _fullpos_rs
 
     return _runtime_config_from_mapping(_fullpos_rs.set_runtime_config(updates))
@@ -229,6 +235,9 @@ def set_runtime_config(
 
 def reset_runtime_config() -> RuntimeConfig:
     """Restore all runtime configuration parameters to their calibrated defaults."""
+    from .native import add_native_runtime_dir
+
+    add_native_runtime_dir()
     from . import _fullpos_rs
 
     return _runtime_config_from_mapping(_fullpos_rs.reset_runtime_config())
@@ -274,13 +283,22 @@ class runtime_config:
 
 def clear_caches(*, include_thread_pools: bool = False) -> None:
     """Clear cached native horizontal/spectral plans (and optionally Rayon thread pools)."""
+    from .native import add_native_runtime_dir
+
+    add_native_runtime_dir()
     from . import _fullpos_rs
 
     _fullpos_rs.clear_caches(include_thread_pools=bool(include_thread_pools))
+    from .grids import clear_grid_caches
+
+    clear_grid_caches()
 
 
 def cached_memory_bytes() -> dict[str, int]:
     """Return estimated cached memory footprints (in bytes) across Rust plan caches."""
+    from .native import add_native_runtime_dir
+
+    add_native_runtime_dir()
     from . import _fullpos_rs
 
     fn = getattr(_fullpos_rs, "cached_memory_bytes", None)

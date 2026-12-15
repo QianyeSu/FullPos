@@ -2675,7 +2675,14 @@ def _stream_in_memory(
                 if next_batch is not None:
                     step = next_batch[0]
 
-        combined = results[0] if len(results) == 1 else xr_mod.concat(results, dim=stream_dim)
+        if len(results) == 1:
+            combined = results[0]
+        elif is_dataset(results[0]):
+            combined = xr_mod.concat(
+                results, dim=stream_dim, data_vars="minimal", coords="minimal"
+            )
+        else:
+            combined = xr_mod.concat(results, dim=stream_dim, coords="minimal")
         if vertical_fn is None and not was_dataarray and static_ds is not None:
             for sv in static_ds.data_vars:
                 combined[sv] = static_ds[sv]
@@ -3694,7 +3701,8 @@ def plan_stream_regrid(
             "extra_private_bytes": extra_private_bytes, "shared_mmap_bytes": shared_mmap_bytes,
             "total_levels": total_levels, "per_level_bytes": per_level_bytes,
             "storage_chunk_levels": storage_chunk_levels, "prefetch_buffers": prefetch_buffers,
-            "clamp_low_ram": clamp_low_ram, "policy": policy, **method_kwargs,
+            "clamp_low_ram": clamp_low_ram, "memory_estimate": memory_estimate,
+            "accumulator": accumulator, "policy": policy, **method_kwargs,
         }
         with scoped_threads(num_threads):
             plan, _, _, _, _ = _compute_stream_plan(
