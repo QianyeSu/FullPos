@@ -856,3 +856,85 @@ fn fpicing_three_bands_boundaries_rh_percent_nan_and_custom() {
         diagnose_icing_batch_with_constants(&[268.15], &[0.90], false, Some(&invalid)).is_err()
     );
 }
+
+#[test]
+fn cloud_fog_new_constants_validation_and_sensitivity() {
+    let def = CloudFogConstants::default();
+    assert!(def.is_default());
+    assert!(def.validate().is_ok());
+    assert_eq!(def.decolat1_intercept_km, 2.899);
+    assert_eq!(def.zlogneta, 3.912023_f64);
+
+    // Invalid bounds rejected
+    for bad in [
+        CloudFogConstants {
+            decolat1_intercept_km: 0.0,
+            ..def
+        },
+        CloudFogConstants {
+            decolat1_slope_km_deg: -0.01,
+            ..def
+        },
+        CloudFogConstants {
+            rcadecor_km: -1.0,
+            ..def
+        },
+        CloudFogConstants {
+            rcbdecor_km: -0.1,
+            ..def
+        },
+        CloudFogConstants { ztw1: 0.0, ..def },
+        CloudFogConstants { ztw3: 0.0, ..def },
+        CloudFogConstants {
+            zlogneta: 0.0,
+            ..def
+        },
+        CloudFogConstants {
+            ifsrad_k_liq: 0.0,
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    // Decorr length modes respond to new constants
+    let custom_cf = CloudFogConstants {
+        decolat1_intercept_km: 3.5,
+        decolat1_slope_km_deg: 0.04,
+        rcadecor_km: 1.2,
+        rcbdecor_km: 2.8,
+        ztw1: 2.0,
+        ztw2: 0.03,
+        ztw3: 0.65,
+        ztw4: 0.04,
+        ztw5: 0.65,
+        zlogneta: 3.0,
+        ifsrad_k_liq: 2.0,
+        ifsrad_k_ice: 1.5,
+        ifsrad_k_rain: 0.4,
+        ifsrad_k_snow: 0.6,
+        ..def
+    };
+    let rc_custom = ResolvedCloudFogConstants::new(custom_cf).unwrap();
+    let src_custom = CustomCloudFog(rc_custom);
+    assert_ne!(
+        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, DefaultCloudFog),
+        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, src_custom),
+    );
+    assert_ne!(
+        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, DefaultCloudFog),
+        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, src_custom),
+    );
+    assert_ne!(
+        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, DefaultThermo, DefaultCloudFog),
+        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, DefaultThermo, src_custom),
+    );
+    // Rayleigh + IFS radiation extinction reflect zlogneta & ifsrad_k_*
+    assert_ne!(rc_custom.zrayext, DefaultCloudFog.zrayext());
+    assert_ne!(
+        rc_custom.obsfit_liq_prefactor,
+        DefaultCloudFog.obsfit_liq_prefactor()
+    );
+    assert_eq!(rc_custom.ifsrad_k_liq, 2.0);
+    assert_eq!(rc_custom.ifsrad_k_snow, 0.6);
+}

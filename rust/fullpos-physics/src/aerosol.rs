@@ -623,6 +623,18 @@ pub struct AerosolConstants {
     pub dust_tactic_lsm_min: f64,
     /// TACTIC minimum bare-soil tile fraction for dust activation (`0.70`).
     pub dust_tactic_bare_min: f64,
+    /// TACTIC dust von Karman constant (`0.4`).
+    pub tactic_dust_rvonkar: f64,
+    /// Dust smooth roughness length `z_{0s}` [m] (`3.0e-5`).
+    pub dust_z0s_m: f64,
+    /// Normalized CY49R1 `RDDUSRC` 3-bin dust emission weights (`[0.3, 1.0, 7.0] / 8.3`).
+    pub dust_bin_weights: [f64; 3],
+    /// Grythe (2014) dry sea-salt mode diameters [um] (`[0.3, 2.0, 7.0]`).
+    pub grythe_d_um: [f64; 3],
+    /// Lidar 532 nm wavelength [m] (`0.532e-6_f32 as f64`).
+    pub lidar_wl_532_m: f64,
+    /// Lidar Rayleigh depolarization factor `RLIDELT` (`0.0279`).
+    pub lidar_rlidelt: f64,
 }
 
 const DEFAULT_AEROSOL_CONSTANTS: AerosolConstants = AerosolConstants {
@@ -670,6 +682,12 @@ const DEFAULT_AEROSOL_CONSTANTS: AerosolConstants = AerosolConstants {
     dust_tactic_rwsat: DEFAULT_DUST_TACTIC_RWSAT,
     dust_tactic_lsm_min: DEFAULT_DUST_TACTIC_LSM_MIN,
     dust_tactic_bare_min: DEFAULT_DUST_TACTIC_BARE_MIN,
+    tactic_dust_rvonkar: TACTIC_DUST_RVONKAR,
+    dust_z0s_m: DUST_Z0S_M,
+    dust_bin_weights: DUST_BIN_WEIGHTS,
+    grythe_d_um: GRYTHE_D_UM,
+    lidar_wl_532_m: LIDAR_WL_532_M,
+    lidar_rlidelt: LIDAR_RLIDELT,
 };
 
 impl Default for AerosolConstants {
@@ -699,6 +717,9 @@ impl AerosolConstants {
             ("dust_tactic_lambda_kok", self.dust_tactic_lambda_kok),
             ("dust_tactic_ds_kok", self.dust_tactic_ds_kok),
             ("dust_tactic_rwsat", self.dust_tactic_rwsat),
+            ("tactic_dust_rvonkar", self.tactic_dust_rvonkar),
+            ("dust_z0s_m", self.dust_z0s_m),
+            ("lidar_wl_532_m", self.lidar_wl_532_m),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -781,6 +802,36 @@ impl AerosolConstants {
                 self.om_hydrophobic_rh_idx
             )));
         }
+        if !self.lidar_rlidelt.is_finite()
+            || self.lidar_rlidelt < 0.0
+            || self.lidar_rlidelt >= 6.0 / 7.0
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "AerosolConstants.lidar_rlidelt must be finite and in [0.0, 6/7), got {}",
+                self.lidar_rlidelt
+            )));
+        }
+        for (i, &w) in self.dust_bin_weights.iter().enumerate() {
+            if !w.is_finite() || w < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "AerosolConstants.dust_bin_weights[{i}] must be finite and non-negative, got {w}"
+                )));
+            }
+        }
+        for (i, &d) in self.grythe_d_um.iter().enumerate() {
+            if !d.is_finite() || d <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "AerosolConstants.grythe_d_um[{i}] must be finite and positive, got {d}"
+                )));
+            }
+        }
+        let dust_feff_denom = (0.35 * (0.1 / self.dust_z0s_m).powf(0.8)).ln();
+        if !dust_feff_denom.is_finite() || dust_feff_denom.abs() <= 1.0e-12 {
+            return Err(FullposError::InvalidArgument(format!(
+                "AerosolConstants.dust_z0s_m ({}) yields invalid Marticorena denominator ({dust_feff_denom})",
+                self.dust_z0s_m
+            )));
+        }
         Ok(())
     }
 
@@ -798,6 +849,12 @@ pub struct ResolvedAerosolConstants {
     inv_rss_rh80_massfac: f64,
     inv_rss_dry_massfac: f64,
     zepsaer_lidar: f64,
+    grythe_mode1_exp: [f64; 3],
+    grythe_mode2_exp: [f64; 3],
+    grythe_mode3_exp: [f64; 3],
+    lidar_wl_532_um: f64,
+    lidar_wl_532_cm: f64,
+    dust_feff_denom: f64,
 }
 
 impl ResolvedAerosolConstants {
@@ -808,11 +865,45 @@ impl ResolvedAerosolConstants {
         } else {
             c.epstau
         };
+        let (grythe_mode1_exp, grythe_mode2_exp, grythe_mode3_exp) = if c.grythe_d_um == GRYTHE_D_UM
+        {
+            (GRYTHE_MODE1_EXP, GRYTHE_MODE2_EXP, GRYTHE_MODE3_EXP)
+        } else {
+            let mut m1 = [0.0; 3];
+            let mut m2 = [0.0; 3];
+            let mut m3 = [0.0; 3];
+            for i in 0..3 {
+                let d = c.grythe_d_um[i];
+                let l1 = (d / 0.1).ln();
+                let l2 = (d / 3.0).ln();
+                let l3 = (d / 30.0).ln();
+                m1[i] = (-0.55 * l1 * l1).exp();
+                m2[i] = (-1.5 * l2 * l2).exp();
+                m3[i] = (-(l3 * l3)).exp();
+            }
+            (m1, m2, m3)
+        };
+        let (lidar_wl_532_um, lidar_wl_532_cm) = if c.lidar_wl_532_m == LIDAR_WL_532_M {
+            (LIDAR_WL_532_UM, LIDAR_WL_532_CM)
+        } else {
+            (c.lidar_wl_532_m * 1.0e6, c.lidar_wl_532_m * 1.0e2)
+        };
+        let dust_feff_denom = if c.dust_z0s_m == DUST_Z0S_M {
+            DUST_FEFF_DENOM
+        } else {
+            (0.35 * (0.1 / c.dust_z0s_m).powf(0.8)).ln()
+        };
         Ok(Self {
             c,
             inv_rss_rh80_massfac: 1.0 / c.rss_rh80_massfac,
             inv_rss_dry_massfac: 1.0 / c.rss_dry_massfac,
             zepsaer_lidar,
+            grythe_mode1_exp,
+            grythe_mode2_exp,
+            grythe_mode3_exp,
+            lidar_wl_532_um,
+            lidar_wl_532_cm,
+            dust_feff_denom,
         })
     }
 }
@@ -839,6 +930,15 @@ pub trait AerosolConstSource: Copy + Sync {
     fn epstau(&self) -> f64;
     fn zepsaer_lidar(&self) -> f64;
     fn om_hydrophobic_rh_idx(&self) -> usize;
+    fn tactic_dust_rvonkar(&self) -> f64;
+    fn dust_z0s_m(&self) -> f64;
+    fn dust_feff_denom(&self) -> f64;
+    fn dust_bin_weights(&self) -> [f64; 3];
+    fn grythe_d_um(&self) -> [f64; 3];
+    fn lidar_wl_532_m(&self) -> f64;
+    fn lidar_wl_532_um(&self) -> f64;
+    fn lidar_wl_532_cm(&self) -> f64;
+    fn lidar_rlidelt(&self) -> f64;
 }
 
 /// Zero-sized compile-time default CY49R1 aerosol constant source.
@@ -930,6 +1030,42 @@ impl AerosolConstSource for DefaultAerosol {
     fn om_hydrophobic_rh_idx(&self) -> usize {
         DEFAULT_OM_HYDROPHOBIC_RH_IDX
     }
+    #[inline(always)]
+    fn tactic_dust_rvonkar(&self) -> f64 {
+        TACTIC_DUST_RVONKAR
+    }
+    #[inline(always)]
+    fn dust_z0s_m(&self) -> f64 {
+        DUST_Z0S_M
+    }
+    #[inline(always)]
+    fn dust_feff_denom(&self) -> f64 {
+        DUST_FEFF_DENOM
+    }
+    #[inline(always)]
+    fn dust_bin_weights(&self) -> [f64; 3] {
+        DUST_BIN_WEIGHTS
+    }
+    #[inline(always)]
+    fn grythe_d_um(&self) -> [f64; 3] {
+        GRYTHE_D_UM
+    }
+    #[inline(always)]
+    fn lidar_wl_532_m(&self) -> f64 {
+        LIDAR_WL_532_M
+    }
+    #[inline(always)]
+    fn lidar_wl_532_um(&self) -> f64 {
+        LIDAR_WL_532_UM
+    }
+    #[inline(always)]
+    fn lidar_wl_532_cm(&self) -> f64 {
+        LIDAR_WL_532_CM
+    }
+    #[inline(always)]
+    fn lidar_rlidelt(&self) -> f64 {
+        LIDAR_RLIDELT
+    }
 }
 
 /// Runtime-overridden CY49R1 aerosol constant source.
@@ -1020,6 +1156,42 @@ impl AerosolConstSource for CustomAerosol {
     #[inline(always)]
     fn om_hydrophobic_rh_idx(&self) -> usize {
         self.0.c.om_hydrophobic_rh_idx
+    }
+    #[inline(always)]
+    fn tactic_dust_rvonkar(&self) -> f64 {
+        self.0.c.tactic_dust_rvonkar
+    }
+    #[inline(always)]
+    fn dust_z0s_m(&self) -> f64 {
+        self.0.c.dust_z0s_m
+    }
+    #[inline(always)]
+    fn dust_feff_denom(&self) -> f64 {
+        self.0.dust_feff_denom
+    }
+    #[inline(always)]
+    fn dust_bin_weights(&self) -> [f64; 3] {
+        self.0.c.dust_bin_weights
+    }
+    #[inline(always)]
+    fn grythe_d_um(&self) -> [f64; 3] {
+        self.0.c.grythe_d_um
+    }
+    #[inline(always)]
+    fn lidar_wl_532_m(&self) -> f64 {
+        self.0.c.lidar_wl_532_m
+    }
+    #[inline(always)]
+    fn lidar_wl_532_um(&self) -> f64 {
+        self.0.lidar_wl_532_um
+    }
+    #[inline(always)]
+    fn lidar_wl_532_cm(&self) -> f64 {
+        self.0.lidar_wl_532_cm
+    }
+    #[inline(always)]
+    fn lidar_rlidelt(&self) -> f64 {
+        self.0.c.lidar_rlidelt
     }
 }
 
@@ -1530,10 +1702,10 @@ fn eval_sea_salt_point_f64(
             let common = zfroc * zcoefsst * ac.inv_rss_dry_massfac;
             let mut out = [0.0; 3];
             for i in 0..3 {
-                let zemsalt = 235.0 * w35 * GRYTHE_MODE1_EXP[i]
-                    + 0.2 * w35 * GRYTHE_MODE2_EXP[i]
-                    + 6.8 * w3 * GRYTHE_MODE3_EXP[i];
-                let r_m = (GRYTHE_D_UM[i] * 0.5) * 1.0e-6;
+                let zemsalt = 235.0 * w35 * ac.grythe_mode1_exp[i]
+                    + 0.2 * w35 * ac.grythe_mode2_exp[i]
+                    + 6.8 * w3 * ac.grythe_mode3_exp[i];
+                let r_m = (ac.c.grythe_d_um[i] * 0.5) * 1.0e-6;
                 let zsaltmas =
                     (4.0 / 3.0) * PI * zemsalt * rho * (r_m * r_m * r_m) * GRYTHE_DLIM_UM[i];
                 out[i] = common * zsaltmas;
@@ -1863,7 +2035,7 @@ fn eval_dust_cy49r1_point(
     z0m: f64,
     rho_air: f64,
     g: f64,
-    ac: &AerosolConstants,
+    ac: &ResolvedAerosolConstants,
 ) -> [f64; 3] {
     if !u_star.is_finite()
         || !wind_gust.is_finite()
@@ -1878,7 +2050,7 @@ fn eval_dust_cy49r1_point(
         return [f64::NAN; 3];
     }
     let bare = bare_soil_frac.clamp(0.0, 1.0);
-    let snow_max = ac.dust_snow_max;
+    let snow_max = ac.c.dust_snow_max;
     if bare <= 0.0 || snow_depth >= snow_max || u_star <= 0.0 {
         return [0.0; 3];
     }
@@ -1887,28 +2059,28 @@ fn eval_dust_cy49r1_point(
     let w_prime = 0.14 * clay * clay + 0.17 * clay;
     let excess_w = (soil_moisture.max(0.0) - w_prime).max(0.0);
     let f_wet = if excess_w > 0.0 {
-        (1.0 + ac.dust_clay_moisture_weight * excess_w.powf(0.68)).sqrt()
+        (1.0 + ac.c.dust_clay_moisture_weight * excess_w.powf(0.68)).sqrt()
     } else {
         1.0
     };
-    let zz0m = z0m.clamp(DUST_Z0S_M, 0.5);
-    let f_eff = (1.0 - fast_ln_f64(zz0m / DUST_Z0S_M) / DUST_FEFF_DENOM).clamp(0.001, 1.0);
-    let u_thresh = ac.dust_u_thresh_base * f_wet / f_eff;
+    let zz0m = z0m.clamp(ac.c.dust_z0s_m, 0.5);
+    let f_eff = (1.0 - fast_ln_f64(zz0m / ac.c.dust_z0s_m) / ac.dust_feff_denom).clamp(0.001, 1.0);
+    let u_thresh = ac.c.dust_u_thresh_base * f_wet / f_eff;
     let w_eff = wind_gust.max(0.0);
     if w_eff <= u_thresh {
         return [0.0; 3];
     }
     let flux_total = bare
         * snow_factor
-        * ac.dust_c_saltation
+        * ac.c.dust_c_saltation
         * (rho_air / g)
         * u_star
         * (w_eff - u_thresh)
         * w_eff;
     [
-        flux_total * DUST_BIN_WEIGHTS[0],
-        flux_total * DUST_BIN_WEIGHTS[1],
-        flux_total * DUST_BIN_WEIGHTS[2],
+        flux_total * ac.c.dust_bin_weights[0],
+        flux_total * ac.c.dust_bin_weights[1],
+        flux_total * ac.c.dust_bin_weights[2],
     ]
 }
 
@@ -1970,7 +2142,7 @@ fn eval_dust_tactic_point(
     };
 
     let pwind = wind_gust.max(0.0);
-    let zutmin = (15.0 / (100.0 * TACTIC_DUST_RVONKAR * zfeff)) * (10.0 / z0m).ln();
+    let zutmin = (15.0 / (100.0 * ac.tactic_dust_rvonkar * zfeff)) * (10.0 / z0m).ln();
     let zustar = if pwind >= zutmin {
         let dw = pwind - zutmin;
         100.0 * pwind + 0.3 * dw * dw
@@ -2073,7 +2245,7 @@ pub fn diagnose_dust_emission_potential_batch_with_scheme<T: FullposFloat>(
                         z0m[j].to_f64(),
                         rho_air[j].to_f64(),
                         g,
-                        &ac.c,
+                        &ac,
                     );
                     unsafe {
                         out_ptr.write_at(j, T::from_f64(flx[0]));
@@ -2512,10 +2684,13 @@ pub fn diagnose_aerosol_optics_550nm_batch<T: FullposFloat>(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn rayleigh_532_sigma_cm2() -> f64 {
-    let zwl2cm = LIDAR_WL_532_CM * LIDAR_WL_532_CM;
+fn rayleigh_532_sigma_cm2<A: AerosolConstSource>(ac: A) -> f64 {
+    let wl_cm = ac.lidar_wl_532_cm();
+    let wl_um = ac.lidar_wl_532_um();
+    let rlidelt = ac.lidar_rlidelt();
+    let zwl2cm = wl_cm * wl_cm;
     let zwl4cm = zwl2cm * zwl2cm;
-    let zwn = 1.0 / LIDAR_WL_532_UM;
+    let zwn = 1.0 / wl_um;
     let zwn2 = zwn * zwn;
     let za1 = 130.0 - zwn2;
     let za2 = 38.9 - zwn2;
@@ -2524,8 +2699,8 @@ fn rayleigh_532_sigma_cm2() -> f64 {
     let zan = 1.0 + (8342.13 + za3 + za4) * 1.0e-8;
     let zan2 = zan * zan;
     let nr_ratio = (zan2 - 1.0) / (zan2 + 2.0);
-    let zaa = (24.0 * (RPI * RPI * RPI)) * (nr_ratio * nr_ratio) * (6.0 + 3.0 * LIDAR_RLIDELT)
-        / (6.0 - 7.0 * LIDAR_RLIDELT);
+    let zaa = (24.0 * (RPI * RPI * RPI)) * (nr_ratio * nr_ratio) * (6.0 + 3.0 * rlidelt)
+        / (6.0 - 7.0 * rlidelt);
     zaa / (zwl4cm * LIDAR_RLINS * LIDAR_RLINS)
 }
 
@@ -2684,9 +2859,9 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
         let nlev = self.nlev;
         let ss_fac = resolve_ss_mass_factor(self.ss_rh80_flag, ac);
         let inv_g = 1.0 / tc.g();
-        let sigma_ray = rayleigh_532_sigma_cm2();
+        let sigma_ray = rayleigh_532_sigma_cm2(ac);
         let ray_dp_fac = sigma_ray * RNAVO / (RMD * tc.g()) / 10.0;
-        let wl_ratio_mol = (LIDAR_WL_532_UM / 0.55).powf(-4.09);
+        let wl_ratio_mol = (ac.lidar_wl_532_um() / 0.55).powf(-4.09);
         let mol_bsc_fac = 5.45e-32 * wl_ratio_mol / LIDAR_ZBOLTZ;
 
         for_each_col_tile(ncol, |start, end| {

@@ -20,8 +20,8 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    dispatch_f32_f64, extract_mapping_items, extract_opt_f64, extract_opt_u64, into_pyarray1,
-    into_pyarray_dyn, type_name_str, unknown_key_err, FfiFloat,
+    dispatch_f32_f64, extract_mapping_items, extract_opt_f64, extract_opt_f64_array,
+    extract_opt_u64, into_pyarray1, into_pyarray_dyn, type_name_str, unknown_key_err, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -37,6 +37,7 @@ pub(crate) struct AerosolConstants {
     pub(crate) inner: RustAerosolConstants,
 }
 
+#[inline(never)]
 fn parse_aerosol_constants_mapping(
     py: Python<'_>,
     mapping: &Bound<'_, PyAny>,
@@ -45,29 +46,52 @@ fn parse_aerosol_constants_mapping(
     let mut seen: HashSet<&'static str> = HashSet::with_capacity(AEROSOL_ALL_FIELDS.len());
     let mut inner = RustAerosolConstants::default();
     for (k, v) in items {
-        if k == "om_hydrophobic_rh_idx" {
-            if !seen.insert("om_hydrophobic_rh_idx") {
-                return Err(PyValueError::new_err(format!(
-                    "duplicate AerosolConstants field {k:?}"
-                )));
+        match k.as_str() {
+            "om_hydrophobic_rh_idx" => {
+                if !seen.insert("om_hydrophobic_rh_idx") {
+                    return Err(PyValueError::new_err(format!(
+                        "duplicate AerosolConstants field {k:?}"
+                    )));
+                }
+                if let Some(idx) = extract_opt_u64(Some(&v), "om_hydrophobic_rh_idx")? {
+                    inner.om_hydrophobic_rh_idx = usize::try_from(idx).map_err(|_| {
+                        PyValueError::new_err("om_hydrophobic_rh_idx exceeds usize::MAX")
+                    })?;
+                }
             }
-            if let Some(idx) = extract_opt_u64(Some(&v), "om_hydrophobic_rh_idx")? {
-                inner.om_hydrophobic_rh_idx = usize::try_from(idx).map_err(|_| {
-                    PyValueError::new_err("om_hydrophobic_rh_idx exceeds usize::MAX")
-                })?;
+            "dust_bin_weights" => {
+                if !seen.insert("dust_bin_weights") {
+                    return Err(PyValueError::new_err(format!(
+                        "duplicate AerosolConstants field {k:?}"
+                    )));
+                }
+                if let Some(arr) = extract_opt_f64_array::<3>(Some(&v), "dust_bin_weights")? {
+                    inner.dust_bin_weights = arr;
+                }
             }
-            continue;
-        }
-        let Some((canon, slot)) = aerosol_f64_mut(&mut inner, &k) else {
-            return Err(unknown_key_err("AerosolConstants", &k, AEROSOL_ALL_FIELDS));
-        };
-        if !seen.insert(canon) {
-            return Err(PyValueError::new_err(format!(
-                "duplicate AerosolConstants field {k:?}"
-            )));
-        }
-        if let Some(parsed) = extract_opt_f64(Some(&v), canon)? {
-            *slot = parsed;
+            "grythe_d_um" => {
+                if !seen.insert("grythe_d_um") {
+                    return Err(PyValueError::new_err(format!(
+                        "duplicate AerosolConstants field {k:?}"
+                    )));
+                }
+                if let Some(arr) = extract_opt_f64_array::<3>(Some(&v), "grythe_d_um")? {
+                    inner.grythe_d_um = arr;
+                }
+            }
+            _ => {
+                let Some((canon, slot)) = aerosol_f64_mut(&mut inner, &k) else {
+                    return Err(unknown_key_err("AerosolConstants", &k, AEROSOL_ALL_FIELDS));
+                };
+                if !seen.insert(canon) {
+                    return Err(PyValueError::new_err(format!(
+                        "duplicate AerosolConstants field {k:?}"
+                    )));
+                }
+                if let Some(parsed) = extract_opt_f64(Some(&v), canon)? {
+                    *slot = parsed;
+                }
+            }
         }
     }
     inner.validate().map_err(error_to_py)?;
@@ -91,7 +115,12 @@ fn extract_aerosol_constants(
 macro_rules! define_aerosol_constants_bindings {
     ($($field:ident),+ $(,)?) => {
         const AEROSOL_F64_FIELDS: &[&str] = &[$(stringify!($field)),+];
-        const AEROSOL_ALL_FIELDS: &[&str] = &[$(stringify!($field)),+, "om_hydrophobic_rh_idx"];
+        const AEROSOL_ALL_FIELDS: &[&str] = &[
+            $(stringify!($field)),+,
+            "om_hydrophobic_rh_idx",
+            "dust_bin_weights",
+            "grythe_d_um",
+        ];
 
         fn aerosol_f64_mut<'a>(
             c: &'a mut RustAerosolConstants,
@@ -103,16 +132,19 @@ macro_rules! define_aerosol_constants_bindings {
             }
         }
 
-        fn aerosol_f64_values(c: &RustAerosolConstants) -> Vec<f64> {
-            vec![$(c.$field),+]
+        fn aerosol_f64_values(c: &RustAerosolConstants) -> [f64; AEROSOL_F64_FIELDS.len()] {
+            [$(c.$field),+]
         }
 
+        #[inline(never)]
         fn apply_aerosol_kwargs(
             mut inner: RustAerosolConstants,
-            vals: Vec<(&'static str, Option<&Bound<'_, PyAny>>)>,
+            vals: &[Option<&Bound<'_, PyAny>>],
             om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
+            dust_bin_weights: Option<&Bound<'_, PyAny>>,
+            grythe_d_um: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<AerosolConstants> {
-            for (name, opt) in vals {
+            for (&name, opt) in AEROSOL_F64_FIELDS.iter().zip(vals.iter().copied()) {
                 if let Some(v) = extract_opt_f64(opt, name)? {
                     let (_, slot) = aerosol_f64_mut(&mut inner, name).expect("valid field");
                     *slot = v;
@@ -121,6 +153,12 @@ macro_rules! define_aerosol_constants_bindings {
             if let Some(idx) = extract_opt_u64(om_hydrophobic_rh_idx, "om_hydrophobic_rh_idx")? {
                 inner.om_hydrophobic_rh_idx = usize::try_from(idx)
                     .map_err(|_| PyValueError::new_err("om_hydrophobic_rh_idx exceeds usize::MAX"))?;
+            }
+            if let Some(arr) = extract_opt_f64_array::<3>(dust_bin_weights, "dust_bin_weights")? {
+                inner.dust_bin_weights = arr;
+            }
+            if let Some(arr) = extract_opt_f64_array::<3>(grythe_d_um, "grythe_d_um")? {
+                inner.grythe_d_um = arr;
             }
             inner.validate().map_err(error_to_py)?;
             Ok(AerosolConstants { inner })
@@ -136,16 +174,20 @@ macro_rules! define_aerosol_constants_bindings {
             )+
 
             #[new]
-            #[pyo3(signature = (*, $($field = None),+, om_hydrophobic_rh_idx = None))]
+            #[pyo3(signature = (*, $($field = None),+, om_hydrophobic_rh_idx = None, dust_bin_weights = None, grythe_d_um = None))]
             #[allow(clippy::too_many_arguments)]
             fn new(
                 $($field: Option<&Bound<'_, PyAny>>),+,
                 om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
+                dust_bin_weights: Option<&Bound<'_, PyAny>>,
+                grythe_d_um: Option<&Bound<'_, PyAny>>,
             ) -> PyResult<Self> {
                 apply_aerosol_kwargs(
                     RustAerosolConstants::default(),
-                    vec![$((stringify!($field), $field)),+],
+                    &[$($field),+],
                     om_hydrophobic_rh_idx,
+                    dust_bin_weights,
+                    grythe_d_um,
                 )
             }
 
@@ -165,6 +207,16 @@ macro_rules! define_aerosol_constants_bindings {
             }
 
             #[getter]
+            fn dust_bin_weights<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                PyTuple::new(py, self.inner.dust_bin_weights)
+            }
+
+            #[getter]
+            fn grythe_d_um<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                PyTuple::new(py, self.inner.grythe_d_um)
+            }
+
+            #[getter]
             fn is_default(&self) -> bool {
                 self.inner.is_default()
             }
@@ -178,6 +230,8 @@ macro_rules! define_aerosol_constants_bindings {
                     d.set_item(name, val)?;
                 }
                 d.set_item("om_hydrophobic_rh_idx", self.inner.om_hydrophobic_rh_idx)?;
+                d.set_item("dust_bin_weights", PyTuple::new(py, self.inner.dust_bin_weights)?)?;
+                d.set_item("grythe_d_um", PyTuple::new(py, self.inner.grythe_d_um)?)?;
                 Ok(d)
             }
 
@@ -196,20 +250,30 @@ macro_rules! define_aerosol_constants_bindings {
                 if self.inner.om_hydrophobic_rh_idx != def.om_hydrophobic_rh_idx {
                     d.set_item("om_hydrophobic_rh_idx", self.inner.om_hydrophobic_rh_idx)?;
                 }
+                if self.inner.dust_bin_weights != def.dust_bin_weights {
+                    d.set_item("dust_bin_weights", PyTuple::new(py, self.inner.dust_bin_weights)?)?;
+                }
+                if self.inner.grythe_d_um != def.grythe_d_um {
+                    d.set_item("grythe_d_um", PyTuple::new(py, self.inner.grythe_d_um)?)?;
+                }
                 Ok(d)
             }
 
-            #[pyo3(signature = (*, $($field = None),+, om_hydrophobic_rh_idx = None))]
+            #[pyo3(signature = (*, $($field = None),+, om_hydrophobic_rh_idx = None, dust_bin_weights = None, grythe_d_um = None))]
             #[allow(clippy::too_many_arguments)]
             fn replace(
                 &self,
                 $($field: Option<&Bound<'_, PyAny>>),+,
                 om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
+                dust_bin_weights: Option<&Bound<'_, PyAny>>,
+                grythe_d_um: Option<&Bound<'_, PyAny>>,
             ) -> PyResult<Self> {
                 apply_aerosol_kwargs(
                     self.inner,
-                    vec![$((stringify!($field), $field)),+],
+                    &[$($field),+],
                     om_hydrophobic_rh_idx,
+                    dust_bin_weights,
+                    grythe_d_um,
                 )
             }
 
@@ -233,6 +297,12 @@ macro_rules! define_aerosol_constants_bindings {
                         "om_hydrophobic_rh_idx={}",
                         self.inner.om_hydrophobic_rh_idx
                     ));
+                }
+                if self.inner.dust_bin_weights != def.dust_bin_weights {
+                    parts.push(format!("dust_bin_weights={:?}", self.inner.dust_bin_weights));
+                }
+                if self.inner.grythe_d_um != def.grythe_d_um {
+                    parts.push(format!("grythe_d_um={:?}", self.inner.grythe_d_um));
                 }
                 format!("AerosolConstants({})", parts.join(", "))
             }
@@ -304,6 +374,10 @@ define_aerosol_constants_bindings!(
     dust_tactic_rwsat,
     dust_tactic_lsm_min,
     dust_tactic_bare_min,
+    tactic_dust_rvonkar,
+    dust_z0s_m,
+    lidar_wl_532_m,
+    lidar_rlidelt,
 );
 
 /// CAMS CY49R1 550 nm hygroscopic aerosol mass-extinction model.

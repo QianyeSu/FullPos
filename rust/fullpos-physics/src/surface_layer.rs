@@ -85,6 +85,9 @@ const DEFAULT_OCEAN_CSA: f64 = 6.0;
 const DEFAULT_OCEAN_CRA: f64 = 0.23;
 const DEFAULT_OCEAN_DZC: f64 = 3.0;
 const DEFAULT_OCEAN_NU_PROFILE: f64 = 0.3;
+const DEFAULT_LOUIS_B: f64 = 5.0;
+const DEFAULT_LOUIS_C: f64 = 5.0;
+const DEFAULT_LOUIS_D: f64 = 5.0;
 
 const DEFAULT_ZROADRW: f64 = DEFAULT_OCEAN_RHO_A / DEFAULT_OCEAN_RHO_W;
 const DEFAULT_ZROC: f64 = DEFAULT_OCEAN_RHO_W * DEFAULT_OCEAN_CP_W;
@@ -178,6 +181,12 @@ pub struct SurfaceLayerConstants {
     pub ocean_dzc: f64,
     /// Zeng warm-layer profile exponent `\nu` (`VOSKIN::ZAN`, default `0.3`).
     pub ocean_nu_profile: f64,
+    /// Louis (1979) / Geleyn (1988) `ACHMT` stability constant `b` (`5.0`).
+    pub louis_b: f64,
+    /// Louis (1979) / Geleyn (1988) `ACHMT` stability constant `c` (`5.0`).
+    pub louis_c: f64,
+    /// Louis (1979) / Geleyn (1988) `ACHMT` stability constant `d` (`5.0`).
+    pub louis_d: f64,
 }
 
 const DEFAULT_SURFACE_CONSTANTS: SurfaceLayerConstants = SurfaceLayerConstants {
@@ -211,6 +220,9 @@ const DEFAULT_SURFACE_CONSTANTS: SurfaceLayerConstants = SurfaceLayerConstants {
     ocean_cra: DEFAULT_OCEAN_CRA,
     ocean_dzc: DEFAULT_OCEAN_DZC,
     ocean_nu_profile: DEFAULT_OCEAN_NU_PROFILE,
+    louis_b: DEFAULT_LOUIS_B,
+    louis_c: DEFAULT_LOUIS_C,
+    louis_d: DEFAULT_LOUIS_D,
 };
 
 impl Default for SurfaceLayerConstants {
@@ -261,6 +273,9 @@ impl SurfaceLayerConstants {
             ("rchetb", self.rchetb),
             ("zcdfc", self.zcdfc),
             ("knmi_zscale", self.knmi_zscale),
+            ("louis_b", self.louis_b),
+            ("louis_c", self.louis_c),
+            ("louis_d", self.louis_d),
         ] {
             if !val.is_finite() || val < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(

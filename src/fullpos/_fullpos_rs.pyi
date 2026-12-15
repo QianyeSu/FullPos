@@ -622,6 +622,9 @@ def correct_surface_orography(
     water_only: bool = False,
     clip_humidity: bool = True,
     rh_percent: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
 ) -> dict[str, Any]: ...
 def clip_physical_field(
     values: Any,
@@ -665,6 +668,9 @@ def diagnose_surface_achmt(
     default_z_low: float = 10.0,
     default_p_surf: float = 101325.0,
     water_only: bool = False,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
 ) -> dict[str, Any]: ...
 def diagnose_sim_ref_max(
     reflectivity: Any,
@@ -1480,6 +1486,7 @@ class MoistThermoConstants:
     def __new__(
         cls,
         *,
+        es_triple_point: float | None = None,
         r3les: float | None = None,
         r3ies: float | None = None,
         r4les: float | None = None,
@@ -1492,6 +1499,8 @@ class MoistThermoConstants:
     ) -> MoistThermoConstants: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, float]) -> MoistThermoConstants: ...
+    @property
+    def es_triple_point(self) -> float: ...
     @property
     def r3les(self) -> float: ...
     @property
@@ -1517,6 +1526,7 @@ class MoistThermoConstants:
     def replace(
         self,
         *,
+        es_triple_point: float | None = None,
         r3les: float | None = None,
         r3ies: float | None = None,
         r4les: float | None = None,
@@ -1565,6 +1575,9 @@ class SurfaceLayerConstants:
         ocean_cra: float | None = None,
         ocean_dzc: float | None = None,
         ocean_nu_profile: float | None = None,
+        louis_b: float | None = None,
+        louis_c: float | None = None,
+        louis_d: float | None = None,
     ) -> SurfaceLayerConstants: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, float]) -> SurfaceLayerConstants: ...
@@ -1629,6 +1642,12 @@ class SurfaceLayerConstants:
     @property
     def ocean_nu_profile(self) -> float: ...
     @property
+    def louis_b(self) -> float: ...
+    @property
+    def louis_c(self) -> float: ...
+    @property
+    def louis_d(self) -> float: ...
+    @property
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
@@ -1665,6 +1684,9 @@ class SurfaceLayerConstants:
         ocean_cra: float | None = None,
         ocean_dzc: float | None = None,
         ocean_nu_profile: float | None = None,
+        louis_b: float | None = None,
+        louis_c: float | None = None,
+        louis_d: float | None = None,
     ) -> SurfaceLayerConstants: ...
     def __repr__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
@@ -1843,6 +1865,7 @@ class PblConstants:
         tofd_iz_m: float | None = None,
         tofd_in: float | None = None,
         tofd_zmax_m: float | None = None,
+        tofd_zfact2: float | None = None,
         duct_c1: float | None = None,
         duct_c2: float | None = None,
         duct_earth_curvature: float | None = None,
@@ -1851,6 +1874,8 @@ class PblConstants:
         edr_c1: float | None = None,
         edr_c2: float | None = None,
         edr_c_eps: float | None = None,
+        diag_turb_diss_exp: float | None = None,
+        diag_turb_cgwd_exp: float | None = None,
         edr_cat_scale: float | None = None,
         edr_ellrod_scale: float | None = None,
         edr_ev_ellrod: float | None = None,
@@ -1865,9 +1890,11 @@ class PblConstants:
         edr_sd_turb: float | None = None,
         edr_orog_max_m: float | None = None,
         edr_orog_std_min_m: float | None = None,
+        edr_zea: Sequence[float] | None = None,
+        edr_zb: Sequence[float] | None = None,
     ) -> PblConstants: ...
     @classmethod
-    def from_mapping(cls, mapping: Mapping[str, float]) -> PblConstants: ...
+    def from_mapping(cls, mapping: Mapping[str, float | Sequence[float]]) -> PblConstants: ...
     @property
     def ri_crit(self) -> float: ...
     @property
@@ -1921,6 +1948,8 @@ class PblConstants:
     @property
     def tofd_zmax_m(self) -> float: ...
     @property
+    def tofd_zfact2(self) -> float: ...
+    @property
     def duct_c1(self) -> float: ...
     @property
     def duct_c2(self) -> float: ...
@@ -1936,6 +1965,10 @@ class PblConstants:
     def edr_c2(self) -> float: ...
     @property
     def edr_c_eps(self) -> float: ...
+    @property
+    def diag_turb_diss_exp(self) -> float: ...
+    @property
+    def diag_turb_cgwd_exp(self) -> float: ...
     @property
     def edr_cat_scale(self) -> float: ...
     @property
@@ -1965,13 +1998,17 @@ class PblConstants:
     @property
     def edr_orog_std_min_m(self) -> float: ...
     @property
+    def edr_zea(self) -> tuple[float, float, float, float, float]: ...
+    @property
+    def edr_zb(self) -> tuple[float, float, float, float, float]: ...
+    @property
     def is_default(self) -> bool: ...
-    def to_dict(self) -> dict[str, float]: ...
-    def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> PblConstants: ...
+    def to_dict(self) -> dict[str, float | tuple[float, ...]]: ...
+    def overrides(self) -> dict[str, float | tuple[float, ...]]: ...
+    def replace(self, **kwargs: float | Sequence[float] | None) -> PblConstants: ...
     def __repr__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
-    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float | tuple[float, ...]]]]: ...
 
 class StreamingPblHeightAccumulator:
     def __init__(
@@ -1982,7 +2019,7 @@ class StreamingPblHeightAccumulator:
         khfl: Any | None = None,
         kqfl: Any | None = None,
         constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-        pbl_constants: PblConstants | Mapping[str, float] | None = None,
+        pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
         dtype: Any | None = None,
     ) -> None: ...
     @property
@@ -2009,7 +2046,7 @@ class StreamingInversionAccumulator:
         lcl: Any | None = None,
         constants: ThermodynamicConstants | Mapping[str, float] | None = None,
         moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
-        pbl_constants: PblConstants | Mapping[str, float] | None = None,
+        pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
         dtype: Any | None = None,
     ) -> None: ...
     @property
@@ -2032,7 +2069,7 @@ class StreamingDuctingAccumulator:
         ncol: int,
         *,
         constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-        pbl_constants: PblConstants | Mapping[str, float] | None = None,
+        pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
         dtype: Any | None = None,
     ) -> None: ...
     @property
@@ -2058,7 +2095,7 @@ def physics_diagnose_pbl_height(
     khfl: Any | None = None,
     kqfl: Any | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_diagnose_eis(
     t_sfc: Any,
@@ -2072,7 +2109,7 @@ def physics_diagnose_eis(
     lcl: Any | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
-    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_diagnose_inversion_strength(
     t: Any,
@@ -2085,7 +2122,7 @@ def physics_diagnose_inversion_strength(
     lcl: Any | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
-    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_diagnose_convective_velocity_scale(
     khfl: Any,
@@ -2095,7 +2132,7 @@ def physics_diagnose_convective_velocity_scale(
     blh: Any,
     *,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_diagnose_layer_richardson(
     u: Any,
@@ -2105,7 +2142,7 @@ def physics_diagnose_layer_richardson(
     geom: Any,
     *,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
 ) -> NDArray[Any]: ...
 def physics_diagnose_turbulence_edr(
     u: Any,
@@ -2124,7 +2161,7 @@ def physics_diagnose_turbulence_edr(
     tend_t: Any | None = None,
     paph: Any | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_diagnose_cat_ellrod(
     u: Any,
@@ -2145,7 +2182,7 @@ def physics_diagnose_cat_ellrod(
     orog_std: Any | None = None,
     uv_low: Any | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_diagnose_refractivity_ducting(
     t: Any,
@@ -2155,7 +2192,7 @@ def physics_diagnose_refractivity_ducting(
     *,
     return_refractivity: bool = False,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_diagnose_tofd(
     u: Any,
@@ -2164,7 +2201,7 @@ def physics_diagnose_tofd(
     sigflt: Any,
     *,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    pbl_constants: PblConstants | Mapping[str, float] | None = None,
+    pbl_constants: PblConstants | Mapping[str, float | Sequence[float]] | None = None,
 ) -> NDArray[Any]: ...
 
 # --- physics_clouds_fog.rs & physics_aerosol.rs ---
@@ -2177,13 +2214,23 @@ class CloudFogConstants:
         repsec: float | None = None,
         repclc: float | None = None,
         rdecorr_cf_km: float | None = None,
+        decolat1_intercept_km: float | None = None,
+        decolat1_slope_km_deg: float | None = None,
+        rcadecor_km: float | None = None,
+        rcbdecor_km: float | None = None,
         rbase0_m: float | None = None,
         cbase_cc_min: float | None = None,
         cbase_cwc_min: float | None = None,
         ceiling_cc_min: float | None = None,
         twetb_p_min_pa: float | None = None,
         precip_min_flux: float | None = None,
+        ztw1: float | None = None,
+        ztw2: float | None = None,
+        ztw3: float | None = None,
+        ztw4: float | None = None,
+        ztw5: float | None = None,
         contrast_threshold: float | None = None,
+        zlogneta: float | None = None,
         rayleigh_vis_max_m: float | None = None,
         obsfit_nd_liq_cm3: float | None = None,
         obsfit_gultepe_scale: float | None = None,
@@ -2201,6 +2248,10 @@ class CloudFogConstants:
         ifsrad_rsaswb: float | None = None,
         ifsrad_rsfua0: float | None = None,
         ifsrad_rsfua1: float | None = None,
+        ifsrad_k_liq: float | None = None,
+        ifsrad_k_ice: float | None = None,
+        ifsrad_k_rain: float | None = None,
+        ifsrad_k_snow: float | None = None,
         dense_fog_vis_m: float | None = None,
         fog_vis_m: float | None = None,
         mist_vis_m: float | None = None,
@@ -2225,6 +2276,14 @@ class CloudFogConstants:
     @property
     def rdecorr_cf_km(self) -> float: ...
     @property
+    def decolat1_intercept_km(self) -> float: ...
+    @property
+    def decolat1_slope_km_deg(self) -> float: ...
+    @property
+    def rcadecor_km(self) -> float: ...
+    @property
+    def rcbdecor_km(self) -> float: ...
+    @property
     def rbase0_m(self) -> float: ...
     @property
     def cbase_cc_min(self) -> float: ...
@@ -2237,7 +2296,19 @@ class CloudFogConstants:
     @property
     def precip_min_flux(self) -> float: ...
     @property
+    def ztw1(self) -> float: ...
+    @property
+    def ztw2(self) -> float: ...
+    @property
+    def ztw3(self) -> float: ...
+    @property
+    def ztw4(self) -> float: ...
+    @property
+    def ztw5(self) -> float: ...
+    @property
     def contrast_threshold(self) -> float: ...
+    @property
+    def zlogneta(self) -> float: ...
     @property
     def rayleigh_vis_max_m(self) -> float: ...
     @property
@@ -2272,6 +2343,14 @@ class CloudFogConstants:
     def ifsrad_rsfua0(self) -> float: ...
     @property
     def ifsrad_rsfua1(self) -> float: ...
+    @property
+    def ifsrad_k_liq(self) -> float: ...
+    @property
+    def ifsrad_k_ice(self) -> float: ...
+    @property
+    def ifsrad_k_rain(self) -> float: ...
+    @property
+    def ifsrad_k_snow(self) -> float: ...
     @property
     def dense_fog_vis_m(self) -> float: ...
     @property
@@ -2455,9 +2534,15 @@ class AerosolConstants:
         dust_tactic_rwsat: float | None = None,
         dust_tactic_lsm_min: float | None = None,
         dust_tactic_bare_min: float | None = None,
+        tactic_dust_rvonkar: float | None = None,
+        dust_z0s_m: float | None = None,
+        lidar_wl_532_m: float | None = None,
+        lidar_rlidelt: float | None = None,
+        dust_bin_weights: Sequence[float] | None = None,
+        grythe_d_um: Sequence[float] | None = None,
     ) -> AerosolConstants: ...
     @classmethod
-    def from_mapping(cls, mapping: Mapping[str, float | int]) -> AerosolConstants: ...
+    def from_mapping(cls, mapping: Mapping[str, float | int | Sequence[float]]) -> AerosolConstants: ...
     @property
     def rssflx_bin1(self) -> float: ...
     @property
@@ -2547,13 +2632,25 @@ class AerosolConstants:
     @property
     def dust_tactic_bare_min(self) -> float: ...
     @property
+    def tactic_dust_rvonkar(self) -> float: ...
+    @property
+    def dust_z0s_m(self) -> float: ...
+    @property
+    def lidar_wl_532_m(self) -> float: ...
+    @property
+    def lidar_rlidelt(self) -> float: ...
+    @property
+    def dust_bin_weights(self) -> tuple[float, float, float]: ...
+    @property
+    def grythe_d_um(self) -> tuple[float, float, float]: ...
+    @property
     def is_default(self) -> bool: ...
-    def to_dict(self) -> dict[str, float | int]: ...
-    def overrides(self) -> dict[str, float | int]: ...
-    def replace(self, **kwargs: float | int | None) -> AerosolConstants: ...
+    def to_dict(self) -> dict[str, float | int | tuple[float, ...]]: ...
+    def overrides(self) -> dict[str, float | int | tuple[float, ...]]: ...
+    def replace(self, **kwargs: float | int | Sequence[float] | None) -> AerosolConstants: ...
     def __repr__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
-    def __reduce__(self) -> tuple[Any, tuple[dict[str, float | int]]]: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float | int | tuple[float, ...]]]]: ...
 
 class CamsHygroscopicExtinction:
     def __new__(
@@ -2561,14 +2658,14 @@ class CamsHygroscopicExtinction:
         *,
         species_fractions: Sequence[float] | None = None,
         ss_rh80_flag: bool = True,
-        aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+        aerosol_constants: AerosolConstants | Mapping[str, float | int | Sequence[float]] | None = None,
     ) -> CamsHygroscopicExtinction: ...
     @classmethod
     def cams_tropospheric_mix(
         cls,
         *,
         ss_rh80_flag: bool = True,
-        aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+        aerosol_constants: AerosolConstants | Mapping[str, float | int | Sequence[float]] | None = None,
     ) -> CamsHygroscopicExtinction: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any]) -> CamsHygroscopicExtinction: ...
@@ -2800,7 +2897,7 @@ def physics_diagnose_sea_salt_emission(
     *,
     scheme: str | int | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+    aerosol_constants: AerosolConstants | Mapping[str, float | int | Sequence[float]] | None = None,
 ) -> NDArray[Any]: ...
 def physics_diagnose_dust_emission_potential(
     u_star: Any,
@@ -2816,7 +2913,7 @@ def physics_diagnose_dust_emission_potential(
     lsm: Any = None,
     scheme: str | int | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+    aerosol_constants: AerosolConstants | Mapping[str, float | int | Sequence[float]] | None = None,
 ) -> NDArray[Any]: ...
 def physics_diagnose_aerosol_optics_550nm(
     p: Any,
@@ -2838,7 +2935,7 @@ def physics_diagnose_aerosol_optics_550nm(
     ss_rh80_flag: bool = True,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
-    aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+    aerosol_constants: AerosolConstants | Mapping[str, float | int | Sequence[float]] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_diagnose_aerosol_lidar_532nm(
     p: Any,
@@ -2860,7 +2957,7 @@ def physics_diagnose_aerosol_lidar_532nm(
     *,
     ss_rh80_flag: bool = True,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    aerosol_constants: AerosolConstants | Mapping[str, float | int] | None = None,
+    aerosol_constants: AerosolConstants | Mapping[str, float | int | Sequence[float]] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- physics_convection.rs ---
@@ -2939,6 +3036,8 @@ class ConvectionConstants:
         ligh_flash_energy_j: float | None = None,
         ligh_no_per_j: float | None = None,
         ligh_no_molar_mass_kg: float | None = None,
+        glaciated_rticecu_offset: float | None = None,
+        unglaciated_rticecu_offset: float | None = None,
         lmfpen: bool | None = None,
         lmfscv: bool | None = None,
         lmfmid: bool | None = None,
@@ -3094,6 +3193,10 @@ class ConvectionConstants:
     def ligh_no_per_j(self) -> float: ...
     @property
     def ligh_no_molar_mass_kg(self) -> float: ...
+    @property
+    def glaciated_rticecu_offset(self) -> float: ...
+    @property
+    def unglaciated_rticecu_offset(self) -> float: ...
     @property
     def lmfpen(self) -> bool: ...
     @property
@@ -3524,6 +3627,18 @@ class GravityWaveConstants:
         gtsec: float | None = None,
         grfplm: float | None = None,
         gtenlim: float | None = None,
+        sso_active_hstd_min_m: float | None = None,
+        breaking_nu_crit: float | None = None,
+        sugwd_zpr_pa: float | None = None,
+        sugwd_zsigt: float | None = None,
+        sugwd_zplim_high_res_pa: float | None = None,
+        sugwd_zplim_low_res_pa: float | None = None,
+        zcimax: float | None = None,
+        zcimin_operational: float | None = None,
+        zcimin_simplified: float | None = None,
+        zgam: float | None = None,
+        zdxa: float | None = None,
+        zdxb: float | None = None,
         rlpdrag: float | None = None,
         gfluxlaun: float | None = None,
         gfluxlaun2: float | None = None,
@@ -3575,6 +3690,30 @@ class GravityWaveConstants:
     def grfplm(self) -> float: ...
     @property
     def gtenlim(self) -> float: ...
+    @property
+    def sso_active_hstd_min_m(self) -> float: ...
+    @property
+    def breaking_nu_crit(self) -> float: ...
+    @property
+    def sugwd_zpr_pa(self) -> float: ...
+    @property
+    def sugwd_zsigt(self) -> float: ...
+    @property
+    def sugwd_zplim_high_res_pa(self) -> float: ...
+    @property
+    def sugwd_zplim_low_res_pa(self) -> float: ...
+    @property
+    def zcimax(self) -> float: ...
+    @property
+    def zcimin_operational(self) -> float: ...
+    @property
+    def zcimin_simplified(self) -> float: ...
+    @property
+    def zgam(self) -> float: ...
+    @property
+    def zdxa(self) -> float: ...
+    @property
+    def zdxb(self) -> float: ...
     @property
     def rlpdrag(self) -> float: ...
     @property

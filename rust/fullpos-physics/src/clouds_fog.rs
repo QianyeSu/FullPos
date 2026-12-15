@@ -161,6 +161,14 @@ pub struct CloudFogConstants {
     pub repclc: f64,
     /// Constant cloud-edge decorrelation length `RDECORR_CF` [km] (`2.0`).
     pub rdecorr_cf_km: f64,
+    /// Linear-latitude decorrelation intercept (`NDECOLAT = 1`) [km] (`2.899`).
+    pub decolat1_intercept_km: f64,
+    /// Linear-latitude decorrelation slope (`NDECOLAT = 1`) [km deg-1] (`0.02759`).
+    pub decolat1_slope_km_deg: f64,
+    /// Cosine-squared decorrelation minimum (`NDECOLAT = 2`, `RCADECOR`) [km] (`0.75`).
+    pub rcadecor_km: f64,
+    /// Cosine-squared decorrelation amplitude (`NDECOLAT = 2`, `RCBDECOR`) [km] (`2.149`).
+    pub rcbdecor_km: f64,
 
     // --- Cloud base / levels / precip (`diag_clouds.F90` / `sucumf.F90`) ---
     /// Cloud base height missing/limit sentinel `RBASE0` [m] (`25000.0`).
@@ -175,10 +183,22 @@ pub struct CloudFogConstants {
     pub twetb_p_min_pa: f64,
     /// Minimum surface precipitation flux for WMO precip-type diagnosis [kg m-2 s-1] (`1.0e-10`).
     pub precip_min_flux: f64,
+    /// Wet-bulb temperature polynomial fit constant `ZTW1` (`1329.31`).
+    pub ztw1: f64,
+    /// Wet-bulb temperature polynomial fit pressure slope `ZTW2` (`0.0074615`).
+    pub ztw2: f64,
+    /// Wet-bulb temperature polynomial fit pressure offset `ZTW3` [Pa] (`0.85e5`).
+    pub ztw3: f64,
+    /// Wet-bulb temperature polynomial fit temperature slope `ZTW4` (`40.637`).
+    pub ztw4: f64,
+    /// Wet-bulb temperature polynomial fit temperature offset `ZTW5` [K] (`275.0`).
+    pub ztw5: f64,
 
     // --- Visibility (`radvis.F90` + `susrtcop.F90` `JSW=10`) ---
     /// Liminal visual contrast threshold `\eta` [1] (`0.02`).
     pub contrast_threshold: f64,
+    /// Log contrast threshold `-ln(\eta)` (`radvis.F90::ZLOGNETA`, default `3.912023`).
+    pub zlogneta: f64,
     /// Clean-air Rayleigh maximum visibility [m] (`1.0e5`).
     pub rayleigh_vis_max_m: f64,
     /// Gultepe (2006) cloud liquid droplet number concentration `ZND_LIQ` [cm-3] (`50.0`).
@@ -213,6 +233,14 @@ pub struct CloudFogConstants {
     pub ifsrad_rsfua0: f64,
     /// Fu (1996) `RSFUA1(10)` (`2.52061`).
     pub ifsrad_rsfua1: f64,
+    /// `IFSRAD` liquid mass extinction coefficient [m-1 / (g m-3)].
+    pub ifsrad_k_liq: f64,
+    /// `IFSRAD` ice mass extinction coefficient [m-1 / (g m-3)].
+    pub ifsrad_k_ice: f64,
+    /// `IFSRAD` rain mass extinction coefficient [m-1 / (g m-3)].
+    pub ifsrad_k_rain: f64,
+    /// `IFSRAD` snow mass extinction coefficient [m-1 / (g m-3)].
+    pub ifsrad_k_snow: f64,
 
     // --- 4-Layer Sea-Fog Thresholds ---
     /// Dense fog visibility threshold [m] (`200.0`).
@@ -243,13 +271,23 @@ const DEFAULT_CLOUD_FOG_CONSTANTS: CloudFogConstants = CloudFogConstants {
     repsec: 1.0e-12,
     repclc: 1.0e-12,
     rdecorr_cf_km: 2.0,
+    decolat1_intercept_km: DECOLAT1_INTERCEPT_KM,
+    decolat1_slope_km_deg: DECOLAT1_SLOPE_KM_DEG,
+    rcadecor_km: RCADECOR_KM,
+    rcbdecor_km: RCBDECOR_KM,
     rbase0_m: 25_000.0,
     cbase_cc_min: 0.01,
     cbase_cwc_min: 1.0e-6,
     ceiling_cc_min: 0.5,
     twetb_p_min_pa: 6000.0,
     precip_min_flux: 1.0e-10,
+    ztw1: ZTW1,
+    ztw2: ZTW2,
+    ztw3: ZTW3,
+    ztw4: ZTW4,
+    ztw5: ZTW5,
     contrast_threshold: 0.02,
+    zlogneta: DEFAULT_ZLOGNETA,
     rayleigh_vis_max_m: 1.0e5,
     obsfit_nd_liq_cm3: 50.0,
     obsfit_gultepe_scale: 1002.0,
@@ -267,6 +305,10 @@ const DEFAULT_CLOUD_FOG_CONSTANTS: CloudFogConstants = CloudFogConstants {
     ifsrad_rsaswb: 1.320,
     ifsrad_rsfua0: -9.45458e-5,
     ifsrad_rsfua1: 2.52061,
+    ifsrad_k_liq: DEFAULT_IFSRAD_K_LIQ,
+    ifsrad_k_ice: DEFAULT_IFSRAD_K_ICE,
+    ifsrad_k_rain: DEFAULT_IFSRAD_K_RAIN,
+    ifsrad_k_snow: DEFAULT_IFSRAD_K_SNOW,
     dense_fog_vis_m: 200.0,
     fog_vis_m: 1000.0,
     mist_vis_m: 10000.0,
@@ -313,16 +355,19 @@ impl CloudFogConstants {
             };
         }
         check_cf!(
-            pos: retahb, retamb, repsec, repclc, rdecorr_cf_km, rbase0_m, twetb_p_min_pa,
-            contrast_threshold, rayleigh_vis_max_m, obsfit_nd_liq_cm3, obsfit_gultepe_scale,
-            obsfit_gultepe_exp, obsfit_snow_exp, obsfit_rain_exp, ifsrad_re_liq_um,
-            ifsrad_de_ice_um, ifsrad_re_rain_um, ifsrad_de_snow_um, dense_fog_vis_m,
-            fog_vis_m, mist_vis_m, fog_top_max_z_m, fog_t_td_max_k, lifted_stratus_max_base_m
+            pos: retahb, retamb, repsec, repclc, rdecorr_cf_km, decolat1_intercept_km,
+            rcadecor_km, rbase0_m, twetb_p_min_pa, ztw1, ztw3, ztw5,
+            contrast_threshold, zlogneta, rayleigh_vis_max_m, obsfit_nd_liq_cm3,
+            obsfit_gultepe_scale, obsfit_gultepe_exp, obsfit_snow_exp, obsfit_rain_exp,
+            ifsrad_re_liq_um, ifsrad_de_ice_um, ifsrad_re_rain_um, ifsrad_de_snow_um,
+            ifsrad_k_liq, ifsrad_k_ice, ifsrad_k_rain, ifsrad_k_snow,
+            dense_fog_vis_m, fog_vis_m, mist_vis_m, fog_top_max_z_m, fog_t_td_max_k,
+            lifted_stratus_max_base_m
         );
         check_cf!(
-            nonneg: cbase_cc_min, cbase_cwc_min, ceiling_cc_min, precip_min_flux,
-            obsfit_ice_coeff, obsfit_snow_coeff, obsfit_rain_coeff,
-            fog_ql_min_kg_kg, fog_cc_min, fog_rh_min
+            nonneg: decolat1_slope_km_deg, rcbdecor_km, cbase_cc_min, cbase_cwc_min,
+            ceiling_cc_min, precip_min_flux, ztw2, ztw4, obsfit_ice_coeff,
+            obsfit_snow_coeff, obsfit_rain_coeff, fog_ql_min_kg_kg, fog_cc_min, fog_rh_min
         );
         check_cf!(fin: ifsrad_rsaswa, ifsrad_rsaswb, ifsrad_rsfua0, ifsrad_rsfua1, fog_sst_inversion_k);
         if self.retahb >= self.retamb || self.retamb > 1.0 {
@@ -384,20 +429,42 @@ impl ResolvedCloudFogConstants {
     /// Validate `c` and precompute visibility optical coefficients.
     pub fn new(c: CloudFogConstants) -> Result<Self> {
         c.validate()?;
-        let zlogneta = if c.contrast_threshold == 0.02 {
-            DEFAULT_ZLOGNETA
-        } else {
+        let zlogneta = if c.zlogneta != DEFAULT_ZLOGNETA {
+            c.zlogneta
+        } else if c.contrast_threshold != 0.02 {
             -fast_ln_f64(c.contrast_threshold)
+        } else {
+            DEFAULT_ZLOGNETA
+        };
+        let ifsrad_k_liq = if c.ifsrad_k_liq != DEFAULT_IFSRAD_K_LIQ {
+            c.ifsrad_k_liq
+        } else {
+            c.ifsrad_rsaswa + c.ifsrad_rsaswb / c.ifsrad_re_liq_um
+        };
+        let ifsrad_k_ice = if c.ifsrad_k_ice != DEFAULT_IFSRAD_K_ICE {
+            c.ifsrad_k_ice
+        } else {
+            c.ifsrad_rsfua0 + c.ifsrad_rsfua1 / c.ifsrad_de_ice_um
+        };
+        let ifsrad_k_rain = if c.ifsrad_k_rain != DEFAULT_IFSRAD_K_RAIN {
+            c.ifsrad_k_rain
+        } else {
+            c.ifsrad_rsaswa + c.ifsrad_rsaswb / c.ifsrad_re_rain_um
+        };
+        let ifsrad_k_snow = if c.ifsrad_k_snow != DEFAULT_IFSRAD_K_SNOW {
+            c.ifsrad_k_snow
+        } else {
+            c.ifsrad_rsfua0 + c.ifsrad_rsfua1 / c.ifsrad_de_snow_um
         };
         Ok(Self {
             c,
             zlogneta,
             zrayext: zlogneta / c.rayleigh_vis_max_m,
             obsfit_liq_prefactor: zlogneta / c.obsfit_gultepe_scale,
-            ifsrad_k_liq: c.ifsrad_rsaswa + c.ifsrad_rsaswb / c.ifsrad_re_liq_um,
-            ifsrad_k_ice: c.ifsrad_rsfua0 + c.ifsrad_rsfua1 / c.ifsrad_de_ice_um,
-            ifsrad_k_rain: c.ifsrad_rsaswa + c.ifsrad_rsaswb / c.ifsrad_re_rain_um,
-            ifsrad_k_snow: c.ifsrad_rsfua0 + c.ifsrad_rsfua1 / c.ifsrad_de_snow_um,
+            ifsrad_k_liq,
+            ifsrad_k_ice,
+            ifsrad_k_rain,
+            ifsrad_k_snow,
         })
     }
 }
@@ -464,12 +531,21 @@ define_cloud_fog_const_source!(
         repsec,
         repclc,
         rdecorr_cf_km,
+        decolat1_intercept_km,
+        decolat1_slope_km_deg,
+        rcadecor_km,
+        rcbdecor_km,
         rbase0_m,
         cbase_cc_min,
         cbase_cwc_min,
         ceiling_cc_min,
         twetb_p_min_pa,
         precip_min_flux,
+        ztw1,
+        ztw2,
+        ztw3,
+        ztw4,
+        ztw5,
         obsfit_nd_liq_cm3,
         obsfit_gultepe_exp,
         obsfit_ice_coeff,
@@ -800,16 +876,16 @@ impl CloudCoverColState {
 }
 
 #[inline(always)]
-fn eval_decorr_len_km(lat_rad: f64, mode: DecorrLatMode, base_km: f64) -> f64 {
+fn eval_decorr_len_km<CF: CloudFogConstSource>(lat_rad: f64, mode: DecorrLatMode, cf: CF) -> f64 {
     match mode {
-        DecorrLatMode::Constant => base_km,
+        DecorrLatMode::Constant => cf.rdecorr_cf_km(),
         DecorrLatMode::LinearLat => {
             let abs_lat_deg = (lat_rad * (180.0 / PI)).abs();
-            (DECOLAT1_INTERCEPT_KM - DECOLAT1_SLOPE_KM_DEG * abs_lat_deg).max(1.0e-6)
+            (cf.decolat1_intercept_km() - cf.decolat1_slope_km_deg() * abs_lat_deg).max(1.0e-6)
         }
         DecorrLatMode::CosineSqLat => {
             let c = lat_rad.cos();
-            RCADECOR_KM + RCBDECOR_KM * c * c
+            cf.rcadecor_km() + cf.rcbdecor_km() * c * c
         }
     }
 }
@@ -1032,16 +1108,16 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
             ));
         }
         let consts = CloudFogConstState::new(constants, cloud_fog_constants)?;
-        let base_km = consts.custom_cf.rdecorr_cf_km();
         let p_sfc_f64: Vec<f64> = p_sfc.iter().map(|v| v.to_f64()).collect();
         let lat_f64 = opt_to_f64_vec(lat_rad);
         let cols = (0..ncol)
             .map(|j| {
-                let dlen = eval_decorr_len_km(
-                    lat_f64.as_ref().map_or(0.0, |v| v[j]),
-                    decorr_lat_mode,
-                    base_km,
-                );
+                let lat = lat_f64.as_ref().map_or(0.0, |v| v[j]);
+                let dlen = if consts.is_default {
+                    eval_decorr_len_km(lat, decorr_lat_mode, DefaultCloudFog)
+                } else {
+                    eval_decorr_len_km(lat, decorr_lat_mode, consts.custom_cf)
+                };
                 CloudCoverColState::init(p_sfc_f64[j], dlen)
             })
             .collect();
@@ -1185,11 +1261,14 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingCloudCoverAccumulator<T>
     }
 
     fn reset(&mut self) {
-        let base_km = self.consts.custom_cf.rdecorr_cf_km();
         self.tracker.reset();
         for (j, col) in self.cols.iter_mut().enumerate() {
             let lat = self.lat_rad.as_ref().map_or(0.0, |v| v[j]);
-            let dlen = eval_decorr_len_km(lat, self.decorr_lat_mode, base_km);
+            let dlen = if self.consts.is_default {
+                eval_decorr_len_km(lat, self.decorr_lat_mode, DefaultCloudFog)
+            } else {
+                eval_decorr_len_km(lat, self.decorr_lat_mode, self.consts.custom_cf)
+            };
             *col = CloudCoverColState::init(self.p_sfc[j], dlen);
         }
     }
@@ -1301,7 +1380,13 @@ pub struct CloudBaseLevelsBatch<T> {
 /// Evaluate `diag_clouds.F90:296-301` wet-bulb temperature in degrees Celsius using
 /// `FOEDELTA`, `FOEELIQ`, `FOEEICE` (`saturation_vapor_pressure_scaled` / `fast_exp_f64`).
 #[inline(always)]
-fn eval_diag_clouds_twetb_c<C: ThermoConstSource>(p: f64, t: f64, q: f64, tc: C) -> f64 {
+fn eval_diag_clouds_twetb_c<C: ThermoConstSource, CF: CloudFogConstSource>(
+    p: f64,
+    t: f64,
+    q: f64,
+    tc: C,
+    cf: CF,
+) -> f64 {
     let t_ref = tc.t_ref();
     let r2es = tc.r2es();
     let ew = if t >= t_ref {
@@ -1313,7 +1398,7 @@ fn eval_diag_clouds_twetb_c<C: ThermoConstSource>(p: f64, t: f64, q: f64, tc: C)
     let zqs0 = (ew / p).min(0.5);
     let zqsice = zqs0 / (1.0 - tc.retv() * zqs0);
     let zsubsat = (zqsice - q).max(0.0);
-    t - zsubsat * (ZTW1 + ZTW2 * (p - ZTW3) - ZTW4 * (t - ZTW5)) - t_ref
+    t - zsubsat * (cf.ztw1() + cf.ztw2() * (p - cf.ztw3()) - cf.ztw4() * (t - cf.ztw5())) - t_ref
 }
 
 #[inline(always)]
@@ -1533,7 +1618,7 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
                             }
                         }
                         if pk > twetb_p_min && c.ictw0l < 2 {
-                            let tw_k = eval_diag_clouds_twetb_c(pk, tk, qk, tc);
+                            let tw_k = eval_diag_clouds_twetb_c(pk, tk, qk, tc, cf);
                             if k_glob < nlev - 1 {
                                 if c.prev_twetb > 0.0 && tw_k <= 0.0 {
                                     c.twetb_0c = interp_crossing_height(

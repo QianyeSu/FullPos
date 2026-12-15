@@ -1259,6 +1259,9 @@ def correct_surface_orography_kernel(
     water_only: bool = False,
     clip_humidity: bool = True,
     rh_percent: bool = False,
+    constants=None,
+    surface_constants=None,
+    moist_constants=None,
 ) -> dict[str, np.ndarray]:
     """Call native OpenIFS CY49R1 surface orography-difference corrections (lapse-rate/hydrostatic).
 
@@ -1281,6 +1284,9 @@ def correct_surface_orography_kernel(
         water_only=bool(water_only),
         clip_humidity=bool(clip_humidity),
         rh_percent=bool(rh_percent),
+        constants=constants,
+        surface_constants=surface_constants,
+        moist_constants=moist_constants,
     )
 
 
@@ -1373,6 +1379,9 @@ def diagnose_surface_achmt_kernel(
     default_z_low: float = 10.0,
     default_p_surf: float = 101325.0,
     water_only: bool = False,
+    constants=None,
+    surface_constants=None,
+    moist_constants=None,
 ) -> dict[str, np.ndarray]:
     """Call native OpenIFS ``FPACHMT`` Monin–Obukhov screen-level 2 m / 10 m diagnostics.
 
@@ -1396,6 +1405,9 @@ def diagnose_surface_achmt_kernel(
         default_z_low=float(default_z_low),
         default_p_surf=float(default_p_surf),
         water_only=bool(water_only),
+        constants=constants,
+        surface_constants=surface_constants,
+        moist_constants=moist_constants,
     )
 
 

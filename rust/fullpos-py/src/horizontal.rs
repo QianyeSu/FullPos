@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fullpos_core::constants::{RA, RDTDZ1};
 use fullpos_core::{
     apply_optional_mask_to_nan, healpix_reorder_batch as rs_healpix_reorder_batch, FullposError,
-    HealpixGridSpec, HealpixOrder,
+    HealpixGridSpec, HealpixOrder, ThermodynamicConstants,
 };
 use fullpos_horizontal::{
     apply_conservative_2nd_batch_with_mode as rs_apply_conservative_2nd_batch_with_mode,
@@ -32,10 +32,10 @@ use fullpos_horizontal::{
     apply_voronoi_stats_single_with_mode as rs_apply_voronoi_stats_single_with_mode,
     calculate_cell_longest_diagonal as rs_calculate_cell_longest_diagonal,
     clip_physical_field as rs_clip_physical_field,
-    correct_surface_orography as rs_correct_surface_orography,
+    correct_surface_orography_with_constants as rs_correct_surface_orography_with_constants,
     diagnose_sim_ref_max as rs_diagnose_sim_ref_max,
     diagnose_simulated_reflectivity as rs_diagnose_simulated_reflectivity,
-    diagnose_surface_achmt as rs_diagnose_surface_achmt,
+    diagnose_surface_achmt_with_constants as rs_diagnose_surface_achmt_with_constants,
     extract_healpix_same_nside_csr as rs_extract_healpix_same_nside_csr,
     fpavg_kernel as rs_fpavg_kernel, fphor12_clip as rs_fphor12_clip,
     fpint12_kernel as rs_fpint12_kernel, fpint4_kernel as rs_fpint4_kernel,
@@ -57,7 +57,8 @@ use fullpos_horizontal::{
     rotate_tensor_field as rs_rotate_tensor_field, rotate_vector_field as rs_rotate_vector_field,
     AchmtOptions, ClipFieldOptions, ConservativeGrid, CsrWeights, DistanceWeighting, FeMesh,
     FeOptions, FePlan, FeProjectionFail, FeQuadMode, Fphor12Mode, Fpint12Inputs, Fpint4Inputs,
-    Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod, InterpolationMethod, KnnPick,
+    Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod,
+    HorizontalSurfaceConstants as RustHorizontalSurfaceConstants, InterpolationMethod, KnnPick,
     LsmWeightConfig, MaskedApplyOptions, MassWeightDpInput, MissingValueMode, MonotonicMode,
     OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SimRefMaxOptions,
     SimReflectivityConfig, SlopeLimiter, SourceRowGrid, SpaceViewSweep, VoronoiConfig, VoronoiStat,
@@ -1437,6 +1438,41 @@ fn build_projection_spec(
     }
 }
 
+fn extract_horizontal_surface_bundle(
+    py: Python<'_>,
+    constants: Option<&Bound<'_, PyAny>>,
+    surface_constants: Option<&Bound<'_, PyAny>>,
+    moist_constants: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(
+    Option<ThermodynamicConstants>,
+    Option<RustHorizontalSurfaceConstants>,
+)> {
+    let tc = crate::constants::extract_constants(py, constants)?;
+    let sc = crate::physics::extract_surface_constants(py, surface_constants)?;
+    let mc = crate::physics::extract_moist_constants(py, moist_constants)?;
+    let hsc = if sc.is_some() || mc.is_some() {
+        let s = sc.unwrap_or_default();
+        let m = mc.unwrap_or_default();
+        let h = RustHorizontalSurfaceConstants {
+            von_karman: s.kappa,
+            louis_b: s.louis_b,
+            louis_c: s.louis_c,
+            louis_d: s.louis_d,
+            es_triple_point: m.es_triple_point,
+            r3les: m.r3les,
+            r4les: m.r4les,
+            r3ies: m.r3ies,
+            r4ies: m.r4ies,
+            rtice_offset: m.rtice_offset,
+        };
+        h.validate().map_err(error_to_py)?;
+        (!h.is_default()).then_some(h)
+    } else {
+        None
+    };
+    Ok((tc, hsc))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_correct_surface_orography_typed<'py, T: FfiFloat>(
     py: Python<'py>,
@@ -1448,6 +1484,8 @@ fn run_correct_surface_orography_typed<'py, T: FfiFloat>(
     q2m: Option<&Bound<'py, PyAny>>,
     rh2m: Option<&Bound<'py, PyAny>>,
     opts: OrographyCorrectionOptions,
+    tc: Option<ThermodynamicConstants>,
+    hsc: Option<RustHorizontalSurfaceConstants>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let src_b = borrow_nd_c::<T>(py, source_orography, "values", T::DTYPE_NAME)?;
     let tgt_b = borrow_nd_c::<T>(py, target_orography, "values", T::DTYPE_NAME)?;
@@ -1467,7 +1505,18 @@ fn run_correct_surface_orography_typed<'py, T: FfiFloat>(
     let rh2m_s = rh2m_b.as_ref().map(|b| b.as_slice());
 
     let out = detach_scoped(py, move || {
-        rs_correct_surface_orography(src_s, tgt_s, sp_s, t2m_s, ts_s, q2m_s, rh2m_s, opts)
+        rs_correct_surface_orography_with_constants(
+            src_s,
+            tgt_s,
+            sp_s,
+            t2m_s,
+            ts_s,
+            q2m_s,
+            rh2m_s,
+            opts,
+            tc.as_ref(),
+            hsc.as_ref(),
+        )
     })
     .map_err(error_to_py)?;
 
@@ -1504,7 +1553,10 @@ fn run_correct_surface_orography_typed<'py, T: FfiFloat>(
     orography_is_geopotential=true,
     water_only=false,
     clip_humidity=true,
-    rh_percent=false
+    rh_percent=false,
+    constants=None,
+    surface_constants=None,
+    moist_constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn correct_surface_orography<'py>(
@@ -1521,7 +1573,12 @@ fn correct_surface_orography<'py>(
     water_only: bool,
     clip_humidity: bool,
     rh_percent: bool,
+    constants: Option<&Bound<'py, PyAny>>,
+    surface_constants: Option<&Bound<'py, PyAny>>,
+    moist_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let (tc, hsc) =
+        extract_horizontal_surface_bundle(py, constants, surface_constants, moist_constants)?;
     let opts = OrographyCorrectionOptions {
         lapse_rate,
         orography_is_geopotential,
@@ -1552,6 +1609,8 @@ fn correct_surface_orography<'py>(
             q2m,
             rh2m,
             opts,
+            tc,
+            hsc,
         )
     )
 }
@@ -1755,6 +1814,8 @@ fn run_diagnose_surface_achmt_typed<'py, T: FfiFloat>(
     z_low: Option<&Bound<'py, PyAny>>,
     p_surf: Option<&Bound<'py, PyAny>>,
     opts: AchmtOptions,
+    tc: Option<ThermodynamicConstants>,
+    hsc: Option<RustHorizontalSurfaceConstants>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let tl_b = borrow_nd_c::<T>(py, t_low, "values", T::DTYPE_NAME)?;
     let shape = tl_b.shape();
@@ -1784,8 +1845,20 @@ fn run_diagnose_surface_achmt_typed<'py, T: FfiFloat>(
     let ps_s = ps_b.as_ref().map(|b| b.as_slice());
 
     let out = detach_scoped(py, move || {
-        rs_diagnose_surface_achmt(
-            tl_s, ql_s, ul_s, vl_s, ts_s, qs_s, zm_s, zh_s, zl_s, ps_s, opts,
+        rs_diagnose_surface_achmt_with_constants(
+            tl_s,
+            ql_s,
+            ul_s,
+            vl_s,
+            ts_s,
+            qs_s,
+            zm_s,
+            zh_s,
+            zl_s,
+            ps_s,
+            opts,
+            tc.as_ref(),
+            hsc.as_ref(),
         )
     })
     .map_err(error_to_py)?;
@@ -1821,7 +1894,10 @@ fn run_diagnose_surface_achmt_typed<'py, T: FfiFloat>(
     screen_height_u=10.0,
     default_z_low=10.0,
     default_p_surf=101325.0,
-    water_only=false
+    water_only=false,
+    constants=None,
+    surface_constants=None,
+    moist_constants=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_surface_achmt<'py>(
@@ -1841,7 +1917,12 @@ fn diagnose_surface_achmt<'py>(
     default_z_low: f64,
     default_p_surf: f64,
     water_only: bool,
+    constants: Option<&Bound<'py, PyAny>>,
+    surface_constants: Option<&Bound<'py, PyAny>>,
+    moist_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let (tc, hsc) =
+        extract_horizontal_surface_bundle(py, constants, surface_constants, moist_constants)?;
     let opts = AchmtOptions {
         screen_height_t,
         screen_height_u,
@@ -1852,7 +1933,7 @@ fn diagnose_surface_achmt<'py>(
     dispatch_f32_f64!(
         is_f32_ndarray(py, t_low),
         run_diagnose_surface_achmt_typed,
-        (py, t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf, opts)
+        (py, t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf, opts, tc, hsc)
     )
 }
 

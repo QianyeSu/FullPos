@@ -16,7 +16,7 @@ use numpy::{
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 
 // ============================================================================
 // Float Element Trait & Precision Dispatch Macros
@@ -480,16 +480,7 @@ pub(crate) fn is_auto_str(obj: &Bound<'_, PyAny>) -> bool {
 }
 
 #[inline(never)]
-pub(crate) fn extract_opt_f64(
-    obj: Option<&Bound<'_, PyAny>>,
-    field: &str,
-) -> PyResult<Option<f64>> {
-    let Some(val) = obj else {
-        return Ok(None);
-    };
-    if val.is_none() || is_auto_str(val) {
-        return Ok(None);
-    }
+pub(crate) fn extract_req_f64(val: &Bound<'_, PyAny>, field: &str) -> PyResult<f64> {
     if val.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(
             "{field} must be a real float, got bool"
@@ -506,7 +497,74 @@ pub(crate) fn extract_opt_f64(
             "{field} must be a finite float, got {f}"
         )));
     }
-    Ok(Some(f))
+    Ok(f)
+}
+
+#[inline(never)]
+pub(crate) fn extract_opt_f64(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<f64>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() || is_auto_str(val) {
+        return Ok(None);
+    }
+    extract_req_f64(val, field).map(Some)
+}
+
+#[inline(never)]
+pub(crate) fn extract_opt_f64_vec(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+    expected_len: usize,
+) -> PyResult<Option<Vec<f64>>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() || is_auto_str(val) {
+        return Ok(None);
+    }
+    if val.is_instance_of::<PyString>()
+        || val.is_instance_of::<PyBytes>()
+        || val.is_instance_of::<PyDict>()
+    {
+        return Err(PyTypeError::new_err(format!(
+            "{field} must be a {expected_len}-element float sequence, got {}",
+            type_name_str(val)
+        )));
+    }
+    let iter = val.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{field} must be a {expected_len}-element float sequence, got {}",
+            type_name_str(val)
+        ))
+    })?;
+    let mut out = Vec::with_capacity(expected_len);
+    for item in iter {
+        let item = item?;
+        out.push(extract_req_f64(&item, field)?);
+    }
+    if out.len() != expected_len {
+        return Err(PyValueError::new_err(format!(
+            "{field} must have {expected_len} elements, got {}",
+            out.len()
+        )));
+    }
+    Ok(Some(out))
+}
+
+pub(crate) fn extract_opt_f64_array<const N: usize>(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<[f64; N]>> {
+    let Some(vec) = extract_opt_f64_vec(obj, field, N)? else {
+        return Ok(None);
+    };
+    let mut arr = [0.0_f64; N];
+    arr.copy_from_slice(&vec);
+    Ok(Some(arr))
 }
 
 #[inline(never)]

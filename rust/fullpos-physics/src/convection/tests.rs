@@ -851,3 +851,41 @@ fn cuascn_and_cuccdia_exercise_deep_shallow_midlevel_and_radiation() {
         DefaultThermo,
     );
 }
+
+#[test]
+fn convection_rticecu_offsets_validation_and_selection() {
+    let def = ConvectionConstants::default();
+    assert_eq!(def.glaciated_rticecu_offset, 38.0);
+    assert_eq!(def.unglaciated_rticecu_offset, 23.0);
+
+    for bad in [
+        ConvectionConstants {
+            glaciated_rticecu_offset: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            unglaciated_rticecu_offset: -5.0,
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    let cc_glac = ConvectionConstants {
+        glaciated_rticecu_offset: 45.0,
+        unglaciated_rticecu_offset: 18.0,
+        lmfglac: true,
+        ..def
+    };
+    let rc_glac = ResolvedConvectionConstants::new(cc_glac).unwrap();
+    assert_eq!(rc_glac.rticecu_offset, 45.0);
+    assert_eq!(rc_glac.inv_rticecu_span, 1.0 / 45.0);
+
+    let cc_unglac = ConvectionConstants {
+        lmfglac: false,
+        ..cc_glac
+    };
+    let rc_unglac = ResolvedConvectionConstants::new(cc_unglac).unwrap();
+    assert_eq!(rc_unglac.rticecu_offset, 18.0);
+    assert_eq!(rc_unglac.inv_rticecu_span, 1.0 / 18.0);
+}

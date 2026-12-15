@@ -184,6 +184,30 @@ define_gravity_wave_constants!(
         grfplm: 9.9,
         /// `YOEGWD%GTENLIM`: stratospheric/mesospheric wind tendency limiter [m s-2] (`80.0 / 3600.0`).
         gtenlim: 80.0 / RHOUR,
+        /// Minimum subgrid orographic std `PHSTD` [m] for active SSO (`gwdrag.F90:1392`, `50.0`).
+        sso_active_hstd_min_m: 50.0,
+        /// Dynamical wave-breaking mixing threshold `ZNUP > 1.5` (`gwsetup.F90:913`, `1.5`).
+        breaking_nu_crit: 1.5,
+        /// Reference pressure `ZPR` [Pa] for `SUGWD` `NKTOPG` / `NGWDTOP` (`80000.0`).
+        sugwd_zpr_pa: SUGWD_ZPR_PA,
+        /// Reference sigma threshold `ZSIGT` [1] for `SUGWD` `NKTOPG` (`0.94`).
+        sugwd_zsigt: SUGWD_ZSIGT,
+        /// Tendency-limiter pressure threshold `ZPLIM` [Pa] when `nlev > 19` (`5000.0`).
+        sugwd_zplim_high_res_pa: SUGWD_ZPLIM_HIGH_RES_PA,
+        /// Tendency-limiter pressure threshold `ZPLIM` [Pa] when `nlev <= 19` (`1000.0`).
+        sugwd_zplim_low_res_pa: SUGWD_ZPLIM_LOW_RES_PA,
+        /// Maximum intrinsic wave speed `ZCIMAX` [m s-1] (`100.0`).
+        zcimax: 100.0,
+        /// Operational minimum intrinsic wave speed `ZCIMIN` [m s-1] (`0.50`).
+        zcimin_operational: spectral::DEFAULT_ZCIMIN_OPERATIONAL,
+        /// Simplified minimum intrinsic wave speed `ZCIMIN` [m s-1] (`0.25`).
+        zcimin_simplified: spectral::DEFAULT_ZCIMIN_SIMPLIFIED,
+        /// Default coordinate stretch half-width `ZGAM` when `!lgacalc` or simplified `GWDRAG_WMSS` (`0.25`).
+        zgam: spectral::DEFAULT_ZGAM,
+        /// Inverse grid-resolution lower taper threshold `ZDXA` [m-1] (`1 / 29e3`).
+        zdxa: 1.0 / 29.0e3,
+        /// Inverse grid-resolution upper taper threshold `ZDXB` [m-1] (`1 / 3.5e3`).
+        zdxb: 1.0 / 3.5e3,
         /// `YOEPHLI%RLPDRAG`: linearized-physics GWD drag constant [1] (`0.15`).
         rlpdrag: 0.15,
         /// `YOEGWWMS%GFLUXLAUN`: launch momentum flux per azimuth at primary launch level [Pa] (`3.75e-3`).
@@ -286,6 +310,16 @@ impl GravityWaveConstants {
             gtsec,
             grfplm,
             gtenlim,
+            breaking_nu_crit,
+            sugwd_zpr_pa,
+            sugwd_zplim_high_res_pa,
+            sugwd_zplim_low_res_pa,
+            zcimax,
+            zcimin_operational,
+            zcimin_simplified,
+            zgam,
+            zdxa,
+            zdxb,
             gcstar,
             gmstar_l1,
             gmstar_l2,
@@ -302,6 +336,7 @@ impl GravityWaveConstants {
             "must be finite and non-negative",
             gkdrag,
             gkwake,
+            sso_active_hstd_min_m,
             rlpdrag,
             gfluxlaun,
             gfluxlaun2,
@@ -339,6 +374,24 @@ impl GravityWaveConstants {
             return err_arg(format!(
                 "GravityWaveConstants.nlaunchlev must be in 1..=3, got {}",
                 self.nlaunchlev
+            ));
+        }
+        if !self.sugwd_zsigt.is_finite() || self.sugwd_zsigt <= 0.0 || self.sugwd_zsigt > 1.0 {
+            return err_arg(format!(
+                "GravityWaveConstants.sugwd_zsigt must be finite and in (0.0, 1.0], got {}",
+                self.sugwd_zsigt
+            ));
+        }
+        if self.zcimin_operational >= self.zcimax || self.zcimin_simplified >= self.zcimax {
+            return err_arg(format!(
+                "GravityWaveConstants requires zcimin_operational ({}) < zcimax ({}) and zcimin_simplified ({}) < zcimax ({})",
+                self.zcimin_operational, self.zcimax, self.zcimin_simplified, self.zcimax
+            ));
+        }
+        if self.zdxa >= self.zdxb {
+            return err_arg(format!(
+                "GravityWaveConstants requires zdxa ({}) < zdxb ({})",
+                self.zdxa, self.zdxb
             ));
         }
         Ok(())
@@ -493,9 +546,11 @@ fn gwd_levels_from_fns<G: GravityWaveConstSource>(
     if nlev == 0 {
         return GwdLevels::default();
     }
+    let zpr = gc.sugwd_zpr_pa();
+    let zsigt = gc.sugwd_zsigt();
     let mut nktopg = nlev - 1;
     for k in (0..nlev).rev() {
-        if (get_zpm1r(k) / SUGWD_ZPR_PA) >= SUGWD_ZSIGT {
+        if (get_zpm1r(k) / zpr) >= zsigt {
             nktopg = k;
         }
     }
@@ -509,9 +564,9 @@ fn gwd_levels_from_fns<G: GravityWaveConstSource>(
     }
 
     let zplim = if nlev > 19 {
-        SUGWD_ZPLIM_HIGH_RES_PA
+        gc.sugwd_zplim_high_res_pa()
     } else {
-        SUGWD_ZPLIM_LOW_RES_PA
+        gc.sugwd_zplim_low_res_pa()
     };
     let mut ngwdlim = 0;
     for k in (0..nlev).rev() {
@@ -585,7 +640,7 @@ pub fn compute_gwd_levels_from_pressure(
             gc,
             |k| p_ref[k],
             |k| match ab {
-                Some((a, b)) => 0.5 * (a[k] + a[k + 1] + SUGWD_ZPR_PA * (b[k] + b[k + 1])),
+                Some((a, b)) => 0.5 * (a[k] + a[k + 1] + gc.sugwd_zpr_pa() * (b[k] + b[k + 1])),
                 None => p_ref[k],
             },
         ))

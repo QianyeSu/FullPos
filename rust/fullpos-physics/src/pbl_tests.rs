@@ -637,3 +637,89 @@ fn edge_cases_and_custom_constants_paths_succeed() {
     assert_eq!(inv_capped.inversion_strength_k[0], 0.0);
     assert!(inv_capped.inversion_base_m[0].is_nan());
 }
+
+#[test]
+fn pbl_new_constants_validation_and_sensitivity() {
+    let def = PblConstants::default();
+    assert_eq!(def.tofd_zfact2, DEFAULT_TOFD_ZFACT2);
+    assert_eq!(def.edr_zea, DEFAULT_EDR_ZEA);
+    assert_eq!(def.edr_zb, DEFAULT_EDR_ZB);
+
+    for bad in [
+        PblConstants {
+            tofd_zfact2: -1.0,
+            ..def
+        },
+        PblConstants {
+            diag_turb_diss_exp: -0.1,
+            ..def
+        },
+        PblConstants {
+            diag_turb_cgwd_exp: -0.1,
+            ..def
+        },
+        PblConstants {
+            edr_zea: [-1.0, 1.0, 1.0, 1.0, 1.0],
+            ..def
+        },
+        PblConstants {
+            edr_zb: [f64::NAN, 0.5, 0.5, 0.5, 0.5],
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    // TOFD zfact2 override changes output
+    let u = [10.0, 12.0];
+    let v = [4.0, 3.0];
+    let geom = [500.0 * 9.80665, 100.0 * 9.80665];
+    let sigflt = [25.0];
+    let tofd_def =
+        diagnose_tofd_batch_with_constants(&u, &v, &geom, &sigflt, 2, 1, None, None).unwrap();
+    let pc_tofd = PblConstants {
+        tofd_zfact2: def.tofd_zfact2 * 2.0,
+        ..def
+    };
+    let tofd_cus =
+        diagnose_tofd_batch_with_constants(&u, &v, &geom, &sigflt, 2, 1, None, Some(&pc_tofd))
+            .unwrap();
+    assert_ne!(tofd_cus, tofd_def);
+
+    // EDR zea/zb/diag_turb_* overrides change turbulence EDR output
+    let u_edr = [20.0, 18.0, 10.0];
+    let v_edr = [5.0, 4.0, 2.0];
+    let tend_udif = [-1.0e-3, -2.0e-3, -1.5e-3];
+    let tend_vdif = [0.5e-3, 1.0e-3, 0.8e-3];
+    let tenogw_u = [-2.0e-4, -3.0e-4, -1.0e-4];
+    let tenogw_v = [1.0e-4, 2.0e-4, 0.5e-4];
+    let disscu = [1.0e-4, 2.0e-4, 1.5e-4];
+    let edr_def = diagnose_turbulence_edr_batch_with_constants(
+        &u_edr, &v_edr, &tend_udif, &tend_vdif, &tenogw_u, &tenogw_v, &disscu, 3, 1, 0, None, None,
+        None,
+    )
+    .unwrap();
+    let pc_edr = PblConstants {
+        edr_zea: [0.25, 0.25, 0.25, 0.25, 0.25],
+        edr_zb: [0.4, 0.4, 0.4, 0.4, 0.4],
+        diag_turb_diss_exp: 0.4,
+        ..def
+    };
+    let edr_cus = diagnose_turbulence_edr_batch_with_constants(
+        &u_edr,
+        &v_edr,
+        &tend_udif,
+        &tend_vdif,
+        &tenogw_u,
+        &tenogw_v,
+        &disscu,
+        3,
+        1,
+        0,
+        None,
+        None,
+        Some(&pc_edr),
+    )
+    .unwrap();
+    assert_ne!(edr_cus.edr_cat, edr_def.edr_cat);
+}

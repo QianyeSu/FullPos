@@ -156,6 +156,8 @@ pub struct PblConstants {
     pub tofd_in: f64,
     /// TOFD maximum active altitude `ZMAX * RPLRG` [m] (`5000.0`).
     pub tofd_zmax_m: f64,
+    /// Precomputed `VDFTOFDC` scaling factor `ZFACT2`.
+    pub tofd_zfact2: f64,
 
     // --- DUCTDIA (5) ---
     /// Dry refractivity pressure-temperature coefficient [K hPa-1 / scaled] (`0.776`).
@@ -169,13 +171,17 @@ pub struct PblConstants {
     /// Missing-value sentinel for duct heights and gradients (`-1.0`).
     pub duct_missing_value: f64,
 
-    // --- DIAG_TURB (17) ---
+    // --- DIAG_TURB (21) ---
     /// Lognormal EDR mapping intercept `ZC1` (`-2.572`).
     pub edr_c1: f64,
     /// Lognormal EDR mapping slope `ZC2` (`0.5087`).
     pub edr_c2: f64,
     /// Convective GWD TKE-to-EDR constant `ZC_EPS` (`1.0`).
     pub edr_c_eps: f64,
+    /// Turbulent dissipation cube-root exponent (`diag_turb.F90:228-229`, `0.3333_f32 as f64`).
+    pub diag_turb_diss_exp: f64,
+    /// Convective GWD TKE cube-root exponent (`diag_turb.F90:387`, `0.33333`).
+    pub diag_turb_cgwd_exp: f64,
     /// Operational turbulent dissipation CAT scaling factor (`0.66`).
     pub edr_cat_scale: f64,
     /// Ellrod-1 CAT scaling factor (`0.86`).
@@ -204,6 +210,10 @@ pub struct PblConstants {
     pub edr_orog_max_m: f64,
     /// Minimum subgrid orography standard deviation for MWT activation [m] (`10.0`).
     pub edr_orog_std_min_m: f64,
+    /// 5-element `ZEA` lognormal mapping prefactors for `DIAG_TURB`.
+    pub edr_zea: [f64; 5],
+    /// 5-element `ZB` lognormal mapping exponents for `DIAG_TURB`.
+    pub edr_zb: [f64; 5],
 }
 
 const DEFAULT_PBL_CONSTANTS: PblConstants = PblConstants {
@@ -233,6 +243,7 @@ const DEFAULT_PBL_CONSTANTS: PblConstants = PblConstants {
     tofd_iz_m: 1500.0,
     tofd_in: -1.2,
     tofd_zmax_m: 5000.0,
+    tofd_zfact2: DEFAULT_TOFD_ZFACT2,
     duct_c1: 0.776,
     duct_c2: 3730.0,
     duct_earth_curvature: 0.157,
@@ -241,6 +252,8 @@ const DEFAULT_PBL_CONSTANTS: PblConstants = PblConstants {
     edr_c1: -2.572,
     edr_c2: 0.5087,
     edr_c_eps: 1.0,
+    diag_turb_diss_exp: DIAG_TURB_DISS_EXP,
+    diag_turb_cgwd_exp: DIAG_TURB_CGWD_EXP,
     edr_cat_scale: 0.66,
     edr_ellrod_scale: 0.86,
     edr_ev_ellrod: -15.4,
@@ -255,6 +268,8 @@ const DEFAULT_PBL_CONSTANTS: PblConstants = PblConstants {
     edr_sd_turb: 0.6,
     edr_orog_max_m: 2750.0,
     edr_orog_std_min_m: 10.0,
+    edr_zea: DEFAULT_EDR_ZEA,
+    edr_zb: DEFAULT_EDR_ZB,
 };
 
 impl Default for PblConstants {
@@ -300,10 +315,11 @@ impl PblConstants {
             pos: ri_crit, default_blh_m, repdu2, pbl_ri_cap, eis_espy_coeff, eis_q_min,
             eis_e0_pa, eis_p_ref_pa, eis_p_upper_pa, eis_p_mid_pa, inversion_search_max_z_m,
             tofd_k1, tofd_ih, tofd_kflt, tofd_iz_m, tofd_zmax_m, duct_earth_curvature,
-            duct_zmax_m, edr_c2, edr_sd_ellrod, edr_sd_f3d, edr_sd_mwt, edr_sd_gwd, edr_sd_turb
+            duct_zmax_m, edr_c2, diag_turb_diss_exp, diag_turb_cgwd_exp,
+            edr_sd_ellrod, edr_sd_f3d, edr_sd_mwt, edr_sd_gwd, edr_sd_turb
         );
         check_fields!(
-            nonneg: sv_eps, tofd_alpha, tofd_beta, tofd_cmd, tofd_corr, tofd_ic,
+            nonneg: sv_eps, tofd_alpha, tofd_beta, tofd_cmd, tofd_corr, tofd_ic, tofd_zfact2,
             duct_c1, duct_c2, edr_c_eps, edr_cat_scale, edr_ellrod_scale,
             edr_orog_max_m, edr_orog_std_min_m
         );
@@ -311,6 +327,20 @@ impl PblConstants {
             fin: eis_sc_threshold_k, tofd_n1, tofd_n2, tofd_in, duct_missing_value,
             edr_c1, edr_ev_ellrod, edr_ev_f3d, edr_ev_mwt, edr_ev_gwd, edr_ev_turb
         );
+        for (i, &val) in self.edr_zea.iter().enumerate() {
+            if !val.is_finite() || val < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "PblConstants.edr_zea[{i}] must be finite and non-negative, got {val}"
+                )));
+            }
+        }
+        for (i, &val) in self.edr_zb.iter().enumerate() {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "PblConstants.edr_zb[{i}] must be finite and positive, got {val}"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -342,10 +372,25 @@ impl ResolvedPblConstants {
     /// Validate `p` and precompute TOFD and EDR mapping coefficients.
     pub fn new(p: PblConstants) -> Result<Self> {
         p.validate()?;
-        let zfact1 =
-            p.tofd_k1.powf(p.tofd_n1 - p.tofd_n2) / (p.tofd_ih * p.tofd_kflt.powf(p.tofd_n1));
-        let tofd_zfact2 =
-            p.tofd_alpha * p.tofd_beta * p.tofd_cmd * p.tofd_corr * p.tofd_ic * zfact1;
+        let tofd_zfact2 = if p.tofd_zfact2 != DEFAULT_TOFD_ZFACT2 {
+            p.tofd_zfact2
+        } else if p.tofd_alpha != DEFAULT_PBL_CONSTANTS.tofd_alpha
+            || p.tofd_beta != DEFAULT_PBL_CONSTANTS.tofd_beta
+            || p.tofd_cmd != DEFAULT_PBL_CONSTANTS.tofd_cmd
+            || p.tofd_corr != DEFAULT_PBL_CONSTANTS.tofd_corr
+            || p.tofd_k1 != DEFAULT_PBL_CONSTANTS.tofd_k1
+            || p.tofd_ih != DEFAULT_PBL_CONSTANTS.tofd_ih
+            || p.tofd_kflt != DEFAULT_PBL_CONSTANTS.tofd_kflt
+            || p.tofd_n1 != DEFAULT_PBL_CONSTANTS.tofd_n1
+            || p.tofd_n2 != DEFAULT_PBL_CONSTANTS.tofd_n2
+            || p.tofd_ic != DEFAULT_PBL_CONSTANTS.tofd_ic
+        {
+            let zfact1 =
+                p.tofd_k1.powf(p.tofd_n1 - p.tofd_n2) / (p.tofd_ih * p.tofd_kflt.powf(p.tofd_n1));
+            p.tofd_alpha * p.tofd_beta * p.tofd_cmd * p.tofd_corr * p.tofd_ic * zfact1
+        } else {
+            DEFAULT_TOFD_ZFACT2
+        };
 
         let ev = [
             p.edr_ev_ellrod,
@@ -361,13 +406,45 @@ impl ResolvedPblConstants {
             p.edr_sd_gwd,
             p.edr_sd_turb,
         ];
+        let def_ev = [
+            DEFAULT_PBL_CONSTANTS.edr_ev_ellrod,
+            DEFAULT_PBL_CONSTANTS.edr_ev_f3d,
+            DEFAULT_PBL_CONSTANTS.edr_ev_mwt,
+            DEFAULT_PBL_CONSTANTS.edr_ev_gwd,
+            DEFAULT_PBL_CONSTANTS.edr_ev_turb,
+        ];
+        let def_sd = [
+            DEFAULT_PBL_CONSTANTS.edr_sd_ellrod,
+            DEFAULT_PBL_CONSTANTS.edr_sd_f3d,
+            DEFAULT_PBL_CONSTANTS.edr_sd_mwt,
+            DEFAULT_PBL_CONSTANTS.edr_sd_gwd,
+            DEFAULT_PBL_CONSTANTS.edr_sd_turb,
+        ];
         let mut edr_zb = [0.0_f64; 5];
         let mut edr_zea = [0.0_f64; 5];
         for i in 0..5 {
-            let b = p.edr_c2 / sd[i].sqrt();
-            let a = p.edr_c1 - b * ev[i];
-            edr_zb[i] = b;
-            edr_zea[i] = a.exp();
+            let base_b_changed = p.edr_c2 != DEFAULT_PBL_CONSTANTS.edr_c2 || sd[i] != def_sd[i];
+            let b_derived = if base_b_changed {
+                p.edr_c2 / sd[i].sqrt()
+            } else {
+                DEFAULT_EDR_ZB[i]
+            };
+            edr_zb[i] = if p.edr_zb[i] != DEFAULT_EDR_ZB[i] {
+                p.edr_zb[i]
+            } else {
+                b_derived
+            };
+            edr_zea[i] = if p.edr_zea[i] != DEFAULT_EDR_ZEA[i] {
+                p.edr_zea[i]
+            } else if base_b_changed
+                || p.edr_c1 != DEFAULT_PBL_CONSTANTS.edr_c1
+                || ev[i] != def_ev[i]
+            {
+                let a = p.edr_c1 - b_derived * ev[i];
+                a.exp()
+            } else {
+                DEFAULT_EDR_ZEA[i]
+            };
         }
         Ok(Self {
             p,
@@ -445,6 +522,8 @@ define_pbl_const_source!(
     duct_zmax_m,
     duct_missing_value,
     edr_c_eps,
+    diag_turb_diss_exp,
+    diag_turb_cgwd_exp,
     edr_cat_scale,
     edr_ellrod_scale,
     edr_orog_max_m,
@@ -1993,6 +2072,8 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
         let zb = pc.edr_zb();
         let cat_scale = pc.edr_cat_scale();
         let c_eps = pc.edr_c_eps();
+        let diss_exp = pc.diag_turb_diss_exp();
+        let cgwd_exp = pc.diag_turb_cgwd_exp();
         let cp_over_g = tc.cp_dry() / tc.g();
 
         for_each_col_tile(ncol, |start, end| {
@@ -2025,8 +2106,8 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
                     let ugw = self.tenogw_u[idx].to_f64();
                     let vgw = self.tenogw_v[idx].to_f64();
                     let t_gw = (uk * ugw + vk * vgw).abs();
-                    let ztdiss = pow_pos_fast(t_diff, DIAG_TURB_DISS_EXP)
-                        + pow_pos_fast(t_gw, DIAG_TURB_DISS_EXP)
+                    let ztdiss = pow_pos_fast(t_diff, diss_exp)
+                        + pow_pos_fast(t_gw, diss_exp)
                         + self.disscu[idx].to_f64();
                     let mapped = zea[4] * pow_pos_fast(ztdiss, zb[4]);
                     let mut cat = cat_scale * mapped.min(1.0);
@@ -2037,11 +2118,8 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
                         if k < nlev - 1 && k <= gwd.k_launch && heat_val > 2.0 {
                             let ztke = ((ugw * uk + vgw * vk).abs() * (heat_val - 1.0).max(0.0))
                                 .min(1.0e5);
-                            let zcgwd = zea[3]
-                                * pow_pos_fast(
-                                    pow_pos_fast(c_eps * ztke, DIAG_TURB_CGWD_EXP),
-                                    zb[3],
-                                );
+                            let zcgwd =
+                                zea[3] * pow_pos_fast(pow_pos_fast(c_eps * ztke, cgwd_exp), zb[3]);
                             cat = (cat + zcgwd).min(1.0);
                             mwt = (mwt + zcgwd).min(1.0);
                         }

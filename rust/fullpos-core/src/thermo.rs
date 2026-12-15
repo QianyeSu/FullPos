@@ -37,12 +37,19 @@ fn clamp_max_nan(x: f64, hi: f64) -> f64 {
     }
 }
 
+/// Compute ECMWF liquid-phase fraction `FOEALFA(T)` for arbitrary `rtwat`, `rtice_offset`,
+/// and precomputed `inv_span = 1.0 / rtice_offset`.
 #[inline(always)]
-fn foealfa_fraction(temperature: f64, rtwat: f64, inv_span: f64) -> f64 {
-    let rtice = rtwat - 23.0;
+pub fn foealfa_with_span(temperature: f64, rtwat: f64, rtice_offset: f64, inv_span: f64) -> f64 {
+    let rtice = rtwat - rtice_offset;
     let clamped = clamp_min_nan(clamp_max_nan(temperature, rtwat), rtice);
     let x = (clamped - rtice) * inv_span;
     clamp_max_nan(x * x, 1.0)
+}
+
+#[inline(always)]
+fn foealfa_fraction(temperature: f64, rtwat: f64, inv_span: f64) -> f64 {
+    foealfa_with_span(temperature, rtwat, 23.0, inv_span)
 }
 
 /// Compute ECMWF liquid-phase fraction `FOEALFA(T)` parameterized by triple-point `rtwat`.
@@ -64,6 +71,38 @@ pub fn foealfa_with_constants(temperature: f64, constants: &ThermodynamicConstan
 }
 
 /// ECMWF mixed water/ice (`water_only = false`) or liquid-only (`water_only = true`)
+/// saturation vapor pressure kernel (`FOEEWM` / `e_s`) with configurable Tetens coefficients.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn saturation_vapor_pressure_tetens(
+    temperature: f64,
+    t_ref: f64,
+    scale: f64,
+    water_only: bool,
+    r3les: f64,
+    r4les: f64,
+    r3ies: f64,
+    r4ies: f64,
+    rtice_offset: f64,
+    inv_rtice_span: f64,
+) -> f64 {
+    let t = clamp_min_nan(temperature, r4les + 1.0);
+    if water_only {
+        return scale * fast_exp_f64(r3les * (t - t_ref) / (t - r4les));
+    }
+    let alpha = foealfa_with_span(t, t_ref, rtice_offset, inv_rtice_span);
+    if alpha >= 1.0 {
+        scale * fast_exp_f64(r3les * (t - t_ref) / (t - r4les))
+    } else if alpha <= 0.0 {
+        scale * fast_exp_f64(r3ies * (t - t_ref) / (t - r4ies))
+    } else {
+        let ew = fast_exp_f64(r3les * (t - t_ref) / (t - r4les));
+        let ei = fast_exp_f64(r3ies * (t - t_ref) / (t - r4ies));
+        scale * (alpha * ew + (1.0 - alpha) * ei)
+    }
+}
+
+/// ECMWF mixed water/ice (`water_only = false`) or liquid-only (`water_only = true`)
 /// saturation vapor pressure kernel (`FOEEWM` / `e_s`) parameterized by `t_ref` and pre-factor `scale`.
 #[inline(always)]
 pub fn saturation_vapor_pressure_scaled(
@@ -76,20 +115,18 @@ pub fn saturation_vapor_pressure_scaled(
     const R4LES: f64 = 32.19;
     const R3IES: f64 = 22.587;
     const R4IES: f64 = -0.7;
-    let t = clamp_min_nan(temperature, R4LES + 1.0);
-    if water_only {
-        return scale * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES));
-    }
-    let alpha = foealfa_fraction(t, t_ref, 1.0 / 23.0);
-    if alpha >= 1.0 {
-        scale * fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES))
-    } else if alpha <= 0.0 {
-        scale * fast_exp_f64(R3IES * (t - t_ref) / (t - R4IES))
-    } else {
-        let ew = fast_exp_f64(R3LES * (t - t_ref) / (t - R4LES));
-        let ei = fast_exp_f64(R3IES * (t - t_ref) / (t - R4IES));
-        scale * (alpha * ew + (1.0 - alpha) * ei)
-    }
+    saturation_vapor_pressure_tetens(
+        temperature,
+        t_ref,
+        scale,
+        water_only,
+        R3LES,
+        R4LES,
+        R3IES,
+        R4IES,
+        23.0,
+        1.0 / 23.0,
+    )
 }
 
 /// ECMWF saturation vapor pressure `e_s(T)` [Pa] (`(RETV + 1) * FOEEWM(T)` / `FOEEWMO(T)`).

@@ -52,45 +52,119 @@ macro_rules! define_convection_constants {
             pub(crate) inner: RustConvectionConstants,
         }
 
+        const CONV_F64_FIELDS: &[&str] = &[$(stringify!($f)),+];
+        const CONV_BOOL_FIELDS: &[&str] = &[$(stringify!($b)),+];
+        const CONV_ALL_FIELDS: &[&str] = &[$(stringify!($f),)+ $(stringify!($b)),+];
+
+        fn conv_f64_mut<'a>(
+            c: &'a mut RustConvectionConstants,
+            key: &str,
+        ) -> Option<(&'static str, &'a mut f64)> {
+            match key {
+                $(stringify!($f) => Some((stringify!($f), &mut c.$f)),)+
+                _ => None,
+            }
+        }
+
+        fn conv_bool_mut<'a>(
+            c: &'a mut RustConvectionConstants,
+            key: &str,
+        ) -> Option<(&'static str, &'a mut bool)> {
+            match key {
+                $(stringify!($b) => Some((stringify!($b), &mut c.$b)),)+
+                _ => None,
+            }
+        }
+
+        fn conv_f64_values(c: &RustConvectionConstants) -> [f64; CONV_F64_FIELDS.len()] {
+            [$(c.$f),+]
+        }
+
+        fn conv_bool_values(c: &RustConvectionConstants) -> [bool; CONV_BOOL_FIELDS.len()] {
+            [$(c.$b),+]
+        }
+
+        #[inline(never)]
         fn parse_conv_constants_mapping(
             py: Python<'_>,
             mapping: &Bound<'_, PyAny>,
         ) -> PyResult<RustConvectionConstants> {
-            const FIELDS: &[&str] = &[$(stringify!($f),)+ $(stringify!($b)),+];
             let items = extract_mapping_items(py, mapping, "ConvectionConstants")?;
-            let mut seen: HashSet<&'static str> = HashSet::with_capacity(FIELDS.len());
+            let mut seen: HashSet<&'static str> = HashSet::with_capacity(CONV_ALL_FIELDS.len());
             let mut inner = RustConvectionConstants::default();
             for (k, v) in items {
-                match k.as_str() {
-                    $(
-                        stringify!($f) => {
-                            if !seen.insert(stringify!($f)) {
-                                return Err(PyValueError::new_err(format!(
-                                    "duplicate ConvectionConstants field {k:?}"
-                                )));
-                            }
-                            if let Some(parsed) = extract_opt_f64(Some(&v), stringify!($f))? {
-                                inner.$f = parsed;
-                            }
-                        }
-                    )+
-                    $(
-                        stringify!($b) => {
-                            if !seen.insert(stringify!($b)) {
-                                return Err(PyValueError::new_err(format!(
-                                    "duplicate ConvectionConstants field {k:?}"
-                                )));
-                            }
-                            if let Some(parsed) = extract_opt_bool(Some(&v), stringify!($b))? {
-                                inner.$b = parsed;
-                            }
-                        }
-                    )+
-                    _ => return Err(unknown_key_err("ConvectionConstants", &k, FIELDS)),
+                let canon = if let Some((canon, slot)) = conv_f64_mut(&mut inner, &k) {
+                    if let Some(parsed) = extract_opt_f64(Some(&v), canon)? {
+                        *slot = parsed;
+                    }
+                    canon
+                } else if let Some((canon, slot)) = conv_bool_mut(&mut inner, &k) {
+                    if let Some(parsed) = extract_opt_bool(Some(&v), canon)? {
+                        *slot = parsed;
+                    }
+                    canon
+                } else {
+                    return Err(unknown_key_err("ConvectionConstants", &k, CONV_ALL_FIELDS));
+                };
+                if !seen.insert(canon) {
+                    return Err(PyValueError::new_err(format!(
+                        "duplicate ConvectionConstants field {k:?}"
+                    )));
                 }
             }
             inner.validate().map_err(error_to_py)?;
             Ok(inner)
+        }
+
+        #[inline(never)]
+        fn apply_conv_kwargs(
+            mut inner: RustConvectionConstants,
+            fvals: &[Option<&Bound<'_, PyAny>>],
+            bvals: &[Option<&Bound<'_, PyAny>>],
+        ) -> PyResult<PyConvectionConstants> {
+            for (&name, opt) in CONV_F64_FIELDS.iter().zip(fvals.iter().copied()) {
+                if let Some(v) = extract_opt_f64(opt, name)? {
+                    let (_, slot) = conv_f64_mut(&mut inner, name).expect("valid field");
+                    *slot = v;
+                }
+            }
+            for (&name, opt) in CONV_BOOL_FIELDS.iter().zip(bvals.iter().copied()) {
+                if let Some(v) = extract_opt_bool(opt, name)? {
+                    let (_, slot) = conv_bool_mut(&mut inner, name).expect("valid field");
+                    *slot = v;
+                }
+            }
+            inner.validate().map_err(error_to_py)?;
+            Ok(PyConvectionConstants { inner })
+        }
+
+        #[inline(never)]
+        fn conv_fields_to_dict<'py>(
+            py: Python<'py>,
+            c: &RustConvectionConstants,
+            only_overrides: bool,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            let def = RustConvectionConstants::default();
+            let d = PyDict::new(py);
+            for ((&name, val), dval) in CONV_F64_FIELDS
+                .iter()
+                .zip(conv_f64_values(c))
+                .zip(conv_f64_values(&def))
+            {
+                if !only_overrides || val != dval {
+                    d.set_item(name, val)?;
+                }
+            }
+            for ((&name, val), dval) in CONV_BOOL_FIELDS
+                .iter()
+                .zip(conv_bool_values(c))
+                .zip(conv_bool_values(&def))
+            {
+                if !only_overrides || val != dval {
+                    d.set_item(name, val)?;
+                }
+            }
+            Ok(d)
         }
 
         #[pymethods]
@@ -102,19 +176,11 @@ macro_rules! define_convection_constants {
                 $($f: Option<&Bound<'_, PyAny>>,)+
                 $($b: Option<&Bound<'_, PyAny>>,)+
             ) -> PyResult<Self> {
-                let mut inner = RustConvectionConstants::default();
-                $(
-                    if let Some(v) = extract_opt_f64($f, stringify!($f))? {
-                        inner.$f = v;
-                    }
-                )+
-                $(
-                    if let Some(v) = extract_opt_bool($b, stringify!($b))? {
-                        inner.$b = v;
-                    }
-                )+
-                inner.validate().map_err(error_to_py)?;
-                Ok(Self { inner })
+                apply_conv_kwargs(
+                    RustConvectionConstants::default(),
+                    &[$($f),+],
+                    &[$($b),+],
+                )
             }
 
             #[classmethod]
@@ -146,26 +212,11 @@ macro_rules! define_convection_constants {
             }
 
             fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                let d = PyDict::new(py);
-                $(d.set_item(stringify!($f), self.inner.$f)?;)+
-                $(d.set_item(stringify!($b), self.inner.$b)?;)+
-                Ok(d)
+                conv_fields_to_dict(py, &self.inner, false)
             }
 
             fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                let def = RustConvectionConstants::default();
-                let d = PyDict::new(py);
-                $(
-                    if self.inner.$f != def.$f {
-                        d.set_item(stringify!($f), self.inner.$f)?;
-                    }
-                )+
-                $(
-                    if self.inner.$b != def.$b {
-                        d.set_item(stringify!($b), self.inner.$b)?;
-                    }
-                )+
-                Ok(d)
+                conv_fields_to_dict(py, &self.inner, true)
             }
 
             #[pyo3(signature = (*, $($f = None,)+ $($b = None),+))]
@@ -175,19 +226,7 @@ macro_rules! define_convection_constants {
                 $($f: Option<&Bound<'_, PyAny>>,)+
                 $($b: Option<&Bound<'_, PyAny>>,)+
             ) -> PyResult<Self> {
-                let mut inner = self.inner;
-                $(
-                    if let Some(v) = extract_opt_f64($f, stringify!($f))? {
-                        inner.$f = v;
-                    }
-                )+
-                $(
-                    if let Some(v) = extract_opt_bool($b, stringify!($b))? {
-                        inner.$b = v;
-                    }
-                )+
-                inner.validate().map_err(error_to_py)?;
-                Ok(Self { inner })
+                apply_conv_kwargs(self.inner, &[$($f),+], &[$($b),+])
             }
 
             fn __repr__(&self) -> String {
@@ -196,16 +235,24 @@ macro_rules! define_convection_constants {
                 }
                 let def = RustConvectionConstants::default();
                 let mut parts = Vec::new();
-                $(
-                    if self.inner.$f != def.$f {
-                        parts.push(format!("{}={:?}", stringify!($f), self.inner.$f));
+                for ((&name, val), dval) in CONV_F64_FIELDS
+                    .iter()
+                    .zip(conv_f64_values(&self.inner))
+                    .zip(conv_f64_values(&def))
+                {
+                    if val != dval {
+                        parts.push(format!("{name}={val:?}"));
                     }
-                )+
-                $(
-                    if self.inner.$b != def.$b {
-                        parts.push(format!("{}={:?}", stringify!($b), self.inner.$b));
+                }
+                for ((&name, val), dval) in CONV_BOOL_FIELDS
+                    .iter()
+                    .zip(conv_bool_values(&self.inner))
+                    .zip(conv_bool_values(&def))
+                {
+                    if val != dval {
+                        parts.push(format!("{name}={val:?}"));
                     }
-                )+
+                }
                 format!("ConvectionConstants({})", parts.join(", "))
             }
 
@@ -304,7 +351,9 @@ define_convection_constants!(
         ligh_area_exp,
         ligh_flash_energy_j,
         ligh_no_per_j,
-        ligh_no_molar_mass_kg
+        ligh_no_molar_mass_kg,
+        glaciated_rticecu_offset,
+        unglaciated_rticecu_offset
     ],
     bools: [
         lmfpen,

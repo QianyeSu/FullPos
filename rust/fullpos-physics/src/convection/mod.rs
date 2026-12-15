@@ -264,6 +264,10 @@ define_convection_constants!(
         ligh_no_per_j: 1.0e17,
         /// `CULINOX` NO molar mass [kg mol-1] (`0.0300061`).
         ligh_no_molar_mass_kg: 0.0300061,
+        /// Ice threshold offset below `T_ref` when `lmfglac = true` (`38.0`).
+        glaciated_rticecu_offset: GLACIATED_RTICECU_OFFSET,
+        /// Ice threshold offset below `T_ref` when `lmfglac = false` (`23.0`).
+        unglaciated_rticecu_offset: UNGLACIATED_RTICECU_OFFSET,
     ],
     bools: [
         /// `LMFPEN` (`true`).
@@ -338,7 +342,7 @@ impl ConvectionConstants {
             ligh_cold_depth_min, ligh_cbase_min_km, ligh_cbase_max_km, ligh_zhbmax_km,
             ligh_charge_scale, ligh_graup_fall_ms, ligh_snow_fall_ms,
             ligh_area_ref_scale, ligh_flash_energy_j, ligh_no_per_j,
-            ligh_no_molar_mass_kg
+            ligh_no_molar_mass_kg, glaciated_rticecu_offset, unglaciated_rticecu_offset
         );
         check_conv!(
             nonneg: entr_rh, dd_max_mf_up_frac, cupdra_entr_org_factor,
@@ -413,9 +417,9 @@ impl ResolvedConvectionConstants {
     pub fn new(c: ConvectionConstants) -> Result<Self> {
         c.validate()?;
         let rticecu_offset = if c.lmfglac {
-            GLACIATED_RTICECU_OFFSET
+            c.glaciated_rticecu_offset
         } else {
-            UNGLACIATED_RTICECU_OFFSET
+            c.unglaciated_rticecu_offset
         };
         Ok(Self {
             c,
