@@ -1,6 +1,8 @@
 //! PyO3 bindings for OpenIFS CY50R1 land-surface & surface-energy-balance routines:
 //! `VSFLX`, `VLAMSK`, `SURFSEB_CTL`, `VSURF`, `VEVAP`, `CANALB`, `SPPGUST`.
 
+use std::collections::HashSet;
+
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::land_surface::{
     diagnose_skin_conductivity_batch_with_constants,
@@ -13,93 +15,308 @@ use fullpos_physics::land_surface::{
     LandSurfaceConstants as RustLandSurfaceConstants,
 };
 use fullpos_physics::moist_thermo::MoistThermoConstants as RustMoistThermoConstants;
+use numpy::Element;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
-use crate::ffi::{borrow_1d, dispatch_f32_f64, into_pyarray_dyn, FfiFloat};
+use crate::ffi::{
+    borrow_1d, dispatch_f32_f64, extract_mapping_items, extract_opt_f64, into_pyarray_dyn,
+    unknown_key_err, BufND, FfiFloat,
+};
 use crate::{detach_scoped, error_to_py};
 
 use super::physics_convection::{borrow_opt_elem, borrow_req_elem};
-use super::{
-    all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_typed, box_dict, extract_moist_constants,
-    opt_slices_of, slices_of,
-};
+use super::{all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_typed, extract_moist_constants};
 
-define_py_constants!(
-    LandSurfaceConstants,
-    RustLandSurfaceConstants,
-    parse_land_surface_constants_mapping,
-    extract_land_surface_constants,
-    "Immutable, validated OpenIFS CY50R1 land-surface, soil, canopy, and urban constants.",
-    [
-        rvtmp2,
-        rsigma,
-        rlstt,
-        kappa,
-        pbl_height_m,
-        rugn,
-        rugna,
-        rugnb,
-        rsalin,
-        rh_ice_min_flk,
-        rvtrsr_low,
-        rvtrsr_high,
-        rlhaero,
-        rlhaeros,
-        rho_cp_snow_canopy,
-        rcepsw,
-        rvlamsk_desert,
-        rvlamsks_desert,
-        rvlamsk_snow,
-        rvlamsks_snow,
-        zepsf3,
-        vsurf_rva,
-        rsnlarge,
-        rsnlargesn,
-        rsnlargewt,
-        rsnsnow,
-        rsnsnowhveg,
-        rsnrttemp,
-        zsnow_glacier,
-        zsnow_sice,
-        rsn_glacier_thresh,
-        rqsncr,
-        rhoci,
-        rhoice,
-        rsminz,
-        fsntconda,
-        fsntcondb,
-        fsntcondc,
-        rlambdamin,
-        rlambdamax,
-        rlambdaice,
-        rlambdawat,
-        rkerst1,
-        rkerst2,
-        rkerst3,
-        rdaw1,
-        rtf1,
-        rtf2,
-        rclu,
-        rrsf1a,
-        rrsf1b,
-        rrsf1c,
-        rwcap,
-        rwpwp,
-        rwsat,
-        rlambdadry,
-        rlamsat1,
-        rvrsminb_default,
-        bare_soil_wilt_floor,
-        rurbtc,
-        rurbres,
-        urban_wall_albedo,
-        urban_road_albedo,
-        urban_canyon_hwr,
-        urban_sky_scatter_frac,
-        urban_tan_theta_floor
-    ]
+#[inline(always)]
+fn slice_arr<'a, T: Element, const N: usize>(bufs: &'a [BufND<'_, T>]) -> [&'a [T]; N] {
+    core::array::from_fn(|i| bufs[i].as_slice())
+}
+
+#[inline(always)]
+fn opt_slice_arr<'a, T: Element, const N: usize>(
+    bufs: &'a [Option<BufND<'_, T>>],
+) -> [Option<&'a [T]>; N] {
+    core::array::from_fn(|i| bufs[i].as_ref().map(BufND::as_slice))
+}
+
+#[inline(never)]
+fn box_dict_entries<'py, T: Element>(
+    py: Python<'py>,
+    entries: &mut [(&str, Vec<T>)],
+    shape: &[usize],
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (name, vec) in entries.iter_mut() {
+        dict.set_item(*name, into_pyarray_dyn(py, core::mem::take(vec), shape)?)?;
+    }
+    Ok(dict)
+}
+
+/// Immutable, validated OpenIFS CY50R1 land-surface, soil, canopy, and urban constants.
+#[pyclass(frozen, module = "fullpos._fullpos_rs")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LandSurfaceConstants {
+    pub(crate) inner: RustLandSurfaceConstants,
+}
+
+macro_rules! define_land_surface_constants_bindings {
+    ($($field:ident),+ $(,)?) => {
+        const LAND_SURFACE_FIELDS: &[&str] = &[$(stringify!($field)),+];
+        const N_LS_FIELDS: usize = LAND_SURFACE_FIELDS.len();
+
+        fn ls_f64_values(c: &RustLandSurfaceConstants) -> [f64; N_LS_FIELDS] {
+            [$(c.$field),+]
+        }
+
+        fn ls_f64_muts<'a>(c: &'a mut RustLandSurfaceConstants) -> [&'a mut f64; N_LS_FIELDS] {
+            [$(&mut c.$field),+]
+        }
+
+        #[pymethods]
+        impl LandSurfaceConstants {
+            $(
+                #[getter]
+                fn $field(&self) -> f64 {
+                    self.inner.$field
+                }
+            )+
+
+            #[new]
+            #[pyo3(signature = (*, $($field = None),+))]
+            #[allow(clippy::too_many_arguments)]
+            fn new($($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+                apply_ls_kwargs(RustLandSurfaceConstants::default(), &[$($field),+])
+            }
+
+            #[classmethod]
+            fn from_mapping(
+                cls: &Bound<'_, pyo3::types::PyType>,
+                mapping: &Bound<'_, PyAny>,
+            ) -> PyResult<Self> {
+                Ok(Self {
+                    inner: parse_land_surface_constants_mapping(cls.py(), mapping)?,
+                })
+            }
+
+            #[getter]
+            fn is_default(&self) -> bool {
+                self.inner.is_default()
+            }
+
+            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                ls_to_dict(py, &ls_f64_values(&self.inner))
+            }
+
+            fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                ls_overrides_dict(py, &ls_f64_values(&self.inner))
+            }
+
+            #[pyo3(signature = (*, $($field = None),+))]
+            #[allow(clippy::too_many_arguments)]
+            fn replace(&self, $($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+                apply_ls_kwargs(self.inner, &[$($field),+])
+            }
+
+            fn __repr__(&self) -> String {
+                ls_repr(&self.inner)
+            }
+
+            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+                let py = other.py();
+                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
+                    Ok((self.inner == rhs.inner)
+                        .into_pyobject(py)?
+                        .to_owned()
+                        .into_any()
+                        .unbind())
+                } else {
+                    Ok(py.NotImplemented())
+                }
+            }
+
+            fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+                let py = slf.py();
+                let from_mapping = slf.get_type().getattr("from_mapping")?;
+                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
+                PyTuple::new(py, [from_mapping, args.into_any()])
+            }
+        }
+    };
+}
+
+#[inline(never)]
+pub(crate) fn parse_land_surface_constants_mapping(
+    py: Python<'_>,
+    mapping: &Bound<'_, PyAny>,
+) -> PyResult<RustLandSurfaceConstants> {
+    let items = extract_mapping_items(py, mapping, "LandSurfaceConstants")?;
+    let mut seen: HashSet<&'static str> = HashSet::with_capacity(N_LS_FIELDS);
+    let mut inner = RustLandSurfaceConstants::default();
+    let slots = ls_f64_muts(&mut inner);
+    for (k, v) in items {
+        let Some(idx) = LAND_SURFACE_FIELDS.iter().position(|&f| f == k.as_str()) else {
+            return Err(unknown_key_err(
+                "LandSurfaceConstants",
+                &k,
+                LAND_SURFACE_FIELDS,
+            ));
+        };
+        let canon = LAND_SURFACE_FIELDS[idx];
+        if !seen.insert(canon) {
+            return Err(PyValueError::new_err(format!(
+                "duplicate LandSurfaceConstants field {k:?}"
+            )));
+        }
+        if let Some(parsed) = extract_opt_f64(Some(&v), canon)? {
+            *slots[idx] = parsed;
+        }
+    }
+    inner.validate().map_err(error_to_py)?;
+    Ok(inner)
+}
+
+pub(crate) fn extract_land_surface_constants(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<RustLandSurfaceConstants>> {
+    let Some(val) = obj.filter(|v| !v.is_none()) else {
+        return Ok(None);
+    };
+    if let Ok(bound) = val.extract::<PyRef<'_, LandSurfaceConstants>>() {
+        return Ok((!bound.inner.is_default()).then_some(bound.inner));
+    }
+    let parsed = parse_land_surface_constants_mapping(py, val)?;
+    Ok((!parsed.is_default()).then_some(parsed))
+}
+
+#[inline(never)]
+fn apply_ls_kwargs(
+    mut inner: RustLandSurfaceConstants,
+    vals: &[Option<&Bound<'_, PyAny>>],
+) -> PyResult<LandSurfaceConstants> {
+    for ((&name, opt), slot) in LAND_SURFACE_FIELDS
+        .iter()
+        .zip(vals.iter().copied())
+        .zip(ls_f64_muts(&mut inner))
+    {
+        if let Some(v) = extract_opt_f64(opt, name)? {
+            *slot = v;
+        }
+    }
+    inner.validate().map_err(error_to_py)?;
+    Ok(LandSurfaceConstants { inner })
+}
+
+#[inline(never)]
+fn ls_to_dict<'py>(py: Python<'py>, vals: &[f64; N_LS_FIELDS]) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for (&name, &val) in LAND_SURFACE_FIELDS.iter().zip(vals.iter()) {
+        d.set_item(name, val)?;
+    }
+    Ok(d)
+}
+
+#[inline(never)]
+fn ls_overrides_dict<'py>(
+    py: Python<'py>,
+    vals: &[f64; N_LS_FIELDS],
+) -> PyResult<Bound<'py, PyDict>> {
+    let defs = ls_f64_values(&RustLandSurfaceConstants::default());
+    let d = PyDict::new(py);
+    for ((&name, &val), &dval) in LAND_SURFACE_FIELDS.iter().zip(vals.iter()).zip(defs.iter()) {
+        if val != dval {
+            d.set_item(name, val)?;
+        }
+    }
+    Ok(d)
+}
+
+#[inline(never)]
+fn ls_repr(c: &RustLandSurfaceConstants) -> String {
+    if c.is_default() {
+        return "LandSurfaceConstants()".to_string();
+    }
+    let vals = ls_f64_values(c);
+    let defs = ls_f64_values(&RustLandSurfaceConstants::default());
+    let mut parts = Vec::new();
+    for ((&name, &val), &dval) in LAND_SURFACE_FIELDS.iter().zip(vals.iter()).zip(defs.iter()) {
+        if val != dval {
+            parts.push(format!("{name}={val:?}"));
+        }
+    }
+    format!("LandSurfaceConstants({})", parts.join(", "))
+}
+
+define_land_surface_constants_bindings!(
+    rvtmp2,
+    rsigma,
+    rlstt,
+    kappa,
+    pbl_height_m,
+    rugn,
+    rugna,
+    rugnb,
+    rsalin,
+    rh_ice_min_flk,
+    rvtrsr_low,
+    rvtrsr_high,
+    rlhaero,
+    rlhaeros,
+    rho_cp_snow_canopy,
+    rcepsw,
+    rvlamsk_desert,
+    rvlamsks_desert,
+    rvlamsk_snow,
+    rvlamsks_snow,
+    zepsf3,
+    vsurf_rva,
+    rsnlarge,
+    rsnlargesn,
+    rsnlargewt,
+    rsnsnow,
+    rsnsnowhveg,
+    rsnrttemp,
+    zsnow_glacier,
+    zsnow_sice,
+    rsn_glacier_thresh,
+    rqsncr,
+    rhoci,
+    rhoice,
+    rsminz,
+    fsntconda,
+    fsntcondb,
+    fsntcondc,
+    rlambdamin,
+    rlambdamax,
+    rlambdaice,
+    rlambdawat,
+    rkerst1,
+    rkerst2,
+    rkerst3,
+    rdaw1,
+    rtf1,
+    rtf2,
+    rclu,
+    rrsf1a,
+    rrsf1b,
+    rrsf1c,
+    rwcap,
+    rwpwp,
+    rwsat,
+    rlambdadry,
+    rlamsat1,
+    rvrsminb_default,
+    bare_soil_wilt_floor,
+    rurbtc,
+    rurbres,
+    urban_wall_albedo,
+    urban_road_albedo,
+    urban_canyon_hwr,
+    urban_sky_scatter_frac,
+    urban_tan_theta_floor
 );
 
 // ---------------------------------------------------------------------------
@@ -149,8 +366,8 @@ fn run_vsflx_typed<'py, T: FfiFloat>(
         ],
     )?;
     let opt = borrow_opt_typed::<T>(py, &[("u_curr", u_curr), ("v_curr", v_curr)], &shape)?;
-    let s = slices_of(&req);
-    let o = opt_slices_of(&opt);
+    let s: [&[T]; 13] = slice_arr(&req);
+    let o: [Option<&[T]>; 2] = opt_slice_arr(&opt);
     let batch = detach_scoped(py, || {
         diagnose_surface_kinematic_fluxes_batch_with_constants(
             s[0],
@@ -175,9 +392,9 @@ fn run_vsflx_typed<'py, T: FfiFloat>(
         )
     })
     .map_err(error_to_py)?;
-    box_dict(
+    box_dict_entries(
         py,
-        vec![
+        &mut [
             ("kmfl", batch.kmfl),
             ("khfl", batch.khfl),
             ("kqfl", batch.kqfl),
@@ -300,11 +517,11 @@ fn run_vlamsk_typed<'py, T: FfiFloat>(
         &col_shape,
     )?;
     let col_opt_u = borrow_opt_elem::<u8>(py, &[("ksoty", ksoty)], "uint8", &col_shape)?;
-    let tr = slices_of(&tile_req);
-    let cr = slices_of(&col_req_f);
+    let tr: [&[T]; 2] = slice_arr(&tile_req);
+    let cr: [&[T]; 2] = slice_arr(&col_req_f);
     let cb = col_req_b[0].as_slice();
-    let cu = slices_of(&col_req_u);
-    let co = opt_slices_of(&col_opt_f);
+    let cu: [&[u8]; 2] = slice_arr(&col_req_u);
+    let co: [Option<&[T]>; 9] = opt_slice_arr(&col_opt_f);
     let ksoty_s = col_opt_u[0].as_ref().map(|b| b.as_slice());
 
     let out = detach_scoped(py, || {
@@ -504,8 +721,8 @@ fn run_surfseb_typed<'py, T: FfiFloat>(
         &col_shape,
     )?;
     let col_opt = borrow_opt_elem::<T>(py, &[("hlice", hlice)], T::DTYPE_NAME, &col_shape)?;
-    let t = slices_of(&tile_req);
-    let c = slices_of(&col_req);
+    let t: [&[T]; 12] = slice_arr(&tile_req);
+    let c: [&[T]; 7] = slice_arr(&col_req);
     let hlice_s = col_opt[0].as_ref().map(|b| b.as_slice());
 
     let batch = detach_scoped(py, || {
@@ -541,9 +758,9 @@ fn run_surfseb_typed<'py, T: FfiFloat>(
     .map_err(error_to_py)?;
 
     let tile_shape = [ntiles, ncol];
-    let dict = box_dict(
+    let dict = box_dict_entries(
         py,
-        vec![
+        &mut [
             ("js", batch.js),
             ("jq", batch.jq),
             ("ssk", batch.ssk),
@@ -715,10 +932,10 @@ fn run_vsurf_typed<'py, T: FfiFloat>(
         T::DTYPE_NAME,
         &col_shape,
     )?;
-    let l = slices_of(&lay_req);
-    let f = slices_of(&col_req_f);
-    let u = slices_of(&col_req_u);
-    let o = opt_slices_of(&col_opt_f);
+    let l: [&[T]; 2] = slice_arr(&lay_req);
+    let f: [&[T]; 11] = slice_arr(&col_req_f);
+    let u: [&[u8]; 3] = slice_arr(&col_req_u);
+    let o: [Option<&[T]>; 12] = opt_slice_arr(&col_opt_f);
     let sd = soil_d.as_ref().map(|b| b.as_slice());
 
     let batch = detach_scoped(py, || {
@@ -765,9 +982,9 @@ fn run_vsurf_typed<'py, T: FfiFloat>(
     })
     .map_err(error_to_py)?;
 
-    box_dict(
+    box_dict_entries(
         py,
-        vec![
+        &mut [
             ("qs", batch.qs),
             ("dqs_dt", batch.dqs_dt),
             ("qsam", batch.qsam),
@@ -952,7 +1169,7 @@ fn run_vevap_typed<'py, T: FfiFloat>(
             ("weths", weths),
         ],
     )?;
-    let s = slices_of(&req);
+    let s: [&[T]; 13] = slice_arr(&req);
     let batch = detach_scoped(py, || {
         diagnose_surface_evap_partition_batch_with_constants(
             s[0],
@@ -975,9 +1192,9 @@ fn run_vevap_typed<'py, T: FfiFloat>(
         )
     })
     .map_err(error_to_py)?;
-    box_dict(
+    box_dict_entries(
         py,
-        vec![
+        &mut [
             ("cpts", batch.cpts),
             ("csat", batch.csat),
             ("cair", batch.cair),
@@ -1064,7 +1281,7 @@ fn run_canalb_typed<'py, T: FfiFloat>(
         &shape,
     )?;
     let mu0_s = req[0].as_slice();
-    let o = opt_slices_of(&opt);
+    let o: [Option<&[T]>; 3] = opt_slice_arr(&opt);
     let out = detach_scoped(py, || {
         diagnose_urban_canyon_albedo_batch_with_constants(mu0_s, o[0], o[1], o[2], ls.as_ref())
     })
@@ -1123,7 +1340,7 @@ fn run_sppgust_typed<'py, T: FfiFloat>(
             ("v10m", v10m),
         ],
     )?;
-    let s = slices_of(&req);
+    let s: [&[T]; 5] = slice_arr(&req);
     let out = detach_scoped(py, || {
         diagnose_surface_gust_batch_with_constants(s[0], s[1], s[2], s[3], s[4], ls.as_ref())
     })
@@ -1178,10 +1395,12 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use fullpos_core::wind_gust_turbulent_term;
     use fullpos_physics::land_surface::{
-        diagnose_surface_gust_point, DEFAULT_KAPPA, DEFAULT_PBL_HEIGHT_M, DEFAULT_RUGN,
+        diagnose_surface_gust_batch, diagnose_surface_gust_point, DEFAULT_KAPPA,
+        DEFAULT_PBL_HEIGHT_M, DEFAULT_RUGN,
     };
-    use fullpos_vertical::weather::wind_gust_turbulent_term;
+    use fullpos_vertical::weather::diagnose_wind_gust;
 
     #[test]
     fn sppgust_matches_vertical_weather_turbulent_gust_term() {
@@ -1195,10 +1414,45 @@ mod tests {
             let g_land = diagnose_surface_gust_point(z0m, buom, ustar, u10m, v10m).unwrap();
             let spd10 = u10m.hypot(v10m);
             let zeta = -DEFAULT_KAPPA * DEFAULT_PBL_HEIGHT_M * buom / (ustar * ustar * ustar);
-            let g_vert = wind_gust_turbulent_term(spd10, ustar, zeta, DEFAULT_RUGN);
+            let g_core = wind_gust_turbulent_term(spd10, ustar, zeta, DEFAULT_RUGN);
             assert!(
-                (g_land - g_vert).abs() <= 1e-15,
-                "mismatch for ({z0m}, {buom}, {ustar}): land={g_land} vert={g_vert}"
+                (g_land - g_core).abs() <= 1e-15,
+                "core mismatch for ({z0m}, {buom}, {ustar}): land={g_land} core={g_core}"
+            );
+
+            let obukhov = if buom == 0.0 {
+                0.0
+            } else {
+                -(ustar * ustar * ustar) / (DEFAULT_KAPPA * buom)
+            };
+            let g_land_b =
+                diagnose_surface_gust_batch(&[z0m], &[buom], &[ustar], &[u10m], &[v10m]).unwrap();
+            let g_vert = diagnose_wind_gust(
+                &[u10m],
+                Some(&[v10m]),
+                Some(&[ustar]),
+                None,
+                Some(&[obukhov]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                DEFAULT_RUGN,
+                0.0,
+                DEFAULT_PBL_HEIGHT_M,
+                0.05,
+                0.0,
+                0.01,
+            )
+            .unwrap();
+            assert!(
+                (g_land_b[0] - g_vert[0]).abs() <= 1e-14,
+                "weather mismatch for ({z0m}, {buom}, {ustar}): land={} vert={}",
+                g_land_b[0],
+                g_vert[0]
             );
         }
     }

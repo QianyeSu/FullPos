@@ -44,8 +44,8 @@ LandSurfaceConstantsLike = Union["LandSurfaceConstants", Mapping[str, float], No
 
 _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "kmfl": {"units": "m2 s-2", "long_name": "Surface kinematic momentum flux"},
-    "khfl": {"units": "W m-2", "long_name": "Surface kinematic sensible heat flux"},
-    "kqfl": {"units": "kg m-2 s-1", "long_name": "Surface kinematic moisture flux"},
+    "khfl": {"units": "K m s-1", "long_name": "Surface kinematic sensible heat flux"},
+    "kqfl": {"units": "kg kg-1 m s-1", "long_name": "Surface kinematic moisture flux"},
     "lamsk": {"units": "W m-2 K-1", "long_name": "Tiled skin-layer thermal conductivity"},
     "js": {"units": "W m-2", "long_name": "Tiled dry static energy surface flux"},
     "jq": {"units": "kg m-2 s-1", "long_name": "Tiled surface moisture flux"},

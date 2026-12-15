@@ -7,11 +7,11 @@ use core::f64::consts::PI;
 
 use fullpos_core::streaming::{for_each_col_tile, should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{clamp_max_nan, clamp_min_nan, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, ColTilePtr};
-use crate::moist_thermo::MoistThermoConstants;
+use crate::moist_thermo::{tetens_liquid_ice_es_and_desu, MoistThermoConstants};
 
 use super::{
     clamp_soil_type, clamp_veg_type, compute_root_fractions, resolve_land_surface_env,
@@ -49,17 +49,9 @@ pub struct SurfaceCanopyResistanceBatch<T: FullposFloat> {
 
 #[inline(always)]
 fn surf_foeew(env: &ResolvedLandSurfaceEnv, t: f64) -> (f64, f64) {
-    if t >= env.rtt {
-        let es = env.r2es * (env.r3les * (t - env.rtt) / (t - env.r4les)).exp();
-        let d = t - env.r4les;
-        let desu = env.r5les / (d * d);
-        (es, desu)
-    } else {
-        let es = env.r2es * (env.r3ies * (t - env.rtt) / (t - env.r4ies)).exp();
-        let d = t - env.r4ies;
-        let desu = env.r5ies / (d * d);
-        (es, desu)
-    }
+    tetens_liquid_ice_es_and_desu(
+        t, env.rtt, env.r2es, env.r3les, env.r4les, env.r5les, env.r3ies, env.r4ies, env.r5ies,
+    )
 }
 
 #[inline(never)]
@@ -113,6 +105,30 @@ fn vsurf_col_core(
         || !frti_8.is_finite()
         || !frti_9.is_finite()
         || p_surf <= 0.0;
+    if !bad {
+        for opt in [
+            rvcovl_ov,
+            rvcovh_ov,
+            rvhstrl_ov,
+            rvhstrh_ov,
+            rvrsminl_ov,
+            rvrsminh_ov,
+            rvrsminb_ov,
+            wetb_in,
+            wetl_in,
+            wetlu_in,
+            weth_in,
+            weths_in,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !opt.is_finite() {
+                bad = true;
+                break;
+            }
+        }
+    }
     if !bad {
         for k in 0..klevs {
             if !wsa_col[k].is_finite() || !tsa_col[k].is_finite() {
@@ -246,8 +262,14 @@ fn vsurf_col_core(
         let (es_air, _) = surf_foeew(env, t_lev);
         let zqsair_raw = es_air / p_surf;
         let zqsair = zqsair_raw / (1.0 - env.retv * zqsair_raw);
-        let zf3l = (-zhstrl * (zqsair - q_lev)).exp().min(1.0).max(ls.zepsf3);
-        let zf3h = (-zhstrh * (zqsair - q_lev)).exp().min(1.0).max(ls.zepsf3);
+        let zf3l = clamp_min_nan(
+            clamp_max_nan((-zhstrl * (zqsair - q_lev)).exp(), 1.0),
+            ls.zepsf3,
+        );
+        let zf3h = clamp_min_nan(
+            clamp_max_nan((-zhstrh * (zqsair - q_lev)).exp(), 1.0),
+            ls.zepsf3,
+        );
 
         let c_wetl = if zlailsc != 0.0 {
             zrsminl / (zlailsc * zf1l * zf2l * zf3l)
@@ -811,7 +833,7 @@ fn canalb_point_core(
         || !wall_alb.is_finite()
         || !road_alb.is_finite()
         || !hwr.is_finite()
-        || mu0 < -1.0
+        || mu0 < 0.0
         || mu0 > 1.0
         || hwr <= 0.0
         || !(0.0..=1.0).contains(&wall_alb)
@@ -826,7 +848,7 @@ fn canalb_point_core(
         var1 = env.ls.urban_tan_theta_floor;
     }
     let omega0_raw = 1.0 / (var1 * hwr);
-    let var1_c = omega0_raw.min(1.0);
+    let var1_c = clamp_max_nan(omega0_raw, 1.0);
     let omega0 = var1_c.asin();
     let x_r = (2.0 / PI) * (omega0 - hwr * var1_c * (1.0 - omega0.cos()));
     let x_w = (1.0 - x_r) / (2.0 * hwr);

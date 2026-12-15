@@ -414,8 +414,54 @@ def test_f32_nan_zero_length_noncontiguous_xarray_dask_and_errors() -> None:
     assert diagnose_surface_kinematic_fluxes(*([empty] * 13))["kmfl"].shape == (0,)
     assert diagnose_surface_evap_partition(*([empty] * 13))["csat"].shape == (0,)
 
-    nan_alb = diagnose_urban_canyon_albedo(np.array([0.5, np.nan]))
-    assert np.isfinite(nan_alb[0]) and np.isnan(nan_alb[1])
+    nan_alb = diagnose_urban_canyon_albedo(np.array([0.0, 0.5, np.nan, -0.01, -0.5, -0.95]))
+    assert np.isfinite(nan_alb[0]) and np.isfinite(nan_alb[1])
+    assert np.all(np.isnan(nan_alb[2:]))
+
+    vs_case = cases["vsurf"]
+    hstr_nan = np.full(vs_case["ncol"], 0.03, dtype=np.float64)
+    hstr_nan[1] = np.nan
+    nan_vsurf = diagnose_surface_canopy_resistance(
+        np.asarray(vs_case["wsa_m1m"], dtype=np.float64),
+        np.asarray(vs_case["tsa_m1m"], dtype=np.float64),
+        np.asarray(vs_case["t_lev"], dtype=np.float64),
+        np.asarray(vs_case["q_lev"], dtype=np.float64),
+        np.asarray(vs_case["p_surf"], dtype=np.float64),
+        np.asarray(vs_case["tsk_m1m"], dtype=np.float64),
+        np.asarray(vs_case["srfd"], dtype=np.float64),
+        np.asarray(vs_case["raq"], dtype=np.float64),
+        np.asarray(vs_case["plail"], dtype=np.float64),
+        np.asarray(vs_case["plaih"], dtype=np.float64),
+        np.asarray(vs_case["frti_7"], dtype=np.float64),
+        np.asarray(vs_case["frti_8"], dtype=np.float64),
+        np.asarray(vs_case["frti_9"], dtype=np.float64),
+        np.asarray(vs_case["ktvl"], dtype=np.uint8),
+        np.asarray(vs_case["ktvh"], dtype=np.uint8),
+        np.asarray(vs_case["ksoty"], dtype=np.uint8),
+        rvhstrl=hstr_nan,
+        axis=0,
+    )
+    assert np.isfinite(nan_vsurf["wetl"][0]) and np.isnan(nan_vsurf["wetl"][1])
+
+    flx_case = cases["vsflx"]
+    flx_da = diagnose_surface_kinematic_fluxes(
+        xr.DataArray(np.asarray(flx_case["u"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["v"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["t"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["q"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["ps"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["cptgz_lev"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["cpts"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["qs"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["cfm"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["cfh"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["cfq"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["cair"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(np.asarray(flx_case["csat"], dtype=np.float64), dims=("col",)),
+    )
+    assert flx_da["kmfl"].attrs["units"] == "m2 s-2"
+    assert flx_da["khfl"].attrs["units"] == "K m s-1"
+    assert flx_da["kqfl"].attrs["units"] == "kg kg-1 m s-1"
     nan_gust = diagnose_surface_gust(
         np.array([0.05, 0.05]),
         np.array([0.002, 0.0]),

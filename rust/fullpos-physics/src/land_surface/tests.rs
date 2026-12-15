@@ -479,6 +479,95 @@ fn vsurf_jarvis_stewart_vevap_and_constants() {
     .expect("vsurf tile 4");
     assert!((res_custom.wetlu[0] - res_t4.wetlu[0]).abs() > 1.0);
 
+    // Optional SDP / resistance overrides with NaN must propagate NaN (never swallowed by min/max)
+    let nan_ov = [f64::NAN, 0.03];
+    let res_nan_hstrl = diagnose_surface_canopy_resistance_batch_with_constants(
+        &wsa,
+        &tsa,
+        &t_lev,
+        &q_lev,
+        &p_surf,
+        &tsk_m1m,
+        &srfd,
+        &raq,
+        &plail,
+        &plaih,
+        &frti_7,
+        &frti_8,
+        &frti_9,
+        &ktvl,
+        &ktvh,
+        &ksoty,
+        None,
+        None,
+        None,
+        Some(&nan_ov),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        klevs,
+        ncol,
+        4,
+        false,
+        true,
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("vsurf nan rvhstrl");
+    assert!(res_nan_hstrl.qs[0].is_nan() && res_nan_hstrl.wetl[0].is_nan());
+    assert!(res_nan_hstrl.wetl[1].is_finite());
+
+    let res_nan_hstrh = diagnose_surface_canopy_resistance_batch_with_constants(
+        &wsa,
+        &tsa,
+        &t_lev,
+        &q_lev,
+        &p_surf,
+        &tsk_m1m,
+        &srfd,
+        &raq,
+        &plail,
+        &plaih,
+        &frti_7,
+        &frti_8,
+        &frti_9,
+        &ktvl,
+        &ktvh,
+        &ksoty,
+        None,
+        None,
+        None,
+        None,
+        Some(&[0.03, f64::NAN]),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        klevs,
+        ncol,
+        6,
+        false,
+        true,
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("vsurf nan rvhstrh");
+    assert!(res_nan_hstrh.weth[0].is_finite() && res_nan_hstrh.weth[1].is_nan());
+
     // Feed into VEVAP for tile 6 and tile 10
     let evap = diagnose_surface_evap_partition_batch(
         &[1.0e-3, 1.0e-3],
@@ -600,12 +689,13 @@ fn vsurf_jarvis_stewart_vevap_and_constants() {
 
 #[test]
 fn canalb_bounds_precision_nan_and_constants() {
-    let mu0 = [0.0_f64, 0.05, 0.5, 1.0, f64::NAN];
+    let mu0 = [0.0_f64, 0.05, 0.5, 1.0, f64::NAN, -0.01, -0.5, -0.95];
     let out64 = diagnose_urban_canyon_albedo_batch(&mu0).expect("canalb64");
     for v in &out64[..4] {
         assert!(v.is_finite() && (0.0..=1.0).contains(v));
     }
     assert!(out64[4].is_nan());
+    assert!(out64[5].is_nan() && out64[6].is_nan() && out64[7].is_nan());
     let pt = diagnose_urban_canyon_albedo_point(0.5).expect("point");
     assert!((pt - out64[2]).abs() < 1e-15);
 
@@ -661,4 +751,16 @@ fn sppgust_regimes_precision_nan_and_constants() {
         diagnose_surface_gust_point_with_constants(0.05, -0.002, 0.4, 8.0, 6.0, Some(&custom))
             .expect("cust");
     assert!((g_cust - (10.0 + 8.5 * 0.4)).abs() < 1e-13);
+
+    // Alignment with shared fullpos_core::wind_gust_turbulent_term
+    let zidl_u = -DEFAULT_PBL_HEIGHT_M * DEFAULT_KAPPA * 0.005 / (0.35_f64.powi(3));
+    assert_eq!(
+        g_unst,
+        fullpos_core::wind_gust_turbulent_term(5.0, 0.35, zidl_u, DEFAULT_RUGN)
+    );
+    let zidl_n = -DEFAULT_PBL_HEIGHT_M * DEFAULT_KAPPA * (-0.002) / (0.4_f64.powi(3));
+    assert_eq!(
+        g_neut,
+        fullpos_core::wind_gust_turbulent_term(10.0, 0.4, zidl_n, DEFAULT_RUGN)
+    );
 }

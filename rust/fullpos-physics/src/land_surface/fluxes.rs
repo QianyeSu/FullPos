@@ -6,7 +6,7 @@
 
 use fullpos_core::streaming::{for_each_col_tile, should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{wind_gust_turbulent_term_with_ratio, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, ColTilePtr};
@@ -1144,11 +1144,7 @@ fn sppgust_point_core(
     let ls = &env.ls;
     let zidl = -ls.pbl_height_m * ls.kappa * buom / (ustar * ustar * ustar);
     let zff10 = u10m.hypot(v10m);
-    if zidl >= 0.0 {
-        zff10 + ustar * ls.rugn
-    } else {
-        zff10 + ustar * ls.rugn * (1.0 - (ls.rugna / ls.rugnb) * zidl).cbrt()
-    }
+    wind_gust_turbulent_term_with_ratio(zff10, ustar, zidl, ls.rugn, ls.rugna / ls.rugnb)
 }
 
 /// Diagnose 10 m wind gust `[m s-1]` (`SPPGUST`) at a single point with default constants.
