@@ -207,6 +207,7 @@ fn gwd_bool_mut<'a>(
     }
 }
 
+#[inline(never)]
 fn gwd_fields_to_dict<'py>(
     py: Python<'py>,
     c: &RustGravityWaveConstants,
@@ -273,6 +274,7 @@ fn set_gwd_field(
     Err(unknown_key_err("GravityWaveConstants", key, GWD_ALL_FIELDS))
 }
 
+#[inline(never)]
 fn parse_gwd_constants_mapping(
     py: Python<'_>,
     mapping: &Bound<'_, PyAny>,
@@ -292,11 +294,12 @@ fn parse_gwd_constants_mapping(
     Ok(inner)
 }
 
+#[inline(never)]
 fn apply_gwd_kwargs(
     mut inner: RustGravityWaveConstants,
-    pairs: &[(&str, Option<&Bound<'_, PyAny>>)],
+    vals: &[Option<&Bound<'_, PyAny>>],
 ) -> PyResult<PyGravityWaveConstants> {
-    for &(name, opt) in pairs {
+    for (&name, opt) in GWD_ALL_FIELDS.iter().zip(vals.iter().copied()) {
         if opt.is_some() {
             set_gwd_field(&mut inner, name, opt)?;
         }
@@ -400,31 +403,14 @@ impl_gwd_getters!(
             apply_gwd_kwargs(
                 RustGravityWaveConstants::default(),
                 &[
-                    ("gkdrag", gkdrag), ("gkwake", gkwake), ("grcrit", grcrit),
-                    ("gfrcrit", gfrcrit), ("gvsec", gvsec), ("gssec", gssec),
-                    ("gtsec", gtsec), ("grfplm", grfplm), ("gtenlim", gtenlim),
-                    ("sso_active_hstd_min_m", sso_active_hstd_min_m),
-                    ("breaking_nu_crit", breaking_nu_crit),
-                    ("sugwd_zpr_pa", sugwd_zpr_pa),
-                    ("sugwd_zsigt", sugwd_zsigt),
-                    ("sugwd_zplim_high_res_pa", sugwd_zplim_high_res_pa),
-                    ("sugwd_zplim_low_res_pa", sugwd_zplim_low_res_pa),
-                    ("zcimax", zcimax),
-                    ("zcimin_operational", zcimin_operational),
-                    ("zcimin_simplified", zcimin_simplified),
-                    ("zgam", zgam),
-                    ("zdxa", zdxa),
-                    ("zdxb", zdxb),
-                    ("rlpdrag", rlpdrag), ("gfluxlaun", gfluxlaun), ("gfluxlaun2", gfluxlaun2),
-                    ("gfluxlaun3", gfluxlaun3), ("gcstar", gcstar), ("gmstar_l1", gmstar_l1),
-                    ("gmstar_l2", gmstar_l2), ("gmstar_l3", gmstar_l3), ("gptwo", gptwo),
-                    ("gtphygwwms", gtphygwwms), ("ggaussa", ggaussa), ("ggaussb1", ggaussb1),
-                    ("ggaussb2", ggaussb2), ("ggaussb3", ggaussb3), ("gcoeff", gcoeff),
-                    ("zlaunchp1", zlaunchp1), ("zlaunchp2", zlaunchp2), ("zlaunchp3", zlaunchp3),
-                    ("rplrg", rplrg), ("ndiff_strato", ndiff_strato), ("nlaunchlev", nlaunchlev),
-                    ("nslope", nslope), ("ngauss", ngauss), ("lrdiff_strato", lrdiff_strato),
-                    ("ldiag_strato", ldiag_strato), ("lphylin", lphylin), ("lozpr", lozpr),
-                    ("lgacalc", lgacalc), ("lgsatl", lgsatl), ("lgindl", lgindl),
+                    gkdrag, gkwake, grcrit, gfrcrit, gvsec, gssec, gtsec, grfplm, gtenlim,
+                    sso_active_hstd_min_m, breaking_nu_crit, sugwd_zpr_pa, sugwd_zsigt,
+                    sugwd_zplim_high_res_pa, sugwd_zplim_low_res_pa, zcimax, zcimin_operational,
+                    zcimin_simplified, zgam, zdxa, zdxb, rlpdrag, gfluxlaun, gfluxlaun2,
+                    gfluxlaun3, gcstar, gmstar_l1, gmstar_l2, gmstar_l3, gptwo, gtphygwwms,
+                    ggaussa, ggaussb1, ggaussb2, ggaussb3, gcoeff, zlaunchp1, zlaunchp2,
+                    zlaunchp3, rplrg, ndiff_strato, nlaunchlev, nslope, ngauss, lrdiff_strato,
+                    ldiag_strato, lphylin, lozpr, lgacalc, lgsatl, lgindl,
                 ],
             )
         }
@@ -507,31 +493,14 @@ impl_gwd_getters!(
             apply_gwd_kwargs(
                 self.inner,
                 &[
-                    ("gkdrag", gkdrag), ("gkwake", gkwake), ("grcrit", grcrit),
-                    ("gfrcrit", gfrcrit), ("gvsec", gvsec), ("gssec", gssec),
-                    ("gtsec", gtsec), ("grfplm", grfplm), ("gtenlim", gtenlim),
-                    ("sso_active_hstd_min_m", sso_active_hstd_min_m),
-                    ("breaking_nu_crit", breaking_nu_crit),
-                    ("sugwd_zpr_pa", sugwd_zpr_pa),
-                    ("sugwd_zsigt", sugwd_zsigt),
-                    ("sugwd_zplim_high_res_pa", sugwd_zplim_high_res_pa),
-                    ("sugwd_zplim_low_res_pa", sugwd_zplim_low_res_pa),
-                    ("zcimax", zcimax),
-                    ("zcimin_operational", zcimin_operational),
-                    ("zcimin_simplified", zcimin_simplified),
-                    ("zgam", zgam),
-                    ("zdxa", zdxa),
-                    ("zdxb", zdxb),
-                    ("rlpdrag", rlpdrag), ("gfluxlaun", gfluxlaun), ("gfluxlaun2", gfluxlaun2),
-                    ("gfluxlaun3", gfluxlaun3), ("gcstar", gcstar), ("gmstar_l1", gmstar_l1),
-                    ("gmstar_l2", gmstar_l2), ("gmstar_l3", gmstar_l3), ("gptwo", gptwo),
-                    ("gtphygwwms", gtphygwwms), ("ggaussa", ggaussa), ("ggaussb1", ggaussb1),
-                    ("ggaussb2", ggaussb2), ("ggaussb3", ggaussb3), ("gcoeff", gcoeff),
-                    ("zlaunchp1", zlaunchp1), ("zlaunchp2", zlaunchp2), ("zlaunchp3", zlaunchp3),
-                    ("rplrg", rplrg), ("ndiff_strato", ndiff_strato), ("nlaunchlev", nlaunchlev),
-                    ("nslope", nslope), ("ngauss", ngauss), ("lrdiff_strato", lrdiff_strato),
-                    ("ldiag_strato", ldiag_strato), ("lphylin", lphylin), ("lozpr", lozpr),
-                    ("lgacalc", lgacalc), ("lgsatl", lgsatl), ("lgindl", lgindl),
+                    gkdrag, gkwake, grcrit, gfrcrit, gvsec, gssec, gtsec, grfplm, gtenlim,
+                    sso_active_hstd_min_m, breaking_nu_crit, sugwd_zpr_pa, sugwd_zsigt,
+                    sugwd_zplim_high_res_pa, sugwd_zplim_low_res_pa, zcimax, zcimin_operational,
+                    zcimin_simplified, zgam, zdxa, zdxb, rlpdrag, gfluxlaun, gfluxlaun2,
+                    gfluxlaun3, gcstar, gmstar_l1, gmstar_l2, gmstar_l3, gptwo, gtphygwwms,
+                    ggaussa, ggaussb1, ggaussb2, ggaussb3, gcoeff, zlaunchp1, zlaunchp2,
+                    zlaunchp3, rplrg, ndiff_strato, nlaunchlev, nslope, ngauss, lrdiff_strato,
+                    ldiag_strato, lphylin, lozpr, lgacalc, lgsatl, lgindl,
                 ],
             )
         }
