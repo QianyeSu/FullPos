@@ -751,6 +751,43 @@ fn cuascn_and_cuccdia_exercise_deep_shallow_midlevel_and_radiation() {
     .unwrap();
     assert!(asc_custom.w_mean.iter().all(|x| x.is_finite()));
 
+    let mut custom_rtbercu = ConvectionConstants::default();
+    custom_rtbercu.rtbercu_offset = 30.0;
+    let asc_rtbercu = diagnose_convective_ascent_batch_with_constants(
+        &env.t_enh,
+        &env.q_enh,
+        &t_c,
+        &q_c,
+        &q_sen_c,
+        &litot,
+        &g_c,
+        &gh_c,
+        &p_c,
+        &ph_c,
+        &vervel,
+        &base.t_u,
+        &base.q_u,
+        &base.l_u,
+        &base.klab,
+        &base.w_ubase,
+        &mfub,
+        &ldcum_in,
+        &ktype_in,
+        &base.kcbot,
+        &base.kdpl,
+        900.0,
+        false,
+        false,
+        None,
+        nlev,
+        ncol,
+        None,
+        Some(&custom_rtbercu),
+    )
+    .unwrap();
+    assert!(asc_rtbercu.w_mean.iter().all(|x| x.is_finite()));
+    assert_ne!(asc_rtbercu.dmfup, asc.dmfup);
+
     let rain = [2.0e-4, 0.0, 5.0e-5];
     let ccd_direct = diagnose_convective_cloud_diag_batch(
         &asc.q_u, &asc.l_u, &asc.mfu, &rain, &asc.kcbot, &asc.kctop, &asc.ldcum, None, None, None,
@@ -857,6 +894,7 @@ fn convection_rticecu_offsets_validation_and_selection() {
     let def = ConvectionConstants::default();
     assert_eq!(def.glaciated_rticecu_offset, 38.0);
     assert_eq!(def.unglaciated_rticecu_offset, 23.0);
+    assert_eq!(def.rtbercu_offset, 5.0);
 
     for bad in [
         ConvectionConstants {
@@ -867,6 +905,24 @@ fn convection_rticecu_offsets_validation_and_selection() {
             unglaciated_rticecu_offset: -5.0,
             ..def
         },
+        ConvectionConstants {
+            rtbercu_offset: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            rtbercu_offset: -1.0,
+            ..def
+        },
+        ConvectionConstants {
+            rtbercu_offset: 39.0,
+            lmfglac: true,
+            ..def
+        },
+        ConvectionConstants {
+            rtbercu_offset: 24.0,
+            lmfglac: false,
+            ..def
+        },
     ] {
         assert!(bad.validate().is_err());
     }
@@ -874,12 +930,14 @@ fn convection_rticecu_offsets_validation_and_selection() {
     let cc_glac = ConvectionConstants {
         glaciated_rticecu_offset: 45.0,
         unglaciated_rticecu_offset: 18.0,
+        rtbercu_offset: 7.5,
         lmfglac: true,
         ..def
     };
     let rc_glac = ResolvedConvectionConstants::new(cc_glac).unwrap();
     assert_eq!(rc_glac.rticecu_offset, 45.0);
     assert_eq!(rc_glac.inv_rticecu_span, 1.0 / 45.0);
+    assert_eq!(rc_glac.rtbercu_offset, 7.5);
 
     let cc_unglac = ConvectionConstants {
         lmfglac: false,
@@ -888,4 +946,5 @@ fn convection_rticecu_offsets_validation_and_selection() {
     let rc_unglac = ResolvedConvectionConstants::new(cc_unglac).unwrap();
     assert_eq!(rc_unglac.rticecu_offset, 18.0);
     assert_eq!(rc_unglac.inv_rticecu_span, 1.0 / 18.0);
+    assert_eq!(rc_unglac.rtbercu_offset, 7.5);
 }

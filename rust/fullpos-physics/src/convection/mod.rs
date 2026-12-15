@@ -33,8 +33,7 @@ pub const NO_LEVEL_U32: u32 = u32::MAX;
 const GLACIATED_RTICECU_OFFSET: f64 = 38.0;
 /// Ice threshold offset below `T_ref` when `lmfglac = false` (`suphec.F90:247`: `RTT - 23.0`).
 const UNGLACIATED_RTICECU_OFFSET: f64 = 23.0;
-/// Bergeron-Findeisen threshold offset below `T_ref` (`suphec.F90:245`: `RTT - 5.0`).
-const RTBERCU_OFFSET: f64 = 5.0;
+/// Zero-based index constant helpers below `ConvectionConstants`.
 
 /// Configuration for convective plume and CAPE/CIN trigger diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,7 +94,6 @@ macro_rules! define_convection_constants {
             $(fn $b(self) -> bool;)+
             fn rticecu_offset(self) -> f64;
             fn inv_rticecu_span(self) -> f64;
-            fn rtbercu_offset(self) -> f64;
         }
 
         impl ConvectionConstSource for DefaultConvection {
@@ -104,7 +102,6 @@ macro_rules! define_convection_constants {
             $(#[inline(always)] fn $b(self) -> bool { DEFAULT_CONVECTION_CONSTANTS.$b })+
             #[inline(always)] fn rticecu_offset(self) -> f64 { GLACIATED_RTICECU_OFFSET }
             #[inline(always)] fn inv_rticecu_span(self) -> f64 { 1.0 / GLACIATED_RTICECU_OFFSET }
-            #[inline(always)] fn rtbercu_offset(self) -> f64 { RTBERCU_OFFSET }
         }
 
         impl ConvectionConstSource for CustomConvection {
@@ -113,7 +110,6 @@ macro_rules! define_convection_constants {
             $(#[inline(always)] fn $b(self) -> bool { self.0.c.$b })+
             #[inline(always)] fn rticecu_offset(self) -> f64 { self.0.rticecu_offset }
             #[inline(always)] fn inv_rticecu_span(self) -> f64 { self.0.inv_rticecu_span }
-            #[inline(always)] fn rtbercu_offset(self) -> f64 { self.0.rtbercu_offset }
         }
     };
 }
@@ -290,12 +286,60 @@ define_convection_constants!(
         ligh_ap_cold_depth_cg_thresh_km: 14.0,
         /// `CULIGHT` Allen & Pickering (2002) minimum CG fraction (`0.02`).
         ligh_ap_cg_min_frac: 0.02,
+        /// Bergeron-Findeisen threshold offset below `T_ref` (`suphec.F90:245`: `RTT - 5.0`).
+        rtbercu_offset: 5.0,
+        /// `CULIGHT` Lopez (2005) mode 1 minimum warm-cloud depth `(pctoph - pcdepth)` threshold [km] (`0.5`).
+        ligh_lopez1_warm_depth_min_km: 0.5,
+        /// `CULIGHT` Lopez (2005) mode 1 land lightning scaling coefficient (`3.1e-1`).
+        ligh_lopez1_land_coeff: 3.1e-1,
+        /// `CULIGHT` Lopez (2005) mode 1 ocean lightning scaling coefficient (`1.3e-2`).
+        ligh_lopez1_sea_coeff: 1.3e-2,
+        /// `CULIGHT` Lopez (2005) mode 2 minimum warm-cloud depth threshold [km] (`0.7`).
+        ligh_lopez2_warm_depth_min_km: 0.7,
+        /// `CULIGHT` Lopez (2005) mode 2 minimum cloud-top height threshold [km] (`5.0`).
+        ligh_lopez2_cdepth_min_km: 5.0,
+        /// `CULIGHT` Lopez (2005) mode 2 minimum updraft velocity threshold [m s-1] (`0.05`).
+        ligh_lopez2_w_min_ms: 0.05,
+        /// `CULIGHT` Lopez (2005) mode 2 land lightning scaling coefficient (`6.5e-1`).
+        ligh_lopez2_land_coeff: 6.5e-1,
+        /// `CULIGHT` Lopez (2005) mode 2 ocean lightning scaling coefficient (`8.0e-2`).
+        ligh_lopez2_sea_coeff: 8.0e-2,
+        /// `CULIGHT` Lopez (2005) mode 3 minimum warm-cloud depth threshold [km] (`0.7`).
+        ligh_lopez3_warm_depth_min_km: 0.7,
+        /// `CULIGHT` Lopez (2005) mode 3 minimum cloud-top height threshold [km] (`5.0`).
+        ligh_lopez3_cdepth_min_km: 5.0,
+        /// `CULIGHT` Lopez (2005) mode 3 minimum updraft velocity threshold [m s-1] (`0.05`).
+        ligh_lopez3_w_min_ms: 0.05,
+        /// `CULIGHT` Lopez (2005) mode 3 land lightning scaling coefficient (`4.5e-3`).
+        ligh_lopez3_land_coeff: 4.5e-3,
+        /// `CULIGHT` Lopez (2005) mode 3 ocean lightning scaling coefficient (`6.6e-4`).
+        ligh_lopez3_sea_coeff: 6.6e-4,
+        /// `CULIGHT` Meijer et al. (2001) mode 4 minimum cloud-top height threshold [km] (`5.0`).
+        ligh_meijer_cdepth_min_km: 5.0,
+        /// `CULIGHT` Meijer et al. (2001) mode 4 convective-precipitation flash scaling (`5.0 * 4.0e6`).
+        ligh_meijer_flash_scale: 5.0 * 4.0e6,
+        /// `CULIGHT` Meijer et al. (2001) mode 4 ocean-to-land flash scaling factor (`0.1`).
+        ligh_meijer_sea_factor: 0.1,
+        /// `CULIGHT` Price & Rind (1993) mode 5 land flash scaling coefficient (`3.44e-5`).
+        ligh_pr93_land_coeff: 3.44e-5,
+        /// `CULIGHT` Price & Rind (1993) mode 5 land cloud-top height exponent (`4.9`).
+        ligh_pr93_land_exp: 4.9,
+        /// `CULIGHT` Price & Rind (1993) mode 5 ocean flash scaling coefficient (`6.4e-4`).
+        ligh_pr93_sea_coeff: 6.4e-4,
+        /// `CULIGHT` Price & Rind (1993) mode 5 ocean cloud-top height exponent (`1.73`).
+        ligh_pr93_sea_exp: 1.73,
+        /// `CULIGHT` non-AP Price & Rind (1994) lower cold-cloud depth threshold [km] (`5.5`).
+        ligh_pr94_cold_depth_min_km: 5.5,
+        /// `CULIGHT` non-AP Price & Rind (1994) upper cold-cloud depth threshold [km] (`14.0`).
+        ligh_pr94_cold_depth_max_km: 14.0,
     ],
     arrays5: [
         /// `CULIGHT` Allen & Pickering (2002) land quartic polynomial coefficients.
         ligh_ap_land_poly: [3.75e-2, -4.76e-2, 5.41e-3, 3.21e-4, -2.93e-6],
         /// `CULIGHT` Allen & Pickering (2002) ocean quartic polynomial coefficients.
         ligh_ap_ocean_poly: [5.23e-2, -4.80e-2, 5.45e-3, 3.68e-5, -2.42e-7],
+        /// `CULIGHT` Price & Rind (1994) inverse CG fraction quartic polynomial `[c0, c1, c2, c3, c4]`.
+        ligh_pr94_cg_poly: [64.09, -36.54, 7.49, -0.648, 0.021],
     ],
     bools: [
         /// `LMFPEN` (`true`).
@@ -371,15 +415,24 @@ impl ConvectionConstants {
             ligh_charge_scale, ligh_graup_fall_ms, ligh_snow_fall_ms,
             ligh_area_ref_scale, ligh_flash_energy_j, ligh_no_per_j,
             ligh_no_molar_mass_kg, glaciated_rticecu_offset, unglaciated_rticecu_offset,
-            ligh_grewe_exp, ligh_ap_area_ref_km2, ligh_ap_precip_cap_mm_day,
-            ligh_ap_cold_depth_cg_thresh_km, ligh_ap_cg_min_frac
+            rtbercu_offset, ligh_grewe_exp, ligh_ap_area_ref_km2, ligh_ap_precip_cap_mm_day,
+            ligh_ap_cold_depth_cg_thresh_km, ligh_ap_cg_min_frac,
+            ligh_lopez2_cdepth_min_km, ligh_lopez3_cdepth_min_km, ligh_meijer_cdepth_min_km,
+            ligh_pr93_land_exp, ligh_pr93_sea_exp, ligh_pr94_cold_depth_max_km
         );
         check_conv!(
             nonneg: entr_rh, dd_max_mf_up_frac, cupdra_entr_org_factor,
             cupdra_buo_weight, cupdra_drag_weight, rmincape, rcapdcycl, rcapqadv,
             vdf_parcel_excess_k, vdf_parcel_q_excess, ligh_cape_min, ligh_precmx_min,
             ligh_linox_scaling, ligh_area_exp, ligh_grewe_coeff,
-            ligh_ap_precip_min_mm_day, ligh_ap_cold_depth_min_km
+            ligh_ap_precip_min_mm_day, ligh_ap_cold_depth_min_km,
+            ligh_lopez1_warm_depth_min_km, ligh_lopez1_land_coeff, ligh_lopez1_sea_coeff,
+            ligh_lopez2_warm_depth_min_km, ligh_lopez2_w_min_ms,
+            ligh_lopez2_land_coeff, ligh_lopez2_sea_coeff,
+            ligh_lopez3_warm_depth_min_km, ligh_lopez3_w_min_ms,
+            ligh_lopez3_land_coeff, ligh_lopez3_sea_coeff,
+            ligh_meijer_flash_scale, ligh_meijer_sea_factor,
+            ligh_pr93_land_coeff, ligh_pr93_sea_coeff, ligh_pr94_cold_depth_min_km
         );
         check_conv!(
             unit: rhebc, dd_lfs_mix_frac, dd_max_entr_frac, cupdra_precip_frac,
@@ -388,6 +441,7 @@ impl ConvectionConstants {
         for (name, poly) in [
             ("ligh_ap_land_poly", self.ligh_ap_land_poly),
             ("ligh_ap_ocean_poly", self.ligh_ap_ocean_poly),
+            ("ligh_pr94_cg_poly", self.ligh_pr94_cg_poly),
         ] {
             for (i, coeff) in poly.iter().enumerate() {
                 if !coeff.is_finite() {
@@ -444,6 +498,23 @@ impl ConvectionConstants {
                 self.ligh_ap_cold_depth_min_km, self.ligh_ap_cold_depth_cg_thresh_km
             )));
         }
+        if self.ligh_pr94_cold_depth_min_km >= self.ligh_pr94_cold_depth_max_km {
+            return Err(FullposError::InvalidArgument(format!(
+                "ConvectionConstants requires ligh_pr94_cold_depth_min_km < ligh_pr94_cold_depth_max_km, got ({}, {})",
+                self.ligh_pr94_cold_depth_min_km, self.ligh_pr94_cold_depth_max_km
+            )));
+        }
+        let active_rticecu = if self.lmfglac {
+            self.glaciated_rticecu_offset
+        } else {
+            self.unglaciated_rticecu_offset
+        };
+        if self.rtbercu_offset > active_rticecu {
+            return Err(FullposError::InvalidArgument(format!(
+                "ConvectionConstants requires rtbercu_offset <= active rticecu_offset ({active_rticecu}), got {}",
+                self.rtbercu_offset
+            )));
+        }
         Ok(())
     }
 
@@ -476,11 +547,12 @@ impl ResolvedConvectionConstants {
         } else {
             c.unglaciated_rticecu_offset
         };
+        let rtbercu_offset = c.rtbercu_offset;
         Ok(Self {
             c,
             rticecu_offset,
             inv_rticecu_span: 1.0 / rticecu_offset,
-            rtbercu_offset: RTBERCU_OFFSET,
+            rtbercu_offset,
         })
     }
 }

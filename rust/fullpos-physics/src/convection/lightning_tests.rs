@@ -830,3 +830,222 @@ fn lightning_grewe_and_allen_pickering_constants_validation_and_sensitivity() {
         .unwrap();
     assert_eq!(ap_cutoff.flash_total, vec![0.0, 0.0]);
 }
+
+#[test]
+fn culight_modes_1_to_5_and_pr94_constants_sensitivity_and_validation() {
+    let def = ConvectionConstants::default();
+    assert_eq!(def.ligh_lopez1_warm_depth_min_km, 0.5);
+    assert_eq!(def.ligh_lopez1_land_coeff, 3.1e-1);
+    assert_eq!(def.ligh_lopez1_sea_coeff, 1.3e-2);
+    assert_eq!(def.ligh_lopez2_warm_depth_min_km, 0.7);
+    assert_eq!(def.ligh_lopez2_cdepth_min_km, 5.0);
+    assert_eq!(def.ligh_lopez2_w_min_ms, 0.05);
+    assert_eq!(def.ligh_lopez2_land_coeff, 6.5e-1);
+    assert_eq!(def.ligh_lopez2_sea_coeff, 8.0e-2);
+    assert_eq!(def.ligh_lopez3_warm_depth_min_km, 0.7);
+    assert_eq!(def.ligh_lopez3_cdepth_min_km, 5.0);
+    assert_eq!(def.ligh_lopez3_w_min_ms, 0.05);
+    assert_eq!(def.ligh_lopez3_land_coeff, 4.5e-3);
+    assert_eq!(def.ligh_lopez3_sea_coeff, 6.6e-4);
+    assert_eq!(def.ligh_meijer_cdepth_min_km, 5.0);
+    assert_eq!(def.ligh_meijer_flash_scale, 2.0e7);
+    assert_eq!(def.ligh_meijer_sea_factor, 0.1);
+    assert_eq!(def.ligh_pr93_land_coeff, 3.44e-5);
+    assert_eq!(def.ligh_pr93_land_exp, 4.9);
+    assert_eq!(def.ligh_pr93_sea_coeff, 6.4e-4);
+    assert_eq!(def.ligh_pr93_sea_exp, 1.73);
+    assert_eq!(def.ligh_pr94_cold_depth_min_km, 5.5);
+    assert_eq!(def.ligh_pr94_cold_depth_max_km, 14.0);
+    assert_eq!(def.ligh_pr94_cg_poly, [64.09, -36.54, 7.49, -0.648, 0.021]);
+
+    for bad in [
+        ConvectionConstants {
+            ligh_lopez1_warm_depth_min_km: -0.1,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_lopez1_land_coeff: -0.1,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_lopez2_cdepth_min_km: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_lopez3_cdepth_min_km: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_meijer_cdepth_min_km: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_meijer_sea_factor: -0.1,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_pr93_land_exp: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_pr93_sea_exp: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_pr94_cold_depth_min_km: -1.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_pr94_cold_depth_min_km: 15.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_pr94_cold_depth_max_km: 5.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_pr94_cg_poly: [1.0, f64::NAN, 0.0, 0.0, 0.0],
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    // Use kctop = [6, 6] (pctoph ~ 14 km, pcdepth ~ 9.8 km in (5.5, 14.0)) so both thresholds & poly trigger
+    let mut fx = build_convective_fixture(2);
+    fx.kctop = vec![6, 6];
+    let cases: &[(LightningMode, &[ConvectionConstants])] = &[
+        (
+            LightningMode::Lopez2005V1,
+            &[
+                ConvectionConstants {
+                    ligh_lopez1_warm_depth_min_km: 10.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez1_land_coeff: 0.62,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez1_sea_coeff: 0.05,
+                    ..def
+                },
+            ],
+        ),
+        (
+            LightningMode::Lopez2005V2,
+            &[
+                ConvectionConstants {
+                    ligh_lopez2_warm_depth_min_km: 10.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez2_cdepth_min_km: 25.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez2_w_min_ms: 1.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez2_land_coeff: 1.3,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez2_sea_coeff: 0.2,
+                    ..def
+                },
+            ],
+        ),
+        (
+            LightningMode::Lopez2005V3,
+            &[
+                ConvectionConstants {
+                    ligh_lopez3_warm_depth_min_km: 10.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez3_cdepth_min_km: 25.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez3_w_min_ms: 1.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez3_land_coeff: 9.0e-3,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_lopez3_sea_coeff: 1.5e-3,
+                    ..def
+                },
+            ],
+        ),
+        (
+            LightningMode::Meijer2001,
+            &[
+                ConvectionConstants {
+                    ligh_meijer_cdepth_min_km: 25.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_meijer_flash_scale: 4.0e7,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_meijer_sea_factor: 0.3,
+                    ..def
+                },
+            ],
+        ),
+        (
+            LightningMode::PriceRind1993,
+            &[
+                ConvectionConstants {
+                    ligh_pr93_land_coeff: 6.0e-5,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_pr93_land_exp: 4.5,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_pr93_sea_coeff: 1.2e-3,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_pr93_sea_exp: 2.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_pr94_cold_depth_min_km: 11.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_pr94_cold_depth_max_km: 8.0,
+                    ..def
+                },
+                ConvectionConstants {
+                    ligh_pr94_cg_poly: [100.0, -36.54, 7.49, -0.648, 0.021],
+                    ..def
+                },
+            ],
+        ),
+    ];
+
+    for (mode, overrides) in cases {
+        let base_none = fx.run(*mode, false, None).unwrap();
+        let base_def = fx.run(*mode, false, Some(&def)).unwrap();
+        assert_eq!(base_none.flash_total, base_def.flash_total);
+        assert_eq!(base_none.flash_ctg, base_def.flash_ctg);
+        for ov in *overrides {
+            let alt = fx.run(*mode, false, Some(ov)).unwrap();
+            assert_ne!(
+                (&alt.flash_total, &alt.flash_ctg),
+                (&base_def.flash_total, &base_def.flash_ctg),
+                "mode {mode:?} expected sensitivity"
+            );
+        }
+    }
+}

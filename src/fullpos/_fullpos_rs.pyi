@@ -3122,6 +3122,7 @@ class ConvectionConstants:
         ligh_no_molar_mass_kg: float | None = None,
         glaciated_rticecu_offset: float | None = None,
         unglaciated_rticecu_offset: float | None = None,
+        rtbercu_offset: float | None = None,
         ligh_grewe_coeff: float | None = None,
         ligh_grewe_exp: float | None = None,
         ligh_ap_area_ref_km2: float | None = None,
@@ -3130,8 +3131,31 @@ class ConvectionConstants:
         ligh_ap_cold_depth_min_km: float | None = None,
         ligh_ap_cold_depth_cg_thresh_km: float | None = None,
         ligh_ap_cg_min_frac: float | None = None,
+        ligh_lopez1_warm_depth_min_km: float | None = None,
+        ligh_lopez1_land_coeff: float | None = None,
+        ligh_lopez1_sea_coeff: float | None = None,
+        ligh_lopez2_warm_depth_min_km: float | None = None,
+        ligh_lopez2_cdepth_min_km: float | None = None,
+        ligh_lopez2_w_min_ms: float | None = None,
+        ligh_lopez2_land_coeff: float | None = None,
+        ligh_lopez2_sea_coeff: float | None = None,
+        ligh_lopez3_warm_depth_min_km: float | None = None,
+        ligh_lopez3_cdepth_min_km: float | None = None,
+        ligh_lopez3_w_min_ms: float | None = None,
+        ligh_lopez3_land_coeff: float | None = None,
+        ligh_lopez3_sea_coeff: float | None = None,
+        ligh_meijer_cdepth_min_km: float | None = None,
+        ligh_meijer_flash_scale: float | None = None,
+        ligh_meijer_sea_factor: float | None = None,
+        ligh_pr93_land_coeff: float | None = None,
+        ligh_pr93_land_exp: float | None = None,
+        ligh_pr93_sea_coeff: float | None = None,
+        ligh_pr93_sea_exp: float | None = None,
+        ligh_pr94_cold_depth_min_km: float | None = None,
+        ligh_pr94_cold_depth_max_km: float | None = None,
         ligh_ap_land_poly: Sequence[float] | None = None,
         ligh_ap_ocean_poly: Sequence[float] | None = None,
+        ligh_pr94_cg_poly: Sequence[float] | None = None,
         lmfpen: bool | None = None,
         lmfscv: bool | None = None,
         lmfmid: bool | None = None,
@@ -3308,9 +3332,57 @@ class ConvectionConstants:
     @property
     def ligh_ap_cg_min_frac(self) -> float: ...
     @property
+    def rtbercu_offset(self) -> float: ...
+    @property
+    def ligh_lopez1_warm_depth_min_km(self) -> float: ...
+    @property
+    def ligh_lopez1_land_coeff(self) -> float: ...
+    @property
+    def ligh_lopez1_sea_coeff(self) -> float: ...
+    @property
+    def ligh_lopez2_warm_depth_min_km(self) -> float: ...
+    @property
+    def ligh_lopez2_cdepth_min_km(self) -> float: ...
+    @property
+    def ligh_lopez2_w_min_ms(self) -> float: ...
+    @property
+    def ligh_lopez2_land_coeff(self) -> float: ...
+    @property
+    def ligh_lopez2_sea_coeff(self) -> float: ...
+    @property
+    def ligh_lopez3_warm_depth_min_km(self) -> float: ...
+    @property
+    def ligh_lopez3_cdepth_min_km(self) -> float: ...
+    @property
+    def ligh_lopez3_w_min_ms(self) -> float: ...
+    @property
+    def ligh_lopez3_land_coeff(self) -> float: ...
+    @property
+    def ligh_lopez3_sea_coeff(self) -> float: ...
+    @property
+    def ligh_meijer_cdepth_min_km(self) -> float: ...
+    @property
+    def ligh_meijer_flash_scale(self) -> float: ...
+    @property
+    def ligh_meijer_sea_factor(self) -> float: ...
+    @property
+    def ligh_pr93_land_coeff(self) -> float: ...
+    @property
+    def ligh_pr93_land_exp(self) -> float: ...
+    @property
+    def ligh_pr93_sea_coeff(self) -> float: ...
+    @property
+    def ligh_pr93_sea_exp(self) -> float: ...
+    @property
+    def ligh_pr94_cold_depth_min_km(self) -> float: ...
+    @property
+    def ligh_pr94_cold_depth_max_km(self) -> float: ...
+    @property
     def ligh_ap_land_poly(self) -> tuple[float, float, float, float, float]: ...
     @property
     def ligh_ap_ocean_poly(self) -> tuple[float, float, float, float, float]: ...
+    @property
+    def ligh_pr94_cg_poly(self) -> tuple[float, float, float, float, float]: ...
     @property
     def lmfpen(self) -> bool: ...
     @property

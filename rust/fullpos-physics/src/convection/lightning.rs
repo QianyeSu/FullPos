@@ -196,12 +196,13 @@ pub fn cell_area_km2_batch<T: FullposFloat>(pgaw: &[T]) -> Result<Vec<T>> {
 
 /// Price & Rind (1994) cloud-to-ground flash fraction polynomial (`culight.F90:421-427,442-448`).
 #[inline(always)]
-fn price_rind_1994_ctg_fraction(cold_depth_km: f64, clamp_nonneg: bool) -> f64 {
+fn price_rind_1994_ctg_fraction(cold_depth_km: f64, poly: [f64; 5], clamp_nonneg: bool) -> f64 {
     let d = cold_depth_km;
     let d2 = d * d;
     let d3 = d2 * d;
     let d4 = d2 * d2;
-    let frac = 1.0 / (0.021 * d4 - 0.648 * d3 + 7.49 * d2 - 36.54 * d + 64.09);
+    let denom = poly[4] * d4 + poly[3] * d3 + poly[2] * d2 + poly[1] * d + poly[0];
+    let frac = if denom == 0.0 { 0.0 } else { 1.0 / denom };
     if clamp_nonneg {
         frac.max(0.0)
     } else {
@@ -842,38 +843,60 @@ fn finalize_column<C: ThermoConstSource, K: ConvectionConstSource>(
 
     match mode {
         LightningMode::Lopez2005V1
-            if pcdepth > cc.ligh_cold_depth_min() && (pctoph - pcdepth) > 0.5 && pwmfu > 0.0 =>
+            if pcdepth > cc.ligh_cold_depth_min()
+                && (pctoph - pcdepth) > cc.ligh_lopez1_warm_depth_min_km()
+                && pwmfu > 0.0 =>
         {
-            pligh_tot = (if ldland { 3.1e-1 } else { 1.3e-2 }) * pice * pwmfu * pcdepth;
+            pligh_tot = (if ldland {
+                cc.ligh_lopez1_land_coeff()
+            } else {
+                cc.ligh_lopez1_sea_coeff()
+            }) * pice
+                * pwmfu
+                * pcdepth;
         }
         LightningMode::Lopez2005V2
             if pcdepth > cc.ligh_cold_depth_min()
-                && (pctoph - pcdepth) > 0.7
-                && pctoph > 5.0
-                && pwmfu > 0.05 =>
+                && (pctoph - pcdepth) > cc.ligh_lopez2_warm_depth_min_km()
+                && pctoph > cc.ligh_lopez2_cdepth_min_km()
+                && pwmfu > cc.ligh_lopez2_w_min_ms() =>
         {
-            pligh_tot = (if ldland { 6.5e-1 } else { 8.0e-2 }) * pice * pwmfu * pcdepth;
+            pligh_tot = (if ldland {
+                cc.ligh_lopez2_land_coeff()
+            } else {
+                cc.ligh_lopez2_sea_coeff()
+            }) * pice
+                * pwmfu
+                * pcdepth;
         }
         LightningMode::Lopez2005V3
             if pcdepth > cc.ligh_cold_depth_min()
-                && (pctoph - pcdepth) > 0.7
-                && pctoph > 5.0
-                && pwmfu > 0.05 =>
+                && (pctoph - pcdepth) > cc.ligh_lopez3_warm_depth_min_km()
+                && pctoph > cc.ligh_lopez3_cdepth_min_km()
+                && pwmfu > cc.ligh_lopez3_w_min_ms() =>
         {
-            pligh_tot =
-                (if ldland { 4.5e-3 } else { 6.6e-4 }) * (pice * pcdepth).powi(2) * pwmfu.sqrt();
+            pligh_tot = (if ldland {
+                cc.ligh_lopez3_land_coeff()
+            } else {
+                cc.ligh_lopez3_sea_coeff()
+            }) * (pice * pcdepth).powi(2)
+                * pwmfu.sqrt();
         }
-        LightningMode::Meijer2001 if pctoph > 5.0 && has_freez25 => {
-            let base = 5.0 * 4.0e6 * c.pfplcl_sfc * 1.0e-9 * RDAYI;
-            pligh_tot = if ldland { base } else { 0.1 * base };
+        LightningMode::Meijer2001 if pctoph > cc.ligh_meijer_cdepth_min_km() && has_freez25 => {
+            let base = cc.ligh_meijer_flash_scale() * c.pfplcl_sfc * 1.0e-9 * RDAYI;
+            pligh_tot = if ldland {
+                base
+            } else {
+                cc.ligh_meijer_sea_factor() * base
+            };
         }
         LightningMode::PriceRind1993 if has_freez => {
             let scale = 1440.0 / c.area_km2;
             pligh_tot = scale
                 * if ldland {
-                    3.44e-5 * pctoph.powf(4.9)
+                    cc.ligh_pr93_land_coeff() * pctoph.powf(cc.ligh_pr93_land_exp())
                 } else {
-                    6.4e-4 * pctoph.powf(1.73)
+                    cc.ligh_pr93_sea_coeff() * pctoph.powf(cc.ligh_pr93_sea_exp())
                 };
         }
         LightningMode::Lopez2016 => {
@@ -911,7 +934,7 @@ fn finalize_column<C: ThermoConstSource, K: ConvectionConstSource>(
                 pligh_ctg = poly.max(0.0) * (1440.0 / cc.ligh_ap_area_ref_km2());
                 let zcolddpt = pcdepth.max(cc.ligh_ap_cold_depth_min_km());
                 let zpctg = if zcolddpt < cc.ligh_ap_cold_depth_cg_thresh_km() {
-                    price_rind_1994_ctg_fraction(zcolddpt, true)
+                    price_rind_1994_ctg_fraction(zcolddpt, cc.ligh_pr94_cg_poly(), true)
                 } else {
                     cc.ligh_ap_cg_min_frac()
                 };
@@ -922,8 +945,10 @@ fn finalize_column<C: ThermoConstSource, K: ConvectionConstSource>(
     }
 
     if mode != LightningMode::AllenPickering2002 {
-        pligh_ctg = if pcdepth > 5.5 && pcdepth < 14.0 {
-            price_rind_1994_ctg_fraction(pcdepth, false) * pligh_tot
+        pligh_ctg = if pcdepth > cc.ligh_pr94_cold_depth_min_km()
+            && pcdepth < cc.ligh_pr94_cold_depth_max_km()
+        {
+            price_rind_1994_ctg_fraction(pcdepth, cc.ligh_pr94_cg_poly(), false) * pligh_tot
         } else {
             pligh_tot
         };
