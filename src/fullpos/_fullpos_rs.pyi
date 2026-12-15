@@ -4307,6 +4307,167 @@ def physics_diagnose_cdnc_activation_climatology(
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 
+# --- physics_supersat.rs ---
+class SurfaceBlendingConstants:
+    def __new__(
+        cls,
+        *,
+        rplrg: float | None = None,
+    ) -> SurfaceBlendingConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> SurfaceBlendingConstants: ...
+    @property
+    def rplrg(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(self, **kwargs: float | None) -> SurfaceBlendingConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+class CloudSatAdjConstants:
+    def __new__(
+        cls,
+        *,
+        ramid: float | None = None,
+        ramin: float | None = None,
+        rlmin: float | None = None,
+        rthomo: float | None = None,
+        rkooptau: float | None = None,
+        rkoop1: float | None = None,
+        rkoop2: float | None = None,
+        zepsec: float | None = None,
+        min_t_k: float | None = None,
+        sigma_rhc_thresh: float | None = None,
+        koop_blend_weight: float | None = None,
+        tanh_offset_k: float | None = None,
+        tanh_scale_k: float | None = None,
+        env_cond_denom_factor: float | None = None,
+    ) -> CloudSatAdjConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> CloudSatAdjConstants: ...
+    @property
+    def ramid(self) -> float: ...
+    @property
+    def ramin(self) -> float: ...
+    @property
+    def rlmin(self) -> float: ...
+    @property
+    def rthomo(self) -> float: ...
+    @property
+    def rkooptau(self) -> float: ...
+    @property
+    def rkoop1(self) -> float: ...
+    @property
+    def rkoop2(self) -> float: ...
+    @property
+    def zepsec(self) -> float: ...
+    @property
+    def min_t_k(self) -> float: ...
+    @property
+    def sigma_rhc_thresh(self) -> float: ...
+    @property
+    def koop_blend_weight(self) -> float: ...
+    @property
+    def tanh_offset_k(self) -> float: ...
+    @property
+    def tanh_scale_k(self) -> float: ...
+    @property
+    def env_cond_denom_factor(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(self, **kwargs: float | None) -> CloudSatAdjConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+def physics_diagnose_height_wind(
+    u: Any,
+    v: Any,
+    geopotential: Any,
+    *,
+    height_m: Any | None = None,
+    blending_constants: SurfaceBlendingConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_blending_wind(
+    u: Any,
+    v: Any,
+    geopotential: Any,
+    blending_height: Any,
+    *,
+    u_curr: Any | None = None,
+    v_curr: Any | None = None,
+    blending_constants: SurfaceBlendingConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_cloud_supersatcheck(
+    temperature: Any,
+    specific_humidity: Any,
+    cloud_frac: Any,
+    pressure: Any,
+    surface_pressure: Any,
+    *,
+    dt: float = 900.0,
+    phase_partition: str | int | None = None,
+    cloud_constants: CloudSatAdjConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_supsat(
+    temperature: Any,
+    specific_humidity: Any,
+    cloud_frac: Any,
+    pressure: Any,
+    half_pressure: Any,
+    *,
+    pcen_t: Any | None = None,
+    pcen_q: Any | None = None,
+    pcen_a: Any | None = None,
+    pten_t: Any | None = None,
+    pten_q: Any | None = None,
+    pten_a: Any | None = None,
+    pten_ql: Any | None = None,
+    pten_qi: Any | None = None,
+    dt: float = 900.0,
+    top_level: int = 0,
+    phase_partition: str | int | None = None,
+    cloud_constants: CloudSatAdjConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_cloud_satadj(
+    pressure: Any,
+    half_pressure: Any,
+    temperature: Any,
+    specific_humidity: Any,
+    cloud_frac: Any,
+    q_liq: Any,
+    q_ice: Any,
+    *,
+    cml_t: Any | None = None,
+    cml_q: Any | None = None,
+    cml_a: Any | None = None,
+    cml_l: Any | None = None,
+    cml_i: Any | None = None,
+    hrsw: Any | None = None,
+    hrlw: Any | None = None,
+    vdf_t: Any | None = None,
+    vdf_q: Any | None = None,
+    ludeli_q: Any | None = None,
+    ludeli_t: Any | None = None,
+    vervel: Any | None = None,
+    dt: float = 900.0,
+    top_level: int = 0,
+    cloud_constants: CloudSatAdjConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+
 # --- remap_927.rs ---
 def apache_remap_927(
     t: Any,

@@ -405,11 +405,13 @@ Arakawa-C Staggered Ocean Grid
 Atmospheric Physics
 -------------------
 
-See :doc:`physics` for the user guide across all eight OpenIFS CY49R1/CY50R1
+See :doc:`physics` for the user guide across all eleven OpenIFS CY49R1/CY50R1
 physics submodules (``moist_thermo``, ``surface_layer``, ``pbl``,
-``clouds_fog``, ``aerosol``, ``convection``, ``gravity_wave``, and
-``eddy_diffusivity``), runtime-configurable domain constants, and the marine
-sea-fog, aviation icing, and turbulent eddy diffusivity workflows.
+``clouds_fog``, ``aerosol``, ``convection``, ``gravity_wave``,
+``eddy_diffusivity``, ``radiation_microphysics``, ``surface_blending``, and
+``supersat``), runtime-configurable domain constants, and the marine sea-fog,
+aviation icing, turbulent eddy diffusivity, and cloud saturation adjustment
+workflows.
 
 Common imports:
 
@@ -445,6 +447,10 @@ Common imports:
        IceEffectiveRadiusConstantsLike,
        CdncActivationConstants,
        CdncActivationConstantsLike,
+       SurfaceBlendingConstants,
+       SurfaceBlendingConstantsLike,
+       CloudSatAdjConstants,
+       CloudSatAdjConstantsLike,
        HybridDynamicsConstants,
        StreamingColumnTracerAccumulator,
        AERO_SPECIES_NAMES,
@@ -463,6 +469,7 @@ Common imports:
        ICE_EFFECTIVE_RADIUS_SCHEMES,
        VISIBILITY_ALGORITHMS,
        VISIBILITY_REGIME_CODES,
+       SUPERSAT_PHASE_PARTITIONS,
        diagnose_satur,
        diagnose_cuadjtq,
        diagnose_wet_bulb_temperature,
@@ -473,6 +480,11 @@ Common imports:
        diagnose_sea_roughness,
        diagnose_screen_level,
        diagnose_ocean_skin_temperature,
+       diagnose_height_wind,
+       diagnose_blending_wind,
+       diagnose_cloud_supersatcheck,
+       diagnose_supsat,
+       diagnose_cloud_satadj,
        diagnose_pbl_height,
        diagnose_eis,
        diagnose_inversion_strength,

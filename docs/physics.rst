@@ -14,8 +14,8 @@ All exports in ``fullpos.physics`` use PEP 562 lazy loading, so
 ``dask``, or the compiled extension until a diagnostic or constant bundle is
 accessed. Call :func:`~fullpos.physics.physics_capabilities` (or
 ``ds.fp.physics_capabilities()``) to inspect the active crate metadata,
-supported precisions (``["float32", "float64"]``), and the seven CY49R1 physics
-submodules:
+supported precisions (``["float32", "float64"]``), and the eleven CY49R1/CY50R1
+physics submodules:
 
 * ``moist_thermo``: saturation humidity (``SATUR``), iterative saturation
   adjustment (``CUADJTQ``), isobaric wet-bulb temperature, Lifting Condensation
@@ -50,6 +50,18 @@ submodules:
   vertical stress profile (``GWPROFIL``), and drag/blocking tendencies
   (``GWDRAG``), plus operational 32-bin (``GWDRAG_WMS``) and simplified 20-bin
   (``GWDRAG_WMSS``) spectral non-orographic gravity-wave drag.
+* ``eddy_diffusivity``: CY50R1 low-level turbulence EDR (``FPEDRD_LL``) and
+  vertical eddy diffusivity with stability tropopause (``VDFEXCU`` /
+  ``TROPLEV``).
+* ``radiation_microphysics``: CY50R1 solar zenith angle cosine (``COS_SZA``),
+  liquid/ice effective radii, and aerosol-cloud CDNC activation (``AER_CLD`` /
+  ``AER_CLCLD``).
+* ``surface_blending``: CY50R1 linear-in-geopotential height wind
+  interpolation (``VDFVINT``) and blending-height wind speed with optional
+  ocean currents (``VDFFBLEND``).
+* ``supersat``: CY50R1 Koop/mixed-phase supersaturation check
+  (``CLOUD_SUPERSATCHECK``), column supersaturation tendency update
+  (``SUPSAT``), and prognostic cloud saturation adjustment (``CLOUD_SATADJ``).
 
 In addition, ``fullpos.physics`` re-exports :class:`ThermodynamicConstants` and
 the CY49R1 ``arpifs/adiab`` hybrid-level adiabatic dynamics diagnostics
@@ -336,6 +348,21 @@ Submodule Overview
   :class:`~fullpos.physics.CdncActivationConstants` and Tegen climatological
   aerosol inputs (``TEGEN_AEROSOL_TYPES``).
 
+``surface_blending`` & ``supersat`` (Blending Winds & Cloud Saturation Adjustment)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* :func:`~fullpos.physics.diagnose_height_wind` (CY50R1 ``VDFVINT``) and
+  :func:`~fullpos.physics.diagnose_blending_wind` (CY50R1 ``VDFFBLEND``):
+  linear-in-geopotential wind interpolation and blending-height wind speed
+  with optional ocean currents and
+  :class:`~fullpos.physics.SurfaceBlendingConstants`.
+* :func:`~fullpos.physics.diagnose_cloud_supersatcheck` (CY50R1 ``CLOUD_SUPERSATCHECK``),
+  :func:`~fullpos.physics.diagnose_supsat` (CY50R1 ``SUPSAT``), and
+  :func:`~fullpos.physics.diagnose_cloud_satadj` (CY50R1 ``CLOUD_SATADJ``):
+  Koop/mixed-phase supersaturation removal across ``SUPERSAT_PHASE_PARTITIONS``
+  and prognostic cloud saturation adjustment configured via
+  :class:`~fullpos.physics.CloudSatAdjConstants`.
+
 ``convection`` (CAPE/CIN, EDMF, Plume Ascent & Lightning)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -568,6 +595,12 @@ building blocks:
   * ``eddy_diffusivity``: CY50R1 ``FPEDRD_LL``
     (:func:`diagnose_low_level_edr`) and ``VDFEXCU``
     (:func:`diagnose_eddy_diffusivity`).
+  * ``surface_blending`` & ``supersat``: CY50R1 ``VDFVINT``
+    (:func:`diagnose_height_wind`), ``VDFFBLEND``
+    (:func:`diagnose_blending_wind`), ``CLOUD_SUPERSATCHECK``
+    (:func:`diagnose_cloud_supersatcheck`), ``SUPSAT``
+    (:func:`diagnose_supsat`), and ``CLOUD_SATADJ``
+    (:func:`diagnose_cloud_satadj`).
 
 * **Composite & extended diagnostics** (validated by Rust unit/streaming tests
   and Python API / Dask / ``xarray`` parity tests):
