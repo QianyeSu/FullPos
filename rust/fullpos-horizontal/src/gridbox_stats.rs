@@ -1000,4 +1000,41 @@ mod tests {
             .unwrap();
         assert_eq!(out_renorm[0], 40.0);
     }
+
+    #[test]
+    fn gridbox_count_is_finite_integer_across_all_missing_modes() {
+        let src_spec =
+            ConservativeGrid::Healpix(HealpixGridSpec::new(4, HealpixOrder::Nested).unwrap());
+        let tgt_spec =
+            ConservativeGrid::Healpix(HealpixGridSpec::new(2, HealpixOrder::Nested).unwrap());
+        let plan = GridBoxStatsPlan::build(&src_spec, &tgt_spec).unwrap();
+        let opts = GridBoxStatsOptions::default();
+
+        let mut vals = vec![1.0_f64; src_spec.npoints()];
+        vals[0] = f64::NAN;
+        vals[1] = f64::NAN;
+
+        for mode in [
+            MissingValueMode::Renormalize,
+            MissingValueMode::MissingIfAll,
+            MissingValueMode::MissingIfAny,
+            MissingValueMode::MissingIfHeaviest,
+            MissingValueMode::Heaviest,
+        ] {
+            let out = plan
+                .apply_single_with_mode(&vals, None, GridBoxStat::Count, &opts, mode)
+                .unwrap();
+            assert!(
+                out.iter()
+                    .all(|v| v.is_finite() && *v >= 0.0 && (*v - v.round()).abs() == 0.0),
+                "Count produced non-integer/NaN under {mode:?}: {out:?}"
+            );
+            if mode != MissingValueMode::Heaviest {
+                // Cell 0 has 4 source cells with 2 NaNs -> 2 valid cells
+                assert_eq!(out[0], 2.0, "mode={mode:?} out={out:?}");
+            } else {
+                assert!(out[0] == 0.0 || out[0] == 1.0);
+            }
+        }
+    }
 }

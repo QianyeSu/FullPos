@@ -356,7 +356,7 @@ pub(crate) fn eval_stats_range_with_mode<T: FullposFloat, R: RowPtrIndex>(
         ),
     }
 
-    if !missing_mode.is_renormalize() {
+    if stat != StatKind::Count && !missing_mode.is_renormalize() {
         apply_missing_postpass(
             row_ptr,
             col_idx,

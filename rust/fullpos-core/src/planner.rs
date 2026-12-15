@@ -2628,10 +2628,10 @@ fn compute_vertical_chunk_levels(
         }
         let eff_unit = unit_bytes.saturating_mul(prefetch_buffers.max(1) as u128);
         let max_cap = if is_low_ram { n_lev.min(4) } else { n_lev }.max(1);
-        let raw_max = budget_bytes
-            .checked_div(eff_unit)
-            .map_or(max_cap, |q| (q as usize).clamp(1, max_cap));
-        let mut chunk_levels = align_vertical_chunk_levels(raw_max, max_cap, storage_chunk_levels);
+        let raw_max = budget_bytes.checked_div(eff_unit).map_or(max_cap, |q| {
+            usize::try_from(q).unwrap_or(usize::MAX).clamp(1, max_cap)
+        });
+        let mut chunk_levels = align_vertical_chunk_levels(raw_max, n_lev, storage_chunk_levels);
         if clamp_low_ram && (state_bytes > 0 || tile_scratch_bytes > 0) {
             // Conservative finalization spike headroom (~state_bytes for non-consuming finalize()).
             let finalization_headroom = state_bytes;
@@ -2644,7 +2644,7 @@ fn compute_vertical_chunk_levels(
                     break;
                 }
                 let next =
-                    align_vertical_chunk_levels(chunk_levels - 1, max_cap, storage_chunk_levels);
+                    align_vertical_chunk_levels(chunk_levels - 1, n_lev, storage_chunk_levels);
                 chunk_levels = if next < chunk_levels {
                     next
                 } else {
@@ -3751,7 +3751,9 @@ pub fn adjust_vertical_chunk_levels_with_policy_env(
 
     if rss_delta_128 > high_watermark || unexpected_growth || node_pressure {
         let half = (cur / 2).max(1);
-        let max_afford = ((effective_budget / unit_bytes) as usize).clamp(1, total_levels);
+        let max_afford = usize::try_from(effective_budget / unit_bytes)
+            .unwrap_or(usize::MAX)
+            .clamp(1, total_levels);
         let raw_target = half.min(max_afford).max(1);
         let mut next = align_vertical_chunk_levels(raw_target, total_levels, storage_chunk_levels);
         if cur > 1 && next >= cur {
@@ -4213,9 +4215,10 @@ pub fn plan_worker_pool_with_policy_env(
         .saturating_add(min_budget_128)
         .max(1);
     let mem_max_workers: usize = if per_worker_base_bytes > 0 || explicit_max_mem_bytes.is_some() {
-        (eff_safe_pool / footprint_per_worker).max(1) as usize
+        usize::try_from((eff_safe_pool / footprint_per_worker).max(1)).unwrap_or(usize::MAX)
     } else {
-        (eff_safe_pool.saturating_add(eff_base) / footprint_per_worker).max(1) as usize
+        usize::try_from((eff_safe_pool.saturating_add(eff_base) / footprint_per_worker).max(1))
+            .unwrap_or(usize::MAX)
     };
 
     let effective_total = mem.total_bytes as u128;
@@ -5584,5 +5587,95 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
         )
         .unwrap();
         assert_eq!(p_tile.vertical_chunk_levels, Some(2));
+    }
+
+    #[test]
+    fn low_ram_vertical_chunk_alignment_divides_storage_chunk_levels() {
+        let low_ram = SystemMemoryInfo {
+            total_bytes: 16 * GIB,
+            available_bytes: 8 * GIB,
+            process_rss_bytes: 32 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 4,
+            compressed_bytes: None,
+            physical_cpus: 4,
+            numa_nodes: 1,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+        for sc in [6_usize, 9, 10, 12] {
+            let plan = plan_worker_pool_with_policy_env(
+                None,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                Some(24),
+                Some(MIB),
+                Some(sc),
+                1,
+                false,
+                true,
+                None,
+                Some(&low_ram),
+                None,
+                None,
+                None,
+                None,
+                &PlannerPolicy::default(),
+            )
+            .unwrap();
+            let vcl = plan.vertical_chunk_levels.unwrap();
+            assert!(
+                vcl <= 4 && (sc % vcl == 0 || vcl % sc == 0),
+                "low-RAM vertical_chunk_levels={vcl} straddles storage_chunk_levels={sc}"
+            );
+            assert_eq!(
+                vcl,
+                match sc {
+                    6 => 3,
+                    9 => 3,
+                    10 => 2,
+                    12 => 4,
+                    _ => unreachable!(),
+                }
+            );
+        }
+
+        // Verify compute_vertical_chunk_levels with raw_max=3 and sc=6 picks 3 (not 2)
+        let vcl_3 = compute_vertical_chunk_levels(
+            Some(24),
+            1024 * 1024,
+            1,
+            3 * 1024 * 1024,
+            true,
+            false,
+            true,
+            0,
+            0,
+            Some(6),
+        )
+        .unwrap();
+        assert_eq!(vcl_3, 3);
+
+        // Verify u128 -> usize saturates rather than wrapping on huge budget
+        let vcl_sat = compute_vertical_chunk_levels(
+            Some(24),
+            1,
+            1,
+            u128::MAX,
+            false,
+            false,
+            true,
+            0,
+            0,
+            Some(6),
+        )
+        .unwrap();
+        assert_eq!(vcl_sat, 24);
     }
 }

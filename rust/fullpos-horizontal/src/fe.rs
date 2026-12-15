@@ -1899,6 +1899,7 @@ impl FePlan {
     ) -> T {
         let mut n_entries = 0_usize;
         let mut n_missing = 0_usize;
+        let mut any_nonzero_missing = false;
         let mut finite_w_sum = 0.0_f64;
         let mut finite_val_sum = 0.0_f64;
         let mut heaviest_w = -1.0_f64;
@@ -1915,6 +1916,9 @@ impl FePlan {
             let is_miss = !val.is_finite();
             if is_miss {
                 n_missing += 1;
+                if wk != 0.0 {
+                    any_nonzero_missing = true;
+                }
             } else {
                 finite_w_sum += wk;
                 finite_val_sum += wk * val;
@@ -1934,7 +1938,13 @@ impl FePlan {
         }
 
         match mode {
-            FeMissingMode::MissingIfAny => T::from_f64(f64::NAN),
+            FeMissingMode::MissingIfAny => {
+                if any_nonzero_missing {
+                    T::from_f64(f64::NAN)
+                } else {
+                    T::from_f64(finite_val_sum)
+                }
+            }
             FeMissingMode::MissingIfHeaviest => {
                 if heaviest_is_missing || finite_w_sum <= f64::EPSILON {
                     T::from_f64(f64::NAN)
@@ -3654,5 +3664,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(single, batch);
+    }
+
+    #[test]
+    fn fe_direct_and_csr_agree_when_zero_weight_vertex_is_nan() {
+        let tri_mesh =
+            FeMesh::from_triangles(vec![0.0, 0.0, 0.1], vec![0.0, 0.1, 0.05], vec![[0, 1, 2]])
+                .unwrap();
+        // Target at exact vertex 0 -> vertices 1 & 2 have exact weight 0.0
+        let plan = FePlan::build(
+            &tri_mesh,
+            &[0.0],
+            &[0.0],
+            None,
+            None,
+            FeOptions {
+                missing_mode: FeMissingMode::MissingIfAny,
+                ..FeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.stencil_weights()[0][1], 0.0);
+        assert_eq!(plan.stencil_weights()[0][2], 0.0);
+
+        let vals = vec![10.0_f64, f64::NAN, f64::NAN];
+        let direct = plan.apply_single(&vals).unwrap();
+        let csr = plan.to_csr().unwrap();
+        let csr_out = crate::weights::apply_csr_batch(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            csr.n_src,
+            &vals,
+            1,
+            None,
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        assert!(direct[0].is_finite() && csr_out[0].is_finite());
+        assert_eq!(direct[0].to_bits(), csr_out[0].to_bits());
+
+        // Non-zero weight vertex is NaN -> both must return NaN under MissingIfAny
+        let vals_nz_nan = vec![f64::NAN, 20.0, 30.0];
+        let direct_nan = plan.apply_single(&vals_nz_nan).unwrap();
+        let csr_nan = crate::weights::apply_csr_batch(
+            &csr.row_ptr,
+            &csr.col_idx,
+            &csr.weights,
+            csr.n_src,
+            &vals_nz_nan,
+            1,
+            None,
+            MissingValueMode::MissingIfAny,
+        )
+        .unwrap();
+        assert!(direct_nan[0].is_nan() && csr_nan[0].is_nan());
     }
 }

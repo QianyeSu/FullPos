@@ -523,7 +523,7 @@ impl SphereKdTree {
     /// deterministic lowest-index tie-breaking when two candidates are approximately equidistant
     /// (`approx_eq_d2`, matching `MIR NearestNeighbourWithLowestIndex`).
     pub fn nearest(&self, q: [f64; 3], scratch: &mut KdScratch) -> Option<(u32, f64)> {
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty() || !q[0].is_finite() || !q[1].is_finite() || !q[2].is_finite() {
             return None;
         }
         let stack = &mut scratch.stack;
@@ -608,7 +608,12 @@ impl SphereKdTree {
         out: &mut Vec<(u32, f64)>,
     ) {
         out.clear();
-        if k == 0 || self.nodes.is_empty() {
+        if k == 0
+            || self.nodes.is_empty()
+            || !q[0].is_finite()
+            || !q[1].is_finite()
+            || !q[2].is_finite()
+        {
             return;
         }
         if k == 1 {
@@ -696,7 +701,13 @@ impl SphereKdTree {
         out: &mut Vec<(u32, f64)>,
     ) {
         out.clear();
-        if max_chord2.is_nan() || max_chord2 < 0.0 || self.nodes.is_empty() {
+        if max_chord2.is_nan()
+            || max_chord2 < 0.0
+            || self.nodes.is_empty()
+            || !q[0].is_finite()
+            || !q[1].is_finite()
+            || !q[2].is_finite()
+        {
             return;
         }
         let prune_limit = if max_chord2.is_infinite() {
@@ -1215,5 +1226,20 @@ mod tests {
         assert!(out.is_empty());
         stree.within_chord2(sphere_pts[0], -1.0, &mut scratch, &mut out);
         assert!(out.is_empty());
+
+        for bad_q in [
+            [f64::NAN, 0.0, 0.0],
+            [0.0, f64::NAN, 0.0],
+            [0.0, 0.0, f64::INFINITY],
+            [f64::NEG_INFINITY, 0.0, 0.0],
+        ] {
+            assert!(stree.nearest(bad_q, &mut scratch).is_none());
+            stree.k_nearest(bad_q, 1, &mut scratch, &mut out);
+            assert!(out.is_empty());
+            stree.k_nearest(bad_q, 3, &mut scratch, &mut out);
+            assert!(out.is_empty());
+            stree.within_chord2(bad_q, f64::INFINITY, &mut scratch, &mut out);
+            assert!(out.is_empty());
+        }
     }
 }

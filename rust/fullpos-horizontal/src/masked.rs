@@ -2357,18 +2357,6 @@ fn nearest_row_index_bs(plat: f64, source_lats: &[f64]) -> usize {
     }
 }
 
-/// Shortest signed angular longitude difference in `[-pi, pi]`.
-#[inline]
-fn shortest_lon_diff(a: f64, b: f64) -> f64 {
-    let mut d = (a - b) % TWO_PI;
-    if d > PI {
-        d -= TWO_PI;
-    } else if d < -PI {
-        d += TWO_PI;
-    }
-    d
-}
-
 /// Zero-allocation expanding concentric ring search for the nearest valid (unmasked & finite)
 /// source grid point within `fallback_radius` grid rings of `(plat, plon)`.
 #[allow(clippy::too_many_arguments)]
@@ -2389,10 +2377,10 @@ fn nearest_valid_in_halo<T: FullposFloat>(
     let nlat_i = nlat as isize;
     let center_row = nearest_row_index_bs(plat, source_lats) as isize;
     let zloo = normalize_lon_rad(plon);
-    let cos_lat = plat.cos().abs().max(1.0e-6);
+    let (_, cos_plat) = plat.sin_cos();
 
     for ring in 1..=(fallback_radius as isize) {
-        let mut best_dist2 = f64::INFINITY;
+        let mut best_hav = f64::INFINITY;
         let mut best_val: Option<T> = None;
 
         for dr in -ring..=ring {
@@ -2411,7 +2399,9 @@ fn nearest_valid_in_halo<T: FullposFloat>(
             let n_i = n as isize;
             let row_off = grid.row_offsets[row_idx];
             let row_lat = source_lats[row_idx];
-            let dlat = plat - row_lat;
+            let sin_dlat_h = (0.5 * (plat - row_lat)).sin();
+            let hav_lat = sin_dlat_h * sin_dlat_h;
+            let cos_prod = cos_plat * row_lat.cos();
 
             let row_zloo = if shift_pi {
                 let s = zloo + PI;
@@ -2436,10 +2426,11 @@ fn nearest_valid_in_halo<T: FullposFloat>(
                 let v = src[flat_idx];
                 if is_source_valid(flat_idx, v.to_f64(), src_mask, missing_val) {
                     let src_lon = (col as f64) * lon_step;
-                    let dlon = shortest_lon_diff(zloo, src_lon) * cos_lat;
-                    let dist2 = dlat * dlat + dlon * dlon;
-                    if dist2 < best_dist2 {
-                        best_dist2 = dist2;
+                    // Exact spherical Haversine distance handles across-pole rows and dateline cleanly.
+                    let sin_dlon_h = (0.5 * (zloo - src_lon)).sin();
+                    let hav = hav_lat + cos_prod * (sin_dlon_h * sin_dlon_h);
+                    if hav < best_hav {
+                        best_hav = hav;
                         best_val = Some(v);
                     }
                 }

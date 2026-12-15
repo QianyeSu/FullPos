@@ -8,16 +8,15 @@ use fullpos_horizontal::{
     curvilinear_rotation_angles as rs_curvilinear_rotation_angles,
     uv_to_cartesian_3d as rs_uv_to_cartesian_3d, MissingValueMode,
 };
-use numpy::PyArray2;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::ffi::{
-    borrow_1d, borrow_2d_c, borrow_nd_c, borrow_optional_bool_mask_1d,
-    borrow_optional_bool_mask_batch, dispatch_f32_f64, extract_opt_1d_f64, into_c_pyarray2,
-    into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_array, Buf1D, Buf1Or2D,
-    Buf2D, BufBoolMask, FfiFloat,
+    borrow_1d, borrow_2d_c, borrow_nd_c, borrow_optional_bool_mask_batch, dispatch_f32_f64,
+    extract_opt_1d_f64, into_c_pyarray2, into_pyarray_1d_or_2d,
+    into_pyarray_dyn as into_c_pyarray_nd, is_f32_array, Buf1D, Buf1Or2D, Buf2D, BufBoolMask,
+    FfiFloat,
 };
 use crate::horizontal::parse_missing_value_mode;
 use crate::{detach_scoped, error_to_py};
@@ -28,16 +27,6 @@ fn borrow_optional_bool_mask<'py>(
     nfields: usize,
     n_src: usize,
 ) -> PyResult<Option<BufBoolMask<'py>>> {
-    if nfields == 1 {
-        if let Some(val) = obj.filter(|v| !v.is_none()) {
-            if let Ok(arr2) = val.cast::<PyArray2<bool>>() {
-                let _ = arr2;
-                return borrow_optional_bool_mask_batch(py, obj, nfields, n_src, "src_mask");
-            }
-            return borrow_optional_bool_mask_1d(py, obj, n_src, "src_mask");
-        }
-        return Ok(None);
-    }
     borrow_optional_bool_mask_batch(py, obj, nfields, n_src, "src_mask")
 }
 

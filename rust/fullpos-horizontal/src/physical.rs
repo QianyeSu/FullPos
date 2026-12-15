@@ -450,13 +450,40 @@ impl Fphor12Mode {
     }
 }
 
-/// Fortran `SIGN(1.0_JPRB, x)` semantics: `+1.0` when `x >= 0.0` (including `+0.0`), `-1.0` when `x < 0.0`.
+/// Fortran `SIGN(1.0_JPRB, x)` semantics: `+1.0` when `x >= 0.0`, `-1.0` when `x < 0.0`,
+/// propagating `NaN` when `x` is `NaN`.
 #[inline]
 fn fortran_sign_one(x: f64) -> f64 {
-    if x >= 0.0 {
+    if x.is_nan() {
+        f64::NAN
+    } else if x >= 0.0 {
         1.0
     } else {
         -1.0
+    }
+}
+
+#[inline(always)]
+fn max_nan_allow_inf(x: f64, lo: f64) -> f64 {
+    if x.is_nan() || lo.is_nan() {
+        f64::NAN
+    } else if x < lo {
+        lo
+    } else {
+        x
+    }
+}
+
+#[inline(always)]
+fn clamp_nan_allow_inf(x: f64, lo: f64, hi: f64) -> f64 {
+    if x.is_nan() || lo.is_nan() || hi.is_nan() || lo > hi {
+        f64::NAN
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
     }
 }
 
@@ -513,18 +540,20 @@ pub fn fphor12_clip<T: FullposFloat>(
         let tt = ptt.map_or(default_threshold, |s| s[i].to_f64());
 
         let out = match mode {
-            Fphor12Mode::LandMinSeaFixed => l * v.max(mn) + (1.0 - l) * sea,
+            Fphor12Mode::LandMinSeaFixed => l * max_nan_allow_inf(v, mn) + (1.0 - l) * sea,
             Fphor12Mode::SnowTempThreshold => {
-                sc * v.max(0.0) * l * fortran_sign_one(tt - sea).max(0.0)
+                sc * max_nan_allow_inf(v, 0.0)
+                    * l
+                    * max_nan_allow_inf(fortran_sign_one(tt - sea), 0.0)
             }
             Fphor12Mode::LandBoundsSeaFixed => {
-                let c = v.max(mn).min(mx);
+                let c = clamp_nan_allow_inf(v, mn, mx);
                 sc * (l * c + (1.0 - l) * sea)
             }
-            Fphor12Mode::LowerBound => v.max(mn),
-            Fphor12Mode::BinaryMask => fortran_sign_one(v - tt).max(0.0),
-            Fphor12Mode::Bounds => v.max(mn).min(mx),
-            Fphor12Mode::LandPositiveZeroSea => sc * v.max(0.0) * l,
+            Fphor12Mode::LowerBound => max_nan_allow_inf(v, mn),
+            Fphor12Mode::BinaryMask => max_nan_allow_inf(fortran_sign_one(v - tt), 0.0),
+            Fphor12Mode::Bounds => clamp_nan_allow_inf(v, mn, mx),
+            Fphor12Mode::LandPositiveZeroSea => sc * max_nan_allow_inf(v, 0.0) * l,
         };
         T::from_f64(out)
     };
@@ -750,6 +779,12 @@ pub fn clip_physical_field<T: FullposFloat>(
         PhysicalFieldKind::Snow => {
             if let Some(lsm) = options.lsm {
                 if let Some(ts) = options.surface_temperature {
+                    if options.sea_val.is_some() || options.min_val.is_some() {
+                        return Err(FullposError::InvalidArgument(
+                            "clip_physical_field('snow') with surface_temperature (FPHOR12 KORR=2) does not support sea_val or min_val"
+                                .to_string(),
+                        ));
+                    }
                     fphor12_clip(
                         values,
                         Fphor12Mode::SnowTempThreshold,
@@ -769,7 +804,7 @@ pub fn clip_physical_field<T: FullposFloat>(
                 } else {
                     fphor12_clip(
                         values,
-                        Fphor12Mode::LandPositiveZeroSea,
+                        Fphor12Mode::LandMinSeaFixed,
                         Some(lsm),
                         None,
                         None,
@@ -2519,5 +2554,75 @@ mod tests {
             assert!(out.v10m[0].is_nan(), "bad_col={bad_col}");
             assert!(out.wind_speed_10m[0].is_nan(), "bad_col={bad_col}");
         }
+    }
+
+    #[test]
+    fn snow_clip_honors_sea_val_min_val_and_fphor12_propagates_nan() {
+        let vals = [0.2_f64, 0.2, -0.5];
+        let lsm = [1.0_f64, 0.0, 1.0];
+        let out = clip_physical_field(
+            &vals,
+            PhysicalFieldKind::Snow,
+            ClipFieldOptions {
+                lsm: Some(&lsm),
+                sea_val: Some(5.0),
+                min_val: Some(1.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!((out[0] - 1.0).abs() < 1e-14);
+        assert!((out[1] - 5.0).abs() < 1e-14);
+        assert!((out[2] - 1.0).abs() < 1e-14);
+
+        // With surface_temperature (KORR=2), sea_val/min_val are explicitly rejected
+        let ts = [270.0_f64; 3];
+        assert!(clip_physical_field(
+            &vals,
+            PhysicalFieldKind::Snow,
+            ClipFieldOptions {
+                lsm: Some(&lsm),
+                surface_temperature: Some(&ts),
+                sea_val: Some(5.0),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // NaN in lsm, psea (ts), or ptt must propagate as NaN rather than collapsing via sign()
+        let snow_nan_ts = clip_physical_field(
+            &[0.5_f64, 0.5, 0.5],
+            PhysicalFieldKind::Snow,
+            ClipFieldOptions {
+                lsm: Some(&[f64::NAN, 1.0, 1.0]),
+                surface_temperature: Some(&[265.0, f64::NAN, 265.0]),
+                threshold: Some(273.16),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(snow_nan_ts[0].is_nan());
+        assert!(snow_nan_ts[1].is_nan());
+        assert!((snow_nan_ts[2] - 0.5).abs() < 1e-14);
+
+        let fphor_nan_ptt = fphor12_clip(
+            &[0.5_f64, 0.5],
+            Fphor12Mode::SnowTempThreshold,
+            Some(&[1.0, 1.0]),
+            Some(&[265.0, 265.0]),
+            None,
+            None,
+            None,
+            Some(&[f64::NAN, 273.16]),
+            1.0,
+            0.0,
+            0.0,
+            f64::INFINITY,
+            1.0,
+            RTT,
+        )
+        .unwrap();
+        assert!(fphor_nan_ptt[0].is_nan());
+        assert!((fphor_nan_ptt[1] - 0.5).abs() < 1e-14);
     }
 }
