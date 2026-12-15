@@ -95,6 +95,8 @@ pub fn saturation_vapor_pressure_tetens(
         scale * fast_exp_f64(r3les * (t - t_ref) / (t - r4les))
     } else if alpha <= 0.0 {
         scale * fast_exp_f64(r3ies * (t - t_ref) / (t - r4ies))
+    } else if alpha.is_nan() {
+        f64::NAN
     } else {
         let ew = fast_exp_f64(r3les * (t - t_ref) / (t - r4les));
         let ei = fast_exp_f64(r3ies * (t - t_ref) / (t - r4ies));

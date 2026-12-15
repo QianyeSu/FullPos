@@ -72,6 +72,16 @@ fn fast_exp_core(x: f64) -> f64 {
     q * scale
 }
 
+#[cold]
+#[inline(never)]
+fn fast_exp_slow(x: f64) -> f64 {
+    if x.is_nan() {
+        x
+    } else {
+        x.exp()
+    }
+}
+
 /// Inlineable pure-Rust `exp(x)` accurate to `<= 1 ULP` across normal floating-point inputs,
 /// with cold fallback to `f64::exp` for subnormal/overflow/NaN extremes (`|x| > 700.0`).
 #[inline(always)]
@@ -79,7 +89,7 @@ pub fn fast_exp_f64(x: f64) -> f64 {
     if x.abs() <= 700.0 {
         fast_exp_core(x)
     } else {
-        x.exp()
+        fast_exp_slow(x)
     }
 }
 
@@ -116,6 +126,16 @@ fn fast_ln_core(x: f64) -> f64 {
     (e_f * LN2_LO + ln_m) + e_f * LN2_HI
 }
 
+#[cold]
+#[inline(never)]
+fn fast_ln_slow(x: f64) -> f64 {
+    if x.is_nan() {
+        x
+    } else {
+        x.ln()
+    }
+}
+
 /// Inlineable pure-Rust `ln(x)` accurate to `<= 1 ULP` across normal positive inputs,
 /// with cold fallback to `f64::ln` for subnormal/non-positive/NaN inputs.
 #[inline(always)]
@@ -123,7 +143,7 @@ pub fn fast_ln_f64(x: f64) -> f64 {
     if (1.0e-300..=1.0e300).contains(&x) {
         fast_ln_core(x)
     } else {
-        x.ln()
+        fast_ln_slow(x)
     }
 }
 

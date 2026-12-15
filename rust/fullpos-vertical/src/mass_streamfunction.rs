@@ -979,14 +979,137 @@ fn pressure_1d_col_bot(p1d: &Pressure1DGeom, ps_opt: Option<f64>) -> f64 {
 }
 
 #[inline(always)]
+fn msf_clip_dv(
+    p_lo: f64,
+    eff_hi: f64,
+    col_bot: f64,
+    v_val: f64,
+    inv_g: f64,
+    skipna: bool,
+    poison_slot: &mut u8,
+) -> Option<f64> {
+    let active_dp = fmax_fast(fmin_fast(eff_hi, col_bot) - p_lo, 0.0);
+    if active_dp > 0.0 && !v_val.is_finite() && !skipna {
+        *poison_slot = 1;
+        return None;
+    }
+    Some(if active_dp > 0.0 && v_val.is_finite() {
+        v_val * active_dp * inv_g
+    } else {
+        0.0
+    })
+}
+
+#[inline(always)]
+fn msf_unclipped_dv(
+    dp: f64,
+    v_val: f64,
+    inv_g: f64,
+    skipna: bool,
+    poison_slot: &mut u8,
+) -> Option<f64> {
+    if v_val.is_finite() {
+        Some(v_val * dp * inv_g)
+    } else if !skipna {
+        *poison_slot = 1;
+        None
+    } else {
+        Some(0.0)
+    }
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn advance_msf_top_down(
+fn advance_msf_fast_interior<const TOP_DOWN: bool>(
+    p_f: f64,
+    dv: f64,
+    col_j: usize,
+    cursor: &mut usize,
+    p_prev: &mut f64,
+    s_prev: &mut f64,
+    s_acc: &mut f64,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    let s_next = *s_acc + dv;
+    let s_full = 0.5 * (*s_acc + s_next);
+    if TOP_DOWN {
+        *cursor = project_bracket_into_bin::<false>(
+            *p_prev, p_f, *s_prev, s_full, *cursor, targets, col_j, hmap, local_psi, local_cnt,
+        );
+    } else {
+        let _ = project_bracket_into_bin::<false>(
+            p_f, *p_prev, -s_full, -*s_prev, 0, targets, col_j, hmap, local_psi, local_cnt,
+        );
+    }
+    *p_prev = p_f;
+    *s_prev = s_full;
+    *s_acc = s_next;
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn advance_msf_general_step<const TOP_DOWN: bool, const EDGE_START: bool, const EDGE_END: bool>(
     p_lo_k: f64,
     eff_hi: f64,
     col_bot: f64,
     dv: f64,
-    is_first: bool,
-    is_last: bool,
+    col_j: usize,
+    cursor: &mut usize,
+    p_prev: &mut f64,
+    s_prev: &mut f64,
+    s_acc: &mut f64,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    below_surface: BelowSurfacePolicy,
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    if TOP_DOWN {
+        advance_msf_top_down::<EDGE_START, EDGE_END>(
+            p_lo_k,
+            eff_hi,
+            col_bot,
+            dv,
+            col_j,
+            cursor,
+            p_prev,
+            s_prev,
+            s_acc,
+            targets,
+            hmap,
+            below_surface,
+            local_psi,
+            local_cnt,
+        );
+    } else {
+        advance_msf_bottom_up::<EDGE_START, EDGE_END>(
+            p_lo_k,
+            eff_hi,
+            col_bot,
+            dv,
+            col_j,
+            p_prev,
+            s_prev,
+            s_acc,
+            targets,
+            hmap,
+            below_surface,
+            local_psi,
+            local_cnt,
+        );
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn advance_msf_top_down<const IS_FIRST: bool, const IS_LAST: bool>(
+    p_lo_k: f64,
+    eff_hi: f64,
+    col_bot: f64,
+    dv: f64,
     col_j: usize,
     cursor: &mut usize,
     p_prev: &mut f64,
@@ -999,7 +1122,7 @@ fn advance_msf_top_down(
     local_cnt: &mut [u64],
 ) {
     if p_lo_k >= col_bot {
-        if is_first {
+        if IS_FIRST {
             *p_prev = p_lo_k;
             *s_prev = 0.0;
             if p_lo_k == col_bot {
@@ -1012,7 +1135,7 @@ fn advance_msf_top_down(
         let p_f = 0.5 * (p_lo_k + fmin_fast(eff_hi, col_bot));
         let s_next = *s_acc + dv;
         let s_full = 0.5 * (*s_acc + s_next);
-        *cursor = if is_first {
+        *cursor = if IS_FIRST {
             project_bracket_into_bin::<true>(
                 p_lo_k, p_f, 0.0, s_full, *cursor, targets, col_j, hmap, local_psi, local_cnt,
             )
@@ -1025,7 +1148,7 @@ fn advance_msf_top_down(
         *s_prev = s_full;
         *s_acc = s_next;
     }
-    if is_last {
+    if IS_LAST {
         if *p_prev < col_bot {
             *cursor = project_bracket_into_bin::<false>(
                 *p_prev, col_bot, *s_prev, *s_acc, *cursor, targets, col_j, hmap, local_psi,
@@ -1048,13 +1171,11 @@ fn advance_msf_top_down(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn advance_msf_bottom_up(
+fn advance_msf_bottom_up<const IS_BOTTOM: bool, const IS_TOP: bool>(
     p_lo_k: f64,
     eff_hi: f64,
     col_bot: f64,
     dv: f64,
-    is_bottom: bool,
-    is_top: bool,
     col_j: usize,
     p_prev: &mut f64,
     s_prev: &mut f64,
@@ -1065,7 +1186,7 @@ fn advance_msf_bottom_up(
     local_psi: &mut [f64],
     local_cnt: &mut [u64],
 ) {
-    if is_bottom {
+    if IS_BOTTOM {
         handle_below_surface_trailing(
             below_surface,
             col_bot,
@@ -1079,11 +1200,11 @@ fn advance_msf_bottom_up(
         );
     }
     if p_lo_k >= col_bot {
-        if is_bottom {
+        if IS_BOTTOM {
             *p_prev = col_bot;
             *s_prev = 0.0;
         }
-        if is_top && p_lo_k == col_bot {
+        if IS_TOP && p_lo_k == col_bot {
             let _ = project_bracket_into_bin::<true>(
                 p_lo_k, col_bot, -*s_acc, -*s_acc, 0, targets, col_j, hmap, local_psi, local_cnt,
             );
@@ -1093,7 +1214,7 @@ fn advance_msf_bottom_up(
     let p_f = 0.5 * (p_lo_k + fmin_fast(eff_hi, col_bot));
     let s_bot_next = *s_acc + dv;
     let s_bot_full = 0.5 * (*s_acc + s_bot_next);
-    let (p_b, s_b_neg) = if is_bottom {
+    let (p_b, s_b_neg) = if IS_BOTTOM {
         (col_bot, 0.0)
     } else {
         (*p_prev, -*s_prev)
@@ -1113,7 +1234,7 @@ fn advance_msf_bottom_up(
     *p_prev = p_f;
     *s_prev = s_bot_full;
     *s_acc = s_bot_next;
-    if is_top {
+    if IS_TOP {
         let _ = project_bracket_into_bin::<true>(
             p_lo_k,
             p_f,
@@ -1127,6 +1248,890 @@ fn advance_msf_bottom_up(
             local_cnt,
         );
     }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_hybrid_tile_general<
+    T: ZeroAllocFloat,
+    const TOP_DOWN: bool,
+    const EDGE_START: bool,
+    const EDGE_END: bool,
+>(
+    a0: f64,
+    b0: f64,
+    a1: f64,
+    b1: f64,
+    v_row: &[T],
+    ps_tile: &[f64],
+    col_start: usize,
+    tile_cols: usize,
+    inv_g: f64,
+    skipna: bool,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    below_surface: BelowSurfacePolicy,
+    pt_cursor: &mut [usize],
+    p_prev_t: &mut [f64],
+    s_prev_t: &mut [f64],
+    s_acc_t: &mut [f64],
+    poison_t: &mut [u8],
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    for lj in 0..tile_cols {
+        if poison_t[lj] != 0 {
+            continue;
+        }
+        let ps_j = ps_tile[lj];
+        let p_h0 = a0 + b0 * ps_j;
+        let p_h1 = a1 + b1 * ps_j;
+        let Some(dv) = msf_clip_dv(
+            p_h0,
+            p_h1,
+            ps_j,
+            v_row[lj].to_f64(),
+            inv_g,
+            skipna,
+            &mut poison_t[lj],
+        ) else {
+            continue;
+        };
+        advance_msf_general_step::<TOP_DOWN, EDGE_START, EDGE_END>(
+            p_h0,
+            p_h1,
+            ps_j,
+            dv,
+            col_start + lj,
+            &mut pt_cursor[lj],
+            &mut p_prev_t[lj],
+            &mut s_prev_t[lj],
+            &mut s_acc_t[lj],
+            targets,
+            hmap,
+            below_surface,
+            local_psi,
+            local_cnt,
+        );
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
+    k_glob: usize,
+    n_pure_p: usize,
+    ak: &[f64],
+    bk: &[f64],
+    pure_p_half: &[f64],
+    pure_p_full: &[f64],
+    pure_dp: &[f64],
+    v_row: &[T],
+    ps_tile: &[f64],
+    ps_min: f64,
+    ps_max: f64,
+    col_start: usize,
+    tile_cols: usize,
+    inv_g: f64,
+    skipna: bool,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    below_surface: BelowSurfacePolicy,
+    pt_cursor: &mut [usize],
+    p_prev_t: &mut [f64],
+    s_prev_t: &mut [f64],
+    s_acc_t: &mut [f64],
+    poison_t: &mut [u8],
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    if k_glob < n_pure_p {
+        let p_h0 = pure_p_half[k_glob];
+        let p_h1 = pure_p_half[k_glob + 1];
+        if p_h0 < p_h1 && p_h1 <= ps_min {
+            let p_f = pure_p_full[k_glob];
+            let dp_k = pure_dp[k_glob];
+            for lj in 0..tile_cols {
+                if poison_t[lj] != 0 {
+                    continue;
+                }
+                let Some(dv) =
+                    msf_unclipped_dv(dp_k, v_row[lj].to_f64(), inv_g, skipna, &mut poison_t[lj])
+                else {
+                    continue;
+                };
+                advance_msf_fast_interior::<TOP_DOWN>(
+                    p_f,
+                    dv,
+                    col_start + lj,
+                    &mut pt_cursor[lj],
+                    &mut p_prev_t[lj],
+                    &mut s_prev_t[lj],
+                    &mut s_acc_t[lj],
+                    targets,
+                    hmap,
+                    local_psi,
+                    local_cnt,
+                );
+            }
+            return;
+        }
+        run_hybrid_tile_general::<T, TOP_DOWN, false, false>(
+            p_h0,
+            0.0,
+            p_h1,
+            0.0,
+            v_row,
+            ps_tile,
+            col_start,
+            tile_cols,
+            inv_g,
+            skipna,
+            targets,
+            hmap,
+            below_surface,
+            pt_cursor,
+            p_prev_t,
+            s_prev_t,
+            s_acc_t,
+            poison_t,
+            local_psi,
+            local_cnt,
+        );
+        return;
+    }
+
+    let a0 = ak[k_glob];
+    let b0 = bk[k_glob];
+    let a1 = ak[k_glob + 1];
+    let b1 = bk[k_glob + 1];
+    if hybrid_layer_strictly_above(a0, b0, a1, b1, ps_min, ps_max) {
+        for lj in 0..tile_cols {
+            if poison_t[lj] != 0 {
+                continue;
+            }
+            let ps_j = ps_tile[lj];
+            let p_h0 = a0 + b0 * ps_j;
+            let p_h1 = a1 + b1 * ps_j;
+            let Some(dv) = msf_unclipped_dv(
+                p_h1 - p_h0,
+                v_row[lj].to_f64(),
+                inv_g,
+                skipna,
+                &mut poison_t[lj],
+            ) else {
+                continue;
+            };
+            advance_msf_fast_interior::<TOP_DOWN>(
+                0.5 * (p_h0 + p_h1),
+                dv,
+                col_start + lj,
+                &mut pt_cursor[lj],
+                &mut p_prev_t[lj],
+                &mut s_prev_t[lj],
+                &mut s_acc_t[lj],
+                targets,
+                hmap,
+                local_psi,
+                local_cnt,
+            );
+        }
+    } else {
+        run_hybrid_tile_general::<T, TOP_DOWN, false, false>(
+            a0,
+            b0,
+            a1,
+            b1,
+            v_row,
+            ps_tile,
+            col_start,
+            tile_cols,
+            inv_g,
+            skipna,
+            targets,
+            hmap,
+            below_surface,
+            pt_cursor,
+            p_prev_t,
+            s_prev_t,
+            s_acc_t,
+            poison_t,
+            local_psi,
+            local_cnt,
+        );
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
+    ks: usize,
+    chunk_levels: usize,
+    nlev: usize,
+    ncol: usize,
+    n_pure_p: usize,
+    ak: &[f64],
+    bk: &[f64],
+    pure_p_half: &[f64],
+    pure_p_full: &[f64],
+    pure_dp: &[f64],
+    v_plane: &[T],
+    ps_tile: &[f64],
+    ps_min: f64,
+    ps_max: f64,
+    col_start: usize,
+    tile_cols: usize,
+    inv_g: f64,
+    skipna: bool,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    below_surface: BelowSurfacePolicy,
+    pt_cursor: &mut [usize],
+    p_prev_t: &mut [f64],
+    s_prev_t: &mut [f64],
+    s_acc_t: &mut [f64],
+    poison_t: &mut [u8],
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    if TOP_DOWN {
+        pt_cursor[..tile_cols].fill(0);
+        let mut lk_start = 0_usize;
+        let mut lk_end = chunk_levels;
+        if ks == 0 {
+            let v_row = &v_plane[col_start..col_start + tile_cols];
+            if nlev == 1 {
+                run_hybrid_tile_general::<T, true, true, true>(
+                    ak[0],
+                    bk[0],
+                    ak[1],
+                    bk[1],
+                    v_row,
+                    ps_tile,
+                    col_start,
+                    tile_cols,
+                    inv_g,
+                    skipna,
+                    targets,
+                    hmap,
+                    below_surface,
+                    pt_cursor,
+                    p_prev_t,
+                    s_prev_t,
+                    s_acc_t,
+                    poison_t,
+                    local_psi,
+                    local_cnt,
+                );
+                return;
+            }
+            run_hybrid_tile_general::<T, true, true, false>(
+                ak[0],
+                bk[0],
+                ak[1],
+                bk[1],
+                v_row,
+                ps_tile,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+            lk_start = 1;
+        }
+        let peel_last = ks + chunk_levels == nlev && lk_end > lk_start;
+        if peel_last {
+            lk_end -= 1;
+        }
+        for lk in lk_start..lk_end {
+            let k_glob = ks + lk;
+            let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+            run_hybrid_interior_level::<T, true>(
+                k_glob,
+                n_pure_p,
+                ak,
+                bk,
+                pure_p_half,
+                pure_p_full,
+                pure_dp,
+                v_row,
+                ps_tile,
+                ps_min,
+                ps_max,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+        }
+        if peel_last {
+            let lk = chunk_levels - 1;
+            let k_glob = ks + lk;
+            let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+            run_hybrid_tile_general::<T, true, false, true>(
+                ak[k_glob],
+                bk[k_glob],
+                ak[k_glob + 1],
+                bk[k_glob + 1],
+                v_row,
+                ps_tile,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+        }
+    } else {
+        let mut lk_start = 0_usize;
+        let mut lk_end = chunk_levels;
+        if ks + chunk_levels == nlev {
+            let lk = chunk_levels - 1;
+            let k_glob = ks + lk;
+            let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+            if nlev == 1 {
+                run_hybrid_tile_general::<T, false, true, true>(
+                    ak[k_glob],
+                    bk[k_glob],
+                    ak[k_glob + 1],
+                    bk[k_glob + 1],
+                    v_row,
+                    ps_tile,
+                    col_start,
+                    tile_cols,
+                    inv_g,
+                    skipna,
+                    targets,
+                    hmap,
+                    below_surface,
+                    pt_cursor,
+                    p_prev_t,
+                    s_prev_t,
+                    s_acc_t,
+                    poison_t,
+                    local_psi,
+                    local_cnt,
+                );
+                return;
+            }
+            run_hybrid_tile_general::<T, false, true, false>(
+                ak[k_glob],
+                bk[k_glob],
+                ak[k_glob + 1],
+                bk[k_glob + 1],
+                v_row,
+                ps_tile,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+            lk_end -= 1;
+        }
+        let peel_top = ks == 0 && lk_end > lk_start;
+        if peel_top {
+            lk_start = 1;
+        }
+        for lk in (lk_start..lk_end).rev() {
+            let k_glob = ks + lk;
+            let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+            run_hybrid_interior_level::<T, false>(
+                k_glob,
+                n_pure_p,
+                ak,
+                bk,
+                pure_p_half,
+                pure_p_full,
+                pure_dp,
+                v_row,
+                ps_tile,
+                ps_min,
+                ps_max,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+        }
+        if peel_top {
+            let v_row = &v_plane[col_start..col_start + tile_cols];
+            run_hybrid_tile_general::<T, false, false, true>(
+                ak[0],
+                bk[0],
+                ak[1],
+                bk[1],
+                v_row,
+                ps_tile,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_p1d_tile_general<
+    T: ZeroAllocFloat,
+    const TOP_DOWN: bool,
+    const EDGE_START: bool,
+    const EDGE_END: bool,
+>(
+    k_glob: usize,
+    p1d: &Pressure1DGeom,
+    v_row: &[T],
+    ps_plane: Option<&[f64]>,
+    col_start: usize,
+    tile_cols: usize,
+    inv_g: f64,
+    skipna: bool,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    below_surface: BelowSurfacePolicy,
+    pt_cursor: &mut [usize],
+    p_prev_t: &mut [f64],
+    s_prev_t: &mut [f64],
+    s_acc_t: &mut [f64],
+    poison_t: &mut [u8],
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    let p_lo_k = p1d.p_lo[k_glob];
+    let p_hi_k = p1d.p_hi[k_glob];
+    for lj in 0..tile_cols {
+        if poison_t[lj] != 0 {
+            continue;
+        }
+        let col_j = col_start + lj;
+        let col_bot = pressure_1d_col_bot(p1d, ps_plane.map(|s| s[col_j]));
+        let eff_hi = if p1d.is_full && ((TOP_DOWN && EDGE_END) || (!TOP_DOWN && EDGE_START)) {
+            fmax_fast(col_bot, p_hi_k)
+        } else {
+            p_hi_k
+        };
+        let Some(dv) = msf_clip_dv(
+            p_lo_k,
+            eff_hi,
+            col_bot,
+            v_row[lj].to_f64(),
+            inv_g,
+            skipna,
+            &mut poison_t[lj],
+        ) else {
+            continue;
+        };
+        advance_msf_general_step::<TOP_DOWN, EDGE_START, EDGE_END>(
+            p_lo_k,
+            eff_hi,
+            col_bot,
+            dv,
+            col_j,
+            &mut pt_cursor[lj],
+            &mut p_prev_t[lj],
+            &mut s_prev_t[lj],
+            &mut s_acc_t[lj],
+            targets,
+            hmap,
+            below_surface,
+            local_psi,
+            local_cnt,
+        );
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_p1d_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
+    k_glob: usize,
+    p1d: &Pressure1DGeom,
+    v_row: &[T],
+    ps_plane: Option<&[f64]>,
+    ps_min: f64,
+    col_start: usize,
+    tile_cols: usize,
+    inv_g: f64,
+    skipna: bool,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    below_surface: BelowSurfacePolicy,
+    pt_cursor: &mut [usize],
+    p_prev_t: &mut [f64],
+    s_prev_t: &mut [f64],
+    s_acc_t: &mut [f64],
+    poison_t: &mut [u8],
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    let p_lo_k = p1d.p_lo[k_glob];
+    let p_hi_k = p1d.p_hi[k_glob];
+    if p_lo_k < p_hi_k && p_hi_k <= ps_min {
+        let p_f = 0.5 * (p_lo_k + p_hi_k);
+        let dp_k = p_hi_k - p_lo_k;
+        for lj in 0..tile_cols {
+            if poison_t[lj] != 0 {
+                continue;
+            }
+            let Some(dv) =
+                msf_unclipped_dv(dp_k, v_row[lj].to_f64(), inv_g, skipna, &mut poison_t[lj])
+            else {
+                continue;
+            };
+            advance_msf_fast_interior::<TOP_DOWN>(
+                p_f,
+                dv,
+                col_start + lj,
+                &mut pt_cursor[lj],
+                &mut p_prev_t[lj],
+                &mut s_prev_t[lj],
+                &mut s_acc_t[lj],
+                targets,
+                hmap,
+                local_psi,
+                local_cnt,
+            );
+        }
+    } else {
+        run_p1d_tile_general::<T, TOP_DOWN, false, false>(
+            k_glob,
+            p1d,
+            v_row,
+            ps_plane,
+            col_start,
+            tile_cols,
+            inv_g,
+            skipna,
+            targets,
+            hmap,
+            below_surface,
+            pt_cursor,
+            p_prev_t,
+            s_prev_t,
+            s_acc_t,
+            poison_t,
+            local_psi,
+            local_cnt,
+        );
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_p1d_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
+    ks: usize,
+    chunk_levels: usize,
+    nlev: usize,
+    ncol: usize,
+    p1d: &Pressure1DGeom,
+    v_plane: &[T],
+    ps_plane: Option<&[f64]>,
+    ps_min: f64,
+    col_start: usize,
+    tile_cols: usize,
+    inv_g: f64,
+    skipna: bool,
+    targets: &TargetPressures,
+    hmap: &MsfHorizontalMap,
+    below_surface: BelowSurfacePolicy,
+    pt_cursor: &mut [usize],
+    p_prev_t: &mut [f64],
+    s_prev_t: &mut [f64],
+    s_acc_t: &mut [f64],
+    poison_t: &mut [u8],
+    local_psi: &mut [f64],
+    local_cnt: &mut [u64],
+) {
+    if TOP_DOWN {
+        pt_cursor[..tile_cols].fill(0);
+        let mut lk_start = 0_usize;
+        let mut lk_end = chunk_levels;
+        if ks == 0 {
+            let v_row = &v_plane[col_start..col_start + tile_cols];
+            if nlev == 1 {
+                run_p1d_tile_general::<T, true, true, true>(
+                    0,
+                    p1d,
+                    v_row,
+                    ps_plane,
+                    col_start,
+                    tile_cols,
+                    inv_g,
+                    skipna,
+                    targets,
+                    hmap,
+                    below_surface,
+                    pt_cursor,
+                    p_prev_t,
+                    s_prev_t,
+                    s_acc_t,
+                    poison_t,
+                    local_psi,
+                    local_cnt,
+                );
+                return;
+            }
+            run_p1d_tile_general::<T, true, true, false>(
+                0,
+                p1d,
+                v_row,
+                ps_plane,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+            lk_start = 1;
+        }
+        let peel_last = ks + chunk_levels == nlev && lk_end > lk_start;
+        if peel_last {
+            lk_end -= 1;
+        }
+        for lk in lk_start..lk_end {
+            let k_glob = ks + lk;
+            let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+            run_p1d_interior_level::<T, true>(
+                k_glob,
+                p1d,
+                v_row,
+                ps_plane,
+                ps_min,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+        }
+        if peel_last {
+            let lk = chunk_levels - 1;
+            let k_glob = ks + lk;
+            let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+            run_p1d_tile_general::<T, true, false, true>(
+                k_glob,
+                p1d,
+                v_row,
+                ps_plane,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+        }
+    } else {
+        let mut lk_start = 0_usize;
+        let mut lk_end = chunk_levels;
+        if ks + chunk_levels == nlev {
+            let lk = chunk_levels - 1;
+            let k_glob = ks + lk;
+            let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+            if nlev == 1 {
+                run_p1d_tile_general::<T, false, true, true>(
+                    k_glob,
+                    p1d,
+                    v_row,
+                    ps_plane,
+                    col_start,
+                    tile_cols,
+                    inv_g,
+                    skipna,
+                    targets,
+                    hmap,
+                    below_surface,
+                    pt_cursor,
+                    p_prev_t,
+                    s_prev_t,
+                    s_acc_t,
+                    poison_t,
+                    local_psi,
+                    local_cnt,
+                );
+                return;
+            }
+            run_p1d_tile_general::<T, false, true, false>(
+                k_glob,
+                p1d,
+                v_row,
+                ps_plane,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+            lk_end -= 1;
+        }
+        let peel_top = ks == 0 && lk_end > lk_start;
+        if peel_top {
+            lk_start = 1;
+        }
+        for lk in (lk_start..lk_end).rev() {
+            let k_glob = ks + lk;
+            let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+            run_p1d_interior_level::<T, false>(
+                k_glob,
+                p1d,
+                v_row,
+                ps_plane,
+                ps_min,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+        }
+        if peel_top {
+            let v_row = &v_plane[col_start..col_start + tile_cols];
+            run_p1d_tile_general::<T, false, false, true>(
+                0,
+                p1d,
+                v_row,
+                ps_plane,
+                col_start,
+                tile_cols,
+                inv_g,
+                skipna,
+                targets,
+                hmap,
+                below_surface,
+                pt_cursor,
+                p_prev_t,
+                s_prev_t,
+                s_acc_t,
+                poison_t,
+                local_psi,
+                local_cnt,
+            );
+        }
+    }
+}
+
+#[inline(always)]
+fn hybrid_layer_strictly_above(
+    a0: f64,
+    b0: f64,
+    a1: f64,
+    b1: f64,
+    ps_min: f64,
+    ps_max: f64,
+) -> bool {
+    let p0_min = a0 + b0 * ps_min;
+    let p1_min = a1 + b1 * ps_min;
+    let p0_max = a0 + b0 * ps_max;
+    let p1_max = a1 + b1 * ps_max;
+    let top_ok = (a1 == 0.0 && b1 == 1.0)
+        || (p1_min < ps_min - 1.0e-12 * ps_min.abs().max(1.0)
+            && p1_max < ps_max - 1.0e-12 * ps_max.abs().max(1.0));
+    let dp_ok = p1_min - p0_min > 1.0e-12 * p1_min.abs().max(1.0)
+        && p1_max - p0_max > 1.0e-12 * p1_max.abs().max(1.0);
+    top_ok && dp_ok
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1253,6 +2258,8 @@ pub struct StreamingMassStreamfunctionState {
     /// Precomputed pure-pressure top layer count (scalar fast path where `bk[k] == bk[k+1] == 0`).
     n_pure_p: usize,
     pure_p_half: Vec<f64>,
+    pure_p_full: Vec<f64>,
+    pure_dp: Vec<f64>,
     /// Compact 2D output accumulator: `(n_outer, n_plev, n_axis)`.
     psi_accum: Vec<f64>,
     active_count: Vec<u64>,
@@ -1278,6 +2285,8 @@ impl StreamingMassStreamfunctionState {
         constants: ThermodynamicConstants,
         n_pure_p: usize,
         pure_p_half: Vec<f64>,
+        pure_p_full: Vec<f64>,
+        pure_dp: Vec<f64>,
     ) -> Result<Self> {
         let mut seams = Vec::with_capacity(n_outer);
         for _ in 0..n_outer {
@@ -1302,6 +2311,8 @@ impl StreamingMassStreamfunctionState {
             seams,
             n_pure_p,
             pure_p_half,
+            pure_p_full,
+            pure_dp,
             psi_accum: vec![0.0_f64; out_len],
             active_count: vec![0_u64; out_len],
             poisoned: vec![0_u8; total_cols],
@@ -1354,8 +2365,14 @@ impl StreamingMassStreamfunctionState {
             }
         }
         let mut pure_p_half = Vec::with_capacity(n_pure_p + 1);
+        let mut pure_p_full = Vec::with_capacity(n_pure_p);
+        let mut pure_dp = Vec::with_capacity(n_pure_p);
         if n_pure_p > 0 {
             pure_p_half.extend_from_slice(&ak[..=n_pure_p]);
+            for k in 0..n_pure_p {
+                pure_p_full.push(0.5 * (ak[k] + ak[k + 1]));
+                pure_dp.push(ak[k + 1] - ak[k]);
+            }
         }
 
         Self::build_state(
@@ -1374,6 +2391,8 @@ impl StreamingMassStreamfunctionState {
             constants,
             n_pure_p,
             pure_p_half,
+            pure_p_full,
+            pure_dp,
         )
     }
 
@@ -1429,6 +2448,8 @@ impl StreamingMassStreamfunctionState {
             skipna,
             constants,
             0,
+            Vec::new(),
+            Vec::new(),
             Vec::new(),
         )
     }
@@ -1594,6 +2615,8 @@ impl StreamingMassStreamfunctionState {
         let hmap = &self.hmap;
         let targets = &self.targets;
         let pure_p_half = &self.pure_p_half;
+        let pure_p_full = &self.pure_p_full;
+        let pure_dp = &self.pure_dp;
         let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
         for o in 0..self.n_outer {
@@ -1605,7 +2628,6 @@ impl StreamingMassStreamfunctionState {
             let psi_plane = &mut self.psi_accum[o * plane_out_len..(o + 1) * plane_out_len];
             let cnt_plane = &mut self.active_count[o * plane_out_len..(o + 1) * plane_out_len];
 
-            // Split seam slices manually via raw slice pointers? No, ChunkSeamState fields are `pub`!
             let p_prev_buf = &mut seam.coord_seam[..ncol];
             let (s_acc_buf, s_prev_buf) = seam.field_seams.split_at_mut(ncol);
             let s_prev_buf = &mut s_prev_buf[..ncol];
@@ -1620,122 +2642,76 @@ impl StreamingMassStreamfunctionState {
                                 pt_cursor: &mut [usize]| {
                 let col_start = t_idx * stream_tile;
                 let tile_cols = p_prev_t.len();
-                pt_cursor[..tile_cols].fill(0);
+                let ps_tile = &ps_plane[col_start..col_start + tile_cols];
+                let mut ps_min = f64::INFINITY;
+                let mut ps_max = f64::NEG_INFINITY;
+                for &ps_j in ps_tile {
+                    ps_min = fmin_fast(ps_min, ps_j);
+                    ps_max = fmax_fast(ps_max, ps_j);
+                }
 
                 if top_down {
-                    // For top_down, target pressures advance monotonically forward!
-                    for lk in 0..chunk_levels {
-                        let k_glob = ks + lk;
-                        let is_first_level = k_glob == 0;
-                        let is_last_level = k_glob + 1 == nlev;
-                        let v_row =
-                            &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
-
-                        let mut run_td_row = |bounds: &dyn Fn(f64) -> (f64, f64)| {
-                            for lj in 0..tile_cols {
-                                let col_j = col_start + lj;
-                                if poison_t[lj] != 0 {
-                                    continue;
-                                }
-                                let ps_j = ps_plane[col_j];
-                                let (p_h0, p_h1) = bounds(ps_j);
-                                let active_dp = fmax_fast(fmin_fast(p_h1, ps_j) - p_h0, 0.0);
-                                let v_val = v_row[lj].to_f64();
-                                if active_dp > 0.0 && !v_val.is_finite() && !skipna {
-                                    poison_t[lj] = 1;
-                                    continue;
-                                }
-                                let dv = if active_dp > 0.0 && v_val.is_finite() {
-                                    v_val * active_dp * inv_g
-                                } else {
-                                    0.0
-                                };
-                                advance_msf_top_down(
-                                    p_h0,
-                                    p_h1,
-                                    ps_j,
-                                    dv,
-                                    is_first_level,
-                                    is_last_level,
-                                    col_j,
-                                    &mut pt_cursor[lj],
-                                    &mut p_prev_t[lj],
-                                    &mut s_prev_t[lj],
-                                    &mut s_acc_t[lj],
-                                    targets,
-                                    hmap,
-                                    below_surface,
-                                    local_psi,
-                                    local_cnt,
-                                );
-                            }
-                        };
-
-                        if k_glob < n_pure_p {
-                            let p_h0 = pure_p_half[k_glob];
-                            let p_h1 = pure_p_half[k_glob + 1];
-                            run_td_row(&|_| (p_h0, p_h1));
-                        } else {
-                            let a0 = ak[k_glob];
-                            let b0 = bk[k_glob];
-                            let a1 = ak[k_glob + 1];
-                            let b1 = bk[k_glob + 1];
-                            run_td_row(&|ps_j| (a0 + b0 * ps_j, a1 + b1 * ps_j));
-                        }
-                    }
+                    run_hybrid_tile::<T, true>(
+                        ks,
+                        chunk_levels,
+                        nlev,
+                        ncol,
+                        n_pure_p,
+                        ak,
+                        bk,
+                        pure_p_half,
+                        pure_p_full,
+                        pure_dp,
+                        v_plane,
+                        ps_tile,
+                        ps_min,
+                        ps_max,
+                        col_start,
+                        tile_cols,
+                        inv_g,
+                        skipna,
+                        targets,
+                        hmap,
+                        below_surface,
+                        pt_cursor,
+                        p_prev_t,
+                        s_prev_t,
+                        s_acc_t,
+                        poison_t,
+                        local_psi,
+                        local_cnt,
+                    );
                 } else {
-                    // BottomUp: iterate local levels from bottom (`chunk_levels - 1`) upward (`0`).
-                    // Accumulates `s_bot` from `0` at `ps` upward; projects `-s_bot` onto brackets.
-                    // `+T_0` is added at `finalize()`!
-                    for lk in (0..chunk_levels).rev() {
-                        let k_glob = ks + lk;
-                        let is_bottom_level = k_glob + 1 == nlev;
-                        let is_top_level = k_glob == 0;
-                        let v_row =
-                            &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
-                        let a0 = ak[k_glob];
-                        let b0 = bk[k_glob];
-                        let a1 = ak[k_glob + 1];
-                        let b1 = bk[k_glob + 1];
-
-                        for lj in 0..tile_cols {
-                            let col_j = col_start + lj;
-                            if poison_t[lj] != 0 {
-                                continue;
-                            }
-                            let ps_j = ps_plane[col_j];
-                            let p_h0 = a0 + b0 * ps_j;
-                            let p_h1 = a1 + b1 * ps_j;
-                            let active_dp = fmax_fast(fmin_fast(p_h1, ps_j) - p_h0, 0.0);
-                            let v_val = v_row[lj].to_f64();
-                            if active_dp > 0.0 && !v_val.is_finite() && !skipna {
-                                poison_t[lj] = 1;
-                                continue;
-                            }
-                            let dv = if active_dp > 0.0 && v_val.is_finite() {
-                                v_val * active_dp * inv_g
-                            } else {
-                                0.0
-                            };
-                            advance_msf_bottom_up(
-                                p_h0,
-                                p_h1,
-                                ps_j,
-                                dv,
-                                is_bottom_level,
-                                is_top_level,
-                                col_j,
-                                &mut p_prev_t[lj],
-                                &mut s_prev_t[lj],
-                                &mut s_acc_t[lj],
-                                targets,
-                                hmap,
-                                below_surface,
-                                local_psi,
-                                local_cnt,
-                            );
-                        }
-                    }
+                    run_hybrid_tile::<T, false>(
+                        ks,
+                        chunk_levels,
+                        nlev,
+                        ncol,
+                        n_pure_p,
+                        ak,
+                        bk,
+                        pure_p_half,
+                        pure_p_full,
+                        pure_dp,
+                        v_plane,
+                        ps_tile,
+                        ps_min,
+                        ps_max,
+                        col_start,
+                        tile_cols,
+                        inv_g,
+                        skipna,
+                        targets,
+                        hmap,
+                        below_surface,
+                        pt_cursor,
+                        p_prev_t,
+                        s_prev_t,
+                        s_acc_t,
+                        poison_t,
+                        local_psi,
+                        local_cnt,
+                    );
                 }
                 let _ = is_first_chunk;
             };
@@ -1806,113 +2782,67 @@ impl StreamingMassStreamfunctionState {
                                 pt_cursor: &mut [usize]| {
                 let col_start = t_idx * stream_tile;
                 let tile_cols = p_prev_t.len();
+                let ps_min = match ps_plane {
+                    Some(ps_s) => {
+                        let mut m = f64::INFINITY;
+                        for &p_s in &ps_s[col_start..col_start + tile_cols] {
+                            m = fmin_fast(m, p_s);
+                        }
+                        m
+                    }
+                    None => f64::INFINITY,
+                };
 
                 if top_down {
-                    pt_cursor[..tile_cols].fill(0);
-                    for lk in 0..chunk_levels {
-                        let k_glob = ks + lk;
-                        let is_first = k_glob == 0;
-                        let is_last = k_glob + 1 == nlev;
-                        let p_lo_k = p1d.p_lo[k_glob];
-                        let p_hi_k = p1d.p_hi[k_glob];
-                        let v_row =
-                            &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
-
-                        for lj in 0..tile_cols {
-                            let col_j = col_start + lj;
-                            if poison_t[lj] != 0 {
-                                continue;
-                            }
-                            let ps_opt = ps_plane.map(|s| s[col_j]);
-                            let col_bot = pressure_1d_col_bot(p1d, ps_opt);
-                            let eff_hi = if p1d.is_full && is_last {
-                                fmax_fast(col_bot, p_hi_k)
-                            } else {
-                                p_hi_k
-                            };
-                            let active_dp = fmax_fast(fmin_fast(eff_hi, col_bot) - p_lo_k, 0.0);
-                            let v_val = v_row[lj].to_f64();
-                            if active_dp > 0.0 && !v_val.is_finite() && !skipna {
-                                poison_t[lj] = 1;
-                                continue;
-                            }
-                            let dv = if active_dp > 0.0 && v_val.is_finite() {
-                                v_val * active_dp * inv_g
-                            } else {
-                                0.0
-                            };
-                            advance_msf_top_down(
-                                p_lo_k,
-                                eff_hi,
-                                col_bot,
-                                dv,
-                                is_first,
-                                is_last,
-                                col_j,
-                                &mut pt_cursor[lj],
-                                &mut p_prev_t[lj],
-                                &mut s_prev_t[lj],
-                                &mut s_acc_t[lj],
-                                targets,
-                                hmap,
-                                below_surface,
-                                local_psi,
-                                local_cnt,
-                            );
-                        }
-                    }
+                    run_p1d_tile::<T, true>(
+                        ks,
+                        chunk_levels,
+                        nlev,
+                        ncol,
+                        p1d,
+                        v_plane,
+                        ps_plane,
+                        ps_min,
+                        col_start,
+                        tile_cols,
+                        inv_g,
+                        skipna,
+                        targets,
+                        hmap,
+                        below_surface,
+                        pt_cursor,
+                        p_prev_t,
+                        s_prev_t,
+                        s_acc_t,
+                        poison_t,
+                        local_psi,
+                        local_cnt,
+                    );
                 } else {
-                    for lk in (0..chunk_levels).rev() {
-                        let k_glob = ks + lk;
-                        let is_bottom = k_glob + 1 == nlev;
-                        let is_top = k_glob == 0;
-                        let p_lo_k = p1d.p_lo[k_glob];
-                        let p_hi_k = p1d.p_hi[k_glob];
-                        let v_row =
-                            &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
-
-                        for lj in 0..tile_cols {
-                            let col_j = col_start + lj;
-                            if poison_t[lj] != 0 {
-                                continue;
-                            }
-                            let ps_opt = ps_plane.map(|s| s[col_j]);
-                            let col_bot = pressure_1d_col_bot(p1d, ps_opt);
-                            let eff_hi = if p1d.is_full && is_bottom {
-                                fmax_fast(col_bot, p_hi_k)
-                            } else {
-                                p_hi_k
-                            };
-                            let active_dp = fmax_fast(fmin_fast(eff_hi, col_bot) - p_lo_k, 0.0);
-                            let v_val = v_row[lj].to_f64();
-                            if active_dp > 0.0 && !v_val.is_finite() && !skipna {
-                                poison_t[lj] = 1;
-                                continue;
-                            }
-                            let dv = if active_dp > 0.0 && v_val.is_finite() {
-                                v_val * active_dp * inv_g
-                            } else {
-                                0.0
-                            };
-                            advance_msf_bottom_up(
-                                p_lo_k,
-                                eff_hi,
-                                col_bot,
-                                dv,
-                                is_bottom,
-                                is_top,
-                                col_j,
-                                &mut p_prev_t[lj],
-                                &mut s_prev_t[lj],
-                                &mut s_acc_t[lj],
-                                targets,
-                                hmap,
-                                below_surface,
-                                local_psi,
-                                local_cnt,
-                            );
-                        }
-                    }
+                    run_p1d_tile::<T, false>(
+                        ks,
+                        chunk_levels,
+                        nlev,
+                        ncol,
+                        p1d,
+                        v_plane,
+                        ps_plane,
+                        ps_min,
+                        col_start,
+                        tile_cols,
+                        inv_g,
+                        skipna,
+                        targets,
+                        hmap,
+                        below_surface,
+                        pt_cursor,
+                        p_prev_t,
+                        s_prev_t,
+                        s_acc_t,
+                        poison_t,
+                        local_psi,
+                        local_cnt,
+                    );
                 }
             };
 

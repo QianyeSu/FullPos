@@ -595,6 +595,7 @@ fn pick_neighbours(
     tree: &SphereKdTree,
     q: [f64; 3],
     pick: KnnPick,
+    tol_m: f64,
     scratch: &mut KdScratch,
     out: &mut Vec<(u32, f64)>,
 ) {
@@ -624,16 +625,25 @@ fn pick_neighbours(
             let n_query = if k == 1 { 2 } else { k };
             tree.k_nearest(q, n_query, scratch, out);
             if out.len() >= 2 {
-                let d_near_m = unit_chord2_to_chord_m(out[0].1);
-                let d_far_m = unit_chord2_to_chord_m(out[out.len() - 1].1);
-                let tol_m = runtime_config::knn_distance_tolerance_m();
-                if (d_far_m - d_near_m).abs() <= tol_m
-                    || approx_eq_d2(out[0].1, out[out.len() - 1].1)
-                {
-                    let radius_m = d_near_m + tol_m;
-                    let rad_c2 = chord_m_to_unit_chord2(radius_m).max(out[out.len() - 1].1);
-                    tree.within_chord2(q, rad_c2, scratch, out);
-                    return;
+                let last = out.len() - 1;
+                let d0_sq = out[0].1.max(0.0);
+                let d1_sq = out[last].1.max(0.0);
+                let tol_u = tol_m / EARTH_RADIUS_M;
+                let tol_eff = tol_u + 1.0e-11 * (1.0 + tol_u);
+                let tol2 = tol_eff * tol_eff;
+                let delta = (d1_sq - d0_sq) - tol2;
+                let maybe_tie = (tol_m >= 0.0
+                    && (delta <= 0.0 || delta * delta <= 4.0 * tol2 * d0_sq))
+                    || approx_eq_d2(out[0].1, out[last].1);
+                if maybe_tie {
+                    let d_near_m = unit_chord2_to_chord_m(out[0].1);
+                    let d_far_m = unit_chord2_to_chord_m(out[last].1);
+                    if (d_far_m - d_near_m).abs() <= tol_m || approx_eq_d2(out[0].1, out[last].1) {
+                        let radius_m = d_near_m + tol_m;
+                        let rad_c2 = chord_m_to_unit_chord2(radius_m).max(out[last].1);
+                        tree.within_chord2(q, rad_c2, scratch, out);
+                        return;
+                    }
                 }
             }
             if k == 1 && out.len() > 1 {
@@ -1131,6 +1141,7 @@ impl KnnPlan {
         if let Some(cfg) = lsm_weight {
             cfg.validate(n_src, n_tgt)?;
         }
+        let tol_m = runtime_config::knn_distance_tolerance_m();
 
         if n_tgt == 0 || n_src == 0 {
             return Ok(Self {
@@ -1155,7 +1166,7 @@ impl KnnPlan {
                         .nearest(q, &mut scratch.kd)
                         .map_or(u32::MAX, |(id, _)| id);
                 }
-                pick_neighbours(tree, q, pick, &mut scratch.kd, &mut scratch.closest);
+                pick_neighbours(tree, q, pick, tol_m, &mut scratch.kd, &mut scratch.closest);
                 if scratch.closest.is_empty() {
                     return u32::MAX;
                 }
@@ -1309,7 +1320,7 @@ impl KnnPlan {
                 let mut closest = Vec::with_capacity(est_k.max(16));
                 for t in start_t..end_t {
                     let q = latlon_to_unit_xyz(tgt_lats_rad[t], tgt_lons_rad[t]);
-                    pick_neighbours(tree, q, pick, &mut kd, &mut closest);
+                    pick_neighbours(tree, q, pick, tol_m, &mut kd, &mut closest);
                     let len = closest.len();
                     row_lens.push(len as u32);
                     if len > 1 {
@@ -1400,7 +1411,7 @@ impl KnnPlan {
 
             for t in start_t..end_t {
                 let q = latlon_to_unit_xyz(tgt_lats_rad[t], tgt_lons_rad[t]);
-                pick_neighbours(tree, q, pick, &mut scratch.kd, &mut scratch.closest);
+                pick_neighbours(tree, q, pick, tol_m, &mut scratch.kd, &mut scratch.closest);
                 compute_row_weights(
                     tree,
                     q,
@@ -3887,6 +3898,92 @@ mod tests {
             (out_notie[0] - 10.0).abs() < 1.0e-12,
             "got {}",
             out_notie[0]
+        );
+    }
+
+    #[test]
+    fn test_n_closest_or_nearest_coincident_zero_and_10000km_boundary() {
+        let tlat = [0.0_f64];
+        let tlon = [0.0_f64];
+        let chord_lon = |d_m: f64| 2.0 * (d_m / (2.0 * EARTH_RADIUS_M)).asin();
+
+        // 1. d0_sq == 0.0 (source 0 coincides with query point)
+        let plan_zero_tie = KnnPlan::build(
+            &[0.0, 0.0],
+            &[0.0, chord_lon(1.0 - 1.0e-12)],
+            &tlat,
+            &tlon,
+            KnnPick::NClosestOrNearest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        let out_zero_tie = plan_zero_tie
+            .apply_single(&[10.0_f64, 20.0], None, MissingValueMode::MissingIfAll)
+            .unwrap();
+        assert!(
+            (out_zero_tie[0] - 15.0).abs() < 1.0e-12,
+            "d0_sq == 0 tie missed: got {}",
+            out_zero_tie[0]
+        );
+
+        let plan_zero_notie = KnnPlan::build(
+            &[0.0, 0.0],
+            &[0.0, chord_lon(1.5)],
+            &tlat,
+            &tlon,
+            KnnPick::NClosestOrNearest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        let out_zero_notie = plan_zero_notie
+            .apply_single(&[10.0_f64, 20.0], None, MissingValueMode::MissingIfAll)
+            .unwrap();
+        assert!(
+            (out_zero_notie[0] - 10.0).abs() < 1.0e-12,
+            "d0_sq == 0 non-tie false positive: got {}",
+            out_zero_notie[0]
+        );
+
+        // 2. Large separation (~10,000 km, d0_sq > 1) near-tie within 1.0 m vs 1.5 m
+        let d_10000km = 10_000_000.0_f64;
+        let plan_far_tie = KnnPlan::build(
+            &[0.0, 0.0],
+            &[-chord_lon(d_10000km), chord_lon(d_10000km + 0.999_999)],
+            &tlat,
+            &tlon,
+            KnnPick::NClosestOrNearest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        let out_far_tie = plan_far_tie
+            .apply_single(&[10.0_f64, 20.0], None, MissingValueMode::MissingIfAll)
+            .unwrap();
+        assert!(
+            (out_far_tie[0] - 15.0).abs() < 1.0e-12,
+            "10,000 km near-tie missed: got {}",
+            out_far_tie[0]
+        );
+
+        let plan_far_notie = KnnPlan::build(
+            &[0.0, 0.0],
+            &[-chord_lon(d_10000km), chord_lon(d_10000km + 1.5)],
+            &tlat,
+            &tlon,
+            KnnPick::NClosestOrNearest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        let out_far_notie = plan_far_notie
+            .apply_single(&[10.0_f64, 20.0], None, MissingValueMode::MissingIfAll)
+            .unwrap();
+        assert!(
+            (out_far_notie[0] - 10.0).abs() < 1.0e-12,
+            "10,000 km non-tie false positive: got {}",
+            out_far_notie[0]
         );
     }
 }

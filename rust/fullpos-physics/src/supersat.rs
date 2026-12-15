@@ -9,7 +9,7 @@
 //!   (`diagnose_cloud_satadj_*`)
 
 use fullpos_core::constants::{RCPD, RD, RTT};
-use fullpos_core::streaming::{for_each_col_tile, should_parallelize, STREAM_TILE_COLS};
+use fullpos_core::streaming::{for_each_col_tile_work, should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo::saturation_vapor_pressure_scaled;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
@@ -1056,7 +1056,7 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
     let p_oi = ColTilePtr::new(&mut out.ptenqi);
 
     dispatch_supersat_env!(constants, moist_constants, cloud_constants, |env| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             for j in start..end {
                 let ps = p_h[nlev * ncol + j].to_f64();
                 for k in 0..top_level {
@@ -1512,7 +1512,7 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
     let p_oi = ColTilePtr::new(&mut out.ptend_loc_i);
 
     dispatch_supersat_env!(constants, moist_constants, cloud_constants, |env| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             for j in start..end {
                 let ps = p_h[nlev * ncol + j].to_f64();
                 for k in top_level..nlev {

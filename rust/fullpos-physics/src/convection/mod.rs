@@ -20,7 +20,7 @@ mod lightning_tests;
 mod tests;
 
 use fullpos_core::constants::RG;
-use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{FullposError, FullposFloat, Result};
 
@@ -976,7 +976,7 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
     let p_v_d = ColTilePtr::new(&mut out.v_d);
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut t_enh_col = vec![0.0_f64; nlev];
             let mut q_enh_col = vec![0.0_f64; nlev];
             let mut q_senh_col = vec![0.0_f64; nlev];

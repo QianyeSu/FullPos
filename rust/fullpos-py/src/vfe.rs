@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use fullpos_vertical::vfe::{verderfe_level_major_batch, verints_level_major_batch};
 use fullpos_vertical::{
     verderfe_batch, verints_batch, VfeConfig as RustVfeConfig, VfeSlice, VfeSliceMut,
 };
@@ -286,8 +287,9 @@ fn borrow_float_1d_or_2d<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
-    ncol: usize,
-    nlev_dim: usize,
+    dim0: usize,
+    dim1: usize,
+    expected_1d_len: usize,
     use_f32: bool,
 ) -> PyResult<FloatBuf1Or2D<'py>> {
     let ndim: usize = obj.getattr("ndim").and_then(|v| v.extract()).unwrap_or(2);
@@ -297,8 +299,8 @@ fn borrow_float_1d_or_2d<'py>(
             FloatSlice::F32(s) => s.len(),
             FloatSlice::F64(s) => s.len(),
         };
-        if len != nlev_dim {
-            return Err(len_mismatch_err(name, len, nlev_dim));
+        if len != expected_1d_len {
+            return Err(len_mismatch_err(name, len, expected_1d_len));
         }
         Ok(FloatBuf1Or2D::D1(b))
     } else {
@@ -306,7 +308,7 @@ fn borrow_float_1d_or_2d<'py>(
             py,
             obj,
             name,
-            (ncol, nlev_dim),
+            (dim0, dim1),
             use_f32,
         )?))
     }
@@ -322,7 +324,8 @@ fn to_vfe_slice(s: FloatSlice<'_>) -> VfeSlice<'_> {
 
 /// Apply OpenIFS CY50R1 `VERDERFE` compatible finite-element tridiagonal solver.
 #[pyfunction]
-#[pyo3(signature = (deta_ratio, delph, rdelpf, pin, *, pcorr=None, config=None))]
+#[pyo3(signature = (deta_ratio, delph, rdelpf, pin, *, pcorr=None, config=None, axis_first=false))]
+#[allow(clippy::too_many_arguments)]
 fn vfe_verderfe<'py>(
     py: Python<'py>,
     deta_ratio: &Bound<'py, PyAny>,
@@ -331,6 +334,7 @@ fn vfe_verderfe<'py>(
     pin: &Bound<'py, PyAny>,
     pcorr: Option<&Bound<'py, PyAny>>,
     config: Option<&Bound<'py, PyAny>>,
+    axis_first: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let cfg = extract_vfe_config(py, config)?;
     let deta_b = borrow_1d::<f64>(py, deta_ratio, "deta_ratio", "float64")?;
@@ -346,15 +350,26 @@ fn vfe_verderfe<'py>(
         && pcorr_opt.is_none_or(|v| is_f32_ndarray(py, v));
 
     let pin_b = borrow_float_2d_c(py, pin, "pin", use_f32)?;
-    let (ncol, pin_nh) = pin_b.shape();
+    let (ncol, pin_nh) = if axis_first {
+        let (h, c) = pin_b.shape();
+        (c, h)
+    } else {
+        pin_b.shape()
+    };
     if pin_nh != nh {
         return Err(len_mismatch_err("pin half-level dimension", pin_nh, nh));
     }
     if ncol == 0 {
         return Err(value_err("pin must have at least 1 column".to_string()));
     }
-    let delph_b = borrow_float_1d_or_2d(py, delph, "delph", ncol, nlev, use_f32)?;
-    let rdelpf_b = borrow_float_1d_or_2d(py, rdelpf, "rdelpf", ncol, nh, use_f32)?;
+    let (dp_d0, dp_d1) = if axis_first {
+        (nlev, ncol)
+    } else {
+        (ncol, nlev)
+    };
+    let (rd_d0, rd_d1) = if axis_first { (nh, ncol) } else { (ncol, nh) };
+    let delph_b = borrow_float_1d_or_2d(py, delph, "delph", dp_d0, dp_d1, nlev, use_f32)?;
+    let rdelpf_b = borrow_float_1d_or_2d(py, rdelpf, "rdelpf", rd_d0, rd_d1, nh, use_f32)?;
     let pcorr_b = extract_opt_float_1d(py, pcorr_opt, "pcorr", use_f32)?;
     if let Some(ref pc) = pcorr_b {
         let pc_len = match pc.as_slice() {
@@ -375,50 +390,53 @@ fn vfe_verderfe<'py>(
     let out = if use_f32 {
         let mut buf = vec![0.0_f32; ncol * nh];
         detach_scoped(py, || {
-            verderfe_batch(
-                deta_s,
-                delph_s,
-                rdelpf_s,
-                pin_s,
-                pcorr_s,
-                ncol,
-                nlev,
-                &cfg,
-                VfeSliceMut::F32(&mut buf),
-            )
+            let out_slice = VfeSliceMut::F32(&mut buf);
+            if axis_first {
+                verderfe_level_major_batch(
+                    deta_s, delph_s, rdelpf_s, pin_s, pcorr_s, ncol, nlev, &cfg, out_slice,
+                )
+            } else {
+                verderfe_batch(
+                    deta_s, delph_s, rdelpf_s, pin_s, pcorr_s, ncol, nlev, &cfg, out_slice,
+                )
+            }
         })
         .map_err(error_to_py)?;
         OwnedFloatVec::F32(buf)
     } else {
         let mut buf = vec![0.0_f64; ncol * nh];
         detach_scoped(py, || {
-            verderfe_batch(
-                deta_s,
-                delph_s,
-                rdelpf_s,
-                pin_s,
-                pcorr_s,
-                ncol,
-                nlev,
-                &cfg,
-                VfeSliceMut::F64(&mut buf),
-            )
+            let out_slice = VfeSliceMut::F64(&mut buf);
+            if axis_first {
+                verderfe_level_major_batch(
+                    deta_s, delph_s, rdelpf_s, pin_s, pcorr_s, ncol, nlev, &cfg, out_slice,
+                )
+            } else {
+                verderfe_batch(
+                    deta_s, delph_s, rdelpf_s, pin_s, pcorr_s, ncol, nlev, &cfg, out_slice,
+                )
+            }
         })
         .map_err(error_to_py)?;
         OwnedFloatVec::F64(buf)
     };
 
-    into_pyarray_float_2d(py, out, ncol, nh)
+    if axis_first {
+        into_pyarray_float_2d(py, out, nh, ncol)
+    } else {
+        into_pyarray_float_2d(py, out, ncol, nh)
+    }
 }
 
 /// Apply OpenIFS CY50R1 `VERINTS` full vertical integral contraction.
 #[pyfunction]
-#[pyo3(signature = (pinte, pin, *, config=None))]
+#[pyo3(signature = (pinte, pin, *, config=None, axis_first=false))]
 fn vfe_verints<'py>(
     py: Python<'py>,
     pinte: &Bound<'py, PyAny>,
     pin: &Bound<'py, PyAny>,
     config: Option<&Bound<'py, PyAny>>,
+    axis_first: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let cfg = extract_vfe_config(py, config)?;
     let pinte_b = borrow_2d_c::<f64>(py, pinte, "pinte", "float64")?;
@@ -430,7 +448,12 @@ fn vfe_verints<'py>(
     }
     let use_f32 = is_f32_ndarray(py, pin);
     let pin_b = borrow_float_2d_c(py, pin, "pin", use_f32)?;
-    let (ncol, pin_klevin) = pin_b.shape();
+    let (ncol, pin_klevin) = if axis_first {
+        let (k, c) = pin_b.shape();
+        (c, k)
+    } else {
+        pin_b.shape()
+    };
     if pin_klevin != klevin {
         return Err(len_mismatch_err("pin level dimension", pin_klevin, klevin));
     }
@@ -443,30 +466,24 @@ fn vfe_verints<'py>(
     let out = if use_f32 {
         let mut buf = vec![0.0_f32; ncol];
         detach_scoped(py, || {
-            verints_batch(
-                pinte_s,
-                klevout,
-                klevin,
-                pin_s,
-                ncol,
-                &cfg,
-                VfeSliceMut::F32(&mut buf),
-            )
+            let out_slice = VfeSliceMut::F32(&mut buf);
+            if axis_first {
+                verints_level_major_batch(pinte_s, klevout, klevin, pin_s, ncol, &cfg, out_slice)
+            } else {
+                verints_batch(pinte_s, klevout, klevin, pin_s, ncol, &cfg, out_slice)
+            }
         })
         .map_err(error_to_py)?;
         OwnedFloatVec::F32(buf)
     } else {
         let mut buf = vec![0.0_f64; ncol];
         detach_scoped(py, || {
-            verints_batch(
-                pinte_s,
-                klevout,
-                klevin,
-                pin_s,
-                ncol,
-                &cfg,
-                VfeSliceMut::F64(&mut buf),
-            )
+            let out_slice = VfeSliceMut::F64(&mut buf);
+            if axis_first {
+                verints_level_major_batch(pinte_s, klevout, klevin, pin_s, ncol, &cfg, out_slice)
+            } else {
+                verints_batch(pinte_s, klevout, klevin, pin_s, ncol, &cfg, out_slice)
+            }
         })
         .map_err(error_to_py)?;
         OwnedFloatVec::F64(buf)

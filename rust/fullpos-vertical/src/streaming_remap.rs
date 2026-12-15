@@ -18,9 +18,8 @@ use crate::conservative_remap::{
 use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::hydrostatic::{LN_TOP_FLOOR, PP_PRESSURE_FLOOR};
 use crate::ocean::{
-    eval_hermite, is_below_seafloor, is_land_bathymetry, ocean_potential_density_point,
-    pchip_edge_slope, pchip_interior_slope, IsopycnalInversionMode, OceanDepthMethod, OceanEos,
-    OceanExtrapolateMode,
+    eval_hermite, is_land_bathymetry, ocean_potential_density_point, pchip_edge_slope,
+    pchip_interior_slope, IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode,
 };
 use crate::pp_chain::{
     ctstar_point_with_tc, pp_lnp_zgam, ppgeop_below_full_dep, ppgeop_extrap_below_surface,
@@ -2837,6 +2836,81 @@ pub enum OceanStreamMode {
     },
 }
 
+/// Monotonicity of 1D `dst_coords` for `O(log n)` segment range lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DstCoordOrder {
+    Asc,
+    Desc,
+    General,
+}
+
+#[inline(always)]
+fn seafloor_valid_range(b_depth: Option<f64>, positive_down: bool) -> (f64, f64) {
+    match b_depth {
+        None => (f64::NEG_INFINITY, f64::INFINITY),
+        Some(h) if positive_down => {
+            let tol = 4.0 * f64::EPSILON * h.abs();
+            (f64::NEG_INFINITY, h + tol)
+        }
+        Some(h) => {
+            let floor_z = if h > 0.0 { -h } else { h };
+            let tol = 4.0 * f64::EPSILON * floor_z.abs();
+            (floor_z - tol, f64::INFINITY)
+        }
+    }
+}
+
+#[inline]
+fn dst_range_closed(dst: &[f64], order: DstCoordOrder, lo: f64, hi: f64) -> std::ops::Range<usize> {
+    if lo > hi {
+        return 0..0;
+    }
+    match order {
+        DstCoordOrder::Asc => {
+            let m_lo = dst.partition_point(|&z| z < lo);
+            let m_hi = dst.partition_point(|&z| z <= hi);
+            m_lo..m_hi
+        }
+        DstCoordOrder::Desc => {
+            let m_lo = dst.partition_point(|&z| z > hi);
+            let m_hi = dst.partition_point(|&z| z >= lo);
+            m_lo..m_hi
+        }
+        DstCoordOrder::General => 0..dst.len(),
+    }
+}
+
+#[inline]
+fn dst_range_cells(
+    dst_edges: &[f64],
+    nout: usize,
+    order: DstCoordOrder,
+    a: f64,
+    b: f64,
+) -> std::ops::Range<usize> {
+    match order {
+        DstCoordOrder::Asc => {
+            let m_lo = dst_edges.partition_point(|&z| z <= a).saturating_sub(1);
+            let m_hi = dst_edges[..nout].partition_point(|&z| z < b);
+            if m_lo < m_hi {
+                m_lo..m_hi
+            } else {
+                0..0
+            }
+        }
+        DstCoordOrder::Desc => {
+            let m_lo = dst_edges.partition_point(|&z| z >= b).saturating_sub(1);
+            let m_hi = dst_edges[..nout].partition_point(|&z| z > a);
+            if m_lo < m_hi {
+                m_lo..m_hi
+            } else {
+                0..0
+            }
+        }
+        DstCoordOrder::General => 0..nout,
+    }
+}
+
 /// Cross-chunk ocean vertical interpolation and conservative depth remapping accumulator.
 #[derive(Debug, Clone)]
 pub struct StreamingOceanVerticalAccumulator {
@@ -2848,6 +2922,7 @@ pub struct StreamingOceanVerticalAccumulator {
     bottom_depth: Option<Vec<f64>>,
     dst_coords: Vec<f64>,
     dst_is_1d: bool,
+    dst_order: DstCoordOrder,
     seam: ChunkSeamState,
     num: Vec<f64>,
     den: Vec<f64>,
@@ -2955,6 +3030,18 @@ impl StreamingOceanVerticalAccumulator {
                 ..
             }
         );
+        let dst_coords_f64: Vec<f64> = dst_coords.iter().map(|v| v.to_f64()).collect();
+        let dst_order = if dst_is_1d && dst_coords_f64.iter().all(|v| v.is_finite()) {
+            if dst_coords_f64.windows(2).all(|w| w[1] >= w[0]) {
+                DstCoordOrder::Asc
+            } else if dst_coords_f64.windows(2).all(|w| w[1] <= w[0]) {
+                DstCoordOrder::Desc
+            } else {
+                DstCoordOrder::General
+            }
+        } else {
+            DstCoordOrder::General
+        };
         Ok(Self {
             ncol,
             nlev,
@@ -2962,8 +3049,9 @@ impl StreamingOceanVerticalAccumulator {
             mode,
             positive_down,
             bottom_depth: bottom_depth.map(|b| b.to_vec()),
-            dst_coords: dst_coords.iter().map(|v| v.to_f64()).collect(),
+            dst_coords: dst_coords_f64,
             dst_is_1d,
+            dst_order,
             seam,
             num: if is_cons {
                 vec![0.0; out_elems]
@@ -3137,6 +3225,7 @@ impl StreamingOceanVerticalAccumulator {
             bottom_depth,
             dst_coords,
             dst_is_1d,
+            dst_order,
             seam,
             num,
             den,
@@ -3178,6 +3267,7 @@ impl StreamingOceanVerticalAccumulator {
             bottom_depth: bottom_depth.as_deref(),
             dst_coords,
             dst_is_1d: *dst_is_1d,
+            dst_order: *dst_order,
         };
 
         let (eff_outer, eff_inner) = if n_inner == 1 {
@@ -3531,6 +3621,7 @@ impl StreamingOceanVerticalAccumulator {
                 &self.pchip_z[pbase..pbase + plen],
                 &self.pchip_v[pbase..pbase + plen],
                 &self.dst_coords[dst_off..dst_off + nout],
+                self.dst_order,
                 b_depth,
                 self.positive_down,
                 &mut out_tile[out_base..out_base + nout],
@@ -3582,6 +3673,7 @@ impl StreamingOceanVerticalAccumulator {
                 c0,
                 v0,
                 &self.dst_coords[dst_off..dst_off + nout],
+                self.dst_order,
                 b_depth,
                 self.positive_down,
                 &mut out_tile[out_base..out_base + nout],
@@ -3614,17 +3706,17 @@ impl StreamingOceanVerticalAccumulator {
             let lz = self.last_coord[j];
             let asc = lz >= fz;
             let b_depth = self.bottom_depth.as_ref().map(|b| b[j]);
+            let (floor_min, floor_max) = if !is_iso {
+                seafloor_valid_range(b_depth, self.positive_down)
+            } else {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            };
             for m in 0..nout {
                 if ass_tile[local_base + m] != 0 {
                     continue;
                 }
                 let target = self.dst_coords[if self.dst_is_1d { m } else { global_base + m }];
-                if !target.is_finite() {
-                    continue;
-                }
-                if !is_iso
-                    && b_depth.is_some_and(|h| is_below_seafloor(target, h, self.positive_down))
-                {
+                if !target.is_finite() || target < floor_min || target > floor_max {
                     continue;
                 }
                 if asc {
@@ -3650,11 +3742,11 @@ fn finalize_ocean_cons_tile(out_tile: &mut [f64], den_tile: &[f64]) {
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn process_ocean_tile_1d(
+fn run_ocean_tile_1d_with<F>(
     col_start: usize,
-    mut tile: OceanTile<'_>,
+    tile: &mut OceanTile<'_>,
     chunk_levels: usize,
     is_cons: bool,
     coord_is_1d: bool,
@@ -3664,7 +3756,22 @@ fn process_ocean_tile_1d(
     temp_chunk: Option<FloatSlice<'_>>,
     sal_chunk: Option<FloatSlice<'_>>,
     ctx: &OceanCtx<'_>,
-) {
+    mut step_fn: F,
+) where
+    F: FnMut(
+        &mut OceanTile<'_>,
+        usize,
+        usize,
+        Option<f64>,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        &OceanCtx<'_>,
+    ),
+{
     let tile_cols = tile.has_wet.len();
     let mut v_buf = RowBuf::new();
     let mut c_buf = RowBuf::new();
@@ -3709,17 +3816,124 @@ fn process_ocean_tile_1d(
             };
             let tk = if t_col.is_empty() { 0.0 } else { t_col[lk] };
             let sk = if s_col.is_empty() { 0.0 } else { s_col[lk] };
-            step_ocean_level(&mut tile, lj, j, b_depth, val, e0, e1, zk, tk, sk, ctx);
+            step_fn(tile, lj, j, b_depth, val, e0, e1, zk, tk, sk, ctx);
         }
     }
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn process_ocean_tile_strided(
+fn process_ocean_tile_1d(
+    col_start: usize,
+    mut tile: OceanTile<'_>,
+    chunk_levels: usize,
+    is_cons: bool,
+    coord_is_1d: bool,
+    coord_1d_buf: &[f64],
+    values_chunk: FloatSlice<'_>,
+    coord_chunk: FloatSlice<'_>,
+    temp_chunk: Option<FloatSlice<'_>>,
+    sal_chunk: Option<FloatSlice<'_>>,
+    ctx: &OceanCtx<'_>,
+) {
+    match ctx.mode {
+        OceanStreamMode::ConservativeDepth => run_ocean_tile_1d_with(
+            col_start,
+            &mut tile,
+            chunk_levels,
+            is_cons,
+            coord_is_1d,
+            coord_1d_buf,
+            values_chunk,
+            coord_chunk,
+            None,
+            None,
+            ctx,
+            |tile, lj, j, b_depth, val, e0, e1, _zk, _tk, _sk, ctx| {
+                step_ocean_cons_level(tile, lj, j, b_depth, val, e0, e1, ctx);
+            },
+        ),
+        OceanStreamMode::Depth {
+            method: OceanDepthMethod::Linear,
+            ..
+        } => run_ocean_tile_1d_with(
+            col_start,
+            &mut tile,
+            chunk_levels,
+            is_cons,
+            coord_is_1d,
+            coord_1d_buf,
+            values_chunk,
+            coord_chunk,
+            None,
+            None,
+            ctx,
+            |tile, lj, j, b_depth, val, _e0, _e1, zk, _tk, _sk, ctx| {
+                step_ocean_depth_linear_level(tile, lj, j, b_depth, val, zk, ctx);
+            },
+        ),
+        OceanStreamMode::Depth {
+            method: OceanDepthMethod::Pchip,
+            ..
+        } => run_ocean_tile_1d_with(
+            col_start,
+            &mut tile,
+            chunk_levels,
+            is_cons,
+            coord_is_1d,
+            coord_1d_buf,
+            values_chunk,
+            coord_chunk,
+            None,
+            None,
+            ctx,
+            |tile, lj, j, b_depth, val, _e0, _e1, zk, _tk, _sk, ctx| {
+                step_ocean_depth_pchip_level(tile, lj, j, b_depth, val, zk, ctx);
+            },
+        ),
+        OceanStreamMode::Isopycnal {
+            eos,
+            p_ref,
+            inversion_mode,
+            ..
+        } => run_ocean_tile_1d_with(
+            col_start,
+            &mut tile,
+            chunk_levels,
+            is_cons,
+            coord_is_1d,
+            coord_1d_buf,
+            values_chunk,
+            coord_chunk,
+            temp_chunk,
+            sal_chunk,
+            ctx,
+            |tile, lj, j, b_depth, val, _e0, _e1, zk, tk, sk, ctx| {
+                step_ocean_isopycnal_level(
+                    tile,
+                    lj,
+                    j,
+                    b_depth,
+                    val,
+                    zk,
+                    tk,
+                    sk,
+                    eos,
+                    p_ref,
+                    inversion_mode,
+                    ctx,
+                );
+            },
+        ),
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_ocean_tile_strided_with<F>(
     o: usize,
     ci_start: usize,
-    mut tile: OceanTile<'_>,
+    tile: &mut OceanTile<'_>,
     chunk_levels: usize,
     n_inner: usize,
     is_cons: bool,
@@ -3730,7 +3944,22 @@ fn process_ocean_tile_strided(
     temp_chunk: Option<FloatSlice<'_>>,
     sal_chunk: Option<FloatSlice<'_>>,
     ctx: &OceanCtx<'_>,
-) {
+    mut step_fn: F,
+) where
+    F: FnMut(
+        &mut OceanTile<'_>,
+        usize,
+        usize,
+        Option<f64>,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        &OceanCtx<'_>,
+    ),
+{
     let tile_cols = tile.has_wet.len();
     let row_col_start = o * n_inner + ci_start;
     let mut v_buf = RowBuf::new();
@@ -3798,8 +4027,125 @@ fn process_ocean_tile_strided(
             };
             let tk = if t_row.is_empty() { 0.0 } else { t_row[lj] };
             let sk = if s_row.is_empty() { 0.0 } else { s_row[lj] };
-            step_ocean_level(&mut tile, lj, j, b_depth, val, e0, e1, zk, tk, sk, ctx);
+            step_fn(tile, lj, j, b_depth, val, e0, e1, zk, tk, sk, ctx);
         }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn process_ocean_tile_strided(
+    o: usize,
+    ci_start: usize,
+    mut tile: OceanTile<'_>,
+    chunk_levels: usize,
+    n_inner: usize,
+    is_cons: bool,
+    coord_is_1d: bool,
+    coord_1d_buf: &[f64],
+    values_chunk: FloatSlice<'_>,
+    coord_chunk: FloatSlice<'_>,
+    temp_chunk: Option<FloatSlice<'_>>,
+    sal_chunk: Option<FloatSlice<'_>>,
+    ctx: &OceanCtx<'_>,
+) {
+    match ctx.mode {
+        OceanStreamMode::ConservativeDepth => run_ocean_tile_strided_with(
+            o,
+            ci_start,
+            &mut tile,
+            chunk_levels,
+            n_inner,
+            is_cons,
+            coord_is_1d,
+            coord_1d_buf,
+            values_chunk,
+            coord_chunk,
+            None,
+            None,
+            ctx,
+            |tile, lj, j, b_depth, val, e0, e1, _zk, _tk, _sk, ctx| {
+                step_ocean_cons_level(tile, lj, j, b_depth, val, e0, e1, ctx);
+            },
+        ),
+        OceanStreamMode::Depth {
+            method: OceanDepthMethod::Linear,
+            ..
+        } => run_ocean_tile_strided_with(
+            o,
+            ci_start,
+            &mut tile,
+            chunk_levels,
+            n_inner,
+            is_cons,
+            coord_is_1d,
+            coord_1d_buf,
+            values_chunk,
+            coord_chunk,
+            None,
+            None,
+            ctx,
+            |tile, lj, j, b_depth, val, _e0, _e1, zk, _tk, _sk, ctx| {
+                step_ocean_depth_linear_level(tile, lj, j, b_depth, val, zk, ctx);
+            },
+        ),
+        OceanStreamMode::Depth {
+            method: OceanDepthMethod::Pchip,
+            ..
+        } => run_ocean_tile_strided_with(
+            o,
+            ci_start,
+            &mut tile,
+            chunk_levels,
+            n_inner,
+            is_cons,
+            coord_is_1d,
+            coord_1d_buf,
+            values_chunk,
+            coord_chunk,
+            None,
+            None,
+            ctx,
+            |tile, lj, j, b_depth, val, _e0, _e1, zk, _tk, _sk, ctx| {
+                step_ocean_depth_pchip_level(tile, lj, j, b_depth, val, zk, ctx);
+            },
+        ),
+        OceanStreamMode::Isopycnal {
+            eos,
+            p_ref,
+            inversion_mode,
+            ..
+        } => run_ocean_tile_strided_with(
+            o,
+            ci_start,
+            &mut tile,
+            chunk_levels,
+            n_inner,
+            is_cons,
+            coord_is_1d,
+            coord_1d_buf,
+            values_chunk,
+            coord_chunk,
+            temp_chunk,
+            sal_chunk,
+            ctx,
+            |tile, lj, j, b_depth, val, _e0, _e1, zk, tk, sk, ctx| {
+                step_ocean_isopycnal_level(
+                    tile,
+                    lj,
+                    j,
+                    b_depth,
+                    val,
+                    zk,
+                    tk,
+                    sk,
+                    eos,
+                    p_ref,
+                    inversion_mode,
+                    ctx,
+                );
+            },
+        ),
     }
 }
 
@@ -3810,6 +4156,7 @@ struct OceanCtx<'a> {
     bottom_depth: Option<&'a [f64]>,
     dst_coords: &'a [f64],
     dst_is_1d: bool,
+    dst_order: DstCoordOrder,
 }
 
 struct OceanTile<'a> {
@@ -3956,9 +4303,9 @@ fn collect_ocean_tiles<'a>(
     tiles
 }
 
-#[inline(never)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn step_ocean_level(
+fn step_ocean_cons_level(
     tile: &mut OceanTile<'_>,
     lj: usize,
     j: usize,
@@ -3966,287 +4313,358 @@ fn step_ocean_level(
     val: f64,
     e0: f64,
     e1: f64,
+    ctx: &OceanCtx<'_>,
+) {
+    if !val.is_finite() || !e0.is_finite() || !e1.is_finite() {
+        return;
+    }
+    let (mut a, mut b) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
+    if let Some(h) = b_depth {
+        if ctx.positive_down {
+            b = fmin_fast(b, h);
+        } else {
+            let floor_z = if h > 0.0 { -h } else { h };
+            a = fmax_fast(a, floor_z);
+        }
+    }
+    if b <= a {
+        return;
+    }
+    let nout = ctx.nout;
+    let out_base = lj * nout;
+    let d_base = if ctx.dst_is_1d { 0 } else { j * (nout + 1) };
+    let dst_edges = &ctx.dst_coords[d_base..d_base + nout + 1];
+    let range = dst_range_cells(dst_edges, nout, ctx.dst_order, a, b);
+    if ctx.dst_order != DstCoordOrder::General {
+        let asc = ctx.dst_order == DstCoordOrder::Asc;
+        for m in range {
+            let d0 = dst_edges[m];
+            let d1 = dst_edges[m + 1];
+            let (da, db) = if asc { (d0, d1) } else { (d1, d0) };
+            let ov = fmin_fast(b, db) - fmax_fast(a, da);
+            if ov > 0.0 {
+                tile.num[out_base + m] += val * ov;
+                tile.den[out_base + m] += ov;
+            }
+        }
+    } else {
+        for m in 0..nout {
+            let d0 = dst_edges[m];
+            let d1 = dst_edges[m + 1];
+            let (mut da, mut db) = if d0 <= d1 { (d0, d1) } else { (d1, d0) };
+            if let Some(h) = b_depth {
+                if ctx.positive_down {
+                    db = fmin_fast(db, h);
+                } else {
+                    let floor_z = if h > 0.0 { -h } else { h };
+                    da = fmax_fast(da, floor_z);
+                }
+            }
+            let ov = fmin_fast(b, db) - fmax_fast(a, da);
+            if ov > 0.0 {
+                tile.num[out_base + m] += val * ov;
+                tile.den[out_base + m] += ov;
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn step_ocean_depth_linear_level(
+    tile: &mut OceanTile<'_>,
+    lj: usize,
+    j: usize,
+    b_depth: Option<f64>,
+    val: f64,
     zk: f64,
-    tk: f64,
-    sk: f64,
     ctx: &OceanCtx<'_>,
 ) {
     let nout = ctx.nout;
     let out_base = lj * nout;
     let dst_off = if ctx.dst_is_1d { 0 } else { j * nout };
+    let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
+    let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
+    let wet = zk.is_finite() && val.is_finite() && zk >= floor_min && zk <= floor_max;
+    if !wet {
+        if tile.pchip_len[lj] == 1 && tile.prev_z[lj].is_finite() && tile.prev_v[lj].is_finite() {
+            emit_single_point_match(
+                tile.prev_z[lj],
+                tile.prev_v[lj],
+                dst_slice,
+                ctx.dst_order,
+                b_depth,
+                ctx.positive_down,
+                &mut tile.out[out_base..out_base + nout],
+                &mut tile.assigned[out_base..out_base + nout],
+                false,
+            );
+        }
+        tile.pchip_len[lj] = 0;
+        tile.prev_z[lj] = f64::NAN;
+        tile.prev_v[lj] = f64::NAN;
+        return;
+    }
+    if tile.has_wet[lj] == 0 {
+        tile.first_coord[lj] = zk;
+        tile.first_val[lj] = val;
+        tile.has_wet[lj] = 1;
+    }
+    tile.last_coord[lj] = zk;
+    tile.last_val[lj] = val;
+    tile.pchip_len[lj] = tile.pchip_len[lj].saturating_add(1).min(2);
 
-    match ctx.mode {
-        OceanStreamMode::ConservativeDepth => {
-            if !val.is_finite() || !e0.is_finite() || !e1.is_finite() {
-                return;
-            }
-            let (mut a, mut b) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
-            if let Some(h) = b_depth {
-                if ctx.positive_down {
-                    b = fmin_fast(b, h);
-                } else {
-                    let floor_z = if h > 0.0 { -h } else { h };
-                    a = fmax_fast(a, floor_z);
+    let pz = tile.prev_z[lj];
+    let pv = tile.prev_v[lj];
+    if pz.is_finite() && pv.is_finite() {
+        let (z_lo, z_hi) = if pz <= zk { (pz, zk) } else { (zk, pz) };
+        if ctx.dst_order != DstCoordOrder::General {
+            let eff_lo = fmax_fast(z_lo, floor_min);
+            let eff_hi = fmin_fast(z_hi, floor_max);
+            let range = dst_range_closed(dst_slice, ctx.dst_order, eff_lo, eff_hi);
+            for m in range {
+                if tile.assigned[out_base + m] == 0 {
+                    let zq = dst_slice[m];
+                    let w = (zq - pz) / (zk - pz);
+                    tile.out[out_base + m] = (1.0 - w) * pv + w * val;
+                    tile.assigned[out_base + m] = 1;
                 }
             }
-            if b <= a {
-                return;
-            }
-            let d_base = if ctx.dst_is_1d { 0 } else { j * (nout + 1) };
+        } else {
             for m in 0..nout {
-                let d0 = ctx.dst_coords[d_base + m];
-                let d1 = ctx.dst_coords[d_base + m + 1];
-                let (mut da, mut db) = if d0 <= d1 { (d0, d1) } else { (d1, d0) };
-                if let Some(h) = b_depth {
-                    if ctx.positive_down {
-                        db = fmin_fast(db, h);
-                    } else {
-                        let floor_z = if h > 0.0 { -h } else { h };
-                        da = fmax_fast(da, floor_z);
-                    }
+                let zq = dst_slice[m];
+                if !zq.is_finite() || zq < floor_min || zq > floor_max {
+                    continue;
                 }
-                let ov = fmin_fast(b, db) - fmax_fast(a, da);
-                if ov > 0.0 {
-                    tile.num[out_base + m] += val * ov;
-                    tile.den[out_base + m] += ov;
+                if zq >= z_lo && zq <= z_hi && tile.assigned[out_base + m] == 0 {
+                    let w = (zq - pz) / (zk - pz);
+                    tile.out[out_base + m] = (1.0 - w) * pv + w * val;
+                    tile.assigned[out_base + m] = 1;
                 }
             }
-        }
-        OceanStreamMode::Depth { method, .. } => {
-            let wet = zk.is_finite()
-                && val.is_finite()
-                && b_depth.map_or(true, |h| !is_below_seafloor(zk, h, ctx.positive_down));
-            if !wet {
-                if method == OceanDepthMethod::Pchip {
-                    let pbase = lj * 4;
-                    let plen = tile.pchip_len[lj] as usize;
-                    if plen > 0 {
-                        flush_ocean_pchip_tail(
-                            plen,
-                            &tile.pchip_z[pbase..pbase + plen],
-                            &tile.pchip_v[pbase..pbase + plen],
-                            &ctx.dst_coords[dst_off..dst_off + nout],
-                            b_depth,
-                            ctx.positive_down,
-                            &mut tile.out[out_base..out_base + nout],
-                            &mut tile.assigned[out_base..out_base + nout],
-                        );
-                    }
-                    tile.pchip_d_prev[lj] = f64::NAN;
-                } else if tile.pchip_len[lj] == 1
-                    && tile.prev_z[lj].is_finite()
-                    && tile.prev_v[lj].is_finite()
-                {
-                    emit_single_point_match(
-                        tile.prev_z[lj],
-                        tile.prev_v[lj],
-                        &ctx.dst_coords[dst_off..dst_off + nout],
-                        b_depth,
-                        ctx.positive_down,
-                        &mut tile.out[out_base..out_base + nout],
-                        &mut tile.assigned[out_base..out_base + nout],
-                        false,
-                    );
-                }
-                tile.pchip_len[lj] = 0;
-                tile.prev_z[lj] = f64::NAN;
-                tile.prev_v[lj] = f64::NAN;
-                return;
-            }
-            if tile.has_wet[lj] == 0 {
-                tile.first_coord[lj] = zk;
-                tile.first_val[lj] = val;
-                tile.has_wet[lj] = 1;
-            }
-            tile.last_coord[lj] = zk;
-            tile.last_val[lj] = val;
-
-            if method == OceanDepthMethod::Linear {
-                tile.pchip_len[lj] = tile.pchip_len[lj].saturating_add(1).min(2);
-                let pz = tile.prev_z[lj];
-                let pv = tile.prev_v[lj];
-                if pz.is_finite() && pv.is_finite() {
-                    let (z_lo, z_hi) = if pz <= zk { (pz, zk) } else { (zk, pz) };
-                    for m in 0..nout {
-                        let zq = ctx.dst_coords[dst_off + m];
-                        if b_depth.is_some_and(|h| is_below_seafloor(zq, h, ctx.positive_down)) {
-                            continue;
-                        }
-                        if zq >= z_lo && zq <= z_hi && tile.assigned[out_base + m] == 0 {
-                            let w = (zq - pz) / (zk - pz);
-                            tile.out[out_base + m] = (1.0 - w) * pv + w * val;
-                            tile.assigned[out_base + m] = 1;
-                        }
-                    }
-                }
-            } else {
-                // PCHIP: 4-point rolling window `[0, 1, 2, 3]` emitting interior/edge Hermite segments
-                let pbase = lj * 4;
-                let mut plen = tile.pchip_len[lj] as usize;
-                if plen == 4 {
-                    for s in 0..3 {
-                        tile.pchip_z[pbase + s] = tile.pchip_z[pbase + s + 1];
-                        tile.pchip_v[pbase + s] = tile.pchip_v[pbase + s + 1];
-                    }
-                    plen = 3;
-                }
-                tile.pchip_z[pbase + plen] = zk;
-                tile.pchip_v[pbase + plen] = val;
-                plen += 1;
-                tile.pchip_len[lj] = plen as u8;
-
-                if plen == 3 && !tile.pchip_d_prev[lj].is_finite() {
-                    let x = &tile.pchip_z[pbase..pbase + 3];
-                    let y = &tile.pchip_v[pbase..pbase + 3];
-                    let h0 = x[1] - x[0];
-                    let h1 = x[2] - x[1];
-                    let m0 = (y[1] - y[0]) / h0;
-                    let m1 = (y[2] - y[1]) / h1;
-                    let d0 = pchip_edge_slope(h0, h1, m0, m1);
-                    let d1 = pchip_interior_slope(h0, h1, m0, m1);
-                    emit_hermite_segment(
-                        x[0],
-                        x[1],
-                        y[0],
-                        y[1],
-                        d0,
-                        d1,
-                        &ctx.dst_coords[dst_off..dst_off + nout],
-                        b_depth,
-                        ctx.positive_down,
-                        &mut tile.out[out_base..out_base + nout],
-                        &mut tile.assigned[out_base..out_base + nout],
-                    );
-                    tile.pchip_d_prev[lj] = d1;
-                } else if plen == 4 {
-                    let x = &tile.pchip_z[pbase..pbase + 4];
-                    let y = &tile.pchip_v[pbase..pbase + 4];
-                    let h0 = x[1] - x[0];
-                    let h1 = x[2] - x[1];
-                    let h2 = x[3] - x[2];
-                    let m0 = (y[1] - y[0]) / h0;
-                    let m1 = (y[2] - y[1]) / h1;
-                    let m2 = (y[3] - y[2]) / h2;
-                    let d1 = pchip_interior_slope(h0, h1, m0, m1);
-                    let d2 = pchip_interior_slope(h1, h2, m1, m2);
-                    emit_hermite_segment(
-                        x[1],
-                        x[2],
-                        y[1],
-                        y[2],
-                        d1,
-                        d2,
-                        &ctx.dst_coords[dst_off..dst_off + nout],
-                        b_depth,
-                        ctx.positive_down,
-                        &mut tile.out[out_base..out_base + nout],
-                        &mut tile.assigned[out_base..out_base + nout],
-                    );
-                    tile.pchip_d_prev[lj] = d2;
-                }
-            }
-            tile.prev_z[lj] = zk;
-            tile.prev_v[lj] = val;
-        }
-        OceanStreamMode::Isopycnal {
-            eos,
-            p_ref,
-            inversion_mode,
-            ..
-        } => {
-            let wet = zk.is_finite()
-                && val.is_finite()
-                && tk.is_finite()
-                && sk.is_finite()
-                && b_depth.map_or(true, |h| !is_below_seafloor(zk, h, ctx.positive_down));
-            if !wet {
-                if tile.pchip_len[lj] == 1
-                    && tile.prev_s[lj].is_finite()
-                    && tile.prev_v[lj].is_finite()
-                {
-                    emit_single_point_match(
-                        tile.prev_s[lj],
-                        tile.prev_v[lj],
-                        &ctx.dst_coords[dst_off..dst_off + nout],
-                        None,
-                        ctx.positive_down,
-                        &mut tile.out[out_base..out_base + nout],
-                        &mut tile.assigned[out_base..out_base + nout],
-                        inversion_mode == IsopycnalInversionMode::DeepestCrossing,
-                    );
-                }
-                tile.pchip_len[lj] = 0;
-                tile.prev_z[lj] = f64::NAN;
-                tile.prev_v[lj] = f64::NAN;
-                tile.prev_s[lj] = f64::NAN;
-                return;
-            }
-            let sig_k = ocean_potential_density_point(tk, sk, p_ref, eos, true);
-            if inversion_mode == IsopycnalInversionMode::MonotoneEnvelope {
-                if sig_k <= tile.sigma_env[lj] {
-                    return;
-                }
-                tile.sigma_env[lj] = sig_k;
-                if tile.has_wet[lj] == 0 {
-                    tile.first_coord[lj] = sig_k;
-                    tile.first_val[lj] = val;
-                    tile.has_wet[lj] = 1;
-                }
-                tile.last_coord[lj] = sig_k;
-                tile.last_val[lj] = val;
-            } else if tile.has_wet[lj] == 0 {
-                tile.first_coord[lj] = sig_k;
-                tile.first_val[lj] = val;
-                tile.last_coord[lj] = sig_k;
-                tile.last_val[lj] = val;
-                tile.has_wet[lj] = 1;
-            } else {
-                if sig_k < tile.first_coord[lj] {
-                    tile.first_coord[lj] = sig_k;
-                    tile.first_val[lj] = val;
-                }
-                if sig_k > tile.last_coord[lj] {
-                    tile.last_coord[lj] = sig_k;
-                    tile.last_val[lj] = val;
-                }
-            }
-            tile.pchip_len[lj] = tile.pchip_len[lj].saturating_add(1).min(2);
-
-            let ps = tile.prev_s[lj];
-            let pv = tile.prev_v[lj];
-            if ps.is_finite() && pv.is_finite() {
-                let (s_lo, s_hi) = if ps <= sig_k {
-                    (ps, sig_k)
-                } else {
-                    (sig_k, ps)
-                };
-                for m in 0..nout {
-                    let sq = ctx.dst_coords[dst_off + m];
-                    if sq >= s_lo && sq <= s_hi {
-                        let write = match inversion_mode {
-                            IsopycnalInversionMode::FirstCrossing
-                            | IsopycnalInversionMode::MonotoneEnvelope => {
-                                tile.assigned[out_base + m] == 0
-                            }
-                            IsopycnalInversionMode::DeepestCrossing => true,
-                        };
-                        if write {
-                            let w = if (sig_k - ps).abs() > 0.0 {
-                                (sq - ps) / (sig_k - ps)
-                            } else {
-                                0.0
-                            };
-                            tile.out[out_base + m] = (1.0 - w) * pv + w * val;
-                            tile.assigned[out_base + m] = 1;
-                        }
-                    }
-                }
-            }
-            tile.prev_z[lj] = zk;
-            tile.prev_v[lj] = val;
-            tile.prev_s[lj] = sig_k;
         }
     }
+    tile.prev_z[lj] = zk;
+    tile.prev_v[lj] = val;
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn step_ocean_depth_pchip_level(
+    tile: &mut OceanTile<'_>,
+    lj: usize,
+    j: usize,
+    b_depth: Option<f64>,
+    val: f64,
+    zk: f64,
+    ctx: &OceanCtx<'_>,
+) {
+    let nout = ctx.nout;
+    let out_base = lj * nout;
+    let dst_off = if ctx.dst_is_1d { 0 } else { j * nout };
+    let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
+    let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
+    let wet = zk.is_finite() && val.is_finite() && zk >= floor_min && zk <= floor_max;
+    if !wet {
+        let pbase = lj * 4;
+        let plen = tile.pchip_len[lj] as usize;
+        if plen > 0 {
+            flush_ocean_pchip_tail(
+                plen,
+                &tile.pchip_z[pbase..pbase + plen],
+                &tile.pchip_v[pbase..pbase + plen],
+                dst_slice,
+                ctx.dst_order,
+                b_depth,
+                ctx.positive_down,
+                &mut tile.out[out_base..out_base + nout],
+                &mut tile.assigned[out_base..out_base + nout],
+            );
+        }
+        tile.pchip_d_prev[lj] = f64::NAN;
+        tile.pchip_len[lj] = 0;
+        tile.prev_z[lj] = f64::NAN;
+        tile.prev_v[lj] = f64::NAN;
+        return;
+    }
+    if tile.has_wet[lj] == 0 {
+        tile.first_coord[lj] = zk;
+        tile.first_val[lj] = val;
+        tile.has_wet[lj] = 1;
+    }
+    tile.last_coord[lj] = zk;
+    tile.last_val[lj] = val;
+
+    let pbase = lj * 4;
+    let mut plen = tile.pchip_len[lj] as usize;
+    if plen == 4 {
+        for s in 0..3 {
+            tile.pchip_z[pbase + s] = tile.pchip_z[pbase + s + 1];
+            tile.pchip_v[pbase + s] = tile.pchip_v[pbase + s + 1];
+        }
+        plen = 3;
+    }
+    tile.pchip_z[pbase + plen] = zk;
+    tile.pchip_v[pbase + plen] = val;
+    plen += 1;
+    tile.pchip_len[lj] = plen as u8;
+
+    if plen == 3 && !tile.pchip_d_prev[lj].is_finite() {
+        let x = &tile.pchip_z[pbase..pbase + 3];
+        let y = &tile.pchip_v[pbase..pbase + 3];
+        let h0 = x[1] - x[0];
+        let h1 = x[2] - x[1];
+        let m0 = (y[1] - y[0]) / h0;
+        let m1 = (y[2] - y[1]) / h1;
+        let d0 = pchip_edge_slope(h0, h1, m0, m1);
+        let d1 = pchip_interior_slope(h0, h1, m0, m1);
+        emit_hermite_segment(
+            x[0],
+            x[1],
+            y[0],
+            y[1],
+            d0,
+            d1,
+            dst_slice,
+            ctx.dst_order,
+            b_depth,
+            ctx.positive_down,
+            &mut tile.out[out_base..out_base + nout],
+            &mut tile.assigned[out_base..out_base + nout],
+        );
+        tile.pchip_d_prev[lj] = d1;
+    } else if plen == 4 {
+        let x = &tile.pchip_z[pbase..pbase + 4];
+        let y = &tile.pchip_v[pbase..pbase + 4];
+        let h0 = x[1] - x[0];
+        let h1 = x[2] - x[1];
+        let h2 = x[3] - x[2];
+        let m0 = (y[1] - y[0]) / h0;
+        let m1 = (y[2] - y[1]) / h1;
+        let m2 = (y[3] - y[2]) / h2;
+        let d1 = pchip_interior_slope(h0, h1, m0, m1);
+        let d2 = pchip_interior_slope(h1, h2, m1, m2);
+        emit_hermite_segment(
+            x[1],
+            x[2],
+            y[1],
+            y[2],
+            d1,
+            d2,
+            dst_slice,
+            ctx.dst_order,
+            b_depth,
+            ctx.positive_down,
+            &mut tile.out[out_base..out_base + nout],
+            &mut tile.assigned[out_base..out_base + nout],
+        );
+        tile.pchip_d_prev[lj] = d2;
+    }
+    tile.prev_z[lj] = zk;
+    tile.prev_v[lj] = val;
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn step_ocean_isopycnal_level(
+    tile: &mut OceanTile<'_>,
+    lj: usize,
+    j: usize,
+    b_depth: Option<f64>,
+    val: f64,
+    zk: f64,
+    tk: f64,
+    sk: f64,
+    eos: OceanEos,
+    p_ref: f64,
+    inversion_mode: IsopycnalInversionMode,
+    ctx: &OceanCtx<'_>,
+) {
+    let nout = ctx.nout;
+    let out_base = lj * nout;
+    let dst_off = if ctx.dst_is_1d { 0 } else { j * nout };
+    let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
+    let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
+    let wet = zk.is_finite()
+        && val.is_finite()
+        && tk.is_finite()
+        && sk.is_finite()
+        && zk >= floor_min
+        && zk <= floor_max;
+    if !wet {
+        if tile.pchip_len[lj] == 1 && tile.prev_s[lj].is_finite() && tile.prev_v[lj].is_finite() {
+            emit_single_point_match(
+                tile.prev_s[lj],
+                tile.prev_v[lj],
+                dst_slice,
+                ctx.dst_order,
+                None,
+                ctx.positive_down,
+                &mut tile.out[out_base..out_base + nout],
+                &mut tile.assigned[out_base..out_base + nout],
+                inversion_mode == IsopycnalInversionMode::DeepestCrossing,
+            );
+        }
+        tile.pchip_len[lj] = 0;
+        tile.prev_z[lj] = f64::NAN;
+        tile.prev_v[lj] = f64::NAN;
+        tile.prev_s[lj] = f64::NAN;
+        return;
+    }
+    let sig_k = ocean_potential_density_point(tk, sk, p_ref, eos, true);
+    if inversion_mode == IsopycnalInversionMode::MonotoneEnvelope {
+        if sig_k <= tile.sigma_env[lj] {
+            return;
+        }
+        tile.sigma_env[lj] = sig_k;
+        if tile.has_wet[lj] == 0 {
+            tile.first_coord[lj] = sig_k;
+            tile.first_val[lj] = val;
+            tile.has_wet[lj] = 1;
+        }
+        tile.last_coord[lj] = sig_k;
+        tile.last_val[lj] = val;
+    } else if tile.has_wet[lj] == 0 {
+        tile.first_coord[lj] = sig_k;
+        tile.first_val[lj] = val;
+        tile.last_coord[lj] = sig_k;
+        tile.last_val[lj] = val;
+        tile.has_wet[lj] = 1;
+    } else {
+        if sig_k < tile.first_coord[lj] {
+            tile.first_coord[lj] = sig_k;
+            tile.first_val[lj] = val;
+        }
+        if sig_k > tile.last_coord[lj] {
+            tile.last_coord[lj] = sig_k;
+            tile.last_val[lj] = val;
+        }
+    }
+    tile.pchip_len[lj] = tile.pchip_len[lj].saturating_add(1).min(2);
+
+    let ps = tile.prev_s[lj];
+    let pv = tile.prev_v[lj];
+    if ps.is_finite() && pv.is_finite() {
+        let (s_lo, s_hi) = if ps <= sig_k {
+            (ps, sig_k)
+        } else {
+            (sig_k, ps)
+        };
+        let ds = sig_k - ps;
+        let deepest = inversion_mode == IsopycnalInversionMode::DeepestCrossing;
+        let range = dst_range_closed(dst_slice, ctx.dst_order, s_lo, s_hi);
+        for m in range {
+            let sq = dst_slice[m];
+            if sq >= s_lo && sq <= s_hi && (deepest || tile.assigned[out_base + m] == 0) {
+                let w = if ds.abs() > 0.0 { (sq - ps) / ds } else { 0.0 };
+                tile.out[out_base + m] = (1.0 - w) * pv + w * val;
+                tile.assigned[out_base + m] = 1;
+            }
+        }
+    }
+    tile.prev_z[lj] = zk;
+    tile.prev_v[lj] = val;
+    tile.prev_s[lj] = sig_k;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4254,6 +4672,7 @@ fn emit_single_point_match(
     c0: f64,
     v0: f64,
     dst_coords: &[f64],
+    dst_order: DstCoordOrder,
     b_depth: Option<f64>,
     positive_down: bool,
     out: &mut [f64],
@@ -4261,16 +4680,30 @@ fn emit_single_point_match(
     overwrite: bool,
 ) {
     let tol = 1.0e-12 * c0.abs().max(1.0);
-    for (m, &zq) in dst_coords.iter().enumerate() {
-        if (!overwrite && assigned[m] != 0) || !zq.is_finite() {
-            continue;
+    let (floor_min, floor_max) = seafloor_valid_range(b_depth, positive_down);
+    if dst_order != DstCoordOrder::General {
+        let eff_lo = fmax_fast(c0 - tol, floor_min);
+        let eff_hi = fmin_fast(c0 + tol, floor_max);
+        let range = dst_range_closed(dst_coords, dst_order, eff_lo, eff_hi);
+        for m in range {
+            if overwrite || assigned[m] == 0 {
+                out[m] = v0;
+                assigned[m] = 1;
+            }
         }
-        if b_depth.is_some_and(|bh| is_below_seafloor(zq, bh, positive_down)) {
-            continue;
-        }
-        if (zq - c0).abs() <= tol {
-            out[m] = v0;
-            assigned[m] = 1;
+    } else {
+        for (m, &zq) in dst_coords.iter().enumerate() {
+            if (!overwrite && assigned[m] != 0)
+                || !zq.is_finite()
+                || zq < floor_min
+                || zq > floor_max
+            {
+                continue;
+            }
+            if (zq - c0).abs() <= tol {
+                out[m] = v0;
+                assigned[m] = 1;
+            }
         }
     }
 }
@@ -4281,6 +4714,7 @@ fn flush_ocean_pchip_tail(
     x: &[f64],
     y: &[f64],
     dst_coords: &[f64],
+    dst_order: DstCoordOrder,
     b_depth: Option<f64>,
     positive_down: bool,
     out: &mut [f64],
@@ -4291,6 +4725,7 @@ fn flush_ocean_pchip_tail(
             x[0],
             y[0],
             dst_coords,
+            dst_order,
             b_depth,
             positive_down,
             out,
@@ -4307,6 +4742,7 @@ fn flush_ocean_pchip_tail(
             slope,
             slope,
             dst_coords,
+            dst_order,
             b_depth,
             positive_down,
             out,
@@ -4327,6 +4763,7 @@ fn flush_ocean_pchip_tail(
             d_pen,
             d_last,
             dst_coords,
+            dst_order,
             b_depth,
             positive_down,
             out,
@@ -4344,6 +4781,7 @@ fn emit_hermite_segment(
     d0: f64,
     d1: f64,
     dst_coords: &[f64],
+    dst_order: DstCoordOrder,
     b_depth: Option<f64>,
     positive_down: bool,
     out: &mut [f64],
@@ -4354,16 +4792,26 @@ fn emit_hermite_segment(
     if h == 0.0 {
         return;
     }
-    for (m, &zq) in dst_coords.iter().enumerate() {
-        if assigned[m] != 0 {
-            continue;
+    let (floor_min, floor_max) = seafloor_valid_range(b_depth, positive_down);
+    if dst_order != DstCoordOrder::General {
+        let eff_lo = fmax_fast(z_lo, floor_min);
+        let eff_hi = fmin_fast(z_hi, floor_max);
+        let range = dst_range_closed(dst_coords, dst_order, eff_lo, eff_hi);
+        for m in range {
+            if assigned[m] == 0 {
+                out[m] = eval_hermite(x0, x1, y0, y1, d0, d1, dst_coords[m]);
+                assigned[m] = 1;
+            }
         }
-        if b_depth.is_some_and(|bh| is_below_seafloor(zq, bh, positive_down)) {
-            continue;
-        }
-        if zq >= z_lo && zq <= z_hi {
-            out[m] = eval_hermite(x0, x1, y0, y1, d0, d1, zq);
-            assigned[m] = 1;
+    } else {
+        for (m, &zq) in dst_coords.iter().enumerate() {
+            if assigned[m] != 0 || !zq.is_finite() || zq < floor_min || zq > floor_max {
+                continue;
+            }
+            if zq >= z_lo && zq <= z_hi {
+                out[m] = eval_hermite(x0, x1, y0, y1, d0, d1, zq);
+                assigned[m] = 1;
+            }
         }
     }
 }

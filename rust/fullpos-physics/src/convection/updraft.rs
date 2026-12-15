@@ -3,7 +3,7 @@
 //! and convective cloud radiation diagnostics (`CUCCDIA`).
 
 use fullpos_core::fast_math::fast_exp_f64;
-use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{FullposError, FullposFloat, Result};
 
@@ -723,7 +723,7 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
     let p_lscv = ColTilePtr::new(&mut out.lscvflag);
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut sc = AscentScratch::new(nlev);
             for j in start..end {
                 let njkt7_col = njkt7

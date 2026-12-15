@@ -9,7 +9,7 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::aerosol::{RRHTAB, RSSDENS_RHTAB, RSSGROWTH_RHTAB};
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
-use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work};
 
 // ---------------------------------------------------------------------------
 // OpenIFS CY50R1 `su_aerp.F90` growth-factor & aerosol tables
@@ -1794,7 +1794,7 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
     let p_aerwat = ColTilePtr::new(&mut out.paerwat);
     let p_ad = ColTilePtr::new(&mut out.pad);
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
         for j in start..end {
             let kt = k_trop.map_or(0, |s| s[j] as usize);
             let start_k = kt.saturating_add(trop_offset).min(nlev);

@@ -177,6 +177,64 @@ fn effective_tile_cols(ncol: usize) -> usize {
     cfg.clamp(1, STREAM_TILE_COLS).min(ncol.max(1))
 }
 
+#[inline]
+fn adaptive_tile_cols(ncol: usize, work_items: usize, max_tile_cols: usize) -> usize {
+    if !should_parallelize(work_items) {
+        return max_tile_cols;
+    }
+    let n_threads = rayon::current_num_threads().max(1);
+    if ncol >= max_tile_cols * (n_threads * 2) {
+        max_tile_cols
+    } else {
+        (ncol / (n_threads * 4))
+            .clamp(32.min(max_tile_cols), max_tile_cols)
+            .min(ncol.max(1))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DisjointMutPtr<T>(*mut T);
+
+// SAFETY: Level-major VFE kernels partition `0..ncol` into strictly disjoint
+// column ranges `[col_off..col_off + tn)` across Rayon tasks; no element is
+// ever aliased or read concurrently.
+unsafe impl<T: Send> Send for DisjointMutPtr<T> {}
+unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
+
+#[derive(Clone, Copy)]
+enum LmOutPtr {
+    F32(DisjointMutPtr<f32>),
+    F64(DisjointMutPtr<f64>),
+}
+
+const VALIDATE_CHUNK: usize = 4096;
+
+#[inline]
+fn validate_f64_chunk(chunk: &[f64], base: usize, name: &str) -> Result<()> {
+    for (off, &v) in chunk.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(FullposError::NumericalError(format!(
+                "{name} must be finite at index {}, got {v}",
+                base + off
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_f32_chunk(chunk: &[f32], base: usize, name: &str) -> Result<()> {
+    for (off, &v) in chunk.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(FullposError::NumericalError(format!(
+                "{name} must be finite at index {}, got {v}",
+                base + off
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_f64_slice(
     slice: &[f64],
     expected_len: usize,
@@ -190,12 +248,13 @@ fn validate_f64_slice(
         ));
     }
     if check_finite {
-        for (idx, &v) in slice.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(FullposError::NumericalError(format!(
-                    "{name} must be finite at index {idx}, got {v}"
-                )));
-            }
+        if should_parallelize(slice.len()) {
+            slice
+                .par_chunks(VALIDATE_CHUNK)
+                .enumerate()
+                .try_for_each(|(ci, c)| validate_f64_chunk(c, ci * VALIDATE_CHUNK, name))?;
+        } else {
+            validate_f64_chunk(slice, 0, name)?;
         }
     }
     Ok(())
@@ -216,21 +275,21 @@ fn validate_vfe_slice(
     if check_finite {
         match slice {
             VfeSlice::F64(s) => {
-                for (idx, &v) in s.iter().enumerate() {
-                    if !v.is_finite() {
-                        return Err(FullposError::NumericalError(format!(
-                            "{name} must be finite at index {idx}, got {v}"
-                        )));
-                    }
+                if should_parallelize(s.len()) {
+                    s.par_chunks(VALIDATE_CHUNK)
+                        .enumerate()
+                        .try_for_each(|(ci, c)| validate_f64_chunk(c, ci * VALIDATE_CHUNK, name))?;
+                } else {
+                    validate_f64_chunk(s, 0, name)?;
                 }
             }
             VfeSlice::F32(s) => {
-                for (idx, &v) in s.iter().enumerate() {
-                    if !v.is_finite() {
-                        return Err(FullposError::NumericalError(format!(
-                            "{name} must be finite at index {idx}, got {v}"
-                        )));
-                    }
+                if should_parallelize(s.len()) {
+                    s.par_chunks(VALIDATE_CHUNK)
+                        .enumerate()
+                        .try_for_each(|(ci, c)| validate_f32_chunk(c, ci * VALIDATE_CHUNK, name))?;
+                } else {
+                    validate_f32_chunk(s, 0, name)?;
                 }
             }
         }
@@ -396,6 +455,24 @@ fn verderfe_tile_inner(
         let rdelpf_col = rdelpf.as_f64_row_or_fill(rdelpf_row, nh, &mut scratch.rdelpf);
         let pin_col = pin.as_f64_row_or_fill(j, nh, &mut scratch.pin);
 
+        if config.validate_inputs {
+            if !delph_shared {
+                validate_f64_chunk(delph_col, delph_row * nlev, "delph")?;
+            }
+            if !rdelpf_shared {
+                validate_f64_chunk(rdelpf_col, rdelpf_row * nh, "rdelpf")?;
+            }
+            validate_f64_chunk(pin_col, j * nh, "pin")?;
+            if let Some(pc) = pcorr {
+                let pcv = pc.get_f64(j);
+                if !pcv.is_finite() {
+                    return Err(FullposError::NumericalError(format!(
+                        "pcorr must be finite at index {j}, got {pcv}"
+                    )));
+                }
+            }
+        }
+
         if let Some(ref mut dst64) = out_f64 {
             verderfe_col_workspace(
                 deta_ratio,
@@ -430,17 +507,8 @@ fn verderfe_tile_inner(
     Ok(())
 }
 
-/// Batch OpenIFS CY50R1 `VERDERFE` operator across `ncol` columns with single non-generic `f64` core.
-///
-/// Shapes (row-major `[ncol, *]`):
-/// - `deta_ratio`: `[nlev]` (`f64`, non-zero)
-/// - `delph`: `[ncol, nlev]` or shared `[nlev]`
-/// - `rdelpf`: `[ncol, nlev + 1]` or shared `[nlev + 1]`
-/// - `pin`: `[ncol, nlev + 1]`
-/// - `pcorr`: optional `[ncol]`
-/// - `pout`: `[ncol, nlev + 1]`
 #[allow(clippy::too_many_arguments)]
-pub fn verderfe_batch(
+fn prepare_verderfe_inputs(
     deta_ratio: &[f64],
     delph: VfeSlice<'_>,
     rdelpf: VfeSlice<'_>,
@@ -449,8 +517,8 @@ pub fn verderfe_batch(
     ncol: usize,
     nlev: usize,
     config: &VfeConfig,
-    pout: VfeSliceMut<'_>,
-) -> Result<()> {
+    pout_len: usize,
+) -> Result<(bool, bool)> {
     config.validate()?;
     if ncol == 0 {
         return Err(FullposError::InvalidArgument(
@@ -474,26 +542,72 @@ pub fn verderfe_batch(
 
     let delph_shared = delph.len() == nlev && ncol > 1;
     let delph_expected = if delph_shared { nlev } else { ncol * nlev };
-    validate_vfe_slice(delph, delph_expected, "delph", config.validate_inputs)?;
+    validate_vfe_slice(
+        delph,
+        delph_expected,
+        "delph",
+        config.validate_inputs && delph_shared,
+    )?;
 
     let rdelpf_shared = rdelpf.len() == nh && ncol > 1;
     let rdelpf_expected = if rdelpf_shared { nh } else { ncol * nh };
-    validate_vfe_slice(rdelpf, rdelpf_expected, "rdelpf", config.validate_inputs)?;
+    validate_vfe_slice(
+        rdelpf,
+        rdelpf_expected,
+        "rdelpf",
+        config.validate_inputs && rdelpf_shared,
+    )?;
 
-    validate_vfe_slice(pin, ncol * nh, "pin", config.validate_inputs)?;
+    validate_vfe_slice(pin, ncol * nh, "pin", false)?;
     if let Some(pc) = pcorr {
-        validate_vfe_slice(pc, ncol, "pcorr", config.validate_inputs)?;
+        validate_vfe_slice(pc, ncol, "pcorr", false)?;
     }
-    if pout.len() != ncol * nh {
+    if pout_len != ncol * nh {
         return Err(FullposError::dim_mismatch(
             format!("pout length {}", ncol * nh),
-            pout.len().to_string(),
+            pout_len.to_string(),
         ));
     }
+    Ok((delph_shared, rdelpf_shared))
+}
 
-    let tile_cols = effective_tile_cols(ncol);
-    let tile_out_elems = tile_cols * nh;
+/// Batch OpenIFS CY50R1 `VERDERFE` operator across `ncol` columns with single non-generic `f64` core.
+///
+/// Shapes (row-major `[ncol, *]`):
+/// - `deta_ratio`: `[nlev]` (`f64`, non-zero)
+/// - `delph`: `[ncol, nlev]` or shared `[nlev]`
+/// - `rdelpf`: `[ncol, nlev + 1]` or shared `[nlev + 1]`
+/// - `pin`: `[ncol, nlev + 1]`
+/// - `pcorr`: optional `[ncol]`
+/// - `pout`: `[ncol, nlev + 1]`
+#[allow(clippy::too_many_arguments)]
+pub fn verderfe_batch(
+    deta_ratio: &[f64],
+    delph: VfeSlice<'_>,
+    rdelpf: VfeSlice<'_>,
+    pin: VfeSlice<'_>,
+    pcorr: Option<VfeSlice<'_>>,
+    ncol: usize,
+    nlev: usize,
+    config: &VfeConfig,
+    pout: VfeSliceMut<'_>,
+) -> Result<()> {
+    let (delph_shared, rdelpf_shared) = prepare_verderfe_inputs(
+        deta_ratio,
+        delph,
+        rdelpf,
+        pin,
+        pcorr,
+        ncol,
+        nlev,
+        config,
+        pout.len(),
+    )?;
+    let nh = nlev + 1;
+
     let work_items = ncol * nh;
+    let tile_cols = adaptive_tile_cols(ncol, work_items, effective_tile_cols(ncol));
+    let tile_out_elems = tile_cols * nh;
 
     match pout {
         VfeSliceMut::F64(out64) => {
@@ -590,6 +704,333 @@ pub fn verderfe_f64(
     Ok(pout)
 }
 
+const VERDERFE_LM_TILE_COLS: usize = 64;
+
+struct VerderfeLmScratch {
+    delph_shared: Vec<f64>,
+    rdelpf_shared: Vec<f64>,
+    delph_tile: Vec<f64>,
+    rdelpf_tile: Vec<f64>,
+    pin_tile: Vec<f64>,
+    pout_tile: Vec<f64>,
+    w: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl VerderfeLmScratch {
+    fn new(
+        tile_cols: usize,
+        nlev: usize,
+        delph: VfeSlice<'_>,
+        delph_shared_flag: bool,
+        rdelpf: VfeSlice<'_>,
+        rdelpf_shared_flag: bool,
+    ) -> Self {
+        let nh = nlev + 1;
+        let delph_shared = if delph_shared_flag {
+            let mut buf = vec![0.0_f64; nlev];
+            match delph {
+                VfeSlice::F64(s) => buf.copy_from_slice(&s[..nlev]),
+                VfeSlice::F32(s) => {
+                    for (d, &v) in buf.iter_mut().zip(&s[..nlev]) {
+                        *d = v as f64;
+                    }
+                }
+            }
+            buf
+        } else {
+            Vec::new()
+        };
+        let rdelpf_shared = if rdelpf_shared_flag {
+            let mut buf = vec![0.0_f64; nh];
+            match rdelpf {
+                VfeSlice::F64(s) => buf.copy_from_slice(&s[..nh]),
+                VfeSlice::F32(s) => {
+                    for (d, &v) in buf.iter_mut().zip(&s[..nh]) {
+                        *d = v as f64;
+                    }
+                }
+            }
+            buf
+        } else {
+            Vec::new()
+        };
+        Self {
+            delph_shared,
+            rdelpf_shared,
+            delph_tile: if delph_shared_flag {
+                Vec::new()
+            } else {
+                vec![0.0_f64; tile_cols * nlev]
+            },
+            rdelpf_tile: if rdelpf_shared_flag {
+                Vec::new()
+            } else {
+                vec![0.0_f64; tile_cols * nh]
+            },
+            pin_tile: vec![0.0_f64; tile_cols * nh],
+            pout_tile: vec![0.0_f64; tile_cols * nh],
+            w: vec![0.0_f64; nh],
+            y: vec![0.0_f64; nh],
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn gather_level_major_tile(
+    src: VfeSlice<'_>,
+    name: &str,
+    n_rows: usize,
+    ncol: usize,
+    col_off: usize,
+    tn: usize,
+    validate: bool,
+    dst: &mut [f64],
+) -> Result<()> {
+    match src {
+        VfeSlice::F64(s) => {
+            for k in 0..n_rows {
+                let row_start = k * ncol + col_off;
+                let row = &s[row_start..row_start + tn];
+                if validate {
+                    validate_f64_chunk(row, row_start, name)?;
+                }
+                for lj in 0..tn {
+                    dst[lj * n_rows + k] = row[lj];
+                }
+            }
+        }
+        VfeSlice::F32(s) => {
+            for k in 0..n_rows {
+                let row_start = k * ncol + col_off;
+                let row = &s[row_start..row_start + tn];
+                if validate {
+                    validate_f32_chunk(row, row_start, name)?;
+                }
+                for lj in 0..tn {
+                    dst[lj * n_rows + k] = row[lj] as f64;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn verderfe_level_major_tile_inner(
+    col_off: usize,
+    tn: usize,
+    ncol: usize,
+    nlev: usize,
+    deta_ratio: &[f64],
+    delph: VfeSlice<'_>,
+    delph_shared: bool,
+    rdelpf: VfeSlice<'_>,
+    rdelpf_shared: bool,
+    pin: VfeSlice<'_>,
+    pcorr: Option<VfeSlice<'_>>,
+    config: &VfeConfig,
+    out_ptr: LmOutPtr,
+    sc: &mut VerderfeLmScratch,
+) -> Result<()> {
+    let nh = nlev + 1;
+    let validate = config.validate_inputs;
+
+    if !delph_shared {
+        gather_level_major_tile(
+            delph,
+            "delph",
+            nlev,
+            ncol,
+            col_off,
+            tn,
+            validate,
+            &mut sc.delph_tile,
+        )?;
+    }
+    if !rdelpf_shared {
+        gather_level_major_tile(
+            rdelpf,
+            "rdelpf",
+            nh,
+            ncol,
+            col_off,
+            tn,
+            validate,
+            &mut sc.rdelpf_tile,
+        )?;
+    }
+    gather_level_major_tile(
+        pin,
+        "pin",
+        nh,
+        ncol,
+        col_off,
+        tn,
+        validate,
+        &mut sc.pin_tile,
+    )?;
+
+    for lj in 0..tn {
+        let j = col_off + lj;
+        if validate {
+            if let Some(pc) = pcorr {
+                let pcv = pc.get_f64(j);
+                if !pcv.is_finite() {
+                    return Err(FullposError::NumericalError(format!(
+                        "pcorr must be finite at index {j}, got {pcv}"
+                    )));
+                }
+            }
+        }
+        let eff_pcorr = if config.apply_pcorr {
+            pcorr.map_or(config.default_pcorr, |pc| pc.get_f64(j))
+        } else {
+            1.0
+        };
+        let delph_col = if delph_shared {
+            &sc.delph_shared[..nlev]
+        } else {
+            &sc.delph_tile[lj * nlev..(lj + 1) * nlev]
+        };
+        let rdelpf_col = if rdelpf_shared {
+            &sc.rdelpf_shared[..nh]
+        } else {
+            &sc.rdelpf_tile[lj * nh..(lj + 1) * nh]
+        };
+        let pin_col = &sc.pin_tile[lj * nh..(lj + 1) * nh];
+        let pout_col = &mut sc.pout_tile[lj * nh..(lj + 1) * nh];
+
+        verderfe_col_workspace(
+            deta_ratio, delph_col, rdelpf_col, pin_col, eff_pcorr, validate, pout_col, &mut sc.w,
+            &mut sc.y,
+        )?;
+    }
+
+    for k in 0..nh {
+        let row_start = k * ncol + col_off;
+        match out_ptr {
+            LmOutPtr::F64(ptr) => {
+                for lj in 0..tn {
+                    let v = sc.pout_tile[lj * nh + k];
+                    unsafe {
+                        ptr.0.add(row_start + lj).write(v);
+                    }
+                }
+            }
+            LmOutPtr::F32(ptr) => {
+                for lj in 0..tn {
+                    let v = sc.pout_tile[lj * nh + k] as f32;
+                    unsafe {
+                        ptr.0.add(row_start + lj).write(v);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Level-major OpenIFS CY50R1 `VERDERFE` operator across `(nlev + 1, ncol)` arrays
+/// without caller-side transposes.
+///
+/// Shapes (row-major):
+/// - `deta_ratio`: `[nlev]` (`f64`, non-zero)
+/// - `delph`: `[nlev, ncol]` or shared `[nlev]`
+/// - `rdelpf`: `[nlev + 1, ncol]` or shared `[nlev + 1]`
+/// - `pin`: `[nlev + 1, ncol]`
+/// - `pcorr`: optional `[ncol]`
+/// - `pout`: `[nlev + 1, ncol]`
+#[allow(clippy::too_many_arguments)]
+pub fn verderfe_level_major_batch(
+    deta_ratio: &[f64],
+    delph: VfeSlice<'_>,
+    rdelpf: VfeSlice<'_>,
+    pin: VfeSlice<'_>,
+    pcorr: Option<VfeSlice<'_>>,
+    ncol: usize,
+    nlev: usize,
+    config: &VfeConfig,
+    pout: VfeSliceMut<'_>,
+) -> Result<()> {
+    let (delph_shared, rdelpf_shared) = prepare_verderfe_inputs(
+        deta_ratio,
+        delph,
+        rdelpf,
+        pin,
+        pcorr,
+        ncol,
+        nlev,
+        config,
+        pout.len(),
+    )?;
+    let nh = nlev + 1;
+
+    let work_items = ncol * nh;
+    let max_tile = effective_tile_cols(ncol).min(VERDERFE_LM_TILE_COLS);
+    let tile_cols = adaptive_tile_cols(ncol, work_items, max_tile);
+    let n_tiles = ncol.div_ceil(tile_cols);
+
+    let out_ptr = match pout {
+        VfeSliceMut::F64(out64) => LmOutPtr::F64(DisjointMutPtr(out64.as_mut_ptr())),
+        VfeSliceMut::F32(out32) => LmOutPtr::F32(DisjointMutPtr(out32.as_mut_ptr())),
+    };
+
+    let make_scratch =
+        || VerderfeLmScratch::new(tile_cols, nlev, delph, delph_shared, rdelpf, rdelpf_shared);
+
+    if should_parallelize(work_items) && n_tiles > 1 {
+        (0..n_tiles)
+            .into_par_iter()
+            .try_for_each_init(make_scratch, |sc, tile_idx| {
+                let col_off = tile_idx * tile_cols;
+                let tn = (ncol - col_off).min(tile_cols);
+                verderfe_level_major_tile_inner(
+                    col_off,
+                    tn,
+                    ncol,
+                    nlev,
+                    deta_ratio,
+                    delph,
+                    delph_shared,
+                    rdelpf,
+                    rdelpf_shared,
+                    pin,
+                    pcorr,
+                    config,
+                    out_ptr,
+                    sc,
+                )
+            })
+    } else {
+        let mut sc = make_scratch();
+        for tile_idx in 0..n_tiles {
+            let col_off = tile_idx * tile_cols;
+            let tn = (ncol - col_off).min(tile_cols);
+            verderfe_level_major_tile_inner(
+                col_off,
+                tn,
+                ncol,
+                nlev,
+                deta_ratio,
+                delph,
+                delph_shared,
+                rdelpf,
+                rdelpf_shared,
+                pin,
+                pcorr,
+                config,
+                out_ptr,
+                &mut sc,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Convenience `f32` wrapper for [`verderfe_batch`] (executes single `f64` inner solver).
 #[allow(clippy::too_many_arguments)]
 pub fn verderfe_f32(
@@ -618,19 +1059,25 @@ pub fn verderfe_f32(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn verints_tile_inner(
     col_off: usize,
     tn: usize,
     klevin: usize,
     weights: &[f64],
     pin: VfeSlice<'_>,
+    validate: bool,
     mut out_f64: Option<&mut [f64]>,
     mut out_f32: Option<&mut [f32]>,
-) {
+) -> Result<()> {
     match pin {
         VfeSlice::F64(pin64) => {
             for lj in 0..tn {
-                let col_slice = &pin64[(col_off + lj) * klevin..(col_off + lj + 1) * klevin];
+                let start = (col_off + lj) * klevin;
+                let col_slice = &pin64[start..start + klevin];
+                if validate {
+                    validate_f64_chunk(col_slice, start, "pin")?;
+                }
                 let val = verints_col_f64(weights, col_slice);
                 if let Some(ref mut d) = out_f64 {
                     d[lj] = val;
@@ -641,7 +1088,11 @@ fn verints_tile_inner(
         }
         VfeSlice::F32(pin32) => {
             for lj in 0..tn {
-                let col_slice = &pin32[(col_off + lj) * klevin..(col_off + lj + 1) * klevin];
+                let start = (col_off + lj) * klevin;
+                let col_slice = &pin32[start..start + klevin];
+                if validate {
+                    validate_f32_chunk(col_slice, start, "pin")?;
+                }
                 let mut sum = 0.0_f64;
                 for (&p, &w) in col_slice.iter().zip(weights.iter()) {
                     sum += (p as f64) * w;
@@ -654,23 +1105,71 @@ fn verints_tile_inner(
             }
         }
     }
+    Ok(())
 }
 
-/// Batch OpenIFS CY50R1 `VERINTS` full vertical integral with single non-generic `f64` inner dot product.
-///
-/// Shapes (row-major):
-/// - `pinte`: `[klevout, klevin]` (`f64`)
-/// - `pin`: `[ncol, klevin]` (`f32` or `f64`)
-/// - `pouts`: `[ncol]` (`f32` or `f64`)
-pub fn verints_batch(
-    pinte: &[f64],
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn verints_level_major_tile_inner(
+    col_off: usize,
+    tn: usize,
+    klevin: usize,
+    ncol: usize,
+    weights: &[f64],
+    pin: VfeSlice<'_>,
+    validate: bool,
+    out_f64: Option<&mut [f64]>,
+    out_f32: Option<&mut [f32]>,
+) -> Result<()> {
+    let mut acc = [0.0_f64; STREAM_TILE_COLS];
+    let acc_slice = &mut acc[..tn];
+
+    match pin {
+        VfeSlice::F64(pin64) => {
+            for (k, &wk) in weights.iter().enumerate().take(klevin) {
+                let row_start = k * ncol + col_off;
+                let row = &pin64[row_start..row_start + tn];
+                if validate {
+                    validate_f64_chunk(row, row_start, "pin")?;
+                }
+                for (a, &p) in acc_slice.iter_mut().zip(row.iter()) {
+                    *a += p * wk;
+                }
+            }
+        }
+        VfeSlice::F32(pin32) => {
+            for (k, &wk) in weights.iter().enumerate().take(klevin) {
+                let row_start = k * ncol + col_off;
+                let row = &pin32[row_start..row_start + tn];
+                if validate {
+                    validate_f32_chunk(row, row_start, "pin")?;
+                }
+                for (a, &p) in acc_slice.iter_mut().zip(row.iter()) {
+                    *a += (p as f64) * wk;
+                }
+            }
+        }
+    }
+
+    if let Some(d) = out_f64 {
+        d[..tn].copy_from_slice(acc_slice);
+    } else if let Some(d) = out_f32 {
+        for (dst, &val) in d[..tn].iter_mut().zip(acc_slice.iter()) {
+            *dst = val as f32;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_verints_weights<'a>(
+    pinte: &'a [f64],
     klevout: usize,
     klevin: usize,
     pin: VfeSlice<'_>,
     ncol: usize,
     config: &VfeConfig,
-    pouts: VfeSliceMut<'_>,
-) -> Result<()> {
+    pouts_len: usize,
+) -> Result<&'a [f64]> {
     config.validate()?;
     if ncol == 0 {
         return Err(FullposError::InvalidArgument(
@@ -691,32 +1190,34 @@ pub fn verints_batch(
     }
     let weights = &pinte[row * klevin..(row + 1) * klevin];
 
-    validate_vfe_slice(pin, ncol * klevin, "pin", config.validate_inputs)?;
-    if pouts.len() != ncol {
+    validate_vfe_slice(pin, ncol * klevin, "pin", false)?;
+    if pouts_len != ncol {
         return Err(FullposError::dim_mismatch(
             format!("pouts length {ncol}"),
-            pouts.len().to_string(),
+            pouts_len.to_string(),
         ));
     }
+    Ok(weights)
+}
 
-    let tile_cols = effective_tile_cols(ncol);
+fn run_verints_tiles<F>(
+    pouts: VfeSliceMut<'_>,
+    ncol: usize,
+    klevin: usize,
+    tile_fn: F,
+) -> Result<()>
+where
+    F: Fn(usize, usize, Option<&mut [f64]>, Option<&mut [f32]>) -> Result<()> + Sync,
+{
     let work_items = ncol * klevin;
-
+    let tile_cols = adaptive_tile_cols(ncol, work_items, effective_tile_cols(ncol));
+    let par = should_parallelize(work_items) && ncol > tile_cols;
     match pouts {
         VfeSliceMut::F64(out64) => {
-            let run = |(tile_idx, out_tile): (usize, &mut [f64])| -> Result<()> {
-                verints_tile_inner(
-                    tile_idx * tile_cols,
-                    out_tile.len(),
-                    klevin,
-                    weights,
-                    pin,
-                    Some(out_tile),
-                    None,
-                );
-                Ok(())
+            let run = |(ti, out_tile): (usize, &mut [f64])| {
+                tile_fn(ti * tile_cols, out_tile.len(), Some(out_tile), None)
             };
-            if should_parallelize(work_items) && ncol > tile_cols {
+            if par {
                 out64
                     .par_chunks_mut(tile_cols)
                     .enumerate()
@@ -726,19 +1227,10 @@ pub fn verints_batch(
             }
         }
         VfeSliceMut::F32(out32) => {
-            let run = |(tile_idx, out_tile): (usize, &mut [f32])| -> Result<()> {
-                verints_tile_inner(
-                    tile_idx * tile_cols,
-                    out_tile.len(),
-                    klevin,
-                    weights,
-                    pin,
-                    None,
-                    Some(out_tile),
-                );
-                Ok(())
+            let run = |(ti, out_tile): (usize, &mut [f32])| {
+                tile_fn(ti * tile_cols, out_tile.len(), None, Some(out_tile))
             };
-            if should_parallelize(work_items) && ncol > tile_cols {
+            if par {
                 out32
                     .par_chunks_mut(tile_cols)
                     .enumerate()
@@ -748,6 +1240,55 @@ pub fn verints_batch(
             }
         }
     }
+}
+
+/// Batch OpenIFS CY50R1 `VERINTS` full vertical integral with single non-generic `f64` inner dot product.
+///
+/// Shapes (row-major):
+/// - `pinte`: `[klevout, klevin]` (`f64`)
+/// - `pin`: `[ncol, klevin]` (`f32` or `f64`)
+/// - `pouts`: `[ncol]` (`f32` or `f64`)
+pub fn verints_batch(
+    pinte: &[f64],
+    klevout: usize,
+    klevin: usize,
+    pin: VfeSlice<'_>,
+    ncol: usize,
+    config: &VfeConfig,
+    pouts: VfeSliceMut<'_>,
+) -> Result<()> {
+    let weights = prepare_verints_weights(pinte, klevout, klevin, pin, ncol, config, pouts.len())?;
+    let validate = config.validate_inputs;
+    run_verints_tiles(pouts, ncol, klevin, |col_off, tn, out_f64, out_f32| {
+        verints_tile_inner(
+            col_off, tn, klevin, weights, pin, validate, out_f64, out_f32,
+        )
+    })
+}
+
+/// Level-major OpenIFS CY50R1 `VERINTS` full vertical integral across `(klevin, ncol)` arrays
+/// without caller-side transposes.
+///
+/// Shapes (row-major):
+/// - `pinte`: `[klevout, klevin]` (`f64`)
+/// - `pin`: `[klevin, ncol]` (`f32` or `f64`)
+/// - `pouts`: `[ncol]` (`f32` or `f64`)
+pub fn verints_level_major_batch(
+    pinte: &[f64],
+    klevout: usize,
+    klevin: usize,
+    pin: VfeSlice<'_>,
+    ncol: usize,
+    config: &VfeConfig,
+    pouts: VfeSliceMut<'_>,
+) -> Result<()> {
+    let weights = prepare_verints_weights(pinte, klevout, klevin, pin, ncol, config, pouts.len())?;
+    let validate = config.validate_inputs;
+    run_verints_tiles(pouts, ncol, klevin, |col_off, tn, out_f64, out_f32| {
+        verints_level_major_tile_inner(
+            col_off, tn, klevin, ncol, weights, pin, validate, out_f64, out_f32,
+        )
+    })
 }
 
 /// Convenience `f64` wrapper for [`verints_batch`].
@@ -1070,5 +1611,296 @@ mod tests {
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_verderfe_level_major_bit_exact_parity() {
+        let nlev = 12;
+        let nh = nlev + 1;
+        let deta_ratio: Vec<f64> = (0..nlev).map(|k| 0.8 + 0.05 * (k as f64)).collect();
+        let cfg = VfeConfig::default();
+
+        for &ncol in &[1_usize, 64, 130, 512] {
+            let mut delph_cm = Vec::with_capacity(ncol * nlev);
+            let mut rdelpf_cm = Vec::with_capacity(ncol * nh);
+            let mut pin_cm = Vec::with_capacity(ncol * nh);
+            let mut pcorr = Vec::with_capacity(ncol);
+            for c in 0..ncol {
+                let scale = 1.0 + 0.003 * (c as f64);
+                for k in 0..nlev {
+                    delph_cm.push(800.0 * ((k + 1) as f64) * scale);
+                }
+                for k in 0..nh {
+                    rdelpf_cm.push(1.0 / (400.0 * ((k + 1) as f64) * scale));
+                    pin_cm.push(((k as f64) * 0.29 - 0.7) * (1.0 + 0.01 * ((c % 11) as f64)));
+                }
+                pcorr.push(0.9 + 0.001 * ((c % 25) as f64));
+            }
+
+            let mut delph_lm = vec![0.0_f64; nlev * ncol];
+            let mut rdelpf_lm = vec![0.0_f64; nh * ncol];
+            let mut pin_lm = vec![0.0_f64; nh * ncol];
+            for c in 0..ncol {
+                for k in 0..nlev {
+                    delph_lm[k * ncol + c] = delph_cm[c * nlev + k];
+                }
+                for k in 0..nh {
+                    rdelpf_lm[k * ncol + c] = rdelpf_cm[c * nh + k];
+                    pin_lm[k * ncol + c] = pin_cm[c * nh + k];
+                }
+            }
+
+            let out_cm = verderfe_f64(
+                &deta_ratio,
+                &delph_cm,
+                &rdelpf_cm,
+                &pin_cm,
+                Some(&pcorr),
+                ncol,
+                nlev,
+                &cfg,
+            )
+            .unwrap();
+            let mut out_lm = vec![0.0_f64; nh * ncol];
+            verderfe_level_major_batch(
+                &deta_ratio,
+                VfeSlice::F64(&delph_lm),
+                VfeSlice::F64(&rdelpf_lm),
+                VfeSlice::F64(&pin_lm),
+                Some(VfeSlice::F64(&pcorr)),
+                ncol,
+                nlev,
+                &cfg,
+                VfeSliceMut::F64(&mut out_lm),
+            )
+            .unwrap();
+            for c in 0..ncol {
+                for k in 0..nh {
+                    assert_eq!(
+                        out_lm[k * ncol + c].to_bits(),
+                        out_cm[c * nh + k].to_bits(),
+                        "f64 bit mismatch at ncol={ncol}, col={c}, lev={k}"
+                    );
+                }
+            }
+
+            // Shared 1D delph/rdelpf + f32 parity
+            let delph_1d: Vec<f32> = delph_cm[..nlev].iter().map(|&v| v as f32).collect();
+            let rdelpf_1d: Vec<f32> = rdelpf_cm[..nh].iter().map(|&v| v as f32).collect();
+            let pin32_cm: Vec<f32> = pin_cm.iter().map(|&v| v as f32).collect();
+            let pin32_lm: Vec<f32> = pin_lm.iter().map(|&v| v as f32).collect();
+            let out32_cm = verderfe_f32(
+                &deta_ratio,
+                &delph_1d,
+                &rdelpf_1d,
+                &pin32_cm,
+                None,
+                ncol,
+                nlev,
+                &cfg,
+            )
+            .unwrap();
+            let mut out32_lm = vec![0.0_f32; nh * ncol];
+            verderfe_level_major_batch(
+                &deta_ratio,
+                VfeSlice::F32(&delph_1d),
+                VfeSlice::F32(&rdelpf_1d),
+                VfeSlice::F32(&pin32_lm),
+                None,
+                ncol,
+                nlev,
+                &cfg,
+                VfeSliceMut::F32(&mut out32_lm),
+            )
+            .unwrap();
+            for c in 0..ncol {
+                for k in 0..nh {
+                    assert_eq!(
+                        out32_lm[k * ncol + c].to_bits(),
+                        out32_cm[c * nh + k].to_bits(),
+                        "f32 shared bit mismatch at ncol={ncol}, col={c}, lev={k}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_verints_level_major_bit_exact_parity() {
+        let klevout = 4;
+        let klevin = 16;
+        let pinte: Vec<f64> = (0..klevout * klevin)
+            .map(|i| 0.02 * ((i % 7) as f64 + 1.0))
+            .collect();
+        let cfg = VfeConfig::default();
+
+        for &ncol in &[1_usize, 64, 130, 512] {
+            let mut pin_cm = Vec::with_capacity(ncol * klevin);
+            for c in 0..ncol {
+                for k in 0..klevin {
+                    pin_cm.push(((k as f64) * 0.17 - 1.1) * (1.0 + 0.005 * ((c % 13) as f64)));
+                }
+            }
+            let mut pin_lm = vec![0.0_f64; klevin * ncol];
+            for c in 0..ncol {
+                for k in 0..klevin {
+                    pin_lm[k * ncol + c] = pin_cm[c * klevin + k];
+                }
+            }
+
+            let out_cm = verints_f64(&pinte, klevout, klevin, &pin_cm, ncol, &cfg).unwrap();
+            let mut out_lm = vec![0.0_f64; ncol];
+            verints_level_major_batch(
+                &pinte,
+                klevout,
+                klevin,
+                VfeSlice::F64(&pin_lm),
+                ncol,
+                &cfg,
+                VfeSliceMut::F64(&mut out_lm),
+            )
+            .unwrap();
+            for c in 0..ncol {
+                assert_eq!(
+                    out_lm[c].to_bits(),
+                    out_cm[c].to_bits(),
+                    "f64 verints bit mismatch at ncol={ncol}, col={c}"
+                );
+            }
+
+            let pin32_cm: Vec<f32> = pin_cm.iter().map(|&v| v as f32).collect();
+            let pin32_lm: Vec<f32> = pin_lm.iter().map(|&v| v as f32).collect();
+            let out32_cm = verints_f32(&pinte, klevout, klevin, &pin32_cm, ncol, &cfg).unwrap();
+            let mut out32_lm = vec![0.0_f32; ncol];
+            verints_level_major_batch(
+                &pinte,
+                klevout,
+                klevin,
+                VfeSlice::F32(&pin32_lm),
+                ncol,
+                &cfg,
+                VfeSliceMut::F32(&mut out32_lm),
+            )
+            .unwrap();
+            for c in 0..ncol {
+                assert_eq!(
+                    out32_lm[c].to_bits(),
+                    out32_cm[c].to_bits(),
+                    "f32 verints bit mismatch at ncol={ncol}, col={c}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_vfe_level_major_and_parallel_validation_errors() {
+        let deta = [1.0, 1.0];
+        let delph = [100.0, 100.0, 100.0, 100.0];
+        let rdelpf = [1.0; 6];
+        let mut pin = [1.0; 6];
+        pin[4] = f64::NAN;
+        let mut out = [0.0; 6];
+        assert!(matches!(
+            verderfe_level_major_batch(
+                &deta,
+                VfeSlice::F64(&delph),
+                VfeSlice::F64(&rdelpf),
+                VfeSlice::F64(&pin),
+                None,
+                2,
+                2,
+                &VfeConfig::default(),
+                VfeSliceMut::F64(&mut out),
+            ),
+            Err(FullposError::NumericalError(_))
+        ));
+
+        let mut pcorr_bad = [1.0, f64::NAN];
+        assert!(matches!(
+            verderfe_level_major_batch(
+                &deta,
+                VfeSlice::F64(&delph),
+                VfeSlice::F64(&rdelpf),
+                VfeSlice::F64(&[1.0; 6]),
+                Some(VfeSlice::F64(&pcorr_bad)),
+                2,
+                2,
+                &VfeConfig::default(),
+                VfeSliceMut::F64(&mut out),
+            ),
+            Err(FullposError::NumericalError(_))
+        ));
+        pcorr_bad[1] = 1.0;
+
+        // Singular pivot in level-major
+        let rdelpf_zero = [0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        assert!(matches!(
+            verderfe_level_major_batch(
+                &deta,
+                VfeSlice::F64(&delph),
+                VfeSlice::F64(&rdelpf_zero),
+                VfeSlice::F64(&[1.0; 6]),
+                Some(VfeSlice::F64(&pcorr_bad)),
+                2,
+                2,
+                &VfeConfig::default(),
+                VfeSliceMut::F64(&mut out),
+            ),
+            Err(FullposError::NumericalError(_))
+        ));
+
+        // Large parallel validation path (>= PAR_WORK_THRESHOLD)
+        let n_big = fullpos_core::PAR_WORK_THRESHOLD + 128;
+        let mut big_pin = vec![1.0_f64; n_big];
+        big_pin[n_big - 7] = f64::INFINITY;
+        assert!(matches!(
+            verints_level_major_batch(
+                &[0.5, 0.5],
+                1,
+                2,
+                VfeSlice::F64(&big_pin),
+                n_big / 2,
+                &VfeConfig::default(),
+                VfeSliceMut::F64(&mut vec![0.0_f64; n_big / 2]),
+            ),
+            Err(FullposError::NumericalError(_))
+        ));
+    }
+
+    #[test]
+    fn test_vfe_small_ncol_large_nlev_parallel_threshold_no_panic() {
+        let ncol = 16;
+        let nlev = 1024;
+        let nh = nlev + 1;
+        let max_tile = effective_tile_cols(ncol);
+        let tile = adaptive_tile_cols(ncol, ncol * nh, max_tile);
+        assert!((1..=max_tile).contains(&tile));
+
+        let deta_ratio = vec![1.0_f64; nlev];
+        let delph = vec![1000.0_f64; nlev];
+        let rdelpf = vec![1.0_f64 / 500.0; nh];
+        let pin = vec![1.5_f64; ncol * nh];
+        let cfg = VfeConfig::default();
+
+        let out_cm =
+            verderfe_f64(&deta_ratio, &delph, &rdelpf, &pin, None, ncol, nlev, &cfg).unwrap();
+        let mut out_lm = vec![0.0_f64; nh * ncol];
+        verderfe_level_major_batch(
+            &deta_ratio,
+            VfeSlice::F64(&delph),
+            VfeSlice::F64(&rdelpf),
+            VfeSlice::F64(&pin),
+            None,
+            ncol,
+            nlev,
+            &cfg,
+            VfeSliceMut::F64(&mut out_lm),
+        )
+        .unwrap();
+        for c in 0..ncol {
+            for k in 0..nh {
+                assert_eq!(out_lm[k * ncol + c].to_bits(), out_cm[c * nh + k].to_bits());
+            }
+        }
     }
 }

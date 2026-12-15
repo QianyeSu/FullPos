@@ -2045,7 +2045,6 @@ fn run_gprh_tile(
     let scratch_len = if is_f32 { nlev } else { 0 };
     let mut t_buf = vec![0.0_f64; scratch_len];
     let mut q_buf = vec![0.0_f64; scratch_len];
-    let mut out_col = vec![0.0_f64; nlev];
     let is_hybrid = matches!(p_mode, GprhPressure::Hybrid { .. });
     let mut presh = vec![0.0_f64; if is_hybrid { nlev + 1 } else { 0 }];
     let mut presf = vec![0.0_f64; if is_hybrid { nlev } else { 0 }];
@@ -2057,7 +2056,17 @@ fn run_gprh_tile(
         let q_col = specific_humidity.read_f64(base..base + nlev, &mut q_buf);
         let p_col: &[f64] = match p_mode {
             GprhPressure::Pres1D(p) => p,
-            GprhPressure::Pres2D(p) => &p[base..base + nlev],
+            GprhPressure::Pres2D(p) => {
+                let p_slice = &p[base..base + nlev];
+                for &pv in p_slice {
+                    if !pv.is_finite() || pv <= 0.0 {
+                        return Err(FullposError::InvalidArgument(format!(
+                            "gprh: pressure must be positive and finite, got {pv}"
+                        )));
+                    }
+                }
+                p_slice
+            }
             GprhPressure::Hybrid { ak, bk, ps } => {
                 fill_gphpre_presh_tail(ak, bk, ps[j], 0, &mut presh);
                 for k in 0..nlev {
@@ -2072,13 +2081,27 @@ fn run_gprh_tile(
                 &presf
             }
         };
-        for k in 0..nlev {
-            let (rh, _) = gprh_point_with(
-                t_col[k], q_col[k], p_col[k], water_only, clip, rh_min, rh_max, tc,
-            );
-            out_col[k] = rh;
+        let out_range = local_j * nlev..(local_j + 1) * nlev;
+        match &mut out_chunk {
+            FloatOutSlice::F64(out_f64) => {
+                let dst = &mut out_f64[out_range];
+                for k in 0..nlev {
+                    let (rh, _) = gprh_point_with(
+                        t_col[k], q_col[k], p_col[k], water_only, clip, rh_min, rh_max, tc,
+                    );
+                    dst[k] = rh;
+                }
+            }
+            FloatOutSlice::F32(out_f32) => {
+                let dst = &mut out_f32[out_range];
+                for k in 0..nlev {
+                    let (rh, _) = gprh_point_with(
+                        t_col[k], q_col[k], p_col[k], water_only, clip, rh_min, rh_max, tc,
+                    );
+                    dst[k] = rh as f32;
+                }
+            }
         }
-        out_chunk.write_f64(local_j * nlev..(local_j + 1) * nlev, &out_col);
     }
     Ok(())
 }
@@ -2145,13 +2168,6 @@ fn gprh_unified_impl(
                     format!("pressure length {total}"),
                     p.len().to_string(),
                 ));
-            }
-            for &pv in p {
-                if !pv.is_finite() || pv <= 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "gprh: pressure must be positive and finite, got {pv}"
-                    )));
-                }
             }
         }
         GprhPressure::Hybrid { ps, .. } => {

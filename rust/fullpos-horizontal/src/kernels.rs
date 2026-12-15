@@ -12,7 +12,7 @@
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
-use crate::suhow::{clamp_nan_preserving, fpnear_spiral_coords, update_bounds_nan_preserving};
+use crate::suhow::fpnear_spiral_coords;
 
 /// Inputs for the low-level OpenIFS `FPINT4` 4-point bilinear interpolation kernel.
 #[derive(Debug, Clone, Copy)]
@@ -450,36 +450,39 @@ pub fn fpint12_kernel<T: FullposFloat>(inputs: &Fpint12Inputs<'_, T>) -> Result<
 
     let mut imax0_2 = Vec::new();
     let mut inrst_1 = Vec::new();
-    let mut inrst_2 = Vec::new();
 
     if any_nrst || any_mono {
-        imax0_2.resize(kfproma, 0_usize);
-        inrst_1.resize(kfproma, 0_i32);
-        inrst_2.resize(kfproma, 0_i32);
+        if any_nrst {
+            inrst_1.resize(kfproma, 0_i32);
+        }
+        if any_mono {
+            imax0_2.resize(kfproma, 0_usize);
+        }
         for ji in 0..kfproma {
-            // IMAX0(JI, 1) = MAXLOC(PWXX(JI, 1:12))
-            let mut best_k = 0_usize;
-            let mut best_w = inputs.pwxx[ji];
-            for k in 1..12 {
-                let w = inputs.pwxx[ji + k * kfproma];
-                if w > best_w {
-                    best_w = w;
-                    best_k = k;
+            if any_nrst {
+                // IMAX0(JI, 1) = MAXLOC(PWXX(JI, 1:12))
+                let mut best_k = 0_usize;
+                let mut best_w = inputs.pwxx[ji];
+                for k in 1..12 {
+                    let w = inputs.pwxx[ji + k * kfproma];
+                    if w > best_w {
+                        best_w = w;
+                        best_k = k;
+                    }
                 }
+                inrst_1[ji] = fpint12_point_addr(inputs.kl0, kfproma, ji, best_k + 1);
             }
-            inrst_1[ji] = fpint12_point_addr(inputs.kl0, kfproma, ji, best_k + 1);
 
-            // IMAX0(JI, 2) = first jw in 1..=12 with PWXX(JI, jw) >= ZE
-            let mut first_pos = 0_usize;
-            for k in 0..12 {
-                if inputs.pwxx[ji + k * kfproma].to_f64() >= ze {
-                    first_pos = k + 1;
-                    break;
+            if any_mono {
+                // IMAX0(JI, 2) = first jw in 1..=12 with PWXX(JI, jw) >= ZE
+                let mut first_pos = 0_usize;
+                for k in 0..12 {
+                    if inputs.pwxx[ji + k * kfproma].to_f64() >= ze {
+                        first_pos = k + 1;
+                        break;
+                    }
                 }
-            }
-            imax0_2[ji] = first_pos;
-            if first_pos > 0 {
-                inrst_2[ji] = fpint12_point_addr(inputs.kl0, kfproma, ji, first_pos);
+                imax0_2[ji] = first_pos;
             }
         }
     }
@@ -523,6 +526,7 @@ pub fn fpint12_kernel<T: FullposFloat>(inputs: &Fpint12Inputs<'_, T>) -> Result<
             let k3 = inputs.kl0[ji + 2 * kfproma];
             let k4 = inputs.kl0[ji + 3 * kfproma];
 
+            let mut vals = [0.0_f64; 12];
             let mut val = if any_positive {
                 let v1 = pbuf_get(inputs.pbuf, base, k2, 1)?.to_f64();
                 let v2 = pbuf_get(inputs.pbuf, base, k2, 2)?.to_f64();
@@ -536,6 +540,7 @@ pub fn fpint12_kernel<T: FullposFloat>(inputs: &Fpint12Inputs<'_, T>) -> Result<
                 let v10 = pbuf_get(inputs.pbuf, base, k3, 3)?.to_f64();
                 let v11 = pbuf_get(inputs.pbuf, base, k4, 1)?.to_f64();
                 let v12 = pbuf_get(inputs.pbuf, base, k4, 2)?.to_f64();
+                vals = [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12];
 
                 w[0] * v1
                     + w[1] * v2
@@ -559,28 +564,54 @@ pub fn fpint12_kernel<T: FullposFloat>(inputs: &Fpint12Inputs<'_, T>) -> Result<
 
             let mut out_val = T::from_f64(val);
             if mono && imax0_2[ji] > 0 {
-                let seed = pbuf_get(inputs.pbuf, base, inrst_2[ji], 0)?.to_f64();
-                let mut zmx = seed;
-                let mut zmn = seed;
-                let mut init = false;
-                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, seed);
-                let core_addrs = [k2 + 1, k2 + 2, k3 + 1, k3 + 2];
-                for k in 0..4 {
-                    if w[k] >= ze {
-                        let vk = pbuf_get(inputs.pbuf, base, core_addrs[k], 0)?.to_f64();
-                        update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, vk);
+                let out_f = out_val.to_f64();
+                if !out_f.is_finite() {
+                    out_val = T::from_f64(f64::NAN);
+                } else if w[0] >= ze && w[1] >= ze && w[2] >= ze && w[3] >= ze {
+                    let c0 = vals[0];
+                    let c1 = vals[1];
+                    let c2 = vals[2];
+                    let c3 = vals[3];
+                    if !(c0.is_finite() & c1.is_finite() & c2.is_finite() & c3.is_finite()) {
+                        out_val = T::from_f64(f64::NAN);
+                    } else {
+                        let zmn = c0.min(c1).min(c2.min(c3));
+                        let zmx = c0.max(c1).max(c2.max(c3));
+                        out_val = T::from_f64(out_f.clamp(zmn, zmx));
                     }
-                }
-                if imax0_2[ji] > 4 {
-                    let outer_addrs = [k1 + 1, k1 + 2, k2, k2 + 3, k3, k3 + 3, k4 + 1, k4 + 2];
-                    for k in 0..8 {
-                        if w[k + 4] >= ze {
-                            let vk = pbuf_get(inputs.pbuf, base, outer_addrs[k], 0)?.to_f64();
-                            update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, vk);
+                } else {
+                    let mut any_active = false;
+                    let mut any_nonfinite = false;
+                    let mut zmn = f64::INFINITY;
+                    let mut zmx = f64::NEG_INFINITY;
+                    for k in 0..4 {
+                        if w[k] >= ze {
+                            let vk = vals[k];
+                            any_active = true;
+                            any_nonfinite |= !vk.is_finite();
+                            zmn = zmn.min(vk);
+                            zmx = zmx.max(vk);
                         }
                     }
+                    if imax0_2[ji] > 4 {
+                        for k in 0..8 {
+                            if w[k + 4] >= ze {
+                                let vk = vals[k + 4];
+                                any_active = true;
+                                any_nonfinite |= !vk.is_finite();
+                                zmn = zmn.min(vk);
+                                zmx = zmx.max(vk);
+                            }
+                        }
+                    }
+                    out_val = if !any_active {
+                        out_val
+                    } else if any_nonfinite {
+                        T::from_f64(f64::NAN)
+                    } else {
+                        T::from_f64(out_f.clamp(zmn, zmx))
+                    };
                 }
-                out_val = T::from_f64(clamp_nan_preserving(out_val.to_f64(), zmn, zmx));
             }
             out_col[ji] = out_val;
         }
@@ -682,11 +713,17 @@ pub fn fpint4x_kernel<T: FullposFloat>(inputs: &Fpint4xInputs<'_, T>) -> Result<
             let w4 = inputs.pwxx[p_off + ji + 3 * kfproma].to_f64();
 
             if w1 > 0.0 || w2 > 0.0 || w3 > 0.0 || w4 > 0.0 {
-                let term1 = if i1 != 0 && w1 != 0.0 { w1 * z1 } else { 0.0 };
-                let term2 = if i2 != 0 && w2 != 0.0 { w2 * z2 } else { 0.0 };
-                let term3 = if i3 != 0 && w3 != 0.0 { w3 * z3 } else { 0.0 };
-                let term4 = if i4 != 0 && w4 != 0.0 { w4 * z4 } else { 0.0 };
-                out_col[ji] = T::from_f64(term1 + term2 + term3 + term4);
+                if (i1 & i2 & i3 & i4) != 0
+                    && (z1.is_finite() & z2.is_finite() & z3.is_finite() & z4.is_finite())
+                {
+                    out_col[ji] = T::from_f64(w1 * z1 + w2 * z2 + w3 * z3 + w4 * z4);
+                } else {
+                    let term1 = if i1 != 0 && w1 != 0.0 { w1 * z1 } else { 0.0 };
+                    let term2 = if i2 != 0 && w2 != 0.0 { w2 * z2 } else { 0.0 };
+                    let term3 = if i3 != 0 && w3 != 0.0 { w3 * z3 } else { 0.0 };
+                    let term4 = if i4 != 0 && w4 != 0.0 { w4 * z4 } else { 0.0 };
+                    out_col[ji] = T::from_f64(term1 + term2 + term3 + term4);
+                }
             } else {
                 out_col[ji] = inputs.pundef;
             }

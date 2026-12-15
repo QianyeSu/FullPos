@@ -10,7 +10,7 @@
 //! - `depvel_wsl.F90`, `depvel_gc.F90`
 
 use fullpos_core::constants::{R, RG, RKBOL, RPI};
-use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, ThermoConstSource, ThermodynamicConstants,
 };
@@ -2405,7 +2405,7 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
         }
     }
     let p_out = ColTilePtr::new(&mut out);
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(ktiles), |start, end| {
         let mut stack_buf = [0.0_f64; 16];
         let mut heap_buf = if ktiles > 16 {
             vec![0.0_f64; ktiles]

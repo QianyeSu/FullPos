@@ -637,6 +637,49 @@ impl LamEzonePlan {
         out_field: &mut [T],
         par_rows: bool,
     ) {
+        #[inline]
+        fn run_x_blocks<T: FullposFloat, F: Fn(usize, &mut [T]) + Sync>(
+            ci_rows: &mut [T],
+            ny: usize,
+            nx_ext: usize,
+            par_rows: bool,
+            f: F,
+        ) {
+            if par_rows && ny * nx_ext >= PAR_WORK_THRESHOLD {
+                let n_threads = rayon::current_num_threads().max(1);
+                let rows_per_chunk = (ny / (n_threads * 2)).clamp(8, 64);
+                let chunk_elems = rows_per_chunk * nx_ext;
+                ci_rows
+                    .par_chunks_mut(chunk_elems)
+                    .enumerate()
+                    .for_each(|(c_idx, block)| {
+                        f(c_idx * rows_per_chunk, block);
+                    });
+            } else {
+                f(0, ci_rows);
+            }
+        }
+
+        #[inline]
+        fn run_y_rows<T: FullposFloat, F: Fn(usize, &mut [T]) + Sync>(
+            ext_rows: &mut [T],
+            ey: usize,
+            nx_ext: usize,
+            par_rows: bool,
+            f: F,
+        ) {
+            if par_rows && ey * nx_ext >= PAR_WORK_THRESHOLD {
+                ext_rows
+                    .par_chunks_exact_mut(nx_ext)
+                    .enumerate()
+                    .for_each(|(k, dst_row)| f(k, dst_row));
+            } else {
+                for (k, dst_row) in ext_rows.chunks_exact_mut(nx_ext).enumerate() {
+                    f(k, dst_row);
+                }
+            }
+        }
+
         let g = self.geometry;
         let ny = g.ny_ci;
         let nx = g.nx_ci;
@@ -654,67 +697,100 @@ impl LamEzonePlan {
         let wx = &self.wx;
 
         // Pass 1: Copy C+I rows bit-for-bit and extend each row along X into [nx..nx_ext].
-        let process_x_rows = |j_start: usize, dst_block: &mut [T]| {
-            let nrows = dst_block.len() / nx_ext;
-            for r in 0..nrows {
-                let j = j_start + r;
-                let src_row = &in_field[j * nx..(j + 1) * nx];
-                let dst_row = &mut dst_block[r * nx_ext..(r + 1) * nx_ext];
-                dst_row[..nx].copy_from_slice(src_row);
-                if ex > 0 {
+        // Hoist `ex == 0`, `is_seam_x`, and `nx` regime checks outside the row loop.
+        if ex == 0 {
+            run_x_blocks(ci_rows, ny, nx_ext, par_rows, |j_start, dst_block| {
+                let src_block = &in_field[j_start * nx..j_start * nx + dst_block.len()];
+                dst_block.copy_from_slice(src_block);
+            });
+        } else if !wx.iw_r.is_empty() {
+            let b0 = &wx.b0[..ex];
+            let a1 = &wx.a1[..ex];
+            let b1 = &wx.b1[..ex];
+            let iw_r = &wx.iw_r[..ex];
+            let iw_l = &wx.iw_l[..ex];
+            run_x_blocks(ci_rows, ny, nx_ext, par_rows, |j_start, dst_block| {
+                let nrows = dst_block.len() / nx_ext;
+                let src_block = &in_field[j_start * nx..(j_start + nrows) * nx];
+                for (src_row, dst_row) in src_block
+                    .chunks_exact(nx)
+                    .zip(dst_block.chunks_exact_mut(nx_ext))
+                {
+                    dst_row[..nx].copy_from_slice(src_row);
                     let r0 = src_row[nx - 1].to_f64();
                     let l0 = src_row[0].to_f64();
                     let diff = l0 - r0;
-                    let ext_slice = &mut dst_row[nx..nx_ext];
-                    let b0 = &wx.b0[..ex];
-                    let a1 = &wx.a1[..ex];
-                    let b1 = &wx.b1[..ex];
-                    if wx.iw_r.is_empty() {
-                        let (m_r, m_l) = if nx >= 3 {
-                            let r1 = src_row[nx - 2].to_f64();
-                            let r2 = src_row[nx - 3].to_f64();
-                            let l1 = src_row[1].to_f64();
-                            let l2 = src_row[2].to_f64();
-                            (
-                                1.5_f64 * (r0 - r1) - 0.5_f64 * (r1 - r2),
-                                1.5_f64 * (l1 - l0) - 0.5_f64 * (l2 - l1),
-                            )
-                        } else if nx == 2 {
-                            let s = r0 - l0;
-                            (s, s)
-                        } else {
-                            (0.0_f64, 0.0_f64)
-                        };
-                        for k in 0..ex {
-                            let v = r0 + b0[k] * diff + a1[k] * m_r + b1[k] * m_l;
-                            ext_slice[k] = T::from_f64(v);
-                        }
-                    } else {
-                        let iw_r = &wx.iw_r[..ex];
-                        let iw_l = &wx.iw_l[..ex];
-                        for k in 0..ex {
-                            let fr = src_row[iw_r[k]].to_f64();
-                            let fl = src_row[iw_l[k]].to_f64();
-                            let v = r0 + b0[k] * diff + a1[k] * (fr - r0) + b1[k] * (fl - l0);
-                            ext_slice[k] = T::from_f64(v);
-                        }
+                    let ext_slice = &mut dst_row[nx..];
+                    for k in 0..ex {
+                        let fr = src_row[iw_r[k]].to_f64();
+                        let fl = src_row[iw_l[k]].to_f64();
+                        let v = r0 + b0[k] * diff + a1[k] * (fr - r0) + b1[k] * (fl - l0);
+                        ext_slice[k] = T::from_f64(v);
                     }
                 }
-            }
-        };
-
-        if par_rows && ny * nx_ext >= PAR_WORK_THRESHOLD {
-            let n_threads = rayon::current_num_threads().max(1);
-            let rows_per_chunk = (ny / (n_threads * 2)).clamp(8, 64);
-            let chunk_elems = rows_per_chunk * nx_ext;
-            ci_rows
-                .par_chunks_mut(chunk_elems)
-                .enumerate()
-                .for_each(|(c_idx, block)| {
-                    process_x_rows(c_idx * rows_per_chunk, block);
-                });
+            });
+        } else if nx >= 3 {
+            let b0 = &wx.b0[..ex];
+            let a1 = &wx.a1[..ex];
+            let b1 = &wx.b1[..ex];
+            run_x_blocks(ci_rows, ny, nx_ext, par_rows, |j_start, dst_block| {
+                let nrows = dst_block.len() / nx_ext;
+                let src_block = &in_field[j_start * nx..(j_start + nrows) * nx];
+                for (src_row, dst_row) in src_block
+                    .chunks_exact(nx)
+                    .zip(dst_block.chunks_exact_mut(nx_ext))
+                {
+                    dst_row[..nx].copy_from_slice(src_row);
+                    let r0 = src_row[nx - 1].to_f64();
+                    let r1 = src_row[nx - 2].to_f64();
+                    let r2 = src_row[nx - 3].to_f64();
+                    let l0 = src_row[0].to_f64();
+                    let l1 = src_row[1].to_f64();
+                    let l2 = src_row[2].to_f64();
+                    let diff = l0 - r0;
+                    let m_r = 1.5_f64 * (r0 - r1) - 0.5_f64 * (r1 - r2);
+                    let m_l = 1.5_f64 * (l1 - l0) - 0.5_f64 * (l2 - l1);
+                    let ext_slice = &mut dst_row[nx..];
+                    for k in 0..ex {
+                        let v = r0 + b0[k] * diff + a1[k] * m_r + b1[k] * m_l;
+                        ext_slice[k] = T::from_f64(v);
+                    }
+                }
+            });
+        } else if nx == 2 {
+            let b0 = &wx.b0[..ex];
+            let a1 = &wx.a1[..ex];
+            let b1 = &wx.b1[..ex];
+            run_x_blocks(ci_rows, ny, nx_ext, par_rows, |j_start, dst_block| {
+                let nrows = dst_block.len() / nx_ext;
+                let src_block = &in_field[j_start * nx..(j_start + nrows) * nx];
+                for (src_row, dst_row) in src_block
+                    .chunks_exact(nx)
+                    .zip(dst_block.chunks_exact_mut(nx_ext))
+                {
+                    dst_row[..nx].copy_from_slice(src_row);
+                    let r0 = src_row[1].to_f64();
+                    let l0 = src_row[0].to_f64();
+                    let diff = l0 - r0;
+                    let s = r0 - l0;
+                    let ext_slice = &mut dst_row[nx..];
+                    for k in 0..ex {
+                        let v = r0 + b0[k] * diff + a1[k] * s + b1[k] * s;
+                        ext_slice[k] = T::from_f64(v);
+                    }
+                }
+            });
         } else {
-            process_x_rows(0, ci_rows);
+            run_x_blocks(ci_rows, ny, nx_ext, par_rows, |j_start, dst_block| {
+                let nrows = dst_block.len() / nx_ext;
+                let src_block = &in_field[j_start * nx..(j_start + nrows) * nx];
+                for (src_row, dst_row) in src_block
+                    .chunks_exact(nx)
+                    .zip(dst_block.chunks_exact_mut(nx_ext))
+                {
+                    dst_row.fill(src_row[0]);
+                }
+            });
         }
 
         // Pass 2: Extend all `nx_ext` columns along Y via stride-1 contiguous row-AXPY
@@ -724,13 +800,13 @@ impl LamEzonePlan {
         }
         debug_assert_eq!(ext_rows.len(), ey * nx_ext);
         let wy = &self.wy;
-        let fill_y_row = |k: usize, dst_row: &mut [T]| {
-            let b0 = wy.b0[k];
-            let a1 = wy.a1[k];
-            let b1 = wy.b1[k];
-            if !wy.iw_r.is_empty() {
-                let row_r0 = &ci_rows[(ny - 1) * nx_ext..ny * nx_ext];
-                let row_l0 = &ci_rows[0..nx_ext];
+        if !wy.iw_r.is_empty() {
+            let row_r0 = &ci_rows[(ny - 1) * nx_ext..ny * nx_ext];
+            let row_l0 = &ci_rows[0..nx_ext];
+            run_y_rows(ext_rows, ey, nx_ext, par_rows, |k, dst_row| {
+                let b0 = wy.b0[k];
+                let a1 = wy.a1[k];
+                let b1 = wy.b1[k];
                 let row_ir = &ci_rows[wy.iw_r[k] * nx_ext..(wy.iw_r[k] + 1) * nx_ext];
                 let row_il = &ci_rows[wy.iw_l[k] * nx_ext..(wy.iw_l[k] + 1) * nx_ext];
                 for i in 0..nx_ext {
@@ -740,13 +816,18 @@ impl LamEzonePlan {
                     let fl = row_il[i].to_f64();
                     dst_row[i] = T::from_f64(r0 + b0 * (l0 - r0) + a1 * (fr - r0) + b1 * (fl - l0));
                 }
-            } else if ny >= 3 {
-                let row_r0 = &ci_rows[(ny - 1) * nx_ext..ny * nx_ext];
-                let row_r1 = &ci_rows[(ny - 2) * nx_ext..(ny - 1) * nx_ext];
-                let row_r2 = &ci_rows[(ny - 3) * nx_ext..(ny - 2) * nx_ext];
-                let row_l0 = &ci_rows[0..nx_ext];
-                let row_l1 = &ci_rows[nx_ext..2 * nx_ext];
-                let row_l2 = &ci_rows[2 * nx_ext..3 * nx_ext];
+            });
+        } else if ny >= 3 {
+            let row_r0 = &ci_rows[(ny - 1) * nx_ext..ny * nx_ext];
+            let row_r1 = &ci_rows[(ny - 2) * nx_ext..(ny - 1) * nx_ext];
+            let row_r2 = &ci_rows[(ny - 3) * nx_ext..(ny - 2) * nx_ext];
+            let row_l0 = &ci_rows[0..nx_ext];
+            let row_l1 = &ci_rows[nx_ext..2 * nx_ext];
+            let row_l2 = &ci_rows[2 * nx_ext..3 * nx_ext];
+            run_y_rows(ext_rows, ey, nx_ext, par_rows, |k, dst_row| {
+                let b0 = wy.b0[k];
+                let a1 = wy.a1[k];
+                let b1 = wy.b1[k];
                 for i in 0..nx_ext {
                     let r0 = row_r0[i].to_f64();
                     let r1 = row_r1[i].to_f64();
@@ -758,31 +839,25 @@ impl LamEzonePlan {
                     let m_l = 1.5_f64 * (l1 - l0) - 0.5_f64 * (l2 - l1);
                     dst_row[i] = T::from_f64(r0 + b0 * (l0 - r0) + a1 * m_r + b1 * m_l);
                 }
-            } else if ny == 2 {
-                let row_l0 = &ci_rows[0..nx_ext];
-                let row_r0 = &ci_rows[nx_ext..2 * nx_ext];
-                let a1_plus_b1 = a1 + b1;
+            });
+        } else if ny == 2 {
+            let row_l0 = &ci_rows[0..nx_ext];
+            let row_r0 = &ci_rows[nx_ext..2 * nx_ext];
+            run_y_rows(ext_rows, ey, nx_ext, par_rows, |k, dst_row| {
+                let b0 = wy.b0[k];
+                let a1_plus_b1 = wy.a1[k] + wy.b1[k];
                 for i in 0..nx_ext {
                     let r0 = row_r0[i].to_f64();
                     let l0 = row_l0[i].to_f64();
                     let s = r0 - l0;
                     dst_row[i] = T::from_f64(r0 - b0 * s + a1_plus_b1 * s);
                 }
-            } else {
-                let row_0 = &ci_rows[0..nx_ext];
-                dst_row.copy_from_slice(row_0);
-            }
-        };
-
-        if par_rows && ey * nx_ext >= PAR_WORK_THRESHOLD {
-            ext_rows
-                .par_chunks_exact_mut(nx_ext)
-                .enumerate()
-                .for_each(|(k, dst_row)| fill_y_row(k, dst_row));
+            });
         } else {
-            for (k, dst_row) in ext_rows.chunks_exact_mut(nx_ext).enumerate() {
-                fill_y_row(k, dst_row);
-            }
+            let row_0 = &ci_rows[0..nx_ext];
+            run_y_rows(ext_rows, ey, nx_ext, par_rows, |_, dst_row| {
+                dst_row.copy_from_slice(row_0);
+            });
         }
         let _ = ny_ext;
     }

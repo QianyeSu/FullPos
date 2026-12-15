@@ -2270,6 +2270,7 @@ struct TileScratch {
     p0: RowBuf,
     p1: RowBuf,
     w: Vec<f64>,
+    old_acc: Vec<f64>,
     lnpr: Vec<f64>,
     alph: Vec<f64>,
     bound_err: Vec<u8>,
@@ -2288,6 +2289,7 @@ impl TileScratch {
             p0: RowBuf::new(),
             p1: RowBuf::new(),
             w: Vec::new(),
+            old_acc: Vec::new(),
             lnpr: Vec::new(),
             alph: Vec::new(),
             bound_err: Vec::new(),
@@ -2295,6 +2297,13 @@ impl TileScratch {
             hydro_valid: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct EvalTileFlags {
+    any_err: bool,
+    all_p_valid: bool,
+    all_w_pos: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2573,9 +2582,8 @@ fn eval_tile_level(
     need_hydro: bool,
     top_pressure: f64,
     scratch: &mut TileScratch,
-) -> bool {
+) -> EvalTileFlags {
     scratch.w.resize(tile_cols, 0.0);
-    scratch.p_valid.resize(tile_cols, 1);
     if bounds.has_bounds {
         scratch.bound_err.resize(tile_cols, 0);
     }
@@ -2585,6 +2593,8 @@ fn eval_tile_level(
         scratch.hydro_valid.resize(tile_cols, 1);
     }
     let mut any_err = false;
+    let mut all_p_valid = true;
+    let mut all_w_pos = true;
     match cview {
         ColCoordView::Hybrid {
             ak,
@@ -2597,7 +2607,6 @@ fn eval_tile_level(
             prefix_lnpr,
             prefix_alph,
         } => {
-            scratch.p_valid[..tile_cols].fill(1);
             if need_hydro {
                 scratch.hydro_valid[..tile_cols].fill(1);
             }
@@ -2615,7 +2624,9 @@ fn eval_tile_level(
                     scratch.alph[..tile_cols].fill(prefix_alph[k_glob]);
                 }
                 if !bounds.has_bounds {
-                    scratch.w[..tile_cols].fill(hi - lo);
+                    let w = hi - lo;
+                    scratch.w[..tile_cols].fill(w);
+                    all_w_pos = w > 0.0;
                 } else {
                     for lj in 0..tile_cols {
                         let ps_j = ps_row[lj];
@@ -2629,11 +2640,15 @@ fn eval_tile_level(
                             false,
                         ) {
                             scratch.w[lj] = w;
-                            scratch.bound_err[lj] = 0;
+                            all_w_pos &= w > 0.0;
                         } else {
+                            if !any_err {
+                                scratch.bound_err[..tile_cols].fill(0);
+                                any_err = true;
+                            }
                             scratch.w[lj] = 0.0;
                             scratch.bound_err[lj] = 1;
-                            any_err = true;
+                            all_w_pos = false;
                         }
                     }
                 }
@@ -2659,7 +2674,9 @@ fn eval_tile_level(
                         scratch.alph[lj] = alph;
                     }
                     if !bounds.has_bounds {
-                        scratch.w[lj] = hi - lo;
+                        let w = hi - lo;
+                        scratch.w[lj] = w;
+                        all_w_pos &= w > 0.0;
                     } else if let Some(w) = bounds.weight(
                         lj,
                         lo,
@@ -2670,11 +2687,15 @@ fn eval_tile_level(
                         false,
                     ) {
                         scratch.w[lj] = w;
-                        scratch.bound_err[lj] = 0;
+                        all_w_pos &= w > 0.0;
                     } else {
+                        if !any_err {
+                            scratch.bound_err[..tile_cols].fill(0);
+                            any_err = true;
+                        }
                         scratch.w[lj] = 0.0;
                         scratch.bound_err[lj] = 1;
-                        any_err = true;
+                        all_w_pos = false;
                     }
                 }
             }
@@ -2685,7 +2706,6 @@ fn eval_tile_level(
             reversed,
             is_full,
         } => {
-            scratch.p_valid[..tile_cols].fill(1);
             let nlev = p_lo.len();
             let lo = p_lo[k_glob];
             let hi = p_hi[k_glob];
@@ -2721,17 +2741,23 @@ fn eval_tile_level(
                 }
             }
             if !bounds.has_bounds {
-                scratch.w[..tile_cols].fill(hi - lo);
+                let w = hi - lo;
+                scratch.w[..tile_cols].fill(w);
+                all_w_pos = w > 0.0;
             } else {
                 for lj in 0..tile_cols {
                     if let Some(w) = bounds.weight(lj, lo, hi, col_top, col_bot, is_full, is_bottom)
                     {
                         scratch.w[lj] = w;
-                        scratch.bound_err[lj] = 0;
+                        all_w_pos &= w > 0.0;
                     } else {
+                        if !any_err {
+                            scratch.bound_err[..tile_cols].fill(0);
+                            any_err = true;
+                        }
                         scratch.w[lj] = 0.0;
                         scratch.bound_err[lj] = 1;
-                        any_err = true;
+                        all_w_pos = false;
                     }
                 }
             }
@@ -2753,16 +2779,15 @@ fn eval_tile_level(
                 let a = p_1d[lk];
                 let b = p_1d[lk + 1];
                 if !a.is_finite() || !b.is_finite() {
+                    scratch.p_valid.resize(tile_cols, 0);
                     scratch.p_valid[..tile_cols].fill(0);
                     scratch.w[..tile_cols].fill(0.0);
-                    if bounds.has_bounds {
-                        scratch.bound_err[..tile_cols].fill(0);
-                    }
                     if need_hydro {
                         scratch.hydro_valid[..tile_cols].fill(0);
                     }
+                    all_p_valid = false;
+                    all_w_pos = false;
                 } else {
-                    scratch.p_valid[..tile_cols].fill(1);
                     let rev = if infer_reversed {
                         reversed || b < a
                     } else {
@@ -2792,18 +2817,24 @@ fn eval_tile_level(
                         }
                     }
                     if !bounds.has_bounds {
-                        scratch.w[..tile_cols].fill(hi - lo);
+                        let w = hi - lo;
+                        scratch.w[..tile_cols].fill(w);
+                        all_w_pos = w > 0.0;
                     } else {
                         for lj in 0..tile_cols {
                             if let Some(w) =
                                 bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false)
                             {
                                 scratch.w[lj] = w;
-                                scratch.bound_err[lj] = 0;
+                                all_w_pos &= w > 0.0;
                             } else {
+                                if !any_err {
+                                    scratch.bound_err[..tile_cols].fill(0);
+                                    any_err = true;
+                                }
                                 scratch.w[lj] = 0.0;
                                 scratch.bound_err[lj] = 1;
-                                any_err = true;
+                                all_w_pos = false;
                             }
                         }
                     }
@@ -2818,17 +2849,19 @@ fn eval_tile_level(
                     let a = p0_row[lj];
                     let b = p1_row[lj];
                     if !a.is_finite() || !b.is_finite() {
+                        if all_p_valid {
+                            scratch.p_valid.resize(tile_cols, 1);
+                            scratch.p_valid[..tile_cols].fill(1);
+                            all_p_valid = false;
+                        }
                         scratch.p_valid[lj] = 0;
                         scratch.w[lj] = 0.0;
-                        if bounds.has_bounds {
-                            scratch.bound_err[lj] = 0;
-                        }
                         if need_hydro {
                             scratch.hydro_valid[lj] = 0;
                         }
+                        all_w_pos = false;
                         continue;
                     }
-                    scratch.p_valid[lj] = 1;
                     let rev = if infer_reversed {
                         reversed || b < a
                     } else {
@@ -2848,22 +2881,32 @@ fn eval_tile_level(
                         scratch.alph[lj] = al;
                     }
                     if !bounds.has_bounds {
-                        scratch.w[lj] = hi - lo;
+                        let w = hi - lo;
+                        scratch.w[lj] = w;
+                        all_w_pos &= w > 0.0;
                     } else if let Some(w) =
                         bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false)
                     {
                         scratch.w[lj] = w;
-                        scratch.bound_err[lj] = 0;
+                        all_w_pos &= w > 0.0;
                     } else {
+                        if !any_err {
+                            scratch.bound_err[..tile_cols].fill(0);
+                            any_err = true;
+                        }
                         scratch.w[lj] = 0.0;
                         scratch.bound_err[lj] = 1;
-                        any_err = true;
+                        all_w_pos = false;
                     }
                 }
             }
         }
     }
-    any_err
+    EvalTileFlags {
+        any_err,
+        all_p_valid,
+        all_w_pos,
+    }
 }
 
 struct ScalarTileCtx<'a> {
@@ -2887,52 +2930,203 @@ fn run_scalar_tile_1d(
 ) {
     let tile_cols = tile.acc0.len();
     let bounds = TileBounds::slice(ctx.p_top, ctx.p_bottom, ctx.ps_opt, col_start, tile_cols);
-    for lj in 0..tile_cols {
-        if !ctx.skipna && tile.nan0[lj] != 0 {
-            continue;
-        }
-        let j = col_start + lj;
-        let v_col = ctx.values_chunk.read_slice_f64(
-            j * ctx.chunk_levels,
-            ctx.chunk_levels,
-            &mut scratch.v0,
-        );
-        let p_col = ctx.p_nd_chunk.map(|s| {
-            s.read_slice_f64(
-                j * (ctx.chunk_levels + 1),
-                ctx.chunk_levels + 1,
-                &mut scratch.p0,
-            )
-        });
-        for lk in 0..ctx.chunk_levels {
-            let k_glob = ctx.k_start + lk;
-            let ev = ctx
-                .cview
-                .eval_layer_at_col(bounds, lj, k_glob, lk, j, p_col, false, 0.0);
-            if !ev.p_valid {
-                if !ctx.skipna {
-                    tile.nan0[lj] = 1;
-                    break;
+    match ctx.cview {
+        ColCoordView::Fixed1D {
+            p_lo,
+            p_hi,
+            reversed,
+            is_full,
+        } if !bounds.has_bounds => {
+            scratch.w.resize(ctx.chunk_levels, 0.0);
+            let mut all_w_pos = true;
+            for lk in 0..ctx.chunk_levels {
+                let k_glob = ctx.k_start + lk;
+                let w = p_hi[k_glob] - p_lo[k_glob];
+                scratch.w[lk] = w;
+                all_w_pos &= w > 0.0;
+            }
+            let w_levels = &scratch.w[..ctx.chunk_levels];
+            let _ = (reversed, is_full);
+            for lj in 0..tile_cols {
+                if !ctx.skipna && tile.nan0[lj] != 0 {
+                    continue;
                 }
-                continue;
+                let j = col_start + lj;
+                let v_col = ctx.values_chunk.read_slice_f64(
+                    j * ctx.chunk_levels,
+                    ctx.chunk_levels,
+                    &mut scratch.v0,
+                );
+                if all_w_pos {
+                    let mut acc = tile.acc0[lj];
+                    for lk in 0..ctx.chunk_levels {
+                        acc += v_col[lk] * w_levels[lk];
+                    }
+                    if acc.is_finite() {
+                        tile.acc0[lj] = acc;
+                        tile.any0[lj] = 1;
+                        tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P | COL_FLAG_ANY_W;
+                        continue;
+                    }
+                }
+                tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
+                for lk in 0..ctx.chunk_levels {
+                    let w = w_levels[lk];
+                    if w > 0.0 {
+                        tile.col_flags[lj] |= COL_FLAG_ANY_W;
+                    }
+                    if !step_scalar_layer(
+                        v_col[lk],
+                        w,
+                        ctx.skipna,
+                        &mut tile.acc0[lj],
+                        &mut tile.any0[lj],
+                        &mut tile.nan0[lj],
+                    ) {
+                        break;
+                    }
+                }
             }
-            tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
-            let Some(w) = ev.w else {
-                tile.nan0[lj] = 1;
-                break;
-            };
-            if w > 0.0 {
-                tile.col_flags[lj] |= COL_FLAG_ANY_W;
+        }
+        ColCoordView::Hybrid {
+            ak,
+            bk,
+            ps,
+            nlev,
+            reversed,
+            ..
+        } => {
+            let (top_idx, bot_idx) = if !reversed { (0, nlev) } else { (nlev, 0) };
+            let a_top = ak[top_idx];
+            let b_top = bk[top_idx];
+            let a_bot = ak[bot_idx];
+            let b_bot = bk[bot_idx];
+            for lj in 0..tile_cols {
+                if !ctx.skipna && tile.nan0[lj] != 0 {
+                    continue;
+                }
+                let j = col_start + lj;
+                let ps_j = ps[j];
+                let v_col = ctx.values_chunk.read_slice_f64(
+                    j * ctx.chunk_levels,
+                    ctx.chunk_levels,
+                    &mut scratch.v0,
+                );
+                if !bounds.has_bounds && !reversed {
+                    let mut acc = tile.acc0[lj];
+                    let mut all_w_pos = true;
+                    for lk in 0..ctx.chunk_levels {
+                        let k_glob = ctx.k_start + lk;
+                        let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                        let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                        let w = p1 - p0;
+                        all_w_pos &= w > 0.0;
+                        acc += v_col[lk] * w;
+                    }
+                    if all_w_pos && acc.is_finite() {
+                        tile.acc0[lj] = acc;
+                        tile.any0[lj] = 1;
+                        tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P | COL_FLAG_ANY_W;
+                        continue;
+                    }
+                }
+                tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
+                let mut et = a_top + b_top * ps_j;
+                let mut eb = a_bot + b_bot * ps_j;
+                if bounds.has_bounds {
+                    if let Some(pt) = bounds.p_top.get(lj) {
+                        if !pt.is_finite() {
+                            tile.nan0[lj] = 1;
+                            continue;
+                        }
+                        et = fmax_fast(et, pt);
+                    }
+                    if let Some(ps_s) = bounds.ps {
+                        eb = fmin_fast(eb, ps_s[lj]);
+                    }
+                    if let Some(pb) = bounds.p_bottom.get(lj) {
+                        if !pb.is_finite() {
+                            tile.nan0[lj] = 1;
+                            continue;
+                        }
+                        eb = fmin_fast(eb, pb);
+                    }
+                }
+                for lk in 0..ctx.chunk_levels {
+                    let k_glob = ctx.k_start + lk;
+                    let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                    let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                    let (lo, hi) = if !reversed { (p0, p1) } else { (p1, p0) };
+                    let w = if !bounds.has_bounds {
+                        hi - lo
+                    } else {
+                        layer_overlap(lo, hi, et, eb)
+                    };
+                    if w > 0.0 {
+                        tile.col_flags[lj] |= COL_FLAG_ANY_W;
+                    }
+                    if !step_scalar_layer(
+                        v_col[lk],
+                        w,
+                        ctx.skipna,
+                        &mut tile.acc0[lj],
+                        &mut tile.any0[lj],
+                        &mut tile.nan0[lj],
+                    ) {
+                        break;
+                    }
+                }
             }
-            if !step_scalar_layer(
-                v_col[lk],
-                w,
-                ctx.skipna,
-                &mut tile.acc0[lj],
-                &mut tile.any0[lj],
-                &mut tile.nan0[lj],
-            ) {
-                break;
+        }
+        _ => {
+            for lj in 0..tile_cols {
+                if !ctx.skipna && tile.nan0[lj] != 0 {
+                    continue;
+                }
+                let j = col_start + lj;
+                let v_col = ctx.values_chunk.read_slice_f64(
+                    j * ctx.chunk_levels,
+                    ctx.chunk_levels,
+                    &mut scratch.v0,
+                );
+                let p_col = ctx.p_nd_chunk.map(|s| {
+                    s.read_slice_f64(
+                        j * (ctx.chunk_levels + 1),
+                        ctx.chunk_levels + 1,
+                        &mut scratch.p0,
+                    )
+                });
+                for lk in 0..ctx.chunk_levels {
+                    let k_glob = ctx.k_start + lk;
+                    let ev = ctx
+                        .cview
+                        .eval_layer_at_col(bounds, lj, k_glob, lk, j, p_col, false, 0.0);
+                    if !ev.p_valid {
+                        if !ctx.skipna {
+                            tile.nan0[lj] = 1;
+                            break;
+                        }
+                        continue;
+                    }
+                    tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
+                    let Some(w) = ev.w else {
+                        tile.nan0[lj] = 1;
+                        break;
+                    };
+                    if w > 0.0 {
+                        tile.col_flags[lj] |= COL_FLAG_ANY_W;
+                    }
+                    if !step_scalar_layer(
+                        v_col[lk],
+                        w,
+                        ctx.skipna,
+                        &mut tile.acc0[lj],
+                        &mut tile.any0[lj],
+                        &mut tile.nan0[lj],
+                    ) {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -2953,10 +3147,14 @@ fn run_scalar_tile_strided(
         tile_cols,
     );
     let base = o * ctx.chunk_levels * ctx.n_inner + col_start;
+    scratch.old_acc.resize(tile_cols, 0.0);
+    let mut any_prior_nan = !ctx.skipna && tile.nan0.iter().any(|&n| n != 0);
+    let mut fast_set_flags = false;
+
     for lk in 0..ctx.chunk_levels {
         let k_glob = ctx.k_start + lk;
         let row_off = base + lk * ctx.n_inner;
-        let any_err = eval_tile_level(
+        let ev_flags = eval_tile_level(
             ctx.cview,
             bounds,
             k_glob,
@@ -2974,33 +3172,62 @@ fn run_scalar_tile_strided(
             .values_chunk
             .read_slice_f64(row_off, tile_cols, &mut scratch.v0);
         let w_row = &scratch.w[..tile_cols];
+        if !any_prior_nan && ev_flags.all_p_valid && ev_flags.all_w_pos && !ev_flags.any_err {
+            scratch.old_acc[..tile_cols].copy_from_slice(tile.acc0);
+            for lj in 0..tile_cols {
+                tile.acc0[lj] += v_row[lj] * w_row[lj];
+            }
+            let mut all_finite = true;
+            for lj in 0..tile_cols {
+                all_finite &= tile.acc0[lj].is_finite();
+            }
+            if all_finite {
+                fast_set_flags = true;
+                continue;
+            }
+            tile.acc0.copy_from_slice(&scratch.old_acc[..tile_cols]);
+        }
+
         for lj in 0..tile_cols {
             if !ctx.skipna && tile.nan0[lj] != 0 {
                 continue;
             }
-            if scratch.p_valid[lj] == 0 {
+            if !ev_flags.all_p_valid && scratch.p_valid[lj] == 0 {
                 if !ctx.skipna {
                     tile.nan0[lj] = 1;
+                    any_prior_nan = true;
                 }
                 continue;
             }
             tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
-            if any_err && scratch.bound_err[lj] != 0 {
+            if ev_flags.any_err && scratch.bound_err[lj] != 0 {
                 tile.nan0[lj] = 1;
+                if !ctx.skipna {
+                    any_prior_nan = true;
+                }
                 continue;
             }
             let w = w_row[lj];
             if w > 0.0 {
                 tile.col_flags[lj] |= COL_FLAG_ANY_W;
             }
-            step_scalar_layer(
+            if !step_scalar_layer(
                 v_row[lj],
                 w,
                 ctx.skipna,
                 &mut tile.acc0[lj],
                 &mut tile.any0[lj],
                 &mut tile.nan0[lj],
-            );
+            ) {
+                any_prior_nan = true;
+            }
+        }
+    }
+
+    if fast_set_flags {
+        tile.any0.fill(1);
+        for cf in tile.col_flags.iter_mut() {
+            *cf |= COL_FLAG_ANY_VALID_P | COL_FLAG_ANY_W;
         }
     }
 }
@@ -3248,7 +3475,7 @@ fn run_ivt_tile_strided(
     for lk in 0..ctx.chunk_levels {
         let k_glob = ctx.k_start + lk;
         let row_off = base + lk * ctx.n_inner;
-        let any_err = eval_tile_level(
+        let ev_flags = eval_tile_level(
             ctx.cview,
             bounds,
             k_glob,
@@ -3276,7 +3503,7 @@ fn run_ivt_tile_strided(
             if !ctx.skipna && (tile.nan0[lj] != 0 || n1[lj] != 0) {
                 continue;
             }
-            if scratch.p_valid[lj] == 0 {
+            if !ev_flags.all_p_valid && scratch.p_valid[lj] == 0 {
                 if !ctx.skipna {
                     tile.nan0[lj] = 1;
                     n1[lj] = 1;
@@ -3284,7 +3511,7 @@ fn run_ivt_tile_strided(
                 continue;
             }
             tile.col_flags[lj] |= COL_FLAG_ANY_VALID_P;
-            if any_err && scratch.bound_err[lj] != 0 {
+            if ev_flags.any_err && scratch.bound_err[lj] != 0 {
                 tile.nan0[lj] = 1;
                 n1[lj] = 1;
                 continue;
@@ -3435,7 +3662,7 @@ fn run_energy_tile_strided(
         };
         let k_glob = ctx.k_start + lk;
         let row_off = base + lk * ctx.n_inner;
-        let any_err = eval_tile_level(
+        let ev_flags = eval_tile_level(
             ctx.cview,
             bounds,
             k_glob,
@@ -3466,8 +3693,8 @@ fn run_energy_tile_strided(
             .map(|s| s.read_slice_f64(row_off, tile_cols, &mut scratch.v4));
 
         for lj in 0..tile_cols {
-            let p_valid = scratch.p_valid[lj] != 0;
-            let w_opt = if !p_valid || (any_err && scratch.bound_err[lj] != 0) {
+            let p_valid = ev_flags.all_p_valid || scratch.p_valid[lj] != 0;
+            let w_opt = if !p_valid || (ev_flags.any_err && scratch.bound_err[lj] != 0) {
                 None
             } else {
                 Some(scratch.w[lj])

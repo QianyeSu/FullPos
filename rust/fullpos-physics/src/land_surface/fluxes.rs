@@ -4,7 +4,9 @@
 //! - `surfseb_ctl_mod.F90` (`SURFSEB_CTL`)
 //! - `sppgust_mod.F90` (`SPPGUST`)
 
-use fullpos_core::streaming::{for_each_col_tile, should_parallelize, STREAM_TILE_COLS};
+use fullpos_core::streaming::{
+    for_each_col_tile, for_each_col_tile_work, should_parallelize, STREAM_TILE_COLS,
+};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{wind_gust_turbulent_term_with_ratio, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
@@ -594,7 +596,7 @@ pub fn diagnose_skin_conductivity_batch_with_constants<T: FullposFloat>(
     }
 
     let p_out = ColTilePtr::new(&mut out);
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(ntiles), |start, end| {
         let mut tsk_col = [0.0_f64; NTILES];
         let mut tsrf_col = [0.0_f64; NTILES];
         let mut out_col = [0.0_f64; NTILES];
@@ -1047,7 +1049,7 @@ pub fn diagnose_surface_energy_balance_batch_with_constants<T: FullposFloat>(
         lamsk: 0.0,
     };
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(ntiles), |start, end| {
         let mut tiles = [zero_tile; NTILES];
         let mut o_js = [0.0_f64; NTILES];
         let mut o_jq = [0.0_f64; NTILES];

@@ -15,27 +15,45 @@ pub fn should_parallelize(work_items: usize) -> bool {
     work_items >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1
 }
 
+/// Execute `f(col_start, col_end)` across `0..ncol` in cache-resident tiles,
+/// dispatching via Rayon when [`should_parallelize`] is `true` for `work_items`
+/// and sequentially otherwise.
+#[inline]
+pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_items: usize, f: F) {
+    if ncol == 0 {
+        return;
+    }
+    let par = should_parallelize(work_items);
+    if par {
+        let n_threads = rayon::current_num_threads().max(1);
+        let tile_cols = if ncol >= STREAM_TILE_COLS * (n_threads * 2) {
+            STREAM_TILE_COLS
+        } else {
+            (ncol / (n_threads * 4)).clamp(32, STREAM_TILE_COLS)
+        };
+        let n_tiles = ncol.div_ceil(tile_cols);
+        if n_tiles > 1 {
+            (0..n_tiles).into_par_iter().for_each(|tile_idx| {
+                let start = tile_idx * tile_cols;
+                let end = (start + tile_cols).min(ncol);
+                f(start, end);
+            });
+            return;
+        }
+    }
+    let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
+    for tile_idx in 0..n_tiles {
+        let start = tile_idx * STREAM_TILE_COLS;
+        let end = (start + STREAM_TILE_COLS).min(ncol);
+        f(start, end);
+    }
+}
+
 /// Execute `f(col_start, col_end)` across `0..ncol` in [`STREAM_TILE_COLS`] tiles,
 /// dispatching via Rayon when [`should_parallelize`] is `true` and sequentially otherwise.
 #[inline]
 pub fn for_each_col_tile<F: Fn(usize, usize) + Sync>(ncol: usize, f: F) {
-    if ncol == 0 {
-        return;
-    }
-    let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
-    if should_parallelize(ncol) && n_tiles > 1 {
-        (0..n_tiles).into_par_iter().for_each(|tile_idx| {
-            let start = tile_idx * STREAM_TILE_COLS;
-            let end = (start + STREAM_TILE_COLS).min(ncol);
-            f(start, end);
-        });
-    } else {
-        for tile_idx in 0..n_tiles {
-            let start = tile_idx * STREAM_TILE_COLS;
-            let end = (start + STREAM_TILE_COLS).min(ncol);
-            f(start, end);
-        }
-    }
+    for_each_col_tile_work(ncol, ncol, f);
 }
 
 /// Direction of vertical chunk ingestion across `[k_start, k_stop)`.
@@ -306,5 +324,36 @@ mod tests {
         for_each_col_tile(0, |_, _| {
             panic!("zero-length range must not invoke callback")
         });
+    }
+
+    #[test]
+    fn col_tile_work_covers_all_sizes_exactly_once() {
+        for_each_col_tile_work(0, 0, |_, _| {
+            panic!("zero-length range must not invoke callback")
+        });
+
+        for &ncol in &[1_usize, 64, 2048, 4096] {
+            let visited = (0..ncol)
+                .map(|_| AtomicUsize::new(0))
+                .collect::<Vec<AtomicUsize>>();
+            let total = AtomicUsize::new(0);
+            for_each_col_tile_work(ncol, ncol * 60, |start, end| {
+                assert!(start < end);
+                assert!(end <= ncol);
+                assert!(end - start <= STREAM_TILE_COLS);
+                for slot in &visited[start..end] {
+                    slot.fetch_add(1, Ordering::Relaxed);
+                }
+                total.fetch_add(end - start, Ordering::Relaxed);
+            });
+            assert_eq!(total.load(Ordering::Relaxed), ncol);
+            for (idx, slot) in visited.iter().enumerate() {
+                assert_eq!(
+                    slot.load(Ordering::Relaxed),
+                    1,
+                    "column {idx} of {ncol} visited unexpected number of times"
+                );
+            }
+        }
     }
 }

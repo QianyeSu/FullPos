@@ -7,7 +7,7 @@
 
 use fullpos_core::constants::RLMLT;
 use fullpos_core::fast_math::fast_exp_f64;
-use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo::foealfa_with_tref;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
@@ -371,7 +371,7 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
     let p_kdtop = ColTilePtr::new(&mut out.kdtop);
     let p_lddraf = ColTilePtr::new(&mut out.lddraf);
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
         let mut sc = LfsScratch::new(nlev);
         for j in start..end {
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
@@ -727,7 +727,7 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
     let p_mfdd_r = ColTilePtr::new(&mut out.mfd_de_rate);
     let p_kined = ColTilePtr::new(&mut out.kine_d);
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
         let mut sc = DowndraftScratch::new(nlev);
         for j in start..end {
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
@@ -1247,7 +1247,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
     let p_kctop = ColTilePtr::new(&mut out.kctop);
     let p_kstup = ColTilePtr::new(&mut out.kstup);
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
         let mut sc = CupdraScratch::new(nlev);
         for j in start..end {
             copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);

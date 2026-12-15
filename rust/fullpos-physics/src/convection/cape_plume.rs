@@ -3,7 +3,7 @@
 
 use fullpos_core::constants::{RATM, RESTT};
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo::foealfa_with_tref;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{FullposError, FullposFloat, Result};
@@ -391,7 +391,7 @@ pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
     let p_depl = ColTilePtr::new(&mut out.p_depl);
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut sc = CapeColScratch::new(nlev);
             for j in start..end {
                 let njkt_col = njkt
@@ -1005,7 +1005,7 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
     let p_cape = ColTilePtr::new(&mut out.cape);
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut sc = CubasenScratch::new(nlev);
             for j in start..end {
                 let njkt_col = njkt
@@ -1261,7 +1261,7 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
         let zcm = cc.vdf_cm();
         let zcons10 = 3.0 / (g * ptmst);
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut sc = VdfColScratch::new(nlev);
             for j in start..end {
                 let njkt_col = njkt

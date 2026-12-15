@@ -5,7 +5,7 @@
 //! - `vdffblend.F90`: blending-height wind speed with optional ocean surface currents
 //!   (`diagnose_blending_wind_*`)
 
-use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
@@ -346,7 +346,7 @@ pub fn diagnose_height_wind_batch_with_constants<T: FullposFloat>(
     let p_vz = ColTilePtr::new(&mut out.v_z);
 
     dispatch_blending!(constants, blending_constants, |tc, bc| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             for j in start..end {
                 let h_val = match height {
                     HeightTarget::Scalar(s) => s,
@@ -489,7 +489,7 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
     let p_out = ColTilePtr::new(&mut out);
 
     dispatch_blending!(constants, blending_constants, |tc, _bc| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             for j in start..end {
                 let b_val = match blending_height {
                     HeightTarget::Scalar(s) => s,

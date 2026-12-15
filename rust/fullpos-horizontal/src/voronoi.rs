@@ -283,13 +283,23 @@ fn pick_nearest_or_mir_ties(
             return;
         }
         if buf.len() == 2 {
-            let d0 = buf[0].1.max(0.0).sqrt();
-            let d1 = buf[1].1.max(0.0).sqrt();
-            if (d1 - d0).abs() <= tol_u || approx_eq_d2(buf[0].1, buf[1].1) {
-                let rad = d0 + tol_u;
-                let rad2 = (rad * rad).max(buf[1].1).min(max_chord2);
-                tree.within_chord2_unsorted(q, rad2, scratch, buf);
-                return;
+            let d0_sq = buf[0].1.max(0.0);
+            let d1_sq = buf[1].1.max(0.0);
+            let tol_eff = tol_u + 1.0e-11 * (1.0 + tol_u);
+            let tol2 = tol_eff * tol_eff;
+            let delta = (d1_sq - d0_sq) - tol2;
+            if delta <= 0.0
+                || delta * delta <= 4.0 * tol2 * d0_sq
+                || approx_eq_d2(buf[0].1, buf[1].1)
+            {
+                let d0 = d0_sq.sqrt();
+                let d1 = d1_sq.sqrt();
+                if (d1 - d0).abs() <= tol_u || approx_eq_d2(buf[0].1, buf[1].1) {
+                    let rad = d0 + tol_u;
+                    let rad2 = (rad * rad).max(buf[1].1).min(max_chord2);
+                    tree.within_chord2_unsorted(q, rad2, scratch, buf);
+                    return;
+                }
             }
         }
         buf.truncate(1);
@@ -2646,5 +2656,76 @@ mod tests {
         .unwrap();
         assert_eq!(plan_notie.cell_sources(0), &[0]);
         assert!(plan_notie.cell_sources(1).is_empty());
+    }
+
+    #[test]
+    fn test_mir_voronoi_coincident_zero_and_10000km_boundary() {
+        let slat = [0.0_f64];
+        let slon = [0.0_f64];
+        let cfg = VoronoiConfig {
+            mir_tie_tolerance_m: Some(1.0),
+            fill_unassigned_nearest: false,
+            ..VoronoiConfig::default()
+        };
+        let chord_lon = |d_m: f64| 2.0 * (d_m / (2.0 * EARTH_RADIUS_M)).asin();
+
+        // 1. d0_sq == 0.0 (target 0 coincides with source 0)
+        let plan_zero_tie = VoronoiPlan::build(
+            &slat,
+            &slon,
+            &[0.0, 0.0],
+            &[0.0, chord_lon(1.0 - 1.0e-12)],
+            None,
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(plan_zero_tie.cell_sources(0), &[0]);
+        assert_eq!(plan_zero_tie.cell_sources(1), &[0]);
+
+        let plan_zero_notie = VoronoiPlan::build(
+            &slat,
+            &slon,
+            &[0.0, 0.0],
+            &[0.0, chord_lon(1.5)],
+            None,
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(plan_zero_notie.cell_sources(0), &[0]);
+        assert!(plan_zero_notie.cell_sources(1).is_empty());
+
+        // 2. Large separation (~10,000 km, d0_sq > 1) near-tie within 1.0 m vs 1.5 m
+        let d_10000km = 10_000_000.0_f64;
+        let plan_far_tie = VoronoiPlan::build(
+            &slat,
+            &slon,
+            &[0.0, 0.0],
+            &[-chord_lon(d_10000km), chord_lon(d_10000km + 0.999_999)],
+            None,
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(plan_far_tie.cell_sources(0), &[0]);
+        assert_eq!(plan_far_tie.cell_sources(1), &[0]);
+
+        let plan_far_notie = VoronoiPlan::build(
+            &slat,
+            &slon,
+            &[0.0, 0.0],
+            &[-chord_lon(d_10000km), chord_lon(d_10000km + 1.5)],
+            None,
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(plan_far_notie.cell_sources(0), &[0]);
+        assert!(plan_far_notie.cell_sources(1).is_empty());
     }
 }
