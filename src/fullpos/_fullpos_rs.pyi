@@ -3636,6 +3636,7 @@ class GravityWaveConstants:
         zcimax: float | None = None,
         zcimin_operational: float | None = None,
         zcimin_simplified: float | None = None,
+        zgam: float | None = None,
         zdxa: float | None = None,
         zdxb: float | None = None,
         rlpdrag: float | None = None,
@@ -3707,6 +3708,8 @@ class GravityWaveConstants:
     def zcimin_operational(self) -> float: ...
     @property
     def zcimin_simplified(self) -> float: ...
+    @property
+    def zgam(self) -> float: ...
     @property
     def zdxa(self) -> float: ...
     @property

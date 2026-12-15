@@ -31,11 +31,11 @@ pub const SPECTRAL_BINS_SIMPLIFIED: usize = 20;
 /// Exact CY49R1 radians-to-degrees factor (`ZRADTODEG = 57.29577951_JPRB`).
 const ZRADTODEG: f64 = 57.295_779_51;
 /// Operational minimum intrinsic wave speed `ZCIMIN` [m s-1] (`GWDRAG_WMS`).
-const ZCIMIN_OPERATIONAL: f64 = 0.50;
+pub(crate) const DEFAULT_ZCIMIN_OPERATIONAL: f64 = 0.50;
 /// Simplified minimum intrinsic wave speed `ZCIMIN` [m s-1] (`GWDRAG_WMSS`).
-const ZCIMIN_SIMPLIFIED: f64 = 0.25;
+pub(crate) const DEFAULT_ZCIMIN_SIMPLIFIED: f64 = 0.25;
 /// Default coordinate stretch half-width `ZGAM`.
-const DEFAULT_ZGAM: f64 = 0.25;
+pub(crate) const DEFAULT_ZGAM: f64 = 0.25;
 
 const ICAO_ZZ: [f64; 9] = [
     0.0, RZTROP, RZSTRA, RZSTR2, RZSTPO, RZMESO, RZMES2, RZMEPO, RZABOV,
@@ -71,8 +71,8 @@ impl SpectralGwdVariant {
     #[inline]
     pub const fn min_wave_speed(self) -> f64 {
         match self {
-            Self::Operational32 => ZCIMIN_OPERATIONAL,
-            Self::Simplified20 => ZCIMIN_SIMPLIFIED,
+            Self::Operational32 => DEFAULT_ZCIMIN_OPERATIONAL,
+            Self::Simplified20 => DEFAULT_ZCIMIN_SIMPLIFIED,
         }
     }
 }
@@ -154,7 +154,7 @@ fn build_spectral_tables<
     let zgam = if !IS_SIMPLIFIED && gc.lgacalc() {
         zxran / (zxmax / zxmin).ln()
     } else {
-        DEFAULT_ZGAM
+        gc.zgam()
     };
     let zx1 = zxran / ((zxran / zgam).exp() - 1.0);
     let zx2 = zxmin - zx1;

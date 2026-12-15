@@ -199,9 +199,11 @@ define_gravity_wave_constants!(
         /// Maximum intrinsic wave speed `ZCIMAX` [m s-1] (`100.0`).
         zcimax: 100.0,
         /// Operational minimum intrinsic wave speed `ZCIMIN` [m s-1] (`0.50`).
-        zcimin_operational: 0.50,
+        zcimin_operational: spectral::DEFAULT_ZCIMIN_OPERATIONAL,
         /// Simplified minimum intrinsic wave speed `ZCIMIN` [m s-1] (`0.25`).
-        zcimin_simplified: 0.25,
+        zcimin_simplified: spectral::DEFAULT_ZCIMIN_SIMPLIFIED,
+        /// Default coordinate stretch half-width `ZGAM` when `!lgacalc` or simplified `GWDRAG_WMSS` (`0.25`).
+        zgam: spectral::DEFAULT_ZGAM,
         /// Inverse grid-resolution lower taper threshold `ZDXA` [m-1] (`1 / 29e3`).
         zdxa: 1.0 / 29.0e3,
         /// Inverse grid-resolution upper taper threshold `ZDXB` [m-1] (`1 / 3.5e3`).
@@ -315,6 +317,7 @@ impl GravityWaveConstants {
             zcimax,
             zcimin_operational,
             zcimin_simplified,
+            zgam,
             zdxa,
             zdxb,
             gcstar,

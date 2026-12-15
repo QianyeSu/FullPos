@@ -834,6 +834,11 @@ fn gwd_new_constants_validation_and_sensitivity() {
         GravityWaveConstants { zcimax: 0.0, ..def },
         GravityWaveConstants { zdxa: 0.0, ..def },
         GravityWaveConstants { zdxb: 0.0, ..def },
+        GravityWaveConstants { zgam: 0.0, ..def },
+        GravityWaveConstants {
+            zgam: f64::NAN,
+            ..def
+        },
     ] {
         assert!(bad.validate().is_err());
     }
@@ -899,4 +904,93 @@ fn gwd_new_constants_validation_and_sensitivity() {
     )
     .unwrap();
     assert_ne!(sp_cus.tenu, sp_def.tenu);
+
+    // Override zgam (affects simplified GWDRAG_WMSS and operational GWDRAG_WMS when lgacalc=false)
+    let gw_op_def = GravityWaveConstants {
+        lgacalc: false,
+        ..def
+    };
+    let gw_op_zgam = GravityWaveConstants {
+        lgacalc: false,
+        zgam: 0.5,
+        ..def
+    };
+    let sp_op_def = super::spectral::diagnose_spectral_gwd_batch_with_constants(
+        &t,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &[0.0],
+        &[1.0],
+        None,
+        None,
+        nlev,
+        1,
+        Some(levels_def),
+        None,
+        Some(900.0),
+        None,
+        Some(&gw_op_def),
+    )
+    .unwrap();
+    let sp_op_zgam = super::spectral::diagnose_spectral_gwd_batch_with_constants(
+        &t,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &[0.0],
+        &[1.0],
+        None,
+        None,
+        nlev,
+        1,
+        Some(levels_def),
+        None,
+        Some(900.0),
+        None,
+        Some(&gw_op_zgam),
+    )
+    .unwrap();
+    assert_ne!(sp_op_zgam.tenu, sp_op_def.tenu);
+
+    let gw_simp_zgam = GravityWaveConstants { zgam: 0.5, ..def };
+    let sp_simp_def = super::spectral::diagnose_spectral_gwd_simplified_batch_with_constants(
+        &t,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &[0.0],
+        &[1.0],
+        nlev,
+        1,
+        Some(levels_def),
+        Some(900.0),
+        None,
+        None,
+    )
+    .unwrap();
+    let sp_simp_zgam = super::spectral::diagnose_spectral_gwd_simplified_batch_with_constants(
+        &t,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &[0.0],
+        &[1.0],
+        nlev,
+        1,
+        Some(levels_def),
+        Some(900.0),
+        None,
+        Some(&gw_simp_zgam),
+    )
+    .unwrap();
+    assert_ne!(sp_simp_zgam.tenu, sp_simp_def.tenu);
 }

@@ -42,6 +42,8 @@ from fullpos.physics import (
     diagnose_ocean_skin_temperature,
     diagnose_pbl_height,
     diagnose_sea_salt_emission,
+    diagnose_spectral_gwd,
+    diagnose_spectral_gwd_simplified,
     diagnose_tofd,
     diagnose_turbulence_edr,
     diagnose_visibility,
@@ -410,6 +412,44 @@ def test_domain_constants_new_fields_exposure_and_sensitivity() -> None:
     )
     assert lvl_cus.nktopg != lvl_def.nktopg
     assert lvl_cus.ngwdlim != lvl_def.ngwdlim
+
+    gw_zgam = GravityWaveConstants(zgam=0.5)
+    assert gw_zgam.zgam == 0.5
+    assert gw_zgam.overrides() == {"zgam": 0.5}
+    assert GravityWaveConstants.from_mapping(gw_zgam.to_dict()) == gw_zgam
+    assert gw_zgam.replace(zgam=0.25) == GravityWaveConstants()
+    for bad_zgam in (0.0, -0.1, float("nan")):
+        with pytest.raises(ValueError):
+            GravityWaveConstants(zgam=bad_zgam)
+
+    p_h_prof = np.concatenate([[0.0], 0.5 * (p_prof[:-1] + p_prof[1:]), [101_325.0]])[None, :]
+    t_gwd = np.linspace(210.0, 290.0, 25)[None, :]
+    u_gwd = np.linspace(30.0, 2.0, 25)[None, :]
+    v_gwd = np.linspace(-5.0, 1.0, 25)[None, :]
+    geom_gwd = np.linspace(350_000.0, 500.0, 25)[None, :]
+    p_gwd = p_prof[None, :]
+    lat_gwd = np.array([0.0])
+    gaw_gwd = np.array([1.0])
+
+    op_def = diagnose_spectral_gwd(
+        t_gwd, u_gwd, v_gwd, p_gwd, p_h_prof, geom_gwd, lat_gwd, gaw_gwd,
+        levels=lvl_def, ptstep=900.0, gwd_constants={"lgacalc": False},
+    )
+    op_zgam = diagnose_spectral_gwd(
+        t_gwd, u_gwd, v_gwd, p_gwd, p_h_prof, geom_gwd, lat_gwd, gaw_gwd,
+        levels=lvl_def, ptstep=900.0, gwd_constants={"lgacalc": False, "zgam": 0.5},
+    )
+    assert not np.allclose(op_zgam["tenu"], op_def["tenu"])
+
+    simp_def = diagnose_spectral_gwd_simplified(
+        t_gwd, u_gwd, v_gwd, p_gwd, p_h_prof, geom_gwd, lat_gwd, gaw_gwd,
+        levels=lvl_def, ptstep=900.0,
+    )
+    simp_zgam = diagnose_spectral_gwd_simplified(
+        t_gwd, u_gwd, v_gwd, p_gwd, p_h_prof, geom_gwd, lat_gwd, gaw_gwd,
+        levels=lvl_def, ptstep=900.0, gwd_constants=gw_zgam,
+    )
+    assert not np.allclose(simp_zgam["tenu"], simp_def["tenu"])
 
     # ConvectionConstants
     cc_c = ConvectionConstants(glaciated_rticecu_offset=42.0, unglaciated_rticecu_offset=20.0)
