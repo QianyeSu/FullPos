@@ -37,6 +37,7 @@ pub(crate) struct AerosolConstants {
     pub(crate) inner: RustAerosolConstants,
 }
 
+#[inline(never)]
 fn parse_aerosol_constants_mapping(
     py: Python<'_>,
     mapping: &Bound<'_, PyAny>,
@@ -131,18 +132,19 @@ macro_rules! define_aerosol_constants_bindings {
             }
         }
 
-        fn aerosol_f64_values(c: &RustAerosolConstants) -> Vec<f64> {
-            vec![$(c.$field),+]
+        fn aerosol_f64_values(c: &RustAerosolConstants) -> [f64; AEROSOL_F64_FIELDS.len()] {
+            [$(c.$field),+]
         }
 
+        #[inline(never)]
         fn apply_aerosol_kwargs(
             mut inner: RustAerosolConstants,
-            vals: Vec<(&'static str, Option<&Bound<'_, PyAny>>)>,
+            vals: &[Option<&Bound<'_, PyAny>>],
             om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
             dust_bin_weights: Option<&Bound<'_, PyAny>>,
             grythe_d_um: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<AerosolConstants> {
-            for (name, opt) in vals {
+            for (&name, opt) in AEROSOL_F64_FIELDS.iter().zip(vals.iter().copied()) {
                 if let Some(v) = extract_opt_f64(opt, name)? {
                     let (_, slot) = aerosol_f64_mut(&mut inner, name).expect("valid field");
                     *slot = v;
@@ -182,7 +184,7 @@ macro_rules! define_aerosol_constants_bindings {
             ) -> PyResult<Self> {
                 apply_aerosol_kwargs(
                     RustAerosolConstants::default(),
-                    vec![$((stringify!($field), $field)),+],
+                    &[$($field),+],
                     om_hydrophobic_rh_idx,
                     dust_bin_weights,
                     grythe_d_um,
@@ -268,7 +270,7 @@ macro_rules! define_aerosol_constants_bindings {
             ) -> PyResult<Self> {
                 apply_aerosol_kwargs(
                     self.inner,
-                    vec![$((stringify!($field), $field)),+],
+                    &[$($field),+],
                     om_hydrophobic_rh_idx,
                     dust_bin_weights,
                     grythe_d_um,

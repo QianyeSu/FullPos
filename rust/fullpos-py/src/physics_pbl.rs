@@ -58,10 +58,11 @@ macro_rules! define_pbl_constants_bindings {
             }
         }
 
-        fn pbl_f64_values(c: &RustPblConstants) -> Vec<f64> {
-            vec![$(c.$field),+]
+        fn pbl_f64_values(c: &RustPblConstants) -> [f64; PBL_F64_FIELDS.len()] {
+            [$(c.$field),+]
         }
 
+        #[inline(never)]
         fn parse_pbl_constants_mapping(
             py: Python<'_>,
             mapping: &Bound<'_, PyAny>,
@@ -124,13 +125,14 @@ macro_rules! define_pbl_constants_bindings {
             Ok((!parsed.is_default()).then_some(parsed))
         }
 
+        #[inline(never)]
         fn apply_pbl_kwargs(
             mut inner: RustPblConstants,
-            vals: Vec<(&'static str, Option<&Bound<'_, PyAny>>)>,
+            vals: &[Option<&Bound<'_, PyAny>>],
             edr_zea: Option<&Bound<'_, PyAny>>,
             edr_zb: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<PblConstants> {
-            for (name, opt) in vals {
+            for (&name, opt) in PBL_F64_FIELDS.iter().zip(vals.iter().copied()) {
                 if let Some(v) = extract_opt_f64(opt, name)? {
                     let (_, slot) = pbl_f64_mut(&mut inner, name).expect("valid field");
                     *slot = v;
@@ -175,7 +177,7 @@ macro_rules! define_pbl_constants_bindings {
             ) -> PyResult<Self> {
                 apply_pbl_kwargs(
                     RustPblConstants::default(),
-                    vec![$((stringify!($field), $field)),+],
+                    &[$($field),+],
                     edr_zea,
                     edr_zb,
                 )
@@ -237,7 +239,7 @@ macro_rules! define_pbl_constants_bindings {
             ) -> PyResult<Self> {
                 apply_pbl_kwargs(
                     self.inner,
-                    vec![$((stringify!($field), $field)),+],
+                    &[$($field),+],
                     edr_zea,
                     edr_zb,
                 )

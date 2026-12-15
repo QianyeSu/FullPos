@@ -136,133 +136,6 @@ impl HorizontalSurfaceConstants {
     }
 }
 
-trait HorizontalSurfaceConstSource: Copy + Sync {
-    fn von_karman(self) -> f64;
-    fn louis_b(self) -> f64;
-    fn louis_c(self) -> f64;
-    fn louis_d(self) -> f64;
-    fn es_triple_point(self) -> f64;
-    fn r3les(self) -> f64;
-    fn r4les(self) -> f64;
-    fn r3ies(self) -> f64;
-    fn r4ies(self) -> f64;
-    fn rtice_offset(self) -> f64;
-    fn inv_rtice_span(self) -> f64;
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DefaultHorizontalSurface;
-
-impl HorizontalSurfaceConstSource for DefaultHorizontalSurface {
-    #[inline(always)]
-    fn von_karman(self) -> f64 {
-        VKARMN
-    }
-    #[inline(always)]
-    fn louis_b(self) -> f64 {
-        LOUIS_B
-    }
-    #[inline(always)]
-    fn louis_c(self) -> f64 {
-        LOUIS_C
-    }
-    #[inline(always)]
-    fn louis_d(self) -> f64 {
-        LOUIS_D
-    }
-    #[inline(always)]
-    fn es_triple_point(self) -> f64 {
-        ES_TRIPLE_POINT
-    }
-    #[inline(always)]
-    fn r3les(self) -> f64 {
-        DEFAULT_R3LES
-    }
-    #[inline(always)]
-    fn r4les(self) -> f64 {
-        DEFAULT_R4LES
-    }
-    #[inline(always)]
-    fn r3ies(self) -> f64 {
-        DEFAULT_R3IES
-    }
-    #[inline(always)]
-    fn r4ies(self) -> f64 {
-        DEFAULT_R4IES
-    }
-    #[inline(always)]
-    fn rtice_offset(self) -> f64 {
-        DEFAULT_RTICE_OFFSET
-    }
-    #[inline(always)]
-    fn inv_rtice_span(self) -> f64 {
-        1.0 / DEFAULT_RTICE_OFFSET
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CustomHorizontalSurface {
-    s: HorizontalSurfaceConstants,
-    inv_rtice_span: f64,
-}
-
-impl CustomHorizontalSurface {
-    fn new(s: HorizontalSurfaceConstants) -> Result<Self> {
-        s.validate()?;
-        Ok(Self {
-            s,
-            inv_rtice_span: 1.0 / s.rtice_offset,
-        })
-    }
-}
-
-impl HorizontalSurfaceConstSource for CustomHorizontalSurface {
-    #[inline(always)]
-    fn von_karman(self) -> f64 {
-        self.s.von_karman
-    }
-    #[inline(always)]
-    fn louis_b(self) -> f64 {
-        self.s.louis_b
-    }
-    #[inline(always)]
-    fn louis_c(self) -> f64 {
-        self.s.louis_c
-    }
-    #[inline(always)]
-    fn louis_d(self) -> f64 {
-        self.s.louis_d
-    }
-    #[inline(always)]
-    fn es_triple_point(self) -> f64 {
-        self.s.es_triple_point
-    }
-    #[inline(always)]
-    fn r3les(self) -> f64 {
-        self.s.r3les
-    }
-    #[inline(always)]
-    fn r4les(self) -> f64 {
-        self.s.r4les
-    }
-    #[inline(always)]
-    fn r3ies(self) -> f64 {
-        self.s.r3ies
-    }
-    #[inline(always)]
-    fn r4ies(self) -> f64 {
-        self.s.r4ies
-    }
-    #[inline(always)]
-    fn rtice_offset(self) -> f64 {
-        self.s.rtice_offset
-    }
-    #[inline(always)]
-    fn inv_rtice_span(self) -> f64 {
-        self.inv_rtice_span
-    }
-}
-
 #[inline]
 fn use_default_horizontal_surface(sc: Option<&HorizontalSurfaceConstants>) -> bool {
     match sc {
@@ -271,20 +144,78 @@ fn use_default_horizontal_surface(sc: Option<&HorizontalSurfaceConstants>) -> bo
     }
 }
 
-macro_rules! dispatch_horizontal_surface {
-    ($thermo:expr, $surf:expr, |$tc:ident, $sc:ident| $body:expr) => {{
-        if use_default_thermo($thermo) && use_default_horizontal_surface($surf) {
-            let $tc = DefaultThermo;
-            let $sc = DefaultHorizontalSurface;
-            $body
-        } else {
-            let tc_val = resolve_custom_thermo($thermo)?;
-            let sc_val = CustomHorizontalSurface::new($surf.copied().unwrap_or_default())?;
-            let $tc = tc_val;
-            let $sc = sc_val;
-            $body
+#[derive(Debug, Clone, Copy)]
+struct ResolvedHorizontalEnv {
+    g: f64,
+    rd: f64,
+    cp_dry: f64,
+    retv: f64,
+    t_ref: f64,
+    von_karman: f64,
+    louis_b: f64,
+    louis_c: f64,
+    louis_d: f64,
+    es_triple_point: f64,
+    r3les: f64,
+    r4les: f64,
+    r3ies: f64,
+    r4ies: f64,
+    rtice_offset: f64,
+    inv_rtice_span: f64,
+}
+
+impl ResolvedHorizontalEnv {
+    #[inline]
+    fn default_env() -> Self {
+        Self {
+            g: DefaultThermo.g(),
+            rd: DefaultThermo.rd(),
+            cp_dry: DefaultThermo.cp_dry(),
+            retv: DefaultThermo.retv(),
+            t_ref: DefaultThermo.t_ref(),
+            von_karman: VKARMN,
+            louis_b: LOUIS_B,
+            louis_c: LOUIS_C,
+            louis_d: LOUIS_D,
+            es_triple_point: ES_TRIPLE_POINT,
+            r3les: DEFAULT_R3LES,
+            r4les: DEFAULT_R4LES,
+            r3ies: DEFAULT_R3IES,
+            r4ies: DEFAULT_R4IES,
+            rtice_offset: DEFAULT_RTICE_OFFSET,
+            inv_rtice_span: 1.0 / DEFAULT_RTICE_OFFSET,
         }
-    }};
+    }
+
+    fn resolve(
+        constants: Option<&ThermodynamicConstants>,
+        surface_constants: Option<&HorizontalSurfaceConstants>,
+    ) -> Result<Self> {
+        if use_default_thermo(constants) && use_default_horizontal_surface(surface_constants) {
+            return Ok(Self::default_env());
+        }
+        let tc = resolve_custom_thermo(constants)?;
+        let sc = surface_constants.copied().unwrap_or_default();
+        sc.validate()?;
+        Ok(Self {
+            g: tc.g(),
+            rd: tc.rd(),
+            cp_dry: tc.cp_dry(),
+            retv: tc.retv(),
+            t_ref: tc.t_ref(),
+            von_karman: sc.von_karman,
+            louis_b: sc.louis_b,
+            louis_c: sc.louis_c,
+            louis_d: sc.louis_d,
+            es_triple_point: sc.es_triple_point,
+            r3les: sc.r3les,
+            r4les: sc.r4les,
+            r3ies: sc.r3ies,
+            r4ies: sc.r4ies,
+            rtice_offset: sc.rtice_offset,
+            inv_rtice_span: 1.0 / sc.rtice_offset,
+        })
+    }
 }
 
 /// Clamp `x` from below at `lo` while strictly propagating non-finite values (`NaN`, `±inf`).
@@ -312,33 +243,27 @@ fn min_nan(x: f64, hi: f64) -> f64 {
 }
 
 #[inline(always)]
-fn eval_es<C: ThermoConstSource, S: HorizontalSurfaceConstSource>(
-    temperature: f64,
-    water_only: bool,
-    tc: C,
-    sc: S,
-) -> f64 {
+fn eval_es(temperature: f64, water_only: bool, env: &ResolvedHorizontalEnv) -> f64 {
     saturation_vapor_pressure_tetens(
         temperature,
-        tc.t_ref(),
-        sc.es_triple_point(),
+        env.t_ref,
+        env.es_triple_point,
         water_only,
-        sc.r3les(),
-        sc.r4les(),
-        sc.r3ies(),
-        sc.r4ies(),
-        sc.rtice_offset(),
-        sc.inv_rtice_span(),
+        env.r3les,
+        env.r4les,
+        env.r3ies,
+        env.r4ies,
+        env.rtice_offset,
+        env.inv_rtice_span,
     )
 }
 
 #[inline(always)]
-fn saturation_specific_humidity_impl<C: ThermoConstSource, S: HorizontalSurfaceConstSource>(
+fn saturation_specific_humidity_impl(
     temperature: f64,
     pressure: f64,
     water_only: bool,
-    tc: C,
-    sc: S,
+    env: &ResolvedHorizontalEnv,
 ) -> f64 {
     if !temperature.is_finite() || !pressure.is_finite() {
         return f64::NAN;
@@ -346,8 +271,8 @@ fn saturation_specific_humidity_impl<C: ThermoConstSource, S: HorizontalSurfaceC
     if pressure <= 0.0 {
         return 0.0;
     }
-    let retv = tc.retv();
-    let es = eval_es(temperature, water_only, tc, sc);
+    let retv = env.retv;
+    let es = eval_es(temperature, water_only, env);
     let zqs = min_nan(es / ((retv + 1.0) * pressure), 0.5);
     zqs / (1.0 - retv * zqs)
 }
@@ -359,8 +284,7 @@ pub fn saturation_specific_humidity(temperature: f64, pressure: f64, water_only:
         temperature,
         pressure,
         water_only,
-        DefaultThermo,
-        DefaultHorizontalSurface,
+        &ResolvedHorizontalEnv::default_env(),
     )
 }
 
@@ -373,37 +297,34 @@ pub fn saturation_specific_humidity_with_constants(
     constants: Option<&ThermodynamicConstants>,
     surface_constants: Option<&HorizontalSurfaceConstants>,
 ) -> Result<f64> {
-    dispatch_horizontal_surface!(constants, surface_constants, |tc, sc| {
-        Ok(saturation_specific_humidity_impl(
-            temperature,
-            pressure,
-            water_only,
-            tc,
-            sc,
-        ))
-    })
+    let env = ResolvedHorizontalEnv::resolve(constants, surface_constants)?;
+    Ok(saturation_specific_humidity_impl(
+        temperature,
+        pressure,
+        water_only,
+        &env,
+    ))
 }
 
 #[inline(always)]
-fn relative_humidity_from_q_impl<C: ThermoConstSource, S: HorizontalSurfaceConstSource>(
+fn relative_humidity_from_q_impl(
     temperature: f64,
     specific_humidity: f64,
     pressure: f64,
     water_only: bool,
-    tc: C,
-    sc: S,
+    env: &ResolvedHorizontalEnv,
 ) -> f64 {
     if !temperature.is_finite() || !specific_humidity.is_finite() || !pressure.is_finite() {
         return f64::NAN;
     }
-    let es = eval_es(temperature, water_only, tc, sc);
+    let es = eval_es(temperature, water_only, env);
     if !es.is_finite() {
         return f64::NAN;
     }
     if es <= 0.0 {
         return 0.0;
     }
-    let retv = tc.retv();
+    let retv = env.retv;
     (pressure * specific_humidity * (retv + 1.0)) / ((1.0 + retv * specific_humidity) * es)
 }
 
@@ -420,8 +341,7 @@ pub fn relative_humidity_from_q(
         specific_humidity,
         pressure,
         water_only,
-        DefaultThermo,
-        DefaultHorizontalSurface,
+        &ResolvedHorizontalEnv::default_env(),
     )
 }
 
@@ -435,26 +355,23 @@ pub fn relative_humidity_from_q_with_constants(
     constants: Option<&ThermodynamicConstants>,
     surface_constants: Option<&HorizontalSurfaceConstants>,
 ) -> Result<f64> {
-    dispatch_horizontal_surface!(constants, surface_constants, |tc, sc| {
-        Ok(relative_humidity_from_q_impl(
-            temperature,
-            specific_humidity,
-            pressure,
-            water_only,
-            tc,
-            sc,
-        ))
-    })
+    let env = ResolvedHorizontalEnv::resolve(constants, surface_constants)?;
+    Ok(relative_humidity_from_q_impl(
+        temperature,
+        specific_humidity,
+        pressure,
+        water_only,
+        &env,
+    ))
 }
 
 #[inline(always)]
-fn specific_humidity_from_rh_impl<C: ThermoConstSource, S: HorizontalSurfaceConstSource>(
+fn specific_humidity_from_rh_impl(
     temperature: f64,
     relative_humidity: f64,
     pressure: f64,
     water_only: bool,
-    tc: C,
-    sc: S,
+    env: &ResolvedHorizontalEnv,
 ) -> f64 {
     if !temperature.is_finite() || !relative_humidity.is_finite() || !pressure.is_finite() {
         return f64::NAN;
@@ -462,8 +379,8 @@ fn specific_humidity_from_rh_impl<C: ThermoConstSource, S: HorizontalSurfaceCons
     if pressure <= 0.0 || relative_humidity <= 0.0 {
         return 0.0;
     }
-    let retv = tc.retv();
-    let es = eval_es(temperature, water_only, tc, sc);
+    let retv = env.retv;
+    let es = eval_es(temperature, water_only, env);
     let ratio = min_nan((relative_humidity * es) / ((retv + 1.0) * pressure), 0.5);
     max_nan(ratio / (1.0 - retv * ratio), 0.0)
 }
@@ -481,8 +398,7 @@ pub fn specific_humidity_from_rh(
         relative_humidity,
         pressure,
         water_only,
-        DefaultThermo,
-        DefaultHorizontalSurface,
+        &ResolvedHorizontalEnv::default_env(),
     )
 }
 
@@ -496,16 +412,14 @@ pub fn specific_humidity_from_rh_with_constants(
     constants: Option<&ThermodynamicConstants>,
     surface_constants: Option<&HorizontalSurfaceConstants>,
 ) -> Result<f64> {
-    dispatch_horizontal_surface!(constants, surface_constants, |tc, sc| {
-        Ok(specific_humidity_from_rh_impl(
-            temperature,
-            relative_humidity,
-            pressure,
-            water_only,
-            tc,
-            sc,
-        ))
-    })
+    let env = ResolvedHorizontalEnv::resolve(constants, surface_constants)?;
+    Ok(specific_humidity_from_rh_impl(
+        temperature,
+        relative_humidity,
+        pressure,
+        water_only,
+        &env,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -605,20 +519,18 @@ pub fn correct_surface_orography_with_constants<T: FullposFloat>(
     constants: Option<&ThermodynamicConstants>,
     surface_constants: Option<&HorizontalSurfaceConstants>,
 ) -> Result<OrographyCorrectionOutput<T>> {
-    dispatch_horizontal_surface!(constants, surface_constants, |tc, sc| {
-        correct_surface_orography_impl(
-            source_orography,
-            target_orography,
-            sp,
-            t2m,
-            ts,
-            q2m,
-            rh2m,
-            options,
-            tc,
-            sc,
-        )
-    })
+    let env = ResolvedHorizontalEnv::resolve(constants, surface_constants)?;
+    correct_surface_orography_impl(
+        source_orography,
+        target_orography,
+        sp,
+        t2m,
+        ts,
+        q2m,
+        rh2m,
+        options,
+        &env,
+    )
 }
 
 /// Apply OpenIFS CY49R1 surface/screen-level orography-difference corrections (`fpcorphy` +
@@ -642,6 +554,7 @@ pub fn correct_surface_orography<T: FullposFloat>(
     rh2m: Option<&[T]>,
     options: OrographyCorrectionOptions,
 ) -> Result<OrographyCorrectionOutput<T>> {
+    let env = ResolvedHorizontalEnv::default_env();
     correct_surface_orography_impl(
         source_orography,
         target_orography,
@@ -651,17 +564,122 @@ pub fn correct_surface_orography<T: FullposFloat>(
         q2m,
         rh2m,
         options,
-        DefaultThermo,
-        DefaultHorizontalSurface,
+        &env,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn correct_surface_orography_impl<
-    T: FullposFloat,
-    C: ThermoConstSource,
-    S: HorizontalSurfaceConstSource,
->(
+#[inline(never)]
+fn eval_orography_point(
+    o_src: f64,
+    o_tgt: f64,
+    sp_in: f64,
+    has_sp: bool,
+    t2m_in: f64,
+    has_t2m: bool,
+    ts_in: f64,
+    has_ts: bool,
+    q2m_in: f64,
+    has_q2m: bool,
+    rh2m_in: f64,
+    has_rh2m: bool,
+    options: OrographyCorrectionOptions,
+    inv_scale: f64,
+    rh_scale: f64,
+    env: &ResolvedHorizontalEnv,
+) -> (f64, f64, f64, f64, f64) {
+    let g = env.g;
+    let rd = env.rd;
+    let gamma = options.lapse_rate;
+
+    let rh2m_adj = if has_rh2m && rh2m_in.is_finite() {
+        if options.clip_humidity {
+            rh2m_in.clamp(0.0, rh_scale)
+        } else {
+            rh2m_in
+        }
+    } else {
+        f64::NAN
+    };
+
+    if !o_src.is_finite() || !o_tgt.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, rh2m_adj);
+    }
+
+    let diff = o_tgt - o_src;
+    // Exact identity when target and source orographies coincide (delta_z == 0).
+    if diff == 0.0 {
+        return (sp_in, t2m_in, ts_in, q2m_in, rh2m_in);
+    }
+
+    let dz = diff * inv_scale;
+    let dt = gamma * dz;
+
+    let t_ref = if has_t2m {
+        t2m_in
+    } else if has_ts {
+        ts_in
+    } else {
+        RTSUR
+    };
+
+    let sp_adj = if has_sp {
+        adjust_pressure_hydrostatic(sp_in, t_ref, dz, gamma, g, rd)
+    } else {
+        adjust_pressure_hydrostatic(101_325.0, t_ref, dz, gamma, g, rd)
+    };
+    let t2m_adj = if has_t2m {
+        max_nan(t2m_in + dt, 0.0)
+    } else {
+        f64::NAN
+    };
+    let ts_adj = if has_ts {
+        max_nan(ts_in + dt, 0.0)
+    } else {
+        f64::NAN
+    };
+
+    let q2m_adj = if has_q2m {
+        if !q2m_in.is_finite() {
+            f64::NAN
+        } else {
+            let t_old = t_ref;
+            let t_new = if has_t2m {
+                t2m_adj
+            } else if has_ts {
+                ts_adj
+            } else {
+                max_nan(t_old + dt, 1.0)
+            };
+            let rh_raw = if has_rh2m {
+                rh2m_in / rh_scale
+            } else {
+                relative_humidity_from_q_impl(t_old, q2m_in, sp_in, options.water_only, env)
+            };
+            let rh_frac = if options.clip_humidity {
+                clamp_nan_preserving(rh_raw, 0.0, 1.0)
+            } else {
+                max_nan(rh_raw, 0.0)
+            };
+            let q_new =
+                specific_humidity_from_rh_impl(t_new, rh_frac, sp_adj, options.water_only, env);
+            if options.clip_humidity {
+                let q_sat =
+                    saturation_specific_humidity_impl(t_new, sp_adj, options.water_only, env);
+                clamp_nan_preserving(q_new, 0.0, q_sat)
+            } else {
+                max_nan(q_new, 0.0)
+            }
+        }
+    } else {
+        f64::NAN
+    };
+
+    (sp_adj, t2m_adj, ts_adj, q2m_adj, rh2m_adj)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn correct_surface_orography_impl<T: FullposFloat>(
     source_orography: &[T],
     target_orography: &[T],
     sp: Option<&[T]>,
@@ -670,8 +688,7 @@ fn correct_surface_orography_impl<
     q2m: Option<&[T]>,
     rh2m: Option<&[T]>,
     options: OrographyCorrectionOptions,
-    tc: C,
-    sc: S,
+    env: &ResolvedHorizontalEnv,
 ) -> Result<OrographyCorrectionOutput<T>> {
     let n = source_orography.len();
     if target_orography.len() != n {
@@ -703,14 +720,11 @@ fn correct_surface_orography_impl<
         )));
     }
 
-    let g = tc.g();
-    let rd = tc.rd();
     let inv_scale = if options.orography_is_geopotential {
-        1.0 / g
+        1.0 / env.g
     } else {
         1.0
     };
-    let gamma = options.lapse_rate;
     let rh_scale = if options.rh_percent { 100.0 } else { 1.0 };
 
     let mut sp_out = sp.map(|_| vec![T::ZERO; n]);
@@ -720,110 +734,24 @@ fn correct_surface_orography_impl<
     let mut rh2m_out = rh2m.map(|_| vec![T::ZERO; n]);
 
     let compute_point = |i: usize| -> (f64, f64, f64, f64, f64) {
-        let o_src = source_orography[i].to_f64();
-        let o_tgt = target_orography[i].to_f64();
-
-        let sp_in = sp.map_or(101_325.0, |s| s[i].to_f64());
-        let t2m_in = t2m.map_or(f64::NAN, |s| s[i].to_f64());
-        let ts_in = ts.map_or(f64::NAN, |s| s[i].to_f64());
-        let q2m_in = q2m.map_or(f64::NAN, |s| s[i].to_f64());
-        let rh2m_in = rh2m.map_or(f64::NAN, |s| s[i].to_f64());
-
-        let rh2m_adj = if rh2m.is_some() && rh2m_in.is_finite() {
-            if options.clip_humidity {
-                rh2m_in.clamp(0.0, rh_scale)
-            } else {
-                rh2m_in
-            }
-        } else {
-            f64::NAN
-        };
-
-        if !o_src.is_finite() || !o_tgt.is_finite() {
-            return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, rh2m_adj);
-        }
-
-        let diff = o_tgt - o_src;
-        // Exact identity when target and source orographies coincide (delta_z == 0).
-        if diff == 0.0 {
-            return (sp_in, t2m_in, ts_in, q2m_in, rh2m_in);
-        }
-
-        let dz = diff * inv_scale;
-        let dt = gamma * dz;
-
-        let t_ref = if t2m.is_some() {
-            t2m_in
-        } else if ts.is_some() {
-            ts_in
-        } else {
-            RTSUR
-        };
-
-        let sp_adj = if sp.is_some() {
-            adjust_pressure_hydrostatic(sp_in, t_ref, dz, gamma, g, rd)
-        } else {
-            adjust_pressure_hydrostatic(101_325.0, t_ref, dz, gamma, g, rd)
-        };
-        let t2m_adj = if t2m.is_some() {
-            max_nan(t2m_in + dt, 0.0)
-        } else {
-            f64::NAN
-        };
-        let ts_adj = if ts.is_some() {
-            max_nan(ts_in + dt, 0.0)
-        } else {
-            f64::NAN
-        };
-
-        let q2m_adj = if q2m.is_some() {
-            if !q2m_in.is_finite() {
-                f64::NAN
-            } else {
-                let t_old = t_ref;
-                let t_new = if t2m.is_some() {
-                    t2m_adj
-                } else if ts.is_some() {
-                    ts_adj
-                } else {
-                    max_nan(t_old + dt, 1.0)
-                };
-                let rh_raw = if rh2m.is_some() {
-                    rh2m_in / rh_scale
-                } else {
-                    relative_humidity_from_q_impl(t_old, q2m_in, sp_in, options.water_only, tc, sc)
-                };
-                let rh_frac = if options.clip_humidity {
-                    clamp_nan_preserving(rh_raw, 0.0, 1.0)
-                } else {
-                    max_nan(rh_raw, 0.0)
-                };
-                let q_new = specific_humidity_from_rh_impl(
-                    t_new,
-                    rh_frac,
-                    sp_adj,
-                    options.water_only,
-                    tc,
-                    sc,
-                );
-                if options.clip_humidity {
-                    let q_sat = saturation_specific_humidity_impl(
-                        t_new,
-                        sp_adj,
-                        options.water_only,
-                        tc,
-                        sc,
-                    );
-                    clamp_nan_preserving(q_new, 0.0, q_sat)
-                } else {
-                    max_nan(q_new, 0.0)
-                }
-            }
-        } else {
-            f64::NAN
-        };
-
-        (sp_adj, t2m_adj, ts_adj, q2m_adj, rh2m_adj)
+        eval_orography_point(
+            source_orography[i].to_f64(),
+            target_orography[i].to_f64(),
+            sp.map_or(101_325.0, |s| s[i].to_f64()),
+            sp.is_some(),
+            t2m.map_or(f64::NAN, |s| s[i].to_f64()),
+            t2m.is_some(),
+            ts.map_or(f64::NAN, |s| s[i].to_f64()),
+            ts.is_some(),
+            q2m.map_or(f64::NAN, |s| s[i].to_f64()),
+            q2m.is_some(),
+            rh2m.map_or(f64::NAN, |s| s[i].to_f64()),
+            rh2m.is_some(),
+            options,
+            inv_scale,
+            rh_scale,
+            env,
+        )
     };
 
     const CHUNK: usize = 4_096;
@@ -1643,11 +1571,10 @@ pub fn diagnose_surface_achmt_with_constants<T: FullposFloat>(
     constants: Option<&ThermodynamicConstants>,
     surface_constants: Option<&HorizontalSurfaceConstants>,
 ) -> Result<AchmtDiagnostics<T>> {
-    dispatch_horizontal_surface!(constants, surface_constants, |tc, sc| {
-        diagnose_surface_achmt_impl(
-            t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf, options, tc, sc,
-        )
-    })
+    let env = ResolvedHorizontalEnv::resolve(constants, surface_constants)?;
+    diagnose_surface_achmt_impl(
+        t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf, options, &env,
+    )
 }
 
 /// Diagnose screen-level 2 m temperature/humidity (`t2m`, `q2m`, `rh2m`) and 10 m winds
@@ -1668,29 +1595,120 @@ pub fn diagnose_surface_achmt<T: FullposFloat>(
     p_surf: Option<&[T]>,
     options: AchmtOptions,
 ) -> Result<AchmtDiagnostics<T>> {
+    let env = ResolvedHorizontalEnv::default_env();
     diagnose_surface_achmt_impl(
-        t_low,
-        q_low,
-        u_low,
-        v_low,
-        ts,
-        qs,
-        z0m,
-        z0h,
-        z_low,
-        p_surf,
-        options,
-        DefaultThermo,
-        DefaultHorizontalSurface,
+        t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf, options, &env,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn diagnose_surface_achmt_impl<
-    T: FullposFloat,
-    C: ThermoConstSource,
-    S: HorizontalSurfaceConstSource,
->(
+#[inline(never)]
+fn eval_achmt_point(
+    tl: f64,
+    ql_raw: f64,
+    ul: f64,
+    vl: f64,
+    tsurf: f64,
+    qsurf_raw: f64,
+    zm_raw: f64,
+    zh_raw: f64,
+    zl_raw: f64,
+    ps_raw: f64,
+    z_t: f64,
+    z_u: f64,
+    water_only: bool,
+    env: &ResolvedHorizontalEnv,
+) -> (f64, f64, f64, f64, f64, f64) {
+    if !(tl.is_finite()
+        && ql_raw.is_finite()
+        && ul.is_finite()
+        && vl.is_finite()
+        && tsurf.is_finite()
+        && qsurf_raw.is_finite()
+        && zm_raw.is_finite()
+        && zh_raw.is_finite()
+        && zl_raw.is_finite()
+        && ps_raw.is_finite())
+    {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+
+    let cpd = env.cp_dry;
+    let retv = env.retv;
+    let g = env.g;
+    let rd = env.rd;
+    let vk = env.von_karman;
+    let louis_b = env.louis_b;
+    let louis_c = env.louis_c;
+    let louis_d = env.louis_d;
+
+    let ql = ql_raw.max(0.0);
+    let qsurf = qsurf_raw.max(0.0);
+    let zm = zm_raw.max(1.0e-5);
+    let zh = zh_raw.max(1.0e-6);
+    let zl = zl_raw.max(2.0 * zm);
+    let ps = ps_raw.max(100.0);
+
+    // Virtual dry static energies at lowest full level and surface
+    let sv_low = cpd * tl * (1.0 + retv * ql) + g * zl;
+    let sv_surf = cpd * tsurf * (1.0 + retv * qsurf);
+    let u2 = (ul * ul + vl * vl).max(1.0e-4);
+    let ri = (g * zl * 2.0 * (sv_low - sv_surf)) / ((sv_low + sv_surf).max(1.0) * u2);
+
+    // Neutral drag / heat exchange coefficients (Louis 1979 / ACHMT)
+    let bnm = (1.0 + zl / zm).ln();
+    let bnh = (1.0 + zl / zh).ln();
+    let cdn = (vk / bnm) * (vk / bnm);
+    let chn = (vk * vk) / (bnm * bnh);
+
+    let (fm, fh) = if ri >= 0.0 {
+        let root = (1.0 + louis_d * ri).sqrt();
+        let fm = 1.0 / (1.0 + 2.0 * louis_b * ri / root);
+        let fh = 1.0 / (1.0 + 3.0 * louis_b * ri * root);
+        (fm, fh)
+    } else {
+        let neg_ri = -ri;
+        let fm = 1.0
+            - (2.0 * louis_b * ri)
+                / (1.0 + 3.0 * louis_b * louis_c * cdn * (neg_ri * (1.0 + zl / zm)).sqrt());
+        let fh = 1.0
+            - (3.0 * louis_b * ri)
+                / (1.0 + 3.0 * louis_b * louis_c * chn * (neg_ri * (1.0 + zl / zh)).sqrt());
+        (fm, fh)
+    };
+
+    let cd = (cdn * fm).max(1.0e-12);
+    let ch = (chn * fh).max(1.0e-12);
+    let sqrt_cd = cd.sqrt();
+    let bm = vk / sqrt_cd;
+    let bh = (vk * sqrt_cd) / ch;
+
+    let wu = geleyn_pbl_weight(z_u, zl, zm, bnm, bm, ri);
+    let wt = geleyn_pbl_weight(z_t, zl, zh, bnh, bh, ri);
+
+    // Dry static energy interpolation -> T2m
+    let t2m = max_nan(
+        tsurf + wt * (tl - tsurf + (g / cpd) * zl) - (g / cpd) * z_t,
+        1.0,
+    );
+    let p2m = ps * (-g * z_t / (rd * t2m)).exp();
+    let q_sat_2m = saturation_specific_humidity_impl(t2m, p2m, water_only, env);
+    let q2m = clamp_nan_preserving(qsurf + wt * (ql - qsurf), 0.0, q_sat_2m);
+    let rh2m = clamp_nan_preserving(
+        relative_humidity_from_q_impl(t2m, q2m, p2m, water_only, env),
+        0.0,
+        1.0,
+    );
+
+    let u10m = wu * ul;
+    let v10m = wu * vl;
+    let ff10m = u10m.hypot(v10m);
+
+    (t2m, q2m, rh2m, u10m, v10m, ff10m)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_surface_achmt_impl<T: FullposFloat>(
     t_low: &[T],
     q_low: &[T],
     u_low: &[T],
@@ -1702,8 +1720,7 @@ fn diagnose_surface_achmt_impl<
     z_low: Option<&[T]>,
     p_surf: Option<&[T]>,
     options: AchmtOptions,
-    tc: C,
-    sc: S,
+    env: &ResolvedHorizontalEnv,
 ) -> Result<AchmtDiagnostics<T>> {
     let n = t_low.len();
     for (name, slice) in [
@@ -1750,104 +1767,24 @@ fn diagnose_surface_achmt_impl<
 
     let z_t = options.screen_height_t;
     let z_u = options.screen_height_u;
-    let cpd = tc.cp_dry();
-    let retv = tc.retv();
-    let g = tc.g();
-    let rd = tc.rd();
-    let vk = sc.von_karman();
-    let louis_b = sc.louis_b();
-    let louis_c = sc.louis_c();
-    let louis_d = sc.louis_d();
 
     let compute_point = |i: usize| -> (f64, f64, f64, f64, f64, f64) {
-        let tl = t_low[i].to_f64();
-        let ql_raw = q_low[i].to_f64();
-        let ul = u_low[i].to_f64();
-        let vl = v_low[i].to_f64();
-        let tsurf = ts[i].to_f64();
-        let qsurf_raw = qs[i].to_f64();
-        let zm_raw = z0m[i].to_f64();
-        let zh_raw = z0h[i].to_f64();
-        let zl_raw = z_low.map_or(options.default_z_low, |s| s[i].to_f64());
-        let ps_raw = p_surf.map_or(options.default_p_surf, |s| s[i].to_f64());
-
-        if !(tl.is_finite()
-            && ql_raw.is_finite()
-            && ul.is_finite()
-            && vl.is_finite()
-            && tsurf.is_finite()
-            && qsurf_raw.is_finite()
-            && zm_raw.is_finite()
-            && zh_raw.is_finite()
-            && zl_raw.is_finite()
-            && ps_raw.is_finite())
-        {
-            return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
-        }
-
-        let ql = ql_raw.max(0.0);
-        let qsurf = qsurf_raw.max(0.0);
-        let zm = zm_raw.max(1.0e-5);
-        let zh = zh_raw.max(1.0e-6);
-        let zl = zl_raw.max(2.0 * zm);
-        let ps = ps_raw.max(100.0);
-
-        // Virtual dry static energies at lowest full level and surface
-        let sv_low = cpd * tl * (1.0 + retv * ql) + g * zl;
-        let sv_surf = cpd * tsurf * (1.0 + retv * qsurf);
-        let u2 = (ul * ul + vl * vl).max(1.0e-4);
-        let ri = (g * zl * 2.0 * (sv_low - sv_surf)) / ((sv_low + sv_surf).max(1.0) * u2);
-
-        // Neutral drag / heat exchange coefficients (Louis 1979 / ACHMT)
-        let bnm = (1.0 + zl / zm).ln();
-        let bnh = (1.0 + zl / zh).ln();
-        let cdn = (vk / bnm) * (vk / bnm);
-        let chn = (vk * vk) / (bnm * bnh);
-
-        let (fm, fh) = if ri >= 0.0 {
-            let root = (1.0 + louis_d * ri).sqrt();
-            let fm = 1.0 / (1.0 + 2.0 * louis_b * ri / root);
-            let fh = 1.0 / (1.0 + 3.0 * louis_b * ri * root);
-            (fm, fh)
-        } else {
-            let neg_ri = -ri;
-            let fm = 1.0
-                - (2.0 * louis_b * ri)
-                    / (1.0 + 3.0 * louis_b * louis_c * cdn * (neg_ri * (1.0 + zl / zm)).sqrt());
-            let fh = 1.0
-                - (3.0 * louis_b * ri)
-                    / (1.0 + 3.0 * louis_b * louis_c * chn * (neg_ri * (1.0 + zl / zh)).sqrt());
-            (fm, fh)
-        };
-
-        let cd = (cdn * fm).max(1.0e-12);
-        let ch = (chn * fh).max(1.0e-12);
-        let sqrt_cd = cd.sqrt();
-        let bm = vk / sqrt_cd;
-        let bh = (vk * sqrt_cd) / ch;
-
-        let wu = geleyn_pbl_weight(z_u, zl, zm, bnm, bm, ri);
-        let wt = geleyn_pbl_weight(z_t, zl, zh, bnh, bh, ri);
-
-        // Dry static energy interpolation -> T2m
-        let t2m = max_nan(
-            tsurf + wt * (tl - tsurf + (g / cpd) * zl) - (g / cpd) * z_t,
-            1.0,
-        );
-        let p2m = ps * (-g * z_t / (rd * t2m)).exp();
-        let q_sat_2m = saturation_specific_humidity_impl(t2m, p2m, options.water_only, tc, sc);
-        let q2m = clamp_nan_preserving(qsurf + wt * (ql - qsurf), 0.0, q_sat_2m);
-        let rh2m = clamp_nan_preserving(
-            relative_humidity_from_q_impl(t2m, q2m, p2m, options.water_only, tc, sc),
-            0.0,
-            1.0,
-        );
-
-        let u10m = wu * ul;
-        let v10m = wu * vl;
-        let ff10m = u10m.hypot(v10m);
-
-        (t2m, q2m, rh2m, u10m, v10m, ff10m)
+        eval_achmt_point(
+            t_low[i].to_f64(),
+            q_low[i].to_f64(),
+            u_low[i].to_f64(),
+            v_low[i].to_f64(),
+            ts[i].to_f64(),
+            qs[i].to_f64(),
+            z0m[i].to_f64(),
+            z0h[i].to_f64(),
+            z_low.map_or(options.default_z_low, |s| s[i].to_f64()),
+            p_surf.map_or(options.default_p_surf, |s| s[i].to_f64()),
+            z_t,
+            z_u,
+            options.water_only,
+            env,
+        )
     };
 
     let mut t2m = vec![T::ZERO; n];
