@@ -127,13 +127,16 @@ pub use ocean_cgrid::{
     CGridView, CoastlineMode, CoastlineSlip, E3Slice, NorthFold, StaggerWeighting,
 };
 pub use physical::{
-    clip_physical_field, correct_surface_orography, diagnose_sim_ref_max,
-    diagnose_simulated_reflectivity, diagnose_surface_achmt, foealfa, fphor12_clip,
-    modify_precipitation_field, modify_precipitation_field_batch, relative_humidity_from_q,
-    saturation_specific_humidity, saturation_vapor_pressure, specific_humidity_from_rh,
-    AchmtDiagnostics, AchmtOptions, ClipFieldOptions, Fphor12Mode, OrographyCorrectionOptions,
-    OrographyCorrectionOutput, PhysicalFieldKind, SimRefMaxOptions, SimReflectivityConfig,
-    DEFAULT_SMASK,
+    clip_physical_field, correct_surface_orography, correct_surface_orography_with_constants,
+    diagnose_sim_ref_max, diagnose_simulated_reflectivity, diagnose_surface_achmt,
+    diagnose_surface_achmt_with_constants, foealfa, fphor12_clip, modify_precipitation_field,
+    modify_precipitation_field_batch, relative_humidity_from_q,
+    relative_humidity_from_q_with_constants, saturation_specific_humidity,
+    saturation_specific_humidity_with_constants, saturation_vapor_pressure,
+    specific_humidity_from_rh, specific_humidity_from_rh_with_constants, AchmtDiagnostics,
+    AchmtOptions, ClipFieldOptions, Fphor12Mode, HorizontalSurfaceConstants,
+    OrographyCorrectionOptions, OrographyCorrectionOutput, PhysicalFieldKind, SimRefMaxOptions,
+    SimReflectivityConfig, DEFAULT_SMASK,
 };
 pub use plan::{
     clear_caches, global_horizontal_cache, horizontal_halo_kernel, horizontal_halo_kernel_batch,

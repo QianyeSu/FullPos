@@ -304,7 +304,9 @@ define_convection_constants!(
         ligh_area_exp,
         ligh_flash_energy_j,
         ligh_no_per_j,
-        ligh_no_molar_mass_kg
+        ligh_no_molar_mass_kg,
+        glaciated_rticecu_offset,
+        unglaciated_rticecu_offset
     ],
     bools: [
         lmfpen,

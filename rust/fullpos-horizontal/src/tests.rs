@@ -5625,3 +5625,198 @@ fn masked_across_pole_fallback_selects_true_closest_candidate() {
     .unwrap();
     assert_eq!(out[0], 111.0);
 }
+
+#[test]
+fn horizontal_surface_constants_parity_validation_and_sensitivity() {
+    use crate::{
+        correct_surface_orography, correct_surface_orography_with_constants,
+        diagnose_surface_achmt, diagnose_surface_achmt_with_constants, relative_humidity_from_q,
+        relative_humidity_from_q_with_constants, saturation_specific_humidity,
+        saturation_specific_humidity_with_constants, specific_humidity_from_rh,
+        specific_humidity_from_rh_with_constants, AchmtOptions, HorizontalSurfaceConstants,
+        OrographyCorrectionOptions,
+    };
+    use fullpos_core::ThermodynamicConstants;
+
+    let def_sc = HorizontalSurfaceConstants::default();
+    assert!(def_sc.is_default());
+    assert!(def_sc.validate().is_ok());
+
+    let mut invalid = def_sc;
+    invalid.louis_b = -1.0;
+    assert!(invalid.validate().is_err());
+    invalid = def_sc;
+    invalid.es_triple_point = 0.0;
+    assert!(invalid.validate().is_err());
+    invalid = def_sc;
+    invalid.rtice_offset = -0.1;
+    assert!(invalid.validate().is_err());
+
+    // Exact default parity for scalar humidity helpers
+    let qs_def = saturation_specific_humidity(285.0, 100_000.0, false);
+    let qs_opt = saturation_specific_humidity_with_constants(
+        285.0,
+        100_000.0,
+        false,
+        Some(&ThermodynamicConstants::default()),
+        Some(&def_sc),
+    )
+    .unwrap();
+    assert_eq!(qs_def.to_bits(), qs_opt.to_bits());
+
+    let rh_def = relative_humidity_from_q(285.0, 0.008, 100_000.0, false);
+    let rh_opt = relative_humidity_from_q_with_constants(
+        285.0,
+        0.008,
+        100_000.0,
+        false,
+        None,
+        Some(&def_sc),
+    )
+    .unwrap();
+    assert_eq!(rh_def.to_bits(), rh_opt.to_bits());
+
+    let q_def = specific_humidity_from_rh(285.0, 0.65, 100_000.0, false);
+    let q_opt = specific_humidity_from_rh_with_constants(
+        285.0,
+        0.65,
+        100_000.0,
+        false,
+        None,
+        Some(&def_sc),
+    )
+    .unwrap();
+    assert_eq!(q_def.to_bits(), q_opt.to_bits());
+
+    // Override sensitivity for es_triple_point & r3les
+    let custom_sc = HorizontalSurfaceConstants {
+        es_triple_point: 650.0,
+        r3les: 17.6,
+        louis_b: 7.0,
+        louis_c: 6.0,
+        louis_d: 6.5,
+        von_karman: 0.41,
+        ..def_sc
+    };
+    assert!(!custom_sc.is_default());
+    let qs_cus = saturation_specific_humidity_with_constants(
+        285.0,
+        100_000.0,
+        false,
+        None,
+        Some(&custom_sc),
+    )
+    .unwrap();
+    assert_ne!(qs_cus, qs_def);
+
+    // Bit-exact default parity + override sensitivity for correct_surface_orography
+    let src_o = [1000.0_f64, 5000.0];
+    let tgt_o = [2500.0_f64, 1500.0];
+    let sp = [99_000.0_f64, 95_000.0];
+    let t2m = [288.0_f64, 282.0];
+    let ts = [289.0_f64, 283.0];
+    let q2m = [0.011_f64, 0.009];
+    let rh2m = [0.75_f64, 0.70];
+    let orog_opts = OrographyCorrectionOptions::default();
+    let orog_def = correct_surface_orography(
+        &src_o,
+        &tgt_o,
+        Some(&sp),
+        Some(&t2m),
+        Some(&ts),
+        Some(&q2m),
+        Some(&rh2m),
+        orog_opts,
+    )
+    .unwrap();
+    let orog_opt = correct_surface_orography_with_constants(
+        &src_o,
+        &tgt_o,
+        Some(&sp),
+        Some(&t2m),
+        Some(&ts),
+        Some(&q2m),
+        Some(&rh2m),
+        orog_opts,
+        Some(&ThermodynamicConstants::default()),
+        Some(&def_sc),
+    )
+    .unwrap();
+    assert_eq!(orog_def.sp, orog_opt.sp);
+    assert_eq!(orog_def.q2m, orog_opt.q2m);
+
+    let custom_tc = ThermodynamicConstants {
+        g: 9.81,
+        rd: 287.1,
+        ..ThermodynamicConstants::default()
+    };
+    let orog_cus = correct_surface_orography_with_constants(
+        &src_o,
+        &tgt_o,
+        Some(&sp),
+        Some(&t2m),
+        Some(&ts),
+        Some(&q2m),
+        Some(&rh2m),
+        orog_opts,
+        Some(&custom_tc),
+        Some(&custom_sc),
+    )
+    .unwrap();
+    assert_ne!(orog_cus.sp, orog_def.sp);
+    assert_ne!(orog_cus.q2m, orog_def.q2m);
+
+    // Bit-exact default parity + override sensitivity for diagnose_surface_achmt
+    let achmt_opts = AchmtOptions::default();
+    let achmt_def = diagnose_surface_achmt(
+        &[285.0],
+        &[0.007],
+        &[4.0],
+        &[2.0],
+        &[289.0],
+        &[0.010],
+        &[0.05],
+        &[0.01],
+        Some(&[30.0]),
+        Some(&[100_000.0]),
+        achmt_opts,
+    )
+    .unwrap();
+    let achmt_opt = diagnose_surface_achmt_with_constants(
+        &[285.0],
+        &[0.007],
+        &[4.0],
+        &[2.0],
+        &[289.0],
+        &[0.010],
+        &[0.05],
+        &[0.01],
+        Some(&[30.0]),
+        Some(&[100_000.0]),
+        achmt_opts,
+        None,
+        Some(&def_sc),
+    )
+    .unwrap();
+    assert_eq!(achmt_def.t2m, achmt_opt.t2m);
+    assert_eq!(achmt_def.u10m, achmt_opt.u10m);
+
+    let achmt_cus = diagnose_surface_achmt_with_constants(
+        &[285.0],
+        &[0.007],
+        &[4.0],
+        &[2.0],
+        &[289.0],
+        &[0.010],
+        &[0.05],
+        &[0.01],
+        Some(&[30.0]),
+        Some(&[100_000.0]),
+        achmt_opts,
+        Some(&custom_tc),
+        Some(&custom_sc),
+    )
+    .unwrap();
+    assert_ne!(achmt_cus.t2m, achmt_def.t2m);
+    assert_ne!(achmt_cus.u10m, achmt_def.u10m);
+}

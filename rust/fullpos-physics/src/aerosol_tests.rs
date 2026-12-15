@@ -1178,3 +1178,165 @@ fn test_tactic_cy50r1_fortran_golden_parity() {
         }
     }
 }
+
+#[test]
+fn aerosol_new_constants_validation_and_sensitivity() {
+    let def = AerosolConstants::default();
+    assert_eq!(def.tactic_dust_rvonkar, 0.4);
+    assert_eq!(def.dust_z0s_m, 3.0e-5);
+    assert_eq!(def.lidar_rlidelt, 0.0279);
+    assert_eq!(def.grythe_d_um, GRYTHE_D_UM);
+
+    for bad in [
+        AerosolConstants {
+            tactic_dust_rvonkar: 0.0,
+            ..def
+        },
+        AerosolConstants {
+            dust_z0s_m: 0.0,
+            ..def
+        },
+        AerosolConstants {
+            dust_z0s_m: 0.026_920_619_855_971_058,
+            ..def
+        },
+        AerosolConstants {
+            dust_bin_weights: [-0.1, 0.5, 0.6],
+            ..def
+        },
+        AerosolConstants {
+            grythe_d_um: [0.0, 2.0, 7.0],
+            ..def
+        },
+        AerosolConstants {
+            lidar_wl_532_m: 0.0,
+            ..def
+        },
+        AerosolConstants {
+            lidar_rlidelt: -0.01,
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    // Custom grythe_d_um recomputes mode exponents; DefaultAerosol matches precomputed bits
+    let rc_def = ResolvedAerosolConstants::from_constants(def).unwrap();
+    assert_eq!(rc_def.grythe_mode1_exp, GRYTHE_MODE1_EXP);
+    assert_eq!(rc_def.lidar_wl_532_um, LIDAR_WL_532_UM);
+    assert_eq!(rc_def.lidar_wl_532_cm, LIDAR_WL_532_CM);
+    assert_eq!(rc_def.dust_feff_denom, DUST_FEFF_DENOM);
+    assert_eq!(DefaultAerosol.dust_feff_denom(), DUST_FEFF_DENOM);
+
+    let custom = AerosolConstants {
+        grythe_d_um: [0.5, 3.0, 10.0],
+        dust_bin_weights: [0.1, 0.3, 0.6],
+        tactic_dust_rvonkar: 0.41,
+        dust_z0s_m: 4.0e-5,
+        lidar_wl_532_m: 0.55e-6,
+        lidar_rlidelt: 0.03,
+        ..def
+    };
+    let rc_cus = ResolvedAerosolConstants::from_constants(custom).unwrap();
+    assert_ne!(rc_cus.grythe_mode1_exp, GRYTHE_MODE1_EXP);
+    assert_ne!(rc_cus.lidar_wl_532_um, LIDAR_WL_532_UM);
+    assert_ne!(rc_cus.lidar_wl_532_cm, LIDAR_WL_532_CM);
+    let expected_denom = (0.35 * (0.1 / 4.0e-5_f64).powf(0.8)).ln();
+    assert!((rc_cus.dust_feff_denom - expected_denom).abs() < 1.0e-12);
+    assert_ne!(rc_cus.dust_feff_denom, DUST_FEFF_DENOM);
+
+    // Sea-salt Grythe reacts to grythe_d_um
+    let ss_def = diagnose_sea_salt_emission_batch_with_constants(
+        &[10.0],
+        &[0.0],
+        &[0.0],
+        &[0.0],
+        &[290.0],
+        &[0.8],
+        SeaSaltScheme::Grythe2014,
+        None,
+        None,
+    )
+    .unwrap();
+    let ss_cus = diagnose_sea_salt_emission_batch_with_constants(
+        &[10.0],
+        &[0.0],
+        &[0.0],
+        &[0.0],
+        &[290.0],
+        &[0.8],
+        SeaSaltScheme::Grythe2014,
+        None,
+        Some(&custom),
+    )
+    .unwrap();
+    assert_ne!(ss_cus[0], ss_def[0]);
+
+    // Dust responds to dust_bin_weights & tactic_dust_rvonkar / dust_z0s_m
+    let dd_def = diagnose_dust_emission_potential_batch_with_scheme(
+        &[0.6],
+        &[8.0],
+        &[1.0],
+        &[0.3],
+        &[0.05],
+        &[0.0],
+        &[1.0e-3],
+        &[1.2],
+        Some(&[0.5]),
+        Some(&[1.0]),
+        DustEmissionScheme::Tactic,
+        None,
+        None,
+    )
+    .unwrap();
+    let dd_cus = diagnose_dust_emission_potential_batch_with_scheme(
+        &[0.6],
+        &[8.0],
+        &[1.0],
+        &[0.3],
+        &[0.05],
+        &[0.0],
+        &[1.0e-3],
+        &[1.2],
+        Some(&[0.5]),
+        Some(&[1.0]),
+        DustEmissionScheme::Tactic,
+        None,
+        Some(&custom),
+    )
+    .unwrap();
+    assert_ne!(dd_cus[0], dd_def[0]);
+
+    // Lidar responds to lidar_wl_532_m & lidar_rlidelt
+    let sp_cols = make_uniform_species(1, 1.0e-7);
+    let sp_slices = as_species_slices(&sp_cols);
+    let lid_def = diagnose_aerosol_lidar_532nm_batch_with_constants(
+        &[90_000.0],
+        &[5_000.0],
+        &[500.0],
+        &[285.0],
+        sp_slices,
+        &[0.5],
+        1,
+        1,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    let lid_cus = diagnose_aerosol_lidar_532nm_batch_with_constants(
+        &[90_000.0],
+        &[5_000.0],
+        &[500.0],
+        &[285.0],
+        sp_slices,
+        &[0.5],
+        1,
+        1,
+        true,
+        None,
+        Some(&custom),
+    )
+    .unwrap();
+    assert_ne!(lid_cus.backscatter_mol[0], lid_def.backscatter_mol[0]);
+}

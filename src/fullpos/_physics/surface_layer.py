@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
+from .._vertical.config import (
+    _ConfigMixin,
+    _check_bool,
+    _check_int,
+    _check_nonneg,
+    _check_pos,
+    _coerce_config_obj,
+    resolve_config_fields,
+)
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -31,8 +41,17 @@ if TYPE_CHECKING:
 SurfaceLayerConstantsLike = Union["SurfaceLayerConstants", Mapping[str, float], None]
 
 __all__ = [
+    "MoninObukhovFluxConfig",
+    "MoninObukhovFluxConfigLike",
+    "MoninObukhovProfileConfig",
+    "MoninObukhovProfileConfigLike",
+    "OceanSkinConfig",
+    "OceanSkinConfigLike",
     "SurfaceLayerConstants",
     "SurfaceLayerConstantsLike",
+    "coerce_monin_obukhov_flux_config",
+    "coerce_monin_obukhov_profile_config",
+    "coerce_ocean_skin_config",
     "coerce_surface_constants",
     "diagnose_monin_obukhov_from_fluxes",
     "diagnose_monin_obukhov_from_profile",
@@ -66,6 +85,101 @@ _FLUX_SIGN_ALIASES: dict[str, str] = {
     "upward_positive": "upward_positive",
     "upward": "upward_positive",
 }
+
+
+def _normalize_flux_sign(flux_sign: str) -> str:
+    if not isinstance(flux_sign, str):
+        raise TypeError(f"flux_sign must be str, got {type(flux_sign).__name__!r}")
+    key = flux_sign.strip().lower().replace("-", "_")
+    resolved = _FLUX_SIGN_ALIASES.get(key)
+    if resolved is None:
+        raise ValueError(
+            f"unknown flux_sign {flux_sign!r}; expected 'ecmwf_downward' or 'upward_positive'"
+        )
+    return resolved
+
+
+@dataclass(frozen=True, slots=True)
+class MoninObukhovFluxConfig(_ConfigMixin):
+    """Configuration for flux-based Monin-Obukhov similarity diagnosis (``VUPDZ0`` Step 4)."""
+
+    flux_sign: str = "ecmwf_downward"
+    accum_seconds: float = 1.0
+    pbl_height_m: float = 1000.0
+    include_wstar_gustiness: bool = True
+    charnock: float = 0.018
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "flux_sign", _normalize_flux_sign(self.flux_sign))
+        _check_pos(self.accum_seconds, "MoninObukhovFluxConfig.accum_seconds")
+        _check_nonneg(self.pbl_height_m, "MoninObukhovFluxConfig.pbl_height_m")
+        _check_bool(self.include_wstar_gustiness, "MoninObukhovFluxConfig.include_wstar_gustiness")
+        _check_nonneg(self.charnock, "MoninObukhovFluxConfig.charnock")
+
+
+@dataclass(frozen=True, slots=True)
+class MoninObukhovProfileConfig(_ConfigMixin):
+    """Configuration for iterative profile-based Monin-Obukhov solver (``VEXCS``)."""
+
+    kitt: int = 3
+    pbl_height_m: float = 1000.0
+
+    def __post_init__(self) -> None:
+        _check_int(self.kitt, "MoninObukhovProfileConfig.kitt", min_val=1)
+        _check_nonneg(self.pbl_height_m, "MoninObukhovProfileConfig.pbl_height_m")
+
+
+@dataclass(frozen=True, slots=True)
+class OceanSkinConfig(_ConfigMixin):
+    """Configuration for CY49R1 ``VOSKIN`` ocean cool-skin and warm-layer skin temperature."""
+
+    dt_seconds: float = 900.0
+    cool_skin: bool = True
+    warm_layer: bool = True
+    langmuir: bool = True
+
+    def __post_init__(self) -> None:
+        _check_nonneg(self.dt_seconds, "OceanSkinConfig.dt_seconds")
+        _check_bool(self.cool_skin, "OceanSkinConfig.cool_skin")
+        _check_bool(self.warm_layer, "OceanSkinConfig.warm_layer")
+        _check_bool(self.langmuir, "OceanSkinConfig.langmuir")
+
+
+MoninObukhovFluxConfigLike = Union[MoninObukhovFluxConfig, Mapping[str, Any], str, None]
+MoninObukhovProfileConfigLike = Union[MoninObukhovProfileConfig, Mapping[str, Any], str, None]
+OceanSkinConfigLike = Union[OceanSkinConfig, Mapping[str, Any], str, None]
+
+_DEFAULT_MO_FLUX_CONFIG = MoninObukhovFluxConfig()
+_DEFAULT_MO_PROFILE_CONFIG = MoninObukhovProfileConfig()
+_DEFAULT_OCEAN_SKIN_CONFIG = OceanSkinConfig()
+
+
+def coerce_monin_obukhov_flux_config(
+    config: MoninObukhovFluxConfigLike,
+) -> MoninObukhovFluxConfig | None:
+    """Normalize ``config`` into :class:`MoninObukhovFluxConfig` or ``None``."""
+    return _coerce_config_obj(  # type: ignore[type-var]
+        config, MoninObukhovFluxConfig, _DEFAULT_MO_FLUX_CONFIG, name="config"
+    )
+
+
+def coerce_monin_obukhov_profile_config(
+    config: MoninObukhovProfileConfigLike,
+) -> MoninObukhovProfileConfig | None:
+    """Normalize ``config`` into :class:`MoninObukhovProfileConfig` or ``None``."""
+    return _coerce_config_obj(  # type: ignore[type-var]
+        config, MoninObukhovProfileConfig, _DEFAULT_MO_PROFILE_CONFIG, name="config"
+    )
+
+
+def coerce_ocean_skin_config(
+    config: OceanSkinConfigLike,
+) -> OceanSkinConfig | None:
+    """Normalize ``config`` into :class:`OceanSkinConfig` or ``None``."""
+    return _coerce_config_obj(  # type: ignore[type-var]
+        config, OceanSkinConfig, _DEFAULT_OCEAN_SKIN_CONFIG, name="config"
+    )
+
 
 _MO_FLUX_FIELDS: tuple[str, ...] = (
     "u_star",
@@ -148,18 +262,6 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
 }
 
 
-def _normalize_flux_sign(flux_sign: str) -> str:
-    if not isinstance(flux_sign, str):
-        raise TypeError(f"flux_sign must be str, got {type(flux_sign).__name__!r}")
-    key = flux_sign.strip().lower().replace("-", "_")
-    resolved = _FLUX_SIGN_ALIASES.get(key)
-    if resolved is None:
-        raise ValueError(
-            f"unknown flux_sign {flux_sign!r}; expected 'ecmwf_downward' or 'upward_positive'"
-        )
-    return resolved
-
-
 def _normalize_positive_int(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
         raise TypeError(f"{name} must be a positive integer, got {type(value).__name__!r}")
@@ -224,17 +326,34 @@ def diagnose_monin_obukhov_from_fluxes(
     pbl_height_m: float = 1000.0,
     include_wstar_gustiness: bool = True,
     charnock: float = 0.018,
+    config: MoninObukhovFluxConfigLike = None,
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
 ) -> Any:
     """Diagnose Monin-Obukhov scales and sea roughness from surface turbulent fluxes (``VUPDZ0``)."""
-    eff_sign = _normalize_flux_sign(flux_sign)
-    eff_accum = float(accum_seconds)
-    eff_pbl = float(pbl_height_m)
-    eff_gust = bool(include_wstar_gustiness)
-    eff_charnock = float(charnock)
+    cfg = coerce_monin_obukhov_flux_config(config)
+    vals = resolve_config_fields(
+        cfg,
+        (
+            ("flux_sign", _normalize_flux_sign(flux_sign), "ecmwf_downward", "flux_sign"),
+            ("accum_seconds", float(accum_seconds), 1.0, "accum_seconds"),
+            ("pbl_height_m", float(pbl_height_m), 1000.0, "pbl_height_m"),
+            (
+                "include_wstar_gustiness",
+                bool(include_wstar_gustiness),
+                True,
+                "include_wstar_gustiness",
+            ),
+            ("charnock", float(charnock), 0.018, "charnock"),
+        ),
+    )
+    eff_sign = vals["flux_sign"]
+    eff_accum = float(vals["accum_seconds"])
+    eff_pbl = float(vals["pbl_height_m"])
+    eff_gust = bool(vals["include_wstar_gustiness"])
+    eff_charnock = float(vals["charnock"])
     resolved_constants = coerce_constants(constants)
     resolved_surface = coerce_surface_constants(surface_constants)
     native_fn = load_native_fn("physics_monin_obukhov_from_fluxes")
@@ -286,14 +405,23 @@ def diagnose_monin_obukhov_from_profile(
     init_zdl: Any = None,
     kitt: int = 3,
     pbl_height_m: float = 1000.0,
+    config: MoninObukhovProfileConfigLike = None,
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
 ) -> Any:
     """Diagnose Monin-Obukhov stability and surface exchange coefficients via OpenIFS ``VEXCS``."""
-    eff_kitt = _normalize_positive_int(kitt, "kitt")
-    eff_pbl = float(pbl_height_m)
+    cfg = coerce_monin_obukhov_profile_config(config)
+    vals = resolve_config_fields(
+        cfg,
+        (
+            ("kitt", _normalize_positive_int(kitt, "kitt"), 3, "kitt"),
+            ("pbl_height_m", float(pbl_height_m), 1000.0, "pbl_height_m"),
+        ),
+    )
+    eff_kitt = int(vals["kitt"])
+    eff_pbl = float(vals["pbl_height_m"])
     resolved_constants = coerce_constants(constants)
     resolved_surface = coerce_surface_constants(surface_constants)
     native_fn = load_native_fn("physics_monin_obukhov_from_profile")
@@ -492,16 +620,27 @@ def diagnose_ocean_skin_temperature(
     cool_skin: bool = True,
     warm_layer: bool = True,
     langmuir: bool = True,
+    config: OceanSkinConfigLike = None,
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
 ) -> Any:
     """Compute OpenIFS CY49R1 ocean cool-skin and warm-layer skin temperature via ``VOSKIN``."""
-    eff_dt = float(dt_seconds)
-    eff_cool = bool(cool_skin)
-    eff_warm = bool(warm_layer)
-    eff_lang = bool(langmuir)
+    cfg = coerce_ocean_skin_config(config)
+    vals = resolve_config_fields(
+        cfg,
+        (
+            ("dt_seconds", float(dt_seconds), 900.0, "dt_seconds"),
+            ("cool_skin", bool(cool_skin), True, "cool_skin"),
+            ("warm_layer", bool(warm_layer), True, "warm_layer"),
+            ("langmuir", bool(langmuir), True, "langmuir"),
+        ),
+    )
+    eff_dt = float(vals["dt_seconds"])
+    eff_cool = bool(vals["cool_skin"])
+    eff_warm = bool(vals["warm_layer"])
+    eff_lang = bool(vals["langmuir"])
     resolved_constants = coerce_constants(constants)
     resolved_surface = coerce_surface_constants(surface_constants)
     native_fn = load_native_fn("physics_ocean_skin_temperature")

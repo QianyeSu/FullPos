@@ -119,6 +119,8 @@ pub struct MoistThermoConstants {
     pub r4les: f64,
     /// Tetens temperature offset over ice [K] (`YOETHF::R4IES`).
     pub r4ies: f64,
+    /// Triple-point saturation vapor pressure [Pa] (`YOETHF`, `611.21`).
+    pub es_triple_point: f64,
     /// Cloud mixed-phase temperature span `RTWAT - RTICE` [K] (`23.0`).
     pub rtice_offset: f64,
     /// Convective mixed-phase temperature span `RTWAT - RTICECU` [K] (`23.0`).
@@ -139,6 +141,7 @@ impl Default for MoistThermoConstants {
             r3ies: R3IES,
             r4les: R4LES,
             r4ies: R4IES,
+            es_triple_point: ES_TRIPLE_POINT,
             rtice_offset: DEFAULT_RTICE_OFFSET,
             rticecu_offset: DEFAULT_RTICE_OFFSET,
             zqmax: ZQMAX,
@@ -154,6 +157,7 @@ impl MoistThermoConstants {
         for (name, val) in [
             ("r3les", self.r3les),
             ("r3ies", self.r3ies),
+            ("es_triple_point", self.es_triple_point),
             ("rtice_offset", self.rtice_offset),
             ("rticecu_offset", self.rticecu_offset),
             ("rlpal1", self.rlpal1),
@@ -188,6 +192,7 @@ impl MoistThermoConstants {
             && self.r3ies == R3IES
             && self.r4les == R4LES
             && self.r4ies == R4IES
+            && self.es_triple_point == ES_TRIPLE_POINT
             && self.rtice_offset == DEFAULT_RTICE_OFFSET
             && self.rticecu_offset == DEFAULT_RTICE_OFFSET
             && self.zqmax == ZQMAX
@@ -287,6 +292,7 @@ pub(crate) trait MoistConstSource: Copy + Sync {
     fn r3ies(self) -> f64;
     fn r4les(self) -> f64;
     fn r4ies(self) -> f64;
+    fn es_triple_point(self) -> f64;
     fn rtice_offset(self) -> f64;
     fn rticecu_offset(self) -> f64;
     fn inv_rtice_span(self) -> f64;
@@ -315,6 +321,10 @@ impl MoistConstSource for DefaultMoist {
     #[inline(always)]
     fn r4ies(self) -> f64 {
         R4IES
+    }
+    #[inline(always)]
+    fn es_triple_point(self) -> f64 {
+        ES_TRIPLE_POINT
     }
     #[inline(always)]
     fn rtice_offset(self) -> f64 {
@@ -380,6 +390,10 @@ impl MoistConstSource for CustomMoist {
     #[inline(always)]
     fn r4ies(self) -> f64 {
         self.m.r4ies
+    }
+    #[inline(always)]
+    fn es_triple_point(self) -> f64 {
+        self.m.es_triple_point
     }
     #[inline(always)]
     fn rtice_offset(self) -> f64 {
@@ -557,6 +571,16 @@ pub(crate) fn foeldcpm_from_alpha<C: MoistThermoSource>(alpha: f64, tc: C) -> f6
 }
 
 #[inline(always)]
+fn eff_r2es<C: ThermoConstSource, M: MoistConstSource>(tc: C, mc: M) -> f64 {
+    let es0 = mc.es_triple_point();
+    if es0 == ES_TRIPLE_POINT {
+        tc.r2es()
+    } else {
+        es0 * tc.rd() / tc.rv()
+    }
+}
+
+#[inline(always)]
 pub(crate) fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
     t_safe: f64,
     alpha: f64,
@@ -564,16 +588,17 @@ pub(crate) fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
     mc: M,
 ) -> f64 {
     let t_ref = tc.t_ref();
+    let r2es = eff_r2es(tc, mc);
     let dl = t_safe - mc.r4les();
     let di = t_safe - mc.r4ies();
     if alpha >= 1.0 {
-        tc.r2es() * fast_exp_f64(mc.r3les() * (t_safe - t_ref) / dl)
+        r2es * fast_exp_f64(mc.r3les() * (t_safe - t_ref) / dl)
     } else if alpha <= 0.0 {
-        tc.r2es() * fast_exp_f64(mc.r3ies() * (t_safe - t_ref) / di)
+        r2es * fast_exp_f64(mc.r3ies() * (t_safe - t_ref) / di)
     } else {
         let ew = fast_exp_f64(mc.r3les() * (t_safe - t_ref) / dl);
         let ei = fast_exp_f64(mc.r3ies() * (t_safe - t_ref) / di);
-        tc.r2es() * (alpha * ew + (1.0 - alpha) * ei)
+        r2es * (alpha * ew + (1.0 - alpha) * ei)
     }
 }
 
@@ -801,6 +826,10 @@ impl MoistConstSource for ConvMoist {
         R4IES
     }
     #[inline(always)]
+    fn es_triple_point(self) -> f64 {
+        ES_TRIPLE_POINT
+    }
+    #[inline(always)]
     fn rtice_offset(self) -> f64 {
         DEFAULT_RTICE_OFFSET
     }
@@ -927,19 +956,20 @@ fn saturation_state_with_tc<C: MoistThermoSource, M: MoistConstSource>(
     let dl = t_safe - mc.r4les();
     let di = t_safe - mc.r4ies();
     let (r5les, r5ies, _, _) = r5_coeffs(tc, mc);
+    let r2es = eff_r2es(tc, mc);
     let (zew, dzew_dt) = if alpha >= 1.0 {
         let ew = fast_exp_f64(mc.r3les() * (t_safe - t_ref) / dl);
-        let zew = tc.r2es() * ew;
+        let zew = r2es * ew;
         (zew, zew * r5les / (dl * dl))
     } else if alpha <= 0.0 {
         let ei = fast_exp_f64(mc.r3ies() * (t_safe - t_ref) / di);
-        let zew = tc.r2es() * ei;
+        let zew = r2es * ei;
         (zew, zew * r5ies / (di * di))
     } else {
         let ew = fast_exp_f64(mc.r3les() * (t_safe - t_ref) / dl);
         let ei = fast_exp_f64(mc.r3ies() * (t_safe - t_ref) / di);
-        let zew = tc.r2es() * (alpha * ew + (1.0 - alpha) * ei);
-        let dzew_dt = tc.r2es()
+        let zew = r2es * (alpha * ew + (1.0 - alpha) * ei);
+        let dzew_dt = r2es
             * (dalpha_dt * (ew - ei)
                 + alpha * ew * r5les / (dl * dl)
                 + (1.0 - alpha) * ei * r5ies / (di * di));
@@ -2081,5 +2111,26 @@ mod tests {
         )
         .unwrap();
         assert!((clip_b[0] - clip_pt).abs() < 1.0e-15);
+
+        let bad_es = MoistThermoConstants {
+            es_triple_point: 0.0,
+            ..MoistThermoConstants::default()
+        };
+        assert!(bad_es.validate().is_err());
+        let es_cus = MoistThermoConstants {
+            es_triple_point: 700.0,
+            ..MoistThermoConstants::default()
+        };
+        let qs_def =
+            satur_point_with_moist_constants(p, 285.0, SaturFlag::Cloud, false, None, None);
+        let qs_es = satur_point_with_moist_constants(
+            p,
+            285.0,
+            SaturFlag::Cloud,
+            false,
+            None,
+            Some(&es_cus),
+        );
+        assert_ne!(qs_es, qs_def);
     }
 }

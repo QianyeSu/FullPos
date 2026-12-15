@@ -30,18 +30,12 @@ pub const SPECTRAL_BINS_SIMPLIFIED: usize = 20;
 
 /// Exact CY49R1 radians-to-degrees factor (`ZRADTODEG = 57.29577951_JPRB`).
 const ZRADTODEG: f64 = 57.295_779_51;
-/// Maximum intrinsic wave speed `ZCIMAX` [m s-1].
-const ZCIMAX: f64 = 100.0;
 /// Operational minimum intrinsic wave speed `ZCIMIN` [m s-1] (`GWDRAG_WMS`).
 const ZCIMIN_OPERATIONAL: f64 = 0.50;
 /// Simplified minimum intrinsic wave speed `ZCIMIN` [m s-1] (`GWDRAG_WMSS`).
 const ZCIMIN_SIMPLIFIED: f64 = 0.25;
 /// Default coordinate stretch half-width `ZGAM`.
 const DEFAULT_ZGAM: f64 = 0.25;
-/// Inverse grid-resolution lower taper threshold `1 / 29 km` [m-1].
-const ZDXA: f64 = 1.0 / 29.0e3;
-/// Inverse grid-resolution upper taper threshold `1 / 3.5 km` [m-1].
-const ZDXB: f64 = 1.0 / 3.5e3;
 
 const ICAO_ZZ: [f64; 9] = [
     0.0, RZTROP, RZSTRA, RZSTR2, RZSTPO, RZMESO, RZMES2, RZMEPO, RZABOV,
@@ -149,12 +143,12 @@ fn build_spectral_tables<
     gc: G,
 ) -> SpectralGridTables<INCDIM> {
     let zcimin = if IS_SIMPLIFIED {
-        ZCIMIN_SIMPLIFIED
+        gc.zcimin_simplified()
     } else {
-        ZCIMIN_OPERATIONAL
+        gc.zcimin_operational()
     };
     let zxmax = 1.0 / zcimin;
-    let zxmin = 1.0 / ZCIMAX;
+    let zxmin = 1.0 / gc.zcimax();
     let zxran = zxmax - zxmin;
     let zdx = zxran / ((INCDIM - 1) as f64);
     let zgam = if !IS_SIMPLIFIED && gc.lgacalc() {
@@ -378,8 +372,10 @@ fn run_wms_launch_level<
     );
 
     let ra_eff = RA * gc.rplrg();
+    let zdxa = gc.zdxa();
+    let zdxb = gc.zdxb();
     let zdx = (2.0 * ra_eff * (RPI * gaw_j).sqrt()).max(100.0);
-    let zdxs = 1.0 - (1.0_f64).min((((1.0 / zdx).max(ZDXA) - ZDXA) / (ZDXB - ZDXA)).atan());
+    let zdxs = 1.0 - (1.0_f64).min((((1.0 / zdx).max(zdxa) - zdxa) / (zdxb - zdxa)).atan());
     let mut zfluxlaun = zfluxglob * zdxs;
 
     if gc.lozpr() {

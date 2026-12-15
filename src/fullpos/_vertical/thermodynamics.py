@@ -41,9 +41,13 @@ from .column_integral import (
 )
 from .config import (
     CapeBounds,
+    CapeConfig,
+    CapeConfigLike,
     TropopauseConfig,
     coerce_cape_bounds,
+    coerce_cape_config,
     coerce_tropopause_config,
+    resolve_config_fields,
 )
 from .constants import (
     ThermodynamicConstantsLike,
@@ -1166,6 +1170,7 @@ def diagnose_cape_cin(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     bounds: CapeBounds | Mapping[str, Any] | str | None = None,
+    config: CapeConfigLike = None,
 ) -> xr.Dataset:
     """Diagnose CAPE, CIN, LCL, LFC, and EL via OpenIFS CY49R1 ``FPCICA`` / ``FPCINCAPE``.
 
@@ -1177,6 +1182,7 @@ def diagnose_cape_cin(
     - ``"cls"`` (``KCAPETYPE=3``) / ``"most_unstable_cls"`` (``KCAPETYPE=5``): using screen-level ``t_cls, p_cls, rh_cls``
     """
     tc = coerce_constants(constants)
+    cfg = coerce_cape_config(config)
     if bounds is None or (isinstance(bounds, str) and bounds.strip().lower() == "auto"):
         bounds_dict = None
     else:
@@ -1186,7 +1192,33 @@ def diagnose_cape_cin(
         raise TypeError("temperature must be an xarray.DataArray")
     _validate_matching_field(specific_humidity, temperature, name="specific_humidity", ref_label="temperature")
 
-    if cape_type is None:
+    if cfg is not None:
+        if cape_type is not None and int(cape_type) != cfg.cape_type:
+            raise ValueError(
+                f"conflicting values passed for config.cape_type ({cfg.cape_type!r}) and cape_type ({cape_type!r})"
+            )
+        if parcel != "most_unstable":
+            key = parcel.strip().lower()
+            if key not in _PARCEL_MODES:
+                raise ValueError(
+                    f"unsupported parcel {parcel!r}; expected one of {sorted(_PARCEL_MODES)}"
+                )
+            p_type, p_ldmul = _PARCEL_MODES[key]
+            if p_type != cfg.cape_type:
+                raise ValueError(
+                    f"conflicting values passed for config.cape_type ({cfg.cape_type!r}) and parcel ({parcel!r})"
+                )
+            if ldmul is None and cfg.cape_type in (2, 6) and p_ldmul != cfg.ldmul:
+                raise ValueError(
+                    f"conflicting values passed for config.ldmul ({cfg.ldmul!r}) and parcel ({parcel!r})"
+                )
+        if ldmul is not None and bool(ldmul) != cfg.ldmul:
+            raise ValueError(
+                f"conflicting values passed for config.ldmul ({cfg.ldmul!r}) and ldmul ({ldmul!r})"
+            )
+        resolved_type = cfg.cape_type
+        resolved_ldmul = cfg.ldmul
+    elif cape_type is None:
         key = parcel.strip().lower()
         if key not in _PARCEL_MODES:
             raise ValueError(
@@ -1197,6 +1229,34 @@ def diagnose_cape_cin(
     else:
         resolved_type = int(cape_type)
         resolved_ldmul = True if ldmul is None else bool(ldmul)
+
+    cfg_vals = resolve_config_fields(
+        cfg,
+        (
+            ("entrainment", float(entrainment), 0.0, "pentra"),
+            ("mixed_layer_depth", float(mixed_layer_depth), 5000.0, "pmldep"),
+            ("ncapeiter", int(ncapeiter), 5, "ncapeiter"),
+            ("ntcvim", int(ntcvim), 1, "ntcvim"),
+            ("gcapepsd", float(gcapepsd), 0.65, "gcapepsd"),
+            ("ncapepsd", ncapepsd, None, "ncapepsd"),
+            ("ladae", bool(ladae), False, "ladae"),
+            ("gcapemin", float(gcapemin), 1.0, "gcapemin"),
+            ("gcinmax", float(gcinmax), 0.0, "gcinmax"),
+            ("gmiscinv", float(gmiscinv), 0.0, "gmiscinv"),
+            ("lneige", bool(lneige), True, "lneige"),
+        ),
+    )
+    eff_entrainment = float(cfg_vals["entrainment"])
+    eff_pmldep = float(cfg_vals["mixed_layer_depth"])
+    eff_ncapeiter = int(cfg_vals["ncapeiter"])
+    eff_ntcvim = int(cfg_vals["ntcvim"])
+    eff_gcapepsd = float(cfg_vals["gcapepsd"])
+    eff_ncapepsd = cfg_vals["ncapepsd"]
+    eff_ladae = bool(cfg_vals["ladae"])
+    eff_gcapemin = float(cfg_vals["gcapemin"])
+    eff_gcinmax = float(cfg_vals["gcinmax"])
+    eff_gmiscinv = float(cfg_vals["gmiscinv"])
+    eff_lneige = bool(cfg_vals["lneige"])
 
     coord_mode, vert_dim, p_resolved, ak, bk, ps = _resolve_vertical_axis_and_pressure(
         temperature,
@@ -1238,15 +1298,18 @@ def diagnose_cape_cin(
             coord_mode == "hybrid"
             and resolved_type == 1
             and not has_cls
-            and float(entrainment) == 0.0
+            and eff_entrainment == 0.0
+            and eff_pmldep == 5000.0
+            and eff_gcapepsd == 0.65
+            and eff_ncapepsd is None
             and bounds_dict is None
-            and int(ncapeiter) == 5
-            and int(ntcvim) == 1
-            and float(gcapemin) == 1.0
-            and float(gcinmax) == 0.0
-            and float(gmiscinv) == 0.0
-            and bool(lneige)
-            and not bool(ladae)
+            and eff_ncapeiter == 5
+            and eff_ntcvim == 1
+            and eff_gcapemin == 1.0
+            and eff_gcinmax == 0.0
+            and eff_gmiscinv == 0.0
+            and eff_lneige
+            and not eff_ladae
             and should_stream
         )
         if not use_streaming_acc:
@@ -1328,17 +1391,17 @@ def diagnose_cape_cin(
                 ps_arg,
                 resolved_type,
                 resolved_ldmul,
-                float(entrainment),
-                float(mixed_layer_depth),
-                int(ncapeiter),
-                int(ntcvim),
-                float(gcapepsd),
-                ncapepsd,
-                bool(ladae),
-                float(gcapemin),
-                float(gcinmax),
-                float(gmiscinv),
-                bool(lneige),
+                eff_entrainment,
+                eff_pmldep,
+                eff_ncapeiter,
+                eff_ntcvim,
+                eff_gcapepsd,
+                eff_ncapepsd,
+                eff_ladae,
+                eff_gcapemin,
+                eff_gcinmax,
+                eff_gmiscinv,
+                eff_lneige,
                 tc_flat,
                 pc_flat,
                 rc_flat,

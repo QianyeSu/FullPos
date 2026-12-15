@@ -60,6 +60,39 @@ from .metadata import (
 if TYPE_CHECKING:
     import xarray as xr
 
+    from ._physics.moist_thermo import MoistThermoConstantsLike
+    from ._physics.surface_layer import SurfaceLayerConstantsLike
+    from ._vertical.constants import ThermodynamicConstantsLike
+
+
+def _resolve_surface_physics_constants(
+    constants: ThermodynamicConstantsLike,
+    surface_constants: SurfaceLayerConstantsLike,
+    moist_constants: MoistThermoConstantsLike,
+    base_op: str,
+) -> tuple[Any, Any, Any, str | None]:
+    if constants is None and surface_constants is None and moist_constants is None:
+        return None, None, None, None
+    from ._physics.moist_thermo import _append_domain_history, coerce_moist_constants
+    from ._physics.surface_layer import coerce_surface_constants
+    from ._vertical.constants import coerce_constants, format_history_with_constants
+
+    resolved_tc = coerce_constants(constants)
+    resolved_sc = coerce_surface_constants(surface_constants)
+    resolved_mc = coerce_moist_constants(moist_constants)
+    if resolved_tc is None and resolved_sc is None and resolved_mc is None:
+        return None, None, None, None
+    entry = format_history_with_constants(f"fullpos {base_op}", resolved_tc)
+    entry = _append_domain_history(entry, "surface_constants", resolved_sc)
+    entry = _append_domain_history(entry, "moist_constants", resolved_mc)
+    return resolved_tc, resolved_sc, resolved_mc, entry
+
+
+def _attach_history_if_da(obj: Any, hist_entry: str | None) -> Any:
+    if hist_entry is not None and is_dataarray(obj):
+        obj.attrs = append_history(obj.attrs, hist_entry)
+    return obj
+
 
 def _ensure_surface_grid(grid: str | GaussianGrid | RegularLatLonGrid) -> GaussianGrid | RegularLatLonGrid:
     if isinstance(grid, (GaussianGrid, RegularLatLonGrid)):
@@ -1067,6 +1100,9 @@ def correct_surface_orography(
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
+    constants: ThermodynamicConstantsLike = None,
+    surface_constants: SurfaceLayerConstantsLike = None,
+    moist_constants: MoistThermoConstantsLike = None,
 ):
     """Apply OpenIFS CY49R1 surface/screen-level orography-difference corrections.
 
@@ -1078,6 +1114,13 @@ def correct_surface_orography(
     in a ``dict``; exact identity when ``target_orography == source_orography``).
     """
     from .interpolation.kernels import correct_surface_orography_kernel
+
+    resolved_tc, resolved_sc, resolved_mc, hist_entry = _resolve_surface_physics_constants(
+        constants,
+        surface_constants,
+        moist_constants,
+        "correct_surface_orography",
+    )
 
     opt_inputs = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
     active_keys = [k for k, v in opt_inputs.items() if v is not None]
@@ -1112,6 +1155,9 @@ def correct_surface_orography(
                 water_only=water_only,
                 clip_humidity=clip_humidity,
                 rh_percent=rh_percent,
+                constants=resolved_tc,
+                surface_constants=resolved_sc,
+                moist_constants=resolved_mc,
                 **kw,
             )
             return np.stack([res[k] for k in active_keys], axis=0)
@@ -1125,13 +1171,16 @@ def correct_surface_orography(
             out_keys_len=len(active_keys),
         )
         return {
-            k: _wrap_surface_output(
-                stacked[i],
-                templates.get(k),
-                ref_da=ref_da,
-                ref_dims=ref_dims,
-                broadcast_shape=broadcast_shape,
-                name=k,
+            k: _attach_history_if_da(
+                _wrap_surface_output(
+                    stacked[i],
+                    templates.get(k),
+                    ref_da=ref_da,
+                    ref_dims=ref_dims,
+                    broadcast_shape=broadcast_shape,
+                    name=k,
+                ),
+                hist_entry,
             )
             for i, k in enumerate(active_keys)
         }
@@ -1146,6 +1195,9 @@ def correct_surface_orography(
             water_only=water_only,
             clip_humidity=clip_humidity,
             rh_percent=rh_percent,
+            constants=resolved_tc,
+            surface_constants=resolved_sc,
+            moist_constants=resolved_mc,
             **kw_s,
         )
 
@@ -1161,13 +1213,16 @@ def correct_surface_orography(
         policy=policy,
     )
     return {
-        k: _wrap_surface_output(
-            v,
-            templates.get(k),
-            ref_da=ref_da,
-            ref_dims=ref_dims,
-            broadcast_shape=broadcast_shape,
-            name=k,
+        k: _attach_history_if_da(
+            _wrap_surface_output(
+                v,
+                templates.get(k),
+                ref_da=ref_da,
+                ref_dims=ref_dims,
+                broadcast_shape=broadcast_shape,
+                name=k,
+            ),
+            hist_entry,
         )
         for k, v in raw.items()
     }
@@ -1316,6 +1371,9 @@ def diagnose_surface_achmt(
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
+    constants: ThermodynamicConstantsLike = None,
+    surface_constants: SurfaceLayerConstantsLike = None,
+    moist_constants: MoistThermoConstantsLike = None,
 ):
     """Diagnose screen-level 2 m (``t2m``, ``q2m``, ``rh2m``) and 10 m (``u10m``, ``v10m``,
     ``wind_speed_10m``) fields via OpenIFS ``FPACHMT`` Monin–Obukhov surface-layer similarity.
@@ -1324,6 +1382,13 @@ def diagnose_surface_achmt(
     ``xarray.Dataset`` when ``t_low`` is an ``xarray.DataArray``).
     """
     from .interpolation.kernels import diagnose_surface_achmt_kernel
+
+    resolved_tc, resolved_sc, resolved_mc, hist_entry = _resolve_surface_physics_constants(
+        constants,
+        surface_constants,
+        moist_constants,
+        "diagnose_surface_achmt",
+    )
 
     ref_dims = tuple(str(d) for d in t_low.dims) if is_dataarray(t_low) else None
     inputs = [
@@ -1356,6 +1421,9 @@ def diagnose_surface_achmt(
                 default_z_low=default_z_low,
                 default_p_surf=default_p_surf,
                 water_only=water_only,
+                constants=resolved_tc,
+                surface_constants=resolved_sc,
+                moist_constants=resolved_mc,
             )
             return np.stack([res[k] for k in out_names], axis=0)
 
@@ -1388,6 +1456,9 @@ def diagnose_surface_achmt(
                 default_z_low=default_z_low,
                 default_p_surf=default_p_surf,
                 water_only=water_only,
+                constants=resolved_tc,
+                surface_constants=resolved_sc,
+                moist_constants=resolved_mc,
             )
 
         raw = _run_dict_slabbed(
@@ -1404,11 +1475,13 @@ def diagnose_surface_achmt(
 
     if is_dataarray(t_low):
         xr = import_xarray()
+        ds_attrs = append_history({}, hist_entry) if hist_entry is not None else None
         return xr.Dataset(
             {
                 name: xr.DataArray(arr, dims=t_low.dims, coords=t_low.coords, name=name)
                 for name, arr in raw.items()
-            }
+            },
+            attrs=ds_attrs,
         )
     return raw
 

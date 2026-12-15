@@ -52,13 +52,23 @@ def _coerce_domain_constants(value: Any, native_cls_name: str, label: str) -> An
     )
 
 
+def _format_override_value(val: Any) -> str:
+    if isinstance(val, (tuple, list)):
+        return "(" + ", ".join(f"{float(x):.12g}" for x in val) + ")"
+    if isinstance(val, bool):
+        return repr(val)
+    if isinstance(val, (int, np.integer)):
+        return str(int(val))
+    return f"{float(val):.12g}"
+
+
 def _append_domain_history(base_entry: str, tag_name: str, domain_consts: Any) -> str:
     if domain_consts is None or domain_consts.is_default:
         return base_entry
     overrides = domain_consts.overrides()
     if not overrides:
         return base_entry
-    items = ", ".join(f"{k}={float(v):.12g}" for k, v in overrides.items())
+    items = ", ".join(f"{k}={_format_override_value(v)}" for k, v in overrides.items())
     return f"{base_entry} {tag_name}({items})"
 
 

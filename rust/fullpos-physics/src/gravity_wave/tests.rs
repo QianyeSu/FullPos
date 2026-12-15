@@ -663,6 +663,30 @@ fn sso_handles_empty_parallel_nan_isolation_and_dim_errors() {
         }),
     )
     .is_err());
+    assert!(diagnose_sso_profile_batch_with_constants::<f64>(
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+        nlev,
+        0,
+        Some(&GravityWaveConstants {
+            sso_active_hstd_min_m: -1.0,
+            ..GravityWaveConstants::default()
+        }),
+    )
+    .is_err());
 }
 
 #[test]
@@ -754,4 +778,125 @@ fn sso_matches_cy49r1_levels22_golden_snapshot() {
     assert!((drag.soteu[0] - (-0.002863903390019691)).abs() < 1.0e-12);
     assert!((drag.sotev[0] - 0.00037009176299075474).abs() < 1.0e-12);
     assert!((drag.sobeta[21] - 0.0070178987112542255).abs() < 1.0e-12);
+
+    // Override breaking_nu_crit (affects kkcrith) & sso_active_hstd_min_m (gates active mask)
+    let gw_break = GravityWaveConstants {
+        breaking_nu_crit: 0.5,
+        ..GravityWaveConstants::default()
+    };
+    let setup_break = super::orographic::diagnose_sso_setup_batch_with_constants(
+        &p_h, &p, &u, &v, &t, &geom, &[140.0_f64], &[-0.4_f64], &[0.6_f64], None, Some(levels),
+        nlev, 1, None, Some(&gw_break),
+    )
+    .unwrap();
+    assert_ne!(setup_break.kkcrith[0], setup.kkcrith[0]);
+
+    let gw_inactive = GravityWaveConstants {
+        sso_active_hstd_min_m: 200.0,
+        ..GravityWaveConstants::default()
+    };
+    let setup_inactive = super::orographic::diagnose_sso_setup_batch_with_constants(
+        &p_h, &p, &u, &v, &t, &geom, &[140.0_f64], &[-0.4_f64], &[0.6_f64], None, Some(levels),
+        nlev, 1, None, Some(&gw_inactive),
+    )
+    .unwrap();
+    assert_eq!(setup_inactive.ulow[0], 0.0);
+    assert_ne!(setup.ulow[0], 0.0);
+}
+
+#[test]
+fn gwd_new_constants_validation_and_sensitivity() {
+    let def = GravityWaveConstants::default();
+    assert_eq!(def.sugwd_zpr_pa, 80_000.0);
+    assert_eq!(def.zcimax, 100.0);
+
+    for bad in [
+        GravityWaveConstants {
+            sso_active_hstd_min_m: -1.0,
+            ..def
+        },
+        GravityWaveConstants {
+            breaking_nu_crit: 0.0,
+            ..def
+        },
+        GravityWaveConstants {
+            sugwd_zpr_pa: 0.0,
+            ..def
+        },
+        GravityWaveConstants {
+            sugwd_zsigt: -0.1,
+            ..def
+        },
+        GravityWaveConstants {
+            sugwd_zplim_high_res_pa: -10.0,
+            ..def
+        },
+        GravityWaveConstants { zcimax: 0.0, ..def },
+        GravityWaveConstants { zdxa: 0.0, ..def },
+        GravityWaveConstants { zdxb: 0.0, ..def },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    let nlev = 22;
+    let (p_h, p, u, v, t, geom) = build_synthetic_profile(nlev, 28.0, -2.0, 4.0, true);
+    let levels_def = compute_gwd_levels_from_pressure(&p, None, None, None).unwrap();
+    let gw_lvl = GravityWaveConstants {
+        sugwd_zpr_pa: 40_000.0,
+        sugwd_zsigt: 0.6,
+        sugwd_zplim_high_res_pa: 50_000.0,
+        ..def
+    };
+    let levels_cus = compute_gwd_levels_from_pressure(&p, None, None, Some(&gw_lvl)).unwrap();
+    assert_ne!(levels_cus.nktopg, levels_def.nktopg);
+    assert_ne!(levels_cus.ngwdlim, levels_def.ngwdlim);
+
+    // Override spectral zcimax/zdxa/zdxb
+    let gw_spec = GravityWaveConstants {
+        zcimax: 50.0,
+        zdxa: 1.0e-7,
+        zdxb: 0.5,
+        ..def
+    };
+    let sp_def = super::spectral::diagnose_spectral_gwd_batch_with_constants(
+        &t,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &[0.0],
+        &[1.0],
+        None,
+        None,
+        nlev,
+        1,
+        Some(levels_def),
+        None,
+        Some(900.0),
+        None,
+        None,
+    )
+    .unwrap();
+    let sp_cus = super::spectral::diagnose_spectral_gwd_batch_with_constants(
+        &t,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &[0.0],
+        &[1.0],
+        None,
+        None,
+        nlev,
+        1,
+        Some(levels_def),
+        None,
+        Some(900.0),
+        None,
+        Some(&gw_spec),
+    )
+    .unwrap();
+    assert_ne!(sp_cus.tenu, sp_def.tenu);
 }

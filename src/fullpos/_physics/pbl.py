@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any, Union
 
@@ -17,6 +18,7 @@ from .._vertical._stream_dispatch import (
     resolve_leading_slab_chunks,
     slice_aligned,
 )
+from .._vertical.config import _ConfigMixin, _check_nonneg, _check_pos, _coerce_config_obj
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -46,12 +48,44 @@ from .moist_thermo import (
 if TYPE_CHECKING:
     from .._fullpos_rs import PblConstants as PblConstants
 
-PblConstantsLike = Union["PblConstants", Mapping[str, float], None]
+PblConstantsLike = Union["PblConstants", Mapping[str, float | Sequence[float]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class PblHeightConfig(_ConfigMixin):
+    """Configuration for bulk-Richardson / parcel-excess PBL height diagnostics."""
+
+    ri_crit: float = 0.25
+    parcel_excess_k: float = 0.5
+
+    def __post_init__(self) -> None:
+        _check_pos(self.ri_crit, "PblHeightConfig.ri_crit")
+        _check_nonneg(self.parcel_excess_k, "PblHeightConfig.parcel_excess_k")
+
+    def to_pbl_constants(self) -> PblConstants:
+        """Convert this configuration into a native :class:`PblConstants` overriding ``ri_crit``."""
+        return load_native_fn("PblConstants")(ri_crit=float(self.ri_crit))
+
+
+PblHeightConfigLike = Union[PblHeightConfig, Mapping[str, Any], str, None]
+
+_DEFAULT_PBL_HEIGHT_CONFIG = PblHeightConfig()
+
+
+def coerce_pbl_height_config(config: PblHeightConfigLike) -> PblHeightConfig | None:
+    """Normalize ``config`` into :class:`PblHeightConfig` or ``None``."""
+    return _coerce_config_obj(  # type: ignore[type-var]
+        config, PblHeightConfig, _DEFAULT_PBL_HEIGHT_CONFIG, name="config"
+    )
+
 
 __all__ = [
     "PblConstants",
     "PblConstantsLike",
+    "PblHeightConfig",
+    "PblHeightConfigLike",
     "coerce_pbl_constants",
+    "coerce_pbl_height_config",
     "diagnose_cat_ellrod",
     "diagnose_convective_velocity_scale",
     "diagnose_eis",
@@ -746,6 +780,7 @@ def diagnose_pbl_height(
     auto_stream: bool | None = None,
     constants: ThermodynamicConstantsLike = None,
     pbl_constants: PblConstantsLike = None,
+    config: PblHeightConfigLike = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
@@ -756,6 +791,19 @@ def diagnose_pbl_height(
     has_flux = khfl is not None
     resolved_constants = coerce_constants(constants)
     resolved_pbl = coerce_pbl_constants(pbl_constants)
+    resolved_cfg = coerce_pbl_height_config(config)
+    if resolved_cfg is not None:
+        cfg_ri = float(resolved_cfg.ri_crit)
+        if resolved_pbl is not None:
+            if resolved_pbl.ri_crit != 0.25 and resolved_pbl.ri_crit != cfg_ri:
+                raise ValueError(
+                    f"conflicting values passed for config.ri_crit ({cfg_ri!r}) "
+                    f"and pbl_constants.ri_crit ({resolved_pbl.ri_crit!r})"
+                )
+            if cfg_ri != 0.25 and resolved_pbl.ri_crit == 0.25:
+                resolved_pbl = resolved_pbl.replace(ri_crit=cfg_ri)
+        elif cfg_ri != 0.25:
+            resolved_pbl = resolved_cfg.to_pbl_constants()
     return _run_pbl_column_streamed(
         u,
         extra_3d=[("v", v), ("t", t), ("q", q), ("geom", geom)],
@@ -1355,6 +1403,7 @@ class _PblDataArrayMixin:
         auto_stream: bool | None = None,
         constants: ThermodynamicConstantsLike = None,
         pbl_constants: PblConstantsLike = None,
+        config: PblHeightConfigLike = None,
         max_mem: int | float | str | None = None,
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
@@ -1376,6 +1425,7 @@ class _PblDataArrayMixin:
             auto_stream=auto_stream,
             constants=constants,
             pbl_constants=pbl_constants,
+            config=config,
             max_mem=max_mem,
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,
@@ -1750,6 +1800,7 @@ class _PblDatasetMixin:
         auto_stream: bool | None = None,
         constants: ThermodynamicConstantsLike = None,
         pbl_constants: PblConstantsLike = None,
+        config: PblHeightConfigLike = None,
         max_mem: int | float | str | None = None,
         clamp_low_ram: bool | None = None,
         num_threads: int | None = None,
@@ -1774,6 +1825,7 @@ class _PblDatasetMixin:
             auto_stream=auto_stream,
             constants=constants,
             pbl_constants=pbl_constants,
+            config=config,
             max_mem=max_mem,
             clamp_low_ram=clamp_low_ram,
             num_threads=num_threads,

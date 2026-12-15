@@ -645,11 +645,11 @@ def _synthetic_gwd_column(dtype: Any, nlev: int = 36, ncol: int = 3) -> dict[str
 def test_native_gwd_end_to_end(dtype: Any) -> None:
     pytest.importorskip("dask")
 
-    # 1) GravityWaveConstants (all 39 fields, overrides, replace, pickle, validation)
+    # 1) GravityWaveConstants (all 50 fields, overrides, replace, pickle, validation)
     c_def = fp_physics.GravityWaveConstants()
     assert c_def.is_default is True
     assert c_def.overrides() == {}
-    assert len(c_def.to_dict()) == 39
+    assert len(c_def.to_dict()) == 50
 
     c_custom = fp_physics.GravityWaveConstants(
         lphylin=True, rlpdrag=0.12, ngauss=1, nslope=2, gkdrag=0.20, nlaunchlev=2, gfluxlaun2=2e-3

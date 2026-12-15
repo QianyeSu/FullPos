@@ -298,6 +298,7 @@ define_py_constants!(
         r3ies,
         r4les,
         r4ies,
+        es_triple_point,
         rtice_offset,
         rticecu_offset,
         zqmax,
@@ -342,7 +343,10 @@ define_py_constants!(
         ocean_csa,
         ocean_cra,
         ocean_dzc,
-        ocean_nu_profile
+        ocean_nu_profile,
+        louis_b,
+        louis_c,
+        louis_d
     ]
 );
 

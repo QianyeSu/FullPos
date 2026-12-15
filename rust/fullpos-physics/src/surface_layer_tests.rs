@@ -878,3 +878,34 @@ fn surface_layer_constants_validation_and_overrides_work() {
     .unwrap();
     assert!((o_batch.t_skin[0] - o_cus.t_skin).abs() < 1.0e-14);
 }
+
+#[test]
+fn surface_layer_louis_constants_validation_and_sensitivity() {
+    let def = SurfaceLayerConstants::default();
+    assert_eq!((def.louis_b, def.louis_c, def.louis_d), (5.0, 5.0, 5.0));
+    for bad in [
+        SurfaceLayerConstants {
+            louis_b: -0.1,
+            ..def
+        },
+        SurfaceLayerConstants {
+            louis_c: -0.1,
+            ..def
+        },
+        SurfaceLayerConstants {
+            louis_d: -0.1,
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+    let cus = SurfaceLayerConstants {
+        louis_b: 8.0,
+        louis_c: 8.0,
+        louis_d: 8.0,
+        ..def
+    };
+    assert!(!cus.is_default());
+    assert!(cus.validate().is_ok());
+    assert_eq!((cus.louis_b, cus.louis_c, cus.louis_d), (8.0, 8.0, 8.0));
+}

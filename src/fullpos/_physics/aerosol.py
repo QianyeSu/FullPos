@@ -60,7 +60,7 @@ if TYPE_CHECKING:
         CamsHygroscopicExtinction as CamsHygroscopicExtinction,
     )
 
-AerosolConstantsLike = Union["AerosolConstants", Mapping[str, float | int], None]
+AerosolConstantsLike = Union["AerosolConstants", Mapping[str, float | int | Sequence[float]], None]
 AerosolModelLike = Union["CamsHygroscopicExtinction", str, Mapping[str, Any], None]
 
 NUM_RH_BINS: int = 12

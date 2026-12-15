@@ -55,6 +55,12 @@ from .column_integral import (
     _budget_ctx,
     _resolve_col_batch_size,
 )
+from .config import (
+    ApacheConfig,
+    ApacheConfigLike,
+    coerce_apache_config,
+    resolve_config_fields,
+)
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -365,6 +371,7 @@ def apache_pressure_interpolate(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    config: ApacheConfigLike = None,
 ):
     """Coupled OpenIFS CY49R1 ``APACHE`` vertical interpolation with ``PORO1 != PORO2``.
 
@@ -378,17 +385,31 @@ def apache_pressure_interpolate(
     """
     tc = coerce_constants(constants)
     g_val = gravity_for_constants(tc)
+    cfg = coerce_apache_config(config)
     if is_dataset(t):
         from .pressure import interpolate_to_pressure
 
         resolved_levels = targets if levels is None else levels
         if resolved_levels is None:
             raise ValueError("levels (or targets) is required when calling apache_pressure_interpolate on a Dataset")
-        resolved_lescale = bool(
-            lescale
-            if lescale is not None
-            else (enable_lescale if enable_lescale is not None else False)
-        )
+        if lescale is not None and enable_lescale is not None and bool(lescale) != bool(enable_lescale):
+            raise ValueError("conflicting values passed for lescale and enable_lescale")
+        explicit_ds_lescale = lescale if lescale is not None else enable_lescale
+        if cfg is not None:
+            if explicit_ds_lescale is not None and bool(explicit_ds_lescale) != cfg.enable_lescale:
+                raise ValueError(
+                    f"conflicting values passed for config.enable_lescale ({cfg.enable_lescale!r}) and lescale ({explicit_ds_lescale!r})"
+                )
+            if use_ctstar is not None and bool(use_ctstar) != cfg.use_ctstar:
+                raise ValueError(
+                    f"conflicting values passed for config.use_ctstar ({cfg.use_ctstar!r}) and use_ctstar ({use_ctstar!r})"
+                )
+            ds_vals = resolve_config_fields(cfg, (("pdpblc", float(pdpblc), 0.0, "pdpblc"),))
+            resolved_lescale = cfg.enable_lescale
+            eff_ds_pdpblc = float(ds_vals["pdpblc"])
+        else:
+            resolved_lescale = bool(explicit_ds_lescale) if explicit_ds_lescale is not None else False
+            eff_ds_pdpblc = float(pdpblc)
         with _budget_ctx(max_mem), scoped_threads(num_threads):
             return interpolate_to_pressure(
                 t,
@@ -408,7 +429,7 @@ def apache_pressure_interpolate(
                 source_orography=source_orography,
                 target_orography=target_orography,
                 orography_is_geopotential=orography_is_geopotential,
-                pdpblc=float(pdpblc),
+                pdpblc=eff_ds_pdpblc,
                 keep_attrs=keep_attrs,
                 constants=tc,
             )
@@ -422,16 +443,33 @@ def apache_pressure_interpolate(
 
     if isinstance(target_ps, bool) and enable_lescale is None and lescale is None:
         eff_target_ps = None
-        eff_lescale = target_ps
+        explicit_lescale: bool | None = target_ps
     else:
         eff_target_ps = target_ps
         if lescale is not None and enable_lescale is not None and bool(lescale) != bool(enable_lescale):
             raise ValueError("conflicting values passed for lescale and enable_lescale")
-        eff_lescale = bool(
-            lescale
+        explicit_lescale = (
+            bool(lescale)
             if lescale is not None
-            else (enable_lescale if enable_lescale is not None else False)
+            else (bool(enable_lescale) if enable_lescale is not None else None)
         )
+    if cfg is not None:
+        if explicit_lescale is not None and bool(explicit_lescale) != cfg.enable_lescale:
+            raise ValueError(
+                f"conflicting values passed for config.enable_lescale ({cfg.enable_lescale!r}) and lescale ({explicit_lescale!r})"
+            )
+        if use_ctstar is not None and bool(use_ctstar) != cfg.use_ctstar:
+            raise ValueError(
+                f"conflicting values passed for config.use_ctstar ({cfg.use_ctstar!r}) and use_ctstar ({use_ctstar!r})"
+            )
+        arr_vals = resolve_config_fields(cfg, (("pdpblc", float(pdpblc), 0.0, "pdpblc"),))
+        eff_lescale = cfg.enable_lescale
+        eff_pdpblc = float(arr_vals["pdpblc"])
+        eff_use_ctstar: bool | None = cfg.use_ctstar
+    else:
+        eff_lescale = bool(explicit_lescale) if explicit_lescale is not None else False
+        eff_pdpblc = float(pdpblc)
+        eff_use_ctstar = use_ctstar
 
     t_arr = np.asarray(t)
     u_arr = None if u is None else np.asarray(u)
@@ -497,8 +535,8 @@ def apache_pressure_interpolate(
             and oro2_arr is None
             and pts1 is None
             and pts2 is None
-            and float(pdpblc) == 0.0
-            and use_ctstar is None
+            and float(eff_pdpblc) == 0.0
+            and not eff_use_ctstar
             and work_dtype == np.dtype(np.float64)
         )
         if is_legacy_2d:
@@ -587,8 +625,8 @@ def apache_pressure_interpolate(
             pts1_1d=pts1_1d,
             pts2_1d=pts2_1d,
             enable_lescale=bool(eff_lescale),
-            pdpblc=float(pdpblc),
-            use_ctstar=use_ctstar,
+            pdpblc=eff_pdpblc,
+            use_ctstar=eff_use_ctstar,
             constants=tc,
             kw_targets=kw_targets,
             nout=nout,

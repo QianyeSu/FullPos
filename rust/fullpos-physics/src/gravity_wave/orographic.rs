@@ -18,8 +18,6 @@ const MIN_SSO_NLEV: usize = 3;
 const SSO_ACTIVE_HSTD_MIN_M: f64 = 50.0;
 /// Default unperturbed Richardson number fill value in `GWSETUP` (`gwsetup.F90:640`).
 const DEFAULT_RI_FILL: f64 = 9999.0;
-/// Dynamical wave-breaking mixing threshold `ZNUP > 1.5` (`gwsetup.F90:913`).
-const BREAKING_NU_CRIT: f64 = 1.5;
 
 /// Batch output of OpenIFS CY49R1 `GWSETUP` (`gwsetup.F90`).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -383,6 +381,7 @@ fn gwsetup_col<C: ThermoConstSource, G: GravityWaveConstSource, T: FullposFloat>
         }
     }
 
+    let breaking_nu_crit = gc.breaking_nu_crit();
     let mut znup = 0.0_f64;
     for k in (1..(nlev - 1)).rev() {
         if k < out.kkenvh {
@@ -393,7 +392,7 @@ fn gwsetup_col<C: ThermoConstSource, G: GravityWaveConstSource, T: FullposFloat>
             let zdelp = p_h[(k + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
             let n_over_rho = 0.5 * (sc.sqst[k + 1] / sc.rho[k + 1] + sc.sqst[k] / sc.rho[k]);
             znup += zdelp * inv_rg * n_over_rho / zwind;
-            if znum <= BREAKING_NU_CRIT && znup > BREAKING_NU_CRIT && out.kkcrith == nlev - 1 {
+            if znum <= breaking_nu_crit && znup > breaking_nu_crit && out.kkcrith == nlev - 1 {
                 out.kkcrith = k;
             }
         }
@@ -600,7 +599,7 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                 }
 
                 let hstd_j = hstd[j].to_f64();
-                let active = ld_gwd.map_or(hstd_j > SSO_ACTIVE_HSTD_MIN_M, |m| m[j]);
+                let active = ld_gwd.map_or(hstd_j > gc.sso_active_hstd_min_m(), |m| m[j]);
                 let nktopg = fixed_nktopg
                     .unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc).nktopg);
                 let s = gwsetup_col(
@@ -732,9 +731,13 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
     if let Some(mask) = ld_gwd {
         verify_len("ld_gwd", mask, ncol)?;
     }
+    if let Some(gc) = gwd_constants {
+        gc.validate()?;
+    }
 
+    let hstd_min = gwd_constants.map_or(SSO_ACTIVE_HSTD_MIN_M, |c| c.sso_active_hstd_min_m);
     for j in 0..ncol {
-        let active = ld_gwd.map_or_else(|| hstd[j].to_f64() > SSO_ACTIVE_HSTD_MIN_M, |m| m[j]);
+        let active = ld_gwd.map_or_else(|| hstd[j].to_f64() > hstd_min, |m| m[j]);
         if active {
             for (name, val) in [
                 ("kkcrith", kkcrith[j]),
@@ -793,7 +796,7 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                 }
 
                 let hstd_j = hstd[j].to_f64();
-                let active = ld_gwd.map_or(hstd_j > SSO_ACTIVE_HSTD_MIN_M, |m| m[j]);
+                let active = ld_gwd.map_or(hstd_j > gc.sso_active_hstd_min_m(), |m| m[j]);
                 if active {
                     gwprofil_col(
                         p_h,
@@ -944,7 +947,7 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                 }
 
                 let hstd_j = hstd[j].to_f64();
-                let active = hstd_j > SSO_ACTIVE_HSTD_MIN_M;
+                let active = hstd_j > gc.sso_active_hstd_min_m();
                 let lvl =
                     fixed_levels.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
                 let s = gwsetup_col(

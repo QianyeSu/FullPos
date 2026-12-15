@@ -1,6 +1,8 @@
 //! PyO3 bindings for Pure-Rust ECMWF OpenIFS CY49R1 PBL, inversion, turbulence EDR,
 //! refractivity ducting, and turbulent orographic form drag diagnostics (`fullpos-physics::pbl`).
 
+use std::collections::HashSet;
+
 use fullpos_core::streaming::StreamingAccumulator;
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::moist_thermo::MoistThermoConstants as RustMoistThermoConstants;
@@ -19,12 +21,13 @@ use fullpos_physics::pbl::{
 use numpy::Element;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict};
+use pyo3::types::{PyBool, PyDict, PyTuple};
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_1d, borrow_nd_c, dispatch_f32_f64, into_pyarray1, into_pyarray_dyn, mem_est_to_pydict,
-    type_name_str, value_err, BufND, FfiFloat,
+    borrow_1d, borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64,
+    extract_opt_f64_array, into_pyarray1, into_pyarray_dyn, mem_est_to_pydict, type_name_str,
+    unknown_key_err, value_err, BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -33,62 +36,312 @@ use super::{
     slices_of,
 };
 
-define_py_constants!(
-    PblConstants,
-    RustPblConstants,
-    parse_pbl_constants_mapping,
-    extract_pbl_constants,
-    "Immutable, validated OpenIFS CY49R1 PBL, EIS, TOFD, ducting, and turbulence EDR constants.",
-    [
-        ri_crit,
-        default_blh_m,
-        sv_eps,
-        repdu2,
-        pbl_ri_cap,
-        eis_sc_threshold_k,
-        eis_espy_coeff,
-        eis_q_min,
-        eis_e0_pa,
-        eis_p_ref_pa,
-        eis_p_upper_pa,
-        eis_p_mid_pa,
-        inversion_search_max_z_m,
-        tofd_alpha,
-        tofd_beta,
-        tofd_cmd,
-        tofd_corr,
-        tofd_k1,
-        tofd_ih,
-        tofd_kflt,
-        tofd_n1,
-        tofd_n2,
-        tofd_ic,
-        tofd_iz_m,
-        tofd_in,
-        tofd_zmax_m,
-        duct_c1,
-        duct_c2,
-        duct_earth_curvature,
-        duct_zmax_m,
-        duct_missing_value,
-        edr_c1,
-        edr_c2,
-        edr_c_eps,
-        edr_cat_scale,
-        edr_ellrod_scale,
-        edr_ev_ellrod,
-        edr_sd_ellrod,
-        edr_ev_f3d,
-        edr_sd_f3d,
-        edr_ev_mwt,
-        edr_sd_mwt,
-        edr_ev_gwd,
-        edr_sd_gwd,
-        edr_ev_turb,
-        edr_sd_turb,
-        edr_orog_max_m,
-        edr_orog_std_min_m
-    ]
+/// Immutable, validated OpenIFS CY49R1 PBL, EIS, TOFD, ducting, and turbulence EDR constants.
+#[pyclass(frozen, module = "fullpos._fullpos_rs")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PblConstants {
+    pub(crate) inner: RustPblConstants,
+}
+
+macro_rules! define_pbl_constants_bindings {
+    ($($field:ident),+ $(,)?) => {
+        const PBL_F64_FIELDS: &[&str] = &[$(stringify!($field)),+];
+        const PBL_ALL_FIELDS: &[&str] = &[$(stringify!($field)),+, "edr_zea", "edr_zb"];
+
+        fn pbl_f64_mut<'a>(
+            c: &'a mut RustPblConstants,
+            key: &str,
+        ) -> Option<(&'static str, &'a mut f64)> {
+            match key {
+                $(stringify!($field) => Some((stringify!($field), &mut c.$field)),)+
+                _ => None,
+            }
+        }
+
+        fn pbl_f64_values(c: &RustPblConstants) -> Vec<f64> {
+            vec![$(c.$field),+]
+        }
+
+        fn parse_pbl_constants_mapping(
+            py: Python<'_>,
+            mapping: &Bound<'_, PyAny>,
+        ) -> PyResult<RustPblConstants> {
+            let items = extract_mapping_items(py, mapping, "PblConstants")?;
+            let mut seen: HashSet<&'static str> = HashSet::with_capacity(PBL_ALL_FIELDS.len());
+            let mut inner = RustPblConstants::default();
+            for (k, v) in items {
+                match k.as_str() {
+                    "edr_zea" => {
+                        if !seen.insert("edr_zea") {
+                            return Err(PyValueError::new_err(format!(
+                                "duplicate PblConstants field {k:?}"
+                            )));
+                        }
+                        if let Some(arr) = extract_opt_f64_array::<5>(Some(&v), "edr_zea")? {
+                            inner.edr_zea = arr;
+                        }
+                    }
+                    "edr_zb" => {
+                        if !seen.insert("edr_zb") {
+                            return Err(PyValueError::new_err(format!(
+                                "duplicate PblConstants field {k:?}"
+                            )));
+                        }
+                        if let Some(arr) = extract_opt_f64_array::<5>(Some(&v), "edr_zb")? {
+                            inner.edr_zb = arr;
+                        }
+                    }
+                    _ => {
+                        let Some((canon, slot)) = pbl_f64_mut(&mut inner, &k) else {
+                            return Err(unknown_key_err("PblConstants", &k, PBL_ALL_FIELDS));
+                        };
+                        if !seen.insert(canon) {
+                            return Err(PyValueError::new_err(format!(
+                                "duplicate PblConstants field {k:?}"
+                            )));
+                        }
+                        if let Some(parsed) = extract_opt_f64(Some(&v), canon)? {
+                            *slot = parsed;
+                        }
+                    }
+                }
+            }
+            inner.validate().map_err(error_to_py)?;
+            Ok(inner)
+        }
+
+        pub(crate) fn extract_pbl_constants(
+            py: Python<'_>,
+            obj: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Option<RustPblConstants>> {
+            let Some(val) = obj.filter(|v| !v.is_none()) else {
+                return Ok(None);
+            };
+            if let Ok(bound) = val.extract::<PyRef<'_, PblConstants>>() {
+                return Ok((!bound.inner.is_default()).then_some(bound.inner));
+            }
+            let parsed = parse_pbl_constants_mapping(py, val)?;
+            Ok((!parsed.is_default()).then_some(parsed))
+        }
+
+        fn apply_pbl_kwargs(
+            mut inner: RustPblConstants,
+            vals: Vec<(&'static str, Option<&Bound<'_, PyAny>>)>,
+            edr_zea: Option<&Bound<'_, PyAny>>,
+            edr_zb: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<PblConstants> {
+            for (name, opt) in vals {
+                if let Some(v) = extract_opt_f64(opt, name)? {
+                    let (_, slot) = pbl_f64_mut(&mut inner, name).expect("valid field");
+                    *slot = v;
+                }
+            }
+            if let Some(arr) = extract_opt_f64_array::<5>(edr_zea, "edr_zea")? {
+                inner.edr_zea = arr;
+            }
+            if let Some(arr) = extract_opt_f64_array::<5>(edr_zb, "edr_zb")? {
+                inner.edr_zb = arr;
+            }
+            inner.validate().map_err(error_to_py)?;
+            Ok(PblConstants { inner })
+        }
+
+        #[pymethods]
+        impl PblConstants {
+            $(
+                #[getter]
+                fn $field(&self) -> f64 {
+                    self.inner.$field
+                }
+            )+
+
+            #[getter]
+            fn edr_zea<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                PyTuple::new(py, self.inner.edr_zea)
+            }
+
+            #[getter]
+            fn edr_zb<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                PyTuple::new(py, self.inner.edr_zb)
+            }
+
+            #[new]
+            #[pyo3(signature = (*, $($field = None),+, edr_zea = None, edr_zb = None))]
+            #[allow(clippy::too_many_arguments)]
+            fn new(
+                $($field: Option<&Bound<'_, PyAny>>),+,
+                edr_zea: Option<&Bound<'_, PyAny>>,
+                edr_zb: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Self> {
+                apply_pbl_kwargs(
+                    RustPblConstants::default(),
+                    vec![$((stringify!($field), $field)),+],
+                    edr_zea,
+                    edr_zb,
+                )
+            }
+
+            #[classmethod]
+            fn from_mapping(
+                cls: &Bound<'_, pyo3::types::PyType>,
+                mapping: &Bound<'_, PyAny>,
+            ) -> PyResult<Self> {
+                Ok(Self {
+                    inner: parse_pbl_constants_mapping(cls.py(), mapping)?,
+                })
+            }
+
+            #[getter]
+            fn is_default(&self) -> bool {
+                self.inner.is_default()
+            }
+
+            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                let d = PyDict::new(py);
+                for (&name, val) in PBL_F64_FIELDS.iter().zip(pbl_f64_values(&self.inner)) {
+                    d.set_item(name, val)?;
+                }
+                d.set_item("edr_zea", PyTuple::new(py, self.inner.edr_zea)?)?;
+                d.set_item("edr_zb", PyTuple::new(py, self.inner.edr_zb)?)?;
+                Ok(d)
+            }
+
+            fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                let def = RustPblConstants::default();
+                let d = PyDict::new(py);
+                for ((&name, val), dval) in PBL_F64_FIELDS
+                    .iter()
+                    .zip(pbl_f64_values(&self.inner))
+                    .zip(pbl_f64_values(&def))
+                {
+                    if val != dval {
+                        d.set_item(name, val)?;
+                    }
+                }
+                if self.inner.edr_zea != def.edr_zea {
+                    d.set_item("edr_zea", PyTuple::new(py, self.inner.edr_zea)?)?;
+                }
+                if self.inner.edr_zb != def.edr_zb {
+                    d.set_item("edr_zb", PyTuple::new(py, self.inner.edr_zb)?)?;
+                }
+                Ok(d)
+            }
+
+            #[pyo3(signature = (*, $($field = None),+, edr_zea = None, edr_zb = None))]
+            #[allow(clippy::too_many_arguments)]
+            fn replace(
+                &self,
+                $($field: Option<&Bound<'_, PyAny>>),+,
+                edr_zea: Option<&Bound<'_, PyAny>>,
+                edr_zb: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Self> {
+                apply_pbl_kwargs(
+                    self.inner,
+                    vec![$((stringify!($field), $field)),+],
+                    edr_zea,
+                    edr_zb,
+                )
+            }
+
+            fn __repr__(&self) -> String {
+                if self.inner.is_default() {
+                    return "PblConstants()".to_string();
+                }
+                let def = RustPblConstants::default();
+                let mut parts = Vec::new();
+                for ((&name, val), dval) in PBL_F64_FIELDS
+                    .iter()
+                    .zip(pbl_f64_values(&self.inner))
+                    .zip(pbl_f64_values(&def))
+                {
+                    if val != dval {
+                        parts.push(format!("{name}={val:?}"));
+                    }
+                }
+                if self.inner.edr_zea != def.edr_zea {
+                    parts.push(format!("edr_zea={:?}", self.inner.edr_zea));
+                }
+                if self.inner.edr_zb != def.edr_zb {
+                    parts.push(format!("edr_zb={:?}", self.inner.edr_zb));
+                }
+                format!("PblConstants({})", parts.join(", "))
+            }
+
+            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+                let py = other.py();
+                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
+                    Ok((self.inner == rhs.inner)
+                        .into_pyobject(py)?
+                        .to_owned()
+                        .into_any()
+                        .unbind())
+                } else {
+                    Ok(py.NotImplemented())
+                }
+            }
+
+            fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+                let py = slf.py();
+                let from_mapping = slf.get_type().getattr("from_mapping")?;
+                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
+                PyTuple::new(py, [from_mapping, args.into_any()])
+            }
+        }
+    };
+}
+
+define_pbl_constants_bindings!(
+    ri_crit,
+    default_blh_m,
+    sv_eps,
+    repdu2,
+    pbl_ri_cap,
+    eis_sc_threshold_k,
+    eis_espy_coeff,
+    eis_q_min,
+    eis_e0_pa,
+    eis_p_ref_pa,
+    eis_p_upper_pa,
+    eis_p_mid_pa,
+    inversion_search_max_z_m,
+    tofd_alpha,
+    tofd_beta,
+    tofd_cmd,
+    tofd_corr,
+    tofd_k1,
+    tofd_ih,
+    tofd_kflt,
+    tofd_n1,
+    tofd_n2,
+    tofd_ic,
+    tofd_iz_m,
+    tofd_in,
+    tofd_zmax_m,
+    tofd_zfact2,
+    duct_c1,
+    duct_c2,
+    duct_earth_curvature,
+    duct_zmax_m,
+    duct_missing_value,
+    edr_c1,
+    edr_c2,
+    edr_c_eps,
+    diag_turb_diss_exp,
+    diag_turb_cgwd_exp,
+    edr_cat_scale,
+    edr_ellrod_scale,
+    edr_ev_ellrod,
+    edr_sd_ellrod,
+    edr_ev_f3d,
+    edr_sd_f3d,
+    edr_ev_mwt,
+    edr_sd_mwt,
+    edr_ev_gwd,
+    edr_sd_gwd,
+    edr_ev_turb,
+    edr_sd_turb,
+    edr_orog_max_m,
+    edr_orog_std_min_m
 );
 
 #[inline(never)]

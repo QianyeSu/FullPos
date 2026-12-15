@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Any
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "AdaptiveVerticalChunker": ("._vertical.streaming", "AdaptiveVerticalChunker"),
+    "ApacheConfig": ("._vertical.config", "ApacheConfig"),
+    "ApacheConfigLike": ("._vertical.config", "ApacheConfigLike"),
     "CapeBounds": ("._vertical.config", "CapeBounds"),
+    "CapeConfig": ("._vertical.config", "CapeConfig"),
+    "CapeConfigLike": ("._vertical.config", "CapeConfigLike"),
     "ChunkSeamState": ("._vertical.streaming", "ChunkSeamState"),
     "HybridDynamicsConstants": ("._vertical.hybrid_dynamics", "HybridDynamicsConstants"),
     "HydrostaticStreamState": ("._vertical.streaming", "HydrostaticStreamState"),
@@ -145,7 +149,11 @@ if TYPE_CHECKING:
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,
     )
     from ._vertical.config import (
+        ApacheConfig as ApacheConfig,
+        ApacheConfigLike as ApacheConfigLike,
         CapeBounds as CapeBounds,
+        CapeConfig as CapeConfig,
+        CapeConfigLike as CapeConfigLike,
         PtypeThresholds as PtypeThresholds,
         TropopauseConfig as TropopauseConfig,
     )
