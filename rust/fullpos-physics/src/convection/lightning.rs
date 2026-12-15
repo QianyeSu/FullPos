@@ -29,10 +29,6 @@ use super::{
     ConvectionConstants, NO_LEVEL_U32,
 };
 
-/// Allen & Pickering (2002) 2.0 x 2.5 degree reference grid-box area at 30 deg latitude [km2]
-/// (`culight.F90:219`).
-const ALLEN_PICKERING_AREA_REF_KM2: f64 = (20015.1_f64 / 90.0_f64) * (17333.6_f64 / 72.0_f64);
-
 /// Inactive sentinel value for `PCTOPH` and `PWMFU` in `culight.F90:203,207`.
 const INACTIVE_DIAG_SENTINEL: f64 = -99.0;
 
@@ -897,24 +893,27 @@ fn finalize_column<C: ThermoConstSource, K: ConvectionConstSource>(
             }
         }
         LightningMode::Grewe2001 if pwmfu > 0.0 => {
-            pligh_tot =
-                1.54e-5 * (pwmfu * (pctoph * 1000.0).sqrt()).powf(4.9) * (1440.0 / c.area_km2);
+            pligh_tot = cc.ligh_grewe_coeff()
+                * (pwmfu * (pctoph * 1000.0).sqrt()).powf(cc.ligh_grewe_exp())
+                * (1440.0 / c.area_km2);
         }
         LightningMode::AllenPickering2002 => {
-            let p = ((c.pfplcl_sfc + c.pfplcn_sfc) * 86400.0).min(90.0);
-            if p > 7.0 {
+            let p = ((c.pfplcl_sfc + c.pfplcn_sfc) * 86400.0).min(cc.ligh_ap_precip_cap_mm_day());
+            if p > cc.ligh_ap_precip_min_mm_day() {
                 let (p2, p3, p4) = (p * p, p * p * p, p * p * p * p);
-                let poly: f64 = if ldland {
-                    3.75e-2 - 4.76e-2 * p + 5.41e-3 * p2 + 3.21e-4 * p3 - 2.93e-6 * p4
+                let poly_c = if ldland {
+                    cc.ligh_ap_land_poly()
                 } else {
-                    5.23e-2 - 4.80e-2 * p + 5.45e-3 * p2 + 3.68e-5 * p3 - 2.42e-7 * p4
+                    cc.ligh_ap_ocean_poly()
                 };
-                pligh_ctg = poly.max(0.0) * (1440.0 / ALLEN_PICKERING_AREA_REF_KM2);
-                let zcolddpt = pcdepth.max(5.5);
-                let zpctg = if zcolddpt < 14.0 {
+                let poly =
+                    poly_c[0] + poly_c[1] * p + poly_c[2] * p2 + poly_c[3] * p3 + poly_c[4] * p4;
+                pligh_ctg = poly.max(0.0) * (1440.0 / cc.ligh_ap_area_ref_km2());
+                let zcolddpt = pcdepth.max(cc.ligh_ap_cold_depth_min_km());
+                let zpctg = if zcolddpt < cc.ligh_ap_cold_depth_cg_thresh_km() {
                     price_rind_1994_ctg_fraction(zcolddpt, true)
                 } else {
-                    0.02
+                    cc.ligh_ap_cg_min_frac()
                 };
                 pligh_tot = pligh_ctg / zpctg;
             }

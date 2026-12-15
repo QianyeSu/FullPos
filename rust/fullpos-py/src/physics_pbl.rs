@@ -298,6 +298,7 @@ define_pbl_constants_bindings!(
     sv_eps,
     repdu2,
     pbl_ri_cap,
+    rplrg,
     eis_sc_threshold_k,
     eis_espy_coeff,
     eis_q_min,

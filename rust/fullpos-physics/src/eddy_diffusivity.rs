@@ -270,10 +270,8 @@ pub fn diagnose_low_level_edr_batch<T: FullposFloat>(
 // OpenIFS CY50R1 `vdfexcu.F90` / `sugwd.F90` constants & kernel
 // ---------------------------------------------------------------------------
 
-const ZEPS: f64 = 1.0e-10;
 const ZEPSILON: f64 = 100.0 * f64::EPSILON;
 const ZCONS13: f64 = 1.0 / 3.0;
-const ZDTV_MIN_K: f64 = 1.0e-3;
 
 /// Validated runtime constants for OpenIFS CY50R1 `VDFEXCU` upper-level / PBL
 /// vertical eddy diffusivity and stratospheric short-tail diffusion.
@@ -322,6 +320,10 @@ pub struct EddyDiffusivityConstants {
     pub troplev_p_min_pa: f64,
     /// `TROPLEV` maximum search pressure [Pa] (default `50000.0`).
     pub troplev_p_max_pa: f64,
+    /// Buoyancy/surface-static-energy security offset `ZEPS` (default `1.0e-10`).
+    pub zeps: f64,
+    /// Minimum virtual-temperature jump across inversion for entrainment `ZDTV_MIN` [K] (default `1.0e-3`).
+    pub zdtv_min_k: f64,
 }
 
 const DEFAULT_EDDY_CONSTANTS: EddyDiffusivityConstants = EddyDiffusivityConstants {
@@ -346,6 +348,8 @@ const DEFAULT_EDDY_CONSTANTS: EddyDiffusivityConstants = EddyDiffusivityConstant
     troplev_n2_threshold: 2.5e-4,
     troplev_p_min_pa: 7000.0,
     troplev_p_max_pa: 50_000.0,
+    zeps: 1.0e-10,
+    zdtv_min_k: 1.0e-3,
 };
 
 impl Default for EddyDiffusivityConstants {
@@ -376,6 +380,8 @@ impl EddyDiffusivityConstants {
             ("troplev_n2_threshold", self.troplev_n2_threshold),
             ("troplev_p_min_pa", self.troplev_p_min_pa),
             ("troplev_p_max_pa", self.troplev_p_max_pa),
+            ("zeps", self.zeps),
+            ("zdtv_min_k", self.zdtv_min_k),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -596,7 +602,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
             let mut zl = 1.0_f64;
             if khvfl_j < 0.0 {
                 let t_bot = t[(nlev - 1) * ncol + j].to_f64();
-                zl = (zust * zust * zust) * t_bot / (rkap * rg * (khvfl_j - ZEPS));
+                zl = (zust * zust * zust) * t_bot / (rkap * rg * (khvfl_j - ed.zeps));
                 zl = zl.abs().max(ZEPSILON).copysign(zl);
             }
 
@@ -619,8 +625,9 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
             if khvfl_j > 0.0 {
                 let bot_idx = (nlev - 1) * ncol + j;
                 let g_bot = geom_full[bot_idx].to_f64();
-                let zsvbot =
-                    cpd * t[bot_idx].to_f64() * (1.0 + retv * q[bot_idx].to_f64()) + g_bot + ZEPS;
+                let zsvbot = cpd * t[bot_idx].to_f64() * (1.0 + retv * q[bot_idx].to_f64())
+                    + g_bot
+                    + ed.zeps;
                 let mut zrib = 0.0_f64;
                 for k in (0..(nlev - 1)).rev() {
                     let idx = k * ncol + j;
@@ -794,7 +801,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                     let zdtv = (cptgz[i_above].to_f64() - cptgz[i0].to_f64()) * zrcpd
                         + retv * 0.5 * (q[i_above].to_f64() - q0) * (t0 + sc.pt[k - 1]);
 
-                    let zkh = if zdtv > ZDTV_MIN_K {
+                    let zkh = if zdtv > ed.zdtv_min_k {
                         zwtventr * (geom_full[i_above].to_f64() - g0) * zrg / zdtv
                     } else {
                         0.0
@@ -1483,5 +1490,137 @@ mod tests {
             .unwrap_err();
             assert!(matches!(err, FullposError::InvalidArgument(_)));
         }
+    }
+
+    #[test]
+    fn eddy_diffusivity_zeps_and_zdtv_min_k_validation_and_sensitivity() {
+        let def = EddyDiffusivityConstants::default();
+        assert_eq!(def.zeps, 1.0e-10);
+        assert_eq!(def.zdtv_min_k, 1.0e-3);
+        for bad in [
+            EddyDiffusivityConstants { zeps: 0.0, ..def },
+            EddyDiffusivityConstants { zeps: -1.0, ..def },
+            EddyDiffusivityConstants {
+                zdtv_min_k: 0.0,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                zdtv_min_k: -1.0,
+                ..def
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+
+        let nlev = 24;
+        let ncol = 1;
+        let (u, v, t, q, p_full, geom_full, cptgz, p_half, geom_half) = synthetic_column(nlev);
+        let z0m = [0.05_f64];
+        let kmfl = [0.25_f64];
+        let khfl = [-0.08_f64];
+        let kqfl = [-5.0e-5_f64];
+        let khvfl = [-0.08_f64];
+        let k_inv = [(nlev - 4) as u32];
+        let k_cbase = [NO_LEVEL_U32];
+        let k_ctop = [NO_LEVEL_U32];
+        let pbl_type = [1_u8];
+
+        let base = diagnose_eddy_diffusivity_batch_with_constants(
+            &u,
+            &v,
+            &t,
+            &q,
+            &p_full,
+            &geom_full,
+            &cptgz,
+            None,
+            None,
+            None,
+            &p_half,
+            &geom_half,
+            &z0m,
+            &kmfl,
+            &khfl,
+            &kqfl,
+            &khvfl,
+            None,
+            &k_inv,
+            &k_cbase,
+            &k_ctop,
+            &pbl_type,
+            nlev,
+            ncol,
+            Some(&def),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let alt_zeps = diagnose_eddy_diffusivity_batch_with_constants(
+            &u,
+            &v,
+            &t,
+            &q,
+            &p_full,
+            &geom_full,
+            &cptgz,
+            None,
+            None,
+            None,
+            &p_half,
+            &geom_half,
+            &z0m,
+            &kmfl,
+            &khfl,
+            &kqfl,
+            &khvfl,
+            None,
+            &k_inv,
+            &k_cbase,
+            &k_ctop,
+            &pbl_type,
+            nlev,
+            ncol,
+            Some(&EddyDiffusivityConstants { zeps: 0.05, ..def }),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(alt_zeps.kh, base.kh);
+
+        let alt_zdtv = diagnose_eddy_diffusivity_batch_with_constants(
+            &u,
+            &v,
+            &t,
+            &q,
+            &p_full,
+            &geom_full,
+            &cptgz,
+            None,
+            None,
+            None,
+            &p_half,
+            &geom_half,
+            &z0m,
+            &kmfl,
+            &khfl,
+            &kqfl,
+            &khvfl,
+            None,
+            &k_inv,
+            &k_cbase,
+            &k_ctop,
+            &pbl_type,
+            nlev,
+            ncol,
+            Some(&EddyDiffusivityConstants {
+                zdtv_min_k: 50.0,
+                ..def
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(alt_zdtv.kh, base.kh);
     }
 }

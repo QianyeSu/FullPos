@@ -438,6 +438,8 @@ const EDDY_ALL_FIELDS: &[&str] = &[
     "troplev_n2_threshold",
     "troplev_p_min_pa",
     "troplev_p_max_pa",
+    "zeps",
+    "zdtv_min_k",
 ];
 
 fn eddy_f64_mut<'a>(
@@ -463,6 +465,8 @@ fn eddy_f64_mut<'a>(
         "troplev_n2_threshold" => Some(("troplev_n2_threshold", &mut c.troplev_n2_threshold)),
         "troplev_p_min_pa" => Some(("troplev_p_min_pa", &mut c.troplev_p_min_pa)),
         "troplev_p_max_pa" => Some(("troplev_p_max_pa", &mut c.troplev_p_max_pa)),
+        "zeps" => Some(("zeps", &mut c.zeps)),
+        "zdtv_min_k" => Some(("zdtv_min_k", &mut c.zdtv_min_k)),
         _ => None,
     }
 }
@@ -478,6 +482,7 @@ fn eddy_bool_mut<'a>(
     }
 }
 
+#[inline(never)]
 fn eddy_to_dict<'py>(
     py: Python<'py>,
     c: &RustEddyDiffusivityConstants,
@@ -556,6 +561,7 @@ fn parse_eddy_constants_mapping(
     Ok(inner)
 }
 
+#[inline(never)]
 fn apply_eddy_kwargs(
     mut inner: RustEddyDiffusivityConstants,
     pairs: &[(&str, Option<&Bound<'_, PyAny>>)],
@@ -605,7 +611,9 @@ impl PyEddyDiffusivityConstants {
         rpldare=None,
         troplev_n2_threshold=None,
         troplev_p_min_pa=None,
-        troplev_p_max_pa=None
+        troplev_p_max_pa=None,
+        zeps=None,
+        zdtv_min_k=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -630,6 +638,8 @@ impl PyEddyDiffusivityConstants {
         troplev_n2_threshold: Option<&Bound<'_, PyAny>>,
         troplev_p_min_pa: Option<&Bound<'_, PyAny>>,
         troplev_p_max_pa: Option<&Bound<'_, PyAny>>,
+        zeps: Option<&Bound<'_, PyAny>>,
+        zdtv_min_k: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         apply_eddy_kwargs(
             RustEddyDiffusivityConstants::default(),
@@ -655,6 +665,8 @@ impl PyEddyDiffusivityConstants {
                 ("troplev_n2_threshold", troplev_n2_threshold),
                 ("troplev_p_min_pa", troplev_p_min_pa),
                 ("troplev_p_max_pa", troplev_p_max_pa),
+                ("zeps", zeps),
+                ("zdtv_min_k", zdtv_min_k),
             ],
         )
     }
@@ -754,6 +766,14 @@ impl PyEddyDiffusivityConstants {
         self.inner.troplev_p_max_pa
     }
     #[getter]
+    fn zeps(&self) -> f64 {
+        self.inner.zeps
+    }
+    #[getter]
+    fn zdtv_min_k(&self) -> f64 {
+        self.inner.zdtv_min_k
+    }
+    #[getter]
     fn is_default(&self) -> bool {
         self.inner.is_default()
     }
@@ -788,7 +808,9 @@ impl PyEddyDiffusivityConstants {
         rpldare=None,
         troplev_n2_threshold=None,
         troplev_p_min_pa=None,
-        troplev_p_max_pa=None
+        troplev_p_max_pa=None,
+        zeps=None,
+        zdtv_min_k=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn replace(
@@ -814,6 +836,8 @@ impl PyEddyDiffusivityConstants {
         troplev_n2_threshold: Option<&Bound<'_, PyAny>>,
         troplev_p_min_pa: Option<&Bound<'_, PyAny>>,
         troplev_p_max_pa: Option<&Bound<'_, PyAny>>,
+        zeps: Option<&Bound<'_, PyAny>>,
+        zdtv_min_k: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         apply_eddy_kwargs(
             self.inner,
@@ -839,6 +863,8 @@ impl PyEddyDiffusivityConstants {
                 ("troplev_n2_threshold", troplev_n2_threshold),
                 ("troplev_p_min_pa", troplev_p_min_pa),
                 ("troplev_p_max_pa", troplev_p_max_pa),
+                ("zeps", zeps),
+                ("zdtv_min_k", zdtv_min_k),
             ],
         )
     }

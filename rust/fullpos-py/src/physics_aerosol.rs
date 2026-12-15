@@ -378,6 +378,17 @@ define_aerosol_constants_bindings!(
     dust_z0s_m,
     lidar_wl_532_m,
     lidar_rlidelt,
+    tactic_dust_dp0_cm,
+    tactic_dust_deldp,
+    lidar_rlins,
+    lidar_zboltz,
+    lidar_rlicls,
+    lidar_max_two_way_tau,
+    alf_550_bc,
+    omg_550_bc,
+    asy_550_bc,
+    alf_532_bc,
+    rali_532_bc,
 );
 
 /// CAMS CY49R1 550 nm hygroscopic aerosol mass-extinction model.

@@ -633,3 +633,200 @@ fn dual_precision_nan_and_shape_validation() {
         )
         .is_err());
 }
+
+#[test]
+fn lightning_grewe_and_allen_pickering_constants_validation_and_sensitivity() {
+    let def = ConvectionConstants::default();
+    assert_eq!(def.ligh_grewe_coeff, 1.54e-5);
+    assert_eq!(def.ligh_grewe_exp, 4.9);
+    assert_eq!(
+        def.ligh_ap_area_ref_km2,
+        (20015.1_f64 / 90.0_f64) * (17333.6_f64 / 72.0_f64)
+    );
+    assert_eq!(def.ligh_ap_precip_min_mm_day, 7.0);
+    assert_eq!(def.ligh_ap_precip_cap_mm_day, 90.0);
+    assert_eq!(
+        def.ligh_ap_land_poly,
+        [3.75e-2, -4.76e-2, 5.41e-3, 3.21e-4, -2.93e-6]
+    );
+    assert_eq!(
+        def.ligh_ap_ocean_poly,
+        [5.23e-2, -4.80e-2, 5.45e-3, 3.68e-5, -2.42e-7]
+    );
+    assert_eq!(def.ligh_ap_cold_depth_min_km, 5.5);
+    assert_eq!(def.ligh_ap_cold_depth_cg_thresh_km, 14.0);
+    assert_eq!(def.ligh_ap_cg_min_frac, 0.02);
+
+    for bad in [
+        ConvectionConstants {
+            ligh_grewe_coeff: -1.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_grewe_exp: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_area_ref_km2: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_precip_min_mm_day: -1.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_precip_min_mm_day: 95.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_precip_cap_mm_day: 5.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_cold_depth_min_km: -1.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_cold_depth_min_km: 15.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_cold_depth_cg_thresh_km: 4.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_cg_min_frac: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_cg_min_frac: 1.5,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_land_poly: [0.0, f64::NAN, 0.0, 0.0, 0.0],
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_ocean_poly: [0.0, 0.0, f64::INFINITY, 0.0, 0.0],
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    // Grewe2001 sensitivity & default parity
+    let fx = build_convective_fixture(2);
+    let gr_none = fx.run(LightningMode::Grewe2001, true, None).unwrap();
+    let gr_def = fx.run(LightningMode::Grewe2001, true, Some(&def)).unwrap();
+    assert_eq!(gr_none.flash_total, gr_def.flash_total);
+
+    for ov in [
+        ConvectionConstants {
+            ligh_grewe_coeff: 3.0e-5,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_grewe_exp: 4.2,
+            ..def
+        },
+    ] {
+        let gr_alt = fx.run(LightningMode::Grewe2001, true, Some(&ov)).unwrap();
+        assert_ne!(gr_alt.flash_total, gr_def.flash_total);
+    }
+
+    // AllenPickering2002 sensitivity (land + ocean + cap + cold depth thresholds)
+    let mut fx_ap = build_convective_fixture(2);
+    fx_ap.ldland = vec![true, false];
+    fx_ap.kctop = vec![0, 0];
+    // High precip (0.0012 kg m-2 s-1 * 86400 = 103.68 mm/day > 90 cap)
+    for v in &mut fx_ap.pfplcl {
+        *v = 0.0012;
+    }
+    let ap_none = fx_ap
+        .run(LightningMode::AllenPickering2002, false, None)
+        .unwrap();
+    let ap_def = fx_ap
+        .run(LightningMode::AllenPickering2002, false, Some(&def))
+        .unwrap();
+    assert_eq!(ap_none.flash_total, ap_def.flash_total);
+    assert_eq!(ap_none.flash_ctg, ap_def.flash_ctg);
+
+    for ov in [
+        ConvectionConstants {
+            ligh_ap_area_ref_km2: 80_000.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_precip_cap_mm_day: 60.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_land_poly: [0.1, -0.04, 0.005, 0.0003, -2.0e-6],
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_ocean_poly: [0.1, -0.04, 0.005, 3.0e-5, -2.0e-7],
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_cold_depth_cg_thresh_km: 25.0,
+            ..def
+        },
+        ConvectionConstants {
+            ligh_ap_cg_min_frac: 0.10,
+            ..def
+        },
+    ] {
+        let ap_alt = fx_ap
+            .run(LightningMode::AllenPickering2002, false, Some(&ov))
+            .unwrap();
+        assert_ne!(
+            (ap_alt.flash_total.clone(), ap_alt.flash_ctg.clone()),
+            (ap_def.flash_total.clone(), ap_def.flash_ctg.clone())
+        );
+    }
+
+    // Shallow cold cloud depth (< 10 km) exercises ligh_ap_cold_depth_min_km
+    fx_ap.kctop = vec![10, 10];
+    let ap_sh_def = fx_ap
+        .run(LightningMode::AllenPickering2002, false, Some(&def))
+        .unwrap();
+    let ap_sh_alt = fx_ap
+        .run(
+            LightningMode::AllenPickering2002,
+            false,
+            Some(&ConvectionConstants {
+                ligh_ap_cold_depth_min_km: 8.0,
+                ..def
+            }),
+        )
+        .unwrap();
+    assert_ne!(ap_sh_alt.flash_total, ap_sh_def.flash_total);
+    fx_ap.kctop = vec![0, 0];
+
+    // Precip min cutoff
+    let ap_high_min = fx_ap
+        .run(
+            LightningMode::AllenPickering2002,
+            false,
+            Some(&ConvectionConstants {
+                ligh_ap_precip_min_mm_day: 80.0,
+                ligh_ap_precip_cap_mm_day: 120.0,
+                ..def
+            }),
+        )
+        .unwrap();
+    assert_ne!(ap_high_min.flash_total, ap_def.flash_total);
+    let ap_cutoff = fx_ap
+        .run(
+            LightningMode::AllenPickering2002,
+            false,
+            Some(&ConvectionConstants {
+                ligh_ap_precip_min_mm_day: 250.0,
+                ligh_ap_precip_cap_mm_day: 300.0,
+                ..def
+            }),
+        )
+        .unwrap();
+    assert_eq!(ap_cutoff.flash_total, vec![0.0, 0.0]);
+}

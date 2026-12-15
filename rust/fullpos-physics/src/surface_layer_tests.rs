@@ -909,3 +909,211 @@ fn surface_layer_louis_constants_validation_and_sensitivity() {
     assert!(cus.validate().is_ok());
     assert_eq!((cus.louis_b, cus.louis_c, cus.louis_d), (8.0, 8.0, 8.0));
 }
+
+#[test]
+fn surface_layer_sea_ice_and_ocean_skin_legacy_constants_work() {
+    let def = SurfaceLayerConstants::default();
+    assert_eq!(def.az0ice, 6.05e-3);
+    assert_eq!(def.bz0ice, 17.0);
+    assert_eq!(def.cz0ice, 0.93e-3);
+    assert_eq!(def.ocean_t0_k, 273.16_f32 as f64);
+    assert_eq!(def.ocean_nuw_c0, 1.7588e-6_f32 as f64);
+    assert_eq!(def.ocean_nuw_c1, 5.1029e-8_f32 as f64);
+    assert_eq!(def.ocean_nuw_c2, 6.4864e-10_f32 as f64);
+    assert_eq!(def.ocean_zeps, 1.0e-8);
+    assert_eq!(def.ocean_alpha_min, 1.0e-5);
+    assert_eq!(def.ocean_alpha_coeff, 2.1e-5);
+    assert_eq!(def.ocean_alpha_exp, 0.79);
+    assert_eq!(def.ocean_alpha_offset_k, 3.2);
+
+    // Validation checks
+    for bad in [
+        SurfaceLayerConstants {
+            az0ice: -1.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            bz0ice: -1.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            cz0ice: -1.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_t0_k: 0.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_nuw_c0: 0.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_nuw_c1: -1.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_nuw_c2: -1.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_zeps: 0.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_alpha_min: 0.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_alpha_coeff: -1.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_alpha_exp: -1.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_alpha_offset_k: f64::NAN,
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+        assert!(sea_ice_roughness_point_with_constants(0.5, 1.0e-4, Some(&bad)).is_err());
+    }
+
+    // Sea-ice roughness default bit-identity and sensitivity
+    let z0_def = sea_ice_roughness_point(0.4, 1.0e-4);
+    let z0_def_wrap = sea_ice_roughness_point_with_constants(0.4, 1.0e-4, Some(&def)).unwrap();
+    assert_eq!(z0_def.to_bits(), z0_def_wrap.to_bits());
+    let z0_az = sea_ice_roughness_point_with_constants(
+        0.4,
+        1.0e-4,
+        Some(&SurfaceLayerConstants {
+            az0ice: 1.2e-2,
+            ..def
+        }),
+    )
+    .unwrap();
+    let z0_bz = sea_ice_roughness_point_with_constants(
+        0.4,
+        1.0e-4,
+        Some(&SurfaceLayerConstants { bz0ice: 5.0, ..def }),
+    )
+    .unwrap();
+    let z0_cz = sea_ice_roughness_point_with_constants(
+        0.4,
+        1.0e-4,
+        Some(&SurfaceLayerConstants {
+            cz0ice: 2.5e-3,
+            ..def
+        }),
+    )
+    .unwrap();
+    assert_ne!(z0_az, z0_def);
+    assert_ne!(z0_bz, z0_def);
+    assert_ne!(z0_cz, z0_def);
+
+    // Ocean cool-skin / warm-layer default bit-identity and sensitivity to every ocean constant
+    let cfg = OceanSkinConfig::default();
+    let base = voskin_point(
+        650.0, -60.0, -15.0, -90.0, -0.04, 0.02, 4.0, 1.5, 298.5, 298.0, 0.0, 0.0, &cfg, None,
+    );
+    let base_def = voskin_point_with_surface_constants(
+        650.0,
+        -60.0,
+        -15.0,
+        -90.0,
+        -0.04,
+        0.02,
+        4.0,
+        1.5,
+        298.5,
+        298.0,
+        0.0,
+        0.0,
+        &cfg,
+        None,
+        Some(&def),
+    );
+    assert_eq!(base.t_skin.to_bits(), base_def.t_skin.to_bits());
+    assert_eq!(base.delta_cool.to_bits(), base_def.delta_cool.to_bits());
+    assert_eq!(base.delta_warm.to_bits(), base_def.delta_warm.to_bits());
+
+    for ov in [
+        SurfaceLayerConstants {
+            ocean_t0_k: 270.0,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_nuw_c0: 2.5e-6,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_nuw_c1: 1.0e-8,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_nuw_c2: 1.5e-9,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_zeps: 1.0e-4,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_alpha_coeff: 4.0e-5,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_alpha_exp: 0.9,
+            ..def
+        },
+        SurfaceLayerConstants {
+            ocean_alpha_offset_k: 5.0,
+            ..def
+        },
+    ] {
+        let alt = voskin_point_with_surface_constants(
+            650.0,
+            -60.0,
+            -15.0,
+            -90.0,
+            -0.04,
+            0.02,
+            4.0,
+            1.5,
+            298.5,
+            298.0,
+            0.0,
+            0.0,
+            &cfg,
+            None,
+            Some(&ov),
+        );
+        assert_ne!(alt.t_skin, base.t_skin);
+    }
+    let alpha_floor = voskin_point_with_surface_constants(
+        650.0,
+        -60.0,
+        -15.0,
+        -90.0,
+        -0.04,
+        0.02,
+        4.0,
+        1.5,
+        273.5,
+        273.2,
+        0.0,
+        0.0,
+        &cfg,
+        None,
+        Some(&SurfaceLayerConstants {
+            ocean_alpha_min: 1.0e-3,
+            ..def
+        }),
+    );
+    let alpha_floor_def = voskin_point(
+        650.0, -60.0, -15.0, -90.0, -0.04, 0.02, 4.0, 1.5, 273.5, 273.2, 0.0, 0.0, &cfg, None,
+    );
+    assert_ne!(alpha_floor.t_skin, alpha_floor_def.t_skin);
+}

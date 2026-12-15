@@ -635,6 +635,28 @@ pub struct AerosolConstants {
     pub lidar_wl_532_m: f64,
     /// Lidar Rayleigh depolarization factor `RLIDELT` (`0.0279`).
     pub lidar_rlidelt: f64,
+    /// TACTIC dust log-bin lower diameter `DP0` [cm] (`0.0001`).
+    pub tactic_dust_dp0_cm: f64,
+    /// TACTIC dust log-bin logarithmic spacing `DELDP` (`0.046_051_701_859_880_7`).
+    pub tactic_dust_deldp: f64,
+    /// Lidar Loschmidt molecular number density `RLINS` [cm-3] (`2.547_43e19`).
+    pub lidar_rlins: f64,
+    /// Lidar Boltzmann constant `ZBOLTZ` [J K-1] (`1.38e-23`).
+    pub lidar_zboltz: f64,
+    /// Lidar backscatter calibration multiplier `RLICLS` [1] (`1.0`).
+    pub lidar_rlicls: f64,
+    /// Maximum two-way optical depth clamp for attenuated lidar signal (`200.0`).
+    pub lidar_max_two_way_tau: f64,
+    /// Black-carbon 550 nm mass extinction coefficient [m2 g-1] (`13.508_198_760_498_235`).
+    pub alf_550_bc: f64,
+    /// Black-carbon 550 nm single-scattering albedo [1] (`0.211_277_625_636_986_2`).
+    pub omg_550_bc: f64,
+    /// Black-carbon 550 nm asymmetry parameter [1] (`0.281_238_029_907_536_9`).
+    pub asy_550_bc: f64,
+    /// Black-carbon 532 nm mass extinction coefficient [m2 g-1] (`14.085_011_708_499_971`).
+    pub alf_532_bc: f64,
+    /// Black-carbon 532 nm lidar ratio [sr] (`82.523_427_443_028_91`).
+    pub rali_532_bc: f64,
 }
 
 const DEFAULT_AEROSOL_CONSTANTS: AerosolConstants = AerosolConstants {
@@ -688,6 +710,17 @@ const DEFAULT_AEROSOL_CONSTANTS: AerosolConstants = AerosolConstants {
     grythe_d_um: GRYTHE_D_UM,
     lidar_wl_532_m: LIDAR_WL_532_M,
     lidar_rlidelt: LIDAR_RLIDELT,
+    tactic_dust_dp0_cm: TACTIC_DUST_DP0_CM,
+    tactic_dust_deldp: TACTIC_DUST_DELDP,
+    lidar_rlins: LIDAR_RLINS,
+    lidar_zboltz: LIDAR_ZBOLTZ,
+    lidar_rlicls: LIDAR_RLICLS,
+    lidar_max_two_way_tau: LIDAR_MAX_TWO_WAY_TAU,
+    alf_550_bc: ALF_550_BC,
+    omg_550_bc: OMG_550_BC,
+    asy_550_bc: ASY_550_BC,
+    alf_532_bc: ALF_532_BC,
+    rali_532_bc: RALI_532_BC,
 };
 
 impl Default for AerosolConstants {
@@ -720,6 +753,12 @@ impl AerosolConstants {
             ("tactic_dust_rvonkar", self.tactic_dust_rvonkar),
             ("dust_z0s_m", self.dust_z0s_m),
             ("lidar_wl_532_m", self.lidar_wl_532_m),
+            ("tactic_dust_dp0_cm", self.tactic_dust_dp0_cm),
+            ("tactic_dust_deldp", self.tactic_dust_deldp),
+            ("lidar_rlins", self.lidar_rlins),
+            ("lidar_zboltz", self.lidar_zboltz),
+            ("lidar_max_two_way_tau", self.lidar_max_two_way_tau),
+            ("rali_532_bc", self.rali_532_bc),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -749,6 +788,9 @@ impl AerosolConstants {
             ("ssalt_tactic_lim4", self.ssalt_tactic_lim4),
             ("dust_tactic_rcoefdust", self.dust_tactic_rcoefdust),
             ("dust_tactic_repsdd", self.dust_tactic_repsdd),
+            ("lidar_rlicls", self.lidar_rlicls),
+            ("alf_550_bc", self.alf_550_bc),
+            ("alf_532_bc", self.alf_532_bc),
         ] {
             if !val.is_finite() || val < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -789,12 +831,19 @@ impl AerosolConstants {
             ("lake_threshold", self.lake_threshold),
             ("dust_tactic_lsm_min", self.dust_tactic_lsm_min),
             ("dust_tactic_bare_min", self.dust_tactic_bare_min),
+            ("omg_550_bc", self.omg_550_bc),
         ] {
             if !val.is_finite() || !(0.0..=1.0).contains(&val) {
                 return Err(FullposError::InvalidArgument(format!(
                     "AerosolConstants.{name} must be finite and in [0.0, 1.0], got {val}"
                 )));
             }
+        }
+        if !self.asy_550_bc.is_finite() || !(-1.0..=1.0).contains(&self.asy_550_bc) {
+            return Err(FullposError::InvalidArgument(format!(
+                "AerosolConstants.asy_550_bc must be finite and in [-1.0, 1.0], got {}",
+                self.asy_550_bc
+            )));
         }
         if self.om_hydrophobic_rh_idx >= NUM_RH_BINS {
             return Err(FullposError::InvalidArgument(format!(
@@ -939,6 +988,15 @@ pub trait AerosolConstSource: Copy + Sync {
     fn lidar_wl_532_um(&self) -> f64;
     fn lidar_wl_532_cm(&self) -> f64;
     fn lidar_rlidelt(&self) -> f64;
+    fn lidar_rlins(&self) -> f64;
+    fn lidar_zboltz(&self) -> f64;
+    fn lidar_rlicls(&self) -> f64;
+    fn lidar_max_two_way_tau(&self) -> f64;
+    fn alf_550_bc(&self) -> f64;
+    fn omg_550_bc(&self) -> f64;
+    fn asy_550_bc(&self) -> f64;
+    fn alf_532_bc(&self) -> f64;
+    fn rali_532_bc(&self) -> f64;
 }
 
 /// Zero-sized compile-time default CY49R1 aerosol constant source.
@@ -1065,6 +1123,42 @@ impl AerosolConstSource for DefaultAerosol {
     #[inline(always)]
     fn lidar_rlidelt(&self) -> f64 {
         LIDAR_RLIDELT
+    }
+    #[inline(always)]
+    fn lidar_rlins(&self) -> f64 {
+        LIDAR_RLINS
+    }
+    #[inline(always)]
+    fn lidar_zboltz(&self) -> f64 {
+        LIDAR_ZBOLTZ
+    }
+    #[inline(always)]
+    fn lidar_rlicls(&self) -> f64 {
+        LIDAR_RLICLS
+    }
+    #[inline(always)]
+    fn lidar_max_two_way_tau(&self) -> f64 {
+        LIDAR_MAX_TWO_WAY_TAU
+    }
+    #[inline(always)]
+    fn alf_550_bc(&self) -> f64 {
+        ALF_550_BC
+    }
+    #[inline(always)]
+    fn omg_550_bc(&self) -> f64 {
+        OMG_550_BC
+    }
+    #[inline(always)]
+    fn asy_550_bc(&self) -> f64 {
+        ASY_550_BC
+    }
+    #[inline(always)]
+    fn alf_532_bc(&self) -> f64 {
+        ALF_532_BC
+    }
+    #[inline(always)]
+    fn rali_532_bc(&self) -> f64 {
+        RALI_532_BC
     }
 }
 
@@ -1193,6 +1287,42 @@ impl AerosolConstSource for CustomAerosol {
     fn lidar_rlidelt(&self) -> f64 {
         self.0.c.lidar_rlidelt
     }
+    #[inline(always)]
+    fn lidar_rlins(&self) -> f64 {
+        self.0.c.lidar_rlins
+    }
+    #[inline(always)]
+    fn lidar_zboltz(&self) -> f64 {
+        self.0.c.lidar_zboltz
+    }
+    #[inline(always)]
+    fn lidar_rlicls(&self) -> f64 {
+        self.0.c.lidar_rlicls
+    }
+    #[inline(always)]
+    fn lidar_max_two_way_tau(&self) -> f64 {
+        self.0.c.lidar_max_two_way_tau
+    }
+    #[inline(always)]
+    fn alf_550_bc(&self) -> f64 {
+        self.0.c.alf_550_bc
+    }
+    #[inline(always)]
+    fn omg_550_bc(&self) -> f64 {
+        self.0.c.omg_550_bc
+    }
+    #[inline(always)]
+    fn asy_550_bc(&self) -> f64 {
+        self.0.c.asy_550_bc
+    }
+    #[inline(always)]
+    fn alf_532_bc(&self) -> f64 {
+        self.0.c.alf_532_bc
+    }
+    #[inline(always)]
+    fn rali_532_bc(&self) -> f64 {
+        self.0.c.rali_532_bc
+    }
 }
 
 #[inline]
@@ -1318,7 +1448,7 @@ impl AerosolExtinctionModel for CamsHygroscopicExtinction {
         let dd_alf =
             w[3] * ALF_550_DD[0][irh] + w[4] * ALF_550_DD[1][irh] + w[5] * ALF_550_DD[2][irh];
         let om_alf = w[6] * ALF_550_OM[irh] + w[7] * ALF_550_OM[om_phob_idx];
-        let bc_alf = (w[8] + w[9]) * ALF_550_BC;
+        let bc_alf = (w[8] + w[9]) * c.alf_550_bc;
         let su_alf = w[10] * ALF_550_SU[irh];
         let alpha_m2_g = ss_alf * ss_fac * c.opt_scale_ss
             + dd_alf * c.opt_scale_dd
@@ -1869,9 +1999,9 @@ struct DustTacticTables {
 
 impl DustTacticTables {
     fn new(g: f64, ac: &AerosolConstants) -> Self {
-        let step_exp = TACTIC_DUST_DELDP.exp();
+        let step_exp = ac.tactic_dust_deldp.exp();
         let mut zdp = [0.0_f64; TACTIC_DUST_INSOIL];
-        zdp[0] = TACTIC_DUST_DP0_CM;
+        zdp[0] = ac.tactic_dust_dp0_cm;
         for js in 1..TACTIC_DUST_INSOIL {
             zdp[js] = zdp[js - 1] * step_exp;
         }
@@ -1915,7 +2045,7 @@ impl DustTacticTables {
                     } else {
                         0.0
                     };
-                    ss_js += zxm * TACTIC_DUST_DELDP / zxn;
+                    ss_js += zxm * ac.tactic_dust_deldp / zxn;
                 }
                 zss[js] = ss_js;
                 zstotal += ss_js;
@@ -2473,9 +2603,9 @@ fn eval_optics_550_cell<C: ThermoConstSource, A: AerosolConstSource>(
             mmr[idx],
             epstau,
             dp_over_g_kg_to_g,
-            ALF_550_BC,
-            OMG_550_BC,
-            ASY_550_BC,
+            ac.alf_550_bc(),
+            ac.omg_550_bc(),
+            ac.asy_550_bc(),
             scale_bc,
             &mut sum_tau,
             &mut sum_omg,
@@ -2701,7 +2831,8 @@ fn rayleigh_532_sigma_cm2<A: AerosolConstSource>(ac: A) -> f64 {
     let nr_ratio = (zan2 - 1.0) / (zan2 + 2.0);
     let zaa = (24.0 * (RPI * RPI * RPI)) * (nr_ratio * nr_ratio) * (6.0 + 3.0 * rlidelt)
         / (6.0 - 7.0 * rlidelt);
-    zaa / (zwl4cm * LIDAR_RLINS * LIDAR_RLINS)
+    let rlins = ac.lidar_rlins();
+    zaa / (zwl4cm * rlins * rlins)
 }
 
 #[inline(always)]
@@ -2812,8 +2943,8 @@ fn eval_lidar_532_cell<A: AerosolConstSource>(
             mmr[idx],
             zepsaer,
             dp_over_g_kg_to_g,
-            ALF_532_BC,
-            RALI_532_BC,
+            ac.alf_532_bc(),
+            ac.rali_532_bc(),
             scale_bc,
             &mut zaerod,
             &mut zbsc,
@@ -2862,7 +2993,9 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
         let sigma_ray = rayleigh_532_sigma_cm2(ac);
         let ray_dp_fac = sigma_ray * RNAVO / (RMD * tc.g()) / 10.0;
         let wl_ratio_mol = (ac.lidar_wl_532_um() / 0.55).powf(-4.09);
-        let mol_bsc_fac = 5.45e-32 * wl_ratio_mol / LIDAR_ZBOLTZ;
+        let mol_bsc_fac = 5.45e-32 * wl_ratio_mol / ac.lidar_zboltz();
+        let rlicls = ac.lidar_rlicls();
+        let max_two_way_tau = ac.lidar_max_two_way_tau();
 
         for_each_col_tile(ncol, |start, end| {
             let mut path_top = [0.0_f64; STREAM_TILE_COLS];
@@ -2885,13 +3018,13 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                         ac,
                     );
                     path_top[off] += two_way_tau;
-                    let clamped_top = if path_top[off] > LIDAR_MAX_TWO_WAY_TAU {
-                        LIDAR_MAX_TWO_WAY_TAU
+                    let clamped_top = if path_top[off] > max_two_way_tau {
+                        max_two_way_tau
                     } else {
                         path_top[off]
                     };
                     let tr_top = fast_exp_f64(-clamped_top);
-                    let sat = LIDAR_RLICLS * (bsc_aer + bsc_mol) * tr_top;
+                    let sat = rlicls * (bsc_aer + bsc_mol) * tr_top;
                     unsafe {
                         self.backscatter_mol.write_at(idx, T::from_f64(bsc_mol));
                         self.backscatter_aer.write_at(idx, T::from_f64(bsc_aer));
@@ -2916,13 +3049,13 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                         )
                     };
                     path_sfc[off] += two_way_tau;
-                    let clamped_sfc = if path_sfc[off] > LIDAR_MAX_TWO_WAY_TAU {
-                        LIDAR_MAX_TWO_WAY_TAU
+                    let clamped_sfc = if path_sfc[off] > max_two_way_tau {
+                        max_two_way_tau
                     } else {
                         path_sfc[off]
                     };
                     let tr_sfc = fast_exp_f64(-clamped_sfc);
-                    let sfc = LIDAR_RLICLS * (bsc_aer + bsc_mol) * tr_sfc;
+                    let sfc = rlicls * (bsc_aer + bsc_mol) * tr_sfc;
                     unsafe {
                         self.attenuated_surface.write_at(idx, T::from_f64(sfc));
                     }
