@@ -4974,6 +4974,663 @@ def physics_diagnose_surface_gust(
     land_constants: LandSurfaceConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 
+# --- physics_aerosol_deposition.rs ---
+class Eqsam4ClimConstants:
+    def __new__(
+        cls,
+        *,
+        r_gas_eqsam: float | None = None,
+        p_atm: float | None = None,
+        t_ref: float | None = None,
+        rh_min: float | None = None,
+        rh_max: float | None = None,
+        tinyx: float | None = None,
+        water_min_ph: float | None = None,
+        pm_min_gf: float | None = None,
+        ph_min: float | None = None,
+        ph_max: float | None = None,
+        mw_h2o: float | None = None,
+        rho_h2o: float | None = None,
+        r_gas_ifs: float | None = None,
+        m_air_ifs: float | None = None,
+        avogadro_ifs: float | None = None,
+        d_molec_hno3: float | None = None,
+        gamma_hno3: float | None = None,
+        tau_max: float | None = None,
+        npart_min: float | None = None,
+        cloud_frac_min: float | None = None,
+        precip_cov_min: float | None = None,
+        rho_om: float | None = None,
+        rho_soa: float | None = None,
+        rho_water: float | None = None,
+        rmmd_ni1: float | None = None,
+        rho_ni1: float | None = None,
+        rmmd_ss1: float | None = None,
+        rmmd_ss2: float | None = None,
+        rmmd_ss3: float | None = None,
+        rho_ss: float | None = None,
+        rmmd_dd1: float | None = None,
+        rmmd_dd2: float | None = None,
+        rmmd_dd3: float | None = None,
+        rho_dd: float | None = None,
+        hso4_rhd_x2: float | None = None,
+        keq_acl_ref: float | None = None,
+        keq_acl_t1: float | None = None,
+        keq_acl_t2: float | None = None,
+        keq_ano_ref: float | None = None,
+        keq_ano_t1: float | None = None,
+        keq_ano_t2: float | None = None,
+        keq_acl_wet_factor: float | None = None,
+        kw_ref: float | None = None,
+        kw_t1: float | None = None,
+        kw_t2: float | None = None,
+        ph_neutral: float | None = None,
+        ph_hplus_scale: float | None = None,
+        ph_oh_scale: float | None = None,
+        mw_nh3: float | None = None,
+        mw_hno3: float | None = None,
+        mw_nh4: float | None = None,
+        mw_no3: float | None = None,
+        mw_dust: float | None = None,
+        mw_caco3: float | None = None,
+        mw_ca: float | None = None,
+        mw_nacl: float | None = None,
+        mw_na: float | None = None,
+        mw_om: float | None = None,
+        mw_bc: float | None = None,
+        mw_cl: float | None = None,
+        mw_so4: float | None = None,
+        ss_cl_frac: float | None = None,
+        ss_na_frac: float | None = None,
+        ss_ca_frac: float | None = None,
+        ss_mg_frac: float | None = None,
+        dust_na_frac: float | None = None,
+        dust_k_frac: float | None = None,
+        dust_mg_frac: float | None = None,
+        om_bc_k_frac: float | None = None,
+        fuchs_sutugin_alpha: float | None = None,
+    ) -> Eqsam4ClimConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> Eqsam4ClimConstants: ...
+    @property
+    def r_gas_eqsam(self) -> float: ...
+    @property
+    def p_atm(self) -> float: ...
+    @property
+    def t_ref(self) -> float: ...
+    @property
+    def rh_min(self) -> float: ...
+    @property
+    def rh_max(self) -> float: ...
+    @property
+    def tinyx(self) -> float: ...
+    @property
+    def water_min_ph(self) -> float: ...
+    @property
+    def pm_min_gf(self) -> float: ...
+    @property
+    def ph_min(self) -> float: ...
+    @property
+    def ph_max(self) -> float: ...
+    @property
+    def mw_h2o(self) -> float: ...
+    @property
+    def rho_h2o(self) -> float: ...
+    @property
+    def r_gas_ifs(self) -> float: ...
+    @property
+    def m_air_ifs(self) -> float: ...
+    @property
+    def avogadro_ifs(self) -> float: ...
+    @property
+    def d_molec_hno3(self) -> float: ...
+    @property
+    def gamma_hno3(self) -> float: ...
+    @property
+    def tau_max(self) -> float: ...
+    @property
+    def npart_min(self) -> float: ...
+    @property
+    def cloud_frac_min(self) -> float: ...
+    @property
+    def precip_cov_min(self) -> float: ...
+    @property
+    def rho_om(self) -> float: ...
+    @property
+    def rho_soa(self) -> float: ...
+    @property
+    def rho_water(self) -> float: ...
+    @property
+    def rmmd_ni1(self) -> float: ...
+    @property
+    def rho_ni1(self) -> float: ...
+    @property
+    def rmmd_ss1(self) -> float: ...
+    @property
+    def rmmd_ss2(self) -> float: ...
+    @property
+    def rmmd_ss3(self) -> float: ...
+    @property
+    def rho_ss(self) -> float: ...
+    @property
+    def rmmd_dd1(self) -> float: ...
+    @property
+    def rmmd_dd2(self) -> float: ...
+    @property
+    def rmmd_dd3(self) -> float: ...
+    @property
+    def rho_dd(self) -> float: ...
+    @property
+    def hso4_rhd_x2(self) -> float: ...
+    @property
+    def keq_acl_ref(self) -> float: ...
+    @property
+    def keq_acl_t1(self) -> float: ...
+    @property
+    def keq_acl_t2(self) -> float: ...
+    @property
+    def keq_ano_ref(self) -> float: ...
+    @property
+    def keq_ano_t1(self) -> float: ...
+    @property
+    def keq_ano_t2(self) -> float: ...
+    @property
+    def keq_acl_wet_factor(self) -> float: ...
+    @property
+    def kw_ref(self) -> float: ...
+    @property
+    def kw_t1(self) -> float: ...
+    @property
+    def kw_t2(self) -> float: ...
+    @property
+    def ph_neutral(self) -> float: ...
+    @property
+    def ph_hplus_scale(self) -> float: ...
+    @property
+    def ph_oh_scale(self) -> float: ...
+    @property
+    def mw_nh3(self) -> float: ...
+    @property
+    def mw_hno3(self) -> float: ...
+    @property
+    def mw_nh4(self) -> float: ...
+    @property
+    def mw_no3(self) -> float: ...
+    @property
+    def mw_dust(self) -> float: ...
+    @property
+    def mw_caco3(self) -> float: ...
+    @property
+    def mw_ca(self) -> float: ...
+    @property
+    def mw_nacl(self) -> float: ...
+    @property
+    def mw_na(self) -> float: ...
+    @property
+    def mw_om(self) -> float: ...
+    @property
+    def mw_bc(self) -> float: ...
+    @property
+    def mw_cl(self) -> float: ...
+    @property
+    def mw_so4(self) -> float: ...
+    @property
+    def ss_cl_frac(self) -> float: ...
+    @property
+    def ss_na_frac(self) -> float: ...
+    @property
+    def ss_ca_frac(self) -> float: ...
+    @property
+    def ss_mg_frac(self) -> float: ...
+    @property
+    def dust_na_frac(self) -> float: ...
+    @property
+    def dust_k_frac(self) -> float: ...
+    @property
+    def dust_mg_frac(self) -> float: ...
+    @property
+    def om_bc_k_frac(self) -> float: ...
+    @property
+    def fuchs_sutugin_alpha(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(self, **kwargs: float | None) -> Eqsam4ClimConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+class DryDepositionConstants:
+    def __new__(
+        cls,
+        *,
+        pprmax: float | None = None,
+        rsmax: float | None = None,
+        ppkarman: float | None = None,
+        ppinvi: float | None = None,
+        ppdimoh2o: float | None = None,
+        pprand: float | None = None,
+        zlusw: float | None = None,
+        zgss_w: float | None = None,
+        zeps2: float | None = None,
+        min_tile_frac: float | None = None,
+        wet_veg_thresh: float | None = None,
+        zdair: float | None = None,
+        xm_air: float | None = None,
+        rad_air: float | None = None,
+        rad_gas: float | None = None,
+        avogadro: float | None = None,
+        h_plus: float | None = None,
+        hno3_r_min: float | None = None,
+        tcor_t_thresh: float | None = None,
+        tcor_t_min: float | None = None,
+        tcor_t_ref: float | None = None,
+        tcor_t_ref_gc_v2: float | None = None,
+        tcor_scale: float | None = None,
+        rad2deg_ddr: float | None = None,
+        lat_trop_deg: float | None = None,
+        cunningham_a: float | None = None,
+        cunningham_b: float | None = None,
+        cunningham_c: float | None = None,
+        visc_ref: float | None = None,
+        visc_suth: float | None = None,
+        visc_t_ref: float | None = None,
+        visc_num: float | None = None,
+        air_mol_mass: float | None = None,
+        rebound_rho_min: float | None = None,
+        rebound_ustar_min: float | None = None,
+        rebound_diam_min: float | None = None,
+        dust_rebound_default: float | None = None,
+        em20_eb_coeff: float | None = None,
+        em20_eb_exp: float | None = None,
+        em20_eim_coeff: float | None = None,
+        em20_eim_exp: float | None = None,
+        em20_ein_coeff: float | None = None,
+        em20_ein_exp: float | None = None,
+        zhang01_ein_coeff: float | None = None,
+        zhang01_eim_exp: float | None = None,
+        vdep_max_res_zh14: float | None = None,
+        zh14_fine_diam_max: float | None = None,
+        zh14_lai_exp_coeff: float | None = None,
+        zh14_coarse_diam_max: float | None = None,
+        zh14_vds_min: float | None = None,
+        henry_t_ref: float | None = None,
+        nh3_ka1_ref: float | None = None,
+        nh3_ka1_exp: float | None = None,
+        nh3_kw_ref: float | None = None,
+        nh3_kw_exp: float | None = None,
+        rmes_reactivity_coeff: float | None = None,
+        rmes_henry_coeff: float | None = None,
+        rlu_henry_coeff: float | None = None,
+        zluow_coeff: float | None = None,
+        zluprod_henry_coeff: float | None = None,
+        zdc_scale: float | None = None,
+        zdc_rad_num: float | None = None,
+        zdc_rad_offset: float | None = None,
+        biofit_lai_min: float | None = None,
+        biofit_lai_max: float | None = None,
+        biofit_suncos_min: float | None = None,
+        biofit_cfrac: float | None = None,
+        biofit_min: float | None = None,
+        gc_v2_lu_fallback: float | None = None,
+        gc_v2_res_inf: float | None = None,
+        gc_v2_t_min_stom: float | None = None,
+        gc_v2_t_max_stom: float | None = None,
+        gc_v2_t_num_stom: float | None = None,
+        gc_v2_t0_stom: float | None = None,
+        gc_v2_t1_stom: float | None = None,
+        gc_v2_gfac_fallback: float | None = None,
+        mw_h2o_gc: float | None = None,
+        gc_v2_rmes_henry_div: float | None = None,
+        gc_v2_nonveg_stom: float | None = None,
+        gc_v2_o3_water_max: float | None = None,
+        gc_v2_rc_max: float | None = None,
+    ) -> DryDepositionConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> DryDepositionConstants: ...
+    @property
+    def pprmax(self) -> float: ...
+    @property
+    def rsmax(self) -> float: ...
+    @property
+    def ppkarman(self) -> float: ...
+    @property
+    def ppinvi(self) -> float: ...
+    @property
+    def ppdimoh2o(self) -> float: ...
+    @property
+    def pprand(self) -> float: ...
+    @property
+    def zlusw(self) -> float: ...
+    @property
+    def zgss_w(self) -> float: ...
+    @property
+    def zeps2(self) -> float: ...
+    @property
+    def min_tile_frac(self) -> float: ...
+    @property
+    def wet_veg_thresh(self) -> float: ...
+    @property
+    def zdair(self) -> float: ...
+    @property
+    def xm_air(self) -> float: ...
+    @property
+    def rad_air(self) -> float: ...
+    @property
+    def rad_gas(self) -> float: ...
+    @property
+    def avogadro(self) -> float: ...
+    @property
+    def h_plus(self) -> float: ...
+    @property
+    def hno3_r_min(self) -> float: ...
+    @property
+    def tcor_t_thresh(self) -> float: ...
+    @property
+    def tcor_t_min(self) -> float: ...
+    @property
+    def tcor_t_ref(self) -> float: ...
+    @property
+    def tcor_t_ref_gc_v2(self) -> float: ...
+    @property
+    def tcor_scale(self) -> float: ...
+    @property
+    def rad2deg_ddr(self) -> float: ...
+    @property
+    def lat_trop_deg(self) -> float: ...
+    @property
+    def cunningham_a(self) -> float: ...
+    @property
+    def cunningham_b(self) -> float: ...
+    @property
+    def cunningham_c(self) -> float: ...
+    @property
+    def visc_ref(self) -> float: ...
+    @property
+    def visc_suth(self) -> float: ...
+    @property
+    def visc_t_ref(self) -> float: ...
+    @property
+    def visc_num(self) -> float: ...
+    @property
+    def air_mol_mass(self) -> float: ...
+    @property
+    def rebound_rho_min(self) -> float: ...
+    @property
+    def rebound_ustar_min(self) -> float: ...
+    @property
+    def rebound_diam_min(self) -> float: ...
+    @property
+    def dust_rebound_default(self) -> float: ...
+    @property
+    def em20_eb_coeff(self) -> float: ...
+    @property
+    def em20_eb_exp(self) -> float: ...
+    @property
+    def em20_eim_coeff(self) -> float: ...
+    @property
+    def em20_eim_exp(self) -> float: ...
+    @property
+    def em20_ein_coeff(self) -> float: ...
+    @property
+    def em20_ein_exp(self) -> float: ...
+    @property
+    def zhang01_ein_coeff(self) -> float: ...
+    @property
+    def zhang01_eim_exp(self) -> float: ...
+    @property
+    def vdep_max_res_zh14(self) -> float: ...
+    @property
+    def zh14_fine_diam_max(self) -> float: ...
+    @property
+    def zh14_lai_exp_coeff(self) -> float: ...
+    @property
+    def zh14_coarse_diam_max(self) -> float: ...
+    @property
+    def zh14_vds_min(self) -> float: ...
+    @property
+    def henry_t_ref(self) -> float: ...
+    @property
+    def nh3_ka1_ref(self) -> float: ...
+    @property
+    def nh3_ka1_exp(self) -> float: ...
+    @property
+    def nh3_kw_ref(self) -> float: ...
+    @property
+    def nh3_kw_exp(self) -> float: ...
+    @property
+    def rmes_reactivity_coeff(self) -> float: ...
+    @property
+    def rmes_henry_coeff(self) -> float: ...
+    @property
+    def rlu_henry_coeff(self) -> float: ...
+    @property
+    def zluow_coeff(self) -> float: ...
+    @property
+    def zluprod_henry_coeff(self) -> float: ...
+    @property
+    def zdc_scale(self) -> float: ...
+    @property
+    def zdc_rad_num(self) -> float: ...
+    @property
+    def zdc_rad_offset(self) -> float: ...
+    @property
+    def biofit_lai_min(self) -> float: ...
+    @property
+    def biofit_lai_max(self) -> float: ...
+    @property
+    def biofit_suncos_min(self) -> float: ...
+    @property
+    def biofit_cfrac(self) -> float: ...
+    @property
+    def biofit_min(self) -> float: ...
+    @property
+    def gc_v2_lu_fallback(self) -> float: ...
+    @property
+    def gc_v2_res_inf(self) -> float: ...
+    @property
+    def gc_v2_t_min_stom(self) -> float: ...
+    @property
+    def gc_v2_t_max_stom(self) -> float: ...
+    @property
+    def gc_v2_t_num_stom(self) -> float: ...
+    @property
+    def gc_v2_t0_stom(self) -> float: ...
+    @property
+    def gc_v2_t1_stom(self) -> float: ...
+    @property
+    def gc_v2_gfac_fallback(self) -> float: ...
+    @property
+    def mw_h2o_gc(self) -> float: ...
+    @property
+    def gc_v2_rmes_henry_div(self) -> float: ...
+    @property
+    def gc_v2_nonveg_stom(self) -> float: ...
+    @property
+    def gc_v2_o3_water_max(self) -> float: ...
+    @property
+    def gc_v2_rc_max(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(self, **kwargs: float | None) -> DryDepositionConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+def physics_diagnose_eqsam4clim(
+    pressure: Any,
+    temperature: Any,
+    rh: Any,
+    *,
+    nh4: Any | None = None,
+    na: Any | None = None,
+    k: Any | None = None,
+    ca: Any | None = None,
+    mg: Any | None = None,
+    so4: Any | None = None,
+    hso4: Any | None = None,
+    no3: Any | None = None,
+    cl: Any | None = None,
+    cloud_water: Any | None = None,
+    rain_water: Any | None = None,
+    aer_water_in: Any | None = None,
+    dry_diameter: Any | None = None,
+    eqsam_constants: Eqsam4ClimConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_eqsam4clim_ifs(
+    pressure: Any,
+    temperature: Any,
+    rho: Any,
+    dz: Any,
+    dp: Any,
+    rh: Any,
+    so4: Any,
+    no3_1: Any,
+    no3_2: Any,
+    nh4: Any,
+    nh3: Any,
+    hno3: Any,
+    *,
+    dust1: Any | None = None,
+    dust2: Any | None = None,
+    dust3: Any | None = None,
+    om1: Any | None = None,
+    om2: Any | None = None,
+    bc1: Any | None = None,
+    bc2: Any | None = None,
+    soa1: Any | None = None,
+    soa2: Any | None = None,
+    ss1: Any | None = None,
+    ss2: Any | None = None,
+    ss3: Any | None = None,
+    ql: Any | None = None,
+    cloud_frac: Any | None = None,
+    precip_cov: Any | None = None,
+    flxr: Any | None = None,
+    flxs: Any | None = None,
+    flxrc: Any | None = None,
+    flxsc: Any | None = None,
+    aer_ph_in: Any | None = None,
+    cloud_ph_in: Any | None = None,
+    rain_ph_in: Any | None = None,
+    k_trop: Any | None = None,
+    frac_ca1: Any | None = None,
+    frac_ca2: Any | None = None,
+    dt: float = 900.0,
+    trop_offset: int = 10,
+    eqsam_constants: Eqsam4ClimConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_aerosol_gravitational_settling(
+    diameter: Any,
+    sigma: Any,
+    dvisc: Any,
+    mfpa: Any,
+    rho_p: Any,
+    *,
+    moment: int = 3,
+    drydep_constants: DryDepositionConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_aerosol_dry_deposition_velocity(
+    season_we: Any,
+    veg_zh: Any,
+    rho_p: Any,
+    wet_diameter: Any,
+    sigma: Any,
+    z0m: Any,
+    ustar: Any,
+    temperature: Any,
+    rho_air: Any,
+    *,
+    veg_ifs: Any | None = None,
+    lai: Any | None = None,
+    dust_rebound: Any | None = None,
+    ra: Any | None = None,
+    scheme: str | int | None = None,
+    drydep_constants: DryDepositionConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_drydep_season_landuse(
+    lat: Any,
+    tile: Any,
+    veg_ifs: Any,
+    *,
+    month: int = 6,
+    day: int = 15,
+    scheme: str | int | None = None,
+    drydep_constants: DryDepositionConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_drydep_laminar_resistance(
+    ustar: Any,
+    diffusivity_ratio: Any,
+    *,
+    ts: Any | None = None,
+    pressure: Any | None = None,
+    molar_mass: Any | None = None,
+    scheme: str | int | None = None,
+    drydep_constants: DryDepositionConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_drydep_surface_resistance(
+    ts: Any,
+    solar_rad: Any,
+    rsto: Any,
+    tile: Any,
+    tile_nowet: Any,
+    veg_type: Any,
+    *,
+    species: str = "O3",
+    henry: float = 0.01,
+    henry_exp: float = 2300.0,
+    diffusivity_ratio: float = 1.6,
+    reactivity: float = 1.0,
+    season_we: Any | None = None,
+    lai: Any | None = None,
+    cos_sza: Any | None = None,
+    molar_mass: float = 0.048,
+    pressure: Any | None = None,
+    kchem_drydep: int = 3,
+    scheme: str | int | None = None,
+    drydep_constants: DryDepositionConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_gas_dry_deposition_velocity(
+    tile_fracs: Any,
+    lat: Any,
+    pcvl: Any,
+    pcvh: Any,
+    plail: Any,
+    plaih: Any,
+    ktvl: Any,
+    ktvh: Any,
+    pcrl: Any,
+    pcrh: Any,
+    pcrhs: Any,
+    ts: Any,
+    solar_rad: Any,
+    kclev: Any,
+    ustar: Any,
+    *,
+    pressure: Any | None = None,
+    cos_sza: Any | None = None,
+    month: int = 6,
+    species: str = "O3",
+    henry: float = 0.01,
+    henry_exp: float = 2300.0,
+    diffusivity_ratio: float = 1.6,
+    reactivity: float = 1.0,
+    molar_mass: float = 0.048,
+    kchem_drydep: int = 2,
+    scheme: str | int | None = None,
+    drydep_constants: DryDepositionConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+
 # --- remap_927.rs ---
 def apache_remap_927(
     t: Any,

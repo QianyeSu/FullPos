@@ -272,6 +272,8 @@ macro_rules! impl_dual_stream_acc_common {
 
 #[path = "physics_aerosol.rs"]
 mod physics_aerosol;
+#[path = "physics_aerosol_deposition.rs"]
+mod physics_aerosol_deposition;
 #[path = "physics_clouds_fog.rs"]
 mod physics_clouds_fog;
 #[path = "physics_convection.rs"]
@@ -1651,5 +1653,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     physics_rad_micro::register(m)?;
     physics_supersat::register(m)?;
     physics_land_surface::register(m)?;
+    physics_aerosol_deposition::register(m)?;
     Ok(())
 }

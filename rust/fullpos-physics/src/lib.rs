@@ -3,6 +3,7 @@
 //! Built directly on [`fullpos_core`] and `rayon` with zero Python/PyO3 dependencies.
 
 pub mod aerosol;
+pub mod aerosol_deposition;
 pub mod clouds_fog;
 pub mod convection;
 pub mod eddy_diffusivity;
@@ -63,6 +64,7 @@ mod tests {
                 "surface_blending",
                 "supersat",
                 "land_surface",
+                "aerosol_deposition",
             ]
         );
     }
