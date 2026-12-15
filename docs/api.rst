@@ -421,11 +421,11 @@ Arakawa-C Staggered Ocean Grid
 Atmospheric Physics
 -------------------
 
-See :doc:`physics` for the user guide across all eleven OpenIFS CY49R1/CY50R1
+See :doc:`physics` for the user guide across all twelve OpenIFS CY49R1/CY50R1
 physics submodules (``moist_thermo``, ``surface_layer``, ``pbl``,
 ``clouds_fog``, ``aerosol``, ``convection``, ``gravity_wave``,
-``eddy_diffusivity``, ``radiation_microphysics``, ``surface_blending``, and
-``supersat``), runtime-configurable domain constants, and the marine sea-fog,
+``eddy_diffusivity``, ``radiation_microphysics``, ``surface_blending``,
+``supersat``, and ``aerosol_deposition``), runtime-configurable domain constants, and the marine sea-fog,
 aviation icing, turbulent eddy diffusivity, and cloud saturation adjustment
 workflows.
 
@@ -477,6 +477,10 @@ Common imports:
        CloudSatAdjConstantsLike,
        LandSurfaceConstants,
        LandSurfaceConstantsLike,
+       Eqsam4ClimConstants,
+       Eqsam4ClimConstantsLike,
+       DryDepositionConstants,
+       DryDepositionConstantsLike,
        HybridDynamicsConstants,
        StreamingColumnTracerAccumulator,
        AERO_SPECIES_NAMES,
@@ -496,6 +500,11 @@ Common imports:
        VISIBILITY_ALGORITHMS,
        VISIBILITY_REGIME_CODES,
        SUPERSAT_PHASE_PARTITIONS,
+       AEROSOL_DRYDEP_SCHEMES,
+       DRYDEP_LAMINAR_SCHEMES,
+       DRYDEP_SEASON_SCHEMES,
+       DRYDEP_SURF_SCHEMES,
+       GAS_DRYDEP_SCHEMES,
        diagnose_satur,
        diagnose_cuadjtq,
        diagnose_wet_bulb_temperature,
@@ -518,6 +527,14 @@ Common imports:
        diagnose_surface_evap_partition,
        diagnose_urban_canyon_albedo,
        diagnose_surface_gust,
+       diagnose_eqsam4clim,
+       diagnose_eqsam4clim_ifs,
+       diagnose_aerosol_gravitational_settling,
+       diagnose_aerosol_dry_deposition_velocity,
+       diagnose_drydep_season_landuse,
+       diagnose_drydep_laminar_resistance,
+       diagnose_drydep_surface_resistance,
+       diagnose_gas_dry_deposition_velocity,
        diagnose_pbl_height,
        diagnose_eis,
        diagnose_inversion_strength,
