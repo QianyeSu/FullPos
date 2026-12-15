@@ -19,7 +19,7 @@ const RTWAT_RTICE_R: f64 = 1.0 / (RTWAT - RTICE);
 
 /// Clamp `x` from below at `lo` while strictly propagating `NaN` (unlike `f64::max`).
 #[inline(always)]
-fn clamp_min_nan(x: f64, lo: f64) -> f64 {
+pub fn clamp_min_nan(x: f64, lo: f64) -> f64 {
     if x <= lo {
         lo
     } else {
@@ -29,7 +29,7 @@ fn clamp_min_nan(x: f64, lo: f64) -> f64 {
 
 /// Clamp `x` from above at `hi` while strictly propagating `NaN` (unlike `f64::min`).
 #[inline(always)]
-fn clamp_max_nan(x: f64, hi: f64) -> f64 {
+pub fn clamp_max_nan(x: f64, hi: f64) -> f64 {
     if x >= hi {
         hi
     } else {
@@ -440,6 +440,30 @@ pub fn troplev_stability_col(
         }
     }
     kltrop
+}
+
+/// Turbulent 10 m wind-gust boost `spd10 + ust * c_ugn * f_stab(zeta)` (`SPPGUST` / `FPGUST`)
+/// parameterized by convective stability ratio `stab_ratio = rugna / rugnb`.
+#[inline(always)]
+pub fn wind_gust_turbulent_term_with_ratio(
+    spd10: f64,
+    ust: f64,
+    zeta: f64,
+    c_ugn: f64,
+    stab_ratio: f64,
+) -> f64 {
+    let f_stab = if zeta < 0.0 {
+        (1.0 - stab_ratio * zeta).cbrt()
+    } else {
+        1.0
+    };
+    spd10 + ust * c_ugn * f_stab
+}
+
+/// Turbulent 10 m wind-gust boost (`SPPGUST` / `FPGUST`) using default `RUGNA / RUGNB = 0.5 / 12.0`.
+#[inline(always)]
+pub fn wind_gust_turbulent_term(spd10: f64, ust: f64, zeta: f64, c_ugn: f64) -> f64 {
+    wind_gust_turbulent_term_with_ratio(spd10, ust, zeta, c_ugn, 0.5 / 12.0)
 }
 
 #[cfg(test)]

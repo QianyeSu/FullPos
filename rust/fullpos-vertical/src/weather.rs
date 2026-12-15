@@ -18,7 +18,7 @@
 
 use std::any::Any;
 
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{wind_gust_turbulent_term, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::constants::{
@@ -1645,16 +1645,6 @@ fn diagnose_freezing_level_pressure_core(
 // ===========================================================================
 // 2. OpenIFS `FPGUST` / `FG10` — 10 m Wind Gust Parameterization
 // ===========================================================================
-
-#[inline(always)]
-pub(crate) fn wind_gust_turbulent_term(spd10: f64, ust: f64, zeta: f64, c_ugn: f64) -> f64 {
-    let f_stab = if zeta < 0.0 {
-        (1.0 - (0.5 / 12.0) * zeta).cbrt()
-    } else {
-        1.0
-    };
-    spd10 + c_ugn * ust * f_stab
-}
 
 #[inline(always)]
 pub(crate) fn wind_gust_convective_term(

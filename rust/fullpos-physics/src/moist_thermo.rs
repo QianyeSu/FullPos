@@ -580,6 +580,51 @@ fn eff_r2es<C: ThermoConstSource, M: MoistConstSource>(tc: C, mc: M) -> f64 {
     }
 }
 
+/// Single-phase Tetens saturation factor `(exp(r3 * (t - t_ref) / (t - r4)), r5 / (t - r4)^2)`.
+///
+/// Preserves the exact IEEE-754 operation order of OpenIFS `YOETHF` / `VSURF` when
+/// `use_fast_exp = false`, or dispatches to `fast_exp_f64` when `use_fast_exp = true`.
+#[inline(always)]
+pub(crate) fn tetens_single_phase_factor(
+    t: f64,
+    t_ref: f64,
+    r3: f64,
+    r4: f64,
+    r5: f64,
+    use_fast_exp: bool,
+) -> (f64, f64) {
+    let d = t - r4;
+    let arg = r3 * (t - t_ref) / d;
+    let ew = if use_fast_exp {
+        fast_exp_f64(arg)
+    } else {
+        arg.exp()
+    };
+    (ew, r5 / (d * d))
+}
+
+/// Pure liquid/ice Tetens `(es, desu)` using `t >= t_ref` branch (`surf_foeew` / `FOEEW`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tetens_liquid_ice_es_and_desu(
+    t: f64,
+    t_ref: f64,
+    r2es: f64,
+    r3les: f64,
+    r4les: f64,
+    r5les: f64,
+    r3ies: f64,
+    r4ies: f64,
+    r5ies: f64,
+) -> (f64, f64) {
+    let (ew, desu) = if t >= t_ref {
+        tetens_single_phase_factor(t, t_ref, r3les, r4les, r5les, false)
+    } else {
+        tetens_single_phase_factor(t, t_ref, r3ies, r4ies, r5ies, false)
+    };
+    (r2es * ew, desu)
+}
+
 #[inline(always)]
 pub(crate) fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
     t_safe: f64,
@@ -589,15 +634,13 @@ pub(crate) fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
 ) -> f64 {
     let t_ref = tc.t_ref();
     let r2es = eff_r2es(tc, mc);
-    let dl = t_safe - mc.r4les();
-    let di = t_safe - mc.r4ies();
     if alpha >= 1.0 {
-        r2es * fast_exp_f64(mc.r3les() * (t_safe - t_ref) / dl)
+        r2es * tetens_single_phase_factor(t_safe, t_ref, mc.r3les(), mc.r4les(), 0.0, true).0
     } else if alpha <= 0.0 {
-        r2es * fast_exp_f64(mc.r3ies() * (t_safe - t_ref) / di)
+        r2es * tetens_single_phase_factor(t_safe, t_ref, mc.r3ies(), mc.r4ies(), 0.0, true).0
     } else {
-        let ew = fast_exp_f64(mc.r3les() * (t_safe - t_ref) / dl);
-        let ei = fast_exp_f64(mc.r3ies() * (t_safe - t_ref) / di);
+        let ew = tetens_single_phase_factor(t_safe, t_ref, mc.r3les(), mc.r4les(), 0.0, true).0;
+        let ei = tetens_single_phase_factor(t_safe, t_ref, mc.r3ies(), mc.r4ies(), 0.0, true).0;
         r2es * (alpha * ew + (1.0 - alpha) * ei)
     }
 }
@@ -953,26 +996,26 @@ fn saturation_state_with_tc<C: MoistThermoSource, M: MoistConstSource>(
             alpha_and_deriv_span(t_safe, t_ref, mc.rtice_offset(), mc.inv_rtice_span())
         }
     };
-    let dl = t_safe - mc.r4les();
-    let di = t_safe - mc.r4ies();
     let (r5les, r5ies, _, _) = r5_coeffs(tc, mc);
     let r2es = eff_r2es(tc, mc);
     let (zew, dzew_dt) = if alpha >= 1.0 {
-        let ew = fast_exp_f64(mc.r3les() * (t_safe - t_ref) / dl);
+        let (ew, desu_w) =
+            tetens_single_phase_factor(t_safe, t_ref, mc.r3les(), mc.r4les(), r5les, true);
         let zew = r2es * ew;
-        (zew, zew * r5les / (dl * dl))
+        (zew, zew * desu_w)
     } else if alpha <= 0.0 {
-        let ei = fast_exp_f64(mc.r3ies() * (t_safe - t_ref) / di);
+        let (ei, desu_i) =
+            tetens_single_phase_factor(t_safe, t_ref, mc.r3ies(), mc.r4ies(), r5ies, true);
         let zew = r2es * ei;
-        (zew, zew * r5ies / (di * di))
+        (zew, zew * desu_i)
     } else {
-        let ew = fast_exp_f64(mc.r3les() * (t_safe - t_ref) / dl);
-        let ei = fast_exp_f64(mc.r3ies() * (t_safe - t_ref) / di);
+        let (ew, desu_w) =
+            tetens_single_phase_factor(t_safe, t_ref, mc.r3les(), mc.r4les(), r5les, true);
+        let (ei, desu_i) =
+            tetens_single_phase_factor(t_safe, t_ref, mc.r3ies(), mc.r4ies(), r5ies, true);
         let zew = r2es * (alpha * ew + (1.0 - alpha) * ei);
-        let dzew_dt = r2es
-            * (dalpha_dt * (ew - ei)
-                + alpha * ew * r5les / (dl * dl)
-                + (1.0 - alpha) * ei * r5ies / (di * di));
+        let dzew_dt =
+            r2es * (dalpha_dt * (ew - ei) + alpha * ew * desu_w + (1.0 - alpha) * ei * desu_i);
         (zew, dzew_dt)
     };
     let es = (1.0 + tc.retv()) * zew;

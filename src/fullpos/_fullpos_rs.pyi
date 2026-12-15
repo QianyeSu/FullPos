@@ -4607,6 +4607,373 @@ def physics_diagnose_cloud_satadj(
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 
+# --- physics_land_surface.rs ---
+class LandSurfaceConstants:
+    def __new__(
+        cls,
+        *,
+        rvtmp2: float | None = None,
+        rsigma: float | None = None,
+        rlstt: float | None = None,
+        kappa: float | None = None,
+        pbl_height_m: float | None = None,
+        rugn: float | None = None,
+        rugna: float | None = None,
+        rugnb: float | None = None,
+        rsalin: float | None = None,
+        rh_ice_min_flk: float | None = None,
+        rvtrsr_low: float | None = None,
+        rvtrsr_high: float | None = None,
+        rlhaero: float | None = None,
+        rlhaeros: float | None = None,
+        rho_cp_snow_canopy: float | None = None,
+        rcepsw: float | None = None,
+        rvlamsk_desert: float | None = None,
+        rvlamsks_desert: float | None = None,
+        rvlamsk_snow: float | None = None,
+        rvlamsks_snow: float | None = None,
+        zepsf3: float | None = None,
+        vsurf_rva: float | None = None,
+        rsnlarge: float | None = None,
+        rsnlargesn: float | None = None,
+        rsnlargewt: float | None = None,
+        rsnsnow: float | None = None,
+        rsnsnowhveg: float | None = None,
+        rsnrttemp: float | None = None,
+        zsnow_glacier: float | None = None,
+        zsnow_sice: float | None = None,
+        rsn_glacier_thresh: float | None = None,
+        rqsncr: float | None = None,
+        rhoci: float | None = None,
+        rhoice: float | None = None,
+        rsminz: float | None = None,
+        fsntconda: float | None = None,
+        fsntcondb: float | None = None,
+        fsntcondc: float | None = None,
+        rlambdamin: float | None = None,
+        rlambdamax: float | None = None,
+        rlambdaice: float | None = None,
+        rlambdawat: float | None = None,
+        rkerst1: float | None = None,
+        rkerst2: float | None = None,
+        rkerst3: float | None = None,
+        rdaw1: float | None = None,
+        rtf1: float | None = None,
+        rtf2: float | None = None,
+        rclu: float | None = None,
+        rrsf1a: float | None = None,
+        rrsf1b: float | None = None,
+        rrsf1c: float | None = None,
+        rwcap: float | None = None,
+        rwpwp: float | None = None,
+        rwsat: float | None = None,
+        rlambdadry: float | None = None,
+        rlamsat1: float | None = None,
+        rvrsminb_default: float | None = None,
+        bare_soil_wilt_floor: float | None = None,
+        rurbtc: float | None = None,
+        rurbres: float | None = None,
+        urban_wall_albedo: float | None = None,
+        urban_road_albedo: float | None = None,
+        urban_canyon_hwr: float | None = None,
+        urban_sky_scatter_frac: float | None = None,
+        urban_tan_theta_floor: float | None = None,
+    ) -> LandSurfaceConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, float]) -> LandSurfaceConstants: ...
+    @property
+    def rvtmp2(self) -> float: ...
+    @property
+    def rsigma(self) -> float: ...
+    @property
+    def rlstt(self) -> float: ...
+    @property
+    def kappa(self) -> float: ...
+    @property
+    def pbl_height_m(self) -> float: ...
+    @property
+    def rugn(self) -> float: ...
+    @property
+    def rugna(self) -> float: ...
+    @property
+    def rugnb(self) -> float: ...
+    @property
+    def rsalin(self) -> float: ...
+    @property
+    def rh_ice_min_flk(self) -> float: ...
+    @property
+    def rvtrsr_low(self) -> float: ...
+    @property
+    def rvtrsr_high(self) -> float: ...
+    @property
+    def rlhaero(self) -> float: ...
+    @property
+    def rlhaeros(self) -> float: ...
+    @property
+    def rho_cp_snow_canopy(self) -> float: ...
+    @property
+    def rcepsw(self) -> float: ...
+    @property
+    def rvlamsk_desert(self) -> float: ...
+    @property
+    def rvlamsks_desert(self) -> float: ...
+    @property
+    def rvlamsk_snow(self) -> float: ...
+    @property
+    def rvlamsks_snow(self) -> float: ...
+    @property
+    def zepsf3(self) -> float: ...
+    @property
+    def vsurf_rva(self) -> float: ...
+    @property
+    def rsnlarge(self) -> float: ...
+    @property
+    def rsnlargesn(self) -> float: ...
+    @property
+    def rsnlargewt(self) -> float: ...
+    @property
+    def rsnsnow(self) -> float: ...
+    @property
+    def rsnsnowhveg(self) -> float: ...
+    @property
+    def rsnrttemp(self) -> float: ...
+    @property
+    def zsnow_glacier(self) -> float: ...
+    @property
+    def zsnow_sice(self) -> float: ...
+    @property
+    def rsn_glacier_thresh(self) -> float: ...
+    @property
+    def rqsncr(self) -> float: ...
+    @property
+    def rhoci(self) -> float: ...
+    @property
+    def rhoice(self) -> float: ...
+    @property
+    def rsminz(self) -> float: ...
+    @property
+    def fsntconda(self) -> float: ...
+    @property
+    def fsntcondb(self) -> float: ...
+    @property
+    def fsntcondc(self) -> float: ...
+    @property
+    def rlambdamin(self) -> float: ...
+    @property
+    def rlambdamax(self) -> float: ...
+    @property
+    def rlambdaice(self) -> float: ...
+    @property
+    def rlambdawat(self) -> float: ...
+    @property
+    def rkerst1(self) -> float: ...
+    @property
+    def rkerst2(self) -> float: ...
+    @property
+    def rkerst3(self) -> float: ...
+    @property
+    def rdaw1(self) -> float: ...
+    @property
+    def rtf1(self) -> float: ...
+    @property
+    def rtf2(self) -> float: ...
+    @property
+    def rclu(self) -> float: ...
+    @property
+    def rrsf1a(self) -> float: ...
+    @property
+    def rrsf1b(self) -> float: ...
+    @property
+    def rrsf1c(self) -> float: ...
+    @property
+    def rwcap(self) -> float: ...
+    @property
+    def rwpwp(self) -> float: ...
+    @property
+    def rwsat(self) -> float: ...
+    @property
+    def rlambdadry(self) -> float: ...
+    @property
+    def rlamsat1(self) -> float: ...
+    @property
+    def rvrsminb_default(self) -> float: ...
+    @property
+    def bare_soil_wilt_floor(self) -> float: ...
+    @property
+    def rurbtc(self) -> float: ...
+    @property
+    def rurbres(self) -> float: ...
+    @property
+    def urban_wall_albedo(self) -> float: ...
+    @property
+    def urban_road_albedo(self) -> float: ...
+    @property
+    def urban_canyon_hwr(self) -> float: ...
+    @property
+    def urban_sky_scatter_frac(self) -> float: ...
+    @property
+    def urban_tan_theta_floor(self) -> float: ...
+    @property
+    def is_default(self) -> bool: ...
+    def to_dict(self) -> dict[str, float]: ...
+    def overrides(self) -> dict[str, float]: ...
+    def replace(self, **kwargs: float | None) -> LandSurfaceConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
+
+def physics_diagnose_surface_kinematic_fluxes(
+    u: Any,
+    v: Any,
+    t: Any,
+    q: Any,
+    ps: Any,
+    cptgz_lev: Any,
+    cpts: Any,
+    qs: Any,
+    cfm: Any,
+    cfh: Any,
+    cfq: Any,
+    cair: Any,
+    csat: Any,
+    *,
+    u_curr: Any | None = None,
+    v_curr: Any | None = None,
+    dt: float = 900.0,
+    rvdifts: float = 1.5,
+    land_constants: LandSurfaceConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_skin_conductivity(
+    tskm1m: Any,
+    tsrf: Any,
+    snm_top: Any,
+    rsn_top: Any,
+    ldsice: Any,
+    ktvl: Any,
+    ktvh: Any,
+    *,
+    snm_total: Any | None = None,
+    wsa_top: Any | None = None,
+    ksoty: Any | None = None,
+    rvlamskl: Any | None = None,
+    rvlamsksl: Any | None = None,
+    rvlamskh: Any | None = None,
+    rvlamsksh: Any | None = None,
+    rlambdadrym: Any | None = None,
+    rwsatm: Any | None = None,
+    rlamsat1m: Any | None = None,
+    dt: float = 900.0,
+    lsicoup: bool = False,
+    leskti5: bool = True,
+    leskti8: bool = True,
+    land_constants: LandSurfaceConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_surface_energy_balance(
+    sskm1m: Any,
+    tskm1m: Any,
+    qskm1m: Any,
+    dqsdt: Any,
+    rhochu: Any,
+    rhocqu: Any,
+    alphal: Any,
+    alphas: Any,
+    ssrfl: Any,
+    frti: Any,
+    tsrf: Any,
+    lamsk: Any,
+    slrfl: Any,
+    tskrad: Any,
+    emis: Any,
+    asl: Any,
+    bsl: Any,
+    aql: Any,
+    bql: Any,
+    *,
+    hlice: Any | None = None,
+    lelwdd: bool = False,
+    lelwtl: bool = False,
+    land_constants: LandSurfaceConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_surface_canopy_resistance(
+    wsa_m1m: Any,
+    tsa_m1m: Any,
+    t_lev: Any,
+    q_lev: Any,
+    p_surf: Any,
+    tsk_m1m: Any,
+    srfd: Any,
+    raq: Any,
+    plail: Any,
+    plaih: Any,
+    frti_7: Any,
+    frti_8: Any,
+    frti_9: Any,
+    ktvl: Any,
+    ktvh: Any,
+    ksoty: Any,
+    *,
+    soil_depths: Any | None = None,
+    rvcovl: Any | None = None,
+    rvcovh: Any | None = None,
+    rvhstrl: Any | None = None,
+    rvhstrh: Any | None = None,
+    rvrsminl: Any | None = None,
+    rvrsminh: Any | None = None,
+    rvrsminb: Any | None = None,
+    wetb_in: Any | None = None,
+    wetl_in: Any | None = None,
+    wetlu_in: Any | None = None,
+    weth_in: Any | None = None,
+    weths_in: Any | None = None,
+    tile: int = 4,
+    leocsa: bool = False,
+    levgen: bool = True,
+    leurban: bool = True,
+    land_constants: LandSurfaceConstants | Mapping[str, float] | None = None,
+    moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_surface_evap_partition(
+    wlmx: Any,
+    t_lev: Any,
+    q_lev: Any,
+    p_surf: Any,
+    tsk_m1m: Any,
+    tsa_m1m: Any,
+    qs: Any,
+    cfq: Any,
+    wetb: Any,
+    wetl: Any,
+    wetlu: Any,
+    weth: Any,
+    weths: Any,
+    *,
+    tile: int = 4,
+    dt: float = 900.0,
+    land_constants: LandSurfaceConstants | Mapping[str, float] | None = None,
+    constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+) -> dict[str, NDArray[Any]]: ...
+def physics_diagnose_urban_canyon_albedo(
+    mu0: Any,
+    *,
+    wall_albedo: Any | None = None,
+    road_albedo: Any | None = None,
+    canyon_hwr: Any | None = None,
+    land_constants: LandSurfaceConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+def physics_diagnose_surface_gust(
+    z0m: Any,
+    buom: Any,
+    ustar: Any,
+    u10m: Any,
+    v10m: Any,
+    *,
+    land_constants: LandSurfaceConstants | Mapping[str, float] | None = None,
+) -> NDArray[Any]: ...
+
 # --- remap_927.rs ---
 def apache_remap_927(
     t: Any,

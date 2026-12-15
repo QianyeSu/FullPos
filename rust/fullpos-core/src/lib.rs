@@ -47,7 +47,10 @@ pub use runtime_config::{
     reset_runtime_config, set_runtime_config, snapshot as runtime_config_snapshot, RuntimeConfig,
     RuntimeConfigUpdate,
 };
-pub use thermo::{eval_troplev_stability_hit, troplev_stability_col};
+pub use thermo::{
+    clamp_max_nan, clamp_min_nan, eval_troplev_stability_hit, troplev_stability_col,
+    wind_gust_turbulent_term, wind_gust_turbulent_term_with_ratio,
+};
 pub use thermo_constants::ThermodynamicConstants;
 pub use thread_pool::{
     active_rayon_threads, clear_pool_cache, current_scoped_threads, run_with_resolved,

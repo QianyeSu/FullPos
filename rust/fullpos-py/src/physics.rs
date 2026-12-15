@@ -280,6 +280,8 @@ mod physics_convection;
 mod physics_eddy_diffusivity;
 #[path = "physics_gravity_wave.rs"]
 mod physics_gravity_wave;
+#[path = "physics_land_surface.rs"]
+mod physics_land_surface;
 #[path = "physics_pbl.rs"]
 mod physics_pbl;
 #[path = "physics_rad_micro.rs"]
@@ -1648,5 +1650,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     physics_gravity_wave::register_physics_gravity_wave(m)?;
     physics_rad_micro::register(m)?;
     physics_supersat::register(m)?;
+    physics_land_surface::register(m)?;
     Ok(())
 }
