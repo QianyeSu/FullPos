@@ -34,7 +34,7 @@ from .._xarray_compat import import_xarray, is_dataarray
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._column_batch import run_multi_field_column_op
-from ._dispatch import run_pointwise_slabbed
+from ._dispatch import _resolve_work_dtype, run_pointwise_slabbed
 from .clouds_fog import _normalize_enum
 from .moist_thermo import (
     _append_domain_history,
@@ -277,17 +277,13 @@ def coerce_drydep_constants(
     )
 
 
-def _infer_float_dtype(items: Sequence[Any]) -> np.dtype[Any]:
-    saw = False
-    for item in items:
-        if item is None:
-            continue
-        saw = True
-        raw_dt = getattr(item, "dtype", None)
-        dt = np.dtype(raw_dt) if raw_dt is not None else np.asarray(item).dtype
-        if dt != np.float32:
-            return np.dtype(np.float64)
-    return np.dtype(np.float32) if saw else np.dtype(np.float64)
+def _validate_int_index_array(val: Any, name: str) -> None:
+    if isinstance(val, bool):
+        raise TypeError(f"{name} must have an integer dtype (not bool/float), got bool")
+    raw_dt = getattr(val, "dtype", None)
+    dt = np.dtype(raw_dt) if raw_dt is not None else np.asarray(val).dtype
+    if not np.issubdtype(dt, np.integer) or np.issubdtype(dt, np.bool_):
+        raise TypeError(f"{name} must have an integer dtype (not bool/float), got {dt!s}")
 
 
 def _cast_opt(arr: np.ndarray | None, dtype: np.dtype[Any]) -> np.ndarray | None:
@@ -717,6 +713,12 @@ def diagnose_aerosol_dry_deposition_velocity(
         _AER_DRYDEP_ALIASES,
         "one of 'zhang01', 'emerson20', or 'zhang14'",
     )
+    if eff_scheme == "zhang14" and veg_ifs is None:
+        raise ValueError("scheme='zhang14' requires veg_ifs")
+    _validate_int_index_array(season_we, "season_we")
+    _validate_int_index_array(veg_zh, "veg_zh")
+    if veg_ifs is not None:
+        _validate_int_index_array(veg_ifs, "veg_ifs")
     resolved_dc = coerce_drydep_constants(drydep_constants)
     resolved_consts = coerce_constants(constants)
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
@@ -726,9 +728,10 @@ def diagnose_aerosol_dry_deposition_velocity(
         "drydep_constants",
         resolved_dc,
     )
-    float_dt = _infer_float_dtype(
+    float_dt = _resolve_work_dtype(
         (rho_p, wet_diameter, sigma, z0m, ustar, temperature, rho_air, lai, dust_rebound, ra)
     )
+    i32 = np.dtype(np.int32)
     prim, extras = _prepare_pointwise_inputs(
         rho_p,
         (
@@ -763,8 +766,8 @@ def diagnose_aerosol_dry_deposition_velocity(
         ra_a: np.ndarray | None,
     ) -> tuple[Any, Any]:
         res = native_fn(
-            swe.astype(np.int32, copy=False),
-            vzh.astype(np.int32, copy=False),
+            swe,
+            vzh,
             rp.astype(float_dt, copy=False),
             wd.astype(float_dt, copy=False),
             sg.astype(float_dt, copy=False),
@@ -772,7 +775,7 @@ def diagnose_aerosol_dry_deposition_velocity(
             ust.astype(float_dt, copy=False),
             temp.astype(float_dt, copy=False),
             rair.astype(float_dt, copy=False),
-            veg_ifs=None if vifs is None else vifs.astype(np.int32, copy=False),
+            veg_ifs=vifs,
             lai=_cast_opt(lai_a, float_dt),
             dust_rebound=_cast_opt(reb_a, float_dt),
             ra=_cast_opt(ra_a, float_dt),
@@ -797,6 +800,21 @@ def diagnose_aerosol_dry_deposition_velocity(
         output_names=_AER_DRYDEP_FIELDS,
         n_outputs=2,
         output_dtypes=(float_dt, float_dt),
+        input_dtypes=(
+            None,
+            i32,
+            i32,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            i32,
+            None,
+            None,
+            None,
+        ),
     )
     return _wrap_pointwise_dict(
         outputs,
@@ -838,6 +856,8 @@ def diagnose_drydep_season_landuse(
         _SEASON_ALIASES,
         "one of 'wesely', 'zhang', or 'zhang_one'",
     )
+    _validate_int_index_array(tile, "tile")
+    _validate_int_index_array(veg_ifs, "veg_ifs")
     resolved_dc = coerce_drydep_constants(drydep_constants)
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
     native_fn = load_native_fn("physics_diagnose_drydep_season_landuse")
@@ -851,8 +871,8 @@ def diagnose_drydep_season_landuse(
     def _kernel(lat_a: np.ndarray, tile_a: np.ndarray, veg_a: np.ndarray) -> tuple[Any, Any]:
         res = native_fn(
             lat_a,
-            tile_a.astype(np.int32, copy=False),
-            veg_a.astype(np.int32, copy=False),
+            tile_a,
+            veg_a,
             month=eff_month,
             day=eff_day,
             scheme=eff_scheme,
@@ -875,6 +895,7 @@ def diagnose_drydep_season_landuse(
         output_names=_SEASON_FIELDS,
         n_outputs=2,
         output_dtypes=(i32, i32),
+        input_dtypes=(None, i32, i32),
     )
     return _wrap_pointwise_dict(
         outputs,
@@ -995,8 +1016,19 @@ def diagnose_drydep_surface_resistance(
         _SURF_ALIASES,
         "one of 'wesely', 'geos_chem', or 'geos_chem_v2'",
     )
-    if eff_scheme == "geos_chem_v2" and kchem_drydep == 3 and (cos_sza is None or pressure is None):
-        raise ValueError("scheme='geos_chem_v2' with kchem_drydep=3 requires cos_sza and pressure")
+    if eff_scheme == "geos_chem_v2":
+        eff_kchem = _check_positive_int(kchem_drydep, "kchem_drydep", 3, 4)
+        if eff_kchem == 3 and (cos_sza is None or pressure is None):
+            raise ValueError(
+                "scheme='geos_chem_v2' with kchem_drydep=3 requires cos_sza and pressure"
+            )
+    else:
+        eff_kchem = int(kchem_drydep)
+    _validate_int_index_array(tile, "tile")
+    _validate_int_index_array(tile_nowet, "tile_nowet")
+    _validate_int_index_array(veg_type, "veg_type")
+    if season_we is not None:
+        _validate_int_index_array(season_we, "season_we")
     resolved_dc = coerce_drydep_constants(drydep_constants)
     resolved_consts = coerce_constants(constants)
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
@@ -1006,7 +1038,8 @@ def diagnose_drydep_surface_resistance(
         "drydep_constants",
         resolved_dc,
     )
-    float_dt = _infer_float_dtype((ts, solar_rad, rsto, lai, cos_sza, pressure))
+    float_dt = _resolve_work_dtype((ts, solar_rad, rsto, lai, cos_sza, pressure))
+    i32 = np.dtype(np.int32)
     prim, extras = _prepare_pointwise_inputs(
         ts,
         (solar_rad, rsto, tile, tile_nowet, veg_type, season_we, lai, cos_sza, pressure),
@@ -1028,20 +1061,20 @@ def diagnose_drydep_surface_resistance(
             ts_a.astype(float_dt, copy=False),
             fso_a.astype(float_dt, copy=False),
             rsto_a.astype(float_dt, copy=False),
-            tile_a.astype(np.int32, copy=False),
-            tnw_a.astype(np.int32, copy=False),
-            veg_a.astype(np.int32, copy=False),
+            tile_a,
+            tnw_a,
+            veg_a,
             species=str(species),
             henry=float(henry),
             henry_exp=float(henry_exp),
             diffusivity_ratio=float(diffusivity_ratio),
             reactivity=float(reactivity),
-            season_we=None if sea_a is None else sea_a.astype(np.int32, copy=False),
+            season_we=sea_a,
             lai=_cast_opt(lai_a, float_dt),
             cos_sza=_cast_opt(csza_a, float_dt),
             molar_mass=float(molar_mass),
             pressure=_cast_opt(pres_a, float_dt),
-            kchem_drydep=int(kchem_drydep),
+            kchem_drydep=eff_kchem,
             scheme=eff_scheme,
             drydep_constants=resolved_dc,
             constants=resolved_consts,
@@ -1062,6 +1095,7 @@ def diagnose_drydep_surface_resistance(
         extra_attrs=_FIELD_ATTRS["rc"],
         output_names=("rc",),
         output_dtypes=(float_dt,),
+        input_dtypes=(None, None, None, i32, i32, i32, i32, None, None, None),
     )
 
 
@@ -1119,10 +1153,15 @@ def diagnose_gas_dry_deposition_velocity(
         "one of 'wesely' or 'geos_chem'",
     )
     if eff_scheme == "geos_chem":
+        eff_kchem = _check_positive_int(kchem_drydep, "kchem_drydep", 2, 4)
         if pressure is None:
             raise ValueError("scheme='geos_chem' requires pressure")
-        if kchem_drydep == 3 and cos_sza is None:
+        if eff_kchem == 3 and cos_sza is None:
             raise ValueError("scheme='geos_chem' with kchem_drydep=3 requires cos_sza")
+    else:
+        eff_kchem = int(kchem_drydep)
+    _validate_int_index_array(ktvl, "ktvl")
+    _validate_int_index_array(ktvh, "ktvh")
     resolved_dc = coerce_drydep_constants(drydep_constants)
     resolved_consts = coerce_constants(constants)
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
@@ -1181,7 +1220,7 @@ def diagnose_gas_dry_deposition_velocity(
                 diffusivity_ratio=float(diffusivity_ratio),
                 reactivity=float(reactivity),
                 molar_mass=float(molar_mass),
-                kchem_drydep=int(kchem_drydep),
+                kchem_drydep=eff_kchem,
                 scheme=eff_scheme,
                 drydep_constants=resolved_dc,
                 constants=resolved_consts,

@@ -173,6 +173,76 @@ pub struct DryDepositionConstants {
     pub zhang01_eim_exp: f64,
     /// Fallback maximum aerosol surface resistance in `AER_DRYDEPVELZH14` [s m-1] (`100000.0`).
     pub vdep_max_res_zh14: f64,
+    /// Zhang & He (2014) fine-mode diameter boundary [m] (`2.5e-6`).
+    pub zh14_fine_diam_max: f64,
+    /// Zhang & He (2014) fine-mode LAI exponential factor [-] (`1.5`).
+    pub zh14_lai_exp_coeff: f64,
+    /// Zhang & He (2014) coarse-mode diameter boundary [m] (`10.0e-6`).
+    pub zh14_coarse_diam_max: f64,
+    /// Zhang & He (2014) minimum valid deposition velocity threshold [m s-1] (`1.0e-6`).
+    pub zh14_vds_min: f64,
+    /// Reference temperature for Henry/dissociation adjustment [K] (`298.0`).
+    pub henry_t_ref: f64,
+    /// NH3 first dissociation constant at `henry_t_ref` [mol L-1] (`1.7e-5`).
+    pub nh3_ka1_ref: f64,
+    /// NH3 dissociation exponential temperature coefficient [K] (`-450.0`).
+    pub nh3_ka1_exp: f64,
+    /// Water ion product at `henry_t_ref` [(mol L-1)^2] (`1.0e-14`).
+    pub nh3_kw_ref: f64,
+    /// Water ion product exponential temperature coefficient [K] (`-6718.0`).
+    pub nh3_kw_exp: f64,
+    /// Mesophyll resistance reactivity scale [s m-1] (`100.0`).
+    pub rmes_reactivity_coeff: f64,
+    /// Mesophyll resistance Henry scale (Wesely / CTESSEL) [-] (`3.3e-4`).
+    pub rmes_henry_coeff: f64,
+    /// Leaf cuticular/ground Henry divisor scale [-] (`1.0e-5`).
+    pub rlu_henry_coeff: f64,
+    /// Wet outer-leaf cuticular resistance multiplier (`0.75`).
+    pub zluow_coeff: f64,
+    /// Wet-canopy cuticular Henry sensitivity coefficient (`1.0e-7`).
+    pub zluprod_henry_coeff: f64,
+    /// Buoyant convection aerodynamic resistance scale [s m-1] (`100.0`).
+    pub zdc_scale: f64,
+    /// Buoyant convection insolation numerator [W m-2] (`1000.0`).
+    pub zdc_rad_num: f64,
+    /// Buoyant convection insolation offset [W m-2] (`10.0`).
+    pub zdc_rad_offset: f64,
+    /// Baldocchi polynomial LAI lower bound [m2 m-2] (`0.2`).
+    pub biofit_lai_min: f64,
+    /// Baldocchi polynomial LAI upper bound / scale [m2 m-2] (`11.0`).
+    pub biofit_lai_max: f64,
+    /// Baldocchi polynomial cos(SZA) lower bound [-] (`0.05`).
+    pub biofit_suncos_min: f64,
+    /// Baldocchi polynomial cloud fraction [-] (`0.05` f32 widened).
+    pub biofit_cfrac: f64,
+    /// Baldocchi polynomial minimum output floor [-] (`0.1`).
+    pub biofit_min: f64,
+    /// GEOS-Chem v2 fallback cuticular resistance [s m-1] (`1.0e6`).
+    pub gc_v2_lu_fallback: f64,
+    /// GEOS-Chem v2 infinite-resistance sentinel [s m-1] (`1.0e12`).
+    pub gc_v2_res_inf: f64,
+    /// GEOS-Chem v2 stomatal temperature window minimum [K] (`273.16`).
+    pub gc_v2_t_min_stom: f64,
+    /// GEOS-Chem v2 stomatal temperature window maximum [K] (`313.14`).
+    pub gc_v2_t_max_stom: f64,
+    /// GEOS-Chem v2 stomatal temperature formula numerator [K^2] (`400.0`).
+    pub gc_v2_t_num_stom: f64,
+    /// GEOS-Chem v2 stomatal temperature zero point [K] (`273.15`).
+    pub gc_v2_t0_stom: f64,
+    /// GEOS-Chem v2 stomatal temperature upper asymptote [K] (`313.15`).
+    pub gc_v2_t1_stom: f64,
+    /// GEOS-Chem v2 out-of-range stomatal stress multiplier [-] (`100.0`).
+    pub gc_v2_gfac_fallback: f64,
+    /// Water vapor molar mass in `DDR_SURF_RES_GC_V2` [kg mol-1] (`18.0e-3`).
+    pub mw_h2o_gc: f64,
+    /// GEOS-Chem v2 mesophyll Henry divisor (`3000.0`).
+    pub gc_v2_rmes_henry_div: f64,
+    /// GEOS-Chem v2 non-vegetated stomatal resistance (`kchem=4`) [s m-1] (`1.0e5`).
+    pub gc_v2_nonveg_stom: f64,
+    /// GEOS-Chem v2 maximum O3 over-water resistance [s m-1] (`999999.0`).
+    pub gc_v2_o3_water_max: f64,
+    /// GEOS-Chem v2 general maximum surface resistance [s m-1] (`9999.0`).
+    pub gc_v2_rc_max: f64,
 }
 
 const DEFAULT_DRYDEP_CONSTANTS: DryDepositionConstants = DryDepositionConstants {
@@ -222,6 +292,41 @@ const DEFAULT_DRYDEP_CONSTANTS: DryDepositionConstants = DryDepositionConstants 
     zhang01_ein_coeff: 0.5,
     zhang01_eim_exp: 2.0,
     vdep_max_res_zh14: 100_000.0,
+    zh14_fine_diam_max: 2.5e-6,
+    zh14_lai_exp_coeff: 1.5,
+    zh14_coarse_diam_max: 10.0e-6,
+    zh14_vds_min: 1.0e-6,
+    henry_t_ref: 298.0,
+    nh3_ka1_ref: 1.7e-5,
+    nh3_ka1_exp: -450.0,
+    nh3_kw_ref: 1.0e-14,
+    nh3_kw_exp: -6718.0,
+    rmes_reactivity_coeff: 100.0,
+    rmes_henry_coeff: 3.3e-4,
+    rlu_henry_coeff: 1.0e-5,
+    zluow_coeff: 0.75,
+    zluprod_henry_coeff: 1.0e-7,
+    zdc_scale: 100.0,
+    zdc_rad_num: 1000.0,
+    zdc_rad_offset: 10.0,
+    biofit_lai_min: 0.2,
+    biofit_lai_max: 11.0,
+    biofit_suncos_min: 0.05,
+    biofit_cfrac: 0.05_f32 as f64,
+    biofit_min: 0.1,
+    gc_v2_lu_fallback: 1.0e6,
+    gc_v2_res_inf: 1.0e12,
+    gc_v2_t_min_stom: 273.16,
+    gc_v2_t_max_stom: 313.14,
+    gc_v2_t_num_stom: 400.0,
+    gc_v2_t0_stom: 273.15,
+    gc_v2_t1_stom: 313.15,
+    gc_v2_gfac_fallback: 100.0,
+    mw_h2o_gc: 18.0e-3,
+    gc_v2_rmes_henry_div: 3000.0,
+    gc_v2_nonveg_stom: 1.0e5,
+    gc_v2_o3_water_max: 999_999.0,
+    gc_v2_rc_max: 9999.0,
 };
 
 impl Default for DryDepositionConstants {
@@ -277,12 +382,82 @@ impl DryDepositionConstants {
             ("zhang01_ein_coeff", self.zhang01_ein_coeff),
             ("zhang01_eim_exp", self.zhang01_eim_exp),
             ("vdep_max_res_zh14", self.vdep_max_res_zh14),
+            ("zh14_fine_diam_max", self.zh14_fine_diam_max),
+            ("zh14_coarse_diam_max", self.zh14_coarse_diam_max),
+            ("zh14_vds_min", self.zh14_vds_min),
+            ("henry_t_ref", self.henry_t_ref),
+            ("nh3_ka1_ref", self.nh3_ka1_ref),
+            ("nh3_kw_ref", self.nh3_kw_ref),
+            ("rmes_reactivity_coeff", self.rmes_reactivity_coeff),
+            ("rmes_henry_coeff", self.rmes_henry_coeff),
+            ("rlu_henry_coeff", self.rlu_henry_coeff),
+            ("zluow_coeff", self.zluow_coeff),
+            ("zluprod_henry_coeff", self.zluprod_henry_coeff),
+            ("zdc_scale", self.zdc_scale),
+            ("zdc_rad_num", self.zdc_rad_num),
+            ("zdc_rad_offset", self.zdc_rad_offset),
+            ("biofit_lai_min", self.biofit_lai_min),
+            ("biofit_lai_max", self.biofit_lai_max),
+            ("biofit_min", self.biofit_min),
+            ("gc_v2_lu_fallback", self.gc_v2_lu_fallback),
+            ("gc_v2_res_inf", self.gc_v2_res_inf),
+            ("gc_v2_t_min_stom", self.gc_v2_t_min_stom),
+            ("gc_v2_t_max_stom", self.gc_v2_t_max_stom),
+            ("gc_v2_t_num_stom", self.gc_v2_t_num_stom),
+            ("gc_v2_t0_stom", self.gc_v2_t0_stom),
+            ("gc_v2_t1_stom", self.gc_v2_t1_stom),
+            ("gc_v2_gfac_fallback", self.gc_v2_gfac_fallback),
+            ("mw_h2o_gc", self.mw_h2o_gc),
+            ("gc_v2_rmes_henry_div", self.gc_v2_rmes_henry_div),
+            ("gc_v2_nonveg_stom", self.gc_v2_nonveg_stom),
+            ("gc_v2_o3_water_max", self.gc_v2_o3_water_max),
+            ("gc_v2_rc_max", self.gc_v2_rc_max),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "DryDepositionConstants.{name} must be finite and positive, got {val}"
                 )));
             }
+        }
+        for (name, val) in [
+            ("zh14_lai_exp_coeff", self.zh14_lai_exp_coeff),
+            ("nh3_ka1_exp", self.nh3_ka1_exp),
+            ("nh3_kw_exp", self.nh3_kw_exp),
+        ] {
+            if !val.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "DryDepositionConstants.{name} must be finite, got {val}"
+                )));
+            }
+        }
+        if self.zh14_fine_diam_max >= self.zh14_coarse_diam_max {
+            return Err(FullposError::InvalidArgument(format!(
+                "DryDepositionConstants.(zh14_fine_diam_max, zh14_coarse_diam_max) must satisfy fine < coarse, got ({}, {})",
+                self.zh14_fine_diam_max, self.zh14_coarse_diam_max
+            )));
+        }
+        if self.biofit_lai_min >= self.biofit_lai_max {
+            return Err(FullposError::InvalidArgument(format!(
+                "DryDepositionConstants.(biofit_lai_min, biofit_lai_max) must satisfy min < max, got ({}, {})",
+                self.biofit_lai_min, self.biofit_lai_max
+            )));
+        }
+        if self.gc_v2_t_min_stom >= self.gc_v2_t_max_stom
+            || self.gc_v2_t0_stom >= self.gc_v2_t1_stom
+        {
+            return Err(FullposError::InvalidArgument(
+                "DryDepositionConstants stomatal temperature bounds must satisfy min < max and t0 < t1"
+                    .to_string(),
+            ));
+        }
+        if !self.biofit_suncos_min.is_finite()
+            || self.biofit_suncos_min <= 0.0
+            || self.biofit_suncos_min > 1.0
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "DryDepositionConstants.biofit_suncos_min must be in (0, 1], got {}",
+                self.biofit_suncos_min
+            )));
         }
         if !self.em20_eb_exp.is_finite() || self.em20_eb_exp >= 0.0 {
             return Err(FullposError::InvalidArgument(format!(
@@ -299,6 +474,7 @@ impl DryDepositionConstants {
         for (name, val) in [
             ("min_tile_frac", self.min_tile_frac),
             ("wet_veg_thresh", self.wet_veg_thresh),
+            ("biofit_cfrac", self.biofit_cfrac),
         ] {
             if !val.is_finite() || !(0.0..=1.0).contains(&val) {
                 return Err(FullposError::InvalidArgument(format!(
@@ -797,13 +973,17 @@ fn aer_drydepvel_core(
                 13 | 20 => 8,
                 _ => unreachable!(),
             };
-            let zvds = if wetd < 2.5e-6 {
+            let zvds = if wetd < c.zh14_fine_diam_max {
                 if jland >= 10 {
-                    ZH14_ZA1[jland2] * ustar * (1.5 * lai / ZH14_LAIMAX[jland]).max(0.0).exp()
+                    ZH14_ZA1[jland2]
+                        * ustar
+                        * (c.zh14_lai_exp_coeff * lai / ZH14_LAIMAX[jland])
+                            .max(0.0)
+                            .exp()
                 } else {
                     ZH14_ZA1[jland2] * ustar
                 }
-            } else if wetd < 10.0e-6 {
+            } else if wetd < c.zh14_coarse_diam_max {
                 let base = ZH14_ZB1[jland] * ustar
                     + ZH14_ZB2[jland] * ustar * ustar
                     + ZH14_ZB3[jland] * ustar.powi(3);
@@ -828,7 +1008,7 @@ fn aer_drydepvel_core(
                     base
                 }
             };
-            if zvds > 1.0e-6 {
+            if zvds > c.zh14_vds_min {
                 1.0 / zvds
             } else {
                 c.vdep_max_res_zh14
@@ -912,6 +1092,12 @@ pub fn diagnose_aerosol_dry_deposition_velocity_batch_with_constants<T: FullposF
         }
     }
 
+    if scheme == AerosolDryDepScheme::Zhang14 && veg_ifs.is_none() {
+        return Err(FullposError::InvalidArgument(
+            "veg_ifs is required when scheme is 'zhang14'".to_string(),
+        ));
+    }
+
     let env = resolve_drydep_env(constants, drydep_constants)?;
     let mut out = AerosolDryDepBatch {
         surface_resistance: vec![T::ZERO; n],
@@ -920,33 +1106,65 @@ pub fn diagnose_aerosol_dry_deposition_velocity_batch_with_constants<T: FullposF
     if n == 0 {
         return Ok(out);
     }
-
-    for i in 0..n {
-        let _z0 = z0m[i].to_f64();
-        let pvres = aer_drydepvel_core(
-            scheme,
-            season_we[i],
-            veg_ifs.map_or(1, |s| s[i]),
-            veg_zh[i],
-            lai.map_or(1.0, |s| s[i].to_f64()),
-            rho_p[i].to_f64(),
-            wet_diameter[i].to_f64(),
-            sigma[i].to_f64(),
-            ustar[i].to_f64(),
-            temperature[i].to_f64(),
-            rho_air[i].to_f64(),
-            dust_rebound.map_or(env.c.dust_rebound_default, |s| s[i].to_f64()),
-            &env,
-        )?;
-        let ra_v = ra.map_or(0.0, |s| s[i].to_f64());
-        let vdep = if !_z0.is_finite() || !ra_v.is_finite() || !pvres.is_finite() {
-            f64::NAN
-        } else {
-            1.0 / (ra_v + pvres)
-        };
-        out.surface_resistance[i] = T::from_f64(pvres);
-        out.deposition_velocity[i] = T::from_f64(vdep);
+    for &s in season_we {
+        if !(1..=5).contains(&s) {
+            return Err(FullposError::InvalidArgument(format!(
+                "season_we must be in 1..=5, got {s}"
+            )));
+        }
     }
+    for &z in veg_zh {
+        if !(1..=15).contains(&z) {
+            return Err(FullposError::InvalidArgument(format!(
+                "veg_zh must be in 1..=15, got {z}"
+            )));
+        }
+    }
+    if let Some(vi) = veg_ifs {
+        if scheme == AerosolDryDepScheme::Zhang14 {
+            for &v in vi {
+                if !(1..=20).contains(&v) {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "veg_ifs must be in 1..=20 for zhang14, got {v}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let p_res = ColTilePtr::new(&mut out.surface_resistance);
+    let p_vel = ColTilePtr::new(&mut out.deposition_velocity);
+    for_each_col_tile(n, |start, end| {
+        for i in start..end {
+            let _z0 = z0m[i].to_f64();
+            let pvres = aer_drydepvel_core(
+                scheme,
+                season_we[i],
+                veg_ifs.map_or(1, |s| s[i]),
+                veg_zh[i],
+                lai.map_or(1.0, |s| s[i].to_f64()),
+                rho_p[i].to_f64(),
+                wet_diameter[i].to_f64(),
+                sigma[i].to_f64(),
+                ustar[i].to_f64(),
+                temperature[i].to_f64(),
+                rho_air[i].to_f64(),
+                dust_rebound.map_or(env.c.dust_rebound_default, |s| s[i].to_f64()),
+                &env,
+            )
+            .unwrap_or(f64::NAN);
+            let ra_v = ra.map_or(0.0, |s| s[i].to_f64());
+            let vdep = if !_z0.is_finite() || !ra_v.is_finite() || !pvres.is_finite() {
+                f64::NAN
+            } else {
+                1.0 / (ra_v + pvres)
+            };
+            unsafe {
+                p_res.write(i, T::from_f64(pvres));
+                p_vel.write(i, T::from_f64(vdep));
+            }
+        }
+    });
     Ok(out)
 }
 
@@ -1120,6 +1338,11 @@ pub fn diagnose_drydep_season_landuse_batch_with_constants<T: FullposFloat>(
     scheme: DryDepSeasonScheme,
     drydep_constants: Option<&DryDepositionConstants>,
 ) -> Result<DryDepSeasonLanduseBatch> {
+    if !(1..=12).contains(&month) {
+        return Err(FullposError::InvalidArgument(format!(
+            "month must be in 1..=12, got {month}"
+        )));
+    }
     if !(1..=31).contains(&day) {
         return Err(FullposError::InvalidArgument(format!(
             "day must be in 1..=31, got {day}"
@@ -1131,12 +1354,35 @@ pub fn diagnose_drydep_season_landuse_batch_with_constants<T: FullposFloat>(
     let env = resolve_drydep_env(None, drydep_constants)?;
     let mut season = vec![0i32; n];
     let mut veg_type = vec![0i32; n];
-    for i in 0..n {
-        let (s, v) =
-            drydep_season_landuse_core(scheme, month, lat[i].to_f64(), tile[i], veg_ifs[i], &env)?;
-        season[i] = s;
-        veg_type[i] = v;
+    if n == 0 {
+        return Ok(DryDepSeasonLanduseBatch { season, veg_type });
     }
+    for v in lat {
+        if !v.to_f64().is_finite() {
+            return Err(FullposError::InvalidArgument(
+                "lat must be finite".to_string(),
+            ));
+        }
+    }
+    let p_season = ColTilePtr::new(&mut season);
+    let p_veg = ColTilePtr::new(&mut veg_type);
+    for_each_col_tile(n, |start, end| {
+        for i in start..end {
+            let (s, v) = drydep_season_landuse_core(
+                scheme,
+                month,
+                lat[i].to_f64(),
+                tile[i],
+                veg_ifs[i],
+                &env,
+            )
+            .unwrap_or((0, 0));
+            unsafe {
+                p_season.write(i, s);
+                p_veg.write(i, v);
+            }
+        }
+    });
     Ok(DryDepSeasonLanduseBatch { season, veg_type })
 }
 
@@ -1267,11 +1513,11 @@ fn compute_henry_effective(
     henry_exp: f64,
     c: &DryDepositionConstants,
 ) -> f64 {
-    let mut zhenry = henry * (henry_exp * (1.0 / pts - 1.0 / 298.0)).exp();
+    let mut zhenry = henry * (henry_exp * (1.0 / pts - 1.0 / c.henry_t_ref)).exp();
     if species == "NH3" {
-        let ztr = 1.0 / pts - 1.0 / 298.0;
-        let zka1 = 1.7e-5 * (-450.0 * ztr).exp();
-        let zkw = 1.0e-14 * (-6718.0 * ztr).exp();
+        let ztr = 1.0 / pts - 1.0 / c.henry_t_ref;
+        let zka1 = c.nh3_ka1_ref * (c.nh3_ka1_exp * ztr).exp();
+        let zkw = c.nh3_kw_ref * (c.nh3_kw_exp * ztr).exp();
         zhenry *= 1.0 + zka1 * c.h_plus / zkw;
     }
     zhenry
@@ -1295,19 +1541,21 @@ fn combine_wesely_veg_resistance(
     llwetveg: bool,
     c: &DryDepositionConstants,
 ) -> f64 {
-    let zluow = 0.75 * zlu + ztcor;
+    let zluow = c.zluow_coeff * zlu + ztcor;
     let zgssw = c.zgss_w + ztcor;
 
-    let mut zwrcveg = prsto * pxdimo + 1.0 / (100.0 * pxcf0 + 3.3e-4 * zhenry);
+    let mut zwrcveg =
+        prsto * pxdimo + 1.0 / (c.rmes_reactivity_coeff * pxcf0 + c.rmes_henry_coeff * zhenry);
     zwrcveg = 1.0 / zwrcveg;
 
-    let zludry = zlu / (pxcf0 + 1.0e-5 * zhenry) + ztcor;
+    let zludry = zlu / (pxcf0 + c.rlu_henry_coeff * zhenry) + ztcor;
     if llwetveg {
         match species {
             "O3" | "O3S" | "OX" => zwrcveg += 1.0 / zluow,
             "SO2" => zwrcveg += 1.0 / c.zlusw,
             _ => {
-                let zluprod = 1.0 / (1.0 / (3.0 * zludry) + 1.0e-7 * zhenry + pxcf0 / zluow);
+                let zluprod =
+                    1.0 / (1.0 / (3.0 * zludry) + c.zluprod_henry_coeff * zhenry + pxcf0 / zluow);
                 zwrcveg += 1.0 / zluprod;
             }
         }
@@ -1315,12 +1563,12 @@ fn combine_wesely_veg_resistance(
         zwrcveg += 1.0 / zludry;
     }
 
-    let zdc = 100.0 * (1.0 + 1000.0 / (pfrso + 10.0));
+    let zdc = c.zdc_scale * (1.0 + c.zdc_rad_num / (pfrso + c.zdc_rad_offset));
     match species {
         "O3" | "O3S" | "OX" => zwrcveg += 1.0 / (zclo + zdc),
         "SO2" => zwrcveg += 1.0 / (zcls + zdc),
         _ => {
-            let zclx = 1.0 / (1.0e-5 * zhenry / zcls + pxcf0 / zclo);
+            let zclx = 1.0 / (c.rlu_henry_coeff * zhenry / zcls + pxcf0 / zclo);
             zwrcveg += 1.0 / (zdc + zclx);
         }
     }
@@ -1332,7 +1580,7 @@ fn combine_wesely_veg_resistance(
         "O3" | "O3S" | "OX" => zwrcveg += 1.0 / (zgso + zac),
         "SO2" => zwrcveg += 1.0 / (zgss + zac),
         _ => {
-            let zgsx = 1.0 / (1.0e-5 * zhenry / zgss + pxcf0 / zgso);
+            let zgsx = 1.0 / (c.rlu_henry_coeff * zhenry / zgss + pxcf0 / zgso);
             zwrcveg += 1.0 / (zac + zgsx);
         }
     }
@@ -1346,20 +1594,27 @@ fn nonveg_surface_resistance(
     pxcf0: f64,
     zgss: f64,
     zgso: f64,
-    pprmax: f64,
+    c: &DryDepositionConstants,
 ) -> f64 {
     match species {
         "O3" | "O3S" | "OX" => zgso,
         "SO2" => zgss,
-        _ => (1.0 / (1.0e-5 * zhenry / zgss + pxcf0 / zgso)).min(pprmax),
+        _ => {
+            let v = 1.0 / (c.rlu_henry_coeff * zhenry / zgss + pxcf0 / zgso);
+            if v.is_nan() {
+                f64::NAN
+            } else {
+                v.min(c.pprmax)
+            }
+        }
     }
 }
 
 #[inline(never)]
-fn bio_fit_gc(lai: f64, cos_sza: f64) -> f64 {
-    let zlai = lai.clamp(0.2, 11.0) / 11.0;
-    let zsuncos = cos_sza.clamp(0.05, 1.0);
-    let zcfrac = 0.05_f32 as f64;
+fn bio_fit_gc(lai: f64, cos_sza: f64, c: &DryDepositionConstants) -> f64 {
+    let zlai = lai.clamp(c.biofit_lai_min, c.biofit_lai_max) / c.biofit_lai_max;
+    let zsuncos = cos_sza.clamp(c.biofit_suncos_min, 1.0);
+    let zcfrac = c.biofit_cfrac;
     let zterm = [1.0, zlai, zsuncos, zcfrac];
     let mut sum = 0.0_f64;
     let mut ik = 0usize;
@@ -1371,7 +1626,7 @@ fn bio_fit_gc(lai: f64, cos_sza: f64) -> f64 {
             }
         }
     }
-    sum.max(0.1)
+    sum.max(c.biofit_min)
 }
 
 #[inline(never)]
@@ -1450,78 +1705,84 @@ pub(crate) fn surf_res_core(
         };
         let k_idx = (ikveg_we - 1) as usize;
 
-        let zlu = if IRLU_GC[k_idx] >= 9999.0 || lai <= 0.0 {
-            1.0e6
+        let zlu = if IRLU_GC[k_idx] >= c.gc_v2_rc_max || lai <= 0.0 {
+            c.gc_v2_lu_fallback
         } else {
             let zlu0 = IRLU_GC[k_idx] / lai;
             (zlu0 + ztcor).min(2.0 * zlu0)
         };
         let mut zac = IRAC_GC[k_idx].max(1.0);
-        if zac >= 9999.0 {
-            zac = 1.0e12;
+        if zac >= c.gc_v2_rc_max {
+            zac = c.gc_v2_res_inf;
         }
         let mut zgss = IRGSS_GC[k_idx].max(1.0);
         zgss = (zgss + ztcor).min(2.0 * zgss);
-        if zgss >= 9999.0 {
-            zgss = 1.0e12;
+        if zgss >= c.gc_v2_rc_max {
+            zgss = c.gc_v2_res_inf;
         }
         let mut zgso = IRGSO_GC[k_idx].max(1.0);
         zgso = (zgso + ztcor).min(2.0 * zgso);
-        if zgso >= 9999.0 {
-            zgso = 1.0e12;
+        if zgso >= c.gc_v2_rc_max {
+            zgso = c.gc_v2_res_inf;
         }
         let mut zcls = IRCLS_GC[k_idx];
         zcls = (zcls + ztcor).min(2.0 * zcls);
-        if zcls >= 9999.0 {
-            zcls = 1.0e12;
+        if zcls >= c.gc_v2_rc_max {
+            zcls = c.gc_v2_res_inf;
         }
         let mut zclo = IRCLO_GC[k_idx];
         zclo = (zclo + ztcor).min(2.0 * zclo);
-        if zclo >= 9999.0 {
-            zclo = 1.0e12;
+        if zclo >= c.gc_v2_rc_max {
+            zclo = c.gc_v2_res_inf;
         }
 
         let zixx = if kchem_drydep == 3 {
             let mut zi = IRI_GC[k_idx];
-            if zi >= 9999.0 {
-                zi = 1.0e12;
+            if zi >= c.gc_v2_rc_max {
+                zi = c.gc_v2_res_inf;
             } else {
-                let zgfact = if pts > 273.16 && pts < 313.14 {
-                    400.0 / (pts - 273.15) / (313.15 - pts)
+                let zgfact = if pts > c.gc_v2_t_min_stom && pts < c.gc_v2_t_max_stom {
+                    c.gc_v2_t_num_stom / (pts - c.gc_v2_t0_stom) / (c.gc_v2_t1_stom - pts)
                 } else {
-                    100.0
+                    c.gc_v2_gfac_fallback
                 };
                 let zgfaci = if pfrso > 0.0 && lai > 0.0 {
-                    1.0 / bio_fit_gc(lai, cos_sza)
+                    1.0 / bio_fit_gc(lai, cos_sza, c)
                 } else {
-                    100.0
+                    c.gc_v2_gfac_fallback
                 };
                 zi *= zgfact * zgfaci;
             }
-            let diff_h2o = diff_gas_gc(pts, pressure, 18.0e-3, env.r_gas, env.rpi, c);
+            let diff_h2o = diff_gas_gc(pts, pressure, c.mw_h2o_gc, env.r_gas, env.rpi, c);
             let diff_x = diff_gas_gc(pts, pressure, molar_mass, env.r_gas, env.rpi, c);
-            zi * diff_h2o / diff_x + 1.0 / (zhenry / 3000.0 + 100.0 * reactivity)
+            zi * diff_h2o / diff_x
+                + 1.0 / (zhenry / c.gc_v2_rmes_henry_div + c.rmes_reactivity_coeff * reactivity)
         } else if matches!(tile_nowet, 4 | 6 | 7) {
-            prsto * diffusivity_ratio + 1.0 / (100.0 * reactivity + 3.3e-4 * zhenry)
+            prsto * diffusivity_ratio
+                + 1.0 / (c.rmes_reactivity_coeff * reactivity + c.rmes_henry_coeff * zhenry)
         } else {
-            1.0e5
+            c.gc_v2_nonveg_stom
         };
 
-        let zdc = 100.0 * (1.0 + 1000.0 / (pfrso + 10.0));
-        let zluxx = if zlu < 9999.0 {
-            zlu / (zhenry / 1.0e5 + reactivity)
+        let zdc = c.zdc_scale * (1.0 + c.zdc_rad_num / (pfrso + c.zdc_rad_offset));
+        let zluxx = if zlu < c.gc_v2_rc_max {
+            zlu / (zhenry * c.rlu_henry_coeff + reactivity)
         } else {
-            1.0e12
+            c.gc_v2_res_inf
         };
-        let zgsx = 1.0 / (zhenry / 1.0e5 / zgss + reactivity / zgso);
-        let zclx = 1.0 / (zhenry / 1.0e5 / zcls + reactivity / zclo);
+        let zgsx = 1.0 / (zhenry * c.rlu_henry_coeff / zgss + reactivity / zgso);
+        let zclx = 1.0 / (zhenry * c.rlu_henry_coeff / zcls + reactivity / zclo);
         let pwrc = 1.0 / (1.0 / zixx + 1.0 / zluxx + 1.0 / (zac + zgsx) + 1.0 / (zdc + zclx));
         let max_cap = if sp == "O3" && ikveg_we == 11 {
-            999_999.0
+            c.gc_v2_o3_water_max
         } else {
-            9999.0
+            c.gc_v2_rc_max
         };
-        return Ok(pwrc.clamp(1.0, max_cap));
+        return Ok(if pwrc.is_nan() {
+            f64::NAN
+        } else {
+            pwrc.clamp(1.0, max_cap)
+        });
     }
 
     // `Wesely` (`ddr_surf_res1`) & `GeosChem` (`ddr_surf_res_gc`)
@@ -1558,7 +1819,7 @@ pub(crate) fn surf_res_core(
                     reactivity,
                     ZRGSS_WE[s_idx][6].max(c.zeps2),
                     ZRGSO_WE[s_idx][6].max(c.zeps2),
-                    c.pprmax,
+                    c,
                 ),
                 3 => nonveg_surface_resistance(
                     sp,
@@ -1566,7 +1827,7 @@ pub(crate) fn surf_res_core(
                     reactivity,
                     c.zgss_w,
                     ZRGSO_WE[s_idx][8].max(c.zeps2) + ztcor,
-                    c.pprmax,
+                    c,
                 ),
                 2 | 5 | 7 | 8 => nonveg_surface_resistance(
                     sp,
@@ -1574,7 +1835,7 @@ pub(crate) fn surf_res_core(
                     reactivity,
                     ZRGSS_WE[s_idx][7].max(c.zeps2) + ztcor,
                     ZRGSO_WE[s_idx][7].max(c.zeps2) + ztcor,
-                    c.pprmax,
+                    c,
                 ),
                 4 | 6 => combine_wesely_veg_resistance(
                     sp,
@@ -1603,7 +1864,7 @@ pub(crate) fn surf_res_core(
                 reactivity,
                 IRGSS_GC[10].max(c.zeps2),
                 IRGSO_GC[10].max(c.zeps2),
-                c.pprmax,
+                c,
             ),
             3 => nonveg_surface_resistance(
                 sp,
@@ -1611,7 +1872,7 @@ pub(crate) fn surf_res_core(
                 reactivity,
                 c.zgss_w,
                 IRGSO_GC[8].max(c.zeps2) + ztcor,
-                c.pprmax,
+                c,
             ),
             2 | 5 | 7 | 8 | 10 => nonveg_surface_resistance(
                 sp,
@@ -1619,12 +1880,12 @@ pub(crate) fn surf_res_core(
                 reactivity,
                 IRGSS_GC[7] + ztcor,
                 IRGSO_GC[7] + ztcor,
-                c.pprmax,
+                c,
             ),
             4 | 6 => {
                 let mut zlu = IRLU_GC[v_idx].max(c.zeps2);
                 if lai <= 0.0 {
-                    zlu = 1.0e6;
+                    zlu = c.gc_v2_lu_fallback;
                 } else {
                     zlu /= lai;
                 }
@@ -1650,7 +1911,11 @@ pub(crate) fn surf_res_core(
         },
         SurfResScheme::GeosChemV2 => unreachable!(),
     };
-    Ok(pwrc.min(c.pprmax))
+    Ok(if pwrc.is_nan() {
+        f64::NAN
+    } else {
+        pwrc.min(c.pprmax)
+    })
 }
 
 /// Evaluate OpenIFS CY50R1 `DDR_SURF_RES1`, `DDR_SURF_RES_GC`, or `DDR_SURF_RES_GC_V2` [s m-1].
@@ -1690,40 +1955,70 @@ pub fn diagnose_drydep_surface_resistance_batch_with_constants<T: FullposFloat>(
             verify_len(name, s, n)?;
         }
     }
-    if scheme == SurfResScheme::GeosChemV2
-        && kchem_drydep == 3
-        && (cos_sza.is_none() || pressure.is_none())
-    {
-        return Err(FullposError::InvalidArgument(
-            "geos_chem_v2 with kchem_drydep=3 requires cos_sza and pressure".to_string(),
-        ));
+    if scheme == SurfResScheme::GeosChemV2 {
+        if kchem_drydep != 3 && kchem_drydep != 4 {
+            return Err(FullposError::InvalidArgument(format!(
+                "kchem_drydep must be 3 or 4 for geos_chem_v2, got {kchem_drydep}"
+            )));
+        }
+        if kchem_drydep == 3 && (cos_sza.is_none() || pressure.is_none()) {
+            return Err(FullposError::InvalidArgument(
+                "geos_chem_v2 with kchem_drydep=3 requires cos_sza and pressure".to_string(),
+            ));
+        }
     }
     let env = resolve_drydep_env(constants, drydep_constants)?;
     let mut out = vec![T::ZERO; n];
-    for i in 0..n {
-        let rc = surf_res_core(
-            scheme,
-            kchem_drydep,
-            species,
-            ts[i].to_f64(),
-            solar_rad[i].to_f64(),
-            rsto[i].to_f64(),
-            tile[i],
-            tile_nowet[i],
-            season_we.map_or(1, |s| s[i]),
-            veg_type[i],
-            lai.map_or(1.0, |s| s[i].to_f64()),
-            henry,
-            henry_exp,
-            diffusivity_ratio,
-            reactivity,
-            cos_sza.map_or(0.5, |s| s[i].to_f64()),
-            molar_mass,
-            pressure.map_or(101_325.0, |s| s[i].to_f64()),
-            &env,
-        )?;
-        out[i] = T::from_f64(rc);
+    if n == 0 {
+        return Ok(out);
     }
+    for &v in veg_type {
+        if !(1..=11).contains(&v) {
+            return Err(FullposError::InvalidArgument(format!(
+                "veg_type must be in 1..=11, got {v}"
+            )));
+        }
+    }
+    if scheme == SurfResScheme::Wesely {
+        if let Some(sw) = season_we {
+            for &s in sw {
+                if !(1..=5).contains(&s) {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "season_we must be in 1..=5 for wesely, got {s}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let p_out = ColTilePtr::new(&mut out);
+    for_each_col_tile(n, |start, end| {
+        for i in start..end {
+            let rc = surf_res_core(
+                scheme,
+                kchem_drydep,
+                species,
+                ts[i].to_f64(),
+                solar_rad[i].to_f64(),
+                rsto[i].to_f64(),
+                tile[i],
+                tile_nowet[i],
+                season_we.map_or(1, |s| s[i]),
+                veg_type[i],
+                lai.map_or(1.0, |s| s[i].to_f64()),
+                henry,
+                henry_exp,
+                diffusivity_ratio,
+                reactivity,
+                cos_sza.map_or(0.5, |s| s[i].to_f64()),
+                molar_mass,
+                pressure.map_or(101_325.0, |s| s[i].to_f64()),
+                &env,
+            )
+            .unwrap_or(f64::NAN);
+            unsafe { p_out.write(i, T::from_f64(rc)) };
+        }
+    });
     Ok(out)
 }
 
@@ -1766,6 +2061,10 @@ fn depvel_wsl_col(
         || !pfrso.is_finite()
         || !pkclev.is_finite()
         || !pustar.is_finite()
+        || !henry.is_finite()
+        || !henry_exp.is_finite()
+        || !diffusivity_ratio.is_finite()
+        || !reactivity.is_finite()
         || pkclev <= 0.0
         || pustar <= 0.0
         || pts <= 0.0
@@ -1887,6 +2186,11 @@ fn depvel_gc_col(
         || !pustar.is_finite()
         || !pressure.is_finite()
         || !cos_sza.is_finite()
+        || !henry.is_finite()
+        || !henry_exp.is_finite()
+        || !diffusivity_ratio.is_finite()
+        || !reactivity.is_finite()
+        || !molar_mass.is_finite()
         || pkclev <= 0.0
         || pustar <= 0.0
         || pts <= 0.0
@@ -2060,6 +2364,11 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
     verify_len("ktvl", ktvl, ncol)?;
     verify_len("ktvh", ktvh, ncol)?;
     if scheme == GasDryDepScheme::GeosChem {
+        if !(2..=4).contains(&kchem_drydep) {
+            return Err(FullposError::InvalidArgument(format!(
+                "kchem_drydep must be 2, 3, or 4 for geos_chem, got {kchem_drydep}"
+            )));
+        }
         if pressure.is_none() {
             return Err(FullposError::InvalidArgument(
                 "geos_chem gas dry deposition requires pressure".to_string(),
@@ -2070,6 +2379,10 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
                 "geos_chem gas dry deposition with kchem_drydep=3 requires cos_sza".to_string(),
             ));
         }
+    } else if !(1..=12).contains(&month) {
+        return Err(FullposError::InvalidArgument(format!(
+            "month must be in 1..=12, got {month}"
+        )));
     }
     for (name, opt) in [("pressure", pressure), ("cos_sza", cos_sza)] {
         if let Some(s) = opt {
@@ -2081,6 +2394,15 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
     let mut out = vec![T::ZERO; ncol];
     if ncol == 0 {
         return Ok(out);
+    }
+    if scheme == GasDryDepScheme::GeosChem {
+        for &v in ktvl.iter().chain(ktvh.iter()) {
+            if !(1..=20).contains(&v) {
+                return Err(FullposError::InvalidArgument(format!(
+                    "ktvl/ktvh vegetation index must be in 1..=20, got {v}"
+                )));
+            }
+        }
     }
     let p_out = ColTilePtr::new(&mut out);
     for_each_col_tile(ncol, |start, end| {
@@ -2153,25 +2475,5 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
             unsafe { p_out.write(j, T::from_f64(val)) };
         }
     });
-    // Validate integer ktvl/ktvh/kchem_drydep eagerly if single-thread error occurred
-    if scheme == GasDryDepScheme::GeosChem && !(2..=4).contains(&kchem_drydep) {
-        return Err(FullposError::InvalidArgument(format!(
-            "kchem_drydep must be 2, 3, or 4 for geos_chem, got {kchem_drydep}"
-        )));
-    }
-    if !(1..=12).contains(&month) && scheme == GasDryDepScheme::Wesely {
-        return Err(FullposError::InvalidArgument(format!(
-            "month must be in 1..=12, got {month}"
-        )));
-    }
-    if scheme == GasDryDepScheme::GeosChem {
-        for &v in ktvl.iter().chain(ktvh.iter()) {
-            if !(1..=20).contains(&v) {
-                return Err(FullposError::InvalidArgument(format!(
-                    "ktvl/ktvh vegetation index must be in 1..=20, got {v}"
-                )));
-            }
-        }
-    }
     Ok(out)
 }

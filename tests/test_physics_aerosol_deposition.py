@@ -388,12 +388,143 @@ def test_f32_nan_zero_length_and_strided_behavior() -> None:
     )
     assert v_s.dtype == np.float64 and np.all(np.isfinite(v_s))
 
-    # NaN propagation
+    lam_inp = GOLDEN["laminar_res"]["inputs"]
+    lam_ref = diagnose_drydep_laminar_resistance(
+        _arr(lam_inp["ustar"]),
+        _arr(lam_inp["diffusivity_ratio"]),
+        ts=_arr(lam_inp["ts"]),
+        pressure=_arr(lam_inp["pressure"]),
+        molar_mass=_arr(lam_inp["molar_mass"]),
+        scheme="geos_chem",
+    )
+    lam_s = diagnose_drydep_laminar_resistance(
+        _arr(lam_inp["ustar"])[::-2],
+        _arr(lam_inp["diffusivity_ratio"])[::-2],
+        ts=_arr(lam_inp["ts"])[::-2],
+        pressure=_arr(lam_inp["pressure"])[::-2],
+        molar_mass=_arr(lam_inp["molar_mass"])[::-2],
+        scheme="geos_chem",
+    )
+    assert lam_s.dtype == np.float64
+    np.testing.assert_allclose(lam_s, lam_ref[::-2], rtol=1e-12, atol=1e-12)
+
+    ad_case = GOLDEN["aerosol_drydepvel"]
+    ad_inp = ad_case["inputs"]
+    ad_ra = np.full(len(ad_inp["rho_p"]), 25.0, dtype=np.float64)
+    ad_ref = diagnose_aerosol_dry_deposition_velocity(
+        _arr(ad_inp["season_we"], np.int32),
+        _arr(ad_inp["veg_zh"], np.int32),
+        _arr(ad_inp["rho_p"]),
+        _arr(ad_inp["wet_diameter"]),
+        _arr(ad_inp["sigma"]),
+        _arr(ad_inp["z0m"]),
+        _arr(ad_inp["ustar"]),
+        _arr(ad_inp["temperature"]),
+        _arr(ad_inp["rho_air"]),
+        veg_ifs=_arr(ad_inp["veg_ifs"], np.int32),
+        lai=_arr(ad_inp["lai"]),
+        dust_rebound=_arr(ad_inp["dust_rebound"]),
+        ra=ad_ra,
+        scheme="zhang14",
+    )
+    ad_strided = diagnose_aerosol_dry_deposition_velocity(
+        _arr(ad_inp["season_we"], np.int32)[::-2],
+        _arr(ad_inp["veg_zh"], np.int32)[::-2],
+        _arr(ad_inp["rho_p"])[::-2],
+        _arr(ad_inp["wet_diameter"])[::-2],
+        _arr(ad_inp["sigma"])[::-2],
+        _arr(ad_inp["z0m"])[::-2],
+        _arr(ad_inp["ustar"])[::-2],
+        _arr(ad_inp["temperature"])[::-2],
+        _arr(ad_inp["rho_air"])[::-2],
+        veg_ifs=_arr(ad_inp["veg_ifs"], np.int32)[::-2],
+        lai=_arr(ad_inp["lai"])[::-2],
+        dust_rebound=_arr(ad_inp["dust_rebound"])[::-2],
+        ra=ad_ra[::-2],
+        scheme="zhang14",
+    )
+    np.testing.assert_allclose(
+        ad_strided["deposition_velocity"],
+        ad_ref["deposition_velocity"][::-2],
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    # Mixed float32 + int32 precision preservation (must NOT silently upcast to float64)
+    ad32 = diagnose_aerosol_dry_deposition_velocity(
+        _arr(ad_inp["season_we"], np.int32),
+        _arr(ad_inp["veg_zh"], np.int32),
+        _arr(ad_inp["rho_p"], np.float32),
+        _arr(ad_inp["wet_diameter"], np.float32),
+        _arr(ad_inp["sigma"], np.float32),
+        _arr(ad_inp["z0m"], np.float32),
+        _arr(ad_inp["ustar"], np.float32),
+        _arr(ad_inp["temperature"], np.float32),
+        _arr(ad_inp["rho_air"], np.float32),
+        veg_ifs=_arr(ad_inp["veg_ifs"], np.int32),
+        lai=_arr(ad_inp["lai"], np.float32),
+        dust_rebound=_arr(ad_inp["dust_rebound"], np.float32),
+        ra=ad_ra.astype(np.float32),
+        scheme="zhang14",
+    )
+    assert ad32["surface_resistance"].dtype == np.float32
+    assert ad32["deposition_velocity"].dtype == np.float32
+
+    sl_case = GOLDEN["season_landuse"]
+    sl32 = diagnose_drydep_season_landuse(
+        _arr(sl_case["inputs"]["lat"], np.float32),
+        _arr(sl_case["inputs"]["tile"], np.int32),
+        _arr(sl_case["inputs"]["veg_ifs"], np.int32),
+        month=7,
+        day=15,
+        scheme="wesely",
+    )
+    assert sl32["season"].dtype == np.int32 and sl32["veg_type"].dtype == np.int32
+
+    sr_case = GOLDEN["surf_res"]["inputs"]
+    sr32 = diagnose_drydep_surface_resistance(
+        _arr(sr_case["ts"], np.float32),
+        _arr(sr_case["solar_rad"], np.float32),
+        _arr(sr_case["rsto"], np.float32),
+        _arr(sr_case["tile"], np.int32),
+        _arr(sr_case["tile_nowet"], np.int32),
+        _arr(sr_case["veg_type"], np.int32),
+        species="O3",
+        lai=_arr(sr_case["lai"], np.float32),
+        cos_sza=_arr(sr_case["cos_sza"], np.float32),
+        pressure=_arr(sr_case["pressure"], np.float32),
+        kchem_drydep=3,
+        scheme="geos_chem_v2",
+    )
+    assert sr32.dtype == np.float32 and np.all(np.isfinite(sr32))
+
+    # NaN propagation (EQSAM IFS frac_ca1/frac_ca2, surf_res, gas_drydep scalars)
     t_nan = np.array([290.0, np.nan, 285.0], dtype=np.float64)
     p_arr = np.array([101325.0, 95000.0, 90000.0], dtype=np.float64)
     rh_arr = np.array([0.8, 0.7, 0.6], dtype=np.float64)
     eq_nan = diagnose_eqsam4clim(p_arr, t_nan, rh_arr, so4=np.full(3, 1e-8))
     assert np.isnan(eq_nan["ph"][1]) and np.isfinite(eq_nan["ph"][0])
+
+    ifs_case = GOLDEN["eqsam4clim_ifs"]["inputs"]
+    ifs_ca_nan = diagnose_eqsam4clim_ifs(
+        _arr(ifs_case["pressure"]),
+        _arr(ifs_case["temperature"]),
+        _arr(ifs_case["rho"]),
+        _arr(ifs_case["dz"]),
+        _arr(ifs_case["dp"]),
+        _arr(ifs_case["rh"]),
+        _arr(ifs_case["so4"]),
+        _arr(ifs_case["no3_1"]),
+        _arr(ifs_case["no3_2"]),
+        _arr(ifs_case["nh4"]),
+        _arr(ifs_case["nh3"]),
+        _arr(ifs_case["hno3"]),
+        frac_ca1=np.full_like(_arr(ifs_case["frac_ca1"]), np.nan),
+        frac_ca2=_arr(ifs_case["frac_ca2"]),
+        axis=-1,
+    )
+    assert np.all(np.isnan(ifs_ca_nan["ptnh4"][..., 10:]))
+    assert np.all(np.isnan(ifs_ca_nan["pfnh4"]))
 
     rb_nan = diagnose_drydep_laminar_resistance(
         np.array([0.3, np.nan], dtype=np.float64),
@@ -401,12 +532,68 @@ def test_f32_nan_zero_length_and_strided_behavior() -> None:
     )
     assert np.isfinite(rb_nan[0]) and np.isnan(rb_nan[1])
 
+    rc_nan = diagnose_drydep_surface_resistance(
+        np.array([292.0, np.nan], dtype=np.float64),
+        np.array([400.0, 400.0], dtype=np.float64),
+        np.array([150.0, 150.0], dtype=np.float64),
+        np.array([4, 4], dtype=np.int32),
+        np.array([4, 4], dtype=np.int32),
+        np.array([2, 2], dtype=np.int32),
+        lai=np.array([2.5, 2.5], dtype=np.float64),
+        cos_sza=np.array([0.7, 0.7], dtype=np.float64),
+        pressure=np.array([101000.0, 101000.0], dtype=np.float64),
+        kchem_drydep=3,
+        scheme="geos_chem_v2",
+    )
+    assert np.isfinite(rc_nan[0]) and np.isnan(rc_nan[1])
+
+    vd_zero_tile = diagnose_gas_dry_deposition_velocity(
+        np.zeros((2, 8), dtype=np.float64),
+        np.array([0.7, 0.5]),
+        np.array([0.7, 0.7]),
+        np.array([0.3, 0.3]),
+        np.array([2.0, 2.0]),
+        np.array([3.0, 3.0]),
+        np.array([1, 1], dtype=np.int32),
+        np.array([3, 3], dtype=np.int32),
+        np.array([150.0, 150.0]),
+        np.array([200.0, 200.0]),
+        np.array([400.0, 400.0]),
+        np.array([292.0, 292.0]),
+        np.array([450.0, 450.0]),
+        np.array([0.02, 0.02]),
+        np.array([0.35, 0.35]),
+        pressure=np.array([101000.0, 101000.0]),
+        cos_sza=np.array([0.7, 0.7]),
+        henry=float("nan"),
+        kchem_drydep=3,
+        scheme="geos_chem",
+        axis=-1,
+    )
+    assert np.all(np.isnan(vd_zero_tile))
+
     # Zero-length inputs
     empty = np.empty((0,), dtype=np.float64)
     empty_i = np.empty((0,), dtype=np.int32)
     assert diagnose_aerosol_gravitational_settling(empty, empty, empty, empty, empty).shape == (0,)
     assert diagnose_drydep_laminar_resistance(empty, empty).shape == (0,)
     assert diagnose_drydep_season_landuse(empty, empty_i, empty_i)["season"].shape == (0,)
+    assert diagnose_aerosol_dry_deposition_velocity(
+        empty_i,
+        empty_i,
+        empty,
+        empty,
+        empty,
+        empty,
+        empty,
+        empty,
+        empty,
+        veg_ifs=empty_i,
+        scheme="zhang14",
+    )["deposition_velocity"].shape == (0,)
+    assert diagnose_drydep_surface_resistance(
+        empty, empty, empty, empty_i, empty_i, empty_i, scheme="wesely"
+    ).shape == (0,)
 
     ifs_empty = diagnose_eqsam4clim_ifs(
         *(np.empty((0, 4), dtype=np.float64) for _ in range(12)),
@@ -551,6 +738,57 @@ def test_constants_exposure_validation_and_sensitivity() -> None:
     )
     assert not np.allclose(rb_mod, rb_def)
 
+    # New constants exposure checks (keq_ano_ref & rmes_reactivity_coeff / zh14_lai_exp_coeff)
+    e_keq = diagnose_eqsam4clim(
+        np.array([101325.0]),
+        np.array([293.15]),
+        np.array([0.45]),
+        nh4=np.array([8e-7]),
+        so4=np.array([1e-7]),
+        no3=np.array([6e-7]),
+        eqsam_constants={"keq_ano_ref": 1.0e-4},
+    )
+    assert not np.allclose(
+        e_keq["hno3_gas"],
+        diagnose_eqsam4clim(
+            np.array([101325.0]),
+            np.array([293.15]),
+            np.array([0.45]),
+            nh4=np.array([8e-7]),
+            so4=np.array([1e-7]),
+            no3=np.array([6e-7]),
+        )["hno3_gas"],
+    )
+
+    rc_def = diagnose_drydep_surface_resistance(
+        np.array([292.0]),
+        np.array([400.0]),
+        np.array([150.0]),
+        np.array([4], np.int32),
+        np.array([4], np.int32),
+        np.array([2], np.int32),
+        lai=np.array([2.5]),
+        cos_sza=np.array([0.7]),
+        pressure=np.array([101000.0]),
+        kchem_drydep=3,
+        scheme="geos_chem_v2",
+    )
+    rc_mod = diagnose_drydep_surface_resistance(
+        np.array([292.0]),
+        np.array([400.0]),
+        np.array([150.0]),
+        np.array([4], np.int32),
+        np.array([4], np.int32),
+        np.array([2], np.int32),
+        lai=np.array([2.5]),
+        cos_sza=np.array([0.7]),
+        pressure=np.array([101000.0]),
+        kchem_drydep=3,
+        scheme="geos_chem_v2",
+        drydep_constants={"rmes_reactivity_coeff": 25.0},
+    )
+    assert not np.allclose(rc_mod, rc_def)
+
 
 def test_invalid_arguments_and_lazy_reexports() -> None:
     with pytest.raises(ValueError, match="scheme"):
@@ -593,6 +831,87 @@ def test_invalid_arguments_and_lazy_reexports() -> None:
             np.array([2], np.int32),
             kchem_drydep=3,
             scheme="geos_chem_v2",
+        )
+
+    # Strict TypeError for float/bool passed to integer index arrays
+    for bad_idx in ([1.5], np.array([True])):
+        with pytest.raises(TypeError):
+            diagnose_aerosol_dry_deposition_velocity(
+                bad_idx,
+                np.array([1], np.int32),
+                np.array([1760.0]),
+                np.array([2e-7]),
+                np.array([1.6]),
+                np.array([0.1]),
+                np.array([0.3]),
+                np.array([290.0]),
+                np.array([1.2]),
+            )
+        with pytest.raises(TypeError):
+            diagnose_drydep_season_landuse(
+                np.array([0.5]), bad_idx, np.array([2], np.int32), month=6
+            )
+        with pytest.raises(TypeError):
+            diagnose_drydep_surface_resistance(
+                np.array([290.0]),
+                np.array([300.0]),
+                np.array([100.0]),
+                bad_idx,
+                np.array([4], np.int32),
+                np.array([2], np.int32),
+                scheme="wesely",
+            )
+
+    # Omitted veg_ifs rejected for zhang14; empty n == 0 validates month / kchem_drydep
+    with pytest.raises(ValueError, match="veg_ifs"):
+        diagnose_aerosol_dry_deposition_velocity(
+            np.empty(0, np.int32),
+            np.empty(0, np.int32),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            scheme="zhang14",
+        )
+    with pytest.raises(ValueError, match="month"):
+        diagnose_drydep_season_landuse(
+            np.empty(0), np.empty(0, np.int32), np.empty(0, np.int32), month=13
+        )
+    with pytest.raises(ValueError, match="kchem_drydep"):
+        diagnose_drydep_surface_resistance(
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0, np.int32),
+            np.empty(0, np.int32),
+            np.empty(0, np.int32),
+            kchem_drydep=2,
+            scheme="geos_chem_v2",
+        )
+    with pytest.raises(ValueError, match="kchem_drydep"):
+        diagnose_gas_dry_deposition_velocity(
+            np.empty((8, 0)),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0, np.int32),
+            np.empty(0, np.int32),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            np.empty(0),
+            pressure=np.empty(0),
+            kchem_drydep=5,
+            scheme="geos_chem",
+            axis=-1,
         )
 
     assert AEROSOL_DRYDEP_SCHEMES == ("zhang01", "zhang14", "emerson20")

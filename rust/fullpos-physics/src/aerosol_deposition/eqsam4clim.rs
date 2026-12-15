@@ -57,8 +57,6 @@ pub struct Eqsam4ClimConstants {
     pub p_atm: f64,
     /// Reference equilibrium temperature [K] (`298.15`).
     pub t_ref: f64,
-    /// Droplet surface tension [J m-2] (`0.0761`).
-    pub sigma_surface_tension: f64,
     /// Minimum relative humidity clamp [-] (`0.01`).
     pub rh_min: f64,
     /// Maximum relative humidity clamp [-] (`0.98`).
@@ -103,12 +101,8 @@ pub struct Eqsam4ClimConstants {
     pub rho_water: f64,
     /// Fine-mode nitrate dry mass median diameter [um] (`0.352`).
     pub rmmd_ni1: f64,
-    /// Coarse-mode nitrate dry mass median diameter [um] (`2.58`).
-    pub rmmd_ni2: f64,
     /// Fine-mode nitrate density [kg m-3] (`1730.0`).
     pub rho_ni1: f64,
-    /// Coarse-mode nitrate density [kg m-3] (`2260.0`).
-    pub rho_ni2: f64,
     /// Sea-salt bin 1 median diameter [um] (`0.68`).
     pub rmmd_ss1: f64,
     /// Sea-salt bin 2 median diameter [um] (`2.58`).
@@ -125,13 +119,84 @@ pub struct Eqsam4ClimConstants {
     pub rmmd_dd3: f64,
     /// Dust particle density [kg m-3] (`2600.0`).
     pub rho_dd: f64,
+    /// Bisulfate-regime effective `X2` coefficient when RH >= RHD [-] (`1.95`).
+    pub hso4_rhd_x2: f64,
+    /// NH4Cl dissociation constant at `t_ref` [Pa^2] (`1.086e-16`).
+    pub keq_acl_ref: f64,
+    /// NH4Cl dissociation enthalpy temperature factor [-] (`-71.0`).
+    pub keq_acl_t1: f64,
+    /// NH4Cl dissociation heat-capacity temperature factor [-] (`2.400`).
+    pub keq_acl_t2: f64,
+    /// NH4NO3 dissociation constant at `t_ref` [Pa^2] (`5.746e-17`).
+    pub keq_ano_ref: f64,
+    /// NH4NO3 dissociation enthalpy temperature factor [-] (`-74.38`).
+    pub keq_ano_t1: f64,
+    /// NH4NO3 dissociation heat-capacity temperature factor [-] (`6.120`).
+    pub keq_ano_t2: f64,
+    /// Wet-regime NH4Cl equilibrium multiplier [-] (`6.0`).
+    pub keq_acl_wet_factor: f64,
+    /// Water dissociation constant at `t_ref` [mol^2 kg-2] (`1.010e-14`).
+    pub kw_ref: f64,
+    /// Water dissociation enthalpy temperature factor [-] (`-22.52`).
+    pub kw_t1: f64,
+    /// Water dissociation heat-capacity temperature factor [-] (`26.920`).
+    pub kw_t2: f64,
+    /// Neutral reference pH exponent offset [-] (`7.0`).
+    pub ph_neutral: f64,
+    /// Acidic excess ion scale for pH computation [mol m-3] (`1.0e-4`).
+    pub ph_hplus_scale: f64,
+    /// Alkaline excess ion scale for pH computation [-] (`1.0e-6`).
+    pub ph_oh_scale: f64,
+    /// IFS NH3 molar mass [kg mol-1] (`17.0e-3`).
+    pub mw_nh3: f64,
+    /// IFS HNO3 molar mass [kg mol-1] (`63.0e-3`).
+    pub mw_hno3: f64,
+    /// IFS NH4+ molar mass [kg mol-1] (`18.0e-3`).
+    pub mw_nh4: f64,
+    /// IFS NO3- molar mass [kg mol-1] (`62.0e-3`).
+    pub mw_no3: f64,
+    /// IFS mineral dust representative molar mass [kg mol-1] (`100.0e-3`).
+    pub mw_dust: f64,
+    /// IFS CaCO3-equivalent coarse nitrate molar mass [kg mol-1] (`164.0e-3`).
+    pub mw_caco3: f64,
+    /// IFS Ca2+ molar mass [kg mol-1] (`40.0e-3`).
+    pub mw_ca: f64,
+    /// IFS NaCl molar mass [kg mol-1] (`58.44e-3`).
+    pub mw_nacl: f64,
+    /// IFS Na+ molar mass [kg mol-1] (`22.9e-3`).
+    pub mw_na: f64,
+    /// IFS organic matter carbon molar mass [kg mol-1] (`16.8e-3`).
+    pub mw_om: f64,
+    /// IFS black carbon molar mass [kg mol-1] (`12.0e-3`).
+    pub mw_bc: f64,
+    /// IFS Cl- molar mass [kg mol-1] (`35.45e-3`).
+    pub mw_cl: f64,
+    /// IFS SO4-- molar mass [kg mol-1] (`96.0e-3`).
+    pub mw_so4: f64,
+    /// Sea-salt Cl- mass fraction [-] (`0.128`).
+    pub ss_cl_frac: f64,
+    /// Sea-salt Na+ mass fraction [-] (`0.07`).
+    pub ss_na_frac: f64,
+    /// Sea-salt Ca2+ mass fraction [-] (`0.012`).
+    pub ss_ca_frac: f64,
+    /// Sea-salt Mg2+ (as NaCl) mass fraction [-] (`0.01`).
+    pub ss_mg_frac: f64,
+    /// Dust Na+ mass fraction [-] (`0.012`).
+    pub dust_na_frac: f64,
+    /// Dust K+ mass fraction [-] (`0.015`).
+    pub dust_k_frac: f64,
+    /// Dust Mg2+ mass fraction [-] (`0.01`).
+    pub dust_mg_frac: f64,
+    /// OM/BC K+ mass fraction [-] (`0.03`).
+    pub om_bc_k_frac: f64,
+    /// Fuchs-Sutugin HNO3 uptake transition factor [-] (`0.47`).
+    pub fuchs_sutugin_alpha: f64,
 }
 
 const DEFAULT_EQSAM4CLIM_CONSTANTS: Eqsam4ClimConstants = Eqsam4ClimConstants {
     r_gas_eqsam: 8.314_409,
     p_atm: 101_325.0,
     t_ref: 298.15,
-    sigma_surface_tension: 0.0761,
     rh_min: 0.01,
     rh_max: 0.98,
     tinyx: 1.0e-15,
@@ -154,9 +219,7 @@ const DEFAULT_EQSAM4CLIM_CONSTANTS: Eqsam4ClimConstants = Eqsam4ClimConstants {
     rho_soa: 1800.0,
     rho_water: 1000.0,
     rmmd_ni1: 0.352,
-    rmmd_ni2: 2.58,
     rho_ni1: 1730.0,
-    rho_ni2: 2260.0,
     rmmd_ss1: 0.68,
     rmmd_ss2: 2.58,
     rmmd_ss3: 12.92,
@@ -165,6 +228,42 @@ const DEFAULT_EQSAM4CLIM_CONSTANTS: Eqsam4ClimConstants = Eqsam4ClimConstants {
     rmmd_dd2: 1.41,
     rmmd_dd3: 5.06,
     rho_dd: 2600.0,
+    hso4_rhd_x2: 1.95,
+    keq_acl_ref: 1.086e-16,
+    keq_acl_t1: -71.0,
+    keq_acl_t2: 2.400,
+    keq_ano_ref: 5.746e-17,
+    keq_ano_t1: -74.38,
+    keq_ano_t2: 6.120,
+    keq_acl_wet_factor: 6.0,
+    kw_ref: 1.010e-14,
+    kw_t1: -22.52,
+    kw_t2: 26.920,
+    ph_neutral: 7.0,
+    ph_hplus_scale: 1.0e-4,
+    ph_oh_scale: 1.0e-6,
+    mw_nh3: 17.0e-3,
+    mw_hno3: 63.0e-3,
+    mw_nh4: 18.0e-3,
+    mw_no3: 62.0e-3,
+    mw_dust: 100.0e-3,
+    mw_caco3: 164.0e-3,
+    mw_ca: 40.0e-3,
+    mw_nacl: 58.44e-3,
+    mw_na: 22.9e-3,
+    mw_om: 16.8e-3,
+    mw_bc: 12.0e-3,
+    mw_cl: 35.45e-3,
+    mw_so4: 96.0e-3,
+    ss_cl_frac: 0.128,
+    ss_na_frac: 0.07,
+    ss_ca_frac: 0.012,
+    ss_mg_frac: 0.01,
+    dust_na_frac: 0.012,
+    dust_k_frac: 0.015,
+    dust_mg_frac: 0.01,
+    om_bc_k_frac: 0.03,
+    fuchs_sutugin_alpha: 0.47,
 };
 
 impl Default for Eqsam4ClimConstants {
@@ -181,7 +280,6 @@ impl Eqsam4ClimConstants {
             ("r_gas_eqsam", self.r_gas_eqsam),
             ("p_atm", self.p_atm),
             ("t_ref", self.t_ref),
-            ("sigma_surface_tension", self.sigma_surface_tension),
             ("tinyx", self.tinyx),
             ("water_min_ph", self.water_min_ph),
             ("pm_min_gf", self.pm_min_gf),
@@ -198,9 +296,7 @@ impl Eqsam4ClimConstants {
             ("rho_soa", self.rho_soa),
             ("rho_water", self.rho_water),
             ("rmmd_ni1", self.rmmd_ni1),
-            ("rmmd_ni2", self.rmmd_ni2),
             ("rho_ni1", self.rho_ni1),
-            ("rho_ni2", self.rho_ni2),
             ("rmmd_ss1", self.rmmd_ss1),
             ("rmmd_ss2", self.rmmd_ss2),
             ("rmmd_ss3", self.rmmd_ss3),
@@ -209,10 +305,67 @@ impl Eqsam4ClimConstants {
             ("rmmd_dd2", self.rmmd_dd2),
             ("rmmd_dd3", self.rmmd_dd3),
             ("rho_dd", self.rho_dd),
+            ("hso4_rhd_x2", self.hso4_rhd_x2),
+            ("keq_acl_ref", self.keq_acl_ref),
+            ("keq_ano_ref", self.keq_ano_ref),
+            ("keq_acl_wet_factor", self.keq_acl_wet_factor),
+            ("kw_ref", self.kw_ref),
+            ("ph_hplus_scale", self.ph_hplus_scale),
+            ("ph_oh_scale", self.ph_oh_scale),
+            ("mw_nh3", self.mw_nh3),
+            ("mw_hno3", self.mw_hno3),
+            ("mw_nh4", self.mw_nh4),
+            ("mw_no3", self.mw_no3),
+            ("mw_dust", self.mw_dust),
+            ("mw_caco3", self.mw_caco3),
+            ("mw_ca", self.mw_ca),
+            ("mw_nacl", self.mw_nacl),
+            ("mw_na", self.mw_na),
+            ("mw_om", self.mw_om),
+            ("mw_bc", self.mw_bc),
+            ("mw_cl", self.mw_cl),
+            ("mw_so4", self.mw_so4),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "Eqsam4ClimConstants.{name} must be finite and positive, got {val}"
+                )));
+            }
+        }
+        for (name, val) in [
+            ("keq_acl_t1", self.keq_acl_t1),
+            ("keq_acl_t2", self.keq_acl_t2),
+            ("keq_ano_t1", self.keq_ano_t1),
+            ("keq_ano_t2", self.keq_ano_t2),
+            ("kw_t1", self.kw_t1),
+            ("kw_t2", self.kw_t2),
+            ("ph_neutral", self.ph_neutral),
+        ] {
+            if !val.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "Eqsam4ClimConstants.{name} must be finite, got {val}"
+                )));
+            }
+        }
+        if !self.fuchs_sutugin_alpha.is_finite() || self.fuchs_sutugin_alpha < 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "Eqsam4ClimConstants.fuchs_sutugin_alpha must be finite and >= 0, got {}",
+                self.fuchs_sutugin_alpha
+            )));
+        }
+        for (name, val) in [
+            ("ss_cl_frac", self.ss_cl_frac),
+            ("ss_na_frac", self.ss_na_frac),
+            ("ss_ca_frac", self.ss_ca_frac),
+            ("ss_mg_frac", self.ss_mg_frac),
+            ("dust_na_frac", self.dust_na_frac),
+            ("dust_k_frac", self.dust_k_frac),
+            ("dust_mg_frac", self.dust_mg_frac),
+            ("om_bc_k_frac", self.om_bc_k_frac),
+        ] {
+            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                return Err(FullposError::InvalidArgument(format!(
+                    "Eqsam4ClimConstants.{name} must be finite and in [0, 1], got {val}"
                 )));
             }
         }
@@ -556,7 +709,7 @@ pub(crate) fn eqsam4clim_core(inp: &Eqsam4ClimInput, env: &ResolvedEqsamEnv) -> 
             is_idx = EQSHS;
         }
         if eq_rh >= EQ_RHD[is_idx] {
-            x2 = 1.95;
+            x2 = c.hso4_rhd_x2;
         }
     }
     x2 *= eqxm[MAISU];
@@ -701,16 +854,16 @@ pub(crate) fn eqsam4clim_core(inp: &Eqsam4ClimInput, env: &ResolvedEqsamEnv) -> 
             let x2_v = (2.0 * x1_v * x1_v).clamp(0.0, 2.0);
             let xrhdmin = eqxy_rhd[is_idx];
             let x3_v = if is_idx == EQACL {
-                1.086e-16 * (-71.0 * (t0t - 1.0) + 2.400 * coef_t).exp()
+                c.keq_acl_ref * (c.keq_acl_t1 * (t0t - 1.0) + c.keq_acl_t2 * coef_t).exp()
             } else {
-                5.746e-17 * (-74.38 * (t0t - 1.0) + 6.120 * coef_t).exp()
+                c.keq_ano_ref * (c.keq_ano_t1 * (t0t - 1.0) + c.keq_ano_t2 * coef_t).exp()
             };
             let mut keq = x3_v / (eq_r * eq_tt) / (eq_r * eq_tt);
             let coef = if eq_rh < xrhdmin {
                 1.0
             } else {
                 if is_idx == EQACL {
-                    keq *= 6.0;
+                    keq *= c.keq_acl_wet_factor;
                 }
                 x2_v
             };
@@ -773,16 +926,16 @@ pub(crate) fn eqsam4clim_core(inp: &Eqsam4ClimInput, env: &ResolvedEqsamEnv) -> 
     if t_wh2o > c.water_min_ph {
         let t0t = c.t_ref / eq_tt;
         let coef = 1.0 + t0t.ln() - t0t;
-        let keq = 1.010e-14 * (-22.52 * (t0t - 1.0) + 26.920 * coef).exp();
+        let keq = c.kw_ref * (c.kw_t1 * (t0t - 1.0) + c.kw_t2 * coef).exp();
         let akw = keq.sqrt();
         let yy = akw / mw / (1.0 - eq_rh * eq_rh);
         let xz = yy - eq_xpi + eq_xmi;
         let hplus_raw = if xz < 0.0 {
-            t_wh2o / 10.0_f64.powf(7.0 + (-xz / 1.0e-4).ln())
+            t_wh2o / 10.0_f64.powf(c.ph_neutral + (-xz / c.ph_hplus_scale).ln())
         } else if xz == 0.0 {
-            yy * 1.0e-6
+            yy * c.ph_oh_scale
         } else {
-            xz * 1.0e-6
+            xz * c.ph_oh_scale
         };
         eq_ph = -(hplus_raw / t_wh2o).log10();
         let l_wh2o = aq_wh2o + eq_wh2o;
@@ -1155,21 +1308,6 @@ pub struct Eqsam4ClimIfsBatch<T: FullposFloat> {
     pub pad: Vec<T>,
 }
 
-const ZMWNH3: f64 = 17.0e-3;
-const ZMWHNO3: f64 = 63.0e-3;
-const ZMWNH4: f64 = 18.0e-3;
-const ZMWNO3: f64 = 62.0e-3;
-const ZMWDUST: f64 = 100.0e-3;
-const ZRATIOHNO3: f64 = (63.0e-3 + 29.0e-3) / 63.0e-3;
-const ZMWCACO3: f64 = 164.0e-3;
-const ZMWCA: f64 = 40.0e-3;
-const ZMWNACL: f64 = 58.44e-3;
-const ZMWNA: f64 = 22.9e-3;
-const ZMWOM: f64 = 16.8e-3;
-const ZMWBC: f64 = 12.0e-3;
-const ZMWCL: f64 = 35.45e-3;
-const ZMWSO4: f64 = 96.0e-3;
-
 #[derive(Debug, Clone, Copy)]
 struct IfsLevelInput {
     p: f64,
@@ -1265,14 +1403,14 @@ fn hno3_uptake_coeff(
     zmfp: f64,
     zdghno3: f64,
     zgamma: f64,
-) -> f64 {
+    alpha: f64,
+) -> (f64, f64) {
     let zmass = rho_part * 4.0 * RPI * (wet_diam * 0.5).powi(3) / 3.0;
     let znpart = mass_conc / zmass;
     let zkn = 2.0 * zmfp / wet_diam;
     let zkhno3 = 2.0 * RPI * wet_diam * zdghno3
-        / (1.0 + (4.0 * zkn / 3.0 * zgamma) * (1.0 - (0.47 * zgamma / (1.0 + zkn))));
-    let _ = znpart;
-    (znpart, zkhno3).0 * (znpart, zkhno3).1
+        / (1.0 + (4.0 * zkn / 3.0 * zgamma) * (1.0 - (alpha * zgamma / (1.0 + zkn))));
+    (znpart, znpart * zkhno3)
 }
 
 #[inline(never)]
@@ -1284,7 +1422,14 @@ fn eval_ifs_level(
     env: &ResolvedEqsamEnv,
 ) -> IfsLevelOutput {
     let c = &env.c;
-    if !inp.all_finite() || inp.p <= 0.0 || inp.t <= 0.0 || inp.rho <= 0.0 || inp.dz <= 0.0 {
+    if !inp.all_finite()
+        || !frac_ca1.is_finite()
+        || !frac_ca2.is_finite()
+        || inp.p <= 0.0
+        || inp.t <= 0.0
+        || inp.rho <= 0.0
+        || inp.dz <= 0.0
+    {
         return IfsLevelOutput {
             ptno3_1: f64::NAN,
             ptno3_2: f64::NAN,
@@ -1350,21 +1495,22 @@ fn eval_ifs_level(
     let zxwh2o = ztotwatss + ztotwatom + ztotwatsoa + ztotwatdd;
 
     let zxyma = [
-        inp.so4 * inp.rho / ZMWSO4,
+        inp.so4 * inp.rho / c.mw_so4,
         0.0,
-        (inp.no3_1 + inp.no3_2) * inp.rho / ZMWNO3 + inp.hno3 * inp.rho / ZMWHNO3,
-        0.128 * ztotss * inp.rho / ZMWCL,
+        (inp.no3_1 + inp.no3_2) * inp.rho / c.mw_no3 + inp.hno3 * inp.rho / c.mw_hno3,
+        c.ss_cl_frac * ztotss * inp.rho / c.mw_cl,
     ];
     let zxypa = [
-        inp.nh4 * inp.rho / ZMWNH4 + inp.nh3 * inp.rho / ZMWNH3,
-        0.07 * ztotss * inp.rho / ZMWNA + 0.012 * ztotdust * inp.rho / ZMWDUST,
-        0.015 * ztotdust * inp.rho / ZMWDUST
-            + 0.03 * (inp.om1 + inp.om2) * inp.rho / ZMWOM
-            + 0.03 * (inp.bc1 + inp.bc2) * inp.rho / ZMWBC,
-        ((inp.dust1 + inp.dust2) * frac_ca1 + inp.dust3 * frac_ca2) * inp.rho / ZMWDUST
-            + inp.no3_2 * inp.rho / ZMWCACO3
-            + 0.012 * ztotss * inp.rho / ZMWCA,
-        0.01 * ztotdust * inp.rho / ZMWDUST + 0.01 * ztotss * inp.rho / ZMWNACL,
+        inp.nh4 * inp.rho / c.mw_nh4 + inp.nh3 * inp.rho / c.mw_nh3,
+        c.ss_na_frac * ztotss * inp.rho / c.mw_na + c.dust_na_frac * ztotdust * inp.rho / c.mw_dust,
+        c.dust_k_frac * ztotdust * inp.rho / c.mw_dust
+            + c.om_bc_k_frac * (inp.om1 + inp.om2) * inp.rho / c.mw_om
+            + c.om_bc_k_frac * (inp.bc1 + inp.bc2) * inp.rho / c.mw_bc,
+        ((inp.dust1 + inp.dust2) * frac_ca1 + inp.dust3 * frac_ca2) * inp.rho / c.mw_dust
+            + inp.no3_2 * inp.rho / c.mw_caco3
+            + c.ss_ca_frac * ztotss * inp.rho / c.mw_ca,
+        c.dust_mg_frac * ztotdust * inp.rho / c.mw_dust
+            + c.ss_mg_frac * ztotss * inp.rho / c.mw_nacl,
     ];
 
     let zlp = if inp.cloud_frac > c.cloud_frac_min {
@@ -1420,9 +1566,10 @@ fn eval_ifs_level(
     let zwetddd2 = c.rmmd_dd2 * RDDGROWTH_RHTAB[irh] * 1.0e-6;
     let zwetddd3 = c.rmmd_dd3 * RDDGROWTH_RHTAB[irh] * 1.0e-6;
 
+    let ratio_hno3 = (c.mw_hno3 + c.m_air_ifs) / c.mw_hno3;
     let zdg0 = 3.0 / (8.0 * c.avogadro_ifs * inp.rho * c.d_molec_hno3.powi(2));
-    let zdghno3 = zdg0 * (c.r_gas_ifs * c.m_air_ifs / 2.0 / RPI * inp.t * ZRATIOHNO3).powf(0.5);
-    let zmfp = 3.0 * zdghno3 / (8.0 * c.r_gas_ifs * inp.t / (RPI * ZMWHNO3)).sqrt();
+    let zdghno3 = zdg0 * (c.r_gas_ifs * c.m_air_ifs / 2.0 / RPI * inp.t * ratio_hno3).powf(0.5);
+    let zmfp = 3.0 * zdghno3 / (8.0 * c.r_gas_ifs * inp.t / (RPI * c.mw_hno3)).sqrt();
 
     let zvfrac_ni = 1.0 / RNI1GROWTH_RHTAB[irh].powi(3);
     let zrhoni = c.rho_water * (1.0 - zvfrac_ni) + zvfrac_ni * c.rho_ni1;
@@ -1444,16 +1591,18 @@ fn eval_ifs_level(
     let mut sum_npart = 0.0_f64;
     let mut sum_nk = 0.0_f64;
     for (diam, mass, rho_p) in pairs {
-        let zmass = rho_p * 4.0 * RPI * (diam * 0.5).powi(3) / 3.0;
-        let znpart = mass / zmass;
-        let zkn = 2.0 * zmfp / diam;
-        let zkhno3 = 2.0 * RPI * diam * zdghno3
-            / (1.0
-                + (4.0 * zkn / 3.0 * c.gamma_hno3) * (1.0 - (0.47 * c.gamma_hno3 / (1.0 + zkn))));
+        let (znpart, nk) = hno3_uptake_coeff(
+            diam,
+            mass,
+            rho_p,
+            zmfp,
+            zdghno3,
+            c.gamma_hno3,
+            c.fuchs_sutugin_alpha,
+        );
         sum_npart += znpart;
-        sum_nk += znpart * zkhno3;
+        sum_nk += nk;
     }
-    let _ = hno3_uptake_coeff;
 
     let mut ztau = if sum_npart > c.npart_min {
         1.0 / (inp.rho * sum_nk)
@@ -1466,18 +1615,18 @@ fn eval_ifs_level(
     let ztfac = 1.0 - (-dt / ztau).exp();
 
     let no3_2_tot = eq.no3_na + eq.no3_ca + eq.no3_other;
-    let mut ptno3_2 = (no3_2_tot * ZMWNO3 / inp.rho - inp.no3_2) / dt;
-    let mut pthno3 = (eq.hno3_gas * ZMWHNO3 / inp.rho - inp.hno3) / dt;
-    let mut ptnh3 = (eq.nh3_gas * ZMWNH3 / inp.rho - inp.nh3) / dt;
-    let mut ptno3_1 = -1.0 * pthno3 * ZMWNO3 / ZMWHNO3 - ptno3_2;
-    let mut ptnh4 = -1.0 * ptnh3 * ZMWNH4 / ZMWNH3;
+    let mut ptno3_2 = (no3_2_tot * c.mw_no3 / inp.rho - inp.no3_2) / dt;
+    let mut pthno3 = (eq.hno3_gas * c.mw_hno3 / inp.rho - inp.hno3) / dt;
+    let mut ptnh3 = (eq.nh3_gas * c.mw_nh3 / inp.rho - inp.nh3) / dt;
+    let mut ptno3_1 = -1.0 * pthno3 * c.mw_no3 / c.mw_hno3 - ptno3_2;
+    let mut ptnh4 = -1.0 * ptnh3 * c.mw_nh4 / c.mw_nh3;
 
     if ptno3_1 > 0.0 && ptno3_2 > 0.0 {
-        ptno3_2 = ztfac * (no3_2_tot * ZMWNO3 / inp.rho - inp.no3_2) / dt;
-        pthno3 = ztfac * (eq.hno3_gas * ZMWHNO3 / inp.rho - inp.hno3) / dt;
-        ptnh3 = ztfac * (eq.nh3_gas * ZMWNH3 / inp.rho - inp.nh3) / dt;
-        ptno3_1 = -1.0 * pthno3 * ZMWNO3 / ZMWHNO3 - ptno3_2;
-        ptnh4 = -1.0 * ptnh3 * ZMWNH4 / ZMWNH3;
+        ptno3_2 = ztfac * (no3_2_tot * c.mw_no3 / inp.rho - inp.no3_2) / dt;
+        pthno3 = ztfac * (eq.hno3_gas * c.mw_hno3 / inp.rho - inp.hno3) / dt;
+        ptnh3 = ztfac * (eq.nh3_gas * c.mw_nh3 / inp.rho - inp.nh3) / dt;
+        ptno3_1 = -1.0 * pthno3 * c.mw_no3 / c.mw_hno3 - ptno3_2;
+        ptnh4 = -1.0 * ptnh3 * c.mw_nh4 / c.mw_nh3;
     }
 
     IfsLevelOutput {
@@ -1728,6 +1877,12 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
                     p_rainph.write(idx, T::from_f64(res.prainph));
                     p_aerwat.write(idx, T::from_f64(res.paerwat));
                 }
+            }
+            if !f_ca1.is_finite() || !f_ca2.is_finite() {
+                sum_no3_1 = f64::NAN;
+                sum_no3_2 = f64::NAN;
+                sum_nh4 = f64::NAN;
+                pad_val = f64::NAN;
             }
             unsafe {
                 p_fno3_1.write(j, T::from_f64(sum_no3_1));

@@ -222,6 +222,7 @@ def _execute_slabbed_arrays(
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
     output_dtypes: Sequence[np.dtype[Any] | None] | None = None,
+    input_dtypes: Sequence[np.dtype[Any] | None] | None = None,
 ) -> Any:
     primary_arr = arrays[0]
     assert primary_arr is not None
@@ -235,11 +236,16 @@ def _execute_slabbed_arrays(
     def _slot_dtype(idx: int) -> np.dtype[Any] | None:
         return None if output_dtypes is None else output_dtypes[idx]
 
+    def _in_dtype(idx: int) -> np.dtype[Any]:
+        if input_dtypes is not None and input_dtypes[idx] is not None:
+            return np.dtype(input_dtypes[idx])
+        return work_dtype
+
     if len(work_shape) == 0 or 0 in work_shape:
         with scoped_threads(num_threads):
             call_args = [
-                None if item is None else _as_contiguous_work_array(item, work_dtype)
-                for item in worked_inputs
+                None if item is None else _as_contiguous_work_array(item, _in_dtype(i))
+                for i, item in enumerate(worked_inputs)
             ]
             raw_out = kernel(*call_args)
         if isinstance(raw_out, tuple):
@@ -275,8 +281,8 @@ def _execute_slabbed_arrays(
     with scoped_threads(num_threads):
         if eff_k >= n_units:
             call_args = [
-                None if item is None else _as_contiguous_work_array(item, work_dtype)
-                for item in worked_inputs
+                None if item is None else _as_contiguous_work_array(item, _in_dtype(i))
+                for i, item in enumerate(worked_inputs)
             ]
             raw_out = kernel(*call_args)
             if isinstance(raw_out, tuple):
@@ -295,8 +301,8 @@ def _execute_slabbed_arrays(
         for start in range(0, n_units, eff_k):
             stop = min(n_units, start + eff_k)
             slab_args = [
-                None if item is None else _as_contiguous_work_array(item[start:stop], work_dtype)
-                for item in worked_inputs
+                None if item is None else _as_contiguous_work_array(item[start:stop], _in_dtype(i))
+                for i, item in enumerate(worked_inputs)
             ]
             piece = kernel(*slab_args)
             if isinstance(piece, tuple):
@@ -382,6 +388,7 @@ def run_pointwise_slabbed(
     output_names: Sequence[str | None] | None = None,
     n_outputs: int | None = None,
     output_dtypes: Sequence[np.dtype[Any] | None] | None = None,
+    input_dtypes: Sequence[np.dtype[Any] | None] | None = None,
 ) -> Any:
     """Execute a pointwise physics kernel across budget-bounded slabs or lazy Dask blocks."""
     if is_dataset(primary):
@@ -417,7 +424,16 @@ def run_pointwise_slabbed(
             aligned_extras.append(item)
 
     all_inputs: list[Any] = [primary, *aligned_extras]
-    work_dtype = _resolve_work_dtype(all_inputs)
+    if input_dtypes is not None and len(input_dtypes) != len(all_inputs):
+        raise ValueError(
+            f"input_dtypes length ({len(input_dtypes)}) must match input count ({len(all_inputs)})"
+        )
+    if input_dtypes is None:
+        work_dtype = _resolve_work_dtype(all_inputs)
+    else:
+        work_dtype = _resolve_work_dtype(
+            [item for item, dt in zip(all_inputs, input_dtypes) if dt is None]
+        )
     slab_chunk_arg, lead_chunks = _normalize_slab_chunks_arg(chunks, template)
     has_lazy = any(_has_lazy_storage(item) for item in all_inputs)
 
@@ -461,6 +477,7 @@ def run_pointwise_slabbed(
                         budget=budget,
                         policy=eff_policy,
                         output_dtypes=output_dtypes,
+                        input_dtypes=input_dtypes,
                     ),
                     work_dtype,
                     single_dt,
@@ -494,6 +511,7 @@ def run_pointwise_slabbed(
                             budget=budget,
                             policy=eff_policy,
                             output_dtypes=output_dtypes,
+                            input_dtypes=input_dtypes,
                         )
                     return _coerce_output_array(res[_idx], work_dtype, _dt)
 
@@ -564,6 +582,7 @@ def run_pointwise_slabbed(
                         budget=budget,
                         policy=eff_policy,
                         output_dtypes=output_dtypes,
+                        input_dtypes=input_dtypes,
                     )
                     target = tuple(selection.get(str(d), slice(None)) for d in template.dims)
                     if isinstance(block_res, tuple):
@@ -603,6 +622,7 @@ def run_pointwise_slabbed(
             budget=budget,
             policy=eff_policy,
             output_dtypes=output_dtypes,
+            input_dtypes=input_dtypes,
         )
 
     return _wrap_pointwise_outputs(

@@ -15,11 +15,15 @@ use fullpos_physics::aerosol_deposition::{
     SurfResScheme,
 };
 use numpy::Element;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
-use crate::ffi::{borrow_nd_c, dispatch_f32_f64, into_pyarray_dyn, value_err, BufND, FfiFloat};
+use crate::ffi::{
+    borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64, into_pyarray_dyn,
+    unknown_key_err, value_err, BufND, FfiFloat,
+};
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -27,17 +31,251 @@ use super::{
     parse_enum_arg, slices_of,
 };
 
-define_py_constants!(
+#[inline(never)]
+fn aerdep_to_dict<'py>(
+    py: Python<'py>,
+    fields: &[&'static str],
+    vals: &[f64],
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for (&name, &val) in fields.iter().zip(vals.iter()) {
+        d.set_item(name, val)?;
+    }
+    Ok(d)
+}
+
+#[inline(never)]
+fn aerdep_overrides<'py>(
+    py: Python<'py>,
+    fields: &[&'static str],
+    vals: &[f64],
+    defs: &[f64],
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for ((&name, &val), &dval) in fields.iter().zip(vals.iter()).zip(defs.iter()) {
+        if val != dval {
+            d.set_item(name, val)?;
+        }
+    }
+    Ok(d)
+}
+
+#[inline(never)]
+fn aerdep_repr(
+    cls_name: &str,
+    is_default: bool,
+    fields: &[&'static str],
+    vals: &[f64],
+    defs: &[f64],
+) -> String {
+    if is_default {
+        return format!("{cls_name}()");
+    }
+    let mut parts = Vec::new();
+    for ((&name, &val), &dval) in fields.iter().zip(vals.iter()).zip(defs.iter()) {
+        if val != dval {
+            parts.push(format!("{name}={val:?}"));
+        }
+    }
+    format!("{cls_name}({})", parts.join(", "))
+}
+
+#[inline(never)]
+fn aerdep_parse_mapping(
+    py: Python<'_>,
+    cls_name: &str,
+    mapping: &Bound<'_, PyAny>,
+    fields: &[&'static str],
+    vals: &mut [f64],
+) -> PyResult<()> {
+    let items = extract_mapping_items(py, mapping, cls_name)?;
+    let mut seen = vec![false; fields.len()];
+    for (k, v) in items {
+        let Some(idx) = fields.iter().position(|&f| f == k.as_str()) else {
+            return Err(unknown_key_err(cls_name, &k, fields));
+        };
+        if seen[idx] {
+            return Err(PyValueError::new_err(format!(
+                "duplicate {cls_name} field {k:?}"
+            )));
+        }
+        seen[idx] = true;
+        if let Some(parsed) = extract_opt_f64(Some(&v), fields[idx])? {
+            vals[idx] = parsed;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn aerdep_apply_kwargs(
+    fields: &[&'static str],
+    opts: &[Option<&Bound<'_, PyAny>>],
+    vals: &mut [f64],
+) -> PyResult<()> {
+    for ((&name, opt), slot) in fields.iter().zip(opts.iter().copied()).zip(vals.iter_mut()) {
+        if let Some(v) = extract_opt_f64(opt, name)? {
+            *slot = v;
+        }
+    }
+    Ok(())
+}
+
+macro_rules! define_aerdep_constants {
+    ($PyName:ident, $RustName:ident, $extract_fn:ident, $doc:literal, [$($field:ident),+ $(,)?]) => {
+        #[pyclass(frozen, module = "fullpos._fullpos_rs")]
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub(crate) struct $PyName {
+            pub(crate) inner: $RustName,
+        }
+
+        impl $PyName {
+            const FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
+
+            fn to_arr(c: &$RustName) -> [f64; Self::FIELDS.len()] {
+                [$(c.$field),+]
+            }
+
+            fn from_arr(vals: &[f64; Self::FIELDS.len()]) -> PyResult<$RustName> {
+                let mut inner = $RustName::default();
+                let mut i = 0usize;
+                $(
+                    inner.$field = vals[i];
+                    i += 1;
+                )+
+                let _ = i;
+                inner.validate().map_err(error_to_py)?;
+                Ok(inner)
+            }
+        }
+
+        pub(crate) fn $extract_fn(
+            py: Python<'_>,
+            obj: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Option<$RustName>> {
+            let Some(val) = obj.filter(|v| !v.is_none()) else {
+                return Ok(None);
+            };
+            if let Ok(bound) = val.extract::<PyRef<'_, $PyName>>() {
+                return Ok((!bound.inner.is_default()).then_some(bound.inner));
+            }
+            let mut vals = $PyName::to_arr(&$RustName::default());
+            aerdep_parse_mapping(py, stringify!($PyName), val, $PyName::FIELDS, &mut vals)?;
+            let parsed = $PyName::from_arr(&vals)?;
+            Ok((!parsed.is_default()).then_some(parsed))
+        }
+
+        #[pymethods]
+        impl $PyName {
+            #[new]
+            #[pyo3(signature = (*, $($field = None),+))]
+            #[allow(clippy::too_many_arguments)]
+            fn new($($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+                let mut vals = Self::to_arr(&$RustName::default());
+                aerdep_apply_kwargs(Self::FIELDS, &[$($field),+], &mut vals)?;
+                Ok(Self {
+                    inner: Self::from_arr(&vals)?,
+                })
+            }
+
+            #[classmethod]
+            fn from_mapping(
+                cls: &Bound<'_, pyo3::types::PyType>,
+                mapping: &Bound<'_, PyAny>,
+            ) -> PyResult<Self> {
+                let mut vals = Self::to_arr(&$RustName::default());
+                aerdep_parse_mapping(
+                    cls.py(),
+                    stringify!($PyName),
+                    mapping,
+                    Self::FIELDS,
+                    &mut vals,
+                )?;
+                Ok(Self {
+                    inner: Self::from_arr(&vals)?,
+                })
+            }
+
+            $(
+                #[getter]
+                fn $field(&self) -> f64 {
+                    self.inner.$field
+                }
+            )+
+
+            #[getter]
+            fn is_default(&self) -> bool {
+                self.inner.is_default()
+            }
+
+            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                aerdep_to_dict(py, Self::FIELDS, &Self::to_arr(&self.inner))
+            }
+
+            fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                let def = $RustName::default();
+                aerdep_overrides(
+                    py,
+                    Self::FIELDS,
+                    &Self::to_arr(&self.inner),
+                    &Self::to_arr(&def),
+                )
+            }
+
+            #[pyo3(signature = (*, $($field = None),+))]
+            #[allow(clippy::too_many_arguments)]
+            fn replace(&self, $($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+                let mut vals = Self::to_arr(&self.inner);
+                aerdep_apply_kwargs(Self::FIELDS, &[$($field),+], &mut vals)?;
+                Ok(Self {
+                    inner: Self::from_arr(&vals)?,
+                })
+            }
+
+            fn __repr__(&self) -> String {
+                let def = $RustName::default();
+                aerdep_repr(
+                    stringify!($PyName),
+                    self.inner.is_default(),
+                    Self::FIELDS,
+                    &Self::to_arr(&self.inner),
+                    &Self::to_arr(&def),
+                )
+            }
+
+            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+                let py = other.py();
+                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
+                    Ok((self.inner == rhs.inner)
+                        .into_pyobject(py)?
+                        .to_owned()
+                        .into_any()
+                        .unbind())
+                } else {
+                    Ok(py.NotImplemented())
+                }
+            }
+
+            fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+                let py = slf.py();
+                let from_mapping = slf.get_type().getattr("from_mapping")?;
+                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
+                PyTuple::new(py, [from_mapping, args.into_any()])
+            }
+        }
+    };
+}
+
+define_aerdep_constants!(
     Eqsam4ClimConstants,
     RustEqsam4ClimConstants,
-    parse_eqsam4clim_constants_mapping,
     extract_eqsam4clim_constants,
     "Immutable, validated OpenIFS CY50R1 `AER_EQSAM4CLIM` / `AER_EQSAM4CLIM_IFS` constants.",
     [
         r_gas_eqsam,
         p_atm,
         t_ref,
-        sigma_surface_tension,
         rh_min,
         rh_max,
         tinyx,
@@ -60,9 +298,7 @@ define_py_constants!(
         rho_soa,
         rho_water,
         rmmd_ni1,
-        rmmd_ni2,
         rho_ni1,
-        rho_ni2,
         rmmd_ss1,
         rmmd_ss2,
         rmmd_ss3,
@@ -70,14 +306,49 @@ define_py_constants!(
         rmmd_dd1,
         rmmd_dd2,
         rmmd_dd3,
-        rho_dd
+        rho_dd,
+        hso4_rhd_x2,
+        keq_acl_ref,
+        keq_acl_t1,
+        keq_acl_t2,
+        keq_ano_ref,
+        keq_ano_t1,
+        keq_ano_t2,
+        keq_acl_wet_factor,
+        kw_ref,
+        kw_t1,
+        kw_t2,
+        ph_neutral,
+        ph_hplus_scale,
+        ph_oh_scale,
+        mw_nh3,
+        mw_hno3,
+        mw_nh4,
+        mw_no3,
+        mw_dust,
+        mw_caco3,
+        mw_ca,
+        mw_nacl,
+        mw_na,
+        mw_om,
+        mw_bc,
+        mw_cl,
+        mw_so4,
+        ss_cl_frac,
+        ss_na_frac,
+        ss_ca_frac,
+        ss_mg_frac,
+        dust_na_frac,
+        dust_k_frac,
+        dust_mg_frac,
+        om_bc_k_frac,
+        fuchs_sutugin_alpha
     ]
 );
 
-define_py_constants!(
+define_aerdep_constants!(
     DryDepositionConstants,
     RustDryDepositionConstants,
-    parse_drydep_constants_mapping,
     extract_drydep_constants,
     "Immutable, validated OpenIFS CY50R1 dry-deposition and settling constants.",
     [
@@ -126,7 +397,42 @@ define_py_constants!(
         em20_ein_exp,
         zhang01_ein_coeff,
         zhang01_eim_exp,
-        vdep_max_res_zh14
+        vdep_max_res_zh14,
+        zh14_fine_diam_max,
+        zh14_lai_exp_coeff,
+        zh14_coarse_diam_max,
+        zh14_vds_min,
+        henry_t_ref,
+        nh3_ka1_ref,
+        nh3_ka1_exp,
+        nh3_kw_ref,
+        nh3_kw_exp,
+        rmes_reactivity_coeff,
+        rmes_henry_coeff,
+        rlu_henry_coeff,
+        zluow_coeff,
+        zluprod_henry_coeff,
+        zdc_scale,
+        zdc_rad_num,
+        zdc_rad_offset,
+        biofit_lai_min,
+        biofit_lai_max,
+        biofit_suncos_min,
+        biofit_cfrac,
+        biofit_min,
+        gc_v2_lu_fallback,
+        gc_v2_res_inf,
+        gc_v2_t_min_stom,
+        gc_v2_t_max_stom,
+        gc_v2_t_num_stom,
+        gc_v2_t0_stom,
+        gc_v2_t1_stom,
+        gc_v2_gfac_fallback,
+        mw_h2o_gc,
+        gc_v2_rmes_henry_div,
+        gc_v2_nonveg_stom,
+        gc_v2_o3_water_max,
+        gc_v2_rc_max
     ]
 );
 
