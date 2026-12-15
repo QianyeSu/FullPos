@@ -19,8 +19,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::{
-    ensure_not_consumed, for_each_col_tile, reset_vec_with, take_or_clone_vec, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, for_each_col_tile, for_each_col_tile_work, reset_vec_with,
+    take_or_clone_vec, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
 };
 use fullpos_core::thermo::saturation_vapor_pressure_scaled;
 use fullpos_core::thermo_constants::{
@@ -962,7 +963,7 @@ fn feed_cloud_cover_scheme<
     let zrog_km = (tc.rd() / tc.g()) * 1.0e-3;
     let cols_p = ColPtr::from_slice(cols);
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
         for lk in 0..chunk_levels {
             let k_glob = k_start + lk;
             let row_off = lk * ncol;
@@ -1565,7 +1566,7 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
         let cols_p = ColPtr::from_slice(&mut self.cols);
         let done_p = ColPtr::from_slice(&mut self.tracker.done);
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
             for lk in (0..chunk_levels).rev() {
                 let k_glob = k_start + lk;
                 let row_off = lk * ncol;
@@ -2570,7 +2571,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         let done_p = ColPtr::from_slice(&mut self.tracker.done);
         let any_active = AtomicBool::new(false);
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
             let mut tile_active = false;
             for lk in (0..chunk_levels).rev() {
                 let k_glob = k_start + lk;

@@ -8,7 +8,7 @@
 //!   Lagrangian-type long-tail and Monin-Obukhov short-tail stratospheric blending
 //!   (`diagnose_eddy_diffusivity_batch*`)
 
-use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo::troplev_stability_col;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
@@ -232,7 +232,7 @@ pub fn diagnose_low_level_edr_batch<T: FullposFloat>(
     let mut out = vec![inactive_fill_t; n_total];
     let p_out = ColTilePtr::new(&mut out);
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
         for (k, &h_m) in height_levels.iter().enumerate() {
             if h_m >= cfg.max_height_m {
                 continue;
@@ -586,14 +586,17 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
     let rcdhalf = sfc.rcdhalf;
     let rcheta = sfc.rcheta;
     let rchetb = sfc.rchetb;
+    let zeps = ed.zeps;
+    let zdtv_min_k = ed.zdtv_min_k;
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
         let mut sc = ExcuColScratch::new(nlev);
         for j in start..end {
             let pbl_type_j = pbl_type[j];
             let k_inv_j = k_inv[j];
             let has_inv = k_inv_j != NO_LEVEL_U32;
             let iinv = k_inv_j as usize;
+            let valid_inv = has_inv && iinv < (nlev - 1);
             let k_cb = k_cbase[j];
             let k_ct = k_ctop[j];
 
@@ -602,7 +605,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
             let mut zl = 1.0_f64;
             if khvfl_j < 0.0 {
                 let t_bot = t[(nlev - 1) * ncol + j].to_f64();
-                zl = (zust * zust * zust) * t_bot / (rkap * rg * (khvfl_j - ed.zeps));
+                zl = (zust * zust * zust) * t_bot / (rkap * rg * (khvfl_j - zeps));
                 zl = zl.abs().max(ZEPSILON).copysign(zl);
             }
 
@@ -625,9 +628,8 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
             if khvfl_j > 0.0 {
                 let bot_idx = (nlev - 1) * ncol + j;
                 let g_bot = geom_full[bot_idx].to_f64();
-                let zsvbot = cpd * t[bot_idx].to_f64() * (1.0 + retv * q[bot_idx].to_f64())
-                    + g_bot
-                    + ed.zeps;
+                let zsvbot =
+                    cpd * t[bot_idx].to_f64() * (1.0 + retv * q[bot_idx].to_f64()) + g_bot + zeps;
                 let mut zrib = 0.0_f64;
                 for k in (0..(nlev - 1)).rev() {
                     let idx = k * ncol + j;
@@ -753,7 +755,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 };
 
                 // Mixed layer parametrization (Fortran `JK = k + 1 > IINV && IINV < KLEV - 1`).
-                if has_inv && (k + 1) > iinv && iinv < (nlev - 1) {
+                if valid_inv && (k + 1) > iinv {
                     let zz = geom_half[i1].to_f64() * zrg;
                     let zdh = zz / zml.max(ZEPSILON);
                     let zdl = zz / zl;
@@ -790,7 +792,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 }
 
                 // Entrainment at inversion interface (`JK = k + 1 == IINV`).
-                if has_inv && (k + 1) == iinv && iinv < (nlev - 1) && k > 0 {
+                if valid_inv && (k + 1) == iinv && k > 0 {
                     let mut zwtventr = -ed.zentrsfc * khvfl_j;
                     if pbl_type_j == 2 {
                         zwtventr += ed.zentrrad * zdradflx;
@@ -801,7 +803,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                     let zdtv = (cptgz[i_above].to_f64() - cptgz[i0].to_f64()) * zrcpd
                         + retv * 0.5 * (q[i_above].to_f64() - q0) * (t0 + sc.pt[k - 1]);
 
-                    let zkh = if zdtv > ed.zdtv_min_k {
+                    let zkh = if zdtv > zdtv_min_k {
                         zwtventr * (geom_full[i_above].to_f64() - g0) * zrg / zdtv
                     } else {
                         0.0

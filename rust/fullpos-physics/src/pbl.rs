@@ -18,8 +18,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::{
-    ensure_not_consumed, for_each_col_tile, reset_vec_with, take_or_clone_vec, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, for_each_col_tile, for_each_col_tile_work, reset_vec_with,
+    take_or_clone_vec, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
 };
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
@@ -939,7 +940,7 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
         let bflux_ptr = self.buoyancy_flux.as_deref_mut().map(TilePtr::new);
         let w_star_ptr = self.w_star.as_deref_mut().map(TilePtr::new);
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
             for lk in (0..chunk_levels).rev() {
                 let k_glob = k_start + lk;
                 let row_off = lk * ncol;
@@ -1545,7 +1546,7 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
         let k_mid_opt = self.k_mid;
         let cols_p = TilePtr::new(&mut self.cols);
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
             for lk in (0..chunk_levels).rev() {
                 let k_glob = k_start + lk;
                 let row_off = lk * ncol;
@@ -1922,7 +1923,7 @@ impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
         let ncol = self.ncol;
         let retv = tc.retv();
         let repdu2 = pc.repdu2();
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(self.nlev), |start, end| {
             for k in 0..(self.nlev - 1) {
                 let row0 = k * ncol;
                 let row1 = (k + 1) * ncol;
@@ -2081,7 +2082,7 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
         let cgwd_exp = pc.diag_turb_cgwd_exp();
         let cp_over_g = tc.cp_dry() / tc.g();
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let tile_w = end - start;
             let mut zheat = [0.0_f64; STREAM_TILE_COLS];
             if let Some(gwd) = self.gwd {
@@ -2284,7 +2285,7 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
         let orog_max = pc.edr_orog_max_m();
         let orog_std_min = pc.edr_orog_std_min_m();
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(self.nlev), |start, end| {
             let tile_w = end - start;
             let mut theta_prev = [0.0_f64; STREAM_TILE_COLS];
             let mut zsmw = [0.0_f64; STREAM_TILE_COLS];
@@ -2712,7 +2713,7 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
         let newly_done = AtomicUsize::new(0);
         let any_below_zmax_top = AtomicBool::new(false);
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
             let mut tile_done = 0usize;
             let mut tile_below_zmax = false;
             for j in start..end {
@@ -2979,7 +2980,7 @@ impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
         let zin = pc.tofd_in();
         let zfact2 = pc.tofd_zfact2();
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(self.nlev), |start, end| {
             for k in 0..self.nlev {
                 let row = k * ncol;
                 for j in start..end {

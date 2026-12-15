@@ -1,7 +1,7 @@
 //! Pure-Rust ECMWF OpenIFS CY49R1 subgrid-scale orographic (SSO) gravity wave drag
 //! and low-level flow blocking kernels (`gwsetup.F90`, `gwprofil.F90`, `gwdrag.F90`).
 
-use fullpos_core::streaming::for_each_col_tile;
+use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{FullposError, FullposFloat, Result};
 
@@ -564,7 +564,7 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
     let p_gamma = ColTilePtr::new(&mut out.gamma_eff);
 
     dispatch_gwd!(constants, gwd_constants, |tc, gc| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut sc = SsoColScratch::new(nlev);
             for j in start..end {
                 let finite_ok = column_has_finite_levels(&[p, u, v, t, geom], nlev, ncol, j)
@@ -765,7 +765,7 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
     let p_tau = ColTilePtr::new(&mut out.tau);
 
     dispatch_gwd!(None, gwd_constants, |_tc, gc| {
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut rho_col = vec![0.0_f64; nlev + 1];
             let mut stab_col = vec![0.0_f64; nlev + 1];
             let mut vph_col = vec![0.0_f64; nlev + 1];
@@ -924,7 +924,7 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
         let grfplm = gc.grfplm();
         let gtenlim = gc.gtenlim();
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut sc = SsoColScratch::new(nlev);
             for j in start..end {
                 let finite_ok = column_has_finite_levels(&[p, geom, t, u, v], nlev, ncol, j)

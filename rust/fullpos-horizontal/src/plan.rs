@@ -1645,28 +1645,53 @@ pub(crate) fn clamp_fpint12_mono<T: FullposFloat>(
 ) -> T {
     const ZE: f64 = f64::EPSILON * 10.0;
     let val_f = val.to_f64();
-    if !val_f.is_finite() {
+    if val_f.is_nan() {
         return T::from_f64(f64::NAN);
     }
-    let mut init = false;
-    let mut zmn = val_f;
-    let mut zmx = val_f;
+    if w[0] >= ZE && w[1] >= ZE && w[2] >= ZE && w[3] >= ZE {
+        let c0 = core[0].to_f64();
+        let c1 = core[1].to_f64();
+        let c2 = core[2].to_f64();
+        let c3 = core[3].to_f64();
+        if !val_f.is_finite()
+            || !(c0.is_finite() & c1.is_finite() & c2.is_finite() & c3.is_finite())
+        {
+            return T::from_f64(f64::NAN);
+        }
+        let zmn = c0.min(c1).min(c2.min(c3));
+        let zmx = c0.max(c1).max(c2.max(c3));
+        return T::from_f64(val_f.clamp(zmn, zmx));
+    }
+    let mut any_active = false;
+    let mut any_nonfinite = false;
+    let mut zmn = f64::INFINITY;
+    let mut zmx = f64::NEG_INFINITY;
     for k in 0..4 {
         if w[k] >= ZE {
-            update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, core[k].to_f64());
+            let v = core[k].to_f64();
+            any_active = true;
+            any_nonfinite |= !v.is_finite();
+            zmn = zmn.min(v);
+            zmx = zmx.max(v);
         }
     }
-    if !init {
+    if !any_active {
         for k in 0..8 {
             if w[k + 4] >= ZE {
-                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, outer[k].to_f64());
+                let v = outer[k].to_f64();
+                any_active = true;
+                any_nonfinite |= !v.is_finite();
+                zmn = zmn.min(v);
+                zmx = zmx.max(v);
             }
         }
     }
-    if init {
-        T::from_f64(clamp_nan_preserving(val_f, zmn, zmx))
-    } else {
+    if !any_active {
         val
+    } else if any_nonfinite || !val_f.is_finite() {
+        T::from_f64(f64::NAN)
+    } else {
+        T::from_f64(val_f.clamp(zmn, zmx))
     }
 }
 
@@ -2078,6 +2103,10 @@ impl Quad12RowCache {
             let sum = zwy0 * z0[tx] + zwy1 * z1[tx] + zwy2 * z2[tx] + zwy3 * z3[tx];
             let val_t = T::from_f64(sum);
             let val_f = val_t.to_f64();
+            if val_f.is_nan() {
+                out_row[tx] = T::from_f64(f64::NAN);
+                continue;
+            }
 
             let d1 = d1_slice[tx];
             let d2 = d2_slice[tx];
@@ -2093,27 +2122,42 @@ impl Quad12RowCache {
 
             let c1 = c1_slice[tx] as usize;
             let c2 = c2_slice[tx] as usize;
+            let v0 = pad1[c1 + 2];
+            let v1 = pad1[c1 + 3];
+            let v2 = pad2[c2 + 2];
+            let v3 = pad2[c2 + 3];
 
-            let mut init = false;
-            let mut zmn = val_f;
-            let mut zmx = val_f;
-            if w0 >= ZE {
-                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, pad1[c1 + 2]);
-            }
-            if w1 >= ZE {
-                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, pad1[c1 + 3]);
-            }
-            if w2 >= ZE {
-                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, pad2[c2 + 2]);
-            }
-            if w3 >= ZE {
-                update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, pad2[c2 + 3]);
-            }
-            out_row[tx] = if !init {
-                clamp_fpint12_outer_fallback(val_t, src, row, ring_tables, tx)
+            if w0 >= ZE && w1 >= ZE && w2 >= ZE && w3 >= ZE {
+                if !val_f.is_finite()
+                    || !(v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite())
+                {
+                    out_row[tx] = T::from_f64(f64::NAN);
+                } else {
+                    let zmn = v0.min(v1).min(v2.min(v3));
+                    let zmx = v0.max(v1).max(v2.max(v3));
+                    out_row[tx] = T::from_f64(val_f.clamp(zmn, zmx));
+                }
             } else {
-                T::from_f64(clamp_nan_preserving(val_f, zmn, zmx))
-            };
+                let mut any_active = false;
+                let mut any_nonfinite = false;
+                let mut zmn = f64::INFINITY;
+                let mut zmx = f64::NEG_INFINITY;
+                for (w, v) in [(w0, v0), (w1, v1), (w2, v2), (w3, v3)] {
+                    if w >= ZE {
+                        any_active = true;
+                        any_nonfinite |= !v.is_finite();
+                        zmn = zmn.min(v);
+                        zmx = zmx.max(v);
+                    }
+                }
+                out_row[tx] = if !any_active {
+                    clamp_fpint12_outer_fallback(val_t, src, row, ring_tables, tx)
+                } else if any_nonfinite || !val_f.is_finite() {
+                    T::from_f64(f64::NAN)
+                } else {
+                    T::from_f64(val_f.clamp(zmn, zmx))
+                };
+            }
         }
     }
 }
@@ -2183,7 +2227,7 @@ fn clamp_fpint12_outer_fallback<T: FullposFloat>(
         s3[wrap_next(c3, n3)],
     ];
     let val_f = val.to_f64();
-    if !val_f.is_finite() {
+    if val_f.is_nan() {
         return T::from_f64(f64::NAN);
     }
     let mut init = false;

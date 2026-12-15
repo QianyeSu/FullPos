@@ -16,7 +16,7 @@
 //!   `diagnose_cdnc_activation_climatology_batch*`)
 
 use fullpos_core::constants::{RDAY, RPI};
-use fullpos_core::streaming::{for_each_col_tile, STREAM_TILE_COLS};
+use fullpos_core::streaming::{for_each_col_tile_work, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::thermo_constants::{resolve_custom_thermo, CustomThermo, ThermoConstSource};
 use fullpos_core::{FullposError, FullposFloat, Result};
@@ -947,7 +947,7 @@ pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
     let mut out = vec![T::ZERO; total];
     let out_ptr = ColTilePtr::new(&mut out);
 
-    for_each_col_tile(ncol, |col_start, col_end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |col_start, col_end| {
         let len = col_end - col_start;
         let mut p_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut t_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1206,7 +1206,7 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
     let mut out = vec![T::ZERO; total];
     let out_ptr = ColTilePtr::new(&mut out);
 
-    for_each_col_tile(ncol, |col_start, col_end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |col_start, col_end| {
         let len = col_end - col_start;
         let mut p_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut t_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1675,7 +1675,7 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
     let mut batch = allocate_cdnc_batch(total);
     let ptrs = CdncOutputPtrs::from_batch(&mut batch);
 
-    for_each_col_tile(ncol, |col_start, col_end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |col_start, col_end| {
         let len = col_end - col_start;
         let mut ss_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut om_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1814,7 +1814,7 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
     let mut batch = allocate_cdnc_batch(total);
     let ptrs = CdncOutputPtrs::from_batch(&mut batch);
 
-    for_each_col_tile(ncol, |col_start, col_end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |col_start, col_end| {
         let len = col_end - col_start;
         let mut qsu_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut qss_buf = [0.0_f64; STREAM_TILE_COLS];

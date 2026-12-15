@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use fullpos_core::constants::{RA, RDAYI, RNAVO, RPI};
 use fullpos_core::streaming::{
-    ensure_not_consumed, for_each_col_tile, StreamDirection, StreamingAccumulator,
+    ensure_not_consumed, for_each_col_tile_work, StreamDirection, StreamingAccumulator,
     StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
@@ -645,7 +645,7 @@ fn feed_lightning_mode<
     let cols_ptr = MutPtr::from_slice(cols);
     let newly_done_total = AtomicUsize::new(0);
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
         let mut tile_done = 0usize;
         for lk in (0..chunk_levels).rev() {
             let k_glob = k_start + lk;
@@ -1199,7 +1199,7 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
     let ptr_3d = MutPtr::from_slice(out_3d);
     let ptr_2d = MutPtr::from_slice(out_2d);
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
         let set_nan = |j: usize| unsafe {
             ptr_2d.write_at(j, T::from_f64(f64::NAN));
             for k in 0..nlev {

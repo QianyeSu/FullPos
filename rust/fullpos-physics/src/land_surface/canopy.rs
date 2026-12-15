@@ -5,7 +5,9 @@
 
 use core::f64::consts::PI;
 
-use fullpos_core::streaming::{for_each_col_tile, should_parallelize, STREAM_TILE_COLS};
+use fullpos_core::streaming::{
+    for_each_col_tile, for_each_col_tile_work, should_parallelize, STREAM_TILE_COLS,
+};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{clamp_max_nan, clamp_min_nan, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
@@ -491,7 +493,7 @@ pub fn diagnose_surface_canopy_resistance_batch_with_constants<T: FullposFloat>(
     let p_weth = ColTilePtr::new(&mut out.weth);
     let p_weths = ColTilePtr::new(&mut out.weths);
 
-    for_each_col_tile(ncol, |start, end| {
+    for_each_col_tile_work(ncol, ncol.saturating_mul(klevs), |start, end| {
         let mut wsa_col = vec![0.0_f64; klevs];
         let mut tsa_col = vec![0.0_f64; klevs];
         for j in start..end {

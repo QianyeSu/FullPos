@@ -21,7 +21,7 @@ use fullpos_core::constants::{RG, RMD, RNAVO, RPI};
 use fullpos_core::error::{FullposError, Result};
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::precision::FullposFloat;
-use fullpos_core::streaming::{for_each_col_tile, STREAM_TILE_COLS};
+use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
@@ -2682,7 +2682,7 @@ impl<T: FullposFloat> AerosolDispatch for Optics550Kernel<'_, T> {
         let nlev = self.nlev;
         let ss_fac = resolve_ss_mass_factor(self.ss_rh80_flag, ac);
         let inv_g = 1.0 / tc.g();
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut col_aod = [0.0_f64; STREAM_TILE_COLS];
             for k in 0..nlev {
                 let row = k * ncol;
@@ -2997,7 +2997,7 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
         let rlicls = ac.lidar_rlicls();
         let max_two_way_tau = ac.lidar_max_two_way_tau();
 
-        for_each_col_tile(ncol, |start, end| {
+        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
             let mut path_top = [0.0_f64; STREAM_TILE_COLS];
             for k in 0..nlev {
                 let row = k * ncol;

@@ -198,6 +198,25 @@ def _to_col_lev(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarra
     return contig.reshape((ncol, n_v))
 
 
+def _to_lev_col(arr: np.ndarray, dtype: np.dtype[Any]) -> np.ndarray:
+    n_v = arr.shape[0]
+    ncol = arr.size // max(1, n_v)
+    contig = (
+        arr
+        if (arr.dtype == dtype and arr.flags.c_contiguous)
+        else np.ascontiguousarray(arr, dtype=dtype)
+    )
+    return contig.reshape((n_v, ncol))
+
+
+def _use_axis_first(arr: np.ndarray, ax: int, dtype: np.dtype[Any]) -> bool:
+    return (
+        ax == 0
+        and arr.ndim >= 2
+        and not (arr.dtype == dtype and np.moveaxis(arr, 0, -1).flags.c_contiguous)
+    )
+
+
 def _from_col_lev(arr_2d: np.ndarray, spatial_shape: tuple[int, ...], v_axis: int) -> np.ndarray:
     reshaped = arr_2d.reshape((*spatial_shape, arr_2d.shape[1]))
     ax = v_axis + reshaped.ndim if v_axis < 0 else v_axis
@@ -392,22 +411,20 @@ def _run_verderfe_block(
 ) -> np.ndarray:
     ax = v_axis + pin_blk.ndim if v_axis < 0 else v_axis
     spatial_shape = pin_blk.shape[:ax] + pin_blk.shape[ax + 1 :]
-    pin_2d = _to_col_lev(pin_blk, ax, work_dtype)
-    ncol = pin_2d.shape[0]
+    axis_first = _use_axis_first(pin_blk, ax, work_dtype)
+    pin_2d = _to_lev_col(pin_blk, work_dtype) if axis_first else _to_col_lev(pin_blk, ax, work_dtype)
+    ncol = pin_2d.shape[1] if axis_first else pin_2d.shape[0]
     if ncol == 0:
         return np.empty(pin_blk.shape, dtype=work_dtype)
     nh = nlev + 1
 
-    delph_in = (
-        np.ascontiguousarray(delph_blk, dtype=work_dtype).reshape(-1)
-        if delph_shared
-        else _to_col_lev(delph_blk, ax, work_dtype)
-    )
-    rdelpf_in = (
-        np.ascontiguousarray(rdelpf_blk, dtype=work_dtype).reshape(-1)
-        if rdelpf_shared
-        else _to_col_lev(rdelpf_blk, ax, work_dtype)
-    )
+    def _prep_aux(blk: np.ndarray, shared: bool) -> np.ndarray:
+        if shared:
+            return np.ascontiguousarray(blk, dtype=work_dtype).reshape(-1)
+        return _to_lev_col(blk, work_dtype) if axis_first else _to_col_lev(blk, ax, work_dtype)
+
+    delph_in = _prep_aux(delph_blk, delph_shared)
+    rdelpf_in = _prep_aux(rdelpf_blk, rdelpf_shared)
     if pcorr_blk is None:
         pcorr_in = None
     elif pcorr_scalar:
@@ -424,29 +441,45 @@ def _run_verderfe_block(
             pin_2d,
             pcorr=pcorr_in,
             config=resolved_cfg,
+            axis_first=axis_first,
         )
-        return _from_col_lev(out_2d, spatial_shape, ax)
+        return (
+            np.asarray(out_2d, dtype=work_dtype).reshape(pin_blk.shape)
+            if axis_first
+            else _from_col_lev(out_2d, spatial_shape, ax)
+        )
 
-    out_2d = np.empty((ncol, nh), dtype=work_dtype)
+    out_2d = np.empty((nh, ncol) if axis_first else (ncol, nh), dtype=work_dtype)
     for c0 in range(0, ncol, batch_cols):
         c1 = min(ncol, c0 + batch_cols)
-        dp_c = delph_in if delph_shared else delph_in[c0:c1]
-        rd_c = rdelpf_in if rdelpf_shared else rdelpf_in[c0:c1]
+        if axis_first:
+            dp_c = delph_in if delph_shared else np.ascontiguousarray(delph_in[:, c0:c1])
+            rd_c = rdelpf_in if rdelpf_shared else np.ascontiguousarray(rdelpf_in[:, c0:c1])
+            pin_c = np.ascontiguousarray(pin_2d[:, c0:c1])
+        else:
+            dp_c = delph_in if delph_shared else delph_in[c0:c1]
+            rd_c = rdelpf_in if rdelpf_shared else rdelpf_in[c0:c1]
+            pin_c = pin_2d[c0:c1]
         if pcorr_in is None:
             pc_c = None
         elif pcorr_scalar:
             pc_c = pcorr_in[: c1 - c0]
         else:
             pc_c = pcorr_in[c0:c1]
-        out_2d[c0:c1] = native_fn(
+        res_c = native_fn(
             deta_arr,
             dp_c,
             rd_c,
-            pin_2d[c0:c1],
+            pin_c,
             pcorr=pc_c,
             config=resolved_cfg,
+            axis_first=axis_first,
         )
-    return _from_col_lev(out_2d, spatial_shape, ax)
+        if axis_first:
+            out_2d[:, c0:c1] = res_c
+        else:
+            out_2d[c0:c1] = res_c
+    return out_2d.reshape(pin_blk.shape) if axis_first else _from_col_lev(out_2d, spatial_shape, ax)
 
 
 def _run_verints_block(
@@ -460,17 +493,19 @@ def _run_verints_block(
 ) -> np.ndarray:
     ax = v_axis + pin_blk.ndim if v_axis < 0 else v_axis
     spatial_shape = pin_blk.shape[:ax] + pin_blk.shape[ax + 1 :]
-    pin_2d = _to_col_lev(pin_blk, ax, work_dtype)
-    ncol = pin_2d.shape[0]
+    axis_first = _use_axis_first(pin_blk, ax, work_dtype)
+    pin_2d = _to_lev_col(pin_blk, work_dtype) if axis_first else _to_col_lev(pin_blk, ax, work_dtype)
+    ncol = pin_2d.shape[1] if axis_first else pin_2d.shape[0]
     if ncol == 0:
         return np.empty(spatial_shape, dtype=work_dtype)
     if batch_cols >= ncol:
-        out_1d = native_fn(pinte_arr, pin_2d, config=resolved_cfg)
+        out_1d = native_fn(pinte_arr, pin_2d, config=resolved_cfg, axis_first=axis_first)
     else:
         out_1d = np.empty((ncol,), dtype=work_dtype)
         for c0 in range(0, ncol, batch_cols):
             c1 = min(ncol, c0 + batch_cols)
-            out_1d[c0:c1] = native_fn(pinte_arr, pin_2d[c0:c1], config=resolved_cfg)
+            pin_c = np.ascontiguousarray(pin_2d[:, c0:c1]) if axis_first else pin_2d[c0:c1]
+            out_1d[c0:c1] = native_fn(pinte_arr, pin_c, config=resolved_cfg, axis_first=axis_first)
     return np.asarray(out_1d, dtype=work_dtype).reshape(spatial_shape)
 
 

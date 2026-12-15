@@ -8016,6 +8016,7 @@ def vfe_verderfe(
     *,
     pcorr: Any | None = None,
     config: VfeConfig | Mapping[str, Any] | None = None,
+    axis_first: bool = False,
 ) -> NDArray[Any]: ...
 
 def vfe_verints(
@@ -8023,4 +8024,5 @@ def vfe_verints(
     pin: Any,
     *,
     config: VfeConfig | Mapping[str, Any] | None = None,
+    axis_first: bool = False,
 ) -> NDArray[Any]: ...

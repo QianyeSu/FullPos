@@ -2751,7 +2751,13 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
             let zscale = if cfg.langmuir {
                 let stokes2 = (u_stokes * u_stokes + v_stokes * v_stokes).max(sc.ocean_zeps());
                 let ratio = zroadrw * u_star_air * u_star_air / stokes2;
-                (1.0 / ratio.sqrt().cbrt()).clamp(1.0, 10.0)
+                if ratio >= 1.0 {
+                    1.0
+                } else if (0.0..=1.0e-6).contains(&ratio) {
+                    10.0
+                } else {
+                    (1.0 / ratio.sqrt().cbrt()).clamp(1.0, 10.0)
+                }
             } else {
                 1.0
             };
