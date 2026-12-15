@@ -8,6 +8,7 @@ pub mod convection;
 pub mod eddy_diffusivity;
 pub mod execution;
 pub mod gravity_wave;
+pub mod land_surface;
 pub mod moist_thermo;
 pub mod pbl;
 pub mod radiation_microphysics;
@@ -61,6 +62,7 @@ mod tests {
                 "radiation_microphysics",
                 "surface_blending",
                 "supersat",
+                "land_surface",
             ]
         );
     }

@@ -1646,8 +1646,9 @@ fn diagnose_freezing_level_pressure_core(
 // 2. OpenIFS `FPGUST` / `FG10` — 10 m Wind Gust Parameterization
 // ===========================================================================
 
+#[doc(hidden)]
 #[inline(always)]
-pub(crate) fn wind_gust_turbulent_term(spd10: f64, ust: f64, zeta: f64, c_ugn: f64) -> f64 {
+pub fn wind_gust_turbulent_term(spd10: f64, ust: f64, zeta: f64, c_ugn: f64) -> f64 {
     let f_stab = if zeta < 0.0 {
         (1.0 - (0.5 / 12.0) * zeta).cbrt()
     } else {
