@@ -282,7 +282,7 @@ impl MoistThermoSource for CustomThermo {
     }
 }
 
-trait MoistConstSource: Copy + Sync {
+pub(crate) trait MoistConstSource: Copy + Sync {
     fn r3les(self) -> f64;
     fn r3ies(self) -> f64;
     fn r4les(self) -> f64;
@@ -297,7 +297,7 @@ trait MoistConstSource: Copy + Sync {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DefaultMoist;
+pub(crate) struct DefaultMoist;
 
 impl MoistConstSource for DefaultMoist {
     #[inline(always)]
@@ -347,7 +347,7 @@ impl MoistConstSource for DefaultMoist {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CustomMoist {
+pub(crate) struct CustomMoist {
     m: MoistThermoConstants,
     inv_rtice_span: f64,
     inv_rticecu_span: f64,
@@ -420,7 +420,9 @@ fn use_default_moist(moist_constants: Option<&MoistThermoConstants>) -> bool {
 }
 
 #[inline]
-fn resolve_custom_moist(moist_constants: Option<&MoistThermoConstants>) -> Result<CustomMoist> {
+pub(crate) fn resolve_custom_moist(
+    moist_constants: Option<&MoistThermoConstants>,
+) -> Result<CustomMoist> {
     let m = moist_constants.copied().unwrap_or_default();
     CustomMoist::new(m)
 }
@@ -464,7 +466,10 @@ macro_rules! dispatch_batch_moist {
 }
 
 #[inline(always)]
-fn clamp_t_safe<M: MoistConstSource>(t: f64, mc: M) -> f64 {
+pub(crate) fn clamp_t_safe<M: MoistConstSource>(t: f64, mc: M) -> f64 {
+    if !t.is_finite() {
+        return f64::NAN;
+    }
     t.max(mc.r4les().max(mc.r4ies()) + 1.0)
 }
 
@@ -482,7 +487,10 @@ fn alpha_and_deriv_span(t_safe: f64, t_ref: f64, span: f64, inv_span: f64) -> (f
 }
 
 #[inline(always)]
-fn mixed_alpha_from_span(t_safe: f64, t_ref: f64, span: f64, inv_span: f64) -> f64 {
+pub(crate) fn mixed_alpha_from_span(t_safe: f64, t_ref: f64, span: f64, inv_span: f64) -> f64 {
+    if !t_safe.is_finite() {
+        return f64::NAN;
+    }
     let t_ice = t_ref - span;
     let x = (t_safe.clamp(t_ice, t_ref) - t_ice) * inv_span;
     (x * x).min(1.0)
@@ -519,7 +527,7 @@ fn r5_coeffs<C: MoistThermoSource, M: MoistConstSource>(tc: C, mc: M) -> (f64, f
 }
 
 #[inline(always)]
-fn foedem_from_alpha<C: MoistThermoSource, M: MoistConstSource>(
+pub(crate) fn foedem_from_alpha<C: MoistThermoSource, M: MoistConstSource>(
     t_safe: f64,
     alpha: f64,
     tc: C,
@@ -538,7 +546,7 @@ fn foedem_from_alpha<C: MoistThermoSource, M: MoistConstSource>(
 }
 
 #[inline(always)]
-fn foeldcpm_from_alpha<C: MoistThermoSource>(alpha: f64, tc: C) -> f64 {
+pub(crate) fn foeldcpm_from_alpha<C: MoistThermoSource>(alpha: f64, tc: C) -> f64 {
     if alpha >= 1.0 {
         tc.ralvdcp()
     } else if alpha <= 0.0 {
@@ -549,7 +557,7 @@ fn foeldcpm_from_alpha<C: MoistThermoSource>(alpha: f64, tc: C) -> f64 {
 }
 
 #[inline(always)]
-fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
+pub(crate) fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
     t_safe: f64,
     alpha: f64,
     tc: C,
@@ -570,7 +578,7 @@ fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
 }
 
 #[inline(always)]
-fn eval_mixed_terms<C: MoistThermoSource, M: MoistConstSource>(
+pub(crate) fn eval_mixed_terms<C: MoistThermoSource, M: MoistConstSource>(
     t_safe: f64,
     alpha: f64,
     tc: C,

@@ -11,6 +11,8 @@ pub mod gravity_wave;
 pub mod moist_thermo;
 pub mod pbl;
 pub mod radiation_microphysics;
+pub mod supersat;
+pub mod surface_blending;
 pub mod surface_layer;
 
 pub use execution::{capabilities, eval_pointwise_tiled, PhysicsCapabilities};
@@ -57,6 +59,8 @@ mod tests {
                 "gravity_wave",
                 "eddy_diffusivity",
                 "radiation_microphysics",
+                "surface_blending",
+                "supersat",
             ]
         );
     }
