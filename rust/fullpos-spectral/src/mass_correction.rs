@@ -395,7 +395,7 @@ impl SpectralPlan {
         };
 
         let orog_broadcast = if let Some(o) = orog {
-            if nfld > 1 && o.len() == npoints {
+            if (nfld == 0 || nfld > 1) && o.len() == npoints {
                 if o.iter().any(|&v| !v.is_finite()) {
                     return Err(FullposError::NumericalError(
                         "orog contains non-finite values".to_string(),

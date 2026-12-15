@@ -519,11 +519,29 @@ def test_cgrid_staggered_ds_coords_cache_eq_and_non_trailing_e3() -> None:
     e3_yxz = 10.0 + np.arange(nz, dtype=np.float64)[None, None, :] * np.ones((cg.ny, cg.nx, 1))
     da_u = xr.DataArray(u_yxz, dims=("y", "x", "z"))
     da_v = xr.DataArray(v_yxz, dims=("y", "x", "z"))
+    da_u_ref = da_u.transpose("z", "y", "x")
+    da_v_ref = da_v.transpose("z", "y", "x")
+    e3_zyx = np.moveaxis(e3_yxz, 2, 0).copy()
+
+    div_ref = cgrid_divergence(da_u_ref, da_v_ref, cg, e3u=e3_zyx, e3v=e3_zyx, e3t=e3_zyx)
     div_yxz = cgrid_divergence(da_u, da_v, cg, e3u=e3_yxz, e3v=e3_yxz, e3t=e3_yxz)
     assert div_yxz.dims == ("z", "y", "x") and div_yxz.shape == (nz, cg.ny, cg.nx)
-    ua_yxz, _ = cgrid_to_agrid(da_u, da_v, cg, e3u=e3_yxz, e3v=e3_yxz)
+    np.testing.assert_allclose(div_yxz.values, div_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+
+    ua_ref, va_ref = cgrid_to_agrid(da_u_ref, da_v_ref, cg, e3u=e3_zyx, e3v=e3_zyx)
+    ua_yxz, va_yxz = cgrid_to_agrid(da_u, da_v, cg, e3u=e3_yxz, e3v=e3_yxz)
     assert ua_yxz.dims == ("z", "y", "x") and ua_yxz.shape == (nz, cg.ny, cg.nx)
-    ur_yxz, _ = regrid_staggered_vector(
+    assert va_yxz.dims == ("z", "y", "x") and va_yxz.shape == (nz, cg.ny, cg.nx)
+    np.testing.assert_allclose(ua_yxz.values, ua_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+    np.testing.assert_allclose(va_yxz.values, va_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+
+    ur_ref, vr_ref = regrid_staggered_vector(
+        da_u_ref, da_v_ref, source_grid=cg, target_grid="LL30.0", method="conservative", e3u=e3_zyx, e3v=e3_zyx
+    )
+    ur_yxz, vr_yxz = regrid_staggered_vector(
         da_u, da_v, source_grid=cg, target_grid="LL30.0", method="conservative", e3u=e3_yxz, e3v=e3_yxz
     )
     assert ur_yxz.dims[0] == "z" and ur_yxz.shape[0] == nz
+    assert vr_yxz.dims == ur_yxz.dims and vr_yxz.shape == ur_yxz.shape
+    np.testing.assert_allclose(ur_yxz.values, ur_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+    np.testing.assert_allclose(vr_yxz.values, vr_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)

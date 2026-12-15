@@ -2442,7 +2442,7 @@ def mass_weighted_conservative_interpolate(
                 n_src=n_src,
             )
         mask_arg_d = _prepare_conservative_mask(
-            raw_mask, src_shape=src_shape, leading_shape=(), n_src=n_src, axis=axis
+            raw_mask, src_shape=src_shape, leading_shape=(), n_src=n_src, axis=-1
         )
 
         def _lazy_mw_eval_block(blk: np.ndarray) -> np.ndarray:

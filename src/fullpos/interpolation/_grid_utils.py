@@ -331,11 +331,44 @@ def _prepare_horiz_aux_or_mask(
     name: str,
     dtype: Any = bool,
     threshold_float: bool = False,
+    hdims: tuple[str, ...] | None = None,
+    grid: Any = None,
 ) -> np.ndarray | None:
     """Prepare a 1D C-contiguous auxiliary or mask vector matching ``expected_shape`` or ``(npoints,)``."""
     if raw is None:
         return None
-    raw_vals = raw.values if is_dataarray(raw) else raw
+    if is_dataarray(raw):
+        if hdims is not None and raw.ndim == len(hdims) and set(raw.dims) == set(hdims):
+            raw_vals = (raw if tuple(raw.dims) == hdims else raw.transpose(*hdims)).values
+        elif raw.ndim == len(expected_shape) and raw.ndim >= 2:
+            if isinstance(grid, CubedSphereGrid) or (
+                grid is None and len(expected_shape) == 3 and set(raw.dims) == {"panel", "y", "x"}
+            ):
+                canon = ("panel", "y", "x")
+                if (
+                    set(raw.dims) == set(canon)
+                    and tuple(int(raw.sizes[d]) for d in canon) == expected_shape
+                ):
+                    raw_vals = (raw if tuple(raw.dims) == canon else raw.transpose(*canon)).values
+                else:
+                    raw_vals = raw.values
+            else:
+                try:
+                    raw_hdims, raw_lead = _extract_da_horiz_dims(
+                        raw, grid=grid, expected_shape=expected_shape
+                    )
+                except ValueError:
+                    raw_vals = raw.values
+                else:
+                    raw_vals = (
+                        raw
+                        if raw_lead or tuple(raw.dims) == raw_hdims
+                        else raw.transpose(*raw_hdims)
+                    ).values
+        else:
+            raw_vals = raw.values
+    else:
+        raw_vals = raw
     arr = np.asarray(raw_vals)
     if arr.shape != expected_shape and arr.shape != (npoints,):
         raise ValueError(
@@ -365,7 +398,8 @@ def _prepare_horiz_batch_mask(
     """Prepare 1D shared ``(n_src,)`` or 2D per-field ``(nfields, n_src)`` boolean mask."""
     if raw_mask is None:
         return None
-    if is_dataarray(raw_mask):
+    is_da_mask = is_dataarray(raw_mask)
+    if is_da_mask:
         if (
             leading_dims is not None
             and hdims is not None
@@ -379,25 +413,44 @@ def _prepare_horiz_batch_mask(
     else:
         m = np.asarray(raw_mask)
 
-    if m.shape == src_shape or m.shape == (n_src,):
-        mc = m if (m.dtype == np.bool_ and m.flags.c_contiguous) else np.ascontiguousarray(m, dtype=bool)
-        return mc.reshape((n_src,))
+    def _as_bool_flat(arr_in: np.ndarray, out_shape: tuple[int, ...]) -> np.ndarray:
+        mc = (
+            arr_in
+            if (arr_in.dtype == np.bool_ and arr_in.flags.c_contiguous)
+            else np.ascontiguousarray(arr_in, dtype=bool)
+        )
+        return mc.reshape(out_shape)
 
     full_expected = leading_shape + src_shape
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))
-    if leading_shape and (m.shape == full_expected or m.shape == (nfields, n_src)):
-        mc = m if (m.dtype == np.bool_ and m.flags.c_contiguous) else np.ascontiguousarray(m, dtype=bool)
-        return mc.reshape((nfields, n_src))
 
-    if leading_shape and da_dims is None and m.ndim == len(full_expected):
-        moved_m, moved_lead, _ = _move_horiz_to_end(m, src_shape, axis)
-        if moved_lead == leading_shape:
-            mc = (
-                moved_m
-                if (moved_m.dtype == np.bool_ and moved_m.flags.c_contiguous)
-                else np.ascontiguousarray(moved_m, dtype=bool)
-            )
-            return mc.reshape((nfields, n_src))
+    if not is_da_mask and da_dims is None:
+        hndim = len(src_shape)
+        if not leading_shape and m.ndim == hndim and hndim > 1:
+            norm_axes = _normalize_axis(axis, hndim, hndim)
+            if norm_axes != tuple(range(hndim)):
+                try:
+                    moved_m, _, _ = _move_horiz_to_end(m, src_shape, norm_axes)
+                except ValueError:
+                    pass
+                else:
+                    return _as_bool_flat(moved_m, (n_src,))
+        if leading_shape and m.ndim == len(full_expected):
+            norm_axes = _normalize_axis(axis, m.ndim, hndim)
+            if norm_axes != tuple(range(len(leading_shape), m.ndim)):
+                try:
+                    moved_m, moved_lead, _ = _move_horiz_to_end(m, src_shape, norm_axes)
+                except ValueError:
+                    pass
+                else:
+                    if moved_lead == leading_shape:
+                        return _as_bool_flat(moved_m, (nfields, n_src))
+
+    if m.shape == src_shape or m.shape == (n_src,):
+        return _as_bool_flat(m, (n_src,))
+
+    if leading_shape and (m.shape == full_expected or m.shape == (nfields, n_src)):
+        return _as_bool_flat(m, (nfields, n_src))
 
     raise ValueError(
         f"src_mask shape {m.shape} does not match source horizontal shape {src_shape} "

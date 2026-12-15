@@ -312,6 +312,9 @@ def _slice_batch_contiguous(
     if moved.flags.c_contiguous and moved.dtype == work_dtype:
         view_shape = (-1, math.prod(tail_shape)) if flatten_tail else (-1, *tail_shape)
         return moved.reshape(view_shape)[start:stop]
+    if start == stop:
+        empty_shape = (0, math.prod(tail_shape)) if flatten_tail else (0, *tail_shape)
+        return np.empty(empty_shape, dtype=work_dtype)
     if len(leading_shape) == 1:
         sub = moved[start:stop]
     else:

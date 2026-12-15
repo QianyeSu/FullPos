@@ -316,11 +316,16 @@ def _run_kinetic_energy_spectrum(
             {"long_name": "Total spherical harmonic wavenumber"},
         )
     }
+    ref_gm_fn = _get_fn("._grid_utils", "_referenced_grid_mapping_names")
+    is_gm_fn = _get_fn("._grid_utils", "is_grid_mapping_coord")
+    src_refs = ref_gm_fn(ds_context if ds_context is not None else u_da)
     for cname, coord in src_coords.items():
         cname_str = str(cname)
         if cname_str == "wavenumber" or cname_str in coords:
             continue
-        if coord.ndim > 0 and {str(d) for d in coord.dims}.issubset(leading_dim_set):
+        if coord.ndim == 0 and is_gm_fn(cname, coord, referenced_names=src_refs):
+            continue
+        if {str(d) for d in coord.dims}.issubset(leading_dim_set):
             coords[cname_str] = coord.variable
 
     base_attrs = clear_grid_grib_attrs(u_da.attrs) if keep_attrs else {}
@@ -494,9 +499,14 @@ def _run_dataset_nabla(
         for raw_name, da in ds.data_vars.items():
             name = str(raw_name)
             if name not in dx_vars:
-                dx_vars[name] = da.variable
+                if keep_attrs:
+                    var = da.variable
+                else:
+                    var = da.variable.copy(deep=False)
+                    var.attrs = {}
+                dx_vars[name] = var
                 if is_grad:
-                    dy_vars[name] = da.variable
+                    dy_vars[name] = var
                 used_dims.update(str(d) for d in da.dims)
 
     hist = f"fullpos {op_name} variables={list(dx_vars)}"
@@ -536,14 +546,23 @@ def _resolve_stream_common_args(
     ):
         raise ValueError("specify at most one of constants or thermodynamic_constants")
     eff_constants = constants if constants is not None else thermodynamic_constants
+    if (ak is None) != (bk is None):
+        raise ValueError("ak and bk must be provided together")
+    if hybrid_coefficients is not None and ak is not None:
+        raise ValueError("specify either hybrid_coefficients or (ak, bk), not both")
     eff_hybrid = (
         (ak, bk)
-        if (hybrid_coefficients is None and ak is not None and bk is not None)
+        if (hybrid_coefficients is None and ak is not None)
         else hybrid_coefficients
     )
     eff_vdim = vertical_dim if vertical_dim is not None else level_dim
     if eff_vdim is None and axis is not None:
-        ax = int(axis) % obj.ndim if obj.ndim > 0 else 0
+        if isinstance(axis, bool):
+            raise ValueError(f"axis must be an integer, got {axis!r}")
+        raw_ax = int(axis)
+        if obj.ndim == 0 or raw_ax < -obj.ndim or raw_ax >= obj.ndim:
+            raise ValueError(f"axis {axis} is out of bounds for {obj.ndim}D object")
+        ax = raw_ax + obj.ndim if raw_ax < 0 else raw_ax
         eff_vdim = str(obj.dims[ax])
     if eff_vdim is None:
         eff_vdim = detect_fn(obj, None)
@@ -2025,7 +2044,7 @@ class FullposDatasetAccessor(
     ) -> xr.Dataset | dict[str, np.ndarray]:
         """Compute rotational/divergent kinetic energy spectra from vector variables in this ``Dataset``."""
         resolve_pair = _get_fn(".interpolation.vector", "_resolve_dataset_vector_pair")
-        if spectral_input and (u_name is None or v_name is None):
+        if spectral_input and u_name is None and v_name is None:
             for cand_u, cand_v in (("vor", "div"), ("vo", "d")):
                 if cand_u in self._obj.data_vars and cand_v in self._obj.data_vars:
                     u_name, v_name = cand_u, cand_v

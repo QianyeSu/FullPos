@@ -344,6 +344,8 @@ def _prepare_bool_1d_lsm(
     expected_shape: tuple[int, ...],
     npoints: int,
     name: str,
+    hdims: tuple[str, ...] | None = None,
+    grid: Any = None,
 ) -> np.ndarray | None:
     """Prepare a 1D C-contiguous boolean LSM vector (zero-copy when already bool)."""
     return _prepare_horiz_aux_or_mask(
@@ -353,6 +355,8 @@ def _prepare_bool_1d_lsm(
         name=name,
         dtype=bool,
         threshold_float=True,
+        hdims=hdims,
+        grid=grid,
     )
 
 
@@ -362,6 +366,8 @@ def _prepare_1d_f64_weights(
     expected_shape: tuple[int, ...],
     npoints: int,
     name: str,
+    hdims: tuple[str, ...] | None = None,
+    grid: Any = None,
 ) -> np.ndarray | None:
     return _prepare_horiz_aux_or_mask(
         raw,
@@ -369,6 +375,8 @@ def _prepare_1d_f64_weights(
         npoints=npoints,
         name=name,
         dtype=np.float64,
+        hdims=hdims,
+        grid=grid,
     )
 
 
@@ -745,6 +753,7 @@ def knn_interpolate(
         expected_shape=tgt["shape"],  # type: ignore[arg-type]
         npoints=tgt["npoints"],  # type: ignore[arg-type]
         name="tgt_lsm",
+        grid=tgt.get("grid"),
     )
     fn = _load_native_fn("knn_interpolate_batch")
     w_key = str(weighting).strip().lower().replace("-", "_")
@@ -760,6 +769,8 @@ def knn_interpolate(
             expected_shape=src_info["shape"],
             npoints=src_info["npoints"],
             name="src_lsm",
+            hdims=None if pre_hdims is None else pre_hdims[0],
+            grid=src_info.get("grid"),
         )
         def _knn_kernel(flat, mask_arg):
             s_lats, s_lons, flat_s, mask_s, idx = _subset_valid_source(src_info, flat, mask_arg)
@@ -1036,6 +1047,7 @@ def voronoi_interpolate(
         expected_shape=tgt["shape"],  # type: ignore[arg-type]
         npoints=tgt["npoints"],  # type: ignore[arg-type]
         name="tgt_lsm",
+        grid=tgt.get("grid"),
     )
     fn = _load_native_fn("voronoi_interpolate_batch" if stat is None else "voronoi_stats_batch")
     method_label = "voronoi" if stat is None else f"voronoi:{stat}"
@@ -1061,18 +1073,24 @@ def voronoi_interpolate(
             expected_shape=src_info["shape"],
             npoints=src_info["npoints"],
             name="src_weights",
+            hdims=None if pre_hdims is None else pre_hdims[0],
+            grid=src_info.get("grid"),
         )
         areas_1d = _prepare_1d_f64_weights(
             eff_areas,
             expected_shape=src_info["shape"],
             npoints=src_info["npoints"],
             name="src_areas",
+            hdims=None if pre_hdims is None else pre_hdims[0],
+            grid=src_info.get("grid"),
         )
         s_lsm = _prepare_bool_1d_lsm(
             src_lsm,
             expected_shape=src_info["shape"],
             npoints=src_info["npoints"],
             name="src_lsm",
+            hdims=None if pre_hdims is None else pre_hdims[0],
+            grid=src_info.get("grid"),
         )
 
         def _voronoi_kernel(flat, mask_arg):
@@ -1235,21 +1253,24 @@ def _resolve_fe_connectivity_kwargs(
                 valid_2d[:-1, :-1] & valid_2d[:-1, 1:] & valid_2d[1:, 1:] & valid_2d[1:, :-1]
             )
             jj, ii = np.nonzero(cell_ok)
-            if jj.size > 0:
-                v00 = jj * int(grid.nx) + ii
-                quads_arr = np.column_stack(
-                    [v00, v00 + 1, v00 + int(grid.nx) + 1, v00 + int(grid.nx)]
-                ).astype(np.uint32, copy=False)
-                return {
-                    "triangles": None,
-                    "quads": quads_arr,
-                    "cell_offsets": None,
-                    "cell_vertices": None,
-                    "ny": None,
-                    "nx": None,
-                    "periodic_x": False,
-                    "tripolar_north": False,
-                }
+            if jj.size == 0:
+                raise ValueError(
+                    "space_view source grid has no on-disk 2x2 quad cells for finite-element interpolation"
+                )
+            v00 = jj * int(grid.nx) + ii
+            quads_arr = np.column_stack(
+                [v00, v00 + 1, v00 + int(grid.nx) + 1, v00 + int(grid.nx)]
+            ).astype(np.uint32, copy=False)
+            return {
+                "triangles": None,
+                "quads": quads_arr,
+                "cell_offsets": None,
+                "cell_vertices": None,
+                "ny": None,
+                "nx": None,
+                "periodic_x": False,
+                "tripolar_north": False,
+            }
         return {
             "triangles": None,
             "quads": None,
@@ -1393,6 +1414,7 @@ def fe_interpolate(
         expected_shape=tgt["shape"],  # type: ignore[arg-type]
         npoints=tgt["npoints"],  # type: ignore[arg-type]
         name="tgt_lsm",
+        grid=tgt.get("grid"),
     )
     fn = _load_native_fn("fe_interpolate_batch")
 
@@ -1413,6 +1435,8 @@ def fe_interpolate(
             expected_shape=src_info["shape"],
             npoints=src_info["npoints"],
             name="src_lsm",
+            hdims=None if pre_hdims is None else pre_hdims[0],
+            grid=src_info.get("grid"),
         )
         return _execute_array_or_da(
             obj,

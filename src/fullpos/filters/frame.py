@@ -1505,8 +1505,10 @@ def frame_expand(
         if variables is None:
             for name, da in obj.data_vars.items():
                 name_s = str(name)
-                is_target = "fullpos_frame_mode" in da.attrs or any(
-                    d in _PREFERRED_1D_DIMS for d in da.dims
+                is_target = (
+                    da.attrs["fullpos_frame_mode"] == "compact"
+                    if "fullpos_frame_mode" in da.attrs
+                    else any(d in _PREFERRED_1D_DIMS for d in da.dims)
                 )
                 if is_target:
                     out_vars[name_s] = _frame_expand_dataarray(

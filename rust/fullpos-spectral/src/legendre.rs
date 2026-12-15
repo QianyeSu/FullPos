@@ -114,6 +114,17 @@ impl PolCoeffs {
     /// Evaluate `\bar{P}_n^m(mu)` for all `0 <= m <= n <= insmax` into a lower-packed triangle
     /// indexed by `tri_idx(n, m)`, matching `supol_mod.F90` verbatim.
     fn eval_triangle(&self, mu: f64, out_tri: &mut [f64], cos_k: &mut [f64], sin_k: &mut [f64]) {
+        self.eval_triangle_with_sin(mu, None, out_tri, cos_k, sin_k);
+    }
+
+    fn eval_triangle_with_sin(
+        &self,
+        mu: f64,
+        sin_theta: Option<f64>,
+        out_tri: &mut [f64],
+        cos_k: &mut [f64],
+        sin_k: &mut [f64],
+    ) {
         let insmax = self.insmax;
         let tri_len = (insmax + 1) * (insmax + 2) / 2;
         debug_assert_eq!(out_tri.len(), tri_len);
@@ -124,7 +135,10 @@ impl PolCoeffs {
         }
 
         let zdlx = mu.clamp(-1.0_f64, 1.0_f64);
-        let zdlsita = (1.0_f64 - zdlx * zdlx).max(0.0_f64).sqrt();
+        let zdlsita = match sin_theta {
+            Some(s) => s.clamp(0.0_f64, 1.0_f64),
+            None => (1.0_f64 - zdlx * zdlx).max(0.0_f64).sqrt(),
+        };
         let zdl1sita;
 
         // Pole guard from supol_mod.F90 lines 95-101, snapping cos_k/sin_k cleanly at +-1
@@ -170,7 +184,11 @@ impl PolCoeffs {
         }
 
         // Precompute sin(k * theta) and cos(k * theta) once for k = 0..=insmax.
-        let zdlx1 = zdlx.acos();
+        let zdlx1 = if sin_theta.is_some() {
+            zdlsita.atan2(zdlx)
+        } else {
+            zdlx.acos()
+        };
         cos_k[0] = 1.0_f64;
         sin_k[0] = 0.0_f64;
         for k in 1..=insmax {
@@ -328,9 +346,16 @@ pub fn supol(trunc: usize, mu: f64, sin_theta: f64) -> Result<Vec<f64>> {
             "supol mu must be in [-1, 1], got {mu}"
         )));
     }
-    if !sin_theta.is_finite() || sin_theta < -1.0e-12 {
+    if !sin_theta.is_finite() || sin_theta < -1.0e-12 || sin_theta > 1.0_f64 + 1.0e-12 {
         return Err(FullposError::InvalidArgument(format!(
-            "supol sin_theta must be finite and non-negative, got {sin_theta}"
+            "supol sin_theta must be finite and in [0, 1], got {sin_theta}"
+        )));
+    }
+    let mu_clamped = mu.clamp(-1.0_f64, 1.0_f64);
+    let sin_clamped = sin_theta.clamp(0.0_f64, 1.0_f64);
+    if (mu_clamped * mu_clamped + sin_clamped * sin_clamped - 1.0_f64).abs() > 1.0e-6 {
+        return Err(FullposError::InvalidArgument(format!(
+            "supol mu ({mu}) and sin_theta ({sin_theta}) must satisfy mu^2 + sin_theta^2 == 1"
         )));
     }
 
@@ -339,7 +364,7 @@ pub fn supol(trunc: usize, mu: f64, sin_theta: f64) -> Result<Vec<f64>> {
     let mut tri = vec![0.0_f64; tri_len];
     let mut cos_k = vec![0.0_f64; trunc + 1];
     let mut sin_k = vec![0.0_f64; trunc + 1];
-    coeffs.eval_triangle(mu, &mut tri, &mut cos_k, &mut sin_k);
+    coeffs.eval_triangle_with_sin(mu, Some(sin_clamped), &mut tri, &mut cos_k, &mut sin_k);
 
     let mut out = Vec::with_capacity(tri_len);
     for m in 0..=trunc {
@@ -1052,6 +1077,8 @@ mod tests {
         assert!(supol(4, -1.000_001, 0.0).is_err());
         assert!(supol(4, 0.0, -1.0e-6).is_err());
         assert!(supol(4, 0.0, f64::NAN).is_err());
+        assert!(supol(4, 0.0, 0.5).is_err());
+        assert!(supol(4, 0.0, 1.5).is_err());
         assert!(supol(usize::MAX, 0.0, 1.0).is_err());
 
         let mut bad_quad = sugaw(4).unwrap();

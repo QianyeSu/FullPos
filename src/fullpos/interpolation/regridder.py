@@ -953,13 +953,7 @@ class Regridder:
                 return result
             return _move_regrid_horizontal_from_end(result, target_shape, moved_back, horizontal_ndim)
 
-        raw_mask = _move_mask_if_matching_input(
-            self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask")),
-            input_shape=arr.shape,
-            expected_shape=expected_shape,
-            axis=axis,
-            moved_back=moved_back,
-        )
+        raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
         mask_arg = _prepare_horiz_batch_mask(
             raw_mask,
             src_shape=expected_shape,
@@ -1231,13 +1225,7 @@ class Regridder:
 
             if self._fpw is not None and not self._fpw.is_stencil_monotonic:
                 n_src = self._fpw.n_src
-                raw_mask = _move_mask_if_matching_input(
-                    self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask")),
-                    input_shape=arr.shape,
-                    expected_shape=expected_shape,
-                    axis=axis,
-                    moved_back=moved_back,
-                )
+                raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
                 mask_arg = _prepare_horiz_batch_mask(
                     raw_mask,
                     src_shape=expected_shape,
@@ -2073,13 +2061,6 @@ class Regridder:
 
         raw_mask = src_mask if src_mask is not None else self.method_kwargs.get(
             "src_mask", self.method_kwargs.get("source_mask")
-        )
-        raw_mask = _move_mask_if_matching_input(
-            raw_mask,
-            input_shape=u_arr.shape,
-            expected_shape=expected_shape,
-            axis=axis,
-            moved_back=moved_back,
         )
         mask_arg = self._prepare_vector_mask_arg(
             raw_mask,

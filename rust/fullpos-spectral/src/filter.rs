@@ -123,7 +123,12 @@ pub fn low_pass_filter_profile(
     let cutoff_f = cutoff as f64;
     let mut profile = Vec::with_capacity(max_trunc + 1);
     for n in 0..=max_trunc {
-        profile.push(0.5_f64 * (1.0_f64 - (zk * (n as f64 - cutoff_f)).tanh()));
+        let val = if n == cutoff {
+            0.5_f64
+        } else {
+            0.5_f64 * (1.0_f64 - (zk * (n as f64 - cutoff_f)).tanh())
+        };
+        profile.push(val);
     }
     Ok(profile)
 }
@@ -683,6 +688,18 @@ pub struct StretchedFilterMatrix {
     pub blocks: Vec<Mat<f64>>,
 }
 
+fn validate_max_deviation_limit(max_deviation_limit: Option<f64>) -> Result<Option<f64>> {
+    if let Some(limit) = max_deviation_limit {
+        if !limit.is_finite() || limit < 0.0_f64 {
+            return Err(FullposError::InvalidArgument(format!(
+                "max_deviation limit must be finite and non-negative, got {limit}"
+            )));
+        }
+        return Ok(Some(limit));
+    }
+    Ok(None)
+}
+
 impl StretchedFilterMatrix {
     /// Build a [`StretchedFilterMatrix`] from `(nsmax, rstret, kind)` using authentic OpenIFS
     /// `FPFILTER` + `CPFPFILTER` (`DILAT_MAPPING`, `DILAT_CALC`, `DILAT_DEVIATION`).
@@ -743,6 +760,7 @@ impl StretchedFilterMatrix {
         max_deviation_limit: Option<f64>,
     ) -> Result<Self> {
         validate_rstret(rstret)?;
+        validate_max_deviation_limit(max_deviation_limit)?;
         if icmax < nsmax {
             return Err(FullposError::InvalidArgument(format!(
                 "icmax ({icmax}) must be >= nsmax ({nsmax})"
@@ -995,12 +1013,7 @@ impl StretchedFilterMatrix {
             blocks.push(mat);
         }
 
-        if let Some(limit) = max_deviation_limit {
-            if !limit.is_finite() || limit < 0.0_f64 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "max_deviation limit must be finite and non-negative, got {limit}"
-                )));
-            }
+        if let Some(limit) = validate_max_deviation_limit(max_deviation_limit)? {
             if max_deviation > limit {
                 return Err(FullposError::NumericalError(format!(
                     "CPFPFILTER: dilatation/contraction deviation {max_deviation:.3e} exceeds \
@@ -1289,13 +1302,14 @@ impl StretchedFilterCache {
             _ => build_filter_profile(icmax, kind)?,
         };
 
+        let limit = validate_max_deviation_limit(max_deviation_limit)?;
         let key = StretchedFilterKey::new(nsmax, icmax, rstret, &profile);
         if let Some(mat) = self.cache.get_by(|k| k == &key) {
-            if let Some(limit) = max_deviation_limit {
-                if mat.max_deviation > limit {
+            if let Some(lim) = limit {
+                if mat.max_deviation > lim {
                     return Err(FullposError::NumericalError(format!(
                         "CPFPFILTER: dilatation/contraction deviation {:.3e} exceeds limit {:.3e}",
-                        mat.max_deviation, limit
+                        mat.max_deviation, lim
                     )));
                 }
             }
@@ -1774,5 +1788,37 @@ mod tests {
                 assert!(!is_unit_stretch(1.0 + 1.0e-15));
             },
         );
+    }
+
+    #[test]
+    fn low_pass_large_selectivity_and_stretched_limit_validation() {
+        let prof = low_pass_filter_profile(10, 5, -800.0, 1.0).unwrap();
+        assert!(prof.iter().all(|v| v.is_finite()));
+        assert_eq!(prof[5], 0.5);
+        assert!(prof[..5].iter().all(|&v| v == 1.0));
+        assert!(prof[6..].iter().all(|&v| v == 0.0));
+
+        let cache = StretchedFilterCache::new(4);
+        let kind = FilterKind::Gaussian {
+            cutoff: None,
+            exponent: 1.0,
+        };
+        assert!(cache.get_or_build(8, 1.5, &kind, None, None).is_ok());
+        assert!(matches!(
+            cache.get_or_build(8, 1.5, &kind, None, Some(f64::NAN)),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cache.get_or_build(8, 1.5, &kind, None, Some(-1.0)),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cache.get_or_build(8, 1.0, &kind, None, Some(f64::NAN)),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cache.get_or_build(8, 1.0, &kind, None, Some(-0.5)),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }

@@ -236,6 +236,13 @@ fn schmidt_map_factor_points<'py>(
         if is_geo {
             schmidt_map_factor_geo(lon_s, lat_s, &params)
         } else {
+            for (idx, &phi) in lat_s.iter().enumerate() {
+                if !phi.is_finite() || !(-90.0_f64..=90.0_f64).contains(&phi) {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "computational latitude[{idx}] must be finite and in [-90, 90], got {phi}"
+                    )));
+                }
+            }
             Ok(lat_s
                 .iter()
                 .map(|&phi| schmidt_map_factor_at_mu_comp(phi.to_radians().sin(), params.rstret))
@@ -271,6 +278,25 @@ fn schmidt_rotate_winds_typed<'py, T: FfiFloat>(
             u_arr.shape(),
             v_arr.shape()
         )));
+    }
+
+    let has_pl = pl.is_some();
+    let has_ca = cos_alpha.is_some();
+    let has_sa = sin_alpha.is_some();
+    if has_ca != has_sa {
+        return Err(PyValueError::new_err(
+            "cos_alpha and sin_alpha must be provided together",
+        ));
+    }
+    if has_pl && has_ca {
+        return Err(PyValueError::new_err(
+            "provide either pl or (cos_alpha, sin_alpha), not both",
+        ));
+    }
+    if !has_pl && !has_ca {
+        return Err(PyValueError::new_err(
+            "provide either pl or (cos_alpha, sin_alpha)",
+        ));
     }
 
     out_shape.push(npts_u);

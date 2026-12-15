@@ -209,10 +209,17 @@ def test_space_view_forward_inverse_and_disk_mask(
     assert mask[n // 2, n // 2]
     assert not mask[0, 0] and not mask[0, -1] and not mask[-1, 0] and not mask[-1, -1]
 
-    lats, lons, ca, sa, _ = g.latlon_and_rotation()
+    lats, lons, ca, sa, mf = g.latlon_and_rotation()
     assert np.all(np.isnan(lats[~mask])) and np.all(np.isnan(lons[~mask]))
+    assert np.all(np.isnan(mf[~mask]))
     assert np.all(np.isfinite(lats[mask])) and np.all(np.isfinite(lons[mask]))
+    assert np.all(np.isfinite(mf[mask])) and np.all(mf[mask] > 0.0) and np.all(mf[mask] <= 1.01)
+    assert mf[n // 2, n // 2] == pytest.approx(1.0, abs=1.0e-2 if ellipsoid["semi_major_axis"] else 1.0e-12)
     np.testing.assert_allclose(ca[mask] ** 2 + sa[mask] ** 2, 1.0, rtol=0.0, atol=1.0e-13)
+    np.testing.assert_allclose(g.map_factor(), mf, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+    h_sv, k_sv = g.scale_factors()
+    np.testing.assert_allclose(h_sv, mf, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+    np.testing.assert_allclose(k_sv, mf, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
 
     # Sub-satellite center matches sat_lat, sat_lon
     assert lats[n // 2, n // 2] == pytest.approx(sat_lat, abs=1.0e-12)
@@ -303,7 +310,14 @@ def test_space_view_regrid_vector_nabla_and_metadata(tmp_path: Path) -> None:
         sv45 = space_view_grid(
             nx=21, ny=21, dx=0.005, dy=0.005, sat_lon=0.0, sat_lat=45.0, sweep_axis=sw
         )
-        lats45, lons45, ca45, sa45, _ = sv45.latlon_and_rotation()
+        lats45, lons45, ca45, sa45, mf45 = sv45.latlon_and_rotation()
+        disk45 = sv45.earth_disk_mask()
+        h45, k45 = sv45.scale_factors()
+        assert np.all(np.isfinite(mf45[disk45])) and np.all(mf45[disk45] > 0.0)
+        assert np.all(np.isnan(mf45[~disk45]))
+        np.testing.assert_allclose(h45, mf45, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+        np.testing.assert_allclose(k45, mf45, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+        assert mf45[10, 10] == pytest.approx(1.0, abs=1.0e-12)
         x0 = float(sv45.x_values()[15])
         y0 = float(sv45.y_values()[10])
         eps = 1.0e-6
@@ -320,6 +334,10 @@ def test_space_view_regrid_vector_nabla_and_metadata(tmp_path: Path) -> None:
         assert ca45[10, 15] == pytest.approx(cc / norm, abs=1.0e-6)
         assert sa45[10, 15] == pytest.approx(ss / norm, abs=1.0e-6)
         assert sa45[10, 15] < -0.1
+        deg2m = np.deg2rad(1.0) * sv45.earth_radius
+        jac_det = abs(dlo_dx * dla_dy - dlo_dy * dla_dx) * (deg2m ** 2)
+        fd_mf = sv45.altitude / np.sqrt(jac_det)
+        assert mf45[10, 15] == pytest.approx(fd_mf, rel=1.0e-4, abs=1.0e-4)
         ug45, vg45 = regrid_vector(
             u_unit, v_unit, source_grid="F16", target_grid=sv45, method="bilinear", rotate_to_grid=True
         )

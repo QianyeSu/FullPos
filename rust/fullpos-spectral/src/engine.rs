@@ -1926,7 +1926,8 @@ impl SpectralPlan {
                 return Vec::new();
             }
 
-            // Fast zero-skip when every active weight for this wavenumber `m` is identically 0.
+            // Fast zero-skip when every active weight for this wavenumber `m` is identically 0
+            // and all active Fourier values for `m` are finite (preserving IEEE NaN/Inf).
             if let Some((weights, n_profiles)) = profiles {
                 let all_zero = if n_profiles == 1 {
                     weights[m..=trunc].iter().all(|&w| w == 0.0_f64)
@@ -1939,7 +1940,20 @@ impl SpectralPlan {
                     })
                 };
                 if all_zero {
-                    return vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
+                    let nlat = self.geometry.grid.nlat;
+                    let isl_m = self.geometry.lat_starts[m];
+                    let m_base = m * chunk_nfld;
+                    let all_finite = (0..idglu).all(|j| {
+                        let jgl_n = isl_m + j;
+                        let jgl_s = nlat - 1 - jgl_n;
+                        fourier_by_lat[jgl_n][m_base..m_base + chunk_nfld]
+                            .iter()
+                            .chain(&fourier_by_lat[jgl_s][m_base..m_base + chunk_nfld])
+                            .all(|c| c.re.is_finite() && c.im.is_finite())
+                    });
+                    if all_finite {
+                        return vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * 2 * idglu];
+                    }
                 }
             }
 
@@ -2497,7 +2511,16 @@ impl SpectralPlan {
 
         let active_max_m = max_m.min(max_n);
         if min_m > active_max_m {
-            out.fill(T::ZERO);
+            for f in 0..nfld {
+                let start = f * npoints;
+                let end = start + npoints;
+                let fill_val = if values[start..end].iter().any(|v| !v.to_f64().is_finite()) {
+                    T::from_f64(f64::NAN)
+                } else {
+                    T::ZERO
+                };
+                out[start..end].fill(fill_val);
+            }
             return Ok(());
         }
 
@@ -2554,10 +2577,6 @@ impl SpectralPlan {
             return Ok(Vec::new());
         }
         let mut out = vec![T::ZERO; total];
-        let active_max_m = max_m.min(max_n);
-        if min_m > active_max_m {
-            return Ok(out);
-        }
         self.filter_bandpass_into(values, nfld, min_m, max_m, min_n, max_n, &mut out)?;
         Ok(out)
     }
@@ -5271,5 +5290,28 @@ mod tests {
             SpectralPlan::build(g_cub, 4),
             Err(FullposError::InvalidGrid(_))
         ));
+    }
+
+    #[test]
+    fn fused_zero_weight_and_empty_bandpass_propagate_nonfinite_inputs() {
+        let spec = GaussianGridSpec::regular(16, 32).unwrap();
+        let trunc = 7_usize;
+        let plan = SpectralPlan::build(spec.clone(), trunc).unwrap();
+        let npts = plan.geometry.grid.npoints;
+        let zero_prof = vec![0.0_f64; trunc + 1];
+
+        let mut gp_f64 = vec![1.0_f64; 2 * npts];
+        gp_f64[5] = f64::NAN;
+        let out_diag = plan
+            .filter_diagonal(&gp_f64, 2, Some((&zero_prof, 1)))
+            .unwrap();
+        assert!(out_diag[..npts].iter().all(|v| v.is_nan()));
+        assert!(out_diag[npts..].iter().all(|&v| v == 0.0));
+
+        let mut gp_inf = vec![1.0_f32; 2 * npts];
+        gp_inf[npts + 7] = f32::INFINITY;
+        let out_bp = plan.filter_bandpass(&gp_inf, 2, 4, 5, 0, 3).unwrap();
+        assert!(out_bp[..npts].iter().all(|&v| v == 0.0));
+        assert!(out_bp[npts..].iter().all(|v| v.is_nan()));
     }
 }
