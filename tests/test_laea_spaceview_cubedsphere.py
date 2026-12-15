@@ -218,8 +218,18 @@ def test_space_view_forward_inverse_and_disk_mask(
     np.testing.assert_allclose(ca[mask] ** 2 + sa[mask] ** 2, 1.0, rtol=0.0, atol=1.0e-13)
     np.testing.assert_allclose(g.map_factor(), mf, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
     h_sv, k_sv = g.scale_factors()
-    np.testing.assert_allclose(h_sv, mf, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
-    np.testing.assert_allclose(k_sv, mf, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+    assert np.all(np.isnan(h_sv[~mask])) and np.all(np.isnan(k_sv[~mask]))
+    assert np.all(np.isfinite(h_sv[mask])) and np.all(h_sv[mask] > 0.0)
+    assert np.all(np.isfinite(k_sv[mask])) and np.all(k_sv[mask] > 0.0)
+    assert np.all(h_sv[mask] <= k_sv[mask] + 1.0e-12)
+    np.testing.assert_allclose(np.sqrt(h_sv * k_sv), mf, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    off_nadir = mask.copy()
+    off_nadir[n // 2, n // 2] = False
+    assert not np.allclose(h_sv[off_nadir], k_sv[off_nadir])
+    nadir_tol = 1.0e-2 if ellipsoid["semi_major_axis"] else 1.0e-7
+    assert h_sv[n // 2, n // 2] == pytest.approx(1.0, abs=nadir_tol) and k_sv[n // 2, n // 2] == pytest.approx(
+        1.0, abs=nadir_tol
+    )
 
     # Sub-satellite center matches sat_lat, sat_lon
     assert lats[n // 2, n // 2] == pytest.approx(sat_lat, abs=1.0e-12)
@@ -315,8 +325,13 @@ def test_space_view_regrid_vector_nabla_and_metadata(tmp_path: Path) -> None:
         h45, k45 = sv45.scale_factors()
         assert np.all(np.isfinite(mf45[disk45])) and np.all(mf45[disk45] > 0.0)
         assert np.all(np.isnan(mf45[~disk45]))
-        np.testing.assert_allclose(h45, mf45, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
-        np.testing.assert_allclose(k45, mf45, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+        assert np.all(np.isnan(h45[~disk45])) and np.all(np.isnan(k45[~disk45]))
+        assert np.all(h45[disk45] > 0.0) and np.all(h45[disk45] <= k45[disk45] + 1.0e-12)
+        np.testing.assert_allclose(np.sqrt(h45 * k45), mf45, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        off45 = disk45.copy()
+        off45[10, 10] = False
+        assert not np.allclose(h45[off45], k45[off45])
+        assert h45[10, 10] == pytest.approx(1.0, abs=1.0e-7) and k45[10, 10] == pytest.approx(1.0, abs=1.0e-7)
         assert mf45[10, 10] == pytest.approx(1.0, abs=1.0e-12)
         x0 = float(sv45.x_values()[15])
         y0 = float(sv45.y_values()[10])
