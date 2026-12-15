@@ -723,3 +723,30 @@ fn pbl_new_constants_validation_and_sensitivity() {
     .unwrap();
     assert_ne!(edr_cus.edr_cat, edr_def.edr_cat);
 }
+
+#[test]
+fn pbl_rplrg_validation_and_sensitivity() {
+    let def = PblConstants::default();
+    assert_eq!(def.rplrg, 1.0);
+    assert!(PblConstants { rplrg: 0.0, ..def }.validate().is_err());
+    assert!(PblConstants { rplrg: -1.0, ..def }.validate().is_err());
+
+    let pc_rplrg = PblConstants { rplrg: 2.0, ..def };
+    // StreamingPblHeightAccumulator::new + fallback_blh sensitivity
+    let acc_def = StreamingPblHeightAccumulator::<f64>::new(2, 1, None, Some(&def)).unwrap();
+    let acc_cus = StreamingPblHeightAccumulator::<f64>::new(2, 1, None, Some(&pc_rplrg)).unwrap();
+    assert_eq!(acc_def.finalize().unwrap().blh[0], 1000.0);
+    assert_eq!(acc_cus.finalize().unwrap().blh[0], 500.0);
+
+    // TOFD sensitivity to rplrg
+    let u = [10.0, 12.0];
+    let v = [4.0, 3.0];
+    let geom = [500.0 * 9.80665, 100.0 * 9.80665];
+    let sigflt = [25.0];
+    let tofd_def =
+        diagnose_tofd_batch_with_constants(&u, &v, &geom, &sigflt, 2, 1, None, Some(&def)).unwrap();
+    let tofd_cus =
+        diagnose_tofd_batch_with_constants(&u, &v, &geom, &sigflt, 2, 1, None, Some(&pc_rplrg))
+            .unwrap();
+    assert_ne!(tofd_cus, tofd_def);
+}

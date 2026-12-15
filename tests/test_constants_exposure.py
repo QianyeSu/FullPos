@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import pickle
 import subprocess
 import sys
 from typing import Any
@@ -25,6 +26,7 @@ from fullpos import (
 )
 from fullpos.physics import (
     AerosolConstants,
+    CamsHygroscopicExtinction,
     CloudFogConstants,
     ConvectionConstants,
     GravityWaveConstants,
@@ -33,10 +35,14 @@ from fullpos.physics import (
     SurfaceLayerConstants,
     compute_gwd_levels_from_pressure,
     diagnose_aerosol_lidar_532nm,
+    diagnose_aerosol_optics_550nm,
     diagnose_cloud_base_and_levels,
     diagnose_cloud_cover,
+    diagnose_convective_ascent,
     diagnose_convective_env_init,
     diagnose_dust_emission_potential,
+    diagnose_eddy_diffusivity,
+    diagnose_lightning,
     diagnose_monin_obukhov_from_fluxes,
     diagnose_monin_obukhov_from_profile,
     diagnose_ocean_skin_temperature,
@@ -570,3 +576,535 @@ def test_unified_configs_wiring_and_conflicts() -> None:
         apache_pressure_interpolate(t_ap, u_ap, v_ap, q_ap, ak, bk, ps, tgts, config=ap_cfg, pdpblc=5000.0)
     with pytest.raises(ValueError, match="conflicting"):
         apache_pressure_interpolate(t_ap, u_ap, v_ap, q_ap, ak, bk, ps, tgts, config=ap_cfg, lescale=False)
+
+
+def _assert_constants_roundtrip(cls: Any, overrides: dict[str, Any]) -> None:
+    inst = cls(**overrides)
+    assert not inst.is_default
+    assert inst.overrides() == {
+        k: tuple(v) if isinstance(v, (list, tuple)) else v for k, v in overrides.items()
+    }
+    assert cls.from_mapping(inst.to_dict()) == inst
+    assert pickle.loads(pickle.dumps(inst)) == inst
+    for key in overrides:
+        assert f"{key}=" in repr(inst)
+    reverted = inst.replace(**{k: getattr(cls(), k) for k in overrides})
+    assert reverted == cls()
+    assert reverted.is_default
+
+
+def test_legacy_physics_constants_roundtrip_validation_and_sensitivity() -> None:
+    # 1. SurfaceLayerConstants: sea-ice roughness + ocean cool-skin/warm-layer
+    sc_def = SurfaceLayerConstants()
+    assert (sc_def.az0ice, sc_def.bz0ice, sc_def.cz0ice) == (6.05e-3, 17.0, 0.93e-3)
+    assert sc_def.ocean_t0_k == np.float64(np.float32(273.16))
+    assert sc_def.ocean_nuw_c0 == np.float64(np.float32(1.7588e-6))
+    assert sc_def.ocean_nuw_c1 == np.float64(np.float32(5.1029e-8))
+    assert sc_def.ocean_nuw_c2 == np.float64(np.float32(6.4864e-10))
+    assert (sc_def.ocean_zeps, sc_def.ocean_alpha_min) == (1.0e-8, 1.0e-5)
+    assert (sc_def.ocean_alpha_coeff, sc_def.ocean_alpha_exp, sc_def.ocean_alpha_offset_k) == (
+        2.1e-5,
+        0.79,
+        3.2,
+    )
+
+    _assert_constants_roundtrip(
+        SurfaceLayerConstants,
+        {
+            "az0ice": 7.0e-3,
+            "bz0ice": 12.0,
+            "cz0ice": 1.1e-3,
+            "ocean_t0_k": 273.15,
+            "ocean_nuw_c0": 1.8e-6,
+            "ocean_nuw_c1": 4.5e-8,
+            "ocean_nuw_c2": 7.0e-10,
+            "ocean_zeps": 2.0e-8,
+            "ocean_alpha_min": 2.0e-5,
+            "ocean_alpha_coeff": 2.5e-5,
+            "ocean_alpha_exp": 0.8,
+            "ocean_alpha_offset_k": 3.5,
+        },
+    )
+    for bad_kw in (
+        {"az0ice": -0.1},
+        {"bz0ice": -0.1},
+        {"cz0ice": -0.1},
+        {"ocean_t0_k": 0.0},
+        {"ocean_nuw_c0": 0.0},
+        {"ocean_nuw_c1": -1.0},
+        {"ocean_nuw_c2": -1.0},
+        {"ocean_zeps": 0.0},
+        {"ocean_alpha_min": 0.0},
+        {"ocean_alpha_coeff": -1.0},
+        {"ocean_alpha_exp": -1.0},
+        {"ocean_alpha_offset_k": float("nan")},
+    ):
+        with pytest.raises(ValueError):
+            SurfaceLayerConstants(**bad_kw)
+
+    skin_args = (
+        np.array([650.0]), np.array([-60.0]), np.array([-15.0]), np.array([-90.0]),
+        np.array([-0.04]), np.array([0.02]), np.array([4.0]), np.array([1.5]),
+        np.array([298.5]), np.array([298.0]),
+    )
+    skin_none = diagnose_ocean_skin_temperature(*skin_args)
+    skin_def = diagnose_ocean_skin_temperature(*skin_args, surface_constants=sc_def)
+    for k in skin_none:
+        np.testing.assert_array_equal(skin_none[k], skin_def[k])
+
+    for sc_ov in (
+        {"ocean_t0_k": 270.0},
+        {"ocean_nuw_c0": 2.5e-6},
+        {"ocean_nuw_c1": 1.0e-8},
+        {"ocean_nuw_c2": 1.5e-9},
+        {"ocean_zeps": 1.0e-3},
+        {"ocean_alpha_coeff": 4.0e-5},
+        {"ocean_alpha_exp": 0.9},
+        {"ocean_alpha_offset_k": 5.0},
+    ):
+        alt = diagnose_ocean_skin_temperature(*skin_args, surface_constants=sc_ov)
+        assert not np.allclose(alt["t_skin"], skin_none["t_skin"], rtol=1e-6, atol=0.0)
+
+    cold_args = (
+        np.array([650.0]), np.array([-60.0]), np.array([-15.0]), np.array([-90.0]),
+        np.array([-0.04]), np.array([0.02]), np.array([4.0]), np.array([1.5]),
+        np.array([273.5]), np.array([273.2]),
+    )
+    cold_def = diagnose_ocean_skin_temperature(*cold_args)
+    cold_alt = diagnose_ocean_skin_temperature(*cold_args, surface_constants={"ocean_alpha_min": 1.0e-3})
+    assert not np.allclose(cold_alt["t_skin"], cold_def["t_skin"], rtol=1e-6, atol=0.0)
+
+    # 2. AerosolConstants: TACTIC dust log-bin, 532 nm lidar, and 550/532 nm BC optics
+    ac_def = AerosolConstants()
+    _assert_constants_roundtrip(
+        AerosolConstants,
+        {
+            "tactic_dust_dp0_cm": 0.0002,
+            "tactic_dust_deldp": 0.05,
+            "lidar_rlins": 3.0e19,
+            "lidar_zboltz": 1.5e-23,
+            "lidar_rlicls": 1.25,
+            "lidar_max_two_way_tau": 100.0,
+            "alf_550_bc": 15.0,
+            "omg_550_bc": 0.3,
+            "asy_550_bc": 0.4,
+            "alf_532_bc": 16.0,
+            "rali_532_bc": 70.0,
+        },
+    )
+    for bad_kw in (
+        {"tactic_dust_dp0_cm": 0.0},
+        {"tactic_dust_deldp": 0.0},
+        {"lidar_rlins": 0.0},
+        {"lidar_zboltz": 0.0},
+        {"lidar_rlicls": -0.1},
+        {"lidar_max_two_way_tau": 0.0},
+        {"alf_550_bc": -0.1},
+        {"omg_550_bc": 1.2},
+        {"asy_550_bc": -1.2},
+        {"alf_532_bc": -0.1},
+        {"rali_532_bc": 0.0},
+    ):
+        with pytest.raises(ValueError):
+            AerosolConstants(**bad_kw)
+
+    dd_none = diagnose_dust_emission_potential(
+        np.array([0.6]), np.array([8.0]), np.array([1.0]), np.array([0.3]), np.array([0.05]),
+        np.array([0.0]), np.array([1.0e-3]), np.array([1.2]),
+        sand_frac=np.array([0.5]), lsm=np.array([1.0]), scheme="tactic",
+    )
+    dd_def = diagnose_dust_emission_potential(
+        np.array([0.6]), np.array([8.0]), np.array([1.0]), np.array([0.3]), np.array([0.05]),
+        np.array([0.0]), np.array([1.0e-3]), np.array([1.2]),
+        sand_frac=np.array([0.5]), lsm=np.array([1.0]), scheme="tactic", aerosol_constants=ac_def,
+    )
+    np.testing.assert_array_equal(dd_none[0], dd_def[0])
+    for ov in ({"tactic_dust_dp0_cm": 0.0002}, {"tactic_dust_deldp": 0.05}):
+        dd_alt = diagnose_dust_emission_potential(
+            np.array([0.6]), np.array([8.0]), np.array([1.0]), np.array([0.3]), np.array([0.05]),
+            np.array([0.0]), np.array([1.0e-3]), np.array([1.2]),
+            sand_frac=np.array([0.5]), lsm=np.array([1.0]), scheme="tactic", aerosol_constants=ov,
+        )
+        assert not np.allclose(dd_alt[0], dd_none[0], rtol=1e-6, atol=0.0)
+
+    sp_hi = np.full((1, 1), 1.0e-6)
+    opt_none = diagnose_aerosol_optics_550nm(
+        np.array([[90_000.0]]), np.array([[5_000.0]]), np.array([[285.0]]), np.array([[0.008]]),
+        ss1=sp_hi, ss2=sp_hi, ss3=sp_hi, dd1=sp_hi, dd2=sp_hi, dd3=sp_hi,
+        om_phil=sp_hi, om_phob=sp_hi, bc_phil=sp_hi, bc_phob=sp_hi, su=sp_hi,
+    )
+    opt_def = diagnose_aerosol_optics_550nm(
+        np.array([[90_000.0]]), np.array([[5_000.0]]), np.array([[285.0]]), np.array([[0.008]]),
+        ss1=sp_hi, ss2=sp_hi, ss3=sp_hi, dd1=sp_hi, dd2=sp_hi, dd3=sp_hi,
+        om_phil=sp_hi, om_phob=sp_hi, bc_phil=sp_hi, bc_phob=sp_hi, su=sp_hi,
+        aerosol_constants=ac_def,
+    )
+    for k in opt_none:
+        np.testing.assert_array_equal(opt_none[k], opt_def[k])
+    for ov in ({"alf_550_bc": 20.0}, {"omg_550_bc": 0.5}, {"asy_550_bc": 0.6}):
+        opt_alt = diagnose_aerosol_optics_550nm(
+            np.array([[90_000.0]]), np.array([[5_000.0]]), np.array([[285.0]]), np.array([[0.008]]),
+            ss1=sp_hi, ss2=sp_hi, ss3=sp_hi, dd1=sp_hi, dd2=sp_hi, dd3=sp_hi,
+            om_phil=sp_hi, om_phob=sp_hi, bc_phil=sp_hi, bc_phob=sp_hi, su=sp_hi,
+            aerosol_constants=ov,
+        )
+        assert any(
+            not np.allclose(opt_alt[k], opt_none[k], rtol=1e-6, atol=0.0)
+            for k in ("aod_550", "ssa_550", "asymmetry_550")
+        )
+    cams_def = CamsHygroscopicExtinction.cams_tropospheric_mix(aerosol_constants=ac_def)
+    cams_alt = CamsHygroscopicExtinction.cams_tropospheric_mix(
+        aerosol_constants={"alf_550_bc": 25.0}
+    )
+    assert cams_alt.extinction_coeff(0.5, 1.0e-6) != cams_def.extinction_coeff(0.5, 1.0e-6)
+
+    lid_none = diagnose_aerosol_lidar_532nm(
+        np.array([[90_000.0]]), np.array([[5_000.0]]), np.array([[500.0]]), np.array([[285.0]]), np.array([[0.5]]),
+        ss1=sp_hi, ss2=sp_hi, ss3=sp_hi, dd1=sp_hi, dd2=sp_hi, dd3=sp_hi,
+        om_phil=sp_hi, om_phob=sp_hi, bc_phil=sp_hi, bc_phob=sp_hi, su=sp_hi,
+    )
+    lid_def = diagnose_aerosol_lidar_532nm(
+        np.array([[90_000.0]]), np.array([[5_000.0]]), np.array([[500.0]]), np.array([[285.0]]), np.array([[0.5]]),
+        ss1=sp_hi, ss2=sp_hi, ss3=sp_hi, dd1=sp_hi, dd2=sp_hi, dd3=sp_hi,
+        om_phil=sp_hi, om_phob=sp_hi, bc_phil=sp_hi, bc_phob=sp_hi, su=sp_hi,
+        aerosol_constants=ac_def,
+    )
+    for k in lid_none:
+        np.testing.assert_array_equal(lid_none[k], lid_def[k])
+    for ov in (
+        {"lidar_rlins": 3.0e19},
+        {"lidar_zboltz": 2.0e-23},
+        {"lidar_rlicls": 2.0},
+        {"lidar_max_two_way_tau": 0.01},
+        {"alf_532_bc": 28.0},
+        {"rali_532_bc": 40.0},
+    ):
+        lid_alt = diagnose_aerosol_lidar_532nm(
+            np.array([[90_000.0]]), np.array([[5_000.0]]), np.array([[500.0]]), np.array([[285.0]]), np.array([[0.5]]),
+            ss1=sp_hi, ss2=sp_hi, ss3=sp_hi, dd1=sp_hi, dd2=sp_hi, dd3=sp_hi,
+            om_phil=sp_hi, om_phob=sp_hi, bc_phil=sp_hi, bc_phob=sp_hi, su=sp_hi,
+            aerosol_constants=ov,
+        )
+        assert any(
+            not np.allclose(lid_alt[k], lid_none[k], rtol=1e-6, atol=0.0)
+            for k in ("backscatter_mol", "backscatter_aer", "attenuated_satellite")
+        )
+
+    # 3. ConvectionConstants: Grewe2001 & AllenPickering2002 lightning constants
+    cc_def = ConvectionConstants()
+    assert len(cc_def.ligh_ap_land_poly) == 5 and len(cc_def.ligh_ap_ocean_poly) == 5
+    _assert_constants_roundtrip(
+        ConvectionConstants,
+        {
+            "ligh_grewe_coeff": 2.0e-5,
+            "ligh_grewe_exp": 4.5,
+            "ligh_ap_area_ref_km2": 60_000.0,
+            "ligh_ap_precip_min_mm_day": 8.0,
+            "ligh_ap_precip_cap_mm_day": 85.0,
+            "ligh_ap_land_poly": (0.04, -0.05, 0.005, 0.0003, -3.0e-6),
+            "ligh_ap_ocean_poly": (0.06, -0.05, 0.005, 4.0e-5, -2.0e-7),
+            "ligh_ap_cold_depth_min_km": 6.0,
+            "ligh_ap_cold_depth_cg_thresh_km": 13.0,
+            "ligh_ap_cg_min_frac": 0.05,
+            "rtbercu_offset": 7.5,
+            "ligh_lopez1_warm_depth_min_km": 0.6,
+            "ligh_lopez1_land_coeff": 0.4,
+            "ligh_lopez1_sea_coeff": 0.02,
+            "ligh_lopez2_warm_depth_min_km": 0.8,
+            "ligh_lopez2_cdepth_min_km": 6.0,
+            "ligh_lopez2_w_min_ms": 0.06,
+            "ligh_lopez2_land_coeff": 0.7,
+            "ligh_lopez2_sea_coeff": 0.09,
+            "ligh_lopez3_warm_depth_min_km": 0.8,
+            "ligh_lopez3_cdepth_min_km": 6.0,
+            "ligh_lopez3_w_min_ms": 0.06,
+            "ligh_lopez3_land_coeff": 5.0e-3,
+            "ligh_lopez3_sea_coeff": 7.0e-4,
+            "ligh_meijer_cdepth_min_km": 6.0,
+            "ligh_meijer_flash_scale": 3.0e7,
+            "ligh_meijer_sea_factor": 0.2,
+            "ligh_pr93_land_coeff": 4.0e-5,
+            "ligh_pr93_land_exp": 4.5,
+            "ligh_pr93_sea_coeff": 7.0e-4,
+            "ligh_pr93_sea_exp": 1.8,
+            "ligh_pr94_cold_depth_min_km": 6.0,
+            "ligh_pr94_cold_depth_max_km": 13.0,
+            "ligh_pr94_cg_poly": (65.0, -35.0, 7.0, -0.6, 0.02),
+        },
+    )
+    for bad_kw in (
+        {"rtbercu_offset": 0.0},
+        {"rtbercu_offset": 40.0},
+        {"ligh_grewe_coeff": -1.0},
+        {"ligh_grewe_exp": 0.0},
+        {"ligh_ap_area_ref_km2": 0.0},
+        {"ligh_ap_precip_min_mm_day": -1.0},
+        {"ligh_ap_precip_min_mm_day": 95.0},
+        {"ligh_ap_precip_cap_mm_day": 5.0},
+        {"ligh_ap_cold_depth_min_km": -1.0},
+        {"ligh_ap_cold_depth_min_km": 15.0},
+        {"ligh_ap_cold_depth_cg_thresh_km": 4.0},
+        {"ligh_ap_cg_min_frac": 0.0},
+        {"ligh_ap_cg_min_frac": 1.2},
+        {"ligh_ap_land_poly": (1.0, 2.0)},
+        {"ligh_ap_ocean_poly": (1.0, float("nan"), 0.0, 0.0, 0.0)},
+        {"ligh_lopez1_warm_depth_min_km": -0.1},
+        {"ligh_lopez1_land_coeff": -0.1},
+        {"ligh_lopez2_cdepth_min_km": 0.0},
+        {"ligh_lopez3_cdepth_min_km": 0.0},
+        {"ligh_meijer_cdepth_min_km": 0.0},
+        {"ligh_meijer_sea_factor": -0.1},
+        {"ligh_pr93_land_exp": 0.0},
+        {"ligh_pr93_sea_exp": 0.0},
+        {"ligh_pr94_cold_depth_min_km": -1.0},
+        {"ligh_pr94_cold_depth_min_km": 15.0},
+        {"ligh_pr94_cold_depth_max_km": 5.0},
+        {"ligh_pr94_cg_poly": (1.0, 2.0)},
+        {"ligh_pr94_cg_poly": (1.0, float("inf"), 0.0, 0.0, 0.0)},
+    ):
+        with pytest.raises(ValueError):
+            ConvectionConstants(**bad_kw)
+
+    nlev_l, ncol_l = 8, 2
+    z_h_1d = np.linspace(22_000.0, 0.0, nlev_l + 1)
+    p_h_1d = 101_325.0 * np.exp(-z_h_1d / 7500.0)
+    z_1d = 0.5 * (z_h_1d[:-1] + z_h_1d[1:])
+    t_1d = np.maximum(200.0, 302.0 - 0.0072 * z_1d)
+    p_1d = 0.5 * (p_h_1d[:-1] + p_h_1d[1:])
+    p_l = np.broadcast_to(p_1d[:, None], (nlev_l, ncol_l)).copy()
+    p_hl = np.broadcast_to(p_h_1d[:, None], (nlev_l + 1, ncol_l)).copy()
+    geom_l = np.broadcast_to((z_1d * 9.80665)[:, None], (nlev_l, ncol_l)).copy()
+    geom_hl = np.broadcast_to((z_h_1d * 9.80665)[:, None], (nlev_l + 1, ncol_l)).copy()
+    t_l = np.broadcast_to(t_1d[:, None], (nlev_l, ncol_l)).copy()
+    plu_l = np.broadcast_to(np.where(t_1d < 273.15, 2.0e-4, 0.0)[:, None], (nlev_l, ncol_l)).copy()
+    pmfu_l = np.broadcast_to(np.linspace(0.0, 0.15, nlev_l)[:, None], (nlev_l, ncol_l)).copy()
+    pfplcl_l = np.full((nlev_l + 1, ncol_l), 0.0012)
+    pfplcn_l = np.zeros((nlev_l + 1, ncol_l))
+    pgaw_l = np.full(ncol_l, 0.0002)
+    cape_l = np.full(ncol_l, 1500.0)
+    ldcum_l = np.array([True, True])
+    ldland_l = np.array([True, False])
+    kcbot_l = np.array([6, 6], dtype=np.uint32)
+    kctop_l = np.array([0, 0], dtype=np.uint32)
+
+    gr_none = diagnose_lightning(
+        p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+        ldcum_l, ldland_l, kcbot_l, kctop_l, mode="grewe2001", axis=0,
+    )
+    gr_def = diagnose_lightning(
+        p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+        ldcum_l, ldland_l, kcbot_l, kctop_l, mode="grewe2001", axis=0, conv_constants=cc_def,
+    )
+    np.testing.assert_array_equal(gr_none["flash_total"], gr_def["flash_total"])
+    for ov in ({"ligh_grewe_coeff": 3.0e-5}, {"ligh_grewe_exp": 4.2}):
+        gr_alt = diagnose_lightning(
+            p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+            ldcum_l, ldland_l, kcbot_l, kctop_l, mode="grewe2001", axis=0, conv_constants=ov,
+        )
+        assert not np.allclose(gr_alt["flash_total"], gr_none["flash_total"], rtol=1e-6, atol=0.0)
+
+    ap_none = diagnose_lightning(
+        p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+        ldcum_l, ldland_l, kcbot_l, kctop_l, mode="allen_pickering_2002", axis=0,
+    )
+    ap_def = diagnose_lightning(
+        p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+        ldcum_l, ldland_l, kcbot_l, kctop_l, mode="allen_pickering_2002", axis=0, conv_constants=cc_def,
+    )
+    np.testing.assert_array_equal(ap_none["flash_total"], ap_def["flash_total"])
+    for ov in (
+        {"ligh_ap_area_ref_km2": 80_000.0},
+        {"ligh_ap_precip_min_mm_day": 110.0, "ligh_ap_precip_cap_mm_day": 120.0},
+        {"ligh_ap_precip_cap_mm_day": 60.0},
+        {"ligh_ap_land_poly": (0.1, -0.04, 0.005, 0.0003, -2.0e-6)},
+        {"ligh_ap_ocean_poly": (0.1, -0.04, 0.005, 3.0e-5, -2.0e-7)},
+        {"ligh_ap_cold_depth_cg_thresh_km": 25.0},
+        {"ligh_ap_cg_min_frac": 0.10},
+    ):
+        ap_alt = diagnose_lightning(
+            p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+            ldcum_l, ldland_l, kcbot_l, kctop_l, mode="allen_pickering_2002", axis=0, conv_constants=ov,
+        )
+        assert not np.allclose(ap_alt["flash_total"], ap_none["flash_total"], rtol=1e-6, atol=0.0)
+
+    kctop_shallow = np.array([3, 3], dtype=np.uint32)
+    ap_sh_def = diagnose_lightning(
+        p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+        ldcum_l, ldland_l, kcbot_l, kctop_shallow, mode="allen_pickering_2002", axis=0,
+    )
+    ap_sh_alt = diagnose_lightning(
+        p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+        ldcum_l, ldland_l, kcbot_l, kctop_shallow, mode="allen_pickering_2002", axis=0,
+        conv_constants={"ligh_ap_cold_depth_min_km": 12.0},
+    )
+    assert not np.allclose(ap_sh_alt["flash_total"], ap_sh_def["flash_total"], rtol=1e-6, atol=0.0)
+
+    # Modes 1-5 & non-AP PR94 sensitivity with kcbot_warm=[7,7] and kctop_shallow=[3,3]
+    # (pctoph = 11.0 km, warm_depth = 2.75 km > 0.7, pcdepth = 8.25 km in (5.5, 14.0))
+    kcbot_warm = np.array([7, 7], dtype=np.uint32)
+    for mode_name, ovs in (
+        (
+            "lopez2005_v1",
+            ({"ligh_lopez1_warm_depth_min_km": 10.0}, {"ligh_lopez1_land_coeff": 0.62}, {"ligh_lopez1_sea_coeff": 0.05}),
+        ),
+        (
+            "lopez2005_v2",
+            (
+                {"ligh_lopez2_warm_depth_min_km": 10.0},
+                {"ligh_lopez2_cdepth_min_km": 25.0},
+                {"ligh_lopez2_w_min_ms": 1.0},
+                {"ligh_lopez2_land_coeff": 1.3},
+                {"ligh_lopez2_sea_coeff": 0.2},
+            ),
+        ),
+        (
+            "lopez2005_v3",
+            (
+                {"ligh_lopez3_warm_depth_min_km": 10.0},
+                {"ligh_lopez3_cdepth_min_km": 25.0},
+                {"ligh_lopez3_w_min_ms": 1.0},
+                {"ligh_lopez3_land_coeff": 9.0e-3},
+                {"ligh_lopez3_sea_coeff": 1.5e-3},
+            ),
+        ),
+        (
+            "meijer2001",
+            ({"ligh_meijer_cdepth_min_km": 25.0}, {"ligh_meijer_flash_scale": 4.0e7}, {"ligh_meijer_sea_factor": 0.3}),
+        ),
+        (
+            "price_rind_1993",
+            (
+                {"ligh_pr93_land_coeff": 6.0e-5},
+                {"ligh_pr93_land_exp": 4.5},
+                {"ligh_pr93_sea_coeff": 1.2e-3},
+                {"ligh_pr93_sea_exp": 2.0},
+                {"ligh_pr94_cold_depth_min_km": 10.0},
+                {"ligh_pr94_cold_depth_max_km": 7.0},
+                {"ligh_pr94_cg_poly": (100.0, -36.54, 7.49, -0.648, 0.021)},
+            ),
+        ),
+    ):
+        m_none = diagnose_lightning(
+            p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+            ldcum_l, ldland_l, kcbot_warm, kctop_shallow, mode=mode_name, axis=0,
+        )
+        m_def = diagnose_lightning(
+            p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+            ldcum_l, ldland_l, kcbot_warm, kctop_shallow, mode=mode_name, axis=0, conv_constants=cc_def,
+        )
+        np.testing.assert_array_equal(m_none["flash_total"], m_def["flash_total"])
+        np.testing.assert_array_equal(m_none["flash_ctg"], m_def["flash_ctg"])
+        for ov in ovs:
+            m_alt = diagnose_lightning(
+                p_l, p_hl, geom_hl, geom_l, t_l, plu_l, pmfu_l, pfplcl_l, pfplcn_l, pgaw_l, cape_l,
+                ldcum_l, ldland_l, kcbot_warm, kctop_shallow, mode=mode_name, axis=0, conv_constants=ov,
+            )
+            assert (
+                not np.allclose(m_alt["flash_total"], m_none["flash_total"], rtol=1e-6, atol=0.0)
+                or not np.allclose(m_alt["flash_ctg"], m_none["flash_ctg"], rtol=1e-6, atol=0.0)
+            )
+
+    # rtbercu_offset Python sensitivity via diagnose_convective_ascent (deep mixed-phase sounding)
+    nlev_a, ncol_a = 18, 2
+    p_ha = np.broadcast_to(np.linspace(5_000.0, 101_325.0, nlev_a + 1)[:, None], (nlev_a + 1, ncol_a)).copy()
+    p_a = 0.5 * (p_ha[:-1] + p_ha[1:])
+    z_ha = np.maximum(0.0, 7500.0 * np.log(101_325.0 / p_ha))
+    z_a = 0.5 * (z_ha[:-1] + z_ha[1:])
+    t_a = np.maximum(205.0, 302.0 - 0.0073 * z_a)
+    q_sen_a = 0.022 * (101_325.0 / p_a) ** 0.3 * np.exp(-0.06 * np.maximum(0.0, 302.0 - t_a))
+    q_a = 0.85 * q_sen_a
+    geom_a, geom_ha = z_a * 9.80665, z_ha * 9.80665
+    env_a = diagnose_convective_env_init(t_a, q_a, q_sen_a, geom_a, geom_ha, p_ha, axis=0)
+    t_u_a = env_a["t_u"].copy()
+    q_u_a = env_a["q_u"].copy()
+    l_u_a = np.zeros_like(t_a)
+    klab_a = np.zeros((nlev_a, ncol_a), dtype=np.uint8)
+    kcbot_a = np.array([nlev_a - 2, nlev_a - 2], dtype=np.uint32)
+    kdpl_a = np.array([nlev_a - 1, nlev_a - 1], dtype=np.uint32)
+    t_u_a[nlev_a - 2 :, :] = t_a[nlev_a - 2 :, :] + 3.0
+    q_u_a[nlev_a - 2 :, :] = q_sen_a[nlev_a - 2 :, :] + 0.005
+    l_u_a[nlev_a - 2, :] = 0.0025
+    klab_a[nlev_a - 1, :] = 1
+    klab_a[nlev_a - 2, :] = 2
+    asc_args = (
+        env_a["t_enh"], env_a["q_enh"], t_a, q_a, q_sen_a, np.zeros_like(t_a),
+        geom_a, geom_ha, p_a, p_ha, np.full_like(t_a, -0.5),
+        t_u_a, q_u_a, l_u_a, klab_a,
+        np.full(ncol_a, 1.5), np.full(ncol_a, 0.12),
+        np.array([True, True]), np.array([1, 1], dtype=np.uint8), kcbot_a, kdpl_a,
+    )
+    asc_def = diagnose_convective_ascent(*asc_args, ldtdkmf=False, axis=0)
+    asc_rtb = diagnose_convective_ascent(*asc_args, ldtdkmf=False, conv_constants={"rtbercu_offset": 30.0}, axis=0)
+    assert not np.allclose(asc_rtb["dmfup"], asc_def["dmfup"], rtol=1e-6, atol=0.0)
+
+    # 4. PblConstants (rplrg) & EddyDiffusivityConstants (zeps, zdtv_min_k)
+    pc_def = PblConstants()
+    assert pc_def.rplrg == 1.0
+    _assert_constants_roundtrip(PblConstants, {"rplrg": 2.0})
+    with pytest.raises(ValueError):
+        PblConstants(rplrg=0.0)
+    tofd_args = (
+        np.array([[10.0, 12.0]]),
+        np.array([[4.0, 3.0]]),
+        np.array([[500.0 * 9.80665, 100.0 * 9.80665]]),
+        np.array([25.0]),
+    )
+    tofd_none = diagnose_tofd(*tofd_args)
+    tofd_def_pc = diagnose_tofd(*tofd_args, pbl_constants=pc_def)
+    np.testing.assert_array_equal(tofd_none, tofd_def_pc)
+    tofd_rplrg = diagnose_tofd(*tofd_args, pbl_constants={"rplrg": 2.0})
+    assert not np.allclose(tofd_rplrg, tofd_none, rtol=1e-6, atol=0.0)
+
+    ed_def = EddyDiffusivityConstants()
+    assert (ed_def.zeps, ed_def.zdtv_min_k) == (1.0e-10, 1.0e-3)
+    _assert_constants_roundtrip(EddyDiffusivityConstants, {"zeps": 1.0e-6, "zdtv_min_k": 5.0e-3})
+    for bad_kw in ({"zeps": 0.0}, {"zeps": -1.0}, {"zdtv_min_k": 0.0}, {"zdtv_min_k": -1.0}):
+        with pytest.raises(ValueError):
+            EddyDiffusivityConstants(**bad_kw)
+
+    nlev_e, ncol_e = 6, 1
+    p_he = np.linspace(10_000.0, 100_000.0, nlev_e + 1)[:, None]
+    p_fe = 0.5 * (p_he[:-1] + p_he[1:])
+    z_he = np.maximum(0.0, 7500.0 * np.log(101_325.0 / p_he))
+    z_fe = 0.5 * (z_he[:-1] + z_he[1:])
+    t_fe = np.maximum(215.0, 295.0 - 0.0065 * z_fe)
+    q_fe = np.full((nlev_e, ncol_e), 0.005)
+    g_fe = z_fe * 9.80665
+    g_he = z_he * 9.80665
+    cptgz_e = 1004.7 * t_fe + g_fe
+    u_e = np.full((nlev_e, ncol_e), 8.0)
+    v_e = np.full((nlev_e, ncol_e), 2.0)
+    ed_args = (
+        u_e, v_e, t_fe, q_fe, p_fe, g_fe, cptgz_e, p_he, g_he,
+        np.array([0.05]), np.array([0.25]), np.array([-0.08]), np.array([-5.0e-5]), np.array([-0.08]),
+    )
+    ed_none = diagnose_eddy_diffusivity(
+        *ed_args,
+        k_inv=np.array([nlev_e - 3], dtype=np.uint32),
+        k_cbase=np.array([0xFFFF_FFFF], dtype=np.uint32),
+        k_ctop=np.array([0xFFFF_FFFF], dtype=np.uint32),
+        pbl_type=np.array([1], dtype=np.uint8),
+        axis=0,
+    )
+    ed_res_def = diagnose_eddy_diffusivity(
+        *ed_args,
+        k_inv=np.array([nlev_e - 3], dtype=np.uint32),
+        k_cbase=np.array([0xFFFF_FFFF], dtype=np.uint32),
+        k_ctop=np.array([0xFFFF_FFFF], dtype=np.uint32),
+        pbl_type=np.array([1], dtype=np.uint8),
+        eddy_constants=ed_def,
+        axis=0,
+    )
+    for k in ed_none:
+        np.testing.assert_array_equal(ed_none[k], ed_res_def[k])
+    for ov in ({"zeps": 0.05}, {"zdtv_min_k": 50.0}):
+        ed_alt = diagnose_eddy_diffusivity(
+            *ed_args,
+            k_inv=np.array([nlev_e - 3], dtype=np.uint32),
+            k_cbase=np.array([0xFFFF_FFFF], dtype=np.uint32),
+            k_ctop=np.array([0xFFFF_FFFF], dtype=np.uint32),
+            pbl_type=np.array([1], dtype=np.uint8),
+            eddy_constants=ov,
+            axis=0,
+        )
+        assert not np.allclose(ed_alt["kh"], ed_none["kh"], rtol=1e-6, atol=0.0)

@@ -421,11 +421,11 @@ Arakawa-C Staggered Ocean Grid
 Atmospheric Physics
 -------------------
 
-See :doc:`physics` for the user guide across all twelve OpenIFS CY49R1/CY50R1
+See :doc:`physics` for the user guide across all thirteen OpenIFS CY49R1/CY50R1
 physics submodules (``moist_thermo``, ``surface_layer``, ``pbl``,
 ``clouds_fog``, ``aerosol``, ``convection``, ``gravity_wave``,
 ``eddy_diffusivity``, ``radiation_microphysics``, ``surface_blending``,
-``supersat``, and ``aerosol_deposition``), runtime-configurable domain constants, and the marine sea-fog,
+``supersat``, ``land_surface``, and ``aerosol_deposition``), runtime-configurable domain constants, and the marine sea-fog,
 aviation icing, turbulent eddy diffusivity, and cloud saturation adjustment
 workflows.
 

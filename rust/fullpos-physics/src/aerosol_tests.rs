@@ -1340,3 +1340,256 @@ fn aerosol_new_constants_validation_and_sensitivity() {
     .unwrap();
     assert_ne!(lid_cus.backscatter_mol[0], lid_def.backscatter_mol[0]);
 }
+
+#[test]
+fn aerosol_legacy_tactic_lidar_and_bc_constants_validation_and_sensitivity() {
+    let def = AerosolConstants::default();
+    assert_eq!(def.tactic_dust_dp0_cm, 0.0001);
+    assert_eq!(def.tactic_dust_deldp, 0.046_051_701_859_880_7);
+    assert_eq!(def.lidar_rlins, 2.547_43e19);
+    assert_eq!(def.lidar_zboltz, 1.38e-23);
+    assert_eq!(def.lidar_rlicls, 1.0);
+    assert_eq!(def.lidar_max_two_way_tau, 200.0);
+    assert_eq!(def.alf_550_bc, ALF_550_BC);
+    assert_eq!(def.omg_550_bc, OMG_550_BC);
+    assert_eq!(def.asy_550_bc, ASY_550_BC);
+    assert_eq!(def.alf_532_bc, ALF_532_BC);
+    assert_eq!(def.rali_532_bc, RALI_532_BC);
+
+    for bad in [
+        AerosolConstants {
+            tactic_dust_dp0_cm: 0.0,
+            ..def
+        },
+        AerosolConstants {
+            tactic_dust_deldp: 0.0,
+            ..def
+        },
+        AerosolConstants {
+            lidar_rlins: 0.0,
+            ..def
+        },
+        AerosolConstants {
+            lidar_zboltz: 0.0,
+            ..def
+        },
+        AerosolConstants {
+            lidar_rlicls: -0.1,
+            ..def
+        },
+        AerosolConstants {
+            lidar_max_two_way_tau: 0.0,
+            ..def
+        },
+        AerosolConstants {
+            alf_550_bc: -0.1,
+            ..def
+        },
+        AerosolConstants {
+            omg_550_bc: 1.1,
+            ..def
+        },
+        AerosolConstants {
+            asy_550_bc: -1.1,
+            ..def
+        },
+        AerosolConstants {
+            alf_532_bc: -0.1,
+            ..def
+        },
+        AerosolConstants {
+            rali_532_bc: 0.0,
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    // TACTIC dust log-bin overrides
+    let dd_def = diagnose_dust_emission_potential_batch_with_scheme(
+        &[0.6],
+        &[8.0],
+        &[1.0],
+        &[0.3],
+        &[0.05],
+        &[0.0],
+        &[1.0e-3],
+        &[1.2],
+        Some(&[0.5]),
+        Some(&[1.0]),
+        DustEmissionScheme::Tactic,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+    for ov in [
+        AerosolConstants {
+            tactic_dust_dp0_cm: 0.0002,
+            ..def
+        },
+        AerosolConstants {
+            tactic_dust_deldp: 0.05,
+            ..def
+        },
+    ] {
+        let dd_alt = diagnose_dust_emission_potential_batch_with_scheme(
+            &[0.6],
+            &[8.0],
+            &[1.0],
+            &[0.3],
+            &[0.05],
+            &[0.0],
+            &[1.0e-3],
+            &[1.2],
+            Some(&[0.5]),
+            Some(&[1.0]),
+            DustEmissionScheme::Tactic,
+            None,
+            Some(&ov),
+        )
+        .unwrap();
+        assert_ne!(dd_alt[0], dd_def[0]);
+    }
+
+    // 550 nm BC optical constants + CamsHygroscopicExtinction
+    let sp_cols = make_uniform_species(1, 1.0e-6);
+    let sp_slices = as_species_slices(&sp_cols);
+    let opt_def = diagnose_aerosol_optics_550nm_batch_with_constants(
+        &[90_000.0],
+        &[5_000.0],
+        &[285.0],
+        &[0.008],
+        sp_slices,
+        1,
+        1,
+        true,
+        None,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+    for ov in [
+        AerosolConstants {
+            alf_550_bc: 20.0,
+            ..def
+        },
+        AerosolConstants {
+            omg_550_bc: 0.5,
+            ..def
+        },
+        AerosolConstants {
+            asy_550_bc: 0.6,
+            ..def
+        },
+    ] {
+        let opt_alt = diagnose_aerosol_optics_550nm_batch_with_constants(
+            &[90_000.0],
+            &[5_000.0],
+            &[285.0],
+            &[0.008],
+            sp_slices,
+            1,
+            1,
+            true,
+            None,
+            None,
+            Some(&ov),
+        )
+        .unwrap();
+        assert_ne!(
+            (
+                opt_alt.aod_550[0],
+                opt_alt.ssa_550[0],
+                opt_alt.asymmetry_550[0]
+            ),
+            (
+                opt_def.aod_550[0],
+                opt_def.ssa_550[0],
+                opt_def.asymmetry_550[0]
+            )
+        );
+    }
+    let cams_def = CamsHygroscopicExtinction::cams_tropospheric_mix();
+    let cams_bc = CamsHygroscopicExtinction::new(
+        cams_def.species_fractions,
+        true,
+        AerosolConstants {
+            alf_550_bc: 25.0,
+            ..def
+        },
+    )
+    .unwrap();
+    assert_ne!(
+        cams_bc.extinction_coeff(0.5, 1.0e-6),
+        cams_def.extinction_coeff(0.5, 1.0e-6)
+    );
+
+    // 532 nm lidar & BC constants
+    let lid_def = diagnose_aerosol_lidar_532nm_batch_with_constants(
+        &[90_000.0],
+        &[5_000.0],
+        &[500.0],
+        &[285.0],
+        sp_slices,
+        &[0.5],
+        1,
+        1,
+        true,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+    for ov in [
+        AerosolConstants {
+            lidar_rlins: 3.0e19,
+            ..def
+        },
+        AerosolConstants {
+            lidar_zboltz: 2.0e-23,
+            ..def
+        },
+        AerosolConstants {
+            lidar_rlicls: 2.0,
+            ..def
+        },
+        AerosolConstants {
+            alf_532_bc: 28.0,
+            ..def
+        },
+        AerosolConstants {
+            rali_532_bc: 40.0,
+            ..def
+        },
+        AerosolConstants {
+            lidar_max_two_way_tau: 0.01,
+            ..def
+        },
+    ] {
+        let lid_alt = diagnose_aerosol_lidar_532nm_batch_with_constants(
+            &[90_000.0],
+            &[5_000.0],
+            &[500.0],
+            &[285.0],
+            sp_slices,
+            &[0.5],
+            1,
+            1,
+            true,
+            None,
+            Some(&ov),
+        )
+        .unwrap();
+        assert_ne!(
+            (
+                lid_alt.backscatter_mol[0],
+                lid_alt.backscatter_aer[0],
+                lid_alt.attenuated_satellite[0]
+            ),
+            (
+                lid_def.backscatter_mol[0],
+                lid_def.backscatter_aer[0],
+                lid_def.attenuated_satellite[0]
+            )
+        );
+    }
+}

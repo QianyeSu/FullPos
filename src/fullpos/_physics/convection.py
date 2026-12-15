@@ -43,7 +43,10 @@ if TYPE_CHECKING:
     )
 
 ConvectionConstantsLike = Union[
-    "ConvectionConstants", "ConvectionDiagConfig", Mapping[str, float | int | bool], None
+    "ConvectionConstants",
+    "ConvectionDiagConfig",
+    Mapping[str, float | int | bool | Sequence[float]],
+    None,
 ]
 NjktLevelsLike = Union["NjktLevels", Mapping[str, int], None]
 

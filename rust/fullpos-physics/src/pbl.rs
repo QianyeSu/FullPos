@@ -110,6 +110,8 @@ pub struct PblConstants {
     pub repdu2: f64,
     /// Layer Richardson overshoot cap `ZRICRI` [1] (`VDFHGHTN`, default `50.0`, reserved for EDMF/`CUBASEN` integration).
     pub pbl_ri_cap: f64,
+    /// Small-planet gravity scaling factor `RPLRG` [1] (`YOMDYNCORE::RPLRG`, default `1.0`).
+    pub rplrg: f64,
 
     // --- VDFEIS / Marine BL Inversion (8) ---
     /// Stratocumulus Estimated Inversion Strength threshold `REISTHSC` [K] (`5.0`).
@@ -222,6 +224,7 @@ const DEFAULT_PBL_CONSTANTS: PblConstants = PblConstants {
     sv_eps: 1.0e-10,
     repdu2: 0.01,
     pbl_ri_cap: 50.0,
+    rplrg: RPLRG,
     eis_sc_threshold_k: 5.0,
     eis_espy_coeff: 125.0,
     eis_q_min: 1.0e-4,
@@ -312,7 +315,7 @@ impl PblConstants {
             };
         }
         check_fields!(
-            pos: ri_crit, default_blh_m, repdu2, pbl_ri_cap, eis_espy_coeff, eis_q_min,
+            pos: ri_crit, default_blh_m, repdu2, pbl_ri_cap, rplrg, eis_espy_coeff, eis_q_min,
             eis_e0_pa, eis_p_ref_pa, eis_p_upper_pa, eis_p_mid_pa, inversion_search_max_z_m,
             tofd_k1, tofd_ih, tofd_kflt, tofd_iz_m, tofd_zmax_m, duct_earth_curvature,
             duct_zmax_m, edr_c2, diag_turb_diss_exp, diag_turb_cgwd_exp,
@@ -527,7 +530,8 @@ define_pbl_const_source!(
     edr_cat_scale,
     edr_ellrod_scale,
     edr_orog_max_m,
-    edr_orog_std_min_m
+    edr_orog_std_min_m,
+    rplrg
 );
 
 /// Return `true` when kernels can take the compile-time [`DefaultPbl`] fast path.
@@ -819,7 +823,7 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
     ) -> Result<Self> {
         let tracker = BottomUpTracker::new("StreamingPblHeightAccumulator", nlev, ncol)?;
         let consts = ConstState::new(constants, pbl_constants)?;
-        let default_blh = T::from_f64(consts.custom_pc.default_blh_m() / RPLRG);
+        let default_blh = T::from_f64(consts.custom_pc.default_blh_m() / consts.custom_pc.rplrg());
         Ok(Self {
             tracker,
             consts,
@@ -925,7 +929,7 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
         let ri_crit = pc.ri_crit();
         let sv_eps = pc.sv_eps();
         let repdu2 = pc.repdu2();
-        let fallback_blh = pc.default_blh_m() / RPLRG;
+        let fallback_blh = pc.default_blh_m() / pc.rplrg();
 
         let cols_p = TilePtr::new(&mut self.cols);
         let blh_ptr = TilePtr::new(&mut self.blh);
@@ -1036,7 +1040,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingPblHeightAccumulator<T> 
         let ncol = self.tracker.ncol;
         self.tracker.reset();
         reset_vec_with(&mut self.cols, ncol, PblColState::default());
-        let default_blh = T::from_f64(self.consts.custom_pc.default_blh_m() / RPLRG);
+        let default_blh =
+            T::from_f64(self.consts.custom_pc.default_blh_m() / self.consts.custom_pc.rplrg());
         reset_vec_with(&mut self.blh, ncol, default_blh);
         if let Some(bf) = self.buoyancy_flux.as_mut() {
             reset_vec_with(bf, ncol, 0.0);
@@ -2968,8 +2973,9 @@ impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
         }
         let inv_g = 1.0 / tc.g();
         let repdu2 = pc.repdu2();
-        let zmax = pc.tofd_zmax_m() / RPLRG;
-        let ziz = pc.tofd_iz_m() / RPLRG;
+        let rplrg = pc.rplrg();
+        let zmax = pc.tofd_zmax_m() / rplrg;
+        let ziz = pc.tofd_iz_m() / rplrg;
         let zin = pc.tofd_in();
         let zfact2 = pc.tofd_zfact2();
 

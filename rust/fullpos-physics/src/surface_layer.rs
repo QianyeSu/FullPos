@@ -88,6 +88,20 @@ const DEFAULT_OCEAN_NU_PROFILE: f64 = 0.3;
 const DEFAULT_LOUIS_B: f64 = 5.0;
 const DEFAULT_LOUIS_C: f64 = 5.0;
 const DEFAULT_LOUIS_D: f64 = 5.0;
+const DEFAULT_AZ0ICE: f64 = 6.05e-3;
+const DEFAULT_BZ0ICE: f64 = 17.0;
+const DEFAULT_CZ0ICE: f64 = 0.93e-3;
+// CY49R1 `voskin_mod.F90` declares `ZT0=273.16`, `ZCRA=.23`, and `ZNUW` polynomial
+// coefficients as default REAL (`f32`) literals widened into `JPRB` (`f64`).
+const DEFAULT_OCEAN_T0_K: f64 = 273.16_f32 as f64;
+const DEFAULT_OCEAN_NUW_C0: f64 = 1.7588e-6_f32 as f64;
+const DEFAULT_OCEAN_NUW_C1: f64 = 5.1029e-8_f32 as f64;
+const DEFAULT_OCEAN_NUW_C2: f64 = 6.4864e-10_f32 as f64;
+const DEFAULT_OCEAN_ZEPS: f64 = 1.0e-8;
+const DEFAULT_OCEAN_ALPHA_MIN: f64 = 1.0e-5;
+const DEFAULT_OCEAN_ALPHA_COEFF: f64 = 2.1e-5;
+const DEFAULT_OCEAN_ALPHA_EXP: f64 = 0.79;
+const DEFAULT_OCEAN_ALPHA_OFFSET_K: f64 = 3.2;
 
 const DEFAULT_ZROADRW: f64 = DEFAULT_OCEAN_RHO_A / DEFAULT_OCEAN_RHO_W;
 const DEFAULT_ZROC: f64 = DEFAULT_OCEAN_RHO_W * DEFAULT_OCEAN_CP_W;
@@ -187,6 +201,30 @@ pub struct SurfaceLayerConstants {
     pub louis_c: f64,
     /// Louis (1979) / Geleyn (1988) `ACHMT` stability constant `d` (`5.0`).
     pub louis_d: f64,
+    /// Sea-ice fractional roughness Gaussian amplitude `AZ0ICE` [m] (`fcz0.h::PZ0ICE`, `6.05e-3`).
+    pub az0ice: f64,
+    /// Sea-ice fractional roughness Gaussian exponent `BZ0ICE` [1] (`fcz0.h::PZ0ICE`, `17.0`).
+    pub bz0ice: f64,
+    /// Open-water lead roughness weight `CZ0ICE` [m] (`fcz0.h::PZ0ICE`, `0.93e-3`).
+    pub cz0ice: f64,
+    /// Cool-skin reference freezing temperature `ZT0` [K] (`273.16_f32 as f64`).
+    pub ocean_t0_k: f64,
+    /// Seawater kinematic viscosity polynomial constant term `ZNUW_C0` [m2 s-1] (`1.7588e-6_f32 as f64`).
+    pub ocean_nuw_c0: f64,
+    /// Seawater kinematic viscosity polynomial linear term `ZNUW_C1` [m2 s-1 K-1] (`5.1029e-8_f32 as f64`).
+    pub ocean_nuw_c1: f64,
+    /// Seawater kinematic viscosity polynomial quadratic term `ZNUW_C2` [m2 s-1 K-2] (`6.4864e-10_f32 as f64`).
+    pub ocean_nuw_c2: f64,
+    /// Stokes-drift squared speed security floor `ZEPS` [m2 s-2] (`1.0e-8`).
+    pub ocean_zeps: f64,
+    /// Minimum seawater thermal expansion coefficient floor [K-1] (`1.0e-5`).
+    pub ocean_alpha_min: f64,
+    /// Seawater thermal expansion coefficient prefactor [K-1] (`2.1e-5`).
+    pub ocean_alpha_coeff: f64,
+    /// Seawater thermal expansion power-law exponent [1] (`0.79`).
+    pub ocean_alpha_exp: f64,
+    /// Seawater thermal expansion temperature offset above `ZT0` [K] (`3.2`).
+    pub ocean_alpha_offset_k: f64,
 }
 
 const DEFAULT_SURFACE_CONSTANTS: SurfaceLayerConstants = SurfaceLayerConstants {
@@ -223,6 +261,18 @@ const DEFAULT_SURFACE_CONSTANTS: SurfaceLayerConstants = SurfaceLayerConstants {
     louis_b: DEFAULT_LOUIS_B,
     louis_c: DEFAULT_LOUIS_C,
     louis_d: DEFAULT_LOUIS_D,
+    az0ice: DEFAULT_AZ0ICE,
+    bz0ice: DEFAULT_BZ0ICE,
+    cz0ice: DEFAULT_CZ0ICE,
+    ocean_t0_k: DEFAULT_OCEAN_T0_K,
+    ocean_nuw_c0: DEFAULT_OCEAN_NUW_C0,
+    ocean_nuw_c1: DEFAULT_OCEAN_NUW_C1,
+    ocean_nuw_c2: DEFAULT_OCEAN_NUW_C2,
+    ocean_zeps: DEFAULT_OCEAN_ZEPS,
+    ocean_alpha_min: DEFAULT_OCEAN_ALPHA_MIN,
+    ocean_alpha_coeff: DEFAULT_OCEAN_ALPHA_COEFF,
+    ocean_alpha_exp: DEFAULT_OCEAN_ALPHA_EXP,
+    ocean_alpha_offset_k: DEFAULT_OCEAN_ALPHA_OFFSET_K,
 };
 
 impl Default for SurfaceLayerConstants {
@@ -256,6 +306,10 @@ impl SurfaceLayerConstants {
             ("ocean_cra", self.ocean_cra),
             ("ocean_dzc", self.ocean_dzc),
             ("ocean_nu_profile", self.ocean_nu_profile),
+            ("ocean_t0_k", self.ocean_t0_k),
+            ("ocean_nuw_c0", self.ocean_nuw_c0),
+            ("ocean_zeps", self.ocean_zeps),
+            ("ocean_alpha_min", self.ocean_alpha_min),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -276,12 +330,25 @@ impl SurfaceLayerConstants {
             ("louis_b", self.louis_b),
             ("louis_c", self.louis_c),
             ("louis_d", self.louis_d),
+            ("az0ice", self.az0ice),
+            ("bz0ice", self.bz0ice),
+            ("cz0ice", self.cz0ice),
+            ("ocean_nuw_c1", self.ocean_nuw_c1),
+            ("ocean_nuw_c2", self.ocean_nuw_c2),
+            ("ocean_alpha_coeff", self.ocean_alpha_coeff),
+            ("ocean_alpha_exp", self.ocean_alpha_exp),
         ] {
             if !val.is_finite() || val < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "SurfaceLayerConstants.{name} must be finite and non-negative, got {val}"
                 )));
             }
+        }
+        if !self.ocean_alpha_offset_k.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "SurfaceLayerConstants.ocean_alpha_offset_k must be finite, got {}",
+                self.ocean_alpha_offset_k
+            )));
         }
         if !self.knmi_zlimval.is_finite() || !(0.0..=1.0).contains(&self.knmi_zlimval) {
             return Err(FullposError::InvalidArgument(format!(
@@ -339,6 +406,15 @@ trait SurfaceConstSource: Copy + Sync {
     fn zcon3_no_g(self) -> f64;
     fn zcon4(self) -> f64;
     fn zcon5(self) -> f64;
+    fn ocean_t0_k(self) -> f64;
+    fn ocean_nuw_c0(self) -> f64;
+    fn ocean_nuw_c1(self) -> f64;
+    fn ocean_nuw_c2(self) -> f64;
+    fn ocean_zeps(self) -> f64;
+    fn ocean_alpha_min(self) -> f64;
+    fn ocean_alpha_coeff(self) -> f64;
+    fn ocean_alpha_exp(self) -> f64;
+    fn ocean_alpha_offset_k(self) -> f64;
 }
 
 macro_rules! impl_surface_getters {
@@ -393,6 +469,15 @@ impl_surface_getters!(DefaultSurface, self => {
     zcon3_no_g => DEFAULT_ZCON3_NO_G,
     zcon4 => DEFAULT_ZCON4,
     zcon5 => DEFAULT_ZCON5,
+    ocean_t0_k => DEFAULT_OCEAN_T0_K,
+    ocean_nuw_c0 => DEFAULT_OCEAN_NUW_C0,
+    ocean_nuw_c1 => DEFAULT_OCEAN_NUW_C1,
+    ocean_nuw_c2 => DEFAULT_OCEAN_NUW_C2,
+    ocean_zeps => DEFAULT_OCEAN_ZEPS,
+    ocean_alpha_min => DEFAULT_OCEAN_ALPHA_MIN,
+    ocean_alpha_coeff => DEFAULT_OCEAN_ALPHA_COEFF,
+    ocean_alpha_exp => DEFAULT_OCEAN_ALPHA_EXP,
+    ocean_alpha_offset_k => DEFAULT_OCEAN_ALPHA_OFFSET_K,
 });
 
 #[derive(Debug, Clone, Copy)]
@@ -492,6 +577,15 @@ impl_surface_getters!(CustomSurface, self => {
     zcon3_no_g => self.zcon3_no_g,
     zcon4 => self.zcon4,
     zcon5 => self.zcon5,
+    ocean_t0_k => self.s.ocean_t0_k,
+    ocean_nuw_c0 => self.s.ocean_nuw_c0,
+    ocean_nuw_c1 => self.s.ocean_nuw_c1,
+    ocean_nuw_c2 => self.s.ocean_nuw_c2,
+    ocean_zeps => self.s.ocean_zeps,
+    ocean_alpha_min => self.s.ocean_alpha_min,
+    ocean_alpha_coeff => self.s.ocean_alpha_coeff,
+    ocean_alpha_exp => self.s.ocean_alpha_exp,
+    ocean_alpha_offset_k => self.s.ocean_alpha_offset_k,
 });
 
 #[inline]
@@ -1068,14 +1162,32 @@ pub fn sea_roughness_batch<T: FullposFloat>(
     )
 }
 
+/// Compute sea-ice aerodynamic roughness length `z0m` [m] (`fcz0.h::PZ0ICE`)
+/// with optional [`SurfaceLayerConstants`] overrides.
+#[inline]
+pub fn sea_ice_roughness_point_with_constants(
+    sea_ice_frac: f64,
+    z0_min: f64,
+    sc: Option<&SurfaceLayerConstants>,
+) -> Result<f64> {
+    let (az0ice, bz0ice, cz0ice) = if let Some(c) = sc {
+        c.validate()?;
+        (c.az0ice, c.bz0ice, c.cz0ice)
+    } else {
+        (DEFAULT_AZ0ICE, DEFAULT_BZ0ICE, DEFAULT_CZ0ICE)
+    };
+    let dx = sea_ice_frac - 0.5;
+    Ok(z0_min.max((1.0 - sea_ice_frac) * cz0ice + az0ice * fast_exp_f64(-bz0ice * dx * dx)))
+}
+
 /// Compute sea-ice aerodynamic roughness length `z0m` [m] (`fcz0.h::PZ0ICE`).
 #[inline]
 pub fn sea_ice_roughness_point(sea_ice_frac: f64, z0_min: f64) -> f64 {
-    const AZ0ICE: f64 = 6.05e-3;
-    const BZ0ICE: f64 = 17.0;
-    const CZ0ICE: f64 = 0.93e-3;
     let dx = sea_ice_frac - 0.5;
-    z0_min.max((1.0 - sea_ice_frac) * CZ0ICE + AZ0ICE * fast_exp_f64(-BZ0ICE * dx * dx))
+    z0_min.max(
+        (1.0 - sea_ice_frac) * DEFAULT_CZ0ICE
+            + DEFAULT_AZ0ICE * fast_exp_f64(-DEFAULT_BZ0ICE * dx * dx),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2554,14 +2666,6 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     thermo: C,
     sc: S,
 ) -> OceanSkinState {
-    // CY49R1 `voskin_mod.F90` declares `ZT0=273.16`, `ZCRA=.23`, and `ZNUW` polynomial
-    // coefficients as default REAL (`f32`) literals widened into `JPRB` (`f64`).
-    const ZT0: f64 = 273.16_f32 as f64;
-    const ZNUW_C0: f64 = 1.7588e-6_f32 as f64;
-    const ZNUW_C1: f64 = 5.1029e-8_f32 as f64;
-    const ZNUW_C2: f64 = 6.4864e-10_f32 as f64;
-    const ZEPS: f64 = 1.0e-8;
-
     let zroa = sc.ocean_rho_a();
     let zkw = sc.ocean_kw();
     let zroadrw = sc.zroadrw();
@@ -2569,6 +2673,7 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     let zroc = sc.zroc();
     let zdzc = sc.ocean_dzc();
     let zan = sc.ocean_nu_profile();
+    let zt0 = sc.ocean_t0_k();
 
     let zg = thermo.g();
 
@@ -2595,16 +2700,20 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
         };
     }
 
-    let zalpha_base = (sst - ZT0 + 3.2).max(0.0);
+    let alpha_min = sc.ocean_alpha_min();
+    let zalpha_base = (sst - zt0 + sc.ocean_alpha_offset_k()).max(0.0);
     let zalpha = if zalpha_base > 0.0 {
-        1.0e-5_f64.max(2.1e-5 * fast_exp_f64(0.79 * fast_ln_f64(zalpha_base)))
+        alpha_min.max(
+            sc.ocean_alpha_coeff() * fast_exp_f64(sc.ocean_alpha_exp() * fast_ln_f64(zalpha_base)),
+        )
     } else {
-        1.0e-5
+        alpha_min
     };
 
     let delta_cool = if cfg.cool_skin {
-        let dt_sst = sst - ZT0;
-        let znuw = ZNUW_C0 - ZNUW_C1 * dt_sst + ZNUW_C2 * dt_sst * dt_sst;
+        let dt_sst = sst - zt0;
+        let znuw =
+            sc.ocean_nuw_c0() - sc.ocean_nuw_c1() * dt_sst + sc.ocean_nuw_c2() * dt_sst * dt_sst;
         let zcon2 = sc.zcsah() * zg * zroc * (znuw * znuw * znuw) / (zkw * zkw);
         let zustw2 = zroadrw * u_star_air * u_star_air;
         let zq = 1.0_f64.max(-slr - sshf - slhf);
@@ -2640,7 +2749,7 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
             let zdl2 = zdl * zdl;
             let zphi = 1.0 + (5.0 * zdl + 4.0 * zdl2) / (1.0 + 3.0 * zdl + 0.25 * zdl2);
             let zscale = if cfg.langmuir {
-                let stokes2 = (u_stokes * u_stokes + v_stokes * v_stokes).max(ZEPS);
+                let stokes2 = (u_stokes * u_stokes + v_stokes * v_stokes).max(sc.ocean_zeps());
                 let ratio = zroadrw * u_star_air * u_star_air / stokes2;
                 (1.0 / ratio.sqrt().cbrt()).clamp(1.0, 10.0)
             } else {

@@ -31,8 +31,8 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64,
-    extract_opt_u64, into_pyarray1, into_pyarray_dyn, type_name_str, unknown_key_err, value_err,
-    BufND, FfiFloat,
+    extract_opt_f64_array, extract_opt_u64, into_pyarray1, into_pyarray_dyn, type_name_str,
+    unknown_key_err, value_err, BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -43,6 +43,7 @@ use super::{
 macro_rules! define_convection_constants {
     (
         floats: [$($f:ident),+ $(,)?],
+        arrays5: [$($a:ident),+ $(,)?],
         bools: [$($b:ident),+ $(,)?]
     ) => {
         /// Immutable, validated OpenIFS CY49R1 convection, EDMF PBL, and lightning constants.
@@ -53,8 +54,11 @@ macro_rules! define_convection_constants {
         }
 
         const CONV_F64_FIELDS: &[&str] = &[$(stringify!($f)),+];
+        const CONV_ARR5_FIELDS: &[&str] = &[$(stringify!($a)),+];
         const CONV_BOOL_FIELDS: &[&str] = &[$(stringify!($b)),+];
-        const CONV_ALL_FIELDS: &[&str] = &[$(stringify!($f),)+ $(stringify!($b)),+];
+        const CONV_ALL_FIELDS: &[&str] = &[
+            $(stringify!($f),)+ $(stringify!($a),)+ $(stringify!($b)),+
+        ];
 
         fn conv_f64_mut<'a>(
             c: &'a mut RustConvectionConstants,
@@ -62,6 +66,16 @@ macro_rules! define_convection_constants {
         ) -> Option<(&'static str, &'a mut f64)> {
             match key {
                 $(stringify!($f) => Some((stringify!($f), &mut c.$f)),)+
+                _ => None,
+            }
+        }
+
+        fn conv_arr5_mut<'a>(
+            c: &'a mut RustConvectionConstants,
+            key: &str,
+        ) -> Option<(&'static str, &'a mut [f64; 5])> {
+            match key {
+                $(stringify!($a) => Some((stringify!($a), &mut c.$a)),)+
                 _ => None,
             }
         }
@@ -80,6 +94,10 @@ macro_rules! define_convection_constants {
             [$(c.$f),+]
         }
 
+        fn conv_arr5_values(c: &RustConvectionConstants) -> [[f64; 5]; CONV_ARR5_FIELDS.len()] {
+            [$(c.$a),+]
+        }
+
         fn conv_bool_values(c: &RustConvectionConstants) -> [bool; CONV_BOOL_FIELDS.len()] {
             [$(c.$b),+]
         }
@@ -95,6 +113,11 @@ macro_rules! define_convection_constants {
             for (k, v) in items {
                 let canon = if let Some((canon, slot)) = conv_f64_mut(&mut inner, &k) {
                     if let Some(parsed) = extract_opt_f64(Some(&v), canon)? {
+                        *slot = parsed;
+                    }
+                    canon
+                } else if let Some((canon, slot)) = conv_arr5_mut(&mut inner, &k) {
+                    if let Some(parsed) = extract_opt_f64_array::<5>(Some(&v), canon)? {
                         *slot = parsed;
                     }
                     canon
@@ -120,11 +143,18 @@ macro_rules! define_convection_constants {
         fn apply_conv_kwargs(
             mut inner: RustConvectionConstants,
             fvals: &[Option<&Bound<'_, PyAny>>],
+            avals: &[Option<&Bound<'_, PyAny>>],
             bvals: &[Option<&Bound<'_, PyAny>>],
         ) -> PyResult<PyConvectionConstants> {
             for (&name, opt) in CONV_F64_FIELDS.iter().zip(fvals.iter().copied()) {
                 if let Some(v) = extract_opt_f64(opt, name)? {
                     let (_, slot) = conv_f64_mut(&mut inner, name).expect("valid field");
+                    *slot = v;
+                }
+            }
+            for (&name, opt) in CONV_ARR5_FIELDS.iter().zip(avals.iter().copied()) {
+                if let Some(v) = extract_opt_f64_array::<5>(opt, name)? {
+                    let (_, slot) = conv_arr5_mut(&mut inner, name).expect("valid field");
                     *slot = v;
                 }
             }
@@ -155,6 +185,15 @@ macro_rules! define_convection_constants {
                     d.set_item(name, val)?;
                 }
             }
+            for ((&name, val), dval) in CONV_ARR5_FIELDS
+                .iter()
+                .zip(conv_arr5_values(c))
+                .zip(conv_arr5_values(&def))
+            {
+                if !only_overrides || val != dval {
+                    d.set_item(name, PyTuple::new(py, val)?)?;
+                }
+            }
             for ((&name, val), dval) in CONV_BOOL_FIELDS
                 .iter()
                 .zip(conv_bool_values(c))
@@ -170,15 +209,17 @@ macro_rules! define_convection_constants {
         #[pymethods]
         impl PyConvectionConstants {
             #[new]
-            #[pyo3(signature = (*, $($f = None,)+ $($b = None),+))]
+            #[pyo3(signature = (*, $($f = None,)+ $($a = None,)+ $($b = None),+))]
             #[allow(clippy::too_many_arguments)]
             fn new(
                 $($f: Option<&Bound<'_, PyAny>>,)+
+                $($a: Option<&Bound<'_, PyAny>>,)+
                 $($b: Option<&Bound<'_, PyAny>>,)+
             ) -> PyResult<Self> {
                 apply_conv_kwargs(
                     RustConvectionConstants::default(),
                     &[$($f),+],
+                    &[$($a),+],
                     &[$($b),+],
                 )
             }
@@ -201,6 +242,12 @@ macro_rules! define_convection_constants {
             )+
             $(
                 #[getter]
+                fn $a<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                    PyTuple::new(py, self.inner.$a)
+                }
+            )+
+            $(
+                #[getter]
                 fn $b(&self) -> bool {
                     self.inner.$b
                 }
@@ -219,14 +266,15 @@ macro_rules! define_convection_constants {
                 conv_fields_to_dict(py, &self.inner, true)
             }
 
-            #[pyo3(signature = (*, $($f = None,)+ $($b = None),+))]
+            #[pyo3(signature = (*, $($f = None,)+ $($a = None,)+ $($b = None),+))]
             #[allow(clippy::too_many_arguments)]
             fn replace(
                 &self,
                 $($f: Option<&Bound<'_, PyAny>>,)+
+                $($a: Option<&Bound<'_, PyAny>>,)+
                 $($b: Option<&Bound<'_, PyAny>>,)+
             ) -> PyResult<Self> {
-                apply_conv_kwargs(self.inner, &[$($f),+], &[$($b),+])
+                apply_conv_kwargs(self.inner, &[$($f),+], &[$($a),+], &[$($b),+])
             }
 
             fn __repr__(&self) -> String {
@@ -239,6 +287,15 @@ macro_rules! define_convection_constants {
                     .iter()
                     .zip(conv_f64_values(&self.inner))
                     .zip(conv_f64_values(&def))
+                {
+                    if val != dval {
+                        parts.push(format!("{name}={val:?}"));
+                    }
+                }
+                for ((&name, val), dval) in CONV_ARR5_FIELDS
+                    .iter()
+                    .zip(conv_arr5_values(&self.inner))
+                    .zip(conv_arr5_values(&def))
                 {
                     if val != dval {
                         parts.push(format!("{name}={val:?}"));
@@ -353,7 +410,43 @@ define_convection_constants!(
         ligh_no_per_j,
         ligh_no_molar_mass_kg,
         glaciated_rticecu_offset,
-        unglaciated_rticecu_offset
+        unglaciated_rticecu_offset,
+        rtbercu_offset,
+        ligh_grewe_coeff,
+        ligh_grewe_exp,
+        ligh_ap_area_ref_km2,
+        ligh_ap_precip_min_mm_day,
+        ligh_ap_precip_cap_mm_day,
+        ligh_ap_cold_depth_min_km,
+        ligh_ap_cold_depth_cg_thresh_km,
+        ligh_ap_cg_min_frac,
+        ligh_lopez1_warm_depth_min_km,
+        ligh_lopez1_land_coeff,
+        ligh_lopez1_sea_coeff,
+        ligh_lopez2_warm_depth_min_km,
+        ligh_lopez2_cdepth_min_km,
+        ligh_lopez2_w_min_ms,
+        ligh_lopez2_land_coeff,
+        ligh_lopez2_sea_coeff,
+        ligh_lopez3_warm_depth_min_km,
+        ligh_lopez3_cdepth_min_km,
+        ligh_lopez3_w_min_ms,
+        ligh_lopez3_land_coeff,
+        ligh_lopez3_sea_coeff,
+        ligh_meijer_cdepth_min_km,
+        ligh_meijer_flash_scale,
+        ligh_meijer_sea_factor,
+        ligh_pr93_land_coeff,
+        ligh_pr93_land_exp,
+        ligh_pr93_sea_coeff,
+        ligh_pr93_sea_exp,
+        ligh_pr94_cold_depth_min_km,
+        ligh_pr94_cold_depth_max_km
+    ],
+    arrays5: [
+        ligh_ap_land_poly,
+        ligh_ap_ocean_poly,
+        ligh_pr94_cg_poly
     ],
     bools: [
         lmfpen,
