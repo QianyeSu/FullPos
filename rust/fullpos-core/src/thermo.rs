@@ -37,12 +37,45 @@ pub fn clamp_max_nan(x: f64, hi: f64) -> f64 {
     }
 }
 
+/// Clamp `x` to `[lo, hi]` while strictly propagating `NaN` (unlike `f64::clamp`).
+#[inline(always)]
+pub fn clamp_nan(x: f64, lo: f64, hi: f64) -> f64 {
+    if lo.is_nan() || hi.is_nan() {
+        return f64::NAN;
+    }
+    clamp_max_nan(clamp_min_nan(x, lo), hi)
+}
+
+/// Return the minimum of `a` and `b` while strictly propagating `NaN` if either operand is `NaN`.
+#[inline(always)]
+pub fn min_nan(a: f64, b: f64) -> f64 {
+    if a < b {
+        a
+    } else if a >= b {
+        b
+    } else {
+        f64::NAN
+    }
+}
+
+/// Return the maximum of `a` and `b` while strictly propagating `NaN` if either operand is `NaN`.
+#[inline(always)]
+pub fn max_nan(a: f64, b: f64) -> f64 {
+    if a > b {
+        a
+    } else if a <= b {
+        b
+    } else {
+        f64::NAN
+    }
+}
+
 /// Compute ECMWF liquid-phase fraction `FOEALFA(T)` for arbitrary `rtwat`, `rtice_offset`,
 /// and precomputed `inv_span = 1.0 / rtice_offset`.
 #[inline(always)]
 pub fn foealfa_with_span(temperature: f64, rtwat: f64, rtice_offset: f64, inv_span: f64) -> f64 {
     let rtice = rtwat - rtice_offset;
-    let clamped = clamp_min_nan(clamp_max_nan(temperature, rtwat), rtice);
+    let clamped = clamp_nan(temperature, rtice, rtwat);
     let x = (clamped - rtice) * inv_span;
     clamp_max_nan(x * x, 1.0)
 }
@@ -489,6 +522,20 @@ mod tests {
         assert!(foealfa(nan).is_nan());
         assert!(foealfa_with_tref(nan, RTT).is_nan());
         assert!(foealfa_with_tref(260.0, nan).is_nan());
+        assert!(foealfa_with_span(nan, RTT, 23.0, 1.0 / 23.0).is_nan());
+
+        assert_eq!(clamp_nan(2.5, 0.0, 5.0), 2.5);
+        assert_eq!(clamp_nan(-1.0, 0.0, 5.0), 0.0);
+        assert_eq!(clamp_nan(9.0, 0.0, 5.0), 5.0);
+        assert!(clamp_nan(nan, 0.0, 5.0).is_nan());
+        assert!(clamp_nan(2.5, nan, 5.0).is_nan());
+        assert!(clamp_nan(2.5, 0.0, nan).is_nan());
+        assert_eq!(min_nan(1.0, 2.0), 1.0);
+        assert!(min_nan(nan, 2.0).is_nan());
+        assert!(min_nan(1.0, nan).is_nan());
+        assert_eq!(max_nan(1.0, 2.0), 2.0);
+        assert!(max_nan(nan, 2.0).is_nan());
+        assert!(max_nan(1.0, nan).is_nan());
 
         assert!(saturation_vapor_pressure(nan, false).is_nan());
         assert!(saturation_vapor_pressure(nan, true).is_nan());

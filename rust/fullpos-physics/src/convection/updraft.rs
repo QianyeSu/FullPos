@@ -5,7 +5,9 @@
 use fullpos_core::fast_math::fast_exp_f64;
 use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{
+    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
+};
 
 use super::{
     dispatch_conv, njkt_from_strided, verify_all_lens, verify_len, verify_nlev_min, ColTilePtr,
@@ -258,7 +260,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                 sc.t_u[k + 1] = (cpd * t_en[idx].to_f64() + geom[idx].to_f64() - gh_p1) * inv_cpd;
                 sc.q_u[k + 1] = q_en[idx].to_f64();
                 sc.l_u[k + 1] = 0.0;
-                mfub = (1.0e-6_f64).max(-vervel[idx].to_f64() * inv_g).min(rmflia);
+                mfub = clamp_nan(-vervel[idx].to_f64() * inv_g, 1.0e-6_f64, rmflia);
                 sc.mfu[k + 1] = mfub;
                 sc.mfu_s[k + 1] = mfub * (cpd * sc.t_u[k + 1] + gh_p1);
                 sc.mfu_q[k + 1] = mfub * sc.q_u[k + 1];
@@ -317,17 +319,17 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
             let mut llo1 = false;
 
             if llflag {
-                zdmfde = zdmfde.min(0.75 * sc.mfu[k + 1]);
+                zdmfde = min_nan(zdmfde, 0.75 * sc.mfu[k + 1]);
                 let q_k = q_en[idx].to_f64();
                 let qs_k = q_sen[idx].to_f64();
-                let rh_k = (q_k / qs_k).min(1.0);
+                let rh_k = clamp_max_nan(q_k / qs_k, 1.0);
                 if k as u32 == kcbot {
                     zoentr = -entrorg * (rh_k - entr_rh) * (gh_k - gh_p1) * inv_g;
-                    zoentr = zoentr.min(0.4) * sc.mfu[k + 1];
+                    zoentr = clamp_max_nan(zoentr, 0.4) * sc.mfu[k + 1];
                 }
                 if (k as u32) < kcbot {
                     let zmfmax = (ph_k - ph_m1) * zcons2;
-                    let zxs = (sc.mfu[k + 1] - zmfmax).max(0.0);
+                    let zxs = clamp_min_nan(sc.mfu[k + 1] - zmfmax, 0.0);
                     let pk = p[idx].to_f64();
                     let pk_p1 = p[idx_p1].to_f64();
                     w_mean += sc.kine_u[k + 1] * (pk_p1 - pk);
@@ -339,8 +341,8 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                     }
                     zdmfde *= 1.6 - rh_k;
                     let zmftest = sc.mfu[k + 1] + zdmfen - zdmfde;
-                    let mut zchange = (zmftest - zmfmax).max(0.0);
-                    let zxe = (zchange - zxs).max(0.0);
+                    let mut zchange = clamp_min_nan(zmftest - zmfmax, 0.0);
+                    let zxe = clamp_min_nan(zchange - zxs, 0.0);
                     zdmfen -= zxe;
                     zchange -= zxe;
                     zdmfde += zchange;
@@ -360,12 +362,12 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                 let zmfusk = sc.mfu_s[k + 1] + zseen - zscde;
                 let zmfuqk = sc.mfu_q[k + 1] + zqeen - zqude;
                 let zmfulk = sc.mfu_l[k + 1] + zleen - sc.lude[k];
-                let zfac = 1.0 / rmfcmin.max(sc.mfu[k]);
+                let zfac = 1.0 / clamp_min_nan(sc.mfu[k], rmfcmin);
                 sc.l_u[k] = zmfulk * zfac;
                 sc.q_u[k] = zmfuqk * zfac;
-                sc.t_u[k] = ((zmfusk * zfac - gh_k) * inv_cpd).clamp(100.0, 400.0);
+                sc.t_u[k] = clamp_nan((zmfusk * zfac - gh_k) * inv_cpd, 100.0, 400.0);
                 zqold = sc.q_u[k];
-                sc.l_rain[k] = sc.l_rain[k + 1] * (sc.mfu[k + 1] - zdmfde).max(0.0) * zfac;
+                sc.l_rain[k] = sc.l_rain[k + 1] * clamp_min_nan(sc.mfu[k + 1] - zdmfde, 0.0) * zfac;
                 zluold = sc.l_u[k];
             }
 
@@ -399,13 +401,16 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                 if q_adj != zqold {
                     let t_en_k = t_en[idx].to_f64();
                     let plglac = if ldphylin {
-                        let a_k = (0.545 * ((0.17 * (t_adj - RLPTRC)).tanh() + 1.0)).min(1.0);
-                        let a_kp1 =
-                            (0.545 * ((0.17 * (sc.t_u[k + 1] - RLPTRC)).tanh() + 1.0)).min(1.0);
+                        let a_k =
+                            clamp_max_nan(0.545 * ((0.17 * (t_adj - RLPTRC)).tanh() + 1.0), 1.0);
+                        let a_kp1 = clamp_max_nan(
+                            0.545 * ((0.17 * (sc.t_u[k + 1] - RLPTRC)).tanh() + 1.0),
+                            1.0,
+                        );
                         let zfac = 0.545 * ((0.17 * (t_en_k - RLPTRC)).tanh() + 1.0);
                         let freeze_mask = if t_ref >= t_en_k { 1.0 } else { 0.0 };
                         sc.l_u[k] * ((1.0 - a_k) - (1.0 - a_kp1))
-                            + zfac * sc.dmfup[k + 1] / rmfcmin.max(sc.mfu[k + 1])
+                            + zfac * sc.dmfup[k + 1] / clamp_min_nan(sc.mfu[k + 1], rmfcmin)
                                 * freeze_mask
                                 * zglac
                     } else {
@@ -419,7 +424,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                         };
                         let zfac = foealfcu_with_span(t_en_k, t_ref, rticecu_off, inv_rticecu);
                         let freeze_mask = if t_ref >= t_en_k { 1.0 } else { 0.0 };
-                        g_term += zfac * sc.dmfup[k + 1] / rmfcmin.max(sc.mfu[k + 1])
+                        g_term += zfac * sc.dmfup[k + 1] / clamp_min_nan(sc.mfu[k + 1], rmfcmin)
                             * freeze_mask
                             * zglac;
                         g_term
@@ -456,36 +461,47 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                             / (sc.t_enh[k] * (1.0 + retv * sc.q_enh[k]));
                         let zdkbuo = (gh_k - gh_p1) * zfacbuo * zbuoc;
                         let dm_term = if zdmfen > 0.0 { zdmfen } else { zdmfde };
-                        let zdken =
-                            ((1.0 + z_cwdrag) * dm_term / rmfcmin.max(sc.mfu[k + 1])).min(1.0);
+                        let zdken = clamp_max_nan(
+                            (1.0 + z_cwdrag) * dm_term / clamp_min_nan(sc.mfu[k + 1], rmfcmin),
+                            1.0,
+                        );
                         if ldtdkmf {
                             sc.kine_u[k] =
                                 (sc.kine_u[k + 1] * (1.0 - zdken) + zdkbuo) / (1.0 + zdken);
                             zbuoc = sc.zbuo[k];
                         } else {
-                            sc.kine_u[k] = (-1.0e3_f64)
-                                .max((sc.kine_u[k + 1] * (1.0 - zdken) + zdkbuo) / (1.0 + zdken));
+                            sc.kine_u[k] = clamp_min_nan(
+                                (sc.kine_u[k + 1] * (1.0 - zdken) + zdkbuo) / (1.0 + zdken),
+                                -1.0e3_f64,
+                            );
                         }
                         if zbuoc < 0.0 {
-                            let zkedke =
-                                (sc.kine_u[k] / (1.0e-3_f64).max(sc.kine_u[k + 1])).clamp(0.0, 1.0);
-                            let zocudet = 1.6 - (q_en[idx].to_f64() / q_sen[idx].to_f64()).min(1.0);
+                            let zkedke = clamp_nan(
+                                sc.kine_u[k] / clamp_min_nan(sc.kine_u[k + 1], 1.0e-3_f64),
+                                0.0,
+                                1.0,
+                            );
+                            let zocudet =
+                                1.6 - clamp_max_nan(q_en[idx].to_f64() / q_sen[idx].to_f64(), 1.0);
                             let zmfun = zocudet * zkedke.sqrt();
-                            zdmfde = zdmfde.max(sc.mfu[k + 1] * (1.0 - zmfun));
+                            zdmfde = max_nan(zdmfde, sc.mfu[k + 1] * (1.0 - zmfun));
                             sc.lude[k] = sc.l_u[k + 1] * zdmfde;
                             sc.mfu[k] = sc.mfu[k + 1] + zdmfen - zdmfde;
                         }
                         if sc.zbuo[k] > -0.2 {
                             let ikb = kcbot as usize;
-                            let rh_m1 = (q_en[idx_m1].to_f64() / q_sen[idx_m1].to_f64()).min(1.0);
-                            let qs_rat =
-                                (q_sen[idx].to_f64() / q_sen[ikb * ncol + j].to_f64()).min(1.0);
+                            let rh_m1 =
+                                clamp_max_nan(q_en[idx_m1].to_f64() / q_sen[idx_m1].to_f64(), 1.0);
+                            let qs_rat = clamp_max_nan(
+                                q_sen[idx].to_f64() / q_sen[ikb * ncol + j].to_f64(),
+                                1.0,
+                            );
                             zoentr = entrorg
                                 * (0.3 - (rh_m1 - entr_rh))
                                 * (gh_m1 - gh_k)
                                 * inv_g
                                 * qs_rat.powi(3);
-                            zoentr = zoentr.min(0.4) * sc.mfu[k];
+                            zoentr = clamp_max_nan(zoentr, 0.4) * sc.mfu[k];
                         } else {
                             zoentr = 0.0;
                         }
@@ -530,7 +546,10 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
             // Precipitation conversion & fallout
             if llo1 {
                 if sc.l_u[k] > zdnoprc {
-                    let zwu = (15.0_f64).min((2.0 * (0.5_f64).max(sc.kine_u[k + 1])).sqrt());
+                    let zwu = clamp_max_nan(
+                        (2.0 * clamp_min_nan(sc.kine_u[k + 1], 0.5_f64)).sqrt(),
+                        15.0_f64,
+                    );
                     let a_tu = foealfcu_with_span(sc.t_u[k], t_ref, rticecu_off, inv_rticecu);
                     let zzco = if ldtdkmf {
                         1.3 * a_tu + (1.0 - a_tu)
@@ -538,7 +557,8 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                         1.0 + 0.3 * a_tu
                     };
                     let zprcon = zprcdgw / (0.75 * zwu) * zzco;
-                    let zdt = (rtbercu - rticecu).min((rtbercu - sc.t_u[k]).max(0.0));
+                    let zdt =
+                        clamp_max_nan(clamp_min_nan(rtbercu - sc.t_u[k], 0.0), rtbercu - rticecu);
                     let zcbf = 1.0 + z_cprc2 * zdt.sqrt();
                     let zzco = zprcon * zcbf;
                     let zlcrit = zdnoprc / zcbf;
@@ -547,10 +567,11 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                     let r_lu = sc.l_u[k] / zlcrit;
                     let zd = zzco * (1.0 - fast_exp_f64(-(r_lu * r_lu))) * zdfi;
                     let zint = fast_exp_f64(-zd);
-                    let zlnew = (zluold * zint + zc / zd * (1.0 - zint))
-                        .clamp(0.0, sc.l_u[k])
-                        .min(z_cldmax);
-                    zprecip = (zluold + zc - zlnew).max(0.0);
+                    let zlnew = clamp_max_nan(
+                        clamp_nan(zluold * zint + zc / zd * (1.0 - zint), 0.0, sc.l_u[k]),
+                        z_cldmax,
+                    );
+                    zprecip = clamp_min_nan(zluold + zc - zlnew, 0.0);
                     sc.dmfup[k] = zprecip * sc.mfu[k];
                     sc.l_rain[k] += zprecip;
                     sc.l_u[k] = zlnew;
@@ -560,7 +581,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                     let zvw = 21.18 * sc.l_rain[k].powf(0.2);
                     let zvi = z_cwifrac * zvw;
                     let zalfaw = if ldphylin {
-                        (0.545 * ((0.17 * (sc.t_u[k] - RLPTRC)).tanh() + 1.0)).min(1.0)
+                        clamp_max_nan(0.545 * ((0.17 * (sc.t_u[k] - RLPTRC)).tanh() + 1.0), 1.0)
                     } else if lscvflag {
                         1.0
                     } else {
@@ -569,10 +590,14 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                     let zvv = zalfaw * zvw + (1.0 - zalfaw) * zvi;
                     let zrold = sc.l_rain[k] - zprecip;
                     let zc = zprecip;
-                    let zwu = (15.0_f64).min((2.0 * (0.1_f64).max(sc.kine_u[k])).sqrt());
+                    let zwu = clamp_max_nan(
+                        (2.0 * clamp_min_nan(sc.kine_u[k], 0.1_f64)).sqrt(),
+                        15.0_f64,
+                    );
                     let zd = zvv / zwu;
                     let zint = fast_exp_f64(-zd);
-                    sc.l_rain[k] = (zrold * zint + zc / zd * (1.0 - zint)).clamp(0.0, sc.l_rain[k]);
+                    sc.l_rain[k] =
+                        clamp_nan(zrold * zint + zc / zd * (1.0 - zint), 0.0, sc.l_rain[k]);
                 }
             }
 
@@ -595,7 +620,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
         };
     }
     if ldcum {
-        w_mean = (2.0 * (1.0e-2_f64).max(w_mean / (1.0_f64).max(zdpmean))).sqrt();
+        w_mean = (2.0 * clamp_min_nan(w_mean / clamp_min_nan(zdpmean, 1.0_f64), 1.0e-2_f64)).sqrt();
     }
 
     AscentColSummary {
@@ -937,8 +962,8 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
                     let qu_b = q_u[ib_idx].to_f64();
                     let lu_b = l_u[ib_idx].to_f64();
                     let qu_t = q_u[it_idx].to_f64();
-                    let zdmfq = mfu[ib_idx].to_f64() * (qu_b + lu_b - qu_t).max(qu_b * 0.05);
-                    let flux = zdmfq.max(rain[j].to_f64());
+                    let zdmfq = mfu[ib_idx].to_f64() * max_nan(qu_b + lu_b - qu_t, qu_b * 0.05);
+                    let flux = max_nan(zdmfq, rain[j].to_f64());
 
                     if run_accum {
                         let kb_new = kbasec_in.map_or(0_u32, |s| s[j]).max(ikb_u);

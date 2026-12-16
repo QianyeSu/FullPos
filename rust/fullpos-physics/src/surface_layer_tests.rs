@@ -1171,3 +1171,64 @@ fn surface_layer_sea_ice_and_ocean_skin_legacy_constants_work() {
     );
     assert!(stokes_nan.delta_warm.is_nan() && stokes_nan.t_skin.is_nan());
 }
+
+#[test]
+fn surface_layer_nan_propagation() {
+    let nan = f64::NAN;
+
+    assert!(sea_ice_roughness_point(nan, 1.0e-4).is_nan());
+    assert!(sea_ice_roughness_point(0.5, nan).is_nan());
+
+    let mo_flux = monin_obukhov_from_fluxes_point(
+        nan,
+        -100.0,
+        -0.05,
+        0.01,
+        295.0,
+        101325.0,
+        10.0,
+        0.018,
+        &MoninObukhovFluxConfig::default(),
+        None,
+    );
+    assert!(mo_flux.w_star.is_nan());
+    assert!(mo_flux.u_star.is_nan());
+
+    let prof_cfg = MoninObukhovProfileConfig::default();
+    let t_air = 292.0;
+    let ps = 101325.0;
+    let geomlev = 30.0 * DefaultThermo.g();
+    let cptgz = DefaultThermo.cp_dry() * t_air + geomlev;
+    let cpts = DefaultThermo.cp_dry() * 295.0;
+    let prof_nan = vexcs_point(
+        6.0, 2.0, t_air, 0.012, ps, geomlev, cptgz, cpts, 0.018, 0.001, 0.0005, 0.0005, nan, 0.0,
+        0.0, None, &prof_cfg, None,
+    );
+    assert!(prof_nan.w_star.is_nan());
+
+    let spp_nan = sppcfl_point(
+        5.0,
+        2.0,
+        0.008,
+        geomlev,
+        cpts,
+        cptgz,
+        ps,
+        0.02,
+        nan,
+        0.02,
+        0.002,
+        0.002,
+        nan,
+        0.0045,
+        10.0,
+        5.385_164_8,
+        0.0,
+        0.0,
+        true,
+        None,
+    );
+    assert!(spp_nan.t2m.is_nan());
+    assert!(spp_nan.d2m.is_nan());
+    assert!(spp_nan.u10.is_nan());
+}

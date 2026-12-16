@@ -938,3 +938,113 @@ fn cloud_fog_new_constants_validation_and_sensitivity() {
     assert_eq!(rc_custom.ifsrad_k_liq, 2.0);
     assert_eq!(rc_custom.ifsrad_k_snow, 0.6);
 }
+
+#[test]
+fn clouds_fog_nan_propagation() {
+    let nan = f64::NAN;
+
+    // 1. All 4 cloud overlap schemes must propagate NaN cloud fraction.
+    let p_half = [10000.0, 30000.0, 70000.0, 100000.0];
+    let p_mid = [20000.0, 50000.0, 85000.0];
+    let t_cc = [230.0, 260.0, 285.0];
+    let cc_nan = [0.2, nan, 0.3];
+    for scheme in [
+        CloudOverlapScheme::MaximumRandom,
+        CloudOverlapScheme::Maximum,
+        CloudOverlapScheme::Random,
+        CloudOverlapScheme::GeneralizedExponential,
+    ] {
+        let out = diagnose_cloud_cover_batch_with_constants(
+            &p_half,
+            &cc_nan,
+            3,
+            1,
+            scheme,
+            DecorrLatMode::Constant,
+            Some(&p_mid),
+            Some(&t_cc),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(out.tcc[0].is_nan(), "{scheme:?} swallowed NaN in tcc");
+    }
+
+    // Overcast layer immediately followed by NaN must still propagate NaN.
+    for scheme in [
+        CloudOverlapScheme::MaximumRandom,
+        CloudOverlapScheme::GeneralizedExponential,
+    ] {
+        let out_ov = diagnose_cloud_cover_batch_with_constants(
+            &[10000.0, 50000.0, 100000.0],
+            &[1.0, nan],
+            2,
+            1,
+            scheme,
+            DecorrLatMode::Constant,
+            Some(&[25000.0, 75000.0]),
+            Some(&[230.0, 275.0]),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out_ov.tcc[0].is_nan(),
+            "{scheme:?} overcast->NaN swallowed NaN"
+        );
+    }
+
+    // 2. Cloud base accumulator with convective_base = NaN must yield NaN cbase_m.
+    let mut cb = StreamingCloudBaseAccumulator::<f64>::new(3, 1, None, None)
+        .unwrap()
+        .with_convective_base(&[nan])
+        .unwrap();
+    cb.feed_chunk(
+        &[70000.0, 85000.0, 99000.0],
+        &[270.0, 282.0, 290.0],
+        &[0.002, 0.006, 0.010],
+        &[0.0, 1e-4, 0.0],
+        &[0.0, 0.0, 0.0],
+        &[0.0, 0.5, 0.0],
+        &[3000.0 * RG, 1500.0 * RG, 100.0 * RG],
+        0,
+        3,
+    )
+    .unwrap();
+    assert!(cb.finalize().unwrap().cbase_m[0].is_nan());
+
+    // 3. Sea-fog LWP with ql = NaN propagates NaN to lwp_kg_m2.
+    let fog = diagnose_sea_fog_batch_with_constants(
+        &[280.0, 281.0, 282.0],
+        &[0.006, 0.0065, 0.007],
+        &[97000.0, 99000.0, 101000.0],
+        &[300.0 * RG, 120.0 * RG, 10.0 * RG],
+        &[0.0, nan, 1e-4],
+        &[0.0, 0.0, 0.0],
+        &[0.0, 0.0, 0.0],
+        &[0.0, 0.0, 0.0],
+        &[0.0, 0.8, 0.8],
+        3,
+        1,
+        None,
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(fog.fog_lwp_kg_m2[0].is_nan());
+
+    // 4. Icing index NaN propagation for T and RH.
+    let icing =
+        diagnose_icing_batch_with_constants(&[nan, 268.15, 268.15], &[0.9, nan, 0.9], false, None)
+            .unwrap();
+    assert!(icing[0].is_nan());
+    assert!(icing[1].is_nan());
+    assert!(icing[2] > 0.0);
+}

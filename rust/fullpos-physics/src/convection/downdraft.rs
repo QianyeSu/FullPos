@@ -12,7 +12,9 @@ use fullpos_core::thermo::foealfa_with_tref;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{
+    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, FullposError, FullposFloat, Result,
+};
 
 use super::{
     njkt_from_half_pressure, verify_all_lens, verify_len, verify_nlev_min, ColTilePtr,
@@ -83,11 +85,11 @@ fn cuadjtqs_updraft_point(p: f64, t: f64, q: f64, tc: CustomThermo) -> (f64, f64
 
     let d1 = t - r4es;
     let zfoeew1 = r2es * fast_exp_f64(r3es * (t - t_ref) / d1);
-    let zqsat1_raw = (zqp * zfoeew1).min(ZQMAX);
+    let zqsat1_raw = clamp_max_nan(zqp * zfoeew1, ZQMAX);
     let zcor1 = 1.0 / (1.0 - retv * zqsat1_raw);
     let zqsat1 = zqsat1_raw * zcor1;
     let z2s1 = r5alcp / (d1 * d1);
-    let zcond = ((q - zqsat1) / (1.0 + zqsat1 * zcor1 * z2s1)).max(0.0);
+    let zcond = clamp_min_nan((q - zqsat1) / (1.0 + zqsat1 * zcor1 * z2s1), 0.0);
 
     let t1 = t + aldcp * zcond;
     let q1 = q - zcond;
@@ -97,7 +99,7 @@ fn cuadjtqs_updraft_point(p: f64, t: f64, q: f64, tc: CustomThermo) -> (f64, f64
 
     let d2 = t1 - r4es;
     let zfoeew2 = r2es * fast_exp_f64(r3es * (t1 - t_ref) / d2);
-    let zqsat2_raw = (zqp * zfoeew2).min(ZQMAX);
+    let zqsat2_raw = clamp_max_nan(zqp * zfoeew2, ZQMAX);
     let zcor2 = 1.0 / (1.0 - retv * zqsat2_raw);
     let zqsat2 = zqsat2_raw * zcor2;
     let z2s2 = r5alcp / (d2 * d2);
@@ -223,7 +225,7 @@ fn cudlfsn_col(
     for k in 2..(nlev - 2) {
         let t_k = sc.t_en[k];
         let zoelhm = if ldphylin {
-            let zoealfa = (0.545 * ((0.17 * (t_k - rlptrc)).tanh() + 1.0)).min(1.0);
+            let zoealfa = clamp_max_nan(0.545 * ((0.17 * (t_k - rlptrc)).tanh() + 1.0), 1.0);
             zoealfa * lv + (1.0 - zoealfa) * ls
         } else {
             let zoealfa = foealfcu_with_span(t_k, t_ref, rcc.rticecu_offset, rcc.inv_rticecu_span);
@@ -567,9 +569,12 @@ fn cuddrafn_col(
             let zdz = -dgeoh * inv_g;
             let zzentr = zoentr * zdz * sc.mfd[k - 1];
             zdmfen += zzentr;
-            zdmfen = zdmfen.max(cc.dd_max_entr_frac * sc.mfd[k - 1]);
-            zdmfen = zdmfen.max(-cc.dd_max_mf_up_frac * sc.mfu[k] - (sc.mfd[k - 1] - zdmfde));
-            zdmfen = zdmfen.min(0.0);
+            zdmfen = max_nan(zdmfen, cc.dd_max_entr_frac * sc.mfd[k - 1]);
+            zdmfen = max_nan(
+                zdmfen,
+                -cc.dd_max_mf_up_frac * sc.mfu[k] - (sc.mfd[k - 1] - zdmfde),
+            );
+            zdmfen = clamp_max_nan(zdmfen, 0.0);
             sc.dmf_de[k] = zdmfen - zdmfde;
         }
 
@@ -580,10 +585,13 @@ fn cuddrafn_col(
         let zqdde = sc.q_d[k - 1] * zdmfde;
         let zmfdsk = sc.mfd_s[k - 1] + zseen - zsdde;
         let zmfdqk = sc.mfd_q[k - 1] + zqeen - zqdde;
-        let inv_mfd_safe = 1.0 / (-cc.rmfcmin).min(sc.mfd[k]);
+        let inv_mfd_safe = 1.0 / clamp_max_nan(sc.mfd[k], -cc.rmfcmin);
         sc.q_d[k] = zmfdqk * inv_mfd_safe;
-        sc.t_d[k] =
-            ((zmfdsk * inv_mfd_safe - sc.geom_h[k]) * inv_cpd).clamp(cc.dd_t_min_k, cc.dd_t_max_k);
+        sc.t_d[k] = clamp_nan(
+            (zmfdsk * inv_mfd_safe - sc.geom_h[k]) * inv_cpd,
+            cc.dd_t_min_k,
+            cc.dd_t_max_k,
+        );
         let zcond_pre = sc.q_d[k];
 
         let (t_adj, q_adj) = cuadjtq_conv_point(
@@ -620,7 +628,7 @@ fn cuddrafn_col(
         // Organized entrainment for next level
         let mut zbuoyz = zbuo / sc.t_enh[k];
         let zbuoyv = zbuoyz;
-        zbuoyz = zbuoyz.min(0.0);
+        zbuoyz = clamp_max_nan(zbuoyz, 0.0);
         let zdz = -(sc.geom[k - 1] - sc.geom[k]);
         zbuoy += zbuoyz * zdz;
         zoentr = g * zbuoyz * 0.5 / (1.0 + zbuoy);
@@ -629,8 +637,14 @@ fn cuddrafn_col(
         sc.mfd_de_rate[k] = -zdmfde;
         let zdkbuo = zdz * zbuoyv * zfacbuo;
         let dm_term = if zdmfen < 0.0 { zdmfen } else { zdmfde };
-        let zdken = ((1.0 + z_cwdrag) * dm_term / (-cc.rmfcmin).min(sc.mfd[k - 1])).min(1.0);
-        sc.kine_d[k] = ((sc.kine_d[k - 1] * (1.0 - zdken) + zdkbuo) / (1.0 + zdken)).max(0.0);
+        let zdken = clamp_max_nan(
+            (1.0 + z_cwdrag) * dm_term / clamp_max_nan(sc.mfd[k - 1], -cc.rmfcmin),
+            1.0,
+        );
+        sc.kine_d[k] = clamp_min_nan(
+            (sc.kine_d[k - 1] * (1.0 - zdken) + zdkbuo) / (1.0 + zdken),
+            0.0,
+        );
     }
 
     prfl
@@ -947,14 +961,14 @@ fn cupdra_col(
             if ldmixs && kindex == nlev - 2 && sc.l_u[k + 1] > 0.0 {
                 zeps *= cc.entstpc3;
             }
-            zmix = (0.5 * rplrg * zdz * zeps).min(1.0);
+            zmix = clamp_max_nan(0.5 * rplrg * zdz * zeps, 1.0);
             let zdmix = 1.0 / (1.0 + zmix);
             sc.q_u[k] = (sc.q_u[k + 1] * (1.0 - zmix) + 2.0 * zqf * zmix) * zdmix;
             sc.s_uh[k] = (sc.s_uh[k + 1] * (1.0 - zmix) + 2.0 * zsf * zmix) * zdmix;
         } else {
-            let qs_ratio = (sc.q_sen[k] / sc.q_sen[nlev - 1]).min(1.0);
+            let qs_ratio = clamp_max_nan(sc.q_sen[k] / sc.q_sen[nlev - 1], 1.0);
             let zeps = cc.cupdra_entr_org_factor * cc.entrorg * qs_ratio.powi(3);
-            zmix = (zdz * zeps).min(1.0);
+            zmix = clamp_max_nan(zdz * zeps, 1.0);
             sc.q_u[k] = sc.q_u[k + 1] * (1.0 - zmix) + zqf * zmix;
             sc.s_uh[k] = sc.s_uh[k + 1] * (1.0 - zmix) + zsf * zmix;
         }
@@ -980,14 +994,14 @@ fn cupdra_col(
         sc.t_u[k] = t_adj;
         sc.q_u[k] = q_adj;
 
-        let zcond = (zqold - q_adj).max(0.0);
-        let zlmax = (sc.l_u[k + 1] + zcond).max(0.0);
+        let zcond = clamp_min_nan(zqold - q_adj, 0.0);
+        let zlmax = clamp_min_nan(sc.l_u[k + 1] + zcond, 0.0);
         let zlnew = if k_jkstart == nlev - 2 {
-            zlmax.min(cc.cupdra_cldmax)
+            clamp_max_nan(zlmax, cc.cupdra_cldmax)
         } else {
             cc.cupdra_precip_frac * zlmax
         };
-        sc.q_prcv[k] = (zlmax - zlnew).max(0.0);
+        sc.q_prcv[k] = clamp_min_nan(zlmax - zlnew, 0.0);
         sc.l_u[k] = zlnew;
 
         let a_k = foealfcu_with_span(t_adj, t_ref, rcc.rticecu_offset, rcc.inv_rticecu_span);
@@ -1004,9 +1018,7 @@ fn cupdra_col(
         let ztvenh = (1.0 + retv * sc.q_enh[k]) * (sc.s_enh[k] - sc.geom_h[k]) * inv_cpd;
         sc.buo_h[k] = (ztvuh - ztvenh) * g / ztvenh;
         let zbuof = 0.5 * (sc.buo_h[k] + sc.buo_h[k + 1]);
-        if zbuof > 0.0 {
-            cape += zbuof * zdz;
-        }
+        cape += clamp_min_nan(zbuof, 0.0) * zdz;
 
         let zdmix2 = 1.0 / (1.0 + 2.0 * zbw * zmix);
         sc.wu2_h[k] =
@@ -1018,7 +1030,7 @@ fn cupdra_col(
             let zalfaw = foealfa_with_tref(t_ik, t_ref);
             let z1dph = 1.0 / sc.p_h[ik];
             let zesdp = foeewm_with_tc(t_ik, tc) * z1dph;
-            let mut zqsu = zesdp.min(0.5);
+            let mut zqsu = clamp_max_nan(zesdp, 0.5);
             let zcor_q = 1.0 / (1.0 - retv * zqsu);
             zqsu *= zcor_q;
             let zdq = sc.q_u[ik] - zqsu;
@@ -1717,5 +1729,94 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn downdraft_and_simplified_updraft_nan_propagation() {
+        let nlev = 12;
+        let ncol = 1;
+        let prof = build_convective_profile(nlev, ncol);
+        let lfs = diagnose_convective_lfs_batch(
+            &prof.t_enh,
+            &prof.q_enh,
+            &prof.t_en,
+            &prof.q_sen,
+            &prof.geom,
+            &prof.geom_h,
+            &prof.p_h,
+            &prof.t_u,
+            &prof.q_u,
+            &[0.20],
+            &[5.0e-3],
+            &[10_u32],
+            &[2_u32],
+            &[1_u8],
+            &[true],
+            false,
+            nlev,
+            ncol,
+            None,
+        )
+        .unwrap();
+        assert!(lfs.lddraf[0]);
+
+        let mut t_d_nan = lfs.t_d.clone();
+        // LFS initiates at k <= 2 or above; ensure the active LFS level carries NaN downdraft T.
+        let kt = lfs.kdtop[0] as usize;
+        t_d_nan[kt * ncol] = f64::NAN;
+        let dd = diagnose_convective_downdraft_batch(
+            &prof.t_enh,
+            &prof.q_enh,
+            &prof.geom,
+            &prof.geom_h,
+            &prof.p_h,
+            &t_d_nan,
+            &lfs.q_d,
+            &prof.mfu,
+            &lfs.mfd,
+            &lfs.mfd_s,
+            &lfs.mfd_q,
+            &lfs.prfl,
+            &lfs.lddraf,
+            Some(&lfs.dmf_dp),
+            None,
+            false,
+            nlev,
+            ncol,
+            None,
+        )
+        .unwrap();
+        assert!(dd.t_d[(kt + 1) * ncol].is_nan());
+        assert!(dd.kine_d[(kt + 1) * ncol].is_nan());
+
+        let mut q_enh_nan = prof.q_enh.clone();
+        q_enh_nan[(nlev - 2) * ncol] = f64::NAN;
+        let up = diagnose_simplified_updraft_batch(
+            &prof.t_enh,
+            &q_enh_nan,
+            &prof.geom_h,
+            &prof.p_h,
+            &prof.geom,
+            &prof.s_enh,
+            &prof.t_en,
+            &prof.q_enh,
+            &prof.q_sen,
+            &prof.t_u,
+            &prof.q_u,
+            &vec![1.0e-4; nlev * ncol],
+            &vec![1_u8; nlev],
+            &[true],
+            SimplifiedUpdraftOptions {
+                k_jkstart: Some(nlev - 2),
+                ldmixs: true,
+                ..Default::default()
+            },
+            nlev,
+            ncol,
+            None,
+        )
+        .unwrap();
+        assert!(up.q_u[(nlev - 2) * ncol].is_nan());
+        assert!(up.cape[0].is_nan());
     }
 }

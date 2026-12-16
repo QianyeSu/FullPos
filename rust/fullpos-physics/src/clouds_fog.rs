@@ -28,7 +28,9 @@ use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{
+    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
+};
 
 use crate::aerosol::AerosolExtinctionModel;
 use crate::moist_thermo::{
@@ -652,6 +654,8 @@ fn verify_opt_len<T>(items: &[(&str, Option<&[T]>)], expected: usize) -> Result<
 fn pow_pos_fast(x: f64, exp: f64) -> f64 {
     if x > 0.0 {
         fast_exp_f64(exp * fast_ln_f64(x))
+    } else if x.is_nan() || exp.is_nan() {
+        f64::NAN
     } else {
         0.0
     }
@@ -882,7 +886,10 @@ fn eval_decorr_len_km<CF: CloudFogConstSource>(lat_rad: f64, mode: DecorrLatMode
         DecorrLatMode::Constant => cf.rdecorr_cf_km(),
         DecorrLatMode::LinearLat => {
             let abs_lat_deg = (lat_rad * (180.0 / PI)).abs();
-            (cf.decolat1_intercept_km() - cf.decolat1_slope_km_deg() * abs_lat_deg).max(1.0e-6)
+            clamp_min_nan(
+                cf.decolat1_intercept_km() - cf.decolat1_slope_km_deg() * abs_lat_deg,
+                1.0e-6,
+            )
         }
         DecorrLatMode::CosineSqLat => {
             let c = lat_rad.cos();
@@ -916,11 +923,13 @@ fn apply_band_mul(
 fn update_exp_ran_band(one_minus: &mut f64, started: bool, prev_cc: f64, curr_cc: f64, alpha: f64) {
     if !started {
         *one_minus = 1.0 - curr_cc;
+    } else if curr_cc.is_nan() || prev_cc.is_nan() {
+        *one_minus = f64::NAN;
     } else if prev_cc >= MAX_CLOUD_FRAC {
         *one_minus = 0.0;
     } else {
-        let pair_cc =
-            alpha * prev_cc.max(curr_cc) + (1.0 - alpha) * (prev_cc + curr_cc - prev_cc * curr_cc);
+        let pair_cc = alpha * max_nan(prev_cc, curr_cc)
+            + (1.0 - alpha) * (prev_cc + curr_cc - prev_cc * curr_cc);
         *one_minus *= (1.0 - pair_cc) / (1.0 - prev_cc);
     }
 }
@@ -975,14 +984,15 @@ fn feed_cloud_cover_scheme<
 
                 if SCHEME == 0 {
                     if k_glob == 0 {
-                        let c0 = cc_raw.clamp(repclc, 1.0 - repclc);
+                        let c0 = clamp_nan(cc_raw, repclc, 1.0 - repclc);
                         c.one_minus_t = 1.0 - c0;
                         c.one_minus_h = 1.0 - c0;
                         c.one_minus_m = 1.0;
                         c.one_minus_l = 1.0;
-                    } else if c.prev_cc < one_minus_repsec {
-                        let factor =
-                            (1.0 - cc_raw.max(c.prev_cc)) / (1.0 - c.prev_cc.min(one_minus_repsec));
+                    } else if cc_raw.is_nan() || c.prev_cc.is_nan() || c.prev_cc < one_minus_repsec
+                    {
+                        let factor = (1.0 - max_nan(cc_raw, c.prev_cc))
+                            / (1.0 - clamp_max_nan(c.prev_cc, one_minus_repsec));
                         apply_band_mul(
                             &mut c.one_minus_t,
                             &mut c.one_minus_h,
@@ -997,10 +1007,10 @@ fn feed_cloud_cover_scheme<
                     }
                     c.prev_cc = cc_raw;
                 } else if SCHEME == 1 {
-                    let cc_c = cc_raw.clamp(0.0, 1.0);
-                    c.max_t = c.max_t.max(cc_c);
+                    let cc_c = clamp_nan(cc_raw, 0.0, 1.0);
+                    c.max_t = max_nan(c.max_t, cc_c);
                     if k_glob == 0 {
-                        c.max_h = c.max_h.max(cc_c);
+                        c.max_h = max_nan(c.max_h, cc_c);
                     } else {
                         let zzeta = ph_top / c.p_sfc;
                         let dst = if zzeta < retahb {
@@ -1010,7 +1020,7 @@ fn feed_cloud_cover_scheme<
                         } else {
                             &mut c.max_l
                         };
-                        *dst = (*dst).max(cc_c);
+                        *dst = max_nan(*dst, cc_c);
                     }
                 } else if SCHEME == 2 {
                     apply_band_mul(
@@ -1022,10 +1032,10 @@ fn feed_cloud_cover_scheme<
                         ph_top / c.p_sfc,
                         retahb,
                         retamb,
-                        1.0 - cc_raw.clamp(0.0, 1.0),
+                        1.0 - clamp_nan(cc_raw, 0.0, 1.0),
                     );
                 } else {
-                    let cc_clamped = cc_raw.clamp(0.0, 1.0);
+                    let cc_clamped = clamp_nan(cc_raw, 0.0, 1.0);
                     let pm_k = p_mid.map_or(ph_top, |s| s[idx].to_f64());
                     let t_k = t.map_or(tc.t_ref(), |s| s[idx].to_f64());
                     if k_glob == 0 {
@@ -1037,8 +1047,8 @@ fn feed_cloud_cover_scheme<
                         let dz_km = zrog_km
                             * 0.5
                             * (c.prev_t + t_k)
-                            * fast_ln_f64((pm_k / c.prev_p_mid).max(1.0e-12));
-                        let alpha = fast_exp_f64(-dz_km.max(0.0) / c.decorr_cf_km);
+                            * fast_ln_f64(clamp_min_nan(pm_k / c.prev_p_mid, 1.0e-12));
+                        let alpha = fast_exp_f64(-clamp_min_nan(dz_km, 0.0) / c.decorr_cf_km);
                         let prev_c = c.prev_cc;
                         update_exp_ran_band(&mut c.one_minus_t, true, prev_c, cc_clamped, alpha);
                         let zzeta = ph_top / c.p_sfc;
@@ -1287,10 +1297,10 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingCloudCoverAccumulator<T>
                 (c.max_t, c.max_h, c.max_m, c.max_l)
             } else {
                 (
-                    (1.0 - c.one_minus_t).clamp(0.0, 1.0),
-                    (1.0 - c.one_minus_h).clamp(0.0, 1.0),
-                    (1.0 - c.one_minus_m).clamp(0.0, 1.0),
-                    (1.0 - c.one_minus_l).clamp(0.0, 1.0),
+                    clamp_nan(1.0 - c.one_minus_t, 0.0, 1.0),
+                    clamp_nan(1.0 - c.one_minus_h, 0.0, 1.0),
+                    clamp_nan(1.0 - c.one_minus_m, 0.0, 1.0),
+                    clamp_nan(1.0 - c.one_minus_l, 0.0, 1.0),
                 )
             };
             tcc.push(T::from_f64(vt));
@@ -1393,12 +1403,12 @@ fn eval_diag_clouds_twetb_c<C: ThermoConstSource, CF: CloudFogConstSource>(
     let ew = if t >= t_ref {
         saturation_vapor_pressure_scaled(t, t_ref, r2es, true)
     } else {
-        let t_safe = t.max(R4IES + 1.0);
+        let t_safe = clamp_min_nan(t, R4IES + 1.0);
         r2es * fast_exp_f64(R3IES * (t_safe - t_ref) / (t_safe - R4IES))
     };
-    let zqs0 = (ew / p).min(0.5);
+    let zqs0 = clamp_max_nan(ew / p, 0.5);
     let zqsice = zqs0 / (1.0 - tc.retv() * zqs0);
-    let zsubsat = (zqsice - q).max(0.0);
+    let zsubsat = clamp_min_nan(zqsice - q, 0.0);
     t - zsubsat * (cf.ztw1() + cf.ztw2() * (p - cf.ztw3()) - cf.ztw4() * (t - cf.ztw5())) - t_ref
 }
 
@@ -1411,7 +1421,7 @@ fn interp_crossing_height(
     geom_curr: f64,
     inv_g: f64,
 ) -> f64 {
-    let denom = (val_curr - val_below).min(-1.0e-8);
+    let denom = clamp_max_nan(val_curr - val_below, -1.0e-8);
     let zdz = (thresh - val_below) * (geom_curr - geom_below) / denom;
     (geom_below + zdz) * inv_g
 }
@@ -1702,8 +1712,10 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingCloudBaseAccumulator<T> 
             let mut cbase = c.z_bases;
             if let Some(conv) = self.cbase_conv_m.as_ref() {
                 let zbasec = conv[j];
-                if zbasec < rbase0_m && c.z_bases < rbase0_m {
-                    cbase = zbasec.min(c.z_bases);
+                if zbasec.is_nan() || c.z_bases.is_nan() {
+                    cbase = f64::NAN;
+                } else if zbasec < rbase0_m && c.z_bases < rbase0_m {
+                    cbase = min_nan(zbasec, c.z_bases);
                 }
             }
             out.cbase_m.push(T::from_f64(cbase));
@@ -1925,10 +1937,10 @@ fn eval_radvis_point<C: ThermoConstSource, F: CloudFogConstSource>(
     let zrayext = cf.zrayext();
     let rho = p / (tc.rd() * t);
     let scale = rho * 1000.0;
-    let zqlwc = (ql * scale).max(0.0);
-    let zqiwc = (qi * scale).max(0.0);
-    let zqrwc = (qr * scale).max(0.0);
-    let zqswc = (qs * scale).max(0.0);
+    let zqlwc = clamp_min_nan(ql * scale, 0.0);
+    let zqiwc = clamp_min_nan(qi * scale, 0.0);
+    let zqrwc = clamp_min_nan(qr * scale, 0.0);
+    let zqswc = clamp_min_nan(qs * scale, 0.0);
 
     let (ext_liq, ext_ice, ext_snow, ext_rain) = match algorithm {
         VisibilityAlgorithm::ObsFit => (
@@ -2291,7 +2303,7 @@ fn eval_surface_rh_and_td_dep<C: ThermoConstSource>(
     if !qs.is_finite() || qs <= 0.0 || !q.is_finite() || !p.is_finite() || p <= 0.0 {
         return (f64::NAN, f64::NAN);
     }
-    let rh = (q / qs).max(0.0);
+    let rh = clamp_min_nan(q / qs, 0.0);
     if q >= qs {
         return (rh, 0.0);
     }
@@ -2299,14 +2311,14 @@ fn eval_surface_rh_and_td_dep<C: ThermoConstSource>(
         Some(m) => (m.r3les, m.r4les),
         None => (R3LES, R4LES),
     };
-    let q_pos = q.max(1.0e-12);
+    let q_pos = clamp_min_nan(q, 1.0e-12);
     let za = fast_ln_f64((q_pos * p) / (tc.r2es() * (1.0 + tc.retv() * q_pos)));
     let denom = za - r3les;
     if denom.abs() < 1.0e-12 {
         return (rh, f64::NAN);
     }
     let td = (r4les * za - r3les * tc.t_ref()) / denom;
-    (rh, (t - td).max(0.0))
+    (rh, clamp_min_nan(t - td, 0.0))
 }
 
 #[inline(always)]
@@ -2320,13 +2332,13 @@ fn finalize_sea_fog_col<F: CloudFogConstSource>(
         (
             c.best_base_z,
             c.best_top_z,
-            (c.best_top_z - c.best_base_z).max(0.0),
+            clamp_min_nan(c.best_top_z - c.best_base_z, 0.0),
         )
     } else if c.cur_active != 0 {
         (
             c.cur_base_z,
             c.cur_top_z,
-            (c.cur_top_z - c.cur_base_z).max(0.0),
+            clamp_min_nan(c.cur_top_z - c.cur_base_z, 0.0),
         )
     } else {
         (f64::NAN, f64::NAN, 0.0)
@@ -2593,13 +2605,16 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                         let c = cols_p.mut_at(j);
 
                         let dp_opt = match dp_src {
-                            DpSlice::LayerDp(s) => Some(s[idx].to_f64().max(0.0)),
-                            DpSlice::HalfP(ph) => {
-                                Some((ph[idx + ncol].to_f64() - ph[idx].to_f64()).max(0.0))
-                            }
+                            DpSlice::LayerDp(s) => Some(clamp_min_nan(s[idx].to_f64(), 0.0)),
+                            DpSlice::HalfP(ph) => Some(clamp_min_nan(
+                                ph[idx + ncol].to_f64() - ph[idx].to_f64(),
+                                0.0,
+                            )),
                             DpSlice::None => None,
                         };
-                        let rho_k = if pk > 0.0 && tk > 0.0 {
+                        let rho_k = if !pk.is_finite() || !tk.is_finite() {
+                            f64::NAN
+                        } else if pk > 0.0 && tk > 0.0 {
                             pk * inv_rd / tk
                         } else {
                             0.0
@@ -2629,15 +2644,17 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                             c.t_td_sfc = t_td;
                         }
 
-                        if zk <= max_z {
+                        if zk.is_nan() {
+                            c.lwp_kg_m2 = f64::NAN;
+                        } else if zk <= max_z {
                             if let Some(dp_val) = dp_opt {
-                                c.lwp_kg_m2 += qlk.max(0.0) * dp_val * inv_g;
+                                c.lwp_kg_m2 += clamp_min_nan(qlk, 0.0) * dp_val * inv_g;
                             } else if k_glob < nlev - 1 {
                                 let dz = (zk - c.prev_z).abs();
                                 if k_glob == nlev - 2 {
-                                    c.lwp_kg_m2 += c.prev_ql.max(0.0) * c.prev_rho * dz;
+                                    c.lwp_kg_m2 += clamp_min_nan(c.prev_ql, 0.0) * c.prev_rho * dz;
                                 }
-                                c.lwp_kg_m2 += qlk.max(0.0) * rho_k * dz;
+                                c.lwp_kg_m2 += clamp_min_nan(qlk, 0.0) * rho_k * dz;
                             }
 
                             if c.found_layer == 0 {
@@ -2987,7 +3004,7 @@ pub fn icing_index_point_with(t_k: f64, rh: f64, rh_in_percent: bool, c: &IcingC
         * rh_mask
         * (c.alpha3 * zt + c.beta3 * zrhfp + c.gamma3);
     let zice = band1 + band2 + band3;
-    zice.min(c.max_raw_index).max(0.0) * c.output_scale
+    clamp_min_nan(clamp_max_nan(zice, c.max_raw_index), 0.0) * c.output_scale
 }
 
 /// Diagnose OpenIFS CY50R1 `fpicing.F90` aviation icing index over aligned slices.

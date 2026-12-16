@@ -14,7 +14,9 @@ use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{
+    clamp_max_nan, clamp_min_nan, clamp_nan, min_nan, FullposError, FullposFloat, Result,
+};
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr, NO_LEVEL_U32};
 use crate::surface_layer::{
@@ -149,7 +151,7 @@ fn eval_cat_term(raw: f64, scale: f64, ratio: f64) -> f64 {
     if raw.is_nan() {
         f64::NAN
     } else {
-        scale * raw.max(0.0).powf(ratio)
+        scale * clamp_min_nan(raw, 0.0).powf(ratio)
     }
 }
 
@@ -504,6 +506,9 @@ impl ExcuColScratch {
 
 #[inline(always)]
 fn eval_strato_zra(ph: f64, ptrop: f64, ptropup: f64, ed: &EddyDiffusivityConstants) -> f64 {
+    if !ph.is_finite() || !ptrop.is_finite() || !ptropup.is_finite() {
+        return f64::NAN;
+    }
     if ed.ndiff_strato == 1 {
         if ph >= ptrop {
             1.0
@@ -600,13 +605,15 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
             let k_cb = k_cbase[j];
             let k_ct = k_ctop[j];
 
-            let zust = kmfl[j].to_f64().max(0.0).sqrt().max(repust);
+            let zust = clamp_min_nan(clamp_min_nan(kmfl[j].to_f64(), 0.0).sqrt(), repust);
             let khvfl_j = khvfl[j].to_f64();
             let mut zl = 1.0_f64;
-            if khvfl_j < 0.0 {
+            if khvfl_j.is_nan() {
+                zl = f64::NAN;
+            } else if khvfl_j < 0.0 {
                 let t_bot = t[(nlev - 1) * ncol + j].to_f64();
                 zl = (zust * zust * zust) * t_bot / (rkap * rg * (khvfl_j - zeps));
-                zl = zl.abs().max(ZEPSILON).copysign(zl);
+                zl = clamp_min_nan(zl.abs(), ZEPSILON).copysign(zl);
             }
 
             // Stratocumulus cloud-top radiative flux jump [K m s-1] (`KPBLTYPE == 2`).
@@ -620,11 +627,12 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                     + phr_sw.map_or(0.0, |a| a[k_above].to_f64());
                 let dgeoh =
                     geom_half[(iinv - 1) * ncol + j].to_f64() - geom_half[iinv * ncol + j].to_f64();
-                zdradflx = (-rad_cur.min(rad_above) * dgeoh * zrg / ed.rpldare).max(0.0);
+                zdradflx =
+                    clamp_min_nan(-min_nan(rad_cur, rad_above) * dgeoh * zrg / ed.rpldare, 0.0);
             }
 
             // Stable boundary layer height (`ZPBLHEIGHT`) for `PKHVFL > 0`.
-            let mut zpblheight = 0.0_f64;
+            let mut zpblheight = if khvfl_j.is_nan() { f64::NAN } else { 0.0_f64 };
             if khvfl_j > 0.0 {
                 let bot_idx = (nlev - 1) * ncol + j;
                 let g_bot = geom_full[bot_idx].to_f64();
@@ -637,7 +645,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                     let zsv = cpd * t[idx].to_f64() * (1.0 + retv * q[idx].to_f64()) + g_k;
                     let uk = u[idx].to_f64();
                     let vk = v[idx].to_f64();
-                    let zdu2 = repdu2.max(uk * uk + vk * vk);
+                    let zdu2 = clamp_min_nan(uk * uk + vk * vk, repdu2);
                     let zdroro = (zsv - zsvbot) / (zsv - g_k);
                     let zrilev = (g_k - g_bot) * zdroro / zdu2;
                     if zrilev > ed.zricri {
@@ -695,7 +703,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 let zmgeom = g0 - g1;
                 let du = u[i0].to_f64() - u[i1].to_f64();
                 let dv = v[i0].to_f64() - v[i1].to_f64();
-                let zdu2 = repdu2.max(du * du + dv * dv);
+                let zdu2 = clamp_min_nan(du * du + dv * dv, repdu2);
                 let zdudz = zdu2.sqrt() / zmgeom * rg;
 
                 let q0 = q[i0].to_f64();
@@ -714,11 +722,13 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
 
                 let zzh = 0.5 * zrg * (g0 + g1) + z0m_j;
 
-                let (mut pcfm, mut pcfh, pcfmst, pcfhst) = if zri > 0.0 {
-                    let mut zklent = if g0 * zrg <= zpblheight {
-                        (0.1 * zpblheight * ed.rplrg)
-                            .max(ed.lmin_m)
-                            .min(ed.lmax_stable_m)
+                let (mut pcfm, mut pcfh, pcfmst, pcfhst) = if zri.is_nan() {
+                    (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+                } else if zri > 0.0 {
+                    let mut zklent = if zpblheight.is_nan() || g0.is_nan() {
+                        f64::NAN
+                    } else if g0 * zrg <= zpblheight {
+                        clamp_nan(0.1 * zpblheight * ed.rplrg, ed.lmin_m, ed.lmax_stable_m)
                     } else {
                         ed.lmin_m
                     };
@@ -757,10 +767,10 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 // Mixed layer parametrization (Fortran `JK = k + 1 > IINV && IINV < KLEV - 1`).
                 if valid_inv && (k + 1) > iinv {
                     let zz = geom_half[i1].to_f64() * zrg;
-                    let zdh = zz / zml.max(ZEPSILON);
+                    let zdh = zz / clamp_min_nan(zml, ZEPSILON);
                     let zdl = zz / zl;
-                    let zphikh = (1.0 - 39.0 * zdl).powf(-ZCONS13);
-                    let zphikm = (1.0 - 15.0 * zdl).powf(-ZCONS13);
+                    let base_h = 1.0 - 39.0 * zdl;
+                    let base_m = 1.0 - 15.0 * zdl;
 
                     let omz = 1.0 - zdh;
                     let omz2 = omz * omz;
@@ -772,20 +782,40 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                         && shf < -0.1
                         && -shf < -0.25 * lhf
                     {
-                        let zdh_cb = (zz
-                            / (geom_half[(k_cb as usize) * ncol + j].to_f64() * zrg).max(ZEPSILON))
-                        .min(1.0);
+                        let zdh_cb = clamp_max_nan(
+                            zz / clamp_min_nan(
+                                geom_half[(k_cb as usize) * ncol + j].to_f64() * zrg,
+                                ZEPSILON,
+                            ),
+                            1.0,
+                        );
                         let omcb = 1.0 - zdh_cb;
                         zznorm = zz * omz2 * omz2 + zz * omcb * omcb;
                     }
 
-                    pcfh = rkap / zphikh * zust * zznorm;
-                    pcfm = rkap / zphikm * zust * zznorm;
+                    pcfh = if base_h > 0.0 {
+                        rkap / base_h.powf(-ZCONS13) * zust * zznorm
+                    } else if base_h.is_nan() || zust.is_nan() || zznorm.is_nan() {
+                        f64::NAN
+                    } else {
+                        // OpenIFS CY50R1 `vdfexcu.F90:463,530`: finite inputs with `PKHVFL >= 0`
+                        // (`ZL = 1`) in `JK > IINV` yield domain-negative `(1 - 39*ZDL)**(-1/3)`
+                        // which Fortran `MIN(PCFH, RKMAX)` caps to `k_max_m2_s`. Preserve exact
+                        // finite-input Fortran parity while strictly propagating genuine input NaNs.
+                        ed.k_max_m2_s
+                    };
+                    pcfm = if base_m > 0.0 {
+                        rkap / base_m.powf(-ZCONS13) * zust * zznorm
+                    } else if base_m.is_nan() || zust.is_nan() || zznorm.is_nan() {
+                        f64::NAN
+                    } else {
+                        ed.k_max_m2_s
+                    };
 
                     if pbl_type_j == 2 && zml > 0.0 {
                         let zvsc = (rg / t0 * zml * zdradflx).powf(ZCONS13);
-                        let zkcld =
-                            0.85 * rkap * zvsc * (zz * zz) / zml * (1.0 - zz / zml).max(0.0).sqrt();
+                        let zkcld = 0.85 * rkap * zvsc * (zz * zz) / zml
+                            * clamp_min_nan(1.0 - zz / zml, 0.0).sqrt();
                         pcfh += zkcld;
                         pcfm += zkcld;
                     }
@@ -797,13 +827,15 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                     if pbl_type_j == 2 {
                         zwtventr += ed.zentrrad * zdradflx;
                     }
-                    zwtventr = zwtventr.max(0.0);
+                    zwtventr = clamp_min_nan(zwtventr, 0.0);
 
                     let i_above = (k - 1) * ncol + j;
                     let zdtv = (cptgz[i_above].to_f64() - cptgz[i0].to_f64()) * zrcpd
                         + retv * 0.5 * (q[i_above].to_f64() - q0) * (t0 + sc.pt[k - 1]);
 
-                    let zkh = if zdtv > zdtv_min_k {
+                    let zkh = if !zwtventr.is_finite() || !zdtv.is_finite() {
+                        f64::NAN
+                    } else if zdtv > zdtv_min_k {
                         zwtventr * (geom_full[i_above].to_f64() - g0) * zrg / zdtv
                     } else {
                         0.0
@@ -812,8 +844,8 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                     pcfm = zkh;
                 }
 
-                pcfh = pcfh.min(ed.k_max_m2_s);
-                pcfm = pcfm.min(ed.k_max_m2_s);
+                pcfh = clamp_max_nan(pcfh, ed.k_max_m2_s);
+                pcfm = clamp_max_nan(pcfm, ed.k_max_m2_s);
 
                 let ph = p_half[i1].to_f64();
                 if ed.lrdiff_strato && ed.ndiff_strato != 0 && zri > ed.strato_ri_crit {
@@ -822,7 +854,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                         pcfh *= zra;
                         pcfm *= zra;
                     } else {
-                        let zra_c = zra.clamp(0.0, 1.0);
+                        let zra_c = clamp_nan(zra, 0.0, 1.0);
                         pcfh = pcfh * zra_c + pcfhst * (1.0 - zra_c);
                         pcfm = pcfm * zra_c + pcfmst * (1.0 - zra_c);
                     }
@@ -1624,5 +1656,106 @@ mod tests {
         )
         .unwrap();
         assert_ne!(alt_zdtv.kh, base.kh);
+    }
+
+    #[test]
+    fn vdfexcu_and_low_level_edr_nan_propagation() {
+        let nan = f64::NAN;
+        let ll = diagnose_low_level_edr_batch(
+            &[1000.0],
+            Some(&[nan]),
+            Some(&[0.1]),
+            Some(&[0.2]),
+            1,
+            true,
+            Some(&LowLevelEdrConfig::default()),
+        )
+        .unwrap();
+        assert!(ll[0].is_nan());
+
+        let nlev = 24;
+        let ncol = 2;
+        let (u1, v1, t1, q1, p_full1, geom_full1, cptgz1, p_half1, geom_half1) =
+            synthetic_column(nlev);
+        let tile = |src: &[f64]| -> Vec<f64> {
+            let mut out = Vec::with_capacity(src.len() * ncol);
+            for &val in src {
+                for _ in 0..ncol {
+                    out.push(val);
+                }
+            }
+            out
+        };
+        let u = tile(&u1);
+        let v = tile(&v1);
+        let t = tile(&t1);
+        let q = tile(&q1);
+        let p_full = tile(&p_full1);
+        let geom_full = tile(&geom_full1);
+        let cptgz = tile(&cptgz1);
+        let p_half = tile(&p_half1);
+        let geom_half = tile(&geom_half1);
+        let z0m = [0.05, 0.05];
+        let kmfl = [nan, 0.25];
+        let khfl = [-0.08, -0.08];
+        let kqfl = [-5.0e-5, -5.0e-5];
+        let khvfl = [-0.08, nan];
+        let k_inv = [(nlev - 4) as u32, (nlev - 4) as u32];
+        let k_cbase = [NO_LEVEL_U32, NO_LEVEL_U32];
+        let k_ctop = [NO_LEVEL_U32, NO_LEVEL_U32];
+        let pbl_type = [1_u8, 1_u8];
+
+        let out = diagnose_eddy_diffusivity_batch(
+            &u, &v, &t, &q, &p_full, &geom_full, &cptgz, None, None, None, &p_half, &geom_half,
+            &z0m, &kmfl, &khfl, &kqfl, &khvfl, None, &k_inv, &k_cbase, &k_ctop, &pbl_type, nlev,
+            ncol,
+        )
+        .unwrap();
+        // Column 0 (kmfl = NaN): mixed-layer km & kh must be NaN (not finite from repust).
+        for k in (nlev - 3)..(nlev - 1) {
+            assert!(out.km[k * ncol].is_nan());
+            assert!(out.kh[k * ncol].is_nan());
+        }
+        // Column 1 (khvfl = NaN): mixed-layer zl and inversion entrainment must be NaN.
+        assert!(out.kh[(nlev - 3) * ncol + 1].is_nan());
+        assert!(out.kh[(nlev - 5) * ncol + 1].is_nan());
+
+        // Stable khvfl > 0 inside active inversion: finite column 0 matches Fortran
+        // MIN(..., k_max_m2_s), whereas kmfl = NaN column 1 still propagates NaN.
+        let ed_def = EddyDiffusivityConstants::default();
+        let expected_cap = ed_def.k_max_m2_s * ed_def.rpldare;
+        let out_stable_inv = diagnose_eddy_diffusivity_batch(
+            &u,
+            &v,
+            &t,
+            &q,
+            &p_full,
+            &geom_full,
+            &cptgz,
+            None,
+            None,
+            None,
+            &p_half,
+            &geom_half,
+            &z0m,
+            &[0.25, nan],
+            &khfl,
+            &kqfl,
+            &[0.01, 0.01],
+            None,
+            &k_inv,
+            &k_cbase,
+            &k_ctop,
+            &[0_u8, 0_u8],
+            nlev,
+            ncol,
+        )
+        .unwrap();
+        for k in (nlev - 3)..(nlev - 1) {
+            assert_eq!(out_stable_inv.km[k * ncol], expected_cap);
+            assert_eq!(out_stable_inv.kh[k * ncol], expected_cap);
+            assert!(out_stable_inv.km[k * ncol + 1].is_nan());
+            assert!(out_stable_inv.kh[k * ncol + 1].is_nan());
+        }
     }
 }

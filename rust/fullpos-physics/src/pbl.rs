@@ -26,7 +26,9 @@ use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{
+    clamp_max_nan, clamp_min_nan, clamp_nan, min_nan, FullposError, FullposFloat, Result,
+};
 
 use crate::moist_thermo::{satur_qsat_with_moist_opt, MoistThermoConstants, R3LES, R4LES};
 
@@ -657,6 +659,8 @@ fn check_chunk_slices<T>(
 fn pow_pos_fast(x: f64, exp: f64) -> f64 {
     if x > 0.0 {
         fast_exp_f64(exp * fast_ln_f64(x))
+    } else if x.is_nan() || exp.is_nan() {
+        f64::NAN
     } else {
         0.0
     }
@@ -786,8 +790,10 @@ fn eval_w_star_from_flux(
 ) -> f64 {
     let khvfl = khfl + retv * t_bot * kqfl;
     let tv_bot = t_bot * (1.0 + retv * q_bot);
-    if khvfl < 0.0 && tv_bot > 0.0 && blh > 0.0 {
-        ((-g / tv_bot) * khvfl * blh).max(0.0).cbrt()
+    if !khvfl.is_finite() || !tv_bot.is_finite() || !blh.is_finite() {
+        f64::NAN
+    } else if khvfl < 0.0 && tv_bot > 0.0 && blh > 0.0 {
+        clamp_min_nan((-g / tv_bot) * khvfl * blh, 0.0).cbrt()
     } else {
         0.0
     }
@@ -963,13 +969,17 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
                                 let kq = kqfl_slice.map_or(0.0, |s| s[j]);
                                 let khvfl = kh + retv * t_k * kq;
                                 let tv_bot = t_k * (1.0 + retv * q_k);
-                                let bf = if khvfl < 0.0 && tv_bot > 0.0 {
+                                let bf = if !khvfl.is_finite() || !tv_bot.is_finite() {
+                                    f64::NAN
+                                } else if khvfl < 0.0 && tv_bot > 0.0 {
                                     (-g / tv_bot) * khvfl
                                 } else {
                                     0.0
                                 };
                                 bf_ptr.set(j, bf);
-                                let w0 = if bf > 0.0 && fallback_blh > 0.0 {
+                                let w0 = if bf.is_nan() || fallback_blh.is_nan() {
+                                    f64::NAN
+                                } else if bf > 0.0 && fallback_blh > 0.0 {
                                     (bf * fallback_blh).cbrt()
                                 } else {
                                     0.0
@@ -987,7 +997,7 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
                         let u_k = u[idx].to_f64();
                         let v_k = v[idx].to_f64();
                         let zsv = cpd * t_k * (1.0 + retv * q_k) + geom_k;
-                        let zdud2 = repdu2.max(u_k * u_k + v_k * v_k);
+                        let zdud2 = clamp_min_nan(u_k * u_k + v_k * v_k, repdu2);
                         let zdroro = (zsv - c.zsvbotp) / (zsv - geom_k);
                         let zrilev = (geom_k - c.geom_bot) * zdroro / zdud2;
                         if zrilev > ri_crit {
@@ -997,7 +1007,9 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
                             blh_ptr.set(j, T::from_f64(h));
                             if let (Some(bf_ptr), Some(wp)) = (bflux_ptr, w_star_ptr) {
                                 let bf = bf_ptr.get(j);
-                                let w = if bf > 0.0 && h > 0.0 {
+                                let w = if bf.is_nan() || h.is_nan() {
+                                    f64::NAN
+                                } else if bf > 0.0 && h > 0.0 {
                                     (bf * h).cbrt()
                                 } else {
                                     0.0
@@ -1198,7 +1210,7 @@ pub(crate) fn eval_eis_point<C: ThermoConstSource, P: PblConstSource>(
     let lcl_m = match lcl_opt {
         Some(v) => v,
         None => {
-            let za = fast_ln_f64(q_sfc.max(pc.eis_q_min()) * p_sfc / pc.eis_e0_pa());
+            let za = fast_ln_f64(clamp_min_nan(q_sfc, pc.eis_q_min()) * p_sfc / pc.eis_e0_pa());
             let denom = za - r3les;
             if denom.abs() < 1.0e-12 {
                 return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, false);
@@ -1941,7 +1953,7 @@ impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
                     let dz = g0 - g1;
                     let du = self.u[i0].to_f64() - self.u[i1].to_f64();
                     let dv = self.v[i0].to_f64() - self.v[i1].to_f64();
-                    let zdu2 = repdu2.max(du * du + dv * dv);
+                    let zdu2 = clamp_min_nan(du * du + dv * dv, repdu2);
                     let zdroro =
                         2.0 * (cptgz0 - cptgz1) / (cptgz0 + cptgz1 - g0 - g1) + retv * (q0 - q1);
                     unsafe {
@@ -2116,18 +2128,26 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
                         + pow_pos_fast(t_gw, diss_exp)
                         + self.disscu[idx].to_f64();
                     let mapped = zea[4] * pow_pos_fast(ztdiss, zb[4]);
-                    let mut cat = cat_scale * mapped.min(1.0);
+                    let mut cat = cat_scale * clamp_max_nan(mapped, 1.0);
                     let mut mwt = 0.0_f64;
 
                     if let Some(gwd) = self.gwd {
                         // Upstream `diag_turb.F90:383-387`: activate for ZHEAT > 2.0, cap ZTKE at 1e5.
-                        if k < nlev - 1 && k <= gwd.k_launch && heat_val > 2.0 {
-                            let ztke = ((ugw * uk + vgw * vk).abs() * (heat_val - 1.0).max(0.0))
-                                .min(1.0e5);
-                            let zcgwd =
-                                zea[3] * pow_pos_fast(pow_pos_fast(c_eps * ztke, cgwd_exp), zb[3]);
-                            cat = (cat + zcgwd).min(1.0);
-                            mwt = (mwt + zcgwd).min(1.0);
+                        if k < nlev - 1 && k <= gwd.k_launch {
+                            if heat_val.is_nan() {
+                                cat = f64::NAN;
+                                mwt = f64::NAN;
+                            } else if heat_val > 2.0 {
+                                let ztke = clamp_max_nan(
+                                    (ugw * uk + vgw * vk).abs()
+                                        * clamp_min_nan(heat_val - 1.0, 0.0),
+                                    1.0e5,
+                                );
+                                let zcgwd = zea[3]
+                                    * pow_pos_fast(pow_pos_fast(c_eps * ztke, cgwd_exp), zb[3]);
+                                cat = clamp_max_nan(cat + zcgwd, 1.0);
+                                mwt = clamp_max_nan(mwt + zcgwd, 1.0);
+                            }
                         }
                     }
 
@@ -2300,7 +2320,8 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                 if let (Some(orog), Some(ostd), Some(uvl)) = (self.orog, self.orog_std, self.uv_low)
                 {
                     if ostd[j].to_f64() >= orog_std_min {
-                        zsmw[lj] = uvl[j].to_f64().max(0.0) * orog[j].to_f64().clamp(0.0, orog_max);
+                        zsmw[lj] = clamp_min_nan(uvl[j].to_f64(), 0.0)
+                            * clamp_nan(orog[j].to_f64(), 0.0, orog_max);
                     }
                 }
             }
@@ -2331,10 +2352,10 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                     let zel1 = zea[0] * pow_pos_fast(el1, zb[0]);
                     let ri_damp = match self.ri {
                         // Upstream `diag_turb.F90:288`: Ri floor 1e-6 and 0.5/Ri damping cap.
-                        Some(r) => (0.5 / r[idx].to_f64().max(1.0e-6)).min(1.0),
+                        Some(r) => clamp_max_nan(0.5 / clamp_min_nan(r[idx].to_f64(), 1.0e-6), 1.0),
                         None => 1.0,
                     };
-                    let edr_el = (ellrod_scale * zel1 * ri_damp).min(1.0);
+                    let edr_el = clamp_max_nan(ellrod_scale * zel1 * ri_damp, 1.0);
 
                     let pk = self.p[idx].to_f64();
                     let exn = pow_pos_fast(p_ref / pk, rkappa);
@@ -2362,7 +2383,10 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                                     - dthetadz * (dtdx * dudz + dtdy * dvdz + dthetadz * dwdz);
                                 (num / del_th).abs()
                             };
-                            let mwt = (zea[2] * pow_pos_fast(f3d_abs * zsmw[lj], zb[2])).min(1.0);
+                            let mwt = clamp_max_nan(
+                                zea[2] * pow_pos_fast(f3d_abs * zsmw[lj], zb[2]),
+                                1.0,
+                            );
                             f3_p.set(idx, T::from_f64(f3d_abs));
                             mw_p.set(idx, T::from_f64(mwt));
                         }
@@ -2767,8 +2791,8 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                             tile_done += 1;
                         }
                         if c.ll_duct != 0 && c.tl_bot >= 0.0 && c.has_tl_top == 0 {
-                            c.dndz_min = c.dndz_min.min(zdndz);
-                            c.zm_min = c.zm_min.min(zm);
+                            c.dndz_min = min_nan(c.dndz_min, zdndz);
+                            c.zm_min = min_nan(c.zm_min, zm);
                             if k_glob == 0 {
                                 c.tl_top = zk;
                                 c.n_tl_top = zn;
@@ -2834,8 +2858,10 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                         if m_hi > c.zm_min && m_lo <= c.zm_min {
                             let z_hi = self.low_z_flat[rev_k * ncol + j];
                             let z_lo = self.low_z_flat[(rev_k - 1) * ncol + j];
-                            dc_bot =
-                                (z_lo + (z_hi - z_lo) * (c.zm_min - m_lo) / (m_hi - m_lo)).max(0.0);
+                            dc_bot = clamp_min_nan(
+                                z_lo + (z_hi - z_lo) * (c.zm_min - m_lo) / (m_hi - m_lo),
+                                0.0,
+                            );
                             break;
                         }
                     }
@@ -2986,12 +3012,14 @@ impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
                 for j in start..end {
                     let idx = row + j;
                     let zz = self.geom[idx].to_f64() * inv_g;
-                    let val = if zz > 0.0 && zz <= zmax {
+                    let val = if !zz.is_finite() {
+                        f64::NAN
+                    } else if zz > 0.0 && zz <= zmax {
                         let s = self.sigflt[j].to_f64();
                         let zcoef = zfact2 * s * s;
                         let uk = self.u[idx].to_f64();
                         let vk = self.v[idx].to_f64();
-                        let uabs = repdu2.max(uk * uk + vk * vk).sqrt();
+                        let uabs = clamp_min_nan(uk * uk + vk * vk, repdu2).sqrt();
                         let ratio = zz / ziz;
                         let exp_term = fast_exp_f64(-(ratio * ratio.sqrt()));
                         let pow_term = fast_exp_f64(zin * fast_ln_f64(zz));
