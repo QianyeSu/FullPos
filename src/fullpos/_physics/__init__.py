@@ -67,6 +67,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "MoninObukhovFluxConfigLike": (".surface_layer", "MoninObukhovFluxConfigLike"),
     "MoninObukhovProfileConfig": (".surface_layer", "MoninObukhovProfileConfig"),
     "MoninObukhovProfileConfigLike": (".surface_layer", "MoninObukhovProfileConfigLike"),
+    "MultiLayerEdrConstants": (".turbulence_edr", "MultiLayerEdrConstants"),
+    "MultiLayerEdrConstantsLike": (".turbulence_edr", "MultiLayerEdrConstantsLike"),
     "NO_LEVEL_U32": (".convection", "NO_LEVEL_U32"),
     "NUM_AERO_SPECIES": (".aerosol", "NUM_AERO_SPECIES"),
     "NUM_RH_BINS": (".aerosol", "NUM_RH_BINS"),
@@ -98,6 +100,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "SurfaceLayerConstants": (".surface_layer", "SurfaceLayerConstants"),
     "TEGEN_AEROSOL_TYPES": (".radiation_microphysics", "TEGEN_AEROSOL_TYPES"),
     "ThermodynamicConstants": (".._vertical.constants", "ThermodynamicConstants"),
+    "UpperLevelEdrConstants": (".turbulence_edr", "UpperLevelEdrConstants"),
+    "UpperLevelEdrConstantsLike": (".turbulence_edr", "UpperLevelEdrConstantsLike"),
     "VISIBILITY_ALGORITHMS": (".clouds_fog", "VISIBILITY_ALGORITHMS"),
     "VISIBILITY_REGIME_CODES": (".clouds_fog", "VISIBILITY_REGIME_CODES"),
     "VisibilityThresholds": (".clouds_fog", "VisibilityThresholds"),
@@ -122,6 +126,14 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "coerce_meteofrance_visibility_constants": (
         ".cloud_optics_mcica",
         "coerce_meteofrance_visibility_constants",
+    ),
+    "coerce_multilayer_edr_constants": (
+        ".turbulence_edr",
+        "coerce_multilayer_edr_constants",
+    ),
+    "coerce_upper_level_edr_constants": (
+        ".turbulence_edr",
+        "coerce_upper_level_edr_constants",
     ),
     "compute_gwd_levels_from_pressure": (".gravity_wave", "compute_gwd_levels_from_pressure"),
     "compute_njkt_from_pressure": (".convection", "compute_njkt_from_pressure"),
@@ -214,6 +226,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         ".surface_layer",
         "diagnose_monin_obukhov_from_profile",
     ),
+    "diagnose_multilayer_edr": (".turbulence_edr", "diagnose_multilayer_edr"),
     "diagnose_ocean_skin_temperature": (
         ".surface_layer",
         "diagnose_ocean_skin_temperature",
@@ -248,6 +261,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "diagnose_surface_kinematic_fluxes": (".land_surface", "diagnose_surface_kinematic_fluxes"),
     "diagnose_tofd": (".pbl", "diagnose_tofd"),
     "diagnose_turbulence_edr": (".pbl", "diagnose_turbulence_edr"),
+    "diagnose_upper_level_edr": (".turbulence_edr", "diagnose_upper_level_edr"),
     "diagnose_urban_canyon_albedo": (".land_surface", "diagnose_urban_canyon_albedo"),
     "diagnose_visibility": (".clouds_fog", "diagnose_visibility"),
     "diagnose_visibility_with_aerosol_model": (
@@ -281,6 +295,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "radiation_microphysics",
         "supersat",
         "surface_layer",
+        "turbulence_edr",
     }
 )
 
@@ -512,6 +527,16 @@ if TYPE_CHECKING:
         diagnose_ocean_skin_temperature as diagnose_ocean_skin_temperature,
         diagnose_screen_level as diagnose_screen_level,
         diagnose_sea_roughness as diagnose_sea_roughness,
+    )
+    from .turbulence_edr import (
+        MultiLayerEdrConstants as MultiLayerEdrConstants,
+        MultiLayerEdrConstantsLike as MultiLayerEdrConstantsLike,
+        UpperLevelEdrConstants as UpperLevelEdrConstants,
+        UpperLevelEdrConstantsLike as UpperLevelEdrConstantsLike,
+        coerce_multilayer_edr_constants as coerce_multilayer_edr_constants,
+        coerce_upper_level_edr_constants as coerce_upper_level_edr_constants,
+        diagnose_multilayer_edr as diagnose_multilayer_edr,
+        diagnose_upper_level_edr as diagnose_upper_level_edr,
     )
 
 

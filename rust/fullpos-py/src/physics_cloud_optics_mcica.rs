@@ -83,7 +83,7 @@ fn borrow_float_opt_nd<'py>(
 }
 
 #[inline(never)]
-fn borrow_float_2d_req<'py>(
+pub(super) fn borrow_float_2d_req<'py>(
     py: Python<'py>,
     items: &[(&str, &Bound<'py, PyAny>)],
     use_f32: bool,
@@ -109,7 +109,7 @@ fn borrow_float_2d_req<'py>(
 }
 
 #[inline(never)]
-fn borrow_float_1d_checked<'py>(
+pub(super) fn borrow_float_1d_checked<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
@@ -135,12 +135,12 @@ fn bufs_nd_to_f64<'a>(bufs: &'a [FloatBufND<'_>]) -> Vec<Cow<'a, [f64]>> {
 }
 
 #[inline(never)]
-fn bufs_2d_to_f64<'a>(bufs: &'a [FloatBuf2D<'_>]) -> Vec<Cow<'a, [f64]>> {
+pub(super) fn bufs_2d_to_f64<'a>(bufs: &'a [FloatBuf2D<'_>]) -> Vec<Cow<'a, [f64]>> {
     bufs.iter().map(|b| b.as_slice().as_f64_cow()).collect()
 }
 
 #[inline(never)]
-fn into_pyarray_f64_or_f32<'py>(
+pub(super) fn into_pyarray_f64_or_f32<'py>(
     py: Python<'py>,
     data: Vec<f64>,
     shape: &[usize],
@@ -155,7 +155,7 @@ fn into_pyarray_f64_or_f32<'py>(
 }
 
 #[inline(never)]
-fn box_dict_f64_or_f32<'py>(
+pub(super) fn box_dict_f64_or_f32<'py>(
     py: Python<'py>,
     entries: Vec<(&str, Vec<f64>)>,
     shape: &[usize],

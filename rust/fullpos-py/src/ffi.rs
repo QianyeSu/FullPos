@@ -515,11 +515,13 @@ pub(crate) fn extract_opt_f64(
 }
 
 #[inline(never)]
-pub(crate) fn extract_opt_f64_vec(
+pub(crate) fn extract_opt_fixed_vec<T>(
     obj: Option<&Bound<'_, PyAny>>,
     field: &str,
     expected_len: usize,
-) -> PyResult<Option<Vec<f64>>> {
+    kind_label: &str,
+    mut parse_elem: impl FnMut(&Bound<'_, PyAny>) -> PyResult<T>,
+) -> PyResult<Option<Vec<T>>> {
     let Some(val) = obj else {
         return Ok(None);
     };
@@ -531,20 +533,20 @@ pub(crate) fn extract_opt_f64_vec(
         || val.is_instance_of::<PyDict>()
     {
         return Err(PyTypeError::new_err(format!(
-            "{field} must be a {expected_len}-element float sequence, got {}",
+            "{field} must be a {expected_len}-element {kind_label} sequence, got {}",
             type_name_str(val)
         )));
     }
     let iter = val.try_iter().map_err(|_| {
         PyTypeError::new_err(format!(
-            "{field} must be a {expected_len}-element float sequence, got {}",
+            "{field} must be a {expected_len}-element {kind_label} sequence, got {}",
             type_name_str(val)
         ))
     })?;
     let mut out = Vec::with_capacity(expected_len);
     for item in iter {
         let item = item?;
-        out.push(extract_req_f64(&item, field)?);
+        out.push(parse_elem(&item)?);
     }
     if out.len() != expected_len {
         return Err(PyValueError::new_err(format!(
@@ -553,6 +555,17 @@ pub(crate) fn extract_opt_f64_vec(
         )));
     }
     Ok(Some(out))
+}
+
+#[inline(never)]
+pub(crate) fn extract_opt_f64_vec(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+    expected_len: usize,
+) -> PyResult<Option<Vec<f64>>> {
+    extract_opt_fixed_vec(obj, field, expected_len, "float", |item| {
+        extract_req_f64(item, field)
+    })
 }
 
 pub(crate) fn extract_opt_f64_array<const N: usize>(
@@ -565,6 +578,33 @@ pub(crate) fn extract_opt_f64_array<const N: usize>(
     let mut arr = [0.0_f64; N];
     arr.copy_from_slice(&vec);
     Ok(Some(arr))
+}
+
+pub(crate) fn extract_req_nonneg_usize(val: &Bound<'_, PyAny>, field: &str) -> PyResult<usize> {
+    if val.is_none() || is_auto_str(val) {
+        return Err(PyTypeError::new_err(format!(
+            "{field} must be a non-negative integer, got {}",
+            type_name_str(val)
+        )));
+    }
+    let u = extract_opt_u64(Some(val), field)?.ok_or_else(|| {
+        PyTypeError::new_err(format!(
+            "{field} must be a non-negative integer, got {}",
+            type_name_str(val)
+        ))
+    })?;
+    usize::try_from(u)
+        .map_err(|_| PyValueError::new_err(format!("{field} value {u} exceeds usize::MAX")))
+}
+
+pub(crate) fn extract_opt_nonneg_usize(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<usize>> {
+    let Some(val) = obj.filter(|v| !v.is_none()) else {
+        return Ok(None);
+    };
+    extract_req_nonneg_usize(val, field).map(Some)
 }
 
 #[inline(never)]
