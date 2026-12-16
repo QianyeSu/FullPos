@@ -116,15 +116,19 @@ def _extract_sfc_flat(
     return arr.ravel()
 
 
-def _normalize_nonneg_opt_int(value: int | None, name: str) -> int | None:
-    if value is None:
-        return None
+def _normalize_nonneg_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"{name} must be an integer or None, got {type(value).__name__!r}")
+        raise TypeError(f"{name} must be a non-negative integer, got {type(value).__name__!r}")
     out = int(value)
     if out < 0:
         raise ValueError(f"{name} must be >= 0, got {out}")
     return out
+
+
+def _normalize_nonneg_opt_int(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    return _normalize_nonneg_int(value, name)
 
 
 def _apply_field_attrs(
