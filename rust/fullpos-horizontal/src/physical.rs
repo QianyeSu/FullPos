@@ -13,8 +13,10 @@
 //! - `extern/fullpos/upstream/arpifs/pp_obs/pppmer.F90`
 //! - OpenIFS CY50R1 (`19586bc`) `pos.F90`, `fpcordyn.F90`, `fpcorphy.F90`, `gppsimrx.F90`, `gpprs0d.F90`
 
-use fullpos_core::constants::{RD, RDTDZ1, RG, RTSUR, RTT, RV};
-use fullpos_core::thermo::{saturation_vapor_pressure_tetens, ES_TRIPLE_POINT};
+use fullpos_core::constants::{
+    ES_TRIPLE_POINT, R3IES, R3LES, R4IES, R4LES, RD, RDTDZ1, RG, RTICE_OFFSET, RTSUR, RTT, RV,
+};
+use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
@@ -37,11 +39,6 @@ const VKARMN: f64 = 0.4;
 const LOUIS_B: f64 = 5.0;
 const LOUIS_C: f64 = 5.0;
 const LOUIS_D: f64 = 5.0;
-const DEFAULT_R3LES: f64 = 17.502;
-const DEFAULT_R4LES: f64 = 32.19;
-const DEFAULT_R3IES: f64 = 22.587;
-const DEFAULT_R4IES: f64 = -0.7;
-const DEFAULT_RTICE_OFFSET: f64 = 23.0;
 
 /// Validated runtime surface-layer and Tetens saturation constants for horizontal
 /// surface post-processing (`correct_surface_orography`, `diagnose_surface_achmt`).
@@ -78,11 +75,11 @@ const DEFAULT_HORIZONTAL_SURFACE_CONSTANTS: HorizontalSurfaceConstants =
         louis_c: LOUIS_C,
         louis_d: LOUIS_D,
         es_triple_point: ES_TRIPLE_POINT,
-        r3les: DEFAULT_R3LES,
-        r4les: DEFAULT_R4LES,
-        r3ies: DEFAULT_R3IES,
-        r4ies: DEFAULT_R4IES,
-        rtice_offset: DEFAULT_RTICE_OFFSET,
+        r3les: R3LES,
+        r4les: R4LES,
+        r3ies: R3IES,
+        r4ies: R4IES,
+        rtice_offset: RTICE_OFFSET,
     };
 
 impl Default for HorizontalSurfaceConstants {
@@ -178,12 +175,12 @@ impl ResolvedHorizontalEnv {
             louis_c: LOUIS_C,
             louis_d: LOUIS_D,
             es_triple_point: ES_TRIPLE_POINT,
-            r3les: DEFAULT_R3LES,
-            r4les: DEFAULT_R4LES,
-            r3ies: DEFAULT_R3IES,
-            r4ies: DEFAULT_R4IES,
-            rtice_offset: DEFAULT_RTICE_OFFSET,
-            inv_rtice_span: 1.0 / DEFAULT_RTICE_OFFSET,
+            r3les: R3LES,
+            r4les: R4LES,
+            r3ies: R3IES,
+            r4ies: R4IES,
+            rtice_offset: RTICE_OFFSET,
+            inv_rtice_span: 1.0 / RTICE_OFFSET,
         }
     }
 
@@ -197,6 +194,37 @@ impl ResolvedHorizontalEnv {
         let tc = resolve_custom_thermo(constants)?;
         let sc = surface_constants.copied().unwrap_or_default();
         sc.validate()?;
+        let use_tc = surface_constants.is_none();
+        let es_triple_point = if use_tc || sc.es_triple_point == ES_TRIPLE_POINT {
+            tc.es_triple_point()
+        } else {
+            sc.es_triple_point
+        };
+        let r3les = if use_tc || sc.r3les == R3LES {
+            tc.r3les()
+        } else {
+            sc.r3les
+        };
+        let r4les = if use_tc || sc.r4les == R4LES {
+            tc.r4les()
+        } else {
+            sc.r4les
+        };
+        let r3ies = if use_tc || sc.r3ies == R3IES {
+            tc.r3ies()
+        } else {
+            sc.r3ies
+        };
+        let r4ies = if use_tc || sc.r4ies == R4IES {
+            tc.r4ies()
+        } else {
+            sc.r4ies
+        };
+        let rtice_offset = if use_tc || sc.rtice_offset == RTICE_OFFSET {
+            tc.rtice_offset()
+        } else {
+            sc.rtice_offset
+        };
         Ok(Self {
             g: tc.g(),
             rd: tc.rd(),
@@ -207,13 +235,13 @@ impl ResolvedHorizontalEnv {
             louis_b: sc.louis_b,
             louis_c: sc.louis_c,
             louis_d: sc.louis_d,
-            es_triple_point: sc.es_triple_point,
-            r3les: sc.r3les,
-            r4les: sc.r4les,
-            r3ies: sc.r3ies,
-            r4ies: sc.r4ies,
-            rtice_offset: sc.rtice_offset,
-            inv_rtice_span: 1.0 / sc.rtice_offset,
+            es_triple_point,
+            r3les,
+            r4les,
+            r3ies,
+            r4ies,
+            rtice_offset,
+            inv_rtice_span: 1.0 / rtice_offset,
         })
     }
 }

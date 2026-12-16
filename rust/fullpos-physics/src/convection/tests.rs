@@ -1268,3 +1268,916 @@ fn edmf_dry_mflx_exponent_profiles_validation_and_nan_propagation() {
         }
     }
 }
+
+#[test]
+fn cuancape_bolton_and_ml_constants_validation_and_sensitivity() {
+    let def = ConvectionConstants::default();
+    assert_eq!(def.bolton_lcl_c0, 0.212);
+    assert_eq!(def.bolton_lcl_c1, 1.571e-3);
+    assert_eq!(def.bolton_lcl_c2, 4.36e-4);
+    assert_eq!(def.lcl_t_min_k, 160.0);
+    assert_eq!(def.cape_q_mix_min, 1.0e-4);
+    assert_eq!(def.cape_q_sat_min, 1.0e-8);
+    assert_eq!(def.cape_ml_scan_dp_pa, 6_000.0);
+    assert_eq!(def.cape_ml_depth_pa, 3_000.0);
+
+    for bad in [
+        ConvectionConstants {
+            bolton_lcl_c0: f64::NAN,
+            ..def
+        },
+        ConvectionConstants {
+            bolton_lcl_c1: f64::INFINITY,
+            ..def
+        },
+        ConvectionConstants {
+            bolton_lcl_c2: f64::NEG_INFINITY,
+            ..def
+        },
+        ConvectionConstants {
+            lcl_t_min_k: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cape_q_mix_min: -1.0e-5,
+            ..def
+        },
+        ConvectionConstants {
+            cape_q_sat_min: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cape_ml_scan_dp_pa: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cape_ml_depth_pa: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cape_ml_depth_pa: 7_000.0,
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    // Fine lower-tropospheric grid so thin lowest layers sit inside the 60 hPa ML scan window
+    // and LCL shifts cross discrete model levels.
+    let nlev = 24;
+    let mut p_h = vec![0.0; nlev + 1];
+    p_h[0] = 5_000.0;
+    for (k, slot) in p_h.iter_mut().enumerate().take(12).skip(1) {
+        *slot = 5_000.0 + (k as f64) * 6_375.0;
+    }
+    // Thin lowest 12 layers: 81500..=100700 Pa in 1600 Pa steps
+    for (k, slot) in p_h.iter_mut().enumerate().take(25).skip(12) {
+        *slot = 81_500.0 + ((k - 12) as f64) * 1_600.0;
+    }
+    let mut p = vec![0.0; nlev];
+    let mut t = vec![0.0; nlev];
+    let mut q = vec![0.0; nlev];
+    for k in 0..nlev {
+        p[k] = 0.5 * (p_h[k] + p_h[k + 1]);
+        let frac = (p[k] / 100_700.0).powf(0.30);
+        t[k] = (302.0 * frac).max(195.0);
+        q[k] = match k {
+            23 => 0.010,
+            22 => 0.015,
+            20 | 21 => 0.012,
+            _ => (0.010 * (p[k] / 100_700.0).powi(2)).max(2.0e-5),
+        };
+    }
+
+    let base = diagnose_cape_cin_batch(&p, &p_h, &t, &q, nlev, 1, None, false, None).unwrap();
+    let with_def = diagnose_cape_cin_batch_with_constants(
+        &p,
+        &p_h,
+        &t,
+        &q,
+        nlev,
+        1,
+        None,
+        false,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+    assert_eq!(base, with_def);
+
+    for cc in [
+        ConvectionConstants {
+            bolton_lcl_c0: 0.8,
+            ..def
+        },
+        ConvectionConstants {
+            bolton_lcl_c1: 5.0e-3,
+            ..def
+        },
+        ConvectionConstants {
+            bolton_lcl_c2: 8.0e-3,
+            ..def
+        },
+        ConvectionConstants {
+            cape_ml_scan_dp_pa: 12_000.0,
+            ..def
+        },
+        ConvectionConstants {
+            cape_ml_depth_pa: 1_400.0,
+            ..def
+        },
+        ConvectionConstants {
+            cape_q_sat_min: 5.0e-2,
+            ..def
+        },
+    ] {
+        let alt = diagnose_cape_cin_batch_with_constants(
+            &p,
+            &p_h,
+            &t,
+            &q,
+            nlev,
+            1,
+            None,
+            false,
+            None,
+            Some(&cc),
+        )
+        .unwrap();
+        assert!(
+            alt.cape_thetae != base.cape_thetae
+                || alt.mucape != base.mucape
+                || alt.mlcape_50 != base.mlcape_50,
+            "expected CAPE change for custom ConvectionConstants"
+        );
+    }
+
+    // Dry parcel exercising cape_q_mix_min and high lcl_t_min_k clamp.
+    let q_dry: Vec<f64> = vec![1.0e-6; nlev];
+    let dry_base = diagnose_cape_cin_batch_with_constants(
+        &p,
+        &p_h,
+        &t,
+        &q_dry,
+        nlev,
+        1,
+        None,
+        false,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+    let dry_qmin = diagnose_cape_cin_batch_with_constants(
+        &p,
+        &p_h,
+        &t,
+        &q_dry,
+        nlev,
+        1,
+        None,
+        false,
+        None,
+        Some(&ConvectionConstants {
+            cape_q_mix_min: 1.0e-2,
+            ..def
+        }),
+    )
+    .unwrap();
+    assert_ne!(dry_qmin.mlcape_50, dry_base.mlcape_50);
+
+    let dry_tmin = diagnose_cape_cin_batch_with_constants(
+        &p,
+        &p_h,
+        &t,
+        &q_dry,
+        nlev,
+        1,
+        None,
+        false,
+        None,
+        Some(&ConvectionConstants {
+            lcl_t_min_k: 280.0,
+            ..def
+        }),
+    )
+    .unwrap();
+    assert_ne!(dry_tmin.mlcape_50, dry_base.mlcape_50);
+}
+
+#[test]
+fn cubasen_and_cape_cin_cutoff_constants_validation_and_sensitivity() {
+    let def = ConvectionConstants::default();
+    assert_eq!(def.cape_cin_cutoff_j_kg, 20.0);
+    assert_eq!(def.cubasen_ustar_min_m_s, 0.1);
+    assert_eq!(def.cubasen_buoy_scale, 1.5);
+    assert_eq!(def.cubasen_wstar_scale, 1.2);
+    assert_eq!(def.cubasen_wu2h_offset, 0.1);
+    assert_eq!(def.cubasen_sfc_dt_max_k, 1.0);
+    assert_eq!(def.cubasen_sfc_dq_max, 5.0e-4);
+    assert_eq!(def.cubasen_plume_dt_max_k, 3.0);
+    assert_eq!(def.cubasen_plume_dq_max, 2.0e-3);
+    assert_eq!(def.cubasen_land_rh_trigger, 0.9);
+    assert_eq!(def.cubasen_land_qa_boost, 600.0);
+    assert_eq!(def.cubasen_land_dq_floor, 3.0e-4);
+    assert_eq!(def.cubasen_ml_scan_dp_pa, 6_000.0);
+    assert_eq!(def.cubasen_ml_depth_pa, 5_000.0);
+    assert_eq!(def.cubasen_qmax, 0.5);
+
+    for bad in [
+        ConvectionConstants {
+            cape_cin_cutoff_j_kg: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_ustar_min_m_s: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_buoy_scale: -1.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_wstar_scale: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_wu2h_offset: -0.1,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_wu2h_offset: f64::INFINITY,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_sfc_dt_max_k: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_sfc_dq_max: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_plume_dt_max_k: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_plume_dq_max: -1.0e-4,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_land_rh_trigger: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_land_rh_trigger: 1.01,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_land_rh_trigger: f64::NAN,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_land_qa_boost: -1.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_land_dq_floor: -1.0e-5,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_ml_scan_dp_pa: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_ml_depth_pa: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_qmax: 0.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_qmax: 1.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_qmax: f64::NAN,
+            ..def
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    assert!(ConvectionConstants {
+        cubasen_wu2h_offset: 0.0,
+        cubasen_land_rh_trigger: 1.0,
+        cubasen_land_qa_boost: 0.0,
+        cubasen_land_dq_floor: 0.0,
+        ..def
+    }
+    .validate()
+    .is_ok());
+
+    // 1. cape_cin_cutoff_j_kg sensitivity (warm nose mid-troposphere after CAPE > 20 J kg-1)
+    let nlev_c = 18;
+    let (p_c, ph_c, mut t_c, q_c, _, _) = build_sounding(nlev_c, 302.0, 0.020, 0.0072, 0.78);
+    t_c[8] += 18.0;
+    let cape_def = diagnose_cape_cin_batch_with_constants(
+        &p_c,
+        &ph_c,
+        &t_c,
+        &q_c,
+        nlev_c,
+        1,
+        None,
+        false,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+    let cape_cut = diagnose_cape_cin_batch_with_constants(
+        &p_c,
+        &ph_c,
+        &t_c,
+        &q_c,
+        nlev_c,
+        1,
+        None,
+        false,
+        None,
+        Some(&ConvectionConstants {
+            cape_cin_cutoff_j_kg: 50_000.0,
+            ..def
+        }),
+    )
+    .unwrap();
+    assert_ne!(cape_cut.mucin, cape_def.mucin);
+
+    // 2. CUBASEN and VDFHGHTN rmfcfl / buoyancy / excess / ML / qmax / entrorg sensitivity
+    let nlev = 16;
+    let mut p_h = vec![0.0; nlev + 1];
+    p_h[0] = 5_000.0;
+    for k in 1..=10 {
+        p_h[k] = 5_000.0 + (k as f64) * 8_600.0;
+    }
+    for k in 11..=nlev {
+        p_h[k] = 91_000.0 + ((k - 10) as f64) * 1_800.0;
+    }
+    let mut p = vec![0.0; nlev];
+    let mut t = vec![0.0; nlev];
+    let mut q = vec![0.0; nlev];
+    let mut z_h = vec![0.0; nlev + 1];
+    let mut z = vec![0.0; nlev];
+    for k in (0..nlev).rev() {
+        p[k] = 0.5 * (p_h[k] + p_h[k + 1]);
+        z_h[k] = z_h[k + 1] + 7_500.0 * (p_h[k + 1] / p_h[k]).ln();
+        z[k] = 0.5 * (z_h[k] + z_h[k + 1]);
+        t[k] = (302.0 * (p[k] / 101_800.0).powf(0.285)).max(195.0);
+        let qs = satur_conv_with_tc(
+            p[k],
+            t[k],
+            SaturFlag::Convection,
+            false,
+            38.0,
+            1.0 / 38.0,
+            DefaultThermo,
+        );
+        q[k] = if k >= nlev - 2 {
+            0.017
+        } else {
+            (0.84 * qs).min(0.017)
+        };
+    }
+    let geom: Vec<f64> = z.iter().map(|&zv| zv * RG).collect();
+    let geom_h: Vec<f64> = z_h.iter().map(|&zv| zv * RG).collect();
+    let q_sen: Vec<f64> = (0..nlev)
+        .map(|k| {
+            satur_conv_with_tc(
+                p[k],
+                t[k],
+                SaturFlag::Convection,
+                false,
+                38.0,
+                1.0 / 38.0,
+                DefaultThermo,
+            )
+        })
+        .collect();
+    let env = diagnose_convective_env_init_batch(
+        &t, &q, &q_sen, None, None, &geom, &geom_h, &p_h, nlev, 1, None, false, None,
+    )
+    .unwrap();
+    let t_enqa = vec![1.0e-6; nlev];
+
+    let base = diagnose_convective_base_batch_with_constants(
+        &env.t_enh,
+        &env.q_enh,
+        &geom_h,
+        &p_h,
+        &[-1.2e-4],
+        &[-180.0],
+        Some(&t_enqa),
+        &[1.0e-4],
+        &t,
+        &q,
+        &q_sen,
+        &geom,
+        &[true],
+        true,
+        false,
+        None,
+        None,
+        false,
+        nlev,
+        1,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+
+    for cc in [
+        ConvectionConstants {
+            cubasen_ustar_min_m_s: 0.5,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_buoy_scale: 2.5,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_wstar_scale: 2.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_wu2h_offset: 0.8,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_ml_scan_dp_pa: 3_000.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_ml_depth_pa: 2_500.0,
+            ..def
+        },
+        ConvectionConstants {
+            cupdra_entr_org_factor: 1.5,
+            ..def
+        },
+    ] {
+        let alt = diagnose_convective_base_batch_with_constants(
+            &env.t_enh,
+            &env.q_enh,
+            &geom_h,
+            &p_h,
+            &[-1.2e-4],
+            &[-180.0],
+            Some(&t_enqa),
+            &[1.0e-4],
+            &t,
+            &q,
+            &q_sen,
+            &geom,
+            &[true],
+            true,
+            false,
+            None,
+            None,
+            false,
+            nlev,
+            1,
+            None,
+            Some(&cc),
+        )
+        .unwrap();
+        assert!(
+            alt.wu2_h != base.wu2_h
+                || alt.cape != base.cape
+                || alt.t_u != base.t_u
+                || alt.q_u != base.q_u
+        );
+    }
+
+    // Surface dt/dq max clamps under strong surface fluxes
+    let sfc_base = diagnose_convective_base_batch_with_constants(
+        &env.t_enh,
+        &env.q_enh,
+        &geom_h,
+        &p_h,
+        &[-8.0e-4],
+        &[-600.0],
+        None,
+        &[1.0e-4],
+        &t,
+        &q,
+        &q_sen,
+        &geom,
+        &[true],
+        true,
+        false,
+        Some(nlev - 2),
+        None,
+        false,
+        nlev,
+        1,
+        None,
+        Some(&ConvectionConstants {
+            vdf_parcel_excess_k: 0.1,
+            vdf_parcel_q_excess: 5.0e-5,
+            ..def
+        }),
+    )
+    .unwrap();
+    for cc in [
+        ConvectionConstants {
+            vdf_parcel_excess_k: 0.1,
+            vdf_parcel_q_excess: 5.0e-5,
+            cubasen_sfc_dt_max_k: 0.25,
+            ..def
+        },
+        ConvectionConstants {
+            vdf_parcel_excess_k: 0.1,
+            vdf_parcel_q_excess: 5.0e-5,
+            cubasen_sfc_dq_max: 1.5e-4,
+            ..def
+        },
+    ] {
+        let alt = diagnose_convective_base_batch_with_constants(
+            &env.t_enh,
+            &env.q_enh,
+            &geom_h,
+            &p_h,
+            &[-8.0e-4],
+            &[-600.0],
+            None,
+            &[1.0e-4],
+            &t,
+            &q,
+            &q_sen,
+            &geom,
+            &[true],
+            true,
+            false,
+            Some(nlev - 2),
+            None,
+            false,
+            nlev,
+            1,
+            None,
+            Some(&cc),
+        )
+        .unwrap();
+        assert!(alt.t_u != sfc_base.t_u || alt.q_u != sfc_base.q_u);
+    }
+
+    // TDKMF plume dt/dq max clamps at jkk = nlev - 2 (dry lowest level so jkk = nlev - 1 stays unsaturated)
+    let mut q_plume = q.clone();
+    q_plume[nlev - 1] = 0.002;
+    let env_plume = diagnose_convective_env_init_batch(
+        &t, &q_plume, &q_sen, None, None, &geom, &geom_h, &p_h, nlev, 1, None, false, None,
+    )
+    .unwrap();
+    let plume_base = diagnose_convective_base_batch_with_constants(
+        &env_plume.t_enh,
+        &env_plume.q_enh,
+        &geom_h,
+        &p_h,
+        &[-1.2e-4],
+        &[-180.0],
+        None,
+        &[1.0e-4],
+        &t,
+        &q_plume,
+        &q_sen,
+        &geom,
+        &[true],
+        true,
+        true,
+        Some(nlev - 2),
+        None,
+        false,
+        nlev,
+        1,
+        None,
+        Some(&ConvectionConstants {
+            vdf_parcel_excess_k: 4.0,
+            vdf_parcel_q_excess: 3.0e-3,
+            ..def
+        }),
+    )
+    .unwrap();
+    for cc in [
+        ConvectionConstants {
+            vdf_parcel_excess_k: 4.0,
+            vdf_parcel_q_excess: 3.0e-3,
+            cubasen_plume_dt_max_k: 2.0,
+            ..def
+        },
+        ConvectionConstants {
+            vdf_parcel_excess_k: 4.0,
+            vdf_parcel_q_excess: 3.0e-3,
+            cubasen_plume_dq_max: 1.0e-3,
+            ..def
+        },
+    ] {
+        let alt = diagnose_convective_base_batch_with_constants(
+            &env_plume.t_enh,
+            &env_plume.q_enh,
+            &geom_h,
+            &p_h,
+            &[-1.2e-4],
+            &[-180.0],
+            None,
+            &[1.0e-4],
+            &t,
+            &q_plume,
+            &q_sen,
+            &geom,
+            &[true],
+            true,
+            true,
+            Some(nlev - 2),
+            None,
+            false,
+            nlev,
+            1,
+            None,
+            Some(&cc),
+        )
+        .unwrap();
+        assert!(alt.t_u != plume_base.t_u || alt.q_u != plume_base.q_u);
+    }
+
+    // Land RH trigger & advection boost at jkk < nlev - 2 (dry lowest 2 levels so jkk=nlev-3 runs)
+    let mut q_land = q.clone();
+    q_land[nlev - 1] = 0.002;
+    q_land[nlev - 2] = 0.002;
+    let env_land = diagnose_convective_env_init_batch(
+        &t, &q_land, &q_sen, None, None, &geom, &geom_h, &p_h, nlev, 1, None, false, None,
+    )
+    .unwrap();
+    let t_enqa_small = vec![1.0e-7; nlev];
+    let land_base = diagnose_convective_base_batch_with_constants(
+        &env_land.t_enh,
+        &env_land.q_enh,
+        &geom_h,
+        &p_h,
+        &[-1.2e-4],
+        &[-180.0],
+        Some(&t_enqa_small),
+        &[1.0e-4],
+        &t,
+        &q_land,
+        &q_sen,
+        &geom,
+        &[true],
+        true,
+        false,
+        None,
+        None,
+        false,
+        nlev,
+        1,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+    for cc in [
+        ConvectionConstants {
+            cubasen_land_rh_trigger: 0.5,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_land_qa_boost: 2_000.0,
+            ..def
+        },
+        ConvectionConstants {
+            cubasen_land_dq_floor: 1.0e-5,
+            ..def
+        },
+    ] {
+        let alt = diagnose_convective_base_batch_with_constants(
+            &env_land.t_enh,
+            &env_land.q_enh,
+            &geom_h,
+            &p_h,
+            &[-1.2e-4],
+            &[-180.0],
+            Some(&t_enqa_small),
+            &[1.0e-4],
+            &t,
+            &q_land,
+            &q_sen,
+            &geom,
+            &[true],
+            true,
+            false,
+            None,
+            None,
+            false,
+            nlev,
+            1,
+            None,
+            Some(&cc),
+        )
+        .unwrap();
+        assert_ne!(alt.cape, land_base.cape);
+    }
+
+    // cubasen_qmax sensitivity on cloud-base interpolation
+    let mut ph_qmax = vec![0.0; nlev + 1];
+    for k in 0..=nlev {
+        ph_qmax[k] = 20_000.0 + (k as f64) * 5_000.0;
+    }
+    let mut p_qmax = vec![0.0; nlev];
+    let mut t_qmax = vec![0.0; nlev];
+    let mut z_hq = vec![0.0; nlev + 1];
+    let mut z_q = vec![0.0; nlev];
+    for k in (0..nlev).rev() {
+        p_qmax[k] = 0.5 * (ph_qmax[k] + ph_qmax[k + 1]);
+        z_hq[k] = z_hq[k + 1] + 7_500.0 * (ph_qmax[k + 1] / ph_qmax[k]).ln();
+        z_q[k] = 0.5 * (z_hq[k] + z_hq[k + 1]);
+        t_qmax[k] = (300.0 - 0.008 * z_q[k]).max(200.0);
+    }
+    let q_qmax = vec![0.011; nlev];
+    let geom_q: Vec<f64> = z_q.iter().map(|&zv| zv * RG).collect();
+    let geom_hq: Vec<f64> = z_hq.iter().map(|&zv| zv * RG).collect();
+    let q_sen_q: Vec<f64> = (0..nlev)
+        .map(|k| {
+            satur_conv_with_tc(
+                p_qmax[k],
+                t_qmax[k],
+                SaturFlag::Convection,
+                false,
+                38.0,
+                1.0 / 38.0,
+                DefaultThermo,
+            )
+        })
+        .collect();
+    let env_q = diagnose_convective_env_init_batch(
+        &t_qmax, &q_qmax, &q_sen_q, None, None, &geom_q, &geom_hq, &ph_qmax, nlev, 1, None, false,
+        None,
+    )
+    .unwrap();
+    let qmax_base = diagnose_convective_base_batch_with_constants(
+        &env_q.t_enh,
+        &env_q.q_enh,
+        &geom_hq,
+        &ph_qmax,
+        &[-5.0e-5],
+        &[-80.0],
+        None,
+        &[0.1],
+        &t_qmax,
+        &q_qmax,
+        &q_sen_q,
+        &geom_q,
+        &[false],
+        true,
+        false,
+        Some(nlev - 2),
+        None,
+        false,
+        nlev,
+        1,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+    let qmax_alt = diagnose_convective_base_batch_with_constants(
+        &env_q.t_enh,
+        &env_q.q_enh,
+        &geom_hq,
+        &ph_qmax,
+        &[-5.0e-5],
+        &[-80.0],
+        None,
+        &[0.1],
+        &t_qmax,
+        &q_qmax,
+        &q_sen_q,
+        &geom_q,
+        &[false],
+        true,
+        false,
+        Some(nlev - 2),
+        None,
+        false,
+        nlev,
+        1,
+        None,
+        Some(&ConvectionConstants {
+            cubasen_qmax: 0.001,
+            ..def
+        }),
+    )
+    .unwrap();
+    assert!(
+        qmax_alt.kbotsc != qmax_base.kbotsc
+            || qmax_alt.kcbot != qmax_base.kcbot
+            || qmax_alt.w_ubase != qmax_base.w_ubase
+    );
+
+    // ThermodynamicConstants Tetens/triple-point propagation through cubasen_col
+    let cus_tc = ThermodynamicConstants {
+        es_triple_point: 630.0,
+        r3les: 17.8,
+        r4les: 29.0,
+        rtice_offset: 15.0,
+        ..ThermodynamicConstants::default()
+    };
+    let tc_alt = diagnose_convective_base_batch_with_constants(
+        &env.t_enh,
+        &env.q_enh,
+        &geom_h,
+        &p_h,
+        &[-1.2e-4],
+        &[-180.0],
+        Some(&t_enqa),
+        &[1.0e-4],
+        &t,
+        &q,
+        &q_sen,
+        &geom,
+        &[true],
+        true,
+        false,
+        None,
+        None,
+        false,
+        nlev,
+        1,
+        Some(&cus_tc),
+        Some(&def),
+    )
+    .unwrap();
+    assert!(tc_alt.cape != base.cape || tc_alt.t_u != base.t_u);
+
+    // VDFHGHTN rmfcfl CFL mass-flux cap sensitivity (dry BL so kpbltype <= 1)
+    let u = vec![8.0; nlev];
+    let v = vec![1.0; nlev];
+    let mut t_pbl = t.clone();
+    for tk in &mut t_pbl[..12] {
+        *tk += 12.0;
+    }
+    t_pbl[nlev - 1] += 3.0;
+    t_pbl[nlev - 2] += 1.5;
+    let q_pbl = vec![1.0e-5; nlev];
+    let edmf_base = diagnose_edmf_pbl_batch_with_constants(
+        &t_pbl,
+        &q_pbl,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &geom_h,
+        &[900.0],
+        &[0.15],
+        &[-0.18],
+        &[-1.0e-5],
+        None,
+        None,
+        &[true],
+        10_000.0,
+        true,
+        false,
+        None,
+        nlev,
+        1,
+        None,
+        Some(&def),
+    )
+    .unwrap();
+    let edmf_cfl = diagnose_edmf_pbl_batch_with_constants(
+        &t_pbl,
+        &q_pbl,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &geom_h,
+        &[900.0],
+        &[0.15],
+        &[-0.18],
+        &[-1.0e-5],
+        None,
+        None,
+        &[true],
+        10_000.0,
+        true,
+        false,
+        None,
+        nlev,
+        1,
+        None,
+        Some(&ConvectionConstants {
+            rmfcfl: 0.01,
+            ..def
+        }),
+    )
+    .unwrap();
+    assert_ne!(edmf_cfl.mflx, edmf_base.mflx);
+}

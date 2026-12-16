@@ -8,7 +8,7 @@
 use fullpos_core::constants::RLMLT;
 use fullpos_core::fast_math::fast_exp_f64;
 use fullpos_core::streaming::for_each_col_tile_work;
-use fullpos_core::thermo::foealfa_with_tref;
+use fullpos_core::thermo::foealfa_with_span;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
@@ -21,8 +21,7 @@ use super::{
     ConvectionConstants, ResolvedConvectionConstants, NO_LEVEL_U32,
 };
 use crate::moist_thermo::{
-    cuadjtq_conv_point, foealfcu_with_span, foeewm_with_tc, CuadjtqMode, MoistThermoSource, R3IES,
-    R3LES, R4IES, R4LES, ZQMAX,
+    cuadjtq_conv_point, foealfcu_with_span, foeewm_with_tc, CuadjtqMode, MoistThermoSource, ZQMAX,
 };
 
 // ---------------------------------------------------------------------------
@@ -74,9 +73,9 @@ fn cuadjtqs_updraft_point(p: f64, t: f64, q: f64, tc: CustomThermo) -> (f64, f64
     }
     let t_ref = tc.t_ref();
     let (r3es, r4es, aldcp) = if t > t_ref {
-        (R3LES, R4LES, tc.ralvdcp())
+        (tc.r3les(), tc.r4les(), tc.ralvdcp())
     } else {
-        (R3IES, R4IES, tc.ralsdcp())
+        (tc.r3ies(), tc.r4ies(), tc.ralsdcp())
     };
     let r5alcp = r3es * (t_ref - r4es) * aldcp;
     let zqp = 1.0 / p;
@@ -943,8 +942,10 @@ fn cupdra_col(
     let inv_g = 1.0 / g;
     let t_ref = tc.t_ref();
     let ralfdcp = tc.ralfdcp();
-    let r5les = R3LES * (t_ref - R4LES);
-    let r5ies = R3IES * (t_ref - R4IES);
+    let r4les = tc.r4les();
+    let r4ies = tc.r4ies();
+    let r5les = tc.r3les() * (t_ref - r4les);
+    let r5ies = tc.r3ies() * (t_ref - r4ies);
     let rplrg = cc.rplrg;
     let zaw = cc.cupdra_buo_weight;
     let zbw = cc.cupdra_drag_weight;
@@ -1027,15 +1028,15 @@ fn cupdra_col(
         if sc.l_u[k] > 0.0 && sc.klab[k + 1] == 1 {
             let ik = k + 1;
             let t_ik = sc.t_u[ik];
-            let zalfaw = foealfa_with_tref(t_ik, t_ref);
+            let zalfaw = foealfa_with_span(t_ik, t_ref, tc.rtice_offset(), tc.inv_rtice_span());
             let z1dph = 1.0 / sc.p_h[ik];
             let zesdp = foeewm_with_tc(t_ik, tc) * z1dph;
-            let mut zqsu = clamp_max_nan(zesdp, 0.5);
+            let mut zqsu = clamp_max_nan(zesdp, cc.cubasen_qmax);
             let zcor_q = 1.0 / (1.0 - retv * zqsu);
             zqsu *= zcor_q;
             let zdq = sc.q_u[ik] - zqsu;
-            let zfacw = r5les / (t_ik - R4LES).powi(2);
-            let zfaci = r5ies / (t_ik - R4IES).powi(2);
+            let zfacw = r5les / (t_ik - r4les).powi(2);
+            let zfaci = r5ies / (t_ik - r4ies).powi(2);
             let zfac = zalfaw * zfacw + (1.0 - zalfaw) * zfaci;
             let zcor_e = 1.0 / (1.0 - retv * zesdp);
             let zdqsdt = zfac * zcor_e * zqsu;

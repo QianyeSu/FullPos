@@ -10,7 +10,7 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::error_to_py;
 use crate::ffi::{extract_mapping_items, extract_opt_f64, unknown_key_err};
 
-const FIELD_NAMES: [&str; 11] = [
+const FIELD_NAMES: [&str; 17] = [
     "rd",
     "rv",
     "retv",
@@ -22,9 +22,15 @@ const FIELD_NAMES: [&str; 11] = [
     "t_ref",
     "top_pressure",
     "standard_surface_pressure",
+    "es_triple_point",
+    "r3les",
+    "r4les",
+    "r3ies",
+    "r4ies",
+    "rtice_offset",
 ];
 
-fn field_pairs(c: &RustThermodynamicConstants) -> [(&'static str, f64); 11] {
+fn field_pairs(c: &RustThermodynamicConstants) -> [(&'static str, f64); 17] {
     [
         ("rd", c.rd),
         ("rv", c.rv),
@@ -37,17 +43,13 @@ fn field_pairs(c: &RustThermodynamicConstants) -> [(&'static str, f64); 11] {
         ("t_ref", c.t_ref),
         ("top_pressure", c.top_pressure),
         ("standard_surface_pressure", c.standard_surface_pressure),
+        ("es_triple_point", c.es_triple_point),
+        ("r3les", c.r3les),
+        ("r4les", c.r4les),
+        ("r3ies", c.r3ies),
+        ("r4ies", c.r4ies),
+        ("rtice_offset", c.rtice_offset),
     ]
-}
-
-fn with_optional_standard_surface_pressure(
-    tc: RustThermodynamicConstants,
-    standard_surface_pressure: Option<f64>,
-) -> PyResult<RustThermodynamicConstants> {
-    match standard_surface_pressure {
-        Some(p0) => tc.with_standard_surface_pressure(p0).map_err(error_to_py),
-        None => Ok(tc),
-    }
 }
 
 fn parse_mapping_to_rust(
@@ -56,7 +58,7 @@ fn parse_mapping_to_rust(
 ) -> PyResult<RustThermodynamicConstants> {
     let items = extract_mapping_items(py, mapping, "ThermodynamicConstants")?;
 
-    let mut seen: HashSet<&'static str> = HashSet::with_capacity(11);
+    let mut seen: HashSet<&'static str> = HashSet::with_capacity(FIELD_NAMES.len());
     let mut rd = None;
     let mut rv = None;
     let mut retv = None;
@@ -68,6 +70,12 @@ fn parse_mapping_to_rust(
     let mut t_ref = None;
     let mut top_pressure = None;
     let mut standard_surface_pressure = None;
+    let mut es_triple_point = None;
+    let mut r3les = None;
+    let mut r4les = None;
+    let mut r3ies = None;
+    let mut r4ies = None;
+    let mut rtice_offset = None;
 
     for (k, v) in items {
         let slot: (&'static str, &mut Option<f64>) = match k.as_str() {
@@ -84,6 +92,12 @@ fn parse_mapping_to_rust(
             "standard_surface_pressure" => {
                 ("standard_surface_pressure", &mut standard_surface_pressure)
             }
+            "es_triple_point" => ("es_triple_point", &mut es_triple_point),
+            "r3les" => ("r3les", &mut r3les),
+            "r4les" => ("r4les", &mut r4les),
+            "r3ies" => ("r3ies", &mut r3ies),
+            "r4ies" => ("r4ies", &mut r4ies),
+            "rtice_offset" => ("rtice_offset", &mut rtice_offset),
             _ => {
                 return Err(unknown_key_err("ThermodynamicConstants", &k, &FIELD_NAMES));
             }
@@ -96,7 +110,7 @@ fn parse_mapping_to_rust(
         *slot.1 = extract_opt_f64(Some(&v), slot.0)?;
     }
 
-    let inner = RustThermodynamicConstants::from_overrides_full(
+    RustThermodynamicConstants::from_overrides_all(
         rd,
         rv,
         retv,
@@ -107,9 +121,15 @@ fn parse_mapping_to_rust(
         lv,
         t_ref,
         top_pressure,
+        standard_surface_pressure,
+        es_triple_point,
+        r3les,
+        r4les,
+        r3ies,
+        r4ies,
+        rtice_offset,
     )
-    .map_err(error_to_py)?;
-    with_optional_standard_surface_pressure(inner, standard_surface_pressure)
+    .map_err(error_to_py)
 }
 
 /// Extract optional thermodynamic constants for kernel bindings.
@@ -162,7 +182,13 @@ impl ThermodynamicConstants {
         lv=None,
         t_ref=None,
         top_pressure=None,
-        standard_surface_pressure=None
+        standard_surface_pressure=None,
+        es_triple_point=None,
+        r3les=None,
+        r4les=None,
+        r3ies=None,
+        r4ies=None,
+        rtice_offset=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -177,8 +203,14 @@ impl ThermodynamicConstants {
         t_ref: Option<&Bound<'_, PyAny>>,
         top_pressure: Option<&Bound<'_, PyAny>>,
         standard_surface_pressure: Option<&Bound<'_, PyAny>>,
+        es_triple_point: Option<&Bound<'_, PyAny>>,
+        r3les: Option<&Bound<'_, PyAny>>,
+        r4les: Option<&Bound<'_, PyAny>>,
+        r3ies: Option<&Bound<'_, PyAny>>,
+        r4ies: Option<&Bound<'_, PyAny>>,
+        rtice_offset: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let inner = RustThermodynamicConstants::from_overrides_full(
+        let inner = RustThermodynamicConstants::from_overrides_all(
             extract_opt_f64(rd, "rd")?,
             extract_opt_f64(rv, "rv")?,
             extract_opt_f64(retv, "retv")?,
@@ -189,12 +221,15 @@ impl ThermodynamicConstants {
             extract_opt_f64(lv, "lv")?,
             extract_opt_f64(t_ref, "t_ref")?,
             extract_opt_f64(top_pressure, "top_pressure")?,
+            extract_opt_f64(standard_surface_pressure, "standard_surface_pressure")?,
+            extract_opt_f64(es_triple_point, "es_triple_point")?,
+            extract_opt_f64(r3les, "r3les")?,
+            extract_opt_f64(r4les, "r4les")?,
+            extract_opt_f64(r3ies, "r3ies")?,
+            extract_opt_f64(r4ies, "r4ies")?,
+            extract_opt_f64(rtice_offset, "rtice_offset")?,
         )
         .map_err(error_to_py)?;
-        let inner = with_optional_standard_surface_pressure(
-            inner,
-            extract_opt_f64(standard_surface_pressure, "standard_surface_pressure")?,
-        )?;
         Ok(Self { inner })
     }
 
@@ -263,6 +298,36 @@ impl ThermodynamicConstants {
     }
 
     #[getter]
+    fn es_triple_point(&self) -> f64 {
+        self.inner.es_triple_point
+    }
+
+    #[getter]
+    fn r3les(&self) -> f64 {
+        self.inner.r3les
+    }
+
+    #[getter]
+    fn r4les(&self) -> f64 {
+        self.inner.r4les
+    }
+
+    #[getter]
+    fn r3ies(&self) -> f64 {
+        self.inner.r3ies
+    }
+
+    #[getter]
+    fn r4ies(&self) -> f64 {
+        self.inner.r4ies
+    }
+
+    #[getter]
+    fn rtice_offset(&self) -> f64 {
+        self.inner.rtice_offset
+    }
+
+    #[getter]
     fn rkappa(&self) -> f64 {
         self.inner.rkappa()
     }
@@ -305,7 +370,13 @@ impl ThermodynamicConstants {
         lv=None,
         t_ref=None,
         top_pressure=None,
-        standard_surface_pressure=None
+        standard_surface_pressure=None,
+        es_triple_point=None,
+        r3les=None,
+        r4les=None,
+        r3ies=None,
+        r4ies=None,
+        rtice_offset=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn replace(
@@ -321,6 +392,12 @@ impl ThermodynamicConstants {
         t_ref: Option<&Bound<'_, PyAny>>,
         top_pressure: Option<&Bound<'_, PyAny>>,
         standard_surface_pressure: Option<&Bound<'_, PyAny>>,
+        es_triple_point: Option<&Bound<'_, PyAny>>,
+        r3les: Option<&Bound<'_, PyAny>>,
+        r4les: Option<&Bound<'_, PyAny>>,
+        r3ies: Option<&Bound<'_, PyAny>>,
+        r4ies: Option<&Bound<'_, PyAny>>,
+        rtice_offset: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let new_rd = extract_opt_f64(rd, "rd")?;
         let new_rv = extract_opt_f64(rv, "rv")?;
@@ -338,9 +415,7 @@ impl ThermodynamicConstants {
                 }
             }
         };
-        let final_std_p0 = extract_opt_f64(standard_surface_pressure, "standard_surface_pressure")?
-            .unwrap_or(self.inner.standard_surface_pressure);
-        let inner = RustThermodynamicConstants::from_overrides_full(
+        let inner = RustThermodynamicConstants::from_overrides_all(
             Some(final_rd),
             Some(final_rv),
             effective_retv,
@@ -351,8 +426,20 @@ impl ThermodynamicConstants {
             Some(extract_opt_f64(lv, "lv")?.unwrap_or(self.inner.lv)),
             Some(extract_opt_f64(t_ref, "t_ref")?.unwrap_or(self.inner.t_ref)),
             Some(extract_opt_f64(top_pressure, "top_pressure")?.unwrap_or(self.inner.top_pressure)),
+            Some(
+                extract_opt_f64(standard_surface_pressure, "standard_surface_pressure")?
+                    .unwrap_or(self.inner.standard_surface_pressure),
+            ),
+            Some(
+                extract_opt_f64(es_triple_point, "es_triple_point")?
+                    .unwrap_or(self.inner.es_triple_point),
+            ),
+            Some(extract_opt_f64(r3les, "r3les")?.unwrap_or(self.inner.r3les)),
+            Some(extract_opt_f64(r4les, "r4les")?.unwrap_or(self.inner.r4les)),
+            Some(extract_opt_f64(r3ies, "r3ies")?.unwrap_or(self.inner.r3ies)),
+            Some(extract_opt_f64(r4ies, "r4ies")?.unwrap_or(self.inner.r4ies)),
+            Some(extract_opt_f64(rtice_offset, "rtice_offset")?.unwrap_or(self.inner.rtice_offset)),
         )
-        .and_then(|c| c.with_standard_surface_pressure(final_std_p0))
         .map_err(error_to_py)?;
         Ok(Self { inner })
     }

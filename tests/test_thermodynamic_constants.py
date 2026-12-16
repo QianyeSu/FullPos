@@ -97,6 +97,12 @@ def test_thermodynamic_constants_exports_immutability_and_lazy_import() -> None:
     assert default.t_ref == 273.16
     assert default.top_pressure == 0.1
     assert default.standard_surface_pressure == 101_325.0
+    assert default.es_triple_point == 611.21
+    assert default.r3les == 17.502
+    assert default.r4les == 32.19
+    assert default.r3ies == 22.587
+    assert default.r4ies == -0.7
+    assert default.rtice_offset == 23.0
     assert default.rkappa == pytest.approx(default.rd / default.cp_dry, rel=0.0, abs=1e-15)
     assert default.overrides() == {}
     assert repr(default) == "ThermodynamicConstants()"
@@ -164,6 +170,10 @@ def test_thermodynamic_constants_validation_errors() -> None:
         "t_ref",
         "top_pressure",
         "standard_surface_pressure",
+        "es_triple_point",
+        "r3les",
+        "r3ies",
+        "rtice_offset",
     )
     for field in fields:
         for bad in (0.0, -1.5, float("nan"), float("inf"), float("-inf")):
@@ -171,6 +181,18 @@ def test_thermodynamic_constants_validation_errors() -> None:
                 ThermodynamicConstants(**{field: bad})
         with pytest.raises(TypeError):
             ThermodynamicConstants(**{field: True})  # type: ignore[arg-type]
+
+    for field in ("r4les", "r4ies"):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError):
+                ThermodynamicConstants(**{field: bad})
+        with pytest.raises(TypeError):
+            ThermodynamicConstants(**{field: True})  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        ThermodynamicConstants(r4les=273.16)
+    with pytest.raises(ValueError):
+        ThermodynamicConstants(r4ies=272.5)
 
     # Derived retv <= 0 when rv <= rd
     with pytest.raises(ValueError):
@@ -839,3 +861,61 @@ def test_standard_surface_pressure_python_override_and_streaming_parity() -> Non
             )
         stream_out = acc.finalize()
         np.testing.assert_allclose(stream_out, mono_ref, rtol=1e-12, atol=1e-10)
+
+
+def test_tetens_and_triple_point_constants_sensitivity() -> None:
+    from fullpos import ThermodynamicConstants, diagnose_relative_humidity
+
+    tc_def = ThermodynamicConstants()
+    tc_tet = ThermodynamicConstants(
+        es_triple_point=612.0,
+        r3les=17.6,
+        r4les=30.0,
+        r3ies=22.5,
+        r4ies=-1.0,
+        rtice_offset=18.0,
+    )
+    assert not tc_tet.is_default
+    assert tc_tet.overrides() == {
+        "es_triple_point": 612.0,
+        "r3les": 17.6,
+        "r4les": 30.0,
+        "r3ies": 22.5,
+        "r4ies": -1.0,
+        "rtice_offset": 18.0,
+    }
+    assert ThermodynamicConstants.from_mapping(tc_tet.to_dict()) == tc_tet
+    assert pickle.loads(pickle.dumps(tc_tet)) == tc_tet
+    assert tc_tet.replace(es_triple_point=611.21).es_triple_point == 611.21
+    assert "es_triple_point=612.0" in repr(tc_tet)
+
+    t_da = xr.DataArray(
+        np.array([[225.0], [260.0], [290.0]], dtype=np.float64),
+        dims=("level", "col"),
+        coords={"level": np.array([25_000.0, 60_000.0, 95_000.0])},
+    )
+    q_da = xr.DataArray(
+        np.array([[2.0e-5], [5.0e-4], [5.0e-3]], dtype=np.float64),
+        dims=("level", "col"),
+        coords={"level": t_da.coords["level"]},
+    )
+
+    rh_none = diagnose_relative_humidity(t_da, q_da, pressure=t_da.coords["level"], clip=False)
+    rh_def = diagnose_relative_humidity(
+        t_da, q_da, pressure=t_da.coords["level"], clip=False, constants=tc_def
+    )
+    np.testing.assert_array_equal(rh_none.values, rh_def.values)
+
+    for ov in (
+        {"es_triple_point": 620.0},
+        {"r3les": 18.0},
+        {"r4les": 30.0},
+        {"r3ies": 23.0},
+        {"r4ies": -2.0},
+        {"rtice_offset": 15.0},
+    ):
+        rh_alt = diagnose_relative_humidity(
+            t_da, q_da, pressure=t_da.coords["level"], clip=False, constants=ov
+        )
+        assert not np.allclose(rh_alt.values, rh_none.values, rtol=1e-7, atol=0.0)
+        assert "constants(" in rh_alt.attrs["history"]

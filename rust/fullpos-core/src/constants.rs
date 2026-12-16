@@ -123,8 +123,20 @@ pub const RLSZER: f64 = RLSTT + RTT * (RCS - RCPV);
 /// Latent heat of melting at `T = RTT` [J kg-1].
 pub const RLMLT: f64 = RLSTT - RLVTT;
 
-/// Saturation vapour pressure at `T = RTT` [Pa].
+/// Saturation vapour pressure at `T = RTT` [Pa] (`YOMCST::RESTT`).
 pub const RESTT: f64 = 611.14;
+/// Triple-point saturation vapour pressure [Pa] (`YOETHF`, `suethf.F90`, `(RETV + 1) * R2ES`).
+pub const ES_TRIPLE_POINT: f64 = 611.21;
+/// Tetens numerator coefficient over liquid water (`YOETHF::R3LES`).
+pub const R3LES: f64 = 17.502;
+/// Tetens temperature offset over liquid water [K] (`YOETHF::R4LES`).
+pub const R4LES: f64 = 32.19;
+/// Tetens numerator coefficient over ice (`YOETHF::R3IES`).
+pub const R3IES: f64 = 22.587;
+/// Tetens temperature offset over ice [K] (`YOETHF::R4IES`).
+pub const R4IES: f64 = -0.7;
+/// Mixed-phase cloud ice threshold offset below `T_ref` [K] (`YOETHF::RTWAT - YOETHF::RTICE`).
+pub const RTICE_OFFSET: f64 = 23.0;
 /// Saturation curve gamma coefficient over water.
 pub const RGAMW: f64 = (RCW - RCPV) / RV;
 /// Saturation curve beta coefficient over water.

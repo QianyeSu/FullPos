@@ -23,7 +23,7 @@ use fullpos_core::streaming::{
     take_or_clone_vec, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
     STREAM_TILE_COLS,
 };
-use fullpos_core::thermo::saturation_vapor_pressure_scaled;
+use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
@@ -34,7 +34,7 @@ use fullpos_core::{
 
 use crate::aerosol::AerosolExtinctionModel;
 use crate::moist_thermo::{
-    satur_qsat_with_moist_opt, MoistThermoConstants, R3IES, R3LES, R4IES, R4LES,
+    resolve_liquid_r2es, resolve_liquid_tetens, satur_qsat_with_moist_opt, MoistThermoConstants,
 };
 
 // ---------------------------------------------------------------------------
@@ -1401,10 +1401,22 @@ fn eval_diag_clouds_twetb_c<C: ThermoConstSource, CF: CloudFogConstSource>(
     let t_ref = tc.t_ref();
     let r2es = tc.r2es();
     let ew = if t >= t_ref {
-        saturation_vapor_pressure_scaled(t, t_ref, r2es, true)
+        saturation_vapor_pressure_tetens(
+            t,
+            t_ref,
+            r2es,
+            true,
+            tc.r3les(),
+            tc.r4les(),
+            tc.r3ies(),
+            tc.r4ies(),
+            tc.rtice_offset(),
+            tc.inv_rtice_span(),
+        )
     } else {
-        let t_safe = clamp_min_nan(t, R4IES + 1.0);
-        r2es * fast_exp_f64(R3IES * (t_safe - t_ref) / (t_safe - R4IES))
+        let r4ies = tc.r4ies();
+        let t_safe = clamp_min_nan(t, r4ies + 1.0);
+        r2es * fast_exp_f64(tc.r3ies() * (t_safe - t_ref) / (t_safe - r4ies))
     };
     let zqs0 = clamp_max_nan(ew / p, 0.5);
     let zqsice = zqs0 / (1.0 - tc.retv() * zqs0);
@@ -2307,12 +2319,10 @@ fn eval_surface_rh_and_td_dep<C: ThermoConstSource>(
     if q >= qs {
         return (rh, 0.0);
     }
-    let (r3les, r4les) = match mc_opt {
-        Some(m) => (m.r3les, m.r4les),
-        None => (R3LES, R4LES),
-    };
+    let (r3les, r4les) = resolve_liquid_tetens(tc, mc_opt);
+    let r2es = resolve_liquid_r2es(tc, mc_opt);
     let q_pos = clamp_min_nan(q, 1.0e-12);
-    let za = fast_ln_f64((q_pos * p) / (tc.r2es() * (1.0 + tc.retv() * q_pos)));
+    let za = fast_ln_f64((q_pos * p) / (r2es * (1.0 + tc.retv() * q_pos)));
     let denom = za - r3les;
     if denom.abs() < 1.0e-12 {
         return (rh, f64::NAN);

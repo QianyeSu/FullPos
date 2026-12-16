@@ -416,484 +416,322 @@ fn extract_low_level_edr_config(
 // EddyDiffusivityConstants (`VDFEXCU`)
 // ---------------------------------------------------------------------------
 
-const EDDY_ALL_FIELDS: &[&str] = &[
-    "lrdiff_strato",
-    "ndiff_strato",
-    "truncate_ptrop_pa",
-    "trop_press_diff_pa",
-    "rdiff_strato_upper_pa",
-    "strato_ri_crit",
-    "strato_min_factor",
-    "plam",
-    "lmin_m",
-    "lmax_stable_m",
-    "zcb",
-    "zcd",
-    "zricri",
-    "zentrsfc",
-    "zentrrad",
-    "k_max_m2_s",
-    "rplrg",
-    "rpldare",
-    "troplev_n2_threshold",
-    "troplev_p_min_pa",
-    "troplev_p_max_pa",
-    "zeps",
-    "zdtv_min_k",
-];
+macro_rules! define_eddy_constants {
+    (
+        bools: [$($b:ident),+ $(,)?],
+        u8s: [$($u:ident),+ $(,)?],
+        floats: [$($f:ident),+ $(,)?]
+    ) => {
+        const EDDY_BOOL_FIELDS: &[&str] = &[$(stringify!($b)),+];
+        const EDDY_U8_FIELDS: &[&str] = &[$(stringify!($u)),+];
+        const EDDY_F64_FIELDS: &[&str] = &[$(stringify!($f)),+];
+        const EDDY_ALL_FIELDS: &[&str] = &[
+            $(stringify!($b),)+ $(stringify!($u),)+ $(stringify!($f)),+
+        ];
 
-fn eddy_f64_mut<'a>(
-    c: &'a mut RustEddyDiffusivityConstants,
-    key: &str,
-) -> Option<(&'static str, &'a mut f64)> {
-    match key {
-        "trop_press_diff_pa" => Some(("trop_press_diff_pa", &mut c.trop_press_diff_pa)),
-        "rdiff_strato_upper_pa" => Some(("rdiff_strato_upper_pa", &mut c.rdiff_strato_upper_pa)),
-        "strato_ri_crit" => Some(("strato_ri_crit", &mut c.strato_ri_crit)),
-        "strato_min_factor" => Some(("strato_min_factor", &mut c.strato_min_factor)),
-        "plam" => Some(("plam", &mut c.plam)),
-        "lmin_m" => Some(("lmin_m", &mut c.lmin_m)),
-        "lmax_stable_m" => Some(("lmax_stable_m", &mut c.lmax_stable_m)),
-        "zcb" => Some(("zcb", &mut c.zcb)),
-        "zcd" => Some(("zcd", &mut c.zcd)),
-        "zricri" => Some(("zricri", &mut c.zricri)),
-        "zentrsfc" => Some(("zentrsfc", &mut c.zentrsfc)),
-        "zentrrad" => Some(("zentrrad", &mut c.zentrrad)),
-        "k_max_m2_s" => Some(("k_max_m2_s", &mut c.k_max_m2_s)),
-        "rplrg" => Some(("rplrg", &mut c.rplrg)),
-        "rpldare" => Some(("rpldare", &mut c.rpldare)),
-        "troplev_n2_threshold" => Some(("troplev_n2_threshold", &mut c.troplev_n2_threshold)),
-        "troplev_p_min_pa" => Some(("troplev_p_min_pa", &mut c.troplev_p_min_pa)),
-        "troplev_p_max_pa" => Some(("troplev_p_max_pa", &mut c.troplev_p_max_pa)),
-        "zeps" => Some(("zeps", &mut c.zeps)),
-        "zdtv_min_k" => Some(("zdtv_min_k", &mut c.zdtv_min_k)),
-        _ => None,
-    }
-}
-
-fn eddy_bool_mut<'a>(
-    c: &'a mut RustEddyDiffusivityConstants,
-    key: &str,
-) -> Option<(&'static str, &'a mut bool)> {
-    match key {
-        "lrdiff_strato" => Some(("lrdiff_strato", &mut c.lrdiff_strato)),
-        "truncate_ptrop_pa" => Some(("truncate_ptrop_pa", &mut c.truncate_ptrop_pa)),
-        _ => None,
-    }
-}
-
-#[inline(never)]
-fn eddy_to_dict<'py>(
-    py: Python<'py>,
-    c: &RustEddyDiffusivityConstants,
-    only_overrides: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let mut cur = *c;
-    let mut def = RustEddyDiffusivityConstants::default();
-    let d = PyDict::new(py);
-    for &key in EDDY_ALL_FIELDS {
-        if key == "ndiff_strato" {
-            if !only_overrides || cur.ndiff_strato != def.ndiff_strato {
-                d.set_item(key, cur.ndiff_strato)?;
-            }
-        } else if let Some((_, slot)) = eddy_f64_mut(&mut cur, key) {
-            let (_, dslot) = eddy_f64_mut(&mut def, key).expect("known f64 field");
-            if !only_overrides || *slot != *dslot {
-                d.set_item(key, *slot)?;
-            }
-        } else if let Some((_, slot)) = eddy_bool_mut(&mut cur, key) {
-            let (_, dslot) = eddy_bool_mut(&mut def, key).expect("known bool field");
-            if !only_overrides || *slot != *dslot {
-                d.set_item(key, *slot)?;
+        fn eddy_bool_mut<'a>(
+            c: &'a mut RustEddyDiffusivityConstants,
+            key: &str,
+        ) -> Option<(&'static str, &'a mut bool)> {
+            match key {
+                $(stringify!($b) => Some((stringify!($b), &mut c.$b)),)+
+                _ => None,
             }
         }
-    }
-    Ok(d)
+
+        fn eddy_u8_mut<'a>(
+            c: &'a mut RustEddyDiffusivityConstants,
+            key: &str,
+        ) -> Option<(&'static str, &'a mut u8)> {
+            match key {
+                $(stringify!($u) => Some((stringify!($u), &mut c.$u)),)+
+                _ => None,
+            }
+        }
+
+        fn eddy_f64_mut<'a>(
+            c: &'a mut RustEddyDiffusivityConstants,
+            key: &str,
+        ) -> Option<(&'static str, &'a mut f64)> {
+            match key {
+                $(stringify!($f) => Some((stringify!($f), &mut c.$f)),)+
+                _ => None,
+            }
+        }
+
+        fn eddy_bool_values(c: &RustEddyDiffusivityConstants) -> [bool; EDDY_BOOL_FIELDS.len()] {
+            [$(c.$b),+]
+        }
+
+        fn eddy_u8_values(c: &RustEddyDiffusivityConstants) -> [u8; EDDY_U8_FIELDS.len()] {
+            [$(c.$u),+]
+        }
+
+        fn eddy_f64_values(c: &RustEddyDiffusivityConstants) -> [f64; EDDY_F64_FIELDS.len()] {
+            [$(c.$f),+]
+        }
+
+        #[inline(never)]
+        fn eddy_to_dict<'py>(
+            py: Python<'py>,
+            c: &RustEddyDiffusivityConstants,
+            only_overrides: bool,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            let def = RustEddyDiffusivityConstants::default();
+            let d = PyDict::new(py);
+            for ((&name, val), dval) in EDDY_BOOL_FIELDS
+                .iter()
+                .zip(eddy_bool_values(c))
+                .zip(eddy_bool_values(&def))
+            {
+                if !only_overrides || val != dval {
+                    d.set_item(name, val)?;
+                }
+            }
+            for ((&name, val), dval) in EDDY_U8_FIELDS
+                .iter()
+                .zip(eddy_u8_values(c))
+                .zip(eddy_u8_values(&def))
+            {
+                if !only_overrides || val != dval {
+                    d.set_item(name, val)?;
+                }
+            }
+            for ((&name, val), dval) in EDDY_F64_FIELDS
+                .iter()
+                .zip(eddy_f64_values(c))
+                .zip(eddy_f64_values(&def))
+            {
+                if !only_overrides || val != dval {
+                    d.set_item(name, val)?;
+                }
+            }
+            Ok(d)
+        }
+
+        fn set_eddy_field(
+            inner: &mut RustEddyDiffusivityConstants,
+            key: &str,
+            val: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<&'static str> {
+            if let Some((canon, slot)) = eddy_bool_mut(inner, key) {
+                if let Some(parsed) = extract_opt_bool(val, canon)? {
+                    *slot = parsed;
+                }
+                return Ok(canon);
+            }
+            if let Some((canon, slot)) = eddy_u8_mut(inner, key) {
+                if let Some(parsed) = extract_opt_u8(val, canon)? {
+                    *slot = parsed;
+                }
+                return Ok(canon);
+            }
+            if let Some((canon, slot)) = eddy_f64_mut(inner, key) {
+                if let Some(parsed) = extract_opt_f64(val, canon)? {
+                    *slot = parsed;
+                }
+                return Ok(canon);
+            }
+            Err(unknown_key_err(
+                "EddyDiffusivityConstants",
+                key,
+                EDDY_ALL_FIELDS,
+            ))
+        }
+
+        #[inline(never)]
+        fn parse_eddy_constants_mapping(
+            py: Python<'_>,
+            mapping: &Bound<'_, PyAny>,
+        ) -> PyResult<RustEddyDiffusivityConstants> {
+            let items = extract_mapping_items(py, mapping, "EddyDiffusivityConstants")?;
+            let mut seen: HashSet<&'static str> = HashSet::with_capacity(EDDY_ALL_FIELDS.len());
+            let mut inner = RustEddyDiffusivityConstants::default();
+            for (k, v) in items {
+                let canon = set_eddy_field(&mut inner, &k, Some(&v))?;
+                if !seen.insert(canon) {
+                    return Err(PyValueError::new_err(format!(
+                        "duplicate EddyDiffusivityConstants field {k:?}"
+                    )));
+                }
+            }
+            inner.validate().map_err(error_to_py)?;
+            Ok(inner)
+        }
+
+        #[inline(never)]
+        fn apply_eddy_kwargs(
+            mut inner: RustEddyDiffusivityConstants,
+            bvals: &[Option<&Bound<'_, PyAny>>],
+            uvals: &[Option<&Bound<'_, PyAny>>],
+            fvals: &[Option<&Bound<'_, PyAny>>],
+        ) -> PyResult<PyEddyDiffusivityConstants> {
+            for (&name, opt) in EDDY_BOOL_FIELDS.iter().zip(bvals.iter().copied()) {
+                if let Some(v) = extract_opt_bool(opt, name)? {
+                    let (_, slot) = eddy_bool_mut(&mut inner, name).expect("valid field");
+                    *slot = v;
+                }
+            }
+            for (&name, opt) in EDDY_U8_FIELDS.iter().zip(uvals.iter().copied()) {
+                if let Some(v) = extract_opt_u8(opt, name)? {
+                    let (_, slot) = eddy_u8_mut(&mut inner, name).expect("valid field");
+                    *slot = v;
+                }
+            }
+            for (&name, opt) in EDDY_F64_FIELDS.iter().zip(fvals.iter().copied()) {
+                if let Some(v) = extract_opt_f64(opt, name)? {
+                    let (_, slot) = eddy_f64_mut(&mut inner, name).expect("valid field");
+                    *slot = v;
+                }
+            }
+            inner.validate().map_err(error_to_py)?;
+            Ok(PyEddyDiffusivityConstants { inner })
+        }
+
+        /// Immutable, validated OpenIFS CY50R1 `VDFEXCU` / `SUGWD` vertical eddy diffusivity constants.
+        #[pyclass(
+            name = "EddyDiffusivityConstants",
+            frozen,
+            module = "fullpos._fullpos_rs"
+        )]
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub(crate) struct PyEddyDiffusivityConstants {
+            pub(crate) inner: RustEddyDiffusivityConstants,
+        }
+
+        #[pymethods]
+        impl PyEddyDiffusivityConstants {
+            #[new]
+            #[pyo3(signature = (*, $($b = None,)+ $($u = None,)+ $($f = None),+))]
+            #[allow(clippy::too_many_arguments)]
+            fn new(
+                $($b: Option<&Bound<'_, PyAny>>,)+
+                $($u: Option<&Bound<'_, PyAny>>,)+
+                $($f: Option<&Bound<'_, PyAny>>,)+
+            ) -> PyResult<Self> {
+                apply_eddy_kwargs(
+                    RustEddyDiffusivityConstants::default(),
+                    &[$($b),+],
+                    &[$($u),+],
+                    &[$($f),+],
+                )
+            }
+
+            #[classmethod]
+            fn from_mapping(
+                cls: &Bound<'_, pyo3::types::PyType>,
+                mapping: &Bound<'_, PyAny>,
+            ) -> PyResult<Self> {
+                Ok(Self {
+                    inner: parse_eddy_constants_mapping(cls.py(), mapping)?,
+                })
+            }
+
+            $(
+                #[getter]
+                fn $b(&self) -> bool {
+                    self.inner.$b
+                }
+            )+
+            $(
+                #[getter]
+                fn $u(&self) -> u8 {
+                    self.inner.$u
+                }
+            )+
+            $(
+                #[getter]
+                fn $f(&self) -> f64 {
+                    self.inner.$f
+                }
+            )+
+
+            #[getter]
+            fn is_default(&self) -> bool {
+                self.inner.is_default()
+            }
+
+            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                eddy_to_dict(py, &self.inner, false)
+            }
+
+            fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                eddy_to_dict(py, &self.inner, true)
+            }
+
+            #[pyo3(signature = (*, $($b = None,)+ $($u = None,)+ $($f = None),+))]
+            #[allow(clippy::too_many_arguments)]
+            fn replace(
+                &self,
+                $($b: Option<&Bound<'_, PyAny>>,)+
+                $($u: Option<&Bound<'_, PyAny>>,)+
+                $($f: Option<&Bound<'_, PyAny>>,)+
+            ) -> PyResult<Self> {
+                apply_eddy_kwargs(self.inner, &[$($b),+], &[$($u),+], &[$($f),+])
+            }
+
+            fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+                let ov = eddy_to_dict(py, &self.inner, true)?;
+                mixed_repr("EddyDiffusivityConstants", self.inner.is_default(), ov)
+            }
+
+            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+                let py = other.py();
+                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
+                    Ok((self.inner == rhs.inner)
+                        .into_pyobject(py)?
+                        .to_owned()
+                        .into_any()
+                        .unbind())
+                } else {
+                    Ok(py.NotImplemented())
+                }
+            }
+
+            fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+                let py = slf.py();
+                let from_mapping = slf.get_type().getattr("from_mapping")?;
+                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
+                PyTuple::new(py, [from_mapping, args.into_any()])
+            }
+        }
+    };
 }
 
-fn set_eddy_field(
-    inner: &mut RustEddyDiffusivityConstants,
-    key: &str,
-    val: Option<&Bound<'_, PyAny>>,
-) -> PyResult<&'static str> {
-    if key == "ndiff_strato" {
-        if let Some(parsed) = extract_opt_u8(val, "ndiff_strato")? {
-            inner.ndiff_strato = parsed;
-        }
-        return Ok("ndiff_strato");
-    }
-    if let Some((canon, slot)) = eddy_f64_mut(inner, key) {
-        if let Some(parsed) = extract_opt_f64(val, canon)? {
-            *slot = parsed;
-        }
-        return Ok(canon);
-    }
-    if let Some((canon, slot)) = eddy_bool_mut(inner, key) {
-        if let Some(parsed) = extract_opt_bool(val, canon)? {
-            *slot = parsed;
-        }
-        return Ok(canon);
-    }
-    Err(unknown_key_err(
-        "EddyDiffusivityConstants",
-        key,
-        EDDY_ALL_FIELDS,
-    ))
-}
-
-#[inline(never)]
-fn parse_eddy_constants_mapping(
-    py: Python<'_>,
-    mapping: &Bound<'_, PyAny>,
-) -> PyResult<RustEddyDiffusivityConstants> {
-    let items = extract_mapping_items(py, mapping, "EddyDiffusivityConstants")?;
-    let mut seen: HashSet<&'static str> = HashSet::with_capacity(EDDY_ALL_FIELDS.len());
-    let mut inner = RustEddyDiffusivityConstants::default();
-    for (k, v) in items {
-        let canon = set_eddy_field(&mut inner, &k, Some(&v))?;
-        if !seen.insert(canon) {
-            return Err(PyValueError::new_err(format!(
-                "duplicate EddyDiffusivityConstants field {k:?}"
-            )));
-        }
-    }
-    inner.validate().map_err(error_to_py)?;
-    Ok(inner)
-}
-
-#[inline(never)]
-fn apply_eddy_kwargs(
-    mut inner: RustEddyDiffusivityConstants,
-    pairs: &[(&str, Option<&Bound<'_, PyAny>>)],
-) -> PyResult<PyEddyDiffusivityConstants> {
-    for &(name, opt) in pairs {
-        if opt.is_some() {
-            set_eddy_field(&mut inner, name, opt)?;
-        }
-    }
-    inner.validate().map_err(error_to_py)?;
-    Ok(PyEddyDiffusivityConstants { inner })
-}
-
-/// Immutable, validated OpenIFS CY50R1 `VDFEXCU` / `SUGWD` vertical eddy diffusivity constants.
-#[pyclass(
-    name = "EddyDiffusivityConstants",
-    frozen,
-    module = "fullpos._fullpos_rs"
-)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PyEddyDiffusivityConstants {
-    pub(crate) inner: RustEddyDiffusivityConstants,
-}
-
-#[pymethods]
-impl PyEddyDiffusivityConstants {
-    #[new]
-    #[pyo3(signature = (
-        *,
-        lrdiff_strato=None,
-        ndiff_strato=None,
-        truncate_ptrop_pa=None,
-        trop_press_diff_pa=None,
-        rdiff_strato_upper_pa=None,
-        strato_ri_crit=None,
-        strato_min_factor=None,
-        plam=None,
-        lmin_m=None,
-        lmax_stable_m=None,
-        zcb=None,
-        zcd=None,
-        zricri=None,
-        zentrsfc=None,
-        zentrrad=None,
-        k_max_m2_s=None,
-        rplrg=None,
-        rpldare=None,
-        troplev_n2_threshold=None,
-        troplev_p_min_pa=None,
-        troplev_p_max_pa=None,
-        zeps=None,
-        zdtv_min_k=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        lrdiff_strato: Option<&Bound<'_, PyAny>>,
-        ndiff_strato: Option<&Bound<'_, PyAny>>,
-        truncate_ptrop_pa: Option<&Bound<'_, PyAny>>,
-        trop_press_diff_pa: Option<&Bound<'_, PyAny>>,
-        rdiff_strato_upper_pa: Option<&Bound<'_, PyAny>>,
-        strato_ri_crit: Option<&Bound<'_, PyAny>>,
-        strato_min_factor: Option<&Bound<'_, PyAny>>,
-        plam: Option<&Bound<'_, PyAny>>,
-        lmin_m: Option<&Bound<'_, PyAny>>,
-        lmax_stable_m: Option<&Bound<'_, PyAny>>,
-        zcb: Option<&Bound<'_, PyAny>>,
-        zcd: Option<&Bound<'_, PyAny>>,
-        zricri: Option<&Bound<'_, PyAny>>,
-        zentrsfc: Option<&Bound<'_, PyAny>>,
-        zentrrad: Option<&Bound<'_, PyAny>>,
-        k_max_m2_s: Option<&Bound<'_, PyAny>>,
-        rplrg: Option<&Bound<'_, PyAny>>,
-        rpldare: Option<&Bound<'_, PyAny>>,
-        troplev_n2_threshold: Option<&Bound<'_, PyAny>>,
-        troplev_p_min_pa: Option<&Bound<'_, PyAny>>,
-        troplev_p_max_pa: Option<&Bound<'_, PyAny>>,
-        zeps: Option<&Bound<'_, PyAny>>,
-        zdtv_min_k: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        apply_eddy_kwargs(
-            RustEddyDiffusivityConstants::default(),
-            &[
-                ("lrdiff_strato", lrdiff_strato),
-                ("ndiff_strato", ndiff_strato),
-                ("truncate_ptrop_pa", truncate_ptrop_pa),
-                ("trop_press_diff_pa", trop_press_diff_pa),
-                ("rdiff_strato_upper_pa", rdiff_strato_upper_pa),
-                ("strato_ri_crit", strato_ri_crit),
-                ("strato_min_factor", strato_min_factor),
-                ("plam", plam),
-                ("lmin_m", lmin_m),
-                ("lmax_stable_m", lmax_stable_m),
-                ("zcb", zcb),
-                ("zcd", zcd),
-                ("zricri", zricri),
-                ("zentrsfc", zentrsfc),
-                ("zentrrad", zentrrad),
-                ("k_max_m2_s", k_max_m2_s),
-                ("rplrg", rplrg),
-                ("rpldare", rpldare),
-                ("troplev_n2_threshold", troplev_n2_threshold),
-                ("troplev_p_min_pa", troplev_p_min_pa),
-                ("troplev_p_max_pa", troplev_p_max_pa),
-                ("zeps", zeps),
-                ("zdtv_min_k", zdtv_min_k),
-            ],
-        )
-    }
-
-    #[classmethod]
-    fn from_mapping(
-        cls: &Bound<'_, pyo3::types::PyType>,
-        mapping: &Bound<'_, PyAny>,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            inner: parse_eddy_constants_mapping(cls.py(), mapping)?,
-        })
-    }
-
-    #[getter]
-    fn lrdiff_strato(&self) -> bool {
-        self.inner.lrdiff_strato
-    }
-    #[getter]
-    fn ndiff_strato(&self) -> u8 {
-        self.inner.ndiff_strato
-    }
-    #[getter]
-    fn truncate_ptrop_pa(&self) -> bool {
-        self.inner.truncate_ptrop_pa
-    }
-    #[getter]
-    fn trop_press_diff_pa(&self) -> f64 {
-        self.inner.trop_press_diff_pa
-    }
-    #[getter]
-    fn rdiff_strato_upper_pa(&self) -> f64 {
-        self.inner.rdiff_strato_upper_pa
-    }
-    #[getter]
-    fn strato_ri_crit(&self) -> f64 {
-        self.inner.strato_ri_crit
-    }
-    #[getter]
-    fn strato_min_factor(&self) -> f64 {
-        self.inner.strato_min_factor
-    }
-    #[getter]
-    fn plam(&self) -> f64 {
-        self.inner.plam
-    }
-    #[getter]
-    fn lmin_m(&self) -> f64 {
-        self.inner.lmin_m
-    }
-    #[getter]
-    fn lmax_stable_m(&self) -> f64 {
-        self.inner.lmax_stable_m
-    }
-    #[getter]
-    fn zcb(&self) -> f64 {
-        self.inner.zcb
-    }
-    #[getter]
-    fn zcd(&self) -> f64 {
-        self.inner.zcd
-    }
-    #[getter]
-    fn zricri(&self) -> f64 {
-        self.inner.zricri
-    }
-    #[getter]
-    fn zentrsfc(&self) -> f64 {
-        self.inner.zentrsfc
-    }
-    #[getter]
-    fn zentrrad(&self) -> f64 {
-        self.inner.zentrrad
-    }
-    #[getter]
-    fn k_max_m2_s(&self) -> f64 {
-        self.inner.k_max_m2_s
-    }
-    #[getter]
-    fn rplrg(&self) -> f64 {
-        self.inner.rplrg
-    }
-    #[getter]
-    fn rpldare(&self) -> f64 {
-        self.inner.rpldare
-    }
-    #[getter]
-    fn troplev_n2_threshold(&self) -> f64 {
-        self.inner.troplev_n2_threshold
-    }
-    #[getter]
-    fn troplev_p_min_pa(&self) -> f64 {
-        self.inner.troplev_p_min_pa
-    }
-    #[getter]
-    fn troplev_p_max_pa(&self) -> f64 {
-        self.inner.troplev_p_max_pa
-    }
-    #[getter]
-    fn zeps(&self) -> f64 {
-        self.inner.zeps
-    }
-    #[getter]
-    fn zdtv_min_k(&self) -> f64 {
-        self.inner.zdtv_min_k
-    }
-    #[getter]
-    fn is_default(&self) -> bool {
-        self.inner.is_default()
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        eddy_to_dict(py, &self.inner, false)
-    }
-
-    fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        eddy_to_dict(py, &self.inner, true)
-    }
-
-    #[pyo3(signature = (
-        *,
-        lrdiff_strato=None,
-        ndiff_strato=None,
-        truncate_ptrop_pa=None,
-        trop_press_diff_pa=None,
-        rdiff_strato_upper_pa=None,
-        strato_ri_crit=None,
-        strato_min_factor=None,
-        plam=None,
-        lmin_m=None,
-        lmax_stable_m=None,
-        zcb=None,
-        zcd=None,
-        zricri=None,
-        zentrsfc=None,
-        zentrrad=None,
-        k_max_m2_s=None,
-        rplrg=None,
-        rpldare=None,
-        troplev_n2_threshold=None,
-        troplev_p_min_pa=None,
-        troplev_p_max_pa=None,
-        zeps=None,
-        zdtv_min_k=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn replace(
-        &self,
-        lrdiff_strato: Option<&Bound<'_, PyAny>>,
-        ndiff_strato: Option<&Bound<'_, PyAny>>,
-        truncate_ptrop_pa: Option<&Bound<'_, PyAny>>,
-        trop_press_diff_pa: Option<&Bound<'_, PyAny>>,
-        rdiff_strato_upper_pa: Option<&Bound<'_, PyAny>>,
-        strato_ri_crit: Option<&Bound<'_, PyAny>>,
-        strato_min_factor: Option<&Bound<'_, PyAny>>,
-        plam: Option<&Bound<'_, PyAny>>,
-        lmin_m: Option<&Bound<'_, PyAny>>,
-        lmax_stable_m: Option<&Bound<'_, PyAny>>,
-        zcb: Option<&Bound<'_, PyAny>>,
-        zcd: Option<&Bound<'_, PyAny>>,
-        zricri: Option<&Bound<'_, PyAny>>,
-        zentrsfc: Option<&Bound<'_, PyAny>>,
-        zentrrad: Option<&Bound<'_, PyAny>>,
-        k_max_m2_s: Option<&Bound<'_, PyAny>>,
-        rplrg: Option<&Bound<'_, PyAny>>,
-        rpldare: Option<&Bound<'_, PyAny>>,
-        troplev_n2_threshold: Option<&Bound<'_, PyAny>>,
-        troplev_p_min_pa: Option<&Bound<'_, PyAny>>,
-        troplev_p_max_pa: Option<&Bound<'_, PyAny>>,
-        zeps: Option<&Bound<'_, PyAny>>,
-        zdtv_min_k: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        apply_eddy_kwargs(
-            self.inner,
-            &[
-                ("lrdiff_strato", lrdiff_strato),
-                ("ndiff_strato", ndiff_strato),
-                ("truncate_ptrop_pa", truncate_ptrop_pa),
-                ("trop_press_diff_pa", trop_press_diff_pa),
-                ("rdiff_strato_upper_pa", rdiff_strato_upper_pa),
-                ("strato_ri_crit", strato_ri_crit),
-                ("strato_min_factor", strato_min_factor),
-                ("plam", plam),
-                ("lmin_m", lmin_m),
-                ("lmax_stable_m", lmax_stable_m),
-                ("zcb", zcb),
-                ("zcd", zcd),
-                ("zricri", zricri),
-                ("zentrsfc", zentrsfc),
-                ("zentrrad", zentrrad),
-                ("k_max_m2_s", k_max_m2_s),
-                ("rplrg", rplrg),
-                ("rpldare", rpldare),
-                ("troplev_n2_threshold", troplev_n2_threshold),
-                ("troplev_p_min_pa", troplev_p_min_pa),
-                ("troplev_p_max_pa", troplev_p_max_pa),
-                ("zeps", zeps),
-                ("zdtv_min_k", zdtv_min_k),
-            ],
-        )
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let ov = eddy_to_dict(py, &self.inner, true)?;
-        mixed_repr("EddyDiffusivityConstants", self.inner.is_default(), ov)
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let py = other.py();
-        if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-            Ok((self.inner == rhs.inner)
-                .into_pyobject(py)?
-                .to_owned()
-                .into_any()
-                .unbind())
-        } else {
-            Ok(py.NotImplemented())
-        }
-    }
-
-    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-        let py = slf.py();
-        let from_mapping = slf.get_type().getattr("from_mapping")?;
-        let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-        PyTuple::new(py, [from_mapping, args.into_any()])
-    }
-}
+define_eddy_constants!(
+    bools: [lrdiff_strato, truncate_ptrop_pa],
+    u8s: [ndiff_strato],
+    floats: [
+        trop_press_diff_pa,
+        rdiff_strato_upper_pa,
+        strato_upper_lo_factor,
+        strato_upper_hi_factor,
+        strato_ri_crit,
+        strato_min_factor,
+        plam,
+        lmin_m,
+        lmax_stable_m,
+        stable_l_pbl_factor,
+        zcb,
+        zcd,
+        zricri,
+        zentrsfc,
+        zentrrad,
+        k_max_m2_s,
+        rplrg,
+        rpldare,
+        troplev_n2_threshold,
+        troplev_p_min_pa,
+        troplev_p_max_pa,
+        zeps,
+        zdtv_min_k,
+        businger_heat_coeff,
+        businger_mom_coeff,
+        cloud_shf_threshold,
+        cloud_shf_lhf_ratio,
+        sc_k_factor,
+    ]
+);
 
 fn extract_eddy_constants(
     py: Python<'_>,

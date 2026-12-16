@@ -290,6 +290,10 @@ pub struct EddyDiffusivityConstants {
     pub trop_press_diff_pa: f64,
     /// Upper-stratospheric transition pressure [Pa] (`RDIFF_STRATO_UPPER`, default `1000.0`).
     pub rdiff_strato_upper_pa: f64,
+    /// Lower pressure factor for upper-stratospheric transition (`0.8`).
+    pub strato_upper_lo_factor: f64,
+    /// Upper pressure factor for upper-stratospheric transition (`1.2`).
+    pub strato_upper_hi_factor: f64,
     /// Critical Richardson number above which stratospheric reduction activates (`0.25`).
     pub strato_ri_crit: f64,
     /// Minimum scaling factor for `NDIFF_STRATO == 1` (`0.002`).
@@ -300,6 +304,8 @@ pub struct EddyDiffusivityConstants {
     pub lmin_m: f64,
     /// Maximum stable boundary-layer asymptotic mixing length [m] (default `300.0`).
     pub lmax_stable_m: f64,
+    /// Stable PBL asymptotic mixing-length fraction of PBL height (`0.1`).
+    pub stable_l_pbl_factor: f64,
     /// Louis-Tiedtke-Geleyn (LTG) stable stability parameter `ZCB` (default `5.0`).
     pub zcb: f64,
     /// LTG stable stability parameter `ZCD` (default `1.0`).
@@ -326,6 +332,16 @@ pub struct EddyDiffusivityConstants {
     pub zeps: f64,
     /// Minimum virtual-temperature jump across inversion for entrainment `ZDTV_MIN` [K] (default `1.0e-3`).
     pub zdtv_min_k: f64,
+    /// Unstable mixed-layer Businger-Dyer heat similarity coefficient (`39.0`).
+    pub businger_heat_coeff: f64,
+    /// Unstable mixed-layer Businger-Dyer momentum similarity coefficient (`15.0`).
+    pub businger_mom_coeff: f64,
+    /// Stratocumulus decoupling sensible heat flux threshold [W m-2] (`-0.1`).
+    pub cloud_shf_threshold: f64,
+    /// Stratocumulus decoupling SHF/LHF threshold ratio (`0.25`).
+    pub cloud_shf_lhf_ratio: f64,
+    /// Stratocumulus cloud-top cooling diffusivity scaling factor (`0.85`).
+    pub sc_k_factor: f64,
 }
 
 const DEFAULT_EDDY_CONSTANTS: EddyDiffusivityConstants = EddyDiffusivityConstants {
@@ -334,11 +350,14 @@ const DEFAULT_EDDY_CONSTANTS: EddyDiffusivityConstants = EddyDiffusivityConstant
     truncate_ptrop_pa: false,
     trop_press_diff_pa: 2000.0,
     rdiff_strato_upper_pa: 1000.0,
+    strato_upper_lo_factor: 0.8,
+    strato_upper_hi_factor: 1.2,
     strato_ri_crit: 0.25,
     strato_min_factor: 0.002,
     plam: 150.0,
     lmin_m: 30.0,
     lmax_stable_m: 300.0,
+    stable_l_pbl_factor: 0.1,
     zcb: 5.0,
     zcd: 1.0,
     zricri: 0.25,
@@ -352,6 +371,11 @@ const DEFAULT_EDDY_CONSTANTS: EddyDiffusivityConstants = EddyDiffusivityConstant
     troplev_p_max_pa: 50_000.0,
     zeps: 1.0e-10,
     zdtv_min_k: 1.0e-3,
+    businger_heat_coeff: 39.0,
+    businger_mom_coeff: 15.0,
+    cloud_shf_threshold: -0.1,
+    cloud_shf_lhf_ratio: 0.25,
+    sc_k_factor: 0.85,
 };
 
 impl Default for EddyDiffusivityConstants {
@@ -375,6 +399,7 @@ impl EddyDiffusivityConstants {
             ("plam", self.plam),
             ("lmin_m", self.lmin_m),
             ("lmax_stable_m", self.lmax_stable_m),
+            ("stable_l_pbl_factor", self.stable_l_pbl_factor),
             ("zricri", self.zricri),
             ("k_max_m2_s", self.k_max_m2_s),
             ("rplrg", self.rplrg),
@@ -384,6 +409,9 @@ impl EddyDiffusivityConstants {
             ("troplev_p_max_pa", self.troplev_p_max_pa),
             ("zeps", self.zeps),
             ("zdtv_min_k", self.zdtv_min_k),
+            ("businger_heat_coeff", self.businger_heat_coeff),
+            ("businger_mom_coeff", self.businger_mom_coeff),
+            ("sc_k_factor", self.sc_k_factor),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -393,17 +421,33 @@ impl EddyDiffusivityConstants {
         }
         for (name, val) in [
             ("rdiff_strato_upper_pa", self.rdiff_strato_upper_pa),
+            ("strato_upper_lo_factor", self.strato_upper_lo_factor),
             ("strato_ri_crit", self.strato_ri_crit),
             ("zcb", self.zcb),
             ("zcd", self.zcd),
             ("zentrsfc", self.zentrsfc),
             ("zentrrad", self.zentrrad),
+            ("cloud_shf_lhf_ratio", self.cloud_shf_lhf_ratio),
         ] {
             if !val.is_finite() || val < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "EddyDiffusivityConstants.{name} must be finite and non-negative, got {val}"
                 )));
             }
+        }
+        if !self.cloud_shf_threshold.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "EddyDiffusivityConstants.cloud_shf_threshold must be finite, got {}",
+                self.cloud_shf_threshold
+            )));
+        }
+        if !self.strato_upper_hi_factor.is_finite()
+            || self.strato_upper_hi_factor <= self.strato_upper_lo_factor
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "EddyDiffusivityConstants.strato_upper_hi_factor ({}) must be finite and > strato_upper_lo_factor ({})",
+                self.strato_upper_hi_factor, self.strato_upper_lo_factor
+            )));
         }
         if !self.strato_min_factor.is_finite() || !(0.0..=1.0).contains(&self.strato_min_factor) {
             return Err(FullposError::InvalidArgument(format!(
@@ -523,11 +567,14 @@ fn eval_strato_zra(ph: f64, ptrop: f64, ptropup: f64, ed: &EddyDiffusivityConsta
     } else if ph >= ptropup {
         let d = ph - ptropup;
         (d * d) / (ed.trop_press_diff_pa * ed.trop_press_diff_pa)
-    } else if ph > 1.2 * ed.rdiff_strato_upper_pa {
+    } else if ph > ed.strato_upper_hi_factor * ed.rdiff_strato_upper_pa {
         0.0
-    } else if ph > 0.8 * ed.rdiff_strato_upper_pa {
-        let d = ph - 1.2 * ed.rdiff_strato_upper_pa;
-        (d * d) / (0.16 * ed.rdiff_strato_upper_pa * ed.rdiff_strato_upper_pa)
+    } else if ph > ed.strato_upper_lo_factor * ed.rdiff_strato_upper_pa {
+        let hi_p = ed.strato_upper_hi_factor * ed.rdiff_strato_upper_pa;
+        let d = ph - hi_p;
+        let span =
+            (ed.strato_upper_hi_factor - ed.strato_upper_lo_factor) * ed.rdiff_strato_upper_pa;
+        (d * d) / (span * span)
     } else {
         1.0
     }
@@ -728,7 +775,11 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                     let mut zklent = if zpblheight.is_nan() || g0.is_nan() {
                         f64::NAN
                     } else if g0 * zrg <= zpblheight {
-                        clamp_nan(0.1 * zpblheight * ed.rplrg, ed.lmin_m, ed.lmax_stable_m)
+                        clamp_nan(
+                            ed.stable_l_pbl_factor * zpblheight * ed.rplrg,
+                            ed.lmin_m,
+                            ed.lmax_stable_m,
+                        )
                     } else {
                         ed.lmin_m
                     };
@@ -769,8 +820,8 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                     let zz = geom_half[i1].to_f64() * zrg;
                     let zdh = zz / clamp_min_nan(zml, ZEPSILON);
                     let zdl = zz / zl;
-                    let base_h = 1.0 - 39.0 * zdl;
-                    let base_m = 1.0 - 15.0 * zdl;
+                    let base_h = 1.0 - ed.businger_heat_coeff * zdl;
+                    let base_m = 1.0 - ed.businger_mom_coeff * zdl;
 
                     let omz = 1.0 - zdh;
                     let omz2 = omz * omz;
@@ -779,8 +830,8 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                         && k_cb != NO_LEVEL_U32
                         && k_ct != NO_LEVEL_U32
                         && k_cb > k_ct + 1
-                        && shf < -0.1
-                        && -shf < -0.25 * lhf
+                        && shf < ed.cloud_shf_threshold
+                        && -shf < -ed.cloud_shf_lhf_ratio * lhf
                     {
                         let zdh_cb = clamp_max_nan(
                             zz / clamp_min_nan(
@@ -814,7 +865,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
 
                     if pbl_type_j == 2 && zml > 0.0 {
                         let zvsc = (rg / t0 * zml * zdradflx).powf(ZCONS13);
-                        let zkcld = 0.85 * rkap * zvsc * (zz * zz) / zml
+                        let zkcld = ed.sc_k_factor * rkap * zvsc * (zz * zz) / zml
                             * clamp_min_nan(1.0 - zz / zml, 0.0).sqrt();
                         pcfh += zkcld;
                         pcfm += zkcld;
@@ -1757,5 +1808,275 @@ mod tests {
             assert!(out_stable_inv.km[k * ncol + 1].is_nan());
             assert!(out_stable_inv.kh[k * ncol + 1].is_nan());
         }
+    }
+
+    #[test]
+    fn eddy_diffusivity_exposed_constants_validation_and_sensitivity() {
+        let def = EddyDiffusivityConstants::default();
+        assert_eq!(def.strato_upper_lo_factor, 0.8);
+        assert_eq!(def.strato_upper_hi_factor, 1.2);
+        assert_eq!(def.stable_l_pbl_factor, 0.1);
+        assert_eq!(def.businger_heat_coeff, 39.0);
+        assert_eq!(def.businger_mom_coeff, 15.0);
+        assert_eq!(def.cloud_shf_threshold, -0.1);
+        assert_eq!(def.cloud_shf_lhf_ratio, 0.25);
+        assert_eq!(def.sc_k_factor, 0.85);
+
+        for bad in [
+            EddyDiffusivityConstants {
+                strato_upper_lo_factor: -0.1,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                strato_upper_hi_factor: 0.8,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                strato_upper_hi_factor: f64::NAN,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                stable_l_pbl_factor: 0.0,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                businger_heat_coeff: 0.0,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                businger_mom_coeff: -1.0,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                cloud_shf_threshold: f64::INFINITY,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                cloud_shf_lhf_ratio: -0.1,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                sc_k_factor: 0.0,
+                ..def
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+
+        // Verify eval_strato_zra sensitivity to strato_upper_lo_factor and strato_upper_hi_factor.
+        let zra_def = eval_strato_zra(1_000.0, 20_000.0, 18_000.0, &def);
+        let zra_lo = eval_strato_zra(
+            1_000.0,
+            20_000.0,
+            18_000.0,
+            &EddyDiffusivityConstants {
+                strato_upper_lo_factor: 0.5,
+                ..def
+            },
+        );
+        let zra_hi = eval_strato_zra(
+            1_000.0,
+            20_000.0,
+            18_000.0,
+            &EddyDiffusivityConstants {
+                strato_upper_hi_factor: 1.5,
+                ..def
+            },
+        );
+        assert!((zra_def - 0.25).abs() < 1.0e-12);
+        assert_ne!(zra_lo, zra_def);
+        assert_ne!(zra_hi, zra_def);
+
+        // Unstable Sc PBL (pbl_type=2) exercising Businger coefficients, cloud_shf_threshold,
+        // cloud_shf_lhf_ratio, and sc_k_factor.
+        let nlev = 24;
+        let ncol = 1;
+        let (u, v, t, q, p_full, geom_full, cptgz, p_half, geom_half) = synthetic_column(nlev);
+        let z0m = [0.05_f64];
+        let kmfl = [0.25_f64];
+        let khfl = [-0.01_f64];
+        let kqfl = [-0.002_f64];
+        let khvfl = [-0.05_f64];
+        let phr_lw = vec![-1.0e-4_f64; nlev];
+        let k_inv = [(nlev - 4) as u32];
+        let k_cbase = [(nlev - 2) as u32];
+        let k_ctop = [(nlev - 5) as u32];
+        let pbl_type = [2_u8];
+
+        let base_sc = diagnose_eddy_diffusivity_batch_with_constants(
+            &u,
+            &v,
+            &t,
+            &q,
+            &p_full,
+            &geom_full,
+            &cptgz,
+            Some(&phr_lw),
+            None,
+            None,
+            &p_half,
+            &geom_half,
+            &z0m,
+            &kmfl,
+            &khfl,
+            &kqfl,
+            &khvfl,
+            None,
+            &k_inv,
+            &k_cbase,
+            &k_ctop,
+            &pbl_type,
+            nlev,
+            ncol,
+            Some(&def),
+            None,
+            None,
+        )
+        .unwrap();
+
+        for alt_ed in [
+            EddyDiffusivityConstants {
+                businger_heat_coeff: 25.0,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                businger_mom_coeff: 25.0,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                cloud_shf_threshold: -100.0,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                cloud_shf_lhf_ratio: 1.0e-4,
+                ..def
+            },
+            EddyDiffusivityConstants {
+                sc_k_factor: 1.4,
+                ..def
+            },
+        ] {
+            let alt = diagnose_eddy_diffusivity_batch_with_constants(
+                &u,
+                &v,
+                &t,
+                &q,
+                &p_full,
+                &geom_full,
+                &cptgz,
+                Some(&phr_lw),
+                None,
+                None,
+                &p_half,
+                &geom_half,
+                &z0m,
+                &kmfl,
+                &khfl,
+                &kqfl,
+                &khvfl,
+                None,
+                &k_inv,
+                &k_cbase,
+                &k_ctop,
+                &pbl_type,
+                nlev,
+                ncol,
+                Some(&alt_ed),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(alt.km != base_sc.km || alt.kh != base_sc.kh);
+        }
+
+        // Stable PBL (khvfl > 0) exercising stable_l_pbl_factor (fine lower levels so
+        // zpblheight sits in ~1500-2200 m above z_full[nlev - 2]).
+        let mut p_half_st = vec![0.0_f64; nlev + 1];
+        let mut geom_half_st = vec![0.0_f64; nlev + 1];
+        for (k, slot) in p_half_st.iter_mut().enumerate().take(nlev + 1) {
+            *slot = if k < 20 {
+                200.0 + (k as f64) * 4_500.0
+            } else {
+                86_000.0 + ((k - 20) as f64) * 3_750.0
+            };
+            geom_half_st[k] = -7000.0 * RG * (*slot / 101_000.0).ln();
+        }
+        let mut p_full_st = vec![0.0_f64; nlev];
+        let mut geom_full_st = vec![0.0_f64; nlev];
+        let mut t_st = vec![0.0_f64; nlev];
+        let mut cptgz_st = vec![0.0_f64; nlev];
+        let mut u_st = vec![0.0_f64; nlev];
+        for k in 0..nlev {
+            p_full_st[k] = 0.5 * (p_half_st[k] + p_half_st[k + 1]);
+            geom_full_st[k] = 0.5 * (geom_half_st[k] + geom_half_st[k + 1]);
+            let z_km = geom_full_st[k] / (1000.0 * RG);
+            t_st[k] = 288.0 - 6.5 * z_km;
+            cptgz_st[k] = geom_full_st[k] + t_st[k] * DefaultThermo.cp_moist(q[k]);
+            u_st[k] = 12.0 + 3.0 * z_km;
+        }
+        let base_st = diagnose_eddy_diffusivity_batch_with_constants(
+            &u_st,
+            &v,
+            &t_st,
+            &q,
+            &p_full_st,
+            &geom_full_st,
+            &cptgz_st,
+            None,
+            None,
+            None,
+            &p_half_st,
+            &geom_half_st,
+            &z0m,
+            &kmfl,
+            &[0.01],
+            &[0.0],
+            &[0.01],
+            None,
+            &[NO_LEVEL_U32],
+            &[NO_LEVEL_U32],
+            &[NO_LEVEL_U32],
+            &[0_u8],
+            nlev,
+            ncol,
+            Some(&def),
+            None,
+            None,
+        )
+        .unwrap();
+        let alt_st = diagnose_eddy_diffusivity_batch_with_constants(
+            &u_st,
+            &v,
+            &t_st,
+            &q,
+            &p_full_st,
+            &geom_full_st,
+            &cptgz_st,
+            None,
+            None,
+            None,
+            &p_half_st,
+            &geom_half_st,
+            &z0m,
+            &kmfl,
+            &[0.01],
+            &[0.0],
+            &[0.01],
+            None,
+            &[NO_LEVEL_U32],
+            &[NO_LEVEL_U32],
+            &[NO_LEVEL_U32],
+            &[0_u8],
+            nlev,
+            ncol,
+            Some(&EddyDiffusivityConstants {
+                stable_l_pbl_factor: 0.4,
+                ..def
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(alt_st.km, base_st.km);
     }
 }

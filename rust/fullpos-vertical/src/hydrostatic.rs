@@ -17,14 +17,14 @@
 //!   into `HybridTopPrefix` once per batch instead of recomputing per column.
 
 use fullpos_core::constants::{RATM, RHYDR0};
-use fullpos_core::thermo::ES_TRIPLE_POINT;
+use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::constants::{
-    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
+    resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
+    ThermodynamicConstants,
 };
-use crate::fast_math::saturation_vapor_pressure_scaled;
 pub(crate) use crate::pp_chain::should_parallelize;
 use crate::pp_chain::{FloatOutBuf, FloatOutSlice, FloatSlice};
 
@@ -1834,9 +1834,9 @@ pub use fullpos_core::thermo::{
 };
 
 /// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure [Pa].
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gprh_point_with(
+pub(crate) fn gprh_point_with<C: ThermoConstSource>(
     temperature: f64,
     specific_humidity: f64,
     pressure: f64,
@@ -1844,9 +1844,20 @@ pub(crate) fn gprh_point_with(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: CustomThermo,
+    tc: C,
 ) -> (f64, f64) {
-    let es = saturation_vapor_pressure_scaled(temperature, tc.t_ref(), ES_TRIPLE_POINT, water_only);
+    let es = saturation_vapor_pressure_tetens(
+        temperature,
+        tc.t_ref(),
+        tc.es_triple_point(),
+        water_only,
+        tc.r3les(),
+        tc.r4les(),
+        tc.r3ies(),
+        tc.r4ies(),
+        tc.rtice_offset(),
+        tc.inv_rtice_span(),
+    );
     let retv = tc.retv();
     let zrh =
         (pressure * specific_humidity * (retv + 1.0)) / ((1.0 + retv * specific_humidity) * es);
@@ -1873,7 +1884,7 @@ pub(crate) fn gprh_point(
         clip,
         rh_min,
         rh_max,
-        resolve_custom_thermo(None).unwrap(),
+        DefaultThermo,
     )
 }
 
@@ -1923,7 +1934,7 @@ pub fn gprh<T: FullposFloat>(
         clip,
         rh_min,
         rh_max,
-        resolve_custom_thermo(None)?,
+        None,
     )
     .map(FloatOutBuf::into_vec)
 }
@@ -1958,7 +1969,7 @@ pub fn gprh_with_constants<T: FullposFloat>(
         clip,
         rh_min,
         rh_max,
-        constants.into_effective_custom()?,
+        Some(constants),
     )
     .map(FloatOutBuf::into_vec)
 }
@@ -1989,7 +2000,7 @@ pub fn gprh_hybrid<T: FullposFloat>(
         clip,
         rh_min,
         rh_max,
-        resolve_custom_thermo(None)?,
+        None,
     )
     .map(FloatOutBuf::into_vec)
 }
@@ -2020,14 +2031,14 @@ pub fn gprh_hybrid_with_constants<T: FullposFloat>(
         clip,
         rh_min,
         rh_max,
-        constants.into_effective_custom()?,
+        Some(constants),
     )
     .map(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_gprh_tile(
+fn run_gprh_tile<C: ThermoConstSource>(
     temperature: FloatSlice<'_>,
     specific_humidity: FloatSlice<'_>,
     p_mode: GprhPressure<'_>,
@@ -2036,7 +2047,7 @@ fn run_gprh_tile(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: CustomThermo,
+    tc: C,
     col_start: usize,
     mut out_chunk: FloatOutSlice<'_>,
 ) -> Result<()> {
@@ -2118,7 +2129,7 @@ fn gprh_unified_impl(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: CustomThermo,
+    constants: Option<&ThermodynamicConstants>,
 ) -> Result<FloatOutBuf> {
     let caller = if matches!(p_mode, GprhPressure::Hybrid { .. }) {
         "gprh_hybrid"
@@ -2195,21 +2206,40 @@ fn gprh_unified_impl(
     let mut out = FloatOutBuf::zeros(total, temperature.is_f32());
     let par = should_parallelize(total);
     let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
-    out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
-        run_gprh_tile(
-            temperature,
-            specific_humidity,
-            p_mode,
-            nlev,
-            water_only,
-            clip,
-            rh_min,
-            rh_max,
-            tc,
-            tile_idx * rh_tile,
-            chunk,
-        )
-    })?;
+    if use_default_thermo(constants) {
+        out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
+            run_gprh_tile(
+                temperature,
+                specific_humidity,
+                p_mode,
+                nlev,
+                water_only,
+                clip,
+                rh_min,
+                rh_max,
+                DefaultThermo,
+                tile_idx * rh_tile,
+                chunk,
+            )
+        })?;
+    } else {
+        let tc = resolve_custom_thermo(constants)?;
+        out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
+            run_gprh_tile(
+                temperature,
+                specific_humidity,
+                p_mode,
+                nlev,
+                water_only,
+                clip,
+                rh_min,
+                rh_max,
+                tc,
+                tile_idx * rh_tile,
+                chunk,
+            )
+        })?;
+    }
 
     Ok(out)
 }

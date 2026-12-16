@@ -11,8 +11,9 @@
 //!   so default runs compile to compile-time `YOMCST` constants with zero branching or register pressure.
 
 use crate::constants::{
-    RALPD, RALPW, RBETD, RBETW, RCPD, RCPV, RCS, RCW, RD, RESTT, RETV, RG, RGAMD, RGAMW, RKAPPA,
-    RLMLT, RLSTT, RLVTT, RPSUR, RTT, RV, TOPPRES,
+    ES_TRIPLE_POINT, R3IES, R3LES, R4IES, R4LES, RALPD, RALPW, RBETD, RBETW, RCPD, RCPV, RCS, RCW,
+    RD, RESTT, RETV, RG, RGAMD, RGAMW, RKAPPA, RLMLT, RLSTT, RLVTT, RPSUR, RTICE_OFFSET, RTT, RV,
+    TOPPRES,
 };
 use crate::runtime_config;
 use crate::{FullposError, Result};
@@ -44,6 +45,18 @@ pub struct ThermodynamicConstants {
     pub top_pressure: f64,
     /// ICAO standard-atmosphere sea-level reference pressure `P0_std` [Pa] (`SUSTA` / `RPSUR = 101325.0`).
     pub standard_surface_pressure: f64,
+    /// Triple-point saturation vapor pressure `e_s(T_ref)` [Pa] (`YOETHF`, `611.21`).
+    pub es_triple_point: f64,
+    /// Tetens numerator coefficient over liquid water (`YOETHF::R3LES = 17.502`).
+    pub r3les: f64,
+    /// Tetens temperature offset over liquid water [K] (`YOETHF::R4LES = 32.19`).
+    pub r4les: f64,
+    /// Tetens numerator coefficient over ice (`YOETHF::R3IES = 22.587`).
+    pub r3ies: f64,
+    /// Tetens temperature offset over ice [K] (`YOETHF::R4IES = -0.7`).
+    pub r4ies: f64,
+    /// Mixed-phase cloud ice threshold offset below `T_ref` [K] (`YOETHF::RTWAT - YOETHF::RTICE = 23.0`).
+    pub rtice_offset: f64,
 }
 
 impl Default for ThermodynamicConstants {
@@ -61,6 +74,12 @@ impl Default for ThermodynamicConstants {
             t_ref: RTT,
             top_pressure: TOPPRES,
             standard_surface_pressure: RPSUR,
+            es_triple_point: ES_TRIPLE_POINT,
+            r3les: R3LES,
+            r4les: R4LES,
+            r3ies: R3IES,
+            r4ies: R4IES,
+            rtice_offset: RTICE_OFFSET,
         }
     }
 }
@@ -101,6 +120,51 @@ impl ThermodynamicConstants {
         t_ref: Option<f64>,
         top_pressure: Option<f64>,
     ) -> Result<Self> {
+        Self::from_overrides_all(
+            rd,
+            rv,
+            retv,
+            g,
+            cp_dry,
+            cp_vapor,
+            c_liquid,
+            lv,
+            t_ref,
+            top_pressure,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Construct a validated `ThermodynamicConstants` from all optional field overrides
+    /// including `top_pressure`, `standard_surface_pressure`, and Tetens/triple-point parameters.
+    ///
+    /// When `retv` is `None`, it is derived consistently as `rv / rd - 1.0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_overrides_all(
+        rd: Option<f64>,
+        rv: Option<f64>,
+        retv: Option<f64>,
+        g: Option<f64>,
+        cp_dry: Option<f64>,
+        cp_vapor: Option<f64>,
+        c_liquid: Option<f64>,
+        lv: Option<f64>,
+        t_ref: Option<f64>,
+        top_pressure: Option<f64>,
+        standard_surface_pressure: Option<f64>,
+        es_triple_point: Option<f64>,
+        r3les: Option<f64>,
+        r4les: Option<f64>,
+        r3ies: Option<f64>,
+        r4ies: Option<f64>,
+        rtice_offset: Option<f64>,
+    ) -> Result<Self> {
         let rd_val = rd.unwrap_or(RD);
         let rv_val = rv.unwrap_or(RV);
         let retv_val = match retv {
@@ -130,7 +194,13 @@ impl ThermodynamicConstants {
             lv: lv.unwrap_or(RLVTT),
             t_ref: t_ref.unwrap_or(RTT),
             top_pressure: top_pressure.unwrap_or(TOPPRES),
-            standard_surface_pressure: RPSUR,
+            standard_surface_pressure: standard_surface_pressure.unwrap_or(RPSUR),
+            es_triple_point: es_triple_point.unwrap_or(ES_TRIPLE_POINT),
+            r3les: r3les.unwrap_or(R3LES),
+            r4les: r4les.unwrap_or(R4LES),
+            r3ies: r3ies.unwrap_or(R3IES),
+            r4ies: r4ies.unwrap_or(R4IES),
+            rtice_offset: rtice_offset.unwrap_or(RTICE_OFFSET),
         };
         out.validate()?;
         Ok(out)
@@ -153,7 +223,7 @@ impl ThermodynamicConstants {
         Ok(self)
     }
 
-    /// Validate that every thermodynamic constant is finite and strictly positive (`> 0.0`).
+    /// Validate that every thermodynamic constant is finite and satisfies physical bound invariants.
     ///
     /// Called automatically by [`ThermodynamicConstants::from_overrides`] and before kernel
     /// entry so invalid overrides fail early with `FullposError::InvalidArgument`.
@@ -170,6 +240,10 @@ impl ThermodynamicConstants {
             ("t_ref", self.t_ref),
             ("top_pressure", self.top_pressure),
             ("standard_surface_pressure", self.standard_surface_pressure),
+            ("es_triple_point", self.es_triple_point),
+            ("r3les", self.r3les),
+            ("r3ies", self.r3ies),
+            ("rtice_offset", self.rtice_offset),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -177,10 +251,29 @@ impl ThermodynamicConstants {
                 )));
             }
         }
+        for (name, val) in [("r4les", self.r4les), ("r4ies", self.r4ies)] {
+            if !val.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "ThermodynamicConstants.{name} must be finite, got {val}"
+                )));
+            }
+        }
+        if self.t_ref <= self.r4les + 1.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "ThermodynamicConstants requires t_ref > r4les + 1.0, got t_ref={}, r4les={}",
+                self.t_ref, self.r4les
+            )));
+        }
+        if self.t_ref <= self.r4ies + 1.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "ThermodynamicConstants requires t_ref > r4ies + 1.0, got t_ref={}, r4ies={}",
+                self.t_ref, self.r4ies
+            )));
+        }
         Ok(())
     }
 
-    /// Return `true` when every field equals the OpenIFS CY49R1 `YOMCST` default bit-for-bit.
+    /// Return `true` when every field equals the OpenIFS CY49R1 `YOMCST`/`YOETHF` default bit-for-bit.
     #[inline]
     pub fn is_default(&self) -> bool {
         self.rd == RD
@@ -194,6 +287,12 @@ impl ThermodynamicConstants {
             && self.t_ref == RTT
             && self.top_pressure == TOPPRES
             && self.standard_surface_pressure == RPSUR
+            && self.es_triple_point == ES_TRIPLE_POINT
+            && self.r3les == R3LES
+            && self.r4les == R4LES
+            && self.r3ies == R3IES
+            && self.r4ies == R4IES
+            && self.rtice_offset == RTICE_OFFSET
     }
 
     /// Resolve effective top pressure threshold (`self.top_pressure` if explicitly overridden,
@@ -280,6 +379,13 @@ pub trait ThermoConstSource: Copy + Sync {
     fn t_ref(self) -> f64;
     fn top_pressure(self) -> f64;
     fn standard_surface_pressure(self) -> f64;
+    fn es_triple_point(self) -> f64;
+    fn r3les(self) -> f64;
+    fn r4les(self) -> f64;
+    fn r3ies(self) -> f64;
+    fn r4ies(self) -> f64;
+    fn rtice_offset(self) -> f64;
+    fn inv_rtice_span(self) -> f64;
 
     fn rkappa(self) -> f64;
     fn r2es(self) -> f64;
@@ -395,12 +501,40 @@ impl ThermoConstSource for DefaultThermo {
         RPSUR
     }
     #[inline(always)]
+    fn es_triple_point(self) -> f64 {
+        ES_TRIPLE_POINT
+    }
+    #[inline(always)]
+    fn r3les(self) -> f64 {
+        R3LES
+    }
+    #[inline(always)]
+    fn r4les(self) -> f64 {
+        R4LES
+    }
+    #[inline(always)]
+    fn r3ies(self) -> f64 {
+        R3IES
+    }
+    #[inline(always)]
+    fn r4ies(self) -> f64 {
+        R4IES
+    }
+    #[inline(always)]
+    fn rtice_offset(self) -> f64 {
+        RTICE_OFFSET
+    }
+    #[inline(always)]
+    fn inv_rtice_span(self) -> f64 {
+        1.0 / RTICE_OFFSET
+    }
+    #[inline(always)]
     fn rkappa(self) -> f64 {
         RKAPPA
     }
     #[inline(always)]
     fn r2es(self) -> f64 {
-        611.21 * RD / RV
+        ES_TRIPLE_POINT * RD / RV
     }
     #[inline(always)]
     fn ralpw(self) -> f64 {
@@ -438,6 +572,7 @@ pub struct CustomThermo {
     pub c: ThermodynamicConstants,
     pub rkappa: f64,
     pub r2es: f64,
+    pub inv_rtice_span: f64,
     pub ralpw: f64,
     pub rbetw: f64,
     pub rgamw: f64,
@@ -450,7 +585,8 @@ pub struct CustomThermo {
 impl CustomThermo {
     fn new(c: ThermodynamicConstants) -> Self {
         let rkappa = c.rd / c.cp_dry;
-        let r2es = 611.21 * c.rd / c.rv;
+        let r2es = c.es_triple_point * c.rd / c.rv;
+        let inv_rtice_span = 1.0 / c.rtice_offset;
         let retv_explicit = c.retv != c.rv / c.rd - 1.0;
 
         let (ralpw, rbetw, rgamw, ralpd, rbetd, rgamd) = if c.c_liquid == RCW
@@ -487,6 +623,7 @@ impl CustomThermo {
             c,
             rkappa,
             r2es,
+            inv_rtice_span,
             ralpw,
             rbetw,
             rgamw,
@@ -542,6 +679,34 @@ impl ThermoConstSource for CustomThermo {
     #[inline(always)]
     fn standard_surface_pressure(self) -> f64 {
         self.c.standard_surface_pressure
+    }
+    #[inline(always)]
+    fn es_triple_point(self) -> f64 {
+        self.c.es_triple_point
+    }
+    #[inline(always)]
+    fn r3les(self) -> f64 {
+        self.c.r3les
+    }
+    #[inline(always)]
+    fn r4les(self) -> f64 {
+        self.c.r4les
+    }
+    #[inline(always)]
+    fn r3ies(self) -> f64 {
+        self.c.r3ies
+    }
+    #[inline(always)]
+    fn r4ies(self) -> f64 {
+        self.c.r4ies
+    }
+    #[inline(always)]
+    fn rtice_offset(self) -> f64 {
+        self.c.rtice_offset
+    }
+    #[inline(always)]
+    fn inv_rtice_span(self) -> f64 {
+        self.inv_rtice_span
     }
     #[inline(always)]
     fn rkappa(self) -> f64 {
@@ -613,5 +778,78 @@ mod tests {
             None,
         );
         assert!(invalid.is_err());
+
+        assert_eq!(def.es_triple_point, ES_TRIPLE_POINT);
+        assert_eq!(def.r3les, R3LES);
+        assert_eq!(def.r4les, R4LES);
+        assert_eq!(def.r3ies, R3IES);
+        assert_eq!(def.r4ies, R4IES);
+        assert_eq!(def.rtice_offset, RTICE_OFFSET);
+        assert_eq!(DefaultThermo.es_triple_point(), ES_TRIPLE_POINT);
+        assert_eq!(DefaultThermo.r3les(), R3LES);
+        assert_eq!(DefaultThermo.r4les(), R4LES);
+        assert_eq!(DefaultThermo.r3ies(), R3IES);
+        assert_eq!(DefaultThermo.r4ies(), R4IES);
+        assert_eq!(DefaultThermo.rtice_offset(), RTICE_OFFSET);
+        assert_eq!(DefaultThermo.inv_rtice_span(), 1.0 / RTICE_OFFSET);
+
+        let tetens_custom = ThermodynamicConstants::from_overrides_all(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(612.0),
+            Some(17.6),
+            Some(30.0),
+            Some(22.5),
+            Some(-1.0),
+            Some(20.0),
+        )
+        .unwrap();
+        assert!(!tetens_custom.is_default());
+        let tc_src = tetens_custom.into_custom().unwrap();
+        assert_eq!(tc_src.es_triple_point(), 612.0);
+        assert_eq!(tc_src.r2es(), 612.0 * RD / RV);
+        assert_eq!(tc_src.r3les(), 17.6);
+        assert_eq!(tc_src.r4les(), 30.0);
+        assert_eq!(tc_src.r3ies(), 22.5);
+        assert_eq!(tc_src.r4ies(), -1.0);
+        assert_eq!(tc_src.rtice_offset(), 20.0);
+        assert_eq!(tc_src.inv_rtice_span(), 1.0 / 20.0);
+
+        for bad in [
+            ThermodynamicConstants {
+                es_triple_point: 0.0,
+                ..def
+            },
+            ThermodynamicConstants {
+                rtice_offset: -1.0,
+                ..def
+            },
+            ThermodynamicConstants { r3les: 0.0, ..def },
+            ThermodynamicConstants { r3ies: 0.0, ..def },
+            ThermodynamicConstants {
+                r4les: f64::NAN,
+                ..def
+            },
+            ThermodynamicConstants {
+                r4ies: f64::INFINITY,
+                ..def
+            },
+            ThermodynamicConstants { r4les: RTT, ..def },
+            ThermodynamicConstants {
+                r4ies: RTT - 0.5,
+                ..def
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
     }
 }

@@ -21,7 +21,7 @@ use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
 };
 
-use crate::moist_thermo::{MoistThermoConstants, R3LES, R4LES};
+use crate::moist_thermo::{resolve_liquid_r2es, resolve_liquid_tetens, MoistThermoConstants};
 
 // ---------------------------------------------------------------------------
 // OpenIFS CY49R1 `suvexc_mod.F90` & `suvexcs_mod.F90` constants
@@ -604,17 +604,6 @@ fn resolve_custom_surface(
 ) -> Result<CustomSurface> {
     let sc = surface_constants.copied().unwrap_or_default();
     CustomSurface::new(sc)
-}
-
-#[inline]
-fn resolve_r3_r4_les(moist_constants: Option<&MoistThermoConstants>) -> Result<(f64, f64)> {
-    match moist_constants {
-        Some(m) if !m.is_default() => {
-            m.validate()?;
-            Ok((m.r3les, m.r4les))
-        }
-        _ => Ok((R3LES, R4LES)),
-    }
 }
 
 macro_rules! dispatch_point_surface {
@@ -2178,6 +2167,7 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     ucurr: f64,
     vcurr: f64,
     lwind: bool,
+    r2es: f64,
     r3les: f64,
     r4les: f64,
     thermo: C,
@@ -2276,7 +2266,7 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     let t2m = (zcpt2m - g * Z2M) / (cp_dry * (1.0 + rvtmp2 * zzqm1));
 
     let zaph2m = ps * (1.0 - zhtq / (rd * t2m * (1.0 + retv * zzqm1)));
-    let zfrac = fast_ln_f64(zaph2m * q2m / (thermo.r2es() * (1.0 + retv * q2m))) / r3les;
+    let zfrac = fast_ln_f64(zaph2m * q2m / (r2es * (1.0 + retv * q2m))) / r3les;
     let d2m = min_nan((thermo.t_ref() - zfrac * r4les) / (1.0 - zfrac), t2m);
 
     ScreenLevelState {
@@ -2320,12 +2310,16 @@ pub fn sppcfl_point_with_surface_constants(
     surface_constants: Option<&SurfaceLayerConstants>,
     moist_constants: Option<&MoistThermoConstants>,
 ) -> ScreenLevelState {
-    let (r3les, r4les) =
-        resolve_r3_r4_les(moist_constants).expect("MoistThermoConstants must be finite and valid");
+    if let Some(m) = moist_constants {
+        m.validate()
+            .expect("MoistThermoConstants must be finite and valid");
+    }
     dispatch_point_surface!(constants, surface_constants, |tc, sc| {
+        let (r3les, r4les) = resolve_liquid_tetens(tc, moist_constants);
+        let r2es = resolve_liquid_r2es(tc, moist_constants);
         sppcfl_with_thermo(
             u, v, q, geomlev, cpts, cptgzlev, ps, z0m, zdl_wind, z0ms, z0h, z0q, zdl, qsa, pblend,
-            fblend, ucurr, vcurr, lwind, r3les, r4les, tc, sc,
+            fblend, ucurr, vcurr, lwind, r2es, r3les, r4les, tc, sc,
         )
     })
 }
@@ -2382,8 +2376,7 @@ struct ScreenLevelKernel<'a, T: FullposFloat> {
     ucurr: Option<&'a [T]>,
     vcurr: Option<&'a [T]>,
     lwind: bool,
-    r3les: f64,
-    r4les: f64,
+    moist_constants: Option<MoistThermoConstants>,
     u10: DisjointMutPtr<T>,
     v10: DisjointMutPtr<T>,
     u10n: DisjointMutPtr<T>,
@@ -2404,6 +2397,8 @@ impl<T: FullposFloat> SurfaceTileKernel for ScreenLevelKernel<'_, T> {
         sc: S,
     ) {
         let g = thermo.g();
+        let (r3les, r4les) = resolve_liquid_tetens(thermo, self.moist_constants.as_ref());
+        let r2es = resolve_liquid_r2es(thermo, self.moist_constants.as_ref());
         for i in start..end {
             let u_i = self.u[i].to_f64();
             let v_i = self.v[i].to_f64();
@@ -2435,8 +2430,9 @@ impl<T: FullposFloat> SurfaceTileKernel for ScreenLevelKernel<'_, T> {
                 uc,
                 vc,
                 self.lwind,
-                self.r3les,
-                self.r4les,
+                r2es,
+                r3les,
+                r4les,
                 thermo,
                 sc,
             );
@@ -2483,7 +2479,9 @@ pub fn diagnose_screen_level_batch_with_surface_constants<T: FullposFloat>(
     surface_constants: Option<&SurfaceLayerConstants>,
     moist_constants: Option<&MoistThermoConstants>,
 ) -> Result<ScreenLevelBatch<T>> {
-    let (r3les, r4les) = resolve_r3_r4_les(moist_constants)?;
+    if let Some(m) = moist_constants {
+        m.validate()?;
+    }
     let n = u.len();
     validate_slice_len("v", v, n)?;
     validate_slice_len("q", q, n)?;
@@ -2532,8 +2530,7 @@ pub fn diagnose_screen_level_batch_with_surface_constants<T: FullposFloat>(
         ucurr,
         vcurr,
         lwind,
-        r3les,
-        r4les,
+        moist_constants: moist_constants.copied(),
         u10: DisjointMutPtr::new(&mut u10),
         v10: DisjointMutPtr::new(&mut v10),
         u10n: DisjointMutPtr::new(&mut u10n),
