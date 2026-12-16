@@ -368,6 +368,8 @@ mod physics_pbl;
 mod physics_rad_micro;
 #[path = "physics_supersat.rs"]
 mod physics_supersat;
+#[path = "physics_turbulence_edr.rs"]
+mod physics_turbulence_edr;
 
 define_py_constants!(
     MoistThermoConstants,
@@ -1746,5 +1748,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     physics_aerosol_deposition::register(m)?;
     physics_cloud_optics_constants::register(m)?;
     physics_cloud_optics_mcica::register(m)?;
+    physics_turbulence_edr::register(m)?;
     Ok(())
 }

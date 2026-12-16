@@ -46,6 +46,7 @@ from .pbl import (
 )
 
 _BOOL_DTYPE = np.dtype(np.bool_)
+_I32_DTYPE = np.dtype(np.int32)
 _U8_DTYPE = np.dtype(np.uint8)
 _U32_DTYPE = np.dtype(np.uint32)
 _F64_DTYPE = np.dtype(np.float64)
@@ -63,6 +64,8 @@ def _dtype_from_kind(kind: str, work_dtype: np.dtype[Any]) -> np.dtype[Any]:
         return _F64_DTYPE
     if kind == "bool":
         return _BOOL_DTYPE
+    if kind == "i32":
+        return _I32_DTYPE
     if kind == "u8":
         return _U8_DTYPE
     if kind == "u32":
@@ -98,16 +101,16 @@ def _extract_sfc_flat(
     raw: Any, dtype: np.dtype[Any], blk_spatial: tuple[int, ...] = ()
 ) -> np.ndarray:
     arr = np.asarray(raw)
-    if dtype.kind == "u" and arr.dtype != dtype:
+    if dtype.kind in ("u", "i") and arr.dtype != dtype:
         if arr.dtype.kind == "b" or arr.dtype.kind not in ("i", "u"):
             raise TypeError(f"expected integer values for {dtype}, got dtype {arr.dtype}")
         if arr.size > 0:
             arr_min = int(np.min(arr))
             arr_max = int(np.max(arr))
-            dtype_max = int(np.iinfo(dtype).max)
-            if arr_min < 0 or arr_max > dtype_max:
+            info = np.iinfo(dtype)
+            if arr_min < int(info.min) or arr_max > int(info.max):
                 raise ValueError(
-                    f"{dtype} values must be in 0..={dtype_max}, got range {arr_min}..={arr_max}"
+                    f"{dtype} values must be in {int(info.min)}..={int(info.max)}, got range {arr_min}..={arr_max}"
                 )
     if blk_spatial and (arr.ndim == 0 or (arr.size == 1 and math.prod(blk_spatial) > 1)):
         arr = np.broadcast_to(arr.reshape(()), blk_spatial)

@@ -28,6 +28,10 @@ from ._physics._thermo_surface_accessor import (
     _ThermoSurfaceDataArrayMixin,
     _ThermoSurfaceDatasetMixin,
 )
+from ._physics._turbulence_edr_accessor import (
+    _TurbulenceEdrDataArrayMixin,
+    _TurbulenceEdrDatasetMixin,
+)
 from ._physics.aerosol import _AerosolDataArrayMixin, _AerosolDatasetMixin
 from ._physics.clouds_fog import _CloudsFogDataArrayMixin, _CloudsFogDatasetMixin
 from ._physics.gravity_wave import (
@@ -949,6 +953,7 @@ class FullposDataArrayAccessor(
     _ConvectionDataArrayMixin,
     _GravityWaveDataArrayMixin,
     _RadiationMicrophysicsDataArrayMixin,
+    _TurbulenceEdrDataArrayMixin,
     _HybridDynamicsDataArrayMixin,
     _FullposAccessorBase["xr.DataArray"],
 ):
@@ -1785,6 +1790,7 @@ class FullposDatasetAccessor(
     _ConvectionDatasetMixin,
     _GravityWaveDatasetMixin,
     _RadiationMicrophysicsDatasetMixin,
+    _TurbulenceEdrDatasetMixin,
     _HybridDynamicsDatasetMixin,
     _FullposAccessorBase["xr.Dataset"],
 ):

@@ -19,6 +19,7 @@ pub mod radiation_microphysics;
 pub mod supersat;
 pub mod surface_blending;
 pub mod surface_layer;
+pub mod turbulence_edr;
 
 pub use cloud_optics::{
     diagnose_ac_cloud_model2_batch, diagnose_ac_cloud_model2_batch_with_constants,
@@ -36,6 +37,13 @@ pub use meteofrance_diag::{
     diagnose_dprecips_xfu_batch, diagnose_dprecips_xfu_batch_with_constants,
     diagnose_hydrometeor_visibility_batch, diagnose_hydrometeor_visibility_batch_with_constants,
     MeteoFrancePrecipConstants, MeteoFranceVisibilityConstants, PrecipXfuStat,
+};
+pub use turbulence_edr::{
+    convert_cat_index_batch_f64, convert_cat_index_with_weights, diagnose_multilayer_edr_batch_f64,
+    diagnose_upper_level_edr_batch_f64, multilayer_pressure_weights, CatIndexCurve,
+    DiagTurbClimatology, DiagTurbResolution, LowLevelWindInput, MultiLayerCatIndices,
+    MultiLayerEdrBatch, MultiLayerEdrConstants, PressureLevels, UpperConvectiveGwdInput,
+    UpperF3dInput, UpperGradKinematicsInput, UpperLevelEdrBatch, UpperLevelEdrConstants,
 };
 
 #[cfg(test)]
@@ -86,6 +94,7 @@ mod tests {
                 "cloud_optics",
                 "mcica",
                 "meteofrance_diag",
+                "turbulence_edr",
             ]
         );
     }
