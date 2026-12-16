@@ -360,9 +360,7 @@ def _run_horiz_batch_op(
             if k in allow_spatial_only_names and c_arr.shape == horiz_shape:
                 flat_in[k] = c_arr.reshape(npoints)
             else:
-                flat_in[k] = c_arr.reshape(nfld, npoints) if nfld > 1 or not lead else c_arr.reshape(1, npoints)
-                if not lead:
-                    flat_in[k] = flat_in[k].reshape(npoints)
+                flat_in[k] = c_arr.reshape(nfld, npoints) if lead else c_arr.reshape(npoints)
         if scalar_map:
             for sk, sv in scalar_map.items():
                 flat_in[f"__{sk}"] = sv

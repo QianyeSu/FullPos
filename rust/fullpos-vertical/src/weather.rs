@@ -2363,6 +2363,14 @@ enum PtypeColSource<'a> {
 
 impl PtypeColSource<'_> {
     #[inline(always)]
+    fn has_q(&self) -> bool {
+        matches!(
+            self,
+            Self::Hybrid { q: Some(_), .. } | Self::Pressure { q: Some(_), .. }
+        )
+    }
+
+    #[inline(always)]
     fn eval_pk_teff(
         &self,
         k: usize,
@@ -2647,21 +2655,23 @@ fn classify_ptype_col_lazy(
     thermo: CustomThermo,
 ) -> i32 {
     let t_melt = thresholds.t_melt;
-    let mut all_subfreezing = true;
-    for &tv in &t_raw[ka..=kb] {
-        if !tv.is_finite() {
-            return 0;
-        }
-        if tv >= t_melt {
-            all_subfreezing = false;
-        }
-    }
-
-    if all_subfreezing && t_sfc.is_none_or(|ts| !ts.is_finite() || ts < t_melt) {
+    if (!use_wet_bulb || !source.has_q())
+        && t_sfc.is_none_or(|ts| !ts.is_finite() || ts < t_melt)
+        && t_raw[ka..=kb]
+            .iter()
+            .all(|&tv| tv.is_finite() && tv < t_melt)
+    {
         return 5;
     }
+    let t_bot = t_raw[kb];
+    if !t_bot.is_finite() {
+        return 0;
+    }
 
-    let (p_k, te_k) = source.eval_pk_teff(kb, t_raw[kb], use_wet_bulb, thermo);
+    let (p_k, te_k) = source.eval_pk_teff(kb, t_bot, use_wet_bulb, thermo);
+    if !p_k.is_finite() || p_k <= 0.0 || !te_k.is_finite() {
+        return 0;
+    }
     let mut st = PtypeStepState::default();
     if let Some(code) = st.init_bottom(p_k, te_k, t_sfc, thresholds) {
         return code;
@@ -2670,7 +2680,14 @@ fn classify_ptype_col_lazy(
     let mut k = kb;
     while k > ka {
         let k_up = k - 1;
-        let (p_up, te_up) = source.eval_pk_teff(k_up, t_raw[k_up], use_wet_bulb, thermo);
+        let t_up = t_raw[k_up];
+        if !t_up.is_finite() {
+            return 0;
+        }
+        let (p_up, te_up) = source.eval_pk_teff(k_up, t_up, use_wet_bulb, thermo);
+        if !p_up.is_finite() || p_up <= 0.0 || !te_up.is_finite() {
+            return 0;
+        }
         if let Some(early) = st.step_above(p_up, te_up, thresholds, thermo.rd()) {
             if let Some(code) = early {
                 return code;
@@ -4965,5 +4982,52 @@ mod tests {
                 assert!(p_lcl.is_finite() && p_lcl > 0.0 && p_lcl <= 100000.0);
             }
         }
+    }
+
+    #[test]
+    fn test_classify_ptype_col_lazy_nan_aloft_and_wet_bulb_parity() {
+        let ak = [0.0, 20_000.0, 50_000.0, 75_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.25, 0.6, 1.0];
+        let ps = [100_000.0_f64];
+        let t_sfc = [285.0_f64];
+        let precip = [1.0e-3_f64];
+        // Bottom warm layer immediately resolves rain (1) without touching aloft level 0 NaN.
+        let t_aloft_nan = [f64::NAN, 260.0, 268.0, 280.0];
+        let out_dry = diagnose_precipitation_type_hybrid(
+            StridedLayout::Full3D(&t_aloft_nan),
+            None,
+            &ak,
+            &bk,
+            SurfaceLayout::Full2D(&ps),
+            Some(SurfaceLayout::Full2D(&t_sfc)),
+            Some(SurfaceLayout::Full2D(&precip)),
+            1,
+            4,
+            1,
+            false,
+            1.0e-5,
+        )
+        .unwrap();
+        assert_eq!(out_dry[0], 1);
+
+        // Visited wet-bulb level with non-positive T produces te_k=NaN -> 0 (parity with streaming).
+        let t_nonpos_bot = [265.0_f64, 268.0, 270.0, -10.0];
+        let q_bot = [1.0e-3_f64; 4];
+        let out_wb_nan = diagnose_precipitation_type_hybrid(
+            StridedLayout::Full3D(&t_nonpos_bot),
+            Some(StridedLayout::Full3D(&q_bot)),
+            &ak,
+            &bk,
+            SurfaceLayout::Full2D(&ps),
+            Some(SurfaceLayout::Full2D(&[271.0])),
+            Some(SurfaceLayout::Full2D(&precip)),
+            1,
+            4,
+            1,
+            true,
+            1.0e-5,
+        )
+        .unwrap();
+        assert_eq!(out_wb_nan[0], 0);
     }
 }

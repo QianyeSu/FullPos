@@ -1171,6 +1171,15 @@ impl<'a, T: FullposFloat> VerticalSpec<'a, T> {
                 v_ref_flipped,
                 ..
             } => {
+                if *log_p && level <= 0.0 {
+                    match bounds {
+                        Sl3dBounds::Clamp => {}
+                        Sl3dBounds::Nan | Sl3dBounds::Extrapolate => {
+                            q.out_of_bounds_nan = true;
+                            return q;
+                        }
+                    }
+                }
                 let ps_q = ps_q_opt.expect("Hybrid VerticalSpec requires surface pressure");
                 if !ps_q.is_finite() || ps_q <= 0.0 {
                     q.out_of_bounds_nan = true;
@@ -6302,5 +6311,31 @@ mod tests {
             },
         )
         .is_err());
+
+        // - single-level Hybrid with log_p=true and level <= 0.0 outputs NaN for Nan/Extrapolate (#339)
+        let (hgrid, _, _) = regular_ll_grid(4, 8);
+        let single_data = vec![290.0_f64; hgrid.npts_horiz];
+        let sp_single = vec![100_000.0_f64; hgrid.npts_horiz];
+        for bounds in [Sl3dBounds::Nan, Sl3dBounds::Extrapolate] {
+            let out_bad_p = sl3d_interpolate_hybrid(
+                &single_data,
+                1,
+                1,
+                &hgrid,
+                &[0.0, 0.0],
+                &[0.5, 1.0],
+                &sp_single,
+                true,
+                &[0.1, 0.2],
+                &[0.5, 1.0],
+                &[0.0, -50.0],
+                Sl3dMethod::Linear,
+                Sl3dStencil::Compact,
+                true,
+                bounds,
+            )
+            .unwrap();
+            assert!(out_bad_p.iter().all(|v| v.is_nan()));
+        }
     }
 }

@@ -1846,6 +1846,48 @@ def _infer_eff_pos_down(
     return True
 
 
+def _entry_permits_f32(entry: tuple[Any, tuple[str, ...]] | None, *, allow_1d: bool) -> bool:
+    if entry is None:
+        return True
+    arr_e, _ = entry
+    if allow_1d and np.ndim(arr_e) == 1:
+        return True
+    return np.dtype(arr_e.dtype) == np.float32
+
+
+def _resolve_ocean_out_dtype(
+    v_data: np.ndarray,
+    *,
+    src_z: tuple[Any, tuple[str, ...]] | None = None,
+    dst_z: tuple[Any, tuple[str, ...]] | None = None,
+    src_e: tuple[Any, tuple[str, ...]] | None = None,
+    dst_e: tuple[Any, tuple[str, ...]] | None = None,
+    src_th: tuple[Any, tuple[str, ...]] | None = None,
+    dst_th: tuple[Any, tuple[str, ...]] | None = None,
+    dens: tuple[Any, tuple[str, ...]] | None = None,
+    temp: tuple[Any, tuple[str, ...]] | None = None,
+    sal: tuple[Any, tuple[str, ...]] | None = None,
+    bathy: tuple[Any, tuple[str, ...]] | None = None,
+    ssh: tuple[Any, tuple[str, ...]] | None = None,
+) -> np.dtype[Any]:
+    """Promote output dtype to float64 whenever any active multi-D auxiliary input is not float32."""
+    use_f32 = (
+        np.dtype(v_data.dtype) == np.float32
+        and _entry_permits_f32(src_z, allow_1d=True)
+        and _entry_permits_f32(dst_z, allow_1d=True)
+        and _entry_permits_f32(src_e, allow_1d=True)
+        and _entry_permits_f32(dst_e, allow_1d=True)
+        and _entry_permits_f32(src_th, allow_1d=True)
+        and _entry_permits_f32(dst_th, allow_1d=True)
+        and _entry_permits_f32(dens, allow_1d=False)
+        and _entry_permits_f32(temp, allow_1d=False)
+        and _entry_permits_f32(sal, allow_1d=False)
+        and _entry_permits_f32(bathy, allow_1d=False)
+        and _entry_permits_f32(ssh, allow_1d=False)
+    )
+    return np.dtype(np.float32) if use_f32 else np.dtype(np.float64)
+
+
 def _stream_ocean(
     *,
     v_data: np.ndarray,
@@ -1881,7 +1923,18 @@ def _stream_ocean(
     n_outer = max(1, math.prod(outer_shape))
     n_inner = max(1, math.prod(inner_shape))
     ncol = n_outer * n_inner
-    out_dtype = np.dtype(np.float32) if np.dtype(v_data.dtype) == np.float32 else np.dtype(np.float64)
+    out_dtype = _resolve_ocean_out_dtype(
+        v_data,
+        src_z=src_z,
+        dst_z=dst_z,
+        src_e=src_e,
+        dst_e=dst_e,
+        src_th=src_th,
+        dst_th=dst_th,
+        temp=temp,
+        sal=sal,
+        bathy=bathy,
+    )
 
     eff_pos_down = _infer_eff_pos_down(positive_down, src_z, src_e)
 
@@ -2863,7 +2916,20 @@ def _interpolate_chunked(
 
     base_dask = base_raw if is_dask_array(base_raw) else dask_da.from_array(np.asarray(base_raw))
     nout = _infer_nout()
-    out_dtype = np.dtype(np.float32) if np.dtype(v_data.dtype) == np.float32 else np.dtype(np.float64)
+    out_dtype = _resolve_ocean_out_dtype(
+        v_data,
+        src_z=src_z,
+        dst_z=dst_z,
+        src_e=src_e,
+        dst_e=dst_e,
+        src_th=src_th,
+        dst_th=dst_th,
+        dens=dens,
+        temp=temp,
+        sal=sal,
+        bathy=bathy,
+        ssh=ssh,
+    )
 
     def _has_vert_chunks(entry: tuple[Any, tuple[str, ...]] | None) -> bool:
         if entry is None or not is_dask_array(entry[0]):

@@ -83,7 +83,7 @@ def _make_ocean_column_cube(
                 temp[:, mask, j, i] = np.nan
                 sal[:, mask, j, i] = np.nan
     tracer = (10.0 + 0.5 * temp - 0.1 * (sal - 35.0)).astype(dtype)
-    return z, temp.astype(dtype), sal.astype(dtype), tracer, bathy
+    return z, temp.astype(dtype), sal.astype(dtype), tracer, bathy.astype(dtype)
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -252,6 +252,7 @@ def test_ocean_vertical_interp_depth_streaming_parity(
         chunk_size=3,
         num_threads=1,
     )
+    assert ref.dtype == np.dtype(dtype)
     assert streamed.dtype == np.dtype(dtype)
     assert streamed.shape == ref.shape
     tol = 1e-12 if dtype == np.float64 else 1e-4
