@@ -21,7 +21,7 @@
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
-use fullpos_core::{nspec2_for_truncation, FullposError, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{nspec2_for_truncation, FullposError, Result};
 use rayon::prelude::*;
 
 use crate::gauss::GaussianQuadrature;
@@ -434,8 +434,7 @@ fn suleg_core(
         .map(|m| Mat::zeros(ndglu[m], (trunc - m + 2) / 2))
         .collect();
 
-    let use_par =
-        ndgnh.saturating_mul(insmax) >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+    let use_par = crate::engine::should_parallelize(ndgnh.saturating_mul(insmax));
     let tile_size = fullpos_core::runtime_config::legendre_setup_lat_tile().min(ndgnh.max(1));
 
     // Reuse one small tile buffer across latitude tiles to keep peak RSS minimal.
@@ -575,8 +574,7 @@ pub(crate) fn eval_legendre_on_mus(mus: &[f64], max_m: usize, max_deg: usize) ->
 
     let tile_cap = fullpos_core::runtime_config::legendre_setup_lat_tile().min(nlat);
     let mut tile_tris: Vec<Vec<f64>> = (0..tile_cap).map(|_| vec![0.0_f64; tri_len]).collect();
-    let use_par =
-        nlat.saturating_mul(tri_len) >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+    let use_par = crate::engine::should_parallelize(nlat.saturating_mul(tri_len));
 
     let mut lat0 = 0_usize;
     while lat0 < nlat {
@@ -648,8 +646,7 @@ pub(crate) fn eval_legendre_split_nh(
 
     let tile_cap = fullpos_core::runtime_config::legendre_setup_lat_tile().min(ndgnh);
     let mut tile_tris: Vec<Vec<f64>> = (0..tile_cap).map(|_| vec![0.0_f64; tri_len]).collect();
-    let use_par =
-        ndgnh.saturating_mul(tri_len) >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+    let use_par = crate::engine::should_parallelize(ndgnh.saturating_mul(tri_len));
 
     let mut lat0 = 0_usize;
     while lat0 < ndgnh {

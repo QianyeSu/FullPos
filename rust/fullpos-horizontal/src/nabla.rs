@@ -79,7 +79,7 @@ const REGULAR_STRIP_ROWS: usize = 16;
 #[inline]
 fn adaptive_tile(n_items: usize) -> usize {
     let max_tile = runtime_config::nabla_tile_size();
-    (n_items / (rayon::current_num_threads() * 4).max(1)).clamp(512.min(max_tile), max_tile)
+    (n_items / (fullpos_core::active_rayon_threads() * 4).max(1)).clamp(512.min(max_tile), max_tile)
 }
 
 /// Shared 1-output parallel chunk driver (instantiated once per `T`, keeping binary size lean).

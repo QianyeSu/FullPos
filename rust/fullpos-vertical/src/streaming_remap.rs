@@ -466,7 +466,7 @@ impl StreamingAccumulator for StreamingConservativeRemapAccumulator {
             + self.seam.memory_bytes()
             + (self.ring_len.len() + self.src_desc.len() + self.tgt_reversed.len()) as u64;
         let per_level_input_bytes = (self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+        let tile_scratch_bytes = (fullpos_core::active_rayon_threads().max(1) as u64)
             * (fullpos_core::runtime_config::stream_tile_cols() as u64)
             * 32;
         StreamingMemoryEstimate::new(
@@ -1800,7 +1800,7 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
             .saturating_mul(self.ncol as u64)
             .saturating_mul(self.input_itemsize as u64);
         let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (stream_tile_cols() as u64) * 32;
+            (fullpos_core::active_rayon_threads().max(1) as u64) * (stream_tile_cols() as u64) * 32;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,
@@ -3394,7 +3394,7 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
             .saturating_mul(self.ncol as u64)
             .saturating_mul(self.input_itemsize as u64);
         let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (stream_tile_cols() as u64) * 16;
+            (fullpos_core::active_rayon_threads().max(1) as u64) * (stream_tile_cols() as u64) * 16;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,

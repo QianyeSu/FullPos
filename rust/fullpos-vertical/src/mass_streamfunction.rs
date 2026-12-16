@@ -2162,7 +2162,7 @@ fn dispatch_msf_tiles<F>(
 {
     let tile_count = ncol.div_ceil(stream_tile);
     if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
-        let min_tiles = (tile_count / (rayon::current_num_threads().max(1) * 2)).max(1);
+        let min_tiles = (tile_count / (fullpos_core::active_rayon_threads().max(1) * 2)).max(1);
         if let Some((acc_psi, acc_cnt, _)) = p_prev_buf
             .par_chunks_mut(stream_tile)
             .zip(s_acc_buf.par_chunks_mut(stream_tile))
@@ -2493,7 +2493,7 @@ impl StreamingMassStreamfunctionState {
         let state_bytes = seam_bytes + ps_bytes + out_bytes + self.hmap.memory_bytes();
         let total_cols = self.n_outer.saturating_mul(self.ncol);
         let per_level_input_bytes = (total_cols as u64) * elem_bytes;
-        let threads = rayon::current_num_threads().max(1) as u64;
+        let threads = fullpos_core::active_rayon_threads().max(1) as u64;
         let per_thread_out = (self.targets.n_plev * self.hmap.n_axis()) as u64 * 16;
         let tile_scratch_bytes = threads
             * per_thread_out.max(fullpos_core::runtime_config::stream_tile_cols() as u64 * 16);

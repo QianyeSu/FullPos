@@ -2909,7 +2909,7 @@ where
         let wave_len = w1 - w0;
         if should_parallelize(wave_len) {
             let sub_rows =
-                (wave_len / (rayon::current_num_threads() * 4).max(1)).clamp(64, tile_rows);
+                (wave_len / (fullpos_core::active_rayon_threads() * 4).max(1)).clamp(64, tile_rows);
             let n_sub = wave_len.div_ceil(sub_rows);
             let tiles: Vec<TileCsr> = (0..n_sub)
                 .into_par_iter()
@@ -4849,7 +4849,7 @@ impl ConservativePlan {
             return Ok(out);
         }
 
-        let n_threads = rayon::current_num_threads();
+        let n_threads = fullpos_core::active_rayon_threads();
         if nfields > 1 && should_parallelize(out_len) {
             let par_inner = nfields < n_threads && self.n_tgt >= PAR_WORK_THRESHOLD;
             if !par_inner {

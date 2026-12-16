@@ -417,6 +417,75 @@ fn run_cell_area_typed<'py, T: FfiFloat>(
     into_pyarray_dyn(py, out, &shape)
 }
 
+struct LightningBorrowed<'py, T: FfiFloat> {
+    nlev: usize,
+    ncol: usize,
+    full: Vec<BufND<'py, T>>,
+    opt_full: Vec<Option<BufND<'py, T>>>,
+    half: Vec<BufND<'py, T>>,
+    sfc_f: Vec<BufND<'py, T>>,
+    sfc_b: Vec<BufND<'py, bool>>,
+    sfc_u: Vec<BufND<'py, u32>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn borrow_lightning_inputs<'py, T: FfiFloat>(
+    py: Python<'py>,
+    p: &Bound<'py, PyAny>,
+    p_half: &Bound<'py, PyAny>,
+    geoh: &Bound<'py, PyAny>,
+    geof: &Bound<'py, PyAny>,
+    t: &Bound<'py, PyAny>,
+    plu: &Bound<'py, PyAny>,
+    pmfu: &Bound<'py, PyAny>,
+    pfplcl: &Bound<'py, PyAny>,
+    pfplcn: &Bound<'py, PyAny>,
+    sfc_f_args: &[(&'static str, &Bound<'py, PyAny>)],
+    ldcum: &Bound<'py, PyAny>,
+    ldland: &Bound<'py, PyAny>,
+    kcbot: &Bound<'py, PyAny>,
+    kctop: &Bound<'py, PyAny>,
+    pqpfroz: Option<&Bound<'py, PyAny>>,
+) -> PyResult<LightningBorrowed<'py, T>> {
+    let (nlev, ncol, full) = borrow_2d_cols::<T>(
+        py,
+        &[
+            ("p", p),
+            ("geof", geof),
+            ("t", t),
+            ("plu", plu),
+            ("pmfu", pmfu),
+        ],
+    )?;
+    let opt_full = borrow_opt_typed::<T>(py, &[("pqpfroz", pqpfroz)], &[nlev, ncol])?;
+    let half = borrow_req_elem::<T>(
+        py,
+        &[
+            ("p_half", p_half),
+            ("geoh", geoh),
+            ("pfplcl", pfplcl),
+            ("pfplcn", pfplcn),
+        ],
+        T::DTYPE_NAME,
+        &[nlev + 1, ncol],
+    )?;
+    let sfc_f = borrow_req_elem::<T>(py, sfc_f_args, T::DTYPE_NAME, &[ncol])?;
+    let sfc_b =
+        borrow_req_elem::<bool>(py, &[("ldcum", ldcum), ("ldland", ldland)], "bool", &[ncol])?;
+    let sfc_u =
+        borrow_req_elem::<u32>(py, &[("kcbot", kcbot), ("kctop", kctop)], "uint32", &[ncol])?;
+    Ok(LightningBorrowed {
+        nlev,
+        ncol,
+        full,
+        opt_full,
+        half,
+        sfc_f,
+        sfc_b,
+        sfc_u,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_lightning_typed<'py, T: FfiFloat>(
     py: Python<'py>,
@@ -440,46 +509,32 @@ fn run_lightning_typed<'py, T: FfiFloat>(
     tc: Option<ThermodynamicConstants>,
     cc: Option<RustConvectionConstants>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (nlev, ncol, full) = borrow_2d_cols::<T>(
+    let b = borrow_lightning_inputs::<T>(
         py,
-        &[
-            ("p", p),
-            ("geof", geof),
-            ("t", t),
-            ("plu", plu),
-            ("pmfu", pmfu),
-        ],
-    )?;
-    let opt_full = borrow_opt_typed::<T>(py, &[("pqpfroz", pqpfroz)], &[nlev, ncol])?;
-    let half = borrow_req_elem::<T>(
-        py,
-        &[
-            ("p_half", p_half),
-            ("geoh", geoh),
-            ("pfplcl", pfplcl),
-            ("pfplcn", pfplcn),
-        ],
-        T::DTYPE_NAME,
-        &[nlev + 1, ncol],
-    )?;
-    let sfc_f = borrow_req_elem::<T>(
-        py,
+        p,
+        p_half,
+        geoh,
+        geof,
+        t,
+        plu,
+        pmfu,
+        pfplcl,
+        pfplcn,
         &[("pgaw", pgaw), ("cape", cape)],
-        T::DTYPE_NAME,
-        &[ncol],
+        ldcum,
+        ldland,
+        kcbot,
+        kctop,
+        pqpfroz,
     )?;
-    let sfc_b =
-        borrow_req_elem::<bool>(py, &[("ldcum", ldcum), ("ldland", ldland)], "bool", &[ncol])?;
-    let sfc_u =
-        borrow_req_elem::<u32>(py, &[("kcbot", kcbot), ("kctop", kctop)], "uint32", &[ncol])?;
     let (fs, hs, sf, sb, su) = (
-        slices_of(&full),
-        slices_of(&half),
-        slices_of(&sfc_f),
-        slices_of(&sfc_b),
-        slices_of(&sfc_u),
+        slices_of(&b.full),
+        slices_of(&b.half),
+        slices_of(&b.sfc_f),
+        slices_of(&b.sfc_b),
+        slices_of(&b.sfc_u),
     );
-    let qpf_s = opt_full[0].as_ref().map(BufND::as_slice);
+    let qpf_s = b.opt_full[0].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
         diagnose_lightning_batch_with_constants(
             fs[0],
@@ -498,8 +553,8 @@ fn run_lightning_typed<'py, T: FfiFloat>(
             sb[1],
             su[0],
             su[1],
-            nlev,
-            ncol,
+            b.nlev,
+            b.ncol,
             mode,
             tc.as_ref(),
             cc.as_ref(),
@@ -507,7 +562,7 @@ fn run_lightning_typed<'py, T: FfiFloat>(
     })
     .map_err(error_to_py)?;
     let d = PyDict::new(py);
-    box_lightning_entries(py, &d, res, ncol)?;
+    box_lightning_entries(py, &d, res, b.ncol)?;
     Ok(d)
 }
 
@@ -606,46 +661,32 @@ fn run_lightning_and_nox_typed<'py, T: FfiFloat>(
     tc: Option<ThermodynamicConstants>,
     cc: Option<RustConvectionConstants>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (nlev, ncol, full) = borrow_2d_cols::<T>(
+    let b = borrow_lightning_inputs::<T>(
         py,
-        &[
-            ("p", p),
-            ("geof", geof),
-            ("t", t),
-            ("plu", plu),
-            ("pmfu", pmfu),
-        ],
-    )?;
-    let opt_full = borrow_opt_typed::<T>(py, &[("pqpfroz", pqpfroz)], &[nlev, ncol])?;
-    let half = borrow_req_elem::<T>(
-        py,
-        &[
-            ("p_half", p_half),
-            ("geoh", geoh),
-            ("pfplcl", pfplcl),
-            ("pfplcn", pfplcn),
-        ],
-        T::DTYPE_NAME,
-        &[nlev + 1, ncol],
-    )?;
-    let sfc_f = borrow_req_elem::<T>(
-        py,
+        p,
+        p_half,
+        geoh,
+        geof,
+        t,
+        plu,
+        pmfu,
+        pfplcl,
+        pfplcn,
         &[("pgaw", pgaw), ("lat_rad", lat_rad), ("cape", cape)],
-        T::DTYPE_NAME,
-        &[ncol],
+        ldcum,
+        ldland,
+        kcbot,
+        kctop,
+        pqpfroz,
     )?;
-    let sfc_b =
-        borrow_req_elem::<bool>(py, &[("ldcum", ldcum), ("ldland", ldland)], "bool", &[ncol])?;
-    let sfc_u =
-        borrow_req_elem::<u32>(py, &[("kcbot", kcbot), ("kctop", kctop)], "uint32", &[ncol])?;
     let (fs, hs, sf, sb, su) = (
-        slices_of(&full),
-        slices_of(&half),
-        slices_of(&sfc_f),
-        slices_of(&sfc_b),
-        slices_of(&sfc_u),
+        slices_of(&b.full),
+        slices_of(&b.half),
+        slices_of(&b.sfc_f),
+        slices_of(&b.sfc_b),
+        slices_of(&b.sfc_u),
     );
-    let qpf_s = opt_full[0].as_ref().map(BufND::as_slice);
+    let qpf_s = b.opt_full[0].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
         diagnose_lightning_and_nox_batch_with_constants(
             fs[0],
@@ -665,8 +706,8 @@ fn run_lightning_and_nox_typed<'py, T: FfiFloat>(
             sb[1],
             su[0],
             su[1],
-            nlev,
-            ncol,
+            b.nlev,
+            b.ncol,
             mode,
             tc.as_ref(),
             cc.as_ref(),
@@ -674,8 +715,8 @@ fn run_lightning_and_nox_typed<'py, T: FfiFloat>(
     })
     .map_err(error_to_py)?;
     let d = PyDict::new(py);
-    box_lightning_entries(py, &d, res.lightning, ncol)?;
-    box_nox_entries(py, &d, res.nox, nlev, ncol)?;
+    box_lightning_entries(py, &d, res.lightning, b.ncol)?;
+    box_nox_entries(py, &d, res.nox, b.nlev, b.ncol)?;
     Ok(d)
 }
 

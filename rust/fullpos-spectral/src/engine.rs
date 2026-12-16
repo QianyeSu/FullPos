@@ -24,7 +24,7 @@ use std::sync::{Arc, OnceLock};
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
-use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result};
 use num_complex::Complex64;
 use rayon::prelude::*;
 
@@ -42,10 +42,10 @@ use crate::legendre::{suleg_for_geometry, LegendreTable};
 /// Maximum number of [`SpectralPlan`] instances retained in the global LRU cache.
 pub const DEFAULT_MAX_CACHED_PLANS: usize = 4;
 
-/// Return `true` when `work_items` exceeds [`PAR_WORK_THRESHOLD`] and Rayon has >1 worker thread.
+/// Return `true` when `work_items` exceeds `PAR_WORK_THRESHOLD` and Rayon has >1 worker thread.
 #[inline]
 pub fn should_parallelize(work_items: usize) -> bool {
-    work_items >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1
+    fullpos_core::streaming::should_parallelize(work_items)
 }
 
 /// Reusable contiguous column-major `f64` matrix scratch that grows monotonically per task,
@@ -1607,7 +1607,7 @@ impl SpectralPlan {
 
         // Large batch: parallelize directly over `(target, field)` with zero tile-descriptor
         // Vec allocation and cache-line-aligned tiling inside each field.
-        if total_fields >= 2 * rayon::current_num_threads() {
+        if total_fields >= 2 * fullpos_core::active_rayon_threads() {
             return targets
                 .par_iter_mut()
                 .flat_map(|target| {
@@ -2427,7 +2427,7 @@ impl SpectralPlan {
             return Ok(());
         }
 
-        if chunk_nfld >= 2 * rayon::current_num_threads() {
+        if chunk_nfld >= 2 * fullpos_core::active_rayon_threads() {
             return out_gp
                 .par_chunks_exact_mut(npoints)
                 .enumerate()

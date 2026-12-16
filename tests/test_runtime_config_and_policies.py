@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
+import multiprocessing as mp
+import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -550,3 +554,138 @@ def test_fe_interpolate_tunable_epsilon_and_newton_iters() -> None:
         quad_newton_max_iters=8,
     )
     assert out.shape == (tgt.nlat, tgt.nlon)
+
+
+def _mp_worker_regrid_task(
+    task: tuple[np.ndarray, int | None, bool],
+) -> tuple[int, np.ndarray]:
+    from fullpos import active_rayon_threads, clear_caches, regrid_values
+    from fullpos.grids import regular_latlon_grid
+
+    arr, num_threads, clear_first = task
+    if clear_first:
+        clear_caches(include_thread_pools=True)
+    src = regular_latlon_grid(lat_step=5.0, lon_step=5.0)
+    tgt = regular_latlon_grid(lat_step=10.0, lon_step=10.0)
+    out = regrid_values(arr, source_grid=src, target_grid=tgt, method="bilinear", num_threads=num_threads)
+    if num_threads is not None:
+        with fullpos.scoped_threads(num_threads):
+            seen = active_rayon_threads()
+    else:
+        seen = active_rayon_threads()
+    return seen, out
+
+
+@_REQUIRE_RUNTIME_NATIVE
+def test_multiprocessing_fork_and_spawn_post_rayon_safety() -> None:
+    from fullpos import regrid_values
+    from fullpos.grids import regular_latlon_grid
+
+    src = regular_latlon_grid(lat_step=5.0, lon_step=5.0)
+    tgt = regular_latlon_grid(lat_step=10.0, lon_step=10.0)
+    rng = np.random.default_rng(17)
+    arr = rng.normal(size=(8, src.nlat, src.nlon)).astype(np.float64)
+
+    # Warm parent process across 1-thread, multi-thread, and default Rayon paths before forking.
+    ref_1 = regrid_values(arr, source_grid=src, target_grid=tgt, method="bilinear", num_threads=1)
+    ref_2 = regrid_values(arr, source_grid=src, target_grid=tgt, method="bilinear", num_threads=2)
+    ref_def = regrid_values(arr, source_grid=src, target_grid=tgt, method="bilinear", num_threads=None)
+    np.testing.assert_array_equal(ref_1, ref_def)
+    np.testing.assert_array_equal(ref_2, ref_def)
+
+    # 1. Spawn worker pool with hard timeouts and bit-exact parity.
+    spawn_ctx = mp.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(max_workers=2, mp_context=spawn_ctx) as pool:
+        futs = [
+            pool.submit(_mp_worker_regrid_task, (arr, nt, True))
+            for nt in (1, None, 2)
+        ]
+        for nt, fut in zip((1, None, 2), futs, strict=True):
+            seen, got = fut.result(timeout=20)
+            if nt is not None:
+                assert seen == nt
+            else:
+                assert seen >= 1
+            np.testing.assert_array_equal(got, ref_def)
+
+    # 2. Pre-Rayon fork & post-Rayon fork in isolated subprocesses with hard timeouts.
+    if "fork" in mp.get_all_start_methods():
+        for warm_parent in (False, True):
+            script = f"""
+import concurrent.futures
+import multiprocessing as mp
+import numpy as np
+import fullpos
+from fullpos import active_rayon_threads, clear_caches, regrid_values, scoped_threads
+from fullpos.grids import regular_latlon_grid
+
+def _run_child(nt, clear_first):
+    if clear_first:
+        clear_caches(include_thread_pools=True)
+    src = regular_latlon_grid(lat_step=5.0, lon_step=5.0)
+    tgt = regular_latlon_grid(lat_step=10.0, lon_step=10.0)
+    rng = np.random.default_rng(17)
+    arr = rng.normal(size=(8, src.nlat, src.nlon)).astype(np.float64)
+    out = regrid_values(arr, source_grid=src, target_grid=tgt, method="bilinear", num_threads=nt)
+    if nt is not None:
+        with scoped_threads(nt):
+            seen = active_rayon_threads()
+    else:
+        seen = active_rayon_threads()
+    return seen, out
+
+src = regular_latlon_grid(lat_step=5.0, lon_step=5.0)
+tgt = regular_latlon_grid(lat_step=10.0, lon_step=10.0)
+rng = np.random.default_rng(17)
+arr = rng.normal(size=(8, src.nlat, src.nlon)).astype(np.float64)
+
+if {warm_parent!r}:
+    _ = regrid_values(arr, source_grid=src, target_grid=tgt, method="bilinear", num_threads=1)
+    _ = regrid_values(arr, source_grid=src, target_grid=tgt, method="bilinear", num_threads=2)
+    _ = regrid_values(arr, source_grid=src, target_grid=tgt, method="bilinear", num_threads=None)
+
+ctx = mp.get_context("fork")
+with concurrent.futures.ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
+    for nt, clear_first in ((1, False), (None, False), (2, True), (None, True)):
+        fut = pool.submit(_run_child, nt, clear_first)
+        seen, got = fut.result(timeout=20)
+        if nt is not None:
+            assert seen == nt, f"expected {{nt}}, got {{seen}}"
+        else:
+            assert seen >= 1
+        ref = regrid_values(arr, source_grid=src, target_grid=tgt, method="bilinear", num_threads=nt)
+        np.testing.assert_array_equal(got, ref)
+"""
+            sub_env = os.environ.copy()
+            pkg_root = str(Path(fullpos.__file__).resolve().parents[1])
+            existing_pp = sub_env.get("PYTHONPATH", "")
+            sub_env["PYTHONPATH"] = (
+                f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", script],
+                capture_output=True,
+                env=sub_env,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                f"fork test (warm_parent={warm_parent}) failed:\n"
+                f"stdout={proc.stdout}\nstderr={proc.stderr}"
+            )
+
+        # Also exercise direct in-process post-Rayon fork pool in the active pytest process.
+        fork_ctx = mp.get_context("fork")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=2, mp_context=fork_ctx) as pool:
+            futs = [
+                pool.submit(_mp_worker_regrid_task, (arr, nt, clear_first))
+                for nt, clear_first in ((1, False), (None, False), (2, True))
+            ]
+            for (nt, _), fut in zip(((1, False), (None, False), (2, True)), futs, strict=True):
+                seen, got = fut.result(timeout=20)
+                if nt is not None:
+                    assert seen == nt
+                else:
+                    assert seen >= 1
+                np.testing.assert_array_equal(got, ref_def)

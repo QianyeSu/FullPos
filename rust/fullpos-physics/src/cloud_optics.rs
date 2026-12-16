@@ -9,6 +9,7 @@
 //! - `ac_cloud_model2.F90`: `Acraneb2CloudOpticsBatch` & `diagnose_ac_cloud_model2_batch*`
 //!   with `O(K)` prefix/suffix summation for `ZDEL0_EFFA` and `ZDEL0_EFFD`
 
+use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, ThermoConstSource, ThermodynamicConstants,
@@ -640,6 +641,42 @@ impl AcranebScratch {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AcranebBandPrecomp {
+    zmua: f64,
+    zmud: f64,
+    zdela: f64,
+    zdeld: f64,
+    zdryeoai: f64,
+    zdryeoal: f64,
+    zdryeodi: f64,
+    zdryeodl: f64,
+    zdrygi: f64,
+    zdrygl: f64,
+}
+
+impl AcranebBandPrecomp {
+    fn from_cfg(cfg: &AcranebCloudOpticsConstants, zrrg: f64) -> [Self; 2] {
+        let build = |jb: usize| {
+            let zmua = cfg.fcm_mu_a[jb];
+            let zmud = cfg.fcm_mu_d[jb];
+            Self {
+                zmua,
+                zmud,
+                zdela: zmua * fast_ln_f64(cfg.fcm_del_a[jb]),
+                zdeld: zmud * fast_ln_f64(cfg.fcm_del_d[jb]),
+                zdryeoai: fast_exp_f64(cfg.fcm_p_ai[jb][0]) * zrrg,
+                zdryeoal: fast_exp_f64(cfg.fcm_p_al[jb][0]) * zrrg,
+                zdryeodi: fast_exp_f64(cfg.fcm_p_di[jb][0]) * zrrg,
+                zdryeodl: fast_exp_f64(cfg.fcm_p_dl[jb][0]) * zrrg,
+                zdrygi: 1.0 / (1.0 + fast_exp_f64(-2.0 * cfg.fcm_p_gi[jb][0])),
+                zdrygl: 1.0 / (1.0 + fast_exp_f64(-2.0 * cfg.fcm_p_gl[jb][0])),
+            }
+        };
+        [build(0), build(1)]
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn ac_cloud_model_col_f64<T: FullposFloat>(
@@ -656,6 +693,7 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
     zepsneb1: f64,
     zrrg: f64,
     cfg: &AcranebCloudOpticsConstants,
+    bands: &[AcranebBandPrecomp; 2],
     sc: &mut AcranebScratch,
     ptrs: &CommonOpticsPtrs<T>,
 ) {
@@ -699,18 +737,17 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
         };
     }
 
-    for jb in 0..2 {
-        let zmua = cfg.fcm_mu_a[jb];
-        let zmud = cfg.fcm_mu_d[jb];
-        let zdela = zmua * cfg.fcm_del_a[jb].ln();
-        let zdeld = zmud * cfg.fcm_del_d[jb].ln();
-
-        let zdryeoai = cfg.fcm_p_ai[jb][0].exp() * zrrg;
-        let zdryeoal = cfg.fcm_p_al[jb][0].exp() * zrrg;
-        let zdryeodi = cfg.fcm_p_di[jb][0].exp() * zrrg;
-        let zdryeodl = cfg.fcm_p_dl[jb][0].exp() * zrrg;
-        let zdrygi = 1.0 / (1.0 + (-2.0 * cfg.fcm_p_gi[jb][0]).exp());
-        let zdrygl = 1.0 / (1.0 + (-2.0 * cfg.fcm_p_gl[jb][0]).exp());
+    for (jb, bp) in bands.iter().enumerate() {
+        let zmua = bp.zmua;
+        let zmud = bp.zmud;
+        let zdela = bp.zdela;
+        let zdeld = bp.zdeld;
+        let zdryeoai = bp.zdryeoai;
+        let zdryeoal = bp.zdryeoal;
+        let zdryeodi = bp.zdryeodi;
+        let zdryeodl = bp.zdryeodl;
+        let zdrygi = bp.zdrygi;
+        let zdrygl = bp.zdrygl;
 
         for k in 0..nlev {
             let idx = k * ncol + j;
@@ -723,9 +760,9 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
                 let a = eval_pade_fit1(x, &cfg.fcm_p_ai[jb], &cfg.fcm_q_ai[jb]);
                 let d = eval_pade_fit1(x, &cfg.fcm_p_di[jb], &cfg.fcm_q_di[jb]);
                 let g = eval_pade_fit1(x, &cfg.fcm_p_gi[jb], &cfg.fcm_q_gi[jb]);
-                sc.zeoai[k] = a.exp() * zrrg;
-                sc.zeodi[k] = d.exp() * zrrg;
-                sc.zgi[k] = 1.0 / (1.0 + (-2.0 * g).exp());
+                sc.zeoai[k] = fast_exp_f64(a) * zrrg;
+                sc.zeodi[k] = fast_exp_f64(d) * zrrg;
+                sc.zgi[k] = 1.0 / (1.0 + fast_exp_f64(-2.0 * g));
             } else {
                 sc.zeoai[k] = zdryeoai;
                 sc.zeodi[k] = zdryeodi;
@@ -737,9 +774,9 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
                 let a = eval_pade_fit1(x, &cfg.fcm_p_al[jb], &cfg.fcm_q_al[jb]);
                 let d = eval_pade_fit1(x, &cfg.fcm_p_dl[jb], &cfg.fcm_q_dl[jb]);
                 let g = eval_pade_fit1(x, &cfg.fcm_p_gl[jb], &cfg.fcm_q_gl[jb]);
-                sc.zeoal[k] = a.exp() * zrrg;
-                sc.zeodl[k] = d.exp() * zrrg;
-                sc.zgl[k] = 1.0 / (1.0 + (-2.0 * g).exp());
+                sc.zeoal[k] = fast_exp_f64(a) * zrrg;
+                sc.zeodl[k] = fast_exp_f64(d) * zrrg;
+                sc.zgl[k] = 1.0 / (1.0 + fast_exp_f64(-2.0 * g));
             } else {
                 sc.zeoal[k] = zdryeoal;
                 sc.zeodl[k] = zdryeodl;
@@ -778,16 +815,16 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
                 (eff, eff2)
             };
 
-            let zarg2 = max_nan(zdel0_eff2, cfg.eps_tau).ln();
+            let zarg2 = fast_ln_f64(max_nan(zdel0_eff2, cfg.eps_tau));
             let (zca, zcd) = if jb == 0 {
-                let zarg = max_nan(zdel0_eff, cfg.eps_tau).ln();
-                let mut ca = 1.0 / (1.0 + (zmua * zarg - zdela).exp());
+                let zarg = fast_ln_f64(max_nan(zdel0_eff, cfg.eps_tau));
+                let mut ca = 1.0 / (1.0 + fast_exp_f64(zmua * zarg - zdela));
                 ca *= zmua * ca + 1.0 - zmua;
-                let cd = 1.0 / (1.0 + (zmud * zarg2 - zdeld).exp());
+                let cd = 1.0 / (1.0 + fast_exp_f64(zmud * zarg2 - zdeld));
                 (ca, cd)
             } else {
-                let ca = 1.0 / (1.0 + (zmua * zarg2 - zdela).exp());
-                let cd = 1.0 / (1.0 + (zmud * zarg2 - zdeld).exp());
+                let ca = 1.0 / (1.0 + fast_exp_f64(zmua * zarg2 - zdela));
+                let cd = 1.0 / (1.0 + fast_exp_f64(zmud * zarg2 - zdeld));
                 (ca, cd)
             };
 
@@ -883,13 +920,14 @@ pub fn diagnose_ac_cloud_model_batch_with_constants<T: FullposFloat>(
     }
 
     let zepsneb1 = pepsneb.powf(cfg.rexp_neb);
+    let bands = AcranebBandPrecomp::from_cfg(&cfg, zrrg);
     let ptrs = acraneb_common_ptrs(&mut out);
 
     for_each_col_tile_work(ncol, n_full, |start, end| {
         let mut sc = AcranebScratch::new(nlev);
         for j in start..end {
             ac_cloud_model_col_f64(
-                pdelp, pneb, pqi, pql, pr, paprsf, pt, nlev, ncol, j, zepsneb1, zrrg, &cfg,
+                pdelp, pneb, pqi, pql, pr, paprsf, pt, nlev, ncol, j, zepsneb1, zrrg, &cfg, &bands,
                 &mut sc, &ptrs,
             );
         }
@@ -1389,7 +1427,7 @@ impl Acraneb2Scratch {
 fn eval_particle_scale(cwc: f64, coeff: &[f64; 6], ztrli: f64) -> f64 {
     let raw = coeff[2] + coeff[3] * (cwc + coeff[4]).powf(coeff[5]);
     let bounded = clamp_nan(raw, coeff[0], coeff[1]);
-    max_nan(bounded, ztrli).ln()
+    fast_ln_f64(max_nan(bounded, ztrli))
 }
 
 #[inline(always)]
@@ -1409,9 +1447,9 @@ fn eval_band_unsaturated(
     let eg = eval_pade_fit1(size_scaled, p_g, q_g);
     if active {
         (
-            ea.exp() * zrrg,
-            ed.exp() * zrrg,
-            0.5 / (1.0 + (-2.0 * eg).exp()),
+            fast_exp_f64(ea) * zrrg,
+            fast_exp_f64(ed) * zrrg,
+            0.5 / (1.0 + fast_exp_f64(-2.0 * eg)),
         )
     } else {
         (ea, ed, eg)
@@ -1599,18 +1637,24 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
 
         let za = (cfg.fcm_ai * iwc + cfg.fcm_al * lwc) * inv_tot;
         let deosa = pdeosa[(k + 1) * ncol + j].to_f64();
-        let zargi_a = max_nan((zdel0_effa + za * deosa) / cfg.fcm_del_ai, ztrli).ln();
+        let zargi_a = fast_ln_f64(max_nan((zdel0_effa + za * deosa) / cfg.fcm_del_ai, ztrli));
         let zargl_a = zargi_a + zai2l;
-        let zci_a = (-cfg.fcm_nu_ai * (1.0 + (cfg.fcm_mu_ai * zargi_a).exp()).ln()).exp();
-        let zcl_a = (-cfg.fcm_nu_al * (1.0 + (cfg.fcm_mu_al * zargl_a).exp()).ln()).exp();
+        let zci_a =
+            fast_exp_f64(-cfg.fcm_nu_ai * fast_ln_f64(1.0 + fast_exp_f64(cfg.fcm_mu_ai * zargi_a)));
+        let zcl_a =
+            fast_exp_f64(-cfg.fcm_nu_al * fast_ln_f64(1.0 + fast_exp_f64(cfg.fcm_mu_al * zargl_a)));
         let eoasi = zci_a * sc.zeoai_sw[k];
         let eoasl = zcl_a * sc.zeoal_sw[k];
 
         let (eodsi, eodsl) = if saturate_scat {
-            let zargi_d = max_nan(zdel0_effd / cfg.fcm_del_di, ztrli).ln();
+            let zargi_d = fast_ln_f64(max_nan(zdel0_effd / cfg.fcm_del_di, ztrli));
             let zargl_d = zargi_d + zdi2l;
-            let zci_d = (-cfg.fcm_nu_di * (1.0 + (cfg.fcm_mu_di * zargi_d).exp()).ln()).exp();
-            let zcl_d = (-cfg.fcm_nu_dl * (1.0 + (cfg.fcm_mu_dl * zargl_d).exp()).ln()).exp();
+            let zci_d = fast_exp_f64(
+                -cfg.fcm_nu_di * fast_ln_f64(1.0 + fast_exp_f64(cfg.fcm_mu_di * zargi_d)),
+            );
+            let zcl_d = fast_exp_f64(
+                -cfg.fcm_nu_dl * fast_ln_f64(1.0 + fast_exp_f64(cfg.fcm_mu_dl * zargl_d)),
+            );
             (zci_d * sc.zeodi_sw[k], zcl_d * sc.zeodl_sw[k])
         } else {
             (sc.zeodi_sw[k], sc.zeodl_sw[k])

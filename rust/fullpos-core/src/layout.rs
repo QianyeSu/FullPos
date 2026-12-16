@@ -17,16 +17,20 @@ pub fn apply_optional_mask_to_nan<T: FullposFloat>(
     mask: Option<&[bool]>,
 ) -> Option<Vec<T>> {
     let m = mask?;
-    let all_valid = if m.len() >= MASK_PAR_THRESHOLD {
-        m.par_iter().all(|&ok| ok)
-    } else {
-        m.iter().all(|&ok| ok)
-    };
+    let all_valid =
+        if m.len() >= MASK_PAR_THRESHOLD && crate::streaming::should_parallelize(m.len()) {
+            m.par_iter().all(|&ok| ok)
+        } else {
+            m.iter().all(|&ok| ok)
+        };
     if all_valid {
         return None;
     }
     let nan = T::from_f64(f64::NAN);
-    if values.len() >= MASK_PAR_THRESHOLD && nsrc > 0 {
+    if values.len() >= MASK_PAR_THRESHOLD
+        && nsrc > 0
+        && crate::streaming::should_parallelize(values.len())
+    {
         let mut masked = vec![T::ZERO; values.len()];
         if m.len() == values.len() {
             masked

@@ -189,17 +189,18 @@ pub fn sugaw(nlat: usize) -> Result<GaussianQuadrature> {
         })
         .collect();
 
-    let refined: Result<Vec<(f64, f64)>> = if ins2 >= 256 && rayon::current_num_threads() > 1 {
-        initial_colats
-            .par_iter()
-            .map(|&z0| gawl(&pfn, z0, nlat))
-            .collect()
-    } else {
-        initial_colats
-            .iter()
-            .map(|&z0| gawl(&pfn, z0, nlat))
-            .collect()
-    };
+    let refined: Result<Vec<(f64, f64)>> =
+        if ins2 >= 256 && fullpos_core::active_rayon_threads() > 1 {
+            initial_colats
+                .par_iter()
+                .map(|&z0| gawl(&pfn, z0, nlat))
+                .collect()
+        } else {
+            initial_colats
+                .iter()
+                .map(|&z0| gawl(&pfn, z0, nlat))
+                .collect()
+        };
     let refined = refined?;
 
     let mut mu = vec![0.0_f64; nlat];

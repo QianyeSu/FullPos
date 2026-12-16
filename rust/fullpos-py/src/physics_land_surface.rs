@@ -841,39 +841,12 @@ fn physics_diagnose_surface_energy_balance<'py>(
 // 4. VSURF — Canopy & Bare-Soil Resistance (LEAGS = .FALSE.)
 // ---------------------------------------------------------------------------
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn run_vsurf_typed<'py, T: FfiFloat>(
-    py: Python<'py>,
-    wsa_m1m: &Bound<'py, PyAny>,
-    tsa_m1m: &Bound<'py, PyAny>,
-    t_lev: &Bound<'py, PyAny>,
-    q_lev: &Bound<'py, PyAny>,
-    p_surf: &Bound<'py, PyAny>,
-    tsk_m1m: &Bound<'py, PyAny>,
-    srfd: &Bound<'py, PyAny>,
-    raq: &Bound<'py, PyAny>,
-    plail: &Bound<'py, PyAny>,
-    plaih: &Bound<'py, PyAny>,
-    frti_7: &Bound<'py, PyAny>,
-    frti_8: &Bound<'py, PyAny>,
-    frti_9: &Bound<'py, PyAny>,
-    ktvl: &Bound<'py, PyAny>,
-    ktvh: &Bound<'py, PyAny>,
-    ksoty: &Bound<'py, PyAny>,
-    soil_depths: Option<&Bound<'py, PyAny>>,
-    rvcovl: Option<&Bound<'py, PyAny>>,
-    rvcovh: Option<&Bound<'py, PyAny>>,
-    rvhstrl: Option<&Bound<'py, PyAny>>,
-    rvhstrh: Option<&Bound<'py, PyAny>>,
-    rvrsminl: Option<&Bound<'py, PyAny>>,
-    rvrsminh: Option<&Bound<'py, PyAny>>,
-    rvrsminb: Option<&Bound<'py, PyAny>>,
-    wetb_in: Option<&Bound<'py, PyAny>>,
-    wetl_in: Option<&Bound<'py, PyAny>>,
-    wetlu_in: Option<&Bound<'py, PyAny>>,
-    weth_in: Option<&Bound<'py, PyAny>>,
-    weths_in: Option<&Bound<'py, PyAny>>,
+struct VsurfRawInputs<'a, 'py> {
+    lay_req: [(&'static str, &'a Bound<'py, PyAny>); 2],
+    col_req_f: [(&'static str, &'a Bound<'py, PyAny>); 11],
+    col_req_u: [(&'static str, &'a Bound<'py, PyAny>); 3],
+    soil_depths: Option<&'a Bound<'py, PyAny>>,
+    col_opt_f: [(&'static str, Option<&'a Bound<'py, PyAny>>); 12],
     tile: usize,
     leocsa: bool,
     levgen: bool,
@@ -881,103 +854,42 @@ fn run_vsurf_typed<'py, T: FfiFloat>(
     ls: Option<RustLandSurfaceConstants>,
     mc: Option<RustMoistThermoConstants>,
     tc: Option<ThermodynamicConstants>,
+}
+
+#[inline(never)]
+fn run_vsurf_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    inp: &VsurfRawInputs<'_, 'py>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (klevs, ncol, lay_req) =
-        borrow_2d_cols::<T>(py, &[("wsa_m1m", wsa_m1m), ("tsa_m1m", tsa_m1m)])?;
+    let (klevs, ncol, lay_req) = borrow_2d_cols::<T>(py, &inp.lay_req)?;
     let col_shape = [ncol];
-    let col_req_f = borrow_req_elem::<T>(
-        py,
-        &[
-            ("t_lev", t_lev),
-            ("q_lev", q_lev),
-            ("p_surf", p_surf),
-            ("tsk_m1m", tsk_m1m),
-            ("srfd", srfd),
-            ("raq", raq),
-            ("plail", plail),
-            ("plaih", plaih),
-            ("frti_7", frti_7),
-            ("frti_8", frti_8),
-            ("frti_9", frti_9),
-        ],
-        T::DTYPE_NAME,
-        &col_shape,
-    )?;
-    let col_req_u = borrow_req_elem::<u8>(
-        py,
-        &[("ktvl", ktvl), ("ktvh", ktvh), ("ksoty", ksoty)],
-        "uint8",
-        &col_shape,
-    )?;
-    let soil_d = match soil_depths.filter(|v| !v.is_none()) {
+    let col_req_f = borrow_req_elem::<T>(py, &inp.col_req_f, T::DTYPE_NAME, &col_shape)?;
+    let col_req_u = borrow_req_elem::<u8>(py, &inp.col_req_u, "uint8", &col_shape)?;
+    let soil_d = match inp.soil_depths.filter(|v| !v.is_none()) {
         Some(obj) => Some(borrow_1d::<f64>(py, obj, "soil_depths", "float64")?),
         None => None,
     };
-    let col_opt_f = borrow_opt_elem::<T>(
-        py,
-        &[
-            ("rvcovl", rvcovl),
-            ("rvcovh", rvcovh),
-            ("rvhstrl", rvhstrl),
-            ("rvhstrh", rvhstrh),
-            ("rvrsminl", rvrsminl),
-            ("rvrsminh", rvrsminh),
-            ("rvrsminb", rvrsminb),
-            ("wetb_in", wetb_in),
-            ("wetl_in", wetl_in),
-            ("wetlu_in", wetlu_in),
-            ("weth_in", weth_in),
-            ("weths_in", weths_in),
-        ],
-        T::DTYPE_NAME,
-        &col_shape,
-    )?;
+    let col_opt_f = borrow_opt_elem::<T>(py, &inp.col_opt_f, T::DTYPE_NAME, &col_shape)?;
     let l: [&[T]; 2] = slice_arr(&lay_req);
     let f: [&[T]; 11] = slice_arr(&col_req_f);
     let u: [&[u8]; 3] = slice_arr(&col_req_u);
     let o: [Option<&[T]>; 12] = opt_slice_arr(&col_opt_f);
     let sd = soil_d.as_ref().map(|b| b.as_slice());
+    let (tile, leocsa, levgen, leurban, tc_ref, mc_ref, ls_ref) = (
+        inp.tile,
+        inp.leocsa,
+        inp.levgen,
+        inp.leurban,
+        inp.tc.as_ref(),
+        inp.mc.as_ref(),
+        inp.ls.as_ref(),
+    );
 
     let batch = detach_scoped(py, || {
         diagnose_surface_canopy_resistance_batch_with_constants(
-            l[0],
-            l[1],
-            f[0],
-            f[1],
-            f[2],
-            f[3],
-            f[4],
-            f[5],
-            f[6],
-            f[7],
-            f[8],
-            f[9],
-            f[10],
-            u[0],
-            u[1],
-            u[2],
-            sd,
-            o[0],
-            o[1],
-            o[2],
-            o[3],
-            o[4],
-            o[5],
-            o[6],
-            o[7],
-            o[8],
-            o[9],
-            o[10],
-            o[11],
-            klevs,
-            ncol,
-            tile,
-            leocsa,
-            levgen,
-            leurban,
-            tc.as_ref(),
-            mc.as_ref(),
-            ls.as_ref(),
+            l[0], l[1], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], u[0],
+            u[1], u[2], sd, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10],
+            o[11], klevs, ncol, tile, leocsa, levgen, leurban, tc_ref, mc_ref, ls_ref,
         )
     })
     .map_err(error_to_py)?;
@@ -1080,49 +992,46 @@ fn physics_diagnose_surface_canopy_resistance<'py>(
             wetlu_in, weth_in, weths_in,
         ],
     );
-    dispatch_f32_f64!(
-        use_f32,
-        run_vsurf_typed,
-        (
-            py,
-            wsa_m1m,
-            tsa_m1m,
-            t_lev,
-            q_lev,
-            p_surf,
-            tsk_m1m,
-            srfd,
-            raq,
-            plail,
-            plaih,
-            frti_7,
-            frti_8,
-            frti_9,
-            ktvl,
-            ktvh,
-            ksoty,
-            soil_depths,
-            rvcovl,
-            rvcovh,
-            rvhstrl,
-            rvhstrh,
-            rvrsminl,
-            rvrsminh,
-            rvrsminb,
-            wetb_in,
-            wetl_in,
-            wetlu_in,
-            weth_in,
-            weths_in,
-            tile,
-            leocsa,
-            levgen,
-            leurban,
-            ls,
-            mc,
-            tc
-        )
-    )
+    let inp = VsurfRawInputs {
+        lay_req: [("wsa_m1m", wsa_m1m), ("tsa_m1m", tsa_m1m)],
+        col_req_f: [
+            ("t_lev", t_lev),
+            ("q_lev", q_lev),
+            ("p_surf", p_surf),
+            ("tsk_m1m", tsk_m1m),
+            ("srfd", srfd),
+            ("raq", raq),
+            ("plail", plail),
+            ("plaih", plaih),
+            ("frti_7", frti_7),
+            ("frti_8", frti_8),
+            ("frti_9", frti_9),
+        ],
+        col_req_u: [("ktvl", ktvl), ("ktvh", ktvh), ("ksoty", ksoty)],
+        soil_depths,
+        col_opt_f: [
+            ("rvcovl", rvcovl),
+            ("rvcovh", rvcovh),
+            ("rvhstrl", rvhstrl),
+            ("rvhstrh", rvhstrh),
+            ("rvrsminl", rvrsminl),
+            ("rvrsminh", rvrsminh),
+            ("rvrsminb", rvrsminb),
+            ("wetb_in", wetb_in),
+            ("wetl_in", wetl_in),
+            ("wetlu_in", wetlu_in),
+            ("weth_in", weth_in),
+            ("weths_in", weths_in),
+        ],
+        tile,
+        leocsa,
+        levgen,
+        leurban,
+        ls,
+        mc,
+        tc,
+    };
+    dispatch_f32_f64!(use_f32, run_vsurf_typed, (py, &inp))
 }
 
 // ---------------------------------------------------------------------------

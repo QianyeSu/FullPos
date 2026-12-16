@@ -1577,7 +1577,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         let per_level_input_bytes = n_in
             .saturating_mul(self.ncol as u64)
             .saturating_mul(self.input_itemsize as u64);
-        let threads = rayon::current_num_threads().max(1) as u64;
+        let threads = fullpos_core::active_rayon_threads().max(1) as u64;
         let tile_scratch_bytes = threads
             .saturating_mul(fullpos_core::runtime_config::stream_tile_cols() as u64)
             .saturating_mul(64);

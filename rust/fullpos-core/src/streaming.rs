@@ -12,7 +12,10 @@ pub const STREAM_TILE_COLS: usize = 256;
 /// Return `true` when `work_items` exceeds [`PAR_WORK_THRESHOLD`] and Rayon has >1 worker thread.
 #[inline]
 pub fn should_parallelize(work_items: usize) -> bool {
-    work_items >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1
+    if work_items < PAR_WORK_THRESHOLD || crate::thread_pool::current_scoped_threads() == Some(1) {
+        return false;
+    }
+    crate::thread_pool::active_rayon_threads() > 1
 }
 
 /// Execute `f(col_start, col_end)` across `0..ncol` in cache-resident tiles,
@@ -25,7 +28,7 @@ pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_item
     }
     let par = should_parallelize(work_items);
     if par {
-        let n_threads = rayon::current_num_threads().max(1);
+        let n_threads = crate::thread_pool::active_rayon_threads().max(1);
         let tile_cols = if ncol >= STREAM_TILE_COLS * (n_threads * 2) {
             STREAM_TILE_COLS
         } else {

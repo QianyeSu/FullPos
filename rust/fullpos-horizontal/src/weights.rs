@@ -1730,7 +1730,7 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                 max_fields.min(budget_fields).min(nfields).max(1)
             }
         };
-        let wave_tiles = (rayon::current_num_threads() * 8).clamp(8, 256);
+        let wave_tiles = (fullpos_core::active_rayon_threads() * 8).clamp(8, 256);
         let mut tile_slices: Vec<&mut [T]> = Vec::new();
         let mut tile_meta: Vec<(usize, usize)> = Vec::new();
 
@@ -1821,7 +1821,7 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
             }
         }
     } else {
-        let n_threads = rayon::current_num_threads();
+        let n_threads = fullpos_core::active_rayon_threads();
         if nfields > 1 && should_parallelize(out_len) {
             let par_inner = nfields < n_threads && n_tgt >= PAR_WORK_THRESHOLD;
             out.par_chunks_exact_mut(n_tgt)

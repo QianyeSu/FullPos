@@ -60,7 +60,7 @@ const FAST_K_NEAREST_CELLS: usize = 8;
 #[inline]
 fn adaptive_fe_tile(n_items: usize) -> usize {
     let max_tile = runtime_config::fe_target_tile_size();
-    (n_items / (rayon::current_num_threads() * 4).max(1)).clamp(512.min(max_tile), max_tile)
+    (n_items / (fullpos_core::active_rayon_threads() * 4).max(1)).clamp(512.min(max_tile), max_tile)
 }
 
 /// Degenerate vertex coincidence threshold (`(1e-9 / R_earth)^2` in unit-sphere chord^2;
@@ -2216,7 +2216,7 @@ impl FePlan {
         let kind = self.stencil_kind;
         let total_work = nfields.saturating_mul(self.n_tgt);
         if should_parallelize(total_work) {
-            if nfields >= rayon::current_num_threads() {
+            if nfields >= fullpos_core::active_rayon_threads() {
                 values
                     .par_chunks_exact(self.n_src)
                     .zip(out.par_chunks_exact_mut(self.n_tgt))
@@ -2233,7 +2233,7 @@ impl FePlan {
             } else {
                 // Single parallel dispatch across all `(field, target_tile)` slices (1 Rayon
                 // barrier instead of `nfields` sequential barriers!).
-                let target_tiles_per_field = (rayon::current_num_threads() * 4)
+                let target_tiles_per_field = (fullpos_core::active_rayon_threads() * 4)
                     .max(1)
                     .div_ceil(nfields)
                     .max(1);

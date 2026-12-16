@@ -17,7 +17,7 @@
 
 use core::f64::consts::{FRAC_PI_2, PI};
 
-use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 const TWO_PI: f64 = 2.0 * PI;
@@ -908,15 +908,25 @@ impl SplineThomas {
         let nlev = self.setup.nlev;
         let stride_c = nlev + 2;
         debug_assert_eq!(coeffs.len(), stride_c * npts_horiz);
-        coeffs.par_chunks_mut(stride_c).enumerate().for_each_init(
-            || vec![0.0_f64; stride_c],
-            |tmp, (col, out_c)| {
-                self.solve_column(field, npts_horiz, col, tmp);
+        if fullpos_core::streaming::should_parallelize(npts_horiz.saturating_mul(nlev)) {
+            coeffs.par_chunks_mut(stride_c).enumerate().for_each_init(
+                || vec![0.0_f64; stride_c],
+                |tmp, (col, out_c)| {
+                    self.solve_column(field, npts_horiz, col, tmp);
+                    for (dst, &v) in out_c.iter_mut().zip(tmp.iter()) {
+                        *dst = T::from_f64(v);
+                    }
+                },
+            );
+        } else {
+            let mut tmp = vec![0.0_f64; stride_c];
+            for (col, out_c) in coeffs.chunks_mut(stride_c).enumerate() {
+                self.solve_column(field, npts_horiz, col, &mut tmp);
                 for (dst, &v) in out_c.iter_mut().zip(tmp.iter()) {
                     *dst = T::from_f64(v);
                 }
-            },
-        );
+            }
+        }
     }
 }
 
@@ -1903,8 +1913,7 @@ pub fn apply_qm_limiter<T: FullposFloat>(
         }
     };
 
-    let par =
-        total >= PAR_WORK_THRESHOLD && ncol > QM_TILE_COLS && rayon::current_num_threads() > 1;
+    let par = ncol > QM_TILE_COLS && fullpos_core::streaming::should_parallelize(total);
     if par {
         let mut tiles = split_level_col_tiles_mut(&mut out, nlev, ncol, QM_TILE_COLS);
         tiles.par_iter_mut().for_each(|(t0, out_rows)| {
@@ -3381,9 +3390,8 @@ impl Sl3dPlan {
     ) {
         let npts_horiz = self.npts_horiz;
         let stencil = self.stencil;
-        let par = self.n_pts >= PAR_WORK_THRESHOLD
-            && ncol_out > QM_TILE_COLS
-            && rayon::current_num_threads() > 1;
+        let par =
+            ncol_out > QM_TILE_COLS && fullpos_core::streaming::should_parallelize(self.n_pts);
         let scratch_len =
             if matches!(&self.storage, Sl3dPlanStorage::Vspcqm(_)) && precomputed_c.is_none() {
                 self.nlev + 2
@@ -3505,7 +3513,7 @@ impl Sl3dPlan {
         add: bool,
     ) {
         let npts_horiz = self.npts_horiz;
-        let par = pt_len >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+        let par = fullpos_core::streaming::should_parallelize(pt_len);
         let pt_end = pt_start + pt_len;
         match &self.storage {
             Sl3dPlanStorage::Linear(pts) => {
@@ -3655,7 +3663,7 @@ fn build_plan_storage<T: FullposFloat>(
     comad: Sl3dComadWeights<'_>,
     n_pts: usize,
 ) -> Sl3dPlanStorage {
-    let par = n_pts >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+    let par = fullpos_core::streaming::should_parallelize(n_pts);
     match method {
         Sl3dMethod::Linear => {
             let pts = if par {
@@ -3936,7 +3944,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
     }
     let npts_horiz = grid.npts_horiz;
     let nlev = vspec.nlev();
-    let par = n_pts >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+    let par = fullpos_core::streaming::should_parallelize(n_pts);
 
     if method == Sl3dMethod::Vspcqm && n_pts * 12 >= npts_horiz {
         let sp_th = spline.expect("Vspcqm requires spline");

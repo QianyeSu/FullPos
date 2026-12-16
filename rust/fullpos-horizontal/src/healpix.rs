@@ -753,7 +753,7 @@ impl HealpixPlan {
         if self.n_targets == 0 {
             return Ok(out);
         }
-        let n_threads = rayon::current_num_threads();
+        let n_threads = fullpos_core::active_rayon_threads();
         if nfields > 1 && should_parallelize(out_len) {
             let par_inner = nfields < n_threads && self.n_targets >= PAR_WORK_THRESHOLD;
             if !par_inner {

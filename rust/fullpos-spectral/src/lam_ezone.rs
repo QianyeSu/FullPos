@@ -646,7 +646,7 @@ impl LamEzonePlan {
             f: F,
         ) {
             if par_rows && ny * nx_ext >= PAR_WORK_THRESHOLD {
-                let n_threads = rayon::current_num_threads().max(1);
+                let n_threads = fullpos_core::active_rayon_threads().max(1);
                 let rows_per_chunk = (ny / (n_threads * 2)).clamp(8, 64);
                 let chunk_elems = rows_per_chunk * nx_ext;
                 ci_rows
@@ -904,7 +904,7 @@ impl LamEzonePlan {
             return Ok(());
         }
 
-        let n_threads = rayon::current_num_threads();
+        let n_threads = fullpos_core::active_rayon_threads();
         let par_outer = nfields >= 2 && expected_out >= PAR_WORK_THRESHOLD && n_threads > 1;
         let par_inner = n_threads > 1
             && out_stride >= PAR_WORK_THRESHOLD
@@ -1068,7 +1068,7 @@ pub fn lam_crop_ci_domain_into<T: FullposFloat>(
             return;
         }
         if par_rows && out_stride >= PAR_WORK_THRESHOLD {
-            let n_threads = rayon::current_num_threads().max(1);
+            let n_threads = fullpos_core::active_rayon_threads().max(1);
             let rows_per_chunk = (ny_ci / (n_threads * 2)).clamp(8, 64);
             let chunk_elems = rows_per_chunk * nx_ci;
             dst.par_chunks_mut(chunk_elems)
@@ -1091,7 +1091,7 @@ pub fn lam_crop_ci_domain_into<T: FullposFloat>(
         }
     };
 
-    let n_threads = rayon::current_num_threads();
+    let n_threads = fullpos_core::active_rayon_threads();
     let par_outer = nfields >= 2 && expected_out >= PAR_WORK_THRESHOLD && n_threads > 1;
     let par_inner = n_threads > 1
         && out_stride >= PAR_WORK_THRESHOLD

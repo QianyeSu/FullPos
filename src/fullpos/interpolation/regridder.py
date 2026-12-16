@@ -975,12 +975,12 @@ class Regridder:
                 if (arr_m.flags.c_contiguous and arr_m.dtype == work_dtype)
                 else np.ascontiguousarray(arr_m, dtype=work_dtype)
             )
-            flat = arr_c.reshape((n_src,))
+            flat_1d = arr_c.reshape((n_src,))
             if is_stencil:
                 stencil_fn = _load_rs_fn("stencil_apply_quadratic12_monotonic_batch")
                 out = np.asarray(
                     stencil_fn(
-                        flat,
+                        flat_1d,
                         self._fpw.col_idx,
                         self._fpw.weights,
                         n_src,
@@ -992,7 +992,7 @@ class Regridder:
                 csr_fn = _load_rs_fn("csr_apply_batch")
                 out = np.asarray(
                     csr_fn(
-                        flat,
+                        flat_1d,
                         self._fpw.row_ptr,
                         self._fpw.col_idx,
                         self._fpw.weights,
@@ -1021,12 +1021,12 @@ class Regridder:
         )
         if eff_k >= n_fields:
             arr_c = arr_m if inputs_contig else np.ascontiguousarray(arr_m, dtype=work_dtype)
-            flat = arr_c.reshape((n_fields, n_src))
+            flat_2d = arr_c.reshape((n_fields, n_src))
             if is_stencil:
                 stencil_fn = _load_rs_fn("stencil_apply_quadratic12_monotonic_batch")
                 out = np.asarray(
                     stencil_fn(
-                        flat,
+                        flat_2d,
                         self._fpw.col_idx,
                         self._fpw.weights,
                         n_src,
@@ -1038,7 +1038,7 @@ class Regridder:
                 csr_fn = _load_rs_fn("csr_apply_batch")
                 out = np.asarray(
                     csr_fn(
-                        flat,
+                        flat_2d,
                         self._fpw.row_ptr,
                         self._fpw.col_idx,
                         self._fpw.weights,

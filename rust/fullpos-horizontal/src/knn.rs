@@ -79,7 +79,7 @@ fn adaptive_build_tile(n_queries: usize, n_indexed: usize) -> Option<usize> {
     if !should_parallelize(n_queries.saturating_mul(work_per_q)) {
         return None;
     }
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = fullpos_core::active_rayon_threads().max(1);
     let tile = (n_queries / (n_threads * 4)).clamp(64, TARGET_TILE_SIZE);
     (n_queries > tile).then_some(tile)
 }
@@ -93,7 +93,7 @@ fn adaptive_csr_tile(n_tgt: usize, nnz: usize) -> Option<usize> {
     }
     let avg_deg = (nnz / n_tgt.max(1)).max(1);
     let min_tile = (256 / avg_deg).max(1);
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = fullpos_core::active_rayon_threads().max(1);
     let tile = (n_tgt / (n_threads * 4)).clamp(min_tile, TARGET_TILE_SIZE);
     (n_tgt > tile).then_some(tile)
 }
@@ -104,7 +104,7 @@ fn adaptive_linear_tile(n_tgt: usize) -> Option<usize> {
     if !should_parallelize(n_tgt) {
         return None;
     }
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = fullpos_core::active_rayon_threads().max(1);
     let tile = (n_tgt / (n_threads * 4)).clamp(512, TARGET_TILE_SIZE);
     (n_tgt > tile).then_some(tile)
 }
@@ -1883,7 +1883,7 @@ impl KnnPlan {
             return Ok(out);
         }
 
-        let n_threads = rayon::current_num_threads();
+        let n_threads = fullpos_core::active_rayon_threads();
         if nfields > 1
             && should_parallelize(out_len.saturating_add(self.nnz().saturating_mul(nfields)))
         {
