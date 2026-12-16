@@ -218,6 +218,52 @@ define_convection_constants!(
         cuancape_ml100_pa: 10_000.0,
         /// `CUANCAPE2` `max_dp_pa` [Pa] (`35_000.0`).
         cuancape_max_dp_pa: 35_000.0,
+        /// `CUANCAPE2` Bolton (1980) LCL temperature empirical constant `c0` [K] (`0.212`).
+        bolton_lcl_c0: 0.212,
+        /// `CUANCAPE2` Bolton (1980) LCL dewpoint linear coefficient `c1` [1] (`1.571e-3`).
+        bolton_lcl_c1: 1.571e-3,
+        /// `CUANCAPE2` Bolton (1980) LCL temperature linear coefficient `c2` [1] (`4.36e-4`).
+        bolton_lcl_c2: 4.36e-4,
+        /// `CUANCAPE2` minimum LCL temperature clamp [K] (`160.0`).
+        lcl_t_min_k: 160.0,
+        /// `CUANCAPE2` minimum mixed-layer specific humidity floor in LCL calculation [kg kg-1] (`1.0e-4`).
+        cape_q_mix_min: 1.0e-4,
+        /// `CUANCAPE2` minimum saturation specific humidity floor [kg kg-1] (`1.0e-8`).
+        cape_q_sat_min: 1.0e-8,
+        /// `CUANCAPE2` pressure thickness above surface for lowest-layer parcel mixing [Pa] (`6_000.0`).
+        cape_ml_scan_dp_pa: 6_000.0,
+        /// `CUANCAPE2` maximum pressure depth for lowest-layer parcel averaging [Pa] (`3_000.0`).
+        cape_ml_depth_pa: 3_000.0,
+        /// `CUANCAPE2` CAPE threshold above which negative buoyancy stops accumulating CIN [J kg-1] (`20.0`).
+        cape_cin_cutoff_j_kg: 20.0,
+        /// `CUBASEN` minimum surface friction velocity floor [m s-1] (`0.1`).
+        cubasen_ustar_min_m_s: 0.1,
+        /// `CUBASEN` / `VDFHGHTN` convective velocity-scale and surface-excess buoyancy coefficient [1] (`1.5`).
+        cubasen_buoy_scale: 1.5,
+        /// `CUBASEN` / `VDFHGHTN` convective velocity scale multiplier [1] (`1.2`).
+        cubasen_wstar_scale: 1.2,
+        /// `CUBASEN` surface parcel initial vertical kinetic energy offset [m2 s-2] (`0.1`).
+        cubasen_wu2h_offset: 0.1,
+        /// `CUBASEN` surface-layer parcel temperature excess upper cap [K] (`1.0`).
+        cubasen_sfc_dt_max_k: 1.0,
+        /// `CUBASEN` surface-layer parcel moisture excess upper cap [kg kg-1] (`5.0e-4`).
+        cubasen_sfc_dq_max: 5.0e-4,
+        /// `CUBASEN` TDKMF plume parcel temperature excess upper cap [K] (`3.0`).
+        cubasen_plume_dt_max_k: 3.0,
+        /// `CUBASEN` TDKMF plume parcel moisture excess upper cap [kg kg-1] (`2.0e-3`).
+        cubasen_plume_dq_max: 2.0e-3,
+        /// `CUBASEN` land sub-cloud relative humidity threshold for advection boost [1] (`0.9`).
+        cubasen_land_rh_trigger: 0.9,
+        /// `CUBASEN` land moisture-advection timescale multiplier [s] (`600.0`).
+        cubasen_land_qa_boost: 600.0,
+        /// `CUBASEN` land moisture-advection excess cap [kg kg-1] (`3.0e-4`).
+        cubasen_land_dq_floor: 3.0e-4,
+        /// `CUBASEN` pressure thickness above surface for elevated mixed-layer parcel trigger [Pa] (`6_000.0`).
+        cubasen_ml_scan_dp_pa: 6_000.0,
+        /// `CUBASEN` maximum pressure depth for elevated mixed-layer parcel averaging [Pa] (`5_000.0`).
+        cubasen_ml_depth_pa: 5_000.0,
+        /// `CUBASEN` maximum `e_s / p` ratio before saturation specific humidity clamping [1] (`0.5`).
+        cubasen_qmax: 0.5,
         /// `VDFHGHTN` parcel temperature excess [K] (`0.2`).
         vdf_parcel_excess_k: 0.2,
         /// `VDFHGHTN` parcel moisture excess [kg kg-1] (`1.0e-4`).
@@ -411,6 +457,15 @@ impl ConvectionConstants {
                     )));
                 })+
             };
+            (finite: $($f:ident),+ $(,)?) => {
+                $(if !self.$f.is_finite() {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ConvectionConstants.{} must be finite, got {}",
+                        stringify!($f),
+                        self.$f
+                    )));
+                })+
+            };
         }
         check_conv!(
             pos: entrorg, entshalp, detrpen, entstpc1, entstpc2, entstpc3, entrdd,
@@ -418,7 +473,13 @@ impl ConvectionConstants {
             cupdra_cldmax, rprcon, rmfcmin, rmfcfl, rmflia, rdepths, rcucov, rcpecons,
             rcvrfactor, rtaumel, rtaua, rtaulim, rtaufac, rxmin, rbase0, rlmin,
             rplrg, rpldare, cuancape_p_low_pa, cuancape_ml50_pa, cuancape_ml100_pa,
-            cuancape_max_dp_pa, vdf_ri_cap, vdf_repdu2, vdf_cm, edmf_dry_mflx_exp, ligh_cdepth_min,
+            cuancape_max_dp_pa, lcl_t_min_k, cape_q_mix_min, cape_q_sat_min,
+            cape_ml_scan_dp_pa, cape_ml_depth_pa, cape_cin_cutoff_j_kg,
+            cubasen_ustar_min_m_s, cubasen_buoy_scale, cubasen_wstar_scale,
+            cubasen_sfc_dt_max_k, cubasen_sfc_dq_max, cubasen_plume_dt_max_k,
+            cubasen_plume_dq_max, cubasen_land_rh_trigger, cubasen_ml_scan_dp_pa,
+            cubasen_ml_depth_pa, vdf_ri_cap, vdf_repdu2, vdf_cm, edmf_dry_mflx_exp,
+            ligh_cdepth_min,
             ligh_cold_depth_min, ligh_cbase_min_km, ligh_cbase_max_km, ligh_zhbmax_km,
             ligh_charge_scale, ligh_graup_fall_ms, ligh_snow_fall_ms,
             ligh_area_ref_scale, ligh_flash_energy_j, ligh_no_per_j,
@@ -431,6 +492,7 @@ impl ConvectionConstants {
         check_conv!(
             nonneg: entr_rh, dd_max_mf_up_frac, cupdra_entr_org_factor,
             cupdra_buo_weight, cupdra_drag_weight, rmincape, rcapdcycl, rcapqadv,
+            cubasen_wu2h_offset, cubasen_land_qa_boost, cubasen_land_dq_floor,
             vdf_parcel_excess_k, vdf_parcel_q_excess, ligh_cape_min, ligh_precmx_min,
             ligh_linox_scaling, ligh_area_exp, ligh_grewe_coeff,
             ligh_ap_precip_min_mm_day, ligh_ap_cold_depth_min_km,
@@ -445,6 +507,9 @@ impl ConvectionConstants {
         check_conv!(
             unit: rhebc, dd_lfs_mix_frac, dd_max_entr_frac, cupdra_precip_frac,
             ligh_land_beta, ligh_sea_beta, ligh_ap_cg_min_frac
+        );
+        check_conv!(
+            finite: bolton_lcl_c0, bolton_lcl_c1, bolton_lcl_c2
         );
         for (name, poly) in [
             ("ligh_ap_land_poly", self.ligh_ap_land_poly),
@@ -471,10 +536,21 @@ impl ConvectionConstants {
                 self.vdf_eis_sc_threshold_k
             )));
         }
-        if self.rcucov > 1.0 || self.rmfdeps > 1.0 || self.rmfdepss > 1.0 {
+        if self.rcucov > 1.0
+            || self.rmfdeps > 1.0
+            || self.rmfdepss > 1.0
+            || self.cubasen_land_rh_trigger > 1.0
+        {
             return Err(FullposError::InvalidArgument(
-                "ConvectionConstants.rcucov, rmfdeps, and rmfdepss must be <= 1.0".to_string(),
+                "ConvectionConstants.rcucov, rmfdeps, rmfdepss, and cubasen_land_rh_trigger must be <= 1.0"
+                    .to_string(),
             ));
+        }
+        if !self.cubasen_qmax.is_finite() || self.cubasen_qmax <= 0.0 || self.cubasen_qmax >= 1.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "ConvectionConstants.cubasen_qmax must be finite and in (0, 1), got {}",
+                self.cubasen_qmax
+            )));
         }
         if self.dd_t_min_k >= self.dd_t_max_k {
             return Err(FullposError::InvalidArgument(format!(
@@ -486,6 +562,12 @@ impl ConvectionConstants {
             return Err(FullposError::InvalidArgument(format!(
                 "ConvectionConstants requires cuancape_ml50_pa <= cuancape_ml100_pa, got ({}, {})",
                 self.cuancape_ml50_pa, self.cuancape_ml100_pa
+            )));
+        }
+        if self.cape_ml_depth_pa > self.cape_ml_scan_dp_pa {
+            return Err(FullposError::InvalidArgument(format!(
+                "ConvectionConstants requires cape_ml_depth_pa <= cape_ml_scan_dp_pa, got ({}, {})",
+                self.cape_ml_depth_pa, self.cape_ml_scan_dp_pa
             )));
         }
         if self.ligh_cbase_min_km >= self.ligh_cbase_max_km {

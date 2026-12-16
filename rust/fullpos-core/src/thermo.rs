@@ -3,18 +3,15 @@
 //! Shared foundation across `fullpos-vertical` and `fullpos-physics` with zero code duplication.
 
 use crate::constants::RTT;
+pub use crate::constants::{ES_TRIPLE_POINT, R3IES, R3LES, R4IES, R4LES, RTICE_OFFSET};
 use crate::fast_math::{fast_exp_f64, fast_exp_f64x4, fast_ln_f64, fast_ln_f64x4};
 use crate::thermo_constants::{
     default_custom_thermo, CustomThermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use crate::Result;
 
-/// Authentic ECMWF OpenIFS CY49R1 `YOETHF` saturation-vapor-pressure triple-point constant (`suethf.F90`).
-///
-/// Note `(RETV + 1.0) * R2ES == (RV / RD) * (611.21 * RD / RV) == 611.21 Pa`.
-pub const ES_TRIPLE_POINT: f64 = 611.21;
 const RTWAT: f64 = RTT;
-const RTICE: f64 = RTT - 23.0;
+const RTICE: f64 = RTT - RTICE_OFFSET;
 const RTWAT_RTICE_R: f64 = 1.0 / (RTWAT - RTICE);
 
 /// Clamp `x` from below at `lo` while strictly propagating `NaN` (unlike `f64::max`).
@@ -82,7 +79,7 @@ pub fn foealfa_with_span(temperature: f64, rtwat: f64, rtice_offset: f64, inv_sp
 
 #[inline(always)]
 fn foealfa_fraction(temperature: f64, rtwat: f64, inv_span: f64) -> f64 {
-    foealfa_with_span(temperature, rtwat, 23.0, inv_span)
+    foealfa_with_span(temperature, rtwat, RTICE_OFFSET, inv_span)
 }
 
 /// Compute ECMWF liquid-phase fraction `FOEALFA(T)` parameterized by triple-point `rtwat`.
@@ -100,7 +97,16 @@ pub fn foealfa(temperature: f64) -> f64 {
 /// ECMWF liquid-phase fraction `FOEALFA(T)` with custom [`ThermodynamicConstants`].
 #[inline]
 pub fn foealfa_with_constants(temperature: f64, constants: &ThermodynamicConstants) -> f64 {
-    foealfa_with_tref(temperature, constants.t_ref)
+    if constants.rtice_offset == RTICE_OFFSET {
+        foealfa_with_tref(temperature, constants.t_ref)
+    } else {
+        foealfa_with_span(
+            temperature,
+            constants.t_ref,
+            constants.rtice_offset,
+            1.0 / constants.rtice_offset,
+        )
+    }
 }
 
 /// ECMWF mixed water/ice (`water_only = false`) or liquid-only (`water_only = true`)
@@ -119,10 +125,11 @@ pub fn saturation_vapor_pressure_tetens(
     rtice_offset: f64,
     inv_rtice_span: f64,
 ) -> f64 {
-    let t = clamp_min_nan(temperature, r4les + 1.0);
     if water_only {
+        let t = clamp_min_nan(temperature, r4les + 1.0);
         return scale * fast_exp_f64(r3les * (t - t_ref) / (t - r4les));
     }
+    let t = clamp_min_nan(temperature, max_nan(r4les, r4ies) + 1.0);
     let alpha = foealfa_with_span(t, t_ref, rtice_offset, inv_rtice_span);
     if alpha >= 1.0 {
         scale * fast_exp_f64(r3les * (t - t_ref) / (t - r4les))
@@ -146,10 +153,6 @@ pub fn saturation_vapor_pressure_scaled(
     scale: f64,
     water_only: bool,
 ) -> f64 {
-    const R3LES: f64 = 17.502;
-    const R4LES: f64 = 32.19;
-    const R3IES: f64 = 22.587;
-    const R4IES: f64 = -0.7;
     saturation_vapor_pressure_tetens(
         temperature,
         t_ref,
@@ -159,8 +162,8 @@ pub fn saturation_vapor_pressure_scaled(
         R4LES,
         R3IES,
         R4IES,
-        23.0,
-        1.0 / 23.0,
+        RTICE_OFFSET,
+        1.0 / RTICE_OFFSET,
     )
 }
 
@@ -180,7 +183,18 @@ pub fn saturation_vapor_pressure_with_constants(
     water_only: bool,
     constants: &ThermodynamicConstants,
 ) -> f64 {
-    saturation_vapor_pressure_scaled(temperature, constants.t_ref, ES_TRIPLE_POINT, water_only)
+    saturation_vapor_pressure_tetens(
+        temperature,
+        constants.t_ref,
+        constants.es_triple_point,
+        water_only,
+        constants.r3les,
+        constants.r4les,
+        constants.r3ies,
+        constants.r4ies,
+        constants.rtice_offset,
+        1.0 / constants.rtice_offset,
+    )
 }
 
 /// Latent heat of vaporisation (`delta = 0`) or sublimation (`delta = 1`) at temperature `t` [J kg-1]
@@ -589,10 +603,6 @@ mod tests {
     #[test]
     fn test_thermo_openifs_cy49r1_finite_parity() {
         let tc = default_custom_thermo();
-        const R3LES: f64 = 17.502;
-        const R4LES: f64 = 32.19;
-        const R3IES: f64 = 22.587;
-        const R4IES: f64 = -0.7;
 
         let temps: [f64; 13] = [
             1.0, 5.0, 33.19, 180.0, 220.0, 250.16, 255.0, 263.16, 273.15, 273.16, 288.15, 310.0,
@@ -646,5 +656,76 @@ mod tests {
                 "x4 fused dlew",
             );
         }
+    }
+
+    #[test]
+    fn test_tetens_and_triple_point_constants_sensitivity() {
+        let def = ThermodynamicConstants::default();
+        assert_close(
+            saturation_vapor_pressure_with_constants(288.15, true, &def),
+            saturation_vapor_pressure(288.15, true),
+            "default liquid es",
+        );
+        assert_close(
+            saturation_vapor_pressure_with_constants(255.0, false, &def),
+            saturation_vapor_pressure(255.0, false),
+            "default mixed es",
+        );
+
+        let es_alt = ThermodynamicConstants {
+            es_triple_point: 620.0,
+            ..def
+        };
+        assert_ne!(
+            saturation_vapor_pressure_with_constants(288.15, true, &es_alt),
+            saturation_vapor_pressure(288.15, true)
+        );
+
+        let liq_r3 = ThermodynamicConstants { r3les: 18.0, ..def };
+        let liq_r4 = ThermodynamicConstants { r4les: 30.0, ..def };
+        assert_ne!(
+            saturation_vapor_pressure_with_constants(288.15, true, &liq_r3),
+            saturation_vapor_pressure(288.15, true)
+        );
+        assert_ne!(
+            saturation_vapor_pressure_with_constants(288.15, true, &liq_r4),
+            saturation_vapor_pressure(288.15, true)
+        );
+
+        let ice_r3 = ThermodynamicConstants { r3ies: 23.0, ..def };
+        let ice_r4 = ThermodynamicConstants { r4ies: -2.0, ..def };
+        assert_ne!(
+            saturation_vapor_pressure_with_constants(230.0, false, &ice_r3),
+            saturation_vapor_pressure(230.0, false)
+        );
+        assert_ne!(
+            saturation_vapor_pressure_with_constants(230.0, false, &ice_r4),
+            saturation_vapor_pressure(230.0, false)
+        );
+
+        let mix_off = ThermodynamicConstants {
+            rtice_offset: 15.0,
+            ..def
+        };
+        assert_ne!(foealfa_with_constants(260.0, &mix_off), foealfa(260.0));
+        assert_ne!(
+            saturation_vapor_pressure_with_constants(260.0, false, &mix_off),
+            saturation_vapor_pressure(260.0, false)
+        );
+    }
+
+    #[test]
+    fn test_water_only_saturation_vapor_pressure_invariant_to_r4ies() {
+        let def = ThermodynamicConstants::default();
+        let base = ThermodynamicConstants { r4les: 10.0, ..def };
+        let high_r4ies = ThermodynamicConstants {
+            r4les: 10.0,
+            r4ies: 40.0,
+            ..def
+        };
+        assert_eq!(
+            saturation_vapor_pressure_with_constants(20.0, true, &base),
+            saturation_vapor_pressure_with_constants(20.0, true, &high_r4ies)
+        );
     }
 }

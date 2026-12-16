@@ -1290,3 +1290,713 @@ def test_post_merge_audit_config_validation_and_nan_regressions() -> None:
             gwd_constants=fpp.GravityWaveConfig(include_non_orographic=False),
             axis=0,
         )
+
+
+def test_cuancape_and_eddy_diffusivity_constants_exposure_validation_and_sensitivity() -> None:
+    """Validate and exercise all newly exposed ConvectionConstants and EddyDiffusivityConstants."""
+    import fullpos.physics as fpp
+
+    # 1. ConvectionConstants CUANCAPE2 parameters
+    cc_def = ConvectionConstants()
+    assert cc_def.bolton_lcl_c0 == 0.212
+    assert cc_def.bolton_lcl_c1 == 1.571e-3
+    assert cc_def.bolton_lcl_c2 == 4.36e-4
+    assert cc_def.lcl_t_min_k == 160.0
+    assert cc_def.cape_q_mix_min == 1.0e-4
+    assert cc_def.cape_q_sat_min == 1.0e-8
+    assert cc_def.cape_ml_scan_dp_pa == 6_000.0
+    assert cc_def.cape_ml_depth_pa == 3_000.0
+
+    _assert_constants_roundtrip(
+        ConvectionConstants,
+        {
+            "bolton_lcl_c0": 0.25,
+            "bolton_lcl_c1": 2.0e-3,
+            "bolton_lcl_c2": 5.0e-4,
+            "lcl_t_min_k": 170.0,
+            "cape_q_mix_min": 2.0e-4,
+            "cape_q_sat_min": 2.0e-8,
+            "cape_ml_scan_dp_pa": 8_000.0,
+            "cape_ml_depth_pa": 2_500.0,
+        },
+    )
+    for bad_kw in (
+        {"bolton_lcl_c0": float("nan")},
+        {"bolton_lcl_c1": float("inf")},
+        {"bolton_lcl_c2": float("-inf")},
+        {"lcl_t_min_k": 0.0},
+        {"lcl_t_min_k": -10.0},
+        {"cape_q_mix_min": 0.0},
+        {"cape_q_sat_min": -1.0e-8},
+        {"cape_ml_scan_dp_pa": 0.0},
+        {"cape_ml_depth_pa": 0.0},
+        {"cape_ml_depth_pa": 7_000.0},
+        {"cape_ml_scan_dp_pa": 2_000.0, "cape_ml_depth_pa": 3_000.0},
+    ):
+        with pytest.raises(ValueError):
+            ConvectionConstants(**bad_kw)
+
+    nlev_c = 24
+    p_hc = np.empty((nlev_c + 1, 1), dtype=np.float64)
+    p_hc[0, 0] = 5_000.0
+    for k in range(1, 12):
+        p_hc[k, 0] = 5_000.0 + k * 6_375.0
+    for k in range(12, nlev_c + 1):
+        p_hc[k, 0] = 81_500.0 + (k - 12) * 1_600.0
+    p_c = 0.5 * (p_hc[:-1] + p_hc[1:])
+    t_c = np.maximum(195.0, 302.0 * (p_c / 100_700.0) ** 0.30)
+    k_idx = np.arange(nlev_c)[:, None]
+    q_c = np.where(
+        k_idx == 23,
+        0.010,
+        np.where(
+            k_idx == 22,
+            0.015,
+            np.where(
+                (k_idx == 20) | (k_idx == 21),
+                0.012,
+                np.maximum(2.0e-5, 0.010 * (p_c / 100_700.0) ** 2),
+            ),
+        ),
+    )
+
+    cape_none = fpp.diagnose_cape_cin(p_c, p_hc, t_c, q_c, axis=0)
+    cape_def = fpp.diagnose_cape_cin(p_c, p_hc, t_c, q_c, conv_constants=cc_def, axis=0)
+    for k in cape_none:
+        np.testing.assert_array_equal(cape_none[k], cape_def[k])
+
+    for ov in (
+        {"bolton_lcl_c0": 0.8},
+        {"bolton_lcl_c1": 5.0e-3},
+        {"bolton_lcl_c2": 8.0e-3},
+        {"cape_ml_scan_dp_pa": 12_000.0},
+        {"cape_ml_depth_pa": 1_400.0},
+        {"cape_q_sat_min": 5.0e-2},
+    ):
+        cape_alt = fpp.diagnose_cape_cin(p_c, p_hc, t_c, q_c, conv_constants=ov, axis=0)
+        assert (
+            not np.allclose(cape_alt["cape_thetae"], cape_none["cape_thetae"], rtol=1e-6, atol=0.0)
+            or not np.allclose(cape_alt["mucape"], cape_none["mucape"], rtol=1e-6, atol=0.0)
+            or not np.allclose(cape_alt["mlcape_50"], cape_none["mlcape_50"], rtol=1e-6, atol=0.0)
+        )
+
+    q_dry = np.full_like(q_c, 1.0e-6)
+    dry_base = fpp.diagnose_cape_cin(p_c, p_hc, t_c, q_dry, axis=0)
+    for ov in ({"cape_q_mix_min": 1.0e-2}, {"lcl_t_min_k": 280.0}):
+        dry_alt = fpp.diagnose_cape_cin(p_c, p_hc, t_c, q_dry, conv_constants=ov, axis=0)
+        assert not np.allclose(dry_alt["mlcape_50"], dry_base["mlcape_50"], rtol=1e-6, atol=0.0)
+
+    # 2. EddyDiffusivityConstants parameters
+    ed_def = EddyDiffusivityConstants()
+    assert ed_def.strato_upper_lo_factor == 0.8
+    assert ed_def.strato_upper_hi_factor == 1.2
+    assert ed_def.stable_l_pbl_factor == 0.1
+    assert ed_def.businger_heat_coeff == 39.0
+    assert ed_def.businger_mom_coeff == 15.0
+    assert ed_def.cloud_shf_threshold == -0.1
+    assert ed_def.cloud_shf_lhf_ratio == 0.25
+    assert ed_def.sc_k_factor == 0.85
+
+    _assert_constants_roundtrip(
+        EddyDiffusivityConstants,
+        {
+            "strato_upper_lo_factor": 0.6,
+            "strato_upper_hi_factor": 1.4,
+            "stable_l_pbl_factor": 0.15,
+            "businger_heat_coeff": 30.0,
+            "businger_mom_coeff": 18.0,
+            "cloud_shf_threshold": -0.5,
+            "cloud_shf_lhf_ratio": 0.3,
+            "sc_k_factor": 0.9,
+        },
+    )
+    for bad_kw in (
+        {"strato_upper_lo_factor": -0.1},
+        {"strato_upper_hi_factor": 0.8},
+        {"strato_upper_hi_factor": float("nan")},
+        {"stable_l_pbl_factor": 0.0},
+        {"businger_heat_coeff": 0.0},
+        {"businger_mom_coeff": -1.0},
+        {"cloud_shf_threshold": float("inf")},
+        {"cloud_shf_lhf_ratio": -0.1},
+        {"sc_k_factor": 0.0},
+    ):
+        with pytest.raises(ValueError):
+            EddyDiffusivityConstants(**bad_kw)
+
+    nlev_e, ncol_e = 18, 1
+    p_he = np.geomspace(400.0, 100_000.0, nlev_e + 1)[:, None]
+    p_fe = 0.5 * (p_he[:-1] + p_he[1:])
+    z_he = np.maximum(0.0, 7500.0 * np.log(101_325.0 / p_he))
+    z_fe = 0.5 * (z_he[:-1] + z_he[1:])
+    t_fe = np.maximum(215.0, 295.0 - 0.0065 * z_fe)
+    q_fe = np.full((nlev_e, ncol_e), 0.005)
+    g_fe = z_fe * 9.80665
+    g_he = z_he * 9.80665
+    cptgz_e = 1004.7 * t_fe + g_fe
+    u_e = np.linspace(18.0, 4.0, nlev_e)[:, None]
+    v_e = np.full((nlev_e, ncol_e), 2.0)
+
+    ed_sc_base = diagnose_eddy_diffusivity(
+        u_e, v_e, t_fe, q_fe, p_fe, g_fe, cptgz_e, p_he, g_he,
+        np.array([0.05]), np.array([0.25]), np.array([-0.01]), np.array([-0.002]), np.array([-0.05]),
+        k_inv=np.array([nlev_e - 4], dtype=np.uint32),
+        k_cbase=np.array([nlev_e - 2], dtype=np.uint32),
+        k_ctop=np.array([nlev_e - 5], dtype=np.uint32),
+        pbl_type=np.array([2], dtype=np.uint8),
+        phr_lw=np.full_like(t_fe, -1.0e-4),
+        axis=0,
+    )
+    for ov in (
+        {"strato_upper_lo_factor": 0.2},
+        {"strato_upper_hi_factor": 3.0},
+        {"businger_heat_coeff": 25.0},
+        {"businger_mom_coeff": 25.0},
+        {"cloud_shf_threshold": -100.0},
+        {"cloud_shf_lhf_ratio": 1.0e-4},
+        {"sc_k_factor": 1.4},
+    ):
+        ed_alt = diagnose_eddy_diffusivity(
+            u_e, v_e, t_fe, q_fe, p_fe, g_fe, cptgz_e, p_he, g_he,
+            np.array([0.05]), np.array([0.25]), np.array([-0.01]), np.array([-0.002]), np.array([-0.05]),
+            k_inv=np.array([nlev_e - 4], dtype=np.uint32),
+            k_cbase=np.array([nlev_e - 2], dtype=np.uint32),
+            k_ctop=np.array([nlev_e - 5], dtype=np.uint32),
+            pbl_type=np.array([2], dtype=np.uint8),
+            phr_lw=np.full_like(t_fe, -1.0e-4),
+            eddy_constants=ov,
+            axis=0,
+        )
+        assert (
+            not np.allclose(ed_alt["km"], ed_sc_base["km"], rtol=1e-6, atol=0.0)
+            or not np.allclose(ed_alt["kh"], ed_sc_base["kh"], rtol=1e-6, atol=0.0)
+        )
+
+    p_hst = np.empty((nlev_e + 1, ncol_e), dtype=np.float64)
+    for k in range(nlev_e + 1):
+        p_hst[k, 0] = 200.0 + k * 5_600.0 if k < 14 else 78_600.0 + (k - 14) * 5_600.0
+    p_hst[-5:, 0] = np.array([86_000.0, 89_750.0, 93_500.0, 97_250.0, 101_000.0])
+    p_fst = 0.5 * (p_hst[:-1] + p_hst[1:])
+    z_hst = -7000.0 * np.log(p_hst / 101_000.0)
+    z_fst = 0.5 * (z_hst[:-1] + z_hst[1:])
+    t_fst = 288.0 - 6.5 * (z_fst / 1000.0)
+    g_fst = z_fst * 9.80665
+    g_hst = z_hst * 9.80665
+    cptgz_st = 1004.7 * t_fst + g_fst
+    u_st = 12.0 + 3.0 * (z_fst / 1000.0)
+    ed_st_base = diagnose_eddy_diffusivity(
+        u_st, v_e, t_fst, q_fe, p_fst, g_fst, cptgz_st, p_hst, g_hst,
+        np.array([0.05]), np.array([0.25]), np.array([0.01]), np.array([0.0]), np.array([0.01]),
+        pbl_type=np.array([0], dtype=np.uint8),
+        axis=0,
+    )
+    ed_st_alt = diagnose_eddy_diffusivity(
+        u_st, v_e, t_fst, q_fe, p_fst, g_fst, cptgz_st, p_hst, g_hst,
+        np.array([0.05]), np.array([0.25]), np.array([0.01]), np.array([0.0]), np.array([0.01]),
+        pbl_type=np.array([0], dtype=np.uint8),
+        eddy_constants={"stable_l_pbl_factor": 0.4},
+        axis=0,
+    )
+    assert not np.allclose(ed_st_alt["km"], ed_st_base["km"], rtol=1e-6, atol=0.0)
+
+
+def test_cubasen_and_cape_cin_cutoff_constants_exposure_validation_and_sensitivity() -> None:
+    """Validate and exercise CUBASEN, cape_cin_cutoff_j_kg, cupdra_entr_org_factor, and rmfcfl."""
+    import fullpos.physics as fpp
+
+    cc_def = ConvectionConstants()
+    assert cc_def.cape_cin_cutoff_j_kg == 20.0
+    assert cc_def.cubasen_ustar_min_m_s == 0.1
+    assert cc_def.cubasen_buoy_scale == 1.5
+    assert cc_def.cubasen_wstar_scale == 1.2
+    assert cc_def.cubasen_wu2h_offset == 0.1
+    assert cc_def.cubasen_sfc_dt_max_k == 1.0
+    assert cc_def.cubasen_sfc_dq_max == 5.0e-4
+    assert cc_def.cubasen_plume_dt_max_k == 3.0
+    assert cc_def.cubasen_plume_dq_max == 2.0e-3
+    assert cc_def.cubasen_land_rh_trigger == 0.9
+    assert cc_def.cubasen_land_qa_boost == 600.0
+    assert cc_def.cubasen_land_dq_floor == 3.0e-4
+    assert cc_def.cubasen_ml_scan_dp_pa == 6_000.0
+    assert cc_def.cubasen_ml_depth_pa == 5_000.0
+    assert cc_def.cubasen_qmax == 0.5
+
+    _assert_constants_roundtrip(
+        ConvectionConstants,
+        {
+            "cape_cin_cutoff_j_kg": 35.0,
+            "cubasen_ustar_min_m_s": 0.2,
+            "cubasen_buoy_scale": 1.8,
+            "cubasen_wstar_scale": 1.4,
+            "cubasen_wu2h_offset": 0.25,
+            "cubasen_sfc_dt_max_k": 1.5,
+            "cubasen_sfc_dq_max": 7.5e-4,
+            "cubasen_plume_dt_max_k": 3.5,
+            "cubasen_plume_dq_max": 2.5e-3,
+            "cubasen_land_rh_trigger": 0.85,
+            "cubasen_land_qa_boost": 750.0,
+            "cubasen_land_dq_floor": 4.0e-4,
+            "cubasen_ml_scan_dp_pa": 7_000.0,
+            "cubasen_ml_depth_pa": 4_000.0,
+            "cubasen_qmax": 0.45,
+        },
+    )
+    for bad_kw in (
+        {"cape_cin_cutoff_j_kg": 0.0},
+        {"cubasen_ustar_min_m_s": -0.1},
+        {"cubasen_buoy_scale": 0.0},
+        {"cubasen_wstar_scale": float("nan")},
+        {"cubasen_wu2h_offset": -0.05},
+        {"cubasen_wu2h_offset": float("inf")},
+        {"cubasen_sfc_dt_max_k": 0.0},
+        {"cubasen_sfc_dq_max": 0.0},
+        {"cubasen_plume_dt_max_k": -1.0},
+        {"cubasen_plume_dq_max": 0.0},
+        {"cubasen_land_rh_trigger": 0.0},
+        {"cubasen_land_rh_trigger": 1.05},
+        {"cubasen_land_qa_boost": -1.0},
+        {"cubasen_land_dq_floor": -1.0e-4},
+        {"cubasen_ml_scan_dp_pa": 0.0},
+        {"cubasen_ml_depth_pa": 0.0},
+        {"cubasen_qmax": 0.0},
+        {"cubasen_qmax": 1.0},
+    ):
+        with pytest.raises(ValueError):
+            ConvectionConstants(**bad_kw)
+
+    # 1. cape_cin_cutoff_j_kg sensitivity via diagnose_cape_cin
+    nlev = 16
+    p_h = np.empty((nlev + 1, 1), dtype=np.float64)
+    p_h[0, 0] = 5_000.0
+    for k in range(1, 11):
+        p_h[k, 0] = 5_000.0 + k * 8_600.0
+    for k in range(11, nlev + 1):
+        p_h[k, 0] = 91_000.0 + (k - 10) * 1_800.0
+    p = 0.5 * (p_h[:-1] + p_h[1:])
+    z_h = np.zeros_like(p_h)
+    for k in range(nlev - 1, -1, -1):
+        z_h[k, 0] = z_h[k + 1, 0] + 7_500.0 * np.log(p_h[k + 1, 0] / p_h[k, 0])
+    z = 0.5 * (z_h[:-1] + z_h[1:])
+    geom = z * 9.80665
+    geom_h = z_h * 9.80665
+    t = np.maximum(195.0, 302.0 * (p / 101_800.0) ** 0.285)
+    q_sen = fpp.diagnose_satur(p, t, flag="convection")
+    q = np.where(np.arange(nlev)[:, None] >= nlev - 2, 0.017, np.minimum(0.017, 0.84 * q_sen))
+
+    t_warm = t.copy()
+    t_warm[5:7, 0] += 26.0
+    cape_base = fpp.diagnose_cape_cin(p, p_h, t_warm, q, axis=0)
+    cape_cut = fpp.diagnose_cape_cin(
+        p, p_h, t_warm, q, conv_constants={"cape_cin_cutoff_j_kg": 50_000.0}, axis=0
+    )
+    assert cape_cut["mucin"][0] > cape_base["mucin"][0]
+
+    # 2. CUBASEN sensitivity via diagnose_convective_base
+    env = fpp.diagnose_convective_env_init(t, q, q_sen, geom, geom_h, p_h, axis=0)
+    t_enqa = np.full_like(t, 1.0e-6)
+    base_args = (
+        env["t_enh"],
+        env["q_enh"],
+        geom_h,
+        p_h,
+        np.array([-1.2e-4]),
+        np.array([-180.0]),
+        np.array([1.0e-4]),
+        t,
+        q,
+        q_sen,
+        geom,
+        np.array([True]),
+    )
+    base_def = fpp.diagnose_convective_base(
+        *base_args, t_enqa=t_enqa, ldmixs=True, ldtdkmf=False, axis=0
+    )
+    for ov in (
+        {"cubasen_ustar_min_m_s": 0.5},
+        {"cubasen_buoy_scale": 2.5},
+        {"cubasen_wstar_scale": 2.0},
+        {"cubasen_wu2h_offset": 0.8},
+        {"cubasen_ml_scan_dp_pa": 3_000.0},
+        {"cubasen_ml_depth_pa": 2_500.0},
+        {"cupdra_entr_org_factor": 1.5},
+    ):
+        alt = fpp.diagnose_convective_base(
+            *base_args, t_enqa=t_enqa, ldmixs=True, ldtdkmf=False, conv_constants=ov, axis=0
+        )
+        assert (
+            not np.allclose(alt["wu2_h"], base_def["wu2_h"], rtol=1e-6, atol=0.0)
+            or not np.allclose(alt["cape"], base_def["cape"], rtol=1e-6, atol=0.0)
+            or not np.allclose(alt["t_u"], base_def["t_u"], rtol=1e-6, atol=0.0)
+            or not np.allclose(alt["q_u"], base_def["q_u"], rtol=1e-6, atol=0.0)
+        )
+
+    # Surface dt/dq caps
+    sfc_args = (
+        env["t_enh"],
+        env["q_enh"],
+        geom_h,
+        p_h,
+        np.array([-8.0e-4]),
+        np.array([-600.0]),
+        np.array([1.0e-4]),
+        t,
+        q,
+        q_sen,
+        geom,
+        np.array([True]),
+    )
+    sfc_base = fpp.diagnose_convective_base(
+        *sfc_args,
+        ldmixs=True,
+        ldtdkmf=False,
+        kindex=nlev - 2,
+        conv_constants={"vdf_parcel_excess_k": 0.1, "vdf_parcel_q_excess": 5.0e-5},
+        axis=0,
+    )
+    for ov in (
+        {"vdf_parcel_excess_k": 0.1, "vdf_parcel_q_excess": 5.0e-5, "cubasen_sfc_dt_max_k": 0.25},
+        {"vdf_parcel_excess_k": 0.1, "vdf_parcel_q_excess": 5.0e-5, "cubasen_sfc_dq_max": 1.5e-4},
+    ):
+        alt = fpp.diagnose_convective_base(
+            *sfc_args, ldmixs=True, ldtdkmf=False, kindex=nlev - 2, conv_constants=ov, axis=0
+        )
+        assert (
+            not np.allclose(alt["t_u"], sfc_base["t_u"], rtol=1e-6, atol=0.0)
+            or not np.allclose(alt["q_u"], sfc_base["q_u"], rtol=1e-6, atol=0.0)
+        )
+
+    # TDKMF plume dt/dq caps (dry lowest level so jkk = nlev - 1 stays unsaturated)
+    q_plume = q.copy()
+    q_plume[-1, 0] = 0.002
+    env_plume = fpp.diagnose_convective_env_init(t, q_plume, q_sen, geom, geom_h, p_h, axis=0)
+    plume_args = (
+        env_plume["t_enh"],
+        env_plume["q_enh"],
+        geom_h,
+        p_h,
+        np.array([-1.2e-4]),
+        np.array([-180.0]),
+        np.array([1.0e-4]),
+        t,
+        q_plume,
+        q_sen,
+        geom,
+        np.array([True]),
+    )
+    plume_base = fpp.diagnose_convective_base(
+        *plume_args,
+        ldmixs=True,
+        ldtdkmf=True,
+        kindex=nlev - 2,
+        conv_constants={"vdf_parcel_excess_k": 4.0, "vdf_parcel_q_excess": 3.0e-3},
+        axis=0,
+    )
+    for ov in (
+        {"vdf_parcel_excess_k": 4.0, "vdf_parcel_q_excess": 3.0e-3, "cubasen_plume_dt_max_k": 2.0},
+        {"vdf_parcel_excess_k": 4.0, "vdf_parcel_q_excess": 3.0e-3, "cubasen_plume_dq_max": 1.0e-3},
+    ):
+        alt = fpp.diagnose_convective_base(
+            *plume_args, ldmixs=True, ldtdkmf=True, kindex=nlev - 2, conv_constants=ov, axis=0
+        )
+        assert (
+            not np.allclose(alt["t_u"], plume_base["t_u"], rtol=1e-6, atol=0.0)
+            or not np.allclose(alt["q_u"], plume_base["q_u"], rtol=1e-6, atol=0.0)
+        )
+
+    # Land RH trigger & advection boost
+    q_land = q.copy()
+    q_land[nlev - 2 :, 0] = 0.002
+    env_land = fpp.diagnose_convective_env_init(t, q_land, q_sen, geom, geom_h, p_h, axis=0)
+    t_enqa_small = np.full_like(t, 1.0e-7)
+    land_args = (
+        env_land["t_enh"],
+        env_land["q_enh"],
+        geom_h,
+        p_h,
+        np.array([-1.2e-4]),
+        np.array([-180.0]),
+        np.array([1.0e-4]),
+        t,
+        q_land,
+        q_sen,
+        geom,
+        np.array([True]),
+    )
+    land_base = fpp.diagnose_convective_base(
+        *land_args, t_enqa=t_enqa_small, ldmixs=True, ldtdkmf=False, axis=0
+    )
+    for ov in (
+        {"cubasen_land_rh_trigger": 0.5},
+        {"cubasen_land_qa_boost": 2_000.0},
+        {"cubasen_land_dq_floor": 1.0e-5},
+    ):
+        alt = fpp.diagnose_convective_base(
+            *land_args, t_enqa=t_enqa_small, ldmixs=True, ldtdkmf=False, conv_constants=ov, axis=0
+        )
+        assert not np.allclose(alt["cape"], land_base["cape"], rtol=1e-6, atol=0.0)
+
+    # cubasen_qmax sensitivity
+    ph_q = np.linspace(20_000.0, 100_000.0, nlev + 1)[:, None]
+    p_q = 0.5 * (ph_q[:-1] + ph_q[1:])
+    zh_q = np.zeros_like(ph_q)
+    for k in range(nlev - 1, -1, -1):
+        zh_q[k, 0] = zh_q[k + 1, 0] + 7_500.0 * np.log(ph_q[k + 1, 0] / ph_q[k, 0])
+    z_q = 0.5 * (zh_q[:-1] + zh_q[1:])
+    t_q = np.maximum(200.0, 300.0 - 0.008 * z_q)
+    q_q = np.full_like(t_q, 0.011)
+    q_sen_q = fpp.diagnose_satur(p_q, t_q, flag="convection")
+    env_q = fpp.diagnose_convective_env_init(
+        t_q, q_q, q_sen_q, z_q * 9.80665, zh_q * 9.80665, ph_q, axis=0
+    )
+    qmax_args = (
+        env_q["t_enh"],
+        env_q["q_enh"],
+        zh_q * 9.80665,
+        ph_q,
+        np.array([-5.0e-5]),
+        np.array([-80.0]),
+        np.array([0.1]),
+        t_q,
+        q_q,
+        q_sen_q,
+        z_q * 9.80665,
+        np.array([False]),
+    )
+    qmax_base = fpp.diagnose_convective_base(
+        *qmax_args, ldmixs=True, ldtdkmf=False, kindex=nlev - 2, axis=0
+    )
+    qmax_alt = fpp.diagnose_convective_base(
+        *qmax_args,
+        ldmixs=True,
+        ldtdkmf=False,
+        kindex=nlev - 2,
+        conv_constants={"cubasen_qmax": 0.001},
+        axis=0,
+    )
+    assert (
+        not np.array_equal(qmax_alt["kbotsc"], qmax_base["kbotsc"])
+        or not np.array_equal(qmax_alt["kcbot"], qmax_base["kcbot"])
+        or not np.allclose(qmax_alt["w_ubase"], qmax_base["w_ubase"], rtol=1e-6, atol=0.0)
+    )
+
+    # 3. VDFHGHTN rmfcfl CFL mass-flux cap sensitivity (dry BL so kpbltype <= 1)
+    u_v = np.full_like(t, 8.0)
+    v_v = np.full_like(t, 1.0)
+    t_v = t.copy()
+    t_v[:12, 0] += 12.0
+    t_v[-2:, 0] += np.array([1.5, 3.0])
+    q_v = np.full_like(t, 1.0e-5)
+    edmf_args = (
+        t_v, q_v, u_v, v_v, p, p_h, geom, geom_h,
+        np.array([900.0]), np.array([0.15]), np.array([-0.18]), np.array([-1.0e-5]), np.array([True]),
+    )
+    edmf_base = fpp.diagnose_edmf_pbl(*edmf_args, ptmst=10_000.0, axis=0)
+    edmf_cfl = fpp.diagnose_edmf_pbl(
+        *edmf_args, ptmst=10_000.0, conv_constants={"rmfcfl": 0.01}, axis=0
+    )
+    assert not np.allclose(edmf_cfl["mflx"], edmf_base["mflx"], rtol=1e-6, atol=0.0)
+
+
+def test_thermo_tetens_propagation_when_secondary_constants_none() -> None:
+    """ThermodynamicConstants Tetens/triple-point overrides propagate when secondary constants are None."""
+    import fullpos.physics as fpp
+
+    thermo_ov = (
+        {"es_triple_point": 700.0},
+        {"r3les": 18.8},
+        {"rtice_offset": 5.0},
+    )
+
+    # 1. diagnose_simplified_updraft (ldphylin=True & False)
+    nlev_u, ncol_u = 6, 2
+    p_hu = np.linspace(80_000.0, 92_000.0, nlev_u + 1)[:, None] * np.ones((1, ncol_u))
+    geom_hu = np.zeros_like(p_hu)
+    for k in range(nlev_u - 1, -1, -1):
+        geom_hu[k, :] = geom_hu[k + 1, :] + 7_500.0 * 9.80665 * np.log(p_hu[k + 1, :] / p_hu[k, :])
+    geom_u = 0.5 * (geom_hu[:-1] + geom_hu[1:])
+    t_eu = np.empty((nlev_u, ncol_u), dtype=np.float64)
+    t_eu[:, 0] = np.linspace(274.0, 290.0, nlev_u)
+    t_eu[:, 1] = np.linspace(256.0, 268.0, nlev_u)
+    q_eu = np.empty((nlev_u, ncol_u), dtype=np.float64)
+    q_eu[:, 0] = 0.011
+    q_eu[:, 1] = 0.00207
+    p_u = 0.5 * (p_hu[:-1] + p_hu[1:])
+    q_senu = fpp.diagnose_satur(p_u, t_eu, flag="convection")
+    env_u = fpp.diagnose_convective_env_init(t_eu, q_eu, q_senu, geom_u, geom_hu, p_hu, axis=0)
+    t_uu = env_u["t_enh"][:nlev_u].copy()
+    q_uu = env_u["q_enh"][:nlev_u].copy()
+    t_uu[-1, 0] += 1.5
+    q_uu[-1, 0] = 0.022
+    t_uu[-1, 1] = 266.8
+    q_uu[-1, 1] = 0.00207
+    s_enhu = np.empty((nlev_u + 1, ncol_u), dtype=np.float64)
+    s_enhu[:nlev_u, :] = 1004.7 * env_u["t_enh"] + geom_hu[:-1]
+    s_enhu[nlev_u, :] = 1004.7 * t_eu[-1, :] + geom_hu[-1, :]
+    s_uhu = s_enhu[:nlev_u, :].copy()
+    s_uhu[-1, :] = 1004.7 * t_uu[-1, :] + geom_hu[-2, :]
+    l_uu = np.zeros((nlev_u, ncol_u), dtype=np.float64)
+    wu2_hu = np.zeros((nlev_u, ncol_u), dtype=np.float64)
+    wu2_hu[-1, :] = 4.0
+    buo_hu = np.zeros((nlev_u, ncol_u), dtype=np.float64)
+    klab_u = np.zeros((nlev_u, ncol_u), dtype=np.uint8)
+    klab_u[-1, :] = 1
+    llgo_u = np.array([True, True], dtype=bool)
+    k_init_u = np.full(ncol_u, nlev_u - 1, dtype=np.uint32)
+
+    for ldphylin in (True, False):
+        up_base = fpp.diagnose_simplified_updraft(
+            env_u["q_enh"], geom_u, geom_hu, p_hu, q_senu, s_enhu,
+            t_uu, q_uu, l_uu, wu2_hu, s_uhu, buo_hu, klab_u, llgo_u,
+            kcbot_in=k_init_u.copy(), kbotsc_in=k_init_u.copy(),
+            kctop_in=k_init_u.copy(), kstup_in=k_init_u.copy(),
+            kindex=nlev_u - 2, k_jkstart=nlev_u - 2, ldphylin=ldphylin, axis=0,
+        )
+        for tc_ov in thermo_ov:
+            up_alt = fpp.diagnose_simplified_updraft(
+                env_u["q_enh"], geom_u, geom_hu, p_hu, q_senu, s_enhu,
+                t_uu, q_uu, l_uu, wu2_hu, s_uhu, buo_hu, klab_u, llgo_u,
+                kcbot_in=k_init_u.copy(), kbotsc_in=k_init_u.copy(),
+                kctop_in=k_init_u.copy(), kstup_in=k_init_u.copy(),
+                kindex=nlev_u - 2, k_jkstart=nlev_u - 2, ldphylin=ldphylin,
+                constants=tc_ov, axis=0,
+            )
+            assert (
+                not np.allclose(up_alt["t_u"], up_base["t_u"], rtol=1e-7, atol=0.0)
+                or not np.allclose(up_alt["q_u"], up_base["q_u"], rtol=1e-7, atol=0.0)
+                or not np.allclose(up_alt["l_u"], up_base["l_u"], rtol=1e-7, atol=0.0)
+                or not np.allclose(up_alt["cape"], up_base["cape"], rtol=1e-7, atol=0.0)
+                or not np.array_equal(up_alt["kcbot"], up_base["kcbot"])
+                or not np.array_equal(up_alt["kbotsc"], up_base["kbotsc"])
+            )
+
+    # 2. diagnose_eis
+    eis_args = (
+        np.array([278.0]), np.array([0.004]), np.array([100_000.0]),
+        np.array([256.0]), np.array([70_000.0]), np.array([29_000.0]),
+    )
+    eis_base = fpp.diagnose_eis(*eis_args)
+    for tc_ov in thermo_ov:
+        eis_alt = fpp.diagnose_eis(*eis_args, constants=tc_ov)
+        assert (
+            not np.allclose(eis_alt["eis"], eis_base["eis"], rtol=1e-7, atol=0.0)
+            or not np.allclose(eis_alt["lcl_m"], eis_base["lcl_m"], rtol=1e-7, atol=0.0)
+        )
+
+    # 3. diagnose_sea_fog
+    nlev_f, ncol_f = 4, 2
+    p_hf = np.linspace(80_000.0, 100_000.0, nlev_f + 1)[:, None] * np.ones((1, ncol_f))
+    p_f = 0.5 * (p_hf[:-1] + p_hf[1:])
+    geom_f = 7_500.0 * 9.80665 * np.log(100_000.0 / p_f)
+    t_f = np.empty((nlev_f, ncol_f), dtype=np.float64)
+    t_f[:, 0] = np.array([277.0, 279.0, 281.0, 282.0])
+    t_f[:, 1] = np.array([262.0, 264.0, 266.0, 267.0])
+    q_f = np.empty((nlev_f, ncol_f), dtype=np.float64)
+    q_f[:, 0] = 0.005
+    q_f[:, 1] = 0.002
+    ql_f = np.full((nlev_f, ncol_f), 1.0e-4)
+    qi_f = np.zeros((nlev_f, ncol_f), dtype=np.float64)
+    qr_f = np.zeros((nlev_f, ncol_f), dtype=np.float64)
+    qs_f = np.zeros((nlev_f, ncol_f), dtype=np.float64)
+    cc_f = np.full((nlev_f, ncol_f), 0.5)
+    sf_base = fpp.diagnose_sea_fog(t_f, q_f, p_f, geom_f, ql_f, qi_f, qr_f, qs_f, cc_f, p_half=p_hf, axis=0)
+    for tc_ov in thermo_ov:
+        sf_alt = fpp.diagnose_sea_fog(
+            t_f, q_f, p_f, geom_f, ql_f, qi_f, qr_f, qs_f, cc_f, p_half=p_hf, constants=tc_ov, axis=0,
+        )
+        assert not np.allclose(sf_alt["rh_sfc"], sf_base["rh_sfc"], rtol=1e-7, atol=0.0)
+    sf_mc_alt = fpp.diagnose_sea_fog(
+        t_f, q_f, p_f, geom_f, ql_f, qi_f, qr_f, qs_f, cc_f, p_half=p_hf,
+        moist_constants={"es_triple_point": 700.0}, axis=0,
+    )
+    assert not np.allclose(sf_mc_alt["t_td_sfc_k"], sf_base["t_td_sfc_k"], rtol=1e-7, atol=0.0)
+
+    # 4. diagnose_cloud_supersatcheck (supersaturation)
+    t_s = np.array([282.0, 266.0])
+    q_s = np.array([0.012, 0.0035])
+    a_s = np.array([0.4, 0.4])
+    p_s = np.array([85_000.0, 70_000.0])
+    ps_s = np.array([100_000.0, 100_000.0])
+    sup_base = fpp.diagnose_cloud_supersatcheck(t_s, q_s, a_s, p_s, ps_s, phase_partition="mixed_phase")
+    for tc_ov in thermo_ov:
+        sup_alt = fpp.diagnose_cloud_supersatcheck(
+            t_s, q_s, a_s, p_s, ps_s, phase_partition="mixed_phase", constants=tc_ov,
+        )
+        assert (
+            not np.allclose(sup_alt["q_adj"], sup_base["q_adj"], rtol=1e-7, atol=0.0)
+            or not np.allclose(sup_alt["ql_adj"], sup_base["ql_adj"], rtol=1e-7, atol=0.0)
+        )
+
+    # 5. diagnose_surface_canopy_resistance (land surface)
+    nsoil_l, ncol_l = 4, 2
+    wsa_l = np.full((nsoil_l, ncol_l), 0.30)
+    tsa_l = np.full((nsoil_l, ncol_l), 285.0)
+    t_lev_l = np.array([285.0, 266.0])
+    q_lev_l = np.array([0.006, 0.0015])
+    p_surf_l = np.array([100_000.0, 100_000.0])
+    tsk_l = np.array([287.0, 267.0])
+    srfd_l = np.array([350.0, 250.0])
+    raq_l = np.array([40.0, 40.0])
+    plai_l = np.array([2.0, 2.0])
+    frti_l = np.array([0.5, 0.5])
+    ktv_l = np.array([1, 1], dtype=np.uint8)
+    ksoty_l = np.array([2, 2], dtype=np.uint8)
+    land_args = (
+        wsa_l, tsa_l, t_lev_l, q_lev_l, p_surf_l, tsk_l, srfd_l, raq_l,
+        plai_l, plai_l, frti_l, frti_l, frti_l, ktv_l, ktv_l, ksoty_l,
+    )
+    land_base = fpp.diagnose_surface_canopy_resistance(*land_args, axis=0)
+    for tc_ov in ({"es_triple_point": 700.0}, {"r3les": 18.8}):
+        land_alt = fpp.diagnose_surface_canopy_resistance(*land_args, constants=tc_ov, axis=0)
+        assert (
+            not np.allclose(land_alt["qs"], land_base["qs"], rtol=1e-7, atol=0.0)
+            or not np.allclose(land_alt["dqs_dt"], land_base["dqs_dt"], rtol=1e-7, atol=0.0)
+        )
+
+    # 6. horizontal 2m/surface diagnostics (physical.rs)
+    t_l = np.array([285.0, 264.0])
+    q_l = np.array([0.007, 0.0015])
+    u_l = np.array([4.0, 4.0])
+    v_l = np.array([2.0, 2.0])
+    ts_l = np.array([289.0, 266.0])
+    qs_l = np.array([0.009, 0.002])
+    z0m_l = np.array([0.05, 0.05])
+    z0h_l = np.array([0.01, 0.01])
+    ach_base = diagnose_surface_achmt(t_l, q_l, u_l, v_l, ts_l, qs_l, z0m_l, z0h_l)
+    for tc_ov in thermo_ov:
+        ach_alt = diagnose_surface_achmt(
+            t_l, q_l, u_l, v_l, ts_l, qs_l, z0m_l, z0h_l, constants=tc_ov,
+        )
+        assert not np.allclose(ach_alt["rh2m"], ach_base["rh2m"], rtol=1e-7, atol=0.0)
+        ach_sc = diagnose_surface_achmt(
+            t_l, q_l, u_l, v_l, ts_l, qs_l, z0m_l, z0h_l,
+            constants=tc_ov, surface_constants={"louis_b": 8.0},
+        )
+        ach_sc_base = diagnose_surface_achmt(
+            t_l, q_l, u_l, v_l, ts_l, qs_l, z0m_l, z0h_l,
+            surface_constants={"louis_b": 8.0},
+        )
+        assert not np.allclose(ach_sc["rh2m"], ach_sc_base["rh2m"], rtol=1e-7, atol=0.0)
+
+    # 7. diagnose_screen_level (surface_layer.rs) inherits ThermodynamicConstants liquid Tetens
+    geom_sl = np.array([30.0 * 9.80665, 30.0 * 9.80665])
+    cp_sl = 1004.709
+    sl_args = (
+        np.array([5.0, 5.0]),
+        np.array([2.0, 2.0]),
+        np.array([0.006, 0.003]),
+        geom_sl,
+        np.array([cp_sl * 278.0, cp_sl * 265.0]),
+        np.array([cp_sl * 284.0, cp_sl * 270.0]) + geom_sl,
+        np.array([101_325.0, 101_325.0]),
+        np.array([0.02, 0.02]),
+        np.array([3.0, 3.0]),
+        np.array([0.02, 0.02]),
+        np.array([0.002, 0.002]),
+        np.array([0.002, 0.002]),
+        np.array([3.0, 3.0]),
+        np.array([0.0045, 0.002]),
+    )
+    sl_base = fpp.diagnose_screen_level(*sl_args)
+    for tc_ov in ({"r3les": 18.8}, {"r4les": 40.0}):
+        sl_alt = fpp.diagnose_screen_level(*sl_args, constants=tc_ov)
+        assert not np.allclose(sl_alt["d2m"], sl_base["d2m"], rtol=1e-7, atol=0.0)

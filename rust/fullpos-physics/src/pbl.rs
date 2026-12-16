@@ -30,7 +30,7 @@ use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, min_nan, FullposError, FullposFloat, Result,
 };
 
-use crate::moist_thermo::{satur_qsat_with_moist_opt, MoistThermoConstants, R3LES, R4LES};
+use crate::moist_thermo::{resolve_liquid_tetens, satur_qsat_with_moist_opt, MoistThermoConstants};
 
 /// Gravity scaling factor for non-small-planet OpenIFS CY49R1 (`YOMDYNCORE::RPLRG`).
 pub const RPLRG: f64 = 1.0;
@@ -1203,10 +1203,7 @@ pub(crate) fn eval_eis_point<C: ThermoConstSource, P: PblConstSource>(
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, false);
     }
 
-    let (r3les, r4les) = match mc_opt {
-        Some(mc) => (mc.r3les, mc.r4les),
-        None => (R3LES, R4LES),
-    };
+    let (r3les, r4les) = resolve_liquid_tetens(tc, mc_opt);
     let lcl_m = match lcl_opt {
         Some(v) => v,
         None => {

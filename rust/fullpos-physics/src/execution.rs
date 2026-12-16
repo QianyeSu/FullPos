@@ -9,7 +9,7 @@ use rayon::prelude::*;
 pub struct PhysicsCapabilities {
     /// Crate name (`"fullpos-physics"`).
     pub crate_name: &'static str,
-    /// Target ECMWF OpenIFS cycle (`"CY49R1"`).
+    /// Target ECMWF OpenIFS cycle (`"CY50R1"`).
     pub openifs_cycle: &'static str,
     /// Whether the physics engine is enabled.
     pub enabled: bool,
@@ -21,7 +21,7 @@ pub struct PhysicsCapabilities {
 
 const PHYSICS_PRECISIONS: [&str; 2] = ["float32", "float64"];
 
-const PHYSICS_MODULES: [&str; 13] = [
+const PHYSICS_MODULES: [&str; 16] = [
     "moist_thermo",
     "surface_layer",
     "pbl",
@@ -35,6 +35,9 @@ const PHYSICS_MODULES: [&str; 13] = [
     "supersat",
     "land_surface",
     "aerosol_deposition",
+    "cloud_optics",
+    "mcica",
+    "meteofrance_diag",
 ];
 
 /// Return static capability metadata for `fullpos-physics`.
@@ -42,7 +45,7 @@ const PHYSICS_MODULES: [&str; 13] = [
 pub fn capabilities() -> PhysicsCapabilities {
     PhysicsCapabilities {
         crate_name: "fullpos-physics",
-        openifs_cycle: "CY49R1",
+        openifs_cycle: "CY50R1",
         enabled: true,
         precisions: &PHYSICS_PRECISIONS,
         modules: &PHYSICS_MODULES,

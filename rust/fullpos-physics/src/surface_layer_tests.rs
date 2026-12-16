@@ -835,6 +835,64 @@ fn surface_layer_constants_validation_and_overrides_work() {
     assert!((s_batch.t2m[0] - s_cus.t2m).abs() < 1.0e-14);
     assert!((s_batch.d2m[0] - s_cus.d2m).abs() < 1.0e-14);
 
+    // ThermodynamicConstants (`r3les` / `r4les`) override propagates when `moist_constants` is `None`
+    let tc_tetens = ThermodynamicConstants {
+        r3les: 18.8,
+        r4les: 40.0,
+        ..ThermodynamicConstants::default()
+    };
+    let s_tc = sppcfl_point_with_surface_constants(
+        5.0,
+        2.0,
+        0.006,
+        geomlev,
+        cp * 278.0,
+        cp * 284.0 + geomlev,
+        101325.0,
+        0.02,
+        3.0,
+        0.02,
+        0.002,
+        0.002,
+        3.0,
+        0.0045,
+        10.0,
+        5.385,
+        0.0,
+        0.0,
+        true,
+        Some(&tc_tetens),
+        None,
+        None,
+    );
+    let s_tc_batch = diagnose_screen_level_batch_with_surface_constants(
+        &[5.0],
+        &[2.0],
+        &[0.006],
+        &[geomlev],
+        &[cp * 278.0],
+        &[cp * 284.0 + geomlev],
+        &[101325.0],
+        &[0.02],
+        &[3.0],
+        &[0.02],
+        &[0.002],
+        &[0.002],
+        &[3.0],
+        &[0.0045],
+        Some(&[10.0]),
+        Some(&[5.385]),
+        None,
+        None,
+        true,
+        Some(&tc_tetens),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_ne!(s_tc.d2m, s_def.d2m);
+    assert!((s_tc_batch.d2m[0] - s_tc.d2m).abs() < 1.0e-14);
+
     // VOSKIN override
     let o_cfg = OceanSkinConfig::default();
     let o_def = voskin_point(

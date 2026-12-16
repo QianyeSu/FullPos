@@ -1048,3 +1048,56 @@ fn clouds_fog_nan_propagation() {
     assert!(icing[1].is_nan());
     assert!(icing[2] > 0.0);
 }
+
+#[test]
+fn sea_fog_td_dep_respects_moist_es_triple_point_override() {
+    let mc_alt = MoistThermoConstants {
+        es_triple_point: 700.0,
+        ..MoistThermoConstants::default()
+    };
+    let fog_def = diagnose_sea_fog_batch_with_constants(
+        &[277.0, 279.0, 281.0, 282.0],
+        &[0.005; 4],
+        &[82500.0, 87500.0, 92500.0, 97500.0],
+        &[1500.0 * RG, 1000.0 * RG, 550.0 * RG, 150.0 * RG],
+        &[1.0e-4; 4],
+        &[0.0; 4],
+        &[0.0; 4],
+        &[0.0; 4],
+        &[0.5; 4],
+        4,
+        1,
+        None,
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let fog_alt = diagnose_sea_fog_batch_with_constants(
+        &[277.0, 279.0, 281.0, 282.0],
+        &[0.005; 4],
+        &[82500.0, 87500.0, 92500.0, 97500.0],
+        &[1500.0 * RG, 1000.0 * RG, 550.0 * RG, 150.0 * RG],
+        &[1.0e-4; 4],
+        &[0.0; 4],
+        &[0.0; 4],
+        &[0.0; 4],
+        &[0.5; 4],
+        4,
+        1,
+        None,
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        Some(&mc_alt),
+        None,
+    )
+    .unwrap();
+    assert_ne!(fog_alt.t_td_sfc_k, fog_def.t_td_sfc_k);
+}

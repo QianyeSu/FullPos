@@ -107,9 +107,10 @@ def test_native_physics_capabilities_and_backend_info() -> None:
     caps = fp_physics.physics_capabilities()
     assert caps["crate"] == "fullpos-physics"
     assert caps["enabled"] is True
-    assert caps["openifs_cycle"] == "CY49R1"
+    assert caps["openifs_cycle"] == "CY50R1"
     assert caps["precisions"] == ["float32", "float64"]
     assert "moist_thermo" in caps["modules"]
+    assert {"cloud_optics", "mcica", "meteofrance_diag"}.issubset(set(caps["modules"]))
 
     fullpos.register_xarray_accessor()
     da = xr.DataArray(np.ones((2, 2), dtype=np.float64), dims=("y", "x"))

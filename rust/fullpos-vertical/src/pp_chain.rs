@@ -18,10 +18,11 @@
 //! - `extern/fullpos/upstream/ifsaux/support/isrchflt.F`
 
 use fullpos_core::constants::{
-    RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9, RG, RPSUR, RTABOV,
-    RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA, RTSUR, RTT, RTTROP, RV, RZABOV, RZMEPO, RZMES2,
-    RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP,
+    ES_TRIPLE_POINT, RD, RDTDZ1, RDTDZ2, RDTDZ3, RDTDZ4, RDTDZ5, RDTDZ6, RDTDZ7, RDTDZ8, RDTDZ9,
+    RG, RPSUR, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA, RTSUR, RTT, RTTROP, RV,
+    RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP,
 };
+use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
 use rayon::prelude::*;
 
@@ -248,13 +249,24 @@ impl FloatOutSlice<'_> {
 /// `0.0` ULP loss, and uses inlineable `<= 1 ULP` [`fast_exp_f64`].
 #[inline]
 pub(crate) fn foeewm_cy49r1_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 {
-    saturation_vapor_pressure_scaled(t, tc.t_ref(), tc.r2es(), false)
+    saturation_vapor_pressure_tetens(
+        t,
+        tc.t_ref(),
+        tc.r2es(),
+        false,
+        tc.r3les(),
+        tc.r4les(),
+        tc.r3ies(),
+        tc.r4ies(),
+        tc.rtice_offset(),
+        tc.inv_rtice_span(),
+    )
 }
 
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn foeewm_cy49r1(t: f64) -> f64 {
-    saturation_vapor_pressure_scaled(t, RTT, 611.21 * RD / RV, false)
+    saturation_vapor_pressure_scaled(t, RTT, ES_TRIPLE_POINT * RD / RV, false)
 }
 
 pub use fullpos_core::streaming::should_parallelize;

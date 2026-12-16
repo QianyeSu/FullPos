@@ -22,7 +22,10 @@ use fullpos_core::thermo_constants::{
 };
 use fullpos_core::{FullposError, Result};
 
-use crate::moist_thermo::{MoistThermoConstants, R2ES, R3IES, R3LES, R4IES, R4LES, R5IES, R5LES};
+use crate::moist_thermo::{
+    resolve_moist_with_thermo, MoistConstSource, MoistThermoConstants, R2ES, R3IES, R3LES, R4IES,
+    R4LES, R5IES, R5LES,
+};
 
 pub use canopy::{
     diagnose_surface_canopy_resistance_batch,
@@ -761,12 +764,11 @@ pub(crate) fn resolve_land_surface_env(
             )
         } else {
             let tc = resolve_custom_thermo(constants)?;
-            let mc = moist_constants.copied().unwrap_or_default();
-            mc.validate()?;
+            let mc = resolve_moist_with_thermo(tc, moist_constants)?;
             let rtt = tc.c.t_ref;
-            let r2es = mc.es_triple_point * tc.c.rd / tc.c.rv;
-            let r5les = mc.r3les * (rtt - mc.r4les);
-            let r5ies = mc.r3ies * (rtt - mc.r4ies);
+            let r2es = mc.es_triple_point() * tc.c.rd / tc.c.rv;
+            let r5les = mc.r3les() * (rtt - mc.r4les());
+            let r5ies = mc.r3ies() * (rtt - mc.r4ies());
             (
                 tc.c.rd,
                 tc.c.retv,
@@ -775,10 +777,10 @@ pub(crate) fn resolve_land_surface_env(
                 tc.c.lv,
                 rtt,
                 r2es,
-                mc.r3les,
-                mc.r3ies,
-                mc.r4les,
-                mc.r4ies,
+                mc.r3les(),
+                mc.r3ies(),
+                mc.r4les(),
+                mc.r4ies(),
                 r5les,
                 r5ies,
             )

@@ -21,7 +21,7 @@ use rayon::prelude::*;
 use crate::convection::{verify_all_lens, verify_nlev_min, ColTilePtr};
 use crate::moist_thermo::{
     clamp_t_safe, foealfa, foedem, foedem_from_alpha, foeewm, foeldcpm, foeldcpm_from_alpha,
-    mixed_alpha_from_span, resolve_custom_moist, zew_from_alpha, CustomMoist, DefaultMoist,
+    mixed_alpha_from_span, resolve_moist_with_thermo, zew_from_alpha, CustomMoist, DefaultMoist,
     MoistConstSource, MoistThermoConstants, MoistThermoSource, R2ES, R4LES, R5LES, RALSDCP,
     RALVDCP, ZQMAX,
 };
@@ -518,7 +518,7 @@ fn resolve_custom_env(
     cloud_constants: Option<&CloudSatAdjConstants>,
 ) -> Result<CustomSupersatEnv> {
     let tc = resolve_custom_thermo(constants)?;
-    let mc = resolve_custom_moist(moist_constants)?;
+    let mc = resolve_moist_with_thermo(tc, moist_constants)?;
     let cs = cloud_constants.copied().unwrap_or_default();
     cs.validate()?;
     Ok(CustomSupersatEnv::new(tc, mc, cs))

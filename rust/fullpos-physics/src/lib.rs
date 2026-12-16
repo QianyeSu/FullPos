@@ -64,7 +64,7 @@ mod tests {
     fn capabilities_reports_physics_modules_and_precisions() {
         let caps = capabilities();
         assert_eq!(caps.crate_name, "fullpos-physics");
-        assert_eq!(caps.openifs_cycle, "CY49R1");
+        assert_eq!(caps.openifs_cycle, "CY50R1");
         assert!(caps.enabled);
         assert_eq!(caps.precisions, &["float32", "float64"]);
         assert_eq!(
@@ -83,6 +83,9 @@ mod tests {
                 "supersat",
                 "land_surface",
                 "aerosol_deposition",
+                "cloud_optics",
+                "mcica",
+                "meteofrance_diag",
             ]
         );
     }
