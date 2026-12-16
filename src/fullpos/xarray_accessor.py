@@ -16,6 +16,10 @@ import math
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from . import _xarray_compat
+from ._physics._cloud_optics_mcica_accessor import (
+    _CloudOpticsMcicaDataArrayMixin,
+    _CloudOpticsMcicaDatasetMixin,
+)
 from ._physics._convection_accessor import (
     _ConvectionDataArrayMixin,
     _ConvectionDatasetMixin,
@@ -940,6 +944,7 @@ class FullposDataArrayAccessor(
     _ThermoSurfaceDataArrayMixin,
     _PblDataArrayMixin,
     _CloudsFogDataArrayMixin,
+    _CloudOpticsMcicaDataArrayMixin,
     _AerosolDataArrayMixin,
     _ConvectionDataArrayMixin,
     _GravityWaveDataArrayMixin,
@@ -1775,6 +1780,7 @@ class FullposDatasetAccessor(
     _ThermoSurfaceDatasetMixin,
     _PblDatasetMixin,
     _CloudsFogDatasetMixin,
+    _CloudOpticsMcicaDatasetMixin,
     _AerosolDatasetMixin,
     _ConvectionDatasetMixin,
     _GravityWaveDatasetMixin,

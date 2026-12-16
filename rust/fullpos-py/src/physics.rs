@@ -29,7 +29,7 @@ use crate::ffi::{
 use crate::{detach_scoped, error_to_py};
 
 #[inline(never)]
-fn py_const_parse_mapping(
+pub(crate) fn py_const_parse_mapping(
     py: Python<'_>,
     cls_name: &str,
     mapping: &Bound<'_, PyAny>,
@@ -56,7 +56,7 @@ fn py_const_parse_mapping(
 }
 
 #[inline(never)]
-fn py_const_apply_kwargs(
+pub(crate) fn py_const_apply_kwargs(
     fields: &[&'static str],
     opts: &[Option<&Bound<'_, PyAny>>],
     vals: &mut [f64],
@@ -70,7 +70,7 @@ fn py_const_apply_kwargs(
 }
 
 #[inline(never)]
-fn py_const_to_dict<'py>(
+pub(crate) fn py_const_to_dict<'py>(
     py: Python<'py>,
     fields: &[&'static str],
     vals: &[f64],
@@ -83,7 +83,7 @@ fn py_const_to_dict<'py>(
 }
 
 #[inline(never)]
-fn py_const_overrides<'py>(
+pub(crate) fn py_const_overrides<'py>(
     py: Python<'py>,
     fields: &[&'static str],
     vals: &[f64],
@@ -99,7 +99,7 @@ fn py_const_overrides<'py>(
 }
 
 #[inline(never)]
-fn py_const_repr(
+pub(crate) fn py_const_repr(
     cls_name: &str,
     is_default: bool,
     fields: &[&'static str],
@@ -126,6 +126,7 @@ macro_rules! define_py_constants {
         $extract_fn:ident,
         $doc:literal,
         [$($field:ident),+ $(,)?]
+        $(; $($extra:tt)*)?
     ) => {
         const _: () = ();
 
@@ -279,6 +280,7 @@ macro_rules! define_py_constants {
                 let args = pyo3::types::PyTuple::new(py, [d.into_any()])?;
                 pyo3::types::PyTuple::new(py, [from_mapping, args.into_any()])
             }
+            $($($extra)*)?
         }
     };
 }
@@ -346,6 +348,10 @@ macro_rules! impl_dual_stream_acc_common {
 mod physics_aerosol;
 #[path = "physics_aerosol_deposition.rs"]
 mod physics_aerosol_deposition;
+#[path = "physics_cloud_optics_constants.rs"]
+mod physics_cloud_optics_constants;
+#[path = "physics_cloud_optics_mcica.rs"]
+mod physics_cloud_optics_mcica;
 #[path = "physics_clouds_fog.rs"]
 mod physics_clouds_fog;
 #[path = "physics_convection.rs"]
@@ -1738,5 +1744,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     physics_supersat::register(m)?;
     physics_land_surface::register(m)?;
     physics_aerosol_deposition::register(m)?;
+    physics_cloud_optics_constants::register(m)?;
+    physics_cloud_optics_mcica::register(m)?;
     Ok(())
 }

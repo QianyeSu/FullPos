@@ -4,12 +4,15 @@
 
 pub mod aerosol;
 pub mod aerosol_deposition;
+pub mod cloud_optics;
 pub mod clouds_fog;
 pub mod convection;
 pub mod eddy_diffusivity;
 pub mod execution;
 pub mod gravity_wave;
 pub mod land_surface;
+pub mod mcica;
+pub mod meteofrance_diag;
 pub mod moist_thermo;
 pub mod pbl;
 pub mod radiation_microphysics;
@@ -17,8 +20,23 @@ pub mod supersat;
 pub mod surface_blending;
 pub mod surface_layer;
 
+pub use cloud_optics::{
+    diagnose_ac_cloud_model2_batch, diagnose_ac_cloud_model2_batch_with_constants,
+    diagnose_ac_cloud_model_batch, diagnose_ac_cloud_model_batch_with_constants,
+    Acraneb2CloudOpticsBatch, Acraneb2CloudOpticsConstants, AcranebCloudOpticsBatch,
+    AcranebCloudOpticsConstants,
+};
 pub use execution::{capabilities, eval_pointwise_tiled, PhysicsCapabilities};
 pub use fullpos_core::ThermodynamicConstants;
+pub use mcica::{
+    diagnose_mcica_clouds_batch, diagnose_mcica_generator_batch, tabulate_mcica_xcw,
+    tabulate_mcica_xcw_with_constants, EcRandomStream, McicaBatch, McicaConstants, McicaXcwTable,
+};
+pub use meteofrance_diag::{
+    diagnose_dprecips_xfu_batch, diagnose_dprecips_xfu_batch_with_constants,
+    diagnose_hydrometeor_visibility_batch, diagnose_hydrometeor_visibility_batch_with_constants,
+    MeteoFrancePrecipConstants, MeteoFranceVisibilityConstants, PrecipXfuStat,
+};
 
 #[cfg(test)]
 mod tests {
