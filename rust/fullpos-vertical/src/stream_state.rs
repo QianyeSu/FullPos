@@ -25,7 +25,7 @@ pub use fullpos_core::streaming::{
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::column_integral::{BoundSpec, VerticalCoord};
+use crate::column_integral::BoundSpec;
 use crate::constants::{
     use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
 };
@@ -386,24 +386,6 @@ pub(crate) fn validate_coord_empty_full(
         }
     }
     Ok(())
-}
-
-/// Validate an empty (`ncol == 0`) [`VerticalCoord`] specification.
-pub(crate) fn validate_coord_empty<P: FullposFloat>(
-    coord: VerticalCoord<'_, P>,
-    nlev: usize,
-) -> Result<()> {
-    match coord {
-        VerticalCoord::Hybrid { ak, bk, ps } => {
-            validate_coord_empty_hybrid(ak.len(), bk.len(), ps.len(), nlev)
-        }
-        VerticalCoord::HalfPressures { p_half, is_1d, ps } => {
-            validate_coord_empty_half(p_half.len(), is_1d, ps.map(<[f64]>::len), nlev)
-        }
-        VerticalCoord::FullPressures { p_full, is_1d, ps } => {
-            validate_coord_empty_full(p_full.len(), is_1d, ps.map(<[f64]>::len), nlev)
-        }
-    }
 }
 
 /// Validated hybrid-coordinate layer thickness coefficients `(da, db)` and direction.

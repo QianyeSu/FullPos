@@ -49,7 +49,7 @@ const TWO_PI: f64 = 2.0 * core::f64::consts::PI;
 /// Return `true` when `work_items` meets [`PAR_WORK_THRESHOLD`] and Rayon has >1 worker thread.
 #[inline]
 pub fn should_parallelize(work_items: usize) -> bool {
-    work_items >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1
+    fullpos_core::streaming::should_parallelize(work_items)
 }
 
 /// Exact OpenIFS/FULLPOS regular stencil safe-latitude guard matching
@@ -1512,7 +1512,7 @@ impl RegularHorizontalPlan {
         }
 
         let nsrc = self.source_grid.npoints;
-        let n_threads = rayon::current_num_threads();
+        let n_threads = fullpos_core::active_rayon_threads();
         if nfields > 1 && should_parallelize(out_len) {
             if nfields >= n_threads || self.n_targets < PAR_WORK_THRESHOLD {
                 // Parallelize across fields (optimal for 137 vertical levels: zero false sharing!)
@@ -2882,7 +2882,7 @@ impl HaloHorizontalPlan {
         }
         let pundef = T::from_f64(DEFAULT_PUNDEF);
         if nfields > 1 && should_parallelize(out_len) {
-            let par_inner = nfields < rayon::current_num_threads();
+            let par_inner = nfields < fullpos_core::active_rayon_threads();
             out.par_chunks_mut(self.n_targets)
                 .zip(values.par_chunks(nsrc))
                 .for_each(|(out_f, src_f)| {

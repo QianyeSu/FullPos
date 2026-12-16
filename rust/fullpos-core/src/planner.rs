@@ -4523,42 +4523,44 @@ pub fn repack_contiguous_tiles(
     }
 
     let last_ax = ndim - 1;
-    let out: Vec<(Vec<usize>, Vec<u8>)> = coords
-        .into_par_iter()
-        .map(|bounds| {
-            let starts: Vec<usize> = bounds.iter().map(|&(s, _)| s).collect();
-            let lens: Vec<usize> = bounds.iter().map(|&(s, e)| e - s).collect();
-            let row_bytes = lens[last_ax] * itemsize;
-            let n_rows: usize = lens[..last_ax].iter().product();
-            let mut buf = vec![0u8; n_rows * row_bytes];
+    let pack_tile = |bounds: Vec<(usize, usize)>| -> (Vec<usize>, Vec<u8>) {
+        let starts: Vec<usize> = bounds.iter().map(|&(s, _)| s).collect();
+        let lens: Vec<usize> = bounds.iter().map(|&(s, e)| e - s).collect();
+        let row_bytes = lens[last_ax] * itemsize;
+        let n_rows: usize = lens[..last_ax].iter().product();
+        let mut buf = vec![0u8; n_rows * row_bytes];
 
-            if ndim == 1 {
-                let off = starts[0] * itemsize;
-                buf.copy_from_slice(&src[off..off + row_bytes]);
-                return (starts, buf);
+        if ndim == 1 {
+            let off = starts[0] * itemsize;
+            buf.copy_from_slice(&src[off..off + row_bytes]);
+            return (starts, buf);
+        }
+
+        let mut idx = vec![0usize; last_ax];
+        for r in 0..n_rows {
+            let mut src_off = starts[last_ax] * itemsize;
+            for ax in 0..last_ax {
+                src_off += (starts[ax] + idx[ax]) * src_strides[ax];
             }
+            let dst_off = r * row_bytes;
+            buf[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
 
-            let mut idx = vec![0usize; last_ax];
-            for r in 0..n_rows {
-                let mut src_off = starts[last_ax] * itemsize;
-                for ax in 0..last_ax {
-                    src_off += (starts[ax] + idx[ax]) * src_strides[ax];
+            for ax in (0..last_ax).rev() {
+                idx[ax] += 1;
+                if idx[ax] < lens[ax] {
+                    break;
                 }
-                let dst_off = r * row_bytes;
-                buf[dst_off..dst_off + row_bytes]
-                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
-
-                for ax in (0..last_ax).rev() {
-                    idx[ax] += 1;
-                    if idx[ax] < lens[ax] {
-                        break;
-                    }
-                    idx[ax] = 0;
-                }
+                idx[ax] = 0;
             }
-            (starts, buf)
-        })
-        .collect();
+        }
+        (starts, buf)
+    };
+    let out: Vec<(Vec<usize>, Vec<u8>)> =
+        if coords.len() > 1 && crate::streaming::should_parallelize(src.len()) {
+            coords.into_par_iter().map(pack_tile).collect()
+        } else {
+            coords.into_iter().map(pack_tile).collect()
+        };
 
     Ok(out)
 }

@@ -2662,7 +2662,7 @@ impl StreamingAccumulator for StreamingColumnTracerAccumulator {
         let per_level_input_bytes = n_inputs
             .saturating_mul(self.ncol as u64)
             .saturating_mul(self.input_itemsize as u64);
-        let threads = rayon::current_num_threads().max(1) as u64;
+        let threads = fullpos_core::active_rayon_threads().max(1) as u64;
         let tile_scratch_bytes = threads
             .saturating_mul(STREAM_TILE_COLS as u64)
             .saturating_mul(std::mem::size_of::<f64>() as u64);

@@ -182,7 +182,7 @@ fn adaptive_tile_cols(ncol: usize, work_items: usize, max_tile_cols: usize) -> u
     if !should_parallelize(work_items) {
         return max_tile_cols;
     }
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = fullpos_core::active_rayon_threads().max(1);
     if ncol >= max_tile_cols * (n_threads * 2) {
         max_tile_cols
     } else {

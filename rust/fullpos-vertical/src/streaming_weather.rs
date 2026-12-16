@@ -655,7 +655,7 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
             + self.hydro.memory_bytes()
             + self.seam.memory_bytes();
         let per_level_input_bytes = (self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+        let tile_scratch_bytes = (fullpos_core::active_rayon_threads().max(1) as u64)
             * (fullpos_core::runtime_config::stream_tile_cols() as u64)
             * 16;
         StreamingMemoryEstimate::new(
@@ -1074,7 +1074,7 @@ impl StreamingAccumulator for StreamingCloudBaseAccumulator {
             + self.seam.memory_bytes();
         let per_level_input_bytes =
             (2 * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+        let tile_scratch_bytes = (fullpos_core::active_rayon_threads().max(1) as u64)
             * (fullpos_core::runtime_config::stream_tile_cols() as u64)
             * 16;
         StreamingMemoryEstimate::new(
@@ -1548,7 +1548,7 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
                 + self.seam.memory_bytes();
         let per_level_input_bytes =
             (3 * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+        let tile_scratch_bytes = (fullpos_core::active_rayon_threads().max(1) as u64)
             * (fullpos_core::runtime_config::stream_tile_cols() as u64)
             * 16;
         StreamingMemoryEstimate::new(
@@ -2069,7 +2069,7 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
             + self.seam.memory_bytes();
         let per_level_input_bytes =
             (2 * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+        let tile_scratch_bytes = (fullpos_core::active_rayon_threads().max(1) as u64)
             * (fullpos_core::runtime_config::stream_tile_cols() as u64)
             * 16;
         StreamingMemoryEstimate::new(
@@ -2740,7 +2740,7 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
         let n_3d = 1_u64 + u64::from(self.use_wet_bulb);
         let per_level_input_bytes =
             (n_3d * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+        let tile_scratch_bytes = (fullpos_core::active_rayon_threads().max(1) as u64)
             * (fullpos_core::runtime_config::stream_tile_cols() as u64)
             * (n_3d * 8);
         StreamingMemoryEstimate::new(
@@ -3342,7 +3342,7 @@ impl StreamingAccumulator for StreamingCapeCinAccumulator {
             + self.seam.memory_bytes();
         let per_level_input_bytes =
             (2 * self.ncol as u64).saturating_mul(self.input_itemsize as u64);
-        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+        let tile_scratch_bytes = (fullpos_core::active_rayon_threads().max(1) as u64)
             * (fullpos_core::runtime_config::stream_tile_cols() as u64)
             * 16;
         StreamingMemoryEstimate::new(
@@ -4991,7 +4991,7 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
         let per_level_input_bytes = (self.ncol as u64)
             .saturating_mul(self.input_itemsize as u64)
             .saturating_mul(active_fields as u64);
-        let tile_scratch_bytes = (rayon::current_num_threads().max(1) as u64)
+        let tile_scratch_bytes = (fullpos_core::active_rayon_threads().max(1) as u64)
             * (fullpos_core::runtime_config::stream_tile_cols() as u64)
             * (8 * active_fields as u64);
         StreamingMemoryEstimate::new(

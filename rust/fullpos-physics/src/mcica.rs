@@ -10,6 +10,7 @@
 //!   `diagnose_mcica_clouds_batch_with_constants`)
 
 use fullpos_core::constants::RDAY;
+use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo::clamp_min_nan;
 use fullpos_core::thermo_constants::{
@@ -736,7 +737,8 @@ struct ColScratch {
     rlc_cf: Vec<f64>,
     rlc_cw: Vec<f64>,
     sigma: Vec<f64>,
-    zdmult: Vec<f64>,
+    i2: Vec<usize>,
+    zrind2: Vec<f64>,
     zalpha: Vec<f64>,
     zrcorr: Vec<f64>,
     zzx: Vec<f64>,
@@ -758,7 +760,8 @@ impl ColScratch {
             rlc_cf: vec![0.0; nlev],
             rlc_cw: vec![0.0; nlev],
             sigma: vec![0.0; nlev],
-            zdmult: vec![1.0; nlev],
+            i2: vec![0; nlev],
+            zrind2: vec![0.0; nlev],
             zalpha: vec![0.0; nlev],
             zrcorr: vec![0.0; nlev],
             zzx: vec![0.0; nlev],
@@ -777,7 +780,6 @@ struct McicaColParams<'a> {
     nx_loc: usize,
     ldpph: bool,
     ldmaxran: bool,
-    divide_by_zdmult: bool,
     iday: i32,
     itim: i32,
     c: &'a McicaConstants,
@@ -808,6 +810,119 @@ fn fill_column_nan<T: FullposFloat>(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat>(
+    j: usize,
+    nlev: usize,
+    ncol: usize,
+    nx_loc: usize,
+    i_top: usize,
+    i_base: usize,
+    rng: &mut EcRandomStream,
+    scratch: &mut ColScratch,
+    xcw: Option<&McicaXcwTable>,
+    p_liq: ColTilePtr<T>,
+    p_ice: ColTilePtr<T>,
+    p_snw: ColTilePtr<T>,
+) -> i32 {
+    let mut i_loc: i32 = 1;
+    let sub_stride = nlev * ncol;
+    let mut sub_base = j;
+    let (tbl_data, tbl_nmci2, max_ind1_f) = if !LDPPH {
+        let tbl = xcw.expect("xcw validated when ldpph is false");
+        (tbl.data.as_slice(), tbl.nmci2, (tbl.nmci1 - 1) as f64)
+    } else {
+        (&[][..], 0, 0.0)
+    };
+
+    for _ii in 0..nx_loc {
+        rng.uniform_distribution(&mut scratch.zzx[..nlev]);
+        rng.uniform_distribution(&mut scratch.zzy[..nlev]);
+        rng.uniform_distribution(&mut scratch.zzx1[..nlev]);
+        rng.uniform_distribution(&mut scratch.zzy1[..nlev]);
+        rng.uniform_distribution(&mut scratch.zzx2[..nlev]);
+        rng.uniform_distribution(&mut scratch.zzy2[..nlev]);
+
+        let mut zx = 0.0_f64;
+        let mut zy = 0.0_f64;
+        let mut ll_cld = false;
+
+        for k in i_top..=i_base {
+            if k == i_top {
+                zx = scratch.zzx[k];
+                zy = scratch.zzy[k];
+            }
+            let zx1 = scratch.zzx1[k];
+            let zy1 = scratch.zzy1[k];
+            let zx2 = scratch.zzx2[k];
+            let zy2 = scratch.zzy2[k];
+
+            // Safe guard at k == 0 when i_top == 0: no upper layer k - 1 exists above model top.
+            if k > 0 {
+                if LDMAXRAN {
+                    let cf_above = scratch.cf[k - 1];
+                    if zx < 1.0 - cf_above {
+                        zx = zx1 * (1.0 - cf_above);
+                        zy = zy1;
+                    }
+                } else {
+                    if zx1 > scratch.zalpha[k - 1] {
+                        zx = zx2;
+                    }
+                    if zy1 > scratch.zrcorr[k - 1] {
+                        zy = zy2;
+                    }
+                }
+            }
+
+            let cf_k = scratch.cf[k];
+            if zx > 1.0 - cf_k {
+                let zcw = if LDPPH {
+                    1.0
+                } else {
+                    let zrind1_raw = zy * max_ind1_f + 1.0;
+                    let ind1 = clamp_nan(zrind1_raw.trunc(), 1.0, max_ind1_f) as usize;
+                    let zrind1 = zrind1_raw - (ind1 as f64);
+
+                    let i1 = ind1 - 1;
+                    let i2 = scratch.i2[k];
+                    let zrind2 = scratch.zrind2[k];
+                    let row0 = i1 * tbl_nmci2 + i2;
+                    let row1 = row0 + tbl_nmci2;
+                    let w00 = tbl_data[row0];
+                    let w01 = tbl_data[row0 + 1];
+                    let w10 = tbl_data[row1];
+                    let w11 = tbl_data[row1 + 1];
+
+                    (1.0 - zrind1) * (1.0 - zrind2) * w00
+                        + (1.0 - zrind1) * zrind2 * w01
+                        + zrind1 * (1.0 - zrind2) * w10
+                        + zrind1 * zrind2 * w11
+                };
+
+                let liq_val = zcw * scratch.qlw[k];
+                let ice_val = zcw * scratch.qiw[k];
+                let snw_val = zcw * scratch.qsw[k];
+
+                let idx = sub_base + k * ncol;
+                unsafe {
+                    p_liq.write(idx, T::from_f64(liq_val));
+                    p_ice.write(idx, T::from_f64(ice_val));
+                    p_snw.write(idx, T::from_f64(snw_val));
+                }
+                ll_cld = true;
+            }
+        }
+
+        if ll_cld {
+            i_loc += 1;
+        }
+        sub_base += sub_stride;
+    }
+
+    i_loc - 1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -857,20 +972,31 @@ fn mcica_column_core<T: FullposFloat>(
         return;
     };
 
-    scratch.zalpha.fill(0.0);
-    scratch.zrcorr.fill(0.0);
-    for k in i_top..i_base {
-        if scratch.rlc_cf[k] > 0.0 {
-            let ztmp1 = scratch.zm[k] / scratch.rlc_cf[k];
-            scratch.zalpha[k] = (-ztmp1).exp();
-        } else {
-            scratch.zalpha[k] = 0.0;
+    if !params.ldmaxran {
+        scratch.zalpha[..nlev].fill(0.0);
+        scratch.zrcorr[..nlev].fill(0.0);
+        for k in i_top..i_base {
+            scratch.zalpha[k] = if scratch.rlc_cf[k] > 0.0 {
+                fast_exp_f64(-(scratch.zm[k] / scratch.rlc_cf[k]))
+            } else {
+                0.0
+            };
+            scratch.zrcorr[k] = if scratch.rlc_cw[k] > 0.0 {
+                fast_exp_f64(-(scratch.zm[k] / scratch.rlc_cw[k]))
+            } else {
+                0.0
+            };
         }
-        if scratch.rlc_cw[k] > 0.0 {
-            let ztmp2 = scratch.zm[k] / scratch.rlc_cw[k];
-            scratch.zrcorr[k] = (-ztmp2).exp();
-        } else {
-            scratch.zrcorr[k] = 0.0;
+    }
+
+    if !params.ldpph {
+        let tbl = params.xcw.expect("xcw validated when ldpph is false");
+        let max_ind2_f = (tbl.nmci2 - 1) as f64;
+        for k in i_top..=i_base {
+            let zrind2_raw = c.sigma_scale * scratch.sigma[k] - c.sigma_offset;
+            let ind2 = clamp_nan(zrind2_raw.trunc(), 1.0, max_ind2_f) as usize;
+            scratch.i2[k] = ind2 - 1;
+            scratch.zrind2[k] = zrind2_raw - (ind2 as f64);
         }
     }
 
@@ -886,103 +1012,27 @@ fn mcica_column_core<T: FullposFloat>(
     };
     let mut rng = EcRandomStream::new(seed);
 
-    let mut i_loc: i32 = 1;
-    let xcw = params.xcw;
-    for ii in 0..nx_loc {
-        rng.uniform_distribution(&mut scratch.zzx[..nlev]);
-        rng.uniform_distribution(&mut scratch.zzy[..nlev]);
-        rng.uniform_distribution(&mut scratch.zzx1[..nlev]);
-        rng.uniform_distribution(&mut scratch.zzy1[..nlev]);
-        rng.uniform_distribution(&mut scratch.zzx2[..nlev]);
-        rng.uniform_distribution(&mut scratch.zzy2[..nlev]);
-
-        let mut zx = 0.0_f64;
-        let mut zy = 0.0_f64;
-        let mut ll_cld = false;
-        let sub_base = ii * nlev * ncol + j;
-
-        for k in i_top..=i_base {
-            if k == i_top {
-                zx = scratch.zzx[k];
-                zy = scratch.zzy[k];
-            }
-            let zx1 = scratch.zzx1[k];
-            let zy1 = scratch.zzy1[k];
-            let zx2 = scratch.zzx2[k];
-            let zy2 = scratch.zzy2[k];
-
-            // Safe guard at k == 0 when i_top == 0: no upper layer k - 1 exists above model top.
-            if k > 0 {
-                if params.ldmaxran {
-                    let cf_above = scratch.cf[k - 1];
-                    if zx < 1.0 - cf_above {
-                        zx = zx1 * (1.0 - cf_above);
-                        zy = zy1;
-                    }
-                } else {
-                    if zx1 > scratch.zalpha[k - 1] {
-                        zx = zx2;
-                    }
-                    if zy1 > scratch.zrcorr[k - 1] {
-                        zy = zy2;
-                    }
-                }
-            }
-
-            let cf_k = scratch.cf[k];
-            if zx > 1.0 - cf_k {
-                let zcw = if params.ldpph {
-                    1.0
-                } else {
-                    let tbl = xcw.expect("xcw validated when ldpph is false");
-                    let zrind1_raw = zy * ((tbl.nmci1 - 1) as f64) + 1.0;
-                    let ind1 = clamp_nan(zrind1_raw.trunc(), 1.0, (tbl.nmci1 - 1) as f64) as usize;
-                    let zrind1 = zrind1_raw - (ind1 as f64);
-
-                    let zrind2_raw = c.sigma_scale * scratch.sigma[k] - c.sigma_offset;
-                    let ind2 = clamp_nan(zrind2_raw.trunc(), 1.0, (tbl.nmci2 - 1) as f64) as usize;
-                    let zrind2 = zrind2_raw - (ind2 as f64);
-
-                    let i1 = ind1 - 1;
-                    let i2 = ind2 - 1;
-                    let w00 = tbl.data[i1 * tbl.nmci2 + i2];
-                    let w01 = tbl.data[i1 * tbl.nmci2 + (i2 + 1)];
-                    let w10 = tbl.data[(i1 + 1) * tbl.nmci2 + i2];
-                    let w11 = tbl.data[(i1 + 1) * tbl.nmci2 + (i2 + 1)];
-
-                    (1.0 - zrind1) * (1.0 - zrind2) * w00
-                        + (1.0 - zrind1) * zrind2 * w01
-                        + zrind1 * (1.0 - zrind2) * w10
-                        + zrind1 * zrind2 * w11
-                };
-
-                let mut liq_val = zcw * scratch.qlw[k];
-                let mut ice_val = zcw * scratch.qiw[k];
-                let mut snw_val = zcw * scratch.qsw[k];
-                if params.divide_by_zdmult && cf_k > c.cut {
-                    let dm = scratch.zdmult[k];
-                    liq_val /= dm;
-                    ice_val /= dm;
-                    snw_val /= dm;
-                }
-
-                let idx = sub_base + k * ncol;
-                unsafe {
-                    p_liq.write(idx, T::from_f64(liq_val));
-                    p_ice.write(idx, T::from_f64(ice_val));
-                    p_snw.write(idx, T::from_f64(snw_val));
-                }
-                ll_cld = true;
-            }
-        }
-
-        if ll_cld {
-            i_loc += 1;
-        }
-    }
+    let kncldy_val = match (params.ldmaxran, params.ldpph) {
+        (true, true) => run_mcica_subcolumns::<true, true, T>(
+            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, params.xcw, p_liq, p_ice,
+            p_snw,
+        ),
+        (true, false) => run_mcica_subcolumns::<true, false, T>(
+            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, params.xcw, p_liq, p_ice,
+            p_snw,
+        ),
+        (false, true) => run_mcica_subcolumns::<false, true, T>(
+            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, params.xcw, p_liq, p_ice,
+            p_snw,
+        ),
+        (false, false) => run_mcica_subcolumns::<false, false, T>(
+            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, params.xcw, p_liq, p_ice,
+            p_snw,
+        ),
+    };
 
     unsafe {
-        p_kncldy.write(j, i_loc - 1);
+        p_kncldy.write(j, kncldy_val);
     }
 }
 
@@ -1126,14 +1176,12 @@ fn run_mcica_tiled<T: FullposFloat>(
 
     let iday = c.nindat % 100;
     let itim = ((c.nstep as f64) * c.tstep / 60.0).round() as i32;
-    let divide_by_zdmult = matches!(mode, McicaInputMode::Clouds { .. });
     let params = McicaColParams {
         nlev,
         ncol,
         nx_loc,
         ldpph,
         ldmaxran,
-        divide_by_zdmult,
         iday,
         itim,
         c: &c,
@@ -1187,7 +1235,6 @@ fn run_mcica_tiled<T: FullposFloat>(
                         scratch.qlw[k] = ql_k;
                         scratch.qiw[k] = qi_k;
                         scratch.qsw[k] = qs_k;
-                        scratch.zdmult[k] = 1.0;
                         if !zf_k.is_finite()
                             || !ql_k.is_finite()
                             || !qi_k.is_finite()
@@ -1228,7 +1275,7 @@ fn run_mcica_tiled<T: FullposFloat>(
                             let t_next = pt[idx_next].to_f64();
                             let p_next = pap[idx_next].to_f64();
                             let zplay = p_next / p_k;
-                            let zm_k = zrog * 0.5 * (t_k + t_next) * zplay.ln() * c.m2km;
+                            let zm_k = zrog * 0.5 * (t_k + t_next) * fast_ln_f64(zplay) * c.m2km;
                             scratch.zm[k] = zm_k;
                             if !zm_k.is_finite() {
                                 has_nonfinite = true;
@@ -1239,15 +1286,13 @@ fn run_mcica_tiled<T: FullposFloat>(
 
                         if scratch.cf[k] > c.cut {
                             let zrho = 1000.0 * p_k / (rd * t_k);
-                            scratch.zdmult[k] = zrho;
-                            scratch.qlw[k] = l_k * zrho;
-                            scratch.qiw[k] = i_k * zrho;
-                            scratch.qsw[k] = s_k * zrho;
+                            scratch.qlw[k] = l_k;
+                            scratch.qiw[k] = i_k;
+                            scratch.qsw[k] = s_k;
                             if !zrho.is_finite() || zrho <= 0.0 {
                                 has_nonfinite = true;
                             }
                         } else {
-                            scratch.zdmult[k] = 0.0;
                             scratch.qlw[k] = 0.0;
                             scratch.qiw[k] = 0.0;
                             scratch.qsw[k] = 0.0;

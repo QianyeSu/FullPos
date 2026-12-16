@@ -3832,7 +3832,7 @@ pub(crate) fn allow_outer_batch_parallel(
     if nfields <= 1 || !should_parallelize(out_len) {
         return false;
     }
-    let n_threads = rayon::current_num_threads();
+    let n_threads = fullpos_core::active_rayon_threads();
     nfields >= n_threads
         && n_src < LARGE_SRC_COEFFS_THRESHOLD
         && n_threads.saturating_mul(per_worker_bytes) <= MAX_COEFFS_SCRATCH_BYTES

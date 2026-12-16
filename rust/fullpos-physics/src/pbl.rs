@@ -753,7 +753,7 @@ impl BottomUpTracker {
             .saturating_mul(n_input_arrays)
             .saturating_mul(item_bytes);
         let tile_scratch_bytes =
-            (rayon::current_num_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 32;
+            (fullpos_core::active_rayon_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 32;
         StreamingMemoryEstimate::new(
             self.ncol,
             self.nlev,

@@ -315,13 +315,13 @@ pub(crate) struct PyGravityWaveConstants {
     pub(crate) inner: RustGravityWaveConstants,
 }
 
-macro_rules! impl_gwd_getters {
+macro_rules! impl_gwd_constants {
     (
+        all: [$($all:ident),+ $(,)?],
         f64s: [$($f:ident),+ $(,)?],
         usizes: [$($u:ident),+ $(,)?],
         i32s: [$($i:ident),+ $(,)?],
-        bools: [$($b:ident),+ $(,)?],
-        methods => { $($methods:tt)* }
+        bools: [$($b:ident),+ $(,)?]
     ) => {
         #[pymethods]
         impl PyGravityWaveConstants {
@@ -329,12 +329,91 @@ macro_rules! impl_gwd_getters {
             $(#[getter] fn $u(&self) -> usize { self.inner.$u })+
             $(#[getter] fn $i(&self) -> i32 { self.inner.$i })+
             $(#[getter] fn $b(&self) -> bool { self.inner.$b })+
-            $($methods)*
+
+            #[new]
+            #[pyo3(signature = (*, $($all = None),+))]
+            #[allow(clippy::too_many_arguments)]
+            fn new($($all: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+                apply_gwd_kwargs(RustGravityWaveConstants::default(), &[$($all),+])
+            }
+
+            #[classmethod]
+            fn from_mapping(
+                cls: &Bound<'_, pyo3::types::PyType>,
+                mapping: &Bound<'_, PyAny>,
+            ) -> PyResult<Self> {
+                Ok(Self {
+                    inner: parse_gwd_constants_mapping(cls.py(), mapping)?,
+                })
+            }
+
+            #[getter]
+            fn is_default(&self) -> bool {
+                self.inner.is_default()
+            }
+
+            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                gwd_fields_to_dict(py, &self.inner, false)
+            }
+
+            fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                gwd_fields_to_dict(py, &self.inner, true)
+            }
+
+            #[pyo3(signature = (*, $($all = None),+))]
+            #[allow(clippy::too_many_arguments)]
+            fn replace(&self, $($all: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+                apply_gwd_kwargs(self.inner, &[$($all),+])
+            }
+
+            fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+                if self.inner.is_default() {
+                    return Ok("GravityWaveConstants()".to_string());
+                }
+                let ov = gwd_fields_to_dict(py, &self.inner, true)?;
+                let mut parts = Vec::with_capacity(ov.len());
+                for (k, v) in ov.iter() {
+                    let ks: String = k.extract()?;
+                    let vs: String = v.repr()?.extract()?;
+                    parts.push(format!("{ks}={vs}"));
+                }
+                Ok(format!("GravityWaveConstants({})", parts.join(", ")))
+            }
+
+            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+                let py = other.py();
+                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
+                    Ok((self.inner == rhs.inner)
+                        .into_pyobject(py)?
+                        .to_owned()
+                        .into_any()
+                        .unbind())
+                } else {
+                    Ok(py.NotImplemented())
+                }
+            }
+
+            fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+                let py = slf.py();
+                let from_mapping = slf.get_type().getattr("from_mapping")?;
+                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
+                PyTuple::new(py, [from_mapping, args.into_any()])
+            }
         }
     };
 }
 
-impl_gwd_getters!(
+impl_gwd_constants!(
+    all: [
+        gkdrag, gkwake, grcrit, gfrcrit, gvsec, gssec, gtsec, grfplm, gtenlim,
+        sso_active_hstd_min_m, breaking_nu_crit, sugwd_zpr_pa, sugwd_zsigt,
+        sugwd_zplim_high_res_pa, sugwd_zplim_low_res_pa, zcimax, zcimin_operational,
+        zcimin_simplified, zgam, zdxa, zdxb, rlpdrag, gfluxlaun, gfluxlaun2,
+        gfluxlaun3, gcstar, gmstar_l1, gmstar_l2, gmstar_l3, gptwo, gtphygwwms,
+        ggaussa, ggaussb1, ggaussb2, ggaussb3, gcoeff, zlaunchp1, zlaunchp2,
+        zlaunchp3, rplrg, ndiff_strato, nlaunchlev, nslope, ngauss, lrdiff_strato,
+        ldiag_strato, lphylin, lozpr, lgacalc, lgsatl, lgindl,
+    ],
     f64s: [
         gkdrag, gkwake, grcrit, gfrcrit, gvsec, gssec, gtsec, grfplm, gtenlim,
         sso_active_hstd_min_m, breaking_nu_crit, sugwd_zpr_pa, sugwd_zsigt,
@@ -346,199 +425,7 @@ impl_gwd_getters!(
     ],
     usizes: [ndiff_strato, nlaunchlev],
     i32s: [nslope, ngauss],
-    bools: [lrdiff_strato, ldiag_strato, lphylin, lozpr, lgacalc, lgsatl, lgindl],
-    methods => {
-        #[new]
-        #[pyo3(signature = (
-            *,
-            gkdrag=None, gkwake=None, grcrit=None, gfrcrit=None, gvsec=None, gssec=None,
-            gtsec=None, grfplm=None, gtenlim=None, sso_active_hstd_min_m=None,
-            breaking_nu_crit=None, sugwd_zpr_pa=None, sugwd_zsigt=None,
-            sugwd_zplim_high_res_pa=None, sugwd_zplim_low_res_pa=None, zcimax=None,
-            zcimin_operational=None, zcimin_simplified=None, zgam=None, zdxa=None, zdxb=None,
-            rlpdrag=None, gfluxlaun=None,
-            gfluxlaun2=None, gfluxlaun3=None, gcstar=None, gmstar_l1=None, gmstar_l2=None,
-            gmstar_l3=None, gptwo=None, gtphygwwms=None, ggaussa=None, ggaussb1=None,
-            ggaussb2=None, ggaussb3=None, gcoeff=None, zlaunchp1=None, zlaunchp2=None,
-            zlaunchp3=None, rplrg=None, ndiff_strato=None, nlaunchlev=None, nslope=None,
-            ngauss=None, lrdiff_strato=None, ldiag_strato=None, lphylin=None, lozpr=None,
-            lgacalc=None, lgsatl=None, lgindl=None
-        ))]
-        #[allow(clippy::too_many_arguments)]
-        fn new(
-            gkdrag: Option<&Bound<'_, PyAny>>, gkwake: Option<&Bound<'_, PyAny>>,
-            grcrit: Option<&Bound<'_, PyAny>>, gfrcrit: Option<&Bound<'_, PyAny>>,
-            gvsec: Option<&Bound<'_, PyAny>>, gssec: Option<&Bound<'_, PyAny>>,
-            gtsec: Option<&Bound<'_, PyAny>>, grfplm: Option<&Bound<'_, PyAny>>,
-            gtenlim: Option<&Bound<'_, PyAny>>,
-            sso_active_hstd_min_m: Option<&Bound<'_, PyAny>>,
-            breaking_nu_crit: Option<&Bound<'_, PyAny>>,
-            sugwd_zpr_pa: Option<&Bound<'_, PyAny>>,
-            sugwd_zsigt: Option<&Bound<'_, PyAny>>,
-            sugwd_zplim_high_res_pa: Option<&Bound<'_, PyAny>>,
-            sugwd_zplim_low_res_pa: Option<&Bound<'_, PyAny>>,
-            zcimax: Option<&Bound<'_, PyAny>>,
-            zcimin_operational: Option<&Bound<'_, PyAny>>,
-            zcimin_simplified: Option<&Bound<'_, PyAny>>,
-            zgam: Option<&Bound<'_, PyAny>>,
-            zdxa: Option<&Bound<'_, PyAny>>,
-            zdxb: Option<&Bound<'_, PyAny>>,
-            rlpdrag: Option<&Bound<'_, PyAny>>,
-            gfluxlaun: Option<&Bound<'_, PyAny>>, gfluxlaun2: Option<&Bound<'_, PyAny>>,
-            gfluxlaun3: Option<&Bound<'_, PyAny>>, gcstar: Option<&Bound<'_, PyAny>>,
-            gmstar_l1: Option<&Bound<'_, PyAny>>, gmstar_l2: Option<&Bound<'_, PyAny>>,
-            gmstar_l3: Option<&Bound<'_, PyAny>>, gptwo: Option<&Bound<'_, PyAny>>,
-            gtphygwwms: Option<&Bound<'_, PyAny>>, ggaussa: Option<&Bound<'_, PyAny>>,
-            ggaussb1: Option<&Bound<'_, PyAny>>, ggaussb2: Option<&Bound<'_, PyAny>>,
-            ggaussb3: Option<&Bound<'_, PyAny>>, gcoeff: Option<&Bound<'_, PyAny>>,
-            zlaunchp1: Option<&Bound<'_, PyAny>>, zlaunchp2: Option<&Bound<'_, PyAny>>,
-            zlaunchp3: Option<&Bound<'_, PyAny>>, rplrg: Option<&Bound<'_, PyAny>>,
-            ndiff_strato: Option<&Bound<'_, PyAny>>, nlaunchlev: Option<&Bound<'_, PyAny>>,
-            nslope: Option<&Bound<'_, PyAny>>, ngauss: Option<&Bound<'_, PyAny>>,
-            lrdiff_strato: Option<&Bound<'_, PyAny>>, ldiag_strato: Option<&Bound<'_, PyAny>>,
-            lphylin: Option<&Bound<'_, PyAny>>, lozpr: Option<&Bound<'_, PyAny>>,
-            lgacalc: Option<&Bound<'_, PyAny>>, lgsatl: Option<&Bound<'_, PyAny>>,
-            lgindl: Option<&Bound<'_, PyAny>>,
-        ) -> PyResult<Self> {
-            apply_gwd_kwargs(
-                RustGravityWaveConstants::default(),
-                &[
-                    gkdrag, gkwake, grcrit, gfrcrit, gvsec, gssec, gtsec, grfplm, gtenlim,
-                    sso_active_hstd_min_m, breaking_nu_crit, sugwd_zpr_pa, sugwd_zsigt,
-                    sugwd_zplim_high_res_pa, sugwd_zplim_low_res_pa, zcimax, zcimin_operational,
-                    zcimin_simplified, zgam, zdxa, zdxb, rlpdrag, gfluxlaun, gfluxlaun2,
-                    gfluxlaun3, gcstar, gmstar_l1, gmstar_l2, gmstar_l3, gptwo, gtphygwwms,
-                    ggaussa, ggaussb1, ggaussb2, ggaussb3, gcoeff, zlaunchp1, zlaunchp2,
-                    zlaunchp3, rplrg, ndiff_strato, nlaunchlev, nslope, ngauss, lrdiff_strato,
-                    ldiag_strato, lphylin, lozpr, lgacalc, lgsatl, lgindl,
-                ],
-            )
-        }
-
-        #[classmethod]
-        fn from_mapping(
-            cls: &Bound<'_, pyo3::types::PyType>,
-            mapping: &Bound<'_, PyAny>,
-        ) -> PyResult<Self> {
-            Ok(Self {
-                inner: parse_gwd_constants_mapping(cls.py(), mapping)?,
-            })
-        }
-
-        #[getter]
-        fn is_default(&self) -> bool {
-            self.inner.is_default()
-        }
-
-        fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-            gwd_fields_to_dict(py, &self.inner, false)
-        }
-
-        fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-            gwd_fields_to_dict(py, &self.inner, true)
-        }
-
-        #[pyo3(signature = (
-            *,
-            gkdrag=None, gkwake=None, grcrit=None, gfrcrit=None, gvsec=None, gssec=None,
-            gtsec=None, grfplm=None, gtenlim=None, sso_active_hstd_min_m=None,
-            breaking_nu_crit=None, sugwd_zpr_pa=None, sugwd_zsigt=None,
-            sugwd_zplim_high_res_pa=None, sugwd_zplim_low_res_pa=None, zcimax=None,
-            zcimin_operational=None, zcimin_simplified=None, zgam=None, zdxa=None, zdxb=None,
-            rlpdrag=None, gfluxlaun=None,
-            gfluxlaun2=None, gfluxlaun3=None, gcstar=None, gmstar_l1=None, gmstar_l2=None,
-            gmstar_l3=None, gptwo=None, gtphygwwms=None, ggaussa=None, ggaussb1=None,
-            ggaussb2=None, ggaussb3=None, gcoeff=None, zlaunchp1=None, zlaunchp2=None,
-            zlaunchp3=None, rplrg=None, ndiff_strato=None, nlaunchlev=None, nslope=None,
-            ngauss=None, lrdiff_strato=None, ldiag_strato=None, lphylin=None, lozpr=None,
-            lgacalc=None, lgsatl=None, lgindl=None
-        ))]
-        #[allow(clippy::too_many_arguments)]
-        fn replace(
-            &self,
-            gkdrag: Option<&Bound<'_, PyAny>>, gkwake: Option<&Bound<'_, PyAny>>,
-            grcrit: Option<&Bound<'_, PyAny>>, gfrcrit: Option<&Bound<'_, PyAny>>,
-            gvsec: Option<&Bound<'_, PyAny>>, gssec: Option<&Bound<'_, PyAny>>,
-            gtsec: Option<&Bound<'_, PyAny>>, grfplm: Option<&Bound<'_, PyAny>>,
-            gtenlim: Option<&Bound<'_, PyAny>>,
-            sso_active_hstd_min_m: Option<&Bound<'_, PyAny>>,
-            breaking_nu_crit: Option<&Bound<'_, PyAny>>,
-            sugwd_zpr_pa: Option<&Bound<'_, PyAny>>,
-            sugwd_zsigt: Option<&Bound<'_, PyAny>>,
-            sugwd_zplim_high_res_pa: Option<&Bound<'_, PyAny>>,
-            sugwd_zplim_low_res_pa: Option<&Bound<'_, PyAny>>,
-            zcimax: Option<&Bound<'_, PyAny>>,
-            zcimin_operational: Option<&Bound<'_, PyAny>>,
-            zcimin_simplified: Option<&Bound<'_, PyAny>>,
-            zgam: Option<&Bound<'_, PyAny>>,
-            zdxa: Option<&Bound<'_, PyAny>>,
-            zdxb: Option<&Bound<'_, PyAny>>,
-            rlpdrag: Option<&Bound<'_, PyAny>>,
-            gfluxlaun: Option<&Bound<'_, PyAny>>, gfluxlaun2: Option<&Bound<'_, PyAny>>,
-            gfluxlaun3: Option<&Bound<'_, PyAny>>, gcstar: Option<&Bound<'_, PyAny>>,
-            gmstar_l1: Option<&Bound<'_, PyAny>>, gmstar_l2: Option<&Bound<'_, PyAny>>,
-            gmstar_l3: Option<&Bound<'_, PyAny>>, gptwo: Option<&Bound<'_, PyAny>>,
-            gtphygwwms: Option<&Bound<'_, PyAny>>, ggaussa: Option<&Bound<'_, PyAny>>,
-            ggaussb1: Option<&Bound<'_, PyAny>>, ggaussb2: Option<&Bound<'_, PyAny>>,
-            ggaussb3: Option<&Bound<'_, PyAny>>, gcoeff: Option<&Bound<'_, PyAny>>,
-            zlaunchp1: Option<&Bound<'_, PyAny>>, zlaunchp2: Option<&Bound<'_, PyAny>>,
-            zlaunchp3: Option<&Bound<'_, PyAny>>, rplrg: Option<&Bound<'_, PyAny>>,
-            ndiff_strato: Option<&Bound<'_, PyAny>>, nlaunchlev: Option<&Bound<'_, PyAny>>,
-            nslope: Option<&Bound<'_, PyAny>>, ngauss: Option<&Bound<'_, PyAny>>,
-            lrdiff_strato: Option<&Bound<'_, PyAny>>, ldiag_strato: Option<&Bound<'_, PyAny>>,
-            lphylin: Option<&Bound<'_, PyAny>>, lozpr: Option<&Bound<'_, PyAny>>,
-            lgacalc: Option<&Bound<'_, PyAny>>, lgsatl: Option<&Bound<'_, PyAny>>,
-            lgindl: Option<&Bound<'_, PyAny>>,
-        ) -> PyResult<Self> {
-            apply_gwd_kwargs(
-                self.inner,
-                &[
-                    gkdrag, gkwake, grcrit, gfrcrit, gvsec, gssec, gtsec, grfplm, gtenlim,
-                    sso_active_hstd_min_m, breaking_nu_crit, sugwd_zpr_pa, sugwd_zsigt,
-                    sugwd_zplim_high_res_pa, sugwd_zplim_low_res_pa, zcimax, zcimin_operational,
-                    zcimin_simplified, zgam, zdxa, zdxb, rlpdrag, gfluxlaun, gfluxlaun2,
-                    gfluxlaun3, gcstar, gmstar_l1, gmstar_l2, gmstar_l3, gptwo, gtphygwwms,
-                    ggaussa, ggaussb1, ggaussb2, ggaussb3, gcoeff, zlaunchp1, zlaunchp2,
-                    zlaunchp3, rplrg, ndiff_strato, nlaunchlev, nslope, ngauss, lrdiff_strato,
-                    ldiag_strato, lphylin, lozpr, lgacalc, lgsatl, lgindl,
-                ],
-            )
-        }
-
-        fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-            if self.inner.is_default() {
-                return Ok("GravityWaveConstants()".to_string());
-            }
-            let ov = gwd_fields_to_dict(py, &self.inner, true)?;
-            let mut parts = Vec::with_capacity(ov.len());
-            for (k, v) in ov.iter() {
-                let ks: String = k.extract()?;
-                let vs: String = v.repr()?.extract()?;
-                parts.push(format!("{ks}={vs}"));
-            }
-            Ok(format!("GravityWaveConstants({})", parts.join(", ")))
-        }
-
-        fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-            let py = other.py();
-            if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                Ok((self.inner == rhs.inner)
-                    .into_pyobject(py)?
-                    .to_owned()
-                    .into_any()
-                    .unbind())
-            } else {
-                Ok(py.NotImplemented())
-            }
-        }
-
-        fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-            let py = slf.py();
-            let from_mapping = slf.get_type().getattr("from_mapping")?;
-            let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-            PyTuple::new(py, [from_mapping, args.into_any()])
-        }
-    }
+    bools: [lrdiff_strato, ldiag_strato, lphylin, lozpr, lgacalc, lgsatl, lgindl]
 );
 
 /// Diagnostic configuration for subgrid gravity-wave stress and breaking.

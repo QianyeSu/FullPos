@@ -2428,7 +2428,7 @@ pub fn lam_spectral_norms<T: FullposFloat>(
 
     let use_par = nfields > 1
         && nfields.saturating_mul(nspec2) >= PAR_WORK_THRESHOLD
-        && rayon::current_num_threads() > 1;
+        && fullpos_core::active_rayon_threads() > 1;
     let per_field = nspec2.max(1).saturating_mul(core::mem::size_of::<f64>());
     let max_by_mem =
         (fullpos_core::runtime_config::fourier_scratch_bytes() / per_field.max(1)).max(1);

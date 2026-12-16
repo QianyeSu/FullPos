@@ -9,9 +9,10 @@
 //! - `extern/fullpos/upstream/arpifs/interpol/fpnear.F90`
 //! - `legacy/src/_fpint_wrappers.F90`
 
-use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::plan::should_parallelize;
 use crate::suhow::fpnear_spiral_coords;
 
 /// Inputs for the low-level OpenIFS `FPINT4` 4-point bilinear interpolation kernel.
@@ -378,10 +379,7 @@ pub fn fpint4_kernel<T: FullposFloat>(inputs: &Fpint4Inputs<'_, T>) -> Result<Ve
         Ok(())
     };
 
-    if kfields > 1
-        && kfproma.saturating_mul(kfields) >= PAR_WORK_THRESHOLD
-        && rayon::current_num_threads() > 1
-    {
+    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
         prow.par_chunks_mut(kfproma)
             .enumerate()
             .try_for_each(|(jf, col)| run_field(jf, col))?;
@@ -618,10 +616,7 @@ pub fn fpint12_kernel<T: FullposFloat>(inputs: &Fpint12Inputs<'_, T>) -> Result<
         Ok(())
     };
 
-    if kfields > 1
-        && kfproma.saturating_mul(kfields) >= PAR_WORK_THRESHOLD
-        && rayon::current_num_threads() > 1
-    {
+    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
         prow.par_chunks_mut(kfproma)
             .enumerate()
             .try_for_each(|(jf, col)| run_field(jf, col))?;
@@ -731,10 +726,7 @@ pub fn fpint4x_kernel<T: FullposFloat>(inputs: &Fpint4xInputs<'_, T>) -> Result<
         Ok(())
     };
 
-    if kfields > 1
-        && kfproma.saturating_mul(kfields) >= PAR_WORK_THRESHOLD
-        && rayon::current_num_threads() > 1
-    {
+    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
         prow.par_chunks_mut(kfproma)
             .enumerate()
             .try_for_each(|(jf, col)| run_field(jf, col))?;
@@ -835,10 +827,7 @@ pub fn fpavg_kernel<T: FullposFloat>(inputs: &HaloKernelInputs<'_, T>) -> Result
         Ok(())
     };
 
-    if kfields > 1
-        && kfproma.saturating_mul(kfields) >= PAR_WORK_THRESHOLD
-        && rayon::current_num_threads() > 1
-    {
+    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
         prow.par_chunks_mut(kfproma)
             .enumerate()
             .try_for_each(|(jf, col)| run_field(jf, col))?;
@@ -902,10 +891,7 @@ pub fn fpnear_kernel<T: FullposFloat>(inputs: &HaloKernelInputs<'_, T>) -> Resul
         Ok(())
     };
 
-    if kfields > 1
-        && kfproma.saturating_mul(kfields) >= PAR_WORK_THRESHOLD
-        && rayon::current_num_threads() > 1
-    {
+    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
         prow.par_chunks_mut(kfproma)
             .enumerate()
             .try_for_each(|(jf, col)| run_field(jf, col))?;

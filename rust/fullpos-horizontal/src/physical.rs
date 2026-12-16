@@ -2070,7 +2070,7 @@ pub fn modify_precipitation_field_batch<T: FullposFloat>(
     if grid.npoints == 0 {
         return Ok(out);
     }
-    let n_threads = rayon::current_num_threads();
+    let n_threads = fullpos_core::active_rayon_threads();
     if nfields > 1 && should_parallelize(expected) {
         let par_rows = nfields < n_threads;
         out.par_chunks_exact_mut(grid.npoints)

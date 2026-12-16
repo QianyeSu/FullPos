@@ -2360,7 +2360,7 @@ fn build_out_jobs<'a>(
     nfields: usize,
     stride: usize,
 ) -> Vec<(usize, usize, FloatSliceOut<'a>)> {
-    let n_jobs = (rayon::current_num_threads() * 8).clamp(1, nfields);
+    let n_jobs = (fullpos_core::active_rayon_threads() * 8).clamp(1, nfields);
     let base = nfields / n_jobs;
     let rem = nfields % n_jobs;
     let mut jobs = Vec::with_capacity(n_jobs);
@@ -2382,7 +2382,7 @@ fn build_mw_jobs<'a>(
     nfields: usize,
     stride: usize,
 ) -> Vec<(usize, usize, FloatSliceOut<'a>, Option<FloatSliceOut<'a>>)> {
-    let n_jobs = (rayon::current_num_threads() * 8).clamp(1, nfields);
+    let n_jobs = (fullpos_core::active_rayon_threads() * 8).clamp(1, nfields);
     let base = nfields / n_jobs;
     let rem = nfields % n_jobs;
     let mut jobs = Vec::with_capacity(n_jobs);
@@ -3729,7 +3729,7 @@ fn apply_caas_filter_impl(
         }
     };
 
-    let n_threads = rayon::current_num_threads();
+    let n_threads = fullpos_core::active_rayon_threads();
     if nfields > 1 && should_parallelize(expected) && nfields >= n_threads {
         let mut jobs = build_out_jobs(out.as_out_mut(), nfields, n_pts);
         jobs.par_iter_mut().for_each_init(

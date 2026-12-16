@@ -9,8 +9,10 @@
 
 use core::f64::consts::{FRAC_PI_2, PI};
 
-use fullpos_core::{runtime_config, FullposError, GaussianGridSpec, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{runtime_config, FullposError, GaussianGridSpec, Result};
 use rayon::prelude::*;
+
+use crate::plan::should_parallelize;
 
 /// Two times pi (`ZDEPI = 2.0_JPRB * PI` in OpenIFS `SUHOW1`/`SUHOX1`).
 const TWO_PI: f64 = 2.0 * PI;
@@ -1086,7 +1088,7 @@ pub fn suhow1_for_grid(
     let mut weights = vec![0.0_f64; n_targets * kbinl];
     let kbox = vec![1_i32; n_targets];
 
-    let use_par = n_targets >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1;
+    let use_par = should_parallelize(n_targets);
     if kbinl == 4 {
         if use_par {
             kl0.par_chunks_mut(4)
@@ -1447,7 +1449,7 @@ pub fn suhox1_for_grid(
         }
     };
 
-    if n_targets >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1 {
+    if should_parallelize(n_targets) {
         ks0.par_chunks_mut(stencil_len)
             .zip(near_order.par_chunks_mut(stencil_len))
             .enumerate()

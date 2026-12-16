@@ -778,115 +778,36 @@ fn physics_diagnose_eqsam4clim<'py>(
 // 2. `AER_EQSAM4CLIM_IFS`
 // ---------------------------------------------------------------------------
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn run_eqsam4clim_ifs_typed<'py, T: FfiFloat>(
-    py: Python<'py>,
-    pressure: &Bound<'py, PyAny>,
-    temperature: &Bound<'py, PyAny>,
-    rho: &Bound<'py, PyAny>,
-    dz: &Bound<'py, PyAny>,
-    dp: &Bound<'py, PyAny>,
-    rh: &Bound<'py, PyAny>,
-    so4: &Bound<'py, PyAny>,
-    no3_1: &Bound<'py, PyAny>,
-    no3_2: &Bound<'py, PyAny>,
-    nh4: &Bound<'py, PyAny>,
-    nh3: &Bound<'py, PyAny>,
-    hno3: &Bound<'py, PyAny>,
-    dust1: Option<&Bound<'py, PyAny>>,
-    dust2: Option<&Bound<'py, PyAny>>,
-    dust3: Option<&Bound<'py, PyAny>>,
-    om1: Option<&Bound<'py, PyAny>>,
-    om2: Option<&Bound<'py, PyAny>>,
-    bc1: Option<&Bound<'py, PyAny>>,
-    bc2: Option<&Bound<'py, PyAny>>,
-    soa1: Option<&Bound<'py, PyAny>>,
-    soa2: Option<&Bound<'py, PyAny>>,
-    ss1: Option<&Bound<'py, PyAny>>,
-    ss2: Option<&Bound<'py, PyAny>>,
-    ss3: Option<&Bound<'py, PyAny>>,
-    ql: Option<&Bound<'py, PyAny>>,
-    cloud_frac: Option<&Bound<'py, PyAny>>,
-    precip_cov: Option<&Bound<'py, PyAny>>,
-    flxr: Option<&Bound<'py, PyAny>>,
-    flxs: Option<&Bound<'py, PyAny>>,
-    flxrc: Option<&Bound<'py, PyAny>>,
-    flxsc: Option<&Bound<'py, PyAny>>,
-    aer_ph_in: Option<&Bound<'py, PyAny>>,
-    cloud_ph_in: Option<&Bound<'py, PyAny>>,
-    rain_ph_in: Option<&Bound<'py, PyAny>>,
-    k_trop: Option<&Bound<'py, PyAny>>,
-    frac_ca1: Option<&Bound<'py, PyAny>>,
-    frac_ca2: Option<&Bound<'py, PyAny>>,
+struct EqsamIfsRawInputs<'a, 'py> {
+    req: [(&'static str, &'a Bound<'py, PyAny>); 12],
+    full_opt: [(&'static str, Option<&'a Bound<'py, PyAny>>); 18],
+    half_opt: [(&'static str, Option<&'a Bound<'py, PyAny>>); 4],
+    sfc_opt: [(&'static str, Option<&'a Bound<'py, PyAny>>); 2],
+    k_trop: Option<&'a Bound<'py, PyAny>>,
     dt: f64,
     trop_offset: usize,
     ec: Option<RustEqsam4ClimConstants>,
     tc: Option<ThermodynamicConstants>,
+}
+
+#[inline(never)]
+fn run_eqsam4clim_ifs_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    inp: &EqsamIfsRawInputs<'_, 'py>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (nlev, ncol, req) = borrow_2d_cols::<T>(
-        py,
-        &[
-            ("pressure", pressure),
-            ("temperature", temperature),
-            ("rho", rho),
-            ("dz", dz),
-            ("dp", dp),
-            ("rh", rh),
-            ("so4", so4),
-            ("no3_1", no3_1),
-            ("no3_2", no3_2),
-            ("nh4", nh4),
-            ("nh3", nh3),
-            ("hno3", hno3),
-        ],
-    )?;
-    let full_opt = borrow_opt_typed::<T>(
-        py,
-        &[
-            ("dust1", dust1),
-            ("dust2", dust2),
-            ("dust3", dust3),
-            ("om1", om1),
-            ("om2", om2),
-            ("bc1", bc1),
-            ("bc2", bc2),
-            ("soa1", soa1),
-            ("soa2", soa2),
-            ("ss1", ss1),
-            ("ss2", ss2),
-            ("ss3", ss3),
-            ("ql", ql),
-            ("cloud_frac", cloud_frac),
-            ("precip_cov", precip_cov),
-            ("aer_ph_in", aer_ph_in),
-            ("cloud_ph_in", cloud_ph_in),
-            ("rain_ph_in", rain_ph_in),
-        ],
-        &[nlev, ncol],
-    )?;
-    let half_opt = borrow_opt_typed::<T>(
-        py,
-        &[
-            ("flxr", flxr),
-            ("flxs", flxs),
-            ("flxrc", flxrc),
-            ("flxsc", flxsc),
-        ],
-        &[nlev + 1, ncol],
-    )?;
-    let sfc_opt = borrow_opt_typed::<T>(
-        py,
-        &[("frac_ca1", frac_ca1), ("frac_ca2", frac_ca2)],
-        &[ncol],
-    )?;
-    let kt_opt = borrow_opt_elem_shaped::<u32>(py, k_trop, "k_trop", "uint32", &[ncol])?;
+    let (nlev, ncol, req) = borrow_2d_cols::<T>(py, &inp.req)?;
+    let full_opt = borrow_opt_typed::<T>(py, &inp.full_opt, &[nlev, ncol])?;
+    let half_opt = borrow_opt_typed::<T>(py, &inp.half_opt, &[nlev + 1, ncol])?;
+    let sfc_opt = borrow_opt_typed::<T>(py, &inp.sfc_opt, &[ncol])?;
+    let kt_opt = borrow_opt_elem_shaped::<u32>(py, inp.k_trop, "k_trop", "uint32", &[ncol])?;
 
     let r = slices_of(&req);
     let fo = opt_slices_of(&full_opt);
     let ho = opt_slices_of(&half_opt);
     let so = opt_slices_of(&sfc_opt);
     let kt_slice = kt_opt.as_ref().map(BufND::as_slice);
+    let (dt, trop_offset, tc_ref, ec_ref) =
+        (inp.dt, inp.trop_offset, inp.tc.as_ref(), inp.ec.as_ref());
 
     let b = detach_scoped(py, || {
         diagnose_eqsam4clim_ifs_batch_with_constants(
@@ -931,8 +852,8 @@ fn run_eqsam4clim_ifs_typed<'py, T: FfiFloat>(
             trop_offset,
             nlev,
             ncol,
-            tc.as_ref(),
-            ec.as_ref(),
+            tc_ref,
+            ec_ref,
         )
     })
     .map_err(error_to_py)?;
@@ -1069,54 +990,55 @@ fn physics_diagnose_eqsam4clim_ifs<'py>(
             frac_ca2,
         ],
     );
-    dispatch_f32_f64!(
-        use_f32,
-        run_eqsam4clim_ifs_typed,
-        (
-            py,
-            pressure,
-            temperature,
-            rho,
-            dz,
-            dp,
-            rh,
-            so4,
-            no3_1,
-            no3_2,
-            nh4,
-            nh3,
-            hno3,
-            dust1,
-            dust2,
-            dust3,
-            om1,
-            om2,
-            bc1,
-            bc2,
-            soa1,
-            soa2,
-            ss1,
-            ss2,
-            ss3,
-            ql,
-            cloud_frac,
-            precip_cov,
-            flxr,
-            flxs,
-            flxrc,
-            flxsc,
-            aer_ph_in,
-            cloud_ph_in,
-            rain_ph_in,
-            k_trop,
-            frac_ca1,
-            frac_ca2,
-            dt,
-            trop_offset,
-            ec,
-            tc
-        )
-    )
+    let inp = EqsamIfsRawInputs {
+        req: [
+            ("pressure", pressure),
+            ("temperature", temperature),
+            ("rho", rho),
+            ("dz", dz),
+            ("dp", dp),
+            ("rh", rh),
+            ("so4", so4),
+            ("no3_1", no3_1),
+            ("no3_2", no3_2),
+            ("nh4", nh4),
+            ("nh3", nh3),
+            ("hno3", hno3),
+        ],
+        full_opt: [
+            ("dust1", dust1),
+            ("dust2", dust2),
+            ("dust3", dust3),
+            ("om1", om1),
+            ("om2", om2),
+            ("bc1", bc1),
+            ("bc2", bc2),
+            ("soa1", soa1),
+            ("soa2", soa2),
+            ("ss1", ss1),
+            ("ss2", ss2),
+            ("ss3", ss3),
+            ("ql", ql),
+            ("cloud_frac", cloud_frac),
+            ("precip_cov", precip_cov),
+            ("aer_ph_in", aer_ph_in),
+            ("cloud_ph_in", cloud_ph_in),
+            ("rain_ph_in", rain_ph_in),
+        ],
+        half_opt: [
+            ("flxr", flxr),
+            ("flxs", flxs),
+            ("flxrc", flxrc),
+            ("flxsc", flxsc),
+        ],
+        sfc_opt: [("frac_ca1", frac_ca1), ("frac_ca2", frac_ca2)],
+        k_trop,
+        dt,
+        trop_offset,
+        ec,
+        tc,
+    };
+    dispatch_f32_f64!(use_f32, run_eqsam4clim_ifs_typed, (py, &inp))
 }
 
 // ---------------------------------------------------------------------------

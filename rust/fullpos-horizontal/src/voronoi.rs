@@ -1130,7 +1130,7 @@ impl VoronoiPlan {
         };
         let stat_kind = eff_stat.to_stat_kind();
 
-        let n_threads = rayon::current_num_threads();
+        let n_threads = fullpos_core::active_rayon_threads();
         let field_work = self.n_tgt.max(self.src_idx.len());
         let total_work = field_work.saturating_mul(nfields);
 
@@ -1221,7 +1221,7 @@ impl VoronoiPlan {
             let avg_deg = (self.src_idx.len() / self.n_tgt.max(1)).max(1);
             let min_tile = (256 / avg_deg).max(1);
             let max_tile = runtime_config::voronoi_target_tile_size();
-            let tile = (self.n_tgt / (rayon::current_num_threads() * 4).max(1))
+            let tile = (self.n_tgt / (fullpos_core::active_rayon_threads() * 4).max(1))
                 .clamp(min_tile.min(max_tile), max_tile);
             if self.n_tgt > tile {
                 out.par_chunks_mut(tile).enumerate().for_each_init(

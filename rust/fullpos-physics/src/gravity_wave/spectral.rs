@@ -10,6 +10,7 @@ use fullpos_core::constants::{
     RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA, RTSUR, RTTROP, RZABOV, RZMEPO, RZMES2, RZMESO,
     RZSTPO, RZSTR2, RZSTRA, RZTROP,
 };
+use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{FullposError, FullposFloat, Result};
@@ -125,6 +126,58 @@ impl SpectralTileScratch {
     }
 }
 
+struct IcaoTable {
+    zp: [f64; 9],
+    zrog: f64,
+    g: f64,
+}
+
+impl IcaoTable {
+    fn new<C: ThermoConstSource>(tc: C) -> Self {
+        let g = tc.g();
+        let zrog = tc.rd() / g;
+        let mut zp = [0.0_f64; 9];
+        zp[0] = tc.standard_surface_pressure();
+        for i in 0..8 {
+            let dz = ICAO_ZZ[i + 1] - ICAO_ZZ[i];
+            let dtdz = ICAO_DTDZ[i];
+            zp[i + 1] = if dtdz != 0.0 {
+                zp[i] * (1.0 + dtdz * dz / ICAO_ZT[i]).powf(-1.0 / (dtdz * zrog))
+            } else {
+                zp[i] * fast_exp_f64(-dz / (ICAO_ZT[i] * zrog))
+            };
+        }
+        Self { zp, zrog, g }
+    }
+
+    #[inline]
+    fn standard_t_phi(&self, p: f64) -> (f64, f64) {
+        for i in 0..8 {
+            if p >= self.zp[i + 1] {
+                let dtdz = ICAO_DTDZ[i];
+                let ratio = p / self.zp[i];
+                let (zstz, pstt) = if dtdz != 0.0 {
+                    let pow_val = if ratio > 0.0 && ratio.is_finite() {
+                        fast_exp_f64((-dtdz * self.zrog) * fast_ln_f64(ratio))
+                    } else {
+                        ratio.powf(-dtdz * self.zrog)
+                    };
+                    let z = ICAO_ZZ[i] + (ICAO_ZT[i] / dtdz) * (pow_val - 1.0);
+                    (z, ICAO_ZT[i] + dtdz * (z - ICAO_ZZ[i]))
+                } else {
+                    (
+                        ICAO_ZZ[i] - ICAO_ZT[i] * self.zrog * fast_ln_f64(ratio),
+                        ICAO_ZT[i],
+                    )
+                };
+                return (pstt, zstz * self.g);
+            }
+        }
+        let zstz = ICAO_ZZ[8] - ICAO_ZT[8] * self.zrog * fast_ln_f64(p / self.zp[8]);
+        (ICAO_ZT[8], zstz * self.g)
+    }
+}
+
 struct SpectralGridTables<const INCDIM: usize> {
     zci: [f64; INCDIM],
     zdci: [f64; INCDIM],
@@ -132,14 +185,17 @@ struct SpectralGridTables<const INCDIM: usize> {
     zsinang: [f64; IAZIDIM],
     zaz_fct: f64,
     zcimin: f64,
+    icao: IcaoTable,
 }
 
 #[inline]
 fn build_spectral_tables<
     const INCDIM: usize,
     const IS_SIMPLIFIED: bool,
+    C: ThermoConstSource,
     G: GravityWaveConstSource,
 >(
+    tc: C,
     gc: G,
 ) -> SpectralGridTables<INCDIM> {
     let zcimin = if IS_SIMPLIFIED {
@@ -152,18 +208,18 @@ fn build_spectral_tables<
     let zxran = zxmax - zxmin;
     let zdx = zxran / ((INCDIM - 1) as f64);
     let zgam = if !IS_SIMPLIFIED && gc.lgacalc() {
-        zxran / (zxmax / zxmin).ln()
+        zxran / fast_ln_f64(zxmax / zxmin)
     } else {
         gc.zgam()
     };
-    let zx1 = zxran / ((zxran / zgam).exp() - 1.0);
+    let zx1 = zxran / (fast_exp_f64(zxran / zgam) - 1.0);
     let zx2 = zxmin - zx1;
 
     let mut zci = [0.0_f64; INCDIM];
     let mut zdci = [0.0_f64; INCDIM];
     for inc in 0..INCDIM {
         let ztx = (inc as f64) * zdx + zxmin;
-        let zexp1 = ((ztx - zxmin) / zgam).exp();
+        let zexp1 = fast_exp_f64((ztx - zxmin) / zgam);
         let zx = zx1 * zexp1 + zx2;
         let ci = 1.0 / zx;
         zci[inc] = ci;
@@ -188,34 +244,8 @@ fn build_spectral_tables<
         zsinang,
         zaz_fct: 2.0 / znorm,
         zcimin,
+        icao: IcaoTable::new(tc),
     }
-}
-
-#[inline]
-fn icao_standard_t_phi<C: ThermoConstSource>(p: f64, tc: C) -> (f64, f64) {
-    let zrog = tc.rd() / tc.g();
-    let mut zp = tc.standard_surface_pressure();
-    for i in 0..8 {
-        let dz = ICAO_ZZ[i + 1] - ICAO_ZZ[i];
-        let dtdz = ICAO_DTDZ[i];
-        let zp_next = if dtdz != 0.0 {
-            zp * (1.0 + dtdz * dz / ICAO_ZT[i]).powf(-1.0 / (dtdz * zrog))
-        } else {
-            zp * (-dz / (ICAO_ZT[i] * zrog)).exp()
-        };
-        if p >= zp_next {
-            let (zstz, pstt) = if dtdz != 0.0 {
-                let z = ICAO_ZZ[i] + (ICAO_ZT[i] / dtdz) * ((p / zp).powf(-dtdz * zrog) - 1.0);
-                (z, ICAO_ZT[i] + dtdz * (z - ICAO_ZZ[i]))
-            } else {
-                (ICAO_ZZ[i] - ICAO_ZT[i] * zrog * (p / zp).ln(), ICAO_ZT[i])
-            };
-            return (pstt, zstz * tc.g());
-        }
-        zp = zp_next;
-    }
-    let zstz = ICAO_ZZ[8] - ICAO_ZT[8] * zrog * (p / zp).ln();
-    (ICAO_ZT[8], zstz * tc.g())
 }
 
 #[inline]
@@ -338,8 +368,8 @@ fn run_wms_launch_level<
                 stpreh[k_launch].to_f64(),
             ),
             None => {
-                let (tp, pp) = icao_standard_t_phi(p[k_prev * ncol + j].to_f64(), tc);
-                let (tc_l, pc_l) = icao_standard_t_phi(p[k_launch * ncol + j].to_f64(), tc);
+                let (tp, pp) = tables.icao.standard_t_phi(p[k_prev * ncol + j].to_f64());
+                let (tc_l, pc_l) = tables.icao.standard_t_phi(p[k_launch * ncol + j].to_f64());
                 (tp, pp, tc_l, pc_l, p_h[k_launch * ncol + j].to_f64())
             }
         };
@@ -385,12 +415,12 @@ fn run_wms_launch_level<
         } else if ngauss == 2 {
             let lat_deg = lat_j * ZRADTODEG;
             let ggaussa = gc.ggaussa();
-            let zgauss = zgaussb * (-lat_deg * lat_deg / (2.0 * ggaussa * ggaussa)).exp();
+            let zgauss = zgaussb * fast_exp_f64(-lat_deg * lat_deg / (2.0 * ggaussa * ggaussa));
             zfluxlaun *= 1.0 + zgauss;
         } else if !IS_SIMPLIFIED && ngauss == 4 {
             let lat_deg = lat_j * ZRADTODEG + 50.0;
             let ggaussa = gc.ggaussa();
-            let zgauss = zgaussb * (-lat_deg * lat_deg / (2.0 * ggaussa * ggaussa)).exp();
+            let zgauss = zgaussb * fast_exp_f64(-lat_deg * lat_deg / (2.0 * ggaussa * ggaussa));
             zfluxlaun *= 1.0 + zgauss;
         }
     }
@@ -730,7 +760,7 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
 
     dispatch_gwd!(constants, gwd_constants, |tc, gc| {
         let dt = ptstep.unwrap_or_else(|| gc.gtphygwwms());
-        let tables = build_spectral_tables::<INCDIM, IS_SIMPLIFIED, _>(gc);
+        let tables = build_spectral_tables::<INCDIM, IS_SIMPLIFIED, _, _>(tc, gc);
         let levels_opt = levels.map(|lv| lv.clamp_for_nlev(nlev));
         let g = tc.g();
 

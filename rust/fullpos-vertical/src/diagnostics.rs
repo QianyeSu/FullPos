@@ -645,6 +645,21 @@ pub(crate) fn eval_troplev_wmo_layer_from_zpm(
     (ztm, zdtdz)
 }
 
+#[cold]
+#[inline(never)]
+fn pow_fallback(x: f64, e: f64) -> f64 {
+    x.powf(e)
+}
+
+#[inline(always)]
+fn fast_pow_pos(x: f64, e: f64) -> f64 {
+    if x > 0.0 && x.is_finite() {
+        fast_exp_f64(e * fast_ln_f64(x))
+    } else {
+        pow_fallback(x, e)
+    }
+}
+
 /// Evaluate one layer `(k_up, k_lo)` for CY50R1 `TROPLEV` (`KTROPTYPE = 4`) WMO tropopause.
 ///
 /// Returns `(zpmk, zpm, ztm, zdtdz)`.
@@ -661,7 +676,7 @@ pub(crate) fn eval_troplev_wmo_layer(
     rd: f64,
 ) -> (f64, f64, f64, f64) {
     let zpmk = 0.5 * (pk_up + pk_lo);
-    let zpm = zpmk.powf(inv_rkappa);
+    let zpm = fast_pow_pos(zpmk, inv_rkappa);
     let (ztm, zdtdz) =
         eval_troplev_wmo_layer_from_zpm(pk_up, pk_lo, t_up, t_lo, zpmk, zpm, rkappa, rg, rd);
     (zpmk, zpm, ztm, zdtdz)
@@ -711,7 +726,7 @@ pub(crate) fn eval_wmo_crossing_candidate(
         } else {
             t_lower
         };
-        (z_c, lnp_c.exp(), t_c)
+        (z_c, fast_exp_f64(lnp_c), t_c)
     } else {
         (z_lower, p_lower, t_lower)
     }
@@ -796,9 +811,7 @@ fn troplev_layer_col_with_tc(
     let stab_coeff = rd * config.troplev_n2_threshold / (rg * rg);
 
     let p_pow = &mut p_pow_k[..nlev];
-    for k in 0..nlev {
-        p_pow[k] = presf[k].powf(rkappa);
-    }
+    let mut p_pow_ready = false;
 
     for jlev in 1..=ilevm2 {
         let k = jlev - 1;
@@ -817,19 +830,25 @@ fn troplev_layer_col_with_tc(
                     rkappa,
                 )
             {
+                if !p_pow_ready {
+                    for m in k..nlev {
+                        p_pow[m] = fast_pow_pos(presf[m], rkappa);
+                    }
+                    p_pow_ready = true;
+                }
                 let pk0 = p_pow[k];
                 let pk1 = p_pow[k + 1];
                 let za = (pt[k + 1] - pt[k]) / (pk1 - pk0);
                 let zb = pt[k] - za * pk0;
                 let zpmk = 0.5 * (pk1 + pk0);
                 let ztm = zpmk * za + zb;
-                let mut zpm = zpmk.powf(inv_rkappa);
+                let mut zpm = fast_pow_pos(zpmk, inv_rkappa);
                 let zp600m = zpm + config.troplev_layer_depth_m * rg * zpm / (rd * ztm);
 
                 let mut jjlev = jlev;
                 while jjlev <= ilevm2 && zpm <= zp600m {
                     let jj = jjlev - 1;
-                    zpm = (0.5 * (p_pow[jj + 2] + p_pow[jj + 1])).powf(inv_rkappa);
+                    zpm = fast_pow_pos(0.5 * (p_pow[jj + 2] + p_pow[jj + 1]), inv_rkappa);
                     jjlev += 1;
                 }
                 if pq[jjlev - 1] > config.troplev_q_lower {
@@ -872,7 +891,7 @@ fn troplev_wmo_col_with_tc(
 
     let p_pow = &mut p_pow_k[..nlev];
     for k in 0..nlev {
-        p_pow[k] = presf[k].powf(rkappa);
+        p_pow[k] = fast_pow_pos(presf[k], rkappa);
     }
 
     let dt_dz_thresh = -config.wmo_lapse_rate;
@@ -902,7 +921,7 @@ fn troplev_wmo_col_with_tc(
             let zptph = if zdtdz0 < dt_dz_thresh {
                 let zag = (zdtdz - zdtdz0) / (zpmk - zpmk0);
                 let zbg = zdtdz0 - zag * zpmk0;
-                (((dt_dz_thresh - zbg) / zag).ln() / rkappa).exp()
+                fast_exp_f64(fast_ln_f64((dt_dz_thresh - zbg) / zag) / rkappa)
             } else {
                 zpm
             };
@@ -917,7 +936,7 @@ fn troplev_wmo_col_with_tc(
                     let jj_up = jjlev - 2;
                     let jj_lo = jjlev - 1;
                     let zpmk2 = 0.5 * (p_pow[jj_up] + p_pow[jj_lo]);
-                    let zpm2 = zpmk2.powf(inv_rkappa);
+                    let zpm2 = fast_pow_pos(zpmk2, inv_rkappa);
                     if zpm2 > zptph {
                         continue;
                     }
@@ -3463,7 +3482,8 @@ impl CapeParcelState {
 ///
 /// Only called when strictly `st.zqv > zqs`: when `st.zqv == zqs`, `zf == 0.0` at iteration 0
 /// so `ztrs` and `zqvrs` are an exact IEEE-754 fixed point (`0` ULP change).
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn fpcincape_supersat_newton_scalar(
     st: &mut CapeParcelState,
     inv_p: f64,
@@ -3689,7 +3709,8 @@ pub(crate) fn fpcincape_ascent_point_undiluted(
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn fpcincape_ascent_scalar_undiluted(
     st: &mut CapeParcelState,
     is_sat: bool,
@@ -3836,46 +3857,50 @@ pub(crate) fn fpcincape_step_point_undiluted(
     }
 }
 
-/// Advance one undiluted parcel through a single model level `jlev` (`1..=klev`).
-#[inline(always)]
+/// Advance one undiluted parcel across `[jlev_lo, ilevst]` (`(jlev_lo..=ilevst).rev()`).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn fpcincape_step_scalar_undiluted(
+fn fpcincape_run_range_scalar_undiluted(
     st: &mut CapeParcelState,
-    jlev: usize,
-    is_launch: bool,
-    do_ascent: bool,
+    jlev_lo: usize,
+    ilevst: usize,
+    ntcvim: usize,
     cfg: &CapeConfig,
     scratch: &CapeColScratch,
     bounds: &CapeBounds,
     thermo: &CustomThermo,
 ) {
-    let k = jlev - 1;
-    let (inv_p_up, zlog_up) = if do_ascent {
-        (scratch.inv_prp[k - 1], scratch.zlog_up[k])
-    } else {
-        (0.0, 0.0)
-    };
-    fpcincape_step_point_undiluted(
-        st,
-        jlev,
-        is_launch,
-        do_ascent,
-        scratch.inv_prp[k],
-        scratch.ztv2[k],
-        scratch.zrt_env_zdlog[k],
-        scratch.zqsenv[k],
-        inv_p_up,
-        zlog_up,
-        scratch.foew_tmin,
-        cfg.gcapemin,
-        cfg.ncapeiter,
-        bounds,
-        thermo,
-    );
+    for jlev in (jlev_lo..=ilevst).rev() {
+        let do_ascent = jlev > ntcvim + 1;
+        let k = jlev - 1;
+        let (inv_p_up, zlog_up) = if do_ascent {
+            (scratch.inv_prp[k - 1], scratch.zlog_up[k])
+        } else {
+            (0.0, 0.0)
+        };
+        fpcincape_step_point_undiluted(
+            st,
+            jlev,
+            jlev == ilevst,
+            do_ascent,
+            scratch.inv_prp[k],
+            scratch.ztv2[k],
+            scratch.zrt_env_zdlog[k],
+            scratch.zqsenv[k],
+            inv_p_up,
+            zlog_up,
+            scratch.foew_tmin,
+            cfg.gcapemin,
+            cfg.ncapeiter,
+            bounds,
+            thermo,
+        );
+    }
 }
 
 /// Compute mixed-layer initial `(zt, zqv)` for `klevst < 0` (`fpcincape.F90:203-227`).
-#[inline]
+#[cold]
+#[inline(never)]
 fn fpcincape_init_mixed_layer(
     prp: &[f64],
     ilevst: usize,
@@ -3909,63 +3934,20 @@ fn fpcincape_init_mixed_layer(
     (zt, zqv)
 }
 
-/// Single-column verbatim OpenIFS CY49R1 `FPCINCAPE` (`fpcincape.F90:157-441`).
-///
-/// Caller MUST invoke [`prepare_cape_col_env`] once on `(pt, prp, pqv)` before calling this
-/// routine (amortized across all launch levels in `FPCICA`).
-/// `klevst` is 1-based Fortran starting level (`> 0` for single level, `< 0` for mixed layer
-/// of depth `cfg.pmldep` Pa starting upward from level `-klevst`).
-/// Returns `(cape, cin, klcl, kfcl, klnb)` with 1-based level indices (`-1` if not found).
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn fpcincape_col(
+fn fpcincape_col_entraining(
     pt: &[f64],
-    prp: &[f64],
     pqv: &[f64],
-    klevst: i32,
+    mut st: CapeParcelState,
+    ilevst: usize,
+    ntcvim: usize,
     cfg: &CapeConfig,
-    scratch: &mut CapeColScratch,
+    scratch: &CapeColScratch,
     bounds: &CapeBounds,
     thermo: &CustomThermo,
 ) -> (f64, f64, i32, i32, i32) {
-    let klev = pt.len();
-    let ntcvim = cfg.ntcvim.clamp(1, klev);
-    let ilevst = (klevst.unsigned_abs() as usize).clamp(1, klev);
-    let has_entrainment = cfg.pentra > 0.0;
-
-    let (zt0, zqv0, cached0) = if klevst < 0 {
-        let (zt, zqv) =
-            fpcincape_init_mixed_layer(prp, ilevst, ntcvim, cfg, has_entrainment, scratch, thermo);
-        (zt, zqv, None)
-    } else {
-        if has_entrainment && scratch.zbin_dirty {
-            scratch.zbin[..klev].fill(0.0);
-            scratch.zbin_dirty = false;
-        }
-        (
-            scratch.ztin[ilevst - 1],
-            scratch.zqvin[ilevst - 1],
-            Some(scratch.zqsenv[ilevst - 1]),
-        )
-    };
-
-    let mut st = CapeParcelState::new(zt0, zqv0, cached0, scratch.zqsenv[ntcvim - 1]);
-
-    if !has_entrainment {
-        for jlev in (ntcvim + 1..=ilevst).rev() {
-            fpcincape_step_scalar_undiluted(
-                &mut st,
-                jlev,
-                jlev == ilevst,
-                jlev > ntcvim + 1,
-                cfg,
-                scratch,
-                bounds,
-                thermo,
-            );
-        }
-        return st.finalize(cfg);
-    }
-
     // Entraining ascent path (`cfg.pentra > 0.0`, optional Tiedtke-Bechtold `LADAE`)
     for jlev in (ntcvim + 1..=ilevst).rev() {
         let k = jlev - 1;
@@ -4070,6 +4052,169 @@ fn fpcincape_col(
     st.finalize(cfg)
 }
 
+/// Single-column verbatim OpenIFS CY49R1 `FPCINCAPE` (`fpcincape.F90:157-441`).
+///
+/// Caller MUST invoke [`prepare_cape_col_env`] once on `(pt, prp, pqv)` before calling this
+/// routine (amortized across all launch levels in `FPCICA`).
+/// `klevst` is 1-based Fortran starting level (`> 0` for single level, `< 0` for mixed layer
+/// of depth `cfg.pmldep` Pa starting upward from level `-klevst`).
+/// Returns `(cape, cin, klcl, kfcl, klnb)` with 1-based level indices (`-1` if not found).
+#[allow(clippy::too_many_arguments)]
+fn fpcincape_col(
+    pt: &[f64],
+    prp: &[f64],
+    pqv: &[f64],
+    klevst: i32,
+    cfg: &CapeConfig,
+    scratch: &mut CapeColScratch,
+    bounds: &CapeBounds,
+    thermo: &CustomThermo,
+) -> (f64, f64, i32, i32, i32) {
+    let klev = pt.len();
+    let ntcvim = cfg.ntcvim.clamp(1, klev);
+    let ilevst = (klevst.unsigned_abs() as usize).clamp(1, klev);
+    let has_entrainment = cfg.pentra > 0.0;
+
+    let (zt0, zqv0, cached0) = if klevst < 0 {
+        let (zt, zqv) =
+            fpcincape_init_mixed_layer(prp, ilevst, ntcvim, cfg, has_entrainment, scratch, thermo);
+        (zt, zqv, None)
+    } else {
+        if has_entrainment && scratch.zbin_dirty {
+            scratch.zbin[..klev].fill(0.0);
+            scratch.zbin_dirty = false;
+        }
+        (
+            scratch.ztin[ilevst - 1],
+            scratch.zqvin[ilevst - 1],
+            Some(scratch.zqsenv[ilevst - 1]),
+        )
+    };
+
+    let mut st = CapeParcelState::new(zt0, zqv0, cached0, scratch.zqsenv[ntcvim - 1]);
+
+    if !has_entrainment {
+        fpcincape_run_range_scalar_undiluted(
+            &mut st,
+            ntcvim + 1,
+            ilevst,
+            ntcvim,
+            cfg,
+            scratch,
+            bounds,
+            thermo,
+        );
+        return st.finalize(cfg);
+    }
+
+    fpcincape_col_entraining(pt, pqv, st, ilevst, ntcvim, cfg, scratch, bounds, thermo)
+}
+
+#[inline(never)]
+fn fpcincape_init_4_lanes(
+    prp: &[f64],
+    klevsts: [i32; 4],
+    l0: usize,
+    ntcvim: usize,
+    cfg: &CapeConfig,
+    scratch: &mut CapeColScratch,
+    bounds: &CapeBounds,
+    thermo: &CustomThermo,
+) -> [CapeParcelState; 4] {
+    let zqscl0 = scratch.zqsenv[ntcvim - 1];
+    let mut states = [CapeParcelState::new(0.0, 0.0, None, zqscl0); 4];
+    for i in 0..4 {
+        let klevst = klevsts[i];
+        let ilevst = klevst.unsigned_abs() as usize;
+        let (zt0, zqv0, cached0) = if klevst < 0 {
+            let (zt, zqv) =
+                fpcincape_init_mixed_layer(prp, ilevst, ntcvim, cfg, false, scratch, thermo);
+            (zt, zqv, None)
+        } else {
+            (
+                scratch.ztin[ilevst - 1],
+                scratch.zqvin[ilevst - 1],
+                Some(scratch.zqsenv[ilevst - 1]),
+            )
+        };
+        states[i] = CapeParcelState::new(zt0, zqv0, cached0, zqscl0);
+
+        fpcincape_run_range_scalar_undiluted(
+            &mut states[i],
+            l0,
+            ilevst,
+            ntcvim,
+            cfg,
+            scratch,
+            bounds,
+            thermo,
+        );
+    }
+    states
+}
+
+#[cold]
+#[inline(never)]
+fn fpcincape_fill_miss_scalar(
+    miss_mask: u8,
+    zt_arr: [f64; 4],
+    inv_p: f64,
+    thermo: &CustomThermo,
+    zqs: &mut [f64; 4],
+) {
+    for i in 0..4 {
+        if (miss_mask & (1 << i)) != 0 {
+            zqs[i] = foqs_with_tc(
+                fast_foew_f64_with_tc(zt_arr[i], fortran_step(thermo.t_ref() - zt_arr[i]), thermo)
+                    * inv_p,
+                *thermo,
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fpcincape_supersat_mixed_scalar(
+    states: &mut [CapeParcelState; 4],
+    supersat_mask: u8,
+    inv_p: f64,
+    ncapeiter: usize,
+    bounds: &CapeBounds,
+    thermo: &CustomThermo,
+) {
+    for (i, st) in states.iter_mut().enumerate() {
+        if (supersat_mask & (1 << i)) != 0 {
+            fpcincape_supersat_newton_scalar(st, inv_p, ncapeiter, bounds, thermo);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fpcincape_mixed_ascent_4(
+    states: &mut [CapeParcelState; 4],
+    is_sat: [bool; 4],
+    k: usize,
+    ncapeiter: usize,
+    scratch: &CapeColScratch,
+    bounds: &CapeBounds,
+    thermo: &CustomThermo,
+) {
+    for i in 0..4 {
+        fpcincape_ascent_scalar_undiluted(
+            &mut states[i],
+            is_sat[i],
+            k,
+            ncapeiter,
+            scratch,
+            bounds,
+            thermo,
+        );
+    }
+}
+
 /// 4-parcel lockstep `[f64; 4]` SIMD-vectorizable `FPCINCAPE` for undiluted (`cfg.pentra == 0.0`)
 /// consecutive launch levels `l0, l0+1, l0+2, l0+3` (`l0 > ntcvim`, `l0 + 3 <= klev`).
 ///
@@ -4092,40 +4237,9 @@ fn fpcincape_col_4(
     let ntcvim = cfg.ntcvim.clamp(1, klev);
     let l0 = klevsts[0].unsigned_abs() as usize;
     debug_assert!(l0 > ntcvim && l0 + 3 <= klev);
-    let zqscl0 = scratch.zqsenv[ntcvim - 1];
 
-    // 1. Initialize all 4 lanes
-    let mut states = [CapeParcelState::new(0.0, 0.0, None, zqscl0); 4];
-    for i in 0..4 {
-        let klevst = klevsts[i];
-        let ilevst = klevst.unsigned_abs() as usize;
-        let (zt0, zqv0, cached0) = if klevst < 0 {
-            let (zt, zqv) =
-                fpcincape_init_mixed_layer(prp, ilevst, ntcvim, cfg, false, scratch, thermo);
-            (zt, zqv, None)
-        } else {
-            (
-                scratch.ztin[ilevst - 1],
-                scratch.zqvin[ilevst - 1],
-                Some(scratch.zqsenv[ilevst - 1]),
-            )
-        };
-        states[i] = CapeParcelState::new(zt0, zqv0, cached0, zqscl0);
-
-        // 2. Short scalar warm-up from ilevst = l0 + i down to l0 (inclusive)
-        for jlev in (l0..=ilevst).rev() {
-            fpcincape_step_scalar_undiluted(
-                &mut states[i],
-                jlev,
-                jlev == ilevst,
-                jlev > ntcvim + 1,
-                cfg,
-                scratch,
-                bounds,
-                thermo,
-            );
-        }
-    }
+    // 1–2. Initialize all 4 lanes and warm up to l0
+    let mut states = fpcincape_init_4_lanes(prp, klevsts, l0, ntcvim, cfg, scratch, bounds, thermo);
 
     // 3. Synchronized 4-lane lockstep ascent across `jlev in (ntcvim + 1..l0).rev()`
     // All 4 lanes have `jlev < ilevst_i` (`is_launch == false`) and share identical column env!
@@ -4168,18 +4282,7 @@ fn fpcincape_col_4(
                 zqs[i] = foqs_with_tc(ew[i] * inv_p, *thermo);
             }
         } else if miss_mask != 0 {
-            for i in 0..4 {
-                if (miss_mask & (1 << i)) != 0 {
-                    zqs[i] = foqs_with_tc(
-                        fast_foew_f64_with_tc(
-                            zt_arr[i],
-                            fortran_step(thermo.t_ref() - zt_arr[i]),
-                            thermo,
-                        ) * inv_p,
-                        *thermo,
-                    );
-                }
-            }
+            fpcincape_fill_miss_scalar(miss_mask, zt_arr, inv_p, thermo, &mut zqs);
         }
 
         // 3b. Saturation test & 4-lane lockstep supersaturation removal (common in cold stratosphere
@@ -4198,11 +4301,14 @@ fn fpcincape_col_4(
         if supersat_mask == 0b1111 {
             fpcincape_supersat_newton_4(&mut states, inv_p, cfg.ncapeiter, bounds, thermo);
         } else if supersat_mask != 0 {
-            for (i, st) in states.iter_mut().enumerate() {
-                if (supersat_mask & (1 << i)) != 0 {
-                    fpcincape_supersat_newton_scalar(st, inv_p, cfg.ncapeiter, bounds, thermo);
-                }
-            }
+            fpcincape_supersat_mixed_scalar(
+                &mut states,
+                supersat_mask,
+                inv_p,
+                cfg.ncapeiter,
+                bounds,
+                thermo,
+            );
         }
         for i in 0..4 {
             let st = &mut states[i];
@@ -4448,17 +4554,15 @@ fn fpcincape_col_4(
             }
         } else {
             // Mixed LCL transition (1..=3 parcels saturated): scalar per lane
-            for i in 0..4 {
-                fpcincape_ascent_scalar_undiluted(
-                    &mut states[i],
-                    is_sat[i],
-                    k,
-                    cfg.ncapeiter,
-                    scratch,
-                    bounds,
-                    thermo,
-                );
-            }
+            fpcincape_mixed_ascent_4(
+                &mut states,
+                is_sat,
+                k,
+                cfg.ncapeiter,
+                scratch,
+                bounds,
+                thermo,
+            );
         }
     }
 

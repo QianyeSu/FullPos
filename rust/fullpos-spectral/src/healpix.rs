@@ -978,7 +978,7 @@ impl HealpixSpectralPlan {
                 return Ok(());
             }
 
-            if chunk_nfld >= 2 * rayon::current_num_threads() {
+            if chunk_nfld >= 2 * fullpos_core::active_rayon_threads() {
                 return out_gp
                     .par_chunks_exact_mut(npix)
                     .enumerate()
@@ -1142,7 +1142,7 @@ impl HealpixSpectralPlan {
                 return Ok(());
             }
 
-            if cnt >= rayon::current_num_threads() {
+            if cnt >= fullpos_core::active_rayon_threads() {
                 return out_u
                     .par_chunks_exact_mut(npix)
                     .zip(out_v.par_chunks_exact_mut(npix))

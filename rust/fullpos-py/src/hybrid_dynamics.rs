@@ -655,91 +655,64 @@ fn run_fused_geo_or_pgf<'py>(
     dict_2d_entries(py, entries)
 }
 
-/// Fused single-pass `GPHPRE + GPGRXYB + GPRCP + GPGRGEO` diagnostic.
-#[pyfunction]
-#[pyo3(signature = (ak, bk, ps, prel, prem, t, tl, tm, orogl, orogm, q=None, ql=None, qm=None, *, constants=None, hd_constants=None))]
-#[allow(clippy::too_many_arguments)]
-fn diagnose_geopotential_gradient<'py>(
-    py: Python<'py>,
-    ak: &Bound<'py, PyAny>,
-    bk: &Bound<'py, PyAny>,
-    ps: &Bound<'py, PyAny>,
-    prel: &Bound<'py, PyAny>,
-    prem: &Bound<'py, PyAny>,
-    t: &Bound<'py, PyAny>,
-    tl: &Bound<'py, PyAny>,
-    tm: &Bound<'py, PyAny>,
-    orogl: &Bound<'py, PyAny>,
-    orogm: &Bound<'py, PyAny>,
-    q: Option<&Bound<'py, PyAny>>,
-    ql: Option<&Bound<'py, PyAny>>,
-    qm: Option<&Bound<'py, PyAny>>,
-    constants: Option<&Bound<'py, PyAny>>,
-    hd_constants: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    run_fused_geo_or_pgf(
-        py,
-        ak,
-        bk,
-        ps,
-        prel,
-        prem,
-        t,
-        tl,
-        tm,
-        orogl,
-        orogm,
-        q,
-        ql,
-        qm,
-        constants,
-        hd_constants,
-        false,
-    )
+macro_rules! define_fused_geo_or_pgf_fn {
+    ($fn_name:ident, $doc:literal, $compute_pgf:expr) => {
+        #[doc = $doc]
+        #[pyfunction]
+        #[pyo3(signature = (ak, bk, ps, prel, prem, t, tl, tm, orogl, orogm, q=None, ql=None, qm=None, *, constants=None, hd_constants=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn $fn_name<'py>(
+            py: Python<'py>,
+            ak: &Bound<'py, PyAny>,
+            bk: &Bound<'py, PyAny>,
+            ps: &Bound<'py, PyAny>,
+            prel: &Bound<'py, PyAny>,
+            prem: &Bound<'py, PyAny>,
+            t: &Bound<'py, PyAny>,
+            tl: &Bound<'py, PyAny>,
+            tm: &Bound<'py, PyAny>,
+            orogl: &Bound<'py, PyAny>,
+            orogm: &Bound<'py, PyAny>,
+            q: Option<&Bound<'py, PyAny>>,
+            ql: Option<&Bound<'py, PyAny>>,
+            qm: Option<&Bound<'py, PyAny>>,
+            constants: Option<&Bound<'py, PyAny>>,
+            hd_constants: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            run_fused_geo_or_pgf(
+                py,
+                ak,
+                bk,
+                ps,
+                prel,
+                prem,
+                t,
+                tl,
+                tm,
+                orogl,
+                orogm,
+                q,
+                ql,
+                qm,
+                constants,
+                hd_constants,
+                $compute_pgf,
+            )
+        }
+    };
 }
 
-/// Fused single-pass `GPHPRE + GPGRXYB + GPRCP + GPGRGEO + GPGRP` pressure gradient force diagnostic.
-#[pyfunction]
-#[pyo3(signature = (ak, bk, ps, prel, prem, t, tl, tm, orogl, orogm, q=None, ql=None, qm=None, *, constants=None, hd_constants=None))]
-#[allow(clippy::too_many_arguments)]
-fn diagnose_pressure_gradient_force<'py>(
-    py: Python<'py>,
-    ak: &Bound<'py, PyAny>,
-    bk: &Bound<'py, PyAny>,
-    ps: &Bound<'py, PyAny>,
-    prel: &Bound<'py, PyAny>,
-    prem: &Bound<'py, PyAny>,
-    t: &Bound<'py, PyAny>,
-    tl: &Bound<'py, PyAny>,
-    tm: &Bound<'py, PyAny>,
-    orogl: &Bound<'py, PyAny>,
-    orogm: &Bound<'py, PyAny>,
-    q: Option<&Bound<'py, PyAny>>,
-    ql: Option<&Bound<'py, PyAny>>,
-    qm: Option<&Bound<'py, PyAny>>,
-    constants: Option<&Bound<'py, PyAny>>,
-    hd_constants: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    run_fused_geo_or_pgf(
-        py,
-        ak,
-        bk,
-        ps,
-        prel,
-        prem,
-        t,
-        tl,
-        tm,
-        orogl,
-        orogm,
-        q,
-        ql,
-        qm,
-        constants,
-        hd_constants,
-        true,
-    )
-}
+define_fused_geo_or_pgf_fn!(
+    diagnose_geopotential_gradient,
+    "Fused GPHPRE + GPGRXYB + GPRCP + GPGRGEO diagnostic.",
+    false
+);
+
+define_fused_geo_or_pgf_fn!(
+    diagnose_pressure_gradient_force,
+    "Fused GPHPRE + GPGRXYB + GPRCP + GPGRGEO + GPGRP pressure gradient force diagnostic.",
+    true
+);
 
 /// Compute all 7 CY49R1 `GPCTY` continuity fields in one cache-tiled pass.
 #[pyfunction]

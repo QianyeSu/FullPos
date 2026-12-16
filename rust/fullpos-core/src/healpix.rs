@@ -12,7 +12,6 @@ use core::f64::consts::PI;
 use rayon::prelude::*;
 
 use crate::error::{FullposError, Result};
-use crate::PAR_WORK_THRESHOLD;
 
 const TWO_PI: f64 = 2.0 * PI;
 const FOUR_PI: f64 = 4.0 * PI;
@@ -697,7 +696,7 @@ struct HealpixReorderPlan {
 #[inline(never)]
 fn build_healpix_lut(spec: HealpixGridSpec, ring_to_nested: bool) -> Vec<u32> {
     let np = spec.npoints;
-    if np >= PAR_WORK_THRESHOLD {
+    if crate::streaming::should_parallelize(np) {
         if ring_to_nested {
             (0..np)
                 .into_par_iter()
@@ -746,7 +745,7 @@ fn prepare_healpix_reorder(
         (spec.order, to_order),
         (HealpixOrder::Ring, HealpixOrder::Nested)
     );
-    let par = expected >= PAR_WORK_THRESHOLD;
+    let par = crate::streaming::should_parallelize(expected);
     let lut = if nfields > 1 && np <= u32::MAX as usize {
         Some(build_healpix_lut(spec, ring_to_nested))
     } else {
@@ -811,19 +810,21 @@ fn reorder_width<W: Copy + Send + Sync>(
     }
 
     // Ultra-large grid fallback (`np > u32::MAX`): compute index on the fly with zero LUT RAM.
-    (0..expected)
-        .into_par_iter()
-        .map(|idx| {
-            let f = idx / np;
-            let i = idx - f * np;
-            let src_idx = if plan.ring_to_nested {
-                spec.nest_to_ring(i)
-            } else {
-                spec.ring_to_nest(i)
-            };
-            values[f * np + src_idx]
-        })
-        .collect()
+    let map_idx = |idx: usize| {
+        let f = idx / np;
+        let i = idx - f * np;
+        let src_idx = if plan.ring_to_nested {
+            spec.nest_to_ring(i)
+        } else {
+            spec.ring_to_nest(i)
+        };
+        values[f * np + src_idx]
+    };
+    if plan.par {
+        (0..expected).into_par_iter().map(map_idx).collect()
+    } else {
+        (0..expected).map(map_idx).collect()
+    }
 }
 
 /// Permute a batch `(nfields, npix)` of HEALPix fields between `Ring` and `Nested` ordering.

@@ -8,9 +8,10 @@
 
 use core::fmt::Debug;
 
-use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
+use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::plan::should_parallelize;
 use crate::weights::CsrWeights;
 
 /// Integer index types accepted for 1-based COO `(row, col)` weight tables.
@@ -148,7 +149,7 @@ fn build_linear_cols_and_weights<C: OneBasedIndex, W: FullposFloat>(
     col_1based: &[C],
     weights: &[W],
 ) -> (Vec<u32>, Vec<f64>) {
-    if col_1based.len() >= PAR_WORK_THRESHOLD {
+    if should_parallelize(col_1based.len()) {
         rayon::join(
             || {
                 col_1based
@@ -444,7 +445,7 @@ pub fn csr_to_coo_1based<R: OneBasedIndex, C: OneBasedIndex>(
         }
     }
 
-    if nnz >= PAR_WORK_THRESHOLD {
+    if should_parallelize(nnz) {
         use std::sync::atomic::{AtomicBool, Ordering};
         let oob = AtomicBool::new(false);
         col_1based

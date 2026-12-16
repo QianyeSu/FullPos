@@ -8,21 +8,22 @@
 //!   integrating `div + (db/dp) * ps * (u . grad ln ps)` top-down, with optional surface
 //!   pressure tendency `dlnps_dt` and `#67` [`ThermodynamicConstants`].
 
+use std::any::TypeId;
+
 use fullpos_core::constants::RATM;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::column_cumsum::{
-    column_cumsum_strided_with_constants, ColumnCumsumConfig, CumsumDirection, HybridGeom,
-    LevelLocation, Pressure1DGeom, StreamingColumnCumsumState,
+    column_cumsum_strided_core, ColumnCumsumConfig, CumsumDirection, HybridGeom, LevelLocation,
+    Pressure1DGeom, StreamingColumnCumsumState, VerticalCoordErased,
 };
 use crate::column_integral::{BoundSpec, VerticalCoord, ZeroAllocFloat};
-use crate::constants::{
-    use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
-};
-use crate::pp_chain::should_parallelize;
+use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
+use crate::pp_chain::{should_parallelize, FloatOutBuf, FloatOutSlice};
 use crate::stream_state::{
-    ensure_not_consumed, eval_gphpre_layer_fast, fmax_fast, reset_vec_with, validate_coord_empty,
+    ensure_not_consumed, eval_gphpre_layer_fast, fmax_fast, reset_vec_with,
+    validate_coord_empty_full, validate_coord_empty_half, validate_coord_empty_hybrid, FloatSlice,
     StreamingAccumulator, StreamingMemoryEstimate,
 };
 
@@ -77,7 +78,7 @@ fn omega_to_w<C: ThermoConstSource>(omega: f64, p: f64, t: f64, q: Option<f64>, 
 }
 
 /// Compute continuity vertical velocity (`omega`, `w`, or `sigma_dot`) on strided
-/// `(n_outer, nlev, n_inner)` grids directly atop [`column_cumsum_strided_with_constants`].
+/// `(n_outer, nlev, n_inner)` grids directly atop `column_cumsum`.
 #[allow(clippy::too_many_arguments, private_bounds)]
 pub fn vertical_velocity_strided<T: ZeroAllocFloat, P: FullposFloat>(
     div: &[T],
@@ -93,55 +94,47 @@ pub fn vertical_velocity_strided<T: ZeroAllocFloat, P: FullposFloat>(
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
     constants.validate()?;
-    if use_default_thermo(Some(constants)) {
-        vertical_velocity_strided_impl(
-            div,
-            u_grad_lnps,
-            dlnps_dt,
-            temperature,
-            specific_humidity,
-            n_outer,
-            nlev,
-            n_inner,
-            coord,
-            config,
-            constants,
-            DefaultThermo,
-        )
-    } else {
-        let custom = constants.into_effective_custom()?;
-        vertical_velocity_strided_impl(
-            div,
-            u_grad_lnps,
-            dlnps_dt,
-            temperature,
-            specific_humidity,
-            n_outer,
-            nlev,
-            n_inner,
-            coord,
-            config,
-            constants,
-            custom,
-        )
+    let custom = constants.into_effective_custom()?;
+    vertical_velocity_strided_core(
+        FloatSlice::from_slice(div),
+        TypeId::of::<T>() == TypeId::of::<f32>(),
+        u_grad_lnps.map(FloatSlice::from_slice),
+        dlnps_dt,
+        temperature.map(FloatSlice::from_slice),
+        specific_humidity.map(FloatSlice::from_slice),
+        n_outer,
+        nlev,
+        n_inner,
+        VerticalCoordErased::from_coord(coord),
+        config,
+        custom,
+    )
+    .map(FloatOutBuf::into_vec)
+}
+
+#[inline(always)]
+fn out_set_f64(out: &mut FloatOutSlice<'_>, idx: usize, val: f64) {
+    match out {
+        FloatOutSlice::F32(s) => s[idx] = val as f32,
+        FloatOutSlice::F64(s) => s[idx] = val,
     }
 }
 
-#[allow(clippy::too_many_arguments, private_bounds)]
-fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoConstSource>(
-    div: &[T],
-    u_grad_lnps: Option<&[T]>,
+#[allow(clippy::too_many_arguments)]
+fn vertical_velocity_strided_core(
+    div: FloatSlice<'_>,
+    is_f32_out: bool,
+    u_grad_lnps: Option<FloatSlice<'_>>,
     dlnps_dt: Option<&[f64]>,
-    temperature: Option<&[T]>,
-    specific_humidity: Option<&[T]>,
+    temperature: Option<FloatSlice<'_>>,
+    specific_humidity: Option<FloatSlice<'_>>,
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
-    coord: VerticalCoord<'_, P>,
+    coord: VerticalCoordErased<'_>,
     config: VerticalVelocityConfig,
-    constants: &ThermodynamicConstants,
-    thermo: C,
-) -> Result<Vec<T>> {
+    thermo: CustomThermo,
+) -> Result<FloatOutBuf> {
     if nlev == 0 {
         return Err(FullposError::InvalidArgument(
             "vertical_velocity: nlev must be positive".to_string(),
@@ -201,21 +194,34 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
     };
 
     if ncol == 0 {
-        if matches!(
-            coord,
-            VerticalCoord::HalfPressures { .. } | VerticalCoord::FullPressures { .. }
-        ) && config.output == VerticalVelocityOutput::SigmaDot
-        {
-            return Err(FullposError::InvalidArgument(
-                "output='sigma_dot' requires hybrid/sigma coordinates".to_string(),
-            ));
+        match coord {
+            VerticalCoordErased::Hybrid { ak, bk, ps } => {
+                validate_coord_empty_hybrid(ak.len(), bk.len(), ps.len(), nlev)?;
+            }
+            VerticalCoordErased::HalfPressures { p_half, is_1d, ps } => {
+                if config.output == VerticalVelocityOutput::SigmaDot {
+                    return Err(FullposError::InvalidArgument(
+                        "output='sigma_dot' requires hybrid/sigma coordinates".to_string(),
+                    ));
+                }
+                validate_coord_empty_half(p_half.len(), is_1d, ps.map(<[f64]>::len), nlev)?;
+            }
+            VerticalCoordErased::FullPressures { p_full, is_1d, ps } => {
+                if config.output == VerticalVelocityOutput::SigmaDot {
+                    return Err(FullposError::InvalidArgument(
+                        "output='sigma_dot' requires hybrid/sigma coordinates".to_string(),
+                    ));
+                }
+                validate_coord_empty_full(p_full.len(), is_1d, ps.map(<[f64]>::len), nlev)?;
+            }
         }
-        validate_coord_empty(coord, nlev)?;
-        return Ok(Vec::new());
+        return Ok(FloatOutBuf::zeros(0, is_f32_out));
     }
 
+    let rg = thermo.g();
+
     match coord {
-        VerticalCoord::Hybrid { ak, bk, ps } => {
+        VerticalCoordErased::Hybrid { ak, bk, ps } => {
             let hyb = HybridGeom::new(ak, bk, nlev, ps, ncol)?;
             if hyb.reversed {
                 return Err(FullposError::InvalidArgument(
@@ -234,8 +240,8 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                             let idx = j * nlev + k;
                             let dp_k = hyb.da[k] + hyb.db[k] * ps_j;
                             let db_k = hyb.db[k];
-                            let d = div[idx].to_f64();
-                            let u_g = ug[idx].to_f64();
+                            let d = div.get_f64(idx);
+                            let u_g = ug.get_f64(idx);
                             buf[idx] = d + (db_k / dp_k) * ps_j * u_g;
                         }
                     }
@@ -250,14 +256,14 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                                 let dp_k = da_k + db_k * ps_j;
                                 let idx = (o * nlev + k) * n_inner + lj;
                                 buf[idx] =
-                                    div[idx].to_f64() + (db_k / dp_k) * ps_j * ug[idx].to_f64();
+                                    div.get_f64(idx) + (db_k / dp_k) * ps_j * ug.get_f64(idx);
                             }
                         }
                     }
                 }
                 buf
             } else {
-                div.iter().map(|v| v.to_f64()).collect()
+                (0..total).map(|idx| div.get_f64(idx)).collect()
             };
 
             // Use column_cumsum top-down at half levels (`divide_by_g = false`)
@@ -267,19 +273,22 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                 divide_by_g: false,
                 skipna: config.skipna,
             };
-            let s_half = column_cumsum_strided_with_constants(
-                &eff_div,
+            let s_half = column_cumsum_strided_core(
+                FloatSlice::from_slice(&eff_div),
+                false,
                 n_outer,
                 nlev,
                 n_inner,
-                VerticalCoord::<f64>::Hybrid { ak, bk, ps },
+                VerticalCoordErased::Hybrid { ak, bk, ps },
                 BoundSpec::None,
                 BoundSpec::None,
                 cum_cfg,
-                constants,
-            )?;
+                rg,
+            )?
+            .into_vec::<f64>();
 
-            let mut out = T::alloc_zeroed(ncol * out_nlev);
+            let mut out = FloatOutBuf::zeros(ncol * out_nlev, is_f32_out);
+            let mut out_slice = out.as_mut_slice();
             let top_pressure = thermo.top_pressure();
             let has_zero_top = ps.iter().any(|&p| ak[0] + bk[0] * p <= top_pressure);
             let mut vc = Vec::with_capacity(nlev);
@@ -293,7 +302,7 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                             ug_at: &dyn Fn(usize) -> f64,
                             t_at: &dyn Fn(usize) -> f64,
                             q_at: &dyn Fn(usize) -> Option<f64>,
-                            out_at: &mut dyn FnMut(usize, T)| {
+                            out_at: &mut dyn FnMut(usize, f64)| {
                 let ps_j = ps[j];
                 if config.level_location == LevelLocation::Half {
                     let dps_dt = if config.output == VerticalVelocityOutput::SigmaDot {
@@ -324,7 +333,7 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                         let val = eval_hybrid_half_val(
                             &hyb, config, kh, ps_j, s_col[kh], ug_h, dps_dt, t_h, q_kh, thermo,
                         );
-                        out_at(kh, T::from_f64(val));
+                        out_at(kh, val);
                     }
                     return;
                 }
@@ -358,7 +367,7 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                             } else {
                                 omega_to_w(om, p_full, t_at(k), q_at(k), thermo)
                             };
-                            out_at(k, T::from_f64(val));
+                            out_at(k, val);
                         }
                     }
                     VerticalVelocityOutput::SigmaDot => {
@@ -378,7 +387,7 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                             } else {
                                 ps_j
                             };
-                            out_at(k, T::from_f64(evel_mid / dp_deta));
+                            out_at(k, evel_mid / dp_deta);
                         }
                     }
                 }
@@ -387,13 +396,13 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
             if n_inner == 1 {
                 for j in 0..ncol {
                     let s_col = &s_half[j * (nlev + 1)..(j + 1) * (nlev + 1)];
-                    let div_at = |k: usize| div[j * nlev + k].to_f64();
-                    let ug_at = |k: usize| u_grad_lnps.map_or(0.0, |u| u[j * nlev + k].to_f64());
-                    let t_at = |k: usize| temperature.map_or(0.0, |t| t[j * nlev + k].to_f64());
-                    let q_at = |k: usize| specific_humidity.map(|q| q[j * nlev + k].to_f64());
-                    let dst = &mut out[j * out_nlev..(j + 1) * out_nlev];
+                    let div_at = |k: usize| div.get_f64(j * nlev + k);
+                    let ug_at = |k: usize| u_grad_lnps.map_or(0.0, |u| u.get_f64(j * nlev + k));
+                    let t_at = |k: usize| temperature.map_or(0.0, |t| t.get_f64(j * nlev + k));
+                    let q_at = |k: usize| specific_humidity.map(|q| q.get_f64(j * nlev + k));
+                    let out_base = j * out_nlev;
                     eval_col(j, s_col, &div_at, &ug_at, &t_at, &q_at, &mut |k, v| {
-                        dst[k] = v;
+                        out_set_f64(&mut out_slice, out_base + k, v);
                     });
                 }
             } else {
@@ -404,18 +413,18 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                         for kh in 0..=nlev {
                             s_col[kh] = s_half[(o * (nlev + 1) + kh) * n_inner + lj];
                         }
-                        let div_at = |k: usize| div[(o * nlev + k) * n_inner + lj].to_f64();
+                        let div_at = |k: usize| div.get_f64((o * nlev + k) * n_inner + lj);
                         let ug_at = |k: usize| {
-                            u_grad_lnps.map_or(0.0, |u| u[(o * nlev + k) * n_inner + lj].to_f64())
+                            u_grad_lnps.map_or(0.0, |u| u.get_f64((o * nlev + k) * n_inner + lj))
                         };
                         let t_at = |k: usize| {
-                            temperature.map_or(0.0, |t| t[(o * nlev + k) * n_inner + lj].to_f64())
+                            temperature.map_or(0.0, |t| t.get_f64((o * nlev + k) * n_inner + lj))
                         };
                         let q_at = |k: usize| {
-                            specific_humidity.map(|q| q[(o * nlev + k) * n_inner + lj].to_f64())
+                            specific_humidity.map(|q| q.get_f64((o * nlev + k) * n_inner + lj))
                         };
                         eval_col(j, &s_col, &div_at, &ug_at, &t_at, &q_at, &mut |k, v| {
-                            out[(o * out_nlev + k) * n_inner + lj] = v;
+                            out_set_f64(&mut out_slice, (o * out_nlev + k) * n_inner + lj, v);
                         });
                     }
                 }
@@ -423,8 +432,8 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
             Ok(out)
         }
 
-        VerticalCoord::HalfPressures { p_half, is_1d, ps }
-        | VerticalCoord::FullPressures {
+        VerticalCoordErased::HalfPressures { p_half, is_1d, ps }
+        | VerticalCoordErased::FullPressures {
             p_full: p_half,
             is_1d,
             ps,
@@ -434,62 +443,70 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                     "output='sigma_dot' requires hybrid/sigma coordinates".to_string(),
                 ));
             }
-            let is_full = matches!(coord, VerticalCoord::FullPressures { .. });
+            let is_full = matches!(coord, VerticalCoordErased::FullPressures { .. });
             let cum_cfg = ColumnCumsumConfig {
                 direction: CumsumDirection::TopDown,
                 level_location: LevelLocation::Half,
                 divide_by_g: false,
                 skipna: config.skipna,
             };
-            let s_half = column_cumsum_strided_with_constants(
+            let s_buf = column_cumsum_strided_core(
                 div,
+                is_f32_out,
                 n_outer,
                 nlev,
                 n_inner,
                 if is_full {
-                    VerticalCoord::FullPressures {
+                    VerticalCoordErased::FullPressures {
                         p_full: p_half,
                         is_1d,
                         ps,
                     }
                 } else {
-                    VerticalCoord::HalfPressures { p_half, is_1d, ps }
+                    VerticalCoordErased::HalfPressures { p_half, is_1d, ps }
                 },
                 BoundSpec::None,
                 BoundSpec::None,
                 cum_cfg,
-                constants,
+                rg,
             )?;
 
-            let mut out = T::alloc_zeroed(ncol * out_nlev);
-            if config.level_location == LevelLocation::Half {
-                if config.output == VerticalVelocityOutput::Omega {
-                    for (dst, &s) in out.iter_mut().zip(s_half.iter()) {
-                        *dst = T::from_f64(-s.to_f64());
+            let mut out = FloatOutBuf::zeros(ncol * out_nlev, is_f32_out);
+            if config.level_location == LevelLocation::Half
+                && config.output == VerticalVelocityOutput::Omega
+            {
+                match (out.as_mut_slice(), &s_buf) {
+                    (FloatOutSlice::F32(dst), FloatOutBuf::F32(src)) => {
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = -f64::from(s) as f32;
+                        }
                     }
-                    return Ok(out);
+                    (FloatOutSlice::F64(dst), FloatOutBuf::F64(src)) => {
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = -s;
+                        }
+                    }
+                    _ => unreachable!("mismatched FloatOutBuf variants"),
                 }
+                return Ok(out);
             }
+
+            let s_half = match &s_buf {
+                FloatOutBuf::F32(v) => FloatSlice::F32(v),
+                FloatOutBuf::F64(v) => FloatSlice::F64(v),
+            };
+            let mut out_slice = out.as_mut_slice();
 
             // Compute pressure centers for full-level omega or W conversion
             let p1d_opt = if is_1d {
-                Some(if is_full {
-                    Pressure1DGeom::from_full(
-                        p_half,
-                        nlev,
-                        BoundSpec::None,
-                        BoundSpec::None,
-                        ps.is_some(),
-                    )?
-                } else {
-                    Pressure1DGeom::from_half(
-                        p_half,
-                        nlev,
-                        BoundSpec::None,
-                        BoundSpec::None,
-                        ps.is_some(),
-                    )?
-                })
+                Some(Pressure1DGeom::from_1d(
+                    p_half,
+                    is_full,
+                    nlev,
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    ps.is_some(),
+                )?)
             } else {
                 None
             };
@@ -499,20 +516,20 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                     0.5 * (p1d.p_lo[k] + p1d.p_hi[k])
                 } else if is_full {
                     if n_inner == 1 {
-                        p_half[col_j * nlev + k].to_f64()
+                        p_half.get_f64(col_j * nlev + k)
                     } else {
                         let o = col_j / n_inner;
                         let lj = col_j % n_inner;
-                        p_half[(o * nlev + k) * n_inner + lj].to_f64()
+                        p_half.get_f64((o * nlev + k) * n_inner + lj)
                     }
                 } else if n_inner == 1 {
-                    0.5 * (p_half[col_j * (nlev + 1) + k].to_f64()
-                        + p_half[col_j * (nlev + 1) + k + 1].to_f64())
+                    0.5 * (p_half.get_f64(col_j * (nlev + 1) + k)
+                        + p_half.get_f64(col_j * (nlev + 1) + k + 1))
                 } else {
                     let o = col_j / n_inner;
                     let lj = col_j % n_inner;
-                    0.5 * (p_half[(o * (nlev + 1) + k) * n_inner + lj].to_f64()
-                        + p_half[(o * (nlev + 1) + k + 1) * n_inner + lj].to_f64())
+                    0.5 * (p_half.get_f64((o * (nlev + 1) + k) * n_inner + lj)
+                        + p_half.get_f64((o * (nlev + 1) + k + 1) * n_inner + lj))
                 }
             };
 
@@ -522,11 +539,11 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                 } else if is_full {
                     let read_pf = |k: usize| -> f64 {
                         if n_inner == 1 {
-                            p_half[col_j * nlev + k].to_f64()
+                            p_half.get_f64(col_j * nlev + k)
                         } else {
                             let o = col_j / n_inner;
                             let lj = col_j % n_inner;
-                            p_half[(o * nlev + k) * n_inner + lj].to_f64()
+                            p_half.get_f64((o * nlev + k) * n_inner + lj)
                         }
                     };
                     if kh == 0 {
@@ -541,47 +558,52 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                         0.5 * (read_pf(kh - 1) + read_pf(kh))
                     }
                 } else if n_inner == 1 {
-                    p_half[col_j * (nlev + 1) + kh].to_f64()
+                    p_half.get_f64(col_j * (nlev + 1) + kh)
                 } else {
                     let o = col_j / n_inner;
                     let lj = col_j % n_inner;
-                    p_half[(o * (nlev + 1) + kh) * n_inner + lj].to_f64()
+                    p_half.get_f64((o * (nlev + 1) + kh) * n_inner + lj)
                 }
             };
 
             if n_inner == 1 {
                 for j in 0..ncol {
-                    let s_col = &s_half[j * (nlev + 1)..(j + 1) * (nlev + 1)];
-                    let dst = &mut out[j * out_nlev..(j + 1) * out_nlev];
+                    let s_base = j * (nlev + 1);
+                    let out_base = j * out_nlev;
                     if config.level_location == LevelLocation::Half {
                         let t_arr = temperature.unwrap();
                         for kh in 0..=nlev {
-                            let om = -s_col[kh].to_f64();
+                            let om = -s_half.get_f64(s_base + kh);
                             let p_h = get_p_half(j, kh);
                             let tk = if kh == 0 {
-                                t_arr[j * nlev].to_f64()
+                                t_arr.get_f64(j * nlev)
                             } else if kh == nlev {
-                                t_arr[j * nlev + nlev - 1].to_f64()
+                                t_arr.get_f64(j * nlev + nlev - 1)
                             } else {
-                                0.5 * (t_arr[j * nlev + kh - 1].to_f64()
-                                    + t_arr[j * nlev + kh].to_f64())
+                                0.5 * (t_arr.get_f64(j * nlev + kh - 1)
+                                    + t_arr.get_f64(j * nlev + kh))
                             };
                             let qk =
-                                specific_humidity.map(|q| q[j * nlev + kh.min(nlev - 1)].to_f64());
-                            dst[kh] = T::from_f64(omega_to_w(om, p_h, tk, qk, thermo));
+                                specific_humidity.map(|q| q.get_f64(j * nlev + kh.min(nlev - 1)));
+                            out_set_f64(
+                                &mut out_slice,
+                                out_base + kh,
+                                omega_to_w(om, p_h, tk, qk, thermo),
+                            );
                         }
                     } else {
                         for k in 0..nlev {
-                            let om = -0.5 * (s_col[k].to_f64() + s_col[k + 1].to_f64());
+                            let om = -0.5
+                                * (s_half.get_f64(s_base + k) + s_half.get_f64(s_base + k + 1));
                             let val = if config.output == VerticalVelocityOutput::Omega {
                                 om
                             } else {
                                 let pk = get_p_full(j, k);
-                                let tk = temperature.unwrap()[j * nlev + k].to_f64();
-                                let qk = specific_humidity.map(|q| q[j * nlev + k].to_f64());
+                                let tk = temperature.unwrap().get_f64(j * nlev + k);
+                                let qk = specific_humidity.map(|q| q.get_f64(j * nlev + k));
                                 omega_to_w(om, pk, tk, qk, thermo)
                             };
-                            dst[k] = T::from_f64(val);
+                            out_set_f64(&mut out_slice, out_base + k, val);
                         }
                     }
                 }
@@ -592,38 +614,41 @@ fn vertical_velocity_strided_impl<T: ZeroAllocFloat, P: FullposFloat, C: ThermoC
                         if config.level_location == LevelLocation::Half {
                             let t_arr = temperature.unwrap();
                             for kh in 0..=nlev {
-                                let om = -s_half[(o * (nlev + 1) + kh) * n_inner + lj].to_f64();
+                                let om = -s_half.get_f64((o * (nlev + 1) + kh) * n_inner + lj);
                                 let p_h = get_p_half(j, kh);
                                 let tk = if kh == 0 {
-                                    t_arr[o * nlev * n_inner + lj].to_f64()
+                                    t_arr.get_f64(o * nlev * n_inner + lj)
                                 } else if kh == nlev {
-                                    t_arr[(o * nlev + nlev - 1) * n_inner + lj].to_f64()
+                                    t_arr.get_f64((o * nlev + nlev - 1) * n_inner + lj)
                                 } else {
-                                    0.5 * (t_arr[(o * nlev + kh - 1) * n_inner + lj].to_f64()
-                                        + t_arr[(o * nlev + kh) * n_inner + lj].to_f64())
+                                    0.5 * (t_arr.get_f64((o * nlev + kh - 1) * n_inner + lj)
+                                        + t_arr.get_f64((o * nlev + kh) * n_inner + lj))
                                 };
                                 let qk = specific_humidity.map(|q| {
-                                    q[(o * nlev + kh.min(nlev - 1)) * n_inner + lj].to_f64()
+                                    q.get_f64((o * nlev + kh.min(nlev - 1)) * n_inner + lj)
                                 });
-                                out[(o * out_nlev + kh) * n_inner + lj] =
-                                    T::from_f64(omega_to_w(om, p_h, tk, qk, thermo));
+                                out_set_f64(
+                                    &mut out_slice,
+                                    (o * out_nlev + kh) * n_inner + lj,
+                                    omega_to_w(om, p_h, tk, qk, thermo),
+                                );
                             }
                         } else {
                             for k in 0..nlev {
-                                let s0 = s_half[(o * (nlev + 1) + k) * n_inner + lj].to_f64();
-                                let s1 = s_half[(o * (nlev + 1) + k + 1) * n_inner + lj].to_f64();
+                                let s0 = s_half.get_f64((o * (nlev + 1) + k) * n_inner + lj);
+                                let s1 = s_half.get_f64((o * (nlev + 1) + k + 1) * n_inner + lj);
                                 let om = -0.5 * (s0 + s1);
                                 let val = if config.output == VerticalVelocityOutput::Omega {
                                     om
                                 } else {
                                     let pk = get_p_full(j, k);
-                                    let tk = temperature.unwrap()[(o * nlev + k) * n_inner + lj]
-                                        .to_f64();
+                                    let tk =
+                                        temperature.unwrap().get_f64((o * nlev + k) * n_inner + lj);
                                     let qk = specific_humidity
-                                        .map(|q| q[(o * nlev + k) * n_inner + lj].to_f64());
+                                        .map(|q| q.get_f64((o * nlev + k) * n_inner + lj));
                                     omega_to_w(om, pk, tk, qk, thermo)
                                 };
-                                out[(o * out_nlev + k) * n_inner + lj] = T::from_f64(val);
+                                out_set_f64(&mut out_slice, (o * out_nlev + k) * n_inner + lj, val);
                             }
                         }
                     }
@@ -878,7 +903,7 @@ impl StreamingVerticalVelocityState {
             + self.dlnps_dt.as_ref().map_or(0, |v| v.len()))
             * std::mem::size_of::<f64>();
         let state_bytes = est.state_bytes.saturating_add(extra_state as u64);
-        let threads = rayon::current_num_threads().max(1) as u64;
+        let threads = fullpos_core::active_rayon_threads().max(1) as u64;
         let tile_scratch_bytes = est.tile_scratch_bytes
             + threads * (fullpos_core::runtime_config::stream_tile_cols() as u64) * 16;
         StreamingMemoryEstimate::new(

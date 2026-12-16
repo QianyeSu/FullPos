@@ -470,7 +470,7 @@ impl SphereKdTree {
         let n = pts.len();
         let est_nodes = ((2 * n) / LEAF_SIZE).max(4);
         let nodes = if should_parallelize(n) {
-            let max_par_depth = rayon::current_num_threads()
+            let max_par_depth = fullpos_core::active_rayon_threads()
                 .next_power_of_two()
                 .trailing_zeros()
                 .clamp(1, 5);
