@@ -1392,7 +1392,6 @@ struct IfsLevelOutput {
     prainph: f64,
     paerwat: f64,
     domain: f64,
-    eq_skip: bool,
 }
 
 #[inline(never)]
@@ -1441,7 +1440,6 @@ fn eval_ifs_level(
             prainph: f64::NAN,
             paerwat: f64::NAN,
             domain: f64::NAN,
-            eq_skip: true,
         };
     }
 
@@ -1554,7 +1552,6 @@ fn eval_ifs_level(
             prainph: eq.rain_ph,
             paerwat: eq.aer_water,
             domain: 0.0,
-            eq_skip: true,
         };
     }
 
@@ -1640,7 +1637,6 @@ fn eval_ifs_level(
         prainph: eq.rain_ph,
         paerwat: eq.aer_water,
         domain: eq.domain,
-        eq_skip: false,
     }
 }
 
@@ -1860,7 +1856,7 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
                     dt,
                     &env,
                 );
-                if k == nlev - 1 && !res.eq_skip {
+                if k == nlev - 1 {
                     pad_val = res.domain;
                 }
                 sum_no3_1 += res.ptno3_1 * dp_val / env.g;

@@ -90,11 +90,12 @@ fn to_f32(v: &[f64]) -> Vec<f32> {
 #[test]
 fn convection_constants_validation_and_glaciation_behave_as_cy49r1() {
     let cfg = ConvectionDiagConfig::default();
-    assert_eq!(cfg.entrainment_rate, 1.0e-4);
-    assert_eq!(cfg.cape_threshold_j_kg, 100.0);
+    assert_eq!(cfg.entrainment_rate, 1.75e-3);
+    assert_eq!(cfg.cape_threshold_j_kg, 175.0);
     let converted = cfg.to_convection_constants();
-    assert_eq!(converted.entrorg, 1.0e-4);
-    assert_eq!(converted.ligh_cape_min, 100.0);
+    assert_eq!(converted.entrorg, 1.75e-3);
+    assert_eq!(converted.ligh_cape_min, 175.0);
+    assert!(converted.is_default());
 
     let def = ConvectionConstants::default();
     assert!(def.is_default());

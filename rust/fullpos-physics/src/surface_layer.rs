@@ -17,7 +17,7 @@ use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{clamp_min_nan, FullposError, FullposFloat, Result};
 
 use crate::moist_thermo::{MoistThermoConstants, R3LES, R4LES};
 
@@ -2687,9 +2687,9 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
         let c = (zbuo * pbl_h).cbrt();
         c * c
     };
-    let zdu2 = sc.repdu2().max(u * u + v * v);
+    let zdu2 = clamp_min_nan(u * u + v * v, sc.repdu2());
     let zust2 = (ewss.hypot(nsss) / zroa) * ((zdu2 + zwst2) / zdu2);
-    let u_star_air = zust2.sqrt().max(sc.repust());
+    let u_star_air = clamp_min_nan(zust2.sqrt(), sc.repust());
 
     if !cfg.cool_skin && !cfg.warm_layer {
         return OceanSkinState {
@@ -2701,11 +2701,13 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     }
 
     let alpha_min = sc.ocean_alpha_min();
-    let zalpha_base = (sst - zt0 + sc.ocean_alpha_offset_k()).max(0.0);
+    let zalpha_base = clamp_min_nan(sst - zt0 + sc.ocean_alpha_offset_k(), 0.0);
     let zalpha = if zalpha_base > 0.0 {
         alpha_min.max(
             sc.ocean_alpha_coeff() * fast_exp_f64(sc.ocean_alpha_exp() * fast_ln_f64(zalpha_base)),
         )
+    } else if zalpha_base.is_nan() {
+        f64::NAN
     } else {
         alpha_min
     };
@@ -2716,15 +2718,16 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
             sc.ocean_nuw_c0() - sc.ocean_nuw_c1() * dt_sst + sc.ocean_nuw_c2() * dt_sst * dt_sst;
         let zcon2 = sc.zcsah() * zg * zroc * (znuw * znuw * znuw) / (zkw * zkw);
         let zustw2 = zroadrw * u_star_air * u_star_air;
-        let zq = 1.0_f64.max(-slr - sshf - slhf);
+        let zq = clamp_min_nan(-slr - sshf - slhf, 1.0);
         let zratio = zq * zalpha * zcon2 / (zustw2 * zustw2);
         let zratio_sqrt = zratio.sqrt();
         let zlamb = zcsa / (1.0 + zratio_sqrt * zratio_sqrt.sqrt()).cbrt();
         let zdelta = zlamb * znuw / zustw2.sqrt();
-        let zfc = (0.065 + 11.0 * zdelta
-            - (6.6e-5 / zdelta) * (1.0 - fast_exp_f64(-zdelta / 8.0e-4)))
-        .max(0.01);
-        let zq2 = 1.0_f64.max(-zfc * ssr + zq);
+        let zfc = clamp_min_nan(
+            0.065 + 11.0 * zdelta - (6.6e-5 / zdelta) * (1.0 - fast_exp_f64(-zdelta / 8.0e-4)),
+            0.01,
+        );
+        let zq2 = clamp_min_nan(-zfc * ssr + zq, 1.0);
         -zdelta * zq2 / zkw
     } else {
         0.0
@@ -2749,9 +2752,12 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
             let zdl2 = zdl * zdl;
             let zphi = 1.0 + (5.0 * zdl + 4.0 * zdl2) / (1.0 + 3.0 * zdl + 0.25 * zdl2);
             let zscale = if cfg.langmuir {
-                let stokes2 = (u_stokes * u_stokes + v_stokes * v_stokes).max(sc.ocean_zeps());
+                let stokes2 =
+                    clamp_min_nan(u_stokes * u_stokes + v_stokes * v_stokes, sc.ocean_zeps());
                 let ratio = zroadrw * u_star_air * u_star_air / stokes2;
-                if ratio >= 1.0 {
+                if ratio.is_nan() {
+                    f64::NAN
+                } else if ratio >= 1.0 {
                     1.0
                 } else if (0.0..=1.0e-6).contains(&ratio) {
                     10.0
@@ -2767,7 +2773,7 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
         };
 
         let zz = 1.0 + zcon4 * cfg.dt_seconds * u_star_air * zscale / zphi;
-        ((zdsst + zcon5 * zsrd * cfg.dt_seconds) / zz).max(0.0)
+        clamp_min_nan((zdsst + zcon5 * zsrd * cfg.dt_seconds) / zz, 0.0)
     } else {
         0.0
     };

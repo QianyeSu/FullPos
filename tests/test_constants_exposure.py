@@ -1108,3 +1108,154 @@ def test_legacy_physics_constants_roundtrip_validation_and_sensitivity() -> None
             axis=0,
         )
         assert not np.allclose(ed_alt["kh"], ed_none["kh"], rtol=1e-6, atol=0.0)
+
+
+def test_post_merge_audit_config_validation_and_nan_regressions() -> None:
+    """Cover NaN propagation, validation parity, and summary config contracts."""
+    import fullpos as fp
+    import fullpos.physics as fpp
+
+    # 1. voskin NaN propagation (cool-skin slr=NaN and warm-layer Langmuir u_stokes=NaN)
+    sk_cool = fpp.diagnose_ocean_skin_temperature(
+        ssr=np.array([0.0]), slr=np.array([np.nan]),
+        sshf=np.array([0.0]), slhf=np.array([0.0]),
+        ewss=np.array([0.05]), nsss=np.array([0.0]),
+        u=np.array([4.0]), v=np.array([0.0]),
+        t_skin_prev=np.array([300.0]), sst=np.array([300.0]),
+        config=OceanSkinConfig(cool_skin=True, warm_layer=False),
+    )
+    assert np.isnan(sk_cool["delta_cool"][0]) and np.isnan(sk_cool["t_skin"][0])
+
+    sk_warm_ok = fpp.diagnose_ocean_skin_temperature(
+        ssr=np.array([650.0]), slr=np.array([-60.0]),
+        sshf=np.array([-15.0]), slhf=np.array([-90.0]),
+        ewss=np.array([-0.04]), nsss=np.array([0.02]),
+        u=np.array([4.0]), v=np.array([1.5]),
+        t_skin_prev=np.array([298.2]), sst=np.array([298.0]),
+        u_stokes=np.array([0.08]), v_stokes=np.array([0.02]),
+        config=OceanSkinConfig(cool_skin=True, warm_layer=True, langmuir=True),
+    )
+    assert float(sk_warm_ok["delta_warm"][0]) > 0.0
+
+    sk_warm = fpp.diagnose_ocean_skin_temperature(
+        ssr=np.array([650.0]), slr=np.array([-60.0]),
+        sshf=np.array([-15.0]), slhf=np.array([-90.0]),
+        ewss=np.array([-0.04]), nsss=np.array([0.02]),
+        u=np.array([4.0]), v=np.array([1.5]),
+        t_skin_prev=np.array([298.2]), sst=np.array([298.0]),
+        u_stokes=np.array([np.nan]), v_stokes=np.array([0.02]),
+        config=OceanSkinConfig(cool_skin=True, warm_layer=True, langmuir=True),
+    )
+    assert np.isnan(sk_warm["delta_warm"][0]) and np.isnan(sk_warm["t_skin"][0])
+
+    # 2. CapeConfig(gmiscinv=NaN) preserves valid CIN when CAPE >= gcapemin
+    p_vals = np.array([20_000.0, 50_000.0, 75_000.0, 90_000.0, 100_000.0])
+    t_da = xr.DataArray(
+        np.array([[220.0, 220.0], [258.0, 260.0], [278.0, 280.0], [290.0, 290.0], [301.0, 290.0]]),
+        dims=("level", "col"),
+        coords={"level": p_vals},
+    )
+    q_da = xr.DataArray(
+        np.array([[0.0005, 0.0002], [0.003, 0.0005], [0.008, 0.001], [0.012, 0.002], [0.018, 0.003]]),
+        dims=("level", "col"),
+        coords={"level": p_vals},
+    )
+    c_nan = diagnose_cape_cin(t_da, q_da, pressure=t_da.coords["level"], config=CapeConfig(gmiscinv=float("nan")))
+    c_zero = diagnose_cape_cin(t_da, q_da, pressure=t_da.coords["level"], config=CapeConfig(gmiscinv=0.0))
+    assert float(c_nan["cape"].values[0]) >= 1.0
+    np.testing.assert_allclose(float(c_nan["cin"].values[0]), float(c_zero["cin"].values[0]), rtol=1e-11, atol=1e-12)
+    assert float(c_nan["cape"].values[1]) < 1.0 and np.isnan(float(c_nan["cin"].values[1]))
+
+    # Streaming surface CAPE path (StreamingCapeCinAccumulator) parity for gmiscinv=NaN
+    ak_c = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    bk_c = np.array([0.1, 0.35, 0.625, 0.825, 0.95, 1.0])
+    ps_c = xr.DataArray(np.array([100_000.0, 100_000.0]), dims=("col",))
+    t_hyb = xr.DataArray(t_da.values, dims=("hybrid", "col"))
+    q_hyb = xr.DataArray(q_da.values, dims=("hybrid", "col"))
+    s_nan = diagnose_cape_cin(
+        t_hyb, q_hyb, hybrid_coefficients=(ak_c, bk_c), surface_pressure=ps_c,
+        config=CapeConfig(cape_type=1, gmiscinv=float("nan")), chunks={"hybrid": 2},
+    )
+    s_zero = diagnose_cape_cin(
+        t_hyb, q_hyb, hybrid_coefficients=(ak_c, bk_c), surface_pressure=ps_c,
+        config=CapeConfig(cape_type=1, gmiscinv=0.0), chunks={"hybrid": 2},
+    )
+    assert float(s_nan["cape"].values[0]) >= 1.0
+    np.testing.assert_allclose(float(s_nan["cin"].values[0]), float(s_zero["cin"].values[0]), rtol=1e-11, atol=1e-12)
+    assert float(s_nan["cape"].values[1]) < 1.0 and np.isnan(float(s_nan["cin"].values[1]))
+
+    # Multi-level MUCAPE (cape_type=2) & CLS+MUCAPE (cape_type=5) with dry upper scan level (CAPE < gcapemin)
+    # and convective lower boundary layer (CAPE >= gcapemin): upper level's NaN CIN must NOT poison best_cape/best_cin.
+    p_ml = np.array([20_000.0, 40_000.0, 60_000.0, 75_000.0, 90_000.0, 100_000.0])
+    t_ml = xr.DataArray(np.array([[215.0], [242.0], [268.0], [278.0], [290.0], [302.0]]), dims=("level", "col"), coords={"level": p_ml})
+    q_ml = xr.DataArray(np.array([[1e-5], [1e-4], [5e-4], [2e-3], [1e-2], [2e-2]]), dims=("level", "col"), coords={"level": p_ml})
+    cls_kw = dict(
+        t_cls=xr.DataArray(np.array([295.0]), dims=("col",)),
+        p_cls=xr.DataArray(np.array([101_000.0]), dims=("col",)),
+        rh_cls=xr.DataArray(np.array([0.4]), dims=("col",)),
+        pressure=t_ml.coords["level"],
+        surface_pressure=xr.DataArray(np.array([101_000.0]), dims=("col",)),
+    )
+    for ctype, extra_kw in (
+        (2, {"pressure": t_ml.coords["level"]}),
+        (5, cls_kw),
+    ):
+        m_nan = diagnose_cape_cin(t_ml, q_ml, config=CapeConfig(cape_type=ctype, gmiscinv=float("nan")), **extra_kw)
+        m_zero = diagnose_cape_cin(t_ml, q_ml, config=CapeConfig(cape_type=ctype, gmiscinv=0.0), **extra_kw)
+        assert float(m_nan["cape"].values[0]) >= 1.0
+        np.testing.assert_allclose(float(m_nan["cape"].values[0]), float(m_zero["cape"].values[0]), rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(float(m_nan["cin"].values[0]), float(m_zero["cin"].values[0]), rtol=1e-11, atol=1e-12)
+
+    # 3. Legacy kwargs CAPE validation matches CapeConfig + ACHMT + SimRefMaxConfig
+    for bad_kw in (
+        {"ntcvim": 0},
+        {"gcapepsd": -0.1},
+        {"gcapepsd": float("nan")},
+        {"ncapepsd": 0},
+        {"gcapemin": -1.0},
+        {"gcinmax": 1.0},
+        {"gmiscinv": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            diagnose_cape_cin(t_da, q_da, pressure=t_da.coords["level"], **bad_kw)
+
+    a = np.array([288.0])
+    for bad_achmt in (
+        {"default_z_low": -1.0},
+        {"default_z_low": 0.0},
+        {"default_z_low": float("nan")},
+        {"default_p_surf": -500.0},
+        {"default_p_surf": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            fp.diagnose_surface_achmt(
+                a, a * 0 + 0.006, a * 0 + 4.0, a * 0 + 2.0,
+                a + 2.0, a * 0 + 0.008, a * 0 + 0.05, a * 0 + 0.01,
+                **bad_achmt,
+            )
+
+    with pytest.raises((TypeError, ValueError)):
+        fp.SimRefMaxConfig(clip_non_negative="false")  # type: ignore[arg-type]
+
+    # 4. Summary config fixes: PblHeightConfig, GravityWaveConfig, ConvectionDiagConfig
+    g = 9.80665
+    with pytest.raises(ValueError, match="parcel_excess_k"):
+        fpp.diagnose_pbl_height(
+            np.full((4, 1), 6.0), np.zeros((4, 1)),
+            np.array([[286.0], [287.0], [288.0], [289.0]]),
+            np.full((4, 1), 0.008),
+            np.array([[1500.0], [800.0], [300.0], [20.0]]) * g,
+            axis=0,
+            config=PblHeightConfig(parcel_excess_k=2.0),
+        )
+
+    assert fpp.GravityWaveConfig().to_gwd_constants() == fpp.GravityWaveConstants()
+    assert fpp.ConvectionDiagConfig().to_convection_constants() == fpp.ConvectionConstants()
+    with pytest.raises(ValueError, match="include_non_orographic"):
+        fpp.diagnose_spectral_gwd(
+            np.full((2, 1), 250.0), np.ones((2, 1)), np.ones((2, 1)),
+            np.array([[50000.0], [90000.0]]), np.array([[40000.0], [70000.0], [100000.0]]),
+            np.array([[50000.0], [5000.0]]), np.array([0.0]), np.array([0.01]),
+            gwd_constants=fpp.GravityWaveConfig(include_non_orographic=False),
+            axis=0,
+        )

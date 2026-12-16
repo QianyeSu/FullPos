@@ -125,6 +125,7 @@ def interpolate_to_pressure(
     target_orography=None,
     orography_is_geopotential: bool = True,
     pdpblc: float = 0.0,
+    use_ctstar: bool | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     auto_stream: bool | None = None,
@@ -244,6 +245,7 @@ def interpolate_to_pressure(
                 source_orography=oro1_da,
                 target_orography=oro2_da,
                 pdpblc=pdpblc,
+                use_ctstar=use_ctstar,
                 require_all_core=can_apache,
                 constants=tc,
             )
@@ -401,6 +403,7 @@ def _interpolate_pressure_coupled(
     source_orography: xr.DataArray | None = None,
     target_orography: xr.DataArray | None = None,
     pdpblc: float = 0.0,
+    use_ctstar: bool | None = None,
     require_all_core: bool = True,
     constants=None,
 ) -> dict[str, xr.DataArray]:
@@ -520,13 +523,16 @@ def _interpolate_pressure_coupled(
                 if oro2_aligned is None
                 else _flatten_surface_columns(_surface_block(oro2_aligned, selection))
             )
-            use_ctstar = oro1_flat is not None or oro2_flat is not None
             eff_pdpblc = float(pdpblc)
         else:
             oro1_flat = None
             oro2_flat = None
-            use_ctstar = False
             eff_pdpblc = 0.0
+        eff_use_ctstar = (
+            bool(use_ctstar)
+            if use_ctstar is not None
+            else (oro1_flat is not None or oro2_flat is not None)
+        )
 
         nt, nu, nv, nq, ntrs = _vertical_native.apache_remap_927(
             _flatten_hybrid_columns(t_block, hybrid_dim, dtype=work_dtype),
@@ -577,7 +583,7 @@ def _interpolate_pressure_coupled(
             target_orography=oro2_flat,
             enable_lescale=bool(lescale),
             pdpblc=eff_pdpblc,
-            use_ctstar=use_ctstar,
+            use_ctstar=eff_use_ctstar,
             constants=constants,
         )
         pairs: list[tuple[str, np.ndarray]] = [(t_n, nt)]

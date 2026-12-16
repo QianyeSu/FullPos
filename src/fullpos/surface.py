@@ -28,7 +28,7 @@ from ._resource_budget import (
     resolve_slab_chunk_size,
     scoped_threads,
 )
-from ._vertical.config import _check_finite_real, _check_nonneg, _check_pos
+from ._vertical.config import _check_bool, _check_finite_real, _check_nonneg, _check_pos
 from ._xarray_compat import (
     import_xarray,
     is_dask_array,
@@ -1795,6 +1795,9 @@ class SimRefMaxConfig:
     def __post_init__(self) -> None:
         _check_nonneg(self.max_height_m, "SimRefMaxConfig.max_height_m")
         _check_pos(self.gravity, "SimRefMaxConfig.gravity")
+        _check_bool(self.geopotential_is_geopotential, "SimRefMaxConfig.geopotential_is_geopotential")
+        _check_bool(self.orography_is_geopotential, "SimRefMaxConfig.orography_is_geopotential")
+        _check_bool(self.clip_non_negative, "SimRefMaxConfig.clip_non_negative")
         _check_finite_real(self.min_val, "SimRefMaxConfig.min_val")
 
     def to_dict(self) -> dict[str, Any]:

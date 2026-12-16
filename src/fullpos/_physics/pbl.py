@@ -793,6 +793,11 @@ def diagnose_pbl_height(
     resolved_pbl = coerce_pbl_constants(pbl_constants)
     resolved_cfg = coerce_pbl_height_config(config)
     if resolved_cfg is not None:
+        if resolved_cfg.parcel_excess_k != _DEFAULT_PBL_HEIGHT_CONFIG.parcel_excess_k:
+            raise ValueError(
+                "PblHeightConfig.parcel_excess_k is not used by VDFDPBL (diagnose_pbl_height); "
+                "use diagnose_edmf_pbl with ConvectionConstants(vdf_parcel_excess_k=...) instead"
+            )
         cfg_ri = float(resolved_cfg.ri_crit)
         if resolved_pbl is not None:
             if resolved_pbl.ri_crit != 0.25 and resolved_pbl.ri_crit != cfg_ri:

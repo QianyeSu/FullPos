@@ -92,10 +92,10 @@ fn stack_columns(
 fn config_and_constants_defaults_and_validation() {
     let cfg = GravityWaveConfig::default();
     assert!(cfg.include_non_orographic);
-    assert_eq!(cfg.critical_froude, 0.5);
+    assert_eq!(cfg.critical_froude, 0.40);
     let from_cfg = cfg.to_gwd_constants();
-    assert_eq!(from_cfg.gfrcrit, 0.5);
-    assert!(!from_cfg.is_default());
+    assert_eq!(from_cfg.gfrcrit, 0.40);
+    assert!(from_cfg.is_default());
 
     let def = GravityWaveConstants::default();
     assert!(def.is_default());

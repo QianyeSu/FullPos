@@ -1829,7 +1829,7 @@ pub(crate) fn surf_res_core(
                     ZRGSO_WE[s_idx][8].max(c.zeps2) + ztcor,
                     c,
                 ),
-                2 | 5 | 7 | 8 => nonveg_surface_resistance(
+                2 | 5 | 7 | 8 | 10 => nonveg_surface_resistance(
                     sp,
                     zhenry,
                     reactivity,

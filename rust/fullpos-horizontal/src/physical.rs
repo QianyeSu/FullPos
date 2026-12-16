@@ -1764,6 +1764,18 @@ fn diagnose_surface_achmt_impl<T: FullposFloat>(
             "screen heights must be finite and non-negative".to_string(),
         ));
     }
+    if !options.default_z_low.is_finite() || options.default_z_low <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "default_z_low must be finite and positive, got {}",
+            options.default_z_low
+        )));
+    }
+    if !options.default_p_surf.is_finite() || options.default_p_surf <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "default_p_surf must be finite and positive, got {}",
+            options.default_p_surf
+        )));
+    }
 
     let z_t = options.screen_height_t;
     let z_u = options.screen_height_u;

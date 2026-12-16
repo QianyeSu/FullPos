@@ -15,8 +15,8 @@ use crate::constants::{
 };
 use crate::diagnostics::{
     eval_troplev_wmo_layer, eval_wmo_crossing_candidate, fast_foew_f64_with_tc, fortran_step,
-    fpcincape_step_point_undiluted, CapeBounds, CapeCinResult, CapeConfig, CapeParcelState,
-    SrhResult, StormMotionMode, TropopauseConfig, TropopauseResult,
+    fpcincape_step_point_undiluted, validate_cape_config, CapeBounds, CapeCinResult, CapeConfig,
+    CapeParcelState, SrhResult, StormMotionMode, TropopauseConfig, TropopauseResult,
 };
 use crate::fast_math::{fast_ln_f64, foqs_with_tc};
 use crate::hydrostatic::gprcp_point_with;
@@ -2840,16 +2840,12 @@ impl StreamingCapeCinAccumulator {
                 "StreamingCapeCinAccumulator does not support entrainment (pentra/ladae), mixed-layer (pmldep/ldmul), or screen-level (lneige/gcapepsd/ncapepsd) CapeConfig overrides".to_string(),
             ));
         }
-        if config.ncapeiter == 0 {
-            return Err(FullposError::InvalidArgument(
-                "ncapeiter must be >= 1".to_string(),
-            ));
-        }
         let bounds = CapeBounds::from_runtime_config();
         bounds.validate()?;
         let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, orog, constants)?;
         let ncol = hydro.ncol();
         let nlev = hydro.nlev();
+        validate_cape_config(&config, nlev)?;
         let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, weather_seam_dir(&hydro), true)?;
         seam.fill_nan();
         Ok(Self {
@@ -3227,8 +3223,11 @@ impl StreamingCapeCinAccumulator {
                 if !ca.is_finite() || !ci.is_finite() {
                     return f64::NAN;
                 }
-                let zbincape = fortran_step(ca - gcapemin);
-                zbincape * gcinmax.min(ci) + (1.0 - zbincape) * gmiscinv
+                if ca >= gcapemin {
+                    gcinmax.min(ci)
+                } else {
+                    gmiscinv
+                }
             })
             .collect()
     }

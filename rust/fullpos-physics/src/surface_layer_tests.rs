@@ -1116,4 +1116,58 @@ fn surface_layer_sea_ice_and_ocean_skin_legacy_constants_work() {
         650.0, -60.0, -15.0, -90.0, -0.04, 0.02, 4.0, 1.5, 273.5, 273.2, 0.0, 0.0, &cfg, None,
     );
     assert_ne!(alpha_floor.t_skin, alpha_floor_def.t_skin);
+
+    // NaN propagation in voskin_with_thermo across cool-skin fluxes and Langmuir Stokes drift
+    let cool_cfg = OceanSkinConfig {
+        cool_skin: true,
+        warm_layer: false,
+        ..OceanSkinConfig::default()
+    };
+    let slr_nan = voskin_point(
+        0.0,
+        f64::NAN,
+        0.0,
+        0.0,
+        0.05,
+        0.0,
+        4.0,
+        0.0,
+        300.0,
+        300.0,
+        0.0,
+        0.0,
+        &cool_cfg,
+        None,
+    );
+    assert!(slr_nan.delta_cool.is_nan() && slr_nan.t_skin.is_nan());
+
+    let lang_cfg = OceanSkinConfig {
+        cool_skin: true,
+        warm_layer: true,
+        langmuir: true,
+        ..OceanSkinConfig::default()
+    };
+    // Warm-layer positive zdl with u_stokes = NaN must propagate NaN instead of clamping to 0.0
+    let stokes_fin = voskin_point(
+        650.0, -60.0, -15.0, -90.0, -0.04, 0.02, 4.0, 1.5, 298.2, 298.0, 0.08, 0.02, &lang_cfg,
+        None,
+    );
+    assert!(stokes_fin.delta_warm > 0.0);
+    let stokes_nan = voskin_point(
+        650.0,
+        -60.0,
+        -15.0,
+        -90.0,
+        -0.04,
+        0.02,
+        4.0,
+        1.5,
+        298.2,
+        298.0,
+        f64::NAN,
+        0.02,
+        &lang_cfg,
+        None,
+    );
+    assert!(stokes_nan.delta_warm.is_nan() && stokes_nan.t_skin.is_nan());
 }

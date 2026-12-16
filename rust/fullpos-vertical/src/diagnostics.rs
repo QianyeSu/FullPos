@@ -3450,8 +3450,11 @@ impl CapeParcelState {
         if !self.pcape.is_finite() || !self.pcin.is_finite() {
             return (f64::NAN, f64::NAN, -1, -1, -1);
         }
-        let zbincape = fortran_step(self.pcape - cfg.gcapemin);
-        let pcin = zbincape * cfg.gcinmax.min(self.pcin) + (1.0 - zbincape) * cfg.gmiscinv;
+        let pcin = if self.pcape >= cfg.gcapemin {
+            cfg.gcinmax.min(self.pcin)
+        } else {
+            cfg.gmiscinv
+        };
         (self.pcape, pcin, self.klcl, self.kfcl, self.klnb)
     }
 }
@@ -4553,11 +4556,12 @@ fn scan_cape_launch_levels(
     let mut best_el = -1_i32;
     let mut pmlcape = 0.0_f64;
 
+    let gmiscinv_is_nan = cfg.gmiscinv.is_nan();
     let mut update_best = |j_lvl: usize, (c, ci, lcl, lfc, el): (f64, f64, i32, i32, i32)| {
         if is_mixed_layer && j_lvl == klev {
             pmlcape = c;
         }
-        if !c.is_finite() || !ci.is_finite() {
+        if !c.is_finite() || (!ci.is_finite() && !(c < cfg.gcapemin && gmiscinv_is_nan)) {
             best_cape = f64::NAN;
             best_cin = f64::NAN;
             best_lcl = -1;
@@ -4766,7 +4770,10 @@ fn fpcica_col(
                 pt, prp, pqv, ilev, ntcvim, false, cfg, scratch, bounds, thermo,
             );
 
-            if cls_res.0.is_nan() || cls_res.1.is_nan() || best_cape.is_nan() || best_cin.is_nan() {
+            let fatal_nan = |c: f64, ci: f64| {
+                !c.is_finite() || (!ci.is_finite() && !(c < cfg.gcapemin && cfg.gmiscinv.is_nan()))
+            };
+            if fatal_nan(cls_res.0, cls_res.1) || fatal_nan(best_cape, best_cin) {
                 pack((f64::NAN, f64::NAN, -1, -1, -1), prp, 0.0)
             } else if cls_res.0 >= best_cape {
                 pack(cls_res, &ext_p[..=klev], 0.0)
@@ -4790,7 +4797,7 @@ fn fpcica_col(
 }
 
 /// Validate `CapeConfig`.
-fn validate_cape_config(cfg: &CapeConfig, nlev: usize) -> Result<()> {
+pub(crate) fn validate_cape_config(cfg: &CapeConfig, nlev: usize) -> Result<()> {
     if !matches!(cfg.cape_type, 1 | 2 | 3 | 5 | 6) {
         return Err(FullposError::InvalidArgument(format!(
             "unsupported cape_type {} (expected 1=surface, 2=most_unstable, 3=cls, 5=most_unstable_cls, 6=mixed_layer)",
@@ -4800,6 +4807,22 @@ fn validate_cape_config(cfg: &CapeConfig, nlev: usize) -> Result<()> {
     if cfg.ncapeiter == 0 {
         return Err(FullposError::InvalidArgument(
             "ncapeiter must be >= 1".to_string(),
+        ));
+    }
+    if cfg.ntcvim == 0 {
+        return Err(FullposError::InvalidArgument(
+            "ntcvim must be >= 1".to_string(),
+        ));
+    }
+    if !cfg.gcapepsd.is_finite() || !(0.0..=1.0).contains(&cfg.gcapepsd) {
+        return Err(FullposError::InvalidArgument(format!(
+            "gcapepsd must be finite and in [0, 1], got {}",
+            cfg.gcapepsd
+        )));
+    }
+    if cfg.ncapepsd == Some(0) {
+        return Err(FullposError::InvalidArgument(
+            "ncapepsd must be >= 1 when provided".to_string(),
         ));
     }
     if nlev < 2 {
@@ -4817,6 +4840,24 @@ fn validate_cape_config(cfg: &CapeConfig, nlev: usize) -> Result<()> {
         return Err(FullposError::InvalidArgument(format!(
             "pmldep must be non-negative and finite, got {}",
             cfg.pmldep
+        )));
+    }
+    if !cfg.gcapemin.is_finite() || cfg.gcapemin < 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "gcapemin must be non-negative and finite, got {}",
+            cfg.gcapemin
+        )));
+    }
+    if !cfg.gcinmax.is_finite() || cfg.gcinmax > 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "gcinmax must be <= 0 and finite, got {}",
+            cfg.gcinmax
+        )));
+    }
+    if cfg.gmiscinv.is_infinite() {
+        return Err(FullposError::InvalidArgument(format!(
+            "gmiscinv must not be infinite, got {}",
+            cfg.gmiscinv
         )));
     }
     Ok(())
@@ -8651,8 +8692,11 @@ mod tier1_parity_tests {
             let zqvdry = zqv1 + zmix * (zqvin[k] - zqv1);
             zqv = zdelta * zqvmoist + (1.0 - zdelta) * zqvdry;
         }
-        let zb = fortran_step(pcape - cfg.gcapemin);
-        pcin = zb * cfg.gcinmax.min(pcin) + (1.0 - zb) * cfg.gmiscinv;
+        pcin = if pcape >= cfg.gcapemin {
+            cfg.gcinmax.min(pcin)
+        } else {
+            cfg.gmiscinv
+        };
         (pcape, pcin, klcl, kfcl, klnb)
     }
 
@@ -10187,5 +10231,58 @@ mod tier1_parity_tests {
         )
         .unwrap();
         assert!(thw_f32.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn test_cape_gmiscinv_nan_and_config_validation() {
+        let cfg = CapeConfig {
+            gmiscinv: f64::NAN,
+            ..CapeConfig::default()
+        };
+        let mut st_conv = CapeParcelState::new(280.0, 0.01, Some(0.01), 0.01);
+        st_conv.pcape = 250.0;
+        st_conv.pcin = -42.0;
+        st_conv.klcl = 1;
+        st_conv.kfcl = 2;
+        st_conv.klnb = 4;
+        let (cape, cin, _, _, _) = st_conv.finalize(&cfg);
+        assert_eq!(cape, 250.0);
+        assert_eq!(cin, -42.0);
+
+        let st_sub = CapeParcelState {
+            pcape: 0.2,
+            ..st_conv
+        };
+        let (_, cin_sub, _, _, _) = st_sub.finalize(&cfg);
+        assert!(cin_sub.is_nan());
+
+        for bad in [
+            CapeConfig {
+                ntcvim: 0,
+                ..CapeConfig::default()
+            },
+            CapeConfig {
+                gcapepsd: 1.5,
+                ..CapeConfig::default()
+            },
+            CapeConfig {
+                ncapepsd: Some(0),
+                ..CapeConfig::default()
+            },
+            CapeConfig {
+                gcapemin: -1.0,
+                ..CapeConfig::default()
+            },
+            CapeConfig {
+                gcinmax: 1.0,
+                ..CapeConfig::default()
+            },
+            CapeConfig {
+                gmiscinv: f64::INFINITY,
+                ..CapeConfig::default()
+            },
+        ] {
+            assert!(validate_cape_config(&bad, 5).is_err());
+        }
     }
 }

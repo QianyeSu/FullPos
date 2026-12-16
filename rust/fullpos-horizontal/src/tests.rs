@@ -5819,4 +5819,37 @@ fn horizontal_surface_constants_parity_validation_and_sensitivity() {
     .unwrap();
     assert_ne!(achmt_cus.t2m, achmt_def.t2m);
     assert_ne!(achmt_cus.u10m, achmt_def.u10m);
+
+    for (dzl, dps) in [
+        (-1.0, 101_325.0),
+        (0.0, 101_325.0),
+        (f64::NAN, 101_325.0),
+        (10.0, -500.0),
+        (10.0, 0.0),
+        (10.0, f64::INFINITY),
+    ] {
+        let mut bad_opts = achmt_opts;
+        bad_opts.default_z_low = dzl;
+        bad_opts.default_p_surf = dps;
+        let err = diagnose_surface_achmt_with_constants(
+            &[285.0],
+            &[0.007],
+            &[4.0],
+            &[2.0],
+            &[289.0],
+            &[0.010],
+            &[0.05],
+            &[0.01],
+            None,
+            None,
+            bad_opts,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            fullpos_core::FullposError::InvalidArgument(_)
+        ));
+    }
 }
