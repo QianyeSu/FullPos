@@ -750,3 +750,113 @@ fn pbl_rplrg_validation_and_sensitivity() {
             .unwrap();
     assert_ne!(tofd_cus, tofd_def);
 }
+
+#[test]
+fn pbl_nan_propagation() {
+    let nan = f64::NAN;
+
+    let ws_nan = diagnose_convective_velocity_scale_batch(
+        &[nan, -0.1],
+        &[-1.0e-5, -1.0e-5],
+        &[295.0, 295.0],
+        &[0.01, 0.01],
+        &[800.0, 800.0],
+        None,
+    )
+    .unwrap();
+    assert!(ws_nan.w_star[0].is_nan());
+    assert!(ws_nan.w_star[1] > 0.0);
+
+    let tofd_nan = diagnose_tofd_batch(
+        &[10.0, 12.0],
+        &[4.0, 3.0],
+        &[nan, 100.0 * 9.80665],
+        &[25.0],
+        2,
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(tofd_nan[0].is_nan());
+    assert!(tofd_nan[1].is_finite());
+
+    let u3 = [10.0, nan, 5.0];
+    let v3 = [0.0, 1.0, 2.0];
+    let geom3 = [2000.0 * 9.80665, 1000.0 * 9.80665, 100.0 * 9.80665];
+    let zeros = [0.0; 3];
+    let edr_nan = diagnose_turbulence_edr_batch_with_constants(
+        &u3,
+        &v3,
+        &[nan, 1.0e-4, 1.0e-4],
+        &zeros,
+        &zeros,
+        &zeros,
+        &zeros,
+        3,
+        1,
+        0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(edr_nan.edr_cat[0].is_nan());
+    assert!(edr_nan.edr_cat[1].is_nan());
+
+    let p3 = [70000.0, 85000.0, 99000.0];
+    let t3 = [270.0, 280.0, 290.0];
+    let ri3 = [1.0, nan, 1.0];
+    let cat_nan = diagnose_cat_ellrod_batch(
+        &[15.0, 10.0, 5.0],
+        &v3,
+        &t3,
+        &p3,
+        &geom3,
+        &zeros,
+        &zeros,
+        &zeros,
+        &zeros,
+        3,
+        1,
+        1,
+        Some(&ri3),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(cat_nan.edr_ellrod[1].is_nan());
+
+    // Refractivity ducting: NaN inside a trapping layer must propagate to dndz_min.
+    let mut duct_acc = StreamingDuctingAccumulator::<f64>::new(4, 1, None, None).unwrap();
+    let d_t = [265.0, 282.0, 286.0, 280.0];
+    let d_q = [0.001, nan, 0.002, 0.014];
+    let d_p = [75000.0, 90000.0, 95000.0, 100000.0];
+    let d_g = [
+        2500.0 * 9.80665,
+        1000.0 * 9.80665,
+        500.0 * 9.80665,
+        50.0 * 9.80665,
+    ];
+    duct_acc.feed_chunk(&d_t, &d_q, &d_p, &d_g, 0, 4).unwrap();
+    let duct_out = duct_acc.finalize().unwrap();
+    assert!(duct_out.dndz_min[0].is_nan());
+
+    let blh_nan = diagnose_pbl_height_batch(
+        &[10.0, 5.0],
+        &[0.0, 0.0],
+        &[280.0, 285.0],
+        &[0.006, 0.008],
+        &[1000.0 * 9.80665, 50.0 * 9.80665],
+        2,
+        1,
+        Some(&[nan]),
+        Some(&[0.0]),
+        None,
+    )
+    .unwrap();
+    assert!(blh_nan.w_star.unwrap()[0].is_nan());
+}

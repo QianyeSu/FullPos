@@ -949,3 +949,58 @@ fn convection_rticecu_offsets_validation_and_selection() {
     assert_eq!(rc_unglac.inv_rticecu_span, 1.0 / 18.0);
     assert_eq!(rc_unglac.rtbercu_offset, 7.5);
 }
+
+#[test]
+fn convection_cape_and_cloud_diag_nan_propagation() {
+    let nlev = 18;
+    let ncol = 2;
+    let (p_u, ph_u, t_u, q_u, _, _) = build_sounding(nlev, 302.0, 0.020, 0.0072, 0.78);
+    let mut p = vec![0.0; nlev * ncol];
+    let mut t = vec![0.0; nlev * ncol];
+    let mut q = vec![0.0; nlev * ncol];
+    let mut p_h = vec![0.0; (nlev + 1) * ncol];
+    for k in 0..nlev {
+        p[k * ncol] = p_u[k];
+        p[k * ncol + 1] = p_u[k];
+        t[k * ncol] = t_u[k];
+        t[k * ncol + 1] = t_u[k];
+        q[k * ncol] = q_u[k];
+        q[k * ncol + 1] = q_u[k];
+    }
+    t[5 * ncol + 1] = f64::NAN;
+    for k in 0..=nlev {
+        p_h[k * ncol] = ph_u[k];
+        p_h[k * ncol + 1] = ph_u[k];
+    }
+
+    let cape_res =
+        diagnose_cape_cin_batch(&p, &p_h, &t, &q, nlev, ncol, None, false, None).unwrap();
+    assert!(cape_res.mucape[0].is_finite());
+    assert!(cape_res.mucape[1].is_nan());
+    assert!(cape_res.mucin[1].is_nan());
+
+    let zeros_full = vec![0.0; nlev * ncol];
+    let cdiag = diagnose_convective_cloud_diag_batch(
+        &zeros_full,
+        &zeros_full,
+        &zeros_full,
+        &[f64::NAN, 0.01],
+        &[10_u32, 10_u32],
+        &[2_u32, 2_u32],
+        &[true, true],
+        None,
+        None,
+        None,
+        1,
+        1,
+        true,
+        false,
+        false,
+        nlev,
+        ncol,
+        None,
+    )
+    .unwrap();
+    assert!(cdiag.arprc[0].is_nan());
+    assert!(cdiag.arprc[1].is_finite());
+}

@@ -48,8 +48,8 @@ pub use runtime_config::{
     RuntimeConfigUpdate,
 };
 pub use thermo::{
-    clamp_max_nan, clamp_min_nan, eval_troplev_stability_hit, troplev_stability_col,
-    wind_gust_turbulent_term, wind_gust_turbulent_term_with_ratio,
+    clamp_max_nan, clamp_min_nan, clamp_nan, eval_troplev_stability_hit, max_nan, min_nan,
+    troplev_stability_col, wind_gust_turbulent_term, wind_gust_turbulent_term_with_ratio,
 };
 pub use thermo_constants::ThermodynamicConstants;
 pub use thread_pool::{

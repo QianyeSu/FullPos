@@ -398,3 +398,183 @@ fn cdnc_activation_prognostic_and_climatology_consistency() {
     assert!((rho0 - 85000.0 / (RD * 275.0)).abs() < 1e-14);
     assert!(RTT > 273.0);
 }
+
+#[test]
+fn radiation_microphysics_nan_propagation_and_finite_aer_cld_parity() {
+    let nan = f64::NAN;
+
+    // 1. COS_SZA: NaN sin_decl or sin_lat/lon_rad must propagate NaN cleanly.
+    let sza_nan = diagnose_cos_sza_batch(
+        &[0.0, nan],
+        &[0.5, 0.5],
+        0.0,
+        1.0,
+        RPI,
+        900.0,
+        1,
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(sza_nan[0].is_finite() && sza_nan[1].is_nan());
+
+    // 2. Martin liquid effective radius: t = NaN must yield NaN rather than min_re_um.
+    let p = vec![85000.0, 85000.0];
+    let t = vec![280.0, nan];
+    let cc = vec![0.6, 0.6];
+    let ql = vec![2e-4, 2e-4];
+    let qr = vec![5e-5, 5e-5];
+    let land = vec![0.0, 0.0];
+    let re_martin = diagnose_liquid_effective_radius_batch(
+        &p,
+        &t,
+        &cc,
+        &ql,
+        &qr,
+        &land,
+        None,
+        None,
+        None,
+        1,
+        2,
+        LiquidEffectiveRadiusScheme::Martin,
+    )
+    .unwrap();
+    assert!(re_martin[0].is_finite());
+    assert!(re_martin[1].is_nan());
+
+    let re_land = diagnose_liquid_effective_radius_batch(
+        &p,
+        &[280.0, 280.0],
+        &cc,
+        &ql,
+        &qr,
+        &[0.0, nan],
+        None,
+        None,
+        None,
+        1,
+        2,
+        LiquidEffectiveRadiusScheme::LandSea,
+    )
+    .unwrap();
+    assert!(re_land[0].is_finite() && re_land[1].is_nan());
+
+    // 3. Ice effective radius: LiouOu t = NaN and SunRikus sin_lat = [0.0, NaN] must yield NaN.
+    let qi = vec![5e-5, 5e-5];
+    let qs = vec![1e-5, 1e-5];
+    let re_lo = diagnose_ice_effective_radius_batch(
+        &p,
+        &[230.0, nan],
+        &cc,
+        &qi,
+        &qs,
+        &[0.0, 0.0],
+        None,
+        1,
+        2,
+        IceEffectiveRadiusScheme::LiouOu,
+    )
+    .unwrap();
+    assert!(re_lo[0].is_finite() && re_lo[1].is_nan());
+
+    let re_sr = diagnose_ice_effective_radius_batch(
+        &[30000.0, 30000.0],
+        &[230.0, 230.0],
+        &[0.5, 0.5],
+        &qi,
+        &qs,
+        &[0.0, nan],
+        None,
+        1,
+        2,
+        IceEffectiveRadiusScheme::SunRikus,
+    )
+    .unwrap();
+    assert!(re_sr[0].is_finite() && re_sr[1].is_nan());
+
+    // 4. AER_CLD: aero_ss = NaN must yield NaN while finite aero_* = 0.0 preserves zepstau floor.
+    let aero_zero = [0.0, 0.0];
+    let aero_zepstau = [1.0e-20, 1.0e-20];
+    let cdnc_zero = diagnose_cdnc_activation_batch(
+        &aero_zero,
+        &aero_zero,
+        &aero_zero,
+        &aero_zero,
+        &aero_zero,
+        &[275.0, 220.0],
+        &[85000.0, 25000.0],
+        &[2e-4, 0.0],
+        &[0.0, 3e-5],
+        &[0.5, 0.5],
+        2,
+        1,
+    )
+    .unwrap();
+    let cdnc_zepstau = diagnose_cdnc_activation_batch(
+        &aero_zepstau,
+        &aero_zepstau,
+        &aero_zepstau,
+        &aero_zepstau,
+        &aero_zepstau,
+        &[275.0, 220.0],
+        &[85000.0, 25000.0],
+        &[2e-4, 0.0],
+        &[0.0, 3e-5],
+        &[0.5, 0.5],
+        2,
+        1,
+    )
+    .unwrap();
+    assert!(cdnc_zero.pccn[0].is_finite() && cdnc_zero.pccn[0] > 0.0);
+    assert!((cdnc_zero.pccn[0] - cdnc_zepstau.pccn[0]).abs() <= 1e-12);
+    assert!((cdnc_zero.pre_liq[0] - cdnc_zepstau.pre_liq[0]).abs() <= 1e-12);
+    assert!((cdnc_zero.plcrit_aer[0] - cdnc_zepstau.plcrit_aer[0]).abs() <= 1e-12);
+    assert!(cdnc_zero.pnice[1].is_finite() && cdnc_zero.pre_ice[1].is_finite());
+
+    let cdnc_nan = diagnose_cdnc_activation_batch(
+        &[nan, 0.0],
+        &aero_zero,
+        &aero_zero,
+        &aero_zero,
+        &[0.0, nan],
+        &[275.0, 220.0],
+        &[85000.0, 25000.0],
+        &[2e-4, 0.0],
+        &[0.0, 3e-5],
+        &[0.5, 0.5],
+        2,
+        1,
+    )
+    .unwrap();
+    assert!(cdnc_nan.pccn[0].is_nan());
+    assert!(cdnc_nan.pre_liq[0].is_nan());
+    assert!(cdnc_nan.plcrit_aer[0].is_nan());
+    assert!(cdnc_nan.pnice[1].is_nan());
+    assert!(cdnc_nan.pre_ice[1].is_nan());
+    assert!(cdnc_nan.picrit_aer[1].is_nan());
+
+    // 5. AER_CLCLD climatology NaN propagation.
+    let paph_clim = [75000.0, 85000.0];
+    let clim_nan = diagnose_cdnc_activation_climatology_batch(
+        &[nan],
+        &[0.005],
+        &[0.002],
+        &[0.001],
+        &paph_clim,
+        &[80000.0],
+        &[275.0],
+        &[4e-3],
+        None,
+        &[2e-4],
+        &[0.0],
+        &[0.5],
+        1,
+        1,
+    )
+    .unwrap();
+    assert!(clim_nan.pccn[0].is_nan());
+    assert!(clim_nan.pre_liq[0].is_nan());
+    assert!(clim_nan.plcrit_aer[0].is_nan());
+}

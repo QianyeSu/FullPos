@@ -19,7 +19,7 @@ use fullpos_core::constants::{RDAY, RPI};
 use fullpos_core::streaming::{for_each_col_tile_work, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::thermo_constants::{resolve_custom_thermo, CustomThermo, ThermoConstSource};
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{clamp_max_nan, clamp_min_nan, clamp_nan, FullposError, FullposFloat, Result};
 
 use crate::aerosol::{
     rh_table_index, ALF_532_BC, ALF_532_DD, ALF_532_SS, ALF_532_SU, ALF_550_BC, ALF_550_DD,
@@ -634,17 +634,19 @@ fn cos_sza_point_f64(sin_lat: f64, lon_rad: f64, p: &CosSzaParams) -> f64 {
     if !sin_lat.is_finite() || !lon_rad.is_finite() {
         return f64::NAN;
     }
-    let cos_lat = (1.0 - sin_lat * sin_lat).max(0.0).sqrt();
+    let cos_lat = clamp_min_nan(1.0 - sin_lat * sin_lat, 0.0).sqrt();
     let sin_dec_sin_lat = p.sin_decl * sin_lat;
     let cos_dec_cos_lat = p.cos_decl * cos_lat;
 
     if !p.average_sza {
-        return (sin_dec_sin_lat - p.cos_decl * p.cos_solar_time * cos_lat * lon_rad.cos()
-            + p.cos_decl * p.sin_solar_time * cos_lat * lon_rad.sin())
-        .max(0.0);
+        return clamp_min_nan(
+            sin_dec_sin_lat - p.cos_decl * p.cos_solar_time * cos_lat * lon_rad.cos()
+                + p.cos_decl * p.sin_solar_time * cos_lat * lon_rad.sin(),
+            0.0,
+        );
     }
 
-    let cos_ha_sunset = -p.tan_decl * sin_lat / cos_lat.max(p.min_cos_lat_eps);
+    let cos_ha_sunset = -p.tan_decl * sin_lat / clamp_min_nan(cos_lat, p.min_cos_lat_eps);
     if cos_ha_sunset > 1.0 {
         return 0.0;
     }
@@ -662,8 +664,8 @@ fn cos_sza_point_f64(sin_lat: f64, lon_rad: f64, p: &CosSzaParams) -> f64 {
         if ha_end <= -ha_sunset || ha_start >= ha_sunset {
             return 0.0;
         }
-        ha_start = ha_start.max(-ha_sunset).min(ha_sunset);
-        ha_end = ha_end.max(-ha_sunset).min(ha_sunset);
+        ha_start = clamp_nan(ha_start, -ha_sunset, ha_sunset);
+        ha_end = clamp_nan(ha_end, -ha_sunset, ha_sunset);
     }
 
     let mu0 = if p.radiation_timestep {
@@ -677,7 +679,7 @@ fn cos_sza_point_f64(sin_lat: f64, lon_rad: f64, p: &CosSzaParams) -> f64 {
         (sin_dec_sin_lat * (ha_end - ha_start) + cos_dec_cos_lat * (ha_end.sin() - ha_start.sin()))
             / (2.0 * p.half_dt_rad)
     };
-    mu0.max(0.0)
+    clamp_min_nan(mu0, 0.0)
 }
 
 /// Compute cosine of solar zenith angle following OpenIFS CY50R1 `cos_sza.F90`.
@@ -739,7 +741,7 @@ pub fn diagnose_cos_sza_batch_with_constants<T: FullposFloat>(
         half_dt_rad,
         solar_time_start: solar_time_rad - half_dt_rad,
         solar_time_end: solar_time_rad + half_dt_rad,
-        tan_decl: sin_decl / cos_decl.max(c.min_cos_decl_eps),
+        tan_decl: sin_decl / clamp_min_nan(cos_decl, c.min_cos_decl_eps),
         radiation_timestep,
         average_sza,
         min_cos_lat_eps: c.min_cos_lat_eps,
@@ -853,7 +855,9 @@ fn liquid_effective_radius_row_f64(
         }
         LiquidEffectiveRadiusScheme::LandSea => {
             for j in 0..len {
-                out[j] = if land_frac[j] < c.land_threshold {
+                out[j] = if !land_frac[j].is_finite() {
+                    f64::NAN
+                } else if land_frac[j] < c.land_threshold {
                     c.sea_fixed_re_um
                 } else {
                     c.land_fixed_re_um
@@ -865,7 +869,16 @@ fn liquid_effective_radius_row_f64(
             for j in 0..len {
                 let cc_val = cc[j];
                 let q_tot = ql[j] + qr[j];
-                if cc_val >= c.min_cloud_frac && q_tot > 0.0 {
+                if !cc_val.is_finite()
+                    || !q_tot.is_finite()
+                    || !p[j].is_finite()
+                    || !t[j].is_finite()
+                    || !ratio_tile[j].is_finite()
+                    || !ntot_tile[j].is_finite()
+                    || !disp_tile[j].is_finite()
+                {
+                    out[j] = f64::NAN;
+                } else if cc_val >= c.min_cloud_frac && q_tot > 0.0 {
                     let air_density_gm3 = 1000.0 * p[j] / (rd * t[j]);
                     let lwc_gm3 = air_density_gm3 * ql[j] / cc_val;
                     let rwc_gm3 = air_density_gm3 * qr[j] / cc_val;
@@ -877,9 +890,11 @@ fn liquid_effective_radius_row_f64(
                     };
                     let re_cubed =
                         (3.0 * (lwc_gm3 + rwc_gm3)) / (four_pi * ntot_tile[j] * disp_tile[j]);
-                    if re_cubed > c.replog {
+                    if !re_cubed.is_finite() || !wood_factor.is_finite() {
+                        out[j] = f64::NAN;
+                    } else if re_cubed > c.replog {
                         let raw_re = wood_factor * 100.0 * (0.333 * re_cubed.ln()).exp();
-                        out[j] = raw_re.max(c.min_re_um).min(c.max_re_um);
+                        out[j] = clamp_nan(raw_re, c.min_re_um, c.max_re_um);
                     } else {
                         out[j] = c.min_re_um;
                     }
@@ -1083,7 +1098,7 @@ fn ice_effective_radius_precompute_tile_f64(
                 f64::NAN
             } else {
                 c.min_polar_diameter_um
-                    + (c.rminice - c.min_polar_diameter_um) * g.clamp(-1.0, 1.0).asin().cos()
+                    + (c.rminice - c.min_polar_diameter_um) * clamp_nan(g, -1.0, 1.0).asin().cos()
             }
         } else {
             c.rminice
@@ -1126,12 +1141,12 @@ fn ice_effective_radius_row_f64(
                 (c.jakob_klein_min_um, c.jakob_klein_max_um)
             };
             for j in 0..len {
-                let tc = (t[j] - rtt).min(c.max_temp_c);
+                let tc = clamp_max_nan(t[j] - rtt, c.max_temp_c);
                 let mut re = 326.3 + tc * (12.42 + tc * (0.197 + tc * 0.0012));
                 if pertpar {
                     re *= c.rfacdice;
                 }
-                out[j] = re.max(lo).min(hi);
+                out[j] = clamp_nan(re, lo, hi);
             }
         }
         IceEffectiveRadiusScheme::SunRikus => {
@@ -1139,7 +1154,15 @@ fn ice_effective_radius_row_f64(
             for j in 0..len {
                 let cc_val = cc[j];
                 let q_tot = qi[j] + qs[j];
-                if cc_val > c.min_cloud_frac && q_tot > 0.0 {
+                if !cc_val.is_finite()
+                    || !q_tot.is_finite()
+                    || !p[j].is_finite()
+                    || !t[j].is_finite()
+                    || !min_diam_tile[j].is_finite()
+                    || !spp_scale_tile[j].is_finite()
+                {
+                    out[j] = f64::NAN;
+                } else if cc_val > c.min_cloud_frac && q_tot > 0.0 {
                     let air_density_gm3 = 1000.0 * p[j] / (rd * t[j]);
                     let iwc_gm3 = air_density_gm3 * q_tot / cc_val;
                     let tc = t[j] - rtt;
@@ -1147,7 +1170,7 @@ fn ice_effective_radius_row_f64(
                     let biwc = 0.7957 * iwc_gm3.powf(0.2535);
                     let mut diam_um = (1.2351 + 0.0105 * tc) * (aiwc + biwc * (t[j] - 83.15));
                     diam_um *= spp_scale_tile[j];
-                    diam_um = diam_um.max(min_diam_tile[j]).min(c.max_diameter_um);
+                    diam_um = clamp_nan(diam_um, min_diam_tile[j], c.max_diameter_um);
                     out[j] = diam_um * c.rre2de;
                 } else {
                     out[j] = default_re_um;
@@ -1321,7 +1344,7 @@ fn warm_activation_from_ccn(
     let pre_liq = (2.387e-10 * zrho * zcld / pccn).powf(0.333);
     let rliq_c3 = c.rliq_crit * c.rliq_crit * c.rliq_crit;
     let plcrit_raw = 1.333e6 * RPI * c.rho_liq * pccn * rliq_c3 / zrho;
-    let plcrit_aer = plcrit_raw.max(0.1 * c.rclcrit).min(10.0 * c.rclcrit);
+    let plcrit_aer = clamp_nan(plcrit_raw, 0.1 * c.rclcrit, 10.0 * c.rclcrit);
     (pre_liq, plcrit_aer)
 }
 
@@ -1340,46 +1363,67 @@ fn ice_activation_point(
     rtt: f64,
     c: &CdncActivationConstants,
 ) -> (f64, f64, f64) {
-    let zicenucl =
-        (0.01 * (maer_su + maer_bc + maer_dd) / (c.maermn_su + c.maermn_bc + c.maermn_dd)).max(0.0);
+    if !pt.is_finite()
+        || !pap.is_finite()
+        || !pi.is_finite()
+        || !pa.is_finite()
+        || !zqs.is_finite()
+        || !zrho.is_finite()
+        || !maer_su.is_finite()
+        || !maer_bc.is_finite()
+        || !maer_dd.is_finite()
+    {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let zicenucl = clamp_min_nan(
+        0.01 * (maer_su + maer_bc + maer_dd) / (c.maermn_su + c.maermn_bc + c.maermn_dd),
+        0.0,
+    );
     let ztempc = pt - rtt;
-    let mut pre_ice =
-        (0.5 * (326.3 + ztempc * (12.42 + ztempc * (0.197 + ztempc * 0.0012)))).max(0.0);
-    pre_ice = ((5.113e6 + 2.809e3 * pre_ice.powi(3)).sqrt() - 2.261e3)
-        .max(0.0)
-        .powf(0.333);
-    pre_ice = pre_ice.max(1.0);
+    let mut pre_ice = clamp_min_nan(
+        0.5 * (326.3 + ztempc * (12.42 + ztempc * (0.197 + ztempc * 0.0012))),
+        0.0,
+    );
+    pre_ice =
+        clamp_min_nan((5.113e6 + 2.809e3 * pre_ice.powi(3)).sqrt() - 2.261e3, 0.0).powf(0.333);
+    pre_ice = clamp_min_nan(pre_ice, 1.0);
     let mut pnice = c.rnice;
     let picrit_aer;
 
     if pt < c.t_homo_k && pi > c.zepsec {
         let zscrithomo = 2.349 - pt / 259.0;
-        let zsvp = (zqs * pap / 0.622).max(c.zepsec);
+        let zsvp = clamp_min_nan(zqs * pap / 0.622, c.zepsec);
         let zncrit_ren = (5.4e10
             * c.wtot.powf(1.5)
             * pap.powf(1.5)
             * (zscrithomo / (zscrithomo - 1.0)).powf(1.5)
             / (pt.powf(5.415) * (1.5 * zsvp).sqrt()))
             / 1.0e6;
-        let zcld = (pi / pa.max(c.zepsec)).clamp(0.0, c.rcldmax);
-        let znicehomo = if zcld > c.zepsec {
+        let zcld = clamp_nan(pi / clamp_min_nan(pa, c.zepsec), 0.0, c.rcldmax);
+        let znicehomo = if !zcld.is_finite() {
+            f64::NAN
+        } else if zcld > c.zepsec {
             (0.75 * zrho * zcld / (RPI * c.rho_ice * 1.0e-18 * pre_ice.powi(3))) / 1.0e6
         } else {
             0.0
         };
-        pnice = if zicenucl < zncrit_ren {
+        pnice = if !zicenucl.is_finite() || !zncrit_ren.is_finite() {
+            f64::NAN
+        } else if zicenucl < zncrit_ren {
             zicenucl + (1.0 - zicenucl / zncrit_ren) * znicehomo
         } else {
             zicenucl
         };
-        pre_ice = if pnice > 0.0 {
+        pre_ice = if !pnice.is_finite() {
+            f64::NAN
+        } else if pnice > 0.0 {
             (0.75 * zrho * zcld / (RPI * c.rho_ice * 1.0e6 * pnice)).powf(0.333) * 1.0e6
         } else {
             0.0
         };
         let rice_c3 = c.rice_crit * c.rice_crit * c.rice_crit;
         let picrit_raw = 1.333e6 * RPI * c.rho_ice * pnice * rice_c3 / zrho;
-        picrit_aer = picrit_raw.max(0.1 * c.rlcritsnow).min(10.0 * c.rlcritsnow);
+        picrit_aer = clamp_nan(picrit_raw, 0.1 * c.rlcritsnow, 10.0 * c.rlcritsnow);
     } else {
         picrit_aer = c.rlcritsnow;
     }
@@ -1419,24 +1463,28 @@ fn aer_cld_row_f64(
         let p = pap[j];
         let zrho = p / (rd * t);
         let mass_fac = zrho * 1.0e9;
-        let maer_ss = aero_ss[j].max(c.zepstau) * mass_fac;
-        let maer_om = aero_om[j].max(c.zepstau) * mass_fac;
-        let maer_bc = aero_bc[j].max(c.zepstau) * mass_fac;
-        let maer_su = aero_su[j].max(c.zepstau) * mass_fac;
-        let maer_du = aero_du[j].max(c.zepstau) * mass_fac;
+        let maer_ss = clamp_min_nan(aero_ss[j], c.zepstau) * mass_fac;
+        let maer_om = clamp_min_nan(aero_om[j], c.zepstau) * mass_fac;
+        let maer_bc = clamp_min_nan(aero_bc[j], c.zepstau) * mass_fac;
+        let maer_su = clamp_min_nan(aero_su[j], c.zepstau) * mass_fac;
+        let maer_du = clamp_min_nan(aero_du[j], c.zepstau) * mass_fac;
 
         if warm_phase {
             let zrelvnt = maer_ss + maer_om + maer_su;
-            let zexpn = c.rccnom * maer_om.max(c.zepsec).log10()
-                + c.rccnss * maer_ss.max(c.zepsec).log10()
-                + c.rccnsu * maer_su.max(c.zepsec).log10();
-            let pccn = if zrelvnt > 0.0 {
+            let zexpn = c.rccnom * clamp_min_nan(maer_om, c.zepsec).log10()
+                + c.rccnss * clamp_min_nan(maer_ss, c.zepsec).log10()
+                + c.rccnsu * clamp_min_nan(maer_su, c.zepsec).log10();
+            let pccn = if !zrelvnt.is_finite() {
+                f64::NAN
+            } else if zrelvnt > 0.0 {
                 10.0_f64.powf(2.41 + zexpn)
             } else {
                 c.ccn_default_prog_cm3
             };
-            let zcld = if pa[j] >= c.min_cloud_frac_prog {
-                (pl[j] / pa[j]).max(0.0)
+            let zcld = if !pa[j].is_finite() || !pl[j].is_finite() {
+                f64::NAN
+            } else if pa[j] >= c.min_cloud_frac_prog {
+                clamp_min_nan(pl[j] / pa[j], 0.0)
             } else {
                 0.0
             };
@@ -1509,12 +1557,34 @@ fn aer_clcld_row_f64(
         let zqs = satur_qsat_with_moist_opt(t, p, tc, None);
         let zqsat_rh = pqsat_opt.map_or(zqs, |s| s[j]);
         let zrho = p / (rd * t);
-        let zrh_pct = (100.0 * pq[j] / zqsat_rh).clamp(1.0, 100.0);
-        let irh = rh_table_index(zrh_pct * 0.01);
+        let zrh_pct_raw = 100.0 * pq[j] / zqsat_rh;
         let zdpr = paph_bot[j] - paph_top[j];
+        if !t.is_finite()
+            || !p.is_finite()
+            || !zqs.is_finite()
+            || !zqsat_rh.is_finite()
+            || zrh_pct_raw.is_nan()
+            || !zdpr.is_finite()
+        {
+            if warm_phase {
+                pccn_out[j] = f64::NAN;
+                pre_liq_out[j] = f64::NAN;
+                plcrit_out[j] = f64::NAN;
+            }
+            if ice_phase {
+                pnice_out[j] = f64::NAN;
+                pre_ice_out[j] = f64::NAN;
+                picrit_out[j] = f64::NAN;
+            }
+            continue;
+        }
+        let zrh_pct = clamp_nan(zrh_pct_raw, 1.0, 100.0);
+        let irh = rh_table_index(zrh_pct * 0.01);
 
         let conv_mass = |qaer: f64, alf: f64| -> f64 {
-            if alf != 0.0 && zdpr != 0.0 {
+            if !qaer.is_finite() {
+                f64::NAN
+            } else if alf != 0.0 && zdpr != 0.0 {
                 (qaer * rg / (zdpr * alf * 1000.0)) * zrho * 1.0e9
             } else {
                 0.0
@@ -1526,13 +1596,14 @@ fn aer_clcld_row_f64(
         let maer_bc = conv_mass(qaer_bc[j], alf_bc);
 
         if warm_phase {
-            let pccn = 10.0_f64
-                .powf(
-                    2.41 + c.rccnsu * maer_su.max(c.zepsec).log10()
-                        + c.rccnss * maer_ss.max(c.zepsec).log10(),
-                )
-                .max(c.ccn_min_clim_cm3);
-            let zcld = (pl[j] / pa[j].max(c.zepsec)).clamp(0.0, c.rcldmax);
+            let pccn = clamp_min_nan(
+                10.0_f64.powf(
+                    2.41 + c.rccnsu * clamp_min_nan(maer_su, c.zepsec).log10()
+                        + c.rccnss * clamp_min_nan(maer_ss, c.zepsec).log10(),
+                ),
+                c.ccn_min_clim_cm3,
+            );
+            let zcld = clamp_nan(pl[j] / clamp_min_nan(pa[j], c.zepsec), 0.0, c.rcldmax);
             let (pre_liq, plcrit_aer) = warm_activation_from_ccn(pccn, zrho, zcld, c);
             pccn_out[j] = pccn;
             pre_liq_out[j] = pre_liq;

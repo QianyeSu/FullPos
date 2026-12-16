@@ -17,7 +17,9 @@ use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
-use fullpos_core::{clamp_min_nan, FullposError, FullposFloat, Result};
+use fullpos_core::{
+    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
+};
 
 use crate::moist_thermo::{MoistThermoConstants, R3LES, R4LES};
 
@@ -710,7 +712,7 @@ pub(crate) fn phi_h_unstable_raw(zeta: f64, rcdhalf: f64) -> f64 {
 
 #[inline(always)]
 fn psi_m_unstable_with_rcdhalf(zeta: f64, rcdhalf: f64) -> f64 {
-    let z = zeta.min(0.0);
+    let z = clamp_max_nan(zeta, 0.0);
     let sq = (1.0 - rcdhalf * z).sqrt();
     let x = sq.sqrt();
     let one_plus_x = 1.0 + x;
@@ -719,20 +721,20 @@ fn psi_m_unstable_with_rcdhalf(zeta: f64, rcdhalf: f64) -> f64 {
 
 #[inline(always)]
 fn psi_h_unstable_with_rcdhalf(zeta: f64, rcdhalf: f64) -> f64 {
-    let z = zeta.min(0.0);
+    let z = clamp_max_nan(zeta, 0.0);
     let sq = (1.0 - rcdhalf * z).sqrt();
     2.0 * fast_ln_f64((1.0 + sq) * 0.5)
 }
 
 #[inline(always)]
 fn psi_m_stable_with_sc<S: SurfaceConstSource>(zeta: f64, sc: S) -> f64 {
-    let z = zeta.max(0.0);
+    let z = clamp_min_nan(zeta, 0.0);
     -sc.rchbb() * (z - sc.rchbcd()) * fast_exp_f64(-sc.rchbd() * z) - sc.rchba() * z - sc.rchbbcd()
 }
 
 #[inline(always)]
 fn psi_h_stable_with_sc<S: SurfaceConstSource>(zeta: f64, sc: S) -> f64 {
-    let z = zeta.max(0.0);
+    let z = clamp_min_nan(zeta, 0.0);
     let t = 1.0 + sc.rchb23a() * z;
     -sc.rchbb() * (z - sc.rchbcd()) * fast_exp_f64(-sc.rchbd() * z) - t * t.sqrt() - sc.rchbbcd()
         + 1.0
@@ -888,10 +890,10 @@ fn ritbl_zeta_from_ri_with_sc(rib: f64, rcheta: f64, rchetb: f64) -> f64 {
     if rib <= 0.0 {
         return 0.0;
     }
-    let zrib = rib.min(RIMAX);
+    let zrib = clamp_max_nan(rib, RIMAX);
     let mut zeta = zrib;
     for _ in 0..10 {
-        zeta = newton_step_ri_zeta(zrib, zeta, rcheta, rchetb).max(0.0);
+        zeta = clamp_min_nan(newton_step_ri_zeta(zrib, zeta, rcheta, rchetb), 0.0);
     }
     zeta
 }
@@ -990,13 +992,13 @@ fn pznsea_scalar(z0_hq: f64, z0_nu: f64, z0hq_min: f64) -> f64 {
     let zp = base + disc;
     let zp_abs = zp.abs();
     if zp_abs == 0.0 {
-        return z0_nu.max(z0hq_min);
+        return max_nan(z0_nu, z0hq_min);
     }
     let zm = base - disc;
     let denom = zp - zm;
     let log_prod =
         ((z0_hq + zp) * fast_ln_f64(zp_abs) - (z0_hq + zm) * fast_ln_f64(zm.abs())) / denom;
-    fast_exp_f64(log_prod).max(z0hq_min)
+    max_nan(fast_exp_f64(log_prod), z0hq_min)
 }
 
 #[inline(always)]
@@ -1013,7 +1015,7 @@ fn sea_roughness_with_g<S: SurfaceConstSource>(
     } else {
         sc.charnock()
     };
-    let u_eff = u_star.max(sc.repust());
+    let u_eff = clamp_min_nan(u_star, sc.repust());
     let u_inv = 1.0 / u_eff;
     let u_star2 = u_eff * u_eff;
     let z0m = sc.rnum() * u_inv + (eff_charnock / g) * u_star2;
@@ -1177,14 +1179,18 @@ pub fn sea_ice_roughness_point_with_constants(
         (DEFAULT_AZ0ICE, DEFAULT_BZ0ICE, DEFAULT_CZ0ICE)
     };
     let dx = sea_ice_frac - 0.5;
-    Ok(z0_min.max((1.0 - sea_ice_frac) * cz0ice + az0ice * fast_exp_f64(-bz0ice * dx * dx)))
+    Ok(max_nan(
+        z0_min,
+        (1.0 - sea_ice_frac) * cz0ice + az0ice * fast_exp_f64(-bz0ice * dx * dx),
+    ))
 }
 
 /// Compute sea-ice aerodynamic roughness length `z0m` [m] (`fcz0.h::PZ0ICE`).
 #[inline]
 pub fn sea_ice_roughness_point(sea_ice_frac: f64, z0_min: f64) -> f64 {
     let dx = sea_ice_frac - 0.5;
-    z0_min.max(
+    max_nan(
+        z0_min,
         (1.0 - sea_ice_frac) * DEFAULT_CZ0ICE
             + DEFAULT_AZ0ICE * fast_exp_f64(-DEFAULT_BZ0ICE * dx * dx),
     )
@@ -1300,7 +1306,9 @@ fn monin_obukhov_from_fluxes_with_thermo<C: ThermoConstSource, S: SurfaceConstSo
     } else {
         sc.pbl_height_m()
     };
-    let (w_star, w_star2) = if buoyancy_flux > 0.0 && pbl_h > 0.0 {
+    let (w_star, w_star2) = if buoyancy_flux.is_nan() || pbl_h.is_nan() {
+        (f64::NAN, f64::NAN)
+    } else if buoyancy_flux > 0.0 && pbl_h > 0.0 {
         let c = (buoyancy_flux * pbl_h).cbrt();
         (c, c * c)
     } else {
@@ -1308,10 +1316,10 @@ fn monin_obukhov_from_fluxes_with_thermo<C: ThermoConstSource, S: SurfaceConstSo
     };
 
     let mut ust2 = tau / rho;
-    if cfg.include_wstar_gustiness && buoyancy_flux > 0.0 {
+    if cfg.include_wstar_gustiness && (buoyancy_flux > 0.0 || w_star2.is_nan()) {
         ust2 += sc.zcdfc() * w_star2;
     }
-    let u_star = ust2.sqrt().max(sc.repust());
+    let u_star = clamp_min_nan(ust2.sqrt(), sc.repust());
     let ust3 = u_star * u_star * u_star;
     let kappa = sc.kappa();
     let zeta = -z_m * kappa * buoyancy_flux / ust3;
@@ -1672,7 +1680,9 @@ fn vexcs_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     } else {
         sc.pbl_height_m()
     };
-    let zwst2 = if buom <= 0.0 || pbl_h <= 0.0 {
+    let zwst2 = if buom.is_nan() || pbl_h.is_nan() {
+        f64::NAN
+    } else if buom <= 0.0 || pbl_h <= 0.0 {
         0.0
     } else {
         let c = (buom * pbl_h).cbrt();
@@ -1682,9 +1692,9 @@ fn vexcs_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
 
     let du = u - ucurr;
     let dv = v - vcurr;
-    let zdu2 = sc.repdu2().max(du * du + dv * dv + zwst2);
-    let zdroro =
-        2.0 * (cptgzlev - cpts) / (cptgzlev + cpts - geomlev) - zcon1 * (q - qsam.min(0.1));
+    let zdu2 = clamp_min_nan(du * du + dv * dv + zwst2, sc.repdu2());
+    let zdroro = 2.0 * (cptgzlev - cpts) / (cptgzlev + cpts - geomlev)
+        - zcon1 * (q - clamp_max_nan(qsam, 0.1));
     let zricls = geomlev * zdroro / zdu2;
 
     let mut znlev = geomlev / g + z0m;
@@ -1747,7 +1757,7 @@ fn vexcs_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     let rchbhdl = sc.rchbhdl();
     if zeta3 > rchbhdl {
         let zl = znlev / zeta3;
-        znlev = rchbhdl * zl + z0m.max(z0q);
+        znlev = rchbhdl * zl + max_nan(z0m, z0q);
         zeta3 = znlev / zl;
         z1dz0m = znlev / z0m;
         z1dz0h = znlev / z0h;
@@ -2186,7 +2196,7 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
 
     let z_geom = geomlev / g;
     let mut znlev = z_geom + z0m;
-    let mut zdl_w = zdl_wind.abs().max(zepsilon).copysign(zdl_wind);
+    let mut zdl_w = clamp_min_nan(zdl_wind.abs(), zepsilon).copysign(zdl_wind);
     let zl = znlev / zdl_w;
     let rchbhdl = sc.rchbhdl();
     if zdl_w > rchbhdl {
@@ -2195,7 +2205,7 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     }
 
     let znlev_s = z_geom + z0ms;
-    let zdl_s = zdl.abs().max(zepsilon).copysign(zdl);
+    let zdl_s = clamp_min_nan(zdl.abs(), zepsilon).copysign(zdl);
     let z2mp = Z2M + z0ms;
     let z10mp = Z10M + z0m;
     let zwind = pblend + z0m;
@@ -2204,7 +2214,7 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
         if zdl > 0.0 {
             psi_h_with_sc(arg, sc)
         } else {
-            psi_h_with_sc(arg.min(0.0), sc)
+            psi_h_with_sc(clamp_max_nan(arg, 0.0), sc)
         }
     };
     let zprh2 = eval_psi_h(zdl_s * z2mp / znlev_s);
@@ -2217,7 +2227,7 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
             if zdl_wind > 0.0 {
                 psi_m_with_sc(arg, sc)
             } else {
-                psi_m_with_sc(arg.min(0.0), sc)
+                psi_m_with_sc(clamp_max_nan(arg, 0.0), sc)
             }
         };
         let zprm2 = eval_psi_m(zdl_w * zwind / znlev);
@@ -2229,7 +2239,7 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
         let z10dnl = (ln_z10mp_z0m - zprm10 + zprm0) / denom;
         let du = u - ucurr;
         let dv = v - vcurr;
-        let zf1 = 0.1_f64.max((du * du + dv * dv).sqrt());
+        let zf1 = clamp_min_nan((du * du + dv * dv).sqrt(), 0.1);
         let u10 = du * z10dnl * fblend / zf1 + ucurr;
         let v10 = dv * z10dnl * fblend / zf1 + vcurr;
 
@@ -2243,26 +2253,31 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
         (0.001, 0.001, 0.001, 0.001, 0.001)
     };
 
-    let zzqm1 = q.max(zepsilon);
-    let zlimfunc = 2.0 * (sc.knmi_zscale() * zdl.max(0.0)).atan() / PI;
+    let zzqm1 = clamp_min_nan(q, zepsilon);
+    let zlimfunc = 2.0 * (sc.knmi_zscale() * clamp_min_nan(zdl, 0.0)).atan() / PI;
     let knmi_zlimval = sc.knmi_zlimval();
 
     let zfrac_tempgrad_raw =
         (fast_ln_f64(z2mp / z0h) - zprh2 + zprh0) / (fast_ln_f64(znlev_s / z0h) - zprh1 + zprh0);
-    let zfrac_tempgrad = (zfrac_tempgrad_raw * (1.0 - zlimfunc) + knmi_zlimval * zlimfunc).min(1.0);
+    let zfrac_tempgrad = clamp_max_nan(
+        zfrac_tempgrad_raw * (1.0 - zlimfunc) + knmi_zlimval * zlimfunc,
+        1.0,
+    );
     let zcpt2m = cpts + (cptgzlev - cpts) * zfrac_tempgrad;
 
     let zfrac_moistgrad_raw =
         (fast_ln_f64(z2mp / z0q) - zprh2 + zprq0) / (fast_ln_f64(znlev_s / z0q) - zprh1 + zprq0);
-    let zfrac_moistgrad =
-        (zfrac_moistgrad_raw * (1.0 - zlimfunc) + knmi_zlimval * zlimfunc).min(1.0);
+    let zfrac_moistgrad = clamp_max_nan(
+        zfrac_moistgrad_raw * (1.0 - zlimfunc) + knmi_zlimval * zlimfunc,
+        1.0,
+    );
     let q2m = qsa + (zzqm1 - qsa) * zfrac_moistgrad;
 
     let t2m = (zcpt2m - g * Z2M) / (cp_dry * (1.0 + rvtmp2 * zzqm1));
 
     let zaph2m = ps * (1.0 - zhtq / (rd * t2m * (1.0 + retv * zzqm1)));
     let zfrac = fast_ln_f64(zaph2m * q2m / (thermo.r2es() * (1.0 + retv * q2m))) / r3les;
-    let d2m = ((thermo.t_ref() - zfrac * r4les) / (1.0 - zfrac)).min(t2m);
+    let d2m = min_nan((thermo.t_ref() - zfrac * r4les) / (1.0 - zfrac), t2m);
 
     ScreenLevelState {
         u10,
@@ -2396,9 +2411,10 @@ impl<T: FullposFloat> SurfaceTileKernel for ScreenLevelKernel<'_, T> {
             let uc = self.ucurr.map_or(0.0, |s| s[i].to_f64());
             let vc = self.vcurr.map_or(0.0, |s| s[i].to_f64());
             let pb = self.pblend.map_or_else(|| geom_i / g, |s| s[i].to_f64());
-            let fb = self
-                .fblend
-                .map_or_else(|| (u_i - uc).hypot(v_i - vc).max(0.1), |s| s[i].to_f64());
+            let fb = self.fblend.map_or_else(
+                || clamp_min_nan((u_i - uc).hypot(v_i - vc), 0.1),
+                |s| s[i].to_f64(),
+            );
             let res = sppcfl_with_thermo(
                 u_i,
                 v_i,
@@ -2703,7 +2719,8 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     let alpha_min = sc.ocean_alpha_min();
     let zalpha_base = clamp_min_nan(sst - zt0 + sc.ocean_alpha_offset_k(), 0.0);
     let zalpha = if zalpha_base > 0.0 {
-        alpha_min.max(
+        max_nan(
+            alpha_min,
             sc.ocean_alpha_coeff() * fast_exp_f64(sc.ocean_alpha_exp() * fast_ln_f64(zalpha_base)),
         )
     } else if zalpha_base.is_nan() {
@@ -2762,7 +2779,7 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
                 } else if (0.0..=1.0e-6).contains(&ratio) {
                     10.0
                 } else {
-                    (1.0 / ratio.sqrt().cbrt()).clamp(1.0, 10.0)
+                    clamp_nan(1.0 / ratio.sqrt().cbrt(), 1.0, 10.0)
                 }
             } else {
                 1.0
