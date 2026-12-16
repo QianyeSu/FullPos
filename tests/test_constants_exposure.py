@@ -42,6 +42,7 @@ from fullpos.physics import (
     diagnose_convective_env_init,
     diagnose_dust_emission_potential,
     diagnose_eddy_diffusivity,
+    diagnose_edmf_pbl,
     diagnose_lightning,
     diagnose_monin_obukhov_from_fluxes,
     diagnose_monin_obukhov_from_profile,
@@ -790,12 +791,14 @@ def test_legacy_physics_constants_roundtrip_validation_and_sensitivity() -> None
             for k in ("backscatter_mol", "backscatter_aer", "attenuated_satellite")
         )
 
-    # 3. ConvectionConstants: Grewe2001 & AllenPickering2002 lightning constants
+    # 3. ConvectionConstants: Grewe2001, AllenPickering2002 & EDMF PBL constants
     cc_def = ConvectionConstants()
+    assert cc_def.edmf_dry_mflx_exp == 0.5
     assert len(cc_def.ligh_ap_land_poly) == 5 and len(cc_def.ligh_ap_ocean_poly) == 5
     _assert_constants_roundtrip(
         ConvectionConstants,
         {
+            "edmf_dry_mflx_exp": 2.0,
             "ligh_grewe_coeff": 2.0e-5,
             "ligh_grewe_exp": 4.5,
             "ligh_ap_area_ref_km2": 60_000.0,
@@ -835,6 +838,10 @@ def test_legacy_physics_constants_roundtrip_validation_and_sensitivity() -> None
     for bad_kw in (
         {"rtbercu_offset": 0.0},
         {"rtbercu_offset": 40.0},
+        {"edmf_dry_mflx_exp": 0.0},
+        {"edmf_dry_mflx_exp": -1.0},
+        {"edmf_dry_mflx_exp": float("nan")},
+        {"edmf_dry_mflx_exp": float("inf")},
         {"ligh_grewe_coeff": -1.0},
         {"ligh_grewe_exp": 0.0},
         {"ligh_ap_area_ref_km2": 0.0},
@@ -1036,6 +1043,30 @@ def test_legacy_physics_constants_roundtrip_validation_and_sensitivity() -> None
     asc_def = diagnose_convective_ascent(*asc_args, ldtdkmf=False, axis=0)
     asc_rtb = diagnose_convective_ascent(*asc_args, ldtdkmf=False, conv_constants={"rtbercu_offset": 30.0}, axis=0)
     assert not np.allclose(asc_rtb["dmfup"], asc_def["dmfup"], rtol=1e-6, atol=0.0)
+
+    # edmf_dry_mflx_exp Python sensitivity via diagnose_edmf_pbl (dry convective PBL)
+    nlev_d, ncol_d = 12, 1
+    p_hd = np.linspace(40_000.0, 101_325.0, nlev_d + 1)[:, None]
+    p_d = 0.5 * (p_hd[:-1] + p_hd[1:])
+    z_hd = np.maximum(0.0, 7500.0 * np.log(101_325.0 / p_hd))
+    z_d = 0.5 * (z_hd[:-1] + z_hd[1:])
+    t_d = 300.0 - 0.0072 * z_d
+    t_d[-3:, 0] += np.array([0.3, 1.65, 3.0])
+    q_d = np.full((nlev_d, ncol_d), 0.002)
+    u_d = np.linspace(8.0, 4.0, nlev_d)[:, None]
+    v_d = np.full((nlev_d, ncol_d), 1.0)
+    geom_d, geom_hd = z_d * 9.80665, z_hd * 9.80665
+    edmf_args = (
+        t_d, q_d, u_d, v_d, p_d, p_hd, geom_d, geom_hd,
+        np.array([900.0]), np.array([0.15]), np.array([-0.18]), np.array([-1.0e-5]), np.array([True]),
+    )
+    edmf_none = diagnose_edmf_pbl(*edmf_args, axis=0)
+    edmf_def = diagnose_edmf_pbl(*edmf_args, conv_constants=cc_def, axis=0)
+    edmf_leg = diagnose_edmf_pbl(*edmf_args, conv_constants={"edmf_dry_mflx_exp": 2.0}, axis=0)
+    assert edmf_none["kpbltype"][0] == 1
+    np.testing.assert_array_equal(edmf_none["mflx"], edmf_def["mflx"])
+    np.testing.assert_array_equal(edmf_none["mflx"][nlev_d - 1], edmf_leg["mflx"][nlev_d - 1])
+    assert not np.allclose(edmf_leg["mflx"], edmf_none["mflx"], rtol=1e-6, atol=0.0)
 
     # 4. PblConstants (rplrg) & EddyDiffusivityConstants (zeps, zdtv_min_k)
     pc_def = PblConstants()

@@ -68,7 +68,7 @@ impl ConvectionDiagConfig {
 
 macro_rules! define_convection_constants {
     (
-        floats: [$(#[doc = $fdoc:literal] $f:ident : $fdef:expr),+ $(,)?],
+        floats: [$($(#[doc = $fdoc:literal])+ $f:ident : $fdef:expr),+ $(,)?],
         arrays5: [$(#[doc = $adoc:literal] $a:ident : $adef:expr),+ $(,)?],
         bools: [$(#[doc = $bdoc:literal] $b:ident : $bdef:expr),+ $(,)?]
     ) => {
@@ -76,7 +76,7 @@ macro_rules! define_convection_constants {
         /// `CUANCAPE2`, `CUBASEN`, `VDFHGHTN`, `CUASCN`, `CUCCDIA`, `CULIGHT`, and `CULINOX`.
         #[derive(Debug, Clone, Copy, PartialEq)]
         pub struct ConvectionConstants {
-            $(#[doc = $fdoc] pub $f: f64,)+
+            $($(#[doc = $fdoc])+ pub $f: f64,)+
             $(#[doc = $adoc] pub $a: [f64; 5],)+
             $(#[doc = $bdoc] pub $b: bool,)+
         }
@@ -230,6 +230,14 @@ define_convection_constants!(
         vdf_repdu2: 0.01,
         /// `VDFHGHTN` dry mass-flux prefactor (`0.1`).
         vdf_cm: 0.1,
+        /// `VDFHGHTN` dry EDMF boundary-layer mass-flux vertical shape exponent (`0.5`).
+        ///
+        /// Default `0.5` follows IFS Documentation Part IV Eq. 3.38 (`(1 - z / z_i)^(1/2)`)
+        /// and the confirmed upstream OpenIFS CY50R1 bugfix. `2.0` is retained explicitly for
+        /// legacy OpenIFS CY49R1 / CY50R1 (`19586bc`) / ERA5 `vdfhghtn.F90` (~line 423) parity
+        /// where `(1 - z / z_i)**2` was erroneously used aloft while `sqrt` was used at the
+        /// lowest model level.
+        edmf_dry_mflx_exp: 0.5,
         /// `CULIGHT` min total cloud depth [km] (`4.0`).
         ligh_cdepth_min: 4.0,
         /// `CULIGHT` min cold cloud depth [km] (`1.0`).
@@ -410,7 +418,7 @@ impl ConvectionConstants {
             cupdra_cldmax, rprcon, rmfcmin, rmfcfl, rmflia, rdepths, rcucov, rcpecons,
             rcvrfactor, rtaumel, rtaua, rtaulim, rtaufac, rxmin, rbase0, rlmin,
             rplrg, rpldare, cuancape_p_low_pa, cuancape_ml50_pa, cuancape_ml100_pa,
-            cuancape_max_dp_pa, vdf_ri_cap, vdf_repdu2, vdf_cm, ligh_cdepth_min,
+            cuancape_max_dp_pa, vdf_ri_cap, vdf_repdu2, vdf_cm, edmf_dry_mflx_exp, ligh_cdepth_min,
             ligh_cold_depth_min, ligh_cbase_min_km, ligh_cbase_max_km, ligh_zhbmax_km,
             ligh_charge_scale, ligh_graup_fall_ms, ligh_snow_fall_ms,
             ligh_area_ref_scale, ligh_flash_energy_j, ligh_no_per_j,

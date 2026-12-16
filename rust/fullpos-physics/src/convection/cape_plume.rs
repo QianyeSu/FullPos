@@ -1268,6 +1268,7 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
         let eis_thresh = cc.vdf_eis_sc_threshold_k();
         let rdepths = cc.rdepths();
         let zcm = cc.vdf_cm();
+        let edmf_exp = cc.edmf_dry_mflx_exp();
         let zcons10 = 3.0 / (g * ptmst);
 
         for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
@@ -1487,12 +1488,26 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                         let idx = k * ncol + j;
                         let gh_k = geom_h[idx].to_f64();
                         let z_k = gh_k * inv_g;
-                        if z_k < zinv_lim {
+                        if z_k.is_nan() {
+                            unsafe {
+                                p_mflx.write(idx, T::from_f64(f64::NAN));
+                            }
+                        } else if z_k < zinv_lim {
                             let zmfmax =
                                 (p[idx].to_f64() - p[(k - 1) * ncol + j].to_f64()) * zcons10;
                             let ratio = gh_k / geom_h[bot].to_f64();
-                            let m_k =
-                                min_nan(mflx_bot * ratio * (1.0 - z_k / zinv_lim).powi(2), zmfmax);
+                            let frac = 1.0 - z_k / zinv_lim;
+                            // Default `0.5` follows IFS Eq. 3.38 and the upstream OpenIFS CY50R1
+                            // bugfix; `2.0` preserves legacy OpenIFS CY49R1/CY50R1 (`19586bc`)
+                            // Fortran bug compatibility.
+                            let shape = if edmf_exp == 0.5 {
+                                frac.sqrt()
+                            } else if edmf_exp == 2.0 {
+                                frac * frac
+                            } else {
+                                frac.powf(edmf_exp)
+                            };
+                            let m_k = min_nan(mflx_bot * ratio * shape, zmfmax);
                             unsafe {
                                 p_mflx.write(idx, T::from_f64(m_k));
                             }

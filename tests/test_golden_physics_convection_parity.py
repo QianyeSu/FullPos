@@ -340,7 +340,9 @@ def test_golden_cuinin_and_cubasen_parity(dtype: type[np.floating[Any]]) -> None
 def test_golden_vdfhghtn_edmf_pbl_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_convection_native():
         pytest.skip("compiled fullpos._fullpos_rs convection extension not available")
-    _, NjktLevels, NO_LEVEL_U32, *_, diagnose_edmf_pbl = _import_convection_api()[:11]
+    ConvectionConstants, NjktLevels, NO_LEVEL_U32, *_, diagnose_edmf_pbl = (
+        _import_convection_api()[:11]
+    )
 
     case = _load_cases()["vdfhghtn"]
     dt = np.dtype(dtype)
@@ -351,7 +353,7 @@ def test_golden_vdfhghtn_edmf_pbl_parity(dtype: type[np.floating[Any]]) -> None:
     njkt_d = case["njkt"]
     njkt = NjktLevels(**{f"njkt{i}": int(njkt_d[f"njkt{i}"]) - 1 for i in range(1, 9)})
 
-    res = diagnose_edmf_pbl(
+    common_args = (
         _arr(case["ptm1"], dt),
         _arr(case["pqm1"], dt),
         _arr(case["pum1"], dt),
@@ -365,13 +367,21 @@ def test_golden_vdfhghtn_edmf_pbl_parity(dtype: type[np.floating[Any]]) -> None:
         _arr(case["pkhfl"], dt),
         _arr(case["pkqfl"], dt),
         np.ascontiguousarray(case["ldland"], dtype=np.bool_),
-        slgsm1=_arr(case["pslgsm1"], dt),
-        qe=_arr(case["pqe"], dt),
-        ptmst=float(case["ptmst"]),
-        use_eis=False,
-        ldphylin=False,
-        njkt=njkt,
-        axis=0,
+    )
+    common_kw: dict[str, Any] = {
+        "slgsm1": _arr(case["pslgsm1"], dt),
+        "qe": _arr(case["pqe"], dt),
+        "ptmst": float(case["ptmst"]),
+        "use_eis": False,
+        "ldphylin": False,
+        "njkt": njkt,
+        "axis": 0,
+    }
+
+    res = diagnose_edmf_pbl(
+        *common_args,
+        conv_constants=ConvectionConstants(edmf_dry_mflx_exp=2.0),
+        **common_kw,
     )
     exp = case["golden"]
     assert res["kpbltype"].dtype == np.uint8
@@ -401,6 +411,44 @@ def test_golden_vdfhghtn_edmf_pbl_parity(dtype: type[np.floating[Any]]) -> None:
             ("kcldtop", "kcldtop_1idx"),
         ):
             np.testing.assert_array_equal(res[py_key], _to_0idx(exp[fort_key], NO_LEVEL_U32))
+
+    # Default edmf_dry_mflx_exp=0.5 (IFS Part IV Eq. 3.38) yields strictly higher dry mflx aloft
+    res_def = diagnose_edmf_pbl(*common_args, **common_kw)
+    np.testing.assert_array_equal(res_def["kpbltype"], res["kpbltype"])
+    np.testing.assert_allclose(res_def["zinv"], res["zinv"], rtol=0.0, atol=0.0)
+    nlev = int(common_args[0].shape[0])
+    np.testing.assert_allclose(res_def["mflx"][nlev - 1], res["mflx"][nlev - 1], rtol=0.0, atol=0.0)
+
+    g = 9.80665
+    zcons10 = 3.0 / (g * float(case["ptmst"]))
+    p_col1 = np.asarray(case["papm1"], dtype=np.float64)[:, 1]
+    gh_col1 = np.asarray(case["pgeoh"], dtype=np.float64)[:, 1]
+    zinv_1 = float(res_def["zinv"][1])
+    mflx_bot_1 = float(res_def["mflx"][nlev - 1, 1])
+    uncapped_count = 0
+    for k in range(1, nlev - 1):
+        z_k = float(gh_col1[k]) / g
+        if z_k < zinv_1:
+            zmfmax = float(p_col1[k] - p_col1[k - 1]) * zcons10
+            frac = 1.0 - z_k / zinv_1
+            expected_05 = min(mflx_bot_1 * (float(gh_col1[k]) / float(gh_col1[nlev - 1])) * (frac ** 0.5), zmfmax)
+            np.testing.assert_allclose(
+                float(res_def["mflx"][k, 1]),
+                expected_05,
+                rtol=5e-3 if is_f32 else 1e-11,
+                atol=1e-4 if is_f32 else 1e-12,
+            )
+            if float(res_def["mflx"][k, 1]) < zmfmax - 1e-6:
+                uncapped_count += 1
+                assert float(res_def["mflx"][k, 1]) > float(res["mflx"][k, 1])
+                if not is_f32:
+                    np.testing.assert_allclose(
+                        float(res_def["mflx"][k, 1]) / float(res["mflx"][k, 1]),
+                        frac ** (-1.5),
+                        rtol=1e-11,
+                        atol=1e-12,
+                    )
+    assert uncapped_count >= 1
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -802,6 +850,7 @@ def test_golden_physics_convection_xarray_chunked_parity() -> None:
         ptmst=float(vcase["ptmst"]),
         use_eis=False,
         njkt=vnjkt,
+        conv_constants=ConvectionConstants(edmf_dry_mflx_exp=2.0),
         vertical_dim="level",
         half_level_dim="half_level",
         chunks={"column": 2},
@@ -809,6 +858,9 @@ def test_golden_physics_convection_xarray_chunked_parity() -> None:
     np.testing.assert_array_equal(pbl_chunked["kpbltype"].values, [0, 1, 2, 3])
     np.testing.assert_allclose(
         pbl_chunked["zinv"].values, vcase["golden"]["pzinv"], rtol=1e-11, atol=1e-9
+    )
+    np.testing.assert_allclose(
+        pbl_chunked["mflx"].values, vcase["golden"]["pmflx"], rtol=1e-11, atol=1e-9
     )
 
     # 3. Chunked CULIGHT + CULINOX parity
