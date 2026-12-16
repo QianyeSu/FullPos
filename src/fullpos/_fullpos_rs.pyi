@@ -3102,6 +3102,7 @@ class ConvectionConstants:
         vdf_eis_sc_threshold_k: float | None = None,
         vdf_repdu2: float | None = None,
         vdf_cm: float | None = None,
+        edmf_dry_mflx_exp: float | None = None,
         ligh_cdepth_min: float | None = None,
         ligh_cold_depth_min: float | None = None,
         ligh_cape_min: float | None = None,
@@ -3275,6 +3276,8 @@ class ConvectionConstants:
     def vdf_repdu2(self) -> float: ...
     @property
     def vdf_cm(self) -> float: ...
+    @property
+    def edmf_dry_mflx_exp(self) -> float: ...
     @property
     def ligh_cdepth_min(self) -> float: ...
     @property

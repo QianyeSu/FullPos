@@ -717,14 +717,16 @@ def test_native_convection_end_to_end(dtype: Any) -> None:
     # 1) Constants, diag config, NjktLevels
     c_def = fp_physics.ConvectionConstants()
     assert c_def.is_default is True and c_def.lmfglac is True and c_def.overrides() == {}
+    assert c_def.edmf_dry_mflx_exp == 0.5
     c_noglac = fp_physics.ConvectionConstants(lmfglac=False, entrorg=1.2e-4)
     assert c_noglac.is_default is False and c_noglac.lmfglac is False
     assert c_noglac.overrides() == {"entrorg": 1.2e-4, "lmfglac": False}
     assert fp_physics.ConvectionConstants.from_mapping(c_noglac.to_dict()) == c_noglac
     assert c_def.replace(lmfglac=False, entrorg=1.2e-4) == c_noglac
     assert pickle.loads(pickle.dumps(c_noglac)) == c_noglac
-    with pytest.raises(ValueError):
-        fp_physics.ConvectionConstants(entrorg=-1.0)
+    for bad_kw in ({"entrorg": -1.0}, {"edmf_dry_mflx_exp": 0.0}, {"edmf_dry_mflx_exp": -1.0}):
+        with pytest.raises(ValueError):
+            fp_physics.ConvectionConstants(**bad_kw)
 
     cfg = fp_physics.ConvectionDiagConfig(entrainment_rate=2.0e-4, cape_threshold_j_kg=150.0)
     assert cfg.to_convection_constants().entrorg == 2.0e-4
@@ -784,6 +786,41 @@ def test_native_convection_end_to_end(dtype: Any) -> None:
     )
     assert edmf_res["kpbltype"].dtype == np.uint8
     assert edmf_res["mflx"].shape == (col["nlev"] + 1, col["ncol"])
+
+    # Dry convective PBL exponent sensitivity (0.5 default vs 2.0 legacy)
+    nlev_d, ncol_d = 12, 2
+    p_hd = np.broadcast_to(
+        np.linspace(40_000.0, 101_325.0, nlev_d + 1, dtype=dtype)[:, None],
+        (nlev_d + 1, ncol_d),
+    ).copy()
+    p_d = (0.5 * (p_hd[:-1] + p_hd[1:])).astype(dtype)
+    z_hd = np.maximum(0.0, 7500.0 * np.log(101_325.0 / p_hd.astype(np.float64))).astype(dtype)
+    z_d = (0.5 * (z_hd[:-1] + z_hd[1:])).astype(dtype)
+    t_d = (300.0 - 0.0072 * z_d.astype(np.float64)).astype(dtype)
+    t_d[-3:, :] += np.array([[0.3], [1.65], [3.0]], dtype=dtype)
+    q_d = np.full((nlev_d, ncol_d), 0.002, dtype=dtype)
+    u_d = np.broadcast_to(
+        np.linspace(8.0, 4.0, nlev_d, dtype=dtype)[:, None], (nlev_d, ncol_d)
+    ).copy()
+    v_d = np.full((nlev_d, ncol_d), 1.0, dtype=dtype)
+    geom_d = (z_d.astype(np.float64) * 9.80665).astype(dtype)
+    geom_hd = (z_hd.astype(np.float64) * 9.80665).astype(dtype)
+    pblh_d = np.full(ncol_d, 900.0, dtype=dtype)
+    kmfl_d = np.full(ncol_d, 0.15, dtype=dtype)
+    khfl_d = np.full(ncol_d, -0.18, dtype=dtype)
+    kqfl_d = np.full(ncol_d, -1.0e-5, dtype=dtype)
+    ldland_d = np.array([True, False], dtype=bool)
+    edmf_dry_def = fp_physics.diagnose_edmf_pbl(
+        t_d, q_d, u_d, v_d, p_d, p_hd, geom_d, geom_hd,
+        pblh_d, kmfl_d, khfl_d, kqfl_d, ldland_d, axis=0,
+    )
+    edmf_dry_leg = fp_physics.diagnose_edmf_pbl(
+        t_d, q_d, u_d, v_d, p_d, p_hd, geom_d, geom_hd,
+        pblh_d, kmfl_d, khfl_d, kqfl_d, ldland_d,
+        conv_constants=c_def.replace(edmf_dry_mflx_exp=2.0), axis=0,
+    )
+    assert np.all(edmf_dry_def["kpbltype"] == 1)
+    assert not np.allclose(edmf_dry_def["mflx"], edmf_dry_leg["mflx"], rtol=1e-6, atol=0.0)
 
     # 4) Lightning across all 8 modes & streaming accumulator parity
     for mode in fp_physics.LIGHTNING_MODES:

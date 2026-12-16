@@ -1004,3 +1004,267 @@ fn convection_cape_and_cloud_diag_nan_propagation() {
     assert!(cdiag.arprc[0].is_nan());
     assert!(cdiag.arprc[1].is_finite());
 }
+
+#[test]
+fn edmf_dry_mflx_exponent_profiles_validation_and_nan_propagation() {
+    let def = ConvectionConstants::default();
+    assert_eq!(def.edmf_dry_mflx_exp, 0.5);
+    assert!(def.validate().is_ok());
+
+    for bad_exp in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let bad = ConvectionConstants {
+            edmf_dry_mflx_exp: bad_exp,
+            ..def
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    let nlev = 18;
+    let (p, p_h, t_base, q_base, geom, geom_h) =
+        build_sounding_grid(nlev, 300.0, 0.017, 0.0072, 0.80, 1.0);
+    let mut t = vec![0.0; nlev];
+    let mut q = vec![0.0; nlev];
+    let mut slgsm1 = vec![0.0; nlev];
+    for k in 0..nlev {
+        let warm = if k >= nlev - 3 {
+            (3.0 - 1.35 * ((nlev - 1 - k) as f64)).max(0.0)
+        } else {
+            0.0
+        };
+        t[k] = t_base[k] + warm;
+        q[k] = q_base[k] * 0.25;
+        slgsm1[k] = geom[k] + RCPD * t[k] * (1.0 + 0.8599 * q[k]);
+    }
+    let u: Vec<f64> = (0..nlev).map(|k| 4.0 + 0.3 * ((nlev - k) as f64)).collect();
+    let v = vec![1.0; nlev];
+    let pblh = [900.0];
+    let kmfl = [0.15];
+    let khfl = [-0.18];
+    let kqfl = [-1.0e-5];
+    let ldland = [true];
+    let ptmst = 1800.0;
+
+    let bad_cc = ConvectionConstants {
+        edmf_dry_mflx_exp: -0.5,
+        ..def
+    };
+    assert!(diagnose_edmf_pbl_batch_with_constants(
+        &t,
+        &q,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &geom_h,
+        &pblh,
+        &kmfl,
+        &khfl,
+        &kqfl,
+        Some(&slgsm1),
+        None,
+        &ldland,
+        ptmst,
+        false,
+        false,
+        None,
+        nlev,
+        1,
+        None,
+        Some(&bad_cc),
+    )
+    .is_err());
+
+    let res_def = diagnose_edmf_pbl_batch(
+        &t,
+        &q,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &geom_h,
+        &pblh,
+        &kmfl,
+        &khfl,
+        &kqfl,
+        Some(&slgsm1),
+        None,
+        &ldland,
+        ptmst,
+        false,
+        false,
+        None,
+        nlev,
+        1,
+        None,
+    )
+    .unwrap();
+    let cc_legacy = ConvectionConstants {
+        edmf_dry_mflx_exp: 2.0,
+        ..def
+    };
+    let res_leg = diagnose_edmf_pbl_batch_with_constants(
+        &t,
+        &q,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &geom_h,
+        &pblh,
+        &kmfl,
+        &khfl,
+        &kqfl,
+        Some(&slgsm1),
+        None,
+        &ldland,
+        ptmst,
+        false,
+        false,
+        None,
+        nlev,
+        1,
+        None,
+        Some(&cc_legacy),
+    )
+    .unwrap();
+    let cc_lin = ConvectionConstants {
+        edmf_dry_mflx_exp: 1.0,
+        ..def
+    };
+    let res_lin = diagnose_edmf_pbl_batch_with_constants(
+        &t,
+        &q,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &geom_h,
+        &pblh,
+        &kmfl,
+        &khfl,
+        &kqfl,
+        Some(&slgsm1),
+        None,
+        &ldland,
+        ptmst,
+        false,
+        false,
+        None,
+        nlev,
+        1,
+        None,
+        Some(&cc_lin),
+    )
+    .unwrap();
+
+    assert_eq!(res_def.kpbltype[0], 1);
+    assert_eq!(res_leg.kpbltype[0], 1);
+    assert_eq!(res_lin.kpbltype[0], 1);
+    let zinv = res_def.zinv[0];
+    assert_eq!(res_leg.zinv[0], zinv);
+    assert_eq!(res_lin.zinv[0], zinv);
+
+    let bot = nlev - 1;
+    let mflx_bot = res_def.mflx[bot];
+    assert!(mflx_bot > 0.0);
+    assert_eq!(res_leg.mflx[bot], mflx_bot);
+    assert_eq!(res_lin.mflx[bot], mflx_bot);
+
+    let zcons10 = 3.0 / (RG * ptmst);
+    let mut active_aloft = 0;
+    let mut uncapped_aloft = 0;
+    for k in 1..=(nlev - 2) {
+        let z_k = geom_h[k] / RG;
+        if z_k < zinv {
+            active_aloft += 1;
+            let zmfmax = (p[k] - p[k - 1]) * zcons10;
+            let ratio = geom_h[k] / geom_h[bot];
+            let frac = 1.0 - z_k / zinv;
+            let exp_05 = (mflx_bot * ratio * frac.sqrt()).min(zmfmax);
+            let exp_20 = (mflx_bot * ratio * (frac * frac)).min(zmfmax);
+            let exp_10 = (mflx_bot * ratio * frac).min(zmfmax);
+            assert!((res_def.mflx[k] - exp_05).abs() < 1.0e-14);
+            assert!((res_leg.mflx[k] - exp_20).abs() < 1.0e-14);
+            assert!((res_lin.mflx[k] - exp_10).abs() < 1.0e-14);
+            if res_def.mflx[k] < zmfmax - 1.0e-12 {
+                uncapped_aloft += 1;
+                assert!(res_def.mflx[k] > res_lin.mflx[k]);
+                assert!(res_lin.mflx[k] > res_leg.mflx[k]);
+                let ratio_05_20 = res_def.mflx[k] / res_leg.mflx[k];
+                let expected_ratio = frac.powf(-1.5);
+                assert!((ratio_05_20 - expected_ratio).abs() / expected_ratio < 1.0e-12);
+            }
+        }
+    }
+    assert!(active_aloft >= 1 && uncapped_aloft >= 1);
+
+    // NaN propagation in p at an active aloft level and at the lowest model level
+    let njkt = compute_njkt_from_pressure(&p);
+    let mut p_nan_aloft = p.clone();
+    p_nan_aloft[nlev - 2] = f64::NAN;
+    let res_nan_aloft = diagnose_edmf_pbl_batch(
+        &t,
+        &q,
+        &u,
+        &v,
+        &p_nan_aloft,
+        &p_h,
+        &geom,
+        &geom_h,
+        &pblh,
+        &kmfl,
+        &khfl,
+        &kqfl,
+        Some(&slgsm1),
+        None,
+        &ldland,
+        ptmst,
+        false,
+        false,
+        Some(njkt),
+        nlev,
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(res_nan_aloft.mflx[bot].is_nan());
+    assert!(res_nan_aloft.mflx[nlev - 2].is_nan());
+
+    let mut p_nan_bot = p.clone();
+    p_nan_bot[bot] = f64::NAN;
+    let res_nan_bot = diagnose_edmf_pbl_batch(
+        &t,
+        &q,
+        &u,
+        &v,
+        &p_nan_bot,
+        &p_h,
+        &geom,
+        &geom_h,
+        &pblh,
+        &kmfl,
+        &khfl,
+        &kqfl,
+        Some(&slgsm1),
+        None,
+        &ldland,
+        ptmst,
+        false,
+        false,
+        Some(njkt),
+        nlev,
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(res_nan_bot.mflx[bot].is_nan());
+    for k in 1..=(nlev - 2) {
+        if geom_h[k] / RG < zinv {
+            assert!(res_nan_bot.mflx[k].is_nan());
+        }
+    }
+}

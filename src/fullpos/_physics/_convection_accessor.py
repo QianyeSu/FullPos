@@ -221,7 +221,13 @@ class _ConvectionDataArrayMixin:
         num_threads: int | None = None,
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
-        """Diagnose CY49R1 ``VDFHGHTN`` EDMF PBL regime via :func:`fullpos.physics.diagnose_edmf_pbl`."""
+        """Diagnose CY49R1 ``VDFHGHTN`` EDMF PBL regime via :func:`fullpos.physics.diagnose_edmf_pbl`.
+
+        Defaults to ``ConvectionConstants(edmf_dry_mflx_exp=0.5)`` (IFS Part IV
+        Eq. 3.38 / OpenIFS CY50R1 fix); supply
+        ``conv_constants=ConvectionConstants(edmf_dry_mflx_exp=2.0)`` for legacy
+        OpenIFS CY49R1 / CY50R1 (``19586bc``) / ERA5 parity aloft.
+        """
         return self._call_physics(
             "diagnose_edmf_pbl",
             self._obj,
@@ -988,7 +994,13 @@ class _ConvectionDatasetMixin:
         num_threads: int | None = None,
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
-        """Diagnose CY49R1 ``VDFHGHTN`` EDMF PBL regime from variables in this ``Dataset``."""
+        """Diagnose CY49R1 ``VDFHGHTN`` EDMF PBL regime from variables in this ``Dataset``.
+
+        Defaults to ``ConvectionConstants(edmf_dry_mflx_exp=0.5)`` (IFS Part IV
+        Eq. 3.38 / OpenIFS CY50R1 fix); supply
+        ``conv_constants=ConvectionConstants(edmf_dry_mflx_exp=2.0)`` for legacy
+        OpenIFS CY49R1 / CY50R1 (``19586bc``) / ERA5 parity aloft.
+        """
         req = self._resolve_ds((
             (t, ("t", "temperature"), "t"),
             (q, ("q", "specific_humidity"), "q"),

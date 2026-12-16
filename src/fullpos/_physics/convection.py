@@ -709,7 +709,16 @@ def diagnose_edmf_pbl(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
 ) -> dict[str, Any]:
-    """Diagnose CY49R1 ``VDFHGHTN`` EDMF PBL regime, inversion height, and half-level mass flux."""
+    """Diagnose CY49R1 ``VDFHGHTN`` EDMF PBL regime, inversion height, and half-level mass flux.
+
+    By default, the dry EDMF boundary-layer mass flux aloft uses
+    ``ConvectionConstants(edmf_dry_mflx_exp=0.5)`` (i.e., ``(1 - z / z_i)**0.5``),
+    following IFS Documentation Part IV Eq. 3.38 and the upstream OpenIFS CY50R1
+    bugfix. To reproduce legacy OpenIFS CY49R1 / CY50R1 (``19586bc``) / ERA5
+    ``vdfhghtn.F90`` behavior where ``(1 - z / z_i)**2`` was used aloft while
+    ``sqrt`` was used at the lowest model level, supply
+    ``conv_constants=ConvectionConstants(edmf_dry_mflx_exp=2.0)``.
+    """
     resolved_njkt = coerce_njkt_levels(njkt)
     resolved_constants = coerce_constants(constants)
     resolved_conv = coerce_convection_constants(conv_constants)

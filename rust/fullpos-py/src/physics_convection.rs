@@ -391,6 +391,7 @@ define_convection_constants!(
         vdf_eis_sc_threshold_k,
         vdf_repdu2,
         vdf_cm,
+        edmf_dry_mflx_exp,
         ligh_cdepth_min,
         ligh_cold_depth_min,
         ligh_cape_min,
