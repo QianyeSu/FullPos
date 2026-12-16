@@ -36,6 +36,7 @@ from ..native import load_native_fn
 from ._column_batch import run_multi_field_column_op
 from ._dispatch import _resolve_work_dtype, run_pointwise_slabbed
 from .clouds_fog import _normalize_enum
+from .land_surface import _TILE_DIM_CANDIDATES, _resolve_axis_dim
 from .moist_thermo import (
     _append_domain_history,
     _coerce_domain_constants,
@@ -1162,6 +1163,9 @@ def diagnose_gas_dry_deposition_velocity(
         eff_kchem = int(kchem_drydep)
     _validate_int_index_array(ktvl, "ktvl")
     _validate_int_index_array(ktvh, "ktvh")
+    resolved_vdim = _resolve_axis_dim(
+        tile_fracs, tile_dim, candidates=_TILE_DIM_CANDIDATES, axis=axis, dim_kwarg_name="tile_dim"
+    )
     resolved_dc = coerce_drydep_constants(drydep_constants)
     resolved_consts = coerce_constants(constants)
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
@@ -1228,7 +1232,7 @@ def diagnose_gas_dry_deposition_velocity(
         },
         output_specs=_GAS_DEPVEL_SPECS,
         field_attrs=_FIELD_ATTRS,
-        vertical_dim=tile_dim,
+        vertical_dim=resolved_vdim,
         half_level_dim=None,
         axis=axis,
         chunks=chunks,

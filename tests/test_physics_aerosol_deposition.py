@@ -926,3 +926,82 @@ def test_invalid_arguments_and_lazy_reexports() -> None:
     assert fp_api.DryDepositionConstants is DryDepositionConstants
     assert fp_physics.diagnose_eqsam4clim is diagnose_eqsam4clim
     assert fp_ad.diagnose_gas_dry_deposition_velocity is diagnose_gas_dry_deposition_velocity
+
+
+def test_wesely_urban_tile_10_eqsam4clim_nan_pad_and_drydep_tile_dim() -> None:
+    """Regression coverage for Wesely tile 10, EQSAM4clim-IFS NaN pad, and xarray tile_dim inference."""
+    import xarray as xr
+
+    rc_urban = fp_physics.diagnose_drydep_surface_resistance(
+        np.array([290.0]),
+        np.array([300.0]),
+        np.array([150.0]),
+        np.array([10], dtype=np.int32),
+        np.array([10], dtype=np.int32),
+        np.array([8], dtype=np.int32),
+        species="O3",
+        scheme="wesely",
+    )
+    rc_bare = fp_physics.diagnose_drydep_surface_resistance(
+        np.array([290.0]),
+        np.array([300.0]),
+        np.array([150.0]),
+        np.array([8], dtype=np.int32),
+        np.array([8], dtype=np.int32),
+        np.array([8], dtype=np.int32),
+        species="O3",
+        scheme="wesely",
+    )
+    assert np.isfinite(rc_urban[0]) and rc_urban[0] > 0.0
+    np.testing.assert_allclose(rc_urban, rc_bare, rtol=1e-11, atol=1e-12)
+
+    tf = np.zeros((10, 1), dtype=np.float64)
+    tf[9, 0] = 1.0
+    s1 = np.ones(1, dtype=np.float64)
+    i1 = np.ones(1, dtype=np.int32)
+    vd_urban = fp_physics.diagnose_gas_dry_deposition_velocity(
+        tf, s1 * 45.0, s1 * 0.1, s1 * 0.1, s1 * 1.0, s1 * 1.0,
+        i1, i1, s1 * 100.0, s1 * 100.0, s1 * 200.0, s1 * 290.0,
+        s1 * 400.0, s1 * 0.02, s1 * 0.3,
+        species="O3", scheme="wesely", axis=0,
+    )
+    assert np.isfinite(vd_urban[0]) and vd_urban[0] > 0.0
+
+    # DataArray tile_dim inference without explicit tile_dim=...
+    tf_da = xr.DataArray(np.full((2, 10), 0.1), dims=("col", "tile"))
+    s_da = xr.DataArray(np.ones(2), dims=("col",))
+    i_da = xr.DataArray(np.ones(2, dtype=np.int32), dims=("col",))
+    vd_da = fp_physics.diagnose_gas_dry_deposition_velocity(
+        tf_da, s_da * 0.5, s_da * 0.1, s_da * 0.1, s_da * 1.0, s_da * 1.0,
+        i_da, i_da, s_da * 100.0, s_da * 100.0, s_da * 200.0, s_da * 290.0,
+        s_da * 400.0, s_da * 0.02, s_da * 0.3,
+        species="O3", scheme="wesely",
+    )
+    assert vd_da.dims == ("col",) and bool(np.all(np.isfinite(vd_da.values)))
+
+    # EQSAM4clim-IFS lowest-level NaN must propagate into pad while low-ion skips yield 0.0
+    ez = np.full((2, 1), 1e-9)
+    eq_nan = fp_physics.diagnose_eqsam4clim_ifs(
+        np.array([[85000.0], [np.nan]]),
+        np.array([[270.0], [288.0]]),
+        np.array([[1.1], [1.2]]),
+        np.array([[500.0], [500.0]]),
+        np.array([[5000.0], [5000.0]]),
+        np.array([[0.7], [0.8]]),
+        ez, ez, ez, ez, ez, ez,
+        trop_offset=0, axis=0,
+    )
+    assert np.isnan(eq_nan["pad"][0]) and np.isnan(eq_nan["pfnh4"][0])
+
+    ez0 = np.zeros((2, 1))
+    eq_low = fp_physics.diagnose_eqsam4clim_ifs(
+        np.array([[85000.0], [95000.0]]),
+        np.array([[270.0], [288.0]]),
+        np.array([[1.1], [1.2]]),
+        np.array([[500.0], [500.0]]),
+        np.array([[5000.0], [5000.0]]),
+        np.array([[0.7], [0.8]]),
+        ez0, ez0, ez0, ez0, ez0, ez0,
+        trop_offset=0, axis=0,
+    )
+    assert eq_low["pad"][0] == 0.0

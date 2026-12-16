@@ -1374,15 +1374,17 @@ fn cloud_satadj_level<E: SupersatEnv>(
     // Tidy up small negative values matching cloud_satadj.F90 lines 832-847
     let zl_adj = zl + ptend_l * dt;
     if zl_adj < 0.0 {
-        ptend_l -= zl_adj;
-        ptend_q += zl_adj;
-        ptend_t -= ralvdcp * zl_adj;
+        let dzl = zl_adj * zqtmst;
+        ptend_l -= dzl;
+        ptend_q += dzl;
+        ptend_t -= ralvdcp * dzl;
     }
     let zi_adj = zi + ptend_i * dt;
     if zi_adj < 0.0 {
-        ptend_i -= zi_adj;
-        ptend_q += zi_adj;
-        ptend_t -= ralsdcp * zi_adj;
+        let dzi = zi_adj * zqtmst;
+        ptend_i -= dzi;
+        ptend_q += dzi;
+        ptend_t -= ralsdcp * dzi;
     }
 
     (ptend_t, ptend_q, ptend_a, ptend_l, ptend_i)
@@ -1728,5 +1730,53 @@ mod tests {
         assert_eq!(sat.ptend_loc_t[0], 0.0);
         assert!(sat.ptend_loc_q[1].is_finite());
         assert!(sat.ptend_loc_t[2].is_finite());
+
+        // Negative condensate tidy-up with dt != 1.0 must scale by 1/dt (zqtmst)
+        for &dt_test in &[900.0_f64, 300.0_f64] {
+            let neg = diagnose_cloud_satadj_batch(
+                &[90_000.0_f64],
+                &[85_000.0_f64, 95_000.0_f64],
+                &[285.0_f64],
+                &[1.0e-4_f64],
+                &[0.0_f64],
+                &[0.0_f64],
+                &[0.0_f64],
+                None,
+                None,
+                None,
+                Some(&[-1.0e-6_f64]),
+                Some(&[-2.0e-7_f64]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1,
+                1,
+                dt_test,
+                0,
+                None,
+            )
+            .unwrap();
+            let ql_upd = dt_test * (-1.0e-6 + neg.ptend_loc_l[0]);
+            let qi_upd = dt_test * (-2.0e-7 + neg.ptend_loc_i[0]);
+            assert!(ql_upd.abs() < 1.0e-18, "ql_upd={ql_upd} at dt={dt_test}");
+            assert!(qi_upd.abs() < 1.0e-18, "qi_upd={qi_upd} at dt={dt_test}");
+            let total_q_tend = neg.ptend_loc_q[0] + neg.ptend_loc_l[0] + neg.ptend_loc_i[0];
+            assert!(
+                total_q_tend.abs() < 1.0e-18,
+                "water non-conservation: {total_q_tend}"
+            );
+            let env = DefaultThermo;
+            let mse_tend = neg.ptend_loc_t[0]
+                - env.ralvdcp() * neg.ptend_loc_l[0]
+                - env.ralsdcp() * neg.ptend_loc_i[0];
+            assert!(
+                mse_tend.abs() < 1.0e-14,
+                "moist static energy non-conservation: {mse_tend}"
+            );
+        }
     }
 }

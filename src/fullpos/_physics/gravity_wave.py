@@ -113,6 +113,14 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _validate_spectral_gwd_config(gwd_constants: GravityWaveConstantsLike) -> None:
+    if gwd_constants is not None and isinstance(gwd_constants, load_native_fn("GravityWaveConfig")):
+        if not getattr(gwd_constants, "include_non_orographic", True):
+            raise ValueError(
+                "GravityWaveConfig(include_non_orographic=False) is invalid for spectral GWD operators"
+            )
+
+
 def coerce_gravity_wave_constants(
     gwd_constants: GravityWaveConstantsLike,
 ) -> GravityWaveConstants | None:
@@ -567,6 +575,7 @@ def diagnose_spectral_gwd(
         raise ValueError("stpreh, stphi, and sttem must all be provided or omitted")
 
     resolved_constants = coerce_constants(constants)
+    _validate_spectral_gwd_config(gwd_constants)
     resolved_gwd = coerce_gravity_wave_constants(gwd_constants)
     resolved_levels = coerce_gwd_levels(levels)
     native_fn = load_native_fn("physics_diagnose_spectral_gwd")
@@ -656,6 +665,7 @@ def diagnose_spectral_gwd_simplified(
     """Diagnose CY49R1 ``GWDRAG_WMSS`` simplified 20-bin spectral non-orographic gravity-wave drag."""
     dt_val = _normalize_pos_opt_float(ptstep, "ptstep")
     resolved_constants = coerce_constants(constants)
+    _validate_spectral_gwd_config(gwd_constants)
     resolved_gwd = coerce_gravity_wave_constants(gwd_constants)
     resolved_levels = coerce_gwd_levels(levels)
     native_fn = load_native_fn("physics_diagnose_spectral_gwd_simplified")

@@ -463,3 +463,33 @@ def test_every_active_blending_and_cloud_constant_measurably_affects_output() ->
     }
     assert expected_sat_fields == tested_sat_fields
     assert set(SurfaceBlendingConstants().to_dict()) == {"rplrg"}
+
+
+def test_cloud_satadj_negative_condensate_tidy_up_scales_by_inverse_dt() -> None:
+    """Negative ql/qi overshoot tendencies must scale by 1/dt (zqtmst), closing mass & energy."""
+    from fullpos.physics import diagnose_cloud_satadj
+
+    tends: list[float] = []
+    for dt_val in (900.0, 300.0):
+        out = diagnose_cloud_satadj(
+            np.array([[90000.0]]),
+            np.array([[85000.0], [95000.0]]),
+            np.array([[285.0]]),
+            np.array([[1.0e-4]]),
+            np.array([[0.0]]),
+            np.array([[0.0]]),
+            np.array([[0.0]]),
+            cml_l=np.array([[-1.0e-6]]),
+            cml_i=np.array([[-2.0e-7]]),
+            dt=dt_val,
+            axis=0,
+        )
+        ql_upd = float(dt_val * (-1.0e-6 + out["ptend_loc_l"][0, 0]))
+        qi_upd = float(dt_val * (-2.0e-7 + out["ptend_loc_i"][0, 0]))
+        np.testing.assert_allclose(ql_upd, 0.0, rtol=1e-11, atol=1e-15)
+        np.testing.assert_allclose(qi_upd, 0.0, rtol=1e-11, atol=1e-15)
+        water_tend = float(out["ptend_loc_q"][0, 0] + out["ptend_loc_l"][0, 0] + out["ptend_loc_i"][0, 0])
+        np.testing.assert_allclose(water_tend, 0.0, rtol=1e-11, atol=1e-15)
+        tends.append(float(out["ptend_loc_t"][0, 0]))
+    assert tends[0] > 0.0
+    np.testing.assert_allclose(tends[0], tends[1], rtol=1e-11, atol=1e-15)

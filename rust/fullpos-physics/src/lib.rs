@@ -210,11 +210,11 @@ mod tests {
         assert_eq!(aero.extinction_coeff(0.85, 1.0e-6), 0.0);
 
         let conv = ConvectionDiagConfig::default();
-        assert_eq!(conv.entrainment_rate, 1.0e-4);
-        assert_eq!(conv.cape_threshold_j_kg, 100.0);
+        assert_eq!(conv.entrainment_rate, 1.75e-3);
+        assert_eq!(conv.cape_threshold_j_kg, 175.0);
 
         let gwd = GravityWaveConfig::default();
         assert!(gwd.include_non_orographic);
-        assert_eq!(gwd.critical_froude, 0.5);
+        assert_eq!(gwd.critical_froude, 0.40);
     }
 }

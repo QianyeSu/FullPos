@@ -994,3 +994,64 @@ def test_apache_lescale_masked_fast_math_parity() -> None:
     np.testing.assert_allclose(got_v, ref_v, rtol=1e-13, atol=1e-12)
     np.testing.assert_allclose(got_q, ref_q, rtol=1e-13, atol=1e-14)
     np.testing.assert_allclose(got_trs[0], ref_q, rtol=1e-13, atol=1e-14)
+
+
+def test_apache_pressure_interpolate_dataset_honors_use_ctstar() -> None:
+    """Dataset dispatch must forward ApacheConfig.use_ctstar / use_ctstar matching ndarray path."""
+    import xarray as xr
+    from fullpos.vertical import ApacheConfig, apache_pressure_interpolate
+
+    ak = np.array([0.0, 10000.0, 20000.0, 0.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.1, 0.4, 0.8, 1.0], dtype=np.float64)
+    t_arr = np.array([[220.0], [250.0], [275.0], [292.0]], dtype=np.float64)
+    u_arr = np.full_like(t_arr, 5.0)
+    v_arr = np.full_like(t_arr, 1.0)
+    q_arr = np.full_like(t_arr, 0.004)
+    ps_arr = np.array([101_000.0], dtype=np.float64)
+    tps_arr = np.array([96_000.0], dtype=np.float64)
+    targets = np.array([50_000.0, 95_000.0, 103_000.0], dtype=np.float64)
+
+    ds = xr.Dataset(
+        {
+            "t": xr.DataArray(t_arr, dims=("hybrid", "pt")),
+            "u": xr.DataArray(u_arr, dims=("hybrid", "pt")),
+            "v": xr.DataArray(v_arr, dims=("hybrid", "pt")),
+            "q": xr.DataArray(q_arr, dims=("hybrid", "pt")),
+            "sp": xr.DataArray(ps_arr, dims=("pt",)),
+        }
+    )
+    tps_da = xr.DataArray(tps_arr, dims=("pt",))
+
+    for flag in (False, True):
+        ds_out = apache_pressure_interpolate(
+            ds,
+            targets=targets,
+            hybrid_coefficients=(ak, bk),
+            target_surface_pressure=tps_da,
+            config=ApacheConfig(enable_lescale=True, use_ctstar=flag),
+        )
+        arr_out = apache_pressure_interpolate(
+            t_arr,
+            ak=ak,
+            bk=bk,
+            ps=ps_arr,
+            u=u_arr,
+            v=v_arr,
+            q=q_arr,
+            targets=targets,
+            target_ps=tps_arr,
+            config=ApacheConfig(enable_lescale=True, use_ctstar=flag),
+            axis=0,
+        )
+        np.testing.assert_allclose(ds_out["t"].values, arr_out[0], rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(ds_out["q"].values, arr_out[3], rtol=1e-11, atol=1e-12)
+
+    ds_false = apache_pressure_interpolate(
+        ds, targets=targets, hybrid_coefficients=(ak, bk), target_surface_pressure=tps_da,
+        config=ApacheConfig(enable_lescale=True, use_ctstar=False),
+    )
+    ds_true = apache_pressure_interpolate(
+        ds, targets=targets, hybrid_coefficients=(ak, bk), target_surface_pressure=tps_da,
+        config=ApacheConfig(enable_lescale=True, use_ctstar=True),
+    )
+    assert float(np.max(np.abs(ds_true["t"].values - ds_false["t"].values))) > 1.0

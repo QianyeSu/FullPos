@@ -407,9 +407,11 @@ def apache_pressure_interpolate(
             ds_vals = resolve_config_fields(cfg, (("pdpblc", float(pdpblc), 0.0, "pdpblc"),))
             resolved_lescale = cfg.enable_lescale
             eff_ds_pdpblc = float(ds_vals["pdpblc"])
+            eff_ds_use_ctstar: bool | None = cfg.use_ctstar
         else:
             resolved_lescale = bool(explicit_ds_lescale) if explicit_ds_lescale is not None else False
             eff_ds_pdpblc = float(pdpblc)
+            eff_ds_use_ctstar = None if use_ctstar is None else bool(use_ctstar)
         with _budget_ctx(max_mem), scoped_threads(num_threads):
             return interpolate_to_pressure(
                 t,
@@ -430,6 +432,7 @@ def apache_pressure_interpolate(
                 target_orography=target_orography,
                 orography_is_geopotential=orography_is_geopotential,
                 pdpblc=eff_ds_pdpblc,
+                use_ctstar=eff_ds_use_ctstar,
                 keep_attrs=keep_attrs,
                 constants=tc,
             )
