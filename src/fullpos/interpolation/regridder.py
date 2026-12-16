@@ -2145,6 +2145,16 @@ class Regridder:
                 vx_a = np.where(inv_mask, nan_val, vx_a)
                 vy_a = np.where(inv_mask, nan_val, vy_a)
                 vz_a = np.where(inv_mask, nan_val, vz_a)
+                if mask_slab.ndim == 1:
+                    tiled_mask = mask_slab.reshape(expected_shape)
+                else:
+                    tiled_mask = np.tile(
+                        mask_slab.reshape((slab_fields, *expected_shape)),
+                        (3, *([1] * len(expected_shape))),
+                    )
+                eff_regridder = self._clone_with_src_mask(tiled_mask)
+            else:
+                eff_regridder = self
             stacked_src = np.stack(
                 [
                     vx_a.reshape((slab_fields, *expected_shape)),
@@ -2154,7 +2164,7 @@ class Regridder:
                 axis=0,
             ).reshape((3 * slab_fields, *expected_shape))
             out_stacked = np.asarray(
-                self.regrid_values(stacked_src, axis=-1, chunk_size=None)
+                eff_regridder.regrid_values(stacked_src, axis=-1, chunk_size=None)
             ).reshape((3, slab_fields, n_tgt))
             if u_flat_slab.ndim == 1:
                 vx_out, vy_out, vz_out = out_stacked[0, 0], out_stacked[1, 0], out_stacked[2, 0]

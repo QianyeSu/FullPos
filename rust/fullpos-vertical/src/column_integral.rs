@@ -1125,17 +1125,21 @@ fn run_col_hyb_1d_tile(
             for k in 0..nlev {
                 sum += col[k] * (da[k] + db[k] * ps_j);
             }
-            if ctx.skipna && !sum.is_finite() {
-                let mut s2 = 0.0_f64;
-                let mut any = false;
-                for k in 0..nlev {
-                    let v = col[k];
-                    if v.is_finite() {
-                        s2 += v * (da[k] + db[k] * ps_j);
-                        any = true;
+            if !sum.is_finite() {
+                if ctx.skipna {
+                    let mut s2 = 0.0_f64;
+                    let mut any = false;
+                    for k in 0..nlev {
+                        let v = col[k];
+                        if v.is_finite() {
+                            s2 += v * (da[k] + db[k] * ps_j);
+                            any = true;
+                        }
                     }
+                    sum = if any { s2 } else { f64::NAN };
+                } else {
+                    sum = f64::NAN;
                 }
-                sum = if any { s2 } else { f64::NAN };
             }
             out_chunk.set_f64(lj, finalize_scalar(sum, ctx.divide_by_g, ctx.rg));
         } else {
@@ -1202,9 +1206,9 @@ fn run_col_hyb_strided_tile(
                 sc.acc0[lj] += row[lj] * (da_k + db_k * ps_row[lj]);
             }
         }
-        if ctx.skipna {
-            for lj in 0..tile_cols {
-                if !sc.acc0[lj].is_finite() {
+        for lj in 0..tile_cols {
+            if !sc.acc0[lj].is_finite() {
+                if ctx.skipna {
                     let ps_j = ps_row[lj];
                     let mut s2 = 0.0_f64;
                     let mut any = false;
@@ -1218,6 +1222,8 @@ fn run_col_hyb_strided_tile(
                         }
                     }
                     sc.acc0[lj] = if any { s2 } else { f64::NAN };
+                } else {
+                    sc.acc0[lj] = f64::NAN;
                 }
             }
         }
@@ -1612,17 +1618,21 @@ fn run_col_nd_1d_tile(
             for k in 0..nlev {
                 sum += col[k] * sc.nd.dp[k];
             }
-            if ctx.skipna && !sum.is_finite() {
-                let mut s2 = 0.0_f64;
-                let mut any = false;
-                for k in 0..nlev {
-                    let v = col[k];
-                    if v.is_finite() {
-                        s2 += v * sc.nd.dp[k];
-                        any = true;
+            if !sum.is_finite() {
+                if ctx.skipna {
+                    let mut s2 = 0.0_f64;
+                    let mut any = false;
+                    for k in 0..nlev {
+                        let v = col[k];
+                        if v.is_finite() {
+                            s2 += v * sc.nd.dp[k];
+                            any = true;
+                        }
                     }
+                    sum = if any { s2 } else { f64::NAN };
+                } else {
+                    sum = f64::NAN;
                 }
-                sum = if any { s2 } else { f64::NAN };
             }
             out_chunk.set_f64(lj, finalize_scalar(sum, ctx.divide_by_g, ctx.rg));
         } else {
@@ -3707,10 +3717,9 @@ fn run_energy_hyb_explicit_1d_tile(
                     s_ke += 0.5 * (uk * uk + vk * vk) * w;
                 }
             }
-            if ctx.skipna
-                && (!s_dse.is_finite()
-                    || (q_col.is_some() && !s_q.is_finite())
-                    || (ctx.has_ke && !s_ke.is_finite()))
+            if !s_dse.is_finite()
+                || (q_col.is_some() && !s_q.is_finite())
+                || (ctx.has_ke && !s_ke.is_finite())
             {
                 let (d, m, ke_v) = eval_explicit_col_skipna(
                     t_col,
@@ -3806,50 +3815,72 @@ fn run_energy_hyb_explicit_strided_tile(
             }
         }
         for lj in 0..tile_cols {
-            if ctx.skipna
-                && (!scratch.acc0[lj].is_finite()
-                    || (sm.is_some() && !scratch.acc1[lj].is_finite())
-                    || (sk.is_some() && !scratch.acc2[lj].is_finite()))
+            if !scratch.acc0[lj].is_finite()
+                || (sm.is_some() && !scratch.acc1[lj].is_finite())
+                || (sk.is_some() && !scratch.acc2[lj].is_finite())
             {
-                let ps_j = ps_row[lj];
-                let mut sdse = 0.0_f64;
-                let mut smse = 0.0_f64;
-                let mut ske = 0.0_f64;
-                let (mut ad, mut am, mut ak_f) = (false, false, false);
-                for k in 0..nlev {
-                    let idx = (o * nlev + k) * n_inner + col_start + lj;
-                    let w = da[k] + db[k] * ps_j;
-                    let tk = ctx.t.get_f64(idx);
-                    let pk = ctx.phi.get_f64(idx);
-                    if tk.is_finite() && pk.is_finite() {
-                        sdse += (ctx.thermo.cp_dry() * tk + pk) * w;
-                        ad = true;
-                        if let Some(qs) = ctx.q {
-                            let qk = qs.get_f64(idx);
-                            if qk.is_finite() {
-                                smse += (ctx.thermo.cp_dry() * tk + pk + ctx.thermo.lv() * qk) * w;
-                                am = true;
+                if ctx.skipna {
+                    let ps_j = ps_row[lj];
+                    let mut sdse = 0.0_f64;
+                    let mut smse = 0.0_f64;
+                    let mut ske = 0.0_f64;
+                    let (mut ad, mut am, mut ak_f) = (false, false, false);
+                    for k in 0..nlev {
+                        let idx = (o * nlev + k) * n_inner + col_start + lj;
+                        let w = da[k] + db[k] * ps_j;
+                        let tk = ctx.t.get_f64(idx);
+                        let pk = ctx.phi.get_f64(idx);
+                        if tk.is_finite() && pk.is_finite() {
+                            sdse += (ctx.thermo.cp_dry() * tk + pk) * w;
+                            ad = true;
+                            if let Some(qs) = ctx.q {
+                                let qk = qs.get_f64(idx);
+                                if qk.is_finite() {
+                                    smse +=
+                                        (ctx.thermo.cp_dry() * tk + pk + ctx.thermo.lv() * qk) * w;
+                                    am = true;
+                                }
+                            }
+                        }
+                        if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
+                            let uk = us.get_f64(idx);
+                            let vk = vs.get_f64(idx);
+                            if uk.is_finite() && vk.is_finite() {
+                                ske += 0.5 * (uk * uk + vk * vk) * w;
+                                ak_f = true;
                             }
                         }
                     }
-                    if let (Some(us), Some(vs)) = (ctx.u, ctx.v) {
-                        let uk = us.get_f64(idx);
-                        let vk = vs.get_f64(idx);
-                        if uk.is_finite() && vk.is_finite() {
-                            ske += 0.5 * (uk * uk + vk * vk) * w;
-                            ak_f = true;
-                        }
-                    }
+                    write_energy_col(
+                        sd,
+                        sm,
+                        sk,
+                        lj,
+                        if ad { sdse / ctx.thermo.g() } else { f64::NAN },
+                        if am { smse / ctx.thermo.g() } else { f64::NAN },
+                        if ak_f { ske / ctx.thermo.g() } else { f64::NAN },
+                    );
+                } else {
+                    let a0 = scratch.acc0[lj];
+                    let a1 = scratch.acc1[lj];
+                    let a2 = scratch.acc2[lj];
+                    let dse_v = if a0.is_finite() {
+                        a0 / ctx.thermo.g()
+                    } else {
+                        f64::NAN
+                    };
+                    let mse_v = if a0.is_finite() && a1.is_finite() {
+                        (a0 + ctx.thermo.lv() * a1) / ctx.thermo.g()
+                    } else {
+                        f64::NAN
+                    };
+                    let ke_v = if a2.is_finite() {
+                        a2 / ctx.thermo.g()
+                    } else {
+                        f64::NAN
+                    };
+                    write_energy_col(sd, sm, sk, lj, dse_v, mse_v, ke_v);
                 }
-                write_energy_col(
-                    sd,
-                    sm,
-                    sk,
-                    lj,
-                    if ad { sdse / ctx.thermo.g() } else { f64::NAN },
-                    if am { smse / ctx.thermo.g() } else { f64::NAN },
-                    if ak_f { ske / ctx.thermo.g() } else { f64::NAN },
-                );
             } else {
                 write_energy_col(
                     sd,
@@ -4415,10 +4446,9 @@ fn run_energy_hyb_hydro_strided_tile(
             write_energy_nan(sd, sm, sk, lj);
             continue;
         }
-        if ctx.skipna
-            && (!scratch.acc0[lj].is_finite()
-                || (sm.is_some() && !scratch.acc1[lj].is_finite())
-                || (sk.is_some() && !scratch.acc2[lj].is_finite()))
+        if !scratch.acc0[lj].is_finite()
+            || (sm.is_some() && !scratch.acc1[lj].is_finite())
+            || (sk.is_some() && !scratch.acc2[lj].is_finite())
         {
             let j = o * n_inner + col_start + lj;
             let ps_j = ps_row[lj];
@@ -4452,7 +4482,7 @@ fn run_energy_hyb_hydro_strided_tile(
                     has_q,
                     lnpr,
                     alph,
-                    true,
+                    ctx.skipna,
                     ctx.thermo,
                     &mut phi_bot,
                 );
@@ -4474,7 +4504,7 @@ fn run_energy_hyb_hydro_strided_tile(
                         phi_k,
                         has_q,
                         uv,
-                        true,
+                        ctx.skipna,
                         ctx.thermo,
                         &mut sdse,
                         &mut ad,
@@ -4512,7 +4542,7 @@ fn run_energy_hyb_hydro_strided_tile(
                 ak_f,
                 nk,
                 any_w,
-                true,
+                ctx.skipna,
                 ctx.thermo.g(),
             );
         } else {
@@ -6227,5 +6257,143 @@ mod tests {
             assert!((v_ob_fast[j] - v_ob_gen[j]).abs() < 1.0e-12);
             assert!((m_ob_fast[j] - m_ob_gen[j]).abs() < 1.0e-12);
         }
+    }
+
+    #[test]
+    fn test_column_integral_inf_with_skipna_false_returns_nan() {
+        let ak = [0.0, 20_000.0, 30_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.4, 1.0];
+        let p_half = [0.0, 25_000.0, 60_000.0, 100_000.0];
+        let ps = [100_000.0, 100_000.0];
+        let vals_1d = [1.0, f64::INFINITY, 2.0, 1.0, f64::NEG_INFINITY, 2.0];
+        let vals_strided = [1.0, 1.0, f64::INFINITY, f64::NEG_INFINITY, 2.0, 2.0];
+        let cfg = ColumnIntegralConfig {
+            skipna: false,
+            ..ColumnIntegralConfig::default()
+        };
+
+        let out_hyb = column_integral(
+            &vals_1d,
+            2,
+            3,
+            VerticalCoord::<f64>::Hybrid {
+                ak: &ak,
+                bk: &bk,
+                ps: &ps,
+            },
+            BoundSpec::None,
+            BoundSpec::None,
+            cfg,
+        )
+        .unwrap();
+        assert!(out_hyb.iter().all(|v| v.is_nan()));
+
+        let out_hyb_s = column_integral_strided(
+            &vals_strided,
+            1,
+            3,
+            2,
+            VerticalCoord::<f64>::Hybrid {
+                ak: &ak,
+                bk: &bk,
+                ps: &ps,
+            },
+            BoundSpec::None,
+            BoundSpec::None,
+            cfg,
+        )
+        .unwrap();
+        assert!(out_hyb_s.iter().all(|v| v.is_nan()));
+
+        let out_hp = column_integral(
+            &vals_1d,
+            2,
+            3,
+            VerticalCoord::<f64>::HalfPressures {
+                p_half: &p_half,
+                is_1d: true,
+                ps: None,
+            },
+            BoundSpec::None,
+            BoundSpec::None,
+            cfg,
+        )
+        .unwrap();
+        assert!(out_hp.iter().all(|v| v.is_nan()));
+
+        // Energy fast paths (explicit & hydrostatic, 1D & strided) must return NaN on Inf with skipna=false.
+        let t_1d = [250.0, f64::INFINITY, 280.0, 250.0, 270.0, 285.0];
+        let q_1d = [1e-3, 3e-3, 5e-3, 1e-3, 3e-3, 5e-3];
+        let phi_1d = [90_000.0, 40_000.0, 5_000.0, 90_000.0, 40_000.0, 5_000.0];
+        let u_1d = [10.0; 6];
+        let v_1d = [5.0; 6];
+        let e_1d = diagnose_column_energy(
+            &t_1d,
+            Some(&q_1d),
+            Some(&phi_1d),
+            Some(&u_1d),
+            Some(&v_1d),
+            BoundSpec::None,
+            2,
+            3,
+            VerticalCoord::<f64>::Hybrid {
+                ak: &ak,
+                bk: &bk,
+                ps: &ps,
+            },
+            BoundSpec::None,
+            BoundSpec::None,
+            false,
+        )
+        .unwrap();
+        assert!(e_1d.dse[0].is_nan() && e_1d.mse.as_ref().unwrap()[0].is_nan());
+        assert!(e_1d.ke.as_ref().unwrap()[0].is_finite());
+
+        let t_str = [250.0, 250.0, f64::INFINITY, 270.0, 280.0, 285.0];
+        let e_str_exp = diagnose_column_energy_strided(
+            &t_str,
+            Some(&q_1d),
+            Some(&phi_1d),
+            Some(&u_1d),
+            Some(&v_1d),
+            BoundSpec::None,
+            1,
+            3,
+            2,
+            VerticalCoord::<f64>::Hybrid {
+                ak: &ak,
+                bk: &bk,
+                ps: &ps,
+            },
+            BoundSpec::None,
+            BoundSpec::None,
+            false,
+        )
+        .unwrap();
+        assert!(e_str_exp.dse[0].is_nan() && e_str_exp.mse.as_ref().unwrap()[0].is_nan());
+        assert!(e_str_exp.ke.as_ref().unwrap()[0].is_finite());
+
+        let e_str_hyd = diagnose_column_energy_strided(
+            &t_str,
+            Some(&q_1d),
+            None,
+            Some(&u_1d),
+            Some(&v_1d),
+            BoundSpec::None,
+            1,
+            3,
+            2,
+            VerticalCoord::<f64>::Hybrid {
+                ak: &ak,
+                bk: &bk,
+                ps: &ps,
+            },
+            BoundSpec::None,
+            BoundSpec::None,
+            false,
+        )
+        .unwrap();
+        assert!(e_str_hyd.dse[0].is_nan() && e_str_hyd.mse.as_ref().unwrap()[0].is_nan());
+        assert!(e_str_hyd.ke.as_ref().unwrap()[0].is_finite());
     }
 }

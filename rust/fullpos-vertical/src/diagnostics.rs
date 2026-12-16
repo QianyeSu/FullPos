@@ -5894,6 +5894,9 @@ fn fpstrmm_col_with_tc(
     rstrmmh: f64,
     thermo: &CustomThermo,
 ) -> (f64, f64) {
+    if !orog.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
     let nlev = u.len();
     let mut su = 0.0_f64;
     let mut sv = 0.0_f64;
@@ -5901,6 +5904,9 @@ fn fpstrmm_col_with_tc(
     let z_thresh = rstrmmh * thermo.g() + orog;
 
     for k in (0..nlev).rev() {
+        if !geop_full[k].is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
         let mask = fortran_step(z_thresh - geop_full[k]);
         su -= u[k] * delp_neg[k] * mask;
         sv -= v[k] * delp_neg[k] * mask;
@@ -5928,10 +5934,16 @@ fn bunkers_storm_motion_col_with_tc(
     thermo: &CustomThermo,
 ) -> (f64, f64) {
     let nlev = u.len();
+    if !orog.is_finite() || !geop_full[nlev - 1].is_finite() || !geop_full[0].is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
 
     // Linear height-AGL wind interpolation helper
     let wind_at_z = |z_target: f64| -> (f64, f64) {
         let g_target = orog + z_target * thermo.g();
+        if !g_target.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
         if g_target <= geop_full[nlev - 1] {
             return (u[nlev - 1], v[nlev - 1]);
         }
@@ -5952,7 +5964,7 @@ fn bunkers_storm_motion_col_with_tc(
                 );
             }
         }
-        (u[0], v[0])
+        (f64::NAN, f64::NAN)
     };
 
     // Height-averaged wind over [z_lo, z_hi] AGL via 12-point midpoint rule
@@ -6002,16 +6014,28 @@ fn fpsrh_col_with_tc(
     let mut srh = 0.0_f64;
     let rg = thermo.g();
     let z_thresh = rsrhh * rg + orog;
+    if !z_thresh.is_finite() {
+        return f64::NAN;
+    }
 
     for k in (1..nlev).rev() {
-        let dz = (geop_full[k - 1] - geop_full[k]) / rg;
-        let (dudz, dvdz) = if dz.abs() > 0.0 {
-            ((u[k - 1] - u[k]) / dz, (v[k - 1] - v[k]) / dz)
+        if !geop_full[k].is_finite() {
+            return f64::NAN;
+        }
+        if geop_full[k] <= z_thresh {
+            if !geop_full[k - 1].is_finite() {
+                return f64::NAN;
+            }
+            let dz = (geop_full[k - 1] - geop_full[k]) / rg;
+            let (dudz, dvdz) = if dz.abs() > 0.0 {
+                ((u[k - 1] - u[k]) / dz, (v[k - 1] - v[k]) / dz)
+            } else {
+                (0.0, 0.0)
+            };
+            srh += ((v[k] - strmmv) * dudz - (u[k] - strmmu) * dvdz) * dz;
         } else {
-            (0.0, 0.0)
-        };
-        let mask = fortran_step(z_thresh - geop_full[k]);
-        srh += ((v[k] - strmmv) * dudz - (u[k] - strmmu) * dvdz) * dz * mask;
+            break;
+        }
     }
     srh
 }
@@ -10284,5 +10308,65 @@ mod tier1_parity_tests {
         ] {
             assert!(validate_cape_config(&bad, 5).is_err());
         }
+    }
+
+    #[test]
+    fn test_srh_bunkers_fpstrmm_nan_orog_and_aloft_parity() {
+        let tc = default_custom_thermo();
+        let nlev = 4;
+        let u = [25.0_f64, 20.0, 12.0, 5.0];
+        let v = [10.0_f64, 8.0, 4.0, 1.0];
+        let delp_neg = [-20_000.0, -20_000.0, -20_000.0, -20_000.0];
+        let presf = [30_000.0, 50_000.0, 70_000.0, 90_000.0];
+        let geop_valid = [9_000.0 * RG, 5_000.0 * RG, 2_000.0 * RG, 500.0 * RG];
+
+        // orog=NaN must produce (NaN, NaN) in fpstrmm & bunkers, and NaN in fpsrh.
+        let (su_nan, sv_nan) = fpstrmm(
+            &u,
+            &v,
+            &delp_neg,
+            &presf,
+            &[f64::NAN],
+            &geop_valid,
+            1,
+            nlev,
+            6000.0,
+        )
+        .unwrap();
+        assert!(su_nan[0].is_nan() && sv_nan[0].is_nan());
+
+        let (bu_nan, bv_nan) =
+            bunkers_storm_motion_col_with_tc(&u, &v, f64::NAN, &geop_valid, true, 7.5, &tc);
+        assert!(bu_nan.is_nan() && bv_nan.is_nan());
+        assert!(fpsrh_col_with_tc(&u, &v, f64::NAN, &geop_valid, 10.0, 5.0, 3000.0, &tc).is_nan());
+
+        // In-layer geop=NaN propagates to NaN.
+        let geop_in_nan = [9_000.0 * RG, 5_000.0 * RG, f64::NAN, 500.0 * RG];
+        let (su_gnan, sv_gnan) = fpstrmm(
+            &u,
+            &v,
+            &delp_neg,
+            &presf,
+            &[0.0],
+            &geop_in_nan,
+            1,
+            nlev,
+            6000.0,
+        )
+        .unwrap();
+        assert!(su_gnan[0].is_nan() && sv_gnan[0].is_nan());
+        assert!(fpsrh_col_with_tc(&u, &v, 0.0, &geop_in_nan, 10.0, 5.0, 3000.0, &tc).is_nan());
+
+        // fpsrh ignores geop=NaN strictly above z_thresh (when geop[k=1] > z_thresh stops loop).
+        let srh_ref = fpsrh_col_with_tc(&u, &v, 0.0, &geop_valid, 10.0, 5.0, 3000.0, &tc);
+        let geop_aloft_nan = [f64::NAN, 5_000.0 * RG, 2_000.0 * RG, 500.0 * RG];
+        let srh_aloft = fpsrh_col_with_tc(&u, &v, 0.0, &geop_aloft_nan, 10.0, 5.0, 3000.0, &tc);
+        assert!((srh_aloft - srh_ref).abs() < 1.0e-12);
+
+        // Bunkers loop fallthrough (out-of-range non-finite endpoints) returns (NaN, NaN).
+        let geop_bad_top = [f64::NAN, 5_000.0 * RG, 2_000.0 * RG, 500.0 * RG];
+        let (bu_top, bv_top) =
+            bunkers_storm_motion_col_with_tc(&u, &v, 0.0, &geop_bad_top, true, 7.5, &tc);
+        assert!(bu_top.is_nan() && bv_top.is_nan());
     }
 }

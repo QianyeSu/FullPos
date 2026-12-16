@@ -1116,7 +1116,9 @@ pub(crate) fn ppintp_point(
     let f_bl = pfldi[ibl];
     let df = f_bl - pfldi[iab];
     let dx = prpresc - tables.prxp(ibl, kslct);
-    if df == 0.0 || dx == 0.0 {
+    if !prpresc.is_finite() || !dx.is_finite() {
+        f64::NAN
+    } else if df == 0.0 || dx == 0.0 {
         f_bl
     } else {
         f_bl + df * dx * tables.prxpd(iab, kslct)
@@ -1443,6 +1445,9 @@ fn ppt_eval_point_f64(
     rd: f64,
     rg: f64,
 ) -> f64 {
+    if !p.is_finite() || !lnp.is_finite() || !ln_psurf.is_finite() || !ln_pbot.is_finite() {
+        return f64::NAN;
+    }
     if !b.ldbelo {
         let st_t_target = ppsta_t_fast(p, lnp, icao_zp, rd, rg);
         let zrp = ppintp_point(tables, b, 2, p, zr0_buf);
@@ -1757,8 +1762,16 @@ fn ppt_old_col(
 
     let psurf = tables.presh[nlev];
     let pbot = tables.presf_ext[nlev];
+    if !psurf.is_finite() || !pbot.is_finite() {
+        out.fill(f64::NAN);
+        return;
+    }
 
     for (lev, (&b, &p)) in brackets.iter().zip(target_p.iter()).enumerate() {
+        if !p.is_finite() {
+            out[lev] = f64::NAN;
+            continue;
+        }
         if !b.ldbelo {
             out[lev] = ppintp_point(tables, b, 2, p, zptf_buf);
         } else if !b.ldbels {
@@ -2244,7 +2257,9 @@ pub(crate) fn pp2dint_col(
             let f_ab = v_slice[iab - 1];
             let df = f_bl - f_ab;
             let dx = coord - tables.prxp(ibl, slct);
-            out[lev] = if df == 0.0 || dx == 0.0 {
+            out[lev] = if !coord.is_finite() || !dx.is_finite() {
+                f64::NAN
+            } else if df == 0.0 || dx == 0.0 {
                 f_bl
             } else {
                 f_bl + df * dx * tables.prxpd(iab, slct)
@@ -2495,8 +2510,11 @@ pub fn pp2dint(
                 let ibl = brackets.klevb[base + lev].max(2);
                 let iab = ibl - 1;
                 let df = pfldi[ibl] - pfldi[iab];
-                let dx = target_pressures[base + lev] - tables.prxp(ibl, 2);
-                if df == 0.0 || dx == 0.0 {
+                let target_p = target_pressures[base + lev];
+                let dx = target_p - tables.prxp(ibl, 2);
+                if !target_p.is_finite() || !dx.is_finite() {
+                    f64::NAN
+                } else if df == 0.0 || dx == 0.0 {
                     pfldi[ibl]
                 } else {
                     pfldi[ibl] + df * dx * tables.prxpd(iab, 2)
@@ -5290,5 +5308,55 @@ mod tier1_parity_tests {
                 .unwrap();
         assert_eq!(mc, batch_mc);
         assert!((mc[0] - m0[0]).abs() > 1.0);
+    }
+
+    #[test]
+    fn test_pp_nan_df_zero_propagation() {
+        let ak = [0.0, 10_000.0, 40_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.2, 1.0];
+        let nlev = 3;
+        let ps = [100_000.0];
+        let mut presh = vec![0.0; nlev + 1];
+        let mut presf = vec![0.0; nlev];
+        compute_pp_pressures_col(&ak, &bk, ps[0], &mut presh, &mut presf);
+        let state = ppinit(&presh, &presf, 1, nlev).unwrap();
+        let tables = col_tables_from_state(&state, 0);
+
+        // Constant profile (`df == 0.0`) must still return NaN for non-finite target pressure.
+        let const_vals = [280.0; 4];
+        let b0 = ppflev_point(&presh, &presf, 50_000.0);
+        assert!(ppintp_point(&tables, b0, 2, f64::NAN, &const_vals).is_nan());
+
+        let nan_brackets = ppflev(&state, &[f64::NAN], 1).unwrap();
+        let out_2d = pp2dint(&state, &nan_brackets, &const_vals[..nlev], &[f64::NAN]).unwrap();
+        assert!(out_2d[0].is_nan());
+
+        let out_t = ppt(&state, &nan_brackets, &const_vals[..nlev], &[f64::NAN]).unwrap();
+        assert!(out_t[0].is_nan());
+
+        let ztf_buf = [280.0; 4];
+        let zr0_buf = [RD; 4];
+        let icao_zp = [0.0; 9];
+        assert!(ppt_eval_point_f64(
+            &tables,
+            b0,
+            50_000.0,
+            50_000.0_f64.ln(),
+            false,
+            0.0,
+            280.0,
+            280.0,
+            f64::NAN,
+            presf[nlev - 1].ln(),
+            &ztf_buf,
+            &zr0_buf,
+            &icao_zp,
+            RD,
+            RG,
+        )
+        .is_nan());
+
+        let out_t_old = ppt_old(&state, &nan_brackets, &const_vals[..nlev], &[f64::NAN]).unwrap();
+        assert!(out_t_old[0].is_nan());
     }
 }

@@ -67,7 +67,11 @@ from .conservative import (
     conservative_interpolate,
     healpix_interpolate,
 )
-from .unstructured import dispatch_unstructured_method, is_unstructured_method
+from .unstructured import (
+    dispatch_unstructured_method,
+    is_unstructured_method,
+    resolve_unstructured_dispatch,
+)
 from .kernels import (
     _horizontal_halo_kernel_batch_prepared,
     _horizontal_halo_kernel_single_prepared,
@@ -288,34 +292,16 @@ def horizontal_interpolate(
             **method_kwargs,
         )
 
-    if is_unstructured_method(norm_method_early):
-        return _call_unstructured(method, pass_source_coords=True)
-    if source_grid is not None and (
-        is_unstructured_grid(source_grid) or is_curvilinear_grid(source_grid)
-    ):
-        if norm_method_early in {"linear", "bilinear"} and (
-            is_curvilinear_grid(source_grid)
-            or (isinstance(source_grid, UnstructuredGrid) and source_grid.has_connectivity)
-        ):
-            return _call_unstructured("fe", pass_source_coords=False)
-        if norm_method_early in {"nearest", "nearest_neighbour", "nearest_neighbor"}:
-            method_kwargs.setdefault("pick", "nearest_lowest_index")
-            method_kwargs.setdefault("weighting", "nearest_neighbour")
-            return _call_unstructured("knn", pass_source_coords=False)
-        raise ValueError(
-            f"unstructured/curvilinear source_grid does not support method={method!r}; "
-            "use 'knn', 'nearest_lsm', 'voronoi', 'fe', 'finite_element', or 'restructure'"
-        )
-    if source_lats is not None or source_lons is not None:
-        raise ValueError(
-            f"source_lats/source_lons require an unstructured method ('knn', 'nearest_lsm', 'voronoi', 'fe', or 'restructure'), got method={method!r}"
-        )
-    if method_kwargs:
-        bad = ", ".join(sorted(method_kwargs))
-        raise TypeError(
-            f"horizontal_interpolate() got unexpected keyword argument(s) for method={method!r}: {bad}"
-        )
     if norm_method_early in {"conservative", "gridbox", "area_weighted"}:
+        if source_lats is not None or source_lons is not None:
+            raise ValueError(
+                f"source_lats/source_lons require an unstructured method ('knn', 'nearest_lsm', 'voronoi', 'fe', or 'restructure'), got method={method!r}"
+            )
+        if method_kwargs:
+            bad = ", ".join(sorted(method_kwargs))
+            raise TypeError(
+                f"horizontal_interpolate() got unexpected keyword argument(s) for method={method!r}: {bad}"
+            )
         if target_grid is None:
             raise ValueError("target_grid is required for method='conservative'")
         return conservative_interpolate(
@@ -331,6 +317,23 @@ def horizontal_interpolate(
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
+        )
+
+    unstructured_dispatch = resolve_unstructured_dispatch(source_grid, method, method_kwargs)
+    if unstructured_dispatch is not None:
+        eff_method, eff_kwargs = unstructured_dispatch
+        method_kwargs.clear()
+        method_kwargs.update(eff_kwargs)
+        pass_coords = is_unstructured_method(norm_method_early)
+        return _call_unstructured(eff_method, pass_source_coords=pass_coords)
+    if source_lats is not None or source_lons is not None:
+        raise ValueError(
+            f"source_lats/source_lons require an unstructured method ('knn', 'nearest_lsm', 'voronoi', 'fe', or 'restructure'), got method={method!r}"
+        )
+    if method_kwargs:
+        bad = ", ".join(sorted(method_kwargs))
+        raise TypeError(
+            f"horizontal_interpolate() got unexpected keyword argument(s) for method={method!r}: {bad}"
         )
     src_is_hp = source_grid is not None and is_healpix_grid(source_grid)
     if not src_is_hp and source_grid is None and is_xarray(values):

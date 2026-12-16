@@ -2936,6 +2936,7 @@ pub struct StreamingOceanVerticalAccumulator {
     first_val: Vec<f64>,
     last_val: Vec<f64>,
     has_wet: Vec<u8>,
+    src_sign: Vec<i8>,
     /// Per-column 4-level rolling window `(z, v)` for exact online PCHIP derivatives
     /// (and `pchip_len` also tracks active wet-run length for 1-point exact hits).
     pchip_z: Vec<f64>,
@@ -3031,6 +3032,20 @@ impl StreamingOceanVerticalAccumulator {
             }
         );
         let dst_coords_f64: Vec<f64> = dst_coords.iter().map(|v| v.to_f64()).collect();
+        if is_cons {
+            if dst_is_1d {
+                validate_ocean_edge_grid(&dst_coords_f64, nout, "target cell edges")?;
+            } else {
+                let stride = nout + 1;
+                for j in 0..ncol {
+                    validate_ocean_edge_grid(
+                        &dst_coords_f64[j * stride..(j + 1) * stride],
+                        nout,
+                        "target cell edges",
+                    )?;
+                }
+            }
+        }
         let dst_order = if dst_is_1d && dst_coords_f64.iter().all(|v| v.is_finite()) {
             if dst_coords_f64.windows(2).all(|w| w[1] >= w[0]) {
                 DstCoordOrder::Asc
@@ -3071,6 +3086,7 @@ impl StreamingOceanVerticalAccumulator {
             first_val: vec![f64::NAN; ncol],
             last_val: vec![f64::NAN; ncol],
             has_wet: vec![0; ncol],
+            src_sign: vec![0; ncol],
             pchip_z: if is_pchip {
                 vec![0.0; ncol * 4]
             } else {
@@ -3237,6 +3253,7 @@ impl StreamingOceanVerticalAccumulator {
             first_val,
             last_val,
             has_wet,
+            src_sign,
             pchip_z,
             pchip_v,
             pchip_len,
@@ -3260,6 +3277,7 @@ impl StreamingOceanVerticalAccumulator {
             &mut []
         };
 
+        let bad_mono = std::sync::atomic::AtomicBool::new(false);
         let ctx = OceanCtx {
             nout,
             mode: *mode,
@@ -3268,6 +3286,7 @@ impl StreamingOceanVerticalAccumulator {
             dst_coords,
             dst_is_1d: *dst_is_1d,
             dst_order: *dst_order,
+            bad_mono: &bad_mono,
         };
 
         let (eff_outer, eff_inner) = if n_inner == 1 {
@@ -3286,6 +3305,7 @@ impl StreamingOceanVerticalAccumulator {
             first_val,
             last_val,
             has_wet,
+            src_sign,
             pchip_z,
             pchip_v,
             pchip_len,
@@ -3331,6 +3351,12 @@ impl StreamingOceanVerticalAccumulator {
                 );
             }
         });
+        if bad_mono.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(FullposError::InvalidArgument(
+                "ocean source coordinates must be strictly monotonic and non-overlapping across wet levels"
+                    .to_string(),
+            ));
+        }
 
         seam.commit_chunk_range(k_start, k_stop, 1)?;
         Ok(())
@@ -3355,7 +3381,10 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
             + self.pchip_d_prev.len()
             + self.bottom_depth.as_ref().map_or(0, Vec::len)) as u64)
             * 8
-            + (self.assigned.len() + self.has_wet.len() + self.pchip_len.len()) as u64
+            + (self.assigned.len()
+                + self.has_wet.len()
+                + self.src_sign.len()
+                + self.pchip_len.len()) as u64
             + self.seam.memory_bytes();
         let n_in = match self.mode {
             OceanStreamMode::Isopycnal { .. } => 3_u64,
@@ -3398,6 +3427,7 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
         reset_vec_with(&mut self.first_val, self.ncol, f64::NAN);
         reset_vec_with(&mut self.last_val, self.ncol, f64::NAN);
         reset_vec_with(&mut self.has_wet, self.ncol, 0);
+        reset_vec_with(&mut self.src_sign, self.ncol, 0);
         reset_vec_with(
             &mut self.pchip_z,
             if is_pchip { self.ncol * 4 } else { 0 },
@@ -3472,6 +3502,7 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
         drop(std::mem::take(&mut self.first_val));
         drop(std::mem::take(&mut self.last_val));
         drop(std::mem::take(&mut self.has_wet));
+        drop(std::mem::take(&mut self.src_sign));
         drop(std::mem::take(&mut self.pchip_z));
         drop(std::mem::take(&mut self.pchip_v));
         drop(std::mem::take(&mut self.pchip_len));
@@ -4157,6 +4188,70 @@ struct OceanCtx<'a> {
     dst_coords: &'a [f64],
     dst_is_1d: bool,
     dst_order: DstCoordOrder,
+    bad_mono: &'a std::sync::atomic::AtomicBool,
+}
+
+fn validate_ocean_edge_grid(edges: &[f64], ncells: usize, label: &str) -> Result<()> {
+    let mut asc = true;
+    for m in 0..ncells {
+        let e0 = edges[m];
+        let e1 = edges[m + 1];
+        if e0.is_finite() && e1.is_finite() && e0 != e1 {
+            asc = e1 > e0;
+            break;
+        }
+    }
+    let mut prev_d = f64::NEG_INFINITY;
+    for step in 0..ncells {
+        let m = if asc { step } else { ncells - 1 - step };
+        let e0 = edges[m];
+        let e1 = edges[m + 1];
+        if !e0.is_finite() || !e1.is_finite() {
+            continue;
+        }
+        let (c, d) = if asc { (e0, e1) } else { (e1, e0) };
+        if d < c {
+            return Err(FullposError::InvalidArgument(format!(
+                "{label} must be monotonic (cell {m}: [{e0}, {e1}])"
+            )));
+        }
+        if prev_d.is_finite() && c < prev_d - 1.0e-12 * prev_d.abs().max(1.0) {
+            return Err(FullposError::InvalidArgument(format!(
+                "overlapping or non-monotonic {label} near cell {m}"
+            )));
+        }
+        prev_d = d;
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_ocean_depth_mono(
+    tile: &mut OceanTile<'_>,
+    lj: usize,
+    zk: f64,
+    ctx: &OceanCtx<'_>,
+) -> bool {
+    if tile.has_wet[lj] == 0 {
+        return true;
+    }
+    let prev = tile.last_coord[lj];
+    let sign = tile.src_sign[lj];
+    if sign == 0 {
+        if zk > prev {
+            tile.src_sign[lj] = 1;
+            return true;
+        }
+        if zk < prev {
+            tile.src_sign[lj] = -1;
+            return true;
+        }
+    } else if (sign as f64) * zk > (sign as f64) * prev {
+        return true;
+    }
+    ctx.bad_mono
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    false
 }
 
 struct OceanTile<'a> {
@@ -4170,6 +4265,7 @@ struct OceanTile<'a> {
     first_val: &'a mut [f64],
     last_val: &'a mut [f64],
     has_wet: &'a mut [u8],
+    src_sign: &'a mut [i8],
     pchip_z: &'a mut [f64],
     pchip_v: &'a mut [f64],
     pchip_len: &'a mut [u8],
@@ -4191,6 +4287,7 @@ fn collect_ocean_tiles<'a>(
     first_val: &'a mut [f64],
     last_val: &'a mut [f64],
     has_wet: &'a mut [u8],
+    src_sign: &'a mut [i8],
     pchip_z: &'a mut [f64],
     pchip_v: &'a mut [f64],
     pchip_len: &'a mut [u8],
@@ -4215,6 +4312,7 @@ fn collect_ocean_tiles<'a>(
     let mut r_fv = first_val.chunks_exact_mut(n_inner);
     let mut r_lv = last_val.chunks_exact_mut(n_inner);
     let mut r_hw = has_wet.chunks_exact_mut(n_inner);
+    let mut r_ss = src_sign.chunks_exact_mut(n_inner);
     let mut r_pz = (!pchip_z.is_empty()).then(|| pchip_z.chunks_exact_mut(n_inner * 4));
     let mut r_pv = (!pchip_v.is_empty()).then(|| pchip_v.chunks_exact_mut(n_inner * 4));
     let mut r_pl = (!pchip_len.is_empty()).then(|| pchip_len.chunks_exact_mut(n_inner));
@@ -4238,6 +4336,7 @@ fn collect_ocean_tiles<'a>(
         let mut it_fv = r_fv.next().unwrap().chunks_mut(tile_w);
         let mut it_lv = r_lv.next().unwrap().chunks_mut(tile_w);
         let mut it_hw = r_hw.next().unwrap().chunks_mut(tile_w);
+        let mut it_ss = r_ss.next().unwrap().chunks_mut(tile_w);
         let mut it_pz = r_pz
             .as_mut()
             .map(|r| r.next().unwrap().chunks_mut(tile_w * 4));
@@ -4260,6 +4359,7 @@ fn collect_ocean_tiles<'a>(
             Some(fv),
             Some(lv),
             Some(hw),
+            Some(ss),
             Some(prz),
             Some(prv),
         ) = (
@@ -4271,6 +4371,7 @@ fn collect_ocean_tiles<'a>(
             it_fv.next(),
             it_lv.next(),
             it_hw.next(),
+            it_ss.next(),
             it_prz.next(),
             it_prv.next(),
         ) {
@@ -4288,6 +4389,7 @@ fn collect_ocean_tiles<'a>(
                     first_val: fv,
                     last_val: lv,
                     has_wet: hw,
+                    src_sign: ss,
                     pchip_z: next_opt_chunk(&mut it_pz),
                     pchip_v: next_opt_chunk(&mut it_pv),
                     pchip_len: next_opt_chunk(&mut it_pl),
@@ -4318,7 +4420,40 @@ fn step_ocean_cons_level(
     if !val.is_finite() || !e0.is_finite() || !e1.is_finite() {
         return;
     }
-    let (mut a, mut b) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
+    let sign = tile.src_sign[lj];
+    let (a_raw, b_raw) = if sign > 0 {
+        (e0, e1)
+    } else if sign < 0 {
+        (e1, e0)
+    } else if e1 > e0 {
+        tile.src_sign[lj] = 1;
+        (e0, e1)
+    } else if e1 < e0 {
+        tile.src_sign[lj] = -1;
+        (e1, e0)
+    } else {
+        (e0, e1)
+    };
+    if b_raw < a_raw {
+        ctx.bad_mono
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let cur_sign = tile.src_sign[lj];
+    if tile.has_wet[lj] != 0 {
+        let prev_edge = tile.last_coord[lj];
+        let tol = 1.0e-12 * prev_edge.abs().max(1.0);
+        if (cur_sign >= 0 && a_raw < prev_edge - tol) || (cur_sign < 0 && b_raw > prev_edge + tol) {
+            ctx.bad_mono
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+    }
+    if b_raw > a_raw || cur_sign != 0 {
+        tile.has_wet[lj] = 1;
+        tile.last_coord[lj] = if cur_sign < 0 { a_raw } else { b_raw };
+    }
+    let (mut a, mut b) = (a_raw, b_raw);
     if let Some(h) = b_depth {
         if ctx.positive_down {
             b = fmin_fast(b, h);
@@ -4351,6 +4486,9 @@ fn step_ocean_cons_level(
         for m in 0..nout {
             let d0 = dst_edges[m];
             let d1 = dst_edges[m + 1];
+            if !d0.is_finite() || !d1.is_finite() {
+                continue;
+            }
             let (mut da, mut db) = if d0 <= d1 { (d0, d1) } else { (d1, d0) };
             if let Some(h) = b_depth {
                 if ctx.positive_down {
@@ -4403,6 +4541,9 @@ fn step_ocean_depth_linear_level(
         tile.pchip_len[lj] = 0;
         tile.prev_z[lj] = f64::NAN;
         tile.prev_v[lj] = f64::NAN;
+        return;
+    }
+    if !check_ocean_depth_mono(tile, lj, zk, ctx) {
         return;
     }
     if tile.has_wet[lj] == 0 {
@@ -4485,6 +4626,9 @@ fn step_ocean_depth_pchip_level(
         tile.pchip_len[lj] = 0;
         tile.prev_z[lj] = f64::NAN;
         tile.prev_v[lj] = f64::NAN;
+        return;
+    }
+    if !check_ocean_depth_mono(tile, lj, zk, ctx) {
         return;
     }
     if tile.has_wet[lj] == 0 {
@@ -5560,5 +5704,146 @@ mod streaming_remap_parity_tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn test_ocean_streaming_edge_and_monotonicity_guards() {
+        // 1. Overlapping dst_edges rejected in ConservativeDepth::new
+        assert!(StreamingOceanVerticalAccumulator::new(
+            OceanStreamMode::ConservativeDepth,
+            1,
+            3,
+            &[0.0, 30.0, 20.0, 50.0],
+            true,
+            3,
+            None,
+            true,
+            8,
+        )
+        .is_err());
+
+        // 2. Descending dst_edges & descending src_edges work cleanly with ConservativeDepth
+        let dst_desc = [100.0_f64, 40.0, 10.0, 0.0];
+        let src_desc = [100.0_f64, 50.0, 20.0, 0.0];
+        let vals = [3.0_f64, 2.0, 1.0];
+        let mono_desc = crate::ocean::ocean_conservative_remap_depth_strided(
+            &vals,
+            1,
+            3,
+            1,
+            StridedLayout::Uniform1D(&src_desc),
+            StridedLayout::Uniform1D(&dst_desc),
+            3,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        let mut acc_desc = StreamingOceanVerticalAccumulator::new(
+            OceanStreamMode::ConservativeDepth,
+            1,
+            3,
+            &dst_desc,
+            true,
+            3,
+            None,
+            true,
+            8,
+        )
+        .unwrap();
+        acc_desc
+            .update_chunk(0, 2, &vals[..2], &src_desc[..3], true, None, None, 1, 1)
+            .unwrap();
+        acc_desc
+            .update_chunk(2, 3, &vals[2..3], &src_desc[2..4], true, None, None, 1, 1)
+            .unwrap();
+        let got_desc = acc_desc.finalize().unwrap();
+        for m in 0..3 {
+            assert!((got_desc[m] - mono_desc[m]).abs() < 1.0e-12);
+        }
+
+        // 3. Interior NaN dst edge in General order yields NaN without poisoning finite cells
+        let dst_nan_edge = [0.0_f64, 15.0, f64::NAN, 45.0, 80.0];
+        let src_asc = [0.0_f64, 20.0, 60.0, 100.0];
+        let mut acc_nan_dst = StreamingOceanVerticalAccumulator::new(
+            OceanStreamMode::ConservativeDepth,
+            1,
+            3,
+            &dst_nan_edge,
+            true,
+            4,
+            None,
+            true,
+            8,
+        )
+        .unwrap();
+        acc_nan_dst
+            .update_chunk(0, 3, &[1.0_f64, 2.0, 3.0], &src_asc, true, None, None, 1, 1)
+            .unwrap();
+        let got_nan_dst = acc_nan_dst.finalize().unwrap();
+        assert!((got_nan_dst[0] - 1.0).abs() < 1.0e-12);
+        assert!(got_nan_dst[1].is_nan());
+        assert!(got_nan_dst[2].is_nan());
+        assert!((got_nan_dst[3] - 90.0 / 35.0).abs() < 1.0e-12);
+
+        // 4. Non-monotonic src_z (Linear & PCHIP) and overlapping src_edges rejected
+        for method in [OceanDepthMethod::Linear, OceanDepthMethod::Pchip] {
+            let mut acc_nm = StreamingOceanVerticalAccumulator::new(
+                OceanStreamMode::Depth {
+                    method,
+                    extrapolate: OceanExtrapolateMode::Nan,
+                },
+                1,
+                3,
+                &[10.0, 20.0],
+                true,
+                2,
+                None,
+                true,
+                8,
+            )
+            .unwrap();
+            acc_nm
+                .update_chunk(
+                    0,
+                    2,
+                    &[1.0_f64, 2.0],
+                    &[5.0_f64, 25.0],
+                    true,
+                    None,
+                    None,
+                    1,
+                    1,
+                )
+                .unwrap();
+            assert!(acc_nm
+                .update_chunk(2, 3, &[3.0_f64], &[15.0_f64], true, None, None, 1, 1)
+                .is_err());
+        }
+
+        let mut acc_bad_src_edges = StreamingOceanVerticalAccumulator::new(
+            OceanStreamMode::ConservativeDepth,
+            1,
+            2,
+            &[0.0, 30.0],
+            true,
+            1,
+            None,
+            true,
+            8,
+        )
+        .unwrap();
+        assert!(acc_bad_src_edges
+            .update_chunk(
+                0,
+                2,
+                &[1.0_f64, 2.0],
+                &[0.0_f64, 20.0, 10.0],
+                true,
+                None,
+                None,
+                1,
+                1,
+            )
+            .is_err());
     }
 }

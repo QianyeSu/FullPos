@@ -20,7 +20,7 @@ use crate::diagnostics::{
 };
 use crate::fast_math::{fast_ln_f64, foqs_with_tc};
 use crate::hydrostatic::gprcp_point_with;
-use crate::pp_chain::should_parallelize;
+use crate::pp_chain::{ppsta_t_fast_with_tc, should_parallelize};
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, take_or_clone_vec,
     validate_hybrid_coeffs, validate_surface_pressures, ChunkSeamState, FloatSlice,
@@ -258,6 +258,12 @@ impl StreamingFreezingLevelAccumulator {
             )));
         }
         let ncol = ps.len();
+        let nlev_ab = ak.len().saturating_sub(1);
+        if ncol == 0 || nlev_ab < 2 {
+            return Err(FullposError::InvalidArgument(format!(
+                "StreamingFreezingLevelAccumulator requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev_ab})"
+            )));
+        }
         let zs = match z_sfc {
             Some(z) => {
                 if z.len() != ncol {
@@ -422,7 +428,7 @@ impl StreamingFreezingLevelAccumulator {
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                         let t_k = t_chunk.get_f64(off + lk);
-                        let q_k = q_chunk.map_or(0.0, |q| q.get_f64(off + lk).max(0.0));
+                        let q_k = q_chunk.map_or(0.0, |q| clamp_finite_nonneg(q.get_f64(off + lk)));
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_j), (t_k, q_k)) {
                             tile_done += 1;
                             break;
@@ -469,7 +475,7 @@ impl StreamingFreezingLevelAccumulator {
                         let p0 = a0 + b0 * ps_j;
                         let p1 = a1 + b1 * ps_j;
                         let t_k = t_row[lj];
-                        let q_k = q_row.map_or(0.0, |q| q[lj].max(0.0));
+                        let q_k = q_row.map_or(0.0, |q| clamp_finite_nonneg(q[lj]));
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_row[lj]), (t_k, q_k))
                         {
                             tile_done += 1;
@@ -754,6 +760,12 @@ impl StreamingCloudBaseAccumulator {
     ) -> Result<Self> {
         crate::weather::validate_cloud_thresholds(base_threshold, ceiling_threshold)?;
         let ncol = ps.len();
+        let nlev_ab = ak.len().saturating_sub(1);
+        if ncol == 0 || nlev_ab < 2 {
+            return Err(FullposError::InvalidArgument(format!(
+                "StreamingCloudBaseAccumulator requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev_ab})"
+            )));
+        }
         let zs = match z_sfc {
             Some(z) => z.to_vec(),
             None => vec![0.0; ncol],
@@ -859,6 +871,7 @@ impl StreamingCloudBaseAccumulator {
         let ps = hparts.ps;
         let reversed = hparts.reversed;
         let has_zero_top = hparts.has_zero_top;
+        let thermo = resolve_custom_thermo(Some(&constants))?;
         let sm = seam.split_mut();
         let ctx = CloudBaseStepCtx {
             nlev,
@@ -870,6 +883,7 @@ impl StreamingCloudBaseAccumulator {
             top_pressure,
             inv_g,
             constants,
+            thermo,
         };
 
         let newly_done = CloudBaseTile {
@@ -907,7 +921,7 @@ impl StreamingCloudBaseAccumulator {
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                         let cc = cc_chunk.get_f64(off + lk);
                         let t_k = t_chunk.get_f64(off + lk);
-                        let q_k = q_chunk.map_or(0.0, |q| q.get_f64(off + lk).max(0.0));
+                        let q_k = q_chunk.map_or(0.0, |q| clamp_finite_nonneg(q.get_f64(off + lk)));
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), zs_j, (cc, t_k, q_k)) {
                             tile_done += 1;
                             break;
@@ -953,7 +967,7 @@ impl StreamingCloudBaseAccumulator {
                         let p1 = a1 + b1 * ps_j;
                         let cc = cc_row[lj];
                         let t_k = t_row[lj];
-                        let q_k = q_row.map_or(0.0, |q| q[lj].max(0.0));
+                        let q_k = q_row.map_or(0.0, |q| clamp_finite_nonneg(q[lj]));
                         if tile.step_col(lj, &ctx, k_glob, (p0, p1), zs_row[lj], (cc, t_k, q_k)) {
                             tile_done += 1;
                             active_cols -= 1;
@@ -993,6 +1007,7 @@ struct CloudBaseStepCtx {
     top_pressure: f64,
     inv_g: f64,
     constants: ThermodynamicConstants,
+    thermo: CustomThermo,
 }
 
 impl CloudBaseTile<'_> {
@@ -1007,10 +1022,15 @@ impl CloudBaseTile<'_> {
         cctq: (f64, f64, f64),
     ) -> bool {
         let (p0, p1) = p_pair;
-        let (cc, t_k, q_k) = cctq;
+        let (cc, t_raw, q_k) = cctq;
         let ((pt, pb), is_top) =
             ordered_hybrid_layer_pressures(p0, p1, k_glob, ctx.nlev, ctx.reversed);
         let pf_k = 0.5 * (pt + pb);
+        let t_k = if t_raw.is_finite() {
+            t_raw
+        } else {
+            ppsta_t_fast_with_tc(pf_k, fast_ln_f64(pf_k), ctx.thermo)
+        };
         let (lnpr, alph) =
             eval_gphpre_layer_fast(pt, pb, is_top, ctx.has_zero_top, ctx.top_pressure);
         let r_moist = if ctx.has_q {
@@ -1156,6 +1176,12 @@ impl StreamingSrhAccumulator {
             )));
         }
         let ncol = ps.len();
+        let nlev_ab = ak.len().saturating_sub(1);
+        if ncol == 0 || nlev_ab < 2 {
+            return Err(FullposError::InvalidArgument(format!(
+                "StreamingSrhAccumulator requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev_ab})"
+            )));
+        }
         if storm_u.len() != ncol || storm_v.len() != ncol {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("storm_u/v len {ncol}"),
@@ -1320,7 +1346,7 @@ impl StreamingSrhAccumulator {
                         let uk = u_chunk.get_f64(off + lk);
                         let vk = v_chunk.get_f64(off + lk);
                         let tk = t_chunk.get_f64(off + lk);
-                        let qk = q_chunk.map_or(0.0, |q| q.get_f64(off + lk).max(0.0));
+                        let qk = q_chunk.map_or(0.0, |q| q.get_f64(off + lk));
                         if tile.step_col(
                             lj,
                             &ctx,
@@ -1385,7 +1411,7 @@ impl StreamingSrhAccumulator {
                         let uk = u_row[lj];
                         let vk = v_row[lj];
                         let tk = t_row[lj];
-                        let qk = q_row.map_or(0.0, |q| q[lj].max(0.0));
+                        let qk = q_row.map_or(0.0, |q| q[lj]);
                         if tile.step_col(
                             lj,
                             &ctx,
@@ -1448,7 +1474,7 @@ impl SrhTile<'_> {
         let (lnpr, alph) =
             eval_gphpre_layer_fast(pt, pb, is_top, ctx.has_zero_top, ctx.top_pressure);
         let r_moist = if ctx.has_q {
-            ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * q_k_safe(qk)
+            ctx.constants.rd + (ctx.constants.rv - ctx.constants.rd) * qk
         } else {
             ctx.constants.rd
         };
@@ -1456,20 +1482,39 @@ impl SrhTile<'_> {
         let phi_f = self.phi_half[lj] + alph * rt;
         self.phi_half[lj] += rt * lnpr;
 
-        if can_pair {
-            if !self.prev_phi[lj].is_finite() || !phi_f.is_finite() || !z_thresh.is_finite() {
+        if !can_pair {
+            if !phi_f.is_finite() || !z_thresh.is_finite() {
+                self.srh[lj] = f64::NAN;
+                self.done[lj] = 1;
+                return true;
+            }
+            if phi_f > z_thresh {
+                self.done[lj] = 1;
+                return true;
+            }
+        } else {
+            if !self.prev_phi[lj].is_finite() || !z_thresh.is_finite() {
                 self.srh[lj] = f64::NAN;
                 self.done[lj] = 1;
                 return true;
             }
             // Exact match to `fpsrh_col_with_tc`: `mask = 1 if prev_phi <= z_thresh else 0`
             if self.prev_phi[lj] <= z_thresh {
+                if !phi_f.is_finite() {
+                    self.srh[lj] = f64::NAN;
+                    self.done[lj] = 1;
+                    return true;
+                }
                 let dz = (phi_f - self.prev_phi[lj]) / ctx.rg;
                 if dz.abs() > 0.0 {
                     let dudz = (uk - self.prev_u[lj]) / dz;
                     let dvdz = (vk - self.prev_v[lj]) / dz;
                     self.srh[lj] +=
                         ((self.prev_v[lj] - cv) * dudz - (self.prev_u[lj] - cu) * dvdz) * dz;
+                }
+                if phi_f > z_thresh {
+                    self.done[lj] = 1;
+                    return true;
                 }
             } else {
                 self.done[lj] = 1;
@@ -1484,8 +1529,8 @@ impl SrhTile<'_> {
 }
 
 #[inline(always)]
-fn q_k_safe(q: f64) -> f64 {
-    if q.is_finite() {
+fn clamp_finite_nonneg(q: f64) -> f64 {
+    if q.is_finite() && q > 0.0 {
         q
     } else {
         0.0
@@ -2147,10 +2192,10 @@ impl StreamingPrecipitationTypeAccumulator {
         }
         let ncol = ps.len();
         let nlev = ak.len().saturating_sub(1);
-        if nlev == 0 || ak.len() != bk.len() {
-            return Err(FullposError::InvalidArgument(
-                "invalid ak/bk for StreamingPrecipitationTypeAccumulator".to_string(),
-            ));
+        if ncol == 0 || nlev < 2 || ak.len() != bk.len() {
+            return Err(FullposError::InvalidArgument(format!(
+                "invalid ak/bk or ps for StreamingPrecipitationTypeAccumulator (requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev}))"
+            )));
         }
         validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
         let t_sfc_opt = if let Some(ts) = options.t_sfc {
@@ -3896,6 +3941,11 @@ impl StreamingTropopauseAccumulator {
         }
         validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
         let ncol = ps.len();
+        if ncol == 0 {
+            return Err(FullposError::InvalidArgument(
+                "StreamingTropopauseAccumulator requires ncol >= 1".to_string(),
+            ));
+        }
         if let Some(orog) = options.orography_geopotential {
             if orog.len() != ncol {
                 return Err(FullposError::dim_mismatch(
@@ -6122,5 +6172,390 @@ mod tests {
             assert_eq!(got_cape.lfc_level, mono_cape.lfc_level, "cape.lfc_level");
             assert_eq!(got_cape.el_level, mono_cape.el_level, "cape.el_level");
         }
+    }
+
+    #[test]
+    fn test_streaming_weather_guards_and_nonfinite_parity() {
+        let tc = ThermodynamicConstants::default();
+        // #339: Empty ncol == 0 and shallow nlev < 2 (nlev < 3 for tropopause) rejected at construction.
+        let ak_1 = [0.0, 0.0];
+        let bk_1 = [0.0, 1.0];
+        let ak_2 = [0.0, 50_000.0, 0.0];
+        let bk_2 = [0.0, 0.5, 1.0];
+        let ak_3 = [0.0, 20_000.0, 50_000.0, 0.0];
+        let bk_3 = [0.0, 0.1, 0.5, 1.0];
+
+        assert!(StreamingFreezingLevelAccumulator::new_hybrid(
+            &ak_3,
+            &bk_3,
+            &[],
+            None,
+            273.15,
+            FreezingCrossingMode::Highest,
+            SubfreezingMode::Nan,
+            tc,
+            8,
+        )
+        .is_err());
+        assert!(StreamingFreezingLevelAccumulator::new_hybrid(
+            &ak_1,
+            &bk_1,
+            &[100_000.0],
+            None,
+            273.15,
+            FreezingCrossingMode::Highest,
+            SubfreezingMode::Nan,
+            tc,
+            8,
+        )
+        .is_err());
+        assert!(StreamingCloudBaseAccumulator::new_hybrid(
+            &ak_3,
+            &bk_3,
+            &[],
+            None,
+            0.2,
+            0.5,
+            tc,
+            8,
+        )
+        .is_err());
+        assert!(StreamingCloudBaseAccumulator::new_hybrid(
+            &ak_1,
+            &bk_1,
+            &[100_000.0],
+            None,
+            0.2,
+            0.5,
+            tc,
+            8,
+        )
+        .is_err());
+        assert!(
+            StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                &ak_3,
+                &bk_3,
+                &[],
+                PtypeOptions::default(),
+                8,
+            )
+            .is_err()
+        );
+        assert!(
+            StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                &ak_1,
+                &bk_1,
+                &[100_000.0],
+                PtypeOptions::default(),
+                8,
+            )
+            .is_err()
+        );
+        assert!(StreamingTropopauseAccumulator::new_hybrid_with_options(
+            &ak_3,
+            &bk_3,
+            &[],
+            TropopauseOptions::default(),
+            8,
+        )
+        .is_err());
+        assert!(StreamingTropopauseAccumulator::new_hybrid_with_options(
+            &ak_2,
+            &bk_2,
+            &[100_000.0],
+            TropopauseOptions::default(),
+            8,
+        )
+        .is_err());
+        assert!(StreamingSrhAccumulator::new_hybrid(
+            &ak_3,
+            &bk_3,
+            &[],
+            None,
+            3000.0,
+            &[],
+            &[],
+            tc,
+            8,
+        )
+        .is_err());
+        assert!(StreamingSrhAccumulator::new_hybrid(
+            &ak_1,
+            &bk_1,
+            &[100_000.0],
+            None,
+            3000.0,
+            &[0.0],
+            &[0.0],
+            tc,
+            8,
+        )
+        .is_err());
+
+        // SRH must ignore T=NaN strictly above top_height_m (matching fpsrh_col_with_tc).
+        let t_aloft_nan = [f64::NAN, 265.0, 276.0, 285.0, f64::NAN, 262.0, 275.0, 282.0];
+        let q_clean = [1e-3; 8];
+        let ak_tall = [0.0, 10_000.0, 30_000.0, 20_000.0, 0.0];
+        let bk_tall = [0.0, 0.0, 0.25, 0.70, 1.0];
+        let ps_s = [100_000.0, 98_000.0];
+        let orog_s = [0.0, 0.0];
+        let u_s = [25.0, 20.0, 12.0, 4.0, 28.0, 22.0, 14.0, 6.0];
+        let v_s = [12.0, 10.0, 5.0, 1.0, 15.0, 11.0, 6.0, 2.0];
+        let su_s = [8.0, 10.0];
+        let sv_s = [4.0, 5.0];
+        let mono_aloft_srh = crate::diagnose_srh_hybrid(
+            &u_s,
+            &v_s,
+            &t_aloft_nan,
+            Some(&q_clean),
+            2,
+            4,
+            &ak_tall,
+            &bk_tall,
+            &ps_s,
+            &orog_s,
+            3000.0,
+            StormMotionMode::Explicit,
+            Some(&su_s),
+            Some(&sv_s),
+        )
+        .unwrap();
+        assert!(mono_aloft_srh.srh.iter().all(|x| x.is_finite()));
+        let mut acc_aloft_srh = StreamingSrhAccumulator::new_hybrid(
+            &ak_tall,
+            &bk_tall,
+            &ps_s,
+            Some(&orog_s),
+            3000.0,
+            &su_s,
+            &sv_s,
+            tc,
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in [(2, 4), (0, 2)] {
+            let uc = u_slice_cols(&u_s, 2, 4, ks, ke);
+            let vc = u_slice_cols(&v_s, 2, 4, ks, ke);
+            let tc_c = u_slice_cols(&t_aloft_nan, 2, 4, ks, ke);
+            let qc_c = u_slice_cols(&q_clean, 2, 4, ks, ke);
+            if acc_aloft_srh
+                .update_chunk(ks, ke, &uc, &vc, &tc_c, Some(&qc_c), 2, 1)
+                .unwrap()
+            {
+                break;
+            }
+        }
+        let got_aloft_srh = acc_aloft_srh.finalize().unwrap();
+        assert_close_nan(&got_aloft_srh.srh, &mono_aloft_srh.srh, "srh_aloft_nan");
+
+        // Supersaturated cold-T wet-bulb ptype parity: Tw >= t_melt while T < t_melt must not force 5.
+        let t_sup = [271.5, 272.2, 272.4, 272.4];
+        let q_sup = [0.008, 0.010, 0.012, 0.012];
+        let ps_sup = [100_000.0];
+        let pr_sup = [1.0e-3];
+        let ts_sup = [272.0];
+        let mono_sup = diagnose_precipitation_type_hybrid_with_thresholds(
+            StridedLayout::Full3D(&t_sup),
+            Some(StridedLayout::Full3D(&q_sup)),
+            &ak_tall,
+            &bk_tall,
+            SurfaceLayout::Full2D(&ps_sup),
+            Some(SurfaceLayout::Full2D(&ts_sup)),
+            Some(SurfaceLayout::Full2D(&pr_sup)),
+            1,
+            4,
+            1,
+            true,
+            1.0e-5,
+            None,
+            &PtypeThresholds::default(),
+        )
+        .unwrap();
+        let mut acc_sup = StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+            &ak_tall,
+            &bk_tall,
+            &ps_sup,
+            PtypeOptions {
+                t_sfc: Some(&ts_sup),
+                use_wet_bulb: true,
+                precip_threshold: 1.0e-5,
+                ..PtypeOptions::default()
+            },
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in [(2, 4), (0, 2)] {
+            let tc_c = u_slice_cols(&t_sup, 1, 4, ks, ke);
+            let qc_c = u_slice_cols(&q_sup, 1, 4, ks, ke);
+            if acc_sup
+                .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), Some(&pr_sup), 1, 1)
+                .unwrap()
+            {
+                break;
+            }
+        }
+        let got_sup = acc_sup.finalize().unwrap();
+        assert_eq!(mono_sup[0], got_sup[0] as i32);
+
+        // #334 & #336: SRH q=NaN / negative q, Freezing q<0, CloudBase non-finite T fallback parity.
+        let ak = [0.0, 20_000.0, 40_000.0, 20_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.25, 0.65, 1.0];
+        let nlev = 4;
+        let ncol = 2;
+        let ps = [100_000.0, 98_000.0];
+        let orog = [0.0, 150.0 * fullpos_core::constants::RG];
+        let storm_u = [8.0, 10.0];
+        let storm_v = [4.0, 5.0];
+        let u = [
+            25.0, 20.0, 12.0, 4.0, // col 0
+            28.0, 22.0, 14.0, 6.0, // col 1
+        ];
+        let v = [
+            12.0, 10.0, 5.0, 1.0, // col 0
+            15.0, 11.0, 6.0, 2.0, // col 1
+        ];
+        let t = [
+            250.0,
+            265.0,
+            276.0,
+            285.0, // col 0 (has freezing & cloud base crossing)
+            248.0,
+            f64::NAN,
+            275.0,
+            282.0, // col 1 (interior non-finite T)
+        ];
+        let q = [
+            1e-3,
+            -2e-3,
+            6e-3,
+            f64::NAN, // col 0: negative and NaN q
+            1e-3,
+            3e-3,
+            -1e-3,
+            8e-3, // col 1
+        ];
+        let cc = [0.1, 0.3, 0.4, 0.1, 0.1, 0.6, 0.1, 0.0];
+
+        let mono_srh = crate::diagnose_srh_hybrid(
+            &u,
+            &v,
+            &t,
+            Some(&q),
+            ncol,
+            nlev,
+            &ak,
+            &bk,
+            &ps,
+            &orog,
+            3000.0,
+            StormMotionMode::Explicit,
+            Some(&storm_u),
+            Some(&storm_v),
+        )
+        .unwrap();
+        let mut acc_srh = StreamingSrhAccumulator::new_hybrid(
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            3000.0,
+            &storm_u,
+            &storm_v,
+            tc,
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in [(2, 4), (0, 2)] {
+            let uc = u_slice_cols(&u, ncol, nlev, ks, ke);
+            let vc = u_slice_cols(&v, ncol, nlev, ks, ke);
+            let tc_c = u_slice_cols(&t, ncol, nlev, ks, ke);
+            let qc_c = u_slice_cols(&q, ncol, nlev, ks, ke);
+            if acc_srh
+                .update_chunk(ks, ke, &uc, &vc, &tc_c, Some(&qc_c), ncol, 1)
+                .unwrap()
+            {
+                break;
+            }
+        }
+        let got_srh = acc_srh.finalize().unwrap();
+        assert_close_nan(&got_srh.srh, &mono_srh.srh, "srh_nan_q_parity");
+
+        // Freezing level & Cloud base parity with non-finite t and negative/NaN q
+        let zs = [0.0, 150.0];
+        let mono_cb = diagnose_cloud_base_hybrid(
+            StridedLayout::Full3D(&cc),
+            &ak,
+            &bk,
+            SurfaceLayout::Full2D(&ps),
+            Some(StridedLayout::Full3D(&t)),
+            Some(StridedLayout::Full3D(&q)),
+            Some(SurfaceLayout::Full2D(&zs)),
+            ncol,
+            nlev,
+            1,
+            0.2,
+            0.5,
+            false,
+            false,
+        )
+        .unwrap();
+        let mut acc_cb =
+            StreamingCloudBaseAccumulator::new_hybrid(&ak, &bk, &ps, Some(&zs), 0.2, 0.5, tc, 8)
+                .unwrap();
+        for (ks, ke) in [(2, 4), (0, 2)] {
+            let ccc = u_slice_cols(&cc, ncol, nlev, ks, ke);
+            let tc_c = u_slice_cols(&t, ncol, nlev, ks, ke);
+            let qc_c = u_slice_cols(&q, ncol, nlev, ks, ke);
+            if acc_cb
+                .update_chunk(ks, ke, &ccc, &tc_c, Some(&qc_c), ncol, 1)
+                .unwrap()
+            {
+                break;
+            }
+        }
+        let got_cb = acc_cb.finalize().unwrap();
+        assert_close_nan(&got_cb.cloud_base, &mono_cb.cloud_base, "cb.base_h");
+        assert_close_nan(&got_cb.ceiling, &mono_cb.ceiling, "cb.ceil_h");
+
+        let mut acc_fl = StreamingFreezingLevelAccumulator::new_hybrid(
+            &ak,
+            &bk,
+            &ps,
+            Some(&zs),
+            273.15,
+            FreezingCrossingMode::Highest,
+            SubfreezingMode::Nan,
+            tc,
+            8,
+        )
+        .unwrap();
+        let t_fin = [250.0, 265.0, 276.0, 285.0, 248.0, 260.0, 275.0, 282.0];
+        let mono_fl = diagnose_freezing_level_hybrid(
+            StridedLayout::Full3D(&t_fin),
+            Some(StridedLayout::Full3D(&q)),
+            &ak,
+            &bk,
+            SurfaceLayout::Full2D(&ps),
+            Some(SurfaceLayout::Full2D(&zs)),
+            ncol,
+            nlev,
+            1,
+            273.15,
+            FreezingCrossingMode::Highest,
+            SubfreezingMode::Nan,
+        )
+        .unwrap();
+        for (ks, ke) in [(2, 4), (0, 2)] {
+            let tc_c = u_slice_cols(&t_fin, ncol, nlev, ks, ke);
+            let qc_c = u_slice_cols(&q, ncol, nlev, ks, ke);
+            if acc_fl
+                .update_chunk(ks, ke, &tc_c, Some(&qc_c), ncol, 1)
+                .unwrap()
+            {
+                break;
+            }
+        }
+        let got_fl = acc_fl.finalize().unwrap();
+        assert_close_nan(&got_fl.height, &mono_fl.height, "fl.height");
     }
 }
