@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FullPOS — Pure-Rust ECMWF OpenIFS CY49R1 Post-Processing Engine</title>
-  <meta name="description" content="Standalone Pure-Rust ECMWF OpenIFS CY49R1 FULLPOS, ecTrans &amp; MIR engine for Python: spectral harmonics, terrain-following eta-to-pressure, Gaussian, and HEALPix grids." />
+  <title>FullPOS — Pure-Rust ECMWF OpenIFS CY49R1 / CY50R1 Post-Processing Engine</title>
+  <meta name="description" content="Standalone Pure-Rust ECMWF OpenIFS CY49R1/CY50R1 FULLPOS, ecTrans &amp; MIR engine for Python: spectral harmonics, terrain-following eta-to-pressure, atmospheric physics, Gaussian, and HEALPix grids." />
   <link rel="icon" type="image/svg+xml" href="assets/fullpos-logo.svg?v=0.6.0" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -68,7 +68,7 @@
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.fullpos">01 / FULLPOS</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.fullposMeta">PURE RUST · OPENIFS CY49R1 · V0.6.0</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.fullposMeta">PURE RUST · OPENIFS CY49R1 / CY50R1 · V0.6.0</span>
         </div>
 
         <div class="section-body section-body--hero">
@@ -79,7 +79,7 @@
           </h1>
 
           <p class="hero-sub" data-i18n="hero.sub">
-            Standalone OpenIFS CY49R1 FULLPOS, ecTrans spectral transforms, and MIR horizontal/conservative remapping in one ~4.6–6.5 MiB Python wheel. Transform T<sub>L</sub> spherical harmonics, terrain-following η model columns, regular Gaussian, and nested HEALPix grids into pressure/isentropic/PV fields at up to 95.7× speedups and −94.8% peak memory—with zero Fortran, C, FIAT, OpenBLAS, or MPI installs.
+            Standalone OpenIFS CY49R1/CY50R1 FULLPOS, ecTrans spectral transforms, atmospheric physics (17 modules), and MIR horizontal/conservative remapping in one &le; 8.5 MiB Python wheel (8.48 MiB Linux x86_64 cp312). Transform T<sub>L</sub> spherical harmonics, terrain-following η model columns, regular Gaussian, and nested HEALPix grids into pressure/isentropic/PV fields at up to 95.7× speedups and −94.8% peak memory—with zero Fortran, C, FIAT, OpenBLAS, or MPI installs.
           </p>
 
           <div class="hero-actions">
@@ -134,7 +134,7 @@
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">01</span>
               <h3 class="cell-title" data-i18n="hl.c1Title">Standalone Binary Wheel</h3>
-              <p class="cell-desc" data-i18n="hl.c1Desc">Single ~4.6–6.5 MiB extension (fullpos._fullpos_rs) across 30 wheels (Linux x86_64/aarch64, macOS arm64/x86_64, Windows) with zero Fortran, C, OpenBLAS, or MPI runtime dependencies.</p>
+              <p class="cell-desc" data-i18n="hl.c1Desc">Single &le; 8.5 MiB extension (fullpos._fullpos_rs; 8.48 MiB Linux x86_64 cp312) across 30 wheels (Linux x86_64/aarch64, macOS arm64/x86_64, Windows) with zero Fortran, C, OpenBLAS, or MPI runtime dependencies.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">02</span>
@@ -149,12 +149,12 @@
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">04</span>
               <h3 class="cell-title" data-i18n="hl.c4Title">APACHE / LESCALE &amp; Calculus</h3>
-              <p class="cell-desc" data-i18n="hl.c4Desc">Exact OpenIFS CY49R1 moist GPRCP vertical interpolation (P, θ, H, PV), OpenIFS 927 PORO1!=PORO2, PPM conservative vertical remap, SL3D trajectories, CAPE/CIN/SRH/MSLP/tropopause, prefix-free column_cumsum, native 7-grid mass_streamfunction, and vertical_velocity.</p>
+              <p class="cell-desc" data-i18n="hl.c4Desc">Exact OpenIFS CY49R1/CY50R1 moist GPRCP vertical interpolation (P, θ, H, PV), 927 PORO1!=PORO2, CY50R1 VFE &amp; LAQMLIMITER, PPM conservative remap, SL3D trajectories, CAPE/CIN/SRH/MSLP/tropopause, adiab dynamics, column_cumsum, 7-grid mass_streamfunction, and vertical_velocity.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">05</span>
               <h3 class="cell-title" data-i18n="hl.c5Title">Open Governance &amp; Physics</h3>
-              <p class="cell-desc" data-i18n="hl.c5Desc">Tune PlannerPolicy headroom (0.70), low-RAM clamping, RSS governor hysteresis, RuntimeConfig LRU/tile caps, ThermodynamicConstants.top_pressure, TropopauseConfig, CapeBounds, and FE Newton tolerances without recompiling wheels.</p>
+              <p class="cell-desc" data-i18n="hl.c5Desc">All 17 CY49R1/CY50R1 physics submodules (PBL, RADVIS/sea-fog, CAMS/EQSAM4clim, convection/lightning, GWD, ACRANEB/McICA, 2024 CAT/MWT EDR) plus PlannerPolicy, RuntimeConfig, and validated *Constants/*Config bundles without recompiling wheels.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">06</span>
@@ -346,11 +346,11 @@
         <div class="section-body">
           <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="dom.title">Five crates, <span class="accent">one wheel.</span></h2>
-            <p class="section-lead" data-i18n="dom.lead">Modular pure-Rust architecture spanning OpenIFS CY49R1, ECMWF MIR 1.30.2, HEALPix, and coupled ocean coordinates.</p>
+            <p class="section-lead" data-i18n="dom.lead">Modular pure-Rust architecture spanning OpenIFS CY49R1/CY50R1, ECMWF MIR 1.30.2, HEALPix, atmospheric physics, and coupled ocean coordinates.</p>
           </div>
 
           <figure class="plate-frame" data-reveal>
-            <img id="cap-plate" src="assets/capabilities.svg" alt="FullPos CY49R1 capabilities across horizontal, spectral, vertical, and grid domains" />
+            <img id="cap-plate" src="assets/capabilities.svg" alt="FullPos CY49R1 / CY50R1 capabilities across horizontal, spectral, vertical, physics, and grid domains" />
           </figure>
 
           <div class="split-grid" style="margin-top: 24px;">
@@ -366,12 +366,16 @@
                   <span class="spec-row__val">SUHOW/FPINT/WENO/LSM, 1st/2nd/FCT conservative, SphereKdTree KNN/Voronoi, FiniteElement, Nabla FVM, Arakawa-C, Cubed-Sphere, .fpw mmap, ESMF/SCRIP</span>
                 </div>
                 <div class="spec-row">
+                  <span class="spec-row__key">fullpos-physics</span>
+                  <span class="spec-row__val">17 OpenIFS CY49R1/CY50R1 modules: moist_thermo, surface_layer, pbl, clouds_fog/RADVIS/sea-fog, aerosol, convection, gravity_wave, eddy_diffusivity, radiation_microphysics, surface_blending, supersat, land_surface, aerosol_deposition/EQSAM4clim, cloud_optics/ACRANEB, mcica, meteofrance_diag, turbulence_edr</span>
+                </div>
+                <div class="spec-row">
                   <span class="spec-row__key">fullpos-spectral</span>
-                  <span class="spec-row__val">SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched, explicit ntrunc</span>
+                  <span class="spec-row__val">SUGAW/SULEG/SUPOL, faer DGEMM, realfft, FPFILTER, Helmholtz, Cesaro/KE, HEALPix SH, LAM + Boyd E-zone, Schmidt stretched, GPMASSCOR, spherical Poisson/flux-div</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">fullpos-vertical</span>
-                  <span class="spec-row__val">GPHPRE/GPGEO/GPRCP, APACHE/LESCALE (927 PORO1!=PORO2), PPM conservative, SL3D trajectories, ocean z/sigma/isopycnal, CAPE/SRH, MSF/vvel, open constants</span>
+                  <span class="spec-row__val">GPHPRE/GPGEO/GPRCP, adiab (GPHPRE_EXTENDED/GPCTY/GPGRP), CY50R1 VFE &amp; LAQMLIMITER, APACHE/LESCALE (927), PPM conservative, SL3D, ocean, CAPE/SRH, MSF/vvel, open constants</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">fullpos-py &amp; Python</span>
@@ -393,15 +397,15 @@
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">Validation Audit</span>
-                  <span class="spec-row__val"><a href="https://github.com/QianyeSu/FullPos/blob/main/VALIDATION.md" target="_blank" rel="noopener noreferrer">VALIDATION.md — 375 Oracle Checks &amp; ERA5 Tables ↗</a></span>
+                  <span class="spec-row__val"><a href="https://github.com/QianyeSu/FullPos/blob/main/VALIDATION.md" target="_blank" rel="noopener noreferrer">VALIDATION.md — 188 Golden Parity Tests &amp; ERA5 Tables ↗</a></span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">Horizontal &amp; Spectral</span>
                   <span class="spec-row__val"><a href="https://github.com/QianyeSu/FullPos/blob/main/docs/horizontal.rst" target="_blank" rel="noopener noreferrer">horizontal.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/spectral.rst" target="_blank" rel="noopener noreferrer">spectral.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/filtering.rst" target="_blank" rel="noopener noreferrer">filtering.rst</a></span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">Vertical &amp; Ocean</span>
-                  <span class="spec-row__val"><a href="https://github.com/QianyeSu/FullPos/blob/main/docs/vertical.rst" target="_blank" rel="noopener noreferrer">vertical.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/ocean.rst" target="_blank" rel="noopener noreferrer">ocean.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/operators.rst" target="_blank" rel="noopener noreferrer">operators.rst</a></span>
+                  <span class="spec-row__key">Vertical, Physics &amp; Ocean</span>
+                  <span class="spec-row__val"><a href="https://github.com/QianyeSu/FullPos/blob/main/docs/vertical.rst" target="_blank" rel="noopener noreferrer">vertical.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/physics.rst" target="_blank" rel="noopener noreferrer">physics.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/ocean.rst" target="_blank" rel="noopener noreferrer">ocean.rst</a> · <a href="https://github.com/QianyeSu/FullPos/blob/main/docs/operators.rst" target="_blank" rel="noopener noreferrer">operators.rst</a></span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">xarray, GRIB &amp; Agent</span>
@@ -414,7 +418,7 @@
           <div class="atlas-banner" data-reveal>
             <div>
               <span class="hud-label" data-i18n="dom.atlasEyebrow">INTERACTIVE ARCHITECTURE ATLAS &amp; TUTORIALS</span>
-              <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="dom.atlasTitle">Explore every FullPos kernel vs OpenIFS CY49R1 &amp; MIR 1.30.2</h3>
+              <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="dom.atlasTitle">Explore every FullPos kernel vs OpenIFS CY49R1/CY50R1 &amp; MIR 1.30.2</h3>
               <p class="cell-desc" data-i18n="dom.atlasDesc">Inspect all implemented algorithms, cross-crate dependencies, and 14 end-to-end executed Jupyter notebook tutorials.</p>
             </div>
             <div style="display: flex; flex-wrap: wrap; gap: 10px; flex-shrink: 0;">
@@ -483,7 +487,7 @@
         <span class="tick tick--right"></span>
       </div>
       <div class="footer-inner">
-        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1 + MIR</span>
+        <span class="hud-label" data-i18n="foot.copy">FULLPOS · APACHE-2.0 · OPENIFS CY49R1/CY50R1 + MIR</span>
         <div class="footer-links hud-label">
           <a href="tutorials.html" data-i18n="foot.tut">TUTORIALS</a>
           <a href="atlas.html" data-i18n="foot.atlas">ATLAS</a>
