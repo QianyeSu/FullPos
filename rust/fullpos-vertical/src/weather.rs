@@ -5031,7 +5031,7 @@ mod tests {
 
     #[test]
     fn test_classify_ptype_col_lazy_nan_aloft_and_wet_bulb_parity() {
-        let ak = [0.0, 20_000.0, 50_000.0, 75_000.0, 0.0];
+        let ak = [0.0, 20_000.0, 35_000.0, 25_000.0, 0.0];
         let bk = [0.0, 0.0, 0.25, 0.6, 1.0];
         let ps = [100_000.0_f64];
         let t_sfc = [285.0_f64];
