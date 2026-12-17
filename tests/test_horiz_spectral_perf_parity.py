@@ -148,3 +148,93 @@ def test_ocean_edges_slabbed_f32_parity() -> None:
     )
     assert c_slab.dtype == np.float32
     np.testing.assert_array_equal(c_slab, c_ref)
+
+
+def test_sim_refl_clear_air_and_chunk_thread_parity() -> None:
+    rng = np.random.default_rng(2026)
+    shape = (8, 12, 16)
+    temp = rng.uniform(220.0, 295.0, size=shape)
+    pres = np.broadcast_to(
+        np.linspace(10000.0, 100000.0, shape[0])[:, None, None], shape
+    ).copy()
+    q = rng.uniform(0.0, 0.015, size=shape)
+    zeros = np.zeros(shape, dtype=np.float64)
+
+    # Clear-air fast path: domain checks preserved (NaN, T <= 0, p < 0 -> NaN)
+    t_edge = temp.copy()
+    t_edge[0, 0, 0] = np.nan
+    t_edge[0, 0, 1] = -5.0
+    p_edge = pres.copy()
+    p_edge[0, 0, 2] = -1.0
+
+    clear_both = fp.diagnose_simulated_reflectivity(
+        t_edge, p_edge, specific_humidity=q, rain=zeros, snow=zeros, units="both"
+    )
+    clear_dbz_only = fp.diagnose_simulated_reflectivity(
+        t_edge, p_edge, specific_humidity=q, rain=zeros, snow=zeros, units="dbz"
+    )
+    assert np.all(np.isnan(clear_both["simr"][0, 0, :3]))
+    assert np.all(np.isnan(clear_both["sredb"][0, 0, :3]))
+    np.testing.assert_allclose(
+        clear_both["simr"][1:], 0.0, rtol=0.0, atol=0.0
+    )
+    np.testing.assert_allclose(
+        clear_both["sredb"][1:], clear_dbz_only[1:], rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # Mixed wet/icy/graupel f64 vs f32, units="mm/h" vs "both", chunk_size & num_threads parity
+    ql = rng.uniform(0.0, 2e-4, size=shape)
+    qr = np.where(rng.uniform(size=shape) > 0.6, rng.uniform(1e-6, 5e-4, size=shape), 0.0)
+    qi = np.where(rng.uniform(size=shape) > 0.6, rng.uniform(1e-6, 2e-4, size=shape), 0.0)
+    qs = np.where(rng.uniform(size=shape) > 0.6, rng.uniform(1e-6, 3e-4, size=shape), 0.0)
+    qg = np.where(rng.uniform(size=shape) > 0.7, rng.uniform(1e-6, 3e-4, size=shape), 0.0)
+
+    ref_auto = fp.diagnose_simulated_reflectivity(
+        temp, pres, specific_humidity=q, cloud_liquid=ql, rain=qr, cloud_ice=qi, snow=qs, graupel=qg,
+        units="both", chunk_size="auto", num_threads=1,
+    )
+    ref_chunk = fp.diagnose_simulated_reflectivity(
+        temp, pres, specific_humidity=q, cloud_liquid=ql, rain=qr, cloud_ice=qi, snow=qs, graupel=qg,
+        units="both", chunk_size=3, num_threads=2,
+    )
+    mmh_only = fp.diagnose_simulated_reflectivity(
+        temp, pres, specific_humidity=q, cloud_liquid=ql, rain=qr, cloud_ice=qi, snow=qs, graupel=qg,
+        units="mm/h", chunk_size=None,
+    )
+    ref_32 = fp.diagnose_simulated_reflectivity(
+        temp.astype(np.float32),
+        pres.astype(np.float32),
+        specific_humidity=q.astype(np.float32),
+        cloud_liquid=ql.astype(np.float32),
+        rain=qr.astype(np.float32),
+        cloud_ice=qi.astype(np.float32),
+        snow=qs.astype(np.float32),
+        graupel=qg.astype(np.float32),
+        units="both",
+        chunk_size="auto",
+        num_threads=2,
+    )
+    np.testing.assert_allclose(ref_auto["simr"], ref_chunk["simr"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ref_auto["sredb"], ref_chunk["sredb"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(mmh_only, ref_auto["simr"], rtol=1e-12, atol=1e-12)
+    assert ref_32["simr"].dtype == np.float32
+    assert ref_32["sredb"].dtype == np.float32
+    np.testing.assert_allclose(ref_32["simr"], ref_auto["simr"], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(ref_32["sredb"], ref_auto["sredb"], rtol=1e-4, atol=1e-3)
+
+    geop = np.broadcast_to(
+        np.linspace(150_000.0, 500.0, shape[0])[:, None, None], shape
+    ).astype(np.float32)
+    orog = rng.uniform(0.0, 1_500.0, size=(shape[1], shape[2])).astype(np.float32)
+    mx_auto = fp.diagnose_sim_ref_max(
+        ref_32["sredb"], geopotential=geop, orography=orog, axis=0, chunk_size="auto", num_threads=1
+    )
+    mx_none = fp.diagnose_sim_ref_max(
+        ref_32["sredb"], geopotential=geop, orography=orog, axis=0, chunk_size=None, num_threads=2
+    )
+    mx_int = fp.diagnose_sim_ref_max(
+        ref_32["sredb"], geopotential=geop, orography=orog, axis=0, chunk_size=4, num_threads=2
+    )
+    assert mx_auto.dtype == np.float32
+    np.testing.assert_array_equal(mx_auto, mx_none)
+    np.testing.assert_array_equal(mx_auto, mx_int)
