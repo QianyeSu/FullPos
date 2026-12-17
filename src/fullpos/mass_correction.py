@@ -17,12 +17,13 @@ from ._grid_utils import (
     _native_pl,
 )
 from ._physics._dispatch import _extract_eager_array, _has_lazy_storage, _resolve_work_dtype
-from ._resource_budget import resolve_slab_chunk_size, scoped_threads
+from ._resource_budget import _validate_chunk_size_arg, resolve_slab_chunk_size, scoped_threads
 from ._spectral_common import _default_fit_ntrunc, _nspec2_from_ntrunc
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from .grids import GaussianGrid, RegularLatLonGrid, parse_grid
 from .metadata import append_history, resolve_source_grid
 from .native import load_native_fn
+from .spectral import _can_monolithic_auto_slab
 
 if TYPE_CHECKING:
     from ._fullpos_rs import MassCorrectionConstants as MassCorrectionConstants
@@ -593,18 +594,33 @@ def _run_horiz_batch_op(
         p_eager = eager_map["primary"]
         lead = p_eager.shape[:-horiz_ndim]
         nfld = int(math.prod(lead)) if lead else 1
-        eff_chunk = _resolve_effective_chunk_size(
-            nfld,
-            work_dtype,
-            npoints,
-            _default_fit_ntrunc(
-                resolved_grid if isinstance(resolved_grid, GaussianGrid) else _get_bridge(resolved_grid)[2],
-                None,
-            ),
-            chunk_size,
-            name=op_name,
-            n_active_fields=n_active_fields,
-        )
+        work_mult = 6 if isinstance(resolved_grid, RegularLatLonGrid) else 3
+        if nfld <= 1 or chunk_size is None or (
+            isinstance(chunk_size, int) and not isinstance(chunk_size, bool) and chunk_size >= nfld
+        ):
+            _validate_chunk_size_arg(chunk_size, max(1, nfld))
+            eff_chunk: int | None = None
+        elif _can_monolithic_auto_slab(
+            *eager_map.values(),
+            nfield=nfld,
+            work_dtype=work_dtype,
+            chunk_size=chunk_size,
+            work_mult=work_mult,
+        ):
+            eff_chunk = None
+        else:
+            eff_chunk = _resolve_effective_chunk_size(
+                nfld,
+                work_dtype,
+                npoints,
+                _default_fit_ntrunc(
+                    resolved_grid if isinstance(resolved_grid, GaussianGrid) else _get_bridge(resolved_grid)[2],
+                    None,
+                ),
+                chunk_size,
+                name=op_name,
+                n_active_fields=n_active_fields,
+            )
         if nfld <= 1 or eff_chunk is None or eff_chunk >= nfld:
             smap_full = {sk: sv.reshape(-1) for sk, sv in scalar_arrays.items() if sv is not None}
             res_map = _run_eager_chunk(eager_map, smap_full)

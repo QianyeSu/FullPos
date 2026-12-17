@@ -1419,15 +1419,6 @@ class Regridder:
                     return _move_regrid_horizontal_from_end(
                         empty_res, self.target_shape, moved_back_probe, len(self.source_shape)
                     )
-                nlev_probe = math.prod(leading_probe)
-            else:
-                nlev_probe = 1
-            itemsize_probe = 4 if arr_probe.dtype == np.float32 else 8
-            concrete_chunk_size = self._resolve_concrete_chunk_size(
-                resolved_chunk_size,
-                nlev=nlev_probe,
-                itemsize=itemsize_probe,
-            )
 
             if self._fpw is not None:
                 return self._regrid_csr(values, axis=axis, chunk_size=resolved_chunk_size)
@@ -1474,7 +1465,7 @@ class Regridder:
                     source_grid=self.source_grid,
                     target_grid=self.target_grid,
                     ntrunc=self.ntrunc,
-                    chunk_size=concrete_chunk_size,
+                    chunk_size=resolved_chunk_size,
                     missing_policy=self.missing_policy,
                 )
                 target_shape = _horizontal_shape(self.target_grid)
@@ -1541,16 +1532,6 @@ class Regridder:
             is_dask = _is_dask_xarray(obj)
             hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
             leading_shape = tuple(int(obj.sizes[d]) for d in leading_dims)
-            concrete_chunk_size = (
-                resolved_chunk_size
-                if is_dask
-                else self._resolve_concrete_chunk_size(
-                    resolved_chunk_size,
-                    nlev=math.prod(leading_shape) if leading_shape else 1,
-                    itemsize=4 if np.dtype(obj.dtype) == np.float32 else 8,
-                )
-            )
-
             if (
                 not is_dask
                 and self._fpw is None
@@ -1558,6 +1539,11 @@ class Regridder:
                 and isinstance(self.source_grid, GaussianGrid)
                 and isinstance(self.target_grid, GaussianGrid)
             ):
+                concrete_chunk_size = self._resolve_concrete_chunk_size(
+                    resolved_chunk_size,
+                    nlev=math.prod(leading_shape) if leading_shape else 1,
+                    itemsize=4 if np.dtype(obj.dtype) == np.float32 else 8,
+                )
                 assert not isinstance(concrete_chunk_size, str)
                 return masked_regrid_data_array(
                     obj,
@@ -1578,13 +1564,12 @@ class Regridder:
             ):
                 from .xarray import regrid_data_array
 
-                assert not isinstance(concrete_chunk_size, str)
                 return regrid_data_array(
                     obj,
                     source_grid=self.source_grid,
                     target_grid=self.target_grid,
                     ntrunc=self.ntrunc,
-                    chunk_size=concrete_chunk_size,
+                    chunk_size=resolved_chunk_size,
                     missing_policy=self.missing_policy,
                     keep_attrs=keep_attrs,
                 )
@@ -1604,7 +1589,7 @@ class Regridder:
                 data_out = eff_rg.regrid_values(
                     data_in,
                     axis=-1,
-                    chunk_size=concrete_chunk_size,
+                    chunk_size=resolved_chunk_size,
                     num_threads=num_threads,
                 )
             else:
@@ -1615,7 +1600,7 @@ class Regridder:
                 )
 
             return self._wrap_scalar_da(
-                obj, data_out, leading_dims, keep_attrs=keep_attrs, chunk_size=concrete_chunk_size
+                obj, data_out, leading_dims, keep_attrs=keep_attrs, chunk_size=resolved_chunk_size
             )
 
     def _wrap_scalar_da(

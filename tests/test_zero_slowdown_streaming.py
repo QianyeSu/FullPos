@@ -15,7 +15,7 @@ import fullpos as fp
 import fullpos.interpolation.regridder as regridder_mod
 import fullpos.spectral as spectral_mod
 from fullpos._grid_utils import _horizontal_shape as _grid_shape
-from fullpos._resource_budget import OperatorCostProfile
+from fullpos._resource_budget import OperatorCostProfile, resource_budget
 from fullpos.grids import parse_grid
 from fullpos.spectral import (
     iter_spectral_synthesis_slabs,
@@ -90,6 +90,13 @@ def test_lazy_exports_issue_106() -> None:
 def test_spectral_operator_cost_profile_wiring_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     coeffs = _make_scalar_coeffs("F8", 5, dtype=np.float64)
     vor, div = _make_vordiv_coeffs("O8", 5, dtype=np.float64)
+    for var in (
+        "FULLPOS_MAX_MEM_BYTES",
+        "FULLPOS_MIN_CHUNK_BYTES",
+        "FULLPOS_SLAB_TARGET_BYTES",
+        "FULLPOS_SLAB_LEVELS",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
     seen_ops: list[OperatorCostProfile | None] = []
     orig_resolve = spectral_mod.resolve_slab_chunk_size
@@ -101,11 +108,24 @@ def test_spectral_operator_cost_profile_wiring_and_fallback(monkeypatch: pytest.
     monkeypatch.setattr(spectral_mod, "resolve_slab_chunk_size", _spy_resolve)
 
     _ = spectral_synthesis(coeffs, grid="F8", chunk_size="auto")
-    _ = list(iter_spectral_synthesis_slabs(coeffs, grid="F8", chunk_size="auto"))
     _ = spectral_wind_synthesis(vor, div, grid="O8", chunk_size="auto")
+    assert len(seen_ops) == 0
+
+    _ = list(iter_spectral_synthesis_slabs(coeffs, grid="F8", chunk_size="auto"))
     _ = list(iter_spectral_wind_synthesis_slabs(vor, div, grid="O8", chunk_size="auto"))
+    assert len(seen_ops) == 2
+
+    with resource_budget(max_mem="1GiB"):
+        _ = spectral_synthesis(coeffs, grid="F8", chunk_size="auto")
+        _ = spectral_wind_synthesis(vor, div, grid="O8", chunk_size="auto")
 
     assert len(seen_ops) == 4
+    assert {op.name for op in seen_ops if op is not None} == {
+        "iter_spectral_synthesis_slabs",
+        "iter_spectral_wind_synthesis_slabs",
+        "spectral_synthesis",
+        "spectral_wind_synthesis",
+    }
     for op in seen_ops:
         assert isinstance(op, OperatorCostProfile)
         assert op.fixed_table_bytes > 0

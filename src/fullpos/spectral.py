@@ -39,6 +39,7 @@ from ._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
     get_active_resource_budget,
+    probe_hardware_snapshot,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -323,21 +324,73 @@ def _slice_batch_contiguous(
     return slab.reshape((stop - start, math.prod(tail_shape))) if flatten_tail else slab
 
 
+_EXPLICIT_SLAB_BUDGET_ATTRS = (
+    "max_mem",
+    "slab_target_bytes",
+    "slab_min_chunk_bytes",
+    "slab_budget_fraction",
+    "slab_min_levels",
+    "slab_max_levels",
+    "storage_chunk_levels",
+    "policy",
+)
+_EXPLICIT_SLAB_ENV_VARS = (
+    "FULLPOS_MAX_MEM_BYTES",
+    "FULLPOS_MIN_CHUNK_BYTES",
+    "FULLPOS_SLAB_TARGET_BYTES",
+    "FULLPOS_SLAB_LEVELS",
+)
+
+
 def _has_explicit_slab_override() -> bool:
     budget = get_active_resource_budget()
     if budget is not None and any(
-        getattr(budget, attr, None) is not None
-        for attr in ("max_mem", "slab_target_bytes", "slab_max_levels", "policy")
+        getattr(budget, attr, None) is not None for attr in _EXPLICIT_SLAB_BUDGET_ATTRS
     ):
         return True
-    return any(
-        bool(os.environ.get(var, "").strip())
-        for var in ("FULLPOS_MAX_MEM_BYTES", "FULLPOS_SLAB_TARGET_BYTES", "FULLPOS_SLAB_LEVELS")
-    )
+    return any(bool(os.environ.get(var, "").strip()) for var in _EXPLICIT_SLAB_ENV_VARS)
 
 
 def _is_work_contiguous(*arrays: np.ndarray, work_dtype: np.dtype[Any]) -> bool:
     return all(arr.flags.c_contiguous and arr.dtype == work_dtype for arr in arrays)
+
+
+def _can_monolithic_auto_slab(
+    *arrays: np.ndarray,
+    nfield: int,
+    work_dtype: np.dtype[Any] | None = None,
+    chunk_size: int | Literal["auto"] | None,
+    work_mult: int = 3,
+    extra_bytes: int = 0,
+    inputs_contiguous: bool | None = None,
+    est_input_bytes: int | None = None,
+) -> bool:
+    """Return True when ``chunk_size='auto'`` can safely dispatch monolithically in RAM."""
+    if not (isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"):
+        return False
+    if nfield <= 1:
+        return True
+    if arrays:
+        if work_dtype is None or not _is_work_contiguous(*arrays, work_dtype=work_dtype):
+            return False
+    elif not inputs_contiguous:
+        return False
+    if _has_explicit_slab_override():
+        return False
+    hw = probe_hardware_snapshot(None)
+    avail = hw.per_worker_available_bytes
+    if avail is not None:
+        if avail <= 0:
+            return False
+        raw_bytes = (
+            sum(int(arr.nbytes) for arr in arrays)
+            if arrays
+            else max(0, int(est_input_bytes or 0))
+        )
+        est_bytes = raw_bytes * max(1, int(work_mult)) + max(0, int(extra_bytes))
+        if est_bytes > int(avail * 0.5):
+            return False
+    return True
 
 
 def _run_slabbed_batch(
@@ -347,12 +400,15 @@ def _run_slabbed_batch(
     *,
     n_active_fields: int,
     chunk_size: int | Literal["auto"] | None,
-    operator: OperatorCostProfile | None,
+    operator: OperatorCostProfile | Callable[[], OperatorCostProfile] | None,
     num_threads: int | None,
     run_chunk: Callable[[int, int], Any],
     dict_shared_keys: frozenset[str] = frozenset(),
     rust_self_chunked: bool = False,
     inputs_contiguous: bool = False,
+    input_arrays: tuple[np.ndarray, ...] = (),
+    work_dtype: np.dtype[Any] | None = None,
+    work_mult: int = 3,
 ) -> Any:
     """Execute a batched kernel monolithically for ``nfield <= 1`` or slabbed along leading axis."""
     if nfield <= 1:
@@ -360,21 +416,38 @@ def _run_slabbed_batch(
         with scoped_threads(num_threads):
             return run_chunk(0, nfield)
 
+    is_explicit_mono = chunk_size is None or (
+        isinstance(chunk_size, int) and not isinstance(chunk_size, bool) and chunk_size >= nfield
+    )
+    if is_explicit_mono:
+        _validate_chunk_size_arg(chunk_size, max(1, nfield))
+        if callable(operator) or operator is None:
+            with scoped_threads(num_threads):
+                return run_chunk(0, nfield)
+
+    is_auto_mono = rust_self_chunked and _can_monolithic_auto_slab(
+        *input_arrays,
+        nfield=nfield,
+        work_dtype=work_dtype,
+        chunk_size=chunk_size,
+        work_mult=work_mult,
+        inputs_contiguous=inputs_contiguous,
+        est_input_bytes=nfield * max(1, int(cols_per_unit)) * max(1, int(itemsize)) * max(1, int(n_active_fields)),
+    )
+    if is_auto_mono and (callable(operator) or operator is None):
+        with scoped_threads(num_threads):
+            return run_chunk(0, nfield)
+
+    op_profile = operator() if callable(operator) else operator
     eff_chunk_size = resolve_slab_chunk_size(
         nfield,
         max(1, int(cols_per_unit)),
         max(1, int(itemsize)),
         n_active_fields=max(1, int(n_active_fields)),
         chunk_size=chunk_size,
-        operator=operator,
+        operator=op_profile,
     )
-    is_auto = isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"
-    if (
-        rust_self_chunked
-        and inputs_contiguous
-        and is_auto
-        and not _has_explicit_slab_override()
-    ):
+    if is_auto_mono:
         with scoped_threads(num_threads):
             return run_chunk(0, nfield)
 
@@ -632,24 +705,24 @@ def _spectral_regrid_core(
     src_pl = _native_pl(source_grid)
     tgt_pl = _native_pl(target_grid)
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    op_profile = _spectral_operator_cost_profile(
-        _ectrans,
-        target_grid,
-        tgt_pl,
-        resolved_ntrunc,
-        name="spectral_regrid",
-        n_active_fields=1,
-    )
     return _run_slabbed_batch(
         arr.shape[0],
         max(source_grid.size, target_grid.size),
         work_dtype.itemsize,
         n_active_fields=1,
         chunk_size=chunk_size,
-        operator=op_profile,
+        operator=lambda: _spectral_operator_cost_profile(
+            _ectrans,
+            target_grid,
+            tgt_pl,
+            resolved_ntrunc,
+            name="spectral_regrid",
+            n_active_fields=1,
+        ),
         num_threads=num_threads,
         rust_self_chunked=True,
-        inputs_contiguous=_is_work_contiguous(arr, work_dtype=work_dtype),
+        input_arrays=(arr,),
+        work_dtype=work_dtype,
         run_chunk=lambda start, stop: _invoke_ectrans_regrid(
             _ectrans,
             arr[start:stop],
@@ -799,24 +872,24 @@ def _spectral_fit_core(
     _ectrans = _import_native_backend()
     pl = _native_pl(source_grid)
     work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
-    op_profile = _spectral_operator_cost_profile(
-        _ectrans,
-        source_grid,
-        pl,
-        resolved_ntrunc,
-        name="spectral_fit",
-        n_active_fields=1,
-    )
     return _run_slabbed_batch(
         nfield,
         source_grid.size,
         work_dtype.itemsize,
         n_active_fields=1,
         chunk_size=chunk_size,
-        operator=op_profile,
+        operator=lambda: _spectral_operator_cost_profile(
+            _ectrans,
+            source_grid,
+            pl,
+            resolved_ntrunc,
+            name="spectral_fit",
+            n_active_fields=1,
+        ),
         num_threads=num_threads,
         rust_self_chunked=True,
-        inputs_contiguous=_is_work_contiguous(moved, work_dtype=work_dtype),
+        input_arrays=(moved,),
+        work_dtype=work_dtype,
         run_chunk=lambda start, stop: _invoke_ectrans_fit(
             _ectrans,
             _slice_batch_contiguous(moved, leading_shape, start, stop, work_dtype),
@@ -1036,46 +1109,33 @@ def spectral_wind_synthesis(
             np.float32 if (vor.dtype == np.float32 and div.dtype == np.float32) else np.float64
         )
         nfield = vor.shape[0]
-        op_profile = _spectral_operator_cost_profile(
-            _ectrans,
-            target_grid,
-            pl,
-            resolved_ntrunc,
-            name="spectral_wind_synthesis",
-            n_active_fields=2,
-        )
-        eff_chunk_size = resolve_slab_chunk_size(
+        u_out, v_out = _run_slabbed_batch(
             nfield,
             target_grid.size,
             work_dtype.itemsize,
             n_active_fields=2,
             chunk_size=chunk_size,
-            operator=op_profile,
-        )
-        slices = list(_chunk_slices(nfield, eff_chunk_size))
-        if len(slices) == 1:
-            u_out, v_out = _invoke_ectrans_vordiv(
+            operator=lambda: _spectral_operator_cost_profile(
                 _ectrans,
-                vor,
-                div,
+                target_grid,
+                pl,
+                resolved_ntrunc,
+                name="spectral_wind_synthesis",
+                n_active_fields=2,
+            ),
+            num_threads=None,
+            rust_self_chunked=True,
+            input_arrays=(vor, div),
+            work_dtype=work_dtype,
+            run_chunk=lambda start, stop: _invoke_ectrans_vordiv(
+                _ectrans,
+                vor[start:stop],
+                div[start:stop],
                 pl,
                 resolved_ntrunc,
                 work_dtype,
-            )
-        else:
-            u_out = np.empty((nfield, target_grid.size), dtype=work_dtype)
-            v_out = np.empty((nfield, target_grid.size), dtype=work_dtype)
-            for start, stop in slices:
-                u_chunk, v_chunk = _invoke_ectrans_vordiv(
-                    _ectrans,
-                    vor[start:stop],
-                    div[start:stop],
-                    pl,
-                    resolved_ntrunc,
-                    work_dtype,
-                )
-                u_out[start:stop] = u_chunk
-                v_out[start:stop] = v_chunk
+            ),
+        )
         if target_grid.is_reduced:
             return u_out, v_out
         shape = (nfield, target_grid.nlat, target_grid.work_nlon)
@@ -1138,44 +1198,32 @@ def spectral_synthesis_chunks(
     _ectrans = _import_native_backend()
     pl = _native_pl(target_grid)
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    op_profile = _spectral_operator_cost_profile(
-        _ectrans,
-        target_grid,
-        pl,
-        resolved_ntrunc,
-        name="spectral_synthesis",
-        n_active_fields=1,
-    )
-    eff_chunk_size = resolve_slab_chunk_size(
+    return _run_slabbed_batch(
         arr.shape[0],
         target_grid.size,
         work_dtype.itemsize,
         n_active_fields=1,
         chunk_size=chunk_size,
-        operator=op_profile,
+        operator=lambda: _spectral_operator_cost_profile(
+            _ectrans,
+            target_grid,
+            pl,
+            resolved_ntrunc,
+            name="spectral_synthesis",
+            n_active_fields=1,
+        ),
+        num_threads=None,
+        rust_self_chunked=True,
+        input_arrays=(arr,),
+        work_dtype=work_dtype,
+        run_chunk=lambda start, stop: _invoke_ectrans_synthesis(
+            _ectrans,
+            arr[start:stop],
+            pl,
+            resolved_ntrunc,
+            work_dtype,
+        ),
     )
-
-    slices = list(_chunk_slices(arr.shape[0], eff_chunk_size))
-    if len(slices) == 1:
-        start, stop = slices[0]
-        return _invoke_ectrans_synthesis(
-            _ectrans,
-            arr[start:stop],
-            pl,
-            resolved_ntrunc,
-            work_dtype,
-        )
-
-    out = np.empty((arr.shape[0], target_grid.size), dtype=work_dtype)
-    for start, stop in slices:
-        out[start:stop] = _invoke_ectrans_synthesis(
-            _ectrans,
-            arr[start:stop],
-            pl,
-            resolved_ntrunc,
-            work_dtype,
-        )
-    return out
 
 
 def _resolve_iter_slab_plan(
