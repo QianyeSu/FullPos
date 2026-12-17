@@ -104,7 +104,7 @@ def test_high_ram_f320_vertical_and_column_operators_stay_monolithic() -> None:
     assert vfe_auto_cols == F320_COLS or vfe_auto_cols > 0
 
 
-def test_tight_budget_env_dask_policy_and_low_ram_still_slab(
+def test_tight_budget_env_dask_policy_and_low_ram_slab_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hw_high = _make_hw(360.0)
