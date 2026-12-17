@@ -4,18 +4,18 @@ Atmospheric Physics & Marine Sea-Fog Diagnostics
 Backend Architecture
 --------------------
 
-``fullpos.physics`` provides a standalone Pure-Rust ECMWF OpenIFS CY49R1
-atmospheric physics and boundary-layer diagnostic suite implemented in the
-``fullpos-physics`` workspace crate (exposed via ``fullpos._fullpos_rs`` with
-zero Fortran, C, FIAT, or external runtime dependencies).
+``fullpos.physics`` provides a standalone Pure-Rust ECMWF OpenIFS CY49R1 /
+CY50R1 atmospheric physics and boundary-layer diagnostic suite implemented in
+the ``fullpos-physics`` workspace crate (exposed via ``fullpos._fullpos_rs``
+with zero Fortran, C, FIAT, or external runtime dependencies).
 
 All exports in ``fullpos.physics`` use PEP 562 lazy loading, so
 ``import fullpos.physics`` does not eagerly import ``numpy``, ``xarray``,
 ``dask``, or the compiled extension until a diagnostic or constant bundle is
 accessed. Call :func:`~fullpos.physics.physics_capabilities` (or
 ``ds.fp.physics_capabilities()``) to inspect the active crate metadata,
-supported precisions (``["float32", "float64"]``), and the eleven CY49R1/CY50R1
-physics submodules:
+supported precisions (``["float32", "float64"]``), and the seventeen
+CY49R1/CY50R1 physics submodules:
 
 * ``moist_thermo``: saturation humidity (``SATUR``), iterative saturation
   adjustment (``CUADJTQ``), isobaric wet-bulb temperature, Lifting Condensation
@@ -62,6 +62,25 @@ physics submodules:
 * ``supersat``: CY50R1 Koop/mixed-phase supersaturation check
   (``CLOUD_SUPERSATCHECK``), column supersaturation tendency update
   (``SUPSAT``), and prognostic cloud saturation adjustment (``CLOUD_SATADJ``).
+* ``land_surface``: CY50R1 stateless land-surface diagnostics covering skin
+  conductivity, canopy resistance, surface energy balance, evaporation
+  partition, kinematic fluxes, urban canyon albedo, and surface wind gusts.
+* ``aerosol_deposition``: CY50R1 ``EQSAM4clim`` aerosol thermodynamics
+  (``diagnose_eqsam4clim``, ``diagnose_eqsam4clim_ifs``) plus dry deposition
+  resistance, gas/aerosol deposition velocities, and gravitational settling.
+* ``cloud_optics``: CY50R1 ``ACRANEB`` and ``ACRANEB2`` shortwave/longwave
+  cloud optical properties (``diagnose_ac_cloud_model``,
+  ``diagnose_ac_cloud_model2``).
+* ``mcica``: CY50R1 McICA stochastic cloud generator and ``XCW`` lookup table
+  (``diagnose_mcica_clouds``, ``diagnose_mcica_generator``,
+  ``tabulate_mcica_xcw``).
+* ``meteofrance_diag``: Météo-France hydrometeor visibility
+  (``diagnose_hydrometeor_visibility``) and precipitation-type accumulation
+  diagnostics (``DPRECIPS_XFU`` / ``diagnose_dprecips_xfu``).
+* ``turbulence_edr``: CY50R1 upper-level clear-air and mountain-wave turbulence
+  EDR (``DIAG_TURB`` 2024 climatology, ``diagnose_upper_level_edr``) and
+  3-layer ``SUEDRD`` / ``TYPES_FPCAT`` CAT-to-EDR calibration
+  (``diagnose_multilayer_edr``).
 
 In addition, ``fullpos.physics`` re-exports :class:`ThermodynamicConstants` and
 the CY49R1 ``arpifs/adiab`` hybrid-level adiabatic dynamics diagnostics
@@ -140,6 +159,30 @@ bundles (or plain ``dict`` override mappings) via keyword arguments such as
   parameters, simplified ``GravityWaveConfig`` (``.to_gwd_constants()``), and
   0-based GWD level bounds computed via
   :func:`~fullpos.physics.compute_gwd_levels_from_pressure`.
+* Additional CY49R1/CY50R1 configuration and domain-constant bundles:
+  :class:`~fullpos.physics.MoninObukhovFluxConfig`,
+  :class:`~fullpos.physics.MoninObukhovProfileConfig`,
+  :class:`~fullpos.physics.OceanSkinConfig`,
+  :class:`~fullpos.physics.PblHeightConfig`,
+  :class:`~fullpos.physics.IcingConstants`,
+  :class:`~fullpos.physics.LowLevelEdrConfig`,
+  :class:`~fullpos.physics.EddyDiffusivityConstants`,
+  :class:`~fullpos.physics.SolarZenithConstants`,
+  :class:`~fullpos.physics.LiquidEffectiveRadiusConstants`,
+  :class:`~fullpos.physics.IceEffectiveRadiusConstants`,
+  :class:`~fullpos.physics.CdncActivationConstants`,
+  :class:`~fullpos.physics.SurfaceBlendingConstants`,
+  :class:`~fullpos.physics.CloudSatAdjConstants`,
+  :class:`~fullpos.physics.LandSurfaceConstants`,
+  :class:`~fullpos.physics.Eqsam4ClimConstants`,
+  :class:`~fullpos.physics.DryDepositionConstants`,
+  :class:`~fullpos.physics.AcranebCloudOpticsConstants`,
+  :class:`~fullpos.physics.Acraneb2CloudOpticsConstants`,
+  :class:`~fullpos.physics.McicaConstants`,
+  :class:`~fullpos.physics.MeteoFranceVisibilityConstants`,
+  :class:`~fullpos.physics.MeteoFrancePrecipConstants`,
+  :class:`~fullpos.physics.UpperLevelEdrConstants`, and
+  :class:`~fullpos.physics.MultiLayerEdrConstants`.
 
 Every constant class exposes ``.from_mapping(...)``, ``.replace(**kwargs)``,
 ``.to_dict()``, ``.overrides()``, and ``.is_default``. Non-default overrides
@@ -417,6 +460,67 @@ Submodule Overview
   blending above ``ptrop`` and optional ``truncate_ptrop_pa``
   (:class:`~fullpos.physics.EddyDiffusivityConstants`).
 
+``land_surface`` (Stateless Land-Surface & Urban Canyon Diagnostics)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* :func:`~fullpos.physics.diagnose_surface_kinematic_fluxes`,
+  :func:`~fullpos.physics.diagnose_skin_conductivity`,
+  :func:`~fullpos.physics.diagnose_surface_energy_balance`,
+  :func:`~fullpos.physics.diagnose_surface_canopy_resistance`,
+  :func:`~fullpos.physics.diagnose_surface_evap_partition`,
+  :func:`~fullpos.physics.diagnose_urban_canyon_albedo`, and
+  :func:`~fullpos.physics.diagnose_surface_gust`, configurable via
+  :class:`~fullpos.physics.LandSurfaceConstants`.
+
+``aerosol_deposition`` (CY50R1 ``EQSAM4clim`` & Dry/Gravitational Deposition)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* :func:`~fullpos.physics.diagnose_eqsam4clim` and
+  :func:`~fullpos.physics.diagnose_eqsam4clim_ifs`: thermodynamic equilibrium
+  aerosol water uptake and partitioning with
+  :class:`~fullpos.physics.Eqsam4ClimConstants`.
+* :func:`~fullpos.physics.diagnose_aerosol_gravitational_settling`,
+  :func:`~fullpos.physics.diagnose_aerosol_dry_deposition_velocity`,
+  :func:`~fullpos.physics.diagnose_drydep_season_landuse`,
+  :func:`~fullpos.physics.diagnose_drydep_laminar_resistance`,
+  :func:`~fullpos.physics.diagnose_drydep_surface_resistance`, and
+  :func:`~fullpos.physics.diagnose_gas_dry_deposition_velocity` across
+  ``DRYDEP_SEASON_SCHEMES``, ``DRYDEP_LAMINAR_SCHEMES``,
+  ``DRYDEP_SURF_SCHEMES``, ``GAS_DRYDEP_SCHEMES``, and
+  ``AEROSOL_DRYDEP_SCHEMES``, configurable via
+  :class:`~fullpos.physics.DryDepositionConstants`.
+
+``cloud_optics``, ``mcica`` & ``meteofrance_diag`` (ACRANEB, McICA & Météo-France Diagnostics)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* :func:`~fullpos.physics.diagnose_ac_cloud_model` and
+  :func:`~fullpos.physics.diagnose_ac_cloud_model2`: ``ACRANEB`` /
+  ``ACRANEB2`` optical properties configured by
+  :class:`~fullpos.physics.AcranebCloudOpticsConstants` and
+  :class:`~fullpos.physics.Acraneb2CloudOpticsConstants`.
+* :func:`~fullpos.physics.diagnose_mcica_clouds`,
+  :func:`~fullpos.physics.diagnose_mcica_generator`, and
+  :func:`~fullpos.physics.tabulate_mcica_xcw`: McICA subcolumn cloud generator
+  configured by :class:`~fullpos.physics.McicaConstants`.
+* :func:`~fullpos.physics.diagnose_hydrometeor_visibility` and
+  :func:`~fullpos.physics.diagnose_dprecips_xfu` (``PRECIP_XFU_STATS``):
+  Météo-France visibility and precipitation diagnostics configured by
+  :class:`~fullpos.physics.MeteoFranceVisibilityConstants` and
+  :class:`~fullpos.physics.MeteoFrancePrecipConstants`.
+
+``turbulence_edr`` (CY50R1 Upper-Level ``DIAG_TURB`` & 3-Layer ``SUEDRD`` EDR)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* :func:`~fullpos.physics.diagnose_upper_level_edr`: CY50R1 ``DIAG_TURB``
+  upper-level CAT and MWT eddy dissipation rate supporting Ko & Bechtold (2024)
+  and Sharman (2017) climatology presets, TCo1279/TCo639 resolutions, Ellrod-1,
+  3D frontogenesis MWT forcing, convective GWD shear enhancement, and severe-
+  turbulence quantile scaling (:class:`~fullpos.physics.UpperLevelEdrConstants`).
+* :func:`~fullpos.physics.diagnose_multilayer_edr`: 3-layer ``SUEDRD`` /
+  ``TYPES_FPCAT`` CAT-to-EDR calibration across ``HIGH``/``MEDIUM``/``LOW``
+  pressure bands with piecewise-linear boundary blending and ``FPEDRD_LL``
+  low-layer parity (:class:`~fullpos.physics.MultiLayerEdrConstants`).
+
 Marine Sea-Fog & Visibility Diagnostics Workflow
 ------------------------------------------------
 
@@ -550,16 +654,16 @@ accessor (preserving coordinates, CF attrs, and lazy Dask chunks):
    cld_ds = ds.fp.diagnose_cloud_cover(scheme="maximum_random", chunks=16)
    lidar_ds = ds.fp.diagnose_aerosol_lidar_532nm()
 
-Validation & OpenIFS CY49R1 Parity Scope
-----------------------------------------
+Validation & OpenIFS CY49R1 / CY50R1 Parity Scope
+-------------------------------------------------
 
-It is important to distinguish directly compiled CY49R1 Fortran Golden parity
-kernels from composite or extended diagnostics that reuse those verified
+It is important to distinguish directly compiled CY49R1/CY50R1 Fortran Golden
+parity kernels from composite or extended diagnostics that reuse those verified
 building blocks:
 
-* **Compiled OpenIFS CY49R1 Fortran Golden parity** (tested in ``f64`` at
-  ``rtol=1e-11, atol=1e-12`` and in dual ``f32`` / chunked ``xarray`` modes;
-  see :doc:`validation`):
+* **Compiled OpenIFS CY49R1 / CY50R1 Fortran Golden parity** (tested in
+  ``f64`` at ``rtol=1e-11, atol=1e-12`` and in dual ``f32`` / chunked
+  ``xarray`` modes; see :doc:`validation`):
 
   * ``moist_thermo``: ``SATUR`` (:func:`diagnose_satur`) and ``CUADJTQ``
     (:func:`diagnose_cuadjtq`).
@@ -601,6 +705,18 @@ building blocks:
     (:func:`diagnose_cloud_supersatcheck`), ``SUPSAT``
     (:func:`diagnose_supsat`), and ``CLOUD_SATADJ``
     (:func:`diagnose_cloud_satadj`).
+  * ``land_surface`` & ``aerosol_deposition``: CY50R1 stateless land-surface
+    diagnostics, ``EQSAM4clim``, and gas/aerosol dry deposition & settling
+    (``openifs_cy50r1_land_surface_v1.json``,
+    ``openifs_cy50r1_aerosol_deposition_v1.json``).
+  * ``cloud_optics``, ``mcica`` & ``meteofrance_diag``: CY50R1 ``ACRANEB`` /
+    ``ACRANEB2``, McICA generator, hydrometeor visibility, and ``DPRECIPS_XFU``
+    (:func:`diagnose_ac_cloud_model`, :func:`diagnose_ac_cloud_model2`,
+    :func:`diagnose_mcica_clouds`, :func:`diagnose_mcica_generator`,
+    :func:`diagnose_hydrometeor_visibility`, :func:`diagnose_dprecips_xfu`).
+  * ``turbulence_edr``: CY50R1 ``DIAG_TURB`` (2024 CAT/MWT EDR), ``SUEDRD``,
+    and ``FPEDRD_LL`` (:func:`diagnose_upper_level_edr`,
+    :func:`diagnose_multilayer_edr`).
 
 * **Composite & extended diagnostics** (validated by Rust unit/streaming tests
   and Python API / Dask / ``xarray`` parity tests):

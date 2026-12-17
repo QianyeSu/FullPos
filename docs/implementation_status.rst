@@ -2,11 +2,11 @@ Implementation Status
 =====================
 
 This page tracks the implementation and verification boundary of the standalone
-Pure-Rust ECMWF OpenIFS CY49R1 ``fullpos`` backend (through ``v0.6.0``,
-including vertical/planner/runtime upgrades ``#65–#94``, dynamic streaming /
-wheel-size / accessor parity upgrades ``#96–#106``, and full CY49R1
-``fullpos-physics``, ``arpifs/adiab`` hybrid dynamics, and ``GPMASSCOR``
-global mass conservation).
+Pure-Rust ECMWF OpenIFS CY49R1 / CY50R1 ``fullpos`` backend (through
+``v0.6.0``, including vertical/planner/runtime governance, dynamic streaming /
+wheel-size / accessor parity, full CY49R1/CY50R1 ``fullpos-physics``,
+``arpifs/adiab`` hybrid dynamics, CY50R1 VFE, and ``GPMASSCOR`` global mass
+conservation).
 
 Current Architecture
 --------------------
@@ -30,12 +30,16 @@ workspace crates:
   ``FiniteElement`` ``Triag3D``/``Quad3D``/tripolar ``ORCA`` meshes),
   projections, bounded LRU caching, and zero-copy GIL-released multi-threaded
   execution.
-* ``fullpos-physics``: Standalone Pure-Rust ECMWF OpenIFS CY49R1 atmospheric
-  physics crate (``execution`` tiled dispatch + all 7 domain modules:
+* ``fullpos-physics``: Standalone Pure-Rust ECMWF OpenIFS CY49R1/CY50R1 atmospheric
+  physics crate (``execution`` tiled dispatch + all 17 domain submodules:
   ``moist_thermo``, ``surface_layer``, ``pbl``, ``clouds_fog``, ``aerosol``,
-  ``convection``, and ``gravity_wave``), supporting dual ``float32``/``float64``
-  inputs with internal ``f64`` promotion, ``O(ncol)`` cross-chunk streaming
-  accumulators, and runtime-configurable domain ``*Constants`` bundles.
+  ``convection``, ``gravity_wave``, ``eddy_diffusivity``,
+  ``radiation_microphysics``, ``surface_blending``, ``supersat``,
+  ``land_surface``, ``aerosol_deposition``, ``cloud_optics``, ``mcica``,
+  ``meteofrance_diag``, and ``turbulence_edr``), supporting dual
+  ``float32``/``float64`` inputs with internal ``f64`` promotion, ``O(ncol)``
+  cross-chunk streaming accumulators, and runtime-configurable domain
+  ``*Constants``/``*Config`` bundles.
 * ``fullpos-spectral``: Standalone ECMWF ``ecTrans`` port (``SUGAW``,
   ``SETUP_GEOM``, ``SUPOL``/``SULEG`` with half-sphere ``faer`` DGEMM,
   ``realfft`` per-ring ``FTINV``/``FTDIR``, ``VDTUV``/``UVTVD``/``SPNSDE``/``FSC``,
@@ -432,24 +436,25 @@ v0.5.0 Dynamic Planner, End-to-End Streaming & Wheel Governance (``#96–#106``)
   ``.fp`` accessors (including ``ocean_*``, ``cgrid_*``, ``regrid_zarr``,
   3D trajectories), and synced PEP 562 lazy ``fullpos.api`` exports.
 
-v0.6.0 Atmospheric Physics, CY49R1 ``adiab`` Hybrid Dynamics & ``GPMASSCOR``
-----------------------------------------------------------------------------
+v0.6.0 Atmospheric Physics (17 Modules), CY49R1/CY50R1 Dynamics & ``GPMASSCOR``
+-------------------------------------------------------------------------------
 
 * **Workspace release tests** (``RUSTFLAGS="-D warnings" cargo test --workspace --release --offline``):
-  **``389/389``** Pure-Rust release tests pass with zero warnings
-  (``38 fullpos-core + 108 fullpos-horizontal + 69 fullpos-physics + 71 fullpos-spectral + 103 fullpos-vertical``).
-* **Compiled CY49R1 Golden Reference parity**: **``124``** parity tests pass
-  across **``10``** Golden suites (``tests/test_golden_*.py``: ``124 passed, 0
-  skipped, 0 failed``) covering all 7 ``fullpos-physics`` modules,
-  ``arpifs/adiab`` hybrid dynamics, ``GPMASSCOR``, OpenIFS PP-chain/vertical,
+  **``579/579``** Pure-Rust release tests pass with zero warnings
+  (``51 fullpos-core + 143 fullpos-horizontal + 151 fullpos-physics + 1 fullpos-py + 85 fullpos-spectral + 148 fullpos-vertical [99 unit + 49 integration]``).
+* **Compiled CY49R1 / CY50R1 Golden Reference parity**: **``188``** collected
+  parity tests pass across **``16``** dedicated Golden suites (backed by
+  **``21``** version-pinned JSON fixtures under ``tests/fixtures/golden/``)
+  covering all 17 ``fullpos-physics`` modules, ``arpifs/adiab`` hybrid
+  dynamics, ``GPMASSCOR``, CY50R1 VFE/POS/SL3D, OpenIFS PP-chain/vertical,
   ocean, horizontal regridding, and spectral transforms.
 * **Full Python test suite** (``pytest -p no:cacheprovider -q``):
-  **``1,367 passed, 14 skipped, 0 failed``**.
+  **``1,994 passed, 14 skipped, 0 failed``**.
 * **Measured Linux ``x86_64`` ``cp312`` ``--release`` wheel**:
-  Linux ``x86_64`` ``cp312`` ``--release`` wheel (**``8,291,029`` bytes / ``7.91 MiB``**),
-  staying below the ``<= 8 MiB`` CI ceiling with zero Fortran, C, FIAT,
-  OpenBLAS, or MPI runtime dependencies.
-* **``fullpos-physics`` (all 7 CY49R1 modules + composite diagnostics)**:
+  Linux ``x86_64`` ``cp312`` ``--release`` wheel (**``8,894,900`` bytes / ``8.48 MiB``**),
+  staying below the ``<= 8.5 MiB`` (``8,912,896`` B) CI ceiling with zero
+  Fortran, C, FIAT, OpenBLAS, or MPI runtime dependencies.
+* **``fullpos-physics`` (all 17 CY49R1/CY50R1 modules + composite diagnostics)**:
 
   * ``moist_thermo``: :func:`~fullpos.physics.diagnose_satur`,
     :func:`~fullpos.physics.diagnose_cuadjtq`,
@@ -529,15 +534,67 @@ v0.6.0 Atmospheric Physics, CY49R1 ``adiab`` Hybrid Dynamics & ``GPMASSCOR``
   ``SpectralPlan::grid_area_mean``, and
   :class:`~fullpos.MassCorrectionConstants` across ``GaussianGrid`` and global
   ``RegularLatLonGrid``.
-* **OpenIFS CY50R1 Tier-A Upgrades (``tests/test_golden_openifs_cy50r1_parity.py``)**:
-  added ``TROPLEV`` ``KTROPTYPE = 3, 4`` (``"tropopause_layer"``,
-  ``"troplev_wmo"``, ``TropopauseConfig.troplev_layer_depth_m`` + streaming
-  support), ``LAQMLIMITER`` ``LDQM3DCONS`` vertical ILMC conservation
-  (:func:`~fullpos.apply_qm_limiter` and ``conserve_vertical`` / ``vetah`` on
-  SL3D), ``FPICING`` (:func:`~fullpos.physics.diagnose_icing` and
-  :class:`~fullpos.physics.IcingConstants`), ``FPEDRD_LL``
-  (:func:`~fullpos.physics.diagnose_low_level_edr` and
-  :class:`~fullpos.physics.LowLevelEdrConfig`), and ``VDFEXCU``
-  (:func:`~fullpos.physics.diagnose_eddy_diffusivity` and
-  :class:`~fullpos.physics.EddyDiffusivityConstants` with stratospheric
-  short-tail blending ``NDIFF_STRATO = 0 | 1 | 2``).
+  * ``eddy_diffusivity``: :func:`~fullpos.physics.diagnose_low_level_edr`,
+    :func:`~fullpos.physics.diagnose_eddy_diffusivity`,
+    :class:`~fullpos.physics.LowLevelEdrConfig`, and
+    :class:`~fullpos.physics.EddyDiffusivityConstants`.
+  * ``radiation_microphysics``: :func:`~fullpos.physics.diagnose_cos_sza`,
+    :func:`~fullpos.physics.diagnose_liquid_effective_radius`,
+    :func:`~fullpos.physics.diagnose_ice_effective_radius`,
+    :func:`~fullpos.physics.diagnose_cdnc_activation`,
+    :func:`~fullpos.physics.diagnose_cdnc_activation_climatology`,
+    :class:`~fullpos.physics.SolarZenithConstants`,
+    :class:`~fullpos.physics.LiquidEffectiveRadiusConstants`,
+    :class:`~fullpos.physics.IceEffectiveRadiusConstants`, and
+    :class:`~fullpos.physics.CdncActivationConstants`.
+  * ``surface_blending`` & ``supersat``:
+    :func:`~fullpos.physics.diagnose_height_wind`,
+    :func:`~fullpos.physics.diagnose_blending_wind`,
+    :func:`~fullpos.physics.diagnose_cloud_supersatcheck`,
+    :func:`~fullpos.physics.diagnose_supsat`,
+    :func:`~fullpos.physics.diagnose_cloud_satadj`,
+    :class:`~fullpos.physics.SurfaceBlendingConstants`, and
+    :class:`~fullpos.physics.CloudSatAdjConstants`.
+  * ``land_surface``: :func:`~fullpos.physics.diagnose_surface_kinematic_fluxes`,
+    :func:`~fullpos.physics.diagnose_skin_conductivity`,
+    :func:`~fullpos.physics.diagnose_surface_energy_balance`,
+    :func:`~fullpos.physics.diagnose_surface_canopy_resistance`,
+    :func:`~fullpos.physics.diagnose_surface_evap_partition`,
+    :func:`~fullpos.physics.diagnose_urban_canyon_albedo`,
+    :func:`~fullpos.physics.diagnose_surface_gust`, and
+    :class:`~fullpos.physics.LandSurfaceConstants`.
+  * ``aerosol_deposition``: :func:`~fullpos.physics.diagnose_eqsam4clim`,
+    :func:`~fullpos.physics.diagnose_eqsam4clim_ifs`,
+    :func:`~fullpos.physics.diagnose_aerosol_gravitational_settling`,
+    :func:`~fullpos.physics.diagnose_aerosol_dry_deposition_velocity`,
+    :func:`~fullpos.physics.diagnose_drydep_season_landuse`,
+    :func:`~fullpos.physics.diagnose_drydep_laminar_resistance`,
+    :func:`~fullpos.physics.diagnose_drydep_surface_resistance`,
+    :func:`~fullpos.physics.diagnose_gas_dry_deposition_velocity`,
+    :class:`~fullpos.physics.Eqsam4ClimConstants`, and
+    :class:`~fullpos.physics.DryDepositionConstants`.
+  * ``cloud_optics``, ``mcica`` & ``meteofrance_diag``:
+    :func:`~fullpos.physics.diagnose_ac_cloud_model`,
+    :func:`~fullpos.physics.diagnose_ac_cloud_model2`,
+    :func:`~fullpos.physics.diagnose_mcica_clouds`,
+    :func:`~fullpos.physics.diagnose_mcica_generator`,
+    :func:`~fullpos.physics.tabulate_mcica_xcw`,
+    :func:`~fullpos.physics.diagnose_hydrometeor_visibility`,
+    :func:`~fullpos.physics.diagnose_dprecips_xfu`,
+    :class:`~fullpos.physics.AcranebCloudOpticsConstants`,
+    :class:`~fullpos.physics.Acraneb2CloudOpticsConstants`,
+    :class:`~fullpos.physics.McicaConstants`,
+    :class:`~fullpos.physics.MeteoFranceVisibilityConstants`, and
+    :class:`~fullpos.physics.MeteoFrancePrecipConstants`.
+  * ``turbulence_edr``: :func:`~fullpos.physics.diagnose_upper_level_edr`,
+    :func:`~fullpos.physics.diagnose_multilayer_edr`,
+    :class:`~fullpos.physics.UpperLevelEdrConstants`, and
+    :class:`~fullpos.physics.MultiLayerEdrConstants`.
+
+* **CY50R1 VFE, POS/SL3D, & ``ecTrans`` Upgrades**: added
+  :func:`~fullpos.verderfe` (``VERDERFE``) and :func:`~fullpos.verints`
+  (``VERINTS``), ``LAITLIF``, ``CUDLFSN``/``CUDDRAFN``/``CUPDRA``, ``TACTIC``
+  sea-salt and dust schemes, full ``*Constants``/``*Config`` exposure
+  (including ``ConvectionDiagConfig.edmf_dry_mflx_exp`` default ``0.5``),
+  post-Rayon fork safety, and strict ``NaN``/non-finite propagation across all
+  physics and remapping kernels.
