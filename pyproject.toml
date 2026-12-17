@@ -57,6 +57,7 @@ exclude = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["openifs_bench: opt-in OpenIFS Fortran vs FullPos parity & speed benchmark gate"]
 
 [tool.mypy]
 python_version = "3.10"
