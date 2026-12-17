@@ -236,6 +236,7 @@ Every vertical kernel and streaming accumulator accepts `constants=` (accepting 
 - **Test command**: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest --noconftest -p no:cacheprovider -q tests/`
 - **Rust workspace tests**: `RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py`
 - **Public repo hygiene**: Never commit personal paths, local machine hostnames, internal study identifiers, or `.pyc` bytecode artifacts.
+- **OpenIFS Parity & Performance Gate (`perf-auditor`)**: Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/bench_openifs_parity.py --synthetic --check` (or `--smoke --no-fortran --check` for fast dispatch verification, and `--openifs-src <path>` when an OpenIFS Fortran checkout is available) as part of the standard `perf-auditor` audit gate to verify numerical parity (`rtol=1e-11, atol=1e-12` in `f64`), Rust vs Fortran speed ratio (`<= 1.25x`), single-timestep (`n_outer=1`) `1T -> NT` thread scaling, and `chunk_size="auto"` vs `chunk_size=None` overhead (`<= 1.35x`) with `ru_maxrss` tracking. Opt-in pytest integration is gated by `FULLPOS_RUN_OPENIFS_BENCH=1` (`pytest -m openifs_bench`).
 
 ---
 
