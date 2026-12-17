@@ -903,7 +903,12 @@ def _exceeds_active_mem_budget(
     ncol = max(1, per_level_bytes // 8)
     itemsize = max(1, per_level_bytes // ncol)
     n_fields = max(1, int(n_3d_fields)) + int(include_output_3d)
-    op = _build_vertical_cost_profile(name, ncol=ncol, n_fields=n_fields)
+    op = _build_vertical_cost_profile(
+        name,
+        ncol=ncol,
+        n_fields=n_fields,
+        optimal_max_batch=max(64, int(nlev)),
+    )
     k = resolve_slab_chunk_size(
         nlev,
         ncol,

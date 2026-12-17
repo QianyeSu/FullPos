@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -178,7 +178,7 @@ def build_vertical_operator_profile(
         scratch_bytes_per_unit=scratch_bytes_per_unit,
         output_state_bytes=output_state_bytes,
         optimal_min_batch=16,
-        optimal_max_batch=64,
+        optimal_max_batch=max(64, eff_nlev),
         batch_axis_kind="level",
     )
 
@@ -239,17 +239,6 @@ def resolve_column_slab_size(
     eff_fields = max(1, int(n_fields))
     eff_budget = budget if budget is not None else get_active_resource_budget()
     explicit_policy = coerce_planner_policy(policy)
-    base_policy = (
-        explicit_policy
-        or (eff_budget.policy if eff_budget is not None else None)
-        or _DEFAULT_PLANNER_POLICY
-    )
-    eff_policy: PlannerPolicy = base_policy
-    if (
-        (eff_budget is None or eff_budget.slab_max_levels is None)
-        and base_policy.slab_max_levels == _DEFAULT_PLANNER_POLICY.slab_max_levels
-    ):
-        eff_policy = replace(base_policy, slab_min_levels=1, slab_max_levels=max(64, eff_ncol))
 
     op = OperatorCostProfile(
         name=name,
@@ -257,7 +246,7 @@ def resolve_column_slab_size(
         scratch_bytes_per_unit=max(0, int(scratch_per_col_bytes)),
         output_state_bytes=max(0, int(output_state_bytes)),
         optimal_min_batch=1,
-        optimal_max_batch=eff_ncol,
+        optimal_max_batch=max(64, eff_ncol),
         batch_axis_kind="point",
     )
     return int(
@@ -268,7 +257,7 @@ def resolve_column_slab_size(
             n_active_fields=eff_fields,
             chunk_size=chunk_size,
             budget=eff_budget,
-            policy=eff_policy,
+            policy=explicit_policy,
             operator=op,
         )
     )
@@ -493,7 +482,8 @@ def resolve_interp_streaming_plan(
             if est["peak_bytes"] > threshold:
                 should_stream = True
 
-    if lead_chunks is None:
+    if lead_chunks is None and auto_stream is not False:
+        eff_bk0 = None if (auto_stream is None and not should_stream and planned_k >= nlev) else bk0
         lead_chunks = resolve_leading_slab_chunks(
             obj,
             exclude_dims=(vdim,),
@@ -501,7 +491,7 @@ def resolve_interp_streaming_plan(
             nout=nout,
             n_fields=n_fields,
             itemsize=itemsize,
-            bk0=bk0,
+            bk0=eff_bk0,
             vertical_streaming_supported=allow_vertical_stream,
         )
 

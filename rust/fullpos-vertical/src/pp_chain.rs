@@ -2785,14 +2785,6 @@ enum PpTargetKind<'a> {
 
 impl<'a> PpTargetKind<'a> {
     #[inline]
-    fn max_chunk_cols(self) -> usize {
-        match self {
-            Self::Hybrid { .. } => 512,
-            _ => 1024,
-        }
-    }
-
-    #[inline]
     fn precomputed_lnp(self) -> Option<&'a [f64]> {
         match self {
             Self::Uniform { lnp, .. } => Some(lnp),
@@ -2974,6 +2966,17 @@ fn run_pp_scalar_chunk(
     Ok(())
 }
 
+#[inline]
+fn pp_chunk_cols(ncol: usize, nlev: usize, nout: usize, par: bool) -> usize {
+    if !par {
+        return ncol.max(1);
+    }
+    let nthreads = fullpos_core::active_rayon_threads().max(1);
+    let max_cols = 4096_usize;
+    let min_cols = (PAR_WORK_THRESHOLD / nlev.max(nout).max(1)).clamp(256, max_cols);
+    (ncol / (nthreads * 4)).clamp(min_cols, max_cols)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn run_pp_tiled_scalar(
@@ -2990,7 +2993,7 @@ fn run_pp_tiled_scalar(
     let prefix = HybridTopPrefix::build_pp(ak, bk);
     let mut out = FloatOutBuf::zeros(ncol * nout, values.is_f32());
     let par = should_parallelize(ncol * nlev.max(nout));
-    let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, target.max_chunk_cols());
+    let cols_per_chunk = pp_chunk_cols(ncol, nlev, nout, par);
     out.for_each_chunk_mut(cols_per_chunk * nout, par, |chunk_idx, chunk| {
         run_pp_scalar_chunk(
             values,
@@ -3107,7 +3110,7 @@ fn run_pp_tiled_uv(
     let mut u_out = FloatOutBuf::zeros(ncol * nout, u.is_f32());
     let mut v_out = FloatOutBuf::zeros(ncol * nout, v.is_f32());
     let par = should_parallelize(ncol * nlev.max(nout));
-    let cols_per_chunk = (PAR_WORK_THRESHOLD / nlev.max(nout)).clamp(64, target.max_chunk_cols());
+    let cols_per_chunk = pp_chunk_cols(ncol, nlev, nout, par);
     FloatOutBuf::for_each_pair_chunk_mut(
         &mut u_out,
         &mut v_out,
@@ -5370,5 +5373,20 @@ mod tier1_parity_tests {
 
         let out_t_old = ppt_old(&state, &nan_brackets, &const_vals[..nlev], &[f64::NAN]).unwrap();
         assert!(out_t_old[0].is_nan());
+    }
+
+    #[test]
+    fn test_pp_chunk_cols_small_nlev_no_panic() {
+        let ncol = 16_384_usize;
+        let nlev = 2_usize;
+        let nout = 1_usize;
+        let ak = [0.0, 10_000.0, 0.0];
+        let bk = [0.0, 0.2, 1.0];
+        let ps = vec![101_325.0_f64; ncol];
+        let values = vec![260.0_f64; ncol * nlev];
+        let levels = [50_000.0_f64];
+        let out = pressure_ppt(&values, ncol, nlev, &ak, &bk, &ps, &levels).unwrap();
+        assert_eq!(out.len(), ncol * nout);
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }
