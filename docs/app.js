@@ -33,9 +33,9 @@
       'nav.getit': 'GET IT',
       'nav.atlas': 'ATLAS',
       'eye.fullpos': '01 / FULLPOS',
-      'eye.fullposMeta': 'PURE RUST · OPENIFS CY49R1 / CY50R1 · V0.6.0',
+      'eye.fullposMeta': 'PURE RUST · OPENIFS CY49R1 / CY50R1 · V0.6.1',
       'hero.title': 'Atmospheric post-processing, <span class="accent">compiled to Rust.</span>',
-      'hero.sub': 'Standalone OpenIFS CY49R1/CY50R1 FULLPOS, ecTrans spectral transforms, atmospheric physics (17 modules), and MIR horizontal/conservative remapping in one &le; 8.5 MiB Python wheel (8.48 MiB Linux x86_64 cp312). Transform T<sub>L</sub> spherical harmonics, terrain-following η model columns, regular Gaussian, and nested HEALPix grids into pressure/isentropic/PV fields at up to 95.7× speedups and −94.8% peak memory—with zero Fortran, C, FIAT, OpenBLAS, or MPI installs.',
+      'hero.sub': 'Standalone OpenIFS CY49R1/CY50R1 FULLPOS, ecTrans spectral transforms, atmospheric physics (17 modules), and MIR horizontal/conservative remapping in one &le; 9.0 MiB Python wheel (8.56 MiB Linux x86_64 cp312). Transform T<sub>L</sub> spherical harmonics, terrain-following η model columns, regular Gaussian, and nested HEALPix grids into pressure/isentropic/PV fields at up to 95.7× speedups and −94.8% peak memory—with zero Fortran, C, FIAT, OpenBLAS, or MPI installs.',
       'hero.ctaInstall': 'PIP INSTALL FULLPOS',
       'hero.ctaAtlas': 'ARCHITECTURE ATLAS ↗',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
@@ -48,7 +48,7 @@
       'hl.title': 'Model physics, <span class="accent">zero C glue.</span>',
       'hl.lead': 'Five pure-Rust crates engineered to replace gfortran/ecTrans/FIAT chains with deterministic speed.',
       'hl.c1Title': 'Standalone Binary Wheel',
-      'hl.c1Desc': 'Single &le; 8.5 MiB extension (fullpos._fullpos_rs; 8.48 MiB Linux x86_64 cp312) across 30 wheels (Linux x86_64/aarch64, macOS arm64/x86_64, Windows) with zero Fortran, C, OpenBLAS, or MPI runtime dependencies.',
+      'hl.c1Desc': 'Single &le; 9.0 MiB extension (fullpos._fullpos_rs; 8.56 MiB Linux x86_64 cp312) across 30 wheels (Linux x86_64/aarch64, macOS arm64/x86_64, Windows) with zero Fortran, C, OpenBLAS, or MPI runtime dependencies.',
       'hl.c2Title': 'Spectral T<sub>L</sub> &amp; HEALPix SH',
       'hl.c2Desc': 'faer DGEMM Legendre quadrature + realfft transforms up to explicit ntrunc (T639 on F480), Helmholtz decomposition, Cesaro/KE spectra, HEALPix SH, LAM Boyd E-zone, and Schmidt stretched transforms.',
       'hl.c3Title': 'MIR Horizontal &amp; Conservative',
@@ -123,9 +123,9 @@
       'foot.val': 'VALIDATION',
       'foot.issues': 'ISSUES',
       'tutpage.eye': '01 / TUTORIALS &amp; GALLERY',
-      'tutpage.eyeMeta': '14 EXECUTED NOTEBOOKS · ERA5 O320 · ORAS5 · V0.6.0',
+      'tutpage.eyeMeta': '14 EXECUTED NOTEBOOKS · ERA5 O320 · ORAS5 · V0.6.1',
       'tutpage.title': 'Applied <span class="accent">post-processing workflows.</span>',
-      'tutpage.lead': 'Fourteen focused click-to-explore Jupyter tutorials covering FullPos core grids, spectral, vertical, ocean &amp; Zarr streaming workflows (v0.6.0) on real ERA5 137L and ORAS5 ocean fields.'
+      'tutpage.lead': 'Fourteen focused click-to-explore Jupyter tutorials covering FullPos core grids, spectral, vertical, ocean &amp; Zarr streaming workflows (v0.6.1) on real ERA5 137L and ORAS5 ocean fields.'
     },
     zh: {
       'nav.fullpos': 'FULLPOS',
@@ -137,9 +137,9 @@
       'nav.getit': '快速安装',
       'nav.atlas': '架构图谱',
       'eye.fullpos': '01 / FULLPOS',
-      'eye.fullposMeta': '纯 RUST 内核 · OPENIFS CY49R1 / CY50R1 · V0.6.0',
+      'eye.fullposMeta': '纯 RUST 内核 · OPENIFS CY49R1 / CY50R1 · V0.6.1',
       'hero.title': '大气模式后处理，<span class="accent">纯 Rust 原生加速</span>。',
-      'hero.sub': '将完整的 ECMWF OpenIFS CY49R1/CY50R1 FULLPOS、ecTrans 球谐谱变换、17 个大气物理子模块与 MIR 水平/守恒重网格封装为单个 &le; 8.5 MiB Python 轮子（Linux x86_64 cp312 实测 8.48 MiB）。支持 T<sub>L</sub> 球谐谱空间、地形追随 η 垂直坐标、高斯网格与嵌套 HEALPix，最高提速 95.7× 并降低 94.8% 峰值内存，零 Fortran / C / FIAT / OpenBLAS / MPI 依赖。',
+      'hero.sub': '将完整的 ECMWF OpenIFS CY49R1/CY50R1 FULLPOS、ecTrans 球谐谱变换、17 个大气物理子模块与 MIR 水平/守恒重网格封装为单个 &le; 9.0 MiB Python 轮子（Linux x86_64 cp312 实测 8.56 MiB）。支持 T<sub>L</sub> 球谐谱空间、地形追随 η 垂直坐标、高斯网格与嵌套 HEALPix，最高提速 95.7× 并降低 94.8% 峰值内存，零 Fortran / C / FIAT / OpenBLAS / MPI 依赖。',
       'hero.ctaInstall': 'PIP INSTALL FULLPOS',
       'hero.ctaAtlas': '交互架构图谱 ↗',
       'hero.ctaGithub': '访问 GITHUB ↗',
@@ -152,7 +152,7 @@
       'hl.title': '模式物理内核，<span class="accent">告别 C 胶水。</span>',
       'hl.lead': '五大纯 Rust Crate 协同替代传统 gfortran / ecTrans / FIAT 工具链，兼顾决定性精度与极低内存。',
       'hl.c1Title': '独立自包含二进制轮子',
-      'hl.c1Desc': '全跨平台 30 个预编译轮子（Linux x86_64/aarch64、macOS arm64/x86_64、Windows）内仅含单个 &le; 8.5 MiB 扩展模块 fullpos._fullpos_rs（Linux x86_64 cp312 为 8.48 MiB），彻底零 Fortran/C/MPI 运行时依赖。',
+      'hl.c1Desc': '全跨平台 30 个预编译轮子（Linux x86_64/aarch64、macOS arm64/x86_64、Windows）内仅含单个 &le; 9.0 MiB 扩展模块 fullpos._fullpos_rs（Linux x86_64 cp312 为 8.56 MiB），彻底零 Fortran/C/MPI 运行时依赖。',
       'hl.c2Title': '球谐谱 T<sub>L</sub> 与 HEALPix 变换',
       'hl.c2Desc': '基于 faer DGEMM 勒让德正交与 realfft 的全谱变换（支持显式高截断如 F480 上 T639）、Helmholtz 分解、Cesaro/动能谱、HEALPix 谱变换、LAM Boyd E 区及 Schmidt 拉伸变换。',
       'hl.c3Title': 'MIR 水平插值与守恒重网格',
@@ -227,9 +227,9 @@
       'foot.val': '验证报告',
       'foot.issues': '问题反馈',
       'tutpage.eye': '01 / 教程与绘图图库',
-      'tutpage.eyeMeta': '14 篇实测 NOTEBOOK · ERA5 O320 · ORAS5 · V0.6.0',
+      'tutpage.eyeMeta': '14 篇实测 NOTEBOOK · ERA5 O320 · ORAS5 · V0.6.1',
       'tutpage.title': '实战 <span class="accent">大气与海洋后处理工作流。</span>',
-      'tutpage.lead': '基于真实 ERA5 137 层与 ORAS5 海洋资料，覆盖 FullPos 核心网格、谱变换、垂直插值、海洋与 Zarr 流式工作流（v0.6.0）的 14 篇专题交互教程。'
+      'tutpage.lead': '基于真实 ERA5 137 层与 ORAS5 海洋资料，覆盖 FullPos 核心网格、谱变换、垂直插值、海洋与 Zarr 流式工作流（v0.6.1）的 14 篇专题交互教程。'
     }
   };
 
@@ -474,7 +474,7 @@
     var isDark = state.theme === 'dark';
     var heroBanner = document.getElementById('hero-banner');
     if (heroBanner) {
-      heroBanner.src = (isDark ? 'assets/fullpos-banner-dark.svg' : 'assets/fullpos-banner.svg') + '?v=0.6.0';
+      heroBanner.src = (isDark ? 'assets/fullpos-banner-dark.svg' : 'assets/fullpos-banner.svg') + '?v=0.6.1';
     }
     var capPlate = document.getElementById('cap-plate');
     if (capPlate) {

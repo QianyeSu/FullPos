@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-17
+
+### Fixed
+- **Streaming & monolithic parity across vertical, weather, thermodynamics, ocean, and physics (`#352`–`#360`, PR `#362`)**: resolved cross-path divergences and sentinel/NaN edge cases across `fullpos-vertical`, `fullpos-physics`, `fullpos.ocean`, and Python streaming accumulators, with explicit boundary behavior alignments:
+  - Monolithic `diagnose_precipitation_type` now raises `ValueError` on reversed `(ak, bk)` arrays (aligned with the top-down OpenIFS convention and streaming).
+  - Explicit `auto_stream=True` on NumPy `vertical_velocity` falls back cleanly to monolithic when single-pass accumulation cannot reproduce the full result (such as `output="sigma_dot"` without `dlnps_dt` or descending 1D pressures).
+  - `diagnose_refractivity_ducting(return_refractivity=True, auto_stream=True)` raises `ValueError` instead of silently omitting full refractivity outputs.
+  - `ocean_vertical_interpolate(target="isopycnal")` uniformly ignores `bathymetry` across both monolithic and streaming paths.
+
+### Changed & Performance
+- **L2-tiled Rayon horizontal column parallelism, fused continuity & native `f32` hot paths (`#361`, `#364`–`#366`, PRs `#363` & `#367`)**:
+  - Replaced outer-dimension-only parallelism (`n_outer == 1` stalls on single-timestep 3D fields), added direct parallel tile writes (`collect_strided_out_tiles_mut`), fused `u * grad(ln ps)` inside `vertical_velocity` (`GPCTY`), parallelized `gpmasscor`, tiled `eqsam4clim` level-outer loops and `sim_ref_max`, and enabled native `f32` dispatch across `vertical_velocity`, `column_cumsum`, `mass_streamfunction`, `cloud_optics_mcica`, `turbulence_edr`, masked `nabla`, `caas_filter`, `diagnostics.py`, and slabbed `ocean.py` edge construction.
+  - Measured multi-threaded F320 (`137 x 640 x 1280` `f32`) improvements: `vertical_velocity` (`sigma_dot`) up to **28×** faster than `0.6.0` (**1.45×** faster than compiled OpenIFS `GPCTY` Fortran at 52 threads), pressure-level `vertical_velocity` (`omega`) **48.8×**, `column_cumsum` **18.9×**, `mass_streamfunction` **17.1×**, `upper_level_edr` **11.3×** (`-7.28 GiB` RSS delta), `ac_cloud_model` **5.63×** (`-13.27 GiB` RSS delta), `caas_filter` **4.24×** (`-2.23 GiB` RSS delta), and `gpmasscor` **3.38×**.
+  - Maintained the standalone Linux `x86_64` `cp312` `--release` wheel at **`8.56 MiB`** (`8,976,561` bytes, within the updated `<= 9.0 MiB` CI ceiling) with zero external Fortran/BLAS linkage.
+
+### Testing
+- **Full workspace & Golden Reference verification**: **`586/586`** Pure-Rust workspace tests (`0 failed`), **`2,877 passed, 15 skipped, 0 failed`** Python tests (including compiled OpenIFS CY49R1/CY50R1 Golden Reference parity suites and real 137-level ERA5 parity verification).
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

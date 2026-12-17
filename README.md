@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>Standalone Pure-Rust ECMWF OpenIFS CY49R1 / CY50R1 <code>FULLPOS</code>, <code>ecTrans</code> &amp; <code>MIR</code> engine for Python.</strong><br />
-  <sub>Spectral spherical harmonics (<code>T<sub>L</sub></code>), terrain-following <code>η</code> vertical post-processing, CY49R1/CY50R1 atmospheric physics, regular Gaussian &amp; nested HEALPix grids in a single &le; 8.5 MiB extension (<code>8.48 MiB</code> Linux <code>x86_64</code> <code>cp312</code>, <code>fullpos._fullpos_rs</code>) — zero Fortran, C, FIAT, <code>ecTrans</code>, OpenBLAS, or MPI runtime dependencies.</sub>
+  <sub>Spectral spherical harmonics (<code>T<sub>L</sub></code>), terrain-following <code>η</code> vertical post-processing, CY49R1/CY50R1 atmospheric physics, regular Gaussian &amp; nested HEALPix grids in a single &le; 9.0 MiB extension (<code>8.56 MiB</code> Linux <code>x86_64</code> <code>cp312</code>, <code>fullpos._fullpos_rs</code>) — zero Fortran, C, FIAT, <code>ecTrans</code>, OpenBLAS, or MPI runtime dependencies.</sub>
 </p>
 
 <p align="center">
@@ -49,7 +49,7 @@
 <a id="why-fullpos"></a>
 ## Why FullPos
 
-- **Standalone Binary Wheel (&le; 8.5 MiB CI Ceiling)**: Prebuilt **30** binary wheels for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` &amp; `aarch64`, `glibc >= 2.17`, `8.48 MiB` `cp312` `x86_64` `--release`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x86_64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI runtime dependencies.
+- **Standalone Binary Wheel (&le; 9.0 MiB CI Ceiling)**: Prebuilt **30** binary wheels for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` &amp; `aarch64`, `glibc >= 2.17`, `8.56 MiB` `cp312` `x86_64` `--release`), macOS 11+ (`arm64` &amp; `x86_64`), and Windows (`x86_64`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI runtime dependencies.
 - **Authentic OpenIFS CY49R1 / CY50R1 Numerics**: Direct Pure-Rust port verified across **579** Rust workspace release tests, **188** compiled CY49R1/CY50R1 Golden Reference parity tests across **16** suites (**21** version-pinned JSON fixtures, **1,994** Python tests passed, `0` failed), resolving 5 legacy C/Fortran wrapper bugs (`RA = 6,371,229 m`, `RKAPPA = 2/7`, `APACHE` moist `GPRCP`, `SLEXTPOL` North Pole clamping, zero-initialized masked columns).
 - **Up to 95.7× Faster &amp; −94.8% Peak Memory**: Zero-copy NumPy borrowing, GIL release (`detach_scoped` + `scoped_threads`), adaptive `rayon` multithreading, `faer` DGEMM Legendre transforms, `realfft` per-ring FFTs, rolling L2 zonal caches, and cache-resident column tiling.
 - **Unified Grid, Physics &amp; Dynamics Ecosystem**: Spectral spherical harmonics (up to explicit transform limit `T_L` + Schmidt stretched / LAM E-zone), `GPMASSCOR` &amp; global spherical Poisson/flux-divergence, CY49R1 `arpifs/adiab` hybrid dynamics (`GPGRXYB`/`GPGRGEO`/`GPGRP`/`GPCTY`/`GPPWC`/`GPTCO3`), CY50R1 VFE (`VERDERFE`/`VERINTS`) &amp; `LAQMLIMITER`/`TROPLEV`, all **17** `fullpos.physics` CY49R1/CY50R1 modules (incl. `RADVIS` visibility, 4-layer marine sea-fog, `ACRANEB`/`McICA`, `EQSAM4clim`, and Ko &amp; Bechtold 2024 `DIAG_TURB`/`SUEDRD` EDR), Gaussian (`F`/`N`/`O`) &amp; nested **HEALPix** (`quadtree` + SH), ORCA / Cubed-Sphere / LAEA / geostationary projections, xarray `.fp` accessor, Zarr v3 / Icechunk `O(1)` streaming, and companion [`gribx>=0.5.0`](https://github.com/skyborn-org/gribx) I/O.
