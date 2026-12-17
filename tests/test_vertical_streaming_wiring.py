@@ -711,3 +711,19 @@ def test_native_diagnostics_pv_msl_rh_slabbed_parity() -> None:
         rh_b = fp.diagnose_relative_humidity(ds["t"], ds["q"], surface_pressure=sp, hybrid_coefficients=(ak, bk))
     np.testing.assert_allclose(rh_v.values, rh_ref.values, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(rh_b.values, rh_ref.values, rtol=1e-12, atol=1e-12)
+
+
+def test_resolve_interp_streaming_plan_auto_stream_false_never_chunks_vertically() -> None:
+    da = xr.DataArray(
+        np.zeros((2, 16, 8, 16), dtype=np.float64),
+        dims=("time", "hybrid", "latitude", "longitude"),
+    )
+    for chunks in (None, {"hybrid": 4}):
+        with resource_budget(max_mem="32KiB"):
+            plan = sd.resolve_interp_streaming_plan(da, vdim="hybrid", chunks=chunks, auto_stream=False, nout=4)
+        assert plan.should_stream is False
+        assert plan.v_chunk_levels is None
+        np.testing.assert_array_equal(
+            [plan.should_stream, plan.v_chunk_levels is None],
+            [False, True],
+        )

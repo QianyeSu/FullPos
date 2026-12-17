@@ -315,8 +315,9 @@ def _slice_3d_block(
         return _extract_eager_array(sub)
     raw = _extract_eager_array(item)
     if selection and dims:
+        np_vdim = vdim if vdim is not None else (str(dims[v_axis]) if v_axis < len(dims) else None)
         idx = tuple(
-            k_slice if (k_slice is not None and str(d) == vdim) else selection.get(str(d), slice(None))
+            k_slice if (k_slice is not None and str(d) == np_vdim) else selection.get(str(d), slice(None))
             for d in dims
         )
         return raw[idx]
@@ -612,15 +613,16 @@ def _run_3d_column_op(
     selections: list[dict[str, slice]] = [{}]
     if is_da and vdim is not None:
         _, explicit_lead = parse_chunks_arg(chunks, vdim)
-        lead_chunks = resolve_leading_slab_chunks(
-            primary,
-            exclude_dims=(vdim,),
-            vdim=vdim,
-            n_fields=n_fields,
-            itemsize=work_dtype.itemsize,
-            vertical_streaming_supported=False,
-            explicit_chunks=explicit_lead,
-        )
+        with resource_budget(budget) if budget is not None else nullcontext():
+            lead_chunks = resolve_leading_slab_chunks(
+                primary,
+                exclude_dims=(vdim,),
+                vdim=vdim,
+                n_fields=n_fields,
+                itemsize=work_dtype.itemsize,
+                vertical_streaming_supported=False,
+                explicit_chunks=explicit_lead,
+            )
         selections = list(leading_chunk_selections(primary, vertical_dim=vdim, chunks=lead_chunks))
 
     def _run_block(sel: dict[str, slice]) -> tuple[tuple[int, ...], Any]:
@@ -1267,7 +1269,14 @@ def diagnose_refractivity_ducting(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
 ) -> dict[str, Any]:
-    """Diagnose CY49R1 ``DUCTDIA`` atmospheric refractivity and radar ducting."""
+    """Diagnose CY49R1 ``DUCTDIA`` atmospheric refractivity and radar ducting.
+
+    Raises
+    ------
+    ValueError
+        If ``return_refractivity=True`` and ``auto_stream=True``: the 3D refractivity
+        output is not vertically streamable (use ``auto_stream=None`` or ``False``).
+    """
     eff_refr = bool(return_refractivity)
     resolved_constants = coerce_constants(constants)
     resolved_pbl = coerce_pbl_constants(pbl_constants)
@@ -1300,6 +1309,12 @@ def diagnose_refractivity_ducting(
             budget=budget,
         )
 
+    if auto_stream is True:
+        raise ValueError(
+            "auto_stream=True is not supported with return_refractivity=True "
+            "(the 3D refractivity output is not vertically streamable); "
+            "use auto_stream=None or False"
+        )
     return _run_3d_column_op(
         t,
         extra_3d=[("q", q), ("p", p), ("geom", geom)],

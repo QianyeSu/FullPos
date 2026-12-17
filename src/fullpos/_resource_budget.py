@@ -1357,7 +1357,11 @@ def resolve_slab_chunk_size(
 
     raw_k = eff_target // bytes_per_level
     k_pow2 = _floor_pow2(raw_k)
-    clamped = min(eff_max_levels, max(eff_min_levels, k_pow2))
+    floor_levels = eff_min_levels
+    if per_worker_budget is not None:
+        k_budget = int(per_worker_budget * eff_budget_fraction) // bytes_per_level
+        floor_levels = min(floor_levels, max(1, k_budget))
+    clamped = min(eff_max_levels, max(floor_levels, k_pow2))
     return max(1, min(eff_nlev, clamped))
 
 

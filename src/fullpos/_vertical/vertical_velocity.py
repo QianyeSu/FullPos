@@ -22,6 +22,7 @@ from ..metadata import append_history, infer_source_grid
 from ..operators import _grid_horiz_shape, nabla_divergence, nabla_gradient
 from ..spectral import spectral_synthesis, spectral_vordiv
 from ._common import normalize_surface_pressure_to_pa, pressure_to_pa_obj
+from ._level_order import pressure_levels_reversed
 from .column_cumsum import _build_cumsum_da_coords, _iter_nd_non_vertical_slices
 from .column_integral import (
     _align_matching_da,
@@ -320,6 +321,28 @@ def _compute_u_grad_lnps(
     return u_grad, (gx, gy)
 
 
+def _single_pass_stream_supported(
+    *,
+    output: str,
+    dlnps_dt: Any,
+    p_1d: Any,
+) -> bool:
+    """Whether the top-down single-pass accumulator can reproduce the monolithic result.
+
+    The accumulator emits slabs from the model top downwards, which needs
+    ``dlnps_dt`` up front for ``sigma_dot`` and ascending 1-D pressure
+    coordinates. Other inputs are routed to the column-wise monolithic kernel
+    (NumPy: whole array; xarray: bounded leading-dimension chunks), so an explicit
+    ``auto_stream=True`` is honoured only when the accumulator can reproduce it.
+    """
+    if output == "sigma_dot" and dlnps_dt is None:
+        return False
+    if p_1d is not None:
+        if pressure_levels_reversed(p_1d):
+            return False
+    return True
+
+
 def _flatten_surface_dlnps_dt(
     val: Any,
     other_shape: tuple[int, ...],
@@ -522,7 +545,15 @@ def _vertical_velocity_impl(
                 include_output_3d=True,
             )
         )
-        can_stream = should_stream and (coord_mode == "hybrid" or p_1d)
+        can_stream = (
+            should_stream
+            and (coord_mode == "hybrid" or p_1d)
+            and _single_pass_stream_supported(
+                output=eff_out,
+                dlnps_dt=dlnps_dt,
+                p_1d=None if coord_mode == "hybrid" else p_obj,
+            )
+        )
         if should_stream and not can_stream and lead_chunks is None:
             lead_chunks = _auto_lead_chunks_for_budget(
                 ref_da,
@@ -941,6 +972,12 @@ def _stream_vertical_velocity(
     q_arr = _validate_opt_nd(specific_humidity, "specific_humidity")
 
     if not p_is_nd:
+        if not _single_pass_stream_supported(
+            output=output,
+            dlnps_dt=dlnps_dt,
+            p_1d=None if hybrid_coefficients is not None else p_raw,
+        ):
+            return None
         need_uv_grad = (
             div is not None
             and hybrid_coefficients is not None

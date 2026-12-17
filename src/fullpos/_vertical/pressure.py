@@ -248,6 +248,7 @@ def interpolate_to_pressure(
                 use_ctstar=use_ctstar,
                 require_all_core=can_apache,
                 constants=tc,
+                auto_stream=auto_stream,
             )
 
         def _derive_geopotential(name: str, _cache: TargetPressureCache) -> xr.DataArray:
@@ -406,6 +407,7 @@ def _interpolate_pressure_coupled(
     use_ctstar: bool | None = None,
     require_all_core: bool = True,
     constants=None,
+    auto_stream: bool | None = None,
 ) -> dict[str, xr.DataArray]:
     """Run native FULLPOS APACHE pressure interpolation for core fields and passive tracers."""
     _vertical_native = _get_vertical_native()
@@ -466,11 +468,16 @@ def _interpolate_pressure_coupled(
     )
 
     _, lead_chunks = parse_chunks_arg(chunks, hybrid_dim)
-    effective_chunks = _auto_chunks_for_pressure(
-        t,
-        hybrid_dim=hybrid_dim,
-        chunks=lead_chunks,
-        bk0=float(request.bk[0]),
+    # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
+    effective_chunks = (
+        lead_chunks
+        if auto_stream is False
+        else _auto_chunks_for_pressure(
+            t,
+            hybrid_dim=hybrid_dim,
+            chunks=lead_chunks,
+            bk0=float(request.bk[0]),
+        )
     )
     selections = list(
         _leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks)

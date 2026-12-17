@@ -206,6 +206,7 @@ def interpolate_to_model_levels(
                 target_orography=oro2_da,
                 pdpblc=float(pdpblc),
                 constants=tc,
+                auto_stream=auto_stream,
             )
 
         def _derive_geopotential(name: str, cache: TargetPressureCache) -> xr.DataArray:
@@ -458,6 +459,7 @@ def _interpolate_model_levels_apache(
     target_orography: xr.DataArray | None,
     pdpblc: float,
     constants=None,
+    auto_stream: bool | None = None,
 ) -> dict[str, xr.DataArray]:
     """Run coupled APACHE (PORO1 != PORO2, LESCALE) directly onto target hybrid levels."""
     xr_mod = import_xarray()
@@ -495,15 +497,20 @@ def _interpolate_model_levels_apache(
     out_names = [t_n] + ([u_n, v_n] if has_uv and u_n is not None and v_n is not None else []) + ([q_n] if has_q and q_n is not None else []) + tracer_names
     work_dtype = _detect_apache_work_dtype(obj, out_names)
     _, lead_chunks = parse_chunks_arg(chunks, hybrid_dim)
-    eff_chunks = resolve_leading_slab_chunks(
-        t,
-        exclude_dims=(hybrid_dim,),
-        vdim=hybrid_dim,
-        nout=nout,
-        n_fields=len(out_names),
-        itemsize=work_dtype.itemsize,
-        vertical_streaming_supported=False,
-        explicit_chunks=lead_chunks,
+    # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
+    eff_chunks = (
+        lead_chunks
+        if (auto_stream is False)
+        else resolve_leading_slab_chunks(
+            t,
+            exclude_dims=(hybrid_dim,),
+            vdim=hybrid_dim,
+            nout=nout,
+            n_fields=len(out_names),
+            itemsize=work_dtype.itemsize,
+            vertical_streaming_supported=False,
+            explicit_chunks=lead_chunks,
+        )
     )
     selections = list(leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=eff_chunks))
     single_chunk = len(selections) == 1

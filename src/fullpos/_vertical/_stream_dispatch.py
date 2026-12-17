@@ -465,7 +465,9 @@ def resolve_interp_streaming_plan(
         storage_chunk_levels=storage_chunk_levels,
     )
 
-    if not allow_vertical_stream or auto_stream is False or nlev <= 1:
+    if not allow_vertical_stream or auto_stream is False or nlev <= 1 or ncol == 0:
+        # ``ncol == 0`` always takes the monolithic path so empty input is handled identically
+        # for every ``auto_stream`` mode.
         should_stream = False
     elif auto_stream is True:
         should_stream = True
@@ -503,8 +505,8 @@ def resolve_interp_streaming_plan(
             vertical_streaming_supported=allow_vertical_stream,
         )
 
-    eff_v_chunk = v_chunk_explicit
-    if eff_v_chunk is None:
+    eff_v_chunk = v_chunk_explicit if should_stream else None
+    if should_stream and eff_v_chunk is None:
         if has_lazy_v and storage_chunk_levels is not None and storage_chunk_levels < nlev:
             eff_v_chunk = min(planned_k, storage_chunk_levels)
         elif planned_k < nlev:
@@ -615,6 +617,9 @@ def _stream_interp_block(
         # Match compute_pp_pressures_col's PP_PRESSURE_FLOOR (0.1 Pa) at top half-level.
         ak_eff = np.asarray(ak, dtype=np.float64).copy()
         ak_eff[0] = 0.1
+        if ak.size > 1 and float(bk[1]) == 0.0 and 0.0 < float(ak[1]) <= ak_eff[0]:
+            # Keep the half-level pressures strictly increasing.
+            ak_eff[0] = 0.5 * float(ak[1])
 
     acc = StreamingVerticalInterpAccumulator.hybrid(
         mode,

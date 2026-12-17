@@ -29,8 +29,9 @@ use crate::stream_state::{
 use crate::weather::{
     cloud_threshold_hits, effective_ptype_temp, freezing_crossing_accept,
     interpolate_freezing_bracket, is_freezing_surface_zero, is_subfreezing_surface_fallback,
-    validate_wind_gust_params, CloudBaseResult, FreezingCrossingMode, FreezingLevelResult,
-    PtypeStepState, PtypeThresholds, SubfreezingMode, PTYPE_FLAG_INIT, PTYPE_FLAG_RESOLVED,
+    validate_ascending_half_pressure_range, validate_wind_gust_params, CloudBaseResult,
+    FreezingCrossingMode, FreezingLevelResult, PtypeStepState, PtypeThresholds, SubfreezingMode,
+    PTYPE_FLAG_INIT, PTYPE_FLAG_RESOLVED,
 };
 
 #[inline]
@@ -1659,23 +1660,7 @@ fn validate_ascending_hybrid_half_pressures(ak: &[f64], bk: &[f64], ps: &[f64]) 
     validate_hybrid_coeffs(ak, bk, nlev)?;
     let (ps_min, ps_max) = validate_surface_pressures(ps, ps.len())?;
     if !ps.is_empty() {
-        for p_s in [ps_min, ps_max] {
-            let mut prev = ak[0] + bk[0] * p_s;
-            if !prev.is_finite() || prev < 0.0 {
-                return Err(FullposError::InvalidArgument(
-                    "hybrid half-level pressures must be finite and non-negative".to_string(),
-                ));
-            }
-            for k in 1..=nlev {
-                let v = ak[k] + bk[k] * p_s;
-                if !v.is_finite() || v <= prev {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "hybrid half-level pressures must be strictly ascending (index {k}: {prev} -> {v})"
-                    )));
-                }
-                prev = v;
-            }
-        }
+        validate_ascending_half_pressure_range(ak, bk, ps_min, ps_max)?;
     }
     Ok(())
 }

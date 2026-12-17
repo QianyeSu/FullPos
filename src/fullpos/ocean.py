@@ -1605,6 +1605,27 @@ def _should_stream_isopycnal_direct(
     return eff_k < nlev
 
 
+def _canon_vertical_dim_entry(
+    entry: tuple[Any, tuple[str, ...]] | None,
+    base_dims: tuple[str, ...],
+    vdim: str | None,
+) -> tuple[Any, tuple[str, ...]] | None:
+    """Rename the single non-horizontal dim of a multi-D auxiliary to the data's vertical dim.
+
+    Auxiliary coordinates such as ``source_edges`` or ``target_depth`` may name their
+    vertical dimension differently from the primary field (e.g. ``depth_w`` vs ``deptht``).
+    """
+    if entry is None or vdim is None:
+        return entry
+    arr, dims = entry
+    if np.ndim(arr) <= 1 or len(dims) != np.ndim(arr) or vdim in dims:
+        return entry
+    extras = [d for d in dims if d not in base_dims]
+    if len(extras) != 1:
+        return entry
+    return arr, tuple(vdim if d == extras[0] else d for d in dims)
+
+
 def _extract_acc_slab(
     arr: np.ndarray,
     arr_dims: tuple[str, ...],
@@ -2050,14 +2071,30 @@ def _stream_ocean(
 
             t_slab = (
                 _extract_acc_slab(
-                    temp[0], temp[1], base_dims, vdim, k_start, k_stop, outer_shape, inner_shape
+                    temp[0],
+                    temp[1],
+                    base_dims,
+                    vdim,
+                    k_start,
+                    k_stop,
+                    outer_shape,
+                    inner_shape,
+                    broadcast_1d=True,
                 )
                 if temp is not None
                 else None
             )
             s_slab = (
                 _extract_acc_slab(
-                    sal[0], sal[1], base_dims, vdim, k_start, k_stop, outer_shape, inner_shape
+                    sal[0],
+                    sal[1],
+                    base_dims,
+                    vdim,
+                    k_start,
+                    k_stop,
+                    outer_shape,
+                    inner_shape,
+                    broadcast_1d=True,
                 )
                 if sal is not None
                 else None
@@ -2168,12 +2205,16 @@ def _ocean_stream_tile_step(
         v_work = v_arr.reshape((n_outer, cl_total, n_inner))
         v_1d_slice = None
 
-    def _norm_blk(blk: np.ndarray | None, extra: int = 0) -> np.ndarray | None:
+    def _norm_blk(
+        blk: np.ndarray | None, extra: int = 0, *, force_3d: bool = False
+    ) -> np.ndarray | None:
         if blk is None:
             return None
         b = np.asarray(blk)
-        if b.ndim == 1 and b.shape[0] == cl_total + extra:
+        if b.ndim == 1 and b.shape[0] == cl_total + extra and not force_3d:
             return b
+        if b.ndim == 1 and force_3d:
+            b = b.reshape((1, cl_total + extra, 1))
         return np.broadcast_to(b, (*outer_shape, cl_total + extra, *inner_shape)).reshape(
             (n_outer, cl_total + extra, n_inner)
         )
@@ -2182,8 +2223,8 @@ def _ocean_stream_tile_step(
         coord_blk,
         extra=1 if (cfg["method_kind"] == "conservative" and not cfg["src_th_edges"]) else 0,
     )
-    t_norm = _norm_blk(temp_blk)
-    s_norm = _norm_blk(sal_blk)
+    t_norm = _norm_blk(temp_blk, force_3d=True)
+    s_norm = _norm_blk(sal_blk, force_3d=True)
 
     step = max(1, int(sub_k))
     with scoped_threads(num_threads):
@@ -2785,6 +2826,21 @@ def _interpolate_chunked(
     num_threads: int | None = None,
 ) -> Any:
     """Dispatch vertical interpolation on NumPy, streaming accumulator, or lazy Dask."""
+    if target_kind == "isopycnal":
+        bathy = None
+    base_dims = v_dims
+    for _ref in (dens, temp, sal):
+        if _ref is not None and np.ndim(_ref[0]) > np.ndim(v_data):
+            base_dims = _ref[1]
+    src_z = _canon_vertical_dim_entry(src_z, base_dims, vdim)
+    dst_z = _canon_vertical_dim_entry(dst_z, base_dims, vdim)
+    src_e = _canon_vertical_dim_entry(src_e, base_dims, vdim)
+    dst_e = _canon_vertical_dim_entry(dst_e, base_dims, vdim)
+    src_th = _canon_vertical_dim_entry(src_th, base_dims, vdim)
+    dst_th = _canon_vertical_dim_entry(dst_th, base_dims, vdim)
+    dens = _canon_vertical_dim_entry(dens, base_dims, vdim)
+    temp = _canon_vertical_dim_entry(temp, base_dims, vdim)
+    sal = _canon_vertical_dim_entry(sal, base_dims, vdim)
     aux_entries: dict[str, tuple[Any, tuple[str, ...]] | None] = {
         "src_z": src_z,
         "dst_z": dst_z,
@@ -3179,7 +3235,8 @@ def ocean_vertical_interpolate(
         Whether auto-diagnosed density uses anomaly ``sigma = rho - 1000`` [kg m-3].
     bathymetry : array_like, xarray.DataArray, or str, optional
         Positive seafloor depth ``H`` [m] for strict seafloor masking and on-the-fly
-        ``target="sigma"`` coordinate construction.
+        ``target="sigma"`` coordinate construction. Applies to
+        ``target="depth"`` and ``target="sigma"``; ignored for ``target="isopycnal"``.
     ssh : array_like, xarray.DataArray, or str, optional
         Free-surface height ``zeta`` [m] for ``target="sigma"`` (default ``0``).
     cs : array_like, optional

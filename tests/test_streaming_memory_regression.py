@@ -92,7 +92,7 @@ def test_resolve_slab_chunk_size_scales_monotonically_with_budget() -> None:
         8,
         budget=ResourceBudget(max_mem="16 GiB", policy=bounded),
     )
-    assert 4 <= k_clamped_low <= k_clamped_high <= 16
+    assert 1 <= k_clamped_low <= k_clamped_high <= 16
 
 
 def test_plan_vertical_chunk_levels_shrinks_working_set_under_tight_budget() -> None:

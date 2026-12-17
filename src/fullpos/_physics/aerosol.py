@@ -593,15 +593,20 @@ def _run_aerosol_column_op(
         selections: list[dict[str, slice]] = [{}]
         if is_da and vdim is not None:
             _, explicit_lead = parse_chunks_arg(chunks, vdim)
-            lead_chunks = resolve_leading_slab_chunks(
-                primary,
-                exclude_dims=(vdim,),
-                vdim=vdim,
-                n_fields=n_fields,
-                itemsize=work_dtype.itemsize,
-                vertical_streaming_supported=False,
-                explicit_chunks=explicit_lead,
-            )
+            with (
+                resource_budget(budget, policy=eff_policy)
+                if (budget is not None or eff_policy is not None)
+                else nullcontext()
+            ):
+                lead_chunks = resolve_leading_slab_chunks(
+                    primary,
+                    exclude_dims=(vdim,),
+                    vdim=vdim,
+                    n_fields=n_fields,
+                    itemsize=work_dtype.itemsize,
+                    vertical_streaming_supported=False,
+                    explicit_chunks=explicit_lead,
+                )
             selections = list(
                 leading_chunk_selections(primary, vertical_dim=vdim, chunks=lead_chunks)
             )
