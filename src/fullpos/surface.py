@@ -1034,6 +1034,7 @@ def _run_dict_slabbed(
     chunk_size: int | Literal["auto"] | None,
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
 ) -> dict[str, np.ndarray]:
     eff_policy = coerce_planner_policy(policy)
 
@@ -1049,7 +1050,8 @@ def _run_dict_slabbed(
                 res.append(b[start:stop] if (start is not None and stop is not None) else b)
         return res
 
-    with scoped_threads(budget.num_threads if budget is not None else None):
+    eff_threads = num_threads if num_threads is not None else (budget.num_threads if budget is not None else None)
+    with scoped_threads(eff_threads):
         if len(lead_shape) >= 2 and lead_shape[0] > 1:
             n_units = int(lead_shape[0])
             cols = max(1, math.prod(lead_shape[1:]))
@@ -1991,6 +1993,7 @@ def diagnose_sim_ref_max(
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
 ):
     """Compute column-wise simulated maximum radar reflectivity below ``max_height_m`` AGL.
 
@@ -2046,6 +2049,7 @@ def diagnose_sim_ref_max(
             chunk_size=chunk_size,
             budget=budget,
             policy=policy,
+            num_threads=num_threads,
         )
 
     if geopotential is None:
@@ -2088,6 +2092,7 @@ def diagnose_sim_ref_max(
             chunk_size=chunk_size,
             budget=budget,
             policy=policy,
+            num_threads=num_threads,
         )
         xr = import_xarray()
         attrs = dict(reflectivity.attrs) if keep_attrs else {}
@@ -2190,51 +2195,55 @@ def diagnose_sim_ref_max(
         )
 
     eff_policy = coerce_planner_policy(policy)
-    with scoped_threads(budget.num_threads if budget is not None else None):
+    eff_threads = num_threads if num_threads is not None else (budget.num_threads if budget is not None else None)
+    with scoped_threads(eff_threads):
         if refl_raw.ndim >= 2:
             slab_ax = 0 if ax > 0 else 1
-            n_units = int(refl_raw.shape[slab_ax])
-            if n_units > 1:
-                cols_per_unit = max(1, math.prod(s for i, s in enumerate(refl_raw.shape) if i != slab_ax))
-                op = OperatorCostProfile(
-                    name="diagnose_sim_ref_max",
-                    fixed_table_bytes=0,
-                    scratch_bytes_per_unit=cols_per_unit * work_dtype.itemsize * 3,
-                    output_state_bytes=0,
-                    optimal_min_batch=8,
-                    optimal_max_batch=64,
-                    batch_axis_kind="level",
-                )
-                slab_k = resolve_slab_chunk_size(
-                    n_units,
-                    cols_per_unit,
-                    work_dtype.itemsize,
-                    chunk_size=chunk_size,
-                    budget=budget,
-                    policy=eff_policy,
-                    operator=op,
-                )
-                if slab_k < n_units:
-                    out = np.empty(out_shape, dtype=work_dtype)
-                    out_slab_ax = slab_ax if slab_ax < ax else slab_ax - 1
-                    for start, stop in _chunk_slices(n_units, slab_k):
-                        slc = [slice(None)] * refl_raw.ndim
-                        slc[slab_ax] = slice(start, stop)
-                        slc_t = tuple(slc)
-                        if orog_raw is None:
-                            o_sub = None
-                        elif orog_raw.shape == out_shape:
-                            oslc = [slice(None)] * len(out_shape)
-                            oslc[out_slab_ax] = slice(start, stop)
-                            o_sub = orog_raw[tuple(oslc)]
-                        else:
-                            o_sub = orog_raw
-                        out_slc = [slice(None)] * len(out_shape)
-                        out_slc[out_slab_ax] = slice(start, stop)
-                        out[tuple(out_slc)] = _run_kernel(
-                            refl_raw[slc_t], geo_raw[slc_t], o_sub, ax
-                        )
-                    return out
+            # When ax == 0, slicing along axis 1 produces non-contiguous views that force
+            # full-3D copies; run the direct L2-tiled Rust kernel under chunk_size="auto".
+            if isinstance(chunk_size, int) or (slab_ax == 0 and chunk_size == "auto"):
+                n_units = int(refl_raw.shape[slab_ax])
+                if n_units > 1:
+                    cols_per_unit = max(1, math.prod(s for i, s in enumerate(refl_raw.shape) if i != slab_ax))
+                    op = OperatorCostProfile(
+                        name="diagnose_sim_ref_max",
+                        fixed_table_bytes=0,
+                        scratch_bytes_per_unit=cols_per_unit * work_dtype.itemsize * 3,
+                        output_state_bytes=0,
+                        optimal_min_batch=8,
+                        optimal_max_batch=64,
+                        batch_axis_kind="level",
+                    )
+                    slab_k = resolve_slab_chunk_size(
+                        n_units,
+                        cols_per_unit,
+                        work_dtype.itemsize,
+                        chunk_size=chunk_size,
+                        budget=budget,
+                        policy=eff_policy,
+                        operator=op,
+                    )
+                    if slab_k < n_units:
+                        out = np.empty(out_shape, dtype=work_dtype)
+                        out_slab_ax = slab_ax if slab_ax < ax else slab_ax - 1
+                        for start, stop in _chunk_slices(n_units, slab_k):
+                            slc = [slice(None)] * refl_raw.ndim
+                            slc[slab_ax] = slice(start, stop)
+                            slc_t = tuple(slc)
+                            if orog_raw is None:
+                                o_sub = None
+                            elif orog_raw.shape == out_shape:
+                                oslc = [slice(None)] * len(out_shape)
+                                oslc[out_slab_ax] = slice(start, stop)
+                                o_sub = orog_raw[tuple(oslc)]
+                            else:
+                                o_sub = orog_raw
+                            out_slc = [slice(None)] * len(out_shape)
+                            out_slc[out_slab_ax] = slice(start, stop)
+                            out[tuple(out_slc)] = _run_kernel(
+                                refl_raw[slc_t], geo_raw[slc_t], o_sub, ax
+                            )
+                        return out
         return _run_kernel(refl_raw, geo_raw, orog_raw, ax)
 
 
@@ -2255,6 +2264,7 @@ def diagnose_simulated_reflectivity(
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
 ):
     """Compute OpenIFS CY50R1 ``GPPRS0D`` density-corrected simulated radar reflectivities.
 
@@ -2306,6 +2316,7 @@ def diagnose_simulated_reflectivity(
             chunk_size=chunk_size,
             budget=budget,
             policy=policy,
+            num_threads=num_threads,
         )
 
     if pressure is None:
@@ -2395,6 +2406,7 @@ def diagnose_simulated_reflectivity(
             raw = {k: stacked[i] for i, k in enumerate(out_keys)}
     else:
         t_arr = inputs[0]
+        eff_threads = num_threads if num_threads is not None else (budget.num_threads if budget is not None else None)
 
         def _run_refl(s_in: list[Any]) -> dict[str, np.ndarray]:
             return diagnose_simulated_reflectivity_kernel(
@@ -2412,17 +2424,26 @@ def diagnose_simulated_reflectivity(
                 config=cfg_dict,
             )
 
-        raw = _run_dict_slabbed(
-            inputs,
-            lead_shape=t_arr.shape,
-            itemsize=t_arr.dtype.itemsize,
-            op_name="diagnose_simulated_reflectivity",
-            scratch_mult=10,
-            kernel_fn=_run_refl,
-            chunk_size=chunk_size,
-            budget=budget,
-            policy=policy,
-        )
+        if (
+            chunk_size == "auto"
+            and budget is None
+            and all(a is None or a.shape == t_arr.shape for a in inputs)
+        ):
+            with scoped_threads(eff_threads):
+                raw = _run_refl(inputs)
+        else:
+            raw = _run_dict_slabbed(
+                inputs,
+                lead_shape=t_arr.shape,
+                itemsize=t_arr.dtype.itemsize,
+                op_name="diagnose_simulated_reflectivity",
+                scratch_mult=len(out_keys),
+                kernel_fn=_run_refl,
+                chunk_size=chunk_size,
+                budget=budget,
+                policy=policy,
+                num_threads=num_threads,
+            )
 
     unit_attrs = {"simr": "mm h-1", "sredb": "dBZ"}
     if is_dataarray(temperature):

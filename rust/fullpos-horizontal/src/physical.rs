@@ -16,6 +16,7 @@
 use fullpos_core::constants::{
     ES_TRIPLE_POINT, R3IES, R3LES, R4IES, R4LES, RD, RDTDZ1, RG, RTICE_OFFSET, RTSUR, RTT, RV,
 };
+use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
@@ -2694,24 +2695,27 @@ fn momg_f64(alpha: f64, nu: f64, p: f64) -> f64 {
 struct PreparedSimRefl {
     cfg: SimReflectivityConfig,
     rxlbexr: f64,
-    rxlbr: f64,
-    momg_r6: f64,
+    ln_rxlbr: f64,
+    rain_z_exp: f64,
+    rain_coeff: f64,
     rxlbexi: f64,
-    rxlbi: f64,
-    zdmelt_i: f64,
-    zexp_i: f64,
-    momg_i: f64,
+    ln_rxlbi: f64,
+    inv_ice_conc: f64,
+    ice_z_exp: f64,
+    ice_coeff: f64,
     rxlbexs: f64,
-    rxlbs: f64,
-    zdmelt_s: f64,
-    zexp_s: f64,
-    momg_s: f64,
+    ln_rxlbs: f64,
+    snow_z_exp: f64,
+    snow_coeff: f64,
     rxlbexg: f64,
-    rxlbg: f64,
-    zdmelt_g_ice: f64,
-    zdmelt_g_wat: f64,
-    zexp_g: f64,
-    momg_g: f64,
+    ln_rxlbg: f64,
+    graupel_z_exp: f64,
+    graupel_coeff_ice: f64,
+    graupel_coeff_wat: f64,
+    ln_lambda_thresh: f64,
+    mmh_ze_scale: f64,
+    floor_dbz: f64,
+    dbz_ln_scale: f64,
 }
 
 impl PreparedSimRefl {
@@ -2748,30 +2752,33 @@ impl PreparedSimRefl {
         let momg_g = momg_f64(cfg.graupel_alpha, cfg.graupel_nu, zexp_g);
 
         Ok(Self {
-            cfg,
             rxlbexr,
-            rxlbr,
-            momg_r6,
+            ln_rxlbr: rxlbr.ln(),
+            rain_z_exp: cfg.rain_exp_x - 6.0,
+            rain_coeff: cfg.rain_c0 * momg_r6,
             rxlbexi,
-            rxlbi,
-            zdmelt_i,
-            zexp_i,
-            momg_i,
+            ln_rxlbi: rxlbi.ln(),
+            inv_ice_conc: 1.0 / cfg.ice_conc_fixed,
+            ice_z_exp: -zexp_i,
+            ice_coeff: cfg.eq_ice * zdmelt_i * cfg.ice_conc_fixed * momg_i,
             rxlbexs,
-            rxlbs,
-            zdmelt_s,
-            zexp_s,
-            momg_s,
+            ln_rxlbs: rxlbs.ln(),
+            snow_z_exp: cfg.snow_cx - zexp_s,
+            snow_coeff: cfg.eq_ice * zdmelt_s * cfg.snow_c0 * momg_s,
             rxlbexg,
-            rxlbg,
-            zdmelt_g_ice: zdmelt_g * cfg.eq_ice,
-            zdmelt_g_wat: zdmelt_g * zeqwat,
-            zexp_g,
-            momg_g,
+            ln_rxlbg: rxlbg.ln(),
+            graupel_z_exp: cfg.graupel_cx - zexp_g,
+            graupel_coeff_ice: zdmelt_g * cfg.eq_ice * cfg.graupel_c0 * momg_g,
+            graupel_coeff_wat: zdmelt_g * zeqwat * cfg.graupel_c0 * momg_g,
+            ln_lambda_thresh: cfg.lambda_thresh.ln(),
+            mmh_ze_scale: cfg.mmh_scale * cfg.ze_scale_mm6,
+            floor_dbz: 10.0 * (cfg.ze_scale_mm6 * cfg.dbz_floor_refl).log10(),
+            dbz_ln_scale: 10.0 / core::f64::consts::LN_10,
+            cfg,
         })
     }
 
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn eval_point(
         &self,
@@ -2784,6 +2791,8 @@ impl PreparedSimRefl {
         qs: f64,
         qg: f64,
         r_moist_opt: Option<f64>,
+        compute_mmh: bool,
+        compute_dbz: bool,
     ) -> (f64, f64) {
         let c = &self.cfg;
         if !(t.is_finite()
@@ -2809,6 +2818,10 @@ impl PreparedSimRefl {
         if t <= 0.0 || p < 0.0 || r_moist <= 0.0 {
             return (f64::NAN, f64::NAN);
         }
+        // Zero/non-positive hydrometeors guarantee zrefl == 0 because q_min_* >= 0 and rho >= 0.
+        if qr <= 0.0 && qi <= 0.0 && qs <= 0.0 && qg <= 0.0 {
+            return (0.0, self.floor_dbz);
+        }
 
         let rho = p / (r_moist * t);
         let zrclr = qr * rho;
@@ -2818,186 +2831,130 @@ impl PreparedSimRefl {
 
         let mut zrefl = 0.0_f64;
         if zrclr > c.q_min_rain {
-            let zlbda = self.rxlbr * zrclr.powf(self.rxlbexr);
-            if zlbda < c.lambda_thresh {
-                zrefl += c.rain_c0 * zlbda.powf(c.rain_exp_x - 6.0) * self.momg_r6;
+            let ln_zlbda = self.ln_rxlbr + self.rxlbexr * fast_ln_f64(zrclr);
+            if ln_zlbda < self.ln_lambda_thresh {
+                zrefl += self.rain_coeff * fast_exp_f64(self.rain_z_exp * ln_zlbda);
             }
         }
         if zrcli > c.q_min_ice {
-            let zlbda = self.rxlbi * (zrcli / c.ice_conc_fixed).powf(self.rxlbexi);
-            if zlbda < c.lambda_thresh {
-                zrefl += c.eq_ice
-                    * self.zdmelt_i
-                    * c.ice_conc_fixed
-                    * zlbda.powf(-self.zexp_i)
-                    * self.momg_i;
+            let ln_zlbda = self.ln_rxlbi + self.rxlbexi * fast_ln_f64(zrcli * self.inv_ice_conc);
+            if ln_zlbda < self.ln_lambda_thresh {
+                zrefl += self.ice_coeff * fast_exp_f64(self.ice_z_exp * ln_zlbda);
             }
         }
         if zrcls > c.q_min_snow {
-            let zlbda = self.rxlbs * zrcls.powf(self.rxlbexs);
-            if zlbda < c.lambda_thresh {
-                zrefl += c.eq_ice
-                    * self.zdmelt_s
-                    * c.snow_c0
-                    * zlbda.powf(c.snow_cx - self.zexp_s)
-                    * self.momg_s;
+            let ln_zlbda = self.ln_rxlbs + self.rxlbexs * fast_ln_f64(zrcls);
+            if ln_zlbda < self.ln_lambda_thresh {
+                zrefl += self.snow_coeff * fast_exp_f64(self.snow_z_exp * ln_zlbda);
             }
         }
         if zrclg > c.q_min_graupel {
-            let zlbda = self.rxlbg * zrclg.powf(self.rxlbexg);
-            if zlbda < c.lambda_thresh {
-                let zmelt = if t >= c.rtt {
-                    self.zdmelt_g_wat
+            let ln_zlbda = self.ln_rxlbg + self.rxlbexg * fast_ln_f64(zrclg);
+            if ln_zlbda < self.ln_lambda_thresh {
+                let coeff = if t >= c.rtt {
+                    self.graupel_coeff_wat
                 } else {
-                    self.zdmelt_g_ice
+                    self.graupel_coeff_ice
                 };
-                zrefl +=
-                    zmelt * c.graupel_c0 * zlbda.powf(c.graupel_cx - self.zexp_g) * self.momg_g;
+                zrefl += coeff * fast_exp_f64(self.graupel_z_exp * ln_zlbda);
             }
         }
 
-        let mmh = (c.mmh_scale * c.ze_scale_mm6 * zrefl).powf(c.mmh_exp);
-        let dbz = 10.0 * (c.ze_scale_mm6 * zrefl.max(c.dbz_floor_refl)).log10();
+        if zrefl <= 0.0 {
+            return (0.0, self.floor_dbz);
+        }
+        let mmh = if compute_mmh {
+            fast_exp_f64(c.mmh_exp * fast_ln_f64(self.mmh_ze_scale * zrefl))
+        } else {
+            0.0
+        };
+        let dbz = if compute_dbz {
+            if zrefl <= c.dbz_floor_refl {
+                self.floor_dbz
+            } else {
+                self.dbz_ln_scale * fast_ln_f64(c.ze_scale_mm6 * zrefl)
+            }
+        } else {
+            0.0
+        };
         (mmh, dbz)
     }
 }
 
-/// Non-generic `f64` pointwise runner for OpenIFS CY50R1 `GPPRS0D` simulated reflectivity.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn diagnose_simulated_reflectivity_slices(
-    temperature: FloatSliceIn<'_>,
-    pressure: FloatSliceIn<'_>,
-    specific_humidity: Option<FloatSliceIn<'_>>,
-    cloud_liquid: Option<FloatSliceIn<'_>>,
-    rain: Option<FloatSliceIn<'_>>,
-    cloud_ice: Option<FloatSliceIn<'_>>,
-    snow: Option<FloatSliceIn<'_>>,
-    graupel: Option<FloatSliceIn<'_>>,
-    r_moist: Option<FloatSliceIn<'_>>,
-    compute_mmh: bool,
-    compute_dbz: bool,
-    out_f32: bool,
-    config: SimReflectivityConfig,
-) -> Result<(Option<OwnedFloatVec>, Option<OwnedFloatVec>)> {
-    let n = temperature.len();
-    if pressure.len() != n {
+fn validate_sim_refl_lengths(
+    n: usize,
+    pressure_len: usize,
+    opt_lens: [(&str, Option<usize>); 7],
+) -> Result<()> {
+    if pressure_len != n {
         return Err(FullposError::dim_mismatch(
             format!("pressure length {n}"),
-            format!("{}", pressure.len()),
+            format!("{pressure_len}"),
         ));
     }
-    for (name, opt_s) in [
-        ("specific_humidity", specific_humidity),
-        ("cloud_liquid", cloud_liquid),
-        ("rain", rain),
-        ("cloud_ice", cloud_ice),
-        ("snow", snow),
-        ("graupel", graupel),
-        ("r_moist", r_moist),
-    ] {
-        if let Some(s) = opt_s {
-            if s.len() != n {
+    for (name, opt_len) in opt_lens {
+        if let Some(len) = opt_len {
+            if len != n {
                 return Err(FullposError::dim_mismatch(
                     format!("{name} length {n}"),
-                    format!("{}", s.len()),
+                    format!("{len}"),
                 ));
             }
         }
     }
-
-    let prep = PreparedSimRefl::new(config)?;
-    let mut mmh_out = compute_mmh.then(|| OwnedFloatVec::zeroed(!out_f32, n));
-    let mut dbz_out = compute_dbz.then(|| OwnedFloatVec::zeroed(!out_f32, n));
-
-    let eval_at = |i: usize| -> (f64, f64) {
-        prep.eval_point(
-            temperature.get_f64(i),
-            pressure.get_f64(i),
-            specific_humidity.map_or(0.0, |s| s.get_f64(i)),
-            cloud_liquid.map_or(0.0, |s| s.get_f64(i)),
-            rain.map_or(0.0, |s| s.get_f64(i)),
-            cloud_ice.map_or(0.0, |s| s.get_f64(i)),
-            snow.map_or(0.0, |s| s.get_f64(i)),
-            graupel.map_or(0.0, |s| s.get_f64(i)),
-            r_moist.map(|s| s.get_f64(i)),
-        )
-    };
-
-    match (mmh_out.as_mut(), dbz_out.as_mut()) {
-        (Some(OwnedFloatVec::F32(m)), Some(OwnedFloatVec::F32(d))) => {
-            fill_sim_refl_typed(Some(m), Some(d), n, &eval_at);
-        }
-        (Some(OwnedFloatVec::F32(m)), None) => {
-            fill_sim_refl_typed(Some(m), None, n, &eval_at);
-        }
-        (None, Some(OwnedFloatVec::F32(d))) => {
-            fill_sim_refl_typed(None, Some(d), n, &eval_at);
-        }
-        (Some(OwnedFloatVec::F64(m)), Some(OwnedFloatVec::F64(d))) => {
-            fill_sim_refl_typed(Some(m), Some(d), n, &eval_at);
-        }
-        (Some(OwnedFloatVec::F64(m)), None) => {
-            fill_sim_refl_typed(Some(m), None, n, &eval_at);
-        }
-        (None, Some(OwnedFloatVec::F64(d))) => {
-            fill_sim_refl_typed(None, Some(d), n, &eval_at);
-        }
-        _ => {}
-    }
-
-    Ok((mmh_out, dbz_out))
+    Ok(())
 }
 
-fn fill_sim_refl_typed<O: ZeroAllocFloat>(
-    mut mmh_out: Option<&mut [O]>,
-    mut dbz_out: Option<&mut [O]>,
-    n: usize,
-    eval_at: &(impl Fn(usize) -> (f64, f64) + Sync),
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_sim_refl_chunk<T: ZeroAllocFloat>(
+    prep: &PreparedSimRefl,
+    t: &[T],
+    p: &[T],
+    q: Option<&[T]>,
+    ql: Option<&[T]>,
+    qr: Option<&[T]>,
+    qi: Option<&[T]>,
+    qs: Option<&[T]>,
+    qg: Option<&[T]>,
+    rm: Option<&[T]>,
+    base: usize,
+    mut mmh_out: Option<&mut [T]>,
+    mut dbz_out: Option<&mut [T]>,
+    compute_mmh: bool,
+    compute_dbz: bool,
 ) {
-    const CHUNK: usize = 2048;
-    if should_parallelize(n) {
-        match (mmh_out.as_deref_mut(), dbz_out.as_deref_mut()) {
-            (Some(m_vec), Some(d_vec)) => {
-                m_vec
-                    .par_chunks_mut(CHUNK)
-                    .zip(d_vec.par_chunks_mut(CHUNK))
-                    .enumerate()
-                    .for_each(|(c, (mc, dc))| {
-                        let base = c * CHUNK;
-                        for (off, (mo, do_)) in mc.iter_mut().zip(dc.iter_mut()).enumerate() {
-                            let (m, d) = eval_at(base + off);
-                            *mo = O::from_f64(m);
-                            *do_ = O::from_f64(d);
-                        }
-                    });
-            }
-            (Some(m_vec), None) => {
-                m_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, mc)| {
-                    let base = c * CHUNK;
-                    for (off, mo) in mc.iter_mut().enumerate() {
-                        *mo = O::from_f64(eval_at(base + off).0);
-                    }
-                });
-            }
-            (None, Some(d_vec)) => {
-                d_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, dc)| {
-                    let base = c * CHUNK;
-                    for (off, do_) in dc.iter_mut().enumerate() {
-                        *do_ = O::from_f64(eval_at(base + off).1);
-                    }
-                });
-            }
-            (None, None) => {}
+    let len = mmh_out
+        .as_ref()
+        .map_or_else(|| dbz_out.as_ref().map_or(0, |d| d.len()), |m| m.len());
+    let t_c = &t[base..base + len];
+    let p_c = &p[base..base + len];
+    let q_c = q.map(|s| &s[base..base + len]);
+    let ql_c = ql.map(|s| &s[base..base + len]);
+    let qr_c = qr.map(|s| &s[base..base + len]);
+    let qi_c = qi.map(|s| &s[base..base + len]);
+    let qs_c = qs.map(|s| &s[base..base + len]);
+    let qg_c = qg.map(|s| &s[base..base + len]);
+    let rm_c = rm.map(|s| &s[base..base + len]);
+    for i in 0..len {
+        let (m, d) = prep.eval_point(
+            t_c[i].to_f64(),
+            p_c[i].to_f64(),
+            q_c.map_or(0.0, |s| s[i].to_f64()),
+            ql_c.map_or(0.0, |s| s[i].to_f64()),
+            qr_c.map_or(0.0, |s| s[i].to_f64()),
+            qi_c.map_or(0.0, |s| s[i].to_f64()),
+            qs_c.map_or(0.0, |s| s[i].to_f64()),
+            qg_c.map_or(0.0, |s| s[i].to_f64()),
+            rm_c.map(|s| s[i].to_f64()),
+            compute_mmh,
+            compute_dbz,
+        );
+        if let Some(ref mut mc) = mmh_out {
+            mc[i] = T::from_f64(m);
         }
-    } else {
-        for i in 0..n {
-            let (m, d) = eval_at(i);
-            if let Some(v) = mmh_out.as_deref_mut() {
-                v[i] = O::from_f64(m);
-            }
-            if let Some(v) = dbz_out.as_deref_mut() {
-                v[i] = O::from_f64(d);
-            }
+        if let Some(ref mut dc) = dbz_out {
+            dc[i] = T::from_f64(d);
         }
     }
 }
@@ -3019,26 +2976,115 @@ pub fn diagnose_simulated_reflectivity<T: ZeroAllocFloat>(
     compute_dbz: bool,
     config: SimReflectivityConfig,
 ) -> Result<(Option<Vec<T>>, Option<Vec<T>>)> {
-    let out_f32 = T::as_f32_slice(temperature).is_some();
-    let (mmh, dbz) = diagnose_simulated_reflectivity_slices(
-        FloatSliceIn::from_slice(temperature),
-        FloatSliceIn::from_slice(pressure),
-        specific_humidity.map(FloatSliceIn::from_slice),
-        cloud_liquid.map(FloatSliceIn::from_slice),
-        rain.map(FloatSliceIn::from_slice),
-        cloud_ice.map(FloatSliceIn::from_slice),
-        snow.map(FloatSliceIn::from_slice),
-        graupel.map(FloatSliceIn::from_slice),
-        r_moist.map(FloatSliceIn::from_slice),
-        compute_mmh,
-        compute_dbz,
-        out_f32,
-        config,
+    const CHUNK: usize = 16_384;
+    let n = temperature.len();
+    validate_sim_refl_lengths(
+        n,
+        pressure.len(),
+        [
+            ("specific_humidity", specific_humidity.map(<[T]>::len)),
+            ("cloud_liquid", cloud_liquid.map(<[T]>::len)),
+            ("rain", rain.map(<[T]>::len)),
+            ("cloud_ice", cloud_ice.map(<[T]>::len)),
+            ("snow", snow.map(<[T]>::len)),
+            ("graupel", graupel.map(<[T]>::len)),
+            ("r_moist", r_moist.map(<[T]>::len)),
+        ],
     )?;
-    Ok((
-        mmh.map(|v| v.into_typed::<T>()),
-        dbz.map(|v| v.into_typed::<T>()),
-    ))
+    let prep = PreparedSimRefl::new(config)?;
+    let mut mmh_out = compute_mmh.then(|| vec![T::zero(); n]);
+    let mut dbz_out = compute_dbz.then(|| vec![T::zero(); n]);
+    if should_parallelize(n) {
+        match (mmh_out.as_deref_mut(), dbz_out.as_deref_mut()) {
+            (Some(m_vec), Some(d_vec)) => {
+                m_vec
+                    .par_chunks_mut(CHUNK)
+                    .zip(d_vec.par_chunks_mut(CHUNK))
+                    .enumerate()
+                    .for_each(|(c, (mc, dc))| {
+                        eval_sim_refl_chunk(
+                            &prep,
+                            temperature,
+                            pressure,
+                            specific_humidity,
+                            cloud_liquid,
+                            rain,
+                            cloud_ice,
+                            snow,
+                            graupel,
+                            r_moist,
+                            c * CHUNK,
+                            Some(mc),
+                            Some(dc),
+                            true,
+                            true,
+                        );
+                    });
+            }
+            (Some(m_vec), None) => {
+                m_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, mc)| {
+                    eval_sim_refl_chunk(
+                        &prep,
+                        temperature,
+                        pressure,
+                        specific_humidity,
+                        cloud_liquid,
+                        rain,
+                        cloud_ice,
+                        snow,
+                        graupel,
+                        r_moist,
+                        c * CHUNK,
+                        Some(mc),
+                        None,
+                        true,
+                        false,
+                    );
+                });
+            }
+            (None, Some(d_vec)) => {
+                d_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, dc)| {
+                    eval_sim_refl_chunk(
+                        &prep,
+                        temperature,
+                        pressure,
+                        specific_humidity,
+                        cloud_liquid,
+                        rain,
+                        cloud_ice,
+                        snow,
+                        graupel,
+                        r_moist,
+                        c * CHUNK,
+                        None,
+                        Some(dc),
+                        false,
+                        true,
+                    );
+                });
+            }
+            (None, None) => {}
+        }
+    } else if compute_mmh || compute_dbz {
+        eval_sim_refl_chunk(
+            &prep,
+            temperature,
+            pressure,
+            specific_humidity,
+            cloud_liquid,
+            rain,
+            cloud_ice,
+            snow,
+            graupel,
+            r_moist,
+            0,
+            mmh_out.as_deref_mut(),
+            dbz_out.as_deref_mut(),
+            compute_mmh,
+            compute_dbz,
+        );
+    }
+    Ok((mmh_out, dbz_out))
 }
 
 #[cfg(test)]
