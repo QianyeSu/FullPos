@@ -1525,6 +1525,7 @@ def _infer_positive_down_arr(arr: np.ndarray) -> bool:
 def _ocean_interp_cost_profile(
     *,
     name: str,
+    nlev: int,
     ncol: int,
     nout: int,
     itemsize: int,
@@ -1539,7 +1540,7 @@ def _ocean_interp_cost_profile(
         scratch_bytes_per_unit=max(1, int(ncol) * max(1, int(itemsize)) * max(1, int(n_active_fields))),
         output_state_bytes=max(0, int(ncol) * per_col_state),
         optimal_min_batch=1,
-        optimal_max_batch=64,
+        optimal_max_batch=max(64, int(nlev)),
         batch_axis_kind="level",
     )
 
@@ -1557,6 +1558,7 @@ def _plan_ocean_interp_slab_k(
 ) -> int:
     op_profile = _ocean_interp_cost_profile(
         name=f"ocean_vertical_interpolate_{target_kind}_{method_kind}",
+        nlev=nlev,
         ncol=ncol,
         nout=nout,
         itemsize=itemsize,

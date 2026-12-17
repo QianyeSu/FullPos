@@ -1123,12 +1123,13 @@ def plan_dynamic_batch_size(
     total_bytes = eff_nlev * base_unit_bytes
     total_working_bytes = eff_nlev * per_unit_working_bytes
 
+    env_min_chunk_bytes = _read_env_memory_bytes("FULLPOS_MIN_CHUNK_BYTES")
     eff_min_chunk_bytes = int(
         _resolve_slab_knob(
             "slab_min_chunk_bytes",
             explicit_policy,
             eff_budget,
-            _read_env_memory_bytes("FULLPOS_MIN_CHUNK_BYTES"),
+            env_min_chunk_bytes,
         )
     )
     eff_budget_fraction = float(
@@ -1165,6 +1166,47 @@ def plan_dynamic_batch_size(
         if monolithic_need <= int(eff_avail * eff_budget_fraction):
             return eff_nlev
 
+    eff_storage_chunk = (
+        data.storage_chunk_units
+        if data.storage_chunk_units is not None
+        else (eff_budget.storage_chunk_levels if eff_budget is not None else None)
+    )
+    env_target_bytes = _read_env_memory_bytes("FULLPOS_SLAB_TARGET_BYTES")
+    env_fixed_levels = _read_env_positive_int("FULLPOS_SLAB_LEVELS")
+    has_explicit_budget_or_env = (
+        explicit_policy is not None
+        or budget_policy is not None
+        or per_worker_budget is not None
+        or (
+            eff_budget is not None
+            and (
+                eff_budget.max_mem is not None
+                or eff_budget.slab_min_chunk_bytes is not None
+                or eff_budget.slab_target_bytes is not None
+                or eff_budget.slab_budget_fraction is not None
+                or eff_budget.slab_min_levels is not None
+                or eff_budget.slab_max_levels is not None
+            )
+        )
+        or env_min_chunk_bytes is not None
+        or env_target_bytes is not None
+        or env_fixed_levels is not None
+    )
+    if (
+        not has_explicit_budget_or_env
+        and eff_storage_chunk is None
+        and eff_avail is not None
+        and operator is not None
+        and operator.optimal_max_batch >= eff_nlev
+    ):
+        monolithic_need = (
+            total_working_bytes
+            + max(0, operator.fixed_table_bytes)
+            + max(0, operator.output_state_bytes)
+        )
+        if monolithic_need <= int(eff_avail * eff_budget_fraction):
+            return eff_nlev
+
     eff_min_levels = int(_resolve_slab_knob("slab_min_levels", explicit_policy, eff_budget, None))
     eff_max_levels = int(_resolve_slab_knob("slab_max_levels", explicit_policy, eff_budget, None))
     if eff_max_levels < eff_min_levels:
@@ -1190,13 +1232,7 @@ def plan_dynamic_batch_size(
     op_max = operator.optimal_max_batch if operator is not None else eff_max_levels
     k_upper = max(1, min(eff_nlev, eff_max_levels, op_max, k_mem))
     k_floor = min(eff_min_levels, k_upper)
-    eff_storage_chunk = (
-        data.storage_chunk_units
-        if data.storage_chunk_units is not None
-        else (eff_budget.storage_chunk_levels if eff_budget is not None else None)
-    )
 
-    env_target_bytes = _read_env_memory_bytes("FULLPOS_SLAB_TARGET_BYTES")
     has_explicit_target = (
         (
             explicit_policy is not None
@@ -1231,9 +1267,8 @@ def plan_dynamic_batch_size(
         eff_budget.slab_min_levels is not None or eff_budget.slab_max_levels is not None
     )
     if explicit_policy is None and not has_budget_levels and budget_policy is None:
-        fixed_env_levels = _read_env_positive_int("FULLPOS_SLAB_LEVELS")
-        if fixed_env_levels is not None:
-            return max(1, min(eff_nlev, fixed_env_levels))
+        if env_fixed_levels is not None:
+            return max(1, min(eff_nlev, env_fixed_levels))
 
     if operator is not None:
         fixed_table = max(0, operator.fixed_table_bytes)
@@ -1308,12 +1343,13 @@ def resolve_slab_chunk_size(
     explicit_policy = coerce_planner_policy(policy)
     budget_policy = eff_budget.policy if eff_budget is not None else None
 
+    env_min_chunk_bytes = _read_env_memory_bytes("FULLPOS_MIN_CHUNK_BYTES")
     eff_min_chunk_bytes = int(
         _resolve_slab_knob(
             "slab_min_chunk_bytes",
             explicit_policy,
             eff_budget,
-            _read_env_memory_bytes("FULLPOS_MIN_CHUNK_BYTES"),
+            env_min_chunk_bytes,
         )
     )
     bytes_per_level = max(1, int(ncol)) * max(1, int(itemsize)) * max(1, int(n_active_fields))
