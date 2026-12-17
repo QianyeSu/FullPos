@@ -1,0 +1,534 @@
+//! Thin PyO3 wrapper for Rayon-parallel vertical layout pack/unpack and slab stitching.
+
+use std::mem::{align_of, ManuallyDrop};
+
+use fullpos_core::{
+    pack_c_contiguous, pack_strided, stitch_bytes_into, unpack_c_contiguous, unpack_strided_2d,
+    ColumnLayout, SyncConstBytePtr, SyncMutBytePtr, PAR_WORK_THRESHOLD,
+};
+use numpy::npyffi::NPY_ARRAY_WRITEABLE;
+use numpy::{
+    dtype, Element, PyArray2, PyArrayDescr, PyArrayDescrMethods, PyUntypedArray,
+    PyUntypedArrayMethods,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyTuple;
+
+use crate::detach_scoped;
+use crate::ffi::{into_c_pyarray2, into_pyarray_dyn, normalize_axis};
+
+const STITCH_PAR_BYTES: usize = 262_144;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DTypeKind {
+    F32,
+    F64,
+    I32,
+    Bool,
+    U8,
+    U32,
+}
+
+impl DTypeKind {
+    fn from_descr(py: Python<'_>, dt: &Bound<'_, PyArrayDescr>, ctx: &str) -> PyResult<Self> {
+        if dt.is_equiv_to(&dtype::<f32>(py)) {
+            Ok(Self::F32)
+        } else if dt.is_equiv_to(&dtype::<f64>(py)) {
+            Ok(Self::F64)
+        } else if dt.is_equiv_to(&dtype::<i32>(py)) {
+            Ok(Self::I32)
+        } else if dt.is_equiv_to(&dtype::<bool>(py)) {
+            Ok(Self::Bool)
+        } else if dt.is_equiv_to(&dtype::<u8>(py)) {
+            Ok(Self::U8)
+        } else if dt.is_equiv_to(&dtype::<u32>(py)) {
+            Ok(Self::U32)
+        } else {
+            Err(PyValueError::new_err(format!(
+                "unsupported dtype {dt:?} for {ctx}"
+            )))
+        }
+    }
+}
+
+fn parse_layout(s: &str) -> PyResult<ColumnLayout> {
+    match s {
+        "lev_col" => Ok(ColumnLayout::LevCol),
+        "col_lev" => Ok(ColumnLayout::ColLev),
+        _ => Err(PyValueError::new_err(format!(
+            "unsupported column layout {s:?}; expected 'lev_col' or 'col_lev'"
+        ))),
+    }
+}
+
+#[inline]
+fn untyped_data_ptr(arr: &Bound<'_, PyUntypedArray>) -> PyResult<*const u8> {
+    if arr.is_empty() {
+        return Ok(std::ptr::null());
+    }
+    let p = unsafe { (*arr.as_array_ptr()).fields.data.cast::<u8>() };
+    if p.is_null() {
+        return Err(PyValueError::new_err("array data buffer pointer is null"));
+    }
+    Ok(p)
+}
+
+#[inline]
+fn run_maybe_detached<R: Send>(
+    py: Python<'_>,
+    work_items: usize,
+    threshold: usize,
+    f: impl FnOnce() -> R + Send,
+) -> R {
+    if work_items >= threshold {
+        detach_scoped(py, f)
+    } else {
+        f()
+    }
+}
+
+/// # Safety
+/// `S` and `D` must have identical size and alignment, and `v` must contain valid `D` bit patterns.
+#[inline]
+unsafe fn recast_vec<S, D>(v: Vec<S>) -> Vec<D> {
+    let mut md = ManuallyDrop::new(v);
+    unsafe { Vec::from_raw_parts(md.as_mut_ptr().cast::<D>(), md.len(), md.capacity()) }
+}
+
+fn vec_u32_to_py2<'py>(
+    py: Python<'py>,
+    v: Vec<u32>,
+    kind: DTypeKind,
+    rows: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    match kind {
+        DTypeKind::F32 => into_c_pyarray2(py, unsafe { recast_vec::<u32, f32>(v) }, rows, cols),
+        DTypeKind::I32 => into_c_pyarray2(py, unsafe { recast_vec::<u32, i32>(v) }, rows, cols),
+        DTypeKind::U32 => into_c_pyarray2(py, v, rows, cols),
+        _ => unreachable!(),
+    }
+}
+
+fn vec_u8_to_py2<'py>(
+    py: Python<'py>,
+    v: Vec<u8>,
+    kind: DTypeKind,
+    rows: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    match kind {
+        DTypeKind::Bool => into_c_pyarray2(py, unsafe { recast_vec::<u8, bool>(v) }, rows, cols),
+        DTypeKind::U8 => into_c_pyarray2(py, v, rows, cols),
+        _ => unreachable!(),
+    }
+}
+
+fn vec_u32_to_pydyn<'py>(
+    py: Python<'py>,
+    v: Vec<u32>,
+    kind: DTypeKind,
+    shape: &[usize],
+) -> PyResult<Bound<'py, PyAny>> {
+    match kind {
+        DTypeKind::F32 => into_pyarray_dyn(py, unsafe { recast_vec::<u32, f32>(v) }, shape),
+        DTypeKind::I32 => into_pyarray_dyn(py, unsafe { recast_vec::<u32, i32>(v) }, shape),
+        DTypeKind::U32 => into_pyarray_dyn(py, v, shape),
+        _ => unreachable!(),
+    }
+}
+
+fn vec_u8_to_pydyn<'py>(
+    py: Python<'py>,
+    v: Vec<u8>,
+    kind: DTypeKind,
+    shape: &[usize],
+) -> PyResult<Bound<'py, PyAny>> {
+    match kind {
+        DTypeKind::Bool => into_pyarray_dyn(py, unsafe { recast_vec::<u8, bool>(v) }, shape),
+        DTypeKind::U8 => into_pyarray_dyn(py, v, shape),
+        _ => unreachable!(),
+    }
+}
+
+fn pack_pod<'py, T: Copy + Send + Sync>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyUntypedArray>,
+    v_axis: usize,
+    nlev: usize,
+    n_outer: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> PyResult<Vec<T>> {
+    let nelem = arr.len();
+    let data_ptr = untyped_data_ptr(arr)?;
+    let is_c_aligned = arr.is_c_contiguous() && (data_ptr as usize) % align_of::<T>() == 0;
+    if is_c_aligned {
+        let src_slice: &[T] = if nelem == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data_ptr.cast::<T>(), nelem) }
+        };
+        Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
+            pack_c_contiguous(src_slice, n_outer, nlev, n_inner, layout, |x| x)
+        }))
+    } else {
+        let shape = arr.shape().to_vec();
+        let strides = arr.strides().to_vec();
+        let src_p = SyncConstBytePtr(data_ptr);
+        Ok(run_maybe_detached(
+            py,
+            nelem,
+            PAR_WORK_THRESHOLD,
+            || unsafe { pack_strided::<T, T>(src_p, &shape, &strides, v_axis, layout, |x| x) },
+        ))
+    }
+}
+
+fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyUntypedArray>,
+    v_axis: usize,
+    nlev: usize,
+    n_outer: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+    cast: fn(S) -> D,
+) -> PyResult<Vec<D>> {
+    let nelem = arr.len();
+    let data_ptr = untyped_data_ptr(arr)?;
+    let is_c_aligned = arr.is_c_contiguous() && (data_ptr as usize) % align_of::<S>() == 0;
+    if is_c_aligned {
+        let src_slice: &[S] = if nelem == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data_ptr.cast::<S>(), nelem) }
+        };
+        Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
+            pack_c_contiguous(src_slice, n_outer, nlev, n_inner, layout, cast)
+        }))
+    } else {
+        let shape = arr.shape().to_vec();
+        let strides = arr.strides().to_vec();
+        let src_p = SyncConstBytePtr(data_ptr);
+        Ok(run_maybe_detached(
+            py,
+            nelem,
+            PAR_WORK_THRESHOLD,
+            || unsafe { pack_strided::<S, D>(src_p, &shape, &strides, v_axis, layout, cast) },
+        ))
+    }
+}
+
+fn unpack_pod<'py, T: Copy + Send + Sync>(
+    py: Python<'py>,
+    arr_2d: &Bound<'py, PyUntypedArray>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> PyResult<Vec<T>> {
+    let nelem = arr_2d.len();
+    let data_ptr = untyped_data_ptr(arr_2d)?;
+    let is_c_aligned = arr_2d.is_c_contiguous() && (data_ptr as usize) % align_of::<T>() == 0;
+    if is_c_aligned {
+        let src_slice: &[T] = if nelem == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data_ptr.cast::<T>(), nelem) }
+        };
+        Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
+            unpack_c_contiguous(src_slice, n_outer, nlev, n_inner, layout)
+        }))
+    } else {
+        let shape_2d = arr_2d.shape();
+        let strides = arr_2d.strides();
+        let (rows, cols, s0, s1) = (shape_2d[0], shape_2d[1], strides[0], strides[1]);
+        let src_p = SyncConstBytePtr(data_ptr);
+        Ok(run_maybe_detached(
+            py,
+            nelem,
+            PAR_WORK_THRESHOLD,
+            || unsafe {
+                unpack_strided_2d::<T>(src_p, rows, cols, s0, s1, n_outer, nlev, n_inner, layout)
+            },
+        ))
+    }
+}
+
+/// Pack an N-D NumPy array along `v_axis` into C-contiguous 2D `(nlev, ncol)` (`"lev_col"`)
+/// or `(ncol, nlev)` (`"col_lev"`), returning a read-only zero-copy view when already aligned.
+#[pyfunction]
+#[pyo3(signature = (arr, v_axis, target_dtype=None, layout="lev_col"))]
+fn pack_vertical_to_2d<'py>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyUntypedArray>,
+    v_axis: isize,
+    target_dtype: Option<&Bound<'py, PyAny>>,
+    layout: &str,
+) -> PyResult<Py<PyAny>> {
+    let ndim = arr.ndim();
+    let ax = normalize_axis(v_axis, ndim, "pack_vertical_to_2d")?;
+    let col_layout = parse_layout(layout)?;
+
+    let src_dt = arr.dtype();
+    let dst_dt: Bound<'py, PyArrayDescr> = match target_dtype {
+        None => src_dt.clone(),
+        Some(obj) => {
+            if let Ok(dt) = obj.cast::<PyArrayDescr>() {
+                dt.clone()
+            } else {
+                let np = py.import("numpy")?;
+                np.call_method1("dtype", (obj,))?
+                    .cast_into::<PyArrayDescr>()?
+            }
+        }
+    };
+
+    let src_kind = DTypeKind::from_descr(py, &src_dt, "pack_vertical_to_2d")?;
+    let dst_kind = DTypeKind::from_descr(py, &dst_dt, "pack_vertical_to_2d")?;
+    let same_kind = src_kind == dst_kind;
+    if !same_kind
+        && !matches!(
+            (src_kind, dst_kind),
+            (DTypeKind::F64, DTypeKind::F32) | (DTypeKind::F32, DTypeKind::F64)
+        )
+    {
+        return Err(PyValueError::new_err(format!(
+            "unsupported dtype conversion {src_dt:?} -> {dst_dt:?} for pack_vertical_to_2d"
+        )));
+    }
+
+    let shape = arr.shape();
+    let nlev = shape[ax];
+    let n_outer: usize = shape[..ax].iter().product();
+    let n_inner: usize = shape[ax + 1..].iter().product();
+    let ncol = n_outer * n_inner;
+    let (rows, cols) = match col_layout {
+        ColumnLayout::LevCol => (nlev, ncol),
+        ColumnLayout::ColLev => (ncol, nlev),
+    };
+
+    if same_kind && arr.is_c_contiguous() {
+        let is_zero_copy = match col_layout {
+            ColumnLayout::LevCol => ax == 0,
+            ColumnLayout::ColLev => ax == ndim - 1,
+        };
+        if is_zero_copy {
+            let view = arr.call_method1("reshape", ((rows, cols),))?;
+            view.call_method1("setflags", (false,))?;
+            return Ok(view.unbind());
+        }
+    }
+
+    if nlev == 0 || ncol == 0 {
+        let empty = match dst_kind {
+            DTypeKind::F32 => PyArray2::<f32>::zeros(py, (rows, cols), false).into_any(),
+            DTypeKind::F64 => PyArray2::<f64>::zeros(py, (rows, cols), false).into_any(),
+            DTypeKind::I32 => PyArray2::<i32>::zeros(py, (rows, cols), false).into_any(),
+            DTypeKind::Bool => PyArray2::<bool>::zeros(py, (rows, cols), false).into_any(),
+            DTypeKind::U8 => PyArray2::<u8>::zeros(py, (rows, cols), false).into_any(),
+            DTypeKind::U32 => PyArray2::<u32>::zeros(py, (rows, cols), false).into_any(),
+        };
+        return Ok(empty.unbind());
+    }
+
+    let res = match (src_kind, dst_kind) {
+        (DTypeKind::F32 | DTypeKind::I32 | DTypeKind::U32, k) if same_kind => {
+            let v = pack_pod::<u32>(py, arr, ax, nlev, n_outer, n_inner, col_layout)?;
+            vec_u32_to_py2(py, v, k, rows, cols)?
+        }
+        (DTypeKind::Bool | DTypeKind::U8, k) if same_kind => {
+            let v = pack_pod::<u8>(py, arr, ax, nlev, n_outer, n_inner, col_layout)?;
+            vec_u8_to_py2(py, v, k, rows, cols)?
+        }
+        (DTypeKind::F64, DTypeKind::F64) => {
+            let v = pack_pod::<u64>(py, arr, ax, nlev, n_outer, n_inner, col_layout)?;
+            into_c_pyarray2(py, unsafe { recast_vec::<u64, f64>(v) }, rows, cols)?
+        }
+        (DTypeKind::F64, DTypeKind::F32) => {
+            let v = pack_cast::<f64, f32>(py, arr, ax, nlev, n_outer, n_inner, col_layout, |x| {
+                x as f32
+            })?;
+            into_c_pyarray2(py, v, rows, cols)?
+        }
+        (DTypeKind::F32, DTypeKind::F64) => {
+            let v = pack_cast::<f32, f64>(py, arr, ax, nlev, n_outer, n_inner, col_layout, |x| {
+                x as f64
+            })?;
+            into_c_pyarray2(py, v, rows, cols)?
+        }
+        _ => unreachable!(),
+    };
+    Ok(res.unbind())
+}
+
+/// Unpack a 2D `(nlev, ncol)` (`"lev_col"`) or `(ncol, nlev)` (`"col_lev"`) NumPy array
+/// into C-contiguous `(*spatial_before, nlev, *spatial_after)`, returning a zero-copy view
+/// when already aligned.
+#[pyfunction]
+#[pyo3(signature = (arr_2d, spatial_shape, v_axis, layout="lev_col"))]
+fn unpack_2d_to_vertical<'py>(
+    py: Python<'py>,
+    arr_2d: &Bound<'py, PyUntypedArray>,
+    spatial_shape: Vec<usize>,
+    v_axis: isize,
+    layout: &str,
+) -> PyResult<Py<PyAny>> {
+    if arr_2d.ndim() != 2 {
+        return Err(PyValueError::new_err(format!(
+            "unpack_2d_to_vertical expects a 2D array, got {}D",
+            arr_2d.ndim()
+        )));
+    }
+    let col_layout = parse_layout(layout)?;
+    let out_ndim = spatial_shape.len() + 1;
+    let ax = normalize_axis(v_axis, out_ndim, "unpack_2d_to_vertical")?;
+    let kind = DTypeKind::from_descr(py, &arr_2d.dtype(), "unpack_2d_to_vertical")?;
+
+    let shape_2d = arr_2d.shape();
+    let (nlev, ncol) = match col_layout {
+        ColumnLayout::LevCol => (shape_2d[0], shape_2d[1]),
+        ColumnLayout::ColLev => (shape_2d[1], shape_2d[0]),
+    };
+    let expected_ncol = spatial_shape
+        .iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b))
+        .ok_or_else(|| PyValueError::new_err("spatial_shape product overflows usize"))?;
+    if ncol != expected_ncol {
+        return Err(PyValueError::new_err(format!(
+            "ncol mismatch: 2D array has {ncol} columns, spatial_shape {spatial_shape:?} has {expected_ncol}"
+        )));
+    }
+
+    let mut out_shape = Vec::with_capacity(out_ndim);
+    out_shape.extend_from_slice(&spatial_shape[..ax]);
+    out_shape.push(nlev);
+    out_shape.extend_from_slice(&spatial_shape[ax..]);
+
+    if arr_2d.is_c_contiguous() {
+        let is_zero_copy = match col_layout {
+            ColumnLayout::LevCol => ax == 0,
+            ColumnLayout::ColLev => ax == spatial_shape.len(),
+        };
+        if is_zero_copy {
+            let shape_tup = PyTuple::new(py, &out_shape)?;
+            return Ok(arr_2d.call_method1("reshape", (shape_tup,))?.unbind());
+        }
+    }
+
+    let n_outer: usize = spatial_shape[..ax].iter().product();
+    let n_inner: usize = spatial_shape[ax..].iter().product();
+
+    let res = match kind {
+        DTypeKind::F32 | DTypeKind::I32 | DTypeKind::U32 => {
+            let v = unpack_pod::<u32>(py, arr_2d, n_outer, nlev, n_inner, col_layout)?;
+            vec_u32_to_pydyn(py, v, kind, &out_shape)?
+        }
+        DTypeKind::Bool | DTypeKind::U8 => {
+            let v = unpack_pod::<u8>(py, arr_2d, n_outer, nlev, n_inner, col_layout)?;
+            vec_u8_to_pydyn(py, v, kind, &out_shape)?
+        }
+        DTypeKind::F64 => {
+            let v = unpack_pod::<u64>(py, arr_2d, n_outer, nlev, n_inner, col_layout)?;
+            into_pyarray_dyn(py, unsafe { recast_vec::<u64, f64>(v) }, &out_shape)?
+        }
+    };
+    Ok(res.unbind())
+}
+
+/// Copy a C-contiguous `src` slab into `dst` at `starts` using Rayon parallel byte chunks.
+#[pyfunction]
+fn stitch_slab_into<'py>(
+    py: Python<'py>,
+    dst: &Bound<'py, PyUntypedArray>,
+    src: &Bound<'py, PyUntypedArray>,
+    starts: Vec<usize>,
+) -> PyResult<()> {
+    if !dst.is_c_contiguous() || !src.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "stitch_slab_into requires C-contiguous dst and src arrays",
+        ));
+    }
+    let writeable = unsafe { ((*dst.as_array_ptr()).fields.flags & NPY_ARRAY_WRITEABLE) != 0 };
+    if !writeable {
+        return Err(PyValueError::new_err("dst array is not writeable"));
+    }
+    if !dst.dtype().is_equiv_to(&src.dtype()) {
+        return Err(PyValueError::new_err("dst and src dtypes must match"));
+    }
+    let dst_shape = dst.shape().to_vec();
+    let src_shape = src.shape().to_vec();
+    let ndim = dst_shape.len();
+    if src_shape.len() != ndim || starts.len() != ndim {
+        return Err(PyValueError::new_err(
+            "dst, src, and starts must have matching ndim",
+        ));
+    }
+    for d in 0..ndim {
+        let end = starts[d]
+            .checked_add(src_shape[d])
+            .ok_or_else(|| PyValueError::new_err("slab bounds overflow usize"))?;
+        if end > dst_shape[d] {
+            return Err(PyValueError::new_err(format!(
+                "slab bounds out of range along axis {d}: start {} + len {} > {}",
+                starts[d], src_shape[d], dst_shape[d]
+            )));
+        }
+    }
+    let src_nelem = src.len();
+    if src_nelem == 0 {
+        return Ok(());
+    }
+    let itemsize = dst.dtype().itemsize();
+    let total_bytes = src_nelem
+        .checked_mul(itemsize)
+        .ok_or_else(|| PyValueError::new_err("slab byte length overflow"))?;
+
+    let dst_ptr = unsafe { (*dst.as_array_ptr()).fields.data.cast::<u8>() };
+    let src_ptr = unsafe { (*src.as_array_ptr()).fields.data.cast::<u8>() };
+    if dst_ptr.is_null() || src_ptr.is_null() {
+        return Err(PyValueError::new_err("array data buffer pointer is null"));
+    }
+
+    // Reject overlapping buffers between dst target bounding span and src.
+    let dst_addr = dst_ptr as usize;
+    let src_addr = src_ptr as usize;
+    let src_end = src_addr.saturating_add(total_bytes);
+    let (dst_span_start, dst_span_end) = if ndim == 0 {
+        (dst_addr, dst_addr.saturating_add(itemsize))
+    } else {
+        let mut stride = itemsize;
+        let mut min_off = 0usize;
+        let mut max_off = 0usize;
+        for d in (0..ndim).rev() {
+            min_off += starts[d] * stride;
+            max_off += (starts[d] + src_shape[d] - 1) * stride;
+            stride *= dst_shape[d];
+        }
+        (
+            dst_addr.saturating_add(min_off),
+            dst_addr.saturating_add(max_off).saturating_add(itemsize),
+        )
+    };
+    if src_addr < dst_span_end && dst_span_start < src_end {
+        return Err(PyValueError::new_err(
+            "stitch_slab_into does not support overlapping dst and src buffers",
+        ));
+    }
+
+    let d_p = SyncMutBytePtr(dst_ptr);
+    let s_p = SyncConstBytePtr(src_ptr);
+    run_maybe_detached(py, total_bytes, STITCH_PAR_BYTES, || unsafe {
+        stitch_bytes_into(d_p, s_p, &dst_shape, &src_shape, &starts, itemsize);
+    });
+    Ok(())
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(pack_vertical_to_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(unpack_2d_to_vertical, m)?)?;
+    m.add_function(wrap_pyfunction!(stitch_slab_into, m)?)?;
+    Ok(())
+}

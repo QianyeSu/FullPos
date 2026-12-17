@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import replace as _dc_replace
+from functools import partial
 import math
 from typing import Any
 
@@ -32,6 +33,7 @@ from ._dispatch import (
     _extract_eager_array,
     _has_lazy_storage,
     _resolve_work_dtype,
+    _stitch_target_into,
     _to_lazy_block_array,
     preserve_coords,
 )
@@ -40,9 +42,11 @@ from .moist_thermo import _set_da_attrs
 from .pbl import (
     _align_surface_input,
     _chunk_to_2d,
+    _pack_vertical_2d,
     _resolve_vertical_layout,
     _restore_3d_from_2d,
     _slice_3d_block,
+    _unpack_vertical_2d,
 )
 
 _BOOL_DTYPE = np.dtype(np.bool_)
@@ -73,28 +77,8 @@ def _dtype_from_kind(kind: str, work_dtype: np.dtype[Any]) -> np.dtype[Any]:
     raise ValueError(f"unsupported physics dtype kind {kind!r}")
 
 
-def _chunk_to_col_lev(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
-    ax = v_axis + arr.ndim if v_axis < 0 else v_axis
-    moved = arr if ax == arr.ndim - 1 else np.moveaxis(arr, ax, -1)
-    nlev_c = moved.shape[-1]
-    ncol_c = moved.size // max(1, nlev_c)
-    contig = (
-        moved
-        if (moved.dtype == dtype and moved.flags.c_contiguous)
-        else np.ascontiguousarray(moved, dtype=dtype)
-    )
-    return contig.reshape((ncol_c, nlev_c))
-
-
-def _restore_3d_from_col_lev(
-    arr_2d: np.ndarray,
-    spatial_shape: tuple[int, ...],
-    v_axis: int,
-) -> np.ndarray:
-    nlev_c = arr_2d.shape[1]
-    reshaped = arr_2d.reshape((*spatial_shape, nlev_c))
-    ax = v_axis + reshaped.ndim if v_axis < 0 else v_axis
-    return reshaped if ax == reshaped.ndim - 1 else np.moveaxis(reshaped, -1, ax)
+_chunk_to_col_lev = partial(_pack_vertical_2d, layout="col_lev")
+_restore_3d_from_col_lev = partial(_unpack_vertical_2d, layout="col_lev")
 
 
 def _extract_sfc_flat(
@@ -900,37 +884,37 @@ def run_multi_field_column_op(
         blk_v_axis: int,
         blk_spatial: tuple[int, ...],
     ) -> tuple[np.ndarray, ...]:
-        full_2d = {
-            name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
-            for (name, _, dkind), arr in zip(aligned_full, blk_full)
-            if arr is not None
-        }
-        half_2d = {
-            name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
-            for (name, _, dkind), arr in zip(aligned_half, blk_half)
-            if arr is not None
-        }
-        sfc_1d = {
-            name: _extract_sfc_flat(arr, _dtype_from_kind(dkind, work_dtype), blk_spatial)
-            for (name, _, dkind), arr in zip(aligned_sfc, blk_sfc)
-            if arr is not None
-        }
         budget_ctx = resource_budget(eff_budget) if eff_budget is not None else nullcontext()
         with budget_ctx, scoped_threads(num_threads):
+            full_2d = {
+                name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
+                for (name, _, dkind), arr in zip(aligned_full, blk_full)
+                if arr is not None
+            }
+            half_2d = {
+                name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
+                for (name, _, dkind), arr in zip(aligned_half, blk_half)
+                if arr is not None
+            }
+            sfc_1d = {
+                name: _extract_sfc_flat(arr, _dtype_from_kind(dkind, work_dtype), blk_spatial)
+                for (name, _, dkind), arr in zip(aligned_sfc, blk_sfc)
+                if arr is not None
+            }
             raw_res = (
                 kernel(full_2d, half_2d, sfc_1d, refs_typed)
                 if (pass_refs or ref_profiles)
                 else kernel(full_2d, half_2d, sfc_1d)
             )
 
-        outs: list[np.ndarray] = []
-        for key, kind, _ in output_specs:
-            val = np.asarray(raw_res[key])
-            if kind in ("full", "half"):
-                outs.append(restore_3d(val, blk_spatial, blk_v_axis))
-            else:
-                outs.append(val.reshape(blk_spatial))
-        return tuple(outs)
+            outs: list[np.ndarray] = []
+            for key, kind, _ in output_specs:
+                val = np.asarray(raw_res[key])
+                if kind in ("full", "half"):
+                    outs.append(restore_3d(val, blk_spatial, blk_v_axis))
+                else:
+                    outs.append(val.reshape(blk_spatial))
+            return tuple(outs)
 
     stitched: dict[str, Any] | None = None
     if has_lazy:
@@ -978,62 +962,64 @@ def run_multi_field_column_op(
         )
         half_vdim_for_slice = ph_vdim_resolved or (f"{vdim}_half" if vdim is not None else None)
 
-        for sel in selections:
-            if is_da and sel:
-                p_blk = primary.isel(sel)
-                blk_shape = tuple(int(s) for s in p_blk.shape)
-                blk_v_axis = p_blk.dims.index(vdim) if vdim is not None else v_axis
-                blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
-            else:
-                blk_v_axis = v_axis
-                blk_spatial = spatial_shape
+        loop_budget_ctx = resource_budget(eff_budget) if eff_budget is not None else nullcontext()
+        with loop_budget_ctx, scoped_threads(num_threads):
+            for sel in selections:
+                if is_da and sel:
+                    p_blk = primary.isel(sel)
+                    blk_shape = tuple(int(s) for s in p_blk.shape)
+                    blk_v_axis = p_blk.dims.index(vdim) if vdim is not None else v_axis
+                    blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
+                else:
+                    blk_v_axis = v_axis
+                    blk_spatial = spatial_shape
 
-            blk_full_in = [
-                _extract_eager_column_item(
-                    val, sel, is_da=is_da, dims=prim_dims, vdim=vdim, v_axis=v_axis
-                )
-                for _, val, _ in aligned_full
-            ]
-            blk_half_in = [
-                _extract_eager_column_item(
-                    val,
-                    sel,
-                    is_da=is_da,
-                    dims=half_dims,
-                    vdim=half_vdim_for_slice,
-                    v_axis=v_axis,
-                )
-                for _, val, _ in aligned_half
-            ]
-            blk_sfc_in = [
-                _extract_eager_column_sfc(val, sel, is_da=is_da, spatial_dims=spatial_dims)
-                for _, val, _ in aligned_sfc
-            ]
+                blk_full_in = [
+                    _extract_eager_column_item(
+                        val, sel, is_da=is_da, dims=prim_dims, vdim=vdim, v_axis=v_axis
+                    )
+                    for _, val, _ in aligned_full
+                ]
+                blk_half_in = [
+                    _extract_eager_column_item(
+                        val,
+                        sel,
+                        is_da=is_da,
+                        dims=half_dims,
+                        vdim=half_vdim_for_slice,
+                        v_axis=v_axis,
+                    )
+                    for _, val, _ in aligned_half
+                ]
+                blk_sfc_in = [
+                    _extract_eager_column_sfc(val, sel, is_da=is_da, spatial_dims=spatial_dims)
+                    for _, val, _ in aligned_sfc
+                ]
 
-            out_tuple = _run_block(blk_full_in, blk_half_in, blk_sfc_in, blk_v_axis, blk_spatial)
-            out_blk = {key: out_tuple[i] for i, (key, _, _) in enumerate(output_specs)}
-            if len(selections) == 1:
-                stitched = out_blk
-                break
+                out_tuple = _run_block(blk_full_in, blk_half_in, blk_sfc_in, blk_v_axis, blk_spatial)
+                out_blk = {key: out_tuple[i] for i, (key, _, _) in enumerate(output_specs)}
+                if len(selections) == 1:
+                    stitched = out_blk
+                    break
 
-            assert is_da and vdim is not None
-            if stitched is None:
-                stitched = {}
+                assert is_da and vdim is not None
+                if stitched is None:
+                    stitched = {}
+                    for key, kind, _ in output_specs:
+                        if kind == "full":
+                            shape_k = (*full_shape[:v_axis], nlev, *full_shape[v_axis + 1 :])
+                        elif kind == "half":
+                            shape_k = (*full_shape[:v_axis], nlev + 1, *full_shape[v_axis + 1 :])
+                        else:
+                            shape_k = tuple(int(primary.sizes[d]) for d in spatial_dims)
+                        stitched[key] = np.empty(shape_k, dtype=out_blk[key].dtype)
+
                 for key, kind, _ in output_specs:
-                    if kind == "full":
-                        shape_k = (*full_shape[:v_axis], nlev, *full_shape[v_axis + 1 :])
-                    elif kind == "half":
-                        shape_k = (*full_shape[:v_axis], nlev + 1, *full_shape[v_axis + 1 :])
-                    else:
-                        shape_k = tuple(int(primary.sizes[d]) for d in spatial_dims)
-                    stitched[key] = np.empty(shape_k, dtype=out_blk[key].dtype)
-
-            for key, kind, _ in output_specs:
-                dims_k = prim_dims if kind == "full" else (half_dims if kind == "half" else spatial_dims)
-                target = tuple(sel.get(d, slice(None)) for d in dims_k)
-                stitched[key][target] = out_blk[key]
-            out_tuple = ()
-            out_blk = {}
+                    dims_k = prim_dims if kind == "full" else (half_dims if kind == "half" else spatial_dims)
+                    target = tuple(sel.get(d, slice(None)) for d in dims_k)
+                    _stitch_target_into(stitched[key], out_blk[key], target)
+                out_tuple = ()
+                out_blk = {}
 
     assert stitched is not None
     if not is_da:
