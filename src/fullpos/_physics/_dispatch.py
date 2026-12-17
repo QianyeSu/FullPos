@@ -593,14 +593,14 @@ def run_pointwise_slabbed(
                                 for p in block_res
                             )
                         for buf, part in zip(out_multi, block_res):
-                            buf[target] = part
+                            _stitch_target_into(buf, np.asarray(part), target)
                     else:
                         if out_single is None:
                             out_single = np.empty(
                                 eager_primary.shape,
                                 dtype=np.dtype(np.asarray(block_res).dtype),
                             )
-                        out_single[target] = block_res
+                        _stitch_target_into(out_single, np.asarray(block_res), target)
                 raw_out: Any = out_multi if out_multi is not None else out_single
                 return _wrap_pointwise_outputs(
                     raw_out,
@@ -728,6 +728,27 @@ def _resolve_column_ranges(
     return list(_iter_fixed_vertical_ranges(nlev, step_hint, direction=direction))
 
 
+@lru_cache(maxsize=1)
+def _get_stitch_slab_into() -> Any:
+    return load_native_fn("stitch_slab_into")
+
+
+def _stitch_target_into(dst: np.ndarray, src: np.ndarray, target: tuple[slice, ...]) -> None:
+    if (
+        dst.ndim > 0
+        and dst.flags.c_contiguous
+        and src.flags.c_contiguous
+        and dst.dtype == src.dtype
+        and dst.ndim == src.ndim
+        and all(s.step is None and (s.start is None or s.start >= 0) for s in target)
+        and not np.shares_memory(dst, src)
+    ):
+        starts = [0 if s.start is None else int(s.start) for s in target]
+        _get_stitch_slab_into()(dst, src, starts)
+        return
+    dst[target] = src
+
+
 def _stitch_column_outputs(
     block_results: Sequence[tuple[dict[str, slice], Any]],
     template: xr.DataArray | None,
@@ -751,7 +772,7 @@ def _stitch_column_outputs(
             buf = np.empty(out_shape, dtype=sample_arr.dtype)
             for selection, res_map in block_results:
                 target = tuple(selection.get(d, slice(None)) for d in out_dims)
-                buf[target] = np.asarray(res_map[key])
+                _stitch_target_into(buf, np.asarray(res_map[key]), target)
             stitched[str(key)] = buf
         return stitched
 
@@ -759,7 +780,7 @@ def _stitch_column_outputs(
     buf = np.empty(out_shape, dtype=first_arr.dtype)
     for selection, res_val in block_results:
         target = tuple(selection.get(d, slice(None)) for d in out_dims)
-        buf[target] = np.asarray(res_val)
+        _stitch_target_into(buf, np.asarray(res_val), target)
     return buf
 
 
@@ -948,12 +969,12 @@ def run_column_streamed(
                         break
                 block_results.append((selection, acc.finalize(consume=True)))
 
-    stitched = _stitch_column_outputs(
-        block_results,
-        template,
-        vdim=vdim,
-        drop_vertical_dim=drop_vertical_dim,
-    )
+            stitched = _stitch_column_outputs(
+                block_results,
+                template,
+                vdim=vdim,
+                drop_vertical_dim=drop_vertical_dim,
+            )
     return _wrap_column_output(
         stitched,
         template,

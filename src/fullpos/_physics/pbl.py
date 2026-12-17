@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 from typing import TYPE_CHECKING, Any, Union
 
@@ -32,6 +33,7 @@ from ._dispatch import (
     _as_contiguous_work_array,
     _extract_eager_array,
     _resolve_work_dtype,
+    _stitch_target_into,
     preserve_coords,
     run_column_streamed,
     run_pointwise_slabbed,
@@ -207,16 +209,75 @@ def _normalize_axis(axis: int, ndim: int) -> int:
     return ax
 
 
-def _chunk_to_2d(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
-    moved = arr if v_axis == 0 else np.moveaxis(arr, v_axis, 0)
-    nlev_c = moved.shape[0]
-    ncol_c = moved.size // max(1, nlev_c)
+_RUST_PACK_DTYPES = frozenset((
+    np.dtype(np.float32),
+    np.dtype(np.float64),
+    np.dtype(np.int32),
+    np.dtype(np.bool_),
+    np.dtype(np.uint8),
+    np.dtype(np.uint32),
+))
+_RUST_FLOAT_DTYPES = frozenset((np.dtype(np.float32), np.dtype(np.float64)))
+
+
+@lru_cache(maxsize=1)
+def _get_pack_vertical_2d() -> Any:
+    return load_native_fn("pack_vertical_to_2d")
+
+
+@lru_cache(maxsize=1)
+def _get_unpack_vertical_2d() -> Any:
+    return load_native_fn("unpack_2d_to_vertical")
+
+
+def _pack_vertical_2d(
+    arr: np.ndarray,
+    v_axis: int,
+    dtype: np.dtype[Any],
+    layout: str,
+) -> np.ndarray:
+    dt = np.dtype(dtype)
+    ax = _normalize_axis(v_axis, arr.ndim)
+    if dt in _RUST_PACK_DTYPES:
+        src = arr
+        if src.dtype != dt and not (src.dtype in _RUST_FLOAT_DTYPES and dt in _RUST_FLOAT_DTYPES):
+            src = np.asarray(src, dtype=dt)
+        return _get_pack_vertical_2d()(src, ax, dt, layout)
+    target_ax = -1 if layout == "col_lev" else 0
+    norm_target = arr.ndim - 1 if target_ax < 0 else target_ax
+    moved = arr if ax == norm_target else np.moveaxis(arr, ax, target_ax)
+    nlev_c = moved.shape[target_ax]
+    ncol_c = int(math.prod(s for i, s in enumerate(arr.shape) if i != ax))
     contig = (
         moved
-        if (moved.dtype == dtype and moved.flags.c_contiguous)
-        else np.ascontiguousarray(moved, dtype=dtype)
+        if (moved.dtype == dt and moved.flags.c_contiguous)
+        else np.ascontiguousarray(moved, dtype=dt)
     )
-    return contig.reshape((nlev_c, ncol_c))
+    out_shape = (ncol_c, nlev_c) if layout == "col_lev" else (nlev_c, ncol_c)
+    return contig.reshape(out_shape)
+
+
+def _unpack_vertical_2d(
+    arr_2d: np.ndarray,
+    spatial_shape: tuple[int, ...],
+    v_axis: int,
+    layout: str,
+) -> np.ndarray:
+    if arr_2d.dtype in _RUST_PACK_DTYPES:
+        return _get_unpack_vertical_2d()(arr_2d, spatial_shape, v_axis, layout)
+    out_ndim = len(spatial_shape) + 1
+    ax = _normalize_axis(v_axis, out_ndim)
+    if layout == "col_lev":
+        nlev_c = arr_2d.shape[1]
+        reshaped = arr_2d.reshape((*spatial_shape, nlev_c))
+        return reshaped if ax == out_ndim - 1 else np.moveaxis(reshaped, -1, ax)
+    nlev_c = arr_2d.shape[0]
+    reshaped = arr_2d.reshape((nlev_c, *spatial_shape))
+    return reshaped if ax == 0 else np.moveaxis(reshaped, 0, ax)
+
+
+def _chunk_to_2d(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
+    return _pack_vertical_2d(arr, v_axis, dtype, "lev_col")
 
 
 def _restore_3d_from_2d(
@@ -224,9 +285,7 @@ def _restore_3d_from_2d(
     spatial_shape: tuple[int, ...],
     v_axis: int,
 ) -> np.ndarray:
-    nlev_c = arr_2d.shape[0]
-    reshaped = arr_2d.reshape((nlev_c, *spatial_shape))
-    return reshaped if v_axis == 0 else np.moveaxis(reshaped, 0, v_axis)
+    return _unpack_vertical_2d(arr_2d, spatial_shape, v_axis, "lev_col")
 
 
 def _align_3d_input(primary: Any, item: Any, primary_shape: tuple[int, ...], name: str) -> Any:
@@ -707,31 +766,31 @@ def _run_3d_column_op(
             _, out_blk = _run_block(sel)
             block_outputs.append((sel, out_blk))
 
-    if len(block_outputs) == 1:
-        stitched: Any = block_outputs[0][1]
-    else:
-        assert is_da and vdim is not None
-        out_3d_dims = tuple(str(d) for d in primary.dims)
-        out_2d_dims = spatial_dims
-        first_blk = block_outputs[0][1]
-
-        def _stitch_key(items: Sequence[tuple[dict[str, slice], np.ndarray]]) -> np.ndarray:
-            sample = np.asarray(items[0][1])
-            dims_for_key = out_3d_dims if sample.ndim == len(out_3d_dims) else out_2d_dims
-            full_shape = tuple(int(primary.sizes[d]) for d in dims_for_key)
-            buf = np.empty(full_shape, dtype=sample.dtype)
-            for sel, part in items:
-                target = tuple(sel.get(d, slice(None)) for d in dims_for_key)
-                buf[target] = part
-            return buf
-
-        if isinstance(first_blk, dict):
-            stitched = {
-                k: _stitch_key([(sel, blk[k]) for sel, blk in block_outputs])
-                for k in first_blk
-            }
+        if len(block_outputs) == 1:
+            stitched: Any = block_outputs[0][1]
         else:
-            stitched = _stitch_key(block_outputs)
+            assert is_da and vdim is not None
+            out_3d_dims = tuple(str(d) for d in primary.dims)
+            out_2d_dims = spatial_dims
+            first_blk = block_outputs[0][1]
+
+            def _stitch_key(items: Sequence[tuple[dict[str, slice], np.ndarray]]) -> np.ndarray:
+                sample = np.asarray(items[0][1])
+                dims_for_key = out_3d_dims if sample.ndim == len(out_3d_dims) else out_2d_dims
+                full_shape = tuple(int(primary.sizes[d]) for d in dims_for_key)
+                buf = np.empty(full_shape, dtype=sample.dtype)
+                for sel, part in items:
+                    target = tuple(sel.get(d, slice(None)) for d in dims_for_key)
+                    _stitch_target_into(buf, np.asarray(part), target)
+                return buf
+
+            if isinstance(first_blk, dict):
+                stitched = {
+                    k: _stitch_key([(sel, blk[k]) for sel, blk in block_outputs])
+                    for k in first_blk
+                }
+            else:
+                stitched = _stitch_key(block_outputs)
 
     if not is_da:
         return stitched

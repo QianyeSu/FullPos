@@ -242,6 +242,25 @@ def gather_2d_bbox(
 ) -> NDArray[Any]: ...
 def wrap_longitudes(lons: Any, target_west: float) -> NDArray[np.float64]: ...
 
+# --- layout_transpose.rs ---
+def pack_vertical_to_2d(
+    arr: Any,
+    v_axis: int,
+    target_dtype: Any | None = None,
+    layout: str = "lev_col",
+) -> NDArray[Any]: ...
+def unpack_2d_to_vertical(
+    arr_2d: Any,
+    spatial_shape: Sequence[int],
+    v_axis: int,
+    layout: str = "lev_col",
+) -> NDArray[Any]: ...
+def stitch_slab_into(
+    dst: NDArray[Any],
+    src: NDArray[Any],
+    starts: Sequence[int],
+) -> None: ...
+
 # --- column_integral.rs ---
 def column_integral(
     values: Any,

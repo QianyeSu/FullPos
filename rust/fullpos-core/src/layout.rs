@@ -1,12 +1,18 @@
 //! Shared array layout, masking, and cache-blocked contiguous transpose helpers.
 
+use std::mem::MaybeUninit;
+
 use rayon::prelude::*;
 
-use crate::precision::FullposFloat;
+use crate::precision::{FullposFloat, PAR_WORK_THRESHOLD};
+use crate::streaming::{for_each_col_tile_work, should_parallelize};
 
 const MASK_PAR_THRESHOLD: usize = 16_384;
 const TRANSPOSE_BLOCK_2D: usize = 32;
 const TRANSPOSE_BLOCK_3D: usize = 16;
+const PACK_TILE_C: usize = 64;
+const PACK_TILE_K: usize = 16;
+const STITCH_CHUNK_BYTES: usize = 262_144;
 
 /// Apply an optional validity mask (`true` = valid, `false` = invalid/NaN) across `nfields`
 /// fields of length `nsrc`, returning `None` when no mask is supplied or all entries are valid.
@@ -99,7 +105,6 @@ pub fn transpose_2d_row_to_col<T: Copy>(src: &[T], rows: usize, cols: usize) -> 
     }
     dst
 }
-
 /// Cache-blocked transpose from contiguous row-major `(d0, d1, d2)` to Fortran column-major
 /// `(d0, d1, d2)` layout (`dst[(k * d1 + j) * d0 + i] = src[(i * d1 + j) * d2 + k]`).
 pub fn transpose_3d_row_to_col<T: Copy>(src: &[T], d0: usize, d1: usize, d2: usize) -> Vec<T> {
@@ -137,6 +142,525 @@ pub fn transpose_3d_row_to_col<T: Copy>(src: &[T], d0: usize, d1: usize, d2: usi
         }
     }
     dst
+}
+
+/// Target 2D column layout for vertical pack/unpack helpers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColumnLayout {
+    /// `(nlev, ncol)` C-contiguous.
+    LevCol,
+    /// `(ncol, nlev)` C-contiguous.
+    ColLev,
+}
+
+#[derive(Clone, Copy)]
+struct SyncUninitPtr<T>(*mut MaybeUninit<T>);
+unsafe impl<T> Send for SyncUninitPtr<T> {}
+unsafe impl<T> Sync for SyncUninitPtr<T> {}
+
+impl<T> SyncUninitPtr<T> {
+    #[inline(always)]
+    unsafe fn write_at(self, idx: usize, val: T) {
+        unsafe {
+            (*self.0.add(idx)).write(val);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn add(self, count: usize) -> *mut MaybeUninit<T> {
+        unsafe { self.0.add(count) }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SyncConstBytePtr(pub *const u8);
+unsafe impl Send for SyncConstBytePtr {}
+unsafe impl Sync for SyncConstBytePtr {}
+
+impl SyncConstBytePtr {
+    #[inline(always)]
+    unsafe fn add(self, count: usize) -> *const u8 {
+        unsafe { self.0.add(count) }
+    }
+
+    #[inline(always)]
+    unsafe fn offset(self, count: isize) -> *const u8 {
+        unsafe { self.0.offset(count) }
+    }
+
+    #[inline(always)]
+    fn cast<T>(self) -> *const T {
+        self.0.cast::<T>()
+    }
+
+    #[inline(always)]
+    fn as_ptr(self) -> *const u8 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SyncMutBytePtr(pub *mut u8);
+unsafe impl Send for SyncMutBytePtr {}
+unsafe impl Sync for SyncMutBytePtr {}
+
+impl SyncMutBytePtr {
+    #[inline(always)]
+    unsafe fn add(self, count: usize) -> *mut u8 {
+        unsafe { self.0.add(count) }
+    }
+
+    #[inline(always)]
+    fn as_ptr(self) -> *mut u8 {
+        self.0
+    }
+}
+
+#[inline]
+fn alloc_uninit_vec<T>(len: usize) -> Vec<MaybeUninit<T>> {
+    let mut v = Vec::with_capacity(len);
+    // Safety: `MaybeUninit<T>` has no validity invariant.
+    unsafe { v.set_len(len) };
+    v
+}
+
+#[inline]
+unsafe fn assume_init_vec<T>(v: Vec<MaybeUninit<T>>) -> Vec<T> {
+    let mut md = std::mem::ManuallyDrop::new(v);
+    unsafe { Vec::from_raw_parts(md.as_mut_ptr().cast::<T>(), md.len(), md.capacity()) }
+}
+
+/// Sequential L1/L2-tiled transpose `(rows, cols) -> (cols, rows)` into `MaybeUninit`.
+#[inline]
+fn transpose_2d_seq<S: Copy, D: Copy>(
+    src: &[S],
+    dst: &mut [MaybeUninit<D>],
+    rows: usize,
+    cols: usize,
+    cast: fn(S) -> D,
+) {
+    for r0 in (0..rows).step_by(PACK_TILE_C) {
+        let r1 = (r0 + PACK_TILE_C).min(rows);
+        for c0 in (0..cols).step_by(PACK_TILE_K) {
+            let c1 = (c0 + PACK_TILE_K).min(cols);
+            for r in r0..r1 {
+                let s_row = &src[r * cols..r * cols + cols];
+                for c in c0..c1 {
+                    dst[c * rows + r].write(cast(s_row[c]));
+                }
+            }
+        }
+    }
+}
+
+/// Rayon-parallel L1/L2-tiled transpose `(rows, cols) -> (cols, rows)` into `MaybeUninit`.
+fn transpose_2d_tiled<S: Copy + Sync, D: Copy + Send>(
+    src: &[S],
+    dst: &mut [MaybeUninit<D>],
+    rows: usize,
+    cols: usize,
+    cast: fn(S) -> D,
+) {
+    let total = rows * cols;
+    if total == 0 {
+        return;
+    }
+    if total < PAR_WORK_THRESHOLD || !should_parallelize(total) {
+        transpose_2d_seq(src, dst, rows, cols, cast);
+        return;
+    }
+    let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
+    let dst_p = SyncUninitPtr(dst.as_mut_ptr());
+
+    if rows >= cols {
+        for_each_col_tile_work(rows, total, |r_start, r_end| {
+            for r0 in (r_start..r_end).step_by(PACK_TILE_C) {
+                let r1 = (r0 + PACK_TILE_C).min(r_end);
+                for c0 in (0..cols).step_by(PACK_TILE_K) {
+                    let c1 = (c0 + PACK_TILE_K).min(cols);
+                    for r in r0..r1 {
+                        let s_row = unsafe { src_p.cast::<S>().add(r * cols) };
+                        for c in c0..c1 {
+                            unsafe {
+                                dst_p.write_at(c * rows + r, cast(*s_row.add(c)));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        for_each_col_tile_work(cols, total, |c_start, c_end| {
+            for c0 in (c_start..c_end).step_by(PACK_TILE_C) {
+                let c1 = (c0 + PACK_TILE_C).min(c_end);
+                for r0 in (0..rows).step_by(PACK_TILE_K) {
+                    let r1 = (r0 + PACK_TILE_K).min(rows);
+                    for c in c0..c1 {
+                        let d_base = c * rows;
+                        for r in r0..r1 {
+                            unsafe {
+                                let v = *src_p.cast::<S>().add(r * cols + c);
+                                dst_p.write_at(d_base + r, cast(v));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Pack C-contiguous `(n_outer, nlev, n_inner)` -> `LevCol` `(nlev, ncol)` or `ColLev` `(ncol, nlev)`.
+pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
+    src: &[S],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+    cast: fn(S) -> D,
+) -> Vec<D> {
+    let ncol = n_outer * n_inner;
+    let total = nlev * ncol;
+    let mut dst = alloc_uninit_vec::<D>(total);
+    if total == 0 {
+        return unsafe { assume_init_vec(dst) };
+    }
+    let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
+    let dst_p = SyncUninitPtr(dst.as_mut_ptr());
+
+    match layout {
+        ColumnLayout::LevCol => {
+            if n_inner == 1 {
+                transpose_2d_tiled(src, &mut dst, ncol, nlev, cast);
+            } else if n_outer == 1 {
+                for_each_col_tile_work(total, total, |s, e| {
+                    for i in s..e {
+                        unsafe {
+                            dst_p.write_at(i, cast(*src_p.cast::<S>().add(i)));
+                        }
+                    }
+                });
+            } else {
+                let pairs = n_outer * nlev;
+                for_each_col_tile_work(pairs, total, |p_start, p_end| {
+                    for idx in p_start..p_end {
+                        let o = idx / nlev;
+                        let k = idx % nlev;
+                        let s_off = (o * nlev + k) * n_inner;
+                        let d_off = (k * n_outer + o) * n_inner;
+                        for i in 0..n_inner {
+                            unsafe {
+                                dst_p.write_at(d_off + i, cast(*src_p.cast::<S>().add(s_off + i)));
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        ColumnLayout::ColLev => {
+            if n_inner == 1 {
+                for_each_col_tile_work(total, total, |s, e| {
+                    for i in s..e {
+                        unsafe {
+                            dst_p.write_at(i, cast(*src_p.cast::<S>().add(i)));
+                        }
+                    }
+                });
+            } else if n_outer == 1 {
+                transpose_2d_tiled(src, &mut dst, nlev, n_inner, cast);
+            } else {
+                let chunk = nlev * n_inner;
+                for_each_col_tile_work(n_outer, total, |o_start, o_end| {
+                    for o in o_start..o_end {
+                        let s_o = unsafe {
+                            std::slice::from_raw_parts(src_p.cast::<S>().add(o * chunk), chunk)
+                        };
+                        let d_o =
+                            unsafe { std::slice::from_raw_parts_mut(dst_p.add(o * chunk), chunk) };
+                        transpose_2d_seq(s_o, d_o, nlev, n_inner, cast);
+                    }
+                });
+            }
+        }
+    }
+    unsafe { assume_init_vec(dst) }
+}
+
+#[inline]
+fn spatial_byte_offset(
+    mut col: usize,
+    spatial_shape: &[usize],
+    spatial_strides: &[isize],
+) -> isize {
+    let mut off: isize = 0;
+    for d in (0..spatial_shape.len()).rev() {
+        let dim = spatial_shape[d];
+        let idx = col % dim;
+        col /= dim;
+        off += (idx as isize) * spatial_strides[d];
+    }
+    off
+}
+
+/// Pack arbitrary strided (or unaligned) N-D array into `LevCol` `(nlev, ncol)` or `ColLev` `(ncol, nlev)`.
+///
+/// # Safety
+/// `src_p` must be valid for all offsets reachable by `shape` and `strides`.
+pub unsafe fn pack_strided<S: Copy + Sync, D: Copy + Send>(
+    src_p: SyncConstBytePtr,
+    shape: &[usize],
+    strides: &[isize],
+    v_axis: usize,
+    layout: ColumnLayout,
+    cast: fn(S) -> D,
+) -> Vec<D> {
+    let nlev = shape[v_axis];
+    let spatial_shape: Vec<usize> = shape
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != v_axis)
+        .map(|(_, &s)| s)
+        .collect();
+    let spatial_strides: Vec<isize> = strides
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != v_axis)
+        .map(|(_, &st)| st)
+        .collect();
+    let ncol: usize = spatial_shape.iter().product();
+    let total = nlev * ncol;
+    let mut dst = alloc_uninit_vec::<D>(total);
+    if total == 0 {
+        return unsafe { assume_init_vec(dst) };
+    }
+
+    let v_stride = strides[v_axis];
+    let dst_p = SyncUninitPtr(dst.as_mut_ptr());
+
+    for_each_col_tile_work(ncol, total, |c_start, c_end| {
+        let mut col_offsets = Vec::with_capacity(PACK_TILE_C);
+        for c0 in (c_start..c_end).step_by(PACK_TILE_C) {
+            let c1 = (c0 + PACK_TILE_C).min(c_end);
+            col_offsets.clear();
+            for c in c0..c1 {
+                col_offsets.push(spatial_byte_offset(c, &spatial_shape, &spatial_strides));
+            }
+            for k0 in (0..nlev).step_by(PACK_TILE_K) {
+                let k1 = (k0 + PACK_TILE_K).min(nlev);
+                match layout {
+                    ColumnLayout::LevCol => {
+                        for k in k0..k1 {
+                            let d_base = k * ncol;
+                            let k_off = (k as isize) * v_stride;
+                            for (ci, &c_off) in col_offsets.iter().enumerate() {
+                                unsafe {
+                                    let val =
+                                        src_p.offset(c_off + k_off).cast::<S>().read_unaligned();
+                                    dst_p.write_at(d_base + c0 + ci, cast(val));
+                                }
+                            }
+                        }
+                    }
+                    ColumnLayout::ColLev => {
+                        for (ci, &c_off) in col_offsets.iter().enumerate() {
+                            let d_base = (c0 + ci) * nlev;
+                            for k in k0..k1 {
+                                unsafe {
+                                    let val = src_p
+                                        .offset(c_off + (k as isize) * v_stride)
+                                        .cast::<S>()
+                                        .read_unaligned();
+                                    dst_p.write_at(d_base + k, cast(val));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    unsafe { assume_init_vec(dst) }
+}
+
+/// Unpack C-contiguous 2D array into `(*spatial_before, nlev, *spatial_after)`.
+pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
+    src: &[T],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<T> {
+    let ncol = n_outer * n_inner;
+    let total = nlev * ncol;
+    let mut dst = alloc_uninit_vec::<T>(total);
+    if total == 0 {
+        return unsafe { assume_init_vec(dst) };
+    }
+    let id = |x: T| x;
+    let dst_p = SyncUninitPtr(dst.as_mut_ptr());
+    let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
+
+    match layout {
+        ColumnLayout::LevCol => {
+            if n_inner == 1 {
+                transpose_2d_tiled(src, &mut dst, nlev, ncol, id);
+            } else {
+                let pairs = n_outer * nlev;
+                for_each_col_tile_work(pairs, total, |p_start, p_end| {
+                    for idx in p_start..p_end {
+                        let o = idx / nlev;
+                        let k = idx % nlev;
+                        let s_off = (k * n_outer + o) * n_inner;
+                        let d_off = (o * nlev + k) * n_inner;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src_p.cast::<T>().add(s_off),
+                                dst_p.add(d_off).cast::<T>(),
+                                n_inner,
+                            );
+                        }
+                    }
+                });
+            }
+        }
+        ColumnLayout::ColLev => {
+            if n_outer == 1 {
+                transpose_2d_tiled(src, &mut dst, n_inner, nlev, id);
+            } else {
+                let chunk = nlev * n_inner;
+                for_each_col_tile_work(n_outer, total, |o_start, o_end| {
+                    for o in o_start..o_end {
+                        let s_o = unsafe {
+                            std::slice::from_raw_parts(src_p.cast::<T>().add(o * chunk), chunk)
+                        };
+                        let d_o =
+                            unsafe { std::slice::from_raw_parts_mut(dst_p.add(o * chunk), chunk) };
+                        transpose_2d_seq(s_o, d_o, n_inner, nlev, id);
+                    }
+                });
+            }
+        }
+    }
+    unsafe { assume_init_vec(dst) }
+}
+
+/// Unpack strided or unaligned 2D array into `(*spatial_before, nlev, *spatial_after)`.
+///
+/// # Safety
+/// `src_p` must be valid for all offsets in `0..rows` and `0..cols` with strides `s0`, `s1`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn unpack_strided_2d<T: Copy + Send + Sync>(
+    src_p: SyncConstBytePtr,
+    rows: usize,
+    cols: usize,
+    s0: isize,
+    s1: isize,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<T> {
+    let nelem = rows * cols;
+    let mut tmp = alloc_uninit_vec::<T>(nelem);
+    let tmp_p = SyncUninitPtr(tmp.as_mut_ptr());
+    for_each_col_tile_work(rows, nelem, |r_start, r_end| {
+        for r in r_start..r_end {
+            let r_off = (r as isize) * s0;
+            for c in 0..cols {
+                unsafe {
+                    let val = src_p
+                        .offset(r_off + (c as isize) * s1)
+                        .cast::<T>()
+                        .read_unaligned();
+                    tmp_p.write_at(r * cols + c, val);
+                }
+            }
+        }
+    });
+    let tmp_init = unsafe { assume_init_vec(tmp) };
+    unpack_c_contiguous(&tmp_init, n_outer, nlev, n_inner, layout)
+}
+
+/// Copy a C-contiguous `src` slab into `dst` at `starts` using Rayon parallel byte chunks.
+///
+/// # Safety
+/// `dst_p` and `src_p` must be valid, non-overlapping, and cover the bounds implied by
+/// `dst_shape`, `src_shape`, `starts`, and `itemsize`.
+pub unsafe fn stitch_bytes_into(
+    dst_p: SyncMutBytePtr,
+    src_p: SyncConstBytePtr,
+    dst_shape: &[usize],
+    src_shape: &[usize],
+    starts: &[usize],
+    itemsize: usize,
+) {
+    let ndim = dst_shape.len();
+    if ndim == 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_p.as_ptr(), dst_p.as_ptr(), itemsize);
+        }
+        return;
+    }
+    let src_nelem: usize = src_shape.iter().product();
+    if src_nelem == 0 {
+        return;
+    }
+    let total_bytes = src_nelem * itemsize;
+
+    let mut split = ndim;
+    while split > 0 && starts[split - 1] == 0 && src_shape[split - 1] == dst_shape[split - 1] {
+        split -= 1;
+    }
+    let use_par = total_bytes >= STITCH_CHUNK_BYTES && should_parallelize(total_bytes);
+
+    if split <= 1 {
+        let lead_stride_bytes: usize = dst_shape[1..].iter().product::<usize>() * itemsize;
+        let base_off = if split == 1 {
+            starts[0] * lead_stride_bytes
+        } else {
+            0
+        };
+        if use_par {
+            let n_chunks = total_bytes.div_ceil(STITCH_CHUNK_BYTES);
+            (0..n_chunks).into_par_iter().for_each(|ci| {
+                let off = ci * STITCH_CHUNK_BYTES;
+                let len = (total_bytes - off).min(STITCH_CHUNK_BYTES);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_p.add(off), dst_p.add(base_off + off), len);
+                }
+            });
+        } else {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_p.as_ptr(), dst_p.add(base_off), total_bytes);
+            }
+        }
+    } else {
+        let row_bytes: usize = src_shape[split..].iter().product::<usize>() * itemsize;
+        let outer_count: usize = src_shape[..split].iter().product();
+        let mut dst_strides = vec![itemsize; ndim];
+        for d in (0..ndim.saturating_sub(1)).rev() {
+            dst_strides[d] = dst_strides[d + 1] * dst_shape[d + 1];
+        }
+        let run_row = |o: usize| {
+            let mut rem = o;
+            let mut d_off = 0usize;
+            for d in (0..split).rev() {
+                let dim = src_shape[d];
+                let idx = rem % dim;
+                rem /= dim;
+                d_off += (starts[d] + idx) * dst_strides[d];
+            }
+            let s_off = o * row_bytes;
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_p.add(s_off), dst_p.add(d_off), row_bytes);
+            }
+        };
+        if use_par {
+            (0..outer_count).into_par_iter().for_each(run_row);
+        } else {
+            (0..outer_count).for_each(run_row);
+        }
+    }
 }
 
 #[cfg(test)]

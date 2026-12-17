@@ -19,6 +19,7 @@ mod gridbox_stats;
 mod horizontal;
 mod hybrid_dynamics;
 mod lam_ezone;
+mod layout_transpose;
 mod mass_correction;
 mod nabla;
 mod ocean;
@@ -191,6 +192,7 @@ fn _fullpos_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     column_integral::register(m)?;
     constants::register(m)?;
     lam_ezone::register(m)?;
+    layout_transpose::register(m)?;
     mass_correction::register(m)?;
     nabla::register(m)?;
     ocean::register(m)?;
