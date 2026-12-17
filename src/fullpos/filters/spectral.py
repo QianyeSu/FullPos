@@ -20,6 +20,7 @@ from .._resource_budget import (
     OperatorCostProfile,
     ResourceBudget,
     _resolve_per_worker_budget_bytes,
+    _validate_chunk_size_arg,
     get_active_resource_budget,
     resolve_slab_chunk_size,
     scoped_threads,
@@ -44,7 +45,7 @@ from ..metadata import (
     resolve_source_grid,
 )
 from ..native import add_native_runtime_dir
-from ..spectral import _slice_batch_contiguous
+from ..spectral import _can_monolithic_auto_slab, _slice_batch_contiguous
 from .core import SpectralFilter
 from .profiles import (
     cesaro_filter_profile,
@@ -219,6 +220,48 @@ def _resolve_grid_filter_chunk_size(
     return max(1, int(nfields)) if nfields <= 1 else eff
 
 
+def _resolve_eager_filter_chunk_size(
+    arr: np.ndarray,
+    *,
+    grid: GaussianGrid,
+    ntrunc: int,
+    nfields: int,
+    work_dtype: np.dtype[Any],
+    chunk_size: int | Literal["auto"] | None,
+    op_name: str,
+    extra_fixed_bytes: int = 0,
+) -> int:
+    """Resolve slab chunk size for eager grid filters, skipping budget planning when monolithic."""
+    if nfields <= 1:
+        _validate_chunk_size_arg(chunk_size, max(1, nfields))
+        return max(1, int(nfields))
+    if chunk_size is None or (
+        isinstance(chunk_size, int) and not isinstance(chunk_size, bool) and chunk_size >= nfields
+    ):
+        _validate_chunk_size_arg(chunk_size, max(1, nfields))
+        return nfields
+    if _can_monolithic_auto_slab(
+        arr,
+        nfield=nfields,
+        work_dtype=work_dtype,
+        chunk_size=chunk_size,
+    ):
+        return nfields
+    backend = _import_native_filter_backend()
+    pl = _native_pl(grid)
+    return _resolve_grid_filter_chunk_size(
+        backend,
+        grid=grid,
+        pl=pl,
+        ntrunc=ntrunc,
+        nfields=nfields,
+        itemsize=work_dtype.itemsize,
+        chunk_size=chunk_size,
+        op_name=op_name,
+        extra_fixed_bytes=extra_fixed_bytes,
+    )
+
+
 def _run_fused_grid_slabs(
     arr_moved: np.ndarray,
     *,
@@ -369,21 +412,22 @@ def _filter_data_array_gaussian(
     leading_shape = transposed.shape[: len(leading_dims)]
     h_shape = _horizontal_shape(grid)
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))
-    backend = _import_native_filter_backend()
-    pl = _native_pl(grid)
     work_dtype = np.dtype(np.float32) if transposed.dtype == np.float32 else np.dtype(np.float64)
-    eff_chunk_size = _resolve_grid_filter_chunk_size(
-        backend,
-        grid=grid,
-        pl=pl,
-        ntrunc=ntrunc,
-        nfields=nfields,
-        itemsize=work_dtype.itemsize,
-        chunk_size=chunk_size,
-        op_name=history_method,
-    )
 
     if is_dask_array(transposed.data):
+        backend = _import_native_filter_backend()
+        pl = _native_pl(grid)
+        eff_chunk_size = _resolve_grid_filter_chunk_size(
+            backend,
+            grid=grid,
+            pl=pl,
+            ntrunc=ntrunc,
+            nfields=nfields,
+            itemsize=work_dtype.itemsize,
+            chunk_size=chunk_size,
+            op_name=history_method,
+        )
+
         def _block(blk: np.ndarray) -> np.ndarray:
             arr_b = np.asarray(blk)
             lead_b = arr_b.shape[: len(leading_dims)]
@@ -398,8 +442,17 @@ def _filter_data_array_gaussian(
         )
     else:
         vals = np.asarray(transposed.data)
+        mono_chunk_size = _resolve_eager_filter_chunk_size(
+            vals,
+            grid=grid,
+            ntrunc=ntrunc,
+            nfields=nfields,
+            work_dtype=work_dtype,
+            chunk_size=chunk_size,
+            op_name=history_method,
+        )
         with scoped_threads(num_threads):
-            stacked = chunk_fn(vals, leading_shape, eff_chunk_size)
+            stacked = chunk_fn(vals, leading_shape, mono_chunk_size)
 
     coords = _leading_coords(obj, leading_dims, drop_grid_mapping=not keep_attrs)
     tgt_hdims, tgt_hcoords = _target_horiz_coords(grid)
@@ -1759,21 +1812,20 @@ def _filter_grid_array(
     work_dtype = (
         np.dtype(np.float32) if np.dtype(arr_or_dask.dtype) == np.float32 else np.dtype(np.float64)
     )
-    backend = _import_native_filter_backend()
-    pl = _native_pl(source_grid)
-    eff_chunk_size = _resolve_grid_filter_chunk_size(
-        backend,
-        grid=source_grid,
-        pl=pl,
-        ntrunc=ntrunc,
-        nfields=nfields,
-        itemsize=work_dtype.itemsize,
-        chunk_size=chunk_size,
-        op_name=op_name,
-        extra_fixed_bytes=extra_fixed_bytes,
-    )
-
     if is_dask:
+        backend = _import_native_filter_backend()
+        pl = _native_pl(source_grid)
+        eff_chunk_size = _resolve_grid_filter_chunk_size(
+            backend,
+            grid=source_grid,
+            pl=pl,
+            ntrunc=ntrunc,
+            nfields=nfields,
+            itemsize=work_dtype.itemsize,
+            chunk_size=chunk_size,
+            op_name=op_name,
+            extra_fixed_bytes=extra_fixed_bytes,
+        )
         per_field_2d = weights is not None and weights.ndim == 2 and weights.shape[0] > 1
         if per_field_2d and weights is not None:
             weights_nd = np.ascontiguousarray(weights, dtype=np.float64).reshape(
@@ -1813,8 +1865,18 @@ def _filter_grid_array(
         return _lazy_map_horizontal(arr_or_dask, expected_shape, axis, block_fn)
 
     moved, leading_shape, inv_perm = _move_horizontal_to_end(arr_or_dask, expected_shape, axis)
+    mono_chunk_size = _resolve_eager_filter_chunk_size(
+        moved,
+        grid=source_grid,
+        ntrunc=ntrunc,
+        nfields=nfields,
+        work_dtype=work_dtype,
+        chunk_size=chunk_size,
+        op_name=op_name,
+        extra_fixed_bytes=extra_fixed_bytes,
+    )
     with scoped_threads(num_threads):
-        result = chunk_fn(moved, leading_shape, eff_chunk_size)
+        result = chunk_fn(moved, leading_shape, mono_chunk_size)
     if inv_perm is not None:
         result = np.transpose(result, inv_perm)
     return result
