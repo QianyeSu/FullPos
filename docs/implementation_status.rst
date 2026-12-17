@@ -3,7 +3,7 @@ Implementation Status
 
 This page tracks the implementation and verification boundary of the standalone
 Pure-Rust ECMWF OpenIFS CY49R1 / CY50R1 ``fullpos`` backend (through
-``v0.6.0``, including vertical/planner/runtime governance, dynamic streaming /
+``v0.6.1``, including vertical/planner/runtime governance, dynamic streaming /
 wheel-size / accessor parity, full CY49R1/CY50R1 ``fullpos-physics``,
 ``arpifs/adiab`` hybrid dynamics, CY50R1 VFE, and ``GPMASSCOR`` global mass
 conservation).
