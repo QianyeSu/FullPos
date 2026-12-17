@@ -197,7 +197,7 @@ fn is_forward_order(direction: CumsumDirection, reversed: bool) -> bool {
 
 /// Advance running cumulative sum by one layer and emit the output value for that layer.
 #[inline(always)]
-fn step_cumsum_state(
+pub(crate) fn step_cumsum_state(
     v: f64,
     w: f64,
     skipna: bool,
