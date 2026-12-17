@@ -1413,6 +1413,8 @@ class StreamingVerticalVelocityAccumulator:
         k_stop: int | None = None,
     ) -> np.ndarray:
         """Ingest contiguous vertical chunk ``[k_start, k_stop)`` and emit vertical velocity slice."""
+        u_raw: np.ndarray | None = None
+        v_raw: np.ndarray | None = None
         if div_chunk is None:
             if u_chunk is None or v_chunk is None:
                 raise ValueError("provide div_chunk or both u_chunk and v_chunk")
@@ -1423,17 +1425,6 @@ class StreamingVerticalVelocityAccumulator:
             div_nd = _compute_divergence_from_uv(
                 u_raw, v_raw, grid_obj=self._grid, h_axes=self._h_axes, ntrunc=self._ntrunc
             )
-            if u_grad_lnps_chunk is None and self._is_hybrid and self._ps_raw is not None:
-                ug_nd, self._lnps_grad_cached = _compute_u_grad_lnps(
-                    u_raw,
-                    v_raw,
-                    self._ps_raw,
-                    grid_obj=self._grid,
-                    v_axis=self._axis,
-                    h_axes=self._h_axes,
-                    grad_lnps_cached=self._lnps_grad_cached,
-                )
-                u_grad_lnps_chunk = ug_nd
             div_3d, chunk_levels = self._to_chunk_3d(div_nd, "div_chunk")
         else:
             div_3d, chunk_levels = self._to_chunk_3d(div_chunk, "div_chunk")
@@ -1450,16 +1441,34 @@ class StreamingVerticalVelocityAccumulator:
                     )
                 u_raw = np.asarray(u_chunk.values if is_dataarray(u_chunk) else u_chunk)
                 v_raw = np.asarray(v_chunk.values if is_dataarray(v_chunk) else v_chunk)
-                ug_nd, self._lnps_grad_cached = _compute_u_grad_lnps(
-                    u_raw,
-                    v_raw,
+
+        fused_kw: dict[str, Any] = {}
+        if (
+            u_grad_lnps_chunk is None
+            and u_raw is not None
+            and v_raw is not None
+            and self._is_hybrid
+            and self._ps_raw is not None
+        ):
+            assert self._grid is not None and self._h_axes is not None
+            if self._lnps_grad_cached is None:
+                self._lnps_grad_cached = _grad_lnps_columns(
                     self._ps_raw,
                     grid_obj=self._grid,
                     v_axis=self._axis,
                     h_axes=self._h_axes,
-                    grad_lnps_cached=self._lnps_grad_cached,
+                    shape=self._shape,
+                    work_dtype=self._dtype,
                 )
-                u_grad_lnps_chunk = ug_nd
+            gx_cols, gy_cols = self._lnps_grad_cached
+            u_3d, _ = self._to_chunk_3d(u_raw, "u_chunk", chunk_levels)
+            v_3d, _ = self._to_chunk_3d(v_raw, "v_chunk", chunk_levels)
+            fused_kw = {
+                "u_chunk": u_3d,
+                "v_chunk": v_3d,
+                "grad_lnps_x": gx_cols,
+                "grad_lnps_y": gy_cols,
+            }
 
         ug_3d = None if u_grad_lnps_chunk is None else self._to_chunk_3d(u_grad_lnps_chunk, "u_grad_lnps_chunk", chunk_levels)[0]
         t_3d = None if temperature_chunk is None else self._to_chunk_3d(temperature_chunk, "temperature_chunk", chunk_levels)[0]
@@ -1468,6 +1477,7 @@ class StreamingVerticalVelocityAccumulator:
         out = self._native.update(
             div_3d,
             u_grad_lnps_chunk=ug_3d,
+            **fused_kw,
             temperature_chunk=t_3d,
             specific_humidity_chunk=q_3d,
             k_start=k_start,

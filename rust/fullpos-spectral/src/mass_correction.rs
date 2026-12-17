@@ -18,8 +18,9 @@ use core::any::{Any, TypeId};
 
 use fullpos_core::constants::{RA, RD, RG, RTSUR};
 use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result};
+use rayon::prelude::*;
 
-use crate::engine::{global_spectral_cache, SpectralPlan};
+use crate::engine::{global_spectral_cache, should_parallelize, SpectralPlan};
 use crate::helmholtz::{apply_inverse_laplacian_into, apply_laplacian_into, MapFactor};
 
 /// Physical constants for CY49R1 `GPMASSCOR` and spherical Poisson / flux-divergence operators.
@@ -152,7 +153,15 @@ fn validate_grid_slice<T: FullposFloat>(
             format!("{} {label} grid points", values.len()),
         ));
     }
-    if values.iter().any(|&v| !v.is_finite()) {
+    const CHUNK: usize = 65536;
+    let has_non_finite = if should_parallelize(expected) {
+        values
+            .par_chunks(CHUNK)
+            .any(|chunk| chunk.iter().any(|&v| !v.is_finite()))
+    } else {
+        values.iter().any(|&v| !v.is_finite())
+    };
+    if has_non_finite {
         return Err(FullposError::NumericalError(format!(
             "{label} contains non-finite values"
         )));
@@ -170,14 +179,27 @@ fn vec_from_f64_owned<T: FullposFloat>(v: Vec<f64>) -> Vec<T> {
         }
         unreachable!("TypeId verified T == f64");
     }
-    v.into_iter().map(T::from_f64).collect()
+    if should_parallelize(v.len()) {
+        v.into_par_iter().map(T::from_f64).collect()
+    } else {
+        v.into_iter().map(T::from_f64).collect()
+    }
 }
 
 #[inline]
 fn scale_in_place<T: FullposFloat>(values: &mut [T], factor: f64) {
     if (factor - 1.0_f64).abs() > 0.0_f64 {
-        for v in values.iter_mut() {
-            *v = T::from_f64(v.to_f64() * factor);
+        const CHUNK: usize = 65536;
+        if should_parallelize(values.len()) {
+            values.par_chunks_mut(CHUNK).for_each(|chunk| {
+                for v in chunk.iter_mut() {
+                    *v = T::from_f64(v.to_f64() * factor);
+                }
+            });
+        } else {
+            for v in values.iter_mut() {
+                *v = T::from_f64(v.to_f64() * factor);
+            }
         }
     }
 }
@@ -239,8 +261,7 @@ impl SpectralPlan {
         if nfld == 0 {
             return Ok(Vec::new());
         }
-        let mut out = Vec::with_capacity(nfld);
-        for field in values.chunks_exact(npoints) {
+        let field_mean = |field: &[T]| -> f64 {
             let mut sum = 0.0_f64;
             for (jgl, &nlon) in grid.nloen.iter().enumerate() {
                 let row_start = grid.row_offsets[jgl];
@@ -251,8 +272,13 @@ impl SpectralPlan {
                 }
                 sum += ring_w * ring_sum;
             }
-            out.push(sum);
-        }
+            sum
+        };
+        let out = if nfld > 1 && should_parallelize(nfld * npoints) {
+            values.par_chunks_exact(npoints).map(field_mean).collect()
+        } else {
+            values.chunks_exact(npoints).map(field_mean).collect()
+        };
         Ok(out)
     }
 
@@ -284,41 +310,66 @@ impl SpectralPlan {
 
         let s = constants.radius_scale();
         let grid_total = nfld * npoints;
-        let spec_total = nfld * nspec2;
-        let mut rhs_spec = vec![T::ZERO; spec_total];
-        self.fit_into(rhs, nfld, &mut rhs_spec)?;
+        let chunk = self
+            .choose_field_chunk(nfld, if include_chi { 3 } else { 2 })
+            .max(1);
 
-        let mut global_mean_rhs = Vec::with_capacity(nfld);
-        for f in 0..nfld {
-            global_mean_rhs.push(rhs_spec[f * nspec2].to_f64());
-        }
-        zero_global_mean_in_place(&mut rhs_spec, nfld, nspec2);
-
-        let (chi, mut vor_zero) = if include_chi {
-            let mut chi_spec = vec![T::ZERO; spec_total];
-            apply_inverse_laplacian_into(&rhs_spec, nfld, trunc, &mut chi_spec)?;
-            scale_in_place(&mut chi_spec, s * s);
-            let mut chi_gp = vec![T::ZERO; grid_total];
-            self.synthesis_into(&chi_spec, nfld, &mut chi_gp)?;
-            chi_spec.fill(T::ZERO);
-            (Some(chi_gp), chi_spec)
+        let mut chi = if include_chi {
+            Some(vec![T::ZERO; grid_total])
         } else {
-            (None, vec![T::ZERO; spec_total])
+            None
         };
+        let mut grad_chi_u = vec![T::ZERO; grid_total];
+        let mut grad_chi_v = vec![T::ZERO; grid_total];
+        let mut global_mean_rhs = vec![0.0_f64; nfld];
 
-        // Scale spectral divergence by `s` before vector synthesis so `vordiv_synthesis_into`
-        // outputs `s * grad_{RA}(nabla_{RA}^{-2} rhs') = grad_a(nabla_a^{-2} rhs')` directly.
-        scale_in_place(&mut rhs_spec, s);
-        let mut grad_uv = vec![T::ZERO; 2 * grid_total];
-        self.vordiv_synthesis_into(&vor_zero, &rhs_spec, nfld, &mut grad_uv)?;
-        vor_zero.clear();
+        let mut rhs_spec = vec![T::ZERO; chunk * nspec2];
+        let vor_zero = vec![T::ZERO; chunk * nspec2];
+        let mut chi_spec = if include_chi {
+            vec![T::ZERO; chunk * nspec2]
+        } else {
+            Vec::new()
+        };
+        let mut grad_uv_chunk = vec![T::ZERO; 2 * chunk * npoints];
 
-        let grad_chi_v = grad_uv.split_off(grid_total);
+        let mut f0 = 0_usize;
+        while f0 < nfld {
+            let count = (nfld - f0).min(chunk);
+            let g0 = f0 * npoints;
+            let g1 = (f0 + count) * npoints;
+            let s_len = count * nspec2;
+            let rhs_s = &mut rhs_spec[..s_len];
+            self.fit_into(&rhs[g0..g1], count, rhs_s)?;
+
+            for f in 0..count {
+                global_mean_rhs[f0 + f] = rhs_s[f * nspec2].to_f64();
+            }
+            zero_global_mean_in_place(rhs_s, count, nspec2);
+
+            if let Some(ref mut chi_out) = chi {
+                let c_s = &mut chi_spec[..s_len];
+                apply_inverse_laplacian_into(rhs_s, count, trunc, c_s)?;
+                scale_in_place(c_s, s * s);
+                self.synthesis_into(c_s, count, &mut chi_out[g0..g1])?;
+            }
+
+            // Scale spectral divergence by `s` before vector synthesis so `vordiv_synthesis_into`
+            // outputs `s * grad_{RA}(nabla_{RA}^{-2} rhs') = grad_a(nabla_a^{-2} rhs')` directly.
+            scale_in_place(rhs_s, s);
+            let g_len = count * npoints;
+            let grad_s = &mut grad_uv_chunk[..2 * g_len];
+            self.vordiv_synthesis_into(&vor_zero[..s_len], rhs_s, count, grad_s)?;
+            grad_chi_u[g0..g1].copy_from_slice(&grad_s[..g_len]);
+            grad_chi_v[g0..g1].copy_from_slice(&grad_s[g_len..2 * g_len]);
+
+            f0 += count;
+        }
+
         Ok(SphericalPoissonResult {
             nfld,
             npoints,
             chi,
-            grad_chi_u: grad_uv,
+            grad_chi_u,
             grad_chi_v,
             global_mean_rhs,
         })
@@ -343,21 +394,30 @@ impl SpectralPlan {
             return Ok(Vec::new());
         }
 
-        let spec_total = nfld * nspec2;
-        let mut vor_spec = vec![T::ZERO; spec_total];
-        let mut div_spec = vec![T::ZERO; spec_total];
-        self.uv_to_vordiv_spectral_into(
-            flux_u,
-            flux_v,
-            nfld,
-            MapFactor::Uniform,
-            &mut vor_spec,
-            &mut div_spec,
-        )?;
-        scale_in_place(&mut div_spec, 1.0_f64 / constants.radius_scale());
-
+        let chunk = self.choose_field_chunk(nfld, 2).max(1);
         let mut div_gp = vec![T::ZERO; nfld * npoints];
-        self.synthesis_into(&div_spec, nfld, &mut div_gp)?;
+        let mut vor_spec = vec![T::ZERO; chunk * nspec2];
+        let mut div_spec = vec![T::ZERO; chunk * nspec2];
+        let inv_s = 1.0_f64 / constants.radius_scale();
+
+        let mut f0 = 0_usize;
+        while f0 < nfld {
+            let count = (nfld - f0).min(chunk);
+            let g0 = f0 * npoints;
+            let g1 = (f0 + count) * npoints;
+            let s_len = count * nspec2;
+            self.uv_to_vordiv_spectral_into(
+                &flux_u[g0..g1],
+                &flux_v[g0..g1],
+                count,
+                MapFactor::Uniform,
+                &mut vor_spec[..s_len],
+                &mut div_spec[..s_len],
+            )?;
+            scale_in_place(&mut div_spec[..s_len], inv_s);
+            self.synthesis_into(&div_spec[..s_len], count, &mut div_gp[g0..g1])?;
+            f0 += count;
+        }
         Ok(div_gp)
     }
 
@@ -431,15 +491,37 @@ impl SpectralPlan {
         }
 
         let grid_total = nfld * npoints;
-        let mut ps_buf = Vec::with_capacity(grid_total);
-        for (idx, &l) in lnsp.iter().enumerate() {
-            let p = l.to_f64().exp();
-            if !p.is_finite() || p <= 0.0_f64 {
-                return Err(FullposError::NumericalError(format!(
-                    "exp(lnsp[{idx}]) = {p} must be finite and strictly positive"
-                )));
+        let mut ps_buf = vec![0.0_f64; grid_total];
+        const CHUNK: usize = 65536;
+        if should_parallelize(grid_total) {
+            ps_buf
+                .par_chunks_mut(CHUNK)
+                .zip(lnsp.par_chunks(CHUNK))
+                .enumerate()
+                .try_for_each(|(cidx, (ps_c, l_c))| -> Result<()> {
+                    let base = cidx * CHUNK;
+                    for (off, (dst, &l)) in ps_c.iter_mut().zip(l_c.iter()).enumerate() {
+                        let p = l.to_f64().exp();
+                        if !p.is_finite() || p <= 0.0_f64 {
+                            return Err(FullposError::NumericalError(format!(
+                                "exp(lnsp[{}]) = {p} must be finite and strictly positive",
+                                base + off
+                            )));
+                        }
+                        *dst = p;
+                    }
+                    Ok(())
+                })?;
+        } else {
+            for (idx, (dst, &l)) in ps_buf.iter_mut().zip(lnsp.iter()).enumerate() {
+                let p = l.to_f64().exp();
+                if !p.is_finite() || p <= 0.0_f64 {
+                    return Err(FullposError::NumericalError(format!(
+                        "exp(lnsp[{idx}]) = {p} must be finite and strictly positive"
+                    )));
+                }
+                *dst = p;
             }
-            ps_buf.push(p);
         }
 
         let current_vec = match current_override {
@@ -455,55 +537,136 @@ impl SpectralPlan {
             dm_ratio_pct.push(100.0_f64 * d / target_vec[f]);
         }
 
-        let mut lnsp_corrected = Vec::with_capacity(grid_total);
-        let mut delta_ps = Vec::with_capacity(grid_total);
-        let mut max_diff_pct = Vec::with_capacity(nfld);
-        let mut rms_diff_pct = Vec::with_capacity(nfld);
+        let mut lnsp_corrected = vec![T::ZERO; grid_total];
+        let mut delta_ps = vec![T::ZERO; grid_total];
+        let mut max_diff_pct = vec![0.0_f64; nfld];
+        let mut rms_diff_pct = vec![0.0_f64; nfld];
         let inv_npoints = 1.0_f64 / (npoints as f64);
 
         let weights = match mode {
             GpmasscorMode::Proportional => {
-                for f in 0..nfld {
+                let eval_prop_field = |f: usize,
+                                       ps_f: &mut [f64],
+                                       lnsp_f: &[T],
+                                       lc_f: &mut [T],
+                                       dp_f: &mut [T]|
+                 -> (f64, f64) {
                     let ratio = target_vec[f] / current_vec[f];
                     let gmassinc = (current_vec[f] / target_vec[f]).ln();
-                    let start = f * npoints;
-                    let end = start + npoints;
-                    let mut sum_sq_diff = 0.0_f64;
-                    let mut sum_sq_fld = 0.0_f64;
-                    let mut max_d = 0.0_f64;
-                    for i in start..end {
-                        let p0 = ps_buf[i];
-                        let ps_new = p0 * ratio;
-                        let delta = ps_new - p0;
-                        ps_buf[i] = ps_new;
-                        lnsp_corrected.push(T::from_f64(lnsp[i].to_f64() - gmassinc));
-                        delta_ps.push(T::from_f64(delta));
-                        sum_sq_diff += delta * delta;
-                        sum_sq_fld += p0 * p0;
-                        max_d = max_d.max(delta.abs());
-                    }
+                    let (sum_sq_diff, sum_sq_fld, max_d) =
+                        if nfld == 1 && should_parallelize(npoints) {
+                            ps_f.par_chunks_mut(CHUNK)
+                                .zip(lnsp_f.par_chunks(CHUNK))
+                                .zip(lc_f.par_chunks_mut(CHUNK))
+                                .zip(dp_f.par_chunks_mut(CHUNK))
+                                .map(|(((pc, l_c), lc_c), dp_c)| {
+                                    let mut s_d = 0.0_f64;
+                                    let mut s_f = 0.0_f64;
+                                    let mut m_d = 0.0_f64;
+                                    for i in 0..pc.len() {
+                                        let p0 = pc[i];
+                                        let ps_new = p0 * ratio;
+                                        let delta = ps_new - p0;
+                                        pc[i] = ps_new;
+                                        lc_c[i] = T::from_f64(l_c[i].to_f64() - gmassinc);
+                                        dp_c[i] = T::from_f64(delta);
+                                        s_d += delta * delta;
+                                        s_f += p0 * p0;
+                                        m_d = m_d.max(delta.abs());
+                                    }
+                                    (s_d, s_f, m_d)
+                                })
+                                .reduce(
+                                    || (0.0_f64, 0.0_f64, 0.0_f64),
+                                    |a, b| (a.0 + b.0, a.1 + b.1, a.2.max(b.2)),
+                                )
+                        } else {
+                            let mut s_d = 0.0_f64;
+                            let mut s_f = 0.0_f64;
+                            let mut m_d = 0.0_f64;
+                            for i in 0..npoints {
+                                let p0 = ps_f[i];
+                                let ps_new = p0 * ratio;
+                                let delta = ps_new - p0;
+                                ps_f[i] = ps_new;
+                                lc_f[i] = T::from_f64(lnsp_f[i].to_f64() - gmassinc);
+                                dp_f[i] = T::from_f64(delta);
+                                s_d += delta * delta;
+                                s_f += p0 * p0;
+                                m_d = m_d.max(delta.abs());
+                            }
+                            (s_d, s_f, m_d)
+                        };
                     let rms_diff = (sum_sq_diff * inv_npoints).sqrt();
                     let rms_fld = (sum_sq_fld * inv_npoints).sqrt();
-                    max_diff_pct.push(100.0_f64 * max_d / rms_fld);
-                    rms_diff_pct.push(100.0_f64 * rms_diff / rms_fld);
+                    (100.0_f64 * max_d / rms_fld, 100.0_f64 * rms_diff / rms_fld)
+                };
+
+                if nfld > 1 && should_parallelize(grid_total) {
+                    ps_buf
+                        .par_chunks_mut(npoints)
+                        .zip(lnsp.par_chunks(npoints))
+                        .zip(lnsp_corrected.par_chunks_mut(npoints))
+                        .zip(delta_ps.par_chunks_mut(npoints))
+                        .zip(max_diff_pct.par_iter_mut())
+                        .zip(rms_diff_pct.par_iter_mut())
+                        .enumerate()
+                        .for_each(
+                            |(f, (((((ps_f, lnsp_f), lc_f), dp_f), max_slot), rms_slot))| {
+                                let (mx, rm) = eval_prop_field(f, ps_f, lnsp_f, lc_f, dp_f);
+                                *max_slot = mx;
+                                *rms_slot = rm;
+                            },
+                        );
+                } else {
+                    for f in 0..nfld {
+                        let start = f * npoints;
+                        let end = start + npoints;
+                        let (mx, rm) = eval_prop_field(
+                            f,
+                            &mut ps_buf[start..end],
+                            &lnsp[start..end],
+                            &mut lnsp_corrected[start..end],
+                            &mut delta_ps[start..end],
+                        );
+                        max_diff_pct[f] = mx;
+                        rms_diff_pct[f] = rm;
+                    }
                 }
                 None
             }
             GpmasscorMode::Weighted => {
                 let zcmslp = constants.rcmslp0 / (constants.r_dry * constants.rtsur_k);
                 let mut phi_work = if let Some(o) = orog {
-                    let mut buf = Vec::with_capacity(grid_total);
-                    for f in 0..nfld {
-                        let base = f * npoints;
-                        let o_slice = if orog_broadcast {
-                            o
-                        } else {
-                            &o[base..base + npoints]
-                        };
-                        for i in 0..npoints {
-                            buf.push(T::from_f64(
-                                lnsp[base + i].to_f64() + zcmslp * o_slice[i].to_f64(),
-                            ));
+                    let mut buf = vec![T::ZERO; grid_total];
+                    if nfld > 1 && should_parallelize(grid_total) {
+                        buf.par_chunks_mut(npoints)
+                            .zip(lnsp.par_chunks(npoints))
+                            .enumerate()
+                            .for_each(|(f, (b_f, l_f))| {
+                                let o_slice = if orog_broadcast {
+                                    o
+                                } else {
+                                    &o[f * npoints..(f + 1) * npoints]
+                                };
+                                for i in 0..npoints {
+                                    b_f[i] =
+                                        T::from_f64(l_f[i].to_f64() + zcmslp * o_slice[i].to_f64());
+                                }
+                            });
+                    } else {
+                        for f in 0..nfld {
+                            let base = f * npoints;
+                            let o_slice = if orog_broadcast {
+                                o
+                            } else {
+                                &o[base..base + npoints]
+                            };
+                            for i in 0..npoints {
+                                buf[base + i] = T::from_f64(
+                                    lnsp[base + i].to_f64() + zcmslp * o_slice[i].to_f64(),
+                                );
+                            }
                         }
                     }
                     buf
@@ -511,43 +674,61 @@ impl SpectralPlan {
                     lnsp.to_vec()
                 };
 
-                let mut phi_rms = Vec::with_capacity(nfld);
-                for f in 0..nfld {
-                    let start = f * npoints;
-                    let sum_sq: f64 = phi_work[start..start + npoints]
+                let calc_phi_rms = |phi_f: &[T]| -> f64 {
+                    let sum_sq: f64 = phi_f
                         .iter()
                         .map(|&v| {
                             let x = v.to_f64();
                             x * x
                         })
                         .sum();
-                    phi_rms.push((sum_sq * inv_npoints).sqrt().max(1.0_f64));
+                    (sum_sq * inv_npoints).sqrt().max(1.0_f64)
+                };
+                let phi_rms: Vec<f64> = if nfld > 1 && should_parallelize(grid_total) {
+                    phi_work
+                        .par_chunks_exact(npoints)
+                        .map(calc_phi_rms)
+                        .collect()
+                } else {
+                    phi_work.chunks_exact(npoints).map(calc_phi_rms).collect()
+                };
+
+                let chunk = self.choose_field_chunk(nfld, 2).max(1);
+                let mut phi_spec = vec![T::ZERO; chunk * nspec2];
+                let mut lap_spec = vec![T::ZERO; chunk * nspec2];
+                let s = constants.radius_scale();
+                let inv_s2 = 1.0_f64 / (s * s);
+                let mut f0 = 0_usize;
+                while f0 < nfld {
+                    let count = (nfld - f0).min(chunk);
+                    let g0 = f0 * npoints;
+                    let g1 = (f0 + count) * npoints;
+                    let s_len = count * nspec2;
+                    let p_s = &mut phi_spec[..s_len];
+                    let l_s = &mut lap_spec[..s_len];
+                    self.fit_into(&phi_work[g0..g1], count, p_s)?;
+                    apply_laplacian_into(p_s, count, trunc, l_s)?;
+                    scale_in_place(l_s, inv_s2);
+                    // Reuse `phi_work` buffer for `zgp` synthesis and in-place weight calculation.
+                    self.synthesis_into(l_s, count, &mut phi_work[g0..g1])?;
+                    f0 += count;
                 }
 
-                let spec_total = nfld * nspec2;
-                let mut phi_spec = vec![T::ZERO; spec_total];
-                self.fit_into(&phi_work, nfld, &mut phi_spec)?;
-
-                let mut lap_spec = vec![T::ZERO; spec_total];
-                apply_laplacian_into(&phi_spec, nfld, trunc, &mut lap_spec)?;
-                let s = constants.radius_scale();
-                scale_in_place(&mut lap_spec, 1.0_f64 / (s * s));
-
-                // Reuse `phi_work` buffer for `zgp` synthesis and in-place weight calculation.
-                self.synthesis_into(&lap_spec, nfld, &mut phi_work)?;
                 let a = constants.earth_radius_m;
-                let mut zgp_max_abs = Vec::with_capacity(nfld);
-                for f in 0..nfld {
-                    let start = f * npoints;
-                    let end = start + npoints;
+                let calc_zgp = |pw_f: &mut [T]| -> f64 {
                     let mut max_abs = 0.0_f64;
-                    for slot in &mut phi_work[start..end] {
+                    for slot in pw_f.iter_mut() {
                         let val = slot.to_f64().abs();
                         max_abs = max_abs.max(val);
                         *slot = T::from_f64(val.sqrt());
                     }
-                    zgp_max_abs.push(max_abs);
-                }
+                    max_abs
+                };
+                let zgp_max_abs: Vec<f64> = if nfld > 1 && should_parallelize(grid_total) {
+                    phi_work.par_chunks_mut(npoints).map(calc_zgp).collect()
+                } else {
+                    phi_work.chunks_mut(npoints).map(calc_zgp).collect()
+                };
 
                 let zglbnrm = self.grid_area_mean(&phi_work, nfld)?;
                 for f in 0..nfld {
@@ -561,33 +742,70 @@ impl SpectralPlan {
                             zgp_max_abs[f] * a * a
                         )));
                     }
+                }
+
+                let eval_weighted_field = |f: usize,
+                                           ps_f: &mut [f64],
+                                           pw_f: &[T],
+                                           lc_f: &mut [T],
+                                           dp_f: &mut [T]|
+                 -> Result<(f64, f64)> {
                     let lambda = dm[f] / zglbnrm[f];
-                    let start = f * npoints;
-                    let end = start + npoints;
                     let mut sum_sq_diff = 0.0_f64;
                     let mut sum_sq_fld = 0.0_f64;
                     let mut max_d = 0.0_f64;
-                    for i in start..end {
-                        let p0 = ps_buf[i];
-                        let delta = -lambda * phi_work[i].to_f64();
+                    for i in 0..npoints {
+                        let p0 = ps_f[i];
+                        let delta = -lambda * pw_f[i].to_f64();
                         let ps_new = p0 + delta;
                         if !ps_new.is_finite() || ps_new <= 0.0_f64 {
                             return Err(FullposError::NumericalError(format!(
-                                "weighted GPMASSCOR produced non-positive surface pressure {ps_new} at field {f} point {}",
-                                i - start
+                                "weighted GPMASSCOR produced non-positive surface pressure {ps_new} at field {f} point {i}"
                             )));
                         }
-                        ps_buf[i] = ps_new;
-                        lnsp_corrected.push(T::from_f64(ps_new.ln()));
-                        delta_ps.push(T::from_f64(delta));
+                        ps_f[i] = ps_new;
+                        lc_f[i] = T::from_f64(ps_new.ln());
+                        dp_f[i] = T::from_f64(delta);
                         sum_sq_diff += delta * delta;
                         sum_sq_fld += p0 * p0;
                         max_d = max_d.max(delta.abs());
                     }
                     let rms_diff = (sum_sq_diff * inv_npoints).sqrt();
                     let rms_fld = (sum_sq_fld * inv_npoints).sqrt();
-                    max_diff_pct.push(100.0_f64 * max_d / rms_fld);
-                    rms_diff_pct.push(100.0_f64 * rms_diff / rms_fld);
+                    Ok((100.0_f64 * max_d / rms_fld, 100.0_f64 * rms_diff / rms_fld))
+                };
+
+                if nfld > 1 && should_parallelize(grid_total) {
+                    ps_buf
+                        .par_chunks_mut(npoints)
+                        .zip(phi_work.par_chunks(npoints))
+                        .zip(lnsp_corrected.par_chunks_mut(npoints))
+                        .zip(delta_ps.par_chunks_mut(npoints))
+                        .zip(max_diff_pct.par_iter_mut())
+                        .zip(rms_diff_pct.par_iter_mut())
+                        .enumerate()
+                        .try_for_each(
+                            |(f, (((((ps_f, pw_f), lc_f), dp_f), max_slot), rms_slot))| -> Result<()> {
+                                let (mx, rm) = eval_weighted_field(f, ps_f, pw_f, lc_f, dp_f)?;
+                                *max_slot = mx;
+                                *rms_slot = rm;
+                                Ok(())
+                            },
+                        )?;
+                } else {
+                    for f in 0..nfld {
+                        let start = f * npoints;
+                        let end = start + npoints;
+                        let (mx, rm) = eval_weighted_field(
+                            f,
+                            &mut ps_buf[start..end],
+                            &phi_work[start..end],
+                            &mut lnsp_corrected[start..end],
+                            &mut delta_ps[start..end],
+                        )?;
+                        max_diff_pct[f] = mx;
+                        rms_diff_pct[f] = rm;
+                    }
                 }
                 Some(phi_work)
             }

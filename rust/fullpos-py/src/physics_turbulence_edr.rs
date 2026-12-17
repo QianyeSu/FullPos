@@ -1,8 +1,10 @@
-//! Lean non-generic `f64`-core PyO3 bindings for OpenIFS CY50R1 upper-level
+//! Native-precision (`f32`/`f64`) PyO3 bindings for OpenIFS CY50R1 upper-level
 //! `DIAG_TURB` turbulence EDR and 3-layer `SUEDRD` / `TYPES_FPCAT` multi-level EDR.
 
+use fullpos_core::thermo_constants::ThermodynamicConstants;
+use fullpos_core::FullposFloat;
 use fullpos_physics::turbulence_edr::{
-    diagnose_multilayer_edr_batch_f64, diagnose_upper_level_edr_batch_f64, CatIndexCurve,
+    diagnose_multilayer_edr_batch, diagnose_upper_level_edr_batch, CatIndexCurve,
     DiagTurbClimatology, DiagTurbResolution, LowLevelWindInput, MultiLayerCatIndices,
     MultiLayerEdrConstants as RustMultiLayerEdrConstants, PressureLevels, UpperConvectiveGwdInput,
     UpperF3dInput, UpperGradKinematicsInput, UpperLevelEdrConstants as RustUpperLevelEdrConstants,
@@ -13,17 +15,16 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_1d, borrow_float_nd_c, borrow_opt_float_2d_c_checked, extract_mapping_items,
-    extract_opt_f64, extract_opt_f64_array, extract_opt_fixed_vec, extract_opt_nonneg_usize,
-    unknown_key_err, value_err, FloatBuf1D,
+    borrow_1d, borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64,
+    extract_opt_f64_array, extract_opt_fixed_vec, extract_opt_nonneg_usize, into_pyarray_dyn,
+    unknown_key_err, value_err, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
-use super::physics_cloud_optics_mcica::{
-    borrow_float_1d_checked, borrow_float_2d_req, box_dict_f64_or_f32, bufs_2d_to_f64,
-    into_pyarray_f64_or_f32,
+use super::{
+    all_f32, borrow_2d_cols, borrow_opt_typed, box_dict, extract_opt_bool, opt_slices_of,
+    py_const_overrides, py_const_to_dict, slices_of,
 };
-use super::{all_f32, extract_opt_bool, py_const_overrides, py_const_to_dict};
 
 // ---------------------------------------------------------------------------
 // Shared Constants Binding Helpers
@@ -934,21 +935,187 @@ impl_multi_edr_pymethods!(
 );
 
 // ---------------------------------------------------------------------------
-// Lean Non-Generic f64-Core PyO3 Entrypoints
+// Native-precision PyO3 Entrypoints
 // ---------------------------------------------------------------------------
 
-#[inline(never)]
-fn borrow_opt_float_1d_checked<'py>(
+#[allow(clippy::too_many_arguments)]
+fn run_upper_level_edr_typed<'py, T: FfiFloat + FullposFloat>(
     py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    name: &str,
-    expected_len: usize,
-    use_f32: bool,
-) -> PyResult<Option<FloatBuf1D<'py>>> {
-    let Some(val) = obj.filter(|v| !v.is_none()) else {
-        return Ok(None);
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    tend_udif: &Bound<'py, PyAny>,
+    tend_vdif: &Bound<'py, PyAny>,
+    tenogw_u: &Bound<'py, PyAny>,
+    tenogw_v: &Bound<'py, PyAny>,
+    disscu: &Bound<'py, PyAny>,
+    k_top_u: usize,
+    compute_ellrod: bool,
+    severe_turb_opt: bool,
+    need_grad: bool,
+    f3d_active: bool,
+    has_gwd: bool,
+    grad_opts: [Option<&Bound<'py, PyAny>>; 7],
+    ri: Option<&Bound<'py, PyAny>>,
+    dtdx: Option<&Bound<'py, PyAny>>,
+    dtdy: Option<&Bound<'py, PyAny>>,
+    orog: Option<&Bound<'py, PyAny>>,
+    orog_std: Option<&Bound<'py, PyAny>>,
+    k950_u: Option<usize>,
+    k850_u: Option<usize>,
+    uv_low: Option<&Bound<'py, PyAny>>,
+    k_type: Option<&Bound<'py, PyAny>>,
+    k_launch: Option<&Bound<'py, PyAny>>,
+    k_heat_top: Option<&Bound<'py, PyAny>>,
+    k_heat_bot: Option<&Bound<'py, PyAny>>,
+    tend_t: Option<&Bound<'py, PyAny>>,
+    paph: Option<&Bound<'py, PyAny>>,
+    tc: Option<&ThermodynamicConstants>,
+    ec: Option<&RustUpperLevelEdrConstants>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (nlev, ncol, req_bufs) = borrow_2d_cols::<T>(
+        py,
+        &[
+            ("u", u),
+            ("v", v),
+            ("tend_udif", tend_udif),
+            ("tend_vdif", tend_vdif),
+            ("tenogw_u", tenogw_u),
+            ("tenogw_v", tenogw_v),
+            ("disscu", disscu),
+        ],
+    )?;
+    let req_s = slices_of(&req_bufs);
+
+    let grad_bufs = if need_grad {
+        let names = ["t", "p", "geom", "dudx", "dvdx", "vor", "div"];
+        let items: Vec<(&str, Option<&Bound<'py, PyAny>>)> =
+            names.into_iter().zip(grad_opts).collect();
+        Some(borrow_opt_typed::<T>(py, &items, &[nlev, ncol])?)
+    } else {
+        None
     };
-    borrow_float_1d_checked(py, val, name, expected_len, use_f32).map(Some)
+
+    let ri_buf = if compute_ellrod {
+        borrow_opt_typed::<T>(py, &[("ri", ri)], &[nlev, ncol])?
+            .into_iter()
+            .next()
+            .flatten()
+    } else {
+        None
+    };
+
+    let f3d_bufs = if f3d_active {
+        let dtd_bufs = borrow_opt_typed::<T>(py, &[("dtdx", dtdx), ("dtdy", dtdy)], &[nlev, ncol])?;
+        let sfc_bufs = borrow_opt_typed::<T>(
+            py,
+            &[("orog", orog), ("orog_std", orog_std), ("uv_low", uv_low)],
+            &[ncol],
+        )?;
+        Some((dtd_bufs, sfc_bufs))
+    } else {
+        None
+    };
+
+    let gwd_bufs = if has_gwd {
+        let kt = borrow_1d::<i32>(py, k_type.expect("checked"), "k_type", "int32")?;
+        if kt.len() != ncol {
+            return Err(value_err(format!(
+                "k_type length {} does not match ncol {ncol}",
+                kt.len()
+            )));
+        }
+        let kl = extract_opt_nonneg_usize(k_launch, "k_launch")?.expect("checked");
+        let kht = extract_opt_nonneg_usize(k_heat_top, "k_heat_top")?.expect("checked");
+        let khb = extract_opt_nonneg_usize(k_heat_bot, "k_heat_bot")?.expect("checked");
+        let tt = borrow_opt_typed::<T>(py, &[("tend_t", tend_t)], &[nlev, ncol])?
+            .into_iter()
+            .next()
+            .flatten()
+            .expect("checked");
+        let ph = borrow_opt_typed::<T>(py, &[("paph", paph)], &[nlev + 1, ncol])?
+            .into_iter()
+            .next()
+            .flatten()
+            .expect("checked");
+        Some((kt, kl, kht, khb, tt, ph))
+    } else {
+        None
+    };
+
+    let grad_slices = grad_bufs.as_ref().map(|b| opt_slices_of(b));
+    let grad_in = grad_slices.as_ref().map(|g| UpperGradKinematicsInput {
+        t: g[0].expect("checked"),
+        p: g[1].expect("checked"),
+        geom: g[2].expect("checked"),
+        dudx: g[3].expect("checked"),
+        dvdx: g[4].expect("checked"),
+        vor: g[5].expect("checked"),
+        div: g[6].expect("checked"),
+    });
+    let ri_slice = ri_buf.as_ref().map(|b| b.as_slice());
+    let f3d_slices = f3d_bufs
+        .as_ref()
+        .map(|(dtd, sfc)| (opt_slices_of(dtd), opt_slices_of(sfc)));
+    let f3d_in = f3d_slices.as_ref().map(|(ds, ss)| UpperF3dInput {
+        dtdx: ds[0].expect("checked"),
+        dtdy: ds[1].expect("checked"),
+        orog: ss[0].expect("checked"),
+        orog_std: ss[1].expect("checked"),
+        low_wind: match (k950_u, k850_u, ss[2]) {
+            (Some(k9), Some(k8), None) => LowLevelWindInput::Levels {
+                k_950: k9,
+                k_850: k8,
+            },
+            (None, None, Some(uvl)) => LowLevelWindInput::UvLow(uvl),
+            _ => unreachable!("validated low_wind"),
+        },
+    });
+    let gwd_in = gwd_bufs
+        .as_ref()
+        .map(|(kt, kl, kht, khb, tt, ph)| UpperConvectiveGwdInput {
+            k_type: kt.as_slice(),
+            k_launch: *kl,
+            k_heat_top: *kht,
+            k_heat_bot: *khb,
+            tend_t: tt.as_slice(),
+            paph: ph.as_slice(),
+        });
+
+    let res = detach_scoped(py, || {
+        diagnose_upper_level_edr_batch::<T>(
+            req_s[0],
+            req_s[1],
+            req_s[2],
+            req_s[3],
+            req_s[4],
+            req_s[5],
+            req_s[6],
+            nlev,
+            ncol,
+            k_top_u,
+            compute_ellrod,
+            severe_turb_opt,
+            grad_in.as_ref(),
+            ri_slice,
+            f3d_in.as_ref(),
+            gwd_in.as_ref(),
+            tc,
+            ec,
+        )
+    })
+    .map_err(error_to_py)?;
+
+    let mut entries = vec![("edr_cat", res.edr_cat), ("edr_mwt", res.edr_mwt)];
+    if let Some(el1) = res.ellrod1 {
+        entries.push(("ellrod1", el1));
+    }
+    if let Some(edr_el) = res.edr_ellrod {
+        entries.push(("edr_ellrod", edr_el));
+    }
+    if let Some(f3) = res.f3d_abs {
+        entries.push(("f3d_abs", f3));
+    }
+    box_dict(py, entries, &[nlev, ncol])
 }
 
 /// Diagnose OpenIFS CY50R1 `DIAG_TURB` upper-level CAT and MWT turbulence EDR.
@@ -1089,165 +1256,108 @@ fn physics_diagnose_upper_level_edr<'py>(
         ],
     );
 
-    let (nlev, ncol, req_bufs) = borrow_float_2d_req(
-        py,
-        &[
-            ("u", u),
-            ("v", v),
-            ("tend_udif", tend_udif),
-            ("tend_vdif", tend_vdif),
-            ("tenogw_u", tenogw_u),
-            ("tenogw_v", tenogw_v),
-            ("disscu", disscu),
-        ],
+    dispatch_f32_f64!(
         use_f32,
-    )?;
-    let req_cows = bufs_2d_to_f64(&req_bufs);
-
-    let grad_bufs = if need_grad {
-        let names = ["t", "p", "geom", "dudx", "dvdx", "vor", "div"];
-        let mut out = Vec::with_capacity(7);
-        for (&name, opt) in names.iter().zip(grad_opts.iter()) {
-            let obj = opt.expect("checked");
-            let buf = borrow_opt_float_2d_c_checked(py, Some(obj), name, (nlev, ncol), use_f32)?
-                .expect("non-none");
-            out.push(buf);
-        }
-        Some(out)
-    } else {
-        None
-    };
-    let grad_cows = grad_bufs.as_ref().map(|b| bufs_2d_to_f64(b));
-
-    let ri_buf = if compute_ellrod {
-        borrow_opt_float_2d_c_checked(py, ri, "ri", (nlev, ncol), use_f32)?
-    } else {
-        None
-    };
-    let ri_cow = ri_buf.as_ref().map(|b| b.as_slice().as_f64_cow());
-
-    let f3d_bufs = if f3d_active {
-        let b_tx = borrow_opt_float_2d_c_checked(py, dtdx, "dtdx", (nlev, ncol), use_f32)?
-            .expect("checked");
-        let b_ty = borrow_opt_float_2d_c_checked(py, dtdy, "dtdy", (nlev, ncol), use_f32)?
-            .expect("checked");
-        let b_orog = borrow_float_1d_checked(py, orog.expect("checked"), "orog", ncol, use_f32)?;
-        let b_ostd =
-            borrow_float_1d_checked(py, orog_std.expect("checked"), "orog_std", ncol, use_f32)?;
-        let b_uvl = borrow_opt_float_1d_checked(py, uv_low, "uv_low", ncol, use_f32)?;
-        Some((b_tx, b_ty, b_orog, b_ostd, b_uvl))
-    } else {
-        None
-    };
-    let f3d_cows = f3d_bufs.as_ref().map(|(tx, ty, og, os, uv)| {
+        run_upper_level_edr_typed,
         (
-            tx.as_slice().as_f64_cow(),
-            ty.as_slice().as_f64_cow(),
-            og.as_slice().as_f64_cow(),
-            os.as_slice().as_f64_cow(),
-            uv.as_ref().map(|b| b.as_slice().as_f64_cow()),
-        )
-    });
-
-    let gwd_bufs = if has_gwd {
-        let kt = borrow_1d::<i32>(py, k_type.expect("checked"), "k_type", "int32")?;
-        if kt.len() != ncol {
-            return Err(value_err(format!(
-                "k_type length {} does not match ncol {ncol}",
-                kt.len()
-            )));
-        }
-        let kl = extract_opt_nonneg_usize(k_launch, "k_launch")?.expect("checked");
-        let kht = extract_opt_nonneg_usize(k_heat_top, "k_heat_top")?.expect("checked");
-        let khb = extract_opt_nonneg_usize(k_heat_bot, "k_heat_bot")?.expect("checked");
-        let tt = borrow_opt_float_2d_c_checked(py, tend_t, "tend_t", (nlev, ncol), use_f32)?
-            .expect("checked");
-        let ph = borrow_opt_float_2d_c_checked(py, paph, "paph", (nlev + 1, ncol), use_f32)?
-            .expect("checked");
-        Some((kt, kl, kht, khb, tt, ph))
-    } else {
-        None
-    };
-    let gwd_cows = gwd_bufs.as_ref().map(|(kt, kl, kht, khb, tt, ph)| {
-        (
-            kt.as_slice(),
-            *kl,
-            *kht,
-            *khb,
-            tt.as_slice().as_f64_cow(),
-            ph.as_slice().as_f64_cow(),
-        )
-    });
-
-    let res = detach_scoped(py, || {
-        let grad_in = grad_cows.as_ref().map(|c| UpperGradKinematicsInput {
-            t: &c[0],
-            p: &c[1],
-            geom: &c[2],
-            dudx: &c[3],
-            dvdx: &c[4],
-            vor: &c[5],
-            div: &c[6],
-        });
-        let f3d_in = f3d_cows.as_ref().map(|(tx, ty, og, os, uv)| UpperF3dInput {
-            dtdx: tx,
-            dtdy: ty,
-            orog: og,
-            orog_std: os,
-            low_wind: match (k950_u, k850_u, uv.as_deref()) {
-                (Some(k9), Some(k8), None) => LowLevelWindInput::Levels {
-                    k_950: k9,
-                    k_850: k8,
-                },
-                (None, None, Some(uvl)) => LowLevelWindInput::UvLow(uvl),
-                _ => unreachable!("validated low_wind"),
-            },
-        });
-        let gwd_in = gwd_cows
-            .as_ref()
-            .map(|(kt, kl, kht, khb, tt, ph)| UpperConvectiveGwdInput {
-                k_type: kt,
-                k_launch: *kl,
-                k_heat_top: *kht,
-                k_heat_bot: *khb,
-                tend_t: tt,
-                paph: ph,
-            });
-
-        diagnose_upper_level_edr_batch_f64(
-            &req_cows[0],
-            &req_cows[1],
-            &req_cows[2],
-            &req_cows[3],
-            &req_cows[4],
-            &req_cows[5],
-            &req_cows[6],
-            nlev,
-            ncol,
+            py,
+            u,
+            v,
+            tend_udif,
+            tend_vdif,
+            tenogw_u,
+            tenogw_v,
+            disscu,
             k_top_u,
             compute_ellrod,
             severe_turb_opt,
-            grad_in.as_ref(),
-            ri_cow.as_deref(),
-            f3d_in.as_ref(),
-            gwd_in.as_ref(),
+            need_grad,
+            f3d_active,
+            has_gwd,
+            grad_opts,
+            ri,
+            dtdx,
+            dtdy,
+            orog,
+            orog_std,
+            k950_u,
+            k850_u,
+            uv_low,
+            k_type,
+            k_launch,
+            k_heat_top,
+            k_heat_bot,
+            tend_t,
+            paph,
             tc.as_ref(),
-            ec.as_ref(),
+            ec.as_ref()
         )
+    )
+}
+
+fn run_multilayer_edr_typed<'py, T: FfiFloat + FullposFloat>(
+    py: Python<'py>,
+    pressure: &Bound<'py, PyAny>,
+    active_objs: &[(&str, &Bound<'py, PyAny>)],
+    cfg: Option<&RustMultiLayerEdrConstants>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (nlev, ncol, active_bufs) = borrow_2d_cols::<T>(py, active_objs)?;
+    let p_buf = borrow_nd_c::<T>(py, pressure, "pressure", T::DTYPE_NAME)?;
+    let p_is_1d = match p_buf.shape() {
+        [pl] if *pl == nlev => true,
+        [pl, pc] if *pl == nlev && *pc == ncol => false,
+        other => {
+            return Err(value_err(format!(
+                "pressure shape {other:?} does not match expected ({nlev},) or ({nlev}, {ncol})"
+            )));
+        }
+    };
+
+    let active_slices = slices_of(&active_bufs);
+    let named_slices: Vec<(&str, &[T])> = active_objs
+        .iter()
+        .zip(active_slices.iter())
+        .map(|(&(name, _), &s)| (name, s))
+        .collect();
+
+    let find_slice = |target: &str| -> Option<&[T]> {
+        named_slices
+            .iter()
+            .find(|&&(n, _)| n == target)
+            .map(|&(_, s)| s)
+    };
+
+    let p_levels = if p_is_1d {
+        PressureLevels::Uniform1D(p_buf.as_slice())
+    } else {
+        PressureLevels::Full2D(p_buf.as_slice())
+    };
+    let indices = MultiLayerCatIndices {
+        dfr: find_slice("dfr"),
+        edr: find_slice("edr"),
+        tke: find_slice("tke"),
+        invritw: find_slice("invritw"),
+        vvsq: find_slice("vvsq"),
+        wnd: find_slice("wnd"),
+        dut: find_slice("dut"),
+    };
+
+    let res = detach_scoped(py, || {
+        diagnose_multilayer_edr_batch::<T>(p_levels, &indices, nlev, ncol, cfg)
     })
     .map_err(error_to_py)?;
 
-    let mut entries = vec![("edr_cat", res.edr_cat), ("edr_mwt", res.edr_mwt)];
-    if let Some(el1) = res.ellrod1 {
-        entries.push(("ellrod1", el1));
-    }
-    if let Some(edr_el) = res.edr_ellrod {
-        entries.push(("edr_ellrod", edr_el));
-    }
-    if let Some(f3) = res.f3d_abs {
-        entries.push(("f3d_abs", f3));
-    }
-    box_dict_f64_or_f32(py, entries, &[nlev, ncol], use_f32)
+    let dict = box_dict(
+        py,
+        vec![
+            ("edrdc_high", res.edrdc_high),
+            ("edrdc_medium", res.edrdc_medium),
+            ("edrdc_low", res.edrdc_low),
+        ],
+        &[ncol],
+    )?;
+    dict.set_item("edrdc", into_pyarray_dyn(py, res.edrdc, &[nlev, ncol])?)?;
+    Ok(dict)
 }
 
 /// Diagnose OpenIFS CY50R1 `SUEDRD` / `TYPES_FPCAT` 3-layer multi-level CAT EDR.
@@ -1300,67 +1410,11 @@ fn physics_diagnose_multilayer_edr<'py>(
     }
 
     let use_f32 = all_f32(py, &[pressure], &[dfr, edr, tke, invritw, vvsq, wnd, dut]);
-    let (nlev, ncol, active_bufs) = borrow_float_2d_req(py, &active_objs, use_f32)?;
-    let p_buf = borrow_float_nd_c(py, pressure, "pressure", use_f32)?;
-    let p_is_1d = match p_buf.shape() {
-        [pl] if *pl == nlev => true,
-        [pl, pc] if *pl == nlev && *pc == ncol => false,
-        other => {
-            return Err(value_err(format!(
-                "pressure shape {other:?} does not match expected ({nlev},) or ({nlev}, {ncol})"
-            )));
-        }
-    };
-
-    let p_cow = p_buf.as_slice().as_f64_cow();
-    let active_cows = bufs_2d_to_f64(&active_bufs);
-    let named_slices: Vec<(&str, &[f64])> = active_objs
-        .iter()
-        .zip(active_cows.iter())
-        .map(|(&(name, _), cow)| (name, cow.as_ref()))
-        .collect();
-
-    let find_slice = |target: &str| -> Option<&[f64]> {
-        named_slices
-            .iter()
-            .find(|&&(n, _)| n == target)
-            .map(|&(_, s)| s)
-    };
-
-    let res = detach_scoped(py, || {
-        let p_levels = if p_is_1d {
-            PressureLevels::Uniform1D(&p_cow)
-        } else {
-            PressureLevels::Full2D(&p_cow)
-        };
-        let indices = MultiLayerCatIndices {
-            dfr: find_slice("dfr"),
-            edr: find_slice("edr"),
-            tke: find_slice("tke"),
-            invritw: find_slice("invritw"),
-            vvsq: find_slice("vvsq"),
-            wnd: find_slice("wnd"),
-            dut: find_slice("dut"),
-        };
-        diagnose_multilayer_edr_batch_f64(p_levels, &indices, nlev, ncol, cfg.as_ref())
-    })
-    .map_err(error_to_py)?;
-
-    let dict = box_dict_f64_or_f32(
-        py,
-        vec![
-            ("edrdc_high", res.edrdc_high),
-            ("edrdc_medium", res.edrdc_medium),
-            ("edrdc_low", res.edrdc_low),
-        ],
-        &[ncol],
+    dispatch_f32_f64!(
         use_f32,
-    )?;
-    dict.set_item(
-        "edrdc",
-        into_pyarray_f64_or_f32(py, res.edrdc, &[nlev, ncol], use_f32)?,
-    )?;
-    Ok(dict)
+        run_multilayer_edr_typed,
+        (py, pressure, &active_objs, cfg.as_ref())
+    )
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

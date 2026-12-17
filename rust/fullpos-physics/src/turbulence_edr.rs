@@ -12,7 +12,7 @@
 
 use fullpos_core::streaming::{for_each_col_tile_work, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::{FullposError, Result};
+use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
@@ -233,9 +233,9 @@ impl UpperLevelEdrConstants {
     }
 }
 
-/// Optional convective GWD inputs (`LEGWWMS = .TRUE.`) for [`diagnose_upper_level_edr_batch_f64`].
+/// Optional convective GWD inputs (`LEGWWMS = .TRUE.`) for [`diagnose_upper_level_edr_batch`].
 #[derive(Debug, Clone, Copy)]
-pub struct UpperConvectiveGwdInput<'a> {
+pub struct UpperConvectiveGwdInput<'a, T> {
     /// Convection type per column (`KTYPE`, convective GWD activates where `k_type == 1`).
     pub k_type: &'a [i32],
     /// 0-based maximum level index for gravity-wave enhancement (`JK <= KLAUNCH`).
@@ -245,14 +245,14 @@ pub struct UpperConvectiveGwdInput<'a> {
     /// 0-based bottom level index of convective heating integral (`NJKT5 - 1`).
     pub k_heat_bot: usize,
     /// Convective temperature tendency `PTEND_T` [K s-1], shape `(nlev, ncol)`.
-    pub tend_t: &'a [f64],
+    pub tend_t: &'a [T],
     /// Half-level pressure `PAPH` [Pa], shape `(nlev + 1, ncol)`.
-    pub paph: &'a [f64],
+    pub paph: &'a [T],
 }
 
 /// Low-level wind magnitude source for 3D frontogenesis mountain-wave turbulence (`LLCOMP_F3D`).
 #[derive(Debug, Clone, Copy)]
-pub enum LowLevelWindInput<'a> {
+pub enum LowLevelWindInput<'a, T> {
     /// Compute `max(|V(k_950)|, |V(k_850)|)` directly from 3D `u, v` at the two 0-based indices.
     Levels {
         /// 0-based 950 hPa level index (`NJKT4 - 1`).
@@ -261,56 +261,56 @@ pub enum LowLevelWindInput<'a> {
         k_850: usize,
     },
     /// Pre-supplied 2D low-level maximum wind speed [m s-1], shape `(ncol,)`.
-    UvLow(&'a [f64]),
+    UvLow(&'a [T]),
 }
 
 /// Gradient and state fields required when `compute_ellrod` or `f3d` is enabled.
 #[derive(Debug, Clone, Copy)]
-pub struct UpperGradKinematicsInput<'a> {
+pub struct UpperGradKinematicsInput<'a, T> {
     /// Air temperature `PT` [K], shape `(nlev, ncol)`.
-    pub t: &'a [f64],
+    pub t: &'a [T],
     /// Full-level pressure `PAP` [Pa], shape `(nlev, ncol)`.
-    pub p: &'a [f64],
+    pub p: &'a [T],
     /// Full-level geopotential `PGEO` [m2 s-2], shape `(nlev, ncol)`.
-    pub geom: &'a [f64],
+    pub geom: &'a [T],
     /// Zonal wind gradient `PUDX` [s-1], shape `(nlev, ncol)`.
-    pub dudx: &'a [f64],
+    pub dudx: &'a [T],
     /// Meridional gradient of zonal wind / zonal gradient of meridional wind `PVDX` [s-1], shape `(nlev, ncol)`.
-    pub dvdx: &'a [f64],
+    pub dvdx: &'a [T],
     /// Relative vorticity `PVOR` [s-1], shape `(nlev, ncol)`.
-    pub vor: &'a [f64],
+    pub vor: &'a [T],
     /// Horizontal divergence `PDIV` [s-1], shape `(nlev, ncol)`.
-    pub div: &'a [f64],
+    pub div: &'a [T],
 }
 
-/// Optional 3D frontogenesis mountain-wave inputs (`LLCOMP_F3D`) for [`diagnose_upper_level_edr_batch_f64`].
+/// Optional 3D frontogenesis mountain-wave inputs (`LLCOMP_F3D`) for [`diagnose_upper_level_edr_batch`].
 #[derive(Debug, Clone, Copy)]
-pub struct UpperF3dInput<'a> {
+pub struct UpperF3dInput<'a, T> {
     /// Zonal temperature gradient `PTDX` [K m-1], shape `(nlev, ncol)`.
-    pub dtdx: &'a [f64],
+    pub dtdx: &'a [T],
     /// Meridional temperature gradient `PTDY` [K m-1], shape `(nlev, ncol)`.
-    pub dtdy: &'a [f64],
+    pub dtdy: &'a [T],
     /// Surface orography height `POROG` [m], shape `(ncol,)`.
-    pub orog: &'a [f64],
+    pub orog: &'a [T],
     /// Subgrid orography standard deviation `POROGSTD` [m], shape `(ncol,)`.
-    pub orog_std: &'a [f64],
+    pub orog_std: &'a [T],
     /// Low-level wind speed specification (`k_950`/`k_850` or `uv_low`).
-    pub low_wind: LowLevelWindInput<'a>,
+    pub low_wind: LowLevelWindInput<'a, T>,
 }
 
 /// Batch output for OpenIFS CY50R1 `DIAG_TURB`.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct UpperLevelEdrBatch {
+pub struct UpperLevelEdrBatch<T> {
     /// Clear-air turbulence EDR `PEDRP(:,:,1)` [(m2 s-3)^(1/3)], shape `(nlev, ncol)`.
-    pub edr_cat: Vec<f64>,
+    pub edr_cat: Vec<T>,
     /// Mountain-wave / secondary turbulence EDR `PEDRP(:,:,2)` [(m2 s-3)^(1/3)], shape `(nlev, ncol)`.
-    pub edr_mwt: Vec<f64>,
+    pub edr_mwt: Vec<T>,
     /// Optional Ellrod-1 index `shear * deformation` [s-2] when `compute_ellrod=true`, shape `(nlev, ncol)`.
-    pub ellrod1: Option<Vec<f64>>,
+    pub ellrod1: Option<Vec<T>>,
     /// Optional Ellrod-1 Ri-damped EDR (`diag_turb.F90:290`) when `compute_ellrod=true`, shape `(nlev, ncol)`.
-    pub edr_ellrod: Option<Vec<f64>>,
+    pub edr_ellrod: Option<Vec<T>>,
     /// Optional `|F3D|` [K m-1 s-1] when `f3d` is provided, shape `(nlev, ncol)`.
-    pub f3d_abs: Option<Vec<f64>>,
+    pub f3d_abs: Option<Vec<T>>,
 }
 
 #[inline(always)]
@@ -352,29 +352,30 @@ fn potential_temperature_strict(t: f64, p: f64, p_ref: f64, rkappa: f64) -> f64 
     }
 }
 
-/// Diagnose OpenIFS CY50R1 `DIAG_TURB` upper-level CAT/MWT EDR in pure `f64`.
+/// Diagnose OpenIFS CY50R1 `DIAG_TURB` upper-level CAT/MWT EDR over generic `T: FullposFloat`
+/// storage (using `f64` internal arithmetic per grid point).
 #[allow(clippy::too_many_arguments)]
-pub fn diagnose_upper_level_edr_batch_f64(
-    u: &[f64],
-    v: &[f64],
-    tend_udif: &[f64],
-    tend_vdif: &[f64],
-    tenogw_u: &[f64],
-    tenogw_v: &[f64],
-    disscu: &[f64],
+pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    tend_udif: &[T],
+    tend_vdif: &[T],
+    tenogw_u: &[T],
+    tenogw_v: &[T],
+    disscu: &[T],
     nlev: usize,
     ncol: usize,
     k_top: usize,
     compute_ellrod: bool,
     severe_turb_opt: bool,
-    grad: Option<&UpperGradKinematicsInput<'_>>,
-    ri: Option<&[f64]>,
-    f3d: Option<&UpperF3dInput<'_>>,
-    gwd: Option<&UpperConvectiveGwdInput<'_>>,
+    grad: Option<&UpperGradKinematicsInput<'_, T>>,
+    ri: Option<&[T]>,
+    f3d: Option<&UpperF3dInput<'_, T>>,
+    gwd: Option<&UpperConvectiveGwdInput<'_, T>>,
     thermo_constants: Option<&ThermodynamicConstants>,
     edr_constants: Option<&UpperLevelEdrConstants>,
-) -> Result<UpperLevelEdrBatch> {
-    verify_nlev_min("diagnose_upper_level_edr_batch_f64", nlev, 1)?;
+) -> Result<UpperLevelEdrBatch<T>> {
+    verify_nlev_min("diagnose_upper_level_edr_batch", nlev, 1)?;
     if k_top >= nlev {
         return Err(FullposError::InvalidArgument(format!(
             "k_top={k_top} must be < nlev={nlev}"
@@ -457,11 +458,11 @@ pub fn diagnose_upper_level_edr_batch_f64(
         verify_len("paph", g.paph, (nlev + 1) * ncol)?;
     }
 
-    let mut edr_cat = vec![0.0_f64; n_total];
-    let mut edr_mwt = vec![0.0_f64; n_total];
-    let mut ellrod1 = compute_ellrod.then(|| vec![0.0_f64; n_total]);
-    let mut edr_ellrod = compute_ellrod.then(|| vec![0.0_f64; n_total]);
-    let mut f3d_abs = f3d.map(|_| vec![0.0_f64; n_total]);
+    let mut edr_cat = vec![T::ZERO; n_total];
+    let mut edr_mwt = vec![T::ZERO; n_total];
+    let mut ellrod1 = compute_ellrod.then(|| vec![T::ZERO; n_total]);
+    let mut edr_ellrod = compute_ellrod.then(|| vec![T::ZERO; n_total]);
+    let mut f3d_abs = f3d.map(|_| vec![T::ZERO; n_total]);
 
     if ncol == 0 {
         return Ok(UpperLevelEdrBatch {
@@ -496,9 +497,9 @@ pub fn diagnose_upper_level_edr_batch_f64(
                 for (lj, heat_val) in zheat[..tile_w].iter_mut().enumerate() {
                     let j = start + lj;
                     if g_in.k_type[j] == 1 {
-                        let p1 = g_in.paph[row1 + j];
-                        let p0 = g_in.paph[row + j];
-                        let tt = g_in.tend_t[row + j];
+                        let p1 = g_in.paph[row1 + j].to_f64();
+                        let p0 = g_in.paph[row + j].to_f64();
+                        let tt = g_in.tend_t[row + j].to_f64();
                         if !p1.is_finite() || !p0.is_finite() || !tt.is_finite() {
                             *heat_val = f64::NAN;
                         } else if !heat_val.is_nan() {
@@ -514,16 +515,16 @@ pub fn diagnose_upper_level_edr_batch_f64(
         if let Some(f3d_in) = f3d {
             for (lj, smw_slot) in zsmw[..tile_w].iter_mut().enumerate() {
                 let j = start + lj;
-                let orog_j = f3d_in.orog[j];
-                let ostd_j = f3d_in.orog_std[j];
+                let orog_j = f3d_in.orog[j].to_f64();
+                let ostd_j = f3d_in.orog_std[j].to_f64();
                 let uv_max = match f3d_in.low_wind {
                     LowLevelWindInput::Levels { k_950, k_850 } => {
                         let idx950 = k_950 * ncol + j;
                         let idx850 = k_850 * ncol + j;
-                        let u9 = u[idx950];
-                        let v9 = v[idx950];
-                        let u8 = u[idx850];
-                        let v8 = v[idx850];
+                        let u9 = u[idx950].to_f64();
+                        let v9 = v[idx950].to_f64();
+                        let u8 = u[idx850].to_f64();
+                        let v8 = v[idx850].to_f64();
                         if !u9.is_finite() || !v9.is_finite() || !u8.is_finite() || !v8.is_finite()
                         {
                             f64::NAN
@@ -532,7 +533,7 @@ pub fn diagnose_upper_level_edr_batch_f64(
                         }
                     }
                     LowLevelWindInput::UvLow(uvl) => {
-                        let val = uvl[j];
+                        let val = uvl[j].to_f64();
                         if !val.is_finite() {
                             f64::NAN
                         } else {
@@ -559,8 +560,8 @@ pub fn diagnose_upper_level_edr_batch_f64(
                 for (lj, th_slot) in theta_prev[..tile_w].iter_mut().enumerate() {
                     let idx = init_row + start + lj;
                     *th_slot = potential_temperature_strict(
-                        g_in.t[idx],
-                        g_in.p[idx],
+                        g_in.t[idx].to_f64(),
+                        g_in.p[idx].to_f64(),
                         cfg.p_ref_pa,
                         rkappa,
                     );
@@ -575,13 +576,13 @@ pub fn diagnose_upper_level_edr_batch_f64(
                 let j = start + lj;
                 let idx = row + j;
 
-                let uk = u[idx];
-                let vk = v[idx];
-                let tud = tend_udif[idx];
-                let tvd = tend_vdif[idx];
-                let ugw = tenogw_u[idx];
-                let vgw = tenogw_v[idx];
-                let dcu = disscu[idx];
+                let uk = u[idx].to_f64();
+                let vk = v[idx].to_f64();
+                let tud = tend_udif[idx].to_f64();
+                let tvd = tend_vdif[idx].to_f64();
+                let ugw = tenogw_u[idx].to_f64();
+                let vgw = tenogw_v[idx].to_f64();
+                let dcu = disscu[idx].to_f64();
 
                 let mut cat = if !uk.is_finite()
                     || !vk.is_finite()
@@ -613,16 +614,16 @@ pub fn diagnose_upper_level_edr_batch_f64(
                     if k >= k_grad_start {
                         let ik = k - 1;
                         let idx_ik = ik * ncol + j;
-                        let g_ik = g_in.geom[idx_ik];
-                        let g_k = g_in.geom[idx];
-                        let u_ik = u[idx_ik];
-                        let v_ik = v[idx_ik];
-                        let dudx_k = g_in.dudx[idx];
-                        let dvdx_k = g_in.dvdx[idx];
-                        let vor_k = g_in.vor[idx];
-                        let div_k = g_in.div[idx];
-                        let pk = g_in.p[idx];
-                        let tk = g_in.t[idx];
+                        let g_ik = g_in.geom[idx_ik].to_f64();
+                        let g_k = g_in.geom[idx].to_f64();
+                        let u_ik = u[idx_ik].to_f64();
+                        let v_ik = v[idx_ik].to_f64();
+                        let dudx_k = g_in.dudx[idx].to_f64();
+                        let dvdx_k = g_in.dvdx[idx].to_f64();
+                        let vor_k = g_in.vor[idx].to_f64();
+                        let div_k = g_in.div[idx].to_f64();
+                        let pk = g_in.p[idx].to_f64();
+                        let tk = g_in.t[idx].to_f64();
 
                         let zdz = if !g_ik.is_finite() || !g_k.is_finite() || g_ik == g_k {
                             f64::NAN
@@ -649,7 +650,7 @@ pub fn diagnose_upper_level_edr_batch_f64(
                             let zel1 = zea[0] * mapped_el;
                             let ri_damp = match ri {
                                 Some(ri_s) => {
-                                    let rv = ri_s[idx];
+                                    let rv = ri_s[idx].to_f64();
                                     if !rv.is_finite() {
                                         f64::NAN
                                     } else {
@@ -664,18 +665,18 @@ pub fn diagnose_upper_level_edr_batch_f64(
                             let v_el = cfg.ellrod_scale * zel1 * ri_damp;
                             let edr_el = if v_el.is_finite() { v_el } else { f64::NAN };
                             if let Some(p_e1) = p_el1 {
-                                unsafe { p_e1.write(idx, el1_out) };
+                                unsafe { p_e1.write(idx, T::from_f64(el1_out)) };
                             }
                             if let Some(p_eel) = p_edr_el {
-                                unsafe { p_eel.write(idx, edr_el) };
+                                unsafe { p_eel.write(idx, T::from_f64(edr_el)) };
                             }
                             // Unmodified CY50R1 `diag_turb.F90:291` sets PEDRP(:,2) = MIN(PEDRP(:,1), edr_cap).
                             mwt = clamp_cap_strict(cat, cfg.edr_cap);
                         }
 
                         if let Some(f3d_in) = f3d {
-                            let dtdx_raw = f3d_in.dtdx[idx];
-                            let dtdy_raw = f3d_in.dtdy[idx];
+                            let dtdx_raw = f3d_in.dtdx[idx].to_f64();
+                            let dtdy_raw = f3d_in.dtdy[idx].to_f64();
                             let f3_val = if !pk.is_finite()
                                 || pk <= 0.0
                                 || !dtdx_raw.is_finite()
@@ -714,7 +715,7 @@ pub fn diagnose_upper_level_edr_batch_f64(
                                 }
                             };
                             if let Some(pf) = p_f3d {
-                                unsafe { pf.write(idx, f3_val) };
+                                unsafe { pf.write(idx, T::from_f64(f3_val)) };
                             }
                             let smw = zsmw[lj];
                             mwt = if !f3_val.is_finite() || !smw.is_finite() {
@@ -775,8 +776,8 @@ pub fn diagnose_upper_level_edr_batch_f64(
                 }
 
                 unsafe {
-                    p_cat.write(idx, cat);
-                    p_mwt.write(idx, mwt);
+                    p_cat.write(idx, T::from_f64(cat));
+                    p_mwt.write(idx, T::from_f64(mwt));
                 }
             }
         }
@@ -789,6 +790,50 @@ pub fn diagnose_upper_level_edr_batch_f64(
         edr_ellrod,
         f3d_abs,
     })
+}
+
+/// Diagnose OpenIFS CY50R1 `DIAG_TURB` upper-level CAT/MWT EDR in pure `f64`.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_upper_level_edr_batch_f64(
+    u: &[f64],
+    v: &[f64],
+    tend_udif: &[f64],
+    tend_vdif: &[f64],
+    tenogw_u: &[f64],
+    tenogw_v: &[f64],
+    disscu: &[f64],
+    nlev: usize,
+    ncol: usize,
+    k_top: usize,
+    compute_ellrod: bool,
+    severe_turb_opt: bool,
+    grad: Option<&UpperGradKinematicsInput<'_, f64>>,
+    ri: Option<&[f64]>,
+    f3d: Option<&UpperF3dInput<'_, f64>>,
+    gwd: Option<&UpperConvectiveGwdInput<'_, f64>>,
+    thermo_constants: Option<&ThermodynamicConstants>,
+    edr_constants: Option<&UpperLevelEdrConstants>,
+) -> Result<UpperLevelEdrBatch<f64>> {
+    diagnose_upper_level_edr_batch(
+        u,
+        v,
+        tend_udif,
+        tend_vdif,
+        tenogw_u,
+        tenogw_v,
+        disscu,
+        nlev,
+        ncol,
+        k_top,
+        compute_ellrod,
+        severe_turb_opt,
+        grad,
+        ri,
+        f3d,
+        gwd,
+        thermo_constants,
+        edr_constants,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,15 +1047,16 @@ impl MultiLayerEdrConstants {
 }
 
 /// Pressure level layout for [`diagnose_multilayer_edr_batch_f64`] and [`convert_cat_index_batch_f64`].
+/// Pressure specification for [`diagnose_multilayer_edr_batch`] and [`convert_cat_index_batch`].
 #[derive(Debug, Clone, Copy)]
-pub enum PressureLevels<'a> {
+pub enum PressureLevels<'a, T> {
     /// Uniform 1D pressure profile [Pa], shape `(nlev,)`.
-    Uniform1D(&'a [f64]),
+    Uniform1D(&'a [T]),
     /// Full 2D pressure field [Pa], shape `(nlev, ncol)`.
-    Full2D(&'a [f64]),
+    Full2D(&'a [T]),
 }
 
-impl<'a> PressureLevels<'a> {
+impl<'a, T: FullposFloat> PressureLevels<'a, T> {
     fn verify(&self, nlev: usize, ncol: usize) -> Result<()> {
         match *self {
             Self::Uniform1D(p) => verify_len("pressure", p, nlev),
@@ -1021,42 +1067,42 @@ impl<'a> PressureLevels<'a> {
     #[inline(always)]
     fn at(&self, k: usize, j: usize, ncol: usize) -> f64 {
         match *self {
-            Self::Uniform1D(p) => p[k],
-            Self::Full2D(p) => p[k * ncol + j],
+            Self::Uniform1D(p) => p[k].to_f64(),
+            Self::Full2D(p) => p[k * ncol + j].to_f64(),
         }
     }
 }
 
-/// Optional CAT index inputs for [`diagnose_multilayer_edr_batch_f64`].
+/// Optional CAT index inputs for [`diagnose_multilayer_edr_batch`].
 #[derive(Debug, Clone, Copy, Default)]
-pub struct MultiLayerCatIndices<'a> {
+pub struct MultiLayerCatIndices<'a, T> {
     /// `Def/Ri` (`DFR`), shape `(nlev, ncol)`.
-    pub dfr: Option<&'a [f64]>,
+    pub dfr: Option<&'a [T]>,
     /// Subgrid `EDR`, shape `(nlev, ncol)`.
-    pub edr: Option<&'a [f64]>,
+    pub edr: Option<&'a [T]>,
     /// Subgrid `TKE`, shape `(nlev, ncol)`.
-    pub tke: Option<&'a [f64]>,
+    pub tke: Option<&'a [T]>,
     /// Thermal-wind `1/RITW` (`INVRITW`), shape `(nlev, ncol)`.
-    pub invritw: Option<&'a [f64]>,
+    pub invritw: Option<&'a [T]>,
     /// Vertical velocity squared `SQVV` (`VVSQ`), shape `(nlev, ncol)`.
-    pub vvsq: Option<&'a [f64]>,
+    pub vvsq: Option<&'a [T]>,
     /// Wind speed `FF` (`WND`), shape `(nlev, ncol)`.
-    pub wnd: Option<&'a [f64]>,
+    pub wnd: Option<&'a [T]>,
     /// Dutton index `DUT`, shape `(nlev, ncol)`.
-    pub dut: Option<&'a [f64]>,
+    pub dut: Option<&'a [T]>,
 }
 
 /// Batch output for OpenIFS CY50R1 `SUEDRD` / `TYPES_FPCAT` multi-layer EDR calibration.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct MultiLayerEdrBatch {
+pub struct MultiLayerEdrBatch<T> {
     /// Blended 3-layer diagnostic EDR `EDRDC` [(m2 s-3)^(1/3)], shape `(nlev, ncol)`.
-    pub edrdc: Vec<f64>,
+    pub edrdc: Vec<T>,
     /// Column maximum of `EDRDC` over levels with `w_high > 0` (`EDRDCH`), shape `(ncol,)`.
-    pub edrdc_high: Vec<f64>,
+    pub edrdc_high: Vec<T>,
     /// Column maximum of `EDRDC` over levels with `w_medium > 0` (`EDRDCM`), shape `(ncol,)`.
-    pub edrdc_medium: Vec<f64>,
+    pub edrdc_medium: Vec<T>,
     /// Column maximum of `EDRDC` over levels with `w_low > 0` (`EDRDCL`), shape `(ncol,)`.
-    pub edrdc_low: Vec<f64>,
+    pub edrdc_low: Vec<T>,
 }
 
 /// Compute piecewise-linear `(w_high, w_medium, w_low)` layer weights at pressure `p` [Pa].
@@ -1147,16 +1193,17 @@ pub fn convert_cat_index_with_weights(
     }
 }
 
-/// Convert an entire `(nlev, ncol)` CAT index array using `SUEDRD` 3-layer pressure blending.
-pub fn convert_cat_index_batch_f64(
-    index_values: &[f64],
-    pressure: PressureLevels<'_>,
+/// Convert an entire `(nlev, ncol)` CAT index array using `SUEDRD` 3-layer pressure blending
+/// over generic `T: FullposFloat` storage.
+pub fn convert_cat_index_batch<T: FullposFloat>(
+    index_values: &[T],
+    pressure: PressureLevels<'_, T>,
     curve: &CatIndexCurve,
     nlev: usize,
     ncol: usize,
     constants: Option<&MultiLayerEdrConstants>,
-) -> Result<Vec<f64>> {
-    verify_nlev_min("convert_cat_index_batch_f64", nlev, 1)?;
+) -> Result<Vec<T>> {
+    verify_nlev_min("convert_cat_index_batch", nlev, 1)?;
     let cfg = constants.copied().unwrap_or_default();
     cfg.validate()?;
     curve.validate("custom_curve")?;
@@ -1165,7 +1212,7 @@ pub fn convert_cat_index_batch_f64(
     verify_len("index_values", index_values, n_total)?;
     pressure.verify(nlev, ncol)?;
 
-    let mut out = vec![0.0_f64; n_total];
+    let mut out = vec![T::ZERO; n_total];
     if ncol == 0 {
         return Ok(out);
     }
@@ -1180,7 +1227,7 @@ pub fn convert_cat_index_batch_f64(
                 let idx = row + j;
                 let p = pressure.at(k, j, ncol);
                 let w = multilayer_pressure_weights(p, &cfg);
-                let val = index_values[idx];
+                let val = index_values[idx].to_f64();
                 let converted = if !w[0].is_finite() || !val.is_finite() {
                     f64::NAN
                 } else if apply_conv {
@@ -1190,7 +1237,7 @@ pub fn convert_cat_index_batch_f64(
                 } else {
                     val
                 };
-                unsafe { p_out.write(idx, converted) };
+                unsafe { p_out.write(idx, T::from_f64(converted)) };
             }
         }
     });
@@ -1198,23 +1245,35 @@ pub fn convert_cat_index_batch_f64(
     Ok(out)
 }
 
-/// Diagnose 3-layer (`HIGH`, `MEDIUM`, `LOW`) blended `EDRDC` and `(ncol,)` layer maxima
-/// (`edrdc_high`, `edrdc_medium`, `edrdc_low`) in pure `f64`.
-pub fn diagnose_multilayer_edr_batch_f64(
-    pressure: PressureLevels<'_>,
-    indices: &MultiLayerCatIndices<'_>,
+/// Convert an entire `(nlev, ncol)` CAT index array using `SUEDRD` 3-layer pressure blending in `f64`.
+pub fn convert_cat_index_batch_f64(
+    index_values: &[f64],
+    pressure: PressureLevels<'_, f64>,
+    curve: &CatIndexCurve,
     nlev: usize,
     ncol: usize,
     constants: Option<&MultiLayerEdrConstants>,
-) -> Result<MultiLayerEdrBatch> {
-    verify_nlev_min("diagnose_multilayer_edr_batch_f64", nlev, 1)?;
+) -> Result<Vec<f64>> {
+    convert_cat_index_batch(index_values, pressure, curve, nlev, ncol, constants)
+}
+
+/// Diagnose 3-layer (`HIGH`, `MEDIUM`, `LOW`) blended `EDRDC` and `(ncol,)` layer maxima
+/// (`edrdc_high`, `edrdc_medium`, `edrdc_low`) over generic `T: FullposFloat` storage.
+pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
+    pressure: PressureLevels<'_, T>,
+    indices: &MultiLayerCatIndices<'_, T>,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&MultiLayerEdrConstants>,
+) -> Result<MultiLayerEdrBatch<T>> {
+    verify_nlev_min("diagnose_multilayer_edr_batch", nlev, 1)?;
     let cfg = constants.copied().unwrap_or_default();
     cfg.validate()?;
 
     let n_total = nlev * ncol;
     pressure.verify(nlev, ncol)?;
 
-    let raw_pairs: [(&str, Option<&[f64]>, &CatIndexCurve); 7] = [
+    let raw_pairs: [(&str, Option<&[T]>, &CatIndexCurve); 7] = [
         ("dfr", indices.dfr, &cfg.dfr),
         ("edr", indices.edr, &cfg.edr),
         ("tke", indices.tke, &cfg.tke),
@@ -1233,14 +1292,14 @@ pub fn diagnose_multilayer_edr_batch_f64(
     }
     if !has_any {
         return Err(FullposError::InvalidArgument(
-            "diagnose_multilayer_edr_batch_f64 requires at least one CAT index input".to_string(),
+            "diagnose_multilayer_edr_batch requires at least one CAT index input".to_string(),
         ));
     }
 
-    let mut edrdc = vec![0.0_f64; n_total];
-    let mut edrdc_high = vec![0.0_f64; ncol];
-    let mut edrdc_medium = vec![0.0_f64; ncol];
-    let mut edrdc_low = vec![0.0_f64; ncol];
+    let mut edrdc = vec![T::ZERO; n_total];
+    let mut edrdc_high = vec![T::ZERO; ncol];
+    let mut edrdc_medium = vec![T::ZERO; ncol];
+    let mut edrdc_low = vec![T::ZERO; ncol];
 
     if ncol == 0 {
         return Ok(MultiLayerEdrBatch {
@@ -1252,7 +1311,7 @@ pub fn diagnose_multilayer_edr_batch_f64(
     }
 
     // Precollect active (slice, exp(delta), ratio) triples per layer [HIGH, MEDIUM, LOW].
-    let mut layer_terms: [Vec<(&[f64], f64, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut layer_terms: [Vec<(&[T], f64, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for &(_, opt_s, curve) in &raw_pairs {
         if let Some(s) = opt_s {
             let exp_d = curve.exp_delta();
@@ -1285,7 +1344,7 @@ pub fn diagnose_multilayer_edr_batch_f64(
                 let w = multilayer_pressure_weights(p, &cfg);
 
                 if !w[0].is_finite() {
-                    unsafe { p_edrdc.write(idx, f64::NAN) };
+                    unsafe { p_edrdc.write(idx, T::from_f64(f64::NAN)) };
                     for max_arr in &mut max_vals {
                         max_arr[lj] = f64::NAN;
                     }
@@ -1293,7 +1352,7 @@ pub fn diagnose_multilayer_edr_batch_f64(
                 }
 
                 if w[0] == 0.0 && w[1] == 0.0 && w[2] == 0.0 {
-                    unsafe { p_edrdc.write(idx, 0.0) };
+                    unsafe { p_edrdc.write(idx, T::ZERO) };
                     continue;
                 }
 
@@ -1306,7 +1365,7 @@ pub fn diagnose_multilayer_edr_batch_f64(
                         } else {
                             let mut sum = 0.0_f64;
                             for &(slice, exp_d, rat) in terms {
-                                let c = eval_curve_layer(slice[idx], exp_d, rat);
+                                let c = eval_curve_layer(slice[idx].to_f64(), exp_d, rat);
                                 if !c.is_finite() {
                                     sum = f64::NAN;
                                     break;
@@ -1337,7 +1396,7 @@ pub fn diagnose_multilayer_edr_batch_f64(
                     blended = f64::NAN;
                 }
 
-                unsafe { p_edrdc.write(idx, blended) };
+                unsafe { p_edrdc.write(idx, T::from_f64(blended)) };
                 for l in 0..3 {
                     if w[l] > 0.0 {
                         let cur = max_vals[l][lj];
@@ -1354,9 +1413,9 @@ pub fn diagnose_multilayer_edr_batch_f64(
         for lj in 0..tile_w {
             let j = start + lj;
             unsafe {
-                p_high.write(j, max_vals[0][lj]);
-                p_med.write(j, max_vals[1][lj]);
-                p_low.write(j, max_vals[2][lj]);
+                p_high.write(j, T::from_f64(max_vals[0][lj]));
+                p_med.write(j, T::from_f64(max_vals[1][lj]));
+                p_low.write(j, T::from_f64(max_vals[2][lj]));
             }
         }
     });
@@ -1367,6 +1426,18 @@ pub fn diagnose_multilayer_edr_batch_f64(
         edrdc_medium,
         edrdc_low,
     })
+}
+
+/// Diagnose 3-layer (`HIGH`, `MEDIUM`, `LOW`) blended `EDRDC` and `(ncol,)` layer maxima
+/// (`edrdc_high`, `edrdc_medium`, `edrdc_low`) in pure `f64`.
+pub fn diagnose_multilayer_edr_batch_f64(
+    pressure: PressureLevels<'_, f64>,
+    indices: &MultiLayerCatIndices<'_, f64>,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&MultiLayerEdrConstants>,
+) -> Result<MultiLayerEdrBatch<f64>> {
+    diagnose_multilayer_edr_batch(pressure, indices, nlev, ncol, constants)
 }
 
 #[cfg(test)]
@@ -1651,5 +1722,186 @@ mod tests {
         .unwrap();
         assert!(empty.edrdc.is_empty());
         assert!(empty.edrdc_low.is_empty());
+    }
+
+    #[test]
+    fn native_f32_parity_upper_and_multilayer() {
+        let u64 = [20.0_f64, 25.0, 10.0, 12.0];
+        let v64 = [5.0_f64, -3.0, 2.0, 1.0];
+        let tud64 = [-1.0e-4_f64, -2.0e-4, -0.5e-4, -0.8e-4];
+        let tvd64 = [0.5e-4_f64, -0.4e-4, 0.2e-4, 0.1e-4];
+        let ugw64 = [0.2e-4_f64, 0.3e-4, 0.1e-4, 0.05e-4];
+        let vgw64 = [-0.1e-4_f64, 0.2e-4, -0.05e-4, 0.02e-4];
+        let dcu64 = [0.002_f64, 0.003, 0.001, 0.0015];
+        let t64 = [220.0_f64, 222.0, 235.0, 236.0];
+        let p64 = [20000.0_f64, 21000.0, 50000.0, 51000.0];
+        let geom64 = [110000.0_f64, 108000.0, 55000.0, 54000.0];
+        let dudx64 = [2.0e-5_f64, -1.0e-5, 1.5e-5, 0.5e-5];
+        let dvdx64 = [-1.0e-5_f64, 2.0e-5, -0.5e-5, 1.0e-5];
+        let vor64 = [1.0e-5_f64, 1.2e-5, 0.8e-5, -0.4e-5];
+        let div64 = [-5.0e-6_f64, 3.0e-6, -2.0e-6, 1.0e-6];
+        let ri64 = [0.5_f64, 1.5, 0.8, 2.0];
+        let dtdx64 = [1.0e-5_f64, -1.5e-5, 2.0e-5, 0.5e-5];
+        let dtdy64 = [-2.0e-5_f64, 1.0e-5, -1.5e-5, 1.0e-5];
+        let orog64 = [1500.0_f64, 800.0];
+        let ostd64 = [200.0_f64, 150.0];
+        let uvl64 = [15.0_f64, 12.0];
+
+        let to_f32 = |s: &[f64]| -> Vec<f32> { s.iter().map(|&x| x as f32).collect() };
+        let u32 = to_f32(&u64);
+        let v32 = to_f32(&v64);
+        let tud32 = to_f32(&tud64);
+        let tvd32 = to_f32(&tvd64);
+        let ugw32 = to_f32(&ugw64);
+        let vgw32 = to_f32(&vgw64);
+        let dcu32 = to_f32(&dcu64);
+        let t32 = to_f32(&t64);
+        let p32 = to_f32(&p64);
+        let geom32 = to_f32(&geom64);
+        let dudx32 = to_f32(&dudx64);
+        let dvdx32 = to_f32(&dvdx64);
+        let vor32 = to_f32(&vor64);
+        let div32 = to_f32(&div64);
+        let ri32 = to_f32(&ri64);
+        let dtdx32 = to_f32(&dtdx64);
+        let dtdy32 = to_f32(&dtdy64);
+        let orog32 = to_f32(&orog64);
+        let ostd32 = to_f32(&ostd64);
+        let uvl32 = to_f32(&uvl64);
+
+        let res64 = diagnose_upper_level_edr_batch::<f64>(
+            &u64,
+            &v64,
+            &tud64,
+            &tvd64,
+            &ugw64,
+            &vgw64,
+            &dcu64,
+            2,
+            2,
+            0,
+            true,
+            true,
+            Some(&UpperGradKinematicsInput {
+                t: &t64,
+                p: &p64,
+                geom: &geom64,
+                dudx: &dudx64,
+                dvdx: &dvdx64,
+                vor: &vor64,
+                div: &div64,
+            }),
+            Some(&ri64),
+            Some(&UpperF3dInput {
+                dtdx: &dtdx64,
+                dtdy: &dtdy64,
+                orog: &orog64,
+                orog_std: &ostd64,
+                low_wind: LowLevelWindInput::UvLow(&uvl64),
+            }),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let res32 = diagnose_upper_level_edr_batch::<f32>(
+            &u32,
+            &v32,
+            &tud32,
+            &tvd32,
+            &ugw32,
+            &vgw32,
+            &dcu32,
+            2,
+            2,
+            0,
+            true,
+            true,
+            Some(&UpperGradKinematicsInput {
+                t: &t32,
+                p: &p32,
+                geom: &geom32,
+                dudx: &dudx32,
+                dvdx: &dvdx32,
+                vor: &vor32,
+                div: &div32,
+            }),
+            Some(&ri32),
+            Some(&UpperF3dInput {
+                dtdx: &dtdx32,
+                dtdy: &dtdy32,
+                orog: &orog32,
+                orog_std: &ostd32,
+                low_wind: LowLevelWindInput::UvLow(&uvl32),
+            }),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        for (a, b) in res64.edr_cat.iter().zip(res32.edr_cat.iter()) {
+            assert!((*a - (*b as f64)).abs() <= 1e-5 * a.abs().max(1.0));
+        }
+        for (a, b) in res64.edr_mwt.iter().zip(res32.edr_mwt.iter()) {
+            assert!((*a - (*b as f64)).abs() <= 1e-5 * a.abs().max(1.0));
+        }
+        for (a, b) in res64
+            .ellrod1
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(res32.ellrod1.as_ref().unwrap().iter())
+        {
+            assert!((*a - (*b as f64)).abs() <= 1e-5 * a.abs().max(1.0));
+        }
+        for (a, b) in res64
+            .f3d_abs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(res32.f3d_abs.as_ref().unwrap().iter())
+        {
+            assert!((*a - (*b as f64)).abs() <= 1e-5 * a.abs().max(1.0));
+        }
+
+        let p_ml64 = [20000.0_f64, 50000.0];
+        let p_ml32 = to_f32(&p_ml64);
+        let dfr64 = [0.4_f64, 0.8, 0.2, 0.5];
+        let dfr32 = to_f32(&dfr64);
+        let wnd64 = [25.0_f64, 15.0, 12.0, 8.0];
+        let wnd32 = to_f32(&wnd64);
+
+        let ml64 = diagnose_multilayer_edr_batch::<f64>(
+            PressureLevels::Uniform1D(&p_ml64),
+            &MultiLayerCatIndices {
+                dfr: Some(&dfr64),
+                wnd: Some(&wnd64),
+                ..Default::default()
+            },
+            2,
+            2,
+            None,
+        )
+        .unwrap();
+        let ml32 = diagnose_multilayer_edr_batch::<f32>(
+            PressureLevels::Uniform1D(&p_ml32),
+            &MultiLayerCatIndices {
+                dfr: Some(&dfr32),
+                wnd: Some(&wnd32),
+                ..Default::default()
+            },
+            2,
+            2,
+            None,
+        )
+        .unwrap();
+        for (a, b) in ml64.edrdc.iter().zip(ml32.edrdc.iter()) {
+            assert!((*a - (*b as f64)).abs() <= 1e-5 * a.abs().max(1.0));
+        }
+        for (a, b) in ml64.edrdc_high.iter().zip(ml32.edrdc_high.iter()) {
+            assert!((*a - (*b as f64)).abs() <= 1e-5 * a.abs().max(1.0));
+        }
     }
 }

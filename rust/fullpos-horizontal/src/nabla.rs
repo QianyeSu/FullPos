@@ -204,27 +204,15 @@ fn run_rings_2<T: FullposFloat>(
 fn run_1in_2out_with_masked<T: FullposFloat>(
     f: &[T],
     all_valid: bool,
-    npoints: usize,
     out_x: &mut [T],
     out_y: &mut [T],
     finite_fn: impl FnOnce(&[T], &mut [T], &mut [T]),
-    masked_fn: impl FnOnce(&[f64], &mut [f64], &mut [f64]),
+    masked_fn: impl FnOnce(&[T], &mut [T], &mut [T]),
 ) {
     if all_valid {
         finite_fn(f, out_x, out_y);
     } else {
-        let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
-        let mut gx64 = vec![0.0_f64; npoints];
-        let mut gy64 = vec![0.0_f64; npoints];
-        masked_fn(&f64_in, &mut gx64, &mut gy64);
-        for ((ox, oy), (&gx, &gy)) in out_x
-            .iter_mut()
-            .zip(out_y.iter_mut())
-            .zip(gx64.iter().zip(gy64.iter()))
-        {
-            *ox = T::from_f64(gx);
-            *oy = T::from_f64(gy);
-        }
+        masked_fn(f, out_x, out_y);
     }
 }
 
@@ -233,21 +221,14 @@ fn run_2in_1out_with_masked<T: FullposFloat>(
     u: &[T],
     v: &[T],
     all_valid: bool,
-    npoints: usize,
     out: &mut [T],
     finite_fn: impl FnOnce(&[T], &[T], &mut [T]),
-    masked_fn: impl FnOnce(&[f64], &[f64], &mut [f64]),
+    masked_fn: impl FnOnce(&[T], &[T], &mut [T]),
 ) {
     if all_valid {
         finite_fn(u, v, out);
     } else {
-        let u64: Vec<f64> = u.iter().map(|x| x.to_f64()).collect();
-        let v64: Vec<f64> = v.iter().map(|x| x.to_f64()).collect();
-        let mut out64 = vec![0.0_f64; npoints];
-        masked_fn(&u64, &v64, &mut out64);
-        for (o, &val) in out.iter_mut().zip(out64.iter()) {
-            *o = T::from_f64(val);
-        }
+        masked_fn(u, v, out);
     }
 }
 
@@ -255,20 +236,14 @@ fn run_2in_1out_with_masked<T: FullposFloat>(
 fn run_1in_1out_with_masked<T: FullposFloat>(
     f: &[T],
     all_valid: bool,
-    npoints: usize,
     out: &mut [T],
     finite_fn: impl FnOnce(&[T], &mut [T]),
-    masked_fn: impl FnOnce(&[f64], &mut [f64]),
+    masked_fn: impl FnOnce(&[T], &mut [T]),
 ) {
     if all_valid {
         finite_fn(f, out);
     } else {
-        let f64_in: Vec<f64> = f.iter().map(|v| v.to_f64()).collect();
-        let mut out64 = vec![0.0_f64; npoints];
-        masked_fn(&f64_in, &mut out64);
-        for (o, &val) in out.iter_mut().zip(out64.iter()) {
-            *o = T::from_f64(val);
-        }
+        masked_fn(f, out);
     }
 }
 
@@ -1645,9 +1620,9 @@ impl RegularPlan {
     }
 
     #[inline]
-    fn sample_shifted_masked(
+    fn sample_shifted_masked<T: FullposFloat>(
         &self,
-        f: &[f64],
+        f: &[T],
         mask: Option<&[bool]>,
         r: usize,
         shift: &[(usize, usize, f64)],
@@ -1658,7 +1633,7 @@ impl RegularPlan {
         if !point_valid_scalar(f, mask, i0) {
             return None;
         }
-        let v0 = f[i0];
+        let v0 = f[i0].to_f64();
         if frac == 0.0 {
             Some(v0)
         } else {
@@ -1666,7 +1641,7 @@ impl RegularPlan {
             if !point_valid_scalar(f, mask, i1) {
                 return None;
             }
-            Some(v0 + frac * (f[i1] - v0))
+            Some(v0 + frac * (f[i1].to_f64() - v0))
         }
     }
 
@@ -2203,17 +2178,18 @@ impl RegularPlan {
 
     #[cold]
     #[inline(never)]
-    fn apply_gradient_masked_f64(
+    fn apply_gradient_masked<T: FullposFloat>(
         &self,
-        f: &[f64],
+        f: &[T],
         mask: Option<&[bool]>,
         inv_r: f64,
-        out_x: &mut [f64],
-        out_y: &mut [f64],
+        out_x: &mut [T],
+        out_y: &mut [T],
     ) {
         let nlat = self.nlat;
         let nlon = self.nlon;
         let strip = REGULAR_STRIP_ROWS;
+        let nan_t = T::from_f64(f64::NAN);
 
         run_chunks_2(
             out_x,
@@ -2239,11 +2215,11 @@ impl RegularPlan {
                         let idx = self.user_idx(r, c);
                         let uc = if self.lon_desc { nlon - 1 - c } else { c };
                         if !point_valid_scalar(f, mask, idx) {
-                            gx_row[uc] = f64::NAN;
-                            gy_row[uc] = f64::NAN;
+                            gx_row[uc] = nan_t;
+                            gy_row[uc] = nan_t;
                             continue;
                         }
-                        let fc = f[idx];
+                        let fc = f[idx].to_f64();
 
                         let df_dx = if is_np {
                             if self.is_periodic_lon {
@@ -2294,8 +2270,8 @@ impl RegularPlan {
                             let hm = self.dlon_step[c_w];
                             let ie = self.user_idx(r, c_e);
                             let iw = self.user_idx(r, c_w);
-                            let ve = point_valid_scalar(f, mask, ie).then(|| f[ie]);
-                            let vw = point_valid_scalar(f, mask, iw).then(|| f[iw]);
+                            let ve = point_valid_scalar(f, mask, ie).then(|| f[ie].to_f64());
+                            let vw = point_valid_scalar(f, mask, iw).then(|| f[iw].to_f64());
                             match (ve, vw) {
                                 (Some(fe), Some(fw)) => {
                                     Self::lagrange3_deriv(fe, fc, fw, hp, hm) * inv_cos_r
@@ -2308,12 +2284,13 @@ impl RegularPlan {
                             let i1 = self.user_idx(r, 1);
                             let h1 = self.dlon_step[0];
                             if point_valid_scalar(f, mask, i1) {
+                                let f1 = f[i1].to_f64();
                                 if nlon >= 3 && point_valid_scalar(f, mask, self.user_idx(r, 2)) {
                                     let i2 = self.user_idx(r, 2);
                                     let h2 = self.lons_asc[2] - self.lons_asc[0];
-                                    Self::lagrange3_left(fc, f[i1], f[i2], h1, h2) * inv_cos_r
+                                    Self::lagrange3_left(fc, f1, f[i2].to_f64(), h1, h2) * inv_cos_r
                                 } else {
-                                    ((f[i1] - fc) / h1) * inv_cos_r
+                                    ((f1 - fc) / h1) * inv_cos_r
                                 }
                             } else {
                                 f64::NAN
@@ -2322,14 +2299,16 @@ impl RegularPlan {
                             let i1 = self.user_idx(r, nlon - 2);
                             let h1 = self.dlon_step[nlon - 2];
                             if point_valid_scalar(f, mask, i1) {
+                                let f1 = f[i1].to_f64();
                                 if nlon >= 3
                                     && point_valid_scalar(f, mask, self.user_idx(r, nlon - 3))
                                 {
                                     let i2 = self.user_idx(r, nlon - 3);
                                     let h2 = self.lons_asc[nlon - 1] - self.lons_asc[nlon - 3];
-                                    -Self::lagrange3_left(fc, f[i1], f[i2], h1, h2) * inv_cos_r
+                                    -Self::lagrange3_left(fc, f1, f[i2].to_f64(), h1, h2)
+                                        * inv_cos_r
                                 } else {
-                                    ((fc - f[i1]) / h1) * inv_cos_r
+                                    ((fc - f1) / h1) * inv_cos_r
                                 }
                             } else {
                                 f64::NAN
@@ -2339,8 +2318,8 @@ impl RegularPlan {
                             let iw = self.user_idx(r, c - 1);
                             let hp = self.dlon_step[c];
                             let hm = self.dlon_step[c - 1];
-                            let ve = point_valid_scalar(f, mask, ie).then(|| f[ie]);
-                            let vw = point_valid_scalar(f, mask, iw).then(|| f[iw]);
+                            let ve = point_valid_scalar(f, mask, ie).then(|| f[ie].to_f64());
+                            let vw = point_valid_scalar(f, mask, iw).then(|| f[iw].to_f64());
                             match (ve, vw) {
                                 (Some(fe), Some(fw)) => {
                                     Self::lagrange3_deriv(fe, fc, fw, hp, hm) * inv_cos_r
@@ -2356,7 +2335,7 @@ impl RegularPlan {
                                 let dphi = HALF_PI - self.lats_desc[1];
                                 let i_s = self.user_idx(1, c);
                                 let vn = self.sample_shifted_masked(f, mask, 1, &self.opp_lon, c);
-                                let vs = point_valid_scalar(f, mask, i_s).then(|| f[i_s]);
+                                let vs = point_valid_scalar(f, mask, i_s).then(|| f[i_s].to_f64());
                                 match (vn, vs) {
                                     (Some(fn_), Some(fs)) => (fn_ - fs) / (2.0 * dphi),
                                     (Some(fn_), None) => (fn_ - fc) / dphi,
@@ -2366,7 +2345,7 @@ impl RegularPlan {
                             } else {
                                 let i_s = self.user_idx(1, c);
                                 if point_valid_scalar(f, mask, i_s) {
-                                    (fc - f[i_s]) / (self.lats_desc[0] - self.lats_desc[1])
+                                    (fc - f[i_s].to_f64()) / (self.lats_desc[0] - self.lats_desc[1])
                                 } else {
                                     f64::NAN
                                 }
@@ -2375,7 +2354,7 @@ impl RegularPlan {
                             if self.is_periodic_lon {
                                 let dphi = self.lats_desc[nlat - 2] + HALF_PI;
                                 let i_n = self.user_idx(nlat - 2, c);
-                                let vn = point_valid_scalar(f, mask, i_n).then(|| f[i_n]);
+                                let vn = point_valid_scalar(f, mask, i_n).then(|| f[i_n].to_f64());
                                 let vs =
                                     self.sample_shifted_masked(f, mask, nlat - 2, &self.opp_lon, c);
                                 match (vn, vs) {
@@ -2387,7 +2366,7 @@ impl RegularPlan {
                             } else {
                                 let i_n = self.user_idx(nlat - 2, c);
                                 if point_valid_scalar(f, mask, i_n) {
-                                    (f[i_n] - fc)
+                                    (f[i_n].to_f64() - fc)
                                         / (self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1])
                                 } else {
                                     f64::NAN
@@ -2399,7 +2378,7 @@ impl RegularPlan {
                             if self.north_polar_boundary && self.is_periodic_lon {
                                 let hp = 2.0 * (HALF_PI - self.lats_desc[0]);
                                 let vn = self.sample_shifted_masked(f, mask, 0, &self.opp_lon, c);
-                                let vs = point_valid_scalar(f, mask, i_s).then(|| f[i_s]);
+                                let vs = point_valid_scalar(f, mask, i_s).then(|| f[i_s].to_f64());
                                 match (vn, vs) {
                                     (Some(fn_), Some(fs)) => {
                                         Self::lagrange3_deriv(fn_, fc, fs, hp, hm)
@@ -2409,12 +2388,13 @@ impl RegularPlan {
                                     (None, None) => f64::NAN,
                                 }
                             } else if point_valid_scalar(f, mask, i_s) {
+                                let fs = f[i_s].to_f64();
                                 if nlat >= 3 && point_valid_scalar(f, mask, self.user_idx(2, c)) {
                                     let i_s2 = self.user_idx(2, c);
                                     let h2 = self.lats_desc[0] - self.lats_desc[2];
-                                    -Self::lagrange3_left(fc, f[i_s], f[i_s2], hm, h2)
+                                    -Self::lagrange3_left(fc, fs, f[i_s2].to_f64(), hm, h2)
                                 } else {
-                                    (fc - f[i_s]) / hm
+                                    (fc - fs) / hm
                                 }
                             } else {
                                 f64::NAN
@@ -2424,7 +2404,7 @@ impl RegularPlan {
                             let hp = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
                             if self.south_polar_boundary && self.is_periodic_lon {
                                 let hm = 2.0 * (HALF_PI + self.lats_desc[nlat - 1]);
-                                let vn = point_valid_scalar(f, mask, i_n).then(|| f[i_n]);
+                                let vn = point_valid_scalar(f, mask, i_n).then(|| f[i_n].to_f64());
                                 let vs =
                                     self.sample_shifted_masked(f, mask, nlat - 1, &self.opp_lon, c);
                                 match (vn, vs) {
@@ -2436,14 +2416,15 @@ impl RegularPlan {
                                     (None, None) => f64::NAN,
                                 }
                             } else if point_valid_scalar(f, mask, i_n) {
+                                let fn_ = f[i_n].to_f64();
                                 if nlat >= 3
                                     && point_valid_scalar(f, mask, self.user_idx(nlat - 3, c))
                                 {
                                     let i_n2 = self.user_idx(nlat - 3, c);
                                     let h2 = self.lats_desc[nlat - 3] - self.lats_desc[nlat - 1];
-                                    Self::lagrange3_left(fc, f[i_n], f[i_n2], hp, h2)
+                                    Self::lagrange3_left(fc, fn_, f[i_n2].to_f64(), hp, h2)
                                 } else {
-                                    (f[i_n] - fc) / hp
+                                    (fn_ - fc) / hp
                                 }
                             } else {
                                 f64::NAN
@@ -2453,8 +2434,8 @@ impl RegularPlan {
                             let i_s = self.user_idx(r + 1, c);
                             let hp = self.lats_desc[r - 1] - self.lats_desc[r];
                             let hm = self.lats_desc[r] - self.lats_desc[r + 1];
-                            let vn = point_valid_scalar(f, mask, i_n).then(|| f[i_n]);
-                            let vs = point_valid_scalar(f, mask, i_s).then(|| f[i_s]);
+                            let vn = point_valid_scalar(f, mask, i_n).then(|| f[i_n].to_f64());
+                            let vs = point_valid_scalar(f, mask, i_s).then(|| f[i_s].to_f64());
                             match (vn, vs) {
                                 (Some(fn_), Some(fs)) => Self::lagrange3_deriv(fn_, fc, fs, hp, hm),
                                 (Some(fn_), None) => (fn_ - fc) / hp,
@@ -2463,8 +2444,8 @@ impl RegularPlan {
                             }
                         };
 
-                        gx_row[uc] = df_dx * inv_r;
-                        gy_row[uc] = df_dy * inv_r;
+                        gx_row[uc] = T::from_f64(df_dx * inv_r);
+                        gy_row[uc] = T::from_f64(df_dy * inv_r);
                     }
                 }
             },
@@ -2590,24 +2571,25 @@ impl RegularPlan {
 
     #[cold]
     #[inline(never)]
-    fn apply_div_or_curl_masked_f64(
+    fn apply_div_or_curl_masked<T: FullposFloat>(
         &self,
-        u: &[f64],
-        v: &[f64],
+        u: &[T],
+        v: &[T],
         mask: Option<&[bool]>,
         inv_r: f64,
         curl_mode: bool,
-        out: &mut [f64],
+        out: &mut [T],
     ) {
         let nlat = self.nlat;
         let nlon = self.nlon;
+        let nan_t = T::from_f64(f64::NAN);
 
         #[inline]
-        fn eff_uv(u: &[f64], v: &[f64], idx: usize, curl_mode: bool) -> (f64, f64) {
+        fn eff_uv<T: FullposFloat>(u: &[T], v: &[T], idx: usize, curl_mode: bool) -> (f64, f64) {
             if curl_mode {
-                (v[idx], -u[idx])
+                (v[idx].to_f64(), -u[idx].to_f64())
             } else {
-                (u[idx], v[idx])
+                (u[idx].to_f64(), v[idx].to_f64())
             }
         }
 
@@ -2628,12 +2610,12 @@ impl RegularPlan {
                 }
             }
             if area_sum > 0.0 {
-                (flux_sum / area_sum) * inv_r
+                T::from_f64((flux_sum / area_sum) * inv_r)
             } else {
-                f64::NAN
+                nan_t
             }
         } else {
-            0.0
+            T::ZERO
         };
 
         let sp_val = if self.has_south_pole_row {
@@ -2654,12 +2636,12 @@ impl RegularPlan {
                 }
             }
             if area_sum > 0.0 {
-                (flux_sum / area_sum) * inv_r
+                T::from_f64((flux_sum / area_sum) * inv_r)
             } else {
-                f64::NAN
+                nan_t
             }
         } else {
-            0.0
+            T::ZERO
         };
 
         let strip = REGULAR_STRIP_ROWS;
@@ -2681,7 +2663,7 @@ impl RegularPlan {
                             let idx = self.user_idx(0, c);
                             let uc = if self.lon_desc { nlon - 1 - c } else { c };
                             out_row[uc] = if !point_valid_vec(u, v, mask, idx) {
-                                f64::NAN
+                                nan_t
                             } else {
                                 np_val
                             };
@@ -2693,7 +2675,7 @@ impl RegularPlan {
                             let idx = self.user_idx(r, c);
                             let uc = if self.lon_desc { nlon - 1 - c } else { c };
                             out_row[uc] = if !point_valid_vec(u, v, mask, idx) {
-                                f64::NAN
+                                nan_t
                             } else {
                                 sp_val
                             };
@@ -2720,7 +2702,7 @@ impl RegularPlan {
                         let idx = self.user_idx(r, c);
                         let uc = if self.lon_desc { nlon - 1 - c } else { c };
                         if !point_valid_vec(u, v, mask, idx) {
-                            out_row[uc] = f64::NAN;
+                            out_row[uc] = nan_t;
                             continue;
                         }
                         let (u_c, v_c) = eff_uv(u, v, idx, curl_mode);
@@ -2813,9 +2795,9 @@ impl RegularPlan {
                         };
 
                         out_row[uc] = if valid_axes == 0 {
-                            f64::NAN
+                            nan_t
                         } else {
-                            (ew_div + ns_div) * inv_r
+                            T::from_f64((ew_div + ns_div) * inv_r)
                         };
                     }
                 }
@@ -2835,10 +2817,9 @@ impl RegularPlan {
         run_1in_1out_with_masked(
             f,
             all_valid,
-            self.npoints,
             out,
             |fi, o| self.apply_laplacian_finite(fi, inv_r2, o),
-            |f64_in, o64| self.apply_laplacian_masked_f64(f64_in, mask, inv_r2, o64),
+            |fi, o| self.apply_laplacian_masked(fi, mask, inv_r2, o),
         );
     }
 
@@ -2945,15 +2926,16 @@ impl RegularPlan {
 
     #[cold]
     #[inline(never)]
-    fn apply_laplacian_masked_f64(
+    fn apply_laplacian_masked<T: FullposFloat>(
         &self,
-        f: &[f64],
+        f: &[T],
         mask: Option<&[bool]>,
         inv_r2: f64,
-        out: &mut [f64],
+        out: &mut [T],
     ) {
         let nlat = self.nlat;
         let nlon = self.nlon;
+        let nan_t = T::from_f64(f64::NAN);
 
         let np_val = if self.has_north_pole_row {
             let cos_s = self.lat_edges_desc[1].cos();
@@ -2965,17 +2947,18 @@ impl RegularPlan {
                 let i0 = self.user_idx(0, c);
                 let i1 = self.user_idx(1, c);
                 if point_valid_scalar(f, mask, i0) && point_valid_scalar(f, mask, i1) {
-                    flux_sum += (self.dlon_cell[c] * cos_s / dphi) * (f[i1] - f[i0]);
+                    flux_sum +=
+                        (self.dlon_cell[c] * cos_s / dphi) * (f[i1].to_f64() - f[i0].to_f64());
                     area_sum += dz0 * self.dlon_cell[c];
                 }
             }
             if area_sum > 0.0 {
-                (flux_sum / area_sum) * inv_r2
+                T::from_f64((flux_sum / area_sum) * inv_r2)
             } else {
-                f64::NAN
+                nan_t
             }
         } else {
-            0.0
+            T::ZERO
         };
 
         let sp_val = if self.has_south_pole_row {
@@ -2989,17 +2972,18 @@ impl RegularPlan {
                 let in_ = self.user_idx(r - 1, c);
                 let is_ = self.user_idx(r, c);
                 if point_valid_scalar(f, mask, in_) && point_valid_scalar(f, mask, is_) {
-                    flux_sum += (self.dlon_cell[c] * cos_n / dphi) * (f[in_] - f[is_]);
+                    flux_sum +=
+                        (self.dlon_cell[c] * cos_n / dphi) * (f[in_].to_f64() - f[is_].to_f64());
                     area_sum += dz_r * self.dlon_cell[c];
                 }
             }
             if area_sum > 0.0 {
-                (flux_sum / area_sum) * inv_r2
+                T::from_f64((flux_sum / area_sum) * inv_r2)
             } else {
-                f64::NAN
+                nan_t
             }
         } else {
-            0.0
+            T::ZERO
         };
 
         let strip = REGULAR_STRIP_ROWS;
@@ -3021,7 +3005,7 @@ impl RegularPlan {
                             let idx = self.user_idx(0, c);
                             let uc = if self.lon_desc { nlon - 1 - c } else { c };
                             out_row[uc] = if !point_valid_scalar(f, mask, idx) {
-                                f64::NAN
+                                nan_t
                             } else {
                                 np_val
                             };
@@ -3033,7 +3017,7 @@ impl RegularPlan {
                             let idx = self.user_idx(r, c);
                             let uc = if self.lon_desc { nlon - 1 - c } else { c };
                             out_row[uc] = if !point_valid_scalar(f, mask, idx) {
-                                f64::NAN
+                                nan_t
                             } else {
                                 sp_val
                             };
@@ -3063,10 +3047,10 @@ impl RegularPlan {
                         let idx = self.user_idx(r, c);
                         let uc = if self.lon_desc { nlon - 1 - c } else { c };
                         if !point_valid_scalar(f, mask, idx) {
-                            out_row[uc] = f64::NAN;
+                            out_row[uc] = nan_t;
                             continue;
                         }
-                        let fc = f[idx];
+                        let fc = f[idx].to_f64();
                         let dlon_c = self.dlon_cell[c];
                         let area = dz_r * dlon_c;
                         let mut flux = 0.0_f64;
@@ -3078,23 +3062,26 @@ impl RegularPlan {
                             let ie = self.user_idx(r, c_e);
                             let iw = self.user_idx(r, c_w);
                             if point_valid_scalar(f, mask, ie) {
-                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c]) * (f[ie] - fc);
+                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c])
+                                    * (f[ie].to_f64() - fc);
                                 valid_nbrs += 1;
                             }
                             if point_valid_scalar(f, mask, iw) {
-                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c_w]) * (f[iw] - fc);
+                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c_w])
+                                    * (f[iw].to_f64() - fc);
                                 valid_nbrs += 1;
                             }
                         } else if c > 0 && c + 1 < nlon {
                             let ie = self.user_idx(r, c + 1);
                             let iw = self.user_idx(r, c - 1);
                             if point_valid_scalar(f, mask, ie) {
-                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c]) * (f[ie] - fc);
+                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c])
+                                    * (f[ie].to_f64() - fc);
                                 valid_nbrs += 1;
                             }
                             if point_valid_scalar(f, mask, iw) {
-                                flux +=
-                                    ((dphi_r * inv_cos_r) / self.dlon_step[c - 1]) * (f[iw] - fc);
+                                flux += ((dphi_r * inv_cos_r) / self.dlon_step[c - 1])
+                                    * (f[iw].to_f64() - fc);
                                 valid_nbrs += 1;
                             }
                         } else if c == 0 && nlon >= 3 {
@@ -3103,8 +3090,9 @@ impl RegularPlan {
                             if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
                                 let h1 = self.dlon_step[0];
                                 let h2 = self.dlon_step[1];
+                                let f1 = f[i1].to_f64();
                                 let d2f =
-                                    2.0 * ((f[i2] - f[i1]) / h2 - (f[i1] - fc) / h1) / (h1 + h2);
+                                    2.0 * ((f[i2].to_f64() - f1) / h2 - (f1 - fc) / h1) / (h1 + h2);
                                 flux += area * d2f * inv_cos_r * inv_cos_r;
                                 valid_nbrs += 2;
                             }
@@ -3114,8 +3102,9 @@ impl RegularPlan {
                             if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
                                 let h1 = self.dlon_step[nlon - 2];
                                 let h2 = self.dlon_step[nlon - 3];
+                                let f1 = f[i1].to_f64();
                                 let d2f =
-                                    2.0 * ((fc - f[i1]) / h1 - (f[i1] - f[i2]) / h2) / (h1 + h2);
+                                    2.0 * ((fc - f1) / h1 - (f1 - f[i2].to_f64()) / h2) / (h1 + h2);
                                 flux += area * d2f * inv_cos_r * inv_cos_r;
                                 valid_nbrs += 2;
                             }
@@ -3126,14 +3115,18 @@ impl RegularPlan {
                             if point_valid_scalar(f, mask, in_) {
                                 let gn =
                                     dlon_c * cos_n / (self.lats_desc[r - 1] - self.lats_desc[r]);
-                                flux += gn * (f[in_] - fc);
+                                flux += gn * (f[in_].to_f64() - fc);
                                 valid_nbrs += 1;
                             }
                         } else if !self.north_polar_boundary && nlat >= 3 {
                             let i1 = self.user_idx(1, c);
                             let i2 = self.user_idx(2, c);
                             if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
-                                let df_n = self.extrap_north_boundary_df(fc, f[i1], f[i2]);
+                                let df_n = self.extrap_north_boundary_df(
+                                    fc,
+                                    f[i1].to_f64(),
+                                    f[i2].to_f64(),
+                                );
                                 flux += dlon_c * cos_n * df_n;
                                 valid_nbrs += 1;
                             }
@@ -3144,23 +3137,27 @@ impl RegularPlan {
                             if point_valid_scalar(f, mask, is_) {
                                 let gs =
                                     dlon_c * cos_s / (self.lats_desc[r] - self.lats_desc[r + 1]);
-                                flux += gs * (f[is_] - fc);
+                                flux += gs * (f[is_].to_f64() - fc);
                                 valid_nbrs += 1;
                             }
                         } else if !self.south_polar_boundary && nlat >= 3 {
                             let i1 = self.user_idx(nlat - 2, c);
                             let i2 = self.user_idx(nlat - 3, c);
                             if point_valid_scalar(f, mask, i1) && point_valid_scalar(f, mask, i2) {
-                                let df_s = self.extrap_south_boundary_df(fc, f[i1], f[i2]);
+                                let df_s = self.extrap_south_boundary_df(
+                                    fc,
+                                    f[i1].to_f64(),
+                                    f[i2].to_f64(),
+                                );
                                 flux -= dlon_c * cos_s * df_s;
                                 valid_nbrs += 1;
                             }
                         }
 
                         out_row[uc] = if valid_nbrs == 0 {
-                            f64::NAN
+                            nan_t
                         } else {
-                            (flux / area) * inv_r2
+                            T::from_f64((flux / area) * inv_r2)
                         };
                     }
                 }
@@ -3816,17 +3813,18 @@ impl ReducedRingsPlan {
 
     #[cold]
     #[inline(never)]
-    fn apply_gradient_masked_f64(
+    fn apply_gradient_masked<T: FullposFloat>(
         &self,
-        f: &[f64],
+        f: &[T],
         mask: Option<&[bool]>,
         inv_r: f64,
-        out_x: &mut [f64],
-        out_y: &mut [f64],
+        out_x: &mut [T],
+        out_y: &mut [T],
     ) {
         let gy_csr = self.get_grad_y();
+        let nan_t = T::from_f64(f64::NAN);
 
-        let compute_ring = |r: usize, gx_ring: &mut [f64], gy_ring: &mut [f64]| {
+        let compute_ring = |r: usize, gx_ring: &mut [T], gy_ring: &mut [T]| {
             let n = self.nloen_desc[r];
             let off = self.user_offsets_desc[r];
             let dlon = TWO_PI / (n as f64);
@@ -3837,8 +3835,8 @@ impl ReducedRingsPlan {
             for k in 0..n {
                 let idx = off + k;
                 if !point_valid_scalar(f, mask, idx) {
-                    gx_ring[k] = f64::NAN;
-                    gy_ring[k] = f64::NAN;
+                    gx_ring[k] = nan_t;
+                    gy_ring[k] = nan_t;
                     continue;
                 }
                 let kw = if k == 0 { n - 1 } else { k - 1 };
@@ -3860,56 +3858,64 @@ impl ReducedRingsPlan {
                         || (point_valid_scalar(f, mask, ie2) && point_valid_scalar(f, mask, iw2)));
 
                 if all_gy_ok && ew_ok {
-                    let fc = f[idx];
-                    let mut df_dx = a1 * (f[ie] - f[iw]);
+                    let fc = f[idx].to_f64();
+                    let mut df_dx = a1 * (f[ie].to_f64() - f[iw].to_f64());
                     if use_4pt {
-                        df_dx += a2 * (f[ie2] - f[iw2]);
+                        df_dx += a2 * (f[ie2].to_f64() - f[iw2].to_f64());
                     }
                     let mut df_dy = 0.0_f64;
                     for p in s..e {
-                        df_dy += gy_csr.w[p] * (f[gy_csr.col_idx[p] as usize] - fc);
+                        df_dy += gy_csr.w[p] * (f[gy_csr.col_idx[p] as usize].to_f64() - fc);
                     }
-                    gx_ring[k] = df_dx * inv_r;
-                    gy_ring[k] = df_dy * inv_r;
+                    gx_ring[k] = T::from_f64(df_dx * inv_r);
+                    gy_ring[k] = T::from_f64(df_dy * inv_r);
                 } else if all_gy_ok
                     && (point_valid_scalar(f, mask, ie) || point_valid_scalar(f, mask, iw))
                 {
-                    let fc = f[idx];
+                    let fc = f[idx].to_f64();
                     let df_dx =
                         if point_valid_scalar(f, mask, ie) && point_valid_scalar(f, mask, iw) {
-                            0.5 * (f[ie] - f[iw]) * inv_dlon_cos
+                            0.5 * (f[ie].to_f64() - f[iw].to_f64()) * inv_dlon_cos
                         } else if point_valid_scalar(f, mask, ie) {
-                            (f[ie] - fc) * inv_dlon_cos
+                            (f[ie].to_f64() - fc) * inv_dlon_cos
                         } else {
-                            (fc - f[iw]) * inv_dlon_cos
+                            (fc - f[iw].to_f64()) * inv_dlon_cos
                         };
                     let mut df_dy = 0.0_f64;
                     for p in s..e {
-                        df_dy += gy_csr.w[p] * (f[gy_csr.col_idx[p] as usize] - fc);
+                        df_dy += gy_csr.w[p] * (f[gy_csr.col_idx[p] as usize].to_f64() - fc);
                     }
-                    gx_ring[k] = df_dx * inv_r;
-                    gy_ring[k] = df_dy * inv_r;
+                    gx_ring[k] = T::from_f64(df_dx * inv_r);
+                    gy_ring[k] = T::from_f64(df_dy * inv_r);
                 } else {
                     let mut valid_nbrs = Vec::with_capacity((e - s) + 2);
                     for &nb in &[iw, ie] {
                         if nb != idx && point_valid_scalar(f, mask, nb) {
-                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                            valid_nbrs.push((
+                                self.node_lats[nb],
+                                self.node_lons[nb],
+                                f[nb].to_f64(),
+                            ));
                         }
                     }
                     for &col_u32 in &gy_csr.col_idx[s..e] {
                         let nb = col_u32 as usize;
                         if nb != idx && nb != iw && nb != ie && point_valid_scalar(f, mask, nb) {
-                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                            valid_nbrs.push((
+                                self.node_lats[nb],
+                                self.node_lons[nb],
+                                f[nb].to_f64(),
+                            ));
                         }
                     }
                     let (gx, gy) = eval_coastal_grad_wls(
                         self.node_lats[idx],
                         self.node_lons[idx],
-                        f[idx],
+                        f[idx].to_f64(),
                         &valid_nbrs,
                     );
-                    gx_ring[k] = gx * inv_r;
-                    gy_ring[k] = gy * inv_r;
+                    gx_ring[k] = T::from_f64(gx * inv_r);
+                    gy_ring[k] = T::from_f64(gy * inv_r);
                 }
             }
         };
@@ -3986,27 +3992,28 @@ impl ReducedRingsPlan {
 
     #[cold]
     #[inline(never)]
-    fn apply_div_or_curl_masked_f64(
+    fn apply_div_or_curl_masked<T: FullposFloat>(
         &self,
-        u: &[f64],
-        v: &[f64],
+        u: &[T],
+        v: &[T],
         mask: Option<&[bool]>,
         inv_r: f64,
         curl_mode: bool,
-        out: &mut [f64],
+        out: &mut [T],
     ) {
         let dv_csr = self.get_div_v();
+        let nan_t = T::from_f64(f64::NAN);
 
         #[inline]
-        fn eff_uv(u: &[f64], v: &[f64], idx: usize, curl_mode: bool) -> (f64, f64) {
+        fn eff_uv<T: FullposFloat>(u: &[T], v: &[T], idx: usize, curl_mode: bool) -> (f64, f64) {
             if curl_mode {
-                (v[idx], -u[idx])
+                (v[idx].to_f64(), -u[idx].to_f64())
             } else {
-                (u[idx], v[idx])
+                (u[idx].to_f64(), v[idx].to_f64())
             }
         }
 
-        let compute_ring = |r: usize, dst: &mut [f64]| {
+        let compute_ring = |r: usize, dst: &mut [T]| {
             let n = self.nloen_desc[r];
             let off = self.user_offsets_desc[r];
             let (c1, c2) = ring_div_u_coeffs(n, self.dphi_band[r], self.dz[r]);
@@ -4015,7 +4022,7 @@ impl ReducedRingsPlan {
             for (k, dst_k) in dst.iter_mut().enumerate().take(n) {
                 let idx = off + k;
                 if !point_valid_vec(u, v, mask, idx) {
-                    *dst_k = f64::NAN;
+                    *dst_k = nan_t;
                     continue;
                 }
                 let kw = if k == 0 { n - 1 } else { k - 1 };
@@ -4048,7 +4055,7 @@ impl ReducedRingsPlan {
                         let (_, vc) = eff_uv(u, v, col, curl_mode);
                         val += dv_csr.w[p] * vc;
                     }
-                    *dst_k = val * inv_r;
+                    *dst_k = T::from_f64(val * inv_r);
                 } else {
                     let mut valid_nbrs = Vec::with_capacity((e - s) + 2);
                     for &nb in &[iw, ie] {
@@ -4072,7 +4079,7 @@ impl ReducedRingsPlan {
                         vc,
                         &valid_nbrs,
                     );
-                    *dst_k = div_u * inv_r;
+                    *dst_k = T::from_f64(div_u * inv_r);
                 }
             }
         };
@@ -4097,10 +4104,9 @@ impl ReducedRingsPlan {
         run_1in_1out_with_masked(
             f,
             all_valid,
-            self.npoints,
             out,
             |fi, o| self.apply_laplacian_finite(fi, inv_r2, o),
-            |f64_in, o64| self.apply_laplacian_masked_f64(f64_in, mask, inv_r2, o64),
+            |fi, o| self.apply_laplacian_masked(fi, mask, inv_r2, o),
         );
     }
 
@@ -4145,16 +4151,17 @@ impl ReducedRingsPlan {
 
     #[cold]
     #[inline(never)]
-    fn apply_laplacian_masked_f64(
+    fn apply_laplacian_masked<T: FullposFloat>(
         &self,
-        f: &[f64],
+        f: &[T],
         mask: Option<&[bool]>,
         inv_r2: f64,
-        out: &mut [f64],
+        out: &mut [T],
     ) {
         let lap_csr = self.get_lap_ns();
+        let nan_t = T::from_f64(f64::NAN);
 
-        let compute_ring = |r: usize, dst: &mut [f64]| {
+        let compute_ring = |r: usize, dst: &mut [T]| {
             let n = self.nloen_desc[r];
             let off = self.user_offsets_desc[r];
             let (b1, b2) = ring_lap_x_coeffs(n, self.dphi_band[r], self.dz[r], self.cos_lat[r]);
@@ -4163,7 +4170,7 @@ impl ReducedRingsPlan {
             for (k, dst_k) in dst.iter_mut().enumerate().take(n) {
                 let idx = off + k;
                 if !point_valid_scalar(f, mask, idx) {
-                    *dst_k = f64::NAN;
+                    *dst_k = nan_t;
                     continue;
                 }
                 let kw = if k == 0 { n - 1 } else { k - 1 };
@@ -4183,35 +4190,43 @@ impl ReducedRingsPlan {
                         || (point_valid_scalar(f, mask, ie2) && point_valid_scalar(f, mask, iw2)))
                     && (s..e).all(|p| point_valid_scalar(f, mask, lap_csr.col_idx[p] as usize));
                 if all_ok {
-                    let fc = f[idx];
-                    let mut val = b1 * ((f[ie] - fc) + (f[iw] - fc));
+                    let fc = f[idx].to_f64();
+                    let mut val = b1 * ((f[ie].to_f64() - fc) + (f[iw].to_f64() - fc));
                     if use_5pt {
-                        val += b2 * ((f[ie2] - fc) + (f[iw2] - fc));
+                        val += b2 * ((f[ie2].to_f64() - fc) + (f[iw2].to_f64() - fc));
                     }
                     for p in s..e {
-                        val += lap_csr.w[p] * (f[lap_csr.col_idx[p] as usize] - fc);
+                        val += lap_csr.w[p] * (f[lap_csr.col_idx[p] as usize].to_f64() - fc);
                     }
-                    *dst_k = val * inv_r2;
+                    *dst_k = T::from_f64(val * inv_r2);
                 } else {
                     let mut valid_nbrs = Vec::with_capacity((e - s) + 2);
                     for &nb in &[iw, ie] {
                         if nb != idx && point_valid_scalar(f, mask, nb) {
-                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                            valid_nbrs.push((
+                                self.node_lats[nb],
+                                self.node_lons[nb],
+                                f[nb].to_f64(),
+                            ));
                         }
                     }
                     for &col_u32 in &lap_csr.col_idx[s..e] {
                         let nb = col_u32 as usize;
                         if nb != idx && nb != iw && nb != ie && point_valid_scalar(f, mask, nb) {
-                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                            valid_nbrs.push((
+                                self.node_lats[nb],
+                                self.node_lons[nb],
+                                f[nb].to_f64(),
+                            ));
                         }
                     }
                     let lap_u = eval_coastal_lap_wls(
                         self.node_lats[idx],
                         self.node_lons[idx],
-                        f[idx],
+                        f[idx].to_f64(),
                         &valid_nbrs,
                     );
-                    *dst_k = lap_u * inv_r2;
+                    *dst_k = T::from_f64(lap_u * inv_r2);
                 }
             }
         };
@@ -5218,28 +5233,29 @@ impl MeshCsrPlan {
 
     #[cold]
     #[inline(never)]
-    fn apply_gradient_masked_f64(
+    fn apply_gradient_masked<T: FullposFloat>(
         &self,
-        f: &[f64],
+        f: &[T],
         mask: Option<&[bool]>,
         inv_r: f64,
-        out_x: &mut [f64],
-        out_y: &mut [f64],
+        out_x: &mut [T],
+        out_y: &mut [T],
     ) {
         let rp = &self.grad.row_ptr;
         let ci = &self.grad.col_idx;
         let w = &self.grad.w;
+        let nan_t = T::from_f64(f64::NAN);
 
-        let eval_range = |start: usize, gx_slice: &mut [f64], gy_slice: &mut [f64]| {
+        let eval_range = |start: usize, gx_slice: &mut [T], gy_slice: &mut [T]| {
             let mut valid_nbrs = Vec::with_capacity(16);
             for (loc, (ox, oy)) in gx_slice.iter_mut().zip(gy_slice.iter_mut()).enumerate() {
                 let i = start + loc;
                 if !point_valid_scalar(f, mask, i) {
-                    *ox = f64::NAN;
-                    *oy = f64::NAN;
+                    *ox = nan_t;
+                    *oy = nan_t;
                     continue;
                 }
-                let fi = f[i];
+                let fi = f[i].to_f64();
                 let s = rp[i] as usize;
                 let e = rp[i + 1] as usize;
                 let row_ok = (s..e).all(|p| point_valid_scalar(f, mask, ci[p] as usize));
@@ -5247,19 +5263,23 @@ impl MeshCsrPlan {
                     let mut ax = 0.0_f64;
                     let mut ay = 0.0_f64;
                     for p in s..e {
-                        let df = f[ci[p] as usize] - fi;
+                        let df = f[ci[p] as usize].to_f64() - fi;
                         let [wx, wy] = w[p];
                         ax += wx * df;
                         ay += wy * df;
                     }
-                    *ox = ax * inv_r;
-                    *oy = ay * inv_r;
+                    *ox = T::from_f64(ax * inv_r);
+                    *oy = T::from_f64(ay * inv_r);
                 } else {
                     valid_nbrs.clear();
                     for &col_u32 in &ci[s..e] {
                         let nb = col_u32 as usize;
                         if nb != i && point_valid_scalar(f, mask, nb) {
-                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                            valid_nbrs.push((
+                                self.node_lats[nb],
+                                self.node_lons[nb],
+                                f[nb].to_f64(),
+                            ));
                         }
                     }
                     let (gx, gy) = eval_coastal_grad_wls(
@@ -5268,8 +5288,8 @@ impl MeshCsrPlan {
                         fi,
                         &valid_nbrs,
                     );
-                    *ox = gx * inv_r;
-                    *oy = gy * inv_r;
+                    *ox = T::from_f64(gx * inv_r);
+                    *oy = T::from_f64(gy * inv_r);
                 }
             }
         };
@@ -5337,25 +5357,26 @@ impl MeshCsrPlan {
 
     #[cold]
     #[inline(never)]
-    fn apply_div_or_curl_masked_f64(
+    fn apply_div_or_curl_masked<T: FullposFloat>(
         &self,
-        u: &[f64],
-        v: &[f64],
+        u: &[T],
+        v: &[T],
         mask: Option<&[bool]>,
         inv_r: f64,
         curl_mode: bool,
-        out: &mut [f64],
+        out: &mut [T],
     ) {
         let rp = &self.div.row_ptr;
         let ci = &self.div.col_idx;
         let w = &self.div.w;
+        let nan_t = T::from_f64(f64::NAN);
 
-        let eval_range = |start: usize, dst: &mut [f64]| {
+        let eval_range = |start: usize, dst: &mut [T]| {
             let mut valid_nbrs = Vec::with_capacity(16);
             for (loc, slot) in dst.iter_mut().enumerate() {
                 let i = start + loc;
                 if !point_valid_vec(u, v, mask, i) {
-                    *slot = f64::NAN;
+                    *slot = nan_t;
                     continue;
                 }
                 let s = rp[i] as usize;
@@ -5367,33 +5388,33 @@ impl MeshCsrPlan {
                         for p in s..e {
                             let c = ci[p] as usize;
                             let [wu, wv] = w[p];
-                            acc += wu * u[c] + wv * v[c];
+                            acc += wu * u[c].to_f64() + wv * v[c].to_f64();
                         }
                     } else {
                         for p in s..e {
                             let c = ci[p] as usize;
                             let [wu, wv] = w[p];
-                            acc += wu * v[c] - wv * u[c];
+                            acc += wu * v[c].to_f64() - wv * u[c].to_f64();
                         }
                     }
-                    *slot = acc * inv_r;
+                    *slot = T::from_f64(acc * inv_r);
                 } else {
                     valid_nbrs.clear();
                     for &col_u32 in &ci[s..e] {
                         let nb = col_u32 as usize;
                         if nb != i && point_valid_vec(u, v, mask, nb) {
                             let (un, vn) = if curl_mode {
-                                (v[nb], -u[nb])
+                                (v[nb].to_f64(), -u[nb].to_f64())
                             } else {
-                                (u[nb], v[nb])
+                                (u[nb].to_f64(), v[nb].to_f64())
                             };
                             valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], un, vn));
                         }
                     }
                     let (uc, vc) = if curl_mode {
-                        (v[i], -u[i])
+                        (v[i].to_f64(), -u[i].to_f64())
                     } else {
-                        (u[i], v[i])
+                        (u[i].to_f64(), v[i].to_f64())
                     };
                     let val = eval_coastal_div_wls(
                         self.node_lats[i],
@@ -5402,7 +5423,7 @@ impl MeshCsrPlan {
                         vc,
                         &valid_nbrs,
                     );
-                    *slot = val * inv_r;
+                    *slot = T::from_f64(val * inv_r);
                 }
             }
         };
@@ -5428,23 +5449,17 @@ impl MeshCsrPlan {
             run_1in_1out_with_masked(
                 f,
                 all_valid,
-                self.npoints,
                 out,
                 |fi, o| self.apply_laplacian_csr_finite(lap_csr, fi, inv_r2, o),
-                |f64_in, o64| {
-                    self.apply_laplacian_csr_masked_f64(lap_csr, f64_in, mask, inv_r2, o64)
-                },
+                |fi, o| self.apply_laplacian_csr_masked(lap_csr, fi, mask, inv_r2, o),
             );
         } else {
             run_1in_1out_with_masked(
                 f,
                 false,
-                self.npoints,
                 out,
                 |_, _| unreachable!(),
-                |f64_in, o64| {
-                    self.apply_laplacian_two_pass_f64(f64_in, mask, all_valid, inv_r2, o64)
-                },
+                |fi, o| self.apply_laplacian_two_pass(fi, mask, all_valid, inv_r2, o),
             );
         }
     }
@@ -5485,47 +5500,52 @@ impl MeshCsrPlan {
 
     #[cold]
     #[inline(never)]
-    fn apply_laplacian_csr_masked_f64(
+    fn apply_laplacian_csr_masked<T: FullposFloat>(
         &self,
         lap_csr: &CsrScalar,
-        f: &[f64],
+        f: &[T],
         mask: Option<&[bool]>,
         inv_r2: f64,
-        out: &mut [f64],
+        out: &mut [T],
     ) {
         let rp = &lap_csr.row_ptr;
         let ci = &lap_csr.col_idx;
         let w = &lap_csr.w;
+        let nan_t = T::from_f64(f64::NAN);
 
-        let eval_range = |start: usize, dst: &mut [f64]| {
+        let eval_range = |start: usize, dst: &mut [T]| {
             let mut valid_nbrs = Vec::with_capacity(16);
             for (loc, slot) in dst.iter_mut().enumerate() {
                 let i = start + loc;
                 if !point_valid_scalar(f, mask, i) {
-                    *slot = f64::NAN;
+                    *slot = nan_t;
                     continue;
                 }
-                let fi = f[i];
+                let fi = f[i].to_f64();
                 let s = rp[i] as usize;
                 let e = rp[i + 1] as usize;
                 let row_ok = (s..e).all(|p| point_valid_scalar(f, mask, ci[p] as usize));
                 if row_ok {
                     let mut acc = 0.0_f64;
                     for p in s..e {
-                        acc += w[p] * (f[ci[p] as usize] - fi);
+                        acc += w[p] * (f[ci[p] as usize].to_f64() - fi);
                     }
-                    *slot = acc * inv_r2;
+                    *slot = T::from_f64(acc * inv_r2);
                 } else {
                     valid_nbrs.clear();
                     for &col_u32 in &ci[s..e] {
                         let nb = col_u32 as usize;
                         if nb != i && point_valid_scalar(f, mask, nb) {
-                            valid_nbrs.push((self.node_lats[nb], self.node_lons[nb], f[nb]));
+                            valid_nbrs.push((
+                                self.node_lats[nb],
+                                self.node_lons[nb],
+                                f[nb].to_f64(),
+                            ));
                         }
                     }
                     let val =
                         eval_coastal_lap_wls(self.node_lats[i], self.node_lons[i], fi, &valid_nbrs);
-                    *slot = val * inv_r2;
+                    *slot = T::from_f64(val * inv_r2);
                 }
             }
         };
@@ -5541,22 +5561,22 @@ impl MeshCsrPlan {
 
     /// Conservative two-pass `div(grad(f))` matching ECMWF Atlas `fvm::Nabla::laplacian`.
     #[inline(never)]
-    fn apply_laplacian_two_pass_f64(
+    fn apply_laplacian_two_pass<T: FullposFloat>(
         &self,
-        f: &[f64],
+        f: &[T],
         mask: Option<&[bool]>,
         all_valid: bool,
         inv_r2: f64,
-        out: &mut [f64],
+        out: &mut [T],
     ) {
-        let mut gx = vec![0.0_f64; self.npoints];
-        let mut gy = vec![0.0_f64; self.npoints];
+        let mut gx = vec![T::ZERO; self.npoints];
+        let mut gy = vec![T::ZERO; self.npoints];
         if all_valid {
             self.apply_gradient_finite(f, 1.0, &mut gx, &mut gy);
             self.apply_div_or_curl_finite(&gx, &gy, inv_r2, false, out);
         } else {
-            self.apply_gradient_masked_f64(f, mask, 1.0, &mut gx, &mut gy);
-            self.apply_div_or_curl_masked_f64(&gx, &gy, mask, inv_r2, false, out);
+            self.apply_gradient_masked(f, mask, 1.0, &mut gx, &mut gy);
+            self.apply_div_or_curl_masked(&gx, &gy, mask, inv_r2, false, out);
         }
     }
 }
@@ -5793,7 +5813,6 @@ impl NablaPlan {
         run_1in_2out_with_masked(
             f,
             all_valid,
-            self.npoints,
             out_x,
             out_y,
             |fi, ox, oy| match &self.kind {
@@ -5801,14 +5820,10 @@ impl NablaPlan {
                 NablaPlanKind::ReducedRings(p) => p.apply_gradient_finite(fi, inv_r, ox, oy),
                 NablaPlanKind::Mesh(p) => p.apply_gradient_finite(fi, inv_r, ox, oy),
             },
-            |f64_in, gx, gy| match &self.kind {
-                NablaPlanKind::Regular(p) => {
-                    p.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy)
-                }
-                NablaPlanKind::ReducedRings(p) => {
-                    p.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy)
-                }
-                NablaPlanKind::Mesh(p) => p.apply_gradient_masked_f64(f64_in, mask, inv_r, gx, gy),
+            |fi, gx, gy| match &self.kind {
+                NablaPlanKind::Regular(p) => p.apply_gradient_masked(fi, mask, inv_r, gx, gy),
+                NablaPlanKind::ReducedRings(p) => p.apply_gradient_masked(fi, mask, inv_r, gx, gy),
+                NablaPlanKind::Mesh(p) => p.apply_gradient_masked(fi, mask, inv_r, gx, gy),
             },
         );
     }
@@ -5829,7 +5844,6 @@ impl NablaPlan {
             u,
             v,
             all_valid,
-            self.npoints,
             out,
             |ui, vi, o| match &self.kind {
                 NablaPlanKind::Regular(p) => {
@@ -5840,15 +5854,15 @@ impl NablaPlan {
                 }
                 NablaPlanKind::Mesh(p) => p.apply_div_or_curl_finite(ui, vi, inv_r, curl_mode, o),
             },
-            |u64, v64, o64| match &self.kind {
+            |ui, vi, o| match &self.kind {
                 NablaPlanKind::Regular(p) => {
-                    p.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
+                    p.apply_div_or_curl_masked(ui, vi, mask, inv_r, curl_mode, o)
                 }
                 NablaPlanKind::ReducedRings(p) => {
-                    p.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
+                    p.apply_div_or_curl_masked(ui, vi, mask, inv_r, curl_mode, o)
                 }
                 NablaPlanKind::Mesh(p) => {
-                    p.apply_div_or_curl_masked_f64(u64, v64, mask, inv_r, curl_mode, o64)
+                    p.apply_div_or_curl_masked(ui, vi, mask, inv_r, curl_mode, o)
                 }
             },
         );

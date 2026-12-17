@@ -2288,77 +2288,135 @@ pub(crate) fn diagnose_sim_ref_max_slices(
         }
     }
 
-    let mut out_f64 = vec![0.0_f64; ncol];
+    let mut out = OwnedFloatVec::zeroed(!out_f32, ncol);
     if ncol > 0 {
-        if n_inner == 1 && reflectivity.is_f64() && geopotential.is_f64() {
-            let simr_s = match reflectivity {
-                FloatSliceIn::F64(s) => s,
-                FloatSliceIn::F32(_) => unreachable!(),
-            };
-            let geo_s = match geopotential {
-                FloatSliceIn::F64(s) => s,
-                FloatSliceIn::F32(_) => unreachable!(),
-            };
-            let eval_direct = |col: usize| -> f64 {
-                let off = col * nlev;
-                let o = resolve_orog_col(orography, col);
-                gppsimrx_col_f64(&simr_s[off..off + nlev], &geo_s[off..off + nlev], o, &opts)
-            };
-            if should_parallelize(expected) {
-                out_f64
-                    .par_chunks_mut(64)
-                    .enumerate()
-                    .for_each(|(cidx, chunk)| {
-                        let c0 = cidx * 64;
-                        for (local, dst) in chunk.iter_mut().enumerate() {
-                            *dst = eval_direct(c0 + local);
-                        }
-                    });
-            } else {
-                for (col, dst) in out_f64.iter_mut().enumerate() {
-                    *dst = eval_direct(col);
-                }
-            }
-        } else {
-            let plane = nlev * n_inner;
-            let eval_strided = |col: usize, simr_buf: &mut [f64], geo_buf: &mut [f64]| -> f64 {
-                let outer = col / n_inner;
-                let inner = col % n_inner;
-                let base = outer * plane + inner;
-                for k in 0..nlev {
-                    let idx = base + k * n_inner;
-                    simr_buf[k] = reflectivity.get_f64(idx);
-                    geo_buf[k] = geopotential.get_f64(idx);
-                }
-                let o = resolve_orog_col(orography, col);
-                gppsimrx_col_f64(simr_buf, geo_buf, o, &opts)
-            };
-            if should_parallelize(expected) {
-                out_f64.par_chunks_mut(64).enumerate().for_each_init(
-                    || (vec![0.0_f64; nlev], vec![0.0_f64; nlev]),
-                    |(simr_buf, geo_buf), (cidx, chunk)| {
-                        let c0 = cidx * 64;
-                        for (local, dst) in chunk.iter_mut().enumerate() {
-                            *dst = eval_strided(c0 + local, simr_buf, geo_buf);
-                        }
-                    },
-                );
-            } else {
-                let mut simr_buf = vec![0.0_f64; nlev];
-                let mut geo_buf = vec![0.0_f64; nlev];
-                for (col, dst) in out_f64.iter_mut().enumerate() {
-                    *dst = eval_strided(col, &mut simr_buf, &mut geo_buf);
-                }
-            }
+        match &mut out {
+            OwnedFloatVec::F32(buf) => run_sim_ref_max_typed(
+                buf,
+                reflectivity,
+                geopotential,
+                orography,
+                n_outer,
+                nlev,
+                n_inner,
+                expected,
+                &opts,
+            ),
+            OwnedFloatVec::F64(buf) => run_sim_ref_max_typed(
+                buf,
+                reflectivity,
+                geopotential,
+                orography,
+                n_outer,
+                nlev,
+                n_inner,
+                expected,
+                &opts,
+            ),
         }
     }
 
-    if out_f32 {
-        Ok(OwnedFloatVec::F32(
-            out_f64.into_iter().map(|v| v as f32).collect(),
-        ))
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sim_ref_max_typed<O: ZeroAllocFloat>(
+    out: &mut [O],
+    reflectivity: FloatSliceIn<'_>,
+    geopotential: FloatSliceIn<'_>,
+    orography: Option<FloatSliceIn<'_>>,
+    _n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    expected: usize,
+    opts: &SimRefMaxOptions,
+) {
+    if n_inner == 1 && reflectivity.is_f64() && geopotential.is_f64() {
+        let simr_s = match reflectivity {
+            FloatSliceIn::F64(s) => s,
+            FloatSliceIn::F32(_) => unreachable!(),
+        };
+        let geo_s = match geopotential {
+            FloatSliceIn::F64(s) => s,
+            FloatSliceIn::F32(_) => unreachable!(),
+        };
+        let eval_direct = |col: usize| -> O {
+            let off = col * nlev;
+            let o = resolve_orog_col(orography, col);
+            O::from_f64(gppsimrx_col_f64(
+                &simr_s[off..off + nlev],
+                &geo_s[off..off + nlev],
+                o,
+                opts,
+            ))
+        };
+        if should_parallelize(expected) {
+            out.par_chunks_mut(64)
+                .enumerate()
+                .for_each(|(cidx, chunk)| {
+                    let c0 = cidx * 64;
+                    for (local, dst) in chunk.iter_mut().enumerate() {
+                        *dst = eval_direct(c0 + local);
+                    }
+                });
+        } else {
+            for (col, dst) in out.iter_mut().enumerate() {
+                *dst = eval_direct(col);
+            }
+        }
     } else {
-        Ok(OwnedFloatVec::F64(out_f64))
+        let plane = nlev * n_inner;
+        let tile_cols = fullpos_core::runtime_config::strided_tile_cols().max(1);
+        let eval_tile =
+            |c0: usize, chunk: &mut [O], simr_tile: &mut [f64], geo_tile: &mut [f64]| {
+                let tile_len = chunk.len();
+                let mut pos = 0_usize;
+                while pos < tile_len {
+                    let col0 = c0 + pos;
+                    let outer = col0 / n_inner;
+                    let inner0 = col0 % n_inner;
+                    let run = (n_inner - inner0).min(tile_len - pos);
+                    let base = outer * plane + inner0;
+                    for k in 0..nlev {
+                        let row = base + k * n_inner;
+                        for off in 0..run {
+                            let local = pos + off;
+                            simr_tile[local * nlev + k] = reflectivity.get_f64(row + off);
+                            geo_tile[local * nlev + k] = geopotential.get_f64(row + off);
+                        }
+                    }
+                    pos += run;
+                }
+                for (local, dst) in chunk.iter_mut().enumerate() {
+                    let off = local * nlev;
+                    let o = resolve_orog_col(orography, c0 + local);
+                    *dst = O::from_f64(gppsimrx_col_f64(
+                        &simr_tile[off..off + nlev],
+                        &geo_tile[off..off + nlev],
+                        o,
+                        opts,
+                    ));
+                }
+            };
+        if should_parallelize(expected) {
+            out.par_chunks_mut(tile_cols).enumerate().for_each_init(
+                || {
+                    (
+                        vec![0.0_f64; tile_cols * nlev],
+                        vec![0.0_f64; tile_cols * nlev],
+                    )
+                },
+                |(simr_tile, geo_tile), (tidx, chunk)| {
+                    eval_tile(tidx * tile_cols, chunk, simr_tile, geo_tile);
+                },
+            );
+        } else {
+            let mut simr_tile = vec![0.0_f64; tile_cols * nlev];
+            let mut geo_tile = vec![0.0_f64; tile_cols * nlev];
+            for (tidx, chunk) in out.chunks_mut(tile_cols).enumerate() {
+                eval_tile(tidx * tile_cols, chunk, &mut simr_tile, &mut geo_tile);
+            }
+        }
     }
 }
 
@@ -2848,8 +2906,8 @@ pub(crate) fn diagnose_simulated_reflectivity_slices(
     }
 
     let prep = PreparedSimRefl::new(config)?;
-    let mut mmh_out = compute_mmh.then(|| vec![0.0_f64; n]);
-    let mut dbz_out = compute_dbz.then(|| vec![0.0_f64; n]);
+    let mut mmh_out = compute_mmh.then(|| OwnedFloatVec::zeroed(!out_f32, n));
+    let mut dbz_out = compute_dbz.then(|| OwnedFloatVec::zeroed(!out_f32, n));
 
     let eval_at = |i: usize| -> (f64, f64) {
         prep.eval_point(
@@ -2865,9 +2923,40 @@ pub(crate) fn diagnose_simulated_reflectivity_slices(
         )
     };
 
+    match (mmh_out.as_mut(), dbz_out.as_mut()) {
+        (Some(OwnedFloatVec::F32(m)), Some(OwnedFloatVec::F32(d))) => {
+            fill_sim_refl_typed(Some(m), Some(d), n, &eval_at);
+        }
+        (Some(OwnedFloatVec::F32(m)), None) => {
+            fill_sim_refl_typed(Some(m), None, n, &eval_at);
+        }
+        (None, Some(OwnedFloatVec::F32(d))) => {
+            fill_sim_refl_typed(None, Some(d), n, &eval_at);
+        }
+        (Some(OwnedFloatVec::F64(m)), Some(OwnedFloatVec::F64(d))) => {
+            fill_sim_refl_typed(Some(m), Some(d), n, &eval_at);
+        }
+        (Some(OwnedFloatVec::F64(m)), None) => {
+            fill_sim_refl_typed(Some(m), None, n, &eval_at);
+        }
+        (None, Some(OwnedFloatVec::F64(d))) => {
+            fill_sim_refl_typed(None, Some(d), n, &eval_at);
+        }
+        _ => {}
+    }
+
+    Ok((mmh_out, dbz_out))
+}
+
+fn fill_sim_refl_typed<O: ZeroAllocFloat>(
+    mut mmh_out: Option<&mut [O]>,
+    mut dbz_out: Option<&mut [O]>,
+    n: usize,
+    eval_at: &(impl Fn(usize) -> (f64, f64) + Sync),
+) {
     const CHUNK: usize = 2048;
-    if should_parallelize(n) && (compute_mmh || compute_dbz) {
-        match (mmh_out.as_mut(), dbz_out.as_mut()) {
+    if should_parallelize(n) {
+        match (mmh_out.as_deref_mut(), dbz_out.as_deref_mut()) {
             (Some(m_vec), Some(d_vec)) => {
                 m_vec
                     .par_chunks_mut(CHUNK)
@@ -2877,8 +2966,8 @@ pub(crate) fn diagnose_simulated_reflectivity_slices(
                         let base = c * CHUNK;
                         for (off, (mo, do_)) in mc.iter_mut().zip(dc.iter_mut()).enumerate() {
                             let (m, d) = eval_at(base + off);
-                            *mo = m;
-                            *do_ = d;
+                            *mo = O::from_f64(m);
+                            *do_ = O::from_f64(d);
                         }
                     });
             }
@@ -2886,7 +2975,7 @@ pub(crate) fn diagnose_simulated_reflectivity_slices(
                 m_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, mc)| {
                     let base = c * CHUNK;
                     for (off, mo) in mc.iter_mut().enumerate() {
-                        *mo = eval_at(base + off).0;
+                        *mo = O::from_f64(eval_at(base + off).0);
                     }
                 });
             }
@@ -2894,7 +2983,7 @@ pub(crate) fn diagnose_simulated_reflectivity_slices(
                 d_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, dc)| {
                     let base = c * CHUNK;
                     for (off, do_) in dc.iter_mut().enumerate() {
-                        *do_ = eval_at(base + off).1;
+                        *do_ = O::from_f64(eval_at(base + off).1);
                     }
                 });
             }
@@ -2903,26 +2992,14 @@ pub(crate) fn diagnose_simulated_reflectivity_slices(
     } else {
         for i in 0..n {
             let (m, d) = eval_at(i);
-            if let Some(v) = mmh_out.as_mut() {
-                v[i] = m;
+            if let Some(v) = mmh_out.as_deref_mut() {
+                v[i] = O::from_f64(m);
             }
-            if let Some(v) = dbz_out.as_mut() {
-                v[i] = d;
+            if let Some(v) = dbz_out.as_deref_mut() {
+                v[i] = O::from_f64(d);
             }
         }
     }
-
-    let box_vec = |opt: Option<Vec<f64>>| -> Option<OwnedFloatVec> {
-        opt.map(|v| {
-            if out_f32 {
-                OwnedFloatVec::F32(v.into_iter().map(|x| x as f32).collect())
-            } else {
-                OwnedFloatVec::F64(v)
-            }
-        })
-    };
-
-    Ok((box_vec(mmh_out), box_vec(dbz_out)))
 }
 
 /// Compute OpenIFS CY50R1 `GPPRS0D` density-corrected simulated radar reflectivities

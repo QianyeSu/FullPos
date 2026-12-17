@@ -66,6 +66,10 @@ pub struct StreamingConservativeRemapAccumulator {
     src_bk: Vec<f64>,
     ps: Vec<f64>,
     src_p_half_1d: Vec<f64>,
+    tgt_ak: Vec<f64>,
+    tgt_bk: Vec<f64>,
+    tgt_ps: Vec<f64>,
+    tgt_hybrid_rev: bool,
     tgt_p_lo: Vec<f64>,
     tgt_p_hi: Vec<f64>,
     tgt_is_1d: bool,
@@ -88,6 +92,48 @@ pub struct StreamingConservativeRemapAccumulator {
     den: Vec<f64>,
     input_itemsize: usize,
     consumed: bool,
+}
+
+fn parse_src_p_half_1d<P: FullposFloat>(
+    src_p_half_1d: Option<&[P]>,
+    nlev: usize,
+) -> Result<Vec<f64>> {
+    match src_p_half_1d {
+        Some(s) => {
+            if s.len() != nlev + 1 {
+                return Err(FullposError::DimensionMismatch {
+                    expected: format!("src_p_half_1d len {}", nlev + 1),
+                    actual: s.len().to_string(),
+                });
+            }
+            Ok(s.iter().map(|v| v.to_f64()).collect())
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+#[inline(always)]
+fn fill_hybrid_target_col(
+    ak: &[f64],
+    bk: &[f64],
+    nout: usize,
+    rev: bool,
+    ps_j: f64,
+    t_lo: &mut [f64],
+    t_hi: &mut [f64],
+) {
+    if !rev {
+        for m in 0..nout {
+            t_lo[m] = ak[m] + bk[m] * ps_j;
+            t_hi[m] = ak[m + 1] + bk[m + 1] * ps_j;
+        }
+    } else {
+        for m in 0..nout {
+            let idx = nout - 1 - m;
+            t_lo[m] = ak[idx + 1] + bk[idx + 1] * ps_j;
+            t_hi[m] = ak[idx] + bk[idx] * ps_j;
+        }
+    }
 }
 
 impl StreamingConservativeRemapAccumulator {
@@ -123,8 +169,86 @@ impl StreamingConservativeRemapAccumulator {
             bk.to_vec(),
             ps.to_vec(),
             Vec::new(),
-            tgt_p_half,
-            tgt_is_1d,
+            Some((tgt_p_half, tgt_is_1d)),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            config,
+            input_itemsize,
+        )
+    }
+
+    /// Create a hybrid-source to hybrid-target [`StreamingConservativeRemapAccumulator`] without
+    /// materializing a 2-D target pressure array.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_hybrid_to_hybrid(
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        tgt_ak: &[f64],
+        tgt_bk: &[f64],
+        tgt_ps: Option<&[f64]>,
+        config: ConservativeRemapConfig,
+        input_itemsize: usize,
+    ) -> Result<Self> {
+        if ak.len() != bk.len() || ak.len() < 2 {
+            return Err(FullposError::InvalidArgument(
+                "ak/bk must have matching lengths >= 2".to_string(),
+            ));
+        }
+        if tgt_ak.len() != tgt_bk.len() || tgt_ak.len() < 2 {
+            return Err(FullposError::InvalidArgument(
+                "target ak/bk must have matching lengths >= 2".to_string(),
+            ));
+        }
+        let nlev = ak.len() - 1;
+        let nout = tgt_ak.len() - 1;
+        let ncol = ps.len();
+        if ncol == 0 {
+            validate_hybrid_coeffs(ak, bk, nlev)?;
+            validate_hybrid_coeffs(tgt_ak, tgt_bk, nout)?;
+            if let Some(tps) = tgt_ps {
+                if !tps.is_empty() {
+                    return Err(FullposError::DimensionMismatch {
+                        expected: "tgt_ps len 0".to_string(),
+                        actual: tps.len().to_string(),
+                    });
+                }
+            }
+            return Self::new_inner::<f64>(
+                0,
+                nlev,
+                nout,
+                ak.to_vec(),
+                bk.to_vec(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                tgt_ak.to_vec(),
+                tgt_bk.to_vec(),
+                Vec::new(),
+                false,
+                config,
+                input_itemsize,
+            );
+        }
+        prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+        let eff_tgt_ps = tgt_ps.unwrap_or(ps);
+        let tgt_geom = prepare_hybrid_geom(tgt_ak, tgt_bk, nout, eff_tgt_ps, ncol)?;
+        Self::new_inner::<f64>(
+            ncol,
+            nlev,
+            nout,
+            ak.to_vec(),
+            bk.to_vec(),
+            ps.to_vec(),
+            Vec::new(),
+            None,
+            tgt_ak.to_vec(),
+            tgt_bk.to_vec(),
+            tgt_ps.map(|s| s.to_vec()).unwrap_or_default(),
+            tgt_geom.reversed,
             config,
             input_itemsize,
         )
@@ -141,18 +265,7 @@ impl StreamingConservativeRemapAccumulator {
         config: ConservativeRemapConfig,
         input_itemsize: usize,
     ) -> Result<Self> {
-        let src_1d = match src_p_half_1d {
-            Some(s) => {
-                if s.len() != nlev + 1 {
-                    return Err(FullposError::DimensionMismatch {
-                        expected: format!("src_p_half_1d len {}", nlev + 1),
-                        actual: s.len().to_string(),
-                    });
-                }
-                s.iter().map(|v| v.to_f64()).collect()
-            }
-            None => Vec::new(),
-        };
+        let src_1d = parse_src_p_half_1d(src_p_half_1d, nlev)?;
         Self::new_inner(
             ncol,
             nlev,
@@ -161,8 +274,60 @@ impl StreamingConservativeRemapAccumulator {
             Vec::new(),
             Vec::new(),
             src_1d,
-            tgt_p_half,
-            tgt_is_1d,
+            Some((tgt_p_half, tgt_is_1d)),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            config,
+            input_itemsize,
+        )
+    }
+
+    /// Create a pressure-source to hybrid-target [`StreamingConservativeRemapAccumulator`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_pressures_to_hybrid<P: FullposFloat>(
+        ncol: usize,
+        nlev: usize,
+        src_p_half_1d: Option<&[P]>,
+        tgt_ak: &[f64],
+        tgt_bk: &[f64],
+        tgt_ps: &[f64],
+        config: ConservativeRemapConfig,
+        input_itemsize: usize,
+    ) -> Result<Self> {
+        if tgt_ak.len() != tgt_bk.len() || tgt_ak.len() < 2 {
+            return Err(FullposError::InvalidArgument(
+                "target ak/bk must have matching lengths >= 2".to_string(),
+            ));
+        }
+        let nout = tgt_ak.len() - 1;
+        let src_1d = parse_src_p_half_1d(src_p_half_1d, nlev)?;
+        let tgt_rev = if ncol == 0 {
+            validate_hybrid_coeffs(tgt_ak, tgt_bk, nout)?;
+            if !tgt_ps.is_empty() {
+                return Err(FullposError::DimensionMismatch {
+                    expected: "tgt_ps len 0".to_string(),
+                    actual: tgt_ps.len().to_string(),
+                });
+            }
+            false
+        } else {
+            prepare_hybrid_geom(tgt_ak, tgt_bk, nout, tgt_ps, ncol)?.reversed
+        };
+        Self::new_inner::<f64>(
+            ncol,
+            nlev,
+            nout,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            src_1d,
+            None,
+            tgt_ak.to_vec(),
+            tgt_bk.to_vec(),
+            tgt_ps.to_vec(),
+            tgt_rev,
             config,
             input_itemsize,
         )
@@ -177,8 +342,11 @@ impl StreamingConservativeRemapAccumulator {
         src_bk: Vec<f64>,
         ps: Vec<f64>,
         src_p_half_1d: Vec<f64>,
-        tgt_p_half: &[P],
-        tgt_is_1d: bool,
+        tgt_p: Option<(&[P], bool)>,
+        tgt_ak: Vec<f64>,
+        tgt_bk: Vec<f64>,
+        tgt_ps: Vec<f64>,
+        tgt_hybrid_rev: bool,
         config: ConservativeRemapConfig,
         input_itemsize: usize,
     ) -> Result<Self> {
@@ -187,43 +355,43 @@ impl StreamingConservativeRemapAccumulator {
                 "nlev and nout must be positive".to_string(),
             ));
         }
-        let expected_tgt = if tgt_is_1d {
-            nout + 1
-        } else {
-            ncol * (nout + 1)
-        };
-        if tgt_p_half.len() != expected_tgt {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("tgt_p_half len {expected_tgt}"),
-                actual: tgt_p_half.len().to_string(),
-            });
-        }
-
-        let tgt_cols = if tgt_is_1d { 1 } else { ncol.max(1) };
-        let mut tgt_p_lo = vec![0.0_f64; tgt_cols * nout];
-        let mut tgt_p_hi = vec![0.0_f64; tgt_cols * nout];
-        let mut tgt_reversed = vec![0_u8; tgt_cols];
-
-        for j in 0..tgt_cols {
-            if tgt_is_1d || ncol > 0 {
-                let slice = &tgt_p_half[j * (nout + 1)..(j + 1) * (nout + 1)];
-                let rev = slice[nout].to_f64() < slice[0].to_f64();
-                tgt_reversed[j] = u8::from(rev);
-                for m in 0..nout {
-                    let a = slice[m].to_f64();
-                    let b = slice[m + 1].to_f64();
-                    let (lo, hi) = if !rev { (a, b) } else { (b, a) };
-                    if !lo.is_finite() || !hi.is_finite() || lo < 0.0 || hi <= lo {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "target half-level pressures must be finite, non-negative, and strictly monotonic at col {j}, level {m}"
-                        )));
+        let (tgt_is_1d, tgt_p_lo, tgt_p_hi, tgt_reversed) = if let Some((tgt_p_half, is_1d)) = tgt_p
+        {
+            let expected_tgt = if is_1d { nout + 1 } else { ncol * (nout + 1) };
+            if tgt_p_half.len() != expected_tgt {
+                return Err(FullposError::DimensionMismatch {
+                    expected: format!("tgt_p_half len {expected_tgt}"),
+                    actual: tgt_p_half.len().to_string(),
+                });
+            }
+            let tgt_cols = if is_1d { 1 } else { ncol.max(1) };
+            let mut p_lo = vec![0.0_f64; tgt_cols * nout];
+            let mut p_hi = vec![0.0_f64; tgt_cols * nout];
+            let mut rev_v = vec![0_u8; tgt_cols];
+            for j in 0..tgt_cols {
+                if is_1d || ncol > 0 {
+                    let slice = &tgt_p_half[j * (nout + 1)..(j + 1) * (nout + 1)];
+                    let rev = slice[nout].to_f64() < slice[0].to_f64();
+                    rev_v[j] = u8::from(rev);
+                    for m in 0..nout {
+                        let a = slice[m].to_f64();
+                        let b = slice[m + 1].to_f64();
+                        let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                        if !lo.is_finite() || !hi.is_finite() || lo < 0.0 || hi <= lo {
+                            return Err(FullposError::InvalidArgument(format!(
+                                "target half-level pressures must be finite, non-negative, and strictly monotonic at col {j}, level {m}"
+                            )));
+                        }
+                        let out_m = if !rev { m } else { nout - 1 - m };
+                        p_lo[j * nout + out_m] = lo;
+                        p_hi[j * nout + out_m] = hi;
                     }
-                    let out_m = if !rev { m } else { nout - 1 - m };
-                    tgt_p_lo[j * nout + out_m] = lo;
-                    tgt_p_hi[j * nout + out_m] = hi;
                 }
             }
-        }
+            (is_1d, p_lo, p_hi, rev_v)
+        } else {
+            (false, Vec::new(), Vec::new(), Vec::new())
+        };
 
         let overlap = if config.method == ConservativeRemapMethod::Ppm {
             4
@@ -243,6 +411,10 @@ impl StreamingConservativeRemapAccumulator {
             src_bk,
             ps,
             src_p_half_1d,
+            tgt_ak,
+            tgt_bk,
+            tgt_ps,
+            tgt_hybrid_rev,
             tgt_p_lo,
             tgt_p_hi,
             tgt_is_1d,
@@ -378,10 +550,19 @@ impl StreamingConservativeRemapAccumulator {
             has_src_1d: !self.src_p_half_1d.is_empty(),
             p_is_1d,
             tgt_is_1d: self.tgt_is_1d,
+            tgt_is_hybrid: !self.tgt_ak.is_empty(),
+            tgt_hybrid_rev: self.tgt_hybrid_rev,
             src_ak: &self.src_ak,
             src_bk: &self.src_bk,
             ps: &self.ps,
             src_p_half_1d: &self.src_p_half_1d,
+            tgt_ak: &self.tgt_ak,
+            tgt_bk: &self.tgt_bk,
+            tgt_ps: if self.tgt_ps.is_empty() {
+                &self.ps
+            } else {
+                &self.tgt_ps
+            },
             tgt_p_lo: &self.tgt_p_lo,
             tgt_p_hi: &self.tgt_p_hi,
         };
@@ -461,6 +642,7 @@ impl StreamingAccumulator for StreamingConservativeRemapAccumulator {
             + self.p_all_bot.len()
             + self.tgt_p_lo.len()
             + self.tgt_p_hi.len()
+            + self.tgt_ps.len()
             + self.ps.len()) as u64)
             * 8
             + self.seam.memory_bytes()
@@ -580,6 +762,22 @@ impl StreamingConservativeRemapAccumulator {
         let pos_def = self.config.positive_definite;
         let col_start = t_idx * tile_w;
         let tile_cols = num_tile.len() / nout;
+        let tgt_is_hybrid = !self.tgt_ak.is_empty();
+        let tgt_ps_s: &[f64] = if self.tgt_ps.is_empty() {
+            &self.ps
+        } else {
+            &self.tgt_ps
+        };
+        let mut t_lo_buf = if tgt_is_hybrid {
+            vec![0.0_f64; nout]
+        } else {
+            Vec::new()
+        };
+        let mut t_hi_buf = if tgt_is_hybrid {
+            vec![0.0_f64; nout]
+        } else {
+            Vec::new()
+        };
         for lj in 0..tile_cols {
             let j = col_start + lj;
             let out_base = lj * nout;
@@ -587,9 +785,24 @@ impl StreamingConservativeRemapAccumulator {
                 num_tile[out_base..out_base + nout].fill(f64::NAN);
                 continue;
             }
-            let tgt_off = if self.tgt_is_1d { 0 } else { j * nout };
-            let t_lo = &self.tgt_p_lo[tgt_off..tgt_off + nout];
-            let t_hi = &self.tgt_p_hi[tgt_off..tgt_off + nout];
+            let (t_lo, t_hi): (&[f64], &[f64]) = if tgt_is_hybrid {
+                fill_hybrid_target_col(
+                    &self.tgt_ak,
+                    &self.tgt_bk,
+                    nout,
+                    self.tgt_hybrid_rev,
+                    tgt_ps_s[j],
+                    &mut t_lo_buf,
+                    &mut t_hi_buf,
+                );
+                (&t_lo_buf, &t_hi_buf)
+            } else {
+                let tgt_off = if self.tgt_is_1d { 0 } else { j * nout };
+                (
+                    &self.tgt_p_lo[tgt_off..tgt_off + nout],
+                    &self.tgt_p_hi[tgt_off..tgt_off + nout],
+                )
+            };
             let is_desc = self.src_desc[j] != 0;
 
             if is_ppm {
@@ -653,8 +866,13 @@ impl StreamingConservativeRemapAccumulator {
                     val
                 };
             }
-            let rev_idx = if self.tgt_is_1d { 0 } else { j };
-            if self.tgt_reversed[rev_idx] != 0 {
+            let rev = if tgt_is_hybrid {
+                self.tgt_hybrid_rev
+            } else {
+                let rev_idx = if self.tgt_is_1d { 0 } else { j };
+                self.tgt_reversed[rev_idx] != 0
+            };
+            if rev {
                 num_tile[out_base..out_base + nout].reverse();
             }
         }
@@ -688,11 +906,36 @@ fn process_remap_tile_1d(
     let mut q_buf = RowBuf::new();
     let mut p_buf = RowBuf::new();
     let need_p_col = !ctx.is_hybrid && !ctx.has_src_1d && !ctx.p_is_1d;
+    let mut t_lo_buf = if ctx.tgt_is_hybrid {
+        vec![0.0_f64; ctx.nout]
+    } else {
+        Vec::new()
+    };
+    let mut t_hi_buf = if ctx.tgt_is_hybrid {
+        vec![0.0_f64; ctx.nout]
+    } else {
+        Vec::new()
+    };
     for lj in 0..tile_cols {
         let j = col_start + lj;
-        let tgt_off = if ctx.tgt_is_1d { 0 } else { j * ctx.nout };
-        let t_lo = &ctx.tgt_p_lo[tgt_off..tgt_off + ctx.nout];
-        let t_hi = &ctx.tgt_p_hi[tgt_off..tgt_off + ctx.nout];
+        let (t_lo, t_hi): (&[f64], &[f64]) = if ctx.tgt_is_hybrid {
+            fill_hybrid_target_col(
+                ctx.tgt_ak,
+                ctx.tgt_bk,
+                ctx.nout,
+                ctx.tgt_hybrid_rev,
+                ctx.tgt_ps[j],
+                &mut t_lo_buf,
+                &mut t_hi_buf,
+            );
+            (&t_lo_buf, &t_hi_buf)
+        } else {
+            let tgt_off = if ctx.tgt_is_1d { 0 } else { j * ctx.nout };
+            (
+                &ctx.tgt_p_lo[tgt_off..tgt_off + ctx.nout],
+                &ctx.tgt_p_hi[tgt_off..tgt_off + ctx.nout],
+            )
+        };
         let q_col = q_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut q_buf);
         let p_col: &[f64] = if need_p_col {
             src_p_half_chunk.unwrap().read_slice_f64(
@@ -751,6 +994,30 @@ fn process_remap_tile_strided(
     let need_p_rows = !ctx.is_hybrid && !ctx.has_src_1d && !ctx.p_is_1d;
     let mut p0_buf = RowBuf::new();
     let mut p1_buf = RowBuf::new();
+    let mut t_lo_tile = if ctx.tgt_is_hybrid {
+        vec![0.0_f64; tile_cols * ctx.nout]
+    } else {
+        Vec::new()
+    };
+    let mut t_hi_tile = if ctx.tgt_is_hybrid {
+        vec![0.0_f64; tile_cols * ctx.nout]
+    } else {
+        Vec::new()
+    };
+    if ctx.tgt_is_hybrid {
+        for lj in 0..tile_cols {
+            let ps_j = ctx.tgt_ps[row_col_start + lj];
+            fill_hybrid_target_col(
+                ctx.tgt_ak,
+                ctx.tgt_bk,
+                ctx.nout,
+                ctx.tgt_hybrid_rev,
+                ps_j,
+                &mut t_lo_tile[lj * ctx.nout..(lj + 1) * ctx.nout],
+                &mut t_hi_tile[lj * ctx.nout..(lj + 1) * ctx.nout],
+            );
+        }
+    }
 
     for lk in 0..chunk_levels {
         let k_glob = k_start + lk;
@@ -801,9 +1068,18 @@ fn process_remap_tile_strided(
 
         for lj in 0..tile_cols {
             let j = row_col_start + lj;
-            let tgt_off = if ctx.tgt_is_1d { 0 } else { j * ctx.nout };
-            let t_lo = &ctx.tgt_p_lo[tgt_off..tgt_off + ctx.nout];
-            let t_hi = &ctx.tgt_p_hi[tgt_off..tgt_off + ctx.nout];
+            let (t_lo, t_hi): (&[f64], &[f64]) = if ctx.tgt_is_hybrid {
+                (
+                    &t_lo_tile[lj * ctx.nout..(lj + 1) * ctx.nout],
+                    &t_hi_tile[lj * ctx.nout..(lj + 1) * ctx.nout],
+                )
+            } else {
+                let tgt_off = if ctx.tgt_is_1d { 0 } else { j * ctx.nout };
+                (
+                    &ctx.tgt_p_lo[tgt_off..tgt_off + ctx.nout],
+                    &ctx.tgt_p_hi[tgt_off..tgt_off + ctx.nout],
+                )
+            };
             let qv = q_row[lj];
             let (a, b, desc) = if ctx.is_hybrid {
                 let ps_j = ps_tile[lj];
@@ -828,10 +1104,15 @@ struct RemapCtx<'a> {
     has_src_1d: bool,
     p_is_1d: bool,
     tgt_is_1d: bool,
+    tgt_is_hybrid: bool,
+    tgt_hybrid_rev: bool,
     src_ak: &'a [f64],
     src_bk: &'a [f64],
     ps: &'a [f64],
     src_p_half_1d: &'a [f64],
+    tgt_ak: &'a [f64],
+    tgt_bk: &'a [f64],
+    tgt_ps: &'a [f64],
     tgt_p_lo: &'a [f64],
     tgt_p_hi: &'a [f64],
 }
@@ -5854,5 +6135,135 @@ mod streaming_remap_parity_tests {
                 1,
             )
             .is_err());
+    }
+
+    #[test]
+    fn streaming_conservative_hybrid_target_matches_pressure_target() {
+        let ak_s = [0.0, 2000.0, 10_000.0, 4000.0, 0.0];
+        let bk_s = [0.0, 0.0, 0.25, 0.7, 1.0];
+        let ak_t = [0.0, 5000.0, 2000.0, 0.0];
+        let bk_t = [0.0, 0.15, 0.65, 1.0];
+        let ak_t_rev: Vec<f64> = ak_t.iter().copied().rev().collect();
+        let bk_t_rev: Vec<f64> = bk_t.iter().copied().rev().collect();
+
+        let nlev = 4_usize;
+        let nout = 3_usize;
+        for (n_outer, n_inner) in [(2_usize, 75_usize), (75, 1)] {
+            let ncol = n_outer * n_inner;
+            let ps_s: Vec<f64> = (0..ncol)
+                .map(|j| 85_000.0 + (j % 13) as f64 * 1200.0)
+                .collect();
+            let ps_t: Vec<f64> = (0..ncol)
+                .map(|j| 90_000.0 + (j % 11) as f64 * 900.0)
+                .collect();
+            let q: Vec<f64> = (0..ncol * nlev)
+                .map(|i| 1.0 + (i % 17) as f64 * 0.25)
+                .collect();
+
+            for (ta, tb) in [(&ak_t[..], &bk_t[..]), (&ak_t_rev[..], &bk_t_rev[..])] {
+                let mut tgt_p = vec![0.0_f64; ncol * (nout + 1)];
+                for j in 0..ncol {
+                    for m in 0..=nout {
+                        tgt_p[j * (nout + 1) + m] = ta[m] + tb[m] * ps_t[j];
+                    }
+                }
+                for method in [
+                    ConservativeRemapMethod::PiecewiseConstant,
+                    ConservativeRemapMethod::Ppm,
+                ] {
+                    let cfg = ConservativeRemapConfig {
+                        method,
+                        out_of_bounds: OutOfBoundsPolicy::Nan,
+                        positive_definite: false,
+                    };
+                    let mut acc_p = StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+                        &ak_s, &bk_s, &ps_s, &tgt_p, false, nout, cfg, 8,
+                    )
+                    .unwrap();
+                    let mut acc_h = StreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+                        &ak_s,
+                        &bk_s,
+                        &ps_s,
+                        ta,
+                        tb,
+                        Some(&ps_t),
+                        cfg,
+                        8,
+                    )
+                    .unwrap();
+                    for (ks, ke) in [(0_usize, 2_usize), (2, nlev)] {
+                        let cl = ke - ks;
+                        let mut qc = vec![0.0_f64; ncol * cl];
+                        for o in 0..n_outer {
+                            for lk in 0..cl {
+                                for c in 0..n_inner {
+                                    let s_i = if n_inner == 1 {
+                                        o * nlev + ks + lk
+                                    } else {
+                                        (o * nlev + ks + lk) * n_inner + c
+                                    };
+                                    let d_i = if n_inner == 1 {
+                                        o * cl + lk
+                                    } else {
+                                        (o * cl + lk) * n_inner + c
+                                    };
+                                    qc[d_i] = q[s_i];
+                                }
+                            }
+                        }
+                        acc_p
+                            .update_chunk::<f64, f64>(ks, ke, &qc, None, true, n_outer, n_inner)
+                            .unwrap();
+                        acc_h
+                            .update_chunk::<f64, f64>(ks, ke, &qc, None, true, n_outer, n_inner)
+                            .unwrap();
+                    }
+                    let want = acc_p.finalize_with_consume(true).unwrap();
+                    let got = acc_h.finalize_with_consume(true).unwrap();
+                    assert_slice_close_nan(&got, &want, 1e-12, "hybrid_to_hybrid");
+                }
+            }
+
+            // pressures_to_hybrid parity with new_pressures
+            let p_src = [1000.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0];
+            let mut tgt_p = vec![0.0_f64; ncol * (nout + 1)];
+            for j in 0..ncol {
+                for m in 0..=nout {
+                    tgt_p[j * (nout + 1) + m] = ak_t[m] + bk_t[m] * ps_s[j];
+                }
+            }
+            let cfg = ConservativeRemapConfig::default();
+            let mut acc_p = StreamingConservativeRemapAccumulator::new_pressures(
+                ncol,
+                nlev,
+                Some(&p_src),
+                &tgt_p,
+                false,
+                nout,
+                cfg,
+                8,
+            )
+            .unwrap();
+            let mut acc_h = StreamingConservativeRemapAccumulator::new_pressures_to_hybrid(
+                ncol,
+                nlev,
+                Some(&p_src),
+                &ak_t,
+                &bk_t,
+                &ps_s,
+                cfg,
+                8,
+            )
+            .unwrap();
+            acc_p
+                .update_chunk::<f64, f64>(0, nlev, &q, None, true, n_outer, n_inner)
+                .unwrap();
+            acc_h
+                .update_chunk::<f64, f64>(0, nlev, &q, None, true, n_outer, n_inner)
+                .unwrap();
+            let want = acc_p.finalize_with_consume(true).unwrap();
+            let got = acc_h.finalize_with_consume(true).unwrap();
+            assert_slice_close_nan(&got, &want, 1e-12, "pressures_to_hybrid");
+        }
     }
 }

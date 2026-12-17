@@ -350,42 +350,67 @@ def _stream_conservative_block(
         _check_hybrid_over_ps_range(
             ak_tgt, bk_tgt, eff_ps_t, "target hybrid", "ps_src" if ps_t_flat is None else "ps_tgt"
         )
-        tgt_p_half = np.ascontiguousarray(
-            ak_tgt[None, :] + eff_ps_t[:, None] * bk_tgt[None, :],
-            dtype=np.float64,
-        )
-    elif p_tgt_1d:
-        tgt_p_half = np.ascontiguousarray(p_t_in, dtype=np.float64)
+        if src_mode == "hybrid":
+            assert ak_src is not None and bk_src is not None and ps_s_flat is not None
+            acc = StreamingConservativeRemapAccumulator.hybrid_to_hybrid(
+                ak_src,
+                bk_src,
+                ps_s_flat,
+                ak_tgt,
+                bk_tgt,
+                ps_tgt=ps_t_flat,
+                method=acc_method,
+                out_of_bounds=out_of_bounds,
+                positive_definite=positive_definite,
+                input_itemsize=out_dtype.itemsize,
+            )
+        else:
+            src_1d = np.ascontiguousarray(p_s_in, dtype=np.float64) if p_src_1d else None
+            acc = StreamingConservativeRemapAccumulator.pressures_to_hybrid(
+                ncol,
+                nlev,
+                ak_tgt,
+                bk_tgt,
+                eff_ps_t,
+                src_p_half_1d=src_1d,
+                method=acc_method,
+                out_of_bounds=out_of_bounds,
+                positive_definite=positive_definite,
+                input_itemsize=out_dtype.itemsize,
+            )
     else:
-        tgt_p_half = np.ascontiguousarray(
-            np.moveaxis(np.asarray(p_t_in, dtype=np.float64), 1, -1),
-            dtype=np.float64,
-        ).reshape((ncol, nout + 1))
+        if p_tgt_1d:
+            tgt_p_half = np.ascontiguousarray(p_t_in, dtype=np.float64)
+        else:
+            tgt_p_half = np.ascontiguousarray(
+                np.moveaxis(np.asarray(p_t_in, dtype=np.float64), 1, -1),
+                dtype=np.float64,
+            ).reshape((ncol, nout + 1))
 
-    if src_mode == "hybrid":
-        assert ak_src is not None and bk_src is not None and ps_s_flat is not None
-        acc = StreamingConservativeRemapAccumulator.hybrid_to_pressures(
-            ak_src,
-            bk_src,
-            ps_s_flat,
-            tgt_p_half,
-            method=acc_method,
-            out_of_bounds=out_of_bounds,
-            positive_definite=positive_definite,
-            input_itemsize=out_dtype.itemsize,
-        )
-    else:
-        src_1d = np.ascontiguousarray(p_s_in, dtype=np.float64) if p_src_1d else None
-        acc = StreamingConservativeRemapAccumulator.pressures(
-            ncol,
-            nlev,
-            tgt_p_half,
-            src_p_half_1d=src_1d,
-            method=acc_method,
-            out_of_bounds=out_of_bounds,
-            positive_definite=positive_definite,
-            input_itemsize=out_dtype.itemsize,
-        )
+        if src_mode == "hybrid":
+            assert ak_src is not None and bk_src is not None and ps_s_flat is not None
+            acc = StreamingConservativeRemapAccumulator.hybrid_to_pressures(
+                ak_src,
+                bk_src,
+                ps_s_flat,
+                tgt_p_half,
+                method=acc_method,
+                out_of_bounds=out_of_bounds,
+                positive_definite=positive_definite,
+                input_itemsize=out_dtype.itemsize,
+            )
+        else:
+            src_1d = np.ascontiguousarray(p_s_in, dtype=np.float64) if p_src_1d else None
+            acc = StreamingConservativeRemapAccumulator.pressures(
+                ncol,
+                nlev,
+                tgt_p_half,
+                src_p_half_1d=src_1d,
+                method=acc_method,
+                out_of_bounds=out_of_bounds,
+                positive_definite=positive_definite,
+                input_itemsize=out_dtype.itemsize,
+            )
 
     p_checker = (
         _HalfPressureChunkValidator(nlev) if (src_mode == "pressures" and not p_src_1d) else None

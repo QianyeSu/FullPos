@@ -9,7 +9,7 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::aerosol::{RRHTAB, RSSDENS_RHTAB, RSSGROWTH_RHTAB};
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
-use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work};
+use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work, STREAM_TILE_COLS};
 
 // ---------------------------------------------------------------------------
 // OpenIFS CY50R1 `su_aerp.F90` growth-factor & aerosol tables
@@ -1791,27 +1791,37 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
     let p_ad = ColTilePtr::new(&mut out.pad);
 
     for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
-        for j in start..end {
+        let tile_w = end - start;
+        let mut start_ks = [0_usize; STREAM_TILE_COLS];
+        let mut f_ca1s = [0.0_f64; STREAM_TILE_COLS];
+        let mut f_ca2s = [0.0_f64; STREAM_TILE_COLS];
+        let mut sum_no3_1 = [0.0_f64; STREAM_TILE_COLS];
+        let mut sum_no3_2 = [0.0_f64; STREAM_TILE_COLS];
+        let mut sum_nh4 = [0.0_f64; STREAM_TILE_COLS];
+        let mut pad_val = [0.0_f64; STREAM_TILE_COLS];
+
+        for lj in 0..tile_w {
+            let j = start + lj;
             let kt = k_trop.map_or(0, |s| s[j] as usize);
-            let start_k = kt.saturating_add(trop_offset).min(nlev);
-            let f_ca1 = opt_at(frac_ca1, j, 0.0);
-            let f_ca2 = opt_at(frac_ca2, j, 0.0);
-            let mut sum_no3_1 = 0.0_f64;
-            let mut sum_no3_2 = 0.0_f64;
-            let mut sum_nh4 = 0.0_f64;
-            let mut pad_val = 0.0_f64;
+            start_ks[lj] = kt.saturating_add(trop_offset).min(nlev);
+            f_ca1s[lj] = opt_at(frac_ca1, j, 0.0);
+            f_ca2s[lj] = opt_at(frac_ca2, j, 0.0);
+        }
 
-            for k in 0..start_k {
-                let idx = k * ncol + j;
-                unsafe {
-                    p_aerph.write(idx, T::from_f64(opt_at(aer_ph_in, idx, 0.0)));
-                    p_cloudph.write(idx, T::from_f64(opt_at(cloud_ph_in, idx, 0.0)));
-                    p_rainph.write(idx, T::from_f64(opt_at(rain_ph_in, idx, 0.0)));
+        for k in 0..nlev {
+            let row = k * ncol;
+            for lj in 0..tile_w {
+                let j = start + lj;
+                let idx = row + j;
+                if k < start_ks[lj] {
+                    unsafe {
+                        p_aerph.write(idx, T::from_f64(opt_at(aer_ph_in, idx, 0.0)));
+                        p_cloudph.write(idx, T::from_f64(opt_at(cloud_ph_in, idx, 0.0)));
+                        p_rainph.write(idx, T::from_f64(opt_at(rain_ph_in, idx, 0.0)));
+                    }
+                    continue;
                 }
-            }
 
-            for k in start_k..nlev {
-                let idx = k * ncol + j;
                 let dp_val = dp[idx].to_f64();
                 let flx_tot = opt_at(flxr, idx, 0.0)
                     + opt_at(flxs, idx, 0.0)
@@ -1851,17 +1861,17 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
                         cloud_ph_in: opt_at(cloud_ph_in, idx, 0.0),
                         rain_ph_in: opt_at(rain_ph_in, idx, 0.0),
                     },
-                    f_ca1,
-                    f_ca2,
+                    f_ca1s[lj],
+                    f_ca2s[lj],
                     dt,
                     &env,
                 );
                 if k == nlev - 1 {
-                    pad_val = res.domain;
+                    pad_val[lj] = res.domain;
                 }
-                sum_no3_1 += res.ptno3_1 * dp_val / env.g;
-                sum_no3_2 += res.ptno3_2 * dp_val / env.g;
-                sum_nh4 += res.ptnh4 * dp_val / env.g;
+                sum_no3_1[lj] += res.ptno3_1 * dp_val / env.g;
+                sum_no3_2[lj] += res.ptno3_2 * dp_val / env.g;
+                sum_nh4[lj] += res.ptnh4 * dp_val / env.g;
                 unsafe {
                     p_tno3_1.write(idx, T::from_f64(res.ptno3_1));
                     p_tno3_2.write(idx, T::from_f64(res.ptno3_2));
@@ -1874,17 +1884,21 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
                     p_aerwat.write(idx, T::from_f64(res.paerwat));
                 }
             }
-            if !f_ca1.is_finite() || !f_ca2.is_finite() {
-                sum_no3_1 = f64::NAN;
-                sum_no3_2 = f64::NAN;
-                sum_nh4 = f64::NAN;
-                pad_val = f64::NAN;
+        }
+
+        for lj in 0..tile_w {
+            let j = start + lj;
+            if !f_ca1s[lj].is_finite() || !f_ca2s[lj].is_finite() {
+                sum_no3_1[lj] = f64::NAN;
+                sum_no3_2[lj] = f64::NAN;
+                sum_nh4[lj] = f64::NAN;
+                pad_val[lj] = f64::NAN;
             }
             unsafe {
-                p_fno3_1.write(j, T::from_f64(sum_no3_1));
-                p_fno3_2.write(j, T::from_f64(sum_no3_2));
-                p_fnh4.write(j, T::from_f64(sum_nh4));
-                p_ad.write(j, T::from_f64(pad_val));
+                p_fno3_1.write(j, T::from_f64(sum_no3_1[lj]));
+                p_fno3_2.write(j, T::from_f64(sum_no3_2[lj]));
+                p_fnh4.write(j, T::from_f64(sum_nh4[lj]));
+                p_ad.write(j, T::from_f64(pad_val[lj]));
             }
         }
     });

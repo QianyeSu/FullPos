@@ -262,6 +262,16 @@ def test_conservative_remap_top_down_mocked_pure_python(
             return cls(method, np.asarray(ps_).size, np.asarray(tgt_).shape[-1] - 1)
 
         @classmethod
+        def hybrid_to_hybrid(cls, ak_s, bk_s, ps_s, ak_t, bk_t, *, ps_tgt=None, method="ppm", out_of_bounds="nan", positive_definite=False, input_itemsize=8):
+            _ = (ak_s, bk_s, bk_t, ps_tgt, out_of_bounds, positive_definite, input_itemsize)
+            return cls(method, np.asarray(ps_s).size, np.asarray(ak_t).size - 1)
+
+        @classmethod
+        def pressures_to_hybrid(cls, ncol, nlev, ak_t, bk_t, ps_t, *, src_p_half_1d=None, method="ppm", out_of_bounds="nan", positive_definite=False, input_itemsize=8):
+            _ = (nlev, bk_t, ps_t, src_p_half_1d, out_of_bounds, positive_definite, input_itemsize)
+            return cls(method, ncol, np.asarray(ak_t).size - 1)
+
+        @classmethod
         def pressures(cls, ncol, nlev, tgt_, *, src_p_half_1d=None, method="ppm", out_of_bounds="nan", positive_definite=False, input_itemsize=8):
             _ = (nlev, src_p_half_1d, out_of_bounds, positive_definite, input_itemsize)
             return cls(method, ncol, np.asarray(tgt_).shape[-1] - 1)
