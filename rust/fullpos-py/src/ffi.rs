@@ -5,10 +5,13 @@
 //! remain small and `.text` size stays minimal.
 
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 
 use fullpos_core::streaming::StreamingMemoryEstimate;
 use fullpos_core::{FullposFloat, GaussianGridSpec};
-use numpy::ndarray::{Array2, Array3, ArrayD, IxDyn, ShapeBuilder};
+use numpy::ndarray::{
+    Array2, Array3, ArrayD, ArrayView1, ArrayView2, ArrayView3, ArrayViewD, IxDyn, ShapeBuilder,
+};
 use numpy::{
     dtype, Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayDyn,
     PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
@@ -17,6 +20,7 @@ use numpy::{
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
+use rayon::prelude::*;
 
 // ============================================================================
 // Float Element Trait & Precision Dispatch Macros
@@ -1071,121 +1075,627 @@ pub(crate) fn check_shape_2d(
 }
 
 // ============================================================================
-// Contiguous Layout Copy Helpers
+// Contiguous Layout Copy Helpers (Parallel & Cache-Tiled)
 // ============================================================================
 
-pub(crate) fn copy_2d_row_major<T: Element + Copy>(
+const PAR_COPY_THRESHOLD: usize = 65_536;
+const TILE_CONTIG: usize = 64;
+const TILE_STRIDED: usize = 8;
+const PAR_CHUNK_ELEMS: usize = 4_096;
+
+#[derive(Copy, Clone)]
+struct SendConstPtr<T>(*const T);
+// SAFETY: Read-only view over a pinned NumPy buffer for the duration of the copy.
+unsafe impl<T: Sync> Send for SendConstPtr<T> {}
+unsafe impl<T: Sync> Sync for SendConstPtr<T> {}
+impl<T> SendConstPtr<T> {
+    #[inline]
+    fn ptr(self) -> *const T {
+        self.0
+    }
+}
+
+#[derive(Copy, Clone)]
+struct SendMutUninitPtr<T>(*mut MaybeUninit<T>);
+// SAFETY: Callers partition output indices into strictly disjoint ranges or tiles.
+unsafe impl<T: Send> Send for SendMutUninitPtr<T> {}
+unsafe impl<T: Send> Sync for SendMutUninitPtr<T> {}
+impl<T> SendMutUninitPtr<T> {
+    #[inline]
+    fn ptr(self) -> *mut MaybeUninit<T> {
+        self.0
+    }
+}
+
+fn run_copy_maybe_par<R: Send>(
+    py: Option<Python<'_>>,
+    total: usize,
+    f: impl FnOnce(bool) -> R + Send,
+) -> R {
+    if total >= PAR_COPY_THRESHOLD {
+        if let Some(py) = py {
+            return crate::detach_scoped(py, || f(fullpos_core::active_rayon_threads() > 1));
+        }
+        let scoped = fullpos_core::current_scoped_threads();
+        return fullpos_core::run_with_resolved(scoped, || {
+            f(fullpos_core::active_rayon_threads() > 1)
+        });
+    }
+    f(false)
+}
+
+#[inline]
+fn is_ptr_aligned<T>(ptr: *const T) -> bool {
+    (ptr as usize) % std::mem::align_of::<T>() == 0
+}
+
+#[inline]
+unsafe fn read_elem<T: Copy>(ptr: *const T, aligned: bool) -> T {
+    if aligned {
+        // SAFETY: Caller guarantees `ptr` is aligned and valid for `T`.
+        unsafe { *ptr }
+    } else {
+        // SAFETY: Caller guarantees `ptr` is valid for `size_of::<T>()` bytes.
+        unsafe { ptr.read_unaligned() }
+    }
+}
+
+#[inline]
+unsafe fn copy_elems<T: Copy>(src: *const T, dst: *mut T, len: usize, aligned: bool) {
+    if aligned {
+        // SAFETY: Caller guarantees `src` is aligned and both ranges are valid & non-overlapping.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    } else {
+        for i in 0..len {
+            // SAFETY: Unaligned element copy within valid `len`-element range.
+            unsafe { *dst.add(i) = src.add(i).read_unaligned() };
+        }
+    }
+}
+
+fn init_vec_chunks<T: Copy + Send + Sync>(
+    total: usize,
+    chunk_len: usize,
+    use_par: bool,
+    fill_chunk: impl Fn(usize, &mut [MaybeUninit<T>]) + Sync,
+) -> Vec<T> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut dst: Vec<T> = Vec::with_capacity(total);
+    let uninit = &mut dst.spare_capacity_mut()[..total];
+    if use_par {
+        uninit
+            .par_chunks_mut(chunk_len)
+            .enumerate()
+            .for_each(|(ci, chunk)| fill_chunk(ci, chunk));
+    } else {
+        uninit
+            .chunks_mut(chunk_len)
+            .enumerate()
+            .for_each(|(ci, chunk)| fill_chunk(ci, chunk));
+    }
+    // SAFETY: `fill_chunk` initializes every slot in `0..total`.
+    unsafe { dst.set_len(total) };
+    dst
+}
+
+fn init_vec_strips<T: Copy + Send + Sync>(
+    total: usize,
+    n_strips: usize,
+    use_par: bool,
+    fill_strip: impl Fn(usize, SendMutUninitPtr<T>) + Sync,
+) -> Vec<T> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut dst: Vec<T> = Vec::with_capacity(total);
+    let dst_ptr = SendMutUninitPtr(dst.spare_capacity_mut()[..total].as_mut_ptr());
+    if use_par {
+        (0..n_strips)
+            .into_par_iter()
+            .for_each(|s| fill_strip(s, dst_ptr));
+    } else {
+        (0..n_strips).for_each(|s| fill_strip(s, dst_ptr));
+    }
+    // SAFETY: `fill_strip` partitions `0..total` into disjoint initialized strips.
+    unsafe { dst.set_len(total) };
+    dst
+}
+
+fn copy_contiguous_slice<T: Copy + Send + Sync>(
+    src: *const T,
+    len: usize,
+    use_par: bool,
+) -> Vec<T> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let aligned = is_ptr_aligned(src);
+    if !use_par && aligned {
+        // SAFETY: Caller guarantees `src` is valid and aligned for `len` contiguous `T` elements.
+        return unsafe { std::slice::from_raw_parts(src, len) }.to_vec();
+    }
+    let src = SendConstPtr(src);
+    let chunk_elems = PAR_CHUNK_ELEMS * 4;
+    init_vec_chunks(len, chunk_elems, use_par, |ci, chunk| {
+        let offset = ci * chunk_elems;
+        // SAFETY: Disjoint chunks within `[0..len]` and valid source range.
+        unsafe {
+            copy_elems(
+                src.ptr().add(offset),
+                chunk.as_mut_ptr().cast::<T>(),
+                chunk.len(),
+                aligned,
+            );
+        }
+    })
+}
+
+fn fill_scalar_vec<T: Copy + Send + Sync>(val: T, len: usize, use_par: bool) -> Vec<T> {
+    if !use_par {
+        return vec![val; len];
+    }
+    init_vec_chunks(len, PAR_CHUNK_ELEMS * 4, true, |_, chunk| {
+        for slot in chunk {
+            slot.write(val);
+        }
+    })
+}
+
+fn copy_1d_view<T: Copy + Send + Sync>(view: ArrayView1<'_, T>, use_par: bool) -> Vec<T> {
+    let n = view.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let s0 = view.strides()[0];
+    let src = SendConstPtr(view.as_ptr());
+    let aligned = is_ptr_aligned(src.ptr());
+    if s0 == 1 {
+        return copy_contiguous_slice(src.ptr(), n, use_par);
+    }
+    if s0 == 0 {
+        // SAFETY: `n > 0`, so `src.ptr()` points to the broadcast scalar.
+        return fill_scalar_vec(unsafe { read_elem(src.ptr(), aligned) }, n, use_par);
+    }
+    init_vec_chunks(n, PAR_CHUNK_ELEMS, use_par, |ci, chunk| {
+        let base = ci * PAR_CHUNK_ELEMS;
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            // SAFETY: Index `base + k < n` is within the valid NumPy view.
+            slot.write(unsafe { read_elem(src.ptr().offset((base + k) as isize * s0), aligned) });
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_tiled_transpose_planes<T: Copy + Send + Sync>(
+    src: SendConstPtr<T>,
+    aligned: bool,
+    total: usize,
+    n_planes: usize,
+    src_plane_stride: isize,
+    dst_plane_stride: usize,
+    nrows: usize,
+    ncols: usize,
+    col_stride: isize,
+    dst_row_stride: usize,
+    use_par: bool,
+) -> Vec<T> {
+    let n_rstrips = nrows.div_ceil(TILE_CONTIG);
+    let n_strips = n_planes * n_rstrips;
+    init_vec_strips(total, n_strips, use_par, |strip_idx, dst_ptr| {
+        let plane = strip_idx / n_rstrips;
+        let rt = strip_idx % n_rstrips;
+        let r0 = rt * TILE_CONTIG;
+        let nr = (r0 + TILE_CONTIG).min(nrows) - r0;
+        let src_plane = plane as isize * src_plane_stride + r0 as isize;
+        let dst_plane = plane * dst_plane_stride;
+        let mut tile = [MaybeUninit::<T>::uninit(); TILE_CONTIG * TILE_STRIDED];
+
+        for c0 in (0..ncols).step_by(TILE_STRIDED) {
+            let nc = (c0 + TILE_STRIDED).min(ncols) - c0;
+            for dc in 0..nc {
+                // SAFETY: Column `c0 + dc` is unit-stride contiguous along `r0..r0+nr`.
+                let col_ptr = unsafe {
+                    src.ptr()
+                        .offset(src_plane + (c0 + dc) as isize * col_stride)
+                };
+                for dr in 0..nr {
+                    // SAFETY: `dr < nr` is within column `c0 + dc`.
+                    tile[dr * TILE_STRIDED + dc]
+                        .write(unsafe { read_elem(col_ptr.add(dr), aligned) });
+                }
+            }
+            for dr in 0..nr {
+                let dst_off = dst_plane + (r0 + dr) * dst_row_stride + c0;
+                // SAFETY: Disjoint `(plane, r0+dr, c0..c0+nc)` output slice.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        tile.as_ptr().add(dr * TILE_STRIDED).cast::<T>(),
+                        dst_ptr.ptr().add(dst_off).cast::<T>(),
+                        nc,
+                    );
+                }
+            }
+        }
+    })
+}
+
+fn copy_2d_row_major_view<T: Copy + Send + Sync>(
+    view: ArrayView2<'_, T>,
+    rows: usize,
+    cols: usize,
+    use_par: bool,
+) -> Vec<T> {
+    let total = rows.checked_mul(cols).expect("2D array size overflow");
+    if total == 0 {
+        return Vec::new();
+    }
+    let strides = view.strides();
+    let (sr, sc) = (strides[0], strides[1]);
+    let src = SendConstPtr(view.as_ptr());
+    let aligned = is_ptr_aligned(src.ptr());
+
+    if sc == 1 {
+        if sr == cols as isize {
+            return copy_contiguous_slice(src.ptr(), total, use_par);
+        }
+        let chunk_rows = (PAR_CHUNK_ELEMS / cols.max(1)).max(1);
+        let chunk_elems = chunk_rows * cols;
+        return init_vec_chunks(total, chunk_elems, use_par, |ci, chunk| {
+            let r_start = ci * chunk_rows;
+            let nr = chunk.len() / cols;
+            for dr in 0..nr {
+                // SAFETY: Each row `r_start + dr` has `cols` contiguous elements.
+                unsafe {
+                    copy_elems(
+                        src.ptr().offset((r_start + dr) as isize * sr),
+                        chunk.as_mut_ptr().add(dr * cols).cast::<T>(),
+                        cols,
+                        aligned,
+                    );
+                }
+            }
+        });
+    }
+
+    if sr == 1 {
+        return copy_tiled_transpose_planes(
+            src, aligned, total, 1, 0, 0, rows, cols, sc, cols, use_par,
+        );
+    }
+
+    let chunk_rows = (PAR_CHUNK_ELEMS / cols.max(1)).max(1);
+    let chunk_elems = chunk_rows * cols;
+    init_vec_chunks(total, chunk_elems, use_par, |ci, chunk| {
+        let r_start = ci * chunk_rows;
+        let nr = chunk.len() / cols;
+        for dr in 0..nr {
+            let r_off = (r_start + dr) as isize * sr;
+            let dst_row = &mut chunk[dr * cols..(dr + 1) * cols];
+            for (c, slot) in dst_row.iter_mut().enumerate() {
+                // SAFETY: `(r_start + dr, c)` is within the valid NumPy view.
+                slot.write(unsafe {
+                    read_elem(src.ptr().offset(r_off + c as isize * sc), aligned)
+                });
+            }
+        }
+    })
+}
+
+fn copy_3d_row_major_view<T: Copy + Send + Sync>(
+    view: ArrayView3<'_, T>,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+    use_par: bool,
+) -> Vec<T> {
+    let total = d0
+        .checked_mul(d1)
+        .and_then(|v| v.checked_mul(d2))
+        .expect("3D array size overflow");
+    if total == 0 {
+        return Vec::new();
+    }
+    let strides = view.strides();
+    let (s0, s1, s2) = (strides[0], strides[1], strides[2]);
+    let src = SendConstPtr(view.as_ptr());
+    let aligned = is_ptr_aligned(src.ptr());
+
+    if s2 == 1 {
+        if s1 == d2 as isize && s0 == (d1 * d2) as isize {
+            return copy_contiguous_slice(src.ptr(), total, use_par);
+        }
+        let chunk_fibers = (PAR_CHUNK_ELEMS / d2.max(1)).max(1);
+        let chunk_elems = chunk_fibers * d2;
+        return init_vec_chunks(total, chunk_elems, use_par, |ci, chunk| {
+            let f_start = ci * chunk_fibers;
+            let nf = chunk.len() / d2;
+            for df in 0..nf {
+                let fiber = f_start + df;
+                let i0 = fiber / d1;
+                let i1 = fiber % d1;
+                // SAFETY: Each `(i0, i1, 0..d2)` fiber is contiguous.
+                unsafe {
+                    copy_elems(
+                        src.ptr().offset(i0 as isize * s0 + i1 as isize * s1),
+                        chunk.as_mut_ptr().add(df * d2).cast::<T>(),
+                        d2,
+                        aligned,
+                    );
+                }
+            }
+        });
+    }
+
+    if s1 == 1 {
+        return copy_tiled_transpose_planes(
+            src,
+            aligned,
+            total,
+            d0,
+            s0,
+            d1 * d2,
+            d1,
+            d2,
+            s2,
+            d2,
+            use_par,
+        );
+    }
+
+    if s0 == 1 {
+        return copy_tiled_transpose_planes(
+            src,
+            aligned,
+            total,
+            d1,
+            s1,
+            d2,
+            d0,
+            d2,
+            s2,
+            d1 * d2,
+            use_par,
+        );
+    }
+
+    let chunk_fibers = (PAR_CHUNK_ELEMS / d2.max(1)).max(1);
+    let chunk_elems = chunk_fibers * d2;
+    init_vec_chunks(total, chunk_elems, use_par, |ci, chunk| {
+        let f_start = ci * chunk_fibers;
+        let nf = chunk.len() / d2;
+        for df in 0..nf {
+            let fiber = f_start + df;
+            let i0 = fiber / d1;
+            let i1 = fiber % d1;
+            let base_off = i0 as isize * s0 + i1 as isize * s1;
+            let dst_row = &mut chunk[df * d2..(df + 1) * d2];
+            for (k, slot) in dst_row.iter_mut().enumerate() {
+                // SAFETY: `(i0, i1, k)` is within the valid NumPy view.
+                slot.write(unsafe {
+                    read_elem(src.ptr().offset(base_off + k as isize * s2), aligned)
+                });
+            }
+        }
+    })
+}
+
+fn copy_nd_c_view<T: Copy + Send + Sync>(view: ArrayViewD<'_, T>, use_par: bool) -> Vec<T> {
+    let shape = view.shape();
+    let ndim = shape.len();
+    let total: usize = shape
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)
+        .expect("ND array size overflow");
+    if total == 0 {
+        return Vec::new();
+    }
+    match ndim {
+        0 => {
+            let ptr = view.as_ptr();
+            // SAFETY: 0D array has exactly 1 element at `ptr`.
+            vec![unsafe { read_elem(ptr, is_ptr_aligned(ptr)) }]
+        }
+        1 => {
+            let v1 = view
+                .into_dimensionality::<numpy::ndarray::Ix1>()
+                .expect("1D view");
+            copy_1d_view(v1, use_par)
+        }
+        2 => {
+            let (r, c) = (shape[0], shape[1]);
+            let v2 = view
+                .into_dimensionality::<numpy::ndarray::Ix2>()
+                .expect("2D view");
+            copy_2d_row_major_view(v2, r, c, use_par)
+        }
+        3 => {
+            let (d0, d1, d2) = (shape[0], shape[1], shape[2]);
+            let v3 = view
+                .into_dimensionality::<numpy::ndarray::Ix3>()
+                .expect("3D view");
+            copy_3d_row_major_view(v3, d0, d1, d2, use_par)
+        }
+        _ => {
+            let strides = view.strides();
+            let mut inner_contig = 1usize;
+            let mut outer_ndim = ndim;
+            while outer_ndim > 0 && strides[outer_ndim - 1] == inner_contig as isize {
+                inner_contig *= shape[outer_ndim - 1];
+                outer_ndim -= 1;
+            }
+            if outer_ndim == 0 {
+                return copy_contiguous_slice(view.as_ptr(), total, use_par);
+            }
+            let outer_shape = &shape[..outer_ndim];
+            let outer_strides = &strides[..outer_ndim];
+            let src = SendConstPtr(view.as_ptr());
+            let aligned = is_ptr_aligned(src.ptr());
+            let chunk_outer = (PAR_CHUNK_ELEMS / inner_contig.max(1)).max(1);
+            let chunk_elems = chunk_outer * inner_contig;
+
+            init_vec_chunks(total, chunk_elems, use_par, |ci, chunk| {
+                let start_outer = ci * chunk_outer;
+                let n_outer = chunk.len() / inner_contig;
+                let mut idx_stack = [0usize; 32];
+                let mut idx_heap = if outer_ndim > 32 {
+                    vec![0usize; outer_ndim]
+                } else {
+                    Vec::new()
+                };
+                let idx: &mut [usize] = if outer_ndim <= 32 {
+                    &mut idx_stack[..outer_ndim]
+                } else {
+                    &mut idx_heap
+                };
+                let mut rem = start_outer;
+                let mut off = 0isize;
+                for d in (0..outer_ndim).rev() {
+                    let dim = outer_shape[d];
+                    let coord = rem % dim;
+                    rem /= dim;
+                    idx[d] = coord;
+                    off += coord as isize * outer_strides[d];
+                }
+                for step in 0..n_outer {
+                    if inner_contig == 1 {
+                        // SAFETY: `off` points to a valid element within the NumPy view.
+                        chunk[step].write(unsafe { read_elem(src.ptr().offset(off), aligned) });
+                    } else {
+                        // SAFETY: `inner_contig` elements starting at `off` are contiguous.
+                        unsafe {
+                            copy_elems(
+                                src.ptr().offset(off),
+                                chunk.as_mut_ptr().add(step * inner_contig).cast::<T>(),
+                                inner_contig,
+                                aligned,
+                            );
+                        }
+                    }
+                    if step + 1 < n_outer {
+                        for d in (0..outer_ndim).rev() {
+                            idx[d] += 1;
+                            off += outer_strides[d];
+                            if idx[d] < outer_shape[d] {
+                                break;
+                            }
+                            off -= outer_shape[d] as isize * outer_strides[d];
+                            idx[d] = 0;
+                        }
+                    }
+                }
+            })
+        }
+    }
+}
+
+unsafe fn copy_nd_erased_as<T: Copy + Send + Sync, W: Copy + Send + Sync>(
+    view: ArrayViewD<'_, T>,
+    use_par: bool,
+) -> Vec<T> {
+    // SAFETY: Caller verified `size_of::<T>() == size_of::<W>()`,
+    // `align_of::<T>() == align_of::<W>()`, and `!needs_drop::<T>()`.
+    let w_view: ArrayViewD<'_, W> = unsafe { std::mem::transmute(view) };
+    let mut w_vec = std::mem::ManuallyDrop::new(copy_nd_c_view(w_view, use_par));
+    // SAFETY: Same size, alignment, and allocator layout between `W` and `T`.
+    unsafe {
+        Vec::from_raw_parts(
+            w_vec.as_mut_ptr().cast::<T>(),
+            w_vec.len(),
+            w_vec.capacity(),
+        )
+    }
+}
+
+fn copy_nd_c_width_erased<T: Copy + Send + Sync>(view: ArrayViewD<'_, T>, use_par: bool) -> Vec<T> {
+    let sz = std::mem::size_of::<T>();
+    let al = std::mem::align_of::<T>();
+    if !std::mem::needs_drop::<T>() && sz == al {
+        match sz {
+            // SAFETY: Size and alignment match `u8`/`u32`/`u64` and `T` is `Copy`.
+            1 => return unsafe { copy_nd_erased_as::<T, u8>(view, use_par) },
+            4 => return unsafe { copy_nd_erased_as::<T, u32>(view, use_par) },
+            8 => return unsafe { copy_nd_erased_as::<T, u64>(view, use_par) },
+            _ => {}
+        }
+    }
+    copy_nd_c_view(view, use_par)
+}
+
+fn copy_1d_c<T: Element + Copy + Send + Sync>(
+    py: Python<'_>,
+    ro: &PyReadonlyArray1<'_, T>,
+) -> Vec<T> {
+    let view = ro.as_array().into_dyn();
+    let total = view.len();
+    run_copy_maybe_par(Some(py), total, |use_par| {
+        copy_nd_c_width_erased(view, use_par)
+    })
+}
+
+fn copy_2d_f<T: Element + Copy + Send + Sync>(
+    py: Python<'_>,
     ro: &PyReadonlyArray2<'_, T>,
     rows: usize,
     cols: usize,
 ) -> Vec<T> {
-    let view = ro.as_array();
-    if let Some(slice) = view.as_slice() {
-        if slice.len() == rows * cols {
-            return slice.to_vec();
-        }
-    }
-    if ro.is_fortran_contiguous() {
-        if let Ok(slice) = ro.as_slice() {
-            if slice.len() == rows * cols {
-                return fullpos_core::transpose_2d_row_to_col(slice, cols, rows);
-            }
-        }
-    }
-    let mut v = Vec::with_capacity(rows * cols);
-    for r in 0..rows {
-        for c in 0..cols {
-            v.push(view[[r, c]]);
-        }
-    }
-    v
+    let view = ro.as_array().reversed_axes().into_dyn();
+    let total = rows.saturating_mul(cols);
+    run_copy_maybe_par(Some(py), total, |use_par| {
+        copy_nd_c_width_erased(view, use_par)
+    })
 }
 
-pub(crate) fn copy_2d_col_major<T: Element + Copy>(
-    ro: &PyReadonlyArray2<'_, T>,
-    rows: usize,
-    cols: usize,
-) -> Vec<T> {
-    if ro.is_fortran_contiguous() {
-        if let Ok(slice) = ro.as_slice() {
-            if slice.len() == rows * cols {
-                return slice.to_vec();
-            }
-        }
-    }
-    let view = ro.as_array();
-    if let Some(slice) = view.as_slice() {
-        if slice.len() == rows * cols {
-            return fullpos_core::transpose_2d_row_to_col(slice, rows, cols);
-        }
-    }
-    let mut v = Vec::with_capacity(rows * cols);
-    for c in 0..cols {
-        for r in 0..rows {
-            v.push(view[[r, c]]);
-        }
-    }
-    v
-}
-
-pub(crate) fn copy_3d_row_major<T: Element + Copy>(
+fn copy_3d_f<T: Element + Copy + Send + Sync>(
+    py: Python<'_>,
     ro: &PyReadonlyArray3<'_, T>,
     d0: usize,
     d1: usize,
     d2: usize,
 ) -> Vec<T> {
-    let view = ro.as_array();
-    if let Some(slice) = view.as_slice() {
-        if slice.len() == d0 * d1 * d2 {
-            return slice.to_vec();
-        }
-    }
-    if ro.is_fortran_contiguous() {
-        if let Ok(slice) = ro.as_slice() {
-            if slice.len() == d0 * d1 * d2 {
-                return fullpos_core::transpose_3d_row_to_col(slice, d2, d1, d0);
-            }
-        }
-    }
-    let mut v = Vec::with_capacity(d0 * d1 * d2);
-    for i0 in 0..d0 {
-        for i1 in 0..d1 {
-            for i2 in 0..d2 {
-                v.push(view[[i0, i1, i2]]);
-            }
-        }
-    }
-    v
+    let view = ro.as_array().permuted_axes([2, 1, 0]).into_dyn();
+    let total = d0.saturating_mul(d1).saturating_mul(d2);
+    run_copy_maybe_par(Some(py), total, |use_par| {
+        copy_nd_c_width_erased(view, use_par)
+    })
 }
 
-pub(crate) fn copy_3d_col_major<T: Element + Copy>(
+fn copy_nd_c<T: Element + Copy + Send + Sync>(
+    py: Python<'_>,
+    ro: &PyReadonlyArrayDyn<'_, T>,
+) -> Vec<T> {
+    let view = ro.as_array();
+    let total = view.len();
+    run_copy_maybe_par(Some(py), total, |use_par| {
+        copy_nd_c_width_erased(view, use_par)
+    })
+}
+
+pub(crate) fn copy_2d_row_major<T: Element + Copy + Send + Sync>(
+    ro: &PyReadonlyArray2<'_, T>,
+    rows: usize,
+    cols: usize,
+) -> Vec<T> {
+    let view = ro.as_array().into_dyn();
+    let total = rows.saturating_mul(cols);
+    run_copy_maybe_par(Some(ro.py()), total, |use_par| {
+        copy_nd_c_width_erased(view, use_par)
+    })
+}
+
+pub(crate) fn copy_3d_row_major<T: Element + Copy + Send + Sync>(
     ro: &PyReadonlyArray3<'_, T>,
     d0: usize,
     d1: usize,
     d2: usize,
 ) -> Vec<T> {
-    if ro.is_fortran_contiguous() {
-        if let Ok(slice) = ro.as_slice() {
-            if slice.len() == d0 * d1 * d2 {
-                return slice.to_vec();
-            }
-        }
-    }
-    let view = ro.as_array();
-    if let Some(slice) = view.as_slice() {
-        if slice.len() == d0 * d1 * d2 {
-            return fullpos_core::transpose_3d_row_to_col(slice, d0, d1, d2);
-        }
-    }
-    let mut v = Vec::with_capacity(d0 * d1 * d2);
-    for k in 0..d2 {
-        for j in 0..d1 {
-            for i in 0..d0 {
-                v.push(view[[i, j, k]]);
-            }
-        }
-    }
-    v
+    let view = ro.as_array().into_dyn();
+    let total = d0.saturating_mul(d1).saturating_mul(d2);
+    run_copy_maybe_par(Some(ro.py()), total, |use_par| {
+        copy_nd_c_width_erased(view, use_par)
+    })
 }
 
 // ============================================================================
@@ -1193,32 +1703,38 @@ pub(crate) fn copy_3d_col_major<T: Element + Copy>(
 // ============================================================================
 
 #[inline]
-fn finish_1d<'py, T: Element + Copy>(arr: &Bound<'py, PyArray1<T>>) -> Buf1D<'py, T> {
+fn finish_1d<'py, T: Element + Copy + Send + Sync>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyArray1<T>>,
+) -> Buf1D<'py, T> {
     let ro = arr.readonly();
     if arr.is_c_contiguous() && ro.as_slice().is_ok() {
         Buf1D::Borrowed(ro)
     } else {
-        Buf1D::Owned(ro.as_array().iter().copied().collect())
+        Buf1D::Owned(copy_1d_c(py, &ro))
     }
 }
 
-pub(crate) fn borrow_1d<'py, T: Element + Copy>(
+pub(crate) fn borrow_1d<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     dtype_name: &str,
 ) -> PyResult<Buf1D<'py, T>> {
     if let Ok(arr) = obj.cast::<PyArray1<T>>() {
-        return Ok(finish_1d(arr));
+        return Ok(finish_1d(py, arr));
     }
     check_untyped_ndim_eq(obj, 1, name)?;
     let conv = coerce_contiguous_ndim(py, obj, dtype_name, 1, name, false)?;
     let arr = conv.cast::<PyArray1<T>>()?;
-    Ok(finish_1d(arr))
+    Ok(finish_1d(py, arr))
 }
 
 #[inline]
-fn finish_2d_c<'py, T: Element + Copy>(arr: &Bound<'py, PyArray2<T>>) -> Buf2D<'py, T> {
+fn finish_2d_c<'py, T: Element + Copy + Send + Sync>(
+    _py: Python<'py>,
+    arr: &Bound<'py, PyArray2<T>>,
+) -> Buf2D<'py, T> {
     let shape = arr.shape();
     let (nrows, ncols) = (shape[0], shape[1]);
     let ro = arr.readonly();
@@ -1240,22 +1756,22 @@ fn finish_2d_c<'py, T: Element + Copy>(arr: &Bound<'py, PyArray2<T>>) -> Buf2D<'
     }
 }
 
-pub(crate) fn borrow_2d_c<'py, T: Element + Copy>(
+pub(crate) fn borrow_2d_c<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     dtype_name: &str,
 ) -> PyResult<Buf2D<'py, T>> {
     if let Ok(arr) = obj.cast::<PyArray2<T>>() {
-        return Ok(finish_2d_c(arr));
+        return Ok(finish_2d_c(py, arr));
     }
     check_untyped_ndim_eq(obj, 2, name)?;
     let conv = coerce_contiguous_ndim(py, obj, dtype_name, 2, name, false)?;
     let arr = conv.cast::<PyArray2<T>>()?;
-    Ok(finish_2d_c(arr))
+    Ok(finish_2d_c(py, arr))
 }
 
-pub(crate) fn borrow_2d_c_checked<'py, T: Element + Copy>(
+pub(crate) fn borrow_2d_c_checked<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
@@ -1267,7 +1783,7 @@ pub(crate) fn borrow_2d_c_checked<'py, T: Element + Copy>(
     Ok(buf)
 }
 
-pub(crate) fn borrow_opt_2d_c_checked<'py, T: Element + Copy>(
+pub(crate) fn borrow_opt_2d_c_checked<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: Option<&Bound<'py, PyAny>>,
     name: &str,
@@ -1283,7 +1799,10 @@ pub(crate) fn borrow_opt_2d_c_checked<'py, T: Element + Copy>(
 }
 
 #[inline]
-fn finish_2d_fortran<'py, T: Element + Copy>(arr: &Bound<'py, PyArray2<T>>) -> Buf2D<'py, T> {
+fn finish_2d_fortran<'py, T: Element + Copy + Send + Sync>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyArray2<T>>,
+) -> Buf2D<'py, T> {
     let shape = arr.shape();
     let (nrows, ncols) = (shape[0], shape[1]);
     let ro = arr.readonly();
@@ -1295,30 +1814,33 @@ fn finish_2d_fortran<'py, T: Element + Copy>(arr: &Bound<'py, PyArray2<T>>) -> B
         }
     } else {
         Buf2D::Owned {
-            data: copy_2d_col_major(&ro, nrows, ncols),
+            data: copy_2d_f(py, &ro, nrows, ncols),
             nrows,
             ncols,
         }
     }
 }
 
-pub(crate) fn borrow_2d_fortran<'py, T: Element + Copy>(
+pub(crate) fn borrow_2d_fortran<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     dtype_name: &str,
 ) -> PyResult<Buf2D<'py, T>> {
     if let Ok(arr) = obj.cast::<PyArray2<T>>() {
-        return Ok(finish_2d_fortran(arr));
+        return Ok(finish_2d_fortran(py, arr));
     }
     check_untyped_ndim_eq(obj, 2, name)?;
     let conv = coerce_contiguous_ndim(py, obj, dtype_name, 2, name, true)?;
     let arr = conv.cast::<PyArray2<T>>()?;
-    Ok(finish_2d_fortran(arr))
+    Ok(finish_2d_fortran(py, arr))
 }
 
 #[inline]
-fn finish_3d_fortran<'py, T: Element + Copy>(arr: &Bound<'py, PyArray3<T>>) -> Buf3D<'py, T> {
+fn finish_3d_fortran<'py, T: Element + Copy + Send + Sync>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyArray3<T>>,
+) -> Buf3D<'py, T> {
     let s = arr.shape();
     let shape = (s[0], s[1], s[2]);
     let ro = arr.readonly();
@@ -1326,56 +1848,59 @@ fn finish_3d_fortran<'py, T: Element + Copy>(arr: &Bound<'py, PyArray3<T>>) -> B
         Buf3D::Borrowed { arr: ro, shape }
     } else {
         Buf3D::Owned {
-            data: copy_3d_col_major(&ro, shape.0, shape.1, shape.2),
+            data: copy_3d_f(py, &ro, shape.0, shape.1, shape.2),
             shape,
         }
     }
 }
 
-pub(crate) fn borrow_3d_fortran<'py, T: Element + Copy>(
+pub(crate) fn borrow_3d_fortran<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     dtype_name: &str,
 ) -> PyResult<Buf3D<'py, T>> {
     if let Ok(arr) = obj.cast::<PyArray3<T>>() {
-        return Ok(finish_3d_fortran(arr));
+        return Ok(finish_3d_fortran(py, arr));
     }
     check_untyped_ndim_eq(obj, 3, name)?;
     let conv = coerce_contiguous_ndim(py, obj, dtype_name, 3, name, true)?;
     let arr = conv.cast::<PyArray3<T>>()?;
-    Ok(finish_3d_fortran(arr))
+    Ok(finish_3d_fortran(py, arr))
 }
 
 #[inline]
-fn finish_nd_c<'py, T: Element + Copy>(arr: &Bound<'py, PyArrayDyn<T>>) -> BufND<'py, T> {
+fn finish_nd_c<'py, T: Element + Copy + Send + Sync>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyArrayDyn<T>>,
+) -> BufND<'py, T> {
     let shape = arr.shape().to_vec();
     let ro = arr.readonly();
     if arr.is_c_contiguous() && ro.as_slice().is_ok() {
         BufND::Borrowed { arr: ro, shape }
     } else {
         BufND::Owned {
-            data: ro.as_array().iter().copied().collect(),
+            data: copy_nd_c(py, &ro),
             shape,
         }
     }
 }
 
-pub(crate) fn borrow_nd_c<'py, T: Element + Copy>(
+pub(crate) fn borrow_nd_c<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     dtype_name: &str,
 ) -> PyResult<BufND<'py, T>> {
     if let Ok(arr) = obj.cast::<PyArrayDyn<T>>() {
-        return Ok(finish_nd_c(arr));
+        return Ok(finish_nd_c(py, arr));
     }
     let conv = coerce_contiguous_dyn(py, obj, dtype_name, name)?;
     let arr = conv.cast::<PyArrayDyn<T>>()?;
-    Ok(finish_nd_c(arr))
+    Ok(finish_nd_c(py, arr))
 }
 
-pub(crate) fn borrow_nd_c_min_ndim<'py, T: Element + Copy>(
+pub(crate) fn borrow_nd_c_min_ndim<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     dtype_name: &str,
@@ -1393,7 +1918,7 @@ pub(crate) fn borrow_nd_c_min_ndim<'py, T: Element + Copy>(
     Ok(buf)
 }
 
-pub(crate) fn borrow_opt_nd_c<'py, T: Element + Copy>(
+pub(crate) fn borrow_opt_nd_c<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: Option<&Bound<'py, PyAny>>,
     name: &str,
@@ -1405,195 +1930,176 @@ pub(crate) fn borrow_opt_nd_c<'py, T: Element + Copy>(
     }
 }
 
-pub(crate) fn borrow_1d_or_2d<'py, T: Element + Copy>(
+#[inline]
+fn finish_1d_or_2d_arr1<'py, T: Element + Copy + Send + Sync>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyArray1<T>>,
+) -> (bool, usize, usize, Buf1Or2D<'py, T>) {
+    let len = arr.shape()[0];
+    let ro = arr.readonly();
+    let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf1Or2D::Borrowed1(ro)
+    } else {
+        Buf1Or2D::Owned(copy_1d_c(py, &ro))
+    };
+    (false, len, 1, buf)
+}
+
+#[inline]
+fn finish_1d_or_2d_arr2<'py, T: Element + Copy + Send + Sync>(
+    arr: &Bound<'py, PyArray2<T>>,
+) -> (bool, usize, usize, Buf1Or2D<'py, T>) {
+    let s = arr.shape();
+    let ro = arr.readonly();
+    let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf1Or2D::Borrowed2(ro)
+    } else {
+        Buf1Or2D::Owned(copy_2d_row_major(&ro, s[0], s[1]))
+    };
+    (true, s[0], s[1], buf)
+}
+
+pub(crate) fn borrow_1d_or_2d<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     dtype_name: &str,
 ) -> PyResult<(bool, usize, usize, Buf1Or2D<'py, T>)> {
     if let Ok(arr) = obj.cast::<PyArray1<T>>() {
-        let len = arr.shape()[0];
-        let ro = arr.readonly();
-        let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            Buf1Or2D::Borrowed1(ro)
-        } else {
-            Buf1Or2D::Owned(ro.as_array().iter().copied().collect())
-        };
-        return Ok((false, len, 1, buf));
+        return Ok(finish_1d_or_2d_arr1(py, arr));
     }
     if let Ok(arr) = obj.cast::<PyArray2<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            Buf1Or2D::Borrowed2(ro)
-        } else {
-            Buf1Or2D::Owned(copy_2d_row_major(&ro, s[0], s[1]))
-        };
-        return Ok((true, s[0], s[1], buf));
+        return Ok(finish_1d_or_2d_arr2(arr));
     }
     check_untyped_ndim_range(obj, 1, 2, name)?;
     let conv = coerce_contiguous_dyn(py, obj, dtype_name, name)?;
     let ndim = conv.cast::<PyUntypedArray>()?.ndim();
     match ndim {
-        1 => {
-            let arr = conv.cast::<PyArray1<T>>()?;
-            let len = arr.shape()[0];
-            let ro = arr.readonly();
-            let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Buf1Or2D::Borrowed1(ro)
-            } else {
-                Buf1Or2D::Owned(ro.as_array().iter().copied().collect())
-            };
-            Ok((false, len, 1, buf))
-        }
-        2 => {
-            let arr = conv.cast::<PyArray2<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Buf1Or2D::Borrowed2(ro)
-            } else {
-                Buf1Or2D::Owned(copy_2d_row_major(&ro, s[0], s[1]))
-            };
-            Ok((true, s[0], s[1], buf))
-        }
+        1 => Ok(finish_1d_or_2d_arr1(py, conv.cast::<PyArray1<T>>()?)),
+        2 => Ok(finish_1d_or_2d_arr2(conv.cast::<PyArray2<T>>()?)),
         _ => Err(value_err(format!(
             "{name} must be a 1D or 2D array, got {ndim}D"
         ))),
     }
 }
 
-pub(crate) fn borrow_2d_or_3d<'py, T: Element + Copy>(
+#[inline]
+fn finish_2d_or_3d_arr2<'py, T: Element + Copy + Send + Sync>(
+    arr: &Bound<'py, PyArray2<T>>,
+) -> (bool, usize, usize, usize, Buf2Or3D<'py, T>) {
+    let s = arr.shape();
+    let ro = arr.readonly();
+    let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf2Or3D::Borrowed2(ro)
+    } else {
+        Buf2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1]))
+    };
+    (false, s[0], s[1], 1, buf)
+}
+
+#[inline]
+fn finish_2d_or_3d_arr3<'py, T: Element + Copy + Send + Sync>(
+    arr: &Bound<'py, PyArray3<T>>,
+) -> (bool, usize, usize, usize, Buf2Or3D<'py, T>) {
+    let s = arr.shape();
+    let ro = arr.readonly();
+    let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf2Or3D::Borrowed3(ro)
+    } else {
+        Buf2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2]))
+    };
+    (true, s[0], s[1], s[2], buf)
+}
+
+pub(crate) fn borrow_2d_or_3d<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     dtype_name: &str,
 ) -> PyResult<(bool, usize, usize, usize, Buf2Or3D<'py, T>)> {
     if let Ok(arr) = obj.cast::<PyArray2<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            Buf2Or3D::Borrowed2(ro)
-        } else {
-            Buf2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1]))
-        };
-        return Ok((false, s[0], s[1], 1, buf));
+        return Ok(finish_2d_or_3d_arr2(arr));
     }
     if let Ok(arr) = obj.cast::<PyArray3<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            Buf2Or3D::Borrowed3(ro)
-        } else {
-            Buf2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2]))
-        };
-        return Ok((true, s[0], s[1], s[2], buf));
+        return Ok(finish_2d_or_3d_arr3(arr));
     }
     check_untyped_ndim_range(obj, 2, 3, name)?;
     let conv = coerce_contiguous_dyn(py, obj, dtype_name, name)?;
     let ndim = conv.cast::<PyUntypedArray>()?.ndim();
     match ndim {
-        2 => {
-            let arr = conv.cast::<PyArray2<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Buf2Or3D::Borrowed2(ro)
-            } else {
-                Buf2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1]))
-            };
-            Ok((false, s[0], s[1], 1, buf))
-        }
-        3 => {
-            let arr = conv.cast::<PyArray3<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Buf2Or3D::Borrowed3(ro)
-            } else {
-                Buf2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2]))
-            };
-            Ok((true, s[0], s[1], s[2], buf))
-        }
+        2 => Ok(finish_2d_or_3d_arr2(conv.cast::<PyArray2<T>>()?)),
+        3 => Ok(finish_2d_or_3d_arr3(conv.cast::<PyArray3<T>>()?)),
         _ => Err(value_err(format!(
             "{name} must be 2D (ncol, nlev) or 3D (n_outer, nlev, n_inner), got {ndim}D"
         ))),
     }
 }
 
-pub(crate) fn borrow_1_2_3d<'py, T: Element + Copy>(
+#[inline]
+fn finish_123_arr1<'py, T: Element + Copy + Send + Sync>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyArray1<T>>,
+) -> (usize, usize, usize, usize, Buf1Or2Or3D<'py, T>) {
+    let n = arr.shape()[0];
+    let ro = arr.readonly();
+    let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf1Or2Or3D::Borrowed1(ro)
+    } else {
+        Buf1Or2Or3D::Owned(copy_1d_c(py, &ro))
+    };
+    (1, 1, n, 1, buf)
+}
+
+#[inline]
+fn finish_123_arr2<'py, T: Element + Copy + Send + Sync>(
+    arr: &Bound<'py, PyArray2<T>>,
+) -> (usize, usize, usize, usize, Buf1Or2Or3D<'py, T>) {
+    let s = arr.shape();
+    let ro = arr.readonly();
+    let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf1Or2Or3D::Borrowed2(ro)
+    } else {
+        Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1]))
+    };
+    (2, s[0], s[1], 1, buf)
+}
+
+#[inline]
+fn finish_123_arr3<'py, T: Element + Copy + Send + Sync>(
+    arr: &Bound<'py, PyArray3<T>>,
+) -> (usize, usize, usize, usize, Buf1Or2Or3D<'py, T>) {
+    let s = arr.shape();
+    let ro = arr.readonly();
+    let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
+        Buf1Or2Or3D::Borrowed3(ro)
+    } else {
+        Buf1Or2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2]))
+    };
+    (3, s[0], s[1], s[2], buf)
+}
+
+pub(crate) fn borrow_1_2_3d<'py, T: Element + Copy + Send + Sync>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     dtype_name: &str,
 ) -> PyResult<(usize, usize, usize, usize, Buf1Or2Or3D<'py, T>)> {
     if let Ok(arr) = obj.cast::<PyArray1<T>>() {
-        let n = arr.shape()[0];
-        let ro = arr.readonly();
-        let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            Buf1Or2Or3D::Borrowed1(ro)
-        } else {
-            Buf1Or2Or3D::Owned(ro.as_array().iter().copied().collect())
-        };
-        return Ok((1, 1, n, 1, buf));
+        return Ok(finish_123_arr1(py, arr));
     }
     if let Ok(arr) = obj.cast::<PyArray2<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            Buf1Or2Or3D::Borrowed2(ro)
-        } else {
-            Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1]))
-        };
-        return Ok((2, s[0], s[1], 1, buf));
+        return Ok(finish_123_arr2(arr));
     }
     if let Ok(arr) = obj.cast::<PyArray3<T>>() {
-        let s = arr.shape();
-        let ro = arr.readonly();
-        let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            Buf1Or2Or3D::Borrowed3(ro)
-        } else {
-            Buf1Or2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2]))
-        };
-        return Ok((3, s[0], s[1], s[2], buf));
+        return Ok(finish_123_arr3(arr));
     }
     check_untyped_ndim_range(obj, 1, 3, name)?;
     let conv = coerce_contiguous_dyn(py, obj, dtype_name, name)?;
     let ndim = conv.cast::<PyUntypedArray>()?.ndim();
     match ndim {
-        1 => {
-            let arr = conv.cast::<PyArray1<T>>()?;
-            let n = arr.shape()[0];
-            let ro = arr.readonly();
-            let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Buf1Or2Or3D::Borrowed1(ro)
-            } else {
-                Buf1Or2Or3D::Owned(ro.as_array().iter().copied().collect())
-            };
-            Ok((1, 1, n, 1, buf))
-        }
-        2 => {
-            let arr = conv.cast::<PyArray2<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Buf1Or2Or3D::Borrowed2(ro)
-            } else {
-                Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, s[0], s[1]))
-            };
-            Ok((2, s[0], s[1], 1, buf))
-        }
-        3 => {
-            let arr = conv.cast::<PyArray3<T>>()?;
-            let s = arr.shape();
-            let ro = arr.readonly();
-            let buf = if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-                Buf1Or2Or3D::Borrowed3(ro)
-            } else {
-                Buf1Or2Or3D::Owned(copy_3d_row_major(&ro, s[0], s[1], s[2]))
-            };
-            Ok((3, s[0], s[1], s[2], buf))
-        }
+        1 => Ok(finish_123_arr1(py, conv.cast::<PyArray1<T>>()?)),
+        2 => Ok(finish_123_arr2(conv.cast::<PyArray2<T>>()?)),
+        3 => Ok(finish_123_arr3(conv.cast::<PyArray3<T>>()?)),
         _ => Err(value_err(format!(
             "{name} must be 1D, 2D, or 3D, got {ndim}D"
         ))),
@@ -1687,6 +2193,49 @@ pub(crate) fn borrow_float_nd_c<'py>(
 // Specialized Mask & Integer Index Borrows
 // ============================================================================
 
+#[inline]
+fn finish_bool_mask_1d<'py>(
+    py: Python<'py>,
+    arr: &Bound<'py, PyArray1<bool>>,
+    expected_len: usize,
+    msg: &str,
+) -> PyResult<BufBoolMask<'py>> {
+    if arr.len() != expected_len {
+        return Err(PyValueError::new_err(format!(
+            "{msg} {expected_len}, got {}",
+            arr.len()
+        )));
+    }
+    let ro = arr.readonly();
+    if arr.is_c_contiguous() && ro.as_slice().is_ok() {
+        Ok(BufBoolMask::Borrowed1(ro))
+    } else {
+        Ok(BufBoolMask::Owned(copy_1d_c(py, &ro)))
+    }
+}
+
+#[inline]
+fn finish_bool_mask_2d<'py>(
+    arr: &Bound<'py, PyArray2<bool>>,
+    nfields: usize,
+    nsrc: usize,
+    name: &str,
+) -> PyResult<BufBoolMask<'py>> {
+    let s = arr.shape();
+    if s[0] != nfields || s[1] != nsrc {
+        return Err(PyValueError::new_err(format!(
+            "2D {name} must have shape ({nfields}, {nsrc}), got ({}, {})",
+            s[0], s[1]
+        )));
+    }
+    let ro = arr.readonly();
+    if arr.is_c_contiguous() && ro.as_slice().is_ok() {
+        Ok(BufBoolMask::Borrowed2(ro))
+    } else {
+        Ok(BufBoolMask::Owned(copy_2d_row_major(&ro, nfields, nsrc)))
+    }
+}
+
 #[inline(never)]
 pub(crate) fn borrow_optional_bool_mask_1d<'py>(
     py: Python<'py>,
@@ -1697,7 +2246,11 @@ pub(crate) fn borrow_optional_bool_mask_1d<'py>(
     let Some(val) = obj.filter(|v| !v.is_none()) else {
         return Ok(None);
     };
+    let msg = format!("{name} must have length");
     if let Ok(arr) = val.cast::<PyArray1<bool>>() {
+        return Ok(Some(finish_bool_mask_1d(py, arr, expected_len, &msg)?));
+    }
+    if let Ok(arr) = val.cast::<PyArrayDyn<bool>>() {
         if arr.len() != expected_len {
             return Err(PyValueError::new_err(format!(
                 "{name} must have length {expected_len}, got {}",
@@ -1705,30 +2258,12 @@ pub(crate) fn borrow_optional_bool_mask_1d<'py>(
             )));
         }
         let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(Some(BufBoolMask::Borrowed1(ro)));
-        }
-        return Ok(Some(BufBoolMask::Owned(
-            ro.as_array().iter().copied().collect(),
-        )));
+        return Ok(Some(BufBoolMask::Owned(copy_nd_c(py, &ro))));
     }
     let coerced = coerce_contiguous(py, val, "bool", false)?;
     let flat = coerced.call_method1("reshape", (-1_i32,))?;
     let arr = flat.cast::<PyArray1<bool>>()?;
-    if arr.len() != expected_len {
-        return Err(PyValueError::new_err(format!(
-            "{name} must have length {expected_len}, got {}",
-            arr.len()
-        )));
-    }
-    let ro = arr.readonly();
-    if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-        Ok(Some(BufBoolMask::Borrowed1(ro)))
-    } else {
-        Ok(Some(BufBoolMask::Owned(
-            ro.as_array().iter().copied().collect(),
-        )))
-    }
+    Ok(Some(finish_bool_mask_1d(py, arr, expected_len, &msg)?))
 }
 
 #[inline(never)]
@@ -1742,76 +2277,31 @@ pub(crate) fn borrow_optional_bool_mask_batch<'py>(
     let Some(val) = obj.filter(|v| !v.is_none()) else {
         return Ok(None);
     };
+    let msg_1d = format!("1D {name} must have length");
     if let Ok(arr) = val.cast::<PyArray1<bool>>() {
-        if arr.len() != nsrc {
-            return Err(PyValueError::new_err(format!(
-                "1D {name} must have length {nsrc}, got {}",
-                arr.len()
-            )));
-        }
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(Some(BufBoolMask::Borrowed1(ro)));
-        }
-        return Ok(Some(BufBoolMask::Owned(
-            ro.as_array().iter().copied().collect(),
-        )));
+        return Ok(Some(finish_bool_mask_1d(py, arr, nsrc, &msg_1d)?));
     }
     if let Ok(arr) = val.cast::<PyArray2<bool>>() {
-        let s = arr.shape();
-        if s[0] != nfields || s[1] != nsrc {
-            return Err(PyValueError::new_err(format!(
-                "2D {name} must have shape ({nfields}, {nsrc}), got ({}, {})",
-                s[0], s[1]
-            )));
-        }
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            return Ok(Some(BufBoolMask::Borrowed2(ro)));
-        }
-        return Ok(Some(BufBoolMask::Owned(copy_2d_row_major(
-            &ro, nfields, nsrc,
-        ))));
+        return Ok(Some(finish_bool_mask_2d(arr, nfields, nsrc, name)?));
     }
     let coerced = coerce_contiguous(py, val, "bool", false)?;
     let ndim = coerced.cast::<PyUntypedArray>()?.ndim();
-    if ndim == 1 {
-        let arr = coerced.cast::<PyArray1<bool>>()?;
-        if arr.len() != nsrc {
-            return Err(PyValueError::new_err(format!(
-                "1D {name} must have length {nsrc}, got {}",
-                arr.len()
-            )));
-        }
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            Ok(Some(BufBoolMask::Borrowed1(ro)))
-        } else {
-            Ok(Some(BufBoolMask::Owned(
-                ro.as_array().iter().copied().collect(),
-            )))
-        }
-    } else if ndim == 2 {
-        let arr = coerced.cast::<PyArray2<bool>>()?;
-        let s = arr.shape();
-        if s[0] != nfields || s[1] != nsrc {
-            return Err(PyValueError::new_err(format!(
-                "2D {name} must have shape ({nfields}, {nsrc}), got ({}, {})",
-                s[0], s[1]
-            )));
-        }
-        let ro = arr.readonly();
-        if arr.is_c_contiguous() && ro.as_slice().is_ok() {
-            Ok(Some(BufBoolMask::Borrowed2(ro)))
-        } else {
-            Ok(Some(BufBoolMask::Owned(copy_2d_row_major(
-                &ro, nfields, nsrc,
-            ))))
-        }
-    } else {
-        Err(PyValueError::new_err(format!(
+    match ndim {
+        1 => Ok(Some(finish_bool_mask_1d(
+            py,
+            coerced.cast::<PyArray1<bool>>()?,
+            nsrc,
+            &msg_1d,
+        )?)),
+        2 => Ok(Some(finish_bool_mask_2d(
+            coerced.cast::<PyArray2<bool>>()?,
+            nfields,
+            nsrc,
+            name,
+        )?)),
+        _ => Err(PyValueError::new_err(format!(
             "{name} must be 1D or 2D, got {ndim}D"
-        )))
+        ))),
     }
 }
 
@@ -2288,4 +2778,150 @@ pub(crate) fn mem_est_to_pydict<'py>(
     d.set_item("nlev", est.nlev)?;
     d.set_item("chunk_levels", est.chunk_levels)?;
     Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numpy::ndarray::{ArrayD, IxDyn, Slice};
+
+    fn assert_nd_parity<T: Copy + PartialEq + std::fmt::Debug + Send + Sync>(
+        view: ArrayViewD<'_, T>,
+    ) {
+        let expected: Vec<T> = view.iter().copied().collect();
+        let got_seq = copy_nd_c_view(view.clone(), false);
+        let got_par = copy_nd_c_view(view, true);
+        assert_eq!(got_seq, expected, "seq parity mismatch");
+        assert_eq!(got_par, expected, "par parity mismatch");
+    }
+
+    #[test]
+    fn copy_nd_handles_empty_0d_1d_and_negative_strides() {
+        let empty = ArrayD::<f32>::zeros(IxDyn(&[3, 0, 4]));
+        assert_eq!(copy_nd_c_view(empty.view(), false), Vec::<f32>::new());
+        assert_eq!(copy_nd_c_view(empty.view(), true), Vec::<f32>::new());
+
+        let scalar = ArrayD::from_elem(IxDyn(&[]), 42.5_f64);
+        assert_nd_parity(scalar.view());
+
+        let v1: Vec<f64> = (0..70_000).map(|i| i as f64 * 0.25).collect();
+        let a1 = ArrayD::from_shape_vec(IxDyn(&[70_000]), v1).unwrap();
+        let rev = a1.slice(numpy::ndarray::s![..;-1]).into_dyn();
+        assert_nd_parity(rev);
+        let strided = a1.slice(numpy::ndarray::s![..;3]).into_dyn();
+        assert_nd_parity(strided);
+    }
+
+    #[test]
+    fn copy_nd_handles_broadcast_and_2d_3d_transposes() {
+        let base_1d = ArrayD::from_shape_vec(
+            IxDyn(&[1, 1, 137]),
+            (0..137).map(|i| i as f32 * 1.5).collect(),
+        )
+        .unwrap();
+        let bcast = base_1d.broadcast(IxDyn(&[40, 50, 137])).unwrap();
+        assert_nd_parity(bcast);
+
+        // 2D Fortran/transposed above PAR_COPY_THRESHOLD (non-multiple of COPY_TILE=32)
+        let (r, c) = (257usize, 301usize);
+        let a2 =
+            ArrayD::from_shape_vec(IxDyn(&[r, c]), (0..r * c).map(|i| i as f32).collect()).unwrap();
+        assert_nd_parity(a2.view().reversed_axes());
+
+        // 3D (nlev, nlat, nlon) <-> (nlat, nlon, nlev) above PAR_COPY_THRESHOLD
+        let (nlev, nlat, nlon) = (37usize, 43usize, 47usize);
+        let a3 = ArrayD::from_shape_vec(
+            IxDyn(&[nlev, nlat, nlon]),
+            (0..nlev * nlat * nlon).map(|i| i as f64).collect(),
+        )
+        .unwrap();
+        // s1 == 1 case: (nlat, nlon, nlev)
+        assert_nd_parity(a3.view().permuted_axes(IxDyn(&[1, 2, 0])));
+        // s0 == 1 case: (nlev, nlon, nlat)
+        assert_nd_parity(a3.view().permuted_axes(IxDyn(&[0, 2, 1])));
+        // Negative + strided 3D
+        let s3 = a3.slice_each_axis(|ax| match ax.axis.index() {
+            0 => Slice::new(0, None, -1),
+            1 => Slice::new(0, None, 2),
+            _ => Slice::new(0, None, -2),
+        });
+        assert_nd_parity(s3);
+    }
+
+    #[test]
+    fn copy_nd_handles_4d_5d_and_bool_masks() {
+        let a4 = ArrayD::from_shape_vec(
+            IxDyn(&[4, 17, 19, 53]),
+            (0..4 * 17 * 19 * 53).map(|i| (i % 7) == 0).collect(),
+        )
+        .unwrap();
+        assert_nd_parity(a4.view().permuted_axes(IxDyn(&[0, 2, 3, 1])));
+
+        let a5 = ArrayD::from_shape_vec(
+            IxDyn(&[3, 5, 7, 11, 13]),
+            (0..3 * 5 * 7 * 11 * 13).map(|i| i as f32).collect(),
+        )
+        .unwrap();
+        assert_nd_parity(a5.view().permuted_axes(IxDyn(&[4, 2, 0, 3, 1])));
+    }
+
+    #[test]
+    fn copy_nd_handles_unaligned_0d_2d_3d_4d() {
+        use numpy::ndarray::ShapeBuilder;
+
+        // Allocate an unaligned byte buffer (+1 byte offset) and construct f64 views
+        let total_4d = 4 * 17 * 19 * 53;
+        let max_elems = total_4d.max(300 * 260);
+        let max_bytes = max_elems * 8 + 8;
+        let mut raw = vec![0u8; max_bytes];
+        let base_ptr = unsafe { raw.as_mut_ptr().add(1) };
+        assert_ne!((base_ptr as usize) % std::mem::align_of::<f64>(), 0);
+
+        for idx in 0..max_elems {
+            let val = (idx as f64) * 0.125 + 1.0;
+            unsafe {
+                std::ptr::write_unaligned(base_ptr.cast::<f64>().add(idx), val);
+            }
+        }
+
+        unsafe {
+            // 0D unaligned
+            let v0 = ArrayViewD::from_shape_ptr(IxDyn(&[]), base_ptr.cast::<f64>());
+            assert_eq!(copy_nd_c_width_erased(v0, false), vec![1.0_f64]);
+
+            // 2D unaligned Fortran-strided
+            let (r, c) = (300, 260);
+            let v2 = ArrayViewD::from_shape_ptr(IxDyn(&[r, c]).f(), base_ptr.cast::<f64>());
+            let expected2: Vec<f64> = (0..r)
+                .flat_map(|ri| (0..c).map(move |ci| (ci * r + ri) as f64 * 0.125 + 1.0))
+                .collect();
+            assert_eq!(copy_nd_c_width_erased(v2.clone(), false), expected2);
+            assert_eq!(copy_nd_c_width_erased(v2, true), expected2);
+
+            // 3D unaligned transposed
+            let (d0, d1, d2) = (35, 41, 49);
+            let v3 = ArrayViewD::from_shape_ptr(
+                IxDyn(&[d0, d1, d2]).strides(IxDyn(&[d1, 1, d0 * d1])),
+                base_ptr.cast::<f64>(),
+            );
+            let expected3: Vec<f64> = (0..d0)
+                .flat_map(|i| {
+                    (0..d1).flat_map(move |j| {
+                        (0..d2).map(move |k| ((k * d0 * d1 + i * d1 + j) as f64) * 0.125 + 1.0)
+                    })
+                })
+                .collect();
+            assert_eq!(copy_nd_c_width_erased(v3.clone(), false), expected3);
+            assert_eq!(copy_nd_c_width_erased(v3, true), expected3);
+
+            // 4D unaligned strided
+            let v4 = ArrayViewD::from_shape_ptr(
+                IxDyn(&[4, 17, 19, 53]).strides(IxDyn(&[17 * 19 * 53, 19 * 53, 53, 1])),
+                base_ptr.cast::<f64>(),
+            );
+            let expected4: Vec<f64> = (0..total_4d).map(|i| (i as f64) * 0.125 + 1.0).collect();
+            assert_eq!(copy_nd_c_width_erased(v4.clone(), false), expected4);
+            assert_eq!(copy_nd_c_width_erased(v4, true), expected4);
+        }
+    }
 }
