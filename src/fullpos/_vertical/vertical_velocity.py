@@ -256,6 +256,37 @@ def _compute_divergence_from_uv_da(
     return nabla_divergence(u_da, v_da, grid=grid_obj, axis=axis_arg, keep_attrs=keep_attrs)
 
 
+def _resolve_lnps_gradient(
+    ps_field: Any,
+    *,
+    grid_obj,
+    v_axis: int,
+    h_axes: tuple[int, ...],
+    other_shape: tuple[int, ...],
+    work_dtype: np.dtype[Any],
+    grad_lnps_cached: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Horizontal gradient ``(d ln ps / dx, d ln ps / dy)`` in ``work_dtype``."""
+    if grad_lnps_cached is not None:
+        gx, gy = grad_lnps_cached
+        if gx.dtype != work_dtype or gy.dtype != work_dtype:
+            gx = np.asarray(gx, dtype=work_dtype)
+            gy = np.asarray(gy, dtype=work_dtype)
+        return gx, gy
+    horiz_shape = _grid_horiz_shape(grid_obj)
+    ps_arr = np.asarray(ps_field, dtype=np.float64)
+    if ps_arr.ndim == 0 or float(np.nanmax(ps_arr) - np.nanmin(ps_arr)) == 0.0:
+        zeros = np.zeros(ps_arr.shape if ps_arr.ndim > 0 else horiz_shape, dtype=work_dtype)
+        return zeros, zeros
+    if ps_arr.shape == other_shape:
+        ps_h_axes = tuple(ax if ax < v_axis else ax - 1 for ax in h_axes)
+    else:
+        ps_h_axes = _find_horiz_axes(ps_arr.shape, ps_arr.ndim, horiz_shape)
+    axis_arg: int | tuple[int, ...] = ps_h_axes[0] if len(ps_h_axes) == 1 else ps_h_axes
+    gx_64, gy_64 = nabla_gradient(np.log(ps_arr), grid=grid_obj, axis=axis_arg)
+    return np.asarray(gx_64, dtype=work_dtype), np.asarray(gy_64, dtype=work_dtype)
+
+
 def _compute_u_grad_lnps(
     u_arr: np.ndarray,
     v_arr: np.ndarray,
@@ -266,31 +297,20 @@ def _compute_u_grad_lnps(
     h_axes: tuple[int, ...],
     grad_lnps_cached: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
-    horiz_shape = _grid_horiz_shape(grid_obj)
     hndim = len(h_axes)
     u_view = np.asarray(u_arr)
     v_view = np.asarray(v_arr)
     work_dtype = _resolve_vvel_work_dtype(u_view, v_view)
     other_shape = u_view.shape[:v_axis] + u_view.shape[v_axis + 1 :]
-    if grad_lnps_cached is None:
-        ps_arr = np.asarray(ps_field, dtype=np.float64)
-        if ps_arr.ndim == 0 or float(np.nanmax(ps_arr) - np.nanmin(ps_arr)) == 0.0:
-            zeros = np.zeros(ps_arr.shape if ps_arr.ndim > 0 else horiz_shape, dtype=work_dtype)
-            gx, gy = zeros, zeros
-        else:
-            if ps_arr.shape == other_shape:
-                ps_h_axes = tuple(ax if ax < v_axis else ax - 1 for ax in h_axes)
-            else:
-                ps_h_axes = _find_horiz_axes(ps_arr.shape, ps_arr.ndim, horiz_shape)
-            axis_arg: int | tuple[int, ...] = ps_h_axes[0] if len(ps_h_axes) == 1 else ps_h_axes
-            gx_64, gy_64 = nabla_gradient(np.log(ps_arr), grid=grid_obj, axis=axis_arg)
-            gx = np.asarray(gx_64, dtype=work_dtype)
-            gy = np.asarray(gy_64, dtype=work_dtype)
-    else:
-        gx, gy = grad_lnps_cached
-        if gx.dtype != work_dtype or gy.dtype != work_dtype:
-            gx = np.asarray(gx, dtype=work_dtype)
-            gy = np.asarray(gy, dtype=work_dtype)
+    gx, gy = _resolve_lnps_gradient(
+        ps_field,
+        grid_obj=grid_obj,
+        v_axis=v_axis,
+        h_axes=h_axes,
+        other_shape=other_shape,
+        work_dtype=work_dtype,
+        grad_lnps_cached=grad_lnps_cached,
+    )
 
     if gx.ndim == u_view.ndim - 1:
         gx_b = np.expand_dims(gx, axis=v_axis)
@@ -319,6 +339,61 @@ def _compute_u_grad_lnps(
     else:
         u_grad += np.multiply(v_view, gy_b)
     return u_grad, (gx, gy)
+
+
+def _grad_lnps_columns(
+    ps_field: Any,
+    *,
+    grid_obj,
+    v_axis: int,
+    h_axes: tuple[int, ...],
+    shape: tuple[int, ...],
+    work_dtype: np.dtype[Any],
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(d ln ps / dx, d ln ps / dy)`` as flat ``float64`` per-column vectors.
+
+    Columns follow the non-vertical dimensions of ``shape`` (outer then inner), the same
+    order as the flattened surface pressure, so the native kernel can fuse ``u * gx + v * gy``
+    without a 3-D ``u_grad_lnps`` array.
+    """
+    other_shape = shape[:v_axis] + shape[v_axis + 1 :]
+    gx, gy = _resolve_lnps_gradient(
+        ps_field,
+        grid_obj=grid_obj,
+        v_axis=v_axis,
+        h_axes=h_axes,
+        other_shape=other_shape,
+        work_dtype=work_dtype,
+    )
+    out: list[np.ndarray] = []
+    for g in (gx, gy):
+        if g.shape != other_shape:
+            if g.ndim == len(h_axes):
+                bshape = [1] * len(other_shape)
+                for i, ax in enumerate(h_axes):
+                    bshape[ax if ax < v_axis else ax - 1] = g.shape[i]
+                g = g.reshape(bshape)
+            g = np.broadcast_to(g, other_shape)
+        out.append(np.ascontiguousarray(g, dtype=np.float64).reshape(-1))
+    return out[0], out[1]
+
+
+def _da_columns(field: Any, ref_da: Any, vdim: str) -> np.ndarray | None:
+    """Flatten a DataArray lying on the non-vertical dims of ``ref_da`` to ``float64`` columns.
+
+    Returns ``None`` when ``field`` is not defined on a subset of those dimensions with matching
+    sizes (the caller then keeps the unfused path).
+    """
+    other_dims = tuple(d for d in ref_da.dims if d != vdim)
+    if not set(field.dims) <= set(other_dims):
+        return None
+    if any(int(field.sizes[d]) != int(ref_da.sizes[d]) for d in field.dims):
+        return None
+    ordered = field.transpose(*[d for d in other_dims if d in field.dims])
+    shape = tuple(int(ref_da.sizes[d]) if d in field.dims else 1 for d in other_dims)
+    full = tuple(int(ref_da.sizes[d]) for d in other_dims)
+    vals = np.broadcast_to(np.asarray(ordered.values).reshape(shape), full)
+    return np.ascontiguousarray(vals, dtype=np.float64).reshape(-1)
 
 
 def _single_pass_stream_supported(
@@ -570,6 +645,7 @@ def _vertical_velocity_impl(
         else:
             div_da = ref_da
 
+        fused_da: tuple[Any, Any, Any, Any] | None = None
         # Auto-compute u.grad(ln ps) in eager hybrid mode if (u, v) were supplied and u_grad_lnps is None
         if not can_stream and coord_mode == "hybrid" and u_grad_lnps is None and u is not None and v is not None:
             assert ps is not None
@@ -589,7 +665,10 @@ def _vertical_velocity_impl(
             if ug_dtype == np.float32:
                 gx_da = gx_da.astype(np.float32, copy=False)
                 gy_da = gy_da.astype(np.float32, copy=False)
-            u_grad_lnps = u * gx_da + v * gy_da
+            if all(_da_columns(g, div_da, vdim) is not None for g in (gx_da, gy_da)):
+                fused_da = (u, v, gx_da, gy_da)
+            else:
+                u_grad_lnps = u * gx_da + v * gy_da
 
         ug_da = _align_matching_da(u_grad_lnps, div_da, vdim, "u_grad_lnps", xr_mod) if u_grad_lnps is not None else None
         dt_da = _normalize_da_surface_field(dlnps_dt, div_da, vdim, "dlnps_dt", xr_mod) if dlnps_dt is not None else None
@@ -712,6 +791,23 @@ def _vertical_velocity_impl(
             div_3d, outer_s, inner_s = _view_da_strided_3d(sub_div, vdim, out_dtype)
             ncol = _prod(outer_s) * _prod(inner_s)
             ug_3d = _view_da_strided_3d(_slice_aligned(ug_da, sel), vdim, out_dtype)[0] if ug_da is not None else None
+            fused_kw: dict[str, Any] = {}
+            if fused_da is not None:
+                f_u, f_v, f_gx, f_gy = fused_da
+                f_u = _align_matching_da(f_u, div_da, vdim, "u", xr_mod)
+                f_v = _align_matching_da(f_v, div_da, vdim, "v", xr_mod)
+                sel_h = {d: i for d, i in sel.items() if d in f_gx.dims}
+                gx_sub = f_gx.isel(sel_h) if sel_h else f_gx
+                gy_sub = f_gy.isel(sel_h) if sel_h else f_gy
+                gx_cols = _da_columns(gx_sub, sub_div, vdim)
+                gy_cols = _da_columns(gy_sub, sub_div, vdim)
+                assert gx_cols is not None and gy_cols is not None
+                fused_kw = {
+                    "u": _view_da_strided_3d(_slice_aligned(f_u, sel), vdim, out_dtype)[0],
+                    "v": _view_da_strided_3d(_slice_aligned(f_v, sel), vdim, out_dtype)[0],
+                    "grad_lnps_x": gx_cols,
+                    "grad_lnps_y": gy_cols,
+                }
             t_3d = _view_da_strided_3d(_slice_aligned(t_da, sel), vdim, out_dtype)[0] if t_da is not None else None
             q_3d = _view_da_strided_3d(_slice_aligned(q_da, sel), vdim, out_dtype)[0] if q_da is not None else None
             dt_sel = _slice_aligned(dt_da, sel)
@@ -732,6 +828,7 @@ def _vertical_velocity_impl(
             res = fn(
                 div_3d,
                 u_grad_lnps=ug_3d,
+                **fused_kw,
                 dlnps_dt=dt_flat,
                 temperature=t_3d,
                 specific_humidity=q_3d,
@@ -847,6 +944,7 @@ def _vertical_velocity_impl(
         if streamed is not None:
             return streamed
 
+    fused_src: tuple[np.ndarray, np.ndarray, int, tuple[int, ...]] | None = None
     if div is None:
         assert grid_obj is not None
         h_axes = _find_horiz_axes(u_arr.shape, norm_axis, _grid_horiz_shape(grid_obj))
@@ -854,21 +952,21 @@ def _vertical_velocity_impl(
             u_arr, v_arr, grid_obj=grid_obj, h_axes=h_axes, ntrunc=ntrunc
         )
         if u_grad_lnps is None and hybrid_coefficients is not None and surface_pressure is not None:
-            u_grad_lnps, _ = _compute_u_grad_lnps(
-                u_arr, v_arr, surface_pressure, grid_obj=grid_obj, v_axis=norm_axis, h_axes=h_axes
-            )
+            fused_src = (u_arr, v_arr, norm_axis, h_axes)
     else:
         if u_grad_lnps is None and u is not None and v is not None and grid_obj is not None and hybrid_coefficients is not None and surface_pressure is not None:
             u_arr = np.asarray(u)
             v_arr = np.asarray(v)
             norm_v = axis + u_arr.ndim if axis < 0 else axis
             h_axes = _find_horiz_axes(u_arr.shape, norm_v, _grid_horiz_shape(grid_obj))
-            u_grad_lnps, _ = _compute_u_grad_lnps(
-                u_arr, v_arr, surface_pressure, grid_obj=grid_obj, v_axis=norm_v, h_axes=h_axes
-            )
+            fused_src = (u_arr, v_arr, norm_v, h_axes)
 
     work_dtype = _resolve_vvel_work_dtype(
-        div_arr, u_grad_lnps, temperature, specific_humidity
+        div_arr,
+        *(() if fused_src is None else (fused_src[0], fused_src[1])),
+        u_grad_lnps,
+        temperature,
+        specific_humidity,
     )
     div_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(div_arr, axis, work_dtype)
     nlev = div_3d.shape[1]
@@ -884,6 +982,25 @@ def _vertical_velocity_impl(
         return _view_nd_strided_3d(a, norm_axis, work_dtype)[0]
 
     ug_3d = _align_matching(u_grad_lnps, "u_grad_lnps")
+    fused_kw = {}
+    if fused_src is not None:
+        f_u, f_v, f_axis, f_haxes = fused_src
+        if f_u.shape != div_arr.shape or f_v.shape != div_arr.shape:
+            raise ValueError(f"u/v shape {f_u.shape} must match div shape {div_arr.shape}")
+        gx_cols, gy_cols = _grad_lnps_columns(
+            surface_pressure,
+            grid_obj=grid_obj,
+            v_axis=f_axis,
+            h_axes=f_haxes,
+            shape=f_u.shape,
+            work_dtype=work_dtype,
+        )
+        fused_kw = {
+            "u": _view_nd_strided_3d(f_u, norm_axis, work_dtype)[0],
+            "v": _view_nd_strided_3d(f_v, norm_axis, work_dtype)[0],
+            "grad_lnps_x": gx_cols,
+            "grad_lnps_y": gy_cols,
+        }
     t_3d = _align_matching(temperature, "temperature")
     q_3d = _align_matching(specific_humidity, "specific_humidity")
     dt_flat = _flatten_surface_dlnps_dt(dlnps_dt, other_shape, ncol)
@@ -903,6 +1020,7 @@ def _vertical_velocity_impl(
     out = _native_col_fn("vertical_velocity_continuity")(
         div_3d,
         u_grad_lnps=ug_3d,
+        **fused_kw,
         dlnps_dt=dt_flat,
         temperature=t_3d,
         specific_humidity=q_3d,

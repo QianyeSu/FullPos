@@ -15,8 +15,8 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::column_cumsum::{
-    column_cumsum_strided_core, ColumnCumsumConfig, CumsumDirection, HybridGeom, LevelLocation,
-    Pressure1DGeom, StreamingColumnCumsumState, VerticalCoordErased,
+    column_cumsum_strided_core, step_cumsum_state, ColumnCumsumConfig, CumsumDirection, HybridGeom,
+    LevelLocation, Pressure1DGeom, StreamingColumnCumsumState, VerticalCoordErased,
 };
 use crate::column_integral::{BoundSpec, VerticalCoord, ZeroAllocFloat};
 use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
@@ -99,6 +99,75 @@ pub fn vertical_velocity_strided<T: ZeroAllocFloat, P: FullposFloat>(
         FloatSlice::from_slice(div),
         TypeId::of::<T>() == TypeId::of::<f32>(),
         u_grad_lnps.map(FloatSlice::from_slice),
+        None,
+        dlnps_dt,
+        temperature.map(FloatSlice::from_slice),
+        specific_humidity.map(FloatSlice::from_slice),
+        n_outer,
+        nlev,
+        n_inner,
+        VerticalCoordErased::from_coord(coord),
+        config,
+        custom,
+    )
+    .map(FloatOutBuf::into_vec)
+}
+
+/// Horizontal-wind projection `u . grad(ln ps)` evaluated inside the kernel as
+/// `u * grad_lnps_x + v * grad_lnps_y`, so no 3-D `u_grad_lnps` array is materialised.
+///
+/// `grad_lnps_x` / `grad_lnps_y` hold one value per column (`n_outer * n_inner`, the same
+/// ordering as the surface pressure).
+#[derive(Debug, Clone, Copy)]
+pub struct FusedUGradLnps<'a, T> {
+    /// Zonal wind with the same layout as `div`.
+    pub u: &'a [T],
+    /// Meridional wind with the same layout as `div`.
+    pub v: &'a [T],
+    /// Zonal derivative of `ln ps` per column.
+    pub grad_lnps_x: &'a [f64],
+    /// Meridional derivative of `ln ps` per column.
+    pub grad_lnps_y: &'a [f64],
+}
+
+#[derive(Clone, Copy)]
+struct FusedUGradErased<'a> {
+    u: FloatSlice<'a>,
+    v: FloatSlice<'a>,
+    gx: &'a [f64],
+    gy: &'a [f64],
+}
+
+/// Hybrid-coordinate continuity vertical velocity with `u . grad(ln ps)` fused into the kernel.
+///
+/// Equivalent to [`vertical_velocity_strided`] with a precomputed `u_grad_lnps`, without the
+/// intermediate 3-D array. Only hybrid/sigma coordinates are supported.
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn vertical_velocity_strided_fused<T: ZeroAllocFloat, P: FullposFloat>(
+    div: &[T],
+    fused: FusedUGradLnps<'_, T>,
+    dlnps_dt: Option<&[f64]>,
+    temperature: Option<&[T]>,
+    specific_humidity: Option<&[T]>,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    coord: VerticalCoord<'_, P>,
+    config: VerticalVelocityConfig,
+    constants: &ThermodynamicConstants,
+) -> Result<Vec<T>> {
+    constants.validate()?;
+    let custom = constants.into_effective_custom()?;
+    vertical_velocity_strided_core(
+        FloatSlice::from_slice(div),
+        TypeId::of::<T>() == TypeId::of::<f32>(),
+        None,
+        Some(FusedUGradErased {
+            u: FloatSlice::from_slice(fused.u),
+            v: FloatSlice::from_slice(fused.v),
+            gx: fused.grad_lnps_x,
+            gy: fused.grad_lnps_y,
+        }),
         dlnps_dt,
         temperature.map(FloatSlice::from_slice),
         specific_humidity.map(FloatSlice::from_slice),
@@ -120,11 +189,67 @@ fn out_set_f64(out: &mut FloatOutSlice<'_>, idx: usize, val: f64) {
     }
 }
 
+/// Per-tile scratch for the fused hybrid continuity kernel: `(nlev + 1) x tile_w` half-level
+/// cumulative sums plus the running per-column state of `column_cumsum`.
+struct VvelTileScratch {
+    s_tile: Vec<f64>,
+    s_col: Vec<f64>,
+    sum: Vec<f64>,
+    flags: Vec<u8>,
+}
+
+impl VvelTileScratch {
+    fn new(nlev: usize, tile_w: usize) -> Self {
+        Self {
+            s_tile: vec![0.0; (nlev + 1) * tile_w],
+            s_col: vec![0.0; nlev + 1],
+            sum: vec![0.0; tile_w],
+            flags: vec![0; tile_w],
+        }
+    }
+}
+
+#[inline(always)]
+fn chunk_len(out: &FloatOutSlice<'_>) -> usize {
+    match out {
+        FloatOutSlice::F32(s) => s.len(),
+        FloatOutSlice::F64(s) => s.len(),
+    }
+}
+
+/// Copy a compact `[level][tile col]` tile into rows `row0 + k` of a `[level][n_inner]` plane.
+fn scatter_tile_rows(
+    out: &mut FloatOutBuf,
+    tile: &FloatOutBuf,
+    row0: usize,
+    rows: usize,
+    n_inner: usize,
+    col_start: usize,
+    tile_cols: usize,
+) {
+    match (out, tile) {
+        (FloatOutBuf::F32(dst), FloatOutBuf::F32(src)) => {
+            for k in 0..rows {
+                let d = (row0 + k) * n_inner + col_start;
+                dst[d..d + tile_cols].copy_from_slice(&src[k * tile_cols..(k + 1) * tile_cols]);
+            }
+        }
+        (FloatOutBuf::F64(dst), FloatOutBuf::F64(src)) => {
+            for k in 0..rows {
+                let d = (row0 + k) * n_inner + col_start;
+                dst[d..d + tile_cols].copy_from_slice(&src[k * tile_cols..(k + 1) * tile_cols]);
+            }
+        }
+        _ => unreachable!("mismatched FloatOutBuf variants"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn vertical_velocity_strided_core(
     div: FloatSlice<'_>,
     is_f32_out: bool,
     u_grad_lnps: Option<FloatSlice<'_>>,
+    fused: Option<FusedUGradErased<'_>>,
     dlnps_dt: Option<&[f64]>,
     temperature: Option<FloatSlice<'_>>,
     specific_humidity: Option<FloatSlice<'_>>,
@@ -158,6 +283,32 @@ fn vertical_velocity_strided_core(
                 expected: format!("u_grad_lnps len {total}"),
                 actual: ug.len().to_string(),
             });
+        }
+    }
+    if let Some(f) = fused {
+        if u_grad_lnps.is_some() {
+            return Err(FullposError::InvalidArgument(
+                "vertical_velocity: u_grad_lnps and fused (u, v, grad_lnps) are mutually exclusive"
+                    .to_string(),
+            ));
+        }
+        if !matches!(coord, VerticalCoordErased::Hybrid { .. }) {
+            return Err(FullposError::InvalidArgument(
+                "vertical_velocity: fused u . grad(ln ps) requires hybrid coordinates".to_string(),
+            ));
+        }
+        for (label, len, expected) in [
+            ("u", f.u.len(), total),
+            ("v", f.v.len(), total),
+            ("grad_lnps_x", f.gx.len(), ncol),
+            ("grad_lnps_y", f.gy.len(), ncol),
+        ] {
+            if len != expected {
+                return Err(FullposError::DimensionMismatch {
+                    expected: format!("{label} len {expected}"),
+                    actual: len.to_string(),
+                });
+            }
         }
     }
     if let Some(dt) = dlnps_dt {
@@ -229,66 +380,9 @@ fn vertical_velocity_strided_core(
                         .to_string(),
                 ));
             }
-            // Build effective continuity integrand:
-            // I_k = div_k + (db_k / dp_k) * ps * (u_grad_lnps_k)
-            let eff_div: Vec<f64> = if let Some(ug) = u_grad_lnps {
-                let mut buf = vec![0.0_f64; total];
-                if n_inner == 1 {
-                    for j in 0..ncol {
-                        let ps_j = ps[j];
-                        for k in 0..nlev {
-                            let idx = j * nlev + k;
-                            let dp_k = hyb.da[k] + hyb.db[k] * ps_j;
-                            let db_k = hyb.db[k];
-                            let d = div.get_f64(idx);
-                            let u_g = ug.get_f64(idx);
-                            buf[idx] = d + (db_k / dp_k) * ps_j * u_g;
-                        }
-                    }
-                } else {
-                    for o in 0..n_outer {
-                        for k in 0..nlev {
-                            let da_k = hyb.da[k];
-                            let db_k = hyb.db[k];
-                            for lj in 0..n_inner {
-                                let j = o * n_inner + lj;
-                                let ps_j = ps[j];
-                                let dp_k = da_k + db_k * ps_j;
-                                let idx = (o * nlev + k) * n_inner + lj;
-                                buf[idx] =
-                                    div.get_f64(idx) + (db_k / dp_k) * ps_j * ug.get_f64(idx);
-                            }
-                        }
-                    }
-                }
-                buf
-            } else {
-                (0..total).map(|idx| div.get_f64(idx)).collect()
-            };
-
-            // Use column_cumsum top-down at half levels (`divide_by_g = false`)
-            let cum_cfg = ColumnCumsumConfig {
-                direction: CumsumDirection::TopDown,
-                level_location: LevelLocation::Half,
-                divide_by_g: false,
-                skipna: config.skipna,
-            };
-            let s_half = column_cumsum_strided_core(
-                FloatSlice::from_slice(&eff_div),
-                false,
-                n_outer,
-                nlev,
-                n_inner,
-                VerticalCoordErased::Hybrid { ak, bk, ps },
-                BoundSpec::None,
-                BoundSpec::None,
-                cum_cfg,
-                rg,
-            )?
-            .into_vec::<f64>();
-
             let mut out = FloatOutBuf::zeros(ncol * out_nlev, is_f32_out);
-            let mut out_slice = out.as_mut_slice();
+            let skipna = config.skipna;
+            let has_ug = u_grad_lnps.is_some() || fused.is_some();
             let top_pressure = thermo.top_pressure();
             let has_zero_top = ps.iter().any(|&p| ak[0] + bk[0] * p <= top_pressure);
             let mut vc = Vec::with_capacity(nlev);
@@ -310,7 +404,6 @@ fn vertical_velocity_strided_core(
                     } else {
                         0.0
                     };
-                    let has_ug = u_grad_lnps.is_some();
                     let has_t = temperature.is_some();
                     for kh in 0..=nlev {
                         let ug_h = if !has_ug || kh == 0 {
@@ -393,40 +486,152 @@ fn vertical_velocity_strided_core(
                 }
             };
 
-            if n_inner == 1 {
-                for j in 0..ncol {
-                    let s_col = &s_half[j * (nlev + 1)..(j + 1) * (nlev + 1)];
-                    let div_at = |k: usize| div.get_f64(j * nlev + k);
-                    let ug_at = |k: usize| u_grad_lnps.map_or(0.0, |u| u.get_f64(j * nlev + k));
-                    let t_at = |k: usize| temperature.map_or(0.0, |t| t.get_f64(j * nlev + k));
-                    let q_at = |k: usize| specific_humidity.map(|q| q.get_f64(j * nlev + k));
-                    let out_base = j * out_nlev;
-                    eval_col(j, s_col, &div_at, &ug_at, &t_at, &q_at, &mut |k, v| {
-                        out_set_f64(&mut out_slice, out_base + k, v);
+            let ug_val = |idx: usize, j: usize| -> f64 {
+                match (fused, u_grad_lnps) {
+                    (Some(f), _) => f.u.get_f64(idx) * f.gx[j] + f.v.get_f64(idx) * f.gy[j],
+                    (None, Some(ug)) => ug.get_f64(idx),
+                    (None, None) => 0.0,
+                }
+            };
+            let tile_w = fullpos_core::runtime_config::strided_tile_cols().max(1);
+            // Column `c` of plane `o` (`n_inner == 1`: one plane holding all `ncol` columns).
+            let col_plane = if n_inner == 1 { ncol } else { n_inner };
+            let in_idx = |o: usize, k: usize, c: usize| {
+                if n_inner == 1 {
+                    c * nlev + k
+                } else {
+                    (o * nlev + k) * n_inner + c
+                }
+            };
+            let col_global = |o: usize, c: usize| if n_inner == 1 { c } else { o * n_inner + c };
+
+            // Per-tile top-down continuity integral (`column_cumsum` half-level semantics) and
+            // column evaluation, entirely within a `(nlev + 1) x tile_w` f64 scratch.
+            let run_tile = |sc: &mut VvelTileScratch,
+                            o: usize,
+                            c0: usize,
+                            tw: usize,
+                            put: &mut dyn FnMut(usize, usize, f64)| {
+                sc.sum[..tw].fill(0.0);
+                sc.flags[..tw].fill(0);
+                sc.s_tile[..tw].fill(0.0);
+                for k in 0..nlev {
+                    let da_k = hyb.da[k];
+                    let db_k = hyb.db[k];
+                    for lj in 0..tw {
+                        let c = c0 + lj;
+                        let j = col_global(o, c);
+                        let ps_j = ps[j];
+                        let dp_k = da_k + db_k * ps_j;
+                        let idx = in_idx(o, k, c);
+                        let d = div.get_f64(idx);
+                        let eff = if has_ug {
+                            d + (db_k / dp_k) * ps_j * ug_val(idx, j)
+                        } else {
+                            d
+                        };
+                        sc.s_tile[(k + 1) * tw + lj] = step_cumsum_state(
+                            eff,
+                            dp_k,
+                            skipna,
+                            false,
+                            rg,
+                            &mut sc.sum[lj],
+                            &mut sc.flags[lj],
+                        );
+                    }
+                }
+                for lj in 0..tw {
+                    let c = c0 + lj;
+                    let j = col_global(o, c);
+                    for kh in 0..=nlev {
+                        sc.s_col[kh] = sc.s_tile[kh * tw + lj];
+                    }
+                    let div_at = |k: usize| div.get_f64(in_idx(o, k, c));
+                    let ug_at = |k: usize| ug_val(in_idx(o, k, c), j);
+                    let t_at = |k: usize| temperature.map_or(0.0, |t| t.get_f64(in_idx(o, k, c)));
+                    let q_at = |k: usize| specific_humidity.map(|q| q.get_f64(in_idx(o, k, c)));
+                    eval_col(j, &sc.s_col, &div_at, &ug_at, &t_at, &q_at, &mut |k, v| {
+                        put(k, lj, v);
                     });
                 }
-            } else {
-                let mut s_col = vec![0.0_f64; nlev + 1];
-                for o in 0..n_outer {
-                    for lj in 0..n_inner {
-                        let j = o * n_inner + lj;
-                        for kh in 0..=nlev {
-                            s_col[kh] = s_half[(o * (nlev + 1) + kh) * n_inner + lj];
+            };
+            let make_scratch = || VvelTileScratch::new(nlev, tile_w);
+            let parallel = should_parallelize(ncol * nlev);
+
+            if n_inner == 1 {
+                // Output columns are contiguous (`[col][level]`): tiles write straight into `out`.
+                let chunk_elems = tile_w * out_nlev;
+                let run_chunk =
+                    |sc: &mut VvelTileScratch, t: usize, mut chunk: FloatOutSlice<'_>| {
+                        let c0 = t * tile_w;
+                        let tw = chunk_len(&chunk) / out_nlev;
+                        run_tile(sc, 0, c0, tw, &mut |k, lj, v| {
+                            out_set_f64(&mut chunk, lj * out_nlev + k, v);
+                        });
+                    };
+                match &mut out {
+                    FloatOutBuf::F32(v) => {
+                        if parallel {
+                            v.par_chunks_mut(chunk_elems)
+                                .enumerate()
+                                .for_each_init(make_scratch, |sc, (t, c)| {
+                                    run_chunk(sc, t, FloatOutSlice::F32(c))
+                                });
+                        } else {
+                            let mut sc = make_scratch();
+                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
+                                run_chunk(&mut sc, t, FloatOutSlice::F32(c));
+                            }
                         }
-                        let div_at = |k: usize| div.get_f64((o * nlev + k) * n_inner + lj);
-                        let ug_at = |k: usize| {
-                            u_grad_lnps.map_or(0.0, |u| u.get_f64((o * nlev + k) * n_inner + lj))
-                        };
-                        let t_at = |k: usize| {
-                            temperature.map_or(0.0, |t| t.get_f64((o * nlev + k) * n_inner + lj))
-                        };
-                        let q_at = |k: usize| {
-                            specific_humidity.map(|q| q.get_f64((o * nlev + k) * n_inner + lj))
-                        };
-                        eval_col(j, &s_col, &div_at, &ug_at, &t_at, &q_at, &mut |k, v| {
-                            out_set_f64(&mut out_slice, (o * out_nlev + k) * n_inner + lj, v);
+                    }
+                    FloatOutBuf::F64(v) => {
+                        if parallel {
+                            v.par_chunks_mut(chunk_elems)
+                                .enumerate()
+                                .for_each_init(make_scratch, |sc, (t, c)| {
+                                    run_chunk(sc, t, FloatOutSlice::F64(c))
+                                });
+                        } else {
+                            let mut sc = make_scratch();
+                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
+                                run_chunk(&mut sc, t, FloatOutSlice::F64(c));
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Strided output (`[plane][level][col]`): each tile fills a compact
+                // `[level][tile col]` buffer that is scattered into its plane afterwards.
+                let n_tiles = col_plane.div_ceil(tile_w);
+                let run_task = |sc: &mut VvelTileScratch, task: usize| -> FloatOutBuf {
+                    let (o, t) = (task / n_tiles, task % n_tiles);
+                    let c0 = t * tile_w;
+                    let tw = (col_plane - c0).min(tile_w);
+                    let mut tile_out = FloatOutBuf::zeros(out_nlev * tw, is_f32_out);
+                    {
+                        let mut tile_slice = tile_out.as_mut_slice();
+                        run_tile(sc, o, c0, tw, &mut |k, lj, v| {
+                            out_set_f64(&mut tile_slice, k * tw + lj, v);
                         });
                     }
+                    tile_out
+                };
+                let n_tasks = n_outer * n_tiles;
+                let tiles: Vec<FloatOutBuf> = if parallel {
+                    (0..n_tasks)
+                        .into_par_iter()
+                        .map_init(make_scratch, |sc, task| run_task(sc, task))
+                        .collect()
+                } else {
+                    let mut sc = make_scratch();
+                    (0..n_tasks).map(|task| run_task(&mut sc, task)).collect()
+                };
+                for (task, tile_out) in tiles.iter().enumerate() {
+                    let (o, t) = (task / n_tiles, task % n_tiles);
+                    let c0 = t * tile_w;
+                    let tw = (col_plane - c0).min(tile_w);
+                    scatter_tile_rows(&mut out, tile_out, o * out_nlev, out_nlev, n_inner, c0, tw);
                 }
             }
             Ok(out)
@@ -2605,6 +2810,278 @@ mod tests {
                 "mismatch at {i}: got {x}, expected {y}"
             );
         }
+    }
+
+    /// Legacy two-pass pipeline (materialised effective integrand, `column_cumsum` core, then
+    /// per-column `sigma_dot`) used as the bit-exact reference for the tiled kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_sigma_dot(
+        div: &[f64],
+        ug: Option<&[f64]>,
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        n_outer: usize,
+        nlev: usize,
+        n_inner: usize,
+        skipna: bool,
+    ) -> Vec<f64> {
+        let ncol = n_outer * n_inner;
+        let hyb = HybridGeom::new(ak, bk, nlev, ps, ncol).unwrap();
+        let plane = if n_inner == 1 { ncol } else { n_inner };
+        let idx = |o: usize, k: usize, c: usize| {
+            if n_inner == 1 {
+                c * nlev + k
+            } else {
+                (o * nlev + k) * n_inner + c
+            }
+        };
+        let out_idx = |o: usize, k: usize, c: usize| {
+            if n_inner == 1 {
+                c * (nlev + 1) + k
+            } else {
+                (o * (nlev + 1) + k) * n_inner + c
+            }
+        };
+        let mut eff = vec![0.0; ncol * nlev];
+        for o in 0..n_outer {
+            for c in 0..plane {
+                let j = if n_inner == 1 { c } else { o * n_inner + c };
+                for k in 0..nlev {
+                    let dp = hyb.da[k] + hyb.db[k] * ps[j];
+                    let i = idx(o, k, c);
+                    eff[i] = match ug {
+                        Some(u) => div[i] + (hyb.db[k] / dp) * ps[j] * u[i],
+                        None => div[i],
+                    };
+                }
+            }
+        }
+        let tc = ThermodynamicConstants::default();
+        let rg = tc.into_effective_custom().unwrap().g();
+        let cfg = ColumnCumsumConfig {
+            direction: CumsumDirection::TopDown,
+            level_location: LevelLocation::Half,
+            divide_by_g: false,
+            skipna,
+        };
+        let s_half = column_cumsum_strided_core(
+            FloatSlice::from_slice(&eff),
+            false,
+            n_outer,
+            nlev,
+            n_inner,
+            VerticalCoordErased::Hybrid { ak, bk, ps },
+            BoundSpec::None,
+            BoundSpec::None,
+            cfg,
+            rg,
+        )
+        .unwrap()
+        .into_vec::<f64>();
+        let mut out = vec![0.0; ncol * nlev];
+        for o in 0..n_outer {
+            for c in 0..plane {
+                let j = if n_inner == 1 { c } else { o * n_inner + c };
+                let s_bot = s_half[out_idx(o, nlev, c)];
+                let dps_dt = -s_bot;
+                for k in 0..nlev {
+                    let evel_top = -bk[k] * dps_dt - s_half[out_idx(o, k, c)];
+                    let evel_bot = -bk[k + 1] * dps_dt - s_half[out_idx(o, k + 1, c)];
+                    let evel_mid = 0.5 * (evel_top + evel_bot);
+                    let d_eta = (ak[k + 1] - ak[k]) / RATM + (bk[k + 1] - bk[k]);
+                    let dp_deta = if d_eta.abs() > 1.0e-12 {
+                        ((ak[k + 1] + bk[k + 1] * ps[j]) - (ak[k] + bk[k] * ps[j])) / d_eta
+                    } else {
+                        ps[j]
+                    };
+                    out[idx(o, k, c)] = evel_mid / dp_deta;
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_bits_eq(got: &[f64], want: &[f64]) {
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                (g.is_nan() && w.is_nan()) || g.to_bits() == w.to_bits(),
+                "bit mismatch at {i}: got {g}, expected {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tiled_hybrid_matches_two_pass_reference_bitwise() {
+        let nlev = 6;
+        let ak = [0.0, 1500.0, 4000.0, 6000.0, 3000.0, 800.0, 0.0];
+        let bk = [0.0, 0.0, 0.05, 0.3, 0.6, 0.9, 1.0];
+        let tc = ThermodynamicConstants::default();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
+        };
+        // Column counts straddle several tiles; `(150, 1)` exercises the contiguous layout.
+        for (n_outer, n_inner) in [(150_usize, 1_usize), (2, 75), (1, 150), (3, 1)] {
+            let ncol = n_outer * n_inner;
+            let total = ncol * nlev;
+            let ps: Vec<f64> = (0..ncol).map(|_| 95_000.0 + 10_000.0 * rnd()).collect();
+            let mut div: Vec<f64> = (0..total).map(|_| 2.0e-5 * rnd()).collect();
+            let u: Vec<f64> = (0..total).map(|_| 20.0 * rnd()).collect();
+            let v: Vec<f64> = (0..total).map(|_| 20.0 * rnd()).collect();
+            let gx: Vec<f64> = (0..ncol).map(|_| 1.0e-6 * rnd()).collect();
+            let gy: Vec<f64> = (0..ncol).map(|_| 1.0e-6 * rnd()).collect();
+            // NaN, +inf, and a fully non-finite column.
+            div[total / 3] = f64::NAN;
+            div[total / 2] = f64::INFINITY;
+            for k in 0..nlev {
+                let col = ncol - 1;
+                let i = if n_inner == 1 {
+                    col * nlev + k
+                } else {
+                    ((n_outer - 1) * nlev + k) * n_inner + (n_inner - 1)
+                };
+                div[i] = f64::NAN;
+            }
+            let ug: Vec<f64> = (0..total)
+                .map(|i| {
+                    let (o, c) = if n_inner == 1 {
+                        (0, i / nlev)
+                    } else {
+                        (i / (nlev * n_inner), i % n_inner)
+                    };
+                    let j = if n_inner == 1 { c } else { o * n_inner + c };
+                    u[i] * gx[j] + v[i] * gy[j]
+                })
+                .collect();
+            for skipna in [false, true] {
+                let cfg = VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::SigmaDot,
+                    level_location: LevelLocation::Full,
+                    skipna,
+                };
+                let coord = || VerticalCoord::Hybrid {
+                    ak: &ak,
+                    bk: &bk,
+                    ps: &ps,
+                };
+                for ug_opt in [None, Some(ug.as_slice())] {
+                    let want = reference_sigma_dot(
+                        &div, ug_opt, &ak, &bk, &ps, n_outer, nlev, n_inner, skipna,
+                    );
+                    let got = vertical_velocity_strided::<f64, f64>(
+                        &div,
+                        ug_opt,
+                        None,
+                        None,
+                        None,
+                        n_outer,
+                        nlev,
+                        n_inner,
+                        coord(),
+                        cfg,
+                        &tc,
+                    )
+                    .unwrap();
+                    assert_bits_eq(&got, &want);
+                }
+                let want = reference_sigma_dot(
+                    &div,
+                    Some(&ug),
+                    &ak,
+                    &bk,
+                    &ps,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    skipna,
+                );
+                let fused = FusedUGradLnps {
+                    u: &u,
+                    v: &v,
+                    grad_lnps_x: &gx,
+                    grad_lnps_y: &gy,
+                };
+                let got = vertical_velocity_strided_fused::<f64, f64>(
+                    &div,
+                    fused,
+                    None,
+                    None,
+                    None,
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    coord(),
+                    cfg,
+                    &tc,
+                )
+                .unwrap();
+                assert_bits_eq(&got, &want);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fused_rejects_non_hybrid_and_bad_lengths() {
+        let tc = ThermodynamicConstants::default();
+        let cfg = VerticalVelocityConfig::default();
+        let div = [0.0_f64; 8];
+        let fused = FusedUGradLnps {
+            u: &div,
+            v: &div,
+            grad_lnps_x: &[0.0, 0.0],
+            grad_lnps_y: &[0.0, 0.0],
+        };
+        let p_half = [10_000.0, 30_000.0, 60_000.0, 90_000.0, 100_000.0];
+        let err = vertical_velocity_strided_fused::<f64, f64>(
+            &div,
+            fused,
+            None,
+            None,
+            None,
+            2,
+            4,
+            1,
+            VerticalCoord::HalfPressures {
+                p_half: &p_half,
+                is_1d: true,
+                ps: None,
+            },
+            cfg,
+            &tc,
+        );
+        assert!(err.is_err());
+        let ak = [0.0, 1000.0, 2000.0, 1000.0, 0.0];
+        let bk = [0.0, 0.1, 0.4, 0.8, 1.0];
+        let ps = [100_000.0, 99_000.0];
+        let short = FusedUGradLnps {
+            u: &div,
+            v: &div,
+            grad_lnps_x: &[0.0],
+            grad_lnps_y: &[0.0, 0.0],
+        };
+        let err = vertical_velocity_strided_fused::<f64, f64>(
+            &div,
+            short,
+            None,
+            None,
+            None,
+            2,
+            4,
+            1,
+            VerticalCoord::Hybrid {
+                ak: &ak,
+                bk: &bk,
+                ps: &ps,
+            },
+            cfg,
+            &tc,
+        );
+        assert!(err.is_err());
     }
 
     #[test]

@@ -178,8 +178,8 @@ pub use streaming_weather::{
     TropopauseOptions, WindGustOptions,
 };
 pub use vertical_velocity::{
-    vertical_velocity_strided, StreamingVerticalVelocityState, VerticalVelocityConfig,
-    VerticalVelocityOutput,
+    vertical_velocity_strided, vertical_velocity_strided_fused, FusedUGradLnps,
+    StreamingVerticalVelocityState, VerticalVelocityConfig, VerticalVelocityOutput,
 };
 pub use vfe::{
     verderfe_batch, verderfe_col_f64, verderfe_f32, verderfe_f64, verints_batch, verints_col_f64,

@@ -4,11 +4,11 @@
 use fullpos_horizontal::{global_nabla_cache, FeMesh, NablaGrid};
 use fullpos_vertical::{
     column_cumsum_strided_with_constants, mass_streamfunction_hybrid,
-    mass_streamfunction_pressure_1d, vertical_velocity_strided, BelowSurfacePolicy,
-    ColumnCumsumConfig, CumsumDirection, LevelLocation, MsfAxis, MsfHorizontalMap,
-    StreamingAccumulator, StreamingColumnCumsumState, StreamingMassStreamfunctionState,
-    StreamingVerticalVelocityState, VerticalVelocityConfig, VerticalVelocityOutput, ZeroAllocFloat,
-    DEFAULT_EARTH_RADIUS,
+    mass_streamfunction_pressure_1d, vertical_velocity_strided, vertical_velocity_strided_fused,
+    BelowSurfacePolicy, ColumnCumsumConfig, CumsumDirection, FusedUGradLnps, LevelLocation,
+    MsfAxis, MsfHorizontalMap, StreamingAccumulator, StreamingColumnCumsumState,
+    StreamingMassStreamfunctionState, StreamingVerticalVelocityState, VerticalVelocityConfig,
+    VerticalVelocityOutput, ZeroAllocFloat, DEFAULT_EARTH_RADIUS,
 };
 use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -548,6 +548,7 @@ fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
     py: Python<'py>,
     div: &Bound<'py, PyAny>,
     u_grad_lnps: Option<&Bound<'py, PyAny>>,
+    fused_args: [Option<&Bound<'py, PyAny>>; 4],
     dlnps_dt: Option<&Bound<'py, PyAny>>,
     temperature: Option<&Bound<'py, PyAny>>,
     specific_humidity: Option<&Bound<'py, PyAny>>,
@@ -568,6 +569,22 @@ fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
         LevelLocation::Half => nlev + 1,
     };
     let ug_buf = extract_opt_values::<T>(py, u_grad_lnps, "u_grad_lnps", expected)?;
+    let [fu, fv, fgx, fgy] = fused_args;
+    let fused_given = [fu, fv, fgx, fgy].iter().filter(|a| a.is_some()).count();
+    if fused_given != 0 && fused_given != 4 {
+        return Err(PyValueError::new_err(
+            "u, v, grad_lnps_x and grad_lnps_y must be provided together",
+        ));
+    }
+    if fused_given == 4 && ug_buf.is_some() {
+        return Err(PyValueError::new_err(
+            "u_grad_lnps cannot be combined with u, v, grad_lnps_x and grad_lnps_y",
+        ));
+    }
+    let fu_buf = extract_opt_values::<T>(py, fu, "u", expected)?;
+    let fv_buf = extract_opt_values::<T>(py, fv, "v", expected)?;
+    let fgx_buf = extract_opt_1d_f64(py, fgx, "grad_lnps_x")?;
+    let fgy_buf = extract_opt_1d_f64(py, fgy, "grad_lnps_y")?;
     let dt_buf = extract_opt_1d_f64(py, dlnps_dt, "dlnps_dt")?;
     let t_buf = extract_opt_values::<T>(py, temperature, "temperature", expected)?;
     let q_buf = extract_opt_values::<T>(py, specific_humidity, "specific_humidity", expected)?;
@@ -579,10 +596,24 @@ fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
     let coord_data = extract_vertical_coord(
         py, kind, p_half, p_full, ak, bk, ps, is_3d, n_outer, nlev, n_inner, false, true,
     )?;
+    let fused_s = match (&fu_buf, &fv_buf, &fgx_buf, &fgy_buf) {
+        (Some(u), Some(v), Some(gx), Some(gy)) => Some(FusedUGradLnps {
+            u: u.as_slice(),
+            v: v.as_slice(),
+            grad_lnps_x: gx.as_slice(),
+            grad_lnps_y: gy.as_slice(),
+        }),
+        _ => None,
+    };
     let out: Vec<T> = run_coord!(f64_only, py, &coord_data, |c| {
-        vertical_velocity_strided::<T, _>(
-            div_s, ug_s, dt_s, t_s, q_s, n_outer, nlev, n_inner, c, cfg, tc,
-        )
+        match fused_s {
+            Some(f) => vertical_velocity_strided_fused::<T, _>(
+                div_s, f, dt_s, t_s, q_s, n_outer, nlev, n_inner, c, cfg, tc,
+            ),
+            None => vertical_velocity_strided::<T, _>(
+                div_s, ug_s, dt_s, t_s, q_s, n_outer, nlev, n_inner, c, cfg, tc,
+            ),
+        }
     })?;
     vec_to_vertical_pyarray(py, out, is_3d, n_outer, out_nlev, n_inner)
 }
@@ -593,6 +624,10 @@ fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
     div,
     *,
     u_grad_lnps=None,
+    u=None,
+    v=None,
+    grad_lnps_x=None,
+    grad_lnps_y=None,
     dlnps_dt=None,
     temperature=None,
     specific_humidity=None,
@@ -611,6 +646,10 @@ fn vertical_velocity_continuity<'py>(
     py: Python<'py>,
     div: &Bound<'py, PyAny>,
     u_grad_lnps: Option<&Bound<'py, PyAny>>,
+    u: Option<&Bound<'py, PyAny>>,
+    v: Option<&Bound<'py, PyAny>>,
+    grad_lnps_x: Option<&Bound<'py, PyAny>>,
+    grad_lnps_y: Option<&Bound<'py, PyAny>>,
     dlnps_dt: Option<&Bound<'py, PyAny>>,
     temperature: Option<&Bound<'py, PyAny>>,
     specific_humidity: Option<&Bound<'py, PyAny>>,
@@ -640,6 +679,7 @@ fn vertical_velocity_continuity<'py>(
             py,
             div,
             u_grad_lnps,
+            [u, v, grad_lnps_x, grad_lnps_y],
             dlnps_dt,
             temperature,
             specific_humidity,
