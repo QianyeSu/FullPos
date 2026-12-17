@@ -1,8 +1,10 @@
 //! PyO3 zero-copy bindings for positive-definite flux-corrected (FCT / CAAS)
 //! conservative remapping (`fullpos_horizontal::conservative_fct`).
 
+use fullpos_horizontal::conservative_fct::{
+    apply_caas_filter_batch_slices as rs_apply_caas_filter_batch_slices, CaasAuxSlice,
+};
 use fullpos_horizontal::{
-    apply_caas_filter_batch as rs_apply_caas_filter_batch,
     apply_conservative_fct_batch as rs_apply_conservative_fct_batch,
     apply_mass_weighted_conservative_fct_batch as rs_apply_mass_weighted_conservative_fct_batch,
     ExtremaBounds, MassWeightDpInput, MissingValueMode, PropertyPreservation,
@@ -36,20 +38,28 @@ fn borrow_float_nd<'py>(
     Ok(buf)
 }
 
-fn borrow_optional_f64_matching<'py>(
+fn borrow_optional_float_matching<'py>(
     py: Python<'py>,
     obj_opt: Option<&Bound<'py, PyAny>>,
     leading: &[usize],
     nfields: usize,
     n_pts: usize,
     arg_name: &str,
-) -> PyResult<Option<BufND<'py, f64>>> {
+) -> PyResult<Option<FloatBufND<'py>>> {
     let Some(obj) = obj_opt.filter(|o| !o.is_none()) else {
         return Ok(None);
     };
-    let borrowed = borrow_nd_c_min_ndim::<f64>(py, obj, "float64", 1, arg_name)?;
+    let borrowed = borrow_float_nd(py, obj, is_f32_ndarray(py, obj), arg_name)?;
     check_optional_matching_shape(borrowed.shape(), leading, nfields, n_pts, arg_name)?;
     Ok(Some(borrowed))
+}
+
+#[inline]
+fn to_caas_aux<'a>(s: FloatSlice<'a>) -> CaasAuxSlice<'a> {
+    match s {
+        FloatSlice::F32(a) => CaasAuxSlice::F32(a),
+        FloatSlice::F64(a) => CaasAuxSlice::F64(a),
+    }
 }
 
 fn parse_missing_mode(mode: &str) -> PyResult<MissingValueMode> {
@@ -468,16 +478,16 @@ fn caas_filter_batch<'py>(
     let nfields = leading_count(leading, "caas_filter_batch")?;
     let val_s = val_b.as_slice();
 
-    let w_b = borrow_optional_f64_matching(py, weights, leading, nfields, n_pts, "weights")?;
-    let lo_b = borrow_optional_f64_matching(py, lo, leading, nfields, n_pts, "lo")?;
-    let hi_b = borrow_optional_f64_matching(py, hi, leading, nfields, n_pts, "hi")?;
+    let w_b = borrow_optional_float_matching(py, weights, leading, nfields, n_pts, "weights")?;
+    let lo_b = borrow_optional_float_matching(py, lo, leading, nfields, n_pts, "lo")?;
+    let hi_b = borrow_optional_float_matching(py, hi, leading, nfields, n_pts, "hi")?;
 
-    let w_s = w_b.as_ref().map(BufND::as_slice);
-    let lo_s = lo_b.as_ref().map(BufND::as_slice);
-    let hi_s = hi_b.as_ref().map(BufND::as_slice);
+    let w_s = w_b.as_ref().map(|b| to_caas_aux(b.as_slice()));
+    let lo_s = lo_b.as_ref().map(|b| to_caas_aux(b.as_slice()));
+    let hi_s = hi_b.as_ref().map(|b| to_caas_aux(b.as_slice()));
 
     let out = dispatch_float_vec!(py, val_s, |s| {
-        rs_apply_caas_filter_batch(
+        rs_apply_caas_filter_batch_slices(
             s, nfields, n_pts, w_s, lo_s, hi_s, use_global, min_val, max_val,
         )
     });

@@ -398,7 +398,6 @@ def _edges_from_thickness(
     nlev = arr.shape[ax]
     if nlev < 1:
         raise ValueError("thickness array must have at least 1 vertical level")
-    dz = np.where(np.isfinite(arr), np.maximum(arr, 0.0), 0.0)
     out_shape = list(arr.shape)
     out_shape[ax] = nlev + 1
     edges = np.empty(out_shape, dtype=dtype)
@@ -420,12 +419,37 @@ def _edges_from_thickness(
         edges[tuple(sl_top)] = base
         base = base.reshape(base_shape)
 
-    csum: np.ndarray[Any, Any] = np.cumsum(dz, axis=ax, dtype=np.float64)
+    zero_val = dtype(0.0)
     base_f64: np.ndarray[Any, Any] = np.asarray(base, dtype=np.float64)
-    if positive_down:
-        edges[tuple(sl_rest)] = (base_f64 + csum).astype(dtype, copy=False)
+    if arr.ndim == 1 or arr.size <= 1_048_576:
+        dz = np.where(np.isfinite(arr), np.maximum(arr, zero_val), zero_val)
+        csum: np.ndarray[Any, Any] = np.cumsum(dz, axis=ax, dtype=np.float64)
+        edges[tuple(sl_rest)] = (base_f64 + csum if positive_down else base_f64 - csum).astype(
+            dtype, copy=False
+        )
     else:
-        edges[tuple(sl_rest)] = (base_f64 - csum).astype(dtype, copy=False)
+        outer_ax = 0 if ax != 0 else 1
+        outer_len = arr.shape[outer_ax]
+        slice_elems = max(1, arr.size // max(1, outer_len))
+        step = max(1, 524_288 // slice_elems)
+        for i0 in range(0, outer_len, step):
+            i1 = min(outer_len, i0 + step)
+            sl_in: list[slice] = [slice(None)] * arr.ndim
+            sl_in[outer_ax] = slice(i0, i1)
+            sub = arr[tuple(sl_in)]
+            dz_sub = np.where(np.isfinite(sub), np.maximum(sub, zero_val), zero_val)
+            csum_sub = np.cumsum(dz_sub, axis=ax, dtype=np.float64)
+            if base_f64.ndim == 0:
+                b_sub = base_f64
+            else:
+                sl_b: list[slice] = [slice(None)] * arr.ndim
+                sl_b[outer_ax] = slice(i0, i1)
+                b_sub = base_f64[tuple(sl_b)]
+            sl_out = list(sl_in)
+            sl_out[ax] = slice(1, None)
+            edges[tuple(sl_out)] = (
+                b_sub + csum_sub if positive_down else b_sub - csum_sub
+            ).astype(dtype, copy=False)
     return edges
 
 
@@ -445,45 +469,90 @@ def _edges_from_centers(
             "method='conservative' with a single vertical level requires explicit "
             "source_edges/target_edges or source_thickness/target_thickness"
         )
-    arr_f64 = np.asarray(arr, dtype=np.float64)
     out_shape = list(arr.shape)
     out_shape[ax] = nlev + 1
-    edges = np.empty(out_shape, dtype=np.float64)
+    edges = np.empty(out_shape, dtype=dtype)
 
     def _sl(idx: int | slice) -> tuple[slice | int, ...]:
         s: list[slice | int] = [slice(None)] * arr.ndim
         s[ax] = idx
         return tuple(s)
 
-    mids = 0.5 * (arr_f64[_sl(slice(0, -1))] + arr_f64[_sl(slice(1, None))])
-    edges[_sl(slice(1, -1))] = mids
+    if arr.ndim == 1 or arr.size <= 1_048_576:
+        arr_f64 = np.asarray(arr, dtype=np.float64)
+        mids = 0.5 * (arr_f64[_sl(slice(0, -1))] + arr_f64[_sl(slice(1, None))])
+        edges[_sl(slice(1, -1))] = mids.astype(dtype, copy=False)
+    else:
+        outer_ax = 0 if ax != 0 else 1
+        outer_len = arr.shape[outer_ax]
+        slice_elems = max(1, arr.size // max(1, outer_len))
+        step = max(1, 524_288 // slice_elems)
+        for i0 in range(0, outer_len, step):
+            i1 = min(outer_len, i0 + step)
+            sl0: list[slice] = [slice(None)] * arr.ndim
+            sl0[outer_ax] = slice(i0, i1)
+            sl0[ax] = slice(0, -1)
+            sl1 = list(sl0)
+            sl1[ax] = slice(1, None)
+            sl_m = list(sl0)
+            sl_m[ax] = slice(1, -1)
+            a0 = np.asarray(arr[tuple(sl0)], dtype=np.float64)
+            a1 = np.asarray(arr[tuple(sl1)], dtype=np.float64)
+            edges[tuple(sl_m)] = (0.5 * (a0 + a1)).astype(dtype, copy=False)
 
-    top_ext = arr_f64[_sl(0)] - 0.5 * (arr_f64[_sl(1)] - arr_f64[_sl(0)])
-    bot_ext = arr_f64[_sl(-1)] + 0.5 * (arr_f64[_sl(-1)] - arr_f64[_sl(-2)])
+    first = np.asarray(arr[_sl(0)], dtype=np.float64)
+    second = np.asarray(arr[_sl(1)], dtype=np.float64)
+    last = np.asarray(arr[_sl(-1)], dtype=np.float64)
+    prev_last = np.asarray(arr[_sl(-2)], dtype=np.float64)
+
+    top_ext = first - 0.5 * (second - first)
+    bot_ext = last + 0.5 * (last - prev_last)
 
     # Infer positive-downward if not specified.
     if positive_down is None:
-        finite = arr_f64[np.isfinite(arr_f64)]
-        if finite.size == 0:
-            pos_down = True
+        if arr.ndim == 1 or arr.size <= 1_048_576:
+            finite = np.asarray(arr, dtype=np.float64)
+            finite = finite[np.isfinite(finite)]
+            if finite.size == 0:
+                pos_down = True
+            else:
+                pos_down = not (float(finite.min()) < -1.0 and abs(float(finite.max())) < abs(float(finite.min())))
         else:
-            pos_down = not (float(finite.min()) < -1.0 and abs(float(finite.max())) < abs(float(finite.min())))
+            f_min = math.inf
+            f_max = -math.inf
+            has_finite = False
+            outer_ax = 0 if ax != 0 else 1
+            outer_len = arr.shape[outer_ax]
+            step = max(1, 524_288 // max(1, arr.size // max(1, outer_len)))
+            for i0 in range(0, outer_len, step):
+                i1 = min(outer_len, i0 + step)
+                sl_f: list[slice] = [slice(None)] * arr.ndim
+                sl_f[outer_ax] = slice(i0, i1)
+                sub = arr[tuple(sl_f)]
+                mask_f = np.isfinite(sub)
+                if np.any(mask_f):
+                    has_finite = True
+                    vals_f = sub[mask_f]
+                    f_min = min(f_min, float(vals_f.min()))
+                    f_max = max(f_max, float(vals_f.max()))
+            if not has_finite:
+                pos_down = True
+            else:
+                pos_down = not (f_min < -1.0 and abs(f_max) < abs(f_min))
     else:
         pos_down = positive_down
 
     # Clamp sea-surface interface to z = 0 when first level lies just below the surface.
-    first = arr_f64[_sl(0)]
-    second = arr_f64[_sl(1)]
     if pos_down:
         top_ext = np.where((first >= 0.0) & (second > first) & (top_ext < 0.0), 0.0, top_ext)
-        bot_ext = np.where((arr_f64[_sl(-1)] >= 0.0) & (arr_f64[_sl(-2)] > arr_f64[_sl(-1)]) & (bot_ext < 0.0), 0.0, bot_ext)
+        bot_ext = np.where((last >= 0.0) & (prev_last > last) & (bot_ext < 0.0), 0.0, bot_ext)
     else:
         top_ext = np.where((first <= 0.0) & (second < first) & (top_ext > 0.0), 0.0, top_ext)
-        bot_ext = np.where((arr_f64[_sl(-1)] <= 0.0) & (arr_f64[_sl(-2)] < arr_f64[_sl(-1)]) & (bot_ext > 0.0), 0.0, bot_ext)
+        bot_ext = np.where((last <= 0.0) & (prev_last < last) & (bot_ext > 0.0), 0.0, bot_ext)
 
-    edges[_sl(0)] = top_ext
-    edges[_sl(-1)] = bot_ext
-    return edges.astype(dtype, copy=False)
+    edges[_sl(0)] = top_ext.astype(dtype, copy=False)
+    edges[_sl(-1)] = bot_ext.astype(dtype, copy=False)
+    return edges
 
 
 def _build_ocean_coords(

@@ -3562,12 +3562,28 @@ pub fn apply_mass_weighted_conservative_fct_batch<T: ZeroAllocFloat>(
 // Standalone CAAS Filter (`caas_filter`)
 // ============================================================================
 
+#[derive(Clone, Copy)]
+pub enum CaasAuxSlice<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+impl<'a> CaasAuxSlice<'a> {
+    #[inline]
+    fn into_slice_in(self) -> FloatSliceIn<'a> {
+        match self {
+            Self::F32(s) => FloatSliceIn::F32(s),
+            Self::F64(s) => FloatSliceIn::F64(s),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_caas_filter_core(
     work: &mut [f64],
     w_f: WeightSlice<'_>,
-    lo_src: Option<&[f64]>,
-    hi_src: Option<&[f64]>,
+    lo_src: Option<FloatSliceIn<'_>>,
+    hi_src: Option<FloatSliceIn<'_>>,
     use_global_bounds: bool,
     min_val: Option<f64>,
     max_val: Option<f64>,
@@ -3587,8 +3603,8 @@ fn run_caas_filter_core(
             (f64::NEG_INFINITY, f64::INFINITY)
         };
         for j in 0..n_pts {
-            let l0 = lo_src.map_or(glo, |a| a[j]);
-            let h0 = hi_src.map_or(ghi, |a| a[j]);
+            let l0 = lo_src.map_or(glo, |a| a.get_f64(j));
+            let h0 = hi_src.map_or(ghi, |a| a.get_f64(j));
             if !l0.is_nan() && !h0.is_nan() {
                 let (lo, hi) = intersect_bounds(l0, h0, min_val, max_val);
                 lo_buf[j] = lo;
@@ -3614,9 +3630,9 @@ fn apply_caas_filter_impl(
     values: FloatSliceIn<'_>,
     nfields: usize,
     n_pts: usize,
-    weights: Option<&[f64]>,
-    lo_arr: Option<&[f64]>,
-    hi_arr: Option<&[f64]>,
+    weights: Option<FloatSliceIn<'_>>,
+    lo_arr: Option<FloatSliceIn<'_>>,
+    hi_arr: Option<FloatSliceIn<'_>>,
     use_global_bounds: bool,
     min_val: Option<f64>,
     max_val: Option<f64>,
@@ -3639,7 +3655,7 @@ fn apply_caas_filter_impl(
             format!("{} elements", values.len()),
         ));
     }
-    let check_opt = |arr: Option<&[f64]>, name: &str| -> Result<bool> {
+    let check_opt = |arr: Option<FloatSliceIn<'_>>, name: &str| -> Result<bool> {
         match arr {
             None => Ok(false),
             Some(s) if s.len() == n_pts => Ok(false),
@@ -3666,29 +3682,37 @@ fn apply_caas_filter_impl(
                        src_f: FloatSliceIn<'_>,
                        out_f: &mut FloatSliceOut<'_>,
                        work_buf: &mut Vec<f64>,
+                       w_buf: &mut Vec<f64>,
                        lo_buf: &mut Vec<f64>,
                        hi_buf: &mut Vec<f64>,
                        par: bool| {
         let w_f = match weights.map(|s| {
             if per_field_w {
-                &s[f * n_pts..(f + 1) * n_pts]
+                s.slice(f * n_pts, (f + 1) * n_pts)
             } else {
                 s
             }
         }) {
             None => WeightSlice::Uniform,
-            Some(w) => WeightSlice::Slice(w),
+            Some(FloatSliceIn::F64(w)) => WeightSlice::Slice(w),
+            Some(FloatSliceIn::F32(w)) => {
+                if w_buf.len() != n_pts {
+                    w_buf.resize(n_pts, 0.0);
+                }
+                FloatSliceIn::F32(w).copy_to_f64(w_buf.as_mut_slice(), par);
+                WeightSlice::Slice(w_buf.as_slice())
+            }
         };
         let lo_src = lo_arr.map(|s| {
             if per_field_lo {
-                &s[f * n_pts..(f + 1) * n_pts]
+                s.slice(f * n_pts, (f + 1) * n_pts)
             } else {
                 s
             }
         });
         let hi_src = hi_arr.map(|s| {
             if per_field_hi {
-                &s[f * n_pts..(f + 1) * n_pts]
+                s.slice(f * n_pts, (f + 1) * n_pts)
             } else {
                 s
             }
@@ -3733,31 +3757,61 @@ fn apply_caas_filter_impl(
     if nfields > 1 && should_parallelize(expected) && nfields >= n_threads {
         let mut jobs = build_out_jobs(out.as_out_mut(), nfields, n_pts);
         jobs.par_iter_mut().for_each_init(
-            || (Vec::new(), Vec::new(), Vec::new()),
-            |(wb, lb, hb), (f0, count, out_chunk)| {
+            || (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            |(wb, w_b, lb, hb), (f0, count, out_chunk)| {
                 let mut rem = out_chunk.reborrow_mut();
                 for k in 0..*count {
                     let f = *f0 + k;
                     let (mut out_f, next) = rem.split_at_mut(n_pts);
                     rem = next;
                     let src_f = values.slice(f * n_pts, (f + 1) * n_pts);
-                    process_one(f, src_f, &mut out_f, wb, lb, hb, false);
+                    process_one(f, src_f, &mut out_f, wb, w_b, lb, hb, false);
                 }
             },
         );
     } else {
         let par_inner = should_parallelize(expected);
-        let (mut wb, mut lb, mut hb) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut wb, mut w_b, mut lb, mut hb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut rem = out.as_out_mut();
         for f in 0..nfields {
             let (mut out_f, next) = rem.split_at_mut(n_pts);
             rem = next;
             let src_f = values.slice(f * n_pts, (f + 1) * n_pts);
-            process_one(f, src_f, &mut out_f, &mut wb, &mut lb, &mut hb, par_inner);
+            process_one(
+                f, src_f, &mut out_f, &mut wb, &mut w_b, &mut lb, &mut hb, par_inner,
+            );
         }
     }
 
     Ok(out)
+}
+
+/// Standalone Clip-And-Assured-Sum (CAAS) mass-conserving bounds filter over a batch of
+/// fields `(nfields, n_pts)` accepting native `f32`/`f64` auxiliary slices.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_caas_filter_batch_slices<T: ZeroAllocFloat>(
+    values: &[T],
+    nfields: usize,
+    n_pts: usize,
+    weights: Option<CaasAuxSlice<'_>>,
+    lo_arr: Option<CaasAuxSlice<'_>>,
+    hi_arr: Option<CaasAuxSlice<'_>>,
+    use_global_bounds: bool,
+    min_val: Option<f64>,
+    max_val: Option<f64>,
+) -> Result<Vec<T>> {
+    apply_caas_filter_impl(
+        FloatSliceIn::from_slice(values),
+        nfields,
+        n_pts,
+        weights.map(CaasAuxSlice::into_slice_in),
+        lo_arr.map(CaasAuxSlice::into_slice_in),
+        hi_arr.map(CaasAuxSlice::into_slice_in),
+        use_global_bounds,
+        min_val,
+        max_val,
+    )
+    .map(OwnedFloatVec::into_typed)
 }
 
 /// Standalone Clip-And-Assured-Sum (CAAS) mass-conserving bounds filter over a batch of
@@ -3783,9 +3837,9 @@ pub fn apply_caas_filter_batch<T: ZeroAllocFloat>(
         FloatSliceIn::from_slice(values),
         nfields,
         n_pts,
-        weights,
-        lo_arr,
-        hi_arr,
+        weights.map(FloatSliceIn::F64),
+        lo_arr.map(FloatSliceIn::F64),
+        hi_arr.map(FloatSliceIn::F64),
         use_global_bounds,
         min_val,
         max_val,

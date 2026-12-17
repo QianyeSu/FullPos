@@ -1,28 +1,32 @@
-//! Lean non-generic `f64`-core PyO3 bindings for OpenIFS CY50R1 Météo-France visibility,
+//! Native-precision (`f32`/`f64`) PyO3 bindings for OpenIFS CY50R1 Météo-France visibility,
 //! `DPRECIPS_XFU` precipitation-type aggregation, ACRANEB/ACRANEB2 cloud optics,
 //! and McICA stochastic cloud subcolumn generation.
 
-use std::borrow::Cow;
-
+use fullpos_core::thermo_constants::ThermodynamicConstants;
+use fullpos_core::FullposFloat;
 use fullpos_physics::cloud_optics::{
     diagnose_ac_cloud_model2_batch_with_constants, diagnose_ac_cloud_model_batch_with_constants,
+    Acraneb2CloudOpticsConstants, AcranebCloudOpticsConstants,
 };
 use fullpos_physics::mcica::{
     diagnose_mcica_clouds_batch_with_constants, diagnose_mcica_generator_batch_with_constants,
-    tabulate_mcica_xcw_with_constants, McicaXcwTable, DEFAULT_MCICA_NMCI1, DEFAULT_MCICA_NMCI2,
+    tabulate_mcica_xcw_with_constants, McicaConstants, McicaXcwTable, DEFAULT_MCICA_NMCI1,
+    DEFAULT_MCICA_NMCI2,
 };
 use fullpos_physics::meteofrance_diag::{
     diagnose_dprecips_xfu_batch_with_constants,
-    diagnose_hydrometeor_visibility_batch_with_constants, PrecipXfuStat,
+    diagnose_hydrometeor_visibility_batch_with_constants, MeteoFrancePrecipConstants,
+    MeteoFranceVisibilityConstants, PrecipXfuStat,
 };
+use numpy::Element;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_float_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_float_nd_c,
-    borrow_optional_bool_mask_1d, into_c_pyarray2, into_pyarray1, into_pyarray_dyn, is_f32_ndarray,
-    parse_nonneg_usize, value_err, FloatBuf1D, FloatBuf2D, FloatBufND, FloatSlice,
+    borrow_float_2d_c, borrow_nd_c, borrow_optional_bool_mask_1d, dispatch_f32_f64,
+    into_c_pyarray2, into_pyarray1, into_pyarray_dyn, is_f32_ndarray, parse_nonneg_usize,
+    value_err, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -30,178 +34,35 @@ use super::physics_cloud_optics_constants::{
     extract_acraneb2_constants, extract_acraneb_constants, extract_mcica_constants,
     extract_mf_precip_constants, extract_mf_vis_constants,
 };
-use super::{all_f32, parse_enum_arg};
+use super::{
+    all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_typed, box_dict, opt_slices_of,
+    parse_enum_arg, slices_of,
+};
 
 // ---------------------------------------------------------------------------
-// Shared non-generic marshaling & f32<->f64 bridge helpers
+// Shared typed marshaling helpers
 // ---------------------------------------------------------------------------
-
-#[inline(never)]
-fn borrow_float_req_nd<'py>(
-    py: Python<'py>,
-    items: &[(&str, &Bound<'py, PyAny>)],
-    use_f32: bool,
-) -> PyResult<(Vec<usize>, Vec<FloatBufND<'py>>)> {
-    let mut bufs = Vec::with_capacity(items.len());
-    let mut expected_shape: Option<Vec<usize>> = None;
-    for &(name, obj) in items {
-        let buf = borrow_float_nd_c(py, obj, name, use_f32)?;
-        match &expected_shape {
-            None => expected_shape = Some(buf.shape().to_vec()),
-            Some(exp) if buf.shape() != exp.as_slice() => {
-                return Err(value_err(format!(
-                    "{name} shape {:?} does not match expected shape {exp:?}",
-                    buf.shape()
-                )));
-            }
-            _ => {}
-        }
-        bufs.push(buf);
-    }
-    Ok((expected_shape.unwrap_or_default(), bufs))
-}
-
-#[inline(never)]
-fn borrow_float_opt_nd<'py>(
-    py: Python<'py>,
-    obj: Option<&Bound<'py, PyAny>>,
-    name: &str,
-    expected_shape: &[usize],
-    use_f32: bool,
-) -> PyResult<Option<FloatBufND<'py>>> {
-    let Some(val) = obj.filter(|v| !v.is_none()) else {
-        return Ok(None);
-    };
-    let buf = borrow_float_nd_c(py, val, name, use_f32)?;
-    if buf.shape() != expected_shape {
-        return Err(value_err(format!(
-            "{name} shape {:?} does not match expected shape {expected_shape:?}",
-            buf.shape()
-        )));
-    }
-    Ok(Some(buf))
-}
-
-#[inline(never)]
-pub(super) fn borrow_float_2d_req<'py>(
-    py: Python<'py>,
-    items: &[(&str, &Bound<'py, PyAny>)],
-    use_f32: bool,
-) -> PyResult<(usize, usize, Vec<FloatBuf2D<'py>>)> {
-    let mut bufs = Vec::with_capacity(items.len());
-    let mut expected: Option<(usize, usize)> = None;
-    for &(name, obj) in items {
-        let buf = borrow_float_2d_c(py, obj, name, use_f32)?;
-        let shp = buf.shape();
-        match expected {
-            None => expected = Some(shp),
-            Some(exp) if shp != exp => {
-                return Err(value_err(format!(
-                    "{name} shape {shp:?} does not match expected shape {exp:?}"
-                )));
-            }
-            _ => {}
-        }
-        bufs.push(buf);
-    }
-    let (nlev, ncol) = expected.unwrap_or((0, 0));
-    Ok((nlev, ncol, bufs))
-}
-
-#[inline(never)]
-pub(super) fn borrow_float_1d_checked<'py>(
-    py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    expected_len: usize,
-    use_f32: bool,
-) -> PyResult<FloatBuf1D<'py>> {
-    let buf = borrow_float_1d(py, obj, name, use_f32)?;
-    let got = match buf.as_slice() {
-        FloatSlice::F32(s) => s.len(),
-        FloatSlice::F64(s) => s.len(),
-    };
-    if got != expected_len {
-        return Err(value_err(format!(
-            "{name} has {got} elements, expected {expected_len}"
-        )));
-    }
-    Ok(buf)
-}
-
-#[inline(never)]
-fn bufs_nd_to_f64<'a>(bufs: &'a [FloatBufND<'_>]) -> Vec<Cow<'a, [f64]>> {
-    bufs.iter().map(|b| b.as_slice().as_f64_cow()).collect()
-}
-
-#[inline(never)]
-pub(super) fn bufs_2d_to_f64<'a>(bufs: &'a [FloatBuf2D<'_>]) -> Vec<Cow<'a, [f64]>> {
-    bufs.iter().map(|b| b.as_slice().as_f64_cow()).collect()
-}
-
-#[inline(never)]
-pub(super) fn into_pyarray_f64_or_f32<'py>(
-    py: Python<'py>,
-    data: Vec<f64>,
-    shape: &[usize],
-    as_f32: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    if as_f32 {
-        let out_f32: Vec<f32> = data.into_iter().map(|v| v as f32).collect();
-        into_pyarray_dyn(py, out_f32, shape)
-    } else {
-        into_pyarray_dyn(py, data, shape)
-    }
-}
-
-#[inline(never)]
-pub(super) fn box_dict_f64_or_f32<'py>(
-    py: Python<'py>,
-    entries: Vec<(&str, Vec<f64>)>,
-    shape: &[usize],
-    as_f32: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let dict = PyDict::new(py);
-    for (name, vec) in entries {
-        dict.set_item(name, into_pyarray_f64_or_f32(py, vec, shape, as_f32)?)?;
-    }
-    Ok(dict)
-}
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn box_mcica_dict<'py>(
+fn box_mcica_dict<'py, T: Element>(
     py: Python<'py>,
     kncldy: Vec<i32>,
-    pliqwcin_s: Vec<f64>,
-    picewcin_s: Vec<f64>,
-    psnowcin_s: Vec<f64>,
+    pliqwcin_s: Vec<T>,
+    picewcin_s: Vec<T>,
+    psnowcin_s: Vec<T>,
     nx_loc: usize,
     nlev: usize,
     ncol: usize,
-    as_f32: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     let shape_3d = [nx_loc, nlev, ncol];
     dict.set_item("kncldy", into_pyarray1(py, kncldy))?;
-    dict.set_item(
-        "pliqwcin_s",
-        into_pyarray_f64_or_f32(py, pliqwcin_s, &shape_3d, as_f32)?,
-    )?;
-    dict.set_item(
-        "picewcin_s",
-        into_pyarray_f64_or_f32(py, picewcin_s, &shape_3d, as_f32)?,
-    )?;
-    dict.set_item(
-        "psnowcin_s",
-        into_pyarray_f64_or_f32(py, psnowcin_s, &shape_3d, as_f32)?,
-    )?;
+    dict.set_item("pliqwcin_s", into_pyarray_dyn(py, pliqwcin_s, &shape_3d)?)?;
+    dict.set_item("picewcin_s", into_pyarray_dyn(py, picewcin_s, &shape_3d)?)?;
+    dict.set_item("psnowcin_s", into_pyarray_dyn(py, psnowcin_s, &shape_3d)?)?;
     Ok(dict)
 }
-
-// ---------------------------------------------------------------------------
-// 7 Lean Non-Generic f64-Core PyO3 Entrypoints
-// ---------------------------------------------------------------------------
 
 fn parse_xfu_stat(obj: Option<&Bound<'_, PyAny>>) -> PyResult<PrecipXfuStat> {
     parse_enum_arg(
@@ -236,6 +97,55 @@ fn extract_opt_xcw(
         .map_err(error_to_py)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_mcica_typed<'py, T: FfiFloat + FullposFloat>(
+    py: Python<'py>,
+    items_2d: &[(&str, &Bound<'py, PyAny>)],
+    pglat: &Bound<'py, PyAny>,
+    pglon: &Bound<'py, PyAny>,
+    n_sub: usize,
+    ldpph: bool,
+    ldmaxran: bool,
+    xcw_tbl: Option<&McicaXcwTable>,
+    mc: Option<&McicaConstants>,
+    tc: Option<&ThermodynamicConstants>,
+    is_clouds_mode: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (nlev, ncol, bufs2d) = borrow_2d_cols::<T>(py, items_2d)?;
+    let s2d = slices_of(&bufs2d);
+    let sfc = borrow_opt_typed::<T>(
+        py,
+        &[("pglat", Some(pglat)), ("pglon", Some(pglon))],
+        &[ncol],
+    )?;
+    let lat = sfc[0].as_ref().expect("some").as_slice();
+    let lon = sfc[1].as_ref().expect("some").as_slice();
+    let res = detach_scoped(py, || {
+        if is_clouds_mode {
+            diagnose_mcica_clouds_batch_with_constants::<T>(
+                s2d[0], s2d[1], s2d[2], s2d[3], s2d[4], s2d[5], lat, lon, s2d[6], s2d[7], s2d[8],
+                nlev, ncol, n_sub, ldpph, ldmaxran, xcw_tbl, mc, tc,
+            )
+        } else {
+            diagnose_mcica_generator_batch_with_constants::<T>(
+                s2d[0], s2d[1], s2d[2], s2d[3], s2d[4], lat, lon, s2d[5], s2d[6], s2d[7], nlev,
+                ncol, n_sub, ldpph, ldmaxran, xcw_tbl, mc,
+            )
+        }
+    })
+    .map_err(error_to_py)?;
+    box_mcica_dict(
+        py,
+        res.kncldy,
+        res.pliqwcin_s,
+        res.picewcin_s,
+        res.psnowcin_s,
+        n_sub,
+        nlev,
+        ncol,
+    )
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_mcica_py<'py>(
@@ -262,69 +172,50 @@ fn run_mcica_py<'py>(
     let use_f32 = items_2d.iter().all(|(_, obj)| is_f32_ndarray(py, obj))
         && is_f32_ndarray(py, pglat)
         && is_f32_ndarray(py, pglon);
-    let (nlev, ncol, bufs2d) = borrow_float_2d_req(py, items_2d, use_f32)?;
-    let lat_buf = borrow_float_1d_checked(py, pglat, "pglat", ncol, use_f32)?;
-    let lon_buf = borrow_float_1d_checked(py, pglon, "pglon", ncol, use_f32)?;
-    let cows2d = bufs_2d_to_f64(&bufs2d);
-    let lat_cow = lat_buf.as_slice().as_f64_cow();
-    let lon_cow = lon_buf.as_slice().as_f64_cow();
-    let res = detach_scoped(py, || {
-        if is_clouds_mode {
-            diagnose_mcica_clouds_batch_with_constants::<f64>(
-                &cows2d[0],
-                &cows2d[1],
-                &cows2d[2],
-                &cows2d[3],
-                &cows2d[4],
-                &cows2d[5],
-                &lat_cow,
-                &lon_cow,
-                &cows2d[6],
-                &cows2d[7],
-                &cows2d[8],
-                nlev,
-                ncol,
-                n_sub,
-                ldpph,
-                ldmaxran,
-                xcw_tbl.as_ref(),
-                mc.as_ref(),
-                tc.as_ref(),
-            )
-        } else {
-            diagnose_mcica_generator_batch_with_constants::<f64>(
-                &cows2d[0],
-                &cows2d[1],
-                &cows2d[2],
-                &cows2d[3],
-                &cows2d[4],
-                &lat_cow,
-                &lon_cow,
-                &cows2d[5],
-                &cows2d[6],
-                &cows2d[7],
-                nlev,
-                ncol,
-                n_sub,
-                ldpph,
-                ldmaxran,
-                xcw_tbl.as_ref(),
-                mc.as_ref(),
-            )
-        }
+    dispatch_f32_f64!(
+        use_f32,
+        run_mcica_typed,
+        (
+            py,
+            items_2d,
+            pglat,
+            pglon,
+            n_sub,
+            ldpph,
+            ldmaxran,
+            xcw_tbl.as_ref(),
+            mc.as_ref(),
+            tc.as_ref(),
+            is_clouds_mode
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hydrometeor_vis_typed<'py, T: FfiFloat + FullposFloat>(
+    py: Python<'py>,
+    rho: &Bound<'py, PyAny>,
+    qr: &Bound<'py, PyAny>,
+    qi: &Bound<'py, PyAny>,
+    qs: &Bound<'py, PyAny>,
+    qg: &Bound<'py, PyAny>,
+    beta_cloud_km: Option<&Bound<'py, PyAny>>,
+    vc: Option<&MeteoFranceVisibilityConstants>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (shape, bufs) = borrow_req_typed::<T>(
+        py,
+        &[("rho", rho), ("qr", qr), ("qi", qi), ("qs", qs), ("qg", qg)],
+    )?;
+    let opt_bc = borrow_opt_typed::<T>(py, &[("beta_cloud_km", beta_cloud_km)], &shape)?;
+    let s = slices_of(&bufs);
+    let bc = opt_slices_of(&opt_bc);
+    let out = detach_scoped(py, || {
+        diagnose_hydrometeor_visibility_batch_with_constants::<T>(
+            s[0], s[1], s[2], s[3], s[4], bc[0], vc,
+        )
     })
     .map_err(error_to_py)?;
-    box_mcica_dict(
-        py,
-        res.kncldy,
-        res.pliqwcin_s,
-        res.picewcin_s,
-        res.psnowcin_s,
-        n_sub,
-        nlev,
-        ncol,
-        use_f32,
-    )
+    into_pyarray_dyn(py, out, &shape)
 }
 
 /// Diagnose Stoelinga–Warner (1999) hydrometeor visibility `[m]`.
@@ -349,27 +240,27 @@ fn physics_diagnose_hydrometeor_visibility<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let vc = extract_mf_vis_constants(py, visibility_constants)?;
     let use_f32 = all_f32(py, &[rho, qr, qi, qs, qg], &[beta_cloud_km]);
-    let (shape, bufs) = borrow_float_req_nd(
-        py,
-        &[("rho", rho), ("qr", qr), ("qi", qi), ("qs", qs), ("qg", qg)],
+    dispatch_f32_f64!(
         use_f32,
-    )?;
-    let opt_bc = borrow_float_opt_nd(py, beta_cloud_km, "beta_cloud_km", &shape, use_f32)?;
-    let cows = bufs_nd_to_f64(&bufs);
-    let bc_cow = opt_bc.as_ref().map(|b| b.as_slice().as_f64_cow());
+        run_hydrometeor_vis_typed,
+        (py, rho, qr, qi, qs, qg, beta_cloud_km, vc.as_ref())
+    )
+}
+
+fn run_dprecips_xfu_typed<'py, T: FfiFloat + FullposFloat>(
+    py: Python<'py>,
+    dprecips: &Bound<'py, PyAny>,
+    eff_stat: PrecipXfuStat,
+    reset: bool,
+    pc: Option<&MeteoFrancePrecipConstants>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (ndtprec, ncol, bufs) = borrow_2d_cols::<T>(py, &[("dprecips", dprecips)])?;
+    let d_slice = bufs[0].as_slice();
     let out = detach_scoped(py, || {
-        diagnose_hydrometeor_visibility_batch_with_constants::<f64>(
-            &cows[0],
-            &cows[1],
-            &cows[2],
-            &cows[3],
-            &cows[4],
-            bc_cow.as_deref(),
-            vc.as_ref(),
-        )
+        diagnose_dprecips_xfu_batch_with_constants::<T>(d_slice, ndtprec, ncol, eff_stat, reset, pc)
     })
     .map_err(error_to_py)?;
-    into_pyarray_f64_or_f32(py, out, &shape, use_f32)
+    into_pyarray_dyn(py, out, &[ncol])
 }
 
 /// Aggregate `(ndtprec, ncol)` precipitation-type diagnostics following `DPRECIPS_XFU`.
@@ -392,21 +283,68 @@ fn physics_diagnose_dprecips_xfu<'py>(
     let eff_stat = parse_xfu_stat(stat)?;
     let pc = extract_mf_precip_constants(py, precip_constants)?;
     let use_f32 = all_f32(py, &[dprecips], &[]);
-    let buf = borrow_float_2d_c(py, dprecips, "dprecips", use_f32)?;
-    let (ndtprec, ncol) = buf.shape();
-    let d_cow = buf.as_slice().as_f64_cow();
-    let out = detach_scoped(py, || {
-        diagnose_dprecips_xfu_batch_with_constants::<f64>(
-            &d_cow,
-            ndtprec,
-            ncol,
-            eff_stat,
-            reset,
-            pc.as_ref(),
+    dispatch_f32_f64!(
+        use_f32,
+        run_dprecips_xfu_typed,
+        (py, dprecips, eff_stat, reset, pc.as_ref())
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ac_cloud_model_typed<'py, T: FfiFloat + FullposFloat>(
+    py: Python<'py>,
+    pdelp: &Bound<'py, PyAny>,
+    pneb: &Bound<'py, PyAny>,
+    pqi: &Bound<'py, PyAny>,
+    pql: &Bound<'py, PyAny>,
+    pr: &Bound<'py, PyAny>,
+    paprsf: &Bound<'py, PyAny>,
+    pt: &Bound<'py, PyAny>,
+    pepsneb: f64,
+    tc: Option<&ThermodynamicConstants>,
+    oc: Option<&AcranebCloudOpticsConstants>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (nlev, ncol, bufs) = borrow_2d_cols::<T>(
+        py,
+        &[
+            ("pdelp", pdelp),
+            ("pneb", pneb),
+            ("pqi", pqi),
+            ("pql", pql),
+            ("pr", pr),
+            ("paprsf", paprsf),
+            ("pt", pt),
+        ],
+    )?;
+    let s = slices_of(&bufs);
+    let res = detach_scoped(py, || {
+        diagnose_ac_cloud_model_batch_with_constants::<T>(
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], pepsneb, nlev, ncol, tc, oc,
         )
     })
     .map_err(error_to_py)?;
-    into_pyarray_f64_or_f32(py, out, &[ncol], use_f32)
+    box_dict(
+        py,
+        vec![
+            ("bsfsi", res.bsfsi),
+            ("bsfsl", res.bsfsl),
+            ("bsfti", res.bsfti),
+            ("bsftl", res.bsftl),
+            ("eoasi", res.eoasi),
+            ("eoasl", res.eoasl),
+            ("eoati", res.eoati),
+            ("eoatl", res.eoatl),
+            ("eodsi", res.eodsi),
+            ("eodsl", res.eodsl),
+            ("eodti", res.eodti),
+            ("eodtl", res.eodtl),
+            ("usai", res.usai),
+            ("usal", res.usal),
+            ("usbi", res.usbi),
+            ("usbl", res.usbl),
+        ],
+        &[nlev, ncol],
+    )
 }
 
 /// Compute OpenIFS CY50R1 ACRANEB (`AC_CLOUD_MODEL`) cloud optical properties.
@@ -436,7 +374,41 @@ fn physics_diagnose_ac_cloud_model<'py>(
     let tc = extract_constants(py, constants)?;
     let oc = extract_acraneb_constants(py, optics_constants)?;
     let use_f32 = all_f32(py, &[pdelp, pneb, pqi, pql, pr, paprsf, pt], &[]);
-    let (nlev, ncol, bufs) = borrow_float_2d_req(
+    dispatch_f32_f64!(
+        use_f32,
+        run_ac_cloud_model_typed,
+        (
+            py,
+            pdelp,
+            pneb,
+            pqi,
+            pql,
+            pr,
+            paprsf,
+            pt,
+            pepsneb,
+            tc.as_ref(),
+            oc.as_ref()
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ac_cloud_model2_typed<'py, T: FfiFloat + FullposFloat>(
+    py: Python<'py>,
+    pdelp: &Bound<'py, PyAny>,
+    pneb: &Bound<'py, PyAny>,
+    pqi: &Bound<'py, PyAny>,
+    pql: &Bound<'py, PyAny>,
+    pr: &Bound<'py, PyAny>,
+    paprsf: &Bound<'py, PyAny>,
+    pt: &Bound<'py, PyAny>,
+    pdeosa: &Bound<'py, PyAny>,
+    daylight_mask: Option<&Bound<'py, PyAny>>,
+    tc: Option<&ThermodynamicConstants>,
+    oc: Option<&Acraneb2CloudOpticsConstants>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (nlev, ncol, bufs) = borrow_2d_cols::<T>(
         py,
         &[
             ("pdelp", pdelp),
@@ -447,27 +419,38 @@ fn physics_diagnose_ac_cloud_model<'py>(
             ("paprsf", paprsf),
             ("pt", pt),
         ],
-        use_f32,
     )?;
-    let cows = bufs_2d_to_f64(&bufs);
+    let pdeosa_buf = borrow_nd_c::<T>(py, pdeosa, "pdeosa", T::DTYPE_NAME)?;
+    if pdeosa_buf.shape() != [nlev + 1, ncol] {
+        return Err(value_err(format!(
+            "pdeosa shape {:?} does not match expected [{}, {ncol}]",
+            pdeosa_buf.shape(),
+            nlev + 1
+        )));
+    }
+    let mask_buf = borrow_optional_bool_mask_1d(py, daylight_mask, ncol, "daylight_mask")?;
+    let s = slices_of(&bufs);
+    let deosa_slice = pdeosa_buf.as_slice();
+    let mask_slice = mask_buf.as_ref().map(|m| m.as_slice());
     let res = detach_scoped(py, || {
-        diagnose_ac_cloud_model_batch_with_constants::<f64>(
-            &cows[0],
-            &cows[1],
-            &cows[2],
-            &cows[3],
-            &cows[4],
-            &cows[5],
-            &cows[6],
-            pepsneb,
+        diagnose_ac_cloud_model2_batch_with_constants::<T>(
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            s[4],
+            s[5],
+            s[6],
+            deosa_slice,
+            mask_slice,
             nlev,
             ncol,
-            tc.as_ref(),
-            oc.as_ref(),
+            tc,
+            oc,
         )
     })
     .map_err(error_to_py)?;
-    box_dict_f64_or_f32(
+    box_dict(
         py,
         vec![
             ("bsfsi", res.bsfsi),
@@ -482,13 +465,14 @@ fn physics_diagnose_ac_cloud_model<'py>(
             ("eodsl", res.eodsl),
             ("eodti", res.eodti),
             ("eodtl", res.eodtl),
+            ("eos_i_dir", res.eos_i_dir),
+            ("eos_l_dir", res.eos_l_dir),
             ("usai", res.usai),
             ("usal", res.usal),
             ("usbi", res.usbi),
             ("usbl", res.usbl),
         ],
         &[nlev, ncol],
-        use_f32,
     )
 }
 
@@ -520,66 +504,23 @@ fn physics_diagnose_ac_cloud_model2<'py>(
     let tc = extract_constants(py, constants)?;
     let oc = extract_acraneb2_constants(py, optics_constants)?;
     let use_f32 = all_f32(py, &[pdelp, pneb, pqi, pql, pr, paprsf, pt, pdeosa], &[]);
-    let (nlev, ncol, bufs) = borrow_float_2d_req(
-        py,
-        &[
-            ("pdelp", pdelp),
-            ("pneb", pneb),
-            ("pqi", pqi),
-            ("pql", pql),
-            ("pr", pr),
-            ("paprsf", paprsf),
-            ("pt", pt),
-        ],
+    dispatch_f32_f64!(
         use_f32,
-    )?;
-    let pdeosa_buf = borrow_float_2d_c_checked(py, pdeosa, "pdeosa", (nlev + 1, ncol), use_f32)?;
-    let mask_buf = borrow_optional_bool_mask_1d(py, daylight_mask, ncol, "daylight_mask")?;
-    let cows = bufs_2d_to_f64(&bufs);
-    let deosa_cow = pdeosa_buf.as_slice().as_f64_cow();
-    let mask_slice = mask_buf.as_ref().map(|m| m.as_slice());
-    let res = detach_scoped(py, || {
-        diagnose_ac_cloud_model2_batch_with_constants::<f64>(
-            &cows[0],
-            &cows[1],
-            &cows[2],
-            &cows[3],
-            &cows[4],
-            &cows[5],
-            &cows[6],
-            &deosa_cow,
-            mask_slice,
-            nlev,
-            ncol,
+        run_ac_cloud_model2_typed,
+        (
+            py,
+            pdelp,
+            pneb,
+            pqi,
+            pql,
+            pr,
+            paprsf,
+            pt,
+            pdeosa,
+            daylight_mask,
             tc.as_ref(),
-            oc.as_ref(),
+            oc.as_ref()
         )
-    })
-    .map_err(error_to_py)?;
-    box_dict_f64_or_f32(
-        py,
-        vec![
-            ("bsfsi", res.bsfsi),
-            ("bsfsl", res.bsfsl),
-            ("bsfti", res.bsfti),
-            ("bsftl", res.bsftl),
-            ("eoasi", res.eoasi),
-            ("eoasl", res.eoasl),
-            ("eoati", res.eoati),
-            ("eoatl", res.eoatl),
-            ("eodsi", res.eodsi),
-            ("eodsl", res.eodsl),
-            ("eodti", res.eodti),
-            ("eodtl", res.eodtl),
-            ("eos_i_dir", res.eos_i_dir),
-            ("eos_l_dir", res.eos_l_dir),
-            ("usai", res.usai),
-            ("usal", res.usal),
-            ("usbi", res.usbi),
-            ("usbl", res.usbl),
-        ],
-        &[nlev, ncol],
-        use_f32,
     )
 }
 

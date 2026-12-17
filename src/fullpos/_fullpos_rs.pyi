@@ -8269,6 +8269,32 @@ class StreamingConservativeRemapAccumulator:
         positive_definite: bool = False,
         input_itemsize: int = 8,
     ) -> StreamingConservativeRemapAccumulator: ...
+    @staticmethod
+    def hybrid_to_hybrid(
+        ak: Any,
+        bk: Any,
+        ps: Any,
+        tgt_ak: Any,
+        tgt_bk: Any,
+        tgt_ps: Any = None,
+        method: str = "ppm",
+        out_of_bounds: str = "nan",
+        positive_definite: bool = False,
+        input_itemsize: int = 8,
+    ) -> StreamingConservativeRemapAccumulator: ...
+    @staticmethod
+    def pressures_to_hybrid(
+        ncol: int,
+        nlev: int,
+        tgt_ak: Any,
+        tgt_bk: Any,
+        tgt_ps: Any,
+        src_p_half_1d: Any = None,
+        method: str = "ppm",
+        out_of_bounds: str = "nan",
+        positive_definite: bool = False,
+        input_itemsize: int = 8,
+    ) -> StreamingConservativeRemapAccumulator: ...
     @property
     def ncol(self) -> int: ...
     @property
@@ -8715,6 +8741,10 @@ class StreamingVerticalVelocityAccumulator:
         div_chunk: Any,
         *,
         u_grad_lnps_chunk: Any | None = None,
+        u_chunk: Any | None = None,
+        v_chunk: Any | None = None,
+        grad_lnps_x: Any | None = None,
+        grad_lnps_y: Any | None = None,
         temperature_chunk: Any | None = None,
         specific_humidity_chunk: Any | None = None,
         k_start: int | None = None,

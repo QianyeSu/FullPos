@@ -1989,6 +1989,79 @@ impl_streaming_pymethods!(
             Ok(Self { inner })
         }
 
+        #[staticmethod]
+        #[pyo3(signature = (ak, bk, ps, tgt_ak, tgt_bk, tgt_ps=None, method="ppm", out_of_bounds="nan", positive_definite=false, input_itemsize=8))]
+        #[allow(clippy::too_many_arguments)]
+        fn hybrid_to_hybrid(
+            ak: &Bound<'_, PyAny>,
+            bk: &Bound<'_, PyAny>,
+            ps: &Bound<'_, PyAny>,
+            tgt_ak: &Bound<'_, PyAny>,
+            tgt_bk: &Bound<'_, PyAny>,
+            tgt_ps: Option<&Bound<'_, PyAny>>,
+            method: &str,
+            out_of_bounds: &str,
+            positive_definite: bool,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let ak_v = extract_1d_f64(ak, "ak")?;
+            let bk_v = extract_1d_f64(bk, "bk")?;
+            let ps_v = extract_flat_f64(ps, "ps")?;
+            let tgt_ak_v = extract_1d_f64(tgt_ak, "tgt_ak")?;
+            let tgt_bk_v = extract_1d_f64(tgt_bk, "tgt_bk")?;
+            let tgt_ps_v = tgt_ps
+                .filter(|x| !x.is_none())
+                .map(|x| extract_flat_f64(x, "tgt_ps"))
+                .transpose()?;
+            let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
+            let inner = RsStreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+                &ak_v,
+                &bk_v,
+                &ps_v,
+                &tgt_ak_v,
+                &tgt_bk_v,
+                tgt_ps_v.as_deref(),
+                cfg,
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
+        }
+
+        #[staticmethod]
+        #[pyo3(signature = (ncol, nlev, tgt_ak, tgt_bk, tgt_ps, src_p_half_1d=None, method="ppm", out_of_bounds="nan", positive_definite=false, input_itemsize=8))]
+        #[allow(clippy::too_many_arguments)]
+        fn pressures_to_hybrid(
+            ncol: usize,
+            nlev: usize,
+            tgt_ak: &Bound<'_, PyAny>,
+            tgt_bk: &Bound<'_, PyAny>,
+            tgt_ps: &Bound<'_, PyAny>,
+            src_p_half_1d: Option<&Bound<'_, PyAny>>,
+            method: &str,
+            out_of_bounds: &str,
+            positive_definite: bool,
+            input_itemsize: usize,
+        ) -> PyResult<Self> {
+            let src_v = extract_opt_1d_f64(src_p_half_1d, "src_p_half_1d")?;
+            let tgt_ak_v = extract_1d_f64(tgt_ak, "tgt_ak")?;
+            let tgt_bk_v = extract_1d_f64(tgt_bk, "tgt_bk")?;
+            let tgt_ps_v = extract_flat_f64(tgt_ps, "tgt_ps")?;
+            let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
+            let inner = RsStreamingConservativeRemapAccumulator::new_pressures_to_hybrid(
+                ncol,
+                nlev,
+                src_v.as_deref(),
+                &tgt_ak_v,
+                &tgt_bk_v,
+                &tgt_ps_v,
+                cfg,
+                input_itemsize,
+            )
+            .map_err(error_to_py)?;
+            Ok(Self { inner })
+        }
+
         #[pyo3(signature = (k_start, k_stop, values, src_p_half=None))]
         fn update(
             &mut self,

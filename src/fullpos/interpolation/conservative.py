@@ -2750,23 +2750,26 @@ def caas_filter(
             return None
         if is_dataarray(aux):
             if leading_dims is not None and hdims is not None and set(aux.dims) == set(leading_dims) | set(hdims):
-                arr_aux = np.asarray(aux.transpose(*leading_dims, *hdims).values, dtype=np.float64)
+                raw_aux = aux.transpose(*leading_dims, *hdims).values
             elif hdims is not None and set(aux.dims) == set(hdims):
-                arr_aux = np.asarray(aux.transpose(*hdims).values, dtype=np.float64)
+                raw_aux = aux.transpose(*hdims).values
             else:
-                arr_aux = np.asarray(aux.values, dtype=np.float64)
+                raw_aux = aux.values
         else:
-            arr_aux = np.asarray(aux, dtype=np.float64)
+            raw_aux = aux
+        arr_raw = np.asarray(raw_aux)
+        target_dtype = np.float32 if arr_raw.dtype == np.float32 else np.float64
+        arr_aux = np.asarray(arr_raw, dtype=target_dtype)
         if arr_aux.shape == horiz_shape or arr_aux.shape == (n_pts,):
-            return np.ascontiguousarray(arr_aux, dtype=np.float64).reshape((n_pts,))
+            return np.ascontiguousarray(arr_aux, dtype=target_dtype).reshape((n_pts,))
         full_shape = leading_shape + horiz_shape
         nfields = 1 if not leading_shape else int(np.prod(leading_shape))
         if leading_shape and (arr_aux.shape == full_shape or arr_aux.shape == (nfields, n_pts)):
-            return np.ascontiguousarray(arr_aux, dtype=np.float64).reshape((nfields, n_pts))
+            return np.ascontiguousarray(arr_aux, dtype=target_dtype).reshape((nfields, n_pts))
         if leading_shape and da_dims is None and arr_aux.ndim == len(full_shape):
             moved_aux, moved_lead, _ = _move_horiz_to_end(arr_aux, horiz_shape, axis)
             if moved_lead == leading_shape:
-                return np.ascontiguousarray(moved_aux, dtype=np.float64).reshape((nfields, n_pts))
+                return np.ascontiguousarray(moved_aux, dtype=target_dtype).reshape((nfields, n_pts))
         raise ValueError(
             f"{name} shape {arr_aux.shape} does not match horizontal shape {horiz_shape} or full shape {full_shape}"
         )

@@ -303,6 +303,25 @@ def diagnose_potential_vorticity(
             chunks=chunks,
         )
 
+    pv_prog_fields = [
+        obj
+        for obj in (
+            u,
+            v,
+            temperature,
+            relative_vorticity,
+            temperature_meridional_gradient,
+            temperature_zonal_gradient,
+            spm,
+            spl,
+            kappa,
+            specific_humidity,
+        )
+        if obj is not None
+    ]
+    use_f32 = all(np.dtype(obj.dtype) == np.float32 for obj in pv_prog_fields)
+    work_dtype = np.dtype(np.float32 if use_f32 else np.float64)
+
     eff_ntrunc: int | None = None
     if needs_ectrans:
         assert grid is not None and horizontal_dims is not None
@@ -315,6 +334,7 @@ def diagnose_potential_vorticity(
                 exclude_dims=(hybrid_dim, *horizontal_dims),
                 vdim=hybrid_dim,
                 n_fields=8,
+                itemsize=work_dtype.itemsize,
                 vertical_streaming_supported=False,
             )
     else:
@@ -326,6 +346,7 @@ def diagnose_potential_vorticity(
                 exclude_dims=(hybrid_dim,),
                 vdim=hybrid_dim,
                 n_fields=8,
+                itemsize=work_dtype.itemsize,
                 vertical_streaming_supported=False,
             )
     selections = list(leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=lead_chunks))
@@ -333,24 +354,24 @@ def diagnose_potential_vorticity(
     _vertical_native = _get_vertical_native()
     nlev = int(temperature.sizes[hybrid_dim])
     single_chunk = len(selections) == 1
-    pv_values = None if single_chunk else np.empty(temperature.shape, dtype=np.float64)
-    theta_values = None if single_chunk else np.empty(temperature.shape, dtype=np.float64)
+    pv_values = None if single_chunk else np.empty(temperature.shape, dtype=work_dtype)
+    theta_values = None if single_chunk else np.empty(temperature.shape, dtype=work_dtype)
 
     def _opt_hybrid_flat(
         opt_da: xr.DataArray | None, fallback_arr: np.ndarray | None, sel: dict[str, slice], h_axis: int
     ) -> np.ndarray:
         if opt_da is not None:
-            return flatten_hybrid_columns(opt_da.isel(sel) if sel else opt_da, hybrid_dim)
+            return flatten_hybrid_columns(opt_da.isel(sel) if sel else opt_da, hybrid_dim, dtype=work_dtype)
         assert fallback_arr is not None
-        return _flatten_hybrid_array(fallback_arr, h_axis)
+        return _flatten_hybrid_array(fallback_arr, h_axis, dtype=work_dtype)
 
     def _opt_surface_flat(
         opt_da: xr.DataArray | None, fallback_arr: np.ndarray | None, sel: dict[str, slice]
     ) -> np.ndarray:
         if opt_da is not None:
-            return flatten_surface_columns(slice_aligned(opt_da, sel))
+            return _flatten_surface_typed(slice_aligned(opt_da, sel), work_dtype)
         assert fallback_arr is not None
-        return np.ascontiguousarray(fallback_arr, dtype=np.float64).reshape(-1)
+        return np.ascontiguousarray(fallback_arr, dtype=work_dtype).reshape(-1)
 
     with scoped_threads(num_threads):
         for selection in selections:
@@ -372,6 +393,7 @@ def diagnose_potential_vorticity(
                     horizontal_dims=horizontal_dims,
                     hybrid_dim=hybrid_dim,
                     ntrunc=eff_ntrunc,
+                    work_dtype=work_dtype,
                 )
             h_axis = t_b.dims.index(hybrid_dim)
             rv_flat = _opt_hybrid_flat(relative_vorticity, rv_arr, selection, h_axis)
@@ -381,19 +403,21 @@ def diagnose_potential_vorticity(
             spl_flat = _opt_surface_flat(spl, spl_arr, selection)
 
             if kappa is not None:
-                kappa_flat = flatten_hybrid_columns(kappa.isel(selection) if selection else kappa, hybrid_dim)
+                kappa_flat = flatten_hybrid_columns(
+                    kappa.isel(selection) if selection else kappa, hybrid_dim, dtype=work_dtype
+                )
             else:
                 assert specific_humidity is not None
                 q_b = specific_humidity.isel(selection) if selection else specific_humidity
                 kappa_flat = _vertical_native.gprcp_kappa(
-                    flatten_hybrid_columns(q_b, hybrid_dim),
+                    flatten_hybrid_columns(q_b, hybrid_dim, dtype=work_dtype),
                     constants=tc,
                 )
 
             pv_native, theta_native = _vertical_native.diagnose_potential_vorticity(
-                flatten_hybrid_columns(u_b, hybrid_dim),
-                flatten_hybrid_columns(v_b, hybrid_dim),
-                flatten_hybrid_columns(t_b, hybrid_dim),
+                flatten_hybrid_columns(u_b, hybrid_dim, dtype=work_dtype),
+                flatten_hybrid_columns(v_b, hybrid_dim, dtype=work_dtype),
+                flatten_hybrid_columns(t_b, hybrid_dim, dtype=work_dtype),
                 rv_flat,
                 tm_flat,
                 tl_flat,
@@ -437,12 +461,13 @@ def diagnose_potential_vorticity(
     return PotentialVorticityDiagnostic(potential_vorticity=pv, potential_temperature=theta)
 
 
-def _flatten_hybrid_array(arr: np.ndarray, h_axis: int) -> np.ndarray:
+def _flatten_hybrid_array(arr: np.ndarray, h_axis: int, dtype: np.dtype = np.dtype(np.float64)) -> np.ndarray:
+    target = np.dtype(dtype)
     moved = arr if h_axis == arr.ndim - 1 else np.moveaxis(arr, h_axis, -1)
     nlev = arr.shape[h_axis]
-    if moved.dtype == np.float64 and moved.flags.c_contiguous:
+    if moved.dtype == target and moved.flags.c_contiguous:
         return moved.reshape((-1, nlev))
-    return np.ascontiguousarray(moved, dtype=np.float64).reshape((-1, nlev))
+    return np.ascontiguousarray(moved, dtype=target).reshape((-1, nlev))
 
 
 def _validate_pv_core_inputs(
@@ -497,6 +522,7 @@ def _run_ectrans_diagnostics_block(
     horizontal_dims: tuple[str, ...],
     hybrid_dim: str,
     ntrunc: int,
+    work_dtype: np.dtype = np.dtype(np.float64),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run one native ECTRANS diagnostic block for PV preparation."""
     _ectrans = _get_ectrans_mod()
@@ -510,37 +536,39 @@ def _run_ectrans_diagnostics_block(
     if point_count != grid.size:
         raise ValueError(f"horizontal dimensions contain {point_count} points, but {grid.name} expects {grid.size}")
 
-    u_flat = _flatten_grid_block(u, (*leading_dims, hybrid_dim, *horizontal_dims), horizontal_dims)
-    v_flat = _flatten_grid_block(v, (*leading_dims, hybrid_dim, *horizontal_dims), horizontal_dims)
-    t_flat = _flatten_grid_block(temperature, (*leading_dims, hybrid_dim, *horizontal_dims), horizontal_dims)
-    sp_flat = _flatten_grid_block(surface_pressure, (*leading_dims, *horizontal_dims), horizontal_dims)
+    u_flat = _flatten_grid_block(u, (*leading_dims, hybrid_dim, *horizontal_dims), horizontal_dims, dtype=work_dtype)
+    v_flat = _flatten_grid_block(v, (*leading_dims, hybrid_dim, *horizontal_dims), horizontal_dims, dtype=work_dtype)
+    t_flat = _flatten_grid_block(temperature, (*leading_dims, hybrid_dim, *horizontal_dims), horizontal_dims, dtype=work_dtype)
+    sp_flat = _flatten_grid_block(surface_pressure, (*leading_dims, *horizontal_dims), horizontal_dims, dtype=np.dtype(np.float64))
     if np.any(sp_flat <= 0.0):
         raise ValueError("surface_pressure must be positive to derive ln(surface_pressure) gradients")
-    scalars = np.concatenate([t_flat, np.log(sp_flat)], axis=0)
+    ln_sp = np.log(sp_flat).astype(work_dtype, copy=False)
+    scalars = np.concatenate([t_flat, ln_sp], axis=0)
+    sp_scale = sp_flat.astype(work_dtype, copy=False)
 
     vort_flat, _div_flat, scalar_ns_flat, scalar_ew_flat = _ectrans.vector_scalar_diagnostics(
-        np.ascontiguousarray(u_flat, dtype=np.float64),
-        np.ascontiguousarray(v_flat, dtype=np.float64),
-        np.ascontiguousarray(scalars, dtype=np.float64),
+        np.ascontiguousarray(u_flat, dtype=work_dtype),
+        np.ascontiguousarray(v_flat, dtype=work_dtype),
+        np.ascontiguousarray(scalars, dtype=work_dtype),
         _native_pl(grid),
         int(ntrunc),
     )
     scalar_count_3d = nlead * nlev
-    tm_flat = np.asarray(scalar_ns_flat[:scalar_count_3d], dtype=np.float64)
-    tl_flat = np.asarray(scalar_ew_flat[:scalar_count_3d], dtype=np.float64)
-    spm_flat = np.asarray(scalar_ns_flat[scalar_count_3d:], dtype=np.float64) * sp_flat
-    spl_flat = np.asarray(scalar_ew_flat[scalar_count_3d:], dtype=np.float64) * sp_flat
+    tm_flat = np.asarray(scalar_ns_flat[:scalar_count_3d], dtype=work_dtype)
+    tl_flat = np.asarray(scalar_ew_flat[:scalar_count_3d], dtype=work_dtype)
+    spm_flat = np.asarray(scalar_ns_flat[scalar_count_3d:], dtype=work_dtype) * sp_scale
+    spl_flat = np.asarray(scalar_ew_flat[scalar_count_3d:], dtype=work_dtype) * sp_scale
 
     hybrid_dims = (*leading_dims, hybrid_dim, *horizontal_dims)
     hybrid_shape = leading_shape + (nlev,) + horizontal_shape
     surf_dims = (*leading_dims, *horizontal_dims)
     surf_shape = leading_shape + horizontal_shape
     return (
-        _unflatten_grid_block(np.asarray(vort_flat, dtype=np.float64), temperature, hybrid_dims, hybrid_shape),
-        _unflatten_grid_block(tm_flat, temperature, hybrid_dims, hybrid_shape),
-        _unflatten_grid_block(tl_flat, temperature, hybrid_dims, hybrid_shape),
-        _unflatten_grid_block(spm_flat, surface_pressure, surf_dims, surf_shape),
-        _unflatten_grid_block(spl_flat, surface_pressure, surf_dims, surf_shape),
+        _unflatten_grid_block(np.asarray(vort_flat, dtype=work_dtype), temperature, hybrid_dims, hybrid_shape, dtype=work_dtype),
+        _unflatten_grid_block(tm_flat, temperature, hybrid_dims, hybrid_shape, dtype=work_dtype),
+        _unflatten_grid_block(tl_flat, temperature, hybrid_dims, hybrid_shape, dtype=work_dtype),
+        _unflatten_grid_block(spm_flat, surface_pressure, surf_dims, surf_shape, dtype=work_dtype),
+        _unflatten_grid_block(spl_flat, surface_pressure, surf_dims, surf_shape, dtype=work_dtype),
     )
 
 
@@ -640,14 +668,16 @@ def _flatten_grid_block(
     obj: xr.DataArray,
     target_dims: tuple[str, ...],
     horizontal_dims: tuple[str, ...],
+    dtype: np.dtype = np.dtype(np.float64),
 ) -> np.ndarray:
-    """Flatten a grid block to ``(-1, n_horiz)`` float64 in the native ECTRANS layout."""
+    """Flatten a grid block to ``(-1, n_horiz)`` in the native ECTRANS layout."""
+    target = np.dtype(dtype)
     raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
     moved = raw if obj.dims == target_dims else np.transpose(raw, tuple(obj.dims.index(d) for d in target_dims))
     point_count = int(np.prod([obj.sizes[dim] for dim in horizontal_dims], dtype=np.int64))
-    if moved.dtype == np.float64 and moved.flags.c_contiguous:
+    if moved.dtype == target and moved.flags.c_contiguous:
         return moved.reshape((-1, point_count))
-    return np.ascontiguousarray(moved, dtype=np.float64).reshape((-1, point_count))
+    return np.ascontiguousarray(moved, dtype=target).reshape((-1, point_count))
 
 
 def _unflatten_grid_block(
@@ -655,9 +685,10 @@ def _unflatten_grid_block(
     template: xr.DataArray,
     dims: tuple[str, ...],
     shape: tuple[int, ...],
+    dtype: np.dtype = np.dtype(np.float64),
 ) -> np.ndarray:
     """Restore a native ECTRANS block to ``template.dims`` order."""
-    arr = np.asarray(values, dtype=np.float64).reshape(shape)
+    arr = np.asarray(values, dtype=np.dtype(dtype)).reshape(shape)
     if dims == template.dims:
         return arr
     return np.transpose(arr, tuple(dims.index(d) for d in template.dims))
@@ -1203,9 +1234,9 @@ def _run_rh_slabbed(
                     if ke == nlev:
                         ak_lo[-1] = 0.0
                         bk_lo[-1] = 1.0
-                    p_hi = ak[ks:ke][None, :] + ps_flat[:, None] * bk[ks:ke][None, :]
-                    p_lo = ak_lo[None, :] + ps_flat[:, None] * bk_lo[None, :]
-                    p_arg = np.ascontiguousarray(0.5 * (p_hi + p_lo), dtype=np.float64)
+                    ak_mid = 0.5 * (ak[ks:ke] + ak_lo)
+                    bk_mid = 0.5 * (bk[ks:ke] + bk_lo)
+                    p_arg = np.ascontiguousarray(ak_mid[None, :] + ps_flat[:, None] * bk_mid[None, :], dtype=np.float64)
                 native = _call_rh(t_sub, q_sub, p_arg=p_arg)
                 unflat = _unflatten_vertical_columns_typed(native, t_sub, vert_dim, vert_dim, cl, out_dtype)
                 target = tuple(

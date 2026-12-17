@@ -544,6 +544,43 @@ fn mass_streamfunction_native<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+fn extract_fused_ugrad_args<'py, T: FfiFloat>(
+    py: Python<'py>,
+    fused_args: [Option<&Bound<'py, PyAny>>; 4],
+    has_ug: bool,
+    expected: (bool, usize, usize, usize),
+    ug_name: &str,
+) -> PyResult<
+    Option<(
+        Buf2Or3D<'py, T>,
+        Buf2Or3D<'py, T>,
+        Buf1D<'py, f64>,
+        Buf1D<'py, f64>,
+    )>,
+> {
+    let [fu, fv, fgx, fgy] = fused_args;
+    let fused_given = [fu, fv, fgx, fgy].iter().filter(|a| a.is_some()).count();
+    if fused_given == 0 {
+        return Ok(None);
+    }
+    if fused_given != 4 {
+        return Err(PyValueError::new_err(
+            "u, v, grad_lnps_x and grad_lnps_y must be provided together",
+        ));
+    }
+    if has_ug {
+        return Err(PyValueError::new_err(format!(
+            "{ug_name} cannot be combined with u, v, grad_lnps_x and grad_lnps_y"
+        )));
+    }
+    let u_b = extract_opt_values::<T>(py, fu, "u", expected)?.unwrap();
+    let v_b = extract_opt_values::<T>(py, fv, "v", expected)?.unwrap();
+    let gx_b = extract_opt_1d_f64(py, fgx, "grad_lnps_x")?.unwrap();
+    let gy_b = extract_opt_1d_f64(py, fgy, "grad_lnps_y")?.unwrap();
+    Ok(Some((u_b, v_b, gx_b, gy_b)))
+}
+
 fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
     py: Python<'py>,
     div: &Bound<'py, PyAny>,
@@ -569,22 +606,8 @@ fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
         LevelLocation::Half => nlev + 1,
     };
     let ug_buf = extract_opt_values::<T>(py, u_grad_lnps, "u_grad_lnps", expected)?;
-    let [fu, fv, fgx, fgy] = fused_args;
-    let fused_given = [fu, fv, fgx, fgy].iter().filter(|a| a.is_some()).count();
-    if fused_given != 0 && fused_given != 4 {
-        return Err(PyValueError::new_err(
-            "u, v, grad_lnps_x and grad_lnps_y must be provided together",
-        ));
-    }
-    if fused_given == 4 && ug_buf.is_some() {
-        return Err(PyValueError::new_err(
-            "u_grad_lnps cannot be combined with u, v, grad_lnps_x and grad_lnps_y",
-        ));
-    }
-    let fu_buf = extract_opt_values::<T>(py, fu, "u", expected)?;
-    let fv_buf = extract_opt_values::<T>(py, fv, "v", expected)?;
-    let fgx_buf = extract_opt_1d_f64(py, fgx, "grad_lnps_x")?;
-    let fgy_buf = extract_opt_1d_f64(py, fgy, "grad_lnps_y")?;
+    let fused_bufs =
+        extract_fused_ugrad_args::<T>(py, fused_args, ug_buf.is_some(), expected, "u_grad_lnps")?;
     let dt_buf = extract_opt_1d_f64(py, dlnps_dt, "dlnps_dt")?;
     let t_buf = extract_opt_values::<T>(py, temperature, "temperature", expected)?;
     let q_buf = extract_opt_values::<T>(py, specific_humidity, "specific_humidity", expected)?;
@@ -596,8 +619,8 @@ fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
     let coord_data = extract_vertical_coord(
         py, kind, p_half, p_full, ak, bk, ps, is_3d, n_outer, nlev, n_inner, false, true,
     )?;
-    let fused_s = match (&fu_buf, &fv_buf, &fgx_buf, &fgy_buf) {
-        (Some(u), Some(v), Some(gx), Some(gy)) => Some(FusedUGradLnps {
+    let fused_s = match &fused_bufs {
+        Some((u, v, gx, gy)) => Some(FusedUGradLnps {
             u: u.as_slice(),
             v: v.as_slice(),
             grad_lnps_x: gx.as_slice(),
@@ -1150,6 +1173,7 @@ impl PyStreamingVerticalVelocityAccumulator {
         py: Python<'py>,
         div_chunk: &Bound<'py, PyAny>,
         u_grad_lnps_chunk: Option<&Bound<'py, PyAny>>,
+        fused_args: [Option<&Bound<'py, PyAny>>; 4],
         temperature_chunk: Option<&Bound<'py, PyAny>>,
         specific_humidity_chunk: Option<&Bound<'py, PyAny>>,
         k_start: Option<usize>,
@@ -1165,6 +1189,13 @@ impl PyStreamingVerticalVelocityAccumulator {
         }
         let expected = (in_3d, n_outer, chunk_levels, n_inner);
         let ug_buf = extract_opt_values::<T>(py, u_grad_lnps_chunk, "u_grad_lnps_chunk", expected)?;
+        let fused_bufs = extract_fused_ugrad_args::<T>(
+            py,
+            fused_args,
+            ug_buf.is_some(),
+            expected,
+            "u_grad_lnps_chunk",
+        )?;
         let t_buf = extract_opt_values::<T>(py, temperature_chunk, "temperature_chunk", expected)?;
         let q_buf = extract_opt_values::<T>(
             py,
@@ -1175,11 +1206,28 @@ impl PyStreamingVerticalVelocityAccumulator {
         let out_nlev = self.inner.next_chunk_output_levels(chunk_levels);
         let div_s = div_buf.as_slice();
         let ug_s = ug_buf.as_ref().map(Buf2Or3D::as_slice);
+        let fused_s = fused_bufs.as_ref().map(|(u, v, gx, gy)| FusedUGradLnps {
+            u: u.as_slice(),
+            v: v.as_slice(),
+            grad_lnps_x: gx.as_slice(),
+            grad_lnps_y: gy.as_slice(),
+        });
         let t_s = t_buf.as_ref().map(Buf2Or3D::as_slice);
         let q_s = q_buf.as_ref().map(Buf2Or3D::as_slice);
-        let out = detach_scoped(py, || {
-            self.inner
-                .update_chunk::<T>(div_s, ug_s, t_s, q_s, chunk_levels, k_start, k_stop)
+        let out = detach_scoped(py, || match fused_s {
+            Some(f) => self.inner.update_chunk_fused::<T>(
+                div_s,
+                f,
+                t_s,
+                q_s,
+                chunk_levels,
+                k_start,
+                k_stop,
+            ),
+            None => {
+                self.inner
+                    .update_chunk::<T>(div_s, ug_s, t_s, q_s, chunk_levels, k_start, k_stop)
+            }
         })
         .map_err(error_to_py)?;
         vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
@@ -1191,6 +1239,7 @@ impl PyStreamingVerticalVelocityAccumulator {
         py: Python<'py>,
         div_chunk: &Bound<'py, PyAny>,
         u_grad_lnps_chunk: Option<&Bound<'py, PyAny>>,
+        fused_args: [Option<&Bound<'py, PyAny>>; 4],
         temperature_chunk: Option<&Bound<'py, PyAny>>,
         specific_humidity_chunk: Option<&Bound<'py, PyAny>>,
         k_start: Option<usize>,
@@ -1201,6 +1250,7 @@ impl PyStreamingVerticalVelocityAccumulator {
             py,
             div_chunk,
             u_grad_lnps_chunk,
+            fused_args,
             temperature_chunk,
             specific_humidity_chunk,
             k_start,
@@ -1307,6 +1357,10 @@ impl_streaming_pymethods!(
             div_chunk,
             *,
             u_grad_lnps_chunk=None,
+            u_chunk=None,
+            v_chunk=None,
+            grad_lnps_x=None,
+            grad_lnps_y=None,
             temperature_chunk=None,
             specific_humidity_chunk=None,
             k_start=None,
@@ -1318,6 +1372,10 @@ impl_streaming_pymethods!(
             py: Python<'py>,
             div_chunk: &Bound<'py, PyAny>,
             u_grad_lnps_chunk: Option<&Bound<'py, PyAny>>,
+            u_chunk: Option<&Bound<'py, PyAny>>,
+            v_chunk: Option<&Bound<'py, PyAny>>,
+            grad_lnps_x: Option<&Bound<'py, PyAny>>,
+            grad_lnps_y: Option<&Bound<'py, PyAny>>,
             temperature_chunk: Option<&Bound<'py, PyAny>>,
             specific_humidity_chunk: Option<&Bound<'py, PyAny>>,
             k_start: Option<usize>,
@@ -1327,6 +1385,7 @@ impl_streaming_pymethods!(
                 py,
                 div_chunk,
                 u_grad_lnps_chunk,
+                [u_chunk, v_chunk, grad_lnps_x, grad_lnps_y],
                 temperature_chunk,
                 specific_humidity_chunk,
                 k_start,

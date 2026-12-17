@@ -936,20 +936,30 @@ def _run_mcica_op(
                 "psnowcin_s": snw_b,
             }
         else:
-            full_2d_all = [
-                _chunk_to_2d(_extract_eager_array(val), v_axis, work_dtype)
-                for _, val, _ in aligned_full
-            ]
+            raw_full = [_extract_eager_array(val) for _, val, _ in aligned_full]
             lat_all = _extract_sfc_flat(aligned_sfc[0][1], work_dtype, spatial_shape)
             lon_all = _extract_sfc_flat(aligned_sfc[1][1], work_dtype, spatial_shape)
             kn_out = np.empty(ncol_total, dtype=np.int32)
             liq_out = np.empty((n_sub, nlev, ncol_total), dtype=work_dtype)
             ice_out = np.empty((n_sub, nlev, ncol_total), dtype=work_dtype)
             snw_out = np.empty((n_sub, nlev, ncol_total), dtype=work_dtype)
+
+            def _slice_spatial_cols(arr: np.ndarray, cs: int, ce: int) -> np.ndarray:
+                if len(spatial_shape) == 1:
+                    return arr[:, cs:ce] if v_axis == 0 else arr[cs:ce, :].T
+                moved = arr if v_axis == 0 else np.moveaxis(arr, v_axis, 0)
+                try:
+                    flat = moved.view()
+                    flat.shape = (nlev, ncol_total)
+                    return flat[:, cs:ce]
+                except AttributeError:
+                    idx = np.unravel_index(np.arange(cs, ce), spatial_shape)
+                    return moved[(slice(None),) + idx]
+
             for cs in range(0, ncol_total, eff_cols):
                 ce = min(ncol_total, cs + eff_cols)
                 kn_b, liq_b, ice_b, snw_b = _run_block(
-                    [arr[:, cs:ce] for arr in full_2d_all],
+                    [_slice_spatial_cols(arr, cs, ce) for arr in raw_full],
                     [lat_all[cs:ce], lon_all[cs:ce]],
                     0,
                     (ce - cs,),

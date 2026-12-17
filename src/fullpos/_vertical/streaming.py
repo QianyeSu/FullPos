@@ -1292,6 +1292,83 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
         )
 
     @classmethod
+    def hybrid_to_hybrid(
+        cls,
+        ak_src: Any,
+        bk_src: Any,
+        ps_src: Any,
+        ak_tgt: Any,
+        bk_tgt: Any,
+        *,
+        ps_tgt: Any = None,
+        method: str = "ppm",
+        out_of_bounds: str = "nan",
+        positive_definite: bool = False,
+        input_itemsize: int = 8,
+        vertical_axis: int | None = None,
+    ) -> StreamingConservativeRemapAccumulator:
+        ps_src_norm = normalize_surface_pressure_to_pa(ps_src, allow_lnsp=True, update_attrs=True)
+        ps_src_flat, _, _, _ = _flatten_surface(ps_src_norm)
+        ps_tgt_flat = None
+        if ps_tgt is not None:
+            ps_tgt_norm = normalize_surface_pressure_to_pa(ps_tgt, allow_lnsp=True, update_attrs=True)
+            ps_tgt_flat, _, _, _ = _flatten_surface(ps_tgt_norm)
+        return cls(
+            _native_sym("StreamingConservativeRemapAccumulator").hybrid_to_hybrid(
+                np.ascontiguousarray(_as_array(ak_src), dtype=np.float64),
+                np.ascontiguousarray(_as_array(bk_src), dtype=np.float64),
+                ps_src_flat,
+                np.ascontiguousarray(_as_array(ak_tgt), dtype=np.float64),
+                np.ascontiguousarray(_as_array(bk_tgt), dtype=np.float64),
+                ps_tgt_flat,
+                str(method),
+                str(out_of_bounds),
+                bool(positive_definite),
+                int(input_itemsize),
+            ),
+            vertical_axis=vertical_axis,
+        )
+
+    @classmethod
+    def pressures_to_hybrid(
+        cls,
+        ncol: int,
+        nlev: int,
+        ak_tgt: Any,
+        bk_tgt: Any,
+        ps_tgt: Any,
+        *,
+        src_p_half_1d: Any = None,
+        method: str = "ppm",
+        out_of_bounds: str = "nan",
+        positive_definite: bool = False,
+        input_itemsize: int = 8,
+        vertical_axis: int | None = None,
+    ) -> StreamingConservativeRemapAccumulator:
+        ps_tgt_norm = normalize_surface_pressure_to_pa(ps_tgt, allow_lnsp=True, update_attrs=True)
+        ps_tgt_flat, _, _, _ = _flatten_surface(ps_tgt_norm)
+        src_arr = (
+            pressure_coord_in_pa(src_p_half_1d, str(src_p_half_1d.dims[0]) if src_p_half_1d.ndim == 1 else None)
+            if is_dataarray(src_p_half_1d)
+            else (np.ascontiguousarray(_as_array(src_p_half_1d), dtype=np.float64) if src_p_half_1d is not None else None)
+        )
+        return cls(
+            _native_sym("StreamingConservativeRemapAccumulator").pressures_to_hybrid(
+                int(ncol),
+                int(nlev),
+                np.ascontiguousarray(_as_array(ak_tgt), dtype=np.float64),
+                np.ascontiguousarray(_as_array(bk_tgt), dtype=np.float64),
+                ps_tgt_flat,
+                src_arr,
+                str(method),
+                str(out_of_bounds),
+                bool(positive_definite),
+                int(input_itemsize),
+            ),
+            vertical_axis=vertical_axis,
+        )
+
+    @classmethod
     def pressures(
         cls,
         ncol: int,
