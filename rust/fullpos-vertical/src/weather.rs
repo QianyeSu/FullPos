@@ -238,6 +238,35 @@ impl<'a> WeatherStrided<'a> {
     }
 }
 
+/// Require hybrid half-level pressures `ak[k] + bk[k] * p_s` to be finite, non-negative and
+/// strictly ascending (top-down, OpenIFS ordering) at both surface-pressure extremes.
+pub(crate) fn validate_ascending_half_pressure_range(
+    ak: &[f64],
+    bk: &[f64],
+    ps_min: f64,
+    ps_max: f64,
+) -> Result<()> {
+    let nlev = ak.len().saturating_sub(1);
+    for p_s in [ps_min, ps_max] {
+        let mut prev = ak[0] + bk[0] * p_s;
+        if !prev.is_finite() || prev < 0.0 {
+            return Err(FullposError::InvalidArgument(
+                "hybrid half-level pressures must be finite and non-negative".to_string(),
+            ));
+        }
+        for k in 1..=nlev {
+            let v = ak[k] + bk[k] * p_s;
+            if !v.is_finite() || v <= prev {
+                return Err(FullposError::InvalidArgument(format!(
+                    "hybrid half-level pressures must be strictly ascending (index {k}: {prev} -> {v})"
+                )));
+            }
+            prev = v;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum WeatherSurface<'a> {
     Spatial1D(FloatSlice<'a>),
@@ -268,6 +297,19 @@ impl<'a> WeatherSurface<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// `(min, max)` over finite positive values; `None` when no such value exists.
+    fn finite_positive_range(&self) -> Option<(f64, f64)> {
+        let (Self::Spatial1D(s) | Self::Full2D(s)) = *self;
+        let mut range: Option<(f64, f64)> = None;
+        for i in 0..s.len() {
+            let p = s.get_f64(i);
+            if p.is_finite() && p > 0.0 {
+                range = Some(range.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
+            }
+        }
+        range
     }
 
     #[inline(always)]
@@ -2996,6 +3038,9 @@ fn diagnose_precipitation_type_hybrid_core(
         q.validate(n_outer, nlev, n_inner, "specific_humidity")?;
     }
     surface_pressure.validate(n_outer, n_inner, "surface_pressure")?;
+    if let Some((ps_min, ps_max)) = surface_pressure.finite_positive_range() {
+        validate_ascending_half_pressure_range(ak, bk, ps_min, ps_max)?;
+    }
     if let Some(ref ts) = t_sfc {
         ts.validate(n_outer, n_inner, "t_sfc")?;
     }

@@ -133,7 +133,9 @@ def test_239_resolve_slab_chunk_size_budget_guard_when_small() -> None:
     # but resource_budget(max_mem=32768) => budget_limit = 8192 B => must chunk!
     with resource_budget(max_mem=32768):
         k = resolve_slab_chunk_size(16, 512, 8, operator=None, chunk_size="auto")
-        assert k == 4
+        # budget_limit = 8192 B and 4096 B per level: the minimum-levels floor never
+        # exceeds what the budget can hold.
+        assert k == 2
         k_min1 = resolve_slab_chunk_size(
             16,
             512,

@@ -24,6 +24,7 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
+from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._common import (
     normalize_surface_pressure_to_pa,
     pressure_to_pa_da,
@@ -1169,15 +1170,16 @@ def _resolve_column_stream_dir(
     p_vdim: str | None = None,
     norm_axis: int | None = None,
     need_bottom_up: bool = False,
+    hybrid_reversed: bool = False,
 ) -> tuple[str, bool]:
     """Return ``(chunker_direction, reversed_p)`` respecting hydrostatic bottom-up ordering."""
     if not need_bottom_up:
         return ("top_down", False)
     if coord_mode == "hybrid":
-        return ("bottom_up", False)
+        return ("top_down" if hybrid_reversed else "bottom_up", False)
     if p_1d:
         p_arr = np.asarray(p_obj, dtype=np.float64)
-        is_rev = bool(p_arr.size >= 2 and p_arr[-1] < p_arr[0])
+        is_rev = pressure_levels_reversed(p_arr)
         return ("top_down" if is_rev else "bottom_up", is_rev)
     if p_vdim is not None:
         p0 = _flatten_surface(p_obj.isel({p_vdim: 0}))
@@ -1660,7 +1662,11 @@ def _build_stream_acc(
             raise ValueError(
                 f"hybrid coefficients length {ak.size} must equal nlev + 1 ({nlev + 1})"
             )
-        stream_dir = "bottom_up" if need_bottom_up else "top_down"
+        stream_dir = (
+            ("top_down" if hybrid_levels_reversed(ak, bk, ps_arg) else "bottom_up")
+            if need_bottom_up
+            else "top_down"
+        )
         acc = _create_column_acc(
             mode,
             coord_mode="hybrid",
@@ -2633,6 +2639,9 @@ def diagnose_column_energy(
                         p_obj=p_obj if p_1d else p_blk_base,
                         p_vdim=p_vdim,
                         need_bottom_up=phi_da is None,
+                        hybrid_reversed=(
+                            coord_mode == "hybrid" and hybrid_levels_reversed(ak, bk, ps_arg)
+                        ),
                     )
                     acc = _create_column_acc(
                         "column_energy",

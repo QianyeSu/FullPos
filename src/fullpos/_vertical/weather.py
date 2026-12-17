@@ -649,8 +649,8 @@ def diagnose_freezing_level(
             acc = StreamingFreezingLevelAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                np.ascontiguousarray(sp_np, dtype=np.float64).reshape(-1),
-                z_sfc=None if zs_arr is None else np.ascontiguousarray(zs_arr, dtype=np.float64).reshape(-1),
+                _flatten_surface_to_columns(sp_np, other_shape),
+                z_sfc=None if zs_arr is None else _flatten_surface_to_columns(zs_arr, other_shape),
                 target_temp=float(target_temp),
                 crossing_mode=str(crossing_mode),
                 subfreezing_mode=str(subfreezing_mode),
@@ -872,6 +872,17 @@ def _slice_leading(arr: np.ndarray | None, nd_sel: Any, target_shape: tuple[int,
         return arr
     b = np.broadcast_to(arr, target_shape) if arr.shape != target_shape else arr
     return b[nd_sel]
+
+
+def _flatten_surface_to_columns(arr: np.ndarray, other_shape: tuple[int, ...]) -> np.ndarray:
+    """Broadcast a surface field to the non-vertical column layout and flatten it (float64)."""
+    a = np.asarray(arr)
+    if a.size != 1 and a.shape != other_shape:
+        try:
+            a = np.broadcast_to(a, other_shape)
+        except ValueError:
+            pass
+    return np.ascontiguousarray(a, dtype=np.float64).reshape(-1)
 
 
 def _slice_axis_batch(
@@ -1937,8 +1948,8 @@ def diagnose_cloud_base(
             acc = StreamingCloudBaseAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                np.ascontiguousarray(sp_np, dtype=np.float64).reshape(-1),
-                z_sfc=None if zs_arr is None else np.ascontiguousarray(zs_arr, dtype=np.float64).reshape(-1),
+                _flatten_surface_to_columns(sp_np, other_shape),
+                z_sfc=None if zs_arr is None else _flatten_surface_to_columns(zs_arr, other_shape),
                 base_threshold=float(base_threshold),
                 ceiling_threshold=float(ceiling_threshold),
                 constants=tc,

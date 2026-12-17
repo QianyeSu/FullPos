@@ -122,9 +122,10 @@ def test_resolve_slab_chunk_size_tight_max_mem_budget_clamping() -> None:
         assert resolve_slab_chunk_size(137, f480_cols, 8) == 4
         assert resolve_slab_chunk_size(137, f480_cols, 4) == 8
 
-    # Extremely tight max_mem="64MiB" * 0.25 = 16 MiB -> raw_k=1 -> clamped up to slab_min_levels=4.
+    # Extremely tight max_mem="64MiB" * 0.25 = 16 MiB -> budget holds 1 level; the
+    # slab_min_levels floor never exceeds what the budget can hold.
     with resource_budget(max_mem="64MiB"):
-        assert resolve_slab_chunk_size(137, f480_cols, 8) == 4
+        assert resolve_slab_chunk_size(137, f480_cols, 8) == 1
 
     # Multi-worker division reduces per_worker_budget proportionally.
     with resource_budget(max_mem="512MiB", num_workers=2):

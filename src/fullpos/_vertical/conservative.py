@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -202,6 +203,107 @@ def _prepare_half_pressures(
     return view_3d, int(n_if - 1)
 
 
+def _check_half_levels_1d(values: np.ndarray, label: str, kind: str) -> bool:
+    """Validate one half-level pressure profile; return ``True`` if it is strictly descending.
+
+    Mirrors the monolithic kernel: finite and non-negative endpoints, strictly monotonic.
+    """
+    v = np.asarray(values, dtype=np.float64).reshape(-1)
+    first = float(v[0])
+    last = float(v[-1])
+    if not (np.isfinite(first) and np.isfinite(last)) or first < 0.0 or last < 0.0:
+        raise ValueError(f"{label}: {kind} must be finite and non-negative")
+    if last == first:
+        raise ValueError(f"{label}: {kind} must be strictly monotonic (endpoints equal: {first})")
+    descending = last < first
+    d = np.diff(v)
+    bad = ~np.isfinite(v[1:]) | ((d >= 0.0) if descending else (d <= 0.0))
+    if descending:
+        bad |= v[1:] < 0.0
+    if bad.any():
+        k = int(np.argmax(bad)) + 1
+        raise ValueError(
+            f"{label}: {kind} must be strictly monotonic (failed at index {k}: {v[k - 1]} -> {v[k]})"
+        )
+    return descending
+
+
+def _check_hybrid_over_ps_range(
+    ak: np.ndarray, bk: np.ndarray, ps: np.ndarray, label: str, ps_label: str
+) -> None:
+    """Validate hybrid ``(ak, bk)`` ordering across the full surface-pressure range."""
+    ps64 = np.asarray(ps, dtype=np.float64).reshape(-1)
+    if ps64.size == 0:
+        return
+    ok = np.isfinite(ps64) & (ps64 > 0.0)
+    if not ok.all():
+        j = int(np.argmax(~ok))
+        raise ValueError(
+            f"{ps_label}: surface pressure must be positive and finite at column {j}, got {ps64[j]}"
+        )
+    ps_min = float(ps64.min())
+    ps_max = float(ps64.max())
+    a = np.asarray(ak, dtype=np.float64)
+    b = np.asarray(bk, dtype=np.float64)
+    kind = "hybrid half-level pressures"
+    rev_min = _check_half_levels_1d(a + b * ps_min, label, kind)
+    rev_max = _check_half_levels_1d(a + b * ps_max, label, kind)
+    if rev_min != rev_max:
+        raise ValueError(
+            f"{label}: hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}]"
+        )
+
+
+class _HalfPressureChunkValidator:
+    """Validate per-column source half pressures chunk by chunk during streaming.
+
+    Each chunk spans interfaces ``[ks, ke]`` (inclusive), so every adjacent pair is checked once;
+    the first strict step of each column fixes its direction for all later chunks.
+    """
+
+    def __init__(self, nlev: int, label: str = "p_half_src") -> None:
+        self._n_if = nlev + 1
+        self._label = label
+        self._kind = "half-level pressures"
+        self._dir: np.ndarray | None = None
+
+    def check(self, ks: int, chunk: np.ndarray) -> None:
+        p = np.moveaxis(np.asarray(chunk), 1, 0)
+        p = p.reshape(p.shape[0], -1)
+        n = p.shape[0]
+        if n < 2 or p.shape[1] == 0:
+            return
+        bad_val = ~np.isfinite(p) | (p < 0.0)
+        if bad_val.any():
+            k_loc = int(np.argmax(bad_val.any(axis=1)))
+            k = ks + k_loc
+            if k in (0, self._n_if - 1):
+                raise ValueError(f"{self._label}: {self._kind} must be finite and non-negative")
+            raise ValueError(
+                f"{self._label}: {self._kind} must be strictly monotonic (failed at index {k})"
+            )
+        d = p[1:] > p[:-1]
+        u = p[1:] < p[:-1]
+        if not (d | u).all():
+            k_loc = int(np.argmax(~(d | u).all(axis=1))) + 1
+            raise ValueError(
+                f"{self._label}: {self._kind} must be strictly monotonic (failed at index {ks + k_loc})"
+            )
+        asc = d.all(axis=0)
+        desc = u.all(axis=0)
+        if not (asc | desc).all():
+            k_loc = int(np.argmax(~(d.all(axis=1) | u.all(axis=1)))) + 1
+            raise ValueError(
+                f"{self._label}: {self._kind} must be strictly monotonic (failed at index {ks + k_loc})"
+            )
+        if self._dir is None:
+            self._dir = asc
+        elif not np.array_equal(self._dir, asc):
+            raise ValueError(
+                f"{self._label}: {self._kind} must be strictly monotonic (direction changes at index {ks})"
+            )
+
+
 def _stream_conservative_block(
     *,
     outer_shape: tuple[int, ...],
@@ -235,10 +337,19 @@ def _stream_conservative_block(
     ncol = n_outer * n_inner
     acc_method = "pwc" if canonical_method == "conservative" else "ppm"
 
+    if src_mode == "hybrid":
+        assert ak_src is not None and bk_src is not None and ps_s_flat is not None
+        _check_hybrid_over_ps_range(ak_src, bk_src, ps_s_flat, "source hybrid", "ps_src")
+    elif p_src_1d:
+        _check_half_levels_1d(np.asarray(p_s_in), "p_half_src", "half-level pressures")
+
     if tgt_mode == "hybrid":
         assert ak_tgt is not None and bk_tgt is not None
         eff_ps_t = ps_s_flat if ps_t_flat is None else ps_t_flat
         assert eff_ps_t is not None
+        _check_hybrid_over_ps_range(
+            ak_tgt, bk_tgt, eff_ps_t, "target hybrid", "ps_src" if ps_t_flat is None else "ps_tgt"
+        )
         tgt_p_half = np.ascontiguousarray(
             ak_tgt[None, :] + eff_ps_t[:, None] * bk_tgt[None, :],
             dtype=np.float64,
@@ -276,8 +387,13 @@ def _stream_conservative_block(
             input_itemsize=out_dtype.itemsize,
         )
 
+    p_checker = (
+        _HalfPressureChunkValidator(nlev) if (src_mode == "pressures" and not p_src_1d) else None
+    )
     for ks, ke in iter_vertical_ranges(acc, nlev=nlev, direction="top_down", plan=plan):
         val_chunk, p_src_chunk = chunk_reader(ks, ke)
+        if p_checker is not None and p_src_chunk is not None:
+            p_checker.check(ks, p_src_chunk)
         acc.update(ks, ke, val_chunk, src_p_half=p_src_chunk)
     native = acc.finalize(consume=True)
     return unflatten_strided_output(native, outer_shape, inner_shape, nout, out_dtype)
@@ -292,8 +408,9 @@ def _resolve_remap_stream_plan(
     n_fields: int,
     chunks: Any,
     auto_stream: bool | None,
+    vertical_key: str | None = None,
 ) -> VerticalStreamPlan:
-    v_chunk_explicit, _ = parse_chunks_arg(chunks, None)
+    v_chunk_explicit, _ = parse_chunks_arg(chunks, vertical_key)
     budget = get_active_resource_budget()
     policy_obj, _ = resolve_planner_policy_dict(None, budget)
     eff_policy = policy_obj if policy_obj is not None else _DEFAULT_PLANNER_POLICY
@@ -346,6 +463,23 @@ def _resolve_remap_stream_plan(
         storage_chunk_levels=None,
         planned_chunk_levels=planned_k,
     )
+
+
+def _array_vertical_chunks(chunks: Any, *, axis: int, ndim: int) -> Any:
+    """Re-key an integer-keyed ``chunks`` mapping so the vertical axis is named ``str(axis % ndim)``.
+
+    NumPy dimensions have no names, so a mapping entry addressing the vertical axis by integer
+    index (negative indices allowed) carries the vertical chunk size; other keys are horizontal
+    hints that the in-memory path does not use.
+    """
+    if not isinstance(chunks, Mapping):
+        return chunks
+    norm = axis % ndim
+    out: dict[str, Any] = {}
+    for key, size in chunks.items():
+        is_axis = isinstance(key, int) and not isinstance(key, bool) and -ndim <= key < ndim
+        out[str(key % ndim) if is_axis else str(key)] = size
+    return out
 
 
 def _remap_array(
@@ -460,7 +594,8 @@ def _remap_array(
         nout=nout,
         itemsize=work_dtype.itemsize,
         n_fields=n_fields,
-        chunks=chunks,
+        chunks=_array_vertical_chunks(chunks, axis=axis, ndim=arr.ndim),
+        vertical_key=str(norm_axis),
         auto_stream=auto_stream,
     )
     if plan.should_stream:

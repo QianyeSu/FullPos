@@ -382,15 +382,16 @@ def _run_surface_to_column_op(
         selections: list[dict[str, slice]] = [{}]
         if is_da:
             _, explicit_lead = parse_chunks_arg(chunks, None)
-            lead_chunks = resolve_leading_slab_chunks(
-                ps_norm,
-                exclude_dims=(),
-                vdim=None,
-                n_fields=len(output_specs) * nlev,
-                itemsize=work_dtype.itemsize,
-                vertical_streaming_supported=False,
-                explicit_chunks=explicit_lead,
-            )
+            with resource_budget(budget) if budget is not None else nullcontext():
+                lead_chunks = resolve_leading_slab_chunks(
+                    ps_norm,
+                    exclude_dims=(),
+                    vdim=None,
+                    n_fields=len(output_specs) * nlev,
+                    itemsize=work_dtype.itemsize,
+                    vertical_streaming_supported=False,
+                    explicit_chunks=explicit_lead,
+                )
             selections = list(
                 leading_chunk_selections(ps_norm, vertical_dim=None, chunks=lead_chunks)
             )

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from functools import lru_cache
+import dataclasses
 import inspect
 import math
 from typing import TYPE_CHECKING, Any, Literal
@@ -909,6 +910,11 @@ def run_column_streamed(
                 planned_chunk_levels=planned_k,
             )
             selections = [{}]
+
+        if auto_stream is False and (plan.should_stream or plan.v_chunk_levels is not None):
+            plan = dataclasses.replace(
+                plan, should_stream=False, v_chunk_levels=None, planned_chunk_levels=nlev
+            )
 
         block_results: list[tuple[dict[str, slice], Any]] = []
         with scoped_threads(num_threads):

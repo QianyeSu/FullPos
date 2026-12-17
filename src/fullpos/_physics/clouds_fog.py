@@ -489,7 +489,7 @@ def diagnose_cloud_cover(
             aligned_ph,
             selection,
             dims=ph_dims,
-            vdim=ph_vdim,
+            vdim=ph_vdim if ph_vdim is not None else vdim,
             v_axis=v_axis,
             k_slice=k_slc,
         )
@@ -953,7 +953,12 @@ def diagnose_sea_fog(
                 ph_2d = _chunk_to_2d(ph_arr, blk_v_axis, work_dtype)
             else:
                 ph_blk = _slice_3d_block(
-                    aligned_ph, selection, dims=ph_dims, vdim=ph_vdim, v_axis=v_axis, k_slice=ph_slc
+                    aligned_ph,
+                    selection,
+                    dims=ph_dims,
+                    vdim=ph_vdim if ph_vdim is not None else vdim,
+                    v_axis=v_axis,
+                    k_slice=ph_slc,
                 )
                 ph_2d = _chunk_to_2d(ph_blk, v_axis, work_dtype)
             dp_2d = np.maximum(ph_2d[1:] - ph_2d[:-1], work_dtype.type(0.0))

@@ -2174,7 +2174,12 @@ fn eval_interior_point(
     icao_zp: &[f64; 9],
     thermo: CustomThermo,
 ) -> (f64, f64) {
+    // Exact hit on the lower bracket node: return the node value without touching
+    // the upper node (weight 0), matching the monolithic `ppintp` short-circuit.
+    let exact_hit = pt == p_hi;
     match mode {
+        VerticalStreamInterpMode::Ppq if exact_hit => (prev_v0, 0.0),
+        VerticalStreamInterpMode::Ppuv if exact_hit => (prev_v0, prev_v1),
         VerticalStreamInterpMode::Ppq => (ppq_linear_point(pt, p_lo, p_hi, v0_k, prev_v0), 0.0),
         VerticalStreamInterpMode::Ppuv => {
             ppuv_linear_point(lnp, lnp_lo, lnp_hi, v0_k, prev_v0, v1_k, prev_v1)
@@ -2188,7 +2193,11 @@ fn eval_interior_point(
             } else {
                 (lnp_hi - lnp) / denom
             };
-            let t_val = st_t + dev_hi + (dev_lo - dev_hi) * ppt_interior_quad_shape(zxx, zgam);
+            let t_val = if lnp == lnp_hi {
+                st_t + dev_hi
+            } else {
+                st_t + dev_hi + (dev_lo - dev_hi) * ppt_interior_quad_shape(zxx, zgam)
+            };
             (t_val, 0.0)
         }
         VerticalStreamInterpMode::Ppgeop { .. } => {

@@ -20,6 +20,7 @@ from .._xarray_compat import import_xarray, is_dataarray, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import normalize_surface_pressure_to_pa, pressure_to_pa_obj
+from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._stream_dispatch import (
     _prod,
     leading_chunk_selections,
@@ -110,6 +111,20 @@ def _build_cumsum_da_coords(
     return dims, coords
 
 
+def _levels_reversed(
+    *,
+    pressure: Any = None,
+    half_pressures: Any = None,
+    hybrid_coefficients: Any = None,
+    surface_pressure: Any = None,
+) -> bool:
+    """Return ``True`` when level index 0 is the bottom (pressure decreasing with index)."""
+    if hybrid_coefficients is not None:
+        return hybrid_levels_reversed(hybrid_coefficients[0], hybrid_coefficients[1], surface_pressure)
+    p_raw = half_pressures if half_pressures is not None else pressure
+    return False if p_raw is None else pressure_levels_reversed(p_raw)
+
+
 def _stream_cumsum_chunks(
     acc: Any,
     *,
@@ -121,7 +136,13 @@ def _stream_cumsum_chunks(
     fetch_chunk: Callable[[int, int], Any],
     explicit_chunk_levels: int | None = None,
     storage_chunk_levels: int | None = None,
+    reversed_levels: bool = False,
 ) -> None:
+    # The native state walks chunks in physical order: ascending level index when
+    # ``direction == "top_down"`` on an ascending-pressure axis (or ``"bottom_up"`` on a
+    # reversed one), descending otherwise.
+    forward = (direction == "top_down") != bool(reversed_levels)
+    direction = "top_down" if forward else "bottom_up"
     v_cursor = 0 if direction == "top_down" else out_nlev
     for k_start, k_stop in _iter_adaptive_vertical_ranges(
         acc,
@@ -239,6 +260,12 @@ def _run_column_cumsum_da_values(
                 fetch_chunk=_fetch_da_chunk,
                 explicit_chunk_levels=v_chunk_explicit,
                 storage_chunk_levels=storage_chunk_levels,
+                reversed_levels=_levels_reversed(
+                    pressure=None if coord_mode in ("hybrid", "p_half") else p_obj,
+                    half_pressures=p_obj if coord_mode == "p_half" else None,
+                    hybrid_coefficients=(ak, bk) if coord_mode == "hybrid" else None,
+                    surface_pressure=ps_sel,
+                ),
             )
             continue
         vals_3d, outer_shape, inner_shape = view_da_strided_3d(block, vertical_dim, out_dtype)
@@ -636,6 +663,12 @@ def _stream_column_cumsum(
             out_view=out_arr,
             fetch_chunk=lambda ks, ke: arr[(slice(None),) * norm_axis + (slice(ks, ke),)],
             explicit_chunk_levels=v_chunk_explicit,
+            reversed_levels=_levels_reversed(
+                pressure=pressure,
+                half_pressures=half_pressures,
+                hybrid_coefficients=hybrid_coefficients,
+                surface_pressure=surface_pressure,
+            ),
         )
         return out_arr
 
