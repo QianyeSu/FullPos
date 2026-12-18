@@ -16,10 +16,17 @@ FullPos validation spans:
   ``ecTrans``, ``xesmf`` / ``esmpy``, ``gsw`` / ``xgcm``, and ``pyproj``.
 * **Domain unit, streaming, and accessor suites** (including
   ``tests/test_physics_*.py``, ``tests/test_hybrid_dynamics.py``, and
-  ``tests/test_mass_correction.py``; **579** Rust ``--release`` tests and
-  **1,994** Python tests passed, ``0 failed``) covering composite diagnostics,
-  edge cases, and ``.fp`` ``DataArray``/``Dataset`` parity.
-* **ERA5 real-data verification** on F96 and O96 horizontal/vertical fields.
+  ``tests/test_mass_correction.py``; **586+** Rust ``--release`` tests and
+  **3,007** Python tests passed on Linux ``x86_64``, ``0 failed``) covering
+  composite diagnostics, edge cases, and ``.fp`` ``DataArray``/``Dataset``
+  parity.
+* **44-kernel OpenIFS parity, scaling & auto-slab gate**:
+  ``tools/bench_openifs_parity.py`` (paired with opt-in
+  ``pytest -m openifs_bench``) validates numerical parity, ``chunk_size="auto"``
+  vs monolithic ``None`` overhead (``<= 1.35x``), thread scaling, and direct
+  compiled ``ecTrans 1.6.2`` (CY50R1) and OpenIFS Fortran (``GPCTY``,
+  ``GPPRS0D``, ``GPPSIMRX``) speedups across all 5 domain module groups.
+* **ERA5 real-data verification** on F96, O96, and 137-level F320 fields.
 
 Compiled Golden Reference Parity (16 Suites, 188 Collected Tests)
 -----------------------------------------------------------------

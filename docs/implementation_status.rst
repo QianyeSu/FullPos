@@ -3,7 +3,7 @@ Implementation Status
 
 This page tracks the implementation and verification boundary of the standalone
 Pure-Rust ECMWF OpenIFS CY49R1 / CY50R1 ``fullpos`` backend (through
-``v0.6.1``, including vertical/planner/runtime governance, dynamic streaming /
+``v0.7.0``, including vertical/planner/runtime governance, dynamic streaming /
 wheel-size / accessor parity, full CY49R1/CY50R1 ``fullpos-physics``,
 ``arpifs/adiab`` hybrid dynamics, CY50R1 VFE, and ``GPMASSCOR`` global mass
 conservation).
@@ -598,3 +598,35 @@ v0.6.0 Atmospheric Physics (17 Modules), CY49R1/CY50R1 Dynamics & ``GPMASSCOR``
   (including ``ConvectionDiagConfig.edmf_dry_mflx_exp`` default ``0.5``),
   post-Rayon fork safety, and strict ``NaN``/non-finite propagation across all
   physics and remapping kernels.
+
+v0.7.0 Performance, Streaming Parity & OpenIFS Benchmark Harness
+----------------------------------------------------------------
+
+* **Full workspace & wheel verification**: **``586+``** Pure-Rust workspace
+  tests pass with zero warnings and **``3,007 passed, 25 skipped, 0 failed``**
+  Python tests pass on Linux ``x86_64`` ``cp312``, with standalone binary
+  wheels staying within the ``<= 9.0 MiB`` CI ceiling (``8.64 MiB`` Linux
+  ``x86_64`` ``cp312``).
+* **Streaming & monolithic edge parity (``#352``–``#360``, ``#381``)**: closed
+  cross-path divergences across ``vertical_velocity``, ``column_cumsum``,
+  ``pp_chain`` exact-hit NaN handling, ``vertical_conservative_remap``
+  validation, ``ocean_vertical_interpolate(target="isopycnal")``,
+  ``clouds_fog`` horizontal slabbing, control-flag dispatch plumbing, and
+  cross-platform Windows/ARM64 CI guards.
+* **L2-tiled parallelism, native ``f32`` & FFI/layout acceleration (``#361``, ``#364``–``#366``, ``#369``, ``#372``, ``#373``)**:
+  eliminated single-timestep ``n_outer == 1`` bottlenecks across
+  ``vertical_velocity`` (``GPCTY`` ``1.45x`` vs Fortran), ``column_cumsum``,
+  ``mass_streamfunction`` (``17.1x``), ``cloud_optics_mcica`` (``5.63x``,
+  ``-13.27 GiB``), ``turbulence_edr`` (``11.3x``, ``-7.28 GiB``),
+  ``diagnose_sim_ref_max`` (``445x``), ``diagnose_simulated_reflectivity``
+  (``14.7x``, ``1.86x`` vs OpenIFS ``GPPRS0D``+``GPPSIMRX``), parallelized
+  column layout pack/unpack and slab stitching (``fullpos-core::layout``), and
+  added GIL-free ``64x8`` cache-tiled non-C-contiguous copies in ``ffi.rs``
+  (up to ``28.87x`` on transposed F320 fields).
+* **Monolithic auto-slab short-circuiting & 44-kernel OpenIFS benchmark gate (``#370``, ``#374``, ``#376``)**:
+  eliminated ``1.7x–6.5x`` unnecessary ``chunk_size="auto"`` Python slabbing
+  overhead across spectral transforms, linear Gaussian ``Regridder``, spectral
+  filters, flux divergence, ``pp_chain``, and ocean helpers while preserving
+  bounded-memory ``ResourceBudget`` and Dask streaming; added the 44-kernel
+  ``tools/bench_openifs_parity.py`` suite with verified ``ecTrans 1.6.2``
+  (CY50R1) speedups (``1.17x–11.16x`` across 1T–40T).

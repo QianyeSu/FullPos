@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FullPOS — Pure-Rust ECMWF OpenIFS CY49R1 / CY50R1 Post-Processing Engine</title>
   <meta name="description" content="Standalone Pure-Rust ECMWF OpenIFS CY49R1/CY50R1 FULLPOS, ecTrans &amp; MIR engine for Python: spectral harmonics, terrain-following eta-to-pressure, atmospheric physics, Gaussian, and HEALPix grids." />
-  <link rel="icon" type="image/svg+xml" href="assets/fullpos-logo.svg?v=0.6.1" />
+  <link rel="icon" type="image/svg+xml" href="assets/fullpos-logo.svg?v=0.7.0" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=0.6.1" />
+  <link rel="stylesheet" href="styles.css?v=0.7.0" />
   <script>
     (function () {
       try {
@@ -29,7 +29,7 @@
     <div class="rail topbar-inner">
       <div class="topbar-left">
         <a href="#fullpos" class="brand-cell" aria-label="FullPOS home">
-          <img src="assets/fullpos-logo.svg?v=0.6.1" alt="FullPOS" width="26" height="26" />
+          <img src="assets/fullpos-logo.svg?v=0.7.0" alt="FullPOS" width="26" height="26" />
         </a>
         <nav class="topbar-nav" aria-label="Primary navigation">
           <a href="#fullpos" class="nav-link hud-label is-active" data-section="fullpos" data-i18n="nav.fullpos">FULLPOS</a>
@@ -68,18 +68,18 @@
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.fullpos">01 / FULLPOS</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.fullposMeta">PURE RUST · OPENIFS CY49R1 / CY50R1 · V0.6.1</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.fullposMeta">PURE RUST · OPENIFS CY49R1 / CY50R1 · V0.7.0</span>
         </div>
 
         <div class="section-body section-body--hero">
-          <img id="hero-banner" class="hero-banner" src="assets/fullpos-banner.svg?v=0.6.1" alt="FullPOS spectral, eta-to-pressure, and HEALPix post-processing engine" />
+          <img id="hero-banner" class="hero-banner" src="assets/fullpos-banner.svg?v=0.7.0" alt="FullPOS spectral, eta-to-pressure, and HEALPix post-processing engine" />
 
           <h1 class="display-title display-title--hero" data-i18n="hero.title">
             Atmospheric post-processing, <span class="accent">compiled to Rust.</span>
           </h1>
 
           <p class="hero-sub" data-i18n="hero.sub">
-            Standalone OpenIFS CY49R1/CY50R1 FULLPOS, ecTrans spectral transforms, atmospheric physics (17 modules), and MIR horizontal/conservative remapping in one &le; 9.0 MiB Python wheel (8.56 MiB Linux x86_64 cp312). Transform T<sub>L</sub> spherical harmonics, terrain-following η model columns, regular Gaussian, and nested HEALPix grids into pressure/isentropic/PV fields at up to 95.7× speedups and −94.8% peak memory—with zero Fortran, C, FIAT, OpenBLAS, or MPI installs.
+            Standalone OpenIFS CY49R1/CY50R1 FULLPOS, ecTrans spectral transforms, atmospheric physics (17 modules), and MIR horizontal/conservative remapping in one &le; 9.0 MiB Python wheel (8.64 MiB Linux x86_64 cp312). Transform T<sub>L</sub> spherical harmonics, terrain-following η model columns, regular Gaussian, and nested HEALPix grids into pressure/isentropic/PV fields at up to 95.7× speedups and −94.8% peak memory—with zero Fortran, C, FIAT, OpenBLAS, or MPI installs.
           </p>
 
           <div class="hero-actions">
@@ -100,9 +100,9 @@
               controls
               playsinline
               preload="metadata"
-              poster="assets/fullpos-promo-poster.jpg?v=0.6.1"
+              poster="assets/fullpos-promo-poster.jpg?v=0.7.0"
             >
-              <source src="assets/fullpos-promo.mp4?v=0.6.1" type="video/mp4" />
+              <source src="assets/fullpos-promo.mp4?v=0.7.0" type="video/mp4" />
             </video>
             <p class="promo-stage__cap" data-i18n="promo.cap">
               30-second visual tour of FullPos: from OpenIFS CY49R1 / ecTrans spectral &amp; vertical APACHE physics to MIR conservative remapping, real 1979-01 ERA5 137L benchmarks (95.7× speedup, −94.8% peak RSS), and O(1) Zarr v3 streaming.
@@ -134,7 +134,7 @@
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">01</span>
               <h3 class="cell-title" data-i18n="hl.c1Title">Standalone Binary Wheel</h3>
-              <p class="cell-desc" data-i18n="hl.c1Desc">Single &le; 9.0 MiB extension (fullpos._fullpos_rs; 8.56 MiB Linux x86_64 cp312) across 30 wheels (Linux x86_64/aarch64, macOS arm64/x86_64, Windows) with zero Fortran, C, OpenBLAS, or MPI runtime dependencies.</p>
+              <p class="cell-desc" data-i18n="hl.c1Desc">Single &le; 9.0 MiB extension (fullpos._fullpos_rs; 8.64 MiB Linux x86_64 cp312) across 30 wheels (Linux x86_64/aarch64, macOS arm64/x86_64, Windows) with zero Fortran, C, OpenBLAS, or MPI runtime dependencies.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">02</span>
@@ -469,7 +469,7 @@
                 <a href="tutorials.html" class="invert-block invert-block--primary hud-label" data-i18n="get.tutBtn">TUTORIALS GALLERY →</a>
                 <a href="atlas.html" class="invert-block hud-label" data-i18n="get.atlasBtn">ARCHITECTURE ATLAS ↗</a>
                 <a href="https://github.com/QianyeSu/FullPos" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
-                <a href="https://pypi.org/project/fullpos/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">PYPI V0.6.1 ↗</a>
+                <a href="https://pypi.org/project/fullpos/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">PYPI V0.7.0 ↗</a>
                 <a href="https://github.com/QianyeSu/FullPos/blob/main/CHANGELOG.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">CHANGELOG ↗</a>
               </div>
             </div>
@@ -523,6 +523,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=0.6.1"></script>
+  <script src="app.js?v=0.7.0"></script>
 </body>
 </html>

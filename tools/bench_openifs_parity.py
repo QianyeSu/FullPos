@@ -10,7 +10,10 @@ import json
 import math
 import os
 import pathlib
-import resource
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows
+    resource = None  # type: ignore[assignment]
 import sys
 import tempfile
 import time
@@ -29,7 +32,7 @@ from bench_openifs_kernels import (  # noqa: E402
     KERNEL_BY_NAME,
     KERNEL_GROUPS,
     KERNEL_REGISTRY,
-    PHYSICS_SUBMODULES,
+    PHYSICS_SUBMODULES as PHYSICS_SUBMODULES,
     SMOKE_SHAPE,
     CompiledFortranLib,
     build_synthetic_inputs,
@@ -461,6 +464,8 @@ def _current_rss_bytes() -> int:
                         return int(parts[1]) * 1024
         except OSError:
             pass
+    if resource is None:
+        return 0
     raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     if sys.platform == "darwin":
         return raw

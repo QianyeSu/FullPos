@@ -6,7 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.6.1] - 2026-12-17
+## [0.7.0] - 2026-12-18
+
+### Added
+- **OpenIFS Fortran vs. FullPos parity, scaling & auto-slab benchmark harness (`#370`, PR `#375`)**: added `tools/bench_openifs_parity.py` and `tools/bench_openifs_kernels.py` covering **44 registered kernels** across all 5 module groups (`vertical`, `horizontal`, `spectral`, `ocean`, and all 17 `fullpos.physics` submodules) with 4 standardized regression gates (Golden/monolithic parity, Rust-vs-Fortran speed ratio, single-timestep `n_outer=1` thread scaling, and `chunk_size="auto"` vs `None` overhead + `VmRSS`), plus opt-in `pytest -m openifs_bench` integration. Verified head-to-head against unmodified official `ecTrans 1.6.2` (CY50R1) + `fiat 1.6.4` + `FFTW 3.3.10 AVX2` + `OpenBLAS 0.3.30`: FullPos outperforms `ecTrans 1.6.2` across every tested transform, grid, dtype, and thread count (**`1.17×–3.10×`** at 1T, **`4.52×–8.67×`** at 13T, **`8.33×–11.16×`** at 40T; `rel_l2 = 1.5e-14–4.9e-13` in `f64`, `2.1e-7–9.6e-7` in `f32`).
+- **Parallel width-erased column layout & slab stitching primitives (`#373`, PR `#377`)**: added cache-tiled Rayon `pack_vertical_to_2d`, `unpack_2d_to_vertical`, and `stitch_slab_into` kernels in `fullpos-core::layout` / `fullpos-py`.
 
 ### Fixed
 - **Streaming & monolithic parity across vertical, weather, thermodynamics, ocean, and physics (`#352`–`#360`, PR `#362`)**: resolved cross-path divergences and sentinel/NaN edge cases across `fullpos-vertical`, `fullpos-physics`, `fullpos.ocean`, and Python streaming accumulators, with explicit boundary behavior alignments:
@@ -14,15 +18,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Explicit `auto_stream=True` on NumPy `vertical_velocity` falls back cleanly to monolithic when single-pass accumulation cannot reproduce the full result (such as `output="sigma_dot"` without `dlnps_dt` or descending 1D pressures).
   - `diagnose_refractivity_ducting(return_refractivity=True, auto_stream=True)` raises `ValueError` instead of silently omitting full refractivity outputs.
   - `ocean_vertical_interpolate(target="isopycnal")` uniformly ignores `bathymetry` across both monolithic and streaming paths.
+- **Cross-platform CI compatibility (`#381`)**: guarded POSIX-only `import resource` in `tools/bench_openifs_parity.py` for Windows compatibility and aligned ARM64 NEON FMA slabbed-vs-monolithic parity tolerances in `tests/test_spectral_autoslab_parity.py`.
 
 ### Changed & Performance
-- **L2-tiled Rayon horizontal column parallelism, fused continuity & native `f32` hot paths (`#361`, `#364`–`#366`, `#369`, PRs `#363`, `#367`)**:
+- **L2-tiled Rayon horizontal column parallelism, fused continuity, native `f32` hot paths & reflectivity overhaul (`#361`, `#364`–`#366`, `#369`, PRs `#363`, `#367`, `#371`)**:
   - Replaced outer-dimension-only parallelism (`n_outer == 1` stalls on single-timestep 3D fields), added direct parallel tile writes (`collect_strided_out_tiles_mut`), fused `u * grad(ln ps)` inside `vertical_velocity` (`GPCTY`), parallelized `gpmasscor`, tiled `eqsam4clim` level-outer loops and `sim_ref_max`, skipped non-contiguous auto-slabbing in `diagnose_sim_ref_max` (`axis=0`) and redundant slabbing in `diagnose_simulated_reflectivity`, added a clear-air fast path with precomputed log constants + `fast_ln_f64`/`fast_exp_f64` and contiguous typed chunks in `GPPRS0D`, exposed `num_threads=` on both reflectivity APIs, and enabled native `f32` dispatch across `vertical_velocity`, `column_cumsum`, `mass_streamfunction`, `cloud_optics_mcica`, `turbulence_edr`, masked `nabla`, `caas_filter`, `diagnostics.py`, and slabbed `ocean.py` edge construction.
   - Measured multi-threaded F320 (`137 x 640 x 1280` `f32`) improvements: `diagnose_simulated_reflectivity` + `diagnose_sim_ref_max` **`63.0×`** faster than `0.6.0` (**`445×`** on `diagnose_sim_ref_max`, **`1.86×`** faster than compiled OpenIFS `GPPRS0D`+`GPPSIMRX` Fortran at 52 threads), `vertical_velocity` (`sigma_dot`) up to **28×** faster than `0.6.0` (**1.45×** faster than compiled OpenIFS `GPCTY` Fortran at 52 threads), pressure-level `vertical_velocity` (`omega`) **48.8×**, `column_cumsum` **18.9×**, `mass_streamfunction` **17.1×**, `upper_level_edr` **11.3×** (`-7.28 GiB` RSS delta), `ac_cloud_model` **5.63×** (`-13.27 GiB` RSS delta), `caas_filter` **4.24×** (`-2.23 GiB` RSS delta), and `gpmasscor` **3.38×**.
-  - Maintained the standalone Linux `x86_64` `cp312` `--release` wheel well below the `<= 9.0 MiB` CI ceiling with zero external Fortran/BLAS linkage.
+- **Parallel column layout pack/unpack & slab stitching (`#373`, PR `#377`)**: replaced single-threaded NumPy `axis=-1` transposes and slab stitching across physics/vertical dispatch (`diagnose_pbl_height` monolithic `5.12 s -> 0.53 s`, `aerosol_optics_550nm` `12.72 s -> 1.79 s`, shrinking `.so` by `~199 KiB`).
+- **Parallel GIL-free cache-tiled non-C-contiguous FFI array copies (`#372`, PR `#378`)**: added `64×8` tiled Rayon copies in `rust/fullpos-py/src/ffi.rs`, accelerating transposed `(640, 1280, 137)` F320 fields **`28.87×`** (`f32`) / **`19.04×`** (`f64`) on `diagnose_simulated_reflectivity` and **`7.52×–12.69×`** on `ocean_vertical_interpolate` (shrinking `.so` by `-182.1 KiB`).
+- **Zero-overhead monolithic auto-slab short-circuiting on in-RAM fields (`#374`, `#376`, PRs `#379`, `#380`)**: eliminated `1.7×–6.5×` unnecessary Python slabbing overhead across 3D spectral transforms, linear Gaussian `Regridder`, spectral filters, `spectral_flux_divergence`, `pp_chain` vertical interpolation, and ocean helpers (`auto/None` reduced to **`0.92×–1.15×`** on F320/O320 while preserving strict `ResourceBudget`, `FULLPOS_*` env overrides, low-RAM clamping, and Dask lazy streaming).
+- **Binary wheel hygiene**: standalone Linux `x86_64` `cp312` `--release` wheel stays well within the `<= 9.0 MiB` CI ceiling (`8.64 MiB` / `9,055,872` B on Ubuntu 24.04 `cp312`; `8.44 MiB` Windows; `7.83 MiB` macOS `arm64`) with zero external Fortran/C/BLAS/MPI linkage.
 
 ### Testing
-- **Full workspace & Golden Reference verification**: **`586/586`** Pure-Rust workspace tests (`0 failed`), **`2,879 passed, 14 skipped, 0 failed`** Python tests (including compiled OpenIFS CY49R1/CY50R1 Golden Reference parity suites and real 137-level ERA5 parity verification).
+- **Full workspace & cross-platform verification**: **`586+`** Pure-Rust workspace tests (`0 failed`) and **`3,007 passed, 25 skipped, 0 failed`** Python tests on Linux `x86_64` `cp312` (including `188` compiled OpenIFS CY49R1/CY50R1 Golden Reference parity tests across `16` suites, `96` column-layout transpose parity tests, `10` non-contiguous FFI parity tests, spectral/planner auto-slab parity suites, and the 44-kernel OpenIFS benchmark harness).
 
 ## [0.6.0] - 2026-12-17
 
