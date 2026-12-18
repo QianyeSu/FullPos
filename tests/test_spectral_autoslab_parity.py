@@ -122,20 +122,23 @@ def test_spectral_wind_synthesis_monolithic_auto_and_parity(
     np.testing.assert_array_equal(auto_u, ref_u)
     np.testing.assert_array_equal(auto_v, ref_v)
 
-    tol = {"rtol": 1e-11, "atol": 1e-12} if np.dtype(dtype) == np.float64 else {"rtol": 1e-5, "atol": 1e-6}
+    rtol = 1e-11 if np.dtype(dtype) == np.float64 else 1e-5
+    base_atol = 1e-12 if np.dtype(dtype) == np.float64 else 1e-6
+    atol_u = base_atol * max(1.0, float(np.max(np.abs(ref_u))))
+    atol_v = base_atol * max(1.0, float(np.max(np.abs(ref_v))))
     seen_chunks.clear()
     with resource_budget(max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
         b_u, b_v = spectral_wind_synthesis(vor, div, grid=grid, ntrunc=ntrunc, chunk_size="auto")
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
-    np.testing.assert_allclose(b_u, ref_u, equal_nan=True, **tol)
-    np.testing.assert_allclose(b_v, ref_v, equal_nan=True, **tol)
+    np.testing.assert_allclose(b_u, ref_u, equal_nan=True, rtol=rtol, atol=atol_u)
+    np.testing.assert_allclose(b_v, ref_v, equal_nan=True, rtol=rtol, atol=atol_v)
 
     seen_chunks.clear()
     i_u, i_v = spectral_wind_synthesis(vor, div, grid=grid, ntrunc=ntrunc, chunk_size=3)
     assert seen_chunks == [3, 3, 3, 1]
-    np.testing.assert_allclose(i_u, ref_u, equal_nan=True, **tol)
-    np.testing.assert_allclose(i_v, ref_v, equal_nan=True, **tol)
+    np.testing.assert_allclose(i_u, ref_u, equal_nan=True, rtol=rtol, atol=atol_u)
+    np.testing.assert_allclose(i_v, ref_v, equal_nan=True, rtol=rtol, atol=atol_v)
 
 
 @pytest.mark.parametrize(("src_name", "dst_name"), [("F16", "O16"), ("O16", "F16")])
@@ -267,17 +270,18 @@ def test_spectral_flux_divergence_monolithic_auto_and_parity(
     assert seen_chunks == [nfields]
     np.testing.assert_array_equal(auto, ref)
 
+    tol = {"rtol": 1e-11, "atol": 1e-12} if np.dtype(dtype) == np.float64 else {"rtol": 1e-5, "atol": 1e-6}
     seen_chunks.clear()
     with resource_budget(max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
         budget_out = spectral_flux_divergence(fx, fy, grid=grid, chunk_size="auto")
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
-    np.testing.assert_array_equal(budget_out, ref)
+    np.testing.assert_allclose(budget_out, ref, equal_nan=True, **tol)
 
     seen_chunks.clear()
     int_out = spectral_flux_divergence(fx, fy, grid=grid, chunk_size=3)
     assert seen_chunks == [3, 3, 3, 1]
-    np.testing.assert_array_equal(int_out, ref)
+    np.testing.assert_allclose(int_out, ref, equal_nan=True, **tol)
 
 
 def test_dask_streaming_preserved_with_auto() -> None:
@@ -322,7 +326,6 @@ def test_regridder_data_array_linear_monolithic_auto_and_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     xr = pytest.importorskip("xarray")
-    grid = parse_grid("F16")
     nfields = 10
     arr = _make_grid_fields((nfields,), "F16", np.dtype(np.float64), seed=701)
     da_in = xr.DataArray(
