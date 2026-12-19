@@ -32,8 +32,8 @@ use crate::{detach_scoped, error_to_py};
 
 use super::physics_aerosol::{extract_aerosol_model, PyAerosolModel};
 use super::{
-    all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_typed, box_dict, extract_moist_constants,
-    opt_slices_of, parse_enum_arg, slices_of, DualStreamAcc,
+    all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_one, borrow_req_typed, box_dict,
+    extract_moist_constants, opt_slices_of, parse_enum_arg, slices_of, DualStreamAcc,
 };
 
 define_py_constants!(
@@ -550,12 +550,12 @@ fn init_cloud_cover_acc<T: FfiFloat>(
     tc: Option<&ThermodynamicConstants>,
     cf: Option<&RustCloudFogConstants>,
 ) -> PyResult<RsStreamingCloudCoverAccumulator<T>> {
-    let ps_b = borrow_opt_typed::<T>(py, &[("p_sfc", Some(p_sfc))], &[ncol])?;
+    let ps_b = borrow_req_one::<T>(py, "p_sfc", p_sfc, &[ncol])?;
     let lat_b = borrow_opt_typed::<T>(py, &[("lat_rad", lat_rad)], &[ncol])?;
     RsStreamingCloudCoverAccumulator::<T>::new(
         nlev,
         ncol,
-        ps_b[0].as_ref().expect("some").as_slice(),
+        ps_b.as_slice(),
         scheme,
         decorr_lat_mode,
         lat_b[0].as_ref().map(BufND::as_slice),
@@ -713,9 +713,8 @@ fn init_cloud_base_acc<T: FfiFloat>(
     let mut acc =
         RsStreamingCloudBaseAccumulator::<T>::new(nlev, ncol, tc, cf).map_err(error_to_py)?;
     if let Some(cb) = cbase_conv_m.filter(|v| !v.is_none()) {
-        let b = borrow_opt_typed::<T>(py, &[("cbase_conv_m", Some(cb))], &[ncol])?;
-        acc.set_convective_base(b[0].as_ref().expect("some").as_slice())
-            .map_err(error_to_py)?;
+        let b = borrow_req_one::<T>(py, "cbase_conv_m", cb, &[ncol])?;
+        acc.set_convective_base(b.as_slice()).map_err(error_to_py)?;
     }
     Ok(acc)
 }
@@ -839,10 +838,8 @@ impl_dual_stream_acc_common!(
             cbase_conv_m: &Bound<'_, PyAny>,
         ) -> PyResult<()> {
             match_dual!(&mut self.inner, |acc| {
-                let b =
-                    borrow_opt_typed(py, &[("cbase_conv_m", Some(cbase_conv_m))], &[self.ncol])?;
-                acc.set_convective_base(b[0].as_ref().expect("some").as_slice())
-                    .map_err(error_to_py)
+                let b = borrow_req_one(py, "cbase_conv_m", cbase_conv_m, &[self.ncol])?;
+                acc.set_convective_base(b.as_slice()).map_err(error_to_py)
             })
         }
 

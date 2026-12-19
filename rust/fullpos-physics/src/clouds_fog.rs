@@ -601,7 +601,11 @@ pub fn resolve_custom_cloud_fog(constants: Option<&CloudFogConstants>) -> Result
 #[derive(Clone, Copy)]
 struct ColPtr<T>(*mut T);
 
+// SAFETY: `ColPtr` wraps a mutable buffer pointer whose callers partition `0..ncol`
+// into disjoint `[start, end)` column ranges across `for_each_col_tile*` workers.
 unsafe impl<T: Send> Send for ColPtr<T> {}
+// SAFETY: Each concurrent worker only accesses column indices `j in start..end`
+// assigned exclusively to its tile, preventing data races and aliasing.
 unsafe impl<T: Send> Sync for ColPtr<T> {}
 
 impl<T> ColPtr<T> {
@@ -612,11 +616,14 @@ impl<T> ColPtr<T> {
 
     #[inline(always)]
     unsafe fn write_at(self, idx: usize, val: T) {
+        // SAFETY: Caller guarantees `idx` is in bounds of the backing slice and thread-exclusive.
         unsafe { self.0.add(idx).write(val) };
     }
 
     #[inline(always)]
     unsafe fn mut_at<'a>(self, idx: usize) -> &'a mut T {
+        // SAFETY: Caller guarantees `idx` is in bounds and no other reference to `idx` exists
+        // concurrently or for the returned lifetime `'a`.
         unsafe { &mut *self.0.add(idx) }
     }
 }
@@ -980,6 +987,8 @@ fn feed_cloud_cover_scheme<
                 let idx = row_off + j;
                 let cc_raw = cc[idx].to_f64();
                 let ph_top = p_half_top[idx].to_f64();
+                // SAFETY: `cols` has length `ncol`, `j in start..end` is exclusive to this worker's
+                // tile, and `c` is dropped before the next `lk` iteration revisits `j`.
                 let c = unsafe { cols_p.mut_at(j) };
 
                 if SCHEME == 0 {
@@ -1593,6 +1602,8 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
                 let k_glob = k_start + lk;
                 let row_off = lk * ncol;
                 for j in start..end {
+                    // SAFETY: `self.tracker.done` and `self.cols` both have length `ncol`; `j in start..end`
+                    // belongs exclusively to this worker's tile and each `&mut` is scoped to one `(lk, j)` step.
                     unsafe {
                         if *done_p.mut_at(j) != 0 {
                             continue;
@@ -1871,6 +1882,8 @@ pub fn diagnose_precip_type_batch_with_constants<T: FullposFloat>(
                     t_ref,
                     p_min,
                 );
+                // SAFETY: `precip_type` and `freezing_rain_flux` each have length `ncol`, and
+                // `j in start..end` belongs exclusively to this worker's disjoint tile.
                 unsafe {
                     ptype_p.write_at(j, pt);
                     fzra_p.write_at(j, T::from_f64(fz));
@@ -2071,6 +2084,8 @@ fn run_visibility_kernel<T: FullposFloat, E: ExtSource>(
                     tc,
                     cf,
                 );
+                // SAFETY: All six output vectors have length `ncol` and `j in start..end`
+                // belongs exclusively to this worker's disjoint column tile.
                 unsafe {
                     va_p.write_at(j, T::from_f64(va));
                     ver_p.write_at(j, T::from_f64(ver));
@@ -2599,6 +2614,8 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                 let k_glob = k_start + lk;
                 let row_off = lk * ncol;
                 for j in start..end {
+                    // SAFETY: `self.tracker.done` and `self.cols` both have length `ncol`; `j in start..end`
+                    // belongs exclusively to this worker's tile and each `&mut` is scoped to one `(lk, j)` step.
                     unsafe {
                         if *done_p.mut_at(j) != 0 {
                             continue;

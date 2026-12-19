@@ -133,18 +133,24 @@ impl FloatOutBuf {
         }
     }
 
-    pub(crate) fn into_vec<T: FullposFloat>(self) -> Vec<T> {
+    pub(crate) fn into_vec<T: FullposFloat>(self) -> Result<Vec<T>> {
         let mut out = Vec::<T>::new();
         let out_any: &mut dyn std::any::Any = &mut out;
         match self {
             Self::F32(v) => {
-                *out_any.downcast_mut::<Vec<f32>>().unwrap() = v;
+                let dst = out_any.downcast_mut::<Vec<f32>>().ok_or_else(|| {
+                    FullposError::InvalidArgument("FloatOutBuf::F32 downcast mismatch".to_string())
+                })?;
+                *dst = v;
             }
             Self::F64(v) => {
-                *out_any.downcast_mut::<Vec<f64>>().unwrap() = v;
+                let dst = out_any.downcast_mut::<Vec<f64>>().ok_or_else(|| {
+                    FullposError::InvalidArgument("FloatOutBuf::F64 downcast mismatch".to_string())
+                })?;
+                *dst = v;
             }
         }
-        out
+        Ok(out)
     }
 
     pub(crate) fn as_mut_slice(&mut self) -> FloatOutSlice<'_> {
@@ -2455,7 +2461,7 @@ pub fn pressure_pp2dint<T: FullposFloat>(
         log_pressure,
         "pressure_pp2dint",
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// 256-column tiled Rayon OpenIFS CY49R1 `PP2DINT` interpolation of `values` `(ncol, nlev)` to
@@ -2486,7 +2492,7 @@ pub fn column_pressure_pp2dint<T: FullposFloat>(
         log_pressure,
         "column_pressure_pp2dint",
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// 2D vertical interpolation helper (`PP2DINT`: linear extrapolation at top, surface clamp at bottom).
@@ -3190,7 +3196,7 @@ pub fn pressure_ppq<T: FullposFloat>(
         ps,
         levels,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to 1D constant pressure levels using `PPT`.
@@ -3213,7 +3219,7 @@ pub fn pressure_ppt<T: FullposFloat>(
         levels,
         resolve_custom_thermo(None)?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to 1D constant pressure levels using `PPT` with custom
@@ -3239,7 +3245,7 @@ pub fn pressure_ppt_with_constants<T: FullposFloat>(
         levels,
         constants.into_effective_custom()?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3344,7 +3350,7 @@ pub fn pressure_ppuv<T: FullposFloat>(
         ps,
         levels,
     )?;
-    Ok((uo.into_vec(), vo.into_vec()))
+    Ok((uo.into_vec()?, vo.into_vec()?))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3411,7 +3417,7 @@ pub fn column_pressure_ppq<T: FullposFloat>(
         ps,
         targets,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to per-column target pressures `(ncol, nout)` using `PPT`.
@@ -3437,7 +3443,7 @@ pub fn column_pressure_ppt<T: FullposFloat>(
         targets,
         resolve_custom_thermo(None)?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to 2D per-column target pressures `(ncol, nout)` using
@@ -3465,7 +3471,7 @@ pub fn column_pressure_ppt_with_constants<T: FullposFloat>(
         targets,
         constants.into_effective_custom()?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3578,7 +3584,7 @@ pub fn column_pressure_ppuv<T: FullposFloat>(
         ps,
         targets,
     )?;
-    Ok((uo.into_vec(), vo.into_vec()))
+    Ok((uo.into_vec()?, vo.into_vec()?))
 }
 
 #[inline]
@@ -3693,7 +3699,7 @@ pub fn hybrid_pressure_ppq<T: FullposFloat>(
         target_ak,
         target_bk,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` using `PPT`.
@@ -3722,7 +3728,7 @@ pub fn hybrid_pressure_ppt<T: FullposFloat>(
         target_bk,
         resolve_custom_thermo(None)?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Interpolate temperature `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` using
@@ -3750,7 +3756,7 @@ pub fn hybrid_pressure_ppt_with_constants<T: FullposFloat>(
         target_bk,
         constants.into_effective_custom()?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3862,7 +3868,7 @@ pub fn hybrid_pressure_ppuv<T: FullposFloat>(
         target_ak,
         target_bk,
     )?;
-    Ok((uo.into_vec(), vo.into_vec()))
+    Ok((uo.into_vec()?, vo.into_vec()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -4387,7 +4393,7 @@ pub fn pressure_ppgeop<T: FullposFloat>(
         return_height,
         resolve_custom_thermo(None)?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Diagnose geopotential `z` [m2 s-2] or `gh` [m] on constant pressure levels with custom
@@ -4421,7 +4427,7 @@ pub fn pressure_ppgeop_with_constants<T: FullposFloat>(
         return_height,
         constants.into_effective_custom()?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh = z / RG` [m] when
@@ -4456,7 +4462,7 @@ pub fn column_pressure_ppgeop<T: FullposFloat>(
         return_height,
         resolve_custom_thermo(None)?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Diagnose geopotential `z` [m2 s-2] or `gh` [m] on per-column target pressures with custom
@@ -4491,7 +4497,7 @@ pub fn column_pressure_ppgeop_with_constants<T: FullposFloat>(
         return_height,
         constants.into_effective_custom()?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] via OpenIFS CY49R1 `CTSTAR` + `PPPMER`
@@ -4518,7 +4524,7 @@ pub fn pppmer_batch<T: FullposFloat>(
         qnh,
         resolve_custom_thermo(None)?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] with custom [`ThermodynamicConstants`].
@@ -4540,7 +4546,7 @@ pub fn pppmer_batch_with_constants<T: FullposFloat>(
         qnh,
         constants.into_effective_custom()?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]

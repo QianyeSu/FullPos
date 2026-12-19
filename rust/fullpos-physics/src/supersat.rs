@@ -1061,6 +1061,8 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
                 let ps = p_h[nlev * ncol + j].to_f64();
                 for k in 0..top_level {
                     let idx = k * ncol + j;
+                    // SAFETY: All five output arrays have length `n_full = nlev * ncol`;
+                    // `k < top_level <= nlev` and `j in start..end` belongs exclusively to this tile.
                     unsafe {
                         p_ot.write(idx, T::from_f64(opt_val(pten_t, idx)));
                         p_oq.write(idx, T::from_f64(opt_val(pten_q, idx)));
@@ -1111,6 +1113,8 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
                             ti + adj.qi_adj * inv_dt,
                         )
                     };
+                    // SAFETY: All five output arrays have length `n_full = nlev * ncol`;
+                    // `k < nlev` and `j in start..end` belongs exclusively to this tile.
                     unsafe {
                         p_ot.write(idx, T::from_f64(ot));
                         p_oq.write(idx, T::from_f64(oq));
@@ -1546,6 +1550,8 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
                         dt,
                         env,
                     );
+                    // SAFETY: All five output arrays have length `n_full = nlev * ncol`;
+                    // `k < nlev` and `j in start..end` belongs exclusively to this tile.
                     unsafe {
                         p_ot.write(idx, T::from_f64(ot));
                         p_oq.write(idx, T::from_f64(oq));

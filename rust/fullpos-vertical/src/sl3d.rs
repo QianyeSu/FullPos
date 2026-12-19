@@ -976,6 +976,12 @@ struct VerticalQuery {
     out_of_bounds_nan: bool,
 }
 
+#[derive(Clone, Copy)]
+enum PsEval<'a> {
+    Bilinear(&'a BilinearStencil),
+    Horiz(&'a HorizStencil),
+}
+
 impl<'a, T: FullposFloat> VerticalSpec<'a, T> {
     #[inline]
     fn nlev(&self) -> usize {
@@ -985,25 +991,9 @@ impl<'a, T: FullposFloat> VerticalSpec<'a, T> {
         }
     }
 
-    #[inline]
-    fn eval_ps_bilinear(&self, hs: &BilinearStencil) -> Option<f64> {
-        match self {
-            Self::Pressure { .. } => None,
-            Self::Hybrid { sp, .. } => Some(eval_bilinear_2d_with_stencil(sp, hs)),
-        }
-    }
-
-    #[inline]
-    fn eval_ps_horiz(&self, hs: &HorizStencil) -> Option<f64> {
-        match self {
-            Self::Pressure { .. } => None,
-            Self::Hybrid { sp, .. } => Some(eval_bicubic_qm_2d_with_stencil(sp, hs)),
-        }
-    }
-
-    fn locate_with_ps(
+    fn locate(
         &self,
-        ps_q_opt: Option<f64>,
+        ps_eval: PsEval<'_>,
         level: f64,
         bounds: Sl3dBounds,
         method: Sl3dMethod,
@@ -1179,6 +1169,7 @@ impl<'a, T: FullposFloat> VerticalSpec<'a, T> {
                 log_p,
                 v_ref,
                 v_ref_flipped,
+                sp,
                 ..
             } => {
                 if *log_p && level <= 0.0 {
@@ -1190,7 +1181,10 @@ impl<'a, T: FullposFloat> VerticalSpec<'a, T> {
                         }
                     }
                 }
-                let ps_q = ps_q_opt.expect("Hybrid VerticalSpec requires surface pressure");
+                let ps_q = match ps_eval {
+                    PsEval::Bilinear(hs) => eval_bilinear_2d_with_stencil(sp, hs),
+                    PsEval::Horiz(hs) => eval_bicubic_qm_2d_with_stencil(sp, hs),
+                };
                 if !ps_q.is_finite() || ps_q <= 0.0 {
                     q.out_of_bounds_nan = true;
                     return q;
@@ -2939,8 +2933,13 @@ fn build_linear_plan_point<T: FullposFloat>(
         };
     }
     let hs = build_bilinear_stencil(grid, plat, plon);
-    let ps_q = vspec.eval_ps_bilinear(&hs);
-    let vq = vspec.locate_with_ps(ps_q, level, bounds, Sl3dMethod::Linear, None);
+    let vq = vspec.locate(
+        PsEval::Bilinear(&hs),
+        level,
+        bounds,
+        Sl3dMethod::Linear,
+        None,
+    );
     let (pdlat, d1, d2, pdver, comad_nan) = if comad.enabled {
         let su = if comad.horiz {
             comad_scale_at(comad.stddis_u, pt_idx)
@@ -2987,8 +2986,7 @@ fn build_horiz_vq<T: FullposFloat>(
         return None;
     }
     let hs = build_horiz_stencil(grid, plat, plon);
-    let ps_q = vspec.eval_ps_horiz(&hs);
-    let vq = vspec.locate_with_ps(ps_q, level, bounds, method, spline);
+    let vq = vspec.locate(PsEval::Horiz(&hs), level, bounds, method, spline);
     Some((hs, vq))
 }
 
@@ -3251,16 +3249,18 @@ impl Sl3dPlan {
             let field = &data[b * field_len..(b + 1) * field_len];
             let dst = &mut out[b * out_pts..(b + 1) * out_pts];
             let pre_c = if use_pre_c {
-                let sp_th = self.spline.as_ref().expect("Vspcqm requires spline");
+                let sp_th = self.spline.as_ref().ok_or_else(|| {
+                    FullposError::InvalidArgument("Vspcqm requires spline".to_string())
+                })?;
                 sp_th.solve_all_into(field, self.npts_horiz, &mut c_buf);
                 Some(c_buf.as_slice())
             } else {
                 None
             };
             if let Some((nl, ncol, ref zrveta)) = cons {
-                self.apply_single_into_conserving(field, dst, pre_c, nl, ncol, zrveta, opts.add);
+                self.apply_single_into_conserving(field, dst, pre_c, nl, ncol, zrveta, opts.add)?;
             } else {
-                self.apply_single_into(field, dst, pre_c, start_pt, out_pts, opts.add);
+                self.apply_single_into(field, dst, pre_c, start_pt, out_pts, opts.add)?;
             }
         }
         Ok(())
@@ -3387,17 +3387,61 @@ impl Sl3dPlan {
         ncol_out: usize,
         zrveta: &[f64],
         add: bool,
-    ) {
+    ) -> Result<()> {
+        enum ResolvedConserving<'a> {
+            Cubic(&'a [CubicPlanPoint]),
+            Weno(&'a [WenoPlanPoint]),
+            Vspcqm(&'a [VspcqmPlanPoint], &'a SplineThomas),
+        }
+
+        let resolved = match &self.storage {
+            Sl3dPlanStorage::Cubic(pts) => ResolvedConserving::Cubic(pts),
+            Sl3dPlanStorage::Weno(pts) => ResolvedConserving::Weno(pts),
+            Sl3dPlanStorage::Vspcqm(pts) => {
+                let sp_th = self.spline.as_ref().ok_or_else(|| {
+                    FullposError::InvalidArgument("Vspcqm requires spline".to_string())
+                })?;
+                ResolvedConserving::Vspcqm(pts, sp_th)
+            }
+            Sl3dPlanStorage::Linear(_) => {
+                return Err(FullposError::InvalidArgument(
+                    "conserving mode requires non-linear SL3D method".to_string(),
+                ));
+            }
+        };
         let npts_horiz = self.npts_horiz;
         let stencil = self.stencil;
         let par =
             ncol_out > QM_TILE_COLS && fullpos_core::streaming::should_parallelize(self.n_pts);
         let scratch_len =
-            if matches!(&self.storage, Sl3dPlanStorage::Vspcqm(_)) && precomputed_c.is_none() {
+            if matches!(resolved, ResolvedConserving::Vspcqm(..)) && precomputed_c.is_none() {
                 self.nlev + 2
             } else {
                 0
             };
+        let eval_conserving = |i: usize, scratch: &mut [f64]| -> (f64, f64, f64, bool) {
+            match resolved {
+                ResolvedConserving::Cubic(pts) => Self::eval_cubic_plan_raw(
+                    &pts[i],
+                    field,
+                    npts_horiz,
+                    self.method == Sl3dMethod::CubicQm,
+                    stencil,
+                ),
+                ResolvedConserving::Weno(pts) => {
+                    Self::eval_weno_plan_raw(&pts[i], field, npts_horiz, stencil)
+                }
+                ResolvedConserving::Vspcqm(pts, sp_th) => Self::eval_vspcqm_plan_raw(
+                    &pts[i],
+                    field,
+                    npts_horiz,
+                    sp_th,
+                    precomputed_c,
+                    scratch,
+                    stencil,
+                ),
+            }
+        };
         let run_tile = |t0: usize, out_rows: &mut [&mut [T]], scratch: &mut [f64]| {
             let tile_len = out_rows[0].len();
             let mut zsurpl = [0.0_f64; QM_TILE_COLS];
@@ -3405,32 +3449,7 @@ impl Sl3dPlan {
                 let r_k = zrveta[k];
                 let row_base = k * ncol_out + t0;
                 for lj in 0..tile_len {
-                    let i = row_base + lj;
-                    let (val, zmin, zmax, has_bounds) = match &self.storage {
-                        Sl3dPlanStorage::Cubic(pts) => Self::eval_cubic_plan_raw(
-                            &pts[i],
-                            field,
-                            npts_horiz,
-                            self.method == Sl3dMethod::CubicQm,
-                            stencil,
-                        ),
-                        Sl3dPlanStorage::Weno(pts) => {
-                            Self::eval_weno_plan_raw(&pts[i], field, npts_horiz, stencil)
-                        }
-                        Sl3dPlanStorage::Vspcqm(pts) => {
-                            let sp_th = self.spline.as_ref().expect("Vspcqm requires spline");
-                            Self::eval_vspcqm_plan_raw(
-                                &pts[i],
-                                field,
-                                npts_horiz,
-                                sp_th,
-                                precomputed_c,
-                                scratch,
-                                stencil,
-                            )
-                        }
-                        Sl3dPlanStorage::Linear(_) => unreachable!("validated QM method"),
-                    };
+                    let (val, zmin, zmax, has_bounds) = eval_conserving(row_base + lj, scratch);
                     let limited = ilmc_apply_raw_step(
                         val,
                         zmin,
@@ -3462,31 +3481,7 @@ impl Sl3dPlan {
                     let row_base = k * ncol_out + t0;
                     for lj in 0..tile_len {
                         let i = row_base + lj;
-                        let (val, zmin, zmax, has_bounds) = match &self.storage {
-                            Sl3dPlanStorage::Cubic(pts) => Self::eval_cubic_plan_raw(
-                                &pts[i],
-                                field,
-                                npts_horiz,
-                                self.method == Sl3dMethod::CubicQm,
-                                stencil,
-                            ),
-                            Sl3dPlanStorage::Weno(pts) => {
-                                Self::eval_weno_plan_raw(&pts[i], field, npts_horiz, stencil)
-                            }
-                            Sl3dPlanStorage::Vspcqm(pts) => {
-                                let sp_th = self.spline.as_ref().expect("Vspcqm requires spline");
-                                Self::eval_vspcqm_plan_raw(
-                                    &pts[i],
-                                    field,
-                                    npts_horiz,
-                                    sp_th,
-                                    precomputed_c,
-                                    &mut scratch,
-                                    stencil,
-                                )
-                            }
-                            Sl3dPlanStorage::Linear(_) => unreachable!("validated QM method"),
-                        };
+                        let (val, zmin, zmax, has_bounds) = eval_conserving(i, &mut scratch);
                         let limited = ilmc_apply_raw_step(
                             val,
                             zmin,
@@ -3501,6 +3496,7 @@ impl Sl3dPlan {
                 }
             }
         }
+        Ok(())
     }
 
     fn apply_single_into<T: FullposFloat>(
@@ -3511,7 +3507,7 @@ impl Sl3dPlan {
         pt_start: usize,
         pt_len: usize,
         add: bool,
-    ) {
+    ) -> Result<()> {
         let npts_horiz = self.npts_horiz;
         let par = fullpos_core::streaming::should_parallelize(pt_len);
         let pt_end = pt_start + pt_len;
@@ -3606,7 +3602,9 @@ impl Sl3dPlan {
             Sl3dPlanStorage::Vspcqm(pts) => {
                 let pts = &pts[pt_start..pt_end];
                 let stencil = self.stencil;
-                let sp_th = self.spline.as_ref().expect("Vspcqm requires spline");
+                let sp_th = self.spline.as_ref().ok_or_else(|| {
+                    FullposError::InvalidArgument("Vspcqm requires spline".to_string())
+                })?;
                 let scratch_len = if precomputed_c.is_none() {
                     self.nlev + 2
                 } else {
@@ -3647,6 +3645,7 @@ impl Sl3dPlan {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -3894,25 +3893,36 @@ fn validate_conserve_vertical(
     Ok(Some((nl, ncol_out, zrveta)))
 }
 
+#[derive(Clone, Copy)]
+enum NonLinearKernel<'a> {
+    Cubic { qm3d: bool },
+    Weno,
+    Vspcqm(&'a SplineThomas),
+}
+
+#[derive(Clone, Copy)]
+enum EvalKernel<'a> {
+    Linear,
+    NonLinear(NonLinearKernel<'a>),
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn eval_point_raw<T: FullposFloat>(
-    method: Sl3dMethod,
+    kernel: NonLinearKernel<'_>,
     stencil: Sl3dStencil,
     field: &[T],
     npts_horiz: usize,
-    spline: Option<&SplineThomas>,
     scratch: &mut [f64],
     hs: &HorizStencil,
     vq: &VerticalQuery,
 ) -> (f64, f64, f64, bool) {
-    match method {
-        Sl3dMethod::Linear => unreachable!("validated non-linear method"),
-        Sl3dMethod::Cubic => eval_cubic_point_raw(field, npts_horiz, hs, vq, false, stencil),
-        Sl3dMethod::CubicQm => eval_cubic_point_raw(field, npts_horiz, hs, vq, true, stencil),
-        Sl3dMethod::Weno => eval_weno_point_raw(field, npts_horiz, hs, vq, stencil),
-        Sl3dMethod::Vspcqm => {
-            let sp_th = spline.expect("Vspcqm requires spline");
+    match kernel {
+        NonLinearKernel::Cubic { qm3d } => {
+            eval_cubic_point_raw(field, npts_horiz, hs, vq, qm3d, stencil)
+        }
+        NonLinearKernel::Weno => eval_weno_point_raw(field, npts_horiz, hs, vq, stencil),
+        NonLinearKernel::Vspcqm(sp_th) => {
             eval_vspcqm_point_raw(field, npts_horiz, sp_th, None, scratch, hs, vq, stencil)
         }
     }
@@ -3936,18 +3946,31 @@ fn interpolate_many_fused_into<T: FullposFloat>(
     comad: Sl3dComadWeights<'_>,
     add: bool,
     conserving: Option<(usize, usize, &[f64])>,
-) {
+) -> Result<()> {
     let n_pts = target_lats_rad.len();
     let n_fields = fields.len();
     if n_pts == 0 || n_fields == 0 {
-        return;
+        return Ok(());
     }
+    let eval_kernel = match method {
+        Sl3dMethod::Linear => EvalKernel::Linear,
+        Sl3dMethod::Cubic => EvalKernel::NonLinear(NonLinearKernel::Cubic { qm3d: false }),
+        Sl3dMethod::CubicQm => EvalKernel::NonLinear(NonLinearKernel::Cubic { qm3d: true }),
+        Sl3dMethod::Weno => EvalKernel::NonLinear(NonLinearKernel::Weno),
+        Sl3dMethod::Vspcqm => {
+            let sp_th = spline.ok_or_else(|| {
+                FullposError::InvalidArgument("Vspcqm requires spline".to_string())
+            })?;
+            EvalKernel::NonLinear(NonLinearKernel::Vspcqm(sp_th))
+        }
+    };
     let npts_horiz = grid.npts_horiz;
     let nlev = vspec.nlev();
     let par = fullpos_core::streaming::should_parallelize(n_pts);
 
-    if method == Sl3dMethod::Vspcqm && n_pts * 12 >= npts_horiz {
-        let sp_th = spline.expect("Vspcqm requires spline");
+    if let (EvalKernel::NonLinear(NonLinearKernel::Vspcqm(sp_th)), true) =
+        (eval_kernel, n_pts * 12 >= npts_horiz)
+    {
         let mut c_buf = vec![T::zero(); (nlev + 2) * npts_horiz];
         for (f_idx, &field) in fields.iter().enumerate() {
             sp_th.solve_all_into(field, npts_horiz, &mut c_buf);
@@ -3960,8 +3983,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                     return (f64::NAN, 0.0, 0.0, false);
                 }
                 let hs = build_horiz_stencil(grid, plat, plon);
-                let ps_q = vspec.eval_ps_horiz(&hs);
-                let vq = vspec.locate_with_ps(ps_q, level, bounds, method, spline);
+                let vq = vspec.locate(PsEval::Horiz(&hs), level, bounds, method, spline);
                 if vq.out_of_bounds_nan {
                     return (f64::NAN, 0.0, 0.0, false);
                 }
@@ -4054,7 +4076,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                 }
             }
         }
-        return;
+        return Ok(());
     }
 
     let scratch_len = if method == Sl3dMethod::Vspcqm {
@@ -4073,40 +4095,40 @@ fn interpolate_many_fused_into<T: FullposFloat>(
             if !(plat.is_finite() && plon.is_finite() && level.is_finite()) {
                 return (f64::NAN, 0.0, 0.0, false);
             }
-            if method == Sl3dMethod::Linear {
-                let pt =
-                    build_linear_plan_point(grid, vspec, (plat, plon, level), bounds, comad, i);
-                if pt.is_nan {
-                    return (f64::NAN, 0.0, 0.0, false);
+            let nl_kernel = match eval_kernel {
+                EvalKernel::Linear => {
+                    let pt =
+                        build_linear_plan_point(grid, vspec, (plat, plon, level), bounds, comad, i);
+                    if pt.is_nan {
+                        return (f64::NAN, 0.0, 0.0, false);
+                    }
+                    let hs = BilinearStencil {
+                        h4: pt.h4,
+                        pdlat: pt.pdlat,
+                        d1: pt.d1,
+                        d2: pt.d2,
+                    };
+                    return (
+                        eval_trilinear_with_stencil(
+                            field,
+                            npts_horiz,
+                            &hs,
+                            (pt.k1 as usize, pt.k2 as usize),
+                            pt.pdver,
+                        ),
+                        0.0,
+                        0.0,
+                        false,
+                    );
                 }
-                let hs = BilinearStencil {
-                    h4: pt.h4,
-                    pdlat: pt.pdlat,
-                    d1: pt.d1,
-                    d2: pt.d2,
-                };
-                return (
-                    eval_trilinear_with_stencil(
-                        field,
-                        npts_horiz,
-                        &hs,
-                        (pt.k1 as usize, pt.k2 as usize),
-                        pt.pdver,
-                    ),
-                    0.0,
-                    0.0,
-                    false,
-                );
-            }
+                EvalKernel::NonLinear(nl) => nl,
+            };
             let hs = build_horiz_stencil(grid, plat, plon);
-            let ps_q = vspec.eval_ps_horiz(&hs);
-            let vq = vspec.locate_with_ps(ps_q, level, bounds, method, spline);
+            let vq = vspec.locate(PsEval::Horiz(&hs), level, bounds, method, spline);
             if vq.out_of_bounds_nan {
                 return (f64::NAN, 0.0, 0.0, false);
             }
-            eval_point_raw(
-                method, stencil, field, npts_horiz, spline, scratch, &hs, &vq,
-            )
+            eval_point_raw(nl_kernel, stencil, field, npts_horiz, scratch, &hs, &vq)
         };
         if let Some((nlev_out, ncol_out, zrveta)) = conserving {
             let par_tiles = par && ncol_out > QM_TILE_COLS;
@@ -4190,7 +4212,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                 write_sl3d_out(o, v, add);
             }
         }
-        return;
+        return Ok(());
     }
 
     const TILE: usize = 32;
@@ -4258,8 +4280,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                 });
             } else {
                 let hs = build_horiz_stencil(grid, plat, plon);
-                let ps_q = vspec.eval_ps_horiz(&hs);
-                let vq = vspec.locate_with_ps(ps_q, level, bounds, method, spline);
+                let vq = vspec.locate(PsEval::Horiz(&hs), level, bounds, method, spline);
                 tile.hs.push(hs);
                 tile.vq.push(vq);
             }
@@ -4267,6 +4288,14 @@ fn interpolate_many_fused_into<T: FullposFloat>(
     };
 
     if let Some((nlev_out, ncol_out, zrveta)) = conserving {
+        let nl_kernel = match eval_kernel {
+            EvalKernel::NonLinear(nl) => nl,
+            EvalKernel::Linear => {
+                return Err(FullposError::InvalidArgument(
+                    "conserving mode requires non-linear SL3D method".to_string(),
+                ));
+            }
+        };
         let eval_multi_tile =
             |t0: usize, out_rows_per_field: &mut [Vec<&mut [T]>], tile: &mut FusedTile| {
                 let tile_len = out_rows_per_field[0][0].len();
@@ -4289,11 +4318,10 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                                     f64::NAN
                                 } else {
                                     let (val, zmin, zmax, has_bounds) = eval_point_raw(
-                                        method,
+                                        nl_kernel,
                                         stencil,
                                         field,
                                         npts_horiz,
-                                        spline,
                                         &mut tile.scratch,
                                         &tile.hs[t],
                                         vq,
@@ -4329,7 +4357,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                 eval_multi_tile(*t0, out_rows_per_field, &mut tile);
             }
         }
-        return;
+        return Ok(());
     }
 
     let eval_chunk_tiled =
@@ -4337,69 +4365,71 @@ fn interpolate_many_fused_into<T: FullposFloat>(
             for sub_start in (0..len).step_by(TILE) {
                 let sub_end = (sub_start + TILE).min(len);
                 let sub_len = sub_end - sub_start;
-                if method == Sl3dMethod::Linear {
-                    tile.lin.clear();
-                    for local_i in sub_start..sub_end {
-                        let gi = base + local_i;
-                        tile.lin.push(build_linear_plan_point(
-                            grid,
-                            vspec,
-                            (target_lats_rad[gi], target_lons_rad[gi], target_levels[gi]),
-                            bounds,
-                            comad,
-                            gi,
-                        ));
-                    }
-                    for (f_idx, &field) in fields.iter().enumerate() {
-                        let dst = &mut bundle[f_idx][sub_start..sub_end];
-                        for (t, pt) in tile.lin.iter().enumerate() {
-                            let val = if pt.is_nan {
-                                f64::NAN
-                            } else {
-                                let hs = BilinearStencil {
-                                    h4: pt.h4,
-                                    pdlat: pt.pdlat,
-                                    d1: pt.d1,
-                                    d2: pt.d2,
-                                };
-                                eval_trilinear_with_stencil(
-                                    field,
-                                    npts_horiz,
-                                    &hs,
-                                    (pt.k1 as usize, pt.k2 as usize),
-                                    pt.pdver,
-                                )
-                            };
-                            write_sl3d_out(&mut dst[t], val, add);
+                let nl_kernel = match eval_kernel {
+                    EvalKernel::Linear => {
+                        tile.lin.clear();
+                        for local_i in sub_start..sub_end {
+                            let gi = base + local_i;
+                            tile.lin.push(build_linear_plan_point(
+                                grid,
+                                vspec,
+                                (target_lats_rad[gi], target_lons_rad[gi], target_levels[gi]),
+                                bounds,
+                                comad,
+                                gi,
+                            ));
                         }
-                    }
-                } else {
-                    build_nonlin_subtile(base + sub_start, sub_len, tile);
-                    for (f_idx, &field) in fields.iter().enumerate() {
-                        let dst = &mut bundle[f_idx][sub_start..sub_end];
-                        for t in 0..sub_len {
-                            let vq = &tile.vq[t];
-                            let out_v = if vq.out_of_bounds_nan {
-                                f64::NAN
-                            } else {
-                                let (val, zmin, zmax, has_bounds) = eval_point_raw(
-                                    method,
-                                    stencil,
-                                    field,
-                                    npts_horiz,
-                                    spline,
-                                    &mut tile.scratch,
-                                    &tile.hs[t],
-                                    vq,
-                                );
-                                if has_bounds {
-                                    val.clamp(zmin, zmax)
+                        for (f_idx, &field) in fields.iter().enumerate() {
+                            let dst = &mut bundle[f_idx][sub_start..sub_end];
+                            for (t, pt) in tile.lin.iter().enumerate() {
+                                let val = if pt.is_nan {
+                                    f64::NAN
                                 } else {
-                                    val
-                                }
-                            };
-                            write_sl3d_out(&mut dst[t], out_v, add);
+                                    let hs = BilinearStencil {
+                                        h4: pt.h4,
+                                        pdlat: pt.pdlat,
+                                        d1: pt.d1,
+                                        d2: pt.d2,
+                                    };
+                                    eval_trilinear_with_stencil(
+                                        field,
+                                        npts_horiz,
+                                        &hs,
+                                        (pt.k1 as usize, pt.k2 as usize),
+                                        pt.pdver,
+                                    )
+                                };
+                                write_sl3d_out(&mut dst[t], val, add);
+                            }
                         }
+                        continue;
+                    }
+                    EvalKernel::NonLinear(nl) => nl,
+                };
+                build_nonlin_subtile(base + sub_start, sub_len, tile);
+                for (f_idx, &field) in fields.iter().enumerate() {
+                    let dst = &mut bundle[f_idx][sub_start..sub_end];
+                    for t in 0..sub_len {
+                        let vq = &tile.vq[t];
+                        let out_v = if vq.out_of_bounds_nan {
+                            f64::NAN
+                        } else {
+                            let (val, zmin, zmax, has_bounds) = eval_point_raw(
+                                nl_kernel,
+                                stencil,
+                                field,
+                                npts_horiz,
+                                &mut tile.scratch,
+                                &tile.hs[t],
+                                vq,
+                            );
+                            if has_bounds {
+                                val.clamp(zmin, zmax)
+                            } else {
+                                val
+                            }
+                        };
+                        write_sl3d_out(&mut dst[t], out_v, add);
                     }
                 }
             }
@@ -4412,7 +4442,9 @@ fn interpolate_many_fused_into<T: FullposFloat>(
         let mut flat_bundles: Vec<&mut [T]> = Vec::with_capacity(n_chunks * n_fields);
         for _ in 0..n_chunks {
             for it in &mut iters {
-                flat_bundles.push(it.next().expect("chunk count matches n_pts"));
+                flat_bundles.push(it.next().ok_or_else(|| {
+                    FullposError::InvalidArgument("chunk count mismatch".to_string())
+                })?);
             }
         }
         flat_bundles
@@ -4426,6 +4458,7 @@ fn interpolate_many_fused_into<T: FullposFloat>(
         let mut tile = init_tile();
         eval_chunk_tiled(0, n_pts, out_slices, &mut tile);
     }
+    Ok(())
 }
 
 /// 3D Semi-Lagrangian point interpolation on pressure levels (`data`: `(nbatch, nlev, npts_horiz)`).
@@ -4610,7 +4643,7 @@ pub fn sl3d_interpolate_pressure_into_with_options<T: FullposFloat>(
         eff_comad,
         opts.add,
         cons_ref,
-    );
+    )?;
     Ok(())
 }
 
@@ -4798,7 +4831,7 @@ pub fn sl3d_interpolate_pressure_many_into_with_options<T: FullposFloat>(
         eff_comad,
         opts.add,
         cons_ref,
-    );
+    )?;
     Ok(())
 }
 
@@ -5029,7 +5062,7 @@ pub fn sl3d_interpolate_hybrid_into_with_options<T: FullposFloat>(
             eff_comad,
             opts.add,
             cons_ref,
-        );
+        )?;
         return Ok(());
     }
     for b in 0..nbatch {
@@ -5053,7 +5086,7 @@ pub fn sl3d_interpolate_hybrid_into_with_options<T: FullposFloat>(
             eff_comad,
             opts.add,
             cons_ref,
-        );
+        )?;
     }
     Ok(())
 }
@@ -5262,7 +5295,7 @@ pub fn sl3d_interpolate_hybrid_many_into_with_options<T: FullposFloat>(
         eff_comad,
         opts.add,
         cons_ref,
-    );
+    )?;
     Ok(())
 }
 

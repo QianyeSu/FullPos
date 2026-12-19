@@ -831,6 +831,7 @@ pub fn diagnose_aerosol_gravitational_settling_batch_with_constants<T: FullposFl
                 rho_p[i].to_f64(),
                 &env,
             );
+            // SAFETY: `out` has length `n` and `i in start..end` lies in a disjoint tile of `0..n`.
             unsafe { p_out.write(i, T::from_f64(v)) };
         }
     });
@@ -1159,6 +1160,8 @@ pub fn diagnose_aerosol_dry_deposition_velocity_batch_with_constants<T: FullposF
             } else {
                 1.0 / (ra_v + pvres)
             };
+            // SAFETY: Both `res` and `vel` have length `n`, and `i in start..end` belongs
+            // exclusively to this worker's disjoint tile of `0..n`.
             unsafe {
                 p_res.write(i, T::from_f64(pvres));
                 p_vel.write(i, T::from_f64(vdep));
@@ -1377,6 +1380,8 @@ pub fn diagnose_drydep_season_landuse_batch_with_constants<T: FullposFloat>(
                 &env,
             )
             .unwrap_or((0, 0));
+            // SAFETY: `season` and `veg_type` each have length `n`, and `i in start..end`
+            // lies in a disjoint tile of `0..n` assigned to this worker.
             unsafe {
                 p_season.write(i, s);
                 p_veg.write(i, v);
@@ -1495,6 +1500,7 @@ pub fn diagnose_drydep_laminar_resistance_batch_with_constants<T: FullposFloat>(
                 molar_mass.map_or(0.048, |s| s[i].to_f64()),
                 &env,
             );
+            // SAFETY: `out` has length `n` and `i in start..end` lies in a disjoint tile of `0..n`.
             unsafe { p_out.write(i, T::from_f64(v)) };
         }
     });
@@ -2016,6 +2022,7 @@ pub fn diagnose_drydep_surface_resistance_batch_with_constants<T: FullposFloat>(
                 &env,
             )
             .unwrap_or(f64::NAN);
+            // SAFETY: `out` has length `n` and `i in start..end` lies in a disjoint tile of `0..n`.
             unsafe { p_out.write(i, T::from_f64(rc)) };
         }
     });
@@ -2472,6 +2479,7 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
                 ),
             };
             let val = vd.unwrap_or(f64::NAN);
+            // SAFETY: `out` has length `n` and `j in start..end` lies in a disjoint tile of `0..n`.
             unsafe { p_out.write(j, T::from_f64(val)) };
         }
     });

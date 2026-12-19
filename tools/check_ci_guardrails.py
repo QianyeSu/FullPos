@@ -27,6 +27,14 @@ LOCAL_PATH_PREFIXES = ("/" + "Users/", "/" + "Volumes/")
 FORBIDDEN_VERTICAL_IMPORTS = {"xarray", "pandas", "dask"}
 APPROVED_DETACH_FILES = {"lib.rs", "frame.rs", "planner.rs"}
 DEAD_CODE_RE = re.compile(r"allow\([^)]*dead_code")
+ALLOW_SAFETY_CLIPPY_RE = re.compile(
+    r"allow\([^)]*clippy::(?:"
+    r"panic|panic_in_result_fn|unwrap_used|expect_used|undocumented_unsafe_blocks|"
+    r"arithmetic_side_effects|indexing_slicing|checked_conversions|"
+    r"cast_possible_truncation|cast_sign_loss|cast_possible_wrap|"
+    r"todo|unimplemented"
+    r")\b"
+)
 RUST_MILESTONE_TEST_RE = re.compile(r"\bfn\s+test_(?:phase|audit)")
 PY_MILESTONE_TEST_RE = re.compile(r"\bdef\s+test_(?:phase|audit)")
 INTERNAL_LIB_NAME_RE = re.compile(
@@ -193,6 +201,12 @@ def check_diff_added_line(path_str: str, lineno: str, line: str) -> str | None:
         if DEAD_CODE_RE.search(line):
             return (
                 f"new #[allow(dead_code)] in PR diff: {path_str}:{lineno}: {line.strip()}"
+            )
+        if ALLOW_SAFETY_CLIPPY_RE.search(line):
+            return (
+                f"new bare #[allow(clippy::...)] safety suppression in PR diff "
+                f"(fix the site or use #[expect(clippy::..., reason = \"...\")]): "
+                f"{path_str}:{lineno}: {line.strip()}"
             )
         if RUST_MILESTONE_TEST_RE.search(line):
             return (

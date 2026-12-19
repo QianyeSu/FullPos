@@ -1590,7 +1590,6 @@ impl HydrostaticStreamState {
         let n_pure_p = self.n_pure_p;
         let prefix_lnpr = &self.prefix_lnpr;
         let prefix_alph = &self.prefix_alph;
-        let has_q = q_chunk.is_some();
         let top_pressure = thermo.top_pressure();
         let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
@@ -1653,8 +1652,8 @@ impl HydrostaticStreamState {
                         let alph = prefix_alph[k_glob];
                         for lj in 0..tile_cols {
                             let tk = t_row[lj].to_f64();
-                            let r_moist = if has_q {
-                                thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                            let r_moist = if let Some(qr) = q_row {
+                                thermo.r_moist(qr[lj].to_f64())
                             } else {
                                 thermo.rd()
                             };
@@ -1683,8 +1682,8 @@ impl HydrostaticStreamState {
                             let (lnpr, alph) =
                                 eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
                             let tk = t_row[lj].to_f64();
-                            let r_moist = if has_q {
-                                thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                            let r_moist = if let Some(qr) = q_row {
+                                thermo.r_moist(qr[lj].to_f64())
                             } else {
                                 thermo.rd()
                             };
@@ -1815,7 +1814,6 @@ impl HydrostaticStreamState {
         let chunk_levels = k_stop - k_start;
         let nlev = self.nlev;
         let reversed = self.reversed;
-        let has_q = q_chunk.is_some();
         let top_pressure = thermo.top_pressure();
         let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
 
@@ -1891,8 +1889,8 @@ impl HydrostaticStreamState {
                         eval_gphpre_layer_fast(pt, pb, is_top, pt <= top_pressure, top_pressure);
                     for lj in 0..tile_cols {
                         let tk = t_row[lj].to_f64();
-                        let r_moist = if has_q {
-                            thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                        let r_moist = if let Some(qr) = q_row {
+                            thermo.r_moist(qr[lj].to_f64())
                         } else {
                             thermo.rd()
                         };
@@ -1920,8 +1918,8 @@ impl HydrostaticStreamState {
                             top_pressure,
                         );
                         let tk = t_row[lj].to_f64();
-                        let r_moist = if has_q {
-                            thermo.r_moist(q_row.unwrap()[lj].to_f64())
+                        let r_moist = if let Some(qr) = q_row {
+                            thermo.r_moist(qr[lj].to_f64())
                         } else {
                             thermo.rd()
                         };

@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
 use fullpos_core::streaming::StreamingMemoryEstimate;
-use fullpos_core::{FullposFloat, GaussianGridSpec};
+use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec};
 use numpy::ndarray::{
     Array2, Array3, ArrayD, ArrayView1, ArrayView2, ArrayView3, ArrayViewD, IxDyn, ShapeBuilder,
 };
@@ -127,6 +127,10 @@ pub(crate) enum Buf1D<'py, T: Element> {
 
 impl<T: Element> Buf1D<'_, T> {
     #[inline]
+    #[expect(
+        clippy::expect_used,
+        reason = "Borrowed variant is only constructed after verifying contiguity and ro.as_slice().is_ok()"
+    )]
     pub(crate) fn as_slice(&self) -> &[T] {
         match self {
             Self::Borrowed(ro) => ro
@@ -166,6 +170,10 @@ impl<T: Element> Buf2D<'_, T> {
     }
 
     #[inline]
+    #[expect(
+        clippy::expect_used,
+        reason = "Borrowed variant is only constructed after verifying contiguity and ro.as_slice().is_ok()"
+    )]
     pub(crate) fn as_slice(&self) -> &[T] {
         match self {
             Self::Borrowed { arr, .. } => arr
@@ -196,6 +204,10 @@ impl<T: Element> Buf3D<'_, T> {
     }
 
     #[inline]
+    #[expect(
+        clippy::expect_used,
+        reason = "Borrowed variant is only constructed after verifying contiguity and ro.as_slice().is_ok()"
+    )]
     pub(crate) fn as_slice(&self) -> &[T] {
         match self {
             Self::Borrowed { arr, .. } => arr
@@ -226,6 +238,10 @@ impl<T: Element> BufND<'_, T> {
     }
 
     #[inline]
+    #[expect(
+        clippy::expect_used,
+        reason = "Borrowed variant is only constructed after verifying contiguity and ro.as_slice().is_ok()"
+    )]
     pub(crate) fn as_slice(&self) -> &[T] {
         match self {
             Self::Borrowed { arr, .. } => arr
@@ -244,6 +260,10 @@ pub(crate) enum Buf1Or2D<'py, T: Element> {
 
 impl<T: Element> Buf1Or2D<'_, T> {
     #[inline]
+    #[expect(
+        clippy::expect_used,
+        reason = "Borrowed variant is only constructed after verifying contiguity and ro.as_slice().is_ok()"
+    )]
     pub(crate) fn as_slice(&self) -> &[T] {
         match self {
             Self::Borrowed1(ro) => ro
@@ -265,6 +285,10 @@ pub(crate) enum Buf2Or3D<'py, T: Element> {
 
 impl<T: Element> Buf2Or3D<'_, T> {
     #[inline]
+    #[expect(
+        clippy::expect_used,
+        reason = "Borrowed variant is only constructed after verifying contiguity and ro.as_slice().is_ok()"
+    )]
     pub(crate) fn as_slice(&self) -> &[T] {
         match self {
             Self::Borrowed2(ro) => ro
@@ -287,6 +311,10 @@ pub(crate) enum Buf1Or2Or3D<'py, T: Element> {
 
 impl<T: Element> Buf1Or2Or3D<'_, T> {
     #[inline]
+    #[expect(
+        clippy::expect_used,
+        reason = "Borrowed variant is only constructed after verifying contiguity and ro.as_slice().is_ok()"
+    )]
     pub(crate) fn as_slice(&self) -> &[T] {
         match self {
             Self::Borrowed1(ro) => ro
@@ -311,6 +339,10 @@ pub(crate) enum BufBoolMask<'py> {
 
 impl BufBoolMask<'_> {
     #[inline]
+    #[expect(
+        clippy::expect_used,
+        reason = "Borrowed variant is only constructed after verifying contiguity and ro.as_slice().is_ok()"
+    )]
     pub(crate) fn as_slice(&self) -> &[bool] {
         match self {
             Self::Borrowed1(ro) => ro
@@ -341,18 +373,22 @@ impl<'a> FloatSlice<'a> {
     }
 
     #[inline]
-    pub(crate) fn as_f32(self) -> &'a [f32] {
+    pub(crate) fn as_f32(self) -> fullpos_core::Result<&'a [f32]> {
         match self {
-            Self::F32(s) => s,
-            Self::F64(_) => panic!("expected f32 slice"),
+            Self::F32(s) => Ok(s),
+            Self::F64(_) => Err(FullposError::InvalidArgument(
+                "expected float32 buffer".to_owned(),
+            )),
         }
     }
 
     #[inline]
-    pub(crate) fn as_f64(self) -> &'a [f64] {
+    pub(crate) fn as_f64(self) -> fullpos_core::Result<&'a [f64]> {
         match self {
-            Self::F64(s) => s,
-            Self::F32(_) => panic!("expected f64 slice"),
+            Self::F64(s) => Ok(s),
+            Self::F32(_) => Err(FullposError::InvalidArgument(
+                "expected float64 buffer".to_owned(),
+            )),
         }
     }
 
@@ -1087,6 +1123,7 @@ const PAR_CHUNK_ELEMS: usize = 4_096;
 struct SendConstPtr<T>(*const T);
 // SAFETY: Read-only view over a pinned NumPy buffer for the duration of the copy.
 unsafe impl<T: Sync> Send for SendConstPtr<T> {}
+// SAFETY: Read-only view over a pinned NumPy buffer for the duration of the copy.
 unsafe impl<T: Sync> Sync for SendConstPtr<T> {}
 impl<T> SendConstPtr<T> {
     #[inline]
@@ -1099,6 +1136,7 @@ impl<T> SendConstPtr<T> {
 struct SendMutUninitPtr<T>(*mut MaybeUninit<T>);
 // SAFETY: Callers partition output indices into strictly disjoint ranges or tiles.
 unsafe impl<T: Send> Send for SendMutUninitPtr<T> {}
+// SAFETY: Callers partition output indices into strictly disjoint ranges or tiles.
 unsafe impl<T: Send> Sync for SendMutUninitPtr<T> {}
 impl<T> SendMutUninitPtr<T> {
     #[inline]
@@ -1327,7 +1365,7 @@ fn copy_2d_row_major_view<T: Copy + Send + Sync>(
     cols: usize,
     use_par: bool,
 ) -> Vec<T> {
-    let total = rows.checked_mul(cols).expect("2D array size overflow");
+    let total = view.len();
     if total == 0 {
         return Vec::new();
     }
@@ -1390,10 +1428,7 @@ fn copy_3d_row_major_view<T: Copy + Send + Sync>(
     d2: usize,
     use_par: bool,
 ) -> Vec<T> {
-    let total = d0
-        .checked_mul(d1)
-        .and_then(|v| v.checked_mul(d2))
-        .expect("3D array size overflow");
+    let total = view.len();
     if total == 0 {
         return Vec::new();
     }
@@ -1484,11 +1519,7 @@ fn copy_3d_row_major_view<T: Copy + Send + Sync>(
 fn copy_nd_c_view<T: Copy + Send + Sync>(view: ArrayViewD<'_, T>, use_par: bool) -> Vec<T> {
     let shape = view.shape();
     let ndim = shape.len();
-    let total: usize = shape
-        .iter()
-        .copied()
-        .try_fold(1usize, usize::checked_mul)
-        .expect("ND array size overflow");
+    let total = view.len();
     if total == 0 {
         return Vec::new();
     }
@@ -1496,99 +1527,93 @@ fn copy_nd_c_view<T: Copy + Send + Sync>(view: ArrayViewD<'_, T>, use_par: bool)
         0 => {
             let ptr = view.as_ptr();
             // SAFETY: 0D array has exactly 1 element at `ptr`.
-            vec![unsafe { read_elem(ptr, is_ptr_aligned(ptr)) }]
+            return vec![unsafe { read_elem(ptr, is_ptr_aligned(ptr)) }];
         }
         1 => {
-            let v1 = view
-                .into_dimensionality::<numpy::ndarray::Ix1>()
-                .expect("1D view");
-            copy_1d_view(v1, use_par)
+            if let Ok(v1) = view.clone().into_dimensionality::<numpy::ndarray::Ix1>() {
+                return copy_1d_view(v1, use_par);
+            }
         }
         2 => {
-            let (r, c) = (shape[0], shape[1]);
-            let v2 = view
-                .into_dimensionality::<numpy::ndarray::Ix2>()
-                .expect("2D view");
-            copy_2d_row_major_view(v2, r, c, use_par)
+            if let Ok(v2) = view.clone().into_dimensionality::<numpy::ndarray::Ix2>() {
+                return copy_2d_row_major_view(v2, shape[0], shape[1], use_par);
+            }
         }
         3 => {
-            let (d0, d1, d2) = (shape[0], shape[1], shape[2]);
-            let v3 = view
-                .into_dimensionality::<numpy::ndarray::Ix3>()
-                .expect("3D view");
-            copy_3d_row_major_view(v3, d0, d1, d2, use_par)
-        }
-        _ => {
-            let strides = view.strides();
-            let mut inner_contig = 1usize;
-            let mut outer_ndim = ndim;
-            while outer_ndim > 0 && strides[outer_ndim - 1] == inner_contig as isize {
-                inner_contig *= shape[outer_ndim - 1];
-                outer_ndim -= 1;
+            if let Ok(v3) = view.clone().into_dimensionality::<numpy::ndarray::Ix3>() {
+                return copy_3d_row_major_view(v3, shape[0], shape[1], shape[2], use_par);
             }
-            if outer_ndim == 0 {
-                return copy_contiguous_slice(view.as_ptr(), total, use_par);
-            }
-            let outer_shape = &shape[..outer_ndim];
-            let outer_strides = &strides[..outer_ndim];
-            let src = SendConstPtr(view.as_ptr());
-            let aligned = is_ptr_aligned(src.ptr());
-            let chunk_outer = (PAR_CHUNK_ELEMS / inner_contig.max(1)).max(1);
-            let chunk_elems = chunk_outer * inner_contig;
-
-            init_vec_chunks(total, chunk_elems, use_par, |ci, chunk| {
-                let start_outer = ci * chunk_outer;
-                let n_outer = chunk.len() / inner_contig;
-                let mut idx_stack = [0usize; 32];
-                let mut idx_heap = if outer_ndim > 32 {
-                    vec![0usize; outer_ndim]
-                } else {
-                    Vec::new()
-                };
-                let idx: &mut [usize] = if outer_ndim <= 32 {
-                    &mut idx_stack[..outer_ndim]
-                } else {
-                    &mut idx_heap
-                };
-                let mut rem = start_outer;
-                let mut off = 0isize;
-                for d in (0..outer_ndim).rev() {
-                    let dim = outer_shape[d];
-                    let coord = rem % dim;
-                    rem /= dim;
-                    idx[d] = coord;
-                    off += coord as isize * outer_strides[d];
-                }
-                for step in 0..n_outer {
-                    if inner_contig == 1 {
-                        // SAFETY: `off` points to a valid element within the NumPy view.
-                        chunk[step].write(unsafe { read_elem(src.ptr().offset(off), aligned) });
-                    } else {
-                        // SAFETY: `inner_contig` elements starting at `off` are contiguous.
-                        unsafe {
-                            copy_elems(
-                                src.ptr().offset(off),
-                                chunk.as_mut_ptr().add(step * inner_contig).cast::<T>(),
-                                inner_contig,
-                                aligned,
-                            );
-                        }
-                    }
-                    if step + 1 < n_outer {
-                        for d in (0..outer_ndim).rev() {
-                            idx[d] += 1;
-                            off += outer_strides[d];
-                            if idx[d] < outer_shape[d] {
-                                break;
-                            }
-                            off -= outer_shape[d] as isize * outer_strides[d];
-                            idx[d] = 0;
-                        }
-                    }
-                }
-            })
         }
+        _ => {}
     }
+    let strides = view.strides();
+    let mut inner_contig = 1usize;
+    let mut outer_ndim = ndim;
+    while outer_ndim > 0 && strides[outer_ndim - 1] == inner_contig as isize {
+        inner_contig *= shape[outer_ndim - 1];
+        outer_ndim -= 1;
+    }
+    if outer_ndim == 0 {
+        return copy_contiguous_slice(view.as_ptr(), total, use_par);
+    }
+    let outer_shape = &shape[..outer_ndim];
+    let outer_strides = &strides[..outer_ndim];
+    let src = SendConstPtr(view.as_ptr());
+    let aligned = is_ptr_aligned(src.ptr());
+    let chunk_outer = (PAR_CHUNK_ELEMS / inner_contig.max(1)).max(1);
+    let chunk_elems = chunk_outer * inner_contig;
+
+    init_vec_chunks(total, chunk_elems, use_par, |ci, chunk| {
+        let start_outer = ci * chunk_outer;
+        let n_outer = chunk.len() / inner_contig;
+        let mut idx_stack = [0usize; 32];
+        let mut idx_heap = if outer_ndim > 32 {
+            vec![0usize; outer_ndim]
+        } else {
+            Vec::new()
+        };
+        let idx: &mut [usize] = if outer_ndim <= 32 {
+            &mut idx_stack[..outer_ndim]
+        } else {
+            &mut idx_heap
+        };
+        let mut rem = start_outer;
+        let mut off = 0isize;
+        for d in (0..outer_ndim).rev() {
+            let dim = outer_shape[d];
+            let coord = rem % dim;
+            rem /= dim;
+            idx[d] = coord;
+            off += coord as isize * outer_strides[d];
+        }
+        for step in 0..n_outer {
+            if inner_contig == 1 {
+                // SAFETY: `off` points to a valid element within the NumPy view.
+                chunk[step].write(unsafe { read_elem(src.ptr().offset(off), aligned) });
+            } else {
+                // SAFETY: `inner_contig` elements starting at `off` are contiguous.
+                unsafe {
+                    copy_elems(
+                        src.ptr().offset(off),
+                        chunk.as_mut_ptr().add(step * inner_contig).cast::<T>(),
+                        inner_contig,
+                        aligned,
+                    );
+                }
+            }
+            if step + 1 < n_outer {
+                for d in (0..outer_ndim).rev() {
+                    idx[d] += 1;
+                    off += outer_strides[d];
+                    if idx[d] < outer_shape[d] {
+                        break;
+                    }
+                    off -= outer_shape[d] as isize * outer_strides[d];
+                    idx[d] = 0;
+                }
+            }
+        }
+    })
 }
 
 unsafe fn copy_nd_erased_as<T: Copy + Send + Sync, W: Copy + Send + Sync>(
@@ -1614,9 +1639,11 @@ fn copy_nd_c_width_erased<T: Copy + Send + Sync>(view: ArrayViewD<'_, T>, use_pa
     let al = std::mem::align_of::<T>();
     if !std::mem::needs_drop::<T>() && sz == al {
         match sz {
-            // SAFETY: Size and alignment match `u8`/`u32`/`u64` and `T` is `Copy`.
+            // SAFETY: Size and alignment match `u8` and `T` is `Copy`.
             1 => return unsafe { copy_nd_erased_as::<T, u8>(view, use_par) },
+            // SAFETY: Size and alignment match `u32` and `T` is `Copy`.
             4 => return unsafe { copy_nd_erased_as::<T, u32>(view, use_par) },
+            // SAFETY: Size and alignment match `u64` and `T` is `Copy`.
             8 => return unsafe { copy_nd_erased_as::<T, u64>(view, use_par) },
             _ => {}
         }

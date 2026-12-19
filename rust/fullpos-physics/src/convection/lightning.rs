@@ -234,7 +234,11 @@ fn validate_level_bounds(
 #[derive(Clone, Copy)]
 struct MutPtr<T>(*mut T);
 
+// SAFETY: `MutPtr` wraps a mutable slice pointer whose callers partition `0..ncol`
+// into disjoint `[start, end)` column ranges across `for_each_col_tile_work` workers.
 unsafe impl<T: Send> Send for MutPtr<T> {}
+// SAFETY: Concurrent tile workers only access indices for `j in start..end` within their
+// disjoint column tile, preventing aliasing or data races.
 unsafe impl<T: Send> Sync for MutPtr<T> {}
 
 impl<T> MutPtr<T> {
@@ -245,11 +249,14 @@ impl<T> MutPtr<T> {
 
     #[inline(always)]
     unsafe fn write_at(self, idx: usize, val: T) {
+        // SAFETY: Caller guarantees `idx` is in bounds of the backing slice and thread-exclusive.
         unsafe { self.0.add(idx).write(val) };
     }
 
     #[inline(always)]
     unsafe fn mut_at<'a>(self, idx: usize) -> &'a mut T {
+        // SAFETY: Caller guarantees `idx` is in bounds and no other reference to `idx` exists
+        // concurrently or during lifetime `'a`.
         unsafe { &mut *self.0.add(idx) }
     }
 }
@@ -651,6 +658,8 @@ fn feed_lightning_mode<
             let k_glob = k_start + lk;
             let row_off = lk * ncol;
             for j in start..end {
+                // SAFETY: `cols` has length `ncol`, `j in start..end` belongs exclusively to this
+                // worker's disjoint tile, and `c` does not outlive this `(lk, j)` iteration.
                 unsafe {
                     let c = cols_ptr.mut_at(j);
                     if c.done != 0 {
@@ -1200,10 +1209,14 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
     let ptr_2d = MutPtr::from_slice(out_2d);
 
     for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
-        let set_nan = |j: usize| unsafe {
-            ptr_2d.write_at(j, T::from_f64(f64::NAN));
-            for k in 0..nlev {
-                ptr_3d.write_at(k * ncol + j, T::from_f64(f64::NAN));
+        let set_nan = |j: usize| {
+            // SAFETY: `out_2d` has length `ncol`, `out_3d` has length `nlev * ncol`, and
+            // `j in start..end` belongs exclusively to this worker's disjoint column tile.
+            unsafe {
+                ptr_2d.write_at(j, T::from_f64(f64::NAN));
+                for k in 0..nlev {
+                    ptr_3d.write_at(k * ncol + j, T::from_f64(f64::NAN));
+                }
             }
         };
         for j in start..end {
@@ -1248,6 +1261,7 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
             let zno_cg = conv_factor * fctg;
             let zno_ic = conv_factor * (ftot - fctg);
             let pnoemi2d = zno_ic + zno_cg;
+            // SAFETY: `out_2d` has length `ncol` and `j in start..end` is exclusive to this tile.
             unsafe { ptr_2d.write_at(j, T::from_f64(pnoemi2d)) };
 
             if cshape {
@@ -1277,6 +1291,9 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
                         for k in (k_lo..=k_hi).rev() {
                             let dp =
                                 p_half[(k + 1) * ncol + j].to_f64() - p_half[k * ncol + j].to_f64();
+                            // SAFETY: `out_3d` has length `nlev * ncol`; `k in k_lo..=k_hi < nlev`
+                            // (`kctop` validated `< nlev`, `k_bl_top < nlev`) and `j in start..end`
+                            // is exclusive to this worker's tile.
                             unsafe {
                                 let cur = ptr_3d.mut_at(k * ncol + j);
                                 *cur = T::from_f64(cur.to_f64() + zno_reg * dp / zdelpc);
@@ -1318,6 +1335,8 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
                                     - geoh[(k + 1) * ncol + j].to_f64())
                                     / zdelh;
                                 zscale += pct * w;
+                                // SAFETY: `out_3d` has length `nlev * ncol`; `k in il2..=il1` satisfies
+                                // `0 <= k < nlev` and `j in start..end` is exclusive to this tile.
                                 unsafe { ptr_3d.write_at(k * ncol + j, T::from_f64(zno * w)) };
                             }
                         }
@@ -1325,6 +1344,8 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
                     il1 = il2 - 1;
                 }
                 for k in 0..nlev {
+                    // SAFETY: `out_3d` has length `nlev * ncol`; `k < nlev` and `j in start..end`
+                    // belongs exclusively to this worker's disjoint column tile.
                     unsafe {
                         let cur = ptr_3d.mut_at(k * ncol + j);
                         *cur = T::from_f64(cur.to_f64() * zscale);

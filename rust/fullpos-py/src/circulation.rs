@@ -124,9 +124,13 @@ fn extract_hybrid_inputs<'py>(
     ps: Option<&Bound<'py, PyAny>>,
     ncol: usize,
 ) -> PyResult<(Buf1D<'py, f64>, Buf1D<'py, f64>, Buf1D<'py, f64>)> {
+    let ak_obj =
+        ak.ok_or_else(|| PyValueError::new_err("ak is required for hybrid coordinates"))?;
+    let bk_obj =
+        bk.ok_or_else(|| PyValueError::new_err("bk is required for hybrid coordinates"))?;
     Ok((
-        extract_1d::<f64>(py, ak.unwrap(), "ak", "float64")?,
-        extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?,
+        extract_1d::<f64>(py, ak_obj, "ak", "float64")?,
+        extract_1d::<f64>(py, bk_obj, "bk", "float64")?,
         extract_ps_required(py, ps, ncol)?,
     ))
 }
@@ -140,11 +144,13 @@ fn extract_pressure_1d_and_ps<'py>(
     ncol: usize,
 ) -> PyResult<(bool, Buf1D<'py, f64>, Option<Buf1D<'py, f64>>)> {
     let is_full = matches!(kind, CoordKind::FullPressures);
-    let p_obj = if is_full {
-        p_full.unwrap()
-    } else {
-        p_half.unwrap()
-    };
+    let p_obj = if is_full { p_full } else { p_half }.ok_or_else(|| {
+        PyValueError::new_err(if is_full {
+            "p_full is required for full-pressure coordinates"
+        } else {
+            "p_half is required for half-pressure coordinates"
+        })
+    })?;
     let p_b = extract_1d::<f64>(py, p_obj, "pressure", "float64")?;
     let ps_opt = extract_ps_optional(py, ps, ncol)?;
     Ok((is_full, p_b, ps_opt))
@@ -390,8 +396,12 @@ fn run_mass_streamfunction_native<'py, T: FfiFloat + ZeroAllocFloat>(
     let out_nlev;
     let out_vec: Vec<f64> = match kind {
         CoordKind::Hybrid => {
-            let ak_b = extract_1d::<f64>(py, ak.unwrap(), "ak", "float64")?;
-            let bk_b = extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?;
+            let ak_obj =
+                ak.ok_or_else(|| PyValueError::new_err("ak is required for hybrid coordinates"))?;
+            let bk_obj =
+                bk.ok_or_else(|| PyValueError::new_err("bk is required for hybrid coordinates"))?;
+            let ak_b = extract_1d::<f64>(py, ak_obj, "ak", "float64")?;
+            let bk_b = extract_1d::<f64>(py, bk_obj, "bk", "float64")?;
             let ps_req = ps_s.ok_or_else(|| {
                 PyValueError::new_err("surface_pressure (ps) is required for hybrid coordinates")
             })?;
@@ -411,11 +421,13 @@ fn run_mass_streamfunction_native<'py, T: FfiFloat + ZeroAllocFloat>(
         }
         CoordKind::HalfPressures | CoordKind::FullPressures => {
             let is_full = matches!(kind, CoordKind::FullPressures);
-            let p_obj = if is_full {
-                p_full.unwrap()
-            } else {
-                p_half.unwrap()
-            };
+            let p_obj = if is_full { p_full } else { p_half }.ok_or_else(|| {
+                PyValueError::new_err(if is_full {
+                    "p_full is required for full-pressure coordinates"
+                } else {
+                    "p_half is required for half-pressure coordinates"
+                })
+            })?;
             let p_b = extract_1d::<f64>(py, p_obj, "pressure", "float64")?;
             let p_s = p_b.as_slice();
             out_nlev = targets_s.map_or(nlev, <[f64]>::len);
@@ -574,10 +586,15 @@ fn extract_fused_ugrad_args<'py, T: FfiFloat>(
             "{ug_name} cannot be combined with u, v, grad_lnps_x and grad_lnps_y"
         )));
     }
-    let u_b = extract_opt_values::<T>(py, fu, "u", expected)?.unwrap();
-    let v_b = extract_opt_values::<T>(py, fv, "v", expected)?.unwrap();
-    let gx_b = extract_opt_1d_f64(py, fgx, "grad_lnps_x")?.unwrap();
-    let gy_b = extract_opt_1d_f64(py, fgy, "grad_lnps_y")?.unwrap();
+    let msg = "u, v, grad_lnps_x and grad_lnps_y must be provided together";
+    let (Some(u_b), Some(v_b), Some(gx_b), Some(gy_b)) = (
+        extract_opt_values::<T>(py, fu, "u", expected)?,
+        extract_opt_values::<T>(py, fv, "v", expected)?,
+        extract_opt_1d_f64(py, fgx, "grad_lnps_x")?,
+        extract_opt_1d_f64(py, fgy, "grad_lnps_y")?,
+    ) else {
+        return Err(PyValueError::new_err(msg));
+    };
     Ok(Some((u_b, v_b, gx_b, gy_b)))
 }
 
@@ -1426,7 +1443,7 @@ fn extract_connectivity<const N: usize>(
     let sl = arr.as_slice()?;
     Ok(sl
         .chunks_exact(N)
-        .map(|ch| ch.try_into().unwrap())
+        .map(|ch| core::array::from_fn(|i| ch[i]))
         .collect())
 }
 

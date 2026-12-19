@@ -428,8 +428,11 @@ impl SourceGeom2nd {
         let is_periodic_lon = match &desc.lon_spec {
             RingLonSpec::UniformPeriodic { .. } => true,
             RingLonSpec::Explicit { edges_rad, .. } => {
-                let span = edges_rad.last().unwrap() - edges_rad[0];
-                (span - TWO_PI).abs() <= runtime_config::mir_351_tol_rad()
+                matches!(
+                    (edges_rad.first(), edges_rad.last()),
+                    (Some(&first), Some(&last))
+                        if ((last - first) - TWO_PI).abs() <= runtime_config::mir_351_tol_rad()
+                )
             }
         };
         let touches_np = is_periodic_lon && desc.z_hi[0] >= 1.0 - 1.0e-7;
@@ -2395,8 +2398,8 @@ fn build_healpix_refine_delta_c(
 #[allow(clippy::too_many_arguments)]
 fn apply_healpix_quadtree_2nd_into<T: FullposFloat>(
     mode: &QuadtreeMode,
-    coeffs: Option<&[[f64; 4]]>,
-    refine_delta_c: Option<&[[f64; 3]]>,
+    coeffs: &[[f64; 4]],
+    delta_c: &[[f64; 3]],
     src: &[T],
     src_mask: Option<&[bool]>,
     out: &mut [T],
@@ -2414,8 +2417,6 @@ fn apply_healpix_quadtree_2nd_into<T: FullposFloat>(
             tgt: t_hp,
             shift,
         } => {
-            let coeffs = coeffs.expect("Refine requires source coeffs");
-            let delta_c = refine_delta_c.expect("Refine requires delta_c");
             let shift = *shift;
             let lr = shift / 2;
             let n_children = 1_usize << shift;
@@ -2541,16 +2542,23 @@ fn triplets_2nd_to_csr(
             cur_t += 1;
             row_ptr[cur_t] = col_idx.len();
         }
-        if col_idx.len() > row_ptr[t] && *col_idx.last().unwrap() == s_u32 {
-            *areas.last_mut().unwrap() += area;
-            let last_j = j_xyz.last_mut().unwrap();
-            last_j[0] += jv[0];
-            last_j[1] += jv[1];
-            last_j[2] += jv[2];
-        } else {
-            col_idx.push(s_u32);
-            areas.push(area);
-            j_xyz.push(jv);
+        match (
+            col_idx.len() > row_ptr[t],
+            col_idx.last(),
+            areas.last_mut(),
+            j_xyz.last_mut(),
+        ) {
+            (true, Some(&last_s), Some(last_area), Some(last_j)) if last_s == s_u32 => {
+                *last_area += area;
+                last_j[0] += jv[0];
+                last_j[1] += jv[1];
+                last_j[2] += jv[2];
+            }
+            _ => {
+                col_idx.push(s_u32);
+                areas.push(area);
+                j_xyz.push(jv);
+            }
         }
     }
     while cur_t < n_tgt {
@@ -3525,15 +3533,18 @@ impl Conservative2ndPlan {
                     }
                     return;
                 }
-                let geom = src_geom.as_ref().expect("Refine requires src_geom");
+                let (Some(geom), Some(delta_c)) = (src_geom.as_ref(), refine_delta_c.as_deref())
+                else {
+                    unreachable!("HealpixQuadtree without first_order always has Refine geometry");
+                };
                 if coeffs_buf.len() != self.n_src {
                     coeffs_buf.resize(self.n_src, [0.0; 4]);
                 }
                 geom.compute_coeffs(src, src_mask, limiter, false, coeffs_buf, parallelize_inner);
                 apply_healpix_quadtree_2nd_into(
                     mode,
-                    Some(coeffs_buf.as_slice()),
-                    refine_delta_c.as_deref(),
+                    coeffs_buf.as_slice(),
+                    delta_c,
                     src,
                     src_mask,
                     out,

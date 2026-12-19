@@ -945,15 +945,13 @@ impl HealpixSpectralPlan {
     ) -> Result<()> {
         let npix = self.spec.npoints;
         let nrings = self.spec.nrings;
+        let use_par = should_parallelize(chunk_nfld.saturating_mul(npix));
         let r2n_opt = if force_ring_order {
             None
         } else {
             self.ring_to_nest_lut()
         };
-        let use_nested = r2n_opt.is_some();
-        let use_par = should_parallelize(chunk_nfld.saturating_mul(npix));
-
-        if !use_nested {
+        let Some(r2n) = r2n_opt else {
             // Ring-ordered output: direct contiguous write per ring.
             if !use_par {
                 let mut scratch = HpFtinvRingScratch::default();
@@ -1027,10 +1025,9 @@ impl HealpixSpectralPlan {
                     Ok(())
                 },
             );
-        }
+        };
 
         // Nested-ordered output: fuse scatter per field with zero full-cube Ring duplicate.
-        let r2n = r2n_opt.unwrap();
         if use_par && chunk_nfld > 1 {
             out_gp
                 .par_chunks_exact_mut(npix)
@@ -1107,11 +1104,10 @@ impl HealpixSpectralPlan {
         let npix = self.spec.npoints;
         let nrings = self.spec.nrings;
         let r2n_opt = self.ring_to_nest_lut();
-        let use_nested = r2n_opt.is_some();
         let nfld_uv = 2 * cnt;
         let use_par = should_parallelize(nfld_uv.saturating_mul(npix));
 
-        if !use_nested {
+        let Some(r2n) = r2n_opt else {
             if !use_par {
                 let mut scratch = HpFtinvRingScratch::default();
                 for (f, (u_field, v_field)) in out_u
@@ -1213,11 +1209,10 @@ impl HealpixSpectralPlan {
                     Ok(())
                 },
             );
-        }
+        };
 
         // Nested output: parallel across all `2 * cnt` fields (even for `cnt == 1`, U and V run
         // concurrently with zero temporary Ring cube copy!).
-        let r2n = r2n_opt.unwrap();
         let scatter_field =
             |scratch: &mut HpFtinvRingScratch, src_f: usize, field_out: &mut [T]| -> Result<()> {
                 for jgl in 0..nrings {

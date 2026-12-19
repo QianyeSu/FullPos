@@ -33,7 +33,7 @@ pub const NO_LEVEL_U32: u32 = u32::MAX;
 const GLACIATED_RTICECU_OFFSET: f64 = 38.0;
 /// Ice threshold offset below `T_ref` when `lmfglac = false` (`suphec.F90:247`: `RTT - 23.0`).
 const UNGLACIATED_RTICECU_OFFSET: f64 = 23.0;
-/// Zero-based index constant helpers below `ConvectionConstants`.
+// Zero-based index constant helpers below `ConvectionConstants`.
 
 /// Configuration for convective plume and CAPE/CIN trigger diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -810,7 +810,11 @@ pub(crate) fn njkt_from_strided<T: FullposFloat>(
 #[derive(Clone, Copy)]
 pub(crate) struct ColTilePtr<T>(*mut T);
 
+// SAFETY: `ColTilePtr` wraps a mutable slice pointer whose callers partition `0..ncol`
+// into disjoint `[start, end)` column ranges across `for_each_col_tile_work` threads.
 unsafe impl<T: Send> Send for ColTilePtr<T> {}
+// SAFETY: Concurrent tile workers only write to disjoint column indices `k * ncol + j`
+// with `j` belonging exclusively to the active worker's `[start, end)` tile.
 unsafe impl<T: Send> Sync for ColTilePtr<T> {}
 
 impl<T> ColTilePtr<T> {
@@ -819,8 +823,11 @@ impl<T> ColTilePtr<T> {
         Self(buf.as_mut_ptr())
     }
 
+    /// # Safety
+    /// Caller must ensure `idx` is within the backing buffer and exclusively owned by this tile.
     #[inline(always)]
     pub(crate) unsafe fn write(self, idx: usize, val: T) {
+        // SAFETY: Caller guarantees `idx` is in bounds of the backing slice and disjoint across workers.
         unsafe { self.0.add(idx).write(val) };
     }
 }
@@ -1101,6 +1108,9 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
                     let ik = k.saturating_sub(1) * ncol + j;
                     let uu = u_en.map_or(T::ZERO, |s| s[ik]);
                     let vu = v_en.map_or(T::ZERO, |s| s[ik]);
+                    // SAFETY: All 11 output buffers have length `n_full = nlev * ncol`; `k < nlev` and
+                    // `j in start..end` is in a disjoint column tile of `0..ncol`, so `idx` is in bounds
+                    // and written exclusively by this worker.
                     unsafe {
                         p_t_enh.write(idx, th);
                         p_q_enh.write(idx, qh);

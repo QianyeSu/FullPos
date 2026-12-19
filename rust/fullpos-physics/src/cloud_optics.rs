@@ -465,6 +465,7 @@ impl<T> CommonOpticsPtrs<T> {
     where
         T: FullposFloat,
     {
+        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
         unsafe {
             self.eoasi.write(idx, T::from_f64(v[0]));
             self.eoasl.write(idx, T::from_f64(v[1]));
@@ -484,6 +485,7 @@ impl<T> CommonOpticsPtrs<T> {
     where
         T: FullposFloat,
     {
+        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
         unsafe {
             self.eoati.write(idx, T::from_f64(v[0]));
             self.eoatl.write(idx, T::from_f64(v[1]));
@@ -500,6 +502,7 @@ impl<T> CommonOpticsPtrs<T> {
         T: FullposFloat,
     {
         let n = T::from_f64(f64::NAN);
+        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
         unsafe {
             self.bsfsi.write(idx, n);
             self.bsfsl.write(idx, n);
@@ -719,6 +722,8 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
             || t <= 0.0
         {
             for kk in 0..nlev {
+                // SAFETY: All output arrays have length `nlev * ncol`; `kk < nlev` and `j` is in this
+                // worker's disjoint column tile of `0..ncol`.
                 unsafe { ptrs.write_all_nan(kk * ncol + j) };
             }
             return;
@@ -839,10 +844,12 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
             if jb == 0 {
                 let usa_i = 2.0 * bsf_i - 1.0;
                 let usa_l = 2.0 * bsf_l - 1.0;
+                // SAFETY: `idx = k * ncol + j < nlev * ncol` and `j` belongs exclusively to this tile.
                 unsafe {
                     ptrs.write_solar(idx, [eoai, eoal, eodi, eodl, bsf_i, bsf_l, usa_i, usa_l]);
                 }
             } else {
+                // SAFETY: `idx = k * ncol + j < nlev * ncol` and `j` belongs exclusively to this tile.
                 unsafe {
                     ptrs.write_thermal(idx, [eoai, eoal, eodi, eodl, bsf_i, bsf_l]);
                 }
@@ -1332,6 +1339,7 @@ impl<T> Acraneb2Ptrs<T> {
     where
         T: FullposFloat,
     {
+        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
         unsafe {
             self.common
                 .write_solar(idx, [v[0], v[1], v[2], v[3], v[4], v[5], v[8], v[9]]);
@@ -1345,6 +1353,7 @@ impl<T> Acraneb2Ptrs<T> {
     where
         T: FullposFloat,
     {
+        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
         unsafe {
             self.common.write_thermal(idx, v);
         }
@@ -1356,6 +1365,7 @@ impl<T> Acraneb2Ptrs<T> {
         T: FullposFloat,
     {
         let n = T::from_f64(f64::NAN);
+        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
         unsafe {
             self.common.write_all_nan(idx);
             self.eos_i_dir.write(idx, n);
@@ -1505,6 +1515,8 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
             || t <= 0.0
         {
             for kk in 0..nlev {
+                // SAFETY: All output arrays have length `nlev * ncol`; `kk < nlev` and `j` is in this
+                // worker's disjoint column tile of `0..ncol`.
                 unsafe { ptrs.write_all_nan(kk * ncol + j) };
             }
             return;
@@ -1553,6 +1565,7 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
         );
         let bsfti = 0.5 - 0.375 * gi;
         let bsftl = 0.5 - 0.375 * gl;
+        // SAFETY: `idx = k * ncol + j < nlev * ncol` and `j` is exclusive to this worker's tile.
         unsafe {
             ptrs.write_thermal(idx, [eoai, eoal, eodi, eodl, bsfti, bsftl]);
         }
@@ -1671,6 +1684,7 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
         let usai = 2.0 * bsfsi - 1.0;
         let usal = 2.0 * bsfsl - 1.0;
 
+        // SAFETY: `idx = k * ncol + j < nlev * ncol` and `j` is exclusive to this worker's tile.
         unsafe {
             ptrs.write_solar(
                 idx,

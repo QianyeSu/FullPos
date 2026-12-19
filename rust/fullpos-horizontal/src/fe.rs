@@ -364,7 +364,9 @@ impl FeMesh {
                         "FE mixed mesh contains zero elements".into(),
                     ));
                 }
-                if offsets[0] != 0 || *offsets.last().unwrap() as usize != vertices.len() {
+                if offsets.first().copied() != Some(0)
+                    || offsets.last().map(|&v| v as usize) != Some(vertices.len())
+                {
                     return Err(FullposError::InvalidGrid(
                         "FE mixed CSR offsets must start at 0 and end at vertices.len()".into(),
                     ));

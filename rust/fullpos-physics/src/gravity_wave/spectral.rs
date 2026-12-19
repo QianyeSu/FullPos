@@ -776,6 +776,8 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                     let nan = T::from_f64(f64::NAN);
                     for k in 0..nlev {
                         let idx = k * ncol + j;
+                        // SAFETY: `tenu` and `tenv` have length `nlev * ncol`; `k < nlev` and
+                        // `j in start..end` belongs exclusively to this worker's disjoint tile.
                         unsafe {
                             p_tenu.write(idx, nan);
                             p_tenv.write(idx, nan);
@@ -783,6 +785,8 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                     }
                     for k in 0..=nlev {
                         let idx = k * ncol + j;
+                        // SAFETY: `flux_u` and `flux_v` have length `(nlev + 1) * ncol`; `k <= nlev`
+                        // and `j in start..end` belongs exclusively to this worker's disjoint tile.
                         unsafe {
                             p_flux_u.write(idx, nan);
                             p_flux_v.write(idx, nan);
@@ -795,6 +799,8 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                 }
                 for k in 1..=max_kl {
                     let h_idx = k * ncol + j;
+                    // SAFETY: `flux_u` and `flux_v` have length `(nlev + 1) * ncol`; `max_kl <= nlev - 1`
+                    // and `j in start..end` belongs exclusively to this worker's disjoint tile.
                     unsafe {
                         p_flux_u.write(h_idx, T::from_f64(sc.flux_u[k]));
                         p_flux_v.write(h_idx, T::from_f64(sc.flux_v[k]));
@@ -807,6 +813,8 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                         let zdelp = g / dp_h;
                         let tu = (sc.flux_u[k + 1] - sc.flux_u[k]) * zdelp;
                         let tv = (sc.flux_v[k + 1] - sc.flux_v[k]) * zdelp;
+                        // SAFETY: `tenu` and `tenv` have length `nlev * ncol`; `k <= max_kl <= nlev - 1`
+                        // and `j in start..end` belongs exclusively to this worker's disjoint tile.
                         unsafe {
                             p_tenu.write(idx, T::from_f64(tu));
                             p_tenv.write(idx, T::from_f64(tv));

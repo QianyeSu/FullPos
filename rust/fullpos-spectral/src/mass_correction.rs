@@ -174,8 +174,11 @@ fn validate_grid_slice<T: FullposFloat>(
 fn vec_from_f64_owned<T: FullposFloat>(v: Vec<f64>) -> Vec<T> {
     if TypeId::of::<T>() == TypeId::of::<f64>() {
         let mut slot = Some(v);
-        if let Some(typed) = (&mut slot as &mut dyn Any).downcast_mut::<Option<Vec<T>>>() {
-            return typed.take().expect("slot initialized");
+        if let Some(v_typed) = (&mut slot as &mut dyn Any)
+            .downcast_mut::<Option<Vec<T>>>()
+            .and_then(Option::take)
+        {
+            return v_typed;
         }
         unreachable!("TypeId verified T == f64");
     }

@@ -262,18 +262,24 @@ impl FloatVecOut {
     }
 
     #[inline]
-    fn into_vec<T: FullposFloat>(self) -> Vec<T> {
+    fn into_vec<T: FullposFloat>(self) -> Result<Vec<T>> {
         let mut out = Vec::<T>::new();
         let out_any: &mut dyn std::any::Any = &mut out;
         match self {
             Self::F32(v) => {
-                *out_any.downcast_mut::<Vec<f32>>().unwrap() = v;
+                let dst = out_any.downcast_mut::<Vec<f32>>().ok_or_else(|| {
+                    FullposError::InvalidArgument("FloatVecOut::F32 downcast mismatch".to_string())
+                })?;
+                *dst = v;
             }
             Self::F64(v) => {
-                *out_any.downcast_mut::<Vec<f64>>().unwrap() = v;
+                let dst = out_any.downcast_mut::<Vec<f64>>().ok_or_else(|| {
+                    FullposError::InvalidArgument("FloatVecOut::F64 downcast mismatch".to_string())
+                })?;
+                *dst = v;
             }
         }
-        out
+        Ok(out)
     }
 
     #[inline]
@@ -1002,13 +1008,13 @@ struct TropopauseResultErased {
 
 impl TropopauseResultErased {
     #[inline]
-    fn into_typed<T: FullposFloat>(self) -> TropopauseResult<T> {
-        TropopauseResult {
+    fn into_typed<T: FullposFloat>(self) -> Result<TropopauseResult<T>> {
+        Ok(TropopauseResult {
             level_index: self.level_index,
-            pressure: self.pressure.into_vec(),
-            temperature: self.temperature.into_vec(),
-            geopotential: self.geopotential.map(FloatVecOut::into_vec),
-        }
+            pressure: self.pressure.into_vec()?,
+            temperature: self.temperature.into_vec()?,
+            geopotential: self.geopotential.map(FloatVecOut::into_vec).transpose()?,
+        })
     }
 }
 
@@ -1482,7 +1488,7 @@ pub fn diagnose_tropopause_hybrid_with_config<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )?;
-    Ok(erased.into_typed())
+    erased.into_typed()
 }
 
 struct TropopauseHybridCtx<'a> {
@@ -1520,7 +1526,7 @@ fn eval_tropopause_col_into(
     p_c: &mut FloatSliceOut<'_>,
     t_c: &mut FloatSliceOut<'_>,
     z_c: &mut Option<FloatSliceOut<'_>>,
-) {
+) -> Result<()> {
     let nlev = t_col.len();
     match mode {
         2 => {
@@ -1536,16 +1542,21 @@ fn eval_tropopause_col_into(
         _ => {
             let kltrop = match mode {
                 0 | 1 => troplev_col_with_tc(t_col, q_col, p_col, mode == 1, config, thermo),
-                3 => troplev_layer_col_with_tc(
-                    t_col,
-                    q_col.expect("validated specific_humidity for mode=3"),
-                    p_col,
-                    config,
-                    thermo,
-                    z_buf,
-                ),
+                3 => {
+                    let q_req = q_col.ok_or_else(|| {
+                        FullposError::InvalidArgument(
+                            "tropopause layer lower boundary (mode=3) requires specific_humidity"
+                                .to_string(),
+                        )
+                    })?;
+                    troplev_layer_col_with_tc(t_col, q_req, p_col, config, thermo, z_buf)
+                }
                 4 => troplev_wmo_col_with_tc(t_col, p_col, config, thermo, z_buf),
-                _ => unreachable!("validated tropopause mode 0..=4"),
+                _ => {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "unsupported tropopause mode {mode}"
+                    )));
+                }
             }
             .clamp(1, nlev);
             let idx = kltrop - 1;
@@ -1557,6 +1568,7 @@ fn eval_tropopause_col_into(
             }
         }
     }
+    Ok(())
 }
 
 fn validate_tropopause_common(
@@ -1686,7 +1698,7 @@ fn diagnose_tropopause_hybrid_tile(
             &mut p_c,
             &mut t_c,
             &mut z_c,
-        );
+        )?;
     }
     Ok(())
 }
@@ -1867,7 +1879,7 @@ pub fn diagnose_tropopause_pressure_with_config<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )?;
-    Ok(erased.into_typed())
+    erased.into_typed()
 }
 
 struct TropopausePressureCtx<'a> {
@@ -1952,7 +1964,7 @@ fn diagnose_tropopause_pressure_tile(
             &mut p_c,
             &mut t_c,
             &mut z_c,
-        );
+        )?;
     }
     Ok(())
 }
@@ -2216,7 +2228,7 @@ pub fn pressure_ppvvel<T: FullposFloat>(
         omega_over_p,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Interpolate pressure vertical velocity `omega` to per-column target pressures `(ncol, nout)`
@@ -2246,7 +2258,7 @@ pub fn column_pressure_ppvvel<T: FullposFloat>(
         omega_over_p,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Convert between hydrostatic pressure vertical velocity `omega = dp/dt` [Pa s-1] and
@@ -2276,7 +2288,7 @@ pub fn convert_vertical_velocity<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Convert vertical velocity (`omega <-> w`) with custom [`ThermodynamicConstants`].
@@ -2304,7 +2316,7 @@ pub fn convert_vertical_velocity_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Convert `omega <-> w` directly on hybrid model levels `(ak, bk, ps)` in 256-col tiles
@@ -2336,7 +2348,7 @@ pub fn convert_vertical_velocity_hybrid<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Convert `omega <-> w` on hybrid model levels with custom [`ThermodynamicConstants`].
@@ -2365,7 +2377,7 @@ pub fn convert_vertical_velocity_hybrid_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 #[inline(always)]
@@ -2772,7 +2784,7 @@ pub fn ppthpw<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `PPTHPW` with custom [`ThermodynamicConstants`].
@@ -2804,7 +2816,7 @@ pub fn ppthpw_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `PPTHPW` directly on hybrid model levels `(ak, bk, ps)` in 256-col tiles
@@ -2837,7 +2849,7 @@ pub fn ppthpw_hybrid<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `PPTHPW` on hybrid levels with custom [`ThermodynamicConstants`].
@@ -2870,7 +2882,7 @@ pub fn ppthpw_hybrid_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 #[inline(always)]
@@ -3200,19 +3212,19 @@ struct CapeCinResultErased {
 
 impl CapeCinResultErased {
     #[inline]
-    fn into_typed<T: FullposFloat>(self) -> CapeCinResult<T> {
-        CapeCinResult {
-            cape: self.cape.into_vec(),
-            cin: self.cin.into_vec(),
+    fn into_typed<T: FullposFloat>(self) -> Result<CapeCinResult<T>> {
+        Ok(CapeCinResult {
+            cape: self.cape.into_vec()?,
+            cin: self.cin.into_vec()?,
             lcl_level: self.lcl_level,
             lfc_level: self.lfc_level,
             el_level: self.el_level,
-            lcl_pressure: self.lcl_pressure.into_vec(),
-            lfc_pressure: self.lfc_pressure.into_vec(),
-            el_pressure: self.el_pressure.into_vec(),
-            tcvs: self.tcvs.into_vec(),
-            mlcape: self.mlcape.into_vec(),
-        }
+            lcl_pressure: self.lcl_pressure.into_vec()?,
+            lfc_pressure: self.lfc_pressure.into_vec()?,
+            el_pressure: self.el_pressure.into_vec()?,
+            tcvs: self.tcvs.into_vec()?,
+            mlcape: self.mlcape.into_vec()?,
+        })
     }
 }
 
@@ -5051,7 +5063,7 @@ pub fn fpcincape_with_config_and_bounds<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )?;
-    Ok(erased.into_typed())
+    erased.into_typed()
 }
 
 struct FpcincapeWorkerScratch {
@@ -5356,13 +5368,22 @@ struct FpcicaWorkerScratch {
     cape_scratch: CapeColScratch,
 }
 
+enum FpcicaCoord<'a> {
+    Pressure1D(&'a [f64]),
+    Pressure2D(&'a [f64]),
+    Hybrid {
+        ak: &'a [f64],
+        bk: &'a [f64],
+        ps: &'a [f64],
+        ab: HybridPureTop,
+    },
+}
+
 struct FpcicaTileCtx<'a> {
     temperature: FloatSliceIn<'a>,
     qv: FloatSliceIn<'a>,
     nlev: usize,
-    pressure: Option<(&'a [f64], bool)>,
-    hybrid: Option<(&'a [f64], &'a [f64], &'a [f64])>,
-    hybrid_ab: Option<HybridPureTop>,
+    coord: FpcicaCoord<'a>,
     top_prefix: Option<CapeTopPrefix>,
     cls: Option<(&'a [f64], &'a [f64], &'a [f64])>,
     cfg: &'a CapeConfig,
@@ -5393,13 +5414,12 @@ fn fpcica_run_tile(
         let base = j * nlev;
         let t_col = ctx.temperature.read_col_into(base, nlev, &mut worker.t_buf);
         let q_col = ctx.qv.read_col_into(base, nlev, &mut worker.q_buf);
-        let p_slice: &[f64] = match (ctx.pressure, ctx.hybrid) {
-            (Some((p, true)), None) => p,
-            (Some((p, false)), None) => &p[base..base + nlev],
-            (None, Some((ak, bk, ps))) => {
-                let h = ctx.hybrid_ab.as_ref().unwrap();
+        let p_slice: &[f64] = match &ctx.coord {
+            FpcicaCoord::Pressure1D(p) => p,
+            FpcicaCoord::Pressure2D(p) => &p[base..base + nlev],
+            FpcicaCoord::Hybrid { ak, bk, ps, ab } => {
                 let ps_j = ps[j];
-                let start = h.n_pure_p;
+                let start = ab.n_pure_p;
                 if start < nlev {
                     let mut p_top = ak[start] + bk[start] * ps_j;
                     for k in start..nlev {
@@ -5414,7 +5434,6 @@ fn fpcica_run_tile(
                 }
                 &worker.presf
             }
-            _ => unreachable!(),
         };
         let cls_j = ctx.cls.map(|(tc, pc, rhc)| (tc[j], pc[j], rhc[j]));
         let (c, ci, lcl, lfc, el, lp, fp, ep, tc, ml) = fpcica_col(
@@ -5461,7 +5480,7 @@ fn fpcica_tiled_impl(
     is_f32: bool,
 ) -> Result<CapeCinResultErased> {
     let total = validate_cape_inputs(temperature, qv, ncol, nlev, cfg, "fpcica")?;
-    let (hybrid_ab, top_prefix) = match (pressure, hybrid) {
+    let (coord, top_prefix) = match (pressure, hybrid) {
         (Some((p, is_1d)), None) => {
             let expected = if is_1d { nlev } else { total };
             if p.len() != expected {
@@ -5470,12 +5489,14 @@ fn fpcica_tiled_impl(
                     p.len().to_string(),
                 ));
             }
-            let tp = if is_1d {
-                Some(CapeTopPrefix::from_pressures(p))
+            if is_1d {
+                (
+                    FpcicaCoord::Pressure1D(p),
+                    Some(CapeTopPrefix::from_pressures(p)),
+                )
             } else {
-                None
-            };
-            (None, tp)
+                (FpcicaCoord::Pressure2D(p), None)
+            }
         }
         (None, Some((ak, bk, ps))) => {
             if ps.len() != ncol {
@@ -5492,7 +5513,15 @@ fn fpcica_tiled_impl(
             } else {
                 None
             };
-            (Some(HybridPureTop { af_top, n_pure_p }), tp)
+            (
+                FpcicaCoord::Hybrid {
+                    ak,
+                    bk,
+                    ps,
+                    ab: HybridPureTop { af_top, n_pure_p },
+                },
+                tp,
+            )
         }
         _ => {
             return Err(FullposError::InvalidArgument(
@@ -5524,9 +5553,7 @@ fn fpcica_tiled_impl(
         temperature,
         qv,
         nlev,
-        pressure,
-        hybrid,
-        hybrid_ab,
+        coord,
         top_prefix,
         cls,
         cfg,
@@ -5536,14 +5563,13 @@ fn fpcica_tiled_impl(
 
     let need_cls_ext = matches!(cfg.cape_type, 3 | 5);
     let make_scratch = || {
-        let mut presf = if ctx.hybrid_ab.is_some() {
-            vec![0.0_f64; nlev]
+        let presf = if let FpcicaCoord::Hybrid { ref ab, .. } = ctx.coord {
+            let mut buf = vec![0.0_f64; nlev];
+            buf[..ab.n_pure_p].copy_from_slice(&ab.af_top);
+            buf
         } else {
             Vec::new()
         };
-        if let Some(ref h) = ctx.hybrid_ab {
-            presf[..h.n_pure_p].copy_from_slice(&h.af_top);
-        }
         FpcicaWorkerScratch {
             presf,
             t_buf: ColBuf::for_slice(temperature, nlev),
@@ -5756,7 +5782,7 @@ pub fn fpcica_with_config_and_bounds<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )?;
-    Ok(erased.into_typed())
+    erased.into_typed()
 }
 
 /// Batched OpenIFS CY49R1 `FPCICA` directly on hybrid model levels `(ak, bk, ps)`.
@@ -5847,7 +5873,7 @@ pub fn fpcica_hybrid_with_config_and_bounds<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )?;
-    Ok(erased.into_typed())
+    erased.into_typed()
 }
 
 // ===========================================================================
@@ -5887,12 +5913,12 @@ struct SrhResultErased {
 
 impl SrhResultErased {
     #[inline]
-    fn into_typed<T: FullposFloat>(self) -> SrhResult<T> {
-        SrhResult {
-            srh: self.srh.into_vec(),
-            storm_u: self.storm_u.into_vec(),
-            storm_v: self.storm_v.into_vec(),
-        }
+    fn into_typed<T: FullposFloat>(self) -> Result<SrhResult<T>> {
+        Ok(SrhResult {
+            srh: self.srh.into_vec()?,
+            storm_u: self.storm_u.into_vec()?,
+            storm_v: self.storm_v.into_vec()?,
+        })
     }
 }
 
@@ -6171,7 +6197,7 @@ pub fn fpstrmm<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )?;
-    Ok((su.into_vec(), sv.into_vec()))
+    Ok((su.into_vec()?, sv.into_vec()?))
 }
 
 /// Direct batched `FPSTRMM` with custom [`ThermodynamicConstants`].
@@ -6202,7 +6228,7 @@ pub fn fpstrmm_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )?;
-    Ok((su.into_vec(), sv.into_vec()))
+    Ok((su.into_vec()?, sv.into_vec()?))
 }
 
 #[inline(never)]
@@ -6321,7 +6347,7 @@ pub fn fpsrh<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Direct batched `FPSRH` with custom [`ThermodynamicConstants`].
@@ -6352,7 +6378,7 @@ pub fn fpsrh_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 #[inline(never)]
@@ -6568,7 +6594,7 @@ pub fn diagnose_srh_hybrid_with_options<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )?;
-    Ok(erased.into_typed())
+    erased.into_typed()
 }
 
 struct SrhHybridCtx<'a> {
@@ -6614,18 +6640,19 @@ fn eval_srh_col_into(
     srh_c: &mut FloatSliceOut<'_>,
     su_c: &mut FloatSliceOut<'_>,
     sv_c: &mut FloatSliceOut<'_>,
-) {
+) -> Result<()> {
     let (cu, cv) = match mode {
-        StormMotionMode::Fpstrmm { top_height_m: h } => fpstrmm_col_with_tc(
-            u_col,
-            v_col,
-            delp_neg.unwrap(),
-            presf.unwrap(),
-            orog_j,
-            phi_f,
-            h,
-            thermo,
-        ),
+        StormMotionMode::Fpstrmm { top_height_m: h } => {
+            let dp = delp_neg.ok_or_else(|| {
+                FullposError::InvalidArgument(
+                    "StormMotionMode::Fpstrmm requires delp_neg".to_string(),
+                )
+            })?;
+            let pf = presf.ok_or_else(|| {
+                FullposError::InvalidArgument("StormMotionMode::Fpstrmm requires presf".to_string())
+            })?;
+            fpstrmm_col_with_tc(u_col, v_col, dp, pf, orog_j, phi_f, h, thermo)
+        }
         StormMotionMode::BunkersRight => bunkers_storm_motion_col_with_tc(
             u_col,
             v_col,
@@ -6644,12 +6671,25 @@ fn eval_srh_col_into(
             storm_deviation,
             thermo,
         ),
-        StormMotionMode::Explicit => (explicit_storm_u.unwrap()[j], explicit_storm_v.unwrap()[j]),
+        StormMotionMode::Explicit => {
+            let su = explicit_storm_u.ok_or_else(|| {
+                FullposError::InvalidArgument(
+                    "StormMotionMode::Explicit requires explicit_storm_u".to_string(),
+                )
+            })?;
+            let sv = explicit_storm_v.ok_or_else(|| {
+                FullposError::InvalidArgument(
+                    "StormMotionMode::Explicit requires explicit_storm_v".to_string(),
+                )
+            })?;
+            (su[j], sv[j])
+        }
     };
     let val = fpsrh_col_with_tc(u_col, v_col, orog_j, phi_f, cu, cv, top_height_m, thermo);
     srh_c.set_f64(local_j, val);
     su_c.set_f64(local_j, cu);
     sv_c.set_f64(local_j, cv);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6796,7 +6836,7 @@ fn diagnose_srh_hybrid_tile(
             &mut srh_c,
             &mut su_c,
             &mut sv_c,
-        );
+        )?;
     }
     Ok(())
 }
@@ -7008,7 +7048,7 @@ pub fn diagnose_srh_geopotential_with_options<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )?;
-    Ok(erased.into_typed())
+    erased.into_typed()
 }
 
 #[inline(never)]
@@ -7058,7 +7098,7 @@ fn diagnose_srh_geopotential_tile(
             &mut srh_c,
             &mut su_c,
             &mut sv_c,
-        );
+        )?;
     }
     Ok(())
 }
@@ -7311,6 +7351,18 @@ struct SaturCapScratch {
     out: ColBuf,
 }
 
+#[derive(Clone, Copy)]
+enum ResolvedCoordMode<'a> {
+    Pres1D,
+    Pres2D(&'a [f64]),
+    Hybrid {
+        ps: &'a [f64],
+        af: &'a [f64],
+        bf: &'a [f64],
+        n_pure_p: usize,
+    },
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn cap_saturation_humidity_tile(
@@ -7319,9 +7371,8 @@ fn cap_saturation_humidity_tile(
     mut out_chunk: FloatSliceOut<'_>,
     temperature: FloatSliceIn<'_>,
     specific_humidity: FloatSliceIn<'_>,
-    p_mode: PressureCoordMode<'_>,
+    coord: ResolvedCoordMode<'_>,
     inv_p_pre: &[f64],
-    hybrid_ab: Option<(&[f64], &[f64], usize)>,
     nlev: usize,
     q_max: f64,
     thermo: &CustomThermo,
@@ -7334,22 +7385,26 @@ fn cap_saturation_humidity_tile(
         let q_col = specific_humidity.read_col_into(base, nlev, &mut scratch.q);
         {
             let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
-            match p_mode {
-                PressureCoordMode::Pres1D(_) => {
+            match coord {
+                ResolvedCoordMode::Pres1D => {
                     for k in 0..nlev {
                         dst[k] =
                             fpsaturcap_point_inv_p(t_col[k], q_col[k], inv_p_pre[k], q_max, thermo);
                     }
                 }
-                PressureCoordMode::Pres2D(p) => {
+                ResolvedCoordMode::Pres2D(p) => {
                     let p_col = &p[base..base + nlev];
                     for k in 0..nlev {
                         dst[k] =
                             fpsaturcap_point_with_tc(t_col[k], q_col[k], p_col[k], q_max, thermo);
                     }
                 }
-                PressureCoordMode::Hybrid { ps, .. } => {
-                    let (af, bf, n_pure_p) = hybrid_ab.unwrap();
+                ResolvedCoordMode::Hybrid {
+                    ps,
+                    af,
+                    bf,
+                    n_pure_p,
+                } => {
                     let ps_j = ps[j];
                     for k in 0..n_pure_p {
                         dst[k] =
@@ -7388,7 +7443,7 @@ pub fn cap_saturation_humidity<T: FullposFloat>(
         &default_custom_thermo(),
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Cap specific humidity `q` on explicit pressures with custom [`ThermodynamicConstants`].
@@ -7412,7 +7467,7 @@ pub fn cap_saturation_humidity_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Cap specific humidity `q` `(ncol, nlev)` directly on hybrid model levels `(ak, bk, ps)`
@@ -7436,7 +7491,7 @@ pub fn cap_saturation_humidity_hybrid<T: FullposFloat>(
         &default_custom_thermo(),
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Cap specific humidity `q` on hybrid levels with custom [`ThermodynamicConstants`].
@@ -7461,7 +7516,7 @@ pub fn cap_saturation_humidity_hybrid_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 #[inline(never)]
@@ -7508,11 +7563,16 @@ fn cap_saturation_humidity_unified_impl(
             (af, bf, n_pure_p, inv_p_top)
         }
     };
-    let hybrid_ab = matches!(p_mode, PressureCoordMode::Hybrid { .. }).then_some((
-        af.as_slice(),
-        bf.as_slice(),
-        n_pure_p,
-    ));
+    let coord = match p_mode {
+        PressureCoordMode::Pres1D(_) => ResolvedCoordMode::Pres1D,
+        PressureCoordMode::Pres2D(p) => ResolvedCoordMode::Pres2D(p),
+        PressureCoordMode::Hybrid { ps, .. } => ResolvedCoordMode::Hybrid {
+            ps,
+            af: af.as_slice(),
+            bf: bf.as_slice(),
+            n_pure_p,
+        },
+    };
 
     let q_max = fullpos_core::runtime_config::saturation_q_max();
     let mut out = FloatVecOut::zeroed(total, is_f32);
@@ -7534,9 +7594,8 @@ fn cap_saturation_humidity_unified_impl(
                 out_chunk,
                 temperature,
                 specific_humidity,
-                p_mode,
+                coord,
                 &inv_p_pre,
-                hybrid_ab,
                 nlev,
                 q_max,
                 thermo,
@@ -7674,11 +7733,10 @@ fn gpept_tile(
     col_start: usize,
     mut out_chunk: FloatSliceOut<'_>,
     temperature: FloatSliceIn<'_>,
-    p_mode: PressureCoordMode<'_>,
+    coord: ResolvedCoordMode<'_>,
     theta: Option<FloatSliceIn<'_>>,
     inv_p_pre: &[f64],
     exner_inv_pre: &[f64],
-    hybrid_ab: Option<(&[f64], &[f64], usize)>,
     nlev: usize,
     lneige: bool,
     ln_ratm: f64,
@@ -7693,8 +7751,8 @@ fn gpept_tile(
         let th_col = theta.map(|th| th.read_col_into(base, nlev, &mut scratch.th));
         {
             let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
-            match (p_mode, th_col) {
-                (PressureCoordMode::Pres1D(_), Some(th_c)) => {
+            match (coord, th_col) {
+                (ResolvedCoordMode::Pres1D, Some(th_c)) => {
                     for k in 0..nlev {
                         dst[k] = gpept_eval_with_theta::<true>(
                             t_col[k],
@@ -7705,7 +7763,7 @@ fn gpept_tile(
                         );
                     }
                 }
-                (PressureCoordMode::Pres1D(_), None) => {
+                (ResolvedCoordMode::Pres1D, None) => {
                     for k in 0..nlev {
                         let t = t_col[k];
                         dst[k] = gpept_eval_with_theta::<true>(
@@ -7717,7 +7775,7 @@ fn gpept_tile(
                         );
                     }
                 }
-                (PressureCoordMode::Pres2D(p), Some(th_c)) => {
+                (ResolvedCoordMode::Pres2D(p), Some(th_c)) => {
                     let p_col = &p[base..base + nlev];
                     for k in 0..nlev {
                         dst[k] = gpept_eval_with_theta::<false>(
@@ -7725,15 +7783,22 @@ fn gpept_tile(
                         );
                     }
                 }
-                (PressureCoordMode::Pres2D(p), None) => {
+                (ResolvedCoordMode::Pres2D(p), None) => {
                     let p_col = &p[base..base + nlev];
                     for k in 0..nlev {
                         dst[k] =
                             gpept_eval_fused(t_col[k], p_col[k], lneige, rkappa, ln_ratm, thermo);
                     }
                 }
-                (PressureCoordMode::Hybrid { ps, .. }, Some(th_c)) => {
-                    let (af, bf, n_pure_p) = hybrid_ab.unwrap();
+                (
+                    ResolvedCoordMode::Hybrid {
+                        ps,
+                        af,
+                        bf,
+                        n_pure_p,
+                    },
+                    Some(th_c),
+                ) => {
                     let ps_j = ps[j];
                     for k in 0..n_pure_p {
                         dst[k] = gpept_eval_with_theta::<true>(
@@ -7750,8 +7815,15 @@ fn gpept_tile(
                             gpept_eval_with_theta::<false>(t_col[k], p, th_c[k], lneige, thermo);
                     }
                 }
-                (PressureCoordMode::Hybrid { ps, .. }, None) => {
-                    let (af, bf, n_pure_p) = hybrid_ab.unwrap();
+                (
+                    ResolvedCoordMode::Hybrid {
+                        ps,
+                        af,
+                        bf,
+                        n_pure_p,
+                    },
+                    None,
+                ) => {
                     let ps_j = ps[j];
                     for k in 0..n_pure_p {
                         let t = t_col[k];
@@ -7800,7 +7872,7 @@ pub fn gpept<T: FullposFloat>(
         &default_custom_thermo(),
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `GPEPT` with custom [`ThermodynamicConstants`].
@@ -7826,7 +7898,7 @@ pub fn gpept_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `GPEPT` (`gpept.F90`) directly on hybrid model levels `(ak, bk, ps)`
@@ -7852,7 +7924,7 @@ pub fn gpept_hybrid<T: FullposFloat>(
         &default_custom_thermo(),
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `GPEPT` on hybrid levels with custom [`ThermodynamicConstants`].
@@ -7879,7 +7951,7 @@ pub fn gpept_hybrid_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 #[inline(never)]
@@ -7954,11 +8026,16 @@ fn gpept_unified_impl(
             (af, bf, n_pure_p, inv_p_top, exner_inv_top)
         }
     };
-    let hybrid_ab = matches!(p_mode, PressureCoordMode::Hybrid { .. }).then_some((
-        af.as_slice(),
-        bf.as_slice(),
-        n_pure_p,
-    ));
+    let coord = match p_mode {
+        PressureCoordMode::Pres1D(_) => ResolvedCoordMode::Pres1D,
+        PressureCoordMode::Pres2D(p) => ResolvedCoordMode::Pres2D(p),
+        PressureCoordMode::Hybrid { ps, .. } => ResolvedCoordMode::Hybrid {
+            ps,
+            af: af.as_slice(),
+            bf: bf.as_slice(),
+            n_pure_p,
+        },
+    };
     let ln_ratm = RATM.ln();
 
     let mut out = FloatVecOut::zeroed(total, is_f32);
@@ -7979,11 +8056,10 @@ fn gpept_unified_impl(
                 col_start,
                 out_chunk,
                 temperature,
-                p_mode,
+                coord,
                 theta,
                 &inv_p_pre,
                 &exner_inv_pre,
-                hybrid_ab,
                 nlev,
                 lneige,
                 ln_ratm,
@@ -8099,10 +8175,9 @@ fn gpiet_tile(
     mut out_chunk: FloatSliceOut<'_>,
     temperature: FloatSliceIn<'_>,
     specific_humidity: FloatSliceIn<'_>,
-    p_mode: PressureCoordMode<'_>,
+    coord: ResolvedCoordMode<'_>,
     cp: Option<FloatSliceIn<'_>>,
     exner_inv_pre: &[f64],
-    hybrid_ab: Option<(&[f64], &[f64], usize)>,
     nlev: usize,
     lneige: bool,
     rkappa: f64,
@@ -8118,8 +8193,8 @@ fn gpiet_tile(
         let cp_col = cp.map(|c| c.read_col_into(base, nlev, &mut scratch.cp));
         {
             let dst = out_chunk.as_f64_out(local_j * nlev, nlev, &mut scratch.out);
-            match p_mode {
-                PressureCoordMode::Pres1D(_) => {
+            match coord {
+                ResolvedCoordMode::Pres1D => {
                     for k in 0..nlev {
                         dst[k] = gpiet_eval_level(
                             t_col[k],
@@ -8131,7 +8206,7 @@ fn gpiet_tile(
                         );
                     }
                 }
-                PressureCoordMode::Pres2D(p) => {
+                ResolvedCoordMode::Pres2D(p) => {
                     let p_col = &p[base..base + nlev];
                     for k in 0..nlev {
                         let exner = fast_exp_f64(rkappa * (ln_ratm - fast_ln_f64(p_col[k])));
@@ -8145,8 +8220,12 @@ fn gpiet_tile(
                         );
                     }
                 }
-                PressureCoordMode::Hybrid { ps, .. } => {
-                    let (af, bf, n_pure_p) = hybrid_ab.unwrap();
+                ResolvedCoordMode::Hybrid {
+                    ps,
+                    af,
+                    bf,
+                    n_pure_p,
+                } => {
                     let ps_j = ps[j];
                     for k in 0..n_pure_p {
                         dst[k] = gpiet_eval_level(
@@ -8201,7 +8280,7 @@ pub fn gpiet<T: FullposFloat>(
         &default_custom_thermo(),
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `GPIET` with custom [`ThermodynamicConstants`].
@@ -8229,7 +8308,7 @@ pub fn gpiet_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `GPIET` (`gpiet.F90`) directly on hybrid model levels `(ak, bk, ps)`
@@ -8257,7 +8336,7 @@ pub fn gpiet_hybrid<T: FullposFloat>(
         &default_custom_thermo(),
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `GPIET` on hybrid levels with custom [`ThermodynamicConstants`].
@@ -8286,7 +8365,7 @@ pub fn gpiet_hybrid_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 #[inline(never)]
@@ -8347,11 +8426,16 @@ fn gpiet_unified_impl(
             (af, bf, n_pure_p, exner_inv_top)
         }
     };
-    let hybrid_ab = matches!(p_mode, PressureCoordMode::Hybrid { .. }).then_some((
-        af.as_slice(),
-        bf.as_slice(),
-        n_pure_p,
-    ));
+    let coord = match p_mode {
+        PressureCoordMode::Pres1D(_) => ResolvedCoordMode::Pres1D,
+        PressureCoordMode::Pres2D(p) => ResolvedCoordMode::Pres2D(p),
+        PressureCoordMode::Hybrid { ps, .. } => ResolvedCoordMode::Hybrid {
+            ps,
+            af: af.as_slice(),
+            bf: bf.as_slice(),
+            n_pure_p,
+        },
+    };
     let ln_ratm = RATM.ln();
 
     let mut out = FloatVecOut::zeroed(total, is_f32);
@@ -8374,10 +8458,9 @@ fn gpiet_unified_impl(
                 out_chunk,
                 temperature,
                 specific_humidity,
-                p_mode,
+                coord,
                 cp,
                 &exner_inv_pre,
-                hybrid_ab,
                 nlev,
                 lneige,
                 rkappa,
@@ -8494,7 +8577,7 @@ pub fn ctvtot<T: FullposFloat>(
         &default_custom_thermo(),
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 /// Elementwise OpenIFS CY49R1 `CTVTOT` with custom [`ThermodynamicConstants`].
@@ -8512,7 +8595,7 @@ pub fn ctvtot_with_constants<T: FullposFloat>(
         &thermo,
         is_f32_type::<T>(),
     )
-    .map(FloatVecOut::into_vec)
+    .and_then(FloatVecOut::into_vec)
 }
 
 #[inline(never)]

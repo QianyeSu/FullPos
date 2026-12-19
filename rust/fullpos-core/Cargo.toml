@@ -9,3 +9,6 @@ description = "Core ECMWF OpenIFS CY49R1 physical constants, precision traits, G
 [dependencies]
 rayon.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

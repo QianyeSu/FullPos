@@ -1,5 +1,15 @@
 //! Shared generic streaming, tiling, and parallel-dispatch primitives for FULLPOS crates.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
 use rayon::prelude::*;
 
 use crate::constants::RHYDR0;
@@ -29,16 +39,18 @@ pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_item
     let par = should_parallelize(work_items);
     if par {
         let n_threads = crate::thread_pool::active_rayon_threads().max(1);
-        let tile_cols = if ncol >= STREAM_TILE_COLS * (n_threads * 2) {
+        let tile_cols = if ncol >= STREAM_TILE_COLS.saturating_mul(n_threads.saturating_mul(2)) {
             STREAM_TILE_COLS
         } else {
-            (ncol / (n_threads * 4)).clamp(32, STREAM_TILE_COLS)
+            ncol.checked_div(n_threads.saturating_mul(4))
+                .unwrap_or(STREAM_TILE_COLS)
+                .clamp(32, STREAM_TILE_COLS)
         };
         let n_tiles = ncol.div_ceil(tile_cols);
         if n_tiles > 1 {
             (0..n_tiles).into_par_iter().for_each(|tile_idx| {
-                let start = tile_idx * tile_cols;
-                let end = (start + tile_cols).min(ncol);
+                let start = tile_idx.saturating_mul(tile_cols);
+                let end = start.saturating_add(tile_cols).min(ncol);
                 f(start, end);
             });
             return;
@@ -46,8 +58,8 @@ pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_item
     }
     let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
     for tile_idx in 0..n_tiles {
-        let start = tile_idx * STREAM_TILE_COLS;
-        let end = (start + STREAM_TILE_COLS).min(ncol);
+        let start = tile_idx.saturating_mul(STREAM_TILE_COLS);
+        let end = start.saturating_add(STREAM_TILE_COLS).min(ncol);
         f(start, end);
     }
 }
@@ -109,7 +121,8 @@ impl StreamingMemoryEstimate {
                 "chunk_levels must be >= 1 for StreamingMemoryEstimate".to_string(),
             ));
         }
-        let per_chunk_input_bytes = per_level_input_bytes.saturating_mul(chunk_levels as u64);
+        let per_chunk_input_bytes =
+            per_level_input_bytes.saturating_mul(u64::try_from(chunk_levels).unwrap_or(u64::MAX));
         let peak_bytes = state_bytes
             .saturating_add(per_chunk_input_bytes)
             .saturating_add(tile_scratch_bytes);

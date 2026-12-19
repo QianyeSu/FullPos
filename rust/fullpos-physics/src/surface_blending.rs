@@ -353,6 +353,7 @@ pub fn diagnose_height_wind_batch_with_constants<T: FullposFloat>(
                     HeightTarget::Column(h_col) => h_col[j].to_f64(),
                 };
                 let (uz, vz) = vdfvint_col(u, v, geopotential, h_val, nlev, ncol, j, tc, bc);
+                // SAFETY: `u_z` and `v_z` have length `ncol` and `j in start..end` is exclusive to this tile.
                 unsafe {
                     p_uz.write(j, T::from_f64(uz));
                     p_vz.write(j, T::from_f64(vz));
@@ -498,6 +499,7 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
                 let uc = u_curr.map_or(0.0, |s| s[j].to_f64());
                 let vc = v_curr.map_or(0.0, |s| s[j].to_f64());
                 let fblend = vdffblend_col(u, v, geopotential, b_val, uc, vc, nlev, ncol, j, tc);
+                // SAFETY: `out` has length `ncol` and `j in start..end` is exclusive to this tile.
                 unsafe {
                     p_out.write(j, T::from_f64(fblend));
                 }

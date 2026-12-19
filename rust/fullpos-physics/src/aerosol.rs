@@ -1570,7 +1570,11 @@ pub struct AerosolLidarBatch<T> {
 #[derive(Clone, Copy)]
 struct TilePtr<T>(*mut T);
 
+// SAFETY: `TilePtr` wraps a mutable buffer pointer whose callers partition `0..ncol`
+// into disjoint `[start, end)` column tiles across `for_each_col_tile*` workers.
 unsafe impl<T: Send> Send for TilePtr<T> {}
+// SAFETY: Each concurrent worker accesses only indices belonging to its disjoint
+// `[start, end)` column tile, preventing data races and mutable aliasing.
 unsafe impl<T: Send> Sync for TilePtr<T> {}
 
 impl<T> TilePtr<T> {
@@ -1581,6 +1585,7 @@ impl<T> TilePtr<T> {
 
     #[inline(always)]
     unsafe fn write_at(self, idx: usize, val: T) {
+        // SAFETY: Caller guarantees `idx` is within the allocated buffer and disjoint across workers.
         unsafe { self.0.add(idx).write(val) };
     }
 
@@ -1589,6 +1594,7 @@ impl<T> TilePtr<T> {
     where
         T: Copy,
     {
+        // SAFETY: Caller guarantees `idx` is initialized, within the buffer, and not concurrently mutated.
         unsafe { self.0.add(idx).read() }
     }
 }
@@ -1916,6 +1922,8 @@ pub fn diagnose_sea_salt_emission_batch_with_constants<T: FullposFloat>(
                         &ac,
                         tactic_ref,
                     );
+                    // SAFETY: `out` has length `3 * ncol`, and `j in start..end` lies in a disjoint
+                    // column tile of `0..ncol`, so `{0,1,2} * ncol + j` are in bounds and thread-exclusive.
                     unsafe {
                         out_ptr.write_at(j, T::from_f64(flx[0]));
                         out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
@@ -2377,6 +2385,8 @@ pub fn diagnose_dust_emission_potential_batch_with_scheme<T: FullposFloat>(
                         g,
                         &ac,
                     );
+                    // SAFETY: `out` has length `3 * ncol` and `j in start..end` belongs exclusively
+                    // to this worker's tile of `0..ncol`, so `{0,1,2} * ncol + j` do not alias or exceed bounds.
                     unsafe {
                         out_ptr.write_at(j, T::from_f64(flx[0]));
                         out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
@@ -2410,6 +2420,8 @@ pub fn diagnose_dust_emission_potential_batch_with_scheme<T: FullposFloat>(
                         &ac.c,
                         tables,
                     );
+                    // SAFETY: `out` has length `3 * ncol` and `j in start..end` belongs exclusively
+                    // to this worker's tile of `0..ncol`, so `{0,1,2} * ncol + j` do not alias or exceed bounds.
                     unsafe {
                         out_ptr.write_at(j, T::from_f64(flx[0]));
                         out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
@@ -2702,6 +2714,9 @@ impl<T: FullposFloat> AerosolDispatch for Optics550Kernel<'_, T> {
                         ac,
                     );
                     col_aod[off] += aod;
+                    // SAFETY: All four 3D output buffers have length `nlev * ncol`; `k < nlev` and
+                    // `j in start..end` is in a disjoint tile of `0..ncol`, so `idx = k * ncol + j`
+                    // is in bounds and thread-exclusive.
                     unsafe {
                         self.extinction_m1.write_at(idx, T::from_f64(ext));
                         self.aod_550.write_at(idx, T::from_f64(aod));
@@ -2711,6 +2726,7 @@ impl<T: FullposFloat> AerosolDispatch for Optics550Kernel<'_, T> {
                 }
             }
             for (off, j) in (start..end).enumerate() {
+                // SAFETY: `total_aod_550` has length `ncol` and `j in start..end` is disjoint across tiles.
                 unsafe {
                     self.total_aod_550.write_at(j, T::from_f64(col_aod[off]));
                 }
@@ -3025,6 +3041,9 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                     };
                     let tr_top = fast_exp_f64(-clamped_top);
                     let sat = rlicls * (bsc_aer + bsc_mol) * tr_top;
+                    // SAFETY: All four output buffers have length `nlev * ncol`; `k < nlev` and
+                    // `j in start..end` is in a disjoint tile of `0..ncol`, so `idx = k * ncol + j`
+                    // is in bounds and exclusively owned by this worker.
                     unsafe {
                         self.backscatter_mol.write_at(idx, T::from_f64(bsc_mol));
                         self.backscatter_aer.write_at(idx, T::from_f64(bsc_aer));
@@ -3041,6 +3060,8 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                 let row = k * ncol;
                 for (off, j) in (start..end).enumerate() {
                     let idx = row + j;
+                    // SAFETY: `idx = k * ncol + j < nlev * ncol` was initialized in the top-down pass
+                    // above and belongs solely to this worker's disjoint column tile `start..end`.
                     let (two_way_tau, bsc_aer, bsc_mol) = unsafe {
                         (
                             self.attenuated_surface.read_at(idx).to_f64(),
@@ -3056,6 +3077,8 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                     };
                     let tr_sfc = fast_exp_f64(-clamped_sfc);
                     let sfc = rlicls * (bsc_aer + bsc_mol) * tr_sfc;
+                    // SAFETY: `attenuated_surface` has length `nlev * ncol` and `idx = k * ncol + j`
+                    // lies in this worker's exclusive column tile `start..end`.
                     unsafe {
                         self.attenuated_surface.write_at(idx, T::from_f64(sfc));
                     }

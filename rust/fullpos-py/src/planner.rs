@@ -703,14 +703,15 @@ fn repack_contiguous_tiles<'py>(
         .checked_mul(itemsize)
         .ok_or_else(|| PyValueError::new_err("array byte length overflow"))?;
 
-    // Safety: array is C-contiguous, alive for the lifetime of this function, and read-only.
     let src_bytes: &[u8] = if nbytes == 0 {
         &[]
     } else {
+        // SAFETY: `arr` is a valid non-empty NumPy array; reading `fields.data` is valid.
         let data_ptr = unsafe { (*arr.as_array_ptr()).fields.data.cast::<u8>() };
         if data_ptr.is_null() {
             return Err(PyValueError::new_err("array data buffer pointer is null"));
         }
+        // SAFETY: `arr` is C-contiguous, non-null, and alive for the lifetime of this function.
         unsafe { core::slice::from_raw_parts(data_ptr, nbytes) }
     };
     let tiles = detach_scoped(py, || {

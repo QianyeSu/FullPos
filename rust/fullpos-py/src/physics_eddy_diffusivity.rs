@@ -114,13 +114,16 @@ fn edr_ll_to_dict<'py>(
     let mut def = RustLowLevelEdrConfig::default();
     let d = PyDict::new(py);
     for &key in EDR_LL_FIELDS {
-        if let Some((_, slot)) = edr_ll_f64_mut(&mut cur, key) {
-            let (_, dslot) = edr_ll_f64_mut(&mut def, key).expect("known f64 field");
+        if let (Some((_, slot)), Some((_, dslot))) =
+            (edr_ll_f64_mut(&mut cur, key), edr_ll_f64_mut(&mut def, key))
+        {
             if !only_overrides || *slot != *dslot {
                 d.set_item(key, *slot)?;
             }
-        } else if let Some((_, slot)) = edr_ll_bool_mut(&mut cur, key) {
-            let (_, dslot) = edr_ll_bool_mut(&mut def, key).expect("known bool field");
+        } else if let (Some((_, slot)), Some((_, dslot))) = (
+            edr_ll_bool_mut(&mut cur, key),
+            edr_ll_bool_mut(&mut def, key),
+        ) {
             if !only_overrides || *slot != *dslot {
                 d.set_item(key, *slot)?;
             }
@@ -933,30 +936,29 @@ fn run_eddy_diffusivity_typed<'py, T: FfiFloat>(
     )?;
     let zinv_opt = borrow_opt_typed::<T>(py, &[("zinv", zinv)], &[ncol])?;
 
-    let borrow_opt_u32 =
-        |name: &str, opt: Option<&Bound<'py, PyAny>>| -> PyResult<Option<BufND<'py, u32>>> {
-            match opt.filter(|o| !o.is_none()) {
-                Some(obj) => Ok(Some(
-                    borrow_req_elem::<u32>(py, &[(name, obj)], "uint32", &[ncol])?
-                        .into_iter()
-                        .next()
-                        .expect("single elem"),
-                )),
-                None => Ok(None),
-            }
+    fn borrow_opt_1d_elem<'py, E: numpy::Element + Copy>(
+        py: Python<'py>,
+        name: &str,
+        opt: Option<&Bound<'py, PyAny>>,
+        dtype_name: &str,
+        ncol: usize,
+    ) -> PyResult<Option<BufND<'py, E>>> {
+        let Some(obj) = opt.filter(|o| !o.is_none()) else {
+            return Ok(None);
         };
-    let kinv_buf = borrow_opt_u32("k_inv", k_inv)?;
-    let kcbase_buf = borrow_opt_u32("k_cbase", k_cbase)?;
-    let kctop_buf = borrow_opt_u32("k_ctop", k_ctop)?;
-    let pbl_buf = match pbl_type.filter(|o| !o.is_none()) {
-        Some(obj) => Some(
-            borrow_req_elem::<u8>(py, &[("pbl_type", obj)], "uint8", &[ncol])?
-                .into_iter()
-                .next()
-                .expect("single elem"),
-        ),
-        None => None,
-    };
+        let buf = borrow_nd_c::<E>(py, obj, name, dtype_name)?;
+        if buf.shape() != [ncol] {
+            return Err(value_err(format!(
+                "{name} shape {:?} does not match expected shape [{ncol}]",
+                buf.shape()
+            )));
+        }
+        Ok(Some(buf))
+    }
+    let kinv_buf = borrow_opt_1d_elem::<u32>(py, "k_inv", k_inv, "uint32", ncol)?;
+    let kcbase_buf = borrow_opt_1d_elem::<u32>(py, "k_cbase", k_cbase, "uint32", ncol)?;
+    let kctop_buf = borrow_opt_1d_elem::<u32>(py, "k_ctop", k_ctop, "uint32", ncol)?;
+    let pbl_buf = borrow_opt_1d_elem::<u8>(py, "pbl_type", pbl_type, "uint8", ncol)?;
 
     let kinv_def = kinv_buf
         .is_none()

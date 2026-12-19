@@ -7,6 +7,16 @@
 //! - `eckit::geo::order::HEALPix` (`CodecFijNest`, `Renumber::ring_to_nest`, `nest_to_ring`)
 //! - `atlas::grid::detail::grid::Healpix` (`H<n>` canonical naming)
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
 use core::f64::consts::PI;
 
 use rayon::prelude::*;
@@ -139,18 +149,25 @@ impl HealpixGridSpec {
     /// Number of polar-cap pixels per hemisphere (`2 * nside * (nside - 1)`).
     #[inline]
     pub const fn ncap(self) -> usize {
-        2 * self.nside * (self.nside - 1)
+        2usize
+            .saturating_mul(self.nside)
+            .saturating_mul(self.nside.saturating_sub(1))
     }
 
     /// Number of longitude pixels on 0-based ring `j` (`0..nrings`, north-to-south).
     #[inline]
     pub const fn ring_nlon(self, j: usize) -> usize {
         if j < self.nside {
-            4 * (j + 1)
-        } else if j < 3 * self.nside {
-            4 * self.nside
+            4usize.saturating_mul(j.saturating_add(1))
+        } else if j < 3usize.saturating_mul(self.nside) {
+            4usize.saturating_mul(self.nside)
         } else {
-            4 * (4 * self.nside - 1 - j)
+            4usize.saturating_mul(
+                4usize
+                    .saturating_mul(self.nside)
+                    .saturating_sub(1)
+                    .saturating_sub(j),
+            )
         }
     }
 
@@ -158,39 +175,60 @@ impl HealpixGridSpec {
     #[inline]
     pub const fn ring_offset(self, j: usize) -> usize {
         if j < self.nside {
-            2 * j * (j + 1)
-        } else if j <= 3 * self.nside {
-            self.ncap() + (j + 1 - self.nside) * 4 * self.nside
+            2usize.saturating_mul(j).saturating_mul(j.saturating_add(1))
+        } else if j <= 3usize.saturating_mul(self.nside) {
+            self.ncap().saturating_add(
+                j.saturating_add(1)
+                    .saturating_sub(self.nside)
+                    .saturating_mul(4)
+                    .saturating_mul(self.nside),
+            )
         } else {
-            let rem = 4 * self.nside - 1 - j;
-            self.npoints - 2 * rem * (rem + 1)
+            let rem = 4usize
+                .saturating_mul(self.nside)
+                .saturating_sub(1)
+                .saturating_sub(j);
+            self.npoints.saturating_sub(
+                2usize
+                    .saturating_mul(rem)
+                    .saturating_mul(rem.saturating_add(1)),
+            )
         }
     }
 
     /// Exact `z = sin(latitude) = cos(colatitude)` of 0-based ring `j` (`0..nrings`, north-to-south).
     #[inline]
     pub fn ring_z(self, j: usize) -> f64 {
-        let r = j + 1;
+        let r = j.saturating_add(1);
         let ns = self.nside;
-        if r == 2 * ns {
+        let two_ns = 2usize.saturating_mul(ns);
+        if r == two_ns {
             return 0.0;
         }
-        if r > 2 * ns {
-            return -self.ring_z(4 * ns - 2 - j);
+        if r > two_ns {
+            return -self.ring_z(
+                4usize
+                    .saturating_mul(ns)
+                    .saturating_sub(2)
+                    .saturating_sub(j),
+            );
         }
         let nsf = ns as f64;
         if r < ns {
             let rf = r as f64;
             1.0 - (rf * rf) / (3.0 * nsf * nsf)
         } else {
-            (4 * ns - 2 * r) as f64 / (3.0 * nsf)
+            4usize
+                .saturating_mul(ns)
+                .saturating_sub(2usize.saturating_mul(r)) as f64
+                / (3.0 * nsf)
         }
     }
 
     /// Exact latitude [radians] of 0-based ring `j`.
     #[inline]
     pub fn ring_lat_rad(self, j: usize) -> f64 {
-        if j + 1 == 2 * self.nside {
+        if j.saturating_add(1) == 2usize.saturating_mul(self.nside) {
             0.0
         } else {
             self.ring_z(j).clamp(-1.0, 1.0).asin()
@@ -208,7 +246,9 @@ impl HealpixGridSpec {
     #[inline]
     pub fn ring_lon0_rad(self, j: usize) -> f64 {
         let step = self.ring_dlon_rad(j);
-        let half_shifted = j < self.nside || j >= 3 * self.nside || ((j + self.nside) & 1) == 1;
+        let half_shifted = j < self.nside
+            || j >= 3usize.saturating_mul(self.nside)
+            || (j.saturating_add(self.nside) & 1) == 1;
         if half_shifted {
             0.5 * step
         } else {
@@ -230,6 +270,12 @@ impl HealpixGridSpec {
 
     /// Convert a Ring-ordered pixel index (`0..npix`) to `(ring_j, lon_idx, lat_rad, lon_rad)`.
     #[inline]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "ipix < 12 * nside^2 <= usize::MAX guarantees all ring arithmetic and sqrt ring indices are non-negative and in-range"
+    )]
     pub fn ring_pix_coords(self, ipix: usize) -> (usize, usize, f64, f64) {
         let ncap = self.ncap();
         let ns = self.nside;
@@ -316,6 +362,13 @@ impl HealpixGridSpec {
     /// Find the nearest Ring-ordered pixel index for geographic coordinates `(lat_rad, lon_rad)`
     /// (Górski et al. 2005 exact analytic projection).
     #[inline]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "Górski analytic projection bounds ir, ip, jp, jm by nside where 12 * nside^2 <= usize::MAX"
+    )]
     pub fn ang2pix_ring(self, lat_rad: f64, lon_rad: f64) -> usize {
         let z = lat_rad.sin().clamp(-1.0, 1.0);
         let za = z.abs();
@@ -395,6 +448,13 @@ impl HealpixGridSpec {
     /// `|z| > ring_z(0)`). Returns Ring-ordered indices; callers convert via `ring_to_nest`
     /// if the input buffer uses `Nested` ordering.
     #[inline]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "ring indices are clamped to 0..nrings and rel is rem_euclid-normalized in [0, nlon)"
+    )]
     pub fn ring_bilinear_weights(self, lat_rad: f64, lon_rad: f64) -> ([usize; 4], [f64; 4]) {
         let z = lat_rad.sin().clamp(-1.0, 1.0);
         let lat_clamped = z.asin();
@@ -463,6 +523,12 @@ impl HealpixGridSpec {
     /// Exact ECMWF `eckit/geo/order/HEALPix.cc` mapping: Ring pixel `0..npix` -> Nested pixel `0..npix`.
     /// Requires `nside.is_power_of_two()`.
     #[inline]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "rpix < npoints <= usize::MAX with power-of-2 nside keeps all eckit ring/face arithmetic non-negative and in-bounds"
+    )]
     pub fn ring_to_nest(self, rpix: usize) -> usize {
         debug_assert!(self.nside.is_power_of_two());
         debug_assert!(rpix < self.npoints);
@@ -532,6 +598,12 @@ impl HealpixGridSpec {
     /// Exact ECMWF `eckit/geo/order/HEALPix.cc` mapping: Nested pixel `0..npix` -> Ring pixel `0..npix`.
     /// Requires `nside.is_power_of_two()`.
     #[inline]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "npix < npoints <= usize::MAX with power-of-2 nside keeps all eckit face-to-ring arithmetic non-negative and in-bounds"
+    )]
     pub fn nest_to_ring(self, npix: usize) -> usize {
         debug_assert!(self.nside.is_power_of_two());
         debug_assert!(npix < self.npoints);
@@ -583,10 +655,10 @@ impl HealpixGridSpec {
         // 4 corners on base face `face` ordered counter-clockwise in `(λ, z)`:
         // North `(ix+1, iy+1)`, West `(ix, iy+1)`, South `(ix, iy)`, East `(ix+1, iy)`.
         let pts = [
-            fij_corner_to_z_lon(ns, face, ix + 1, iy + 1),
-            fij_corner_to_z_lon(ns, face, ix, iy + 1),
+            fij_corner_to_z_lon(ns, face, ix.saturating_add(1), iy.saturating_add(1)),
+            fij_corner_to_z_lon(ns, face, ix, iy.saturating_add(1)),
             fij_corner_to_z_lon(ns, face, ix, iy),
-            fij_corner_to_z_lon(ns, face, ix + 1, iy),
+            fij_corner_to_z_lon(ns, face, ix.saturating_add(1), iy),
         ];
 
         // Unwrap longitudes cleanly relative to pixel center longitude.
@@ -612,6 +684,12 @@ impl HealpixGridSpec {
     /// Exact general Górski `(face, ix, iy)` decomposition valid for ANY `nside >= 1`
     /// (both power-of-2 and odd/arbitrary `nside`), used for exact pixel boundary corners.
     #[inline]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "rpix < npoints <= usize::MAX guarantees non-negative ix, iy < nside and ir >= 1"
+    )]
     pub fn ring_pix_to_fij_general(self, rpix: usize) -> (usize, usize, usize) {
         let ns = self.nside as isize;
         let ncap = self.ncap();
@@ -664,6 +742,11 @@ impl HealpixGridSpec {
 /// Górski et al. (2005) forward projection of base-face grid corner `(ix, iy) in [0, nside]^2`
 /// onto spherical `(z = sin φ, λ)` coordinates.
 #[inline]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_wrap,
+    reason = "nside, face <= 11, and ix, iy <= nside fit comfortably within isize"
+)]
 pub fn fij_corner_to_z_lon(nside: usize, face: usize, ix: usize, iy: usize) -> (f64, f64) {
     let nsf = nside as f64;
     let jr = ((face >> 2) + 2) as isize * (nside as isize) - (ix as isize) - (iy as isize);
@@ -694,6 +777,10 @@ struct HealpixReorderPlan {
 }
 
 #[inline(never)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "caller checks u32::try_from(spec.npoints).is_ok() before building u32 LUT"
+)]
 fn build_healpix_lut(spec: HealpixGridSpec, ring_to_nested: bool) -> Vec<u32> {
     let np = spec.npoints;
     if crate::streaming::should_parallelize(np) {
@@ -746,7 +833,7 @@ fn prepare_healpix_reorder(
         (HealpixOrder::Ring, HealpixOrder::Nested)
     );
     let par = crate::streaming::should_parallelize(expected);
-    let lut = if nfields > 1 && np <= u32::MAX as usize {
+    let lut = if nfields > 1 && u32::try_from(np).is_ok() {
         Some(build_healpix_lut(spec, ring_to_nested))
     } else {
         None
@@ -759,6 +846,10 @@ fn prepare_healpix_reorder(
 }
 
 #[inline(never)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "prepare_healpix_reorder guarantees np >= 1 and values.len() == nfields * np"
+)]
 fn reorder_width<W: Copy + Send + Sync>(
     values: &[W],
     nfields: usize,
@@ -854,6 +945,8 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
         let src =
             unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<Raw4>(), values.len()) };
         let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
+        // SAFETY: `out` has identical 4-byte size, alignment, and non-drop layout as `T`,
+        // and ownership was transferred into `ManuallyDrop` to prevent double-free.
         return Ok(unsafe {
             Vec::from_raw_parts(out.as_mut_ptr().cast::<T>(), out.len(), out.capacity())
         });
@@ -865,6 +958,8 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
         let src =
             unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<Raw8>(), values.len()) };
         let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
+        // SAFETY: `out` has identical 8-byte size, alignment, and non-drop layout as `T`,
+        // and ownership was transferred into `ManuallyDrop` to prevent double-free.
         return Ok(unsafe {
             Vec::from_raw_parts(out.as_mut_ptr().cast::<T>(), out.len(), out.capacity())
         });
@@ -884,6 +979,10 @@ const NEST_MASKS: [u64; 6] = [
 ];
 
 #[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Morton bit interleave fits within usize width for valid HEALPix pixel indices"
+)]
 fn nest_encode_bits(n: usize) -> usize {
     let mut b = (n as u64) & NEST_MASKS[0];
     b = (b ^ (b << 16)) & NEST_MASKS[1];
@@ -895,6 +994,10 @@ fn nest_encode_bits(n: usize) -> usize {
 }
 
 #[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "NEST_MASKS[0] is 32 bits wide so decoded coordinate always fits in usize"
+)]
 fn nest_decode_bits(n: usize) -> usize {
     let mut b = (n as u64) & NEST_MASKS[5];
     b = (b ^ (b >> 1)) & NEST_MASKS[4];
@@ -907,19 +1010,26 @@ fn nest_decode_bits(n: usize) -> usize {
 
 #[inline]
 fn fij_to_nest(f: usize, i: usize, j: usize, k: u32) -> usize {
-    (f << (2 * k)) + nest_encode_bits(i) + (nest_encode_bits(j) << 1)
+    let shift = 2u32.saturating_mul(k);
+    (f << shift) | nest_encode_bits(i) | (nest_encode_bits(j) << 1)
 }
 
 #[inline]
 fn nest_to_fij(mut n: usize, k: u32) -> (usize, usize, usize) {
-    let f = n >> (2 * k);
-    n &= (1_usize << (2 * k)) - 1;
+    let shift = 2u32.saturating_mul(k);
+    let f = n >> shift;
+    n &= (1_usize << shift).saturating_sub(1);
     let i = nest_decode_bits(n);
     let j = nest_decode_bits(n >> 1);
     (f, i, j)
 }
 
 #[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "sqrt(n + 0.5) is strictly positive and bounded by sqrt(usize::MAX)"
+)]
 fn isqrt(n: usize) -> usize {
     (n as f64 + 0.5).sqrt() as usize
 }

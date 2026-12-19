@@ -662,7 +662,7 @@ pub fn column_cumsum_strided<T: ZeroAllocFloat, P: FullposFloat>(
         config,
         DefaultThermo.g(),
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Core strided cumulative vertical integral with custom [`ThermodynamicConstants`].
@@ -695,7 +695,7 @@ pub fn column_cumsum_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
         config,
         rg,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -835,7 +835,7 @@ pub(crate) fn column_cumsum_strided_core(
                     if is_half_out {
                         let k0 = boundary_zero_index(forward, nlev);
                         init_half_boundary_row_erased(
-                            out_rows[k0].as_mut().unwrap(),
+                            &mut out_rows[k0],
                             0..tile_cols,
                             &scratch.flags_tile,
                             tile_cols,
@@ -849,7 +849,7 @@ pub(crate) fn column_cumsum_strided_core(
                         } else {
                             k
                         };
-                        let out_row = out_rows[out_k].as_mut().unwrap();
+                        let out_row = &mut out_rows[out_k];
                         step_cumsum_row_erased(
                             values,
                             v_base + k * n_inner,
@@ -962,7 +962,7 @@ pub(crate) fn column_cumsum_strided_core(
                         scratch.flags_tile[..tile_cols].fill(0);
                         if is_half_out {
                             let k0 = boundary_zero_index(forward, nlev);
-                            out_fill_range_f64(out_rows[k0].as_mut().unwrap(), 0..tile_cols, 0.0);
+                            out_fill_range_f64(&mut out_rows[k0], 0..tile_cols, 0.0);
                         }
                         for_each_cumsum_k(nlev, forward, |k| {
                             let wk = weights[k];
@@ -974,7 +974,7 @@ pub(crate) fn column_cumsum_strided_core(
                             step_cumsum_row_erased(
                                 values,
                                 v_base + k * n_inner + col_start,
-                                out_rows[out_k].as_mut().unwrap(),
+                                &mut out_rows[out_k],
                                 0,
                                 &mut scratch.v_row,
                                 &mut scratch.out_row,
@@ -1087,7 +1087,7 @@ pub(crate) fn column_cumsum_strided_core(
                     if is_half_out {
                         let k0 = boundary_zero_index(forward, nlev);
                         init_half_boundary_row_erased(
-                            out_rows[k0].as_mut().unwrap(),
+                            &mut out_rows[k0],
                             0..tile_cols,
                             &scratch.flags_tile,
                             tile_cols,
@@ -1104,7 +1104,7 @@ pub(crate) fn column_cumsum_strided_core(
                         step_cumsum_row_erased(
                             values,
                             v_base + k * n_inner + col_start,
-                            out_rows[out_k].as_mut().unwrap(),
+                            &mut out_rows[out_k],
                             0,
                             &mut scratch.v_row,
                             &mut scratch.out_row,
@@ -1321,7 +1321,7 @@ pub(crate) fn column_cumsum_strided_core(
                         if is_half_out {
                             let k0 = boundary_zero_index(tile_fwd, nlev);
                             init_half_boundary_row_erased(
-                                out_rows[k0].as_mut().unwrap(),
+                                &mut out_rows[k0],
                                 0..tile_cols,
                                 &scratch.flags_tile,
                                 tile_cols,
@@ -1336,7 +1336,7 @@ pub(crate) fn column_cumsum_strided_core(
                             step_cumsum_row_erased(
                                 values,
                                 v_base + k * n_inner + col_start,
-                                out_rows[out_k].as_mut().unwrap(),
+                                &mut out_rows[out_k],
                                 0,
                                 &mut scratch.v_row,
                                 &mut scratch.out_row,
@@ -1355,18 +1355,14 @@ pub(crate) fn column_cumsum_strided_core(
                             let dir_flag = scratch.col_dir[lj];
                             if dir_flag < 0 {
                                 for k in 0..out_nlev {
-                                    out_fill_range_f64(
-                                        out_rows[k].as_mut().unwrap(),
-                                        lj..lj + 1,
-                                        f64::NAN,
-                                    );
+                                    out_fill_range_f64(&mut out_rows[k], lj..lj + 1, f64::NAN);
                                 }
                                 continue;
                             }
                             let col_fwd = dir_flag == 1;
                             if is_half_out {
                                 let k0 = boundary_zero_index(col_fwd, nlev);
-                                out_fill_range_f64(out_rows[k0].as_mut().unwrap(), lj..lj + 1, 0.0);
+                                out_fill_range_f64(&mut out_rows[k0], lj..lj + 1, 0.0);
                             }
                             let mut sum = 0.0_f64;
                             let mut flags = 0_u8;
@@ -1386,10 +1382,7 @@ pub(crate) fn column_cumsum_strided_core(
                                 } else {
                                     k
                                 };
-                                out_rows[out_k]
-                                    .as_mut()
-                                    .unwrap()
-                                    .write_f64(lj..lj + 1, &[val]);
+                                out_rows[out_k].write_f64(lj..lj + 1, &[val]);
                             });
                         }
                     }
@@ -1914,7 +1907,7 @@ impl StreamingColumnCumsumState {
                 out_chunk_nlev,
                 n_inner,
                 strided_tile,
-            );
+            )?;
             let mut sum_tiles: Vec<&mut [f64]> = Vec::with_capacity(n_outer * tiles_per_row);
             for plane in self.running_sum.chunks_exact_mut(n_inner) {
                 sum_tiles.extend(plane.chunks_mut(strided_tile));
@@ -1924,7 +1917,7 @@ impl StreamingColumnCumsumState {
                 flag_tiles.extend(plane.chunks_mut(strided_tile));
             }
             let run_tile = |tile_idx: usize,
-                            out_rows: &mut [Option<&mut [T]>],
+                            out_rows: &mut [&mut [T]],
                             sum_tile: &mut [f64],
                             flag_tile: &mut [u8]| {
                 let o = tile_idx / tiles_per_row;
@@ -1934,11 +1927,7 @@ impl StreamingColumnCumsumState {
                 let v_base = o * chunk_levels * n_inner + col_start;
                 if include_boundary {
                     let k0 = if forward { 0 } else { out_chunk_nlev - 1 };
-                    init_half_boundary_row(
-                        out_rows[k0].as_deref_mut().unwrap(),
-                        flag_tile,
-                        tile_cols,
-                    );
+                    init_half_boundary_row(out_rows[k0], flag_tile, tile_cols);
                 }
                 for_each_cumsum_k(chunk_levels, forward, |local_k| {
                     let k_global = ks + local_k;
@@ -1949,7 +1938,7 @@ impl StreamingColumnCumsumState {
                     } else {
                         local_k
                     };
-                    let out_row = out_rows[out_k].as_deref_mut().unwrap();
+                    let out_row = &mut *out_rows[out_k];
                     step_cumsum_row(
                         in_row,
                         out_row,

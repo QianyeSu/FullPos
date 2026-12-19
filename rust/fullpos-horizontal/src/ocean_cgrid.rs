@@ -515,9 +515,9 @@ pub fn infer_cgrid_geometry(
             ))),
         }
     };
-    let has_u = check_opt_pair(u_lat_rad, u_lon_rad, "u")?;
-    let has_v = check_opt_pair(v_lat_rad, v_lon_rad, "v")?;
-    let has_f = check_opt_pair(f_lat_rad, f_lon_rad, "f")?;
+    let _ = check_opt_pair(u_lat_rad, u_lon_rad, "u")?;
+    let _ = check_opt_pair(v_lat_rad, v_lon_rad, "v")?;
+    let _ = check_opt_pair(f_lat_rad, f_lon_rad, "f")?;
 
     for (opt, name) in [
         (e1t, "e1t"),
@@ -567,9 +567,9 @@ pub fn infer_cgrid_geometry(
     let par_rows = should_parallelize(npts);
 
     // U points
-    let (u_lat_vec, u_lon_vec, pu) = if has_u {
-        let ula = u_lat_rad.unwrap().to_vec();
-        let ulo = u_lon_rad.unwrap().to_vec();
+    let (u_lat_vec, u_lon_vec, pu) = if let (Some(ula_s), Some(ulo_s)) = (u_lat_rad, u_lon_rad) {
+        let ula = ula_s.to_vec();
+        let ulo = ulo_s.to_vec();
         let pu = points_to_unit_xyz_par(&ula, &ulo);
         (ula, ulo, pu)
     } else {
@@ -614,9 +614,9 @@ pub fn infer_cgrid_geometry(
     };
 
     // V points
-    let (v_lat_vec, v_lon_vec, pv) = if has_v {
-        let vla = v_lat_rad.unwrap().to_vec();
-        let vlo = v_lon_rad.unwrap().to_vec();
+    let (v_lat_vec, v_lon_vec, pv) = if let (Some(vla_s), Some(vlo_s)) = (v_lat_rad, v_lon_rad) {
+        let vla = vla_s.to_vec();
+        let vlo = vlo_s.to_vec();
         let pv = points_to_unit_xyz_par(&vla, &vlo);
         (vla, vlo, pv)
     } else {
@@ -670,9 +670,9 @@ pub fn infer_cgrid_geometry(
     };
 
     // F points
-    let (f_lat_vec, f_lon_vec, pf) = if has_f {
-        let fla = f_lat_rad.unwrap().to_vec();
-        let flo = f_lon_rad.unwrap().to_vec();
+    let (f_lat_vec, f_lon_vec, pf) = if let (Some(fla_s), Some(flo_s)) = (f_lat_rad, f_lon_rad) {
+        let fla = fla_s.to_vec();
+        let flo = flo_s.to_vec();
         let pf = points_to_unit_xyz_par(&fla, &flo);
         (fla, flo, pf)
     } else {
@@ -1660,10 +1660,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
         let j = global_row % ny;
         let f_off = f * npts;
         let row_off = j * nx;
-        let use_3d_solve = rotate_to_geographic && bases.is_some();
-
-        if use_3d_solve {
-            let b = bases.expect("bases checked");
+        if let (true, Some(b)) = (rotate_to_geographic, bases) {
             for i in 0..nx {
                 let g = row_off + i;
                 if !grid.tmask[g] {
@@ -2155,8 +2152,16 @@ pub fn agrid_to_cgrid<T: ZeroAllocFloat>(
         return Ok((Vec::new(), Vec::new()));
     }
     let bases = build_cgrid_face_vectors(grid, !geographic)?;
+    let basis_rows: &[[f64; 6]] = if geographic {
+        &bases.t_geo_e
+    } else {
+        bases
+            .t_basis
+            .as_deref()
+            .ok_or_else(|| FullposError::InvalidArgument("missing C-grid T-basis".into()))?
+    };
     Ok(agrid_to_cgrid_with_bases(
-        u_t, v_t, n_outer, grid, geographic, weighting, dry_value, &bases,
+        u_t, v_t, n_outer, grid, weighting, dry_value, &bases, basis_rows,
     ))
 }
 
@@ -2166,10 +2171,10 @@ fn agrid_to_cgrid_with_bases<T: ZeroAllocFloat>(
     v_t: &[T],
     n_outer: usize,
     grid: &CGridView<'_>,
-    geographic: bool,
     weighting: StaggerWeighting,
     dry_value: f64,
     bases: &CGridFaceBases,
+    basis_rows: &[[f64; 6]],
 ) -> (Vec<T>, Vec<T>) {
     let ny = grid.ny;
     let nx = grid.nx;
@@ -2181,14 +2186,6 @@ fn agrid_to_cgrid_with_bases<T: ZeroAllocFloat>(
     let north_fold = grid.north_fold;
     let nan = T::from_f64(f64::NAN);
     let dry_t = T::from_f64(dry_value);
-    let basis_rows: &[[f64; 6]] = if geographic {
-        &bases.t_geo_e
-    } else {
-        bases
-            .t_basis
-            .as_deref()
-            .expect("t_basis populated when geographic == false")
-    };
 
     let eval_row = |global_row: usize, du: &mut [T], dv: &mut [T]| {
         let f = global_row / ny;
@@ -3487,24 +3484,32 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
         let d1 = d0 + nf * n_tgt;
 
         // Step 3: Target A-grid masking OR Target C-grid (U, V) face projection
-        match tgt {
-            CGridTarget::CGrid {
-                grid: tgrid,
-                weighting: t_wt,
-                dry_value,
-            } => {
+        match (tgt, tgt_bases.as_ref()) {
+            (
+                CGridTarget::CGrid {
+                    grid: tgrid,
+                    weighting: t_wt,
+                    dry_value,
+                },
+                Some(tb),
+            ) => {
                 let (uc_tgt, vc_tgt) = agrid_to_cgrid_with_bases(
                     &ut_tgt,
                     &vt_tgt,
                     nf,
                     tgrid,
-                    true,
                     *t_wt,
                     *dry_value,
-                    tgt_bases.as_ref().expect("tgt_bases built"),
+                    tb,
+                    &tb.t_geo_e,
                 );
                 u_out[d0..d1].copy_from_slice(&uc_tgt);
                 v_out[d0..d1].copy_from_slice(&vc_tgt);
+            }
+            (CGridTarget::CGrid { .. }, None) => {
+                return Err(FullposError::InvalidArgument(
+                    "missing target C-grid face bases".into(),
+                ));
             }
             _ => {
                 u_out[d0..d1].copy_from_slice(&ut_tgt);

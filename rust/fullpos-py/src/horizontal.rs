@@ -4525,6 +4525,10 @@ enum IndexSliceRef<'a> {
 }
 
 impl<'py> BorrowedIndexSlice<'py> {
+    #[expect(
+        clippy::expect_used,
+        reason = "ZeroCopy variants are only constructed after verifying C-contiguity and arr.as_slice().is_ok()"
+    )]
     fn as_ref(&self) -> IndexSliceRef<'_> {
         match self {
             Self::ZeroCopyU32(arr) => IndexSliceRef::U32(

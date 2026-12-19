@@ -357,9 +357,7 @@ pub fn resolve_custom_thermo(constants: Option<&ThermodynamicConstants>) -> Resu
 /// Return the [`CustomThermo`] corresponding to CY49R1 `YOMCST` defaults.
 #[inline]
 pub fn default_custom_thermo() -> CustomThermo {
-    ThermodynamicConstants::default()
-        .into_custom()
-        .expect("default ThermodynamicConstants must be valid")
+    CustomThermo::new(ThermodynamicConstants::default())
 }
 
 /// Zero-overhead abstraction over compile-time `YOMCST` defaults vs runtime overrides.

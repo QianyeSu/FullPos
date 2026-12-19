@@ -285,6 +285,8 @@ pub fn diagnose_surface_kinematic_fluxes_batch_with_constants<T: FullposFloat>(
                 uc,
                 vc,
             );
+            // SAFETY: `kmfl`, `khfl`, and `kqfl` each have length `n`, and `i in start..end`
+            // belongs exclusively to this worker's disjoint tile of `0..n`.
             unsafe {
                 p_km.write(i, T::from_f64(out.kmfl));
                 p_kh.write(i, T::from_f64(out.khfl));
@@ -653,6 +655,8 @@ pub fn diagnose_skin_conductivity_batch_with_constants<T: FullposFloat>(
                 &mut out_col,
             );
             for (jt, &val) in out_col.iter().enumerate().take(ntiles) {
+                // SAFETY: `out` has length `ntiles * ncol`; `jt < ntiles` and `j in start..end`
+                // belongs exclusively to this worker's disjoint column tile of `0..ncol`.
                 unsafe {
                     p_out.write(jt * ncol + j, T::from_f64(val));
                 }
@@ -1100,6 +1104,8 @@ pub fn diagnose_surface_energy_balance_batch_with_constants<T: FullposFloat>(
                 &mut o_str,
                 &mut o_g0,
             );
+            // SAFETY: 2D outputs (`p_sl`, `p_ql`) have length `ncol`, tiled outputs have length
+            // `ntiles * ncol` (`jt < ntiles`), and `j in start..end` is exclusive to this tile.
             unsafe {
                 p_sl.write(j, T::from_f64(psl));
                 p_ql.write(j, T::from_f64(pql));

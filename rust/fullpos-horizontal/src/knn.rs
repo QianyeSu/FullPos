@@ -175,7 +175,7 @@ fn eval_uniform_row_missing_cold<T: FullposFloat>(
     eval_uniform_row_checked(src, None, row_cols, missing_mode, nan)
 }
 
-/// Uniform-weight row helper checking missing/non-finite entries under [`MissingValueMode`].
+// Uniform-weight row helper checking missing/non-finite entries under `MissingValueMode`.
 
 /// Authentic ECMWF `MIR 1.30.2` KNN neighbor picker (`src/mir/method/knn/pick/*`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -675,11 +675,11 @@ fn compute_row_weights(
         return;
     }
 
-    match weighting {
-        DistanceWeighting::NearestNeighbour => {
+    match (weighting, lsm) {
+        (DistanceWeighting::NearestNeighbour, _) => {
             out.push((closest[0].0, 1.0));
         }
-        DistanceWeighting::InverseDistance => {
+        (DistanceWeighting::InverseDistance, _) => {
             let mut sum = 0.0_f64;
             for &(idx, d2) in closest {
                 if approx_eq_d2(d2, 0.0) {
@@ -696,7 +696,7 @@ fn compute_row_weights(
                 *w *= inv;
             }
         }
-        DistanceWeighting::InverseDistanceSquared => {
+        (DistanceWeighting::InverseDistanceSquared, _) => {
             // Exact MIR `InverseDistanceWeightingSquared.cc`: `w = 1 / (1 + d_m^2)`
             let mut sum = 0.0_f64;
             for &(idx, d2_unit) in closest {
@@ -710,7 +710,7 @@ fn compute_row_weights(
                 *w *= inv;
             }
         }
-        DistanceWeighting::Shepard { power } => {
+        (DistanceWeighting::Shepard { power }, _) => {
             if power == 0.0 {
                 let w = 1.0 / (closest.len() as f64);
                 for &(idx, _) in closest {
@@ -764,7 +764,7 @@ fn compute_row_weights(
                 }
             }
         }
-        DistanceWeighting::Gaussian { sigma_m } => {
+        (DistanceWeighting::Gaussian { sigma_m }, _) => {
             let exp_factor = -1.0 / (2.0 * sigma_m * sigma_m);
             let mut sum = 0.0_f64;
             for &(idx, d2_unit) in closest {
@@ -798,7 +798,7 @@ fn compute_row_weights(
                 }
             }
         }
-        DistanceWeighting::Cressman { radius_m, power } => {
+        (DistanceWeighting::Cressman { radius_m, power }, _) => {
             let r2 = radius_m * radius_m;
             let mut sum = 0.0_f64;
             for &(idx, d2_unit) in closest {
@@ -827,7 +827,7 @@ fn compute_row_weights(
                 out.clear();
             }
         }
-        DistanceWeighting::ClimateFilter { radius_m, delta_m } => {
+        (DistanceWeighting::ClimateFilter { radius_m, delta_m }, _) => {
             let half_delta = 0.5 * radius_m;
             let lo_edge = half_delta - delta_m;
             let hi_edge = half_delta + delta_m;
@@ -856,17 +856,19 @@ fn compute_row_weights(
                 out.clear();
             }
         }
-        DistanceWeighting::NoWeighting => {
+        (DistanceWeighting::NoWeighting, _) => {
             let w = 1.0 / (closest.len() as f64);
             for &(idx, _) in closest {
                 out.push((idx, w));
             }
         }
-        DistanceWeighting::PseudoLaplace => {
+        (DistanceWeighting::PseudoLaplace, _) => {
             compute_pseudo_laplace_weights(tree, q, closest, pl_deltas, out);
         }
-        DistanceWeighting::NearestLsm => {
-            let lsm_cfg = lsm.expect("NearestLsm validated");
+        (DistanceWeighting::NearestLsm, lsm_opt) => {
+            let Some(lsm_cfg) = lsm_opt else {
+                unreachable!("NearestLsm requires validated LsmWeightConfig");
+            };
             let om = lsm_cfg.tgt_lsm[tgt_idx];
             let mut chosen = closest[0].0;
             for &(idx, _) in closest {
@@ -878,8 +880,10 @@ fn compute_row_weights(
             out.push((chosen, 1.0));
             return;
         }
-        DistanceWeighting::NearestLsmLowestIndex => {
-            let lsm_cfg = lsm.expect("NearestLsmLowestIndex validated");
+        (DistanceWeighting::NearestLsmLowestIndex, lsm_opt) => {
+            let Some(lsm_cfg) = lsm_opt else {
+                unreachable!("NearestLsmLowestIndex requires validated LsmWeightConfig");
+            };
             let om = lsm_cfg.tgt_lsm[tgt_idx];
             let mut best_same = false;
             let mut best_d2 = f64::INFINITY;
@@ -1376,11 +1380,12 @@ impl KnnPlan {
             }
             let mut row_ptr = Vec::with_capacity(n_tgt + 1);
             let mut col_idx = Vec::with_capacity(total_nnz);
-            row_ptr.push(0_u32);
+            let mut offset = 0_u32;
+            row_ptr.push(offset);
             for mut s in slabs {
                 for len in s.row_lens {
-                    let next = *row_ptr.last().unwrap() + len;
-                    row_ptr.push(next);
+                    offset += len;
+                    row_ptr.push(offset);
                 }
                 col_idx.append(&mut s.col_idx);
             }
@@ -1504,11 +1509,12 @@ impl KnnPlan {
             }
             let mut row_ptr = Vec::with_capacity(n_tgt + 1);
             let mut col_idx = Vec::with_capacity(total_nnz);
-            row_ptr.push(0_u32);
+            let mut offset = 0_u32;
+            row_ptr.push(offset);
             for mut s in slabs {
                 for len in s.row_lens {
-                    let next = *row_ptr.last().unwrap() + len;
-                    row_ptr.push(next);
+                    offset += len;
+                    row_ptr.push(offset);
                 }
                 col_idx.append(&mut s.col_idx);
             }
@@ -1521,11 +1527,12 @@ impl KnnPlan {
         let mut row_ptr = Vec::with_capacity(n_tgt + 1);
         let mut col_idx = Vec::with_capacity(total_nnz);
         let mut weights = Vec::with_capacity(total_nnz);
-        row_ptr.push(0_u32);
+        let mut offset = 0_u32;
+        row_ptr.push(offset);
         for mut s in slabs {
             for len in s.row_lens {
-                let next = *row_ptr.last().unwrap() + len;
-                row_ptr.push(next);
+                offset += len;
+                row_ptr.push(offset);
             }
             col_idx.append(&mut s.col_idx);
             weights.append(&mut s.weights);

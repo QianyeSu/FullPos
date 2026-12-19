@@ -43,6 +43,22 @@ fn next_opt_chunk<'a, T>(it: &mut Option<std::slice::ChunksMut<'a, T>>) -> &'a m
 }
 
 #[inline]
+fn next_row_chunks<'a, T>(
+    rows: &mut Option<std::slice::ChunksExactMut<'a, T>>,
+    tile_chunk_size: usize,
+) -> Option<std::slice::ChunksMut<'a, T>> {
+    rows.as_mut()
+        .and_then(|r| r.next().map(|row| row.chunks_mut(tile_chunk_size)))
+}
+
+#[derive(Clone, Copy)]
+enum SrcHalfPressure<'a> {
+    NotNeeded,
+    Chunked1d(&'a [f64]),
+    ChunkedNd(FloatSlice<'a>),
+}
+
+#[inline]
 fn dispatch_tiles<T: Send>(tiles: Vec<T>, use_par: bool, f: impl Fn(T) + Sync + Send) {
     if use_par {
         tiles.into_par_iter().for_each(f);
@@ -534,12 +550,23 @@ impl StreamingConservativeRemapAccumulator {
         let tile_w = stream_tile_cols().max(1);
         let use_par = should_parallelize(self.ncol * chunk_levels);
         let mut p_1d_scratch = RowBuf::new();
-        let p_1d_buf: &[f64] = if !is_hybrid && self.src_p_half_1d.is_empty() && p_is_1d {
-            src_p_half_chunk
-                .unwrap()
-                .read_slice_f64(0, chunk_levels + 1, &mut p_1d_scratch)
+        let src_half_p = if !is_hybrid && self.src_p_half_1d.is_empty() {
+            let chunk = src_p_half_chunk.ok_or_else(|| {
+                FullposError::InvalidArgument(
+                    "src_p_half_chunk is required for chunked pressure remapping".to_string(),
+                )
+            })?;
+            if p_is_1d {
+                SrcHalfPressure::Chunked1d(chunk.read_slice_f64(
+                    0,
+                    chunk_levels + 1,
+                    &mut p_1d_scratch,
+                ))
+            } else {
+                SrcHalfPressure::ChunkedNd(chunk)
+            }
         } else {
-            &[]
+            SrcHalfPressure::NotNeeded
         };
         let ctx = RemapCtx {
             nout: self.nout,
@@ -548,7 +575,6 @@ impl StreamingConservativeRemapAccumulator {
             pos_def: self.config.positive_definite,
             is_hybrid,
             has_src_1d: !self.src_p_half_1d.is_empty(),
-            p_is_1d,
             tgt_is_1d: self.tgt_is_1d,
             tgt_is_hybrid: !self.tgt_ak.is_empty(),
             tgt_hybrid_rev: self.tgt_hybrid_rev,
@@ -599,8 +625,7 @@ impl StreamingConservativeRemapAccumulator {
                     k_start,
                     chunk_levels,
                     q_chunk,
-                    src_p_half_chunk,
-                    p_1d_buf,
+                    src_half_p,
                     &ctx,
                 );
             } else {
@@ -612,8 +637,7 @@ impl StreamingConservativeRemapAccumulator {
                     chunk_levels,
                     n_inner,
                     q_chunk,
-                    src_p_half_chunk,
-                    p_1d_buf,
+                    src_half_p,
                     &ctx,
                 );
             }
@@ -898,14 +922,12 @@ fn process_remap_tile_1d(
     k_start: usize,
     chunk_levels: usize,
     q_chunk: FloatSlice<'_>,
-    src_p_half_chunk: Option<FloatSlice<'_>>,
-    p_1d_buf: &[f64],
+    src_half_p: SrcHalfPressure<'_>,
     ctx: &RemapCtx<'_>,
 ) {
     let tile_cols = tile.src_desc.len();
     let mut q_buf = RowBuf::new();
     let mut p_buf = RowBuf::new();
-    let need_p_col = !ctx.is_hybrid && !ctx.has_src_1d && !ctx.p_is_1d;
     let mut t_lo_buf = if ctx.tgt_is_hybrid {
         vec![0.0_f64; ctx.nout]
     } else {
@@ -937,14 +959,11 @@ fn process_remap_tile_1d(
             )
         };
         let q_col = q_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut q_buf);
-        let p_col: &[f64] = if need_p_col {
-            src_p_half_chunk.unwrap().read_slice_f64(
-                j * (chunk_levels + 1),
-                chunk_levels + 1,
-                &mut p_buf,
-            )
-        } else {
-            &[]
+        let p_col: &[f64] = match src_half_p {
+            SrcHalfPressure::ChunkedNd(chunk) => {
+                chunk.read_slice_f64(j * (chunk_levels + 1), chunk_levels + 1, &mut p_buf)
+            }
+            SrcHalfPressure::Chunked1d(_) | SrcHalfPressure::NotNeeded => &[],
         };
         let ps_j = if ctx.is_hybrid { ctx.ps[j] } else { 0.0 };
         for lk in 0..chunk_levels {
@@ -957,10 +976,12 @@ fn process_remap_tile_1d(
                 )
             } else if ctx.has_src_1d {
                 (ctx.src_p_half_1d[k_glob], ctx.src_p_half_1d[k_glob + 1])
-            } else if ctx.p_is_1d {
-                (p_1d_buf[lk], p_1d_buf[lk + 1])
             } else {
-                (p_col[lk], p_col[lk + 1])
+                match src_half_p {
+                    SrcHalfPressure::Chunked1d(buf) => (buf[lk], buf[lk + 1]),
+                    SrcHalfPressure::ChunkedNd(_) => (p_col[lk], p_col[lk + 1]),
+                    SrcHalfPressure::NotNeeded => (0.0, 0.0),
+                }
             };
             let (a, b, desc) = order_src_cell(p0, p1, tile.src_desc[lj]);
             tile.src_desc[lj] = desc;
@@ -979,8 +1000,7 @@ fn process_remap_tile_strided(
     chunk_levels: usize,
     n_inner: usize,
     q_chunk: FloatSlice<'_>,
-    src_p_half_chunk: Option<FloatSlice<'_>>,
-    p_1d_buf: &[f64],
+    src_half_p: SrcHalfPressure<'_>,
     ctx: &RemapCtx<'_>,
 ) {
     let tile_cols = tile.src_desc.len();
@@ -991,7 +1011,6 @@ fn process_remap_tile_strided(
         &[]
     };
     let mut q_buf = RowBuf::new();
-    let need_p_rows = !ctx.is_hybrid && !ctx.has_src_1d && !ctx.p_is_1d;
     let mut p0_buf = RowBuf::new();
     let mut p1_buf = RowBuf::new();
     let mut t_lo_tile = if ctx.tgt_is_hybrid {
@@ -1029,21 +1048,26 @@ fn process_remap_tile_strided(
                 ctx.src_p_half_1d[k_glob + 1],
                 tile.src_desc[0],
             )
-        } else if !ctx.is_hybrid && !ctx.has_src_1d && ctx.p_is_1d {
-            order_src_cell(p_1d_buf[lk], p_1d_buf[lk + 1], tile.src_desc[0])
+        } else if !ctx.is_hybrid && !ctx.has_src_1d {
+            match src_half_p {
+                SrcHalfPressure::Chunked1d(p_1d_buf) => {
+                    order_src_cell(p_1d_buf[lk], p_1d_buf[lk + 1], tile.src_desc[0])
+                }
+                SrcHalfPressure::ChunkedNd(_) | SrcHalfPressure::NotNeeded => (0.0, 0.0, 0),
+            }
         } else {
             (0.0, 0.0, 0)
         };
-        let (p0_row, p1_row): (&[f64], &[f64]) = if need_p_rows {
-            let p_s = src_p_half_chunk.unwrap();
-            let p0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
-            let p1_off = p0_off + n_inner;
-            (
-                p_s.read_slice_f64(p0_off, tile_cols, &mut p0_buf),
-                p_s.read_slice_f64(p1_off, tile_cols, &mut p1_buf),
-            )
-        } else {
-            (&[], &[])
+        let (p0_row, p1_row): (&[f64], &[f64]) = match src_half_p {
+            SrcHalfPressure::ChunkedNd(p_s) if !ctx.is_hybrid && !ctx.has_src_1d => {
+                let p0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
+                let p1_off = p0_off + n_inner;
+                (
+                    p_s.read_slice_f64(p0_off, tile_cols, &mut p0_buf),
+                    p_s.read_slice_f64(p1_off, tile_cols, &mut p1_buf),
+                )
+            }
+            _ => (&[], &[]),
         };
         let a_k0 = if ctx.is_hybrid {
             ctx.src_ak[k_glob]
@@ -1084,7 +1108,7 @@ fn process_remap_tile_strided(
             let (a, b, desc) = if ctx.is_hybrid {
                 let ps_j = ps_tile[lj];
                 order_src_cell(a_k0 + b_k0 * ps_j, a_k1 + b_k1 * ps_j, tile.src_desc[lj])
-            } else if need_p_rows {
+            } else if matches!(src_half_p, SrcHalfPressure::ChunkedNd(_)) && !ctx.has_src_1d {
                 order_src_cell(p0_row[lj], p1_row[lj], tile.src_desc[lj])
             } else {
                 (a_1d, b_1d, desc_1d)
@@ -1102,7 +1126,6 @@ struct RemapCtx<'a> {
     pos_def: bool,
     is_hybrid: bool,
     has_src_1d: bool,
-    p_is_1d: bool,
     tgt_is_1d: bool,
     tgt_is_hybrid: bool,
     tgt_hybrid_rev: bool,
@@ -1153,6 +1176,9 @@ fn collect_remap_tiles<'a>(
     n_inner: usize,
     tile_w: usize,
 ) -> Vec<(usize, usize, RemapTile<'a>)> {
+    if n_outer == 0 || n_inner == 0 {
+        return Vec::new();
+    }
     let tiles_per_row = n_inner.div_ceil(tile_w);
     let mut out = Vec::with_capacity(n_outer * tiles_per_row);
     let mut r_sd = src_desc.chunks_exact_mut(n_inner);
@@ -1169,20 +1195,52 @@ fn collect_remap_tiles<'a>(
     let mut r_num = num.chunks_exact_mut(n_inner * nout);
     let mut r_den = den.chunks_exact_mut(n_inner * nout);
 
-    for o in 0..n_outer {
-        let mut it_sd = r_sd.next().unwrap().chunks_mut(tile_w);
-        let mut it_at = r_at.next().unwrap().chunks_mut(tile_w);
-        let mut it_ab = r_ab.next().unwrap().chunks_mut(tile_w);
-        let mut it_pt = r_pt.next().unwrap().chunks_mut(tile_w);
-        let mut it_qt = r_qt.next().unwrap().chunks_mut(tile_w);
-        let mut it_pb = r_pb.next().unwrap().chunks_mut(tile_w);
-        let mut it_qb = r_qb.next().unwrap().chunks_mut(tile_w);
-        let mut it_rl = r_rl.next().unwrap().chunks_mut(tile_w);
-        let mut it_rlo = r_rlo.next().unwrap().chunks_mut(tile_w * 5);
-        let mut it_rhi = r_rhi.next().unwrap().chunks_mut(tile_w * 5);
-        let mut it_rq = r_rq.next().unwrap().chunks_mut(tile_w * 5);
-        let mut it_num = r_num.next().unwrap().chunks_mut(tile_w * nout);
-        let mut it_den = r_den.next().unwrap().chunks_mut(tile_w * nout);
+    let mut o = 0usize;
+    while let (
+        Some(row_sd),
+        Some(row_at),
+        Some(row_ab),
+        Some(row_pt),
+        Some(row_qt),
+        Some(row_pb),
+        Some(row_qb),
+        Some(row_rl),
+        Some(row_rlo),
+        Some(row_rhi),
+        Some(row_rq),
+        Some(row_num),
+        Some(row_den),
+    ) = (
+        r_sd.next(),
+        r_at.next(),
+        r_ab.next(),
+        r_pt.next(),
+        r_qt.next(),
+        r_pb.next(),
+        r_qb.next(),
+        r_rl.next(),
+        r_rlo.next(),
+        r_rhi.next(),
+        r_rq.next(),
+        r_num.next(),
+        r_den.next(),
+    ) {
+        if o >= n_outer {
+            break;
+        }
+        let mut it_sd = row_sd.chunks_mut(tile_w);
+        let mut it_at = row_at.chunks_mut(tile_w);
+        let mut it_ab = row_ab.chunks_mut(tile_w);
+        let mut it_pt = row_pt.chunks_mut(tile_w);
+        let mut it_qt = row_qt.chunks_mut(tile_w);
+        let mut it_pb = row_pb.chunks_mut(tile_w);
+        let mut it_qb = row_qb.chunks_mut(tile_w);
+        let mut it_rl = row_rl.chunks_mut(tile_w);
+        let mut it_rlo = row_rlo.chunks_mut(tile_w * 5);
+        let mut it_rhi = row_rhi.chunks_mut(tile_w * 5);
+        let mut it_rq = row_rq.chunks_mut(tile_w * 5);
+        let mut it_num = row_num.chunks_mut(tile_w * nout);
+        let mut it_den = row_den.chunks_mut(tile_w * nout);
 
         let mut t_idx = 0usize;
         while let (
@@ -1235,6 +1293,7 @@ fn collect_remap_tiles<'a>(
             ));
             t_idx += 1;
         }
+        o += 1;
     }
     out
 }
@@ -2198,6 +2257,9 @@ fn collect_interp_tiles<'a>(
     n_inner: usize,
     tile_w: usize,
 ) -> Vec<(usize, usize, InterpTile<'a>)> {
+    if n_outer == 0 || n_inner == 0 {
+        return Vec::new();
+    }
     let tiles_per_row = n_inner.div_ceil(tile_w);
     let mut out = Vec::with_capacity(n_outer * tiles_per_row);
     let mut r_o0 = out0.chunks_exact_mut(n_inner * nout);
@@ -2217,29 +2279,42 @@ fn collect_interp_tiles<'a>(
     let mut r_tv11 = (!top_v1_1.is_empty()).then(|| top_v1_1.chunks_exact_mut(n_inner));
     let mut r_tv12 = (!top_v1_2.is_empty()).then(|| top_v1_2.chunks_exact_mut(n_inner));
 
-    for o in 0..n_outer {
-        let mut it_o0 = r_o0.next_chunks_mut(tile_w * nout).unwrap();
+    let mut o = 0usize;
+    while let (
+        Some(mut it_o0),
+        Some(row_ppf),
+        Some(row_tp1),
+        Some(row_tp2),
+        Some(row_pv0),
+        Some(row_tv01),
+        Some(row_tv02),
+    ) = (
+        r_o0.next_chunks_mut(tile_w * nout),
+        r_ppf.next(),
+        r_tp1.next(),
+        r_tp2.next(),
+        r_pv0.next(),
+        r_tv01.next(),
+        r_tv02.next(),
+    ) {
+        if o >= n_outer {
+            break;
+        }
         let mut it_o1 = r_o1.as_mut().and_then(|r| r.next_chunks_mut(tile_w * nout));
-        let mut it_cur = r_cur.as_mut().map(|r| r.next().unwrap().chunks_mut(tile_w));
-        let mut it_ass = r_ass
-            .as_mut()
-            .map(|r| r.next().unwrap().chunks_mut(tile_w * nout));
-        let mut it_phi = r_phi.as_mut().map(|r| r.next().unwrap().chunks_mut(tile_w));
-        let mut it_ppf = r_ppf.next().unwrap().chunks_mut(tile_w);
-        let mut it_tp1 = r_tp1.next().unwrap().chunks_mut(tile_w);
-        let mut it_tp2 = r_tp2.next().unwrap().chunks_mut(tile_w);
-        let mut it_pzf = r_pzf.as_mut().map(|r| r.next().unwrap().chunks_mut(tile_w));
-        let mut it_zh = r_zh.as_mut().map(|r| r.next().unwrap().chunks_mut(tile_w));
-        let mut it_pv0 = r_pv0.next().unwrap().chunks_mut(tile_w);
-        let mut it_tv01 = r_tv01.next().unwrap().chunks_mut(tile_w);
-        let mut it_tv02 = r_tv02.next().unwrap().chunks_mut(tile_w);
-        let mut it_pv1 = r_pv1.as_mut().map(|r| r.next().unwrap().chunks_mut(tile_w));
-        let mut it_tv11 = r_tv11
-            .as_mut()
-            .map(|r| r.next().unwrap().chunks_mut(tile_w));
-        let mut it_tv12 = r_tv12
-            .as_mut()
-            .map(|r| r.next().unwrap().chunks_mut(tile_w));
+        let mut it_cur = next_row_chunks(&mut r_cur, tile_w);
+        let mut it_ass = next_row_chunks(&mut r_ass, tile_w * nout);
+        let mut it_phi = next_row_chunks(&mut r_phi, tile_w);
+        let mut it_ppf = row_ppf.chunks_mut(tile_w);
+        let mut it_tp1 = row_tp1.chunks_mut(tile_w);
+        let mut it_tp2 = row_tp2.chunks_mut(tile_w);
+        let mut it_pzf = next_row_chunks(&mut r_pzf, tile_w);
+        let mut it_zh = next_row_chunks(&mut r_zh, tile_w);
+        let mut it_pv0 = row_pv0.chunks_mut(tile_w);
+        let mut it_tv01 = row_tv01.chunks_mut(tile_w);
+        let mut it_tv02 = row_tv02.chunks_mut(tile_w);
+        let mut it_pv1 = next_row_chunks(&mut r_pv1, tile_w);
+        let mut it_tv11 = next_row_chunks(&mut r_tv11, tile_w);
+        let mut it_tv12 = next_row_chunks(&mut r_tv12, tile_w);
 
         let mut t_idx = 0usize;
         while let (Some(o0), Some(ppf), Some(tp1), Some(tp2), Some(pv0), Some(tv01), Some(tv02)) = (
@@ -2275,6 +2350,7 @@ fn collect_interp_tiles<'a>(
             ));
             t_idx += 1;
         }
+        o += 1;
     }
     out
 }
@@ -4590,6 +4666,9 @@ fn collect_ocean_tiles<'a>(
     n_inner: usize,
     tile_w: usize,
 ) -> Vec<(usize, usize, OceanTile<'a>)> {
+    if n_outer == 0 || n_inner == 0 {
+        return Vec::new();
+    }
     let tiles_per_row = n_inner.div_ceil(tile_w);
     let mut tiles = Vec::with_capacity(n_outer * tiles_per_row);
     let mut r_num = (!num.is_empty()).then(|| num.chunks_exact_mut(n_inner * nout));
@@ -4611,33 +4690,53 @@ fn collect_ocean_tiles<'a>(
     let mut r_prv = prev_v.chunks_exact_mut(n_inner);
     let mut r_prs = (!prev_s.is_empty()).then(|| prev_s.chunks_exact_mut(n_inner));
 
-    for o in 0..n_outer {
-        let mut it_num = r_num
-            .as_mut()
-            .map(|r| r.next().unwrap().chunks_mut(tile_w * nout));
-        let mut it_den = r_den
-            .as_mut()
-            .map(|r| r.next().unwrap().chunks_mut(tile_w * nout));
-        let mut it_out = r_out.next().unwrap().chunks_mut(tile_w * nout);
-        let mut it_ass = r_ass.next().unwrap().chunks_mut(tile_w * nout);
-        let mut it_sig = r_sig.next().unwrap().chunks_mut(tile_w);
-        let mut it_fc = r_fc.next().unwrap().chunks_mut(tile_w);
-        let mut it_lc = r_lc.next().unwrap().chunks_mut(tile_w);
-        let mut it_fv = r_fv.next().unwrap().chunks_mut(tile_w);
-        let mut it_lv = r_lv.next().unwrap().chunks_mut(tile_w);
-        let mut it_hw = r_hw.next().unwrap().chunks_mut(tile_w);
-        let mut it_ss = r_ss.next().unwrap().chunks_mut(tile_w);
-        let mut it_pz = r_pz
-            .as_mut()
-            .map(|r| r.next().unwrap().chunks_mut(tile_w * 4));
-        let mut it_pv = r_pv
-            .as_mut()
-            .map(|r| r.next().unwrap().chunks_mut(tile_w * 4));
-        let mut it_pl = r_pl.as_mut().map(|r| r.next().unwrap().chunks_mut(tile_w));
-        let mut it_pd = r_pd.as_mut().map(|r| r.next().unwrap().chunks_mut(tile_w));
-        let mut it_prz = r_prz.next().unwrap().chunks_mut(tile_w);
-        let mut it_prv = r_prv.next().unwrap().chunks_mut(tile_w);
-        let mut it_prs = r_prs.as_mut().map(|r| r.next().unwrap().chunks_mut(tile_w));
+    let mut o = 0usize;
+    while let (
+        Some(row_out),
+        Some(row_ass),
+        Some(row_sig),
+        Some(row_fc),
+        Some(row_lc),
+        Some(row_fv),
+        Some(row_lv),
+        Some(row_hw),
+        Some(row_ss),
+        Some(row_prz),
+        Some(row_prv),
+    ) = (
+        r_out.next(),
+        r_ass.next(),
+        r_sig.next(),
+        r_fc.next(),
+        r_lc.next(),
+        r_fv.next(),
+        r_lv.next(),
+        r_hw.next(),
+        r_ss.next(),
+        r_prz.next(),
+        r_prv.next(),
+    ) {
+        if o >= n_outer {
+            break;
+        }
+        let mut it_num = next_row_chunks(&mut r_num, tile_w * nout);
+        let mut it_den = next_row_chunks(&mut r_den, tile_w * nout);
+        let mut it_out = row_out.chunks_mut(tile_w * nout);
+        let mut it_ass = row_ass.chunks_mut(tile_w * nout);
+        let mut it_sig = row_sig.chunks_mut(tile_w);
+        let mut it_fc = row_fc.chunks_mut(tile_w);
+        let mut it_lc = row_lc.chunks_mut(tile_w);
+        let mut it_fv = row_fv.chunks_mut(tile_w);
+        let mut it_lv = row_lv.chunks_mut(tile_w);
+        let mut it_hw = row_hw.chunks_mut(tile_w);
+        let mut it_ss = row_ss.chunks_mut(tile_w);
+        let mut it_pz = next_row_chunks(&mut r_pz, tile_w * 4);
+        let mut it_pv = next_row_chunks(&mut r_pv, tile_w * 4);
+        let mut it_pl = next_row_chunks(&mut r_pl, tile_w);
+        let mut it_pd = next_row_chunks(&mut r_pd, tile_w);
+        let mut it_prz = row_prz.chunks_mut(tile_w);
+        let mut it_prv = row_prv.chunks_mut(tile_w);
+        let mut it_prs = next_row_chunks(&mut r_prs, tile_w);
 
         let mut t_idx = 0usize;
         while let (
@@ -4691,6 +4790,7 @@ fn collect_ocean_tiles<'a>(
             ));
             t_idx += 1;
         }
+        o += 1;
     }
     tiles
 }

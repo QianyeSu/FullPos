@@ -325,6 +325,7 @@ pub fn diagnose_hydrometeor_visibility_batch_with_constants<T: FullposFloat>(
                 &cfg,
                 neg_ln_contrast,
             );
+            // SAFETY: `out` has length `n` and `j in start..end` lies in a disjoint tile of `0..n`.
             unsafe {
                 p_out.write(j, T::from_f64(vis));
             }
@@ -641,6 +642,7 @@ pub fn diagnose_dprecips_xfu_batch_with_constants<T: FullposFloat>(
                 &cfg.severity_order,
                 cfg.hail_code,
             );
+            // SAFETY: `out` has length `ncol` and `j in start..end` lies in a disjoint tile of `0..ncol`.
             unsafe {
                 p_out.write(j, T::from_f64(ptype));
             }

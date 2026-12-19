@@ -7,8 +7,7 @@ use fullpos_horizontal::{
     CsrWeights, OneBasedIndex,
 };
 use numpy::{
-    dtype, Element, IntoPyArray, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray,
-    PyUntypedArrayMethods,
+    dtype, Element, IntoPyArray, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -30,8 +29,7 @@ fn borrow_index_1d<'py>(
     label: &str,
 ) -> PyResult<BorrowedIndex1D<'py>> {
     let Some(checked) = ensure_int_1d_obj(py, obj, label)? else {
-        let empty = Vec::<i64>::new().into_pyarray(py);
-        return Ok(BorrowedIndex1D::I64(Buf1D::Borrowed(empty.readonly())));
+        return Ok(BorrowedIndex1D::I64(Buf1D::Owned(Vec::new())));
     };
     let arr = checked.cast::<PyUntypedArray>()?;
     let dt = arr.dtype();

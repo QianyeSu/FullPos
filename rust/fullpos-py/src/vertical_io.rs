@@ -37,6 +37,10 @@ pub(crate) enum BoundBuf<'py> {
 
 impl BoundBuf<'_> {
     #[inline]
+    #[expect(
+        clippy::expect_used,
+        reason = "Borrowed1/Borrowed2 variants are only constructed after verifying C-contiguity and ro.as_slice().is_ok()"
+    )]
     pub(crate) fn as_spec(&self) -> BoundSpec<'_> {
         match self {
             Self::None => BoundSpec::None,
@@ -55,9 +59,13 @@ impl BoundBuf<'_> {
 }
 
 #[inline]
-fn finish_bound_0d<'py>(arr0: &Bound<'py, PyArray0<f64>>) -> BoundBuf<'py> {
-    let v = *arr0.readonly().as_array().first().unwrap();
-    BoundBuf::Scalar(v)
+fn finish_bound_0d<'py>(arr0: &Bound<'py, PyArray0<f64>>) -> PyResult<BoundBuf<'py>> {
+    let ro = arr0.readonly();
+    let &v = ro
+        .as_array()
+        .first()
+        .ok_or_else(|| PyValueError::new_err("0D scalar array is empty"))?;
+    Ok(BoundBuf::Scalar(v))
 }
 
 #[inline]
@@ -121,7 +129,7 @@ pub(crate) fn extract_bound_arg<'py>(
         return Ok(BoundBuf::Scalar(scalar));
     }
     if let Ok(arr0) = val.cast::<PyArray0<f64>>() {
-        return Ok(finish_bound_0d(arr0));
+        return finish_bound_0d(arr0);
     }
     if let Ok(arr1) = val.cast::<PyArray1<f64>>() {
         return finish_bound_1d(arr1, n_outer, n_inner, name);
@@ -132,7 +140,7 @@ pub(crate) fn extract_bound_arg<'py>(
     let conv = crate::ffi::coerce_contiguous(py, val, "float64", false)?;
     let untyped = conv.cast::<PyUntypedArray>()?;
     match untyped.ndim() {
-        0 => Ok(finish_bound_0d(conv.cast::<PyArray0<f64>>()?)),
+        0 => finish_bound_0d(conv.cast::<PyArray0<f64>>()?),
         1 => finish_bound_1d(conv.cast::<PyArray1<f64>>()?, n_outer, n_inner, name),
         2 => finish_bound_2d(conv.cast::<PyArray2<f64>>()?, is_3d, n_outer, n_inner, name),
         ndim => Err(PyValueError::new_err(format!(
@@ -330,18 +338,26 @@ pub(crate) fn extract_vertical_coord<'py>(
 ) -> PyResult<ExtractedCoord<'py>> {
     let ncol = n_outer * n_inner;
     match kind {
-        CoordKind::Hybrid => Ok(ExtractedCoord::Hybrid {
-            ak: extract_1d::<f64>(py, ak.unwrap(), "ak", "float64")?,
-            bk: extract_1d::<f64>(py, bk.unwrap(), "bk", "float64")?,
-            ps: extract_ps_required(py, ps, ncol)?,
-        }),
+        CoordKind::Hybrid => {
+            let ak_obj =
+                ak.ok_or_else(|| PyValueError::new_err("ak is required for hybrid coordinates"))?;
+            let bk_obj =
+                bk.ok_or_else(|| PyValueError::new_err("bk is required for hybrid coordinates"))?;
+            Ok(ExtractedCoord::Hybrid {
+                ak: extract_1d::<f64>(py, ak_obj, "ak", "float64")?,
+                bk: extract_1d::<f64>(py, bk_obj, "bk", "float64")?,
+                ps: extract_ps_required(py, ps, ncol)?,
+            })
+        }
         CoordKind::HalfPressures | CoordKind::FullPressures => {
             let is_full = matches!(kind, CoordKind::FullPressures);
-            let p_obj = if is_full {
-                p_full.unwrap()
-            } else {
-                p_half.unwrap()
-            };
+            let p_obj = if is_full { p_full } else { p_half }.ok_or_else(|| {
+                PyValueError::new_err(if is_full {
+                    "p_full is required for full-pressure coordinates"
+                } else {
+                    "p_half is required for half-pressure coordinates"
+                })
+            })?;
             let pname = if pressure_name_by_kind {
                 if is_full {
                     "p_full"

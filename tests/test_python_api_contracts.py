@@ -891,3 +891,25 @@ def test_pure_numpy_vertical_keeps_xarray_and_pandas_unloaded() -> None:
         check=True,
     )
     assert "CLEAN" in proc.stdout
+
+
+def test_required_pyo3_args_reject_none_with_value_error() -> None:
+    import fullpos._fullpos_rs as rs
+
+    nlev, ncol = 4, 3
+    a2 = np.ones((nlev, ncol), dtype=np.float64)
+    a1 = np.ones(ncol, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="sigflt must not be None"):
+        rs.physics_diagnose_tofd(a2, a2, a2, None)
+    with pytest.raises(ValueError, match="pglat must not be None"):
+        rs.physics_diagnose_mcica_clouds(a2, a2, a2, a2, a2, a2, None, a1, a2, a2, a2)
+    with pytest.raises(ValueError, match="pglon must not be None"):
+        rs.physics_diagnose_mcica_clouds(a2, a2, a2, a2, a2, a2, a1, None, a2, a2, a2)
+    with pytest.raises(ValueError, match="pglat must not be None"):
+        rs.physics_diagnose_mcica_generator(a2, a2, a2, a2, a2, None, a1, a2, a2, a2)
+    with pytest.raises(ValueError, match="p_sfc must not be None"):
+        rs.StreamingCloudCoverAccumulator(nlev, ncol, None)
+    acc = rs.StreamingCloudBaseLevelsAccumulator(nlev, ncol)
+    with pytest.raises(ValueError, match="cbase_conv_m must not be None"):
+        acc.set_convective_base(None)

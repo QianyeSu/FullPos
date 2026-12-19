@@ -2184,8 +2184,10 @@ impl<'a> FloatSliceIn<'a> {
     pub(crate) fn from_slice<T: ZeroAllocFloat>(slice: &'a [T]) -> Self {
         if let Some(s) = T::as_f32_slice(slice) {
             Self::F32(s)
+        } else if let Some(s) = T::as_f64_slice(slice) {
+            Self::F64(s)
         } else {
-            Self::F64(T::as_f64_slice(slice).expect("ZeroAllocFloat must be f32 or f64"))
+            unreachable!("ZeroAllocFloat must be f32 or f64")
         }
     }
 
@@ -2738,9 +2740,13 @@ pub fn apply_conservative_fct_batch<T: ZeroAllocFloat>(
             2 => plan
                 .plan_2nd
                 .as_ref()
-                .expect("order=2 plan missing")
+                .ok_or_else(|| {
+                    FullposError::InvalidArgument("order=2 FCT plan missing".to_string())
+                })?
                 .apply_batch_with_mode(values, nfields, src_mask, limiter, missing_mode),
-            _ => unreachable!(),
+            _ => Err(FullposError::InvalidArgument(format!(
+                "unsupported conservative FCT order {order}; expected 1 or 2"
+            ))),
         };
     }
     apply_conservative_fct_impl(

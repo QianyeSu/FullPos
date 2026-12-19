@@ -949,13 +949,12 @@ static GLOBAL_HEALPIX_COORD_CACHE: OnceLock<
 fn healpix_pixel_latlon_rad_cached(spec: HealpixGridSpec) -> CachedCoords {
     let cache = GLOBAL_HEALPIX_COORD_CACHE
         .get_or_init(|| BoundedLruCache::new(runtime_config::healpix_coord_cache_size()));
-    cache
-        .get_or_build_with_bytes(
-            spec,
-            || Ok(healpix_pixel_latlon_rad(spec)),
-            |v| crate::plan::vec_bytes(&v.0) + crate::plan::vec_bytes(&v.1),
-        )
-        .expect("healpix_pixel_latlon_rad cannot fail")
+    if let Some(hit) = cache.get_by(|k| k == &spec) {
+        return hit;
+    }
+    let val = Arc::new(healpix_pixel_latlon_rad(spec));
+    let bytes = crate::plan::vec_bytes(&val.0) + crate::plan::vec_bytes(&val.1);
+    cache.insert_or_get_with_bytes(spec, val, bytes, |a, b| a == b)
 }
 
 static GLOBAL_HEALPIX_CACHE: OnceLock<HealpixPlanCache> = OnceLock::new();

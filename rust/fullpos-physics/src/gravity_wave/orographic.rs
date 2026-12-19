@@ -574,6 +574,8 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                     let nan = T::from_f64(f64::NAN);
                     for k in 0..=nlev {
                         let idx = k * ncol + j;
+                        // SAFETY: All six half-level output arrays have length `(nlev + 1) * ncol`;
+                        // `k <= nlev` and `j in start..end` is in a disjoint tile of `0..ncol`.
                         unsafe {
                             p_rho.write(idx, nan);
                             p_ri.write(idx, nan);
@@ -584,8 +586,12 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                         }
                     }
                     for k in 0..nlev {
+                        // SAFETY: `zdep` has length `nlev * ncol`; `k < nlev` and `j in start..end`
+                        // belongs exclusively to this worker's disjoint tile.
                         unsafe { p_zdep.write(k * ncol + j, nan) };
                     }
+                    // SAFETY: All seven 2D output arrays have length `ncol` and `j in start..end`
+                    // belongs exclusively to this worker's disjoint column tile.
                     unsafe {
                         p_ulow.write(j, nan);
                         p_vlow.write(j, nan);
@@ -622,6 +628,8 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                     &mut sc,
                 );
 
+                // SAFETY: 2D arrays have length `ncol`, half-level arrays have length `(nlev + 1) * ncol`,
+                // and `zdep` has length `nlev * ncol`; `j in start..end` is exclusive to this tile.
                 unsafe {
                     p_kkcrith.write(j, s.kkcrith as u32);
                     p_kcrit.write(j, s.kcrit as u32);
@@ -781,6 +789,8 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                 if !finite_ok {
                     let nan = T::from_f64(f64::NAN);
                     for k in 0..=nlev {
+                        // SAFETY: `tau` has length `(nlev + 1) * ncol`; `k <= nlev` and `j in start..end`
+                        // is exclusive to this worker's disjoint column tile.
                         unsafe { p_tau.write(k * ncol + j, nan) };
                     }
                     continue;
@@ -820,6 +830,8 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                 }
 
                 for k in 0..=nlev {
+                    // SAFETY: `tau` has length `(nlev + 1) * ncol`; `k <= nlev` and `j in start..end`
+                    // is exclusive to this worker's disjoint column tile.
                     unsafe { p_tau.write(k * ncol + j, T::from_f64(tau_col[k])) };
                 }
             }
@@ -934,6 +946,8 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                     let nan = T::from_f64(f64::NAN);
                     for k in 0..nlev {
                         let idx = k * ncol + j;
+                        // SAFETY: `soteu`, `sotev`, and `sobeta` have length `nlev * ncol`; `k < nlev`
+                        // and `j in start..end` belongs exclusively to this worker's disjoint tile.
                         unsafe {
                             p_soteu.write(idx, nan);
                             p_sotev.write(idx, nan);
@@ -941,6 +955,8 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                         }
                     }
                     for k in 0..=nlev {
+                        // SAFETY: `tau` has length `(nlev + 1) * ncol`; `k <= nlev` and `j in start..end`
+                        // belongs exclusively to this worker's disjoint tile.
                         unsafe { p_tau.write(k * ncol + j, nan) };
                     }
                     continue;
@@ -970,6 +986,8 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                     &mut sc,
                 );
 
+                // SAFETY: `kkenvh`, `kkcrith`, `kcrit`, and `ldgwd` have length `ncol`, and
+                // `j in start..end` belongs exclusively to this worker's disjoint column tile.
                 unsafe {
                     p_kkenvh.write(j, s.kkenvh as u32);
                     p_kkcrith.write(j, s.kkcrith as u32);
@@ -1010,6 +1028,8 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                 );
 
                 for k in 0..=nlev {
+                    // SAFETY: `tau` has length `(nlev + 1) * ncol`; `k <= nlev` and `j in start..end`
+                    // belongs exclusively to this worker's disjoint column tile.
                     unsafe { p_tau.write(k * ncol + j, T::from_f64(sc.tau[k])) };
                 }
 
@@ -1032,6 +1052,8 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                         let zratio = ((zcs + gamma_sq * zss) / (gamma_sq * zcs + zss)).sqrt();
                         let sobeta =
                             (2.0 - 1.0 / zratio).max(0.0) * zconb * sc.zdep[k] * zzd1 * zabsv;
+                        // SAFETY: `sobeta` has length `nlev * ncol`; `k < nlev` and `j in start..end`
+                        // belongs exclusively to this worker's disjoint tile.
                         unsafe { p_sobeta.write(idx, T::from_f64(sobeta)) };
                     } else {
                         let zdelp = p_h[(k + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
@@ -1051,6 +1073,8 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                             soteu = soteu.abs().min(gtenlim).copysign(soteu);
                             sotev = sotev.abs().min(gtenlim).copysign(sotev);
                         }
+                        // SAFETY: `soteu` and `sotev` have length `nlev * ncol`; `k < nlev` and
+                        // `j in start..end` belongs exclusively to this worker's disjoint tile.
                         unsafe {
                             p_soteu.write(idx, T::from_f64(soteu));
                             p_sotev.write(idx, T::from_f64(sotev));

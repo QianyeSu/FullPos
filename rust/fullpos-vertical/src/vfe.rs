@@ -199,6 +199,8 @@ struct DisjointMutPtr<T>(*mut T);
 // column ranges `[col_off..col_off + tn)` across Rayon tasks; no element is
 // ever aliased or read concurrently.
 unsafe impl<T: Send> Send for DisjointMutPtr<T> {}
+// SAFETY: Each Rayon task writes exclusively to its disjoint `[col_off..col_off + tn)`
+// column slice, so sharing `DisjointMutPtr<T>` across threads introduces no data races.
 unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
 
 #[derive(Clone, Copy)]
@@ -915,6 +917,8 @@ fn verderfe_level_major_tile_inner(
             LmOutPtr::F64(ptr) => {
                 for lj in 0..tn {
                     let v = sc.pout_tile[lj * nh + k];
+                    // SAFETY: `k < nh` and `col_off + lj < ncol`, so `row_start + lj < nh * ncol`
+                    // is within the output slice, and `[col_off..col_off + tn)` is disjoint per task.
                     unsafe {
                         ptr.0.add(row_start + lj).write(v);
                     }
@@ -923,6 +927,8 @@ fn verderfe_level_major_tile_inner(
             LmOutPtr::F32(ptr) => {
                 for lj in 0..tn {
                     let v = sc.pout_tile[lj * nh + k] as f32;
+                    // SAFETY: `k < nh` and `col_off + lj < ncol`, so `row_start + lj < nh * ncol`
+                    // is within the output slice, and `[col_off..col_off + tn)` is disjoint per task.
                     unsafe {
                         ptr.0.add(row_start + lj).write(v);
                     }

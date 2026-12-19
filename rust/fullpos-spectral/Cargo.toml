@@ -13,3 +13,6 @@ realfft.workspace = true
 rustfft.workspace = true
 num-complex.workspace = true
 rayon.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

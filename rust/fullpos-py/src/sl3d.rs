@@ -801,7 +801,7 @@ macro_rules! define_sl3d_interp_fn {
             coords = [$($coord_arg:ident : $coord_ty:ty),+],
             out_ty = $out_ty:ty,
             ret_ty = $ret_ty:ty
-        ) |$py:ident, $in_v:ident, $($c_v:ident),+; $batched:ident, $tgt:ident, $out_v:ident|
+        ) |$py:ident; $batched:ident, $tgt:ident, $out_v:ident|
             $dispatch_body:block
     ) => {
         $(#[$doc])*
@@ -903,8 +903,6 @@ macro_rules! define_sl3d_interp_fn {
                 comad_buf.as_weights(),
                 opts,
             );
-            let $in_v = $in_arg;
-            $(let $c_v = $coord_arg;)+
             let $out_v = out;
             $dispatch_body
         }
@@ -918,7 +916,7 @@ define_sl3d_interp_fn! {
         coords = [levels: &Bound<'_, PyAny>],
         out_ty = Option<&Bound<'py, PyAny>>,
         ret_ty = Bound<'py, PyAny>
-    ) |py, data, levels; batched, tgt, out| {
+    ) |py; batched, tgt, out| {
         let levels_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
         dispatch_f32_f64!(
             is_f32_ndarray(py, data),
@@ -944,7 +942,10 @@ fn many_outs_to_py<'py, T: FfiFloat>(
     for _ in 0..n_fields {
         let mut flat = Vec::with_capacity(nbatch * n_pts);
         for _ in 0..nbatch {
-            flat.extend_from_slice(&iter.next().expect("matching field slice count"));
+            let slice = iter.next().ok_or_else(|| {
+                value_err("sl3d output slice count does not match n_fields * nbatch".to_string())
+            })?;
+            flat.extend_from_slice(&slice);
         }
         result.push(into_c_pyarray2(py, flat, nbatch, n_pts)?);
     }
@@ -1083,7 +1084,7 @@ define_sl3d_interp_fn! {
         coords = [levels: &Bound<'_, PyAny>],
         out_ty = Option<Vec<Bound<'py, PyAny>>>,
         ret_ty = Vec<Bound<'py, PyAny>>
-    ) |py, fields, levels; batched, tgt, out| {
+    ) |py; batched, tgt, out| {
         if fields.is_empty() {
             return handle_empty_many_outs(out);
         }
@@ -1177,7 +1178,7 @@ define_sl3d_interp_fn! {
         coords = [ak: &Bound<'_, PyAny>, bk: &Bound<'_, PyAny>, sp: &Bound<'py, PyAny>],
         out_ty = Option<Vec<Bound<'py, PyAny>>>,
         ret_ty = Vec<Bound<'py, PyAny>>
-    ) |py, fields, ak, bk, sp; batched, tgt, out| {
+    ) |py; batched, tgt, out| {
         if fields.is_empty() {
             return handle_empty_many_outs(out);
         }
@@ -1282,7 +1283,7 @@ define_sl3d_interp_fn! {
         coords = [ak: &Bound<'_, PyAny>, bk: &Bound<'_, PyAny>, sp: &Bound<'py, PyAny>],
         out_ty = Option<&Bound<'py, PyAny>>,
         ret_ty = Bound<'py, PyAny>
-    ) |py, data, ak, bk, sp; batched, tgt, out| {
+    ) |py; batched, tgt, out| {
         let ak_b = borrow_1d::<f64>(py, ak, "ak", "float64")?;
         let bk_b = borrow_1d::<f64>(py, bk, "bk", "float64")?;
         dispatch_f32_f64!(

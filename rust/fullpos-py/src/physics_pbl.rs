@@ -32,8 +32,8 @@ use crate::ffi::{
 use crate::{detach_scoped, error_to_py};
 
 use super::{
-    all_f32, borrow_opt_typed, borrow_req_typed, box_dict, extract_moist_constants, opt_slices_of,
-    slices_of,
+    all_f32, borrow_opt_typed, borrow_req_one, borrow_req_typed, box_dict, extract_moist_constants,
+    opt_slices_of, slices_of,
 };
 
 /// Immutable, validated OpenIFS CY49R1 PBL, EIS, TOFD, ducting, and turbulence EDR constants.
@@ -718,16 +718,10 @@ impl_pbl_streaming_methods!(
                 )
                 .map_err(error_to_py)?;
                 if let (Some(kh), Some(kq)) = (kh_opt, kq_opt) {
-                    let b = borrow_opt_typed::<f32>(
-                        py,
-                        &[("khfl", Some(kh)), ("kqfl", Some(kq))],
-                        &[ncol_u],
-                    )?;
-                    acc.set_surface_fluxes(
-                        b[0].as_ref().expect("some").as_slice(),
-                        b[1].as_ref().expect("some").as_slice(),
-                    )
-                    .map_err(error_to_py)?;
+                    let kh_b = borrow_req_one::<f32>(py, "khfl", kh, &[ncol_u])?;
+                    let kq_b = borrow_req_one::<f32>(py, "kqfl", kq, &[ncol_u])?;
+                    acc.set_surface_fluxes(kh_b.as_slice(), kq_b.as_slice())
+                        .map_err(error_to_py)?;
                 }
                 DualAcc::F32(acc)
             } else {
@@ -739,16 +733,10 @@ impl_pbl_streaming_methods!(
                 )
                 .map_err(error_to_py)?;
                 if let (Some(kh), Some(kq)) = (kh_opt, kq_opt) {
-                    let b = borrow_opt_typed::<f64>(
-                        py,
-                        &[("khfl", Some(kh)), ("kqfl", Some(kq))],
-                        &[ncol_u],
-                    )?;
-                    acc.set_surface_fluxes(
-                        b[0].as_ref().expect("some").as_slice(),
-                        b[1].as_ref().expect("some").as_slice(),
-                    )
-                    .map_err(error_to_py)?;
+                    let kh_b = borrow_req_one::<f64>(py, "khfl", kh, &[ncol_u])?;
+                    let kq_b = borrow_req_one::<f64>(py, "kqfl", kq, &[ncol_u])?;
+                    acc.set_surface_fluxes(kh_b.as_slice(), kq_b.as_slice())
+                        .map_err(error_to_py)?;
                 }
                 DualAcc::F64(acc)
             };
@@ -855,9 +843,8 @@ impl_pbl_streaming_methods!(
                 )
                 .map_err(error_to_py)?;
                 if let Some(lv) = lcl_opt {
-                    let b = borrow_opt_typed::<f32>(py, &[("lcl", Some(lv))], &[ncol_u])?;
-                    acc.set_lcl(b[0].as_ref().expect("some").as_slice())
-                        .map_err(error_to_py)?;
+                    let b = borrow_req_one::<f32>(py, "lcl", lv, &[ncol_u])?;
+                    acc.set_lcl(b.as_slice()).map_err(error_to_py)?;
                 }
                 DualAcc::F32(acc)
             } else {
@@ -872,9 +859,8 @@ impl_pbl_streaming_methods!(
                 )
                 .map_err(error_to_py)?;
                 if let Some(lv) = lcl_opt {
-                    let b = borrow_opt_typed::<f64>(py, &[("lcl", Some(lv))], &[ncol_u])?;
-                    acc.set_lcl(b[0].as_ref().expect("some").as_slice())
-                        .map_err(error_to_py)?;
+                    let b = borrow_req_one::<f64>(py, "lcl", lv, &[ncol_u])?;
+                    acc.set_lcl(b.as_slice()).map_err(error_to_py)?;
                 }
                 DualAcc::F64(acc)
             };
@@ -1402,9 +1388,9 @@ fn run_tofd_typed<'py, T: FfiFloat>(
     pc: Option<RustPblConstants>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (nlev, ncol, bufs) = borrow_col_2d_req::<T>(py, &[("u", u), ("v", v), ("geom", geom)])?;
-    let sig_buf = borrow_opt_typed::<T>(py, &[("sigflt", Some(sigflt))], &[ncol])?;
+    let sig_buf = borrow_req_one::<T>(py, "sigflt", sigflt, &[ncol])?;
     let s = slices_of(&bufs);
-    let sig_s = sig_buf[0].as_ref().expect("some").as_slice();
+    let sig_s = sig_buf.as_slice();
     let out = detach_scoped(py, || {
         diagnose_tofd_batch_with_constants(
             s[0],
@@ -1560,29 +1546,28 @@ fn physics_diagnose_turbulence_edr<'py>(
     pbl_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let k_top_u = parse_opt_index_val(k_top, "k_top")?.unwrap_or(0);
-    let gwd_present = [
-        k_type.filter(|v| !v.is_none()).is_some(),
-        k_launch.filter(|v| !v.is_none()).is_some(),
-        k_heat_top.filter(|v| !v.is_none()).is_some(),
-        k_heat_bot.filter(|v| !v.is_none()).is_some(),
-        tend_t.filter(|v| !v.is_none()).is_some(),
-        paph.filter(|v| !v.is_none()).is_some(),
-    ];
-    let gwd_args = if gwd_present.iter().all(|&b| !b) {
-        None
-    } else if gwd_present.iter().all(|&b| b) {
-        Some(GwdArgs {
-            k_type: k_type.expect("checked"),
-            k_launch: parse_nonneg_index_val(k_launch.expect("checked"), "k_launch")?,
-            k_heat_top: parse_nonneg_index_val(k_heat_top.expect("checked"), "k_heat_top")?,
-            k_heat_bot: parse_nonneg_index_val(k_heat_bot.expect("checked"), "k_heat_bot")?,
-            tend_t: tend_t.expect("checked"),
-            paph: paph.expect("checked"),
-        })
-    } else {
-        return Err(PyValueError::new_err(
-            "convective GWD inputs (k_type, k_launch, k_heat_top, k_heat_bot, tend_t, paph) must all be provided together",
-        ));
+    let gwd_args = match (
+        k_type.filter(|v| !v.is_none()),
+        k_launch.filter(|v| !v.is_none()),
+        k_heat_top.filter(|v| !v.is_none()),
+        k_heat_bot.filter(|v| !v.is_none()),
+        tend_t.filter(|v| !v.is_none()),
+        paph.filter(|v| !v.is_none()),
+    ) {
+        (None, None, None, None, None, None) => None,
+        (Some(kt), Some(kl), Some(kht), Some(khb), Some(tt), Some(ph)) => Some(GwdArgs {
+            k_type: kt,
+            k_launch: parse_nonneg_index_val(kl, "k_launch")?,
+            k_heat_top: parse_nonneg_index_val(kht, "k_heat_top")?,
+            k_heat_bot: parse_nonneg_index_val(khb, "k_heat_bot")?,
+            tend_t: tt,
+            paph: ph,
+        }),
+        _ => {
+            return Err(PyValueError::new_err(
+                "convective GWD inputs (k_type, k_launch, k_heat_top, k_heat_bot, tend_t, paph) must all be provided together",
+            ));
+        }
     };
 
     let tc = extract_constants(py, constants)?;
