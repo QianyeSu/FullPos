@@ -258,6 +258,8 @@ pub fn diagnose_low_level_edr_batch<T: FullposFloat>(
                 } else {
                     avg
                 };
+                // SAFETY: `out` has length `nlev * ncol`; `k < nlev` and `j in start..end`
+                // belongs exclusively to this worker's disjoint column tile of `0..ncol`.
                 unsafe {
                     p_out.write(idx, T::from_f64(final_val));
                 }
@@ -721,6 +723,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 ed.troplev_p_max_pa,
             )
             .clamp(1, nlev);
+            // SAFETY: `out.k_trop` has length `ncol` and `j in start..end` is exclusive to this tile.
             unsafe {
                 p_ktrop.write(j, k_trop_1idx as i32);
             }
@@ -918,6 +921,9 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 let scaled_cfh = pcfh * zcfnc1 * ed.rpldare;
                 let scaled_cfm = pcfm * zcfnc1 * ed.rpldare;
 
+                // SAFETY: `kh`, `km`, `cfh`, and `cfm` each have length `nlev * ncol`;
+                // `i0 = k * ncol + j` with `k < nlev - 1` and `j in start..end` is in bounds
+                // and exclusively owned by this worker's disjoint column tile.
                 unsafe {
                     p_kh.write(i0, T::from_f64(pkh));
                     p_km.write(i0, T::from_f64(pkm));

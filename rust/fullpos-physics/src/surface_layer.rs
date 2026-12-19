@@ -897,6 +897,8 @@ struct DisjointMutPtr<T>(*mut T);
 // SAFETY: Callers only write to strictly disjoint `[start, end)` column ranges
 // scheduled by `for_each_col_tile`, with no aliasing or concurrent reads.
 unsafe impl<T: Send> Send for DisjointMutPtr<T> {}
+// SAFETY: Concurrent tile workers only write to disjoint indices in their assigned
+// `[start, end)` range, preventing data races or mutable aliasing.
 unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
 
 impl<T> DisjointMutPtr<T> {
@@ -2310,6 +2312,10 @@ pub fn sppcfl_point_with_surface_constants(
     surface_constants: Option<&SurfaceLayerConstants>,
     moist_constants: Option<&MoistThermoConstants>,
 ) -> ScreenLevelState {
+    #[expect(
+        clippy::expect_used,
+        reason = "infallible point API contract matches constants/surface_constants validation in dispatch_point_surface!"
+    )]
     if let Some(m) = moist_constants {
         m.validate()
             .expect("MoistThermoConstants must be finite and valid");

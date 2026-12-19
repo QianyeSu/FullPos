@@ -294,6 +294,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 name = "fullpos-core"
 version = "0.7.0"
 dependencies = [
+ "proptest",
  "rayon",
  "thiserror 2.0.21",
 ]
@@ -303,6 +304,7 @@ name = "fullpos-horizontal"
 version = "0.7.0"
 dependencies = [
  "fullpos-core",
+ "proptest",
  "rayon",
 ]
 
@@ -311,6 +313,7 @@ name = "fullpos-physics"
 version = "0.7.0"
 dependencies = [
  "fullpos-core",
+ "proptest",
  "rayon",
 ]
 
@@ -335,6 +338,7 @@ dependencies = [
  "faer",
  "fullpos-core",
  "num-complex",
+ "proptest",
  "rayon",
  "realfft",
  "rustfft",
@@ -345,6 +349,7 @@ name = "fullpos-vertical"
 version = "0.7.0"
 dependencies = [
  "fullpos-core",
+ "proptest",
  "rayon",
 ]
 
@@ -905,6 +910,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "proptest"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37566cb3fdacef14c0737f9546df7cfeadbfbc9fef10991038bf5015d0c80532"
+dependencies = [
+ "bitflags",
+ "num-traits",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
+]
+
+[[package]]
 name = "psm"
 version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1086,6 +1106,15 @@ checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
 dependencies = [
  "num-traits",
  "rand 0.9.5",
+]
+
+[[package]]
+name = "rand_xorshift"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "513962919efc330f829edb2535844d1b912b0fbe2ca165d613e4e8788bb05a5a"
+dependencies = [
+ "rand_core 0.9.5",
 ]
 
 [[package]]
@@ -1415,6 +1444,12 @@ name = "ucd-trie"
 version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicode-ident"

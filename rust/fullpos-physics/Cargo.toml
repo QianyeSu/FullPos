@@ -9,3 +9,6 @@ description = "ECMWF OpenIFS CY49R1 FULLPOS atmospheric physics diagnostics and 
 [dependencies]
 fullpos-core.workspace = true
 rayon.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

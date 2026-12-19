@@ -1759,7 +1759,9 @@ pub fn diagnose_pressure_gradient_force_batch<T: FullposFloat>(
         ak, bk, ps, prel, prem, t, tl, tm, orogl, orogm, q, ql, qm, tc, top_p,
         hd_constants.ndlnpr, true,
     )?);
-    let pgf = pgf_opt.expect("compute_pgf = true must return PGF");
+    let pgf = pgf_opt.ok_or_else(|| {
+        FullposError::InvalidArgument("compute_pgf = true must return PGF".to_string())
+    })?;
     Ok(DiagnosedPressureGradientForce {
         ncol: geo.ncol,
         nlev: geo.nlev,
@@ -2580,7 +2582,13 @@ impl StreamingColumnTracerAccumulator {
                         }
                     }
                     TracerCoord::Delp => {
-                        let dp_col = &delp_chunk.unwrap()[j * chunk_nlev..(j + 1) * chunk_nlev];
+                        let dp = delp_chunk.ok_or_else(|| {
+                            FullposError::InvalidArgument(
+                                "StreamingColumnTracerAccumulator: missing delp_chunk for Delp mode"
+                                    .to_string(),
+                            )
+                        })?;
+                        let dp_col = &dp[j * chunk_nlev..(j + 1) * chunk_nlev];
                         for lk in 0..chunk_nlev {
                             step(lk, dp_col[lk].to_f64())?;
                         }

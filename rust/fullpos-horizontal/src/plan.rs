@@ -1986,13 +1986,17 @@ impl CubicQmRowCache {
     }
 }
 
+enum Quad12PadStorage {
+    Monotonic(PaddedRingCache<4>),
+    NonMonotonic(Vec<f64>),
+}
+
 /// L2-resident 4-slot rolling zonal `(z_lin, z_cubic)` cache for separable `Quadratic12` (`FPINT12`).
 struct Quad12RowCache {
     z_tags: RollingTagTable<(usize, u32), 4>,
     z_lin: [Vec<f64>; 4],
     z_cubic: [Vec<f64>; 4],
-    pad_cache: Option<PaddedRingCache<4>>,
-    pad_scratch: Vec<f64>,
+    pad: Quad12PadStorage,
 }
 
 impl Quad12RowCache {
@@ -2001,15 +2005,10 @@ impl Quad12RowCache {
             z_tags: RollingTagTable::new(),
             z_lin: core::array::from_fn(|_| vec![0.0_f64; n_tlon]),
             z_cubic: core::array::from_fn(|_| vec![0.0_f64; n_tlon]),
-            pad_cache: if monotonic {
-                Some(PaddedRingCache::new(max_nloen))
+            pad: if monotonic {
+                Quad12PadStorage::Monotonic(PaddedRingCache::new(max_nloen))
             } else {
-                None
-            },
-            pad_scratch: if monotonic {
-                Vec::new()
-            } else {
-                Vec::with_capacity(max_nloen + 6)
+                Quad12PadStorage::NonMonotonic(Vec::with_capacity(max_nloen + 6))
             },
         }
     }
@@ -2020,7 +2019,7 @@ impl Quad12RowCache {
         src: &[T],
         row: &SeparableLatRow,
         ring_tables: &[RingLonTable],
-        monotonic: bool,
+        _monotonic: bool,
         out_row: &mut [T],
     ) {
         let n_tlon = out_row.len();
@@ -2035,38 +2034,35 @@ impl Quad12RowCache {
         let zwy2 = row.zwy[2];
         let zwy3 = row.zwy[3];
 
-        if !monotonic {
-            let z_lin = &mut self.z_lin;
-            let z_cubic = &mut self.z_cubic;
-            let pad_scratch = &mut self.pad_scratch;
-            let zs = self.z_tags.resolve(z_keys, |m, slot| {
-                let off = row.src_off[m];
-                let n = row.src_n[m];
-                fill_padded_ring(&src[off..off + n], pad_scratch);
-                let table = &ring_tables[row.ring_idx[m] as usize];
-                fill_quad12_zonal(
-                    pad_scratch,
-                    table,
-                    &mut z_lin[slot][..n_tlon],
-                    &mut z_cubic[slot][..n_tlon],
-                );
-            });
+        let pad_cache = match &mut self.pad {
+            Quad12PadStorage::NonMonotonic(pad_scratch) => {
+                let z_lin = &mut self.z_lin;
+                let z_cubic = &mut self.z_cubic;
+                let zs = self.z_tags.resolve(z_keys, |m, slot| {
+                    let off = row.src_off[m];
+                    let n = row.src_n[m];
+                    fill_padded_ring(&src[off..off + n], pad_scratch);
+                    let table = &ring_tables[row.ring_idx[m] as usize];
+                    fill_quad12_zonal(
+                        pad_scratch,
+                        table,
+                        &mut z_lin[slot][..n_tlon],
+                        &mut z_cubic[slot][..n_tlon],
+                    );
+                });
 
-            let z0 = &self.z_lin[zs[0]][..n_tlon];
-            let z1 = &self.z_cubic[zs[1]][..n_tlon];
-            let z2 = &self.z_cubic[zs[2]][..n_tlon];
-            let z3 = &self.z_lin[zs[3]][..n_tlon];
-            for tx in 0..n_tlon {
-                let sum = zwy0 * z0[tx] + zwy1 * z1[tx] + zwy2 * z2[tx] + zwy3 * z3[tx];
-                out_row[tx] = T::from_f64(sum);
+                let z0 = &self.z_lin[zs[0]][..n_tlon];
+                let z1 = &self.z_cubic[zs[1]][..n_tlon];
+                let z2 = &self.z_cubic[zs[2]][..n_tlon];
+                let z3 = &self.z_lin[zs[3]][..n_tlon];
+                for tx in 0..n_tlon {
+                    let sum = zwy0 * z0[tx] + zwy1 * z1[tx] + zwy2 * z2[tx] + zwy3 * z3[tx];
+                    out_row[tx] = T::from_f64(sum);
+                }
+                return;
             }
-            return;
-        }
-
-        let pad_cache = self
-            .pad_cache
-            .as_mut()
-            .expect("monotonic Quad12RowCache always allocates pad_cache");
+            Quad12PadStorage::Monotonic(pad_cache) => pad_cache,
+        };
         let pad_slots = pad_cache.ensure(src, row.src_off, row.src_n);
         let pad_cache_ref = &*pad_cache;
         let z_lin = &mut self.z_lin;

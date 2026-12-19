@@ -350,22 +350,24 @@ impl OutBuf {
     }
 
     #[inline]
-    fn into_vec<T: FullposFloat>(self) -> Vec<T> {
+    fn into_vec<T: FullposFloat>(self) -> Result<Vec<T>> {
         let mut out = Vec::<T>::new();
         let out_any: &mut dyn Any = &mut out;
         match self {
             Self::F32(v) => {
-                *out_any
-                    .downcast_mut::<Vec<f32>>()
-                    .expect("OutBuf::F32 must match T = f32") = v;
+                let dst = out_any.downcast_mut::<Vec<f32>>().ok_or_else(|| {
+                    FullposError::InvalidArgument("OutBuf::F32 must match T = f32".to_string())
+                })?;
+                *dst = v;
             }
             Self::F64(v) => {
-                *out_any
-                    .downcast_mut::<Vec<f64>>()
-                    .expect("OutBuf::F64 must match T = f64") = v;
+                let dst = out_any.downcast_mut::<Vec<f64>>().ok_or_else(|| {
+                    FullposError::InvalidArgument("OutBuf::F64 must match T = f64".to_string())
+                })?;
+                *dst = v;
             }
         }
-        out
+        Ok(out)
     }
 
     #[inline]
@@ -1228,9 +1230,9 @@ pub fn diagnose_freezing_level_hybrid_with_constants<T: FullposFloat>(
         &mut out_p,
     )?;
     Ok(FreezingLevelResult {
-        height: out_h.into_vec(),
-        height_above_orography: out_h_agl.into_vec(),
-        pressure: out_p.into_vec(),
+        height: out_h.into_vec()?,
+        height_above_orography: out_h_agl.into_vec()?,
+        pressure: out_p.into_vec()?,
     })
 }
 
@@ -1604,9 +1606,9 @@ pub fn diagnose_freezing_level_pressure_with_constants<T: FullposFloat>(
         &mut out_p,
     )?;
     Ok(FreezingLevelResult {
-        height: out_h.into_vec(),
-        height_above_orography: out_h_agl.into_vec(),
-        pressure: out_p.into_vec(),
+        height: out_h.into_vec()?,
+        height_above_orography: out_h_agl.into_vec()?,
+        pressure: out_p.into_vec()?,
     })
 }
 
@@ -2020,7 +2022,7 @@ pub fn diagnose_wind_gust_with_options<T: FullposFloat>(
         thermo,
         &mut out,
     )?;
-    Ok(out.into_vec())
+    out.into_vec()
 }
 
 /// Internal `f64` entry point shared with [`crate::streaming_weather::StreamingWindGustAccumulator`].
@@ -2072,7 +2074,7 @@ pub(crate) fn diagnose_wind_gust_f64_with_thermo(
         thermo,
         &mut out,
     )?;
-    Ok(out.into_vec())
+    out.into_vec()
 }
 
 #[inline(never)]
@@ -3528,15 +3530,15 @@ impl CloudOutBufs {
         }
     }
 
-    fn into_result<T: FullposFloat>(self) -> CloudBaseResult<T> {
-        CloudBaseResult {
-            cloud_base: self.base.into_vec(),
-            ceiling: self.ceil.into_vec(),
-            cloud_base_above_orography: self.base_agl.into_vec(),
-            ceiling_above_orography: self.ceil_agl.into_vec(),
-            cloud_base_pressure: self.p_base.map(OutBuf::into_vec),
-            ceiling_pressure: self.p_ceil.map(OutBuf::into_vec),
-        }
+    fn into_result<T: FullposFloat>(self) -> Result<CloudBaseResult<T>> {
+        Ok(CloudBaseResult {
+            cloud_base: self.base.into_vec()?,
+            ceiling: self.ceil.into_vec()?,
+            cloud_base_above_orography: self.base_agl.into_vec()?,
+            ceiling_above_orography: self.ceil_agl.into_vec()?,
+            cloud_base_pressure: self.p_base.map(OutBuf::into_vec).transpose()?,
+            ceiling_pressure: self.p_ceil.map(OutBuf::into_vec).transpose()?,
+        })
     }
 }
 
@@ -4083,7 +4085,7 @@ pub fn diagnose_cloud_base_hybrid_with_constants<T: FullposFloat>(
         &mut out,
     )?;
 
-    Ok(out.into_result())
+    out.into_result()
 }
 
 #[inline(never)]
@@ -4508,7 +4510,7 @@ pub fn diagnose_cloud_base_pressure_with_constants<T: FullposFloat>(
         &mut out,
     )?;
 
-    Ok(out.into_result())
+    out.into_result()
 }
 
 #[inline(never)]

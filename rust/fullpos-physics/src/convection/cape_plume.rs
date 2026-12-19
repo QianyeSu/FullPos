@@ -416,6 +416,8 @@ pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
                 let res = cuancape_col(
                     p, p_h, t, q, nlev, ncol, j, njkt_col, ldphylin, tc, cc, &mut sc,
                 );
+                // SAFETY: All eight output arrays have length `ncol` and `j in start..end`
+                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                 unsafe {
                     p_ct.write(j, T::from_f64(res[0]));
                     p_mu.write(j, T::from_f64(res[1]));
@@ -1077,6 +1079,8 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
                 );
                 for k in 0..nlev {
                     let idx = k * ncol + j;
+                    // SAFETY: All five 3D output arrays have length `n_full = nlev * ncol`;
+                    // `k < nlev` and `j in start..end` is in a disjoint tile of `0..ncol`.
                     unsafe {
                         p_tu.write(idx, T::from_f64(sc.t_u[k]));
                         p_qu.write(idx, T::from_f64(sc.q_u[k]));
@@ -1085,6 +1089,8 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
                         p_klab.write(idx, sc.klab[k]);
                     }
                 }
+                // SAFETY: All eight 2D output arrays have length `ncol` and `j in start..end`
+                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                 unsafe {
                     p_wub.write(j, T::from_f64(s.w_ubase));
                     p_ldcum.write(j, s.ldcum);
@@ -1410,6 +1416,8 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                     let zcpm = tc.cp_moist(qu_k);
                     let slg = zcpm * tu_k + geom_h[idx].to_f64() - foelh_with_tc(tu_k, tc) * lu_k;
                     let qt = qu_k + lu_k;
+                    // SAFETY: `slg_uh`, `qt_uh`, and `mflx` have length `n_half = (nlev + 1) * ncol`;
+                    // `k < nlev` and `j in start..end` is in a disjoint tile of `0..ncol`.
                     unsafe {
                         p_slg.write(idx, T::from_f64(slg));
                         p_qt.write(idx, T::from_f64(qt));
@@ -1417,6 +1425,8 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                     }
                     if k == nlev - 1 {
                         let sfc_idx = nlev * ncol + j;
+                        // SAFETY: `sfc_idx = nlev * ncol + j < (nlev + 1) * ncol = n_half` and `j`
+                        // belongs exclusively to this worker's disjoint column tile.
                         unsafe {
                             p_slg.write(sfc_idx, T::from_f64(slg));
                             p_qt.write(sfc_idx, T::from_f64(qt));
@@ -1508,6 +1518,8 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                         zcm * cc.cubasen_wstar_scale() * w3 * (1.0 - zz / zinv_lim).sqrt() * zrho,
                         (p_bot - p_above) * zcons10,
                     );
+                    // SAFETY: `mflx` has length `n_half = (nlev + 1) * ncol`; `bot = (nlev - 1) * ncol + j`
+                    // is in bounds and `j in start..end` is exclusive to this worker's tile.
                     unsafe {
                         p_mflx.write(bot, T::from_f64(mflx_bot));
                     }
@@ -1516,6 +1528,8 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                         let gh_k = geom_h[idx].to_f64();
                         let z_k = gh_k * inv_g;
                         if z_k.is_nan() {
+                            // SAFETY: `mflx` has length `n_half`; `k < nlev` and `j in start..end`
+                            // belongs exclusively to this worker's disjoint tile.
                             unsafe {
                                 p_mflx.write(idx, T::from_f64(f64::NAN));
                             }
@@ -1535,6 +1549,8 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                                 frac.powf(edmf_exp)
                             };
                             let m_k = min_nan(mflx_bot * ratio * shape, zmfmax);
+                            // SAFETY: `mflx` has length `n_half`; `k < nlev` and `j in start..end`
+                            // belongs exclusively to this worker's disjoint tile.
                             unsafe {
                                 p_mflx.write(idx, T::from_f64(m_k));
                             }
@@ -1542,6 +1558,8 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                     }
                 }
 
+                // SAFETY: All eight 2D output arrays have length `ncol` and `j in start..end`
+                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                 unsafe {
                     p_type.write(j, kpbltype);
                     p_zinv.write(j, T::from_f64(pzinv));

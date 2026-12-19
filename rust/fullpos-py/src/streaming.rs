@@ -620,8 +620,8 @@ macro_rules! dispatch_strided_chunk_update {
         detach_scoped($py, || {
             if $($req.is_f32())&&+ $(&& $opt.is_none_or(|x| x.is_f32()))* {
                 type $T = f32;
-                $(let $req_arg = $req.as_f32();)+
-                $(let $opt_arg = $opt.map(|x| x.as_f32());)*
+                $(let $req_arg = $req.as_f32()?;)+
+                $(let $opt_arg = $opt.map(|x| x.as_f32()).transpose()?;)*
                 $body
             } else {
                 type $T = f64;
@@ -647,12 +647,12 @@ macro_rules! dispatch_opt_coord_arms {
             }
             Some((p_raw, $p1d)) if p_raw.is_f32() => {
                 type $P = f32;
-                let $ps = Some(p_raw.as_f32());
+                let $ps = Some(p_raw.as_f32()?);
                 $body
             }
             Some((p_raw, $p1d)) => {
                 type $P = f64;
-                let $ps = Some(p_raw.as_f64());
+                let $ps = Some(p_raw.as_f64()?);
                 $body
             }
         }
@@ -669,7 +669,7 @@ macro_rules! dispatch_chunk_opt_coord {
         detach_scoped($py, || {
             if $($req.is_f32())&&+ {
                 type $T = f32;
-                $(let $req_arg = $req.as_f32();)+
+                $(let $req_arg = $req.as_f32()?;)+
                 dispatch_opt_coord_arms!($P, $pr, $ps, $p1d, $body)
             } else {
                 type $T = f64;
@@ -686,11 +686,11 @@ macro_rules! dispatch_req_coord_arms {
     ($C:ident, $cr:expr, $cs:ident, $body:expr) => {
         if $cr.is_f32() {
             type $C = f32;
-            let $cs = $cr.as_f32();
+            let $cs = $cr.as_f32()?;
             $body
         } else {
             type $C = f64;
-            let $cs = $cr.as_f64();
+            let $cs = $cr.as_f64()?;
             $body
         }
     };
@@ -707,8 +707,8 @@ macro_rules! dispatch_chunk_req_coord {
         detach_scoped($py, || {
             if $($req.is_f32())&&+ $(&& $opt.is_none_or(|x| x.is_f32()))* {
                 type $T = f32;
-                $(let $req_arg = $req.as_f32();)+
-                $(let $opt_arg = $opt.map(|x| x.as_f32());)*
+                $(let $req_arg = $req.as_f32()?;)+
+                $(let $opt_arg = $opt.map(|x| x.as_f32()).transpose()?;)*
                 dispatch_req_coord_arms!($C, $cr, $cs, $body)
             } else {
                 type $T = f64;
@@ -1418,16 +1418,16 @@ impl_streaming_pymethods!(
 
             detach_scoped(py, || {
                 if all_t_f32 {
-                    let ts = tr.as_f32();
-                    let qs = qr.map(|r| r.as_f32());
-                    let us = ur.map(|r| r.as_f32());
-                    let vs = vr.map(|r| r.as_f32());
+                    let ts = tr.as_f32()?;
+                    let qs = qr.map(|r| r.as_f32()).transpose()?;
+                    let us = ur.map(|r| r.as_f32()).transpose()?;
+                    let vs = vr.map(|r| r.as_f32()).transpose()?;
                     match phir {
                         None => call_energy_coord!(f32, f32, ts, qs, None, us, vs),
                         Some(pb) if pb.is_f32() => {
-                            call_energy_coord!(f32, f32, ts, qs, Some(pb.as_f32()), us, vs)
+                            call_energy_coord!(f32, f32, ts, qs, Some(pb.as_f32()?), us, vs)
                         }
-                        Some(pb) => call_energy_coord!(f32, f64, ts, qs, Some(pb.as_f64()), us, vs),
+                        Some(pb) => call_energy_coord!(f32, f64, ts, qs, Some(pb.as_f64()?), us, vs),
                     }
                 } else {
                     let t64 = tr.as_f64_cow();
@@ -1720,7 +1720,7 @@ impl_streaming_pymethods!(
                                 $ts,
                                 $ps,
                                 $p1d,
-                                Some(qb.as_f32()),
+                                Some(qb.as_f32()?),
                                 n_outer,
                                 n_inner,
                             )
@@ -1734,7 +1734,7 @@ impl_streaming_pymethods!(
                             $ts,
                             $ps,
                             $p1d,
-                            Some(qb.as_f64()),
+                            Some(qb.as_f64()?),
                             n_outer,
                             n_inner,
                         ),
@@ -1746,13 +1746,13 @@ impl_streaming_pymethods!(
                 if is_hyb {
                     if all_f32 {
                         let (us, vs, qs, ts) =
-                            (ur.as_f32(), vr.as_f32(), qr.as_f32(), tr.as_f32());
+                            (ur.as_f32()?, vr.as_f32()?, qr.as_f32()?, tr.as_f32()?);
                         match phir {
                             None => call_hyb!(f64, us, vs, qs, ts, None),
                             Some(pb) if pb.is_f32() => {
-                                call_hyb!(f32, us, vs, qs, ts, Some(pb.as_f32()))
+                                call_hyb!(f32, us, vs, qs, ts, Some(pb.as_f32()?))
                             }
-                            Some(pb) => call_hyb!(f64, us, vs, qs, ts, Some(pb.as_f64())),
+                            Some(pb) => call_hyb!(f64, us, vs, qs, ts, Some(pb.as_f64()?)),
                         }
                     } else {
                         let (u64, v64, q64, t64) = (
@@ -1775,14 +1775,19 @@ impl_streaming_pymethods!(
                         )
                     }
                 } else {
-                    let (pb, p1d) = pr.expect("checked non-None above");
+                    let Some((pb, p1d)) = pr else {
+                        return Err(FullposError::InvalidArgument(
+                            "p_half is required for pressure-mode StreamingBudgetAccumulator"
+                                .to_owned(),
+                        ));
+                    };
                     if all_f32 {
                         let (us, vs, qs, ts) =
-                            (ur.as_f32(), vr.as_f32(), qr.as_f32(), tr.as_f32());
+                            (ur.as_f32()?, vr.as_f32()?, qr.as_f32()?, tr.as_f32()?);
                         if pb.is_f32() {
-                            call_pres_phi!(f32, us, vs, qs, ts, pb.as_f32(), p1d)
+                            call_pres_phi!(f32, us, vs, qs, ts, pb.as_f32()?, p1d)
                         } else {
-                            call_pres_phi!(f64, us, vs, qs, ts, pb.as_f64(), p1d)
+                            call_pres_phi!(f64, us, vs, qs, ts, pb.as_f64()?, p1d)
                         }
                     } else {
                         let (u64, v64, q64, t64) = (

@@ -9,3 +9,6 @@ description = "ECMWF OpenIFS CY49R1 FULLPOS vertical hydrostatic, PP-chain, targ
 [dependencies]
 fullpos-core.workspace = true
 rayon.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

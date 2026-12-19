@@ -46,12 +46,11 @@ fn uv_to_cart_typed<'py, T: FfiFloat + ZeroAllocFloat>(
             v_b.shape()
         )));
     }
-    if shape.is_empty() {
+    let Some(&npts) = shape.last() else {
         return Err(PyValueError::new_err(
             "u and v must have at least 1 dimension",
         ));
-    }
-    let npts = *shape.last().unwrap();
+    };
     if npts != lats_rad.len() || npts != lons_rad.len() {
         return Err(PyValueError::new_err(format!(
             "trailing dimension {npts} does not match coordinate length {}",
@@ -113,12 +112,11 @@ fn cart_to_uv_typed<'py, T: FfiFloat + ZeroAllocFloat>(
             vz_b.shape()
         )));
     }
-    if shape.is_empty() {
+    let Some(&npts) = shape.last() else {
         return Err(PyValueError::new_err(
             "vx, vy, vz must have at least 1 dimension",
         ));
-    }
-    let npts = *shape.last().unwrap();
+    };
     if npts != lats_rad.len() || npts != lons_rad.len() {
         return Err(PyValueError::new_err(format!(
             "trailing dimension {npts} does not match coordinate length {}",

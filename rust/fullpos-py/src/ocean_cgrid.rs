@@ -1038,8 +1038,15 @@ fn regrid_cgrid_vector<'py>(
 
     let tgt_target = match tk_norm.as_str() {
         "cgrid" => {
-            let ([t_ula, t_ulo, t_vla, t_vlo, t_fla, t_flo, t_e1t, t_e2t], [t_tm, t_um, t_vm]) =
-                tgt_cg_bufs.as_ref().unwrap();
+            let Some((
+                [t_ula, t_ulo, t_vla, t_vlo, t_fla, t_flo, t_e1t, t_e2t],
+                [t_tm, t_um, t_vm],
+            )) = tgt_cg_bufs.as_ref()
+            else {
+                return Err(PyValueError::new_err(
+                    "missing cgrid target buffers for target_kind='cgrid'",
+                ));
+            };
             CGridTarget::CGrid {
                 grid: CGridView {
                     t_lat_rad: t_la_1d.as_slice(),

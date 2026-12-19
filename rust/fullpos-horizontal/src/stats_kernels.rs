@@ -570,43 +570,45 @@ fn eval_sum_range<T: FullposFloat, R: RowPtrIndex>(
     row_start: usize,
     all_valid: bool,
 ) {
-    if all_valid || src_mask.is_none() {
-        for (local_i, out_cell) in dst.iter_mut().enumerate() {
-            let i = row_start + local_i;
-            let s = row_ptr[i].as_usize();
-            let e = row_ptr[i + 1].as_usize();
-            if s == e {
-                *out_cell = T::from_f64(f64::NAN);
-                continue;
-            }
-            let cols = &col_idx[s..e];
-            let mut sum = 0.0_f64;
-            for &j in cols {
-                sum += src[j as usize].to_f64();
-            }
-            *out_cell = T::from_f64(if sum.is_finite() {
-                sum
-            } else {
-                eval_sum_nan_fallback(cols, src)
-            });
-        }
-    } else {
-        let mask = src_mask.unwrap();
-        for (local_i, out_cell) in dst.iter_mut().enumerate() {
-            let i = row_start + local_i;
-            let s = row_ptr[i].as_usize();
-            let e = row_ptr[i + 1].as_usize();
-            let mut sum = 0.0_f64;
-            let mut cnt = 0_usize;
-            for &j in &col_idx[s..e] {
-                let idx = j as usize;
-                let v = src[idx].to_f64();
-                if mask[idx] && v.is_finite() {
-                    sum += v;
-                    cnt += 1;
+    match src_mask {
+        Some(mask) if !all_valid => {
+            for (local_i, out_cell) in dst.iter_mut().enumerate() {
+                let i = row_start + local_i;
+                let s = row_ptr[i].as_usize();
+                let e = row_ptr[i + 1].as_usize();
+                let mut sum = 0.0_f64;
+                let mut cnt = 0_usize;
+                for &j in &col_idx[s..e] {
+                    let idx = j as usize;
+                    let v = src[idx].to_f64();
+                    if mask[idx] && v.is_finite() {
+                        sum += v;
+                        cnt += 1;
+                    }
                 }
+                *out_cell = T::from_f64(if cnt > 0 { sum } else { f64::NAN });
             }
-            *out_cell = T::from_f64(if cnt > 0 { sum } else { f64::NAN });
+        }
+        _ => {
+            for (local_i, out_cell) in dst.iter_mut().enumerate() {
+                let i = row_start + local_i;
+                let s = row_ptr[i].as_usize();
+                let e = row_ptr[i + 1].as_usize();
+                if s == e {
+                    *out_cell = T::from_f64(f64::NAN);
+                    continue;
+                }
+                let cols = &col_idx[s..e];
+                let mut sum = 0.0_f64;
+                for &j in cols {
+                    sum += src[j as usize].to_f64();
+                }
+                *out_cell = T::from_f64(if sum.is_finite() {
+                    sum
+                } else {
+                    eval_sum_nan_fallback(cols, src)
+                });
+            }
         }
     }
 }

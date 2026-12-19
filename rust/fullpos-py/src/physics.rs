@@ -482,6 +482,44 @@ pub(crate) fn borrow_req_typed<'py, T: FfiFloat>(
     Ok((expected_shape.unwrap_or_default(), bufs))
 }
 
+pub(crate) fn borrow_req_one<'py, T: FfiFloat>(
+    py: Python<'py>,
+    name: &str,
+    obj: &Bound<'py, PyAny>,
+    expected_shape: &[usize],
+) -> PyResult<BufND<'py, T>> {
+    if obj.is_none() {
+        return Err(value_err(format!("{name} must not be None")));
+    }
+    let buf = borrow_nd_c::<T>(py, obj, name, T::DTYPE_NAME)?;
+    if buf.shape() != expected_shape {
+        return Err(value_err(format!(
+            "{name} shape {:?} does not match expected shape {expected_shape:?}",
+            buf.shape()
+        )));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn borrow_req_shaped<'py, T: FfiFloat>(
+    py: Python<'py>,
+    items: &[(&str, &Bound<'py, PyAny>)],
+    expected_shape: &[usize],
+) -> PyResult<Vec<BufND<'py, T>>> {
+    items
+        .iter()
+        .map(|&(name, obj)| borrow_req_one::<T>(py, name, obj, expected_shape))
+        .collect()
+}
+
+pub(crate) fn require_opt_arg<'a, 'py>(
+    opt: Option<&'a Bound<'py, PyAny>>,
+    msg: &str,
+) -> PyResult<&'a Bound<'py, PyAny>> {
+    opt.filter(|v| !v.is_none())
+        .ok_or_else(|| value_err(msg.to_owned()))
+}
+
 pub(crate) fn borrow_opt_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     items: &[(&str, Option<&Bound<'py, PyAny>>)],

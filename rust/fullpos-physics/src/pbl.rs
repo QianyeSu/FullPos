@@ -560,7 +560,11 @@ pub fn resolve_custom_pbl(constants: Option<&PblConstants>) -> Result<CustomPbl>
 #[derive(Clone, Copy)]
 struct TilePtr<T>(*mut T);
 
+// SAFETY: `TilePtr` wraps a mutable slice pointer whose callers partition `0..ncol`
+// into disjoint `[start, end)` column ranges across `for_each_col_tile*` workers.
 unsafe impl<T: Send> Send for TilePtr<T> {}
+// SAFETY: Concurrent tile workers only access indices belonging to their disjoint
+// `[start, end)` column tile, preventing data races and mutable aliasing.
 unsafe impl<T: Send> Sync for TilePtr<T> {}
 
 impl<T> TilePtr<T> {
@@ -571,6 +575,7 @@ impl<T> TilePtr<T> {
 
     #[inline(always)]
     unsafe fn set(self, idx: usize, val: T) {
+        // SAFETY: Caller guarantees `idx` is in bounds of the backing slice and thread-exclusive.
         unsafe { self.0.add(idx).write(val) };
     }
 
@@ -579,11 +584,14 @@ impl<T> TilePtr<T> {
     where
         T: Copy,
     {
+        // SAFETY: Caller guarantees `idx` is initialized, in bounds, and not concurrently mutated.
         unsafe { *self.0.add(idx) }
     }
 
     #[inline(always)]
     unsafe fn get_mut<'a>(self, idx: usize) -> &'a mut T {
+        // SAFETY: Caller guarantees `idx` is in bounds and no other reference to `idx` exists
+        // concurrently or during lifetime `'a`.
         unsafe { &mut *self.0.add(idx) }
     }
 }
@@ -955,6 +963,9 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
                     let t_k = t[idx].to_f64();
                     let q_k = q[idx].to_f64();
                     let geom_k = geom[idx].to_f64();
+                    // SAFETY: `cols`, `blh`, `done`, `buoyancy_flux`, and `w_star` all have length `ncol`;
+                    // `j in start..end` belongs exclusively to this worker's disjoint tile, and `c` is
+                    // scoped to one `(lk, j)` step.
                     unsafe {
                         let c = cols_p.get_mut(j);
                         if k_glob == nlev - 1 {
@@ -1278,6 +1289,8 @@ impl<T: FullposFloat> PblDispatch for EisBatchKernel<'_, T> {
                     pc,
                     self.mc_opt,
                 );
+                // SAFETY: All five output buffers have length `ncol` and `j in start..end`
+                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                 unsafe {
                     self.eis.set(j, T::from_f64(eis));
                     self.lts.set(j, T::from_f64(lts));
@@ -1566,6 +1579,8 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                     let pk = p[idx].to_f64();
                     let gk = geom[idx].to_f64();
                     let zk = gk * inv_g;
+                    // SAFETY: `self.cols` has length `ncol`, `j in start..end` is exclusive to this
+                    // worker's tile, and `c` does not outlive this `(lk, j)` iteration.
                     let c = unsafe { cols_p.get_mut(j) };
 
                     if k_glob == nlev - 1 {
@@ -1684,6 +1699,8 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                         best_tz = c.prev_z;
                     }
                 }
+                // SAFETY: All eight output arrays have length `ncol` and `j in start..end`
+                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                 unsafe {
                     eis_p.set(j, T::from_f64(e));
                     lts_p.set(j, T::from_f64(l));
@@ -1855,6 +1872,8 @@ impl<T: FullposFloat> PblDispatch for ConvVelKernel<'_, T> {
                 let h = self.blh[j].to_f64();
                 let khv = kh + retv * tb * kq;
                 let ws = eval_w_star_from_flux(kh, kq, tb, qb, h, g, retv);
+                // SAFETY: `khvfl_out` and `w_star_out` have length `ncol` and `j in start..end`
+                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                 unsafe {
                     self.khvfl_out.set(j, T::from_f64(khv));
                     self.w_star_out.set(j, T::from_f64(ws));
@@ -1953,6 +1972,8 @@ impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
                     let zdu2 = clamp_min_nan(du * du + dv * dv, repdu2);
                     let zdroro =
                         2.0 * (cptgz0 - cptgz1) / (cptgz0 + cptgz1 - g0 - g1) + retv * (q0 - q1);
+                    // SAFETY: `pri` has length `nlev * ncol`; `k < nlev - 1` and `j in start..end`
+                    // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                     unsafe {
                         self.pri.set(i0, T::from_f64(dz * zdroro / zdu2));
                     }
@@ -2148,6 +2169,8 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
                         }
                     }
 
+                    // SAFETY: `edr_cat` and `edr_mwt` have length `nlev * ncol`; `k < nlev` and
+                    // `j in start..end` belongs exclusively to this worker's disjoint tile.
                     unsafe {
                         self.edr_cat.set(idx, T::from_f64(cat));
                         self.edr_mwt.set(idx, T::from_f64(mwt));
@@ -2360,6 +2383,9 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                     let dthetadz = (theta_prev[lj] - theta_cur) * zdz;
                     theta_prev[lj] = theta_cur;
 
+                    // SAFETY: All output arrays (`shear`, `deformation`, `ellrod1`, `edr_ellrod`,
+                    // and optional `f3d`/`edr_mwt`) have length `nlev * ncol`; `k < nlev` and
+                    // `j in start..end` belongs exclusively to this worker's disjoint tile.
                     unsafe {
                         self.shear.set(idx, T::from_f64(shr));
                         self.deformation.set(idx, T::from_f64(def));
@@ -2738,6 +2764,9 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
             let mut tile_done = 0usize;
             let mut tile_below_zmax = false;
             for j in start..end {
+                // SAFETY: `done` and `cols` have length `ncol`, `refr_out` has length `chunk_levels * ncol`,
+                // `low_{z,m}_flat` have at least `(nlev - k_start) * ncol` elements (`rev_k < nlev - k_start`),
+                // and `j in start..end` belongs exclusively to this worker's disjoint tile.
                 unsafe {
                     let mut col_done = done_p.get(j) != 0;
                     if !need_refr && col_done {
@@ -2869,6 +2898,8 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                 } else {
                     -c.dndz_min
                 };
+                // SAFETY: All five 2D output arrays have length `ncol` and `j in start..end`
+                // belongs exclusively to this worker's disjoint column tile.
                 unsafe {
                     dmin_p.set(j, T::from_f64(-c.dndz_min));
                     davg_p.set(j, T::from_f64(avg));
@@ -3024,6 +3055,8 @@ impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
                     } else {
                         0.0
                     };
+                    // SAFETY: `out` has length `nlev * ncol`; `k < nlev` and `j in start..end`
+                    // belongs exclusively to this worker's disjoint column tile.
                     unsafe {
                         self.out.set(idx, T::from_f64(val));
                     }

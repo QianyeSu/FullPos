@@ -67,6 +67,7 @@ fn untyped_data_ptr(arr: &Bound<'_, PyUntypedArray>) -> PyResult<*const u8> {
     if arr.is_empty() {
         return Ok(std::ptr::null());
     }
+    // SAFETY: `arr` is a valid non-empty `PyUntypedArray` bound to `py`; reading `fields.data` is valid.
     let p = unsafe { (*arr.as_array_ptr()).fields.data.cast::<u8>() };
     if p.is_null() {
         return Err(PyValueError::new_err("array data buffer pointer is null"));
@@ -93,6 +94,7 @@ fn run_maybe_detached<R: Send>(
 #[inline]
 unsafe fn recast_vec<S, D>(v: Vec<S>) -> Vec<D> {
     let mut md = ManuallyDrop::new(v);
+    // SAFETY: Caller guarantees `S` and `D` have identical size/alignment and valid bit patterns.
     unsafe { Vec::from_raw_parts(md.as_mut_ptr().cast::<D>(), md.len(), md.capacity()) }
 }
 
@@ -104,8 +106,16 @@ fn vec_u32_to_py2<'py>(
     cols: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     match kind {
-        DTypeKind::F32 => into_c_pyarray2(py, unsafe { recast_vec::<u32, f32>(v) }, rows, cols),
-        DTypeKind::I32 => into_c_pyarray2(py, unsafe { recast_vec::<u32, i32>(v) }, rows, cols),
+        DTypeKind::F32 => {
+            // SAFETY: `u32` and `f32` are both 4-byte, 4-byte-aligned types and `v` holds `f32` bits.
+            let casted = unsafe { recast_vec::<u32, f32>(v) };
+            into_c_pyarray2(py, casted, rows, cols)
+        }
+        DTypeKind::I32 => {
+            // SAFETY: `u32` and `i32` are both 4-byte, 4-byte-aligned types and `v` holds `i32` bits.
+            let casted = unsafe { recast_vec::<u32, i32>(v) };
+            into_c_pyarray2(py, casted, rows, cols)
+        }
         DTypeKind::U32 => into_c_pyarray2(py, v, rows, cols),
         _ => unreachable!(),
     }
@@ -119,7 +129,11 @@ fn vec_u8_to_py2<'py>(
     cols: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     match kind {
-        DTypeKind::Bool => into_c_pyarray2(py, unsafe { recast_vec::<u8, bool>(v) }, rows, cols),
+        DTypeKind::Bool => {
+            // SAFETY: `u8` and `bool` have size/align 1 and NumPy bool bytes hold valid 0/1 values.
+            let casted = unsafe { recast_vec::<u8, bool>(v) };
+            into_c_pyarray2(py, casted, rows, cols)
+        }
         DTypeKind::U8 => into_c_pyarray2(py, v, rows, cols),
         _ => unreachable!(),
     }
@@ -132,8 +146,16 @@ fn vec_u32_to_pydyn<'py>(
     shape: &[usize],
 ) -> PyResult<Bound<'py, PyAny>> {
     match kind {
-        DTypeKind::F32 => into_pyarray_dyn(py, unsafe { recast_vec::<u32, f32>(v) }, shape),
-        DTypeKind::I32 => into_pyarray_dyn(py, unsafe { recast_vec::<u32, i32>(v) }, shape),
+        DTypeKind::F32 => {
+            // SAFETY: `u32` and `f32` are both 4-byte, 4-byte-aligned types and `v` holds `f32` bits.
+            let casted = unsafe { recast_vec::<u32, f32>(v) };
+            into_pyarray_dyn(py, casted, shape)
+        }
+        DTypeKind::I32 => {
+            // SAFETY: `u32` and `i32` are both 4-byte, 4-byte-aligned types and `v` holds `i32` bits.
+            let casted = unsafe { recast_vec::<u32, i32>(v) };
+            into_pyarray_dyn(py, casted, shape)
+        }
         DTypeKind::U32 => into_pyarray_dyn(py, v, shape),
         _ => unreachable!(),
     }
@@ -146,7 +168,11 @@ fn vec_u8_to_pydyn<'py>(
     shape: &[usize],
 ) -> PyResult<Bound<'py, PyAny>> {
     match kind {
-        DTypeKind::Bool => into_pyarray_dyn(py, unsafe { recast_vec::<u8, bool>(v) }, shape),
+        DTypeKind::Bool => {
+            // SAFETY: `u8` and `bool` have size/align 1 and NumPy bool bytes hold valid 0/1 values.
+            let casted = unsafe { recast_vec::<u8, bool>(v) };
+            into_pyarray_dyn(py, casted, shape)
+        }
         DTypeKind::U8 => into_pyarray_dyn(py, v, shape),
         _ => unreachable!(),
     }
@@ -168,6 +194,7 @@ fn pack_pod<'py, T: Copy + Send + Sync>(
         let src_slice: &[T] = if nelem == 0 {
             &[]
         } else {
+            // SAFETY: `arr` is non-empty, C-contiguous, aligned for `T`, and pinned for `py`.
             unsafe { std::slice::from_raw_parts(data_ptr.cast::<T>(), nelem) }
         };
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
@@ -177,12 +204,10 @@ fn pack_pod<'py, T: Copy + Send + Sync>(
         let shape = arr.shape().to_vec();
         let strides = arr.strides().to_vec();
         let src_p = SyncConstBytePtr(data_ptr);
-        Ok(run_maybe_detached(
-            py,
-            nelem,
-            PAR_WORK_THRESHOLD,
-            || unsafe { pack_strided::<T, T>(src_p, &shape, &strides, v_axis, layout, |x| x) },
-        ))
+        Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
+            // SAFETY: `src_p` points into the pinned NumPy array described by `shape` and `strides`.
+            unsafe { pack_strided::<T, T>(src_p, &shape, &strides, v_axis, layout, |x| x) }
+        }))
     }
 }
 
@@ -203,6 +228,7 @@ fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
         let src_slice: &[S] = if nelem == 0 {
             &[]
         } else {
+            // SAFETY: `arr` is non-empty, C-contiguous, aligned for `S`, and pinned for `py`.
             unsafe { std::slice::from_raw_parts(data_ptr.cast::<S>(), nelem) }
         };
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
@@ -212,12 +238,10 @@ fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
         let shape = arr.shape().to_vec();
         let strides = arr.strides().to_vec();
         let src_p = SyncConstBytePtr(data_ptr);
-        Ok(run_maybe_detached(
-            py,
-            nelem,
-            PAR_WORK_THRESHOLD,
-            || unsafe { pack_strided::<S, D>(src_p, &shape, &strides, v_axis, layout, cast) },
-        ))
+        Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
+            // SAFETY: `src_p` points into the pinned NumPy array described by `shape` and `strides`.
+            unsafe { pack_strided::<S, D>(src_p, &shape, &strides, v_axis, layout, cast) }
+        }))
     }
 }
 
@@ -236,6 +260,7 @@ fn unpack_pod<'py, T: Copy + Send + Sync>(
         let src_slice: &[T] = if nelem == 0 {
             &[]
         } else {
+            // SAFETY: `arr_2d` is non-empty, C-contiguous, aligned for `T`, and pinned for `py`.
             unsafe { std::slice::from_raw_parts(data_ptr.cast::<T>(), nelem) }
         };
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
@@ -246,14 +271,12 @@ fn unpack_pod<'py, T: Copy + Send + Sync>(
         let strides = arr_2d.strides();
         let (rows, cols, s0, s1) = (shape_2d[0], shape_2d[1], strides[0], strides[1]);
         let src_p = SyncConstBytePtr(data_ptr);
-        Ok(run_maybe_detached(
-            py,
-            nelem,
-            PAR_WORK_THRESHOLD,
-            || unsafe {
+        Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
+            // SAFETY: `src_p` points into the pinned 2D NumPy array with strides `(s0, s1)`.
+            unsafe {
                 unpack_strided_2d::<T>(src_p, rows, cols, s0, s1, n_outer, nlev, n_inner, layout)
-            },
-        ))
+            }
+        }))
     }
 }
 
@@ -345,7 +368,9 @@ fn pack_vertical_to_2d<'py>(
         }
         (DTypeKind::F64, DTypeKind::F64) => {
             let v = pack_pod::<u64>(py, arr, ax, nlev, n_outer, n_inner, col_layout)?;
-            into_c_pyarray2(py, unsafe { recast_vec::<u64, f64>(v) }, rows, cols)?
+            // SAFETY: `u64` and `f64` are both 8-byte, 8-byte-aligned types and `v` holds `f64` bits.
+            let casted = unsafe { recast_vec::<u64, f64>(v) };
+            into_c_pyarray2(py, casted, rows, cols)?
         }
         (DTypeKind::F64, DTypeKind::F32) => {
             let v = pack_cast::<f64, f32>(py, arr, ax, nlev, n_outer, n_inner, col_layout, |x| {
@@ -432,7 +457,9 @@ fn unpack_2d_to_vertical<'py>(
         }
         DTypeKind::F64 => {
             let v = unpack_pod::<u64>(py, arr_2d, n_outer, nlev, n_inner, col_layout)?;
-            into_pyarray_dyn(py, unsafe { recast_vec::<u64, f64>(v) }, &out_shape)?
+            // SAFETY: `u64` and `f64` are both 8-byte, 8-byte-aligned types and `v` holds `f64` bits.
+            let casted = unsafe { recast_vec::<u64, f64>(v) };
+            into_pyarray_dyn(py, casted, &out_shape)?
         }
     };
     Ok(res.unbind())
@@ -451,6 +478,7 @@ fn stitch_slab_into<'py>(
             "stitch_slab_into requires C-contiguous dst and src arrays",
         ));
     }
+    // SAFETY: `dst` is a valid `PyUntypedArray` bound to `py`; reading `fields.flags` is valid.
     let writeable = unsafe { ((*dst.as_array_ptr()).fields.flags & NPY_ARRAY_WRITEABLE) != 0 };
     if !writeable {
         return Err(PyValueError::new_err("dst array is not writeable"));
@@ -486,7 +514,9 @@ fn stitch_slab_into<'py>(
         .checked_mul(itemsize)
         .ok_or_else(|| PyValueError::new_err("slab byte length overflow"))?;
 
+    // SAFETY: `dst` is a valid non-empty `PyUntypedArray` bound to `py`; reading `fields.data` is valid.
     let dst_ptr = unsafe { (*dst.as_array_ptr()).fields.data.cast::<u8>() };
+    // SAFETY: `src` is a valid non-empty `PyUntypedArray` bound to `py`; reading `fields.data` is valid.
     let src_ptr = unsafe { (*src.as_array_ptr()).fields.data.cast::<u8>() };
     if dst_ptr.is_null() || src_ptr.is_null() {
         return Err(PyValueError::new_err("array data buffer pointer is null"));
@@ -520,8 +550,11 @@ fn stitch_slab_into<'py>(
 
     let d_p = SyncMutBytePtr(dst_ptr);
     let s_p = SyncConstBytePtr(src_ptr);
-    run_maybe_detached(py, total_bytes, STITCH_PAR_BYTES, || unsafe {
-        stitch_bytes_into(d_p, s_p, &dst_shape, &src_shape, &starts, itemsize);
+    run_maybe_detached(py, total_bytes, STITCH_PAR_BYTES, || {
+        // SAFETY: Both `dst` and `src` are C-contiguous, non-overlapping, bounds-checked, and `dst` is writeable.
+        unsafe {
+            stitch_bytes_into(d_p, s_p, &dst_shape, &src_shape, &starts, itemsize);
+        }
     });
     Ok(())
 }

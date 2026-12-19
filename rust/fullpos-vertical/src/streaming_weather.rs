@@ -106,9 +106,12 @@ fn ordered_hybrid_layer_pressures(
 /// `stream_tile_cols()`, preventing locks and false sharing across Rayon workers.
 macro_rules! define_weather_tile {
     ($tile_name:ident, { $( $field:ident : $ty:ty ),+ $(,)? }) => {
-        define_weather_tile!($tile_name, { $( $field : $ty ),+ } ; opt {});
+        define_weather_tile!(@build infallible, $tile_name, { $( $field : $ty ),+ } ; opt {});
     };
     ($tile_name:ident, { $( $field:ident : $ty:ty ),+ $(,)? } ; opt { $( $opt_field:ident : $opt_ty:ty ),* $(,)? }) => {
+        define_weather_tile!(@build fallible, $tile_name, { $( $field : $ty ),+ } ; opt { $( $opt_field : $opt_ty ),* });
+    };
+    (@build $mode:ident, $tile_name:ident, { $( $field:ident : $ty:ty ),+ $(,)? } ; opt { $( $opt_field:ident : $opt_ty:ty ),* $(,)? }) => {
         struct $tile_name<'a> {
             $( $field: &'a mut [$ty], )+
             $( $opt_field: Option<&'a mut [$opt_ty]>, )*
@@ -140,8 +143,12 @@ macro_rules! define_weather_tile {
                 let mut out = Vec::with_capacity(n_outer.saturating_mul(tiles_per_row));
                 $( let mut $field = self.$field.chunks_exact_mut(n_inner); )+
                 $( let mut $opt_field = self.$opt_field.map(|s| s.chunks_exact_mut(n_inner)); )*
-                for o in 0..n_outer {
-                    $( let mut $field = $field.next().expect("row slice").chunks_mut(tile_w); )+
+                let mut o = 0usize;
+                while let ( $( Some($field), )+ ) = ( $( $field.next(), )+ ) {
+                    if o >= n_outer {
+                        break;
+                    }
+                    $( let mut $field = $field.chunks_mut(tile_w); )+
                     $(
                         let mut $opt_field = $opt_field
                             .as_mut()
@@ -160,10 +167,15 @@ macro_rules! define_weather_tile {
                         ));
                         t_idx += 1;
                     }
+                    o += 1;
                 }
                 out
             }
 
+            define_weather_tile!(@dispatch $mode);
+        }
+    };
+    (@dispatch infallible) => {
             #[inline(never)]
             fn dispatch(
                 self,
@@ -206,7 +218,51 @@ macro_rules! define_weather_tile {
                     }
                 }
             }
-        }
+    };
+    (@dispatch fallible) => {
+            #[inline(never)]
+            fn dispatch_try(
+                self,
+                ncol: usize,
+                chunk_levels: usize,
+                n_outer: usize,
+                n_inner: usize,
+                run_1d: &(dyn Fn(usize, Self) -> Result<usize> + Sync),
+                run_strided: &(dyn Fn(usize, usize, Self) -> Result<usize> + Sync),
+            ) -> Result<usize> {
+                if ncol == 0 || chunk_levels == 0 || n_outer == 0 || n_inner == 0 {
+                    return Ok(0);
+                }
+                let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
+                let parallel = should_parallelize(ncol.saturating_mul(chunk_levels));
+                if n_inner == 1 {
+                    if !parallel {
+                        run_1d(0, self)
+                    } else {
+                        self.collect_1d(tile_w, ncol.div_ceil(tile_w))
+                            .into_par_iter()
+                            .enumerate()
+                            .map(|(t_idx, tile)| run_1d(t_idx * tile_w, tile))
+                            .try_reduce(|| 0usize, |a, b| Ok(a + b))
+                    }
+                } else if !parallel && n_outer == 1 && n_inner <= tile_w {
+                    run_strided(0, 0, self)
+                } else {
+                    let tiles = self.collect_strided(n_outer, n_inner, tile_w);
+                    if parallel {
+                        tiles
+                            .into_par_iter()
+                            .map(|(o, col_start, tile)| run_strided(o, col_start, tile))
+                            .try_reduce(|| 0usize, |a, b| Ok(a + b))
+                    } else {
+                        tiles
+                            .into_iter()
+                            .try_fold(0usize, |acc, (o, col_start, tile)| {
+                                Ok(acc + run_strided(o, col_start, tile)?)
+                            })
+                    }
+                }
+            }
     };
 }
 
@@ -3635,11 +3691,13 @@ impl<T: Copy> CandQueue<T> {
     }
 
     #[inline(always)]
-    fn read(&self, idx: usize) -> T {
+    fn read(&self, idx: usize) -> Option<T> {
         if idx < 2 {
-            self.inline[idx]
+            Some(self.inline[idx])
         } else {
-            self.spill.as_ref().expect("cand spill")[idx - 2]
+            self.spill
+                .as_deref()
+                .and_then(|sp| sp.get(idx - 2).copied())
         }
     }
 
@@ -3647,8 +3705,10 @@ impl<T: Copy> CandQueue<T> {
     fn write(&mut self, idx: usize, val: T) {
         if idx < 2 {
             self.inline[idx] = val;
-        } else {
-            self.spill.as_mut().expect("cand spill")[idx - 2] = val;
+        } else if let Some(sp) = self.spill.as_deref_mut() {
+            if let Some(slot) = sp.get_mut(idx - 2) {
+                *slot = val;
+            }
         }
     }
 
@@ -3684,7 +3744,7 @@ impl<T: Copy> CandQueue<T> {
     #[inline]
     fn first_where(&self, pred: impl Fn(&T) -> bool) -> Option<T> {
         for i in 0..(self.len as usize) {
-            let c = self.read(i);
+            let c = self.read(i)?;
             if pred(&c) {
                 return Some(c);
             }
@@ -3704,7 +3764,9 @@ impl<T: Copy> CandQueue<T> {
         }
         let mut w = 0usize;
         for r in 0..n {
-            let mut cand = self.read(r);
+            let Some(mut cand) = self.read(r) else {
+                break;
+            };
             match step_fn(&mut cand) {
                 CandStep::Failed => {}
                 CandStep::Pending | CandStep::Confirmed => {
@@ -4255,7 +4317,7 @@ impl StreamingTropopauseAccumulator {
                 &ctx,
             ),
             _ => unreachable!("validated mode 0..=4 and mode=2 always sets need_gpgeo=true"),
-        };
+        }?;
 
         *sm.done_count += newly_done;
         seam.commit_chunk_range(k_start, k_stop, 1)?;
@@ -4336,7 +4398,74 @@ struct TropopauseStepCtx {
     inv_rkappa: f64,
 }
 
+struct TropopauseTileRefs<'b> {
+    hist: &'b mut [TropColHist],
+    out_p: &'b mut [f64],
+    out_t: &'b mut [f64],
+    out_level: &'b mut [i32],
+    out_z: Option<&'b mut [f64]>,
+    done: &'b mut [u8],
+    q_hist: &'b mut [[f64; 2]],
+    q_lower_mask: &'b mut [QLowerMask],
+    phi_half: &'b mut [f64],
+    wmo: &'b mut [WmoColState],
+    wmo4: &'b mut [Wmo4ColState],
+}
+
 impl<'a> TropopauseTile<'a> {
+    fn resolve_refs<const MODE: u8, const NEED_GPGEO: bool>(
+        &mut self,
+    ) -> Result<TropopauseTileRefs<'_>> {
+        let q_hist = if MODE == 1 {
+            self.q_hist.as_deref_mut().ok_or_else(|| {
+                FullposError::InvalidArgument("missing tropopause q_hist".to_string())
+            })?
+        } else {
+            &mut []
+        };
+        let q_lower_mask = if MODE == 3 {
+            self.q_lower_mask.as_deref_mut().ok_or_else(|| {
+                FullposError::InvalidArgument("missing tropopause q_lower_mask".to_string())
+            })?
+        } else {
+            &mut []
+        };
+        let phi_half = if NEED_GPGEO {
+            self.phi_half.as_deref_mut().ok_or_else(|| {
+                FullposError::InvalidArgument("missing tropopause phi_half".to_string())
+            })?
+        } else {
+            &mut []
+        };
+        let wmo = if MODE == 2 {
+            self.wmo.as_deref_mut().ok_or_else(|| {
+                FullposError::InvalidArgument("missing tropopause wmo state".to_string())
+            })?
+        } else {
+            &mut []
+        };
+        let wmo4 = if MODE == 4 {
+            self.wmo4.as_deref_mut().ok_or_else(|| {
+                FullposError::InvalidArgument("missing tropopause wmo4 state".to_string())
+            })?
+        } else {
+            &mut []
+        };
+        Ok(TropopauseTileRefs {
+            hist: self.hist,
+            out_p: self.out_p,
+            out_t: self.out_t,
+            out_level: self.out_level,
+            out_z: self.out_z.as_deref_mut(),
+            done: self.done,
+            q_hist,
+            q_lower_mask,
+            phi_half,
+            wmo,
+            wmo4,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_mode<const MODE: u8, const NEED_GPGEO: bool>(
         self,
@@ -4352,8 +4481,13 @@ impl<'a> TropopauseTile<'a> {
         t_chunk: FloatSlice<'_>,
         q_chunk: Option<FloatSlice<'_>>,
         ctx: &TropopauseStepCtx,
-    ) -> usize {
-        self.dispatch(
+    ) -> Result<usize> {
+        if (MODE == 1 || MODE == 3) && q_chunk.is_none() {
+            return Err(FullposError::InvalidArgument(format!(
+                "tropopause mode={MODE} requires specific_humidity"
+            )));
+        }
+        self.dispatch_try(
             ncol,
             chunk_levels,
             n_outer,
@@ -4405,11 +4539,12 @@ impl<'a> TropopauseTile<'a> {
         t_chunk: FloatSlice<'_>,
         q_chunk: Option<FloatSlice<'_>>,
         ctx: &TropopauseStepCtx,
-    ) -> usize {
-        let tile_cols = self.done.len();
+    ) -> Result<usize> {
+        let mut refs = self.resolve_refs::<MODE, NEED_GPGEO>()?;
+        let tile_cols = refs.done.len();
         let mut tile_done = 0usize;
         for lj in 0..tile_cols {
-            if self.done[lj] != 0 {
+            if refs.done[lj] != 0 {
                 continue;
             }
             let j = col_start + lj;
@@ -4425,7 +4560,7 @@ impl<'a> TropopauseTile<'a> {
                 };
                 let tk = t_chunk.get_f64(off + lk);
                 let qk = q_chunk.map(|qc| qc.get_f64(off + lk));
-                if self.step_col::<MODE, NEED_GPGEO>(
+                if refs.step_col::<MODE, NEED_GPGEO>(
                     lj, ctx, k_glob, ak, bk, ps_j, p_top, p_bot, tk, qk,
                 ) {
                     tile_done += 1;
@@ -4433,7 +4568,7 @@ impl<'a> TropopauseTile<'a> {
                 }
             }
         }
-        tile_done
+        Ok(tile_done)
     }
 
     #[inline(never)]
@@ -4452,11 +4587,12 @@ impl<'a> TropopauseTile<'a> {
         t_chunk: FloatSlice<'_>,
         q_chunk: Option<FloatSlice<'_>>,
         ctx: &TropopauseStepCtx,
-    ) -> usize {
-        let tile_cols = self.done.len();
-        let mut active_cols = self.done.iter().filter(|&&d| d == 0).count();
+    ) -> Result<usize> {
+        let mut refs = self.resolve_refs::<MODE, NEED_GPGEO>()?;
+        let tile_cols = refs.done.len();
+        let mut active_cols = refs.done.iter().filter(|&&d| d == 0).count();
         if active_cols == 0 {
-            return 0;
+            return Ok(0);
         }
         let global_col_start = o * n_inner + col_start;
         let ps_row = &ps[global_col_start..global_col_start + tile_cols];
@@ -4477,14 +4613,14 @@ impl<'a> TropopauseTile<'a> {
             let t_row = t_chunk.read_slice_f64(row_off, tile_cols, &mut t_scratch);
             let q_row = q_chunk.map(|qc| qc.read_slice_f64(row_off, tile_cols, &mut q_scratch));
             for lj in 0..tile_cols {
-                if self.done[lj] != 0 {
+                if refs.done[lj] != 0 {
                     continue;
                 }
                 let ps_j = ps_row[lj];
                 let p_top = a0 + b0 * ps_j;
                 let p_bot = if is_bottom { ps_j } else { a1 + b1 * ps_j };
                 let qk = q_row.map(|qr| qr[lj]);
-                if self.step_col::<MODE, NEED_GPGEO>(
+                if refs.step_col::<MODE, NEED_GPGEO>(
                     lj, ctx, k_glob, ak, bk, ps_j, p_top, p_bot, t_row[lj], qk,
                 ) {
                     tile_done += 1;
@@ -4492,9 +4628,11 @@ impl<'a> TropopauseTile<'a> {
                 }
             }
         }
-        tile_done
+        Ok(tile_done)
     }
+}
 
+impl TropopauseTileRefs<'_> {
     #[inline(always)]
     fn record_output(&mut self, lj: usize, lvl: i32, p: f64, t: f64, phi: f64) {
         self.out_level[lj] = lvl;
@@ -4524,7 +4662,7 @@ impl<'a> TropopauseTile<'a> {
 
         let h = self.hist[lj];
         let confirmed_opt = {
-            let wmo = &mut self.wmo.as_deref_mut().expect("wmo state")[lj];
+            let wmo = &mut self.wmo[lj];
             let z1 = wmo.z1;
             wmo.queue.advance_with(
                 |cand| test_wmo_cand_at_level(cand, z_k, tk, z1, h.t1, gamma_wmo, check_depth),
@@ -4532,7 +4670,7 @@ impl<'a> TropopauseTile<'a> {
             )
         };
         if let Some(conf) = confirmed_opt {
-            let wmo = &mut self.wmo.as_deref_mut().expect("wmo state")[lj];
+            let wmo = &mut self.wmo[lj];
             wmo.confirmed = 1;
             wmo.queue.clear();
             self.done[lj] = 1;
@@ -4546,7 +4684,7 @@ impl<'a> TropopauseTile<'a> {
             return true;
         }
 
-        let wmo = &mut self.wmo.as_deref_mut().expect("wmo state")[lj];
+        let wmo = &mut self.wmo[lj];
         let dz = z_k - wmo.z1;
         if dz <= 0.0 {
             return false;
@@ -4555,6 +4693,7 @@ impl<'a> TropopauseTile<'a> {
         let z_mid = 0.5 * (z_k + wmo.z1);
         let lnp_mid = 0.5 * (ln_pf + wmo.ln_p1);
 
+        let mut immediate_out = None;
         if (p_min..=p_max).contains(&h.p1) && gamma <= gamma_wmo {
             let (z_cand, p_cand, t_cand) = eval_wmo_crossing_candidate(
                 gamma,
@@ -4606,9 +4745,7 @@ impl<'a> TropopauseTile<'a> {
                     CandStep::Confirmed if wmo.queue.is_empty() => {
                         wmo.confirmed = 1;
                         wmo.queue.clear();
-                        self.done[lj] = 1;
-                        self.record_output(lj, k_glob as i32 + 2, p_cand, t_cand, z_cand * ctx.rg);
-                        return true;
+                        immediate_out = Some((k_glob as i32 + 2, p_cand, t_cand, z_cand * ctx.rg));
                     }
                     CandStep::Confirmed | CandStep::Pending => {
                         wmo.queue.push(cand);
@@ -4617,7 +4754,13 @@ impl<'a> TropopauseTile<'a> {
                 }
             }
         }
+        if let Some((lvl, p, t, phi)) = immediate_out {
+            self.done[lj] = 1;
+            self.record_output(lj, lvl, p, t, phi);
+            return true;
+        }
 
+        let wmo = &mut self.wmo[lj];
         wmo.prev_gamma = gamma;
         wmo.prev_z_mid = z_mid;
         wmo.prev_lnp_mid = lnp_mid;
@@ -4640,7 +4783,7 @@ impl<'a> TropopauseTile<'a> {
         let dt_dz_thresh = -ctx.config.wmo_lapse_rate;
 
         let (zpmk, zpm, ztm, zdtdz, confirmed_opt) = {
-            let wmo4 = &mut self.wmo4.as_deref_mut().expect("wmo4 state")[lj];
+            let wmo4 = &mut self.wmo4[lj];
             let (zpmk, zpm, ztm, zdtdz) = eval_troplev_wmo_layer(
                 pk_up,
                 wmo4.p1_pow,
@@ -4657,9 +4800,8 @@ impl<'a> TropopauseTile<'a> {
             );
             (zpmk, zpm, ztm, zdtdz, conf)
         };
-
         if let Some(conf) = confirmed_opt {
-            let wmo4 = &mut self.wmo4.as_deref_mut().expect("wmo4 state")[lj];
+            let wmo4 = &mut self.wmo4[lj];
             wmo4.confirmed = 1;
             wmo4.queue.clear();
             self.done[lj] = 1;
@@ -4667,7 +4809,8 @@ impl<'a> TropopauseTile<'a> {
             return true;
         }
 
-        let wmo4 = &mut self.wmo4.as_deref_mut().expect("wmo4 state")[lj];
+        let mut immediate_out = None;
+        let wmo4 = &mut self.wmo4[lj];
         if zdtdz > dt_dz_thresh && zpm <= ctx.config.troplev_p_max_pa {
             let zptph = if wmo4.zdtdz0 < dt_dz_thresh {
                 let zag = (zdtdz - wmo4.zdtdz0) / (zpmk - wmo4.zpmk0);
@@ -4694,15 +4837,8 @@ impl<'a> TropopauseTile<'a> {
                     CandStep::Confirmed if wmo4.queue.is_empty() => {
                         wmo4.confirmed = 1;
                         wmo4.queue.clear();
-                        self.done[lj] = 1;
-                        self.record_output(
-                            lj,
-                            cand.jlev as i32,
-                            cand.p_out,
-                            cand.t_out,
-                            cand.phi_out,
-                        );
-                        return true;
+                        immediate_out =
+                            Some((cand.jlev as i32, cand.p_out, cand.t_out, cand.phi_out));
                     }
                     CandStep::Confirmed | CandStep::Pending => {
                         wmo4.queue.push(cand);
@@ -4711,7 +4847,13 @@ impl<'a> TropopauseTile<'a> {
                 }
             }
         }
+        if let Some((lvl, p, t, phi)) = immediate_out {
+            self.done[lj] = 1;
+            self.record_output(lj, lvl, p, t, phi);
+            return true;
+        }
 
+        let wmo4 = &mut self.wmo4[lj];
         wmo4.zpm0 = zpm;
         wmo4.zpmk0 = zpmk;
         wmo4.zdtdz0 = zdtdz;
@@ -4736,12 +4878,13 @@ impl<'a> TropopauseTile<'a> {
         h.p1 = pf;
         h.t1 = tk;
         if MODE == 1 {
-            let qh = &mut self.q_hist.as_deref_mut().expect("q_hist")[lj];
+            let qk = qk_opt.unwrap_or(0.0);
+            let qh = &mut self.q_hist[lj];
             qh[1] = qh[0];
-            qh[0] = qk_opt.expect("q_chunk");
+            qh[0] = qk;
         }
         if MODE == 2 {
-            let wmo = &mut self.wmo.as_deref_mut().expect("wmo state")[lj];
+            let wmo = &mut self.wmo[lj];
             wmo.z2 = wmo.z1;
             wmo.z1 = z_k;
             wmo.ln_p1 = ln_pf;
@@ -4764,11 +4907,8 @@ impl<'a> TropopauseTile<'a> {
         qk_opt: Option<f64>,
     ) -> bool {
         let pf = 0.5 * (p_top + p_bot);
-        if MODE == 3 {
-            let qk = qk_opt.expect("q_chunk");
-            if qk > ctx.config.troplev_q_lower {
-                self.q_lower_mask.as_deref_mut().expect("q_lower_mask")[lj].set(k_glob);
-            }
+        if MODE == 3 && qk_opt.unwrap_or(0.0) > ctx.config.troplev_q_lower {
+            self.q_lower_mask[lj].set(k_glob);
         }
         let (phi_f, z_k) = if NEED_GPGEO {
             let (lnpr, alph) = eval_gphpre_layer_fast(
@@ -4783,7 +4923,7 @@ impl<'a> TropopauseTile<'a> {
                 None => ctx.thermo.rd(),
             };
             let rt = r_val * tk;
-            let phi_half = &mut self.phi_half.as_deref_mut().expect("phi_half")[lj];
+            let phi_half = &mut self.phi_half[lj];
             let phi_b = *phi_half;
             let phi_full = phi_b + alph * rt;
             *phi_half = phi_b + lnpr * rt;
@@ -4797,16 +4937,15 @@ impl<'a> TropopauseTile<'a> {
             self.hist[lj].p1 = pf;
             self.hist[lj].t1 = tk;
             if MODE == 1 {
-                let qh = &mut self.q_hist.as_deref_mut().expect("q_hist")[lj];
-                qh[0] = qk_opt.expect("q_chunk");
+                self.q_hist[lj][0] = qk_opt.unwrap_or(0.0);
             }
             if MODE == 2 {
-                let wmo = &mut self.wmo.as_deref_mut().expect("wmo state")[lj];
+                let wmo = &mut self.wmo[lj];
                 wmo.z1 = z_k;
                 wmo.ln_p1 = fast_ln_f64(pf);
             }
             if MODE == 4 {
-                let wmo4 = &mut self.wmo4.as_deref_mut().expect("wmo4 state")[lj];
+                let wmo4 = &mut self.wmo4[lj];
                 wmo4.p1_pow = pf.powf(ctx.rkappa);
                 wmo4.phi1 = phi_f;
             }
@@ -4826,7 +4965,7 @@ impl<'a> TropopauseTile<'a> {
             if MODE == 4 {
                 let pk_up = pf.powf(ctx.rkappa);
                 let h_cur = self.hist[lj];
-                let p1_pow = self.wmo4.as_deref().expect("wmo4 state")[lj].p1_pow;
+                let p1_pow = self.wmo4[lj].p1_pow;
                 let (zpmk, zpm, _, zdtdz) = eval_troplev_wmo_layer(
                     pk_up,
                     p1_pow,
@@ -4837,7 +4976,7 @@ impl<'a> TropopauseTile<'a> {
                     ctx.rg,
                     ctx.rd,
                 );
-                let wmo4 = &mut self.wmo4.as_deref_mut().expect("wmo4 state")[lj];
+                let wmo4 = &mut self.wmo4[lj];
                 wmo4.zpm0 = zpm;
                 wmo4.zpmk0 = zpmk;
                 wmo4.zdtdz0 = zdtdz;
@@ -4869,11 +5008,11 @@ impl<'a> TropopauseTile<'a> {
         }
         if (ctx.config.troplev_p_min_pa..=ctx.config.troplev_p_max_pa).contains(&pf) {
             let hit = if MODE == 1 {
-                let qk = qk_opt.expect("q_chunk");
-                let q2 = self.q_hist.as_deref().expect("q_hist")[lj][1];
+                let qk = qk_opt.unwrap_or(0.0);
+                let q2 = self.q_hist[lj][1];
                 qk > ctx.config.troplev_q_min && q2 > ctx.config.troplev_q_lower
             } else if MODE == 3 {
-                let qk = qk_opt.expect("q_chunk");
+                let qk = qk_opt.unwrap_or(0.0);
                 if qk > ctx.config.troplev_q_min
                     && eval_troplev_stability_hit(
                         pf,
@@ -4912,7 +5051,7 @@ impl<'a> TropopauseTile<'a> {
                         p_prev_pow = p_next_pow;
                         jjlev += 1;
                     }
-                    self.q_lower_mask.as_deref().expect("q_lower_mask")[lj].get(jjlev - 1)
+                    self.q_lower_mask[lj].get(jjlev - 1)
                 } else {
                     false
                 }
@@ -4936,10 +5075,10 @@ impl<'a> TropopauseTile<'a> {
         }
 
         let can_exit = if MODE == 2 {
-            let wmo_empty = self.wmo.as_deref().expect("wmo state")[lj].queue.is_empty();
+            let wmo_empty = self.wmo[lj].queue.is_empty();
             pf < ctx.config.wmo_p_min_pa && pf < ctx.config.troplev_p_min_pa && wmo_empty
         } else if MODE == 4 {
-            let wmo4_st = &self.wmo4.as_deref().expect("wmo4 state")[lj];
+            let wmo4_st = &self.wmo4[lj];
             pf < ctx.config.troplev_p_min_pa
                 && h_cur.p1 < ctx.config.troplev_p_min_pa
                 && wmo4_st.zpm0 < ctx.config.troplev_p_min_pa

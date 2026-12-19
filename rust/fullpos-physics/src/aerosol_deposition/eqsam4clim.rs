@@ -1252,6 +1252,8 @@ pub fn diagnose_eqsam4clim_batch_with_constants<T: FullposFloat>(
                 rain_ph_in: 0.0,
             };
             let pt = eqsam4clim_core(&inp, &env);
+            // SAFETY: All 26 output buffers have length `n` and `i in start..end` lies in a
+            // disjoint tile of `0..n`, so writes are in bounds and thread-exclusive.
             unsafe {
                 p_aw.write(i, T::from_f64(pt.aer_water));
                 p_tw.write(i, T::from_f64(pt.total_water));
@@ -1814,6 +1816,8 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
                 let j = start + lj;
                 let idx = row + j;
                 if k < start_ks[lj] {
+                    // SAFETY: `paerph`, `pcloudph`, and `prainph` have length `full_n = nlev * ncol`;
+                    // `k < nlev` and `j = start + lj` is in a disjoint tile of `0..ncol`, so `idx` is in bounds.
                     unsafe {
                         p_aerph.write(idx, T::from_f64(opt_at(aer_ph_in, idx, 0.0)));
                         p_cloudph.write(idx, T::from_f64(opt_at(cloud_ph_in, idx, 0.0)));
@@ -1872,6 +1876,8 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
                 sum_no3_1[lj] += res.ptno3_1 * dp_val / env.g;
                 sum_no3_2[lj] += res.ptno3_2 * dp_val / env.g;
                 sum_nh4[lj] += res.ptnh4 * dp_val / env.g;
+                // SAFETY: All nine 3D output buffers have length `full_n = nlev * ncol`;
+                // `k < nlev` and `j = start + lj` is in a disjoint tile of `0..ncol`, so `idx` is in bounds.
                 unsafe {
                     p_tno3_1.write(idx, T::from_f64(res.ptno3_1));
                     p_tno3_2.write(idx, T::from_f64(res.ptno3_2));
@@ -1894,6 +1900,8 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
                 sum_nh4[lj] = f64::NAN;
                 pad_val[lj] = f64::NAN;
             }
+            // SAFETY: `pfno3_1`, `pfno3_2`, `pfnh4`, and `pad` have length `ncol`, and
+            // `j = start + lj` lies in this worker's disjoint tile `start..end` of `0..ncol`.
             unsafe {
                 p_fno3_1.write(j, T::from_f64(sum_no3_1[lj]));
                 p_fno3_2.write(j, T::from_f64(sum_no3_2[lj]));

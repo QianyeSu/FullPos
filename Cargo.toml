@@ -30,6 +30,7 @@ rustfft = "6.4"
 rayon = "1.12"
 num-complex = "0.4"
 thiserror = "2"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [profile.fast-test]
 inherits = "dev"

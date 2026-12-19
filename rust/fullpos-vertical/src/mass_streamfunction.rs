@@ -2596,8 +2596,17 @@ impl StreamingMassStreamfunctionState {
         ks: usize,
         _ke: usize,
     ) -> Result<()> {
-        let hyb = self.hyb.as_ref().unwrap();
-        let ps_all = self.ps.as_ref().unwrap();
+        let hyb = self.hyb.as_ref().ok_or_else(|| {
+            FullposError::InvalidArgument(
+                "StreamingMassStreamfunctionState: missing hybrid metadata".to_string(),
+            )
+        })?;
+        let ps_all = self.ps.as_ref().ok_or_else(|| {
+            FullposError::InvalidArgument(
+                "StreamingMassStreamfunctionState: missing surface pressure for hybrid mode"
+                    .to_string(),
+            )
+        })?;
         let ak = &hyb.ak;
         let bk = &hyb.bk;
         let nlev = self.nlev;
@@ -2773,7 +2782,11 @@ impl StreamingMassStreamfunctionState {
         chunk_levels: usize,
         ks: usize,
     ) -> Result<()> {
-        let p1d = self.p1d.as_ref().unwrap();
+        let p1d = self.p1d.as_ref().ok_or_else(|| {
+            FullposError::InvalidArgument(
+                "StreamingMassStreamfunctionState: missing 1D pressure metadata".to_string(),
+            )
+        })?;
         if p1d.reversed {
             return Err(FullposError::InvalidArgument(
                 "StreamingMassStreamfunctionState pressure mode expects ascending pressures (top-to-bottom)".to_string(),
@@ -2903,7 +2916,7 @@ impl StreamingMassStreamfunctionState {
         ensure_not_consumed(self.consumed)?;
         self.validate_barotropic_wind(barotropic_wind)?;
         let mut out = self.psi_accum.clone();
-        self.finalize_msf_in_place(&mut out, &self.active_count, barotropic_wind);
+        self.finalize_msf_in_place(&mut out, &self.active_count, barotropic_wind)?;
         Ok(out)
     }
 
@@ -2921,7 +2934,7 @@ impl StreamingMassStreamfunctionState {
         self.validate_barotropic_wind(barotropic_wind)?;
         let mut out = std::mem::take(&mut self.psi_accum);
         let cnt = std::mem::take(&mut self.active_count);
-        self.finalize_msf_in_place(&mut out, &cnt, barotropic_wind);
+        self.finalize_msf_in_place(&mut out, &cnt, barotropic_wind)?;
         drop(cnt);
         drop(std::mem::take(&mut self.poisoned));
         self.consumed = true;
@@ -2941,7 +2954,12 @@ impl StreamingMassStreamfunctionState {
         Ok(())
     }
 
-    fn finalize_msf_in_place(&self, out: &mut [f64], cnt: &[u64], barotropic_wind: Option<&[f64]>) {
+    fn finalize_msf_in_place(
+        &self,
+        out: &mut [f64],
+        cnt: &[u64],
+        barotropic_wind: Option<&[f64]>,
+    ) -> Result<()> {
         let n_plev = self.targets.n_plev;
         let n_axis = self.hmap.n_axis();
         let plane_out_len = n_plev * n_axis;
@@ -2964,7 +2982,7 @@ impl StreamingMassStreamfunctionState {
                     if poison_plane[j] != 0 {
                         continue;
                     }
-                    let (p_top_j, p_bot_j) = self.col_p_bounds(ps_plane, j);
+                    let (p_top_j, p_bot_j) = self.col_p_bounds(ps_plane, j)?;
                     let t0_j = if need_t0 { t0_plane[j] } else { 0.0 };
                     let bw_j = bw_plane.map_or(0.0, |s| s[j]);
 
@@ -3014,7 +3032,7 @@ impl StreamingMassStreamfunctionState {
                 if pflag == 0 {
                     continue;
                 }
-                let (p_top_j, p_bot_j) = self.col_p_bounds(ps_plane, j);
+                let (p_top_j, p_bot_j) = self.col_p_bounds(ps_plane, j)?;
                 for p_idx in 0..n_plev {
                     let pt = self.targets.sorted_pa[p_idx];
                     if pt < p_top_j
@@ -3027,18 +3045,29 @@ impl StreamingMassStreamfunctionState {
                 }
             }
         }
+        Ok(())
     }
 
     #[inline(always)]
-    fn col_p_bounds(&self, ps_plane: Option<&[f64]>, j: usize) -> (f64, f64) {
+    fn col_p_bounds(&self, ps_plane: Option<&[f64]>, j: usize) -> Result<(f64, f64)> {
         if let Some(ref hyb) = self.hyb {
-            let ps_j = ps_plane.unwrap()[j];
-            (hyb.ak[0] + hyb.bk[0] * ps_j, ps_j)
+            let ps_j = ps_plane.ok_or_else(|| {
+                FullposError::InvalidArgument(
+                    "StreamingMassStreamfunctionState: missing surface pressure for hybrid bounds"
+                        .to_string(),
+                )
+            })?[j];
+            Ok((hyb.ak[0] + hyb.bk[0] * ps_j, ps_j))
         } else {
-            let p1d = self.p1d.as_ref().unwrap();
+            let p1d = self.p1d.as_ref().ok_or_else(|| {
+                FullposError::InvalidArgument(
+                    "StreamingMassStreamfunctionState: missing 1D pressure metadata for bounds"
+                        .to_string(),
+                )
+            })?;
             let top = p1d.p_lo[0];
             let bot = pressure_1d_col_bot(p1d, ps_plane.map(|s| s[j]));
-            (top, bot)
+            Ok((top, bot))
         }
     }
 }

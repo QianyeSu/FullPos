@@ -35,8 +35,8 @@ use super::physics_cloud_optics_constants::{
     extract_mf_precip_constants, extract_mf_vis_constants,
 };
 use super::{
-    all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_typed, box_dict, opt_slices_of,
-    parse_enum_arg, slices_of,
+    all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_one, borrow_req_typed, box_dict,
+    opt_slices_of, parse_enum_arg, slices_of,
 };
 
 // ---------------------------------------------------------------------------
@@ -113,13 +113,10 @@ fn run_mcica_typed<'py, T: FfiFloat + FullposFloat>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let (nlev, ncol, bufs2d) = borrow_2d_cols::<T>(py, items_2d)?;
     let s2d = slices_of(&bufs2d);
-    let sfc = borrow_opt_typed::<T>(
-        py,
-        &[("pglat", Some(pglat)), ("pglon", Some(pglon))],
-        &[ncol],
-    )?;
-    let lat = sfc[0].as_ref().expect("some").as_slice();
-    let lon = sfc[1].as_ref().expect("some").as_slice();
+    let lat_b = borrow_req_one::<T>(py, "pglat", pglat, &[ncol])?;
+    let lon_b = borrow_req_one::<T>(py, "pglon", pglon, &[ncol])?;
+    let lat = lat_b.as_slice();
+    let lon = lon_b.as_slice();
     let res = detach_scoped(py, || {
         if is_clouds_mode {
             diagnose_mcica_clouds_batch_with_constants::<T>(

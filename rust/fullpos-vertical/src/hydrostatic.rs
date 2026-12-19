@@ -1041,7 +1041,7 @@ pub fn gprcp_kappa<T: FullposFloat>(q: &[T], ncol: usize, nlev: usize) -> Result
         nlev,
         resolve_custom_thermo(None)?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Compute `kappa = R / Cp` with custom [`ThermodynamicConstants`].
@@ -1057,7 +1057,7 @@ pub fn gprcp_kappa_with_constants<T: FullposFloat>(
         nlev,
         constants.into_effective_custom()?,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 #[inline(never)]
@@ -1302,7 +1302,7 @@ pub fn gppvo_with_gradients<T: FullposFloat>(
         include_theta_gradients,
         resolve_custom_thermo(None)?,
     )
-    .map(GppvoOutBufs::into_diagnostics)
+    .and_then(GppvoOutBufs::into_diagnostics)
 }
 
 /// Diagnose Ertel potential vorticity and moist-air potential temperature with custom
@@ -1346,7 +1346,7 @@ pub fn gppvo_with_gradients_and_constants<T: FullposFloat>(
         include_theta_gradients,
         constants.into_effective_custom()?,
     )
-    .map(GppvoOutBufs::into_diagnostics)
+    .and_then(GppvoOutBufs::into_diagnostics)
 }
 
 struct GppvoOutBufs {
@@ -1357,13 +1357,13 @@ struct GppvoOutBufs {
 }
 
 impl GppvoOutBufs {
-    fn into_diagnostics<T: FullposFloat>(self) -> PotentialVorticityDiagnostics<T> {
-        PotentialVorticityDiagnostics {
-            pv: self.pv.into_vec(),
-            theta: self.theta.into_vec(),
-            theta_l: self.theta_l.map(FloatOutBuf::into_vec),
-            theta_m: self.theta_m.map(FloatOutBuf::into_vec),
-        }
+    fn into_diagnostics<T: FullposFloat>(self) -> Result<PotentialVorticityDiagnostics<T>> {
+        Ok(PotentialVorticityDiagnostics {
+            pv: self.pv.into_vec()?,
+            theta: self.theta.into_vec()?,
+            theta_l: self.theta_l.map(FloatOutBuf::into_vec).transpose()?,
+            theta_m: self.theta_m.map(FloatOutBuf::into_vec).transpose()?,
+        })
     }
 }
 
@@ -1936,7 +1936,7 @@ pub fn gprh<T: FullposFloat>(
         rh_max,
         None,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Compute relative humidity `(ncol, nlev)` with custom [`ThermodynamicConstants`].
@@ -1971,7 +1971,7 @@ pub fn gprh_with_constants<T: FullposFloat>(
         rh_max,
         Some(constants),
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Compute model-level relative humidity `(ncol, nlev)` directly from hybrid `(ak, bk, ps)`
@@ -2002,7 +2002,7 @@ pub fn gprh_hybrid<T: FullposFloat>(
         rh_max,
         None,
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 /// Compute model-level relative humidity `(ncol, nlev)` with custom [`ThermodynamicConstants`].
@@ -2033,7 +2033,7 @@ pub fn gprh_hybrid_with_constants<T: FullposFloat>(
         rh_max,
         Some(constants),
     )
-    .map(FloatOutBuf::into_vec)
+    .and_then(FloatOutBuf::into_vec)
 }
 
 #[allow(clippy::too_many_arguments)]

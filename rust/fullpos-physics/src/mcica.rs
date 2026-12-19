@@ -693,15 +693,19 @@ pub fn tabulate_mcica_xcw(nmci1: usize, nmci2: usize) -> Result<McicaXcwTable> {
     tabulate_mcica_xcw_with_constants(nmci1, nmci2, &DEFAULT_MCICA_CONSTANTS)
 }
 
-fn default_xcw_table() -> &'static McicaXcwTable {
+fn default_xcw_table() -> Result<&'static McicaXcwTable> {
     static DEFAULT_XCW_TABLE: std::sync::OnceLock<McicaXcwTable> = std::sync::OnceLock::new();
-    DEFAULT_XCW_TABLE.get_or_init(|| {
-        tabulate_mcica_xcw_with_constants(
-            DEFAULT_MCICA_NMCI1,
-            DEFAULT_MCICA_NMCI2,
-            &DEFAULT_MCICA_CONSTANTS,
-        )
-        .expect("default McICA XCW table constants are valid")
+    if let Some(tbl) = DEFAULT_XCW_TABLE.get() {
+        return Ok(tbl);
+    }
+    let tbl = tabulate_mcica_xcw_with_constants(
+        DEFAULT_MCICA_NMCI1,
+        DEFAULT_MCICA_NMCI2,
+        &DEFAULT_MCICA_CONSTANTS,
+    )?;
+    let _ = DEFAULT_XCW_TABLE.set(tbl);
+    DEFAULT_XCW_TABLE.get().ok_or_else(|| {
+        FullposError::InvalidArgument("default McICA XCW table initialization failed".to_string())
     })
 }
 
@@ -778,7 +782,6 @@ struct McicaColParams<'a> {
     nlev: usize,
     ncol: usize,
     nx_loc: usize,
-    ldpph: bool,
     ldmaxran: bool,
     iday: i32,
     itim: i32,
@@ -798,6 +801,8 @@ fn fill_column_nan<T: FullposFloat>(
     p_snw: ColTilePtr<T>,
 ) {
     let nan_val = T::from_f64(f64::NAN);
+    // SAFETY: `kncldy` has length `ncol`, the 3D subcolumn arrays have length `nx_loc * nlev * ncol`,
+    // and `j` lies in this worker's disjoint column tile of `0..ncol`.
     unsafe {
         p_kncldy.write(j, 0);
         for ii in 0..nx_loc {
@@ -822,7 +827,9 @@ fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat
     i_base: usize,
     rng: &mut EcRandomStream,
     scratch: &mut ColScratch,
-    xcw: Option<&McicaXcwTable>,
+    tbl_data: &[f64],
+    tbl_nmci1: usize,
+    tbl_nmci2: usize,
     p_liq: ColTilePtr<T>,
     p_ice: ColTilePtr<T>,
     p_snw: ColTilePtr<T>,
@@ -830,11 +837,10 @@ fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat
     let mut i_loc: i32 = 1;
     let sub_stride = nlev * ncol;
     let mut sub_base = j;
-    let (tbl_data, tbl_nmci2, max_ind1_f) = if !LDPPH {
-        let tbl = xcw.expect("xcw validated when ldpph is false");
-        (tbl.data.as_slice(), tbl.nmci2, (tbl.nmci1 - 1) as f64)
+    let max_ind1_f = if !LDPPH {
+        tbl_nmci1.saturating_sub(1) as f64
     } else {
-        (&[][..], 0, 0.0)
+        0.0
     };
 
     for _ii in 0..nx_loc {
@@ -907,6 +913,9 @@ fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat
                 let snw_val = zcw * scratch.qsw[k];
 
                 let idx = sub_base + k * ncol;
+                // SAFETY: `p_liq`, `p_ice`, and `p_snw` have length `nx_loc * nlev * ncol`;
+                // `sub_base = ii * nlev * ncol + j` (`ii < nx_loc`), `k <= i_base < nlev`, and
+                // `j` lies in this worker's disjoint column tile of `0..ncol`.
                 unsafe {
                     p_liq.write(idx, T::from_f64(liq_val));
                     p_ice.write(idx, T::from_f64(ice_val));
@@ -966,6 +975,7 @@ fn mcica_column_core<T: FullposFloat>(
     }
 
     let (Some(i_top), Some(i_base)) = (top_opt, base_opt) else {
+        // SAFETY: `kncldy` has length `ncol` and `j` is exclusive to this worker's column tile.
         unsafe {
             p_kncldy.write(j, 0);
         }
@@ -989,8 +999,7 @@ fn mcica_column_core<T: FullposFloat>(
         }
     }
 
-    if !params.ldpph {
-        let tbl = params.xcw.expect("xcw validated when ldpph is false");
+    if let Some(tbl) = params.xcw {
         let max_ind2_f = (tbl.nmci2 - 1) as f64;
         for k in i_top..=i_base {
             let zrind2_raw = c.sigma_scale * scratch.sigma[k] - c.sigma_offset;
@@ -1012,25 +1021,50 @@ fn mcica_column_core<T: FullposFloat>(
     };
     let mut rng = EcRandomStream::new(seed);
 
-    let kncldy_val = match (params.ldmaxran, params.ldpph) {
-        (true, true) => run_mcica_subcolumns::<true, true, T>(
-            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, params.xcw, p_liq, p_ice,
+    let kncldy_val = match (params.ldmaxran, params.xcw) {
+        (true, None) => run_mcica_subcolumns::<true, true, T>(
+            j,
+            nlev,
+            ncol,
+            nx_loc,
+            i_top,
+            i_base,
+            &mut rng,
+            scratch,
+            &[],
+            0,
+            0,
+            p_liq,
+            p_ice,
             p_snw,
         ),
-        (true, false) => run_mcica_subcolumns::<true, false, T>(
-            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, params.xcw, p_liq, p_ice,
+        (true, Some(tbl)) => run_mcica_subcolumns::<true, false, T>(
+            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, &tbl.data, tbl.nmci1,
+            tbl.nmci2, p_liq, p_ice, p_snw,
+        ),
+        (false, None) => run_mcica_subcolumns::<false, true, T>(
+            j,
+            nlev,
+            ncol,
+            nx_loc,
+            i_top,
+            i_base,
+            &mut rng,
+            scratch,
+            &[],
+            0,
+            0,
+            p_liq,
+            p_ice,
             p_snw,
         ),
-        (false, true) => run_mcica_subcolumns::<false, true, T>(
-            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, params.xcw, p_liq, p_ice,
-            p_snw,
-        ),
-        (false, false) => run_mcica_subcolumns::<false, false, T>(
-            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, params.xcw, p_liq, p_ice,
-            p_snw,
+        (false, Some(tbl)) => run_mcica_subcolumns::<false, false, T>(
+            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, &tbl.data, tbl.nmci1,
+            tbl.nmci2, p_liq, p_ice, p_snw,
         ),
     };
 
+    // SAFETY: `kncldy` has length `ncol` and `j` is exclusive to this worker's column tile.
     unsafe {
         p_kncldy.write(j, kncldy_val);
     }
@@ -1171,7 +1205,7 @@ fn run_mcica_tiled<T: FullposFloat>(
     } else if let Some(ref tbl) = owned_xcw {
         Some(tbl)
     } else {
-        Some(default_xcw_table())
+        Some(default_xcw_table()?)
     };
 
     let iday = c.nindat % 100;
@@ -1180,7 +1214,6 @@ fn run_mcica_tiled<T: FullposFloat>(
         nlev,
         ncol,
         nx_loc,
-        ldpph,
         ldmaxran,
         iday,
         itim,

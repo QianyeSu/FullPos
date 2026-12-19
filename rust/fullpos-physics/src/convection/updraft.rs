@@ -789,6 +789,8 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
                 );
                 for k in 0..nlev {
                     let idx = k * ncol + j;
+                    // SAFETY: All 14 3D output buffers have length `n_full = nlev * ncol`;
+                    // `k < nlev` and `j in start..end` belongs exclusively to this worker's tile.
                     unsafe {
                         p_tu.write(idx, T::from_f64(sc.t_u[k]));
                         p_qu.write(idx, T::from_f64(sc.q_u[k]));
@@ -806,6 +808,8 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
                         p_klab.write(idx, sc.klab[k]);
                     }
                 }
+                // SAFETY: All six 2D output buffers have length `ncol` and `j in start..end`
+                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                 unsafe {
                     p_wm.write(j, T::from_f64(s.w_mean));
                     p_kct.write(j, s.kctop);
@@ -972,12 +976,16 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
                             kt_new = ikt_u;
                         }
                         let prev = arprc_in.map_or(0.0, |s| s[j].to_f64());
+                        // SAFETY: `kbasec`, `ktopc`, and `arprc` have length `ncol`, and
+                        // `j in start..end` belongs exclusively to this worker's disjoint tile.
                         unsafe {
                             p_kb.write(j, kb_new);
                             p_kt.write(j, kt_new);
                             p_ar.write(j, T::from_f64(prev + flux * znormr));
                         }
                     } else {
+                        // SAFETY: `kbasec`, `ktopc`, and `arprc` have length `ncol`, and
+                        // `j in start..end` belongs exclusively to this worker's disjoint tile.
                         unsafe {
                             p_kb.write(j, ikb_u);
                             p_kt.write(j, ikt_u);

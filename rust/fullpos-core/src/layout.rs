@@ -1,5 +1,15 @@
 //! Shared array layout, masking, and cache-blocked contiguous transpose helpers.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
 use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
@@ -62,10 +72,11 @@ pub fn apply_optional_mask_to_nan<T: FullposFloat>(
     }
     let mut masked = Vec::with_capacity(values.len());
     if m.len() == nsrc {
-        for f in 0..nfields {
-            let row = &values[f * nsrc..(f + 1) * nsrc];
-            for (&v, &ok) in row.iter().zip(m.iter()) {
-                masked.push(if ok { v } else { nan });
+        if nsrc > 0 {
+            for row in values.chunks_exact(nsrc).take(nfields) {
+                for (&v, &ok) in row.iter().zip(m.iter()) {
+                    masked.push(if ok { v } else { nan });
+                }
             }
         }
     } else {
@@ -78,7 +89,15 @@ pub fn apply_optional_mask_to_nan<T: FullposFloat>(
 
 /// Cache-blocked transpose from contiguous row-major `(rows, cols)` to Fortran column-major
 /// `(rows, cols)` layout (`dst[c * rows + r] = src[r * cols + c]`).
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "rows * cols <= usize::MAX verified via checked_mul; r < rows and c < cols"
+)]
 pub fn transpose_2d_row_to_col<T: Copy>(src: &[T], rows: usize, cols: usize) -> Vec<T> {
+    #[expect(
+        clippy::expect_used,
+        reason = "public infallible-return API; size overflow cannot return Result without breaking semver"
+    )]
     let expected = rows.checked_mul(cols).expect("2D transpose size overflow");
     assert_eq!(
         src.len(),
@@ -107,7 +126,15 @@ pub fn transpose_2d_row_to_col<T: Copy>(src: &[T], rows: usize, cols: usize) -> 
 }
 /// Cache-blocked transpose from contiguous row-major `(d0, d1, d2)` to Fortran column-major
 /// `(d0, d1, d2)` layout (`dst[(k * d1 + j) * d0 + i] = src[(i * d1 + j) * d2 + k]`).
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "d0 * d1 * d2 <= usize::MAX verified via checked_mul; i < d0, j < d1, k < d2"
+)]
 pub fn transpose_3d_row_to_col<T: Copy>(src: &[T], d0: usize, d1: usize, d2: usize) -> Vec<T> {
+    #[expect(
+        clippy::expect_used,
+        reason = "public infallible-return API; size overflow cannot return Result without breaking semver"
+    )]
     let expected = d0
         .checked_mul(d1)
         .and_then(|v| v.checked_mul(d2))
@@ -155,12 +182,15 @@ pub enum ColumnLayout {
 
 #[derive(Clone, Copy)]
 struct SyncUninitPtr<T>(*mut MaybeUninit<T>);
+// SAFETY: Callers write only to disjoint element indices across worker threads and synchronize before reading.
 unsafe impl<T> Send for SyncUninitPtr<T> {}
+// SAFETY: Callers write only to disjoint element indices across worker threads and synchronize before reading.
 unsafe impl<T> Sync for SyncUninitPtr<T> {}
 
 impl<T> SyncUninitPtr<T> {
     #[inline(always)]
     unsafe fn write_at(self, idx: usize, val: T) {
+        // SAFETY: Caller guarantees `idx` is within the destination allocation and disjoint from concurrent writes.
         unsafe {
             (*self.0.add(idx)).write(val);
         }
@@ -168,23 +198,28 @@ impl<T> SyncUninitPtr<T> {
 
     #[inline(always)]
     unsafe fn add(self, count: usize) -> *mut MaybeUninit<T> {
+        // SAFETY: Caller guarantees `count` stays within or one-past the destination allocation.
         unsafe { self.0.add(count) }
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct SyncConstBytePtr(pub *const u8);
+// SAFETY: Wraps a read-only pointer to an immutable source slice shared across threads.
 unsafe impl Send for SyncConstBytePtr {}
+// SAFETY: Wraps a read-only pointer to an immutable source slice shared across threads.
 unsafe impl Sync for SyncConstBytePtr {}
 
 impl SyncConstBytePtr {
     #[inline(always)]
     unsafe fn add(self, count: usize) -> *const u8 {
+        // SAFETY: Caller guarantees `count` stays within or one-past the source allocation.
         unsafe { self.0.add(count) }
     }
 
     #[inline(always)]
     unsafe fn offset(self, count: isize) -> *const u8 {
+        // SAFETY: Caller guarantees `count` stays within or one-past the source allocation.
         unsafe { self.0.offset(count) }
     }
 
@@ -201,12 +236,15 @@ impl SyncConstBytePtr {
 
 #[derive(Clone, Copy)]
 pub struct SyncMutBytePtr(pub *mut u8);
+// SAFETY: Callers write only to disjoint byte ranges across worker threads before synchronization.
 unsafe impl Send for SyncMutBytePtr {}
+// SAFETY: Callers write only to disjoint byte ranges across worker threads before synchronization.
 unsafe impl Sync for SyncMutBytePtr {}
 
 impl SyncMutBytePtr {
     #[inline(always)]
     unsafe fn add(self, count: usize) -> *mut u8 {
+        // SAFETY: Caller guarantees `count` stays within or one-past the destination allocation.
         unsafe { self.0.add(count) }
     }
 
@@ -227,11 +265,16 @@ fn alloc_uninit_vec<T>(len: usize) -> Vec<MaybeUninit<T>> {
 #[inline]
 unsafe fn assume_init_vec<T>(v: Vec<MaybeUninit<T>>) -> Vec<T> {
     let mut md = std::mem::ManuallyDrop::new(v);
+    // SAFETY: Caller guarantees all elements of `v` are initialized and `MaybeUninit<T>` has identical layout to `T`.
     unsafe { Vec::from_raw_parts(md.as_mut_ptr().cast::<T>(), md.len(), md.capacity()) }
 }
 
 /// Sequential L1/L2-tiled transpose `(rows, cols) -> (cols, rows)` into `MaybeUninit`.
 #[inline]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "bounded by src/dst slice dimensions rows * cols <= isize::MAX"
+)]
 fn transpose_2d_seq<S: Copy, D: Copy>(
     src: &[S],
     dst: &mut [MaybeUninit<D>],
@@ -254,6 +297,10 @@ fn transpose_2d_seq<S: Copy, D: Copy>(
 }
 
 /// Rayon-parallel L1/L2-tiled transpose `(rows, cols) -> (cols, rows)` into `MaybeUninit`.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "r < rows and c < cols with rows * cols bounded by src/dst slice length"
+)]
 fn transpose_2d_tiled<S: Copy + Sync, D: Copy + Send>(
     src: &[S],
     dst: &mut [MaybeUninit<D>],
@@ -279,8 +326,10 @@ fn transpose_2d_tiled<S: Copy + Sync, D: Copy + Send>(
                 for c0 in (0..cols).step_by(PACK_TILE_K) {
                     let c1 = (c0 + PACK_TILE_K).min(cols);
                     for r in r0..r1 {
+                        // SAFETY: `r < rows` and `rows * cols <= src.len()`, so `r * cols` is in-bounds.
                         let s_row = unsafe { src_p.cast::<S>().add(r * cols) };
                         for c in c0..c1 {
+                            // SAFETY: `c < cols` and `r < rows` map to an in-bounds `src` element and a unique `dst` slot.
                             unsafe {
                                 dst_p.write_at(c * rows + r, cast(*s_row.add(c)));
                             }
@@ -298,6 +347,7 @@ fn transpose_2d_tiled<S: Copy + Sync, D: Copy + Send>(
                     for c in c0..c1 {
                         let d_base = c * rows;
                         for r in r0..r1 {
+                            // SAFETY: `r < rows` and `c < cols` map to an in-bounds `src` element and a unique `dst` slot.
                             unsafe {
                                 let v = *src_p.cast::<S>().add(r * cols + c);
                                 dst_p.write_at(d_base + r, cast(v));
@@ -311,6 +361,10 @@ fn transpose_2d_tiled<S: Copy + Sync, D: Copy + Send>(
 }
 
 /// Pack C-contiguous `(n_outer, nlev, n_inner)` -> `LevCol` `(nlev, ncol)` or `ColLev` `(ncol, nlev)`.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "total == n_outer * nlev * n_inner > 0 guarantees nlev > 0 and all indices stay within total"
+)]
 pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
     src: &[S],
     n_outer: usize,
@@ -323,6 +377,7 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
     let total = nlev * ncol;
     let mut dst = alloc_uninit_vec::<D>(total);
     if total == 0 {
+        // SAFETY: `total == 0`, so `dst` is empty and vacuously initialized.
         return unsafe { assume_init_vec(dst) };
     }
     let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
@@ -335,6 +390,7 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
             } else if n_outer == 1 {
                 for_each_col_tile_work(total, total, |s, e| {
                     for i in s..e {
+                        // SAFETY: `i < total == src.len() == dst.len()` and each `i` is written by one tile worker.
                         unsafe {
                             dst_p.write_at(i, cast(*src_p.cast::<S>().add(i)));
                         }
@@ -349,6 +405,7 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
                         let s_off = (o * nlev + k) * n_inner;
                         let d_off = (k * n_outer + o) * n_inner;
                         for i in 0..n_inner {
+                            // SAFETY: `o < n_outer`, `k < nlev`, `i < n_inner`, so `s_off + i < total` and `d_off + i` is unique and `< total`.
                             unsafe {
                                 dst_p.write_at(d_off + i, cast(*src_p.cast::<S>().add(s_off + i)));
                             }
@@ -361,6 +418,7 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
             if n_inner == 1 {
                 for_each_col_tile_work(total, total, |s, e| {
                     for i in s..e {
+                        // SAFETY: `i < total == src.len() == dst.len()` and each `i` is written by one tile worker.
                         unsafe {
                             dst_p.write_at(i, cast(*src_p.cast::<S>().add(i)));
                         }
@@ -372,9 +430,11 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
                 let chunk = nlev * n_inner;
                 for_each_col_tile_work(n_outer, total, |o_start, o_end| {
                     for o in o_start..o_end {
+                        // SAFETY: `o < n_outer` guarantees `o * chunk + chunk <= total == src.len()`.
                         let s_o = unsafe {
                             std::slice::from_raw_parts(src_p.cast::<S>().add(o * chunk), chunk)
                         };
+                        // SAFETY: `o < n_outer` guarantees disjoint mutable destination slabs of length `chunk` within `dst`.
                         let d_o =
                             unsafe { std::slice::from_raw_parts_mut(dst_p.add(o * chunk), chunk) };
                         transpose_2d_seq(s_o, d_o, nlev, n_inner, cast);
@@ -383,10 +443,16 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
             }
         }
     }
+    // SAFETY: Every element `0..total` of `dst` was initialized across the disjoint worker ranges above.
     unsafe { assume_init_vec(dst) }
 }
 
 #[inline]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_wrap,
+    reason = "dim >= 1 when total > 0 and caller guarantees array byte offsets fit within isize"
+)]
 fn spatial_byte_offset(
     mut col: usize,
     spatial_shape: &[usize],
@@ -406,6 +472,11 @@ fn spatial_byte_offset(
 ///
 /// # Safety
 /// `src_p` must be valid for all offsets reachable by `shape` and `strides`.
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_wrap,
+    reason = "k < nlev fits in isize and total == nlev * ncol is bounded by caller's valid array allocation"
+)]
 pub unsafe fn pack_strided<S: Copy + Sync, D: Copy + Send>(
     src_p: SyncConstBytePtr,
     shape: &[usize],
@@ -431,6 +502,7 @@ pub unsafe fn pack_strided<S: Copy + Sync, D: Copy + Send>(
     let total = nlev * ncol;
     let mut dst = alloc_uninit_vec::<D>(total);
     if total == 0 {
+        // SAFETY: `total == 0`, so `dst` is empty and vacuously initialized.
         return unsafe { assume_init_vec(dst) };
     }
 
@@ -453,6 +525,7 @@ pub unsafe fn pack_strided<S: Copy + Sync, D: Copy + Send>(
                             let d_base = k * ncol;
                             let k_off = (k as isize) * v_stride;
                             for (ci, &c_off) in col_offsets.iter().enumerate() {
+                                // SAFETY: Caller guarantees `src_p` is valid for all strided offsets in `shape`, and `d_base + c0 + ci < total` is unique to this tile.
                                 unsafe {
                                     let val =
                                         src_p.offset(c_off + k_off).cast::<S>().read_unaligned();
@@ -465,6 +538,7 @@ pub unsafe fn pack_strided<S: Copy + Sync, D: Copy + Send>(
                         for (ci, &c_off) in col_offsets.iter().enumerate() {
                             let d_base = (c0 + ci) * nlev;
                             for k in k0..k1 {
+                                // SAFETY: Caller guarantees `src_p` is valid for all strided offsets in `shape`, and `d_base + k < total` is unique to this tile.
                                 unsafe {
                                     let val = src_p
                                         .offset(c_off + (k as isize) * v_stride)
@@ -479,10 +553,15 @@ pub unsafe fn pack_strided<S: Copy + Sync, D: Copy + Send>(
             }
         }
     });
+    // SAFETY: Every element `0..total` of `dst` was initialized across disjoint column tiles.
     unsafe { assume_init_vec(dst) }
 }
 
 /// Unpack C-contiguous 2D array into `(*spatial_before, nlev, *spatial_after)`.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "total == n_outer * nlev * n_inner > 0 guarantees nlev > 0 and all indices stay within total"
+)]
 pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
     src: &[T],
     n_outer: usize,
@@ -494,6 +573,7 @@ pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
     let total = nlev * ncol;
     let mut dst = alloc_uninit_vec::<T>(total);
     if total == 0 {
+        // SAFETY: `total == 0`, so `dst` is empty and vacuously initialized.
         return unsafe { assume_init_vec(dst) };
     }
     let id = |x: T| x;
@@ -512,6 +592,7 @@ pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
                         let k = idx % nlev;
                         let s_off = (k * n_outer + o) * n_inner;
                         let d_off = (o * nlev + k) * n_inner;
+                        // SAFETY: `o < n_outer` and `k < nlev` give non-overlapping in-bounds ranges of length `n_inner` in `src` and `dst`.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 src_p.cast::<T>().add(s_off),
@@ -530,9 +611,11 @@ pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
                 let chunk = nlev * n_inner;
                 for_each_col_tile_work(n_outer, total, |o_start, o_end| {
                     for o in o_start..o_end {
+                        // SAFETY: `o < n_outer` guarantees `o * chunk + chunk <= total == src.len()`.
                         let s_o = unsafe {
                             std::slice::from_raw_parts(src_p.cast::<T>().add(o * chunk), chunk)
                         };
+                        // SAFETY: `o < n_outer` guarantees disjoint mutable destination slabs of length `chunk` within `dst`.
                         let d_o =
                             unsafe { std::slice::from_raw_parts_mut(dst_p.add(o * chunk), chunk) };
                         transpose_2d_seq(s_o, d_o, n_inner, nlev, id);
@@ -541,6 +624,7 @@ pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
             }
         }
     }
+    // SAFETY: Every element `0..total` of `dst` was initialized across the disjoint branches above.
     unsafe { assume_init_vec(dst) }
 }
 
@@ -549,6 +633,11 @@ pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
 /// # Safety
 /// `src_p` must be valid for all offsets in `0..rows` and `0..cols` with strides `s0`, `s1`.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_wrap,
+    reason = "r < rows and c < cols fit in isize and r * cols + c < rows * cols by caller's valid-array contract"
+)]
 pub unsafe fn unpack_strided_2d<T: Copy + Send + Sync>(
     src_p: SyncConstBytePtr,
     rows: usize,
@@ -567,6 +656,7 @@ pub unsafe fn unpack_strided_2d<T: Copy + Send + Sync>(
         for r in r_start..r_end {
             let r_off = (r as isize) * s0;
             for c in 0..cols {
+                // SAFETY: Caller guarantees `src_p` is valid at `(r, c)` with strides `(s0, s1)`, and `r * cols + c < nelem` is unique to this tile.
                 unsafe {
                     let val = src_p
                         .offset(r_off + (c as isize) * s1)
@@ -577,6 +667,7 @@ pub unsafe fn unpack_strided_2d<T: Copy + Send + Sync>(
             }
         }
     });
+    // SAFETY: Every element `0..nelem` of `tmp` was initialized across disjoint row tiles.
     let tmp_init = unsafe { assume_init_vec(tmp) };
     unpack_c_contiguous(&tmp_init, n_outer, nlev, n_inner, layout)
 }
@@ -586,6 +677,10 @@ pub unsafe fn unpack_strided_2d<T: Copy + Send + Sync>(
 /// # Safety
 /// `dst_p` and `src_p` must be valid, non-overlapping, and cover the bounds implied by
 /// `dst_shape`, `src_shape`, `starts`, and `itemsize`.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "byte offsets and strides are bounded by caller-validated dst_shape/src_shape allocations"
+)]
 pub unsafe fn stitch_bytes_into(
     dst_p: SyncMutBytePtr,
     src_p: SyncConstBytePtr,
@@ -596,6 +691,7 @@ pub unsafe fn stitch_bytes_into(
 ) {
     let ndim = dst_shape.len();
     if ndim == 0 {
+        // SAFETY: `ndim == 0` scalar copy; caller guarantees `src_p` and `dst_p` are valid and non-overlapping for `itemsize` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(src_p.as_ptr(), dst_p.as_ptr(), itemsize);
         }
@@ -625,11 +721,13 @@ pub unsafe fn stitch_bytes_into(
             (0..n_chunks).into_par_iter().for_each(|ci| {
                 let off = ci * STITCH_CHUNK_BYTES;
                 let len = (total_bytes - off).min(STITCH_CHUNK_BYTES);
+                // SAFETY: `off + len <= total_bytes` and chunks `[off, off + len)` are disjoint across workers within caller-guaranteed non-overlapping bounds.
                 unsafe {
                     std::ptr::copy_nonoverlapping(src_p.add(off), dst_p.add(base_off + off), len);
                 }
             });
         } else {
+            // SAFETY: `total_bytes` lies within caller-guaranteed non-overlapping `src_p` and `dst_p` bounds.
             unsafe {
                 std::ptr::copy_nonoverlapping(src_p.as_ptr(), dst_p.add(base_off), total_bytes);
             }
@@ -651,6 +749,7 @@ pub unsafe fn stitch_bytes_into(
                 d_off += (starts[d] + idx) * dst_strides[d];
             }
             let s_off = o * row_bytes;
+            // SAFETY: Each outer slab index `o` maps to a unique, non-overlapping destination row range of `row_bytes` within caller-guaranteed bounds.
             unsafe {
                 std::ptr::copy_nonoverlapping(src_p.add(s_off), dst_p.add(d_off), row_bytes);
             }

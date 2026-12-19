@@ -684,13 +684,13 @@ impl StreamingColumnIntegralAccumulator {
         Ok(chunk_levels)
     }
 
-    fn check_p_chunk(
+    fn check_p_chunk<'a>(
         &self,
-        p_chunk: Option<FloatSlice<'_>>,
+        p_chunk: Option<FloatSlice<'a>>,
         p_is_1d: bool,
         expected_levels: usize,
         label: &str,
-    ) -> Result<()> {
+    ) -> Result<FloatSlice<'a>> {
         let Some(p_s) = p_chunk else {
             return Err(FullposError::InvalidArgument(format!(
                 "{label} pressure chunk is required for chunked pressure coordinate"
@@ -707,7 +707,7 @@ impl StreamingColumnIntegralAccumulator {
                 actual: p_s.len().to_string(),
             });
         }
-        Ok(())
+        Ok(p_s)
     }
 
     #[inline(never)]
@@ -727,8 +727,7 @@ impl StreamingColumnIntegralAccumulator {
 
         // Handle FullPressuresChunked via `ChunkSeamState` midpoint seam
         if matches!(self.coord, ColCoordKind::FullPressuresChunked { .. }) {
-            self.check_p_chunk(p_chunk, p_is_1d, chunk_levels, "p_full")?;
-            let p_s = p_chunk.unwrap();
+            let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels, "p_full")?;
             self.step_full_pressure_chunked_scalar(
                 k_start,
                 k_stop,
@@ -772,7 +771,7 @@ impl StreamingColumnIntegralAccumulator {
             ..
         } = self;
 
-        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev, true);
+        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev, true)?;
         let ps_opt = ps_optional.as_deref();
 
         if n_inner == 1 {
@@ -805,11 +804,11 @@ impl StreamingColumnIntegralAccumulator {
             if parallelize {
                 tiles
                     .into_par_iter()
-                    .for_each_init(TileScratch::new, |s, t| run_scalar_tile_1d(s, t, &ctx));
+                    .try_for_each_init(TileScratch::new, |s, t| run_scalar_tile_1d(s, t, &ctx))?;
             } else {
                 let mut scratch = TileScratch::new();
                 for tile in tiles {
-                    run_scalar_tile_1d(&mut scratch, tile, &ctx);
+                    run_scalar_tile_1d(&mut scratch, tile, &ctx)?;
                 }
             }
         } else {
@@ -1045,7 +1044,7 @@ impl StreamingColumnIntegralAccumulator {
             ..
         } = self;
 
-        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev, true);
+        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev, true)?;
         let ps_opt = ps_optional.as_deref();
 
         let ctx = IvtTileCtx {
@@ -1081,11 +1080,11 @@ impl StreamingColumnIntegralAccumulator {
             if parallelize {
                 tiles
                     .into_par_iter()
-                    .for_each_init(TileScratch::new, |s, t| run_ivt_tile_1d(s, t, &ctx));
+                    .try_for_each_init(TileScratch::new, |s, t| run_ivt_tile_1d(s, t, &ctx))?;
             } else {
                 let mut scratch = TileScratch::new();
                 for tile in tiles {
-                    run_ivt_tile_1d(&mut scratch, tile, &ctx);
+                    run_ivt_tile_1d(&mut scratch, tile, &ctx)?;
                 }
             }
         } else {
@@ -1108,11 +1107,11 @@ impl StreamingColumnIntegralAccumulator {
             if parallelize {
                 tiles
                     .into_par_iter()
-                    .for_each_init(TileScratch::new, |s, t| run_ivt_tile_strided(s, t, &ctx));
+                    .try_for_each_init(TileScratch::new, |s, t| run_ivt_tile_strided(s, t, &ctx))?;
             } else {
                 let mut scratch = TileScratch::new();
                 for tile in tiles {
-                    run_ivt_tile_strided(&mut scratch, tile, &ctx);
+                    run_ivt_tile_strided(&mut scratch, tile, &ctx)?;
                 }
             }
         }
@@ -1287,11 +1286,10 @@ impl StreamingColumnIntegralAccumulator {
                 ),
                 ColCoordKind::HalfPressuresChunked { hydro } => {
                     let rev = hydro.as_ref().is_some_and(|h| h.is_reversed());
+                    let p_src = ChunkedHalfSource::from_parts(p_1d_slice, p_nd_chunk, p_is_1d)?;
                     (
                         ColCoordView::ChunkedHalf {
-                            p_1d: p_1d_slice,
-                            p_nd: p_nd_chunk,
-                            p_is_1d,
+                            p_src,
                             nlev,
                             reversed: rev,
                             infer_reversed: hydro.is_none(),
@@ -1348,11 +1346,13 @@ impl StreamingColumnIntegralAccumulator {
                 if parallelize {
                     tiles
                         .into_par_iter()
-                        .for_each_init(TileScratch::new, |s, t| run_energy_tile_1d(s, t, &ctx));
+                        .try_for_each_init(TileScratch::new, |s, t| {
+                            run_energy_tile_1d(s, t, &ctx)
+                        })?;
                 } else {
                     let mut scratch = TileScratch::new();
                     for tile in tiles {
-                        run_energy_tile_1d(&mut scratch, tile, &ctx);
+                        run_energy_tile_1d(&mut scratch, tile, &ctx)?;
                     }
                 }
             } else {
@@ -1375,13 +1375,13 @@ impl StreamingColumnIntegralAccumulator {
                 if parallelize {
                     tiles
                         .into_par_iter()
-                        .for_each_init(TileScratch::new, |s, t| {
+                        .try_for_each_init(TileScratch::new, |s, t| {
                             run_energy_tile_strided(s, t, &ctx)
-                        });
+                        })?;
                 } else {
                     let mut scratch = TileScratch::new();
                     for tile in tiles {
-                        run_energy_tile_strided(&mut scratch, tile, &ctx);
+                        run_energy_tile_strided(&mut scratch, tile, &ctx)?;
                     }
                 }
             }
@@ -2145,24 +2145,31 @@ fn collect_tiles_strided<'a>(
     let mut r_cf = col_flags.chunks_exact_mut(n_inner);
     let mut r_ph = phi_half.map(|s| s.chunks_exact_mut(n_inner));
 
-    for o in 0..n_outer {
+    let mut o = 0usize;
+    while let (Some(a0), Some(y0), Some(n0), Some(cf)) =
+        (r_a0.next(), r_y0.next(), r_n0.next(), r_cf.next())
+    {
+        if o >= n_outer {
+            break;
+        }
         let row_tiles = collect_tiles_1d(
-            r_a0.next().unwrap(),
+            a0,
             r_a1.as_mut().and_then(Iterator::next),
             r_a2.as_mut().and_then(Iterator::next),
-            r_y0.next().unwrap(),
+            y0,
             r_y1.as_mut().and_then(Iterator::next),
             r_y2.as_mut().and_then(Iterator::next),
-            r_n0.next().unwrap(),
+            n0,
             r_n1.as_mut().and_then(Iterator::next),
             r_n2.as_mut().and_then(Iterator::next),
-            r_cf.next().unwrap(),
+            cf,
             r_ph.as_mut().and_then(Iterator::next),
             tile_w,
         );
         for (col_start, tile) in row_tiles {
             out.push((o, col_start, tile));
         }
+        o += 1;
     }
     out
 }
@@ -2242,21 +2249,25 @@ fn collect_seam_tiles_strided<'a>(
     let mut r_pp = p_prev.chunks_exact_mut(n_inner);
     let mut r_pc = p_curr.chunks_exact_mut(n_inner);
     let mut r_vc = v_curr.chunks_exact_mut(n_inner);
-    for o in 0..n_outer {
-        let row_tiles = collect_seam_tiles_1d(
-            r_a0.next().unwrap(),
-            r_y0.next().unwrap(),
-            r_n0.next().unwrap(),
-            r_cf.next().unwrap(),
-            r_cs.next().unwrap(),
-            r_pp.next().unwrap(),
-            r_pc.next().unwrap(),
-            r_vc.next().unwrap(),
-            tile_w,
-        );
+    let mut o = 0usize;
+    while let (Some(a0), Some(y0), Some(n0), Some(cf), Some(cs), Some(pp), Some(pc), Some(vc)) = (
+        r_a0.next(),
+        r_y0.next(),
+        r_n0.next(),
+        r_cf.next(),
+        r_cs.next(),
+        r_pp.next(),
+        r_pc.next(),
+        r_vc.next(),
+    ) {
+        if o >= n_outer {
+            break;
+        }
+        let row_tiles = collect_seam_tiles_1d(a0, y0, n0, cf, cs, pp, pc, vc, tile_w);
         for (col_start, tile) in row_tiles {
             out.push((o, col_start, tile));
         }
+        o += 1;
     }
     out
 }
@@ -2342,6 +2353,28 @@ fn eval_pressure_hydro(
 }
 
 #[derive(Clone, Copy)]
+enum ChunkedHalfSource<'a> {
+    P1d(&'a [f64]),
+    PNd(FloatSlice<'a>),
+}
+
+impl<'a> ChunkedHalfSource<'a> {
+    fn from_parts(p_1d: &'a [f64], p_nd: Option<FloatSlice<'a>>, p_is_1d: bool) -> Result<Self> {
+        if p_is_1d {
+            Ok(Self::P1d(p_1d))
+        } else {
+            let p_s = p_nd.ok_or_else(|| {
+                FullposError::InvalidArgument(
+                    "chunked half-pressure coordinate requires p_nd when p_is_1d is false"
+                        .to_string(),
+                )
+            })?;
+            Ok(Self::PNd(p_s))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum ColCoordView<'a> {
     Hybrid {
         ak: &'a [f64],
@@ -2361,9 +2394,7 @@ enum ColCoordView<'a> {
         is_full: bool,
     },
     ChunkedHalf {
-        p_1d: &'a [f64],
-        p_nd: Option<FloatSlice<'a>>,
-        p_is_1d: bool,
+        p_src: ChunkedHalfSource<'a>,
         nlev: usize,
         reversed: bool,
         infer_reversed: bool,
@@ -2378,8 +2409,8 @@ impl<'a> ColCoordView<'a> {
         p_is_1d: bool,
         nlev: usize,
         infer_reversed: bool,
-    ) -> Self {
-        match coord {
+    ) -> Result<Self> {
+        Ok(match coord {
             ColCoordKind::Hybrid { hydro } => Self::Hybrid {
                 ak: hydro.ak(),
                 bk: hydro.bk(),
@@ -2414,15 +2445,17 @@ impl<'a> ColCoordView<'a> {
                 is_full: true,
             },
             ColCoordKind::HalfPressuresChunked { hydro } => Self::ChunkedHalf {
-                p_1d,
-                p_nd,
-                p_is_1d,
+                p_src: ChunkedHalfSource::from_parts(p_1d, p_nd, p_is_1d)?,
                 nlev,
                 reversed: hydro.as_ref().is_some_and(|h| h.is_reversed()),
                 infer_reversed,
             },
-            ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
-        }
+            ColCoordKind::FullPressuresChunked { .. } => {
+                return Err(FullposError::InvalidArgument(
+                    "FullPressuresChunked is handled by the seam kernel".to_string(),
+                ));
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2433,7 +2466,7 @@ impl<'a> ColCoordView<'a> {
         k_glob: usize,
         lk: usize,
         col: usize,
-        p_col: Option<&[f64]>,
+        p_col: &[f64],
         need_hydro: bool,
         top_pressure: f64,
     ) -> LayerEval {
@@ -2516,18 +2549,14 @@ impl<'a> ColCoordView<'a> {
                 }
             }
             Self::ChunkedHalf {
-                p_1d,
-                p_is_1d,
+                p_src,
                 nlev,
                 reversed,
                 infer_reversed,
-                ..
             } => {
-                let (a, b) = if p_is_1d {
-                    (p_1d[lk], p_1d[lk + 1])
-                } else {
-                    let pc = p_col.expect("p_col validated");
-                    (pc[lk], pc[lk + 1])
+                let (a, b) = match p_src {
+                    ChunkedHalfSource::P1d(p_1d) => (p_1d[lk], p_1d[lk + 1]),
+                    ChunkedHalfSource::PNd(_) => (p_col[lk], p_col[lk + 1]),
                 };
                 if !a.is_finite() || !b.is_finite() {
                     return LayerEval {
@@ -2763,9 +2792,7 @@ fn eval_tile_level(
             }
         }
         ColCoordView::ChunkedHalf {
-            p_1d,
-            p_nd,
-            p_is_1d,
+            p_src,
             nlev,
             reversed,
             infer_reversed,
@@ -2775,128 +2802,136 @@ fn eval_tile_level(
             } else {
                 k_glob == nlev - 1
             };
-            if p_is_1d {
-                let a = p_1d[lk];
-                let b = p_1d[lk + 1];
-                if !a.is_finite() || !b.is_finite() {
-                    scratch.p_valid.resize(tile_cols, 0);
-                    scratch.p_valid[..tile_cols].fill(0);
-                    scratch.w[..tile_cols].fill(0.0);
-                    if need_hydro {
-                        scratch.hydro_valid[..tile_cols].fill(0);
-                    }
-                    all_p_valid = false;
-                    all_w_pos = false;
-                } else {
-                    let rev = if infer_reversed {
-                        reversed || b < a
-                    } else {
-                        reversed
-                    };
-                    let (lo, hi) = if !rev { (a, b) } else { (b, a) };
-                    if need_hydro {
-                        if let Some(ps_s) = bounds.ps {
-                            for (lj, &p_s) in ps_s.iter().enumerate().take(tile_cols) {
-                                let (hv, lp, al) =
-                                    eval_pressure_hydro(lo, hi, Some(p_s), is_top, top_pressure);
-                                scratch.hydro_valid[lj] = u8::from(hv);
-                                scratch.lnpr[lj] = lp;
-                                scratch.alph[lj] = al;
-                            }
-                        } else {
-                            let (lnpr, alph) = eval_gphpre_layer_fast(
-                                lo,
-                                hi,
-                                is_top,
-                                lo <= top_pressure,
-                                top_pressure,
-                            );
-                            scratch.hydro_valid[..tile_cols].fill(1);
-                            scratch.lnpr[..tile_cols].fill(lnpr);
-                            scratch.alph[..tile_cols].fill(alph);
+            match p_src {
+                ChunkedHalfSource::P1d(p_1d) => {
+                    let a = p_1d[lk];
+                    let b = p_1d[lk + 1];
+                    if !a.is_finite() || !b.is_finite() {
+                        scratch.p_valid.resize(tile_cols, 0);
+                        scratch.p_valid[..tile_cols].fill(0);
+                        scratch.w[..tile_cols].fill(0.0);
+                        if need_hydro {
+                            scratch.hydro_valid[..tile_cols].fill(0);
                         }
-                    }
-                    if !bounds.has_bounds {
-                        let w = hi - lo;
-                        scratch.w[..tile_cols].fill(w);
-                        all_w_pos = w > 0.0;
+                        all_p_valid = false;
+                        all_w_pos = false;
                     } else {
-                        for lj in 0..tile_cols {
-                            if let Some(w) =
-                                bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false)
-                            {
-                                scratch.w[lj] = w;
-                                all_w_pos &= w > 0.0;
-                            } else {
-                                if !any_err {
-                                    scratch.bound_err[..tile_cols].fill(0);
-                                    any_err = true;
+                        let rev = if infer_reversed {
+                            reversed || b < a
+                        } else {
+                            reversed
+                        };
+                        let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                        if need_hydro {
+                            if let Some(ps_s) = bounds.ps {
+                                for (lj, &p_s) in ps_s.iter().enumerate().take(tile_cols) {
+                                    let (hv, lp, al) = eval_pressure_hydro(
+                                        lo,
+                                        hi,
+                                        Some(p_s),
+                                        is_top,
+                                        top_pressure,
+                                    );
+                                    scratch.hydro_valid[lj] = u8::from(hv);
+                                    scratch.lnpr[lj] = lp;
+                                    scratch.alph[lj] = al;
                                 }
-                                scratch.w[lj] = 0.0;
-                                scratch.bound_err[lj] = 1;
-                                all_w_pos = false;
+                            } else {
+                                let (lnpr, alph) = eval_gphpre_layer_fast(
+                                    lo,
+                                    hi,
+                                    is_top,
+                                    lo <= top_pressure,
+                                    top_pressure,
+                                );
+                                scratch.hydro_valid[..tile_cols].fill(1);
+                                scratch.lnpr[..tile_cols].fill(lnpr);
+                                scratch.alph[..tile_cols].fill(alph);
+                            }
+                        }
+                        if !bounds.has_bounds {
+                            let w = hi - lo;
+                            scratch.w[..tile_cols].fill(w);
+                            all_w_pos = w > 0.0;
+                        } else {
+                            for lj in 0..tile_cols {
+                                if let Some(w) =
+                                    bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false)
+                                {
+                                    scratch.w[lj] = w;
+                                    all_w_pos &= w > 0.0;
+                                } else {
+                                    if !any_err {
+                                        scratch.bound_err[..tile_cols].fill(0);
+                                        any_err = true;
+                                    }
+                                    scratch.w[lj] = 0.0;
+                                    scratch.bound_err[lj] = 1;
+                                    all_w_pos = false;
+                                }
                             }
                         }
                     }
                 }
-            } else {
-                let p_s = p_nd.expect("p_nd validated");
-                let p_base = o * (chunk_levels + 1) * n_inner + col_start;
-                let p0_row = p_s.read_slice_f64(p_base + lk * n_inner, tile_cols, &mut scratch.p0);
-                let p1_row =
-                    p_s.read_slice_f64(p_base + (lk + 1) * n_inner, tile_cols, &mut scratch.p1);
-                for lj in 0..tile_cols {
-                    let a = p0_row[lj];
-                    let b = p1_row[lj];
-                    if !a.is_finite() || !b.is_finite() {
-                        if all_p_valid {
-                            scratch.p_valid.resize(tile_cols, 1);
-                            scratch.p_valid[..tile_cols].fill(1);
-                            all_p_valid = false;
+                ChunkedHalfSource::PNd(p_s) => {
+                    let p_base = o * (chunk_levels + 1) * n_inner + col_start;
+                    let p0_row =
+                        p_s.read_slice_f64(p_base + lk * n_inner, tile_cols, &mut scratch.p0);
+                    let p1_row =
+                        p_s.read_slice_f64(p_base + (lk + 1) * n_inner, tile_cols, &mut scratch.p1);
+                    for lj in 0..tile_cols {
+                        let a = p0_row[lj];
+                        let b = p1_row[lj];
+                        if !a.is_finite() || !b.is_finite() {
+                            if all_p_valid {
+                                scratch.p_valid.resize(tile_cols, 1);
+                                scratch.p_valid[..tile_cols].fill(1);
+                                all_p_valid = false;
+                            }
+                            scratch.p_valid[lj] = 0;
+                            scratch.w[lj] = 0.0;
+                            if need_hydro {
+                                scratch.hydro_valid[lj] = 0;
+                            }
+                            all_w_pos = false;
+                            continue;
                         }
-                        scratch.p_valid[lj] = 0;
-                        scratch.w[lj] = 0.0;
+                        let rev = if infer_reversed {
+                            reversed || b < a
+                        } else {
+                            reversed
+                        };
+                        let (lo, hi) = if !rev { (a, b) } else { (b, a) };
                         if need_hydro {
-                            scratch.hydro_valid[lj] = 0;
+                            let (hv, lp, al) = eval_pressure_hydro(
+                                lo,
+                                hi,
+                                bounds.ps.map(|s| s[lj]),
+                                is_top,
+                                top_pressure,
+                            );
+                            scratch.hydro_valid[lj] = u8::from(hv);
+                            scratch.lnpr[lj] = lp;
+                            scratch.alph[lj] = al;
                         }
-                        all_w_pos = false;
-                        continue;
-                    }
-                    let rev = if infer_reversed {
-                        reversed || b < a
-                    } else {
-                        reversed
-                    };
-                    let (lo, hi) = if !rev { (a, b) } else { (b, a) };
-                    if need_hydro {
-                        let (hv, lp, al) = eval_pressure_hydro(
-                            lo,
-                            hi,
-                            bounds.ps.map(|s| s[lj]),
-                            is_top,
-                            top_pressure,
-                        );
-                        scratch.hydro_valid[lj] = u8::from(hv);
-                        scratch.lnpr[lj] = lp;
-                        scratch.alph[lj] = al;
-                    }
-                    if !bounds.has_bounds {
-                        let w = hi - lo;
-                        scratch.w[lj] = w;
-                        all_w_pos &= w > 0.0;
-                    } else if let Some(w) =
-                        bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false)
-                    {
-                        scratch.w[lj] = w;
-                        all_w_pos &= w > 0.0;
-                    } else {
-                        if !any_err {
-                            scratch.bound_err[..tile_cols].fill(0);
-                            any_err = true;
+                        if !bounds.has_bounds {
+                            let w = hi - lo;
+                            scratch.w[lj] = w;
+                            all_w_pos &= w > 0.0;
+                        } else if let Some(w) =
+                            bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false)
+                        {
+                            scratch.w[lj] = w;
+                            all_w_pos &= w > 0.0;
+                        } else {
+                            if !any_err {
+                                scratch.bound_err[..tile_cols].fill(0);
+                                any_err = true;
+                            }
+                            scratch.w[lj] = 0.0;
+                            scratch.bound_err[lj] = 1;
+                            all_w_pos = false;
                         }
-                        scratch.w[lj] = 0.0;
-                        scratch.bound_err[lj] = 1;
-                        all_w_pos = false;
                     }
                 }
             }
@@ -2927,7 +2962,7 @@ fn run_scalar_tile_1d(
     scratch: &mut TileScratch,
     (col_start, tile): (usize, ColumnTile<'_>),
     ctx: &ScalarTileCtx<'_>,
-) {
+) -> Result<()> {
     let tile_cols = tile.acc0.len();
     let bounds = TileBounds::slice(ctx.p_top, ctx.p_bottom, ctx.ps_opt, col_start, tile_cols);
     match ctx.cview {
@@ -3079,6 +3114,21 @@ fn run_scalar_tile_1d(
             }
         }
         _ => {
+            let p_nd_chunk = if matches!(
+                ctx.cview,
+                ColCoordView::ChunkedHalf {
+                    p_src: ChunkedHalfSource::PNd(_),
+                    ..
+                }
+            ) {
+                Some(ctx.p_nd_chunk.ok_or_else(|| {
+                    FullposError::InvalidArgument(
+                        "p_col required for ND chunked half-pressure".to_string(),
+                    )
+                })?)
+            } else {
+                None
+            };
             for lj in 0..tile_cols {
                 if !ctx.skipna && tile.nan0[lj] != 0 {
                     continue;
@@ -3089,7 +3139,7 @@ fn run_scalar_tile_1d(
                     ctx.chunk_levels,
                     &mut scratch.v0,
                 );
-                let p_col = ctx.p_nd_chunk.map(|s| {
+                let p_col: &[f64] = p_nd_chunk.map_or(&[], |s| {
                     s.read_slice_f64(
                         j * (ctx.chunk_levels + 1),
                         ctx.chunk_levels + 1,
@@ -3130,6 +3180,7 @@ fn run_scalar_tile_1d(
             }
         }
     }
+    Ok(())
 }
 
 #[inline(never)]
@@ -3385,12 +3436,31 @@ fn run_ivt_tile_1d(
     scratch: &mut TileScratch,
     (col_start, mut tile): (usize, ColumnTile<'_>),
     ctx: &IvtTileCtx<'_>,
-) {
+) -> Result<()> {
     let tile_cols = tile.acc0.len();
     let bounds = TileBounds::slice(ctx.p_top, ctx.p_bottom, ctx.ps_opt, col_start, tile_cols);
-    let a1 = tile.acc1.as_deref_mut().expect("ivt acc1");
-    let y1 = tile.any1.as_deref_mut().expect("ivt any1");
-    let n1 = tile.nan1.as_deref_mut().expect("ivt nan1");
+    let a1 = tile.acc1.as_deref_mut().ok_or_else(|| {
+        FullposError::InvalidArgument("IVT requires acc1 tile buffer".to_string())
+    })?;
+    let y1 = tile.any1.as_deref_mut().ok_or_else(|| {
+        FullposError::InvalidArgument("IVT requires any1 tile buffer".to_string())
+    })?;
+    let n1 = tile.nan1.as_deref_mut().ok_or_else(|| {
+        FullposError::InvalidArgument("IVT requires nan1 tile buffer".to_string())
+    })?;
+    let p_nd_chunk = if matches!(
+        ctx.cview,
+        ColCoordView::ChunkedHalf {
+            p_src: ChunkedHalfSource::PNd(_),
+            ..
+        }
+    ) {
+        Some(ctx.p_nd_chunk.ok_or_else(|| {
+            FullposError::InvalidArgument("p_col required for ND chunked half-pressure".to_string())
+        })?)
+    } else {
+        None
+    };
     for lj in 0..tile_cols {
         if !ctx.skipna && (tile.nan0[lj] != 0 || n1[lj] != 0) {
             continue;
@@ -3406,7 +3476,7 @@ fn run_ivt_tile_1d(
         let v_col = ctx
             .v_chunk
             .read_slice_f64(off, ctx.chunk_levels, &mut scratch.v2);
-        let p_col = ctx.p_nd_chunk.map(|s| {
+        let p_col: &[f64] = p_nd_chunk.map_or(&[], |s| {
             s.read_slice_f64(
                 j * (ctx.chunk_levels + 1),
                 ctx.chunk_levels + 1,
@@ -3452,6 +3522,7 @@ fn run_ivt_tile_1d(
             }
         }
     }
+    Ok(())
 }
 
 #[inline(never)]
@@ -3459,7 +3530,7 @@ fn run_ivt_tile_strided(
     scratch: &mut TileScratch,
     (o, col_start, mut tile): (usize, usize, ColumnTile<'_>),
     ctx: &IvtTileCtx<'_>,
-) {
+) -> Result<()> {
     let tile_cols = tile.acc0.len();
     let bounds = TileBounds::slice(
         ctx.p_top,
@@ -3469,9 +3540,15 @@ fn run_ivt_tile_strided(
         tile_cols,
     );
     let base = o * ctx.chunk_levels * ctx.n_inner + col_start;
-    let a1 = tile.acc1.as_deref_mut().expect("ivt acc1");
-    let y1 = tile.any1.as_deref_mut().expect("ivt any1");
-    let n1 = tile.nan1.as_deref_mut().expect("ivt nan1");
+    let a1 = tile.acc1.as_deref_mut().ok_or_else(|| {
+        FullposError::InvalidArgument("IVT requires acc1 tile buffer".to_string())
+    })?;
+    let y1 = tile.any1.as_deref_mut().ok_or_else(|| {
+        FullposError::InvalidArgument("IVT requires any1 tile buffer".to_string())
+    })?;
+    let n1 = tile.nan1.as_deref_mut().ok_or_else(|| {
+        FullposError::InvalidArgument("IVT requires nan1 tile buffer".to_string())
+    })?;
     for lk in 0..ctx.chunk_levels {
         let k_glob = ctx.k_start + lk;
         let row_off = base + lk * ctx.n_inner;
@@ -3535,6 +3612,7 @@ fn run_ivt_tile_strided(
             }
         }
     }
+    Ok(())
 }
 
 struct EnergyTileCtx<'a> {
@@ -3564,9 +3642,22 @@ fn run_energy_tile_1d(
     scratch: &mut TileScratch,
     (col_start, mut tile): (usize, ColumnTile<'_>),
     ctx: &EnergyTileCtx<'_>,
-) {
+) -> Result<()> {
     let tile_cols = tile.acc0.len();
     let bounds = TileBounds::slice(ctx.p_top, ctx.p_bottom, ctx.ps_opt, col_start, tile_cols);
+    let p_nd_chunk = if matches!(
+        ctx.cview,
+        ColCoordView::ChunkedHalf {
+            p_src: ChunkedHalfSource::PNd(_),
+            ..
+        }
+    ) {
+        Some(ctx.p_nd_chunk.ok_or_else(|| {
+            FullposError::InvalidArgument("p_col required for ND chunked half-pressure".to_string())
+        })?)
+    } else {
+        None
+    };
     for lj in 0..tile_cols {
         let j = col_start + lj;
         let off = j * ctx.chunk_levels;
@@ -3585,7 +3676,7 @@ fn run_energy_tile_1d(
         let v_col = ctx
             .v_chunk
             .map(|s| s.read_slice_f64(off, ctx.chunk_levels, &mut scratch.v4));
-        let p_col = ctx.p_nd_chunk.map(|s| {
+        let p_col: &[f64] = p_nd_chunk.map_or(&[], |s| {
             s.read_slice_f64(
                 j * (ctx.chunk_levels + 1),
                 ctx.chunk_levels + 1,
@@ -3627,7 +3718,7 @@ fn run_energy_tile_1d(
                 ctx.has_q,
                 phi_explicit,
                 uv,
-                Some(&mut phi_b),
+                &mut phi_b,
                 ctx.thermo,
                 ctx.skipna,
             );
@@ -3636,6 +3727,7 @@ fn run_energy_tile_1d(
             ph[lj] = phi_b;
         }
     }
+    Ok(())
 }
 
 #[inline(never)]
@@ -3643,7 +3735,7 @@ fn run_energy_tile_strided(
     scratch: &mut TileScratch,
     (o, col_start, mut tile): (usize, usize, ColumnTile<'_>),
     ctx: &EnergyTileCtx<'_>,
-) {
+) -> Result<()> {
     let tile_cols = tile.acc0.len();
     let bounds = TileBounds::slice(
         ctx.p_top,
@@ -3653,6 +3745,13 @@ fn run_energy_tile_strided(
         tile_cols,
     );
     let base = o * ctx.chunk_levels * ctx.n_inner + col_start;
+    let mut phi_half_buf = tile.phi_half.take();
+    if ctx.need_hydro && phi_half_buf.is_none() {
+        return Err(FullposError::InvalidArgument(
+            "ColumnEnergy hydrostatic mode requires phi_half buffer".to_string(),
+        ));
+    }
+    let mut dummy_phi = 0.0_f64;
 
     for step_i in 0..ctx.chunk_levels {
         let lk = if !ctx.reversed {
@@ -3722,6 +3821,10 @@ fn run_energy_tile_strided(
                 (Some(us), Some(vs)) => Some((us[lj], vs[lj])),
                 _ => None,
             };
+            let phi_b_slot = match phi_half_buf.as_deref_mut() {
+                Some(ph) => &mut ph[lj],
+                None => &mut dummy_phi,
+            };
             energy_step_col(
                 &mut tile,
                 lj,
@@ -3731,12 +3834,13 @@ fn run_energy_tile_strided(
                 ctx.has_q,
                 phi_explicit,
                 uv,
-                None,
+                phi_b_slot,
                 ctx.thermo,
                 ctx.skipna,
             );
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3850,7 +3954,7 @@ fn energy_step_col(
     has_q: bool,
     phi_explicit: Option<f64>,
     uv: Option<(f64, f64)>,
-    phi_b_reg: Option<&mut f64>,
+    phi_b: &mut f64,
     thermo: CustomThermo,
     skipna: bool,
 ) {
@@ -3864,24 +3968,9 @@ fn energy_step_col(
 
     let phi_k = match phi_explicit {
         Some(pk) => pk,
-        None if ev.hydro_valid => match phi_b_reg {
-            Some(phi_b) => {
-                step_hydrostatic_phi_layer(tk, qk, has_q, ev.lnpr, ev.alph, skipna, thermo, phi_b)
-            }
-            None => {
-                let ph = tile.phi_half.as_deref_mut().expect("phi_half");
-                step_hydrostatic_phi_layer(
-                    tk,
-                    qk,
-                    has_q,
-                    ev.lnpr,
-                    ev.alph,
-                    skipna,
-                    thermo,
-                    &mut ph[lj],
-                )
-            }
-        },
+        None if ev.hydro_valid => {
+            step_hydrostatic_phi_layer(tk, qk, has_q, ev.lnpr, ev.alph, skipna, thermo, phi_b)
+        }
         None => 0.0,
     };
 

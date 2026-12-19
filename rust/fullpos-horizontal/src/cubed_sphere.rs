@@ -1295,9 +1295,9 @@ fn cubed_quad_to_lon_z_polys(
                 }
                 pts.push([lam, p[2]]);
             }
-            if pts.len() >= 2 {
-                let lam_last = pts.last().unwrap()[0];
-                let lam_first = pts[0][0];
+            if let &[first, .., last] = pts.as_slice() {
+                let lam_last = last[0];
+                let lam_first = first[0];
                 if (lam_last - lam_first).abs() > 1.0e-12 {
                     pts.push([lam_last, z_pole]);
                     pts.push([lam_first, z_pole]);

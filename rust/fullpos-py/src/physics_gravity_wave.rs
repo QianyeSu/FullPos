@@ -217,23 +217,28 @@ fn gwd_fields_to_dict<'py>(
     let mut def = RustGravityWaveConstants::default();
     let d = PyDict::new(py);
     for &key in GWD_ALL_FIELDS {
-        if let Some((_, slot)) = gwd_f64_mut(&mut copy_c, key) {
-            let (_, dslot) = gwd_f64_mut(&mut def, key).expect("known f64 field");
+        if let (Some((_, slot)), Some((_, dslot))) =
+            (gwd_f64_mut(&mut copy_c, key), gwd_f64_mut(&mut def, key))
+        {
             if !only_overrides || *slot != *dslot {
                 d.set_item(key, *slot)?;
             }
-        } else if let Some((_, slot)) = gwd_usize_mut(&mut copy_c, key) {
-            let (_, dslot) = gwd_usize_mut(&mut def, key).expect("known usize field");
+        } else if let (Some((_, slot)), Some((_, dslot))) = (
+            gwd_usize_mut(&mut copy_c, key),
+            gwd_usize_mut(&mut def, key),
+        ) {
             if !only_overrides || *slot != *dslot {
                 d.set_item(key, *slot)?;
             }
-        } else if let Some((_, slot)) = gwd_i32_mut(&mut copy_c, key) {
-            let (_, dslot) = gwd_i32_mut(&mut def, key).expect("known i32 field");
+        } else if let (Some((_, slot)), Some((_, dslot))) =
+            (gwd_i32_mut(&mut copy_c, key), gwd_i32_mut(&mut def, key))
+        {
             if !only_overrides || *slot != *dslot {
                 d.set_item(key, *slot)?;
             }
-        } else if let Some((_, slot)) = gwd_bool_mut(&mut copy_c, key) {
-            let (_, dslot) = gwd_bool_mut(&mut def, key).expect("known bool field");
+        } else if let (Some((_, slot)), Some((_, dslot))) =
+            (gwd_bool_mut(&mut copy_c, key), gwd_bool_mut(&mut def, key))
+        {
             if !only_overrides || *slot != *dslot {
                 d.set_item(key, *slot)?;
             }

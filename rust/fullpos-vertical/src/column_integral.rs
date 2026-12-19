@@ -200,22 +200,24 @@ impl ColOutBuf {
     }
 
     #[inline]
-    fn into_vec<T: ZeroAllocFloat>(self) -> Vec<T> {
+    fn into_vec<T: ZeroAllocFloat>(self) -> Result<Vec<T>> {
         let mut out = Vec::<T>::new();
         let out_any: &mut dyn Any = &mut out;
         match self {
             Self::F32(v) => {
-                *out_any
-                    .downcast_mut::<Vec<f32>>()
-                    .expect("ColOutBuf::F32 must match T = f32") = v;
+                let dst = out_any.downcast_mut::<Vec<f32>>().ok_or_else(|| {
+                    FullposError::InvalidArgument("ColOutBuf::F32 must match T = f32".to_string())
+                })?;
+                *dst = v;
             }
             Self::F64(v) => {
-                *out_any
-                    .downcast_mut::<Vec<f64>>()
-                    .expect("ColOutBuf::F64 must match T = f64") = v;
+                let dst = out_any.downcast_mut::<Vec<f64>>().ok_or_else(|| {
+                    FullposError::InvalidArgument("ColOutBuf::F64 must match T = f64".to_string())
+                })?;
+                *dst = v;
             }
         }
-        out
+        Ok(out)
     }
 
     #[inline]
@@ -1787,7 +1789,7 @@ pub fn column_integral_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat
         thermo,
         ColOutBuf::zeroed::<T>,
     )?;
-    Ok(out.into_vec())
+    out.into_vec()
 }
 
 #[inline(never)]
@@ -2805,7 +2807,7 @@ pub fn diagnose_ivt_strided_with_constants<T: ZeroAllocFloat, P: FullposFloat>(
         thermo,
         ColOutBuf::zeroed::<T>,
     )?;
-    Ok((out_u.into_vec(), out_v.into_vec(), out_mag.into_vec()))
+    Ok((out_u.into_vec()?, out_v.into_vec()?, out_mag.into_vec()?))
 }
 
 #[inline(never)]
@@ -3072,6 +3074,21 @@ fn fill_nan_opt(opt: &mut Option<ColOutBuf>) {
     }
 }
 
+#[inline]
+fn next_opt_col_chunk<'a>(
+    chunks: &mut Option<std::vec::IntoIter<ColOutMut<'a>>>,
+    label: &str,
+) -> Result<Option<ColOutMut<'a>>> {
+    chunks
+        .as_mut()
+        .map(|it| {
+            it.next().ok_or_else(|| {
+                FullposError::InvalidArgument(format!("missing {label} output chunk"))
+            })
+        })
+        .transpose()
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run_energy_1d_tiles<C: Sync, S>(
     out_dse: &mut ColOutBuf,
@@ -3089,7 +3106,7 @@ fn run_energy_1d_tiles<C: Sync, S>(
         &mut Option<ColOutMut<'_>>,
         &mut Option<ColOutMut<'_>>,
     ),
-) {
+) -> Result<()> {
     if should_parallelize(ncol * nlev) {
         let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
         let d_chunks = out_dse.as_mut().into_chunks(vertical_tile);
@@ -3106,8 +3123,8 @@ fn run_energy_1d_tiles<C: Sync, S>(
             Option<ColOutMut<'_>>,
         )> = Vec::with_capacity(d_chunks.len());
         for (t, cd) in d_chunks.into_iter().enumerate() {
-            let cm = m_chunks.as_mut().map(|it| it.next().expect("mse chunk"));
-            let ck = k_chunks.as_mut().map(|it| it.next().expect("ke chunk"));
+            let cm = next_opt_col_chunk(&mut m_chunks, "mse")?;
+            let ck = next_opt_col_chunk(&mut k_chunks, "ke")?;
             tiles.push((t * vertical_tile, cd, cm, ck));
         }
         tiles
@@ -3121,6 +3138,7 @@ fn run_energy_1d_tiles<C: Sync, S>(
         let mut ck = out_ke.as_mut().map(ColOutBuf::as_mut);
         run_tile(ctx, &mut sc, 0, &mut out_dse.as_mut(), &mut cm, &mut ck);
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -3162,14 +3180,14 @@ fn run_energy_strided_tiles<C: Sync, S>(
             Option<ColOutMut<'_>>,
         )> = Vec::with_capacity(n_outer * n_inner.div_ceil(strided_tile));
         for (o, od) in d_rows.into_iter().enumerate() {
-            let om = m_rows.as_mut().map(|it| it.next().expect("mse row"));
-            let ok = k_rows.as_mut().map(|it| it.next().expect("ke row"));
+            let om = next_opt_col_chunk(&mut m_rows, "mse row")?;
+            let ok = next_opt_col_chunk(&mut k_rows, "ke row")?;
             let d_segs = od.into_chunks(strided_tile);
             let mut m_segs = om.map(|s| s.into_chunks(strided_tile).into_iter());
             let mut k_segs = ok.map(|s| s.into_chunks(strided_tile).into_iter());
             for (t_idx, ds) in d_segs.into_iter().enumerate() {
-                let ms = m_segs.as_mut().map(|it| it.next().expect("mse seg"));
-                let ks = k_segs.as_mut().map(|it| it.next().expect("ke seg"));
+                let ms = next_opt_col_chunk(&mut m_segs, "mse seg")?;
+                let ks = next_opt_col_chunk(&mut k_segs, "ke seg")?;
                 tiles.push((o, t_idx * strided_tile, ds, ms, ks));
             }
         }
@@ -3182,14 +3200,14 @@ fn run_energy_strided_tiles<C: Sync, S>(
     } else {
         let mut sc = init_sc();
         for (o, od) in d_rows.into_iter().enumerate() {
-            let om = m_rows.as_mut().map(|it| it.next().expect("mse row"));
-            let ok = k_rows.as_mut().map(|it| it.next().expect("ke row"));
+            let om = next_opt_col_chunk(&mut m_rows, "mse row")?;
+            let ok = next_opt_col_chunk(&mut k_rows, "ke row")?;
             let d_segs = od.into_chunks(strided_tile);
             let mut m_segs = om.map(|s| s.into_chunks(strided_tile).into_iter());
             let mut k_segs = ok.map(|s| s.into_chunks(strided_tile).into_iter());
             for (t_idx, mut ds) in d_segs.into_iter().enumerate() {
-                let mut ms = m_segs.as_mut().map(|it| it.next().expect("mse seg"));
-                let mut ks = k_segs.as_mut().map(|it| it.next().expect("ke seg"));
+                let mut ms = next_opt_col_chunk(&mut m_segs, "mse seg")?;
+                let mut ks = next_opt_col_chunk(&mut k_segs, "ke seg")?;
                 run_tile(
                     ctx,
                     &mut sc,
@@ -4560,10 +4578,10 @@ fn run_energy_hyb_hydro_strided_tile(
     Ok(())
 }
 
-struct EnergyP1dFastCtx<'a> {
+struct EnergyP1dFastCtx<'a, Phi> {
     t: FloatSlice<'a>,
     q: Option<FloatSlice<'a>>,
-    phi: Option<FloatSlice<'a>>,
+    phi: Phi,
     u: Option<FloatSlice<'a>>,
     v: Option<FloatSlice<'a>>,
     orog: BoundSpec<'a>,
@@ -4581,7 +4599,7 @@ struct EnergyP1dFastCtx<'a> {
 
 #[inline(never)]
 fn run_energy_p1d_fast_explicit_1d_tile(
-    ctx: &EnergyP1dFastCtx<'_>,
+    ctx: &EnergyP1dFastCtx<'_, FloatSlice<'_>>,
     sc: &mut IntegralScratch,
     col_start: usize,
     cdse: &mut ColOutMut<'_>,
@@ -4589,7 +4607,7 @@ fn run_energy_p1d_fast_explicit_1d_tile(
     cke: &mut Option<ColOutMut<'_>>,
 ) {
     let nlev = ctx.nlev;
-    let phi_slice = ctx.phi.expect("phi slice");
+    let phi_slice = ctx.phi;
     for lj in 0..cdse.len() {
         let j = col_start + lj;
         let off = j * nlev;
@@ -4652,7 +4670,7 @@ fn run_energy_p1d_fast_explicit_1d_tile(
 
 #[inline(never)]
 fn run_energy_p1d_fast_explicit_strided_tile(
-    ctx: &EnergyP1dFastCtx<'_>,
+    ctx: &EnergyP1dFastCtx<'_, FloatSlice<'_>>,
     scratch: &mut IntegralScratch,
     o: usize,
     col_start: usize,
@@ -4662,7 +4680,7 @@ fn run_energy_p1d_fast_explicit_strided_tile(
 ) -> Result<()> {
     let nlev = ctx.nlev;
     let n_inner = ctx.n_inner;
-    let phi_slice = ctx.phi.expect("phi slice");
+    let phi_slice = ctx.phi;
     let tile_cols = sd.len();
     scratch.acc0[..tile_cols].fill(0.0);
     scratch.acc1[..tile_cols].fill(0.0);
@@ -4742,7 +4760,7 @@ fn run_energy_p1d_fast_explicit_strided_tile(
 
 #[inline(never)]
 fn run_energy_p1d_fast_hydro_1d_tile(
-    ctx: &EnergyP1dFastCtx<'_>,
+    ctx: &EnergyP1dFastCtx<'_, ()>,
     sc: &mut EnergyHydro4Scratch,
     col_start: usize,
     cdse: &mut ColOutMut<'_>,
@@ -4923,7 +4941,7 @@ fn run_energy_p1d_fast_hydro_1d_tile(
 
 #[inline(never)]
 fn run_energy_p1d_fast_hydro_strided_tile(
-    ctx: &EnergyP1dFastCtx<'_>,
+    ctx: &EnergyP1dFastCtx<'_, ()>,
     scratch: &mut IntegralScratch,
     o: usize,
     col_start: usize,
@@ -5422,9 +5440,9 @@ pub fn diagnose_column_energy_strided_with_constants<T: ZeroAllocFloat, P: Fullp
         ColOutBuf::zeroed::<T>,
     )?;
     Ok(ColumnEnergyResult {
-        dse: out_dse.into_vec(),
-        mse: out_mse.map(ColOutBuf::into_vec),
-        ke: out_ke.map(ColOutBuf::into_vec),
+        dse: out_dse.into_vec()?,
+        mse: out_mse.map(ColOutBuf::into_vec).transpose()?,
+        ke: out_ke.map(ColOutBuf::into_vec).transpose()?,
     })
 }
 
@@ -5535,7 +5553,7 @@ fn diagnose_column_energy_strided_core(
                         &ctx,
                         || IntegralScratch::new(nlev, false, false, 0),
                         run_energy_hyb_explicit_1d_tile,
-                    );
+                    )?;
                 } else {
                     let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
                     run_energy_strided_tiles(
@@ -5579,7 +5597,7 @@ fn diagnose_column_energy_strided_core(
                     &ctx,
                     || EnergyHydro4Scratch::new(),
                     run_energy_hyb_hydro_1d_tile,
-                );
+                )?;
             } else {
                 let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
                 run_energy_strided_tiles(
@@ -5628,11 +5646,11 @@ fn diagnose_column_energy_strided_core(
                         fill_nan_opt(&mut out_ke);
                         return Ok((out_dse, out_mse, out_ke));
                     }
-                    if phi.is_some() {
+                    if let Some(phi_slice) = phi {
                         let ctx = EnergyP1dFastCtx {
                             t,
                             q,
-                            phi,
+                            phi: phi_slice,
                             u,
                             v,
                             orog,
@@ -5657,7 +5675,7 @@ fn diagnose_column_energy_strided_core(
                                 &ctx,
                                 || IntegralScratch::new(nlev, false, false, 0),
                                 run_energy_p1d_fast_explicit_1d_tile,
-                            );
+                            )?;
                         } else {
                             let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
                             run_energy_strided_tiles(
@@ -5699,7 +5717,7 @@ fn diagnose_column_energy_strided_core(
                     let ctx = EnergyP1dFastCtx {
                         t,
                         q,
-                        phi: None,
+                        phi: (),
                         u,
                         v,
                         orog,
@@ -5724,7 +5742,7 @@ fn diagnose_column_energy_strided_core(
                             &ctx,
                             || EnergyHydro4Scratch::new(),
                             run_energy_p1d_fast_hydro_1d_tile,
-                        );
+                        )?;
                     } else {
                         let strided_tile = fullpos_core::runtime_config::strided_tile_cols();
                         run_energy_strided_tiles(

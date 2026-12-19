@@ -185,13 +185,15 @@ fn dict_2d_entries<'py>(
     Ok(dict)
 }
 
-fn as_slice_t<'a, T: FfiFloat>(s: FloatSlice<'a>) -> &'a [T] {
+fn as_slice_t<'a, T: FfiFloat>(s: FloatSlice<'a>) -> PyResult<&'a [T]> {
     if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
+        let sl = s.as_f32().map_err(error_to_py)?;
         // SAFETY: `T` is `f32` and all inputs were borrowed as `f32`.
-        unsafe { std::mem::transmute::<&[f32], &[T]>(s.as_f32()) }
+        Ok(unsafe { std::mem::transmute::<&[f32], &[T]>(sl) })
     } else {
+        let sl = s.as_f64().map_err(error_to_py)?;
         // SAFETY: `T` is `f64` and all inputs were borrowed as `f64`.
-        unsafe { std::mem::transmute::<&[f64], &[T]>(s.as_f64()) }
+        Ok(unsafe { std::mem::transmute::<&[f64], &[T]>(sl) })
     }
 }
 
@@ -393,8 +395,8 @@ fn gpgrxyb<'py>(
 
     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
     let (cd, ll, lm, ca, capl, al, am, apl, apm) = dispatch_f32_f64!(use_f32, |T| {
-        let prel_s = as_slice_t::<T>(prel_b.as_slice());
-        let prem_s = as_slice_t::<T>(prem_b.as_slice());
+        let prel_s = as_slice_t::<T>(prel_b.as_slice())?;
+        let prem_s = as_slice_t::<T>(prem_b.as_slice())?;
         let res = detach_scoped(py, || {
             gpgrxyb_batch_with_constants::<T>(ak_s, bk_s, ps_s, prel_s, prem_s, &hdc)
         })
@@ -467,17 +469,17 @@ fn gpgrgeo<'py>(
     let orogm_b = borrow_col_1d(py, orogm, "orogm", ncol, use_f32)?;
 
     let (phihl, phihm, phifl, phifm) = dispatch_f32_f64!(use_f32, |T| {
-        let rt_s = as_slice_t::<T>(rt_b.as_slice());
-        let rtl_s = as_slice_t::<T>(rtl_b.as_slice());
-        let rtm_s = as_slice_t::<T>(rtm_b.as_slice());
-        let lnpr_s = as_slice_t::<T>(lnpr_b.as_slice());
-        let alph_s = as_slice_t::<T>(alph_b.as_slice());
-        let lnprl_s = as_slice_t::<T>(lnprl_b.as_slice());
-        let lnprm_s = as_slice_t::<T>(lnprm_b.as_slice());
-        let alphl_s = as_slice_t::<T>(alphl_b.as_slice());
-        let alphm_s = as_slice_t::<T>(alphm_b.as_slice());
-        let orogl_s = as_slice_t::<T>(orogl_b.as_slice());
-        let orogm_s = as_slice_t::<T>(orogm_b.as_slice());
+        let rt_s = as_slice_t::<T>(rt_b.as_slice())?;
+        let rtl_s = as_slice_t::<T>(rtl_b.as_slice())?;
+        let rtm_s = as_slice_t::<T>(rtm_b.as_slice())?;
+        let lnpr_s = as_slice_t::<T>(lnpr_b.as_slice())?;
+        let alph_s = as_slice_t::<T>(alph_b.as_slice())?;
+        let lnprl_s = as_slice_t::<T>(lnprl_b.as_slice())?;
+        let lnprm_s = as_slice_t::<T>(lnprm_b.as_slice())?;
+        let alphl_s = as_slice_t::<T>(alphl_b.as_slice())?;
+        let alphm_s = as_slice_t::<T>(alphm_b.as_slice())?;
+        let orogl_s = as_slice_t::<T>(orogl_b.as_slice())?;
+        let orogm_s = as_slice_t::<T>(orogm_b.as_slice())?;
         let res = detach_scoped(py, || {
             gpgrgeo_batch_with_constants::<T>(
                 ncol, nlev, rt_s, rtl_s, rtm_s, lnpr_s, alph_s, lnprl_s, lnprm_s, alphl_s, alphm_s,
@@ -535,14 +537,14 @@ fn gpgrp<'py>(
     let phihm_b = borrow_float_2d_c_checked(py, phihm, "phihm", (ncol, nlev + 1), use_f32)?;
 
     let (psgrtl, psgrtm) = dispatch_f32_f64!(use_f32, |T| {
-        let rt_s = as_slice_t::<T>(rt_b.as_slice());
-        let rtl_s = as_slice_t::<T>(rtl_b.as_slice());
-        let rtm_s = as_slice_t::<T>(rtm_b.as_slice());
-        let alph_s = as_slice_t::<T>(alph_b.as_slice());
-        let apl_s = as_slice_t::<T>(apl_b.as_slice());
-        let apm_s = as_slice_t::<T>(apm_b.as_slice());
-        let phihl_s = as_slice_t::<T>(phihl_b.as_slice());
-        let phihm_s = as_slice_t::<T>(phihm_b.as_slice());
+        let rt_s = as_slice_t::<T>(rt_b.as_slice())?;
+        let rtl_s = as_slice_t::<T>(rtl_b.as_slice())?;
+        let rtm_s = as_slice_t::<T>(rtm_b.as_slice())?;
+        let alph_s = as_slice_t::<T>(alph_b.as_slice())?;
+        let apl_s = as_slice_t::<T>(apl_b.as_slice())?;
+        let apm_s = as_slice_t::<T>(apm_b.as_slice())?;
+        let phihl_s = as_slice_t::<T>(phihl_b.as_slice())?;
+        let phihm_s = as_slice_t::<T>(phihm_b.as_slice())?;
         let res = detach_scoped(py, || {
             gpgrp_batch_with_constants::<T>(
                 ncol, nlev, rt_s, rtl_s, rtm_s, alph_s, apl_s, apm_s, phihl_s, phihm_s,
@@ -599,16 +601,25 @@ fn run_fused_geo_or_pgf<'py>(
 
     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
     let (phihl, phihm, phifl, phifm, pgf_opt) = dispatch_f32_f64!(use_f32, |T| {
-        let prel_s = as_slice_t::<T>(prel_b.as_slice());
-        let prem_s = as_slice_t::<T>(prem_b.as_slice());
-        let t_s = as_slice_t::<T>(t_b.as_slice());
-        let tl_s = as_slice_t::<T>(tl_b.as_slice());
-        let tm_s = as_slice_t::<T>(tm_b.as_slice());
-        let orogl_s = as_slice_t::<T>(orogl_b.as_slice());
-        let orogm_s = as_slice_t::<T>(orogm_b.as_slice());
-        let q_s = q_b.as_ref().map(|b| as_slice_t::<T>(b.as_slice()));
-        let ql_s = ql_b.as_ref().map(|b| as_slice_t::<T>(b.as_slice()));
-        let qm_s = qm_b.as_ref().map(|b| as_slice_t::<T>(b.as_slice()));
+        let prel_s = as_slice_t::<T>(prel_b.as_slice())?;
+        let prem_s = as_slice_t::<T>(prem_b.as_slice())?;
+        let t_s = as_slice_t::<T>(t_b.as_slice())?;
+        let tl_s = as_slice_t::<T>(tl_b.as_slice())?;
+        let tm_s = as_slice_t::<T>(tm_b.as_slice())?;
+        let orogl_s = as_slice_t::<T>(orogl_b.as_slice())?;
+        let orogm_s = as_slice_t::<T>(orogm_b.as_slice())?;
+        let q_s = q_b
+            .as_ref()
+            .map(|b| as_slice_t::<T>(b.as_slice()))
+            .transpose()?;
+        let ql_s = ql_b
+            .as_ref()
+            .map(|b| as_slice_t::<T>(b.as_slice()))
+            .transpose()?;
+        let qm_s = qm_b
+            .as_ref()
+            .map(|b| as_slice_t::<T>(b.as_slice()))
+            .transpose()?;
         if compute_pgf {
             let res = detach_scoped(py, || {
                 diagnose_pressure_gradient_force_batch::<T>(
@@ -747,13 +758,19 @@ fn gpcty<'py>(
 
     let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
     let (evel, vvel, omega, psdiv, psdvbc, divdp, dps_dt) = dispatch_f32_f64!(use_f32, |T| {
-        let u_s = as_slice_t::<T>(u_b.as_slice());
-        let v_s = as_slice_t::<T>(v_b.as_slice());
-        let div_s = as_slice_t::<T>(div_b.as_slice());
-        let prel_s = as_slice_t::<T>(prel_b.as_slice());
-        let prem_s = as_slice_t::<T>(prem_b.as_slice());
-        let pevt_s = pevt_b.as_ref().map(|b| as_slice_t::<T>(b.as_slice()));
-        let dphy_s = dphy_b.as_ref().map(|b| as_slice_t::<T>(b.as_slice()));
+        let u_s = as_slice_t::<T>(u_b.as_slice())?;
+        let v_s = as_slice_t::<T>(v_b.as_slice())?;
+        let div_s = as_slice_t::<T>(div_b.as_slice())?;
+        let prel_s = as_slice_t::<T>(prel_b.as_slice())?;
+        let prem_s = as_slice_t::<T>(prem_b.as_slice())?;
+        let pevt_s = pevt_b
+            .as_ref()
+            .map(|b| as_slice_t::<T>(b.as_slice()))
+            .transpose()?;
+        let dphy_s = dphy_b
+            .as_ref()
+            .map(|b| as_slice_t::<T>(b.as_slice()))
+            .transpose()?;
         let res = detach_scoped(py, || {
             gpcty_batch_with_constants::<T>(
                 ak_s, bk_s, ps_s, u_s, v_s, div_s, prel_s, prem_s, pevt_s, dphy_s, ldrubc, &hdc,
@@ -811,8 +828,8 @@ fn gppwc<'py>(
             let (ncol, nlev) = q_b.shape();
             let ph_b = borrow_float_2d_c_checked(py, ph_obj, "presh", (ncol, nlev + 1), use_f32)?;
             let out = dispatch_f32_f64!(use_f32, |T| {
-                let q_s = as_slice_t::<T>(q_b.as_slice());
-                let ph_s = as_slice_t::<T>(ph_b.as_slice());
+                let q_s = as_slice_t::<T>(q_b.as_slice())?;
+                let ph_s = as_slice_t::<T>(ph_b.as_slice())?;
                 let res = detach_scoped(py, || {
                     gppwc_presh_batch_with_constants::<T>(q_s, ph_s, ncol, nlev, &tc)
                 })
@@ -836,7 +853,7 @@ fn gppwc<'py>(
             let q_b = borrow_float_2d_c_checked(py, q, "q", (ncol, nlev), use_f32)?;
             let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
             let out = dispatch_f32_f64!(use_f32, |T| {
-                let q_s = as_slice_t::<T>(q_b.as_slice());
+                let q_s = as_slice_t::<T>(q_b.as_slice())?;
                 let res = detach_scoped(py, || {
                     gppwc_hybrid_batch_with_constants::<T>(ak_s, bk_s, ps_s, q_s, &tc)
                 })
@@ -876,8 +893,8 @@ fn gptco3<'py>(
             let (ncol, nlev) = o3_b.shape();
             let dp_b = borrow_float_2d_c_checked(py, dp_obj, "delp", (ncol, nlev), use_f32)?;
             let out = dispatch_f32_f64!(use_f32, |T| {
-                let o3_s = as_slice_t::<T>(o3_b.as_slice());
-                let dp_s = as_slice_t::<T>(dp_b.as_slice());
+                let o3_s = as_slice_t::<T>(o3_b.as_slice())?;
+                let dp_s = as_slice_t::<T>(dp_b.as_slice())?;
                 let res = detach_scoped(py, || {
                     gptco3_delp_batch_with_constants::<T>(o3_s, dp_s, ncol, nlev, &tc)
                 })
@@ -901,7 +918,7 @@ fn gptco3<'py>(
             let o3_b = borrow_float_2d_c_checked(py, o3, "o3", (ncol, nlev), use_f32)?;
             let (ak_s, bk_s, ps_s) = (ak_b.as_slice(), bk_b.as_slice(), ps_b.as_slice());
             let out = dispatch_f32_f64!(use_f32, |T| {
-                let o3_s = as_slice_t::<T>(o3_b.as_slice());
+                let o3_s = as_slice_t::<T>(o3_b.as_slice())?;
                 let res = detach_scoped(py, || {
                     gptco3_hybrid_batch_with_constants::<T>(ak_s, bk_s, ps_s, o3_s, &tc)
                 })
@@ -1019,10 +1036,10 @@ impl StreamingColumnTracerAccumulator {
 
         if !emit_pwch {
             dispatch_f32_f64!(use_f32, |T| {
-                let tr_s = as_slice_t::<T>(tr_b.as_slice());
+                let tr_s = as_slice_t::<T>(tr_b.as_slice())?;
                 match dp_b.as_ref() {
                     Some(dp) => {
-                        let dp_s = as_slice_t::<T>(dp.as_slice());
+                        let dp_s = as_slice_t::<T>(dp.as_slice())?;
                         detach_scoped(py, || self.inner.update_delp_chunk::<T>(ks, ke, tr_s, dp_s))
                     }
                     None => detach_scoped(py, || self.inner.update_hybrid_chunk::<T>(ks, ke, tr_s)),
@@ -1034,10 +1051,10 @@ impl StreamingColumnTracerAccumulator {
 
         let out_nlev = cl + usize::from(ks == 0);
         let out = dispatch_f32_f64!(use_f32, |T| {
-            let tr_s = as_slice_t::<T>(tr_b.as_slice());
+            let tr_s = as_slice_t::<T>(tr_b.as_slice())?;
             let vec = match dp_b.as_ref() {
                 Some(dp) => {
-                    let dp_s = as_slice_t::<T>(dp.as_slice());
+                    let dp_s = as_slice_t::<T>(dp.as_slice())?;
                     detach_scoped(py, || {
                         self.inner.update_delp_chunk_pwch::<T>(ks, ke, tr_s, dp_s)
                     })

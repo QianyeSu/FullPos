@@ -22,8 +22,8 @@ use crate::ffi::{
 use crate::{detach_scoped, error_to_py};
 
 use super::{
-    all_f32, borrow_2d_cols, borrow_opt_typed, box_dict, extract_opt_bool, opt_slices_of,
-    py_const_overrides, py_const_to_dict, slices_of,
+    all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_one, borrow_req_shaped, box_dict,
+    extract_opt_bool, py_const_overrides, py_const_to_dict, require_opt_arg, slices_of,
 };
 
 // ---------------------------------------------------------------------------
@@ -205,7 +205,9 @@ fn parse_upper_mapping(
                 }
             }
             _ => {
-                let slot = upper_f64_slot(&mut inner, &k).expect("validated key");
+                let slot = upper_f64_slot(&mut inner, &k).ok_or_else(|| {
+                    value_err(format!("unknown UpperLevelEdrConstants field {k:?}"))
+                })?;
                 if let Some(val) = extract_opt_f64(Some(&v), &k)? {
                     *slot = val;
                 }
@@ -245,7 +247,10 @@ impl UpperLevelEdrConstants {
     ) -> PyResult<Self> {
         for (&name, &opt) in UPPER_F64_FIELDS.iter().zip(scalars.iter()) {
             if let Some(v) = extract_opt_f64(opt, name)? {
-                *upper_f64_slot(&mut inner, name).expect("known field") = v;
+                let slot = upper_f64_slot(&mut inner, name).ok_or_else(|| {
+                    value_err(format!("unknown UpperLevelEdrConstants field {name:?}"))
+                })?;
+                *slot = v;
             }
         }
         if let Some(arr) = extract_opt_f64_array::<5>(ev, "ev")? {
@@ -626,7 +631,9 @@ fn apply_multi_kv(
     }
     for &c_name in &CURVE_NAMES {
         if let Some(rest) = key.strip_prefix(c_name).and_then(|s| s.strip_prefix('_')) {
-            let curve = curve_slot(inner, c_name).expect("known curve");
+            let curve = curve_slot(inner, c_name).ok_or_else(|| {
+                value_err(format!("unknown MultiLayerEdrConstants curve {c_name:?}"))
+            })?;
             match rest {
                 "delta" => {
                     if let Some(arr) = extract_opt_f64_array::<3>(Some(val), key)? {
@@ -988,9 +995,16 @@ fn run_upper_level_edr_typed<'py, T: FfiFloat + FullposFloat>(
 
     let grad_bufs = if need_grad {
         let names = ["t", "p", "geom", "dudx", "dvdx", "vor", "div"];
-        let items: Vec<(&str, Option<&Bound<'py, PyAny>>)> =
-            names.into_iter().zip(grad_opts).collect();
-        Some(borrow_opt_typed::<T>(py, &items, &[nlev, ncol])?)
+        let mut items = Vec::with_capacity(names.len());
+        for (name, opt) in names.into_iter().zip(grad_opts) {
+            let obj = opt.filter(|v| !v.is_none()).ok_or_else(|| {
+                value_err(format!(
+                    "{name} is required when compute_ellrod or dtdx/dtdy is enabled"
+                ))
+            })?;
+            items.push((name, obj));
+        }
+        Some(borrow_req_shaped::<T>(py, &items, &[nlev, ncol])?)
     } else {
         None
     };
@@ -1005,63 +1019,71 @@ fn run_upper_level_edr_typed<'py, T: FfiFloat + FullposFloat>(
     };
 
     let f3d_bufs = if f3d_active {
-        let dtd_bufs = borrow_opt_typed::<T>(py, &[("dtdx", dtdx), ("dtdy", dtdy)], &[nlev, ncol])?;
-        let sfc_bufs = borrow_opt_typed::<T>(
-            py,
-            &[("orog", orog), ("orog_std", orog_std), ("uv_low", uv_low)],
-            &[ncol],
-        )?;
-        Some((dtd_bufs, sfc_bufs))
+        let dx = require_opt_arg(dtdx, "dtdx is required for f3d")?;
+        let dy = require_opt_arg(dtdy, "dtdy is required for f3d")?;
+        let or = require_opt_arg(orog, "orog is required for f3d")?;
+        let os = require_opt_arg(orog_std, "orog_std is required for f3d")?;
+        let dtd_bufs = borrow_req_shaped::<T>(py, &[("dtdx", dx), ("dtdy", dy)], &[nlev, ncol])?;
+        let orog_b = borrow_req_one::<T>(py, "orog", or, &[ncol])?;
+        let orog_std_b = borrow_req_one::<T>(py, "orog_std", os, &[ncol])?;
+        let uv_low_b = match uv_low.filter(|v| !v.is_none()) {
+            Some(uv) => Some(borrow_req_one::<T>(py, "uv_low", uv, &[ncol])?),
+            None => None,
+        };
+        Some((dtd_bufs, orog_b, orog_std_b, uv_low_b))
     } else {
         None
     };
 
     let gwd_bufs = if has_gwd {
-        let kt = borrow_1d::<i32>(py, k_type.expect("checked"), "k_type", "int32")?;
+        let kt_obj = require_opt_arg(k_type, "k_type is required for GWD")?;
+        let kt = borrow_1d::<i32>(py, kt_obj, "k_type", "int32")?;
         if kt.len() != ncol {
             return Err(value_err(format!(
                 "k_type length {} does not match ncol {ncol}",
                 kt.len()
             )));
         }
-        let kl = extract_opt_nonneg_usize(k_launch, "k_launch")?.expect("checked");
-        let kht = extract_opt_nonneg_usize(k_heat_top, "k_heat_top")?.expect("checked");
-        let khb = extract_opt_nonneg_usize(k_heat_bot, "k_heat_bot")?.expect("checked");
-        let tt = borrow_opt_typed::<T>(py, &[("tend_t", tend_t)], &[nlev, ncol])?
-            .into_iter()
-            .next()
-            .flatten()
-            .expect("checked");
-        let ph = borrow_opt_typed::<T>(py, &[("paph", paph)], &[nlev + 1, ncol])?
-            .into_iter()
-            .next()
-            .flatten()
-            .expect("checked");
+        let kl = extract_opt_nonneg_usize(k_launch, "k_launch")?
+            .ok_or_else(|| value_err("k_launch is required for GWD".to_owned()))?;
+        let kht = extract_opt_nonneg_usize(k_heat_top, "k_heat_top")?
+            .ok_or_else(|| value_err("k_heat_top is required for GWD".to_owned()))?;
+        let khb = extract_opt_nonneg_usize(k_heat_bot, "k_heat_bot")?
+            .ok_or_else(|| value_err("k_heat_bot is required for GWD".to_owned()))?;
+        let tt_obj = require_opt_arg(tend_t, "tend_t is required for GWD")?;
+        let ph_obj = require_opt_arg(paph, "paph is required for GWD")?;
+        let tt = borrow_req_one::<T>(py, "tend_t", tt_obj, &[nlev, ncol])?;
+        let ph = borrow_req_one::<T>(py, "paph", ph_obj, &[nlev + 1, ncol])?;
         Some((kt, kl, kht, khb, tt, ph))
     } else {
         None
     };
 
-    let grad_slices = grad_bufs.as_ref().map(|b| opt_slices_of(b));
+    let grad_slices = grad_bufs.as_ref().map(|b| slices_of(b));
     let grad_in = grad_slices.as_ref().map(|g| UpperGradKinematicsInput {
-        t: g[0].expect("checked"),
-        p: g[1].expect("checked"),
-        geom: g[2].expect("checked"),
-        dudx: g[3].expect("checked"),
-        dvdx: g[4].expect("checked"),
-        vor: g[5].expect("checked"),
-        div: g[6].expect("checked"),
+        t: g[0],
+        p: g[1],
+        geom: g[2],
+        dudx: g[3],
+        dvdx: g[4],
+        vor: g[5],
+        div: g[6],
     });
     let ri_slice = ri_buf.as_ref().map(|b| b.as_slice());
-    let f3d_slices = f3d_bufs
-        .as_ref()
-        .map(|(dtd, sfc)| (opt_slices_of(dtd), opt_slices_of(sfc)));
-    let f3d_in = f3d_slices.as_ref().map(|(ds, ss)| UpperF3dInput {
-        dtdx: ds[0].expect("checked"),
-        dtdy: ds[1].expect("checked"),
-        orog: ss[0].expect("checked"),
-        orog_std: ss[1].expect("checked"),
-        low_wind: match (k950_u, k850_u, ss[2]) {
+    let f3d_slices = f3d_bufs.as_ref().map(|(dtd, or, os, uvl)| {
+        (
+            slices_of(dtd),
+            or.as_slice(),
+            os.as_slice(),
+            uvl.as_ref().map(|b| b.as_slice()),
+        )
+    });
+    let f3d_in = f3d_slices.as_ref().map(|(ds, or, os, uvl)| UpperF3dInput {
+        dtdx: ds[0],
+        dtdy: ds[1],
+        orog: or,
+        orog_std: os,
+        low_wind: match (k950_u, k850_u, *uvl) {
             (Some(k9), Some(k8), None) => LowLevelWindInput::Levels {
                 k_950: k9,
                 k_850: k8,

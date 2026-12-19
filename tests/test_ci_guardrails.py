@@ -229,3 +229,35 @@ def test_roadmap_stage_filename_guardrail_and_live_repo() -> None:
     ):
         assert guardrails.check_roadmap_stage_filename(good) is None, good
     assert guardrails.scan_roadmap_stage_filenames(REPO_ROOT) == []
+
+
+def test_pr_diff_rejects_bare_safety_clippy_allow() -> None:
+    assert guardrails.check_diff_added_line(
+        "rust/fullpos-core/src/layout.rs", "10", "#[allow(clippy::unwrap_used)]"
+    )
+    assert guardrails.check_diff_added_line(
+        "rust/fullpos-core/src/streaming.rs",
+        "12",
+        "#[allow(clippy::arithmetic_side_effects)]",
+    )
+    assert guardrails.check_diff_added_line(
+        "rust/fullpos-core/src/healpix.rs",
+        "14",
+        "#[allow(clippy::cast_possible_truncation)]",
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/fullpos-core/src/layout.rs",
+            "10",
+            '#[expect(clippy::arithmetic_side_effects, reason = "bounded by loop guard")]',
+        )
+        is None
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/fullpos-py/src/ffi.rs",
+            "20",
+            "#[allow(clippy::disallowed_methods)]",
+        )
+        is None
+    )

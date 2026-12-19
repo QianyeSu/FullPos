@@ -204,6 +204,8 @@ struct DisjointMutPtr<T>(*mut T);
 // `(outer, col_start..col_end)` index ranges across Rayon tasks; no element is ever
 // aliased or read concurrently.
 unsafe impl<T: Send> Send for DisjointMutPtr<T> {}
+// SAFETY: Each Rayon task only writes to its disjoint `(outer, col_start..col_end)`
+// index range, so sharing `DisjointMutPtr<T>` across threads causes no aliasing or races.
 unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
 
 // ============================================================================

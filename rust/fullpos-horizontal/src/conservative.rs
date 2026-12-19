@@ -2930,12 +2930,15 @@ where
                             if w <= 0.0 {
                                 continue;
                             }
-                            if uniq > 0 && cols[cols.len() - 1] == c {
-                                *ws.last_mut().unwrap() += w;
-                            } else {
-                                cols.push(c);
-                                ws.push(w);
-                                uniq += 1;
+                            match (uniq > 0, cols.last(), ws.last_mut()) {
+                                (true, Some(&last_c), Some(last_w)) if last_c == c => {
+                                    *last_w += w;
+                                }
+                                _ => {
+                                    cols.push(c);
+                                    ws.push(w);
+                                    uniq += 1;
+                                }
                             }
                         }
                         counts.push(uniq as u32);
@@ -2943,10 +2946,11 @@ where
                     TileCsr { counts, cols, ws }
                 })
                 .collect();
+            let mut offset = col_idx.len();
             for tile in tiles {
                 for cnt in tile.counts {
-                    let next = row_ptr.last().copied().unwrap() + cnt as usize;
-                    row_ptr.push(next);
+                    offset += cnt as usize;
+                    row_ptr.push(offset);
                 }
                 col_idx.extend_from_slice(&tile.cols);
                 weights.extend_from_slice(&tile.ws);
@@ -2962,11 +2966,14 @@ where
                     if w <= 0.0 {
                         continue;
                     }
-                    if col_idx.len() > base_len && *col_idx.last().unwrap() == c {
-                        *weights.last_mut().unwrap() += w;
-                    } else {
-                        col_idx.push(c);
-                        weights.push(w);
+                    match (col_idx.len() > base_len, col_idx.last(), weights.last_mut()) {
+                        (true, Some(&last_c), Some(last_w)) if last_c == c => {
+                            *last_w += w;
+                        }
+                        _ => {
+                            col_idx.push(c);
+                            weights.push(w);
+                        }
                     }
                 }
                 row_ptr.push(col_idx.len());

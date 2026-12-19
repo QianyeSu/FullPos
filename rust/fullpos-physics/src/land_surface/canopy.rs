@@ -539,6 +539,8 @@ pub fn diagnose_surface_canopy_resistance_batch_with_constants<T: FullposFloat>(
                 weth_in.map(|s| s[j].to_f64()),
                 weths_in.map(|s| s[j].to_f64()),
             );
+            // SAFETY: All nine output arrays have length `n` and `j in start..end`
+            // belongs exclusively to this worker's disjoint tile of `0..n`.
             unsafe {
                 p_qs.write(j, T::from_f64(res[0]));
                 p_dqs.write(j, T::from_f64(res[1]));
@@ -804,6 +806,8 @@ pub fn diagnose_surface_evap_partition_batch_with_constants<T: FullposFloat>(
                 weth[i].to_f64(),
                 weths[i].to_f64(),
             );
+            // SAFETY: All seven output arrays have length `n` and `i in start..end`
+            // belongs exclusively to this worker's disjoint tile of `0..n`.
             unsafe {
                 p_cpts.write(i, T::from_f64(res[0]));
                 p_csat.write(i, T::from_f64(res[1]));

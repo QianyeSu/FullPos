@@ -987,8 +987,7 @@ pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
     let sgn = if inverse { -1.0_f64 } else { 1.0_f64 };
     type WindZipItem<'a, T, U> = ((&'a [T], &'a [T]), (&'a mut [U], &'a mut [U]));
     let rotate_field = |((u_in, v_in), (u_dst, v_dst)): WindZipItem<'_, T, U>| {
-        if scale_by_map_factor {
-            let mf = map_factor.expect("checked above");
+        if let (true, Some(mf)) = (scale_by_map_factor, map_factor) {
             if inverse {
                 for i in 0..npts {
                     let g = mf[i];

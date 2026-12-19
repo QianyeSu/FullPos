@@ -44,6 +44,8 @@ fn write_col_from_f64<T: FullposFloat>(
     dst: ColTilePtr<T>,
 ) {
     for k in 0..n {
+        // SAFETY: Callers allocate `dst` with `n * ncol` elements and partition `0..ncol` into
+        // disjoint column tiles so `j` is owned exclusively by this worker (`k * ncol + j < n * ncol`).
         unsafe { dst.write(k * ncol + j, T::from_f64(src[k])) };
     }
 }
@@ -405,6 +407,8 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
             write_col_from_f64(&sc.mfd_s, nlev, ncol, j, p_mfds);
             write_col_from_f64(&sc.mfd_q, nlev, ncol, j, p_mfdq);
             write_col_from_f64(&sc.dmf_dp, nlev, ncol, j, p_dmfdp);
+            // SAFETY: `prfl`, `kdtop`, and `lddraf` have length `ncol`, and `j in start..end`
+            // belongs exclusively to this worker's disjoint tile of `0..ncol`.
             unsafe {
                 p_prfl.write(j, T::from_f64(prfl_out));
                 p_kdtop.write(j, kdtop_out);
@@ -784,6 +788,7 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
             write_col_from_f64(&sc.dmf_de, nlev, ncol, j, p_dmfde);
             write_col_from_f64(&sc.mfd_de_rate, nlev, ncol, j, p_mfdd_r);
             write_col_from_f64(&sc.kine_d, nlev, ncol, j, p_kined);
+            // SAFETY: `prfl` has length `ncol` and `j in start..end` belongs exclusively to this tile.
             unsafe { p_prfl.write(j, T::from_f64(prfl_out)) };
         }
     });
@@ -1327,8 +1332,12 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             write_col_from_f64(&sc.l_glac, nlev, ncol, j, p_lglac);
             write_col_from_f64(&sc.q_prcv, nlev, ncol, j, p_qprcv);
             for k in 0..nlev {
+                // SAFETY: `klab` has length `nlev * ncol`; `k < nlev` and `j in start..end` is in
+                // a disjoint tile of `0..ncol`.
                 unsafe { p_klab.write(k * ncol + j, sc.klab[k]) };
             }
+            // SAFETY: All eight 2D output arrays have length `ncol` and `j in start..end`
+            // belongs exclusively to this worker's disjoint tile of `0..ncol`.
             unsafe {
                 p_cape.write(j, T::from_f64(cape_out));
                 p_llgo.write(j, st_out.llgo_on);

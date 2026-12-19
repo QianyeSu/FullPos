@@ -665,9 +665,13 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
                             let v_el = cfg.ellrod_scale * zel1 * ri_damp;
                             let edr_el = if v_el.is_finite() { v_el } else { f64::NAN };
                             if let Some(p_e1) = p_el1 {
+                                // SAFETY: `ellrod1` has length `nlev * ncol`; `k < nlev` and `j in start..end`
+                                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                                 unsafe { p_e1.write(idx, T::from_f64(el1_out)) };
                             }
                             if let Some(p_eel) = p_edr_el {
+                                // SAFETY: `edr_ellrod` has length `nlev * ncol`; `k < nlev` and `j in start..end`
+                                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                                 unsafe { p_eel.write(idx, T::from_f64(edr_el)) };
                             }
                             // Unmodified CY50R1 `diag_turb.F90:291` sets PEDRP(:,2) = MIN(PEDRP(:,1), edr_cap).
@@ -715,6 +719,8 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
                                 }
                             };
                             if let Some(pf) = p_f3d {
+                                // SAFETY: `f3d` output has length `nlev * ncol`; `k < nlev` and `j in start..end`
+                                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                                 unsafe { pf.write(idx, T::from_f64(f3_val)) };
                             }
                             let smw = zsmw[lj];
@@ -775,6 +781,8 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
                     cat = if mapped.is_finite() { mapped } else { f64::NAN };
                 }
 
+                // SAFETY: `edr_cat` and `edr_mwt` have length `nlev * ncol`; `k < nlev` and
+                // `j in start..end` belongs exclusively to this worker's disjoint tile of `0..ncol`.
                 unsafe {
                     p_cat.write(idx, T::from_f64(cat));
                     p_mwt.write(idx, T::from_f64(mwt));
@@ -1237,6 +1245,8 @@ pub fn convert_cat_index_batch<T: FullposFloat>(
                 } else {
                     val
                 };
+                // SAFETY: `out` has length `nlev * ncol`; `k < nlev` and `j in start..end`
+                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
                 unsafe { p_out.write(idx, T::from_f64(converted)) };
             }
         }
@@ -1344,6 +1354,8 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
                 let w = multilayer_pressure_weights(p, &cfg);
 
                 if !w[0].is_finite() {
+                    // SAFETY: `edrdc` has length `n_total = nlev * ncol`; `k < nlev` and `j = start + lj`
+                    // belongs exclusively to this worker's disjoint tile `start..end` of `0..ncol`.
                     unsafe { p_edrdc.write(idx, T::from_f64(f64::NAN)) };
                     for max_arr in &mut max_vals {
                         max_arr[lj] = f64::NAN;
@@ -1352,6 +1364,8 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
                 }
 
                 if w[0] == 0.0 && w[1] == 0.0 && w[2] == 0.0 {
+                    // SAFETY: `edrdc` has length `n_total = nlev * ncol`; `k < nlev` and `j = start + lj`
+                    // belongs exclusively to this worker's disjoint tile `start..end` of `0..ncol`.
                     unsafe { p_edrdc.write(idx, T::ZERO) };
                     continue;
                 }
@@ -1396,6 +1410,8 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
                     blended = f64::NAN;
                 }
 
+                // SAFETY: `edrdc` has length `n_total = nlev * ncol`; `k < nlev` and `j = start + lj`
+                // belongs exclusively to this worker's disjoint tile `start..end` of `0..ncol`.
                 unsafe { p_edrdc.write(idx, T::from_f64(blended)) };
                 for l in 0..3 {
                     if w[l] > 0.0 {
@@ -1412,6 +1428,8 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
 
         for lj in 0..tile_w {
             let j = start + lj;
+            // SAFETY: `edrdc_high`, `edrdc_medium`, and `edrdc_low` each have length `ncol`, and
+            // `j = start + lj` belongs exclusively to this worker's disjoint tile `start..end` of `0..ncol`.
             unsafe {
                 p_high.write(j, T::from_f64(max_vals[0][lj]));
                 p_med.write(j, T::from_f64(max_vals[1][lj]));
