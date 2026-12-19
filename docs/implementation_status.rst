@@ -3,7 +3,7 @@ Implementation Status
 
 This page tracks the implementation and verification boundary of the standalone
 Pure-Rust ECMWF OpenIFS CY49R1 / CY50R1 ``fullpos`` backend (through
-``v0.7.0``, including vertical/planner/runtime governance, dynamic streaming /
+``v0.7.1``, including vertical/planner/runtime governance, dynamic streaming /
 wheel-size / accessor parity, full CY49R1/CY50R1 ``fullpos-physics``,
 ``arpifs/adiab`` hybrid dynamics, CY50R1 VFE, and ``GPMASSCOR`` global mass
 conservation).
@@ -630,3 +630,27 @@ v0.7.0 Performance, Streaming Parity & OpenIFS Benchmark Harness
   bounded-memory ``ResourceBudget`` and Dask streaming; added the 44-kernel
   ``tools/bench_openifs_parity.py`` suite with verified ``ecTrans 1.6.2``
   (CY50R1) speedups (``1.17x–11.16x`` across 1T–40T).
+
+v0.7.1 Scientific-Kernel Clippy Safety Gates, ``proptest`` & ``None``-Panic Fixes
+---------------------------------------------------------------------------------
+
+* **Full workspace & wheel verification**: **``609``** Pure-Rust workspace
+  release tests pass (incl. 23 ``proptest`` invariants @ 256 cases, zero
+  warnings) and **``3,009 passed, 25 skipped, 0 failed``** Python tests pass on
+  Linux ``x86_64`` ``cp312``, with all 5 platform wheels staying within the
+  ``<= 9.0 MiB`` CI ceiling (``8.68 MiB`` Linux ``x86_64``, ``8.71 MiB`` Linux
+  ``aarch64``, ``8.60 MiB`` Windows ``x86_64``, ``8.01 MiB`` macOS ``x86_64``,
+  ``7.94 MiB`` macOS ``arm64``).
+* **Two-tier Clippy safety gates & ``proptest`` (``#383``, PR ``#385``)**:
+  enforced Tier 1 (``--all-targets``) and Tier 2 (``--lib --bins`` safety
+  lints) across all 6 crates, added ``ALLOW_SAFETY_CLIPPY_RE`` in
+  ``tools/check_ci_guardrails.py``, enabled arithmetic/cast ``deny`` in
+  ``fullpos-core`` and ``streaming_budget.rs``, wired ``proptest 1.10.0`` as a
+  pure-Rust dev dependency with ``failure_persistence: None``, and hoisted
+  loop-invariant validation out of inner loops (zero regression:
+  ``0.98x–1.00x`` at 1T, ``0.75x–1.06x`` at 24T).
+* **Required PyO3 ``None`` validation (``#384``, PR ``#385``)**: converted 6
+  ``PanicException: some`` crash sites and sibling ``unwrap()`` paths in
+  ``physics_pbl.rs``, ``physics_cloud_optics_mcica.rs``,
+  ``physics_clouds_fog.rs``, and ``circulation.rs`` to explicit ``ValueError``
+  errors with regression coverage in ``tests/test_python_api_contracts.py``.

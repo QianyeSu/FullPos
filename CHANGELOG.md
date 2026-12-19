@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-19
+
+### Fixed
+- **Required PyO3 array arguments now raise `ValueError` instead of `PanicException` on Python `None` (`#384`, PR `#385`)**: replaced `borrow_opt_typed(..., Some(arg))` + `.expect("some")` / `Option::unwrap()` calls with `borrow_req_one` and explicit `ok_or_else` checks across `physics_diagnose_tofd` (`sigflt`), `physics_diagnose_mcica_clouds` (`pglat`, `pglon`), `physics_diagnose_mcica_generator` (`pglat`, `pglon`), `StreamingCloudCoverAccumulator` (`p_sfc`), `StreamingCloudBaseLevelsAccumulator.set_convective_base` (`cbase_conv_m`), and sibling `circulation.rs` / `physics_pbl.rs` paths; added regression coverage in `tests/test_python_api_contracts.py`.
+
+### Changed & Safety
+- **Two-tier Clippy safety gates & CI guardrail (`#383`, PR `#385`)**: enabled Tier 1 (`--all-targets`: `correctness`, `suspicious`, `disallowed_methods`, `todo`, `unimplemented`) and Tier 2 (`--lib --bins`: adds `panic`, `panic_in_result_fn`, `unwrap_used`, `expect_used`, `checked_conversions`, `undocumented_unsafe_blocks`) across all 6 crates (`575` production sites and `2` doc-comment errors resolved with zero bare safety-lint `#[allow(...)]`), enforced `ALLOW_SAFETY_CLIPPY_RE` in `tools/check_ci_guardrails.py`, enabled integer/cast `deny` in `fullpos-core/src/{streaming,layout,healpix}.rs` and `fullpos-vertical/src/streaming_budget.rs`, and hoisted loop-invariant checks out of inner loops (`TropopauseTileRefs` in `streaming_weather.rs`, `eval_layer_at_col` / `energy_step_col` in `streaming_column.rs`, `eval_hybrid_full_val` in `vertical_velocity.rs`, lazy `format!` in `physics_turbulence_edr.rs`).
+- **Minimal `proptest` invariant suites across pure-Rust crates (`#383`, PR `#385`)**: added `proptest 1.10.0` (`rand_xorshift 0.4.0`, `unarray 0.1.4`) strictly as `[dev-dependencies]` of the 5 pure-Rust crates (not `fullpos-py`), with `failure_persistence: None` and `PROPTEST_CASES` (`32` default / `256` on `full-ci`).
+- **Performance & wheel-size verification**: paired release benchmarks confirm zero regression (`0.98×–1.00×` at 1T, `0.75×–1.06×` at 24T across 6 kernels), and all 5 platform `cp312` wheel builds stay under `<= 9.0 MiB` (`8.68 MiB` Linux `x86_64`, `8.71 MiB` Linux `aarch64`, `8.60 MiB` Windows `x86_64`, `8.01 MiB` macOS `x86_64`, `7.94 MiB` macOS `arm64`).
+
+### Testing
+- **Full workspace & cross-platform verification**: **`609`** Pure-Rust workspace release tests (`0 failed`, incl. 23 `proptest` invariants @ 256 cases) and **`3,009 passed, 25 skipped, 0 failed`** Python tests on Linux `x86_64` `cp312`.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added

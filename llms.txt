@@ -25,7 +25,7 @@
 - [docs/grib.rst](docs/grib.rst): `gribx>=0.5.0` GRIB1/GRIB2 interoperability and CF-1.8 `grid_mapping` hygiene.
 - [docs/metadata_history.rst](docs/metadata_history.rst): CF attribute, coordinate, and `history` provenance rules.
 - [docs/validation.rst](docs/validation.rst): Parity audit methodology against compiled OpenIFS CY49R1 & CY50R1 Fortran (`188` collected Golden Reference tests across `16` dedicated parity suites, backed by `21` JSON fixtures covering `fullpos-physics`, `arpifs/adiab`, `GPMASSCOR`, VFE/`LAQMLIMITER`, vertical/PP-chain, ocean, regridding, and spectral transforms) and ECMWF `MIR 1.30.2`.
-- [docs/implementation_status.rst](docs/implementation_status.rst): Crate-by-crate status across 5 pure-Rust domain crates + `fullpos-py` (17 `fullpos-physics` modules, `adiab`, `GPMASSCOR`, CY50R1 VFE, `586+` Rust release tests, `188` golden parity tests across `16` suites, `3,007` Python tests, and `<= 9.0 MiB` Linux `x86_64` `cp312` release wheel ceiling).
+- [docs/implementation_status.rst](docs/implementation_status.rst): Crate-by-crate status across 5 pure-Rust domain crates + `fullpos-py` (17 `fullpos-physics` modules, `adiab`, `GPMASSCOR`, CY50R1 VFE, `609` Rust release tests incl. `proptest`, `188` golden parity tests across `16` suites, `3,009` Python tests, and `<= 9.0 MiB` Linux `x86_64` `cp312` release wheel ceiling).
 - [docs/atlas.html](docs/atlas.html): Self-contained interactive architecture atlas.
 
 ## Key Python Entrypoints

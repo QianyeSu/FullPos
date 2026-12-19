@@ -16,10 +16,10 @@ FullPos validation spans:
   ``ecTrans``, ``xesmf`` / ``esmpy``, ``gsw`` / ``xgcm``, and ``pyproj``.
 * **Domain unit, streaming, and accessor suites** (including
   ``tests/test_physics_*.py``, ``tests/test_hybrid_dynamics.py``, and
-  ``tests/test_mass_correction.py``; **586+** Rust ``--release`` tests and
-  **3,007** Python tests passed on Linux ``x86_64``, ``0 failed``) covering
-  composite diagnostics, edge cases, and ``.fp`` ``DataArray``/``Dataset``
-  parity.
+  ``tests/test_mass_correction.py``; **609** Rust ``--release`` tests (incl. 23
+  ``proptest`` invariants @ 256 cases) and **3,009** Python tests passed on
+  Linux ``x86_64``, ``0 failed``) covering composite diagnostics, edge cases,
+  and ``.fp`` ``DataArray``/``Dataset`` parity.
 * **44-kernel OpenIFS parity, scaling & auto-slab gate**:
   ``tools/bench_openifs_parity.py`` (paired with opt-in
   ``pytest -m openifs_bench``) validates numerical parity, ``chunk_size="auto"``
