@@ -61,7 +61,7 @@ opt-level = "z"
 [profile.dist]
 inherits = "release"
 lto = "thin"
-codegen-units = 4
+codegen-units = 1
 strip = "symbols"
 
 [profile.dist.package.fullpos-py]
