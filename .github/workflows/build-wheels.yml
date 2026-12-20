@@ -134,7 +134,7 @@ jobs:
                 fi
               done
               test "${#INTERPS[@]}" -gt 0
-              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
             '
 
@@ -241,7 +241,7 @@ jobs:
                 fi
               done
               test "${#INTERPS[@]}" -gt 0
-              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
             '
 
@@ -372,7 +372,7 @@ jobs:
         with:
           command: build
           target: ${{ matrix.target }}
-          args: --profile dist --out dist -i ${{ steps.py.outputs.interps }}
+          args: --profile dist --strip --out dist -i ${{ steps.py.outputs.interps }}
 
       - name: Verify macOS wheels
         shell: bash
@@ -497,7 +497,7 @@ jobs:
         with:
           command: build
           target: x86_64-pc-windows-msvc
-          args: --profile dist --out dist -i ${{ steps.py.outputs.interps }}
+          args: --profile dist --strip --out dist -i ${{ steps.py.outputs.interps }}
 
       - name: Smoke test Windows wheel & real kernel call
         shell: pwsh

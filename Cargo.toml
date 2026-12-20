@@ -24,7 +24,7 @@ fullpos-vertical = { path = "rust/fullpos-vertical" }
 
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
-faer = "0.24"
+faer = { version = "0.24", default-features = false, features = ["std", "rayon"] }
 realfft = "3.5"
 rustfft = "6.4"
 rayon = "1.12"
@@ -46,7 +46,7 @@ opt-level = 2
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = "symbols"
 
 [profile.release.package.fullpos-py]
@@ -60,4 +60,15 @@ opt-level = "z"
 
 [profile.dist]
 inherits = "release"
-lto = "fat"
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+
+[profile.dist.package.fullpos-py]
+opt-level = "z"
+
+[profile.dist.package.pyo3]
+opt-level = "z"
+
+[profile.dist.package.numpy]
+opt-level = "z"
