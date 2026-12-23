@@ -1,0 +1,97 @@
+name: Bug report
+description: Report numerical divergence, regridding/spectral/vertical/physics bug, panic, or streaming issue
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **FullPos**.
+        Please avoid sharing restricted datasets or local filesystem paths in public issues.
+
+  - type: input
+    id: version
+    attributes:
+      label: FullPos & Python version
+      description: Output of `python -c "import fullpos; print(fullpos.__version__)"` alongside Python / NumPy / xarray versions.
+      placeholder: "fullpos 0.7.1, Python 3.12.8, numpy 2.2.1, xarray 2025.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Subsystem / path
+      description: Which subsystem is affected?
+      options:
+        - Horizontal regridding (MIR / SUHOW / FPINT / WENO / CSR)
+        - Spectral transforms / Helmholtz / LAM / FPFILTER
+        - Vertical interpolation & arpifs/adiab hybrid dynamics
+        - Atmospheric physics (fullpos.physics)
+        - Ocean & Arakawa-C grid
+        - xarray .fp accessor / Zarr streaming / ResourceBudget
+        - Build / wheel / packaging
+        - Unknown / Multiple
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - macOS (arm64 / Apple Silicon)
+        - macOS (x86_64)
+        - Windows (win_amd64)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, unexpected error, or numerical difference (including OpenIFS / MIR / ecTrans baseline details if applicable).
+    validations:
+      required: true
+
+  - type: textarea
+    id: grid_geometry
+    attributes:
+      label: Source & target grid geometry / field metadata
+      description: e.g. `O320 -> O160`, `F480 / T639`, `HEALPix H128 nested`, hybrid `(ak, bk)` level count, `dtype` (`float32`/`float64`), `chunk_size` / `ResourceBudget`.
+      placeholder: "Source: O320 f64 (1, 137, 417920), Target: 0.25-deg regular lat-lon, chunk_size='auto'"
+    validations:
+      required: true
+
+  - type: textarea
+    id: mre
+    attributes:
+      label: Minimal reproducible example (MRE)
+      description: Please provide a self-contained Python snippet using synthetic or minimal arrays that reproduces the issue.
+      placeholder: |
+        ```python
+        import numpy as np
+        import fullpos
+
+        data = np.zeros((4, 8), dtype=np.float64)
+        print(fullpos.__version__)
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Environment diagnostics & traceback
+      description: Paste the output of `python -B -c "import json, fullpos; print(fullpos.__version__); print(json.dumps(fullpos.backend_info(), indent=2))"` (and optionally `fullpos.doctor()`) plus the full traceback.
+      render: shell
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What result, tolerance, or exception did you expect?

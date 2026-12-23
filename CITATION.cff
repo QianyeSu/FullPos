@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use FullPos in academic research or scientific workflows, please cite it using the metadata below."
+title: "FullPos: Standalone Pure-Rust ECMWF OpenIFS Post-Processing Engine for Python"
+type: software
+authors:
+  - family-names: "Su"
+    given-names: "Qianye"
+repository-code: "https://github.com/QianyeSu/FullPos"
+url: "https://fullpos.readthedocs.io/en/latest/"
+license: "Apache-2.0"
+version: "0.7.1"
+keywords:
+  - fullpos
+  - openifs
+  - ectrans
+  - spherical-harmonics
+  - regridding
+  - atmospheric-science
+  - meteorology
+  - climate
+  - rust
+  - python

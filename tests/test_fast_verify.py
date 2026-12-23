@@ -26,8 +26,12 @@ def test_docs_only_pr_skips_rust_and_python_jobs() -> None:
         [
             "docs/api.rst",
             "README.md",
+            "CITATION.cff",
             ".readthedocs.yaml",
+            ".github/dependabot.yml",
+            ".github/ISSUE_TEMPLATE/bug_report.yml",
             ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/release.yml",
         ],
         event_name="pull_request",
         repo_private=False,
@@ -37,8 +41,12 @@ def test_docs_only_pr_skips_rust_and_python_jobs() -> None:
     assert plan.changed_files == (
         "docs/api.rst",
         "README.md",
+        "CITATION.cff",
         ".readthedocs.yaml",
+        ".github/dependabot.yml",
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
         ".github/PULL_REQUEST_TEMPLATE.md",
+        ".github/release.yml",
     )
     assert plan.tier == "docs"
     assert not plan.rust_quality

@@ -54,9 +54,11 @@ DOCS_ONLY_GLOBS: tuple[str, ...] = (
     "NOTICE",
     "CITATION.cff",
     ".readthedocs.yaml",
+    ".github/dependabot.yml",
     ".github/ISSUE_TEMPLATE/*",
     ".github/ISSUE_TEMPLATE/**",
     ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/release.yml",
 )
 
 GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
