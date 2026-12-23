@@ -1,0 +1,46 @@
+name: Feature request
+description: Suggest a new OpenIFS CY49R1/CY50R1 kernel, grid family, API enhancement, or performance optimization
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve **FullPos**!
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem statement / use case
+      description: Describe the atmospheric/oceanic post-processing workflow, OpenIFS routine, or grid geometry you need.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or kernel behavior
+      description: Describe the desired Python API, `.fp` accessor integration, constant bundle fields, or numerical behavior.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: compatibility
+    attributes:
+      label: Reference / ecosystem alignment
+      description: Select any upstream routines or ecosystem capabilities this relates to.
+      multiple: true
+      options:
+        - OpenIFS CY49R1 / CY50R1 parity
+        - ecTrans / MIR parity
+        - Pure-Rust extension / streaming / memory budget
+        - xarray .fp / Zarr / Dask integration
+        - gribx interoperability
+        - N/A
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives & additional context
+      description: Include OpenIFS / IFS / MIR subroutine names, equations, or workarounds if applicable.
