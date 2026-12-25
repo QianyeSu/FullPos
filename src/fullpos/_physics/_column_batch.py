@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import replace as _dc_replace
 from functools import partial
 import math
 from typing import Any
@@ -14,38 +13,37 @@ import numpy as np
 from .._resource_budget import (
     PlannerPolicy,
     ResourceBudget,
-    coerce_planner_policy,
-    get_active_resource_budget,
     resource_budget,
     scoped_threads,
 )
-from .._vertical._stream_dispatch import (
-    leading_chunk_selections,
-    parse_chunks_arg,
-    resolve_leading_slab_chunks,
-    slice_aligned,
-)
+from .._vertical._stream_dispatch import resolve_leading_slab_chunks
 from .._vertical.constants import format_history_with_constants
-from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from ..metadata import append_history
 from ._dispatch import (
-    _align_extra_dataarray,
+    _align_3d_input,
+    _align_half_level_input,
+    _align_surface_input,
     _extract_eager_array,
+    _extract_eager_column_item,
+    _extract_eager_column_sfc,
+    _extract_sfc_flat,
     _has_lazy_storage,
+    _is_nan_val,
+    _merge_budget_policy,
+    _plan_eager_leading_slabs,
+    _resolve_column_primary,
     _resolve_work_dtype,
-    _stitch_target_into,
+    _run_eager_column_slabs,
+    _slice_3d_block,
     _to_lazy_block_array,
     preserve_coords,
 )
-from .clouds_fog import _align_half_level_input
 from .moist_thermo import _set_da_attrs
 from .pbl import (
-    _align_surface_input,
     _chunk_to_2d,
     _pack_vertical_2d,
-    _resolve_vertical_layout,
     _restore_3d_from_2d,
-    _slice_3d_block,
     _unpack_vertical_2d,
 )
 
@@ -54,11 +52,7 @@ _I32_DTYPE = np.dtype(np.int32)
 _U8_DTYPE = np.dtype(np.uint8)
 _U32_DTYPE = np.dtype(np.uint32)
 _F64_DTYPE = np.dtype(np.float64)
-_HALF_DIM_CANDIDATES = ("half_level", "level_half", "p_half", "p_h", "ilev", "ph_lev")
-
-
-def _is_nan_val(val: Any) -> bool:
-    return isinstance(val, float) and math.isnan(val)
+_align_column_sfc = _align_surface_input
 
 
 def _dtype_from_kind(kind: str, work_dtype: np.dtype[Any]) -> np.dtype[Any]:
@@ -79,28 +73,6 @@ def _dtype_from_kind(kind: str, work_dtype: np.dtype[Any]) -> np.dtype[Any]:
 
 _chunk_to_col_lev = partial(_pack_vertical_2d, layout="col_lev")
 _restore_3d_from_col_lev = partial(_unpack_vertical_2d, layout="col_lev")
-
-
-def _extract_sfc_flat(
-    raw: Any, dtype: np.dtype[Any], blk_spatial: tuple[int, ...] = ()
-) -> np.ndarray:
-    arr = np.asarray(raw)
-    if dtype.kind in ("u", "i") and arr.dtype != dtype:
-        if arr.dtype.kind == "b" or arr.dtype.kind not in ("i", "u"):
-            raise TypeError(f"expected integer values for {dtype}, got dtype {arr.dtype}")
-        if arr.size > 0:
-            arr_min = int(np.min(arr))
-            arr_max = int(np.max(arr))
-            info = np.iinfo(dtype)
-            if arr_min < int(info.min) or arr_max > int(info.max):
-                raise ValueError(
-                    f"{dtype} values must be in {int(info.min)}..={int(info.max)}, got range {arr_min}..={arr_max}"
-                )
-    if blk_spatial and (arr.ndim == 0 or (arr.size == 1 and math.prod(blk_spatial) > 1)):
-        arr = np.broadcast_to(arr.reshape(()), blk_spatial)
-    if arr.dtype != dtype or not arr.flags.c_contiguous:
-        arr = np.ascontiguousarray(arr, dtype=dtype)
-    return arr.ravel()
 
 
 def _normalize_nonneg_int(value: Any, name: str) -> int:
@@ -135,117 +107,6 @@ def _apply_field_attrs(
 
 def _any_nan_chunks(chunks_tuple: tuple[tuple[Any, ...], ...]) -> bool:
     return any(_is_nan_val(sz) for dim_c in chunks_tuple for sz in dim_c)
-
-
-def _shapes_compatible(actual: tuple[Any, ...], expected: tuple[Any, ...]) -> bool:
-    if len(actual) != len(expected):
-        return False
-    for a, b in zip(actual, expected):
-        if not _is_nan_val(a) and not _is_nan_val(b) and int(a) != int(b):
-            return False
-    return True
-
-
-def _align_column_full(primary: Any, item: Any, primary_shape: tuple[Any, ...], name: str) -> Any:
-    if is_dask_array(item):
-        if not _shapes_compatible(tuple(item.shape), primary_shape):
-            raise ValueError(
-                f"{name} shape {tuple(item.shape)!r} does not match primary shape {primary_shape!r}"
-            )
-        return item
-    if is_dataarray(primary):
-        if is_dataarray(item):
-            return _align_extra_dataarray(primary, item)
-        arr = _extract_eager_array(item)
-        if not _shapes_compatible(arr.shape, primary_shape):
-            raise ValueError(f"{name} shape {arr.shape!r} does not match primary shape {primary_shape!r}")
-        return arr
-    if is_dataarray(item) and is_dask_array(item.data):
-        if not _shapes_compatible(tuple(item.shape), primary_shape):
-            raise ValueError(
-                f"{name} shape {tuple(item.shape)!r} does not match primary shape {primary_shape!r}"
-            )
-        return item.data
-    arr = _extract_eager_array(item)
-    if not _shapes_compatible(arr.shape, primary_shape):
-        raise ValueError(f"{name} shape {arr.shape!r} does not match primary shape {primary_shape!r}")
-    return arr
-
-
-def _align_column_half(
-    primary: Any,
-    item: Any,
-    *,
-    is_da: bool,
-    primary_shape: tuple[Any, ...],
-    v_axis: int,
-    nlev: int,
-    spatial_dims: tuple[str, ...],
-    half_level_dim: str | None,
-    name: str,
-) -> tuple[Any, str | None]:
-    expected = (*primary_shape[:v_axis], nlev + 1, *primary_shape[v_axis + 1 :])
-    if is_dask_array(item):
-        if not _shapes_compatible(tuple(item.shape), expected):
-            raise ValueError(f"{name} shape {tuple(item.shape)!r} does not match expected {expected!r}")
-        return item, None
-    if not is_da and is_dataarray(item) and is_dask_array(item.data):
-        if not _shapes_compatible(tuple(item.shape), expected):
-            raise ValueError(f"{name} shape {tuple(item.shape)!r} does not match expected {expected!r}")
-        return item.data, None
-    if not (is_da and is_dataarray(item)) and any(_is_nan_val(s) for s in expected):
-        arr = _extract_eager_array(item)
-        if not _shapes_compatible(arr.shape, expected):
-            raise ValueError(f"{name} shape {arr.shape!r} does not match expected {expected!r}")
-        return arr, None
-    return _align_half_level_input(
-        primary,
-        item,
-        is_da=is_da,
-        primary_shape=primary_shape,
-        v_axis=v_axis,
-        nlev=nlev,
-        spatial_dims=spatial_dims,
-        half_level_dim=half_level_dim,
-        name=name,
-    )
-
-
-def _align_column_sfc(
-    primary: Any,
-    item: Any,
-    *,
-    is_da: bool,
-    vdim: str | None,
-    spatial_dims: tuple[str, ...],
-    spatial_shape: tuple[Any, ...],
-    name: str,
-) -> Any:
-    if item is None:
-        return None
-    if is_dask_array(item) or (not is_da and is_dataarray(item) and is_dask_array(item.data)):
-        raw_dask = item.data if is_dataarray(item) else item
-        raw_shape = tuple(raw_dask.shape)
-        if _shapes_compatible(raw_shape, spatial_shape):
-            return raw_dask
-        all_sp_finite = all(not _is_nan_val(s) for s in spatial_shape)
-        if raw_dask.ndim == 0 or (
-            all_sp_finite and math.prod(int(s) for s in spatial_shape) == 1 and raw_dask.size == 1
-        ):
-            if all_sp_finite:
-                import dask.array as lazy_da
-
-                return lazy_da.broadcast_to(raw_dask.reshape(()), tuple(int(s) for s in spatial_shape))
-            return raw_dask
-        raise ValueError(f"{name} shape {raw_shape!r} does not match spatial shape {spatial_shape!r}")
-    if not (is_da and is_dataarray(item)) and any(_is_nan_val(s) for s in spatial_shape):
-        arr = _extract_eager_array(item)
-        if arr.ndim == 0 or arr.size == 1 or _shapes_compatible(arr.shape, spatial_shape):
-            return arr
-        raise ValueError(f"{name} shape {arr.shape!r} does not match spatial shape {spatial_shape!r}")
-    return _align_surface_input(
-        primary, item, vdim=vdim, spatial_dims=spatial_dims, spatial_shape=spatial_shape, name=name
-    )
 
 
 def _raw_chunk_sizes(item: Any) -> tuple[tuple[Any, ...], ...] | None:
@@ -367,6 +228,8 @@ def _build_unknown_chunk_outputs(
     sfc_specs: Sequence[tuple[str, Any, str]],
     output_specs: Sequence[tuple[str, str, str]],
     run_block: Callable[..., tuple[np.ndarray, ...]],
+    *,
+    subcolumn_count: int | None = None,
 ) -> dict[str, Any]:
     import dask.array as lazy_da
 
@@ -530,6 +393,16 @@ def _build_unknown_chunk_outputs(
                 chunks=sp_chunks,
                 meta=np.empty((0,) * len(sp_chunks), dtype=out_dtype),
             )
+        elif kind == "sub":
+            assert subcolumn_count is not None
+            out_arrays[key] = lazy_da.map_blocks(
+                _unpack_slot,
+                packed,
+                dtype=out_dtype,
+                new_axis=0,
+                chunks=((subcolumn_count,), *full_chunks),
+                meta=np.empty((0,) * (primary_ndim + 1), dtype=out_dtype),
+            )
         else:
             target_chunks = full_chunks if kind == "full" else half_chunks
             out_arrays[key] = lazy_da.map_blocks(
@@ -552,6 +425,8 @@ def _build_lazy_outputs(
     sfc_specs: Sequence[tuple[str, Any, str]],
     output_specs: Sequence[tuple[str, str, str]],
     run_block: Callable[..., tuple[np.ndarray, ...]],
+    *,
+    subcolumn_count: int | None = None,
 ) -> dict[str, Any]:
     import dask
     import dask.array as lazy_da
@@ -568,28 +443,38 @@ def _build_lazy_outputs(
             sfc_specs,
             output_specs,
             run_block,
+            subcolumn_count=subcolumn_count,
         )
 
     _, sp_chunks, p_full, p_half, p_sfc = resolved
     sp_grid_shape = tuple(len(c) for c in sp_chunks)
     full_chunks = (*sp_chunks[:v_axis], (nlev,), *sp_chunks[v_axis:])
     half_chunks = (*sp_chunks[:v_axis], (nlev + 1,), *sp_chunks[v_axis:])
+    sub_chunks = None if subcolumn_count is None else ((subcolumn_count,), *full_chunks)
     full_grid_shape = (*sp_grid_shape[:v_axis], 1, *sp_grid_shape[v_axis:])
+    sub_grid_shape = (1, *full_grid_shape)
 
     d_full = [None if a is None else a.to_delayed() for _, a, _ in p_full]
     d_half = [None if a is None else a.to_delayed() for _, a, _ in p_half]
     d_sfc = [None if a is None else a.to_delayed() for _, a, _ in p_sfc]
 
     tile_grids: dict[str, Any] = {
-        key: np.empty(sp_grid_shape if kind == "sfc" else full_grid_shape, dtype=object)
+        key: np.empty(
+            sub_grid_shape
+            if kind == "sub"
+            else (sp_grid_shape if kind == "sfc" else full_grid_shape),
+            dtype=object,
+        )
         for key, kind, _ in output_specs
     }
 
     for sp_idx in np.ndindex(*sp_grid_shape):
         idx_3d = (*sp_idx[:v_axis], 0, *sp_idx[v_axis:])
+        idx_4d = (0, *idx_3d)
         blk_sp = tuple(int(sp_chunks[i][sp_idx[i]]) for i in range(len(sp_grid_shape)))
         blk_full = (*blk_sp[:v_axis], nlev, *blk_sp[v_axis:])
         blk_half = (*blk_sp[:v_axis], nlev + 1, *blk_sp[v_axis:])
+        blk_sub = None if subcolumn_count is None else (subcolumn_count, *blk_full)
         blk_f_args = [None if g is None else g[idx_3d] for g in d_full]
         blk_h_args = [None if g is None else g[idx_3d] for g in d_half]
         blk_s_args = [
@@ -599,13 +484,23 @@ def _build_lazy_outputs(
             blk_f_args, blk_h_args, blk_s_args, v_axis, blk_sp
         )
         for out_i, (key, kind, okind) in enumerate(output_specs):
-            out_shape = blk_full if kind == "full" else (blk_half if kind == "half" else blk_sp)
+            if kind == "sub":
+                assert blk_sub is not None
+                out_shape = blk_sub
+            elif kind == "full":
+                out_shape = blk_full
+            elif kind == "half":
+                out_shape = blk_half
+            else:
+                out_shape = blk_sp
             tile = lazy_da.from_delayed(
                 d_outs[out_i], shape=out_shape, dtype=_dtype_from_kind(okind, work_dtype)
             )
             grid = tile_grids[key]
             if grid.ndim == 0:
                 grid[()] = tile
+            elif kind == "sub":
+                grid[idx_4d] = tile
             elif kind == "sfc":
                 grid[sp_idx] = tile
             else:
@@ -615,45 +510,19 @@ def _build_lazy_outputs(
     for key, kind, _ in output_specs:
         grid = tile_grids[key]
         arr = grid.item() if grid.ndim == 0 else lazy_da.block(grid.tolist())
-        target_chunks = full_chunks if kind == "full" else (half_chunks if kind == "half" else sp_chunks)
-        if kind in ("full", "half") and arr.chunks != target_chunks:
+        if kind == "sub":
+            assert sub_chunks is not None
+            target_chunks: tuple[tuple[Any, ...], ...] = sub_chunks
+        elif kind == "full":
+            target_chunks = full_chunks
+        elif kind == "half":
+            target_chunks = half_chunks
+        else:
+            target_chunks = sp_chunks
+        if kind in ("full", "half", "sub") and arr.chunks != target_chunks:
             arr = arr.rechunk(target_chunks)
         out_arrays[key] = arr
     return out_arrays
-
-
-def _extract_eager_column_item(
-    item: Any,
-    sel: dict[str, slice],
-    *,
-    is_da: bool,
-    dims: Sequence[str],
-    vdim: str | None,
-    v_axis: int,
-) -> Any:
-    if item is None:
-        return None
-    if is_da or sel:
-        return _slice_3d_block(item, sel, dims=dims, vdim=vdim, v_axis=v_axis, k_slice=None)
-    return _extract_eager_array(item)
-
-
-def _extract_eager_column_sfc(
-    item: Any,
-    sel: dict[str, slice],
-    *,
-    is_da: bool,
-    spatial_dims: tuple[str, ...],
-) -> Any:
-    if item is None:
-        return None
-    if is_da and is_dataarray(item):
-        sub = slice_aligned(item, sel) if sel else item
-        return _extract_eager_array(sub)
-    raw = _extract_eager_array(item)
-    if sel and spatial_dims and raw.ndim == len(spatial_dims):
-        return raw[tuple(sel.get(d, slice(None)) for d in spatial_dims)]
-    return raw
 
 
 def _wrap_column_outputs(
@@ -726,90 +595,6 @@ def _wrap_column_outputs(
     return _apply_field_attrs(wrapped, field_attrs, keep_attrs=keep_attrs)
 
 
-def _plan_eager_leading_slabs(
-    primary: Any,
-    *,
-    is_da: bool,
-    shape: tuple[Any, ...],
-    vdim: str | None,
-    v_axis: int | None,
-    spatial_dims: tuple[str, ...],
-    chunks: Any,
-    n_fields: int,
-    itemsize: int,
-    budget: ResourceBudget | None,
-    resolve_chunks_fn: Callable[..., Any] = resolve_leading_slab_chunks,
-) -> tuple[list[dict[str, slice]], tuple[str, ...], tuple[str, ...]]:
-    """Plan eager leading-spatial slabs for both DataArray and NumPy inputs."""
-    norm_chunks = (
-        None
-        if (isinstance(chunks, str) and chunks.strip().lower() == "auto")
-        else chunks
-    )
-    if is_da:
-        explicit_int, explicit_lead = parse_chunks_arg(norm_chunks, vdim)
-        if (
-            isinstance(norm_chunks, int)
-            and explicit_int is not None
-            and explicit_lead is None
-            and spatial_dims
-        ):
-            explicit_lead = {spatial_dims[0]: explicit_int}
-        plan_obj: Any = primary
-        plan_vdim = vdim
-        eff_dims = tuple(str(d) for d in primary.dims)
-        eff_spatial_dims = spatial_dims
-    else:
-        explicit_int, explicit_lead = parse_chunks_arg(norm_chunks, None)
-        if explicit_lead is not None:
-            raise TypeError("mapping chunks require an xarray.DataArray input")
-        v_name = "_v_"
-        plan_vdim = v_name if v_axis is not None else None
-        eff_dims = tuple(
-            v_name if (v_axis is not None and i == v_axis) else f"_sp_{i}"
-            for i in range(len(shape))
-        )
-        eff_spatial_dims = tuple(d for d in eff_dims if d != "_v_")
-        explicit_lead = (
-            {eff_spatial_dims[0]: explicit_int}
-            if (explicit_int is not None and eff_spatial_dims)
-            else None
-        )
-        plan_obj = (
-            type(
-                "_ColStub",
-                (),
-                {
-                    "dims": eff_dims,
-                    "sizes": dict(zip(eff_dims, shape)),
-                    "size": math.prod(int(s) for s in shape),
-                    "dtype": type("_DType", (), {"itemsize": itemsize})(),
-                },
-            )()
-            if eff_spatial_dims
-            else None
-        )
-
-    if plan_obj is None:
-        return [{}], eff_dims, eff_spatial_dims
-    exclude = (plan_vdim,) if plan_vdim is not None else ()
-    slab_ctx = resource_budget(budget) if budget is not None else nullcontext()
-    with slab_ctx:
-        lead_chunks = resolve_chunks_fn(
-            plan_obj,
-            exclude_dims=exclude,
-            vdim=plan_vdim,
-            n_fields=n_fields,
-            itemsize=itemsize,
-            vertical_streaming_supported=False,
-            explicit_chunks=explicit_lead,
-        )
-    selections = list(
-        leading_chunk_selections(plan_obj, vertical_dim=plan_vdim, chunks=lead_chunks)
-    )
-    return selections, eff_dims, eff_spatial_dims
-
-
 def run_multi_field_column_op(
     primary: Any,
     *,
@@ -836,47 +621,24 @@ def run_multi_field_column_op(
     min_nlev: int = 1,
     primary_is_half: bool = False,
     layout: str = "lev_col",
+    resolve_chunks_fn: Callable[..., Any] = resolve_leading_slab_chunks,
 ) -> dict[str, Any]:
     """Run a multi-field 3D/2D column physics operator with lazy Dask or 1x slabbed execution."""
     if layout not in ("lev_col", "col_lev"):
         raise ValueError(f"unsupported column layout {layout!r}; expected 'lev_col' or 'col_lev'")
-    if is_dataset(primary):
-        raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
 
-    eff_policy = coerce_planner_policy(policy)
-    if eff_policy is not None:
-        base_budget = budget if budget is not None else get_active_resource_budget()
-        eff_budget: ResourceBudget | None = (
-            ResourceBudget(policy=eff_policy)
-            if base_budget is None
-            else _dc_replace(base_budget, policy=eff_policy)
+    eff_budget = _merge_budget_policy(budget, policy)
+    primary, is_da, primary_shape, vdim, v_axis, spatial_dims, spatial_shape, nlev = (
+        _resolve_column_primary(
+            primary,
+            vertical_dim=vertical_dim,
+            axis=axis,
+            operator=operator,
+            min_nlev=min_nlev,
+            primary_is_half=primary_is_half,
+            half_level_dim=half_level_dim,
         )
-    else:
-        eff_budget = budget
-
-    is_da = is_dataarray(primary)
-    raw_shape = tuple(primary.shape)
-    if not raw_shape:
-        raise ValueError(f"{operator} requires at least 1D input")
-    primary_shape: tuple[Any, ...] = tuple(
-        s if _is_nan_val(s) else int(s) for s in raw_shape
     )
-
-    layout_vdim = half_level_dim if (primary_is_half and vertical_dim is None) else vertical_dim
-    if is_da and primary_is_half and layout_vdim is None:
-        for cand in _HALF_DIM_CANDIDATES:
-            if cand in primary.dims:
-                layout_vdim = cand
-                break
-    vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
-        primary, primary_shape, is_da=is_da, vertical_dim=layout_vdim, axis=axis
-    )
-    raw_v = primary_shape[v_axis]
-    if _is_nan_val(raw_v):
-        raise ValueError(f"{operator} requires a known vertical dimension length")
-    nlev = int(raw_v) - 1 if primary_is_half else int(raw_v)
-    if nlev < min_nlev:
-        raise ValueError(f"{operator} requires nlev >= {min_nlev}, got {nlev}")
 
     full_shape = (
         (*primary_shape[:v_axis], nlev, *primary_shape[v_axis + 1 :])
@@ -884,7 +646,7 @@ def run_multi_field_column_op(
         else primary_shape
     )
     aligned_full: list[tuple[str, Any, str]] = [
-        (name, None if val is None else _align_column_full(primary, val, full_shape, name), dkind)
+        (name, None if val is None else _align_3d_input(primary, val, full_shape, name), dkind)
         for name, val, dkind in full_items
     ]
 
@@ -897,7 +659,7 @@ def run_multi_field_column_op(
         elif primary_is_half and val is primary:
             aligned_half.append((name, primary, dkind))
         else:
-            ah, h_dim = _align_column_half(
+            ah, h_dim = _align_half_level_input(
                 primary,
                 val,
                 is_da=is_da,
@@ -917,7 +679,7 @@ def run_multi_field_column_op(
     aligned_sfc: list[tuple[str, Any, str]] = [
         (
             name,
-            _align_column_sfc(
+            _align_surface_input(
                 primary,
                 val,
                 is_da=is_da,
@@ -1000,7 +762,6 @@ def run_multi_field_column_op(
                     outs.append(val.reshape(blk_spatial))
             return tuple(outs)
 
-    stitched: dict[str, Any] | None = None
     if has_lazy:
         stitched = _build_lazy_outputs(
             primary,
@@ -1014,106 +775,32 @@ def run_multi_field_column_op(
             _run_block,
         )
     else:
-        selections, eff_prim_dims, eff_spatial_dims = _plan_eager_leading_slabs(
+        stitched = _run_eager_column_slabs(
             primary,
             is_da=is_da,
-            shape=primary_shape,
+            primary_shape=primary_shape,
+            full_shape=full_shape,
             vdim=vdim,
             v_axis=v_axis,
+            nlev=nlev,
             spatial_dims=spatial_dims,
+            spatial_shape=spatial_shape,
             chunks=chunks,
             n_fields=n_fields,
             itemsize=work_dtype.itemsize,
             budget=eff_budget,
+            num_threads=num_threads,
+            full_items=[val for _, val, _ in aligned_full],
+            half_items=[val for _, val, _ in aligned_half],
+            sfc_items=[val for _, val, _ in aligned_sfc],
+            run_block=_run_block,
+            output_specs=output_specs,
+            ph_vdim_resolved=ph_vdim_resolved,
+            primary_is_half=primary_is_half,
+            resolve_chunks_fn=resolve_chunks_fn,
+            extract_item_fn=_extract_eager_column_item,
+            extract_sfc_fn=_extract_eager_column_sfc,
         )
-        plan_vdim = vdim if is_da else "_v_"
-        eff_half_dims = (
-            (
-                eff_prim_dims
-                if primary_is_half
-                else tuple(
-                    ph_vdim_resolved or f"{vdim}_half" if str(d) == vdim else str(d)
-                    for d in eff_prim_dims
-                )
-            )
-            if is_da
-            else eff_prim_dims
-        )
-
-        half_vdim_for_slice = ph_vdim_resolved or (
-            f"{vdim}_half" if vdim is not None else plan_vdim
-        )
-
-        loop_budget_ctx = resource_budget(eff_budget) if eff_budget is not None else nullcontext()
-        with loop_budget_ctx, scoped_threads(num_threads):
-            for sel in selections:
-                if sel:
-                    if is_da:
-                        p_blk = primary.isel(sel)
-                        blk_shape = tuple(int(s) for s in p_blk.shape)
-                        blk_v_axis = p_blk.dims.index(vdim) if vdim is not None else v_axis
-                    else:
-                        blk_shape = tuple(
-                            len(range(*sel[d].indices(int(sz)))) if d in sel else int(sz)
-                            for d, sz in zip(eff_prim_dims, primary_shape)
-                        )
-                        blk_v_axis = v_axis
-                    blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
-                else:
-                    blk_v_axis = v_axis
-                    blk_spatial = spatial_shape
-
-                blk_full_in = [
-                    _extract_eager_column_item(
-                        val, sel, is_da=is_da, dims=eff_prim_dims, vdim=plan_vdim, v_axis=v_axis
-                    )
-                    for _, val, _ in aligned_full
-                ]
-                blk_half_in = [
-                    _extract_eager_column_item(
-                        val,
-                        sel,
-                        is_da=is_da,
-                        dims=eff_half_dims,
-                        vdim=half_vdim_for_slice,
-                        v_axis=v_axis,
-                    )
-                    for _, val, _ in aligned_half
-                ]
-                blk_sfc_in = [
-                    _extract_eager_column_sfc(
-                        val, sel, is_da=is_da, spatial_dims=eff_spatial_dims
-                    )
-                    for _, val, _ in aligned_sfc
-                ]
-
-                out_tuple = _run_block(blk_full_in, blk_half_in, blk_sfc_in, blk_v_axis, blk_spatial)
-                out_blk = {key: out_tuple[i] for i, (key, _, _) in enumerate(output_specs)}
-                if len(selections) == 1:
-                    stitched = out_blk
-                    break
-
-                if stitched is None:
-                    stitched = {}
-                    for key, kind, _ in output_specs:
-                        if kind == "full":
-                            shape_k = (*full_shape[:v_axis], nlev, *full_shape[v_axis + 1 :])
-                        elif kind == "half":
-                            shape_k = (*full_shape[:v_axis], nlev + 1, *full_shape[v_axis + 1 :])
-                        else:
-                            shape_k = spatial_shape
-                        stitched[key] = np.empty(shape_k, dtype=out_blk[key].dtype)
-
-                for key, kind, _ in output_specs:
-                    dims_k = (
-                        eff_prim_dims
-                        if kind == "full"
-                        else (eff_half_dims if kind == "half" else eff_spatial_dims)
-                    )
-                    target = tuple(sel.get(d, slice(None)) for d in dims_k)
-                    _stitch_target_into(stitched[key], out_blk[key], target)
-                out_tuple = ()
-                out_blk = {}
 
     assert stitched is not None
     if not is_da:

@@ -11,29 +11,31 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
-from .._resource_budget import ResourceBudget, resource_budget, scoped_threads
-from .._vertical._stream_dispatch import (
-    detect_vertical_dim,
-    leading_chunk_selections,
-    parse_chunks_arg,
-    resolve_leading_slab_chunks,
-    slice_aligned,
-)
+from .._resource_budget import PlannerPolicy, ResourceBudget
+from .._vertical._stream_dispatch import detect_vertical_dim, resolve_leading_slab_chunks
 from .._vertical.config import _ConfigMixin, _check_nonneg, _check_pos, _coerce_config_obj
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
     format_history_with_constants,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
-from ..metadata import append_history
+from .._xarray_compat import is_dataarray, is_dataset
 from ..native import load_native_fn
 from ._dispatch import (
-    _align_extra_dataarray,
-    _as_contiguous_work_array,
+    _align_3d_input,
+    _align_half_level_input,
+    _align_surface_input,
+    _coerce_eager_primary_shape,
     _extract_eager_array,
+    _extract_sfc_flat,
+    _extract_surface_1d,
+    _merge_budget_policy,
+    _normalize_axis,
+    _resolve_column_primary,
+    _resolve_vertical_layout,
     _resolve_work_dtype,
-    _stitch_target_into,
+    _run_eager_column_slabs,
+    _slice_3d_block,
     preserve_coords,
     run_column_streamed,
     run_pointwise_slabbed,
@@ -200,15 +202,6 @@ def _apply_dict_attrs(result: dict[str, Any], *, keep_attrs: bool) -> dict[str, 
     return {k: _apply_field_attrs(v, k, keep_attrs=keep_attrs) for k, v in result.items()}
 
 
-def _normalize_axis(axis: int, ndim: int) -> int:
-    if ndim == 0:
-        raise ValueError("column diagnostics require at least 1D input")
-    ax = int(axis) + ndim if int(axis) < 0 else int(axis)
-    if ax < 0 or ax >= ndim:
-        raise ValueError(f"axis {axis} is out of bounds for {ndim}D input")
-    return ax
-
-
 _RUST_PACK_DTYPES = frozenset((
     np.dtype(np.float32),
     np.dtype(np.float64),
@@ -288,104 +281,6 @@ def _restore_3d_from_2d(
     return _unpack_vertical_2d(arr_2d, spatial_shape, v_axis, "lev_col")
 
 
-def _align_3d_input(primary: Any, item: Any, primary_shape: tuple[int, ...], name: str) -> Any:
-    if is_dataarray(primary):
-        if is_dataarray(item):
-            return _align_extra_dataarray(primary, item)
-        arr = _extract_eager_array(item)
-        if arr.shape != primary_shape:
-            raise ValueError(f"{name} shape {arr.shape!r} does not match primary shape {primary_shape!r}")
-        return arr
-    arr = _extract_eager_array(item)
-    if arr.shape != primary_shape:
-        raise ValueError(f"{name} shape {arr.shape!r} does not match primary shape {primary_shape!r}")
-    return arr
-
-
-def _align_surface_input(
-    primary: Any,
-    item: Any,
-    *,
-    vdim: str | None,
-    spatial_dims: tuple[str, ...],
-    spatial_shape: tuple[int, ...],
-    name: str,
-) -> Any:
-    if item is None:
-        return None
-    if is_dataarray(primary) and is_dataarray(item):
-        if vdim is not None and vdim in item.dims:
-            raise ValueError(f"{name} must not carry vertical dim {vdim!r}")
-        if item.dims == spatial_dims:
-            return item
-        if set(item.dims) == set(spatial_dims):
-            return item.transpose(*spatial_dims)
-        if set(item.dims).issubset(set(spatial_dims)):
-            xr_mod = import_xarray()
-            assert vdim is not None
-            spatial_tmpl = primary.isel({vdim: 0}, drop=True)
-            _, bcast = xr_mod.broadcast(spatial_tmpl, item)
-            return bcast
-        raise ValueError(f"{name} dims {item.dims!r} are incompatible with spatial dims {spatial_dims!r}")
-    arr = _extract_eager_array(item)
-    if arr.shape == spatial_shape:
-        return arr
-    ncol = math.prod(spatial_shape)
-    if arr.ndim == 0 or (ncol == 1 and arr.size == 1):
-        return np.broadcast_to(arr.reshape(()), spatial_shape)
-    raise ValueError(f"{name} shape {arr.shape!r} does not match spatial shape {spatial_shape!r}")
-
-
-def _extract_surface_1d(
-    item: Any,
-    selection: dict[str, slice],
-    spatial_dims: tuple[str, ...],
-    spatial_shape: tuple[int, ...],
-    dtype: np.dtype[Any],
-) -> np.ndarray | None:
-    if item is None:
-        return None
-    if is_dataarray(item):
-        sub = slice_aligned(item, selection) if selection else item
-        raw = _extract_eager_array(sub)
-    else:
-        raw = _extract_eager_array(item)
-        if selection and spatial_dims and raw.ndim == len(spatial_dims):
-            raw = raw[tuple(selection.get(d, slice(None)) for d in spatial_dims)]
-    if raw.shape != spatial_shape and raw.size != math.prod(spatial_shape):
-        raw = np.broadcast_to(raw, spatial_shape)
-    return _as_contiguous_work_array(raw, dtype).ravel()
-
-
-def _slice_3d_block(
-    item: Any,
-    selection: dict[str, slice],
-    *,
-    dims: Sequence[str] | None,
-    vdim: str | None,
-    v_axis: int,
-    k_slice: slice | None,
-) -> np.ndarray:
-    if is_dataarray(item):
-        sub = slice_aligned(item, selection) if selection else item
-        if k_slice is not None:
-            assert vdim is not None
-            sub = sub.isel({vdim: k_slice})
-        return _extract_eager_array(sub)
-    raw = _extract_eager_array(item)
-    if selection and dims:
-        np_vdim = vdim if vdim is not None else (str(dims[v_axis]) if v_axis < len(dims) else None)
-        idx = tuple(
-            k_slice if (k_slice is not None and str(d) == np_vdim) else selection.get(str(d), slice(None))
-            for d in dims
-        )
-        return raw[idx]
-    if k_slice is not None:
-        idx = tuple(k_slice if ax == v_axis else slice(None) for ax in range(raw.ndim))
-        return raw[idx]
-    return raw
-
-
 class _PblStreamAccAdapter:
     """Reshapes 1D streamed accumulator outputs back to block spatial shape."""
 
@@ -426,27 +321,6 @@ class _PblStreamAccAdapter:
         return reshaped
 
 
-def _resolve_vertical_layout(
-    primary: Any,
-    primary_shape: tuple[int, ...],
-    *,
-    is_da: bool,
-    vertical_dim: str | None,
-    axis: int,
-) -> tuple[str | None, int, tuple[str, ...], tuple[int, ...]]:
-    if is_da:
-        vdim = detect_vertical_dim(
-            primary, vertical_dim, allow_height_dims=True, allow_single_dim=True
-        )
-        v_axis = primary.dims.index(vdim)
-        spatial_dims = tuple(str(d) for d in primary.dims if str(d) != vdim)
-        spatial_shape = tuple(int(primary.sizes[d]) for d in spatial_dims)
-        return vdim, v_axis, spatial_dims, spatial_shape
-    v_axis = _normalize_axis(axis, len(primary_shape))
-    spatial_shape = primary_shape[:v_axis] + primary_shape[v_axis + 1 :]
-    return None, v_axis, (), spatial_shape
-
-
 def _slice_axis_index(arr: np.ndarray, axis: int, index: int) -> np.ndarray:
     view = arr[tuple(index if ax == axis else slice(None) for ax in range(arr.ndim))]
     return view if isinstance(view, np.ndarray) else np.asarray(view)
@@ -477,8 +351,7 @@ def _run_pbl_column_streamed(
     if is_dataset(primary):
         raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
 
-    is_da = is_dataarray(primary)
-    primary_shape = tuple(int(s) for s in primary.shape)
+    primary, is_da, primary_shape = _coerce_eager_primary_shape(primary)
     aligned_3d = [
         _align_3d_input(primary, item, primary_shape, name) for name, item in extra_3d
     ]
@@ -603,26 +476,18 @@ def _run_3d_column_op(
     num_threads: int | None,
     keep_attrs: bool,
     budget: ResourceBudget | None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
 ) -> Any:
-    if is_dataset(primary):
-        raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
-
-    is_da = is_dataarray(primary)
-    primary_shape = tuple(int(s) for s in primary.shape)
-    if not primary_shape:
-        raise ValueError(f"{operator} requires at least 1D input")
-
-    vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
-        primary,
-        primary_shape,
-        is_da=is_da,
-        vertical_dim=vertical_dim,
-        axis=axis,
+    primary, is_da, primary_shape, vdim, v_axis, spatial_dims, spatial_shape, nlev = (
+        _resolve_column_primary(
+            primary,
+            vertical_dim=vertical_dim,
+            axis=axis,
+            operator=operator,
+            min_nlev=1,
+            eager_only=True,
+        )
     )
-
-    nlev = int(primary_shape[v_axis])
-    if nlev <= 0:
-        raise ValueError("vertical dimension must be non-empty")
 
     aligned_3d = [_align_3d_input(primary, item, primary_shape, name) for name, item in extra_3d]
     aligned_opt_3d = [
@@ -639,113 +504,53 @@ def _run_3d_column_op(
         primary, k_type, vdim=vdim, spatial_dims=spatial_dims, spatial_shape=spatial_shape, name="k_type"
     )
 
-    paph_v_axis = v_axis
     aligned_paph: Any = None
+    paph_vdim: str | None = None
     if paph is not None:
-        if is_da and is_dataarray(paph):
-            paph_half_dims = [str(d) for d in paph.dims if str(d) not in spatial_dims]
-            if len(paph_half_dims) != 1:
-                raise ValueError(
-                    f"paph dims {paph.dims!r} must contain one half-level dim and spatial dims {spatial_dims!r}"
-                )
-            paph_vdim = paph_half_dims[0]
-            if int(paph.sizes[paph_vdim]) != nlev + 1:
-                raise ValueError(
-                    f"paph half-level length {int(paph.sizes[paph_vdim])} must equal nlev + 1 ({nlev + 1})"
-                )
-            target_paph_dims = list(primary.dims)
-            target_paph_dims[v_axis] = paph_vdim
-            aligned_paph = paph if tuple(paph.dims) == tuple(target_paph_dims) else paph.transpose(*target_paph_dims)
-        else:
-            paph_arr = _extract_eager_array(paph)
-            expected_paph = (*primary_shape[:v_axis], nlev + 1, *primary_shape[v_axis + 1 :])
-            if paph_arr.shape != expected_paph:
-                raise ValueError(
-                    f"paph shape {paph_arr.shape!r} does not match expected {expected_paph!r}"
-                )
-            aligned_paph = paph_arr
+        aligned_paph, paph_vdim = _align_half_level_input(
+            primary,
+            paph,
+            is_da=is_da,
+            primary_shape=primary_shape,
+            v_axis=v_axis,
+            nlev=nlev,
+            spatial_dims=spatial_dims,
+            half_level_dim=None,
+            name="paph",
+        )
 
     work_dtype = _resolve_work_dtype(
         (primary, *aligned_3d, *aligned_opt_3d, *aligned_2d, aligned_paph)
     )
+    eff_budget = _merge_budget_policy(budget, policy)
+    n_req = 1 + len(aligned_3d)
+    n_surf = len(aligned_2d)
 
-    selections: list[dict[str, slice]] = [{}]
-    if is_da and vdim is not None:
-        _, explicit_lead = parse_chunks_arg(chunks, vdim)
-        with resource_budget(budget) if budget is not None else nullcontext():
-            lead_chunks = resolve_leading_slab_chunks(
-                primary,
-                exclude_dims=(vdim,),
-                vdim=vdim,
-                n_fields=n_fields,
-                itemsize=work_dtype.itemsize,
-                vertical_streaming_supported=False,
-                explicit_chunks=explicit_lead,
-            )
-        selections = list(leading_chunk_selections(primary, vertical_dim=vdim, chunks=lead_chunks))
-
-    def _run_block(sel: dict[str, slice]) -> tuple[tuple[int, ...], Any]:
-        if is_da:
-            p_blk = primary.isel(sel) if sel else primary
-            blk_shape = tuple(int(s) for s in p_blk.shape)
-            blk_v_axis = p_blk.dims.index(vdim) if vdim is not None else v_axis
-            blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
-            p_arr = _chunk_to_2d(_extract_eager_array(p_blk), blk_v_axis, work_dtype)
-        else:
-            blk_shape = primary_shape
-            blk_v_axis = v_axis
-            blk_spatial = spatial_shape
-            p_arr = _chunk_to_2d(_extract_eager_array(primary), blk_v_axis, work_dtype)
-
-        prim_dims = tuple(str(d) for d in primary.dims) if is_da else ()
-        paph_dims = (
-            tuple(str(d) for d in aligned_paph.dims)
-            if (aligned_paph is not None and is_dataarray(aligned_paph))
-            else prim_dims
-        )
-        req_2d = [p_arr] + [
-            _chunk_to_2d(
-                _slice_3d_block(
-                    it, sel, dims=prim_dims, vdim=vdim, v_axis=v_axis, k_slice=None
-                ),
-                blk_v_axis if is_dataarray(it) else v_axis,
-                work_dtype,
-            )
-            for it in aligned_3d
-        ]
+    def _run_block(
+        blk_full: Sequence[Any],
+        blk_half: Sequence[Any],
+        blk_sfc: Sequence[Any],
+        blk_v_axis: int,
+        blk_spatial: tuple[int, ...],
+    ) -> Any:
+        req_2d = [_chunk_to_2d(np.asarray(arr), blk_v_axis, work_dtype) for arr in blk_full[:n_req]]
         opt_2d = [
-            None
-            if it is None
-            else _chunk_to_2d(
-                _slice_3d_block(
-                    it, sel, dims=prim_dims, vdim=vdim, v_axis=v_axis, k_slice=None
-                ),
-                blk_v_axis if is_dataarray(it) else v_axis,
-                work_dtype,
-            )
-            for it in aligned_opt_3d
+            None if arr is None else _chunk_to_2d(np.asarray(arr), blk_v_axis, work_dtype)
+            for arr in blk_full[n_req:]
         ]
         surf_1d = [
-            _extract_surface_1d(it, sel, spatial_dims, blk_spatial, work_dtype)
-            for it in aligned_2d
+            None if arr is None else _extract_sfc_flat(arr, work_dtype, blk_spatial)
+            for arr in blk_sfc[:n_surf]
         ]
         kt_1d = (
             None
-            if aligned_ktype is None
-            else _extract_surface_1d(
-                aligned_ktype, sel, spatial_dims, blk_spatial, np.dtype(np.int32)
-            )
+            if blk_sfc[n_surf] is None
+            else _extract_sfc_flat(blk_sfc[n_surf], np.dtype(np.int32), blk_spatial)
         )
         paph_2d = (
             None
-            if aligned_paph is None
-            else _chunk_to_2d(
-                _slice_3d_block(
-                    aligned_paph, sel, dims=paph_dims, vdim=vdim, v_axis=paph_v_axis, k_slice=None
-                ),
-                paph_v_axis,
-                work_dtype,
-            )
+            if not blk_half
+            else _chunk_to_2d(np.asarray(blk_half[0]), blk_v_axis, work_dtype)
         )
         raw_res = kernel(req_2d, opt_2d, surf_1d, kt_1d, paph_2d)
 
@@ -756,41 +561,31 @@ def _run_3d_column_op(
             return arr_np.reshape(blk_spatial)
 
         if isinstance(raw_res, dict):
-            return blk_spatial, {k: _reshape_out(val) for k, val in raw_res.items()}
-        return blk_spatial, _reshape_out(raw_res)
+            return {k: _reshape_out(val) for k, val in raw_res.items()}
+        return _reshape_out(raw_res)
 
-    budget_ctx = resource_budget(budget) if budget is not None else nullcontext()
-    block_outputs: list[tuple[dict[str, slice], Any]] = []
-    with budget_ctx, scoped_threads(num_threads):
-        for sel in selections:
-            _, out_blk = _run_block(sel)
-            block_outputs.append((sel, out_blk))
-
-        if len(block_outputs) == 1:
-            stitched: Any = block_outputs[0][1]
-        else:
-            assert is_da and vdim is not None
-            out_3d_dims = tuple(str(d) for d in primary.dims)
-            out_2d_dims = spatial_dims
-            first_blk = block_outputs[0][1]
-
-            def _stitch_key(items: Sequence[tuple[dict[str, slice], np.ndarray]]) -> np.ndarray:
-                sample = np.asarray(items[0][1])
-                dims_for_key = out_3d_dims if sample.ndim == len(out_3d_dims) else out_2d_dims
-                full_shape = tuple(int(primary.sizes[d]) for d in dims_for_key)
-                buf = np.empty(full_shape, dtype=sample.dtype)
-                for sel, part in items:
-                    target = tuple(sel.get(d, slice(None)) for d in dims_for_key)
-                    _stitch_target_into(buf, np.asarray(part), target)
-                return buf
-
-            if isinstance(first_blk, dict):
-                stitched = {
-                    k: _stitch_key([(sel, blk[k]) for sel, blk in block_outputs])
-                    for k in first_blk
-                }
-            else:
-                stitched = _stitch_key(block_outputs)
+    stitched = _run_eager_column_slabs(
+        primary,
+        is_da=is_da,
+        primary_shape=primary_shape,
+        full_shape=primary_shape,
+        vdim=vdim,
+        v_axis=v_axis,
+        nlev=nlev,
+        spatial_dims=spatial_dims,
+        spatial_shape=spatial_shape,
+        chunks=chunks,
+        n_fields=n_fields,
+        itemsize=work_dtype.itemsize,
+        budget=eff_budget,
+        num_threads=num_threads,
+        full_items=[primary, *aligned_3d, *aligned_opt_3d],
+        half_items=[aligned_paph] if aligned_paph is not None else (),
+        sfc_items=[*aligned_2d, aligned_ktype],
+        run_block=_run_block,
+        ph_vdim_resolved=paph_vdim,
+        resolve_chunks_fn=resolve_leading_slab_chunks,
+    )
 
     if not is_da:
         return stitched
@@ -1067,6 +862,23 @@ def diagnose_convective_velocity_scale(
     return _apply_dict_attrs(dict(zip(_CONV_VEL_FIELDS, outputs)), keep_attrs=keep_attrs)
 
 
+def _extract_bot_level(
+    arr: Any,
+    *,
+    u_vdim: str | None,
+    u_v_axis: int,
+    vertical_dim: str | None,
+) -> Any:
+    if is_dataarray(arr):
+        vdim = (
+            u_vdim
+            if (u_vdim is not None and u_vdim in arr.dims)
+            else detect_vertical_dim(arr, vertical_dim, allow_height_dims=True, allow_single_dim=True)
+        )
+        return arr.isel({vdim: -1}, drop=True)
+    return _slice_axis_index(_extract_eager_array(arr), u_v_axis, -1)
+
+
 def diagnose_layer_richardson(
     u: Any,
     v: Any,
@@ -1117,23 +929,35 @@ def diagnose_layer_richardson(
     if not all_flux:
         return pri
 
-    t_bot: Any
-    if is_dataarray(t):
-        vdim = detect_vertical_dim(t, vertical_dim, allow_height_dims=True, allow_single_dim=True)
-        t_bot = t.isel({vdim: -1}, drop=True)
+    if is_dataarray(u):
+        u_vdim: str | None = detect_vertical_dim(
+            u, vertical_dim, allow_height_dims=True, allow_single_dim=True
+        )
+        u_v_axis = u.dims.index(u_vdim)
     else:
-        t_arr = _extract_eager_array(t)
-        ax = _normalize_axis(axis, t_arr.ndim)
-        t_bot = _slice_axis_index(t_arr, ax, -1)
+        u_vdim = vertical_dim
+        u_v_axis = _normalize_axis(axis, len(u.shape))
 
-    q_bot: Any
-    if is_dataarray(q):
-        vdim_q = detect_vertical_dim(q, vertical_dim, allow_height_dims=True, allow_single_dim=True)
-        q_bot = q.isel({vdim_q: -1}, drop=True)
-    else:
-        q_arr = _extract_eager_array(q)
-        ax_q = _normalize_axis(axis, q_arr.ndim)
-        q_bot = _slice_axis_index(q_arr, ax_q, -1)
+    t_bot = _extract_bot_level(t, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim)
+    q_bot = _extract_bot_level(q, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim)
+
+    child_chunks: Any = chunks
+    if isinstance(chunks, Mapping):
+        drop_keys = {k for k in (u_vdim, vertical_dim) if k is not None}
+        stripped = {str(k): val for k, val in chunks.items() if str(k) not in drop_keys}
+        if not stripped:
+            child_chunks = None
+        elif any(is_dataarray(x) for x in (khfl, kqfl, t_bot, q_bot, blh)):
+            child_chunks = stripped
+        elif is_dataarray(u):
+            u_sp = [str(d) for d in u.dims if str(d) != u_vdim]
+            first_sp = next((d for d in u_sp if int(u.sizes[d]) > 1), u_sp[0] if u_sp else None)
+            if first_sp is not None and first_sp in stripped and stripped[first_sp] not in (None, -1):
+                child_chunks = int(stripped[first_sp])
+            else:
+                child_chunks = None
+        else:
+            child_chunks = stripped
 
     conv = diagnose_convective_velocity_scale(
         khfl,
@@ -1143,7 +967,7 @@ def diagnose_layer_richardson(
         blh,
         constants=resolved_constants,
         pbl_constants=resolved_pbl,
-        chunks=chunks,
+        chunks=child_chunks,
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
@@ -1265,6 +1089,13 @@ def diagnose_cat_ellrod(
     eff_k_top = _normalize_nonneg_int(k_top, "k_top")
     if (dtdx is None) != (dtdy is None):
         raise ValueError("dtdx and dtdy must both be provided or both be None")
+    gwd_items = (orog, orog_std, uv_low)
+    has_any_gwd = any(x is not None for x in gwd_items)
+    has_all_gwd = all(x is not None for x in gwd_items)
+    if has_any_gwd and not has_all_gwd:
+        raise ValueError(
+            "orog, orog_std, and uv_low must all be provided together or all be None"
+        )
 
     resolved_constants = coerce_constants(constants)
     resolved_pbl = coerce_pbl_constants(pbl_constants)

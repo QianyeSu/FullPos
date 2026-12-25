@@ -17,6 +17,7 @@ from .._resource_budget import (
     PlannerPolicy,
     ResourceBudget,
     coerce_planner_policy,
+    get_active_resource_budget,
     resolve_slab_chunk_size,
     resource_budget,
     scoped_threads,
@@ -28,6 +29,7 @@ from .._vertical._stream_dispatch import (
     leading_chunk_selections,
     parse_chunks_arg,
     resolve_interp_streaming_plan,
+    resolve_leading_slab_chunks,
     slice_aligned,
 )
 from .._vertical.constants import (
@@ -126,18 +128,795 @@ def _extract_eager_array(item: Any) -> np.ndarray:
     return np.asarray(item)
 
 
+def _is_nan_val(val: Any) -> bool:
+    return isinstance(val, float) and math.isnan(val)
+
+
+def _shapes_compatible(actual: tuple[Any, ...], expected: tuple[Any, ...]) -> bool:
+    if len(actual) != len(expected):
+        return False
+    for a, b in zip(actual, expected):
+        if not _is_nan_val(a) and not _is_nan_val(b) and int(a) != int(b):
+            return False
+    return True
+
+
+def _coerce_eager_primary_shape(
+    primary: Any,
+) -> tuple[Any, bool, tuple[int, ...]]:
+    """Guard unknown-chunk Dask shapes before ``int(s)`` in eager-only column operators."""
+    is_da = is_dataarray(primary)
+    raw_shape = tuple(primary.shape)
+    if any(_is_nan_val(s) for s in raw_shape):
+        if is_da:
+            primary = primary.compute()
+        elif is_dask_array(primary):
+            primary = _extract_eager_array(primary)
+        raw_shape = tuple(primary.shape)
+    return primary, is_da, tuple(int(s) for s in raw_shape)
+
+
+def _merge_budget_policy(
+    budget: ResourceBudget | None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None,
+) -> ResourceBudget | None:
+    eff_policy = coerce_planner_policy(policy)
+    if eff_policy is None:
+        return budget
+    base_budget = budget if budget is not None else get_active_resource_budget()
+    if base_budget is None:
+        return ResourceBudget(policy=eff_policy)
+    return dataclasses.replace(base_budget, policy=eff_policy)
+
+
+def _coord_var_fast_array(var: Any) -> tuple[Any, Any]:
+    """Return `(identity_token, ndarray_or_adapter)` without triggering DataArray/Pandas `__array__`."""
+    data = var._data
+    if isinstance(data, np.ndarray):
+        return data, data
+    if hasattr(data, "key"):
+        return data, data
+    raw = getattr(data, "array", data)
+    if hasattr(raw, "key"):
+        return data, data
+    vals = getattr(raw, "_values", None)
+    if isinstance(vals, np.ndarray):
+        return vals, vals
+    return data, data
+
+
+def _validate_shared_dataarray_coords(
+    template: xr.DataArray,
+    aux: xr.DataArray,
+    *,
+    shared_dims: set[str] | frozenset[str],
+    label: str,
+) -> None:
+    """Validate that shared 1D and N-D coordinates on ``template`` and ``aux`` match."""
+    t_vars = template.coords.variables
+    a_vars = aux.coords.variables
+    for cname in t_vars.keys() & a_vars.keys():
+        tc = t_vars[cname]
+        ac = a_vars[cname]
+        tc_ndim = tc.ndim
+        if tc_ndim == 0 or ac.ndim == 0:
+            continue
+        tc_dims = tc.dims
+        ac_dims = ac.dims
+        if tc_dims == ac_dims:
+            if tc_ndim == 1:
+                if str(tc_dims[0]) not in shared_dims:
+                    continue
+            elif not all(str(d) in shared_dims for d in tc_dims):
+                continue
+            if ac.shape != tc.shape:
+                raise ValueError(
+                    f"{label} coordinate {cname!r} shape {ac.shape!r} "
+                    f"does not match {tc.shape!r}"
+                )
+            t_tok, t_arr = _coord_var_fast_array(tc)
+            a_tok, a_arr = _coord_var_fast_array(ac)
+            if t_tok is a_tok:
+                continue
+            tv = t_arr if isinstance(t_arr, np.ndarray) else np.asarray(t_arr)
+            av = a_arr if isinstance(a_arr, np.ndarray) else np.asarray(a_arr)
+        else:
+            tc_dim_strs = tuple(str(d) for d in tc_dims)
+            ac_dim_strs = tuple(str(d) for d in ac_dims)
+            tc_dim_set = set(tc_dim_strs)
+            if not tc_dim_set.issubset(shared_dims) or tc_dim_set != set(ac_dim_strs):
+                continue
+            perm = [ac_dim_strs.index(d) for d in tc_dim_strs]
+            ac_shape = tuple(ac.shape[i] for i in perm)
+            if ac_shape != tc.shape:
+                raise ValueError(
+                    f"{label} coordinate {cname!r} shape {ac_shape!r} "
+                    f"does not match {tc.shape!r}"
+                )
+            _, t_arr = _coord_var_fast_array(tc)
+            _, a_arr = _coord_var_fast_array(ac)
+            tv = t_arr if isinstance(t_arr, np.ndarray) else np.asarray(t_arr)
+            av = (a_arr if isinstance(a_arr, np.ndarray) else np.asarray(a_arr)).transpose(perm)
+        if tv.dtype.kind in ("f", "c") and av.dtype.kind in ("f", "c"):
+            eq = bool((tv == av).all()) or np.array_equal(tv, av, equal_nan=True)
+        else:
+            eq = np.array_equal(tv, av)
+        if not eq:
+            raise ValueError(f"{label} coordinate {cname!r} must match")
+
+
 def _align_extra_dataarray(template: xr.DataArray, extra: xr.DataArray) -> xr.DataArray:
+    if not set(extra.dims).issubset(set(template.dims)):
+        raise ValueError(
+            f"extra input dims {extra.dims!r} are incompatible with primary dims {template.dims!r}"
+        )
+    for dim in extra.dims:
+        if int(extra.sizes[dim]) != int(template.sizes[dim]):
+            raise ValueError(
+                f"extra input dim {dim!r} size {int(extra.sizes[dim])} does not match "
+                f"primary size {int(template.sizes[dim])}"
+            )
+    if extra.dims:
+        _validate_shared_dataarray_coords(
+            template,
+            extra,
+            shared_dims={str(d) for d in extra.dims},
+            label="primary and extra",
+        )
     if extra.dims == template.dims:
         return extra
     if set(extra.dims) == set(template.dims):
         return extra.transpose(*template.dims)
-    if set(extra.dims).issubset(set(template.dims)):
-        xr_mod = import_xarray()
-        _, broadcast_extra = xr_mod.broadcast(template, extra)
-        return broadcast_extra
-    raise ValueError(
-        f"extra input dims {extra.dims!r} are incompatible with primary dims {template.dims!r}"
+    xr_mod = import_xarray()
+    _, broadcast_extra = xr_mod.broadcast(template, extra)
+    return broadcast_extra
+
+
+def _plan_eager_leading_slabs(
+    primary: Any,
+    *,
+    is_da: bool,
+    shape: tuple[Any, ...],
+    vdim: str | None,
+    v_axis: int | None,
+    spatial_dims: tuple[str, ...],
+    chunks: Any,
+    n_fields: int,
+    itemsize: int,
+    budget: ResourceBudget | None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    resolve_chunks_fn: Callable[..., Any] = resolve_leading_slab_chunks,
+) -> tuple[list[dict[str, slice]], tuple[str, ...], tuple[str, ...]]:
+    """Plan eager leading-spatial slabs for both DataArray and NumPy inputs."""
+    eff_budget = _merge_budget_policy(budget, policy)
+    norm_chunks = (
+        None
+        if (isinstance(chunks, str) and chunks.strip().lower() == "auto")
+        else chunks
     )
+    if is_da:
+        explicit_int, explicit_lead = parse_chunks_arg(norm_chunks, vdim)
+        if (
+            isinstance(norm_chunks, int)
+            and explicit_int is not None
+            and explicit_lead is None
+            and spatial_dims
+        ):
+            target_sp = next(
+                (d for d in spatial_dims if int(primary.sizes[d]) > 1),
+                spatial_dims[0],
+            )
+            explicit_lead = {target_sp: explicit_int}
+        plan_obj: Any = primary
+        plan_vdim = vdim
+        eff_dims = tuple(str(d) for d in primary.dims)
+        eff_spatial_dims = spatial_dims
+    else:
+        explicit_int, explicit_lead = parse_chunks_arg(norm_chunks, None)
+        if explicit_lead is not None:
+            raise TypeError("mapping chunks require an xarray.DataArray input")
+        v_name = "_v_"
+        plan_vdim = v_name if v_axis is not None else None
+        eff_dims = tuple(
+            v_name if (v_axis is not None and i == v_axis) else f"_sp_{i}"
+            for i in range(len(shape))
+        )
+        eff_spatial_dims = tuple(d for d in eff_dims if d != "_v_")
+        sizes_map = dict(zip(eff_dims, shape))
+        if explicit_int is not None and eff_spatial_dims:
+            target_sp = next(
+                (d for d in eff_spatial_dims if int(sizes_map[d]) > 1),
+                eff_spatial_dims[0],
+            )
+            explicit_lead = {target_sp: explicit_int}
+        else:
+            explicit_lead = None
+        plan_obj = (
+            type(
+                "_ColStub",
+                (),
+                {
+                    "dims": eff_dims,
+                    "sizes": sizes_map,
+                    "size": math.prod(int(s) for s in shape),
+                    "dtype": type("_DType", (), {"itemsize": itemsize})(),
+                },
+            )()
+            if eff_spatial_dims
+            else None
+        )
+
+    if plan_obj is None:
+        return [{}], eff_dims, eff_spatial_dims
+    exclude = (plan_vdim,) if plan_vdim is not None else ()
+    slab_ctx = resource_budget(eff_budget) if eff_budget is not None else nullcontext()
+    with slab_ctx:
+        lead_chunks = resolve_chunks_fn(
+            plan_obj,
+            exclude_dims=exclude,
+            vdim=plan_vdim,
+            n_fields=n_fields,
+            itemsize=itemsize,
+            vertical_streaming_supported=False,
+            explicit_chunks=explicit_lead,
+        )
+    selections = list(
+        leading_chunk_selections(plan_obj, vertical_dim=plan_vdim, chunks=lead_chunks)
+    )
+    return selections, eff_dims, eff_spatial_dims
+
+
+def _normalize_axis(axis: int, ndim: int) -> int:
+    if ndim == 0:
+        raise ValueError("column diagnostics require at least 1D input")
+    ax = int(axis) + ndim if int(axis) < 0 else int(axis)
+    if ax < 0 or ax >= ndim:
+        raise ValueError(f"axis {axis} is out of bounds for {ndim}D input")
+    return ax
+
+
+_HALF_DIM_CANDIDATES: tuple[str, ...] = (
+    "half_level",
+    "level_half",
+    "p_half",
+    "p_h",
+    "ilev",
+    "ph_lev",
+)
+
+
+def _resolve_vertical_layout(
+    primary: Any,
+    primary_shape: tuple[Any, ...],
+    *,
+    is_da: bool,
+    vertical_dim: str | None,
+    axis: int,
+) -> tuple[str | None, int, tuple[str, ...], tuple[Any, ...]]:
+    if is_da:
+        vdim = detect_vertical_dim(
+            primary, vertical_dim, allow_height_dims=True, allow_single_dim=True
+        )
+        v_axis = primary.dims.index(vdim)
+        spatial_dims = tuple(str(d) for d in primary.dims if str(d) != vdim)
+        spatial_shape = tuple(int(primary.sizes[d]) for d in spatial_dims)
+        return vdim, v_axis, spatial_dims, spatial_shape
+    v_axis = _normalize_axis(axis, len(primary_shape))
+    spatial_shape = primary_shape[:v_axis] + primary_shape[v_axis + 1 :]
+    return None, v_axis, (), spatial_shape
+
+
+def _resolve_column_primary(
+    primary: Any,
+    *,
+    vertical_dim: str | None,
+    axis: int,
+    operator: str,
+    min_nlev: int = 1,
+    primary_is_half: bool = False,
+    half_level_dim: str | None = None,
+    eager_only: bool = False,
+) -> tuple[Any, bool, tuple[Any, ...], str | None, int, tuple[str, ...], tuple[Any, ...], int]:
+    """Validate primary array and resolve vertical/spatial layout for column operators."""
+    if is_dataset(primary):
+        raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
+    if eager_only:
+        primary, is_da, primary_shape = _coerce_eager_primary_shape(primary)
+    else:
+        is_da = is_dataarray(primary)
+        raw_shape = tuple(primary.shape)
+        if not raw_shape:
+            raise ValueError(f"{operator} requires at least 1D input")
+        primary_shape = tuple(s if _is_nan_val(s) else int(s) for s in raw_shape)
+    if not primary_shape:
+        raise ValueError(f"{operator} requires at least 1D input")
+
+    layout_vdim = half_level_dim if (primary_is_half and vertical_dim is None) else vertical_dim
+    if is_da and primary_is_half and layout_vdim is None:
+        for cand in _HALF_DIM_CANDIDATES:
+            if cand in primary.dims:
+                layout_vdim = cand
+                break
+    vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
+        primary, primary_shape, is_da=is_da, vertical_dim=layout_vdim, axis=axis
+    )
+    raw_v = primary_shape[v_axis]
+    if _is_nan_val(raw_v):
+        raise ValueError(f"{operator} requires a known vertical dimension length")
+    nlev = int(raw_v) - 1 if primary_is_half else int(raw_v)
+    if nlev < min_nlev:
+        raise ValueError(f"{operator} requires nlev >= {min_nlev}, got {nlev}")
+    return primary, is_da, primary_shape, vdim, v_axis, spatial_dims, spatial_shape, nlev
+
+
+def _align_3d_input(primary: Any, item: Any, primary_shape: tuple[Any, ...], name: str) -> Any:
+    if is_dataarray(primary) and is_dataarray(item):
+        return _align_extra_dataarray(primary, item)
+    if is_dask_array(item) or (
+        not is_dataarray(primary) and is_dataarray(item) and is_dask_array(item.data)
+    ):
+        raw_dask = item.data if is_dataarray(item) else item
+        if not _shapes_compatible(tuple(raw_dask.shape), primary_shape):
+            raise ValueError(
+                f"{name} shape {tuple(raw_dask.shape)!r} does not match primary shape {primary_shape!r}"
+            )
+        return raw_dask
+    arr = _extract_eager_array(item)
+    if not _shapes_compatible(arr.shape, primary_shape):
+        raise ValueError(f"{name} shape {arr.shape!r} does not match primary shape {primary_shape!r}")
+    return arr
+
+
+def _align_surface_input(
+    primary: Any,
+    item: Any,
+    *,
+    vdim: str | None,
+    spatial_dims: tuple[str, ...],
+    spatial_shape: tuple[Any, ...],
+    name: str,
+    is_da: bool | None = None,
+) -> Any:
+    if item is None:
+        return None
+    prim_is_da = is_dataarray(primary) if is_da is None else is_da
+    if prim_is_da and is_dataarray(item):
+        if vdim is not None and vdim in item.dims:
+            raise ValueError(f"{name} must not carry vertical dim {vdim!r}")
+        if not set(item.dims).issubset(set(spatial_dims)):
+            raise ValueError(
+                f"{name} dims {item.dims!r} are incompatible with spatial dims {spatial_dims!r}"
+            )
+        for dim in item.dims:
+            if int(item.sizes[dim]) != int(primary.sizes[dim]):
+                raise ValueError(
+                    f"{name} dim {dim!r} size {int(item.sizes[dim])} does not match "
+                    f"primary size {int(primary.sizes[dim])}"
+                )
+        if item.dims:
+            _validate_shared_dataarray_coords(
+                primary,
+                item,
+                shared_dims={str(d) for d in item.dims},
+                label=f"primary and {name}",
+            )
+        if item.dims == spatial_dims:
+            return item
+        if set(item.dims) == set(spatial_dims):
+            return item.transpose(*spatial_dims)
+        xr_mod = import_xarray()
+        spatial_tmpl = primary.isel({vdim: 0}, drop=True) if vdim is not None else primary
+        _, bcast = xr_mod.broadcast(spatial_tmpl, item)
+        return bcast
+
+    all_sp_finite = all(not _is_nan_val(s) for s in spatial_shape)
+    if is_dask_array(item) or (
+        not prim_is_da and is_dataarray(item) and is_dask_array(item.data)
+    ):
+        raw_dask = item.data if is_dataarray(item) else item
+        raw_shape = tuple(raw_dask.shape)
+        if _shapes_compatible(raw_shape, spatial_shape):
+            return raw_dask
+        if raw_dask.ndim == 0 or (
+            all_sp_finite and math.prod(int(s) for s in spatial_shape) == 1 and raw_dask.size == 1
+        ):
+            if all_sp_finite:
+                import dask.array as lazy_da
+
+                return lazy_da.broadcast_to(
+                    raw_dask.reshape(()), tuple(int(s) for s in spatial_shape)
+                )
+            return raw_dask
+        raise ValueError(f"{name} shape {raw_shape!r} does not match spatial shape {spatial_shape!r}")
+
+    arr = _extract_eager_array(item)
+    if _shapes_compatible(arr.shape, spatial_shape):
+        return arr
+    if arr.ndim == 0 or (
+        all_sp_finite and math.prod(int(s) for s in spatial_shape) == 1 and arr.size == 1
+    ):
+        if all_sp_finite:
+            return np.broadcast_to(arr.reshape(()), tuple(int(s) for s in spatial_shape))
+        return arr
+    raise ValueError(f"{name} shape {arr.shape!r} does not match spatial shape {spatial_shape!r}")
+
+
+def _extract_surface_1d(
+    item: Any,
+    selection: dict[str, slice],
+    spatial_dims: tuple[str, ...],
+    spatial_shape: tuple[int, ...],
+    dtype: np.dtype[Any],
+) -> np.ndarray | None:
+    if item is None:
+        return None
+    if is_dataarray(item):
+        sub = slice_aligned(item, selection) if selection else item
+        raw = _extract_eager_array(sub)
+    else:
+        raw = _extract_eager_array(item)
+        if selection and spatial_dims and raw.ndim == len(spatial_dims):
+            raw = raw[tuple(selection.get(d, slice(None)) for d in spatial_dims)]
+    if raw.shape != spatial_shape:
+        if raw.ndim == 0 or (math.prod(spatial_shape) == 1 and raw.size == 1):
+            raw = np.broadcast_to(raw.reshape(()), spatial_shape)
+        else:
+            raise ValueError(
+                f"surface input shape {raw.shape!r} does not match spatial shape {spatial_shape!r}"
+            )
+    return _as_contiguous_work_array(raw, dtype).ravel()
+
+
+def _align_half_level_input(
+    primary: Any,
+    p_half: Any,
+    *,
+    is_da: bool,
+    primary_shape: tuple[Any, ...],
+    v_axis: int,
+    nlev: int,
+    spatial_dims: tuple[str, ...],
+    half_level_dim: str | None,
+    name: str = "p_half",
+) -> tuple[Any, str | None]:
+    if is_da and is_dataarray(p_half):
+        if half_level_dim is not None:
+            if half_level_dim not in p_half.dims:
+                raise ValueError(
+                    f"half_level_dim {half_level_dim!r} not found in {name} dims {p_half.dims!r}"
+                )
+            h_vdim = half_level_dim
+        else:
+            cand = [str(d) for d in p_half.dims if str(d) not in spatial_dims]
+            if len(cand) != 1:
+                raise ValueError(
+                    f"{name} dims {p_half.dims!r} must contain one half-level dim and spatial dims {spatial_dims!r}"
+                )
+            h_vdim = cand[0]
+        if int(p_half.sizes[h_vdim]) != nlev + 1:
+            raise ValueError(
+                f"{name} half-level length {int(p_half.sizes[h_vdim])} must equal nlev + 1 ({nlev + 1})"
+            )
+        p_half_spatial = [str(d) for d in p_half.dims if str(d) != h_vdim]
+        bad_dims = [d for d in p_half_spatial if d not in spatial_dims]
+        if bad_dims:
+            raise ValueError(
+                f"{name} dims {p_half.dims!r} are incompatible with spatial dims {spatial_dims!r}"
+            )
+        for dim in p_half_spatial:
+            if int(p_half.sizes[dim]) != int(primary.sizes[dim]):
+                raise ValueError(
+                    f"{name} dim {dim!r} size {int(p_half.sizes[dim])} does not match "
+                    f"primary size {int(primary.sizes[dim])}"
+                )
+        if p_half_spatial:
+            _validate_shared_dataarray_coords(
+                primary,
+                p_half,
+                shared_dims=set(p_half_spatial),
+                label=f"primary and {name}",
+            )
+        target_dims = list(primary.dims)
+        target_dims[v_axis] = h_vdim
+        if set(p_half.dims) == set(target_dims):
+            aligned = (
+                p_half if tuple(p_half.dims) == tuple(target_dims) else p_half.transpose(*target_dims)
+            )
+        else:
+            xr_mod = import_xarray()
+            vdim = str(primary.dims[v_axis])
+            spatial_tmpl = primary.isel({vdim: 0}, drop=True)
+            _, bcast = xr_mod.broadcast(spatial_tmpl, p_half)
+            aligned = bcast.transpose(*target_dims)
+        return aligned, h_vdim
+
+    expected = (*primary_shape[:v_axis], nlev + 1, *primary_shape[v_axis + 1 :])
+    if is_dask_array(p_half) or (
+        not is_da and is_dataarray(p_half) and is_dask_array(p_half.data)
+    ):
+        raw_dask = p_half.data if is_dataarray(p_half) else p_half
+        if not _shapes_compatible(tuple(raw_dask.shape), expected):
+            raise ValueError(f"{name} shape {tuple(raw_dask.shape)!r} does not match expected {expected!r}")
+        return raw_dask, None
+    arr = _extract_eager_array(p_half)
+    if not _shapes_compatible(arr.shape, expected):
+        raise ValueError(f"{name} shape {arr.shape!r} does not match expected {expected!r}")
+    return arr, None
+
+
+def _slice_3d_block(
+    item: Any,
+    selection: dict[str, slice],
+    *,
+    dims: Sequence[str] | None,
+    vdim: str | None,
+    v_axis: int,
+    k_slice: slice | None,
+) -> np.ndarray:
+    if is_dataarray(item):
+        sub = slice_aligned(item, selection) if selection else item
+        if k_slice is not None:
+            assert vdim is not None
+            sub = sub.isel({vdim: k_slice})
+        return _extract_eager_array(sub)
+    raw = _extract_eager_array(item)
+    if selection and dims:
+        np_vdim = vdim if vdim is not None else (str(dims[v_axis]) if v_axis < len(dims) else None)
+        idx = tuple(
+            k_slice if (k_slice is not None and str(d) == np_vdim) else selection.get(str(d), slice(None))
+            for d in dims
+        )
+        return raw[idx]
+    if k_slice is not None:
+        idx = tuple(k_slice if ax == v_axis else slice(None) for ax in range(raw.ndim))
+        return raw[idx]
+    return raw
+
+
+def _extract_eager_column_item(
+    item: Any,
+    sel: dict[str, slice],
+    *,
+    is_da: bool,
+    dims: Sequence[str],
+    vdim: str | None,
+    v_axis: int,
+) -> Any:
+    if item is None:
+        return None
+    if is_da or sel:
+        return _slice_3d_block(item, sel, dims=dims, vdim=vdim, v_axis=v_axis, k_slice=None)
+    return _extract_eager_array(item)
+
+
+def _extract_eager_column_sfc(
+    item: Any,
+    sel: dict[str, slice],
+    *,
+    is_da: bool,
+    spatial_dims: tuple[str, ...],
+) -> Any:
+    if item is None:
+        return None
+    if is_da and is_dataarray(item):
+        sub = slice_aligned(item, sel) if sel else item
+        return _extract_eager_array(sub)
+    raw = _extract_eager_array(item)
+    if sel and spatial_dims and raw.ndim == len(spatial_dims):
+        return raw[tuple(sel.get(d, slice(None)) for d in spatial_dims)]
+    return raw
+
+
+def _extract_sfc_flat(
+    raw: Any, dtype: np.dtype[Any], blk_spatial: tuple[int, ...] = ()
+) -> np.ndarray:
+    arr = np.asarray(raw)
+    if dtype.kind in ("u", "i") and arr.dtype != dtype:
+        if arr.dtype.kind == "b" or arr.dtype.kind not in ("i", "u"):
+            raise TypeError(f"expected integer values for {dtype}, got dtype {arr.dtype}")
+        if arr.size > 0:
+            arr_min = int(np.min(arr))
+            arr_max = int(np.max(arr))
+            info = np.iinfo(dtype)
+            if arr_min < int(info.min) or arr_max > int(info.max):
+                raise ValueError(
+                    f"{dtype} values must be in {int(info.min)}..={int(info.max)}, got range {arr_min}..={arr_max}"
+                )
+    if blk_spatial and (arr.ndim == 0 or (arr.size == 1 and math.prod(blk_spatial) > 1)):
+        arr = np.broadcast_to(arr.reshape(()), blk_spatial)
+    if arr.dtype != dtype or not arr.flags.c_contiguous:
+        arr = np.ascontiguousarray(arr, dtype=dtype)
+    return arr.ravel()
+
+
+def _run_eager_column_slabs(
+    primary: Any,
+    *,
+    is_da: bool,
+    primary_shape: tuple[Any, ...],
+    full_shape: tuple[Any, ...],
+    vdim: str | None,
+    v_axis: int,
+    nlev: int,
+    spatial_dims: tuple[str, ...],
+    spatial_shape: tuple[Any, ...],
+    chunks: Any,
+    n_fields: int,
+    itemsize: int,
+    budget: ResourceBudget | None,
+    num_threads: int | None,
+    full_items: Sequence[Any],
+    half_items: Sequence[Any],
+    sfc_items: Sequence[Any],
+    run_block: Callable[
+        [list[Any], list[Any], list[Any], int, tuple[int, ...]],
+        Any,
+    ],
+    output_specs: Sequence[tuple[str, str, str]] | None = None,
+    ph_vdim_resolved: str | None = None,
+    primary_is_half: bool = False,
+    subcolumn_count: int | None = None,
+    resolve_chunks_fn: Callable[..., Any] = resolve_leading_slab_chunks,
+    extract_item_fn: Callable[..., Any] | None = None,
+    extract_sfc_fn: Callable[..., Any] | None = None,
+) -> Any:
+    """Plan, execute, and stitch eager leading-spatial slabs for column operators."""
+    eff_extract_item = (
+        _extract_eager_column_item if extract_item_fn is None else extract_item_fn
+    )
+    eff_extract_sfc = (
+        _extract_eager_column_sfc if extract_sfc_fn is None else extract_sfc_fn
+    )
+    selections, eff_prim_dims, eff_spatial_dims = _plan_eager_leading_slabs(
+        primary,
+        is_da=is_da,
+        shape=primary_shape,
+        vdim=vdim,
+        v_axis=v_axis,
+        spatial_dims=spatial_dims,
+        chunks=chunks,
+        n_fields=n_fields,
+        itemsize=itemsize,
+        budget=budget,
+        resolve_chunks_fn=resolve_chunks_fn,
+    )
+    plan_vdim = vdim if is_da else "_v_"
+    eff_half_dims = (
+        (
+            eff_prim_dims
+            if primary_is_half
+            else tuple(
+                ph_vdim_resolved or f"{vdim}_half" if str(d) == vdim else str(d)
+                for d in eff_prim_dims
+            )
+        )
+        if is_da
+        else eff_prim_dims
+    )
+    half_vdim_for_slice = ph_vdim_resolved or (
+        f"{vdim}_half" if vdim is not None else plan_vdim
+    )
+
+    eager_full = [
+        _extract_eager_array(val) if is_dataarray(val) else val for val in full_items
+    ]
+    eager_half = [
+        _extract_eager_array(val) if is_dataarray(val) else val for val in half_items
+    ]
+    eager_sfc = [
+        _extract_eager_array(val) if is_dataarray(val) else val for val in sfc_items
+    ]
+
+    stitched: Any = None
+    loop_budget_ctx = resource_budget(budget) if budget is not None else nullcontext()
+    with loop_budget_ctx, scoped_threads(num_threads):
+        for sel in selections:
+            if sel:
+                blk_shape = tuple(
+                    len(range(*sel[d].indices(int(sz)))) if d in sel else int(sz)
+                    for d, sz in zip(eff_prim_dims, primary_shape)
+                )
+                blk_v_axis = v_axis
+                blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
+            else:
+                blk_v_axis = v_axis
+                blk_spatial = spatial_shape
+
+            blk_full_in = [
+                eff_extract_item(
+                    val, sel, is_da=False, dims=eff_prim_dims, vdim=plan_vdim, v_axis=v_axis
+                )
+                for val in eager_full
+            ]
+            blk_half_in = [
+                eff_extract_item(
+                    val,
+                    sel,
+                    is_da=False,
+                    dims=eff_half_dims,
+                    vdim=half_vdim_for_slice,
+                    v_axis=v_axis,
+                )
+                for val in eager_half
+            ]
+            blk_sfc_in = [
+                eff_extract_sfc(
+                    val, sel, is_da=False, spatial_dims=eff_spatial_dims
+                )
+                for val in eager_sfc
+            ]
+
+            raw_out = run_block(
+                blk_full_in, blk_half_in, blk_sfc_in, blk_v_axis, blk_spatial
+            )
+            if output_specs is not None:
+                out_blk: Any = {
+                    key: raw_out[i] for i, (key, _, _) in enumerate(output_specs)
+                }
+            else:
+                out_blk = raw_out
+
+            if len(selections) == 1:
+                stitched = out_blk
+                break
+
+            if output_specs is not None:
+                if stitched is None:
+                    stitched = {}
+                    for key, kind, _ in output_specs:
+                        if kind == "full":
+                            shape_k: tuple[Any, ...] = (
+                                *full_shape[:v_axis],
+                                nlev,
+                                *full_shape[v_axis + 1 :],
+                            )
+                        elif kind == "half":
+                            shape_k = (
+                                *full_shape[:v_axis],
+                                nlev + 1,
+                                *full_shape[v_axis + 1 :],
+                            )
+                        elif kind == "sub":
+                            assert subcolumn_count is not None
+                            shape_k = (subcolumn_count, *full_shape)
+                        else:
+                            shape_k = spatial_shape
+                        stitched[key] = np.empty(shape_k, dtype=out_blk[key].dtype)
+                for key, kind, _ in output_specs:
+                    if kind == "sub":
+                        target: tuple[slice, ...] = (
+                            slice(None),
+                            *(sel.get(d, slice(None)) for d in eff_prim_dims),
+                        )
+                    else:
+                        dims_k = (
+                            eff_prim_dims
+                            if kind == "full"
+                            else (eff_half_dims if kind == "half" else eff_spatial_dims)
+                        )
+                        target = tuple(sel.get(d, slice(None)) for d in dims_k)
+                    _stitch_target_into(stitched[key], out_blk[key], target)
+            else:
+                def _stitch_val(buf: np.ndarray | None, part: np.ndarray) -> np.ndarray:
+                    arr = np.asarray(part)
+                    is_3d = arr.ndim == len(eff_prim_dims)
+                    dims_k = eff_prim_dims if is_3d else eff_spatial_dims
+                    if buf is None:
+                        shape_k = full_shape if is_3d else spatial_shape
+                        buf = np.empty(shape_k, dtype=arr.dtype)
+                    target = tuple(sel.get(d, slice(None)) for d in dims_k)
+                    _stitch_target_into(buf, arr, target)
+                    return buf
+
+                if isinstance(out_blk, dict):
+                    if stitched is None:
+                        stitched = {k: None for k in out_blk}
+                    for k, part in out_blk.items():
+                        stitched[k] = _stitch_val(stitched[k], part)
+                else:
+                    stitched = _stitch_val(stitched, out_blk)
+
+    return stitched
 
 
 def _has_lazy_storage(item: Any) -> bool:

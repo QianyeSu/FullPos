@@ -11,11 +11,20 @@ import numpy as np
 from .._resource_budget import ResourceBudget, resource_budget
 from .._vertical._stream_dispatch import detect_vertical_dim, slice_aligned
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
-from .._xarray_compat import is_dataarray, is_dataset
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..native import load_native_fn
 from ._dispatch import (
+    _HALF_DIM_CANDIDATES,
+    _align_3d_input,
+    _align_half_level_input,
+    _align_surface_input,
+    _coerce_eager_primary_shape,
     _extract_eager_array,
+    _extract_surface_1d,
+    _normalize_axis,
+    _resolve_vertical_layout,
     _resolve_work_dtype,
+    _slice_3d_block,
     run_column_streamed,
     run_pointwise_slabbed,
 )
@@ -27,14 +36,7 @@ from .moist_thermo import (
     _set_da_attrs,
     coerce_moist_constants,
 )
-from .pbl import (
-    _align_3d_input,
-    _align_surface_input,
-    _chunk_to_2d,
-    _extract_surface_1d,
-    _resolve_vertical_layout,
-    _slice_3d_block,
-)
+from .pbl import _chunk_to_2d
 
 if TYPE_CHECKING:
     from .._fullpos_rs import (
@@ -287,48 +289,74 @@ def _apply_cf_attrs(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _align_half_level_input(
-    primary: Any,
+def _wrap_cc_from_phalf_template(
     p_half: Any,
+    cc: Any,
+    cc_shape: tuple[int, ...],
     *,
-    is_da: bool,
-    primary_shape: tuple[int, ...],
-    v_axis: int,
-    nlev: int,
-    spatial_dims: tuple[str, ...],
+    vertical_dim: str | None,
     half_level_dim: str | None,
-    name: str = "p_half",
-) -> tuple[Any, str | None]:
-    if is_da and is_dataarray(p_half):
-        if half_level_dim is not None:
-            if half_level_dim not in p_half.dims:
-                raise ValueError(
-                    f"half_level_dim {half_level_dim!r} not found in {name} dims {p_half.dims!r}"
-                )
-            h_vdim = half_level_dim
-        else:
-            cand = [str(d) for d in p_half.dims if str(d) not in spatial_dims]
-            if len(cand) != 1:
-                raise ValueError(
-                    f"{name} dims {p_half.dims!r} must contain one half-level dim and spatial dims {spatial_dims!r}"
-                )
-            h_vdim = cand[0]
-        if int(p_half.sizes[h_vdim]) != nlev + 1:
+    axis: int,
+) -> tuple[Any, str]:
+    v_axis = _normalize_axis(axis, len(cc_shape))
+    nlev = int(cc_shape[v_axis])
+    if half_level_dim is not None:
+        if half_level_dim not in p_half.dims:
             raise ValueError(
-                f"{name} half-level length {int(p_half.sizes[h_vdim])} must equal nlev + 1 ({nlev + 1})"
+                f"half_level_dim {half_level_dim!r} not found in p_half dims {p_half.dims!r}"
             )
-        target_dims = list(primary.dims)
-        target_dims[v_axis] = h_vdim
-        aligned = (
-            p_half if tuple(p_half.dims) == tuple(target_dims) else p_half.transpose(*target_dims)
+        ph_vdim = half_level_dim
+    else:
+        cand = next((d for d in _HALF_DIM_CANDIDATES if d in p_half.dims), None)
+        if cand is not None:
+            ph_vdim = cand
+        else:
+            try:
+                ph_vdim = detect_vertical_dim(
+                    p_half, None, allow_height_dims=True, allow_single_dim=True
+                )
+            except ValueError as exc:
+                if p_half.ndim == len(cc_shape) and int(p_half.sizes[p_half.dims[v_axis]]) == nlev + 1:
+                    ph_vdim = str(p_half.dims[v_axis])
+                else:
+                    raise ValueError(
+                        f"could not infer half_level_dim from p_half dims {p_half.dims!r}"
+                    ) from exc
+    if int(p_half.sizes[ph_vdim]) != nlev + 1:
+        raise ValueError(
+            f"p_half half-level length {int(p_half.sizes[ph_vdim])} must equal nlev + 1 ({nlev + 1})"
         )
-        return aligned, h_vdim
-
-    arr = _extract_eager_array(p_half)
-    expected = (*primary_shape[:v_axis], nlev + 1, *primary_shape[v_axis + 1 :])
-    if arr.shape != expected:
-        raise ValueError(f"{name} shape {arr.shape!r} does not match expected {expected!r}")
-    return arr, None
+    ph_spatial_dims = tuple(str(d) for d in p_half.dims if str(d) != ph_vdim)
+    ph_spatial_shape = tuple(int(p_half.sizes[d]) for d in ph_spatial_dims)
+    cc_spatial_shape = cc_shape[:v_axis] + cc_shape[v_axis + 1 :]
+    if ph_spatial_dims:
+        if ph_spatial_shape != cc_spatial_shape:
+            raise ValueError(
+                f"p_half spatial shape {ph_spatial_shape!r} does not match "
+                f"cc spatial shape {cc_spatial_shape!r}"
+            )
+        eff_sp_dims = ph_spatial_dims
+        cc_coords = {str(k): v for k, v in p_half.coords.items() if ph_vdim not in v.dims}
+    else:
+        eff_sp_dims = tuple(f"dim_{i}" for i in range(len(cc_spatial_shape)))
+        cc_coords = {}
+    cc_vdim = (
+        vertical_dim
+        if vertical_dim is not None
+        else ("level" if ph_vdim != "level" else "full_level")
+    )
+    sp_iter = iter(eff_sp_dims)
+    cc_dims = tuple(cc_vdim if i == v_axis else next(sp_iter) for i in range(len(cc_shape)))
+    xr_mod = import_xarray()
+    return (
+        xr_mod.DataArray(
+            _extract_eager_array(cc),
+            dims=cc_dims,
+            coords=cc_coords,
+            attrs=dict(p_half.attrs),
+        ),
+        cc_vdim,
+    )
 
 
 class _CfStreamAccAdapter:
@@ -403,13 +431,23 @@ def diagnose_cloud_cover(
             "decorr_lat_mode is 'linear_lat' or 'cosine_sq_lat'"
         )
 
-    is_da = is_dataarray(cc)
-    cc_shape = tuple(int(s) for s in cc.shape)
+    cc, is_da, cc_shape = _coerce_eager_primary_shape(cc)
     if not cc_shape:
         raise ValueError("diagnose_cloud_cover requires at least 1D cc input")
+    eff_vdim = vertical_dim
+    if not is_da and is_dataarray(p_half):
+        cc, eff_vdim = _wrap_cc_from_phalf_template(
+            p_half,
+            cc,
+            cc_shape,
+            vertical_dim=vertical_dim,
+            half_level_dim=half_level_dim,
+            axis=axis,
+        )
+        is_da = True
 
     vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
-        cc, cc_shape, is_da=is_da, vertical_dim=vertical_dim, axis=axis
+        cc, cc_shape, is_da=is_da, vertical_dim=eff_vdim, axis=axis
     )
     nlev = int(cc_shape[v_axis])
     if nlev <= 0:
@@ -518,7 +556,7 @@ def diagnose_cloud_cover(
         cc,
         make_accumulator=_make_accumulator,
         feed_chunk=_feed_chunk,
-        vertical_dim=vertical_dim,
+        vertical_dim=eff_vdim,
         axis=axis,
         direction="top_down",
         chunks=chunks,
@@ -534,7 +572,7 @@ def diagnose_cloud_cover(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
-        extra_arrays=[a for a in (aligned_pm, aligned_t) if a is not None],
+        extra_arrays=[a for a in (aligned_ph, aligned_pm, aligned_t) if a is not None],
         drop_vertical_dim=True,
     )
     return _apply_cf_attrs(res)
@@ -564,8 +602,7 @@ def diagnose_cloud_base_and_levels(
     if is_dataset(p):
         raise TypeError("diagnose_cloud_base_and_levels expects an array or xarray.DataArray, not Dataset")
 
-    is_da = is_dataarray(p)
-    p_shape = tuple(int(s) for s in p.shape)
+    p, is_da, p_shape = _coerce_eager_primary_shape(p)
     extra_3d_specs = [("t", t), ("q", q), ("ql", ql), ("qi", qi), ("cc", cc), ("geom", geom)]
     aligned_3d = [_align_3d_input(p, item, p_shape, name) for name, item in extra_3d_specs]
     vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
@@ -834,8 +871,7 @@ def diagnose_sea_fog(
         raise ValueError("specify at most one of p_half or dp")
 
     eff_alg = _normalize_enum(algorithm, "algorithm", _VIS_ALG_ALIASES, "'obs_fit' or 'ifs_rad'")
-    is_da = is_dataarray(t)
-    t_shape = tuple(int(s) for s in t.shape)
+    t, is_da, t_shape = _coerce_eager_primary_shape(t)
     extra_3d_specs = [
         ("q", q),
         ("p", p),
@@ -983,7 +1019,7 @@ def diagnose_sea_fog(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
-        extra_arrays=[a for a in (*aligned_3d, aligned_dp) if a is not None],
+        extra_arrays=[a for a in (*aligned_3d, aligned_dp, aligned_ph) if a is not None],
         drop_vertical_dim=True,
     )
     return _apply_cf_attrs(res)
