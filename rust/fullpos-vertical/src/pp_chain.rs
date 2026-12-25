@@ -909,7 +909,7 @@ const PPSTA_ZZ: [f64; 9] = [
 const PPSTA_ZT: [f64; 9] = [
     RTSUR, RTTROP, RTSTRA, RTSTR2, RTSTPO, RTMESO, RTMES2, RTMEPO, RTABOV,
 ];
-/// Exact hydrostatically continuous ICAO standard-atmosphere layer boundary pressures [Pa]
+/// Exact hydrostatically continuous ICAO standard-atmosphere layer boundary pressures \[Pa\]
 /// computed from sea-level `P0 = 101325.0 Pa` with `YOMCST::{RD, RG}` (matching OpenIFS `susta.F90` & `sudefo_vv1.F90`).
 /// Ensures `dT = 0` and `dz = 0` to `< 1e-11 m` across all 8 layer interfaces in `PPSTA`, `PPT`, `APACHE`, and `PPGEOP`.
 const PPSTA_ICAO_ZP: [f64; 9] = [
@@ -1066,7 +1066,7 @@ pub(crate) fn ppsta_icao_point_with_tc<C: ThermoConstSource>(
     ppsta_eval_table(p, lnp, zp, tc.rd(), tc.g())
 }
 
-/// Standard-atmosphere temperature profile helper (`PPSTA`, returning `PSTT` [K]).
+/// Standard-atmosphere temperature profile helper (`PPSTA`, returning `PSTT` \[K\]).
 pub fn ppsta(pressures: &[f64]) -> Result<Vec<f64>> {
     let (temps, _) = ppsta_full(pressures)?;
     Ok(temps)
@@ -1081,7 +1081,7 @@ pub fn ppsta_with_constants(
     Ok(temps)
 }
 
-/// Standard-atmosphere temperature (`PSTT` [K]) and geopotential (`PSTFI` [m2 s-2]) (`PPSTA`).
+/// Standard-atmosphere temperature (`PSTT` \[K\]) and geopotential (`PSTFI` [m2 s-2]) (`PPSTA`).
 pub fn ppsta_full(pressures: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
     ppsta_full_impl(pressures, resolve_custom_thermo(None)?)
 }
@@ -2433,7 +2433,7 @@ fn run_pp2dint_tiled(
 }
 
 /// 256-column tiled Rayon OpenIFS CY49R1 `PP2DINT` interpolation of `values` `(ncol, nlev)` to
-/// 1D constant pressure `levels` [Pa] (`log_pressure = false` -> linear in `P`, `true` -> linear in `ln(P)`).
+/// 1D constant pressure `levels` \[Pa\] (`log_pressure = false` -> linear in `P`, `true` -> linear in `ln(P)`).
 ///
 /// Linearly extrapolates above the top model full level and clamps to the lowest model full level
 /// below surface (`pp2dint.F90`), with zero per-column heap allocation and native `f32`/`f64` support.
@@ -2465,7 +2465,7 @@ pub fn pressure_pp2dint<T: FullposFloat>(
 }
 
 /// 256-column tiled Rayon OpenIFS CY49R1 `PP2DINT` interpolation of `values` `(ncol, nlev)` to
-/// per-column target pressures `(ncol, nout)` [Pa] (`log_pressure = false` -> linear in `P`,
+/// per-column target pressures `(ncol, nout)` \[Pa\] (`log_pressure = false` -> linear in `P`,
 /// `true` -> linear in `ln(P)`), with zero per-column heap allocation and native `f32`/`f64` support.
 #[allow(clippy::too_many_arguments)]
 pub fn column_pressure_pp2dint<T: FullposFloat>(
@@ -2818,6 +2818,10 @@ impl<'a> PpTargetKind<'a> {
 }
 
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "single Copy dispatch tag per call; boxing CustomThermo would break Copy and add heap allocation"
+)]
 enum PpScalarOpKind {
     Ppq,
     Ppt(CustomThermo),
@@ -4362,7 +4366,7 @@ fn ppgeop_tiled_impl(
     Ok(out)
 }
 
-/// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh = z / RG` [m] when
+/// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh = z / RG` \[m\] when
 /// `return_height = true`) on constant pressure levels `levels` `(nout,)` via OpenIFS CY49R1
 /// `GPHPRE` + `GPRCP` + `GPGEO` + `CTSTAR` + `PPGEOP` in cache-resident 256-column tiles.
 #[allow(clippy::too_many_arguments)]
@@ -4396,7 +4400,7 @@ pub fn pressure_ppgeop<T: FullposFloat>(
     .and_then(FloatOutBuf::into_vec)
 }
 
-/// Diagnose geopotential `z` [m2 s-2] or `gh` [m] on constant pressure levels with custom
+/// Diagnose geopotential `z` [m2 s-2] or `gh` \[m\] on constant pressure levels with custom
 /// [`ThermodynamicConstants`].
 #[allow(clippy::too_many_arguments)]
 pub fn pressure_ppgeop_with_constants<T: FullposFloat>(
@@ -4430,7 +4434,7 @@ pub fn pressure_ppgeop_with_constants<T: FullposFloat>(
     .and_then(FloatOutBuf::into_vec)
 }
 
-/// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh = z / RG` [m] when
+/// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh = z / RG` \[m\] when
 /// `return_height = true`) on per-column target pressures `targets` `(ncol, nout)` via OpenIFS
 /// CY49R1 `GPHPRE` + `GPRCP` + `GPGEO` + `CTSTAR` + `PPGEOP` in cache-resident 256-column tiles.
 #[allow(clippy::too_many_arguments)]
@@ -4465,7 +4469,7 @@ pub fn column_pressure_ppgeop<T: FullposFloat>(
     .and_then(FloatOutBuf::into_vec)
 }
 
-/// Diagnose geopotential `z` [m2 s-2] or `gh` [m] on per-column target pressures with custom
+/// Diagnose geopotential `z` [m2 s-2] or `gh` \[m\] on per-column target pressures with custom
 /// [`ThermodynamicConstants`].
 #[allow(clippy::too_many_arguments)]
 pub fn column_pressure_ppgeop_with_constants<T: FullposFloat>(
@@ -4500,7 +4504,7 @@ pub fn column_pressure_ppgeop_with_constants<T: FullposFloat>(
     .and_then(FloatOutBuf::into_vec)
 }
 
-/// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] via OpenIFS CY49R1 `CTSTAR` + `PPPMER`
+/// Diagnose mean sea-level pressure (`msl` / `qnh`) \[Pa\] via OpenIFS CY49R1 `CTSTAR` + `PPPMER`
 /// in cache-resident 256-column tiles, supporting native `f32`/`f64` and Rayon parallelism.
 ///
 /// - When `bottom_level_pressure` is `Some(p_bot)`, `t_star` is treated as lowest-model-level
@@ -4527,7 +4531,7 @@ pub fn pppmer_batch<T: FullposFloat>(
     .and_then(FloatOutBuf::into_vec)
 }
 
-/// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] with custom [`ThermodynamicConstants`].
+/// Diagnose mean sea-level pressure (`msl` / `qnh`) \[Pa\] with custom [`ThermodynamicConstants`].
 pub fn pppmer_batch_with_constants<T: FullposFloat>(
     ps: &[T],
     orography_geopotential: &[T],
@@ -4706,7 +4710,7 @@ pub fn diagnose_msl<T: FullposFloat>(
     )
 }
 
-/// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] with custom [`ThermodynamicConstants`].
+/// Diagnose mean sea-level pressure (`msl` / `qnh`) \[Pa\] with custom [`ThermodynamicConstants`].
 pub fn diagnose_msl_with_constants<T: FullposFloat>(
     ps: &[T],
     orography_geopotential: &[T],

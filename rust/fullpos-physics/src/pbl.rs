@@ -68,9 +68,9 @@ pub const DEFAULT_EDR_ZB: [f64; 5] = [
 /// Configuration for bulk-Richardson / parcel-excess PBL height diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PblHeightConfig {
-    /// Critical bulk Richardson number `Ri_c` [1] (default `0.25`).
+    /// Critical bulk Richardson number `Ri_c` \[1\] (default `0.25`).
     pub ri_crit: f64,
-    /// Unstable convective surface parcel virtual potential temperature excess [K] (default `0.5`).
+    /// Unstable convective surface parcel virtual potential temperature excess \[K\] (default `0.5`).
     pub parcel_excess_k: f64,
 }
 
@@ -103,63 +103,63 @@ impl PblHeightConfig {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PblConstants {
     // --- VDFDPBL / PBL (5) ---
-    /// Critical bulk Richardson number `ZRICRI` [1] (`VDFDPBL`, default `0.25`).
+    /// Critical bulk Richardson number `ZRICRI` \[1\] (`VDFDPBL`, default `0.25`).
     pub ri_crit: f64,
-    /// Fallback boundary-layer height `ZPARZI * RPLRG` [m] (`VDFDPBL`, default `1000.0`).
+    /// Fallback boundary-layer height `ZPARZI * RPLRG` \[m\] (`VDFDPBL`, default `1000.0`).
     pub default_blh_m: f64,
     /// Surface virtual static energy security offset `ZEPS` [J kg-1] (`VDFDPBL`, default `1.0e-10`).
     pub sv_eps: f64,
     /// Minimum squared wind speed / shear security constant `REPDU2` [m2 s-2] (`0.01`).
     pub repdu2: f64,
-    /// Layer Richardson overshoot cap `ZRICRI` [1] (`VDFHGHTN`, default `50.0`, reserved for EDMF/`CUBASEN` integration).
+    /// Layer Richardson overshoot cap `ZRICRI` \[1\] (`VDFHGHTN`, default `50.0`, reserved for EDMF/`CUBASEN` integration).
     pub pbl_ri_cap: f64,
-    /// Small-planet gravity scaling factor `RPLRG` [1] (`YOMDYNCORE::RPLRG`, default `1.0`).
+    /// Small-planet gravity scaling factor `RPLRG` \[1\] (`YOMDYNCORE::RPLRG`, default `1.0`).
     pub rplrg: f64,
 
     // --- VDFEIS / Marine BL Inversion (8) ---
-    /// Stratocumulus Estimated Inversion Strength threshold `REISTHSC` [K] (`5.0`).
+    /// Stratocumulus Estimated Inversion Strength threshold `REISTHSC` \[K\] (`5.0`).
     pub eis_sc_threshold_k: f64,
     /// Espy lifting condensation level coefficient [m K-1] (`VDFEIS`, default `125.0`).
     pub eis_espy_coeff: f64,
     /// Minimum near-surface specific humidity clamp [kg kg-1] (`VDFEIS`, default `1.0e-4`).
     pub eis_q_min: f64,
-    /// Espy saturation vapor pressure reference `380.04` [Pa] (`VDFEIS`, default `380.04`).
+    /// Espy saturation vapor pressure reference `380.04` \[Pa\] (`VDFEIS`, default `380.04`).
     pub eis_e0_pa: f64,
-    /// Reference pressure for potential temperature [Pa] (`VDFEIS`, default `1.0e5`).
+    /// Reference pressure for potential temperature \[Pa\] (`VDFEIS`, default `1.0e5`).
     pub eis_p_ref_pa: f64,
-    /// Upper pressure level target for LTS/EIS (`NJKT6`) [Pa] (`70_000.0`).
+    /// Upper pressure level target for LTS/EIS (`NJKT6`) \[Pa\] (`70_000.0`).
     pub eis_p_upper_pa: f64,
-    /// Mid-tropospheric pressure level target for moist lapse rate (`NJKT4`) [Pa] (`85_000.0`).
+    /// Mid-tropospheric pressure level target for moist lapse rate (`NJKT4`) \[Pa\] (`85_000.0`).
     pub eis_p_mid_pa: f64,
-    /// Maximum altitude ceiling for marine BL temperature inversion search [m] (default `3000.0`).
+    /// Maximum altitude ceiling for marine BL temperature inversion search \[m\] (default `3000.0`).
     pub inversion_search_max_z_m: f64,
 
     // --- VDFTOFDC (13) ---
-    /// TOFD amplitude multiplier `RTOFDALPHA` [1] (`24.0`).
+    /// TOFD amplitude multiplier `RTOFDALPHA` \[1\] (`24.0`).
     pub tofd_alpha: f64,
-    /// TOFD beta factor `ZTOFDBETA` [1] (`1.0`).
+    /// TOFD beta factor `ZTOFDBETA` \[1\] (`1.0`).
     pub tofd_beta: f64,
-    /// TOFD drag coefficient `ZTOFDCMD` [1] (`0.005`).
+    /// TOFD drag coefficient `ZTOFDCMD` \[1\] (`0.005`).
     pub tofd_cmd: f64,
-    /// TOFD correlation factor `ZTOFDCORR` [1] (`0.6`).
+    /// TOFD correlation factor `ZTOFDCORR` \[1\] (`0.6`).
     pub tofd_corr: f64,
     /// TOFD reference wavenumber `k_1` [m-1] (`0.003`).
     pub tofd_k1: f64,
-    /// TOFD spectral intercept `I_h` [1] (`0.00102`).
+    /// TOFD spectral intercept `I_h` \[1\] (`0.00102`).
     pub tofd_ih: f64,
     /// TOFD filter wavenumber `k_flt` [m-1] (`0.00035`).
     pub tofd_kflt: f64,
-    /// TOFD spectral exponent `n_1` [1] (`-1.9`).
+    /// TOFD spectral exponent `n_1` \[1\] (`-1.9`).
     pub tofd_n1: f64,
-    /// TOFD spectral exponent `n_2` [1] (`-2.8`).
+    /// TOFD spectral exponent `n_2` \[1\] (`-2.8`).
     pub tofd_n2: f64,
-    /// TOFD vertical profile coefficient `I_c` [1] (`2.109`).
+    /// TOFD vertical profile coefficient `I_c` \[1\] (`2.109`).
     pub tofd_ic: f64,
-    /// TOFD vertical decay scale `ZTOFDIZ * RPLRG` [m] (`1500.0`).
+    /// TOFD vertical decay scale `ZTOFDIZ * RPLRG` \[m\] (`1500.0`).
     pub tofd_iz_m: f64,
-    /// TOFD height power exponent `ZTOFDIN` [1] (`-1.2`).
+    /// TOFD height power exponent `ZTOFDIN` \[1\] (`-1.2`).
     pub tofd_in: f64,
-    /// TOFD maximum active altitude `ZMAX * RPLRG` [m] (`5000.0`).
+    /// TOFD maximum active altitude `ZMAX * RPLRG` \[m\] (`5000.0`).
     pub tofd_zmax_m: f64,
     /// Precomputed `VDFTOFDC` scaling factor `ZFACT2`.
     pub tofd_zfact2: f64,
@@ -171,7 +171,7 @@ pub struct PblConstants {
     pub duct_c2: f64,
     /// Earth curvature critical gradient `0.157` [m-1] (`DUCTDIA`).
     pub duct_earth_curvature: f64,
-    /// Maximum height for trapping layer base detection [m] (`2500.0`).
+    /// Maximum height for trapping layer base detection \[m\] (`2500.0`).
     pub duct_zmax_m: f64,
     /// Missing-value sentinel for duct heights and gradients (`-1.0`).
     pub duct_missing_value: f64,
@@ -211,9 +211,9 @@ pub struct PblConstants {
     pub edr_ev_turb: f64,
     /// Turbulent dissipation lognormal variance parameter `ZSD(5)` (`0.6`).
     pub edr_sd_turb: f64,
-    /// Maximum capping orography height for MWT scaling [m] (`2750.0`).
+    /// Maximum capping orography height for MWT scaling \[m\] (`2750.0`).
     pub edr_orog_max_m: f64,
-    /// Minimum subgrid orography standard deviation for MWT activation [m] (`10.0`).
+    /// Minimum subgrid orography standard deviation for MWT activation \[m\] (`10.0`).
     pub edr_orog_std_min_m: f64,
     /// 5-element `ZEA` lognormal mapping prefactors for `DIAG_TURB`.
     pub edr_zea: [f64; 5],
@@ -780,7 +780,7 @@ impl BottomUpTracker {
 /// Batch output for CY49R1 `VDFDPBL` PBL height and optional `w_*` diagnostics.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PblHeightBatch<T> {
-    /// Planetary boundary-layer height `PDHPBL` [m].
+    /// Planetary boundary-layer height `PDHPBL` \[m\].
     pub blh: Vec<T>,
     /// Optional convective velocity scale `w_*` [m s-1] when surface fluxes are provided.
     pub w_star: Option<Vec<T>>,
@@ -1152,11 +1152,11 @@ pub fn diagnose_pbl_height_batch<T: FullposFloat>(
 /// Batch output for 2D CY49R1 `VDFEIS` Estimated Inversion Strength diagnostics.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EisBatch<T> {
-    /// Wood & Bretherton (2006) Estimated Inversion Strength `EIS` [K].
+    /// Wood & Bretherton (2006) Estimated Inversion Strength `EIS` \[K\].
     pub eis: Vec<T>,
-    /// Lower Tropospheric Stability `LTS = \theta_{700} - \theta_{sfc}` [K].
+    /// Lower Tropospheric Stability `LTS = \theta_{700} - \theta_{sfc}` \[K\].
     pub lts: Vec<T>,
-    /// Lifting condensation level height `LCL` [m] (input or Espy estimate).
+    /// Lifting condensation level height `LCL` \[m\] (input or Espy estimate).
     pub lcl_m: Vec<T>,
     /// Moist adiabatic potential-temperature lapse rate `\gamma_m` at mid-level (`850 hPa`) [K m-1].
     pub gamma_m_850: Vec<T>,
@@ -1167,21 +1167,21 @@ pub struct EisBatch<T> {
 /// Batch output for 3D CY49R1 `VDFEIS` + marine boundary-layer inversion structure diagnostics.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InversionStrengthBatch<T> {
-    /// Wood & Bretherton (2006) Estimated Inversion Strength `EIS` [K].
+    /// Wood & Bretherton (2006) Estimated Inversion Strength `EIS` \[K\].
     pub eis: Vec<T>,
-    /// Lower Tropospheric Stability `LTS` [K].
+    /// Lower Tropospheric Stability `LTS` \[K\].
     pub lts: Vec<T>,
-    /// Lifting condensation level height `LCL` [m].
+    /// Lifting condensation level height `LCL` \[m\].
     pub lcl_m: Vec<T>,
     /// Moist adiabatic lapse rate `\gamma_m` at mid-level [K m-1].
     pub gamma_m_850: Vec<T>,
     /// Stratocumulus regime mask (`eis > eis_sc_threshold_k`).
     pub is_stratocumulus: Vec<bool>,
-    /// Base height of strongest temperature inversion within lowest 3000 m [m] (`NaN` if none).
+    /// Base height of strongest temperature inversion within lowest 3000 m \[m\] (`NaN` if none).
     pub inversion_base_m: Vec<T>,
-    /// Top height of strongest temperature inversion within lowest 3000 m [m] (`NaN` if none).
+    /// Top height of strongest temperature inversion within lowest 3000 m \[m\] (`NaN` if none).
     pub inversion_top_m: Vec<T>,
-    /// Temperature jump across strongest inversion within lowest 3000 m [K] (`0.0` if none).
+    /// Temperature jump across strongest inversion within lowest 3000 m \[K\] (`0.0` if none).
     pub inversion_strength_k: Vec<T>,
 }
 
@@ -1493,13 +1493,13 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
         StreamDirection::BottomUp
     }
 
-    /// Supply precomputed lifting condensation level heights `lcl` [m] (`LDCLCOMP = .FALSE.`).
+    /// Supply precomputed lifting condensation level heights `lcl` \[m\] (`LDCLCOMP = .FALSE.`).
     pub fn with_lcl(mut self, lcl: &[T]) -> Result<Self> {
         self.set_lcl(lcl)?;
         Ok(self)
     }
 
-    /// Set or replace precomputed lifting condensation level heights `lcl` [m].
+    /// Set or replace precomputed lifting condensation level heights `lcl` \[m\].
     pub fn set_lcl(&mut self, lcl: &[T]) -> Result<()> {
         check_len("lcl", lcl, self.tracker.ncol)?;
         self.lcl = Some(lcl.iter().map(|v| v.to_f64()).collect());
@@ -2051,7 +2051,7 @@ pub struct ConvectiveGwdInput<'a, T> {
     pub k_heat_bot: usize,
     /// Convective temperature tendency `PTEND_T` [K s-1], shape `(nlev, ncol)`.
     pub tend_t: &'a [T],
-    /// Half-level pressure `PAPH` [Pa], shape `(nlev + 1, ncol)`.
+    /// Half-level pressure `PAPH` \[Pa\], shape `(nlev + 1, ncol)`.
     pub paph: &'a [T],
 }
 
@@ -2575,11 +2575,11 @@ pub struct DuctingBatch<T> {
     pub dndz_min: Vec<T>,
     /// Mean `-dN/dz` across trapping layer [m-1] (`PDNDZ_AVG`, missing sentinel if no duct).
     pub dndz_avg: Vec<T>,
-    /// Duct base height `PZDCBOT` [m] (`missing sentinel` if no duct).
+    /// Duct base height `PZDCBOT` \[m\] (`missing sentinel` if no duct).
     pub duct_base_height: Vec<T>,
-    /// Trapping layer base height `PZTLBOT` [m] (`0.0` if `ITLBOT == KLEV`, missing sentinel if no duct).
+    /// Trapping layer base height `PZTLBOT` \[m\] (`0.0` if `ITLBOT == KLEV`, missing sentinel if no duct).
     pub trapping_base_height: Vec<T>,
-    /// Trapping layer top height `PZTLTOP` [m] (`missing sentinel` if no duct).
+    /// Trapping layer top height `PZTLTOP` \[m\] (`missing sentinel` if no duct).
     pub trapping_top_height: Vec<T>,
     /// Optional 3D atmospheric refractivity `N` [N-units], shape `(nlev, ncol)`.
     pub refractivity: Option<Vec<T>>,

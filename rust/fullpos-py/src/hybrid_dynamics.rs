@@ -186,33 +186,11 @@ fn dict_2d_entries<'py>(
 }
 
 fn as_slice_t<'a, T: FfiFloat>(s: FloatSlice<'a>) -> PyResult<&'a [T]> {
-    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
-        let sl = s.as_f32().map_err(error_to_py)?;
-        // SAFETY: `T` is `f32` and all inputs were borrowed as `f32`.
-        Ok(unsafe { std::mem::transmute::<&[f32], &[T]>(sl) })
-    } else {
-        let sl = s.as_f64().map_err(error_to_py)?;
-        // SAFETY: `T` is `f64` and all inputs were borrowed as `f64`.
-        Ok(unsafe { std::mem::transmute::<&[f64], &[T]>(sl) })
-    }
+    T::slice_from_float_slice(s).map_err(error_to_py)
 }
 
 fn wrap_vec_t<T: FfiFloat>(v: Vec<T>) -> OwnedFloatVec {
-    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
-        // SAFETY: `T` is `f32`.
-        let vf32 = unsafe {
-            let mut md = std::mem::ManuallyDrop::new(v);
-            Vec::from_raw_parts(md.as_mut_ptr() as *mut f32, md.len(), md.capacity())
-        };
-        OwnedFloatVec::F32(vf32)
-    } else {
-        // SAFETY: `T` is `f64`.
-        let vf64 = unsafe {
-            let mut md = std::mem::ManuallyDrop::new(v);
-            Vec::from_raw_parts(md.as_mut_ptr() as *mut f64, md.len(), md.capacity())
-        };
-        OwnedFloatVec::F64(vf64)
-    }
+    T::into_owned_float_vec(v)
 }
 
 /// Immutable, validated CY49R1 hybrid-coordinate discretization configuration (`YDCVER` / `TOPPRES`).

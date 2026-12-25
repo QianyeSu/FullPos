@@ -28,7 +28,7 @@ sys.path.insert(0, str(_REPO_ROOT / "tools"))
 
 from golden_reference import (  # noqa: E402
     GOLDEN_SCHEMA_VERSION,
-    validate_golden_fixture,
+    load_golden_fixture,
     write_golden_fixture,
 )
 
@@ -296,7 +296,7 @@ def _build_eqsam4clim_case(lib: ctypes.CDLL) -> dict[str, Any]:
         "volume", "ph", "aer_ph", "cloud_ph", "rain_ph", "h_plus", "growth_factor", "domain",
     ]
     out: dict[str, list[float]] = {k: [] for k in names}
-    cols = {
+    cols: dict[str, list[float]] = {
         k: []
         for k in (
             "pressure", "temperature", "rh", "nh4", "na", "k", "ca", "mg",
@@ -786,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.verify_only:
-        validate_golden_fixture(args.out, repo_root=_REPO_ROOT)
+        load_golden_fixture(args.out)
         print(f"Verified golden fixture: {args.out}")
         return 0
 

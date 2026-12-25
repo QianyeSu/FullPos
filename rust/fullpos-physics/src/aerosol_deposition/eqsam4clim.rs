@@ -53,9 +53,9 @@ pub const RSOABGROWTH_RHTAB: [f64; 12] = [
 pub struct Eqsam4ClimConstants {
     /// EQSAM4clim universal gas constant [J mol-1 K-1] (`8.314409`).
     pub r_gas_eqsam: f64,
-    /// Reference standard atmosphere pressure [Pa] (`101325.0`).
+    /// Reference standard atmosphere pressure \[Pa\] (`101325.0`).
     pub p_atm: f64,
-    /// Reference equilibrium temperature [K] (`298.15`).
+    /// Reference equilibrium temperature \[K\] (`298.15`).
     pub t_ref: f64,
     /// Minimum relative humidity clamp [-] (`0.01`).
     pub rh_min: f64,
@@ -81,11 +81,11 @@ pub struct Eqsam4ClimConstants {
     pub m_air_ifs: f64,
     /// IFS wrapper Avogadro number [mol-1] (`6.02217e23`).
     pub avogadro_ifs: f64,
-    /// Effective gas-phase HNO3 collision diameter [m] (`4.5e-10`).
+    /// Effective gas-phase HNO3 collision diameter \[m\] (`4.5e-10`).
     pub d_molec_hno3: f64,
     /// HNO3 accommodation coefficient [-] (`0.193`).
     pub gamma_hno3: f64,
-    /// Maximum HNO3 equilibration timescale [s] (`1.0e4`).
+    /// Maximum HNO3 equilibration timescale \[s\] (`1.0e4`).
     pub tau_max: f64,
     /// Minimum particle number concentration for gas-particle uptake [m-3] (`100.0`).
     pub npart_min: f64,
@@ -99,23 +99,23 @@ pub struct Eqsam4ClimConstants {
     pub rho_soa: f64,
     /// IFS aerosol water density [kg m-3] (`1000.0`).
     pub rho_water: f64,
-    /// Fine-mode nitrate dry mass median diameter [um] (`0.352`).
+    /// Fine-mode nitrate dry mass median diameter \[um\] (`0.352`).
     pub rmmd_ni1: f64,
     /// Fine-mode nitrate density [kg m-3] (`1730.0`).
     pub rho_ni1: f64,
-    /// Sea-salt bin 1 median diameter [um] (`0.68`).
+    /// Sea-salt bin 1 median diameter \[um\] (`0.68`).
     pub rmmd_ss1: f64,
-    /// Sea-salt bin 2 median diameter [um] (`2.58`).
+    /// Sea-salt bin 2 median diameter \[um\] (`2.58`).
     pub rmmd_ss2: f64,
-    /// Sea-salt bin 3 median diameter [um] (`12.92`).
+    /// Sea-salt bin 3 median diameter \[um\] (`12.92`).
     pub rmmd_ss3: f64,
     /// Sea-salt particle density at reference RH [kg m-3] (`1182.7`).
     pub rho_ss: f64,
-    /// Dust bin 1 median diameter [um] (`0.51`).
+    /// Dust bin 1 median diameter \[um\] (`0.51`).
     pub rmmd_dd1: f64,
-    /// Dust bin 2 median diameter [um] (`1.41`).
+    /// Dust bin 2 median diameter \[um\] (`1.41`).
     pub rmmd_dd2: f64,
-    /// Dust bin 3 median diameter [um] (`5.06`).
+    /// Dust bin 3 median diameter \[um\] (`5.06`).
     pub rmmd_dd3: f64,
     /// Dust particle density [kg m-3] (`2600.0`).
     pub rho_dd: f64,

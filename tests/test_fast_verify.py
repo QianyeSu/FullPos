@@ -246,6 +246,16 @@ def test_private_repo_respects_single_os_unless_workflow_dispatch_full_matrix() 
     assert dispatch_full.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert dispatch_full.python_matrix == fast_verify.FULL_PYTHON_MATRIX
 
+    clippy_plan = fast_verify.build_verification_plan(
+        ["clippy.toml"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert clippy_plan.rust_quality
+    assert clippy_plan.rust_test
+    assert clippy_plan.rust_crates == tuple(sorted(fast_verify.PURE_RUST_CRATES))
+
 
 def test_ci_plan_cli_writes_all_expected_github_outputs(
     tmp_path: pathlib.Path,

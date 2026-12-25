@@ -55,17 +55,17 @@ pub struct HorizontalSurfaceConstants {
     pub louis_c: f64,
     /// Louis (1979) / Geleyn (1988) `ACHMT` stability parameter `d` (`5.0`).
     pub louis_d: f64,
-    /// Triple-point saturation vapor pressure [Pa] (`611.21`).
+    /// Triple-point saturation vapor pressure \[Pa\] (`611.21`).
     pub es_triple_point: f64,
     /// Tetens numerator coefficient over liquid water (`17.502`).
     pub r3les: f64,
-    /// Tetens temperature offset over liquid water [K] (`32.19`).
+    /// Tetens temperature offset over liquid water \[K\] (`32.19`).
     pub r4les: f64,
     /// Tetens numerator coefficient over ice (`22.587`).
     pub r3ies: f64,
-    /// Tetens temperature offset over ice [K] (`-0.7`).
+    /// Tetens temperature offset over ice \[K\] (`-0.7`).
     pub r4ies: f64,
-    /// Cloud mixed-phase temperature span `RTWAT - RTICE` [K] (`23.0`).
+    /// Cloud mixed-phase temperature span `RTWAT - RTICE` \[K\] (`23.0`).
     pub rtice_offset: f64,
 }
 
@@ -462,7 +462,7 @@ pub struct OrographyCorrectionOptions {
     pub lapse_rate: f64,
     /// When `true` (default, matching OpenIFS `SFIS`/`GFIS`), `source_orography` and
     /// `target_orography` are surface geopotentials [m2 s-2] (`delta_z = delta_phi / RG`).
-    /// When `false`, they are geometric elevations [m].
+    /// When `false`, they are geometric elevations \[m\].
     pub orography_is_geopotential: bool,
     /// Use WMO liquid-water-only saturation curve (`FOEEWMO`) instead of mixed water/ice (`FOEEWM`).
     pub water_only: bool,
@@ -487,11 +487,11 @@ impl Default for OrographyCorrectionOptions {
 /// Output buffers produced by [`correct_surface_orography`].
 #[derive(Debug, Clone)]
 pub struct OrographyCorrectionOutput<T: FullposFloat> {
-    /// Hydrostatically adjusted surface pressure [Pa], present if `sp` was supplied.
+    /// Hydrostatically adjusted surface pressure \[Pa\], present if `sp` was supplied.
     pub sp: Option<Vec<T>>,
-    /// Lapse-rate adjusted 2 m temperature [K], present if `t2m` was supplied.
+    /// Lapse-rate adjusted 2 m temperature \[K\], present if `t2m` was supplied.
     pub t2m: Option<Vec<T>>,
-    /// Lapse-rate adjusted skin/surface temperature [K], present if `ts` was supplied.
+    /// Lapse-rate adjusted skin/surface temperature \[K\], present if `ts` was supplied.
     pub ts: Option<Vec<T>>,
     /// RH-preserving, saturation-capped 2 m specific humidity [kg kg-1], present if `q2m` was supplied.
     pub q2m: Option<Vec<T>>,
@@ -1037,7 +1037,7 @@ pub enum PhysicalFieldKind {
     Vegetation,
     /// Leaf area index (`>= 0` over land, `0.0` over sea when `lsm` given).
     Lai,
-    /// Absolute temperature [K] (`>= 0`).
+    /// Absolute temperature \[K\] (`>= 0`).
     Temperature,
     /// Custom user-specified bounds / sea consistency.
     Custom,
@@ -1115,7 +1115,7 @@ impl PhysicalFieldKind {
 pub struct ClipFieldOptions<'a, T: FullposFloat> {
     /// Optional land-sea mask (`1 = land`, `0 = sea`).
     pub lsm: Option<&'a [T]>,
-    /// Optional surface temperature [K] for critical snow melting (`LCRITSNOWTEMP`, `ts > RTT`).
+    /// Optional surface temperature \[K\] for critical snow melting (`LCRITSNOWTEMP`, `ts > RTT`).
     pub surface_temperature: Option<&'a [T]>,
     /// Optional explicit lower bound override.
     pub min_val: Option<f64>,
@@ -1513,13 +1513,13 @@ pub fn clip_physical_field<T: FullposFloat>(
 /// Options for [`diagnose_surface_achmt`] (`fpachmt.F90` / Geleyn 1988 / Louis 1979).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AchmtOptions {
-    /// Height AGL of temperature/humidity screen level [m] (`YOMPHY2::HTCLS`, default `2.0`).
+    /// Height AGL of temperature/humidity screen level \[m\] (`YOMPHY2::HTCLS`, default `2.0`).
     pub screen_height_t: f64,
-    /// Height AGL of anemometer wind level [m] (`YOMPHY2::HVCLS`, default `10.0`).
+    /// Height AGL of anemometer wind level \[m\] (`YOMPHY2::HVCLS`, default `10.0`).
     pub screen_height_u: f64,
-    /// Default height AGL of the lowest model full level [m] when `z_low` array is omitted (default `10.0`).
+    /// Default height AGL of the lowest model full level \[m\] when `z_low` array is omitted (default `10.0`).
     pub default_z_low: f64,
-    /// Default surface pressure [Pa] when `p_surf` array is omitted (default `101325.0`).
+    /// Default surface pressure \[Pa\] when `p_surf` array is omitted (default `101325.0`).
     pub default_p_surf: f64,
     /// Use WMO water-only saturation for `rh2m` (default `false`: mixed water/ice `FOEEWM`).
     pub water_only: bool,
@@ -1540,7 +1540,7 @@ impl Default for AchmtOptions {
 /// Output fields diagnosed by [`diagnose_surface_achmt`] (`fpachmt.F90:147-159`).
 #[derive(Debug, Clone)]
 pub struct AchmtDiagnostics<T: FullposFloat> {
-    /// 2 m temperature `PTCLS` [K].
+    /// 2 m temperature `PTCLS` \[K\].
     pub t2m: Vec<T>,
     /// 2 m specific humidity `PQCLS` [kg kg-1].
     pub q2m: Vec<T>,

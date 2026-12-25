@@ -225,7 +225,7 @@ impl HealpixGridSpec {
         }
     }
 
-    /// Exact latitude [radians] of 0-based ring `j`.
+    /// Exact latitude \[radians\] of 0-based ring `j`.
     #[inline]
     pub fn ring_lat_rad(self, j: usize) -> f64 {
         if j.saturating_add(1) == 2usize.saturating_mul(self.nside) {
@@ -235,13 +235,13 @@ impl HealpixGridSpec {
         }
     }
 
-    /// Longitudinal grid spacing `dλ` [radians] on 0-based ring `j`.
+    /// Longitudinal grid spacing `dλ` \[radians\] on 0-based ring `j`.
     #[inline]
     pub fn ring_dlon_rad(self, j: usize) -> f64 {
         TWO_PI / (self.ring_nlon(j) as f64)
     }
 
-    /// Starting longitude `λ_0` [radians] of the first pixel on 0-based ring `j`
+    /// Starting longitude `λ_0` \[radians\] of the first pixel on 0-based ring `j`
     /// (`eckit/geo/grid/reduced/HEALPix.cc:113`).
     #[inline]
     pub fn ring_lon0_rad(self, j: usize) -> f64 {

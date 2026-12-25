@@ -54,28 +54,28 @@ pub enum SubfreezingMode {
 /// Output buffers for OpenIFS `FPZ0` freezing-level diagnosis.
 #[derive(Debug, Clone)]
 pub struct FreezingLevelResult<T> {
-    /// Freezing-level height above sea level [m] (`z_sfc + height_above_orography`).
+    /// Freezing-level height above sea level \[m\] (`z_sfc + height_above_orography`).
     pub height: Vec<T>,
-    /// Freezing-level height above surface/orography [m].
+    /// Freezing-level height above surface/orography \[m\].
     pub height_above_orography: Vec<T>,
-    /// Freezing-level pressure [Pa].
+    /// Freezing-level pressure \[Pa\].
     pub pressure: Vec<T>,
 }
 
 /// Output buffers for cloud base and BKN ceiling diagnosis.
 #[derive(Debug, Clone)]
 pub struct CloudBaseResult<T> {
-    /// Cloud base height above sea level [m] (`NaN` where clear sky unless LCL fallback).
+    /// Cloud base height above sea level \[m\] (`NaN` where clear sky unless LCL fallback).
     pub cloud_base: Vec<T>,
-    /// Broken-sky (BKN, > 4 octas) ceiling height above sea level [m] (`NaN` where absent).
+    /// Broken-sky (BKN, > 4 octas) ceiling height above sea level \[m\] (`NaN` where absent).
     pub ceiling: Vec<T>,
-    /// Cloud base height above surface/orography [m].
+    /// Cloud base height above surface/orography \[m\].
     pub cloud_base_above_orography: Vec<T>,
-    /// Broken-sky ceiling height above surface/orography [m].
+    /// Broken-sky ceiling height above surface/orography \[m\].
     pub ceiling_above_orography: Vec<T>,
-    /// Cloud base pressure [Pa] when pressure levels or hybrid coordinates are supplied.
+    /// Cloud base pressure \[Pa\] when pressure levels or hybrid coordinates are supplied.
     pub cloud_base_pressure: Option<Vec<T>>,
-    /// Broken-sky ceiling pressure [Pa] when pressure levels or hybrid coordinates are supplied.
+    /// Broken-sky ceiling pressure \[Pa\] when pressure levels or hybrid coordinates are supplied.
     pub ceiling_pressure: Option<Vec<T>>,
 }
 
@@ -2190,7 +2190,7 @@ fn diagnose_wind_gust_core(
 // 3. OpenIFS `PTYPE` (WMO Code-Table 4.201) Precipitation Type
 // ===========================================================================
 
-/// Compute isobaric wet-bulb temperature `T_w` [K] at `(t [K], q [kg kg-1], p [Pa])`
+/// Compute isobaric wet-bulb temperature `T_w` \[K\] at `(t [K], q [kg kg-1], p [Pa])`
 /// using OpenIFS `YOETHF` saturation vapor pressure and fast `ln`/`exp` (`<= 2 ULP`).
 #[inline]
 pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(

@@ -36,9 +36,9 @@ pub const DEFAULT_RAMID: f64 = 0.8;
 pub const DEFAULT_RAMIN: f64 = 1.0e-8;
 /// Default minimum cloud condensate cutoff (`YDECLDP::RLMIN`, `sucldp.F90`).
 pub const DEFAULT_RLMIN: f64 = 1.0e-8;
-/// Default homogeneous freezing threshold [K] (`YDECLDP::RTHOMO = RTT - 38.0`, `sucldp.F90`).
+/// Default homogeneous freezing threshold \[K\] (`YDECLDP::RTHOMO = RTT - 38.0`, `sucldp.F90`).
 pub const DEFAULT_RTHOMO: f64 = RTT - 38.0;
-/// Default ice supersaturation removal timescale [s] (`YDECLDP::RKOOPTAU = 2 * 3600`, `sucldp.F90`).
+/// Default ice supersaturation removal timescale \[s\] (`YDECLDP::RKOOPTAU = 2 * 3600`, `sucldp.F90`).
 pub const DEFAULT_RKOOPTAU: f64 = 7200.0;
 /// Default Koop curve intercept (`YOETHF::RKOOP1`, `suphec.F90`).
 pub const DEFAULT_RKOOP1: f64 = 2.583;
@@ -46,15 +46,15 @@ pub const DEFAULT_RKOOP1: f64 = 2.583;
 pub const DEFAULT_RKOOP2: f64 = 0.48116e-2;
 /// Default numerical security threshold (`ZEPSEC`, `cloud_supersatcheck.F90` / `cloud_satadj.F90`).
 pub const DEFAULT_ZEPSEC: f64 = 1.0e-14;
-/// Default minimum temperature safety floor [K] (`cloud_supersatcheck.F90` / `cloud_satadj.F90`).
+/// Default minimum temperature safety floor \[K\] (`cloud_supersatcheck.F90` / `cloud_satadj.F90`).
 pub const DEFAULT_MIN_T_K: f64 = 160.0;
 /// Default sigma threshold above which critical RH ramps toward `1.0` (`0.8`).
 pub const DEFAULT_SIGMA_RHC_THRESH: f64 = 0.8;
 /// Default blend weight between Koop and mixed-phase saturation (`0.5`).
 pub const DEFAULT_KOOP_BLEND_WEIGHT: f64 = 0.5;
-/// Default temperature offset [K] in `kftliqice = 3` `tanh` partition (`14.0`).
+/// Default temperature offset \[K\] in `kftliqice = 3` `tanh` partition (`14.0`).
 pub const DEFAULT_TANH_OFFSET_K: f64 = 14.0;
-/// Default temperature scale [K] in `kftliqice = 3` `tanh` partition (`6.0`).
+/// Default temperature scale \[K\] in `kftliqice = 3` `tanh` partition (`6.0`).
 pub const DEFAULT_TANH_SCALE_K: f64 = 6.0;
 /// Default clear-air condensation denominator factor (`2.0`, `cloud_satadj.F90`).
 pub const DEFAULT_ENV_COND_DENOM_FACTOR: f64 = 2.0;
@@ -81,9 +81,9 @@ pub struct CloudSatAdjConstants {
     pub ramin: f64,
     /// Minimum cloud condensate cutoff (`YDECLDP::RLMIN`, default `1.0e-8`).
     pub rlmin: f64,
-    /// Homogeneous freezing temperature threshold [K] (`YDECLDP::RTHOMO`, default `235.16`).
+    /// Homogeneous freezing temperature threshold \[K\] (`YDECLDP::RTHOMO`, default `235.16`).
     pub rthomo: f64,
-    /// Ice supersaturation overcast relaxation timescale [s] (`YDECLDP::RKOOPTAU`, default `7200.0`).
+    /// Ice supersaturation overcast relaxation timescale \[s\] (`YDECLDP::RKOOPTAU`, default `7200.0`).
     pub rkooptau: f64,
     /// Koop homogeneous nucleation curve intercept (`YOETHF::RKOOP1`, default `2.583`).
     pub rkoop1: f64,
@@ -91,15 +91,15 @@ pub struct CloudSatAdjConstants {
     pub rkoop2: f64,
     /// Numerical security threshold (`ZEPSEC`, default `1.0e-14`).
     pub zepsec: f64,
-    /// Minimum temperature safety floor [K] (default `160.0`).
+    /// Minimum temperature safety floor \[K\] (default `160.0`).
     pub min_t_k: f64,
     /// Sigma threshold above which critical RH ramps to `1.0` (default `0.8`).
     pub sigma_rhc_thresh: f64,
     /// Blend weight between Koop saturation and mixed-phase saturation (default `0.5`).
     pub koop_blend_weight: f64,
-    /// Temperature offset [K] in `kftliqice = 3` `tanh` partition (default `14.0`).
+    /// Temperature offset \[K\] in `kftliqice = 3` `tanh` partition (default `14.0`).
     pub tanh_offset_k: f64,
-    /// Temperature scale [K] in `kftliqice = 3` `tanh` partition (default `6.0`).
+    /// Temperature scale \[K\] in `kftliqice = 3` `tanh` partition (default `6.0`).
     pub tanh_scale_k: f64,
     /// Clear-air condensation denominator factor (`2.0`, `cloud_satadj.F90`).
     pub env_cond_denom_factor: f64,
@@ -663,7 +663,7 @@ pub fn qsatwatadj_point(
 /// Pointwise result of `CLOUD_SUPERSATCHECK` `(t_adj, q_adj, a_adj, ql_adj, qi_adj)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SupersatCheckPoint {
-    /// Temperature adjustment `PT_ADJ` [K].
+    /// Temperature adjustment `PT_ADJ` \[K\].
     pub t_adj: f64,
     /// Specific humidity adjustment `PQ_ADJ` [kg kg-1].
     pub q_adj: f64,
@@ -678,7 +678,7 @@ pub struct SupersatCheckPoint {
 /// Batch result of `diagnose_cloud_supersatcheck_batch*` (`CLOUD_SUPERSATCHECK`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SupersatCheckBatch<T: FullposFloat> {
-    /// Temperature adjustment `PT_ADJ` [K].
+    /// Temperature adjustment `PT_ADJ` \[K\].
     pub t_adj: Vec<T>,
     /// Specific humidity adjustment `PQ_ADJ` [kg kg-1].
     pub q_adj: Vec<T>,

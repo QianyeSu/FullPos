@@ -24,7 +24,7 @@ use crate::moist_thermo::{
 /// Batch output for OpenIFS CY49R1 `CUASCN` convective updraft ascent diagnostics.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ConvectiveAscentBatch<T> {
-    /// Updraft temperature `PTU` [K], shape `(nlev, ncol)`.
+    /// Updraft temperature `PTU` \[K\], shape `(nlev, ncol)`.
     pub t_u: Vec<T>,
     /// Updraft specific humidity `PQU` [kg kg-1], shape `(nlev, ncol)`.
     pub q_u: Vec<T>,

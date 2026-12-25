@@ -151,7 +151,7 @@ impl VoronoiStat {
 /// Configuration for [`VoronoiPlan::build`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoronoiConfig {
-    /// Optional maximum great-circle distance [m] for source-to-target assignment.
+    /// Optional maximum great-circle distance \[m\] for source-to-target assignment.
     /// Source points farther than `max_distance_m` from their nearest target cell are ignored.
     pub max_distance_m: Option<f64>,
     /// If `true`, run authentic `MIR 1.30.2` `VoronoiMethod::assemble` Pass 2 fallback: any target
@@ -161,7 +161,7 @@ pub struct VoronoiConfig {
     /// preserving strict 1:1 Voronoi partition conservation.
     pub fill_unassigned_nearest: bool,
     /// Optional `MIR 1.30.2` `NClosestOrNearest(1, distance_tolerance_m)` equidistant tie tolerance
-    /// [m]. When `None` (default), assigns each source point strictly to its single lowest-index
+    /// \[m\]. When `None` (default), assigns each source point strictly to its single lowest-index
     /// nearest target cell (`SphereKdTree::nearest`). When `Some(tol_m)` (e.g. `Some(1.0)`),
     /// includes all equidistant points within `sqrt(d2_2) + tol_m` whenever the 1st and 2nd
     /// nearest squared chord distances agree within `tol_m^2` (verbatim `NClosestOrNearest.cc`).

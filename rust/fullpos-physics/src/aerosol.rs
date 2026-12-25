@@ -559,27 +559,27 @@ pub struct AerosolConstants {
     pub dust_c_saltation: f64,
     /// Soil-moisture inhibition coefficient in Fecan-style dust threshold (`1.2`).
     pub dust_clay_moisture_weight: f64,
-    /// Maximum snow depth [m] above which dust emission vanishes (`0.05`).
+    /// Maximum snow depth \[m\] above which dust emission vanishes (`0.05`).
     pub dust_snow_max: f64,
-    /// Optical extinction scaling factor for sea salt [1] (`1.0`).
+    /// Optical extinction scaling factor for sea salt \[1\] (`1.0`).
     pub opt_scale_ss: f64,
-    /// Optical extinction scaling factor for desert dust [1] (`1.0`).
+    /// Optical extinction scaling factor for desert dust \[1\] (`1.0`).
     pub opt_scale_dd: f64,
-    /// Optical extinction scaling factor for organic matter [1] (`1.0`).
+    /// Optical extinction scaling factor for organic matter \[1\] (`1.0`).
     pub opt_scale_om: f64,
-    /// Optical extinction scaling factor for black carbon [1] (`1.0`).
+    /// Optical extinction scaling factor for black carbon \[1\] (`1.0`).
     pub opt_scale_bc: f64,
-    /// Optical extinction scaling factor for sulfate [1] (`1.0`).
+    /// Optical extinction scaling factor for sulfate \[1\] (`1.0`).
     pub opt_scale_su: f64,
     /// Minimum aerosol mixing ratio floor [kg kg-1] (`aer_rad.F90::ZEPSTAU`, `1.0e-20`).
     pub epstau: f64,
     /// 0-based `RRHTAB` index used for hydrophobic organic matter (`2` = 20% RH, `IEFRH=3`).
     pub om_hydrophobic_rh_idx: usize,
-    /// TACTIC sea-salt bin 1 dry median diameter [um] (`su_aerp.F90::RMMD_SS(1)`, `0.15`).
+    /// TACTIC sea-salt bin 1 dry median diameter \[um\] (`su_aerp.F90::RMMD_SS(1)`, `0.15`).
     pub ssalt_tactic_rmmd_bin1: f64,
-    /// TACTIC sea-salt bin 2 dry median diameter [um] (`su_aerp.F90::RMMD_SS(2)`, `1.90`).
+    /// TACTIC sea-salt bin 2 dry median diameter \[um\] (`su_aerp.F90::RMMD_SS(2)`, `1.90`).
     pub ssalt_tactic_rmmd_bin2: f64,
-    /// TACTIC sea-salt bin 3 dry median diameter [um] (`su_aerp.F90::RMMD_SS(3)`, `19.10`).
+    /// TACTIC sea-salt bin 3 dry median diameter \[um\] (`su_aerp.F90::RMMD_SS(3)`, `19.10`).
     pub ssalt_tactic_rmmd_bin3: f64,
     /// TACTIC sea-salt dry particle density [kg m-3] (`su_aerp.F90::RRHO_SS`, `2160.0`).
     pub ssalt_tactic_rho: f64,
@@ -591,27 +591,27 @@ pub struct AerosolConstants {
     pub ssalt_tactic_c3: f64,
     /// TACTIC sea-salt Gerber (1985) hygroscopic growth constant `C4` (`-1.424`).
     pub ssalt_tactic_c4: f64,
-    /// TACTIC sea-salt bin 1 lower dry diameter limit [um] (`0.01`).
+    /// TACTIC sea-salt bin 1 lower dry diameter limit \[um\] (`0.01`).
     pub ssalt_tactic_lim1: f64,
-    /// TACTIC sea-salt bin 1/2 dry diameter boundary [um] (`1.0`).
+    /// TACTIC sea-salt bin 1/2 dry diameter boundary \[um\] (`1.0`).
     pub ssalt_tactic_lim2: f64,
-    /// TACTIC sea-salt bin 2/3 dry diameter boundary [um] (`10.0`).
+    /// TACTIC sea-salt bin 2/3 dry diameter boundary \[um\] (`10.0`).
     pub ssalt_tactic_lim3: f64,
-    /// TACTIC sea-salt bin 3 upper dry diameter limit [um] (`100.0`).
+    /// TACTIC sea-salt bin 3 upper dry diameter limit \[um\] (`100.0`).
     pub ssalt_tactic_lim4: f64,
     /// TACTIC dust sandblasting tuning multiplier (`su_aerw.F90::RCOEFDUST`, `1.0`).
     pub dust_tactic_rcoefdust: f64,
     /// TACTIC dust particle density [kg m-3] (`su_aerp.F90::RRHO_DD`, `2600.0`).
     pub dust_tactic_rho: f64,
-    /// TACTIC dust smooth-erodible roughness length [m] (`su_aerp.F90::RZ0SAL`, `3.0e-5`).
+    /// TACTIC dust smooth-erodible roughness length \[m\] (`su_aerp.F90::RZ0SAL`, `3.0e-5`).
     pub dust_tactic_z0sal: f64,
     /// TACTIC dust soil-mode weight floor (`su_aerp.F90::REPSDD`, `1.0e-7`).
     pub dust_tactic_repsdd: f64,
     /// TACTIC Kok (2011) normalization constant (`su_aerp.F90::RCV_KOK`, `12.62`).
     pub dust_tactic_rcv_kok: f64,
-    /// TACTIC Kok (2011) cutoff diameter [um] (`su_aerp.F90::RLAMBDA_KOK`, `12.0`).
+    /// TACTIC Kok (2011) cutoff diameter \[um\] (`su_aerp.F90::RLAMBDA_KOK`, `12.0`).
     pub dust_tactic_lambda_kok: f64,
-    /// TACTIC Kok (2011) median diameter [um] (`su_aerp.F90::RDS_KOK`, `3.4`).
+    /// TACTIC Kok (2011) median diameter \[um\] (`su_aerp.F90::RDS_KOK`, `3.4`).
     pub dust_tactic_ds_kok: f64,
     /// TACTIC Kok (2011) geometric standard deviation (`su_aerp.F90::RSIGMAS_KOK`, `3.0`).
     pub dust_tactic_sigmas_kok: f64,
@@ -625,17 +625,17 @@ pub struct AerosolConstants {
     pub dust_tactic_bare_min: f64,
     /// TACTIC dust von Karman constant (`0.4`).
     pub tactic_dust_rvonkar: f64,
-    /// Dust smooth roughness length `z_{0s}` [m] (`3.0e-5`).
+    /// Dust smooth roughness length `z_{0s}` \[m\] (`3.0e-5`).
     pub dust_z0s_m: f64,
     /// Normalized CY49R1 `RDDUSRC` 3-bin dust emission weights (`[0.3, 1.0, 7.0] / 8.3`).
     pub dust_bin_weights: [f64; 3],
-    /// Grythe (2014) dry sea-salt mode diameters [um] (`[0.3, 2.0, 7.0]`).
+    /// Grythe (2014) dry sea-salt mode diameters \[um\] (`[0.3, 2.0, 7.0]`).
     pub grythe_d_um: [f64; 3],
-    /// Lidar 532 nm wavelength [m] (`0.532e-6_f32 as f64`).
+    /// Lidar 532 nm wavelength \[m\] (`0.532e-6_f32 as f64`).
     pub lidar_wl_532_m: f64,
     /// Lidar Rayleigh depolarization factor `RLIDELT` (`0.0279`).
     pub lidar_rlidelt: f64,
-    /// TACTIC dust log-bin lower diameter `DP0` [cm] (`0.0001`).
+    /// TACTIC dust log-bin lower diameter `DP0` \[cm\] (`0.0001`).
     pub tactic_dust_dp0_cm: f64,
     /// TACTIC dust log-bin logarithmic spacing `DELDP` (`0.046_051_701_859_880_7`).
     pub tactic_dust_deldp: f64,
@@ -643,19 +643,19 @@ pub struct AerosolConstants {
     pub lidar_rlins: f64,
     /// Lidar Boltzmann constant `ZBOLTZ` [J K-1] (`1.38e-23`).
     pub lidar_zboltz: f64,
-    /// Lidar backscatter calibration multiplier `RLICLS` [1] (`1.0`).
+    /// Lidar backscatter calibration multiplier `RLICLS` \[1\] (`1.0`).
     pub lidar_rlicls: f64,
     /// Maximum two-way optical depth clamp for attenuated lidar signal (`200.0`).
     pub lidar_max_two_way_tau: f64,
     /// Black-carbon 550 nm mass extinction coefficient [m2 g-1] (`13.508_198_760_498_235`).
     pub alf_550_bc: f64,
-    /// Black-carbon 550 nm single-scattering albedo [1] (`0.211_277_625_636_986_2`).
+    /// Black-carbon 550 nm single-scattering albedo \[1\] (`0.211_277_625_636_986_2`).
     pub omg_550_bc: f64,
-    /// Black-carbon 550 nm asymmetry parameter [1] (`0.281_238_029_907_536_9`).
+    /// Black-carbon 550 nm asymmetry parameter \[1\] (`0.281_238_029_907_536_9`).
     pub asy_550_bc: f64,
     /// Black-carbon 532 nm mass extinction coefficient [m2 g-1] (`14.085_011_708_499_971`).
     pub alf_532_bc: f64,
-    /// Black-carbon 532 nm lidar ratio [sr] (`82.523_427_443_028_91`).
+    /// Black-carbon 532 nm lidar ratio \[sr\] (`82.523_427_443_028_91`).
     pub rali_532_bc: f64,
 }
 
@@ -1544,13 +1544,13 @@ impl<T> AerosolSpeciesSlices<'_, T> {
 pub struct AerosolOpticsBatch<T> {
     /// 3D layer aerosol extinction coefficient [m-1] (`(nlev, ncol)`), feeding `radvis`.
     pub extinction_m1: Vec<T>,
-    /// 3D layer 550 nm aerosol optical depth [1] (`(nlev, ncol)`).
+    /// 3D layer 550 nm aerosol optical depth \[1\] (`(nlev, ncol)`).
     pub aod_550: Vec<T>,
-    /// 3D layer 550 nm single-scattering albedo [1] (`(nlev, ncol)`).
+    /// 3D layer 550 nm single-scattering albedo \[1\] (`(nlev, ncol)`).
     pub ssa_550: Vec<T>,
-    /// 3D layer 550 nm asymmetry factor [1] (`(nlev, ncol)`).
+    /// 3D layer 550 nm asymmetry factor \[1\] (`(nlev, ncol)`).
     pub asymmetry_550: Vec<T>,
-    /// 2D column-integrated total 550 nm aerosol optical depth [1] (`(ncol,)`).
+    /// 2D column-integrated total 550 nm aerosol optical depth \[1\] (`(ncol,)`).
     pub total_aod_550: Vec<T>,
 }
 

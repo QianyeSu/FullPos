@@ -1749,13 +1749,13 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
 pub struct WindGustOptions<'a> {
     /// Friction velocity `u*` [m s-1].
     pub u_star: Option<&'a [f64]>,
-    /// Aerodynamic surface roughness length `z0` [m].
+    /// Aerodynamic surface roughness length `z0` \[m\].
     pub roughness_length: Option<&'a [f64]>,
-    /// Obukhov length `L` [m].
+    /// Obukhov length `L` \[m\].
     pub obukhov_length: Option<&'a [f64]>,
-    /// 2 m air temperature [K] (must be paired with `t_skin` if supplied).
+    /// 2 m air temperature \[K\] (must be paired with `t_skin` if supplied).
     pub t2m: Option<&'a [f64]>,
-    /// Skin / surface temperature [K] (must be paired with `t2m` if supplied).
+    /// Skin / surface temperature \[K\] (must be paired with `t2m` if supplied).
     pub t_skin: Option<&'a [f64]>,
     /// Convective precipitation [kg m-2 / m] gating the 850–950 hPa downdraft boost.
     pub convective_precip: Option<&'a [f64]>,
@@ -1763,9 +1763,9 @@ pub struct WindGustOptions<'a> {
     pub c_ugn: f64,
     /// Convective downdraft wind-shear factor `C_conv` (OpenIFS CY49R1 default `0.3`).
     pub c_conv: f64,
-    /// PBL depth scale `z_i` [m] (default `1000.0`).
+    /// PBL depth scale `z_i` \[m\] (default `1000.0`).
     pub pbl_height: f64,
-    /// Fallback roughness length `z0` [m] when `roughness_length` is omitted (default `0.03`).
+    /// Fallback roughness length `z0` \[m\] when `roughness_length` is omitted (default `0.03`).
     pub default_roughness: f64,
     /// Minimum convective precipitation threshold gating downdraft boost (default `0.0`).
     pub conv_precip_threshold: f64,
@@ -3757,6 +3757,10 @@ fn test_wmo4_cand_at_level(
 struct CandQueue<T: Copy> {
     len: u16,
     inline: [T; 2],
+    #[expect(
+        clippy::box_collection,
+        reason = "cold spill storage in per-column struct; Option<Box<Vec<T>>> is 8B vs 24B across columns"
+    )]
     spill: Option<Box<Vec<T>>>,
 }
 
@@ -3879,6 +3883,10 @@ impl<T: Copy> CandQueue<T> {
 #[derive(Debug, Clone, Default)]
 struct QLowerMask {
     inline: [u64; 3],
+    #[expect(
+        clippy::box_collection,
+        reason = "cold spill storage in per-column struct; Option<Box<Vec<u64>>> is 8B vs 24B across columns"
+    )]
     spill: Option<Box<Vec<u64>>>,
 }
 

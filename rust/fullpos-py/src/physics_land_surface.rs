@@ -56,7 +56,7 @@ fn box_dict_entries<'py, T: Element>(
 }
 
 /// Immutable, validated OpenIFS CY50R1 land-surface, soil, canopy, and urban constants.
-#[pyclass(frozen, module = "fullpos._fullpos_rs")]
+#[pyclass(frozen, eq, module = "fullpos._fullpos_rs")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LandSurfaceConstants {
     pub(crate) inner: RustLandSurfaceConstants,
@@ -122,19 +122,6 @@ macro_rules! define_land_surface_constants_bindings {
 
             fn __repr__(&self) -> String {
                 ls_repr(&self.inner)
-            }
-
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-                let py = other.py();
-                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                    Ok((self.inner == rhs.inner)
-                        .into_pyobject(py)?
-                        .to_owned()
-                        .into_any()
-                        .unbind())
-                } else {
-                    Ok(py.NotImplemented())
-                }
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {

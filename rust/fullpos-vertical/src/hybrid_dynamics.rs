@@ -68,7 +68,7 @@ const DEFAULT_RCVD_OVER_RD: f64 = RCVD / RD;
 /// Runtime configuration for CY49R1 hybrid vertical coordinate discretization (`YDCVER` / `TOPPRES`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct HybridDynamicsConstants {
-    /// Optional top-pressure threshold override (`TOPPRES`) [Pa].
+    /// Optional top-pressure threshold override (`TOPPRES`) \[Pa\].
     ///
     /// When `None`, resolves to `fullpos_core::runtime_config::top_pressure_pa()`.
     pub top_pressure_pa: Option<f64>,
@@ -100,7 +100,7 @@ impl HybridDynamicsConstants {
         Ok(())
     }
 
-    /// Resolve effective top-pressure threshold [Pa] after validation.
+    /// Resolve effective top-pressure threshold \[Pa\] after validation.
     #[inline]
     pub fn effective_top_pressure(&self) -> Result<f64> {
         self.validate()?;

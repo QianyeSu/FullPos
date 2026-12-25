@@ -43,7 +43,7 @@ pub struct CapeCinBatch<T> {
     pub mlcin_50: Vec<T>,
     /// 100 hPa mixed-layer convective inhibition `PCIN(:,3)` [J kg-1] (`>= 0`).
     pub mlcin_100: Vec<T>,
-    /// Departure pressure level of most-unstable parcel `PPDEPL` [Pa].
+    /// Departure pressure level of most-unstable parcel `PPDEPL` \[Pa\].
     pub p_depl: Vec<T>,
 }
 
@@ -465,7 +465,7 @@ pub fn diagnose_cape_cin_batch<T: FullposFloat>(
 /// Batch output for OpenIFS CY49R1 `CUBASEN` convective base and plume diagnostics.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ConvectiveBaseBatch<T> {
-    /// Updraft temperature `PTU` [K], shape `(nlev, ncol)`.
+    /// Updraft temperature `PTU` \[K\], shape `(nlev, ncol)`.
     pub t_u: Vec<T>,
     /// Updraft specific humidity `PQU` [kg kg-1], shape `(nlev, ncol)`.
     pub q_u: Vec<T>,
@@ -1153,9 +1153,9 @@ pub fn diagnose_convective_base_batch<T: FullposFloat>(
 pub struct EdmfPblBatch<T> {
     /// PBL regime `KPBLTYPE` (`0` stable, `1` dry convective, `2` Sc cloudy, `3` Cu below conv), `(ncol,)`.
     pub kpbltype: Vec<u8>,
-    /// Boundary-layer inversion height `PZINV` [m], `(ncol,)`.
+    /// Boundary-layer inversion height `PZINV` \[m\], `(ncol,)`.
     pub zinv: Vec<T>,
-    /// PBL cloud base height `PZCLDBASE` [m] (`-100.0` when absent), `(ncol,)`.
+    /// PBL cloud base height `PZCLDBASE` \[m\] (`-100.0` when absent), `(ncol,)`.
     pub zcldbase: Vec<T>,
     /// 0-based PBL cloud base level `KCLDBASE` (`NO_LEVEL_U32` when absent), `(ncol,)`.
     pub kcldbase: Vec<u32>,
@@ -1167,7 +1167,7 @@ pub struct EdmfPblBatch<T> {
     pub mflx: Vec<T>,
     /// Surface virtual buoyancy flux `PKHVFL` [K m s-1], `(ncol,)`.
     pub khvfl: Vec<T>,
-    /// Inversion strength parameter `PEIS` [K], `(ncol,)`.
+    /// Inversion strength parameter `PEIS` \[K\], `(ncol,)`.
     pub eis: Vec<T>,
     /// Updraft generalized liquid static energy on half levels `PSLGUH` [J kg-1], shape `(nlev + 1, ncol)`.
     pub slg_uh: Vec<T>,

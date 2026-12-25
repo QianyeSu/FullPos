@@ -30,25 +30,25 @@ use crate::execution::eval_pointwise_tiled;
 // OpenIFS CY49R1 `YOETHF` / `YOEPHLI` constants
 // ---------------------------------------------------------------------------
 
-/// `YOETHF::R2ES = ES_TRIPLE_POINT * RD / RV` [Pa] (`suethf.F90`).
+/// `YOETHF::R2ES = ES_TRIPLE_POINT * RD / RV` \[Pa\] (`suethf.F90`).
 pub const R2ES: f64 = ES_TRIPLE_POINT * RD / RV;
-/// `YOETHF::R5LES = R3LES * (RTT - R4LES)` [K].
+/// `YOETHF::R5LES = R3LES * (RTT - R4LES)` \[K\].
 pub const R5LES: f64 = R3LES * (RTT - R4LES);
-/// `YOETHF::R5IES = R3IES * (RTT - R4IES)` [K].
+/// `YOETHF::R5IES = R3IES * (RTT - R4IES)` \[K\].
 pub const R5IES: f64 = R3IES * (RTT - R4IES);
-/// `YOETHF::RALVDCP = RLVTT / RCPD` [K].
+/// `YOETHF::RALVDCP = RLVTT / RCPD` \[K\].
 pub const RALVDCP: f64 = RLVTT / RCPD;
-/// `YOETHF::RALSDCP = RLSTT / RCPD` [K].
+/// `YOETHF::RALSDCP = RLSTT / RCPD` \[K\].
 pub const RALSDCP: f64 = RLSTT / RCPD;
 /// `YOETHF::R5ALVCP = R5LES * RLVTT / RCPD` [K^2].
 pub const R5ALVCP: f64 = R5LES * RLVTT / RCPD;
 /// `YOETHF::R5ALSCP = R5IES * RLSTT / RCPD` [K^2].
 pub const R5ALSCP: f64 = R5IES * RLSTT / RCPD;
-/// Liquid water threshold temperature [K] (`YOETHF::RTWAT = RTT`).
+/// Liquid water threshold temperature \[K\] (`YOETHF::RTWAT = RTT`).
 pub const RTWAT: f64 = RTT;
-/// Ice threshold temperature for mixed-phase cloud [K] (`YOETHF::RTICE = RTT - 23.0`).
+/// Ice threshold temperature for mixed-phase cloud \[K\] (`YOETHF::RTICE = RTT - 23.0`).
 pub const RTICE: f64 = RTT - RTICE_OFFSET;
-/// Ice threshold temperature for convective mixed phase [K] (`YOETHF::RTICECU = RTT - 23.0`).
+/// Ice threshold temperature for convective mixed phase \[K\] (`YOETHF::RTICECU = RTT - 23.0`).
 pub const RTICECU: f64 = RTT - RTICE_OFFSET;
 /// Reciprocal mixed-phase temperature span `1 / (RTWAT - RTICECU)` [K-1].
 pub const RTWAT_RTICECU_R: f64 = 1.0 / (RTWAT - RTICECU);
@@ -59,7 +59,7 @@ pub const ZQMAX: f64 = 0.5;
 pub const RLPAL1: f64 = 0.15;
 /// Linearized physics stability smoothing coefficient (`YOEPHLI::RLPAL2`).
 pub const RLPAL2: f64 = 20.0;
-/// Linearized physics critical mixed-phase temperature [K] (`YOEPHLI::RLPTRC = RTICE + (RTWAT - RTICE) / sqrt(2)`).
+/// Linearized physics critical mixed-phase temperature \[K\] (`YOEPHLI::RLPTRC = RTICE + (RTWAT - RTICE) / sqrt(2)`).
 pub const RLPTRC: f64 = RTICE + (RTWAT - RTICE) * core::f64::consts::FRAC_1_SQRT_2;
 
 // ---------------------------------------------------------------------------
@@ -105,15 +105,15 @@ pub struct MoistThermoConstants {
     pub r3les: f64,
     /// Tetens numerator coefficient over ice (`YOETHF::R3IES`).
     pub r3ies: f64,
-    /// Tetens temperature offset over liquid water [K] (`YOETHF::R4LES`).
+    /// Tetens temperature offset over liquid water \[K\] (`YOETHF::R4LES`).
     pub r4les: f64,
-    /// Tetens temperature offset over ice [K] (`YOETHF::R4IES`).
+    /// Tetens temperature offset over ice \[K\] (`YOETHF::R4IES`).
     pub r4ies: f64,
-    /// Triple-point saturation vapor pressure [Pa] (`YOETHF`, `611.21`).
+    /// Triple-point saturation vapor pressure \[Pa\] (`YOETHF`, `611.21`).
     pub es_triple_point: f64,
-    /// Cloud mixed-phase temperature span `RTWAT - RTICE` [K] (`23.0`).
+    /// Cloud mixed-phase temperature span `RTWAT - RTICE` \[K\] (`23.0`).
     pub rtice_offset: f64,
-    /// Convective mixed-phase temperature span `RTWAT - RTICECU` [K] (`23.0`).
+    /// Convective mixed-phase temperature span `RTWAT - RTICECU` \[K\] (`23.0`).
     pub rticecu_offset: f64,
     /// Maximum `e_s / p` ratio (`satur.F90::ZQMAX`, `0.5`).
     pub zqmax: f64,
@@ -194,7 +194,7 @@ impl MoistThermoConstants {
 /// Pointwise thermodynamic saturation state at `(T, p)`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SaturationState {
-    /// Saturation vapor pressure `e_s` [Pa].
+    /// Saturation vapor pressure `e_s` \[Pa\].
     pub es: f64,
     /// Saturation specific humidity `q_s` [kg kg-1].
     pub qs: f64,
@@ -848,13 +848,13 @@ pub fn foealfcu(temperature: f64) -> f64 {
     mixed_alpha_from_span(temperature, RTWAT, RTICE_OFFSET, RTWAT_RTICECU_R)
 }
 
-/// Mixed-phase modified saturation vapor pressure `FOEEWM(T)` = `(RD / RV) * e_s(T)` [Pa].
+/// Mixed-phase modified saturation vapor pressure `FOEEWM(T)` = `(RD / RV) * e_s(T)` \[Pa\].
 #[inline]
 pub fn foeewm(temperature: f64) -> f64 {
     saturation_vapor_pressure_scaled(temperature, RTT, R2ES, false)
 }
 
-/// Convective mixed-phase modified saturation vapor pressure `FOEEWMCU(T)` [Pa].
+/// Convective mixed-phase modified saturation vapor pressure `FOEEWMCU(T)` \[Pa\].
 #[inline]
 pub fn foeewmcu(temperature: f64) -> f64 {
     let t_safe = clamp_t_safe(temperature, DefaultMoist);
@@ -875,13 +875,13 @@ pub fn foedemcu(temperature: f64) -> f64 {
     foedem_from_alpha(t_safe, foealfcu(t_safe), DefaultThermo, DefaultMoist)
 }
 
-/// Mixed-phase latent heat over dry `c_p`: `FOELDCPM(T)` [K] (`fcttre.func.h`).
+/// Mixed-phase latent heat over dry `c_p`: `FOELDCPM(T)` \[K\] (`fcttre.func.h`).
 #[inline]
 pub fn foeldcpm(temperature: f64) -> f64 {
     foeldcpm_from_alpha(foealfa(temperature), DefaultThermo)
 }
 
-/// Convective mixed-phase latent heat over dry `c_p`: `FOELDCPMCU(T)` [K] (`fcttre.func.h`).
+/// Convective mixed-phase latent heat over dry `c_p`: `FOELDCPMCU(T)` \[K\] (`fcttre.func.h`).
 #[inline]
 pub fn foeldcpmcu(temperature: f64) -> f64 {
     foeldcpm_from_alpha(foealfcu(temperature), DefaultThermo)
@@ -1532,7 +1532,7 @@ fn wet_bulb_temperature_with_tc<C: MoistThermoSource, M: MoistConstSource>(
     t_cur.min(t)
 }
 
-/// Isobaric wet-bulb temperature `T_w` [K] computed by iterating mixed-phase `cuadjtq`
+/// Isobaric wet-bulb temperature `T_w` \[K\] computed by iterating mixed-phase `cuadjtq`
 /// moist-adiabatic adjustment until `|dT| < 1e-12 K` (returning `T` when already saturated).
 #[inline]
 pub fn wet_bulb_temperature_point(
@@ -1544,7 +1544,7 @@ pub fn wet_bulb_temperature_point(
     wet_bulb_temperature_point_with_moist_constants(p, t, q, constants, None)
 }
 
-/// Isobaric wet-bulb temperature `T_w` [K] with custom [`ThermodynamicConstants`] and
+/// Isobaric wet-bulb temperature `T_w` \[K\] with custom [`ThermodynamicConstants`] and
 /// [`MoistThermoConstants`].
 #[inline]
 pub fn wet_bulb_temperature_point_with_moist_constants(
@@ -1559,7 +1559,7 @@ pub fn wet_bulb_temperature_point_with_moist_constants(
     })
 }
 
-/// Isobaric wet-bulb temperature `T_w` [K] across aligned slices.
+/// Isobaric wet-bulb temperature `T_w` \[K\] across aligned slices.
 pub fn wet_bulb_temperature_batch<T: FullposFloat>(
     p: &[T],
     t: &[T],
@@ -1569,7 +1569,7 @@ pub fn wet_bulb_temperature_batch<T: FullposFloat>(
     wet_bulb_temperature_batch_with_moist_constants(p, t, q, constants, None)
 }
 
-/// Isobaric wet-bulb temperature `T_w` [K] across aligned slices with custom
+/// Isobaric wet-bulb temperature `T_w` \[K\] across aligned slices with custom
 /// [`ThermodynamicConstants`] and [`MoistThermoConstants`].
 pub fn wet_bulb_temperature_batch_with_moist_constants<T: FullposFloat>(
     p: &[T],

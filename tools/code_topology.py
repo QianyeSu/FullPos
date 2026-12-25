@@ -50,13 +50,16 @@ def _parse_lazy_exports() -> tuple[dict[str, tuple[str, str]], list[str]]:
         targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
         if not targets or not isinstance(targets[0], ast.Name):
             continue
-        if targets[0].id == "_OBJECT_EXPORTS" and isinstance(node.value, ast.Dict):
-            for k, v in zip(node.value.keys, node.value.values):
+        val_node = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
+        if val_node is None:
+            continue
+        if targets[0].id == "_OBJECT_EXPORTS" and isinstance(val_node, ast.Dict):
+            for k, v in zip(val_node.keys, val_node.values):
                 if isinstance(k, ast.Constant) and isinstance(v, ast.Tuple) and len(v.elts) == 2:
                     mod, attr = (e.value for e in v.elts if isinstance(e, ast.Constant))
                     exports[str(k.value)] = (str(mod), str(attr))
-        elif targets[0].id == "_LAZY_SUBMODULES" and node.value is not None:
-            submods.extend(e.value for e in ast.walk(node.value) if isinstance(e, ast.Constant) and isinstance(e.value, str))
+        elif targets[0].id == "_LAZY_SUBMODULES":
+            submods.extend(e.value for e in ast.walk(val_node) if isinstance(e, ast.Constant) and isinstance(e.value, str))
     return exports, sorted(set(submods))
 
 

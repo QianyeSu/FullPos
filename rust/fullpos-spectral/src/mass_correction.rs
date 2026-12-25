@@ -3,7 +3,7 @@
 //!
 //! ## Conventions
 //! - **Custom planetary radius `a`**: when [`MassCorrectionConstants::earth_radius_m`] differs from
-//!   [`RA`](fullpos_core::constants::RA), let `s = earth_radius_m / RA`. Because
+//!   [`RA`], let `s = earth_radius_m / RA`. Because
 //!   [`SpectralPlan`] bakes `RA` into `RLAPDI`, `RLAPIN`, `VDTUV`, `UVTVD`, and `RACTHE`:
 //!   - horizontal gradient and divergence scale by `1 / s`,
 //!   - forward Laplacian `RLAPDI` scales by `1 / (s * s)`,
@@ -26,7 +26,7 @@ use crate::helmholtz::{apply_inverse_laplacian_into, apply_laplacian_into, MapFa
 /// Physical constants for CY49R1 `GPMASSCOR` and spherical Poisson / flux-divergence operators.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MassCorrectionConstants {
-    /// Planetary radius [m] (default [`RA`] = `6_371_229.0`).
+    /// Planetary radius \[m\] (default [`RA`] = `6_371_229.0`).
     pub earth_radius_m: f64,
     /// Gravitational acceleration [m s-2] (default [`RG`]).
     pub g: f64,
@@ -34,7 +34,7 @@ pub struct MassCorrectionConstants {
     pub r_dry: f64,
     /// Orography sea-level pressure tuning coefficient (default `1.0`, CY49R1 `sudyn.F90`).
     pub rcmslp0: f64,
-    /// Standard-atmosphere surface temperature [K] (default `288.15`, CY49R1 `susta.F90`).
+    /// Standard-atmosphere surface temperature \[K\] (default `288.15`, CY49R1 `susta.F90`).
     pub rtsur_k: f64,
 }
 
@@ -115,17 +115,17 @@ pub struct GpmasscorResult<T: FullposFloat> {
     pub npoints: usize,
     /// Corrected log surface pressure `ln(ps_corrected)` `(nfld, npoints)`.
     pub lnsp_corrected: Vec<T>,
-    /// Corrected surface pressure `ps_corrected` `(nfld, npoints)` [Pa].
+    /// Corrected surface pressure `ps_corrected` `(nfld, npoints)` \[Pa\].
     pub ps_corrected: Vec<T>,
-    /// Surface pressure increment `ps_corrected - ps_old` `(nfld, npoints)` [Pa].
+    /// Surface pressure increment `ps_corrected - ps_old` `(nfld, npoints)` \[Pa\].
     pub delta_ps: Vec<T>,
     /// Laplacian weight field `sqrt(|nabla^2 (zcmslp * orog + lnsp)|)` `(nfld, npoints)` for `Weighted`.
     pub weights: Option<Vec<T>>,
-    /// Current drifted global mean surface pressure (`PGMASS0`) per field [Pa], length `nfld`.
+    /// Current drifted global mean surface pressure (`PGMASS0`) per field \[Pa\], length `nfld`.
     pub mass_current: Vec<f64>,
-    /// Target initial global mean surface pressure (`PGMASSI`) per field [Pa], length `nfld`.
+    /// Target initial global mean surface pressure (`PGMASSI`) per field \[Pa\], length `nfld`.
     pub mass_target: Vec<f64>,
-    /// Global mass imbalance `dm = mass_current - mass_target` per field [Pa], length `nfld`.
+    /// Global mass imbalance `dm = mass_current - mass_target` per field \[Pa\], length `nfld`.
     pub dm: Vec<f64>,
     /// Relative imbalance `100 * dm / mass_target` per field [%], length `nfld`.
     pub dm_ratio_pct: Vec<f64>,

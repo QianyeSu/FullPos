@@ -289,7 +289,7 @@ impl HealpixPlan {
         core::mem::size_of::<Self>() + kernel_bytes
     }
 
-    /// Build a reusable [`HealpixPlan`] from `source` to `(target_lats_rad, target_lons_rad)` [radians].
+    /// Build a reusable [`HealpixPlan`] from `source` to `(target_lats_rad, target_lons_rad)` \[radians\].
     pub fn build(
         source: HealpixGridSpec,
         target_lats_rad: &[f64],

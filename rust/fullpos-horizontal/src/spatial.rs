@@ -25,7 +25,7 @@ use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
 
-/// Authentic ECMWF IFS / `atlas::util::DatumIFS` / `eckit::geo::figure::DatumIFS` Earth radius [m].
+/// Authentic ECMWF IFS / `atlas::util::DatumIFS` / `eckit::geo::figure::DatumIFS` Earth radius \[m\].
 pub const EARTH_RADIUS_M: f64 = 6_371_229.0;
 
 /// Leaf bucket capacity (16 points = 384 B = 6 contiguous 64-byte cache lines).
@@ -103,7 +103,7 @@ pub(crate) fn normalize3_or(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Exact Van Oosterom–Strackee spherical triangle solid angle [sr] for unit-sphere vertices.
+/// Exact Van Oosterom–Strackee spherical triangle solid angle \[sr\] for unit-sphere vertices.
 #[inline(always)]
 pub(crate) fn sph_tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
     let num = dot3(a, cross3(b, c)).abs();
@@ -152,7 +152,7 @@ pub fn dist2_xyz(a: [f64; 3], b: [f64; 3]) -> f64 {
     dx * dx + dy * dy + dz * dz
 }
 
-/// Convert squared unit-sphere chord distance `chord2 ∈ [0, 4]` to great-circle central angle [rad]
+/// Convert squared unit-sphere chord distance `chord2 ∈ [0, 4]` to great-circle central angle \[rad\]
 /// (`eckit::geometry::Sphere::centralAngle`: `Δσ = 2 * asin(chord / 2)`).
 #[inline]
 pub fn chord2_to_arc_rad(chord2: f64) -> f64 {
@@ -376,7 +376,7 @@ pub struct SphereKdTree {
 }
 
 impl SphereKdTree {
-    /// Build a [`SphereKdTree`] from geographic latitudes and longitudes [radians].
+    /// Build a [`SphereKdTree`] from geographic latitudes and longitudes \[radians\].
     pub fn build(lats_rad: &[f64], lons_rad: &[f64]) -> Result<Self> {
         if lats_rad.len() != lons_rad.len() {
             return Err(FullposError::dim_mismatch(

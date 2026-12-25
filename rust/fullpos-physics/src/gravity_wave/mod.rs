@@ -20,13 +20,13 @@ use fullpos_core::constants::RHOUR;
 use fullpos_core::thermo_constants::ThermoConstSource;
 use fullpos_core::{FullposError, FullposFloat, Result};
 
-/// Reference pressure `ZPR` [Pa] for `SUGWD` `NKTOPG` / `NGWDTOP` computation (`sugwd.F90:123`).
+/// Reference pressure `ZPR` \[Pa\] for `SUGWD` `NKTOPG` / `NGWDTOP` computation (`sugwd.F90:123`).
 const SUGWD_ZPR_PA: f64 = 80_000.0;
-/// Reference sigma threshold `ZSIGT` [1] for `SUGWD` `NKTOPG` (`sugwd.F90:122`).
+/// Reference sigma threshold `ZSIGT` \[1\] for `SUGWD` `NKTOPG` (`sugwd.F90:122`).
 const SUGWD_ZSIGT: f64 = 0.94;
-/// Tendency-limiter pressure threshold `ZPLIM` [Pa] when `nlev > 19` (`sugwd.F90:176`).
+/// Tendency-limiter pressure threshold `ZPLIM` \[Pa\] when `nlev > 19` (`sugwd.F90:176`).
 const SUGWD_ZPLIM_HIGH_RES_PA: f64 = 5_000.0;
-/// Tendency-limiter pressure threshold `ZPLIM` [Pa] when `nlev <= 19` (`sugwd.F90:178`).
+/// Tendency-limiter pressure threshold `ZPLIM` \[Pa\] when `nlev <= 19` (`sugwd.F90:178`).
 const SUGWD_ZPLIM_LOW_RES_PA: f64 = 1_000.0;
 
 /// Configuration for subgrid gravity-wave stress and breaking diagnostics.
@@ -91,13 +91,13 @@ macro_rules! define_gravity_wave_constants {
             $(fn $b(self) -> bool;)+
             /// Effective gravity-wave drag constant (`rlpdrag` if `lphylin`, else `gkdrag`).
             fn zkdrag(self) -> f64;
-            /// Launch momentum flux [Pa] for 0-based launch index `klaunch` (`0..3`).
+            /// Launch momentum flux \[Pa\] for 0-based launch index `klaunch` (`0..3`).
             fn gfluxlaun_at(self, klaunch: usize) -> f64;
-            /// Launch spectral peak length scale `m_*` [m] for 0-based launch index `klaunch` (`0..3`).
+            /// Launch spectral peak length scale `m_*` \[m\] for 0-based launch index `klaunch` (`0..3`).
             fn gmstar_l_at(self, klaunch: usize) -> f64;
             /// Tropical Gaussian amplification `GGAUSSB` for 0-based launch index `klaunch` (`0..3`).
             fn ggaussb_at(self, klaunch: usize) -> f64;
-            /// Launch target pressure `ZLAUNCHP` [Pa] for 0-based launch index `klaunch` (`0..3`).
+            /// Launch target pressure `ZLAUNCHP` \[Pa\] for 0-based launch index `klaunch` (`0..3`).
             fn zlaunchp_at(self, klaunch: usize) -> f64;
         }
 
@@ -166,13 +166,13 @@ pub struct CustomGravityWave(pub ResolvedGravityWaveConstants);
 
 define_gravity_wave_constants!(
     floats: [
-        /// `YOEGWD%GKDRAG`: subgrid gravity-wave drag constant [1] (`0.15`).
+        /// `YOEGWD%GKDRAG`: subgrid gravity-wave drag constant \[1\] (`0.15`).
         gkdrag: 0.15,
-        /// `YOEGWD%GKWAKE`: low-level wake / blocked-flow drag coefficient [1] (`3.0`).
+        /// `YOEGWD%GKWAKE`: low-level wake / blocked-flow drag coefficient \[1\] (`3.0`).
         gkwake: 3.0,
-        /// `YOEGWD%GRCRIT`: critical Richardson number for wave breaking [1] (`0.25`).
+        /// `YOEGWD%GRCRIT`: critical Richardson number for wave breaking \[1\] (`0.25`).
         grcrit: 0.25,
-        /// `YOEGWD%GFRCRIT`: critical Froude number for blocked flow [1] (`0.40`).
+        /// `YOEGWD%GFRCRIT`: critical Froude number for blocked flow \[1\] (`0.40`).
         gfrcrit: 0.40,
         /// `YOEGWD%GVSEC`: minimum velocity projection security [m s-1] (`0.10`).
         gvsec: 0.10,
@@ -180,21 +180,21 @@ define_gravity_wave_constants!(
         gssec: 1.0e-12,
         /// `YOEGWD%GTSEC`: minimum stress / anisotropy security [Pa / 1] (`1.0e-7`).
         gtsec: 1.0e-7,
-        /// `YOEGWD%GRFPLM`: upper-atmosphere tendency adjustment pressure threshold [Pa] (`9.9`).
+        /// `YOEGWD%GRFPLM`: upper-atmosphere tendency adjustment pressure threshold \[Pa\] (`9.9`).
         grfplm: 9.9,
         /// `YOEGWD%GTENLIM`: stratospheric/mesospheric wind tendency limiter [m s-2] (`80.0 / 3600.0`).
         gtenlim: 80.0 / RHOUR,
-        /// Minimum subgrid orographic std `PHSTD` [m] for active SSO (`gwdrag.F90:1392`, `50.0`).
+        /// Minimum subgrid orographic std `PHSTD` \[m\] for active SSO (`gwdrag.F90:1392`, `50.0`).
         sso_active_hstd_min_m: 50.0,
         /// Dynamical wave-breaking mixing threshold `ZNUP > 1.5` (`gwsetup.F90:913`, `1.5`).
         breaking_nu_crit: 1.5,
-        /// Reference pressure `ZPR` [Pa] for `SUGWD` `NKTOPG` / `NGWDTOP` (`80000.0`).
+        /// Reference pressure `ZPR` \[Pa\] for `SUGWD` `NKTOPG` / `NGWDTOP` (`80000.0`).
         sugwd_zpr_pa: SUGWD_ZPR_PA,
-        /// Reference sigma threshold `ZSIGT` [1] for `SUGWD` `NKTOPG` (`0.94`).
+        /// Reference sigma threshold `ZSIGT` \[1\] for `SUGWD` `NKTOPG` (`0.94`).
         sugwd_zsigt: SUGWD_ZSIGT,
-        /// Tendency-limiter pressure threshold `ZPLIM` [Pa] when `nlev > 19` (`5000.0`).
+        /// Tendency-limiter pressure threshold `ZPLIM` \[Pa\] when `nlev > 19` (`5000.0`).
         sugwd_zplim_high_res_pa: SUGWD_ZPLIM_HIGH_RES_PA,
-        /// Tendency-limiter pressure threshold `ZPLIM` [Pa] when `nlev <= 19` (`1000.0`).
+        /// Tendency-limiter pressure threshold `ZPLIM` \[Pa\] when `nlev <= 19` (`1000.0`).
         sugwd_zplim_low_res_pa: SUGWD_ZPLIM_LOW_RES_PA,
         /// Maximum intrinsic wave speed `ZCIMAX` [m s-1] (`100.0`).
         zcimax: 100.0,
@@ -208,43 +208,43 @@ define_gravity_wave_constants!(
         zdxa: 1.0 / 29.0e3,
         /// Inverse grid-resolution upper taper threshold `ZDXB` [m-1] (`1 / 3.5e3`).
         zdxb: 1.0 / 3.5e3,
-        /// `YOEPHLI%RLPDRAG`: linearized-physics GWD drag constant [1] (`0.15`).
+        /// `YOEPHLI%RLPDRAG`: linearized-physics GWD drag constant \[1\] (`0.15`).
         rlpdrag: 0.15,
-        /// `YOEGWWMS%GFLUXLAUN`: launch momentum flux per azimuth at primary launch level [Pa] (`3.75e-3`).
+        /// `YOEGWWMS%GFLUXLAUN`: launch momentum flux per azimuth at primary launch level \[Pa\] (`3.75e-3`).
         gfluxlaun: 3.75e-3,
-        /// `YOEGWWMS%GFLUXLAUNL(2)`: launch momentum flux at second launch level [Pa] (`0.0`).
+        /// `YOEGWWMS%GFLUXLAUNL(2)`: launch momentum flux at second launch level \[Pa\] (`0.0`).
         gfluxlaun2: 0.0,
-        /// `YOEGWWMS%GFLUXLAUNL(3)`: launch momentum flux at third launch level [Pa] (`0.0`).
+        /// `YOEGWWMS%GFLUXLAUNL(3)`: launch momentum flux at third launch level \[Pa\] (`0.0`).
         gfluxlaun3: 0.0,
-        /// `YOEGWWMS%GCSTAR`: McLandress & Scinocca (2005) saturation constant `C_*` [1] (`1.0`).
+        /// `YOEGWWMS%GCSTAR`: McLandress & Scinocca (2005) saturation constant `C_*` \[1\] (`1.0`).
         gcstar: 1.0,
-        /// `YOEGWWMS%GMSTAR_L(1)`: launch vertical wavelength scale `m_*` at level 1 [m] (`2000.0`).
+        /// `YOEGWWMS%GMSTAR_L(1)`: launch vertical wavelength scale `m_*` at level 1 \[m\] (`2000.0`).
         gmstar_l1: 2000.0,
-        /// `YOEGWWMS%GMSTAR_L(2)`: launch vertical wavelength scale `m_*` at level 2 [m] (`2000.0`).
+        /// `YOEGWWMS%GMSTAR_L(2)`: launch vertical wavelength scale `m_*` at level 2 \[m\] (`2000.0`).
         gmstar_l2: 2000.0,
-        /// `YOEGWWMS%GMSTAR_L(3)`: launch vertical wavelength scale `m_*` at level 3 [m] (`2000.0`).
+        /// `YOEGWWMS%GMSTAR_L(3)`: launch vertical wavelength scale `m_*` at level 3 \[m\] (`2000.0`).
         gmstar_l3: 2000.0,
-        /// `YOEGWWMS%GPTWO`: spectral frequency exponent `2 * p` [1] (`2.0` or `3.0`).
+        /// `YOEGWWMS%GPTWO`: spectral frequency exponent `2 * p` \[1\] (`2.0` or `3.0`).
         gptwo: 2.0,
-        /// `YOEGWWMS%GTPHYGWWMS`: call interval for non-orographic GWD [s] (`3600.0`).
+        /// `YOEGWWMS%GTPHYGWWMS`: call interval for non-orographic GWD \[s\] (`3600.0`).
         gtphygwwms: RHOUR,
-        /// `YOEGWWMS%GGAUSSA`: tropical Gaussian half-width [deg] (`20.0`).
+        /// `YOEGWWMS%GGAUSSA`: tropical Gaussian half-width \[deg\] (`20.0`).
         ggaussa: 20.0,
-        /// `YOEGWWMS%GGAUSSB(1)`: Gaussian amplification at equator for launch level 1 [1] (`-0.25`).
+        /// `YOEGWWMS%GGAUSSB(1)`: Gaussian amplification at equator for launch level 1 \[1\] (`-0.25`).
         ggaussb1: -0.25,
-        /// `YOEGWWMS%GGAUSSB(2)`: Gaussian amplification at equator for launch level 2 [1] (`-0.25`).
+        /// `YOEGWWMS%GGAUSSB(2)`: Gaussian amplification at equator for launch level 2 \[1\] (`-0.25`).
         ggaussb2: -0.25,
-        /// `YOEGWWMS%GGAUSSB(3)`: Gaussian amplification at equator for launch level 3 [1] (`-0.25`).
+        /// `YOEGWWMS%GGAUSSB(3)`: Gaussian amplification at equator for launch level 3 \[1\] (`-0.25`).
         ggaussb3: -0.25,
         /// `YOEGWWMS%GCOEFF`: precipitation scaling coefficient when `ngauss == 1` [s m-1 / scaled] (`2000.0`).
         gcoeff: 2000.0,
-        /// `SUGWWMS ZLAUNCHP(1)`: primary spectral launch pressure [Pa] (`45000.0`).
+        /// `SUGWWMS ZLAUNCHP(1)`: primary spectral launch pressure \[Pa\] (`45000.0`).
         zlaunchp1: 45_000.0,
-        /// `SUGWWMS ZLAUNCHP(2)`: secondary spectral launch pressure [Pa] (`70000.0`).
+        /// `SUGWWMS ZLAUNCHP(2)`: secondary spectral launch pressure \[Pa\] (`70000.0`).
         zlaunchp2: 70_000.0,
-        /// `SUGWWMS ZLAUNCHP(3)`: tertiary spectral launch pressure [Pa] (`20000.0`).
+        /// `SUGWWMS ZLAUNCHP(3)`: tertiary spectral launch pressure \[Pa\] (`20000.0`).
         zlaunchp3: 20_000.0,
-        /// `YOMDYNCORE%RPLRG`: small-planet gravity scaling factor [1] (`1.0`).
+        /// `YOMDYNCORE%RPLRG`: small-planet gravity scaling factor \[1\] (`1.0`).
         rplrg: 1.0,
     ],
     usizes: [
@@ -595,7 +595,7 @@ fn gwd_levels_from_fns<G: GravityWaveConstSource>(
     }
 }
 
-/// Compute 0-based [`GwdLevels`] from a top-down reference pressure profile `p_ref` [Pa]
+/// Compute 0-based [`GwdLevels`] from a top-down reference pressure profile `p_ref` \[Pa\]
 /// and optional hybrid coordinate half-level coefficients `(pvah, pvbh)` following OpenIFS CY49R1
 /// `sugwd.F90` and `sugwwms.F90`.
 pub fn compute_gwd_levels_from_pressure(

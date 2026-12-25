@@ -14,7 +14,7 @@ use super::{
 
 /// Minimum vertical levels required by `GWSETUP` (`ILEVH = nlev / 3`, `k in 1..nlev - 1`).
 const MIN_SSO_NLEV: usize = 3;
-/// Minimum subgrid orographic standard deviation `PHSTD` [m] for active SSO (`gwdrag.F90:1392`).
+/// Minimum subgrid orographic standard deviation `PHSTD` \[m\] for active SSO (`gwdrag.F90:1392`).
 const SSO_ACTIVE_HSTD_MIN_M: f64 = 50.0;
 /// Default unperturbed Richardson number fill value in `GWSETUP` (`gwsetup.F90:640`).
 const DEFAULT_RI_FILL: f64 = 9999.0;
@@ -34,7 +34,7 @@ pub struct SsoSetupBatch<T> {
     pub kknu2: Vec<u32>,
     /// Half-level and low-level mean air density `PRHO` [kg m-3], shape `(nlev + 1, ncol)`.
     pub rho: Vec<T>,
-    /// Mean-flow Richardson number `PRI` [1], shape `(nlev + 1, ncol)`.
+    /// Mean-flow Richardson number `PRI` \[1\], shape `(nlev + 1, ncol)`.
     pub ri: Vec<T>,
     /// Squared Brunt-Vaisala frequency `PSTAB` [s-2], shape `(nlev + 1, ncol)`.
     pub stab: Vec<T>,
@@ -42,30 +42,30 @@ pub struct SsoSetupBatch<T> {
     pub tau: Vec<T>,
     /// Wind projection along surface stress at half levels `PVPH` [m s-1], shape `(nlev + 1, ncol)`.
     pub vph: Vec<T>,
-    /// Angle between wind direction and principal axis of topography `PPSI` [rad], shape `(nlev + 1, ncol)`.
+    /// Angle between wind direction and principal axis of topography `PPSI` \[rad\], shape `(nlev + 1, ncol)`.
     pub psi: Vec<T>,
-    /// Vertical leakiness factor in blocked layer `PZDEP` [1], shape `(nlev, ncol)`.
+    /// Vertical leakiness factor in blocked layer `PZDEP` \[1\], shape `(nlev, ncol)`.
     pub zdep: Vec<T>,
     /// Low-level blocked-layer zonal wind `PULOW` [m s-1], shape `(ncol,)`.
     pub ulow: Vec<T>,
     /// Low-level blocked-layer meridional wind `PVLOW` [m s-1], shape `(ncol,)`.
     pub vlow: Vec<T>,
-    /// Non-dimensional mountain height integral `PNU` [1], shape `(ncol,)`.
+    /// Non-dimensional mountain height integral `PNU` \[1\], shape `(ncol,)`.
     pub nu: Vec<T>,
-    /// Surface stress directional projection `PD1` [1], shape `(ncol,)`.
+    /// Surface stress directional projection `PD1` \[1\], shape `(ncol,)`.
     pub d1: Vec<T>,
-    /// Surface stress cross-projection `PD2` [1], shape `(ncol,)`.
+    /// Surface stress cross-projection `PD2` \[1\], shape `(ncol,)`.
     pub d2: Vec<T>,
-    /// Modulus of surface stress directional factor `PDMOD` [1], shape `(ncol,)`.
+    /// Modulus of surface stress directional factor `PDMOD` \[1\], shape `(ncol,)`.
     pub dmod: Vec<T>,
-    /// Clamped anisotropy `max(gamma, gtsec)` [1], shape `(ncol,)`.
+    /// Clamped anisotropy `max(gamma, gtsec)` \[1\], shape `(ncol,)`.
     pub gamma_eff: Vec<T>,
 }
 
 /// Batch output of OpenIFS CY49R1 `GWPROFIL` (`gwprofil.F90`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SsoProfileBatch<T> {
-    /// Gravity-wave stress profile `PTAU` [Pa], shape `(nlev + 1, ncol)`.
+    /// Gravity-wave stress profile `PTAU` \[Pa\], shape `(nlev + 1, ncol)`.
     pub tau: Vec<T>,
 }
 
@@ -78,7 +78,7 @@ pub struct SsoDragBatch<T> {
     pub sotev: Vec<T>,
     /// Implicit low-level blocking drag coefficient `PSOBETA` [s-1], shape `(nlev, ncol)`.
     pub sobeta: Vec<T>,
-    /// Gravity-wave stress profile `ZTAU` [Pa], shape `(nlev + 1, ncol)`.
+    /// Gravity-wave stress profile `ZTAU` \[Pa\], shape `(nlev + 1, ncol)`.
     pub tau: Vec<T>,
     /// 0-based blocking level `IKENVH - 1`, shape `(ncol,)`.
     pub kkenvh: Vec<u32>,

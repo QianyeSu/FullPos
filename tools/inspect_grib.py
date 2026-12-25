@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -13,7 +14,7 @@ def inspect(path: Path) -> None:
     index = gribx.GribIndex.open(str(path))
     rows = index.metadata()
     groups: Counter[tuple[object, ...]] = Counter()
-    levels: defaultdict[tuple[object, object], set[object]] = defaultdict(set)
+    levels: defaultdict[tuple[Any, Any], set[Any]] = defaultdict(set)
     first_pl = None
 
     for row in rows:

@@ -6,7 +6,7 @@
 //! - [`pp_chain`]: `PPINIT`, `PPFLEV`, `PPINTP`, `PPITPQ`, `PPSTA`, `PPQ`, `PPUV`, `PPT`,
 //!   `PPT_OLD`, `PP2DINT`, `PPGEOP`, `PPPMER`, `ISRCHFLT`.
 //! - [`targets`]: `PPLETA`, `PPLTETA`, `PPLTP`, `PPLTW`, `FPPS`, `FPVIEW`, `model_level` (`CDCONF='M'`).
-//! - [`apache`]: `APACHE` coupled `(T, U, V, Q)` interpolation and `LESCALE` PBL scaling.
+//! - [`mod@apache`]: `APACHE` coupled `(T, U, V, Q)` interpolation and `LESCALE` PBL scaling.
 
 pub mod apache;
 pub mod column_cumsum;

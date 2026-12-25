@@ -19,7 +19,9 @@ use numpy::{
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+#[cfg(feature = "physics")]
+use pyo3::types::{PyBytes, PyString};
 use rayon::prelude::*;
 
 // ============================================================================
@@ -28,14 +30,28 @@ use rayon::prelude::*;
 
 pub(crate) trait FfiFloat: Element + FullposFloat {
     const DTYPE_NAME: &'static str;
+    fn slice_from_float_slice(s: FloatSlice<'_>) -> Result<&[Self], fullpos_core::FullposError>;
+    fn into_owned_float_vec(v: Vec<Self>) -> OwnedFloatVec;
 }
 
 impl FfiFloat for f32 {
     const DTYPE_NAME: &'static str = "float32";
+    fn slice_from_float_slice(s: FloatSlice<'_>) -> Result<&[Self], fullpos_core::FullposError> {
+        s.as_f32()
+    }
+    fn into_owned_float_vec(v: Vec<Self>) -> OwnedFloatVec {
+        OwnedFloatVec::F32(v)
+    }
 }
 
 impl FfiFloat for f64 {
     const DTYPE_NAME: &'static str = "float64";
+    fn slice_from_float_slice(s: FloatSlice<'_>) -> Result<&[Self], fullpos_core::FullposError> {
+        s.as_f64()
+    }
+    fn into_owned_float_vec(v: Vec<Self>) -> OwnedFloatVec {
+        OwnedFloatVec::F64(v)
+    }
 }
 
 macro_rules! dispatch_f32_f64 {
@@ -554,6 +570,7 @@ pub(crate) fn extract_opt_f64(
     extract_req_f64(val, field).map(Some)
 }
 
+#[cfg(feature = "physics")]
 #[inline(never)]
 pub(crate) fn extract_opt_fixed_vec<T>(
     obj: Option<&Bound<'_, PyAny>>,
@@ -597,6 +614,7 @@ pub(crate) fn extract_opt_fixed_vec<T>(
     Ok(Some(out))
 }
 
+#[cfg(feature = "physics")]
 #[inline(never)]
 pub(crate) fn extract_opt_f64_vec(
     obj: Option<&Bound<'_, PyAny>>,
@@ -608,6 +626,7 @@ pub(crate) fn extract_opt_f64_vec(
     })
 }
 
+#[cfg(feature = "physics")]
 pub(crate) fn extract_opt_f64_array<const N: usize>(
     obj: Option<&Bound<'_, PyAny>>,
     field: &str,
@@ -620,6 +639,7 @@ pub(crate) fn extract_opt_f64_array<const N: usize>(
     Ok(Some(arr))
 }
 
+#[cfg(feature = "physics")]
 pub(crate) fn extract_req_nonneg_usize(val: &Bound<'_, PyAny>, field: &str) -> PyResult<usize> {
     if val.is_none() || is_auto_str(val) {
         return Err(PyTypeError::new_err(format!(
@@ -637,6 +657,7 @@ pub(crate) fn extract_req_nonneg_usize(val: &Bound<'_, PyAny>, field: &str) -> P
         .map_err(|_| PyValueError::new_err(format!("{field} value {u} exceeds usize::MAX")))
 }
 
+#[cfg(feature = "physics")]
 pub(crate) fn extract_opt_nonneg_usize(
     obj: Option<&Bound<'_, PyAny>>,
     field: &str,
@@ -3133,16 +3154,19 @@ mod tests {
         let max_elems = total_4d.max(300 * 260);
         let max_bytes = max_elems * 8 + 8;
         let mut raw = vec![0u8; max_bytes];
+        // SAFETY: `max_bytes = max_elems * 8 + 8` ensures offset `+1` leaves at least `max_elems * 8` valid bytes.
         let base_ptr = unsafe { raw.as_mut_ptr().add(1) };
         assert_ne!((base_ptr as usize) % std::mem::align_of::<f64>(), 0);
 
         for idx in 0..max_elems {
             let val = (idx as f64) * 0.125 + 1.0;
+            // SAFETY: `idx < max_elems`, so unaligned write at byte offset `1 + idx * 8` stays within `raw`.
             unsafe {
                 std::ptr::write_unaligned(base_ptr.cast::<f64>().add(idx), val);
             }
         }
 
+        // SAFETY: `base_ptr` covers `max_elems` `f64` elements (`total_4d` and `300 * 260`), matching all test view shapes/strides below.
         unsafe {
             // 0D unaligned
             let v0 = ArrayViewD::from_shape_ptr(IxDyn(&[]), base_ptr.cast::<f64>());

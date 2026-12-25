@@ -261,3 +261,25 @@ def test_pr_diff_rejects_bare_safety_clippy_allow() -> None:
         )
         is None
     )
+
+
+def test_unapproved_detach_tightened_to_lib_rs_and_local_paths_covers_docs_root(
+    tmp_path: pathlib.Path,
+) -> None:
+    assert guardrails.APPROVED_DETACH_FILES == {"lib.rs"}
+    py_src = tmp_path / "rust" / "fullpos-py" / "src"
+    py_src.mkdir(parents=True)
+    (py_src / "lib.rs").write_text("py.detach(|| {});\n", encoding="utf-8")
+    (py_src / "frame.rs").write_text("py.detach(|| {});\n", encoding="utf-8")
+    detach_errs = guardrails.scan_unapproved_detach(tmp_path)
+    assert len(detach_errs) == 1 and "frame.rs:1" in detach_errs[0]
+
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    leaked_docs = "/" + "Users/demo/project"
+    leaked_root = "/" + "Volumes/DemoDrive/repo"
+    (docs_dir / "note.md").write_text(f"see {leaked_docs}\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(f"at {leaked_root}\n", encoding="utf-8")
+    path_errs = guardrails.scan_local_paths(tmp_path)
+    assert any("docs/note.md:1" in e for e in path_errs)
+    assert any("README.md:1" in e for e in path_errs)

@@ -372,9 +372,9 @@ pub enum ProjectionSpec {
 pub struct ProjectedGridGeometry {
     pub ny: usize,
     pub nx: usize,
-    /// Geographic latitude [deg] in `[-90, 90]`, row-major `(ny, nx)`.
+    /// Geographic latitude \[deg\] in `[-90, 90]`, row-major `(ny, nx)`.
     pub lats_deg: Vec<f64>,
-    /// Geographic longitude [deg] in `[0, 360)`, row-major `(ny, nx)`.
+    /// Geographic longitude \[deg\] in `[0, 360)`, row-major `(ny, nx)`.
     pub lons_deg: Vec<f64>,
     /// Local rotation cosine (`cos(alpha)`) mapping geographic `(u, v)` to grid `(u_grid, v_grid)`.
     pub cos_alpha: Vec<f64>,
@@ -626,7 +626,7 @@ fn matvec3_t(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
 }
 
 impl ProjectionSpec {
-    /// Default Earth radius matching OpenIFS `YOMCST::RA` [m].
+    /// Default Earth radius matching OpenIFS `YOMCST::RA` \[m\].
     pub const DEFAULT_EARTH_RADIUS: f64 = RA;
 
     fn prepare(&self) -> Result<PreparedProjection> {

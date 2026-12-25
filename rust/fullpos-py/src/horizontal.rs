@@ -1448,26 +1448,40 @@ fn extract_horizontal_surface_bundle(
     Option<RustHorizontalSurfaceConstants>,
 )> {
     let tc = crate::constants::extract_constants(py, constants)?;
-    let sc = crate::physics::extract_surface_constants(py, surface_constants)?;
-    let mc = crate::physics::extract_moist_constants(py, moist_constants)?;
-    let hsc = if sc.is_some() || mc.is_some() {
-        let s = sc.unwrap_or_default();
-        let m = mc.unwrap_or_default();
-        let h = RustHorizontalSurfaceConstants {
-            von_karman: s.kappa,
-            louis_b: s.louis_b,
-            louis_c: s.louis_c,
-            louis_d: s.louis_d,
-            es_triple_point: m.es_triple_point,
-            r3les: m.r3les,
-            r4les: m.r4les,
-            r3ies: m.r3ies,
-            r4ies: m.r4ies,
-            rtice_offset: m.rtice_offset,
-        };
-        h.validate().map_err(error_to_py)?;
-        (!h.is_default()).then_some(h)
-    } else {
+    #[cfg(feature = "physics")]
+    let hsc = {
+        let sc = crate::physics::extract_surface_constants(py, surface_constants)?;
+        let mc = crate::physics::extract_moist_constants(py, moist_constants)?;
+        if sc.is_some() || mc.is_some() {
+            let s = sc.unwrap_or_default();
+            let m = mc.unwrap_or_default();
+            let h = RustHorizontalSurfaceConstants {
+                von_karman: s.kappa,
+                louis_b: s.louis_b,
+                louis_c: s.louis_c,
+                louis_d: s.louis_d,
+                es_triple_point: m.es_triple_point,
+                r3les: m.r3les,
+                r4les: m.r4les,
+                r3ies: m.r3ies,
+                r4ies: m.r4ies,
+                rtice_offset: m.rtice_offset,
+            };
+            h.validate().map_err(error_to_py)?;
+            (!h.is_default()).then_some(h)
+        } else {
+            None
+        }
+    };
+    #[cfg(not(feature = "physics"))]
+    let hsc = {
+        let has_sc = surface_constants.is_some_and(|obj| !obj.is_none());
+        let has_mc = moist_constants.is_some_and(|obj| !obj.is_none());
+        if has_sc || has_mc {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "surface_constants and moist_constants require the 'physics' feature",
+            ));
+        }
         None
     };
     Ok((tc, hsc))

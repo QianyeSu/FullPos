@@ -64,6 +64,7 @@ DOCS_ONLY_GLOBS: tuple[str, ...] = (
 GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "Cargo.toml",
     "Cargo.lock",
+    "clippy.toml",
     "pyproject.toml",
     ".cargo/*",
     ".cargo/**",

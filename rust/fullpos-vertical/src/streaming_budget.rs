@@ -96,7 +96,7 @@ pub struct BudgetConfig {
     pub divide_by_g: bool,
     /// Skip non-finite layer samples instead of propagating `NaN` (`false` by default).
     pub skipna: bool,
-    /// Optional reference temperature `T_0` [K] subtracted from `T` in sensible enthalpy
+    /// Optional reference temperature `T_0` \[K\] subtracted from `T` in sensible enthalpy
     /// according to [`BudgetFormulation`] (`None` -> `0.0 K`).
     pub enthalpy_reference_temp: Option<f64>,
     /// Input element size in bytes (`4` for `f32`, `8` for `f64`) for pre-flight estimation.

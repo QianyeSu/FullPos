@@ -259,10 +259,8 @@ fn frame_indices_2d<'py>(
     let ny_u = parse_pos_usize(ny, "ny")?;
     let nx_u = parse_pos_usize(nx, "nx")?;
     let f = parse_pos_usize(frame, "frame")?;
-    #[allow(clippy::disallowed_methods)] // Serial frame index generator (no Rayon).
-    let (flat, rows, cols) = py
-        .detach(|| rs_frame_indices_2d(ny_u, nx_u, f))
-        .map_err(error_to_py)?;
+    let (flat, rows, cols) =
+        crate::detach_serial(py, || rs_frame_indices_2d(ny_u, nx_u, f)).map_err(error_to_py)?;
     pack_frame_indices(py, flat, rows, cols, "row", "col")
 }
 
@@ -276,10 +274,8 @@ fn frame_indices_reduced<'py>(
 ) -> PyResult<FrameIndicesTuple<'py>> {
     let f = parse_pos_usize(frame, "frame")?;
     let pl_vec = parse_pl(py, pl)?;
-    #[allow(clippy::disallowed_methods)] // Serial reduced-grid frame index generator (no Rayon).
-    let (flat, rings, cols) = py
-        .detach(|| rs_frame_indices_reduced(&pl_vec, f))
-        .map_err(error_to_py)?;
+    let (flat, rings, cols) =
+        crate::detach_serial(py, || rs_frame_indices_reduced(&pl_vec, f)).map_err(error_to_py)?;
     pack_frame_indices(py, flat, rings, cols, "ring", "lon")
 }
 

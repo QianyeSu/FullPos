@@ -1698,7 +1698,7 @@ impl StreamingColumnCumsumState {
         self
     }
 
-    /// Estimate pre-flight memory footprint [bytes] for a chunk of `chunk_levels`.
+    /// Estimate pre-flight memory footprint \[bytes\] for a chunk of `chunk_levels`.
     pub fn estimate_memory_bytes_typed(
         &self,
         chunk_levels: usize,

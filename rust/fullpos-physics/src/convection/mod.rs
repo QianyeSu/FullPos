@@ -126,151 +126,151 @@ define_convection_constants!(
     floats: [
         /// `ENTRORG` [m-1] (`1.75e-3`).
         entrorg: 1.75e-3,
-        /// `ENTR_RH` [1] (`1.0`).
+        /// `ENTR_RH` \[1\] (`1.0`).
         entr_rh: 1.0,
-        /// `ENTSHALP` [1] (`2.0`).
+        /// `ENTSHALP` \[1\] (`2.0`).
         entshalp: 2.0,
         /// `DETRPEN` [m-1] (`0.75e-4`).
         detrpen: 0.75e-4,
-        /// `ENTSTPC1` [1] (`0.8`).
+        /// `ENTSTPC1` \[1\] (`0.8`).
         entstpc1: 0.8,
         /// `ENTSTPC2` [m-1] (`2.0e-4`).
         entstpc2: 2.0e-4,
-        /// `ENTSTPC3` [1] (`3.0`).
+        /// `ENTSTPC3` \[1\] (`3.0`).
         entstpc3: 3.0,
         /// `ENTRDD` [m-1] (`3.0e-4`).
         entrdd: 3.0e-4,
-        /// `RMFDEPS` [1] (`0.30`).
+        /// `RMFDEPS` \[1\] (`0.30`).
         rmfdeps: 0.30,
-        /// CY50R1 `RMFDEPSS` [1] (`0.30`): fractional shallow downdraft mass flux at LFS.
+        /// CY50R1 `RMFDEPSS` \[1\] (`0.30`): fractional shallow downdraft mass flux at LFS.
         rmfdepss: 0.30,
-        /// `CUDLFSN` LFS precipitation flux threshold factor [1] (`10.0`).
+        /// `CUDLFSN` LFS precipitation flux threshold factor \[1\] (`10.0`).
         dd_precip_flux_factor: 10.0,
-        /// `CUDLFSN` cloud/wet-bulb environmental mixing fraction [1] (`0.5`).
+        /// `CUDLFSN` cloud/wet-bulb environmental mixing fraction \[1\] (`0.5`).
         dd_lfs_mix_frac: 0.5,
-        /// `CUDDRAFN` maximum fractional downdraft entrainment per level [1] (`0.3`).
+        /// `CUDDRAFN` maximum fractional downdraft entrainment per level \[1\] (`0.3`).
         dd_max_entr_frac: 0.3,
-        /// `CUDDRAFN` maximum downdraft mass flux relative to updraft [1] (`0.75`).
+        /// `CUDDRAFN` maximum downdraft mass flux relative to updraft \[1\] (`0.75`).
         dd_max_mf_up_frac: 0.75,
-        /// `CUDDRAFN` minimum downdraft temperature clamp [K] (`100.0`).
+        /// `CUDDRAFN` minimum downdraft temperature clamp \[K\] (`100.0`).
         dd_t_min_k: 100.0,
-        /// `CUDDRAFN` maximum downdraft temperature clamp [K] (`400.0`).
+        /// `CUDDRAFN` maximum downdraft temperature clamp \[K\] (`400.0`).
         dd_t_max_k: 400.0,
-        /// `CUPDRA` deep-convection organized entrainment scaling factor [1] (`0.4`).
+        /// `CUPDRA` deep-convection organized entrainment scaling factor \[1\] (`0.4`).
         cupdra_entr_org_factor: 0.4,
         /// `CUPDRA` shallow-convection cloud liquid cap [kg kg-1] (`5.0e-3`).
         cupdra_cldmax: 5.0e-3,
-        /// `CUPDRA` deep-convection liquid retention fraction [1] (`0.5`).
+        /// `CUPDRA` deep-convection liquid retention fraction \[1\] (`0.5`).
         cupdra_precip_frac: 0.5,
-        /// `CUPDRA` buoyancy acceleration weight `ZAW` [1] (`1.0`).
+        /// `CUPDRA` buoyancy acceleration weight `ZAW` \[1\] (`1.0`).
         cupdra_buo_weight: 1.0,
-        /// `CUPDRA` vertical velocity drag weight `ZBW` [1] (`1.0`).
+        /// `CUPDRA` vertical velocity drag weight `ZBW` \[1\] (`1.0`).
         cupdra_drag_weight: 1.0,
         /// `RPRCON` [m-1] (`1.4e-3`).
         rprcon: 1.4e-3,
         /// `RMFCMIN` [kg m-2 s-1] (`1.0e-8`).
         rmfcmin: 1.0e-8,
-        /// `RMFCFL` [1] (`3.0`).
+        /// `RMFCFL` \[1\] (`3.0`).
         rmfcfl: 3.0,
         /// `RMFLIA` [kg m-2 s-1] (`2.0`).
         rmflia: 2.0,
-        /// `RDEPTHS` [Pa] (`2.0e4`).
+        /// `RDEPTHS` \[Pa\] (`2.0e4`).
         rdepths: 2.0e4,
-        /// `RCUCOV` [1] (`0.05`).
+        /// `RCUCOV` \[1\] (`0.05`).
         rcucov: 0.05,
         /// `RCPECONS` [s m-1] (`5.44e-4 / RG`).
         rcpecons: 5.44e-4 / RG,
-        /// `RCVRFACTOR` [1] (`5.09e-3`).
+        /// `RCVRFACTOR` \[1\] (`5.09e-3`).
         rcvrfactor: 5.09e-3,
-        /// `RTAUMEL` [s] (`11880.0`).
+        /// `RTAUMEL` \[s\] (`11880.0`).
         rtaumel: 5.0 * 3.6e3 * 0.66,
-        /// `RHEBC` [1] (`0.92`).
+        /// `RHEBC` \[1\] (`0.92`).
         rhebc: 0.92,
-        /// `RTAUA` [1] (`1.0`).
+        /// `RTAUA` \[1\] (`1.0`).
         rtaua: 1.0,
-        /// `RTAULIM` [1] (`1.2`).
+        /// `RTAULIM` \[1\] (`1.2`).
         rtaulim: 1.2,
-        /// `RTAUFAC` [1] (`30.0`).
+        /// `RTAUFAC` \[1\] (`30.0`).
         rtaufac: 30.0,
-        /// `RXMIN` [1] (`4.0`).
+        /// `RXMIN` \[1\] (`4.0`).
         rxmin: 4.0,
-        /// `RMINCAPE` [1] (`0.05`).
+        /// `RMINCAPE` \[1\] (`0.05`).
         rmincape: 0.05,
         /// `RMINCIN` [J kg-1] (`-1000.0`).
         rmincin: -1000.0,
-        /// `RCAPDCYCL` [1] (`2.0`).
+        /// `RCAPDCYCL` \[1\] (`2.0`).
         rcapdcycl: 2.0,
-        /// `RCAPQADV` [1] (`0.8`).
+        /// `RCAPQADV` \[1\] (`0.8`).
         rcapqadv: 0.8,
-        /// `RBASE0` [m] (`25_000.0`).
+        /// `RBASE0` \[m\] (`25_000.0`).
         rbase0: 25_000.0,
         /// `RLMIN` [kg kg-1] (`1.0e-8`).
         rlmin: 1.0e-8,
-        /// `RPLRG` [1] (`1.0`).
+        /// `RPLRG` \[1\] (`1.0`).
         rplrg: 1.0,
-        /// `RPLDARE` [1] (`1.0`).
+        /// `RPLDARE` \[1\] (`1.0`).
         rpldare: 1.0,
-        /// `CUANCAPE2` `p_low` [Pa] (`8_000.0`).
+        /// `CUANCAPE2` `p_low` \[Pa\] (`8_000.0`).
         cuancape_p_low_pa: 8_000.0,
-        /// `CUANCAPE2` `ml50` [Pa] (`5_000.0`).
+        /// `CUANCAPE2` `ml50` \[Pa\] (`5_000.0`).
         cuancape_ml50_pa: 5_000.0,
-        /// `CUANCAPE2` `ml100` [Pa] (`10_000.0`).
+        /// `CUANCAPE2` `ml100` \[Pa\] (`10_000.0`).
         cuancape_ml100_pa: 10_000.0,
-        /// `CUANCAPE2` `max_dp_pa` [Pa] (`35_000.0`).
+        /// `CUANCAPE2` `max_dp_pa` \[Pa\] (`35_000.0`).
         cuancape_max_dp_pa: 35_000.0,
-        /// `CUANCAPE2` Bolton (1980) LCL temperature empirical constant `c0` [K] (`0.212`).
+        /// `CUANCAPE2` Bolton (1980) LCL temperature empirical constant `c0` \[K\] (`0.212`).
         bolton_lcl_c0: 0.212,
-        /// `CUANCAPE2` Bolton (1980) LCL dewpoint linear coefficient `c1` [1] (`1.571e-3`).
+        /// `CUANCAPE2` Bolton (1980) LCL dewpoint linear coefficient `c1` \[1\] (`1.571e-3`).
         bolton_lcl_c1: 1.571e-3,
-        /// `CUANCAPE2` Bolton (1980) LCL temperature linear coefficient `c2` [1] (`4.36e-4`).
+        /// `CUANCAPE2` Bolton (1980) LCL temperature linear coefficient `c2` \[1\] (`4.36e-4`).
         bolton_lcl_c2: 4.36e-4,
-        /// `CUANCAPE2` minimum LCL temperature clamp [K] (`160.0`).
+        /// `CUANCAPE2` minimum LCL temperature clamp \[K\] (`160.0`).
         lcl_t_min_k: 160.0,
         /// `CUANCAPE2` minimum mixed-layer specific humidity floor in LCL calculation [kg kg-1] (`1.0e-4`).
         cape_q_mix_min: 1.0e-4,
         /// `CUANCAPE2` minimum saturation specific humidity floor [kg kg-1] (`1.0e-8`).
         cape_q_sat_min: 1.0e-8,
-        /// `CUANCAPE2` pressure thickness above surface for lowest-layer parcel mixing [Pa] (`6_000.0`).
+        /// `CUANCAPE2` pressure thickness above surface for lowest-layer parcel mixing \[Pa\] (`6_000.0`).
         cape_ml_scan_dp_pa: 6_000.0,
-        /// `CUANCAPE2` maximum pressure depth for lowest-layer parcel averaging [Pa] (`3_000.0`).
+        /// `CUANCAPE2` maximum pressure depth for lowest-layer parcel averaging \[Pa\] (`3_000.0`).
         cape_ml_depth_pa: 3_000.0,
         /// `CUANCAPE2` CAPE threshold above which negative buoyancy stops accumulating CIN [J kg-1] (`20.0`).
         cape_cin_cutoff_j_kg: 20.0,
         /// `CUBASEN` minimum surface friction velocity floor [m s-1] (`0.1`).
         cubasen_ustar_min_m_s: 0.1,
-        /// `CUBASEN` / `VDFHGHTN` convective velocity-scale and surface-excess buoyancy coefficient [1] (`1.5`).
+        /// `CUBASEN` / `VDFHGHTN` convective velocity-scale and surface-excess buoyancy coefficient \[1\] (`1.5`).
         cubasen_buoy_scale: 1.5,
-        /// `CUBASEN` / `VDFHGHTN` convective velocity scale multiplier [1] (`1.2`).
+        /// `CUBASEN` / `VDFHGHTN` convective velocity scale multiplier \[1\] (`1.2`).
         cubasen_wstar_scale: 1.2,
         /// `CUBASEN` surface parcel initial vertical kinetic energy offset [m2 s-2] (`0.1`).
         cubasen_wu2h_offset: 0.1,
-        /// `CUBASEN` surface-layer parcel temperature excess upper cap [K] (`1.0`).
+        /// `CUBASEN` surface-layer parcel temperature excess upper cap \[K\] (`1.0`).
         cubasen_sfc_dt_max_k: 1.0,
         /// `CUBASEN` surface-layer parcel moisture excess upper cap [kg kg-1] (`5.0e-4`).
         cubasen_sfc_dq_max: 5.0e-4,
-        /// `CUBASEN` TDKMF plume parcel temperature excess upper cap [K] (`3.0`).
+        /// `CUBASEN` TDKMF plume parcel temperature excess upper cap \[K\] (`3.0`).
         cubasen_plume_dt_max_k: 3.0,
         /// `CUBASEN` TDKMF plume parcel moisture excess upper cap [kg kg-1] (`2.0e-3`).
         cubasen_plume_dq_max: 2.0e-3,
-        /// `CUBASEN` land sub-cloud relative humidity threshold for advection boost [1] (`0.9`).
+        /// `CUBASEN` land sub-cloud relative humidity threshold for advection boost \[1\] (`0.9`).
         cubasen_land_rh_trigger: 0.9,
-        /// `CUBASEN` land moisture-advection timescale multiplier [s] (`600.0`).
+        /// `CUBASEN` land moisture-advection timescale multiplier \[s\] (`600.0`).
         cubasen_land_qa_boost: 600.0,
         /// `CUBASEN` land moisture-advection excess cap [kg kg-1] (`3.0e-4`).
         cubasen_land_dq_floor: 3.0e-4,
-        /// `CUBASEN` pressure thickness above surface for elevated mixed-layer parcel trigger [Pa] (`6_000.0`).
+        /// `CUBASEN` pressure thickness above surface for elevated mixed-layer parcel trigger \[Pa\] (`6_000.0`).
         cubasen_ml_scan_dp_pa: 6_000.0,
-        /// `CUBASEN` maximum pressure depth for elevated mixed-layer parcel averaging [Pa] (`5_000.0`).
+        /// `CUBASEN` maximum pressure depth for elevated mixed-layer parcel averaging \[Pa\] (`5_000.0`).
         cubasen_ml_depth_pa: 5_000.0,
-        /// `CUBASEN` maximum `e_s / p` ratio before saturation specific humidity clamping [1] (`0.5`).
+        /// `CUBASEN` maximum `e_s / p` ratio before saturation specific humidity clamping \[1\] (`0.5`).
         cubasen_qmax: 0.5,
-        /// `VDFHGHTN` parcel temperature excess [K] (`0.2`).
+        /// `VDFHGHTN` parcel temperature excess \[K\] (`0.2`).
         vdf_parcel_excess_k: 0.2,
         /// `VDFHGHTN` parcel moisture excess [kg kg-1] (`1.0e-4`).
         vdf_parcel_q_excess: 1.0e-4,
         /// `VDFHGHTN` layer Richardson cap (`50.0`).
         vdf_ri_cap: 50.0,
-        /// `VDFHGHTN` Sc EIS threshold `REISTHSC` [K] (`5.0`).
+        /// `VDFHGHTN` Sc EIS threshold `REISTHSC` \[K\] (`5.0`).
         vdf_eis_sc_threshold_k: 5.0,
         /// `VDFHGHTN` shear floor `REPDU2` [m2 s-2] (`0.01`).
         vdf_repdu2: 0.01,
@@ -284,17 +284,17 @@ define_convection_constants!(
         /// where `(1 - z / z_i)**2` was erroneously used aloft while `sqrt` was used at the
         /// lowest model level.
         edmf_dry_mflx_exp: 0.5,
-        /// `CULIGHT` min total cloud depth [km] (`4.0`).
+        /// `CULIGHT` min total cloud depth \[km\] (`4.0`).
         ligh_cdepth_min: 4.0,
-        /// `CULIGHT` min cold cloud depth [km] (`1.0`).
+        /// `CULIGHT` min cold cloud depth \[km\] (`1.0`).
         ligh_cold_depth_min: 1.0,
         /// `CULIGHT` min CAPE [J kg-1] (`175.0`).
         ligh_cape_min: 175.0,
-        /// `CULIGHT` min cloud base height [km] (`0.1`).
+        /// `CULIGHT` min cloud base height \[km\] (`0.1`).
         ligh_cbase_min_km: 0.1,
-        /// `CULIGHT` max cloud base height [km] (`4.0`).
+        /// `CULIGHT` max cloud base height \[km\] (`4.0`).
         ligh_cbase_max_km: 4.0,
-        /// `CULIGHT` max effective cloud base cap `ZHBMAX` [km] (`1.8`).
+        /// `CULIGHT` max effective cloud base cap `ZHBMAX` \[km\] (`1.8`).
         ligh_zhbmax_km: 1.8,
         /// `CULIGHT` min precip flux [kg m-2 s-1] (`1.0e-10`).
         ligh_precmx_min: 1.0e-10,
@@ -310,11 +310,11 @@ define_convection_constants!(
         ligh_graup_fall_ms: 3.0,
         /// `CULIGHT` snow fall speed [m s-1] (`0.5`).
         ligh_snow_fall_ms: 0.5,
-        /// `CULIGHT` Lopez (2016) area reference scale [km] (`30.0`).
+        /// `CULIGHT` Lopez (2016) area reference scale \[km\] (`30.0`).
         ligh_area_ref_scale: 30.0,
         /// `CULIGHT` Lopez (2016) area exponent (`0.15`).
         ligh_area_exp: 0.15,
-        /// `CULINOX` flash energy [J] (`6.7e8`).
+        /// `CULINOX` flash energy \[J\] (`6.7e8`).
         ligh_flash_energy_j: 6.7e8,
         /// `CULINOX` NO molecules per Joule (`1.0e17`).
         ligh_no_per_j: 1.0e17,
@@ -328,29 +328,29 @@ define_convection_constants!(
         ligh_grewe_coeff: 1.54e-5,
         /// `CULIGHT` Grewe (2001) flash-rate exponent (`4.9`).
         ligh_grewe_exp: 4.9,
-        /// `CULIGHT` Allen & Pickering (2002) reference 2.0 x 2.5 deg area at 30 deg lat [km2].
+        /// `CULIGHT` Allen & Pickering (2002) reference 2.0 x 2.5 deg area at 30 deg lat \[km2\].
         ligh_ap_area_ref_km2: (20015.1_f64 / 90.0_f64) * (17333.6_f64 / 72.0_f64),
         /// `CULIGHT` Allen & Pickering (2002) minimum convective precip threshold [mm day-1] (`7.0`).
         ligh_ap_precip_min_mm_day: 7.0,
         /// `CULIGHT` Allen & Pickering (2002) convective precip cap [mm day-1] (`90.0`).
         ligh_ap_precip_cap_mm_day: 90.0,
-        /// `CULIGHT` Allen & Pickering (2002) minimum cold cloud depth [km] (`5.5`).
+        /// `CULIGHT` Allen & Pickering (2002) minimum cold cloud depth \[km\] (`5.5`).
         ligh_ap_cold_depth_min_km: 5.5,
-        /// `CULIGHT` Allen & Pickering (2002) upper cold cloud depth threshold for CG fraction [km] (`14.0`).
+        /// `CULIGHT` Allen & Pickering (2002) upper cold cloud depth threshold for CG fraction \[km\] (`14.0`).
         ligh_ap_cold_depth_cg_thresh_km: 14.0,
         /// `CULIGHT` Allen & Pickering (2002) minimum CG fraction (`0.02`).
         ligh_ap_cg_min_frac: 0.02,
         /// Bergeron-Findeisen threshold offset below `T_ref` (`suphec.F90:245`: `RTT - 5.0`).
         rtbercu_offset: 5.0,
-        /// `CULIGHT` Lopez (2005) mode 1 minimum warm-cloud depth `(pctoph - pcdepth)` threshold [km] (`0.5`).
+        /// `CULIGHT` Lopez (2005) mode 1 minimum warm-cloud depth `(pctoph - pcdepth)` threshold \[km\] (`0.5`).
         ligh_lopez1_warm_depth_min_km: 0.5,
         /// `CULIGHT` Lopez (2005) mode 1 land lightning scaling coefficient (`3.1e-1`).
         ligh_lopez1_land_coeff: 3.1e-1,
         /// `CULIGHT` Lopez (2005) mode 1 ocean lightning scaling coefficient (`1.3e-2`).
         ligh_lopez1_sea_coeff: 1.3e-2,
-        /// `CULIGHT` Lopez (2005) mode 2 minimum warm-cloud depth threshold [km] (`0.7`).
+        /// `CULIGHT` Lopez (2005) mode 2 minimum warm-cloud depth threshold \[km\] (`0.7`).
         ligh_lopez2_warm_depth_min_km: 0.7,
-        /// `CULIGHT` Lopez (2005) mode 2 minimum cloud-top height threshold [km] (`5.0`).
+        /// `CULIGHT` Lopez (2005) mode 2 minimum cloud-top height threshold \[km\] (`5.0`).
         ligh_lopez2_cdepth_min_km: 5.0,
         /// `CULIGHT` Lopez (2005) mode 2 minimum updraft velocity threshold [m s-1] (`0.05`).
         ligh_lopez2_w_min_ms: 0.05,
@@ -358,9 +358,9 @@ define_convection_constants!(
         ligh_lopez2_land_coeff: 6.5e-1,
         /// `CULIGHT` Lopez (2005) mode 2 ocean lightning scaling coefficient (`8.0e-2`).
         ligh_lopez2_sea_coeff: 8.0e-2,
-        /// `CULIGHT` Lopez (2005) mode 3 minimum warm-cloud depth threshold [km] (`0.7`).
+        /// `CULIGHT` Lopez (2005) mode 3 minimum warm-cloud depth threshold \[km\] (`0.7`).
         ligh_lopez3_warm_depth_min_km: 0.7,
-        /// `CULIGHT` Lopez (2005) mode 3 minimum cloud-top height threshold [km] (`5.0`).
+        /// `CULIGHT` Lopez (2005) mode 3 minimum cloud-top height threshold \[km\] (`5.0`).
         ligh_lopez3_cdepth_min_km: 5.0,
         /// `CULIGHT` Lopez (2005) mode 3 minimum updraft velocity threshold [m s-1] (`0.05`).
         ligh_lopez3_w_min_ms: 0.05,
@@ -368,7 +368,7 @@ define_convection_constants!(
         ligh_lopez3_land_coeff: 4.5e-3,
         /// `CULIGHT` Lopez (2005) mode 3 ocean lightning scaling coefficient (`6.6e-4`).
         ligh_lopez3_sea_coeff: 6.6e-4,
-        /// `CULIGHT` Meijer et al. (2001) mode 4 minimum cloud-top height threshold [km] (`5.0`).
+        /// `CULIGHT` Meijer et al. (2001) mode 4 minimum cloud-top height threshold \[km\] (`5.0`).
         ligh_meijer_cdepth_min_km: 5.0,
         /// `CULIGHT` Meijer et al. (2001) mode 4 convective-precipitation flash scaling (`5.0 * 4.0e6`).
         ligh_meijer_flash_scale: 5.0 * 4.0e6,
@@ -382,9 +382,9 @@ define_convection_constants!(
         ligh_pr93_sea_coeff: 6.4e-4,
         /// `CULIGHT` Price & Rind (1993) mode 5 ocean cloud-top height exponent (`1.73`).
         ligh_pr93_sea_exp: 1.73,
-        /// `CULIGHT` non-AP Price & Rind (1994) lower cold-cloud depth threshold [km] (`5.5`).
+        /// `CULIGHT` non-AP Price & Rind (1994) lower cold-cloud depth threshold \[km\] (`5.5`).
         ligh_pr94_cold_depth_min_km: 5.5,
-        /// `CULIGHT` non-AP Price & Rind (1994) upper cold-cloud depth threshold [km] (`14.0`).
+        /// `CULIGHT` non-AP Price & Rind (1994) upper cold-cloud depth threshold \[km\] (`14.0`).
         ligh_pr94_cold_depth_max_km: 14.0,
     ],
     arrays5: [
@@ -620,11 +620,11 @@ impl ConvectionConstants {
 pub struct ResolvedConvectionConstants {
     /// Underlying validated scalar and switch constants.
     pub c: ConvectionConstants,
-    /// Convective mixed-phase ice offset `RTWAT - RTICECU` [K] (`38.0` if `lmfglac`, else `23.0`).
+    /// Convective mixed-phase ice offset `RTWAT - RTICECU` \[K\] (`38.0` if `lmfglac`, else `23.0`).
     pub rticecu_offset: f64,
     /// Reciprocal `1.0 / rticecu_offset` [K-1].
     pub inv_rticecu_span: f64,
-    /// Bergeron-Findeisen offset `RTWAT - RTBERCU` [K] (`5.0`).
+    /// Bergeron-Findeisen offset `RTWAT - RTBERCU` \[K\] (`5.0`).
     pub rtbercu_offset: f64,
 }
 
@@ -775,7 +775,7 @@ fn njkt_from_pressure_fn(nlev: usize, mut get_p: impl FnMut(usize) -> f64) -> Nj
     out
 }
 
-/// Compute 0-based `NjktLevels` from a top-down reference pressure profile `p_ref` [Pa]
+/// Compute 0-based `NjktLevels` from a top-down reference pressure profile `p_ref` \[Pa\]
 /// following OpenIFS CY49R1 `sucumf.F90:279-293`.
 pub fn compute_njkt_from_pressure(p_ref: &[f64]) -> NjktLevels {
     njkt_from_pressure_fn(p_ref.len(), |k| p_ref[k])
@@ -868,17 +868,17 @@ pub(crate) fn verify_nlev_min(caller: &str, nlev: usize, min_nlev: usize) -> Res
 /// Batch output for OpenIFS CY49R1 `CUININ` half-level convective initialization.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ConvectiveEnvInitBatch<T> {
-    /// Environmental temperature on half levels `PTENH` [K], shape `(nlev, ncol)`.
+    /// Environmental temperature on half levels `PTENH` \[K\], shape `(nlev, ncol)`.
     pub t_enh: Vec<T>,
     /// Environmental specific humidity on half levels `PQENH` [kg kg-1], shape `(nlev, ncol)`.
     pub q_enh: Vec<T>,
     /// Environmental saturation specific humidity on half levels `PQSENH` [kg kg-1], shape `(nlev, ncol)`.
     pub q_senh: Vec<T>,
-    /// Initialized updraft temperature `PTU` [K], shape `(nlev, ncol)`.
+    /// Initialized updraft temperature `PTU` \[K\], shape `(nlev, ncol)`.
     pub t_u: Vec<T>,
     /// Initialized updraft specific humidity `PQU` [kg kg-1], shape `(nlev, ncol)`.
     pub q_u: Vec<T>,
-    /// Initialized downdraft temperature `PTD` [K], shape `(nlev, ncol)`.
+    /// Initialized downdraft temperature `PTD` \[K\], shape `(nlev, ncol)`.
     pub t_d: Vec<T>,
     /// Initialized downdraft specific humidity `PQD` [kg kg-1], shape `(nlev, ncol)`.
     pub q_d: Vec<T>,

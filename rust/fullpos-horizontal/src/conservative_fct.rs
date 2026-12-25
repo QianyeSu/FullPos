@@ -6,7 +6,7 @@
 //!   integral conservation in `f64`).
 //! - **FCT** (Flux-Corrected Transport, Zalesak 1979): conservative antidiffusive flux
 //!   limiting between monotone 1st-order `f_lo` ([`ConservativePlan`]) and 2nd-order `f_hi`
-//!   ([`Conservative2ndPlan`]) with balanced positive/negative antidiffusive scaling so
+//!   (`Conservative2ndPlan`) with balanced positive/negative antidiffusive scaling so
 //!   `sum(w_j * delta_j^lim) == 0` identically (`< 1e-14`), preserving strict local/global
 //!   bounds, zero new extrema, exact mass conservation, and `O(h^2)` convergence on smooth
 //!   fields.
@@ -14,7 +14,7 @@
 //! # Performance & Safety
 //! - Native `f32`/`f64`, Rayon-parallel, zero `unsafe`, `ZeroAllocFloat` (`alloc_zeroed`/`calloc`)
 //!   outputs, `nfields == 0` empty-batch clean.
-//! - Reuses cached [`ConservativePlan`] and [`Conservative2ndPlan`] footprints directly without
+//! - Reuses cached [`ConservativePlan`] and `Conservative2ndPlan` footprints directly without
 //!   materializing full 2D CSR matrices on `SeparableRings` or `HealpixQuadtree` paths.
 
 use std::sync::atomic::{AtomicBool, Ordering};

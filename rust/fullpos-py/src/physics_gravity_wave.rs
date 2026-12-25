@@ -314,7 +314,12 @@ fn apply_gwd_kwargs(
 }
 
 /// Immutable, validated OpenIFS CY49R1 SSO (`YOEGWD`) and spectral (`YOEGWWMS`) GWD constants.
-#[pyclass(name = "GravityWaveConstants", frozen, module = "fullpos._fullpos_rs")]
+#[pyclass(
+    name = "GravityWaveConstants",
+    frozen,
+    eq,
+    module = "fullpos._fullpos_rs"
+)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PyGravityWaveConstants {
     pub(crate) inner: RustGravityWaveConstants,
@@ -383,19 +388,6 @@ macro_rules! impl_gwd_constants {
                     parts.push(format!("{ks}={vs}"));
                 }
                 Ok(format!("GravityWaveConstants({})", parts.join(", ")))
-            }
-
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-                let py = other.py();
-                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                    Ok((self.inner == rhs.inner)
-                        .into_pyobject(py)?
-                        .to_owned()
-                        .into_any()
-                        .unbind())
-                } else {
-                    Ok(py.NotImplemented())
-                }
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {

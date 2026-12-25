@@ -137,13 +137,13 @@ pub struct LightningBatch<T> {
     pub flash_total: Vec<T>,
     /// Cloud-to-ground lightning flash density `PLIGH_CTG` [flashes km-2 day-1].
     pub flash_ctg: Vec<T>,
-    /// Convective cloud depth `PCTOPH` [km] (`-99.0` when inactive).
+    /// Convective cloud depth `PCTOPH` \[km\] (`-99.0` when inactive).
     pub ctop_height_km: Vec<T>,
     /// Maximum convective precipitation flux between cloud base and top `PPRECMX` [kg m-2 s-1].
     pub precip_max: Vec<T>,
     /// Total convective cloud ice path `PICE` [kg m-2] (populated for modes `1..=3`).
     pub cloud_ice_kg_m2: Vec<T>,
-    /// Cold cloud depth above freezing level `PCDEPTH` [km].
+    /// Cold cloud depth above freezing level `PCDEPTH` \[km\].
     pub cold_depth_km: Vec<T>,
     /// Mean convective updraft vertical velocity `PWMFU` [m s-1] (`-99.0` when inactive).
     pub mean_updraft_w: Vec<T>,
@@ -173,14 +173,14 @@ pub struct LightningAndNoxBatch<T> {
 // Internal physics helpers
 // ---------------------------------------------------------------------------
 
-/// Compute Gaussian grid-cell area [km2] from OpenIFS Gaussian weight `pgaw`:
+/// Compute Gaussian grid-cell area \[km2\] from OpenIFS Gaussian weight `pgaw`:
 /// `ZAREA = 1e-6 * 4 * pi * RA^2 * PGAW` (`culight.F90:216`).
 #[inline]
 pub fn cell_area_km2_from_pgaw(pgaw: f64) -> f64 {
     1.0e-6 * 4.0 * RPI * RA * RA * pgaw
 }
 
-/// Convert a slice of OpenIFS Gaussian weights `pgaw` to grid-cell areas [km2].
+/// Convert a slice of OpenIFS Gaussian weights `pgaw` to grid-cell areas \[km2\].
 pub fn cell_area_km2_batch<T: FullposFloat>(pgaw: &[T]) -> Result<Vec<T>> {
     let mut out = Vec::with_capacity(pgaw.len());
     for &w in pgaw {

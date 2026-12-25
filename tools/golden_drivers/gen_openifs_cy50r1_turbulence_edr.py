@@ -287,7 +287,7 @@ def _build_diag_turb_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         + np.array([1.0, -2.0, 3.0, -1.5])[None, :]
     )
     t = _f64(
-        np.repeat((215.0 + 0.0065 * (z_m.max() - z_m))[:, None], ncol, axis=1)
+        np.repeat((215.0 + 0.0065 * (float(np.max(z_m)) - z_m))[:, None], ncol, axis=1)
         + np.array([0.0, -2.0, 3.0, 1.0])[None, :]
     )
     tend_udif = _f64(

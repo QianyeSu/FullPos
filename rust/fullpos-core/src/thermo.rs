@@ -167,7 +167,7 @@ pub fn saturation_vapor_pressure_scaled(
     )
 }
 
-/// ECMWF saturation vapor pressure `e_s(T)` [Pa] (`(RETV + 1) * FOEEWM(T)` / `FOEEWMO(T)`).
+/// ECMWF saturation vapor pressure `e_s(T)` \[Pa\] (`(RETV + 1) * FOEEWM(T)` / `FOEEWMO(T)`).
 ///
 /// - `water_only = false`: mixed water/ice phase (`FOEEWM`, default in OpenIFS `GPRH`).
 /// - `water_only = true`: WMO liquid-water-only (`FOEEWMO`, `LDWMORH = .TRUE.`).
@@ -176,7 +176,7 @@ pub fn saturation_vapor_pressure(temperature: f64, water_only: bool) -> f64 {
     saturation_vapor_pressure_scaled(temperature, RTT, ES_TRIPLE_POINT, water_only)
 }
 
-/// ECMWF saturation vapor pressure `e_s(T)` [Pa] with custom [`ThermodynamicConstants`].
+/// ECMWF saturation vapor pressure `e_s(T)` \[Pa\] with custom [`ThermodynamicConstants`].
 #[inline]
 pub fn saturation_vapor_pressure_with_constants(
     temperature: f64,
@@ -246,7 +246,7 @@ pub fn ln_foew_from_lnt_with_tc(t: f64, ln_t: f64, delta: f64, thermo: &CustomTh
     ln_foew_safe(t_safe, ln_t, delta, thermo)
 }
 
-/// Saturation vapour pressure over liquid water (`delta = 0`) or ice (`delta = 1`) [Pa]
+/// Saturation vapour pressure over liquid water (`delta = 0`) or ice (`delta = 1`) \[Pa\]
 /// (`fcttrm.func.h::FOEW`).
 #[inline]
 pub fn foew(t: f64, delta: f64) -> f64 {

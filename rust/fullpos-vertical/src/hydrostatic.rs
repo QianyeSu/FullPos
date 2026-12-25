@@ -28,7 +28,7 @@ use crate::constants::{
 pub(crate) use crate::pp_chain::should_parallelize;
 use crate::pp_chain::{FloatOutBuf, FloatOutSlice, FloatSlice};
 
-/// Minimum half/full level pressure floor used by legacy PP-chain column wrappers [Pa].
+/// Minimum half/full level pressure floor used by legacy PP-chain column wrappers \[Pa\].
 pub(crate) const PP_PRESSURE_FLOOR: f64 = 0.1;
 
 /// `ln(0.1)` used for level `0` in `PPINIT` (`PRXP(:, 0, 3..=4)`).
@@ -263,15 +263,15 @@ pub struct HalfFullPressures {
     pub ncol: usize,
     /// Number of full model levels (`KFLEV`).
     pub nlev: usize,
-    /// Half-level pressures `PRESH` `(ncol, nlev + 1)` [Pa].
+    /// Half-level pressures `PRESH` `(ncol, nlev + 1)` \[Pa\].
     pub presh: Vec<f64>,
-    /// Full-level pressures `PRESF` `(ncol, nlev)` [Pa].
+    /// Full-level pressures `PRESF` `(ncol, nlev)` \[Pa\].
     pub presf: Vec<f64>,
-    /// Layer thickness `DELP = p_{k+1/2} - p_{k-1/2}` `(ncol, nlev)` [Pa].
+    /// Layer thickness `DELP = p_{k+1/2} - p_{k-1/2}` `(ncol, nlev)` \[Pa\].
     pub delp: Vec<f64>,
     /// Reciprocal layer thickness `RDELP = 1 / DELP` `(ncol, nlev)` [Pa-1].
     pub rdelp: Vec<f64>,
-    /// Log-pressure thickness `LNPR = ln(p_{k+1/2} / p_{k-1/2})` `(ncol, nlev)` [1].
+    /// Log-pressure thickness `LNPR = ln(p_{k+1/2} / p_{k-1/2})` `(ncol, nlev)` \[1\].
     pub lnpr: Vec<f64>,
     /// Full-level interpolation factor `ALPHA` `(ncol, nlev)` (`RHYDR0 = ln(2)` at top when `p_{1/2} <= TOPPRES`).
     pub alph: Vec<f64>,
@@ -299,7 +299,7 @@ pub struct MoistThermoProfile {
     pub r: Vec<f64>,
     /// Specific heat at constant pressure `Cp` `(ncol, nlev)` [J kg-1 K-1].
     pub cp: Vec<f64>,
-    /// Poisson exponent `kappa = R / Cp` `(ncol, nlev)` [1].
+    /// Poisson exponent `kappa = R / Cp` `(ncol, nlev)` \[1\].
     pub kappa: Vec<f64>,
 }
 
@@ -308,7 +308,7 @@ pub struct MoistThermoProfile {
 pub struct PotentialVorticityDiagnostics<T: FullposFloat> {
     /// Potential vorticity `PV` `(ncol, nlev)` [K m2 kg-1 s-1].
     pub pv: Vec<T>,
-    /// Potential temperature `theta` `(ncol, nlev)` [K].
+    /// Potential temperature `theta` `(ncol, nlev)` \[K\].
     pub theta: Vec<T>,
     /// Optional zonal gradient of potential temperature `PTETAL` `(ncol, nlev)` [K m-1].
     pub theta_l: Option<Vec<T>>,
@@ -1833,7 +1833,7 @@ pub use fullpos_core::thermo::{
     saturation_vapor_pressure_with_constants,
 };
 
-/// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure [Pa].
+/// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure \[Pa\].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gprh_point_with<C: ThermoConstSource>(
@@ -1902,9 +1902,9 @@ enum GprhPressure<'a> {
 /// Compute relative humidity `(ncol, nlev)` from `(temperature, specific_humidity, pressure)`
 /// via OpenIFS CY49R1 `GPRH` (`gprh.F90` + `FOEEWM`/`FOEEWMO`), in cache-resident 256-column tiles.
 ///
-/// - When `pressure_is_1d == true`: `pressure` has length `nlev` (constant pressure levels [Pa],
+/// - When `pressure_is_1d == true`: `pressure` has length `nlev` (constant pressure levels \[Pa\],
 ///   broadcast across all columns with zero 2D pressure allocation).
-/// - When `pressure_is_1d == false`: `pressure` has length `ncol * nlev` (per-column pressures [Pa]).
+/// - When `pressure_is_1d == false`: `pressure` has length `ncol * nlev` (per-column pressures \[Pa\]).
 /// - Returns fractional relative humidity (`0..1` when `clip = true, rh_min = 0, rh_max = 1`).
 #[allow(clippy::too_many_arguments)]
 pub fn gprh<T: FullposFloat>(

@@ -280,7 +280,7 @@ fn geo_basis(lat_rad: f64, lon_rad: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
     (e_lon, e_lat, r_hat)
 }
 
-/// Exact great-circle arc length [rad] between two unit-sphere points.
+/// Exact great-circle arc length \[rad\] between two unit-sphere points.
 #[inline]
 fn sph_arc_rad(a: [f64; 3], b: [f64; 3]) -> f64 {
     chord2_to_arc_rad(dist2_xyz(a, b))
@@ -380,7 +380,7 @@ fn sph_polygon_contains_point(poly: &[[f64; 3]], probe: [f64; 3]) -> bool {
 /// Runtime options for spherical finite-volume differential operators.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NablaOptions {
-    /// Sphere radius [m] (default: ECMWF `YOMCST::RA = 6_371_229.0`).
+    /// Sphere radius \[m\] (default: ECMWF `YOMCST::RA = 6_371_229.0`).
     pub radius: f64,
     /// When `true` (matching ECMWF MIR `nabla-poles-missing-values`), polar boundary
     /// points/rows emit `NaN`; when `false`, regular spherical FVM polar treatment applies.
@@ -414,45 +414,45 @@ impl NablaOptions {
 pub enum NablaGrid {
     /// Regular Gaussian grid (`F*`): `nlat` rings × `nlon` uniform periodic longitudes.
     RegularGaussian {
-        /// Ring center latitudes [radians], strictly monotonic (ascending or descending).
+        /// Ring center latitudes \[radians\], strictly monotonic (ascending or descending).
         lats_rad: Vec<f64>,
         /// Number of equally spaced longitudes per ring (`>= 3`).
         nlon: usize,
-        /// Starting longitude [radians] of column 0 (typically `0.0`).
+        /// Starting longitude \[radians\] of column 0 (typically `0.0`).
         lon0_rad: f64,
-        /// Optional `nlat + 1` latitude band edges [radians] (same direction as `lats_rad`).
+        /// Optional `nlat + 1` latitude band edges \[radians\] (same direction as `lats_rad`).
         lat_bounds_rad: Option<Vec<f64>>,
     },
     /// Reduced Gaussian grid (`O*`, `N*`): `nlat` rings with per-ring `nloen[j]` uniform longitudes.
     ReducedGaussian {
-        /// Ring center latitudes [radians], strictly monotonic (ascending or descending).
+        /// Ring center latitudes \[radians\], strictly monotonic (ascending or descending).
         lats_rad: Vec<f64>,
         /// Longitude counts per ring (same order as `lats_rad`).
         nloen: Vec<usize>,
-        /// Starting longitude [radians] of column 0 on every ring (typically `0.0`).
+        /// Starting longitude \[radians\] of column 0 on every ring (typically `0.0`).
         lon0_rad: f64,
-        /// Optional `nlat + 1` latitude band edges [radians] (same direction as `lats_rad`).
+        /// Optional `nlat + 1` latitude band edges \[radians\] (same direction as `lats_rad`).
         lat_bounds_rad: Option<Vec<f64>>,
     },
     /// Regular latitude-longitude grid (`LL*`), global or regional, ascending or descending,
     /// with or without exact pole rows.
     RegularLatLon {
-        /// 1D latitude centers [radians], strictly monotonic.
+        /// 1D latitude centers \[radians\], strictly monotonic.
         lats_rad: Vec<f64>,
-        /// 1D longitude centers [radians], strictly monotonic.
+        /// 1D longitude centers \[radians\], strictly monotonic.
         lons_rad: Vec<f64>,
-        /// Optional `nlat + 1` latitude band edges [radians].
+        /// Optional `nlat + 1` latitude band edges \[radians\].
         lat_bounds_rad: Option<Vec<f64>>,
-        /// Optional `nlon + 1` longitude band edges [radians].
+        /// Optional `nlon + 1` longitude band edges \[radians\].
         lon_bounds_rad: Option<Vec<f64>>,
     },
     /// Global equal-area HEALPix grid (`H<N>` Ring or `HN<N>` Nested).
     Healpix(HealpixGridSpec),
     /// 2D curvilinear mesh (`ORCA` / NEMO ocean grids, or regional `ProjectedGrid` 2D lat/lon).
     Curvilinear {
-        /// Flattened row-major latitudes [radians] of length `ny * nx`.
+        /// Flattened row-major latitudes \[radians\] of length `ny * nx`.
         lats_rad: Vec<f64>,
-        /// Flattened row-major longitudes [radians] of length `ny * nx`.
+        /// Flattened row-major longitudes \[radians\] of length `ny * nx`.
         lons_rad: Vec<f64>,
         /// Number of grid rows (`>= 2`).
         ny: usize,
@@ -467,9 +467,9 @@ pub enum NablaGrid {
     UnstructuredMesh(FeMesh),
     /// Connectivity-free unstructured point cloud on the sphere (geodesic WLS stencil).
     UnstructuredPoints {
-        /// Node latitudes [radians] of length `npoints`.
+        /// Node latitudes \[radians\] of length `npoints`.
         lats_rad: Vec<f64>,
-        /// Node longitudes [radians] of length `npoints`.
+        /// Node longitudes \[radians\] of length `npoints`.
         lons_rad: Vec<f64>,
     },
 }
@@ -1355,19 +1355,19 @@ struct RegularPlan {
     has_south_pole_row: bool,
     north_polar_boundary: bool,
     south_polar_boundary: bool,
-    /// Descending north-to-south latitudes [rad] (length `nlat`).
+    /// Descending north-to-south latitudes \[rad\] (length `nlat`).
     lats_desc: Vec<f64>,
     /// `cos(lats_desc[r])` (length `nlat`).
     cos_lat: Vec<f64>,
-    /// Ascending west-to-east longitudes [rad] (length `nlon`).
+    /// Ascending west-to-east longitudes \[rad\] (length `nlon`).
     lons_asc: Vec<f64>,
-    /// Latitude band edges [rad], descending (length `nlat + 1`).
+    /// Latitude band edges \[rad\], descending (length `nlat + 1`).
     lat_edges_desc: Vec<f64>,
     /// `sin(edge_n) - sin(edge_s)` per descending row (length `nlat`).
     dz: Vec<f64>,
-    /// `edge_n - edge_s` [rad] per descending row (length `nlat`).
+    /// `edge_n - edge_s` \[rad\] per descending row (length `nlat`).
     dphi_band: Vec<f64>,
-    /// Longitude cell width `lon_edges[c+1] - lon_edges[c]` [rad] (length `nlon`).
+    /// Longitude cell width `lon_edges[c+1] - lon_edges[c]` \[rad\] (length `nlon`).
     dlon_cell: Vec<f64>,
     /// Distance between adjacent longitude centers `lons_asc[c+1] - lons_asc[c]` (length `nlon`,
     /// where entry `nlon - 1` is the periodic wrap step if `is_periodic_lon`, else `0.0`).
@@ -3368,14 +3368,14 @@ struct ReducedRingsPlan {
     nlat: usize,
     npoints: usize,
     lat_asc: bool,
-    /// Descending north-to-south ring latitudes [rad].
+    /// Descending north-to-south ring latitudes \[rad\].
     lats_desc: Vec<f64>,
     cos_lat: Vec<f64>,
     /// Longitude counts per descending ring.
     nloen_desc: Vec<usize>,
     /// Starting flat index in caller's buffer for each descending ring.
     user_offsets_desc: Vec<usize>,
-    /// Descending latitude band edges [rad] (`nlat + 1`).
+    /// Descending latitude band edges \[rad\] (`nlat + 1`).
     lat_edges_desc: Vec<f64>,
     dz: Vec<f64>,
     dphi_band: Vec<f64>,
@@ -5781,7 +5781,7 @@ impl NablaPlan {
         self.npoints
     }
 
-    /// Unit-sphere dual/cell control-volume solid angles [steradians] (sum = `4*pi` on global closed grids).
+    /// Unit-sphere dual/cell control-volume solid angles \[steradians\] (sum = `4*pi` on global closed grids).
     pub fn cell_areas_unit(&self) -> Vec<f64> {
         match &self.kind {
             NablaPlanKind::Regular(p) => p.cell_areas_unit(),
