@@ -65,7 +65,8 @@ use fullpos_horizontal::{
     ZeroAllocFloat, DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 use numpy::{
-    PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -74,8 +75,9 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::ffi::{
     borrow_1d, borrow_2d_c, borrow_2d_fortran, borrow_3d_fortran, borrow_mut_c_array, borrow_nd_c,
     borrow_opt_nd_c, borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch,
-    coerce_contiguous_ndim, dispatch_f32_f64, extract_mapping_items, extract_opt_1d_f64,
-    extract_opt_f64, extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
+    can_borrow_contiguous, coerce_contiguous_ndim, copy_1d_c, copy_2d_row_major, copy_nd_c,
+    dispatch_f32_f64, extract_mapping_items, extract_opt_1d_f64, extract_opt_f64,
+    extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
     into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim,
     normalize_axis, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask, FfiFloat,
 };
@@ -4693,12 +4695,12 @@ fn borrow_index_1d<'py>(
                 arr.ndim()
             )));
         }
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+        if can_borrow_contiguous::<u32>(arr.as_untyped(), arr.is_c_contiguous())
+            && arr.as_slice().is_ok()
+        {
             return Ok(BorrowedIndexSlice::ZeroCopyU32(arr));
         }
-        return Ok(BorrowedIndexSlice::OwnedU32(
-            arr.as_array().iter().copied().collect(),
-        ));
+        return Ok(BorrowedIndexSlice::OwnedU32(copy_nd_c(py, &arr)));
     }
     if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, i32>>() {
         if arr.ndim() != 1 {
@@ -4707,18 +4709,15 @@ fn borrow_index_1d<'py>(
                 arr.ndim()
             )));
         }
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+        if can_borrow_contiguous::<i32>(arr.as_untyped(), arr.is_c_contiguous())
+            && arr.as_slice().is_ok()
+        {
             return Ok(BorrowedIndexSlice::ZeroCopyI32(arr));
         }
-        let mut out = Vec::with_capacity(arr.len());
-        for &v in arr.as_array().iter() {
-            if v < 0 {
-                return Err(PyValueError::new_err(format!(
-                    "{name} contains negative index {v}"
-                )));
-            }
-            out.push(v as u32);
-        }
+        let vals = copy_nd_c(py, &arr);
+        let out = IndexSliceRef::I32(&vals)
+            .to_u32_vec(name)
+            .map_err(error_to_py)?;
         return Ok(BorrowedIndexSlice::OwnedU32(out));
     }
     if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, i64>>() {
@@ -4728,25 +4727,34 @@ fn borrow_index_1d<'py>(
                 arr.ndim()
             )));
         }
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+        if can_borrow_contiguous::<i64>(arr.as_untyped(), arr.is_c_contiguous())
+            && arr.as_slice().is_ok()
+        {
             return Ok(BorrowedIndexSlice::ZeroCopyI64(arr));
         }
-        let mut out = Vec::with_capacity(arr.len());
-        for &v in arr.as_array().iter() {
-            let idx = u32::try_from(v)
-                .map_err(|_| PyValueError::new_err(format!("{name} index {v} out of u32 range")))?;
-            out.push(idx);
-        }
+        let vals = copy_nd_c(py, &arr);
+        let out = IndexSliceRef::I64(&vals)
+            .to_u32_vec(name)
+            .map_err(error_to_py)?;
         return Ok(BorrowedIndexSlice::OwnedU32(out));
     }
     let coerced = coerce_contiguous_ndim(py, obj, "int64", 1, name, false)?;
     let arr = coerced.extract::<PyReadonlyArray1<'_, i64>>()?;
-    let mut out = Vec::with_capacity(arr.len());
-    for &v in arr.as_slice()? {
-        let idx = u32::try_from(v)
-            .map_err(|_| PyValueError::new_err(format!("{name} index {v} out of u32 range")))?;
-        out.push(idx);
-    }
+    let vals = if can_borrow_contiguous::<i64>(arr.as_untyped(), arr.is_c_contiguous()) {
+        if let Ok(sl) = arr.as_slice() {
+            return Ok(BorrowedIndexSlice::OwnedU32(
+                IndexSliceRef::I64(sl)
+                    .to_u32_vec(name)
+                    .map_err(error_to_py)?,
+            ));
+        }
+        copy_1d_c(py, &arr)
+    } else {
+        copy_1d_c(py, &arr)
+    };
+    let out = IndexSliceRef::I64(&vals)
+        .to_u32_vec(name)
+        .map_err(error_to_py)?;
     Ok(BorrowedIndexSlice::OwnedU32(out))
 }
 
@@ -4770,13 +4778,12 @@ fn borrow_index_2d_cols<'py, const K: usize>(
             )));
         }
         let n_cells = sh[0];
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+        if can_borrow_contiguous::<u32>(arr.as_untyped(), arr.is_c_contiguous())
+            && arr.as_slice().is_ok()
+        {
             return Ok((BorrowedIndexSlice::ZeroCopyU32(arr), n_cells));
         }
-        return Ok((
-            BorrowedIndexSlice::OwnedU32(arr.as_array().iter().copied().collect()),
-            n_cells,
-        ));
+        return Ok((BorrowedIndexSlice::OwnedU32(copy_nd_c(py, &arr)), n_cells));
     }
     if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, i32>>() {
         if arr.ndim() != 2 {
@@ -4793,18 +4800,15 @@ fn borrow_index_2d_cols<'py, const K: usize>(
             )));
         }
         let n_cells = sh[0];
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+        if can_borrow_contiguous::<i32>(arr.as_untyped(), arr.is_c_contiguous())
+            && arr.as_slice().is_ok()
+        {
             return Ok((BorrowedIndexSlice::ZeroCopyI32(arr), n_cells));
         }
-        let mut out = Vec::with_capacity(n_cells * K);
-        for &v in arr.as_array().iter() {
-            if v < 0 {
-                return Err(PyValueError::new_err(format!(
-                    "{name} contains negative index {v}"
-                )));
-            }
-            out.push(v as u32);
-        }
+        let vals = copy_nd_c(py, &arr);
+        let out = IndexSliceRef::I32(&vals)
+            .to_u32_vec(name)
+            .map_err(error_to_py)?;
         return Ok((BorrowedIndexSlice::OwnedU32(out), n_cells));
     }
     if let Ok(arr) = obj.extract::<PyReadonlyArrayDyn<'py, i64>>() {
@@ -4822,15 +4826,15 @@ fn borrow_index_2d_cols<'py, const K: usize>(
             )));
         }
         let n_cells = sh[0];
-        if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+        if can_borrow_contiguous::<i64>(arr.as_untyped(), arr.is_c_contiguous())
+            && arr.as_slice().is_ok()
+        {
             return Ok((BorrowedIndexSlice::ZeroCopyI64(arr), n_cells));
         }
-        let mut out = Vec::with_capacity(n_cells * K);
-        for &v in arr.as_array().iter() {
-            let idx = u32::try_from(v)
-                .map_err(|_| PyValueError::new_err(format!("{name} index {v} out of u32 range")))?;
-            out.push(idx);
-        }
+        let vals = copy_nd_c(py, &arr);
+        let out = IndexSliceRef::I64(&vals)
+            .to_u32_vec(name)
+            .map_err(error_to_py)?;
         return Ok((BorrowedIndexSlice::OwnedU32(out), n_cells));
     }
     let coerced = coerce_contiguous_ndim(py, obj, "int64", 2, name, false)?;
@@ -4843,12 +4847,24 @@ fn borrow_index_2d_cols<'py, const K: usize>(
         )));
     }
     let n_cells = sh[0];
-    let mut out = Vec::with_capacity(n_cells * K);
-    for &v in arr.as_slice()? {
-        let idx = u32::try_from(v)
-            .map_err(|_| PyValueError::new_err(format!("{name} index {v} out of u32 range")))?;
-        out.push(idx);
-    }
+    let vals = if can_borrow_contiguous::<i64>(arr.as_untyped(), arr.is_c_contiguous()) {
+        if let Ok(sl) = arr.as_slice() {
+            return Ok((
+                BorrowedIndexSlice::OwnedU32(
+                    IndexSliceRef::I64(sl)
+                        .to_u32_vec(name)
+                        .map_err(error_to_py)?,
+                ),
+                n_cells,
+            ));
+        }
+        copy_2d_row_major(&arr, sh[0], sh[1])
+    } else {
+        copy_2d_row_major(&arr, sh[0], sh[1])
+    };
+    let out = IndexSliceRef::I64(&vals)
+        .to_u32_vec(name)
+        .map_err(error_to_py)?;
     Ok((BorrowedIndexSlice::OwnedU32(out), n_cells))
 }
 

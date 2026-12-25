@@ -1648,7 +1648,10 @@ pub(crate) fn all_bool_bytes_canonical(arr: &Bound<'_, PyUntypedArray>) -> bool 
     if nelem == 0 {
         return true;
     }
-    // SAFETY: `arr` is non-empty and C-contiguous, pinned for `py`.
+    if !arr.is_c_contiguous() && !arr.is_fortran_contiguous() {
+        return false;
+    }
+    // SAFETY: `arr` is non-empty and C- or F-contiguous, pinned for `py`.
     let ptr = unsafe { (*arr.as_array_ptr()).fields.data.cast::<u8>() };
     if ptr.is_null() {
         return false;
@@ -1734,19 +1737,68 @@ fn copy_nd_c_width_erased<T: Copy + Send + Sync>(view: ArrayViewD<'_, T>, use_pa
     copy_nd_c_view(view, use_par)
 }
 
-#[inline]
-fn is_untyped_aligned_strict<T>(arr: &Bound<'_, PyUntypedArray>) -> bool {
-    // SAFETY: `arr` is a valid `PyUntypedArray`; reading `fields.data` is valid.
-    let ptr = unsafe { (*arr.as_array_ptr()).fields.data.cast::<T>() };
-    !ptr.is_null() && is_ptr_aligned(ptr)
+#[inline(never)]
+fn is_untyped_aligned_strict_layout(
+    arr: &Bound<'_, PyUntypedArray>,
+    elem_size: usize,
+    elem_align: usize,
+) -> bool {
+    if arr.is_empty() || elem_size == 0 || elem_align == 0 {
+        return false;
+    }
+    // SAFETY: `arr` is a valid non-empty `PyUntypedArray`; reading `fields.data` is valid.
+    let ptr = unsafe { (*arr.as_array_ptr()).fields.data.cast::<u8>() };
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(elem_align) {
+        return false;
+    }
+    let Ok(elem_size_isize) = isize::try_from(elem_size) else {
+        return false;
+    };
+    let shape = arr.shape();
+    let strides = arr.strides();
+    // Verify byte-stride divisibility on every active axis so rust-numpy `as_array()`
+    // integer division never truncates sub-element structured strides.
+    if elem_size.is_power_of_two() {
+        let mask = elem_size_isize - 1;
+        shape
+            .iter()
+            .zip(strides.iter())
+            .all(|(&dim, &st)| dim <= 1 || (st & mask) == 0)
+    } else {
+        shape
+            .iter()
+            .zip(strides.iter())
+            .all(|(&dim, &st)| dim <= 1 || st % elem_size_isize == 0)
+    }
 }
 
 #[inline]
-fn can_borrow_contiguous<T>(arr: &Bound<'_, PyUntypedArray>, contig_ok: bool) -> bool {
+pub(crate) fn is_untyped_aligned_strict<T>(arr: &Bound<'_, PyUntypedArray>) -> bool {
+    is_untyped_aligned_strict_layout(arr, std::mem::size_of::<T>(), std::mem::align_of::<T>())
+}
+
+#[inline]
+pub(crate) fn can_borrow_contiguous<T>(arr: &Bound<'_, PyUntypedArray>, contig_ok: bool) -> bool {
     contig_ok
         && !arr.is_empty()
         && is_untyped_aligned_strict::<T>(arr)
         && (!is_bool_type::<T>() || all_bool_bytes_canonical(arr))
+}
+
+#[inline]
+pub(crate) fn read_0d_scalar<T: Element + Copy>(arr: &Bound<'_, PyUntypedArray>) -> PyResult<T> {
+    if arr.is_empty() {
+        return Err(PyValueError::new_err("0D scalar array is empty"));
+    }
+    // SAFETY: `arr` is a valid non-empty `PyUntypedArray` bound to `py`; reading `fields.data` is valid.
+    let ptr = unsafe { (*arr.as_array_ptr()).fields.data.cast::<T>() };
+    if ptr.is_null() {
+        return Err(PyValueError::new_err(
+            "0D scalar array data pointer is null",
+        ));
+    }
+    // SAFETY: `ptr` points to a valid `T` element; `read_unaligned` supports arbitrary alignment.
+    Ok(unsafe { std::ptr::read_unaligned(ptr) })
 }
 
 fn copy_byte_strided_from_ptr<T: Copy + Send + Sync>(
@@ -1808,6 +1860,87 @@ fn copy_byte_strided_from_ptr<T: Copy + Send + Sync>(
     })
 }
 
+#[inline]
+fn is_c_contiguous_byte_strides(shape: &[usize], byte_strides: &[isize]) -> bool {
+    if shape.len() != byte_strides.len() {
+        return false;
+    }
+    let mut expected: isize = 1;
+    for (&dim, &st) in shape.iter().rev().zip(byte_strides.iter().rev()) {
+        if dim > 1 && st != expected {
+            return false;
+        }
+        let Ok(dim_isize) = isize::try_from(dim) else {
+            return false;
+        };
+        let Some(next) = expected.checked_mul(dim_isize) else {
+            return false;
+        };
+        expected = next;
+    }
+    true
+}
+
+fn copy_bool_bytes_normalized(
+    py: Option<Python<'_>>,
+    ptr: *const u8,
+    shape: &[usize],
+    byte_strides: &[isize],
+) -> Vec<u8> {
+    const BOOL_PAR_BYTES: usize = PAR_COPY_THRESHOLD * 8;
+    let total: usize = shape.iter().product();
+    if total == 0 {
+        return Vec::new();
+    }
+    if is_c_contiguous_byte_strides(shape, byte_strides) {
+        if total < BOOL_PAR_BYTES {
+            // SAFETY: `shape` and `byte_strides` describe `total` C-contiguous bytes starting at `ptr`.
+            let src_bytes = unsafe { std::slice::from_raw_parts(ptr, total) };
+            return src_bytes.iter().map(|&b| u8::from(b != 0)).collect();
+        }
+        let src = SendConstPtr(ptr);
+        return run_copy_maybe_par(py, total, |use_par| {
+            init_vec_chunks(total, PAR_CHUNK_ELEMS * 4, use_par, |ci, chunk| {
+                let off = ci * (PAR_CHUNK_ELEMS * 4);
+                // SAFETY: `off + chunk.len() <= total` stays within the pinned source array.
+                let slice = unsafe { std::slice::from_raw_parts(src.ptr().add(off), chunk.len()) };
+                for (slot, &b) in chunk.iter_mut().zip(slice.iter()) {
+                    slot.write(u8::from(b != 0));
+                }
+            })
+        });
+    }
+    if shape.len() == 1 {
+        let n = shape[0];
+        let s0 = byte_strides[0];
+        if n < BOOL_PAR_BYTES {
+            return (0..n)
+                .map(|i| {
+                    // SAFETY: `i < n` and `ptr` is valid for all strided offsets in `shape`.
+                    let b = unsafe { *ptr.offset(i as isize * s0) };
+                    u8::from(b != 0)
+                })
+                .collect();
+        }
+        let src = SendConstPtr(ptr);
+        return run_copy_maybe_par(py, n, |use_par| {
+            init_vec_chunks(n, PAR_CHUNK_ELEMS * 4, use_par, |ci, chunk| {
+                let base = ci * (PAR_CHUNK_ELEMS * 4);
+                for (k, slot) in chunk.iter_mut().enumerate() {
+                    // SAFETY: `base + k < n` and `ptr` is valid for all strided offsets in `shape`.
+                    let b = unsafe { *src.ptr().offset((base + k) as isize * s0) };
+                    slot.write(u8::from(b != 0));
+                }
+            })
+        });
+    }
+    let mut bytes = copy_byte_strided_from_ptr::<u8>(py, ptr, shape, byte_strides);
+    for b in &mut bytes {
+        *b = u8::from(*b != 0);
+    }
+    bytes
+}
+
 fn copy_raw_bytes_from_ptr<T: Copy + Send + Sync>(
     py: Option<Python<'_>>,
     ptr: *const u8,
@@ -1817,10 +1950,7 @@ fn copy_raw_bytes_from_ptr<T: Copy + Send + Sync>(
     if is_bool_type::<T>() {
         debug_assert_eq!(std::mem::size_of::<T>(), 1);
         debug_assert_eq!(std::mem::align_of::<T>(), 1);
-        let mut bytes = copy_byte_strided_from_ptr::<u8>(py, ptr, shape, byte_strides);
-        for b in &mut bytes {
-            *b = u8::from(*b != 0);
-        }
+        let bytes = copy_bool_bytes_normalized(py, ptr, shape, byte_strides);
         let mut md = std::mem::ManuallyDrop::new(bytes);
         // SAFETY: `T` is `bool` (size 1, align 1) and every byte was normalized to `0` or `1`.
         return unsafe {
@@ -1859,7 +1989,7 @@ fn copy_strided_or_view<'a, T: Element + Copy + Send + Sync + 'a>(
     run_copy_maybe_par(py, total, |use_par| copy_nd_c_width_erased(view, use_par))
 }
 
-fn copy_1d_c<T: Element + Copy + Send + Sync>(
+pub(crate) fn copy_1d_c<T: Element + Copy + Send + Sync>(
     py: Python<'_>,
     ro: &PyReadonlyArray1<'_, T>,
 ) -> Vec<T> {
@@ -1908,7 +2038,7 @@ fn copy_3d_f<T: Element + Copy + Send + Sync>(
     )
 }
 
-fn copy_nd_c<T: Element + Copy + Send + Sync>(
+pub(crate) fn copy_nd_c<T: Element + Copy + Send + Sync>(
     py: Python<'_>,
     ro: &PyReadonlyArrayDyn<'_, T>,
 ) -> Vec<T> {
@@ -2681,6 +2811,29 @@ pub(crate) fn ensure_int_1d_obj<'py>(
     Ok(Some(arr_obj))
 }
 
+fn signed_slice_to_nonneg_usize<T: Copy + Into<i64> + std::fmt::Display>(
+    slice: &[T],
+    label: &str,
+    allow_zero: bool,
+) -> PyResult<Vec<usize>> {
+    let mut out = Vec::with_capacity(slice.len());
+    for (idx, &raw) in slice.iter().enumerate() {
+        let v: i64 = raw.into();
+        if v < 0 || (!allow_zero && v == 0) {
+            let kind = if allow_zero {
+                "non-negative"
+            } else {
+                "positive"
+            };
+            return Err(PyValueError::new_err(format!(
+                "{label}[{idx}] must be {kind}, got {raw}"
+            )));
+        }
+        out.push(v as usize);
+    }
+    Ok(out)
+}
+
 #[inline(never)]
 pub(crate) fn borrow_nonneg_usize_1d(
     py: Python<'_>,
@@ -2689,48 +2842,21 @@ pub(crate) fn borrow_nonneg_usize_1d(
     allow_zero: bool,
 ) -> PyResult<Vec<usize>> {
     if let Ok(arr) = obj.cast::<PyArray1<i64>>() {
-        let ro = arr.readonly();
-        let mut out = Vec::with_capacity(arr.len());
-        for (idx, &v) in ro.as_array().iter().enumerate() {
-            if v < 0 || (!allow_zero && v == 0) {
-                let kind = if allow_zero {
-                    "non-negative"
-                } else {
-                    "positive"
-                };
-                return Err(PyValueError::new_err(format!(
-                    "{label}[{idx}] must be {kind}, got {v}"
-                )));
-            }
-            out.push(v as usize);
-        }
-        return Ok(out);
+        let buf = finish_1d(py, arr);
+        return signed_slice_to_nonneg_usize(buf.as_slice(), label, allow_zero);
     }
     if let Ok(arr) = obj.cast::<PyArray1<i32>>() {
-        let ro = arr.readonly();
-        let mut out = Vec::with_capacity(arr.len());
-        for (idx, &v) in ro.as_array().iter().enumerate() {
-            if v < 0 || (!allow_zero && v == 0) {
-                let kind = if allow_zero {
-                    "non-negative"
-                } else {
-                    "positive"
-                };
-                return Err(PyValueError::new_err(format!(
-                    "{label}[{idx}] must be {kind}, got {v}"
-                )));
-            }
-            out.push(v as usize);
-        }
-        return Ok(out);
+        let buf = finish_1d(py, arr);
+        return signed_slice_to_nonneg_usize(buf.as_slice(), label, allow_zero);
     }
     let Some(checked) = ensure_int_1d_obj(py, obj, label)? else {
         return Ok(Vec::new());
     };
     if let Ok(arr) = checked.cast::<PyArray1<u64>>() {
-        let ro = arr.readonly();
-        let mut out = Vec::with_capacity(arr.len());
-        for (idx, &v) in ro.as_array().iter().enumerate() {
+        let buf = finish_1d(py, arr);
+        let slice = buf.as_slice();
+        let mut out = Vec::with_capacity(slice.len());
+        for (idx, &v) in slice.iter().enumerate() {
             if !allow_zero && v == 0 {
                 return Err(PyValueError::new_err(format!(
                     "{label}[{idx}] must be positive, got 0"
@@ -2745,22 +2871,8 @@ pub(crate) fn borrow_nonneg_usize_1d(
     }
     let coerced = coerce_contiguous_ndim(py, &checked, "int64", 1, label, false)?;
     let arr = coerced.cast::<PyArray1<i64>>()?;
-    let ro = arr.readonly();
-    let mut out = Vec::with_capacity(arr.len());
-    for (idx, &v) in ro.as_array().iter().enumerate() {
-        if v < 0 || (!allow_zero && v == 0) {
-            let kind = if allow_zero {
-                "non-negative"
-            } else {
-                "positive"
-            };
-            return Err(PyValueError::new_err(format!(
-                "{label}[{idx}] must be {kind}, got {v}"
-            )));
-        }
-        out.push(v as usize);
-    }
-    Ok(out)
+    let buf = finish_1d(py, arr);
+    signed_slice_to_nonneg_usize(buf.as_slice(), label, allow_zero)
 }
 
 // ============================================================================
@@ -2940,12 +3052,11 @@ pub(crate) fn extract_grid_spec(
     name: &str,
 ) -> PyResult<GaussianGridSpec> {
     if let Ok(arr32) = pl_obj.cast::<PyArray1<i32>>() {
-        if arr32.is_c_contiguous() {
+        if can_borrow_contiguous::<i32>(arr32.as_untyped(), arr32.is_c_contiguous()) {
             let ro = arr32.readonly();
-            let slice = ro
-                .as_slice()
-                .map_err(|e| PyValueError::new_err(format!("{name} must be contiguous: {e}")))?;
-            return GaussianGridSpec::from_nloen_i32(slice).map_err(crate::error_to_py);
+            if let Ok(slice) = ro.as_slice() {
+                return GaussianGridSpec::from_nloen_i32(slice).map_err(crate::error_to_py);
+            }
         }
     }
     let nloen = borrow_nonneg_usize_1d(py, pl_obj, name, false)?;
@@ -3206,5 +3317,51 @@ mod tests {
             assert_eq!(copy_nd_c_width_erased(v4.clone(), false), expected4);
             assert_eq!(copy_nd_c_width_erased(v4, true), expected4);
         }
+    }
+
+    #[test]
+    fn copy_bool_bytes_normalized_fast_and_strided_paths() {
+        let small = vec![0_u8, 1, 2, 255, 0, 3];
+        assert_eq!(
+            copy_bool_bytes_normalized(None, small.as_ptr(), &[6], &[1]),
+            vec![0, 1, 1, 1, 0, 1]
+        );
+        assert_eq!(
+            copy_bool_bytes_normalized(None, small.as_ptr(), &[2, 3], &[3, 1]),
+            vec![0, 1, 1, 1, 0, 1]
+        );
+        // 1D positive stride
+        assert_eq!(
+            copy_bool_bytes_normalized(None, small.as_ptr(), &[3], &[2]),
+            vec![0, 1, 0]
+        );
+        // 1D negative stride starting at last byte
+        // SAFETY: `small.as_ptr().add(5)` is the last element; stepping by `-2` stays in bounds `[5, 3, 1]`.
+        let rev_ptr = unsafe { small.as_ptr().add(5) };
+        assert_eq!(
+            copy_bool_bytes_normalized(None, rev_ptr, &[3], &[-2]),
+            vec![1, 1, 1]
+        );
+        // 2D non-contiguous strided
+        assert_eq!(
+            copy_bool_bytes_normalized(None, small.as_ptr(), &[2, 2], &[3, 2]),
+            vec![0, 1, 1, 1]
+        );
+
+        // Exercise >= BOOL_PAR_BYTES parallel paths for C-contiguous and 1D strided
+        let big_len = PAR_COPY_THRESHOLD * 8 + 17;
+        let big: Vec<u8> = (0..big_len * 2)
+            .map(|i| if i % 3 == 0 { 0 } else { ((i % 254) + 1) as u8 })
+            .collect();
+        let expected_c: Vec<u8> = big[..big_len].iter().map(|&b| u8::from(b != 0)).collect();
+        assert_eq!(
+            copy_bool_bytes_normalized(None, big.as_ptr(), &[big_len], &[1]),
+            expected_c
+        );
+        let expected_s: Vec<u8> = (0..big_len).map(|i| u8::from(big[i * 2] != 0)).collect();
+        assert_eq!(
+            copy_bool_bytes_normalized(None, big.as_ptr(), &[big_len], &[2]),
+            expected_s
+        );
     }
 }

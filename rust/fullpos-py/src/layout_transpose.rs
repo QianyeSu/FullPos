@@ -474,6 +474,11 @@ fn stitch_slab_into<'py>(
     src: &Bound<'py, PyUntypedArray>,
     starts: Vec<usize>,
 ) -> PyResult<()> {
+    if dst.dtype().has_object() || src.dtype().has_object() {
+        return Err(PyValueError::new_err(
+            "stitch_slab_into does not support object dtypes",
+        ));
+    }
     if !dst.is_c_contiguous() || !src.is_c_contiguous() {
         return Err(PyValueError::new_err(
             "stitch_slab_into requires C-contiguous dst and src arrays",

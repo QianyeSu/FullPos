@@ -60,12 +60,9 @@ impl BoundBuf<'_> {
 
 #[inline]
 fn finish_bound_0d<'py>(arr0: &Bound<'py, PyArray0<f64>>) -> PyResult<BoundBuf<'py>> {
-    let ro = arr0.readonly();
-    let &v = ro
-        .as_array()
-        .first()
-        .ok_or_else(|| PyValueError::new_err("0D scalar array is empty"))?;
-    Ok(BoundBuf::Scalar(v))
+    Ok(BoundBuf::Scalar(crate::ffi::read_0d_scalar::<f64>(
+        arr0.as_untyped(),
+    )?))
 }
 
 #[inline]
@@ -83,10 +80,12 @@ fn finish_bound_1d<'py>(
         )));
     }
     let ro = arr1.readonly();
-    if arr1.is_c_contiguous() && ro.as_slice().is_ok() {
+    if crate::ffi::can_borrow_contiguous::<f64>(arr1.as_untyped(), arr1.is_c_contiguous())
+        && ro.as_slice().is_ok()
+    {
         Ok(BoundBuf::Borrowed1(ro))
     } else {
-        Ok(BoundBuf::Owned(ro.as_array().iter().copied().collect()))
+        Ok(BoundBuf::Owned(crate::ffi::copy_1d_c(arr1.py(), &ro)))
     }
 }
 
@@ -106,7 +105,9 @@ fn finish_bound_2d<'py>(
         )));
     }
     let ro = arr2.readonly();
-    if arr2.is_c_contiguous() && ro.as_slice().is_ok() {
+    if crate::ffi::can_borrow_contiguous::<f64>(arr2.as_untyped(), arr2.is_c_contiguous())
+        && ro.as_slice().is_ok()
+    {
         Ok(BoundBuf::Borrowed2(ro))
     } else {
         Ok(BoundBuf::Owned(copy_2d_row_major(&ro, s[0], s[1])))
