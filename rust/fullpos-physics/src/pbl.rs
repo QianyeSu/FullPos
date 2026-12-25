@@ -2335,11 +2335,18 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                 let j = start + lj;
                 let idx = init_row + j;
                 let pk = self.p[idx].to_f64();
-                let exn = pow_pos_fast(p_ref / pk, rkappa);
+                let exn = if !pk.is_finite() || pk <= 0.0 {
+                    f64::NAN
+                } else {
+                    pow_pos_fast(p_ref / pk, rkappa)
+                };
                 theta_prev[lj] = self.t[idx].to_f64() * exn;
                 if let (Some(orog), Some(ostd), Some(uvl)) = (self.orog, self.orog_std, self.uv_low)
                 {
-                    if ostd[j].to_f64() >= orog_std_min {
+                    let ost = ostd[j].to_f64();
+                    if !ost.is_finite() {
+                        zsmw[lj] = f64::NAN;
+                    } else if ost >= orog_std_min {
                         zsmw[lj] = clamp_min_nan(uvl[j].to_f64(), 0.0)
                             * clamp_nan(orog[j].to_f64(), 0.0, orog_max);
                     }
@@ -2378,7 +2385,11 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                     let edr_el = clamp_max_nan(ellrod_scale * zel1 * ri_damp, 1.0);
 
                     let pk = self.p[idx].to_f64();
-                    let exn = pow_pos_fast(p_ref / pk, rkappa);
+                    let exn = if !pk.is_finite() || pk <= 0.0 {
+                        f64::NAN
+                    } else {
+                        pow_pos_fast(p_ref / pk, rkappa)
+                    };
                     let theta_cur = self.t[idx].to_f64() * exn;
                     let dthetadz = (theta_prev[lj] - theta_cur) * zdz;
                     theta_prev[lj] = theta_cur;

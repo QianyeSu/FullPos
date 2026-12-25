@@ -1217,7 +1217,7 @@ def _diagnose_lightning_streamed(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
-        extra_attrs=_CONV_FIELD_ATTRS if keep_attrs else None,
+        extra_attrs=None,
         extra_arrays=[
             a for a in (*aligned_full, aligned_ph, aligned_gh, aligned_plcl, aligned_plcn, aligned_qpf)
             if a is not None

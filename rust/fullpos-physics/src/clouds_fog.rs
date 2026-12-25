@@ -2676,12 +2676,16 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                         } else if zk <= max_z {
                             if let Some(dp_val) = dp_opt {
                                 c.lwp_kg_m2 += clamp_min_nan(qlk, 0.0) * dp_val * inv_g;
-                            } else if k_glob < nlev - 1 {
-                                let dz = (zk - c.prev_z).abs();
-                                if k_glob == nlev - 2 {
-                                    c.lwp_kg_m2 += clamp_min_nan(c.prev_ql, 0.0) * c.prev_rho * dz;
+                            } else if k_glob == nlev - 1 {
+                                if !qlk.is_finite() || !rho_k.is_finite() {
+                                    c.lwp_kg_m2 = f64::NAN;
                                 }
-                                c.lwp_kg_m2 += clamp_min_nan(qlk, 0.0) * rho_k * dz;
+                            } else {
+                                let dz = (zk - c.prev_z).abs();
+                                c.lwp_kg_m2 += 0.5
+                                    * (clamp_min_nan(c.prev_ql, 0.0) * c.prev_rho
+                                        + clamp_min_nan(qlk, 0.0) * rho_k)
+                                    * dz;
                             }
 
                             if c.found_layer == 0 {
