@@ -5,14 +5,14 @@
 //! - `vdffblend.F90`: blending-height wind speed with optional ocean surface currents
 //!   (`diagnose_blending_wind_*`)
 
-use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
+use rayon::prelude::*;
 
-use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
+use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len, verify_nlev_min};
 
 /// Default small-planet gravity scaling factor (`YOMDYNCORE::RPLRG`).
 pub const DEFAULT_RPLRG: f64 = 1.0;
@@ -342,24 +342,34 @@ pub fn diagnose_height_wind_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_uz = ColTilePtr::new(&mut out.u_z);
-    let p_vz = ColTilePtr::new(&mut out.v_z);
-
     dispatch_blending!(constants, blending_constants, |tc, bc| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
-            for j in start..end {
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+        let run_tile = |(tile_idx, (uz_tile, vz_tile)): (usize, (&mut [T], &mut [T]))| {
+            let start = tile_idx * tile_cols;
+            for lj in 0..uz_tile.len() {
+                let j = start + lj;
                 let h_val = match height {
                     HeightTarget::Scalar(s) => s,
                     HeightTarget::Column(h_col) => h_col[j].to_f64(),
                 };
                 let (uz, vz) = vdfvint_col(u, v, geopotential, h_val, nlev, ncol, j, tc, bc);
-                // SAFETY: `u_z` and `v_z` have length `ncol` and `j in start..end` is exclusive to this tile.
-                unsafe {
-                    p_uz.write(j, T::from_f64(uz));
-                    p_vz.write(j, T::from_f64(vz));
-                }
+                uz_tile[lj] = T::from_f64(uz);
+                vz_tile[lj] = T::from_f64(vz);
             }
-        });
+        };
+        if par {
+            out.u_z
+                .par_chunks_mut(tile_cols)
+                .zip(out.v_z.par_chunks_mut(tile_cols))
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            out.u_z
+                .chunks_mut(tile_cols)
+                .zip(out.v_z.chunks_mut(tile_cols))
+                .enumerate()
+                .for_each(run_tile);
+        }
         Ok(out)
     })
 }
@@ -487,11 +497,12 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
     if ncol == 0 {
         return Ok(out);
     }
-    let p_out = ColTilePtr::new(&mut out);
-
     dispatch_blending!(constants, blending_constants, |tc, _bc| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
-            for j in start..end {
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+        let run_tile = |(tile_idx, out_tile): (usize, &mut [T])| {
+            let start = tile_idx * tile_cols;
+            for (lj, dst) in out_tile.iter_mut().enumerate() {
+                let j = start + lj;
                 let b_val = match blending_height {
                     HeightTarget::Scalar(s) => s,
                     HeightTarget::Column(b_col) => b_col[j].to_f64(),
@@ -499,12 +510,14 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
                 let uc = u_curr.map_or(0.0, |s| s[j].to_f64());
                 let vc = v_curr.map_or(0.0, |s| s[j].to_f64());
                 let fblend = vdffblend_col(u, v, geopotential, b_val, uc, vc, nlev, ncol, j, tc);
-                // SAFETY: `out` has length `ncol` and `j in start..end` is exclusive to this tile.
-                unsafe {
-                    p_out.write(j, T::from_f64(fblend));
-                }
+                *dst = T::from_f64(fblend);
             }
-        });
+        };
+        if par {
+            out.par_chunks_mut(tile_cols).enumerate().for_each(run_tile);
+        } else {
+            out.chunks_mut(tile_cols).enumerate().for_each(run_tile);
+        }
         Ok(out)
     })
 }

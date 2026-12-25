@@ -9,16 +9,16 @@
 //!   (`diagnose_cloud_satadj_*`)
 
 use fullpos_core::constants::{RCPD, RD, RTT};
-use fullpos_core::streaming::{for_each_col_tile_work, should_parallelize, STREAM_TILE_COLS};
+use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo::saturation_vapor_pressure_scaled;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::convection::{verify_all_lens, verify_nlev_min, ColTilePtr};
+use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_nlev_min};
 use crate::moist_thermo::{
     clamp_t_safe, foealfa, foedem, foedem_from_alpha, foeewm, foeldcpm, foeldcpm_from_alpha,
     mixed_alpha_from_span, resolve_moist_with_thermo, zew_from_alpha, CustomMoist, DefaultMoist,
@@ -1048,28 +1048,58 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
+    struct SupsatTile<'a, T> {
+        ptent: ColTileMut<'a, T>,
+        ptenq: ColTileMut<'a, T>,
+        ptena: ColTileMut<'a, T>,
+        ptenql: ColTileMut<'a, T>,
+        ptenqi: ColTileMut<'a, T>,
+    }
+
     let inv_dt = 1.0 / dt;
-    let p_ot = ColTilePtr::new(&mut out.ptent);
-    let p_oq = ColTilePtr::new(&mut out.ptenq);
-    let p_oa = ColTilePtr::new(&mut out.ptena);
-    let p_ol = ColTilePtr::new(&mut out.ptenql);
-    let p_oi = ColTilePtr::new(&mut out.ptenqi);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_ot = split_col_tiles(&mut out.ptent, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_oq = split_col_tiles(&mut out.ptenq, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_oa = split_col_tiles(&mut out.ptena, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_ol = split_col_tiles(&mut out.ptenql, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_oi = split_col_tiles(&mut out.ptenqi, nlev, ncol, tile_cols)?.into_iter();
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (Some(ptent), Some(ptenq), Some(ptena), Some(ptenql), Some(ptenqi)) = (
+        it_ot.next(),
+        it_oq.next(),
+        it_oa.next(),
+        it_ol.next(),
+        it_oi.next(),
+    ) {
+        tiles.push(SupsatTile {
+            ptent,
+            ptenq,
+            ptena,
+            ptenql,
+            ptenqi,
+        });
+    }
 
     dispatch_supersat_env!(constants, moist_constants, cloud_constants, |env| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
-            for j in start..end {
+        let run_tile = |mut tile: SupsatTile<'_, T>| {
+            let j0 = tile.ptent.col_start();
+            let width = tile.ptent.width();
+            for lj in 0..width {
+                let j = j0 + lj;
                 let ps = p_h[nlev * ncol + j].to_f64();
                 for k in 0..top_level {
                     let idx = k * ncol + j;
-                    // SAFETY: All five output arrays have length `n_full = nlev * ncol`;
-                    // `k < top_level <= nlev` and `j in start..end` belongs exclusively to this tile.
-                    unsafe {
-                        p_ot.write(idx, T::from_f64(opt_val(pten_t, idx)));
-                        p_oq.write(idx, T::from_f64(opt_val(pten_q, idx)));
-                        p_oa.write(idx, T::from_f64(opt_val(pten_a, idx)));
-                        p_ol.write(idx, T::from_f64(opt_val(pten_ql, idx)));
-                        p_oi.write(idx, T::from_f64(opt_val(pten_qi, idx)));
-                    }
+                    tile.ptent
+                        .set_local(k, lj, T::from_f64(opt_val(pten_t, idx)));
+                    tile.ptenq
+                        .set_local(k, lj, T::from_f64(opt_val(pten_q, idx)));
+                    tile.ptena
+                        .set_local(k, lj, T::from_f64(opt_val(pten_a, idx)));
+                    tile.ptenql
+                        .set_local(k, lj, T::from_f64(opt_val(pten_ql, idx)));
+                    tile.ptenqi
+                        .set_local(k, lj, T::from_f64(opt_val(pten_qi, idx)));
                 }
                 for k in top_level..nlev {
                     let idx = k * ncol + j;
@@ -1113,18 +1143,19 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
                             ti + adj.qi_adj * inv_dt,
                         )
                     };
-                    // SAFETY: All five output arrays have length `n_full = nlev * ncol`;
-                    // `k < nlev` and `j in start..end` belongs exclusively to this tile.
-                    unsafe {
-                        p_ot.write(idx, T::from_f64(ot));
-                        p_oq.write(idx, T::from_f64(oq));
-                        p_oa.write(idx, T::from_f64(oa));
-                        p_ol.write(idx, T::from_f64(ol));
-                        p_oi.write(idx, T::from_f64(oi));
-                    }
+                    tile.ptent.set_local(k, lj, T::from_f64(ot));
+                    tile.ptenq.set_local(k, lj, T::from_f64(oq));
+                    tile.ptena.set_local(k, lj, T::from_f64(oa));
+                    tile.ptenql.set_local(k, lj, T::from_f64(ol));
+                    tile.ptenqi.set_local(k, lj, T::from_f64(oi));
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }
@@ -1511,15 +1542,50 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_ot = ColTilePtr::new(&mut out.ptend_loc_t);
-    let p_oq = ColTilePtr::new(&mut out.ptend_loc_q);
-    let p_oa = ColTilePtr::new(&mut out.ptend_loc_a);
-    let p_ol = ColTilePtr::new(&mut out.ptend_loc_l);
-    let p_oi = ColTilePtr::new(&mut out.ptend_loc_i);
+    struct SatAdjTile<'a, T> {
+        ptend_loc_t: ColTileMut<'a, T>,
+        ptend_loc_q: ColTileMut<'a, T>,
+        ptend_loc_a: ColTileMut<'a, T>,
+        ptend_loc_l: ColTileMut<'a, T>,
+        ptend_loc_i: ColTileMut<'a, T>,
+    }
+
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_ot = split_col_tiles(&mut out.ptend_loc_t, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_oq = split_col_tiles(&mut out.ptend_loc_q, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_oa = split_col_tiles(&mut out.ptend_loc_a, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_ol = split_col_tiles(&mut out.ptend_loc_l, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_oi = split_col_tiles(&mut out.ptend_loc_i, nlev, ncol, tile_cols)?.into_iter();
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(ptend_loc_t),
+        Some(ptend_loc_q),
+        Some(ptend_loc_a),
+        Some(ptend_loc_l),
+        Some(ptend_loc_i),
+    ) = (
+        it_ot.next(),
+        it_oq.next(),
+        it_oa.next(),
+        it_ol.next(),
+        it_oi.next(),
+    ) {
+        tiles.push(SatAdjTile {
+            ptend_loc_t,
+            ptend_loc_q,
+            ptend_loc_a,
+            ptend_loc_l,
+            ptend_loc_i,
+        });
+    }
 
     dispatch_supersat_env!(constants, moist_constants, cloud_constants, |env| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
-            for j in start..end {
+        let run_tile = |mut tile: SatAdjTile<'_, T>| {
+            let j0 = tile.ptend_loc_t.col_start();
+            let width = tile.ptend_loc_t.width();
+            for lj in 0..width {
+                let j = j0 + lj;
                 let ps = p_h[nlev * ncol + j].to_f64();
                 for k in top_level..nlev {
                     let idx = k * ncol + j;
@@ -1550,18 +1616,19 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
                         dt,
                         env,
                     );
-                    // SAFETY: All five output arrays have length `n_full = nlev * ncol`;
-                    // `k < nlev` and `j in start..end` belongs exclusively to this tile.
-                    unsafe {
-                        p_ot.write(idx, T::from_f64(ot));
-                        p_oq.write(idx, T::from_f64(oq));
-                        p_oa.write(idx, T::from_f64(oa));
-                        p_ol.write(idx, T::from_f64(ol));
-                        p_oi.write(idx, T::from_f64(oi));
-                    }
+                    tile.ptend_loc_t.set_local(k, lj, T::from_f64(ot));
+                    tile.ptend_loc_q.set_local(k, lj, T::from_f64(oq));
+                    tile.ptend_loc_a.set_local(k, lj, T::from_f64(oa));
+                    tile.ptend_loc_l.set_local(k, lj, T::from_f64(ol));
+                    tile.ptend_loc_i.set_local(k, lj, T::from_f64(oi));
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }

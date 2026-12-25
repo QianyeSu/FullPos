@@ -3443,12 +3443,9 @@ fn eval_vordiv_at_points_into<T: FullposFloat>(
 /// Return `&[f64]` without copying when `T` is `f64`.
 #[inline]
 fn slice_as_f64<T: FullposFloat>(s: &[T]) -> Option<&[f64]> {
-    if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f64>() {
-        // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` proves `T` is `f64`,
-        // with identical layout and lifetime as `s`.
-        Some(unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<f64>(), s.len()) })
-    } else {
-        None
+    match T::as_float_slice(s) {
+        fullpos_core::FloatSliceRef::F64(f) => Some(f),
+        fullpos_core::FloatSliceRef::F32(_) => None,
     }
 }
 

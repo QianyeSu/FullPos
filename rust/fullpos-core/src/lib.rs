@@ -6,6 +6,7 @@
 //! - [`grid`]: [`GaussianGridSpec`], [`octahedral_pl`], [`regular_pl`], and [`nspec2_for_truncation`].
 //! - [`error`]: Unified [`FullposError`] and [`Result`].
 
+pub mod col_tile;
 pub mod constants;
 pub mod error;
 pub mod fast_math;
@@ -20,6 +21,7 @@ pub mod thermo;
 pub mod thermo_constants;
 pub mod thread_pool;
 
+pub use col_tile::{split_col_tiles, split_opt_col_tiles, ColTileMut};
 pub use error::{FullposError, Result};
 pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpec};
 pub use healpix::{fij_corner_to_z_lon, healpix_reorder_batch, HealpixGridSpec, HealpixOrder};
@@ -46,7 +48,7 @@ pub use planner::{
     CgroupLevelSample, MultiStageRechunkPlan, PlannerPolicy, RechunkStage, StreamingRechunkPlan,
     SystemMemoryInfo, WorkerPoolPlan,
 };
-pub use precision::{FullposFloat, PAR_WORK_THRESHOLD};
+pub use precision::{FloatSliceRef, FullposFloat, PAR_WORK_THRESHOLD};
 pub use runtime_config::{
     reset_runtime_config, set_runtime_config, snapshot as runtime_config_snapshot, RuntimeConfig,
     RuntimeConfigUpdate,

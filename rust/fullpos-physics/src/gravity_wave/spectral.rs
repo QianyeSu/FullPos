@@ -11,15 +11,17 @@ use fullpos_core::constants::{
     RZSTPO, RZSTR2, RZSTRA, RZTROP,
 };
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
+use rayon::prelude::*;
+
+use crate::convection::adaptive_tile_plan;
 
 use super::{
     column_has_finite_levels, column_has_finite_scalars, dispatch_gwd,
     dry_brunt_vaisala_sq_from_dgeom, fill_half_level_rho_and_n_from_geom, gwd_levels_from_strided,
     half_level_rho, interpolate_half_level_wind_temp, verify_all_lens, verify_len, verify_nlev_min,
-    ColTilePtr, GravityWaveConstSource, GravityWaveConstants, GwdLevels,
+    GravityWaveConstSource, GravityWaveConstants, GwdLevels,
 };
 
 /// Number of horizontal azimuth directions (`IAZIDIM = 4`: East, North, West, South).
@@ -753,10 +755,33 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
         return Ok(out);
     }
 
-    let p_tenu = ColTilePtr::new(&mut out.tenu);
-    let p_tenv = ColTilePtr::new(&mut out.tenv);
-    let p_flux_u = ColTilePtr::new(&mut out.flux_u);
-    let p_flux_v = ColTilePtr::new(&mut out.flux_v);
+    struct SpectralTile<'a, T> {
+        tenu: ColTileMut<'a, T>,
+        tenv: ColTileMut<'a, T>,
+        flux_u: ColTileMut<'a, T>,
+        flux_v: ColTileMut<'a, T>,
+    }
+
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_tenu = split_col_tiles(&mut out.tenu, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_tenv = split_col_tiles(&mut out.tenv, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_flux_u = split_col_tiles(&mut out.flux_u, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_flux_v = split_col_tiles(&mut out.flux_v, nlev + 1, ncol, tile_cols)?.into_iter();
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (Some(tenu), Some(tenv), Some(flux_u), Some(flux_v)) = (
+        it_tenu.next(),
+        it_tenv.next(),
+        it_flux_u.next(),
+        it_flux_v.next(),
+    ) {
+        tiles.push(SpectralTile {
+            tenu,
+            tenv,
+            flux_u,
+            flux_v,
+        });
+    }
 
     dispatch_gwd!(constants, gwd_constants, |tc, gc| {
         let dt = ptstep.unwrap_or_else(|| gc.gtphygwwms());
@@ -764,9 +789,12 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
         let levels_opt = levels.map(|lv| lv.clamp_for_nlev(nlev));
         let g = tc.g();
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let run_tile = |mut tile: SpectralTile<'_, T>| {
+            let j0 = tile.tenu.col_start();
+            let width = tile.tenu.width();
             let mut sc = SpectralTileScratch::new(nlev);
-            for j in start..end {
+            for lj in 0..width {
+                let j = j0 + lj;
                 let lv =
                     levels_opt.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
                 let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, _, _, T>(
@@ -774,55 +802,36 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                     dt, tc, gc, &tables, &mut sc,
                 ) else {
                     let nan = T::from_f64(f64::NAN);
-                    for k in 0..nlev {
-                        let idx = k * ncol + j;
-                        // SAFETY: `tenu` and `tenv` have length `nlev * ncol`; `k < nlev` and
-                        // `j in start..end` belongs exclusively to this worker's disjoint tile.
-                        unsafe {
-                            p_tenu.write(idx, nan);
-                            p_tenv.write(idx, nan);
-                        }
-                    }
-                    for k in 0..=nlev {
-                        let idx = k * ncol + j;
-                        // SAFETY: `flux_u` and `flux_v` have length `(nlev + 1) * ncol`; `k <= nlev`
-                        // and `j in start..end` belongs exclusively to this worker's disjoint tile.
-                        unsafe {
-                            p_flux_u.write(idx, nan);
-                            p_flux_v.write(idx, nan);
-                        }
-                    }
+                    tile.tenu.fill_col(lj, nan);
+                    tile.tenv.fill_col(lj, nan);
+                    tile.flux_u.fill_col(lj, nan);
+                    tile.flux_v.fill_col(lj, nan);
                     continue;
                 };
                 if max_kl == 0 {
                     continue;
                 }
                 for k in 1..=max_kl {
-                    let h_idx = k * ncol + j;
-                    // SAFETY: `flux_u` and `flux_v` have length `(nlev + 1) * ncol`; `max_kl <= nlev - 1`
-                    // and `j in start..end` belongs exclusively to this worker's disjoint tile.
-                    unsafe {
-                        p_flux_u.write(h_idx, T::from_f64(sc.flux_u[k]));
-                        p_flux_v.write(h_idx, T::from_f64(sc.flux_v[k]));
-                    }
+                    tile.flux_u.set_local(k, lj, T::from_f64(sc.flux_u[k]));
+                    tile.flux_v.set_local(k, lj, T::from_f64(sc.flux_v[k]));
                 }
                 for k in 0..=max_kl {
-                    let idx = k * ncol + j;
                     let dp_h = p_h[(k + 1) * ncol + j].to_f64() - p_h[k * ncol + j].to_f64();
                     if dp_h != 0.0 {
                         let zdelp = g / dp_h;
                         let tu = (sc.flux_u[k + 1] - sc.flux_u[k]) * zdelp;
                         let tv = (sc.flux_v[k + 1] - sc.flux_v[k]) * zdelp;
-                        // SAFETY: `tenu` and `tenv` have length `nlev * ncol`; `k <= max_kl <= nlev - 1`
-                        // and `j in start..end` belongs exclusively to this worker's disjoint tile.
-                        unsafe {
-                            p_tenu.write(idx, T::from_f64(tu));
-                            p_tenv.write(idx, T::from_f64(tv));
-                        }
+                        tile.tenu.set_local(k, lj, T::from_f64(tu));
+                        tile.tenv.set_local(k, lj, T::from_f64(tv));
                     }
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }

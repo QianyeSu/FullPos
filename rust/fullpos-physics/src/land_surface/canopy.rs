@@ -5,14 +5,12 @@
 
 use core::f64::consts::PI;
 
-use fullpos_core::streaming::{
-    for_each_col_tile, for_each_col_tile_work, should_parallelize, STREAM_TILE_COLS,
-};
+use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{clamp_max_nan, clamp_min_nan, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::convection::{verify_all_lens, verify_len, ColTilePtr};
+use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len};
 use crate::moist_thermo::{tetens_liquid_ice_es_and_desu, MoistThermoConstants};
 
 use super::{
@@ -483,20 +481,74 @@ pub fn diagnose_surface_canopy_resistance_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_qs = ColTilePtr::new(&mut out.qs);
-    let p_dqs = ColTilePtr::new(&mut out.dqs_dt);
-    let p_qsam = ColTilePtr::new(&mut out.qsam);
-    let p_cpts = ColTilePtr::new(&mut out.cpts);
-    let p_wetb = ColTilePtr::new(&mut out.wetb);
-    let p_wetl = ColTilePtr::new(&mut out.wetl);
-    let p_wetlu = ColTilePtr::new(&mut out.wetlu);
-    let p_weth = ColTilePtr::new(&mut out.weth);
-    let p_weths = ColTilePtr::new(&mut out.weths);
+    struct CanopyResTile<'a, T> {
+        start: usize,
+        qs: &'a mut [T],
+        dqs_dt: &'a mut [T],
+        qsam: &'a mut [T],
+        cpts: &'a mut [T],
+        wetb: &'a mut [T],
+        wetl: &'a mut [T],
+        wetlu: &'a mut [T],
+        weth: &'a mut [T],
+        weths: &'a mut [T],
+    }
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(klevs), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(klevs));
+    let mut it_qs = out.qs.chunks_mut(tile_cols);
+    let mut it_dqs = out.dqs_dt.chunks_mut(tile_cols);
+    let mut it_qsam = out.qsam.chunks_mut(tile_cols);
+    let mut it_cpts = out.cpts.chunks_mut(tile_cols);
+    let mut it_wetb = out.wetb.chunks_mut(tile_cols);
+    let mut it_wetl = out.wetl.chunks_mut(tile_cols);
+    let mut it_wetlu = out.wetlu.chunks_mut(tile_cols);
+    let mut it_weth = out.weth.chunks_mut(tile_cols);
+    let mut it_weths = out.weths.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    let mut start = 0usize;
+    while let (
+        Some(qs),
+        Some(dqs_dt),
+        Some(qsam),
+        Some(cpts),
+        Some(wetb),
+        Some(wetl),
+        Some(wetlu),
+        Some(weth),
+        Some(weths),
+    ) = (
+        it_qs.next(),
+        it_dqs.next(),
+        it_qsam.next(),
+        it_cpts.next(),
+        it_wetb.next(),
+        it_wetl.next(),
+        it_wetlu.next(),
+        it_weth.next(),
+        it_weths.next(),
+    ) {
+        let w = qs.len();
+        tiles.push(CanopyResTile {
+            start,
+            qs,
+            dqs_dt,
+            qsam,
+            cpts,
+            wetb,
+            wetl,
+            wetlu,
+            weth,
+            weths,
+        });
+        start += w;
+    }
+
+    let run_tile = |out_tile: CanopyResTile<'_, T>| {
         let mut wsa_col = vec![0.0_f64; klevs];
         let mut tsa_col = vec![0.0_f64; klevs];
-        for j in start..end {
+        for lj in 0..out_tile.qs.len() {
+            let j = out_tile.start + lj;
             for k in 0..klevs {
                 let idx = k * ncol + j;
                 wsa_col[k] = wsa_m1m[idx].to_f64();
@@ -539,21 +591,22 @@ pub fn diagnose_surface_canopy_resistance_batch_with_constants<T: FullposFloat>(
                 weth_in.map(|s| s[j].to_f64()),
                 weths_in.map(|s| s[j].to_f64()),
             );
-            // SAFETY: All nine output arrays have length `n` and `j in start..end`
-            // belongs exclusively to this worker's disjoint tile of `0..n`.
-            unsafe {
-                p_qs.write(j, T::from_f64(res[0]));
-                p_dqs.write(j, T::from_f64(res[1]));
-                p_qsam.write(j, T::from_f64(res[2]));
-                p_cpts.write(j, T::from_f64(res[3]));
-                p_wetb.write(j, T::from_f64(res[4]));
-                p_wetl.write(j, T::from_f64(res[5]));
-                p_wetlu.write(j, T::from_f64(res[6]));
-                p_weth.write(j, T::from_f64(res[7]));
-                p_weths.write(j, T::from_f64(res[8]));
-            }
+            out_tile.qs[lj] = T::from_f64(res[0]);
+            out_tile.dqs_dt[lj] = T::from_f64(res[1]);
+            out_tile.qsam[lj] = T::from_f64(res[2]);
+            out_tile.cpts[lj] = T::from_f64(res[3]);
+            out_tile.wetb[lj] = T::from_f64(res[4]);
+            out_tile.wetl[lj] = T::from_f64(res[5]);
+            out_tile.wetlu[lj] = T::from_f64(res[6]);
+            out_tile.weth[lj] = T::from_f64(res[7]);
+            out_tile.weths[lj] = T::from_f64(res[8]);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -778,16 +831,62 @@ pub fn diagnose_surface_evap_partition_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_cpts = ColTilePtr::new(&mut out.cpts);
-    let p_csat = ColTilePtr::new(&mut out.csat);
-    let p_cair = ColTilePtr::new(&mut out.cair);
-    let p_cptsu = ColTilePtr::new(&mut out.cptsu);
-    let p_csatu = ColTilePtr::new(&mut out.csatu);
-    let p_cairu = ColTilePtr::new(&mut out.cairu);
-    let p_csnw = ColTilePtr::new(&mut out.csnw);
+    struct EvapTile<'a, T> {
+        start: usize,
+        cpts: &'a mut [T],
+        csat: &'a mut [T],
+        cair: &'a mut [T],
+        cptsu: &'a mut [T],
+        csatu: &'a mut [T],
+        cairu: &'a mut [T],
+        csnw: &'a mut [T],
+    }
 
-    for_each_col_tile(n, |start, end| {
-        for i in start..end {
+    let (par, tile_cols) = adaptive_tile_plan(n, n);
+    let mut it_cpts = out.cpts.chunks_mut(tile_cols);
+    let mut it_csat = out.csat.chunks_mut(tile_cols);
+    let mut it_cair = out.cair.chunks_mut(tile_cols);
+    let mut it_cptsu = out.cptsu.chunks_mut(tile_cols);
+    let mut it_csatu = out.csatu.chunks_mut(tile_cols);
+    let mut it_cairu = out.cairu.chunks_mut(tile_cols);
+    let mut it_csnw = out.csnw.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(n.div_ceil(tile_cols));
+    let mut start = 0usize;
+    while let (
+        Some(cpts),
+        Some(csat),
+        Some(cair),
+        Some(cptsu),
+        Some(csatu),
+        Some(cairu),
+        Some(csnw),
+    ) = (
+        it_cpts.next(),
+        it_csat.next(),
+        it_cair.next(),
+        it_cptsu.next(),
+        it_csatu.next(),
+        it_cairu.next(),
+        it_csnw.next(),
+    ) {
+        let w = cpts.len();
+        tiles.push(EvapTile {
+            start,
+            cpts,
+            csat,
+            cair,
+            cptsu,
+            csatu,
+            cairu,
+            csnw,
+        });
+        start += w;
+    }
+
+    let run_tile = |out_tile: EvapTile<'_, T>| {
+        for lj in 0..out_tile.cpts.len() {
+            let i = out_tile.start + lj;
             let res = vevap_point_core(
                 &env,
                 tile,
@@ -806,19 +905,20 @@ pub fn diagnose_surface_evap_partition_batch_with_constants<T: FullposFloat>(
                 weth[i].to_f64(),
                 weths[i].to_f64(),
             );
-            // SAFETY: All seven output arrays have length `n` and `i in start..end`
-            // belongs exclusively to this worker's disjoint tile of `0..n`.
-            unsafe {
-                p_cpts.write(i, T::from_f64(res[0]));
-                p_csat.write(i, T::from_f64(res[1]));
-                p_cair.write(i, T::from_f64(res[2]));
-                p_cptsu.write(i, T::from_f64(res[3]));
-                p_csatu.write(i, T::from_f64(res[4]));
-                p_cairu.write(i, T::from_f64(res[5]));
-                p_csnw.write(i, T::from_f64(res[6]));
-            }
+            out_tile.cpts[lj] = T::from_f64(res[0]);
+            out_tile.csat[lj] = T::from_f64(res[1]);
+            out_tile.cair[lj] = T::from_f64(res[2]);
+            out_tile.cptsu[lj] = T::from_f64(res[3]);
+            out_tile.csatu[lj] = T::from_f64(res[4]);
+            out_tile.cairu[lj] = T::from_f64(res[5]);
+            out_tile.csnw[lj] = T::from_f64(res[6]);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }

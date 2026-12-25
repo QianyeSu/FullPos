@@ -786,38 +786,48 @@ fn correct_surface_orography_impl<T: FullposFloat>(
     const CHUNK: usize = 4_096;
     if should_parallelize(n) {
         // Compute in parallel chunks without intermediate Vec<(f64;5)> allocation.
-        let nchunks = n.div_ceil(CHUNK);
-        let sp_ptr = sp_out.as_mut().map(|v| v.as_mut_ptr() as usize);
-        let t2m_ptr = t2m_out.as_mut().map(|v| v.as_mut_ptr() as usize);
-        let ts_ptr = ts_out.as_mut().map(|v| v.as_mut_ptr() as usize);
-        let q2m_ptr = q2m_out.as_mut().map(|v| v.as_mut_ptr() as usize);
-        let rh2m_ptr = rh2m_out.as_mut().map(|v| v.as_mut_ptr() as usize);
+        let sp_tiles = fullpos_core::split_opt_col_tiles(sp_out.as_deref_mut(), 1, n, CHUNK)?;
+        let t2m_tiles = fullpos_core::split_opt_col_tiles(t2m_out.as_deref_mut(), 1, n, CHUNK)?;
+        let ts_tiles = fullpos_core::split_opt_col_tiles(ts_out.as_deref_mut(), 1, n, CHUNK)?;
+        let q2m_tiles = fullpos_core::split_opt_col_tiles(q2m_out.as_deref_mut(), 1, n, CHUNK)?;
+        let rh2m_tiles = fullpos_core::split_opt_col_tiles(rh2m_out.as_deref_mut(), 1, n, CHUNK)?;
 
-        (0..nchunks).into_par_iter().for_each(|c| {
-            let start = c * CHUNK;
-            let end = (start + CHUNK).min(n);
-            for i in start..end {
-                let (v_sp, v_t2m, v_ts, v_q2m, v_rh2m) = compute_point(i);
-                // SAFETY: Each chunk `[start..end)` is strictly disjoint across parallel iterations.
-                unsafe {
-                    if let Some(p) = sp_ptr {
-                        *(p as *mut T).add(i) = T::from_f64(v_sp);
+        sp_tiles
+            .into_par_iter()
+            .zip(t2m_tiles)
+            .zip(ts_tiles)
+            .zip(q2m_tiles)
+            .zip(rh2m_tiles)
+            .enumerate()
+            .for_each(
+                |(c, ((((mut sp_t, mut t2m_t), mut ts_t), mut q2m_t), mut rh2m_t))| {
+                    let start = c * CHUNK;
+                    let tile_len = (n - start).min(CHUNK);
+                    let mut sp_s = sp_t.as_mut().map(|t| t.level_mut(0));
+                    let mut t2m_s = t2m_t.as_mut().map(|t| t.level_mut(0));
+                    let mut ts_s = ts_t.as_mut().map(|t| t.level_mut(0));
+                    let mut q2m_s = q2m_t.as_mut().map(|t| t.level_mut(0));
+                    let mut rh2m_s = rh2m_t.as_mut().map(|t| t.level_mut(0));
+                    for lj in 0..tile_len {
+                        let (v_sp, v_t2m, v_ts, v_q2m, v_rh2m) = compute_point(start + lj);
+                        if let Some(ref mut s) = sp_s {
+                            s[lj] = T::from_f64(v_sp);
+                        }
+                        if let Some(ref mut s) = t2m_s {
+                            s[lj] = T::from_f64(v_t2m);
+                        }
+                        if let Some(ref mut s) = ts_s {
+                            s[lj] = T::from_f64(v_ts);
+                        }
+                        if let Some(ref mut s) = q2m_s {
+                            s[lj] = T::from_f64(v_q2m);
+                        }
+                        if let Some(ref mut s) = rh2m_s {
+                            s[lj] = T::from_f64(v_rh2m);
+                        }
                     }
-                    if let Some(p) = t2m_ptr {
-                        *(p as *mut T).add(i) = T::from_f64(v_t2m);
-                    }
-                    if let Some(p) = ts_ptr {
-                        *(p as *mut T).add(i) = T::from_f64(v_ts);
-                    }
-                    if let Some(p) = q2m_ptr {
-                        *(p as *mut T).add(i) = T::from_f64(v_q2m);
-                    }
-                    if let Some(p) = rh2m_ptr {
-                        *(p as *mut T).add(i) = T::from_f64(v_rh2m);
-                    }
-                }
-            }
-        });
+                },
+            );
     } else {
         for i in 0..n {
             let (v_sp, v_t2m, v_ts, v_q2m, v_rh2m) = compute_point(i);
@@ -1837,30 +1847,25 @@ fn diagnose_surface_achmt_impl<T: FullposFloat>(
 
     const CHUNK: usize = 4_096;
     if should_parallelize(n) {
-        let nchunks = n.div_ceil(CHUNK);
-        let p_t = t2m.as_mut_ptr() as usize;
-        let p_q = q2m.as_mut_ptr() as usize;
-        let p_rh = rh2m.as_mut_ptr() as usize;
-        let p_u = u10m.as_mut_ptr() as usize;
-        let p_v = v10m.as_mut_ptr() as usize;
-        let p_ff = wind_speed_10m.as_mut_ptr() as usize;
-
-        (0..nchunks).into_par_iter().for_each(|c| {
-            let start = c * CHUNK;
-            let end = (start + CHUNK).min(n);
-            for i in start..end {
-                let (vt, vq, vrh, vu, vv, vff) = compute_point(i);
-                // SAFETY: Chunks `[start..end)` are pairwise disjoint.
-                unsafe {
-                    *(p_t as *mut T).add(i) = T::from_f64(vt);
-                    *(p_q as *mut T).add(i) = T::from_f64(vq);
-                    *(p_rh as *mut T).add(i) = T::from_f64(vrh);
-                    *(p_u as *mut T).add(i) = T::from_f64(vu);
-                    *(p_v as *mut T).add(i) = T::from_f64(vv);
-                    *(p_ff as *mut T).add(i) = T::from_f64(vff);
+        t2m.par_chunks_mut(CHUNK)
+            .zip(q2m.par_chunks_mut(CHUNK))
+            .zip(rh2m.par_chunks_mut(CHUNK))
+            .zip(u10m.par_chunks_mut(CHUNK))
+            .zip(v10m.par_chunks_mut(CHUNK))
+            .zip(wind_speed_10m.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(c, (((((t_c, q_c), rh_c), u_c), v_c), ff_c))| {
+                let start = c * CHUNK;
+                for lj in 0..t_c.len() {
+                    let (vt, vq, vrh, vu, vv, vff) = compute_point(start + lj);
+                    t_c[lj] = T::from_f64(vt);
+                    q_c[lj] = T::from_f64(vq);
+                    rh_c[lj] = T::from_f64(vrh);
+                    u_c[lj] = T::from_f64(vu);
+                    v_c[lj] = T::from_f64(vv);
+                    ff_c[lj] = T::from_f64(vff);
                 }
-            }
-        });
+            });
     } else {
         for i in 0..n {
             let (vt, vq, vrh, vu, vv, vff) = compute_point(i);

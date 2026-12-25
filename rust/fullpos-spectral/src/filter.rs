@@ -8,7 +8,6 @@
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/suleg_mod.F90` (Schmidt
 //!   conformal stretching latitude map `ZSTRETMU`)
 
-use core::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
 
 use faer::linalg::matmul::matmul;
@@ -239,10 +238,9 @@ pub fn apply_cesaro_spectral<T: FullposFloat>(
         return Ok(Vec::new());
     }
 
-    let mut out = Vec::<T>::with_capacity(total);
-    let spare = &mut out.spare_capacity_mut()[..total];
+    let mut out = vec![T::ZERO; total];
 
-    let apply_field = |(src, dst): (&[T], &mut [MaybeUninit<T>])| {
+    let apply_field = |(src, dst): (&[T], &mut [T])| {
         let mut pos = 0_usize;
         for m in 0..=trunc {
             let prof_m = &profile[m..=trunc];
@@ -251,8 +249,8 @@ pub fn apply_cesaro_spectral<T: FullposFloat>(
             let dst_m = &mut dst[pos..pos + len2];
             for (k, &w) in prof_m.iter().enumerate() {
                 let j = 2 * k;
-                dst_m[j].write(T::from_f64(src_m[j].to_f64() * w));
-                dst_m[j + 1].write(T::from_f64(src_m[j + 1].to_f64() * w));
+                dst_m[j] = T::from_f64(src_m[j].to_f64() * w);
+                dst_m[j + 1] = T::from_f64(src_m[j + 1].to_f64() * w);
             }
             pos += len2;
         }
@@ -262,19 +260,15 @@ pub fn apply_cesaro_spectral<T: FullposFloat>(
     if should_parallelize(total) && nfld > 1 {
         coeffs
             .par_chunks_exact(nspec2)
-            .zip(spare.par_chunks_exact_mut(nspec2))
+            .zip(out.par_chunks_exact_mut(nspec2))
             .for_each(apply_field);
     } else {
         coeffs
             .chunks_exact(nspec2)
-            .zip(spare.chunks_exact_mut(nspec2))
+            .zip(out.chunks_exact_mut(nspec2))
             .for_each(apply_field);
     }
 
-    // SAFETY: Every element in `0..total` was initialized by `apply_field` across all `nfld` chunks.
-    unsafe {
-        out.set_len(total);
-    }
     Ok(out)
 }
 
@@ -419,63 +413,36 @@ pub fn apply_bandpass_spectral<T: FullposFloat>(
         return Ok(vec![T::ZERO; total]);
     }
 
-    let mut out = Vec::<T>::with_capacity(total);
-    let spare = &mut out.spare_capacity_mut()[..total];
-    let zero_mu = MaybeUninit::new(T::ZERO);
+    let mut out = vec![T::ZERO; total];
 
-    let apply_field = |(src, dst): (&[T], &mut [MaybeUninit<T>])| {
-        let prefix_end = spectral_m_offset(trunc, min_m);
-        if prefix_end > 0 {
-            dst[..prefix_end].fill(zero_mu);
-        }
-        let mut pos = prefix_end;
+    let apply_field = |(src, dst): (&[T], &mut [T])| {
+        let mut pos = spectral_m_offset(trunc, min_m);
         for m in min_m..=active_max_m {
             let len2 = 2 * (trunc + 1 - m);
             let n_lo = min_n.max(m);
             let n_hi = max_n;
-            let dst_m = &mut dst[pos..pos + len2];
-            let src_m = &src[pos..pos + len2];
-            if n_lo > n_hi {
-                dst_m.fill(zero_mu);
-            } else {
+            if n_lo <= n_hi {
                 let keep_start = 2 * (n_lo - m);
                 let keep_end = 2 * (n_hi - m + 1);
-                if keep_start > 0 {
-                    dst_m[..keep_start].fill(zero_mu);
-                }
-                for (d, &s) in dst_m[keep_start..keep_end]
-                    .iter_mut()
-                    .zip(&src_m[keep_start..keep_end])
-                {
-                    d.write(s);
-                }
-                if keep_end < len2 {
-                    dst_m[keep_end..].fill(zero_mu);
-                }
+                dst[pos + keep_start..pos + keep_end]
+                    .copy_from_slice(&src[pos + keep_start..pos + keep_end]);
             }
             pos += len2;
-        }
-        if pos < nspec2 {
-            dst[pos..].fill(zero_mu);
         }
     };
 
     if should_parallelize(total) && nfld > 1 {
         coeffs
             .par_chunks_exact(nspec2)
-            .zip(spare.par_chunks_exact_mut(nspec2))
+            .zip(out.par_chunks_exact_mut(nspec2))
             .for_each(apply_field);
     } else {
         coeffs
             .chunks_exact(nspec2)
-            .zip(spare.chunks_exact_mut(nspec2))
+            .zip(out.chunks_exact_mut(nspec2))
             .for_each(apply_field);
     }
 
-    // SAFETY: Every element in `0..total` was initialized by `apply_field` across all `nfld` chunks.
-    unsafe {
-        out.set_len(total);
-    }
     Ok(out)
 }
 

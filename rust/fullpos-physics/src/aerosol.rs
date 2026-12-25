@@ -21,11 +21,15 @@ use fullpos_core::constants::{RG, RMD, RNAVO, RPI};
 use fullpos_core::error::{FullposError, Result};
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::precision::FullposFloat;
-use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work, STREAM_TILE_COLS};
+use fullpos_core::streaming::STREAM_TILE_COLS;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
+use fullpos_core::{split_col_tiles, ColTileMut};
+use rayon::prelude::*;
+
+use crate::execution::adaptive_tile_plan;
 
 use crate::moist_thermo::{satur_qsat_with_moist_opt, MoistThermoConstants};
 
@@ -1567,36 +1571,30 @@ pub struct AerosolLidarBatch<T> {
     pub attenuated_satellite: Vec<T>,
 }
 
-#[derive(Clone, Copy)]
-struct TilePtr<T>(*mut T);
-
-// SAFETY: `TilePtr` wraps a mutable buffer pointer whose callers partition `0..ncol`
-// into disjoint `[start, end)` column tiles across `for_each_col_tile*` workers.
-unsafe impl<T: Send> Send for TilePtr<T> {}
-// SAFETY: Each concurrent worker accesses only indices belonging to its disjoint
-// `[start, end)` column tile, preventing data races and mutable aliasing.
-unsafe impl<T: Send> Sync for TilePtr<T> {}
-
-impl<T> TilePtr<T> {
-    #[inline(always)]
-    fn from_slice(buf: &mut [T]) -> Self {
-        Self(buf.as_mut_ptr())
+#[inline]
+fn run_3bin_tiles<T: FullposFloat, F: Fn(usize) -> [f64; 3] + Sync>(
+    out: &mut [T],
+    ncol: usize,
+    eval_col: F,
+) -> Result<()> {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol);
+    let tiles = split_col_tiles(out, 3, ncol, tile_cols)?;
+    let run_tile = |mut tile: ColTileMut<'_, T>| {
+        let start = tile.col_start();
+        let width = tile.width();
+        for lj in 0..width {
+            let flx = eval_col(start + lj);
+            tile.set_local(0, lj, T::from_f64(flx[0]));
+            tile.set_local(1, lj, T::from_f64(flx[1]));
+            tile.set_local(2, lj, T::from_f64(flx[2]));
+        }
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
     }
-
-    #[inline(always)]
-    unsafe fn write_at(self, idx: usize, val: T) {
-        // SAFETY: Caller guarantees `idx` is within the allocated buffer and disjoint across workers.
-        unsafe { self.0.add(idx).write(val) };
-    }
-
-    #[inline(always)]
-    unsafe fn read_at(self, idx: usize) -> T
-    where
-        T: Copy,
-    {
-        // SAFETY: Caller guarantees `idx` is initialized, within the buffer, and not concurrently mutated.
-        unsafe { self.0.add(idx).read() }
-    }
+    Ok(())
 }
 
 #[inline]
@@ -1905,40 +1903,30 @@ pub fn diagnose_sea_salt_emission_batch_with_constants<T: FullposFloat>(
     let tactic_prep = matches!(scheme, SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst)
         .then(|| SeaSaltTacticPrepared::new(&ac.c));
     let mut out = vec![T::ZERO; 3 * ncol];
-    let out_ptr = TilePtr::from_slice(&mut out);
-    for_each_col_tile(ncol, |start, end| {
-        let tactic_ref = tactic_prep.as_ref();
-        macro_rules! eval_loop {
-            ($sch:expr) => {
-                for j in start..end {
-                    let flx = eval_sea_salt_point_f64(
-                        wind10[j].to_f64(),
-                        lsm[j].to_f64(),
-                        lake_cover[j].to_f64(),
-                        sea_ice[j].to_f64(),
-                        sst[j].to_f64(),
-                        rh[j].to_f64(),
-                        $sch,
-                        &ac,
-                        tactic_ref,
-                    );
-                    // SAFETY: `out` has length `3 * ncol`, and `j in start..end` lies in a disjoint
-                    // column tile of `0..ncol`, so `{0,1,2} * ncol + j` are in bounds and thread-exclusive.
-                    unsafe {
-                        out_ptr.write_at(j, T::from_f64(flx[0]));
-                        out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
-                        out_ptr.write_at(2 * ncol + j, T::from_f64(flx[2]));
-                    }
-                }
-            };
-        }
-        match scheme {
-            SeaSaltScheme::Gong => eval_loop!(SeaSaltScheme::Gong),
-            SeaSaltScheme::Grythe2014 => eval_loop!(SeaSaltScheme::Grythe2014),
-            SeaSaltScheme::Albert2016 => eval_loop!(SeaSaltScheme::Albert2016),
-            SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst => eval_loop!(scheme),
-        }
-    });
+    let tactic_ref = tactic_prep.as_ref();
+    macro_rules! eval_scheme {
+        ($sch:expr) => {
+            run_3bin_tiles(&mut out, ncol, |j| {
+                eval_sea_salt_point_f64(
+                    wind10[j].to_f64(),
+                    lsm[j].to_f64(),
+                    lake_cover[j].to_f64(),
+                    sea_ice[j].to_f64(),
+                    sst[j].to_f64(),
+                    rh[j].to_f64(),
+                    $sch,
+                    &ac,
+                    tactic_ref,
+                )
+            })?
+        };
+    }
+    match scheme {
+        SeaSaltScheme::Gong => eval_scheme!(SeaSaltScheme::Gong),
+        SeaSaltScheme::Grythe2014 => eval_scheme!(SeaSaltScheme::Grythe2014),
+        SeaSaltScheme::Albert2016 => eval_scheme!(SeaSaltScheme::Albert2016),
+        SeaSaltScheme::Tactic | SeaSaltScheme::TacticNoSst => eval_scheme!(scheme),
+    }
     Ok(out)
 }
 
@@ -2367,33 +2355,23 @@ pub fn diagnose_dust_emission_potential_batch_with_scheme<T: FullposFloat>(
     }
     let (g, ac) = resolve_g_and_aerosol(constants, aerosol_constants)?;
     let mut out = vec![T::ZERO; 3 * ncol];
-    let out_ptr = TilePtr::from_slice(&mut out);
 
     match scheme {
         DustEmissionScheme::Cy49r1 => {
-            for_each_col_tile(ncol, |start, end| {
-                for j in start..end {
-                    let flx = eval_dust_cy49r1_point(
-                        u_star[j].to_f64(),
-                        wind_gust[j].to_f64(),
-                        bare_soil_frac[j].to_f64(),
-                        clay_frac[j].to_f64(),
-                        soil_moisture[j].to_f64(),
-                        snow_depth[j].to_f64(),
-                        z0m[j].to_f64(),
-                        rho_air[j].to_f64(),
-                        g,
-                        &ac,
-                    );
-                    // SAFETY: `out` has length `3 * ncol` and `j in start..end` belongs exclusively
-                    // to this worker's tile of `0..ncol`, so `{0,1,2} * ncol + j` do not alias or exceed bounds.
-                    unsafe {
-                        out_ptr.write_at(j, T::from_f64(flx[0]));
-                        out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
-                        out_ptr.write_at(2 * ncol + j, T::from_f64(flx[2]));
-                    }
-                }
-            });
+            run_3bin_tiles(&mut out, ncol, |j| {
+                eval_dust_cy49r1_point(
+                    u_star[j].to_f64(),
+                    wind_gust[j].to_f64(),
+                    bare_soil_frac[j].to_f64(),
+                    clay_frac[j].to_f64(),
+                    soil_moisture[j].to_f64(),
+                    snow_depth[j].to_f64(),
+                    z0m[j].to_f64(),
+                    rho_air[j].to_f64(),
+                    g,
+                    &ac,
+                )
+            })?;
         }
         DustEmissionScheme::Tactic => {
             let owned_tables;
@@ -2404,31 +2382,22 @@ pub fn diagnose_dust_emission_potential_batch_with_scheme<T: FullposFloat>(
                 owned_tables = Box::new(DustTacticTables::new(g, &ac.c));
                 &owned_tables
             };
-            for_each_col_tile(ncol, |start, end| {
-                for j in start..end {
-                    let flx = eval_dust_tactic_point(
-                        wind_gust[j].to_f64(),
-                        bare_soil_frac[j].to_f64(),
-                        clay_frac[j].to_f64(),
-                        sand_frac.map(|s| s[j].to_f64()),
-                        lsm.map(|m| m[j].to_f64()),
-                        soil_moisture[j].to_f64(),
-                        snow_depth[j].to_f64(),
-                        z0m[j].to_f64(),
-                        rho_air[j].to_f64(),
-                        g,
-                        &ac.c,
-                        tables,
-                    );
-                    // SAFETY: `out` has length `3 * ncol` and `j in start..end` belongs exclusively
-                    // to this worker's tile of `0..ncol`, so `{0,1,2} * ncol + j` do not alias or exceed bounds.
-                    unsafe {
-                        out_ptr.write_at(j, T::from_f64(flx[0]));
-                        out_ptr.write_at(ncol + j, T::from_f64(flx[1]));
-                        out_ptr.write_at(2 * ncol + j, T::from_f64(flx[2]));
-                    }
-                }
-            });
+            run_3bin_tiles(&mut out, ncol, |j| {
+                eval_dust_tactic_point(
+                    wind_gust[j].to_f64(),
+                    bare_soil_frac[j].to_f64(),
+                    clay_frac[j].to_f64(),
+                    sand_frac.map(|s| s[j].to_f64()),
+                    lsm.map(|m| m[j].to_f64()),
+                    soil_moisture[j].to_f64(),
+                    snow_depth[j].to_f64(),
+                    z0m[j].to_f64(),
+                    rho_air[j].to_f64(),
+                    g,
+                    &ac.c,
+                    tables,
+                )
+            })?;
         }
     }
     Ok(out)
@@ -2681,57 +2650,96 @@ struct Optics550Kernel<'a, T> {
     ncol: usize,
     ss_rh80_flag: bool,
     mc_opt: Option<&'a MoistThermoConstants>,
-    extinction_m1: TilePtr<T>,
-    aod_550: TilePtr<T>,
-    ssa_550: TilePtr<T>,
-    asymmetry_550: TilePtr<T>,
-    total_aod_550: TilePtr<T>,
+    extinction_m1: &'a mut [T],
+    aod_550: &'a mut [T],
+    ssa_550: &'a mut [T],
+    asymmetry_550: &'a mut [T],
+    total_aod_550: &'a mut [T],
 }
 
 impl<T: FullposFloat> AerosolDispatch for Optics550Kernel<'_, T> {
     fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()> {
+        struct Optics550Tile<'a, T> {
+            extinction_m1: ColTileMut<'a, T>,
+            aod_550: ColTileMut<'a, T>,
+            ssa_550: ColTileMut<'a, T>,
+            asymmetry_550: ColTileMut<'a, T>,
+            total_aod_550: &'a mut [T],
+        }
+
         let ncol = self.ncol;
         let nlev = self.nlev;
         let ss_fac = resolve_ss_mass_factor(self.ss_rh80_flag, ac);
         let inv_g = 1.0 / tc.g();
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+        let tiles: Vec<Optics550Tile<'_, T>> =
+            split_col_tiles(self.extinction_m1, nlev, ncol, tile_cols)?
+                .into_iter()
+                .zip(split_col_tiles(self.aod_550, nlev, ncol, tile_cols)?)
+                .zip(split_col_tiles(self.ssa_550, nlev, ncol, tile_cols)?)
+                .zip(split_col_tiles(self.asymmetry_550, nlev, ncol, tile_cols)?)
+                .zip(self.total_aod_550.chunks_mut(tile_cols))
+                .map(
+                    |((((extinction_m1, aod_550), ssa_550), asymmetry_550), total_aod_550)| {
+                        Optics550Tile {
+                            extinction_m1,
+                            aod_550,
+                            ssa_550,
+                            asymmetry_550,
+                            total_aod_550,
+                        }
+                    },
+                )
+                .collect();
+
+        let p = self.p;
+        let dp = self.dp;
+        let t = self.t;
+        let q = self.q;
+        let species = self.species;
+        let mc_opt = self.mc_opt;
+
+        let run_tile = |mut tile: Optics550Tile<'_, T>| {
+            let start = tile.extinction_m1.col_start();
+            let width = tile.extinction_m1.width();
             let mut col_aod = [0.0_f64; STREAM_TILE_COLS];
             for k in 0..nlev {
                 let row = k * ncol;
-                for (off, j) in (start..end).enumerate() {
-                    let idx = row + j;
-                    let mmr = read_species_at(&self.species, idx);
+                let r_ext = tile.extinction_m1.level_mut(k);
+                let r_aod = tile.aod_550.level_mut(k);
+                let r_ssa = tile.ssa_550.level_mut(k);
+                let r_asy = tile.asymmetry_550.level_mut(k);
+                for lj in 0..width {
+                    let idx = row + start + lj;
+                    let mmr = read_species_at(&species, idx);
                     let (ext, aod, ssa, asy) = eval_optics_550_cell(
-                        self.p[idx].to_f64(),
-                        self.dp[idx].to_f64(),
-                        self.t[idx].to_f64(),
-                        self.q[idx].to_f64(),
+                        p[idx].to_f64(),
+                        dp[idx].to_f64(),
+                        t[idx].to_f64(),
+                        q[idx].to_f64(),
                         mmr,
                         ss_fac,
                         inv_g,
                         tc,
-                        self.mc_opt,
+                        mc_opt,
                         ac,
                     );
-                    col_aod[off] += aod;
-                    // SAFETY: All four 3D output buffers have length `nlev * ncol`; `k < nlev` and
-                    // `j in start..end` is in a disjoint tile of `0..ncol`, so `idx = k * ncol + j`
-                    // is in bounds and thread-exclusive.
-                    unsafe {
-                        self.extinction_m1.write_at(idx, T::from_f64(ext));
-                        self.aod_550.write_at(idx, T::from_f64(aod));
-                        self.ssa_550.write_at(idx, T::from_f64(ssa));
-                        self.asymmetry_550.write_at(idx, T::from_f64(asy));
-                    }
+                    col_aod[lj] += aod;
+                    r_ext[lj] = T::from_f64(ext);
+                    r_aod[lj] = T::from_f64(aod);
+                    r_ssa[lj] = T::from_f64(ssa);
+                    r_asy[lj] = T::from_f64(asy);
                 }
             }
-            for (off, j) in (start..end).enumerate() {
-                // SAFETY: `total_aod_550` has length `ncol` and `j in start..end` is disjoint across tiles.
-                unsafe {
-                    self.total_aod_550.write_at(j, T::from_f64(col_aod[off]));
-                }
+            for (lj, dst) in tile.total_aod_550.iter_mut().enumerate() {
+                *dst = T::from_f64(col_aod[lj]);
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -2781,11 +2789,11 @@ pub fn diagnose_aerosol_optics_550nm_batch_with_constants<T: FullposFloat>(
         ncol,
         ss_rh80_flag,
         mc_opt,
-        extinction_m1: TilePtr::from_slice(&mut extinction_m1),
-        aod_550: TilePtr::from_slice(&mut aod_550),
-        ssa_550: TilePtr::from_slice(&mut ssa_550),
-        asymmetry_550: TilePtr::from_slice(&mut asymmetry_550),
-        total_aod_550: TilePtr::from_slice(&mut total_aod_550),
+        extinction_m1: &mut extinction_m1,
+        aod_550: &mut aod_550,
+        ssa_550: &mut ssa_550,
+        asymmetry_550: &mut asymmetry_550,
+        total_aod_550: &mut total_aod_550,
     };
     dispatch_aerosol(constants, aerosol_constants, kernel)?;
 
@@ -2994,14 +3002,21 @@ struct Lidar532Kernel<'a, T> {
     nlev: usize,
     ncol: usize,
     ss_rh80_flag: bool,
-    backscatter_mol: TilePtr<T>,
-    backscatter_aer: TilePtr<T>,
-    attenuated_surface: TilePtr<T>,
-    attenuated_satellite: TilePtr<T>,
+    backscatter_mol: &'a mut [T],
+    backscatter_aer: &'a mut [T],
+    attenuated_surface: &'a mut [T],
+    attenuated_satellite: &'a mut [T],
 }
 
 impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
     fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()> {
+        struct Lidar532Tile<'a, T> {
+            backscatter_mol: ColTileMut<'a, T>,
+            backscatter_aer: ColTileMut<'a, T>,
+            attenuated_surface: ColTileMut<'a, T>,
+            attenuated_satellite: ColTileMut<'a, T>,
+        }
+
         let ncol = self.ncol;
         let nlev = self.nlev;
         let ss_fac = resolve_ss_mass_factor(self.ss_rh80_flag, ac);
@@ -3013,19 +3028,67 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
         let rlicls = ac.lidar_rlicls();
         let max_two_way_tau = ac.lidar_max_two_way_tau();
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+        let tiles: Vec<Lidar532Tile<'_, T>> =
+            split_col_tiles(self.backscatter_mol, nlev, ncol, tile_cols)?
+                .into_iter()
+                .zip(split_col_tiles(
+                    self.backscatter_aer,
+                    nlev,
+                    ncol,
+                    tile_cols,
+                )?)
+                .zip(split_col_tiles(
+                    self.attenuated_surface,
+                    nlev,
+                    ncol,
+                    tile_cols,
+                )?)
+                .zip(split_col_tiles(
+                    self.attenuated_satellite,
+                    nlev,
+                    ncol,
+                    tile_cols,
+                )?)
+                .map(
+                    |(
+                        ((backscatter_mol, backscatter_aer), attenuated_surface),
+                        attenuated_satellite,
+                    )| Lidar532Tile {
+                        backscatter_mol,
+                        backscatter_aer,
+                        attenuated_surface,
+                        attenuated_satellite,
+                    },
+                )
+                .collect();
+
+        let p = self.p;
+        let dp = self.dp;
+        let dz = self.dz;
+        let t = self.t;
+        let species = self.species;
+        let rh = self.rh;
+
+        let run_tile = |mut tile: Lidar532Tile<'_, T>| {
+            let start = tile.backscatter_mol.col_start();
+            let width = tile.backscatter_mol.width();
             let mut path_top = [0.0_f64; STREAM_TILE_COLS];
             for k in 0..nlev {
                 let row = k * ncol;
-                for (off, j) in (start..end).enumerate() {
-                    let idx = row + j;
-                    let mmr = read_species_at(&self.species, idx);
+                let r_mol = tile.backscatter_mol.level_mut(k);
+                let r_aer = tile.backscatter_aer.level_mut(k);
+                let r_sat = tile.attenuated_satellite.level_mut(k);
+                let r_sfc = tile.attenuated_surface.level_mut(k);
+                for lj in 0..width {
+                    let idx = row + start + lj;
+                    let mmr = read_species_at(&species, idx);
                     let (bsc_mol, bsc_aer, two_way_tau) = eval_lidar_532_cell(
-                        self.p[idx].to_f64(),
-                        self.dp[idx].to_f64(),
-                        self.dz[idx].to_f64(),
-                        self.t[idx].to_f64(),
-                        self.rh[idx].to_f64(),
+                        p[idx].to_f64(),
+                        dp[idx].to_f64(),
+                        dz[idx].to_f64(),
+                        t[idx].to_f64(),
+                        rh[idx].to_f64(),
                         mmr,
                         ss_fac,
                         inv_g,
@@ -3033,58 +3096,48 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                         mol_bsc_fac,
                         ac,
                     );
-                    path_top[off] += two_way_tau;
-                    let clamped_top = if path_top[off] > max_two_way_tau {
+                    path_top[lj] += two_way_tau;
+                    let clamped_top = if path_top[lj] > max_two_way_tau {
                         max_two_way_tau
                     } else {
-                        path_top[off]
+                        path_top[lj]
                     };
                     let tr_top = fast_exp_f64(-clamped_top);
                     let sat = rlicls * (bsc_aer + bsc_mol) * tr_top;
-                    // SAFETY: All four output buffers have length `nlev * ncol`; `k < nlev` and
-                    // `j in start..end` is in a disjoint tile of `0..ncol`, so `idx = k * ncol + j`
-                    // is in bounds and exclusively owned by this worker.
-                    unsafe {
-                        self.backscatter_mol.write_at(idx, T::from_f64(bsc_mol));
-                        self.backscatter_aer.write_at(idx, T::from_f64(bsc_aer));
-                        self.attenuated_satellite.write_at(idx, T::from_f64(sat));
-                        // Temporarily stage per-layer two-way optical depth for bottom-up pass.
-                        self.attenuated_surface
-                            .write_at(idx, T::from_f64(two_way_tau));
-                    }
+                    r_mol[lj] = T::from_f64(bsc_mol);
+                    r_aer[lj] = T::from_f64(bsc_aer);
+                    r_sat[lj] = T::from_f64(sat);
+                    // Temporarily stage per-layer two-way optical depth for bottom-up pass.
+                    r_sfc[lj] = T::from_f64(two_way_tau);
                 }
             }
 
             let mut path_sfc = [0.0_f64; STREAM_TILE_COLS];
             for k in (0..nlev).rev() {
-                let row = k * ncol;
-                for (off, j) in (start..end).enumerate() {
-                    let idx = row + j;
-                    // SAFETY: `idx = k * ncol + j < nlev * ncol` was initialized in the top-down pass
-                    // above and belongs solely to this worker's disjoint column tile `start..end`.
-                    let (two_way_tau, bsc_aer, bsc_mol) = unsafe {
-                        (
-                            self.attenuated_surface.read_at(idx).to_f64(),
-                            self.backscatter_aer.read_at(idx).to_f64(),
-                            self.backscatter_mol.read_at(idx).to_f64(),
-                        )
-                    };
-                    path_sfc[off] += two_way_tau;
-                    let clamped_sfc = if path_sfc[off] > max_two_way_tau {
+                let r_mol = tile.backscatter_mol.level(k);
+                let r_aer = tile.backscatter_aer.level(k);
+                let r_sfc = tile.attenuated_surface.level_mut(k);
+                for lj in 0..width {
+                    let two_way_tau = r_sfc[lj].to_f64();
+                    let bsc_aer = r_aer[lj].to_f64();
+                    let bsc_mol = r_mol[lj].to_f64();
+                    path_sfc[lj] += two_way_tau;
+                    let clamped_sfc = if path_sfc[lj] > max_two_way_tau {
                         max_two_way_tau
                     } else {
-                        path_sfc[off]
+                        path_sfc[lj]
                     };
                     let tr_sfc = fast_exp_f64(-clamped_sfc);
                     let sfc = rlicls * (bsc_aer + bsc_mol) * tr_sfc;
-                    // SAFETY: `attenuated_surface` has length `nlev * ncol` and `idx = k * ncol + j`
-                    // lies in this worker's exclusive column tile `start..end`.
-                    unsafe {
-                        self.attenuated_surface.write_at(idx, T::from_f64(sfc));
-                    }
+                    r_sfc[lj] = T::from_f64(sfc);
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -3132,10 +3185,10 @@ pub fn diagnose_aerosol_lidar_532nm_batch_with_constants<T: FullposFloat>(
         nlev,
         ncol,
         ss_rh80_flag,
-        backscatter_mol: TilePtr::from_slice(&mut backscatter_mol),
-        backscatter_aer: TilePtr::from_slice(&mut backscatter_aer),
-        attenuated_surface: TilePtr::from_slice(&mut attenuated_surface),
-        attenuated_satellite: TilePtr::from_slice(&mut attenuated_satellite),
+        backscatter_mol: &mut backscatter_mol,
+        backscatter_aer: &mut backscatter_aer,
+        attenuated_surface: &mut attenuated_surface,
+        attenuated_satellite: &mut attenuated_satellite,
     };
     dispatch_aerosol(constants, aerosol_constants, kernel)?;
 

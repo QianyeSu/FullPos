@@ -8,17 +8,19 @@
 //!   Lagrangian-type long-tail and Monin-Obukhov short-tail stratospheric blending
 //!   (`diagnose_eddy_diffusivity_batch*`)
 
-use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo::troplev_stability_col;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
 use fullpos_core::{
-    clamp_max_nan, clamp_min_nan, clamp_nan, min_nan, FullposError, FullposFloat, Result,
+    clamp_max_nan, clamp_min_nan, clamp_nan, min_nan, split_col_tiles, ColTileMut, FullposError,
+    FullposFloat, Result,
 };
+use rayon::prelude::*;
 
-use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr, NO_LEVEL_U32};
+use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, NO_LEVEL_U32};
+use crate::execution::adaptive_tile_plan;
 use crate::surface_layer::{
     phi_h_stable_raw, phi_h_unstable_raw, phi_m_stable_raw, phi_m_unstable_raw,
     SurfaceLayerConstants, RCDHALF, RCHETA, RCHETB, REPDU2, REPUST, RKAP,
@@ -232,16 +234,19 @@ pub fn diagnose_low_level_edr_batch<T: FullposFloat>(
     let denom = f64::from(n_active.max(1));
 
     let mut out = vec![inactive_fill_t; n_total];
-    let p_out = ColTilePtr::new(&mut out);
-
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let tiles = split_col_tiles(&mut out, nlev, ncol, tile_cols)?;
+    let run_tile = |mut tile: ColTileMut<'_, T>| {
+        let start = tile.col_start();
+        let width = tile.width();
         for (k, &h_m) in height_levels.iter().enumerate() {
             if h_m >= cfg.max_height_m {
                 continue;
             }
-            let row = k * ncol;
-            for j in start..end {
-                let idx = row + j;
+            let row = k * ncol + start;
+            let dst = tile.level_mut(k);
+            for lj in 0..width {
+                let idx = row + lj;
                 let mut comb = 0.0_f64;
                 if let Some(w) = w_active {
                     comb += eval_cat_term(w[idx].to_f64(), w_scale, cfg.wnd_ratio);
@@ -258,14 +263,15 @@ pub fn diagnose_low_level_edr_batch<T: FullposFloat>(
                 } else {
                     avg
                 };
-                // SAFETY: `out` has length `nlev * ncol`; `k < nlev` and `j in start..end`
-                // belongs exclusively to this worker's disjoint column tile of `0..ncol`.
-                unsafe {
-                    p_out.write(idx, T::from_f64(final_val));
-                }
+                dst[lj] = T::from_f64(final_val);
             }
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -610,7 +616,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
     tc: C,
     sfc: SurfaceParams,
     ed: EddyDiffusivityConstants,
-) -> EddyDiffusivityBatch<T> {
+) -> Result<EddyDiffusivityBatch<T>> {
     let n_full = nlev * ncol;
     let mut out = EddyDiffusivityBatch {
         km: vec![T::ZERO; n_full],
@@ -620,11 +626,13 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
         k_trop: vec![0_i32; ncol],
     };
 
-    let p_km = ColTilePtr::new(&mut out.km);
-    let p_kh = ColTilePtr::new(&mut out.kh);
-    let p_cfm = ColTilePtr::new(&mut out.cfm);
-    let p_cfh = ColTilePtr::new(&mut out.cfh);
-    let p_ktrop = ColTilePtr::new(&mut out.k_trop);
+    struct VdfexcuTile<'a, T> {
+        km: ColTileMut<'a, T>,
+        kh: ColTileMut<'a, T>,
+        cfm: ColTileMut<'a, T>,
+        cfh: ColTileMut<'a, T>,
+        k_trop: &'a mut [i32],
+    }
 
     let rd = tc.rd();
     let rg = tc.g();
@@ -643,9 +651,28 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
     let zeps = ed.zeps;
     let zdtv_min_k = ed.zdtv_min_k;
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let tiles: Vec<VdfexcuTile<'_, T>> = split_col_tiles(&mut out.km, nlev, ncol, tile_cols)?
+        .into_iter()
+        .zip(split_col_tiles(&mut out.kh, nlev, ncol, tile_cols)?)
+        .zip(split_col_tiles(&mut out.cfm, nlev, ncol, tile_cols)?)
+        .zip(split_col_tiles(&mut out.cfh, nlev, ncol, tile_cols)?)
+        .zip(out.k_trop.chunks_mut(tile_cols))
+        .map(|((((km, kh), cfm), cfh), k_trop)| VdfexcuTile {
+            km,
+            kh,
+            cfm,
+            cfh,
+            k_trop,
+        })
+        .collect();
+
+    let run_tile = |mut tile: VdfexcuTile<'_, T>| {
+        let start = tile.km.col_start();
+        let width = tile.km.width();
         let mut sc = ExcuColScratch::new(nlev);
-        for j in start..end {
+        for lj in 0..width {
+            let j = start + lj;
             let pbl_type_j = pbl_type[j];
             let k_inv_j = k_inv[j];
             let has_inv = k_inv_j != NO_LEVEL_U32;
@@ -723,10 +750,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 ed.troplev_p_max_pa,
             )
             .clamp(1, nlev);
-            // SAFETY: `out.k_trop` has length `ncol` and `j in start..end` is exclusive to this tile.
-            unsafe {
-                p_ktrop.write(j, k_trop_1idx as i32);
-            }
+            tile.k_trop[lj] = k_trop_1idx as i32;
 
             let ptrop_raw = sc.presf[k_trop_1idx - 1];
             let (ptrop, ptropup) = if ed.truncate_ptrop_pa {
@@ -921,20 +945,20 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 let scaled_cfh = pcfh * zcfnc1 * ed.rpldare;
                 let scaled_cfm = pcfm * zcfnc1 * ed.rpldare;
 
-                // SAFETY: `kh`, `km`, `cfh`, and `cfm` each have length `nlev * ncol`;
-                // `i0 = k * ncol + j` with `k < nlev - 1` and `j in start..end` is in bounds
-                // and exclusively owned by this worker's disjoint column tile.
-                unsafe {
-                    p_kh.write(i0, T::from_f64(pkh));
-                    p_km.write(i0, T::from_f64(pkm));
-                    p_cfh.write(i0, T::from_f64(scaled_cfh));
-                    p_cfm.write(i0, T::from_f64(scaled_cfm));
-                }
+                tile.kh.set_local(k, lj, T::from_f64(pkh));
+                tile.km.set_local(k, lj, T::from_f64(pkm));
+                tile.cfh.set_local(k, lj, T::from_f64(scaled_cfh));
+                tile.cfm.set_local(k, lj, T::from_f64(scaled_cfm));
             }
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
-    out
+    Ok(out)
 }
 
 /// Diagnose OpenIFS CY50R1 `VDFEXCU` upper-level and boundary-layer vertical eddy diffusivity
@@ -1056,7 +1080,7 @@ pub fn diagnose_eddy_diffusivity_batch_with_constants<T: FullposFloat>(
     }
 
     if use_default_thermo(constants) {
-        Ok(run_vdfexcu_with_tc(
+        run_vdfexcu_with_tc(
             u,
             v,
             t,
@@ -1083,14 +1107,14 @@ pub fn diagnose_eddy_diffusivity_batch_with_constants<T: FullposFloat>(
             DefaultThermo,
             sfc,
             ed,
-        ))
+        )
     } else {
         let custom_tc: CustomThermo = resolve_custom_thermo(constants)?;
-        Ok(run_vdfexcu_with_tc(
+        run_vdfexcu_with_tc(
             u, v, t, q, p_full, geom_full, cptgz, phr_lw, phr_sw, pri, p_half, geom_half, z0m,
             kmfl, khfl, kqfl, khvfl, k_inv, k_cbase, k_ctop, pbl_type, nlev, ncol, custom_tc, sfc,
             ed,
-        ))
+        )
     }
 }
 

@@ -10,11 +10,14 @@
 //!   piecewise-linear pressure blending, multi-index lognormal combination, layer maxima
 //!   (`EDRDCH`, `EDRDCM`, `EDRDCL`), and individual CAT index conversion.
 
-use fullpos_core::streaming::{for_each_col_tile_work, STREAM_TILE_COLS};
+use fullpos_core::streaming::STREAM_TILE_COLS;
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{
+    split_col_tiles, split_opt_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
+};
+use rayon::prelude::*;
 
-use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
+use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len, verify_nlev_min};
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 const STRUCT_UPPER: &str = "UpperLevelEdrConstants";
@@ -479,14 +482,44 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
     let rkappa = tc.rkappa();
     let cp_over_g = tc.cp_dry / tc.g;
 
-    let p_cat = ColTilePtr::new(&mut edr_cat);
-    let p_mwt = ColTilePtr::new(&mut edr_mwt);
-    let p_el1 = ellrod1.as_mut().map(|v| ColTilePtr::new(v));
-    let p_edr_el = edr_ellrod.as_mut().map(|v| ColTilePtr::new(v));
-    let p_f3d = f3d_abs.as_mut().map(|v| ColTilePtr::new(v));
+    struct UpperEdrTile<'a, T> {
+        edr_cat: ColTileMut<'a, T>,
+        edr_mwt: ColTileMut<'a, T>,
+        ellrod1: Option<ColTileMut<'a, T>>,
+        edr_ellrod: Option<ColTileMut<'a, T>>,
+        f3d_abs: Option<ColTileMut<'a, T>>,
+    }
 
-    for_each_col_tile_work(ncol, n_total, |start, end| {
-        let tile_w = end - start;
+    let (par, tile_cols) = adaptive_tile_plan(ncol, n_total);
+    let mut it_cat = split_col_tiles(&mut edr_cat, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mwt = split_col_tiles(&mut edr_mwt, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_el1 =
+        split_opt_col_tiles(ellrod1.as_deref_mut(), nlev, ncol, tile_cols)?.into_iter();
+    let mut it_edr_el =
+        split_opt_col_tiles(edr_ellrod.as_deref_mut(), nlev, ncol, tile_cols)?.into_iter();
+    let mut it_f3d =
+        split_opt_col_tiles(f3d_abs.as_deref_mut(), nlev, ncol, tile_cols)?.into_iter();
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (Some(edr_cat), Some(edr_mwt), Some(ellrod1), Some(edr_ellrod), Some(f3d_abs)) = (
+        it_cat.next(),
+        it_mwt.next(),
+        it_el1.next(),
+        it_edr_el.next(),
+        it_f3d.next(),
+    ) {
+        tiles.push(UpperEdrTile {
+            edr_cat,
+            edr_mwt,
+            ellrod1,
+            edr_ellrod,
+            f3d_abs,
+        });
+    }
+
+    let run_tile = |mut tile: UpperEdrTile<'_, T>| {
+        let start = tile.edr_cat.col_start();
+        let tile_w = tile.edr_cat.width();
 
         // 1. Precompute column-wise convective heating ZHEAT when LEGWWMS is active.
         let mut zheat = [0.0_f64; STREAM_TILE_COLS];
@@ -572,6 +605,12 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
         // 3. Top-down level sweep across k_top..nlev (maintaining theta_prev cleanly).
         for k in k_top..nlev {
             let row = k * ncol;
+            let cat_row = tile.edr_cat.level_mut(k);
+            let mwt_row = tile.edr_mwt.level_mut(k);
+            let mut el1_row = tile.ellrod1.as_mut().map(|t| t.level_mut(k));
+            let mut eel_row = tile.edr_ellrod.as_mut().map(|t| t.level_mut(k));
+            let mut f3d_row = tile.f3d_abs.as_mut().map(|t| t.level_mut(k));
+
             for lj in 0..tile_w {
                 let j = start + lj;
                 let idx = row + j;
@@ -664,15 +703,11 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
                             };
                             let v_el = cfg.ellrod_scale * zel1 * ri_damp;
                             let edr_el = if v_el.is_finite() { v_el } else { f64::NAN };
-                            if let Some(p_e1) = p_el1 {
-                                // SAFETY: `ellrod1` has length `nlev * ncol`; `k < nlev` and `j in start..end`
-                                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                                unsafe { p_e1.write(idx, T::from_f64(el1_out)) };
+                            if let Some(ref mut r_e1) = el1_row {
+                                r_e1[lj] = T::from_f64(el1_out);
                             }
-                            if let Some(p_eel) = p_edr_el {
-                                // SAFETY: `edr_ellrod` has length `nlev * ncol`; `k < nlev` and `j in start..end`
-                                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                                unsafe { p_eel.write(idx, T::from_f64(edr_el)) };
+                            if let Some(ref mut r_eel) = eel_row {
+                                r_eel[lj] = T::from_f64(edr_el);
                             }
                             // Unmodified CY50R1 `diag_turb.F90:291` sets PEDRP(:,2) = MIN(PEDRP(:,1), edr_cap).
                             mwt = clamp_cap_strict(cat, cfg.edr_cap);
@@ -718,10 +753,8 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
                                     }
                                 }
                             };
-                            if let Some(pf) = p_f3d {
-                                // SAFETY: `f3d` output has length `nlev * ncol`; `k < nlev` and `j in start..end`
-                                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                                unsafe { pf.write(idx, T::from_f64(f3_val)) };
+                            if let Some(ref mut rf) = f3d_row {
+                                rf[lj] = T::from_f64(f3_val);
                             }
                             let smw = zsmw[lj];
                             mwt = if !f3_val.is_finite() || !smw.is_finite() {
@@ -781,15 +814,16 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
                     cat = if mapped.is_finite() { mapped } else { f64::NAN };
                 }
 
-                // SAFETY: `edr_cat` and `edr_mwt` have length `nlev * ncol`; `k < nlev` and
-                // `j in start..end` belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                unsafe {
-                    p_cat.write(idx, T::from_f64(cat));
-                    p_mwt.write(idx, T::from_f64(mwt));
-                }
+                cat_row[lj] = T::from_f64(cat);
+                mwt_row[lj] = T::from_f64(mwt);
             }
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(UpperLevelEdrBatch {
         edr_cat,
@@ -1226,12 +1260,16 @@ pub fn convert_cat_index_batch<T: FullposFloat>(
     }
     let exp_delta = curve.exp_delta();
     let apply_conv = cfg.convert_edr_all && curve.convert_edr;
-    let p_out = ColTilePtr::new(&mut out);
-
-    for_each_col_tile_work(ncol, n_total, |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, n_total);
+    let tiles = split_col_tiles(&mut out, nlev, ncol, tile_cols)?;
+    let run_tile = |mut tile: ColTileMut<'_, T>| {
+        let start = tile.col_start();
+        let tile_w = tile.width();
         for k in 0..nlev {
             let row = k * ncol;
-            for j in start..end {
+            let out_row = tile.level_mut(k);
+            for (lj, dst) in out_row[..tile_w].iter_mut().enumerate() {
+                let j = start + lj;
                 let idx = row + j;
                 let p = pressure.at(k, j, ncol);
                 let w = multilayer_pressure_weights(p, &cfg);
@@ -1245,12 +1283,15 @@ pub fn convert_cat_index_batch<T: FullposFloat>(
                 } else {
                     val
                 };
-                // SAFETY: `out` has length `nlev * ncol`; `k < nlev` and `j in start..end`
-                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                unsafe { p_out.write(idx, T::from_f64(converted)) };
+                *dst = T::from_f64(converted);
             }
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -1336,27 +1377,50 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
     let edrdc_exp = cfg.edrdc.exp_delta();
     let apply_edrdc = cfg.convert_edr_all && cfg.edrdc.convert_edr;
 
-    let p_edrdc = ColTilePtr::new(&mut edrdc);
-    let p_high = ColTilePtr::new(&mut edrdc_high);
-    let p_med = ColTilePtr::new(&mut edrdc_medium);
-    let p_low = ColTilePtr::new(&mut edrdc_low);
+    struct MultiLayerTile<'a, T> {
+        edrdc: ColTileMut<'a, T>,
+        high: &'a mut [T],
+        medium: &'a mut [T],
+        low: &'a mut [T],
+    }
 
-    for_each_col_tile_work(ncol, n_total, |start, end| {
-        let tile_w = end - start;
+    let (par, tile_cols) = adaptive_tile_plan(ncol, n_total);
+    let mut it_edrdc = split_col_tiles(&mut edrdc, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_high = edrdc_high.chunks_mut(tile_cols);
+    let mut it_med = edrdc_medium.chunks_mut(tile_cols);
+    let mut it_low = edrdc_low.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (Some(edrdc), Some(high), Some(medium), Some(low)) = (
+        it_edrdc.next(),
+        it_high.next(),
+        it_med.next(),
+        it_low.next(),
+    ) {
+        tiles.push(MultiLayerTile {
+            edrdc,
+            high,
+            medium,
+            low,
+        });
+    }
+
+    let run_tile = |mut tile: MultiLayerTile<'_, T>| {
+        let start = tile.edrdc.col_start();
+        let tile_w = tile.edrdc.width();
         let mut max_vals = [[0.0_f64; STREAM_TILE_COLS]; 3];
 
         for k in 0..nlev {
             let row = k * ncol;
-            for lj in 0..tile_w {
+            let edrdc_row = tile.edrdc.level_mut(k);
+            for (lj, dst) in edrdc_row[..tile_w].iter_mut().enumerate() {
                 let j = start + lj;
                 let idx = row + j;
                 let p = pressure.at(k, j, ncol);
                 let w = multilayer_pressure_weights(p, &cfg);
 
                 if !w[0].is_finite() {
-                    // SAFETY: `edrdc` has length `n_total = nlev * ncol`; `k < nlev` and `j = start + lj`
-                    // belongs exclusively to this worker's disjoint tile `start..end` of `0..ncol`.
-                    unsafe { p_edrdc.write(idx, T::from_f64(f64::NAN)) };
+                    *dst = T::from_f64(f64::NAN);
                     for max_arr in &mut max_vals {
                         max_arr[lj] = f64::NAN;
                     }
@@ -1364,9 +1428,7 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
                 }
 
                 if w[0] == 0.0 && w[1] == 0.0 && w[2] == 0.0 {
-                    // SAFETY: `edrdc` has length `n_total = nlev * ncol`; `k < nlev` and `j = start + lj`
-                    // belongs exclusively to this worker's disjoint tile `start..end` of `0..ncol`.
-                    unsafe { p_edrdc.write(idx, T::ZERO) };
+                    *dst = T::ZERO;
                     continue;
                 }
 
@@ -1410,9 +1472,7 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
                     blended = f64::NAN;
                 }
 
-                // SAFETY: `edrdc` has length `n_total = nlev * ncol`; `k < nlev` and `j = start + lj`
-                // belongs exclusively to this worker's disjoint tile `start..end` of `0..ncol`.
-                unsafe { p_edrdc.write(idx, T::from_f64(blended)) };
+                *dst = T::from_f64(blended);
                 for l in 0..3 {
                     if w[l] > 0.0 {
                         let cur = max_vals[l][lj];
@@ -1427,16 +1487,16 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
         }
 
         for lj in 0..tile_w {
-            let j = start + lj;
-            // SAFETY: `edrdc_high`, `edrdc_medium`, and `edrdc_low` each have length `ncol`, and
-            // `j = start + lj` belongs exclusively to this worker's disjoint tile `start..end` of `0..ncol`.
-            unsafe {
-                p_high.write(j, T::from_f64(max_vals[0][lj]));
-                p_med.write(j, T::from_f64(max_vals[1][lj]));
-                p_low.write(j, T::from_f64(max_vals[2][lj]));
-            }
+            tile.high[lj] = T::from_f64(max_vals[0][lj]);
+            tile.medium[lj] = T::from_f64(max_vals[1][lj]);
+            tile.low[lj] = T::from_f64(max_vals[2][lj]);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(MultiLayerEdrBatch {
         edrdc,

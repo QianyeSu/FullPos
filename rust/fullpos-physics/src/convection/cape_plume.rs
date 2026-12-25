@@ -3,17 +3,18 @@
 
 use fullpos_core::constants::RATM;
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo::foealfa_with_span;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{
-    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
+    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut,
+    FullposError, FullposFloat, Result,
 };
+use rayon::prelude::*;
 
 use super::{
-    cuinin_col, dispatch_conv, njkt_from_half_pressure, njkt_from_strided, verify_all_lens,
-    verify_len, verify_nlev_min, ColLevels, ColTilePtr, ConvectionConstSource, ConvectionConstants,
-    LevelReader, NjktLevels, StridedLevels, NO_LEVEL_U32,
+    adaptive_tile_plan, cuinin_col, dispatch_conv, njkt_from_half_pressure, njkt_from_strided,
+    verify_all_lens, verify_len, verify_nlev_min, ColLevels, ConvectionConstSource,
+    ConvectionConstants, LevelReader, NjktLevels, StridedLevels, NO_LEVEL_U32,
 };
 use crate::moist_thermo::{
     cuadjtq_conv_point, foealfcu_with_span, foeewm_with_tc, foeldcp_with_tc, foelh_with_tc,
@@ -403,39 +404,90 @@ pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_ct = ColTilePtr::new(&mut out.cape_thetae);
-    let p_mu = ColTilePtr::new(&mut out.mucape);
-    let p_ml50 = ColTilePtr::new(&mut out.mlcape_50);
-    let p_ml100 = ColTilePtr::new(&mut out.mlcape_100);
-    let p_mucin = ColTilePtr::new(&mut out.mucin);
-    let p_cin50 = ColTilePtr::new(&mut out.mlcin_50);
-    let p_cin100 = ColTilePtr::new(&mut out.mlcin_100);
-    let p_depl = ColTilePtr::new(&mut out.p_depl);
+    struct CapeCinTile<'a, T> {
+        start: usize,
+        cape_thetae: &'a mut [T],
+        mucape: &'a mut [T],
+        mlcape_50: &'a mut [T],
+        mlcape_100: &'a mut [T],
+        mucin: &'a mut [T],
+        mlcin_50: &'a mut [T],
+        mlcin_100: &'a mut [T],
+        p_depl: &'a mut [T],
+    }
+
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_ct = out.cape_thetae.chunks_mut(tile_cols);
+    let mut it_mu = out.mucape.chunks_mut(tile_cols);
+    let mut it_ml50 = out.mlcape_50.chunks_mut(tile_cols);
+    let mut it_ml100 = out.mlcape_100.chunks_mut(tile_cols);
+    let mut it_mucin = out.mucin.chunks_mut(tile_cols);
+    let mut it_cin50 = out.mlcin_50.chunks_mut(tile_cols);
+    let mut it_cin100 = out.mlcin_100.chunks_mut(tile_cols);
+    let mut it_depl = out.p_depl.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    let mut start = 0usize;
+    while let (
+        Some(cape_thetae),
+        Some(mucape),
+        Some(mlcape_50),
+        Some(mlcape_100),
+        Some(mucin),
+        Some(mlcin_50),
+        Some(mlcin_100),
+        Some(p_depl),
+    ) = (
+        it_ct.next(),
+        it_mu.next(),
+        it_ml50.next(),
+        it_ml100.next(),
+        it_mucin.next(),
+        it_cin50.next(),
+        it_cin100.next(),
+        it_depl.next(),
+    ) {
+        let w = cape_thetae.len();
+        tiles.push(CapeCinTile {
+            start,
+            cape_thetae,
+            mucape,
+            mlcape_50,
+            mlcape_100,
+            mucin,
+            mlcin_50,
+            mlcin_100,
+            p_depl,
+        });
+        start += w;
+    }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let run_tile = |tile: CapeCinTile<'_, T>| {
             let mut sc = CapeColScratch::new(nlev);
-            for j in start..end {
+            for lj in 0..tile.cape_thetae.len() {
+                let j = tile.start + lj;
                 let njkt_col = njkt
                     .unwrap_or_else(|| njkt_from_strided(p, nlev, ncol, j))
                     .clamp_for_nlev(nlev);
                 let res = cuancape_col(
                     p, p_h, t, q, nlev, ncol, j, njkt_col, ldphylin, tc, cc, &mut sc,
                 );
-                // SAFETY: All eight output arrays have length `ncol` and `j in start..end`
-                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                unsafe {
-                    p_ct.write(j, T::from_f64(res[0]));
-                    p_mu.write(j, T::from_f64(res[1]));
-                    p_ml50.write(j, T::from_f64(res[2]));
-                    p_ml100.write(j, T::from_f64(res[3]));
-                    p_mucin.write(j, T::from_f64(res[4]));
-                    p_cin50.write(j, T::from_f64(res[5]));
-                    p_cin100.write(j, T::from_f64(res[6]));
-                    p_depl.write(j, T::from_f64(res[7]));
-                }
+                tile.cape_thetae[lj] = T::from_f64(res[0]);
+                tile.mucape[lj] = T::from_f64(res[1]);
+                tile.mlcape_50[lj] = T::from_f64(res[2]);
+                tile.mlcape_100[lj] = T::from_f64(res[3]);
+                tile.mucin[lj] = T::from_f64(res[4]);
+                tile.mlcin_50[lj] = T::from_f64(res[5]);
+                tile.mlcin_100[lj] = T::from_f64(res[6]);
+                tile.p_depl[lj] = T::from_f64(res[7]);
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }
@@ -1032,24 +1084,91 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_tu = ColTilePtr::new(&mut out.t_u);
-    let p_qu = ColTilePtr::new(&mut out.q_u);
-    let p_lu = ColTilePtr::new(&mut out.l_u);
-    let p_wu2h = ColTilePtr::new(&mut out.wu2_h);
-    let p_klab = ColTilePtr::new(&mut out.klab);
-    let p_wub = ColTilePtr::new(&mut out.w_ubase);
-    let p_ldcum = ColTilePtr::new(&mut out.ldcum);
-    let p_ldsc = ColTilePtr::new(&mut out.ldsc);
-    let p_kcbot = ColTilePtr::new(&mut out.kcbot);
-    let p_kbotsc = ColTilePtr::new(&mut out.kbotsc);
-    let p_kctop = ColTilePtr::new(&mut out.kctop);
-    let p_kdpl = ColTilePtr::new(&mut out.kdpl);
-    let p_cape = ColTilePtr::new(&mut out.cape);
+    struct CubasenTile<'a, T> {
+        t_u: ColTileMut<'a, T>,
+        q_u: ColTileMut<'a, T>,
+        l_u: ColTileMut<'a, T>,
+        wu2_h: ColTileMut<'a, T>,
+        klab: ColTileMut<'a, u8>,
+        w_ubase: &'a mut [T],
+        ldcum: &'a mut [bool],
+        ldsc: &'a mut [bool],
+        kcbot: &'a mut [u32],
+        kbotsc: &'a mut [u32],
+        kctop: &'a mut [u32],
+        kdpl: &'a mut [u32],
+        cape: &'a mut [T],
+    }
+
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_tu = split_col_tiles(&mut out.t_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qu = split_col_tiles(&mut out.q_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_lu = split_col_tiles(&mut out.l_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_wu2h = split_col_tiles(&mut out.wu2_h, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_klab = split_col_tiles(&mut out.klab, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_wub = out.w_ubase.chunks_mut(tile_cols);
+    let mut it_ldcum = out.ldcum.chunks_mut(tile_cols);
+    let mut it_ldsc = out.ldsc.chunks_mut(tile_cols);
+    let mut it_kcbot = out.kcbot.chunks_mut(tile_cols);
+    let mut it_kbotsc = out.kbotsc.chunks_mut(tile_cols);
+    let mut it_kctop = out.kctop.chunks_mut(tile_cols);
+    let mut it_kdpl = out.kdpl.chunks_mut(tile_cols);
+    let mut it_cape = out.cape.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(t_u),
+        Some(q_u),
+        Some(l_u),
+        Some(wu2_h),
+        Some(klab),
+        Some(w_ubase),
+        Some(ldcum),
+        Some(ldsc),
+        Some(kcbot),
+        Some(kbotsc),
+        Some(kctop),
+        Some(kdpl),
+        Some(cape),
+    ) = (
+        it_tu.next(),
+        it_qu.next(),
+        it_lu.next(),
+        it_wu2h.next(),
+        it_klab.next(),
+        it_wub.next(),
+        it_ldcum.next(),
+        it_ldsc.next(),
+        it_kcbot.next(),
+        it_kbotsc.next(),
+        it_kctop.next(),
+        it_kdpl.next(),
+        it_cape.next(),
+    ) {
+        tiles.push(CubasenTile {
+            t_u,
+            q_u,
+            l_u,
+            wu2_h,
+            klab,
+            w_ubase,
+            ldcum,
+            ldsc,
+            kcbot,
+            kbotsc,
+            kctop,
+            kdpl,
+            cape,
+        });
+    }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let run_tile = |mut tile: CubasenTile<'_, T>| {
+            let j0 = tile.t_u.col_start();
+            let width = tile.t_u.width();
             let mut sc = CubasenScratch::new(nlev);
-            for j in start..end {
+            for lj in 0..width {
+                let j = j0 + lj;
                 let njkt_col = njkt
                     .unwrap_or_else(|| njkt_from_half_pressure(p_h, nlev, ncol, j))
                     .clamp_for_nlev(nlev);
@@ -1083,32 +1202,26 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
                     cc,
                     &mut sc,
                 );
-                for k in 0..nlev {
-                    let idx = k * ncol + j;
-                    // SAFETY: All five 3D output arrays have length `n_full = nlev * ncol`;
-                    // `k < nlev` and `j in start..end` is in a disjoint tile of `0..ncol`.
-                    unsafe {
-                        p_tu.write(idx, T::from_f64(sc.t_u[k]));
-                        p_qu.write(idx, T::from_f64(sc.q_u[k]));
-                        p_lu.write(idx, T::from_f64(sc.l_u[k]));
-                        p_wu2h.write(idx, T::from_f64(sc.wu2_h[k]));
-                        p_klab.write(idx, sc.klab[k]);
-                    }
-                }
-                // SAFETY: All eight 2D output arrays have length `ncol` and `j in start..end`
-                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                unsafe {
-                    p_wub.write(j, T::from_f64(s.w_ubase));
-                    p_ldcum.write(j, s.ldcum);
-                    p_ldsc.write(j, s.ldsc);
-                    p_kcbot.write(j, s.kcbot);
-                    p_kbotsc.write(j, s.kbotsc);
-                    p_kctop.write(j, s.kctop);
-                    p_kdpl.write(j, s.kdpl);
-                    p_cape.write(j, T::from_f64(s.cape));
-                }
+                tile.t_u.write_col_f64(lj, &sc.t_u);
+                tile.q_u.write_col_f64(lj, &sc.q_u);
+                tile.l_u.write_col_f64(lj, &sc.l_u);
+                tile.wu2_h.write_col_f64(lj, &sc.wu2_h);
+                tile.klab.write_col(lj, &sc.klab);
+                tile.w_ubase[lj] = T::from_f64(s.w_ubase);
+                tile.ldcum[lj] = s.ldcum;
+                tile.ldsc[lj] = s.ldsc;
+                tile.kcbot[lj] = s.kcbot;
+                tile.kbotsc[lj] = s.kbotsc;
+                tile.kctop[lj] = s.kctop;
+                tile.kdpl[lj] = s.kdpl;
+                tile.cape[lj] = T::from_f64(s.cape);
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }
@@ -1279,17 +1392,73 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_type = ColTilePtr::new(&mut out.kpbltype);
-    let p_zinv = ColTilePtr::new(&mut out.zinv);
-    let p_zcb = ColTilePtr::new(&mut out.zcldbase);
-    let p_kcb = ColTilePtr::new(&mut out.kcldbase);
-    let p_kct = ColTilePtr::new(&mut out.kcldtop);
-    let p_kinv = ColTilePtr::new(&mut out.kinv);
-    let p_mflx = ColTilePtr::new(&mut out.mflx);
-    let p_khvfl = ColTilePtr::new(&mut out.khvfl);
-    let p_eis = ColTilePtr::new(&mut out.eis);
-    let p_slg = ColTilePtr::new(&mut out.slg_uh);
-    let p_qt = ColTilePtr::new(&mut out.qt_uh);
+    struct EdmfPblTile<'a, T> {
+        kpbltype: &'a mut [u8],
+        zinv: &'a mut [T],
+        zcldbase: &'a mut [T],
+        kcldbase: &'a mut [u32],
+        kcldtop: &'a mut [u32],
+        kinv: &'a mut [u32],
+        mflx: ColTileMut<'a, T>,
+        khvfl: &'a mut [T],
+        eis: &'a mut [T],
+        slg_uh: ColTileMut<'a, T>,
+        qt_uh: ColTileMut<'a, T>,
+    }
+
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_type = out.kpbltype.chunks_mut(tile_cols);
+    let mut it_zinv = out.zinv.chunks_mut(tile_cols);
+    let mut it_zcb = out.zcldbase.chunks_mut(tile_cols);
+    let mut it_kcb = out.kcldbase.chunks_mut(tile_cols);
+    let mut it_kct = out.kcldtop.chunks_mut(tile_cols);
+    let mut it_kinv = out.kinv.chunks_mut(tile_cols);
+    let mut it_mflx = split_col_tiles(&mut out.mflx, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_khvfl = out.khvfl.chunks_mut(tile_cols);
+    let mut it_eis = out.eis.chunks_mut(tile_cols);
+    let mut it_slg = split_col_tiles(&mut out.slg_uh, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_qt = split_col_tiles(&mut out.qt_uh, nlev + 1, ncol, tile_cols)?.into_iter();
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(kpbltype),
+        Some(zinv),
+        Some(zcldbase),
+        Some(kcldbase),
+        Some(kcldtop),
+        Some(kinv),
+        Some(mflx),
+        Some(khvfl),
+        Some(eis),
+        Some(slg_uh),
+        Some(qt_uh),
+    ) = (
+        it_type.next(),
+        it_zinv.next(),
+        it_zcb.next(),
+        it_kcb.next(),
+        it_kct.next(),
+        it_kinv.next(),
+        it_mflx.next(),
+        it_khvfl.next(),
+        it_eis.next(),
+        it_slg.next(),
+        it_qt.next(),
+    ) {
+        tiles.push(EdmfPblTile {
+            kpbltype,
+            zinv,
+            zcldbase,
+            kcldbase,
+            kcldtop,
+            kinv,
+            mflx,
+            khvfl,
+            eis,
+            slg_uh,
+            qt_uh,
+        });
+    }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
         let g = tc.g();
@@ -1308,9 +1477,12 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
         let edmf_exp = cc.edmf_dry_mflx_exp();
         let zcons10 = cc.rmfcfl() / (g * ptmst);
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let run_tile = |mut tile: EdmfPblTile<'_, T>| {
+            let j0 = tile.mflx.col_start();
+            let width = tile.mflx.width();
             let mut sc = VdfColScratch::new(nlev);
-            for j in start..end {
+            for lj in 0..width {
+                let j = j0 + lj;
                 let njkt_col = njkt
                     .unwrap_or_else(|| njkt_from_strided(p, nlev, ncol, j))
                     .clamp_for_nlev(nlev);
@@ -1422,22 +1594,13 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                     let zcpm = tc.cp_moist(qu_k);
                     let slg = zcpm * tu_k + geom_h[idx].to_f64() - foelh_with_tc(tu_k, tc) * lu_k;
                     let qt = qu_k + lu_k;
-                    // SAFETY: `slg_uh`, `qt_uh`, and `mflx` have length `n_half = (nlev + 1) * ncol`;
-                    // `k < nlev` and `j in start..end` is in a disjoint tile of `0..ncol`.
-                    unsafe {
-                        p_slg.write(idx, T::from_f64(slg));
-                        p_qt.write(idx, T::from_f64(qt));
-                        p_mflx.write(idx, T::ZERO);
-                    }
+                    tile.slg_uh.set_local(k, lj, T::from_f64(slg));
+                    tile.qt_uh.set_local(k, lj, T::from_f64(qt));
+                    tile.mflx.set_local(k, lj, T::ZERO);
                     if k == nlev - 1 {
-                        let sfc_idx = nlev * ncol + j;
-                        // SAFETY: `sfc_idx = nlev * ncol + j < (nlev + 1) * ncol = n_half` and `j`
-                        // belongs exclusively to this worker's disjoint column tile.
-                        unsafe {
-                            p_slg.write(sfc_idx, T::from_f64(slg));
-                            p_qt.write(sfc_idx, T::from_f64(qt));
-                            p_mflx.write(sfc_idx, T::ZERO);
-                        }
+                        tile.slg_uh.set_local(nlev, lj, T::from_f64(slg));
+                        tile.qt_uh.set_local(nlev, lj, T::from_f64(qt));
+                        tile.mflx.set_local(nlev, lj, T::ZERO);
                     }
                 }
 
@@ -1524,21 +1687,13 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                         zcm * cc.cubasen_wstar_scale() * w3 * (1.0 - zz / zinv_lim).sqrt() * zrho,
                         (p_bot - p_above) * zcons10,
                     );
-                    // SAFETY: `mflx` has length `n_half = (nlev + 1) * ncol`; `bot = (nlev - 1) * ncol + j`
-                    // is in bounds and `j in start..end` is exclusive to this worker's tile.
-                    unsafe {
-                        p_mflx.write(bot, T::from_f64(mflx_bot));
-                    }
+                    tile.mflx.set_local(nlev - 1, lj, T::from_f64(mflx_bot));
                     for k in (1..=(nlev - 2)).rev() {
                         let idx = k * ncol + j;
                         let gh_k = geom_h[idx].to_f64();
                         let z_k = gh_k * inv_g;
                         if z_k.is_nan() {
-                            // SAFETY: `mflx` has length `n_half`; `k < nlev` and `j in start..end`
-                            // belongs exclusively to this worker's disjoint tile.
-                            unsafe {
-                                p_mflx.write(idx, T::from_f64(f64::NAN));
-                            }
+                            tile.mflx.set_local(k, lj, T::from_f64(f64::NAN));
                         } else if z_k < zinv_lim {
                             let zmfmax =
                                 (p[idx].to_f64() - p[(k - 1) * ncol + j].to_f64()) * zcons10;
@@ -1555,29 +1710,26 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                                 frac.powf(edmf_exp)
                             };
                             let m_k = min_nan(mflx_bot * ratio * shape, zmfmax);
-                            // SAFETY: `mflx` has length `n_half`; `k < nlev` and `j in start..end`
-                            // belongs exclusively to this worker's disjoint tile.
-                            unsafe {
-                                p_mflx.write(idx, T::from_f64(m_k));
-                            }
+                            tile.mflx.set_local(k, lj, T::from_f64(m_k));
                         }
                     }
                 }
 
-                // SAFETY: All eight 2D output arrays have length `ncol` and `j in start..end`
-                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                unsafe {
-                    p_type.write(j, kpbltype);
-                    p_zinv.write(j, T::from_f64(pzinv));
-                    p_zcb.write(j, T::from_f64(pzcldbase));
-                    p_kcb.write(j, base.kcbot);
-                    p_kct.write(j, base.kctop);
-                    p_kinv.write(j, kinv_val);
-                    p_khvfl.write(j, T::from_f64(pkhvfl));
-                    p_eis.write(j, T::from_f64(eis_val));
-                }
+                tile.kpbltype[lj] = kpbltype;
+                tile.zinv[lj] = T::from_f64(pzinv);
+                tile.zcldbase[lj] = T::from_f64(pzcldbase);
+                tile.kcldbase[lj] = base.kcbot;
+                tile.kcldtop[lj] = base.kctop;
+                tile.kinv[lj] = kinv_val;
+                tile.khvfl[lj] = T::from_f64(pkhvfl);
+                tile.eis[lj] = T::from_f64(eis_val);
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }

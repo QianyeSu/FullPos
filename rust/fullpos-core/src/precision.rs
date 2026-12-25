@@ -8,6 +8,15 @@ use core::fmt::Debug;
 /// overhead on small test grids (e.g., `N4`, `O16`, single vertical columns).
 pub const PAR_WORK_THRESHOLD: usize = 16_384;
 
+/// Borrowed precision-tagged view of a homogeneous `f32` or `f64` slice.
+#[derive(Debug, Clone, Copy)]
+pub enum FloatSliceRef<'a> {
+    /// Single-precision slice (`&[f32]`).
+    F32(&'a [f32]),
+    /// Double-precision slice (`&[f64]`).
+    F64(&'a [f64]),
+}
+
 /// Floating-point scalar trait supported natively across FULLPOS kernels.
 ///
 /// OpenIFS CY49R1 supports both single (`f32`, `JPRS`) and double (`f64`, `JPRD`)
@@ -52,6 +61,9 @@ pub trait FullposFloat: Copy + Clone + Send + Sync + PartialOrd + Debug + 'stati
 
     /// Return the larger of two values (IEEE `max`).
     fn max_val(self, other: Self) -> Self;
+
+    /// View `slice` as a typed [`FloatSliceRef`] without runtime `TypeId` or raw pointer casts.
+    fn as_float_slice(slice: &[Self]) -> FloatSliceRef<'_>;
 }
 
 impl FullposFloat for f32 {
@@ -88,6 +100,11 @@ impl FullposFloat for f32 {
     fn max_val(self, other: Self) -> Self {
         f32::max(self, other)
     }
+
+    #[inline(always)]
+    fn as_float_slice(slice: &[Self]) -> FloatSliceRef<'_> {
+        FloatSliceRef::F32(slice)
+    }
 }
 
 impl FullposFloat for f64 {
@@ -123,5 +140,10 @@ impl FullposFloat for f64 {
     #[inline]
     fn max_val(self, other: Self) -> Self {
         f64::max(self, other)
+    }
+
+    #[inline(always)]
+    fn as_float_slice(slice: &[Self]) -> FloatSliceRef<'_> {
+        FloatSliceRef::F64(slice)
     }
 }

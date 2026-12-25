@@ -3,15 +3,16 @@
 //! and convective cloud radiation diagnostics (`CUCCDIA`).
 
 use fullpos_core::fast_math::fast_exp_f64;
-use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{
-    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
+    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut,
+    FullposError, FullposFloat, Result,
 };
+use rayon::prelude::*;
 
 use super::{
-    dispatch_conv, njkt_from_strided, verify_all_lens, verify_len, verify_nlev_min, ColTilePtr,
-    ConvectionConstSource, ConvectionConstants, NO_LEVEL_U32,
+    adaptive_tile_plan, dispatch_conv, njkt_from_strided, verify_all_lens, verify_len,
+    verify_nlev_min, ConvectionConstSource, ConvectionConstants, NO_LEVEL_U32,
 };
 use crate::moist_thermo::{
     cuadjtq_conv_point, foealfcu_with_span, CuadjtqMode, MoistThermoSource, RLPTRC,
@@ -726,31 +727,126 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_tu = ColTilePtr::new(&mut out.t_u);
-    let p_qu = ColTilePtr::new(&mut out.q_u);
-    let p_lu = ColTilePtr::new(&mut out.l_u);
-    let p_lr = ColTilePtr::new(&mut out.l_rain);
-    let p_mfu = ColTilePtr::new(&mut out.mfu);
-    let p_mfus = ColTilePtr::new(&mut out.mfu_s);
-    let p_mfuq = ColTilePtr::new(&mut out.mfu_q);
-    let p_mful = ColTilePtr::new(&mut out.mfu_l);
-    let p_lude = ColTilePtr::new(&mut out.lude);
-    let p_mfude = ColTilePtr::new(&mut out.mfude_rate);
-    let p_dmfup = ColTilePtr::new(&mut out.dmfup);
-    let p_dmfen = ColTilePtr::new(&mut out.dmfen);
-    let p_kine = ColTilePtr::new(&mut out.kine_u);
-    let p_klab = ColTilePtr::new(&mut out.klab);
-    let p_wm = ColTilePtr::new(&mut out.w_mean);
-    let p_kct = ColTilePtr::new(&mut out.kctop);
-    let p_kcb = ColTilePtr::new(&mut out.kcbot);
-    let p_kt = ColTilePtr::new(&mut out.ktype);
-    let p_ldc = ColTilePtr::new(&mut out.ldcum);
-    let p_lscv = ColTilePtr::new(&mut out.lscvflag);
+    struct AscentTile<'a, T> {
+        t_u: ColTileMut<'a, T>,
+        q_u: ColTileMut<'a, T>,
+        l_u: ColTileMut<'a, T>,
+        l_rain: ColTileMut<'a, T>,
+        mfu: ColTileMut<'a, T>,
+        mfu_s: ColTileMut<'a, T>,
+        mfu_q: ColTileMut<'a, T>,
+        mfu_l: ColTileMut<'a, T>,
+        lude: ColTileMut<'a, T>,
+        mfude_rate: ColTileMut<'a, T>,
+        dmfup: ColTileMut<'a, T>,
+        dmfen: ColTileMut<'a, T>,
+        kine_u: ColTileMut<'a, T>,
+        klab: ColTileMut<'a, u8>,
+        w_mean: &'a mut [T],
+        kctop: &'a mut [u32],
+        kcbot: &'a mut [u32],
+        ktype: &'a mut [u8],
+        ldcum: &'a mut [bool],
+        lscvflag: &'a mut [bool],
+    }
+
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_tu = split_col_tiles(&mut out.t_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qu = split_col_tiles(&mut out.q_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_lu = split_col_tiles(&mut out.l_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_lr = split_col_tiles(&mut out.l_rain, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfu = split_col_tiles(&mut out.mfu, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfus = split_col_tiles(&mut out.mfu_s, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfuq = split_col_tiles(&mut out.mfu_q, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mful = split_col_tiles(&mut out.mfu_l, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_lude = split_col_tiles(&mut out.lude, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfude = split_col_tiles(&mut out.mfude_rate, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_dmfup = split_col_tiles(&mut out.dmfup, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_dmfen = split_col_tiles(&mut out.dmfen, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_kine = split_col_tiles(&mut out.kine_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_klab = split_col_tiles(&mut out.klab, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_wm = out.w_mean.chunks_mut(tile_cols);
+    let mut it_kct = out.kctop.chunks_mut(tile_cols);
+    let mut it_kcb = out.kcbot.chunks_mut(tile_cols);
+    let mut it_kt = out.ktype.chunks_mut(tile_cols);
+    let mut it_ldc = out.ldcum.chunks_mut(tile_cols);
+    let mut it_lscv = out.lscvflag.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(t_u),
+        Some(q_u),
+        Some(l_u),
+        Some(l_rain),
+        Some(mfu),
+        Some(mfu_s),
+        Some(mfu_q),
+        Some(mfu_l),
+        Some(lude),
+        Some(mfude_rate),
+        Some(dmfup),
+        Some(dmfen),
+        Some(kine_u),
+        Some(klab),
+        Some(w_mean),
+        Some(kctop),
+        Some(kcbot),
+        Some(ktype),
+        Some(ldcum),
+        Some(lscvflag),
+    ) = (
+        it_tu.next(),
+        it_qu.next(),
+        it_lu.next(),
+        it_lr.next(),
+        it_mfu.next(),
+        it_mfus.next(),
+        it_mfuq.next(),
+        it_mful.next(),
+        it_lude.next(),
+        it_mfude.next(),
+        it_dmfup.next(),
+        it_dmfen.next(),
+        it_kine.next(),
+        it_klab.next(),
+        it_wm.next(),
+        it_kct.next(),
+        it_kcb.next(),
+        it_kt.next(),
+        it_ldc.next(),
+        it_lscv.next(),
+    ) {
+        tiles.push(AscentTile {
+            t_u,
+            q_u,
+            l_u,
+            l_rain,
+            mfu,
+            mfu_s,
+            mfu_q,
+            mfu_l,
+            lude,
+            mfude_rate,
+            dmfup,
+            dmfen,
+            kine_u,
+            klab,
+            w_mean,
+            kctop,
+            kcbot,
+            ktype,
+            ldcum,
+            lscvflag,
+        });
+    }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let run_tile = |mut tile: AscentTile<'_, T>| {
+            let j0 = tile.t_u.col_start();
+            let width = tile.t_u.width();
             let mut sc = AscentScratch::new(nlev);
-            for j in start..end {
+            for lj in 0..width {
+                let j = j0 + lj;
                 let njkt7_col = njkt7
                     .unwrap_or_else(|| njkt_from_strided(p, nlev, ncol, j).njkt7)
                     .min(nlev - 1);
@@ -787,39 +883,33 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
                     cc,
                     &mut sc,
                 );
-                for k in 0..nlev {
-                    let idx = k * ncol + j;
-                    // SAFETY: All 14 3D output buffers have length `n_full = nlev * ncol`;
-                    // `k < nlev` and `j in start..end` belongs exclusively to this worker's tile.
-                    unsafe {
-                        p_tu.write(idx, T::from_f64(sc.t_u[k]));
-                        p_qu.write(idx, T::from_f64(sc.q_u[k]));
-                        p_lu.write(idx, T::from_f64(sc.l_u[k]));
-                        p_lr.write(idx, T::from_f64(sc.l_rain[k]));
-                        p_mfu.write(idx, T::from_f64(sc.mfu[k]));
-                        p_mfus.write(idx, T::from_f64(sc.mfu_s[k]));
-                        p_mfuq.write(idx, T::from_f64(sc.mfu_q[k]));
-                        p_mful.write(idx, T::from_f64(sc.mfu_l[k]));
-                        p_lude.write(idx, T::from_f64(sc.lude[k]));
-                        p_mfude.write(idx, T::from_f64(sc.mfude_rate[k]));
-                        p_dmfup.write(idx, T::from_f64(sc.dmfup[k]));
-                        p_dmfen.write(idx, T::from_f64(sc.dmfen[k]));
-                        p_kine.write(idx, T::from_f64(sc.kine_u[k]));
-                        p_klab.write(idx, sc.klab[k]);
-                    }
-                }
-                // SAFETY: All six 2D output buffers have length `ncol` and `j in start..end`
-                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                unsafe {
-                    p_wm.write(j, T::from_f64(s.w_mean));
-                    p_kct.write(j, s.kctop);
-                    p_kcb.write(j, s.kcbot);
-                    p_kt.write(j, s.ktype);
-                    p_ldc.write(j, s.ldcum);
-                    p_lscv.write(j, s.lscvflag);
-                }
+                tile.t_u.write_col_f64(lj, &sc.t_u);
+                tile.q_u.write_col_f64(lj, &sc.q_u);
+                tile.l_u.write_col_f64(lj, &sc.l_u);
+                tile.l_rain.write_col_f64(lj, &sc.l_rain);
+                tile.mfu.write_col_f64(lj, &sc.mfu);
+                tile.mfu_s.write_col_f64(lj, &sc.mfu_s);
+                tile.mfu_q.write_col_f64(lj, &sc.mfu_q);
+                tile.mfu_l.write_col_f64(lj, &sc.mfu_l);
+                tile.lude.write_col_f64(lj, &sc.lude);
+                tile.mfude_rate.write_col_f64(lj, &sc.mfude_rate);
+                tile.dmfup.write_col_f64(lj, &sc.dmfup);
+                tile.dmfen.write_col_f64(lj, &sc.dmfen);
+                tile.kine_u.write_col_f64(lj, &sc.kine_u);
+                tile.klab.write_col(lj, &sc.klab);
+                tile.w_mean[lj] = T::from_f64(s.w_mean);
+                tile.kctop[lj] = s.kctop;
+                tile.kcbot[lj] = s.kcbot;
+                tile.ktype[lj] = s.ktype;
+                tile.ldcum[lj] = s.ldcum;
+                tile.lscvflag[lj] = s.lscvflag;
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }
@@ -934,10 +1024,6 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let p_ar = ColTilePtr::new(&mut arprc);
-    let p_kt = ColTilePtr::new(&mut ktopc);
-    let p_kb = ColTilePtr::new(&mut kbasec);
-
     dispatch_conv!(constants, conv_constants, |_tc, _cc| {
         let accumulate = !ldphylin && nradfr != 1;
         let run_accum = accumulate && lecumf && leradi && (kstep + 1) % nradfr != 0;
@@ -949,8 +1035,14 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
         };
 
         if run_accum || run_direct {
-            for_each_col_tile(ncol, |start, end| {
-                for j in start..end {
+            let (par, tile_cols) = adaptive_tile_plan(ncol, ncol);
+            let run_tile = |(tile_idx, ((ar_tile, kt_tile), kb_tile)): (
+                usize,
+                ((&mut [T], &mut [u32]), &mut [u32]),
+            )| {
+                let start = tile_idx * tile_cols;
+                for lj in 0..ar_tile.len() {
+                    let j = start + lj;
                     if !ldcum[j] {
                         continue;
                     }
@@ -976,24 +1068,31 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
                             kt_new = ikt_u;
                         }
                         let prev = arprc_in.map_or(0.0, |s| s[j].to_f64());
-                        // SAFETY: `kbasec`, `ktopc`, and `arprc` have length `ncol`, and
-                        // `j in start..end` belongs exclusively to this worker's disjoint tile.
-                        unsafe {
-                            p_kb.write(j, kb_new);
-                            p_kt.write(j, kt_new);
-                            p_ar.write(j, T::from_f64(prev + flux * znormr));
-                        }
+                        kb_tile[lj] = kb_new;
+                        kt_tile[lj] = kt_new;
+                        ar_tile[lj] = T::from_f64(prev + flux * znormr);
                     } else {
-                        // SAFETY: `kbasec`, `ktopc`, and `arprc` have length `ncol`, and
-                        // `j in start..end` belongs exclusively to this worker's disjoint tile.
-                        unsafe {
-                            p_kb.write(j, ikb_u);
-                            p_kt.write(j, ikt_u);
-                            p_ar.write(j, T::from_f64(flux));
-                        }
+                        kb_tile[lj] = ikb_u;
+                        kt_tile[lj] = ikt_u;
+                        ar_tile[lj] = T::from_f64(flux);
                     }
                 }
-            });
+            };
+            if par {
+                arprc
+                    .par_chunks_mut(tile_cols)
+                    .zip(ktopc.par_chunks_mut(tile_cols))
+                    .zip(kbasec.par_chunks_mut(tile_cols))
+                    .enumerate()
+                    .for_each(run_tile);
+            } else {
+                arprc
+                    .chunks_mut(tile_cols)
+                    .zip(ktopc.chunks_mut(tile_cols))
+                    .zip(kbasec.chunks_mut(tile_cols))
+                    .enumerate()
+                    .for_each(run_tile);
+            }
         }
         Ok(ConvectiveCloudDiagBatch {
             arprc,

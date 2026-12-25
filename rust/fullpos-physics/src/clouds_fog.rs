@@ -19,9 +19,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::{
-    ensure_not_consumed, for_each_col_tile, for_each_col_tile_work, reset_vec_with,
-    take_or_clone_vec, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
-    STREAM_TILE_COLS,
+    ensure_not_consumed, reset_vec_with, should_parallelize, take_or_clone_vec, StreamDirection,
+    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::thermo_constants::{
@@ -31,8 +30,10 @@ use fullpos_core::thermo_constants::{
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
 };
+use rayon::prelude::*;
 
 use crate::aerosol::AerosolExtinctionModel;
+use crate::execution::adaptive_tile_plan;
 use crate::moist_thermo::{
     resolve_liquid_r2es, resolve_liquid_tetens, satur_qsat_with_moist_opt, MoistThermoConstants,
 };
@@ -595,38 +596,8 @@ pub fn resolve_custom_cloud_fog(constants: Option<&CloudFogConstants>) -> Result
 }
 
 // ---------------------------------------------------------------------------
-// Internal validation, pointer tiling, and dispatch helpers
+// Internal validation and dispatch helpers
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-struct ColPtr<T>(*mut T);
-
-// SAFETY: `ColPtr` wraps a mutable buffer pointer whose callers partition `0..ncol`
-// into disjoint `[start, end)` column ranges across `for_each_col_tile*` workers.
-unsafe impl<T: Send> Send for ColPtr<T> {}
-// SAFETY: Each concurrent worker only accesses column indices `j in start..end`
-// assigned exclusively to its tile, preventing data races and aliasing.
-unsafe impl<T: Send> Sync for ColPtr<T> {}
-
-impl<T> ColPtr<T> {
-    #[inline(always)]
-    fn from_slice(buf: &mut [T]) -> Self {
-        Self(buf.as_mut_ptr())
-    }
-
-    #[inline(always)]
-    unsafe fn write_at(self, idx: usize, val: T) {
-        // SAFETY: Caller guarantees `idx` is in bounds of the backing slice and thread-exclusive.
-        unsafe { self.0.add(idx).write(val) };
-    }
-
-    #[inline(always)]
-    unsafe fn mut_at<'a>(self, idx: usize) -> &'a mut T {
-        // SAFETY: Caller guarantees `idx` is in bounds and no other reference to `idx` exists
-        // concurrently or for the returned lifetime `'a`.
-        unsafe { &mut *self.0.add(idx) }
-    }
-}
 
 #[inline]
 fn verify_len<T>(name: &str, s: &[T], expected: usize) -> Result<()> {
@@ -977,19 +948,17 @@ fn feed_cloud_cover_scheme<
     let repclc = cf.repclc();
     let one_minus_repsec = 1.0 - cf.repsec();
     let zrog_km = (tc.rd() / tc.g()) * 1.0e-3;
-    let cols_p = ColPtr::from_slice(cols);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
+    let run_tile = |(tile_idx, col_tile): (usize, &mut [CloudCoverColState])| {
+        let start = tile_idx * tile_cols;
         for lk in 0..chunk_levels {
             let k_glob = k_start + lk;
-            let row_off = lk * ncol;
-            for j in start..end {
-                let idx = row_off + j;
+            let row_off = lk * ncol + start;
+            for (lj, c) in col_tile.iter_mut().enumerate() {
+                let idx = row_off + lj;
                 let cc_raw = cc[idx].to_f64();
                 let ph_top = p_half_top[idx].to_f64();
-                // SAFETY: `cols` has length `ncol`, `j in start..end` is exclusive to this worker's
-                // tile, and `c` is dropped before the next `lk` iteration revisits `j`.
-                let c = unsafe { cols_p.mut_at(j) };
 
                 if SCHEME == 0 {
                     if k_glob == 0 {
@@ -1095,7 +1064,14 @@ fn feed_cloud_cover_scheme<
                 }
             }
         }
-    });
+    };
+    if par {
+        cols.par_chunks_mut(tile_cols)
+            .enumerate()
+            .for_each(run_tile);
+    } else {
+        cols.chunks_mut(tile_cols).enumerate().for_each(run_tile);
+    }
 }
 
 impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
@@ -1594,26 +1570,25 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
         let cbase_cwc_min = cf.cbase_cwc_min();
         let ceiling_cc_min = cf.ceiling_cc_min();
         let twetb_p_min = cf.twetb_p_min_pa();
-        let cols_p = ColPtr::from_slice(&mut self.cols);
-        let done_p = ColPtr::from_slice(&mut self.tracker.done);
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
-            for lk in (0..chunk_levels).rev() {
-                let k_glob = k_start + lk;
-                let row_off = lk * ncol;
-                for j in start..end {
-                    // SAFETY: `self.tracker.done` and `self.cols` both have length `ncol`; `j in start..end`
-                    // belongs exclusively to this worker's tile and each `&mut` is scoped to one `(lk, j)` step.
-                    unsafe {
-                        if *done_p.mut_at(j) != 0 {
+        let run_tile =
+            |(tile_idx, (cols_tile, done_tile)): (usize, (&mut [CloudBaseColState], &mut [u8]))| {
+                let start = tile_idx * tile_cols;
+                for lk in (0..chunk_levels).rev() {
+                    let k_glob = k_start + lk;
+                    let row_off = lk * ncol + start;
+                    for (lj, (c, done)) in
+                        cols_tile.iter_mut().zip(done_tile.iter_mut()).enumerate()
+                    {
+                        if *done != 0 {
                             continue;
                         }
-                        let idx = row_off + j;
+                        let idx = row_off + lj;
                         let pk = p[idx].to_f64();
                         let tk = t[idx].to_f64();
                         let qk = q[idx].to_f64();
                         let gk = geom[idx].to_f64();
-                        let c = cols_p.mut_at(j);
 
                         if k_glob > 0 && k_glob < nlev - 1 && pk > twetb_p_min {
                             let cck = cc[idx].to_f64();
@@ -1689,12 +1664,24 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
                             && c.ictw0l >= 2)
                             || (k_glob < nlev - 1 && pk <= twetb_p_min)
                         {
-                            done_p.write_at(j, 1);
+                            *done = 1;
                         }
                     }
                 }
-            }
-        });
+            };
+        if par {
+            self.cols
+                .par_chunks_mut(tile_cols)
+                .zip(self.tracker.done.par_chunks_mut(tile_cols))
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            self.cols
+                .chunks_mut(tile_cols)
+                .zip(self.tracker.done.chunks_mut(tile_cols))
+                .enumerate()
+                .for_each(run_tile);
+        }
         self.tracker.done_count = self.tracker.done.iter().filter(|&&d| d != 0).count();
     }
 }
@@ -1865,13 +1852,13 @@ pub fn diagnose_precip_type_batch_with_constants<T: FullposFloat>(
     )?;
     let mut precip_type = vec![0_u8; ncol];
     let mut freezing_rain_flux = vec![T::ZERO; ncol];
-    let ptype_p = ColPtr::from_slice(&mut precip_type);
-    let fzra_p = ColPtr::from_slice(&mut freezing_rain_flux);
     dispatch_cf!(constants, cloud_fog_constants, |tc, cf| {
         let t_ref = tc.t_ref();
         let p_min = cf.precip_min_flux();
-        for_each_col_tile(ncol, |start, end| {
-            for j in start..end {
+        let run_tile = |(tile_idx, (pt_tile, fz_tile)): (usize, (&mut [u8], &mut [T]))| {
+            let start = tile_idx * STREAM_TILE_COLS;
+            for (lj, (pt_dst, fz_dst)) in pt_tile.iter_mut().zip(fz_tile.iter_mut()).enumerate() {
+                let j = start + lj;
                 let (pt, fz) = eval_precip_type_point(
                     fplcl[j].to_f64(),
                     fplcn[j].to_f64(),
@@ -1882,14 +1869,23 @@ pub fn diagnose_precip_type_batch_with_constants<T: FullposFloat>(
                     t_ref,
                     p_min,
                 );
-                // SAFETY: `precip_type` and `freezing_rain_flux` each have length `ncol`, and
-                // `j in start..end` belongs exclusively to this worker's disjoint tile.
-                unsafe {
-                    ptype_p.write_at(j, pt);
-                    fzra_p.write_at(j, T::from_f64(fz));
-                }
+                *pt_dst = pt;
+                *fz_dst = T::from_f64(fz);
             }
-        });
+        };
+        if should_parallelize(ncol) {
+            precip_type
+                .par_chunks_mut(STREAM_TILE_COLS)
+                .zip(freezing_rain_flux.par_chunks_mut(STREAM_TILE_COLS))
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            precip_type
+                .chunks_mut(STREAM_TILE_COLS)
+                .zip(freezing_rain_flux.chunks_mut(STREAM_TILE_COLS))
+                .enumerate()
+                .for_each(run_tile);
+        }
     });
     Ok(PrecipTypeBatch {
         precip_type,
@@ -2061,17 +2057,48 @@ fn run_visibility_kernel<T: FullposFloat, E: ExtSource>(
     let mut ext_hydrometeor = vec![T::ZERO; ncol];
     let mut ext_rayleigh = vec![T::ZERO; ncol];
     let mut vis_regime = vec![0_u8; ncol];
-    let (va_p, ver_p, vc_p, eh_p, er_p, reg_p) = (
-        ColPtr::from_slice(&mut vis_all),
-        ColPtr::from_slice(&mut vis_aer),
-        ColPtr::from_slice(&mut vis_cld),
-        ColPtr::from_slice(&mut ext_hydrometeor),
-        ColPtr::from_slice(&mut ext_rayleigh),
-        ColPtr::from_slice(&mut vis_regime),
-    );
+    struct VisTile<'a, T> {
+        start: usize,
+        vis_all: &'a mut [T],
+        vis_aer: &'a mut [T],
+        vis_cld: &'a mut [T],
+        ext_hydrometeor: &'a mut [T],
+        ext_rayleigh: &'a mut [T],
+        vis_regime: &'a mut [u8],
+    }
+    let ntiles = ncol.div_ceil(STREAM_TILE_COLS);
+    let mut c_va = vis_all.chunks_mut(STREAM_TILE_COLS);
+    let mut c_ver = vis_aer.chunks_mut(STREAM_TILE_COLS);
+    let mut c_vc = vis_cld.chunks_mut(STREAM_TILE_COLS);
+    let mut c_eh = ext_hydrometeor.chunks_mut(STREAM_TILE_COLS);
+    let mut c_er = ext_rayleigh.chunks_mut(STREAM_TILE_COLS);
+    let mut c_reg = vis_regime.chunks_mut(STREAM_TILE_COLS);
+    let mut tiles = Vec::with_capacity(ntiles);
+    for tile_idx in 0..ntiles {
+        let (Some(va), Some(ver), Some(vc), Some(eh), Some(er), Some(reg)) = (
+            c_va.next(),
+            c_ver.next(),
+            c_vc.next(),
+            c_eh.next(),
+            c_er.next(),
+            c_reg.next(),
+        ) else {
+            break;
+        };
+        tiles.push(VisTile {
+            start: tile_idx * STREAM_TILE_COLS,
+            vis_all: va,
+            vis_aer: ver,
+            vis_cld: vc,
+            ext_hydrometeor: eh,
+            ext_rayleigh: er,
+            vis_regime: reg,
+        });
+    }
     dispatch_cf!(constants, cloud_fog_constants, |tc, cf| {
-        for_each_col_tile(ncol, |start, end| {
-            for j in start..end {
+        let run_tile = |tile: VisTile<'_, T>| {
+            for lj in 0..tile.vis_all.len() {
+                let j = tile.start + lj;
                 let (va, ver, vc, eh, er, reg) = eval_radvis_point(
                     p[j].to_f64(),
                     t[j].to_f64(),
@@ -2084,18 +2111,19 @@ fn run_visibility_kernel<T: FullposFloat, E: ExtSource>(
                     tc,
                     cf,
                 );
-                // SAFETY: All six output vectors have length `ncol` and `j in start..end`
-                // belongs exclusively to this worker's disjoint column tile.
-                unsafe {
-                    va_p.write_at(j, T::from_f64(va));
-                    ver_p.write_at(j, T::from_f64(ver));
-                    vc_p.write_at(j, T::from_f64(vc));
-                    eh_p.write_at(j, T::from_f64(eh));
-                    er_p.write_at(j, T::from_f64(er));
-                    reg_p.write_at(j, reg);
-                }
+                tile.vis_all[lj] = T::from_f64(va);
+                tile.vis_aer[lj] = T::from_f64(ver);
+                tile.vis_cld[lj] = T::from_f64(vc);
+                tile.ext_hydrometeor[lj] = T::from_f64(eh);
+                tile.ext_rayleigh[lj] = T::from_f64(er);
+                tile.vis_regime[lj] = reg;
             }
-        });
+        };
+        if should_parallelize(ncol) {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
     });
     Ok(VisibilityBatch {
         vis_all,
@@ -2604,24 +2632,25 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         let alg = self.algorithm;
         let mc_opt = self.moist_constants.as_ref();
         let aer_sfc = self.aer_ext_sfc.as_deref();
-        let cols_p = ColPtr::from_slice(&mut self.cols);
-        let done_p = ColPtr::from_slice(&mut self.tracker.done);
         let any_active = AtomicBool::new(false);
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
-            let mut tile_active = false;
-            for lk in (0..chunk_levels).rev() {
-                let k_glob = k_start + lk;
-                let row_off = lk * ncol;
-                for j in start..end {
-                    // SAFETY: `self.tracker.done` and `self.cols` both have length `ncol`; `j in start..end`
-                    // belongs exclusively to this worker's tile and each `&mut` is scoped to one `(lk, j)` step.
-                    unsafe {
-                        if *done_p.mut_at(j) != 0 {
+        let run_tile =
+            |(tile_idx, (cols_tile, done_tile)): (usize, (&mut [SeaFogColState], &mut [u8]))| {
+                let start = tile_idx * tile_cols;
+                let mut tile_active = false;
+                for lk in (0..chunk_levels).rev() {
+                    let k_glob = k_start + lk;
+                    let row_off = lk * ncol + start;
+                    for (lj, (c, done)) in
+                        cols_tile.iter_mut().zip(done_tile.iter_mut()).enumerate()
+                    {
+                        if *done != 0 {
                             continue;
                         }
                         tile_active = true;
-                        let idx = row_off + j;
+                        let j = start + lj;
+                        let idx = row_off + lj;
                         let tk = t[idx].to_f64();
                         let qk = q[idx].to_f64();
                         let pk = p[idx].to_f64();
@@ -2629,7 +2658,6 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                         let qlk = ql[idx].to_f64();
                         let cck = cc[idx].to_f64();
                         let zk = gk * inv_g;
-                        let c = cols_p.mut_at(j);
 
                         let dp_opt = match dp_src {
                             DpSlice::LayerDp(s) => Some(clamp_min_nan(s[idx].to_f64(), 0.0)),
@@ -2704,7 +2732,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                             }
                         } else {
                             c.close_layer();
-                            done_p.write_at(j, 1);
+                            *done = 1;
                         }
 
                         c.prev_z = zk;
@@ -2712,11 +2740,23 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                         c.prev_rho = rho_k;
                     }
                 }
-            }
-            if tile_active {
-                any_active.store(true, Ordering::Relaxed);
-            }
-        });
+                if tile_active {
+                    any_active.store(true, Ordering::Relaxed);
+                }
+            };
+        if par {
+            self.cols
+                .par_chunks_mut(tile_cols)
+                .zip(self.tracker.done.par_chunks_mut(tile_cols))
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            self.cols
+                .chunks_mut(tile_cols)
+                .zip(self.tracker.done.chunks_mut(tile_cols))
+                .enumerate()
+                .for_each(run_tile);
+        }
         if any_active.load(Ordering::Relaxed) {
             self.tracker.done_count = self.tracker.done.iter().filter(|&&d| d != 0).count();
         }

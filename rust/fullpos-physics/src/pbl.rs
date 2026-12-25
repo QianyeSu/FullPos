@@ -18,18 +18,20 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::{
-    ensure_not_consumed, for_each_col_tile, for_each_col_tile_work, reset_vec_with,
-    take_or_clone_vec, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
-    STREAM_TILE_COLS,
+    ensure_not_consumed, reset_vec_with, should_parallelize, take_or_clone_vec, StreamDirection,
+    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
 use fullpos_core::{
-    clamp_max_nan, clamp_min_nan, clamp_nan, min_nan, FullposError, FullposFloat, Result,
+    clamp_max_nan, clamp_min_nan, clamp_nan, min_nan, split_col_tiles, split_opt_col_tiles,
+    ColTileMut, FullposError, FullposFloat, Result,
 };
+use rayon::prelude::*;
 
+use crate::execution::adaptive_tile_plan;
 use crate::moist_thermo::{resolve_liquid_tetens, satur_qsat_with_moist_opt, MoistThermoConstants};
 
 /// Gravity scaling factor for non-small-planet OpenIFS CY49R1 (`YOMDYNCORE::RPLRG`).
@@ -554,47 +556,8 @@ pub fn resolve_custom_pbl(constants: Option<&PblConstants>) -> Result<CustomPbl>
 }
 
 // ---------------------------------------------------------------------------
-// Internal validation, pointer tiling, and dispatch helpers
+// Internal validation and tiling dispatch helpers
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-struct TilePtr<T>(*mut T);
-
-// SAFETY: `TilePtr` wraps a mutable slice pointer whose callers partition `0..ncol`
-// into disjoint `[start, end)` column ranges across `for_each_col_tile*` workers.
-unsafe impl<T: Send> Send for TilePtr<T> {}
-// SAFETY: Concurrent tile workers only access indices belonging to their disjoint
-// `[start, end)` column tile, preventing data races and mutable aliasing.
-unsafe impl<T: Send> Sync for TilePtr<T> {}
-
-impl<T> TilePtr<T> {
-    #[inline(always)]
-    fn new(buf: &mut [T]) -> Self {
-        Self(buf.as_mut_ptr())
-    }
-
-    #[inline(always)]
-    unsafe fn set(self, idx: usize, val: T) {
-        // SAFETY: Caller guarantees `idx` is in bounds of the backing slice and thread-exclusive.
-        unsafe { self.0.add(idx).write(val) };
-    }
-
-    #[inline(always)]
-    unsafe fn get(self, idx: usize) -> T
-    where
-        T: Copy,
-    {
-        // SAFETY: Caller guarantees `idx` is initialized, in bounds, and not concurrently mutated.
-        unsafe { *self.0.add(idx) }
-    }
-
-    #[inline(always)]
-    unsafe fn get_mut<'a>(self, idx: usize) -> &'a mut T {
-        // SAFETY: Caller guarantees `idx` is in bounds and no other reference to `idx` exists
-        // concurrently or during lifetime `'a`.
-        unsafe { &mut *self.0.add(idx) }
-    }
-}
 
 #[inline]
 fn check_len<T>(name: &str, slice: &[T], expected: usize) -> Result<()> {
@@ -946,96 +909,130 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
         let repdu2 = pc.repdu2();
         let fallback_blh = pc.default_blh_m() / pc.rplrg();
 
-        let cols_p = TilePtr::new(&mut self.cols);
-        let blh_ptr = TilePtr::new(&mut self.blh);
-        let done_ptr = TilePtr::new(&mut self.tracker.done);
+        struct BlhTile<'a, T> {
+            start: usize,
+            cols: &'a mut [PblColState],
+            blh: &'a mut [T],
+            done: &'a mut [u8],
+            bflux: Option<&'a mut [f64]>,
+            w_star: Option<&'a mut [T]>,
+        }
+
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
+        let ntiles = ncol.div_ceil(tile_cols);
         let khfl_slice = self.khfl.as_deref();
         let kqfl_slice = self.kqfl.as_deref();
-        let bflux_ptr = self.buoyancy_flux.as_deref_mut().map(TilePtr::new);
-        let w_star_ptr = self.w_star.as_deref_mut().map(TilePtr::new);
+        let mut i_cols = self.cols.chunks_mut(tile_cols);
+        let mut i_blh = self.blh.chunks_mut(tile_cols);
+        let mut i_done = self.tracker.done.chunks_mut(tile_cols);
+        let mut i_bf = self
+            .buoyancy_flux
+            .as_deref_mut()
+            .map(|s| s.chunks_mut(tile_cols));
+        let mut i_ws = self.w_star.as_deref_mut().map(|s| s.chunks_mut(tile_cols));
+        let mut tiles = Vec::with_capacity(ntiles);
+        for tile_idx in 0..ntiles {
+            let (Some(cols), Some(blh), Some(done)) = (i_cols.next(), i_blh.next(), i_done.next())
+            else {
+                break;
+            };
+            tiles.push(BlhTile {
+                start: tile_idx * tile_cols,
+                cols,
+                blh,
+                done,
+                bflux: i_bf.as_mut().and_then(Iterator::next),
+                w_star: i_ws.as_mut().and_then(Iterator::next),
+            });
+        }
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
+        let run_tile = |mut tile: BlhTile<'_, T>| {
+            let width = tile.cols.len();
             for lk in (0..chunk_levels).rev() {
                 let k_glob = k_start + lk;
-                let row_off = lk * ncol;
-                for j in start..end {
-                    let idx = row_off + j;
+                let row_off = lk * ncol + tile.start;
+                for lj in 0..width {
+                    let j = tile.start + lj;
+                    let idx = row_off + lj;
                     let t_k = t[idx].to_f64();
                     let q_k = q[idx].to_f64();
                     let geom_k = geom[idx].to_f64();
-                    // SAFETY: `cols`, `blh`, `done`, `buoyancy_flux`, and `w_star` all have length `ncol`;
-                    // `j in start..end` belongs exclusively to this worker's disjoint tile, and `c` is
-                    // scoped to one `(lk, j)` step.
-                    unsafe {
-                        let c = cols_p.get_mut(j);
-                        if k_glob == nlev - 1 {
-                            let zsvbot = cpd * t_k * (1.0 + retv * q_k) + geom_k;
-                            c.zsvbotp = zsvbot + sv_eps;
-                            c.geom_bot = geom_k;
-                            c.prev_geom = geom_k;
-                            c.ri_prev = 0.0;
-                            blh_ptr.set(j, T::from_f64(fallback_blh));
-                            if let (Some(bf_ptr), Some(wp)) = (bflux_ptr, w_star_ptr) {
-                                let kh = khfl_slice.map_or(0.0, |s| s[j]);
-                                let kq = kqfl_slice.map_or(0.0, |s| s[j]);
-                                let khvfl = kh + retv * t_k * kq;
-                                let tv_bot = t_k * (1.0 + retv * q_k);
-                                let bf = if !khvfl.is_finite() || !tv_bot.is_finite() {
-                                    f64::NAN
-                                } else if khvfl < 0.0 && tv_bot > 0.0 {
-                                    (-g / tv_bot) * khvfl
-                                } else {
-                                    0.0
-                                };
-                                bf_ptr.set(j, bf);
-                                let w0 = if bf.is_nan() || fallback_blh.is_nan() {
-                                    f64::NAN
-                                } else if bf > 0.0 && fallback_blh > 0.0 {
-                                    (bf * fallback_blh).cbrt()
-                                } else {
-                                    0.0
-                                };
-                                wp.set(j, T::from_f64(w0));
-                            }
-                            if nlev == 1 {
-                                done_ptr.set(j, 1);
-                            }
-                            continue;
-                        }
-                        if done_ptr.get(j) != 0 {
-                            continue;
-                        }
-                        let u_k = u[idx].to_f64();
-                        let v_k = v[idx].to_f64();
-                        let zsv = cpd * t_k * (1.0 + retv * q_k) + geom_k;
-                        let zdud2 = clamp_min_nan(u_k * u_k + v_k * v_k, repdu2);
-                        let zdroro = (zsv - c.zsvbotp) / (zsv - geom_k);
-                        let zrilev = (geom_k - c.geom_bot) * zdroro / zdud2;
-                        if zrilev > ri_crit {
-                            let h = ((zrilev - ri_crit) * c.prev_geom
-                                + (ri_crit - c.ri_prev) * geom_k)
-                                / ((zrilev - c.ri_prev) * g);
-                            blh_ptr.set(j, T::from_f64(h));
-                            if let (Some(bf_ptr), Some(wp)) = (bflux_ptr, w_star_ptr) {
-                                let bf = bf_ptr.get(j);
-                                let w = if bf.is_nan() || h.is_nan() {
-                                    f64::NAN
-                                } else if bf > 0.0 && h > 0.0 {
-                                    (bf * h).cbrt()
-                                } else {
-                                    0.0
-                                };
-                                wp.set(j, T::from_f64(w));
-                            }
-                            done_ptr.set(j, 1);
-                        } else {
-                            c.ri_prev = zrilev;
-                        }
+                    let c = &mut tile.cols[lj];
+                    if k_glob == nlev - 1 {
+                        let zsvbot = cpd * t_k * (1.0 + retv * q_k) + geom_k;
+                        c.zsvbotp = zsvbot + sv_eps;
+                        c.geom_bot = geom_k;
                         c.prev_geom = geom_k;
+                        c.ri_prev = 0.0;
+                        tile.blh[lj] = T::from_f64(fallback_blh);
+                        if let (Some(bf_slice), Some(ws_slice)) =
+                            (tile.bflux.as_deref_mut(), tile.w_star.as_deref_mut())
+                        {
+                            let kh = khfl_slice.map_or(0.0, |s| s[j]);
+                            let kq = kqfl_slice.map_or(0.0, |s| s[j]);
+                            let khvfl = kh + retv * t_k * kq;
+                            let tv_bot = t_k * (1.0 + retv * q_k);
+                            let bf = if !khvfl.is_finite() || !tv_bot.is_finite() {
+                                f64::NAN
+                            } else if khvfl < 0.0 && tv_bot > 0.0 {
+                                (-g / tv_bot) * khvfl
+                            } else {
+                                0.0
+                            };
+                            bf_slice[lj] = bf;
+                            let w0 = if bf.is_nan() || fallback_blh.is_nan() {
+                                f64::NAN
+                            } else if bf > 0.0 && fallback_blh > 0.0 {
+                                (bf * fallback_blh).cbrt()
+                            } else {
+                                0.0
+                            };
+                            ws_slice[lj] = T::from_f64(w0);
+                        }
+                        if nlev == 1 {
+                            tile.done[lj] = 1;
+                        }
+                        continue;
                     }
+                    if tile.done[lj] != 0 {
+                        continue;
+                    }
+                    let u_k = u[idx].to_f64();
+                    let v_k = v[idx].to_f64();
+                    let zsv = cpd * t_k * (1.0 + retv * q_k) + geom_k;
+                    let zdud2 = clamp_min_nan(u_k * u_k + v_k * v_k, repdu2);
+                    let zdroro = (zsv - c.zsvbotp) / (zsv - geom_k);
+                    let zrilev = (geom_k - c.geom_bot) * zdroro / zdud2;
+                    if zrilev > ri_crit {
+                        let h = ((zrilev - ri_crit) * c.prev_geom + (ri_crit - c.ri_prev) * geom_k)
+                            / ((zrilev - c.ri_prev) * g);
+                        tile.blh[lj] = T::from_f64(h);
+                        if let (Some(bf_slice), Some(ws_slice)) =
+                            (tile.bflux.as_deref(), tile.w_star.as_deref_mut())
+                        {
+                            let bf = bf_slice[lj];
+                            let w = if bf.is_nan() || h.is_nan() {
+                                f64::NAN
+                            } else if bf > 0.0 && h > 0.0 {
+                                (bf * h).cbrt()
+                            } else {
+                                0.0
+                            };
+                            ws_slice[lj] = T::from_f64(w);
+                        }
+                        tile.done[lj] = 1;
+                    } else {
+                        c.ri_prev = zrilev;
+                    }
+                    c.prev_geom = geom_k;
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         self.tracker.done_count = self.tracker.done.iter().filter(|&&d| d != 0).count();
     }
 }
@@ -1263,43 +1260,88 @@ struct EisBatchKernel<'a, T: FullposFloat> {
     p_mid: &'a [T],
     lcl: Option<&'a [T]>,
     mc_opt: Option<&'a MoistThermoConstants>,
-    eis: TilePtr<T>,
-    lts: TilePtr<T>,
-    lcl_m: TilePtr<T>,
-    gamma_m_850: TilePtr<T>,
-    is_sc: TilePtr<bool>,
+    eis: &'a mut [T],
+    lts: &'a mut [T],
+    lcl_m: &'a mut [T],
+    gamma_m_850: &'a mut [T],
+    is_sc: &'a mut [bool],
 }
 
 impl<T: FullposFloat> PblDispatch for EisBatchKernel<'_, T> {
     fn run<C: ThermoConstSource, P: PblConstSource>(self, tc: C, pc: P) -> Result<()> {
+        struct EisTile<'a, T> {
+            start: usize,
+            eis: &'a mut [T],
+            lts: &'a mut [T],
+            lcl_m: &'a mut [T],
+            gamma_m_850: &'a mut [T],
+            is_sc: &'a mut [bool],
+        }
         let ncol = self.t_sfc.len();
-        for_each_col_tile(ncol, |start, end| {
-            for j in start..end {
-                let lcl_opt = self.lcl.map(|s| s[j].to_f64());
+        let ntiles = ncol.div_ceil(STREAM_TILE_COLS);
+        let mut i_eis = self.eis.chunks_mut(STREAM_TILE_COLS);
+        let mut i_lts = self.lts.chunks_mut(STREAM_TILE_COLS);
+        let mut i_lcl = self.lcl_m.chunks_mut(STREAM_TILE_COLS);
+        let mut i_gm = self.gamma_m_850.chunks_mut(STREAM_TILE_COLS);
+        let mut i_sc = self.is_sc.chunks_mut(STREAM_TILE_COLS);
+        let mut tiles = Vec::with_capacity(ntiles);
+        for tile_idx in 0..ntiles {
+            let (Some(eis), Some(lts), Some(lcl_m), Some(gamma_m_850), Some(is_sc)) = (
+                i_eis.next(),
+                i_lts.next(),
+                i_lcl.next(),
+                i_gm.next(),
+                i_sc.next(),
+            ) else {
+                break;
+            };
+            tiles.push(EisTile {
+                start: tile_idx * STREAM_TILE_COLS,
+                eis,
+                lts,
+                lcl_m,
+                gamma_m_850,
+                is_sc,
+            });
+        }
+        let t_sfc = self.t_sfc;
+        let q_sfc = self.q_sfc;
+        let p_sfc = self.p_sfc;
+        let t_upper = self.t_upper;
+        let p_upper = self.p_upper;
+        let geom_upper = self.geom_upper;
+        let p_mid = self.p_mid;
+        let lcl = self.lcl;
+        let mc_opt = self.mc_opt;
+        let run_tile = |tile: EisTile<'_, T>| {
+            for lj in 0..tile.eis.len() {
+                let j = tile.start + lj;
+                let lcl_opt = lcl.map(|s| s[j].to_f64());
                 let (eis, lts, lcl_v, gm, sc) = eval_eis_point(
-                    self.t_sfc[j].to_f64(),
-                    self.q_sfc[j].to_f64(),
-                    self.p_sfc[j].to_f64(),
-                    self.t_upper[j].to_f64(),
-                    self.p_upper[j].to_f64(),
-                    self.geom_upper[j].to_f64(),
-                    self.p_mid[j].to_f64(),
+                    t_sfc[j].to_f64(),
+                    q_sfc[j].to_f64(),
+                    p_sfc[j].to_f64(),
+                    t_upper[j].to_f64(),
+                    p_upper[j].to_f64(),
+                    geom_upper[j].to_f64(),
+                    p_mid[j].to_f64(),
                     lcl_opt,
                     tc,
                     pc,
-                    self.mc_opt,
+                    mc_opt,
                 );
-                // SAFETY: All five output buffers have length `ncol` and `j in start..end`
-                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                unsafe {
-                    self.eis.set(j, T::from_f64(eis));
-                    self.lts.set(j, T::from_f64(lts));
-                    self.lcl_m.set(j, T::from_f64(lcl_v));
-                    self.gamma_m_850.set(j, T::from_f64(gm));
-                    self.is_sc.set(j, sc);
-                }
+                tile.eis[lj] = T::from_f64(eis);
+                tile.lts[lj] = T::from_f64(lts);
+                tile.lcl_m[lj] = T::from_f64(lcl_v);
+                tile.gamma_m_850[lj] = T::from_f64(gm);
+                tile.is_sc[lj] = sc;
             }
-        });
+        };
+        if should_parallelize(ncol) {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -1353,11 +1395,11 @@ pub fn diagnose_eis_batch_with_constants<T: FullposFloat>(
         p_mid,
         lcl,
         mc_opt,
-        eis: TilePtr::new(&mut eis),
-        lts: TilePtr::new(&mut lts),
-        lcl_m: TilePtr::new(&mut lcl_m),
-        gamma_m_850: TilePtr::new(&mut gamma_m_850),
-        is_sc: TilePtr::new(&mut is_stratocumulus),
+        eis: &mut eis,
+        lts: &mut lts,
+        lcl_m: &mut lcl_m,
+        gamma_m_850: &mut gamma_m_850,
+        is_sc: &mut is_stratocumulus,
     };
     dispatch_pbl(constants, pbl_constants, kernel)?;
     Ok(EisBatch {
@@ -1566,22 +1608,20 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
         let inv_max_z = pc.inversion_search_max_z_m();
         let k_upper_opt = self.k_upper;
         let k_mid_opt = self.k_mid;
-        let cols_p = TilePtr::new(&mut self.cols);
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
+        let run_tile = |(tile_idx, cols_tile): (usize, &mut [InvColState])| {
+            let start = tile_idx * tile_cols;
             for lk in (0..chunk_levels).rev() {
                 let k_glob = k_start + lk;
-                let row_off = lk * ncol;
-                for j in start..end {
-                    let idx = row_off + j;
+                let row_off = lk * ncol + start;
+                for (lj, c) in cols_tile.iter_mut().enumerate() {
+                    let idx = row_off + lj;
                     let tk = t[idx].to_f64();
                     let qk = q[idx].to_f64();
                     let pk = p[idx].to_f64();
                     let gk = geom[idx].to_f64();
                     let zk = gk * inv_g;
-                    // SAFETY: `self.cols` has length `ncol`, `j in start..end` is exclusive to this
-                    // worker's tile, and `c` does not outlive this `(lk, j)` iteration.
-                    let c = unsafe { cols_p.get_mut(j) };
 
                     if k_glob == nlev - 1 {
                         c.t_sfc = tk;
@@ -1643,7 +1683,18 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                     c.prev_z = zk;
                 }
             }
-        });
+        };
+        if par {
+            self.cols
+                .par_chunks_mut(tile_cols)
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            self.cols
+                .chunks_mut(tile_cols)
+                .enumerate()
+                .for_each(run_tile);
+        }
     }
 
     fn finalize_typed<C: ThermoConstSource, P: PblConstSource>(
@@ -1651,6 +1702,17 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
         tc: C,
         pc: P,
     ) -> InversionStrengthBatch<T> {
+        struct InvFinTile<'a, T> {
+            start: usize,
+            eis: &'a mut [T],
+            lts: &'a mut [T],
+            lcl_m: &'a mut [T],
+            gamma_m_850: &'a mut [T],
+            is_sc: &'a mut [bool],
+            inv_base: &'a mut [T],
+            inv_top: &'a mut [T],
+            inv_str: &'a mut [T],
+        }
         let ncol = self.tracker.ncol;
         let mut eis = vec![T::ZERO; ncol];
         let mut lts = vec![T::ZERO; ncol];
@@ -1661,18 +1723,55 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
         let mut inversion_top_m = vec![T::ZERO; ncol];
         let mut inversion_strength_k = vec![T::ZERO; ncol];
 
-        let eis_p = TilePtr::new(&mut eis);
-        let lts_p = TilePtr::new(&mut lts);
-        let lcl_p = TilePtr::new(&mut lcl_m);
-        let gm_p = TilePtr::new(&mut gamma_m_850);
-        let sc_p = TilePtr::new(&mut is_stratocumulus);
-        let ib_p = TilePtr::new(&mut inversion_base_m);
-        let it_p = TilePtr::new(&mut inversion_top_m);
-        let is_p = TilePtr::new(&mut inversion_strength_k);
+        let ntiles = ncol.div_ceil(STREAM_TILE_COLS);
+        let mut i_eis = eis.chunks_mut(STREAM_TILE_COLS);
+        let mut i_lts = lts.chunks_mut(STREAM_TILE_COLS);
+        let mut i_lcl = lcl_m.chunks_mut(STREAM_TILE_COLS);
+        let mut i_gm = gamma_m_850.chunks_mut(STREAM_TILE_COLS);
+        let mut i_sc = is_stratocumulus.chunks_mut(STREAM_TILE_COLS);
+        let mut i_ib = inversion_base_m.chunks_mut(STREAM_TILE_COLS);
+        let mut i_it = inversion_top_m.chunks_mut(STREAM_TILE_COLS);
+        let mut i_is = inversion_strength_k.chunks_mut(STREAM_TILE_COLS);
+        let mut tiles = Vec::with_capacity(ntiles);
+        for tile_idx in 0..ntiles {
+            let (
+                Some(eis_t),
+                Some(lts_t),
+                Some(lcl_t),
+                Some(gm_t),
+                Some(sc_t),
+                Some(ib_t),
+                Some(it_t),
+                Some(is_t),
+            ) = (
+                i_eis.next(),
+                i_lts.next(),
+                i_lcl.next(),
+                i_gm.next(),
+                i_sc.next(),
+                i_ib.next(),
+                i_it.next(),
+                i_is.next(),
+            )
+            else {
+                break;
+            };
+            tiles.push(InvFinTile {
+                start: tile_idx * STREAM_TILE_COLS,
+                eis: eis_t,
+                lts: lts_t,
+                lcl_m: lcl_t,
+                gamma_m_850: gm_t,
+                is_sc: sc_t,
+                inv_base: ib_t,
+                inv_top: it_t,
+                inv_str: is_t,
+            });
+        }
         let mc_opt = self.moist_constants.as_ref();
-
-        for_each_col_tile(ncol, |start, end| {
-            for j in start..end {
+        let run_tile = |tile: InvFinTile<'_, T>| {
+            for lj in 0..tile.eis.len() {
+                let j = tile.start + lj;
                 let c = &self.cols[j];
                 let lcl_opt = self.lcl.as_ref().map(|v| v[j]);
                 let (e, l, lc, gm, sc) = eval_eis_point(
@@ -1699,20 +1798,21 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                         best_tz = c.prev_z;
                     }
                 }
-                // SAFETY: All eight output arrays have length `ncol` and `j in start..end`
-                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                unsafe {
-                    eis_p.set(j, T::from_f64(e));
-                    lts_p.set(j, T::from_f64(l));
-                    lcl_p.set(j, T::from_f64(lc));
-                    gm_p.set(j, T::from_f64(gm));
-                    sc_p.set(j, sc);
-                    ib_p.set(j, T::from_f64(best_bz));
-                    it_p.set(j, T::from_f64(best_tz));
-                    is_p.set(j, T::from_f64(best_str));
-                }
+                tile.eis[lj] = T::from_f64(e);
+                tile.lts[lj] = T::from_f64(l);
+                tile.lcl_m[lj] = T::from_f64(lc);
+                tile.gamma_m_850[lj] = T::from_f64(gm);
+                tile.is_sc[lj] = sc;
+                tile.inv_base[lj] = T::from_f64(best_bz);
+                tile.inv_top[lj] = T::from_f64(best_tz);
+                tile.inv_str[lj] = T::from_f64(best_str);
             }
-        });
+        };
+        if should_parallelize(ncol) {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
 
         InversionStrengthBatch {
             eis,
@@ -1854,8 +1954,8 @@ struct ConvVelKernel<'a, T: FullposFloat> {
     t_bot: &'a [T],
     q_bot: &'a [T],
     blh: &'a [T],
-    khvfl_out: TilePtr<T>,
-    w_star_out: TilePtr<T>,
+    khvfl_out: &'a mut [T],
+    w_star_out: &'a mut [T],
 }
 
 impl<T: FullposFloat> PblDispatch for ConvVelKernel<'_, T> {
@@ -1863,23 +1963,39 @@ impl<T: FullposFloat> PblDispatch for ConvVelKernel<'_, T> {
         let ncol = self.khfl.len();
         let g = tc.g();
         let retv = tc.retv();
-        for_each_col_tile(ncol, |start, end| {
-            for j in start..end {
-                let kh = self.khfl[j].to_f64();
-                let kq = self.kqfl[j].to_f64();
-                let tb = self.t_bot[j].to_f64();
-                let qb = self.q_bot[j].to_f64();
-                let h = self.blh[j].to_f64();
+        let khfl = self.khfl;
+        let kqfl = self.kqfl;
+        let t_bot = self.t_bot;
+        let q_bot = self.q_bot;
+        let blh = self.blh;
+        let run_tile = |(tile_idx, (khv_tile, ws_tile)): (usize, (&mut [T], &mut [T]))| {
+            let start = tile_idx * STREAM_TILE_COLS;
+            for (lj, (khv_dst, ws_dst)) in khv_tile.iter_mut().zip(ws_tile.iter_mut()).enumerate() {
+                let j = start + lj;
+                let kh = khfl[j].to_f64();
+                let kq = kqfl[j].to_f64();
+                let tb = t_bot[j].to_f64();
+                let qb = q_bot[j].to_f64();
+                let h = blh[j].to_f64();
                 let khv = kh + retv * tb * kq;
                 let ws = eval_w_star_from_flux(kh, kq, tb, qb, h, g, retv);
-                // SAFETY: `khvfl_out` and `w_star_out` have length `ncol` and `j in start..end`
-                // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                unsafe {
-                    self.khvfl_out.set(j, T::from_f64(khv));
-                    self.w_star_out.set(j, T::from_f64(ws));
-                }
+                *khv_dst = T::from_f64(khv);
+                *ws_dst = T::from_f64(ws);
             }
-        });
+        };
+        if should_parallelize(ncol) {
+            self.khvfl_out
+                .par_chunks_mut(STREAM_TILE_COLS)
+                .zip(self.w_star_out.par_chunks_mut(STREAM_TILE_COLS))
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            self.khvfl_out
+                .chunks_mut(STREAM_TILE_COLS)
+                .zip(self.w_star_out.chunks_mut(STREAM_TILE_COLS))
+                .enumerate()
+                .for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -1908,8 +2024,8 @@ pub fn diagnose_convective_velocity_scale_batch_with_constants<T: FullposFloat>(
         t_bot,
         q_bot,
         blh,
-        khvfl_out: TilePtr::new(&mut khvfl_out),
-        w_star_out: TilePtr::new(&mut w_star_out),
+        khvfl_out: &mut khvfl_out,
+        w_star_out: &mut w_star_out,
     };
     dispatch_pbl(constants, pbl_constants, kernel)?;
     Ok(ConvectiveVelocityScaleBatch {
@@ -1940,7 +2056,7 @@ struct LayerRiKernel<'a, T: FullposFloat> {
     geom: &'a [T],
     nlev: usize,
     ncol: usize,
-    pri: TilePtr<T>,
+    pri: &'a mut [T],
 }
 
 impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
@@ -1948,38 +2064,50 @@ impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
         if self.nlev <= 1 || self.ncol == 0 {
             return Ok(());
         }
+        let nlev = self.nlev;
         let ncol = self.ncol;
         let retv = tc.retv();
         let repdu2 = pc.repdu2();
-        for_each_col_tile_work(ncol, ncol.saturating_mul(self.nlev), |start, end| {
-            for k in 0..(self.nlev - 1) {
-                let row0 = k * ncol;
-                let row1 = (k + 1) * ncol;
-                for j in start..end {
-                    let i0 = row0 + j;
-                    let i1 = row1 + j;
-                    let g0 = self.geom[i0].to_f64();
-                    let g1 = self.geom[i1].to_f64();
-                    let q0 = self.q[i0].to_f64();
-                    let q1 = self.q[i1].to_f64();
-                    let t0 = self.t[i0].to_f64();
-                    let t1 = self.t[i1].to_f64();
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+        let tiles = split_col_tiles(self.pri, nlev, ncol, tile_cols)?;
+        let u = self.u;
+        let v = self.v;
+        let t = self.t;
+        let q = self.q;
+        let geom = self.geom;
+        let run_tile = |mut tile: ColTileMut<'_, T>| {
+            let start = tile.col_start();
+            let width = tile.width();
+            for k in 0..(nlev - 1) {
+                let row0 = k * ncol + start;
+                let row1 = (k + 1) * ncol + start;
+                let dst = tile.level_mut(k);
+                for lj in 0..width {
+                    let i0 = row0 + lj;
+                    let i1 = row1 + lj;
+                    let g0 = geom[i0].to_f64();
+                    let g1 = geom[i1].to_f64();
+                    let q0 = q[i0].to_f64();
+                    let q1 = q[i1].to_f64();
+                    let t0 = t[i0].to_f64();
+                    let t1 = t[i1].to_f64();
                     let cptgz0 = g0 + t0 * tc.cp_moist(q0);
                     let cptgz1 = g1 + t1 * tc.cp_moist(q1);
                     let dz = g0 - g1;
-                    let du = self.u[i0].to_f64() - self.u[i1].to_f64();
-                    let dv = self.v[i0].to_f64() - self.v[i1].to_f64();
+                    let du = u[i0].to_f64() - u[i1].to_f64();
+                    let dv = v[i0].to_f64() - v[i1].to_f64();
                     let zdu2 = clamp_min_nan(du * du + dv * dv, repdu2);
                     let zdroro =
                         2.0 * (cptgz0 - cptgz1) / (cptgz0 + cptgz1 - g0 - g1) + retv * (q0 - q1);
-                    // SAFETY: `pri` has length `nlev * ncol`; `k < nlev - 1` and `j in start..end`
-                    // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-                    unsafe {
-                        self.pri.set(i0, T::from_f64(dz * zdroro / zdu2));
-                    }
+                    dst[lj] = T::from_f64(dz * zdroro / zdu2);
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -2013,7 +2141,7 @@ pub fn diagnose_layer_richardson_batch_with_constants<T: FullposFloat>(
         geom,
         nlev,
         ncol,
-        pri: TilePtr::new(&mut pri),
+        pri: &mut pri,
     };
     dispatch_pbl(constants, pbl_constants, kernel)?;
     Ok(pri)
@@ -2093,8 +2221,8 @@ struct TurbEdrKernel<'a, T: FullposFloat> {
     nlev: usize,
     ncol: usize,
     gwd: Option<&'a ConvectiveGwdInput<'a, T>>,
-    edr_cat: TilePtr<T>,
-    edr_mwt: TilePtr<T>,
+    edr_cat: &'a mut [T],
+    edr_mwt: &'a mut [T],
 }
 
 impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
@@ -2111,11 +2239,28 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
         let diss_exp = pc.diag_turb_diss_exp();
         let cgwd_exp = pc.diag_turb_cgwd_exp();
         let cp_over_g = tc.cp_dry() / tc.g();
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+        let tiles: Vec<(ColTileMut<'_, T>, ColTileMut<'_, T>)> =
+            split_col_tiles(self.edr_cat, nlev, ncol, tile_cols)?
+                .into_iter()
+                .zip(split_col_tiles(self.edr_mwt, nlev, ncol, tile_cols)?)
+                .collect();
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
-            let tile_w = end - start;
+        let u = self.u;
+        let v = self.v;
+        let tend_udif = self.tend_udif;
+        let tend_vdif = self.tend_vdif;
+        let tenogw_u = self.tenogw_u;
+        let tenogw_v = self.tenogw_v;
+        let disscu = self.disscu;
+        let k_top = self.k_top;
+        let gwd_opt = self.gwd;
+
+        let run_tile = |(mut cat_tile, mut mwt_tile): (ColTileMut<'_, T>, ColTileMut<'_, T>)| {
+            let start = cat_tile.col_start();
+            let tile_w = cat_tile.width();
             let mut zheat = [0.0_f64; STREAM_TILE_COLS];
-            if let Some(gwd) = self.gwd {
+            if let Some(gwd) = gwd_opt {
                 for k in (gwd.k_heat_top..=gwd.k_heat_bot).rev() {
                     let row = k * ncol;
                     let row1 = (k + 1) * ncol;
@@ -2129,27 +2274,27 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
                 }
             }
 
-            for k in (self.k_top..nlev).rev() {
+            for k in (k_top..nlev).rev() {
                 let row = k * ncol;
+                let r_cat = cat_tile.level_mut(k);
+                let r_mwt = mwt_tile.level_mut(k);
                 for (lj, &heat_val) in zheat[..tile_w].iter().enumerate() {
-                    let j = start + lj;
-                    let idx = row + j;
-                    let uk = self.u[idx].to_f64();
-                    let vk = self.v[idx].to_f64();
-                    let t_diff = (uk * self.tend_udif[idx].to_f64()
-                        + vk * self.tend_vdif[idx].to_f64())
-                    .abs();
-                    let ugw = self.tenogw_u[idx].to_f64();
-                    let vgw = self.tenogw_v[idx].to_f64();
+                    let idx = row + start + lj;
+                    let uk = u[idx].to_f64();
+                    let vk = v[idx].to_f64();
+                    let t_diff =
+                        (uk * tend_udif[idx].to_f64() + vk * tend_vdif[idx].to_f64()).abs();
+                    let ugw = tenogw_u[idx].to_f64();
+                    let vgw = tenogw_v[idx].to_f64();
                     let t_gw = (uk * ugw + vk * vgw).abs();
                     let ztdiss = pow_pos_fast(t_diff, diss_exp)
                         + pow_pos_fast(t_gw, diss_exp)
-                        + self.disscu[idx].to_f64();
+                        + disscu[idx].to_f64();
                     let mapped = zea[4] * pow_pos_fast(ztdiss, zb[4]);
                     let mut cat = cat_scale * clamp_max_nan(mapped, 1.0);
                     let mut mwt = 0.0_f64;
 
-                    if let Some(gwd) = self.gwd {
+                    if let Some(gwd) = gwd_opt {
                         // Upstream `diag_turb.F90:383-387`: activate for ZHEAT > 2.0, cap ZTKE at 1e5.
                         if k < nlev - 1 && k <= gwd.k_launch {
                             if heat_val.is_nan() {
@@ -2169,15 +2314,16 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
                         }
                     }
 
-                    // SAFETY: `edr_cat` and `edr_mwt` have length `nlev * ncol`; `k < nlev` and
-                    // `j in start..end` belongs exclusively to this worker's disjoint tile.
-                    unsafe {
-                        self.edr_cat.set(idx, T::from_f64(cat));
-                        self.edr_mwt.set(idx, T::from_f64(mwt));
-                    }
+                    r_cat[lj] = T::from_f64(cat);
+                    r_mwt[lj] = T::from_f64(mwt);
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -2250,8 +2396,8 @@ pub fn diagnose_turbulence_edr_batch_with_constants<T: FullposFloat>(
         nlev,
         ncol,
         gwd,
-        edr_cat: TilePtr::new(&mut edr_cat),
-        edr_mwt: TilePtr::new(&mut edr_mwt),
+        edr_cat: &mut edr_cat,
+        edr_mwt: &mut edr_mwt,
     };
     dispatch_pbl(constants, pbl_constants, kernel)?;
     Ok(TurbulenceEdrBatch { edr_cat, edr_mwt })
@@ -2298,22 +2444,32 @@ struct CatEllrodKernel<'a, T: FullposFloat> {
     nlev: usize,
     ncol: usize,
     k_top: usize,
-    shear: TilePtr<T>,
-    deformation: TilePtr<T>,
-    ellrod1: TilePtr<T>,
-    edr_ellrod: TilePtr<T>,
-    f3d: Option<TilePtr<T>>,
-    edr_mwt: Option<TilePtr<T>>,
+    shear: &'a mut [T],
+    deformation: &'a mut [T],
+    ellrod1: &'a mut [T],
+    edr_ellrod: &'a mut [T],
+    f3d: Option<&'a mut [T]>,
+    edr_mwt: Option<&'a mut [T]>,
 }
 
 impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
     fn run<C: ThermoConstSource, P: PblConstSource>(self, tc: C, pc: P) -> Result<()> {
+        struct EllrodTile<'a, T> {
+            shear: ColTileMut<'a, T>,
+            deformation: ColTileMut<'a, T>,
+            ellrod1: ColTileMut<'a, T>,
+            edr_ellrod: ColTileMut<'a, T>,
+            f3d: Option<ColTileMut<'a, T>>,
+            edr_mwt: Option<ColTileMut<'a, T>>,
+        }
+
         if self.ncol == 0 || self.nlev < 2 {
             return Ok(());
         }
+        let nlev = self.nlev;
         let ncol = self.ncol;
         let k_start = self.k_top.max(1);
-        if k_start >= self.nlev {
+        if k_start >= nlev {
             return Ok(());
         }
         let g = tc.g();
@@ -2325,8 +2481,45 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
         let orog_max = pc.edr_orog_max_m();
         let orog_std_min = pc.edr_orog_std_min_m();
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(self.nlev), |start, end| {
-            let tile_w = end - start;
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+        let tiles: Vec<EllrodTile<'_, T>> = split_col_tiles(self.shear, nlev, ncol, tile_cols)?
+            .into_iter()
+            .zip(split_col_tiles(self.deformation, nlev, ncol, tile_cols)?)
+            .zip(split_col_tiles(self.ellrod1, nlev, ncol, tile_cols)?)
+            .zip(split_col_tiles(self.edr_ellrod, nlev, ncol, tile_cols)?)
+            .zip(split_opt_col_tiles(self.f3d, nlev, ncol, tile_cols)?)
+            .zip(split_opt_col_tiles(self.edr_mwt, nlev, ncol, tile_cols)?)
+            .map(
+                |(((((shear, deformation), ellrod1), edr_ellrod), f3d), edr_mwt)| EllrodTile {
+                    shear,
+                    deformation,
+                    ellrod1,
+                    edr_ellrod,
+                    f3d,
+                    edr_mwt,
+                },
+            )
+            .collect();
+
+        let u = self.u;
+        let v = self.v;
+        let t = self.t;
+        let p = self.p;
+        let geom = self.geom;
+        let dudx = self.dudx;
+        let dvdx = self.dvdx;
+        let vor = self.vor;
+        let div = self.div;
+        let ri = self.ri;
+        let dtdx_opt = self.dtdx;
+        let dtdy_opt = self.dtdy;
+        let orog_opt = self.orog;
+        let orog_std_opt = self.orog_std;
+        let uv_low_opt = self.uv_low;
+
+        let run_tile = |mut tile: EllrodTile<'_, T>| {
+            let start = tile.shear.col_start();
+            let tile_w = tile.shear.width();
             let mut theta_prev = [0.0_f64; STREAM_TILE_COLS];
             let mut zsmw = [0.0_f64; STREAM_TILE_COLS];
             let ik_init = k_start - 1;
@@ -2334,15 +2527,14 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
             for lj in 0..tile_w {
                 let j = start + lj;
                 let idx = init_row + j;
-                let pk = self.p[idx].to_f64();
+                let pk = p[idx].to_f64();
                 let exn = if !pk.is_finite() || pk <= 0.0 {
                     f64::NAN
                 } else {
                     pow_pos_fast(p_ref / pk, rkappa)
                 };
-                theta_prev[lj] = self.t[idx].to_f64() * exn;
-                if let (Some(orog), Some(ostd), Some(uvl)) = (self.orog, self.orog_std, self.uv_low)
-                {
+                theta_prev[lj] = t[idx].to_f64() * exn;
+                if let (Some(orog), Some(ostd), Some(uvl)) = (orog_opt, orog_std_opt, uv_low_opt) {
                     let ost = ostd[j].to_f64();
                     if !ost.is_finite() {
                         zsmw[lj] = f64::NAN;
@@ -2353,81 +2545,90 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                 }
             }
 
-            for k in k_start..self.nlev {
+            for k in k_start..nlev {
                 let ik = k - 1;
                 let row_ik = ik * ncol;
                 let row = k * ncol;
+                let r_shr = tile.shear.level_mut(k);
+                let r_def = tile.deformation.level_mut(k);
+                let r_el1 = tile.ellrod1.level_mut(k);
+                let r_edr = tile.edr_ellrod.level_mut(k);
+                let mut r_f3d = tile.f3d.as_mut().map(|m| m.level_mut(k));
+                let mut r_mwt = tile.edr_mwt.as_mut().map(|m| m.level_mut(k));
                 for lj in 0..tile_w {
                     let j = start + lj;
                     let idx = row + j;
                     let idx_ik = row_ik + j;
-                    let zdz = g / (self.geom[idx_ik].to_f64() - self.geom[idx].to_f64());
-                    let dudz = (self.u[idx_ik].to_f64() - self.u[idx].to_f64()) * zdz;
-                    let dvdz = (self.v[idx_ik].to_f64() - self.v[idx].to_f64()) * zdz;
+                    let zdz = g / (geom[idx_ik].to_f64() - geom[idx].to_f64());
+                    let dudz = (u[idx_ik].to_f64() - u[idx].to_f64()) * zdz;
+                    let dvdz = (v[idx_ik].to_f64() - v[idx].to_f64()) * zdz;
 
-                    let dudx = self.dudx[idx].to_f64();
-                    let dvdx = self.dvdx[idx].to_f64();
-                    let vor = self.vor[idx].to_f64();
-                    let div = self.div[idx].to_f64();
-                    let dudy = dvdx - vor;
-                    let dvdy = div - dudx;
+                    let dudx_v = dudx[idx].to_f64();
+                    let dvdx_v = dvdx[idx].to_f64();
+                    let vor_v = vor[idx].to_f64();
+                    let div_v = div[idx].to_f64();
+                    let dudy = dvdx_v - vor_v;
+                    let dvdy = div_v - dudx_v;
 
                     let shr = (dudz * dudz + dvdz * dvdz).sqrt();
-                    let def =
-                        ((dvdx + dudy) * (dvdx + dudy) + (dudx - dvdy) * (dudx - dvdy)).sqrt();
+                    let def = ((dvdx_v + dudy) * (dvdx_v + dudy)
+                        + (dudx_v - dvdy) * (dudx_v - dvdy))
+                        .sqrt();
                     let el1 = shr * def;
                     let zel1 = zea[0] * pow_pos_fast(el1, zb[0]);
-                    let ri_damp = match self.ri {
+                    let ri_damp = match ri {
                         // Upstream `diag_turb.F90:288`: Ri floor 1e-6 and 0.5/Ri damping cap.
                         Some(r) => clamp_max_nan(0.5 / clamp_min_nan(r[idx].to_f64(), 1.0e-6), 1.0),
                         None => 1.0,
                     };
                     let edr_el = clamp_max_nan(ellrod_scale * zel1 * ri_damp, 1.0);
 
-                    let pk = self.p[idx].to_f64();
+                    let pk = p[idx].to_f64();
                     let exn = if !pk.is_finite() || pk <= 0.0 {
                         f64::NAN
                     } else {
                         pow_pos_fast(p_ref / pk, rkappa)
                     };
-                    let theta_cur = self.t[idx].to_f64() * exn;
+                    let theta_cur = t[idx].to_f64() * exn;
                     let dthetadz = (theta_prev[lj] - theta_cur) * zdz;
                     theta_prev[lj] = theta_cur;
 
-                    // SAFETY: All output arrays (`shear`, `deformation`, `ellrod1`, `edr_ellrod`,
-                    // and optional `f3d`/`edr_mwt`) have length `nlev * ncol`; `k < nlev` and
-                    // `j in start..end` belongs exclusively to this worker's disjoint tile.
-                    unsafe {
-                        self.shear.set(idx, T::from_f64(shr));
-                        self.deformation.set(idx, T::from_f64(def));
-                        self.ellrod1.set(idx, T::from_f64(el1));
-                        self.edr_ellrod.set(idx, T::from_f64(edr_el));
-                        if let (Some(tx_s), Some(ty_s), Some(f3_p), Some(mw_p)) =
-                            (self.dtdx, self.dtdy, self.f3d, self.edr_mwt)
-                        {
-                            let dtdx = tx_s[idx].to_f64() * exn;
-                            let dtdy = ty_s[idx].to_f64() * exn;
-                            let dwdz = -div;
-                            let del_th = (dtdx * dtdx + dtdy * dtdy + dthetadz * dthetadz).sqrt();
-                            let f3d_abs = if del_th < 1.0e-12 {
-                                0.0
-                            } else {
-                                let num = -dtdx * (dtdx * dudx + dtdy * dvdx)
-                                    - dtdy * (dtdx * dudy + dtdy * dvdy)
-                                    - dthetadz * (dtdx * dudz + dtdy * dvdz + dthetadz * dwdz);
-                                (num / del_th).abs()
-                            };
-                            let mwt = clamp_max_nan(
-                                zea[2] * pow_pos_fast(f3d_abs * zsmw[lj], zb[2]),
-                                1.0,
-                            );
-                            f3_p.set(idx, T::from_f64(f3d_abs));
-                            mw_p.set(idx, T::from_f64(mwt));
-                        }
+                    r_shr[lj] = T::from_f64(shr);
+                    r_def[lj] = T::from_f64(def);
+                    r_el1[lj] = T::from_f64(el1);
+                    r_edr[lj] = T::from_f64(edr_el);
+                    if let (Some(tx_s), Some(ty_s), Some(f3_row), Some(mw_row)) = (
+                        dtdx_opt,
+                        dtdy_opt,
+                        r_f3d.as_deref_mut(),
+                        r_mwt.as_deref_mut(),
+                    ) {
+                        let dtdx_v = tx_s[idx].to_f64() * exn;
+                        let dtdy_v = ty_s[idx].to_f64() * exn;
+                        let dwdz = -div_v;
+                        let del_th =
+                            (dtdx_v * dtdx_v + dtdy_v * dtdy_v + dthetadz * dthetadz).sqrt();
+                        let f3d_abs = if del_th < 1.0e-12 {
+                            0.0
+                        } else {
+                            let num = -dtdx_v * (dtdx_v * dudx_v + dtdy_v * dvdx_v)
+                                - dtdy_v * (dtdx_v * dudy + dtdy_v * dvdy)
+                                - dthetadz * (dtdx_v * dudz + dtdy_v * dvdz + dthetadz * dwdz);
+                            (num / del_th).abs()
+                        };
+                        let mwt =
+                            clamp_max_nan(zea[2] * pow_pos_fast(f3d_abs * zsmw[lj], zb[2]), 1.0);
+                        f3_row[lj] = T::from_f64(f3d_abs);
+                        mw_row[lj] = T::from_f64(mwt);
                     }
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -2516,12 +2717,12 @@ pub fn diagnose_cat_ellrod_batch_with_constants<T: FullposFloat>(
         nlev,
         ncol,
         k_top,
-        shear: TilePtr::new(&mut shear),
-        deformation: TilePtr::new(&mut deformation),
-        ellrod1: TilePtr::new(&mut ellrod1),
-        edr_ellrod: TilePtr::new(&mut edr_ellrod),
-        f3d: f3d.as_deref_mut().map(TilePtr::new),
-        edr_mwt: edr_mwt.as_deref_mut().map(TilePtr::new),
+        shear: &mut shear,
+        deformation: &mut deformation,
+        ellrod1: &mut ellrod1,
+        edr_ellrod: &mut edr_ellrod,
+        f3d: f3d.as_deref_mut(),
+        edr_mwt: edr_mwt.as_deref_mut(),
     };
     dispatch_pbl(constants, pbl_constants, kernel)?;
     Ok(CatEllrodBatch {
@@ -2714,11 +2915,11 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                 refr_out,
                 DefaultThermo,
                 DefaultPbl,
-            );
+            )?;
         } else {
             let tc = self.consts.custom_tc;
             let pc = self.consts.custom_pc;
-            self.feed_chunk_typed(t, q, p, geom, k_start, chunk_levels, refr_out, tc, pc);
+            self.feed_chunk_typed(t, q, p, geom, k_start, chunk_levels, refr_out, tc, pc)?;
         }
         Ok(self.tracker.all_done())
     }
@@ -2732,14 +2933,14 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
         geom: &[T],
         k_start: usize,
         chunk_levels: usize,
-        mut refr_out: Option<&mut [T]>,
+        refr_out: Option<&mut [T]>,
         tc: C,
         pc: P,
-    ) {
+    ) -> Result<()> {
         let ncol = self.tracker.ncol;
         let nlev = self.tracker.nlev;
         if ncol == 0 {
-            return;
+            return Ok(());
         }
         let inv_g = 1.0 / tc.g();
         let retv = tc.retv();
@@ -2749,7 +2950,18 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
         let zmax = pc.duct_zmax_m();
         let need_refr = refr_out.is_some();
 
-        let (low_z_p, low_m_p) = if self.low_rows_active {
+        struct DuctTile<'a, T> {
+            start: usize,
+            cols: &'a mut [DuctColState],
+            done: &'a mut [u8],
+            refr: Option<ColTileMut<'a, T>>,
+            low_z: Option<ColTileMut<'a, f64>>,
+            low_m: Option<ColTileMut<'a, f64>>,
+        }
+
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
+        let ntiles = ncol.div_ceil(tile_cols);
+        let (needed_rows, low_z_slice, low_m_slice) = if self.low_rows_active {
             let needed_rows = nlev - k_start;
             let needed_elems = needed_rows * ncol;
             if self.low_z_flat.len() < needed_elems {
@@ -2758,92 +2970,112 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
             }
             self.n_low_rows = self.n_low_rows.max(needed_rows);
             (
-                Some(TilePtr::new(&mut self.low_z_flat)),
-                Some(TilePtr::new(&mut self.low_m_flat)),
+                needed_rows,
+                Some(&mut self.low_z_flat[..needed_elems]),
+                Some(&mut self.low_m_flat[..needed_elems]),
             )
         } else {
-            (None, None)
+            (0, None, None)
         };
 
-        let cols_p = TilePtr::new(&mut self.cols);
-        let done_p = TilePtr::new(&mut self.tracker.done);
-        let refr_p = refr_out.as_deref_mut().map(TilePtr::new);
+        let mut i_cols = self.cols.chunks_mut(tile_cols);
+        let mut i_done = self.tracker.done.chunks_mut(tile_cols);
+        let mut i_refr = split_opt_col_tiles(refr_out, chunk_levels, ncol, tile_cols)?.into_iter();
+        let mut i_lz = split_opt_col_tiles(low_z_slice, needed_rows, ncol, tile_cols)?.into_iter();
+        let mut i_lm = split_opt_col_tiles(low_m_slice, needed_rows, ncol, tile_cols)?.into_iter();
+        let mut tiles = Vec::with_capacity(ntiles);
+        for tile_idx in 0..ntiles {
+            let (Some(cols), Some(done), Some(refr), Some(low_z), Some(low_m)) = (
+                i_cols.next(),
+                i_done.next(),
+                i_refr.next(),
+                i_lz.next(),
+                i_lm.next(),
+            ) else {
+                break;
+            };
+            tiles.push(DuctTile {
+                start: tile_idx * tile_cols,
+                cols,
+                done,
+                refr,
+                low_z,
+                low_m,
+            });
+        }
+
         let newly_done = AtomicUsize::new(0);
         let any_below_zmax_top = AtomicBool::new(false);
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
+        let run_tile = |mut tile: DuctTile<'_, T>| {
+            let width = tile.cols.len();
             let mut tile_done = 0usize;
             let mut tile_below_zmax = false;
-            for j in start..end {
-                // SAFETY: `done` and `cols` have length `ncol`, `refr_out` has length `chunk_levels * ncol`,
-                // `low_{z,m}_flat` have at least `(nlev - k_start) * ncol` elements (`rev_k < nlev - k_start`),
-                // and `j in start..end` belongs exclusively to this worker's disjoint tile.
-                unsafe {
-                    let mut col_done = done_p.get(j) != 0;
-                    if !need_refr && col_done {
+            for lj in 0..width {
+                let j = tile.start + lj;
+                let mut col_done = tile.done[lj] != 0;
+                if !need_refr && col_done {
+                    continue;
+                }
+                let c = &mut tile.cols[lj];
+                for lk in (0..chunk_levels).rev() {
+                    let k_glob = k_start + lk;
+                    let rev_k = (nlev - 1) - k_glob;
+                    let idx = lk * ncol + j;
+                    let tk = t[idx].to_f64();
+                    let qk = q[idx].to_f64();
+                    let pk = p[idx].to_f64();
+                    let zk = geom[idx].to_f64() * inv_g;
+                    let ze = qk * pk * (retv + 1.0) / (1.0 + retv * qk);
+                    let zn = c1 * pk / tk + c2 * ze / (tk * tk);
+                    if let Some(rp) = tile.refr.as_mut() {
+                        rp.set_local(lk, lj, T::from_f64(zn));
+                    }
+                    if col_done {
                         continue;
                     }
-                    let c = cols_p.get_mut(j);
-                    for lk in (0..chunk_levels).rev() {
-                        let k_glob = k_start + lk;
-                        let rev_k = (nlev - 1) - k_glob;
-                        let idx = lk * ncol + j;
-                        let tk = t[idx].to_f64();
-                        let qk = q[idx].to_f64();
-                        let pk = p[idx].to_f64();
-                        let zk = geom[idx].to_f64() * inv_g;
-                        let ze = qk * pk * (retv + 1.0) / (1.0 + retv * qk);
-                        let zn = c1 * pk / tk + c2 * ze / (tk * tk);
-                        if let Some(rp) = refr_p {
-                            rp.set(idx, T::from_f64(zn));
-                        }
-                        if col_done {
-                            continue;
-                        }
-                        let zm = zn + curv * zk;
-                        if let (Some(lzp), Some(lmp)) = (low_z_p, low_m_p) {
-                            let flat_idx = rev_k * ncol + j;
-                            lzp.set(flat_idx, zk);
-                            lmp.set(flat_idx, zm);
-                        }
-                        if k_glob == nlev - 1 {
-                            c.zm_surf = zm;
-                            c.n_old = zn;
-                            c.z_old = zk;
-                            continue;
-                        }
-                        let zdndz = (zn - c.n_old) / (zk - c.z_old);
-                        if zk <= zmax && zdndz <= -curv && c.ll_duct == 0 {
-                            c.tl_bot = if k_glob + 1 == nlev - 1 { 0.0 } else { c.z_old };
-                            c.n_tl_bot = c.n_old;
-                            c.rev_itl_bot = rev_k - 1;
-                            c.ll_duct = 1;
-                        }
-                        if zdndz > -curv && c.ll_duct != 0 && c.has_tl_top == 0 {
-                            c.tl_top = c.z_old;
-                            c.n_tl_top = c.n_old;
-                            c.has_tl_top = 1;
-                            col_done = true;
-                            done_p.set(j, 1);
-                            tile_done += 1;
-                        }
-                        if c.ll_duct != 0 && c.tl_bot >= 0.0 && c.has_tl_top == 0 {
-                            c.dndz_min = min_nan(c.dndz_min, zdndz);
-                            c.zm_min = min_nan(c.zm_min, zm);
-                            if k_glob == 0 {
-                                c.tl_top = zk;
-                                c.n_tl_top = zn;
-                                c.has_tl_top = 1;
-                                col_done = true;
-                                done_p.set(j, 1);
-                                tile_done += 1;
-                            }
-                        }
+                    let zm = zn + curv * zk;
+                    if let (Some(lzp), Some(lmp)) = (tile.low_z.as_mut(), tile.low_m.as_mut()) {
+                        lzp.set_local(rev_k, lj, zk);
+                        lmp.set_local(rev_k, lj, zm);
+                    }
+                    if k_glob == nlev - 1 {
+                        c.zm_surf = zm;
                         c.n_old = zn;
                         c.z_old = zk;
-                        if lk == 0 && !col_done && c.ll_duct == 0 && zk <= zmax {
-                            tile_below_zmax = true;
+                        continue;
+                    }
+                    let zdndz = (zn - c.n_old) / (zk - c.z_old);
+                    if zk <= zmax && zdndz <= -curv && c.ll_duct == 0 {
+                        c.tl_bot = if k_glob + 1 == nlev - 1 { 0.0 } else { c.z_old };
+                        c.n_tl_bot = c.n_old;
+                        c.rev_itl_bot = rev_k - 1;
+                        c.ll_duct = 1;
+                    }
+                    if zdndz > -curv && c.ll_duct != 0 && c.has_tl_top == 0 {
+                        c.tl_top = c.z_old;
+                        c.n_tl_top = c.n_old;
+                        c.has_tl_top = 1;
+                        col_done = true;
+                        tile.done[lj] = 1;
+                        tile_done += 1;
+                    }
+                    if c.ll_duct != 0 && c.tl_bot >= 0.0 && c.has_tl_top == 0 {
+                        c.dndz_min = min_nan(c.dndz_min, zdndz);
+                        c.zm_min = min_nan(c.zm_min, zm);
+                        if k_glob == 0 {
+                            c.tl_top = zk;
+                            c.n_tl_top = zn;
+                            c.has_tl_top = 1;
+                            col_done = true;
+                            tile.done[lj] = 1;
+                            tile_done += 1;
                         }
+                    }
+                    c.n_old = zn;
+                    c.z_old = zk;
+                    if lk == 0 && !col_done && c.ll_duct == 0 && zk <= zmax {
+                        tile_below_zmax = true;
                     }
                 }
             }
@@ -2853,11 +3085,17 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
             if tile_below_zmax {
                 any_below_zmax_top.store(true, Ordering::Relaxed);
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         self.tracker.done_count += newly_done.load(Ordering::Relaxed);
         if self.low_rows_active && !any_below_zmax_top.load(Ordering::Relaxed) {
             self.low_rows_active = false;
         }
+        Ok(())
     }
 
     fn finalize_with_refr(&self, refractivity: Option<Vec<T>>) -> Result<DuctingBatch<T>> {
@@ -2874,14 +3112,44 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
         let mut trapping_base_height = vec![T::from_f64(miss); ncol];
         let mut trapping_top_height = vec![T::from_f64(miss); ncol];
 
-        let dmin_p = TilePtr::new(&mut dndz_min);
-        let davg_p = TilePtr::new(&mut dndz_avg);
-        let dc_p = TilePtr::new(&mut duct_base_height);
-        let tlb_p = TilePtr::new(&mut trapping_base_height);
-        let tlt_p = TilePtr::new(&mut trapping_top_height);
+        struct DuctFinTile<'a, T> {
+            start: usize,
+            dmin: &'a mut [T],
+            davg: &'a mut [T],
+            dc: &'a mut [T],
+            tlb: &'a mut [T],
+            tlt: &'a mut [T],
+        }
+        let ntiles = ncol.div_ceil(STREAM_TILE_COLS);
+        let mut i_dmin = dndz_min.chunks_mut(STREAM_TILE_COLS);
+        let mut i_davg = dndz_avg.chunks_mut(STREAM_TILE_COLS);
+        let mut i_dc = duct_base_height.chunks_mut(STREAM_TILE_COLS);
+        let mut i_tlb = trapping_base_height.chunks_mut(STREAM_TILE_COLS);
+        let mut i_tlt = trapping_top_height.chunks_mut(STREAM_TILE_COLS);
+        let mut tiles = Vec::with_capacity(ntiles);
+        for tile_idx in 0..ntiles {
+            let (Some(dmin), Some(davg), Some(dc), Some(tlb), Some(tlt)) = (
+                i_dmin.next(),
+                i_davg.next(),
+                i_dc.next(),
+                i_tlb.next(),
+                i_tlt.next(),
+            ) else {
+                break;
+            };
+            tiles.push(DuctFinTile {
+                start: tile_idx * STREAM_TILE_COLS,
+                dmin,
+                davg,
+                dc,
+                tlb,
+                tlt,
+            });
+        }
 
-        for_each_col_tile(ncol, |start, end| {
-            for j in start..end {
+        let run_tile = |tile: DuctFinTile<'_, T>| {
+            for lj in 0..tile.dmin.len() {
+                let j = tile.start + lj;
                 let c = &self.cols[j];
                 if c.ll_duct == 0 {
                     continue;
@@ -2909,17 +3177,18 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                 } else {
                     -c.dndz_min
                 };
-                // SAFETY: All five 2D output arrays have length `ncol` and `j in start..end`
-                // belongs exclusively to this worker's disjoint column tile.
-                unsafe {
-                    dmin_p.set(j, T::from_f64(-c.dndz_min));
-                    davg_p.set(j, T::from_f64(avg));
-                    dc_p.set(j, T::from_f64(dc_bot));
-                    tlb_p.set(j, T::from_f64(c.tl_bot));
-                    tlt_p.set(j, T::from_f64(c.tl_top));
-                }
+                tile.dmin[lj] = T::from_f64(-c.dndz_min);
+                tile.davg[lj] = T::from_f64(avg);
+                tile.dc[lj] = T::from_f64(dc_bot);
+                tile.tlb[lj] = T::from_f64(c.tl_bot);
+                tile.tlt[lj] = T::from_f64(c.tl_top);
             }
-        });
+        };
+        if should_parallelize(ncol) {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
 
         Ok(DuctingBatch {
             dndz_min,
@@ -3028,7 +3297,7 @@ struct TofdKernel<'a, T: FullposFloat> {
     sigflt: &'a [T],
     nlev: usize,
     ncol: usize,
-    out: TilePtr<T>,
+    out: &'a mut [T],
 }
 
 impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
@@ -3037,6 +3306,7 @@ impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
         if ncol == 0 {
             return Ok(());
         }
+        let nlev = self.nlev;
         let inv_g = 1.0 / tc.g();
         let repdu2 = pc.repdu2();
         let rplrg = pc.rplrg();
@@ -3045,19 +3315,29 @@ impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
         let zin = pc.tofd_in();
         let zfact2 = pc.tofd_zfact2();
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(self.nlev), |start, end| {
-            for k in 0..self.nlev {
-                let row = k * ncol;
-                for j in start..end {
-                    let idx = row + j;
-                    let zz = self.geom[idx].to_f64() * inv_g;
+        let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+        let tiles = split_col_tiles(self.out, nlev, ncol, tile_cols)?;
+        let u = self.u;
+        let v = self.v;
+        let geom = self.geom;
+        let sigflt = self.sigflt;
+        let run_tile = |mut tile: ColTileMut<'_, T>| {
+            let start = tile.col_start();
+            let width = tile.width();
+            for k in 0..nlev {
+                let row = k * ncol + start;
+                let dst = tile.level_mut(k);
+                for lj in 0..width {
+                    let j = start + lj;
+                    let idx = row + lj;
+                    let zz = geom[idx].to_f64() * inv_g;
                     let val = if !zz.is_finite() {
                         f64::NAN
                     } else if zz > 0.0 && zz <= zmax {
-                        let s = self.sigflt[j].to_f64();
+                        let s = sigflt[j].to_f64();
                         let zcoef = zfact2 * s * s;
-                        let uk = self.u[idx].to_f64();
-                        let vk = self.v[idx].to_f64();
+                        let uk = u[idx].to_f64();
+                        let vk = v[idx].to_f64();
                         let uabs = clamp_min_nan(uk * uk + vk * vk, repdu2).sqrt();
                         let ratio = zz / ziz;
                         let exp_term = fast_exp_f64(-(ratio * ratio.sqrt()));
@@ -3066,14 +3346,15 @@ impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
                     } else {
                         0.0
                     };
-                    // SAFETY: `out` has length `nlev * ncol`; `k < nlev` and `j in start..end`
-                    // belongs exclusively to this worker's disjoint column tile.
-                    unsafe {
-                        self.out.set(idx, T::from_f64(val));
-                    }
+                    dst[lj] = T::from_f64(val);
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -3103,7 +3384,7 @@ pub fn diagnose_tofd_batch_with_constants<T: FullposFloat>(
         sigflt,
         nlev,
         ncol,
-        out: TilePtr::new(&mut out),
+        out: &mut out,
     };
     dispatch_pbl(constants, pbl_constants, kernel)?;
     Ok(out)

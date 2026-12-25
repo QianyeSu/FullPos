@@ -11,14 +11,18 @@
 
 use fullpos_core::constants::RDAY;
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::streaming::for_each_col_tile_work;
+use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo::clamp_min_nan;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, ThermoConstSource, ThermodynamicConstants,
 };
-use fullpos_core::{clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result};
+use fullpos_core::{
+    active_rayon_threads, clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut, FullposError,
+    FullposFloat, Result,
+};
+use rayon::prelude::*;
 
-use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
+use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 // ---------------------------------------------------------------------------
@@ -780,7 +784,6 @@ impl ColScratch {
 
 struct McicaColParams<'a> {
     nlev: usize,
-    ncol: usize,
     nx_loc: usize,
     ldmaxran: bool,
     iday: i32,
@@ -789,39 +792,37 @@ struct McicaColParams<'a> {
     xcw: Option<&'a McicaXcwTable>,
 }
 
+struct McicaTile<'a, T> {
+    kncldy: &'a mut [i32],
+    liq: ColTileMut<'a, T>,
+    ice: ColTileMut<'a, T>,
+    snw: ColTileMut<'a, T>,
+}
+
 #[inline]
 fn fill_column_nan<T: FullposFloat>(
-    j: usize,
+    lj: usize,
     nlev: usize,
-    ncol: usize,
     nx_loc: usize,
-    p_kncldy: ColTilePtr<i32>,
-    p_liq: ColTilePtr<T>,
-    p_ice: ColTilePtr<T>,
-    p_snw: ColTilePtr<T>,
+    tile: &mut McicaTile<'_, T>,
 ) {
     let nan_val = T::from_f64(f64::NAN);
-    // SAFETY: `kncldy` has length `ncol`, the 3D subcolumn arrays have length `nx_loc * nlev * ncol`,
-    // and `j` lies in this worker's disjoint column tile of `0..ncol`.
-    unsafe {
-        p_kncldy.write(j, 0);
-        for ii in 0..nx_loc {
-            let sub_base = ii * nlev * ncol + j;
-            for k in 0..nlev {
-                let idx = sub_base + k * ncol;
-                p_liq.write(idx, nan_val);
-                p_ice.write(idx, nan_val);
-                p_snw.write(idx, nan_val);
-            }
+    tile.kncldy[lj] = 0;
+    for ii in 0..nx_loc {
+        let sub_row = ii * nlev;
+        for k in 0..nlev {
+            let row = sub_row + k;
+            tile.liq.set_local(row, lj, nan_val);
+            tile.ice.set_local(row, lj, nan_val);
+            tile.snw.set_local(row, lj, nan_val);
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat>(
-    j: usize,
+    lj: usize,
     nlev: usize,
-    ncol: usize,
     nx_loc: usize,
     i_top: usize,
     i_base: usize,
@@ -830,20 +831,16 @@ fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat
     tbl_data: &[f64],
     tbl_nmci1: usize,
     tbl_nmci2: usize,
-    p_liq: ColTilePtr<T>,
-    p_ice: ColTilePtr<T>,
-    p_snw: ColTilePtr<T>,
+    tile: &mut McicaTile<'_, T>,
 ) -> i32 {
     let mut i_loc: i32 = 1;
-    let sub_stride = nlev * ncol;
-    let mut sub_base = j;
     let max_ind1_f = if !LDPPH {
         tbl_nmci1.saturating_sub(1) as f64
     } else {
         0.0
     };
 
-    for _ii in 0..nx_loc {
+    for ii in 0..nx_loc {
         rng.uniform_distribution(&mut scratch.zzx[..nlev]);
         rng.uniform_distribution(&mut scratch.zzy[..nlev]);
         rng.uniform_distribution(&mut scratch.zzx1[..nlev]);
@@ -854,6 +851,7 @@ fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat
         let mut zx = 0.0_f64;
         let mut zy = 0.0_f64;
         let mut ll_cld = false;
+        let sub_row = ii * nlev;
 
         for k in i_top..=i_base {
             if k == i_top {
@@ -912,15 +910,10 @@ fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat
                 let ice_val = zcw * scratch.qiw[k];
                 let snw_val = zcw * scratch.qsw[k];
 
-                let idx = sub_base + k * ncol;
-                // SAFETY: `p_liq`, `p_ice`, and `p_snw` have length `nx_loc * nlev * ncol`;
-                // `sub_base = ii * nlev * ncol + j` (`ii < nx_loc`), `k <= i_base < nlev`, and
-                // `j` lies in this worker's disjoint column tile of `0..ncol`.
-                unsafe {
-                    p_liq.write(idx, T::from_f64(liq_val));
-                    p_ice.write(idx, T::from_f64(ice_val));
-                    p_snw.write(idx, T::from_f64(snw_val));
-                }
+                let row = sub_row + k;
+                tile.liq.set_local(row, lj, T::from_f64(liq_val));
+                tile.ice.set_local(row, lj, T::from_f64(ice_val));
+                tile.snw.set_local(row, lj, T::from_f64(snw_val));
                 ll_cld = true;
             }
         }
@@ -928,7 +921,6 @@ fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat
         if ll_cld {
             i_loc += 1;
         }
-        sub_base += sub_stride;
     }
 
     i_loc - 1
@@ -936,30 +928,26 @@ fn run_mcica_subcolumns<const LDMAXRAN: bool, const LDPPH: bool, T: FullposFloat
 
 #[allow(clippy::too_many_arguments)]
 fn mcica_column_core<T: FullposFloat>(
-    j: usize,
+    lj: usize,
     lat: f64,
     lon: f64,
     has_nonfinite_input: bool,
     scratch: &mut ColScratch,
     params: &McicaColParams<'_>,
-    p_kncldy: ColTilePtr<i32>,
-    p_liq: ColTilePtr<T>,
-    p_ice: ColTilePtr<T>,
-    p_snw: ColTilePtr<T>,
+    tile: &mut McicaTile<'_, T>,
 ) {
     let nlev = params.nlev;
-    let ncol = params.ncol;
     let nx_loc = params.nx_loc;
     let c = params.c;
 
     if has_nonfinite_input || !lat.is_finite() || !lon.is_finite() {
-        fill_column_nan(j, nlev, ncol, nx_loc, p_kncldy, p_liq, p_ice, p_snw);
+        fill_column_nan(lj, nlev, nx_loc, tile);
         return;
     }
 
     let seed_coord = lon * c.seed_lon_scale + lat * c.seed_lat_scale;
     if !seed_coord.is_finite() || seed_coord.abs() > 2.0e9 {
-        fill_column_nan(j, nlev, ncol, nx_loc, p_kncldy, p_liq, p_ice, p_snw);
+        fill_column_nan(lj, nlev, nx_loc, tile);
         return;
     }
 
@@ -975,10 +963,7 @@ fn mcica_column_core<T: FullposFloat>(
     }
 
     let (Some(i_top), Some(i_base)) = (top_opt, base_opt) else {
-        // SAFETY: `kncldy` has length `ncol` and `j` is exclusive to this worker's column tile.
-        unsafe {
-            p_kncldy.write(j, 0);
-        }
+        tile.kncldy[lj] = 0;
         return;
     };
 
@@ -1015,7 +1000,7 @@ fn mcica_column_core<T: FullposFloat>(
     let seed = match setran_seed_with_constants(kconseed, c, false, None) {
         Ok(s) => s,
         Err(_) => {
-            fill_column_nan(j, nlev, ncol, nx_loc, p_kncldy, p_liq, p_ice, p_snw);
+            fill_column_nan(lj, nlev, nx_loc, tile);
             return;
         }
     };
@@ -1023,9 +1008,8 @@ fn mcica_column_core<T: FullposFloat>(
 
     let kncldy_val = match (params.ldmaxran, params.xcw) {
         (true, None) => run_mcica_subcolumns::<true, true, T>(
-            j,
+            lj,
             nlev,
-            ncol,
             nx_loc,
             i_top,
             i_base,
@@ -1034,18 +1018,15 @@ fn mcica_column_core<T: FullposFloat>(
             &[],
             0,
             0,
-            p_liq,
-            p_ice,
-            p_snw,
+            tile,
         ),
         (true, Some(tbl)) => run_mcica_subcolumns::<true, false, T>(
-            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, &tbl.data, tbl.nmci1,
-            tbl.nmci2, p_liq, p_ice, p_snw,
+            lj, nlev, nx_loc, i_top, i_base, &mut rng, scratch, &tbl.data, tbl.nmci1, tbl.nmci2,
+            tile,
         ),
         (false, None) => run_mcica_subcolumns::<false, true, T>(
-            j,
+            lj,
             nlev,
-            ncol,
             nx_loc,
             i_top,
             i_base,
@@ -1054,20 +1035,15 @@ fn mcica_column_core<T: FullposFloat>(
             &[],
             0,
             0,
-            p_liq,
-            p_ice,
-            p_snw,
+            tile,
         ),
         (false, Some(tbl)) => run_mcica_subcolumns::<false, false, T>(
-            j, nlev, ncol, nx_loc, i_top, i_base, &mut rng, scratch, &tbl.data, tbl.nmci1,
-            tbl.nmci2, p_liq, p_ice, p_snw,
+            lj, nlev, nx_loc, i_top, i_base, &mut rng, scratch, &tbl.data, tbl.nmci1, tbl.nmci2,
+            tile,
         ),
     };
 
-    // SAFETY: `kncldy` has length `ncol` and `j` is exclusive to this worker's column tile.
-    unsafe {
-        p_kncldy.write(j, kncldy_val);
-    }
+    tile.kncldy[lj] = kncldy_val;
 }
 
 enum McicaInputMode<'a, T> {
@@ -1212,7 +1188,6 @@ fn run_mcica_tiled<T: FullposFloat>(
     let itim = ((c.nstep as f64) * c.tstep / 60.0).round() as i32;
     let params = McicaColParams {
         nlev,
-        ncol,
         nx_loc,
         ldmaxran,
         iday,
@@ -1226,15 +1201,36 @@ fn run_mcica_tiled<T: FullposFloat>(
     let mut picewcin_s = vec![T::ZERO; expected_3d];
     let mut psnowcin_s = vec![T::ZERO; expected_3d];
 
-    let p_kncldy = ColTilePtr::new(&mut kncldy);
-    let p_liq = ColTilePtr::new(&mut pliqwcin_s);
-    let p_ice = ColTilePtr::new(&mut picewcin_s);
-    let p_snw = ColTilePtr::new(&mut psnowcin_s);
-
     let work_items = expected_3d;
-    for_each_col_tile_work(ncol, work_items, |start, end| {
+    let par = should_parallelize(work_items);
+    let tile_cols = if par {
+        let nt = active_rayon_threads().max(1);
+        ncol.checked_div(nt.saturating_mul(4))
+            .unwrap_or(STREAM_TILE_COLS)
+            .clamp(32, STREAM_TILE_COLS)
+    } else {
+        STREAM_TILE_COLS
+    };
+    let nlev_3d = nx_loc * nlev;
+    let tiles: Vec<McicaTile<'_, T>> = kncldy
+        .chunks_mut(tile_cols)
+        .zip(split_col_tiles(&mut pliqwcin_s, nlev_3d, ncol, tile_cols)?)
+        .zip(split_col_tiles(&mut picewcin_s, nlev_3d, ncol, tile_cols)?)
+        .zip(split_col_tiles(&mut psnowcin_s, nlev_3d, ncol, tile_cols)?)
+        .map(|(((kncldy, liq), ice), snw)| McicaTile {
+            kncldy,
+            liq,
+            ice,
+            snw,
+        })
+        .collect();
+
+    let run_tile = |mut tile: McicaTile<'_, T>| {
+        let start = tile.liq.col_start();
+        let width = tile.liq.width();
         let mut scratch = ColScratch::new(nlev);
-        for j in start..end {
+        for lj in 0..width {
+            let j = start + lj;
             let mut has_nonfinite = false;
             for k in 0..nlev {
                 let idx = k * ncol + j;
@@ -1340,19 +1336,21 @@ fn run_mcica_tiled<T: FullposFloat>(
                 has_nonfinite = true;
             }
             mcica_column_core(
-                j,
+                lj,
                 lat,
                 lon,
                 has_nonfinite,
                 &mut scratch,
                 &params,
-                p_kncldy,
-                p_liq,
-                p_ice,
-                p_snw,
+                &mut tile,
             );
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(McicaBatch {
         kncldy,

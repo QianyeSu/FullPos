@@ -664,10 +664,10 @@ pub(crate) fn gwd_levels_from_strided<T: FullposFloat, G: GravityWaveConstSource
 }
 
 // ---------------------------------------------------------------------------
-// Internal validation, tile pointer & shared half-level physics helpers
+// Internal validation & shared half-level physics helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
+pub(crate) use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 
 #[inline]
 pub(crate) fn column_has_finite_levels<T: FullposFloat>(

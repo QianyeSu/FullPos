@@ -90,22 +90,19 @@ pub fn rotate_vector_field<T: FullposFloat>(
     };
 
     if should_parallelize(n) {
-        let u_ptr = u_out.as_mut_ptr() as usize;
-        let v_ptr = v_out.as_mut_ptr() as usize;
         const CHUNK: usize = 4_096;
-        let nchunks = n.div_ceil(CHUNK);
-        (0..nchunks).into_par_iter().for_each(|ch| {
-            let start = ch * CHUNK;
-            let end = (start + CHUNK).min(n);
-            for i in start..end {
-                let (ur, vr) = rotate_point(i);
-                // SAFETY: Each chunk `[start..end)` is disjoint.
-                unsafe {
-                    *(u_ptr as *mut T).add(i) = ur;
-                    *(v_ptr as *mut T).add(i) = vr;
+        u_out
+            .par_chunks_mut(CHUNK)
+            .zip(v_out.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(ch, (u_c, v_c))| {
+                let start = ch * CHUNK;
+                for lj in 0..u_c.len() {
+                    let (ur, vr) = rotate_point(start + lj);
+                    u_c[lj] = ur;
+                    v_c[lj] = vr;
                 }
-            }
-        });
+            });
     } else {
         for i in 0..n {
             let (ur, vr) = rotate_point(i);
@@ -190,24 +187,20 @@ pub fn rotate_tensor_field<T: FullposFloat>(
     };
 
     if should_parallelize(n) {
-        let p11 = o11.as_mut_ptr() as usize;
-        let p12 = o12.as_mut_ptr() as usize;
-        let p22 = o22.as_mut_ptr() as usize;
         const CHUNK: usize = 4_096;
-        let nchunks = n.div_ceil(CHUNK);
-        (0..nchunks).into_par_iter().for_each(|ch| {
-            let start = ch * CHUNK;
-            let end = (start + CHUNK).min(n);
-            for i in start..end {
-                let (r11, r12, r22) = rotate_point(i);
-                // SAFETY: Each chunk `[start..end)` is disjoint.
-                unsafe {
-                    *(p11 as *mut T).add(i) = r11;
-                    *(p12 as *mut T).add(i) = r12;
-                    *(p22 as *mut T).add(i) = r22;
+        o11.par_chunks_mut(CHUNK)
+            .zip(o12.par_chunks_mut(CHUNK))
+            .zip(o22.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(ch, ((c11, c12), c22))| {
+                let start = ch * CHUNK;
+                for lj in 0..c11.len() {
+                    let (r11, r12, r22) = rotate_point(start + lj);
+                    c11[lj] = r11;
+                    c12[lj] = r12;
+                    c22[lj] = r22;
                 }
-            }
-        });
+            });
     } else {
         for i in 0..n {
             let (r11, r12, r22) = rotate_point(i);
@@ -1071,28 +1064,25 @@ impl ProjectionSpec {
         };
 
         if should_parallelize(total) {
-            let p_lat = lats_deg.as_mut_ptr() as usize;
-            let p_lon = lons_deg.as_mut_ptr() as usize;
-            let p_c = cos_alpha.as_mut_ptr() as usize;
-            let p_s = sin_alpha.as_mut_ptr() as usize;
-            let p_m = map_factor.as_mut_ptr() as usize;
             const CHUNK: usize = 4_096;
-            let nchunks = total.div_ceil(CHUNK);
-            (0..nchunks).into_par_iter().for_each(|ch| {
-                let start = ch * CHUNK;
-                let end = (start + CHUNK).min(total);
-                for idx in start..end {
-                    let (lat, lon, ca, sa, mf) = eval_cell(idx);
-                    // SAFETY: Chunks `[start..end)` are pairwise disjoint.
-                    unsafe {
-                        *(p_lat as *mut f64).add(idx) = lat;
-                        *(p_lon as *mut f64).add(idx) = lon;
-                        *(p_c as *mut f64).add(idx) = ca;
-                        *(p_s as *mut f64).add(idx) = sa;
-                        *(p_m as *mut f64).add(idx) = mf;
+            lats_deg
+                .par_chunks_mut(CHUNK)
+                .zip(lons_deg.par_chunks_mut(CHUNK))
+                .zip(cos_alpha.par_chunks_mut(CHUNK))
+                .zip(sin_alpha.par_chunks_mut(CHUNK))
+                .zip(map_factor.par_chunks_mut(CHUNK))
+                .enumerate()
+                .for_each(|(ch, ((((lat_c, lon_c), ca_c), sa_c), mf_c))| {
+                    let start = ch * CHUNK;
+                    for lj in 0..lat_c.len() {
+                        let (lat, lon, ca, sa, mf) = eval_cell(start + lj);
+                        lat_c[lj] = lat;
+                        lon_c[lj] = lon;
+                        ca_c[lj] = ca;
+                        sa_c[lj] = sa;
+                        mf_c[lj] = mf;
                     }
-                }
-            });
+                });
         } else {
             for idx in 0..total {
                 let (lat, lon, ca, sa, mf) = eval_cell(idx);

@@ -10,13 +10,16 @@
 //!   with `O(K)` prefix/suffix summation for `ZDEL0_EFFA` and `ZDEL0_EFFD`
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, ThermoConstSource, ThermodynamicConstants,
 };
-use fullpos_core::{clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result};
+use fullpos_core::{
+    clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
+};
+use rayon::prelude::*;
 
-use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
+use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
+use crate::execution::adaptive_tile_plan;
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 /// Default saturation optical depth floor `ZEPS` (`1.0e-12`, `ac_cloud_model.F90`).
@@ -401,131 +404,197 @@ impl<T: FullposFloat> AcranebCloudOpticsBatch<T> {
     }
 }
 
-struct CommonOpticsPtrs<T> {
-    bsfsi: ColTilePtr<T>,
-    bsfsl: ColTilePtr<T>,
-    bsfti: ColTilePtr<T>,
-    bsftl: ColTilePtr<T>,
-    eoasi: ColTilePtr<T>,
-    eoasl: ColTilePtr<T>,
-    eoati: ColTilePtr<T>,
-    eoatl: ColTilePtr<T>,
-    eodsi: ColTilePtr<T>,
-    eodsl: ColTilePtr<T>,
-    eodti: ColTilePtr<T>,
-    eodtl: ColTilePtr<T>,
-    usai: ColTilePtr<T>,
-    usal: ColTilePtr<T>,
-    usbi: ColTilePtr<T>,
-    usbl: ColTilePtr<T>,
+struct CommonOpticsTiles<'a, T> {
+    bsfsi: ColTileMut<'a, T>,
+    bsfsl: ColTileMut<'a, T>,
+    bsfti: ColTileMut<'a, T>,
+    bsftl: ColTileMut<'a, T>,
+    eoasi: ColTileMut<'a, T>,
+    eoasl: ColTileMut<'a, T>,
+    eoati: ColTileMut<'a, T>,
+    eoatl: ColTileMut<'a, T>,
+    eodsi: ColTileMut<'a, T>,
+    eodsl: ColTileMut<'a, T>,
+    eodti: ColTileMut<'a, T>,
+    eodtl: ColTileMut<'a, T>,
+    usai: ColTileMut<'a, T>,
+    usal: ColTileMut<'a, T>,
+    usbi: ColTileMut<'a, T>,
+    usbl: ColTileMut<'a, T>,
 }
 
-impl<T> CommonOpticsPtrs<T> {
+impl<'a, T> CommonOpticsTiles<'a, T> {
     #[allow(clippy::too_many_arguments)]
-    fn from_slices(
-        bsfsi: &mut [T],
-        bsfsl: &mut [T],
-        bsfti: &mut [T],
-        bsftl: &mut [T],
-        eoasi: &mut [T],
-        eoasl: &mut [T],
-        eoati: &mut [T],
-        eoatl: &mut [T],
-        eodsi: &mut [T],
-        eodsl: &mut [T],
-        eodti: &mut [T],
-        eodtl: &mut [T],
-        usai: &mut [T],
-        usal: &mut [T],
-        usbi: &mut [T],
-        usbl: &mut [T],
-    ) -> Self {
-        Self {
-            bsfsi: ColTilePtr::new(bsfsi),
-            bsfsl: ColTilePtr::new(bsfsl),
-            bsfti: ColTilePtr::new(bsfti),
-            bsftl: ColTilePtr::new(bsftl),
-            eoasi: ColTilePtr::new(eoasi),
-            eoasl: ColTilePtr::new(eoasl),
-            eoati: ColTilePtr::new(eoati),
-            eoatl: ColTilePtr::new(eoatl),
-            eodsi: ColTilePtr::new(eodsi),
-            eodsl: ColTilePtr::new(eodsl),
-            eodti: ColTilePtr::new(eodti),
-            eodtl: ColTilePtr::new(eodtl),
-            usai: ColTilePtr::new(usai),
-            usal: ColTilePtr::new(usal),
-            usbi: ColTilePtr::new(usbi),
-            usbl: ColTilePtr::new(usbl),
+    fn split_from_slices(
+        nlev: usize,
+        ncol: usize,
+        tile_cols: usize,
+        bsfsi: &'a mut [T],
+        bsfsl: &'a mut [T],
+        bsfti: &'a mut [T],
+        bsftl: &'a mut [T],
+        eoasi: &'a mut [T],
+        eoasl: &'a mut [T],
+        eoati: &'a mut [T],
+        eoatl: &'a mut [T],
+        eodsi: &'a mut [T],
+        eodsl: &'a mut [T],
+        eodti: &'a mut [T],
+        eodtl: &'a mut [T],
+        usai: &'a mut [T],
+        usal: &'a mut [T],
+        usbi: &'a mut [T],
+        usbl: &'a mut [T],
+    ) -> Result<Vec<Self>> {
+        let ntiles = ncol.div_ceil(tile_cols);
+        let mut i_bsfsi = split_col_tiles(bsfsi, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_bsfsl = split_col_tiles(bsfsl, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_bsfti = split_col_tiles(bsfti, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_bsftl = split_col_tiles(bsftl, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_eoasi = split_col_tiles(eoasi, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_eoasl = split_col_tiles(eoasl, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_eoati = split_col_tiles(eoati, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_eoatl = split_col_tiles(eoatl, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_eodsi = split_col_tiles(eodsi, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_eodsl = split_col_tiles(eodsl, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_eodti = split_col_tiles(eodti, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_eodtl = split_col_tiles(eodtl, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_usai = split_col_tiles(usai, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_usal = split_col_tiles(usal, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_usbi = split_col_tiles(usbi, nlev, ncol, tile_cols)?.into_iter();
+        let mut i_usbl = split_col_tiles(usbl, nlev, ncol, tile_cols)?.into_iter();
+
+        let mut out = Vec::with_capacity(ntiles);
+        for _ in 0..ntiles {
+            let (
+                Some(bsfsi),
+                Some(bsfsl),
+                Some(bsfti),
+                Some(bsftl),
+                Some(eoasi),
+                Some(eoasl),
+                Some(eoati),
+                Some(eoatl),
+                Some(eodsi),
+                Some(eodsl),
+                Some(eodti),
+                Some(eodtl),
+                Some(usai),
+                Some(usal),
+                Some(usbi),
+                Some(usbl),
+            ) = (
+                i_bsfsi.next(),
+                i_bsfsl.next(),
+                i_bsfti.next(),
+                i_bsftl.next(),
+                i_eoasi.next(),
+                i_eoasl.next(),
+                i_eoati.next(),
+                i_eoatl.next(),
+                i_eodsi.next(),
+                i_eodsl.next(),
+                i_eodti.next(),
+                i_eodtl.next(),
+                i_usai.next(),
+                i_usal.next(),
+                i_usbi.next(),
+                i_usbl.next(),
+            )
+            else {
+                break;
+            };
+            out.push(Self {
+                bsfsi,
+                bsfsl,
+                bsfti,
+                bsftl,
+                eoasi,
+                eoasl,
+                eoati,
+                eoatl,
+                eodsi,
+                eodsl,
+                eodti,
+                eodtl,
+                usai,
+                usal,
+                usbi,
+                usbl,
+            });
         }
+        Ok(out)
     }
 
     #[inline(always)]
-    unsafe fn write_solar(&self, idx: usize, v: [f64; 8])
+    fn write_solar(&mut self, k: usize, lj: usize, v: [f64; 8])
     where
         T: FullposFloat,
     {
-        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
-        unsafe {
-            self.eoasi.write(idx, T::from_f64(v[0]));
-            self.eoasl.write(idx, T::from_f64(v[1]));
-            self.eodsi.write(idx, T::from_f64(v[2]));
-            self.eodsl.write(idx, T::from_f64(v[3]));
-            self.bsfsi.write(idx, T::from_f64(v[4]));
-            self.bsfsl.write(idx, T::from_f64(v[5]));
-            self.usai.write(idx, T::from_f64(v[6]));
-            self.usal.write(idx, T::from_f64(v[7]));
-            self.usbi.write(idx, T::ZERO);
-            self.usbl.write(idx, T::ZERO);
-        }
+        self.eoasi.set_local(k, lj, T::from_f64(v[0]));
+        self.eoasl.set_local(k, lj, T::from_f64(v[1]));
+        self.eodsi.set_local(k, lj, T::from_f64(v[2]));
+        self.eodsl.set_local(k, lj, T::from_f64(v[3]));
+        self.bsfsi.set_local(k, lj, T::from_f64(v[4]));
+        self.bsfsl.set_local(k, lj, T::from_f64(v[5]));
+        self.usai.set_local(k, lj, T::from_f64(v[6]));
+        self.usal.set_local(k, lj, T::from_f64(v[7]));
+        self.usbi.set_local(k, lj, T::ZERO);
+        self.usbl.set_local(k, lj, T::ZERO);
     }
 
     #[inline(always)]
-    unsafe fn write_thermal(&self, idx: usize, v: [f64; 6])
+    fn write_thermal(&mut self, k: usize, lj: usize, v: [f64; 6])
     where
         T: FullposFloat,
     {
-        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
-        unsafe {
-            self.eoati.write(idx, T::from_f64(v[0]));
-            self.eoatl.write(idx, T::from_f64(v[1]));
-            self.eodti.write(idx, T::from_f64(v[2]));
-            self.eodtl.write(idx, T::from_f64(v[3]));
-            self.bsfti.write(idx, T::from_f64(v[4]));
-            self.bsftl.write(idx, T::from_f64(v[5]));
-        }
+        self.eoati.set_local(k, lj, T::from_f64(v[0]));
+        self.eoatl.set_local(k, lj, T::from_f64(v[1]));
+        self.eodti.set_local(k, lj, T::from_f64(v[2]));
+        self.eodtl.set_local(k, lj, T::from_f64(v[3]));
+        self.bsfti.set_local(k, lj, T::from_f64(v[4]));
+        self.bsftl.set_local(k, lj, T::from_f64(v[5]));
     }
 
     #[inline(always)]
-    unsafe fn write_all_nan(&self, idx: usize)
+    fn write_all_nan(&mut self, k: usize, lj: usize)
     where
         T: FullposFloat,
     {
         let n = T::from_f64(f64::NAN);
-        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
-        unsafe {
-            self.bsfsi.write(idx, n);
-            self.bsfsl.write(idx, n);
-            self.bsfti.write(idx, n);
-            self.bsftl.write(idx, n);
-            self.eoasi.write(idx, n);
-            self.eoasl.write(idx, n);
-            self.eoati.write(idx, n);
-            self.eoatl.write(idx, n);
-            self.eodsi.write(idx, n);
-            self.eodsl.write(idx, n);
-            self.eodti.write(idx, n);
-            self.eodtl.write(idx, n);
-            self.usai.write(idx, n);
-            self.usal.write(idx, n);
-            self.usbi.write(idx, n);
-            self.usbl.write(idx, n);
+        for tile in [
+            &mut self.bsfsi,
+            &mut self.bsfsl,
+            &mut self.bsfti,
+            &mut self.bsftl,
+            &mut self.eoasi,
+            &mut self.eoasl,
+            &mut self.eoati,
+            &mut self.eoatl,
+            &mut self.eodsi,
+            &mut self.eodsl,
+            &mut self.eodti,
+            &mut self.eodtl,
+            &mut self.usai,
+            &mut self.usal,
+            &mut self.usbi,
+            &mut self.usbl,
+        ] {
+            tile.set_local(k, lj, n);
         }
     }
 }
 
-fn acraneb_common_ptrs<T>(out: &mut AcranebCloudOpticsBatch<T>) -> CommonOpticsPtrs<T> {
-    CommonOpticsPtrs::from_slices(
+fn acraneb_common_tiles<T>(
+    out: &mut AcranebCloudOpticsBatch<T>,
+    nlev: usize,
+    ncol: usize,
+    tile_cols: usize,
+) -> Result<Vec<CommonOpticsTiles<'_, T>>> {
+    CommonOpticsTiles::split_from_slices(
+        nlev,
+        ncol,
+        tile_cols,
         &mut out.bsfsi,
         &mut out.bsfsl,
         &mut out.bsfti,
@@ -693,12 +762,13 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
     nlev: usize,
     ncol: usize,
     j: usize,
+    lj: usize,
     zepsneb1: f64,
     zrrg: f64,
     cfg: &AcranebCloudOpticsConstants,
     bands: &[AcranebBandPrecomp; 2],
     sc: &mut AcranebScratch,
-    ptrs: &CommonOpticsPtrs<T>,
+    tiles: &mut CommonOpticsTiles<'_, T>,
 ) {
     for k in 0..nlev {
         let idx = k * ncol + j;
@@ -722,9 +792,7 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
             || t <= 0.0
         {
             for kk in 0..nlev {
-                // SAFETY: All output arrays have length `nlev * ncol`; `kk < nlev` and `j` is in this
-                // worker's disjoint column tile of `0..ncol`.
-                unsafe { ptrs.write_all_nan(kk * ncol + j) };
+                tiles.write_all_nan(kk, lj);
             }
             return;
         }
@@ -839,20 +907,13 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
             let eodl = zcd * sc.zeodl[k];
             let bsf_i = (4.0 + sc.zgi[k]) / (8.0 + 8.0 * sc.zgi[k]);
             let bsf_l = (4.0 + sc.zgl[k]) / (8.0 + 8.0 * sc.zgl[k]);
-            let idx = k * ncol + j;
 
             if jb == 0 {
                 let usa_i = 2.0 * bsf_i - 1.0;
                 let usa_l = 2.0 * bsf_l - 1.0;
-                // SAFETY: `idx = k * ncol + j < nlev * ncol` and `j` belongs exclusively to this tile.
-                unsafe {
-                    ptrs.write_solar(idx, [eoai, eoal, eodi, eodl, bsf_i, bsf_l, usa_i, usa_l]);
-                }
+                tiles.write_solar(k, lj, [eoai, eoal, eodi, eodl, bsf_i, bsf_l, usa_i, usa_l]);
             } else {
-                // SAFETY: `idx = k * ncol + j < nlev * ncol` and `j` belongs exclusively to this tile.
-                unsafe {
-                    ptrs.write_thermal(idx, [eoai, eoal, eodi, eodl, bsf_i, bsf_l]);
-                }
+                tiles.write_thermal(k, lj, [eoai, eoal, eodi, eodl, bsf_i, bsf_l]);
             }
         }
     }
@@ -928,17 +989,26 @@ pub fn diagnose_ac_cloud_model_batch_with_constants<T: FullposFloat>(
 
     let zepsneb1 = pepsneb.powf(cfg.rexp_neb);
     let bands = AcranebBandPrecomp::from_cfg(&cfg, zrrg);
-    let ptrs = acraneb_common_ptrs(&mut out);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
+    let tiles = acraneb_common_tiles(&mut out, nlev, ncol, tile_cols)?;
 
-    for_each_col_tile_work(ncol, n_full, |start, end| {
+    let run_tile = |mut tile: CommonOpticsTiles<'_, T>| {
+        let start = tile.bsfsi.col_start();
+        let width = tile.bsfsi.width();
         let mut sc = AcranebScratch::new(nlev);
-        for j in start..end {
+        for lj in 0..width {
+            let j = start + lj;
             ac_cloud_model_col_f64(
-                pdelp, pneb, pqi, pql, pr, paprsf, pt, nlev, ncol, j, zepsneb1, zrrg, &cfg, &bands,
-                &mut sc, &ptrs,
+                pdelp, pneb, pqi, pql, pr, paprsf, pt, nlev, ncol, j, lj, zepsneb1, zrrg, &cfg,
+                &bands, &mut sc, &mut tile,
             );
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -1302,75 +1372,82 @@ impl<T: FullposFloat> Acraneb2CloudOpticsBatch<T> {
     }
 }
 
-struct Acraneb2Ptrs<T> {
-    common: CommonOpticsPtrs<T>,
-    eos_i_dir: ColTilePtr<T>,
-    eos_l_dir: ColTilePtr<T>,
+struct Acraneb2Tiles<'a, T> {
+    common: CommonOpticsTiles<'a, T>,
+    eos_i_dir: ColTileMut<'a, T>,
+    eos_l_dir: ColTileMut<'a, T>,
 }
 
-impl<T> Acraneb2Ptrs<T> {
-    fn new(out: &mut Acraneb2CloudOpticsBatch<T>) -> Self {
-        Self {
-            common: CommonOpticsPtrs::from_slices(
-                &mut out.bsfsi,
-                &mut out.bsfsl,
-                &mut out.bsfti,
-                &mut out.bsftl,
-                &mut out.eoasi,
-                &mut out.eoasl,
-                &mut out.eoati,
-                &mut out.eoatl,
-                &mut out.eodsi,
-                &mut out.eodsl,
-                &mut out.eodti,
-                &mut out.eodtl,
-                &mut out.usai,
-                &mut out.usal,
-                &mut out.usbi,
-                &mut out.usbl,
-            ),
-            eos_i_dir: ColTilePtr::new(&mut out.eos_i_dir),
-            eos_l_dir: ColTilePtr::new(&mut out.eos_l_dir),
-        }
+impl<'a, T> Acraneb2Tiles<'a, T> {
+    fn split(
+        out: &'a mut Acraneb2CloudOpticsBatch<T>,
+        nlev: usize,
+        ncol: usize,
+        tile_cols: usize,
+    ) -> Result<Vec<Self>> {
+        let common_tiles = CommonOpticsTiles::split_from_slices(
+            nlev,
+            ncol,
+            tile_cols,
+            &mut out.bsfsi,
+            &mut out.bsfsl,
+            &mut out.bsfti,
+            &mut out.bsftl,
+            &mut out.eoasi,
+            &mut out.eoasl,
+            &mut out.eoati,
+            &mut out.eoatl,
+            &mut out.eodsi,
+            &mut out.eodsl,
+            &mut out.eodti,
+            &mut out.eodtl,
+            &mut out.usai,
+            &mut out.usal,
+            &mut out.usbi,
+            &mut out.usbl,
+        )?;
+        let eos_i_tiles = split_col_tiles(&mut out.eos_i_dir, nlev, ncol, tile_cols)?;
+        let eos_l_tiles = split_col_tiles(&mut out.eos_l_dir, nlev, ncol, tile_cols)?;
+        Ok(common_tiles
+            .into_iter()
+            .zip(eos_i_tiles)
+            .zip(eos_l_tiles)
+            .map(|((common, eos_i_dir), eos_l_dir)| Self {
+                common,
+                eos_i_dir,
+                eos_l_dir,
+            })
+            .collect())
     }
 
     #[inline(always)]
-    unsafe fn write_solar(&self, idx: usize, v: [f64; 10])
+    fn write_solar(&mut self, k: usize, lj: usize, v: [f64; 10])
     where
         T: FullposFloat,
     {
-        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
-        unsafe {
-            self.common
-                .write_solar(idx, [v[0], v[1], v[2], v[3], v[4], v[5], v[8], v[9]]);
-            self.eos_i_dir.write(idx, T::from_f64(v[6]));
-            self.eos_l_dir.write(idx, T::from_f64(v[7]));
-        }
+        self.common
+            .write_solar(k, lj, [v[0], v[1], v[2], v[3], v[4], v[5], v[8], v[9]]);
+        self.eos_i_dir.set_local(k, lj, T::from_f64(v[6]));
+        self.eos_l_dir.set_local(k, lj, T::from_f64(v[7]));
     }
 
     #[inline(always)]
-    unsafe fn write_thermal(&self, idx: usize, v: [f64; 6])
+    fn write_thermal(&mut self, k: usize, lj: usize, v: [f64; 6])
     where
         T: FullposFloat,
     {
-        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
-        unsafe {
-            self.common.write_thermal(idx, v);
-        }
+        self.common.write_thermal(k, lj, v);
     }
 
     #[inline(always)]
-    unsafe fn write_all_nan(&self, idx: usize)
+    fn write_all_nan(&mut self, k: usize, lj: usize)
     where
         T: FullposFloat,
     {
         let n = T::from_f64(f64::NAN);
-        // SAFETY: Caller guarantees `idx < nlev * ncol` belongs exclusively to the active column tile.
-        unsafe {
-            self.common.write_all_nan(idx);
-            self.eos_i_dir.write(idx, n);
-            self.eos_l_dir.write(idx, n);
-        }
+        self.common.write_all_nan(k, lj);
+        self.eos_i_dir.set_local(k, lj, n);
+        self.eos_l_dir.set_local(k, lj, n);
     }
 }
 
@@ -1481,12 +1558,13 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
     nlev: usize,
     ncol: usize,
     j: usize,
+    lj: usize,
     zrrg: f64,
     zai2l: f64,
     zdi2l: f64,
     cfg: &Acraneb2CloudOpticsConstants,
     sc: &mut Acraneb2Scratch,
-    ptrs: &Acraneb2Ptrs<T>,
+    tiles: &mut Acraneb2Tiles<'_, T>,
 ) {
     let ztrli = cfg.ztrli;
     for k in 0..nlev {
@@ -1515,9 +1593,7 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
             || t <= 0.0
         {
             for kk in 0..nlev {
-                // SAFETY: All output arrays have length `nlev * ncol`; `kk < nlev` and `j` is in this
-                // worker's disjoint column tile of `0..ncol`.
-                unsafe { ptrs.write_all_nan(kk * ncol + j) };
+                tiles.write_all_nan(kk, lj);
             }
             return;
         }
@@ -1565,10 +1641,7 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
         );
         let bsfti = 0.5 - 0.375 * gi;
         let bsftl = 0.5 - 0.375 * gl;
-        // SAFETY: `idx = k * ncol + j < nlev * ncol` and `j` is exclusive to this worker's tile.
-        unsafe {
-            ptrs.write_thermal(idx, [eoai, eoal, eodi, eodl, bsfti, bsftl]);
-        }
+        tiles.write_thermal(k, lj, [eoai, eoal, eodi, eodl, bsfti, bsftl]);
     }
 
     if !is_daylight {
@@ -1637,7 +1710,6 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
     let saturate_scat = cfg.fcm_nu_di != 0.0 || cfg.fcm_nu_dl != 0.0;
     let mut prefix_sw = 0.0;
     for k in 0..nlev {
-        let idx = k * ncol + j;
         let iwc = sc.ziwc[k];
         let lwc = sc.zlwc[k];
         let inv_tot = 1.0 / (iwc + lwc + ztrli);
@@ -1684,15 +1756,13 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
         let usai = 2.0 * bsfsi - 1.0;
         let usal = 2.0 * bsfsl - 1.0;
 
-        // SAFETY: `idx = k * ncol + j < nlev * ncol` and `j` is exclusive to this worker's tile.
-        unsafe {
-            ptrs.write_solar(
-                idx,
-                [
-                    eoasi, eoasl, eodsi, eodsl, bsfsi, bsfsl, eos_i_dir, eos_l_dir, usai, usal,
-                ],
-            );
-        }
+        tiles.write_solar(
+            k,
+            lj,
+            [
+                eoasi, eoasl, eodsi, eodsl, bsfsi, bsfsl, eos_i_dir, eos_l_dir, usai, usal,
+            ],
+        );
     }
 }
 
@@ -1786,18 +1856,27 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
 
     let zai2l = (cfg.fcm_del_ai / cfg.fcm_del_al).ln();
     let zdi2l = (cfg.fcm_del_di / cfg.fcm_del_dl).ln();
-    let ptrs = Acraneb2Ptrs::new(&mut out);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
+    let tiles = Acraneb2Tiles::split(&mut out, nlev, ncol, tile_cols)?;
 
-    for_each_col_tile_work(ncol, n_full, |start, end| {
+    let run_tile = |mut tile: Acraneb2Tiles<'_, T>| {
+        let start = tile.eos_i_dir.col_start();
+        let width = tile.eos_i_dir.width();
         let mut sc = Acraneb2Scratch::new(nlev);
-        for j in start..end {
+        for lj in 0..width {
+            let j = start + lj;
             let is_day = daylight_mask.is_none_or(|m| m[j]);
             ac_cloud_model2_col_f64(
-                pdelp, pneb, pqi, pql, pr, paprsf, pt, pdeosa, is_day, nlev, ncol, j, zrrg, zai2l,
-                zdi2l, &cfg, &mut sc, &ptrs,
+                pdelp, pneb, pqi, pql, pr, paprsf, pt, pdeosa, is_day, nlev, ncol, j, lj, zrrg,
+                zai2l, zdi2l, &cfg, &mut sc, &mut tile,
             );
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }

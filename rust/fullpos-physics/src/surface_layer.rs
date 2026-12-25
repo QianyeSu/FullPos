@@ -12,7 +12,6 @@ use core::f64::consts::{FRAC_PI_2, PI};
 use std::sync::OnceLock;
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::streaming::for_each_col_tile;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
@@ -20,7 +19,9 @@ use fullpos_core::thermo_constants::{
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
 };
+use rayon::prelude::*;
 
+use crate::execution::adaptive_tile_plan;
 use crate::moist_thermo::{resolve_liquid_r2es, resolve_liquid_tetens, MoistThermoConstants};
 
 // ---------------------------------------------------------------------------
@@ -891,65 +892,18 @@ fn ritbl_zeta_from_ri_with_sc(rib: f64, rcheta: f64, rchetb: f64) -> f64 {
 // Internal shared batch-tiling & validation helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-struct DisjointMutPtr<T>(*mut T);
-
-// SAFETY: Callers only write to strictly disjoint `[start, end)` column ranges
-// scheduled by `for_each_col_tile`, with no aliasing or concurrent reads.
-unsafe impl<T: Send> Send for DisjointMutPtr<T> {}
-// SAFETY: Concurrent tile workers only write to disjoint indices in their assigned
-// `[start, end)` range, preventing data races or mutable aliasing.
-unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
-
-impl<T> DisjointMutPtr<T> {
-    #[inline(always)]
-    fn new(buf: &mut [T]) -> Self {
-        Self(buf.as_mut_ptr())
-    }
-
-    /// # Safety
-    /// Caller must ensure `idx < buf.len()` and `idx` belongs exclusively to the active tile.
-    #[inline(always)]
-    unsafe fn write(self, idx: usize, val: T) {
-        // SAFETY: Pre-allocated buffer covers `idx` and tiles partition `0..n` disjointly.
-        unsafe { self.0.add(idx).write(val) };
-    }
-}
-
-trait SurfaceTileKernel {
-    fn run_tile<C: ThermoConstSource, S: SurfaceConstSource>(
-        &self,
-        start: usize,
-        end: usize,
-        thermo: C,
-        sc: S,
-    );
-}
-
-fn execute_surface_tiles<K: SurfaceTileKernel + Sync>(
-    n: usize,
-    constants: Option<&ThermodynamicConstants>,
-    surface_constants: Option<&SurfaceLayerConstants>,
-    kernel: K,
-) -> Result<()> {
-    if use_default_thermo(constants) && use_default_surface(surface_constants) {
-        if n == 0 {
-            return Ok(());
+macro_rules! dispatch_surface {
+    ($constants:expr, $surface_constants:expr, |$tc:ident, $sc:ident| $body:expr) => {{
+        if use_default_thermo($constants) && use_default_surface($surface_constants) {
+            let $tc = DefaultThermo;
+            let $sc = DefaultSurface;
+            $body
+        } else {
+            let $tc = resolve_custom_thermo($constants)?;
+            let $sc = resolve_custom_surface($surface_constants)?;
+            $body
         }
-        for_each_col_tile(n, |start, end| {
-            kernel.run_tile(start, end, DefaultThermo, DefaultSurface);
-        });
-    } else {
-        let custom_tc = resolve_custom_thermo(constants)?;
-        let custom_sc = resolve_custom_surface(surface_constants)?;
-        if n == 0 {
-            return Ok(());
-        }
-        for_each_col_tile(n, |start, end| {
-            kernel.run_tile(start, end, custom_tc, custom_sc);
-        });
-    }
-    Ok(())
+    }};
 }
 
 #[inline]
@@ -1061,45 +1015,6 @@ pub fn sea_roughness_point(
     )
 }
 
-struct SeaRoughnessKernel<'a, T: FullposFloat> {
-    u_star: &'a [T],
-    charnock: f64,
-    sea_state_heat: bool,
-    charnock_hq: f64,
-    z0m: DisjointMutPtr<T>,
-    z0h: DisjointMutPtr<T>,
-    z0q: DisjointMutPtr<T>,
-}
-
-impl<T: FullposFloat> SurfaceTileKernel for SeaRoughnessKernel<'_, T> {
-    #[inline]
-    fn run_tile<C: ThermoConstSource, S: SurfaceConstSource>(
-        &self,
-        start: usize,
-        end: usize,
-        thermo: C,
-        sc: S,
-    ) {
-        let g = thermo.g();
-        for i in start..end {
-            let (m, h, q) = sea_roughness_with_g(
-                self.u_star[i].to_f64(),
-                self.charnock,
-                self.sea_state_heat,
-                self.charnock_hq,
-                g,
-                sc,
-            );
-            // SAFETY: `[start, end)` is exclusively owned by this tile within `0..n`.
-            unsafe {
-                self.z0m.write(i, T::from_f64(m));
-                self.z0h.write(i, T::from_f64(h));
-                self.z0q.write(i, T::from_f64(q));
-            }
-        }
-    }
-}
-
 /// Batch open-ocean roughness lengths `(z0m, z0h, z0q)` \[m\] using cache-resident Rayon tiles,
 /// with optional [`SurfaceLayerConstants`] overrides.
 pub fn sea_roughness_batch_with_surface_constants<T: FullposFloat>(
@@ -1124,17 +1039,45 @@ pub fn sea_roughness_batch_with_surface_constants<T: FullposFloat>(
     let mut z0m = vec![T::ZERO; n];
     let mut z0h = vec![T::ZERO; n];
     let mut z0q = vec![T::ZERO; n];
-    let kernel = SeaRoughnessKernel {
-        u_star,
-        charnock,
-        sea_state_heat,
-        charnock_hq,
-        z0m: DisjointMutPtr::new(&mut z0m),
-        z0h: DisjointMutPtr::new(&mut z0h),
-        z0q: DisjointMutPtr::new(&mut z0q),
-    };
-    execute_surface_tiles(n, constants, surface_constants, kernel)?;
-    Ok((z0m, z0h, z0q))
+
+    dispatch_surface!(constants, surface_constants, |thermo, sc| {
+        if n == 0 {
+            return Ok((z0m, z0h, z0q));
+        }
+        let g = thermo.g();
+        let (par, tile_cols) = adaptive_tile_plan(n, n);
+        let run_tile =
+            |(tile_idx, ((m_tile, h_tile), q_tile)): (usize, ((&mut [T], &mut [T]), &mut [T]))| {
+                let start = tile_idx * tile_cols;
+                for lj in 0..m_tile.len() {
+                    let (m, h, q) = sea_roughness_with_g(
+                        u_star[start + lj].to_f64(),
+                        charnock,
+                        sea_state_heat,
+                        charnock_hq,
+                        g,
+                        sc,
+                    );
+                    m_tile[lj] = T::from_f64(m);
+                    h_tile[lj] = T::from_f64(h);
+                    q_tile[lj] = T::from_f64(q);
+                }
+            };
+        if par {
+            z0m.par_chunks_mut(tile_cols)
+                .zip(z0h.par_chunks_mut(tile_cols))
+                .zip(z0q.par_chunks_mut(tile_cols))
+                .enumerate()
+                .for_each(run_tile);
+        } else {
+            z0m.chunks_mut(tile_cols)
+                .zip(z0h.chunks_mut(tile_cols))
+                .zip(z0q.chunks_mut(tile_cols))
+                .enumerate()
+                .for_each(run_tile);
+        }
+        Ok((z0m, z0h, z0q))
+    })
 }
 
 /// Batch open-ocean roughness lengths `(z0m, z0h, z0q)` \[m\] using cache-resident Rayon tiles.
@@ -1379,67 +1322,6 @@ pub fn monin_obukhov_from_fluxes_point(
     )
 }
 
-struct FluxBatchKernel<'a, T: FullposFloat> {
-    sshf: &'a [T],
-    slhf: &'a [T],
-    ewss: &'a [T],
-    nsss: &'a [T],
-    t_ref: &'a [T],
-    q_ref: &'a [T],
-    ps: &'a [T],
-    z_m: &'a [T],
-    cfg: MoninObukhovFluxConfig,
-    u_star: DisjointMutPtr<T>,
-    w_star: DisjointMutPtr<T>,
-    buoyancy_flux: DisjointMutPtr<T>,
-    obukhov_length: DisjointMutPtr<T>,
-    zeta: DisjointMutPtr<T>,
-    rho: DisjointMutPtr<T>,
-    z0m: DisjointMutPtr<T>,
-    z0h: DisjointMutPtr<T>,
-    z0q: DisjointMutPtr<T>,
-}
-
-impl<T: FullposFloat> SurfaceTileKernel for FluxBatchKernel<'_, T> {
-    #[inline]
-    fn run_tile<C: ThermoConstSource, S: SurfaceConstSource>(
-        &self,
-        start: usize,
-        end: usize,
-        thermo: C,
-        sc: S,
-    ) {
-        for i in start..end {
-            let res = monin_obukhov_from_fluxes_with_thermo(
-                self.sshf[i].to_f64(),
-                self.slhf[i].to_f64(),
-                self.ewss[i].to_f64(),
-                self.nsss[i].to_f64(),
-                self.t_ref[i].to_f64(),
-                self.q_ref[i].to_f64(),
-                self.ps[i].to_f64(),
-                self.z_m[i].to_f64(),
-                &self.cfg,
-                thermo,
-                sc,
-            );
-            // SAFETY: `[start, end)` is exclusively owned by this tile within `0..n`.
-            unsafe {
-                self.u_star.write(i, T::from_f64(res.u_star));
-                self.w_star.write(i, T::from_f64(res.w_star));
-                self.buoyancy_flux.write(i, T::from_f64(res.buoyancy_flux));
-                self.obukhov_length
-                    .write(i, T::from_f64(res.obukhov_length));
-                self.zeta.write(i, T::from_f64(res.zeta));
-                self.rho.write(i, T::from_f64(res.rho));
-                self.z0m.write(i, T::from_f64(res.z0m));
-                self.z0h.write(i, T::from_f64(res.z0h));
-                self.z0q.write(i, T::from_f64(res.z0q));
-            }
-        }
-    }
-}
-
 /// Batch diagnosis of Monin-Obukhov state and open-ocean roughness lengths from turbulent fluxes
 /// (`VUPDZ0` Step 4), with optional [`SurfaceLayerConstants`] overrides.
 #[allow(clippy::too_many_arguments)]
@@ -1493,38 +1375,128 @@ pub fn monin_obukhov_from_fluxes_batch_with_surface_constants<T: FullposFloat>(
     let mut z0h = vec![T::ZERO; n];
     let mut z0q = vec![T::ZERO; n];
 
-    let kernel = FluxBatchKernel {
-        sshf,
-        slhf,
-        ewss,
-        nsss,
-        t_ref,
-        q_ref,
-        ps,
-        z_m,
-        cfg: *cfg,
-        u_star: DisjointMutPtr::new(&mut u_star),
-        w_star: DisjointMutPtr::new(&mut w_star),
-        buoyancy_flux: DisjointMutPtr::new(&mut buoyancy_flux),
-        obukhov_length: DisjointMutPtr::new(&mut obukhov_length),
-        zeta: DisjointMutPtr::new(&mut zeta),
-        rho: DisjointMutPtr::new(&mut rho),
-        z0m: DisjointMutPtr::new(&mut z0m),
-        z0h: DisjointMutPtr::new(&mut z0h),
-        z0q: DisjointMutPtr::new(&mut z0q),
-    };
-    execute_surface_tiles(n, constants, surface_constants, kernel)?;
+    struct FluxTile<'a, T> {
+        start: usize,
+        u_star: &'a mut [T],
+        w_star: &'a mut [T],
+        buoyancy_flux: &'a mut [T],
+        obukhov_length: &'a mut [T],
+        zeta: &'a mut [T],
+        rho: &'a mut [T],
+        z0m: &'a mut [T],
+        z0h: &'a mut [T],
+        z0q: &'a mut [T],
+    }
 
-    Ok(MoninObukhovFluxBatch {
-        u_star,
-        w_star,
-        buoyancy_flux,
-        obukhov_length,
-        zeta,
-        rho,
-        z0m,
-        z0h,
-        z0q,
+    dispatch_surface!(constants, surface_constants, |thermo, sc| {
+        if n == 0 {
+            return Ok(MoninObukhovFluxBatch {
+                u_star,
+                w_star,
+                buoyancy_flux,
+                obukhov_length,
+                zeta,
+                rho,
+                z0m,
+                z0h,
+                z0q,
+            });
+        }
+        let (par, tile_cols) = adaptive_tile_plan(n, n);
+        let mut it_u_star = u_star.chunks_mut(tile_cols);
+        let mut it_w_star = w_star.chunks_mut(tile_cols);
+        let mut it_buoy = buoyancy_flux.chunks_mut(tile_cols);
+        let mut it_ob = obukhov_length.chunks_mut(tile_cols);
+        let mut it_zeta = zeta.chunks_mut(tile_cols);
+        let mut it_rho = rho.chunks_mut(tile_cols);
+        let mut it_z0m = z0m.chunks_mut(tile_cols);
+        let mut it_z0h = z0h.chunks_mut(tile_cols);
+        let mut it_z0q = z0q.chunks_mut(tile_cols);
+
+        let mut tiles = Vec::with_capacity(n.div_ceil(tile_cols));
+        let mut start = 0usize;
+        while let (
+            Some(u_star),
+            Some(w_star),
+            Some(buoyancy_flux),
+            Some(obukhov_length),
+            Some(zeta),
+            Some(rho),
+            Some(z0m),
+            Some(z0h),
+            Some(z0q),
+        ) = (
+            it_u_star.next(),
+            it_w_star.next(),
+            it_buoy.next(),
+            it_ob.next(),
+            it_zeta.next(),
+            it_rho.next(),
+            it_z0m.next(),
+            it_z0h.next(),
+            it_z0q.next(),
+        ) {
+            let w = u_star.len();
+            tiles.push(FluxTile {
+                start,
+                u_star,
+                w_star,
+                buoyancy_flux,
+                obukhov_length,
+                zeta,
+                rho,
+                z0m,
+                z0h,
+                z0q,
+            });
+            start += w;
+        }
+
+        let cfg_val = *cfg;
+        let run_tile = |tile: FluxTile<'_, T>| {
+            for lj in 0..tile.u_star.len() {
+                let i = tile.start + lj;
+                let res = monin_obukhov_from_fluxes_with_thermo(
+                    sshf[i].to_f64(),
+                    slhf[i].to_f64(),
+                    ewss[i].to_f64(),
+                    nsss[i].to_f64(),
+                    t_ref[i].to_f64(),
+                    q_ref[i].to_f64(),
+                    ps[i].to_f64(),
+                    z_m[i].to_f64(),
+                    &cfg_val,
+                    thermo,
+                    sc,
+                );
+                tile.u_star[lj] = T::from_f64(res.u_star);
+                tile.w_star[lj] = T::from_f64(res.w_star);
+                tile.buoyancy_flux[lj] = T::from_f64(res.buoyancy_flux);
+                tile.obukhov_length[lj] = T::from_f64(res.obukhov_length);
+                tile.zeta[lj] = T::from_f64(res.zeta);
+                tile.rho[lj] = T::from_f64(res.rho);
+                tile.z0m[lj] = T::from_f64(res.z0m);
+                tile.z0h[lj] = T::from_f64(res.z0h);
+                tile.z0q[lj] = T::from_f64(res.z0q);
+            }
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
+
+        Ok(MoninObukhovFluxBatch {
+            u_star,
+            w_star,
+            buoyancy_flux,
+            obukhov_length,
+            zeta,
+            rho,
+            z0m,
+            z0h,
+            z0q,
+        })
     })
 }
 
@@ -1867,96 +1839,6 @@ pub fn vexcs_point(
     )
 }
 
-struct ProfileBatchKernel<'a, T: FullposFloat> {
-    u: &'a [T],
-    v: &'a [T],
-    t: &'a [T],
-    q: &'a [T],
-    ps: &'a [T],
-    geomlev: &'a [T],
-    cptgzlev: &'a [T],
-    cpts: &'a [T],
-    qsam: &'a [T],
-    z0m: &'a [T],
-    z0h: &'a [T],
-    z0q: &'a [T],
-    buom: &'a [T],
-    ucurr: Option<&'a [T]>,
-    vcurr: Option<&'a [T]>,
-    init_zdl: Option<&'a [T]>,
-    cfg: MoninObukhovProfileConfig,
-    u_star: DisjointMutPtr<T>,
-    w_star: DisjointMutPtr<T>,
-    obukhov_length: DisjointMutPtr<T>,
-    zeta: DisjointMutPtr<T>,
-    cd: DisjointMutPtr<T>,
-    ch: DisjointMutPtr<T>,
-    cq: DisjointMutPtr<T>,
-    cfm: DisjointMutPtr<T>,
-    cfh: DisjointMutPtr<T>,
-    cfq: DisjointMutPtr<T>,
-    kh: DisjointMutPtr<T>,
-    kc: DisjointMutPtr<T>,
-    psi_m: DisjointMutPtr<T>,
-    psi_h: DisjointMutPtr<T>,
-}
-
-impl<T: FullposFloat> SurfaceTileKernel for ProfileBatchKernel<'_, T> {
-    #[inline]
-    fn run_tile<C: ThermoConstSource, S: SurfaceConstSource>(
-        &self,
-        start: usize,
-        end: usize,
-        thermo: C,
-        sc: S,
-    ) {
-        for i in start..end {
-            let uc = self.ucurr.map_or(0.0, |s| s[i].to_f64());
-            let vc = self.vcurr.map_or(0.0, |s| s[i].to_f64());
-            let zdl = self.init_zdl.map(|s| s[i].to_f64());
-            let res = vexcs_with_thermo(
-                self.u[i].to_f64(),
-                self.v[i].to_f64(),
-                self.t[i].to_f64(),
-                self.q[i].to_f64(),
-                self.ps[i].to_f64(),
-                self.geomlev[i].to_f64(),
-                self.cptgzlev[i].to_f64(),
-                self.cpts[i].to_f64(),
-                self.qsam[i].to_f64(),
-                self.z0m[i].to_f64(),
-                self.z0h[i].to_f64(),
-                self.z0q[i].to_f64(),
-                self.buom[i].to_f64(),
-                uc,
-                vc,
-                zdl,
-                &self.cfg,
-                thermo,
-                sc,
-            );
-            // SAFETY: `[start, end)` is exclusively owned by this tile within `0..n`.
-            unsafe {
-                self.u_star.write(i, T::from_f64(res.u_star));
-                self.w_star.write(i, T::from_f64(res.w_star));
-                self.obukhov_length
-                    .write(i, T::from_f64(res.obukhov_length));
-                self.zeta.write(i, T::from_f64(res.zeta));
-                self.cd.write(i, T::from_f64(res.cd));
-                self.ch.write(i, T::from_f64(res.ch));
-                self.cq.write(i, T::from_f64(res.cq));
-                self.cfm.write(i, T::from_f64(res.cfm));
-                self.cfh.write(i, T::from_f64(res.cfh));
-                self.cfq.write(i, T::from_f64(res.cfq));
-                self.kh.write(i, T::from_f64(res.kh));
-                self.kc.write(i, T::from_f64(res.kc));
-                self.psi_m.write(i, T::from_f64(res.psi_m));
-                self.psi_h.write(i, T::from_f64(res.psi_h));
-            }
-        }
-    }
-}
-
 /// Batch solver for profile-based Monin-Obukhov stability and surface exchange coefficients
 /// (`VEXCS`), with optional [`SurfaceLayerConstants`] overrides.
 #[allow(clippy::too_many_arguments)]
@@ -2019,56 +1901,179 @@ pub fn monin_obukhov_from_profile_batch_with_surface_constants<T: FullposFloat>(
     let mut psi_m_out = vec![T::ZERO; n];
     let mut psi_h_out = vec![T::ZERO; n];
 
-    let kernel = ProfileBatchKernel {
-        u,
-        v,
-        t,
-        q,
-        ps,
-        geomlev,
-        cptgzlev,
-        cpts,
-        qsam,
-        z0m,
-        z0h,
-        z0q,
-        buom,
-        ucurr,
-        vcurr,
-        init_zdl,
-        cfg: *cfg,
-        u_star: DisjointMutPtr::new(&mut u_star),
-        w_star: DisjointMutPtr::new(&mut w_star),
-        obukhov_length: DisjointMutPtr::new(&mut obukhov_length),
-        zeta: DisjointMutPtr::new(&mut zeta),
-        cd: DisjointMutPtr::new(&mut cd),
-        ch: DisjointMutPtr::new(&mut ch),
-        cq: DisjointMutPtr::new(&mut cq),
-        cfm: DisjointMutPtr::new(&mut cfm),
-        cfh: DisjointMutPtr::new(&mut cfh),
-        cfq: DisjointMutPtr::new(&mut cfq),
-        kh: DisjointMutPtr::new(&mut kh),
-        kc: DisjointMutPtr::new(&mut kc),
-        psi_m: DisjointMutPtr::new(&mut psi_m_out),
-        psi_h: DisjointMutPtr::new(&mut psi_h_out),
-    };
-    execute_surface_tiles(n, constants, surface_constants, kernel)?;
+    struct ProfileTile<'a, T> {
+        start: usize,
+        u_star: &'a mut [T],
+        w_star: &'a mut [T],
+        obukhov_length: &'a mut [T],
+        zeta: &'a mut [T],
+        cd: &'a mut [T],
+        ch: &'a mut [T],
+        cq: &'a mut [T],
+        cfm: &'a mut [T],
+        cfh: &'a mut [T],
+        cfq: &'a mut [T],
+        kh: &'a mut [T],
+        kc: &'a mut [T],
+        psi_m: &'a mut [T],
+        psi_h: &'a mut [T],
+    }
 
-    Ok(MoninObukhovProfileBatch {
-        u_star,
-        w_star,
-        obukhov_length,
-        zeta,
-        cd,
-        ch,
-        cq,
-        cfm,
-        cfh,
-        cfq,
-        kh,
-        kc,
-        psi_m: psi_m_out,
-        psi_h: psi_h_out,
+    dispatch_surface!(constants, surface_constants, |thermo, sc| {
+        if n == 0 {
+            return Ok(MoninObukhovProfileBatch {
+                u_star,
+                w_star,
+                obukhov_length,
+                zeta,
+                cd,
+                ch,
+                cq,
+                cfm,
+                cfh,
+                cfq,
+                kh,
+                kc,
+                psi_m: psi_m_out,
+                psi_h: psi_h_out,
+            });
+        }
+        let (par, tile_cols) = adaptive_tile_plan(n, n);
+        let mut it_u_star = u_star.chunks_mut(tile_cols);
+        let mut it_w_star = w_star.chunks_mut(tile_cols);
+        let mut it_ob = obukhov_length.chunks_mut(tile_cols);
+        let mut it_zeta = zeta.chunks_mut(tile_cols);
+        let mut it_cd = cd.chunks_mut(tile_cols);
+        let mut it_ch = ch.chunks_mut(tile_cols);
+        let mut it_cq = cq.chunks_mut(tile_cols);
+        let mut it_cfm = cfm.chunks_mut(tile_cols);
+        let mut it_cfh = cfh.chunks_mut(tile_cols);
+        let mut it_cfq = cfq.chunks_mut(tile_cols);
+        let mut it_kh = kh.chunks_mut(tile_cols);
+        let mut it_kc = kc.chunks_mut(tile_cols);
+        let mut it_psi_m = psi_m_out.chunks_mut(tile_cols);
+        let mut it_psi_h = psi_h_out.chunks_mut(tile_cols);
+
+        let mut tiles = Vec::with_capacity(n.div_ceil(tile_cols));
+        let mut start = 0usize;
+        while let (
+            Some(u_star),
+            Some(w_star),
+            Some(obukhov_length),
+            Some(zeta),
+            Some(cd),
+            Some(ch),
+            Some(cq),
+            Some(cfm),
+            Some(cfh),
+            Some(cfq),
+            Some(kh),
+            Some(kc),
+            Some(psi_m),
+            Some(psi_h),
+        ) = (
+            it_u_star.next(),
+            it_w_star.next(),
+            it_ob.next(),
+            it_zeta.next(),
+            it_cd.next(),
+            it_ch.next(),
+            it_cq.next(),
+            it_cfm.next(),
+            it_cfh.next(),
+            it_cfq.next(),
+            it_kh.next(),
+            it_kc.next(),
+            it_psi_m.next(),
+            it_psi_h.next(),
+        ) {
+            let w = u_star.len();
+            tiles.push(ProfileTile {
+                start,
+                u_star,
+                w_star,
+                obukhov_length,
+                zeta,
+                cd,
+                ch,
+                cq,
+                cfm,
+                cfh,
+                cfq,
+                kh,
+                kc,
+                psi_m,
+                psi_h,
+            });
+            start += w;
+        }
+
+        let cfg_val = *cfg;
+        let run_tile = |tile: ProfileTile<'_, T>| {
+            for lj in 0..tile.u_star.len() {
+                let i = tile.start + lj;
+                let uc = ucurr.map_or(0.0, |s| s[i].to_f64());
+                let vc = vcurr.map_or(0.0, |s| s[i].to_f64());
+                let zdl = init_zdl.map(|s| s[i].to_f64());
+                let res = vexcs_with_thermo(
+                    u[i].to_f64(),
+                    v[i].to_f64(),
+                    t[i].to_f64(),
+                    q[i].to_f64(),
+                    ps[i].to_f64(),
+                    geomlev[i].to_f64(),
+                    cptgzlev[i].to_f64(),
+                    cpts[i].to_f64(),
+                    qsam[i].to_f64(),
+                    z0m[i].to_f64(),
+                    z0h[i].to_f64(),
+                    z0q[i].to_f64(),
+                    buom[i].to_f64(),
+                    uc,
+                    vc,
+                    zdl,
+                    &cfg_val,
+                    thermo,
+                    sc,
+                );
+                tile.u_star[lj] = T::from_f64(res.u_star);
+                tile.w_star[lj] = T::from_f64(res.w_star);
+                tile.obukhov_length[lj] = T::from_f64(res.obukhov_length);
+                tile.zeta[lj] = T::from_f64(res.zeta);
+                tile.cd[lj] = T::from_f64(res.cd);
+                tile.ch[lj] = T::from_f64(res.ch);
+                tile.cq[lj] = T::from_f64(res.cq);
+                tile.cfm[lj] = T::from_f64(res.cfm);
+                tile.cfh[lj] = T::from_f64(res.cfh);
+                tile.cfq[lj] = T::from_f64(res.cfq);
+                tile.kh[lj] = T::from_f64(res.kh);
+                tile.kc[lj] = T::from_f64(res.kc);
+                tile.psi_m[lj] = T::from_f64(res.psi_m);
+                tile.psi_h[lj] = T::from_f64(res.psi_h);
+            }
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
+
+        Ok(MoninObukhovProfileBatch {
+            u_star,
+            w_star,
+            obukhov_length,
+            zeta,
+            cd,
+            ch,
+            cq,
+            cfm,
+            cfh,
+            cfq,
+            kh,
+            kc,
+            psi_m: psi_m_out,
+            psi_h: psi_h_out,
+        })
     })
 }
 
@@ -2362,101 +2367,6 @@ pub fn sppcfl_point(
     )
 }
 
-struct ScreenLevelKernel<'a, T: FullposFloat> {
-    u: &'a [T],
-    v: &'a [T],
-    q: &'a [T],
-    geomlev: &'a [T],
-    cpts: &'a [T],
-    cptgzlev: &'a [T],
-    ps: &'a [T],
-    z0m: &'a [T],
-    zdl_wind: &'a [T],
-    z0ms: &'a [T],
-    z0h: &'a [T],
-    z0q: &'a [T],
-    zdl: &'a [T],
-    qsa: &'a [T],
-    pblend: Option<&'a [T]>,
-    fblend: Option<&'a [T]>,
-    ucurr: Option<&'a [T]>,
-    vcurr: Option<&'a [T]>,
-    lwind: bool,
-    moist_constants: Option<MoistThermoConstants>,
-    u10: DisjointMutPtr<T>,
-    v10: DisjointMutPtr<T>,
-    u10n: DisjointMutPtr<T>,
-    v10n: DisjointMutPtr<T>,
-    u_star: DisjointMutPtr<T>,
-    t2m: DisjointMutPtr<T>,
-    d2m: DisjointMutPtr<T>,
-    q2m: DisjointMutPtr<T>,
-}
-
-impl<T: FullposFloat> SurfaceTileKernel for ScreenLevelKernel<'_, T> {
-    #[inline]
-    fn run_tile<C: ThermoConstSource, S: SurfaceConstSource>(
-        &self,
-        start: usize,
-        end: usize,
-        thermo: C,
-        sc: S,
-    ) {
-        let g = thermo.g();
-        let (r3les, r4les) = resolve_liquid_tetens(thermo, self.moist_constants.as_ref());
-        let r2es = resolve_liquid_r2es(thermo, self.moist_constants.as_ref());
-        for i in start..end {
-            let u_i = self.u[i].to_f64();
-            let v_i = self.v[i].to_f64();
-            let geom_i = self.geomlev[i].to_f64();
-            let uc = self.ucurr.map_or(0.0, |s| s[i].to_f64());
-            let vc = self.vcurr.map_or(0.0, |s| s[i].to_f64());
-            let pb = self.pblend.map_or_else(|| geom_i / g, |s| s[i].to_f64());
-            let fb = self.fblend.map_or_else(
-                || clamp_min_nan((u_i - uc).hypot(v_i - vc), 0.1),
-                |s| s[i].to_f64(),
-            );
-            let res = sppcfl_with_thermo(
-                u_i,
-                v_i,
-                self.q[i].to_f64(),
-                geom_i,
-                self.cpts[i].to_f64(),
-                self.cptgzlev[i].to_f64(),
-                self.ps[i].to_f64(),
-                self.z0m[i].to_f64(),
-                self.zdl_wind[i].to_f64(),
-                self.z0ms[i].to_f64(),
-                self.z0h[i].to_f64(),
-                self.z0q[i].to_f64(),
-                self.zdl[i].to_f64(),
-                self.qsa[i].to_f64(),
-                pb,
-                fb,
-                uc,
-                vc,
-                self.lwind,
-                r2es,
-                r3les,
-                r4les,
-                thermo,
-                sc,
-            );
-            // SAFETY: `[start, end)` is exclusively owned by this tile within `0..n`.
-            unsafe {
-                self.u10.write(i, T::from_f64(res.u10));
-                self.v10.write(i, T::from_f64(res.v10));
-                self.u10n.write(i, T::from_f64(res.u10n));
-                self.v10n.write(i, T::from_f64(res.v10n));
-                self.u_star.write(i, T::from_f64(res.u_star));
-                self.t2m.write(i, T::from_f64(res.t2m));
-                self.d2m.write(i, T::from_f64(res.d2m));
-                self.q2m.write(i, T::from_f64(res.q2m));
-            }
-        }
-    }
-}
-
 /// Batch diagnosis of 10 m winds and 2 m temperature, humidity, and dew-point temperature
 /// (`SPPCFL`), with optional `pblend`/`fblend` defaults and optional [`SurfaceLayerConstants`] /
 /// [`MoistThermoConstants`] overrides.
@@ -2516,47 +2426,147 @@ pub fn diagnose_screen_level_batch_with_surface_constants<T: FullposFloat>(
     let mut d2m = vec![T::ZERO; n];
     let mut q2m = vec![T::ZERO; n];
 
-    let kernel = ScreenLevelKernel {
-        u,
-        v,
-        q,
-        geomlev,
-        cpts,
-        cptgzlev,
-        ps,
-        z0m,
-        zdl_wind,
-        z0ms,
-        z0h,
-        z0q,
-        zdl,
-        qsa,
-        pblend,
-        fblend,
-        ucurr,
-        vcurr,
-        lwind,
-        moist_constants: moist_constants.copied(),
-        u10: DisjointMutPtr::new(&mut u10),
-        v10: DisjointMutPtr::new(&mut v10),
-        u10n: DisjointMutPtr::new(&mut u10n),
-        v10n: DisjointMutPtr::new(&mut v10n),
-        u_star: DisjointMutPtr::new(&mut u_star),
-        t2m: DisjointMutPtr::new(&mut t2m),
-        d2m: DisjointMutPtr::new(&mut d2m),
-        q2m: DisjointMutPtr::new(&mut q2m),
-    };
-    execute_surface_tiles(n, constants, surface_constants, kernel)?;
+    struct ScreenTile<'a, T> {
+        start: usize,
+        u10: &'a mut [T],
+        v10: &'a mut [T],
+        u10n: &'a mut [T],
+        v10n: &'a mut [T],
+        u_star: &'a mut [T],
+        t2m: &'a mut [T],
+        d2m: &'a mut [T],
+        q2m: &'a mut [T],
+    }
 
-    Ok(ScreenLevelBatch {
-        u10,
-        v10,
-        u10n,
-        v10n,
-        u_star,
-        t2m,
-        d2m,
-        q2m,
+    let moist_opt = moist_constants.copied();
+    dispatch_surface!(constants, surface_constants, |thermo, sc| {
+        if n == 0 {
+            return Ok(ScreenLevelBatch {
+                u10,
+                v10,
+                u10n,
+                v10n,
+                u_star,
+                t2m,
+                d2m,
+                q2m,
+            });
+        }
+        let g = thermo.g();
+        let (r3les, r4les) = resolve_liquid_tetens(thermo, moist_opt.as_ref());
+        let r2es = resolve_liquid_r2es(thermo, moist_opt.as_ref());
+        let (par, tile_cols) = adaptive_tile_plan(n, n);
+
+        let mut it_u10 = u10.chunks_mut(tile_cols);
+        let mut it_v10 = v10.chunks_mut(tile_cols);
+        let mut it_u10n = u10n.chunks_mut(tile_cols);
+        let mut it_v10n = v10n.chunks_mut(tile_cols);
+        let mut it_u_star = u_star.chunks_mut(tile_cols);
+        let mut it_t2m = t2m.chunks_mut(tile_cols);
+        let mut it_d2m = d2m.chunks_mut(tile_cols);
+        let mut it_q2m = q2m.chunks_mut(tile_cols);
+
+        let mut tiles = Vec::with_capacity(n.div_ceil(tile_cols));
+        let mut start = 0usize;
+        while let (
+            Some(u10),
+            Some(v10),
+            Some(u10n),
+            Some(v10n),
+            Some(u_star),
+            Some(t2m),
+            Some(d2m),
+            Some(q2m),
+        ) = (
+            it_u10.next(),
+            it_v10.next(),
+            it_u10n.next(),
+            it_v10n.next(),
+            it_u_star.next(),
+            it_t2m.next(),
+            it_d2m.next(),
+            it_q2m.next(),
+        ) {
+            let w = u10.len();
+            tiles.push(ScreenTile {
+                start,
+                u10,
+                v10,
+                u10n,
+                v10n,
+                u_star,
+                t2m,
+                d2m,
+                q2m,
+            });
+            start += w;
+        }
+
+        let run_tile = |tile: ScreenTile<'_, T>| {
+            for lj in 0..tile.u10.len() {
+                let i = tile.start + lj;
+                let u_i = u[i].to_f64();
+                let v_i = v[i].to_f64();
+                let geom_i = geomlev[i].to_f64();
+                let uc = ucurr.map_or(0.0, |s| s[i].to_f64());
+                let vc = vcurr.map_or(0.0, |s| s[i].to_f64());
+                let pb = pblend.map_or_else(|| geom_i / g, |s| s[i].to_f64());
+                let fb = fblend.map_or_else(
+                    || clamp_min_nan((u_i - uc).hypot(v_i - vc), 0.1),
+                    |s| s[i].to_f64(),
+                );
+                let res = sppcfl_with_thermo(
+                    u_i,
+                    v_i,
+                    q[i].to_f64(),
+                    geom_i,
+                    cpts[i].to_f64(),
+                    cptgzlev[i].to_f64(),
+                    ps[i].to_f64(),
+                    z0m[i].to_f64(),
+                    zdl_wind[i].to_f64(),
+                    z0ms[i].to_f64(),
+                    z0h[i].to_f64(),
+                    z0q[i].to_f64(),
+                    zdl[i].to_f64(),
+                    qsa[i].to_f64(),
+                    pb,
+                    fb,
+                    uc,
+                    vc,
+                    lwind,
+                    r2es,
+                    r3les,
+                    r4les,
+                    thermo,
+                    sc,
+                );
+                tile.u10[lj] = T::from_f64(res.u10);
+                tile.v10[lj] = T::from_f64(res.v10);
+                tile.u10n[lj] = T::from_f64(res.u10n);
+                tile.v10n[lj] = T::from_f64(res.v10n);
+                tile.u_star[lj] = T::from_f64(res.u_star);
+                tile.t2m[lj] = T::from_f64(res.t2m);
+                tile.d2m[lj] = T::from_f64(res.d2m);
+                tile.q2m[lj] = T::from_f64(res.q2m);
+            }
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
+
+        Ok(ScreenLevelBatch {
+            u10,
+            v10,
+            u10n,
+            v10n,
+            u_star,
+            t2m,
+            d2m,
+            q2m,
+        })
     })
 }
 
@@ -2887,66 +2897,6 @@ pub fn voskin_point(
     )
 }
 
-struct OceanSkinKernel<'a, T: FullposFloat> {
-    ssr: &'a [T],
-    slr: &'a [T],
-    sshf: &'a [T],
-    slhf: &'a [T],
-    ewss: &'a [T],
-    nsss: &'a [T],
-    u: &'a [T],
-    v: &'a [T],
-    t_skin_prev: &'a [T],
-    sst: &'a [T],
-    u_stokes: Option<&'a [T]>,
-    v_stokes: Option<&'a [T]>,
-    cfg: OceanSkinConfig,
-    t_skin: DisjointMutPtr<T>,
-    delta_cool: DisjointMutPtr<T>,
-    delta_warm: DisjointMutPtr<T>,
-    u_star_air: DisjointMutPtr<T>,
-}
-
-impl<T: FullposFloat> SurfaceTileKernel for OceanSkinKernel<'_, T> {
-    #[inline]
-    fn run_tile<C: ThermoConstSource, S: SurfaceConstSource>(
-        &self,
-        start: usize,
-        end: usize,
-        thermo: C,
-        sc: S,
-    ) {
-        for i in start..end {
-            let us = self.u_stokes.map_or(0.0, |s| s[i].to_f64());
-            let vs = self.v_stokes.map_or(0.0, |s| s[i].to_f64());
-            let res = voskin_with_thermo(
-                self.ssr[i].to_f64(),
-                self.slr[i].to_f64(),
-                self.sshf[i].to_f64(),
-                self.slhf[i].to_f64(),
-                self.ewss[i].to_f64(),
-                self.nsss[i].to_f64(),
-                self.u[i].to_f64(),
-                self.v[i].to_f64(),
-                self.t_skin_prev[i].to_f64(),
-                self.sst[i].to_f64(),
-                us,
-                vs,
-                &self.cfg,
-                thermo,
-                sc,
-            );
-            // SAFETY: `[start, end)` is exclusively owned by this tile within `0..n`.
-            unsafe {
-                self.t_skin.write(i, T::from_f64(res.t_skin));
-                self.delta_cool.write(i, T::from_f64(res.delta_cool));
-                self.delta_warm.write(i, T::from_f64(res.delta_warm));
-                self.u_star_air.write(i, T::from_f64(res.u_star_air));
-            }
-        }
-    }
-}
-
 /// Batch ocean cool-skin and warm-layer skin temperature diagnosis (`VOSKIN` Formulation C),
 /// with optional [`SurfaceLayerConstants`] overrides.
 #[allow(clippy::too_many_arguments)]
@@ -2991,32 +2941,86 @@ pub fn diagnose_ocean_skin_batch_with_surface_constants<T: FullposFloat>(
     let mut delta_warm = vec![T::ZERO; n];
     let mut u_star_air = vec![T::ZERO; n];
 
-    let kernel = OceanSkinKernel {
-        ssr,
-        slr,
-        sshf,
-        slhf,
-        ewss,
-        nsss,
-        u,
-        v,
-        t_skin_prev,
-        sst,
-        u_stokes,
-        v_stokes,
-        cfg: *cfg,
-        t_skin: DisjointMutPtr::new(&mut t_skin),
-        delta_cool: DisjointMutPtr::new(&mut delta_cool),
-        delta_warm: DisjointMutPtr::new(&mut delta_warm),
-        u_star_air: DisjointMutPtr::new(&mut u_star_air),
-    };
-    execute_surface_tiles(n, constants, surface_constants, kernel)?;
+    struct OceanSkinTile<'a, T> {
+        start: usize,
+        t_skin: &'a mut [T],
+        delta_cool: &'a mut [T],
+        delta_warm: &'a mut [T],
+        u_star_air: &'a mut [T],
+    }
 
-    Ok(OceanSkinBatch {
-        t_skin,
-        delta_cool,
-        delta_warm,
-        u_star_air,
+    dispatch_surface!(constants, surface_constants, |thermo, sc| {
+        if n == 0 {
+            return Ok(OceanSkinBatch {
+                t_skin,
+                delta_cool,
+                delta_warm,
+                u_star_air,
+            });
+        }
+        let (par, tile_cols) = adaptive_tile_plan(n, n);
+        let mut it_ts = t_skin.chunks_mut(tile_cols);
+        let mut it_dc = delta_cool.chunks_mut(tile_cols);
+        let mut it_dw = delta_warm.chunks_mut(tile_cols);
+        let mut it_us = u_star_air.chunks_mut(tile_cols);
+
+        let mut tiles = Vec::with_capacity(n.div_ceil(tile_cols));
+        let mut start = 0usize;
+        while let (Some(t_skin), Some(delta_cool), Some(delta_warm), Some(u_star_air)) =
+            (it_ts.next(), it_dc.next(), it_dw.next(), it_us.next())
+        {
+            let w = t_skin.len();
+            tiles.push(OceanSkinTile {
+                start,
+                t_skin,
+                delta_cool,
+                delta_warm,
+                u_star_air,
+            });
+            start += w;
+        }
+
+        let cfg_val = *cfg;
+        let run_tile = |tile: OceanSkinTile<'_, T>| {
+            for lj in 0..tile.t_skin.len() {
+                let i = tile.start + lj;
+                let us = u_stokes.map_or(0.0, |s| s[i].to_f64());
+                let vs = v_stokes.map_or(0.0, |s| s[i].to_f64());
+                let res = voskin_with_thermo(
+                    ssr[i].to_f64(),
+                    slr[i].to_f64(),
+                    sshf[i].to_f64(),
+                    slhf[i].to_f64(),
+                    ewss[i].to_f64(),
+                    nsss[i].to_f64(),
+                    u[i].to_f64(),
+                    v[i].to_f64(),
+                    t_skin_prev[i].to_f64(),
+                    sst[i].to_f64(),
+                    us,
+                    vs,
+                    &cfg_val,
+                    thermo,
+                    sc,
+                );
+                tile.t_skin[lj] = T::from_f64(res.t_skin);
+                tile.delta_cool[lj] = T::from_f64(res.delta_cool);
+                tile.delta_warm[lj] = T::from_f64(res.delta_warm);
+                tile.u_star_air[lj] = T::from_f64(res.u_star_air);
+            }
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
+
+        Ok(OceanSkinBatch {
+            t_skin,
+            delta_cool,
+            delta_warm,
+            u_star_air,
+        })
     })
 }
 

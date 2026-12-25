@@ -7,17 +7,18 @@
 
 use fullpos_core::constants::RLMLT;
 use fullpos_core::fast_math::fast_exp_f64;
-use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo::foealfa_with_span;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{
-    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, FullposError, FullposFloat, Result,
+    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, split_col_tiles, ColTileMut, FullposError,
+    FullposFloat, Result,
 };
+use rayon::prelude::*;
 
 use super::{
-    njkt_from_half_pressure, verify_all_lens, verify_len, verify_nlev_min, ColTilePtr,
+    adaptive_tile_plan, njkt_from_half_pressure, verify_all_lens, verify_len, verify_nlev_min,
     ConvectionConstants, ResolvedConvectionConstants, NO_LEVEL_U32,
 };
 use crate::moist_thermo::{
@@ -32,21 +33,6 @@ use crate::moist_thermo::{
 fn copy_col_to_f64<T: FullposFloat>(src: &[T], n: usize, ncol: usize, j: usize, dst: &mut [f64]) {
     for k in 0..n {
         dst[k] = src[k * ncol + j].to_f64();
-    }
-}
-
-#[inline]
-fn write_col_from_f64<T: FullposFloat>(
-    src: &[f64],
-    n: usize,
-    ncol: usize,
-    j: usize,
-    dst: ColTilePtr<T>,
-) {
-    for k in 0..n {
-        // SAFETY: Callers allocate `dst` with `n * ncol` elements and partition `0..ncol` into
-        // disjoint column tiles so `j` is owned exclusively by this worker (`k * ncol + j < n * ncol`).
-        unsafe { dst.write(k * ncol + j, T::from_f64(src[k])) };
     }
 }
 
@@ -364,19 +350,70 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_prfl = ColTilePtr::new(&mut out.prfl);
-    let p_td = ColTilePtr::new(&mut out.t_d);
-    let p_qd = ColTilePtr::new(&mut out.q_d);
-    let p_mfd = ColTilePtr::new(&mut out.mfd);
-    let p_mfds = ColTilePtr::new(&mut out.mfd_s);
-    let p_mfdq = ColTilePtr::new(&mut out.mfd_q);
-    let p_dmfdp = ColTilePtr::new(&mut out.dmf_dp);
-    let p_kdtop = ColTilePtr::new(&mut out.kdtop);
-    let p_lddraf = ColTilePtr::new(&mut out.lddraf);
+    struct LfsTile<'a, T> {
+        prfl: &'a mut [T],
+        t_d: ColTileMut<'a, T>,
+        q_d: ColTileMut<'a, T>,
+        mfd: ColTileMut<'a, T>,
+        mfd_s: ColTileMut<'a, T>,
+        mfd_q: ColTileMut<'a, T>,
+        dmf_dp: ColTileMut<'a, T>,
+        kdtop: &'a mut [u32],
+        lddraf: &'a mut [bool],
+    }
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_prfl = out.prfl.chunks_mut(tile_cols);
+    let mut it_td = split_col_tiles(&mut out.t_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qd = split_col_tiles(&mut out.q_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfd = split_col_tiles(&mut out.mfd, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfds = split_col_tiles(&mut out.mfd_s, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfdq = split_col_tiles(&mut out.mfd_q, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_dmfdp = split_col_tiles(&mut out.dmf_dp, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_kdtop = out.kdtop.chunks_mut(tile_cols);
+    let mut it_lddraf = out.lddraf.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(prfl),
+        Some(t_d),
+        Some(q_d),
+        Some(mfd),
+        Some(mfd_s),
+        Some(mfd_q),
+        Some(dmf_dp),
+        Some(kdtop),
+        Some(lddraf),
+    ) = (
+        it_prfl.next(),
+        it_td.next(),
+        it_qd.next(),
+        it_mfd.next(),
+        it_mfds.next(),
+        it_mfdq.next(),
+        it_dmfdp.next(),
+        it_kdtop.next(),
+        it_lddraf.next(),
+    ) {
+        tiles.push(LfsTile {
+            prfl,
+            t_d,
+            q_d,
+            mfd,
+            mfd_s,
+            mfd_q,
+            dmf_dp,
+            kdtop,
+            lddraf,
+        });
+    }
+
+    let run_tile = |mut tile: LfsTile<'_, T>| {
+        let j0 = tile.t_d.col_start();
+        let width = tile.t_d.width();
         let mut sc = LfsScratch::new(nlev);
-        for j in start..end {
+        for lj in 0..width {
+            let j = j0 + lj;
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
             copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
             copy_col_to_f64(t_en, nlev, ncol, j, &mut sc.t_en);
@@ -401,21 +438,22 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
                 nlev,
             );
 
-            write_col_from_f64(&sc.t_d, nlev, ncol, j, p_td);
-            write_col_from_f64(&sc.q_d, nlev, ncol, j, p_qd);
-            write_col_from_f64(&sc.mfd, nlev, ncol, j, p_mfd);
-            write_col_from_f64(&sc.mfd_s, nlev, ncol, j, p_mfds);
-            write_col_from_f64(&sc.mfd_q, nlev, ncol, j, p_mfdq);
-            write_col_from_f64(&sc.dmf_dp, nlev, ncol, j, p_dmfdp);
-            // SAFETY: `prfl`, `kdtop`, and `lddraf` have length `ncol`, and `j in start..end`
-            // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-            unsafe {
-                p_prfl.write(j, T::from_f64(prfl_out));
-                p_kdtop.write(j, kdtop_out);
-                p_lddraf.write(j, lddraf_out);
-            }
+            tile.t_d.write_col_f64(lj, &sc.t_d);
+            tile.q_d.write_col_f64(lj, &sc.q_d);
+            tile.mfd.write_col_f64(lj, &sc.mfd);
+            tile.mfd_s.write_col_f64(lj, &sc.mfd_s);
+            tile.mfd_q.write_col_f64(lj, &sc.mfd_q);
+            tile.dmf_dp.write_col_f64(lj, &sc.dmf_dp);
+            tile.prfl[lj] = T::from_f64(prfl_out);
+            tile.kdtop[lj] = kdtop_out;
+            tile.lddraf[lj] = lddraf_out;
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -733,20 +771,75 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_prfl = ColTilePtr::new(&mut out.prfl);
-    let p_td = ColTilePtr::new(&mut out.t_d);
-    let p_qd = ColTilePtr::new(&mut out.q_d);
-    let p_mfd = ColTilePtr::new(&mut out.mfd);
-    let p_mfds = ColTilePtr::new(&mut out.mfd_s);
-    let p_mfdq = ColTilePtr::new(&mut out.mfd_q);
-    let p_dmfdp = ColTilePtr::new(&mut out.dmf_dp);
-    let p_dmfde = ColTilePtr::new(&mut out.dmf_de);
-    let p_mfdd_r = ColTilePtr::new(&mut out.mfd_de_rate);
-    let p_kined = ColTilePtr::new(&mut out.kine_d);
+    struct DowndraftTile<'a, T> {
+        prfl: &'a mut [T],
+        t_d: ColTileMut<'a, T>,
+        q_d: ColTileMut<'a, T>,
+        mfd: ColTileMut<'a, T>,
+        mfd_s: ColTileMut<'a, T>,
+        mfd_q: ColTileMut<'a, T>,
+        dmf_dp: ColTileMut<'a, T>,
+        dmf_de: ColTileMut<'a, T>,
+        mfd_de_rate: ColTileMut<'a, T>,
+        kine_d: ColTileMut<'a, T>,
+    }
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_prfl = out.prfl.chunks_mut(tile_cols);
+    let mut it_td = split_col_tiles(&mut out.t_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qd = split_col_tiles(&mut out.q_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfd = split_col_tiles(&mut out.mfd, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfds = split_col_tiles(&mut out.mfd_s, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfdq = split_col_tiles(&mut out.mfd_q, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_dmfdp = split_col_tiles(&mut out.dmf_dp, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_dmfde = split_col_tiles(&mut out.dmf_de, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfdd_r = split_col_tiles(&mut out.mfd_de_rate, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_kined = split_col_tiles(&mut out.kine_d, nlev, ncol, tile_cols)?.into_iter();
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(prfl),
+        Some(t_d),
+        Some(q_d),
+        Some(mfd),
+        Some(mfd_s),
+        Some(mfd_q),
+        Some(dmf_dp),
+        Some(dmf_de),
+        Some(mfd_de_rate),
+        Some(kine_d),
+    ) = (
+        it_prfl.next(),
+        it_td.next(),
+        it_qd.next(),
+        it_mfd.next(),
+        it_mfds.next(),
+        it_mfdq.next(),
+        it_dmfdp.next(),
+        it_dmfde.next(),
+        it_mfdd_r.next(),
+        it_kined.next(),
+    ) {
+        tiles.push(DowndraftTile {
+            prfl,
+            t_d,
+            q_d,
+            mfd,
+            mfd_s,
+            mfd_q,
+            dmf_dp,
+            dmf_de,
+            mfd_de_rate,
+            kine_d,
+        });
+    }
+
+    let run_tile = |mut tile: DowndraftTile<'_, T>| {
+        let j0 = tile.t_d.col_start();
+        let width = tile.t_d.width();
         let mut sc = DowndraftScratch::new(nlev);
-        for j in start..end {
+        for lj in 0..width {
+            let j = j0 + lj;
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
             copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
             copy_col_to_f64(geom, nlev, ncol, j, &mut sc.geom);
@@ -779,19 +872,23 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
                 nlev,
             );
 
-            write_col_from_f64(&sc.t_d, nlev, ncol, j, p_td);
-            write_col_from_f64(&sc.q_d, nlev, ncol, j, p_qd);
-            write_col_from_f64(&sc.mfd, nlev, ncol, j, p_mfd);
-            write_col_from_f64(&sc.mfd_s, nlev, ncol, j, p_mfds);
-            write_col_from_f64(&sc.mfd_q, nlev, ncol, j, p_mfdq);
-            write_col_from_f64(&sc.dmf_dp, nlev, ncol, j, p_dmfdp);
-            write_col_from_f64(&sc.dmf_de, nlev, ncol, j, p_dmfde);
-            write_col_from_f64(&sc.mfd_de_rate, nlev, ncol, j, p_mfdd_r);
-            write_col_from_f64(&sc.kine_d, nlev, ncol, j, p_kined);
-            // SAFETY: `prfl` has length `ncol` and `j in start..end` belongs exclusively to this tile.
-            unsafe { p_prfl.write(j, T::from_f64(prfl_out)) };
+            tile.t_d.write_col_f64(lj, &sc.t_d);
+            tile.q_d.write_col_f64(lj, &sc.q_d);
+            tile.mfd.write_col_f64(lj, &sc.mfd);
+            tile.mfd_s.write_col_f64(lj, &sc.mfd_s);
+            tile.mfd_q.write_col_f64(lj, &sc.mfd_q);
+            tile.dmf_dp.write_col_f64(lj, &sc.dmf_dp);
+            tile.dmf_de.write_col_f64(lj, &sc.dmf_de);
+            tile.mfd_de_rate.write_col_f64(lj, &sc.mfd_de_rate);
+            tile.kine_d.write_col_f64(lj, &sc.kine_d);
+            tile.prfl[lj] = T::from_f64(prfl_out);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -1247,27 +1344,110 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_tu = ColTilePtr::new(&mut out.t_u);
-    let p_qu = ColTilePtr::new(&mut out.q_u);
-    let p_lu = ColTilePtr::new(&mut out.l_u);
-    let p_wu2h = ColTilePtr::new(&mut out.wu2_h);
-    let p_suh = ColTilePtr::new(&mut out.s_uh);
-    let p_buoh = ColTilePtr::new(&mut out.buo_h);
-    let p_lglac = ColTilePtr::new(&mut out.l_glac);
-    let p_qprcv = ColTilePtr::new(&mut out.q_prcv);
-    let p_cape = ColTilePtr::new(&mut out.cape);
-    let p_klab = ColTilePtr::new(&mut out.klab);
-    let p_llgo = ColTilePtr::new(&mut out.llgo_on);
-    let p_ldcum = ColTilePtr::new(&mut out.ldcum);
-    let p_ldsc = ColTilePtr::new(&mut out.ldsc);
-    let p_kcbot = ColTilePtr::new(&mut out.kcbot);
-    let p_kbotsc = ColTilePtr::new(&mut out.kbotsc);
-    let p_kctop = ColTilePtr::new(&mut out.kctop);
-    let p_kstup = ColTilePtr::new(&mut out.kstup);
+    struct CupdraTile<'a, T> {
+        t_u: ColTileMut<'a, T>,
+        q_u: ColTileMut<'a, T>,
+        l_u: ColTileMut<'a, T>,
+        wu2_h: ColTileMut<'a, T>,
+        s_uh: ColTileMut<'a, T>,
+        buo_h: ColTileMut<'a, T>,
+        l_glac: ColTileMut<'a, T>,
+        q_prcv: ColTileMut<'a, T>,
+        cape: &'a mut [T],
+        klab: ColTileMut<'a, u8>,
+        llgo_on: &'a mut [bool],
+        ldcum: &'a mut [bool],
+        ldsc: &'a mut [bool],
+        kcbot: &'a mut [u32],
+        kbotsc: &'a mut [u32],
+        kctop: &'a mut [u32],
+        kstup: &'a mut [u32],
+    }
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_tu = split_col_tiles(&mut out.t_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qu = split_col_tiles(&mut out.q_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_lu = split_col_tiles(&mut out.l_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_wu2h = split_col_tiles(&mut out.wu2_h, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_suh = split_col_tiles(&mut out.s_uh, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_buoh = split_col_tiles(&mut out.buo_h, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_lglac = split_col_tiles(&mut out.l_glac, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qprcv = split_col_tiles(&mut out.q_prcv, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_cape = out.cape.chunks_mut(tile_cols);
+    let mut it_klab = split_col_tiles(&mut out.klab, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_llgo = out.llgo_on.chunks_mut(tile_cols);
+    let mut it_ldcum = out.ldcum.chunks_mut(tile_cols);
+    let mut it_ldsc = out.ldsc.chunks_mut(tile_cols);
+    let mut it_kcbot = out.kcbot.chunks_mut(tile_cols);
+    let mut it_kbotsc = out.kbotsc.chunks_mut(tile_cols);
+    let mut it_kctop = out.kctop.chunks_mut(tile_cols);
+    let mut it_kstup = out.kstup.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(t_u),
+        Some(q_u),
+        Some(l_u),
+        Some(wu2_h),
+        Some(s_uh),
+        Some(buo_h),
+        Some(l_glac),
+        Some(q_prcv),
+        Some(cape),
+        Some(klab),
+        Some(llgo_on),
+        Some(ldcum),
+        Some(ldsc),
+        Some(kcbot),
+        Some(kbotsc),
+        Some(kctop),
+        Some(kstup),
+    ) = (
+        it_tu.next(),
+        it_qu.next(),
+        it_lu.next(),
+        it_wu2h.next(),
+        it_suh.next(),
+        it_buoh.next(),
+        it_lglac.next(),
+        it_qprcv.next(),
+        it_cape.next(),
+        it_klab.next(),
+        it_llgo.next(),
+        it_ldcum.next(),
+        it_ldsc.next(),
+        it_kcbot.next(),
+        it_kbotsc.next(),
+        it_kctop.next(),
+        it_kstup.next(),
+    ) {
+        tiles.push(CupdraTile {
+            t_u,
+            q_u,
+            l_u,
+            wu2_h,
+            s_uh,
+            buo_h,
+            l_glac,
+            q_prcv,
+            cape,
+            klab,
+            llgo_on,
+            ldcum,
+            ldsc,
+            kcbot,
+            kbotsc,
+            kctop,
+            kstup,
+        });
+    }
+
+    let run_tile = |mut tile: CupdraTile<'_, T>| {
+        let j0 = tile.t_u.col_start();
+        let width = tile.t_u.width();
         let mut sc = CupdraScratch::new(nlev);
-        for j in start..end {
+        for lj in 0..width {
+            let j = j0 + lj;
             copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
             copy_col_to_f64(geom, nlev, ncol, j, &mut sc.geom);
             copy_col_to_f64(geom_h, nlev + 1, ncol, j, &mut sc.geom_h);
@@ -1323,33 +1503,30 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
                 init_state,
             );
 
-            write_col_from_f64(&sc.t_u, nlev, ncol, j, p_tu);
-            write_col_from_f64(&sc.q_u, nlev, ncol, j, p_qu);
-            write_col_from_f64(&sc.l_u, nlev, ncol, j, p_lu);
-            write_col_from_f64(&sc.wu2_h, nlev, ncol, j, p_wu2h);
-            write_col_from_f64(&sc.s_uh, nlev, ncol, j, p_suh);
-            write_col_from_f64(&sc.buo_h, nlev, ncol, j, p_buoh);
-            write_col_from_f64(&sc.l_glac, nlev, ncol, j, p_lglac);
-            write_col_from_f64(&sc.q_prcv, nlev, ncol, j, p_qprcv);
-            for k in 0..nlev {
-                // SAFETY: `klab` has length `nlev * ncol`; `k < nlev` and `j in start..end` is in
-                // a disjoint tile of `0..ncol`.
-                unsafe { p_klab.write(k * ncol + j, sc.klab[k]) };
-            }
-            // SAFETY: All eight 2D output arrays have length `ncol` and `j in start..end`
-            // belongs exclusively to this worker's disjoint tile of `0..ncol`.
-            unsafe {
-                p_cape.write(j, T::from_f64(cape_out));
-                p_llgo.write(j, st_out.llgo_on);
-                p_ldcum.write(j, st_out.ldcum);
-                p_ldsc.write(j, st_out.ldsc);
-                p_kcbot.write(j, st_out.kcbot);
-                p_kbotsc.write(j, st_out.kbotsc);
-                p_kctop.write(j, st_out.kctop);
-                p_kstup.write(j, st_out.kstup);
-            }
+            tile.t_u.write_col_f64(lj, &sc.t_u);
+            tile.q_u.write_col_f64(lj, &sc.q_u);
+            tile.l_u.write_col_f64(lj, &sc.l_u);
+            tile.wu2_h.write_col_f64(lj, &sc.wu2_h);
+            tile.s_uh.write_col_f64(lj, &sc.s_uh);
+            tile.buo_h.write_col_f64(lj, &sc.buo_h);
+            tile.l_glac.write_col_f64(lj, &sc.l_glac);
+            tile.q_prcv.write_col_f64(lj, &sc.q_prcv);
+            tile.klab.write_col(lj, &sc.klab);
+            tile.cape[lj] = T::from_f64(cape_out);
+            tile.llgo_on[lj] = st_out.llgo_on;
+            tile.ldcum[lj] = st_out.ldcum;
+            tile.ldsc[lj] = st_out.ldsc;
+            tile.kcbot[lj] = st_out.kcbot;
+            tile.kbotsc[lj] = st_out.kbotsc;
+            tile.kctop[lj] = st_out.kctop;
+            tile.kstup[lj] = st_out.kstup;
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
