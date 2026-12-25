@@ -36,13 +36,13 @@ use crate::moist_thermo::satur_qsat_with_moist_opt;
 /// Validated runtime constants for OpenIFS CY50R1 `COS_SZA` solar zenith angle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SolarZenithConstants {
-    /// Duration of the solar day [s] (`YOMCST::RDAY`, default `86400.0`).
+    /// Duration of the solar day \[s\] (`YOMCST::RDAY`, default `86400.0`).
     pub rday: f64,
     /// Minimum cosine of solar declination clamp (`1.0e-12`).
     pub min_cos_decl_eps: f64,
     /// Minimum cosine of latitude clamp (`1.0e-12`).
     pub min_cos_lat_eps: f64,
-    /// Minimum sunlit hour-angle span [rad] for radiation-timestep averaging (`1.0e-8`).
+    /// Minimum sunlit hour-angle span \[rad\] for radiation-timestep averaging (`1.0e-8`).
     pub min_hour_angle_span_rad: f64,
 }
 
@@ -99,9 +99,9 @@ pub enum LiquidEffectiveRadiusScheme {
 /// Validated runtime constants for OpenIFS CY50R1 `LIQUID_EFFECTIVE_RADIUS`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiquidEffectiveRadiusConstants {
-    /// Minimum liquid effective radius [um] (`PP_MIN_RE_UM`, default `4.0`).
+    /// Minimum liquid effective radius \[um\] (`PP_MIN_RE_UM`, default `4.0`).
     pub min_re_um: f64,
-    /// Maximum liquid effective radius [um] (`PP_MAX_RE_UM`, default `30.0`).
+    /// Maximum liquid effective radius \[um\] (`PP_MAX_RE_UM`, default `30.0`).
     pub max_re_um: f64,
     /// Minimum cloud fraction considered cloudy (`0.001`).
     pub min_cloud_frac: f64,
@@ -121,15 +121,15 @@ pub struct LiquidEffectiveRadiusConstants {
     pub replog: f64,
     /// Minimum in-cloud LWC threshold [g m-3] (`YOERDU::REPSCW`, `1.0e-12`).
     pub repscw: f64,
-    /// `IRADLP = 0` base effective radius [um] (`10.0`).
+    /// `IRADLP = 0` base effective radius \[um\] (`10.0`).
     pub era15_base_re_um: f64,
-    /// `IRADLP = 0` reference pressure [Pa] (`100000.0`).
+    /// `IRADLP = 0` reference pressure \[Pa\] (`100000.0`).
     pub era15_ref_pressure_pa: f64,
     /// `IRADLP = 0` pressure slope [um Pa-1] (`3.5`).
     pub era15_pressure_slope: f64,
-    /// `IRADLP = 1` sea effective radius [um] (`13.0`).
+    /// `IRADLP = 1` sea effective radius \[um\] (`13.0`).
     pub sea_fixed_re_um: f64,
-    /// `IRADLP = 1` land effective radius [um] (`10.0`).
+    /// `IRADLP = 1` land effective radius \[um\] (`10.0`).
     pub land_fixed_re_um: f64,
     /// Optional SPP lognormal mean shift `PN1%MU(1)` (`0.0`).
     pub spp_mu: f64,
@@ -240,29 +240,29 @@ pub enum IceEffectiveRadiusScheme {
 /// Validated runtime constants for OpenIFS CY50R1 `ICE_EFFECTIVE_RADIUS`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IceEffectiveRadiusConstants {
-    /// `NRADIP = 0` fixed effective radius [um] (`40.0`).
+    /// `NRADIP = 0` fixed effective radius \[um\] (`40.0`).
     pub fixed_re_um: f64,
-    /// `NRADIP = 1` lower clamp [um] (`40.0`).
+    /// `NRADIP = 1` lower clamp \[um\] (`40.0`).
     pub liou_ou_min_um: f64,
-    /// `NRADIP = 1` upper clamp [um] (`130.0`).
+    /// `NRADIP = 1` upper clamp \[um\] (`130.0`).
     pub liou_ou_max_um: f64,
-    /// `NRADIP = 2` lower clamp [um] (`30.0`).
+    /// `NRADIP = 2` lower clamp \[um\] (`30.0`).
     pub jakob_klein_min_um: f64,
-    /// `NRADIP = 2` upper clamp [um] (`60.0`).
+    /// `NRADIP = 2` upper clamp \[um\] (`60.0`).
     pub jakob_klein_max_um: f64,
-    /// Upper Celsius temperature cap in `NRADIP = 1, 2` [degC] (`-0.1`).
+    /// Upper Celsius temperature cap in `NRADIP = 1, 2` \[degC\] (`-0.1`).
     pub max_temp_c: f64,
     /// Random-parameter ice effective radius multiplier (`YDERAD::RFACDICE`, `1.0`).
     pub rfacdice: f64,
-    /// Default clear/thin-cloud effective diameter [um] (`80.0`, scaled by `rre2de`).
+    /// Default clear/thin-cloud effective diameter \[um\] (`80.0`, scaled by `rre2de`).
     pub default_diameter_um: f64,
     /// Effective diameter to effective radius conversion factor (`YDERAD::RRE2DE`, `0.64952`).
     pub rre2de: f64,
-    /// Reference minimum ice effective diameter [um] (`YDERAD::RMINICE`, CY50R1 `30.0`).
+    /// Reference minimum ice effective diameter \[um\] (`YDERAD::RMINICE`, CY50R1 `30.0`).
     pub rminice: f64,
-    /// Polar minimum ice effective diameter [um] when latitude-varying (`20.0`).
+    /// Polar minimum ice effective diameter \[um\] when latitude-varying (`20.0`).
     pub min_polar_diameter_um: f64,
-    /// Upper ice effective diameter clamp in `NRADIP = 3` [um] (`155.0`).
+    /// Upper ice effective diameter clamp in `NRADIP = 3` \[um\] (`155.0`).
     pub max_diameter_um: f64,
     /// Minimum cloud fraction threshold for cloudy `NRADIP = 3` evaluation (`0.001`).
     pub min_cloud_frac: f64,
@@ -373,9 +373,9 @@ pub struct CdncActivationConstants {
     pub rho_ice: f64,
     /// Liquid cloud water density [kg m-3] (`1000.0`).
     pub rho_liq: f64,
-    /// Ice-to-snow autoconversion critical radius [m] (`60.0e-6`).
+    /// Ice-to-snow autoconversion critical radius \[m\] (`60.0e-6`).
     pub rice_crit: f64,
-    /// Cloud-to-rain autoconversion critical radius [m] (`9.3e-6`).
+    /// Cloud-to-rain autoconversion critical radius \[m\] (`9.3e-6`).
     pub rliq_crit: f64,
     /// Vertical velocity proxy governing critical IN concentration [m s-1] (`0.1`).
     pub wtot: f64,
@@ -399,7 +399,7 @@ pub struct CdncActivationConstants {
     pub ccn_min_clim_cm3: f64,
     /// Minimum cloud fraction threshold for `ZCLD` in prognostic `AER_CLD` (`0.001`).
     pub min_cloud_frac_prog: f64,
-    /// Homogeneous ice nucleation upper temperature threshold [K] (`238.0`).
+    /// Homogeneous ice nucleation upper temperature threshold \[K\] (`238.0`).
     pub t_homo_k: f64,
     /// Annual column mean sulfate mass concentration [ug m-3] (`1.02`).
     pub maermn_su: f64,
@@ -411,7 +411,7 @@ pub struct CdncActivationConstants {
     pub maermn_bc: f64,
     /// Annual column mean organic matter mass concentration [ug m-3] (`0.0305`).
     pub maermn_om: f64,
-    /// Optical wavelength [nm] for `AER_CLCLD` AOD-to-mass lookup (`532.0` for `IWAVL=8` or `550.0`).
+    /// Optical wavelength \[nm\] for `AER_CLCLD` AOD-to-mass lookup (`532.0` for `IWAVL=8` or `550.0`).
     pub optical_wavelength_nm: f64,
 }
 
@@ -906,7 +906,7 @@ fn liquid_effective_radius_row_f64(
     }
 }
 
-/// Diagnose liquid cloud effective radius [um] following OpenIFS CY50R1 `liquid_effective_radius.F90`.
+/// Diagnose liquid cloud effective radius \[um\] following OpenIFS CY50R1 `liquid_effective_radius.F90`.
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
     pressure: &[T],
@@ -1041,7 +1041,7 @@ pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
     Ok(out)
 }
 
-/// Diagnose liquid cloud effective radius [um] with default CY50R1 constants.
+/// Diagnose liquid cloud effective radius \[um\] with default CY50R1 constants.
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_liquid_effective_radius_batch<T: FullposFloat>(
     pressure: &[T],
@@ -1180,7 +1180,7 @@ fn ice_effective_radius_row_f64(
     }
 }
 
-/// Diagnose ice cloud effective radius [um] following OpenIFS CY50R1 `ice_effective_radius.F90`.
+/// Diagnose ice cloud effective radius \[um\] following OpenIFS CY50R1 `ice_effective_radius.F90`.
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
     pressure: &[T],
@@ -1298,7 +1298,7 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
     Ok(out)
 }
 
-/// Diagnose ice cloud effective radius [um] using default CY50R1 constants.
+/// Diagnose ice cloud effective radius \[um\] using default CY50R1 constants.
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_ice_effective_radius_batch<T: FullposFloat>(
     pressure: &[T],

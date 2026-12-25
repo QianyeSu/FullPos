@@ -62,7 +62,7 @@ pub struct CubedSphereSpec {
     pub n: usize,
     /// Gnomonic spacing layout (`Equiangular` or `Equidistant`).
     pub layout: CubedSphereLayout,
-    /// Earth radius [m] used for `cell_areas_m2` (default `RA = 6_371_229.0 m`).
+    /// Earth radius \[m\] used for `cell_areas_m2` (default `RA = 6_371_229.0 m`).
     pub earth_radius: f64,
 }
 
@@ -72,23 +72,23 @@ pub struct CubedSphereGeometry {
     pub n: usize,
     pub layout: CubedSphereLayout,
     pub earth_radius: f64,
-    /// Center latitudes [deg] in `[-90, 90]`, row-major `(6, n, n)`.
+    /// Center latitudes \[deg\] in `[-90, 90]`, row-major `(6, n, n)`.
     pub lats_deg: Vec<f64>,
-    /// Center longitudes [deg] in `[0, 360)`, row-major `(6, n, n)`.
+    /// Center longitudes \[deg\] in `[0, 360)`, row-major `(6, n, n)`.
     pub lons_deg: Vec<f64>,
-    /// Center latitudes [rad] in `[-pi/2, pi/2]`, row-major `(6, n, n)`.
+    /// Center latitudes \[rad\] in `[-pi/2, pi/2]`, row-major `(6, n, n)`.
     pub lats_rad: Vec<f64>,
-    /// Center longitudes [rad] in `[0, 2*pi)`, row-major `(6, n, n)`.
+    /// Center longitudes \[rad\] in `[0, 2*pi)`, row-major `(6, n, n)`.
     pub lons_rad: Vec<f64>,
-    /// Corner latitudes [deg] in `[-90, 90]`, row-major `(6, n + 1, n + 1)`.
+    /// Corner latitudes \[deg\] in `[-90, 90]`, row-major `(6, n + 1, n + 1)`.
     pub corner_lats_deg: Vec<f64>,
-    /// Corner longitudes [deg] in `[0, 360)`, row-major `(6, n + 1, n + 1)`.
+    /// Corner longitudes \[deg\] in `[0, 360)`, row-major `(6, n + 1, n + 1)`.
     pub corner_lons_deg: Vec<f64>,
-    /// Corner latitudes [rad] in `[-pi/2, pi/2]`, row-major `(6, n + 1, n + 1)`.
+    /// Corner latitudes \[rad\] in `[-pi/2, pi/2]`, row-major `(6, n + 1, n + 1)`.
     pub corner_lats_rad: Vec<f64>,
-    /// Corner longitudes [rad] in `[0, 2*pi)`, row-major `(6, n + 1, n + 1)`.
+    /// Corner longitudes \[rad\] in `[0, 2*pi)`, row-major `(6, n + 1, n + 1)`.
     pub corner_lons_rad: Vec<f64>,
-    /// Exact spherical cell solid angles [steradians], row-major `(6, n, n)`, sum = `4*pi`.
+    /// Exact spherical cell solid angles \[steradians\], row-major `(6, n, n)`, sum = `4*pi`.
     pub cell_areas_sr: Vec<f64>,
     /// Exact spherical cell areas [m^2], row-major `(6, n, n)`, sum = `4*pi*R^2`.
     pub cell_areas_m2: Vec<f64>,
@@ -183,7 +183,7 @@ fn panel_xy_to_xyz(panel: usize, x: f64, y: f64) -> [f64; 3] {
     ])
 }
 
-/// Exact analytical solid angle [steradians] of gnomonic rectangle `[x0, x1] x [y0, y1]`.
+/// Exact analytical solid angle \[steradians\] of gnomonic rectangle `[x0, x1] x [y0, y1]`.
 #[inline]
 fn gnomonic_rect_area_sr(x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
     #[inline]
@@ -379,7 +379,7 @@ impl CubedSphereSpec {
         })
     }
 
-    /// Compute only exact spherical cell solid angles [steradians] of length `6 * n * n`.
+    /// Compute only exact spherical cell solid angles \[steradians\] of length `6 * n * n`.
     pub fn cell_areas_sr(&self) -> Vec<f64> {
         let n = self.n;
         let panel_cells = n * n;

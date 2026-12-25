@@ -184,6 +184,10 @@ impl<'a> FloatSliceIn<'a> {
 }
 
 /// Worker-reused `f64` column buffer (`[f64; 256]` stack for `<= 256` levels, `Empty` when unused).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "inline 256-level stack buffer avoids per-worker heap allocation on standard <=256-level grids"
+)]
 enum ColBuf {
     Empty,
     Stack([f64; 256]),
@@ -423,8 +427,8 @@ pub use fullpos_core::thermo::{
 // 1. `SEAPRE` (`pp_obs/seapre.F90`) — Search Pressure Level in Standard Profile
 // ===========================================================================
 
-/// Search corresponding 1-based model level index `KPARA` for target pressure `para` [Pa]
-/// in a monotonic standard-atmosphere pressure profile `pstpre` [Pa] (`seapre.F90`).
+/// Search corresponding 1-based model level index `KPARA` for target pressure `para` \[Pa\]
+/// in a monotonic standard-atmosphere pressure profile `pstpre` \[Pa\] (`seapre.F90`).
 ///
 /// Exact verbatim port of `pp_obs/seapre.F90:72-75`:
 /// ```fortran
@@ -991,9 +995,9 @@ fn troplev_wmo_col_with_tc(
 pub struct TropopauseResult<T: FullposFloat> {
     /// 1-based model level index (`KLTROP`, or nearest level for WMO continuous mode) `(ncol,)`.
     pub level_index: Vec<i32>,
-    /// Tropopause pressure [Pa] `(ncol,)`.
+    /// Tropopause pressure \[Pa\] `(ncol,)`.
     pub pressure: Vec<T>,
-    /// Tropopause temperature [K] `(ncol,)`.
+    /// Tropopause temperature \[K\] `(ncol,)`.
     pub temperature: Vec<T>,
     /// Optional tropopause geopotential [m2 s-2] `(ncol,)` when orography is provided.
     pub geopotential: Option<Vec<T>>,
@@ -2728,7 +2732,7 @@ fn ppthpw_point_with_consts(
 /// Single-point authentic OpenIFS CY49R1 `PPTHPW` (`pp_obs/ppthpw.F90:201-435`).
 ///
 /// Computes the moist irreversible pseudo-adiabatic wet-bulb potential temperature
-/// $\theta'_w$ [K] at `(p, t, qv, ql, qi)` using Geleyn/Marquet's 3-stage Newton-Raphson solver.
+/// $\theta'_w$ \[K\] at `(p, t, qv, ql, qi)` using Geleyn/Marquet's 3-stage Newton-Raphson solver.
 #[inline]
 pub fn ppthpw_point(p: f64, t: f64, qv: f64, ql: f64, qi: f64, lneige: bool, nbiter: usize) -> f64 {
     let thermo = default_custom_thermo();
@@ -3060,7 +3064,7 @@ pub struct CapeConfig {
     pub ldmul: bool,
     /// Entrainment rate `PENTRA` [m-1] (`0.0` = undiluted parcel ascent, `yomfpc.F90:334`).
     pub pentra: f64,
-    /// Mixed-layer depth `PMLDEP` [Pa] for `KCAPETYPE = 6` (default `5000.0 Pa` = 50 hPa).
+    /// Mixed-layer depth `PMLDEP` \[Pa\] for `KCAPETYPE = 6` (default `5000.0 Pa` = 50 hPa).
     pub pmldep: f64,
     /// Number of Newton-Raphson iterations `NCAPEITER` (default `5`).
     pub ncapeiter: usize,
@@ -3115,13 +3119,13 @@ pub struct CapeCinResult<T: FullposFloat> {
     pub lfc_level: Vec<i32>,
     /// 1-based EL / LNB level index (`-1` if not found) `(ncol,)`.
     pub el_level: Vec<i32>,
-    /// LCL pressure [Pa] (`NaN` if `lcl_level == -1`) `(ncol,)`.
+    /// LCL pressure \[Pa\] (`NaN` if `lcl_level == -1`) `(ncol,)`.
     pub lcl_pressure: Vec<T>,
-    /// LFC pressure [Pa] (`NaN` if `lfc_level == -1`) `(ncol,)`.
+    /// LFC pressure \[Pa\] (`NaN` if `lfc_level == -1`) `(ncol,)`.
     pub lfc_pressure: Vec<T>,
-    /// EL / LNB pressure [Pa] (`NaN` if `el_level == -1`) `(ncol,)`.
+    /// EL / LNB pressure \[Pa\] (`NaN` if `el_level == -1`) `(ncol,)`.
     pub el_pressure: Vec<T>,
-    /// Screen-level convective temperature `TCVS` [K] (`0.0` if CLS inputs not given / not reached) `(ncol,)`.
+    /// Screen-level convective temperature `TCVS` \[K\] (`0.0` if CLS inputs not given / not reached) `(ncol,)`.
     pub tcvs: Vec<T>,
     /// Lowest-layer mixed-layer CAPE `MLCAPE` [J kg-1] (populated when `cape_type == 6`) `(ncol,)`.
     pub mlcape: Vec<T>,
@@ -7422,7 +7426,7 @@ fn cap_saturation_humidity_tile(
 }
 
 /// Cap specific humidity `q` `(ncol, nlev)` to `[0, q_sat(T, P)]` via OpenIFS CY49R1 `FPSATURCAP`
-/// (`fpsaturcap.F90`) on explicit 1D (`nlev`) or 2D (`ncol * nlev`) pressures [Pa].
+/// (`fpsaturcap.F90`) on explicit 1D (`nlev`) or 2D (`ncol * nlev`) pressures \[Pa\].
 ///
 /// Runs in cache-resident 256-column tiles with Rayon parallelism and native `f32`/`f64` support.
 #[allow(clippy::too_many_arguments)]
@@ -7847,7 +7851,7 @@ fn gpept_tile(
 }
 
 /// Batched OpenIFS CY49R1 `GPEPT` (`gpept.F90`): saturated equivalent potential temperature
-/// `theta_e` [K] `(ncol, nlev)` on explicit 1D (`nlev`) or 2D (`ncol * nlev`) pressures [Pa].
+/// `theta_e` \[K\] `(ncol, nlev)` on explicit 1D (`nlev`) or 2D (`ncol * nlev`) pressures \[Pa\].
 ///
 /// - When `theta` is `Some`, multiplies the supplied potential temperature (dry or moist) verbatim.
 /// - When `theta` is `None`, computes dry `theta = T * (RATM / P)^RKAPPA` on the fly (precomputing
@@ -8257,7 +8261,7 @@ fn gpiet_tile(
 }
 
 /// Batched OpenIFS CY49R1 `GPIET` (`gpiet.F90`): isobaric equivalent potential temperature
-/// `theta_e` [K] `(ncol, nlev)` on explicit 1D (`nlev`) or 2D (`ncol * nlev`) pressures [Pa].
+/// `theta_e` \[K\] `(ncol, nlev)` on explicit 1D (`nlev`) or 2D (`ncol * nlev`) pressures \[Pa\].
 #[allow(clippy::too_many_arguments)]
 pub fn gpiet<T: FullposFloat>(
     temperature: &[T],

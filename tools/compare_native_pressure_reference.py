@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -131,11 +132,12 @@ def main() -> None:
         surface_pressure=surface,
     )
 
+    var_summaries: dict[str, dict[str, Any]] = {}
     summary: dict[str, object] = {
         "backend": "FULLPOS",
         "levels_hpa": levels_hpa.tolist(),
         "chunks": chunks,
-        "variables": {},
+        "variables": var_summaries,
     }
 
     for short_name in variables:
@@ -144,7 +146,7 @@ def main() -> None:
         metrics = pressure_metric_summary(truth, candidate, level_dim="isobaricInhPa")
         overall = metrics["overall"]
         per_level = metrics["per_level"]
-        summary["variables"][short_name] = {
+        var_summaries[short_name] = {
             "overall": overall,
             "per_level": per_level,
         }
@@ -176,7 +178,7 @@ def main() -> None:
         print(f"output_netcdf={args.output_netcdf}")
 
     failures: list[str] = []
-    for name, result in summary["variables"].items():
+    for name, result in var_summaries.items():
         overall = result["overall"]
         if args.max_rmse is not None and overall["rmse"] > args.max_rmse:
             failures.append(f"{name} rmse {overall['rmse']:.6g} > {args.max_rmse:.6g}")

@@ -117,7 +117,7 @@ fn cuadjtqs_updraft_point(p: f64, t: f64, q: f64, tc: CustomThermo) -> (f64, f64
 pub struct ConvectiveLfsBatch<T> {
     /// Updated precipitation flux rate `PRFL` [kg m-2 s-1], shape `(ncol,)`.
     pub prfl: Vec<T>,
-    /// Downdraft temperature at LFS `PTD` [K], shape `(nlev, ncol)`.
+    /// Downdraft temperature at LFS `PTD` \[K\], shape `(nlev, ncol)`.
     pub t_d: Vec<T>,
     /// Downdraft specific humidity at LFS `PQD` [kg kg-1], shape `(nlev, ncol)`.
     pub q_d: Vec<T>,
@@ -458,7 +458,7 @@ pub fn diagnose_convective_lfs_batch<T: FullposFloat>(
 pub struct ConvectiveDowndraftBatch<T> {
     /// Updated precipitation flux rate `PRFL` [kg m-2 s-1], shape `(ncol,)`.
     pub prfl: Vec<T>,
-    /// Downdraft temperature `PTD` [K], shape `(nlev, ncol)`.
+    /// Downdraft temperature `PTD` \[K\], shape `(nlev, ncol)`.
     pub t_d: Vec<T>,
     /// Downdraft specific humidity `PQD` [kg kg-1], shape `(nlev, ncol)`.
     pub q_d: Vec<T>,
@@ -832,7 +832,7 @@ pub fn diagnose_convective_downdraft_batch<T: FullposFloat>(
 /// Batch output for OpenIFS CY50R1 `CUPDRA` simplified convective updraft plume diagnostics.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SimplifiedUpdraftBatch<T> {
-    /// Updraft temperature `PTU` [K], shape `(nlev, ncol)`.
+    /// Updraft temperature `PTU` \[K\], shape `(nlev, ncol)`.
     pub t_u: Vec<T>,
     /// Updraft specific humidity `PQU` [kg kg-1], shape `(nlev, ncol)`.
     pub q_u: Vec<T>,

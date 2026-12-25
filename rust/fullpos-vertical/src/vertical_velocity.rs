@@ -1,5 +1,5 @@
 //! Pure-Rust continuity vertical velocity (`vertical_velocity`) and zero-3D
-//! [`StreamingVerticalVelocityState`] built directly atop [`crate::column_cumsum`].
+//! [`StreamingVerticalVelocityState`] built directly atop [`mod@crate::column_cumsum`].
 //!
 //! Computes kinematic/continuity vertical motion (`omega`, `w`, `sigma_dot`) without
 //! modifying or colliding with legacy OpenIFS `PPVVEL` [`crate::diagnostics::convert_vertical_velocity`]:
@@ -31,7 +31,7 @@ use crate::stream_state::{
     NdColStatus, NdPressureScratch, RowBuf, StreamingAccumulator, StreamingMemoryEstimate,
 };
 
-/// Physical output quantity for continuity [`vertical_velocity`].
+/// Physical output quantity for continuity [`vertical_velocity_strided`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerticalVelocityOutput {
     /// Pressure vertical velocity `omega = dp/dt` [Pa s-1].
@@ -43,7 +43,7 @@ pub enum VerticalVelocityOutput {
     SigmaDot,
 }
 
-/// Configuration for continuity [`vertical_velocity`].
+/// Configuration for continuity [`vertical_velocity_strided`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerticalVelocityConfig {
     /// Output vertical motion quantity (`Omega`, `W`, or `SigmaDot`).

@@ -203,13 +203,13 @@ pub struct SurfaceLayerConstants {
     pub louis_c: f64,
     /// Louis (1979) / Geleyn (1988) `ACHMT` stability constant `d` (`5.0`).
     pub louis_d: f64,
-    /// Sea-ice fractional roughness Gaussian amplitude `AZ0ICE` [m] (`fcz0.h::PZ0ICE`, `6.05e-3`).
+    /// Sea-ice fractional roughness Gaussian amplitude `AZ0ICE` \[m\] (`fcz0.h::PZ0ICE`, `6.05e-3`).
     pub az0ice: f64,
-    /// Sea-ice fractional roughness Gaussian exponent `BZ0ICE` [1] (`fcz0.h::PZ0ICE`, `17.0`).
+    /// Sea-ice fractional roughness Gaussian exponent `BZ0ICE` \[1\] (`fcz0.h::PZ0ICE`, `17.0`).
     pub bz0ice: f64,
-    /// Open-water lead roughness weight `CZ0ICE` [m] (`fcz0.h::PZ0ICE`, `0.93e-3`).
+    /// Open-water lead roughness weight `CZ0ICE` \[m\] (`fcz0.h::PZ0ICE`, `0.93e-3`).
     pub cz0ice: f64,
-    /// Cool-skin reference freezing temperature `ZT0` [K] (`273.16_f32 as f64`).
+    /// Cool-skin reference freezing temperature `ZT0` \[K\] (`273.16_f32 as f64`).
     pub ocean_t0_k: f64,
     /// Seawater kinematic viscosity polynomial constant term `ZNUW_C0` [m2 s-1] (`1.7588e-6_f32 as f64`).
     pub ocean_nuw_c0: f64,
@@ -223,9 +223,9 @@ pub struct SurfaceLayerConstants {
     pub ocean_alpha_min: f64,
     /// Seawater thermal expansion coefficient prefactor [K-1] (`2.1e-5`).
     pub ocean_alpha_coeff: f64,
-    /// Seawater thermal expansion power-law exponent [1] (`0.79`).
+    /// Seawater thermal expansion power-law exponent \[1\] (`0.79`).
     pub ocean_alpha_exp: f64,
-    /// Seawater thermal expansion temperature offset above `ZT0` [K] (`3.2`).
+    /// Seawater thermal expansion temperature offset above `ZT0` \[K\] (`3.2`).
     pub ocean_alpha_offset_k: f64,
 }
 
@@ -656,21 +656,21 @@ pub struct MoninObukhovState {
     pub u_star: f64,
     /// Convective velocity scale `w_*` [m s-1].
     pub w_star: f64,
-    /// Obukhov length `L` [m].
+    /// Obukhov length `L` \[m\].
     pub obukhov_length: f64,
-    /// Momentum drag coefficient `C_D` [1].
+    /// Momentum drag coefficient `C_D` \[1\].
     pub cd: f64,
-    /// Heat exchange coefficient `C_H` [1].
+    /// Heat exchange coefficient `C_H` \[1\].
     pub ch: f64,
-    /// Moisture exchange coefficient `C_Q` [1].
+    /// Moisture exchange coefficient `C_Q` \[1\].
     pub cq: f64,
-    /// Integrated momentum stability function `\Psi_m` [1].
+    /// Integrated momentum stability function `\Psi_m` \[1\].
     pub psi_m: f64,
-    /// Integrated heat/moisture stability function `\Psi_h` [1].
+    /// Integrated heat/moisture stability function `\Psi_h` \[1\].
     pub psi_h: f64,
-    /// Momentum roughness length `z_{0m}` [m].
+    /// Momentum roughness length `z_{0m}` \[m\].
     pub z0m: f64,
-    /// Thermal roughness length `z_{0h}` [m].
+    /// Thermal roughness length `z_{0h}` \[m\].
     pub z0h: f64,
 }
 
@@ -1025,7 +1025,7 @@ fn sea_roughness_with_g<S: SurfaceConstSource>(
     }
 }
 
-/// Compute open-ocean roughness lengths `(z0m, z0h, z0q)` [m] following CY49R1 `VUPDZ0` (`JTILE=1`)
+/// Compute open-ocean roughness lengths `(z0m, z0h, z0q)` \[m\] following CY49R1 `VUPDZ0` (`JTILE=1`)
 /// and `fcz0.h`, with optional [`SurfaceLayerConstants`] overrides.
 #[inline]
 pub fn sea_roughness_point_with_surface_constants(
@@ -1041,7 +1041,7 @@ pub fn sea_roughness_point_with_surface_constants(
     })
 }
 
-/// Compute open-ocean roughness lengths `(z0m, z0h, z0q)` [m] following CY49R1 `VUPDZ0` (`JTILE=1`)
+/// Compute open-ocean roughness lengths `(z0m, z0h, z0q)` \[m\] following CY49R1 `VUPDZ0` (`JTILE=1`)
 /// and `fcz0.h`.
 #[inline]
 pub fn sea_roughness_point(
@@ -1100,7 +1100,7 @@ impl<T: FullposFloat> SurfaceTileKernel for SeaRoughnessKernel<'_, T> {
     }
 }
 
-/// Batch open-ocean roughness lengths `(z0m, z0h, z0q)` [m] using cache-resident Rayon tiles,
+/// Batch open-ocean roughness lengths `(z0m, z0h, z0q)` \[m\] using cache-resident Rayon tiles,
 /// with optional [`SurfaceLayerConstants`] overrides.
 pub fn sea_roughness_batch_with_surface_constants<T: FullposFloat>(
     u_star: &[T],
@@ -1137,7 +1137,7 @@ pub fn sea_roughness_batch_with_surface_constants<T: FullposFloat>(
     Ok((z0m, z0h, z0q))
 }
 
-/// Batch open-ocean roughness lengths `(z0m, z0h, z0q)` [m] using cache-resident Rayon tiles.
+/// Batch open-ocean roughness lengths `(z0m, z0h, z0q)` \[m\] using cache-resident Rayon tiles.
 pub fn sea_roughness_batch<T: FullposFloat>(
     u_star: &[T],
     charnock: f64,
@@ -1155,7 +1155,7 @@ pub fn sea_roughness_batch<T: FullposFloat>(
     )
 }
 
-/// Compute sea-ice aerodynamic roughness length `z0m` [m] (`fcz0.h::PZ0ICE`)
+/// Compute sea-ice aerodynamic roughness length `z0m` \[m\] (`fcz0.h::PZ0ICE`)
 /// with optional [`SurfaceLayerConstants`] overrides.
 #[inline]
 pub fn sea_ice_roughness_point_with_constants(
@@ -1176,7 +1176,7 @@ pub fn sea_ice_roughness_point_with_constants(
     ))
 }
 
-/// Compute sea-ice aerodynamic roughness length `z0m` [m] (`fcz0.h::PZ0ICE`).
+/// Compute sea-ice aerodynamic roughness length `z0m` \[m\] (`fcz0.h::PZ0ICE`).
 #[inline]
 pub fn sea_ice_roughness_point(sea_ice_frac: f64, z0_min: f64) -> f64 {
     let dx = sea_ice_frac - 0.5;
@@ -1228,17 +1228,17 @@ pub struct MoninObukhovFluxResult {
     pub w_star: f64,
     /// Surface buoyancy flux `B` [m2 s-3].
     pub buoyancy_flux: f64,
-    /// Obukhov length `L` [m].
+    /// Obukhov length `L` \[m\].
     pub obukhov_length: f64,
-    /// Dimensionless stability parameter `z_m / L` [1].
+    /// Dimensionless stability parameter `z_m / L` \[1\].
     pub zeta: f64,
     /// Surface air density `\rho` [kg m-3].
     pub rho: f64,
-    /// Momentum roughness length `z_{0m}` [m].
+    /// Momentum roughness length `z_{0m}` \[m\].
     pub z0m: f64,
-    /// Heat roughness length `z_{0h}` [m].
+    /// Heat roughness length `z_{0h}` \[m\].
     pub z0h: f64,
-    /// Moisture roughness length `z_{0q}` [m].
+    /// Moisture roughness length `z_{0q}` \[m\].
     pub z0q: f64,
 }
 
@@ -1251,17 +1251,17 @@ pub struct MoninObukhovFluxBatch<T> {
     pub w_star: Vec<T>,
     /// Surface buoyancy flux `B` [m2 s-3].
     pub buoyancy_flux: Vec<T>,
-    /// Obukhov length `L` [m].
+    /// Obukhov length `L` \[m\].
     pub obukhov_length: Vec<T>,
-    /// Dimensionless stability parameter `z_m / L` [1].
+    /// Dimensionless stability parameter `z_m / L` \[1\].
     pub zeta: Vec<T>,
     /// Surface air density `\rho` [kg m-3].
     pub rho: Vec<T>,
-    /// Momentum roughness length `z_{0m}` [m].
+    /// Momentum roughness length `z_{0m}` \[m\].
     pub z0m: Vec<T>,
-    /// Heat roughness length `z_{0h}` [m].
+    /// Heat roughness length `z_{0h}` \[m\].
     pub z0h: Vec<T>,
-    /// Moisture roughness length `z_{0q}` [m].
+    /// Moisture roughness length `z_{0q}` \[m\].
     pub z0q: Vec<T>,
 }
 
@@ -1578,15 +1578,15 @@ pub struct MoninObukhovProfileResult {
     pub u_star: f64,
     /// Convective velocity scale `w_*` [m s-1].
     pub w_star: f64,
-    /// Obukhov length `L` [m].
+    /// Obukhov length `L` \[m\].
     pub obukhov_length: f64,
-    /// Dimensionless stability parameter `z_{nlev} / L` [1].
+    /// Dimensionless stability parameter `z_{nlev} / L` \[1\].
     pub zeta: f64,
-    /// Momentum drag coefficient `C_D` [1].
+    /// Momentum drag coefficient `C_D` \[1\].
     pub cd: f64,
-    /// Heat exchange coefficient `C_H` [1].
+    /// Heat exchange coefficient `C_H` \[1\].
     pub ch: f64,
-    /// Moisture exchange coefficient `C_Q` [1].
+    /// Moisture exchange coefficient `C_Q` \[1\].
     pub cq: f64,
     /// Scaled momentum transfer coefficient `\rho C_D U` [kg m-2 s-1].
     pub cfm: f64,
@@ -1598,9 +1598,9 @@ pub struct MoninObukhovProfileResult {
     pub kh: f64,
     /// Kinematic tracer transfer coefficient `C_C U` [m s-1].
     pub kc: f64,
-    /// Integrated momentum stability function `\Psi_m` at effective height [1].
+    /// Integrated momentum stability function `\Psi_m` at effective height \[1\].
     pub psi_m: f64,
-    /// Integrated heat stability function `\Psi_h` at effective height [1].
+    /// Integrated heat stability function `\Psi_h` at effective height \[1\].
     pub psi_h: f64,
 }
 
@@ -1611,15 +1611,15 @@ pub struct MoninObukhovProfileBatch<T> {
     pub u_star: Vec<T>,
     /// Convective velocity scale `w_*` [m s-1].
     pub w_star: Vec<T>,
-    /// Obukhov length `L` [m].
+    /// Obukhov length `L` \[m\].
     pub obukhov_length: Vec<T>,
-    /// Dimensionless stability parameter `z_{nlev} / L` [1].
+    /// Dimensionless stability parameter `z_{nlev} / L` \[1\].
     pub zeta: Vec<T>,
-    /// Momentum drag coefficient `C_D` [1].
+    /// Momentum drag coefficient `C_D` \[1\].
     pub cd: Vec<T>,
-    /// Heat exchange coefficient `C_H` [1].
+    /// Heat exchange coefficient `C_H` \[1\].
     pub ch: Vec<T>,
-    /// Moisture exchange coefficient `C_Q` [1].
+    /// Moisture exchange coefficient `C_Q` \[1\].
     pub cq: Vec<T>,
     /// Scaled momentum transfer coefficient `\rho C_D U` [kg m-2 s-1].
     pub cfm: Vec<T>,
@@ -1631,9 +1631,9 @@ pub struct MoninObukhovProfileBatch<T> {
     pub kh: Vec<T>,
     /// Kinematic tracer transfer coefficient `C_C U` [m s-1].
     pub kc: Vec<T>,
-    /// Integrated momentum stability function `\Psi_m` at effective height [1].
+    /// Integrated momentum stability function `\Psi_m` at effective height \[1\].
     pub psi_m: Vec<T>,
-    /// Integrated heat stability function `\Psi_h` at effective height [1].
+    /// Integrated heat stability function `\Psi_h` at effective height \[1\].
     pub psi_h: Vec<T>,
 }
 
@@ -2118,9 +2118,9 @@ pub struct ScreenLevelState {
     pub v10n: f64,
     /// Friction velocity `u_*` [m s-1].
     pub u_star: f64,
-    /// 2 m air temperature `T_{2m}` [K].
+    /// 2 m air temperature `T_{2m}` \[K\].
     pub t2m: f64,
-    /// 2 m dew-point temperature `T_{d2m}` [K].
+    /// 2 m dew-point temperature `T_{d2m}` \[K\].
     pub d2m: f64,
     /// 2 m specific humidity `q_{2m}` [kg kg-1].
     pub q2m: f64,
@@ -2139,9 +2139,9 @@ pub struct ScreenLevelBatch<T> {
     pub v10n: Vec<T>,
     /// Friction velocity `u_*` [m s-1].
     pub u_star: Vec<T>,
-    /// 2 m air temperature `T_{2m}` [K].
+    /// 2 m air temperature `T_{2m}` \[K\].
     pub t2m: Vec<T>,
-    /// 2 m dew-point temperature `T_{d2m}` [K].
+    /// 2 m dew-point temperature `T_{d2m}` \[K\].
     pub d2m: Vec<T>,
     /// 2 m specific humidity `q_{2m}` [kg kg-1].
     pub q2m: Vec<T>,
@@ -2643,11 +2643,11 @@ impl Default for OceanSkinConfig {
 /// Pointwise ocean skin temperature diagnostic state (`VOSKIN`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct OceanSkinState {
-    /// Updated sea-surface skin temperature `T_{skin}` [K].
+    /// Updated sea-surface skin temperature `T_{skin}` \[K\].
     pub t_skin: f64,
-    /// Cool-skin temperature offset `\Delta T_{cool}` [K].
+    /// Cool-skin temperature offset `\Delta T_{cool}` \[K\].
     pub delta_cool: f64,
-    /// Warm-layer temperature offset `\Delta T_{warm}` [K].
+    /// Warm-layer temperature offset `\Delta T_{warm}` \[K\].
     pub delta_warm: f64,
     /// Air-side friction velocity `u_{*,air}` [m s-1].
     pub u_star_air: f64,
@@ -2656,11 +2656,11 @@ pub struct OceanSkinState {
 /// Batch ocean skin temperature diagnostic outputs (`VOSKIN`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct OceanSkinBatch<T> {
-    /// Updated sea-surface skin temperature `T_{skin}` [K].
+    /// Updated sea-surface skin temperature `T_{skin}` \[K\].
     pub t_skin: Vec<T>,
-    /// Cool-skin temperature offset `\Delta T_{cool}` [K].
+    /// Cool-skin temperature offset `\Delta T_{cool}` \[K\].
     pub delta_cool: Vec<T>,
-    /// Warm-layer temperature offset `\Delta T_{warm}` [K].
+    /// Warm-layer temperature offset `\Delta T_{warm}` \[K\].
     pub delta_warm: Vec<T>,
     /// Air-side friction velocity `u_{*,air}` [m s-1].
     pub u_star_air: Vec<T>,

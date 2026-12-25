@@ -66,7 +66,7 @@ warn_unused_configs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 ignore_missing_imports = true
-files = ["src/fullpos"]
+files = ["src/fullpos", "tools"]
 
 [tool.ruff]
 target-version = "py310"

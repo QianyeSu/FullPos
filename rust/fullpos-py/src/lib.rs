@@ -50,24 +50,43 @@ use pyo3::types::{PyBool, PyDict};
 
 #[inline(never)]
 #[allow(clippy::disallowed_methods)]
-fn detach_scoped_dyn(py: Python<'_>, f: &mut (dyn FnMut() + Send)) {
-    let scoped = fullpos_core::current_scoped_threads();
-    py.detach(|| fullpos_core::run_with_resolved_dyn(scoped, f));
+fn detach_dyn(py: Python<'_>, f: &mut (dyn FnMut() + Send), apply_scope: bool) {
+    if apply_scope {
+        let scoped = fullpos_core::current_scoped_threads();
+        py.detach(|| fullpos_core::run_with_resolved_dyn(scoped, f));
+    } else {
+        py.detach(f);
+    }
+}
+
+#[inline]
+fn detach_with_scope<R: Send>(
+    py: Python<'_>,
+    f: impl FnOnce() -> R + Send,
+    apply_scope: bool,
+) -> R {
+    let mut func = ManuallyDrop::new(f);
+    let mut out = MaybeUninit::<R>::uninit();
+    let mut thunk = || {
+        // SAFETY: `thunk` is invoked once by `detach_dyn`.
+        let cb = unsafe { ManuallyDrop::take(&mut func) };
+        out.write(cb());
+    };
+    detach_dyn(py, &mut thunk, apply_scope);
+    // SAFETY: `thunk` always initializes `out` before returning normally.
+    unsafe { out.assume_init() }
 }
 
 /// Release the Python GIL and execute `f` inside any active scoped Rayon thread pool.
 #[inline]
 pub(crate) fn detach_scoped<R: Send>(py: Python<'_>, f: impl FnOnce() -> R + Send) -> R {
-    let mut func = ManuallyDrop::new(f);
-    let mut out = MaybeUninit::<R>::uninit();
-    let mut thunk = || {
-        // SAFETY: `thunk` is invoked once by `detach_scoped_dyn`.
-        let cb = unsafe { ManuallyDrop::take(&mut func) };
-        out.write(cb());
-    };
-    detach_scoped_dyn(py, &mut thunk);
-    // SAFETY: `thunk` always initializes `out` before returning normally.
-    unsafe { out.assume_init() }
+    detach_with_scope(py, f, true)
+}
+
+/// Release the Python GIL for genuinely serial (non-Rayon) Rust work.
+#[inline]
+pub(crate) fn detach_serial<R: Send>(py: Python<'_>, f: impl FnOnce() -> R + Send) -> R {
+    detach_with_scope(py, f, false)
 }
 
 /// Convert a [`FullposError`] into the appropriate Python exception type.

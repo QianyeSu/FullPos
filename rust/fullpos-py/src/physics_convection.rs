@@ -47,7 +47,7 @@ macro_rules! define_convection_constants {
         bools: [$($b:ident),+ $(,)?]
     ) => {
         /// Immutable, validated OpenIFS CY49R1 convection, EDMF PBL, and lightning constants.
-        #[pyclass(name = "ConvectionConstants", frozen, module = "fullpos._fullpos_rs")]
+        #[pyclass(name = "ConvectionConstants", frozen, eq, module = "fullpos._fullpos_rs")]
         #[derive(Debug, Clone, Copy, PartialEq)]
         pub(crate) struct PyConvectionConstants {
             pub(crate) inner: RustConvectionConstants,
@@ -311,19 +311,6 @@ macro_rules! define_convection_constants {
                     }
                 }
                 format!("ConvectionConstants({})", parts.join(", "))
-            }
-
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-                let py = other.py();
-                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                    Ok((self.inner == rhs.inner)
-                        .into_pyobject(py)?
-                        .to_owned()
-                        .into_any()
-                        .unbind())
-                } else {
-                    Ok(py.NotImplemented())
-                }
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {

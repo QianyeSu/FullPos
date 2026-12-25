@@ -36,9 +36,9 @@ use crate::targets::{fpps_col_with_tc, fpview_col, fpview_weights, is_identity_h
 /// Target vertical coordinate specification for OpenIFS CY49R1 `APACHE`.
 #[derive(Debug, Clone, Copy)]
 pub enum ApacheTarget<'a> {
-    /// Constant pressure levels `(nout,)` [Pa] shared across all columns (zero 3D buffer).
+    /// Constant pressure levels `(nout,)` \[Pa\] shared across all columns (zero 3D buffer).
     Constant(&'a [f64]),
-    /// Per-column target pressures `(ncol, nout)` or `(n_outer, nout, n_inner)` [Pa].
+    /// Per-column target pressures `(ncol, nout)` or `(n_outer, nout, n_inner)` \[Pa\].
     PerColumn(&'a [f64]),
     /// On-the-fly target hybrid model levels `(ak_tgt, bk_tgt)` (`len = nout + 1`)
     /// evaluated from `target_ps` inside the column tile loop (zero 3D pressure buffer).
@@ -50,7 +50,7 @@ pub enum ApacheTarget<'a> {
 pub struct ApacheConfig {
     /// Enable `LESCALE` boundary-layer pressure/orography scaling (`YOMPPVI%LESCALE`).
     pub enable_lescale: bool,
-    /// Critical PBL thickness [Pa] for `FPVIEW` blending (`PDPBLC`, e.g. `17500.0` in `ENDPOS` or `0.0`).
+    /// Critical PBL thickness \[Pa\] for `FPVIEW` blending (`PDPBLC`, e.g. `17500.0` in `ENDPOS` or `0.0`).
     pub pdpblc: f64,
     /// Compute `CTSTAR` surface temperature extrapolation (`ZTSI`, `ZTSO`) when `PORO1`/`PORO2`
     /// are supplied. Defaults to `false` only when `PORO1 == PORO2 == None` and `PTS1/PTS2 == None`.
@@ -70,7 +70,7 @@ impl Default for ApacheConfig {
 /// Coupled `(T, U, V, Q)` output returned by OpenIFS CY49R1 `APACHE`.
 #[derive(Debug, Clone)]
 pub struct ApacheResult<T: FullposFloat> {
-    /// Interpolated temperature `(ncol, nout)` [K].
+    /// Interpolated temperature `(ncol, nout)` \[K\].
     pub temperature: Vec<T>,
     /// Interpolated zonal wind `(ncol, nout)` [m s-1].
     pub u: Vec<T>,
@@ -83,7 +83,7 @@ pub struct ApacheResult<T: FullposFloat> {
 /// General coupled output returned by [`apache_remap_927_strided`] / [`apache_remap_927`].
 #[derive(Debug, Clone)]
 pub struct Apache927Result<T: FullposFloat> {
-    /// Interpolated temperature [K].
+    /// Interpolated temperature \[K\].
     pub temperature: Vec<T>,
     /// Optional interpolated zonal wind [m s-1].
     pub u: Option<Vec<T>>,

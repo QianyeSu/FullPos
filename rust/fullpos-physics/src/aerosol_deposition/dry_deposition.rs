@@ -107,9 +107,9 @@ pub struct DryDepositionConstants {
     pub zdair: f64,
     /// Moist air molar mass in `DDR_LAMINAR_RES_GC` / `DIFFG` [kg mol-1] (`28.8e-3`).
     pub xm_air: f64,
-    /// Air molecule collision radius [m] (`1.2e-10`).
+    /// Air molecule collision radius \[m\] (`1.2e-10`).
     pub rad_air: f64,
-    /// Gas molecule collision radius [m] (`1.5e-10`).
+    /// Gas molecule collision radius \[m\] (`1.5e-10`).
     pub rad_gas: f64,
     /// Avogadro constant in `DDR_LAMINAR_RES_GC` / `DIFFG` [mol-1] (`6.023e23`).
     pub avogadro: f64,
@@ -117,19 +117,19 @@ pub struct DryDepositionConstants {
     pub h_plus: f64,
     /// Minimum HNO3/H2O2 surface resistance [s m-1] (`10.0`).
     pub hno3_r_min: f64,
-    /// Low-temperature surface resistance threshold [K] (`271.0`).
+    /// Low-temperature surface resistance threshold \[K\] (`271.0`).
     pub tcor_t_thresh: f64,
-    /// Minimum temperature clamp for `ZTCOR` [K] (`260.0`).
+    /// Minimum temperature clamp for `ZTCOR` \[K\] (`260.0`).
     pub tcor_t_min: f64,
-    /// Reference temperature for `ZTCOR` in `DDR_SURF_RES1`/`GC` [K] (`269.0`).
+    /// Reference temperature for `ZTCOR` in `DDR_SURF_RES1`/`GC` \[K\] (`269.0`).
     pub tcor_t_ref: f64,
-    /// Reference temperature for `ZTCOR` in `DDR_SURF_RES_GC_V2` [K] (`269.15`).
+    /// Reference temperature for `ZTCOR` in `DDR_SURF_RES_GC_V2` \[K\] (`269.15`).
     pub tcor_t_ref_gc_v2: f64,
     /// Low-temperature exponential resistance prefactor [s m-1] (`1000.0`).
     pub tcor_scale: f64,
     /// Radians-to-degrees factor used in `DDR_*_SEASON*` (`57.2957795`).
     pub rad2deg_ddr: f64,
-    /// Tropical latitude band boundary [deg] (`30.0`).
+    /// Tropical latitude band boundary \[deg\] (`30.0`).
     pub lat_trop_deg: f64,
     /// Cunningham slip factor A (`1.257`).
     pub cunningham_a: f64,
@@ -139,19 +139,19 @@ pub struct DryDepositionConstants {
     pub cunningham_c: f64,
     /// Reference air dynamic viscosity [kg m-1 s-1] (`1.83e-5`).
     pub visc_ref: f64,
-    /// Sutherland temperature constant [K] (`120.0`).
+    /// Sutherland temperature constant \[K\] (`120.0`).
     pub visc_suth: f64,
-    /// Sutherland reference temperature [K] (`296.16`).
+    /// Sutherland reference temperature \[K\] (`296.16`).
     pub visc_t_ref: f64,
-    /// Sutherland numerator `visc_t_ref + visc_suth` [K] (`416.16`).
+    /// Sutherland numerator `visc_t_ref + visc_suth` \[K\] (`416.16`).
     pub visc_num: f64,
-    /// Air molecular mass in `AER_DRYDEPVEL*` [kg] (`4.78e-26`).
+    /// Air molecular mass in `AER_DRYDEPVEL*` \[kg\] (`4.78e-26`).
     pub air_mol_mass: f64,
     /// Minimum particle density for rebound [kg m-3] (`2300.0`).
     pub rebound_rho_min: f64,
     /// Minimum friction velocity for rebound [m s-1] (`0.335`).
     pub rebound_ustar_min: f64,
-    /// Minimum wet diameter for rebound [m] (`2.5e-6`).
+    /// Minimum wet diameter for rebound \[m\] (`2.5e-6`).
     pub rebound_diam_min: f64,
     /// Default dust rebound weighting factor (`1.0`).
     pub dust_rebound_default: f64,
@@ -173,23 +173,23 @@ pub struct DryDepositionConstants {
     pub zhang01_eim_exp: f64,
     /// Fallback maximum aerosol surface resistance in `AER_DRYDEPVELZH14` [s m-1] (`100000.0`).
     pub vdep_max_res_zh14: f64,
-    /// Zhang & He (2014) fine-mode diameter boundary [m] (`2.5e-6`).
+    /// Zhang & He (2014) fine-mode diameter boundary \[m\] (`2.5e-6`).
     pub zh14_fine_diam_max: f64,
     /// Zhang & He (2014) fine-mode LAI exponential factor [-] (`1.5`).
     pub zh14_lai_exp_coeff: f64,
-    /// Zhang & He (2014) coarse-mode diameter boundary [m] (`10.0e-6`).
+    /// Zhang & He (2014) coarse-mode diameter boundary \[m\] (`10.0e-6`).
     pub zh14_coarse_diam_max: f64,
     /// Zhang & He (2014) minimum valid deposition velocity threshold [m s-1] (`1.0e-6`).
     pub zh14_vds_min: f64,
-    /// Reference temperature for Henry/dissociation adjustment [K] (`298.0`).
+    /// Reference temperature for Henry/dissociation adjustment \[K\] (`298.0`).
     pub henry_t_ref: f64,
     /// NH3 first dissociation constant at `henry_t_ref` [mol L-1] (`1.7e-5`).
     pub nh3_ka1_ref: f64,
-    /// NH3 dissociation exponential temperature coefficient [K] (`-450.0`).
+    /// NH3 dissociation exponential temperature coefficient \[K\] (`-450.0`).
     pub nh3_ka1_exp: f64,
     /// Water ion product at `henry_t_ref` [(mol L-1)^2] (`1.0e-14`).
     pub nh3_kw_ref: f64,
-    /// Water ion product exponential temperature coefficient [K] (`-6718.0`).
+    /// Water ion product exponential temperature coefficient \[K\] (`-6718.0`).
     pub nh3_kw_exp: f64,
     /// Mesophyll resistance reactivity scale [s m-1] (`100.0`).
     pub rmes_reactivity_coeff: f64,
@@ -221,15 +221,15 @@ pub struct DryDepositionConstants {
     pub gc_v2_lu_fallback: f64,
     /// GEOS-Chem v2 infinite-resistance sentinel [s m-1] (`1.0e12`).
     pub gc_v2_res_inf: f64,
-    /// GEOS-Chem v2 stomatal temperature window minimum [K] (`273.16`).
+    /// GEOS-Chem v2 stomatal temperature window minimum \[K\] (`273.16`).
     pub gc_v2_t_min_stom: f64,
-    /// GEOS-Chem v2 stomatal temperature window maximum [K] (`313.14`).
+    /// GEOS-Chem v2 stomatal temperature window maximum \[K\] (`313.14`).
     pub gc_v2_t_max_stom: f64,
     /// GEOS-Chem v2 stomatal temperature formula numerator [K^2] (`400.0`).
     pub gc_v2_t_num_stom: f64,
-    /// GEOS-Chem v2 stomatal temperature zero point [K] (`273.15`).
+    /// GEOS-Chem v2 stomatal temperature zero point \[K\] (`273.15`).
     pub gc_v2_t0_stom: f64,
-    /// GEOS-Chem v2 stomatal temperature upper asymptote [K] (`313.15`).
+    /// GEOS-Chem v2 stomatal temperature upper asymptote \[K\] (`313.15`).
     pub gc_v2_t1_stom: f64,
     /// GEOS-Chem v2 out-of-range stomatal stress multiplier [-] (`100.0`).
     pub gc_v2_gfac_fallback: f64,

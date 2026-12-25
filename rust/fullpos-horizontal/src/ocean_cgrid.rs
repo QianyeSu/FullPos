@@ -205,7 +205,7 @@ impl CGridRegridMethod {
     }
 }
 
-/// Complete inferred Arakawa-C staggered grid coordinates [radians], metrics [m], and masks.
+/// Complete inferred Arakawa-C staggered grid coordinates \[radians\], metrics \[m\], and masks.
 ///
 /// Follows NEMO/`ORCA` staggering where `U(j, i)` sits at `(j, i + 1/2)`, `V(j, i)`
 /// at `(j + 1/2, i)`, and `F(j, i)` at `(j + 1/2, i + 1/2)` relative to `T(j, i)`.
@@ -437,7 +437,7 @@ fn validate_len_bool(slice: &[bool], expected: usize, name: &str) -> Result<()> 
     Ok(())
 }
 
-/// Infer missing `U`/`V`/`F` coordinates [radians], spherical great-circle metrics [m],
+/// Infer missing `U`/`V`/`F` coordinates \[radians\], spherical great-circle metrics \[m\],
 /// and staggered land-sea masks for a `(ny, nx)` Arakawa-C ocean grid.
 ///
 /// Requires `ny >= 2`, `nx >= 2`, and `periodic_x = true` whenever `north_fold` is

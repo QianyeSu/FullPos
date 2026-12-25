@@ -232,7 +232,7 @@ pub(crate) fn extract_upper_edr_constants(
 }
 
 /// Immutable, validated OpenIFS CY50R1 `DIAG_TURB` upper-level EDR constants.
-#[pyclass(frozen, module = "fullpos._fullpos_rs")]
+#[pyclass(frozen, eq, module = "fullpos._fullpos_rs")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct UpperLevelEdrConstants {
     pub(crate) inner: RustUpperLevelEdrConstants,
@@ -406,19 +406,6 @@ macro_rules! impl_upper_edr_pymethods {
                     self.inner.is_default(),
                     self.overrides(py)?,
                 )
-            }
-
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-                let py = other.py();
-                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                    Ok((self.inner == rhs.inner)
-                        .into_pyobject(py)?
-                        .to_owned()
-                        .into_any()
-                        .unbind())
-                } else {
-                    Ok(py.NotImplemented())
-                }
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
@@ -705,7 +692,7 @@ pub(crate) fn extract_multilayer_edr_constants(
 }
 
 /// Immutable, validated OpenIFS CY50R1 `SUEDRD` / `TYPES_FPCAT` 3-layer EDR constants.
-#[pyclass(frozen, module = "fullpos._fullpos_rs")]
+#[pyclass(frozen, eq, module = "fullpos._fullpos_rs")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MultiLayerEdrConstants {
     pub(crate) inner: RustMultiLayerEdrConstants,
@@ -894,19 +881,6 @@ macro_rules! impl_multi_edr_pymethods {
                     self.inner.is_default(),
                     self.overrides(py)?,
                 )
-            }
-
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-                let py = other.py();
-                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                    Ok((self.inner == rhs.inner)
-                        .into_pyobject(py)?
-                        .to_owned()
-                        .into_any()
-                        .unbind())
-                } else {
-                    Ok(py.NotImplemented())
-                }
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {

@@ -14,7 +14,7 @@
 //! # Memory & Performance Design
 //! - `WeightedMean` delegates directly to [`ConservativePlan`]'s existing tiled SpMM without
 //!   materializing any CSR footprint.
-//! - Other reductions reuse [`ConservativePlan::sparse_csr`] zero-copy when already sparse, or
+//! - Other reductions reuse `ConservativePlan::sparse_csr` zero-copy when already sparse, or
 //!   materialize the CSR footprint once lazily via [`OnceLock`] inside a bounded LRU
 //!   [`GridBoxStatsPlanCache`] (`MAX_CACHED_PLANS = 8`).
 //! - Native `f32`/`f64` Rayon-parallel execution with `ZeroAllocFloat` (`alloc_zeroed`/`calloc`)

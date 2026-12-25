@@ -28,7 +28,7 @@ use crate::surface_layer::{
 // OpenIFS CY50R1 `suedrd.F90` / `types_fpcat.F90` constants & `LowLevelEdrConfig`
 // ---------------------------------------------------------------------------
 
-/// Default `PHLLX` height-level threshold [m] for `FPEDRD_LL` (`suedrd.F90`).
+/// Default `PHLLX` height-level threshold \[m\] for `FPEDRD_LL` (`suedrd.F90`).
 pub const DEFAULT_PHLLX_M: f64 = 3010.0;
 /// Default `WND` `ZDEL(3)` lognormal intercept (`suedrd.F90`).
 pub const DEFAULT_WND_DELTA: f64 = -4.16707385062;
@@ -52,7 +52,7 @@ pub const DEFAULT_EDRDC_RATIO: f64 = 1.56254898122;
 /// Defaults match `SUEDRD` / `TYPES_FPCAT` in OpenIFS CY50R1 (`PHLLX = 3010 m`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LowLevelEdrConfig {
-    /// Maximum post-processing height [m] below which low-level CAT indices combine (`PHLLX`, default `3010.0`).
+    /// Maximum post-processing height \[m\] below which low-level CAT indices combine (`PHLLX`, default `3010.0`).
     pub max_height_m: f64,
     /// Wind-speed lognormal intercept `WND%ZDEL(3)` (default `-4.16707385062`).
     pub wnd_delta: f64,
@@ -288,9 +288,9 @@ pub struct EddyDiffusivityConstants {
     /// Truncate tropopause pressure `PTROP` / `PTROPUP` to integer Pa (`vdfexcu.F90:188`
     /// `INTEGER(KIND=JPRB)::PTROP` quirk; default `false`).
     pub truncate_ptrop_pa: bool,
-    /// Pressure transition width above tropopause [Pa] (`TROP_PRESS_DIFF`, default `2000.0`).
+    /// Pressure transition width above tropopause \[Pa\] (`TROP_PRESS_DIFF`, default `2000.0`).
     pub trop_press_diff_pa: f64,
-    /// Upper-stratospheric transition pressure [Pa] (`RDIFF_STRATO_UPPER`, default `1000.0`).
+    /// Upper-stratospheric transition pressure \[Pa\] (`RDIFF_STRATO_UPPER`, default `1000.0`).
     pub rdiff_strato_upper_pa: f64,
     /// Lower pressure factor for upper-stratospheric transition (`0.8`).
     pub strato_upper_lo_factor: f64,
@@ -300,11 +300,11 @@ pub struct EddyDiffusivityConstants {
     pub strato_ri_crit: f64,
     /// Minimum scaling factor for `NDIFF_STRATO == 1` (`0.002`).
     pub strato_min_factor: f64,
-    /// Asymptotic unstable mixing length `PLAM` [m] (default `150.0`).
+    /// Asymptotic unstable mixing length `PLAM` \[m\] (default `150.0`).
     pub plam: f64,
-    /// Minimum stable free-shear asymptotic mixing length `ZLMIN` [m] (default `30.0`).
+    /// Minimum stable free-shear asymptotic mixing length `ZLMIN` \[m\] (default `30.0`).
     pub lmin_m: f64,
-    /// Maximum stable boundary-layer asymptotic mixing length [m] (default `300.0`).
+    /// Maximum stable boundary-layer asymptotic mixing length \[m\] (default `300.0`).
     pub lmax_stable_m: f64,
     /// Stable PBL asymptotic mixing-length fraction of PBL height (`0.1`).
     pub stable_l_pbl_factor: f64,
@@ -312,7 +312,7 @@ pub struct EddyDiffusivityConstants {
     pub zcb: f64,
     /// LTG stable stability parameter `ZCD` (default `1.0`).
     pub zcd: f64,
-    /// Critical bulk Richardson number `ZRICRI` for stable PBL height [1] (default `0.25`).
+    /// Critical bulk Richardson number `ZRICRI` for stable PBL height \[1\] (default `0.25`).
     pub zricri: f64,
     /// Surface-flux top entrainment coefficient `ZENTRSFC` (default `0.2`).
     pub zentrsfc: f64,
@@ -320,19 +320,19 @@ pub struct EddyDiffusivityConstants {
     pub zentrrad: f64,
     /// Safety upper bound on diffusivity `K` [m2 s-1] (default `1e6`).
     pub k_max_m2_s: f64,
-    /// Small-planet gravity scaling `RPLRG` [1] (default `1.0`).
+    /// Small-planet gravity scaling `RPLRG` \[1\] (default `1.0`).
     pub rplrg: f64,
-    /// Small-planet radius scaling `RPLDARE` [1] (default `1.0`).
+    /// Small-planet radius scaling `RPLDARE` \[1\] (default `1.0`).
     pub rpldare: f64,
     /// `TROPLEV` stability Brunt-Vaisala threshold `N^2` [s-2] (default `2.5e-4`).
     pub troplev_n2_threshold: f64,
-    /// `TROPLEV` minimum search pressure [Pa] (default `7000.0`).
+    /// `TROPLEV` minimum search pressure \[Pa\] (default `7000.0`).
     pub troplev_p_min_pa: f64,
-    /// `TROPLEV` maximum search pressure [Pa] (default `50000.0`).
+    /// `TROPLEV` maximum search pressure \[Pa\] (default `50000.0`).
     pub troplev_p_max_pa: f64,
     /// Buoyancy/surface-static-energy security offset `ZEPS` (default `1.0e-10`).
     pub zeps: f64,
-    /// Minimum virtual-temperature jump across inversion for entrainment `ZDTV_MIN` [K] (default `1.0e-3`).
+    /// Minimum virtual-temperature jump across inversion for entrainment `ZDTV_MIN` \[K\] (default `1.0e-3`).
     pub zdtv_min_k: f64,
     /// Unstable mixed-layer Businger-Dyer heat similarity coefficient (`39.0`).
     pub businger_heat_coeff: f64,

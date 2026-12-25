@@ -337,14 +337,14 @@ def build_synthetic_inputs(
         ),
         dtype=dt,
     )
-    u = np.ascontiguousarray(
+    u: np.ndarray[Any, Any] = np.ascontiguousarray(
         np.broadcast_to(
             15.0 * np.sin(2.0 * lat_r)[..., None] * (0.2 + sigma_full[None, None, :]),
             (nlat, nlon, nlev),
         ),
         dtype=dt,
     )
-    v = np.ascontiguousarray(
+    v: np.ndarray[Any, Any] = np.ascontiguousarray(
         np.broadcast_to(
             5.0 * np.cos(lat_r)[..., None] * np.sin(lon_r)[..., None] * sigma_full[None, None, :],
             (nlat, nlon, nlev),
@@ -358,7 +358,7 @@ def build_synthetic_inputs(
         ),
         dtype=dt,
     )
-    q = np.ascontiguousarray(
+    q: np.ndarray[Any, Any] = np.ascontiguousarray(
         np.broadcast_to(
             0.015 * (sigma_full[None, None, :] ** 2) * (np.cos(lat_r)[..., None] ** 2),
             (nlat, nlon, nlev),

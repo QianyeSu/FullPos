@@ -173,9 +173,8 @@ fn stages_to_py_list<'py>(
 
 /// Probe OS, cgroup v1/v2, HPC scheduler memory limits, and live process RSS.
 #[pyfunction]
-#[allow(clippy::disallowed_methods)] // Serial memory probe (no Rayon).
 fn probe_system_memory(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-    let info = py.detach(rs_probe_system_memory);
+    let info = crate::detach_serial(py, rs_probe_system_memory);
     mem_info_to_dict(py, &info)
 }
 
@@ -386,11 +385,10 @@ fn plan_streaming_rechunk<'py>(
             tile_scratch_bytes,
         )
     };
-    #[allow(clippy::disallowed_methods)] // Serial memory/chunk planner computation (no Rayon).
     let plan = if mem_override.is_some() {
         run()
     } else {
-        py.detach(run)
+        crate::detach_serial(py, run)
     }
     .map_err(error_to_py)?;
 
@@ -641,11 +639,10 @@ fn plan_worker_pool<'py>(
             &policy_cfg,
         )
     };
-    #[allow(clippy::disallowed_methods)] // Serial worker-pool planner computation (no Rayon).
     let plan = if mem_override.is_some() {
         run()
     } else {
-        py.detach(run)
+        crate::detach_serial(py, run)
     }
     .map_err(error_to_py)?;
 

@@ -355,7 +355,7 @@ def _to_list(arr: np.ndarray) -> list[Any]:
 
 
 def _build_setran_rng_cases(lib: ctypes.CDLL) -> list[dict[str, Any]]:
-    configs = [
+    configs: list[dict[str, Any]] = [
         {
             "name": "epoch_default",
             "kconseed": 0,

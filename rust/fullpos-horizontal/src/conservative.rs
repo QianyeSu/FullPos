@@ -43,7 +43,7 @@ const PI: f64 = core::f64::consts::PI;
 const HALF_PI: f64 = 0.5 * PI;
 const TWO_PI: f64 = 2.0 * PI;
 
-/// ECMWF `MIR-351` 2-microdegree (`2e-6 deg`) latitude/longitude domain edge tolerance [radians].
+/// ECMWF `MIR-351` 2-microdegree (`2e-6 deg`) latitude/longitude domain edge tolerance \[radians\].
 pub const MIR_351_TOL_RAD: f64 = 2.0e-6 * (PI / 180.0);
 
 /// Target latitude rows per Rayon parallel strip for single-field `SeparableRings` execution.
@@ -65,32 +65,32 @@ pub(crate) fn csr_slab_budget_bytes() -> usize {
 pub enum ConservativeGrid {
     /// Regular or reduced Gaussian (`F`/`O`/`N`) or global iso-latitude ring grid.
     GaussianRings {
-        /// Ring center latitudes [radians], strictly monotonic (ascending or descending).
+        /// Ring center latitudes \[radians\], strictly monotonic (ascending or descending).
         lats_rad: Vec<f64>,
         /// Number of equally spaced longitudes per latitude ring (same order as `lats_rad`).
         nloen: Vec<usize>,
-        /// Starting longitude [radians] of column 0 on every ring (usually `0.0`).
+        /// Starting longitude \[radians\] of column 0 on every ring (usually `0.0`).
         lon0_rad: f64,
-        /// Optional explicit `nlat + 1` latitude band edges [radians] (same direction as `lats_rad`).
+        /// Optional explicit `nlat + 1` latitude band edges \[radians\] (same direction as `lats_rad`).
         /// When `None`, exact ECMWF `MIR` mid-latitude cell edges `[±π/2, ..., ∓π/2]` are used.
         lat_bounds_rad: Option<Vec<f64>>,
     },
     /// Regular latitude-longitude grid (`LL`), global or regional, ascending or descending axes.
     RegularLatLon {
-        /// 1D latitude centers [radians], strictly monotonic (ascending or descending).
+        /// 1D latitude centers \[radians\], strictly monotonic (ascending or descending).
         lats_rad: Vec<f64>,
-        /// 1D longitude centers [radians], strictly monotonic (ascending or descending).
+        /// 1D longitude centers \[radians\], strictly monotonic (ascending or descending).
         lons_rad: Vec<f64>,
-        /// Optional explicit `nlat + 1` latitude band edges [radians].
+        /// Optional explicit `nlat + 1` latitude band edges \[radians\].
         lat_bounds_rad: Option<Vec<f64>>,
-        /// Optional explicit `nlon + 1` longitude band edges [radians].
+        /// Optional explicit `nlon + 1` longitude band edges \[radians\].
         lon_bounds_rad: Option<Vec<f64>>,
     },
     /// Global equal-area ECMWF HEALPix grid (`H<N>` Ring or `HN<N>` Nested).
     Healpix(HealpixGridSpec),
 }
 
-/// Compute `nlat + 1` cumulative latitude edges [radians] from Gaussian latitudes and
+/// Compute `nlat + 1` cumulative latitude edges \[radians\] from Gaussian latitudes and
 /// quadrature weights.
 pub(crate) fn gaussian_lat_edges_from_weights(
     lats_rad: &[f64],
@@ -588,7 +588,7 @@ fn lat_edges_to_z_bands(edges_desc: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
     Ok((z_hi, z_lo))
 }
 
-/// Compute exact cell solid angles [steradians] for every grid cell in caller's layout order.
+/// Compute exact cell solid angles \[steradians\] for every grid cell in caller's layout order.
 /// Global grids sum to `4π` to machine precision (`< 1e-14`).
 pub fn grid_cell_areas(grid: &ConservativeGrid) -> Result<Vec<f64>> {
     match grid {

@@ -45,7 +45,7 @@ pub const DEFAULT_MCICA_NINDAT: i32 = 20200101;
 pub const DEFAULT_MCICA_NSSSSS: i32 = 0;
 /// Default model timestep index (`YOMCT3::NSTEP`).
 pub const DEFAULT_MCICA_NSTEP: i32 = 0;
-/// Default timestep length [s] (`YOMRIP::TSTEP`).
+/// Default timestep length \[s\] (`YOMRIP::TSTEP`).
 pub const DEFAULT_MCICA_TSTEP: f64 = 1800.0;
 
 /// Default `XCW` cumulative probability dimension (`YOE_MCICA::NMCI1`).
@@ -90,7 +90,7 @@ pub struct McicaConstants {
     pub nsssss: i32,
     /// Model timestep index (`NSTEP`, default `0`).
     pub nstep: i32,
-    /// Model timestep length [s] (`TSTEP`, default `1800.0`).
+    /// Model timestep length \[s\] (`TSTEP`, default `1800.0`).
     pub tstep: f64,
 }
 

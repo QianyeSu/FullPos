@@ -31,7 +31,7 @@ use super::{
 };
 
 /// Immutable, validated OpenIFS CY49R1 aerosol emission, 550 nm optics, and 532 nm lidar constants.
-#[pyclass(frozen, module = "fullpos._fullpos_rs")]
+#[pyclass(frozen, eq, module = "fullpos._fullpos_rs")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AerosolConstants {
     pub(crate) inner: RustAerosolConstants,
@@ -305,19 +305,6 @@ macro_rules! define_aerosol_constants_bindings {
                     parts.push(format!("grythe_d_um={:?}", self.inner.grythe_d_um));
                 }
                 format!("AerosolConstants({})", parts.join(", "))
-            }
-
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-                let py = other.py();
-                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                    Ok((self.inner == rhs.inner)
-                        .into_pyobject(py)?
-                        .to_owned()
-                        .into_any()
-                        .unbind())
-                } else {
-                    Ok(py.NotImplemented())
-                }
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
@@ -608,6 +595,10 @@ fn parse_dust_emission_scheme(obj: Option<&Bound<'_, PyAny>>) -> PyResult<DustEm
     )
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "single stack value per call; boxing ZeroAerosol/Cams adds an unnecessary heap allocation"
+)]
 pub(crate) enum PyAerosolModel {
     Zero(ZeroAerosolExtinction),
     Cams(RustCamsHygroscopicExtinction),

@@ -33,6 +33,10 @@ use crate::stream_state::{
     ChunkSeamState, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "inline 256-element stack cursor avoids per-worker tile heap allocation"
+)]
 enum PtCursorBuf {
     Stack([usize; 256]),
     Heap(Vec<usize>),
@@ -59,7 +63,7 @@ impl PtCursorBuf {
 
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
 
-/// Overturning axis for [`mass_streamfunction`].
+/// Overturning axis for [`mass_streamfunction_hybrid`] and [`mass_streamfunction_pressure_1d`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MsfAxis {
     /// Meridional overturning streamfunction `psi(lat, p)` (Hadley Cell).
@@ -91,7 +95,7 @@ pub enum MsfHorizontalMap {
         axis_coords_deg: Vec<f64>,
         /// Target bin index (`u32::MAX` if excluded, e.g. outside `[lat_min, lat_max]`).
         bin_of_point: Vec<u32>,
-        /// Horizontal metric weight `dx` or `dy` [m] (already includes area normalization if any).
+        /// Horizontal metric weight `dx` or `dy` \[m\] (already includes area normalization if any).
         weight_of_point: Vec<f64>,
     },
     /// 1D CSR point-to-bin mapping (used for reduced Gaussian `pl` zonal longitude-band overlap).

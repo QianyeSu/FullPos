@@ -25,7 +25,7 @@ from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, validate_golden_fixture  
 
 LOCAL_PATH_PREFIXES = ("/" + "Users/", "/" + "Volumes/")
 FORBIDDEN_VERTICAL_IMPORTS = {"xarray", "pandas", "dask"}
-APPROVED_DETACH_FILES = {"lib.rs", "frame.rs", "planner.rs"}
+APPROVED_DETACH_FILES = {"lib.rs"}
 DEAD_CODE_RE = re.compile(r"allow\([^)]*dead_code")
 ALLOW_SAFETY_CLIPPY_RE = re.compile(
     r"allow\([^)]*clippy::(?:"
@@ -125,10 +125,41 @@ def _iter_tracked_files(root: pathlib.Path, roots: tuple[str, ...]) -> list[path
         return sorted(found)
 
 
+def _iter_tracked_root_text_files(root: pathlib.Path) -> list[pathlib.Path]:
+    """Return tracked top-level text/config/docs files via git ls-files, falling back to iterdir."""
+    skip_suffixes = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".whl", ".so"})
+    try:
+        out = subprocess.check_output(
+            ["git", "ls-files", "-z", "--"],
+            cwd=root,
+            stderr=subprocess.DEVNULL,
+        )
+        paths = []
+        for item in out.split(b"\x00"):
+            if not item:
+                continue
+            rel = item.decode("utf-8", errors="ignore")
+            if "/" in rel:
+                continue
+            p = root / rel
+            if p.is_file() and p.suffix.lower() not in skip_suffixes:
+                paths.append(p)
+        return sorted(paths)
+    except (OSError, subprocess.CalledProcessError):
+        return sorted(
+            p
+            for p in root.iterdir()
+            if p.is_file() and p.suffix.lower() not in skip_suffixes
+        )
+
+
 def scan_local_paths(root: pathlib.Path) -> list[str]:
-    """Fail if tracked source, test, or workflow files contain local machine paths."""
+    """Fail if tracked source, test, docs, root config, or workflow files contain local machine paths."""
     errors: list[str] = []
-    for path in _iter_tracked_files(root, ("rust", "src", "tests", "tools", ".github")):
+    targets = _iter_tracked_files(
+        root, ("rust", "src", "tests", "tools", ".github", "docs")
+    ) + _iter_tracked_root_text_files(root)
+    for path in sorted(set(targets)):
         text = path.read_text(encoding="utf-8", errors="ignore")
         for lineno, line in enumerate(text.splitlines(), 1):
             if any(prefix in line for prefix in LOCAL_PATH_PREFIXES):
@@ -190,7 +221,7 @@ def scan_unapproved_detach(root: pathlib.Path) -> list[str]:
             if ".detach(" in code:
                 rel = path.relative_to(root)
                 errors.append(
-                    f"unapproved .detach(: {rel}:{lineno}: use crate::detach_scoped(...)"
+                    f"unapproved .detach(: {rel}:{lineno}: use crate::detach_scoped(...) or crate::detach_serial(...)"
                 )
     return errors
 

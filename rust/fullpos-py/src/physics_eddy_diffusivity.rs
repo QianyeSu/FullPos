@@ -595,6 +595,7 @@ macro_rules! define_eddy_constants {
         #[pyclass(
             name = "EddyDiffusivityConstants",
             frozen,
+            eq,
             module = "fullpos._fullpos_rs"
         )]
         #[derive(Debug, Clone, Copy, PartialEq)]
@@ -676,19 +677,6 @@ macro_rules! define_eddy_constants {
             fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
                 let ov = eddy_to_dict(py, &self.inner, true)?;
                 mixed_repr("EddyDiffusivityConstants", self.inner.is_default(), ov)
-            }
-
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-                let py = other.py();
-                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                    Ok((self.inner == rhs.inner)
-                        .into_pyobject(py)?
-                        .to_owned()
-                        .into_any()
-                        .unbind())
-                } else {
-                    Ok(py.NotImplemented())
-                }
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {

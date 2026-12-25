@@ -1414,6 +1414,7 @@ mod macos_probe {
 
         let mut total_bytes: u64 = 0;
         let mut size = core::mem::size_of::<u64>();
+        // SAFETY: `b"hw.memsize\0"` is NUL-terminated and `total_bytes`/`size` point to valid initialized stack storage.
         let sysctl_ok = unsafe {
             sysctlbyname(
                 b"hw.memsize\0".as_ptr().cast::<c_char>(),
@@ -1427,8 +1428,10 @@ mod macos_probe {
             return fallback_memory_info(logical_cpus);
         }
 
+        // SAFETY: `mach_host_self()` returns a send right to the host port with no pointer arguments.
         let host = unsafe { mach_host_self() };
         let mut page_size: usize = 0;
+        // SAFETY: `page_size` is valid aligned writable stack storage passed for output.
         let page_ok = unsafe { host_page_size(host, &mut page_size) == 0 };
         if !page_ok || page_size == 0 {
             page_size = 4096;
@@ -1437,6 +1440,7 @@ mod macos_probe {
         let mut vm_stat = VmStatistics64Rev1::default();
         let mut vm_count =
             (core::mem::size_of::<VmStatistics64Rev1>() / core::mem::size_of::<i32>()) as u32;
+        // SAFETY: `vm_stat` is zero-initialized `repr(C)` storage matching `vm_count` `i32` words.
         let vm_ok = unsafe {
             host_statistics64(
                 host,
@@ -1464,6 +1468,7 @@ mod macos_probe {
         let raw_phys = *MACOS_PHYS_CPUS.get_or_init(|| {
             let mut phys_u32: u32 = 0;
             let mut phys_size = core::mem::size_of::<u32>();
+            // SAFETY: `b"hw.physicalcpu\0"` is NUL-terminated and `phys_u32`/`phys_size` are valid writable stack storage.
             let phys_ok = unsafe {
                 sysctlbyname(
                     b"hw.physicalcpu\0".as_ptr().cast::<c_char>(),
@@ -1488,6 +1493,7 @@ mod macos_probe {
         let mut tinfo = MachTaskBasicInfo::default();
         let mut tcount =
             (core::mem::size_of::<MachTaskBasicInfo>() / core::mem::size_of::<i32>()) as u32;
+        // SAFETY: `mach_task_self()` yields the valid current task port and `tinfo`/`tcount` match `MachTaskBasicInfo` layout.
         let task_ok = unsafe {
             task_info(
                 mach_task_self(),
@@ -1639,6 +1645,7 @@ mod windows_probe {
             ull_avail_virtual: 0,
             ull_avail_extended_virtual: 0,
         };
+        // SAFETY: `status` is `repr(C)` stack storage with `dw_length == size_of::<MemoryStatusEx>()`.
         let ok = unsafe { GlobalMemoryStatusEx(&mut status) != 0 };
         if !ok || status.ull_total_phys == 0 {
             return fallback_memory_info(logical_cpus);
@@ -1651,6 +1658,7 @@ mod windows_probe {
             cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
             ..Default::default()
         };
+        // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for the current process and `pmc` matches `pmc.cb`.
         let proc_ok =
             unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 };
         let process_rss_bytes = if proc_ok {
@@ -1661,6 +1669,7 @@ mod windows_probe {
 
         let mut job_ext = JobObjectExtendedLimitInformation::default();
         let mut ret_len: u32 = 0;
+        // SAFETY: `job_ext` is zero-initialized `repr(C)` storage matching `size_of::<JobObjectExtendedLimitInformation>()` and `ret_len` is writable.
         let job_ok = unsafe {
             QueryInformationJobObject(
                 core::ptr::null_mut(),
@@ -1691,6 +1700,7 @@ mod windows_probe {
             );
 
         let mut highest_node: u32 = 0;
+        // SAFETY: `highest_node` is valid writable `u32` stack storage.
         let numa_nodes = if unsafe { GetNumaHighestNodeNumber(&mut highest_node) != 0 } {
             (highest_node as usize).saturating_add(1).max(1)
         } else {
@@ -1698,6 +1708,7 @@ mod windows_probe {
         };
 
         let mut proc_len: u32 = 0;
+        // SAFETY: Null buffer size query writes required byte count into `proc_len`.
         unsafe {
             GetLogicalProcessorInformationEx(
                 RELATION_PROCESSOR_CORE,
@@ -1708,6 +1719,7 @@ mod windows_probe {
         let mut physical_cpus = logical_cpus.max(1);
         if proc_len > 0 {
             let mut buf = vec![0u8; proc_len as usize];
+            // SAFETY: `buf` is allocated with `proc_len` bytes matching the preceding length query.
             if unsafe {
                 GetLogicalProcessorInformationEx(
                     RELATION_PROCESSOR_CORE,

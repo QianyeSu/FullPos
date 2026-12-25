@@ -241,7 +241,7 @@ fn vdffblend_col<T: FullposFloat, C: ThermoConstSource>(
     fblend
 }
 
-/// Interpolate `(u, v)` wind components at `height_m` [m] for a single 1D column (`VDFVINT`).
+/// Interpolate `(u, v)` wind components at `height_m` \[m\] for a single 1D column (`VDFVINT`).
 ///
 /// Levels are ordered top-to-bottom (`0..nlev`). Returns `(NaN, NaN)` when `height_m`
 /// lies outside `[geopotential[nlev - 1], geopotential[0]) * rplrg / g` or when inputs
@@ -256,7 +256,7 @@ pub fn diagnose_height_wind_point(
     diagnose_height_wind_point_with_constants(u, v, geopotential, height_m, constants, None)
 }
 
-/// Interpolate `(u, v)` wind components at `height_m` [m] for a single 1D column (`VDFVINT`)
+/// Interpolate `(u, v)` wind components at `height_m` \[m\] for a single 1D column (`VDFVINT`)
 /// with custom [`ThermodynamicConstants`] and [`SurfaceBlendingConstants`].
 pub fn diagnose_height_wind_point_with_constants(
     u: &[f64],

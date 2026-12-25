@@ -27,7 +27,7 @@ pub struct ThermodynamicConstants {
     pub rd: f64,
     /// Water-vapor specific gas constant `R_v` [J kg-1 K-1] (`YOMCST::RV`).
     pub rv: f64,
-    /// Virtual temperature moisture factor `R_v / R_d - 1` [1] (`YOMCST::RETV`).
+    /// Virtual temperature moisture factor `R_v / R_d - 1` \[1\] (`YOMCST::RETV`).
     pub retv: f64,
     /// Gravitational acceleration `g` [m s-2] (`YOMCST::RG`).
     pub g: f64,
@@ -39,23 +39,23 @@ pub struct ThermodynamicConstants {
     pub c_liquid: f64,
     /// Latent heat of vaporization at `t_ref` [J kg-1] (`YOMCST::RLVTT`).
     pub lv: f64,
-    /// Reference temperature `T_ref` [K] (`YOMCST::RTT = 273.16`).
+    /// Reference temperature `T_ref` \[K\] (`YOMCST::RTT = 273.16`).
     pub t_ref: f64,
-    /// Top pressure threshold for vertical coordinate `TOPPRES` [Pa] (`0.1`).
+    /// Top pressure threshold for vertical coordinate `TOPPRES` \[Pa\] (`0.1`).
     pub top_pressure: f64,
-    /// ICAO standard-atmosphere sea-level reference pressure `P0_std` [Pa] (`SUSTA` / `RPSUR = 101325.0`).
+    /// ICAO standard-atmosphere sea-level reference pressure `P0_std` \[Pa\] (`SUSTA` / `RPSUR = 101325.0`).
     pub standard_surface_pressure: f64,
-    /// Triple-point saturation vapor pressure `e_s(T_ref)` [Pa] (`YOETHF`, `611.21`).
+    /// Triple-point saturation vapor pressure `e_s(T_ref)` \[Pa\] (`YOETHF`, `611.21`).
     pub es_triple_point: f64,
     /// Tetens numerator coefficient over liquid water (`YOETHF::R3LES = 17.502`).
     pub r3les: f64,
-    /// Tetens temperature offset over liquid water [K] (`YOETHF::R4LES = 32.19`).
+    /// Tetens temperature offset over liquid water \[K\] (`YOETHF::R4LES = 32.19`).
     pub r4les: f64,
     /// Tetens numerator coefficient over ice (`YOETHF::R3IES = 22.587`).
     pub r3ies: f64,
-    /// Tetens temperature offset over ice [K] (`YOETHF::R4IES = -0.7`).
+    /// Tetens temperature offset over ice \[K\] (`YOETHF::R4IES = -0.7`).
     pub r4ies: f64,
-    /// Mixed-phase cloud ice threshold offset below `T_ref` [K] (`YOETHF::RTWAT - YOETHF::RTICE = 23.0`).
+    /// Mixed-phase cloud ice threshold offset below `T_ref` \[K\] (`YOETHF::RTWAT - YOETHF::RTICE = 23.0`).
     pub rtice_offset: f64,
 }
 
@@ -313,7 +313,7 @@ impl ThermodynamicConstants {
         self.is_default() && runtime_config::top_pressure_pa() == TOPPRES
     }
 
-    /// Dry-air Poisson exponent `R_d / c_pd` [1].
+    /// Dry-air Poisson exponent `R_d / c_pd` \[1\].
     #[inline]
     pub fn rkappa(&self) -> f64 {
         self.rd / self.cp_dry

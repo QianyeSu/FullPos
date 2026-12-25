@@ -63,9 +63,9 @@ pub struct UpperLevelEdrConstants {
     pub ev: [f64; 5],
     /// 5-element lognormal variance parameters `ZSD` `[Ellrod1, F3D, MWT3, GWD, TURB]`.
     pub sd: [f64; 5],
-    /// Maximum capping orography height for MWT scaling [m] (default `2750.0`).
+    /// Maximum capping orography height for MWT scaling \[m\] (default `2750.0`).
     pub orog_max_m: f64,
-    /// Minimum subgrid orography standard deviation for MWT activation [m] (default `10.0`).
+    /// Minimum subgrid orography standard deviation for MWT activation \[m\] (default `10.0`).
     pub orog_std_min_m: f64,
     /// Minimum convective column heating `ZHEAT` to activate GWD enhancement (default `2.0`).
     pub cgwd_heat_threshold: f64,
@@ -79,7 +79,7 @@ pub struct UpperLevelEdrConstants {
     pub ellrod_ri_num: f64,
     /// Minimum `|del(theta)|` floor in 3D frontogenesis (`1.0e-12`).
     pub f3d_deltheta_min: f64,
-    /// Reference pressure for Exner potential temperature conversion [Pa] (`1.0e5`).
+    /// Reference pressure for Exner potential temperature conversion \[Pa\] (`1.0e5`).
     pub p_ref_pa: f64,
     /// Severe turbulence quantile-mapping observed std `1.87` (`LLOPT_SEVTURB`).
     pub sev_sigma_obs: f64,
@@ -246,7 +246,7 @@ pub struct UpperConvectiveGwdInput<'a, T> {
     pub k_heat_bot: usize,
     /// Convective temperature tendency `PTEND_T` [K s-1], shape `(nlev, ncol)`.
     pub tend_t: &'a [T],
-    /// Half-level pressure `PAPH` [Pa], shape `(nlev + 1, ncol)`.
+    /// Half-level pressure `PAPH` \[Pa\], shape `(nlev + 1, ncol)`.
     pub paph: &'a [T],
 }
 
@@ -267,9 +267,9 @@ pub enum LowLevelWindInput<'a, T> {
 /// Gradient and state fields required when `compute_ellrod` or `f3d` is enabled.
 #[derive(Debug, Clone, Copy)]
 pub struct UpperGradKinematicsInput<'a, T> {
-    /// Air temperature `PT` [K], shape `(nlev, ncol)`.
+    /// Air temperature `PT` \[K\], shape `(nlev, ncol)`.
     pub t: &'a [T],
-    /// Full-level pressure `PAP` [Pa], shape `(nlev, ncol)`.
+    /// Full-level pressure `PAP` \[Pa\], shape `(nlev, ncol)`.
     pub p: &'a [T],
     /// Full-level geopotential `PGEO` [m2 s-2], shape `(nlev, ncol)`.
     pub geom: &'a [T],
@@ -290,9 +290,9 @@ pub struct UpperF3dInput<'a, T> {
     pub dtdx: &'a [T],
     /// Meridional temperature gradient `PTDY` [K m-1], shape `(nlev, ncol)`.
     pub dtdy: &'a [T],
-    /// Surface orography height `POROG` [m], shape `(ncol,)`.
+    /// Surface orography height `POROG` \[m\], shape `(ncol,)`.
     pub orog: &'a [T],
-    /// Subgrid orography standard deviation `POROGSTD` [m], shape `(ncol,)`.
+    /// Subgrid orography standard deviation `POROGSTD` \[m\], shape `(ncol,)`.
     pub orog_std: &'a [T],
     /// Low-level wind speed specification (`k_950`/`k_850` or `uv_low`).
     pub low_wind: LowLevelWindInput<'a, T>,
@@ -895,15 +895,15 @@ impl CatIndexCurve {
 /// 3-layer (`HIGH` / `MEDIUM` / `LOW`) multi-level EDR calibration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MultiLayerEdrConstants {
-    /// Top pressure of `HIGH` layer `PPRESH` [Pa] (default `7170.0`).
+    /// Top pressure of `HIGH` layer `PPRESH` \[Pa\] (default `7170.0`).
     pub p_high_top_pa: f64,
-    /// Transition center `HIGH -> MEDIUM` `PPRESM` [Pa] (default `46569.0`).
+    /// Transition center `HIGH -> MEDIUM` `PPRESM` \[Pa\] (default `46569.0`).
     pub p_high_med_pa: f64,
-    /// Transition center `MEDIUM -> LOW` `PPRESL` [Pa] (default `69686.0`).
+    /// Transition center `MEDIUM -> LOW` `PPRESL` \[Pa\] (default `69686.0`).
     pub p_med_low_pa: f64,
-    /// Pressure transition band width `PPDELTA` [Pa] (default `5000.0`).
+    /// Pressure transition band width `PPDELTA` \[Pa\] (default `5000.0`).
     pub p_delta_pa: f64,
-    /// Maximum height for low-level height-level EDR `PHLLX` [m] (default `3010.0`).
+    /// Maximum height for low-level height-level EDR `PHLLX` \[m\] (default `3010.0`).
     ///
     /// Configuration/metadata field carried from `TYPES_FPCAT` / `ALL_FPCAT_TYPES`;
     /// `diagnose_multilayer_edr` operates directly on precomputed CAT indices over pressure levels.
@@ -1058,9 +1058,9 @@ impl MultiLayerEdrConstants {
 /// Pressure specification for [`diagnose_multilayer_edr_batch`] and [`convert_cat_index_batch`].
 #[derive(Debug, Clone, Copy)]
 pub enum PressureLevels<'a, T> {
-    /// Uniform 1D pressure profile [Pa], shape `(nlev,)`.
+    /// Uniform 1D pressure profile \[Pa\], shape `(nlev,)`.
     Uniform1D(&'a [T]),
-    /// Full 2D pressure field [Pa], shape `(nlev, ncol)`.
+    /// Full 2D pressure field \[Pa\], shape `(nlev, ncol)`.
     Full2D(&'a [T]),
 }
 
@@ -1113,7 +1113,7 @@ pub struct MultiLayerEdrBatch<T> {
     pub edrdc_low: Vec<T>,
 }
 
-/// Compute piecewise-linear `(w_high, w_medium, w_low)` layer weights at pressure `p` [Pa].
+/// Compute piecewise-linear `(w_high, w_medium, w_low)` layer weights at pressure `p` \[Pa\].
 ///
 /// Returns `[f64::NAN; 3]` for non-finite `p`, `[0.0; 3]` above `p_high_top_pa` (`p < PPRESH`),
 /// and exact partition-of-unity weights summing to `1.0` for `p >= p_high_top_pa`.

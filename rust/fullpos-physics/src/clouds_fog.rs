@@ -103,14 +103,14 @@ pub enum VisibilityAlgorithm {
     IfsRad,
 }
 
-/// Koschmieder visibility regime thresholds [m] and visual contrast ratio.
+/// Koschmieder visibility regime thresholds \[m\] and visual contrast ratio.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VisibilityThresholds {
-    /// Dense fog threshold [m] (default `200.0`).
+    /// Dense fog threshold \[m\] (default `200.0`).
     pub dense_fog_m: f64,
-    /// Fog threshold [m] (default `1000.0`).
+    /// Fog threshold \[m\] (default `1000.0`).
     pub fog_m: f64,
-    /// Mist / haze threshold [m] (default `10000.0`).
+    /// Mist / haze threshold \[m\] (default `10000.0`).
     pub mist_m: f64,
     /// Visual contrast threshold `\epsilon` in Koschmieder's law (default `0.02`).
     pub contrast_threshold: f64,
@@ -154,27 +154,27 @@ impl VisibilityThresholds {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CloudFogConstants {
     // --- Overlap (`cldpp.F90` / `sucld.F90`) ---
-    /// High/mid cloud boundary eta `RETAHB` [1] (`0.45`).
+    /// High/mid cloud boundary eta `RETAHB` \[1\] (`0.45`).
     pub retahb: f64,
-    /// Mid/low cloud boundary eta `RETAMB` [1] (`0.80`).
+    /// Mid/low cloud boundary eta `RETAMB` \[1\] (`0.80`).
     pub retamb: f64,
-    /// Cloud fraction security offset `REPSEC` [1] (`1.0e-12`).
+    /// Cloud fraction security offset `REPSEC` \[1\] (`1.0e-12`).
     pub repsec: f64,
-    /// Minimum cloud fraction floor `REPCLC` [1] (`1.0e-12`).
+    /// Minimum cloud fraction floor `REPCLC` \[1\] (`1.0e-12`).
     pub repclc: f64,
-    /// Constant cloud-edge decorrelation length `RDECORR_CF` [km] (`2.0`).
+    /// Constant cloud-edge decorrelation length `RDECORR_CF` \[km\] (`2.0`).
     pub rdecorr_cf_km: f64,
-    /// Linear-latitude decorrelation intercept (`NDECOLAT = 1`) [km] (`2.899`).
+    /// Linear-latitude decorrelation intercept (`NDECOLAT = 1`) \[km\] (`2.899`).
     pub decolat1_intercept_km: f64,
     /// Linear-latitude decorrelation slope (`NDECOLAT = 1`) [km deg-1] (`0.02759`).
     pub decolat1_slope_km_deg: f64,
-    /// Cosine-squared decorrelation minimum (`NDECOLAT = 2`, `RCADECOR`) [km] (`0.75`).
+    /// Cosine-squared decorrelation minimum (`NDECOLAT = 2`, `RCADECOR`) \[km\] (`0.75`).
     pub rcadecor_km: f64,
-    /// Cosine-squared decorrelation amplitude (`NDECOLAT = 2`, `RCBDECOR`) [km] (`2.149`).
+    /// Cosine-squared decorrelation amplitude (`NDECOLAT = 2`, `RCBDECOR`) \[km\] (`2.149`).
     pub rcbdecor_km: f64,
 
     // --- Cloud base / levels / precip (`diag_clouds.F90` / `sucumf.F90`) ---
-    /// Cloud base height missing/limit sentinel `RBASE0` [m] (`25000.0`).
+    /// Cloud base height missing/limit sentinel `RBASE0` \[m\] (`25000.0`).
     pub rbase0_m: f64,
     /// Stratiform cloud-base minimum cloud fraction (`0.01`).
     pub cbase_cc_min: f64,
@@ -182,7 +182,7 @@ pub struct CloudFogConstants {
     pub cbase_cwc_min: f64,
     /// Aviation ceiling minimum cloud fraction (5 octas) (`0.5`).
     pub ceiling_cc_min: f64,
-    /// Minimum pressure for wet-bulb 0C/1C search [Pa] (`6000.0`).
+    /// Minimum pressure for wet-bulb 0C/1C search \[Pa\] (`6000.0`).
     pub twetb_p_min_pa: f64,
     /// Minimum surface precipitation flux for WMO precip-type diagnosis [kg m-2 s-1] (`1.0e-10`).
     pub precip_min_flux: f64,
@@ -190,19 +190,19 @@ pub struct CloudFogConstants {
     pub ztw1: f64,
     /// Wet-bulb temperature polynomial fit pressure slope `ZTW2` (`0.0074615`).
     pub ztw2: f64,
-    /// Wet-bulb temperature polynomial fit pressure offset `ZTW3` [Pa] (`0.85e5`).
+    /// Wet-bulb temperature polynomial fit pressure offset `ZTW3` \[Pa\] (`0.85e5`).
     pub ztw3: f64,
     /// Wet-bulb temperature polynomial fit temperature slope `ZTW4` (`40.637`).
     pub ztw4: f64,
-    /// Wet-bulb temperature polynomial fit temperature offset `ZTW5` [K] (`275.0`).
+    /// Wet-bulb temperature polynomial fit temperature offset `ZTW5` \[K\] (`275.0`).
     pub ztw5: f64,
 
     // --- Visibility (`radvis.F90` + `susrtcop.F90` `JSW=10`) ---
-    /// Liminal visual contrast threshold `\eta` [1] (`0.02`).
+    /// Liminal visual contrast threshold `\eta` \[1\] (`0.02`).
     pub contrast_threshold: f64,
     /// Log contrast threshold `-ln(\eta)` (`radvis.F90::ZLOGNETA`, default `3.912023`).
     pub zlogneta: f64,
-    /// Clean-air Rayleigh maximum visibility [m] (`1.0e5`).
+    /// Clean-air Rayleigh maximum visibility \[m\] (`1.0e5`).
     pub rayleigh_vis_max_m: f64,
     /// Gultepe (2006) cloud liquid droplet number concentration `ZND_LIQ` [cm-3] (`50.0`).
     pub obsfit_nd_liq_cm3: f64,
@@ -220,13 +220,13 @@ pub struct CloudFogConstants {
     pub obsfit_rain_coeff: f64,
     /// Rain extinction water-content exponent (`0.75`).
     pub obsfit_rain_exp: f64,
-    /// `IFSRAD` cloud liquid effective radius [um] (`10.0`).
+    /// `IFSRAD` cloud liquid effective radius \[um\] (`10.0`).
     pub ifsrad_re_liq_um: f64,
-    /// `IFSRAD` cloud ice effective diameter [um] (`60.0`).
+    /// `IFSRAD` cloud ice effective diameter \[um\] (`60.0`).
     pub ifsrad_de_ice_um: f64,
-    /// `IFSRAD` rain effective radius [um] (`1000.0`).
+    /// `IFSRAD` rain effective radius \[um\] (`1000.0`).
     pub ifsrad_re_rain_um: f64,
-    /// `IFSRAD` snow effective diameter [um] (`2000.0`).
+    /// `IFSRAD` snow effective diameter \[um\] (`2000.0`).
     pub ifsrad_de_snow_um: f64,
     /// Slingo (1989) `RSASWA(10)` (`2.672e-2`).
     pub ifsrad_rsaswa: f64,
@@ -246,25 +246,25 @@ pub struct CloudFogConstants {
     pub ifsrad_k_snow: f64,
 
     // --- 4-Layer Sea-Fog Thresholds ---
-    /// Dense fog visibility threshold [m] (`200.0`).
+    /// Dense fog visibility threshold \[m\] (`200.0`).
     pub dense_fog_vis_m: f64,
-    /// Fog visibility threshold [m] (`1000.0`).
+    /// Fog visibility threshold \[m\] (`1000.0`).
     pub fog_vis_m: f64,
-    /// Mist / haze visibility threshold [m] (`10000.0`).
+    /// Mist / haze visibility threshold \[m\] (`10000.0`).
     pub mist_vis_m: f64,
     /// Minimum cloud liquid water content for fog/stratus layer [kg kg-1] (`1.0e-5`).
     pub fog_ql_min_kg_kg: f64,
-    /// Minimum cloud fraction for fog/stratus layer [1] (`0.05`).
+    /// Minimum cloud fraction for fog/stratus layer \[1\] (`0.05`).
     pub fog_cc_min: f64,
-    /// Maximum boundary-layer altitude for fog/stratus LWP & depth integration [m] (`2000.0`).
+    /// Maximum boundary-layer altitude for fog/stratus LWP & depth integration \[m\] (`2000.0`).
     pub fog_top_max_z_m: f64,
-    /// Minimum near-surface relative humidity for moist fog coupling [1] (`0.95`).
+    /// Minimum near-surface relative humidity for moist fog coupling \[1\] (`0.95`).
     pub fog_rh_min: f64,
-    /// Maximum surface dewpoint depression `T - T_d` for moist fog coupling [K] (`1.0`).
+    /// Maximum surface dewpoint depression `T - T_d` for moist fog coupling \[K\] (`1.0`).
     pub fog_t_td_max_k: f64,
-    /// Air-sea contrast threshold `T_sfc - SST` separating advection vs steam sea fog [K] (`0.0`).
+    /// Air-sea contrast threshold `T_sfc - SST` separating advection vs steam sea fog \[K\] (`0.0`).
     pub fog_sst_inversion_k: f64,
-    /// Maximum lifted marine stratus cloud-base height above sea surface [m] (`500.0`).
+    /// Maximum lifted marine stratus cloud-base height above sea surface \[m\] (`500.0`).
     pub lifted_stratus_max_base_m: f64,
 }
 
@@ -1518,13 +1518,13 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
         StreamDirection::BottomUp
     }
 
-    /// Supply optional convective cloud base height [m] (`PGEOH(KCBOT) / RG` when `LDCUM`).
+    /// Supply optional convective cloud base height \[m\] (`PGEOH(KCBOT) / RG` when `LDCUM`).
     pub fn with_convective_base(mut self, cbase_conv_m: &[T]) -> Result<Self> {
         self.set_convective_base(cbase_conv_m)?;
         Ok(self)
     }
 
-    /// Set or replace convective cloud base height [m].
+    /// Set or replace convective cloud base height \[m\].
     pub fn set_convective_base(&mut self, cbase_conv_m: &[T]) -> Result<()> {
         verify_len("cbase_conv_m", cbase_conv_m, self.tracker.ncol)?;
         self.cbase_conv_m = opt_to_f64_vec(Some(cbase_conv_m));
@@ -1904,11 +1904,11 @@ pub fn diagnose_precip_type_batch_with_constants<T: FullposFloat>(
 /// Batch output for CY49R1 `RADVIS` meteorological visibility diagnostics.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct VisibilityBatch<T> {
-    /// Total visibility `PVISALL` (Rayleigh + aerosol + hydrometeors) [m].
+    /// Total visibility `PVISALL` (Rayleigh + aerosol + hydrometeors) \[m\].
     pub vis_all: Vec<T>,
-    /// Clear-plus-aerosol visibility `PVISAER` (Rayleigh + aerosol) [m].
+    /// Clear-plus-aerosol visibility `PVISAER` (Rayleigh + aerosol) \[m\].
     pub vis_aer: Vec<T>,
-    /// Cloud-plus-precip visibility `PVISCLD` (Rayleigh + hydrometeors) [m].
+    /// Cloud-plus-precip visibility `PVISCLD` (Rayleigh + hydrometeors) \[m\].
     pub vis_cld: Vec<T>,
     /// Hydrometeor extinction coefficient `ZHYDEXT` [m-1].
     pub ext_hydrometeor: Vec<T>,
@@ -2234,27 +2234,27 @@ pub fn diagnose_visibility_with_concrete_aerosol_model_batch_with_constants<
 /// - Layer 4: air-sea thermal contrast (`t_sfc_minus_sst_k`) & regime classification (`sea_fog_regime`)
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SeaFogBatch<T> {
-    /// Surface total visibility [m].
+    /// Surface total visibility \[m\].
     pub vis_all_sfc: Vec<T>,
-    /// Surface hydrometeor + Rayleigh visibility [m].
+    /// Surface hydrometeor + Rayleigh visibility \[m\].
     pub vis_cld_sfc: Vec<T>,
     /// Lowest-level cloud liquid water content [kg kg-1].
     pub ql_sfc: Vec<T>,
     /// Lowest-level cloud fraction [0..1].
     pub cc_sfc: Vec<T>,
-    /// Base height of lowest BL fog/stratus layer in `0..fog_top_max_z_m` [m] (`NaN` if none).
+    /// Base height of lowest BL fog/stratus layer in `0..fog_top_max_z_m` \[m\] (`NaN` if none).
     pub fog_base_z_m: Vec<T>,
-    /// Top height of lowest BL fog/stratus layer in `0..fog_top_max_z_m` [m] (`NaN` if none).
+    /// Top height of lowest BL fog/stratus layer in `0..fog_top_max_z_m` \[m\] (`NaN` if none).
     pub fog_top_z_m: Vec<T>,
-    /// Thickness `fog_top_z_m - fog_base_z_m` [m] (`0.0` if none).
+    /// Thickness `fog_top_z_m - fog_base_z_m` \[m\] (`0.0` if none).
     pub fog_depth_m: Vec<T>,
     /// Liquid water path integrated across `0..fog_top_max_z_m` [kg m-2].
     pub fog_lwp_kg_m2: Vec<T>,
-    /// Surface relative humidity `q_sfc / q_sat` [1].
+    /// Surface relative humidity `q_sfc / q_sat` \[1\].
     pub rh_sfc: Vec<T>,
-    /// Surface dewpoint depression `T_sfc - T_d` [K].
+    /// Surface dewpoint depression `T_sfc - T_d` \[K\].
     pub t_td_sfc_k: Vec<T>,
-    /// Air-sea temperature contrast `T_sfc - SST` [K] (`NaN` when `sst` is `None`).
+    /// Air-sea temperature contrast `T_sfc - SST` \[K\] (`NaN` when `sst` is `None`).
     pub t_sfc_minus_sst_k: Vec<T>,
     /// Coupled 4-layer sea-fog regime:
     /// `0 = none`, `1 = mist_haze`, `2 = advection_cooling_sea_fog`,
@@ -2449,7 +2449,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         StreamDirection::BottomUp
     }
 
-    /// Attach optional surface SST [K], surface aerosol extinction [m-1], and EIS [K].
+    /// Attach optional surface SST \[K\], surface aerosol extinction [m-1], and EIS \[K\].
     pub fn with_surface_context(
         mut self,
         sst: Option<&[T]>,
@@ -2460,7 +2460,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         Ok(self)
     }
 
-    /// Set or replace optional surface SST [K], surface aerosol extinction [m-1], and EIS [K].
+    /// Set or replace optional surface SST \[K\], surface aerosol extinction [m-1], and EIS \[K\].
     pub fn set_surface_context(
         &mut self,
         sst: Option<&[T]>,
@@ -2868,19 +2868,19 @@ pub fn diagnose_sea_fog_batch_with_constants<T: FullposFloat>(
 /// Validated, immutable runtime constants for OpenIFS CY50R1 `fpicing.F90` aviation icing index.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IcingConstants {
-    /// Freezing reference temperature [K] (`273.15`).
+    /// Freezing reference temperature \[K\] (`273.15`).
     pub t_zero_c_k: f64,
-    /// Upper temperature bound for class 1 [C] (`0.0`).
+    /// Upper temperature bound for class 1 \[C\] (`0.0`).
     pub t1_c: f64,
-    /// Boundary between class 1 and class 2 [C] (`-5.0`).
+    /// Boundary between class 1 and class 2 \[C\] (`-5.0`).
     pub t2_c: f64,
-    /// Boundary between class 2 and class 3 [C] (`-15.0`).
+    /// Boundary between class 2 and class 3 \[C\] (`-15.0`).
     pub t3_c: f64,
-    /// Lower temperature bound for class 3 [C] (`-21.0`).
+    /// Lower temperature bound for class 3 \[C\] (`-21.0`).
     pub t4_c: f64,
     /// Minimum relative humidity threshold [%] (`80.0`).
     pub rh_min_pct: f64,
-    /// Guard epsilon separating adjacent temperature classes [C] (`1.0e-6`).
+    /// Guard epsilon separating adjacent temperature classes \[C\] (`1.0e-6`).
     pub eps_c: f64,
     /// Temperature coefficient for class 1 (`-2.0 / 5.0`).
     pub alpha1: f64,

@@ -13,7 +13,7 @@
 //! - Fused single-pass [`diagnose_column_energy_strided`] / [`diagnose_column_energy`] returning
 //!   Dry Static Energy (`DSE = c_p T + Phi`), Moist Static Energy (`MSE = DSE + L_v q`), and
 //!   optional Kinetic Energy (`0.5 * (u^2 + v^2)`) (`J m-2`), computing hydrostatic `Phi_k` on
-//!   the fly inside each tile (`GPHPRE` + `GPGEO` using [`fast_ln_f64`]) when `geopotential`
+//!   the fly inside each tile (`GPHPRE` + `GPGEO` using [`fast_ln_f64x4`]) when `geopotential`
 //!   is omitted.
 
 use std::any::{Any, TypeId};
@@ -5374,7 +5374,7 @@ fn run_energy_pressure_gen_tile(
 /// column integrals [`J m-2`] using OpenIFS `YOMCST` constants (`RCPD`, `RLVTT`, `RG`).
 ///
 /// When `phi` (geopotential) is `None`, hydrostatic `Phi_k` is computed on the fly inside
-/// each tile (`GPHPRE` + `GPGEO` using [`fast_ln_f64`]) starting from `orog` (`0.0` if
+/// each tile (`GPHPRE` + `GPGEO` using [`fast_ln_f64x4`]) starting from `orog` (`0.0` if
 /// `BoundSpec::None`) with zero 3D `Phi` allocation.
 #[allow(clippy::too_many_arguments, private_bounds)]
 pub fn diagnose_column_energy_strided<T: ZeroAllocFloat, P: FullposFloat>(

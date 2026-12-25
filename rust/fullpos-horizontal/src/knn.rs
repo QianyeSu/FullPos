@@ -65,7 +65,7 @@ const EARTH_RADIUS_M2: f64 = EARTH_RADIUS_M * EARTH_RADIUS_M;
 /// Default `MIR` `lsm-weight-adjustment` (`DefaultParametrisation`).
 pub const DEFAULT_LSM_WEIGHT_ADJUSTMENT: f64 = 0.2;
 
-/// Default `MIR` `climate-filter-delta` [m] (`ClimateFilter.cc`).
+/// Default `MIR` `climate-filter-delta` \[m\] (`ClimateFilter.cc`).
 pub const DEFAULT_CLIMATE_FILTER_DELTA_M: f64 = 1_000.0;
 
 /// Target chunk ceiling for Rayon parallel plan construction and execution.
@@ -182,11 +182,11 @@ fn eval_uniform_row_missing_cold<T: FullposFloat>(
 pub enum KnnPick {
     /// Pick exact `k` closest source points (`NClosest`).
     NClosest(usize),
-    /// Pick all source points within 3D chord distance `<= radius_m` [m] (`Distance`).
+    /// Pick all source points within 3D chord distance `<= radius_m` \[m\] (`Distance`).
     Distance { radius_m: f64 },
-    /// Pick all source points within `radius_m` [m], capped at the `k` closest (`DistanceAndNClosest`).
+    /// Pick all source points within `radius_m` \[m\], capped at the `k` closest (`DistanceAndNClosest`).
     DistanceAndNClosest { radius_m: f64, k: usize },
-    /// Pick all source points within `radius_m` [m], or `k` closest if fewer lie inside (`DistanceOrNClosest`).
+    /// Pick all source points within `radius_m` \[m\], or `k` closest if fewer lie inside (`DistanceOrNClosest`).
     DistanceOrNClosest { radius_m: f64, k: usize },
     /// Pick `k` closest points, expanding to all equidistant points within `1 m` tolerance when
     /// closest and farthest of the `k` (or 2 when `k == 1`) coincide (`NClosestOrNearest`).
@@ -335,7 +335,7 @@ impl DistanceWeighting {
         }
     }
 
-    /// Construct `MIR` `ClimateFilter` weighting with default `delta_m = 1000.0` [m].
+    /// Construct `MIR` `ClimateFilter` weighting with default `delta_m = 1000.0` \[m\].
     #[inline]
     pub const fn climate_filter(radius_m: f64) -> Self {
         Self::ClimateFilter {
@@ -1086,7 +1086,7 @@ fn is_guaranteed_unit_nearest(pick: KnnPick, weighting: DistanceWeighting) -> bo
 }
 
 impl KnnPlan {
-    /// Build a reusable [`KnnPlan`] from source and target geographic coordinates [radians].
+    /// Build a reusable [`KnnPlan`] from source and target geographic coordinates \[radians\].
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         src_lats_rad: &[f64],

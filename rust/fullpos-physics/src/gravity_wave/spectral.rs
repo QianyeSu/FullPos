@@ -86,9 +86,9 @@ pub struct SpectralGwdBatch<T> {
     pub tenu: Vec<T>,
     /// Meridional momentum tendency `PTENV` [m s-2], shape `(nlev, ncol)`.
     pub tenv: Vec<T>,
-    /// Zonal component of vertical momentum flux `PFLUXU` [Pa], shape `(nlev + 1, ncol)`.
+    /// Zonal component of vertical momentum flux `PFLUXU` \[Pa\], shape `(nlev + 1, ncol)`.
     pub flux_u: Vec<T>,
-    /// Meridional component of vertical momentum flux `PFLUXV` [Pa], shape `(nlev + 1, ncol)`.
+    /// Meridional component of vertical momentum flux `PFLUXV` \[Pa\], shape `(nlev + 1, ncol)`.
     pub flux_v: Vec<T>,
 }
 

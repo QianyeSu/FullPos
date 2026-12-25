@@ -100,15 +100,23 @@ jobs:
           PY
 
   rust-quality:
-    name: Rust fmt & Clippy correctness
+    name: Rust fmt, doc & Clippy (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.rust_quality == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -117,17 +125,29 @@ jobs:
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "rust-quality"
+          shared-key: "rust-quality-${{ matrix.os }}"
           cache-workspace-crates: true
 
       - name: Check formatting
+        if: matrix.os == 'ubuntu-24.04'
         run: cargo fmt --all -- --check
 
-      - name: Check Clippy correctness, suspicious & disallowed-methods lints
-        run: cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::todo -D clippy::unimplemented
+      - name: Check workspace documentation
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --exclude fullpos-py --all-features --no-deps
 
-      - name: Check Clippy production safety lints (--lib --bins)
-        run: cargo clippy --workspace --lib --bins --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented
+      - name: Check Clippy Tier 1 correctness & safety (--all-targets --all-features)
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo clippy --workspace --all-targets --all-features --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented
+
+      - name: Check Clippy Tier 2 production safety & perf (--all-features)
+        run: cargo clippy --workspace --lib --bins --all-features --profile fast-test -- -A clippy::all -D warnings -D clippy::correctness -D clippy::suspicious -D clippy::perf -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented
+
+      - name: Check Clippy Tier 2 feature matrix (--no-default-features)
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo clippy --workspace --lib --bins --no-default-features --profile fast-test -- -A clippy::all -D warnings -D clippy::correctness -D clippy::suspicious -D clippy::perf -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented
 
   rust-test:
     name: Rust workspace release tests (${{ matrix.os }})
@@ -187,8 +207,8 @@ jobs:
         run: |
           set -euo pipefail
           python -B -m pip install --upgrade pip mypy numpy xarray
-          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos
-          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/fullpos
+          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos tools
+          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/fullpos tools
 
   python-test:
     name: Python ${{ matrix.python-version }} wheel & pytest (${{ matrix.os }})
@@ -284,7 +304,7 @@ jobs:
       - name: Python static lint (ruff)
         uses: astral-sh/ruff-action@v3
         with:
-          args: "check --no-cache src/fullpos tests"
+          args: "check --no-cache src/fullpos tests tools docs/conf.py"
 
       - name: Copy-paste duplication guard (multiprocess CPD <= 0.3%)
         run: |
